@@ -1,0 +1,48 @@
+{
+  "checkpoint": "trial-57",
+  "branch": "feat/usb-hotd",
+  "based_on_main": "f67420fe0b9f501f349afd639b47375fcae24491",
+  "status": "offline-built-and-packed (not yet flashed)",
+  "exported_at_utc": "2026-11-21T20:49:42Z",
+  "features": [
+    "Dual-CDC IAD USB (PID 0x316E, Port 0 console + Port 1 32KiB/128KiB SPSC /dev/redwood-usb)",
+    "/redwood/bin/hotd + scripts/host/hot.py hot-overlay daemon",
+    "RedwoodMetal /private/var/redwood-hot/metallib-cache -> /redwood/metallib-cache fallback + 64 staged MTLBs",
+    "libredwood26.dylib t57 (24 MiB stacks for WebKit XPC + 13 apps/daemons + CRASH_RECORDER_SECTION)",
+    "LaunchDaemons/com.apple.remindd.plist"
+  ],
+  "artifacts": {
+    "vendor_boot.img (slot _a trial-57 offline)": {
+      "size_bytes": 100663296,
+      "sha256": "5f1138a85c47fea04a73a2c06706ac1961c8af3d0f4ed0be037e1739d6d04da6"
+    },
+    "boot.img (slot _a trial-57)": {
+      "size_bytes": 100663296,
+      "sha256": "8cef96720c98a24ca4793a82536fd818033ebb7799c5707269b3fbbfb3bf2038"
+    },
+    "nx789j-stage2-dsu-payload.bin": {
+      "size_bytes": 95464656,
+      "sha256": "cd5c45fe628170914f01e1d00db81a0f02a069ffc2d7f468ec0508cb3be950fd"
+    },
+    "root-trial57.apfs": {
+      "size_bytes": 74313728,
+      "sha256": "793e5a1de01004a73cde20d915d017d791922a3218f2b56f9ee54c839c58b11b"
+    },
+    "mach.development.bcm2837.t57": {
+      "size_bytes": 21042608,
+      "sha256": "d863579e94de5022e915ee06277478ee4251d5e40284e5e15701c2eb70c94ff0"
+    },
+    "hotd": {
+      "size_bytes": 68944,
+      "sha256": "c26c2f7f028fc758299cfbdf2e13c75b47d676519cd2141cadb091124a71f919"
+    },
+    "libredwood26.dylib (t57)": {
+      "size_bytes": 173232,
+      "sha256": "779445c08ad6e2dad53f2f1eeb4fdf136ea2020737a093b9f9c88940f9df98b8"
+    },
+    "RedwoodMetal.t57": {
+      "size_bytes": 35180544,
+      "sha256": "f5ea6ce7d9f7acf205359469d3583fd1bf03ba2a1f200834a4c629597f3fb9ba"
+    }
+  }
+}

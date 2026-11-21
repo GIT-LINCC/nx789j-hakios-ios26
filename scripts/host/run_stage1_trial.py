@@ -115,6 +115,7 @@ ALLOWED_PRIOR_A = {
         '9b6dae4a16509273bc7ae846e614de23f46a713a8a7dc99334c6393bbb46b99d',  # hakios stage2 trial-54 vendor_boot.img
         'ddaa6b39e9ef1f12584d9e8e1f0e446e268d55645425d03a38f45d5057bdab1a',  # hakios stage2 trial-55 vendor_boot.img
         '124b1f78064aab348176547f58846e1ed1e3f3c56fef4169e136dd669fd36cbb',  # hakios stage2 trial-56 vendor_boot.img
+        '5f1138a85c47fea04a73a2c06706ac1961c8af3d0f4ed0be037e1739d6d04da6',  # hakios stage2 trial-57 vendor_boot.img (Dual-CDC + hotd + offline metallib/crash fixes)
     },
 }
 

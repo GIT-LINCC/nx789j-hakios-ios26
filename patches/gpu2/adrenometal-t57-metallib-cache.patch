@@ -1,0 +1,61 @@
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index 8d2a13e..7929294 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -4782,9 +4782,34 @@ static void reportUnreadableLibrary(NSString *path) {
+  }
+  os_log(OS_LOG_DEFAULT,"NativeAdrenoMetal library unreadable: %{public}s open errno %d:%{public}s",full,openErrno,walk.c_str());
+ }
++static bool fileHasMtlbMagic(NSString *p) {
++ if(!p.length)return false;
++ int fd=open(p.fileSystemRepresentation,O_RDONLY);
++ if(fd<0)return false;
++ uint8_t magic[4]={};
++ const ssize_t n=read(fd,magic,4);
++ close(fd);
++ return n==4 && magic[0]=='M' && magic[1]=='T' && magic[2]=='L' && magic[3]=='B';
++}
++static NSString *resolveCachedMetallibPath(NSString *path) {
++ if(!path.length)return nil;
++ if(fileHasMtlbMagic(path))return path;
++ NSString *rel=path;
++ for(NSString *prefix in @[@"/private/preboot/Cryptexes/OS",@"/System/Cryptexes/OS",@"/private/preboot"]) {
++  if([rel hasPrefix:prefix]) {rel=[rel substringFromIndex:prefix.length];break;}
++ }
++ if(![rel hasPrefix:@"/"])rel=[@"/" stringByAppendingString:rel];
++ for(NSString *cacheRoot in @[@"/private/var/redwood-hot/metallib-cache",@"/redwood/metallib-cache"]) {
++  NSString *cand=[cacheRoot stringByAppendingString:rel];
++  if(fileHasMtlbMagic(cand))return cand;
++ }
++ return [[NSFileManager defaultManager] fileExistsAtPath:path]?path:nil;
++}
+ - (id<MTLLibrary>)newLibraryWithFile:(NSString *)path error:(NSError **)error {
+- NSData *bytes=path?[NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:error]:nil;
+- if(!bytes){if(path)reportUnreadableLibrary(path);return nil;}
++ NSString *resolved=resolveCachedMetallibPath(path);
++ NSString *target=resolved?resolved:path;
++ NSData *bytes=target?[NSData dataWithContentsOfFile:target options:NSDataReadingMappedIfSafe error:error]:nil;
++ if(!bytes){if(target)reportUnreadableLibrary(target);return nil;}
+  const uint64_t libraryBegan=nowUs();
+  NmbLibrary *handle=nmb_library_new(gDevice,bytes.bytes,bytes.length,false);gTimeLibrary.add(libraryBegan);
+  if(!handle)return failWith<id<MTLLibrary>>(error,@"library",nil);
+@@ -4797,8 +4822,17 @@ static void reportUnreadableLibrary(NSString *path) {
+ }
+ - (id<MTLLibrary>)newDefaultLibraryWithBundle:(NSBundle *)bundle error:(NSError **)error {
+  NSURL *url=[bundle URLForResource:@"default" withExtension:@"metallib"];
+- if(!url){if(error)*error=nbError(@"the bundle has no default.metallib");return nil;}
+- return [(id<MTLDevice>)self newLibraryWithURL:url error:error];
++ if(url)return [(id<MTLDevice>)self newLibraryWithURL:url error:error];
++ NSString *bp=bundle.bundlePath;
++ if(bp.length) {
++  for(NSString *sub in @[@"default.metallib",@"Resources/default.metallib"]) {
++   NSString *cand=resolveCachedMetallibPath([bp stringByAppendingPathComponent:sub]);
++   if(cand)return [(id<MTLDevice>)self newLibraryWithFile:cand error:error];
++  }
++  NBLOG(@"native-metal: missing default.metallib for bundle %@",bp);
++ }
++ if(error)*error=nbError(@"the bundle has no default.metallib");
++ return nil;
+ }
+ - (id<MTLLibrary>)newDefaultLibrary {return [(id<MTLDevice>)self newDefaultLibraryWithBundle:[NSBundle mainBundle] error:nil];}
+ - (id<MTLLibrary>)newLibraryWithSource:(NSString *)source options:(MTLCompileOptions *)options error:(NSError **)error {

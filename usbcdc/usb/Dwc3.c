@@ -1,19 +1,27 @@
 /* SPDX-License-Identifier: MIT
- * Derived from Asahi Linux m1n1 v1.4.17 usb_dwc3.c. See LICENSE.m1n1 and
- * ../docs/architecture.md. DART, allocation, Apple platform and the second CDC port removed.
+ * Derived from Asahi Linux m1n1 v1.4.17 usb_dwc3.c.
+ * Extended with Dual-CDC ACM IAD (Port 0 = console/SXNU1, Port 1 = 32 KiB high-speed binary data).
  */
 #include "Dwc3.h"
 #include "Dwc3Regs.h"
 
-#define EP_COUNT 6u
+#define EP_COUNT 10u
 #define EP_NOTIFY 3u
 #define EP_OUT 4u
 #define EP_IN 5u
+#define EP_DATA_NOTIFY 7u
+#define EP_DATA_OUT 8u
+#define EP_DATA_IN 9u
 #define EVENT_BYTES 4096u
 #define TRB_OFFSET 4096u
 #define BUFFER_OFFSET 8192u
 #define EP_BUFFER_BYTES 4096u
+#define DATA_OUT_OFFSET 0x10000u
+#define DATA_IN_OFFSET  0x18000u
+#define DATA_EP_BYTES   32768u
 #define TX_BYTES DWC3_TX_BYTES
+#define DATA_RX_MASK (DWC3_DATA_RX_BYTES - 1u)
+#define DATA_TX_MASK (DWC3_DATA_TX_BYTES - 1u)
 #define COMMAND_POLLS 10000u
 #define CONFIG_ACTION_MODIFY (2u << 30)
 
@@ -30,13 +38,18 @@ struct dwc3 {
     uint32_t event_offset, tx_head, tx_tail, tx_used, in_length;
     uint32_t rx_head, rx_tail, rx_used, rx_generation;
     uint64_t rx_overflow;
+    uint32_t data_rx_head, data_rx_tail, data_rx_used, data_rx_generation;
+    uint32_t data_tx_head, data_tx_tail, data_tx_used, data_in_length;
     uint32_t packet_size;
     uint32_t resource[EP_COUNT];
     uint8_t active[EP_COUNT];
-    uint8_t tx[TX_BYTES], rx[DWC3_RX_BYTES], line_coding[7], control_reply[256];
+    uint8_t tx[TX_BYTES], rx[DWC3_RX_BYTES];
+    uint8_t data_rx[DWC3_DATA_RX_BYTES], data_tx[DWC3_DATA_TX_BYTES];
+    uint8_t line_coding[7], data_line_coding[7], control_reply[256];
     uint16_t control_length;
-    uint8_t control_state, control_three_stage, configured, dtr;
-    uint8_t zlp_pending, running, initialized, full_speed, usb31;
+    uint8_t control_state, control_three_stage, control_line_port;
+    uint8_t configured, dtr, data_dtr;
+    uint8_t zlp_pending, data_zlp_pending, running, initialized, full_speed, usb31;
     int failed;
     uint32_t events, commands, last_event;
     uint64_t dropped;
@@ -45,29 +58,43 @@ struct dwc3 {
 
 _Static_assert(sizeof(struct dwc3) <= DWC3_CONTEXT_BYTES,
                "DWC3 context exceeds the public storage budget");
+_Static_assert((DWC3_DATA_RX_BYTES & (DWC3_DATA_RX_BYTES - 1u)) == 0, "DATA_RX must be pow2");
+_Static_assert((DWC3_DATA_TX_BYTES & (DWC3_DATA_TX_BYTES - 1u)) == 0, "DATA_TX must be pow2");
+_Static_assert(DATA_IN_OFFSET + DATA_EP_BYTES <= DWC3_DMA_BYTES, "DMA arena too small");
 
+/* USB 2.0 IAD composite device (EF/02/01) with two CDC ACM ports. */
 static const uint8_t device_descriptor[] = {
-    18, 1, 0, 2, 2, 0, 0, 64, 0, 0, 0, 0,
-    0, 1, 1, 2, 3, 1
+    18, 1, 0x00, 0x02, 0xef, 0x02, 0x01, 64, 0, 0, 0, 0,
+    0x00, 0x02, 1, 2, 3, 1
 };
-static const uint8_t qualifier[] = {10, 6, 0, 2, 2, 0, 0, 64, 1, 0};
-#define CONFIG_BYTES(mpslo, mpshi, dtype) \
-    9, dtype, 67, 0, 2, 1, 0, 0x80, 50, \
-    9, 4, 0, 0, 1, 2, 2, 1, 0, \
+static const uint8_t qualifier[] = {10, 6, 0x00, 0x02, 0xef, 0x02, 0x01, 64, 1, 0};
+
+#define CDC_FUNC(if_comm, if_data, ep_int, ep_out, ep_in, mpslo, mpshi) \
+    8, 0x0b, if_comm, 2, 0x02, 0x02, 0x01, 0, \
+    9, 4, if_comm, 0, 1, 0x02, 0x02, 0x01, 0, \
     5, 0x24, 0, 0x10, 1, \
-    5, 0x24, 1, 0, 1, \
+    5, 0x24, 1, 0, if_data, \
     4, 0x24, 2, 2, \
-    5, 0x24, 6, 0, 1, \
-    7, 5, 0x81, 3, 16, 0, 10, \
-    9, 4, 1, 0, 2, 0x0a, 0, 0, 0, \
-    7, 5, 0x02, 2, mpslo, mpshi, 0, \
-    7, 5, 0x82, 2, mpslo, mpshi, 0
+    5, 0x24, 6, if_comm, if_data, \
+    7, 5, ep_int, 3, 16, 0, 10, \
+    9, 4, if_data, 0, 2, 0x0a, 0, 0, 0, \
+    7, 5, ep_out, 2, mpslo, mpshi, 0, \
+    7, 5, ep_in,  2, mpslo, mpshi, 0
+
+/* Total config length = 9 + 66 + 66 = 141 (0x8d) bytes, 4 interfaces. */
+#define CONFIG_BYTES(mpslo, mpshi, dtype) \
+    9, dtype, 141, 0, 4, 1, 0, 0x80, 50, \
+    CDC_FUNC(0, 1, 0x81, 0x02, 0x82, mpslo, mpshi), \
+    CDC_FUNC(2, 3, 0x83, 0x04, 0x84, mpslo, mpshi)
+
 static const uint8_t config_hs[] = {CONFIG_BYTES(0, 2, 2)};
 static const uint8_t config_fs[] = {CONFIG_BYTES(64, 0, 2)};
 static const uint8_t other_hs[] = {CONFIG_BYTES(0, 2, 7)};
 static const uint8_t other_fs[] = {CONFIG_BYTES(64, 0, 7)};
 static const uint8_t language[] = {4, 3, 9, 4};
-/* Per-instance fixed storage; identity does not retain caller pointers. */
+
+_Static_assert(sizeof(config_hs) == 141, "config_hs length mismatch");
+
 static size_t identity_chars(const char *text)
 {
     size_t n;
@@ -87,7 +114,6 @@ static void string_descriptor(uint8_t *out, const char *text, size_t chars)
         out[2 + 2 * i] = (uint8_t)text[i]; out[3 + 2 * i] = 0;
     }
 }
-
 static void zero(void *p, size_t n)
 {
     uint8_t *d = p;
@@ -97,6 +123,10 @@ static void copy(void *to, const void *from, size_t n)
 {
     uint8_t *d = to;
     const uint8_t *s = from;
+    while (n >= 8u && (((uintptr_t)d | (uintptr_t)s) & 7u) == 0u) {
+        *(uint64_t *)(void *)d = *(const uint64_t *)(const void *)s;
+        d += 8u; s += 8u; n -= 8u;
+    }
     while (n--) *d++ = *s++;
 }
 static uint16_t le16(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
@@ -111,9 +141,19 @@ static void sync(struct dwc3 *d, void *p, size_t n, enum dwc3_sync_direction dir
     d->io.dma_sync(d->io.cookie, p, n, dir);
     d->io.barrier(d->io.cookie);
 }
+static uint32_t ep_buf_offset(unsigned ep)
+{
+    if (ep == EP_DATA_OUT) return DATA_OUT_OFFSET;
+    if (ep == EP_DATA_IN)  return DATA_IN_OFFSET;
+    return BUFFER_OFFSET + ep * EP_BUFFER_BYTES;
+}
+static uint32_t ep_buf_bytes(unsigned ep)
+{
+    return (ep == EP_DATA_OUT || ep == EP_DATA_IN) ? DATA_EP_BYTES : EP_BUFFER_BYTES;
+}
 static uint8_t *buffer(struct dwc3 *d, unsigned ep)
 {
-    return d->dma_cpu + BUFFER_OFFSET + ep * EP_BUFFER_BYTES;
+    return d->dma_cpu + ep_buf_offset(ep);
 }
 static struct dwc3_trb *trb(struct dwc3 *d, unsigned ep)
 {
@@ -124,6 +164,13 @@ static void rx_reset(struct dwc3 *d)
     zero(d->rx, sizeof(d->rx));
     d->rx_head = d->rx_tail = d->rx_used = 0;
     d->rx_generation++;
+}
+static void data_rings_reset(struct dwc3 *d)
+{
+    d->data_rx_head = d->data_rx_tail = d->data_rx_used = 0;
+    d->data_tx_head = d->data_tx_tail = d->data_tx_used = 0;
+    d->data_zlp_pending = 0;
+    d->data_rx_generation++;
 }
 static void rx_push(struct dwc3 *d, const uint8_t *bytes, size_t count)
 {
@@ -136,6 +183,17 @@ static void rx_push(struct dwc3 *d, const uint8_t *bytes, size_t count)
     }
     d->rx_used += (uint32_t)accepted;
     d->rx_overflow += count - accepted;
+}
+static void data_rx_push(struct dwc3 *d, const uint8_t *bytes, size_t count)
+{
+    size_t avail = DWC3_DATA_RX_BYTES - d->data_rx_used;
+    size_t n = count < avail ? count : avail;
+    size_t first = DWC3_DATA_RX_BYTES - d->data_rx_head;
+    if (first > n) first = n;
+    if (first) copy(d->data_rx + d->data_rx_head, bytes, first);
+    if (n > first) copy(d->data_rx, bytes + first, n - first);
+    d->data_rx_head = (d->data_rx_head + (uint32_t)n) & DATA_RX_MASK;
+    d->data_rx_used += (uint32_t)n;
 }
 static int wait_mask_limit(struct dwc3 *d, uint32_t reg, uint32_t mask, uint32_t want,
                            unsigned polls)
@@ -157,25 +215,20 @@ static int ep_command(struct dwc3 *d, unsigned ep, uint32_t cmd,
 {
     uint32_t result;
     uint32_t phy = rd(d, DWC3_GUSB2PHYCFG(0));
-    uint32_t suspend = DWC3_GUSB2PHYCFG_SUSPHY | (1u << 8); /* ENBLSLPM */
+    uint32_t suspend = DWC3_GUSB2PHYCFG_SUSPHY | (1u << 8);
     int ret = 0;
     d->commands++;
-    /* DWC_usb31 1.90a guide 3.2.2, also Linux dwc3_send_gadget_ep_cmd:
-     * HS/FS endpoint commands require both PHY suspend controls disabled. */
     if (phy & suspend) wr(d, DWC3_GUSB2PHYCFG(0), phy & ~suspend);
     wr(d, DWC3_DEPCMDPAR0(ep), p0);
     wr(d, DWC3_DEPCMDPAR1(ep), p1);
     wr(d, DWC3_DEPCMDPAR2(ep), p2);
     wr(d, DWC3_DEPCMD(ep), cmd | DWC3_DEPCMD_CMDACT);
-    /* USB31 cannot use CMDACT polling to guarantee ENDTRANSFER completion.
-     * The documented no-IOC sequence waits 1ms before buffer reuse. */
     if (d->usb31 && (cmd & 15u) == DWC3_DEPCMD_ENDTRANSFER) {
         d->io.delay_us(d->io.cookie, 1000);
         goto out;
     }
     if (wait_mask(d, DWC3_DEPCMD(ep), DWC3_DEPCMD_CMDACT, 0)) { ret = -3; goto out; }
     result = rd(d, DWC3_DEPCMD(ep));
-    /* Command status is a four-bit field, unlike the old m1n1 header. */
     if ((result >> 12) & 15u) {
         trace(d, DWC3_TRACE_COMMAND, (ep << 16) | cmd, result);
         ret = -4; goto out;
@@ -197,8 +250,12 @@ static int end_transfer(struct dwc3 *d, unsigned ep)
 static int end_noncontrol(struct dwc3 *d)
 {
     unsigned ep;
-    for (ep = EP_NOTIFY; ep < EP_COUNT; ep++) if (end_transfer(d, ep)) return -4;
+    for (ep = EP_NOTIFY; ep < EP_COUNT; ep++) {
+        if (ep == 6u) continue;
+        if (end_transfer(d, ep)) return -4;
+    }
     d->zlp_pending = 0;
+    d->data_zlp_pending = 0;
     return 0;
 }
 static int configure_ep(struct dwc3 *d, unsigned ep, unsigned type,
@@ -207,7 +264,6 @@ static int configure_ep(struct dwc3 *d, unsigned ep, unsigned type,
     uint32_t p0 = DWC3_DEPCFG_EP_TYPE(type) | DWC3_DEPCFG_MAX_PACKET_SIZE(packet);
     uint32_t p1 = DWC3_DEPCFG_XFER_COMPLETE_EN | DWC3_DEPCFG_XFER_NOT_READY_EN |
                   DWC3_DEPCFG_EP_NUMBER(ep);
-    /* FIFO number is the USB IN endpoint number, not physical endpoint index. */
     if (ep & 1u) p0 |= DWC3_DEPCFG_FIFO_NUMBER(ep >> 1);
     if (type == DWC3_DEPCMD_TYPE_INTR) p1 |= DWC3_DEPCFG_BINTERVAL_M1(9);
     if (modify) p0 |= CONFIG_ACTION_MODIFY;
@@ -218,15 +274,20 @@ static int configure_ep(struct dwc3 *d, unsigned ep, unsigned type,
 static int transfer(struct dwc3 *d, unsigned ep, uint32_t type, unsigned bytes)
 {
     struct dwc3_trb *t = trb(d, ep);
-    uint64_t data_dma = d->dma_device + BUFFER_OFFSET + ep * EP_BUFFER_BYTES;
+    uint32_t cap = ep_buf_bytes(ep);
+    uint64_t data_dma = d->dma_device + ep_buf_offset(ep);
     uint64_t trb_dma = d->dma_device + TRB_OFFSET + ep * 64u;
-    if (d->active[ep] || bytes > EP_BUFFER_BYTES) return -5;
+    size_t sync_bytes;
+    if (d->active[ep] || bytes > cap) return -5;
     t->bpl = (uint32_t)data_dma;
     t->bph = (uint32_t)(data_dma >> 32);
     t->size = bytes;
     t->ctrl = type | DWC3_TRB_CTRL_HWO | DWC3_TRB_CTRL_LST |
               DWC3_TRB_CTRL_ISP_IMI | DWC3_TRB_CTRL_IOC;
-    sync(d, buffer(d, ep), EP_BUFFER_BYTES, DWC3_TO_DEVICE);
+    sync_bytes = (bytes + 63u) & ~63u;
+    if (sync_bytes == 0u) sync_bytes = 64u;
+    if (sync_bytes > cap) sync_bytes = cap;
+    sync(d, buffer(d, ep), (ep & 1u) ? sync_bytes : cap, DWC3_TO_DEVICE);
     sync(d, t, 64, DWC3_TO_DEVICE);
     if (ep_command(d, ep, DWC3_DEPCMD_STARTTRANSFER,
                    (uint32_t)(trb_dma >> 32), (uint32_t)trb_dma, 0)) return -4;
@@ -272,12 +333,15 @@ const void *dwc3_descriptor(const struct dwc3 *d, unsigned type, unsigned index,
 
 static int set_configuration(struct dwc3 *d, unsigned value)
 {
+    uint32_t eps = (1u << EP_NOTIFY) | (1u << EP_OUT) | (1u << EP_IN) |
+                   (1u << EP_DATA_NOTIFY) | (1u << EP_DATA_OUT) | (1u << EP_DATA_IN);
     if (value > 1) return -1;
     if (d->configured && end_noncontrol(d)) return -4;
     d->configured = (uint8_t)value;
     d->dtr = 0;
-    wr(d, DWC3_DALEPENA, 3u | (value ? ((1u << EP_NOTIFY) | (1u << EP_OUT) |
-                                       (1u << EP_IN)) : 0u));
+    d->data_dtr = 0;
+    data_rings_reset(d);
+    wr(d, DWC3_DALEPENA, 3u | (value ? eps : 0u));
     return 0;
 }
 static int setup_request(struct dwc3 *d)
@@ -295,9 +359,10 @@ static int setup_request(struct dwc3 *d)
         ok = reply != 0;
     } else if ((s[0] == 0x80 || s[0] == 0x81 || s[0] == 0x82) && s[1] == 0 &&
                value == 0 && length == 2 && ((s[0] == 0x80 && index == 0) ||
-               (s[0] == 0x81 && index < 2) ||
+               (s[0] == 0x81 && index < 4) ||
                (s[0] == 0x82 && (index == 0 || index == 0x80 || index == 0x81 ||
-                                  index == 2 || index == 0x82)))) {
+                                  index == 2 || index == 0x82 || index == 0x83 ||
+                                  index == 4 || index == 0x84)))) {
         d->control_reply[0] = 0; d->control_reply[1] = 0;
         reply = d->control_reply; n = 2; ok = 1;
     } else if (s[0] == 0 && s[1] == 5 && value <= 127 && index == 0 && length == 0) {
@@ -310,19 +375,31 @@ static int setup_request(struct dwc3 *d)
         ok = 1;
     } else if (s[0] == 0x80 && s[1] == 8 && value == 0 && index == 0 && length == 1) {
         d->control_reply[0] = d->configured; reply = d->control_reply; n = 1; ok = 1;
-    } else if (s[0] == 0x81 && s[1] == 10 && value == 0 && index < 2 && length == 1) {
+    } else if (s[0] == 0x81 && s[1] == 10 && value == 0 && index < 4 && length == 1) {
         d->control_reply[0] = 0; reply = d->control_reply; n = 1; ok = 1;
-    } else if (s[0] == 1 && s[1] == 11 && value == 0 && index < 2 && length == 0) {
+    } else if (s[0] == 1 && s[1] == 11 && value == 0 && index < 4 && length == 0) {
         ok = 1;
-    } else if (s[0] == 0x21 && s[1] == 0x22 && index == 0 && length == 0 && value <= 3) {
-        d->dtr = (uint8_t)(value & 1);
-        trace(d, DWC3_TRACE_READY, d->configured, d->dtr); ok = 1;
-    } else if (s[0] == 0xa1 && s[1] == 0x21 && index == 0 && value == 0 && length == 7) {
-        reply = d->line_coding; n = 7; ok = 1;
-    } else if (s[0] == 0x21 && s[1] == 0x20 && index == 0 && value == 0 && length == 7) {
+    } else if (s[0] == 0x21 && s[1] == 0x22 && (index == 0 || index == 2) && length == 0 && value <= 3) {
+        uint8_t new_dtr = (uint8_t)(value & 1);
+        if (index == 0) {
+            d->dtr = new_dtr;
+            trace(d, DWC3_TRACE_READY, d->configured, d->dtr);
+        } else {
+            if (d->data_dtr && !new_dtr) {
+                /* Host closed COM data port: discard stale queued TX/RX so next open starts clean. */
+                data_rings_reset(d);
+            }
+            d->data_dtr = new_dtr;
+        }
+        ok = 1;
+    } else if (s[0] == 0xa1 && s[1] == 0x21 && (index == 0 || index == 2) && value == 0 && length == 7) {
+        reply = (index == 2) ? d->data_line_coding : d->line_coding; n = 7; ok = 1;
+    } else if (s[0] == 0x21 && s[1] == 0x20 && (index == 0 || index == 2) && value == 0 && length == 7) {
+        d->control_line_port = (index == 2) ? 1u : 0u;
         d->control_length = 7; d->control_state = CTRL_OUT_WAIT; return 0;
     } else if (s[0] == 2 && s[1] == 1 && value == 0 && length == 0 &&
-               (index == 0x81 || index == 2 || index == 0x82)) {
+               (index == 0x81 || index == 2 || index == 0x82 ||
+                index == 0x83 || index == 4 || index == 0x84)) {
         unsigned ep = ((index & 15u) << 1) | ((index >> 7) & 1u);
         ok = ep_command(d, ep, DWC3_DEPCMD_CLEARSTALL, 0, 0, 0) == 0;
     }
@@ -367,15 +444,15 @@ static int control_complete(struct dwc3 *d, unsigned ep, uint32_t residual)
     switch (d->control_state) {
     case CTRL_SETUP:
         if (ep != 0 || residual) return stall(d);
-        sync(d, buffer(d, 0), EP_BUFFER_BYTES, DWC3_FROM_DEVICE);
+        sync(d, buffer(d, 0), 64, DWC3_FROM_DEVICE);
         return setup_request(d);
     case CTRL_IN_ACTIVE:
         if (ep != 1 || residual) return stall(d);
         d->control_state = CTRL_STATUS_OUT_WAIT; return 0;
     case CTRL_OUT_ACTIVE:
         if (ep != 0 || residual != 64u - d->control_length) return stall(d);
-        sync(d, buffer(d, 0), EP_BUFFER_BYTES, DWC3_FROM_DEVICE);
-        copy(d->line_coding, buffer(d, 0), 7);
+        sync(d, buffer(d, 0), 64, DWC3_FROM_DEVICE);
+        copy(d->control_line_port ? d->data_line_coding : d->line_coding, buffer(d, 0), 7);
         d->control_state = CTRL_STATUS_IN_WAIT; return 0;
     case CTRL_STATUS_IN_ACTIVE:
     case CTRL_STATUS_OUT_ACTIVE: return setup_phase(d);
@@ -386,15 +463,33 @@ static int pump(struct dwc3 *d)
 {
     uint32_t n, i;
     if (!d->configured) return 0;
-    /* Keep one bulk-OUT transfer armed. Completed bytes are copied into the
-     * finite RX ring by handle_event before this function rearms it. */
+    /* Port 0 (Console + SXNU1): unchanged behavior */
     if (!d->active[EP_OUT] && transfer(d, EP_OUT, DWC3_TRBCTL_NORMAL, EP_BUFFER_BYTES)) return -4;
-    if (!d->dtr || d->active[EP_IN]) return 0;
-    n = d->tx_used < EP_BUFFER_BYTES ? d->tx_used : EP_BUFFER_BYTES;
-    if (!n && !d->zlp_pending) return 0;
-    for (i = 0; i < n; i++) buffer(d, EP_IN)[i] = d->tx[(d->tx_tail + i) % TX_BYTES];
-    if (transfer(d, EP_IN, DWC3_TRBCTL_NORMAL, n)) return -4;
-    d->in_length = n;
+    if (d->dtr && !d->active[EP_IN]) {
+        n = d->tx_used < EP_BUFFER_BYTES ? d->tx_used : EP_BUFFER_BYTES;
+        if (n || d->zlp_pending) {
+            for (i = 0; i < n; i++) buffer(d, EP_IN)[i] = d->tx[(d->tx_tail + i) % TX_BYTES];
+            if (transfer(d, EP_IN, DWC3_TRBCTL_NORMAL, n)) return -4;
+            d->in_length = n;
+        }
+    }
+    /* Port 1 (High-Speed Data): arm 32 KiB bulk-OUT only when >= 32 KiB ring space free (HW NAK flow control!) */
+    if (!d->active[EP_DATA_OUT] && (DWC3_DATA_RX_BYTES - d->data_rx_used) >= DATA_EP_BYTES) {
+        if (transfer(d, EP_DATA_OUT, DWC3_TRBCTL_NORMAL, DATA_EP_BYTES)) return -4;
+    }
+    /* Port 1 bulk-IN: up to 32 KiB per transfer with fast two-segment linear copy */
+    if (d->data_dtr && !d->active[EP_DATA_IN]) {
+        n = d->data_tx_used < DATA_EP_BYTES ? d->data_tx_used : DATA_EP_BYTES;
+        if (n || d->data_zlp_pending) {
+            uint8_t *dst = buffer(d, EP_DATA_IN);
+            uint32_t first = DWC3_DATA_TX_BYTES - d->data_tx_tail;
+            if (first > n) first = n;
+            if (first) copy(dst, d->data_tx + d->data_tx_tail, first);
+            if (n > first) copy(dst + first, d->data_tx, n - first);
+            if (transfer(d, EP_DATA_IN, DWC3_TRBCTL_NORMAL, n)) return -4;
+            d->data_in_length = n;
+        }
+    }
     return 0;
 }
 static int device_event(struct dwc3 *d, unsigned event)
@@ -402,18 +497,16 @@ static int device_event(struct dwc3 *d, unsigned event)
     unsigned i, speed;
     trace(d, DWC3_TRACE_DEVICE_EVENT, event, rd(d, DWC3_DSTS));
     if (event == DWC3_DEVT_USBRST || event == DWC3_DEVT_DISCONN) {
-        d->configured = d->dtr = d->zlp_pending = 0;
+        d->configured = d->dtr = d->data_dtr = d->zlp_pending = d->data_zlp_pending = 0;
         rx_reset(d);
+        data_rings_reset(d);
         if (end_noncontrol(d)) return -4;
-        /* EP0 SETUP/STATUS have special hardware rules; only an active DATA
-         * transfer needs ENDTRANSFER before resetting the control state. */
         if (d->control_state == CTRL_IN_ACTIVE && end_transfer(d, 1)) return -4;
         if (d->control_state == CTRL_OUT_ACTIVE && end_transfer(d, 0)) return -4;
         for (i = 0; i < EP_COUNT; i++) d->active[i] = 0;
         wr(d, DWC3_DALEPENA, 3);
         wr(d, DWC3_DCFG, rd(d, DWC3_DCFG) & ~DWC3_DCFG_DEVADDR_MASK);
         d->control_state = CTRL_SETUP;
-        /* The next CONNECTDONE arms a new SETUP transfer. */
         return 0;
     }
     if (event == DWC3_DEVT_CONNECTDONE) {
@@ -425,7 +518,9 @@ static int device_event(struct dwc3 *d, unsigned event)
         if (configure_ep(d, 0, DWC3_DEPCMD_TYPE_CONTROL, 64, 1) ||
             configure_ep(d, 1, DWC3_DEPCMD_TYPE_CONTROL, 64, 1) ||
             configure_ep(d, EP_IN, DWC3_DEPCMD_TYPE_BULK, d->packet_size, 1) ||
-            configure_ep(d, EP_OUT, DWC3_DEPCMD_TYPE_BULK, d->packet_size, 1)) return -4;
+            configure_ep(d, EP_OUT, DWC3_DEPCMD_TYPE_BULK, d->packet_size, 1) ||
+            configure_ep(d, EP_DATA_IN, DWC3_DEPCMD_TYPE_BULK, d->packet_size, 1) ||
+            configure_ep(d, EP_DATA_OUT, DWC3_DEPCMD_TYPE_BULK, d->packet_size, 1)) return -4;
         return setup_phase(d);
     }
     if (event == DWC3_DEVT_EVNTOVERFLOW || event == DWC3_DEVT_ERRTICERR) return -7;
@@ -442,7 +537,7 @@ static int handle_event(struct dwc3 *d, uint32_t event)
     ep = (event >> 1) & 31u;
     type = (event >> 6) & 15u;
     status = (event >> 12) & 15u;
-    if (ep >= EP_COUNT || ep == 2) {
+    if (ep >= EP_COUNT || ep == 2u || ep == 6u) {
         trace(d, DWC3_TRACE_BAD_EVENT, event, 1); return 0;
     }
     if (type == DWC3_DEPEVT_XFERCOMPLETE) {
@@ -457,15 +552,34 @@ static int handle_event(struct dwc3 *d, uint32_t event)
         if (DWC3_TRB_SIZE_TRBSTS(trb(d, ep)->size) != DWC3_TRBSTS_OK) return -8;
         if (ep == EP_OUT) {
             if (residual > EP_BUFFER_BYTES) return -8;
-            sync(d, buffer(d, EP_OUT), EP_BUFFER_BYTES, DWC3_FROM_DEVICE);
-            rx_push(d, buffer(d, EP_OUT), EP_BUFFER_BYTES - residual);
-        }
-        if (ep == EP_IN) {
+            uint32_t got = EP_BUFFER_BYTES - residual;
+            if (got) {
+                sync(d, buffer(d, EP_OUT), (got + 63u) & ~63u, DWC3_FROM_DEVICE);
+                rx_push(d, buffer(d, EP_OUT), got);
+            }
+        } else if (ep == EP_IN) {
             if (residual > d->in_length) return -8;
-            d->tx_tail = (d->tx_tail + d->in_length - residual) % TX_BYTES;
-            d->tx_used -= d->in_length - residual;
+            uint32_t sent = d->in_length - residual;
+            d->tx_tail = (d->tx_tail + sent) % TX_BYTES;
+            d->tx_used -= sent;
             d->zlp_pending = d->in_length != 0 && residual == 0 &&
                              (d->in_length % d->packet_size) == 0;
+        } else if (ep == EP_DATA_OUT) {
+            if (residual > DATA_EP_BYTES) return -8;
+            uint32_t got = DATA_EP_BYTES - residual;
+            if (got) {
+                uint32_t sbytes = (got + 63u) & ~63u;
+                if (sbytes > DATA_EP_BYTES) sbytes = DATA_EP_BYTES;
+                sync(d, buffer(d, EP_DATA_OUT), sbytes, DWC3_FROM_DEVICE);
+                data_rx_push(d, buffer(d, EP_DATA_OUT), got);
+            }
+        } else if (ep == EP_DATA_IN) {
+            if (residual > d->data_in_length) return -8;
+            uint32_t sent = d->data_in_length - residual;
+            d->data_tx_tail = (d->data_tx_tail + sent) & DATA_TX_MASK;
+            d->data_tx_used -= sent;
+            d->data_zlp_pending = d->data_in_length != 0 && residual == 0 &&
+                                  (d->data_in_length % d->packet_size) == 0;
         }
     } else if (type == DWC3_DEPEVT_XFERNOTREADY && !d->active[ep] && ep < 2) {
         return control_not_ready(d, ep, status);
@@ -505,8 +619,8 @@ int dwc3_init(void *context, size_t context_bytes,
     string_descriptor(d->serial, identity->serial, serial_chars);
     d->dma_cpu = dma_cpu; d->dma_device = dma_device;
     d->packet_size = 512;
-    d->line_coding[0] = 0; d->line_coding[1] = 0xc2;
-    d->line_coding[2] = 1; d->line_coding[6] = 8;
+    d->line_coding[0] = 0; d->line_coding[1] = 0xc2; d->line_coding[2] = 1; d->line_coding[6] = 8;
+    copy(d->data_line_coding, d->line_coding, 7);
     id = rd(d, DWC3_GSNPSID); trace(d, DWC3_TRACE_ID, id, 0);
     if ((id & 0xffff0000u) != 0x55330000u && (id & 0xffff0000u) != 0x33310000u &&
         (id & 0xffff0000u) != 0x33320000u)
@@ -515,7 +629,7 @@ int dwc3_init(void *context, size_t context_bytes,
     params = rd(d, DWC3_GHWPARAMS3);
     total_eps = (params >> 12) & 63u;
     in_eps = (params >> 18) & 31u;
-    if (total_eps < EP_COUNT || in_eps < 3 || in_eps > total_eps || total_eps - in_eps < 3) {
+    if (total_eps < EP_COUNT || in_eps < 5 || in_eps > total_eps || total_eps - in_eps < 5) {
         trace(d, DWC3_TRACE_ID, DWC3_GHWPARAMS3, params);
         return -2;
     }
@@ -527,8 +641,6 @@ int dwc3_init(void *context, size_t context_bytes,
     }
     wr(d, DWC3_DCTL, rd(d, DWC3_DCTL) & ~DWC3_DCTL_RUN_STOP);
     if (wait_mask(d, DWC3_DSTS, DWC3_DSTS_DEVCTRLHLT, DWC3_DSTS_DEVCTRLHLT)) return -3;
-    /* Wake both UTMI and PIPE PHY interfaces before CSFTRST so reset syncs
-     * complete even when a bootloader left suspend/ENBLSLPM asserted. */
     wr(d, DWC3_GUSB2PHYCFG(0),
        rd(d, DWC3_GUSB2PHYCFG(0)) & ~(DWC3_GUSB2PHYCFG_SUSPHY | (1u << 8)));
     wr(d, DWC3_GUSB3PIPECTL(0),
@@ -542,8 +654,6 @@ int dwc3_init(void *context, size_t context_bytes,
     if (d->usb31)
         wr(d, DWC3_GUCTL1, ((rd(d, DWC3_GUCTL1) | 0x81000000u) & ~0xe00000u) | 0x600000u);
     wr(d, DWC3_DEVTEN, 0); wr(d, DWC3_DALEPENA, 0);
-    /* A previous USB owner may have left other interrupters and unacknowledged
-     * event counts. Halt precedes replacing any event-DMA mapping. */
     for (ep = 0; ep < interrupts; ep++) {
         wr(d, DWC3_GEVNTSIZ(ep), 1u << 31);
         params = rd(d, DWC3_GEVNTCOUNT(ep)) & DWC3_GEVNTCOUNT_MASK;
@@ -558,17 +668,18 @@ int dwc3_init(void *context, size_t context_bytes,
          DWC3_DCFG_LPM_CAP)) | DWC3_DCFG_HIGHSPEED);
     wr(d, DWC3_GEVNTADRLO(0), (uint32_t)dma_device);
     wr(d, DWC3_GEVNTADRHI(0), (uint32_t)(dma_device >> 32));
-    /* Mask the event IRQ; status still accumulates for polling. */
     wr(d, DWC3_GEVNTSIZ(0), EVENT_BYTES | (1u << 31));
     wr(d, DWC3_GEVNTCOUNT(0), 0);
     wr(d, DWC3_DEVTEN, DWC3_DEVTEN_DISCONNEVTEN | DWC3_DEVTEN_USBRSTEN |
          DWC3_DEVTEN_CONNECTDONEEN | DWC3_DEVTEN_EVNTOVERFLOWEN | DWC3_DEVTEN_ERRTICERREN);
     if (ep_command(d, 0, DWC3_DEPCMD_DEPSTARTCFG, 0, 0, 0)) goto fail;
     for (ep = 0; ep < EP_COUNT; ep++) {
-        if (ep == 2) continue;
+        if (ep == 2u || ep == 6u) continue;
         unsigned type = ep < 2 ? DWC3_DEPCMD_TYPE_CONTROL :
-                        ep == EP_NOTIFY ? DWC3_DEPCMD_TYPE_INTR : DWC3_DEPCMD_TYPE_BULK;
-        unsigned mps = ep < 2 ? 64 : ep == EP_NOTIFY ? 16 : 512;
+                        (ep == EP_NOTIFY || ep == EP_DATA_NOTIFY) ? DWC3_DEPCMD_TYPE_INTR :
+                        DWC3_DEPCMD_TYPE_BULK;
+        unsigned mps = ep < 2 ? 64 :
+                       (ep == EP_NOTIFY || ep == EP_DATA_NOTIFY) ? 16 : 512;
         if (configure_ep(d, ep, type, mps, 0)) goto fail;
     }
     wr(d, DWC3_DALEPENA, 3);
@@ -632,6 +743,44 @@ size_t dwc3_read(struct dwc3 *d, void *bytes, size_t count)
     d->rx_used -= (uint32_t)n;
     return n;
 }
+int dwc3_data_ready(const struct dwc3 *d)
+{
+    return d && d->running && !d->failed && d->configured && d->data_dtr;
+}
+size_t dwc3_data_write(struct dwc3 *d, const void *bytes, size_t count)
+{
+    const uint8_t *p = bytes;
+    size_t avail, n, first;
+    if (!d || !d->initialized || !bytes || !count) return 0;
+    avail = DWC3_DATA_TX_BYTES - d->data_tx_used;
+    n = count < avail ? count : avail;
+    first = DWC3_DATA_TX_BYTES - d->data_tx_head;
+    if (first > n) first = n;
+    if (first) copy(d->data_tx + d->data_tx_head, p, first);
+    if (n > first) copy(d->data_tx, p + first, n - first);
+    d->data_tx_head = (d->data_tx_head + (uint32_t)n) & DATA_TX_MASK;
+    d->data_tx_used += (uint32_t)n;
+    return n;
+}
+size_t dwc3_data_read(struct dwc3 *d, void *bytes, size_t count)
+{
+    uint8_t *to = bytes;
+    size_t n, first;
+    if (!d || !bytes || !count) return 0;
+    n = count < d->data_rx_used ? count : d->data_rx_used;
+    first = DWC3_DATA_RX_BYTES - d->data_rx_tail;
+    if (first > n) first = n;
+    if (first) copy(to, d->data_rx + d->data_rx_tail, first);
+    if (n > first) copy(to + first, d->data_rx, n - first);
+    d->data_rx_tail = (d->data_rx_tail + (uint32_t)n) & DATA_RX_MASK;
+    d->data_rx_used -= (uint32_t)n;
+    return n;
+}
+size_t dwc3_data_rx_pending(const struct dwc3 *d) { return d ? d->data_rx_used : 0; }
+size_t dwc3_data_tx_pending(const struct dwc3 *d) { return d ? d->data_tx_used : 0; }
+size_t dwc3_data_tx_free(const struct dwc3 *d) { return d ? (DWC3_DATA_TX_BYTES - d->data_tx_used) : 0; }
+uint32_t dwc3_data_rx_generation(const struct dwc3 *d) { return d ? d->data_rx_generation : 0; }
+
 int dwc3_ready(const struct dwc3 *d) { return d && d->running && !d->failed && d->configured && d->dtr; }
 size_t dwc3_queued(const struct dwc3 *d) { return d ? d->tx_used : 0; }
 uint64_t dwc3_dropped(const struct dwc3 *d) { return d ? d->dropped : 0; }
@@ -657,9 +806,11 @@ int dwc3_stop(struct dwc3 *d)
 {
     unsigned ep;
     if (!d || !d->initialized) return -1;
-    d->dtr = d->configured = 0;
+    d->dtr = d->data_dtr = d->configured = 0;
     rx_reset(d);
+    data_rings_reset(d);
     for (ep = 0; ep < EP_COUNT; ep++) {
+        if (ep == 2u || ep == 6u) continue;
         if (ep < 2 && d->control_state != CTRL_IN_ACTIVE && d->control_state != CTRL_OUT_ACTIVE)
             continue;
         if (end_transfer(d, ep)) return -4;

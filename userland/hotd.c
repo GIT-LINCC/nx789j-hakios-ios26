@@ -1,0 +1,689 @@
+/*
+ * /redwood/bin/hotd: High-speed USB hot-update, file transfer, exec & respring daemon for NX789J iOS 26.
+ * Talks binary HOT1/HOTR protocol over /dev/redwood-usb (DWC3 Port 1).
+ */
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <spawn.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <sys/time.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+extern char **environ;
+
+#define HOT_DEV_PATH "/dev/redwood-usb"
+#define HOT_MAX_PAYLOAD (512u * 1024u)
+
+#define OP_PING        1u
+#define OP_PUT_BEGIN   2u
+#define OP_PUT_CHUNK   3u
+#define OP_PUT_FINISH  4u
+#define OP_GET_FILE    5u
+#define OP_SYSCTL      6u
+#define OP_RESPRING    7u
+#define OP_REVERT      8u
+#define OP_PS          9u
+#define OP_RUN        10u
+#define OP_BENCH_RX   11u
+#define OP_BENCH_TX   12u
+#define OP_STAT       13u
+
+struct __attribute__((packed)) hot_req_hdr {
+    uint8_t  magic[4]; /* "HOT1" */
+    uint32_t op;
+    uint32_t seq;
+    uint32_t payload_len;
+    uint32_t payload_crc32;
+};
+
+struct __attribute__((packed)) hot_rep_hdr {
+    uint8_t  magic[4]; /* "HOTR" */
+    uint32_t status;
+    uint32_t seq;
+    uint32_t payload_len;
+    uint32_t payload_crc32;
+};
+
+static uint32_t crc_tab[256];
+static uint8_t req_buf[HOT_MAX_PAYLOAD + 16];
+static uint8_t rep_buf[HOT_MAX_PAYLOAD + 16];
+static time_t start_time;
+
+static void crc32_init(void)
+{
+    for (uint32_t i = 0; i < 256u; i++) {
+        uint32_t c = i;
+        for (int b = 0; b < 8; b++)
+            c = (c & 1u) ? ((c >> 1) ^ 0xedb88320u) : (c >> 1);
+        crc_tab[i] = c;
+    }
+}
+
+static uint32_t crc32_update(uint32_t crc, const uint8_t *p, size_t n)
+{
+    while (n--) crc = crc_tab[(crc ^ *p++) & 0xffu] ^ (crc >> 8);
+    return crc;
+}
+
+static uint32_t crc32_calc(const void *data, size_t n)
+{
+    return ~crc32_update(0xffffffffu, (const uint8_t *)data, n);
+}
+
+static void klog(const char *fmt, ...)
+{
+    char msg[512];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    if (n <= 0) return;
+    int fd = open("/dev/console", O_WRONLY);
+    if (fd >= 0) {
+        (void)write(fd, msg, (size_t)n);
+        close(fd);
+    }
+}
+
+static int read_exact(int fd, uint8_t *buf, size_t n)
+{
+    size_t off = 0;
+    while (off < n) {
+        ssize_t r = read(fd, buf + off, n - off);
+        if (r > 0) {
+            off += (size_t)r;
+        } else if (r == 0) {
+            usleep(1000);
+        } else {
+            if (errno == EINTR || errno == EAGAIN) continue;
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int write_exact(int fd, const uint8_t *buf, size_t n)
+{
+    size_t off = 0;
+    while (off < n) {
+        ssize_t w = write(fd, buf + off, n - off);
+        if (w > 0) {
+            off += (size_t)w;
+        } else if (w < 0) {
+            if (errno == EINTR || errno == EAGAIN) continue;
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int read_frame_magic(int fd)
+{
+    static const uint8_t want[4] = {'H', 'O', 'T', '1'};
+    size_t matched = 0;
+    uint8_t b;
+    while (matched < 4u) {
+        if (read_exact(fd, &b, 1u) < 0) return -1;
+        if (b == want[matched]) {
+            matched++;
+        } else {
+            matched = (b == want[0]) ? 1u : 0u;
+        }
+    }
+    return 0;
+}
+
+static int send_reply(int fd, uint32_t seq, uint32_t status, const void *payload, uint32_t len)
+{
+    struct hot_rep_hdr hdr;
+    memcpy(hdr.magic, "HOTR", 4);
+    hdr.status = status;
+    hdr.seq = seq;
+    hdr.payload_len = len;
+    hdr.payload_crc32 = crc32_calc(payload, len);
+    if (write_exact(fd, (const uint8_t *)&hdr, sizeof(hdr)) < 0) return -1;
+    if (len > 0 && write_exact(fd, (const uint8_t *)payload, len) < 0) return -1;
+    return 0;
+}
+
+static int send_text(int fd, uint32_t seq, uint32_t status, const char *fmt, ...)
+{
+    char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n < 0) n = 0;
+    if ((size_t)n > sizeof(buf)) n = (int)sizeof(buf);
+    return send_reply(fd, seq, status, buf, (uint32_t)n);
+}
+
+/* Active upload state */
+static struct {
+    int      fd;
+    uint32_t mode;
+    uint64_t expected;
+    uint64_t received;
+    uint32_t crc;
+    char     target[512];
+    char     tmp[544];
+} up = { .fd = -1 };
+
+static void upload_abort(void)
+{
+    if (up.fd >= 0) {
+        close(up.fd);
+        up.fd = -1;
+    }
+    if (up.tmp[0]) {
+        unlink(up.tmp);
+        up.tmp[0] = '\0';
+    }
+    up.target[0] = '\0';
+    up.expected = up.received = 0;
+}
+
+static void handle_put_begin(int fd, uint32_t seq, const uint8_t *p, uint32_t len)
+{
+    if (len < 13u) {
+        send_text(fd, seq, EINVAL, "put_begin too short");
+        return;
+    }
+    uint32_t mode = 0;
+    uint64_t total = 0;
+    memcpy(&mode, p, 4);
+    memcpy(&total, p + 4, 8);
+    size_t plen = len - 12u;
+    if (plen >= sizeof(up.target) || p[12] != '/') {
+        send_text(fd, seq, EINVAL, "invalid target path");
+        return;
+    }
+    upload_abort();
+    memcpy(up.target, p + 12, plen);
+    up.target[plen] = '\0';
+    /* Strip trailing NULs if caller included them */
+    up.target[strnlen(up.target, sizeof(up.target) - 1)] = '\0';
+    snprintf(up.tmp, sizeof(up.tmp), "%s.hot.tmp", up.target);
+    int ufd = open(up.tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (ufd < 0) {
+        int e = errno;
+        send_text(fd, seq, (uint32_t)e, "open %s failed: %s", up.tmp, strerror(e));
+        up.tmp[0] = '\0';
+        return;
+    }
+    up.fd = ufd;
+    up.mode = mode ? (mode & 07777u) : 0644u;
+    up.expected = total;
+    up.received = 0;
+    up.crc = 0xffffffffu;
+    send_text(fd, seq, 0, "ready %s (%llu B)", up.target, (unsigned long long)total);
+}
+
+static void handle_put_chunk(int fd, uint32_t seq, const uint8_t *p, uint32_t len)
+{
+    if (up.fd < 0) {
+        send_text(fd, seq, EBADF, "no active upload");
+        return;
+    }
+    if (up.received + len > up.expected) {
+        upload_abort();
+        send_text(fd, seq, EFBIG, "upload overflow");
+        return;
+    }
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(up.fd, p + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            int e = errno;
+            upload_abort();
+            send_text(fd, seq, (uint32_t)e, "write failed: %s", strerror(e));
+            return;
+        }
+        off += (size_t)w;
+    }
+    up.crc = crc32_update(up.crc, p, len);
+    up.received += len;
+    send_reply(fd, seq, 0, &up.received, sizeof(up.received));
+}
+
+static void handle_put_finish(int fd, uint32_t seq, const uint8_t *p, uint32_t len)
+{
+    if (up.fd < 0 || len < 4u) {
+        send_text(fd, seq, EINVAL, "no active upload or missing crc");
+        return;
+    }
+    uint32_t want_crc = 0;
+    memcpy(&want_crc, p, 4);
+    uint32_t got_crc = ~up.crc;
+    if (up.received != up.expected || got_crc != want_crc) {
+        uint64_t r = up.received, e = up.expected;
+        upload_abort();
+        send_text(fd, seq, EIO, "verify mismatch: got=%llu/%llu crc=%08x!=%08x",
+                  (unsigned long long)r, (unsigned long long)e, got_crc, want_crc);
+        return;
+    }
+    if (fchmod(up.fd, (mode_t)up.mode) < 0) {
+        int err = errno;
+        upload_abort();
+        send_text(fd, seq, (uint32_t)err, "fchmod failed: %s", strerror(err));
+        return;
+    }
+    (void)fsync(up.fd);
+    close(up.fd);
+    up.fd = -1;
+    if (rename(up.tmp, up.target) < 0) {
+        int err = errno;
+        unlink(up.tmp);
+        up.tmp[0] = '\0';
+        send_text(fd, seq, (uint32_t)err, "rename failed: %s", strerror(err));
+        return;
+    }
+    klog("hotd: installed %s (%llu B mode=%04o crc=%08x)\n",
+         up.target, (unsigned long long)up.received, up.mode, got_crc);
+    char saved[512];
+    strncpy(saved, up.target, sizeof(saved) - 1);
+    saved[sizeof(saved) - 1] = '\0';
+    uint64_t sz = up.received;
+    up.tmp[0] = '\0';
+    up.target[0] = '\0';
+    send_text(fd, seq, 0, "installed %s (%llu B crc=%08x)", saved, (unsigned long long)sz, got_crc);
+}
+
+static void handle_get_file(int fd, uint32_t seq, const uint8_t *p, uint32_t len)
+{
+    if (len < 13u) {
+        send_text(fd, seq, EINVAL, "get_file too short");
+        return;
+    }
+    uint64_t off = 0;
+    uint32_t max_len = 0;
+    memcpy(&off, p, 8);
+    memcpy(&max_len, p + 8, 4);
+    if (max_len > HOT_MAX_PAYLOAD - 8u) max_len = HOT_MAX_PAYLOAD - 8u;
+    char path[512];
+    size_t plen = len - 12u;
+    if (plen >= sizeof(path)) {
+        send_text(fd, seq, ENAMETOOLONG, "path too long");
+        return;
+    }
+    memcpy(path, p + 12, plen);
+    path[plen] = '\0';
+    int rfd = open(path, O_RDONLY);
+    if (rfd < 0) {
+        int e = errno;
+        send_text(fd, seq, (uint32_t)e, "open %s: %s", path, strerror(e));
+        return;
+    }
+    struct stat st;
+    if (fstat(rfd, &st) < 0) {
+        int e = errno;
+        close(rfd);
+        send_text(fd, seq, (uint32_t)e, "fstat: %s", strerror(e));
+        return;
+    }
+    uint64_t fsz = (uint64_t)st.st_size;
+    memcpy(rep_buf, &fsz, 8);
+    ssize_t got = 0;
+    if (max_len > 0 && off < fsz) {
+        got = pread(rfd, rep_buf + 8, max_len, (off_t)off);
+        if (got < 0) {
+            int e = errno;
+            close(rfd);
+            send_text(fd, seq, (uint32_t)e, "pread: %s", strerror(e));
+            return;
+        }
+    }
+    close(rfd);
+    send_reply(fd, seq, 0, rep_buf, (uint32_t)(8 + got));
+}
+
+static void handle_stat(int fd, uint32_t seq, const uint8_t *p, uint32_t len)
+{
+    char path[512];
+    if (len == 0 || len >= sizeof(path)) {
+        send_text(fd, seq, EINVAL, "bad path");
+        return;
+    }
+    memcpy(path, p, len);
+    path[len] = '\0';
+    struct stat st;
+    if (lstat(path, &st) < 0) {
+        int e = errno;
+        send_text(fd, seq, (uint32_t)e, "lstat %s: %s", path, strerror(e));
+        return;
+    }
+    char link_target[512] = "";
+    const char *kind = "other";
+    if (S_ISREG(st.st_mode)) kind = "file";
+    else if (S_ISDIR(st.st_mode)) kind = "dir";
+    else if (S_ISLNK(st.st_mode)) {
+        kind = "symlink";
+        ssize_t n = readlink(path, link_target, sizeof(link_target) - 1);
+        if (n > 0) link_target[n] = '\0';
+    }
+    send_text(fd, seq, 0, "type=%s mode=%04o size=%llu link=%s",
+              kind, (unsigned)(st.st_mode & 07777u), (unsigned long long)st.st_size, link_target);
+}
+
+static void handle_revert(int fd, uint32_t seq, const uint8_t *p, uint32_t len)
+{
+    char path[512];
+    if (len == 0 || len >= sizeof(path)) {
+        send_text(fd, seq, EINVAL, "bad path");
+        return;
+    }
+    memcpy(path, p, len);
+    path[len] = '\0';
+    if (strncmp(path, "/redwood/", 9) != 0) {
+        send_text(fd, seq, EINVAL, "revert only supports /redwood/ paths");
+        return;
+    }
+    char base[600];
+    snprintf(base, sizeof(base), "/private/preboot/redwood/%s", path + 9);
+    struct stat st;
+    if (lstat(base, &st) < 0) {
+        int e = errno;
+        send_text(fd, seq, (uint32_t)e, "baseline missing %s: %s", base, strerror(e));
+        return;
+    }
+    (void)unlink(path);
+    if (symlink(base, path) < 0) {
+        int e = errno;
+        send_text(fd, seq, (uint32_t)e, "symlink failed: %s", strerror(e));
+        return;
+    }
+    klog("hotd: reverted %s -> %s\n", path, base);
+    send_text(fd, seq, 0, "reverted %s -> %s", path, base);
+}
+
+static struct kinfo_proc *fetch_procs(size_t *out_count)
+{
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
+    size_t sz = 0;
+    if (sysctl(mib, 4, NULL, &sz, NULL, 0) < 0 || sz == 0) return NULL;
+    sz += sz / 4 + 4096;
+    struct kinfo_proc *kp = malloc(sz);
+    if (!kp) return NULL;
+    if (sysctl(mib, 4, kp, &sz, NULL, 0) < 0) {
+        free(kp);
+        return NULL;
+    }
+    *out_count = sz / sizeof(struct kinfo_proc);
+    return kp;
+}
+
+static void handle_ps(int fd, uint32_t seq)
+{
+    size_t count = 0;
+    struct kinfo_proc *kp = fetch_procs(&count);
+    if (!kp) {
+        send_text(fd, seq, errno ? (uint32_t)errno : EIO, "sysctl KERN_PROC_ALL failed");
+        return;
+    }
+    size_t used = 0;
+    for (size_t i = 0; i < count && used + 128 < HOT_MAX_PAYLOAD; i++) {
+        int n = snprintf((char *)rep_buf + used, HOT_MAX_PAYLOAD - used, "%d\t%d\t%.16s\n",
+                         (int)kp[i].kp_proc.p_pid, (int)kp[i].kp_eproc.e_ppid, kp[i].kp_proc.p_comm);
+        if (n > 0) used += (size_t)n;
+    }
+    free(kp);
+    send_reply(fd, seq, 0, rep_buf, (uint32_t)used);
+}
+
+static void handle_respring(int fd, uint32_t seq, const uint8_t *p, uint32_t len)
+{
+    const char *def = "backboardd SpringBoard WidgetRenderer_Default iconservicesagent";
+    char names_buf[1024];
+    if (len == 0) {
+        strncpy(names_buf, def, sizeof(names_buf) - 1);
+        names_buf[sizeof(names_buf) - 1] = '\0';
+    } else {
+        size_t n = len < sizeof(names_buf) - 1 ? len : sizeof(names_buf) - 1;
+        memcpy(names_buf, p, n);
+        names_buf[n] = '\0';
+    }
+    char *targets[32];
+    int ntargets = 0;
+    char *tok = strtok(names_buf, " \t\r\n,");
+    while (tok && ntargets < 32) {
+        targets[ntargets++] = tok;
+        tok = strtok(NULL, " \t\r\n,");
+    }
+
+    size_t count = 0;
+    struct kinfo_proc *kp = fetch_procs(&count);
+    if (!kp) {
+        send_text(fd, seq, EIO, "sysctl KERN_PROC_ALL failed");
+        return;
+    }
+    pid_t self = getpid();
+    char out[2048];
+    size_t used = 0;
+    int killed = 0;
+    for (size_t i = 0; i < count; i++) {
+        pid_t pid = kp[i].kp_proc.p_pid;
+        if (pid <= 1 || pid == self) continue;
+        for (int t = 0; t < ntargets; t++) {
+            if (strncmp(kp[i].kp_proc.p_comm, targets[t], MAXCOMLEN) == 0) {
+                int rc = kill(pid, SIGKILL);
+                int n = snprintf(out + used, sizeof(out) - used, "%s[%d]=%s ",
+                                 kp[i].kp_proc.p_comm, (int)pid, rc == 0 ? "killed" : strerror(errno));
+                if (n > 0 && used + (size_t)n < sizeof(out)) used += (size_t)n;
+                if (rc == 0) killed++;
+                break;
+            }
+        }
+    }
+    free(kp);
+    if (used == 0) snprintf(out, sizeof(out), "no matching processes");
+    klog("hotd: respring (%d killed): %s\n", killed, out);
+    send_reply(fd, seq, 0, out, (uint32_t)strlen(out));
+}
+
+static void handle_sysctl(int fd, uint32_t seq, const uint8_t *p, uint32_t len)
+{
+    char buf[1536];
+    if (len == 0 || len >= sizeof(buf)) {
+        send_text(fd, seq, EINVAL, "bad sysctl arg");
+        return;
+    }
+    memcpy(buf, p, len);
+    buf[len] = '\0';
+    char *eq = strchr(buf, '=');
+    if (eq) {
+        *eq = '\0';
+        const char *val = eq + 1;
+        if (sysctlbyname(buf, NULL, NULL, (void *)val, strlen(val)) < 0) {
+            int e = errno;
+            send_text(fd, seq, (uint32_t)e, "sysctl set %s: %s", buf, strerror(e));
+            return;
+        }
+    }
+    char out[2048];
+    size_t olen = sizeof(out) - 1;
+    if (sysctlbyname(buf, out, &olen, NULL, 0) < 0) {
+        int e = errno;
+        send_text(fd, seq, (uint32_t)e, "sysctl get %s: %s", buf, strerror(e));
+        return;
+    }
+    out[olen] = '\0';
+    send_reply(fd, seq, 0, out, (uint32_t)olen);
+}
+
+static void handle_run(int fd, uint32_t seq, const uint8_t *p, uint32_t len)
+{
+    if (len == 0 || len >= 4096u) {
+        send_text(fd, seq, EINVAL, "bad argv");
+        return;
+    }
+    char argbuf[4096];
+    memcpy(argbuf, p, len);
+    argbuf[len] = '\0';
+    char *argv[64];
+    int argc = 0;
+    size_t pos = 0;
+    while (pos < len && argc < 63) {
+        if (argbuf[pos] == '\0') { pos++; continue; }
+        argv[argc++] = argbuf + pos;
+        pos += strlen(argbuf + pos) + 1;
+    }
+    argv[argc] = NULL;
+    if (argc == 0) {
+        send_text(fd, seq, EINVAL, "empty argv");
+        return;
+    }
+
+    int pfd[2];
+    if (pipe(pfd) < 0) {
+        send_text(fd, seq, (uint32_t)errno, "pipe failed");
+        return;
+    }
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_addclose(&fa, pfd[0]);
+    posix_spawn_file_actions_adddup2(&fa, pfd[1], STDOUT_FILENO);
+    posix_spawn_file_actions_adddup2(&fa, pfd[1], STDERR_FILENO);
+    posix_spawn_file_actions_addclose(&fa, pfd[1]);
+
+    pid_t pid = 0;
+    int rc = posix_spawn(&pid, argv[0], &fa, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&fa);
+    close(pfd[1]);
+    if (rc != 0) {
+        close(pfd[0]);
+        send_text(fd, seq, (uint32_t)rc, "posix_spawn %s failed: %s", argv[0], strerror(rc));
+        return;
+    }
+
+    /* Collect up to 256 KiB output with 20s timeout */
+    size_t used = 4;
+    size_t cap = 256u * 1024u;
+    struct timeval tv0, tv1;
+    gettimeofday(&tv0, NULL);
+    for (;;) {
+        gettimeofday(&tv1, NULL);
+        long elapsed_ms = (tv1.tv_sec - tv0.tv_sec) * 1000L + (tv1.tv_usec - tv0.tv_usec) / 1000L;
+        if (elapsed_ms >= 20000L) {
+            kill(pid, SIGKILL);
+            break;
+        }
+        struct pollfd pf = { .fd = pfd[0], .events = POLLIN };
+        int pr = poll(&pf, 1, 200);
+        if (pr > 0) {
+            ssize_t r = read(pfd[0], rep_buf + used, (cap - used > 4096) ? 4096 : (cap - used));
+            if (r > 0) {
+                used += (size_t)r;
+                if (used >= cap) break;
+            } else if (r == 0) {
+                break;
+            }
+        }
+    }
+    close(pfd[0]);
+    int wstat = 0;
+    (void)waitpid(pid, &wstat, 0);
+    int32_t exit_code = WIFEXITED(wstat) ? (int32_t)WEXITSTATUS(wstat) : -WTERMSIG(wstat);
+    memcpy(rep_buf, &exit_code, 4);
+    send_reply(fd, seq, 0, rep_buf, (uint32_t)used);
+}
+
+int main(void)
+{
+    signal(SIGPIPE, SIG_IGN);
+    crc32_init();
+    start_time = time(NULL);
+    klog("hotd: starting (pid=%d, dev=%s)\n", (int)getpid(), HOT_DEV_PATH);
+
+    for (;;) {
+        int fd = open(HOT_DEV_PATH, O_RDWR);
+        if (fd < 0) {
+            sleep(1);
+            continue;
+        }
+        klog("hotd: attached %s\n", HOT_DEV_PATH);
+        for (;;) {
+            if (read_frame_magic(fd) < 0) break;
+            struct hot_req_hdr hdr;
+            memcpy(hdr.magic, "HOT1", 4);
+            if (read_exact(fd, ((uint8_t *)&hdr) + 4, sizeof(hdr) - 4) < 0) break;
+            if (hdr.payload_len > HOT_MAX_PAYLOAD) {
+                send_text(fd, hdr.seq, EMSGSIZE, "payload_len %u > max", hdr.payload_len);
+                continue;
+            }
+            if (hdr.payload_len > 0) {
+                if (read_exact(fd, req_buf, hdr.payload_len) < 0) break;
+            }
+            uint32_t calc = crc32_calc(req_buf, hdr.payload_len);
+            if (calc != hdr.payload_crc32) {
+                send_text(fd, hdr.seq, EILSEQ, "crc mismatch %08x!=%08x", calc, hdr.payload_crc32);
+                continue;
+            }
+
+            switch (hdr.op) {
+            case OP_PING:
+                send_text(fd, hdr.seq, 0, "hotd-v1 pid=%d up=%lds",
+                          (int)getpid(), (long)(time(NULL) - start_time));
+                break;
+            case OP_PUT_BEGIN:
+                handle_put_begin(fd, hdr.seq, req_buf, hdr.payload_len);
+                break;
+            case OP_PUT_CHUNK:
+                handle_put_chunk(fd, hdr.seq, req_buf, hdr.payload_len);
+                break;
+            case OP_PUT_FINISH:
+                handle_put_finish(fd, hdr.seq, req_buf, hdr.payload_len);
+                break;
+            case OP_GET_FILE:
+                handle_get_file(fd, hdr.seq, req_buf, hdr.payload_len);
+                break;
+            case OP_SYSCTL:
+                handle_sysctl(fd, hdr.seq, req_buf, hdr.payload_len);
+                break;
+            case OP_RESPRING:
+                handle_respring(fd, hdr.seq, req_buf, hdr.payload_len);
+                break;
+            case OP_REVERT:
+                handle_revert(fd, hdr.seq, req_buf, hdr.payload_len);
+                break;
+            case OP_PS:
+                handle_ps(fd, hdr.seq);
+                break;
+            case OP_RUN:
+                handle_run(fd, hdr.seq, req_buf, hdr.payload_len);
+                break;
+            case OP_BENCH_RX:
+                send_reply(fd, hdr.seq, 0, &hdr.payload_len, 4);
+                break;
+            case OP_BENCH_TX: {
+                uint32_t want = 65536u;
+                if (hdr.payload_len >= 4u) memcpy(&want, req_buf, 4);
+                if (want > HOT_MAX_PAYLOAD) want = HOT_MAX_PAYLOAD;
+                for (uint32_t i = 0; i < want; i++) rep_buf[i] = (uint8_t)(i & 0xffu);
+                send_reply(fd, hdr.seq, 0, rep_buf, want);
+                break;
+            }
+            case OP_STAT:
+                handle_stat(fd, hdr.seq, req_buf, hdr.payload_len);
+                break;
+            default:
+                send_text(fd, hdr.seq, ENOSYS, "unknown op %u", hdr.op);
+                break;
+            }
+        }
+        upload_abort();
+        close(fd);
+        sleep(1);
+    }
+    return 0;
+}

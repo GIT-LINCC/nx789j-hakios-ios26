@@ -46,7 +46,7 @@ QUSB_DOMAIN_RESULT QcomUsbDomainBuildTables(void *cpu,QUSB_U64 pa,QUSB_U32 bytes
   zero(cpu,bytes);
   p[(QUSB_DOMAIN_IOVA>>30)&511U]=(pa+4096)|3U;
   p[512+((QUSB_DOMAIN_IOVA>>21)&511U)]=(pa+8192)|3U;
-  for(i=0;i<8;i++) p[1024+i]=(dma+4096ULL*i)|LEAF_FLAGS;
+  for(i=0;i<(QUSB_DOMAIN_DMA_BYTES/4096U);i++) p[1024+i]=(dma+4096ULL*i)|LEAF_FLAGS;
   return QusbDomainOkay;
 }
 

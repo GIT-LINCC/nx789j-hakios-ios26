@@ -53,6 +53,8 @@ static void consoleLog(const char *fmt, ...) {
 }
 
 static bool turnipLibraryPath(char *path, size_t size) {
+    snprintf(path, size, "%s", "/redwood/lib/RedwoodMetal.bundle/libvulkan_freedreno.dylib");
+    if (access(path, R_OK) == 0) return true;
     Dl_info info = {};
     if (dladdr(reinterpret_cast<const void *>(&turnipLibraryPath), &info) && info.dli_fname) {
         snprintf(path, size, "%s", info.dli_fname);
@@ -61,11 +63,12 @@ static bool turnipLibraryPath(char *path, size_t size) {
             if (access(path, R_OK) == 0) return true;
         }
     }
-    snprintf(path, size, "%s", "/redwood/lib/RedwoodMetal.bundle/libvulkan_freedreno.dylib");
-    return access(path, R_OK) == 0;
+    return false;
 }
 
 static bool requestedPath(const char *name, char *path, size_t size) {
+    snprintf(path, size, "/redwood/lib/%s", name);
+    if (access(path, R_OK) == 0) return true;
     Dl_info info = {};
     if (dladdr(reinterpret_cast<const void *>(&requestedPath), &info) && info.dli_fname) {
         snprintf(path, size, "%s", info.dli_fname);
@@ -76,8 +79,7 @@ static bool requestedPath(const char *name, char *path, size_t size) {
             if (access(path, R_OK) == 0) return true;
         }
     }
-    snprintf(path, size, "/redwood/lib/%s", name);
-    return access(path, R_OK) == 0;
+    return false;
 }
 
 static bool listedClient() {

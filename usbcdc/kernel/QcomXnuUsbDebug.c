@@ -1126,7 +1126,7 @@ int qcom_usb_debug_init(void)
     }
     native.core_initialized = 1;
     {
-        static const char banner[] = "QCOM XNU USB CDC ACM v1\n";
+        static const char banner[] = "QCOM XNU USB CDC ACM v2 (dual-port)\n";
         (void)backlog_write(banner, sizeof(banner) - 1);
     }
     diag_checkpoint(QCOM_USB_DEBUG_DIAG_CORE_START);
@@ -1602,6 +1602,168 @@ size_t qcom_usb_debug_write(const void *bytes, size_t count)
     release(flags); return accepted;
 }
 void qcom_usb_debug_putc(char c) { (void)qcom_usb_debug_write(&c, 1); }
+
+/* ---- High-speed Port 1 cross-CPU lock-free SPSC rings (512 KiB each) ---- */
+#define QUD_DATA_RING_BYTES 524288u
+#define QUD_DATA_RING_MASK  (QUD_DATA_RING_BYTES - 1u)
+
+struct qud_spsc {
+    uint8_t buf[QUD_DATA_RING_BYTES];
+    uint32_t head; /* producer writes */
+    uint32_t tail; /* consumer reads */
+};
+
+static struct qud_spsc usb_data_rx_spsc;
+static struct qud_spsc usb_data_tx_spsc;
+static volatile uint32_t usb_data_ready_flag;
+static volatile uint32_t usb_data_gen_cached;
+static volatile uint64_t usb_data_burst_until;
+static qcom_usb_data_callback usb_data_on_io_cb;
+static qcom_usb_data_callback usb_data_wake_worker_cb;
+
+static void qud_fast_copy(void *dst, const void *src, size_t n)
+{
+    uint8_t *d = dst;
+    const uint8_t *s = src;
+    while (n >= 8u && (((uintptr_t)d | (uintptr_t)s) & 7u) == 0u) {
+        *(uint64_t *)(void *)d = *(const uint64_t *)(const void *)s;
+        d += 8u; s += 8u; n -= 8u;
+    }
+    while (n--) *d++ = *s++;
+}
+
+static size_t spsc_used(const struct qud_spsc *r)
+{
+    uint32_t h = __atomic_load_n(&r->head, __ATOMIC_ACQUIRE);
+    uint32_t t = __atomic_load_n(&r->tail, __ATOMIC_ACQUIRE);
+    return (size_t)(h - t);
+}
+
+static size_t spsc_free(const struct qud_spsc *r)
+{
+    return QUD_DATA_RING_BYTES - spsc_used(r);
+}
+
+static size_t spsc_push(struct qud_spsc *r, const uint8_t *src, size_t count)
+{
+    uint32_t h = __atomic_load_n(&r->head, __ATOMIC_RELAXED);
+    uint32_t t = __atomic_load_n(&r->tail, __ATOMIC_ACQUIRE);
+    uint32_t avail = QUD_DATA_RING_BYTES - (h - t);
+    uint32_t n = count < avail ? (uint32_t)count : avail;
+    if (!n) return 0;
+    uint32_t pos = h & QUD_DATA_RING_MASK;
+    uint32_t first = QUD_DATA_RING_BYTES - pos;
+    if (first > n) first = n;
+    qud_fast_copy(r->buf + pos, src, first);
+    if (n > first) qud_fast_copy(r->buf, src + first, n - first);
+    __atomic_store_n(&r->head, h + n, __ATOMIC_RELEASE);
+    return n;
+}
+
+static size_t spsc_pop(struct qud_spsc *r, uint8_t *dst, size_t count)
+{
+    uint32_t t = __atomic_load_n(&r->tail, __ATOMIC_RELAXED);
+    uint32_t h = __atomic_load_n(&r->head, __ATOMIC_ACQUIRE);
+    uint32_t avail = h - t;
+    uint32_t n = count < avail ? (uint32_t)count : avail;
+    if (!n) return 0;
+    uint32_t pos = t & QUD_DATA_RING_MASK;
+    uint32_t first = QUD_DATA_RING_BYTES - pos;
+    if (first > n) first = n;
+    qud_fast_copy(dst, r->buf + pos, first);
+    if (n > first) qud_fast_copy(dst + first, r->buf, n - first);
+    __atomic_store_n(&r->tail, t + n, __ATOMIC_RELEASE);
+    return n;
+}
+
+void qcom_usb_data_set_callbacks(qcom_usb_data_callback on_io, qcom_usb_data_callback wake_worker)
+{
+    __atomic_store_n(&usb_data_on_io_cb, on_io, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_data_wake_worker_cb, wake_worker, __ATOMIC_RELEASE);
+}
+
+size_t qcom_usb_data_read(void *bytes, size_t count)
+{
+    if (!bytes || !count) return 0;
+    size_t got = spsc_pop(&usb_data_rx_spsc, (uint8_t *)bytes, count);
+    if (got) {
+        qcom_usb_data_callback wake = __atomic_load_n(&usb_data_wake_worker_cb, __ATOMIC_ACQUIRE);
+        if (wake) wake();
+    }
+    return got;
+}
+
+size_t qcom_usb_data_write(const void *bytes, size_t count)
+{
+    if (!bytes || !count) return 0;
+    size_t put = spsc_push(&usb_data_tx_spsc, (const uint8_t *)bytes, count);
+    if (put) {
+        qcom_usb_data_callback wake = __atomic_load_n(&usb_data_wake_worker_cb, __ATOMIC_ACQUIRE);
+        if (wake) wake();
+    }
+    return put;
+}
+
+size_t qcom_usb_data_rx_pending(void) { return spsc_used(&usb_data_rx_spsc); }
+size_t qcom_usb_data_tx_free(void)    { return spsc_free(&usb_data_tx_spsc); }
+int qcom_usb_data_ready(void)         { return (int)__atomic_load_n(&usb_data_ready_flag, __ATOMIC_ACQUIRE); }
+uint32_t qcom_usb_data_generation(void) { return __atomic_load_n(&usb_data_gen_cached, __ATOMIC_ACQUIRE); }
+
+void qcom_usb_data_flush_rx(void)
+{
+    uint32_t h = __atomic_load_n(&usb_data_rx_spsc.head, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&usb_data_rx_spsc.tail, h, __ATOMIC_RELEASE);
+}
+
+/* Service Port 1 SPSC <-> DWC3 inside acquire() on boot CPU. Returns 1 if data moved. */
+static unsigned int service_data_pipe_owned(void)
+{
+    unsigned int moved = 0;
+    static uint8_t stage[32768];
+    uint32_t gen;
+    int rdy;
+    if (!native.core_initialized) return 0;
+    rdy = dwc3_data_ready(native.core);
+    gen = dwc3_data_rx_generation(native.core);
+    __atomic_store_n(&usb_data_ready_flag, rdy ? 1u : 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_data_gen_cached, gen, __ATOMIC_RELEASE);
+
+    /* Move RX: dwc3_data_read -> usb_data_rx_spsc */
+    for (;;) {
+        size_t rx_avail = dwc3_data_rx_pending(native.core);
+        size_t spsc_room = spsc_free(&usb_data_rx_spsc);
+        size_t chunk = rx_avail < spsc_room ? rx_avail : spsc_room;
+        if (chunk > sizeof(stage)) chunk = sizeof(stage);
+        if (!chunk) break;
+        size_t got = dwc3_data_read(native.core, stage, chunk);
+        if (!got) break;
+        (void)spsc_push(&usb_data_rx_spsc, stage, got);
+        moved = 1u;
+    }
+
+    /* Move TX: usb_data_tx_spsc -> dwc3_data_write (or drop stale TX if host closed Port 1) */
+    if (!rdy) {
+        uint32_t h = __atomic_load_n(&usb_data_tx_spsc.head, __ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&usb_data_tx_spsc.tail, __ATOMIC_RELAXED) != h) {
+            __atomic_store_n(&usb_data_tx_spsc.tail, h, __ATOMIC_RELEASE);
+            moved = 1u;
+        }
+    } else {
+        for (;;) {
+            size_t tx_avail = spsc_used(&usb_data_tx_spsc);
+            size_t dwc_room = dwc3_data_tx_free(native.core);
+            size_t chunk = tx_avail < dwc_room ? tx_avail : dwc_room;
+            if (chunk > sizeof(stage)) chunk = sizeof(stage);
+            if (!chunk) break;
+            size_t got = spsc_pop(&usb_data_tx_spsc, stage, chunk);
+            if (!got) break;
+            (void)dwc3_data_write(native.core, stage, got);
+            moved = 1u;
+        }
+    }
+    return moved;
+}
+
 void qcom_usb_debug_poll(void)
 {
     uint64_t flags;
@@ -1611,11 +1773,19 @@ void qcom_usb_debug_poll(void)
     size_t control_bytes_count = 0;
     int observed = 0;
     unsigned int saw_control = 0;
-    for (unsigned int iter = 0; iter < 16u; iter++) {
+    unsigned int saw_data = 0;
+    for (unsigned int iter = 0; iter < 32u; iter++) {
+        unsigned int data_moved = 0;
         observed = 0;
         control_bytes_count = 0;
         if (native.status.phase != QCOM_USB_DEBUG_ACTIVE || !acquire(&flags)) break;
         (void)poll_owned();
+        data_moved = service_data_pipe_owned();
+        if (data_moved) {
+            saw_data = 1u;
+            (void)poll_owned();
+            data_moved |= service_data_pipe_owned();
+        }
         if (__atomic_load_n(&control_enabled, __ATOMIC_ACQUIRE) &&
             native.status.phase == QCOM_USB_DEBUG_ACTIVE) {
             buffer_status_owned();
@@ -1629,13 +1799,26 @@ void qcom_usb_debug_poll(void)
         if (observed && control_bytes_count > 0u) {
             saw_control = 1u;
             control_service(control_bytes, control_bytes_count, generation, &control_status);
-        } else {
+        } else if (!data_moved) {
             break;
         }
     }
-    if (saw_control && acquire(&flags)) {
-        if (native.status.phase == QCOM_USB_DEBUG_ACTIVE) (void)poll_owned();
+    if ((saw_control || saw_data) && acquire(&flags)) {
+        if (native.status.phase == QCOM_USB_DEBUG_ACTIVE) {
+            (void)poll_owned();
+            if (service_data_pipe_owned()) {
+                saw_data = 1u;
+                (void)poll_owned();
+            }
+        }
         release(flags);
+    }
+    if (saw_data) {
+        uint64_t freq = native.status.counter_frequency;
+        if (freq)
+            __atomic_store_n(&usb_data_burst_until, counter() + freq / 20u, __ATOMIC_RELEASE);
+        qcom_usb_data_callback cb = __atomic_load_n(&usb_data_on_io_cb, __ATOMIC_ACQUIRE);
+        if (cb) cb();
     }
     struct qcom_usb_screenshot_info shot_info;
     __atomic_store_n(&control_activity,
@@ -1644,7 +1827,10 @@ void qcom_usb_debug_poll(void)
 
 int qcom_usb_debug_poll_active(void)
 {
-    return __atomic_load_n(&control_activity, __ATOMIC_ACQUIRE) != 0u;
+    uint64_t until = __atomic_load_n(&usb_data_burst_until, __ATOMIC_ACQUIRE);
+    if (until && counter() < until) return 2;
+    if (spsc_used(&usb_data_tx_spsc) > 0u) return 2;
+    return __atomic_load_n(&control_activity, __ATOMIC_ACQUIRE) != 0u ? 1 : 0;
 }
 void qcom_usb_debug_panic_prepare(void)
 {

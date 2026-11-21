@@ -136,6 +136,18 @@ void qcom_usb_debug_panic_drain(void);
  * DMA arena remains resident even after failure; no allocation is freed. */
 int qcom_usb_debug_stop(void);
 void qcom_usb_debug_get_status(struct qcom_usb_debug_status *status);
+
+/* High-speed Port 1 binary data pipe (lock-free cross-CPU SPSC rings for /dev/redwood-usb). */
+typedef void (*qcom_usb_data_callback)(void);
+void qcom_usb_data_set_callbacks(qcom_usb_data_callback on_io, qcom_usb_data_callback wake_worker);
+size_t qcom_usb_data_read(void *bytes, size_t count);
+size_t qcom_usb_data_write(const void *bytes, size_t count);
+size_t qcom_usb_data_rx_pending(void);
+size_t qcom_usb_data_tx_free(void);
+int qcom_usb_data_ready(void);
+uint32_t qcom_usb_data_generation(void);
+void qcom_usb_data_flush_rx(void);
+
 #ifdef __cplusplus
 }
 #endif

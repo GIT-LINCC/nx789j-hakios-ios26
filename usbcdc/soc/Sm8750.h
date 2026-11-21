@@ -36,7 +36,7 @@
 
 /* Development IDs inherited from m1n1, same as the other profiles. */
 #define QUD_USB_VID 0x1209u
-#define QUD_USB_PID 0x316du
+#define QUD_USB_PID 0x316eu
 #define QUD_USB_SERIAL "QcomXnuUsbDebug"
 #define QUD_USB_PRODUCT "Qualcomm XNU Debug"
 
