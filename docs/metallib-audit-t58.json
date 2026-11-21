@@ -1,0 +1,113 @@
+{
+  "cache_root": "/root/hakios-nx789j/metallib-cache",
+  "total_files": 250,
+  "status_counts": {
+    "OK": 240,
+    "NO_SLICE": 10
+  },
+  "container_counts": {
+    "mtlb": 213,
+    "agx_macho_slice": 26,
+    "other": 7,
+    "agx_macho_no_unspecialized_mtlb": 3,
+    "fat_air64": 1
+  },
+  "ok_container_counts": {
+    "mtlb": 213,
+    "agx_macho_slice": 26,
+    "fat_air64": 1
+  },
+  "total_functions_parsed": 28006,
+  "total_raw_bytes": 500205135,
+  "total_slice_bytes": 366001633,
+  "unique_slice_count": 220,
+  "duplicate_slice_bytes_all_cache": 20561554,
+  "key_poster_targets": {
+    "NTKKaleidoscopeShaders.metallib": [
+      {
+        "rel_path": "System/Library/NanoTimeKit/FaceBundles/KaleidoscopeFaceBundle.bundle/NTKKaleidoscopeShaders.metallib",
+        "container": "agx_macho_slice",
+        "raw_bytes": 235040,
+        "slice_offset": 93664,
+        "slice_bytes": 44328,
+        "functions": 6,
+        "status": "ok"
+      }
+    ],
+    "NUNICalliopeShadersCompanion.metallib": [
+      {
+        "rel_path": "System/Library/PrivateFrameworks/NanoUniverse.framework/NUNICalliopeShadersCompanion.metallib",
+        "container": "agx_macho_slice",
+        "raw_bytes": 986208,
+        "slice_offset": 234368,
+        "slice_bytes": 565452,
+        "functions": 67,
+        "status": "ok"
+      }
+    ],
+    "ShutterLiquid.metallib": [
+      {
+        "rel_path": "System/Library/PrivateFrameworks/CameraUI.framework/ShutterLiquid.metallib",
+        "container": "agx_macho_slice",
+        "raw_bytes": 24256,
+        "slice_offset": 10976,
+        "slice_bytes": 13276,
+        "functions": 2,
+        "status": "ok"
+      }
+    ]
+  },
+  "no_slice_files": [
+    {
+      "rel_path": "System/Library/Extensions/AGXMetalG18P.bundle/ei_rt.metallib",
+      "container": "other",
+      "raw_bytes": 703124
+    },
+    {
+      "rel_path": "System/Library/Extensions/AGXMetalG18P.bundle/metal_rt.metallib",
+      "container": "other",
+      "raw_bytes": 1422725
+    },
+    {
+      "rel_path": "System/Library/Extensions/AGXMetalG18P.bundle/metal_rt_precise.metallib",
+      "container": "other",
+      "raw_bytes": 46322
+    },
+    {
+      "rel_path": "System/Library/Extensions/AGXMetalG18P.bundle/raytracing_rt.metallib",
+      "container": "other",
+      "raw_bytes": 1209553
+    },
+    {
+      "rel_path": "System/Library/Extensions/AGXMetalG18P.bundle/tensor.metallib",
+      "container": "other",
+      "raw_bytes": 1000231
+    },
+    {
+      "rel_path": "System/Library/Extensions/AGXMetalG18P.bundle/tex_atomic_emu.metallib",
+      "container": "other",
+      "raw_bytes": 864380
+    },
+    {
+      "rel_path": "System/Library/Extensions/AGXMetalG18P.bundle/vft_rt.metallib",
+      "container": "other",
+      "raw_bytes": 18511
+    },
+    {
+      "rel_path": "System/Library/Frameworks/ImageIO.framework/archive.metallib",
+      "container": "agx_macho_no_unspecialized_mtlb",
+      "raw_bytes": 786848
+    },
+    {
+      "rel_path": "System/Library/PrivateFrameworks/IconRendering.framework/binary.metallib",
+      "container": "agx_macho_no_unspecialized_mtlb",
+      "raw_bytes": 20800
+    },
+    {
+      "rel_path": "System/Library/PrivateFrameworks/RenderBox.framework/archive.metallib",
+      "container": "agx_macho_no_unspecialized_mtlb",
+      "raw_bytes": 841904
+    }
+  ],
+  "parse_errors": []
+}

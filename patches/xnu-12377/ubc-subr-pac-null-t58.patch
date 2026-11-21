@@ -1,0 +1,22 @@
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -4858,7 +4858,8 @@
+ 	}
+ 
+ #if HAS_APPLE_PAC
+-	signed_monitor_obj = ptrauth_sign_unauthenticated(
++	signed_monitor_obj = (tmp_blob.csb_csm_obj == NULL) ? NULL :
++	    ptrauth_sign_unauthenticated(
+ 		tmp_blob.csb_csm_obj,
+ 		ptrauth_key_process_independent_data,
+ 		ptrauth_blend_discriminator(&blob_ro->csb_csm_obj,
+@@ -4898,7 +4899,8 @@
+ 	}
+ 
+ #if HAS_APPLE_PAC
+-	signed_entitlements = ptrauth_sign_unauthenticated(
++	signed_entitlements = (tmp_blob.csb_entitlements == NULL) ? NULL :
++	    ptrauth_sign_unauthenticated(
+ 		tmp_blob.csb_entitlements,
+ 		ptrauth_key_process_independent_data,
+ 		ptrauth_blend_discriminator(&blob_ro->csb_entitlements,
