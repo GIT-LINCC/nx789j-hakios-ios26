@@ -1,0 +1,71 @@
+{
+  "trial": "trial-58",
+  "branch": "integration/trial-58",
+  "status": "offline-built-packed-apfsck-clean (not flashed)",
+  "packed_at_utc": "2026-11-21T21:49:39Z",
+  "gpu_build_id": "65fb5cb0304e8d7b-72aceee4590b3651",
+  "trimmed_instrumented_rtlib": false,
+  "inject_conf_bytes": 854,
+  "metallib_cache_stats": {
+    "staged_entries": 70,
+    "unique_files": 67,
+    "dedup_symlinks": 3,
+    "agx_macho_sliced": 6,
+    "unique_bytes": 4784908,
+    "total_raw_bytes": 5407964,
+    "dedup_saved_bytes": 623056
+  },
+  "cmdline": "rd=md0 ufs=2 fbwidth=1216 fbheight=2688 vm_compression_limit=262144 nx789jtouch=1 touch_poll_us=2000 nx789jbuttons=1 cpus=8 bootcpu=2 dadagpu=6 dadagpu_keep=1 dadagpu_bin=0xe8 metal=1 metal_profile=1 dadascan=1 fb_hz=120 fb_threads=4 nx789j_panel_hz=120 dadacpu=3 dadacpu_khz=3000000 dadaboost=2500 dadagpu_mhz=1050 dadaboost_gpu=13 dadahot=850 dadacool=800 dadatoohot=950 dadaanyhot=1020 dadaddr=0x2000 pandora_tu_debug=nocb surf_keep_b3a8=1 qcom-usb-debug=1 qcom-usb-ctl=1 caenv=CA_DISABLE_FILTER_MERGING=1 caenv=CA_DISABLE_TILE_SHADERS=1 caenv=CA_DISABLE_INLINE_SDFS=1 epoch=1795297774 stacks=backboardd swaplog=0 sample=0 nxlog-id=hakios-stage2-trial58",
+  "artifacts": {
+    "boot.img": {
+      "size_bytes": 100663296,
+      "sha256": "8cef96720c98a24ca4793a82536fd818033ebb7799c5707269b3fbbfb3bf2038"
+    },
+    "nx789j-stage2-dsu-payload.bin": {
+      "size_bytes": 95764192,
+      "sha256": "6ed1004332cb07e7320b783e80437d0c9aa1f56732c3bce0e449df73e1540ae2"
+    },
+    "payload.json": {
+      "size_bytes": 680,
+      "sha256": "2d6608e891c6bd5effb65d2802a8a38b16ed48bb092ca25fabe5411e9b397567"
+    },
+    "root-trial58.apfs": {
+      "size_bytes": 74612736,
+      "sha256": "b7be98a5fa4d16a502ae5d11f47caf44587805c9bd3905e56fe2f4ebfa439a07"
+    },
+    "vendor_boot.img": {
+      "size_bytes": 100663296,
+      "sha256": "42fe8cb2eda655b1a98abf82450e43661b7cc6edae89747ef241d656cb5c7cd8"
+    },
+    "vendor_boot.json": {
+      "size_bytes": 414,
+      "sha256": "6b76aaf76524c1b31bf3952ca9037165294579e6b99ddea1814a51b7d683a119"
+    }
+  },
+  "staging_artifacts": {
+    "mach.development.bcm2837": {
+      "size_bytes": 21043136,
+      "sha256": "2215401f037f6673583c0b26bcb682f8e2a85ec4c74a0de308a780bedd0b62a5"
+    },
+    "RedwoodMetal": {
+      "size_bytes": 35164528,
+      "sha256": "72aceee4590b365120770e4e9cde4502f4c0724fc17af11b1b6ce8742db54f98"
+    },
+    "libvulkan_freedreno.dylib": {
+      "size_bytes": 17364016,
+      "sha256": "65fb5cb0304e8d7b3a98a8ceb63c2ca6d0d32489d9714be0711cc2ba97b858f2"
+    },
+    "libredwood26.dylib": {
+      "size_bytes": 173232,
+      "sha256": "e7b4863b3cb65a015e28020ebcbf2b58cf82f039506b9708887ae24e3c65bdc2"
+    },
+    "hotd": {
+      "size_bytes": 68944,
+      "sha256": "c26c2f7f028fc758299cfbdf2e13c75b47d676519cd2141cadb091124a71f919"
+    },
+    "init_t58": {
+      "size_bytes": 69936,
+      "sha256": "fb7db100eeed0d5f6fe0fd7609d6816f6789f63f283c0693450d19b8c2c8eaee"
+    }
+  }
+}

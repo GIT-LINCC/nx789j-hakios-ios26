@@ -37,3 +37,12 @@ Private source & patch checkpoint for running **iOS 26 (`arm64e`, XNU `12377.121
 - Slot `_b` (`boot_b`, `vendor_boot_b`) is kept strictly untouched as the stock Android fallback.
 - All experiments flash only slot `_a` with full readback SHA256 verification via `scripts/host/run_stage1_trial.py`.
 - See `docs/issue_tracker.md` for next steps (App Switcher / Photos / GT9916 touch tuning / automated UI regression).
+
+## Topic Branches & Trial-57 / Trial-58 Offline Build Summary
+
+- **`main` (`f67420f`)**: Verified hardware baseline checkpoint (`trial-56`).
+- **`feat/usb-hotd`**: Dual-CDC high-speed USB (`/dev/redwood-usb`), `/redwood/bin/hotd` live overlay daemon, and `trial-57` offline pack (`vendor_boot.img` `sha256=5f1138a85c47fea04a73a2c06706ac1961c8af3d0f4ed0be037e1739d6d04da6`).
+- **`fix/touch-gt9916`**: `hakios_nx789j_touch.c` checksum-before-ACK with 3x retries, IRQ-safe 16B bitbang chunking, 80 ms stuck-contact & jump self-healing, `UniXNU 897ea4f` 2-frame dropout retention, 8-frame quiet baseline guard, `16 ms` priority-`92` polling + host unit tests (`5/5` pass).
+- **`perf/gpu-display-stability`**: `metal2vulkan` iOS `64 MiB` shader cache default (`M2V_SHADER_CACHE_MB`), `Blend::half_float()` `Rounded` single-channel fallback (`13/13` tests pass), and `RedwoodGPU.cpp` Ring-0 3 ms cross-ring `IOSurface` sync + `16 KiB` / `96`-slot small-BO cache reuse.
+- **`fix/app-crashes-metallib`**: `ubc_subr.c` NULL `csb_entitlements`/`csb_csm_obj` PAC signing guard, `adrenometal` multi-block unspecialized `MTLB` slicer for `0xfeedfacf` AppleGPU Mach-O archives (`250` `.metallib` files / `28,006` functions audited offline with `0` parse errors), `libredwood26` + `inject.conf` poster expansion (`7` poster extensions added), and `scripts/host/symbolicate_cdc_log.py`.
+- **`integration/trial-58`**: Clean `--no-ff` integration of all 4 topic branches + `pack_trial58.py` (intra-framework & cache SHA256 relative-symlink dedup, `/redwood/gpu-build.id` IconServices cache invalidation), `apfsck -cw: clean`, `nx789j-stage2-dsu-payload.bin = 95,764,192 B`, `trial-58-input/vendor_boot.img = 100,663,296 B` (`sha256=42fe8cb2eda655b1a98abf82450e43661b7cc6edae89747ef241d656cb5c7cd8`), offline-verified pending device reconnection.
