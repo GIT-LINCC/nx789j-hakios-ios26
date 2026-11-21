@@ -1,0 +1,111 @@
+--- a/iokit/Kernel/RedwoodGPU.cpp
++++ b/iokit/Kernel/RedwoodGPU.cpp
+@@ -242,8 +242,10 @@
+  * submissions is ahead of the window server's next. (0: off.)
+  */
+ static uint32_t gGPUFairMs;
++static TUNABLE(uint32_t, gGPURingSyncMs, "gpu_ring_sync_ms", 3);
+ extern "C" void hakios_cputop_start(void);
+ static uint64_t gGPUFairWaits, gGPUFairWaited;  /* submissions that waited so, and for how long together (absolute time) */
++static uint64_t gGPURingSyncWaits, gGPURingSyncWaited;
+ static TUNABLE(uint32_t, gGPUClientSnapshot, "gpu_client_snapshot", 1);
+ static bool gGPUSaidSetIova;                    /* MSM_INFO_SET_IOVA has been refused out loud once */
+ 
+@@ -582,6 +584,7 @@
+ 	IOMemoryDescriptor *            memory;
+ 	IOMemoryMap *                   map;            /* gpu_buffer's */
+ 	MiniIOSurface *                 surface;
++	uint8_t *                       kernel;
+ 	uint64_t                        address, size;
+ 	uint32_t                        fence, flags;
+ };
+@@ -605,10 +608,10 @@
+ 	uint64_t                        address, size, since;
+ 	uint32_t                        flags;
+ };
+-#define GPU_KEPT                48
++#define GPU_KEPT                96
+ #define GPU_KEPT_BYTES          (160ull << 20)
+ #define GPU_KEPT_SECONDS        60              /* a buffer not asked for again in so long is let go */
+-#define GPU_KEEP_FROM           (256u << 10)    /* bytes: smaller ones are not worth it */
++#define GPU_KEEP_FROM           (16u << 10)     /* reuse >= 16 KiB BOs to cut wired alloc + SMMU map churn */
+ static TUNABLE(uint32_t, gGPUKeep, "gpu_keep", 1);      /* boot-arg gpu_keep=0 (a test): none kept; gpu_keep=2: kept ones cleared when given again */
+ 
+ class RedwoodGPUUserClient : public IOUserClient
+@@ -702,6 +705,7 @@
+ 		left->memory = b->memory;
+ 		left->map = b->map;
+ 		left->surface = b->surface;
++		left->kernel = b->kernel;
+ 		left->address = b->address;
+ 		left->size = b->size;
+ 		left->fence = b->fence;
+@@ -752,7 +756,7 @@
+ 			continue;
+ 		}
+ 		if (left->surface == NULL && redwood_gpu_ready() &&
+-		    keep(left->memory, NULL, left->address, left->size, left->flags)) {
++		    keep(left->memory, left->kernel, left->address, left->size, left->flags)) {
+ 			left->memory = NULL;
+ 		} else if (redwood_gpu_ready()) {
+ 			redwood_gpu_unmap(left->address, left->size);
+@@ -1387,6 +1391,44 @@
+ 		gGPUFairWaited += mach_absolute_time() - waited;
+ 	}
+ 	/*
++	 * Cross-ring compositor hazard guard: when Ring 0 (backboardd) composites an IOSurface whose
++	 * latest draw on Ring 1 (widgets/apps) is still in flight, briefly wait (<= gpu_ring_sync_ms)
++	 * so hardware preemption cannot read half-rendered tiles or stale surface contents.
++	 */
++	if (gGPURingSyncMs != 0 && !fYields && dada_gpu_rings()) {
++		uint32_t ring1_fences[16];
++		unsigned n_ring1 = 0;
++
++		for (uint32_t i = 0; i < request->nr_bos && n_ring1 < 16; i++) {
++			struct gpu_buffer * b = buffer(bos[i].handle);
++
++			if (b != NULL && b->surface != NULL) {
++				uint32_t f1 = b->surface->drawnOn[1];
++
++				if (f1 != 0 && !redwood_gpu_done(f1)) {
++					bool dup = false;
++
++					for (unsigned k = 0; k < n_ring1; k++) {
++						if (ring1_fences[k] == f1) {
++							dup = true;
++							break;
++						}
++					}
++					if (!dup) {
++						ring1_fences[n_ring1++] = f1;
++					}
++				}
++			}
++		}
++		if (n_ring1 != 0) {
++			uint64_t waited = mach_absolute_time();
++
++			(void)gpuWaitList(ring1_fences, n_ring1, MIN(gGPURingSyncMs, 250u));
++			gGPURingSyncWaits++;
++			gGPURingSyncWaited += mach_absolute_time() - waited;
++		}
++	}
++	/*
+ 	 * The GPU reads memory and writes memory. What this processor's cache holds of an IOSurface
+ 	 * (somebody has written it, or has read it, as the display's driver does, and the GPU is to
+ 	 * draw into it again) goes out of the cache now: when the surface is said to have changed
+@@ -1566,6 +1608,14 @@
+ 				    gGPUFairWaits, gGPUFairMs, gGPUFairWaits ? waited / 1000 / gGPUFairWaits : 0);
+ 				gGPUFairWaits = gGPUFairWaited = 0;
+ 			}
++			if (gGPURingSyncWaits != 0) {
++				uint64_t synced;
++
++				absolutetime_to_nanoseconds(gGPURingSyncWaited, &synced);
++				IOLog("RedwoodGPU: %llu Ring-0 compositor submits synced Ring-1 surfaces (gpu_ring_sync_ms=%u), %llu us each\n",
++				    gGPURingSyncWaits, gGPURingSyncMs, synced / 1000 / gGPURingSyncWaits);
++				gGPURingSyncWaits = gGPURingSyncWaited = 0;
++			}
+ 		}
+ 		if (gpu_va != 0) {
+ 			/*
