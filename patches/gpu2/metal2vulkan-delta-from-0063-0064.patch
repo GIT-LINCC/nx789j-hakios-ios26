@@ -1,0 +1,168 @@
+diff --git a/crates/metal2vulkan-air/src/canon/link.rs b/crates/metal2vulkan-air/src/canon/link.rs
+index 73adcb7..c237df7 100644
+--- a/crates/metal2vulkan-air/src/canon/link.rs
++++ b/crates/metal2vulkan-air/src/canon/link.rs
+@@ -578,11 +578,24 @@ fn link_in(
+         if stubs.of.contains_key(&stub) {
+             continue;
+         }
++        let by_name = linked
++            .iter()
++            .flat_map(|l| l.functions.iter())
++            .any(|f| f.resolves_references && *f.name == *symbol.0);
++        let only_one = linked
++            .iter()
++            .flat_map(|l| l.functions.iter())
++            .filter(|f| f.resolves_references)
++            .count()
++            == 1;
++        let wanted: &[u8] = &symbol.0;
+         let mut named = linked.iter().enumerate().flat_map(|(i, l)| {
+             l.functions
+                 .iter()
+                 .enumerate()
+-                .filter(|(_, f)| f.resolves_references && *f.name == *symbol.0)
++                .filter(move |(_, f)| {
++                    f.resolves_references && (*f.name == *wanted || (!by_name && only_one))
++                })
+                 .map(move |(j, f)| ((i, j), l, f))
+         });
+         let state = match (named.next(), named.next()) {
+diff --git a/crates/metal2vulkan-runtime/src/copied.rs b/crates/metal2vulkan-runtime/src/copied.rs
+index d303f93..a2767ea 100644
+--- a/crates/metal2vulkan-runtime/src/copied.rs
++++ b/crates/metal2vulkan-runtime/src/copied.rs
+@@ -2669,8 +2669,8 @@ pub(crate) fn read_pages(pages: NonNull<u8>, into: &mut [u8]) -> bool {
+     true
+ }
+ 
+-/// [`read_pages`] on macOS.
+-#[cfg(target_os = "macos")]
++/// [`read_pages`] on macOS/iOS.
++#[cfg(target_vendor = "apple")]
+ pub(crate) fn read_pages(pages: NonNull<u8>, into: &mut [u8]) -> bool {
+     unsafe extern "C" {
+         /// `<mach/mach_init.h>`: the port of this process's task.
+diff --git a/crates/metal2vulkan-runtime/src/gpu_time.rs b/crates/metal2vulkan-runtime/src/gpu_time.rs
+index 2f37982..a9be433 100644
+--- a/crates/metal2vulkan-runtime/src/gpu_time.rs
++++ b/crates/metal2vulkan-runtime/src/gpu_time.rs
+@@ -316,9 +316,9 @@ fn counter_nanos(ticks: u64) -> Option<u64> {
+ }
+ 
+ /// The host's clock.
+-#[cfg(target_os = "macos")]
++#[cfg(target_vendor = "apple")]
+ const BASE: libc::clockid_t = libc::CLOCK_UPTIME_RAW;
+-#[cfg(all(unix, not(target_os = "macos")))]
++#[cfg(all(unix, not(target_vendor = "apple")))]
+ const BASE: libc::clockid_t = libc::CLOCK_MONOTONIC_RAW;
+ 
+ /// `clock` now, in nanoseconds.
+diff --git a/crates/metal2vulkan-runtime/src/host_memory.rs b/crates/metal2vulkan-runtime/src/host_memory.rs
+index 7d52695..7eac078 100644
+--- a/crates/metal2vulkan-runtime/src/host_memory.rs
++++ b/crates/metal2vulkan-runtime/src/host_memory.rs
+@@ -915,7 +915,7 @@ pub(super) fn mapped_writable(start: u64, end: u64) -> bool {
+ }
+ 
+ /// [`mapped_writable`] on macOS ([`mapped_with`]).
+-#[cfg(target_os = "macos")]
++#[cfg(target_vendor = "apple")]
+ pub(super) fn mapped_writable(start: u64, end: u64) -> bool {
+     mapped_with(start, end, libc::VM_PROT_WRITE)
+ }
+@@ -925,7 +925,7 @@ pub(super) fn mapped_writable(start: u64, end: u64) -> bool {
+ /// there frees or remaps memory under a no-copy buffer it still holds (Core Animation's render
+ /// server, whose buffers outlive their memory in its caches), which Metal keeps no address of
+ /// after it wired the pages.
+-#[cfg(target_os = "macos")]
++#[cfg(target_vendor = "apple")]
+ pub(super) fn reachable_now(start: u64, end: u64, writes: bool) -> bool {
+     let needs = match writes {
+         true => libc::VM_PROT_READ | libc::VM_PROT_WRITE,
+@@ -935,14 +935,14 @@ pub(super) fn reachable_now(start: u64, end: u64, writes: bool) -> bool {
+ }
+ /// [`reachable_now`] off macOS: the pages stay mapped until their release runs
+ /// (`HostMemory::new`), and no comparison asks.
+-#[cfg(not(target_os = "macos"))]
++#[cfg(not(target_vendor = "apple"))]
+ pub(super) fn reachable_now(_start: u64, _end: u64, _writes: bool) -> bool {
+     true
+ }
+ /// Whether the regions of this task over `[start, end)` cover it without a gap, each with all of
+ /// the protection `needs` now (`mach_vm_region`, `VM_REGION_BASIC_INFO_64`); `false` where the
+ /// kernel answers no region.
+-#[cfg(target_os = "macos")]
++#[cfg(target_vendor = "apple")]
+ fn mapped_with(start: u64, end: u64, needs: libc::vm_prot_t) -> bool {
+     unsafe extern "C" {
+         /// `<mach/mach_init.h>`: the port of this process's task.
+@@ -1067,7 +1067,7 @@ pub(super) fn section_pages(start: u64, end: u64) -> bool {
+ 
+ /// [`mapped_writable`] where the runtime does not ask the system for its mappings: `false` (and no
+ /// copy is made here: the runtime reads no caller's page, [`mapped_readable`]).
+-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
++#[cfg(not(any(target_os = "linux", target_vendor = "apple", windows)))]
+ pub(super) fn mapped_writable(_start: u64, _end: u64) -> bool {
+     false
+ }
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 688a996..f7a2f8a 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -227,13 +227,25 @@ fn small_block(bytes: u64) -> bool {
+ /// with none made before a placement ([`Memory::small`]), a device and its first command queue
+ /// take 2 to 3 MiB. More blocks are made of a small heap than of a large one for the same
+ /// placements, each a `vkAllocateMemory` (docs/FAST-PATHS.md).
++fn block_bytes_cap() -> u64 {
++    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    *BYTES.get_or_init(|| {
++        std::env::var("M2V_BLOCK_MB")
++            .ok()
++            .and_then(|v| v.parse::<u64>().ok())
++            .filter(|&mb| (1..=256).contains(&mb))
++            .map_or(BLOCK_BYTES, |mb| mb << 20)
++    })
++}
++
+ pub(super) fn pooled_block_bytes(heap: u64, max_allocation: u64) -> u64 {
+     let share = heap / BLOCK_HEAP_SHARE;
+     let power = match share {
+         0 => 0,
+         share => 1 << share.ilog2(),
+     };
+-    (power.clamp(LEAST_BLOCK_BYTES, BLOCK_BYTES)).min(max_allocation.max(1))
++    let cap = BLOCK_BYTES.min(block_bytes_cap());
++    (power.clamp(LEAST_BLOCK_BYTES, cap)).min(max_allocation.max(1))
+ }
+ 
+ /// The empty pooled blocks a pool keeps for its next placements whatever its heap's budget
+diff --git a/crates/metal2vulkan/src/pipeline/compile.rs b/crates/metal2vulkan/src/pipeline/compile.rs
+index 8a01dab..cc7e8ea 100644
+--- a/crates/metal2vulkan/src/pipeline/compile.rs
++++ b/crates/metal2vulkan/src/pipeline/compile.rs
+@@ -1934,6 +1934,23 @@ pub(crate) fn linked_modules(
+         Ok::<(), Error>(())
+     };
+     refs(abi, &mut queue, m)?;
++    // dada: fallback when RenderBox links a single resolving function whose name differs from the stub.
++    {
++        let resolving: Vec<&LinkedSource<'_>> = linked
++            .iter()
++            .filter(|s| s.key.list.resolves_references())
++            .collect();
++        let any_name_matched = queue.iter().any(|r| match r {
++            Reach::Name(n) => resolving.iter().any(|s| s.key.link_name().as_bytes() == &**n),
++            Reach::Table(_) => false,
++        });
++        let has_name_ref = queue.iter().any(|r| matches!(r, Reach::Name(_)));
++        if resolving.len() == 1 && has_name_ref && !any_name_matched {
++            let ln = resolving[0].key.link_name().as_bytes();
++            m.charge(std::mem::size_of::<Reach>() + ln.len())?;
++            queue.push_back(Reach::Name(ln.into()));
++        }
++    }
+     while let Some(reach) = queue.pop_front() {
+         m.tick(1)?;
+         if let Reach::Name(name) = &reach {

@@ -1,0 +1,440 @@
+diff --git a/NativeAdrenoMetalPlugin.mm b/NativeAdrenoMetalPlugin.mm
+index ee72363..e3e95e5 100644
+--- a/NativeAdrenoMetalPlugin.mm
++++ b/NativeAdrenoMetalPlugin.mm
+@@ -9,6 +9,9 @@
+ // own GPU plugin.
+ #import <Foundation/Foundation.h>
+ #include <string>
++#include <mutex>
++#include <stdarg.h>
++#include <fcntl.h>
+ #include <sys/stat.h>
+ #include <dirent.h>
+ #include <sys/mount.h>
+@@ -69,9 +72,13 @@ static bool requestedPath(const char *name, char *path, size_t size) {
+     snprintf(path, size, "%s", info.dli_fname);
+     // The bundle's executable: <dir>/NativeAdrenoMetal.bundle/NativeAdrenoMetal (iOS) or
+     // <dir>/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal (macOS).
+-    char *bundle = strstr(path, "/NativeAdrenoMetal.bundle/");
+-    if (!bundle) return false;
+-    snprintf(bundle + 1, size - size_t(bundle + 1 - path), "%s", name);
++    char *bundle = strstr(path, "/RedwoodMetal.bundle/");
++    if (!bundle) bundle = strstr(path, "/NativeAdrenoMetal.bundle/");
++    if (bundle) {
++        snprintf(bundle + 1, size - size_t(bundle + 1 - path), "%s", name);
++        if (access(path, R_OK) == 0) return true;
++    }
++    snprintf(path, size, "/redwood/lib/%s", name);
+     return access(path, R_OK) == 0;
+ }
+ static bool requested() {
+@@ -192,67 +199,124 @@ static void *streamTelemetry(void *arg) {
+     return nullptr;
+ }
+ static unsigned gClientPort;
+-static void clientFailure(unsigned port, const char *step, const char *detail) {
+-    if (Gpu *gpu = makeGpu(port)) {
+-        // The row holds 63 characters: the common prefix goes, and a long reason keeps its start (what was refused) and its end (why).
+-        if (!detail) detail = "";
+-        if (!strncmp(detail, "native-metal: ", 14)) detail += 14;
+-        char shown[48];
+-        const size_t length = strlen(detail);
+-        if (length <= 46) strlcpy(shown, detail, sizeof shown);
+-        else snprintf(shown, sizeof shown, "%.18s~%s", detail, detail + length - 27);
+-        char text[64];
+-        snprintf(text, sizeof text, "%.14s %s", step, shown);
+-        streamText(*gpu, text);
+-        // A refusal's text is what says why a client ends (iconservicesagent's pipeline refusal showed 18 characters of it): the rest of it
+-        // follows in rows of its own, up to six, each 46 characters.
+-        if (!strcmp(step, "problem") && length > 46)
+-            for (unsigned part = 1, at = 46; part <= 6 && at < length; ++part, at += 46) {
+-                // The log keeps the latest text row only: each part follows the one before it by 4 s so a sample catches every one.
+-                std::string row = "problem" + std::to_string(part) + " " + std::string(detail + at).substr(0, 46);
+-                auto *target = gpu;
+-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, int64_t(part) * 4 * NSEC_PER_SEC),
+-                               dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{streamText(*target, row.c_str());});
+-            }
++static bool listedClient() {
++    char path[1024];
++    if (!requestedPath("NativeAdrenoMetal.clients", path, sizeof path)) return true;
++    FILE *f = fopen(path, "r");
++    if (!f) return true;
++    const char *me = getprogname();
++    char line[128];
++    bool ok = false;
++    while (fgets(line, sizeof line, f)) {
++        line[strcspn(line, "\r\n")] = 0;
++        if (!line[0] || line[0] == '#') continue;
++        if (!strcmp(line, "*") || (me && !strcmp(line, me))) { ok = true; break; }
+     }
++    fclose(f);
++    return ok;
++}
++static void consoleLog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
++static void consoleLog(const char *fmt, ...) {
++    char text[512];
++    va_list ap;
++    va_start(ap, fmt);
++    int n = vsnprintf(text, sizeof text, fmt, ap);
++    va_end(ap);
++    if (n <= 0) return;
++    if ((size_t)n >= sizeof text) n = (int)(sizeof text - 1);
++    if (int fd = open("/dev/console", O_WRONLY); fd >= 0) { (void)write(fd, text, (size_t)n); close(fd); }
++    NSLog(@"%s", text);
++}
++static void clientFailure(unsigned port, const char *step, const char *detail) {
++    (void)port;
++    consoleLog("gpu2-metal[%s %d]: %s %s\n", getprogname(), getpid(), step ? step : "", detail ? detail : "");
+ }
+ static id clientDevice(unsigned port) {
++    if (!listedClient()) return nil;
++    static std::mutex gClientOpenLock;
++    static id gClientDevice;
++    std::lock_guard<std::mutex> hold(gClientOpenLock);
++    if (gClientDevice) return gClientDevice;
++
++    const char *me = getprogname() ?: "";
++    const bool isRenderServer = !strcmp(me, "backboardd");
++    const bool big = isRenderServer || !strcmp(me, "SpringBoard");
++
++    setenv("MESA_LOG_FILE", "/dev/console", 0);
++    setenv("M2V_BLOCK_MB", big ? "16" : "8", 0);
++    if (isRenderServer) {
++        setenv("CA_DISABLE_FRAMEBUFFER_COMPRESSION", "1", 1);
++        setenv("CA_DISPLAY_EDR_HEADROOM", "1", 1);
++        setenv("CA_FP16_MIN_HEADROOM", "1e30", 1);
++        setenv("CA_ALLOW_EDR_MIRRORING", "0", 1);
++        CFPreferencesSetAppValue(CFSTR("CAEnableFramebufferCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
++    }
++    CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
++    if (strstr(me, "Poster")) {
++        setenv("NB_MIN_COMMIT_MS", "100", 0);
++    }
++
+     char turnip[1024];
+-    if (!turnip::libraryPath(turnip, sizeof turnip) || access(turnip, R_OK) != 0) {clientFailure(port, "no-turnip", ""); return nil;}
++    if (!turnip::libraryPath(turnip, sizeof turnip) || access(turnip, R_OK) != 0) {
++        clientFailure(port, "no-turnip", turnip);
++        return nil;
++    }
+     uint64_t registryID = 0;
+     if (void *iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW | RTLD_LOCAL)) {
+         if (auto retain = (int (*)(unsigned))dlsym(iokit, "IOObjectRetain")) retain(port);
+         if (auto entryID = (int (*)(unsigned, uint64_t *))dlsym(iokit, "IORegistryEntryGetRegistryEntryID")) entryID(port, &registryID);
+     }
+-    // IOSurfaces this GPU reads or writes must be plain rows, as in the render server.
+-    CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
+-#if TARGET_OS_OSX
+-    if (geteuid() == 0 && getenv("NATIVE_METAL_PRIMER")) {
+-        const std::string root = systemcache::writerDirectory();
+-        if (root.empty()) return nil;
+-        native_bridge_metal_system_cache(nullptr, nullptr, 0, true);
+-        return native_bridge_metal_open(turnip, root.c_str(), registryID, nullptr);
++
++    char candidates[4][512] = {};
++    const char *rwShared = "/private/var/mobile/Library/Caches/com.redwood.m2v-shared/";
++    if (getuid() == 501 && !(getenv("NB_SHARED_CACHE") && !strcmp(getenv("NB_SHARED_CACHE"), "0"))) {
++        bool allowed = true;
++        if (sandbox_check(getpid(), nullptr, 0) == 1 &&
++            sandbox_check(getpid(), "file-write-create", 1 | 0x40000000, "/private/var/mobile/Library/Caches/com.redwood.m2v-shared/.probe") != 0)
++            allowed = false;
++        if (allowed) {
++            mkdir("/private/var/mobile/Library/Caches", 0755);
++            mkdir(rwShared, 0700);
++            if (access(rwShared, W_OK) == 0) strlcpy(candidates[0], rwShared, sizeof candidates[0] - 16);
++        }
+     }
+-#endif
+-    char candidates[3][512] = {};
+-    if (!confstr(_CS_DARWIN_USER_CACHE_DIR, candidates[0], sizeof candidates[0] - 16)) candidates[0][0] = 0;
+-    if (!confstr(_CS_DARWIN_USER_TEMP_DIR, candidates[1], sizeof candidates[1] - 16)) candidates[1][0] = 0;
+-    strlcpy(candidates[2], sharedShaderCacheDirectory().c_str(), sizeof candidates[2]);
++    strlcpy(candidates[1], sharedShaderCacheDirectory().c_str(), sizeof candidates[1]);
++    if (!confstr(_CS_DARWIN_USER_CACHE_DIR, candidates[2], sizeof candidates[2] - 32)) candidates[2][0] = 0;
++    if (!confstr(_CS_DARWIN_USER_TEMP_DIR, candidates[3], sizeof candidates[3] - 16)) candidates[3][0] = 0;
++
+     id device = nil;
+     const char *lastError = "";
+     unsigned usable = 0;
+-    for (unsigned i : {2u, 0u, 1u}) {
+-        if (device) break;
++    for (unsigned i = 0; i < 4 && !device; ++i) {
+         if (!candidates[i][0]) continue;
+-        // In the user cache directory the cache sits inside Metal's own shader cache directory (com.apple.metal): a sandboxed process may
+-        // write there whenever its profile lets Metal cache shaders at all (macOS iconservicesagent: its profile allows METAL_CACHE_PATH
+-        // and denied every write to <cache>/m2v, so each of its launches compiled every pipeline again and it was killed at its memory
+-        // limit within seconds).
+-        if (i == 0) {strlcat(candidates[i], "com.apple.metal", sizeof candidates[i]); mkdir(candidates[i], 0700); strlcat(candidates[i], "/", sizeof candidates[i]);}
+-        if (i != 2) strlcat(candidates[i], "m2v", sizeof candidates[i]);
++        if (i == 2) {
++            strlcat(candidates[i], "com.apple.metal", sizeof candidates[i]);
++            mkdir(candidates[i], 0700);
++            strlcat(candidates[i], "/", sizeof candidates[i]);
++        }
++        if (i != 1) strlcat(candidates[i], "m2v", sizeof candidates[i]);
+         mkdir(candidates[i], 0700);
+         if (access(candidates[i], W_OK) != 0) continue;
+         ++usable;
++        {
++            std::string mesa = std::string(candidates[i]) + "/mesa";
++            mkdir(mesa.c_str(), 0700);
++            setenv("MESA_SHADER_CACHE_DIR", mesa.c_str(), 1);
++            setenv("MESA_SHADER_CACHE_MAX_SIZE", "256M", 0);
++        }
++        bool importNow = big;
++        if (i == 0) {
++            const std::string mark = std::string(candidates[i]) + "/imported";
++            const int fd = open(mark.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0600);
++            importNow = fd >= 0;
++            if (fd >= 0) close(fd);
++        }
++        if (importNow) {
++            if (char pack[1024]; requestedPath("NativeAdrenoMetal.m2vpack", pack, sizeof pack)) {
++                const int imported = cacheexport::importPack(pack, candidates[i]);
++                NSLog(@"gpu2-metal: pipeline pack: %d files into %s", imported, candidates[i]);
++            }
++        }
+         @try {
+             device = native_bridge_metal_open(turnip, candidates[i], registryID, nullptr);
+         } @catch (NSException *exception) {
+@@ -260,10 +324,11 @@ static id clientDevice(unsigned port) {
+             lastError = "exception";
+         }
+         if (!device && !lastError[0]) lastError = nmb_last_error();
++        if (device) gCacheDirectory = candidates[i];
+     }
+     if (!device && !usable) {
+         setenv("METAL2VULKAN_SHADER_CACHE_OPTIONAL", "1", 1);
+-        const char *path = candidates[0][0] ? candidates[0] : candidates[1][0] ? candidates[1] : "/var/mobile/tmp/m2v";
++        const char *path = candidates[2][0] ? candidates[2] : candidates[3][0] ? candidates[3] : "/var/mobile/tmp/m2v";
+         @try {
+             device = native_bridge_metal_open(turnip, path, registryID, nullptr);
+         } @catch (NSException *exception) {
+@@ -272,16 +337,68 @@ static id clientDevice(unsigned port) {
+         }
+         if (!device && !lastError[0]) lastError = nmb_last_error();
+     }
+-    if (!device) clientFailure(port, usable ? "no-device" : "no-cachedir", lastError);
+-    // The client's first problem, once, on the same text line, sent from the thread that hit it: WidgetRenderer crashed on a nil render
+-    // encoder with no reason anywhere readable (its own log lines need the plugin's format strings, which the device does not keep), and a
+-    // once-a-second reader never ran before the crash (i568).
+-    if (device) {
+-        gClientPort = port;
+-        native_bridge_metal_problem_hook = [](const char *problem) {clientFailure(gClientPort, "problem", problem);};
+-        char problem[200] = {};
+-        if (native_bridge_metal_first_problem(problem, sizeof problem) && problem[0]) clientFailure(port, "problem", problem);
++    if (!device) {
++        clientFailure(port, usable ? "no-device" : "no-cachedir", lastError);
++        return nil;
++    }
++
++    if (void *library = dlopen(turnip, RTLD_NOW | RTLD_NOLOAD)) {
++        if (auto note = (void (*)(uint32_t, const void *, uint64_t))dlsym(library, "tu_darwin_note_surface"))
++            native_bridge_metal_set_surface_note(note);
++        if (auto lost = (const char *(*)(void))dlsym(library, "tu_darwin_lost_reason"))
++            native_bridge_metal_set_lost_reason(lost);
++    }
++
++    native_bridge_metal_problem_hook = [](const char *problem) {
++        consoleLog("gpu2-metal[%s %d]: first-problem: %s\n", getprogname(), getpid(), problem ? problem : "");
++    };
++    char problem[200] = {};
++    if (native_bridge_metal_first_problem(problem, sizeof problem) && problem[0])
++        consoleLog("gpu2-metal[%s %d]: first-problem: %s\n", getprogname(), getpid(), problem);
++
++    if (isRenderServer) {
++        consoleLog("redwood-metal: backboardd opened AdrenoMetal cc0a4e8 + m2v R2507 (cache=%s TU_DEBUG=%s)\n",
++                   gCacheDirectory.c_str(), getenv("TU_DEBUG") ?: "");
++        static std::string gTurnipPath = turnip;
++        pthread_t mon;
++        if (pthread_create(&mon, nullptr, [](void *) -> void * {
++                pthread_setname_np("redwood-metal-telemetry");
++                auto turnipStats = (size_t (*)(char *, size_t))nullptr;
++                if (void *lib = dlopen(gTurnipPath.c_str(), RTLD_NOW | RTLD_NOLOAD))
++                    turnipStats = (size_t (*)(char *, size_t))dlsym(lib, "tu_render_mode_stats");
++                static char buf[4096];
++                for (unsigned round = 0; round < 12; ++round) {
++                    sleep(15);
++                    if (turnipStats) {
++                        buf[0] = 0;
++                        turnipStats(buf, sizeof buf);
++                        if (buf[0]) consoleLog("redwood-metal B%u turnip: %s\n", round, buf);
++                    }
++                    uint64_t ws[10] = {};
++                    if (native_bridge_metal_work_stats(ws)) {
++                        consoleLog("redwood-metal W%u work: %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu\n", round,
++                                   (unsigned long long)ws[0], (unsigned long long)ws[1], (unsigned long long)ws[2],
++                                   (unsigned long long)ws[3], (unsigned long long)ws[4], (unsigned long long)ws[5],
++                                   (unsigned long long)ws[6], (unsigned long long)ws[7], (unsigned long long)ws[8],
++                                   (unsigned long long)ws[9]);
++                    }
++                    if ((round % 2) == 1) {
++                        buf[0] = 0;
++                        native_bridge_metal_telemetry(buf, sizeof buf);
++                        unsigned lines = 0;
++                        for (char *line = buf, *end; *line && lines < 18; line = end, ++lines) {
++                            end = strchr(line, '\n');
++                            if (end) *end++ = 0; else end = line + strlen(line);
++                            consoleLog("redwood-metal T%u %s\n", round / 2, line);
++                        }
++                    }
++                }
++                return nullptr;
++            }, nullptr) == 0)
++            pthread_detach(mon);
+     }
++
++    gClientDevice = device;
+     return device;
+ }
+ #if TARGET_OS_OSX
+@@ -717,7 +834,20 @@ static id deviceForPort(unsigned port) {
+     self = [super init];
+     if (!self || !port) return nil;
+ #endif
+-    if (publish::requested()) return publish::deviceForPort(port);
++    {
++        static char chosen[128];
++        const char *flags = "nocb";
++        char args[1024] = {};
++        size_t size = sizeof args - 1;
++        if (sysctlbyname("kern.bootargs", args, &size, nullptr, 0) == 0) {
++            if (const char *at = strstr(args, "pandora_tu_debug=")) {
++                snprintf(chosen, sizeof chosen, "%.*s", (int)strcspn(at + 17, " "), at + 17);
++                flags = chosen;
++            }
++        }
++        setenv("TU_DEBUG", flags, 0);
++    }
++    return publish::clientDevice(port);
+     static bool attempted;
+     if (attempted) return nil;
+     attempted = true;
+diff --git a/NativeBridgeMetalFrontend.h b/NativeBridgeMetalFrontend.h
+index 380b11c..8d870c7 100644
+--- a/NativeBridgeMetalFrontend.h
++++ b/NativeBridgeMetalFrontend.h
+@@ -9,6 +9,9 @@ extern "C" {
+ // Opens the process's one device: loader exports vkGetInstanceProcAddr (Turnip), cache is a writable shader-cache directory, registryID is the
+ // accelerator service's registry entry. missing (may be null) is told the class and selector of every unimplemented call.
+ id native_bridge_metal_open(const char *loader, const char *cache, uint64_t registryID, void (*missing)(const char *, const char *));
++// dada/RedwoodGPU: Turnip surface ID table (tu_darwin_note_surface) and device-lost reason (tu_darwin_lost_reason).
++void native_bridge_metal_set_surface_note(void (*note)(uint32_t, const void *, uint64_t));
++void native_bridge_metal_set_lost_reason(const char *(*reason)(void));
+ // The system shader cache (SharedShaderCache.h), named before native_bridge_metal_open. A reader passes the layer's directory and the
+ // user ids whose files it trusts there: its device then asks that directory, read only and by the layer's owner and mode rules, for
+ // what its own cache lacks. The process that fills the layer passes writer true and opens its device in the layer's directory: what
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index df72c78..8d2a13e 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -57,6 +57,10 @@
+ extern "C" void sys_dcache_flush(void *start, size_t length);
+ 
+ static NmbDevice *gDevice;
++static void (*gSurfaceNote)(uint32_t,const void *,uint64_t);
++extern "C" void native_bridge_metal_set_surface_note(void (*note)(uint32_t,const void *,uint64_t)) {gSurfaceNote=note;}
++static const char *(*gLostReason)(void);
++extern "C" void native_bridge_metal_set_lost_reason(const char *(*reason)(void)) {gLostReason=reason;}
+ static std::string gLoaderPath;   // the Turnip library the runtime loaded (its own handle is local to it)
+ static id gDeviceObject;
+ static bool (*gFrameTransport)(uint32_t,const void *,uint32_t);
+@@ -1097,7 +1101,7 @@ static void releaseBlock(void *context,void *pointer,uint64_t length) {
+  DetailSpan timing(6,(uintptr_t)pointer,blockInvoke((__bridge id)context),true);
+  void (^deallocator)(void *,NSUInteger)=(__bridge_transfer void (^)(void *,NSUInteger))context;deallocator(pointer,(NSUInteger)length);
+ }
+-static void releaseSurface(void *context,void *,uint64_t) {DetailSpan timing(7,(uintptr_t)context);gSurfaceImportsReleased++;CFRelease((IOSurfaceRef)context);}
++static void releaseSurface(void *context,void *pointer,uint64_t length) {DetailSpan timing(7,(uintptr_t)context);gSurfaceImportsReleased++;if(gSurfaceNote && pointer)gSurfaceNote(0,pointer,length);CFRelease((IOSurfaceRef)context);}
+ @implementation NBBuffer {
+  uint8_t _purgeCounted;   // which of gPurgeable[3] and [4] counts its bytes (0: neither)
+ }
+@@ -1123,6 +1127,8 @@ static void releaseSurface(void *context,void *,uint64_t) {DetailSpan timing(7,(
+  return notePurgeable(0,nmb_buffer_set_purgeable_state(_handle,state),state,[self allocatedSize],_purgeCounted,"buffer");
+ }
+ - (NSUInteger)allocatedSize {return nmb_buffer_length(_handle);}
++- (void *)virtualAddress {return nmb_buffer_contents(_handle);}
++- (NSUInteger)bufferOffset {return 0;}
+ - (IOSurfaceRef)iosurface {return nullptr;}   // a buffer is never the backing of a surface here (surfaces back textures)
+ NB_RESOURCE_SPI
+ @end
+@@ -1241,8 +1247,10 @@ static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) {
+  NBBuffer *buffer=key?[gSurfaceImports objectForKey:key]:nil;
+  if(buffer){if(key)holdImport(value.identity,value.address,value.bytes,buffer,gone);return buffer;}
+  // The surface keeps its CPU mapping (the imported pages) until the import is freed.
++ // RedwoodGPU imports IOSurfaces by surface ID via Turnip tu_darwin_note_surface.
++ if(gSurfaceNote && value.identity)gSurfaceNote((uint32_t)value.identity,base,bytes);
+  NmbBuffer *handle=nmb_buffer_new_no_copy_releasing(gDevice,base,bytes,MTLResourceStorageModeShared,releaseSurface,(void *)CFRetain(surface));
+- if(!handle){CFRelease(surface);NBLOG(@"native-metal: surface import refused: %@",lastError());return nil;}
++ if(!handle){if(gSurfaceNote)gSurfaceNote(0,base,bytes);CFRelease(surface);NBLOG(@"native-metal: surface import refused: %@",lastError());return nil;}
+  gSurfaceImportsMade++;buffer=[NBBuffer new];buffer.handle=handle;buffer.options=MTLResourceStorageModeShared;buffer.importedSurface=surface;
+  if(key) {
+   // Associations whose import is gone are pruned whenever the table has doubled since the last pruning; a live one is never evicted.
+@@ -1376,6 +1384,7 @@ static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out)
+ }
+ - (BOOL)purgeHold:(BOOL)hold {if(hold)return nmb_texture_hold(_handle);nmb_texture_unhold(_handle);return NO;}
+ - (NSUInteger)allocatedSize {return nmb_texture_allocated_size(_handle);}
++- (void *)virtualAddress {return _buffer?(uint8_t *)[_buffer contents]+_offset:nullptr;}
+ - (BOOL)isAliasable {return nmb_texture_is_aliasable(_handle);}
+ - (void)makeAliasable {if(!nmb_texture_make_aliasable(_handle))NBLOG(@"native-metal: texture makeAliasable: %@",lastError());}
+ - (MTLTextureSwizzleChannels)swizzle {
+@@ -3650,8 +3659,19 @@ static char kUserDictionaryKey;
+  if(queue)dispatch_async(queue,run);else run();
+  frontStage(traceNumber,self.commitIndex,14);
+ }
++static uint64_t nbMinCommitUs() {
++ static const uint64_t us=[]{const char *v=getenv("NB_MIN_COMMIT_MS");return v?(uint64_t)strtoull(v,nullptr,10)*1000:0;}();
++ return us;
++}
+ - (void)commit {
+  if(self.committed){NBLOG(@"native-metal: commit twice");return;}
++ if(const uint64_t gap=nbMinCommitUs()) {
++  static std::mutex paced;static uint64_t lastUs;
++  std::lock_guard<std::mutex> lock(paced);
++  const uint64_t now=nowUs();
++  if(lastUs && now-lastUs<gap)usleep((useconds_t)(gap-(now-lastUs)));
++  lastUs=nowUs();
++ }
+  self.committed=YES;
+  self.committedUs=nowUs();
+  commitCpu=threadCpuUs();commitTid=threadIdLow();
+@@ -4680,6 +4700,7 @@ static void fillBaseLimits(id device);
+  NBBuffer *buffer=[NBBuffer new];buffer.handle=handle;buffer.options=options;return (id<MTLBuffer>)buffer;
+ }
+ - (id<MTLBuffer>)newBufferWithBytesNoCopy:(void *)pointer length:(NSUInteger)length options:(MTLResourceOptions)options deallocator:(void (^)(void *,NSUInteger))deallocator {
++ if(gSurfaceNote && pointer)gSurfaceNote(0,pointer,(uint64_t)length);
+  void *context=deallocator?(__bridge_retained void *)[deallocator copy]:nullptr;
+  NmbBuffer *handle=nmb_buffer_new_no_copy_releasing(gDevice,pointer,length,options,context?releaseBlock:nullptr,context);
+  if(!handle) {
+@@ -4721,7 +4742,18 @@ static void fillBaseLimits(id device);
+  if(start<(uintptr_t)base || start-(uintptr_t)base>=allocation || !row){refuseSurface(3,surface,d,plane,start-(uintptr_t)base,row);return nil;}
+  const size_t bytes=(allocation+page-1)&~(page-1);
+  NBBuffer *buffer=surfaceBuffer(surface,base,bytes);if(!buffer){refuseSurface(4,surface,d,plane,start-(uintptr_t)base,row);return nil;}
+- NBTexture *texture=planes>=2?textureOnSurface(buffer,d,surface,plane,start-(uintptr_t)base,row):textureOnBuffer(buffer,d,start-(uintptr_t)base,row,true);
++ NBTexture *texture=nil;
++ if(planes<2 && plane==0 && (d.pixelFormat==550 || d.pixelFormat==551)) {
++  const size_t w=IOSurfaceGetWidth(surface),h=IOSurfaceGetHeight(surface),offset=start-(uintptr_t)base;
++  const size_t alpha=offset+row*h,alphaRow=h && allocation>alpha?(allocation-alpha)/h:0;
++  NmbTextureDescriptor descriptor;
++  if(w && alphaRow>=w && textureDescriptor(d,&descriptor)) {
++   NmbTexture *handle=nmb_texture_new_on_surface(buffer.handle,&descriptor,offset,row,0x62336138,0,w,h,alpha,alphaRow);
++   if(handle){texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
++    texture.buffer=buffer;texture.offset=offset;texture.rowBytes=row;}
++  }
++ }
++ if(!texture)texture=planes>=2?textureOnSurface(buffer,d,surface,plane,start-(uintptr_t)base,row):textureOnBuffer(buffer,d,start-(uintptr_t)base,row,true);
+  if(!texture){refuseSurface(5,surface,d,plane,start-(uintptr_t)base,row);return nil;}
+  if(gLogTextures)logTexture("iosurface",d,surface,plane,base,start-(uintptr_t)base,row,texture!=nil);
+  gSurfaceTextures++;texture.surface=(IOSurfaceRef)CFRetain(surface);[texture countUse];return (id<MTLTexture>)texture;
+diff --git a/NativeTurnipSmoke.h b/NativeTurnipSmoke.h
+index 4d17e26..028dcf8 100644
+--- a/NativeTurnipSmoke.h
++++ b/NativeTurnipSmoke.h
+@@ -647,6 +647,7 @@ static bool libraryPath(char *path, size_t size) {
+     char *slash = strrchr(path, '/');
+     if (!slash) return false;
+     snprintf(slash + 1, size - size_t(slash + 1 - path), "libvulkan_freedreno.dylib");
++    if (access(path, R_OK) != 0) snprintf(path, size, "%s", "/redwood/lib/RedwoodMetal.bundle/libvulkan_freedreno.dylib");
+     return true;
+ }
+ 

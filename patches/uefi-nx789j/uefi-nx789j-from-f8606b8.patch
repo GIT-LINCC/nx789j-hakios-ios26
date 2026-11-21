@@ -1,0 +1,1389 @@
+diff --git a/BootShim/BootShim.S b/BootShim/BootShim.S
+index 01ae998..34022c9 100644
+--- a/BootShim/BootShim.S
++++ b/BootShim/BootShim.S
+@@ -1,13 +1,23 @@
++/* BootShim.S - Relocate UEFI FD and optional appended XNUP payload with early diagnostics. */
++
++#ifndef RAMOOPS_SIZE
++#define RAMOOPS_SIZE 0x00200000
++#endif
++
+ _Head:
+-  adr   x1, _Payload    /* Set _Entry address */
+-  b     _Start          /* Jump to the real code */
++  adr   x1, _Payload    /* Runtime address of embedded FD */
++  b     _Start          /* Jump past Linux ARM64 image header */
+ 
+ #if REQUIRES_KERNEL_HEADER == 1
+ _StackBase:
+   .quad FD_BASE         /* Text Offset */
+ 
+ _StackSize:
+-  .quad FD_SIZE + (_Payload - _Head) /* Complete shim and payload */
++#ifdef IMAGE_SIZE
++  .quad IMAGE_SIZE      /* Complete image size declared to ABL */
++#else
++  .quad FD_SIZE + (_Payload - _Head)
++#endif
+   .quad 0               /* Flags */
+   .quad 0               /* Reserved */
+   .quad 0               /* Reserved */
+@@ -17,46 +27,254 @@ _StackSize:
+ #endif
+ 
+ _Start:
+-  mov   x4, x1
+-  ldr   x5, =FD_BASE
+-  cmp   x4, x5
+-  beq   _Entry
+-  ldr   x6,  =FD_SIZE
+-
+-_CopyLoop:
+-  ldp   x2, x3, [x4], #16
+-  stp   x2, x3, [x5], #16
+-  subs  x6, x6, #16
+-  b.ne  _CopyLoop
+-  ldr   x2, =0xA75FFF00
+-  ldr   x3, =0x554E49584E555244
+-  stp   x3, x4, [x2]
+-  dc    cvac, x2
+-  ldr   x5, =FD_BASE
++  mov   x19, x0         /* Preserve ABL FDT pointer across entire shim */
++  mov   x20, x1         /* x20 = runtime _Payload (FD source) */
++  ldr   x21, =FD_SIZE
++  add   x21, x20, x21   /* x21 = runtime post-FD offset (optional "XNUP") */
++  mov   x24, xzr        /* x24 = PAYLOAD_BASE if XNUP copied */
++  mov   x25, xzr        /* x25 = rounded XNUP byte count if copied */
+ 
+-_Entry:
+-  /* Publish the copied instructions before executing them. */
+-  dsb   sy
++  /* Query D-cache minimum line size once: x26 = line bytes, x27 = mask */
+   mrs   x9, ctr_el0
+   ubfx  x9, x9, #16, #4
+   mov   x10, #4
+-  lsl   x9, x10, x9
+-  sub   x10, x9, #1
+-  bic   x8, x5, x10
+-  ldr   x7, =FD_SIZE
+-  add   x7, x5, x7
+-
+-_CleanLoop:
+-  dc    cvac, x8
+-  add   x8, x8, x9
+-  cmp   x8, x7
+-  b.lo  _CleanLoop
++  lsl   x26, x10, x9
++  sub   x27, x26, #1
++
++#ifdef FB_BASE
++  /* Marker 1: paint top 16 rows (8 white + 8 cyan @ 1216 px * 4 B = 0x4C00 B/row) */
++  ldr   x10, =FB_BASE
++  mov   x11, #0x9800
++  mov   x12, #-1
++1:
++  stp   x12, x12, [x10], #16
++  subs  x11, x11, #16
++  b.ne  1b
++  mov   x11, #0x9800
++  movz  w13, #0xFFFF
++  movk  w13, #0xFF00, lsl #16
++  orr   x12, x13, x13, lsl #32
++2:
++  stp   x12, x12, [x10], #16
++  subs  x11, x11, #16
++  b.ne  2b
++  ldr   x10, =FB_BASE
++  ldr   x11, =0x13000
++  bl    _CleanDcacheRange
++#endif
++
++#ifdef RAMOOPS_BASE
++  /* Marker 2: append "[BootShim] x0=<hex> x1=<hex>\n" to DBGC persistent_ram ring */
++  ldr   x9, =RAMOOPS_BASE
++  ldr   x12, =(RAMOOPS_SIZE - 12)
++  movz  w13, #0x4244
++  movk  w13, #0x4347, lsl #16 /* 'DBGC' = 0x43474244 */
++  ldr   w10, [x9, #0]
++  cmp   w10, w13
++  b.ne  1f
++  ldr   w10, [x9, #4]
++  ldr   w11, [x9, #8]
++  cmp   x10, x12
++  b.hs  1f
++  cmp   x11, x12
++  b.hi  1f
++  b     2f
++1:
++  mov   w10, wzr
++  mov   w11, wzr
++  dmb   sy
++  str   w13, [x9, #0]
++2:
++  mov   x22, x10        /* Save starting offset for bounded D-cache clean */
++  adr   x15, _MsgShimPre
++  bl    _RamoopsPuts
++  mov   x15, x19
++  bl    _RamoopsPutHex64
++  adr   x15, _MsgShimMid
++  bl    _RamoopsPuts
++  mov   x15, x20
++  bl    _RamoopsPutHex64
++  mov   w0, #0x0A
++  bl    _RamoopsPutc
++  str   w10, [x9, #4]
++  str   w11, [x9, #8]
++  dmb   sy
++  str   w13, [x9, #0]
++
++  /* Clean DBGC header + written tail (clamped inside RAMOOPS_SIZE) + ring head if wrapped */
++  mov   x10, x9
++  mov   x11, #16
++  bl    _CleanDcacheRange
++  add   x10, x9, #12
++  add   x10, x10, x22
++  sub   x11, x12, x22
++  cmp   x11, #128
++  mov   x14, #128
++  csel  x11, x14, x11, hi
++  bl    _CleanDcacheRange
++  add   x10, x9, #12
++  mov   x11, #128
++  bl    _CleanDcacheRange
++#endif
++
++  /* Overlap-safe copy order: FD_BASE + FD_SIZE <= PAYLOAD_BASE holds on NX789J. */
++  ldr   x5, =FD_BASE
++  cmp   x20, x5
++  b.lo  _PayloadFirst
++
++  /* x20 >= FD_BASE: relocate FD downward (or skip if ==) first, then XNUP payload. */
++  mov   x10, x5
++  mov   x11, x20
++  ldr   x12, =FD_SIZE
++  bl    _OverlapCopy
++  bl    _MaybeCopyPayload
++  b     _Entry
++
++_PayloadFirst:
++  /* x20 < FD_BASE: x21 < FD_BASE + FD_SIZE <= PAYLOAD_BASE, so evacuate XNUP first. */
++  bl    _MaybeCopyPayload
++  ldr   x10, =FD_BASE
++  mov   x11, x20
++  ldr   x12, =FD_SIZE
++  bl    _OverlapCopy
++
++_Entry:
++  ldr   x5, =FD_BASE
++  mov   x10, x5
++  ldr   x11, =FD_SIZE
++  bl    _CleanDcacheRange
++  cbz   x25, 1f
++  mov   x10, x24
++  mov   x11, x25
++  bl    _CleanDcacheRange
++1:
+   dsb   sy
+   ic    iallu
+   dsb   sy
+   isb
++  mov   x0, x19         /* Restore original ABL FDT in x0 */
+   br    x5
+ 
++/* Copy optional trailing "XNUP" payload at x21 to PAYLOAD_BASE using overlap-safe move.
++ * If absent, clear the 16-byte magic header at PAYLOAD_BASE so warm-reboot DRAM
++ * residue cannot shadow a fresh vendor_boot initrd payload. */
++_MaybeCopyPayload:
++#ifdef PAYLOAD_BASE
++  mov   x23, x30
++  ldr   w2, [x21]
++  movz  w3, #0x4E58
++  movk  w3, #0x5055, lsl #16
++  cmp   w2, w3
++  b.ne  0f
++  ldr   w12, [x21, #4]  /* Payload size in bytes */
++  add   x12, x12, #23   /* 8-byte header + round up to 16 */
++  and   x12, x12, #~15
++  ldr   x13, =0x10000000
++  cmp   x12, x13
++  b.hi  0f
++  ldr   x10, =PAYLOAD_BASE
++  mov   x24, x10
++  mov   x25, x12
++  mov   x11, x21
++  bl    _OverlapCopy
++  ret   x23
++0:
++  ldr   x10, =PAYLOAD_BASE
++  stp   xzr, xzr, [x10]
++  mov   x24, x10
++  mov   x25, #64
++  ret   x23
++#else
++  ret
++#endif
++
++/* Overlap-safe 16-byte copy: x10=dst, x11=src, x12=len (multiple of 16). */
++_OverlapCopy:
++  cbz   x12, 9f
++  cmp   x10, x11
++  b.eq  9f
++  b.lo  1f
++  add   x13, x11, x12
++  cmp   x10, x13
++  b.hs  1f
++  add   x10, x10, x12
++  add   x11, x11, x12
++2:
++  ldp   x2, x3, [x11, #-16]!
++  stp   x2, x3, [x10, #-16]!
++  subs  x12, x12, #16
++  b.hi  2b
++  ret
++1:
++  ldp   x2, x3, [x11], #16
++  stp   x2, x3, [x10], #16
++  subs  x12, x12, #16
++  b.hi  1b
++9:
++  ret
++
++/* Clean D-cache for [x10, x10 + x11). Uses cached x26=line_size, x27=mask. */
++_CleanDcacheRange:
++  cbz   x11, 9f
++  add   x11, x10, x11
++  bic   x10, x10, x27
++1:
++  dc    cvac, x10
++  add   x10, x10, x26
++  cmp   x10, x11
++  b.lo  1b
++  dsb   sy
++9:
++  ret
++
++#ifdef RAMOOPS_BASE
++_RamoopsPuts:
++  mov   x28, x30
++1:
++  ldrb  w0, [x15], #1
++  cbz   w0, 2f
++  bl    _RamoopsPutc
++  b     1b
++2:
++  ret   x28
++
++_RamoopsPutHex64:
++  mov   x28, x30
++  mov   w16, #16
++1:
++  lsr   x17, x15, #60
++  cmp   w17, #10
++  b.lo  2f
++  add   w0, w17, #55    /* 'A' - 10 */
++  b     3f
++2:
++  add   w0, w17, #48    /* '0' */
++3:
++  bl    _RamoopsPutc
++  lsl   x15, x15, #4
++  subs  w16, w16, #1
++  b.ne  1b
++  ret   x28
++
++_RamoopsPutc:
++  add   x14, x9, #12
++  strb  w0, [x14, x10]
++  add   w10, w10, #1
++  cmp   w10, w12
++  csel  w10, wzr, w10, hs
++  cmp   w11, w12
++  b.hs  1f
++  add   w11, w11, #1
++1:
++  ret
++
++_MsgShimPre:
++  .asciz "\n[BootShim] x0="
++_MsgShimMid:
++  .asciz " x1="
++  .balign 4
++#endif
++
+ _Dead:
+   b     _Dead
+ 
+diff --git a/Platforms/ZTE/nx789jPkg/Include/APRIORI.inc b/Platforms/ZTE/nx789jPkg/Include/APRIORI.inc
+index f25047c..1718e01 100755
+--- a/Platforms/ZTE/nx789jPkg/Include/APRIORI.inc
++++ b/Platforms/ZTE/nx789jPkg/Include/APRIORI.inc
+@@ -2,7 +2,6 @@ APRIORI DXE {
+   INF MdeModulePkg/Core/Dxe/DxeMain.inf
+   INF MdeModulePkg/Universal/PCD/Dxe/Pcd.inf
+   INF MdeModulePkg/Universal/HiiDatabaseDxe/HiiDatabaseDxe.inf
+-  INF QcomPkg/Drivers/IortDtDxe/IortDtDxe.inf
+ 
+   INF Binaries/nx789j/QcomPkg/Drivers/EnvDxe/EnvDxe.inf
+ 
+@@ -16,7 +15,6 @@ APRIORI DXE {
+ 
+   INF Binaries/nx789j/QcomPkg/Drivers/SmemDxe/SmemDxe.inf
+   INF Binaries/nx789j/QcomPkg/Drivers/DALSYSDxe/DALSYSDxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/HWIODxe/HWIODxe.inf
+   INF Binaries/nx789j/QcomPkg/Drivers/ChipInfoDxe/ChipInfoDxe.inf
+   INF Binaries/nx789j/QcomPkg/Drivers/PlatformInfoDxe/PlatformInfoDxe.inf
+   INF Binaries/nx789j/QcomPkg/Drivers/HALIOMMUDxe/HALIOMMUDxe.inf
+@@ -30,51 +28,12 @@ APRIORI DXE {
+   INF MdeModulePkg/Universal/ResetSystemRuntimeDxe/ResetSystemRuntimeDxe.inf
+   INF EmbeddedPkg/RealTimeClockRuntimeDxe/RealTimeClockRuntimeDxe.inf
+ 
+-  INF Binaries/nx789j/QcomPkg/Drivers/ULogDxe/ULogDxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/IPCCDxe/IPCCDxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/CmdDbDxe/CmdDbDxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/PwrUtilsDxe/PwrUtilsDxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/NpaDxe/NpaDxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/RpmhDxe/RpmhDxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/RscDxe/RscDxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/ShmBridgeDxe/ShmBridgeDxeLA.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/TzDxe/ScmDxeCompat.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/TzDxe/TzDxeLA.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/MailboxDxe/MailboxDxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/QcomScmiDxe/QcomScmiDxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/VcsDxe/VcsDxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/ClockDxe/ClockDxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/ICBDxe/ICBDxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/TLMMDxe/TLMMDxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/NubiaBoardDxe/NubiaBoardDxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/GpiDxe/GpiDxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/I2CDxe/I2CDxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/SPIDxe/SPIDxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/SPMIDxe/SPMIDxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/PmicDxe/PmicDxeLa.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/GLinkDxe/GLinkDxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/PmicGlinkDxe/PmicGlinkDxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/UsbPwrCtrlDxe/UsbPwrCtrlDxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/QcomChargerDxe/QcomChargerDxeLA.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/ChargerExDxe/ChargerExDxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/UCDxe/UCDxe.inf
+-
+   INF MdeModulePkg/Universal/DevicePathDxe/DevicePathDxe.inf
+-  INF UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.inf
+   INF MdeModulePkg/Universal/Disk/DiskIoDxe/DiskIoDxe.inf
+   INF MdeModulePkg/Universal/Disk/PartitionDxe/PartitionDxe.inf
+   INF FatPkg/EnhancedFatDxe/Fat.inf
+   INF MdeModulePkg/Universal/Disk/UnicodeCollation/EnglishDxe/EnglishDxe.inf
+ 
+-  INF Binaries/nx789j/QcomPkg/Drivers/UsbfnDwc3Dxe/UsbfnDwc3Dxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/XhciPciEmulationDxe/XhciPciEmulationDxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/XhciDxe/XhciDxe.inf
+-  INF MdeModulePkg/Bus/Usb/UsbBusDxe/UsbBusDxe.inf
+-  INF MdeModulePkg/Bus/Usb/UsbKbDxe/UsbKbDxe.inf
+-  INF MdeModulePkg/Bus/Usb/UsbMassStorageDxe/UsbMassStorageDxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/UsbConfigDxe/UsbConfigDxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/UsbInitDxe/UsbInitDxe.inf
+-
+   INF EmbeddedPkg/SimpleTextInOutSerial/SimpleTextInOutSerial.inf
+   INF MdeModulePkg/Universal/PrintDxe/PrintDxe.inf
+   INF SiliciumPkg/Drivers/SimpleFbDxe/SimpleFbDxe.inf
+@@ -83,8 +42,5 @@ APRIORI DXE {
+   INF MdeModulePkg/Universal/Console/GraphicsConsoleDxe/GraphicsConsoleDxe.inf
+ 
+   INF nx789jPkg/Drivers/Nx789jKeysDxe/Nx789jKeysDxe.inf
+-  INF DarwinBootPkg/Driver/DarwinBoot.inf
+-  INF nx789jPkg/Drivers/Nx789jUsbRootDxe/Nx789jUsbRootDxe.inf
+-  INF UniXNUPkg/Driver/UniXNUDxe/UniXNUDxe.inf
+   INF MdeModulePkg/Universal/BdsDxe/BdsDxe.inf
+ }
+diff --git a/Platforms/ZTE/nx789jPkg/Include/DXE.inc b/Platforms/ZTE/nx789jPkg/Include/DXE.inc
+index 941a391..c5ba1ef 100755
+--- a/Platforms/ZTE/nx789jPkg/Include/DXE.inc
++++ b/Platforms/ZTE/nx789jPkg/Include/DXE.inc
+@@ -9,10 +9,6 @@
+   INF MdeModulePkg/Core/RuntimeDxe/RuntimeDxe.inf
+   INF MdeModulePkg/Universal/SecurityStubDxe/SecurityStubDxe.inf
+ 
+-  INF Binaries/nx789j/QcomPkg/Drivers/ShmBridgeDxe/ShmBridgeDxeLA.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/TzDxe/ScmDxeCompat.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/TzDxe/TzDxeLA.inf
+-
+   INF MdeModulePkg/Universal/WatchdogTimerDxe/WatchdogTimer.inf
+   INF MdeModulePkg/Universal/CapsuleRuntimeDxe/CapsuleRuntimeDxe.inf
+   INF MdeModulePkg/Universal/Variable/RuntimeDxe/VariableRuntimeDxe.inf
+@@ -26,52 +22,22 @@
+ 
+   INF Binaries/nx789j/QcomPkg/Drivers/SmemDxe/SmemDxe.inf
+   INF Binaries/nx789j/QcomPkg/Drivers/DALSYSDxe/DALSYSDxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/HWIODxe/HWIODxe.inf
+   INF Binaries/nx789j/QcomPkg/Drivers/ChipInfoDxe/ChipInfoDxe.inf
+   INF Binaries/nx789j/QcomPkg/Drivers/PlatformInfoDxe/PlatformInfoDxe.inf
+   INF Binaries/nx789j/QcomPkg/Drivers/HALIOMMUDxe/HALIOMMUDxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/ULogDxe/ULogDxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/IPCCDxe/IPCCDxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/CmdDbDxe/CmdDbDxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/PwrUtilsDxe/PwrUtilsDxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/NpaDxe/NpaDxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/RpmhDxe/RpmhDxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/RscDxe/RscDxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/MailboxDxe/MailboxDxe.inf
+   INF Binaries/nx789j/QcomPkg/Drivers/QcomScmiDxe/QcomScmiDxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/VcsDxe/VcsDxe.inf
+   INF Binaries/nx789j/QcomPkg/Drivers/ClockDxe/ClockDxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/ICBDxe/ICBDxe.inf
+   INF Binaries/nx789j/QcomPkg/Drivers/TLMMDxe/TLMMDxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/NubiaBoardDxe/NubiaBoardDxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/GpiDxe/GpiDxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/I2CDxe/I2CDxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/SPIDxe/SPIDxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/SPMIDxe/SPMIDxe.inf
+   INF Binaries/nx789j/QcomPkg/Drivers/PmicDxe/PmicDxeLa.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/GLinkDxe/GLinkDxe.inf
+   INF Binaries/nx789j/QcomPkg/Drivers/PmicGlinkDxe/PmicGlinkDxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/UsbPwrCtrlDxe/UsbPwrCtrlDxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/QcomChargerDxe/QcomChargerDxeLA.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/ChargerExDxe/ChargerExDxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/UCDxe/UCDxe.inf
++  INF Binaries/nx789j/QcomPkg/Drivers/UFSDxe/UFSDxe.inf
+ 
+   INF MdeModulePkg/Universal/DevicePathDxe/DevicePathDxe.inf
+-  INF UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.inf
+   INF MdeModulePkg/Universal/Disk/DiskIoDxe/DiskIoDxe.inf
+   INF MdeModulePkg/Universal/Disk/PartitionDxe/PartitionDxe.inf
+   INF FatPkg/EnhancedFatDxe/Fat.inf
+   INF MdeModulePkg/Universal/Disk/UnicodeCollation/EnglishDxe/EnglishDxe.inf
+ 
+-  INF Binaries/nx789j/QcomPkg/Drivers/UsbfnDwc3Dxe/UsbfnDwc3Dxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/XhciPciEmulationDxe/XhciPciEmulationDxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/XhciDxe/XhciDxe.inf
+-  INF MdeModulePkg/Bus/Usb/UsbBusDxe/UsbBusDxe.inf
+-  INF MdeModulePkg/Bus/Usb/UsbKbDxe/UsbKbDxe.inf
+-  INF MdeModulePkg/Bus/Usb/UsbMassStorageDxe/UsbMassStorageDxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/UsbConfigDxe/UsbConfigDxe.inf
+-  INF Binaries/nx789j/QcomPkg/Drivers/UsbInitDxe/UsbInitDxe.inf
+-
+   INF EmbeddedPkg/SimpleTextInOutSerial/SimpleTextInOutSerial.inf
+   INF MdeModulePkg/Universal/PrintDxe/PrintDxe.inf
+   INF MdeModulePkg/Universal/Console/ConPlatformDxe/ConPlatformDxe.inf
+@@ -79,6 +45,4 @@
+   INF MdeModulePkg/Universal/Console/GraphicsConsoleDxe/GraphicsConsoleDxe.inf
+   INF SiliciumPkg/Drivers/SimpleFbDxe/SimpleFbDxe.inf
+ 
+-  INF DarwinBootPkg/Driver/DarwinBoot.inf
+-  INF nx789jPkg/Drivers/Nx789jUsbRootDxe/Nx789jUsbRootDxe.inf
+   INF MdeModulePkg/Universal/BdsDxe/BdsDxe.inf
+diff --git a/Platforms/ZTE/nx789jPkg/Library/MemoryMapLib/MemoryMapLib.c b/Platforms/ZTE/nx789jPkg/Library/MemoryMapLib/MemoryMapLib.c
+index ba04256..42385f9 100755
+--- a/Platforms/ZTE/nx789jPkg/Library/MemoryMapLib/MemoryMapLib.c
++++ b/Platforms/ZTE/nx789jPkg/Library/MemoryMapLib/MemoryMapLib.c
+@@ -61,8 +61,7 @@ gMemoryDescriptor[] = {
+   // High DDR (>= 4 GiB) reserved boundaries measured in /proc/iomem so
+   // RamManagerDxe maps only clean RAM (including 0x8C0000000-0xBEC747FFF = 12.69 GiB).
+   {"High_Resv_Low",      0x880000000ULL, 0x005C00000ULL, HobOnlyNoCacheSetting, SYS_MEM, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
+-  {"USB_RamRoot",        0x9B4000000ULL, 0x233C00000ULL, AddMem,                SYS_MEM, SYS_MEM_CAP, Reserv, WRITE_BACK_XN},
+-  {"High_Resv_Top",      0xBEC748000ULL, 0x0138B8000ULL, HobOnlyNoCacheSetting, SYS_MEM, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
++  {"High_Resv_Top",      0xBEC748000ULL, 0x0138B8000ULL, HobOnlyNoCacheSetting, SYS_MEM, SYS_MEM_CAP, Reserv, UNCACHED_UNBUFFERED_XN},
+ 
+   // Other Memory Regions
+   {"IMEM_Base",          0x14680000,    0x0002A000,    NoHob,  MMAP_IO, INITIALIZED, Conv, NS_DEVICE},
+diff --git a/Platforms/ZTE/nx789jPkg/nx789j.dsc b/Platforms/ZTE/nx789jPkg/nx789j.dsc
+index 4bdd2c3..0af8a0a 100755
+--- a/Platforms/ZTE/nx789jPkg/nx789j.dsc
++++ b/Platforms/ZTE/nx789jPkg/nx789j.dsc
+@@ -63,6 +63,11 @@
+   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferColorDepth|32
+   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferDelay|0
+ 
++  #
++  # Fast handoff to HakiOS XnuLoader
++  #
++  gEfiMdePkgTokenSpaceGuid.PcdPlatformBootTimeOut|1
++
+   #
+   # Console Input
+   #
+@@ -73,11 +78,6 @@
+   #
+   gQcomPkgTokenSpaceGuid.PcdPlatformType|"LA"
+ 
+-  #
+-  # AdvancedLogDxe names its QR log pages after the board.
+-  #
+-  gUniXNUPkgTokenSpaceGuid.PcdUniXNUDeviceModel|"nx789j"
+-
+ [LibraryClasses]
+   #
+   # Memory Libraries
+@@ -95,36 +95,22 @@
+   SerialPortLib|nx789jPkg/Library/FrameBufferSerialPortLib/FrameBufferSerialPortLib.inf
+ 
+   #
+-  # UniXNU
++  # FDT helper
+   #
+-  UniXNULib|UniXNUPkg/Library/UniXNULib/UniXNULib.inf
+   FdtLib|MdePkg/Library/BaseFdtLib/BaseFdtLib.inf
+ 
+-  #
+-  # AdvancedLogDxe QR exporter; these live in Common/Mu.
+-  #
+-  AdvancedLoggerAccessLib|AdvLoggerPkg/Library/AdvancedLoggerAccessLib/AdvancedLoggerAccessLib.inf
+-  QrEncoderLib|MsGraphicsPkg/Library/QrEncoderLib/QrEncoderLib.inf
+-
+ [Components]
+   #
+   # Board Input (Read-only SPMI v7 Observer Keys)
+   #
+   nx789jPkg/Drivers/Nx789jKeysDxe/Nx789jKeysDxe.inf
+-  # Disabled: never raw-write the OEM logfs FAT volume.
+-  # Internal UFSDxe omitted in USB-Root mode to guarantee zero internal UFS access.
++
++  #
++  # Qualcomm Core & Storage Drivers (trial-x hardware-verified set)
++  #
+   Binaries/nx789j/QcomPkg/Drivers/QcomScmiDxe/QcomScmiDxe.inf
+   Binaries/nx789j/QcomPkg/Drivers/ClockDxe/ClockDxe.inf
+   Binaries/nx789j/QcomPkg/Drivers/PmicDxe/PmicDxeLa.inf
+   Binaries/nx789j/QcomPkg/Drivers/PmicGlinkDxe/PmicGlinkDxe.inf
+   Binaries/nx789j/QcomPkg/Drivers/TLMMDxe/TLMMDxe.inf
+-
+-  #
+-  # UniXNU & DarwinBoot
+-  #
+-  UniXNUPkg/Application/UniXNU/UniXNU.inf
+-  UniXNUPkg/Driver/UniXNUDxe/UniXNUDxe.inf
+-  UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.inf
+-  UniXNUPkg/Driver/AdvancedLogDxe/AdvancedLogDxe.inf
+-  DarwinBootPkg/Driver/DarwinBoot.inf
+-  nx789jPkg/Drivers/Nx789jUsbRootDxe/Nx789jUsbRootDxe.inf
++  Binaries/nx789j/QcomPkg/Drivers/UFSDxe/UFSDxe.inf
+diff --git a/Platforms/ZTE/nx789jPkg/nx789j.fdf b/Platforms/ZTE/nx789jPkg/nx789j.fdf
+index 85bd006..233df69 100755
+--- a/Platforms/ZTE/nx789jPkg/nx789j.fdf
++++ b/Platforms/ZTE/nx789jPkg/nx789j.fdf
+@@ -48,11 +48,8 @@ READ_LOCK_STATUS   = TRUE
+   INF MdeModulePkg/Universal/SmbiosDxe/SmbiosDxe.inf
+   INF SiliciumPkg/Drivers/SmBiosTableDxe/SmBiosTableDxe.inf
+ 
+-  # Board Input & UniXNU Boot Chain
++  # Board Input
+   INF nx789jPkg/Drivers/Nx789jKeysDxe/Nx789jKeysDxe.inf
+-  INF UniXNUPkg/Application/UniXNU/UniXNU.inf
+-  INF UniXNUPkg/Driver/UniXNUDxe/UniXNUDxe.inf
+-  INF UniXNUPkg/Driver/AdvancedLogDxe/AdvancedLogDxe.inf
+ 
+   # IORT DT
+   INF QcomPkg/Drivers/IortDtDxe/IortDtDxe.inf
+diff --git a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c
+index 9b18ddb..3c3ef62 100644
+--- a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c
++++ b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c
+@@ -22,6 +22,7 @@
+ #include <Configuration/BootDevices.h>
+ 
+ #include "BootManager.h"
++#include "XnuLoader.h"
+ 
+ //
+ // Global Variables
+@@ -203,6 +204,9 @@ PlatformBootManagerUnableToBoot ()
+ {
+   EFI_STATUS Status;
+ 
++  // hakios: hand over to the XNU loader in the XNUP payload (does not return)
++  XnuLoaderMain ();
++
+   // Execute Secondary Unable To Boot
+   DeviceBootManagerUnableToBoot ();
+ 
+diff --git a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManagerLib.inf b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManagerLib.inf
+index 2310dc6..3160dac 100644
+--- a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManagerLib.inf
++++ b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManagerLib.inf
+@@ -1,50 +1,60 @@
+-##
+-#  Copyright (C) Microsoft Corporation. All rights reserved.
+-#  SPDX-License-Identifier: BSD-2-Clause-Patent
+-##
+-
+-[Defines]
+-  INF_VERSION                    = 0x00010018
+-  BASE_NAME                      = BootManagerLib
+-  FILE_GUID                      = DF8F3324-5448-46BC-872C-BE198ECF2F76
+-  VERSION_STRING                 = 1.0
+-  MODULE_TYPE                    = DXE_DRIVER
+-  UEFI_SPECIFICATION_VERSION     = 2.7
+-  LIBRARY_CLASS                  = PlatformBootManagerLib|DXE_DRIVER
+-
+-[Sources]
+-  BootManager.c
+-  KeyCallback.c
+-
+-[Packages]
+-  MdePkg/MdePkg.dec
+-  PcBdsPkg/PcBdsPkg.dec
+-  MsCorePkg/MsCorePkg.dec
+-  MsGraphicsPkg/MsGraphicsPkg.dec
+-  MdeModulePkg/MdeModulePkg.dec
+-  SiliciumPkg/SiliciumPkg.dec
+-
+-[LibraryClasses]
+-  PcdLib
+-  DebugLib
+-  AcpiTableUpdateLib
+-  DeviceBootManagerLib
+-  UefiRuntimeServicesTableLib
+-  UefiBootServicesTableLib
+-  SecureBootHandlerLib
+-  MemoryAllocationLib
+-  MsBootOptionsLib
+-  BootGraphicsLib
+-  DevicePathLib
+-  PrintLib
+-
+-[Pcd]
+-  gEfiMdePkgTokenSpaceGuid.PcdPlatformBootTimeOut
+-
+-[Guids]
+-  gEfiEndOfDxeEventGroupGuid
+-
+-[Protocols]
+-  gKeypadDeviceProtocolGuid
+-  gEfiGraphicsOutputProtocolGuid
+-  gEfiSimpleTextInputExProtocolGuid
++##
++#  Copyright (C) Microsoft Corporation. All rights reserved.
++#  SPDX-License-Identifier: BSD-2-Clause-Patent
++##
++
++[Defines]
++  INF_VERSION                    = 0x00010018
++  BASE_NAME                      = BootManagerLib
++  FILE_GUID                      = DF8F3324-5448-46BC-872C-BE198ECF2F76
++  VERSION_STRING                 = 1.0
++  MODULE_TYPE                    = DXE_DRIVER
++  UEFI_SPECIFICATION_VERSION     = 2.7
++  LIBRARY_CLASS                  = PlatformBootManagerLib|DXE_DRIVER
++
++[Sources]
++  BootManager.c
++  XnuLoader.c
++  KeyCallback.c
++
++[Packages]
++  MdePkg/MdePkg.dec
++  PcBdsPkg/PcBdsPkg.dec
++  MsCorePkg/MsCorePkg.dec
++  MsGraphicsPkg/MsGraphicsPkg.dec
++  MdeModulePkg/MdeModulePkg.dec
++  SiliciumPkg/SiliciumPkg.dec
++
++[LibraryClasses]
++  PcdLib
++  DebugLib
++  AcpiTableUpdateLib
++  DeviceBootManagerLib
++  UefiRuntimeServicesTableLib
++  UefiBootServicesTableLib
++  SecureBootHandlerLib
++  MemoryAllocationLib
++  MsBootOptionsLib
++  BootGraphicsLib
++  DevicePathLib
++  PrintLib
++  BaseLib
++  BaseMemoryLib
++  SerialPortLib
++  HobLib
++  FdtLib
++  CacheMaintenanceLib
++
++[Pcd]
++  gEfiMdePkgTokenSpaceGuid.PcdPlatformBootTimeOut
++
++[Guids]
++  gEfiEndOfDxeEventGroupGuid
++  gSiliciumEntryArgHobGuid
++
++[Protocols]
++  gKeypadDeviceProtocolGuid
++  gEfiGraphicsOutputProtocolGuid
++  gEfiSimpleTextInputExProtocolGuid
++  gEfiBlockIoProtocolGuid
++  gEfiPartitionInfoProtocolGuid
+diff --git a/Silicon/Silicium/SiliciumPkg/Sec/Sec.c b/Silicon/Silicium/SiliciumPkg/Sec/Sec.c
+index 1b75d59..c05f831 100644
+--- a/Silicon/Silicium/SiliciumPkg/Sec/Sec.c
++++ b/Silicon/Silicium/SiliciumPkg/Sec/Sec.c
+@@ -1,239 +1,286 @@
+-/**
+-  Copyright (c) 2011-2017, ARM Limited. All rights reserved.
+-  SPDX-License-Identifier: BSD-2-Clause-Patent
+-**/
+-
+-#include <Library/PcdLib.h>
+-#include <Library/DebugLib.h>
+-#include <Library/PrePiLib.h>
+-#include <Library/DebugAgentLib.h>
+-#include <Library/BaseMemoryLib.h>
+-#include <Library/SerialPortLib.h>
+-#include <Library/PlatformSecLib.h>
+-#include <Library/PrePiHobListPointerLib.h>
+-#include <Library/CacheMaintenanceLib.h>
+-#include <Library/MemoryMapHelperLib.h>
+-#include <Library/TimerLib.h>
+-#include <Library/HobLib.h>
+-
+-#include "Sec.h"
+-
+-// First argument (x0) of the previous stage, saved by ModuleEntryPoint.S
+-extern UINT64  gSecEntryArg0;
+-
+-// The library constructors ProcessLibraryConstructorList () runs for this module, in its generated order, called one by one so the screen
+-// shows which one a stall is in (an entry here that the generated list lacks fails to link, which is the check).
+-// Helper.S: clean and invalidate every data cache level by set/way (see there).
+-extern VOID SecCleanInvalidateDataCacheAll (VOID);
+-
+-extern RETURN_STATUS EFIAPI BaseDebugLibSerialPortConstructor (VOID);
+-extern RETURN_STATUS EFIAPI ExtractGuidedSectionLibConstructor (VOID);
+-extern RETURN_STATUS EFIAPI ArmMmuBaseLibConstructor (VOID);
+-extern RETURN_STATUS EFIAPI LzmaDecompressLibConstructor (VOID);
+-
+-// Walks the HOB list with a bound, so a zero-length or runaway entry is reported instead of looping forever in the constructors and in
+-// the FV decompression that follow (both search the list).
+-STATIC
+-VOID
+-CheckHobList (VOID)
+-{
+-  EFI_PEI_HOB_POINTERS  Hob;
+-  UINTN                 Count = 0;
+-
+-  Hob.Raw = GetHobList ();
+-  while (!END_OF_HOB_LIST (Hob)) {
+-    if (Hob.Header->HobLength < sizeof (EFI_HOB_GENERIC_HEADER) || Count >= 16384) {
+-      DEBUG ((EFI_D_ERROR, "SEC: HOB list broken at entry %u: type 0x%x length %u\n", (UINT32)Count, (UINT32)Hob.Header->HobType, (UINT32)Hob.Header->HobLength));
+-      return;
+-    }
+-
+-    Count++;
+-    Hob.Raw = GET_NEXT_HOB (Hob);
+-  }
+-
+-  DEBUG ((EFI_D_WARN, "SEC: HOB list ok, %u entries\n", (UINT32)Count));
+-}
+-
+-#ifndef MDEPKG_NDEBUG
+-STATIC
+-VOID
+-ClearFrameBuffer (VOID)
+-{
+-  EFI_MEMORY_REGION_DESCRIPTOR FrameBufferRegion;
+-
+-  // Locate "Display Reserved" Memory Region
+-  LocateMemoryRegionByName ("Display Reserved", &FrameBufferRegion);
+-  LocateMemoryRegionByName ("Display_Reserved", &FrameBufferRegion);
+-
+-  // Clear Memory Region
+-  if (FrameBufferRegion.Address != 0 && FrameBufferRegion.Length != 0) {
+-    ZeroMem ((VOID *)FrameBufferRegion.Address, FrameBufferRegion.Length);
+-  }
+-}
+-
+-STATIC
+-VOID
+-PrintFirmwareVersion (VOID)
+-{
+-  // Clear Frame Buffer
+-  ClearFrameBuffer ();
+-
+-  // Print UEFI Version Message
+-  DEBUG ((EFI_D_WARN, "\n"));
+-  DEBUG ((EFI_D_WARN, "Project Silicium for %a %a\n",            FixedPcdGetPtr (PcdSmbiosSystemManufacturer), FixedPcdGetPtr (PcdSmbiosSystemModel)));
+-  DEBUG ((EFI_D_WARN, "Firmware Version %s Build at %a on %a\n", PcdGetPtr (PcdFirmwareVersionString), __TIME__, __DATE__));
+-  DEBUG ((EFI_D_WARN, "\n"));
+-}
+-#endif
+-
+-STATIC
+-EFI_STATUS
+-InitializeMemory (VOID)
+-{
+-  EFI_STATUS                    Status;
+-  EFI_MEMORY_REGION_DESCRIPTOR  UefiMemoryRegion;
+-  EFI_HOB_HANDOFF_INFO_TABLE   *HobList;
+-
+-  // Locate "DXE Heap" Memory Region
+-  LocateMemoryRegionByName ("DXE Heap", &UefiMemoryRegion);
+-  LocateMemoryRegionByName ("DXE_Heap", &UefiMemoryRegion);
+-
+-  // Save UEFI Memory Details
+-  UINTN UefiMemoryBase = UefiMemoryRegion.Address;
+-  UINTN UefiMemorySize = UefiMemoryRegion.Length;
+-
+-  // Verify UEFI Memory Base
+-  if (UefiMemoryBase == 0 && UefiMemorySize == 0) {
+-    DEBUG ((EFI_D_ERROR, "Failed to Locate \"DXE Heap\" Memory Region!\n"));
+-    return EFI_NOT_FOUND;
+-  }
+-
+-  // Initialize HOB List
+-  HobList = HobConstructor ((VOID *)UefiMemoryBase, UefiMemorySize, (VOID *)UefiMemoryBase, (VOID *)(UefiMemoryBase + UefiMemorySize));
+-  PrePeiSetHobList (HobList);
+-
+-  // Initialize MMU & Memory HOBs
+-  Status = MemoryPeim (UefiMemoryBase, UefiMemorySize);
+-  if (EFI_ERROR (Status)) {
+-    return Status;
+-  }
+-
+-  // Build Stack HOB
+-  BuildStackHob (FixedPcdGet64 (PcdCPUCoresStackBase), FixedPcdGet32 (PcdCPUCorePrimaryStackSize));
+-
+-  return EFI_SUCCESS;
+-}
+-
+-STATIC
+-VOID
+-SecMain (VOID)
+-{
+-  EFI_STATUS Status;
+-
+-  // Do Platform Specific Initialization
+-  PlatformInitialize ();
+-
+-#ifndef MDEPKG_NDEBUG
+-  // Initialize Serial Port
+-  Status = SerialPortInitialize ();
+-  if (EFI_ERROR (Status)) {
+-    return;
+-  }
+-
+-  // Print Firmware Version
+-  PrintFirmwareVersion ();
+-
+-  // Initialize Debug Agent
+-  InitializeDebugAgent (DEBUG_AGENT_INIT_POSTMEM_SEC, NULL, NULL);
+-  SaveAndSetDebugTimerInterrupt (TRUE);
+-#endif
+-
+-  // Initialize Memory
+-  Status = InitializeMemory ();
+-  if (EFI_ERROR (Status)) {
+-    return;
+-  }
+-
+-  DEBUG ((EFI_D_WARN, "SEC: memory HOBs done\n"));
+-
+-  // Build CPU HOB
+-  BuildCpuHob (ArmGetPhysicalAddressBits (), PcdGet8 (PcdPrePiCpuIoSize));
+-
+-  // Set the Boot Mode
+-  SetBootMode (BOOT_WITH_DEFAULT_SETTINGS);
+-
+-  // Initialize Platform HOBs
+-  Status = PlatformPeim ();
+-  DEBUG ((EFI_D_WARN, "SEC: platform HOBs done (%r)\n", Status));
+-  if (EFI_ERROR (Status)) {
+-    return;
+-  }
+-
+-  // Pass on what the previous stage handed over in x0 (a DT address for a
+-  // Linux-style boot loader), so a DXE driver can use it.
+-  {
+-    UINT64  EntryArg = gSecEntryArg0;
+-
+-    BuildGuidDataHob (&gSiliciumEntryArgHobGuid, &EntryArg, sizeof (EntryArg));
+-  }
+-
+-  CheckHobList ();
+-
+-  // Run Library Cconstructors
+-  DEBUG ((EFI_D_WARN, "SEC: constructor debug\n"));
+-  BaseDebugLibSerialPortConstructor ();
+-  DEBUG ((EFI_D_WARN, "SEC: constructor guided-section\n"));
+-  ExtractGuidedSectionLibConstructor ();
+-  DEBUG ((EFI_D_WARN, "SEC: constructor mmu\n"));
+-  ArmMmuBaseLibConstructor ();
+-  DEBUG ((EFI_D_WARN, "SEC: constructor lzma\n"));
+-  LzmaDecompressLibConstructor ();
+-  DEBUG ((EFI_D_WARN, "SEC: constructors done\n"));
+-  CheckHobList ();
+-
+-  // Decompress all FVs
+-  Status = DecompressFirstFv ();
+-  DEBUG ((EFI_D_WARN, "SEC: FV decompressed (%r)\n", Status));
+-  if (EFI_ERROR (Status)) {
+-    DEBUG ((EFI_D_ERROR, "Failed to Decompress FV! Status = %r\n", Status));
+-    return;
+-  }
+-
+-  // Load DXE Core
+-  DEBUG ((EFI_D_WARN, "SEC: loading DXE core\n"));
+-  Status = LoadDxeCoreFromFv (NULL, 0);
+-  if (EFI_ERROR (Status)) {
+-    DEBUG ((EFI_D_ERROR, "Failed to Load DXE Core! Status = %r\n", Status));
+-  }
+-}
+-
+-VOID
+-SecEntry (VOID)
+-{
+-  // The previous stage ran with its caches on. Clean and invalidate them before anything else: the UEFI writes its HOB tables and heap with
+-  // the MMU and caches off, and lines the previous stage left would hide those writes (or be written back over them) once the caches are on.
+-  SecCleanInvalidateDataCacheAll ();
+-
+-  // Disable Data Cache
+-  ArmDisableDataCache ();
+-
+-  // Invalidate Instruction Cache
+-  ArmInvalidateInstructionCache ();
+-
+-  // Enable Instruction Cache
+-  ArmEnableInstructionCache ();
+-
+-  // Write back and invalidate Stack & UEFI FD D-Cache. A plain invalidate would discard what the entry code just stored there
+-  // (live stack frames, gSecEntryArg0) if the previous stage left the data cache on.
+-  WriteBackInvalidateDataCacheRange ((VOID *)FixedPcdGet64 (PcdCPUCoresStackBase), FixedPcdGet32 (PcdCPUCorePrimaryStackSize));
+-  WriteBackInvalidateDataCacheRange ((VOID *)FixedPcdGet64 (PcdFdBaseAddress),     FixedPcdGet32 (PcdFdSize));
+-
+-  // Verify Exception Vector Table
+-  ASSERT (((UINTN)SecVectorTable & ARM_VECTOR_TABLE_ALIGNMENT) == 0);
+-
+-  // Enable new Exception Vector Table
+-  ArmWriteVBar ((UINTN)SecVectorTable);
+-
+-  // Enter Main SEC Function
+-  SecMain ();
+-}
++/**
++  Copyright (c) 2011-2017, ARM Limited. All rights reserved.
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++**/
++
++#include <Library/PcdLib.h>
++#include <Library/DebugLib.h>
++#include <Library/PrePiLib.h>
++#include <Library/DebugAgentLib.h>
++#include <Library/BaseMemoryLib.h>
++#include <Library/SerialPortLib.h>
++#include <Library/PlatformSecLib.h>
++#include <Library/PrePiHobListPointerLib.h>
++#include <Library/CacheMaintenanceLib.h>
++#include <Library/MemoryMapHelperLib.h>
++#include <Library/TimerLib.h>
++#include <Library/HobLib.h>
++
++#include "Sec.h"
++
++// First argument (x0) of the previous stage, saved by ModuleEntryPoint.S
++extern UINT64  gSecEntryArg0;
++
++// The library constructors ProcessLibraryConstructorList () runs for this module, in its generated order, called one by one so the screen
++// shows which one a stall is in (an entry here that the generated list lacks fails to link, which is the check).
++// Helper.S: clean and invalidate every data cache level by set/way (see there).
++extern VOID SecCleanInvalidateDataCacheAll (VOID);
++
++extern RETURN_STATUS EFIAPI BaseDebugLibSerialPortConstructor (VOID);
++extern RETURN_STATUS EFIAPI ExtractGuidedSectionLibConstructor (VOID);
++extern RETURN_STATUS EFIAPI ArmMmuBaseLibConstructor (VOID);
++extern RETURN_STATUS EFIAPI LzmaDecompressLibConstructor (VOID);
++
++// Walks the HOB list with a bound, so a zero-length or runaway entry is reported instead of looping forever in the constructors and in
++// the FV decompression that follow (both search the list).
++STATIC
++VOID
++CheckHobList (VOID)
++{
++  EFI_PEI_HOB_POINTERS  Hob;
++  UINTN                 Count = 0;
++
++  Hob.Raw = GetHobList ();
++  while (!END_OF_HOB_LIST (Hob)) {
++    if (Hob.Header->HobLength < sizeof (EFI_HOB_GENERIC_HEADER) || Count >= 16384) {
++      DEBUG ((EFI_D_ERROR, "SEC: HOB list broken at entry %u: type 0x%x length %u\n", (UINT32)Count, (UINT32)Hob.Header->HobType, (UINT32)Hob.Header->HobLength));
++      return;
++    }
++
++    Count++;
++    Hob.Raw = GET_NEXT_HOB (Hob);
++  }
++
++  DEBUG ((EFI_D_WARN, "SEC: HOB list ok, %u entries\n", (UINT32)Count));
++}
++
++#ifndef MDEPKG_NDEBUG
++STATIC
++VOID
++ClearFrameBuffer (VOID)
++{
++  EFI_MEMORY_REGION_DESCRIPTOR FrameBufferRegion;
++
++  // Locate "Display Reserved" Memory Region
++  LocateMemoryRegionByName ("Display Reserved", &FrameBufferRegion);
++  LocateMemoryRegionByName ("Display_Reserved", &FrameBufferRegion);
++
++  // Clear Memory Region
++  if (FrameBufferRegion.Address != 0 && FrameBufferRegion.Length != 0) {
++    ZeroMem ((VOID *)FrameBufferRegion.Address, FrameBufferRegion.Length);
++  }
++}
++
++STATIC
++VOID
++PrintFirmwareVersion (VOID)
++{
++  // Clear Frame Buffer
++  ClearFrameBuffer ();
++
++  // Print UEFI Version Message
++  DEBUG ((EFI_D_WARN, "\n"));
++  DEBUG ((EFI_D_WARN, "Project Silicium for %a %a\n",            FixedPcdGetPtr (PcdSmbiosSystemManufacturer), FixedPcdGetPtr (PcdSmbiosSystemModel)));
++  DEBUG ((EFI_D_WARN, "Firmware Version %s Build at %a on %a\n", PcdGetPtr (PcdFirmwareVersionString), __TIME__, __DATE__));
++  DEBUG ((EFI_D_WARN, "\n"));
++}
++#endif
++
++STATIC
++VOID
++SecDrawQuarterBar (
++  IN UINTN   QuarterIdx,
++  IN UINT32  BgraColor
++  )
++{
++  EFI_MEMORY_REGION_DESCRIPTOR  FbRegion;
++  UINT32                        Width  = FixedPcdGet32 (PcdFrameBufferWidth);
++  UINT32                        Height = FixedPcdGet32 (PcdFrameBufferHeight);
++  UINT32                        Y0;
++  UINT32                        X0;
++  UINT32                        X1;
++  UINTN                         RowBytes;
++
++  ZeroMem (&FbRegion, sizeof (FbRegion));
++  LocateMemoryRegionByName ("Display Reserved", &FbRegion);
++  LocateMemoryRegionByName ("Display_Reserved", &FbRegion);
++  if ((FbRegion.Address == 0) || (Width < 4) || (Height < 16)) {
++    return;
++  }
++
++  RowBytes = (UINTN)Width * sizeof (UINT32);
++  if ((UINT64)Height * RowBytes > FbRegion.Length) {
++    return;
++  }
++
++  Y0 = Height - 16;
++  X0 = (UINT32)((QuarterIdx * Width) / 4);
++  X1 = (UINT32)(((QuarterIdx + 1) * Width) / 4);
++  for (UINT32 y = Y0; y < Height; y++) {
++    UINT32 *Row = (UINT32 *)(UINTN)(FbRegion.Address + (UINTN)y * RowBytes);
++    for (UINT32 x = X0; x < X1; x++) {
++      Row[x] = BgraColor;
++    }
++  }
++
++  WriteBackInvalidateDataCacheRange (
++    (VOID *)(UINTN)(FbRegion.Address + (UINTN)Y0 * RowBytes),
++    16 * RowBytes
++    );
++}
++
++STATIC
++EFI_STATUS
++InitializeMemory (VOID)
++{
++  EFI_STATUS                    Status;
++  EFI_MEMORY_REGION_DESCRIPTOR  UefiMemoryRegion;
++  EFI_HOB_HANDOFF_INFO_TABLE   *HobList;
++
++  // Locate "DXE Heap" Memory Region
++  LocateMemoryRegionByName ("DXE Heap", &UefiMemoryRegion);
++  LocateMemoryRegionByName ("DXE_Heap", &UefiMemoryRegion);
++
++  // Save UEFI Memory Details
++  UINTN UefiMemoryBase = UefiMemoryRegion.Address;
++  UINTN UefiMemorySize = UefiMemoryRegion.Length;
++
++  // Verify UEFI Memory Base
++  if (UefiMemoryBase == 0 && UefiMemorySize == 0) {
++    DEBUG ((EFI_D_ERROR, "Failed to Locate \"DXE Heap\" Memory Region!\n"));
++    return EFI_NOT_FOUND;
++  }
++
++  // Initialize HOB List
++  HobList = HobConstructor ((VOID *)UefiMemoryBase, UefiMemorySize, (VOID *)UefiMemoryBase, (VOID *)(UefiMemoryBase + UefiMemorySize));
++  PrePeiSetHobList (HobList);
++
++  // Initialize MMU & Memory HOBs
++  Status = MemoryPeim (UefiMemoryBase, UefiMemorySize);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  // Build Stack HOB
++  BuildStackHob (FixedPcdGet64 (PcdCPUCoresStackBase), FixedPcdGet32 (PcdCPUCorePrimaryStackSize));
++
++  return EFI_SUCCESS;
++}
++
++STATIC
++VOID
++SecMain (VOID)
++{
++  EFI_STATUS Status;
++
++  // Do Platform Specific Initialization
++  PlatformInitialize ();
++
++#ifndef MDEPKG_NDEBUG
++  // Initialize Serial Port
++  Status = SerialPortInitialize ();
++  if (EFI_ERROR (Status)) {
++    return;
++  }
++
++  // Print Firmware Version
++  PrintFirmwareVersion ();
++
++  // Visual + ramoops milestone immediately after ClearFrameBuffer
++  SecDrawQuarterBar (0, 0xFF0077FF);
++  DEBUG ((EFI_D_WARN, "SEC: early ok x0=0x%lx\n", gSecEntryArg0));
++
++  // Initialize Debug Agent
++  InitializeDebugAgent (DEBUG_AGENT_INIT_POSTMEM_SEC, NULL, NULL);
++  SaveAndSetDebugTimerInterrupt (TRUE);
++#endif
++
++  // Initialize Memory
++  Status = InitializeMemory ();
++  if (EFI_ERROR (Status)) {
++    return;
++  }
++
++  DEBUG ((EFI_D_WARN, "SEC: memory HOBs done\n"));
++
++  // Build CPU HOB
++  BuildCpuHob (ArmGetPhysicalAddressBits (), PcdGet8 (PcdPrePiCpuIoSize));
++
++  // Set the Boot Mode
++  SetBootMode (BOOT_WITH_DEFAULT_SETTINGS);
++
++  // Initialize Platform HOBs
++  Status = PlatformPeim ();
++  DEBUG ((EFI_D_WARN, "SEC: platform HOBs done (%r)\n", Status));
++  if (EFI_ERROR (Status)) {
++    return;
++  }
++
++  // Pass on what the previous stage handed over in x0 (a DT address for a
++  // Linux-style boot loader), so a DXE driver can use it.
++  {
++    UINT64  EntryArg = gSecEntryArg0;
++
++    BuildGuidDataHob (&gSiliciumEntryArgHobGuid, &EntryArg, sizeof (EntryArg));
++  }
++
++  CheckHobList ();
++
++  // Run Library Cconstructors
++  DEBUG ((EFI_D_WARN, "SEC: constructor debug\n"));
++  BaseDebugLibSerialPortConstructor ();
++  DEBUG ((EFI_D_WARN, "SEC: constructor guided-section\n"));
++  ExtractGuidedSectionLibConstructor ();
++  DEBUG ((EFI_D_WARN, "SEC: constructor mmu\n"));
++  ArmMmuBaseLibConstructor ();
++  DEBUG ((EFI_D_WARN, "SEC: constructor lzma\n"));
++  LzmaDecompressLibConstructor ();
++  DEBUG ((EFI_D_WARN, "SEC: constructors done\n"));
++  CheckHobList ();
++
++  // Decompress all FVs
++  Status = DecompressFirstFv ();
++  DEBUG ((EFI_D_WARN, "SEC: FV decompressed (%r)\n", Status));
++  if (EFI_ERROR (Status)) {
++    DEBUG ((EFI_D_ERROR, "Failed to Decompress FV! Status = %r\n", Status));
++    return;
++  }
++
++  // Load DXE Core
++  DEBUG ((EFI_D_WARN, "SEC: loading DXE core\n"));
++  Status = LoadDxeCoreFromFv (NULL, 0);
++  if (EFI_ERROR (Status)) {
++    DEBUG ((EFI_D_ERROR, "Failed to Load DXE Core! Status = %r\n", Status));
++  }
++}
++
++VOID
++SecEntry (VOID)
++{
++  // The previous stage ran with its caches on. Clean and invalidate them before anything else: the UEFI writes its HOB tables and heap with
++  // the MMU and caches off, and lines the previous stage left would hide those writes (or be written back over them) once the caches are on.
++  SecCleanInvalidateDataCacheAll ();
++
++  // Disable Data Cache
++  ArmDisableDataCache ();
++
++  // Invalidate Instruction Cache
++  ArmInvalidateInstructionCache ();
++
++  // Enable Instruction Cache
++  ArmEnableInstructionCache ();
++
++  // Write back and invalidate Stack & UEFI FD D-Cache. A plain invalidate would discard what the entry code just stored there
++  // (live stack frames, gSecEntryArg0) if the previous stage left the data cache on.
++  WriteBackInvalidateDataCacheRange ((VOID *)FixedPcdGet64 (PcdCPUCoresStackBase), FixedPcdGet32 (PcdCPUCorePrimaryStackSize));
++  WriteBackInvalidateDataCacheRange ((VOID *)FixedPcdGet64 (PcdFdBaseAddress),     FixedPcdGet32 (PcdFdSize));
++
++  // Verify Exception Vector Table
++  ASSERT (((UINTN)SecVectorTable & ARM_VECTOR_TABLE_ALIGNMENT) == 0);
++
++  // Enable new Exception Vector Table
++  ArmWriteVBar ((UINTN)SecVectorTable);
++
++  // Enter Main SEC Function
++  SecMain ();
++}
+diff --git a/Silicon/Silicium/SiliciumPkg/Sec/Sec.inf b/Silicon/Silicium/SiliciumPkg/Sec/Sec.inf
+index 3a0a8a9..f153544 100644
+--- a/Silicon/Silicium/SiliciumPkg/Sec/Sec.inf
++++ b/Silicon/Silicium/SiliciumPkg/Sec/Sec.inf
+@@ -1,70 +1,72 @@
+-##
+-#  Copyright (c) 2015 Hewlett-Packard Development Company, L.P.
+-#  Copyright (c) 2011-2017, ARM Ltd. All rights reserved.
+-#  Copyright (c) 2020, Arm Limited. All rights reserved.
+-#
+-#  SPDX-License-Identifier: BSD-2-Clause-Patent
+-##
+-
+-[Defines]
+-  INF_VERSION                    = 0x00010005
+-  BASE_NAME                      = Sec
+-  FILE_GUID                      = 9AFFB503-E643-4141-8B90-17E8588B1D35
+-  MODULE_TYPE                    = SEC
+-  VERSION_STRING                 = 1.0
+-
+-[Sources]
+-  Sec.c
+-
+-[Sources.AArch64]
+-  AArch64/ArchSec.c
+-  AArch64/Exception.S
+-  AArch64/Helper.S
+-  AArch64/ModuleEntryPoint.S
+-
+-[Packages]
+-  ArmPkg/ArmPkg.dec
+-  MdePkg/MdePkg.dec
+-  ArmPlatformPkg/ArmPlatformPkg.dec
+-  MdeModulePkg/MdeModulePkg.dec
+-  EmbeddedPkg/EmbeddedPkg.dec
+-  SiliciumPkg/SiliciumPkg.dec
+-
+-[LibraryClasses]
+-  ArmLib
+-  PrePiLib
+-  DebugLib
+-  DebugAgentLib
+-  BaseMemoryLib
+-  PlatformSecLib
+-  PrePiHobListPointerLib
+-  CacheMaintenanceLib
+-  MemoryMapHelperLib
+-  MemoryInitPeiLib
+-  PlatformPeiLib
+-  SerialPortLib
+-  PrintLib
+-  TimerLib
+-  HobLib
+-
+-[Ppis]
+-  gArmMpCoreInfoPpiGuid
+-
+-[Guids]
+-  gArmMpCoreInfoGuid
+-  gSiliciumEntryArgHobGuid
+-
+-[Pcd]
+-  gEfiMdeModulePkgTokenSpaceGuid.PcdFirmwareVersionString
+-
+-[FixedPcd]
+-  gArmPlatformTokenSpaceGuid.PcdCPUCoresStackBase
+-  gArmPlatformTokenSpaceGuid.PcdCPUCorePrimaryStackSize
+-
+-  gArmTokenSpaceGuid.PcdFdBaseAddress
+-  gArmTokenSpaceGuid.PcdFdSize
+-
+-  gSiliciumPkgTokenSpaceGuid.PcdSmbiosSystemManufacturer
+-  gSiliciumPkgTokenSpaceGuid.PcdSmbiosSystemModel
+-
+-  gEmbeddedTokenSpaceGuid.PcdPrePiCpuIoSize
++##
++#  Copyright (c) 2015 Hewlett-Packard Development Company, L.P.
++#  Copyright (c) 2011-2017, ARM Ltd. All rights reserved.
++#  Copyright (c) 2020, Arm Limited. All rights reserved.
++#
++#  SPDX-License-Identifier: BSD-2-Clause-Patent
++##
++
++[Defines]
++  INF_VERSION                    = 0x00010005
++  BASE_NAME                      = Sec
++  FILE_GUID                      = 9AFFB503-E643-4141-8B90-17E8588B1D35
++  MODULE_TYPE                    = SEC
++  VERSION_STRING                 = 1.0
++
++[Sources]
++  Sec.c
++
++[Sources.AArch64]
++  AArch64/ArchSec.c
++  AArch64/Exception.S
++  AArch64/Helper.S
++  AArch64/ModuleEntryPoint.S
++
++[Packages]
++  ArmPkg/ArmPkg.dec
++  MdePkg/MdePkg.dec
++  ArmPlatformPkg/ArmPlatformPkg.dec
++  MdeModulePkg/MdeModulePkg.dec
++  EmbeddedPkg/EmbeddedPkg.dec
++  SiliciumPkg/SiliciumPkg.dec
++
++[LibraryClasses]
++  ArmLib
++  PrePiLib
++  DebugLib
++  DebugAgentLib
++  BaseMemoryLib
++  PlatformSecLib
++  PrePiHobListPointerLib
++  CacheMaintenanceLib
++  MemoryMapHelperLib
++  MemoryInitPeiLib
++  PlatformPeiLib
++  SerialPortLib
++  PrintLib
++  TimerLib
++  HobLib
++
++[Ppis]
++  gArmMpCoreInfoPpiGuid
++
++[Guids]
++  gArmMpCoreInfoGuid
++  gSiliciumEntryArgHobGuid
++
++[Pcd]
++  gEfiMdeModulePkgTokenSpaceGuid.PcdFirmwareVersionString
++
++[FixedPcd]
++  gArmPlatformTokenSpaceGuid.PcdCPUCoresStackBase
++  gArmPlatformTokenSpaceGuid.PcdCPUCorePrimaryStackSize
++
++  gArmTokenSpaceGuid.PcdFdBaseAddress
++  gArmTokenSpaceGuid.PcdFdSize
++
++  gSiliciumPkgTokenSpaceGuid.PcdSmbiosSystemManufacturer
++  gSiliciumPkgTokenSpaceGuid.PcdSmbiosSystemModel
++  gSiliciumPkgTokenSpaceGuid.PcdFrameBufferWidth
++  gSiliciumPkgTokenSpaceGuid.PcdFrameBufferHeight
++
++  gEmbeddedTokenSpaceGuid.PcdPrePiCpuIoSize

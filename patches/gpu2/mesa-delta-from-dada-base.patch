@@ -1,0 +1,436 @@
+diff --git a/src/freedreno/fdl/fd6_layout.c b/src/freedreno/fdl/fd6_layout.c
+index 67491ab..65c2054 100644
+--- a/src/freedreno/fdl/fd6_layout.c
++++ b/src/freedreno/fdl/fd6_layout.c
+@@ -193,7 +193,11 @@ fdl6_layout_image(struct fdl_layout *layout, const struct fd_dev_info *info,
+           * aligned gmem store. turnip can use CP_BLIT to work without this
+           * extra alignment, but gallium driver doesn't implement it yet
+           */
+-         if (layout->cpp > 4)
++         /* An explicit layout's rows are their owner's (an imported surface's): they take the
++          * hardware's own alignment, 64 bytes, and turnip loads and stores such an image over its
++          * texels alone where its size is not whole blocks (tu_attachment_unpadded).
++          */
++         if (layout->cpp > 4 && !explicit_layout)
+             layout->pitchalign = fdl_cpp_shift(layout) - 2;
+ 
+          /* when possible, use a bit more alignment than necessary
+diff --git a/src/freedreno/fdl/fd6_view.cc b/src/freedreno/fdl/fd6_view.cc
+index 67f2095..c56a830 100644
+--- a/src/freedreno/fdl/fd6_view.cc
++++ b/src/freedreno/fdl/fd6_view.cc
+@@ -537,7 +537,12 @@ fdl6_view_init(struct fdl6_view *view, const struct fdl_layout **layouts,
+       tile_mode == TILE6_LINEAR && args->base_miplevel != layout->mip_levels - 1;
+ 
+    view->ubwc_enabled = ubwc_enabled;
+-   view->is_mutable = layout->is_mutable;
++   /* Mutability changes how a tiled image's swap is stored (MUTABLEEN above, only set for TILE6_3). A linear image keeps its
++    * swap in memory whatever its formats, so it is not mutable for the code that loads and stores it through tile memory
++    * (tu_clear_blit.cc and the GMEM input attachments of tu_cmd_buffer.cc take the swap and MUTABLEEN for a mutable view): it
++    * swapped the tile's red and blue once more on the way to memory.
++    */
++   view->is_mutable = is_mutable;
+    view->color_swap = color_swap;
+ 
+    view->RB_MRT_BUF_INFO =
+diff --git a/src/freedreno/ir3/ir3_shader.h b/src/freedreno/ir3/ir3_shader.h
+index 85ac86b..7bee2de 100644
+--- a/src/freedreno/ir3/ir3_shader.h
++++ b/src/freedreno/ir3/ir3_shader.h
+@@ -1161,7 +1161,16 @@ _ir3_max_const(const struct ir3_shader_variant *v, bool safe_constlen)
+    } else if (safe_constlen) {
+       return compiler->max_const_safe - safe_shared_consts_size;
+    } else if (v->type == MESA_SHADER_FRAGMENT) {
+-      return compiler->max_const_frag - shared_consts_size;
++      /* Where a fragment shader may fill the whole pipeline's const space
++       * (max_const_frag == max_const_pipeline), a large one does, with pushed
++       * UBO ranges and its preamble: any const of another stage then makes
++       * ir3_trim_constlen swap it for its safe_constlen variant, which reads
++       * its uniforms from memory. Leave the other stages the share a safe
++       * variant would leave them.
++       */
++      uint32_t others = compiler->max_const_frag == compiler->max_const_pipeline ?
++         compiler->max_const_safe - safe_shared_consts_size : 0;
++      return compiler->max_const_frag - shared_consts_size - others;
+    } else {
+       return compiler->max_const_geom - shared_consts_size_geom;
+    }
+diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_clear_blit.cc
+index 1d33085..83c734b 100644
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -1594,7 +1594,8 @@ r3d_src_gmem_load(struct tu_cmd_buffer *cmd,
+                   const struct tu_image_view *iview,
+                   uint32_t layer)
+ {
+-   r3d_src_load<CHIP>(cmd, cs, iview, layer, VK_FILTER_NEAREST, true);
++   /* The memory side keeps the image's own swap (measured via swaptest4); a mutable tiled view's stays as upstream. */
++   r3d_src_load<CHIP>(cmd, cs, iview, layer, VK_FILTER_NEAREST, iview->view.is_mutable);
+ }
+ 
+ template <chip CHIP>
+@@ -1792,6 +1793,11 @@ r3d_dst_gmem(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+    } else {
+       RB_MRT_BUF_INFO = iview->view.RB_MRT_BUF_INFO;
+       gmem_offset = tu_attachment_gmem_offset(cmd, att, layer);
++      /* Tile memory holds colour in shader order for non-mutable (including linear) attachments. */
++      if (!iview->view.is_mutable) {
++         RB_MRT_BUF_INFO = (RB_MRT_BUF_INFO & ~A6XX_RB_MRT_BUF_INFO_COLOR_SWAP__MASK) |
++                           A6XX_RB_MRT_BUF_INFO_COLOR_SWAP(WZYX);
++      }
+    }
+ 
+    /* On a7xx we must always use FMT6_Z24_UNORM_S8_UINT_AS_R8G8B8A8. See
+@@ -5606,6 +5612,33 @@ fdm_apply_load_coords(struct tu_cmd_buffer *cmd,
+    r3d_coords_raw(cmd, cs, coords);
+ }
+ 
++/* A linear attachment over memory imported from a host pointer (an IOSurface's pages) or laid out by its owner (an explicit DRM
++ * format modifier layout, whose pitch fdl6_layout aligns to 64 bytes alone) has no padding past its edges: its rows are as tight
++ * as their owner made them and its last row may end the memory. GMEM loads and stores by blit events move whole gmem_align_w x
++ * gmem_align_h blocks, so such an attachment whose size is not whole blocks is loaded and stored by draws and 2D blits over its
++ * texels alone, and still renders in GMEM.
++ */
++bool
++tu_attachment_unpadded(struct tu_cmd_buffer *cmd, const struct tu_image_view *iview)
++{
++   const struct fd_dev_info *info = cmd->device->physical_device->info;
++   const struct fdl_layout *layout = &iview->image->layout[0];
++   if (layout->tile_mode != TILE6_LINEAR ||
++       !(iview->image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||
++         (iview->image->vk.external_handle_types &
++          (VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT |
++           VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT))))
++      return false;
++   /* A blit event's blocks reach up to gmem_align_w - 1 texels past a row's last one and up to gmem_align_h - 1 rows past
++    * the last row. Rows whose pitch holds the width rounded up to a block take that reach in their own padding (a surface
++    * 3048 texels wide with 64-byte rows has 8 texels of it), so only a height that is not whole blocks, or a pitch tighter
++    * than that, needs the draws and 2D blits: a screen-size surface otherwise paid a shaded load and a 2D store per pass.
++    */
++   const uint32_t level = iview->vk.base_mip_level;
++   const uint32_t reach = ALIGN_POT(iview->view.width, info->gmem_align_w) * layout->cpp;
++   return iview->view.height % info->gmem_align_h || reach > fdl_pitch(layout, level);
++}
++
+ template <chip CHIP>
+ static void
+ load_3d_blit(struct tu_cmd_buffer *cmd,
+@@ -5766,6 +5799,7 @@ tu_load_gmem_attachment(struct tu_cmd_buffer *cmd,
+ 
+    if (TU_DEBUG(3D_LOAD) ||
+        cmd->state.pass->has_fdm ||
++       tu_attachment_unpadded(cmd, iview) ||
+        /* Replicating unresolve seems to not work and the blob never uses it.
+         */
+        (a != gmem_a)) {
+@@ -5989,6 +6023,9 @@ tu_attachment_store_unaligned(struct tu_cmd_buffer *cmd, uint32_t a)
+    if (TU_DEBUG(UNALIGNED_STORE))
+       return true;
+ 
++   if (tu_attachment_unpadded(cmd, iview))
++      return true;
++
+    unsigned render_area_count =
+       cmd->state.per_layer_render_area ? cmd->state.pass->num_views : 1;
+ 
+diff --git a/src/freedreno/vulkan/tu_clear_blit.h b/src/freedreno/vulkan/tu_clear_blit.h
+index 1defb04..62d1e43 100644
+--- a/src/freedreno/vulkan/tu_clear_blit.h
++++ b/src/freedreno/vulkan/tu_clear_blit.h
+@@ -100,6 +100,9 @@ tu_store_gmem_attachment(struct tu_cmd_buffer *cmd,
+ void
+ tu_choose_gmem_layout(struct tu_cmd_buffer *cmd);
+ 
++bool
++tu_attachment_unpadded(struct tu_cmd_buffer *cmd, const struct tu_image_view *iview);
++
+ void
+ tu_cmd_fill_buffer_addr(VkCommandBuffer commandBuffer,
+                         VkDeviceAddress dstAddr,
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index 37d9184..cd77622 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -4105,6 +4105,37 @@ tu_pandora_render_stats(char *out, size_t size)
+    return at > 0 ? (size_t)at : 0;
+ }
+ 
++static uint64_t tu_render_mode_counts[8];
++
++static void
++tu_note_render_mode(struct tu_cmd_buffer *cmd, bool sysmem)
++{
++   const VkExtent2D extent = cmd->state.render_areas[0].extent;
++   const uint64_t kpx = (uint64_t) extent.width * extent.height / 1000;
++   const char *reason = cmd->state.rp.gmem_disable_reason;
++   const unsigned slot =
++      !sysmem ? 0 : reason && !strcmp(reason, "Autotune selected sysmem") ? 2 : 4;
++   p_atomic_inc(&tu_render_mode_counts[slot]);
++   p_atomic_add(&tu_render_mode_counts[slot + 1], kpx);
++   if (sysmem)
++      return;
++   for (unsigned i = 0; i < cmd->state.pass->attachment_count; i++) {
++      const struct tu_image_view *iview = cmd->state.attachments[i];
++      if (iview && tu_attachment_unpadded(cmd, iview)) {
++         p_atomic_inc(&tu_render_mode_counts[6]);
++         break;
++      }
++   }
++}
++
++extern "C" __attribute__((visibility("default"))) void tu_render_mode_stats(uint64_t out[8]);
++extern "C" __attribute__((visibility("default"))) void
++tu_render_mode_stats(uint64_t out[8])
++{
++   for (unsigned i = 0; i < 8; i++)
++      out[i] = p_atomic_read(&tu_render_mode_counts[i]);
++}
++
+ template <chip CHIP>
+ void
+ tu_cmd_render(struct tu_cmd_buffer *cmd_buffer,
+@@ -4116,11 +4147,12 @@ tu_cmd_render(struct tu_cmd_buffer *cmd_buffer,
+    tu_autotune::rp_key_opt rp_key = cmd_buffer->device->autotune->emit_preempt_latency_tracking_rp_hash(cmd_buffer);
+ 
+    tu_autotune::rp_ctx_t rp_ctx = NULL;
+-   if (use_sysmem_rendering(cmd_buffer, &rp_ctx, rp_key)) {
+-      pandora_rp_note(cmd_buffer, true);
++   const bool sysmem = use_sysmem_rendering(cmd_buffer, &rp_ctx, rp_key);
++   tu_note_render_mode(cmd_buffer, sysmem);
++   pandora_rp_note(cmd_buffer, sysmem);
++   if (sysmem) {
+       tu_cmd_render_sysmem<CHIP>(cmd_buffer, rp_ctx);
+    } else {
+-      pandora_rp_note(cmd_buffer, false);
+       tu_cmd_render_tiles<CHIP>(cmd_buffer, rp_ctx, fdm_offsets);
+    }
+ }
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+index ddf4794..7a996d7 100644
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -211,15 +211,17 @@ dw_wait_fence_raw(struct tu_device *dev, uint32_t fence, uint64_t abs_timeout_ns
+    }
+ }
+ 
+-static VkResult darwin_collect_retired(struct tu_device *dev);
++static VkResult darwin_collect_retired(struct tu_device *dev, bool opportunistic = false);
+ 
+ static VkResult
+ dw_wait_fence_locked_free(struct tu_device *dev, uint32_t fence, uint64_t abs_timeout_ns)
+ {
+    VkResult result = dw_wait_fence_raw(dev, fence, abs_timeout_ns);
+    /* Fence observation is also a retirement opportunity, so a quiet application
+-    * need not allocate another BO to release completed deferred storage. */
+-   return result == VK_SUCCESS ? darwin_collect_retired(dev) : result;
++    * need not allocate another BO to release completed deferred storage. A sweep
++    * another thread is running is that opportunity taken: this one does not wait
++    * behind its kernel calls. */
++   return result == VK_SUCCESS ? darwin_collect_retired(dev, true) : result;
+ }
+ 
+ static VkResult
+@@ -332,10 +334,15 @@ darwin_reap_locked(struct tu_device *dev, struct darwin_retire_state *retire)
+ }
+ 
+ static VkResult
+-darwin_collect_retired(struct tu_device *dev)
++darwin_collect_retired(struct tu_device *dev, bool opportunistic)
+ {
+    struct darwin_retire_state *retire = (struct darwin_retire_state *)dev->darwin_retire;
+-   pthread_mutex_lock(&retire->lock);
++   if (opportunistic) {
++      if (pthread_mutex_trylock(&retire->lock))
++         return VK_SUCCESS;
++   } else {
++      pthread_mutex_lock(&retire->lock);
++   }
+    VkResult result = darwin_reap_locked(dev, retire);
+    pthread_mutex_unlock(&retire->lock);
+    return result;
+@@ -615,6 +622,10 @@ darwin_bo_finish(struct tu_device *dev, struct tu_bo *bo)
+ 
+    struct darwin_retire_state *retire = (struct darwin_retire_state *)dev->darwin_retire;
+    pthread_mutex_lock(&retire->lock);
++   /* Zero the sparse-array BO slot under retire->lock BEFORE darwin_reap_locked can free the handle
++    * back to the kernel and allow another thread to reuse this same slot (UniXNU / data-a-live ad05978). */
++   const struct tu_bo gone = *bo;
++   memset(bo, 0, sizeof(*bo));
+    darwin_reap_locked(dev, retire);
+    if (retire->count == DARWIN_RETIRED_BOS && retire->failure == VK_SUCCESS) {
+       ++retire->pressure_waits;
+@@ -631,7 +642,7 @@ darwin_bo_finish(struct tu_device *dev, struct tu_bo *bo)
+       uint32_t fence = dw.last_fence;
+       pthread_mutex_unlock(&dw.lock);
+       unsigned slot = (retire->head + retire->count) % DARWIN_RETIRED_BOS;
+-      retire->entries[slot] = {bo->darwin_handle, bo->iova, bo->size, bo->map, bo->darwin_token, fence};
++      retire->entries[slot] = {gone.darwin_handle, gone.iova, gone.size, gone.map, gone.darwin_token, fence};
+       ++retire->count;
+       ++retire->enqueued;
+       darwin_reap_locked(dev, retire);
+@@ -642,9 +653,6 @@ darwin_bo_finish(struct tu_device *dev, struct tu_bo *bo)
+    }
+    pthread_mutex_unlock(&retire->lock);
+ 
+-   /* The BO structs live in a sparse array: zero the entry to mark it free. */
+-   memset(bo, 0, sizeof(*bo));
+-
+    u_rwlock_rdunlock(&dev->dma_bo_lock);
+ }
+ 
+@@ -1014,6 +1022,15 @@ darwin_device_get_suspend_count(struct tu_device *dev, uint64_t *suspend_count)
+    return 0;
+ }
+ 
++/* Submissions of this process's devices the kernel ended at a hang or a fault (darwin_device_check_status). */
++static uint32_t darwin_restarts;
++extern "C" __attribute__((visibility("default"))) uint32_t tu_darwin_restarts(void);
++extern "C" __attribute__((visibility("default"))) uint32_t
++tu_darwin_restarts(void)
++{
++   return p_atomic_read(&darwin_restarts);
++}
++
+ static VkResult
+ darwin_device_check_status(struct tu_device *device)
+ {
+@@ -1024,8 +1041,13 @@ darwin_device_check_status(struct tu_device *device)
+    if (kr != KERN_SUCCESS)
+       return vk_device_set_lost(&device->vk, "error getting GPU status: 0x%x", kr);
+    if (reply.faults != device->fault_count) {
++      /* The kernel ended a submission of this device (a hang or a fault): it retired that submission, restarted the GPU and
++       * replayed every other one. The device's memory, pipelines and queues are as they were, so the device is not lost: a
++       * Metal device keeps its resources across a GPU restart and only the command buffer in flight ends with an error, and a
++       * render server cannot make its resources again. The count is kept for the frontend's telemetry (tu_darwin_restarts).
++       */
++      p_atomic_add(&darwin_restarts, (uint32_t)(reply.faults - device->fault_count));
+       device->fault_count = reply.faults;
+-      return vk_device_set_lost(&device->vk, "GPU faulted or hung");
+    }
+    return VK_SUCCESS;
+ }
+diff --git a/src/freedreno/vulkan/tu_knl_darwin_redwood.h b/src/freedreno/vulkan/tu_knl_darwin_redwood.h
+index 55099e2..56e27a8 100644
+--- a/src/freedreno/vulkan/tu_knl_darwin_redwood.h
++++ b/src/freedreno/vulkan/tu_knl_darwin_redwood.h
+@@ -132,20 +132,39 @@ extern "C" __attribute__((visibility("default"))) void tu_darwin_note_surface(ui
+ extern "C" __attribute__((visibility("default"))) void
+ tu_darwin_note_surface(uint32_t id, const void *base, uint64_t bytes)
+ {
+-   if (!id || !base)
++   if (!base)
+       return;
++   const uint64_t addr = (uint64_t)(uintptr_t)base;
++   const uint64_t span = bytes ? bytes : 1;
++   const uint64_t end = addr + span;
+    pthread_mutex_lock(&rw.lock);
+-   unsigned free_at = rw.surface_next % ARRAY_SIZE(rw.surfaces);
+-   for (unsigned i = 0; i < ARRAY_SIZE(rw.surfaces); i++)
+-      if (rw.surfaces[i].base == (uint64_t)(uintptr_t)base) {
+-         free_at = i;
+-         break;
++   /* Evict any stale IOSurface entry overlapping [addr, addr + span).
++    * id == 0 or 0xffffffffu is an explicit eviction (on surface release or non-surface Shmem no-copy buffer). */
++   for (unsigned i = 0; i < ARRAY_SIZE(rw.surfaces); i++) {
++      if (!rw.surfaces[i].id)
++         continue;
++      const uint64_t sb = rw.surfaces[i].base;
++      const uint64_t se = sb + (rw.surfaces[i].bytes ? rw.surfaces[i].bytes : 1);
++      if (addr < se && sb < end) {
++         rw.surfaces[i].id = 0;
++         rw.surfaces[i].base = 0;
++         rw.surfaces[i].bytes = 0;
+       }
+-   rw.surfaces[free_at].id = id;
+-   rw.surfaces[free_at].base = (uint64_t)(uintptr_t)base;
+-   rw.surfaces[free_at].bytes = bytes;
+-   if (free_at == rw.surface_next % ARRAY_SIZE(rw.surfaces))
+-      rw.surface_next++;
++   }
++   if (id && id != 0xffffffffu) {
++      unsigned free_at = rw.surface_next % ARRAY_SIZE(rw.surfaces);
++      for (unsigned i = 0; i < ARRAY_SIZE(rw.surfaces); i++) {
++         if (!rw.surfaces[i].id) {
++            free_at = i;
++            break;
++         }
++      }
++      rw.surfaces[free_at].id = id;
++      rw.surfaces[free_at].base = addr;
++      rw.surfaces[free_at].bytes = bytes;
++      if (free_at == rw.surface_next % ARRAY_SIZE(rw.surfaces))
++         rw.surface_next++;
++   }
+    pthread_mutex_unlock(&rw.lock);
+ }
+ 
+@@ -293,7 +312,7 @@ rw_call_inner(uint32_t method, const void *in, size_t in_size, void *out, size_t
+       if (out_size < sizeof(*p))
+          return kIOReturnBadArgument;
+       *p = (NativeAdrenoAbiParams){.abi_version = NativeAdrenoAbiVersion, .input_bits = 48, .output_bits = 48,
+-                                   .flags = NativeAdrenoParamsHostImport, .max_bo_bytes = 1ull << NativeAdrenoAbiMaxBoBytesShift};
++                                   .flags = NativeAdrenoParamsHostImport, .max_bo_bytes = 256ull << 20};
+       return KERN_SUCCESS;
+    }
+    case NativeAdrenoMethodGetDeviceInfo: {
+@@ -337,7 +356,9 @@ rw_call_inner(uint32_t method, const void *in, size_t in_size, void *out, size_t
+       uint32_t id = 0;
+       pthread_mutex_lock(&rw.lock);
+       for (unsigned i = 0; i < ARRAY_SIZE(rw.surfaces); i++)
+-         if (rw.surfaces[i].id && rw.surfaces[i].base == a->address && a->bytes <= rw.surfaces[i].bytes + 4095)
++         if (rw.surfaces[i].id && rw.surfaces[i].base == a->address &&
++             a->bytes + 16384 >= rw.surfaces[i].bytes &&
++             a->bytes <= rw.surfaces[i].bytes + 16384)
+             id = rw.surfaces[i].id;
+       pthread_mutex_unlock(&rw.lock);
+       if (!id) {
+diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
+index 8b010ed..718c0b2 100644
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -1603,8 +1603,26 @@ tu_pipeline_cache_lookup(struct vk_pipeline_cache *cache,
+                                       &tu_shader_ops, application_cache_hit);
+    if (object)
+       return container_of(object, struct tu_shader, base);
+-   else
+-      return NULL;
++
++   /* A shader another pipeline cache of the device already holds (every
++    * shader made is kept in the device's own cache too, see
++    * tu_pipeline_cache_insert): an application that makes the same stages
++    * under several pipeline caches compiles them once. It was not found in
++    * the application's cache, which now takes it.
++    */
++   struct tu_device *dev = container_of(cache->base.device, struct tu_device, vk);
++   if (cache != dev->mem_cache) {
++      bool unused;
++      object = vk_pipeline_cache_lookup_object(dev->mem_cache, key_data, key_size,
++                                               &tu_shader_ops, &unused);
++      if (object) {
++         if (application_cache_hit)
++            *application_cache_hit = false;
++         object = vk_pipeline_cache_add_object(cache, object);
++         return container_of(object, struct tu_shader, base);
++      }
++   }
++   return NULL;
+ }
+ 
+ static struct tu_shader *
+@@ -1613,6 +1631,16 @@ tu_pipeline_cache_insert(struct vk_pipeline_cache *cache,
+ {
+    struct vk_pipeline_cache_object *object =
+       vk_pipeline_cache_add_object(cache, &shader->base);
++   struct tu_device *dev = container_of(cache->base.device, struct tu_device, vk);
++   if (cache != dev->mem_cache) {
++      /* Kept in the device's cache as well, for the other pipeline caches
++       * (tu_pipeline_cache_lookup).
++       */
++      struct vk_pipeline_cache_object *shared =
++         vk_pipeline_cache_add_object(dev->mem_cache,
++                                      vk_pipeline_cache_object_ref(object));
++      vk_pipeline_cache_object_unref(&dev->vk, shared);
++   }
+    return container_of(object, struct tu_shader, base);
+ }
+ 

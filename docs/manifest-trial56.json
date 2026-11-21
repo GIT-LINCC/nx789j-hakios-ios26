@@ -1,0 +1,71 @@
+{
+  "checkpoint": "trial-56",
+  "device": "nubia RedMagic 10 Pro (NX789J / SM8750 / Adreno 830)",
+  "target_os": "iOS 26 (arm64e, XNU 12377.121.6)",
+  "exported_at_utc": "2026-11-21T18:11:19Z",
+  "upstream_commits": {
+    "xnu": "ac9718fb1af618d5ce8678d0dc6e8a58f252216f",
+    "uefi_sheng": "66421cb7bb5694843aec8de1ca3d1de4c20cca38",
+    "mesa": "85fda3b36405bcaea8bffc64aa4f2651dc90770d",
+    "adrenometal": "cc0a4e8e57d20f4a4698753c2530875f2b10c0ca",
+    "metal2vulkan": "46e7cc96a284150bdf19b4a6a7890b0a8bc0ef71",
+    "adreno740": "be70fb13ed19d5fdf139d27977da6f54078cf50a",
+    "adrenopm4": "282606b528b2595bc4274ea7490b62b323f35a5f"
+  },
+  "kernel_args": "rd=md0 ufs=2 fbwidth=1216 fbheight=2688 vm_compression_limit=262144 nx789jtouch=1 touch_poll_us=2000 nx789jbuttons=1 cpus=8 bootcpu=2 dadagpu=6 dadagpu_keep=1 dadagpu_bin=0xe8 metal=1 metal_profile=1 dadascan=1 fb_hz=120 fb_threads=4 nx789j_panel_hz=120 dadacpu=3 dadacpu_khz=3000000 dadaboost=2500 dadagpu_mhz=1050 dadaboost_gpu=13 dadahot=850 dadacool=800 dadatoohot=950 dadaanyhot=1020 dadaddr=0x2000 pandora_tu_debug=nocb surf_keep_b3a8=1 qcom-usb-debug=1 qcom-usb-ctl=1 caenv=CA_DISABLE_FILTER_MERGING=1 caenv=CA_DISABLE_TILE_SHADERS=1 caenv=CA_DISABLE_INLINE_SDFS=1 epoch=1795275654 stacks=backboardd swaplog=0 sample=0 nxlog-id=hakios-stage2-trial56",
+  "verified_artifacts_not_committed": {
+    "boot.img (slot _a UEFI)": {
+      "size_bytes": 100663296,
+      "sha256": "8cef96720c98a24ca4793a82536fd818033ebb7799c5707269b3fbbfb3bf2038"
+    },
+    "vendor_boot.img (slot _a trial-56)": {
+      "size_bytes": 100663296,
+      "sha256": "124b1f78064aab348176547f58846e1ed1e3f3c56fef4169e136dd669fd36cbb"
+    },
+    "nx789j-stage2-dsu-payload.bin": {
+      "size_bytes": 93762336,
+      "sha256": "07b8e793b8c9f982eb12111f5e4dceb8e737dc76b173b978fb96a382f00f090b"
+    },
+    "root-trial56.apfs": {
+      "size_bytes": 72613888,
+      "sha256": "f06c21c707289055f5dc418b3e51dbd764b7a55d89a4402f962cff3064605ead"
+    },
+    "mach.development.bcm2837 (XNU 12377.121.6)": {
+      "size_bytes": 21040128,
+      "sha256": "bb4a8aec8a8ee3d2cf2559337c81921aae7ffcb685c83a52beb252851dbf33bf"
+    },
+    "loader-nx789j.efi": {
+      "size_bytes": 107520,
+      "sha256": "7d8a814ec33d27b93aaa04a30201ff4aef2537b277dced5fc04d183e880f56bc"
+    },
+    "libvulkan_freedreno.dylib (Turnip trial-56)": {
+      "size_bytes": 17364016,
+      "sha256": "65fb5cb0304e8d7b3a98a8ceb63c2ca6d0d32489d9714be0711cc2ba97b858f2"
+    },
+    "RedwoodMetal (AdrenoMetal+m2v trial-56)": {
+      "size_bytes": 35180544,
+      "sha256": "fb99b0a944bd81eaf32868b7de8ef9e0ad7ca259eaa60ed326305ecf61d56ca7"
+    },
+    "libredwood26.dylib (trial-53+)": {
+      "size_bytes": 172736,
+      "sha256": "d7490c970d1479f57fd77f25112dd55324061b457413c48c41f22d827331b1a7"
+    },
+    "pandora_sink (trial-51+)": {
+      "size_bytes": 85904,
+      "sha256": "5364ac34cbcdd3b58a6c488c33eee793137df2ca3ffb089a7bab28c3242c410e"
+    }
+  },
+  "on_device_verification_trial56": {
+    "vktest": "PASS (0 failures)",
+    "usb_cdc_uptime_s": 120.03,
+    "usb_cdc_log_bytes": 1779168,
+    "sxnu1_status": "OK",
+    "preemption_faults": 0,
+    "sigbus_count": 0,
+    "idle_temp_c": 45.1
+  },
+  "slot_b_stock_reference_sha256": {
+    "boot_b": "0c17a73b0b4267d326de5123d1be0ed00c874a7c386ae3e9caf36f69d6f493da",
+    "vendor_boot_b": "9e0c14b0446db42e7710b93eee881d9e2cc50aaa1a290f39566898ca4b9602b5"
+  }
+}

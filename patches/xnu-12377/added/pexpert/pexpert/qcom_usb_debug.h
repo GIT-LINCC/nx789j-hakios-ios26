@@ -1,0 +1,84 @@
+/* SPDX-License-Identifier: MIT */
+#ifndef _PEXPERT_QCOM_USB_DEBUG_H_
+#define _PEXPERT_QCOM_USB_DEBUG_H_
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifndef XNU_QCOM_USB_DEBUG
+#define XNU_QCOM_USB_DEBUG 1
+#endif
+
+enum qcom_usb_debug_phase {
+	QCOM_USB_DEBUG_NOT_INITIALIZED,
+	QCOM_USB_DEBUG_DISABLED,
+	QCOM_USB_DEBUG_PREPARING,
+	QCOM_USB_DEBUG_ACTIVE,
+	QCOM_USB_DEBUG_STOPPED,
+	QCOM_USB_DEBUG_REFUSED,
+	QCOM_USB_DEBUG_IO_FAILED
+};
+
+struct qcom_usb_debug_status {
+	uint32_t phase, error;
+	int32_t core_result;
+	uint32_t qcom_result, restore_result, dma_mode, dma_lease_active;
+	uint32_t vbus_owned, vbus_saved;
+	uint32_t phy_owned, phy_saved, phy_applied, phy_restoring, stop_failed;
+	uint32_t dma_address_width, hwparams0;
+	uint32_t last_trace, trace_a, trace_b, traces;
+	uint32_t poll_calls, last_poll_events, io_failed;
+	uint64_t dma_pa, counter_frequency, cache_line, dropped;
+	uint32_t domain_result, domain_stage, domain_bank, domain_slot, domain_asid;
+	uint64_t tables_pa, dma_iova, domain_last_address, domain_last_expected, domain_last_readback;
+	uint32_t diag_enabled, diag_checkpoint;
+	uint64_t buffer_capacity, buffer_pending, buffer_high_water, buffer_accepted;
+	uint64_t buffer_overflow, buffer_contended, buffer_replayed, transport_pending;
+	uint64_t rx_overflow, control_replies;
+	uint32_t rx_pending, rx_generation;
+	uint32_t control_enabled, control_hook_owned, control_reboot_state, control_rejected;
+	uint32_t prepare_result, prepare_stage, prepare_readback;
+};
+
+enum qcom_usb_framebuffer_format {
+	QCOM_USB_BGRA8888 = 1,
+	QCOM_USB_RGBA8888 = 2
+};
+
+struct qcom_usb_framebuffer {
+	const volatile uint8_t *pixels;
+	size_t bytes;
+	uint32_t width, height, stride;
+	enum qcom_usb_framebuffer_format format;
+};
+
+typedef int (*qcom_usb_screenshot_capture)(void *cookie, uint8_t *rgb,
+    size_t capacity, uint32_t *width, uint32_t *height);
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+int qcom_usb_debug_init(void);
+int qcom_usb_debug_boot_cpu(void);
+void qcom_usb_debug_putc(char c);
+size_t qcom_usb_debug_write(const void *bytes, size_t count);
+void qcom_usb_debug_poll(void);
+int qcom_usb_debug_poll_active(void);
+int qcom_usb_debug_control_start(void);
+int qcom_usb_debug_control_take_reboot(void);
+int qcom_usb_debug_control_arm_reboot(void);
+void qcom_usb_debug_control_reboot_failed(int result);
+int qcom_usb_debug_wait_drained(unsigned int timeout_ms);
+void qcom_usb_debug_panic_prepare(void);
+void qcom_usb_debug_panic_drain(void);
+int qcom_usb_debug_stop(void);
+void qcom_usb_debug_get_status(struct qcom_usb_debug_status *status);
+int qcom_usb_debug_register_screenshot(qcom_usb_screenshot_capture capture, void *cookie);
+int qcom_usb_debug_register_framebuffer(const struct qcom_usb_framebuffer *framebuffer);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* _PEXPERT_QCOM_USB_DEBUG_H_ */

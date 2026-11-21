@@ -1,0 +1,21 @@
+# Build outputs, raw images, proprietary Apple files, logs
+*.img
+*.apfs
+*.bin
+*.dylib
+*.so
+*.a
+*.o
+*.d
+*.ko
+*.metallib
+*.ipsw
+*.dmg
+*.log
+*.raw
+*.bak
+__pycache__/
+*.pyc
+.DS_Store
+BUILD/
+out/

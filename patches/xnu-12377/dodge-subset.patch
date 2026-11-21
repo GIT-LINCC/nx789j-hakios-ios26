@@ -1,0 +1,235 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index c99e22e..ea08f3b 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -112,6 +112,7 @@ bsd/dev/redwood_input.c	standard
+ bsd/dev/redwood_virtio_input.c	standard
+ bsd/dev/redwood_goodix.c	standard
+ bsd/dev/hakios_dada_touch.c	standard
++bsd/dev/hakios_soc.c               standard
+ bsd/dev/hakios_dada_gauge.c	standard
+ bsd/dev/hakios_dada_amp.c	standard
+ bsd/dev/hakios_dada_audio.c	standard
+diff --git a/bsd/dev/redwood_adsp.c b/bsd/dev/redwood_adsp.c
+index 39ccd67..5cc2aa7 100644
+--- a/bsd/dev/redwood_adsp.c
++++ b/bsd/dev/redwood_adsp.c
+@@ -94,6 +94,8 @@
+ #include <sys/vnode_internal.h>
+ #include <vm/vm_kern.h>
+ #include <vm/vm_kern_xnu.h>  /* xnu-12377: KMA_*/kmem_alloc moved to the internal header */
++
++#include "hakios_soc.h"        /* which phone is this: its addresses, from its device tree */
+ #include <sys/redwood_audio.h>
+ #include <sys/redwood_input.h>
+ 
+@@ -4742,19 +4744,40 @@ redwood_adsp_init(void)
+ 	if (last_step == 0 && (!PE_parse_boot_argn("adsp", &on, sizeof(on)) || on != 1)) {
+ 		return;
+ 	}
+-	if (option("dadaadsp")) {
+-		dada = true;
+-		smem_phys = 0x81d00000UL;
+-		cmd_db_phys = 0x81c60000UL;
+-		adsp_memory = 0x9ee00000u;
+-		adsp_memory_size = 0x04580000u;
+-		ipcc.phys = 0x00406000;
+-		rsc.phys = 0x16520000;
+-		glink.channel[CHANNEL_APR].name = "adsp_apps";     /* GPR, AudioReach's */
+-		printf("adsp: the Xiaomi 15's (dada) audio DSP: its addresses and its companion image (dadaadsp=1)\n");
++	/*
++	 * The audio DSP's addresses come from the SoC layer, which read them out of the
++	 * phone's own device tree. On this phone (dodge) the DSP window is
++	 * 0x5080000 bytes; on the Xiaomi 15 (dada) it is 0x4580000 -- so a hardcoded
++	 * value would be wrong on one of them, and the ADSP's shared memory runs past
++	 * the end of the window when it is.
++	 *
++	 * dadaadsp=1 still forces the dada path (for a phone whose tree says nothing).
++	 */
++	const struct hakios_soc_facts *soc = hakios_soc_facts();
++	if (option("dadaadsp") || (soc != NULL && soc->adsp_memory != 0)) {
++			dada = true;
++			if (soc != NULL) {
++					smem_phys = soc->smem_phys;
++					cmd_db_phys = soc->cmd_db_phys;
++					adsp_memory = soc->adsp_memory;
++					adsp_memory_size = soc->adsp_memory_size;
++					ipcc.phys = soc->ipcc_phys;
++					rsc.phys = soc->rsc_phys;
++			} else {
++					/* no tree: the Xiaomi 15's addresses, as they always were */
++					smem_phys = 0x81d00000UL;
++					cmd_db_phys = 0x81c60000UL;
++					adsp_memory = 0x9ee00000u;
++					adsp_memory_size = 0x04580000u;
++					ipcc.phys = 0x00406000;
++					rsc.phys = 0x16520000;
++			}
++			glink.channel[CHANNEL_APR].name = "adsp_apps";     /* GPR, AudioReach's */
++			printf("adsp: the SM8750's audio DSP: its addresses from the device tree (%s)\n",
++				hakios_soc_device() ? hakios_soc_device() : "dada");
+ 	} else if (pe_arm_get_soc_base_phys() != REDWOOD_SOC_BASE) {
+-		printf("adsp: adsp=1 and adsp_step=N are for the phone's audio DSP, and this is not the phone\n");
+-		return;
++			printf("adsp: adsp=1 and adsp_step=N are for the phone's audio DSP, and this is not the phone\n");
++			return;
+ 	}
+ 	if (last_step == 0) {
+ 		/* all of it, on a thread of its own, and left up (on dada not step 11: SM8750's audio services are
+diff --git a/bsd/dev/redwood_goodix.c b/bsd/dev/redwood_goodix.c
+index f969cbd..fc6d969 100644
+--- a/bsd/dev/redwood_goodix.c
++++ b/bsd/dev/redwood_goodix.c
+@@ -1027,7 +1027,10 @@ focaltech_write(uint8_t address, const uint8_t *data, uint32_t length)
+ #define FTS_ROMBOOT_CMD_START_APP       0x08
+ #define FTS_FLASH_PACKET_LENGTH         32		/* bytes per PRAM write */
+ 
++/* Only the optional redwood FocalTech path needs this vendor firmware. */
++#if __has_include("redwood_focaltech_fw.h")
+ #include "redwood_focaltech_fw.h"
++#endif
+ 
+ /*
+  * Vendor fts_read_bootid(): send { 0x55, 0xAA } as a 2-byte framed write (treated as a write of
+@@ -1145,6 +1148,12 @@ focaltech_probe(bool verbose)
+ 		return true;
+ 	}
+ 
++#ifndef FOCALTECH_FW_LENGTH
++	if (verbose) {
++		printf("focaltech: firmware is not embedded; cold initialization unavailable\n");
++	}
++	return false;
++#else
+ 	if (!focaltech_enter_boot_rom()) {
+ 		if (verbose) {
+ 			printf("focaltech: chip not in boot ROM; last read runtime %02x %02x\n", high, low);
+@@ -1171,6 +1180,7 @@ focaltech_probe(bool verbose)
+ 		printf("focaltech: firmware did not come up (last runtime read %02x %02x)\n", high, low);
+ 	}
+ 	return false;
++#endif /* FOCALTECH_FW_LENGTH */
+ }
+ 
+ /* ---- FocalTech touch reports --------------------------------------------------------------------- */
+@@ -1505,7 +1515,11 @@ redwood_goodix_init(void)
+ 	uint32_t enabled = 0;
+ 	thread_t thread;
+ 
+-	if (!PE_parse_boot_argn("touchscreen", &enabled, sizeof(enabled)) || !enabled) {
++	/* Only touchscreen=1 is the POCO X5 Pro's Goodix/FocalTech panel. With `!enabled` any
++	 * non-zero value started this worker too, so touchscreen=2 (the OnePlus 13's S3910 over the
++	 * loader's GPIO lease, bsd/dev/redwood_s3910.c) also ran bring_up() against this phone's
++	 * GENI/GPIO/RPMh addresses and wrote registers outside the lease the loader verified. */
++	if (!PE_parse_boot_argn("touchscreen", &enabled, sizeof(enabled)) || enabled != 1) {
+ 		return;
+ 	}
+ 	PE_parse_boot_argn("touch_flip", &flip, sizeof(flip));
+diff --git a/bsd/miscfs/ramfs/ramfs.c b/bsd/miscfs/ramfs/ramfs.c
+index ed657fd..52e101a 100644
+--- a/bsd/miscfs/ramfs/ramfs.c
++++ b/bsd/miscfs/ramfs/ramfs.c
+@@ -1460,6 +1460,18 @@ ramfs_mnomap(__unused struct vnop_mnomap_args *ap)
+ 	return 0;
+ }
+ 
++/*
++ * SQLite (and therefore PosterBoard's CoreData stores, v35) opens a database with fcntl/OFD
++ * locks; a filesystem without a lock entry point answers ENOTSUP and the open fails with
++ * SQLITE_CANTOPEN (14). A RAM volume is private to one boot and gone at reset, so there is no
++ * second host to exclude: reporting every lock as granted is the whole contract it needs.
++ */
++static int
++ramfs_advlock(__unused struct vnop_advlock_args *ap)
++{
++	return 0;
++}
++
+ /* Fill pages of the page cache from the file. */
+ static int
+ ramfs_pagein(struct vnop_pagein_args *ap)
+@@ -1788,6 +1800,7 @@ const struct vnodeopv_entry_desc ramfs_vnodeop_entries[] = {
+ 	{ .opve_op = &vnop_pathconf_desc, .opve_impl = (VOPFUNC)ramfs_pathconf },
+ 	{ .opve_op = &vnop_mmap_desc, .opve_impl = (VOPFUNC)ramfs_mmap },
+ 	{ .opve_op = &vnop_mnomap_desc, .opve_impl = (VOPFUNC)ramfs_mnomap },
++	{ .opve_op = &vnop_advlock_desc, .opve_impl = (VOPFUNC)ramfs_advlock },
+ 	{ .opve_op = &vnop_pagein_desc, .opve_impl = (VOPFUNC)ramfs_pagein },
+ 	{ .opve_op = &vnop_pageout_desc, .opve_impl = (VOPFUNC)ramfs_pageout },
+ 	{ .opve_op = &vnop_getxattr_desc, .opve_impl = (VOPFUNC)ramfs_getxattr },
+diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
+index b13a691..a66acc4 100644
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -103,6 +103,14 @@ int shared_region_persistence = 0;      /* no by default */
+ /* delay in seconds before reclaiming an unused shared region */
+ TUNABLE_WRITEABLE(int, shared_region_destroy_delay, "vm_shared_region_destroy_delay", 120);
+ 
++/*
++ * hakios: boot-arg dyldtrace=1 -- one line each time a task's shared region is created or entered,
++ * and each time a slid mapping is installed into it.  A task that runs the dyld shared cache
++ * without ever taking this path is running it from a bare mmap: its authenticated pointers were
++ * never rewritten by the pager, and the first autia/autda on one of them faults (ESR EC 0x1c).
++ */
++TUNABLE(bool, hakios_dyld_trace, "dyldtrace", false);
++
+ #if DEVELOPMENT || DEBUG
+ #define PANIC_ON_DYLD_ISSUE_DEFAULT 0
+ #else /* DEVELOPMENT || DEBUG */
+@@ -2498,6 +2506,11 @@ vm_shared_region_enter(
+ 	}
+ 
+ 	kr = vm_shared_region_insert_placeholder(map, shared_region);
++	if (hakios_dyld_trace) {
++		printf("hakios: shared_region enter map=%p cpu=%d/%d reslide=%d base=0x%llx kr=0x%x\n",
++		    (void *)VM_KERNEL_ADDRPERM(map), cpu, cpu_subtype, reslide,
++		    (uint64_t)shared_region->sr_base_address, kr);
++	}
+ 
+ 	if (kr == KERN_SUCCESS) {
+ 		/* let the task use that shared region */
+@@ -2740,6 +2753,11 @@ vm_shared_region_slide_mapping(
+ 		kr = KERN_RESOURCE_SHORTAGE;
+ 		goto done;
+ 	}
++	if (hakios_dyld_trace) {
++		printf("hakios: slide_mapping slid=0x%llx size=0x%llx prot=%d\n",
++		    (uint64_t)si->si_slid_address, (uint64_t)(si->si_end - si->si_start),
++		    (int)prot);
++	}
+ 
+ #if CONFIG_SECLUDED_MEMORY
+ 	/*
+diff --git a/osfmk/vm/vm_shared_region_pager.c b/osfmk/vm/vm_shared_region_pager.c
+index 4236ee3..368ab46 100644
+--- a/osfmk/vm/vm_shared_region_pager.c
++++ b/osfmk/vm/vm_shared_region_pager.c
+@@ -480,6 +480,9 @@ shared_region_pager_data_initialize(
+  * Handles page-in requests from VM.
+  */
+ int shared_region_pager_data_request_debug = 0;
++/* hakios: boot-arg dyldtrace=1 -- one line per page-in, with the key the slide used. */
++extern bool hakios_dyld_trace;
++static unsigned hakios_dyld_trace_pages;
+ kern_return_t
+ shared_region_pager_data_request(
+ 	memory_object_t         mem_obj,
+@@ -741,6 +744,19 @@ retry_src_fault:
+ 			    0
+ #endif /* __has_feature(ptrauth_calls) */
+ 			    );
++			if (hakios_dyld_trace && hakios_dyld_trace_pages < 12) {
++				hakios_dyld_trace_pages++;
++				printf("hakios: cache_page task=%p off=0x%llx ptrauth=%d jop=0x%llx kr=0x%x "
++				    "word=%016llx\n", (void *)VM_KERNEL_ADDRPERM(current_task()),
++				    (uint64_t)(pager->srp_backing_offset + offset + cur_offset),
++#if __has_feature(ptrauth_calls)
++				    pager->srp_slide_info->si_ptrauth,
++				    (uint64_t)pager->srp_jop_key,
++#else
++				    0, (uint64_t)0,
++#endif
++				    kr, *(uint64_t *)(dst_vaddr + offset_in_page));
++			}
+ 			if (shared_region_pager_data_request_debug) {
+ 				printf("shared_region_data_request"
+ 				    "(%p,0x%llx+0x%llx+0x%04llx): 0x%llx "

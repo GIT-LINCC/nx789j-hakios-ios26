@@ -1,0 +1,3 @@
+upstream: https://github.com/UniXNU/uefi-sheng.git
+upstream_commit: 66421cb7bb5694843aec8de1ca3d1de4c20cca38
+local_checkpoint_commit: f8606b8db13c1214b27562c5c42948ff368567a5

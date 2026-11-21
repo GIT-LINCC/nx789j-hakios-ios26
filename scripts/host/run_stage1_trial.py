@@ -1,0 +1,353 @@
+#!/usr/bin/env python3
+"""Deploy NX789J trial-d onto slot A with strict readback verification and single-trial GPT fallback."""
+from __future__ import annotations
+
+import argparse
+from datetime import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, r'M:\unixnu-artifacts\root-readonly\implementation-20261107\trial-ufsro-20261107-05')
+from slot_retry import SECTOR, single_trial, validate  # noqa: E402
+
+DEFAULT_SERIAL = 'FY243261035B'
+SERVICE = 'android.hardware.boot.IBootControl/default'
+DEVICE_REPO = Path(r'H:\UniXNU-nx789j')
+DEFAULT_BACKUP = Path(r'M:\unixnu-artifacts\nx789j-21H461\phase5-trials\device-backup-20261116')
+EXPECTED_B = {
+    'boot_b': '0c17a73b0b4267d326de5123d1be0ed00c874a7c386ae3e9caf36f69d6f493da',
+    'vendor_boot_b': '9e0c14b0446db42e7710b93eee881d9e2cc50aaa1a290f39566898ca4b9602b5',
+}
+ALLOWED_PRIOR_A = {
+    'boot_a': {
+        '675067065b91bac30e625a24593864bfceaf14065b8e6c09fede2ca27f00b3f3',  # stock backup
+        '300e5b6ebf84e8053f788878aeac68a66736ceb7cfa4419d6ca5de516d1cbc38',  # trial-b/c padded boot.img
+        'ef42cfcfb662528b7ff76da14c940d04a616d43dd488061a4545661d168abbfd',  # trial-x padded boot.img
+        '8dcec89ce864b79c311fed2582e401be7f470611d4422f8b64a5361f39599224',  # hakios stage1 trial-01 padded boot.img
+        '2ed5fbe71845790cbb5d5fd007f916b2f6308cd58a1ea22e7af8b08f8735369c',  # hakios stage1 fixed trial-02 padded boot.img
+        '33d771b192d747db8d37187e73449bfdbeebab1da81323de9038c459a941a03c',  # hakios stage1 trial-03 padded boot.img
+        'fe5d62dff98806fcfc2459a99f46929f87263ccb530d63d2d21202b2739f5927',  # hakios stage1 trial-04 padded boot.img
+        'e7d2077a3d05a147910e76ba5d4c0488ad3305b64c04512bc283d49818ec87c7',  # hakios stage2 trial-05 usb padded boot.img
+        '8cef96720c98a24ca4793a82536fd818033ebb7799c5707269b3fbbfb3bf2038',  # hakios stage2 trial-06 golden padded boot.img
+        '54551bf7c173b12384327934af644337736f6be63d3186c7187018646d44e75a',  # hakios stage2 trial-06 partial write over trial-05 tail
+    },
+    'vendor_boot_a': {
+        '77669b7d60dd9ec28c1c6e51719d545330d657597a68cab6aa0979dee621f0ae',  # stock backup
+        '55f845ab13736c34581870a4ad8043fe273220cfcf7b8f41dcfa2597c9afc75b',  # trial-c vendor_boot.img
+        '0bc8c1111ad2e83a372639d23a8fb7a93ad0973c72a6dff00df016820ba8ac4f',  # trial-d vendor_boot.img
+        'e9124b6bb596b0207d981364526e137ab566b8e8e2a1c169a955e5bd5bec4d7a',  # trial-e vendor_boot.img
+        '2b6e2994f07aa1d07f54f830a85acdc6121b38871cecf0332c7bc041992e6f51',  # trial-f vendor_boot.img
+        '00c5e017b355edec35b853016d79bf2e6e1f55db7b4db27d552affc0b4b5881a',  # trial-g vendor_boot.img
+        '92f90ef975df5dfc0f87b2d919113be8ed3da00bce444641e6c5b03d362741d6',  # trial-h vendor_boot.img
+        'bfce3cf9922486a9bd39aaadb3ae4e0db03bda7294f506485f514e3fefad045d',  # trial-i vendor_boot.img
+        '724f6c38e266ab570351b3283c8c6d3e60143c6d39472d1e61a626e45fc688e7',  # trial-j vendor_boot.img
+        'b5a23107aa3896214f6cd480611fb4f9801ed04e993c50715cc765ccafed29fd',  # trial-k vendor_boot.img
+        '2928513ccf184d42dcf6e7dd000d74cb4527997880220560fc24a76d6ad868fd',  # trial-l vendor_boot.img
+        'c447aecbb42e6ff4a669a93e74019e8ca7bc3f552bc64a6c83c5a3fae5eb59e4',  # trial-m vendor_boot.img
+        '9007a8671178fb0f229f09e5a2df860278016699dd7e93977c72e5fcb04fd711',  # trial-n vendor_boot.img
+        'c6575e8b68ac06ea8f76b1def0d03b6a152b10f89fd54f6f190f411f450382d3',  # trial-o vendor_boot.img
+        '9c37955b3a93a04fea33f321ca6c8d5022185fbbc431a5db433dfe7faabea33c',  # trial-p vendor_boot.img
+        'b4e0d4f2f3fd84572394d49198e645c9760fcb8072edb08a89a7e96ad19fb300',  # trial-q vendor_boot.img
+        'a08ae64f973e1b96976cf02b400a682ac970ebf8339906fb5327f50ee9169170',  # trial-r vendor_boot.img
+        'dced5a424c57a91ef658ab74b7377133b141796cd7f2a3da481d2cf133c60583',  # trial-s vendor_boot.img
+        'c3cab017f218be38e16cba56c6cf4d918cbd98698f9ce8e2e27d8ec1241fa8ed',  # trial-t vendor_boot.img
+        'a2d6131b9c98a0a987c73da01d0e5aa322f4b5c22565f16c15b6d7b9cf398d5e',  # trial-u vendor_boot.img
+        'd9122dadfaa409a05b11accbce37ac44d182f5d1dcb3cea1f869a3232b528050',  # trial-v vendor_boot.img
+        'db70c98d2711f46aeee34f8639fb6b7e101c215f1d08c083669aacbfc14090a5',  # trial-w/x vendor_boot.img
+        '2263b69c9a54c63dff884fabb365ced1bb09c03d9a5325ffbe0ae8018b449860',  # hakios stage1 fixed pac-oneshot vendor_boot.img
+        '9973426f0b14b91b5ad234d591b56033bb04ff6446f8e9a2eca2245fc853bdd8',  # hakios stage1 trial-03 pac-oneshot vendor_boot.img
+        'b2107a90a0c0c4099282eae6cbb39a0a7a3445ca77378b590fc8b1e704a4d740',  # hakios stage1 trial-04 pac-oneshot vendor_boot.img
+        '648e0e112ad70651a3ecd6ac8a661a980c655cc7ff873f4e8c8574edcb41f783',  # hakios stage2 trial-06 dsu vendor_boot.img
+        '170f08b68bf2cabe58a02fe875c44f96fc65510d28386df14f0ad2b039a50dbc',  # hakios stage2 trial-07 dsu ufshci vendor_boot.img
+        'b111696df90a0746e0d4ec804128523d4f764fd3cbb2ebe0a805e9595639fe61',  # hakios stage2 trial-08 dsu sm8750-smmu vendor_boot.img
+        'e5065c1e1311cdeaa280696c98a2dee441ca3b107147cb74579d59643bccdfd9',  # hakios stage2 trial-09 dsu ufshci-fix vendor_boot.img
+        '81db6ede9cc405dd181530f0005ee6064e698afb4cce018c2f77609db08e0e7e',  # hakios stage2 trial-10 dsu scm-sdi-reset-fix vendor_boot.img
+        '3895c00c65f12ac53ae2523af652576119e6a1a8b2494a11f9f983d74c56aec0',  # hakios stage2 trial-11 dsu skip-logdump-gop vendor_boot.img
+        '0246686b4111d59ff175bccb11deef87a1b8a785b657f5391b1c18e54020a2c1',  # hakios stage2 trial-12 dsu cold-reset-rb-diag vendor_boot.img
+        '7c5154f1a80b79fc818f2fe65027b2e7e659369ced37b58b3cfb1e396022a830',  # hakios stage2 trial-13 dsu wdt-1s-warm-reset vendor_boot.img
+        '81717e892a16b79d09671a4fb226caf09582ad95679e2f79b230187d1fd39677',  # hakios stage2 trial-14 dsu persona-bypass vendor_boot.img
+        '806bbc389a490a7d9636dd5212a8b2758ac02c817eeb364af844ff9ddd6b1b42',  # hakios stage2 trial-15 dsu lsd-um-dlopen vendor_boot.img
+        '3e497e62a5b3a4eee5a5ff558606e6c87f2fe0a066b8b42dd1d471856749bbb8',  # hakios stage2 trial-16 dsu inject-um-daemons vendor_boot.img
+        'd43659036bba52d99e40f280be6b43b3c6df525b1c6682126a96a33d66b223d0',  # hakios stage2 trial-17 dsu minimal-13-daemons vendor_boot.img
+        '0ea50d621d6a22f5cf6cb647e99f1b97a3846839fe18e34fc22e5f4eac3f2086',  # hakios stage2 trial-18 dsu unblocker-persona-mc vendor_boot.img
+        '9dbe4390b49bd0550e9677b59da9724fd9a8a809f6877f54008cd3f369037203',  # hakios stage2 trial-19 ls/posterboard diagnostics vendor_boot.img
+        'edb3bd4de2fc9595b1d2a42c88558346a9ad2cb5b169cfe378386a7940b01e22',  # hakios stage2 trial-20 empty-arr persona + installd diag + silent sb vendor_boot.img
+        'd12398fe3dc7e5840afb30c320f9d0522a5cf8dc49130ff3a2e53b283f579c8c',  # hakios stage2 trial-21 lsd+installd MI hooks + quiet PB vendor_boot.img
+        'a52dc668343b0ec61a52f0896b42dc238113010839a6e3002ffe0a4d2bd17d97',  # hakios stage2 trial-22 synthetic personal persona vendor_boot.img
+        'a14eb9fbc3e390e5a65f251e5b97e1ef152ee56aed1a893652bc24a240af2d69',  # hakios stage2 trial-23 SBRendererService CPU + CollectionsPoster 7565 + WidgetRenderer UI fixes vendor_boot.img
+        'c6499b102a1213078db058f6a93b81a590b6bc86aca605b9482c716d35a59e13',  # hakios stage2 trial-24 SBIconImageView CGImage + RBLayer CPU fallback + ICR_FORCE_OLD_LOOK + finger touch vendor_boot.img
+        '8d4c5f0fb5da3eac838db555ccb65439764635117081172313bcf414c90c6386',  # hakios stage2 trial-25 GT9916 Task Table[4] switch + THP fallback + RBLayer/SBIcon fix vendor_boot.img
+        'cea9f95a2562a92e98d91555524c1bf0c98dfb20419610af018e44d2a5e1e18e',  # hakios stage2 trial-26 dadagpu=6 + NX789J gen8 fw + caenv flatten/backdrop test vendor_boot.img
+        'f0b1921b8d8ce9298c2253870fd7fe81a8c1208bbc15ea43e207c4d4a12e33d6',  # hakios stage2 trial-27 gpu2 RedwoodMetal + vktest + mtltest vendor_boot.img
+        '300618a0a49f08837571018295184def5b0bd0b64a0efd628f9186453666797e',  # hakios stage2 trial-28 bind QuartzCore.framework/default.metallib + RedwoodMetal vendor_boot.img
+        '4d95f9857379a3a4fe5db354f48bbb0e9bc2dc114f3aeb8c30ea97942b4056e8',  # hakios stage2 trial-29 11 frameworks metallib overlay + RedwoodMetal vendor_boot.img
+        '60de5455f6de890122fbc3329f0b6b37b362f41ef5b3f40d862eef8964242b2b',  # hakios stage2 trial-30 pandora_tu_debug=sysmem,nocb + pandora_m2v_padded=shadow vendor_boot.img
+        '28a499731b800f5cf68d3378946d74f53330cd023cc0c3a7b8801d33f7d8cb8d',  # hakios stage2 trial-31 exclude iconservicesagent + ICR_FORCE_OLD_LOOK=1 vendor_boot.img
+        'b5059def0937cb903c914030140a254cfa0d4e61c33b6c7c71605022fee30b79',  # hakios stage2 trial-32 surf_keep_b3a8=1 preserve 2-plane XR10 surface vendor_boot.img
+        'a6115af5521fdc930ddf3d2b7cb5a194a2335579be26556b8156de62332c80f7',  # hakios stage2 trial-33 usb cdc console + screenshot + surf_keep_b3a8=1 vendor_boot.img
+        'd65f24a73770ecd59cebe2f523fab5f9cf19ded40e3224d002821c51d6c9714c',  # hakios stage2 trial-34 IconRendering + 35 metallib overlays + no auto-reboot + usb prio vendor_boot.img
+        'fb659989e0ddc6d0a76e0db6d891709fb2b7d140961160057bf8c9abb52997c4',  # hakios stage2 trial-35 120Hz DPU/DSI + active scanout USB screenshot vendor_boot.img
+        '6e88fd0b4362e6ff2d3e9a68cd791bf5796469798a7a87dc9d8c3da19feaafdb',  # hakios stage2 trial-36 SM8750 RPMh SoC fallback + VSYNC 0x7ffffu mask vendor_boot.img
+        '9c83d843d651d266365f0b0e8110be95da0789400952205a1bd34eb68a512ee9',  # hakios stage2 trial-37 SM8750 RPMh RSC v3.0 dada=true + TCS IRQ vendor_boot.img
+        'a7b53feec9baee21bed191724faf1f7bbc5997bb3bf24749c1dc3a318f0f56ef',  # hakios stage2 trial-38 GMEM nocb + 4-core scanout + sel 58 + bin 0xe8 vendor_boot.img
+        'd7ad7654137a1d88455a79bb796d81823f8602884ccf39fcc9d014c6e36589a0',  # hakios stage2 trial-39 vendor_boot.img
+        '941934e0931b2fd9b981032c24ead9e7a85d703c873da7d1b822a7409a2883f2',  # hakios stage2 trial-40 vendor_boot.img
+        '796d3ea6993309b6c363d13381dc00bd7b6e1166af8a73bafebb95782663755f',  # hakios stage2 trial-41 vendor_boot.img
+        '2f5bc86c5c622841dea5d020d92e25dff6981a279cb0559fc33d7b185624a55f',  # hakios stage2 trial-42 vendor_boot.img
+        'c66bedbd241c975cf7569c4713dcfe6bf9941ce60cbae81e51e592b65f36d641',  # hakios stage2 trial-43 vendor_boot.img
+        'd89759e2270e03e87834c010d60e5cf7b25e8a841ffdefb1b6085c4558447990',  # hakios stage2 trial-44 vendor_boot.img
+        '80ce47259b10d8873e1902a7d15ec25aa5d985361fbcdd818679b301d5fb892b',  # hakios stage2 trial-45 vendor_boot.img
+        '085e1f770448f98e31d234e71eb20c073964e0a156d2b19126108838dc754368',  # hakios stage2 trial-46 vendor_boot.img
+        '38eb933ea2768b0cc988f137685768b8719a7e2bcb0166caab3c4e5f48c8cc90',  # hakios stage2 trial-47 vendor_boot.img
+        'fbe4c52e22db196b365bf3ee088bf79b5013bbde9294d3980eaffd5795c1d10f',  # hakios stage2 trial-48 vendor_boot.img
+        '7918b80b040a4c26a080ddd628ee8623ea9eea2416ad32201d8bfd339cab5bfe',  # hakios stage2 trial-49 vendor_boot.img
+        '848e63058bc0baae0e824f0749ca6a4c8c9021c2c929614a06cbe4e3b12d772d',  # hakios stage2 trial-50 vendor_boot.img
+        '586a072946adbae4d8ad3b3c091a82712066e77e8ac09b48196766c32e347fda',  # hakios stage2 trial-51 vendor_boot.img
+        'dd4771aab5ed007bf9faadb9a8f9136f594553ff49ed27dfaa9e1c2d9e0db83a',  # hakios stage2 trial-52 vendor_boot.img
+        'a670dbd264063ca7fd7023d6dfa3a8edae82553d5ef77fb84412ee24eb0df6e5',  # hakios stage2 trial-53 vendor_boot.img
+        '9b6dae4a16509273bc7ae846e614de23f46a713a8a7dc99334c6393bbb46b99d',  # hakios stage2 trial-54 vendor_boot.img
+        'ddaa6b39e9ef1f12584d9e8e1f0e446e268d55645425d03a38f45d5057bdab1a',  # hakios stage2 trial-55 vendor_boot.img
+        '124b1f78064aab348176547f58846e1ed1e3f3c56fef4169e136dd669fd36cbb',  # hakios stage2 trial-56 vendor_boot.img
+    },
+}
+
+
+def sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def extract_nxlog_id(kernel_args: str) -> str:
+    m = re.search(r'(?:^|\s)nxlog-id=(\S+)', kernel_args)
+    if not m:
+        raise ValueError(f'Missing nxlog-id in kernel_args: {kernel_args}')
+    return m.group(1)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--trial-dir', type=Path, required=True)
+    parser.add_argument('--backup-dir', type=Path, default=DEFAULT_BACKUP)
+    parser.add_argument('--serial', default=DEFAULT_SERIAL)
+    parser.add_argument('--collect-only', action='store_true')
+    parser.add_argument('--run-dir', type=Path)
+    parser.add_argument('--restore-a', action='store_true')
+    args = parser.parse_args()
+
+    images = args.trial_dir.resolve()
+    backup_dir = args.backup_dir.resolve()
+    payload_meta = json.loads((images / 'payload.json').read_text())
+    expected_log_id = extract_nxlog_id(payload_meta['kernel_args'])
+
+    out = args.run_dir.resolve() if args.run_dir else (images / ('run-' + datetime.now().strftime('%Y%m%d-%H%M%S')))
+    out.mkdir(parents=True, exist_ok=True)
+    report_path = out / 'deployment.json'
+    if report_path.is_file():
+        report = json.loads(report_path.read_text())
+    else:
+        report = {
+            'expected_id': expected_log_id,
+            'trial_dir': str(images),
+            'serial': args.serial,
+            'commands': [],
+            'image_write_allowlist': ['boot_a', 'vendor_boot_a'],
+            'metadata_changes': ['Android boot-control select A', 'boot_a retries set to one with GPT CRCs'],
+            'userdata_writes': False,
+            'b_image_writes': False,
+            'reboot_requested': False,
+            'hardware_success': False,
+        }
+
+    def save() -> None:
+        report_path.write_text(json.dumps(report, indent=2) + '\n')
+
+    def command(label: str, tail: list[str], *, timeout: int = 60, required: bool = True, data: bytes | None = None):
+        cmd = ['adb', '-s', args.serial, *tail]
+        item: dict = {'label': label, 'command': cmd, 'state': 'started'}
+        if data is not None:
+            item.update(stdin_bytes=len(data), stdin_sha256=sha(data))
+        report['commands'].append(item)
+        save()
+        try:
+            result = subprocess.run(cmd, input=data, capture_output=True, timeout=timeout)
+        except subprocess.TimeoutExpired as error:
+            (out / f'{label}.out').write_bytes(error.stdout or b'')
+            (out / f'{label}.err').write_bytes(error.stderr or b'')
+            item['state'] = 'timeout'
+            save()
+            if required:
+                raise RuntimeError(f'{label}: timeout') from error
+            return None
+        (out / f'{label}.out').write_bytes(result.stdout)
+        (out / f'{label}.err').write_bytes(result.stderr)
+        item.update(state='exited', exit_status=result.returncode)
+        save()
+        if result.returncode and required:
+            raise RuntimeError(f'{label}: ADB exit {result.returncode}')
+        return result.stdout if not result.returncode else None
+
+    def root(label: str, query: str, **kwargs):
+        data = kwargs.pop('data', None)
+        remote = None
+        if data is not None:
+            assert query.startswith('dd ') and ' if=' not in query
+            local = out / f'{label}.stdin.bin'
+            local.write_bytes(data)
+            remote = f'/dev/nxlog-sol3/{label}.bin'
+            command(f'{label}-push-tmpfs', ['push', str(local), remote], timeout=300)
+            checksum = command(f'{label}-tmpfs-sha', ['exec-out', 'su -c ' + shlex.quote(f'sha256sum {remote}')])
+            assert checksum.split()[0].decode() == sha(data), f'{label}: staged transfer SHA mismatch'
+            query = query.replace('dd ', f'dd if={remote} ', 1)
+        result = command(label, ['exec-out', 'su -c ' + shlex.quote(query)], **kwargs)
+        if remote is not None:
+            command(f'{label}-remove-tmpfs', ['exec-out', 'su -c ' + shlex.quote(f'rm {remote}')])
+        return result
+
+    def primary_and_backup(label: str, block: str):
+        size = int(root(f'{label}-size', f'blockdev --getsize64 /dev/block/{block}'))
+        sectors = size // SECTOR
+        primary = root(f'{label}-primary', f'dd if=/dev/block/{block} bs=4096 count=34 status=none')
+        backup = root(f'{label}-backup', f'dd if=/dev/block/{block} bs=4096 skip={sectors - 34} count=34 status=none')
+        hp, _, _, _, pe = validate(primary, 0, 1)
+        hb, _, _, _, be = validate(backup, sectors - 34, sectors - 1)
+        assert hp[9] == hb[9] and hp[13] == hb[13] and pe.keys() == be.keys()
+        return primary, backup, sectors
+
+    def write_image(name: str, path: Path, label: str) -> None:
+        assert name in ('boot_a', 'vendor_boot_a')
+        data = path.read_bytes()
+        if len(data) == 96 * 1024 * 1024:
+            expected = data
+        else:
+            original = (backup_dir / f'{name}.img').read_bytes()
+            expected = data + original[len(data):]
+        current = root(f'{label}-precheck', f'sha256sum /dev/block/by-name/{name}', timeout=120).split()[0].decode()
+        if current == sha(expected):
+            print(f'SKIP_IDENTICAL_A_IMAGE {name} sha256={current}', flush=True)
+            report.setdefault('image_readbacks', []).append({
+                'label': label, 'partition': name, 'bytes': len(expected), 'sha256': current, 'skipped_identical': True
+            })
+            save()
+            return
+        print(f'WRITING_A_IMAGE {name} ({len(data)} bytes)', flush=True)
+        root(f'{label}-write', f'dd of=/dev/block/by-name/{name} bs=1048576 conv=notrunc,fsync status=none',
+             timeout=120, data=data)
+        actual_sha = root(f'{label}-readback-sha', f'sha256sum /dev/block/by-name/{name}', timeout=120).split()[0].decode()
+        assert actual_sha == sha(expected), f'{name} readback SHA mismatch: {actual_sha} != {sha(expected)}'
+        report.setdefault('image_readbacks', []).append({
+            'label': label, 'partition': name, 'bytes': len(expected), 'sha256': actual_sha
+        })
+        save()
+        print(f'A_FULL_READBACK_VERIFIED {name} {actual_sha}', flush=True)
+
+    if args.collect_only:
+        assert command('collect-slot', ['shell', 'getprop', 'ro.boot.slot_suffix']).strip() == b'_b'
+        assert command('collect-complete', ['shell', 'getprop', 'sys.boot_completed']).strip() == b'1'
+        root('collect-tmpfs-create', 'rm -rf /dev/nxlog-sol3 && mkdir -m 0777 /dev/nxlog-sol3')
+
+        pstore_dir = out / 'pstore-raw'
+        pstore_dir.mkdir(exist_ok=True)
+        pstore_files = root('pstore-ls', 'ls /sys/fs/pstore 2>/dev/null || true', required=False) or b''
+        for fn in pstore_files.decode(errors='replace').split():
+            fn = fn.strip()
+            if not fn:
+                continue
+            blob = root(f'pstore-read-{fn}', f'cat /sys/fs/pstore/{shlex.quote(fn)}', required=False)
+            if blob is not None:
+                (pstore_dir / fn).write_bytes(blob)
+
+        root('after-b-hashes', 'sha256sum /dev/block/by-name/boot_b /dev/block/by-name/vendor_boot_b')
+        for line in (out / 'after-b-hashes.out').read_text().splitlines():
+            digest, path = line.split()
+            assert EXPECTED_B[path.rsplit('/', 1)[-1]] == digest
+        report['b_images_full_sha256_unchanged'] = True
+        root('select-b-after-trial', f'service call {SERVICE} 9 i32 1')
+        root('mark-b-successful-after', f'service call {SERVICE} 8')
+        assert b'00000000 00000001' in root('active-slot-final-b', f'service call {SERVICE} 1')
+        assert b'00000000 00000001' in root('b-successful-final', f'service call {SERVICE} 7 i32 1')
+        if args.restore_a:
+            for name in ('vendor_boot_a', 'boot_a'):
+                write_image(name, backup_dir / f'{name}.img', f'restore-{name}')
+            report['a_images_restored_to_original_full_bytes'] = True
+        root('tmpfs-stage-remove', 'rm -rf /dev/nxlog-sol3', required=False)
+        save()
+        print(f'COLLECT_DONE hardware_success={report["hardware_success"]} exit=0 out={out}', flush=True)
+        return 0
+
+    assert command('model', ['shell', 'getprop', 'ro.product.model']).strip() == b'NX789J'
+    assert command('slot-before', ['shell', 'getprop', 'ro.boot.slot_suffix']).strip() == b'_b'
+    assert command('complete-before', ['shell', 'getprop', 'sys.boot_completed']).strip() == b'1'
+    boot_before = command('boot-before', ['shell', 'cat', '/proc/sys/kernel/random/boot_id']).strip().decode()
+    report['boot_before'] = boot_before
+
+    assert root('tmpfs-check', 'stat -f -c %T /dev').strip() == b'tmpfs'
+    root('tmpfs-stage-create', 'rm -rf /dev/nxlog-sol3 && mkdir -m 0777 /dev/nxlog-sol3')
+    assert b'00000000 00000000' in root('merge-status', f'service call {SERVICE} 4')
+    if b'00000000 00000001' not in root('b-successful-before', f'service call {SERVICE} 7 i32 1'):
+        root('mark-b-successful-before', f'service call {SERVICE} 8')
+    assert b'00000000 00000001' in root('b-successful-confirm', f'service call {SERVICE} 7 i32 1')
+
+    root('before-b-hashes', 'sha256sum /dev/block/by-name/boot_b /dev/block/by-name/vendor_boot_b')
+    for line in (out / 'before-b-hashes.out').read_text().splitlines():
+        digest, path = line.split()
+        assert EXPECTED_B[path.rsplit('/', 1)[-1]] == digest
+
+    before_gpts = {}
+    for lun, block in enumerate(('sda', 'sdb', 'sdc', 'sdd', 'sde', 'sdf')):
+        before_gpts[lun] = primary_and_backup(f'lun{lun}-before', block)
+
+    for name in ('boot_a', 'vendor_boot_a'):
+        actual_sha = root(f'{name}-prior-check', f'sha256sum /dev/block/by-name/{name}', timeout=120).split()[0].decode()
+        assert actual_sha in ALLOWED_PRIOR_A[name], f'{name} unexpected prior sha256: {actual_sha}'
+
+    write_image('boot_a', images / 'boot.img', 'candidate-boot-a')
+    write_image('vendor_boot_a', images / 'vendor_boot.img', 'candidate-vendor-a')
+    unchanged = primary_and_backup('lun4-after-images', 'sde')
+    assert unchanged == before_gpts[4], 'Image deployment unexpectedly changed GPT'
+
+    response = root('select-a-through-hal', f'service call {SERVICE} 9 i32 0')
+    assert b'00000000' in response
+    assert b'00000000 00000000' in root('active-slot-confirm-a', f'service call {SERVICE} 1')
+
+    primary, backup, sectors = primary_and_backup('lun4-active-a', 'sde')
+    _, _, _, _, entries = validate(primary, 0, 1)
+    part = entries['boot_a']
+    report['slot_a_attributes_before_retry_limit'] = hex(part['attributes'])
+    assert part['start'] == 113318 and part['end'] == 137893
+    for label, raw, first, header in [('backup', backup, sectors - 34, sectors - 1),
+                                      ('primary', primary, 0, 1)]:
+        modified, changed = single_trial(raw, first, header)
+        (out / f'lun4-one-trial-{label}.bin').write_bytes(modified)
+        for index in sorted(changed, key=lambda i: (i == (header - first), i)):
+            lba = first + index
+            assert lba in (1, 2, 3, 4, sectors - 1, sectors - 5, sectors - 4, sectors - 3)
+            data = modified[index * SECTOR:(index + 1) * SECTOR]
+            root(f'one-trial-{label}-{lba}',
+                 f'dd of=/dev/block/sde bs=1 seek={lba * SECTOR} count=4096 conv=notrunc,fsync status=none',
+                 data=data)
+        actual = root(f'one-trial-{label}-verify',
+                      f'dd if=/dev/block/sde bs=4096 skip={first} count=34 status=none')
+        assert actual == modified
+
+    assert b'00000000 00000001' in root('a-bootable', f'service call {SERVICE} 6 i32 0')
+    assert b'00000000 00000001' in root('b-bootable', f'service call {SERVICE} 6 i32 1')
+    assert b'00000000 00000001' in root('b-successful-ready', f'service call {SERVICE} 7 i32 1')
+    root('tmpfs-stage-remove', 'rm -rf /dev/nxlog-sol3', required=False)
+    report['single_a_trial_prepared'] = True
+    report['reboot_requested'] = True
+    save()
+
+    print(f'ONE_XNU_A_TRIAL_START expected_id={expected_log_id} out={out}', flush=True)
+    command('reboot-to-xnu-trial', ['reboot'], timeout=20)
+    print('REBOOT_ISSUED_TO_SLOT_A', flush=True)
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

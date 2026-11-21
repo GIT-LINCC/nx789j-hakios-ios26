@@ -1,0 +1,24 @@
+[binaries]
+c = '/root/hakios-nx789j/gpu2-work/bin/ios-clang'
+cpp = '/root/hakios-nx789j/gpu2-work/bin/ios-clang++'
+objc = '/root/hakios-nx789j/gpu2-work/bin/ios-clang'
+ar = '/opt/unixnu-linux/CommandLineTools/usr/bin/ar'
+strip = '/opt/unixnu-linux/CommandLineTools/usr/bin/strip'
+pkg-config = '/usr/bin/false'
+
+[host_machine]
+system = 'darwin'
+cpu_family = 'aarch64'
+cpu = 'arm64e'
+endian = 'little'
+
+[properties]
+needs_exe_wrapper = true
+
+[built-in options]
+c_args = ['-fstack-protector-strong']
+cpp_args = ['-fstack-protector-strong']
+objc_args = ['-fstack-protector-strong']
+c_link_args = ['-fstack-protector-strong']
+cpp_link_args = ['-fstack-protector-strong']
+objc_link_args = ['-fstack-protector-strong']

@@ -1,0 +1,12 @@
+#!/bin/bash
+need_ld=1
+for a in "$@"; do
+  case "$a" in
+    -c|-E|-S|-M|-MM|--version|-v|-print-*) need_ld=0 ;;
+  esac
+done
+if [ "$need_ld" = 1 ]; then
+  exec /opt/unixnu-linux/llvm/bin/clang++ -target arm64e-apple-ios26.0 -isysroot /root/hakios-nx789j/sdk/iPhoneOS.sdk --ld-path=/opt/unixnu-linux/CommandLineTools/usr/bin/ld "$@"
+else
+  exec /opt/unixnu-linux/llvm/bin/clang++ -target arm64e-apple-ios26.0 -isysroot /root/hakios-nx789j/sdk/iPhoneOS.sdk "$@"
+fi
