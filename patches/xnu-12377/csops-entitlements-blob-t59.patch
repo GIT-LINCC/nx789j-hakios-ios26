@@ -1,0 +1,57 @@
+--- a/bsd/kern/kern_proc.c
++++ b/bsd/kern/kern_proc.c
+@@ -3921,19 +3921,29 @@
+ 		}
+ 
+ 		void* osent = csblob_os_entitlements_get(blob);
+-		if (!osent) {
+-			goto out;
++		if (osent) {
++			CS_GenericBlob* xmlblob = NULL;
++			if (amfi && amfi->OSEntitlements_get_xml(osent, &xmlblob)) {
++				start = (void*)xmlblob;
++				length = (size_t)ntohl(xmlblob->length);
++				error = csops_copy_token(start, length, usize, uaddr);
++				kfree_data(start, length);
++				goto out;
++			}
+ 		}
+-		CS_GenericBlob* xmlblob = NULL;
+-		if (amfi->OSEntitlements_get_xml(osent, &xmlblob)) {
+-			start = (void*)xmlblob;
+-			length = (size_t)ntohl(xmlblob->length);
+-		} else {
++		/*
++		 * Stand-in AMFI (miniamfi) leaves csb_os_entitlements NULL and answers kernel
++		 * entitlement queries from the Mach-O signature's embedded XML blob via
++		 * csblob_get_entitlements(). Serve CS_OPS_ENTITLEMENTS_BLOB from that same
++		 * validated embedded blob so userland SecTaskCopyValueForEntitlement works.
++		 */
++		start = NULL;
++		length = 0;
++		error = csblob_get_entitlements(blob, &start, &length);
++		if (error) {
+ 			goto out;
+ 		}
+-
+ 		error = csops_copy_token(start, length, usize, uaddr);
+-		kfree_data(start, length);
+ 		goto out;
+ 	}
+ 	case CS_OPS_DER_ENTITLEMENTS_BLOB: {
+@@ -3965,9 +3975,15 @@
+ 					start = transmuted;
+ 					length = (size_t)ntohl(transmuted->length);
+ 				} else {
++					if (error == 0) {
++						error = csops_copy_token(NULL, 0, usize, uaddr);
++					}
+ 					goto out;
+ 				}
+ 			} else {
++				if (error == 0) {
++					error = csops_copy_token(NULL, 0, usize, uaddr);
++				}
+ 				goto out;
+ 			}
+ 		}
