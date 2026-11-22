@@ -78,10 +78,11 @@ def main() -> int:
 
     t_attach = time.monotonic()
     control_done = False
+    last_flush = t_attach
     log_fp = LOG_PATH.open('w', encoding='utf-8', errors='replace')
     client = ControlClient(ser, log_fp=log_fp, quiet_replies=True)
     try:
-        stop_at = t_attach + 92.0
+        stop_at = t_attach + 240.0
         while time.monotonic() < stop_at:
             try:
                 client.pump(0.1)
@@ -89,7 +90,11 @@ def main() -> int:
                 summary['stream_error'] = f'disconnect/read ended after {(time.monotonic() - t_attach):.1f}s: {exc}'
                 break
 
-            elapsed = time.monotonic() - t_attach
+            now = time.monotonic()
+            if now - last_flush >= 1.0:
+                log_fp.flush()
+                last_flush = now
+            elapsed = now - t_attach
             summary['uptime_observed_s'] = round(elapsed, 2)
             if hotd_port is None and elapsed >= 5.0:
                 for p in list_serial_ports():
