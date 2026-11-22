@@ -557,6 +557,16 @@ cpu_thread(void *arg, wait_result_t w __unused)
 	if (stage < 2) {
 		return;
 	}
+	{
+		uint32_t boot_max_khz = 2400000;
+
+		PE_parse_boot_argn("dadacpu_khz", &boot_max_khz, sizeof(boot_max_khz));
+		for (uint32_t d = 0; boot_max_khz != 0 && d < domains; d++) {
+			while (dom[d].top_sustained > 0 && dom[d].khz[dom[d].top_sustained] > boot_max_khz) {
+				dom[d].top_sustained--;
+			}
+		}
+	}
 	for (uint32_t d = 0; d < domains; d++) {
 		in[0] = d;
 		in[1] = dom[d].top_sustained;
@@ -721,12 +731,25 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 	uint32_t gpu_down = 0, ticks = 0, busy_shown[4] = { 0 }, gpu_busy_shown = 0, cpu_busy_sum[MAX_CPUS] = { 0 };
 	int cluster[MAX_CPUS];
 	int32_t temp = INT32_MIN, gpu_temp = INT32_MIN;
-	uint32_t gpu_high = GPU_HIGH;
+	uint32_t gpu_high = GPU_HIGH, gpu_low = 1, boost_khz = 1800000;
+	uint32_t ddr_active_ib = 0x1000, ddr_idle_ib = 0x200, ddr_quiet = 0;
+	bool ddr_dynamic = false, ddr_high = true;
+	extern bool hakios_rpmh_write(const char *name, uint32_t value);
 
 	nanoseconds_to_absolutetime((uint64_t)WINDOW_MS * NSEC_PER_MSEC, &window);
 	PE_parse_boot_argn("dadatherm", &therm_split, sizeof(therm_split));
 	PE_parse_boot_argn("dadaboost", &touch_boost_ms, sizeof(touch_boost_ms));
 	PE_parse_boot_argn("dadaboost_gpu", &gpu_boost, sizeof(gpu_boost));
+	PE_parse_boot_argn("dadaboost_khz", &boost_khz, sizeof(boost_khz));
+	PE_parse_boot_argn("dadagpu_low", &gpu_low, sizeof(gpu_low));
+	if (gpu_low >= gpu_speeds) {
+		gpu_low = GPU_LOW;
+	}
+	if (!memlat_running) {
+		PE_parse_boot_argn("dadaddr", &ddr_active_ib, sizeof(ddr_active_ib));
+		PE_parse_boot_argn("dadaddr_idle", &ddr_idle_ib, sizeof(ddr_idle_ib));
+		ddr_dynamic = ddr_active_ib != 0 && ddr_idle_ib < ddr_active_ib;
+	}
 	if (therm_split) {
 		gpu_high = gpu_speeds > 1 ? gpu_speeds - 1 : GPU_HIGH;
 		gpu_cap = gpu_high;
@@ -848,8 +871,13 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			while (want < dom[d].top_sustained && dom[d].khz[want] < want_khz) {
 				want++;
 			}
-			if (boosted) {
-				want = dom[d].top_sustained;
+			if (boosted && boost_khz != 0) {
+				uint32_t bwant = 0;
+
+				while (bwant < dom[d].top_sustained && dom[d].khz[bwant] < boost_khz) {
+					bwant++;
+				}
+				want = MAX(want, bwant);
 			}
 			want = MIN(want, cap[d]);
 			if (want > level[d] || level[d] > cap[d]) {
@@ -872,8 +900,8 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			if (gpu_busy > 750 && gpu < gpu_cap) {
 				want = gpu + 1;
 				gpu_down = 0;
-			} else if (gpu_busy < 350 && gpu > GPU_LOW) {
-				if (++gpu_down >= 10) {
+			} else if (gpu_busy < 350 && gpu > gpu_low) {
+				if (++gpu_down >= (gpu_busy == 0 ? 5u : 10u)) {
 					want = gpu - 1;
 					gpu_down = 0;
 				}
@@ -889,6 +917,28 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 				gpu = want;
 			}
 			gpu_busy_shown = MAX(gpu_busy_shown, gpu_busy);
+		}
+
+		/* dynamic RPMh DDR/LLCC floor when memlat is off: drop MC0/SH0 to ddr_idle_ib after 1 s of idle */
+		if (ddr_dynamic) {
+			bool active = boosted || gpu_busy > 150 || busy[0] > 350 || (domains > 1 && busy[1] > 350);
+
+			if (active) {
+				ddr_quiet = 0;
+				if (!ddr_high) {
+					uint32_t v = 1u << 30 | 1u << 29 | (ddr_active_ib & 0x3fff) << 14 | (ddr_active_ib & 0x3fff);
+
+					(void)hakios_rpmh_write("MC0", v);
+					(void)hakios_rpmh_write("SH0", v);
+					ddr_high = true;
+				}
+			} else if (ddr_high && ++ddr_quiet >= (1000 / WINDOW_MS)) {
+				uint32_t v = 1u << 30 | 1u << 29 | (ddr_idle_ib & 0x3fff) << 14 | (ddr_idle_ib & 0x3fff);
+
+				(void)hakios_rpmh_write("MC0", v);
+				(void)hakios_rpmh_write("SH0", v);
+				ddr_high = false;
+			}
 		}
 
 		if (++ticks % (2000 / WINDOW_MS) == 0) {

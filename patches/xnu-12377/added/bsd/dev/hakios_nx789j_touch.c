@@ -1610,13 +1610,26 @@ nx789j_touch_thread(__unused void *parameter, __unused wait_result_t result)
 	    max_x, max_y, fb_w, fb_h, poll_us, report_rate, sram_table_switched ? 1U : 0U);
 
 	for (unsigned tick = 1;; tick++) {
+		extern uint64_t redwood_touch_last;
+		uint32_t sleep_now = poll_us;
+
 		nx789j_touch_poll_tick(idle_looks, active_looks, &idle, &before, &reading, &reads, latency);
 		if (tick % (30 * (1000000 / poll_us)) == 0) {
 			say("30s: %u rep in %u polls (%u bad, %u heal), %u pts (last %u,%u), int %s, avg %llu us\n",
 			    seen.reports, seen.polls, seen.bad, seen.healed_ups, seen.touches, seen.last_x, seen.last_y,
 			    gpio_get(PIN_INT) ? "hi" : "lo", reads ? reading / reads : 0);
 		}
-		sleep_us(poll_us);
+		if (!any_contact_down() && poll_us < 8000u) {
+			uint64_t since_ns = 0;
+
+			if (redwood_touch_last != 0) {
+				absolutetime_to_nanoseconds(mach_absolute_time() - redwood_touch_last, &since_ns);
+			}
+			if (redwood_touch_last == 0 || since_ns > 500ULL * NSEC_PER_MSEC) {
+				sleep_now = 8000u;
+			}
+		}
+		sleep_us(sleep_now);
 	}
 }
 

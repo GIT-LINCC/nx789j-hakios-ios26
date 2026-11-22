@@ -291,7 +291,7 @@ give(const struct apple80211req *request, const void *data, size_t length)
 	       request->req_len);
 }
 
-/* Scalar getter: sets req_val AND writes {version=1, value} into req_data when a buffer is supplied (iOS 26 wifid passes 8 B for STATE). */
+/* Scalar getter: sets req_val; 4-byte buffers receive raw uint32_t, >=8-byte buffers receive {version=1, value} (iOS 26 STATE). */
 static int
 answer_value(struct apple80211req *request, uint32_t value)
 {
@@ -300,6 +300,9 @@ answer_value(struct apple80211req *request, uint32_t value)
 	request->req_val = (int32_t)value;
 	if (request->req_len == 0 || request->req_data == USER_ADDR_NULL) {
 		return 0;
+	}
+	if (request->req_len < sizeof(words)) {
+		return give(request, &value, sizeof(value));
 	}
 	return give(request, words, sizeof(words));
 }
@@ -411,7 +414,26 @@ get(struct apple80211req *request)
 	case 15:                                /* the mode: a station (APPLE80211_M_STA) */
 		return answer_value(request, 1);
 	case 5:                                 /* POWERSAVE: off */
+	case 18:                                /* INT_MIT: off */
+	case 55:                                /* WOW / BT_COEX scalar query */
+	case 96:                                /* GUARD_INTERVAL */
+	case 353:                               /* iOS 26 scalar query (0x161) */
+	case 397:                               /* iOS 26 scalar query (0x18d) */
+	case 423:                               /* iOS 26 scalar query (0x1a7) */
+	case 552:                               /* iOS 26 scalar query (0x228) */
+	case 563:                               /* iOS 26 4-byte configd query (0x233) */
 		return answer_value(request, 0);
+	case 115: {                             /* POWER_DEBUG_INFO (2152 B = 0x868 in 23G90) */
+		uint8_t *pinfo = kalloc_data(2152, Z_WAITOK | Z_ZERO);
+
+		if (pinfo == NULL) {
+			return ENOMEM;
+		}
+		*(uint32_t *)pinfo = 1;
+		error = give(request, pinfo, 2152);
+		kfree_data(pinfo, 2152);
+		return error;
+	}
 	case 7:                                 /* TXPOWER */
 		return answer_value(request, 15);
 	case 28:                                /* LOCALE */
@@ -866,6 +888,38 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
 	} else {
 		error = EINVAL;
 		goto out;
+	}
+	/* Avoid tearing down an active or in-progress join when wifid re-sends ASSOCIATE for the same SSID/BSSID (WifiNet.cpp). */
+	{
+		struct redwood_sta_state *cur = kalloc_data(sizeof(*cur), Z_WAITOK | Z_ZERO);
+
+		if (cur != NULL) {
+			bool has_bssid = (what->bssid[0] | what->bssid[1] | what->bssid[2] |
+			    what->bssid[3] | what->bssid[4] | what->bssid[5]) != 0;
+
+			redwood_sta_state(cur);
+			if (cur->phase >= REDWOOD_STA_JOINING && cur->bss.ssid_length == what->ssid_length &&
+			    memcmp(cur->bss.ssid, what->ssid, what->ssid_length) == 0 &&
+			    (!has_bssid || memcmp(cur->bss.bssid, what->bssid, 6) == 0)) {
+				bool already_up = cur->phase == REDWOOD_STA_JOINED;
+
+				kfree_data(cur, sizeof(*cur));
+				lck_mtx_lock(&apple80211_lock);
+				join_security = what->security;
+				join_modern = modern;
+				if (already_up) {
+					join_result = 1;
+				}
+				lck_mtx_unlock(&apple80211_lock);
+				if (already_up) {
+					redwood_apple80211_event(REDWOOD_STA_JOIN_DONE, 0);
+					redwood_apple80211_event(REDWOOD_STA_LINK, 1);
+				}
+				error = 0;
+				goto out;
+			}
+			kfree_data(cur, sizeof(*cur));
+		}
 	}
 	lck_mtx_lock(&apple80211_lock);
 	join_result = 0;

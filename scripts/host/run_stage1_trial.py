@@ -128,6 +128,7 @@ ALLOWED_PRIOR_A = {
         '21a2c1268d4706957ad76851f1db41da77018e935f68c9e1798eef470af5f868',  # hakios stage2 trial-66 vendor_boot.img
         'c2ddb9b77a26334ae633644bb77085721e056c7b3750aed5f276313aa4dc1c9d',  # hakios stage2 trial-67-v1 vendor_boot.img
         '785bd529d4df0ed72e79ac5778a26ef78c11fa7fc223482c5735bf554f037188',  # hakios stage2 trial-67 vendor_boot.img
+        '2b670745cab4b9dfd0a6c721bf2805e9ca05cb0e6bb06b6f07efab1e928adfa5',  # hakios stage2 trial-68 vendor_boot.img
     },
 }
 

@@ -34,13 +34,13 @@ W="$ORIG/ath12kwifi"
 export PATH="/opt/unixnu-linux/CommandLineTools/usr/bin:/opt/unixnu-linux/bin:$PATH"
 
 rm -rf "$WORK"
-mkdir -p "$WORK/gen/src" "$WORK/gen/ath12k-src" "$WORK/obj" "$WORK/out"
+mkdir -p "$WORK/gen/src" "$WORK/gen/ath12k-src/wifi7" "$WORK/obj" "$WORK/out"
 
 cp -a "$ORIG/obj/"*.o "$WORK/obj/"
 cp -f "$ORIG/gen/src/nw_wifi.c" "$WORK/gen/src/nw_wifi.c"
 cp -f "$ORIG/gen/src/nw_sta.c" "$WORK/gen/src/nw_sta.c"
 cp -f "$W/src/nw_mhi.c" "$WORK/gen/src/nw_mhi.c"
-for f in pci.c reg.c wmi.c core.c mac.c dp_rx.c; do
+for f in pci.c reg.c wmi.c core.c mac.c dp_rx.c wifi7/dp_rx.c; do
   cp -f "$ORIG/gen/ath12k-src/$f" "$WORK/gen/ath12k-src/$f"
 done
 
@@ -275,7 +275,56 @@ patch_file("gen/ath12k-src/dp_rx.c", [
     ),
 ])
 
+# 7. wifi7/dp_rx.c: upstream a8900fcf17 continuation skb purge + PCIe RC posted-write msdu_done wait
+patch_file("gen/ath12k-src/wifi7/dp_rx.c", [
+    (
+        "\tath12k_dp_extract_rx_desc_data(hal, rx_info, rx_desc, lrx_desc);\n"
+        "\tif (!rx_info->msdu_done) {",
+        "\tath12k_dp_extract_rx_desc_data(hal, rx_info, rx_desc, lrx_desc);\n"
+        "\tfor (int tries = 0; !rx_info->msdu_done && tries < 50; tries++) {\n"
+        "\t\tudelay(1);\n"
+        "\t\t__builtin_arm_dmb(0xf);\n"
+        "\t\tath12k_dp_extract_rx_desc_data(hal, rx_info, rx_desc, lrx_desc);\n"
+        "\t}\n"
+        "\tif (!rx_info->msdu_done) {",
+    ),
+    (
+        "\tath12k_wifi7_dp_rx_process_received_packets(dp, napi, &msdu_list,\n"
+        "\t\t\t\t\t\t    ring_id);",
+        "\tif (!total_msdu_reaped) {\n"
+        "\t\t__skb_queue_purge(&msdu_list);\n"
+        "\t\treturn 0;\n"
+        "\t}\n\n"
+        "\tath12k_wifi7_dp_rx_process_received_packets(dp, napi, &msdu_list,\n"
+        "\t\t\t\t\t\t    ring_id);",
+    ),
+    (
+        "\tath12k_dp_extract_rx_desc_data(dp->hal, &rx_info, rx_desc, rx_desc);\n",
+        "\tath12k_dp_extract_rx_desc_data(dp->hal, &rx_info, rx_desc, rx_desc);\n"
+        "\tfor (int tries = 0; !rx_info.msdu_done && tries < 50; tries++) {\n"
+        "\t\tudelay(1);\n"
+        "\t\t__builtin_arm_dmb(0xf);\n"
+        "\t\tath12k_dp_extract_rx_desc_data(dp->hal, &rx_info, rx_desc, rx_desc);\n"
+        "\t}\n",
+    ),
+])
+
 patch_file("gen/src/nw_sta.c", [
+    (
+        "  if (vht && vht[1] >= 5 && primary >= 4900) {",
+        "  extern int hakios_dada_wifi_max_bw(void);\n"
+        "  int max_bw = hakios_dada_wifi_max_bw();\n"
+        "  if (max_bw >= 80 && vht && vht[1] >= 5 && primary >= 4900) {",
+    ),
+    (
+        "  if (!any40) return NL80211_CHAN_WIDTH_20;",
+        "  if (!any40 || max_bw < 40) return NL80211_CHAN_WIDTH_20;",
+    ),
+    (
+        "  if (sb->vht_cap.vht_supported && band != NL80211_BAND_2GHZ) {",
+        "  if (sb->vht_cap.vht_supported && band != NL80211_BAND_2GHZ &&\n"
+        "      (g_width == NL80211_CHAN_WIDTH_80 || g_width == NL80211_CHAN_WIDTH_80P80 || g_width == NL80211_CHAN_WIDTH_160)) {",
+    ),
     (
         "g_vif->bss_conf.txpower = ch->max_power;",
         "{ extern int hakios_dada_wifi_sar(void); int sar = hakios_dada_wifi_sar(); int lim = sar > 0 ? sar / 2 : ch->max_power; g_vif->bss_conf.txpower = ch->max_power > lim ? lim : ch->max_power; }",
@@ -298,6 +347,7 @@ CFLAGS="-mkernel -mgeneral-regs-only -fno-builtin -fno-common -ffreestanding -fn
 $CC $CFLAGS -c "$WORK/gen/src/nw_wifi.c" -o "$WORK/obj/nw_wifi.o" &
 $CC $CFLAGS -c "$WORK/gen/src/nw_sta.c" -o "$WORK/obj/nw_sta.o" &
 $CC $CFLAGS -c "$WORK/gen/src/nw_mhi.c" -o "$WORK/obj/nw_mhi.o" &
+$CC $CFLAGS -c "$WORK/gen/ath12k-src/wifi7/dp_rx.c" -o "$WORK/obj/ath12k_wifi7_dp_rx.o" &
 for f in pci reg wmi core mac dp_rx; do
   $CC $CFLAGS -c "$WORK/gen/ath12k-src/$f.c" -o "$WORK/obj/ath12k_$f.o" &
 done
@@ -307,6 +357,7 @@ wait
 
 KERNEL="hakios_dada_wifi_note hakios_dada_wifi_rddm_seen hakios_dada_wifi_cbc_cold hakios_dada_wifi_sol_crash \
   hakios_dada_wifi_coex hakios_dada_wifi_htt_stats hakios_dada_wifi_no_async_sbs hakios_dada_wifi_post_hot_rst \
+  hakios_dada_wifi_max_bw \
   hakios_dada_wifi_vcmode hakios_dada_wifi_credits \
   hakios_dada_wifi_cycle hakios_dada_wifi_settle hakios_dada_wifi_skip_nss hakios_dada_wifi_idle_ps \
   hakios_dada_wifi_hw_mode hakios_dada_wifi_sar hakios_dada_wifi_passive hakios_dada_wifi_nm_modem \
@@ -323,6 +374,7 @@ done
 grep -q '^hakios_dada_wifi_htt_stats$' "$WORK/out/undefined.txt"
 grep -q '^hakios_dada_wifi_post_hot_rst$' "$WORK/out/undefined.txt"
 grep -q '^hakios_dada_wifi_no_async_sbs$' "$WORK/out/undefined.txt"
+grep -q '^hakios_dada_wifi_max_bw$' "$WORK/out/undefined.txt"
 
 printf '_nw_wifi_*\n_lx_stack_peak\n_lx_depth_peak\n' > "$WORK/out/exported.txt"
 "$LD" -r -arch arm64e -exported_symbols_list "$WORK/out/exported.txt" "$WORK/out/all.o" -o "$WORK/out/ath12k.o"

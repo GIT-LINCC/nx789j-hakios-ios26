@@ -203,8 +203,9 @@ net_ioctl(ifnet_t ifp, u_long command, void *data)
 		ifnet_set_flags(ifp, IFF_UP, IFF_UP);
 		break;
 	case SIOCSIFFLAGS:
-		/* running whenever it is up: the link is there or it is not, nothing is switched on */
-		ifnet_set_flags(ifp, (ifnet_flags(ifp) & IFF_UP) ? IFF_RUNNING : 0, IFF_RUNNING);
+		/* wired links are running whenever up; wireless links are running when up AND associated */
+		ifnet_set_flags(ifp, ((ifnet_flags(ifp) & IFF_UP) && (!net_link->wireless || net_link_up)) ? IFF_RUNNING : 0,
+		    IFF_RUNNING);
 		break;
 	case SIOCGIFMEDIA32:
 	case SIOCGIFMEDIA64:
@@ -264,6 +265,7 @@ redwood_net_link_state(bool up)
 		return;
 	}
 	net_link_up = up;
+	ifnet_set_flags(net_ifp, (up && (ifnet_flags(net_ifp) & IFF_UP)) ? IFF_RUNNING : 0, IFF_RUNNING);
 	printf("net: the link (%s) is %s\n", net_link->name, up ? "up" : "down");
 	net_link_event(net_ifp, up ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF);
 }
@@ -276,7 +278,18 @@ net_thread(__unused void *parameter, __unused wait_result_t result)
 	unsigned quiet = 0;
 
 	for (unsigned tick = 1;; tick++) {
-		quiet = net_link->poll != NULL && net_link->poll() ? 0 : quiet + 1;
+		if (net_link->poll == NULL) {
+			delay_for_interval(1000, NSEC_PER_MSEC);
+			total = net_count.sent + net_count.received + net_count.dropped_out + net_count.dropped_in;
+			if (tick % 60 == 0 && total != said) {
+				said = total;
+				printf("net: so far %llu frames sent (%llu bytes), %llu received (%llu bytes); dropped: %llu out, %llu in\n",
+				    net_count.sent, net_count.sent_bytes, net_count.received, net_count.received_bytes,
+				    net_count.dropped_out, net_count.dropped_in);
+			}
+			continue;
+		}
+		quiet = net_link->poll() ? 0 : quiet + 1;
 		/* about once a minute, if anything has moved since */
 		total = net_count.sent + net_count.received + net_count.dropped_out + net_count.dropped_in;
 		if (tick % 8192 == 0 && total != said) {

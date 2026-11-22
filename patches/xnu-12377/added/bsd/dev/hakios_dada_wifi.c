@@ -3281,11 +3281,36 @@ hakios_dada_wifi_sar(void)
 	static int32_t cached = -1;
 
 	if (cached < 0) {
-		uint32_t v = 0;
+		const char *dev = hakios_soc_device();
+		bool is_nx789j = dev != NULL && strcmp(dev, "nx789j") == 0;
+		uint32_t v = is_nx789j ? 24u : 0u;      /* default 12 dBm (24 half-dBm) on NX789J WCN7860 */
 
 		(void)PE_parse_boot_argn("dadawifi_sar", &v, sizeof(v));
 		cached = (int32_t)v;
 		say("ath12k: SAR TX power limit %u sent (dadawifi_sar; 0 = none)\n", v);
+	}
+	return (int)cached;
+}
+
+/* Maximum negotiated STA channel bandwidth in MHz (boot-arg dadawifi_maxbw=N; default 40 on NX789J WCN7860) */
+int hakios_dada_wifi_max_bw(void);
+
+int
+hakios_dada_wifi_max_bw(void)
+{
+	static int32_t cached = -1;
+
+	if (cached < 0) {
+		const char *dev = hakios_soc_device();
+		bool is_nx789j = dev != NULL && strcmp(dev, "nx789j") == 0;
+		uint32_t bw = is_nx789j ? 40u : 80u;
+
+		(void)PE_parse_boot_argn("dadawifi_maxbw", &bw, sizeof(bw));
+		if (bw != 20u && bw != 40u && bw != 80u && bw != 160u) {
+			bw = 40u;
+		}
+		cached = (int32_t)bw;
+		say("ath12k: max STA channel bandwidth %u MHz (dadawifi_maxbw)\n", bw);
 	}
 	return (int)cached;
 }
@@ -3781,21 +3806,25 @@ driver(void)
 		}
 
 		if (!moved) {
-			/* boot-arg dadawifi_pollus=N: the idle pause in microseconds (default 2 ms): how late the chip's
-			 * interrupts are looked at -- a test of whether its death at the first radio work is a latency one */
+			/* boot-arg dadawifi_pollus=N: the idle pause in microseconds (default 2 ms while active/scanning,
+			 * relaxing to 6 ms once quiet >= 100 so idle Wi-Fi wakes the CPU 3x less often) */
 			static uint32_t poll_us = 0xffffffffu;
+			static bool poll_custom;
+			uint32_t sleep_us_now;
 
 			if (poll_us == 0xffffffffu) {
 				poll_us = 2000;
-				(void)PE_parse_boot_argn("dadawifi_pollus", &poll_us, sizeof(poll_us));
-				say("ath12k: the driver's idle pause: %u us (dadawifi_pollus)\n", poll_us);
+				poll_custom = PE_parse_boot_argn("dadawifi_pollus", &poll_us, sizeof(poll_us));
+				say("ath12k: the driver's idle pause: %u us (dadawifi_pollus%s)\n", poll_us,
+				    poll_custom ? "" : ", adaptive 6000 us when quiet");
 			}
-			if (poll_us >= 1000) {
-				ms(poll_us / 1000);
+			sleep_us_now = (!poll_custom && nw_wifi_stats.stage >= 6 && quiet >= 100) ? 6000u : poll_us;
+			if (sleep_us_now >= 1000) {
+				ms(sleep_us_now / 1000);
 			} else {
-				us(poll_us);
+				us(sleep_us_now);
 			}
-			quiet += poll_us >= 2000 ? 1 : (i % (2000 / (poll_us ? poll_us : 1)) == 0);
+			quiet += sleep_us_now >= 2000 ? 1 : (i % (2000 / (sleep_us_now ? sleep_us_now : 1)) == 0);
 		} else {
 			quiet = 0;
 		}
