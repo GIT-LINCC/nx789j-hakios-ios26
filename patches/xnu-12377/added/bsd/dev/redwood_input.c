@@ -238,7 +238,6 @@ redwood_input_init(void)
 		printf("redwood-touch: cannot create the device\n");
 	}
 	exit_call = thread_call_allocate(exit_hold_elapsed, NULL);
-	sysctl_register_oid(&sysctl__kern_hakios_reboot);
 	redwood_ufs_init();
 	redwood_cpufreq_init();
 	redwood_virtio_input_init();
