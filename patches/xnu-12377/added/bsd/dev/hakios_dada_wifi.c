@@ -633,8 +633,9 @@ sw_ctrl(void)
 	}
 }
 
-static vm_offset_t ep_conf, ep_mhi;     /* the endpoint's configuration space and BAR0 (its MHI registers), once up */
-static uint64_t ep_bar_size;
+static vm_offset_t ep_dbi, ep_conf, ep_mhi; /* root port DBI, endpoint config space and BAR0 (its MHI registers), once up */
+static uint64_t ep_bar_pa, ep_bar_size;
+static uint16_t ep_msi_cap;
 
 static void
 link_up(void)
@@ -930,8 +931,10 @@ link_up(void)
 		wr(conf + 0x04, rd(conf + 0x04) | 6);
 		us(100);
 		mhi = ml_io_map(bar, size > 0x100000 ? 0x100000 : size);
+		ep_dbi = dbi;
 		ep_conf = conf;
 		ep_mhi = mhi;
+		ep_bar_pa = bar;
 		ep_bar_size = size > 0x100000 ? 0x100000 : size;
 		bhi = rd(mhi + 0x28);
 		say("MHI: REGLEN %#x, version %#x, config %#x, BHI at %#x, BHIe at %#x, control %#x, status %#x\n", rd(mhi + 0),
@@ -3275,11 +3278,16 @@ int hakios_dada_wifi_sar(void);
 int
 hakios_dada_wifi_sar(void)
 {
-	uint32_t v = 0;
+	static int32_t cached = -1;
 
-	(void)PE_parse_boot_argn("dadawifi_sar", &v, sizeof(v));
-	say("ath12k: SAR TX power limit %u sent (dadawifi_sar; 0 = none)\n", v);
-	return (int)v;
+	if (cached < 0) {
+		uint32_t v = 0;
+
+		(void)PE_parse_boot_argn("dadawifi_sar", &v, sizeof(v));
+		cached = (int32_t)v;
+		say("ath12k: SAR TX power limit %u sent (dadawifi_sar; 0 = none)\n", v);
+	}
+	return (int)cached;
 }
 
 /* passive scans only (tools/mk-ath12k.sh 20): boot-arg dadawifi_passive=1 */
@@ -3377,6 +3385,98 @@ hakios_dada_wifi_htt_stats(void)
 		on = v != 0 ? 1 : 0;
 	}
 	return on;
+}
+
+/*
+ * Disable asynchronous SBS on peach (WCN7860/QCC2072), matching Xiaomi & OnePlus SM8750 vendor INI enable_sbs=0
+ * (yzddmr6/linux-sm8750-piano 658c139dd9). Default 1 (disable async SBS); boot-arg dadawifi_sbs=1 keeps firmware default.
+ */
+int hakios_dada_wifi_no_async_sbs(void);
+
+int
+hakios_dada_wifi_no_async_sbs(void)
+{
+	static int32_t no_sbs = -1;
+
+	if (no_sbs < 0) {
+		uint32_t sbs = 0;
+
+		(void)PE_parse_boot_argn("dadawifi_sbs", &sbs, sizeof(sbs));
+		no_sbs = sbs == 0 ? 1 : 0;
+		say("ath12k: async SBS is %s (dadawifi_sbs)\n", no_sbs ? "DISABLED (as SM8750 vendor INI)" : "left enabled");
+	}
+	return no_sbs;
+}
+
+/*
+ * Verify and restore endpoint PCIe config registers (BAR0, Command, 128B MaxReadReq, LTR/L1SS, MSI) right after
+ * ath12k_pci_sw_reset() pulses GCC_GCC_PCIE_HOT_RST (both before CBC boot 1 and before Mission Mode boot 2).
+ */
+void hakios_dada_wifi_post_hot_rst(void);
+
+void
+hakios_dada_wifi_post_hot_rst(void)
+{
+	uint32_t d0 = 0, d1 = 0, cmd_before, bar0_before, devctl = 0, devctl2_before, l1ss_before, ltr = 0;
+	unsigned waited;
+
+	if (ep_dbi == 0 || ep_conf == 0 || ep_bar_pa == 0) {
+		return;
+	}
+	for (waited = 0; waited < 50; waited++) {
+		d0 = rd(ep_dbi + DBI_PORT_DEBUG0);
+		d1 = rd(ep_dbi + DBI_PORT_DEBUG1);
+		if ((d1 & (1u << 4)) && (d0 & 0x3f) == 0x11) {
+			break;
+		}
+		ms(1);
+	}
+	if ((rd(ep_conf) & 0xffff) != 0x17cb) {
+		say("post-hot-rst: endpoint ID %#x not ready (LTSSM %#x debug1 %#x)\n", rd(ep_conf), d0 & 0x3f, d1);
+		return;
+	}
+	cmd_before = rd(ep_conf + 0x04);
+	bar0_before = rd(ep_conf + 0x10);
+	devctl2_before = rd(ep_conf + 0x98);
+	l1ss_before = rd(ep_conf + 0x204);
+	if ((bar0_before & ~0xfu) != (uint32_t)ep_bar_pa) {
+		wr(ep_conf + 0x10, (uint32_t)ep_bar_pa | 4u);
+		wr(ep_conf + 0x14, (uint32_t)(ep_bar_pa >> 32));
+		us(50);
+	}
+	if ((cmd_before & 6u) != 6u) {
+		wr(ep_conf + 0x04, cmd_before | 6u);
+		us(50);
+	}
+	if (cfg_read(0x80000008, 2, &devctl) == 0 && (devctl & 0x7000u) != 0) {
+		(void)cfg_write(0x80000008, 2, devctl & ~0x7000u);
+	}
+	(void)PE_parse_boot_argn("dadawifi_ltr", &ltr, sizeof(ltr));
+	if (ltr != 0) {
+		uint32_t th = is_nx789j_board() ? 0x40960000u : 0x40df0000u;
+
+		wr(ep_dbi + 0x98, rd(ep_dbi + 0x98) | 1u << 10);
+		wr(ep_conf + 0x98, rd(ep_conf + 0x98) | 1u << 10);
+		wr(ep_dbi + 0x184, (rd(ep_dbi + 0x184) & 0x0000fff0u) | th | (ltr >= 2 ? 0xfu : 0));
+		wr(ep_conf + 0x204, (rd(ep_conf + 0x204) & 0x0000fff0u) | th | (ltr >= 2 ? 0xfu : 0));
+	}
+	if (ep_msi_cap != 0 && msi_sink_pa != 0 && rd(ep_conf + ep_msi_cap + 4) == 0) {
+		uint32_t mctl = rd(ep_conf + ep_msi_cap);
+		int is64 = (mctl >> 23) & 1;
+
+		wr(ep_conf + ep_msi_cap + 4, (uint32_t)msi_sink_pa);
+		if (is64) {
+			wr(ep_conf + ep_msi_cap + 8, (uint32_t)(msi_sink_pa >> 32));
+			wr(ep_conf + ep_msi_cap + 12, 0);
+		} else {
+			wr(ep_conf + ep_msi_cap + 8, 0);
+		}
+		mctl = (mctl & 0xff8fffffu) | (4u << 20);
+		wr(ep_conf + ep_msi_cap, mctl);
+	}
+	say("post-hot-rst (%ums): lnk %#x; ep cmd %#x->%#x bar0 %#x devctl %#x devctl2 %#x->%#x l1ss %#x->%#x\n",
+	    waited, rd(ep_dbi + DBI_LINK_CONTROL), cmd_before & 0xffff, rd(ep_conf + 0x04) & 0xffff, bar0_before,
+	    devctl, devctl2_before, rd(ep_conf + 0x98), l1ss_before, rd(ep_conf + 0x204));
 }
 
 /*
@@ -3625,6 +3725,7 @@ driver(void)
 
 		if ((w & 0xff) == 0x05) {
 			board.msi_cap = (uint16_t)cap;
+			ep_msi_cap = (uint16_t)cap;
 		} else if ((w & 0xff) == 0x10) {
 			cfg_pcie = (uint16_t)cap;
 		}

@@ -3,10 +3,23 @@
 # WITHOUT modifying /root/hakios-nx789j/repo.
 #
 # Changes relative to /root/hakios-nx789j/repo/base/xnu-deps/build/ath12k:
-#   - Gate nw_wifi_htt_stats(int type) on hakios_dada_wifi_htt_stats() (default 0,
-#     boot-arg dadawifi_httstats=1) so heartbeat() at n=10 does not send
-#     HTT_EXT_STATS 37 (RING_IF_INFO), which triggers MHI_CB_EE_RDDM on NX789J's
-#     peach QCC2072 firmware (WLAN.GNG.1.0-03392.3).
+#   1. nw_wifi.c: Gate nw_wifi_htt_stats(int type) on hakios_dada_wifi_htt_stats()
+#      (default 0, boot-arg dadawifi_httstats=1) so heartbeat() at n=10 does not send
+#      HTT_EXT_STATS 37 (RING_IF_INFO), which crashes NX789J peach into MHI_CB_EE_RDDM.
+#   2. nw_mhi.c: Run nw_mhi_pre_load() (200 ms settle + mhi_init_mmio) on EVERY MHI
+#      boot (including Mission Mode boot 2 after Cold-Boot Calibration), not only once.
+#   3. pci.c: Call hakios_dada_wifi_post_hot_rst() after GCC_GCC_PCIE_HOT_RST in
+#      ath12k_pci_enable_ltssm() to verify/restore endpoint BAR0, BusMaster, 128B
+#      MaxReadReq, LTR/L1SS (0x40960000), and MSI; guard CE IRQ enable/disable once
+#      (upstream ae7547bbbb).
+#   4. reg.c (upstream c5ad042123): Fix single-pdev 2.4/5 GHz NL80211_BAND_* indexing
+#      and keep 5 GHz enabled after 11d regulatory updates in CN.
+#   5. wmi.c + core.c (upstream cfa013a74f + 658c139dd9): Assign cmd->scan_priority so
+#      host scans are not starved by 11d scans, and clear WMI_DBS_FW_MODE_CFG_ASYNC_SBS
+#      via WMI_PDEV_SET_MAC_CONFIG_CMDID on peach (as SM8750 vendor INI enable_sbs=0).
+#   6. mac.c (upstream e7a7b42120 + c7d728f364): Cap ath12k_mac_txpower_recalc() to
+#      hakios_dada_wifi_sar() with SAR reason (preventing >20 dBm 5 GHz 80 MHz link
+#      freeze) and count only non-restart vdev starts in num_started_vdevs.
 set -euo pipefail
 
 ORIG=/root/hakios-nx789j/repo/base/xnu-deps/build/ath12k
@@ -17,21 +30,192 @@ W="$ORIG/ath12kwifi"
 export PATH="/opt/unixnu-linux/CommandLineTools/usr/bin:/opt/unixnu-linux/bin:$PATH"
 
 rm -rf "$WORK"
-mkdir -p "$WORK/gen/src" "$WORK/obj" "$WORK/out"
+mkdir -p "$WORK/gen/src" "$WORK/gen/ath12k-src" "$WORK/obj" "$WORK/out"
 
 cp -a "$ORIG/obj/"*.o "$WORK/obj/"
 cp -f "$ORIG/gen/src/nw_wifi.c" "$WORK/gen/src/nw_wifi.c"
+cp -f "$W/src/nw_mhi.c" "$WORK/gen/src/nw_mhi.c"
+for f in pci.c reg.c wmi.c core.c mac.c; do
+  cp -f "$ORIG/gen/ath12k-src/$f" "$WORK/gen/ath12k-src/$f"
+done
 
-python3 - "$WORK/gen/src/nw_wifi.c" << 'PY'
+python3 - "$WORK" << 'PY'
 import pathlib, sys
-p = pathlib.Path(sys.argv[1])
-s = p.read_text()
-old = 'void nw_wifi_htt_stats(int type) {\n  if (!g_hw) return;'
-new = ('void nw_wifi_htt_stats(int type) {\n'
-       '  extern int hakios_dada_wifi_htt_stats(void);\n'
-       '  if (!g_hw || !hakios_dada_wifi_htt_stats()) return;')
-assert s.count(old) == 1, f"expected 1 match for nw_wifi_htt_stats, got {s.count(old)}"
-p.write_text(s.replace(old, new))
+
+work = pathlib.Path(sys.argv[1])
+
+def patch_file(rel: str, edits: list[tuple[str, str]]):
+    p = work / rel
+    s = p.read_text()
+    for old, new in edits:
+        cnt = s.count(old)
+        assert cnt == 1, f"{rel}: expected 1 match for {old[:70]!r}, got {cnt}"
+        s = s.replace(old, new)
+    p.write_text(s)
+
+# 1. nw_wifi.c: gate nw_wifi_htt_stats
+patch_file("gen/src/nw_wifi.c", [
+    (
+        "void nw_wifi_htt_stats(int type) {\n  if (!g_hw) return;",
+        "void nw_wifi_htt_stats(int type) {\n"
+        "  extern int hakios_dada_wifi_htt_stats(void);\n"
+        "  if (!g_hw || !hakios_dada_wifi_htt_stats()) return;",
+    ),
+])
+
+# 2. nw_mhi.c: run 200 ms settle + mhi_init_mmio on every MHI boot (CBC + Mission Mode)
+patch_file("gen/src/nw_mhi.c", [
+    (
+        "void nw_mhi_pre_load(struct mhi_controller *c) {\n"
+        "  static int done; if (done) return; done = 1;\n"
+        "  lx_delay_ms(NW_BOOT_SETTLE_MS);\n"
+        "  int r = mhi_init_mmio(c);\n"
+        '  lx_log(6, "mhi: contexts programmed before the image: %d", r);\n'
+        "}",
+        "void nw_mhi_pre_load(struct mhi_controller *c) {\n"
+        "  static int boots;\n"
+        "  boots++;\n"
+        "  lx_delay_ms(NW_BOOT_SETTLE_MS);\n"
+        "  int r = mhi_init_mmio(c);\n"
+        '  lx_log(6, "mhi: boot %d contexts programmed before the image: %d", boots, r);\n'
+        "}",
+    ),
+])
+
+# 3. pci.c: post-hot-rst PCIe config verify/restore + CE IRQ guard (ae7547bbbb)
+patch_file("gen/ath12k-src/pci.c", [
+    (
+        '\tath12k_dbg(ab, ATH12K_DBG_PCI, "pci pcie_hot_rst 0x%x\\n", val);\n\n\tmdelay(5);\n}',
+        '\tath12k_dbg(ab, ATH12K_DBG_PCI, "pci pcie_hot_rst 0x%x\\n", val);\n\n\tmdelay(5);\n'
+        "\t{ extern void hakios_dada_wifi_post_hot_rst(void); hakios_dada_wifi_post_hot_rst(); }\n}",
+    ),
+    (
+        "\tclear_bit(ATH12K_FLAG_CE_IRQ_ENABLED, &ab->dev_flags);",
+        "\tif (!test_and_clear_bit(ATH12K_FLAG_CE_IRQ_ENABLED, &ab->dev_flags))\n\t\treturn;",
+    ),
+    (
+        "\tset_bit(ATH12K_FLAG_CE_IRQ_ENABLED, &ab->dev_flags);",
+        "\tif (test_and_set_bit(ATH12K_FLAG_CE_IRQ_ENABLED, &ab->dev_flags))\n\t\treturn;",
+    ),
+])
+
+# 4. reg.c (c5ad042123): single-pdev 2.4/5 GHz frequency range fix
+patch_file("gen/ath12k-src/reg.c", [
+    (
+        "\tif (supported_bands & WMI_HOST_WLAN_2GHZ_CAP) {\n"
+        "\t\tif (ab->hw_params->single_pdev_only) {\n"
+        "\t\t\tphy_id = ar->pdev->cap.band[WMI_HOST_WLAN_2GHZ_CAP].phy_id;\n"
+        "\t\t\treg_cap = &ab->hal_reg_cap[phy_id];\n"
+        "\t\t}",
+        "\tif (supported_bands & WMI_HOST_WLAN_2GHZ_CAP) {\n"
+        "\t\tif (ab->hw_params->single_pdev_only) {\n"
+        "\t\t\tphy_id = ar->pdev->cap.band[NL80211_BAND_2GHZ].phy_id;\n"
+        "\t\t\treg_cap = &ab->hal_reg_cap[phy_id];\n"
+        "\t\t}",
+    ),
+    (
+        "\tif (supported_bands & WMI_HOST_WLAN_5GHZ_CAP && !ar->supports_6ghz) {\n"
+        "\t\tif (ab->hw_params->single_pdev_only) {\n"
+        "\t\t\tphy_id = ar->pdev->cap.band[WMI_HOST_WLAN_5GHZ_CAP].phy_id;\n"
+        "\t\t\treg_cap = &ab->hal_reg_cap[phy_id];\n"
+        "\t\t}",
+        "\tif (supported_bands & WMI_HOST_WLAN_5GHZ_CAP &&\n"
+        "\t    (!ar->supports_6ghz || ab->hw_params->single_pdev_only)) {\n"
+        "\t\tif (ab->hw_params->single_pdev_only) {\n"
+        "\t\t\tphy_id = ar->pdev->cap.band[NL80211_BAND_5GHZ].phy_id;\n"
+        "\t\t\treg_cap = &ab->hal_reg_cap[phy_id];\n"
+        "\t\t}",
+    ),
+])
+
+# 5. wmi.c + core.c: scan_priority (cfa013a74f) + disable async SBS (658c139dd9, no shared struct change!)
+patch_file("gen/ath12k-src/wmi.c", [
+    (
+        "\tif (ar->state_11d == ATH12K_11D_PREPARING)\n"
+        "\t\targ->scan_priority = WMI_SCAN_PRIORITY_MEDIUM;\n"
+        "\telse\n"
+        "\t\targ->scan_priority = WMI_SCAN_PRIORITY_LOW;\n"
+        "\tcmd->notify_scan_events = cpu_to_le32(arg->notify_scan_events);",
+        "\tif (ar->state_11d == ATH12K_11D_PREPARING)\n"
+        "\t\targ->scan_priority = WMI_SCAN_PRIORITY_MEDIUM;\n"
+        "\telse\n"
+        "\t\targ->scan_priority = WMI_SCAN_PRIORITY_LOW;\n"
+        "\tcmd->scan_priority = cpu_to_le32(arg->scan_priority);\n"
+        "\tcmd->notify_scan_events = cpu_to_le32(arg->notify_scan_events);",
+    ),
+    (
+        "int ath12k_wmi_set_hw_mode(struct ath12k_base *ab,\n"
+        "\t\t\t   enum wmi_host_hw_mode_config_type mode)\n{",
+        "static u32 nw_default_conc_scan_config_bits;\n"
+        "static u32 nw_default_fw_config_bits;\n\n"
+        "struct nw_wmi_pdev_set_mac_config_cmd {\n"
+        "\t__le32 tlv_header;\n"
+        "\t__le32 pdev_id;\n"
+        "\t__le32 concurrent_scan_config_bits;\n"
+        "\t__le32 fw_mode_config_bits;\n"
+        "} __packed;\n\n"
+        "int nw_ath12k_wmi_disable_async_sbs(struct ath12k_base *ab)\n"
+        "{\n"
+        "\tstruct ath12k_wmi_base *wmi_ab = &ab->wmi_ab;\n"
+        "\tstruct nw_wmi_pdev_set_mac_config_cmd *cmd;\n"
+        "\tu32 scan_config = nw_default_conc_scan_config_bits;\n"
+        "\tu32 fw_mode_config = nw_default_fw_config_bits & ~BIT(26);\n"
+        "\tstruct sk_buff *skb;\n"
+        "\tint ret;\n\n"
+        "\tskb = ath12k_wmi_alloc_skb(wmi_ab, sizeof(*cmd));\n"
+        "\tif (!skb)\n"
+        "\t\treturn -ENOMEM;\n"
+        "\tcmd = (struct nw_wmi_pdev_set_mac_config_cmd *)skb->data;\n"
+        "\tcmd->tlv_header = ath12k_wmi_tlv_cmd_hdr(WMI_TAG_PDEV_SET_MAC_CONFIG_CMD, sizeof(*cmd));\n"
+        "\tcmd->pdev_id = cpu_to_le32(WMI_PDEV_ID_SOC);\n"
+        "\tcmd->concurrent_scan_config_bits = cpu_to_le32(scan_config);\n"
+        "\tcmd->fw_mode_config_bits = cpu_to_le32(fw_mode_config);\n"
+        '\tath12k_dbg(ab, ATH12K_DBG_WMI, "WMI pdev set mac config scan 0x%x fw mode 0x%x (default 0x%x)\\n",\n'
+        "\t\t   scan_config, fw_mode_config, nw_default_fw_config_bits);\n"
+        "\tret = ath12k_wmi_cmd_send(&wmi_ab->wmi[0], skb, WMI_PDEV_SET_MAC_CONFIG_CMDID);\n"
+        "\tif (ret) {\n"
+        '\t\tath12k_warn(ab, "failed to send WMI_PDEV_SET_MAC_CONFIG_CMDID: %d\\n", ret);\n'
+        "\t\tdev_kfree_skb(skb);\n"
+        "\t}\n"
+        "\treturn ret;\n"
+        "}\n\n"
+        "int ath12k_wmi_set_hw_mode(struct ath12k_base *ab,\n"
+        "\t\t\t   enum wmi_host_hw_mode_config_type mode)\n{",
+    ),
+    (
+        '\t\tif (ret) {\n\t\t\tath12k_warn(ab, "unable to extract ext params\\n");\n\t\t\treturn ret;\n\t\t}\n\t\tbreak;',
+        '\t\tif (ret) {\n\t\t\tath12k_warn(ab, "unable to extract ext params\\n");\n\t\t\treturn ret;\n\t\t}\n'
+        "\t\tnw_default_conc_scan_config_bits = svc_rdy_ext->arg.default_conc_scan_config_bits;\n"
+        "\t\tnw_default_fw_config_bits = svc_rdy_ext->arg.default_fw_config_bits;\n"
+        "\t\tbreak;",
+    ),
+])
+
+patch_file("gen/ath12k-src/core.c", [
+    (
+        "\tret = ath12k_dp_tx_htt_h2t_ver_req_msg(ab);",
+        "\t{ extern int hakios_dada_wifi_no_async_sbs(void);\n"
+        "\t  extern int nw_ath12k_wmi_disable_async_sbs(struct ath12k_base *);\n"
+        "\t  if (ab->hw_params->single_pdev_only && hakios_dada_wifi_no_async_sbs())\n"
+        "\t\t(void)nw_ath12k_wmi_disable_async_sbs(ab); }\n"
+        "\tret = ath12k_dp_tx_htt_h2t_ver_req_msg(ab);",
+    ),
+])
+
+# 6. mac.c: preserve SAR TX power cap in ath12k_mac_txpower_recalc (e7a7b42120) + vdev restart count (c7d728f364)
+patch_file("gen/ath12k-src/mac.c", [
+    (
+        '\tath12k_dbg(ar->ab, ATH12K_DBG_MAC, "txpower to set in hw %d\\n",\n\t\t   txpower / 2);\n',
+        '\tath12k_dbg(ar->ab, ATH12K_DBG_MAC, "txpower to set in hw %d\\n",\n\t\t   txpower / 2);\n'
+        "\t{ extern int hakios_dada_wifi_sar(void); int sar = hakios_dada_wifi_sar();\n"
+        "\t  if (sar > 0) txpower = (1u << 8) | min_t(u32, (u32)txpower, (u32)sar); }\n",
+    ),
+    (
+        "\tar->num_started_vdevs++;\n\tath12k_dbg(ab, ATH12K_DBG_MAC,  \"vdev %pM started, vdev_id %d\\n\",",
+        "\tif (!restart)\n\t\tar->num_started_vdevs++;\n\tath12k_dbg(ab, ATH12K_DBG_MAC,  \"vdev %pM started, vdev_id %d\\n\",",
+    ),
+])
+print("ATH12K_PATCHES_APPLIED_OK")
 PY
 
 CC="clang -target arm64e-apple-ios16.5"
@@ -41,12 +225,18 @@ CFLAGS="-mkernel -mgeneral-regs-only -fno-builtin -fno-common -ffreestanding -fn
   -I$W/shim/include -I$W/include -I$ORIG/gen/pinned -I$W/src -I$ORIG/gen/ath12k-src -I$ORIG/gen/ath12k-src/wifi7 \
   -I$ORIG/gen/mhi-src"
 
-$CC $CFLAGS -c "$WORK/gen/src/nw_wifi.c" -o "$WORK/obj/nw_wifi.o"
+$CC $CFLAGS -c "$WORK/gen/src/nw_wifi.c" -o "$WORK/obj/nw_wifi.o" &
+$CC $CFLAGS -c "$WORK/gen/src/nw_mhi.c" -o "$WORK/obj/nw_mhi.o" &
+for f in pci reg wmi core mac; do
+  $CC $CFLAGS -c "$WORK/gen/ath12k-src/$f.c" -o "$WORK/obj/ath12k_$f.o" &
+done
+wait
 
 "$LD" -r -arch arm64e "$WORK/obj/"*.o -o "$WORK/out/all.o"
 
 KERNEL="hakios_dada_wifi_note hakios_dada_wifi_rddm_seen hakios_dada_wifi_cbc_cold hakios_dada_wifi_sol_crash \
-  hakios_dada_wifi_coex hakios_dada_wifi_htt_stats hakios_dada_wifi_vcmode hakios_dada_wifi_credits \
+  hakios_dada_wifi_coex hakios_dada_wifi_htt_stats hakios_dada_wifi_no_async_sbs hakios_dada_wifi_post_hot_rst \
+  hakios_dada_wifi_vcmode hakios_dada_wifi_credits \
   hakios_dada_wifi_cycle hakios_dada_wifi_settle hakios_dada_wifi_skip_nss hakios_dada_wifi_idle_ps \
   hakios_dada_wifi_hw_mode hakios_dada_wifi_sar hakios_dada_wifi_passive hakios_dada_wifi_nm_modem \
   hakios_dada_wifi_just_cycled hakios_dada_wifi_features hakios_dada_wifi_no_cbc \
@@ -60,6 +250,8 @@ for s in $(cat "$WORK/out/undefined.txt"); do
   exit 1
 done
 grep -q '^hakios_dada_wifi_htt_stats$' "$WORK/out/undefined.txt"
+grep -q '^hakios_dada_wifi_post_hot_rst$' "$WORK/out/undefined.txt"
+grep -q '^hakios_dada_wifi_no_async_sbs$' "$WORK/out/undefined.txt"
 
 printf '_nw_wifi_*\n_lx_stack_peak\n_lx_depth_peak\n' > "$WORK/out/exported.txt"
 "$LD" -r -arch arm64e -exported_symbols_list "$WORK/out/exported.txt" "$WORK/out/all.o" -o "$WORK/out/ath12k.o"
