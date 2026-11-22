@@ -117,6 +117,8 @@ ALLOWED_PRIOR_A = {
         '124b1f78064aab348176547f58846e1ed1e3f3c56fef4169e136dd669fd36cbb',  # hakios stage2 trial-56 vendor_boot.img
         '5f1138a85c47fea04a73a2c06706ac1961c8af3d0f4ed0be037e1739d6d04da6',  # hakios stage2 trial-57 vendor_boot.img (Dual-CDC + hotd + offline metallib/crash fixes)
         '42fe8cb2eda655b1a98abf82450e43661b7cc6edae89747ef241d656cb5c7cd8',  # hakios stage2 trial-58 vendor_boot.img (Touch GT9916 + RedwoodGPU sync/keep + m2v 64MiB + Mach-O MTLB slicer + ubc_subr PAC + poster fixes)
+        '600bce27ac568740c3eeb3958c7d6f91e5bc52883df3fb7ce484e2f099ffe036',  # hakios stage2 trial-59 vendor_boot.img
+        '15d72c5c6a92dcbce1df54506506a519eff2d80b77f13dafce39c6e0db0e0012',  # hakios stage2 trial-60 vendor_boot.img
     },
 }
 
