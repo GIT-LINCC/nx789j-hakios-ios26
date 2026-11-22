@@ -57,12 +57,11 @@ static unsigned channel_count;
 static void
 heard_one(const struct redwood_sta_bss *bss, __unused void *context)
 {
-	/* (only the thread writes the list, and it reads the count without the lock) */
-	if (heard_count < HEARD_MOST) {
-		lck_mtx_lock(&sta_lock);
+	lck_mtx_lock(&sta_lock);
+	if (heard != NULL && heard_count < HEARD_MOST) {
 		heard[heard_count++] = *bss;
-		lck_mtx_unlock(&sta_lock);
 	}
+	lck_mtx_unlock(&sta_lock);
 }
 
 static void
@@ -205,6 +204,29 @@ redwood_sta_lost(int error)
 	redwood_apple80211_event(REDWOOD_STA_LINK, error != 0 ? error : ECONNRESET);
 }
 
+void
+redwood_sta_refresh_heard(void)
+{
+	const struct redwood_sta_ops *ops;
+
+	lck_mtx_lock(&sta_lock);
+	if ((ops = sta_ops) == NULL || heard == NULL || sta_calls) {
+		lck_mtx_unlock(&sta_lock);
+		return;
+	}
+	sta_reads++;
+	heard_count = 0;
+	lck_mtx_unlock(&sta_lock);
+
+	ops->heard(heard_one, NULL);
+
+	lck_mtx_lock(&sta_lock);
+	sta_reads--;
+	lck_mtx_unlock(&sta_lock);
+	thread_wakeup((event_t)&sta_calls);
+	redwood_apple80211_event(REDWOOD_STA_SCAN_DONE, 0);
+}
+
 /* ---- who wants a network ------------------------------------------------------------------------------- */
 
 bool
@@ -312,6 +334,17 @@ redwood_sta_ask_leave(void)
 	lck_mtx_unlock(&sta_lock);
 	thread_wakeup((event_t)&sta_ops);
 	return 0;
+}
+
+unsigned
+redwood_sta_heard_count(void)
+{
+	unsigned count;
+
+	lck_mtx_lock(&sta_lock);
+	count = heard_count;
+	lck_mtx_unlock(&sta_lock);
+	return count;
 }
 
 bool

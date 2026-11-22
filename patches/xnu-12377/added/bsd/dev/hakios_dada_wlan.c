@@ -173,11 +173,23 @@ hakios_dada_wlan_early(void)
 
 /* ---- the driver's events (on its thread: no sleeping) ---- */
 
-static volatile int ev_scan_done, ev_join_done, ev_join_result;
+static volatile int ev_scan_done, ev_unsolicited_scan, ev_join_done, ev_join_result;
+static volatile uint64_t last_air_scan_ms, link_up_ms;
+
+static uint64_t
+cont_ms(void)
+{
+	uint64_t ns = 0;
+
+	absolutetime_to_nanoseconds(mach_continuous_time(), &ns);
+	return ns / 1000000ULL;
+}
 
 static void
 ev_scan(void)
 {
+	last_air_scan_ms = cont_ms();
+	ev_unsolicited_scan = 1;
 	ev_scan_done = 1;
 }
 
@@ -187,7 +199,11 @@ ev_join(int result)
 	ev_join_result = result;
 	ev_join_done = 1;
 	if (result == NW_RES_OK) {
+		link_up_ms = cont_ms();
 		redwood_net_link_state(true);
+	} else {
+		link_up_ms = 0;
+		redwood_net_link_state(false);
 	}
 }
 
@@ -195,6 +211,7 @@ static void
 ev_lost(int reason)
 {
 	say("the network is lost (%d)\n", reason);
+	link_up_ms = 0;
 	redwood_net_link_state(false);
 	redwood_sta_lost(ECONNRESET);
 }
@@ -233,6 +250,7 @@ sta_power(bool on)
 {
 	if (!on && nw_wifi_disconnect != NULL) {
 		nw_wifi_disconnect();
+		link_up_ms = 0;
 		redwood_net_link_state(false);
 	}
 	return 0;
@@ -241,12 +259,44 @@ sta_power(bool on)
 static int
 sta_scan(const struct redwood_sta_scan *what)
 {
+	struct nw_wifi_status s;
+	int have = nw_wifi_bss_count != NULL ? nw_wifi_bss_count() : 0;
+	uint64_t now = cont_ms();
+	bool named = what != NULL && what->ssid_length != 0;
+
+	if (what != NULL && what->skip_air) {
+		ms(20);
+		return 0;
+	}
+	bzero(&s, sizeof(s));
+	if (nw_wifi_status_get != NULL) {
+		nw_wifi_status_get(&s);
+	}
+	if (have > 0) {
+		/* Joining or first 15 s of a link: stay on channel so EAPOL 4-way handshake and DHCP are never dropped. */
+		if (s.state >= NW_STA_AUTH && (s.state != NW_STA_UP || now - link_up_ms < 15000)) {
+			ms(80);
+			return 0;
+		}
+		/* Settled link: reuse held scan if all bands were scanned within the last 20 s (unless probing a specific SSID). */
+		if (s.state == NW_STA_UP && !named && last_air_scan_ms != 0 && now - last_air_scan_ms < 20000) {
+			ms(80);
+			return 0;
+		}
+		/* Unjoined: coalesce rapid back-to-back channel-loop scans within 4.5 s of a full 41-channel scan. */
+		if (s.state < NW_STA_AUTH && !named && last_air_scan_ms != 0 && now - last_air_scan_ms < 4500) {
+			ms(40);
+			return 0;
+		}
+	}
 	ev_scan_done = 0;
-	(void)nw_wifi_scan(what != NULL && what->ssid_length ? what->ssid : NULL, what != NULL ? what->ssid_length : 0);
+	ev_unsolicited_scan = 0;
+	(void)nw_wifi_scan(named ? what->ssid : NULL, named ? what->ssid_length : 0);
 	/* a scan that runs already (the driver's own first one) ends as this one would */
 	if (!wait_flag(&ev_scan_done, 15000)) {
 		say("a scan did not end in 15 s: what was heard so far is answered\n");
 	}
+	ev_unsolicited_scan = 0;
 	return 0;
 }
 
@@ -281,13 +331,32 @@ static int
 sta_join(const struct redwood_sta_join *what)
 {
 	static const uint8_t none[6];
+	struct nw_wifi_status cur;
 	char pass[65];
 	size_t plen = 0;
 	const uint8_t *bssid = memcmp(what->bssid, none, 6) != 0 ? what->bssid : NULL;
 
+	/* Drain any previous association before starting a new explicit join (WifiNet.cpp: switching network / retry). */
+	if (nw_wifi_status_get != NULL && nw_wifi_disconnect != NULL) {
+		nw_wifi_status_get(&cur);
+		if (cur.state >= NW_STA_AUTH) {
+			say("switching network: draining previous state %u\n", cur.state);
+			link_up_ms = 0;
+			redwood_net_link_state(false);
+			nw_wifi_disconnect();
+			for (unsigned waited = 0; waited < 1500; waited += 20) {
+				ms(20);
+				nw_wifi_status_get(&cur);
+				if (cur.state < NW_STA_AUTH) {
+					break;
+				}
+			}
+		}
+	}
+
 	if (what->security == REDWOOD_STA_WPA2_PSK) {
 		if (what->passphrase_length != 0) {
-			plen = what->passphrase_length > 63 ? 63 : what->passphrase_length;
+			plen = what->passphrase_length > 64 ? 64 : what->passphrase_length;
 			memcpy(pass, what->passphrase, plen);
 		} else {
 			/* the key itself: 64 hexadecimal digits are taken as the PMK (nw_sta.c) */
@@ -299,13 +368,17 @@ sta_join(const struct redwood_sta_join *what)
 		pass[plen] = 0;
 	}
 	ev_join_done = 0;
+	say("join requested: ssid_len=%u bssid=%s security=%d key_len=%zu\n", what->ssid_length, bssid ? "given" : "any",
+	    what->security, plen);
 	if (nw_wifi_connect(what->ssid, what->ssid_length, bssid, plen ? pass : NULL, plen) != 0) {
+		bzero(pass, sizeof(pass));
 		return EIO;
 	}
 	bzero(pass, sizeof(pass));
 	if (!wait_flag(&ev_join_done, 30000)) {
 		return ETIMEDOUT;
 	}
+	say("join finished: result=%d\n", ev_join_result);
 	switch (ev_join_result) {
 	case NW_RES_OK:
 		return 0;
@@ -327,6 +400,7 @@ sta_join(const struct redwood_sta_join *what)
 static int
 sta_leave(void)
 {
+	link_up_ms = 0;
 	if (nw_wifi_disconnect != NULL) {
 		nw_wifi_disconnect();
 	}
@@ -366,6 +440,21 @@ sta_state(struct redwood_sta_state *st)
 	memcpy(st->bss.ssid, s.ssid, st->bss.ssid_length);
 	st->bss.frequency = (uint16_t)s.freq_mhz;
 	st->bss.rssi = s.signal_dbm;
+	if (st->phase >= REDWOOD_STA_JOINING && nw_wifi_bss_count != NULL && nw_wifi_bss_get != NULL) {
+		struct nw_bss_info b;
+		int n = nw_wifi_bss_count();
+
+		for (int i = 0; i < n; i++) {
+			if (nw_wifi_bss_get(i, &b) == 0 && memcmp(b.bssid, s.bssid, 6) == 0) {
+				st->bss.beacon_interval = b.beacon_int;
+				st->bss.capability = b.caps;
+				st->bss.age_ms = 0;
+				st->bss.elements_length = b.ie_len > sizeof(b.ie) ? sizeof(b.ie) : b.ie_len;
+				memcpy(st->bss.elements, b.ie, st->bss.elements_length);
+				break;
+			}
+		}
+	}
 }
 
 /* what the radio may tune to: 2.4 GHz 1-13, 5 GHz (52-64 and 100-144 passive, radar); 6 GHz is left out as the station
@@ -400,18 +489,24 @@ static struct redwood_sta_ops wlan_ops = {
 	.channels = sta_channels,
 };
 
-/* from the driver's loop: the station is attached once the driver's interface is up */
+/* from the driver's loop: the station is attached once the driver's initial boot scan has succeeded (stage >= 6) */
 void
 hakios_dada_wlan_poll(void)
 {
 	static uint64_t said_at;
 	uint64_t now = mach_absolute_time(), ns;
 
-	if (!wlan_station_up && &nw_wifi_stats != NULL && nw_wifi_stats.stage >= 4) {
+	if (!wlan_station_up && &nw_wifi_stats != NULL && nw_wifi_stats.stage >= 6) {
 		wlan_station_up = true;
+		ev_unsolicited_scan = 0;
 		(void)hakios_dada_wlan_address(wlan_ops.address);
 		redwood_sta_attach(&wlan_ops);
-		say("the station is attached: iOS is told the radio is on\n");
+		redwood_sta_refresh_heard();
+		say("the station is attached at stage %u (%d networks heard): iOS is told the radio is on\n",
+		    nw_wifi_stats.stage, nw_wifi_bss_count != NULL ? nw_wifi_bss_count() : 0);
+	} else if (wlan_station_up && ev_unsolicited_scan && !redwood_sta_busy()) {
+		ev_unsolicited_scan = 0;
+		redwood_sta_refresh_heard();
 	}
 	absolutetime_to_nanoseconds(now - said_at, &ns);
 	if (wlan_station_up && ns > 30ull * NSEC_PER_SEC) {

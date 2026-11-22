@@ -1,5 +1,5 @@
 /*
- * Darwin-on-redwood: Apple80211, answered in the kernel.
+ * Darwin-on-redwood / hakios: Apple80211, answered in the kernel (updated for iOS 26 arm64e, 23G90).
  *
  * iOS's Wi-Fi side -- wifid, and through it Settings and the status bar -- talks to a Wi-Fi
  * driver in requests that were once ioctls and are, where the driver offers no user client,
@@ -9,28 +9,19 @@
  * ioctl it does not know to the interface, so they arrive in bsd/dev/redwood_net.c, which
  * passes them here when its link is a radio.
  *
- * What is asked is answered from the station boundary (sys/redwood_sta.h): the radio's power,
- * its channels, a scan and what it heard, the network joined. What happens there by itself is
- * told to iOS the way a driver tells it: kernel events of class 6 (IEEE 802.11), subclass 1,
- * whose code is Apple80211's own event number and whose data begins with the interface's name
- * in 16 bytes (IO80211.framework reads them from a PF_SYSTEM socket and compares the name).
- *
- * Every request is still written to the log -- who asks, get or set, the type, the value, the
- * length -- because which of them wifid needs is found that way. Never what a request carries:
- * a network's name or its key may be in there.
- *
- * The request types and the layouts are Apple's. The old ones are as the headers of its open
- * IO80211 sources once described them (apple80211_ioctl.h, apple80211_var.h); where iOS 16.5
- * differs the layout was read out of IO80211.framework of 16.5, which fills and reads the same
- * structures on the other side (Apple80211GetWithIOCTL, _getScanData, _addScanResultToList,
- * _performAssociation, _dispatchAsyncAssocEvent, _dispatchLinkChangedEvent).
- *
- * A join: ASSOCIATE (20) carries the network's name, perhaps its access point, and the
- * passphrase as typed (the framework does not make the key of it), and is answered at once;
- * when the station has joined or failed, event 9 says so, and ASSOCIATE_RESULT (21) gives the
- * outcome as one of Apple80211's result numbers, which the framework turns into its errors:
- * 1 success, 21 "invalid PMK" (a wrong passphrase), 9 a timeout, 2 anything else.
+ * iOS 26 (23G90 IO80211.framework) layouts verified directly from disassembly and aligned with
+ * upstream UniXNU/UniXNU-sheng (WifiNet.cpp, WifiScan.h, WifiScanResult.h, WifiScanPolicy.h):
+ *   - CARD_CAPABILITIES (12): includes bit 22 (named scans / SCAN_REQ_MULTIPLE) and bit 46
+ *     (async scan-done event semaphore wait in _Apple80211Scan).
+ *   - SCAN_REQ (10, 5528 B) and SCAN_REQ_MULTIPLE (86, 5352 B = 0x14e8), including scan_type 3
+ *     (cached results read immediately without waiting for EVENT_SCAN_DONE).
+ *   - SCAN_RESULT (11) and CURRENT_NETWORK (103): 2272 bytes (0x8e0) with 2048 B elements at 0x8c,
+ *     preserved 64 B caller tag at 0x88c, and continuous-clock timestamp (ns) at 0x8d0.
+ *   - ASSOCIATE (20): both 592 B (offset 0x0c, net_test) and >=656 B / 908 B (offset 0x10, iOS 26).
+ *   - EVENT_ASSOC_DONE (9): 460 B (0x1cc) payload with 10x44 B AP attempts, result at 0x1c4 and
+ *     has_result at 0x1c8 as read by _dispatchAsyncAssocEvent in 23G90.
  */
+#include <kern/clock.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
 #include <libkern/libkern.h>
@@ -74,6 +65,7 @@ type_name(int32_t type)
 		{ 79, "STA_STATS" }, { 80, "ROAM_THRESH" }, { 85, "IE" }, { 86, "SCAN_REQ_MULTIPLE" }, { 87, "BTCOEX_MODE" },
 		{ 90, "SCANCACHE_CLEAR" }, { 94, "VIRTUAL_IF_CREATE" }, { 95, "VIRTUAL_IF_DELETE" }, { 103, "CURRENT_NETWORK" },
 		{ 106, "RSSI_BOUNDS" }, { 107, "ROAM" }, { 207, "CHANNELS_INFO" }, { 254, "HW_SUPPORTED_CHANNELS" },
+		{ 382, "ABORT_SCAN" },
 	};
 
 	for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
@@ -91,6 +83,9 @@ type_name(int32_t type)
 #define CHANNEL_5GHZ            0x10u
 #define CHANNEL_ACTIVE          0x80u           /* the radio may send there */
 #define CHANNEL_DFS             0x100u
+
+#define SCAN_TYPE_CACHED        3u              /* IO80211 reads held results immediately without waiting for EVENT_SCAN_DONE */
+#define STALE_BSS_MS            60000u          /* omit held scan entries older than 60 s */
 
 struct apple80211_channel {
 	uint32_t version, channel, flags;
@@ -114,13 +109,13 @@ struct apple80211_channels_info {
 	uint8_t unknown_3[3600];
 } __attribute__((packed));
 
-/* SCAN_REQ (10): 5456 bytes */
+/* SCAN_REQ (10): 5456 bytes (5528 bytes in iOS 26) */
 struct apple80211_scan_request {
 	uint32_t version, bss_type;
 	uint8_t bssid[6], unused_0[2];
 	uint32_t ssid_length;
 	uint8_t ssid[32];
-	uint32_t scan_type;                     /* 1: asking, 2: listening only */
+	uint32_t scan_type;                     /* 1: active, 2: passive, 3: cached */
 	uint32_t phy_mode;
 	uint16_t dwell_ms, unused_1;
 	uint32_t rest_ms;
@@ -133,7 +128,21 @@ struct apple80211_scan_request {
 	uint32_t short_ssid, unused_3;
 };
 
-/* SCAN_RESULT (11) and CURRENT_NETWORK (103): 1164 bytes */
+/* SCAN_REQ_MULTIPLE (86): 5352 bytes (0x14e8 in iOS 26):
+ * 0x008: ssid_count, 0x00c: 10 entries of 40 B {version, length, ssid[32]},
+ * 0x19c: bssid_count, 0x1a0: bssids, 0x200: scan_type, 0x210: channel_count, 0x214: channels[400] */
+#define SCAN_MULT_SSID_COUNT    0x008u
+#define SCAN_MULT_SSIDS         0x00cu
+#define SCAN_MULT_SSID_ENTRY    40u
+#define SCAN_MULT_SSID_MAX      10u
+#define SCAN_MULT_SCAN_TYPE     0x200u
+#define SCAN_MULT_DWELL_MS      0x208u
+#define SCAN_MULT_CHAN_COUNT    0x210u
+#define SCAN_MULT_CHANNELS      0x214u
+#define SCAN_MULT_MIN_LEN       0x214u
+#define SCAN_MULT_COPY_MAX      (SCAN_MULT_CHANNELS + 64u * sizeof(struct apple80211_channel))
+
+/* SCAN_RESULT (11) and CURRENT_NETWORK (103): 2272 bytes (0x8e0) in iOS 26 (1164 bytes in iOS 16.5; prefix 0..0x48c matches) */
 struct apple80211_scan_result {
 	uint32_t version;
 	struct apple80211_channel channel;
@@ -146,21 +155,46 @@ struct apple80211_scan_result {
 	uint8_t ssid_length, ssid[32], unused_1[3];
 	uint32_t age_ms;
 	uint8_t flags, unused_2;
-	uint16_t elements_length;               /* comes in as the room there is */
-	uint8_t elements[1024];
+	uint16_t elements_length;
+	uint8_t elements[2048];
+	uint8_t caller_tag[64];                 /* 0x88c: scan UUID / tag written by _Apple80211Scan before ioctl */
+	uint32_t unused_3;
+	uint64_t timestamp;                     /* 0x8d0: continuous-clock timestamp (ns) when heard */
+	uint8_t unused_4[8];
 };
 
-/* ASSOCIATE (20): 592 bytes; of what follows the key (the RSN element wifid built, flags) nothing is used */
-struct apple80211_assoc {
-	uint32_t version;
-	uint16_t mode, auth_lower, auth_upper, unused_0;
+/* Common credential payload inside ASSOCIATE (20): at 0x0c in 592 B (iOS 16.5 / net_test), at 0x10 in >=656 B / 908 B (iOS 26) */
+struct apple80211_assoc_params {
 	uint32_t ssid_length;
 	uint8_t ssid[32];
 	uint8_t bssid[6], unused_1[2];
-	uint32_t key_version, key_length, key_cipher;   /* cipher 10: a passphrase as typed; 6: the key (from 64 hex digits) */
+	uint32_t key_version, key_length, key_cipher;   /* cipher 10: a passphrase as typed; 6: 32-byte PMK */
 	uint16_t key_flags, key_index;
 	uint8_t key[64];
+};
+
+struct apple80211_assoc_16 {
+	uint32_t version;
+	uint16_t mode, auth_lower, auth_upper, unused_0;
+	struct apple80211_assoc_params params;
 	uint8_t rest[0x250 - 0x88];
+};
+
+struct apple80211_assoc_26 {
+	uint32_t version;
+	uint16_t mode, unused_0;
+	uint32_t auth_lower, auth_upper;
+	struct apple80211_assoc_params params;
+};
+
+/* EVENT_ASSOC_DONE (9) payload in iOS 26 (23G90 _dispatchAsyncAssocEvent at 0x25d486c24):
+ * ten 44-byte AP attempt records (0x000..0x1b8), reserved[2], reason at 0x1c0, result at 0x1c4, has_result at 0x1c8 */
+struct apple80211_assoc_event {
+	uint8_t attempts[10][44];
+	uint32_t reserved[2];
+	uint32_t reason;
+	uint32_t result;
+	uint32_t has_result;
 };
 
 #define CIPHER_PMK              6
@@ -177,19 +211,27 @@ struct apple80211_link_changed {
 	uint8_t unused_3[4];
 };
 
-_Static_assert(sizeof(struct apple80211_assoc) == 592 && offsetof(struct apple80211_assoc, key) == 0x48,
-    "the association request as iOS 16.5 has it");
+_Static_assert(sizeof(struct apple80211_assoc_params) == 0x7c && offsetof(struct apple80211_assoc_params, key) == 0x3c,
+    "common association parameters");
+_Static_assert(sizeof(struct apple80211_assoc_16) == 592 && offsetof(struct apple80211_assoc_16, params) == 0x0c,
+    "the association request as iOS 16.5 / net_test has it");
+_Static_assert(sizeof(struct apple80211_assoc_26) == 0x8c && offsetof(struct apple80211_assoc_26, params) == 0x10,
+    "the association request prefix as iOS 26 has it");
+_Static_assert(sizeof(struct apple80211_assoc_event) == 0x1cc && offsetof(struct apple80211_assoc_event, result) == 0x1c4 &&
+    offsetof(struct apple80211_assoc_event, has_result) == 0x1c8,
+    "the association-done event as iOS 26 (23G90) reads it");
 _Static_assert(sizeof(struct apple80211_link_changed) == 32 && offsetof(struct apple80211_link_changed, reason) == 0x14,
-    "the link event as iOS 16.5 reads it");
-_Static_assert(sizeof(struct apple80211_channels) == 4824, "the channel list as iOS 16.5 has it");
+    "the link event as IO80211 reads it");
+_Static_assert(sizeof(struct apple80211_channels) == 4824, "the channel list as IO80211 has it");
 _Static_assert(sizeof(struct apple80211_channels_info) == 10016 && offsetof(struct apple80211_channels_info, number) == 0x32e &&
-    offsetof(struct apple80211_channels_info, flags) == 0x12d0, "the channels' description as iOS 16.5 has it");
+    offsetof(struct apple80211_channels_info, flags) == 0x12d0, "the channels' description as IO80211 has it");
 _Static_assert(sizeof(struct apple80211_scan_request) == 5456 && offsetof(struct apple80211_scan_request, channels) == 0x48 &&
     offsetof(struct apple80211_scan_request, flags) == 0x1308 && offsetof(struct apple80211_scan_request, names) == 0x1318,
-    "the scan request as iOS 16.5 has it");
-_Static_assert(sizeof(struct apple80211_scan_result) == 1164 && offsetof(struct apple80211_scan_result, ssid_length) == 0x60 &&
-    offsetof(struct apple80211_scan_result, age_ms) == 0x84 && offsetof(struct apple80211_scan_result, elements) == 0x8c,
-    "a scan's result as iOS 16.5 has it");
+    "the scan request as IO80211 has it");
+_Static_assert(sizeof(struct apple80211_scan_result) == 0x8e0 && offsetof(struct apple80211_scan_result, ssid_length) == 0x60 &&
+    offsetof(struct apple80211_scan_result, age_ms) == 0x84 && offsetof(struct apple80211_scan_result, elements) == 0x8c &&
+    offsetof(struct apple80211_scan_result, caller_tag) == 0x88c && offsetof(struct apple80211_scan_result, timestamp) == 0x8d0,
+    "a scan's result as iOS 26 (23G90) has it");
 
 /* Apple80211's events (APPLE80211_M_...) */
 enum { EVENT_POWER_CHANGED = 1, EVENT_SSID_CHANGED = 2, EVENT_BSSID_CHANGED = 3, EVENT_LINK_CHANGED = 4, EVENT_ASSOC_DONE = 9,
@@ -201,6 +243,8 @@ static LCK_GRP_DECLARE(apple80211_lock_group, "redwood-apple80211");
 static LCK_MTX_DECLARE(apple80211_lock, &apple80211_lock_group);
 static unsigned result_next;                    /* which of what the last scan heard a SCAN_RESULT request gets next */
 static uint32_t join_result;                    /* of the last join asked for: 0 while it runs, then Apple80211's number */
+static int join_security = REDWOOD_STA_OPEN;    /* security of the last requested join, for AUTH_TYPE (2) */
+static bool join_modern = true;                 /* true when the caller used iOS 26's >=656 B ASSOCIATE layout */
 
 /* ---- channels ---------------------------------------------------------------------------------------- */
 
@@ -213,12 +257,19 @@ channel_number(unsigned frequency)
 static unsigned
 channel_frequency(const struct apple80211_channel *channel)
 {
-	bool low = channel->flags & CHANNEL_2GHZ ? true : channel->flags & CHANNEL_5GHZ ? false : channel->channel <= 14;
-
-	if (channel->channel == 0 || channel->channel > 196 || (channel->flags & 0x2000)) {     /* (0x2000: 6 GHz) */
+	if (channel->flags & 0x2000u) {         /* 6 GHz: outside our 2.4/5 GHz scan list */
 		return 0;
 	}
-	return low ? (channel->channel == 14 ? 2484 : 2407 + 5 * channel->channel) : 5000 + 5 * channel->channel;
+	if (channel->flags & CHANNEL_2GHZ) {
+		return channel->channel == 14 ? 2484 : (channel->channel >= 1 && channel->channel <= 13 ? 2407 + 5 * channel->channel : 0);
+	}
+	if (channel->flags & CHANNEL_5GHZ) {
+		return channel->channel >= 1 && channel->channel <= 196 ? 5000 + 5 * channel->channel : 0;
+	}
+	if (channel->channel == 0 || channel->channel > 196) {
+		return 0;
+	}
+	return channel->channel <= 14 ? (channel->channel == 14 ? 2484 : 2407 + 5 * channel->channel) : 5000 + 5 * channel->channel;
 }
 
 static void
@@ -240,33 +291,69 @@ give(const struct apple80211req *request, const void *data, size_t length)
 	       request->req_len);
 }
 
-/* An access point in the form a scan's result has; the caller has said how much room for elements there is. */
+/* Scalar getter: sets req_val AND writes {version=1, value} into req_data when a buffer is supplied (iOS 26 wifid passes 8 B for STATE). */
+static int
+answer_value(struct apple80211req *request, uint32_t value)
+{
+	const uint32_t words[2] = { 1, value };
+
+	request->req_val = (int32_t)value;
+	if (request->req_len == 0 || request->req_data == USER_ADDR_NULL) {
+		return 0;
+	}
+	return give(request, words, sizeof(words));
+}
+
+/* An access point in the form a scan's result has; preserves caller_tag at 0x88c and stamps continuous time at 0x8d0. */
 static int
 give_network(const struct apple80211req *request, const struct redwood_sta_bss *bss)
 {
 	struct apple80211_scan_result *result = kalloc_data(sizeof(*result), Z_WAITOK | Z_ZERO);
-	unsigned room = sizeof(result->elements);
+	uint16_t caller_elem_room = 0;
+	uint8_t saved_tag[64] = { 0 };
+	unsigned room = 0;
+	uint64_t now_ns = 0, age_ns;
 	int error;
 
 	if (result == NULL) {
 		return ENOMEM;
 	}
-	if (request->req_len >= sizeof(*result) && copyin(request->req_data, result, offsetof(struct apple80211_scan_result,
-	    elements)) == 0 && result->elements_length < room) {
-		room = result->elements_length;
+	if (request->req_len > offsetof(struct apple80211_scan_result, elements)) {
+		uint32_t avail = request->req_len - (uint32_t)offsetof(struct apple80211_scan_result, elements);
+
+		room = avail < sizeof(result->elements) ? avail : sizeof(result->elements);
 	}
+	if (request->req_data != USER_ADDR_NULL && request->req_len >= offsetof(struct apple80211_scan_result, elements)) {
+		(void)copyin(request->req_data + offsetof(struct apple80211_scan_result, elements_length), &caller_elem_room,
+		    sizeof(caller_elem_room));
+		if (caller_elem_room != 0 && caller_elem_room < room) {
+			room = caller_elem_room;
+		}
+	}
+	if (request->req_data != USER_ADDR_NULL && request->req_len >= offsetof(struct apple80211_scan_result, unused_3)) {
+		(void)copyin(request->req_data + offsetof(struct apple80211_scan_result, caller_tag), saved_tag, sizeof(saved_tag));
+	}
+
 	bzero(result, sizeof(*result));
 	result->version = 1;
 	channel_fill(&result->channel, bss->frequency, 0);
+	result->noise_known = 1;
+	result->noise = -95;
 	result->rssi = bss->rssi;
+	result->snr = bss->rssi > -95 ? (int16_t)(bss->rssi + 95) : 0;
 	result->beacon_interval = bss->beacon_interval;
 	result->capability = bss->capability;
 	memcpy(result->bssid, bss->bssid, sizeof(result->bssid));
-	result->ssid_length = bss->ssid_length;
-	memcpy(result->ssid, bss->ssid, bss->ssid_length);
+	result->ssid_length = bss->ssid_length > 32 ? 32 : bss->ssid_length;
+	memcpy(result->ssid, bss->ssid, result->ssid_length);
 	result->age_ms = bss->age_ms;
-	result->elements_length = (uint16_t)(bss->elements_length <= room ? bss->elements_length : 0);
+	result->elements_length = (uint16_t)(bss->elements_length <= room ? bss->elements_length : room);
 	memcpy(result->elements, bss->elements, result->elements_length);
+	memcpy(result->caller_tag, saved_tag, sizeof(saved_tag));
+	absolutetime_to_nanoseconds(mach_continuous_time(), &now_ns);
+	age_ns = (uint64_t)bss->age_ms * 1000000ULL;
+	result->timestamp = now_ns > age_ns ? now_ns - age_ns : 0;
+
 	/* the rates it says it has (elements 1 and 50: units of 500 kbit/s, the top bit marks the ones everybody must have) */
 	for (unsigned at = 0; at + 2 <= bss->elements_length && at + 2 + bss->elements[at + 1] <= bss->elements_length;
 	    at += 2 + bss->elements[at + 1]) {
@@ -294,36 +381,54 @@ get(struct apple80211req *request)
 	switch (request->req_type) {
 	case 43:
 	case 44: {                              /* the driver's and the hardware's name: the text alone, in 256 bytes */
-		static const char name[256] = "redwood: ath11k for the WCN6750";
+		static const char driver_name[256] = "hakios: ath12k";
+		static const char hw_name[256] = "QCC2072";
 
-		return give(request, name, sizeof(name));
+		return give(request, request->req_type == 43 ? driver_name : hw_name, 256);
 	}
 	case 12: {
 		/*
-		 * What the card can do, a bit each (apple80211_var.h: APPLE80211_CAP_*): the 13 bytes are the
-		 * bits alone, from the first (the framework hands in a buffer that begins after the old
-		 * header's version word). AES, AES-CCM, power management, short slot and preamble, WPA2, WME,
-		 * short guard interval at 20 MHz. Read wrong, the framework sees no WPA2 and builds no join
-		 * for a WPA2 network ("Unable to join").
+		 * What the card can do, a bit each (APPLE80211_CAP_*):
+		 *   2, 3 (AES, AES-CCM), 6 (PM), 9, 10 (short slot/preamble), 14 (WPA2), 17 (WME), 19 (SGI20),
+		 *   22 (named scans / SCAN_REQ_MULTIPLE -- without it IO80211 fails named scans with -3903),
+		 *   46 (async scan-done event -- with it _Apple80211Scan waits on EVENT_SCAN_DONE up to 20 s).
 		 */
-		uint8_t bits[13] = { 0 };
-		static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19 };
+		uint8_t bits[21] = { 0 };
+		static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19, 22, 46 };
 
 		for (unsigned i = 0; i < sizeof(has); i++) {
 			bits[has[i] / 8] |= (uint8_t)(1u << (has[i] % 8));
 		}
 		return give(request, bits, sizeof(bits));
 	}
-	case 19: {                              /* the radio's power: one radio. Until the driver is up it counts as on: it */
-		struct {                        /* is being brought up, and iOS asks this once, early */
+	case 19: {                              /* the radio's power: one radio. Until the driver is up it counts as on */
+		struct {
 			uint32_t version, radios, state[4];
 		} answer = { .version = 1, .radios = 1, .state = { !redwood_sta_present() || redwood_sta_powered() } };
 
 		return give(request, &answer, sizeof(answer));
 	}
 	case 15:                                /* the mode: a station (APPLE80211_M_STA) */
-		request->req_val = 1;
-		return 0;
+		return answer_value(request, 1);
+	case 5:                                 /* POWERSAVE: off */
+		return answer_value(request, 0);
+	case 7:                                 /* TXPOWER */
+		return answer_value(request, 15);
+	case 28:                                /* LOCALE */
+		return answer_value(request, 1);
+	case 51: {                              /* COUNTRY_CODE: 3 bytes ("US\0") */
+		static const char cc[3] = { 'U', 'S', 0 };
+
+		if ((error = give(request, cc, sizeof(cc))) == 0) {
+			request->req_len = sizeof(cc);
+		}
+		return error;
+	}
+	case 106: {                             /* RSSI_BOUNDS: 16 bytes */
+		const int32_t bounds[4] = { 1, -100, -10, 0 };
+
+		return give(request, bounds, sizeof(bounds));
+	}
 	case 27:
 	case 254: {                             /* the channels the radio may tune to */
 		struct apple80211_channels *answer;
@@ -366,23 +471,50 @@ get(struct apple80211req *request)
 	}
 	case 21:                                /* how the last join went (0: not over yet) */
 		lck_mtx_lock(&apple80211_lock);
-		request->req_val = (int32_t)join_result;
+		error = answer_value(request, join_result);
 		lck_mtx_unlock(&apple80211_lock);
-		return 0;
+		return error;
 	case 11: {                              /* what the last scan heard, one access point a request; EIO: that was all */
+		static unsigned shown_results;
 		struct redwood_sta_bss *bss = kalloc_data(sizeof(*bss), Z_WAITOK);
-		unsigned index;
-		bool there;
+		struct redwood_sta_state *cur = kalloc_data(sizeof(*cur), Z_WAITOK | Z_ZERO);
+		bool there = false;
+		unsigned index = 0;
 
-		if (bss == NULL) {
+		if (bss == NULL || cur == NULL) {
+			if (bss != NULL) {
+				kfree_data(bss, sizeof(*bss));
+			}
+			if (cur != NULL) {
+				kfree_data(cur, sizeof(*cur));
+			}
 			return ENOMEM;
 		}
-		lck_mtx_lock(&apple80211_lock);
-		index = result_next++;
-		lck_mtx_unlock(&apple80211_lock);
-		there = redwood_sta_heard(index, bss);
+		redwood_sta_state(cur);
+		for (;;) {
+			lck_mtx_lock(&apple80211_lock);
+			index = result_next++;
+			lck_mtx_unlock(&apple80211_lock);
+			there = redwood_sta_heard(index, bss);
+			if (!there) {
+				lck_mtx_lock(&apple80211_lock);
+				result_next = 0;
+				lck_mtx_unlock(&apple80211_lock);
+				break;
+			}
+			if (bss->age_ms <= STALE_BSS_MS ||
+			    (cur->phase >= REDWOOD_STA_JOINING && memcmp(bss->bssid, cur->bss.bssid, 6) == 0)) {
+				break;
+			}
+		}
+		if (there && shown_results < 32) {
+			shown_results++;
+			printf("apple80211: scan result #%u: %u MHz, %d dBm, ssid_len=%u, ie_len=%u\n",
+			    index, bss->frequency, (int)bss->rssi, bss->ssid_length, bss->elements_length);
+		}
 		error = there ? give_network(request, bss) : EIO;
 		kfree_data(bss, sizeof(*bss));
+		kfree_data(cur, sizeof(*cur));
 		return error;
 	}
 	default:
@@ -395,9 +527,24 @@ get(struct apple80211req *request)
 	}
 	redwood_sta_state(state);
 	switch (request->req_type) {
-	case 13:                                /* the state: APPLE80211_S_INIT 0, _SCAN 1, _AUTH 2, _ASSOC 3, _RUN 4 */
-		request->req_val = state->phase == REDWOOD_STA_JOINED ? 4 : state->phase == REDWOOD_STA_JOINING ? 2 :
+	case 13: {                              /* the state: APPLE80211_S_INIT 0, _SCAN 1, _AUTH 2, _ASSOC 3, _RUN 4 */
+		uint32_t st_val = state->phase == REDWOOD_STA_JOINED ? 4 : state->phase == REDWOOD_STA_JOINING ? 2 :
 		    state->phase == REDWOOD_STA_SCANNING ? 1 : 0;
+
+		error = answer_value(request, st_val);
+		break;
+	}
+	case 14: {                              /* PHY_MODE: 12 bytes {version, supported, active} */
+		const uint32_t phy[3] = { 1, 0x7fu, state->phase == REDWOOD_STA_JOINED ? 0x10u : 0u };
+
+		error = give(request, phy, sizeof(phy));
+		break;
+	}
+	case 8:                                 /* RATE (Mbit/s) */
+		error = answer_value(request, state->phase == REDWOOD_STA_JOINED ? 54 : 0);
+		break;
+	case 57:                                /* MCS */
+		error = answer_value(request, state->phase == REDWOOD_STA_JOINED ? 7 : 0);
 		break;
 	case 1:                                 /* its name; the length goes back in the request */
 		if (state->phase != REDWOOD_STA_JOINED) {
@@ -423,25 +570,34 @@ get(struct apple80211req *request)
 		}
 		break;
 	}
-	case 16: {                              /* how strongly it is heard: dBm, per radio and all together, twice over */
+	case 16:                                /* RSSI (52 bytes) */
+	case 17: {                              /* NOISE (52 bytes) */
+		int32_t v = request->req_type == 16 ? state->bss.rssi : -95;
 		struct {
 			uint32_t version, radios, unit;
 			int32_t each[4], all, each_ext[4], all_ext;
-		} answer = { .version = 1, .radios = 1, .each = { state->bss.rssi }, .all = state->bss.rssi,
-			     .each_ext = { state->bss.rssi }, .all_ext = state->bss.rssi };
+		} answer = { .version = 1, .radios = 1, .each = { v }, .all = v, .each_ext = { v }, .all_ext = v };
 
-		error = state->phase != REDWOOD_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
+		error = (request->req_type == 16 && state->phase != REDWOOD_STA_JOINED) ? ENXIO :
+		    give(request, &answer, sizeof(answer));
 		break;
 	}
-	case 103:                               /* all of it, as a scan's result */
+	case 103:                               /* CURRENT_NETWORK (2272 B in iOS 26) */
 		error = state->phase != REDWOOD_STA_JOINED ? ENXIO : give_network(request, &state->bss);
 		break;
-	case 2: {                               /* how it was joined: open system, then WPA2 with a passphrase */
-		struct {
-			uint32_t version, lower, upper, extended;
-		} answer = { .version = 1, .lower = 1, .upper = 8 };
+	case 2: {                               /* AUTH_TYPE: lower=1 (open system), upper=0x10 (WPA2 personal) or 0 (open) */
+		uint32_t upper;
 
-		error = state->phase != REDWOOD_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
+		lck_mtx_lock(&apple80211_lock);
+		upper = join_security == REDWOOD_STA_WPA2_PSK ? 0x10u : 0u;
+		lck_mtx_unlock(&apple80211_lock);
+		{
+			struct {
+				uint32_t version, lower, upper, extended;
+			} answer = { .version = 1, .lower = 1, .upper = upper, .extended = 0 };
+
+			error = state->phase != REDWOOD_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
+		}
 		break;
 	}
 	default:
@@ -454,57 +610,161 @@ get(struct apple80211req *request)
 
 /* ---- set ---------------------------------------------------------------------------------------------- */
 
+static uint32_t
+rd_u32(const uint8_t *p)
+{
+	uint32_t v;
+
+	memcpy(&v, p, 4);
+	return v;
+}
+
+static uint16_t
+rd_u16(const uint8_t *p)
+{
+	uint16_t v;
+
+	memcpy(&v, p, 2);
+	return v;
+}
+
+static void
+parse_channels(const uint8_t *buf, size_t len, uint32_t count_off, uint32_t list_off,
+    struct redwood_sta_scan *what, uint32_t *raw_count_out, unsigned *unknown_out)
+{
+	uint32_t count = 0;
+	unsigned unknown = 0;
+
+	if (len >= count_off + 4) {
+		count = rd_u32(buf + count_off);
+	}
+	*raw_count_out = count;
+	if (count > 0 && count <= 400 && len >= list_off + count * sizeof(struct apple80211_channel)) {
+		for (uint32_t i = 0; i < count; i++) {
+			struct apple80211_channel ch;
+			unsigned freq;
+
+			memcpy(&ch, buf + list_off + i * sizeof(ch), sizeof(ch));
+			freq = channel_frequency(&ch);
+			if (freq != 0) {
+				if (what->frequency_count < 64) {
+					what->frequencies[what->frequency_count++] = (uint16_t)freq;
+				}
+			} else {
+				unknown++;
+			}
+		}
+		if (what->frequency_count == 0) {
+			/* Caller asked exclusively for 6 GHz / non-supported channels: complete immediately from cache. */
+			what->skip_air = true;
+		}
+	}
+	*unknown_out = unknown;
+}
+
 static int
 set_scan(const struct apple80211req *request, char *said, size_t said_size)
 {
-	struct apple80211_scan_request *asked;
-	struct redwood_sta_scan *what;
+	struct redwood_sta_scan *what = NULL;
+	uint8_t *raw = NULL;
+	size_t raw_cap = sizeof(struct apple80211_scan_request);
+	size_t to_copy;
+	uint32_t scan_type = 1, raw_chans = 0, name_count = 0;
 	unsigned unknown = 0;
-	int error;
+	int error = 0;
 
-	/* iOS 26's wifid sends 5528 bytes (72 more than the layout above, iOS 16's): the fields above are read from its start */
-	if (request->req_len < sizeof(*asked)) {
+	if (request->req_data == USER_ADDR_NULL) {
+		return EINVAL;
+	}
+	if (request->req_type == 10 && request->req_len < 0x48) {
+		return EINVAL;
+	}
+	if (request->req_type == 86 && request->req_len < SCAN_MULT_MIN_LEN) {
 		return EINVAL;
 	}
 	if (!redwood_sta_present()) {
 		return EBUSY;                   /* (the radio is still being brought up: the framework tries again) */
 	}
-	asked = kalloc_data(sizeof(*asked), Z_WAITOK);
+	to_copy = request->req_len < raw_cap ? request->req_len : raw_cap;
+	raw = kalloc_data(raw_cap, Z_WAITOK | Z_ZERO);
 	what = kalloc_data(sizeof(*what), Z_WAITOK | Z_ZERO);
-	if (asked == NULL || what == NULL || (error = copyin(request->req_data, asked, sizeof(*asked))) != 0) {
-		error = asked == NULL || what == NULL ? ENOMEM : error;
+	if (raw == NULL || what == NULL || (error = copyin(request->req_data, raw, to_copy)) != 0) {
+		error = raw == NULL || what == NULL ? ENOMEM : error;
 		goto out;
 	}
-	if (asked->ssid_length <= sizeof(what->ssid)) {
-		what->ssid_length = (uint8_t)asked->ssid_length;
-		memcpy(what->ssid, asked->ssid, asked->ssid_length);
-	}
-	what->passive = asked->scan_type == 2;
-	what->dwell_ms = asked->dwell_ms;
-	/* (more channels than there is room to name: every channel) */
-	for (unsigned i = 0; i < asked->channel_count && i < 400 && asked->channel_count <= 64; i++) {
-		unsigned frequency = channel_frequency(&asked->channels[i]);
 
-		if (frequency != 0) {
-			what->frequencies[what->frequency_count++] = (uint16_t)frequency;
-		} else {
-			unknown++;
+	if (request->req_type == 10) {
+		const struct apple80211_scan_request *asked = (const struct apple80211_scan_request *)raw;
+
+		scan_type = asked->scan_type;
+		what->passive = scan_type == 2;
+		what->dwell_ms = asked->dwell_ms;
+		name_count = to_copy >= offsetof(struct apple80211_scan_request, names) ? asked->name_count : 0;
+		if (asked->ssid_length > 0 && asked->ssid_length <= sizeof(what->ssid)) {
+			what->ssid_length = (uint8_t)asked->ssid_length;
+			memcpy(what->ssid, asked->ssid, asked->ssid_length);
 		}
-	}
-	snprintf(said, said_size, " (a scan: type %u, %u channels of which %u are not the radio's, %u ms on each, a name of %u bytes, "
-	    "%u more names, flags %#llx)", asked->scan_type, asked->channel_count, unknown, asked->dwell_ms, asked->ssid_length,
-	    asked->name_count, asked->flags);
-	if (asked->channel_count != 0 && asked->channel_count <= 64 && what->frequency_count == 0) {
-		error = EINVAL;                 /* (nothing of what is asked for is a channel of this radio's) */
+		parse_channels(raw, to_copy, 0x44, 0x48, what, &raw_chans, &unknown);
 	} else {
+		/* SCAN_REQ_MULTIPLE (86, 5352 B in iOS 26) */
+		uint32_t count = rd_u32(raw + SCAN_MULT_SSID_COUNT);
+		uint32_t named = 0, wildcard = 0, first_len = 0;
+		const uint8_t *first_ssid = NULL;
+
+		if (count > SCAN_MULT_SSID_MAX) {
+			error = EINVAL;
+			goto out;
+		}
+		for (uint32_t i = 0; i < count; i++) {
+			const uint8_t *entry = raw + SCAN_MULT_SSIDS + i * SCAN_MULT_SSID_ENTRY;
+			uint32_t slen = rd_u32(entry + 4);
+
+			if (slen > 32) {
+				error = EINVAL;
+				goto out;
+			}
+			if (slen == 0) {
+				wildcard = 1;
+				continue;
+			}
+			if (named == 0) {
+				first_ssid = entry + 8;
+				first_len = slen;
+			}
+			named++;
+		}
+		name_count = named;
+		scan_type = rd_u32(raw + SCAN_MULT_SCAN_TYPE);
+		what->passive = scan_type == 2;
+		what->dwell_ms = rd_u16(raw + SCAN_MULT_DWELL_MS);
+		if (named == 1 && !wildcard && first_ssid != NULL) {
+			what->ssid_length = (uint8_t)first_len;
+			memcpy(what->ssid, first_ssid, first_len);
+		}
+		parse_channels(raw, to_copy, SCAN_MULT_CHAN_COUNT, SCAN_MULT_CHANNELS, what, &raw_chans, &unknown);
+	}
+
+	snprintf(said, said_size, " (scan%s: type %u, %u chans [%u unsupported], %u ms, ssid_len %u, named %u%s)",
+	    request->req_type == 86 ? "_mult" : "", scan_type, raw_chans, unknown, what->dwell_ms,
+	    what->ssid_length, name_count, what->skip_air ? ", skip_air" : "");
+
+	/* scan_type == 3 (kScanTypeCached): IO80211 reads held results immediately without waiting on EVENT_SCAN_DONE. */
+	if (scan_type == SCAN_TYPE_CACHED && redwood_sta_heard_count() > 0) {
 		lck_mtx_lock(&apple80211_lock);
 		result_next = 0;
 		lck_mtx_unlock(&apple80211_lock);
-		error = redwood_sta_ask_scan(what);
+		error = 0;
+		goto out;
 	}
+
+	lck_mtx_lock(&apple80211_lock);
+	result_next = 0;
+	lck_mtx_unlock(&apple80211_lock);
+	error = redwood_sta_ask_scan(what);
+
 out:
-	if (asked != NULL) {
-		kfree_data(asked, sizeof(*asked));
+	if (raw != NULL) {
+		kfree_data(raw, raw_cap);
 	}
 	if (what != NULL) {
 		kfree_data(what, sizeof(*what));
@@ -512,55 +772,109 @@ out:
 	return error;
 }
 
+static bool
+is_hex64(const uint8_t *s)
+{
+	for (unsigned i = 0; i < 64; i++) {
+		uint8_t c = s[i];
+		bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+
+		if (!ok) {
+			return false;
+		}
+	}
+	return true;
+}
+
 static int
 set_join(const struct apple80211req *request, char *said, size_t said_size)
 {
-	struct apple80211_assoc *asked;
-	struct redwood_sta_join *what;
-	int error;
+	struct apple80211_assoc_params params;
+	struct redwood_sta_join *what = NULL;
+	uint32_t auth_lower = 0, auth_upper = 0;
+	bool modern = false;
+	int error = 0;
 
-	if (request->req_len < offsetof(struct apple80211_assoc, rest)) {
+	bzero(&params, sizeof(params));
+	if (request->req_data == USER_ADDR_NULL) {
 		return EINVAL;
 	}
-	asked = kalloc_data(sizeof(*asked), Z_WAITOK | Z_ZERO);
-	what = kalloc_data(sizeof(*what), Z_WAITOK | Z_ZERO);
-	if (asked == NULL || what == NULL || (error = copyin(request->req_data, asked, offsetof(struct apple80211_assoc, rest))) != 0) {
-		error = asked == NULL || what == NULL ? ENOMEM : error;
-		goto out;
+	if (!redwood_sta_present()) {
+		return ENXIO;
 	}
+	if (request->req_len == sizeof(struct apple80211_assoc_16)) {
+		/* iOS 16.5 / /redwood/bin/net_test (592 B, params at 0x0c) */
+		struct apple80211_assoc_16 a16;
+
+		bzero(&a16, sizeof(a16));
+		if ((error = copyin(request->req_data, &a16, offsetof(struct apple80211_assoc_16, rest))) != 0) {
+			return error;
+		}
+		auth_lower = a16.auth_lower;
+		auth_upper = a16.auth_upper;
+		params = a16.params;
+		memset_s(&a16, sizeof(a16), 0, sizeof(a16));
+		modern = false;
+	} else if (request->req_len >= 656) {
+		/* iOS 26 (908 B = 0x38c in 23G90) / iPadOS 27 (656 B = 0x290): 32-bit auth fields, params at 0x10 */
+		struct apple80211_assoc_26 a26;
+
+		bzero(&a26, sizeof(a26));
+		if ((error = copyin(request->req_data, &a26, sizeof(a26))) != 0) {
+			return error;
+		}
+		auth_lower = a26.auth_lower;
+		auth_upper = a26.auth_upper;
+		params = a26.params;
+		memset_s(&a26, sizeof(a26), 0, sizeof(a26));
+		modern = true;
+	} else {
+		return EINVAL;
+	}
+
+	what = kalloc_data(sizeof(*what), Z_WAITOK | Z_ZERO);
+	if (what == NULL) {
+		memset_s(&params, sizeof(params), 0, sizeof(params));
+		return ENOMEM;
+	}
+
 	/* (lengths and kinds only: the name, the access point and the key stay out of the log) */
-	snprintf(said, said_size, " (a join: a name of %u bytes, %s access point, authentication %#x/%#x, a key of %u bytes of kind %u)",
-	    asked->ssid_length, asked->bssid[0] | asked->bssid[1] | asked->bssid[2] | asked->bssid[3] | asked->bssid[4] |
-	    asked->bssid[5] ? "a given" : "any", asked->auth_lower, asked->auth_upper, asked->key_length, asked->key_cipher);
-	if (asked->ssid_length == 0 || asked->ssid_length > sizeof(what->ssid)) {
+	snprintf(said, said_size, " (a join [%s %uB]: ssid_len %u, %s AP, auth %#x/%#x, key_len %u cipher %u)",
+	    modern ? "ios26" : "legacy", request->req_len, params.ssid_length,
+	    params.bssid[0] | params.bssid[1] | params.bssid[2] | params.bssid[3] | params.bssid[4] | params.bssid[5] ?
+	    "given" : "any", auth_lower, auth_upper, params.key_length, params.key_cipher);
+
+	if (params.ssid_length == 0 || params.ssid_length > sizeof(what->ssid)) {
 		error = EINVAL;
 		goto out;
 	}
-	what->ssid_length = (uint8_t)asked->ssid_length;
-	memcpy(what->ssid, asked->ssid, asked->ssid_length);
-	memcpy(what->bssid, asked->bssid, sizeof(what->bssid));
-	if (asked->key_length == 0) {
+	what->ssid_length = (uint8_t)params.ssid_length;
+	memcpy(what->ssid, params.ssid, params.ssid_length);
+	memcpy(what->bssid, params.bssid, sizeof(what->bssid));
+	if (params.key_length == 0 && auth_upper == 0) {
 		what->security = REDWOOD_STA_OPEN;
-	} else if (asked->key_cipher == CIPHER_PASSPHRASE && asked->key_length >= 8 && asked->key_length <= 63) {
+	} else if (params.key_length == 0) {
+		what->security = REDWOOD_STA_OPEN;
+	} else if (params.key_cipher == CIPHER_PASSPHRASE &&
+	    ((params.key_length >= 8 && params.key_length <= 63) || (params.key_length == 64 && is_hex64(params.key)))) {
 		what->security = REDWOOD_STA_WPA2_PSK;
-		what->passphrase_length = (uint8_t)asked->key_length;
-		memcpy(what->passphrase, asked->key, asked->key_length);
-	} else if (asked->key_cipher == CIPHER_PMK && asked->key_length == sizeof(what->pmk)) {
+		what->passphrase_length = (uint8_t)params.key_length;
+		memcpy(what->passphrase, params.key, params.key_length);
+	} else if (params.key_cipher == CIPHER_PMK && params.key_length == sizeof(what->pmk)) {
 		what->security = REDWOOD_STA_WPA2_PSK;
-		memcpy(what->pmk, asked->key, sizeof(what->pmk));
+		memcpy(what->pmk, params.key, sizeof(what->pmk));
 	} else {
 		error = EINVAL;
 		goto out;
 	}
 	lck_mtx_lock(&apple80211_lock);
 	join_result = 0;
+	join_security = what->security;
+	join_modern = modern;
 	lck_mtx_unlock(&apple80211_lock);
 	error = redwood_sta_ask_join(what);
 out:
-	if (asked != NULL) {
-		memset_s(asked, sizeof(*asked), 0, sizeof(*asked));
-		kfree_data(asked, sizeof(*asked));
-	}
+	memset_s(&params, sizeof(params), 0, sizeof(params));
 	if (what != NULL) {
 		memset_s(what, sizeof(*what), 0, sizeof(*what));
 		kfree_data(what, sizeof(*what));
@@ -574,9 +888,10 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 	switch (request->req_type) {
 	case 20:
 		return set_join(request, said, said_size);
-	case 22:                                /* leave the network */
+	case 22:                                /* DISASSOCIATE */
+	case 29:                                /* DEAUTH */
 		return redwood_sta_ask_leave();
-	case 19: {                              /* the radio's power */
+	case 19: {                              /* POWER */
 		struct {
 			uint32_t version, radios, state[4];
 		} asked;
@@ -588,8 +903,18 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 		snprintf(said, said_size, " (power: %s)", asked.state[0] ? "on" : "off");
 		return redwood_sta_ask_power(asked.state[0] != 0);
 	}
-	case 10:
+	case 10:                                /* SCAN_REQ */
+	case 86:                                /* SCAN_REQ_MULTIPLE */
 		return set_scan(request, said, said_size);
+	case 2:                                 /* AUTH_TYPE */
+	case 3:                                 /* CIPHER_KEY */
+	case 5:                                 /* POWERSAVE */
+	case 28:                                /* LOCALE */
+	case 51:                                /* COUNTRY_CODE */
+	case 87:                                /* BTCOEX_MODE */
+	case 90:                                /* SCANCACHE_CLEAR */
+	case 382:                               /* ABORT_SCAN */
+		return 0;
 	default:
 		return EOPNOTSUPP;
 	}
@@ -635,25 +960,66 @@ redwood_apple80211_event(enum redwood_sta_event event, int status)
 		lck_mtx_unlock(&apple80211_lock);
 		post(EVENT_SCAN_DONE, NULL, 0);
 		break;
-	case REDWOOD_STA_JOIN_DONE:
+	case REDWOOD_STA_JOIN_DONE: {
+		uint32_t res;
+		bool modern;
+
 		lck_mtx_lock(&apple80211_lock);
-		join_result = status == 0 ? 1 : status == EAUTH ? 21 : status == ETIMEDOUT ? 9 : 2;
+		res = status == 0 ? 1 : status == EAUTH ? 21 : status == ETIMEDOUT ? 9 : 2;
+		join_result = res;
+		modern = join_modern;
 		lck_mtx_unlock(&apple80211_lock);
-		post(EVENT_ASSOC_DONE, NULL, 0);
+
+		if (modern) {
+			struct apple80211_assoc_event *ev = kalloc_data(sizeof(*ev), Z_WAITOK | Z_ZERO);
+			struct redwood_sta_state *st = kalloc_data(sizeof(*st), Z_WAITOK | Z_ZERO);
+
+			if (ev != NULL) {
+				if (st != NULL) {
+					redwood_sta_state(st);
+					memcpy(ev->attempts[0], st->bss.bssid, 6);
+				}
+				ev->result = res;
+				ev->has_result = 1;
+				post(EVENT_ASSOC_DONE, ev, sizeof(*ev));
+				kfree_data(ev, sizeof(*ev));
+			} else {
+				post(EVENT_ASSOC_DONE, NULL, 0);
+			}
+			if (st != NULL) {
+				kfree_data(st, sizeof(*st));
+			}
+		} else {
+			post(EVENT_ASSOC_DONE, NULL, 0);
+		}
 		break;
+	}
 	case REDWOOD_STA_LINK: {
-		struct apple80211_link_changed link = { .down = status != 1, .involuntary = status != 1 && status != 0,
-			                                .reason = status != 1 && status != 0 ? 4 : 0 };      /* (4: gone, not asked) */
+		struct apple80211_link_changed link = {
+			.down = status != 1,
+			.noise = (uint16_t)-95,
+			.involuntary = status != 1 && status != 0,
+			.reason = status != 1 && status != 0 ? 4 : 0,   /* (4: gone, not asked) */
+		};
 		struct redwood_sta_state *state = kalloc_data(sizeof(*state), Z_WAITOK | Z_ZERO);
 
 		if (state != NULL) {
 			redwood_sta_state(state);
-			link.rssi = status == 1 ? state->bss.rssi : 0;
+			if (status == 1) {
+				link.rssi = state->bss.rssi;
+				link.snr = state->bss.rssi > -95 ? (uint16_t)(state->bss.rssi + 95) : 0;
+			}
 			kfree_data(state, sizeof(*state));
 		}
-		post(EVENT_SSID_CHANGED, NULL, 0);
-		post(EVENT_BSSID_CHANGED, NULL, 0);
-		post(EVENT_LINK_CHANGED, &link, sizeof(link));
+		if (status == 1) {
+			post(EVENT_SSID_CHANGED, NULL, 0);
+			post(EVENT_BSSID_CHANGED, NULL, 0);
+			post(EVENT_LINK_CHANGED, &link, sizeof(link));
+		} else {
+			post(EVENT_LINK_CHANGED, &link, sizeof(link));
+			post(EVENT_SSID_CHANGED, NULL, 0);
+			post(EVENT_BSSID_CHANGED, NULL, 0);
+		}
 		break;
 	}
 	}
@@ -718,6 +1084,7 @@ redwood_apple80211_ioctl(u_long command, void *data)
 	struct apple80211req *request = data;
 	char who[32] = "?", what[200] = "";
 	bool is_set = command == SIOCSA80211;
+	bool important;
 	int error;
 
 	if (command != SIOCSA80211 && command != SIOCGA80211) {
@@ -726,9 +1093,13 @@ redwood_apple80211_ioctl(u_long command, void *data)
 	proc_selfname(who, sizeof(who));
 	error = is_set ? set(request, what, sizeof(what)) : get(request);
 	note(request, is_set, error);
-	/* (a request that is repeated for ever is said a few hundred times) */
-	if (said < 800) {
-		said++;
+	important = request->req_type == 10 || request->req_type == 86 || request->req_type == 20 ||
+	    request->req_type == 21 || request->req_type == 22 || request->req_type == 29;
+	/* (a request that is repeated for ever is said a few hundred times; scan and join requests are always logged) */
+	if (said < 800 || important) {
+		if (said < 800) {
+			said++;
+		}
 		printf("apple80211: %s %s %d (%s), value %d, %u bytes%s: %s", who, is_set ? "sets" : "gets", request->req_type,
 		    type_name(request->req_type), request->req_val, request->req_len, what, error == 0 ? "answered\n" : error ==
 		    EOPNOTSUPP ? "REFUSED\n" : "");

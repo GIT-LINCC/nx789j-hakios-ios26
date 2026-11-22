@@ -464,35 +464,48 @@ sleep_clock(void)
 	pmic_gpio_look("the sleep clock's pin after", apid);
 }
 
+extern const char *hakios_soc_device(void);
+
+static bool
+is_nx789j_board(void)
+{
+	const char *dev = hakios_soc_device();
+
+	return dev != NULL && strcmp(dev, "nx789j") == 0;
+}
+
 static void
 rails(void)
 {
 	/*
-	 * the cnss node's supplies, lowest voltage of each range (vdd-wlan-io, -io12, -aon, -dig, -rfa1, -rfa2), the SMPS in
-	 * whatever mode they are in (AOP's WLAN PDC moves them for Android; DT qcom,pdc_init_table). Not asked: their PWM
-	 * mode and vdd-wlan-ant-share (LDO K6) -- with those the firmware died at its first radio work in nearly every run
-	 * (drv1..drv13, wifi30, 28 October; boot-arg dadawifi_rails=1 puts them back for trying), without them it scans.
+	 * the cnss node's supplies (vdd-wlan-io, -io12, -aon, -dig, -rfa1, -rfa2, -ant-share).
+	 * On NX789J (or dadawifi_pdc >= 3), vote nominal active voltages strictly inside NX789J DT [min, max]
+	 * (smpd4=920, smpf5=920, smpg3=1900, smpi7=1328) instead of bare DT minimums (876/876/1860/1312) and never
+	 * droop below DT min when SW_CTRL asserts at VDEV_CREATE.
 	 */
 	static const struct {
 		const char *name;
-		uint32_t mv, mode, top;         /* top: the range's highest (boot-arg dadawifi_railtop=1) */
+		uint32_t mv, nom, mode, top;    /* nom: healthy active nominal (dadawifi_pdc >= 3); top: DT max */
 	} r[] = {
-		{ "ldof3", 1800, 7, 1800 }, { "ldof2", 1200, 7, 1200 }, { "smpd4", 876, 0, 1036 }, { "smpf5", 876, 0, 1000 },
-		{ "smpg3", 1860, 0, 2000 }, { "smpi7", 1312, 0, 1340 }, { "ldok6", 1800, 7, 1860 },
+		{ "ldof3", 1800, 1800, 7, 1800 }, { "ldof2", 1200, 1200, 7, 1200 },
+		{ "smpd4", 876, 920, 0, 1036 },   { "smpf5", 876, 920, 0, 1000 },
+		{ "smpg3", 1860, 1900, 0, 2000 }, { "smpi7", 1312, 1328, 0, 1340 },
+		{ "ldok6", 1800, 1800, 7, 1860 },
 	};
-	uint32_t top = 0, more = 0, antshare = 0;
+	uint32_t top = 0, more = 0, antshare = 0, pdc_mode = 0;
 
 	(void)PE_parse_boot_argn("dadawifi_railtop", &top, sizeof(top));
 	(void)PE_parse_boot_argn("dadawifi_rails", &more, sizeof(more));
+	(void)PE_parse_boot_argn("dadawifi_pdc", &pdc_mode, sizeof(pdc_mode));
 	/*
 	 * dadawifi_antshare=1: vdd-wlan-ant-share (LDO K6, 1.8 V, HPM) alone, without the SMPS' PWM mode that came with it in
 	 * dadawifi_rails=1. cnss2 turns it on with the chip (DT vdd-wlan-ant-share-supply; the BT node's bt-ant-ldo is the
-	 * same LDO): the shared antenna's switch/front end. Off, the firmware's first radio work talks to an unpowered front
-	 * end -- one more candidate for its death there (30 October).
+	 * same LDO): the shared antenna's switch/front end.
 	 */
 	(void)PE_parse_boot_argn("dadawifi_antshare", &antshare, sizeof(antshare));
 	for (unsigned i = 0; i < sizeof(r) / sizeof(r[0]); i++) {
 		uint32_t mode = r[i].mode != 0 || !more ? r[i].mode : 7;
+		uint32_t mv = top ? r[i].top : (pdc_mode >= 3 ? r[i].nom : r[i].mv);
 
 		if (strcmp(r[i].name, "ldok6") == 0 && !more && !antshare) {
 			continue;
@@ -500,43 +513,63 @@ rails(void)
 		if (strcmp(r[i].name, "ldok6") == 0) {
 			say("rails: the antenna share LDO K6 on (%s)\n", antshare ? "dadawifi_antshare" : "dadawifi_rails");
 		}
-		if (!hakios_rpmh_regulator(r[i].name, top ? r[i].top : r[i].mv, true, mode)) {
+		if (!hakios_rpmh_regulator(r[i].name, mv, true, mode)) {
 			say("rails: %s not voted\n", r[i].name);
+		} else {
+			say("rails: %s voted %u mV (mode %u)\n", r[i].name, mv, mode);
 		}
 	}
 	/*
-	 * AOP's WLAN PDC, as cnss2 sets it up at power on (cnss_aop_pdc_reconfig; DT qcom,pdc_init_table): the chip asks
-	 * for its radio's supplies through SW_CTRL, and the PDC moves S5F's mode and voltage. Boot-arg dadawifi_pdc=1
-	 * sends it (AOP takes it; it did not change the firmware's death at its first radio work: run wifi42 -- but then
-	 * the chip's request lines never reached the PDC, see sw_ctrl(); dadawifi_swctrl=1 sends it too).
+	 * AOP's WLAN PDC (cnss_aop_pdc_reconfig; DT qcom,pdc_init_table + qcom,vreg_pdc_map).
+	 * Note: dadawifi_pdc=2 sent Xiaomi 15's fused OL CPR values (s5f upval: 814 < dwnval: 876, s4d upval: 822 < 876 DT min),
+	 * causing a -62 mV / -54 mV brownout step on NX789J the instant VDEV_CREATE asserted SW_CTRL (gpio18).
+	 * dadawifi_pdc=3 keeps every rail strictly inside NX789J DT [min, max] with upval >= dwnval >= DT_min.
 	 */
 	{
 		static const char *const pdc[] = {
 			"{class: wlan_pdc, ss: rf, res: s5f.m, enable: 1}", "{class: wlan_pdc, ss: rf, res: s5f.v, enable: 1}",
 			"{class: wlan_pdc, ss: rf, res: s5f.v, upval: 876}", "{class: wlan_pdc, ss: rf, res: s5f.v, dwnval: 876}",
 		};
+		static const char *const pdc3[] = {
+			"{class: wlan_pdc, ss: rf, res: s5f.m, enable: 1}",
+			"{class: wlan_pdc, ss: rf, res: s5f.v, enable: 1}",
+			"{class: wlan_pdc, ss: rf, res: s5f.v, dwnval: 880}",
+			"{class: wlan_pdc, ss: rf, res: s5f.v, upval: 920}",
+			"{class: wlan_pdc, ss: bb, res: s4d.v, enable: 1}",
+			"{class: wlan_pdc, ss: bb, res: s4d.v, dwnval: 880}",
+			"{class: wlan_pdc, ss: bb, res: s4d.v, upval: 920}",
+			"{class: wlan_pdc, ss: rf, res: s7i.v, enable: 1}",
+			"{class: wlan_pdc, ss: rf, res: s7i.v, dwnval: 1312}",
+			"{class: wlan_pdc, ss: rf, res: s7i.v, upval: 1328}",
+			"{class: wlan_pdc, ss: rf, res: s3g.v, enable: 1}",
+			"{class: wlan_pdc, ss: rf, res: s3g.v, dwnval: 1860}",
+			"{class: wlan_pdc, ss: rf, res: s3g.v, upval: 1900}",
+		};
 		static bool sent;
 		uint32_t want = 0, swctrl = 0;
 
 		(void)PE_parse_boot_argn("dadawifi_pdc", &want, sizeof(want));
 		(void)PE_parse_boot_argn("dadawifi_swctrl", &swctrl, sizeof(swctrl));
-		want |= swctrl;
-		for (unsigned i = 0; want && !sent && i < sizeof(pdc) / sizeof(pdc[0]); i++) {
-			say("WLAN PDC: %s: %s\n", pdc[i], hakios_aop_send(pdc[i]) ? "taken" : "NOT TAKEN");
+		if (want == 0 && swctrl != 0) {
+			want = 1;
 		}
-		/*
-		 * dadawifi_pdc=2: and the radio rails' voltages Android's cnss sets after target capability, from the firmware's
-		 * OL CPR table (cnss_aop_ol_cpr_cfg_setup; its IPC log at 5.95 s): what the PDC moves s5f/s4d/s7i/s3g to when the
-		 * chip asks for its radio through SW_CTRL -- without them, to nothing of the chip's choosing.
-		 */
-		if (want >= 2 && !sent) {
-			static const char *const up[] = {
-				"{class: wlan_pdc, ss: rf, res: s5f.v, upval: 814}", "{class: wlan_pdc, ss: bb, res: s4d.v, upval: 822}",
-				"{class: wlan_pdc, ss: rf, res: s7i.v, upval: 1314}", "{class: wlan_pdc, ss: rf, res: s3g.v, upval: 1866}",
-			};
+		if (want >= 3 && !sent) {
+			for (unsigned i = 0; i < sizeof(pdc3) / sizeof(pdc3[0]); i++) {
+				say("WLAN PDC (nx789j safe): %s: %s\n", pdc3[i], hakios_aop_send(pdc3[i]) ? "taken" : "NOT TAKEN");
+			}
+		} else {
+			for (unsigned i = 0; want && !sent && i < sizeof(pdc) / sizeof(pdc[0]); i++) {
+				say("WLAN PDC: %s: %s\n", pdc[i], hakios_aop_send(pdc[i]) ? "taken" : "NOT TAKEN");
+			}
+			if (want == 2 && !sent) {
+				static const char *const up[] = {
+					"{class: wlan_pdc, ss: rf, res: s5f.v, upval: 814}", "{class: wlan_pdc, ss: bb, res: s4d.v, upval: 822}",
+					"{class: wlan_pdc, ss: rf, res: s7i.v, upval: 1314}", "{class: wlan_pdc, ss: rf, res: s3g.v, upval: 1866}",
+				};
 
-			for (unsigned i = 0; i < sizeof(up) / sizeof(up[0]); i++) {
-				say("WLAN PDC: %s: %s\n", up[i], hakios_aop_send(up[i]) ? "taken" : "NOT TAKEN");
+				for (unsigned i = 0; i < sizeof(up) / sizeof(up[0]); i++) {
+					say("WLAN PDC: %s: %s\n", up[i], hakios_aop_send(up[i]) ? "taken" : "NOT TAKEN");
+				}
 			}
 		}
 		sent = true;
@@ -733,13 +766,28 @@ link_up(void)
 
 	/* the PHY: its table (power-down control first, start last), the pipe clock from it, ready when PHYSTATUS drops */
 	phy = ml_io_map(PHY_PHYS, 0x2000);
-	for (unsigned i = 0; i < sizeof(phy_sequence) / sizeof(phy_sequence[0]); i++) {
-		if (phy_sequence[i][0] == 0x400 || phy_sequence[i][0] == 0x444) {
-			continue;       /* reset and start: after the pipe mux */
-		}
-		wr(phy + phy_sequence[i][0], phy_sequence[i][1]);
-		if (phy_sequence[i][2]) {
-			us(phy_sequence[i][2]);
+	{
+		bool nx = is_nx789j_board();
+
+		for (unsigned i = 0; i < sizeof(phy_sequence) / sizeof(phy_sequence[0]); i++) {
+			uint32_t reg_off = phy_sequence[i][0], val = phy_sequence[i][1];
+
+			if (reg_off == 0x400 || reg_off == 0x444) {
+				continue;       /* reset and start: after the pipe mux */
+			}
+			/* nx789j-stock.dts pcie@1c00000 qcom,phy-sequence: 0x1380/0x1394/0x1b80/0x1b94 = 0x9c, and no 0x8f8 */
+			if (nx) {
+				if (reg_off == 0x8f8) {
+					continue;
+				}
+				if (reg_off == 0x1380 || reg_off == 0x1394 || reg_off == 0x1b80 || reg_off == 0x1b94) {
+					val = 0x9c;
+				}
+			}
+			wr(phy + reg_off, val);
+			if (phy_sequence[i][2]) {
+				us(phy_sequence[i][2]);
+			}
 		}
 	}
 	wr(gcc + GCC_PIPE_MUX, rd(gcc + GCC_PIPE_MUX) & ~3u);
@@ -831,19 +879,20 @@ link_up(void)
 	 */
 	{
 		uint32_t ltr = 0;
+		uint32_t th = is_nx789j_board() ? 0x40960000u : 0x40df0000u;    /* nx789j-stock.dts: scale=2, value=0x96 */
 
 		(void)PE_parse_boot_argn("dadawifi_ltr", &ltr, sizeof(ltr));
 		if (ltr != 0) {
 			wr(dbi + 0x98, rd(dbi + 0x98) | 1u << 10);                       /* root port: LTR */
 			wr(conf + 0x98, rd(conf + 0x98) | 1u << 10);                     /* endpoint: LTR */
-			wr(dbi + 0x184, (rd(dbi + 0x184) & 0x0000fff0u) | 0x40df0000u | (ltr >= 2 ? 0xfu : 0));
-			wr(conf + 0x204, (rd(conf + 0x204) & 0x0000fff0u) | 0x40df0000u | (ltr >= 2 ? 0xfu : 0));
+			wr(dbi + 0x184, (rd(dbi + 0x184) & 0x0000fff0u) | th | (ltr >= 2 ? 0xfu : 0));
+			wr(conf + 0x204, (rd(conf + 0x204) & 0x0000fff0u) | th | (ltr >= 2 ? 0xfu : 0));
 			if (ltr >= 2) {
 				wr(dbi + DBI_LINK_CONTROL, rd(dbi + DBI_LINK_CONTROL) | 3u);
 				wr(conf + 0x80, rd(conf + 0x80) | 3u);
 			}
-			say("LTR/L1SS as Android (dadawifi_ltr=%u): root port devctl2 %#x l1ss %#x lnkctl %#x; endpoint devctl2 %#x "
-			    "l1ss %#x lnkctl %#x\n", ltr, rd(dbi + 0x98), rd(dbi + 0x184), rd(dbi + DBI_LINK_CONTROL), rd(conf + 0x98),
+			say("LTR/L1SS as Android (dadawifi_ltr=%u, th=%#x): root port devctl2 %#x l1ss %#x lnkctl %#x; endpoint devctl2 %#x "
+			    "l1ss %#x lnkctl %#x\n", ltr, th, rd(dbi + 0x98), rd(dbi + 0x184), rd(dbi + DBI_LINK_CONTROL), rd(conf + 0x98),
 			    rd(conf + 0x204), rd(conf + 0x80));
 		}
 	}
@@ -2889,19 +2938,21 @@ ol_cpr(const char *line)
 {
 	static const struct {
 		const char *pin, *rail;
-		uint32_t min, max;      /* what rails() votes; the rail's DT maximum */
+		uint32_t min, nom, max; /* min: bare DT floor; nom: dadawifi_pdc>=3 floor; max: DT maximum */
 	} map[] = {
-		{ "VDDD_AON_0P9", "smpf5", 876, 1000 }, { "VDDA_RFA_1P9", "smpg3", 1860, 2000 },
-		{ "VDDA_RFA_1P3", "smpi7", 1312, 1340 }, { "VDDA_RFA_0P9", "smpf5", 876, 1000 },
-		{ "VDDD_WLMX_0P9", "smpd4", 876, 1036 }, { "VDDD_WLCX_0P9", "smpf5", 876, 1000 },
-		{ "VDDD_BTCX_0P9", "smpf5", 876, 1000 }, { "VDDD_BTCMX_0P9", "smpf5", 876, 1000 },
-		{ "VDDA_PCIE_1P2", "smpi7", 1312, 1340 }, { "VDDA_PCIE_0P9", "smpi7", 1312, 1340 },
+		{ "VDDD_AON_0P9", "smpf5", 876, 920, 1000 }, { "VDDA_RFA_1P9", "smpg3", 1860, 1900, 2000 },
+		{ "VDDA_RFA_1P3", "smpi7", 1312, 1328, 1340 }, { "VDDA_RFA_0P9", "smpf5", 876, 920, 1000 },
+		{ "VDDD_WLMX_0P9", "smpd4", 876, 920, 1036 }, { "VDDD_WLCX_0P9", "smpf5", 876, 920, 1000 },
+		{ "VDDD_BTCX_0P9", "smpf5", 876, 920, 1000 }, { "VDDD_BTCMX_0P9", "smpf5", 876, 920, 1000 },
+		{ "VDDA_PCIE_1P2", "smpi7", 1312, 1328, 1340 }, { "VDDA_PCIE_0P9", "smpi7", 1312, 1328, 1340 },
 	};
 	static uint32_t voted[sizeof(map) / sizeof(map[0])];
+	uint32_t pdc_mode = 0;
 	const char *at = line, *w;
 	char pin[32];
 	uint32_t mv = 0, n = 0;
 
+	(void)PE_parse_boot_argn("dadawifi_pdc", &pdc_mode, sizeof(pdc_mode));
 	for (; *at != 0 && strncmp(at, "ol cpr: ", 8) != 0; at++) {
 	}
 	if (*at == 0) {
@@ -2925,8 +2976,9 @@ ol_cpr(const char *line)
 		mv /= 1000;             /* (in microvolts) */
 	}
 	for (unsigned i = 0; i < sizeof(map) / sizeof(map[0]); i++) {
+		uint32_t floor = pdc_mode >= 3 ? map[i].nom : map[i].min;
 		uint32_t want = mv > map[i].max ? map[i].max : mv;
-		bool raise = want > map[i].min;
+		bool raise = want > floor;
 
 		if (strcmp(pin, map[i].pin) != 0 || mv == 0) {
 			continue;
@@ -3321,7 +3373,14 @@ hakios_dada_wifi_sol_crash(void)
 	(void)PE_parse_boot_argn("dadawifi_norestart", &norestart, sizeof(norestart));
 	if (!PE_parse_boot_argn("dadawifi_solrddm", &on, sizeof(on)) || on == 0 || tlmm == 0) {
 		if (norestart != 0) {
-			say("stuck: skipping destructive live PCIe/MHI reset cycle to keep SoC stable (dadawifi_norestart=1)\n");
+			uint32_t dev_sol = tlmm != 0 ? (rd(tlmm + 0x1000UL * 203 + 4) & 1) : 0;
+
+			say("stuck: skipping destructive live PCIe/MHI reset cycle to keep SoC stable (dadawifi_norestart=1, dev_sol=%u, rddm_at=%llu)\n",
+			    dev_sol, (unsigned long long)rddm_at);
+			if (!rddm_scanned && hp.base_va != 0 && hp.used != 0) {
+				rddm_scanned = true;
+				rddm_scan();
+			}
 			return 1;
 		}
 		return 0;

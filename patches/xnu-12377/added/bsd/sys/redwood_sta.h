@@ -39,6 +39,7 @@ struct redwood_sta_scan {
 	uint8_t ssid[32], ssid_length;          /* ask for this network by name (a hidden one answers only then) */
 	uint16_t frequencies[64], frequency_count;      /* only these channels */
 	bool passive;                           /* only listen */
+	bool skip_air;                          /* channels outside 2.4/5 GHz only: answer from what is held */
 	uint16_t dwell_ms;                      /* on each channel; 0: the radio's own */
 };
 
@@ -97,6 +98,7 @@ enum redwood_sta_event {
 /* ---- the station side ---- */
 void     redwood_sta_attach(const struct redwood_sta_ops *ops);         /* NULL: it is going away (waits for a call under way) */
 void     redwood_sta_lost(int error);                                   /* the network joined is gone by itself */
+void     redwood_sta_refresh_heard(void);                               /* an initial/unsolicited scan finished: take its list and tell iOS */
 
 /* ---- who wants a network: each asks and returns; the outcome is an event. 0, or an errno ---- */
 bool     redwood_sta_present(void);
@@ -108,6 +110,7 @@ int      redwood_sta_ask_join_standing(const struct redwood_sta_join *what);
 int      redwood_sta_ask_leave(void);
 bool     redwood_sta_busy(void);                                        /* something asked for is not over yet */
 bool     redwood_sta_powered(void);
+unsigned redwood_sta_heard_count(void);
 /* the `index`th access point the last scan heard: true, or false when there are not that many */
 bool     redwood_sta_heard(unsigned index, struct redwood_sta_bss *bss);
 void     redwood_sta_state(struct redwood_sta_state *state);
