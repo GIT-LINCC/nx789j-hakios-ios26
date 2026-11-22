@@ -3316,9 +3316,14 @@ int hakios_dada_wifi_sol_crash(void);
 int
 hakios_dada_wifi_sol_crash(void)
 {
-	uint32_t on = 0;
+	uint32_t on = 0, norestart = 1;
 
+	(void)PE_parse_boot_argn("dadawifi_norestart", &norestart, sizeof(norestart));
 	if (!PE_parse_boot_argn("dadawifi_solrddm", &on, sizeof(on)) || on == 0 || tlmm == 0) {
+		if (norestart != 0) {
+			say("stuck: skipping destructive live PCIe/MHI reset cycle to keep SoC stable (dadawifi_norestart=1)\n");
+			return 1;
+		}
 		return 0;
 	}
 	say("stuck: host SOL (gpio202) high to make the firmware dump; dev SOL (gpio203) reads %u\n", rd(tlmm + 0x1000UL * 203 + 4) & 1);

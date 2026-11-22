@@ -44,13 +44,13 @@
  					length = (size_t)ntohl(transmuted->length);
  				} else {
 +					if (error == 0) {
-+						error = csops_copy_token(NULL, 0, usize, uaddr);
++						error = EINVAL;
 +					}
  					goto out;
  				}
  			} else {
 +				if (error == 0) {
-+					error = csops_copy_token(NULL, 0, usize, uaddr);
++					error = EINVAL;
 +				}
  				goto out;
  			}
