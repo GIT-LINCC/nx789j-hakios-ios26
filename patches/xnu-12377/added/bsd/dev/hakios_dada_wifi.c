@@ -3031,15 +3031,18 @@ static void plat_dma_sync(uint64_t bus __unused, size_t n __unused, int dir __un
 /* the chip's firmware revision: 2 takes the ..20 files. driver() reads it from the chip (as cnss does, from the SoC
  * hardware version at BAR + 0x224); boot-arg dadawifi_fw overrides it */
 static uint32_t fw_rev = 1;
+extern const char *hakios_soc_device(void);
 
-/* a firmware file by the name Linux has for it, mapped to what dada's vendor image calls it (fw-wifi-dada/image-peach) */
+/* a firmware file by the name Linux has for it, mapped to what dada's / nx789j's vendor image calls it */
 static int
 plat_fw_get(const char *name, const uint8_t **data, size_t *size)
 {
 	uint32_t which = fw_rev;
 	const char *base = name, *p, *file = NULL;
+	const char *dev = hakios_soc_device();
+	bool is_nx789j = dev != NULL && strcmp(dev, "nx789j") == 0;
 	uint32_t n = 0;
-	uint8_t *buf;
+	uint8_t *buf = NULL;
 
 	(void)PE_parse_boot_argn("dadawifi_fw", &which, sizeof(which));
 	for (p = name; *p; p++) {
@@ -3056,24 +3059,29 @@ plat_fw_get(const char *name, const uint8_t **data, size_t *size)
 	} else if (strcmp(base, "board.bin") == 0 || strcmp(base, "board-2.bin") == 0 || strcmp(base, "caldata.bin") == 0) {
 		return 2;               /* not on this phone: the driver falls back (bdwlan.e<id> for the board; no calibration file) */
 	} else if (strncmp(base, "bdwlan.", 7) == 0) {
-		/* the board data Android's cnss2 sends on this phone: Xiaomi's own, "Downloading BDF: peach/bd_o3.elf, size:
-		 * 125280" (the chip's OTP says board 0xff, which made ath12k take the generic bdwlan.elf, and the firmware
-		 * stopped in a system error right after "firmware ready": run wifi13) */
-		file = "bd_o3.elf";
-		{	/* boot-arg dadawifi_bd=NAME: bd_NAME.elf instead (p81: the Xiaomi Pad 8 Pro's, a board without a modem) */
-			static char other[32];
-			char name[16] = { 0 };
+		static char other[32];
+		char bd_opt[24] = { 0 };
 
-			if (PE_parse_boot_arg_str("dadawifi_bd", name, sizeof(name)) && name[0] != 0) {
-				snprintf(other, sizeof(other), "bd_%s.elf", name);
-				file = other;
+		if (PE_parse_boot_arg_str("dadawifi_bd", bd_opt, sizeof(bd_opt)) && bd_opt[0] != 0) {
+			if (strncmp(bd_opt, "bdwlan.", 7) == 0 || strncmp(bd_opt, "bd_", 3) == 0) {
+				snprintf(other, sizeof(other), "%s", bd_opt);
+			} else {
+				snprintf(other, sizeof(other), "bd_%s.elf", bd_opt);
 			}
+			file = other;
+		} else if (is_nx789j) {
+			/* Try exact OTP board-id file (bdwlan.eXX) in /image/peach first, else OEM bdwlan.elf */
+			buf = fw_file(base, &n);
+			file = buf != NULL ? base : "bdwlan.elf";
+		} else {
+			/* Xiaomi 15 (dada) board data */
+			file = "bd_o3.elf";
 		}
 		say("fw: board data %s\n", file);
 	} else if (strcmp(base, "qdss_trace_config.cfg") == 0) {
 		file = "qdss_trace_config_v2.cfg";      /* cnss2: "peach/qdss_trace_config_v2.cfg" */
 	} else if (strcmp(base, "regdb.bin") == 0) {
-		file = "regdb_xiaomi.bin";      /* "Downloading REGDB: peach/regdb_xiaomi.bin" */
+		file = is_nx789j ? "regdb.bin" : "regdb_xiaomi.bin";
 	} else if (strcmp(base, "wlan_mac.bin") == 0) {
 		/* the address en0 was made with (hakios_dada_wlan.c): the radio takes the same (mk-ath12k.sh 13) */
 		extern bool hakios_dada_wlan_address(uint8_t *address);
@@ -3088,7 +3096,9 @@ plat_fw_get(const char *name, const uint8_t **data, size_t *size)
 	} else {
 		file = base;            /* the rest: as they are */
 	}
-	buf = fw_file(file, &n);
+	if (buf == NULL) {
+		buf = fw_file(file, &n);
+	}
 	if (buf == NULL) {
 		say("fw: no /redwood/fw/%s (for %s)\n", file, base);
 		return 2;
