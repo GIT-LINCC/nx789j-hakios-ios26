@@ -3489,13 +3489,15 @@ int hakios_dada_wifi_sol_crash(void);
 int
 hakios_dada_wifi_sol_crash(void)
 {
-	uint32_t on = 0, norestart = 1;
+	uint32_t on = 0, norestart = 1, dev_sol = 0;
 
 	(void)PE_parse_boot_argn("dadawifi_norestart", &norestart, sizeof(norestart));
-	if (!PE_parse_boot_argn("dadawifi_solrddm", &on, sizeof(on)) || on == 0 || tlmm == 0) {
+	(void)PE_parse_boot_argn("dadawifi_solrddm", &on, sizeof(on));
+	if (tlmm != 0) {
+		dev_sol = rd(tlmm + 0x1000UL * 203 + 4) & 1;
+	}
+	if ((on == 0 && dev_sol == 0) || tlmm == 0) {
 		if (norestart != 0) {
-			uint32_t dev_sol = tlmm != 0 ? (rd(tlmm + 0x1000UL * 203 + 4) & 1) : 0;
-
 			say("stuck: skipping destructive live PCIe/MHI reset cycle to keep SoC stable (dadawifi_norestart=1, dev_sol=%u, rddm_at=%llu)\n",
 			    dev_sol, (unsigned long long)rddm_at);
 			if (!rddm_scanned && hp.base_va != 0 && hp.used != 0) {
@@ -3506,9 +3508,10 @@ hakios_dada_wifi_sol_crash(void)
 		}
 		return 0;
 	}
-	say("stuck: host SOL (gpio202) high to make the firmware dump; dev SOL (gpio203) reads %u\n", rd(tlmm + 0x1000UL * 203 + 4) & 1);
+	say("stuck: host SOL (gpio202) high to make the firmware dump (dev_sol=%u, rddm_at=%llu)\n", dev_sol,
+	    (unsigned long long)rddm_at);
 	pin(202, 1u | 1u << 6 | 1u << 9, 1);
-	for (unsigned i = 0; i < 30; i++) {
+	for (unsigned i = 0; i < 30 && !(rd(tlmm + 0x1000UL * 203 + 4) & 1); i++) {
 		ms(100);
 		if (rd(tlmm + 0x1000UL * 203 + 4) & 1) {
 			say("stuck: dev SOL went high after %u ms: the firmware answers\n", (i + 1) * 100);
@@ -3522,8 +3525,9 @@ hakios_dada_wifi_sol_crash(void)
 	 * whole system (w151a). So nothing of the chip is touched from here: the dump is read where the chip wrote it, in our
 	 * memory (the RDDM vectors MHI programmed at power-up), and this thread -- the driver's -- never returns to it.
 	 */
-	ms(5000);
-	say("stuck: 5 s after host SOL: reading the dump from our memory\n");
+	ms(3500);
+	say("stuck: 3.5 s after host SOL: reading the dump from our memory\n");
+	rddm_scanned = true;
 	rddm_scan();
 	for (;;) {
 		ms(60000);

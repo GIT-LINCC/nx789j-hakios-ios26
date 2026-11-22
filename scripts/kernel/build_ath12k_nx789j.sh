@@ -12,14 +12,18 @@
 #      ath12k_pci_enable_ltssm() to verify/restore endpoint BAR0, BusMaster, 128B
 #      MaxReadReq, LTR/L1SS (0x40960000), and MSI; guard CE IRQ enable/disable once
 #      (upstream ae7547bbbb).
-#   4. reg.c (upstream c5ad042123): Fix single-pdev 2.4/5 GHz NL80211_BAND_* indexing
-#      and keep 5 GHz enabled after 11d regulatory updates in CN.
+#   4. reg.c (upstream c5ad042123 + non-blocking regd_update): Fix single-pdev 2.4/5 GHz
+#      NL80211_BAND_* indexing, keep 5 GHz enabled after 11d regulatory updates in CN,
+#      skip 3 s wait_for_completion_timeout during boot init, and complete regd_update_completed
+#      in ath12k_reg_handle_chan_list() so post-association regd update takes 0 ms instead of 3 s.
 #   5. wmi.c + core.c (upstream cfa013a74f + 658c139dd9): Assign cmd->scan_priority so
 #      host scans are not starved by 11d scans, and clear WMI_DBS_FW_MODE_CFG_ASYNC_SBS
 #      via WMI_PDEV_SET_MAC_CONFIG_CMDID on peach (as SM8750 vendor INI enable_sbs=0).
-#   6. mac.c (upstream e7a7b42120 + c7d728f364): Cap ath12k_mac_txpower_recalc() to
-#      hakios_dada_wifi_sar() with SAR reason (preventing >20 dBm 5 GHz 80 MHz link
-#      freeze) and count only non-restart vdev starts in num_started_vdevs.
+#   6. mac.c + nw_sta.c + dp_rx.c (upstream 78b68e13b1 + c7d728f364 + Ath12kWifi vht-rx-mcs):
+#      Send both SAR reason-1 and plain reason-0 TXPOWER_LIMIT2G/5G at mac_start, cap plain
+#      reason-0 txpower in ath12k_mac_txpower_recalc(), cap vdev_start arg.max_power &
+#      nw_sta bss_conf.txpower to sar/2 dBm (15 dBm for dadawifi_sar=30, preventing >20 dBm
+#      5 GHz 80 MHz WCN7860 DEV_SOL crash), pass C.sta in tx_eth(), and allow VHT MCS 10/11 RX.
 set -euo pipefail
 
 ORIG=/root/hakios-nx789j/repo/base/xnu-deps/build/ath12k
@@ -34,8 +38,9 @@ mkdir -p "$WORK/gen/src" "$WORK/gen/ath12k-src" "$WORK/obj" "$WORK/out"
 
 cp -a "$ORIG/obj/"*.o "$WORK/obj/"
 cp -f "$ORIG/gen/src/nw_wifi.c" "$WORK/gen/src/nw_wifi.c"
+cp -f "$ORIG/gen/src/nw_sta.c" "$WORK/gen/src/nw_sta.c"
 cp -f "$W/src/nw_mhi.c" "$WORK/gen/src/nw_mhi.c"
-for f in pci.c reg.c wmi.c core.c mac.c; do
+for f in pci.c reg.c wmi.c core.c mac.c dp_rx.c; do
   cp -f "$ORIG/gen/ath12k-src/$f" "$WORK/gen/ath12k-src/$f"
 done
 
@@ -99,8 +104,24 @@ patch_file("gen/ath12k-src/pci.c", [
     ),
 ])
 
-# 4. reg.c (c5ad042123): single-pdev 2.4/5 GHz frequency range fix
+# 4. reg.c (c5ad042123 + non-blocking regd_update): single-pdev 2.4/5 GHz frequency range fix + 0 ms regd_update
 patch_file("gen/ath12k-src/reg.c", [
+    (
+        "\ttime_left = wait_for_completion_timeout(&ar->regd_update_completed,\n"
+        "\t\t\t\t\t\tATH12K_REG_UPDATE_TIMEOUT_HZ);\n"
+        "\tif (time_left == 0) {\n"
+        '\t\tath12k_warn(ab, "Timeout while waiting for regulatory update");\n'
+        "\t\t/* Even though timeout has occurred, still continue since at least boot\n"
+        "\t\t * time data would be there to process\n"
+        "\t\t */\n"
+        "\t}",
+        "\tif (!init) {\n"
+        "\t\ttime_left = wait_for_completion_timeout(&ar->regd_update_completed,\n"
+        "\t\t\t\t\t\t\tATH12K_REG_UPDATE_TIMEOUT_HZ);\n"
+        "\t\tif (time_left == 0)\n"
+        '\t\t\tath12k_warn(ab, "Timeout while waiting for regulatory update");\n'
+        "\t}",
+    ),
     (
         "\tif (supported_bands & WMI_HOST_WLAN_2GHZ_CAP) {\n"
         "\t\tif (ab->hw_params->single_pdev_only) {\n"
@@ -125,6 +146,13 @@ patch_file("gen/ath12k-src/reg.c", [
         "\t\t\tphy_id = ar->pdev->cap.band[NL80211_BAND_5GHZ].phy_id;\n"
         "\t\t\treg_cap = &ab->hal_reg_cap[phy_id];\n"
         "\t\t}",
+    ),
+    (
+        "\t\tab->new_regd[pdev_idx] = regd;\n"
+        "\t\tqueue_work(ab->workqueue, &ar->regd_update_work);",
+        "\t\tab->new_regd[pdev_idx] = regd;\n"
+        "\t\tcomplete_all(&ar->regd_update_completed);\n"
+        "\t\tqueue_work(ab->workqueue, &ar->regd_update_work);",
     ),
 ])
 
@@ -202,17 +230,61 @@ patch_file("gen/ath12k-src/core.c", [
     ),
 ])
 
-# 6. mac.c: preserve SAR TX power cap in ath12k_mac_txpower_recalc (e7a7b42120) + vdev restart count (c7d728f364)
+# 6. mac.c + dp_rx.c + nw_sta.c: plain reason-0 + SAR TX power cap (78b68e13b1) + vdev restart count (c7d728f364) + VHT MCS 10/11 + tx_eth C.sta
 patch_file("gen/ath12k-src/mac.c", [
     (
         '\tath12k_dbg(ar->ab, ATH12K_DBG_MAC, "txpower to set in hw %d\\n",\n\t\t   txpower / 2);\n',
-        '\tath12k_dbg(ar->ab, ATH12K_DBG_MAC, "txpower to set in hw %d\\n",\n\t\t   txpower / 2);\n'
         "\t{ extern int hakios_dada_wifi_sar(void); int sar = hakios_dada_wifi_sar();\n"
-        "\t  if (sar > 0) txpower = (1u << 8) | min_t(u32, (u32)txpower, (u32)sar); }\n",
+        "\t  if (sar > 0) txpower = min_t(u32, (u32)txpower, (u32)sar); }\n"
+        '\tath12k_dbg(ar->ab, ATH12K_DBG_MAC, "txpower to set in hw %d (raw %u)\\n",\n\t\t   txpower / 2, txpower);\n',
+    ),
+    (
+        "\t{ extern int hakios_dada_wifi_sar(void); int sar = hakios_dada_wifi_sar();\t/* tools/mk-ath12k.sh 19 */\n"
+        "\t  if (sar > 0) {\n"
+        "\t\tret = ath12k_wmi_pdev_set_param(ar, WMI_PDEV_PARAM_TXPOWER_LIMIT2G, (1u << 8) | (u32)sar, pdev->pdev_id);\n"
+        "\t\tif (!ret) ret = ath12k_wmi_pdev_set_param(ar, WMI_PDEV_PARAM_TXPOWER_LIMIT5G, (1u << 8) | (u32)sar, pdev->pdev_id);\n"
+        '\t\tif (ret) ath12k_warn(ab, "sar txpower limit: %d\\n", ret);\n'
+        "\t\tar->txpower_limit_2g = ar->txpower_limit_5g = (1u << 8) | (u32)sar;\n"
+        "\t  } }",
+        "\t{ extern int hakios_dada_wifi_sar(void); int sar = hakios_dada_wifi_sar();\t/* tools/mk-ath12k.sh 19 */\n"
+        "\t  if (sar > 0) {\n"
+        "\t\tret = ath12k_wmi_pdev_set_param(ar, WMI_PDEV_PARAM_TXPOWER_LIMIT2G, (1u << 8) | (u32)sar, pdev->pdev_id);\n"
+        "\t\tif (!ret) ret = ath12k_wmi_pdev_set_param(ar, WMI_PDEV_PARAM_TXPOWER_LIMIT5G, (1u << 8) | (u32)sar, pdev->pdev_id);\n"
+        "\t\tif (!ret) ret = ath12k_wmi_pdev_set_param(ar, WMI_PDEV_PARAM_TXPOWER_LIMIT2G, (u32)sar, pdev->pdev_id);\n"
+        "\t\tif (!ret) ret = ath12k_wmi_pdev_set_param(ar, WMI_PDEV_PARAM_TXPOWER_LIMIT5G, (u32)sar, pdev->pdev_id);\n"
+        '\t\tif (ret) ath12k_warn(ab, "sar txpower limit: %d\\n", ret);\n'
+        "\t\tar->txpower_limit_2g = ar->txpower_limit_5g = 0;\n"
+        "\t  } }",
+    ),
+    (
+        "\targ.min_power = 0;\n"
+        "\targ.max_power = chandef->chan->max_power;",
+        "\targ.min_power = 0;\n"
+        "\targ.max_power = chandef->chan->max_power;\n"
+        "\t{ extern int hakios_dada_wifi_sar(void); int sar = hakios_dada_wifi_sar();\n"
+        "\t  if (sar > 0 && arg.max_power > (u32)(sar / 2)) arg.max_power = (u32)(sar / 2); }",
     ),
     (
         "\tar->num_started_vdevs++;\n\tath12k_dbg(ab, ATH12K_DBG_MAC,  \"vdev %pM started, vdev_id %d\\n\",",
         "\tif (!restart)\n\t\tar->num_started_vdevs++;\n\tath12k_dbg(ab, ATH12K_DBG_MAC,  \"vdev %pM started, vdev_id %d\\n\",",
+    ),
+])
+
+patch_file("gen/ath12k-src/dp_rx.c", [
+    (
+        "\t\tif (rate_mcs > ATH12K_VHT_MCS_MAX) {",
+        "\t\tif (rate_mcs > 11) {",
+    ),
+])
+
+patch_file("gen/src/nw_sta.c", [
+    (
+        "g_vif->bss_conf.txpower = ch->max_power;",
+        "{ extern int hakios_dada_wifi_sar(void); int sar = hakios_dada_wifi_sar(); int lim = sar > 0 ? sar / 2 : ch->max_power; g_vif->bss_conf.txpower = ch->max_power > lim ? lim : ch->max_power; }",
+    ),
+    (
+        "  struct ieee80211_tx_control ctl = { .sta = is_multicast_ether_addr(e) ? 0 : C.sta };",
+        "  struct ieee80211_tx_control ctl = { .sta = C.sta };",
     ),
 ])
 print("ATH12K_PATCHES_APPLIED_OK")
@@ -226,8 +298,9 @@ CFLAGS="-mkernel -mgeneral-regs-only -fno-builtin -fno-common -ffreestanding -fn
   -I$ORIG/gen/mhi-src"
 
 $CC $CFLAGS -c "$WORK/gen/src/nw_wifi.c" -o "$WORK/obj/nw_wifi.o" &
+$CC $CFLAGS -c "$WORK/gen/src/nw_sta.c" -o "$WORK/obj/nw_sta.o" &
 $CC $CFLAGS -c "$WORK/gen/src/nw_mhi.c" -o "$WORK/obj/nw_mhi.o" &
-for f in pci reg wmi core mac; do
+for f in pci reg wmi core mac dp_rx; do
   $CC $CFLAGS -c "$WORK/gen/ath12k-src/$f.c" -o "$WORK/obj/ath12k_$f.o" &
 done
 wait

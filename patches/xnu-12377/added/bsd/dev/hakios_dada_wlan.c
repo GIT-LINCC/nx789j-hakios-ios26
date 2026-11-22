@@ -135,6 +135,63 @@ hakios_dada_wlan_address(uint8_t *address)
 
 static uint8_t tx_frame[REDWOOD_NET_FRAME_MAX];
 static uint64_t tx_frames, tx_dropped, rx_frames;
+static volatile unsigned pkt_log_left;
+
+static void
+log_l2_diag(const char *dir, const uint8_t *eth, size_t len)
+{
+	uint16_t etype;
+
+	if (pkt_log_left == 0 || len < 14) {
+		return;
+	}
+	etype = (uint16_t)((uint16_t)eth[12] << 8 | eth[13]);
+	if (etype == 0x0806 && len >= 42) {
+		uint16_t op = (uint16_t)((uint16_t)eth[20] << 8 | eth[21]);
+
+		pkt_log_left--;
+		say("%s arp op=%u %u.%u.%u.%u -> %u.%u.%u.%u\n", dir, op,
+		    eth[28], eth[29], eth[30], eth[31], eth[38], eth[39], eth[40], eth[41]);
+	} else if (etype == 0x0800 && len >= 34 + 8 + 240 && eth[23] == 17) {
+		size_t ihl = (size_t)(eth[14] & 0x0f) * 4;
+
+		if (ihl >= 20 && len >= 14 + ihl + 8 + 240) {
+			const uint8_t *udp = eth + 14 + ihl;
+			uint16_t sp = (uint16_t)((uint16_t)udp[0] << 8 | udp[1]);
+			uint16_t dp = (uint16_t)((uint16_t)udp[2] << 8 | udp[3]);
+
+			if ((sp == 68 && dp == 67) || (sp == 67 && dp == 68)) {
+				const uint8_t *bootp = udp + 8;
+				uint32_t xid = (uint32_t)bootp[4] << 24 | (uint32_t)bootp[5] << 16 |
+				    (uint32_t)bootp[6] << 8 | bootp[7];
+				uint8_t msg_type = 0;
+
+				if (len >= 14 + ihl + 8 + 243 && bootp[236] == 99 && bootp[237] == 130 &&
+				    bootp[238] == 83 && bootp[239] == 99) {
+					size_t opt = 240, max_opt = len - (14 + ihl + 8);
+
+					while (opt < max_opt && bootp[opt] != 255) {
+						if (bootp[opt] == 0) {
+							opt++;
+							continue;
+						}
+						if (opt + 2 > max_opt) {
+							break;
+						}
+						if (bootp[opt] == 53 && bootp[opt + 1] >= 1 && opt + 2 < max_opt) {
+							msg_type = bootp[opt + 2];
+							break;
+						}
+						opt += 2 + bootp[opt + 1];
+					}
+				}
+				pkt_log_left--;
+				say("%s dhcp type=%u xid=%#x yiaddr=%u.%u.%u.%u\n", dir, msg_type, xid,
+				    bootp[16], bootp[17], bootp[18], bootp[19]);
+			}
+		}
+	}
+}
 
 static bool
 link_transmit(mbuf_t packet, size_t length)
@@ -148,6 +205,7 @@ link_transmit(mbuf_t packet, size_t length)
 		return false;
 	}
 	tx_frames++;
+	log_l2_diag("tx", tx_frame, length);
 	return true;
 }
 
@@ -197,14 +255,17 @@ static void
 ev_join(int result)
 {
 	ev_join_result = result;
-	ev_join_done = 1;
 	if (result == NW_RES_OK) {
 		link_up_ms = cont_ms();
-		redwood_net_link_state(true);
+		pkt_log_left = 20;
+		if (!redwood_sta_busy()) {
+			redwood_net_link_state(true);
+		}
 	} else {
 		link_up_ms = 0;
 		redwood_net_link_state(false);
 	}
+	ev_join_done = 1;
 }
 
 static void
@@ -220,6 +281,7 @@ static void
 ev_rx(const uint8_t *eth, size_t len)
 {
 	rx_frames++;
+	log_l2_diag("rx", eth, len);
 	redwood_net_input(eth, len);
 }
 
@@ -381,6 +443,8 @@ sta_join(const struct redwood_sta_join *what)
 	say("join finished: result=%d\n", ev_join_result);
 	switch (ev_join_result) {
 	case NW_RES_OK:
+		link_up_ms = cont_ms();
+		redwood_net_link_state(true);
 		return 0;
 	case NW_RES_NOT_FOUND:
 		return ENOENT;
