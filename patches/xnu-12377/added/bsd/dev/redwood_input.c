@@ -69,7 +69,7 @@ static uint32_t touch_head, touch_tail;        /* read from head, add at tail */
 #define EXIT_FINGERS    5
 #define EXIT_HOLD_MS    1500
 
-extern void loader_return(void);
+extern void loader_return_graceful(void);
 
 static thread_call_t exit_call;
 static uint32_t fingers_down;           /* one bit for each finger a driver says is down */
@@ -78,8 +78,7 @@ static void
 exit_hold_elapsed(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 {
 	printf("\n--- %d fingers held on the screen for %d ms: back to the loader ---\n", EXIT_FINGERS, EXIT_HOLD_MS);
-	redwood_adreno_stop();
-	loader_return();
+	loader_return_graceful();
 }
 
 /* With touch_lock held. */

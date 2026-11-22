@@ -38,7 +38,7 @@ NEW_PLUGIN = Path("/root/hakios-nx789j/gpu2-work/out-plugin/RedwoodMetal.bundle/
 TMP_TEST = BASE / "tmp_test"
 STAGE_ROOT = TMP_TEST / "stage2_trial65_root"
 
-EXPECTED_KERNEL_SHA256 = "ba4b2f31a56e2b3a123fa6c24d25778d66fffbca53c361523536d8fc873cdea0"
+EXPECTED_KERNEL_SHA256 = "798bb808c8081b10459225690f13d257c29a10c9e22c12f5692ce9eaba72f701"
 EXPECTED_T57_VENDOR_BOOT_SHA256 = "5f1138a85c47fea04a73a2c06706ac1961c8af3d0f4ed0be037e1739d6d04da6"
 
 sys.path.insert(0, str(BASE))

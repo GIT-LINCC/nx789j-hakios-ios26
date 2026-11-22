@@ -38,7 +38,7 @@ done
 
 if [ -d "$XNU/BUILD" ]; then
   find "$XNU/BUILD" -name "redwood_sta.h" -exec cp -f "$XNU/bsd/sys/redwood_sta.h" {} \; || true
-  rm -f "$XNU/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/bsd/dev/"{hakios_dada_wifi,hakios_dada_wlan,redwood_apple80211,redwood_sta,redwood_wifi}.o \
+  rm -f "$XNU/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/bsd/dev/"{redwood_input,hakios_dada_wifi,hakios_dada_wlan,redwood_apple80211,redwood_sta,redwood_wifi}.o \
         "$XNU/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837" || true
 fi
 
