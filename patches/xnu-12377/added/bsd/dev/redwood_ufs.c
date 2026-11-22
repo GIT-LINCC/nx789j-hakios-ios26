@@ -1640,3 +1640,29 @@ redwood_ufs_close(void)
 		__builtin_arm_yield();
 	}
 }
+
+int
+redwood_ufs_read_named(const char *name, uint64_t offset, void *buf, uint64_t len)
+{
+	uint64_t size;
+
+	if (!ufs_ready || ufs_page == NULL || name == NULL || buf == NULL) {
+		return ENXIO;
+	}
+	if (len == 0) {
+		return 0;
+	}
+	for (uint32_t i = 0; i < ufs_parts; i++) {
+		if (ufs_page->part[i].flags & BLOCK_PART_UNIT) {
+			continue;
+		}
+		if (strcmp((const char *)ufs_page->part[i].name, name) == 0) {
+			size = ufs_part_bytes(i);
+			if (offset > size || len > size - offset) {
+				return EINVAL;
+			}
+			return ufs_read(i, offset, (uint8_t *)buf, len);
+		}
+	}
+	return ENOENT;
+}

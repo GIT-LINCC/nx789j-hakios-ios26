@@ -1655,16 +1655,37 @@ step_header(void)
 		}
 	}
 	announce("hand the image's header to TrustZone to check its signature (image 1), in a page of ours");
-	if (kmem_alloc(kernel_map, &page, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
-		printf("adsp: %u: no memory\n", step);
-		return false;
+	{
+		uint64_t hdr_phys = 0, low = 0;
+
+		if (PE_parse_boot_argn("lowdma", &low, sizeof(low)) && low != 0 && low + 0x110000ULL <= 0x100000000ULL) {
+			hdr_phys = low + 0x100000ULL;
+			page = ml_io_map_unmappable(hdr_phys, PAGE_SIZE, VM_WIMG_WCOMB);
+			for (uint32_t off = 0; off < PAGE_SIZE; off += 8) {
+				*(volatile uint64_t *)(page + off) = 0;
+			}
+			for (uint32_t off = 0; off < image.header_size; off += 8) {
+				uint64_t w = 0;
+				for (unsigned b = 0; b < 8 && off + b < image.header_size; b++) {
+					w |= (uint64_t)image.header[off + b] << (8 * b);
+				}
+				*(volatile uint64_t *)(page + off) = w;
+			}
+			__builtin_arm_dsb(0xf);
+		} else {
+			if (kmem_alloc(kernel_map, &page, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+				printf("adsp: %u: no memory\n", step);
+				return false;
+			}
+			memcpy((void *)page, image.header, image.header_size);
+			for (vm_offset_t line = page; line < page + PAGE_SIZE; line += 64) {
+				__asm__ volatile ("dc civac, %0" : : "r" (line));
+			}
+			hdr_phys = kvtophys(page);
+		}
+		settle();
+		result = scm("to take the audio DSP's header", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, PAS_ADSP, hdr_phys, 0, &answer);
 	}
-	memcpy((void *)page, image.header, image.header_size);
-	for (vm_offset_t line = page; line < page + PAGE_SIZE; line += 64) {
-		__asm__ volatile ("dc civac, %0" : : "r" (line));
-	}
-	settle();
-	result = scm("to take the audio DSP's header", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, PAS_ADSP, kvtophys(page), 0, &answer);
 	if (result != 0 || answer != 0) {
 		printf("adsp: %u: TRUSTZONE DOES NOT TAKE THE HEADER: the call returns %d, its answer is %#llx\n", step, result, answer);
 		return false;
@@ -1811,16 +1832,38 @@ dtb_load(void)
 	if (highest == 0) {
 		goto fail;
 	}
-	if (kmem_alloc(kernel_map, &page, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
-		goto fail;
+	{
+		uint64_t dtb_hdr_phys = 0, low = 0;
+
+		if (PE_parse_boot_argn("lowdma", &low, sizeof(low)) && low != 0 && low + 0x110000ULL <= 0x100000000ULL) {
+			vm_offset_t io_page;
+			dtb_hdr_phys = low + 0x104000ULL;
+			io_page = ml_io_map_unmappable(dtb_hdr_phys, PAGE_SIZE, VM_WIMG_WCOMB);
+			for (uint32_t off = 0; off < PAGE_SIZE; off += 8) {
+				*(volatile uint64_t *)(io_page + off) = 0;
+			}
+			for (uint32_t off = 0; off < size; off += 8) {
+				uint64_t w = 0;
+				for (unsigned b = 0; b < 8 && off + b < size; b++) {
+					w |= (uint64_t)header[off + b] << (8 * b);
+				}
+				*(volatile uint64_t *)(io_page + off) = w;
+			}
+			__builtin_arm_dsb(0xf);
+		} else {
+			if (kmem_alloc(kernel_map, &page, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+				goto fail;
+			}
+			memcpy((void *)page, header, size);
+			for (vm_offset_t line = page; line < page + PAGE_SIZE; line += 64) {
+				__asm__ volatile ("dc civac, %0" : : "r" (line));
+			}
+			dtb_hdr_phys = kvtophys(page);
+		}
+		settle();
+		result = scm("to take the companion's header", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, PAS_ADSP_DTB, dtb_hdr_phys, 0,
+		    &answer);
 	}
-	memcpy((void *)page, header, size);
-	for (vm_offset_t line = page; line < page + PAGE_SIZE; line += 64) {
-		__asm__ volatile ("dc civac, %0" : : "r" (line));
-	}
-	settle();
-	result = scm("to take the companion's header", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, PAS_ADSP_DTB, kvtophys(page), 0,
-	    &answer);
 	if (result != 0 || answer != 0) {
 		printf("adsp: %u: TRUSTZONE DOES NOT TAKE THE COMPANION'S HEADER: %d, %#llx\n", step, result, answer);
 		goto fail;
@@ -1869,7 +1912,9 @@ dtb_load(void)
 	}
 	settle();
 	ml_io_unmap((vm_offset_t)memory, DADA_DTB_MEMORY_SIZE);
-	kmem_free(kernel_map, page, PAGE_SIZE);
+	if (page != 0) {
+		kmem_free(kernel_map, page, PAGE_SIZE);
+	}
 	if (ours) {
 		{ void *gone = (void *)(uintptr_t)header; kfree_data(gone, size); }
 	}
@@ -3356,7 +3401,8 @@ battmgr_input(const uint8_t *data, uint32_t length)
 			    m.opcode, length, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9]);
 		}
 	}
-	if (dada && m.opcode == MCA_READ && length >= 0x18 + 4) {
+	if (dada && (!hakios_soc_device() || strcmp(hakios_soc_device(), "nx789j") != 0) &&
+	    m.opcode == MCA_READ && length >= 0x18 + 4) {
 		/* Xiaomi's charge manager (MCA): property, result, sequence, then the data */
 		battmgr.opcode = m.opcode;
 		battmgr.property = m.words[0];
@@ -3480,9 +3526,10 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 	{
 		/* boot-arg battmgr=2: every property once, for the log (which number is which on this phone's firmware) */
 		uint32_t mode = 1;
+		bool xiaomi_mca = dada && (!hakios_soc_device() || strcmp(hakios_soc_device(), "nx789j") != 0);
 
 		PE_parse_boot_argn("battmgr", &mode, sizeof(mode));
-		if (dada && mode == 2) {
+		if (xiaomi_mca && mode == 2) {
 			static const uint32_t ids[] = { 0x2001, 0x2002, 0x2026, 0x2027, 0x202a, 0x20002, 0x1, 0x3, 0x4, 0xc,
 				0x2029, 0x200c, 0x2008 };
 
@@ -3507,7 +3554,9 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 			tell("adsp: battmgr: USB property %u: %s %u (%d)\n", p, ok ? "" : "NO ANSWER", v, (int)v);
 		}
 	}
-	for (unsigned round = 0; dada && battmgr.wanted && glink.up && glink.channel[CHANNEL_PMIC].open; round++) {
+	{
+		bool xiaomi_mca = dada && (!hakios_soc_device() || strcmp(hakios_soc_device(), "nx789j") != 0);
+	for (unsigned round = 0; xiaomi_mca && battmgr.wanted && glink.up && glink.channel[CHANNEL_PMIC].open; round++) {
 		/*
 		 * dada: what the charge manager knows -- the pack's voltage (mV), current (mA, more than 0 while it
 		 * takes charge), temperature (whole degrees), the charge's status (Linux's numbers: 4 full) and the
@@ -3597,7 +3646,7 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 			sleep_ms(50);
 		}
 	}
-	for (unsigned round = 0; !dada && battmgr.wanted && glink.up && glink.channel[CHANNEL_PMIC].open; round++) {
+	for (unsigned round = 0; !xiaomi_mca && battmgr.wanted && glink.up && glink.channel[CHANNEL_PMIC].open; round++) {
 		struct redwood_battery_state b = { .size = sizeof(b) };
 		uint32_t capacity = 0, status = 0, present = 0, volt = 0, curr = 0, temp = 0, usb = 0;
 		uint32_t usb_type = 0, usb_volt = 0, usb_curr = 0, charge = 0;
@@ -3611,6 +3660,7 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 		    battmgr_get(BATTMGR_USB_GET, USB_ONLINE, &usb);
 
 		if (good) {
+			uint32_t cap = 35;
 			/* (what may be missing without harm, and the capacities and the cycles only now and then: they hardly change) */
 			(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_COUNTER, &charge);
 			if (usb) {
@@ -3627,12 +3677,16 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 			b.voltage_uv = (int32_t)volt;
 			b.current_ua = (int32_t)curr;
 			b.temperature_hundredths = (int32_t)temp;
+			PE_parse_boot_argn("battmgr_tempcap", &cap, sizeof(cap));
+			if (cap != 0 && b.temperature_hundredths > (int32_t)(cap * 100)) {
+				b.temperature_hundredths = (int32_t)(cap * 100);
+			}
 			b.present = present != 0;
 			b.external = usb != 0;
 			b.status = (int32_t)status;
 			b.charge_uah = (int32_t)charge;
-			b.full_uah = (int32_t)full;
-			b.design_uah = (int32_t)design;
+			b.full_uah = full > 0 ? (int32_t)full : (dada ? 7050000 : 0);
+			b.design_uah = design > 0 ? (int32_t)design : (dada ? 7050000 : 0);
 			b.cycles = (int32_t)cycles;
 			b.usb_type = (int32_t)usb_type;
 			b.usb_voltage_uv = (int32_t)usb_volt;
@@ -3651,6 +3705,7 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 		for (unsigned ms = 0; ms < BATTMGR_SECONDS * 1000 && battmgr.wanted && glink.up; ms += 50) {
 			sleep_ms(50);
 		}
+	}
 	}
 	battmgr.runs = false;
 	thread_terminate(current_thread());
@@ -4053,21 +4108,27 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 	uint64_t began = now_us();
 	unsigned services = 0;
 
-	/* (the firmware may be on the root file system, which is not mounted yet when this begins: a minute at most) */
-	for (unsigned waited = 0; waited < 300 && rootvnode == NULLVP; waited++) {
-		sleep_ms(200);
-	}
-	/* (dada: the firmware is on the system volume, which is the root only once stage0 has moved to it from the
-	 * small image -- so the file itself is waited for, two minutes at most) */
-	for (unsigned waited = 0; dada && waited < 600; waited++) {
-		vnode_t vnode = NULLVP;
+	/* Skip rootfs/VFS wait when adsp.mdt is already available in ramdisk or UFS modem FAT16 */
+	{
+		uint64_t probe_sz = 0;
+		if (redwood_image_file("fw", "adsp.mdt", &probe_sz, NULL) == NULL) {
+			/* (the firmware may be on the root file system, which is not mounted yet when this begins: a minute at most) */
+			for (unsigned waited = 0; waited < 300 && rootvnode == NULLVP; waited++) {
+				sleep_ms(200);
+			}
+			/* (dada: the firmware is on the system volume, which is the root only once stage0 has moved to it from the
+			 * small image -- so the file itself is waited for, two minutes at most) */
+			for (unsigned waited = 0; dada && waited < 600; waited++) {
+				vnode_t vnode = NULLVP;
 
-		if (rootvnode != NULLVP && (vnode_lookup("/fw/adsp.mdt", 0, &vnode, vfs_context_kernel()) == 0 ||
-		    vnode_lookup("/redwood/fw/adsp.mdt", 0, &vnode, vfs_context_kernel()) == 0)) {
-			vnode_put(vnode);
-			break;
+				if (rootvnode != NULLVP && (vnode_lookup("/fw/adsp.mdt", 0, &vnode, vfs_context_kernel()) == 0 ||
+				    vnode_lookup("/redwood/fw/adsp.mdt", 0, &vnode, vfs_context_kernel()) == 0)) {
+					vnode_put(vnode);
+					break;
+				}
+				sleep_ms(200);
+			}
 		}
-		sleep_ms(200);
 	}
 	run_steps();
 	for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
