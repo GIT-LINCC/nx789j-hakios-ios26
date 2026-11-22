@@ -248,11 +248,13 @@ class ControlClient:
         self._buf = bytearray()
         self.replies: list[dict] = []
 
-    def pump(self, timeout_s: float = 0.05) -> None:
+    def pump(self, timeout_s: float = 0.05, stop_on_reply: bool = False) -> None:
         deadline = time.monotonic() + timeout_s
         while time.monotonic() <= deadline:
             chunk = self.ser.read(16384)
             if not chunk:
+                if stop_on_reply and self.replies:
+                    break
                 if time.monotonic() >= deadline:
                     break
                 continue
@@ -274,15 +276,20 @@ class ControlClient:
                         self.log_fp.write(text)
             if self.log_fp:
                 self.log_fp.flush()
+            if stop_on_reply and self.replies:
+                break
 
     def request(self, session: int, seq: int, verb: str, timeout_s: float = 5.0) -> dict:
         self.ser.write(build_sxnu1_frame(session, seq, verb))
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
-            self.pump(0.05)
             for idx, r in enumerate(self.replies):
                 if r['verb'] == verb and (verb == 'HELLO' or (r['session'] == session and r['seq'] == seq)):
                     return self.replies.pop(idx)
+            self.pump(0.05, stop_on_reply=True)
+        for idx, r in enumerate(self.replies):
+            if r['verb'] == verb and (verb == 'HELLO' or (r['session'] == session and r['seq'] == seq)):
+                return self.replies.pop(idx)
         raise TimeoutError(f'SXNU1 {verb} timed out after {timeout_s}s')
 
     def hello(self, timeout_s: float = 5.0) -> tuple[int, int]:
