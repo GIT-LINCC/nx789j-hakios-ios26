@@ -3388,8 +3388,11 @@ hakios_dada_wifi_htt_stats(void)
 }
 
 /*
- * Disable asynchronous SBS on peach (WCN7860/QCC2072), matching Xiaomi & OnePlus SM8750 vendor INI enable_sbs=0
- * (yzddmr6/linux-sm8750-piano 658c139dd9). Default 1 (disable async SBS); boot-arg dadawifi_sbs=1 keeps firmware default.
+ * Disable asynchronous SBS on Xiaomi/OnePlus peach boards whose vendor INI sets enable_sbs=0
+ * (yzddmr6/linux-sm8750-piano 658c139dd9). On NX789J, /vendor/etc/wifi/peach_v2/WCNSS_qcom_cfg.ini
+ * explicitly comments out "#enable_sbs=0" ("#zte remove") and sets "enable_sbs=1" ("#enable sbs for hbs");
+ * clearing ASYNC_SBS on NX789J causes peach_v2 to assert DEV_SOL=1 on 5 GHz TX.
+ * Default: 0 on NX789J (keep enable_sbs=1 unless dadawifi_nosbs=1), 1 on other boards (unless dadawifi_sbs=1).
  */
 int hakios_dada_wifi_no_async_sbs(void);
 
@@ -3399,11 +3402,17 @@ hakios_dada_wifi_no_async_sbs(void)
 	static int32_t no_sbs = -1;
 
 	if (no_sbs < 0) {
-		uint32_t sbs = 0;
+		uint32_t sbs = 0, nosbs = 0;
 
 		(void)PE_parse_boot_argn("dadawifi_sbs", &sbs, sizeof(sbs));
-		no_sbs = sbs == 0 ? 1 : 0;
-		say("ath12k: async SBS is %s (dadawifi_sbs)\n", no_sbs ? "DISABLED (as SM8750 vendor INI)" : "left enabled");
+		(void)PE_parse_boot_argn("dadawifi_nosbs", &nosbs, sizeof(nosbs));
+		if (is_nx789j_board()) {
+			no_sbs = nosbs != 0 ? 1 : 0;
+		} else {
+			no_sbs = sbs == 0 ? 1 : 0;
+		}
+		say("ath12k: async SBS is %s (nx789j=%d)\n", no_sbs ? "DISABLED" : "ENABLED (as NX789J peach_v2 INI)",
+		    is_nx789j_board() ? 1 : 0);
 	}
 	return no_sbs;
 }
@@ -3496,9 +3505,11 @@ hakios_dada_wifi_sol_crash(void)
 	if (tlmm != 0) {
 		dev_sol = rd(tlmm + 0x1000UL * 203 + 4) & 1;
 	}
-	if ((on == 0 && dev_sol == 0) || tlmm == 0) {
+	/* Never assert gpio202 (HOST_SOL) unless dadawifi_solrddm=1 is explicitly set:
+	 * asserting HOST_SOL drops PCIe0 link and wedges SM8750 USB DWC3 on NX789J. */
+	if (on == 0 || tlmm == 0) {
 		if (norestart != 0) {
-			say("stuck: skipping destructive live PCIe/MHI reset cycle to keep SoC stable (dadawifi_norestart=1, dev_sol=%u, rddm_at=%llu)\n",
+			say("stuck: skipping destructive live PCIe/MHI reset cycle to keep SoC & USB stable (dadawifi_norestart=1, dev_sol=%u, rddm_at=%llu)\n",
 			    dev_sol, (unsigned long long)rddm_at);
 			if (!rddm_scanned && hp.base_va != 0 && hp.used != 0) {
 				rddm_scanned = true;
@@ -3520,11 +3531,6 @@ hakios_dada_wifi_sol_crash(void)
 	}
 	say("stuck: host SOL cfg %#x io %#x; dev SOL %u\n", rd(tlmm + 0x1000UL * 202), rd(tlmm + 0x1000UL * 202 + 4),
 	    rd(tlmm + 0x1000UL * 203 + 4) & 1);
-	/*
-	 * The link goes down behind the dump (cnss: "expecting link down"), and the driver's next register read over it ended the
-	 * whole system (w151a). So nothing of the chip is touched from here: the dump is read where the chip wrote it, in our
-	 * memory (the RDDM vectors MHI programmed at power-up), and this thread -- the driver's -- never returns to it.
-	 */
 	ms(3500);
 	say("stuck: 3.5 s after host SOL: reading the dump from our memory\n");
 	rddm_scanned = true;
