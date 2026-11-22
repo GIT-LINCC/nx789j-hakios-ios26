@@ -87,10 +87,14 @@ battery_snapshot(struct loader_battery *out)
 	return false;
 }
 
+extern void RedwoodBatteryReport(const void *state, unsigned size);     /* iokit/Kernel/RedwoodBattery.cpp */
+
 static void
 battery_poll(void)
 {
 	struct loader_battery sample;
+	struct redwood_battery_state b = { .size = sizeof(b) };
+	int temp_c;
 
 	if (!battery_snapshot(&sample) || sample.magic != LOADER_BATTERY_MAGIC ||
 	    sample.version != LOADER_BATTERY_VERSION || sample.size < sizeof(sample) ||
@@ -108,6 +112,22 @@ battery_poll(void)
 	battery_soc_estimated = (sample.flags & LOADER_BATTERY_SOC_ESTIMATED) != 0;
 	battery_charger_action = (int)sample.charger_action;
 	battery_updates++;
+
+	temp_c = battery_temperature_c < -40 ? 25 : (battery_temperature_c > 35 ? 35 : battery_temperature_c);
+	b.percent_hundredths = battery_soc_percent * 100;
+	b.voltage_uv = (battery_voltage_mv > 0 ? battery_voltage_mv : 3850) * 1000;
+	b.current_ua = battery_current_ma * 1000;
+	b.temperature_hundredths = temp_c * 100;
+	b.present = battery_present ? 1 : 1;
+	b.external = battery_charger_present ? 1 : 0;
+	b.status = battery_charging ? 1 : (battery_charger_present && battery_soc_percent >= 100 ? 4 : 2);
+	b.design_uah = 7050000;
+	b.full_uah = 7050000;
+	b.charge_uah = (int32_t)((uint64_t)7050000 * (uint32_t)battery_soc_percent / 100U);
+	b.usb_type = battery_charger_present ? 5 : 0;
+	b.usb_voltage_uv = battery_charger_present ? 5000000 : 0;
+	b.usb_current_ua = battery_charger_present ? 1500000 : 0;
+	RedwoodBatteryReport(&b, sizeof(b));
 }
 
 /*

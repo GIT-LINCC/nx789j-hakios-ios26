@@ -160,12 +160,22 @@ hakios_soc_init(void)
 
 	const char *name = hakios_soc_read_device_type();
 	if (name == NULL) {
+		uint32_t fbw = 0, fbh = 0;
 		if (PE_parse_boot_argn("nx789j", NULL, 0) != 0)
 			name = "nx789j";
 		else if (PE_parse_boot_argn("dada", NULL, 0) != 0)
 			name = "dada";
 		else if (PE_parse_boot_argn("dodge", NULL, 0) != 0)
 			name = "dodge";
+		else if (PE_parse_boot_argn("fbwidth", &fbw, sizeof(fbw)) &&
+		    PE_parse_boot_argn("fbheight", &fbh, sizeof(fbh))) {
+			for (unsigned i = 0; i < sizeof(hakios_devices) / sizeof(hakios_devices[0]); i++) {
+				if (hakios_devices[i].panel_width == fbw && hakios_devices[i].panel_height == fbh) {
+					name = hakios_devices[i].name;
+					break;
+				}
+			}
+		}
 	}
 
 	if (name != NULL) {
