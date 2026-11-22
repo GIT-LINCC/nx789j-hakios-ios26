@@ -3650,28 +3650,30 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 		struct redwood_battery_state b = { .size = sizeof(b) };
 		uint32_t capacity = 0, status = 0, present = 0, volt = 0, curr = 0, temp = 0, usb = 0;
 		uint32_t usb_type = 0, usb_volt = 0, usb_curr = 0, charge = 0;
+		/* Standard Qualcomm SM8750 qcom_battmgr.c has no +1 Xiaomi property shift above 9: temp=12, chg=14, cyc=15, des=16, full=17. */
+		uint32_t off = dada ? 1u : 0u;
 		static uint32_t full, design, cycles;
 		bool good = battmgr_get(BATTMGR_BATTERY_GET, BATT_CAPACITY, &capacity) &&
 		    battmgr_get(BATTMGR_BATTERY_GET, BATT_STATUS, &status) &&
 		    battmgr_get(BATTMGR_BATTERY_GET, BATT_PRESENT, &present) &&
 		    battmgr_get(BATTMGR_BATTERY_GET, BATT_VOLT_NOW, &volt) &&
 		    battmgr_get(BATTMGR_BATTERY_GET, BATT_CURR_NOW, &curr) &&
-		    battmgr_get(BATTMGR_BATTERY_GET, BATT_TEMP, &temp) &&
+		    battmgr_get(BATTMGR_BATTERY_GET, BATT_TEMP - off, &temp) &&
 		    battmgr_get(BATTMGR_USB_GET, USB_ONLINE, &usb);
 
 		if (good) {
 			uint32_t cap = 35;
 			/* (what may be missing without harm, and the capacities and the cycles only now and then: they hardly change) */
-			(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_COUNTER, &charge);
+			(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_COUNTER - off, &charge);
 			if (usb) {
 				(void)battmgr_get(BATTMGR_USB_GET, USB_TYPE, &usb_type);
 				(void)battmgr_get(BATTMGR_USB_GET, USB_VOLT_NOW, &usb_volt);
 				(void)battmgr_get(BATTMGR_USB_GET, USB_CURR_NOW, &usb_curr);
 			}
 			if (round % 30 == 0 || full == 0) {
-				(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_FULL, &full);
-				(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_FULL_DESIGN, &design);
-				(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CYCLE_COUNT, &cycles);
+				(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_FULL - off, &full);
+				(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_FULL_DESIGN - off, &design);
+				(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CYCLE_COUNT - off, &cycles);
 			}
 			b.percent_hundredths = (int32_t)capacity;
 			b.voltage_uv = (int32_t)volt;

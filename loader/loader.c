@@ -6653,7 +6653,7 @@ fb_command(char *cmd)
 		} else if (starts_with(cmd, "reboot") || starts_with(cmd, "oem reboot")) {
 			fb_reply("OKAY", "");
 			BS->stall(200000);
-			ST->rt->reset_system(0 /* EfiResetCold */, 0, 0, NULL);
+			reboot();
 		} else {
 			fb_reply("FAIL", "unknown command");
 		}
@@ -6882,6 +6882,8 @@ efi_main(efi_handle image, efi_system_table *st)
 		}
 		if (PLAT == &platform_nx789j) {
 			ramoops_save_uefi_head();
+			/* Disarm XBL/ABL SDI + 0x01fd9000 dload cookie upfront so any WDT/NOC reset boots Android cleanly instead of ZTE Memorydump Mode. */
+			(void)nx789j_clear_dload_sdi();
 		} else if (PLAT == &platform_qemu_virt) {
 			ramfb_phone_screen();
 		}
