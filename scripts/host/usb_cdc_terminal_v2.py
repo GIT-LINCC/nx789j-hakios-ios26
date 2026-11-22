@@ -289,4 +289,4 @@ class ControlClient:
         r = self.request(0, 0, 'HELLO', timeout_s=timeout_s)
         if r['status'] != 'OK':
             raise RuntimeError(f'SXNU1 HELLO failed: {r}')
-        return r['session'], 1
+        return r['session'], int(r['kv'].get('last_seq', '0'), 16) + 1
