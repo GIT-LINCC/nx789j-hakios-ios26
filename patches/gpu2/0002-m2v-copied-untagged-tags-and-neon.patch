@@ -1,0 +1,242 @@
+From d1c5c9d0f7bf196e51775ad3591b90466b9e6b8c Mon Sep 17 00:00:00 2001
+From: root <root@DESKTOP-UT7HUOA.localdomain>
+Date: Sun, 22 Nov 2026 09:53:33 +0800
+Subject: [PATCH] perf(copied): cache TAG_BLOCK host tags for untagged copies
+ and add AArch64 NEON tag_neon
+
+---
+ crates/metal2vulkan-runtime/src/copied.rs | 162 +++++++++++++++++++++-
+ 1 file changed, 159 insertions(+), 3 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/copied.rs b/crates/metal2vulkan-runtime/src/copied.rs
+index a2767ea..5d910f2 100644
+--- a/crates/metal2vulkan-runtime/src/copied.rs
++++ b/crates/metal2vulkan-runtime/src/copied.rs
+@@ -367,6 +367,10 @@ struct Entry {
+     /// write the copy made it ([`CopiedBuffers::copy_in`]). Until then the copy holds them: only
+     /// copies in write it.
+     base: Option<Base>,
++    /// Per-[`TAG_BLOCK`] tags of the bytes the pages and the copy last agreed on while `base` is
++    /// `None`, kept in cached host RAM so `copy_in` never reads uncached write-combined GPU BO
++    /// mappings for unchanged blocks. Dropped once `base` is made.
++    untagged: Option<Box<[Tag]>>,
+     /// The process cannot write the pages: the GPU's writes to the copy are dropped, never merged
+     /// back.
+     drops_writes: bool,
+@@ -522,7 +526,15 @@ pub(crate) fn tag(block: &[u8; TAG_BLOCK]) -> Tag {
+         // SAFETY: the block's bytes; every x86-64 host has SSE2.
+         unsafe { x86::tag_sse2(block.as_ptr(), key()) }
+     }
+-    #[cfg(not(target_arch = "x86_64"))]
++    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
++    {
++        // SAFETY: the block's bytes; every AArch64 host has NEON.
++        unsafe { aarch64::tag_neon(block.as_ptr(), key()) }
++    }
++    #[cfg(not(any(
++        target_arch = "x86_64",
++        all(target_arch = "aarch64", target_endian = "little")
++    )))]
+     tag_portable(block)
+ }
+ 
+@@ -538,14 +550,69 @@ unsafe fn tag_in_place(from: *const u8, span: usize, scratch: &mut [u8; TAG_BLOC
+         // SAFETY: the caller's; every x86-64 host has SSE2.
+         return unsafe { x86::tag_sse2(from, key()) };
+     }
++    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
++    if span == TAG_BLOCK {
++        // SAFETY: the caller's; every AArch64 host has NEON.
++        return unsafe { aarch64::tag_neon(from, key()) };
++    }
+     // SAFETY: the caller's.
+     unsafe { read_block(from, span, scratch) };
+     tag(scratch)
+ }
+ 
++#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
++pub(crate) mod aarch64 {
++    use super::{Tag, KEY_WORDS, TAG_BLOCK};
++    use std::arch::aarch64::{
++        uint64x2_t, vaddq_u32, vaddq_u64, vaddvq_u64, vdupq_n_u64, vget_low_u32, vld1q_u32,
++        vld1q_u8, vmlal_high_u32, vmlal_u32, vreinterpretq_u32_u8,
++    };
++
++    /// [`tag`](super::tag) of the [`TAG_BLOCK`] bytes at `block` under `key`, read with unaligned
++    /// NEON byte loads (`vld1q_u8`).
++    ///
++    /// # Safety
++    ///
++    /// `block` is [`TAG_BLOCK`] bytes of mapped memory the host reads.
++    #[target_feature(enable = "neon")]
++    pub(crate) unsafe fn tag_neon(block: *const u8, key: &[u32; KEY_WORDS]) -> Tag {
++        let keys = key.as_ptr();
++        let (mut first0, mut first1): (uint64x2_t, uint64x2_t) =
++            (vdupq_n_u64(0), vdupq_n_u64(0));
++        let (mut second0, mut second1): (uint64x2_t, uint64x2_t) =
++            (vdupq_n_u64(0), vdupq_n_u64(0));
++        for stretch in 0..TAG_BLOCK / 32 {
++            // SAFETY: `block` holds 1024 bytes (`32 * 32`) read as `*const u8` (alignment 1);
++            // `keys` holds 260 aligned `u32` words (`8 * 31 + 8 + 4 = 260`).
++            let (low, high, low_key, high_key, next_key) = unsafe {
++                (
++                    vreinterpretq_u32_u8(vld1q_u8(block.add(32 * stretch))),
++                    vreinterpretq_u32_u8(vld1q_u8(block.add(32 * stretch + 16))),
++                    vld1q_u32(keys.add(8 * stretch)),
++                    vld1q_u32(keys.add(8 * stretch + 4)),
++                    vld1q_u32(keys.add(8 * stretch + 8)),
++                )
++            };
++            let low_first = vaddq_u32(low, low_key);
++            let high_first = vaddq_u32(high, high_key);
++            let low_second = vaddq_u32(low, high_key);
++            let high_second = vaddq_u32(high, next_key);
++
++            first0 = vmlal_u32(first0, vget_low_u32(low_first), vget_low_u32(high_first));
++            first1 = vmlal_high_u32(first1, low_first, high_first);
++            second0 = vmlal_u32(second0, vget_low_u32(low_second), vget_low_u32(high_second));
++            second1 = vmlal_high_u32(second1, low_second, high_second);
++        }
++        [
++            vaddvq_u64(vaddq_u64(first0, first1)),
++            vaddvq_u64(vaddq_u64(second0, second1)),
++        ]
++    }
++}
++
+ /// [`tag`] one word pair at a time: the host's answer where it has no SIMD form, and the
+ /// reference the SIMD form is tested against.
+-#[cfg(any(test, not(target_arch = "x86_64")))]
++#[allow(dead_code)]
+ pub(crate) fn tag_portable(block: &[u8; TAG_BLOCK]) -> Tag {
+     let key = key();
+     let (mut first, mut second) = ([0u64; 4], [0u64; 4]);
+@@ -1280,6 +1347,22 @@ impl CopiedBuffers {
+         let length = bytes.len();
+         // SAFETY: the copy is `length` bytes nothing else uses yet (the caller's).
+         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), copy.as_ptr(), length) };
++        let untagged = {
++            let blocks = length.div_ceil(TAG_BLOCK);
++            let mut tags = Vec::new();
++            if tags.try_reserve_exact(blocks).is_ok() {
++                let mut scratch = [0u8; TAG_BLOCK];
++                for index in 0..blocks {
++                    let at = index * TAG_BLOCK;
++                    let span = (length - at).min(TAG_BLOCK);
++                    // SAFETY: `span` bytes at `at` lie in `bytes`.
++                    tags.push(unsafe { tag_in_place(bytes.as_ptr().add(at), span, &mut scratch) });
++                }
++                Some(tags.into_boxed_slice())
++            } else {
++                None
++            }
++        };
+         // The copy holds the bytes from here on: no base until a command buffer may write it.
+         drop(bytes);
+         let id = self.next.fetch_add(1, Ordering::Relaxed);
+@@ -1289,6 +1372,7 @@ impl CopiedBuffers {
+             copy,
+             length,
+             base: None,
++            untagged,
+             drops_writes,
+             log: None,
+             keys: Vec::new(),
+@@ -1442,7 +1526,12 @@ impl CopiedBuffers {
+                     None => {
+                         // SAFETY: as above; the copy has no base, so no command buffer
+                         // committed writes it, and its copies in hold the copies' lock.
+-                        let tally = unsafe { copy_in_untagged(pages, copy, bytes) };
++                        let tally = match &mut entry.untagged {
++                            Some(tags) => unsafe {
++                                copy_in_untagged_tagged(pages, copy, length, tags, bytes)
++                            },
++                            None => unsafe { copy_in_untagged(pages, copy, bytes) },
++                        };
+                         started += tally.started;
+                         tally.written
+                     }
+@@ -1472,6 +1561,7 @@ impl CopiedBuffers {
+                         (self.base_host_bytes).fetch_add(base.host_bytes(), Ordering::Relaxed);
+                         (self.base_device_bytes).fetch_add(base.device_bytes(), Ordering::Relaxed);
+                         entry.base = Some(base);
++                        entry.untagged = None;
+                         made += 1;
+                     }
+                     None => refused += 1,
+@@ -1906,6 +1996,72 @@ const SPLIT_THREADS: usize = 8;
+ 
+ /// The fewest bytes of a copy each thread of a split comparison takes ([`split`],
+ /// [`copy_in_untagged`]): fewer than twice as many are compared on the calling thread alone.
++/// Compare untagged copies against cached host-RAM [`TAG_BLOCK`] tags instead of reading uncached
++/// write-combined GPU BO memory on every commit.
++///
++/// # Safety
++///
++/// `pages` and `copy` are mapped memory of `length` bytes, `tags` holds `length.div_ceil(TAG_BLOCK)`
++/// tags, `bytes` starts on a [`SYNC_BLOCK`] boundary inside `0..length`, and no other thread writes
++/// the copy's bytes.
++unsafe fn copy_in_untagged_tagged(
++    pages: NonNull<u8>,
++    copy: NonNull<u8>,
++    length: usize,
++    tags: &mut [Tag],
++    bytes: Range<usize>,
++) -> Tally {
++    let ends = Ends { pages, copy };
++    let (first, end) = (bytes.start / TAG_BLOCK, bytes.end.div_ceil(TAG_BLOCK));
++    // SAFETY: the caller's, for each run's own blocks.
++    split(&mut tags[first..end], first, |first, run_tags| Tally {
++        written: unsafe { copy_in_untagged_blocks(ends, length, first, run_tags) },
++        ..Tally::default()
++    })
++}
++
++/// [`copy_in_untagged_tagged`] over the blocks `first..first + tags.len()`.
++///
++/// # Safety
++///
++/// As [`copy_in_untagged_tagged`]'s, and no other thread reaches these blocks of the copy.
++unsafe fn copy_in_untagged_blocks(
++    ends: Ends,
++    length: usize,
++    first: usize,
++    tags: &mut [Tag],
++) -> u64 {
++    let (pages, copy) = (ends.pages.as_ptr(), ends.copy.as_ptr());
++    let mut written = 0u64;
++    let (mut now, mut was) = ([0u8; TAG_BLOCK], [0u8; TAG_BLOCK]);
++    for (offset, agreed) in tags.iter_mut().enumerate() {
++        let index = first + offset;
++        let at = index * TAG_BLOCK;
++        let span = (length - at).min(TAG_BLOCK);
++        // SAFETY: `span` bytes at `at` lie in `pages` (the caller's).
++        if unsafe { tag_in_place(pages.add(at), span, &mut now) } == *agreed {
++            continue;
++        }
++        // SAFETY: `span` bytes at `at` lie in both `pages` and `copy` (the caller's).
++        unsafe { read_block(pages.add(at), span, &mut now) };
++        let changed = tag(&now);
++        if changed == *agreed {
++            continue;
++        }
++        unsafe { std::ptr::copy_nonoverlapping(copy.add(at), was.as_mut_ptr(), span) };
++        let (fresh, held) = (&now[..span], &was[..span]);
++        if fresh != held {
++            written += fresh.iter().zip(held).filter(|(a, b)| a != b).count() as u64;
++            unsafe { std::ptr::copy_nonoverlapping(fresh.as_ptr(), copy.add(at), span) };
++        }
++        *agreed = changed;
++    }
++    written
++}
++
++#[cfg(all(target_vendor = "apple", not(test)))]
++pub(crate) const SPLIT_BYTES: usize = 16 << 20;
++#[cfg(any(not(target_vendor = "apple"), test))]
+ pub(crate) const SPLIT_BYTES: usize = 2 << 20;
+ 
+ /// The stack of each thread a split comparison starts ([`in_threads`]): a run's two blocks and
+-- 
+2.43.0
+

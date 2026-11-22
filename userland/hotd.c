@@ -2,6 +2,7 @@
  * /redwood/bin/hotd: High-speed USB hot-update, file transfer, exec & respring daemon for NX789J iOS 26.
  * Talks binary HOT1/HOTR protocol over /dev/redwood-usb (DWC3 Port 1).
  */
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -13,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
@@ -390,8 +392,12 @@ static void handle_revert(int fd, uint32_t seq, const uint8_t *p, uint32_t len)
         return;
     }
     char base[600];
-    snprintf(base, sizeof(base), "/private/preboot/redwood/%s", path + 9);
+    snprintf(base, sizeof(base), "/private/var/redwood-lib-orig/%s",
+             strncmp(path, "/redwood/lib/", 13) == 0 ? path + 13 : path + 9);
     struct stat st;
+    if (lstat(base, &st) < 0) {
+        snprintf(base, sizeof(base), "/private/preboot/redwood/%s", path + 9);
+    }
     if (lstat(base, &st) < 0) {
         int e = errno;
         send_text(fd, seq, (uint32_t)e, "baseline missing %s: %s", base, strerror(e));
@@ -598,11 +604,97 @@ static void handle_run(int fd, uint32_t seq, const uint8_t *p, uint32_t len)
     send_reply(fd, seq, 0, rep_buf, (uint32_t)used);
 }
 
+static int copy_tree_hot(const char *src_dir, const char *dst_dir)
+{
+    mkdir(dst_dir, 0755);
+    DIR *d = opendir(src_dir);
+    if (!d) return -1;
+    struct dirent *de;
+    uint8_t *buf = malloc(262144);
+    if (!buf) { closedir(d); return -1; }
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        char sp[512], dp[512];
+        snprintf(sp, sizeof(sp), "%s/%s", src_dir, de->d_name);
+        snprintf(dp, sizeof(dp), "%s/%s", dst_dir, de->d_name);
+        struct stat st;
+        if (lstat(sp, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            if (copy_tree_hot(sp, dp) != 0) { free(buf); closedir(d); return -1; }
+        } else if (S_ISLNK(st.st_mode)) {
+            char lnk[512] = {0};
+            ssize_t n = readlink(sp, lnk, sizeof(lnk) - 1);
+            if (n > 0) { unlink(dp); symlink(lnk, dp); }
+        } else if (S_ISREG(st.st_mode)) {
+            int rfd = open(sp, O_RDONLY);
+            int wfd = open(dp, O_WRONLY | O_CREAT | O_TRUNC, st.st_mode & 0777);
+            if (rfd < 0 || wfd < 0) {
+                if (rfd >= 0) close(rfd);
+                if (wfd >= 0) close(wfd);
+                free(buf); closedir(d); return -1;
+            }
+            ssize_t r;
+            while ((r = read(rfd, buf, 262144)) > 0) {
+                ssize_t off = 0;
+                while (off < r) {
+                    ssize_t w = write(wfd, buf + off, (size_t)(r - off));
+                    if (w <= 0) break;
+                    off += w;
+                }
+            }
+            fchmod(wfd, st.st_mode & 0777);
+            close(rfd);
+            close(wfd);
+        }
+    }
+    free(buf);
+    closedir(d);
+    return 0;
+}
+
+static void mirror_symlinks_hot(const char *src_dir, const char *dst_dir)
+{
+    mkdir(dst_dir, 0755);
+    DIR *d = opendir(src_dir);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        char sp[512], dp[512];
+        snprintf(sp, sizeof(sp), "%s/%s", src_dir, de->d_name);
+        snprintf(dp, sizeof(dp), "%s/%s", dst_dir, de->d_name);
+        struct stat st;
+        if (lstat(sp, &st) == 0 && S_ISDIR(st.st_mode)) {
+            mirror_symlinks_hot(sp, dp);
+        } else {
+            unlink(dp);
+            symlink(sp, dp);
+        }
+    }
+    closedir(d);
+}
+
+static void ensure_writable_redwood_lib(void)
+{
+    int tfd = open("/redwood/lib/.hot_probe", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (tfd >= 0) {
+        close(tfd);
+        unlink("/redwood/lib/.hot_probe");
+        return;
+    }
+    if (errno != EROFS) return;
+    if (copy_tree_hot("/redwood/lib", "/private/var/redwood-lib-orig") != 0) return;
+    if (mount("ramfs", "/redwood/lib", 0, NULL) != 0) return;
+    mirror_symlinks_hot("/private/var/redwood-lib-orig", "/redwood/lib");
+    klog("hotd: mounted writable ramfs overlay on /redwood/lib\n");
+}
+
 int main(void)
 {
     signal(SIGPIPE, SIG_IGN);
     crc32_init();
     start_time = time(NULL);
+    ensure_writable_redwood_lib();
     klog("hotd: starting (pid=%d, dev=%s)\n", (int)getpid(), HOT_DEV_PATH);
 
     for (;;) {
