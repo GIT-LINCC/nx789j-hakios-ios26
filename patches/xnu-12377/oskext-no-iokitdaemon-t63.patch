@@ -1,0 +1,24 @@
+--- a/libkern/c++/OSKext.cpp
++++ b/libkern/c++/OSKext.cpp
+@@ -1623,14 +1623,13 @@
+ bool
+ OSKext::iokitDaemonAvailable(void)
+ {
+-#if XNU_TARGET_OS_XR || XNU_TARGET_OS_BRIDGE
+-	int notused;
+-	if (PE_parse_boot_argn("-restore", &notused, sizeof(notused))) {
+-		return false;
+-	}
+-#endif /* XNU_TARGET_OS_XR || XNU_TARGET_OS_BRIDGE */
+-
+-	return driverkitEnabled();
++	/*
++	 * hakios / static-driver iOS environment has no kernelmanagerd / IOKit daemon.
++	 * Returning true leaks IOService::getServiceRoot()->adjustBusy(1) in
++	 * StartIOKitMatching(), stalling configd's InterfaceNamer on IOServiceWaitQuiet
++	 * for the full 240 s timeout before creating en0's Wi-Fi DHCP service.
++	 */
++	return false;
+ }
+ 
+ /*********************************************************************

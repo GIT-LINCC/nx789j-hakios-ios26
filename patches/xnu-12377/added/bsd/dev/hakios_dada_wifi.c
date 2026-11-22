@@ -3359,6 +3359,27 @@ hakios_dada_wifi_coex(void)
 }
 
 /*
+ * HTT extended firmware statistics (nw_wifi_htt_stats: 37/8/5/45/15), boot-arg dadawifi_httstats=1 (default 0).
+ * On NX789J's peach (WLAN.GNG.1.0-03392.3), HTT_EXT_STATS 37 (RING_IF_INFO) sent by heartbeat() 10 s after
+ * association triggers a deterministic firmware fatal error -> MHI_CB_EE_RDDM. Keep disabled by default.
+ */
+int hakios_dada_wifi_htt_stats(void);
+
+int
+hakios_dada_wifi_htt_stats(void)
+{
+	static int32_t on = -1;
+
+	if (on < 0) {
+		uint32_t v = 0;
+
+		(void)PE_parse_boot_argn("dadawifi_httstats", &v, sizeof(v));
+		on = v != 0 ? 1 : 0;
+	}
+	return on;
+}
+
+/*
  * At the hang (tools/mk-ath12k.sh 29), boot-arg dadawifi_solrddm=1: host SOL (gpio202, the cnss node's wlan-host-sol-gpio)
  * driven high, which makes the firmware crash and dump (cnss_pci_assert_host_sol); dev SOL (gpio203) watched for its answer.
  * The dump is read by rddm_scan() once MHI says RDDM. True: done (no restart).

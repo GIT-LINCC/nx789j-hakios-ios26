@@ -1,6 +1,8 @@
+diff --git a/bsd/kern/kern_proc.c b/bsd/kern/kern_proc.c
+index dfb3a45..2e20bf8 100644
 --- a/bsd/kern/kern_proc.c
 +++ b/bsd/kern/kern_proc.c
-@@ -3921,19 +3921,29 @@
+@@ -3921,19 +3921,29 @@ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user
  		}
  
  		void* osent = csblob_os_entitlements_get(blob);
@@ -39,7 +41,7 @@
  		goto out;
  	}
  	case CS_OPS_DER_ENTITLEMENTS_BLOB: {
-@@ -3965,9 +3975,15 @@
+@@ -3965,9 +3975,23 @@ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user
  					start = transmuted;
  					length = (size_t)ntohl(transmuted->length);
  				} else {
@@ -49,6 +51,14 @@
  					goto out;
  				}
  			} else {
++				extern int miniamfi_copy_der_entitlements(struct proc *proc, void **out_start, size_t *out_length);
++				void *synth = NULL;
++				size_t synth_len = 0;
++				if (miniamfi_copy_der_entitlements(pt, &synth, &synth_len) == 0 && synth != NULL) {
++					error = csops_copy_token(synth, synth_len, usize, uaddr);
++					kfree_data(synth, synth_len);
++					goto out;
++				}
 +				if (error == 0) {
 +					error = EINVAL;
 +				}
