@@ -3388,11 +3388,10 @@ hakios_dada_wifi_htt_stats(void)
 }
 
 /*
- * Disable asynchronous SBS on Xiaomi/OnePlus peach boards whose vendor INI sets enable_sbs=0
- * (yzddmr6/linux-sm8750-piano 658c139dd9). On NX789J, /vendor/etc/wifi/peach_v2/WCNSS_qcom_cfg.ini
- * explicitly comments out "#enable_sbs=0" ("#zte remove") and sets "enable_sbs=1" ("#enable sbs for hbs");
- * clearing ASYNC_SBS on NX789J causes peach_v2 to assert DEV_SOL=1 on 5 GHz TX.
- * Default: 0 on NX789J (keep enable_sbs=1 unless dadawifi_nosbs=1), 1 on other boards (unless dadawifi_sbs=1).
+ * Disable asynchronous SBS when ath12k operates peach (QCC2072/WCN7860) in single_pdev_only
+ * hw_mode 1 (DBS) (yzddmr6/linux-sm8750-piano 658c139dd9). Leaving ASYNC_SBS (BIT(26)) set in
+ * DBS single-pdev mode deadlocks WMI_VDEV_SET_PARAM_CMDID during scan vdev creation (proven in trial-66).
+ * Default: 1 (disable async SBS); boot-arg dadawifi_sbs=1 keeps firmware default.
  */
 int hakios_dada_wifi_no_async_sbs(void);
 
@@ -3402,17 +3401,12 @@ hakios_dada_wifi_no_async_sbs(void)
 	static int32_t no_sbs = -1;
 
 	if (no_sbs < 0) {
-		uint32_t sbs = 0, nosbs = 0;
+		uint32_t sbs = 0;
 
 		(void)PE_parse_boot_argn("dadawifi_sbs", &sbs, sizeof(sbs));
-		(void)PE_parse_boot_argn("dadawifi_nosbs", &nosbs, sizeof(nosbs));
-		if (is_nx789j_board()) {
-			no_sbs = nosbs != 0 ? 1 : 0;
-		} else {
-			no_sbs = sbs == 0 ? 1 : 0;
-		}
-		say("ath12k: async SBS is %s (nx789j=%d)\n", no_sbs ? "DISABLED" : "ENABLED (as NX789J peach_v2 INI)",
-		    is_nx789j_board() ? 1 : 0);
+		no_sbs = sbs == 0 ? 1 : 0;
+		say("ath12k: async SBS is %s (dadawifi_sbs)\n",
+		    no_sbs ? "DISABLED (single_pdev DBS mode)" : "left enabled");
 	}
 	return no_sbs;
 }

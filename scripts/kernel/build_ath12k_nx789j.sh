@@ -246,8 +246,13 @@ patch_file("gen/ath12k-src/mac.c", [
         '\t\tif (ret) ath12k_warn(ab, "sar txpower limit: %d\\n", ret);\n'
         "\t\tar->txpower_limit_2g = ar->txpower_limit_5g = (1u << 8) | (u32)sar;\n"
         "\t  } }",
-        "\t/* Plain reason-0 board TX power limit applied in ath12k_mac_txpower_recalc (upstream 78b68e13b1; no REASON_SAR after CBC) */\n"
-        "\tar->txpower_limit_2g = ar->txpower_limit_5g = 0;",
+        "\t{ extern int hakios_dada_wifi_sar(void); int sar = hakios_dada_wifi_sar();\t/* plain reason-0 TX power cap (upstream 78b68e13b1; no REASON_SAR after CBC) */\n"
+        "\t  if (sar > 0) {\n"
+        "\t\tret = ath12k_wmi_pdev_set_param(ar, WMI_PDEV_PARAM_TXPOWER_LIMIT2G, (u32)sar, pdev->pdev_id);\n"
+        "\t\tif (!ret) ret = ath12k_wmi_pdev_set_param(ar, WMI_PDEV_PARAM_TXPOWER_LIMIT5G, (u32)sar, pdev->pdev_id);\n"
+        '\t\tif (ret) ath12k_warn(ab, "plain txpower limit: %d\\n", ret);\n'
+        "\t\tar->txpower_limit_2g = ar->txpower_limit_5g = (u32)sar;\n"
+        "\t  } }",
     ),
     (
         "\targ.min_power = 0;\n"
@@ -274,6 +279,10 @@ patch_file("gen/src/nw_sta.c", [
     (
         "g_vif->bss_conf.txpower = ch->max_power;",
         "{ extern int hakios_dada_wifi_sar(void); int sar = hakios_dada_wifi_sar(); int lim = sar > 0 ? sar / 2 : ch->max_power; g_vif->bss_conf.txpower = ch->max_power > lim ? lim : ch->max_power; }",
+    ),
+    (
+        "  struct ieee80211_tx_control ctl = { .sta = is_multicast_ether_addr(e) ? 0 : C.sta };",
+        "  struct ieee80211_tx_control ctl = { .sta = C.sta };",
     ),
 ])
 print("ATH12K_PATCHES_APPLIED_OK")

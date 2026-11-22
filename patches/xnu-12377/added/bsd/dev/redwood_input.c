@@ -10,6 +10,7 @@
 #include <sys/errno.h>
 #include <sys/proc.h>
 #include <sys/redwood_input.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/uio.h>
 #include <pexpert/pexpert.h>
@@ -209,6 +210,25 @@ static const struct cdevsw touch_cdevsw = {
 	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
 };
 
+static int
+sysctl_hakios_reboot SYSCTL_HANDLER_ARGS
+{
+	#pragma unused(oidp, arg1, arg2)
+	int val = 0;
+	int error = sysctl_handle_int(oidp, &val, 0, req);
+
+	if (error == 0 && req->newptr != USER_ADDR_NULL && val != 0 && exit_call != NULL) {
+		uint64_t deadline;
+
+		clock_interval_to_deadline(150, NSEC_PER_MSEC, &deadline);
+		thread_call_enter_delayed(exit_call, deadline);
+	}
+	return error;
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, hakios_reboot, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_hakios_reboot, "I", "Trigger graceful return to Android bootloader");
+
 void
 redwood_input_init(void)
 {
@@ -218,6 +238,7 @@ redwood_input_init(void)
 		printf("redwood-touch: cannot create the device\n");
 	}
 	exit_call = thread_call_allocate(exit_hold_elapsed, NULL);
+	sysctl_register_oid(&sysctl__kern_hakios_reboot);
 	redwood_ufs_init();
 	redwood_cpufreq_init();
 	redwood_virtio_input_init();
