@@ -807,6 +807,9 @@ int qcom_usb_debug_init(void)
     uint64_t flags, frequency, ctr;
     uint64_t dma_device;
     int enabled = 0, ret = 0;
+#if QUD_SM8750_PHY_WAKE
+    int sm8750_phy_woken = 0;
+#endif
     QUSB_RESULT result;
     QUSB_DOMAIN_RESULT domain_result;
     QUSB_INHERITED inherited;
@@ -933,6 +936,24 @@ int qcom_usb_debug_init(void)
     }
     diag_checkpoint(QCOM_USB_DEBUG_DIAG_INSPECT);
     result = QcomUsbInspectInherited(physical_read, 0, &inherited);
+#if QUD_SM8750_PHY_WAKE
+    if (result == QusbPowerDomainOff || result == QusbClockOff || result == QusbResetAsserted ||
+        (result == QusbQualified && (((inherited.gctl >> 12) & 3u) != 2u))) {
+        QCOM_SM8750_PHY_DIAG wake_diag;
+        int wake_res = sm8750_wake_phy(flags, &wake_diag);
+        native.status.prepare_result = (uint32_t)wake_res;
+        native.status.prepare_stage = wake_diag.stage;
+        native.status.prepare_readback = wake_res ? wake_diag.last_readback : wake_diag.final_pipe_cbcr;
+        if (wake_res != QSM8750_PHY_OK) {
+            native.status.trace_a = (uint32_t)wake_diag.suberror;
+            native.status.trace_b = wake_diag.init_ss_pcs;
+            fail(QCOM_USB_DEBUG_PREPARE_FAILED, -wake_res);
+            goto out;
+        }
+        sm8750_phy_woken = 1;
+        result = QcomUsbInspectInherited(physical_read, 0, &inherited);
+    }
+#endif
     native.status.qcom_result = (uint32_t)result;
     native.status.trace_a = inherited.gctl;
     native.status.trace_b = inherited.gsnpsid;
@@ -1090,7 +1111,7 @@ int qcom_usb_debug_init(void)
         native.status.dma_mode = QCOM_USB_DEBUG_DMA_PRIVATE_TRANSLATED;
     }
 #if QUD_SM8750_PHY_WAKE
-    {
+    if (!sm8750_phy_woken) {
         QCOM_SM8750_PHY_DIAG wake_diag;
         int wake_res = sm8750_wake_phy(flags, &wake_diag);
         native.status.prepare_result = (uint32_t)wake_res;

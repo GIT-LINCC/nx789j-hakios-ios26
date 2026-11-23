@@ -559,7 +559,7 @@ static int configure_qscratch_and_core(struct phy_ctx *c)
     c->p->delay_us(c->p->cookie, 100u);
     if (!set_mask32(c, QUD_SM8750_QSCRATCH_BASE + QSCRATCH_OFF_HS_PHY_CTRL, 0x100u, 0u) ||
         !set_mask32(c, QUD_SM8750_QSCRATCH_BASE + QSCRATCH_OFF_GEN_CFG, 0u, 0x2u) ||
-        !set_mask32(c, QUD_SM8750_DWC3_BASE + DWC3_OFF_GCTL, 0u, 0x1u) ||
+        !set_mask32(c, QUD_SM8750_DWC3_BASE + DWC3_OFF_GCTL, 3u << 12, (2u << 12) | 0x1u) ||
         !set_mask32(c, QUD_SM8750_DWC3_BASE + DWC3_OFF_GUSB3PIPECTL0, 0u, 0x08000400u) ||
         !set_mask32(c, QUD_SM8750_DWC3_BASE + DWC3_OFF_DEV_AUX, 0xffu, 0x5u) ||
         !set_mask32(c, QUD_SM8750_DWC3_BASE + DWC3_OFF_DEV_AUX, 0xff0000u, 0x60000u) ||
@@ -584,10 +584,31 @@ QCOM_SM8750_PHY_RESULT QcomSm8750UsbPhyWake(const QCOM_SM8750_PHY_PLATFORM *plat
         ctx.diag->stage = QSM8750_PHY_ERR_ARG;
         return QSM8750_PHY_ERR_ARG;
     }
+    if (!enable_power_rails(&ctx) ||
+        !enable_clocks_and_resets(&ctx)) {
+        return (QCOM_SM8750_PHY_RESULT)ctx.diag->stage;
+    }
     if (!rd32(&ctx, QUD_SM8750_DWC3_BASE + DWC3_OFF_DCTL, &dctl) ||
         !rd32(&ctx, QUD_SM8750_DWC3_BASE + DWC3_OFF_DSTS, &dsts)) {
         ctx.diag->stage = QSM8750_PHY_ERR_IO;
         return QSM8750_PHY_ERR_IO;
+    }
+    if (dctl & DWC3_DCTL_RUN_STOP) {
+        if (!wr32(&ctx, QUD_SM8750_DWC3_BASE + DWC3_OFF_DCTL, dctl & ~DWC3_DCTL_RUN_STOP)) {
+            ctx.diag->stage = QSM8750_PHY_ERR_IO;
+            return QSM8750_PHY_ERR_IO;
+        }
+        for (unsigned i = 0; i < 500u; ++i) {
+            if (!rd32(&ctx, QUD_SM8750_DWC3_BASE + DWC3_OFF_DSTS, &dsts)) {
+                ctx.diag->stage = QSM8750_PHY_ERR_IO;
+                return QSM8750_PHY_ERR_IO;
+            }
+            if (dsts & DWC3_DSTS_DEVCTRLHLT) {
+                break;
+            }
+            platform->delay_us(platform->cookie, 10u);
+        }
+        (void)rd32(&ctx, QUD_SM8750_DWC3_BASE + DWC3_OFF_DCTL, &dctl);
     }
     if ((dctl & DWC3_DCTL_RUN_STOP) || !(dsts & DWC3_DSTS_DEVCTRLHLT)) {
         ctx.diag->stage = QSM8750_PHY_ERR_NOT_HALTED;
@@ -600,9 +621,7 @@ QCOM_SM8750_PHY_RESULT QcomSm8750UsbPhyWake(const QCOM_SM8750_PHY_PLATFORM *plat
     (void)rd32(&ctx, QUD_SM8750_SS_PHY_BASE + QMP_OFF_PCS_STATUS, &ctx.diag->init_ss_pcs);
     (void)rd32(&ctx, QUD_SM8750_GCC_BASE + GCC_PIPE_CBCR, &ctx.diag->init_pipe_cbcr);
 
-    if (!enable_power_rails(&ctx) ||
-        !enable_clocks_and_resets(&ctx) ||
-        !init_m31_hs_phy(&ctx) ||
+    if (!init_m31_hs_phy(&ctx) ||
         !init_qmp_ss_phy(&ctx) ||
         !configure_qscratch_and_core(&ctx)) {
         return (QCOM_SM8750_PHY_RESULT)ctx.diag->stage;

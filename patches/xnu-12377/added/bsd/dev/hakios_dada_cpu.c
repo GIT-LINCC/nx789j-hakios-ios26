@@ -746,9 +746,12 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 		gpu_low = GPU_LOW;
 	}
 	if (!memlat_running) {
+		uint32_t wifi_on = 0;
+
+		PE_parse_boot_argn("dadawifi", &wifi_on, sizeof(wifi_on));
 		PE_parse_boot_argn("dadaddr", &ddr_active_ib, sizeof(ddr_active_ib));
 		PE_parse_boot_argn("dadaddr_idle", &ddr_idle_ib, sizeof(ddr_idle_ib));
-		ddr_dynamic = ddr_active_ib != 0 && ddr_idle_ib < ddr_active_ib;
+		ddr_dynamic = wifi_on == 0 && ddr_active_ib != 0 && ddr_idle_ib < ddr_active_ib;
 	}
 	if (therm_split) {
 		gpu_high = gpu_speeds > 1 ? gpu_speeds - 1 : GPU_HIGH;
