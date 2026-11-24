@@ -21,10 +21,22 @@ export XNU_SDK_PATH="$SDK"
 export LC_ALL=C
 
 SRC="$REPO_WIN/patches/xnu-12377"
+cp -f "$SRC/added/bsd/sys/redwood_audio.h" "$XNU/bsd/sys/redwood_audio.h"
+cp -f "$SRC/added/bsd/dev/redwood_audio.c" "$XNU/bsd/dev/redwood_audio.c"
 cp -f "$SRC/added/bsd/dev/redwood_torch.c" "$XNU/bsd/dev/redwood_torch.c"
 cp -f "$SRC/added/bsd/dev/redwood_haptic.c" "$XNU/bsd/dev/redwood_haptic.c"
 cp -f "$SRC/added/bsd/dev/redwood_speaker.c" "$XNU/bsd/dev/redwood_speaker.c"
 cp -f "$SRC/added/bsd/dev/hakios_dada_audio.c" "$XNU/bsd/dev/hakios_dada_audio.c"
+
+# Build updated RedwoodAudio.driver (CoreAudio host clock 24 MHz -> 19.2 MHz + Raw clock algorithm)
+IOS_SDK="$BASE/sdk/iPhoneOS.sdk"
+xnu-clang -arch arm64e -isysroot "$IOS_SDK" -O1 -bundle \
+  -I"$SRC/added/bsd/sys" -framework CoreFoundation \
+  -o "$BASE/tmp_test/RedwoodAudio" \
+  "$REPO_WIN/userland/audio_plugin.c"
+codesign -f -s - "$BASE/tmp_test/RedwoodAudio"
+codesign -v "$BASE/tmp_test/RedwoodAudio"
+echo "REDWOOD_AUDIO_PLUGIN_OK sha256=$(sha256sum "$BASE/tmp_test/RedwoodAudio" | awk '{print $1}')"
 
 rm -f \
   "$OBJ/mach.development.bcm2837" \
@@ -61,7 +73,7 @@ echo "KERNEL_T97_OK sha256=$(sha256sum "$BASE/out/mach.development.bcm2837" | aw
 
 echo "=== Symbol check ==="
 /opt/unixnu-linux/CommandLineTools/usr/bin/nm "$BASE/out/mach.development.bcm2837" \
-  | grep -E "redwood_speaker_init|redwood_speaker_prepare|redwood_speaker_audio_stats_set|sysctl_nx789j_speaker_stats|hakios_dada_audio_init" \
+  | grep -E "redwood_speaker_init|redwood_speaker_prepare|redwood_speaker_audio_stats_set|sysctl_nx789j_speaker_stats|hakios_dada_audio_init|audio_set_host_clock|nx_amp_watcher_thread" \
   | head -n 20
 
 python3 "$REPO_WIN/scripts/pack/pack_trial97.py" --mode "$MODE"

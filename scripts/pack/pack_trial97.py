@@ -43,6 +43,7 @@ HAPTIC_RAM_BIN = PERIPH_DUMP / "haptic_ram.bin"
 AW882XX_ACF_BIN = PERIPH_DUMP / "aw882xx_acf.bin"
 AID8021_SRC = STAGE2 / "trial-96/AID8021"
 INJECT26_T96 = BASE / "tmp_test/libredwood26_t96.dylib"
+REDWOOD_AUDIO_BIN = BASE / "tmp_test/RedwoodAudio"
 OUT_DIR = STAGE2 / "trial-97-input"
 
 UNUSED_LEGACY_DYLIBS = (
@@ -134,6 +135,7 @@ def main():
     assert AW882XX_ACF_BIN.is_file(), f"missing {AW882XX_ACF_BIN}"
     assert AID8021_SRC.is_dir(), f"missing {AID8021_SRC}"
     assert INJECT26_T96.is_file(), f"missing {INJECT26_T96}"
+    assert REDWOOD_AUDIO_BIN.is_file(), f"missing {REDWOOD_AUDIO_BIN}"
 
     # Verify genuine NX789J haptic_ram.bin & aw882xx_acf.bin before packing
     hraw = HAPTIC_RAM_BIN.read_bytes()
@@ -152,9 +154,11 @@ def main():
     shutil.copy2(AW882XX_ACF_BIN, STAGE_T97 / "fw/aw882xx_acf.bin")
     os.chmod(STAGE_T97 / "fw/aw882xx_acf.bin", 0o644)
 
-    # Install libredwood26.dylib (native SpringBoard haptics enabled)
+    # Install libredwood26.dylib (native SpringBoard haptics enabled) & updated RedwoodAudio.driver
     shutil.copy2(INJECT26_T96, STAGE_T97 / "lib/libredwood26.dylib")
     os.chmod(STAGE_T97 / "lib/libredwood26.dylib", 0o755)
+    shutil.copy2(REDWOOD_AUDIO_BIN, STAGE_T97 / "lib/RedwoodAudio.driver/RedwoodAudio")
+    os.chmod(STAGE_T97 / "lib/RedwoodAudio.driver/RedwoodAudio", 0o755)
 
     reclaimed = 0
     for dead_rel in UNUSED_LEGACY_DYLIBS:

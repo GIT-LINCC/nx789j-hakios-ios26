@@ -107,6 +107,7 @@ extern void redwood_speaker_audio_stats_set(uint32_t periods, uint32_t refused, 
 #define CMD_OFFSET              0xc000          /* out-of-band command payloads (after the periods) */
 #define IN_FLIGHT               4               /* 80 ms ahead of the DSP */
 #define RING_FRAMES             (RATE / 2)      /* what iOS has written and the DSP not yet taken: half a second */
+#define RING_PREFILL            (2 * PERIOD_FRAMES) /* 40 ms jitter buffer before draining to DSP */
 #define QUIET_PERIODS           (5 * RATE / PERIOD_FRAMES)      /* the amplifiers off after 5 s of silence */
 
 static vm_offset_t smmu;
@@ -620,6 +621,13 @@ send_period(uint32_t slot)
 /* what iOS has written, until the DSP takes it */
 static int16_t *ring;
 static uint32_t ring_head, ring_tail;   /* frames, written at head, taken at tail (free running) */
+static bool ring_primed;                /* true once RING_PREFILL frames accumulated (or flush timeout) */
+static uint32_t ring_empty_periods;     /* consecutive empty periods after primed -> re-arm prefill */
+static volatile uint32_t ring_underruns;/* mid-stream partial drains of audible audio */
+static uint64_t ring_last_write;        /* mach_absolute_time() of most recent sink() write */
+static volatile uint64_t last_sound_time; /* mach_absolute_time() of most recent non-silent write */
+static uint64_t prefill_flush_ticks;    /* 40 ms flush timeout for short standalone writes */
+static volatile bool nx_watcher_stop;
 static LCK_GRP_DECLARE(daudio_group, "dada audio");
 static LCK_SPIN_DECLARE(ring_lock, &daudio_group);
 
@@ -627,7 +635,16 @@ static uint32_t
 sink(const int16_t *frames, uint32_t count)
 {
 	uint32_t taken = 0;
+	bool has_sound = false;
+	uint64_t now;
 
+	for (uint32_t i = 0; i < count * CHANNELS; i++) {
+		if (frames[i] > 8 || frames[i] < -8) {
+			has_sound = true;
+			break;
+		}
+	}
+	now = mach_absolute_time();
 	lck_spin_lock(&ring_lock);
 	while (taken < count && ring_head - ring_tail < RING_FRAMES) {
 		uint32_t at = ring_head % RING_FRAMES;
@@ -637,33 +654,72 @@ sink(const int16_t *frames, uint32_t count)
 		ring_head++;
 		taken++;
 	}
+	if (taken > 0) {
+		ring_last_write = now;
+	}
 	lck_spin_unlock(&ring_lock);
+	if (has_sound) {
+		last_sound_time = now;
+	}
 	return taken;
 }
 
-/* a period from the ring (silence where it runs short): true if it is not silence */
+/* a period from the ring (pre-filled before drain; silence where it runs short): true if it is not silence */
 static bool
 fill_period(uint32_t slot)
 {
 	volatile int16_t *out = (volatile int16_t *)(buffer + slot * PERIOD_BYTES);
+	uint32_t take = 0;
 	bool loud = false;
+	uint64_t now = mach_absolute_time();
 
 	lck_spin_lock(&ring_lock);
-	for (uint32_t i = 0; i < PERIOD_FRAMES; i++) {
-		int16_t l = 0, r = 0;
+	{
+		uint32_t avail = ring_head - ring_tail;
 
-		if (ring_tail != ring_head) {
-			uint32_t at = ring_tail % RING_FRAMES;
-
-			l = ring[2 * at];
-			r = ring[2 * at + 1];
-			ring_tail++;
+		if (!ring_primed) {
+			if (avail >= RING_PREFILL ||
+			    (avail > 0 && prefill_flush_ticks != 0 && now >= ring_last_write &&
+			    now - ring_last_write >= prefill_flush_ticks)) {
+				ring_primed = true;
+				ring_empty_periods = 0;
+			}
 		}
-		period_pcm[2 * i] = l;
-		period_pcm[2 * i + 1] = r;
-		loud |= (l > 8 || l < -8 || r > 8 || r < -8);
+		if (ring_primed) {
+			if (avail == 0) {
+				ring_empty_periods++;
+				if (ring_empty_periods >= 2) {
+					ring_primed = false;
+				}
+			} else {
+				ring_empty_periods = 0;
+				take = avail < PERIOD_FRAMES ? avail : PERIOD_FRAMES;
+				for (uint32_t i = 0; i < take; i++) {
+					uint32_t at = ring_tail % RING_FRAMES;
+
+					period_pcm[2 * i] = ring[2 * at];
+					period_pcm[2 * i + 1] = ring[2 * at + 1];
+					ring_tail++;
+				}
+			}
+		}
 	}
 	lck_spin_unlock(&ring_lock);
+	for (uint32_t i = take; i < PERIOD_FRAMES; i++) {
+		period_pcm[2 * i] = 0;
+		period_pcm[2 * i + 1] = 0;
+	}
+	for (uint32_t i = 0; i < take; i++) {
+		int16_t l = period_pcm[2 * i], r = period_pcm[2 * i + 1];
+
+		if (l > 8 || l < -8 || r > 8 || r < -8) {
+			loud = true;
+			break;
+		}
+	}
+	if (take > 0 && take < PERIOD_FRAMES && loud) {
+		ring_underruns++;
+	}
 	if (nx_aw88261) {
 		/* Always run redwood_guard (200 Hz HPF + 0.2s/3s/60s RMS + peak + monitor limiters) */
 		redwood_guard_process(period_pcm, PERIOD_FRAMES);
@@ -700,66 +756,121 @@ wait_done(uint32_t ms)
 	(void)tsleep(&done_event, PZERO, "daudio", MAX(1, (int)(ms * hz / 1000)));
 }
 
+/*
+ * Dedicated AW88261 amplifier watcher thread (modeled on redwood_sound.c:watch):
+ * keeps all I2C amp start/stop/volume/health/monitor calls off feeder() so DSP periods
+ * are never stalled, and powers the amps on during the 40 ms pre-fill + 80 ms DSP queue
+ * before the first audible sample reaches the I2S pins.
+ */
 static void
-feeder(void)
+nx_amp_watcher_thread(void *arg __unused, wait_result_t wr_ __unused)
 {
-	uint32_t next = 0, quiet_limit = nx_aw88261 ? (3 * RATE / PERIOD_FRAMES) : QUIET_PERIODS;
-	uint32_t quiet = quiet_limit, reported = 0;
 	bool amps_on = false, given_up = false, muted = false;
 	uint32_t extra = 0, vol_gen = 0, monitor = 0, mon_looks = 0;
-	uint64_t last_report = mach_absolute_time(), last_health = 0, last_mon = 0, now, interval, health_int, mon_int;
+	uint64_t last_health = 0, last_mon = 0;
+	uint64_t start_window, quiet_window, health_int, mon_int;
 
-	nanoseconds_to_absolutetime(10ull * NSEC_PER_SEC, &interval);
+	nanoseconds_to_absolutetime(200ull * NSEC_PER_MSEC, &start_window);
+	nanoseconds_to_absolutetime(3000ull * NSEC_PER_MSEC, &quiet_window);
 	nanoseconds_to_absolutetime(200ull * NSEC_PER_MSEC, &health_int);
 	nanoseconds_to_absolutetime(1000ull * NSEC_PER_MSEC, &mon_int);
-	for (;;) {
-		if (nx_aw88261) {
-			uint32_t ex_now = 0, gen_now = 0;
-			bool mut_now = false;
+	redwood_guard_attenuation(nx_below);
 
-			if (redwood_audio_volume(&ex_now, &mut_now, &gen_now) && gen_now != vol_gen) {
-				vol_gen = gen_now;
-				extra = ex_now;
-				muted = mut_now;
-				say("sound: iOS volume update: %s%u.%03u dB below cap (%u.%03u dB under Android)\n",
-				    muted ? "muted; " : "", extra / 8, extra % 8 * 125, (nx_below + extra) / 8,
-				    (nx_below + extra) % 8 * 125);
-				if (muted) {
+	while (!nx_watcher_stop) {
+		uint32_t ex_now = 0, gen_now = 0;
+		bool mut_now = false;
+		uint64_t now = mach_absolute_time();
+		uint64_t sounded = last_sound_time;
+
+		if (redwood_audio_volume(&ex_now, &mut_now, &gen_now) && gen_now != vol_gen) {
+			vol_gen = gen_now;
+			extra = ex_now;
+			muted = mut_now;
+			say("sound: iOS volume update: %s%u.%03u dB below cap (%u.%03u dB under Android)\n",
+			    muted ? "muted; " : "", extra / 8, extra % 8 * 125, (nx_below + extra) / 8,
+			    (nx_below + extra) % 8 * 125);
+			if (muted) {
+				redwood_guard_attenuation(REDWOOD_GUARD_SILENT);
+				if (amps_on) {
+					redwood_speaker_stop();
+					amps_on = false;
+				}
+			} else if (amps_on && !given_up) {
+				if (!redwood_speaker_volume(nx_below + extra, 1)) {
 					redwood_guard_attenuation(REDWOOD_GUARD_SILENT);
-					if (amps_on) {
-						redwood_speaker_stop();
-						amps_on = false;
-					}
-				} else if (amps_on && !given_up) {
-					if (!redwood_speaker_volume(nx_below + extra, 1)) {
-						redwood_guard_attenuation(REDWOOD_GUARD_SILENT);
-						amps_on = false;
-						given_up = true;
-					} else {
-						redwood_guard_attenuation(nx_below + extra);
-					}
+					amps_on = false;
+					given_up = true;
+				} else {
+					redwood_guard_attenuation(nx_below + extra);
+				}
+			} else if (!given_up) {
+				redwood_guard_attenuation(nx_below + extra);
+			}
+		}
+		if (!amps_on && !given_up && !muted && sounded != 0 && now >= sounded && now - sounded < start_window) {
+			if (!redwood_speaker_start() || !redwood_speaker_volume(nx_below + extra, 1)) {
+				say("sound: AW88261 amplifiers failed to start; continuing silently\n");
+				redwood_guard_attenuation(REDWOOD_GUARD_SILENT);
+				given_up = true;
+			} else {
+				uint64_t wake_ns = 0;
+
+				redwood_guard_attenuation(nx_below + extra);
+				amps_on = true;
+				last_health = mach_absolute_time();
+				last_mon = 0;
+				mon_looks = 0;
+				absolutetime_to_nanoseconds(last_health - sounded, &wake_ns);
+				say("sound: dual AW88261 amplifiers ON in %llu ms (below=%u.%03u dB)\n",
+				    wake_ns / NSEC_PER_MSEC, (nx_below + extra) / 8, (nx_below + extra) % 8 * 125);
+			}
+		} else if (amps_on && (sounded == 0 || (now >= sounded && now - sounded >= quiet_window))) {
+			redwood_speaker_stop();
+			amps_on = false;
+			say("silence: dual AW88261 amplifiers OFF\n");
+		} else if (amps_on && now - last_health >= health_int) {
+			last_health = now;
+			if (!redwood_speaker_healthy()) {
+				redwood_guard_attenuation(REDWOOD_GUARD_SILENT);
+				amps_on = false;
+				given_up = true;
+			} else if (last_mon == 0 || now - last_mon >= mon_int) {
+				uint32_t wanted = redwood_speaker_monitor((mon_looks++ % 10) == 0);
+
+				last_mon = now;
+				if (wanted != monitor) {
+					say("sound: AW88261 monitor attenuation %u.%03u -> %u.%03u dB\n",
+					    monitor / 8, monitor % 8 * 125, wanted / 8, wanted % 8 * 125);
+					monitor = wanted;
+					redwood_guard_monitor(monitor);
 				}
 			}
 		}
+		redwood_speaker_audio_stats_set(done_count, done_bad, last_bad_status, true, amps_on);
+		delay_for_interval(5, NSEC_PER_MSEC);
+	}
+	redwood_guard_attenuation(REDWOOD_GUARD_SILENT);
+	if (amps_on) {
+		redwood_speaker_stop();
+	}
+	redwood_speaker_audio_stats_set(done_count, done_bad, last_bad_status, false, false);
+}
+
+static void
+feeder(void)
+{
+	uint32_t next = 0, quiet = QUIET_PERIODS, reported = 0;
+	bool amps_on = false;
+	uint64_t last_report = mach_absolute_time(), now, interval;
+
+	nanoseconds_to_absolutetime(10ull * NSEC_PER_SEC, &interval);
+	for (;;) {
 		while (sent_count - done_count < IN_FLIGHT) {
 			bool loud = fill_period(next % SLOTS);
 
-			quiet = loud ? 0 : quiet + 1;
-			if (loud && !amps_on && !given_up && !muted) {
-				if (nx_aw88261) {
-					if (!redwood_speaker_start() || !redwood_speaker_volume(nx_below + extra, 1)) {
-						say("sound: AW88261 amplifiers failed to start; continuing silently\n");
-						redwood_guard_attenuation(REDWOOD_GUARD_SILENT);
-						given_up = true;
-					} else {
-						redwood_guard_attenuation(nx_below + extra);
-						amps_on = true;
-						last_health = mach_absolute_time();
-						last_mon = 0;
-						say("sound: dual AW88261 amplifiers ON (below=%u.%03u dB)\n",
-						    (nx_below + extra) / 8, (nx_below + extra) % 8 * 125);
-					}
-				} else {
+			if (!nx_aw88261) {
+				quiet = loud ? 0 : quiet + 1;
+				if (loud && !amps_on) {
 					hakios_dada_amp_power(true);
 					amps_on = true;
 					say("sound: the amplifiers on\n");
@@ -767,50 +878,23 @@ feeder(void)
 			}
 			if (!send_period(next % SLOTS)) {
 				say("a period could not be sent: the feeder stops\n");
-				if (nx_aw88261 && amps_on) {
-					redwood_guard_attenuation(REDWOOD_GUARD_SILENT);
-					redwood_speaker_stop();
+				if (nx_aw88261) {
+					nx_watcher_stop = true;
 				}
 				return;
 			}
 			next++;
 		}
-		if (amps_on && quiet >= quiet_limit) {
-			if (nx_aw88261) {
-				redwood_guard_attenuation(REDWOOD_GUARD_SILENT);
-				redwood_speaker_stop();
-				say("silence: dual AW88261 amplifiers OFF\n");
-			} else {
-				hakios_dada_amp_power(false);
-				say("silence: the amplifiers off\n");
-			}
+		if (!nx_aw88261 && amps_on && quiet >= QUIET_PERIODS) {
+			hakios_dada_amp_power(false);
+			say("silence: the amplifiers off\n");
 			amps_on = false;
 		}
 		wait_done(100);
 		now = mach_absolute_time();
-		if (nx_aw88261) {
-			if (amps_on && now - last_health >= health_int) {
-				last_health = now;
-				if (!redwood_speaker_healthy()) {
-					redwood_guard_attenuation(REDWOOD_GUARD_SILENT);
-					amps_on = false;
-					given_up = true;
-				} else if (last_mon == 0 || now - last_mon >= mon_int) {
-					uint32_t wanted = redwood_speaker_monitor((mon_looks++ % 10) == 0);
-
-					last_mon = now;
-					if (wanted != monitor) {
-						say("sound: AW88261 monitor attenuation %u.%03u -> %u.%03u dB\n",
-						    monitor / 8, monitor % 8 * 125, wanted / 8, wanted % 8 * 125);
-						monitor = wanted;
-						redwood_guard_monitor(monitor);
-					}
-				}
-			}
-			redwood_speaker_audio_stats_set(done_count, done_bad, last_bad_status, true, amps_on);
-		}
 		if (now - last_report > interval && done_count != reported) {
-			say("%u periods played (%u refused, last status %#x)\n", done_count, done_bad, last_bad_status);
+			say("%u periods played (%u refused, %u underruns, last status %#x)\n",
+			    done_count, done_bad, ring_underruns, last_bad_status);
 			reported = done_count;
 			last_report = now;
 		}
@@ -1885,7 +1969,18 @@ audio_thread(void *arg __unused, wait_result_t wr_ __unused)
 	if (ring == NULL) {
 		return;
 	}
+	nanoseconds_to_absolutetime(40ull * NSEC_PER_MSEC, &prefill_flush_ticks);
 	redwood_audio_set_sink(nx_aw88261 ? "the speakers (SM8750 AudioReach + dual AW88261)" : "the speakers (the audio DSP, dada)", sink);
+	if (nx_aw88261) {
+		thread_t wthread;
+
+		nx_watcher_stop = false;
+		if (kernel_thread_start(nx_amp_watcher_thread, NULL, &wthread) == KERN_SUCCESS) {
+			thread_deallocate(wthread);
+		} else {
+			say("sound: failed to start AW88261 watcher thread\n");
+		}
+	}
 	feeder();
 }
 

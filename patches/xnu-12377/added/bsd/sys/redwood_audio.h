@@ -37,6 +37,19 @@ struct redwood_audio_volume {
 };
 #define REDWOOD_AUDIO_SET_VOLUME _IOW('r', 1, struct redwood_audio_volume)
 
+/*
+ * ioctl(REDWOOD_AUDIO_SET_HOST_CLOCK): patch CoreAudio's hardcoded 24 MHz host clock
+ * double constant in the dyld shared cache to this board's actual timer frequency
+ * (19.2 MHz on SM8750), preventing 25% IO cycle pacing lag and underrun crackling.
+ */
+struct redwood_audio_host_clock {
+	uint64_t address;               /* in: user VA of double 24000000.0 from AudioGetHostClockFrequency */
+	uint64_t hz_applied;            /* out: actual timer frequency in Hz (e.g. 19200000) */
+	uint32_t status;                /* out: 0=patched, 1=already-patched */
+	uint32_t reserved;
+};
+#define REDWOOD_AUDIO_SET_HOST_CLOCK _IOWR('r', 2, struct redwood_audio_host_clock)
+
 #ifdef KERNEL
 #include <stdbool.h>
 

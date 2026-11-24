@@ -27,6 +27,7 @@
  */
 #include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/task.h>
 #include <kern/thread_call.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
@@ -43,6 +44,8 @@
 #include <vm/vm_kern_xnu.h>  /* xnu-12377: KMA_*/kmem_alloc moved to the internal header */
 
 extern uint64_t kvtophys(vm_offset_t va);       /* pmap_paddr_t */
+extern vm_offset_t phystokv(uint64_t pa);
+extern uint64_t pmap_find_pa(pmap_t pmap, uint64_t va);
 
 #define CHUNK_FRAMES    1024            /* what one pass of write() moves */
 #define QUIET_MS        500             /* no write for this long: the writer has stopped */
@@ -258,13 +261,86 @@ static uint32_t volume_below, volume_generation;
 static bool volume_muted;
 
 static int
+audio_set_host_clock(struct redwood_audio_host_clock *req)
+{
+	const uint64_t k_apple_24mhz = 0x4176e36000000000ULL;   /* IEEE-754 double 24000000.0 */
+	uint64_t addr = req->address, seen = 0, after = 0, pa, hz, bits;
+	mach_timebase_info_data_t tb = { 0, 0 };
+	volatile uint64_t *slot;
+	unsigned top;
+
+	if ((addr & 7ULL) != 0 || addr < 0x180000000ULL || addr >= 0x400000000ULL) {
+		printf("redwood-audio: host clock: rejected address %#llx\n", addr);
+		return EINVAL;
+	}
+	clock_timebase_info(&tb);
+	if (tb.numer == 0 || tb.denom == 0) {
+		return EINVAL;
+	}
+	hz = (1000000000ULL * (uint64_t)tb.denom) / (uint64_t)tb.numer;
+	if (hz == 0) {
+		return EINVAL;
+	}
+	top = 63u - (unsigned)__builtin_clzll(hz);
+	if (top > 52u) {
+		return EINVAL;
+	}
+	bits = ((uint64_t)(1023u + top) << 52) | ((hz << (52u - top)) & ((1ULL << 52) - 1));
+
+	/* Fault the dyld shared cache page into the caller's pmap and read its current value. */
+	if (copyin((user_addr_t)addr, &seen, sizeof(seen)) != 0) {
+		printf("redwood-audio: host clock: copyin failed at %#llx\n", addr);
+		return EFAULT;
+	}
+	if (seen == bits) {
+		req->hz_applied = hz;
+		req->status = 1;
+		return 0;
+	}
+	if (seen != k_apple_24mhz) {
+		printf("redwood-audio: host clock: unexpected value at %#llx: 0x%016llx\n", addr, seen);
+		return EOPNOTSUPP;
+	}
+	pa = pmap_find_pa(get_task_pmap(current_task()), addr);
+	if (pa == 0) {
+		printf("redwood-audio: host clock: pmap_find_pa returned 0 for %#llx\n", addr);
+		return EFAULT;
+	}
+	lck_mtx_lock(&audio_lock);
+	slot = (volatile uint64_t *)phystokv(pa);
+	if (*slot != seen && *slot != bits) {
+		uint64_t actual = *slot;
+		lck_mtx_unlock(&audio_lock);
+		printf("redwood-audio: host clock: PA %#llx mismatch (0x%016llx != 0x%016llx)\n", pa, actual, seen);
+		return EIO;
+	}
+	if (*slot == seen) {
+		*slot = bits;
+		__builtin_arm_dsb(0xf);
+	}
+	lck_mtx_unlock(&audio_lock);
+
+	if (copyin((user_addr_t)addr, &after, sizeof(after)) != 0 || after != bits) {
+		printf("redwood-audio: host clock: verify failed at %#llx (read 0x%016llx, want 0x%016llx)\n", addr, after, bits);
+		return EIO;
+	}
+	req->hz_applied = hz;
+	req->status = 0;
+	printf("redwood-audio: CoreAudio host clock patched %#llx (pa %#llx): 24000000 -> %llu Hz (0x%016llx)\n",
+	    addr, pa, hz, bits);
+	return 0;
+}
+
+static int
 audio_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flags, __unused struct proc *p)
 {
-	const struct redwood_audio_volume *volume = (const struct redwood_audio_volume *)data;
-
+	if (command == REDWOOD_AUDIO_SET_HOST_CLOCK) {
+		return audio_set_host_clock((struct redwood_audio_host_clock *)data);
+	}
 	if (command != REDWOOD_AUDIO_SET_VOLUME) {
 		return ENOTTY;
 	}
+	const struct redwood_audio_volume *volume = (const struct redwood_audio_volume *)data;
 	lck_mtx_lock(&audio_lock);
 	volume_below = volume->below;
 	volume_muted = volume->muted != 0;

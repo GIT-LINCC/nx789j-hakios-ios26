@@ -165,6 +165,7 @@ ALLOWED_PRIOR_A = {
         'cd11743a1f0a05dbd46b0dddc820e1dab859b6e27c80edb5ad9742a4354c1f5c',  # hakios stage2 trial-97-v2 vendor_boot.img (torch=3 + AUVolume)
         '9f5bc00572042f6e5cdcdedf4b839596c94223cb0680cd041da744420d9aee25',  # hakios stage2 trial-97 vendor_boot.img (dual AW88261 + AudioReach + DisableOutputProcessing + torch=3)
         'd8dbc69b9370e21587ff27182c50be4eb028722161c5fdc1ca9740980d67f8f4',  # hakios stage2 trial-97-sd1 vendor_boot.img (Primary MI2S SD1=2 fix for dual AW88261)
+        '2a6e06998a5f32020e74b31bafa0e3bfcf7d60ad89651157e481ae6a5b2a050f',  # hakios stage2 trial-99 audio-clean vendor_boot.img (19.2MHz CoreAudio clock + 40ms prefill + watcher thread)
     },
 }
 
