@@ -115,6 +115,13 @@ ZH_PINYIN_PREFIXES = (
     "usr/share/tokenizer/zh/Hans/",
 )
 
+# Restore full iOS 26 ringtones & ToneLibrary alert tones (~51 MiB; previously stripped by SKIP_PREFIX/SKIP_EXT)
+TONES_PREFIXES = (
+    "Library/Ringtones/",
+    "System/Library/PrivateFrameworks/ToneLibrary.framework/AlertTones/",
+    "System/Library/PrivateFrameworks/ToneLibrary.framework/AlarmWakeUpRingtones/",
+)
+
 
 def parse_slt(listing: Path):
     entry = {}
@@ -152,8 +159,8 @@ def mode_bits(text: str):
 
 
 def wanted_file(path: str, size: int) -> bool:
-    # Surgical Pinyin & Simplified Chinese tokenizer allowlist
-    if path in ZH_PINYIN_EXACT or path.startswith(ZH_PINYIN_PREFIXES):
+    # Surgical Pinyin, Simplified Chinese tokenizer & full ringtone/alert-tone allowlists
+    if path in ZH_PINYIN_EXACT or path.startswith(ZH_PINYIN_PREFIXES) or path.startswith(TONES_PREFIXES):
         return True
     lproj = re.search(r"/([^/]+)\.lproj/", path)
     if lproj and lproj.group(1) not in KEEP_LANG:
@@ -280,7 +287,12 @@ def main():
         if stat.S_ISREG(mode):
             keep = wanted_file(path, size)
         elif stat.S_ISLNK(mode):
-            keep = "/" not in path or (path.startswith(WHOLE) and not path.startswith(SKIP_PREFIX)) or path.startswith(ZH_PINYIN_PREFIXES)
+            keep = (
+                "/" not in path
+                or (path.startswith(WHOLE) and not path.startswith(SKIP_PREFIX))
+                or path.startswith(ZH_PINYIN_PREFIXES)
+                or path.startswith(TONES_PREFIXES)
+            )
         else:
             lproj = re.search(r"/([^/]+)\.lproj$", path)
             keep = (
@@ -340,27 +352,27 @@ def main():
         flush=True,
     )
 
-    # 2. Extract delta files from IPSW rootfs.dmg (skip if already extracted & verified)
-    print("=== [2/5] Extracting delta Simplified Chinese & Pinyin files from IPSW ===", flush=True)
+    # 2. Extract missing delta files from IPSW rootfs.dmg (incremental: keeps already verified files in delta_rootfs)
+    print("=== [2/5] Extracting delta Simplified Chinese, Pinyin & Ringtone files from IPSW ===", flush=True)
     delta_dir = WORK / "delta_rootfs"
-    done_delta = WORK / ".done_delta_v1"
-    need_extract = not done_delta.is_file()
-    if not need_extract:
-        for src, _, expected_sz in delta_files:
-            fp = delta_dir / src
-            if not fp.is_file() or fp.stat().st_size != expected_sz:
-                need_extract = True
-                break
+    done_delta = WORK / ".done_delta_v2"
+    delta_dir.mkdir(parents=True, exist_ok=True)
+    to_extract = []
+    for src, dst, expected_sz in delta_files:
+        fp = delta_dir / src
+        if not fp.is_file() or fp.stat().st_size != expected_sz:
+            to_extract.append((src, dst, expected_sz))
 
-    if need_extract:
+    if to_extract:
         rootfs_dmg = WORK / "rootfs.dmg"
         decrypt_rootfs_dmg(rootfs_dmg)
-        if delta_dir.exists():
-            shutil.rmtree(delta_dir)
-        delta_dir.mkdir(parents=True)
+        missing_list = WORK / "delta_missing.files"
+        missing_list.write_text("\n".join(src for src, _, _ in to_extract) + "\n")
+        missing_bytes = sum(sz for _, _, sz in to_extract)
+        print(f"  incrementally extracting {len(to_extract)} missing delta files ({missing_bytes / 1048576:.2f} MB)...", flush=True)
         t0 = time.monotonic()
         r = subprocess.run(
-            ["7z", "x", "-y", f"-o{delta_dir}", str(rootfs_dmg), f"@{delta_list}"],
+            ["7z", "x", "-y", f"-o{delta_dir}", str(rootfs_dmg), f"@{missing_list}"],
             capture_output=True, text=True,
         )
         (WORK / "extract-delta.log").write_text(r.stdout + "\n" + r.stderr)
@@ -553,6 +565,12 @@ runpy.run_path(script, run_name='__main__')
         "/usr/share/tokenizer/zh/Hans/sys.dic",
         "/System/Library/PrivateFrameworks/Lexicon.framework/al-lexicon.dat",
         "/System/Library/PrivateFrameworks/CoreNLP.framework/cj_vocab.dat",
+        "/Library/Ringtones/Hillside.m4r",
+        "/Library/Ringtones/Reflected-EncoreRemix.m4r",
+        "/Library/Ringtones/Seedling-EncoreInfinitum.m4r",
+        "/System/Library/PrivateFrameworks/ToneLibrary.framework/AlertTones/EncoreInfinitum/Rebound-EncoreInfinitum.caf",
+        "/System/Library/PrivateFrameworks/ToneLibrary.framework/AlertTones/Classic/Tri-Tone.m4r",
+        "/System/Library/PrivateFrameworks/ToneLibrary.framework/AlertTones/Modern/Note.m4r",
         "/sbin/launchd",
         "/sbin/launchd.ios",
         "/System/Library/Extensions/RedwoodMetal.bundle",

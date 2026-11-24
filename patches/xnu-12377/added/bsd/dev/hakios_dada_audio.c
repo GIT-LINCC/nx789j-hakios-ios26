@@ -515,9 +515,9 @@ graphs_up(void)
 	begin(&p, OUR_PORT, APM_IID, OP_SET_CFG);
 	cmd = cmd_begin(&p);
 	if (nx_aw88261) {
-		/* NX789J MTP_acdb_cal.acdb (blk_4075): LPAIF=0, PRIMARY=0, SD0=1 (gpio127), WS internal=1; 48 kHz 32-bit stereo */
+		/* NX789J MTP_acdb_cal.acdb (MTLU->MTDO+0x18 for 0x43b1/0x4075): LPAIF=0, PRIMARY=0, SD1=2 (gpio128), WS internal=1; 48 kHz 32-bit stereo */
 		at = param_begin(&p, IID_SPEAKER_I2S, 0x08001019);
-		put32(&p, 0); put32(&p, 0); put16(&p, 1); put16(&p, 1);
+		put32(&p, 0); put32(&p, 0); put16(&p, 2); put16(&p, 1);
 		param_end(&p, at);
 		at = param_begin(&p, IID_SPEAKER_I2S, 0x08001017);
 		put32(&p, RATE); put16(&p, 32); put16(&p, CHANNELS); put32(&p, 1);
@@ -1779,7 +1779,7 @@ audio_thread(void *arg __unused, wait_result_t wr_ __unused)
 			if (nx_gain > REDWOOD_GUARD_MAX_GAIN) {
 				nx_gain = REDWOOD_GUARD_MAX_GAIN;
 			}
-			say("NX789J SM8750 dual AW88261 mode (fw/aw882xx_acf.bin %llu B, Primary MI2S SD0 32-bit, below=%u.%03u dB, gain=%u.%03u dB)\n",
+			say("NX789J SM8750 dual AW88261 mode (fw/aw882xx_acf.bin %llu B, Primary MI2S SD1 32-bit, below=%u.%03u dB, gain=%u.%03u dB)\n",
 			    acf_size, nx_below / 8, nx_below % 8 * 125, nx_gain / 8, nx_gain % 8 * 125);
 		}
 	}

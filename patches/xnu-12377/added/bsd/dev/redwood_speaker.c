@@ -197,8 +197,8 @@ static const struct {
 	const char *what;
 } pins_sm8750[] = {
 	{ 70, "I2C data (hub_i2c3)" }, { 71, "I2C clock (hub_i2c3)" },
-	{ 126, "I2S0 bit clock" }, { 127, "I2S0 data 0 (RX)" },
-	{ 128, "I2S0 data 1 (TX)" }, { 129, "I2S0 word select" },
+	{ 126, "I2S0 bit clock" }, { 127, "I2S0 data 0 (TX/VI)" },
+	{ 128, "I2S0 data 1 (RX/SPK)" }, { 129, "I2S0 word select" },
 };
 
 static void

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Pack NX789J stage2 trial-97:
 - Dual Speaker SmartPA (dual Awinic AW88261 0x2113 @ 0x35/0x34 on qupv3_hub_i2c3 GPIO70/71 + qcom,i2c_pull)
-  + SM8750 ADSP AudioReach Primary MI2S RX (lpaif=0, intf=0, SD0=1 gpio127, 48 kHz 32-bit stereo,
-    3.072 MHz BCLK on gpio126..129 func 1, verified from Nubia MTP_acdb_cal.acdb blk_4075)
+  + SM8750 ADSP AudioReach Primary MI2S RX (lpaif=0, intf=0, SD1=2 gpio128, 48 kHz 32-bit stereo,
+    3.072 MHz BCLK on gpio126..129 func 1, verified from Nubia MTP_acdb_cal.acdb MTLU 0x43b1)
   + genuine NX789J fw/aw882xx_acf.bin (2,016 B, Music profile + thermal/VBAT monitor tables)
   + redwood_guard.c speaker protection (200 Hz Butterworth HPF + 0.2s/3s/60s RMS + peak + monitor limiters)
   + hw.nx789j_speaker_stats sysctl.
@@ -377,7 +377,7 @@ def main():
     meta = {
         "trial": f"trial-97-{args.mode}",
         "mode": args.mode,
-        "purpose": "SM8750 Dual AW88261 SmartPA (0x2113 @ 0x35/0x34, GPIO70/71) + AudioReach Primary MI2S 32-bit SD0 + redwood_guard",
+        "purpose": "SM8750 Dual AW88261 SmartPA (0x2113 @ 0x35/0x34, GPIO70/71) + AudioReach Primary MI2S 32-bit SD1 + redwood_guard",
         "kernel_sha": ksha,
         "loader_sha": lsha,
         "aw882xx_acf_sha": sha256_file(AW882XX_ACF_BIN),
