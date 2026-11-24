@@ -86,3 +86,54 @@ RedwoodSMCStart(void)
 	}
 	return true;
 }
+
+/*
+ * Minimal "AHSFirmwareReadyNotifier" IOKit service for iOS 26 (23G90) audiomxd.
+ * AudioToolbox HapticServerManager::SetupFirmwareReadyObservation waits on an
+ * IOServiceFirstMatch("AHSFirmwareReadyNotifier") notification before initializing
+ * the Haptic 2.0 Engine and opening com.apple.audio.hapticd. Published only after
+ * redwood_haptic.c verifies the real AW86927 hardware and loads its RAM waveforms.
+ */
+class AHSFirmwareReadyNotifier : public IOService
+{
+	OSDeclareDefaultStructors(AHSFirmwareReadyNotifier);
+public:
+	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
+};
+
+OSDefineMetaClassAndStructors(AHSFirmwareReadyNotifier, IOService);
+
+bool
+AHSFirmwareReadyNotifier::start(IOService * provider)
+{
+	if (!IOService::start(provider)) {
+		return false;
+	}
+	setName("AHSFirmwareReadyNotifier");
+	registerService(kIOServiceSynchronous);
+	return true;
+}
+
+extern "C" bool RedwoodHapticsReadyStart(void);
+
+bool
+RedwoodHapticsReadyStart(void)
+{
+	static bool started = false;
+	if (started) {
+		return true;
+	}
+	IOPlatformExpert * provider = IOService::getPlatform();
+	if (provider == NULL) {
+		return false;
+	}
+	AHSFirmwareReadyNotifier * notifier = new AHSFirmwareReadyNotifier;
+	if (notifier == NULL || !notifier->init() || !notifier->attach(provider) || !notifier->start(provider)) {
+		if (notifier != NULL) {
+			notifier->release();
+		}
+		return false;
+	}
+	started = true;
+	return true;
+}
