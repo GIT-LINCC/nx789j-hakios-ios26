@@ -34,8 +34,10 @@
 #include <sys/redwood_audio.h>
 #include <sys/uio.h>
 #include <sys/param.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/kernel.h>
+#include "hakios_soc.h"
 
 extern bool hakios_rpmh_regulator(const char *name, uint32_t mv, bool enable, uint32_t mode);
 #define say(...) redwood_tl("daudio: " __VA_ARGS__)
@@ -51,7 +53,6 @@ extern void (*hakios_adsp_gpr_event)(uint32_t opcode, uint32_t token, const uint
 extern bool hakios_dada_amp_setup(void);
 extern void hakios_dada_amp_power(bool on);
 extern void hakios_dada_amp_status(const char *when);
-extern bool hakios_soc_is_sm8750(void);
 extern const uint8_t *redwood_wifi_file(const char *name, uint64_t *size);
 extern void redwood_speaker_audio_stats_set(uint32_t periods, uint32_t refused, uint32_t last_status, bool dsp_up, bool amps_on);
 
@@ -104,6 +105,9 @@ extern void redwood_speaker_audio_stats_set(uint32_t periods, uint32_t refused, 
 #define PERIOD_BYTES            (PERIOD_FRAMES * CHANNELS * 2)
 #define SLOTS                   8
 #define BUFFER_BYTES            0x10000
+#define MIC_OFFSET              0x8000          /* capture periods: 0x8000..0x9dff (disjoint from playback & OOB cmd) */
+#define MIC_PERIOD              (PERIOD_FRAMES * 2)     /* mono, 16-bit */
+#define MIC_SLOTS               4
 #define CMD_OFFSET              0xc000          /* out-of-band command payloads (after the periods) */
 #define IN_FLIGHT               4               /* 80 ms ahead of the DSP */
 #define RING_FRAMES             (RATE / 2)      /* what iOS has written and the DSP not yet taken: half a second */
@@ -115,10 +119,22 @@ static uint64_t buffer_pa, dsp_address;
 static volatile uint8_t *buffer;
 static uint32_t map_handle;
 static uint32_t token = 100;
-static bool nx_aw88261;                 /* SM8750 NX789J: Primary MI2S 32-bit SD0 + dual AW88261 + redwood_guard */
+static bool nx_aw88261;                 /* SM8750 NX789J: Primary MI2S 32-bit SD1 + dual AW88261 + redwood_guard */
 static uint32_t nx_below = 48;          /* default 6.0 dB under Android's -2.125 dB profile (override via sound_below=) */
 static uint32_t nx_gain = 0;            /* optional pre-guard gain in eighths of a dB (override via sound_gain=) */
 static int16_t period_pcm[PERIOD_FRAMES * CHANNELS];
+static volatile uint32_t feeder_running;
+static volatile bool mic_quiescing;
+static LCK_GRP_DECLARE(daudio_group, "dada audio");
+static LCK_MTX_DECLARE(cmd_lock, &daudio_group);
+
+static bool
+is_nx789j(void)
+{
+	const char *dev = hakios_soc_device();
+
+	return nx_aw88261 || (dev != NULL && strcmp(dev, "nx789j") == 0);
+}
 
 static inline uint32_t
 rd(vm_offset_t a)
@@ -284,7 +300,7 @@ begin(struct pkt *p, uint32_t src, uint32_t dst, uint32_t opcode)
 	put32(p, GPR_DOMAIN_ADSP | GPR_DOMAIN_APPS << 8);
 	put32(p, src);
 	put32(p, dst);
-	put32(p, ++token);
+	put32(p, __atomic_add_fetch(&token, 1u, __ATOMIC_RELAXED));
 	put32(p, opcode);
 }
 
@@ -421,8 +437,11 @@ static bool
 command(struct pkt *p, const char *what)
 {
 	uint32_t opcode = 0, words[4] = { 0 }, sent;
+	uint64_t t0, ns = 0;
+	bool answered;
 
 	memcpy(&sent, p->b + 20, 4);
+	lck_mtx_lock(&cmd_lock);
 	/*
 	 * The DSP's receive buffers on this link are 128 bytes: an APM command that does not fit has its payload in
 	 * our mapped memory instead ("out of band": the command header's address, map handle and size), as SPF allows.
@@ -432,6 +451,7 @@ command(struct pkt *p, const char *what)
 		uint64_t at = dsp_address + CMD_OFFSET;
 
 		if (map_handle == 0 || size > BUFFER_BYTES - CMD_OFFSET) {
+			lck_mtx_unlock(&cmd_lock);
 			say("%s: %u bytes, too big for the link and no memory of ours mapped\n", what, p->n);
 			return false;
 		}
@@ -447,22 +467,22 @@ command(struct pkt *p, const char *what)
 		p->n = 40;
 		finish(p);
 	}
-	{
-		uint64_t t0 = mach_absolute_time(), ns;
-		bool answered = hakios_adsp_gpr_raw(p->b, p->n, 2000, &opcode, words, 4);
-
-		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
-		if (ns > 100 * NSEC_PER_MSEC) {
-			say("%s: the DSP took %llu ms\n", what, ns / NSEC_PER_MSEC);
-		}
-		if (!answered) {
-			say("%s: no answer\n", what);
-			return false;
-		}
+	t0 = mach_absolute_time();
+	answered = hakios_adsp_gpr_raw(p->b, p->n, 2000, &opcode, words, 4);
+	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+	if (answered && opcode == OP_MEM_MAP_DONE) {
+		map_handle = words[0];
+	}
+	lck_mtx_unlock(&cmd_lock);
+	if (ns > 100 * NSEC_PER_MSEC) {
+		say("%s: the DSP took %llu ms\n", what, ns / NSEC_PER_MSEC);
+	}
+	if (!answered) {
+		say("%s: no answer\n", what);
+		return false;
 	}
 	if (opcode == OP_MEM_MAP_DONE) {
-		map_handle = words[0];
-		say("%s: handle %#x\n", what, map_handle);
+		say("%s: handle %#x\n", what, words[0]);
 		return true;
 	}
 	if (opcode != GPR_BASIC_RSP_RESULT || words[0] != sent || words[1] != 0) {
@@ -576,15 +596,34 @@ static uint32_t sent_count;
 static int done_event;
 
 static volatile uint32_t mic_done, mic_bytes_last, mic_status_last;
+static volatile uint32_t mic_slot_bytes[MIC_SLOTS];
+static volatile uint32_t mic_slot_offset[MIC_SLOTS];
+static volatile uint32_t mic_slot_status[MIC_SLOTS];
 static int mic_event;
 
 static void
 gpr_event(uint32_t opcode, uint32_t tok, const uint32_t *words, uint32_t length)
 {
-	if (opcode == 0x05001005) {     /* RD_SH_MEM_EP_DATA_BUFFER_DONE_V2: status, address, handle, size, offset */
-		mic_status_last = length >= 4 ? words[0] : 0xffffffffu;
-		mic_bytes_last = length >= 20 ? words[4] : 0;
-		mic_done++;
+	if (opcode == 0x05001005) {     /* RD_SH_MEM_EP_DATA_BUFFER_DONE_V2: status, addr_lo, addr_hi, handle, size, offset */
+		uint32_t st = length >= 4 ? words[0] : 0xffffffffu;
+		uint32_t bytes = length >= 20 ? words[4] : 0;
+		uint32_t off = length >= 24 ? words[5] : 0;
+		uint32_t slot = __atomic_load_n(&mic_done, __ATOMIC_RELAXED) % MIC_SLOTS;
+
+		if (length >= 16) {
+			uint64_t addr = (uint64_t)words[1] | ((uint64_t)words[2] << 32);
+			uint64_t base = dsp_address + MIC_OFFSET;
+
+			if (addr >= base && addr < base + (uint64_t)MIC_SLOTS * MIC_PERIOD) {
+				slot = (uint32_t)((addr - base) / MIC_PERIOD) % MIC_SLOTS;
+			}
+		}
+		mic_slot_status[slot] = st;
+		mic_slot_bytes[slot] = bytes;
+		mic_slot_offset[slot] = off;
+		mic_status_last = st;
+		mic_bytes_last = bytes;
+		__atomic_add_fetch(&mic_done, 1u, __ATOMIC_RELEASE);
 		wakeup(&mic_event);
 		return;
 	}
@@ -628,7 +667,6 @@ static uint64_t ring_last_write;        /* mach_absolute_time() of most recent s
 static volatile uint64_t last_sound_time; /* mach_absolute_time() of most recent non-silent write */
 static uint64_t prefill_flush_ticks;    /* 40 ms flush timeout for short standalone writes */
 static volatile bool nx_watcher_stop;
-static LCK_GRP_DECLARE(daudio_group, "dada audio");
 static LCK_SPIN_DECLARE(ring_lock, &daudio_group);
 
 static uint32_t
@@ -864,6 +902,7 @@ feeder(void)
 	uint64_t last_report = mach_absolute_time(), now, interval;
 
 	nanoseconds_to_absolutetime(10ull * NSEC_PER_SEC, &interval);
+	__atomic_store_n(&feeder_running, 1u, __ATOMIC_RELEASE);
 	for (;;) {
 		while (sent_count - done_count < IN_FLIGHT) {
 			bool loud = fill_period(next % SLOTS);
@@ -948,6 +987,17 @@ dsp_ready(void)
  * how many came back, their level.
  */
 #define PRM_IID                 2
+#define PRM_OP_REQUEST          0x0100100fu
+#define PRM_OP_RELEASE          0x01001010u
+#define PRM_RSP_REQUEST         0x02001002u
+#define PRM_RSP_RELEASE         0x02001003u
+#define PRM_PARAM_CLK           0x0800102cu
+#define PRM_PARAM_HW_CORE       0x08001032u
+#define PRM_BIT_MACRO           (1u << 0)
+#define PRM_BIT_DCODEC          (1u << 1)
+#define PRM_BIT_TX_CLK          (1u << 2)
+#define PRM_BIT_VA_CLK          (1u << 3)
+#define PRM_BIT_ALL             0x0fu
 #define LPI_TLMM_PHYS           0x07760000UL
 #define VA_MACRO_PHYS           0x07660000UL
 #define SG_MIC                  0x4007
@@ -956,17 +1006,16 @@ dsp_ready(void)
 #define IID_CAP_CNV             0x6022
 #define IID_CAP_ENC             0x6023
 #define IID_CAP_SHMEM           0x6024
-#define MIC_OFFSET              0x8000
-#define MIC_PERIOD              (PERIOD_FRAMES * 2)     /* mono, 16-bit */
-#define MIC_SLOTS               4
 
 static bool
-prm_request(uint32_t param, const uint32_t *v, unsigned n, const char *what)
+prm_op(uint32_t req_opcode, uint32_t param, const uint32_t *v, unsigned n, const char *what)
 {
 	struct pkt p;
 	uint32_t cmd, at, opcode = 0, words[4] = { 0 };
+	uint32_t expected_rsp = (req_opcode == PRM_OP_RELEASE) ? PRM_RSP_RELEASE : PRM_RSP_REQUEST;
+	bool answered;
 
-	begin(&p, PRM_IID, PRM_IID, 0x0100100f);
+	begin(&p, PRM_IID, PRM_IID, req_opcode);
 	cmd = cmd_begin(&p);
 	at = param_begin(&p, PRM_IID, param);
 	for (unsigned i = 0; i < n; i++) {
@@ -975,12 +1024,84 @@ prm_request(uint32_t param, const uint32_t *v, unsigned n, const char *what)
 	set32(&p, at + 8, p.n - at - 16);
 	cmd_end(&p, cmd);
 	finish(&p);
-	if (!hakios_adsp_gpr_raw(p.b, p.n, 2000, &opcode, words, 4)) {
+	lck_mtx_lock(&cmd_lock);
+	answered = hakios_adsp_gpr_raw(p.b, p.n, 2000, &opcode, words, 4);
+	lck_mtx_unlock(&cmd_lock);
+	if (!answered) {
 		say("mic: %s: no answer\n", what);
 		return false;
 	}
 	say("mic: %s: answer %#x %#x %#x\n", what, opcode, words[0], words[1]);
-	return (opcode == 0x02001002 && words[1] == 0) || (opcode == GPR_BASIC_RSP_RESULT && words[1] == 0);
+	return (opcode == expected_rsp && words[1] == 0) ||
+	       (opcode == GPR_BASIC_RSP_RESULT && words[0] == req_opcode && words[1] == 0);
+}
+
+static bool
+prm_request(uint32_t param, const uint32_t *v, unsigned n, const char *what)
+{
+	return prm_op(PRM_OP_REQUEST, param, v, n, what);
+}
+
+static bool
+prm_release(uint32_t param, const uint32_t *v, unsigned n, const char *what)
+{
+	return prm_op(PRM_OP_RELEASE, param, v, n, what);
+}
+
+static uint32_t
+mic_prm_acquire_all(void)
+{
+	uint32_t v[5], mask = 0;
+
+	v[0] = 1;
+	if (prm_request(PRM_PARAM_HW_CORE, v, 1, "the macros vote")) {
+		mask |= PRM_BIT_MACRO;
+	}
+	v[0] = 2;
+	if (prm_request(PRM_PARAM_HW_CORE, v, 1, "the digital codec vote")) {
+		mask |= PRM_BIT_DCODEC;
+	}
+	v[0] = 1; v[1] = 0x30c; v[2] = 19200000; v[3] = 1; v[4] = 0;
+	if (prm_request(PRM_PARAM_CLK, v, 5, "the TX core clock at 19.2 MHz")) {
+		mask |= PRM_BIT_TX_CLK;
+	}
+	v[0] = 1; v[1] = 0x307; v[2] = 19200000; v[3] = 1; v[4] = 0;
+	if (prm_request(PRM_PARAM_CLK, v, 5, "the VA core clock at 19.2 MHz")) {
+		mask |= PRM_BIT_VA_CLK;
+	}
+	return mask;
+}
+
+static uint32_t
+mic_prm_release_mask(uint32_t mask)
+{
+	uint32_t v[2], rel = 0;
+
+	if (mask & PRM_BIT_VA_CLK) {
+		v[0] = 1; v[1] = 0x307;
+		if (prm_release(PRM_PARAM_CLK, v, 2, "release VA core clock")) {
+			rel |= PRM_BIT_VA_CLK;
+		}
+	}
+	if (mask & PRM_BIT_TX_CLK) {
+		v[0] = 1; v[1] = 0x30c;
+		if (prm_release(PRM_PARAM_CLK, v, 2, "release TX core clock")) {
+			rel |= PRM_BIT_TX_CLK;
+		}
+	}
+	if (mask & PRM_BIT_DCODEC) {
+		v[0] = 2;
+		if (prm_release(PRM_PARAM_HW_CORE, v, 1, "release digital codec vote")) {
+			rel |= PRM_BIT_DCODEC;
+		}
+	}
+	if (mask & PRM_BIT_MACRO) {
+		v[0] = 1;
+		if (prm_release(PRM_PARAM_HW_CORE, v, 1, "release macros vote")) {
+			rel |= PRM_BIT_MACRO;
+		}
+	}
+	return rel;
 }
 
 static bool
@@ -1017,6 +1138,11 @@ mic_select_dmic(unsigned k)
 	wr(mic_va + 0x0100, (rd(mic_va + 0x0100) & ~0xf0u) | (k + 1) << 4);    /* decimator 0 from DMIC k */
 }
 
+static bool mic_sg_open, cap_sg_open;
+static uint32_t mic_short_periods, mic_bad_periods;
+
+static void mic_graphs_stop(void);
+
 static bool
 mic_graphs_start(uint32_t type, uint32_t index)
 {
@@ -1027,14 +1153,19 @@ mic_graphs_start(uint32_t type, uint32_t index)
 	struct pkt p;
 	uint32_t cmd, at;
 
+	mic_sg_open = false;
+	cap_sg_open = false;
 	graph_open_ex(&p, SG_MIC, 1, 2, 4, dev, 1, NULL, 0);
 	if (!command(&p, "mic: the microphone device graph")) {
 		return false;
 	}
+	mic_sg_open = true;
 	graph_open_ex(&p, SG_CAPTURE, 1, 2, 4, cap, 3, links, 3);
 	if (!command(&p, "mic: the capture stream graph")) {
+		mic_graphs_stop();
 		return false;
 	}
+	cap_sg_open = true;
 	begin(&p, OUR_PORT, APM_IID, OP_SET_CFG);
 	cmd = cmd_begin(&p);
 	at = param_begin(&p, IID_MIC_DMA, 0x08001017);           /* hardware endpoint media format */
@@ -1052,6 +1183,7 @@ mic_graphs_start(uint32_t type, uint32_t index)
 	cmd_end(&p, cmd);
 	finish(&p);
 	if (!command(&p, "mic: the device graph's configuration")) {
+		mic_graphs_stop();
 		return false;
 	}
 	begin(&p, OUR_PORT, APM_IID, OP_SET_CFG);
@@ -1065,6 +1197,7 @@ mic_graphs_start(uint32_t type, uint32_t index)
 	    !graph_command(OP_GRAPH_PREPARE, SG_CAPTURE, "mic: the capture graph prepared") ||
 	    !graph_command(OP_GRAPH_START, SG_MIC, "mic: the device graph started") ||
 	    !graph_command(OP_GRAPH_START, SG_CAPTURE, "mic: the capture graph started")) {
+		mic_graphs_stop();
 		return false;
 	}
 	return true;
@@ -1073,11 +1206,21 @@ mic_graphs_start(uint32_t type, uint32_t index)
 static void
 mic_graphs_stop(void)
 {
-	(void)graph_command(0x01001003, SG_CAPTURE, "mic: the capture graph stopped");
-	(void)graph_command(0x01001003, SG_MIC, "mic: the device graph stopped");
+	if (cap_sg_open) {
+		(void)graph_command(0x01001003, SG_CAPTURE, "mic: the capture graph stopped");
+	}
+	if (mic_sg_open) {
+		(void)graph_command(0x01001003, SG_MIC, "mic: the device graph stopped");
+	}
 	/* and closed (APM_CMD_GRAPH_CLOSE), so that the next recording can open them again */
-	(void)graph_command(0x01001004, SG_CAPTURE, "mic: the capture graph closed");
-	(void)graph_command(0x01001004, SG_MIC, "mic: the device graph closed");
+	if (cap_sg_open) {
+		(void)graph_command(0x01001004, SG_CAPTURE, "mic: the capture graph closed");
+		cap_sg_open = false;
+	}
+	if (mic_sg_open) {
+		(void)graph_command(0x01001004, SG_MIC, "mic: the device graph closed");
+		mic_sg_open = false;
+	}
 }
 
 static void
@@ -1090,35 +1233,61 @@ mic_capture(uint32_t type, uint32_t index, void (*select)(unsigned), unsigned co
 		return;
 	}
 	for (unsigned k = 0; k < count; k++) {
-		uint32_t asked = 0, want = RATE * ms / 1000 / PERIOD_FRAMES, peak = 0, nonzero = 0;
+		uint32_t asked = 0, seen = 0, want = RATE * ms / 1000 / PERIOD_FRAMES, peak = 0, nonzero = 0;
 		int32_t lo = 32767, hi = -32768;
 		uint64_t sum = 0, samples = 0, start, ns = 0;
 
+		if (want == 0) {
+			want = 1;
+		}
 		select(k);
 		delay_for_interval(20, NSEC_PER_MSEC);
-		mic_done = 0;
+		__atomic_store_n(&mic_done, 0u, __ATOMIC_RELEASE);
 		start = mach_absolute_time();
-		while (asked < MIC_SLOTS) {
+		while (asked < MIC_SLOTS && asked < want) {
 			(void)mic_read(asked % MIC_SLOTS);
 			asked++;
 		}
-		while (mic_done < want && ns < (uint64_t)ms * 4 * NSEC_PER_MSEC) {
-			uint32_t seen = mic_done;
+		while (seen < want && ns < (uint64_t)ms * 4 * NSEC_PER_MSEC) {
+			uint32_t done;
 
 			(void)tsleep(&mic_event, PZERO, "dmic", MAX(1, (int)(100 * hz / 1000)));
-			while (seen < mic_done) {
-				const volatile int16_t *x = (const volatile int16_t *)(buffer + MIC_OFFSET + (seen % MIC_SLOTS) * MIC_PERIOD);
+			done = __atomic_load_n(&mic_done, __ATOMIC_ACQUIRE);
+			while (seen < done) {
+				uint32_t slot = seen % MIC_SLOTS;
+				uint32_t st = mic_slot_status[slot];
+				uint32_t off = mic_slot_offset[slot];
+				uint32_t bytes = mic_slot_bytes[slot];
+				uint32_t nframes = 0;
 
-				for (uint32_t i = 0; i < PERIOD_FRAMES; i++) {
-					int32_t a = x[i] < 0 ? -x[i] : x[i];
-
-					peak = MAX(peak, (uint32_t)a);
-					lo = MIN(lo, (int32_t)x[i]);
-					hi = MAX(hi, (int32_t)x[i]);
-					sum += (uint64_t)a;
-					nonzero += a != 0;
+				if (st != 0) {
+					mic_bad_periods++;
+				} else {
+					off = (off < MIC_PERIOD) ? (off & ~1u) : 0;
+					if (bytes > MIC_PERIOD - off) {
+						bytes = MIC_PERIOD - off;
+					}
+					nframes = bytes / 2;
+					if (nframes < PERIOD_FRAMES) {
+						mic_short_periods++;
+					}
 				}
-				samples += PERIOD_FRAMES;
+				if (nframes > 0) {
+					const volatile int16_t *x =
+					    (const volatile int16_t *)(buffer + MIC_OFFSET + slot * MIC_PERIOD + off);
+
+					__builtin_arm_dsb(0xf);
+					for (uint32_t i = 0; i < nframes; i++) {
+						int32_t a = x[i] < 0 ? -x[i] : x[i];
+
+						peak = MAX(peak, (uint32_t)a);
+						lo = MIN(lo, (int32_t)x[i]);
+						hi = MAX(hi, (int32_t)x[i]);
+						sum += (uint64_t)a;
+						nonzero += a != 0;
+					}
+					samples += nframes;
+				}
 				seen++;
 				if (asked < want) {
 					(void)mic_read(asked % MIC_SLOTS);
@@ -1127,9 +1296,11 @@ mic_capture(uint32_t type, uint32_t index, void (*select)(unsigned), unsigned co
 			}
 			absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
 		}
-		say("mic: %s%u: %u periods back, peak %u, mean %llu, range %d..%d, non-zero %u of %llu%s\n", name, k + 1, mic_done, peak,
-		    samples ? sum / samples : 0, lo, hi, nonzero, samples, peak > 50 ? " -- it hears" : "");
-		for (unsigned i = 0; i < 6 && mic_done < asked; i++) {
+		say("mic: %s%u: %u periods back, peak %u, mean %llu, range %d..%d, non-zero %u of %llu (short %u, bad %u)%s\n",
+		    name, k + 1, __atomic_load_n(&mic_done, __ATOMIC_ACQUIRE), peak,
+		    samples ? sum / samples : 0, lo, hi, nonzero, samples, mic_short_periods, mic_bad_periods,
+		    peak > 50 ? " -- it hears" : "");
+		for (unsigned i = 0; i < 6 && __atomic_load_n(&mic_done, __ATOMIC_ACQUIRE) < asked; i++) {
 			(void)tsleep(&mic_event, PZERO, "dmic", MAX(1, (int)(50 * hz / 1000)));
 		}
 	}
@@ -1207,9 +1378,10 @@ mic_capture(uint32_t type, uint32_t index, void (*select)(unsigned), unsigned co
 #define WCD_INTR_LEVEL_0        0x3474
 #define WCD_EFUSE_REG_0         0x34b0
 
-static vm_offset_t swrm, txm;
-static uint8_t swr_wid, swr_rid, wcd_dev;
-static bool swr_broken;
+static vm_offset_t swrm, txm, mic_reset_va, mic_lpi_va;
+static uint8_t swr_wid, swr_rid, wcd_dev, wcd_variant;
+static bool swr_broken, mic_hw_active, mic_reset_released, mic_quiesced;
+static uint32_t mic_mode, mic_prm_held_mask, mic_recordings, mic_up_fails;
 
 static void
 us_wait(uint32_t us)
@@ -1305,13 +1477,37 @@ mic_select_amic(unsigned k)
 	delay_for_interval(150, NSEC_PER_MSEC);
 }
 
+static void
+mic_swr_down(void)
+{
+	if (swrm != 0 && wcd_dev != 0 && !swr_broken && (rd(swrm + SWRM_LINK_STATUS) & 1)) {
+		for (unsigned n = 1; n <= 4; n++) {
+			(void)wcd_bits(WCD_ANA_MICB(n), 0xc0, 0x00);
+		}
+		(void)wcd_bits(WCD_ANA_BIAS, 0xc0, 0x00);
+		us_wait(1000);
+	}
+	if (mic_reset_released && mic_reset_va != 0) {
+		wr(mic_reset_va + 4, 0);
+		wr(mic_reset_va, 7u << 6 | 1u << 9);
+		us_wait(30);
+		mic_reset_released = false;
+	}
+	if (mic_prm_held_mask != 0) {
+		(void)mic_prm_release_mask(mic_prm_held_mask);
+		mic_prm_held_mask = 0;
+	}
+	wcd_dev = 0;
+	mic_hw_active = false;
+}
+
 static bool
 mic_swr_up(void)
 {
 	vm_offset_t lpi, tlmm, va;
-	uint32_t v[5], gain = 10, mode = 3, rate = 0, vol = 20, hw, cfg, chen = 0;
+	uint32_t gain = 10, mode = 3, rate = 0, vol = 20, smic = 1, hw, cfg, chen = 0, prm_mask;
 	uint8_t id[4] = { 0 }, b, scp = 0;
-	bool ok, linked = false;
+	bool linked = false, nx = is_nx789j();
 
 	(void)PE_parse_boot_argn("dadamic_lane", &mic_lane, sizeof(mic_lane));
 	(void)PE_parse_boot_argn("dadamic_si", &mic_si, sizeof(mic_si));
@@ -1321,48 +1517,85 @@ mic_swr_up(void)
 	(void)PE_parse_boot_argn("dadamic_mode", &mode, sizeof(mode));
 	(void)PE_parse_boot_argn("dadamic_rate", &rate, sizeof(rate));
 	(void)PE_parse_boot_argn("dadamic_vol", &vol, sizeof(vol));
+	(void)PE_parse_boot_argn("dadamic_smic", &smic, sizeof(smic));
 	(void)PE_parse_boot_argn("dadamic_chen", &chen, sizeof(chen));
 
-	/* the DSP's votes and clocks: macros, digital codec, the TX core clock (0x30c, the TX macro's and its SoundWire's) and VA's */
-	v[0] = 1;
-	ok = prm_request(0x08001032, v, 1, "the macros vote");
-	v[0] = 2;
-	ok = prm_request(0x08001032, v, 1, "the digital codec vote") && ok;
-	v[0] = 1; v[1] = 0x30c; v[2] = 19200000; v[3] = 1; v[4] = 0;
-	ok = prm_request(0x0800102c, v, 5, "the TX core clock at 19.2 MHz") && ok;
-	v[0] = 1; v[1] = 0x307; v[2] = 19200000; v[3] = 1; v[4] = 0;
-	ok = prm_request(0x0800102c, v, 5, "the VA core clock at 19.2 MHz") && ok;
-	if (!ok) {
-		say("mic: the LPASS clocks are not all given: stopping\n");
+	wcd_dev = 0;
+	wcd_variant = 0;
+	swr_broken = false;
+	swr_wid = 0;
+	swr_rid = 0;
+
+	/* the DSP's votes and clocks: macros, digital codec, TX core clock (0x30c) and VA core clock (0x307) */
+	prm_mask = mic_prm_acquire_all();
+	if (prm_mask != PRM_BIT_ALL) {
+		say("mic: the LPASS clocks are not all given (mask %#x): stopping\n", prm_mask);
+		(void)mic_prm_release_mask(prm_mask);
 		return false;
 	}
+	mic_prm_held_mask = prm_mask;
 	/* the codec's supplies (DT/mainline: L15B 1.8 V buck/rxtx/io, L2I 1.2 V px, BOB1 mic bias) */
 	say("mic: supplies: L15B %s, L2I %s, BOB1 %s\n", hakios_rpmh_regulator("ldob15", 1800, true, 7) ? "on" : "NOT VOTED",
 	    hakios_rpmh_regulator("ldoi2", 1200, true, 7) ? "on" : "NOT VOTED",
 	    hakios_rpmh_regulator("bobb1", 0, true, 0) ? "on" : "NOT VOTED");
 	delay_for_interval(5, NSEC_PER_MSEC);
-	/* its reset, gpio101: gpio, 16 mA, output; low 20 us, then high */
-	tlmm = ml_io_map(TLMM_PHYS + 0x1000 * 101, 0x1000);
+	/* its reset, gpio101: gpio, 16 mA, output; low 30 us, then high */
+	if (mic_reset_va == 0) {
+		mic_reset_va = ml_io_map(TLMM_PHYS + 0x1000 * 101, 0x1000);
+	}
+	tlmm = mic_reset_va;
+	if (tlmm == 0) {
+		say("mic: failed to map TLMM gpio101\n");
+		mic_swr_down();
+		return false;
+	}
 	wr(tlmm + 4, 0);
 	wr(tlmm, 7u << 6 | 1u << 9);
 	us_wait(30);
 	wr(tlmm + 4, 2);
+	mic_reset_released = true;
 	us_wait(30);
 	say("mic: the codec's reset (gpio101) released: cfg %#x io %#x\n", rd(tlmm), rd(tlmm + 4));
-	/* the master's pins: LPI gpio0 clock (function 1, 2 mA, no pull, slew 1), gpio1/2/14 data (same, keeper) */
-	lpi = ml_io_map(LPI_TLMM_PHYS, 0x10000);
+	/*
+	 * the master's pins: LPI gpio0 clock (function 1, no pull, slew 1), gpio1/2/14 data (same, keeper).
+	 * NX789J DTS tx_swr_clk_data_pinctrl specifies 4 mA (1u << 6); dada keeps 2 mA (0).
+	 */
+	if (mic_lpi_va == 0) {
+		mic_lpi_va = ml_io_map(LPI_TLMM_PHYS, 0x10000);
+	}
+	lpi = mic_lpi_va;
+	if (lpi == 0) {
+		say("mic: failed to map LPI TLMM\n");
+		mic_swr_down();
+		return false;
+	}
 	{
-		static const unsigned pins[4] = { 0, 1, 2, 14 };
+		static const unsigned swr_pins[4] = { 0, 1, 2, 14 };
+		uint32_t drv = nx ? (1u << 6) : 0u;
 
 		for (unsigned k = 0; k < 4; k++) {
-			wr(lpi + 0x1000 * pins[k], (k ? 2u : 0u) | 1u << 2 | 1u << 11);
-			wr(lpi + 0x1000 * pins[k] + 4, 0);
+			wr(lpi + 0x1000 * swr_pins[k], (k ? 2u : 0u) | 1u << 2 | drv | 1u << 11);
+			wr(lpi + 0x1000 * swr_pins[k] + 4, 0);
 		}
-		say("mic: SoundWire pins: gpio0 %#x gpio1 %#x gpio2 %#x gpio14 %#x\n", rd(lpi), rd(lpi + 0x1000), rd(lpi + 0x2000),
-		    rd(lpi + 0xe000));
+		say("mic: SoundWire pins (%u mA): gpio0 %#x gpio1 %#x gpio2 %#x gpio14 %#x\n", nx ? 4u : 2u,
+		    rd(lpi), rd(lpi + 0x1000), rd(lpi + 0x2000), rd(lpi + 0xe000));
 	}
 	/* the VA macro's frame-sync generator (the DT's qcom,fs-gen-sequence), the TX macro's clocks, its SoundWire clock */
-	va = ml_io_map(VA_MACRO_PHYS, 0x1000);
+	if (mic_va == 0) {
+		mic_va = ml_io_map(VA_MACRO_PHYS, 0x1000);
+	}
+	va = mic_va;
+	if (txm == 0) {
+		txm = ml_io_map(TX_MACRO_PHYS, 0x1000);
+	}
+	if (swrm == 0) {
+		swrm = ml_io_map(SWRM_PHYS, 0x6000);
+	}
+	if (va == 0 || txm == 0 || swrm == 0) {
+		say("mic: failed to map LPASS/SWRM blocks\n");
+		mic_swr_down();
+		return false;
+	}
 	wr(va + 0x0000, rd(va + 0x0000) | 1);
 	wr(va + 0x0004, rd(va + 0x0004) | 3);
 	wr(va + 0x0004, (rd(va + 0x0004) & ~3u) | 1);
@@ -1375,7 +1608,6 @@ mic_swr_up(void)
 	for (unsigned k = 0; k < 3; k++) {                     /* va_macro_probe() with a SoundWire master: the mics' clocks, divider 1 */
 		wr(va + 0xd0 + 4 * k, (rd(va + 0xd0 + 4 * k) & ~0xeeu) | 0xcc);
 	}
-	txm = ml_io_map(TX_MACRO_PHYS, 0x1000);
 	wr(txm + 0x0090, rd(txm + 0x0090) | 1);                 /* FREQ_MCLK: 9.6 MHz */
 	wr(txm + 0x0000, rd(txm + 0x0000) | 1);                 /* MCLK */
 	wr(txm + 0x0004, rd(txm + 0x0004) | 1);                 /* FS counter */
@@ -1385,7 +1617,6 @@ mic_swr_up(void)
 	say("mic: TX macro: mclk %#x fs %#x swr %#x freq %#x; VA: mclk %#x fs %#x top %#x swr %#x\n", rd(txm), rd(txm + 4),
 	    rd(txm + 8), rd(txm + 0x90), rd(va), rd(va + 4), rd(va + 0x80), rd(va + 8));
 	/* the master, as qcom_swrm_init() starts a v2.0 one: frame 50 x 2 (rows index 1, columns index 0) */
-	swrm = ml_io_map(SWRM_PHYS, 0x6000);
 	hw = rd(swrm + SWRM_COMP_HW_VERSION);
 	wr(swrm + SWRM_FRAME_CTRL(0), (rd(swrm + SWRM_FRAME_CTRL(0)) & ~0xffu) | 1u << 3 | 0u);
 	wr(swrm + SWRM_ENUMERATOR_CFG, 1);
@@ -1408,6 +1639,7 @@ mic_swr_up(void)
 	say("mic: the SoundWire master (version %#x, params %#x): link %s (link status %#x, comp status %#x)\n", hw,
 	    rd(swrm + SWRM_COMP_PARAMS), linked ? "UP" : "NOT UP", rd(swrm + SWRM_LINK_STATUS), rd(swrm + SWRM_COMP_STATUS));
 	if (!linked) {
+		mic_swr_down();
 		return false;
 	}
 	/* the codec's TX device enumerated: ID ...01170223 (the DT's wcd939x-tx-slave 0x0e 0x01170223) */
@@ -1433,16 +1665,31 @@ mic_swr_up(void)
 				say("mic:   device %u: ID %#x%08x\n", d, rd(swrm + SWRM_DEV_ID_2(d)), rd(swrm + SWRM_DEV_ID_1(d)));
 			}
 		}
+		mic_swr_down();
 		return false;
 	}
 	for (unsigned i = 0; i < 4; i++) {
 		(void)swr_read(wcd_dev, WCD_CHIP_ID0 + i, &id[i]);
 	}
 	(void)swr_read(wcd_dev, WCD_EFUSE_REG_0, &scp);
-	say("mic: the codec's chip ID %02x %02x %02x %02x, variant %u (WCD9395 is 5)\n", id[0], id[1], id[2], id[3], (scp >> 1) & 0xf);
-	/* wcd939x_bind(): the mic biases' 2750 mV (DT qcom,cdc-micbiasN-mv); wcd939x_io_init(); interrupts as edges */
-	for (unsigned n = 1; n <= 4; n++) {
-		(void)wcd_bits(WCD_ANA_MICB(n), 0x3f, (2750 - 1000) / 50);
+	wcd_variant = (scp >> 1) & 0xf;
+	say("mic: the codec's chip ID %02x %02x %02x %02x, variant %u (WCD9395 is 5)\n", id[0], id[1], id[2], id[3], wcd_variant);
+	/*
+	 * wcd939x_bind(): micbias voltages from DT qcom,cdc-micbiasN-mv:
+	 *   - NX789J (nx789j-stock.dts): MICBIAS1/3/4 = 2500 mV, MICBIAS2 (headset) = 2700 mV
+	 *   - dada (Xiaomi 15):          MICBIAS1..4  = 2750 mV
+	 */
+	{
+		static const uint16_t nx_bias_mv[4] = { 2500, 2700, 2500, 2500 };
+
+		for (unsigned n = 1; n <= 4; n++) {
+			uint16_t mv = nx ? nx_bias_mv[n - 1] : 2750;
+
+			(void)wcd_bits(WCD_ANA_MICB(n), 0x3f, (uint8_t)((mv - 1000) / 50));
+		}
+		say("mic: WCD9395 micbias %s: %u/%u/%u/%u mV\n", nx ? "NX789J" : "dada",
+		    nx ? nx_bias_mv[0] : 2750, nx ? nx_bias_mv[1] : 2750,
+		    nx ? nx_bias_mv[2] : 2750, nx ? nx_bias_mv[3] : 2750);
 	}
 	(void)wcd_bits(WCD_ANA_BIAS, 0x80, 0x80);
 	(void)wcd_bits(WCD_ANA_BIAS, 0x40, 0x40);
@@ -1486,6 +1733,7 @@ mic_swr_up(void)
 		(void)wcd_bits(0x3011, 0x80, 0x80);
 	}
 	if (swr_broken) {
+		mic_swr_down();
 		return false;
 	}
 	/* the stream: ports in the bank not in use, frame 50 x 16 there, the banks switched, then the other bank too */
@@ -1509,9 +1757,9 @@ mic_swr_up(void)
 		    "interrupts %#x\n", b, ch, si, lane, scp, mic_mport, rd(swrm + SWRM_DP_CTRL(mic_mport, b)),
 		    rd(swrm + SWRM_DP_CTRL2(mic_mport, b)), rd(swrm + SWRM_INT_STATUS));
 	}
-	/* the TX macro's decimator 0 from SWR_MIC0 (an analog mic), 48 kHz; on, muted; high-pass 150 Hz; unmuted */
+	/* the TX macro's decimator 0 from SMIC MUX0 (default 1 = SWR_MIC0; override dadamic_smic=), 48 kHz; HPF 150 Hz */
 	wr(txm + 0x0404, rd(txm + 0x0404) & ~0x87u);            /* not DMIC, mode 0 */
-	wr(txm + 0x0100, (rd(txm + 0x0100) & ~0x0fu) | 1);      /* SMIC MUX0: SWR_MIC0 */
+	wr(txm + 0x0100, (rd(txm + 0x0100) & ~0x0fu) | (smic & 0x0fu));
 	wr(txm + 0x0104, (rd(txm + 0x0104) & ~0x03u) | 1);      /* DEC0 MUX: SWR_MIC */
 	wr(txm + 0x0400, (rd(txm + 0x0400) & ~0x0fu) | 4);
 	wr(txm + 0x0400, rd(txm + 0x0400) | 0x10);
@@ -1539,6 +1787,7 @@ mic_swr_up(void)
 		}
 		say("mic: codec:%s\n", line);
 	}
+	mic_hw_active = true;
 	return true;
 }
 
@@ -1548,6 +1797,7 @@ mic_swr(void)
 	if (mic_swr_up()) {
 		mic_capture(1, 4, mic_select_amic, 5, "AMIC");
 		say("mic: afterwards: SoundWire interrupts %#x, slave status %#x\n", rd(swrm + SWRM_INT_STATUS), rd(swrm + SWRM_SLV_STATUS));
+		mic_swr_down();
 	}
 }
 
@@ -1562,6 +1812,8 @@ mic_swr(void)
 #define MRING_FRAMES            16384           /* 341 ms; a power of two */
 #define MRING_KEEP              1920            /* 40 ms behind the DSP */
 #define MRING_MOST              4800            /* more than 100 ms waiting: the oldest is skipped */
+#define MIC_WANT_DEV            1u              /* /dev/redwood-mic open (cleared on VFS last close) */
+#define MIC_WANT_SELFTEST       2u              /* dadamic_selftest active (disjoint from userland open) */
 
 static int16_t *mring;
 static volatile uint64_t mring_written;
@@ -1610,15 +1862,17 @@ mic_dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 static int
 mic_dev_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
 {
-	mic_ios_wants = 1;
+	__atomic_or_fetch(&mic_ios_wants, MIC_WANT_DEV, __ATOMIC_ACQ_REL);
 	wakeup(&mic_ios_wants);
 	return 0;
 }
 
+/* (XNU specfs calls d_close on the last close of the vnode) */
 static int
 mic_dev_close(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
 {
-	mic_ios_wants = 0;
+	__atomic_and_fetch(&mic_ios_wants, ~MIC_WANT_DEV, __ATOMIC_ACQ_REL);
+	wakeup(&mic_event);
 	return 0;
 }
 
@@ -1631,24 +1885,38 @@ static const struct cdevsw mic_cdevsw = {
 static void
 mic_ios_thread(void *arg __unused, wait_result_t wr_ __unused)
 {
-	uint32_t amic = 1, recordings = 0;
+	uint32_t amic = 1;
 	bool up = false;
 
 	(void)PE_parse_boot_argn("dadamic_amic", &amic, sizeof(amic));
-	for (;;) {
+	if (amic < 1 || amic > 5) {
+		amic = 1;
+	}
+	while (!mic_quiescing) {
 		uint32_t asked = 0, seen = 0, peak = 0;
 		uint64_t began, ns, frames = 0;
 
-		while (!mic_ios_wants) {
+		while (!__atomic_load_n(&mic_ios_wants, __ATOMIC_ACQUIRE) && !mic_quiescing) {
 			(void)tsleep(&mic_ios_wants, PZERO, "micwait", MAX(1, (int)(200 * hz / 1000)));
 		}
-		recordings++;
+		if (mic_quiescing) {
+			break;
+		}
+		mic_recordings++;
 		if (!up) {
 			up = mic_swr_up();
 			if (!up) {
-				say("mic: the microphone's path did not come up: iOS hears silence\n");
-				return;
+				mic_up_fails++;
+				say("mic: the microphone's path did not come up (attempt %u/3): iOS hears silence\n", mic_up_fails);
+				if (mic_up_fails >= 3) {
+					return;
+				}
+				for (unsigned w = 0; w < 20 && __atomic_load_n(&mic_ios_wants, __ATOMIC_ACQUIRE) && !mic_quiescing; w++) {
+					delay_for_interval(100, NSEC_PER_MSEC);
+				}
+				continue;
 			}
+			mic_up_fails = 0;
 			if (amic != 1) {
 				mic_select_amic(amic - 1);
 			}
@@ -1656,46 +1924,75 @@ mic_ios_thread(void *arg __unused, wait_result_t wr_ __unused)
 		}
 		began = mach_absolute_time();
 		if (!mic_graphs_start(1, 4)) {
-			say("mic: iOS records (%u), but the DSP's graphs did not start\n", recordings);
+			say("mic: iOS records (%u), but the DSP's graphs did not start\n", mic_recordings);
 			delay_for_interval(1000, NSEC_PER_MSEC);
 			continue;
 		}
 		mring_primed = false;
 		mring_skipped = mring_dry = 0;
 		mring_read = __atomic_load_n(&mring_written, __ATOMIC_ACQUIRE);
-		mic_done = 0;
+		__atomic_store_n(&mic_done, 0u, __ATOMIC_RELEASE);
 		absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
-		say("mic: iOS records (%u): the graphs started in %llu ms\n", recordings, ns / NSEC_PER_MSEC);
+		say("mic: iOS records (%u): the graphs started in %llu ms\n", mic_recordings, ns / NSEC_PER_MSEC);
 		began = mach_absolute_time();
 		while (asked < MIC_SLOTS) {
 			(void)mic_read(asked % MIC_SLOTS);
 			asked++;
 		}
-		while (mic_ios_wants) {
+		while (__atomic_load_n(&mic_ios_wants, __ATOMIC_ACQUIRE) && !mic_quiescing) {
+			uint32_t done;
+
 			(void)tsleep(&mic_event, PZERO, "micios", MAX(1, (int)(100 * hz / 1000)));
-			while (seen < mic_done) {
-				const volatile int16_t *x = (const volatile int16_t *)(buffer + MIC_OFFSET + (seen % MIC_SLOTS) * MIC_PERIOD);
-				uint64_t at = mring_written;
+			done = __atomic_load_n(&mic_done, __ATOMIC_ACQUIRE);
+			while (seen < done) {
+				uint32_t slot = seen % MIC_SLOTS;
+				uint32_t st = mic_slot_status[slot];
+				uint32_t off = mic_slot_offset[slot];
+				uint32_t bytes = mic_slot_bytes[slot];
+				uint32_t nframes = 0;
 
-				for (uint32_t i = 0; i < PERIOD_FRAMES; i++) {
-					int32_t a = x[i] < 0 ? -x[i] : x[i];
-
-					peak = MAX(peak, (uint32_t)a);
-					mring[(at + i) % MRING_FRAMES] = x[i];
+				if (st != 0) {
+					mic_bad_periods++;
+				} else {
+					off = (off < MIC_PERIOD) ? (off & ~1u) : 0;
+					if (bytes > MIC_PERIOD - off) {
+						bytes = MIC_PERIOD - off;
+					}
+					nframes = bytes / 2;
+					if (nframes < PERIOD_FRAMES) {
+						mic_short_periods++;
+					}
 				}
-				__atomic_store_n(&mring_written, at + PERIOD_FRAMES, __ATOMIC_RELEASE);
-				frames += PERIOD_FRAMES;
-				(void)mic_read(seen % MIC_SLOTS);
+				if (nframes > 0) {
+					const volatile int16_t *x =
+					    (const volatile int16_t *)(buffer + MIC_OFFSET + slot * MIC_PERIOD + off);
+					uint64_t at = mring_written;
+
+					__builtin_arm_dsb(0xf);
+					for (uint32_t i = 0; i < nframes; i++) {
+						int32_t a = x[i] < 0 ? -x[i] : x[i];
+
+						peak = MAX(peak, (uint32_t)a);
+						mring[(at + i) % MRING_FRAMES] = x[i];
+					}
+					__atomic_store_n(&mring_written, at + nframes, __ATOMIC_RELEASE);
+					frames += nframes;
+				}
+				if (__atomic_load_n(&mic_ios_wants, __ATOMIC_ACQUIRE) && !mic_quiescing) {
+					(void)mic_read(slot);
+					asked++;
+				}
 				seen++;
 			}
 		}
-		for (unsigned i = 0; i < 6 && mic_done < seen + MIC_SLOTS; i++) {
+		for (unsigned i = 0; i < 6 && __atomic_load_n(&mic_done, __ATOMIC_ACQUIRE) < asked && !mic_quiescing; i++) {
 			(void)tsleep(&mic_event, PZERO, "micios", MAX(1, (int)(50 * hz / 1000)));
 		}
 		mic_graphs_stop();
 		absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
-		say("mic: iOS stopped recording (%u) after %llu ms: %llu ms heard, peak %u; %llu frames skipped, %llu reads short\n", recordings,
-		    ns / NSEC_PER_MSEC, frames * 1000 / RATE, peak, mring_skipped, mring_dry);
+		say("mic: iOS stopped (%u) after %llu ms: %llu ms heard, peak %u; skip %llu dry %llu short %u bad %u\n",
+		    mic_recordings, ns / NSEC_PER_MSEC, frames * 1000 / RATE, peak, mring_skipped, mring_dry,
+		    mic_short_periods, mic_bad_periods);
 	}
 }
 
@@ -1706,15 +2003,19 @@ mic_selftest_thread(void *arg __unused, wait_result_t wr_ __unused)
 	uint32_t secs = 3;
 
 	(void)PE_parse_boot_argn("dadamic_selftest", &secs, sizeof(secs));
-	for (unsigned round = 1; round <= 2; round++) {
+	for (unsigned round = 1; round <= 2 && !mic_quiescing; round++) {
 		uint64_t got = 0, start, ns = 0;
 		int16_t chunk[480];
 		uint32_t peak = 0;
 
 		delay_for_interval(2000, NSEC_PER_MSEC);
+		if (mic_quiescing) {
+			break;
+		}
 		start = mach_absolute_time();
-		(void)mic_dev_open(0, 0, 0, NULL);
-		while (ns < (uint64_t)secs * NSEC_PER_SEC) {
+		__atomic_or_fetch(&mic_ios_wants, MIC_WANT_SELFTEST, __ATOMIC_ACQ_REL);
+		wakeup(&mic_ios_wants);
+		while (ns < (uint64_t)secs * NSEC_PER_SEC && !mic_quiescing) {
 			uio_t uio;
 
 			delay_for_interval(10, NSEC_PER_MSEC);
@@ -1731,7 +2032,8 @@ mic_selftest_thread(void *arg __unused, wait_result_t wr_ __unused)
 			uio_free(uio);
 			absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
 		}
-		(void)mic_dev_close(0, 0, 0, NULL);
+		__atomic_and_fetch(&mic_ios_wants, ~MIC_WANT_SELFTEST, __ATOMIC_ACQ_REL);
+		wakeup(&mic_event);
 		say("mic: self-test round %u: %llu frames read in %u s (%llu%%), peak %u\n", round, got, secs,
 		    got * 100 / ((uint64_t)secs * RATE), peak);
 	}
@@ -1766,18 +2068,22 @@ mic_test(void)
 	uint32_t v[5], mclk = 0, div_index;
 	bool ok;
 
+	if (is_nx789j()) {
+		say("mic: dadamic=1 (VA DMIC) refused on NX789J (cdc_dmic01..67 disabled in DTS); use dadamic=4/2/3\n");
+		return;
+	}
 	/* the DSP's votes: LPASS macros (1), digital codec (2), then the VA core clock (0x307) */
 	v[0] = 1;
-	ok = prm_request(0x08001032, v, 1, "the macros vote");
+	ok = prm_request(PRM_PARAM_HW_CORE, v, 1, "the macros vote");
 	v[0] = 2;
-	ok = prm_request(0x08001032, v, 1, "the digital codec vote") && ok;
+	ok = prm_request(PRM_PARAM_HW_CORE, v, 1, "the digital codec vote") && ok;
 	if (!ok) {
 		say("mic: no PRM votes: the LPASS registers stay unclocked, stopping\n");
 		return;
 	}
 	for (unsigned i = 0; i < 2 && mclk == 0; i++) {
 		v[0] = 1; v[1] = 0x307; v[2] = i == 0 ? 19200000 : 9600000; v[3] = 1; v[4] = 0;
-		if (prm_request(0x0800102c, v, 5, i == 0 ? "the VA core clock at 19.2 MHz" : "the VA core clock at 9.6 MHz")) {
+		if (prm_request(PRM_PARAM_CLK, v, 5, i == 0 ? "the VA core clock at 19.2 MHz" : "the VA core clock at 9.6 MHz")) {
 			mclk = v[2];
 		}
 	}
@@ -1832,10 +2138,284 @@ mic_test(void)
 	mic_capture(3, 1, mic_select_dmic, 8, "DMIC");
 }
 
+/* ---- Stage 1 read-only microphone hardware probe (boot-arg dadamic=4) ------------------------------------------
+ *
+ * Strictly zero MMIO writes, zero RPMh votes, zero SoundWire bus commands, zero playback blocking:
+ * runs in its own thread after dual AW88261 feeder() is live. Reads cmd_db (ldob15/ldoi2/bobb1) and
+ * APPS TLMM gpio101 directly, then requests the 4 ADSP PRM LPASS votes/clocks so LPI TLMM, VA_MACRO,
+ * TX_MACRO, and va_swr_master (0x07630000) are safely clocked for pure rd() inspection, and immediately
+ * releases all acquired PRM votes in reverse order.
+ */
+#define CMD_DB_SM8750_PHYS      0x81c60000UL
+#define CMD_DB_SIZE             0x20000UL
+
+struct mic_cmd_db_slave {
+	uint16_t id, header_offset, data_offset, count, version, reserved[3];
+};
+struct mic_cmd_db_header {
+	uint32_t version;
+	uint8_t magic[4];
+	struct mic_cmd_db_slave slave[8];
+	uint32_t checksum, reserved;
+	uint8_t data[];
+};
+struct mic_cmd_db_entry {
+	char id[8];
+	uint32_t priority[2];
+	uint32_t address;
+	uint16_t length, offset;
+};
+
+static const struct mic_cmd_db_header *mic_cmd_db;
+static bool mic_probe_done;
+static uint32_t probe_prm_mask, probe_prm_rel_mask;
+static uint32_t probe_cmd_db_ldob15, probe_cmd_db_ldoi2, probe_cmd_db_bobb1;
+static uint32_t probe_gpio101_cfg, probe_gpio101_io;
+static uint32_t probe_va_id, probe_swrm_ver, probe_swrm_link, probe_swrm_slv;
+
+static uint32_t
+mic_cmd_db_lookup(const char *name, uint16_t *slave_id_out, uint16_t *aux_len_out)
+{
+	char id[8] = { 0 };
+	size_t nlen = strlen(name);
+
+	if (slave_id_out != NULL) {
+		*slave_id_out = 0;
+	}
+	if (aux_len_out != NULL) {
+		*aux_len_out = 0;
+	}
+	if (mic_cmd_db == NULL) {
+		const struct hakios_soc_facts *soc = hakios_soc_facts();
+		uint64_t phys = (soc != NULL && soc->cmd_db_phys != 0) ? soc->cmd_db_phys :
+		    (hakios_soc_is_sm8750() ? CMD_DB_SM8750_PHYS : 0);
+
+		if (phys == 0) {
+			return 0;
+		}
+		mic_cmd_db = (const struct mic_cmd_db_header *)ml_io_map_wcomb((vm_offset_t)phys, CMD_DB_SIZE);
+		if (mic_cmd_db == NULL) {
+			return 0;
+		}
+	}
+	if (mic_cmd_db->magic[0] != 0xdb || mic_cmd_db->magic[1] != 0x30 ||
+	    mic_cmd_db->magic[2] != 0x03 || mic_cmd_db->magic[3] != 0x0c) {
+		return 0;
+	}
+	memcpy(id, name, MIN(nlen, sizeof(id)));
+	for (unsigned s = 0; s < 8; s++) {
+		const struct mic_cmd_db_slave *slave = &mic_cmd_db->slave[s];
+		size_t hdr_end;
+
+		if (slave->id == 0 || slave->count == 0 || slave->count > 512) {
+			continue;
+		}
+		hdr_end = __builtin_offsetof(struct mic_cmd_db_header, data) + (size_t)slave->header_offset +
+		    (size_t)slave->count * sizeof(struct mic_cmd_db_entry);
+		if (hdr_end > CMD_DB_SIZE) {
+			continue;
+		}
+		const struct mic_cmd_db_entry *entry =
+		    (const struct mic_cmd_db_entry *)(mic_cmd_db->data + slave->header_offset);
+		for (unsigned i = 0; i < slave->count; i++) {
+			if (memcmp(entry[i].id, id, sizeof(id)) == 0) {
+				if (slave_id_out != NULL) {
+					*slave_id_out = slave->id;
+				}
+				if (aux_len_out != NULL) {
+					*aux_len_out = entry[i].length;
+				}
+				return entry[i].address;
+			}
+		}
+	}
+	return 0;
+}
+
+static void
+mic_probe_readonly(void)
+{
+	uint16_t s1 = 0, l1 = 0, s2 = 0, l2 = 0, s3 = 0, l3 = 0;
+	uint32_t prm_mask = 0, rel_mask = 0;
+
+	say("mic: probe: Stage 1 read-only survey starting (zero MMIO/RPMh/SWR writes)\n");
+
+	/* 1. Pure read-only cmd_db presence check (DDR reserved memory, always safe) */
+	probe_cmd_db_ldob15 = mic_cmd_db_lookup("ldob15", &s1, &l1);
+	probe_cmd_db_ldoi2 = mic_cmd_db_lookup("ldoi2", &s2, &l2);
+	probe_cmd_db_bobb1 = mic_cmd_db_lookup("bobb1", &s3, &l3);
+	say("mic: probe: cmd_db: ldob15=%#x(s%u,l%u) ldoi2=%#x(s%u,l%u) bobb1=%#x(s%u,l%u)\n",
+	    probe_cmd_db_ldob15, s1, l1, probe_cmd_db_ldoi2, s2, l2, probe_cmd_db_bobb1, s3, l3);
+
+	/* 2. Pure read-only APPS TLMM gpio101 (WCD9395 reset pin, always clocked) */
+	if (mic_reset_va == 0) {
+		mic_reset_va = ml_io_map(TLMM_PHYS + 0x1000 * 101, 0x1000);
+	}
+	if (mic_reset_va != 0) {
+		probe_gpio101_cfg = rd(mic_reset_va);
+		probe_gpio101_io = rd(mic_reset_va + 4);
+		say("mic: probe: TLMM gpio101 (WCD reset): cfg=%#x io=%#x\n", probe_gpio101_cfg, probe_gpio101_io);
+	} else {
+		say("mic: probe: failed to map TLMM gpio101\n");
+	}
+
+	/* 3. Request 4 ADSP PRM votes/clocks before reading LPASS/VA/TX/SWRM (unclocked reads fault) */
+	prm_mask = mic_prm_acquire_all();
+	probe_prm_mask = prm_mask;
+	say("mic: probe: PRM acquire mask=%#x (want %#x)\n", prm_mask, PRM_BIT_ALL);
+
+	if (prm_mask == PRM_BIT_ALL) {
+		delay_for_interval(10, NSEC_PER_MSEC);
+
+		/* 4. Pure read-only LPI TLMM SoundWire TX pins (gpio0/1/2/14) */
+		if (mic_lpi_va == 0) {
+			mic_lpi_va = ml_io_map(LPI_TLMM_PHYS, 0x10000);
+		}
+		if (mic_lpi_va != 0) {
+			say("mic: probe: LPI SWR: g0=%#x/%#x g1=%#x/%#x g2=%#x/%#x g14=%#x/%#x\n",
+			    rd(mic_lpi_va), rd(mic_lpi_va + 4),
+			    rd(mic_lpi_va + 0x1000), rd(mic_lpi_va + 0x1004),
+			    rd(mic_lpi_va + 0x2000), rd(mic_lpi_va + 0x2004),
+			    rd(mic_lpi_va + 0xe000), rd(mic_lpi_va + 0xe004));
+		}
+
+		/* 5. Pure read-only VA_MACRO (0x07660000) */
+		if (mic_va == 0) {
+			mic_va = ml_io_map(VA_MACRO_PHYS, 0x1000);
+		}
+		if (mic_va != 0) {
+			uint32_t c0 = rd(mic_va + 0xc0), c1 = rd(mic_va + 0xc4), c2 = rd(mic_va + 0xc8);
+
+			probe_va_id = ((c0 & 0xffu) << 16) | ((c1 & 0xffu) << 8) | (c2 & 0xffu);
+			say("mic: probe: VA_MACRO: mclk=%#x fs=%#x swr=%#x top=%#x dmic=%#x id=%02x%02x%02x\n",
+			    rd(mic_va), rd(mic_va + 4), rd(mic_va + 8), rd(mic_va + 0x80), rd(mic_va + 0x94),
+			    c0 & 0xffu, c1 & 0xffu, c2 & 0xffu);
+			say("mic: probe: VA_MACRO swr_mic_ctl=%#x %#x %#x\n",
+			    rd(mic_va + 0xd0), rd(mic_va + 0xd4), rd(mic_va + 0xd8));
+		}
+
+		/* 6. Pure read-only TX_MACRO (0x06ae0000) */
+		if (txm == 0) {
+			txm = ml_io_map(TX_MACRO_PHYS, 0x1000);
+		}
+		if (txm != 0) {
+			say("mic: probe: TX_MACRO: mclk=%#x fs=%#x swr=%#x freq=%#x mux=%#x/%#x\n",
+			    rd(txm), rd(txm + 4), rd(txm + 8), rd(txm + 0x90), rd(txm + 0x100), rd(txm + 0x104));
+			say("mic: probe: TX_MACRO dec0: ctl=%#x cfg0=%#x vol=%#x sec2=%#x\n",
+			    rd(txm + 0x400), rd(txm + 0x404), rd(txm + 0x40c), rd(txm + 0x418));
+		}
+
+		/* 7. Pure read-only va_swr_master (0x07630000, SoundWire v2.0; never reads SWRM_RD_FIFO) */
+		if (swrm == 0) {
+			swrm = ml_io_map(SWRM_PHYS, 0x6000);
+		}
+		if (swrm != 0) {
+			probe_swrm_ver = rd(swrm + SWRM_COMP_HW_VERSION);
+			probe_swrm_link = rd(swrm + SWRM_LINK_STATUS);
+			probe_swrm_slv = rd(swrm + SWRM_SLV_STATUS);
+			say("mic: probe: SWRM(0x7630000): ver=%#x cfg=%#x st=%#x ee=%#x par=%#x fcfg=%#x\n",
+			    probe_swrm_ver, rd(swrm + SWRM_COMP_CFG), rd(swrm + SWRM_COMP_STATUS),
+			    rd(swrm + SWRM_LINK_MANAGER_EE), rd(swrm + SWRM_COMP_PARAMS),
+			    rd(swrm + SWRM_CMD_FIFO_CFG));
+			say("mic: probe: SWRM link=%#x clk=%#x enum=%#x frm0=%#x mcp=%#x/%#x slv=%#x int=%#x fst=%#x\n",
+			    probe_swrm_link, rd(swrm + SWRM_CLK_CTRL), rd(swrm + SWRM_ENUMERATOR_CFG),
+			    rd(swrm + SWRM_FRAME_CTRL(0)), rd(swrm + SWRM_MCP_CFG), rd(swrm + SWRM_MCP_STATUS),
+			    probe_swrm_slv, rd(swrm + SWRM_INT_STATUS), rd(swrm + SWRM_FIFO_STATUS));
+			for (uint8_t d = 1; d <= 11; d++) {
+				uint32_t lo = rd(swrm + SWRM_DEV_ID_1(d));
+
+				if (lo != 0) {
+					uint32_t hi = rd(swrm + SWRM_DEV_ID_2(d));
+					uint32_t st = (probe_swrm_slv >> (2 * d)) & 3u;
+
+					say("mic: probe: SWRM dev%u: id=%#x%08x st=%u\n", d, hi, lo, st);
+				}
+			}
+		}
+	} else {
+		say("mic: probe: PRM incomplete (mask %#x): skipping LPASS/VA/TX/SWRM reads\n", prm_mask);
+	}
+
+	/* 8. Release all acquired PRM votes/clocks in reverse order */
+	if (prm_mask != 0) {
+		rel_mask = mic_prm_release_mask(prm_mask);
+		probe_prm_rel_mask = rel_mask;
+	}
+	mic_probe_done = true;
+	say("mic: probe: PRM release mask=%#x (of %#x); read-only survey complete\n", rel_mask, prm_mask);
+}
+
+static void
+mic_probe_thread(void *arg __unused, wait_result_t wr_ __unused)
+{
+	for (unsigned i = 0; i < 50 && !__atomic_load_n(&feeder_running, __ATOMIC_ACQUIRE) && !mic_quiescing; i++) {
+		delay_for_interval(100, NSEC_PER_MSEC);
+	}
+	if (mic_quiescing) {
+		return;
+	}
+	delay_for_interval(1000, NSEC_PER_MSEC);
+	if (mic_quiescing) {
+		return;
+	}
+	mic_probe_readonly();
+}
+
+void hakios_dada_audio_quiesce(void);
+
+/*
+ * Shutdown / reboot / panic quiesce (one CPU, interrupts off, no locks, no sleeping, no GPR/RPMh/LPASS):
+ * if WCD9395 reset (APPS TLMM gpio101) was ever released, assert it low to cut all 4 MICBIAS rails
+ * cleanly in hardware. Complete no-op when dadamic=0 or dadamic=4.
+ */
+void
+hakios_dada_audio_quiesce(void)
+{
+	mic_quiescing = true;
+	nx_watcher_stop = true;
+	__atomic_store_n(&mic_ios_wants, 0u, __ATOMIC_RELEASE);
+	if (mic_reset_released && mic_reset_va != 0) {
+		wr(mic_reset_va + 4, 0);
+		wr(mic_reset_va, 7u << 6 | 1u << 9);
+		mic_reset_released = false;
+		mic_hw_active = false;
+		mic_quiesced = true;
+		say("mic: quiesce: WCD9395 reset (gpio101) asserted low\n");
+	}
+}
+
+static int
+sysctl_nx789j_mic_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	char buf[384];
+	int n;
+	size_t len;
+
+	n = snprintf(buf, sizeof(buf),
+	    "nx=%u mode=%u probe=%u prm=0x%x/0x%x db=0x%x/0x%x/0x%x g101=0x%x/0x%x "
+	    "va=0x%06x swrm=0x%x link=0x%x slv=0x%x hw=%u dev=%u var=%u rec=%u "
+	    "done=%u short=%u bad=%u bytes=%u st=0x%x q=%u",
+	    is_nx789j() ? 1u : 0u, mic_mode, mic_probe_done ? 1u : 0u,
+	    probe_prm_mask, probe_prm_rel_mask,
+	    probe_cmd_db_ldob15, probe_cmd_db_ldoi2, probe_cmd_db_bobb1,
+	    probe_gpio101_cfg, probe_gpio101_io,
+	    probe_va_id, probe_swrm_ver, probe_swrm_link, probe_swrm_slv,
+	    mic_hw_active ? 1u : 0u, (uint32_t)wcd_dev, (uint32_t)wcd_variant, mic_recordings,
+	    __atomic_load_n(&mic_done, __ATOMIC_ACQUIRE), mic_short_periods, mic_bad_periods,
+	    mic_bytes_last, mic_status_last, mic_quiesced ? 1u : 0u);
+	len = (n < 0) ? 0 : ((size_t)n >= sizeof(buf) ? sizeof(buf) - 1 : (size_t)n);
+	return SYSCTL_OUT(req, buf, len + 1);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_mic_stats,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_nx789j_mic_stats, "A", "NX789J WCD9395 microphone probe and capture stats");
+
 static void
 audio_thread(void *arg __unused, wait_result_t wr_ __unused)
 {
 	const char *e;
+	uint32_t mic = 0;
 
 	hakios_adsp_gpr_event = gpr_event;
 	if (!dsp_ready()) {
@@ -1952,17 +2532,16 @@ audio_thread(void *arg __unused, wait_result_t wr_ __unused)
 		say("the DSP took no period: what iOS plays does not go to it\n");
 		return;
 	}
-	{
-		uint32_t mic = 0;
-
-		if (PE_parse_boot_argn("dadamic", &mic, sizeof(mic)) && mic) {
-			if (mic == 3) {
-				mic_for_ios();
-			} else if (mic == 2) {
-				mic_swr();
-			} else {
-				mic_test();
-			}
+	if (PE_parse_boot_argn("dadamic", &mic, sizeof(mic)) && mic) {
+		mic_mode = mic;
+		if (mic == 3) {
+			mic_for_ios();
+		} else if (mic == 2) {
+			mic_swr();
+		} else if (mic == 1) {
+			mic_test();
+		} else if (mic != 4) {
+			say("mic: unknown dadamic=%u (use 4=probe, 2=WCD9395 test, 3=/dev/redwood-mic)\n", mic);
 		}
 	}
 	ring = (int16_t *)kalloc_data(RING_FRAMES * CHANNELS * 2, Z_WAITOK | Z_ZERO);
@@ -1979,6 +2558,15 @@ audio_thread(void *arg __unused, wait_result_t wr_ __unused)
 			thread_deallocate(wthread);
 		} else {
 			say("sound: failed to start AW88261 watcher thread\n");
+		}
+	}
+	if (mic == 4) {
+		thread_t pthread;
+
+		if (kernel_thread_start(mic_probe_thread, NULL, &pthread) == KERN_SUCCESS) {
+			thread_deallocate(pthread);
+		} else {
+			say("mic: failed to start Stage 1 read-only probe thread\n");
 		}
 	}
 	feeder();

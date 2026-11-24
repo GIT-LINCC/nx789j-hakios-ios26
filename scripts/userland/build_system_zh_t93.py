@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build system-zh.apfs for NX789J iOS 26 (trial-93):
+"""Build system-zh.apfs for NX789J iOS 26 (trial-93 + Phase 2 P0 assets):
 - Strictly preserves 100% of the working baseline system.manifest & overlays without touching read-only /root/hakios-nx789j/repo.
 - Adds Simplified Chinese UI localization markers & resources ONLY (zh_CN.lproj, zh-Hans.lproj; NO zh_TW/zh_HK).
 - Adds Simplified Chinese Pinyin/Mecabra dictionaries & tokenizer:
@@ -9,9 +9,18 @@
   * System/Library/LinguisticData/en/ + Latn/ (0.72 MB)
   * usr/share/tokenizer/tokruleLE.data + usr/share/tokenizer/zh/Hans/ (5.34 MB)
   * Tiny missing kbd/Lexicon/ProofReader/CoreNLP .dat files (0.37 MB)
-- Decrypts only rootfs.dmg from local IPSW, extracts ONLY delta files (~96 MB), runs unzbm,
-  repacks with mkapfs.py -z, and verifies with check-image.sh + apfs-tool.
+- Restores full iOS 26 ringtones & ToneLibrary alert tones (~51 MiB).
+- Restores audited Phase 2 P0 software assets (1,084 files / ~254.05 MiB uncompressed):
+  * P0-1: Missing framework UI/camera/chat/nav/photos .caf/.wav effects (17 files)
+  * P0-2: Native AID8021 tunings excl. .weight.bin/.espresso.* + IRs/AID8021 + DialogueAnchorAnalyzer (663 files)
+  * P0-3: LinguisticData RequiredAssets_{root,en}.bundle + ProofReader/DataDetectors-asia/ResponseKit/CoreNLP/ContentKit (140 files)
+  * P0-4: 6 high-frequency Assets.car > 4 MiB + XPCServices/Support/Helpers .loctable/.car/.png + WeatherUI/egm96 (176 files)
+  * P0-5: CoreImage + AppleCVAPhoto 59 .scube 3D color LUTs + System/Library/Photos/Resources excl. FlexAudio (88 files)
+- Hard guards: NEVER restores PingFangUI.ttc (hvgl v3.1, handled by 20 GiB HKFONT01 VFS redirect),
+  AppleSDGothicNeo.ttc, Apple hardware Audio HALs, CommCenter, Traditional Chinese lproj, AID8021 neural weights, or FlexAudio.
+- Supports --dry-run for read-only manifest & delta verification without decrypting IPSW or building APFS.
 """
+import argparse
 import hashlib
 import os
 import re
@@ -122,6 +131,73 @@ TONES_PREFIXES = (
     "System/Library/PrivateFrameworks/ToneLibrary.framework/AlarmWakeUpRingtones/",
 )
 
+# Phase 2 P0 software assets allowlist (verified MECE audit #177/#181: 1,084 files / 254.05 MiB uncompressed)
+P0_PREFIXES = (
+    "System/Library/LinguisticData/RequiredAssets_root.bundle/",
+    "System/Library/LinguisticData/RequiredAssets_en.bundle/",
+    "Library/Audio/Tunings/AID8021/",
+    "System/Library/Audio/Tunings/AID8021/",
+    "System/Library/Audio/Tunings/IRs/AID8021/",
+    "Library/Audio/Tunings/DialogueAnchorAnalyzer/",
+    "System/Library/Photos/Resources/",
+)
+P0_EXACT = {
+    # P0-4a: High-frequency system UI Assets.car > 4 MiB
+    "System/Library/PrivateFrameworks/Settings/DisplayAndBrightnessSettings.framework/Assets.car",
+    "System/Library/PrivateFrameworks/MapsUI.framework/Assets.car",
+    "System/Library/PrivateFrameworks/ChatKit.framework/Assets.car",
+    "System/Library/PrivateFrameworks/AuthKitUI.framework/Assets.car",
+    "System/Library/PrivateFrameworks/HeadphoneConfigs.framework/Assets.car",
+    "System/Library/PrivateFrameworks/FitnessUI.framework/Assets.car",
+    # P0-4c: Weather/Astronomy earth textures & geoid altitude correction tables
+    "System/Library/PrivateFrameworks/WeatherUI.framework/c4a-aegir.art",
+    "System/Library/PrivateFrameworks/WeatherUI.framework/c4n-aegir.art",
+    "System/Library/PrivateFrameworks/GeoServices.framework/egm96.bin",
+    "System/Library/PrivateFrameworks/VectorKit.framework/egm96.bin",
+    # P0-3b: English spellcheck, Asia DataDetectors, zh-Hans/en ResponseKit, NLP/Input/Spotlight/ContentKit
+    "System/Library/PrivateFrameworks/ProofReader.framework/en.lproj/bindict.dat",
+    "System/Library/PrivateFrameworks/ProofReader.framework/en.lproj/Dictionary.dat",
+    "System/Library/PrivateFrameworks/ProofReader.framework/en_GB.lproj/bindict.dat",
+    "System/Library/PrivateFrameworks/DataDetectorsCore.framework/com.apple.datadetectorscore.cache.full.asia.system",
+    "System/Library/PrivateFrameworks/ResponseKit.framework/RK_Bundle/zh-Hans.lm/fst.dat",
+    "System/Library/PrivateFrameworks/ResponseKit.framework/RK_Bundle/zh-Hans.lm/lexicon.dat",
+    "System/Library/PrivateFrameworks/ResponseKit.framework/RK_Bundle/en.lm/unigrams.dat",
+    "System/Library/PrivateFrameworks/ResponseKit.framework/RK_Bundle/en.lm/fst.dat",
+    "System/Library/PrivateFrameworks/InputToolKit.framework/al-lexicon.dat",
+    "System/Library/PrivateFrameworks/NLP.framework/roman-canonical.dat",
+    "System/Library/PrivateFrameworks/SpotlightLinguistics.framework/en-filters.dat",
+    "System/Library/PrivateFrameworks/TextComposer.framework/allowed_attributions.dat",
+    "System/Library/PrivateFrameworks/TextComposer.framework/blocked_attributions.dat",
+    "System/Library/PrivateFrameworks/ContentKit.framework/magic.mgc",
+}
+P0_AUDIO_FRAMEWORKS = (
+    "System/Library/PrivateFrameworks/UIKitCore.framework/",
+    "System/Library/PrivateFrameworks/CameraUI.framework/",
+    "System/Library/PrivateFrameworks/ChatKit.framework/",
+    "System/Library/PrivateFrameworks/Navigation.framework/",
+    "System/Library/PrivateFrameworks/PhotosUICore.framework/",
+)
+P0_SCUBE_FRAMEWORKS = (
+    "System/Library/Frameworks/CoreImage.framework/",
+    "System/Library/PrivateFrameworks/AppleCVAPhoto.framework/",
+)
+P0_CORENLP_MARKERS = ("cj_quant", "latin_quant", "UniversalDependencies")
+
+
+def in_p0_prefixes(path: str) -> bool:
+    if not path.startswith(P0_PREFIXES):
+        return False
+    pl = path.lower()
+    # Exclude neural audio weights/espresso models under AID8021 (P1-5c)
+    if path.startswith(("Library/Audio/Tunings/AID8021/", "System/Library/Audio/Tunings/AID8021/")) and (
+        pl.endswith(".weight.bin") or ".espresso." in pl
+    ):
+        return False
+    # Exclude Photos Memories background audio library (P1-5h)
+    if path.startswith("System/Library/Photos/Resources/FlexAudio/") or path == "System/Library/Photos/Resources/FlexAudio":
+        return False
+    return True
+
 
 def parse_slt(listing: Path):
     entry = {}
@@ -165,6 +241,17 @@ def wanted_file(path: str, size: int) -> bool:
     lproj = re.search(r"/([^/]+)\.lproj/", path)
     if lproj and lproj.group(1) not in KEEP_LANG:
         return False
+    # Phase 2 P0 software assets allowlist (strictly after KEEP_LANG filter)
+    if path in P0_EXACT or in_p0_prefixes(path):
+        return True
+    if path.startswith(P0_AUDIO_FRAMEWORKS) and path.lower().endswith((".caf", ".wav")):
+        return True
+    if path.startswith(P0_SCUBE_FRAMEWORKS) and path.lower().endswith(".scube"):
+        return True
+    if path.startswith("System/Library/PrivateFrameworks/CoreNLP.framework/") and any(
+        k in path for k in P0_CORENLP_MARKERS
+    ):
+        return True
     if path.startswith(AUDIO):
         return not path.startswith(SKIP_AUDIO) and ".espresso." not in path
     if path.startswith(SKIP_PREFIX):
@@ -179,7 +266,9 @@ def wanted_file(path: str, size: int) -> bool:
         return not path.lower().endswith(SKIP_APP_EXT) and ".mlmodelc/" not in path
     if path.startswith(FRAMEWORKS):
         if re.search(r"/(XPCServices|Support|Helpers)/", path):
-            return size <= 32 << 20 and not path.lower().endswith((".png", ".car", ".loctable", ".caml"))
+            if path.startswith("System/Library/PrivateFrameworks/NanoTimeKit.framework/"):
+                return size <= 32 << 20 and not path.lower().endswith((".png", ".car", ".loctable", ".caml"))
+            return size <= 32 << 20 and not path.lower().endswith(".caml")
         if path.endswith(".car"):
             return size <= MAX_ASSET_CATALOG or path.startswith(BIG_CATALOGS)
         if path.endswith(".loctable"):
@@ -253,14 +342,35 @@ def sha256_file(p: Path) -> str:
 
 
 def main():
+    parser = argparse.ArgumentParser(description="Build or dry-run verify system-zh.apfs with Phase 2 P0 assets.")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Offline manifest & safety verification only (no writes to WORK/OUT_DIR, no IPSW decrypt, no mkapfs).",
+    )
+    args = parser.parse_args()
+
     t_start = time.monotonic()
-    WORK.mkdir(parents=True, exist_ok=True)
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    if not args.dry_run:
+        WORK.mkdir(parents=True, exist_ok=True)
+        OUT_DIR.mkdir(parents=True, exist_ok=True)
 
     # 1. Build system-zh.manifest from rootfs.slt & verify strict superset of baseline
-    print("=== [1/5] Generating system-zh.manifest & delta file list ===", flush=True)
+    mode_tag = "DRY-RUN" if args.dry_run else "1/5"
+    print(f"=== [{mode_tag}] Generating system-zh.manifest & delta file list ===", flush=True)
     base_manifest_lines = (IOS / "system.manifest").read_text(errors="replace").splitlines()
     base_paths = {ln.split("\t")[3] for ln in base_manifest_lines if len(ln.split("\t")) >= 4}
+
+    prev_zh_manifest = WORK / "system-zh.manifest"
+    prev_zh_paths = set()
+    prev_zh_reg = set()
+    if prev_zh_manifest.is_file():
+        for ln in prev_zh_manifest.read_text(errors="replace").splitlines():
+            parts = ln.split("\t")
+            if len(parts) >= 4:
+                prev_zh_paths.add(parts[3])
+                if stat.S_ISREG(int(parts[0], 8)):
+                    prev_zh_reg.add(parts[3])
 
     meta = {}
     source = {}
@@ -287,11 +397,13 @@ def main():
         if stat.S_ISREG(mode):
             keep = wanted_file(path, size)
         elif stat.S_ISLNK(mode):
+            lproj = re.search(r"/([^/]+)\.lproj/", path)
             keep = (
                 "/" not in path
                 or (path.startswith(WHOLE) and not path.startswith(SKIP_PREFIX))
                 or path.startswith(ZH_PINYIN_PREFIXES)
                 or path.startswith(TONES_PREFIXES)
+                or (in_p0_prefixes(path) and not (lproj and lproj.group(1) not in KEEP_LANG))
             )
         else:
             lproj = re.search(r"/([^/]+)\.lproj$", path)
@@ -304,6 +416,7 @@ def main():
                     and (
                         (path.startswith(WHOLE) and not path.startswith(SKIP_PREFIX))
                         or (path.startswith(AUDIO) and not path.startswith(SKIP_AUDIO))
+                        or in_p0_prefixes(path + "/")
                     )
                 )
             )
@@ -317,17 +430,149 @@ def main():
 
     lost = base_paths - chosen
     assert not lost, f"ERROR: baseline paths would be lost: {sorted(lost)[:10]}"
+    if prev_zh_paths:
+        lost_prev = prev_zh_paths - chosen
+        assert not lost_prev, f"ERROR: existing system-zh.manifest paths would be lost: {sorted(lost_prev)[:10]}"
 
-    # Ensure zero Traditional Chinese lproj leaked in
+    # Hard safety guards: zero Traditional Chinese lproj, zero HKFONT01/CoreText conflict fonts,
+    # zero Apple Audio HALs, zero AID8021 neural weights/espresso, zero Photos FlexAudio, zero CommCenter
     bad_hant = [p for p in chosen if re.search(r"/(zh_TW|zh_HK|zh-Hant|zh_Hant)\.lproj(?:/|$)", p)]
     assert not bad_hant, f"Unexpected Traditional Chinese lproj: {bad_hant[:5]}"
+    forbidden_exact = (
+        "System/Library/PrivateFrameworks/FontServices.framework/CorePrivate/PingFangUI.ttc",
+        "System/Library/Fonts/Core/AppleSDGothicNeo.ttc",
+        "System/Library/Frameworks/CoreTelephony.framework/Support/CommCenter",
+    )
+    bad_exact = [p for p in forbidden_exact if p in chosen]
+    assert not bad_exact, f"Forbidden paths present: {bad_exact}"
+    bad_hal = [p for p in chosen if p.startswith("System/Library/Audio/Plug-Ins/HAL/")]
+    assert not bad_hal, f"Forbidden Apple Audio HAL paths present: {bad_hal[:5]}"
+    bad_aid_ml = [
+        p for p in chosen
+        if p.startswith(("Library/Audio/Tunings/AID8021/", "System/Library/Audio/Tunings/AID8021/"))
+        and (p.lower().endswith(".weight.bin") or ".espresso." in p.lower())
+    ]
+    assert not bad_aid_ml, f"Forbidden AID8021 neural weights/espresso present: {bad_aid_ml[:5]}"
+    bad_flex = [p for p in chosen if p.startswith("System/Library/Photos/Resources/FlexAudio")]
+    assert not bad_flex, f"Forbidden Photos FlexAudio present: {bad_flex[:5]}"
+
+    # Shared Step 5 & --dry-run spot-check lists (single source of truth)
+    rootfs_must_exist = [
+        "/System/Library/CoreServices/SpringBoard.app/zh_CN.lproj",
+        "/Applications/Preferences.app/zh_CN.lproj",
+        "/System/Library/PrivateFrameworks/Preferences.framework/zh_CN.lproj",
+        "/System/Library/PrivateFrameworks/UIKitCore.framework/zh_CN.lproj",
+        "/System/Library/PrivateFrameworks/InputTranscoder.framework/zh-Hans.lproj/models.plist",
+        "/System/Library/PrivateFrameworks/TextInput.framework/zh_CN.lproj",
+        "/System/Library/PrivateFrameworks/TextInputUI.framework/zh_CN.lproj",
+        "/System/Library/TextInput/TextInput_zh.bundle/InputMode_zh.plist",
+        "/System/Library/LinguisticData/Info.plist",
+        "/System/Library/LinguisticData/RequiredAssets_zh.bundle/AssetData/reading-lookup.dat",
+        "/System/Library/LinguisticData/RequiredAssets_zh-Hans.bundle/AssetData/Chinese.lm/lm.dat",
+        "/System/Library/LinguisticData/RequiredAssets_zh-Hans.bundle/AssetData/sys.dic",
+        "/System/Library/LinguisticData/RequiredAssets_zh-Hans.bundle/AssetData/lexicon.dat",
+        "/usr/share/tokenizer/tokruleLE.data",
+        "/usr/share/tokenizer/zh/Hans/sys.dic",
+        "/System/Library/PrivateFrameworks/Lexicon.framework/al-lexicon.dat",
+        "/System/Library/PrivateFrameworks/CoreNLP.framework/cj_vocab.dat",
+        "/Library/Ringtones/Hillside.m4r",
+        "/Library/Ringtones/Reflected-EncoreRemix.m4r",
+        "/Library/Ringtones/Seedling-EncoreInfinitum.m4r",
+        "/System/Library/PrivateFrameworks/ToneLibrary.framework/AlertTones/EncoreInfinitum/Rebound-EncoreInfinitum.caf",
+        "/System/Library/PrivateFrameworks/ToneLibrary.framework/AlertTones/Classic/Tri-Tone.m4r",
+        "/System/Library/PrivateFrameworks/ToneLibrary.framework/AlertTones/Modern/Note.m4r",
+        # Phase 2 P0 spot checks (17 items)
+        "/System/Library/LinguisticData/RequiredAssets_root.bundle/AssetData/lid_han.dat",
+        "/System/Library/LinguisticData/RequiredAssets_en.bundle/AssetData/en_US.lm/lm.dat",
+        "/System/Library/PrivateFrameworks/ProofReader.framework/en.lproj/bindict.dat",
+        "/System/Library/PrivateFrameworks/DataDetectorsCore.framework/com.apple.datadetectorscore.cache.full.asia.system",
+        "/System/Library/PrivateFrameworks/ContentKit.framework/magic.mgc",
+        "/System/Library/PrivateFrameworks/Settings/DisplayAndBrightnessSettings.framework/Assets.car",
+        "/System/Library/PrivateFrameworks/MapsUI.framework/Assets.car",
+        "/System/Library/PrivateFrameworks/ChatKit.framework/Assets.car",
+        "/System/Library/PrivateFrameworks/WeatherUI.framework/c4a-aegir.art",
+        "/System/Library/Frameworks/CoreImage.framework/CIPhotoEffect3DVivid.scube",
+        "/System/Library/PrivateFrameworks/AppleCVAPhoto.framework/Resources/StudioV2.scube",
+        "/System/Library/Photos/Resources/PXSharedLibrary.bundle/Assets.car",
+        "/Library/Audio/Tunings/AID8021/VPVX/database.v1.0.bin",
+        "/Library/Audio/Tunings/AID8021/VAD/bottom_mic_general.austrip",
+        "/System/Library/Audio/Tunings/IRs/AID8021/XTCIR_default.ir",
+        "/System/Library/PrivateFrameworks/UIKitCore.framework/key_press_click.caf",
+        "/System/Library/PrivateFrameworks/CameraUI.framework/camera_timer_countdown.caf",
+        "/sbin/launchd",
+    ]
+    overlay_must_exist = [
+        "/sbin/launchd.ios",
+        "/System/Library/Extensions/RedwoodMetal.bundle",
+        "/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e",
+    ]
+    must_absent = [
+        "/System/Library/CoreServices/SpringBoard.app/zh_TW.lproj",
+        "/System/Library/CoreServices/SpringBoard.app/zh_HK.lproj",
+        "/System/Library/LinguisticData/RequiredAssets_zh-Hant.bundle",
+        "/System/Library/PrivateFrameworks/FontServices.framework/CorePrivate/PingFangUI.ttc",
+        "/System/Library/Fonts/Core/AppleSDGothicNeo.ttc",
+        "/System/Library/Frameworks/CoreTelephony.framework/Support/CommCenter",
+        "/System/Library/Audio/Plug-Ins/HAL/AppleAOPAudioPlugin.driver",
+        "/System/Library/Audio/Plug-Ins/HAL/BuiltinAudioPlugin.driver",
+        "/Library/Audio/Tunings/AID8021/AU/weights/sc-vires-nnet-large.weight.bin",
+        "/System/Library/Photos/Resources/FlexAudio",
+    ]
+    missing_chosen = [p for p in rootfs_must_exist if p.lstrip("/") not in chosen]
+    assert not missing_chosen, f"rootfs_must_exist paths missing from chosen: {missing_chosen}"
+    unexpected_chosen = [p for p in must_absent if p.lstrip("/") in chosen]
+    assert not unexpected_chosen, f"must_absent paths unexpectedly in chosen: {unexpected_chosen}"
 
     manifest_out = WORK / "system-zh.manifest"
     delta_list = WORK / "delta.files"
     delta_files = []
     delta_bytes = 0
     delta_dirs = []
+    p0_new_reg = []
+    total_reg = 0
+    total_reg_bytes = 0
     base_rootfs = IOS / "rootfs"
+
+    for path in sorted(chosen):
+        if path not in meta:
+            continue
+        mode, uid, gid, target, size = meta[path]
+        if stat.S_ISREG(mode):
+            total_reg += 1
+            total_reg_bytes += size
+            src_path = source.get(path, path)
+            existing_file = base_rootfs / src_path
+            if not existing_file.is_file():
+                delta_files.append((src_path, path, size))
+                delta_bytes += size
+            if prev_zh_reg and path not in prev_zh_reg:
+                p0_new_reg.append((path, size))
+        elif stat.S_ISDIR(mode):
+            if path not in base_paths:
+                delta_dirs.append(path)
+
+    print(
+        f"  manifest entries: {len(base_paths)} -> {len(chosen)} (+{len(chosen) - len(base_paths)}), "
+        f"regular files={total_reg} ({total_reg_bytes / 1048576:.2f} MiB), "
+        f"delta dirs={len(delta_dirs)}, delta files={len(delta_files)} ({delta_bytes / 1048576:.2f} MiB)",
+        flush=True,
+    )
+    if prev_zh_reg:
+        p0_bytes = sum(sz for _, sz in p0_new_reg)
+        print(
+            f"  vs existing system-zh.manifest ({len(prev_zh_paths)} entries / {len(prev_zh_reg)} reg): "
+            f"+{len(chosen) - len(prev_zh_paths)} entries, +{len(p0_new_reg)} reg files (+{p0_bytes / 1048576:.2f} MiB, {p0_bytes} B)",
+            flush=True,
+        )
+
+    if args.dry_run:
+        print(
+            f"DRY_RUN_OK elapsed={time.monotonic() - t_start:.1f}s "
+            f"(strict superset of system.manifest & system-zh.manifest; "
+            f"verified {len(rootfs_must_exist)} must_exist & {len(must_absent)} must_absent in chosen; no files written)",
+            flush=True,
+        )
+        return
 
     with manifest_out.open("w") as mf:
         for path in sorted(chosen):
@@ -335,22 +580,8 @@ def main():
                 continue
             mode, uid, gid, target, size = meta[path]
             mf.write(f"{mode:o}\t{uid}\t{gid}\t{path}\t{target if stat.S_ISLNK(mode) else ''}\n")
-            if stat.S_ISREG(mode):
-                src_path = source.get(path, path)
-                existing_file = base_rootfs / src_path
-                if not existing_file.is_file():
-                    delta_files.append((src_path, path, size))
-                    delta_bytes += size
-            elif stat.S_ISDIR(mode):
-                if path not in base_paths:
-                    delta_dirs.append(path)
 
     delta_list.write_text("\n".join(src for src, _, _ in delta_files) + "\n")
-    print(
-        f"  manifest entries: {len(base_paths)} -> {len(chosen)} (+{len(chosen) - len(base_paths)}), "
-        f"delta dirs={len(delta_dirs)}, delta files={len(delta_files)} ({delta_bytes / 1048576:.2f} MB)",
-        flush=True,
-    )
 
     # 2. Extract missing delta files from IPSW rootfs.dmg (incremental: keeps already verified files in delta_rootfs)
     print("=== [2/5] Extracting delta Simplified Chinese, Pinyin & Ringtone files from IPSW ===", flush=True)
@@ -547,46 +778,13 @@ runpy.run_path(script, run_name='__main__')
         f"System={sysroot.resolve()},manifest={manifest_out.resolve()}",
     ], check=True)
 
-    must_exist = [
-        "/System/Library/CoreServices/SpringBoard.app/zh_CN.lproj",
-        "/Applications/Preferences.app/zh_CN.lproj",
-        "/System/Library/PrivateFrameworks/Preferences.framework/zh_CN.lproj",
-        "/System/Library/PrivateFrameworks/UIKitCore.framework/zh_CN.lproj",
-        "/System/Library/PrivateFrameworks/InputTranscoder.framework/zh-Hans.lproj/models.plist",
-        "/System/Library/PrivateFrameworks/TextInput.framework/zh_CN.lproj",
-        "/System/Library/PrivateFrameworks/TextInputUI.framework/zh_CN.lproj",
-        "/System/Library/TextInput/TextInput_zh.bundle/InputMode_zh.plist",
-        "/System/Library/LinguisticData/Info.plist",
-        "/System/Library/LinguisticData/RequiredAssets_zh.bundle/AssetData/reading-lookup.dat",
-        "/System/Library/LinguisticData/RequiredAssets_zh-Hans.bundle/AssetData/Chinese.lm/lm.dat",
-        "/System/Library/LinguisticData/RequiredAssets_zh-Hans.bundle/AssetData/sys.dic",
-        "/System/Library/LinguisticData/RequiredAssets_zh-Hans.bundle/AssetData/lexicon.dat",
-        "/usr/share/tokenizer/tokruleLE.data",
-        "/usr/share/tokenizer/zh/Hans/sys.dic",
-        "/System/Library/PrivateFrameworks/Lexicon.framework/al-lexicon.dat",
-        "/System/Library/PrivateFrameworks/CoreNLP.framework/cj_vocab.dat",
-        "/Library/Ringtones/Hillside.m4r",
-        "/Library/Ringtones/Reflected-EncoreRemix.m4r",
-        "/Library/Ringtones/Seedling-EncoreInfinitum.m4r",
-        "/System/Library/PrivateFrameworks/ToneLibrary.framework/AlertTones/EncoreInfinitum/Rebound-EncoreInfinitum.caf",
-        "/System/Library/PrivateFrameworks/ToneLibrary.framework/AlertTones/Classic/Tri-Tone.m4r",
-        "/System/Library/PrivateFrameworks/ToneLibrary.framework/AlertTones/Modern/Note.m4r",
-        "/sbin/launchd",
-        "/sbin/launchd.ios",
-        "/System/Library/Extensions/RedwoodMetal.bundle",
-        "/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e",
-    ]
+    must_exist = rootfs_must_exist + overlay_must_exist
     for p in must_exist:
         r = subprocess.run([str(APFS_TOOL), "stat", str(tmp_apfs), p], capture_output=True, text=True)
         assert r.returncode == 0, f"apfs-tool stat FAILED for {p}: {r.stderr}"
-    must_absent = [
-        "/System/Library/CoreServices/SpringBoard.app/zh_TW.lproj",
-        "/System/Library/CoreServices/SpringBoard.app/zh_HK.lproj",
-        "/System/Library/LinguisticData/RequiredAssets_zh-Hant.bundle",
-    ]
     for p in must_absent:
         r = subprocess.run([str(APFS_TOOL), "stat", str(tmp_apfs), p], capture_output=True, text=True)
-        assert r.returncode != 0, f"Unexpected Traditional Chinese path present: {p}"
+        assert r.returncode != 0, f"Unexpected forbidden path present: {p}"
 
     # Verify APFS superblock magic NXSB at offset 32 & size < 18 GiB (well below 20 GiB HKFONT01)
     with tmp_apfs.open("rb") as f:

@@ -24,7 +24,7 @@
  *                        4=clocks/SE4, 5=SPI/probe, >=6=run)
  *   nx789jtouch_pause=M  sleep M ms before each diagnostic step (default 0)
  *   nx789jtouch_delay=S  delay S seconds before starting bring-up (default 0)
- *   touch_poll_us=N      polling interval in us (default 4000)
+ *   touch_poll_us=N      polling interval in us (default 2000)
  *   touch_spi_hz=N       GENI SPI clock in Hz (default 1000000, max 20000000)
  *   touch_half_ns=N      bitbang half clock period in ns (default 150)
  *   touch_rate=480       request 480 Hz report rate via command 0xc0

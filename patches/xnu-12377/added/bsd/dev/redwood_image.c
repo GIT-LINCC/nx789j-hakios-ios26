@@ -24,6 +24,12 @@ extern dev_t mdevlookup(int devid);
 extern int mdevgetkernelrange(dev_t dev, vm_offset_t *base, uint64_t *size);
 
 const uint8_t *redwood_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
+int redwood_modem_fat_info(char *part_out, size_t part_cap, uint32_t *bps_out, uint32_t *csz_out, uint32_t *entries_out);
+int redwood_modem_fat_stat(const char *name, uint64_t *size_out);
+int redwood_modem_fat_iter(int (*cb)(const char *name, uint32_t size, bool is_dir, void *ctx), void *ctx);
+int redwood_modem_fat_open(const char *name, void **handle_out, uint64_t *size_out);
+int redwood_modem_fat_read(void *handle, uint64_t offset, void *buf, size_t len, size_t *got_out);
+void redwood_modem_fat_close(void *handle);
 
 /* ---- APFS ---- */
 
@@ -476,4 +482,341 @@ redwood_image_file(const char *dir, const char *name, uint64_t *size, int *disk_
 		}
 	}
 	return NULL;
+}
+
+/*
+ * ---- 256 KiB chunked read-only streaming API over UFS modem_b/modem_a FAT16 ----
+ *
+ * Unlike redwood_image_file(), this path never inserts into kept[128] and never
+ * pins an entire firmware segment in kernel heap memory (preventing kept[]
+ * exhaustion and ~70.7 MiB permanent heap retention when loading/probing MPSS).
+ * Strictly read-only: only reads LUN 4 modem_b/modem_a through redwood_ufs_read_named().
+ */
+
+#define REDWOOD_MODEM_STREAM_CHUNK      (256U << 10)    /* 256 KiB per UFS read run */
+#define REDWOOD_MODEM_STREAM_MAX_FILE   (256U << 20)    /* 256 MiB hard sanity cap */
+
+struct redwood_fat_stream {
+	uint16_t first_clus;
+	uint16_t cur_clus;
+	uint32_t cur_index;     /* cluster step index corresponding to cur_clus */
+	uint32_t size;          /* file size in bytes */
+	uint32_t max_clusters;  /* ceiling(size / fat_csz), loop guard against cyclic FAT chains */
+};
+
+static bool
+fat_part_is_modem_ro(void)
+{
+	return fat_ready && fat_csz != 0 && fat_table != NULL &&
+	       (strcmp(fat_part_name, "modem_b") == 0 || strcmp(fat_part_name, "modem_a") == 0);
+}
+
+static bool
+fat_ensure_ready(void)
+{
+	bool ok;
+
+	lck_mtx_lock(&image_lock);
+	fat_init_locked();
+	ok = fat_part_is_modem_ro();
+	lck_mtx_unlock(&image_lock);
+	return ok;
+}
+
+int
+redwood_modem_fat_info(char *part_out, size_t part_cap, uint32_t *bps_out, uint32_t *csz_out, uint32_t *entries_out)
+{
+	if (!fat_ensure_ready()) {
+		return ENOENT;
+	}
+	if (part_out != NULL && part_cap != 0) {
+		strlcpy(part_out, fat_part_name, part_cap);
+	}
+	if (bps_out != NULL) {
+		*bps_out = fat_bps;
+	}
+	if (csz_out != NULL) {
+		*csz_out = fat_csz;
+	}
+	if (entries_out != NULL) {
+		*entries_out = fat_entries;
+	}
+	return 0;
+}
+
+int
+redwood_modem_fat_stat(const char *name, uint64_t *size_out)
+{
+	uint16_t clus = 0;
+	uint32_t fsize = 0;
+
+	if (name == NULL || name[0] == '\0') {
+		return EINVAL;
+	}
+	if (!fat_ensure_ready()) {
+		return ENOENT;
+	}
+	if (!fat_dir_find(fat_image_dir, fat_image_dir_len, name, false, &clus, &fsize) &&
+	    !fat_dir_find(fat_peach_dir, fat_peach_dir_len, name, false, &clus, &fsize)) {
+		return ENOENT;
+	}
+	if (size_out != NULL) {
+		*size_out = fsize;
+	}
+	return 0;
+}
+
+int
+redwood_modem_fat_iter(int (*cb)(const char *name, uint32_t size, bool is_dir, void *ctx), void *ctx)
+{
+	static const uint8_t lfn_offs[13] = { 1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30 };
+	const uint8_t *dir_buf;
+	size_t dir_len;
+	char lfn[260];
+	bool have_lfn = false;
+
+	if (cb == NULL) {
+		return EINVAL;
+	}
+	if (!fat_ensure_ready()) {
+		return ENOENT;
+	}
+	/* fat_image_dir is immutable once fat_ready becomes true; iterate unlocked so callbacks cannot deadlock. */
+	dir_buf = fat_image_dir;
+	dir_len = fat_image_dir_len;
+	if (dir_buf == NULL || dir_len < 32) {
+		return ENOENT;
+	}
+	memset(lfn, 0, sizeof(lfn));
+	for (size_t off = 0; off + 32 <= dir_len; off += 32) {
+		const uint8_t *e = dir_buf + off;
+		uint8_t attr = e[11];
+
+		if (e[0] == 0x00) {
+			break;
+		}
+		if (e[0] == 0xe5) {
+			have_lfn = false;
+			continue;
+		}
+		if (attr == 0x0f) {
+			uint32_t ord = e[0] & 0x1fU;
+			if ((e[0] & 0x40U) != 0) {
+				memset(lfn, 0, sizeof(lfn));
+			}
+			if (ord >= 1 && ord <= 19) {
+				uint32_t base = (ord - 1U) * 13U;
+				for (uint32_t k = 0; k < 13U && base + k < sizeof(lfn) - 1; k++) {
+					uint16_t ch = fat_le16(e + lfn_offs[k]);
+					if (ch == 0 || ch == 0xffffU) {
+						lfn[base + k] = 0;
+						break;
+					}
+					lfn[base + k] = ch < 0x80U ? (char)ch : '?';
+				}
+				have_lfn = true;
+			}
+			continue;
+		}
+		if ((attr & 0x08U) != 0) {
+			have_lfn = false;
+			continue;
+		}
+		char sfn[16];
+		unsigned p = 0;
+		for (unsigned k = 0; k < 8 && e[k] != ' '; k++) {
+			sfn[p++] = fat_lower((char)e[k]);
+		}
+		if (e[8] != ' ') {
+			sfn[p++] = '.';
+			for (unsigned k = 8; k < 11 && e[k] != ' '; k++) {
+				sfn[p++] = fat_lower((char)e[k]);
+			}
+		}
+		sfn[p] = 0;
+		const char *cand = (have_lfn && lfn[0] != 0) ? lfn : sfn;
+		bool is_dir = (attr & 0x10U) != 0;
+		uint32_t fsize = fat_le32(e + 28);
+		have_lfn = false;
+
+		if (strcmp(cand, ".") == 0 || strcmp(cand, "..") == 0) {
+			continue;
+		}
+		int rc = cb(cand, fsize, is_dir, ctx);
+		if (rc != 0) {
+			return rc;
+		}
+	}
+	return 0;
+}
+
+int
+redwood_modem_fat_open(const char *name, void **handle_out, uint64_t *size_out)
+{
+	struct redwood_fat_stream *s;
+	uint16_t clus = 0;
+	uint32_t fsize = 0;
+
+	if (name == NULL || name[0] == '\0' || handle_out == NULL) {
+		return EINVAL;
+	}
+	*handle_out = NULL;
+	if (!fat_ensure_ready()) {
+		return ENOENT;
+	}
+	if (!fat_dir_find(fat_image_dir, fat_image_dir_len, name, false, &clus, &fsize) &&
+	    !fat_dir_find(fat_peach_dir, fat_peach_dir_len, name, false, &clus, &fsize)) {
+		return ENOENT;
+	}
+	if (fsize > REDWOOD_MODEM_STREAM_MAX_FILE) {
+		return EFBIG;
+	}
+	if (fsize > 0 && (clus < 2 || clus >= fat_entries)) {
+		return EIO;
+	}
+	s = kalloc_type(struct redwood_fat_stream, Z_WAITOK | Z_ZERO);
+	if (s == NULL) {
+		return ENOMEM;
+	}
+	s->first_clus = clus;
+	s->cur_clus = clus;
+	s->cur_index = 0;
+	s->size = fsize;
+	s->max_clusters = fsize == 0 ? 0 : (uint32_t)(((uint64_t)fsize + fat_csz - 1ULL) / fat_csz);
+	if (s->max_clusters > fat_entries) {
+		kfree_type(struct redwood_fat_stream, s);
+		return EIO;
+	}
+	*handle_out = s;
+	if (size_out != NULL) {
+		*size_out = fsize;
+	}
+	return 0;
+}
+
+int
+redwood_modem_fat_read(void *handle, uint64_t offset, void *buf, size_t len, size_t *got_out)
+{
+	struct redwood_fat_stream *s = handle;
+	uint8_t *dst = buf;
+	size_t want, done = 0;
+	uint32_t target_idx, max_run_clus;
+
+	if (got_out != NULL) {
+		*got_out = 0;
+	}
+	if (s == NULL || (buf == NULL && len != 0)) {
+		return EINVAL;
+	}
+	if (!fat_part_is_modem_ro()) {
+		return ENXIO;
+	}
+	if (offset > s->size) {
+		return EINVAL;
+	}
+	if (len == 0 || offset == s->size) {
+		return 0;
+	}
+	want = len;
+	if (want > (size_t)(s->size - offset)) {
+		want = (size_t)(s->size - offset);
+	}
+	target_idx = (uint32_t)(offset / fat_csz);
+	if (target_idx >= s->max_clusters) {
+		return EINVAL;
+	}
+	if (target_idx < s->cur_index) {
+		s->cur_clus = s->first_clus;
+		s->cur_index = 0;
+	}
+	while (s->cur_index < target_idx) {
+		if (s->cur_clus < 2 || s->cur_clus >= 0xfff8U || s->cur_clus >= fat_entries) {
+			return EIO;
+		}
+		s->cur_clus = fat_table[s->cur_clus];
+		s->cur_index++;
+	}
+	max_run_clus = REDWOOD_MODEM_STREAM_CHUNK / fat_csz;
+	if (max_run_clus == 0) {
+		max_run_clus = 1;
+	}
+	while (done < want) {
+		uint32_t in_clus = (uint32_t)((offset + done) % fat_csz);
+		uint16_t run_start;
+		uint32_t run_clus = 1;
+		size_t remain = want - done;
+		size_t take;
+		uint64_t byte_off;
+		int err;
+
+		if (s->cur_index >= s->max_clusters || s->cur_clus < 2 || s->cur_clus >= 0xfff8U || s->cur_clus >= fat_entries) {
+			return EIO;
+		}
+		run_start = s->cur_clus;
+		if (in_clus != 0) {
+			/* Finish the unaligned head of the current cluster; next iteration runs aligned. */
+			take = fat_csz - in_clus;
+			if (take > remain) {
+				take = remain;
+			}
+			if (take > REDWOOD_MODEM_STREAM_CHUNK) {
+				take = REDWOOD_MODEM_STREAM_CHUNK;
+			}
+			byte_off = fat_data_off + (uint64_t)(run_start - 2U) * fat_csz + in_clus;
+			err = redwood_ufs_read_named(fat_part_name, byte_off, dst + done, take);
+			if (err != 0) {
+				return err;
+			}
+			done += take;
+			if (in_clus + take == fat_csz) {
+				s->cur_clus = fat_table[run_start];
+				s->cur_index++;
+			}
+		} else {
+			/* Cluster-aligned: coalesce contiguous clusters up to 256 KiB per UFS read. */
+			uint16_t next_clus = fat_table[run_start];
+			size_t chunk_cap = remain < REDWOOD_MODEM_STREAM_CHUNK ? remain : REDWOOD_MODEM_STREAM_CHUNK;
+
+			while ((size_t)run_clus * fat_csz < chunk_cap && run_clus < max_run_clus &&
+			    s->cur_index + run_clus < s->max_clusters &&
+			    (uint32_t)next_clus == (uint32_t)run_start + run_clus &&
+			    next_clus < 0xfff8U && next_clus < fat_entries) {
+				run_clus++;
+				next_clus = fat_table[next_clus];
+			}
+			take = (size_t)run_clus * fat_csz;
+			if (take > chunk_cap) {
+				take = chunk_cap;
+			}
+			byte_off = fat_data_off + (uint64_t)(run_start - 2U) * fat_csz;
+			err = redwood_ufs_read_named(fat_part_name, byte_off, dst + done, take);
+			if (err != 0) {
+				return err;
+			}
+			done += take;
+			if (take == (size_t)run_clus * fat_csz) {
+				s->cur_clus = next_clus;
+				s->cur_index += run_clus;
+			} else {
+				/* Stopped inside the last cluster of the run; advance cursor to that cluster. */
+				uint32_t full_clus = (uint32_t)(take / fat_csz);
+				s->cur_clus = (uint16_t)(run_start + full_clus);
+				s->cur_index += full_clus;
+			}
+		}
+	}
+	if (got_out != NULL) {
+		*got_out = done;
+	}
+	return 0;
+}
+
+void
+redwood_modem_fat_close(void *handle)
+{
+	struct redwood_fat_stream *s = handle;
+
+	if (s != NULL) {
+		kfree_type(struct redwood_fat_stream, s);
+	}
 }

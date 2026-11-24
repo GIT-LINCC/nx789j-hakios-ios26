@@ -1,6 +1,6 @@
 # NX789J iOS 26 问题清单与上游吸收追踪表
 
-> 更新时间：2026-11-25 · 对应当前最新统一验收构建：**`trial-99`（`vendor_boot.img` `sha256=2a6e06998a5f32020e74b31bafa0e3bfcf7d60ad89651157e481ae6a5b2a050f`，`loader-nx789j.efi` `sha256=6f084f475c5e33b5233e468cdb5ed23a4cb870beab0524fe0bafb84cbb4dd756`，`kernel` `sha256=769858ec3b75d01df5b46efec6d473d3470d4f26261623794ec8f7540eaa6c15`，`RedwoodAudio` `sha256=c1eb73f7cd4db36b4a4ef25e71aadf7061c85d0930a09f7bf9969ebd0164e2bd`，`system-zh.apfs` `sha256=fee66199a1965300c45e558f29f4001ca25c9dcedb18a46a161908c560cc100f`（`4.970 GiB`），payload `95,647,280 B` ≤ `95,900,000 B`，cmdline `925 B`）**。已彻底根治 CoreAudio 电流音/滋滋声（将 `23G90` `CoreAudio` 共享缓存 `24 MHz` 主机时钟常量原位修正为 SM8750 `19.2 MHz`，配合 `40 ms` 环形预填充缓冲与独立 AW88261 监控线程，CoreAudio 实测 `47,998 fps`、`3.00/3.00 s`、`0 underruns`，用户实耳确认干净），同时完成 Skyward Recovery iOS 26 双系统切槽实机验收，保留线性马达触感、原生闪光灯/手电筒、动态 OLED 亮度滑块、全系统简体中文、拼音词库与全项零回归。
+> 更新时间：2026-11-25 · 对应当前最新统一验收构建：**`trial-100`（`vendor_boot.img` `sha256=18a5c6d3eb53f6b2df8888ff219e29f1b5959db16429add684c0aa8fbe471663`，`loader-nx789j.efi` `sha256=6f084f475c5e33b5233e468cdb5ed23a4cb870beab0524fe0bafb84cbb4dd756`，`kernel` `sha256=11f2f35c8551d584fd5509825d935f146ed25d05cf2b0898433595cad20f0a37`，`RedwoodAudio` `sha256=c1eb73f7cd4db36b4a4ef25e71aadf7061c85d0930a09f7bf9969ebd0164e2bd`，`system-zh.apfs` `sha256=1739f436cac078ae8315cf5832c4f2bad754e37eb888ae6e48c505122b87eee7`（`5.152 GiB`，含全部 P0 缺失软件资源），payload `95,672,256 B` ≤ `95,900,000 B`，cmdline `880 B`）**。已完成 P0 系统软件资源全量补齐、`cmdline` 收口（净释 `81 B`）、Android `_b` 相机与基带一次性纯只读采证，并在 iOS 26 实机 100% 通过相机（`cam_probe=1` 6/6）、蜂窝基带（`mpss_probe=1` 5/5）与麦克风（`dadamic=4`）三路零写入只读硬件探测，保留双扬声器零杂音立体声、触感、手电筒、动态亮度、简体中文与全项零回归。
 
 ---
 
@@ -111,11 +111,39 @@
   - **A/B 定位与根因**：实机 A/B 对比确认直写 `/dev/redwood-audio`（`sound_test raw` `49,047 fps`）100% 干净，仅 CoreAudio 路径（`sound_test tone` 与系统设置铃声）存在电流音/滋滋声，且写入速率跌至 **`42,155 fps`**（丢 0.30 s 导致环形缓冲周期性干枯插零）。全段扫描 `23G90` `CoreAudio.framework` 证实全镜像唯一一处硬编码 `24,000,000.0 Hz`（`0x4176e36000000000`）常量位于 `AudioGetHostClockFrequency`（`ADRP + LDR d0`）所指共享缓存页，与 SM8750 `19,200,000 Hz` 定时器差 25%。
   - **上游复用 + 缓冲加固**：参照 `UniXNU/UniXNU-sheng`（`ShengAudioPlugIn.c` / `ShengAudioService.cpp`），在 [redwood_audio.h](file:///H:/nx789j-hakios-ios26/patches/xnu-12377/added/bsd/sys/redwood_audio.h) 与 [redwood_audio.c](file:///H:/nx789j-hakios-ios26/patches/xnu-12377/added/bsd/dev/redwood_audio.c) 新增 `REDWOOD_AUDIO_SET_HOST_CLOCK` ioctl 原位将共享缓存常量修正为 `19200000.0`（`0x41724f8000000000`）并回读自检；在 [audio_plugin.c](file:///H:/nx789j-hakios-ios26/userland/audio_plugin.c) 初始化阶段调用该 ioctl 并上报 `kAudioDevicePropertyClockIsStable = 1` 与 `kAudioDevicePropertyClockAlgorithm = 'raww'`；在 [hakios_dada_audio.c](file:///H:/nx789j-hakios-ios26/patches/xnu-12377/added/bsd/dev/hakios_dada_audio.c) 新增 `40 ms`（`1920` 帧）预填充缓冲与 `ring_underruns` 统计，并将 AW88261 启停/音量/健康巡检拆入独立 `nx_amp_watcher_thread` 消除 `feeder()` I2C 阻塞。
   - **实机验证**：内核日志确认 `CoreAudio host clock patched ...: 24000000 -> 19200000 Hz`，独立进程 `probe_hostclk` 实测 `AudioGetHostClockFrequency() = 19200000.000000`；`sound_test level 0.9 tone 3.0` 写入速率恢复至 **`47,998 frames/s`、`3.00 s` 有效发声、`0 underruns / 0 refused / 0 faults`**，双功放 `75 ms` 上电且左右音圈电流对称（`0xfedb/0x02b3`、`0xfecb/0xfe05`）；**用户实耳确认纯音及系统设置铃声预览均完全干净无电流音（“没问题了”）**；触觉马达、闪光灯、中文字体 `5/5`、动态背光 `ok=351 err=0` 全项零回归。
-- [ ] **Step 18（后续待推进）**：相机只读探测（`cci0@ac7b000` / `cci1@ac7c000`）、麦克风（`WCD9395`/`DMIC`）与蜂窝基带只读评估（严格不触碰 `EFS`/`modemst`）。
+- [x] **Step 18（`trial-100` 实机验收通过 — 系统 P0 软件资源全量补齐 + `cmdline` 裕量收敛 + B 槽只读采证）**：
+  - 按 P0 白名单在 [build_system_zh_t93.py](file:///H:/nx789j-hakios-ios26/scripts/userland/build_system_zh_t93.py) 补齐 `1,084` 个文件（`+254.05 MiB` 原数据），构建并通过 `apfsck -cw` / `apfs-tool` 全量回读（`95,596` 项、`44/44 must_exist`、`10/10 must_absent`）的新版 `system-zh.apfs`（`5.152 GiB`，`sha256=1739f436...`），安全刷入 `unixnu` 偏移 0（`hkfont01=INTACT`、`slot_b=UNTOUCHED`），真机 `hot.py` 抽验 `XTCIR_default.ir`、`AID8021/VPVX/database.v1.0.bin`、`DisplayAndBrightnessSettings/Assets.car`、`MapsUI`/`ChatKit`、`WeatherUI`、`AppleCVAPhoto/StudioV2.scube`、`LinguisticData` 与 UI 音效均已在线生效（注：`CoreImage/*.scube` 暂被 ramdisk `.metallib` 目录覆盖，待 Step 28 迁回 `system-zh.apfs` 解除）。
+  - 在 `hakios_dada_gpu.c` 与 `hakios_nx789j_touch.c` 内化 5 个稳定 SM8750 默认参数，净释放 `81 B`（含三路只读探测 `cmdline` 仅 `880 B`，`+96 = 976 < 1024`，保留 `torch=3`），并一次性完成 Android `_b` 相机（4 颗真实传感器 `OV50E40`/`OV50D40`/`OV02F10`/`OV16A1Q` 模组 bin + 调优/时钟/供电）与基带（164 行在线 `qrtr_lookup` + IPA IOMMU + 供电/时钟）只读采证（严守零触碰 LUN 5 `sdf`）。
+- [ ] **Step 19（进行中 — 相机适配；`Stage 1` 实机 6/6 已通过，推进 `Stage 2` 读 Chip ID）**：
+  - `Stage 1`（已完成，`trial-100`）：`cam_probe=1` 零写入实机全通（18 相机 GPIO、`cmd_db` 16/16 含 `ldom1..7`/`ldof1`/`ldog3`/`ldoi3`/`mmcx`/`xo.lvl`、SPMI v7 `PM8010M=19 ch`、SMMU `SID=0x1c00` 空闲；Android `_b` 已拉全 `OV50E40`/`OV50D40`/`OV02F10`/`OV16A1Q` 模组文件）。
+  - `Stage 2 → 4`：依据真实模组 bin 点亮 `OV02F10` 与主摄 `OV50E40` 读出 Chip ID（含 `quiesce` 逆序下电）→ 打通 Titan 980 片内 `tpg13` 彩条闭环与 `csiphy2` 真 RAW 帧 → 通过 `/dev/redwood-camera` 接入 iOS 26 `cameracaptured` 并按需补齐 P1 相机资产验收 `Camera.app`。
+- [ ] **Step 20（进行中 — 蜂窝基带适配；`L1` 实机 5/5 已通过，推进 `L2` 只读 PAS/QMI；严守 LUN 5 / EFS 红线）**：
+  - `L1`（已完成，`trial-100`）：`redwood_image.c` 256 KiB 流式读取实机验证通过（`ok=41 fail=0`，`74.1 MB` 仅耗时 `240 ms`，`heap retained=0 B`）；`mpss_probe=1` 5/5 全通（`0x84a00000..0x9b09a000` 0 冲突、`cmd_db` 19/19 `cx>=384/mss>=320`、SMEM `APPS<->MPSS` 存在且 `crash=clean`、IPA v5.5 4-SID 0 冲突）。
+  - `L2`：结合 Android `_b` 采证核对与 Wi-Fi 共存后，无 RMTFS 下尝试只读 PAS `0x26`+`4` 拉起并经 QMI 查询 `DMS`/`UIM`（识别 SIM 状态，配超时 `PAS_SHUTDOWN` 与 `quiesce`）。
+  - `L3`（独立专项，排期可在麦克风落地之后）：离线只读备份 + 纯 **RAM-Only `rmtfs`** 隔离 EFS 90s 回写 + 补齐 P1 `Carrier Bundles` / `CommCenter` / `callservicesd` + 23G90 `CommCenter` 适配与 **IPA v5.5** 数据面。
+- [ ] **Step 21（进行中 — 麦克风适配；`Stage 1` 实机 100% 已通过，推进 `Stage 2` `WCD9395 AMIC1` 采音）**：
+  - `Stage 1`（已完成，`trial-100`）：已修复 `hakios_dada_audio.c` 6 项并发/板级隐患并禁跑 `dadamic=1` DMIC；`dadamic=4` 实机全通（PRM 4/4 获取与归还 `0xf/0xf`、`cmd_db ldob15/ldoi2/bobb1` 全中、`VA_MACRO id=020f80`、`SWRM ver=0x2010000 link=0x400`，且双 AW88261 播放零回归 `periods=7587, faults=0, refused=0`）。
+  - `Stage 2 → 3`：单开 `WCD9395 AMIC1`（`micbias=2500 mV`、`CODEC_DMA-LPAIF_RXTX-TX-3`）以 AW86927 声学验真 → 启用加固版 `dadamic=3` 接入 `/dev/redwood-mic` + `RedwoodAudio.driver`（配合 `DisableInputProcessing: True`），实机验收 `record_test` 与原生「语音备忘录」录音/回放。
+- [ ] **Step 22（后续规划 — 蓝牙适配，`QCC2072` / `WCN7851`）**：复用上游 `hakios-arm64e-dada`（`bluetool.c`）与 `UniXNU-sheng`（UART 唤醒），只读探测后再点亮蓝牙协议栈，支持蓝牙耳机/音频、键盘与手柄。
+- [ ] **Step 23（后续规划 — 传感器套件与自动亮度/横竖屏）**：基于 ADSP SSC/SLPI 或板级总线只读探测加速度计、陀螺仪、磁力计、环境光传感器（ALS）与距离传感器，接入 `CoreMotion`/自动横竖屏旋转、指南针，并将 ALS 联动至现有 `MiniAppleARMBacklight` 实现原生自动亮度。
+- [ ] **Step 24（后续规划 — 断电时钟持久化 RTC offset）**：吸收上游 `UniXNU-sheng` `BoardClock.h`（`PMK8550` SDAM `0xbc` 只读核查后启用），实现断网/冷重启无需等待 NTP 即可保持准确系统时间。
+- [ ] **Step 25（后续规划 — GPS / GNSS 定位）**：在基带/ADSP QMI 就绪后评估 LOC QMI 定位服务接入，为原生地图等应用提供真实定位能力。
+- [ ] **Step 26（后续规划 — USB-C 能力扩展）**：在现有双 CDC 调试串口与 500 mA 净正充电基础上，按需扩展快充协议状态/功率监控、USB-C 数字音频或更便捷的文件传输能力。
+- [ ] **Step 27（后续规划 — 红魔 10 Pro 专属特色硬件）**：
+  - 侧边物理竞技滑块开关 → 映射为 iOS 原生静音拨片 / Action Button；
+  - 主动散热离心风扇（只读探测 PWM/测速后按温控联动）；
+  - 双电容触控游戏肩键、机身 RGB 灯效（`aw22xxx_led@6a`，注意与相机 `gpio7` 复用仲裁）及 NFC / 红外发射器（均先只读核查板级拓扑）。
+- [ ] **Step 28（后续规划 — 系统深度打磨与日用生态完善）**：
+  - 利用 `unixnu` 剩余空间完善 `/private/var` 用户数据持久化容量与跨冷启留存体验；
+  - 将 stage2 ramdisk 中被覆盖的 `122` 个 `.metallib` 迁回 `system-zh.apfs` 释放 `vendor_boot.img` 空间；
+  - 持续吸收上游 `AdrenoMetal`/`metal2vulkan`/`Turnip` 补丁提升重度 3D/第三方侧载 IPA 兼容，复测 Step 2 剩余动态锁屏海报/多任务扩展细节，并进一步打磨亮屏/待机功耗与高刷变频策略。
 
 ---
 
 ## 四、已知硬件/板级受限项（如实记录，不盲写未知寄存器）
 
-- **相机 / 蜂窝基带 / Apple ID 登录**：相机（`cci0@ac7b000` / `cci1@ac7c000`）与蜂窝基带将在 Step 15–17 稳定后按只读探测优先推进（严格不触碰 EFS/modemst）；Apple ID / iCloud 相关后台（如 `icloudmailagent`）不在本次非 Apple ID 优化范围内。
+- **Apple ID / iCloud / App Store / iMessage / FaceTime**：受苹果硬件 SEP（Secure Enclave）、出厂唯一证书与 `FairPlay` 服务端认证限制，非苹果真机无法原生过检。
+- **屏下指纹 / Face ID（生物识别）**：强绑定苹果 SEP 与专用硬件协议，无原厂硬件通道。
+- **Apple Neural Engine（ANE / Apple Intelligence）**：SM8750 无苹果 H18 ANE 协处理器，`.hwx` 神经网络权重无法硬件运行。
+- **蜂窝基带 EFS / `modemst` 永久保护红线**：绝不向物理 `LUN 5`（`sdf`：`modemst1`/`modemst2`/`fsg`/`fsc`/`ztecfg`）开放任何写权限，防止损坏射频校准与 IMEI。
 - **PSCI OSI 簇级掉电（`CL5`）**：SM8750 UEFI 保持物理核 0 在线，固件对 `PSCI_SET_SUSPEND_MODE(1)` 返回 `-3 (PSCI_DENIED)`，当前使用 `c4`（`0x4`）配合核 0 `SEV+WFE` 稳健运行。

@@ -977,7 +977,7 @@ phase_gmu_start(void)
 #define HFI_TABLE_GPU_PERF      1
 
 static TUNABLE(uint32_t, gpu_hwcg_on, "dadagpu_hwcg", 1);
-static TUNABLE(uint32_t, gpu_ifpc_on, "dadagpu_ifpc", 0);
+static TUNABLE(uint32_t, gpu_ifpc_on, "dadagpu_ifpc", 1);
 static bool gpu_ifpc_ready, gpu_slumbering, gpu_idle_bw;
 static uint32_t gpu_cur_speed = 1;
 static lck_grp_t *gpu_speed_grp;
@@ -1207,7 +1207,7 @@ static const struct {
 	{ 0xdd, 1050, 2, 10, { { 967000000, 0x140, 11 }, { 1050000000, 0x1a0, 11 } } },
 	{ 0xe8, 1100, 3, 10, { { 967000000, 0x140, 11 }, { 1050000000, 0x1a0, 11 }, { 1100000000, 0x1c0, 11 } } },
 };
-static TUNABLE(uint32_t, gpu_bin_on, "dadagpu_bin", 0);
+static TUNABLE(uint32_t, gpu_bin_on, "dadagpu_bin", 0xe8);
 /*
  * (default 0 since 29 October: reading qfprom stopped the whole SoC some 28 s into boot -- the hypervisor's, as for the
  * display and the Wi-Fi's stream -- g2k36b/g2k46. The bin is given instead: dadagpu_bin=0xe8, what Android's kgsl
@@ -3383,7 +3383,7 @@ hakios_dada_gpu_init(void)
 		}
 		say("phase %u (%s) done\n", phase, names[phase - 1]);
 	}
-	keep = 0;
+	keep = 1;
 	PE_parse_boot_argn("dadagpu_keep", &keep, sizeof(keep));
 	if (keep && phase > sizeof(phases) / sizeof(phases[0]) && core_runs) {
 		va_free[0].start = DADA_ADDRESSES_START;
