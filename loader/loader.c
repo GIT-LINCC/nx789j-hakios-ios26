@@ -3740,6 +3740,42 @@ dsu_parse(const uint8_t *p, uint64_t room, uint64_t userdata_sectors)
 }
 
 static int dsu_is_unixnu;
+static int dsu_prefer_unixnu;
+
+static int
+dsu_try_unixnu(efi_block_io **userdata_out)
+{
+	if (PLAT == &platform_nx789j) {
+		efi_block_io *ux = partition_named("unixnu");
+
+		if (ux != NULL && ux->media != NULL) {
+			uint64_t ubs = ux->media->block_size;
+
+			if (ubs >= 40 && ubs <= sizeof(ufs_buffer) &&
+			    !EFI_ERROR(ux->read_blocks(ux, ux->media->media_id, 0, ubs, ufs_buffer)) &&
+			    *(const uint32_t *)(ufs_buffer + 32) == 0x4253584eu) {
+				uint64_t total = (ux->media->last_block + 1) * ubs;
+				uint64_t cap = 24ULL << 30;
+
+				if (total > cap) {
+					total = cap;
+				}
+				total -= total % 512;
+				if (total > 0) {
+					dsu_extent[0].sector = 0;
+					dsu_extent[0].count = total / 512;
+					dsu_extents = 1;
+					dsu_bytes = total;
+					dsu_is_unixnu = 1;
+					*userdata_out = ux;
+					print("dsu: nx789j read-only unixnu partition (%d bytes, NXSB)\n", total);
+					return 1;
+				}
+			}
+		}
+	}
+	return 0;
+}
 
 /* Find system_gsi's extents; 1 if there is exactly one plausible copy of the metadata (older ones a rename left are ignored when they agree). */
 static int
@@ -3750,6 +3786,9 @@ dsu_find(efi_block_io **userdata_out)
 	uint64_t first_bytes = 0, first_extents = 0, first_sector = 0;
 
 	dsu_is_unixnu = 0;
+	if (dsu_prefer_unixnu && dsu_try_unixnu(userdata_out)) {
+		return 1;
+	}
 	meta = partition_named("metadata");
 	data = partition_named("userdata");
 
@@ -3790,36 +3829,7 @@ dsu_find(efi_block_io **userdata_out)
 		print("dsu: no lp_metadata with a system_gsi in the metadata partition\n");
 	}
 
-	if (PLAT == &platform_nx789j) {
-		efi_block_io *ux = partition_named("unixnu");
-
-		if (ux != NULL && ux->media != NULL) {
-			uint64_t ubs = ux->media->block_size;
-
-			if (ubs >= 40 && ubs <= sizeof(ufs_buffer) &&
-			    !EFI_ERROR(ux->read_blocks(ux, ux->media->media_id, 0, ubs, ufs_buffer)) &&
-			    *(const uint32_t *)(ufs_buffer + 32) == 0x4253584eu) {
-				uint64_t total = (ux->media->last_block + 1) * ubs;
-				uint64_t cap = 24ULL << 30;
-
-				if (total > cap) {
-					total = cap;
-				}
-				total -= total % 512;
-				if (total > 0) {
-					dsu_extent[0].sector = 0;
-					dsu_extent[0].count = total / 512;
-					dsu_extents = 1;
-					dsu_bytes = total;
-					dsu_is_unixnu = 1;
-					*userdata_out = ux;
-					print("dsu: nx789j read-only unixnu partition (%d bytes, NXSB)\n", total);
-					return 1;
-				}
-			}
-		}
-	}
-	return 0;
+	return dsu_try_unixnu(userdata_out);
 }
 
 /* `n` bytes of the DSU image from byte `offset` (both whole blocks), through its extents */
@@ -5404,6 +5414,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	 * loader asked for (the loader stays resident across runs) */
 	block_write_requested = 0;
 	block_write_part = -1;
+	dsu_prefer_unixnu = 0;
 	for (const char *c = pi.cmdline; *c; c++) {
 		if (starts_with(c, "bootcpu=") && (c == pi.cmdline || c[-1] == ' ') && c[8] >= '0' && c[8] <= '7') {
 			kernel_mpidr = (uint64_t)(c[8] - '0') << PLAT->core_shift;
@@ -5421,6 +5432,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		block_probe_requested |= starts_with(c, "ufs_probe=1") && (c == pi.cmdline || c[-1] == ' ');
 		block_write_requested |= starts_with(c, "ufs_write=1") && (c == pi.cmdline || c[-1] == ' ') &&
 		    (c[11] == 0 || c[11] == ' ');
+		dsu_prefer_unixnu |= starts_with(c, "dsu_unixnu=1") && (c == pi.cmdline || c[-1] == ' ') &&
+		    (c[12] == 0 || c[12] == ' ');
 		hc_requested |= starts_with(c, "ufs_native=") && (c == pi.cmdline || c[-1] == ' ') && c[11] >= '1' &&
 		    c[11] <= '9';
 	}
