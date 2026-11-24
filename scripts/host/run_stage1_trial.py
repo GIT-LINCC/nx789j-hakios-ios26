@@ -176,6 +176,8 @@ ALLOWED_PRIOR_A = {
         '8f0eed556fdf1ebffb1adc56f3ed78cc427de5a0bf9f52c524f79f53044da321',  # hakios stage2 trial-101-mic3-v2 vendor_boot.img (Mic Stage 3 dadamic=3 + 1-ch CLEAN_MIC_DSPG in AID8021)
         'd4afb3a44bc441eefcb971c16ae457649fbeed1a677b47738946ab4309723a34',  # hakios stage2 trial-101-mic3-4ch vendor_boot.img (Mic Stage 3 dadamic=3 + 4-ch OBJECT_CODEC RedwoodAudio + native 4-ch AID8021)
         'c1609a1981836eddb2d684e2600c998fc1f2c6d3a055563df20b9e9896895c8e',  # hakios stage2 trial-101-mic3-3way vendor_boot.img (Mic Stage 3 + 4-ch OBJECT_CODEC + AID8021 + BuiltInMicSelection=1)
+        '3b3a1f8ab7988cfb5710772840fd2ad42edf21be0404c270fb827218204781a9',  # hakios stage2 trial-102-cam3 vendor_boot.img (Stage 3 common kernel + cam_probe=3 + 3-way audio baseline)
+        'f086c5e53bfeb85f51d8fda4f636ef4c58df2d9279ac83e4f38a11f2f1416787',  # hakios stage2 trial-102-mpss4 vendor_boot.img (Stage 3 common kernel + mpss_probe=4 L3a + 3-way audio baseline)
     },
 }
 
