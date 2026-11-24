@@ -342,6 +342,8 @@ post_lqm(int32_t rssi, bool force)
 
 static uint32_t join_result;                    /* of the last join asked for: 0 while it runs, then Apple80211's number */
 static int join_security = REDWOOD_STA_OPEN;    /* security of the last requested join, for AUTH_TYPE (2) */
+static uint32_t join_auth_lower = 1;            /* auth_lower of last ASSOCIATE (1 = open system) */
+static uint32_t join_auth_upper = 0;            /* auth_upper of last ASSOCIATE (8 = WPA2-PSK, 0 = open) */
 static bool join_modern = true;                 /* true when the caller used iOS 26's >=656 B ASSOCIATE layout */
 
 /* ---- channels ---------------------------------------------------------------------------------------- */
@@ -660,18 +662,30 @@ get(struct apple80211req *request)
 		error = answer_value(request, st_val);
 		break;
 	}
-	case 14: {                              /* PHY_MODE: 12 bytes {version, supported, active} */
-		const uint32_t phy[3] = { 1, 0x7fu, state->phase == REDWOOD_STA_JOINED ? 0x10u : 0u };
+	case 14: {                              /* PHY_MODE: 12 bytes {version, supported (a/b/g/n/ac/ax), active (ac)} */
+		uint32_t active = state->phase == REDWOOD_STA_JOINED ? 0x80u : 0u;
+		const uint32_t phy[3] = { 1, 0x1fcu, active };
 
+		request->req_val = (int32_t)active;
 		error = give(request, phy, sizeof(phy));
 		break;
 	}
 	case 8:                                 /* RATE (Mbit/s) */
-		error = answer_value(request, state->phase == REDWOOD_STA_JOINED ? 54 : 0);
+		error = state->phase != REDWOOD_STA_JOINED ? ENXIO : answer_value(request, 54);
 		break;
 	case 57:                                /* MCS */
-		error = answer_value(request, state->phase == REDWOOD_STA_JOINED ? 7 : 0);
+		error = state->phase != REDWOOD_STA_JOINED ? ENXIO : answer_value(request, 7);
 		break;
+	case 29: {                              /* DEAUTH: why the last association ended (8 = leaving BSS when idle) */
+		struct {
+			uint32_t version;
+			uint16_t reason;
+			uint8_t address[6];
+		} deauth = { .version = 1, .reason = state->phase == REDWOOD_STA_JOINED ? 0 : 8 };
+
+		error = give(request, &deauth, sizeof(deauth));
+		break;
+	}
 	case 1:                                 /* its name; the length goes back in the request */
 		if (state->phase != REDWOOD_STA_JOINED) {
 			error = ENXIO;
@@ -717,16 +731,17 @@ get(struct apple80211req *request)
 			post_lqm(state->bss.rssi, false);
 		}
 		break;
-	case 2: {                               /* AUTH_TYPE: lower=1 (open system), upper=0x10 (WPA2 personal) or 0 (open) */
-		uint32_t upper;
+	case 2: {                               /* AUTH_TYPE: lower=1 (open system), upper=8 (WPA2-PSK) or caller's auth_upper */
+		uint32_t lower, upper;
 
 		lck_mtx_lock(&apple80211_lock);
-		upper = join_security == REDWOOD_STA_WPA2_PSK ? 0x10u : 0u;
+		lower = join_auth_lower != 0 ? join_auth_lower : 1u;
+		upper = join_auth_upper != 0 ? join_auth_upper : (join_security == REDWOOD_STA_WPA2_PSK ? 8u : 0u);
 		lck_mtx_unlock(&apple80211_lock);
 		{
 			struct {
 				uint32_t version, lower, upper, extended;
-			} answer = { .version = 1, .lower = 1, .upper = upper, .extended = 0 };
+			} answer = { .version = 1, .lower = lower, .upper = upper, .extended = 0 };
 
 			error = state->phase != REDWOOD_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
 		}
@@ -999,41 +1014,13 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
 		error = EINVAL;
 		goto out;
 	}
-	/* Avoid tearing down an active or in-progress join when wifid re-sends ASSOCIATE for the same SSID/BSSID (WifiNet.cpp). */
-	{
-		struct redwood_sta_state *cur = kalloc_data(sizeof(*cur), Z_WAITOK | Z_ZERO);
-
-		if (cur != NULL) {
-			bool has_bssid = (what->bssid[0] | what->bssid[1] | what->bssid[2] |
-			    what->bssid[3] | what->bssid[4] | what->bssid[5]) != 0;
-
-			redwood_sta_state(cur);
-			if (cur->phase >= REDWOOD_STA_JOINING && cur->bss.ssid_length == what->ssid_length &&
-			    memcmp(cur->bss.ssid, what->ssid, what->ssid_length) == 0 &&
-			    (!has_bssid || memcmp(cur->bss.bssid, what->bssid, 6) == 0)) {
-				bool already_up = cur->phase == REDWOOD_STA_JOINED;
-
-				kfree_data(cur, sizeof(*cur));
-				lck_mtx_lock(&apple80211_lock);
-				join_security = what->security;
-				join_modern = modern;
-				if (already_up) {
-					join_result = 1;
-				}
-				lck_mtx_unlock(&apple80211_lock);
-				if (already_up) {
-					redwood_apple80211_event(REDWOOD_STA_JOIN_DONE, 0);
-					redwood_apple80211_event(REDWOOD_STA_LINK, 1);
-				}
-				error = 0;
-				goto out;
-			}
-			kfree_data(cur, sizeof(*cur));
-		}
-	}
+	/* Every explicit ASSOCIATE runs asynchronously on the station thread so credentials are
+	 * genuinely verified and EVENT_ASSOC_DONE never races ahead of ioctl(SIOCSA80211) return. */
 	lck_mtx_lock(&apple80211_lock);
 	join_result = 0;
 	join_security = what->security;
+	join_auth_lower = auth_lower != 0 ? auth_lower : 1u;
+	join_auth_upper = auth_upper != 0 ? auth_upper : (what->security == REDWOOD_STA_WPA2_PSK ? 8u : 0u);
 	join_modern = modern;
 	lck_mtx_unlock(&apple80211_lock);
 	error = redwood_sta_ask_join(what);
@@ -1148,7 +1135,12 @@ post(uint32_t code, const void *data, uint32_t length)
 		message.dv[1].data_length = length;
 		message.dv[1].data_ptr = __DECONST(void *, data);
 	}
-	kev_post_msg(&message);
+	{
+		int kev_err = kev_post_msg(&message);
+		if (kev_err != 0 || code == EVENT_ASSOC_DONE) {
+			printf("apple80211: post event %u (%u bytes) -> %d\n", code, length, kev_err);
+		}
+	}
 }
 
 /* What the station side says has happened (bsd/dev/redwood_sta.c calls this, on its thread or the station's). */
@@ -1314,8 +1306,9 @@ redwood_apple80211_ioctl(u_long command, void *data)
 	proc_selfname(who, sizeof(who));
 	error = is_set ? set(request, what, sizeof(what)) : get(request);
 	note(request, is_set, error);
-	important = request->req_type == 10 || request->req_type == 86 || request->req_type == 20 ||
-	    request->req_type == 21 || request->req_type == 22 || request->req_type == 29;
+	important = request->req_type == 2 || request->req_type == 10 || request->req_type == 19 ||
+	    request->req_type == 20 || request->req_type == 21 || request->req_type == 22 ||
+	    request->req_type == 29 || request->req_type == 86;
 	/* (a request that is repeated for ever is said a few hundred times; scan and join requests are always logged) */
 	if (said < 800 || important) {
 		if (said < 800) {
