@@ -60,6 +60,8 @@ extern void redwood_torch_quiesce(void);
 extern void redwood_camera_quiesce(void);
 extern void redwood_mic_quiesce(void);
 extern void hakios_dada_audio_quiesce(void);
+extern void hakios_dada_camera_quiesce(void);
+extern void hakios_nx789j_modem_quiesce(void);
 extern void redwood_ufs_quiesce(void);
 extern void redwood_ufs_close(void);
 extern void redwood_var_save_on_return(void);   /* bsd/dev/redwood_ufs.c: the data volume into the flash */
@@ -537,6 +539,8 @@ loader_return(void)
 	redwood_camera_quiesce();       /* the camera powered down, if it was powered up */
 	redwood_mic_quiesce();          /* (what the microphones' path did, said again: it happens in the log's middle) */
 	hakios_dada_audio_quiesce();    /* WCD9395 micbias/TX quiesce if dadamic=2/3 was active */
+	hakios_dada_camera_quiesce();   /* SM8750 camera sensors/clocks/LDOs quiesce if cam_probe=2 was active */
+	hakios_nx789j_modem_quiesce();  /* SM8750 MPSS PAS shutdown if mpss_probe=2/3 was active */
 	/*
 	 * A panic's text is first collected in the panic buffer and only later
 	 * flushed to the console; if the console itself is what failed, that

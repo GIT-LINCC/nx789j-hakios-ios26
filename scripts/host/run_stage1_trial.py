@@ -168,6 +168,12 @@ ALLOWED_PRIOR_A = {
         '2a6e06998a5f32020e74b31bafa0e3bfcf7d60ad89651157e481ae6a5b2a050f',  # hakios stage2 trial-99 audio-clean vendor_boot.img (19.2MHz CoreAudio clock + 40ms prefill + watcher thread)
         '0d85ef7eed8d7a2c85091c687b8baece4c1402ded56d40dcff032863d00e5c52',  # hakios stage2 trial-100-v1 vendor_boot.img (ml_io_map/unmap panic in mpss_probe [5/5])
         '18a5c6d3eb53f6b2df8888ff219e29f1b5959db16429add684c0aa8fbe471663',  # hakios stage2 trial-100-v2 vendor_boot.img (ml_io_map_unmappable fix + 3-way read-only probes + dadaaudio=2)
+        'b72622a0b2ac090a15fb4a7a3fec182b5c4f7a18f77b46a98363f352a9566270',  # hakios stage2 trial-101-cam2 vendor_boot.img (Stage 2 common kernel + cam_probe=2)
+        '63a2b958c0e6684fcc5ff40f20051b69da01d722f3ed789bc7c6924f4fb0cd87',  # hakios stage2 trial-101-mpss2 vendor_boot.img (Baseband L2-A mpss_probe=2)
+        'ebfd53229a8b7253298eccdd9b90f1890766d04df2446e284ce7e3e500b6f850',  # hakios stage2 trial-101-mpss3 vendor_boot.img (Baseband L2-B mpss_probe=3)
+        'ce2078106b1f503439e5fdb5d3c4e18cf9e91713139ca932021cd8f165ef69b1',  # hakios stage2 trial-101-mic2 vendor_boot.img (Mic Stage 2 dadamic=2 dadamic_amic=1)
+        '82baa93321caed5e76e53b7983f3b6cb6bc47efb2a2be9fdb2b0a7d81a416006',  # hakios stage2 trial-101-mic3 vendor_boot.img (Mic Stage 3 dadamic=3 + DisableInputProcessing)
+        '8f0eed556fdf1ebffb1adc56f3ed78cc427de5a0bf9f52c524f79f53044da321',  # hakios stage2 trial-101-mic3-v2 vendor_boot.img (Mic Stage 3 dadamic=3 + 1-ch CLEAN_MIC_DSPG in AID8021)
     },
 }
 

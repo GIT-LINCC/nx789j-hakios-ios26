@@ -1,6 +1,6 @@
 # NX789J iOS 26 问题清单与上游吸收追踪表
 
-> 更新时间：2026-11-25 · 对应当前最新统一验收构建：**`trial-100`（`vendor_boot.img` `sha256=18a5c6d3eb53f6b2df8888ff219e29f1b5959db16429add684c0aa8fbe471663`，`loader-nx789j.efi` `sha256=6f084f475c5e33b5233e468cdb5ed23a4cb870beab0524fe0bafb84cbb4dd756`，`kernel` `sha256=11f2f35c8551d584fd5509825d935f146ed25d05cf2b0898433595cad20f0a37`，`RedwoodAudio` `sha256=c1eb73f7cd4db36b4a4ef25e71aadf7061c85d0930a09f7bf9969ebd0164e2bd`，`system-zh.apfs` `sha256=1739f436cac078ae8315cf5832c4f2bad754e37eb888ae6e48c505122b87eee7`（`5.152 GiB`，含全部 P0 缺失软件资源），payload `95,672,256 B` ≤ `95,900,000 B`，cmdline `880 B`）**。已完成 P0 系统软件资源全量补齐、`cmdline` 收口（净释 `81 B`）、Android `_b` 相机与基带一次性纯只读采证，并在 iOS 26 实机 100% 通过相机（`cam_probe=1` 6/6）、蜂窝基带（`mpss_probe=1` 5/5）与麦克风（`dadamic=4`）三路零写入只读硬件探测，保留双扬声器零杂音立体声、触感、手电筒、动态亮度、简体中文与全项零回归。
+> 更新时间：2026-11-25 · 对应当前最新统一验收构建：**`trial-101`（公共内核 `sha256=d2be1e559c477d1edfb3d4109ff64e2fef0e1dca3f44a352338c5d21bc627280`，`loader-nx789j.efi` `sha256=6f084f475c5e33b5233e468cdb5ed23a4cb870beab0524fe0bafb84cbb4dd756`，`system-zh.apfs` `sha256=1739f436cac078ae8315cf5832c4f2bad754e37eb888ae6e48c505122b87eee7`（`5.152 GiB`），5 批分批实机验收全部 0 panic / 0 音频回归）**。已实机一次读出 **OV02F10 (`0x56`) 与 OV50E40 (`0x5045`) 双摄真实 Chip ID**、完成 **SM8750 MPSS 74.1 MB PAS 认证与 `+721 ms READY + GLINK/QRTR` 15s 零崩安全回收**、打通 **WCD9395 SoundWire `AMIC1` 真机采音与 `/redwood/bin/record_test 5` 240,000 样本零丢帧端到端录音**。
 
 ---
 
@@ -114,16 +114,19 @@
 - [x] **Step 18（`trial-100` 实机验收通过 — 系统 P0 软件资源全量补齐 + `cmdline` 裕量收敛 + B 槽只读采证）**：
   - 按 P0 白名单在 [build_system_zh_t93.py](file:///H:/nx789j-hakios-ios26/scripts/userland/build_system_zh_t93.py) 补齐 `1,084` 个文件（`+254.05 MiB` 原数据），构建并通过 `apfsck -cw` / `apfs-tool` 全量回读（`95,596` 项、`44/44 must_exist`、`10/10 must_absent`）的新版 `system-zh.apfs`（`5.152 GiB`，`sha256=1739f436...`），安全刷入 `unixnu` 偏移 0（`hkfont01=INTACT`、`slot_b=UNTOUCHED`），真机 `hot.py` 抽验 `XTCIR_default.ir`、`AID8021/VPVX/database.v1.0.bin`、`DisplayAndBrightnessSettings/Assets.car`、`MapsUI`/`ChatKit`、`WeatherUI`、`AppleCVAPhoto/StudioV2.scube`、`LinguisticData` 与 UI 音效均已在线生效（注：`CoreImage/*.scube` 暂被 ramdisk `.metallib` 目录覆盖，待 Step 28 迁回 `system-zh.apfs` 解除）。
   - 在 `hakios_dada_gpu.c` 与 `hakios_nx789j_touch.c` 内化 5 个稳定 SM8750 默认参数，净释放 `81 B`（含三路只读探测 `cmdline` 仅 `880 B`，`+96 = 976 < 1024`，保留 `torch=3`），并一次性完成 Android `_b` 相机（4 颗真实传感器 `OV50E40`/`OV50D40`/`OV02F10`/`OV16A1Q` 模组 bin + 调优/时钟/供电）与基带（164 行在线 `qrtr_lookup` + IPA IOMMU + 供电/时钟）只读采证（严守零触碰 LUN 5 `sdf`）。
-- [ ] **Step 19（进行中 — 相机适配；`Stage 1` 实机 6/6 已通过，推进 `Stage 2` 读 Chip ID）**：
-  - `Stage 1`（已完成，`trial-100`）：`cam_probe=1` 零写入实机全通（18 相机 GPIO、`cmd_db` 16/16 含 `ldom1..7`/`ldof1`/`ldog3`/`ldoi3`/`mmcx`/`xo.lvl`、SPMI v7 `PM8010M=19 ch`、SMMU `SID=0x1c00` 空闲；Android `_b` 已拉全 `OV50E40`/`OV50D40`/`OV02F10`/`OV16A1Q` 模组文件）。
-  - `Stage 2 → 4`：依据真实模组 bin 点亮 `OV02F10` 与主摄 `OV50E40` 读出 Chip ID（含 `quiesce` 逆序下电）→ 打通 Titan 980 片内 `tpg13` 彩条闭环与 `csiphy2` 真 RAW 帧 → 通过 `/dev/redwood-camera` 接入 iOS 26 `cameracaptured` 并按需补齐 P1 相机资产验收 `Camera.app`。
-- [ ] **Step 20（进行中 — 蜂窝基带适配；`L1` 实机 5/5 已通过，推进 `L2` 只读 PAS/QMI；严守 LUN 5 / EFS 红线）**：
-  - `L1`（已完成，`trial-100`）：`redwood_image.c` 256 KiB 流式读取实机验证通过（`ok=41 fail=0`，`74.1 MB` 仅耗时 `240 ms`，`heap retained=0 B`）；`mpss_probe=1` 5/5 全通（`0x84a00000..0x9b09a000` 0 冲突、`cmd_db` 19/19 `cx>=384/mss>=320`、SMEM `APPS<->MPSS` 存在且 `crash=clean`、IPA v5.5 4-SID 0 冲突）。
-  - `L2`：结合 Android `_b` 采证核对与 Wi-Fi 共存后，无 RMTFS 下尝试只读 PAS `0x26`+`4` 拉起并经 QMI 查询 `DMS`/`UIM`（识别 SIM 状态，配超时 `PAS_SHUTDOWN` 与 `quiesce`）。
-  - `L3`（独立专项，排期可在麦克风落地之后）：离线只读备份 + 纯 **RAM-Only `rmtfs`** 隔离 EFS 90s 回写 + 补齐 P1 `Carrier Bundles` / `CommCenter` / `callservicesd` + 23G90 `CommCenter` 适配与 **IPA v5.5** 数据面。
-- [ ] **Step 21（进行中 — 麦克风适配；`Stage 1` 实机 100% 已通过，推进 `Stage 2` `WCD9395 AMIC1` 采音）**：
-  - `Stage 1`（已完成，`trial-100`）：已修复 `hakios_dada_audio.c` 6 项并发/板级隐患并禁跑 `dadamic=1` DMIC；`dadamic=4` 实机全通（PRM 4/4 获取与归还 `0xf/0xf`、`cmd_db ldob15/ldoi2/bobb1` 全中、`VA_MACRO id=020f80`、`SWRM ver=0x2010000 link=0x400`，且双 AW88261 播放零回归 `periods=7587, faults=0, refused=0`）。
-  - `Stage 2 → 3`：单开 `WCD9395 AMIC1`（`micbias=2500 mV`、`CODEC_DMA-LPAIF_RXTX-TX-3`）以 AW86927 声学验真 → 启用加固版 `dadamic=3` 接入 `/dev/redwood-mic` + `RedwoodAudio.driver`（配合 `DisableInputProcessing: True`），实机验收 `record_test` 与原生「语音备忘录」录音/回放。
+- [ ] **Step 19（进行中 — 相机适配；`Stage 1` 与 `Stage 2` 实机 100% 通过，推进 `Stage 3` 帧采集）**：
+  - `Stage 1`（已完成，`trial-100`）：`cam_probe=1` 零写入实机 6/6 全通，Android `_b` 已拉全 `OV50E40`/`OV50D40`/`OV02F10`/`OV16A1Q` 模组文件。
+  - `Stage 2`（已完成，`trial-101` 批次 1 `cam2`）：`gdsc=1 pll0=1 (960 MHz) mclk_khz=24000`；实机一次读出 **OV02F10 (`0x3d`, `s3_id=0x56 s3_ok=1`)** 与 **后置主摄 OV50E40 (`0x36`, `s0_id=0x5045 s0_ok=1`, `oisvdd=0`)** 真实 Chip ID 并逆序安全下电（`active=0`、`gpio3=0x801` 恢复、双扬声器零回归）。
+  - `Stage 3 → 4`：打通 Titan 980 片内 `tpg13@ad8b000 → csid-lite0/ife-lite0@ad6d000 → SMMU 0x1c00` 彩条闭环 → 开 `csiphy2@adad000` 抓 `OV50E40` 真实 RAW10 帧 → 经 `/dev/redwood-camera` 接入 iOS 26 `cameracaptured` 并按需补 P1 相机资产验收 `Camera.app`。
+- [ ] **Step 20（进行中 — 蜂窝基带适配；`L1`、`L2-A`、`L2-B` 实机全通，推进 `L3a` 纯内存 `pd-mapper`/`rmtfs`；严守 LUN 5 / EFS 红线）**：
+  - `L1`（已完成，`trial-100`）：256 KiB 流式读取 `74.1 MB / 240 ms / heap=0 B`、`mpss_probe=1` 5/5 全通。
+  - `L2-A`（已完成，`trial-101` 批次 2A `mpss2`）：`state=l2a_pass dtb=0/0/0 modem=0/0/0 load_ms=192 shut=0/0 crash=clean`（74.1 MB 40 段流式装载 + PAS `0x26+0x4` 认证 + 双 `PAS_SHUTDOWN` 全 `rc=0`）。
+  - `L2-B`（已完成，`trial-101` 批次 2B `mpss3`）：`assign_mem -> VMID 0xF rc=0`、`PAS 0x26+0x4 AUTH_AND_RESET rc=0`、**`+721 ms READY HANDOVER`**、`glink: IPCRTR` 建链 + `QRTR HELLO` + `svc=66/43` 通告，无 RMTFS 下存活满 `15,001 ms` 零 fatal，15s 自动 `SMP2P graceful stop ACK (33 ms)` 回收（双扬声器零回归）。
+  - `L3`（推进 `L3a`）：基于 `modemr.jsn` 实现纯内存 `pd-mapper`（`svc 66`）+ 纯 RAM-Only 只读 `rmtfs`（`svc 14`，绝不碰 LUN 5）让 user-PD 响应 `DMS`/`UIM` SIM 状态，并定位 `PAS 0x4 SHUTDOWN rc=-3145800`；后续再推进 P1 `Carrier Bundles`/`CommCenter` 与 IPA v5.5 数据面。
+- [ ] **Step 21（收口中 — 麦克风适配；`Stage 1`/`Stage 2` 与端到端 `record_test` 均已实机打通，仅剩 `OBJECT_CODEC` 4 通道共存收口）**：
+  - `Stage 1`（已完成，`trial-100`）：`dadamic=4` 只读全通 + 6 项并发加固。
+  - `Stage 2`（已完成，`trial-101` 批次 3A `mic2`）：WCD9395 SoundWire 一次建链（`wcd_dev=1 chip=0x00010e01 var=5`、`micbias 2500/2700/2500/2500 mV`），`AMIC1` 实机采音 `mic_periods=25, mic_peak=469, nonzero=23114/23184 -- it hears`，安全下电 `hw=0 prm_held=0x0`。
+  - `Stage 3`（端到端已通，收口三路共存）：`trial-101` 批次 3B（`mic3`）下 `/redwood/bin/record_test 5` 已跑通 **`240,000` 样本（`5.00 s`, `peak=487/566`, `skip=0 dry=0 short=0 bad=0`，300 ms 自动待机 `hw=0 prm_held=0x0`）**；正将 `userland/audio_plugin.c` `OBJECT_CODEC` 适配为 4 通道输入以在 `ProductIDOverride=9` (`AID8021`) 下同时保持「双 AW88261 扬声器 + AW86927 触觉 + WCD9395 麦克风」三路共存并热推送验收 `record_test 5 vibrate 2` 与「语音备忘录」。
 - [ ] **Step 22（后续规划 — 蓝牙适配，`QCC2072` / `WCN7851`）**：复用上游 `hakios-arm64e-dada`（`bluetool.c`）与 `UniXNU-sheng`（UART 唤醒），只读探测后再点亮蓝牙协议栈，支持蓝牙耳机/音频、键盘与手柄。
 - [ ] **Step 23（后续规划 — 传感器套件与自动亮度/横竖屏）**：基于 ADSP SSC/SLPI 或板级总线只读探测加速度计、陀螺仪、磁力计、环境光传感器（ALS）与距离传感器，接入 `CoreMotion`/自动横竖屏旋转、指南针，并将 ALS 联动至现有 `MiniAppleARMBacklight` 实现原生自动亮度。
 - [ ] **Step 24（后续规划 — 断电时钟持久化 RTC offset）**：吸收上游 `UniXNU-sheng` `BoardClock.h`（`PMK8550` SDAM `0xbc` 只读核查后启用），实现断网/冷重启无需等待 NTP 即可保持准确系统时间。
