@@ -48,22 +48,37 @@
  *    and FNV-1a hash; then stops streaming and tears down SMMU/clocks/PLL0/GDSC/MM1 in strict reverse
  *    order (preserves shared RPMh mmcx.lvl and MM0 used by MDSS/DPU/DSI0).
  *
- * 4) Legacy Xiaomi 15 (dada) OVX9100 active power-up prototype:
+ * 4) RedMagic 10 Pro (NX789J, SM8750) Stage 3B-1 real-sensor D-PHY capture (`cam_probe=4`):
+ *    Triggered by boot-arg `cam_probe=4` on SM8750 only. Brings up rear macro OV02F10 (`cam-sensor3`,
+ *    CCI0-M0 0x3d, MCLK0 24 MHz, RST GPIO13, camera-private ldom5/ldom6) + CSIPHY0@0xada9000 (v2.3.0,
+ *    1-lane D-PHY, 1600x1200@30fps RAW10 DT=0x2b CFA=GBRG) + CSID-Lite0 (`CSI2_RX_CFG0=0x00132100`)
+ *    + VFE-Lite0 + SMMU bypass. Runs single-boot dual verification: Phase A sensor test pattern
+ *    (`0xfd=1, 0x0d=1`, >=2 frames) -> live switch to Phase B real optical scene (`0xfd=1, 0x0d=0x44`,
+ *    tuned exposure/gain, >=4 frames, settled last frame). Tears down in strict reverse order
+ *    (preserving shared ldog3/ldoi3/ldof1/mmcx.lvl/mxc.lvl/MM0, zero S2CR writes, zero ml_io_unmap),
+ *    copies 64-byte `RWCF` header + 2,400,000-byte RAW10 scene frame into an independent `kalloc_data`
+ *    buffer exposed via read-only `/dev/redwood-camera`, and immediately frees the 4.6 MiB DMA pool.
+ *
+ * 5) Legacy Xiaomi 15 (dada) OVX9100 active power-up prototype:
  *    Retained strictly behind `dadacam>=2` on `dada` only (refused on `nx789j`).
  *
  * When neither `cam_probe` nor `dadacam` is non-zero, hakios_dada_camera_init() is a silent no-op.
  */
 #include <kern/clock.h>
+#include <kern/kalloc.h>
 #include <kern/locks.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
 #include <machine/machine_routines.h>
+#include <miscfs/devfs/devfs.h>
 #include <pexpert/pexpert.h>
+#include <sys/conf.h>
 #include <sys/redwood_input.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
+#include <sys/uio.h>
 #include <vm/memory_types.h>
 #include <vm/vm_kern.h>
 #include <vm/vm_kern_xnu.h>
@@ -1421,6 +1436,47 @@ s2_i2c_read(const struct s2_bus *b, uint8_t addr7, uint16_t reg, unsigned addr_b
 	}
 	say("s2: %s addr7=%#04x reg=%#x (P+S): NACK at %s\n",
 	    b->name, addr7, reg, stage != NULL ? stage : "unknown");
+	return false;
+}
+
+/* Sensor I2C register write (1B or 2B register address, 1B data, 1 retry on NACK) */
+static bool
+s2_i2c_write_once(const struct s2_bus *b, uint8_t addr7, uint16_t reg, unsigned addr_bytes,
+    uint8_t val, const char **fail_stage)
+{
+	const char *failed = NULL;
+
+	s2_bus_start(b);
+	if (!s2_bus_write_byte(b, (uint8_t)(addr7 << 1))) {
+		failed = "addr-wr";
+	} else if (addr_bytes == 2u && !s2_bus_write_byte(b, (uint8_t)(reg >> 8))) {
+		failed = "reg-hi";
+	} else if (!s2_bus_write_byte(b, (uint8_t)(reg & 0xffu))) {
+		failed = "reg-lo";
+	} else if (!s2_bus_write_byte(b, val)) {
+		failed = "data";
+	}
+	s2_bus_stop(b);
+	if (failed != NULL && fail_stage != NULL) {
+		*fail_stage = failed;
+	}
+	return failed == NULL;
+}
+
+static bool
+s2_i2c_write(const struct s2_bus *b, uint8_t addr7, uint16_t reg, unsigned addr_bytes, uint8_t val)
+{
+	const char *stage = NULL;
+
+	if (s2_i2c_write_once(b, addr7, reg, addr_bytes, val, &stage)) {
+		return true;
+	}
+	us(20);
+	if (s2_i2c_write_once(b, addr7, reg, addr_bytes, val, &stage)) {
+		return true;
+	}
+	say("s3b: %s wr addr7=%#04x reg=%#x val=%#04x FAILED (NACK at %s)\n",
+	    b->name, addr7, reg, val, stage != NULL ? stage : "unknown");
 	return false;
 }
 
@@ -3205,8 +3261,1462 @@ out:
 }
 
 /*
+ * ============================================================================
+ * Stage 3B-1 (`cam_probe=4`): RedMagic 10 Pro (NX789J, SM8750) Real-Sensor Capture
+ *   Sensor : OV02F10_ASTON (`cam-sensor3`, Rear Macro, CCI0-M0 0x3d, MCLK0 24 MHz,
+ *            RST GPIO13, camera-private PM8010M ldom5 1.8V + ldom6 2.8V)
+ *   PHY    : CSIPHY0 @ 0x0ada9000 (size 0x2000, qcom,csiphy-v2.3.0, 1-lane D-PHY,
+ *            laneAssign=0x3210, 1600x1200@30fps RAW10 DT=0x2b CFA=GBRG, 660 Mbps)
+ *   ISP    : CSID-Lite 0 (`CSI2_RX_CFG0=0x00132100`) -> VFE-Lite 0 RDI0 WM0 -> SMMU bypass -> DDR
+ *   Export : Read-only `/dev/redwood-camera` (64B `RWCF` header + 2,400,000B RAW10 scene frame)
+ *
+ * Shared-rail guardrails (audited against nx789j-stock.dts & Linux sm8750.c):
+ *   - NEVER disable shared CSIPHY rails `ldog3` (UFS/USB/MDSS/DP), `ldoi3` (UFS/MDSS),
+ *     `ldof1` (UFS/USB/Wi-Fi), or shared `mmcx.lvl` / `mxc.lvl` / `MM0`.
+ *   - NEVER write `S3_SMMU_S2CR` on teardown/rollback (clear SMR VALID=0 only).
+ *   - ZERO `ml_io_unmap` calls; free the 4.6 MiB contiguous DMA pool immediately after export copy.
+ * ============================================================================
+ */
+
+#define S3B_CSIPHY0_PHYS                0x0ada9000UL
+#define S3B_CSIPHY0_SIZE                0x2000UL
+#define S3B_CSIPHY_CMN_CTRL0            0x1000UL
+#define S3B_CSIPHY_CMN_CTRL5            0x1014UL /* LANE_ENABLE: BIT0|BIT7=0x81 for 1-lane D-PHY */
+#define S3B_CSIPHY_CMN_CTRL6            0x1018UL /* COMMON_PWRDN_B / SHOW_REV_ID */
+#define S3B_CSIPHY_CMN_CTRL7            0x101cUL
+#define S3B_CSIPHY_CMN_CTRL33           0x1084UL
+#define S3B_CSIPHY_CMN_CTRL35           0x108cUL
+#define S3B_CSIPHY_CMN_STATUS0          0x10b0UL
+#define S3B_CSIPHY_CMN_STATUS12         0x10e0UL
+#define S3B_CSIPHY_REFGEN_STATUS        0x1184UL /* BIT(7) = REFGEN ready */
+#define S3B_CSIPHY_2PH_STATUS0          0x00c0UL
+
+#define S3B_OV02F10_WIDTH               1600u
+#define S3B_OV02F10_HEIGHT              1200u
+#define S3B_OV02F10_STRIDE              2000u    /* 1600 * 10 / 8 (16B aligned) */
+#define S3B_OV02F10_FRAME_BYTES         2400000u /* 2000 * 1200 (256B aligned) */
+#define S3B_OV02F10_CFA_GBRG            3u       /* Header cfa=3 (GBRG) */
+
+/* CSID-Lite 0 external CSIPHY0 1-lane D-PHY: LANES=0, LANE_CFG=0x3210<<4, PHY_SEL=1<<20, D-PHY=0<<24 */
+#define S3B_CSID_RX_CFG0_CSIPHY0_1LN    (0u | (0x3210u << 4) | (1u << 20))
+
+enum s3b_phy_param_type {
+	S3B_PHY_DEF = 0,
+	S3B_PHY_SETTLE = 1,
+	S3B_PHY_SKEW = 2,
+};
+
+struct s3b_reg8 {
+	uint8_t reg;
+	uint8_t val;
+	uint16_t delay_us;
+};
+
+struct s3b_phy_reg {
+	uint16_t off;
+	uint8_t val;
+	uint16_t delay_us;
+	uint8_t type;
+};
+
+/* Verbatim 147-entry OV02F10 init table from com.zte.sensormodule.zte_ov02f10_aston.bin (sid=140) */
+static const struct s3b_reg8 s3b_ov02f10_init[147] = {
+	{ 0xfcu, 0x01u, 5000u }, { 0xfdu, 0x00u, 0u }, { 0x24u, 0x02u, 0u }, { 0x25u, 0x13u, 0u },
+	{ 0x26u, 0x01u, 0u }, { 0x29u, 0x03u, 0u }, { 0x2au, 0x34u, 0u }, { 0x27u, 0x00u, 0u },
+	{ 0x28u, 0x00u, 0u }, { 0x4fu, 0x06u, 0u }, { 0x50u, 0x40u, 0u }, { 0x51u, 0x04u, 0u },
+	{ 0x52u, 0xb0u, 0u }, { 0x5bu, 0x08u, 0u }, { 0x74u, 0x01u, 0u }, { 0x33u, 0x00u, 0u },
+	{ 0x35u, 0x03u, 0u }, { 0x4au, 0x0au, 0u }, { 0x46u, 0x02u, 0u }, { 0x3au, 0x05u, 0u },
+	{ 0x3bu, 0x02u, 0u }, { 0x3cu, 0x01u, 0u }, { 0x3eu, 0x01u, 0u }, { 0xfdu, 0x01u, 0u },
+	{ 0x30u, 0x01u, 0u }, { 0x31u, 0x07u, 0u }, { 0x32u, 0x04u, 0u }, { 0x33u, 0x02u, 0u },
+	{ 0x34u, 0x05u, 0u }, { 0x35u, 0x60u, 0u }, { 0x36u, 0x01u, 0u }, { 0x37u, 0x07u, 0u },
+	{ 0x38u, 0x01u, 0u }, { 0x39u, 0x01u, 0u }, { 0x3au, 0x01u, 0u }, { 0x3bu, 0x01u, 0u },
+	{ 0x3cu, 0x01u, 0u }, { 0x3du, 0x01u, 0u }, { 0x3eu, 0x01u, 0u }, { 0x3fu, 0x00u, 0u },
+	{ 0x40u, 0x01u, 0u }, { 0x41u, 0x01u, 0u }, { 0x42u, 0x0eu, 0u }, { 0x43u, 0x1au, 0u },
+	{ 0x44u, 0x01u, 0u }, { 0x45u, 0x73u, 0u }, { 0x46u, 0x73u, 0u }, { 0x47u, 0x73u, 0u },
+	{ 0x48u, 0x73u, 0u }, { 0x49u, 0x01u, 0u }, { 0x4au, 0x75u, 0u }, { 0x4bu, 0x75u, 0u },
+	{ 0x4cu, 0x75u, 0u }, { 0x4du, 0x75u, 0u }, { 0x4eu, 0x05u, 0u }, { 0x4fu, 0x04u, 0u },
+	{ 0x50u, 0x01u, 0u }, { 0x51u, 0x01u, 0u }, { 0x52u, 0x0au, 0u }, { 0x53u, 0x01u, 0u },
+	{ 0x54u, 0x10u, 0u }, { 0x55u, 0x04u, 0u }, { 0x19u, 0x25u, 0u }, { 0x1bu, 0x0bu, 0u },
+	{ 0x1cu, 0x09u, 0u }, { 0x56u, 0x86u, 0u }, { 0x57u, 0x0cu, 0u }, { 0x58u, 0x28u, 0u },
+	{ 0x59u, 0x17u, 0u }, { 0x5au, 0x0cu, 0u }, { 0x5bu, 0x8cu, 0u }, { 0x5cu, 0x02u, 0u },
+	{ 0x5du, 0x0au, 0u }, { 0x5eu, 0x01u, 0u }, { 0x5fu, 0x04u, 0u }, { 0x60u, 0x01u, 0u },
+	{ 0x61u, 0x04u, 0u }, { 0x62u, 0x04u, 0u }, { 0x63u, 0x03u, 0u }, { 0x64u, 0x01u, 0u },
+	{ 0x65u, 0x00u, 0u }, { 0x66u, 0x2au, 0u }, { 0x16u, 0x00u, 0u }, { 0x17u, 0x42u, 0u },
+	{ 0x6eu, 0x01u, 0u }, { 0x98u, 0x00u, 0u }, { 0x0du, 0x44u, 0u }, { 0x6fu, 0x22u, 0u },
+	{ 0x68u, 0x90u, 0u }, { 0x69u, 0xedu, 0u }, { 0x6au, 0x0fu, 0u }, { 0x6bu, 0x00u, 0u },
+	{ 0x7cu, 0x05u, 0u }, { 0x7du, 0x05u, 0u }, { 0x7eu, 0x05u, 0u }, { 0x7fu, 0x05u, 0u },
+	{ 0x83u, 0x14u, 0u }, { 0x84u, 0x14u, 0u }, { 0x85u, 0x14u, 0u }, { 0x86u, 0x14u, 0u },
+	{ 0x89u, 0x18u, 0u }, { 0x8au, 0x18u, 0u }, { 0x8bu, 0x1bu, 0u }, { 0x8cu, 0x1cu, 0u },
+	{ 0x8du, 0x1eu, 0u }, { 0x88u, 0x0fu, 0u }, { 0x94u, 0x02u, 0u }, { 0x98u, 0xd1u, 0u },
+	{ 0xfdu, 0x01u, 0u }, { 0x14u, 0x00u, 0u }, { 0x15u, 0x38u, 0u }, { 0x02u, 0x00u, 0u },
+	{ 0x03u, 0x70u, 0u }, { 0x04u, 0x00u, 0u }, { 0x05u, 0x10u, 0u }, { 0x06u, 0x03u, 0u },
+	{ 0x07u, 0x20u, 0u }, { 0x08u, 0x04u, 0u }, { 0x09u, 0xb0u, 0u }, { 0xfdu, 0x01u, 0u },
+	{ 0x18u, 0x00u, 0u }, { 0x0eu, 0x00u, 0u }, { 0x0fu, 0x05u, 0u }, { 0x21u, 0x00u, 0u },
+	{ 0x22u, 0xf8u, 0u }, { 0x20u, 0x03u, 0u }, { 0x23u, 0x04u, 0u }, { 0xfdu, 0x03u, 0u },
+	{ 0xaeu, 0x0du, 0u }, { 0x88u, 0x7bu, 0u }, { 0x89u, 0x7cu, 0u }, { 0xb4u, 0x05u, 0u },
+	{ 0x81u, 0x00u, 0u }, { 0x8cu, 0x40u, 0u }, { 0x8eu, 0x40u, 0u }, { 0x90u, 0x40u, 0u },
+	{ 0x92u, 0x40u, 0u }, { 0x97u, 0x60u, 0u }, { 0x98u, 0x60u, 0u }, { 0x99u, 0x60u, 0u },
+	{ 0x9au, 0x60u, 0u }, { 0xbdu, 0x02u, 0u }, { 0x9bu, 0x40u, 0u }, { 0xacu, 0x40u, 0u },
+	{ 0xafu, 0x08u, 0u }, { 0xb0u, 0x00u, 0u }, { 0xfeu, 0x02u, 0u },
+};
+
+/* Verbatim SM8750 CSIPHY v2.3.0 2PH D-PHY table (OnePlusOSS cam_csiphy_2_3_0_hwreg.h / Linux v7) */
+static const struct s3b_phy_reg s3b_csiphy_2ph_230[103] = {
+	{ 0x0E94u, 0x00u, 0x00u, S3B_PHY_DEF }, { 0x0EA0u, 0x00u, 0x00u, S3B_PHY_DEF }, { 0x0E90u, 0x0Fu, 0x00u, S3B_PHY_DEF },
+	{ 0x0E98u, 0x08u, 0x00u, S3B_PHY_DEF }, { 0x0E94u, 0x07u, 0xd1u, S3B_PHY_DEF }, { 0x0094u, 0x00u, 0x00u, S3B_PHY_DEF },
+	{ 0x00A0u, 0x00u, 0x00u, S3B_PHY_DEF }, { 0x0090u, 0x0Fu, 0x00u, S3B_PHY_DEF }, { 0x0098u, 0x08u, 0x00u, S3B_PHY_DEF },
+	{ 0x0094u, 0x07u, 0xd1u, S3B_PHY_DEF }, { 0x0494u, 0x00u, 0x00u, S3B_PHY_DEF }, { 0x04A0u, 0x00u, 0x00u, S3B_PHY_DEF },
+	{ 0x0490u, 0x0Fu, 0x00u, S3B_PHY_DEF }, { 0x0498u, 0x08u, 0x00u, S3B_PHY_DEF }, { 0x0494u, 0x07u, 0xd1u, S3B_PHY_DEF },
+	{ 0x0894u, 0x00u, 0x00u, S3B_PHY_DEF }, { 0x08A0u, 0x00u, 0x00u, S3B_PHY_DEF }, { 0x0890u, 0x0Fu, 0x00u, S3B_PHY_DEF },
+	{ 0x0898u, 0x08u, 0x00u, S3B_PHY_DEF }, { 0x0894u, 0x07u, 0xd1u, S3B_PHY_DEF }, { 0x0C94u, 0x00u, 0x00u, S3B_PHY_DEF },
+	{ 0x0CA0u, 0x00u, 0x00u, S3B_PHY_DEF }, { 0x0C90u, 0x0Fu, 0x00u, S3B_PHY_DEF }, { 0x0C98u, 0x08u, 0x00u, S3B_PHY_DEF },
+	{ 0x0C94u, 0x07u, 0xd1u, S3B_PHY_DEF }, { 0x0E30u, 0x00u, 0x00u, S3B_PHY_DEF }, { 0x0E28u, 0x04u, 0x00u, S3B_PHY_DEF },
+	{ 0x0E00u, 0x80u, 0x00u, S3B_PHY_DEF }, { 0x0E0Cu, 0xFFu, 0x00u, S3B_PHY_DEF }, { 0x0E38u, 0x1Fu, 0x00u, S3B_PHY_DEF },
+	{ 0x0E2Cu, 0x01u, 0x00u, S3B_PHY_DEF }, { 0x0E34u, 0x0Fu, 0x00u, S3B_PHY_DEF }, { 0x0E1Cu, 0x0Au, 0x00u, S3B_PHY_DEF },
+	{ 0x0E14u, 0x60u, 0x00u, S3B_PHY_DEF }, { 0x0E3Cu, 0xB8u, 0x00u, S3B_PHY_DEF }, { 0x0E04u, 0x0Cu, 0x00u, S3B_PHY_DEF },
+	{ 0x0E20u, 0x00u, 0x00u, S3B_PHY_DEF }, { 0x0E08u, 0x19u, 0x00u, S3B_PHY_SETTLE }, { 0x0E10u, 0x52u, 0x00u, S3B_PHY_DEF },
+	{ 0x0030u, 0x00u, 0x00u, S3B_PHY_DEF }, { 0x0000u, 0x8Cu, 0x00u, S3B_PHY_DEF }, { 0x0038u, 0xFEu, 0x00u, S3B_PHY_DEF },
+	{ 0x002Cu, 0x01u, 0x00u, S3B_PHY_DEF }, { 0x0034u, 0x0Fu, 0x00u, S3B_PHY_DEF }, { 0x001Cu, 0x0Au, 0x00u, S3B_PHY_DEF },
+	{ 0x0014u, 0x60u, 0x00u, S3B_PHY_DEF }, { 0x003Cu, 0xB8u, 0x00u, S3B_PHY_DEF }, { 0x0004u, 0x0Cu, 0x00u, S3B_PHY_DEF },
+	{ 0x0020u, 0x00u, 0x00u, S3B_PHY_DEF }, { 0x0008u, 0x19u, 0x00u, S3B_PHY_SETTLE }, { 0x0010u, 0x52u, 0x00u, S3B_PHY_DEF },
+	{ 0x0430u, 0x00u, 0x00u, S3B_PHY_DEF }, { 0x0400u, 0x8Cu, 0x00u, S3B_PHY_DEF }, { 0x0438u, 0xFEu, 0x00u, S3B_PHY_DEF },
+	{ 0x042Cu, 0x01u, 0x00u, S3B_PHY_DEF }, { 0x0434u, 0x0Fu, 0x00u, S3B_PHY_DEF }, { 0x041Cu, 0x0Au, 0x00u, S3B_PHY_DEF },
+	{ 0x0414u, 0x60u, 0x00u, S3B_PHY_DEF }, { 0x043Cu, 0xB8u, 0x00u, S3B_PHY_DEF }, { 0x0404u, 0x0Cu, 0x00u, S3B_PHY_DEF },
+	{ 0x0420u, 0x00u, 0x00u, S3B_PHY_DEF }, { 0x0408u, 0x19u, 0x00u, S3B_PHY_SETTLE }, { 0x0410u, 0x52u, 0x00u, S3B_PHY_DEF },
+	{ 0x0830u, 0x00u, 0x00u, S3B_PHY_DEF }, { 0x0800u, 0x8Cu, 0x00u, S3B_PHY_DEF }, { 0x0838u, 0xFEu, 0x00u, S3B_PHY_DEF },
+	{ 0x082Cu, 0x01u, 0x00u, S3B_PHY_DEF }, { 0x0834u, 0x0Fu, 0x00u, S3B_PHY_DEF }, { 0x081Cu, 0x0Au, 0x00u, S3B_PHY_DEF },
+	{ 0x0814u, 0x60u, 0x00u, S3B_PHY_DEF }, { 0x083Cu, 0xB8u, 0x00u, S3B_PHY_DEF }, { 0x0804u, 0x0Cu, 0x00u, S3B_PHY_DEF },
+	{ 0x0820u, 0x00u, 0x00u, S3B_PHY_DEF }, { 0x0808u, 0x19u, 0x00u, S3B_PHY_SETTLE }, { 0x0810u, 0x52u, 0x00u, S3B_PHY_DEF },
+	{ 0x0C30u, 0x00u, 0x00u, S3B_PHY_DEF }, { 0x0C00u, 0x8Cu, 0x00u, S3B_PHY_DEF }, { 0x0C38u, 0xFEu, 0x00u, S3B_PHY_DEF },
+	{ 0x0C2Cu, 0x01u, 0x00u, S3B_PHY_DEF }, { 0x0C34u, 0x0Fu, 0x00u, S3B_PHY_DEF }, { 0x0C1Cu, 0x0Au, 0x00u, S3B_PHY_DEF },
+	{ 0x0C14u, 0x60u, 0x00u, S3B_PHY_DEF }, { 0x0C3Cu, 0xB8u, 0x00u, S3B_PHY_DEF }, { 0x0C04u, 0x0Cu, 0x00u, S3B_PHY_DEF },
+	{ 0x0C20u, 0x00u, 0x00u, S3B_PHY_DEF }, { 0x0C08u, 0x19u, 0x00u, S3B_PHY_SETTLE }, { 0x0C10u, 0x52u, 0x00u, S3B_PHY_DEF },
+	{ 0x0094u, 0xD7u, 0x00u, S3B_PHY_SKEW }, { 0x005Cu, 0x00u, 0x00u, S3B_PHY_SKEW }, { 0x0060u, 0xFDu, 0x00u, S3B_PHY_SKEW },
+	{ 0x0064u, 0x7Fu, 0x00u, S3B_PHY_SKEW }, { 0x0494u, 0xD7u, 0x00u, S3B_PHY_SKEW }, { 0x045Cu, 0x00u, 0x00u, S3B_PHY_SKEW },
+	{ 0x0460u, 0xFDu, 0x00u, S3B_PHY_SKEW }, { 0x0464u, 0x7Fu, 0x00u, S3B_PHY_SKEW }, { 0x0894u, 0xD7u, 0x00u, S3B_PHY_SKEW },
+	{ 0x085Cu, 0x00u, 0x00u, S3B_PHY_SKEW }, { 0x0860u, 0xFDu, 0x00u, S3B_PHY_SKEW }, { 0x0864u, 0x7Fu, 0x00u, S3B_PHY_SKEW },
+	{ 0x0C94u, 0xD7u, 0x00u, S3B_PHY_SKEW }, { 0x0C5Cu, 0x00u, 0x00u, S3B_PHY_SKEW }, { 0x0C60u, 0xFDu, 0x00u, S3B_PHY_SKEW },
+	{ 0x0C64u, 0x7Fu, 0x00u, S3B_PHY_SKEW },
+};
+
+static const struct s3b_phy_reg s3b_csiphy_irq_230[11] = {
+	{ 0x102cu, 0xffu, 0u, S3B_PHY_DEF }, { 0x1030u, 0xffu, 0u, S3B_PHY_DEF },
+	{ 0x1034u, 0xfbu, 0u, S3B_PHY_DEF }, { 0x1038u, 0xffu, 0u, S3B_PHY_DEF },
+	{ 0x103cu, 0x7fu, 0u, S3B_PHY_DEF }, { 0x1040u, 0xffu, 0u, S3B_PHY_DEF },
+	{ 0x1044u, 0xffu, 0u, S3B_PHY_DEF }, { 0x1048u, 0xefu, 0u, S3B_PHY_DEF },
+	{ 0x104cu, 0xffu, 0u, S3B_PHY_DEF }, { 0x1050u, 0xffu, 0u, S3B_PHY_DEF },
+	{ 0x1054u, 0xffu, 100u, S3B_PHY_DEF },
+};
+
+/* Persistent MMIO, telemetry & quiesce state for Stage 3B-1 */
+static vm_offset_t s3b_csiphy0_va;
+static volatile uint32_t s3b_hw_active;
+static volatile uint32_t s3b_csiphy0_active;
+static uint32_t s3b_ok;
+static uint32_t s3b_pat_frames;
+static uint32_t s3b_scene_frames;
+static uint32_t s3b_fnv;
+static uint32_t s3b_err;
+static uint32_t s3b_csiphy_ver;
+
+/* 64-byte little-endian export header for /dev/redwood-camera */
+struct nx_cam_export_hdr {
+	char magic[4];        /* 0x00: 'R','W','C','F' */
+	uint32_t version;     /* 0x04: 1 */
+	uint32_t width;       /* 0x08: 1600 */
+	uint32_t height;      /* 0x0c: 1200 */
+	uint32_t stride;      /* 0x10: 2000 */
+	uint32_t format;      /* 0x14: 0x2b (MIPI RAW10) */
+	uint32_t cfa;         /* 0x18: 3 (GBRG) */
+	uint32_t frame_bytes; /* 0x1c: 2400000 */
+	uint32_t fnv;         /* 0x20: FNV-1a of RAW10 payload */
+	uint32_t pat_ok;      /* 0x24: Phase A status */
+	uint32_t scene_ok;    /* 0x28: Phase B status */
+	uint32_t min_px;      /* 0x2c: 10-bit min pixel */
+	uint32_t max_px;      /* 0x30: 10-bit max pixel */
+	uint32_t mean_x100;   /* 0x34: mean * 100 */
+	uint32_t std_x100;    /* 0x38: stddev * 100 */
+	uint32_t reserved;    /* 0x3c: 0 */
+};
+_Static_assert(sizeof(struct nx_cam_export_hdr) == 64u, "nx_cam_export_hdr must be 64 bytes");
+
+static LCK_GRP_DECLARE(nx_camdev_lck_grp, "nx789j-camera");
+static LCK_MTX_DECLARE(nx_camdev_lock, &nx_camdev_lck_grp);
+static uint8_t *nx_export_buf;
+static size_t nx_export_len;
+static volatile uint32_t nx_export_ready;
+static bool nx_camdev_made;
+
+static int
+nx_camdev_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
+{
+	if (__atomic_load_n(&nx_export_ready, __ATOMIC_ACQUIRE) == 0u) {
+		return ENXIO;
+	}
+	return 0;
+}
+
+static int
+nx_camdev_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
+{
+	return 0;
+}
+
+static int
+nx_camdev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+{
+	if (__atomic_load_n(&nx_export_ready, __ATOMIC_ACQUIRE) == 0u) {
+		return ENXIO;
+	}
+	off_t off_s = uio_offset(uio);
+	if (off_s < 0) {
+		return EINVAL;
+	}
+	uint64_t off = (uint64_t)off_s;
+
+	lck_mtx_lock(&nx_camdev_lock);
+	uint8_t *buf = nx_export_buf;
+	size_t total = nx_export_len;
+	if (buf == NULL || total == 0 || __atomic_load_n(&nx_export_ready, __ATOMIC_ACQUIRE) == 0u) {
+		lck_mtx_unlock(&nx_camdev_lock);
+		return ENXIO;
+	}
+	if (off >= (uint64_t)total) {
+		lck_mtx_unlock(&nx_camdev_lock);
+		return 0; /* EOF */
+	}
+	user_ssize_t resid_s = uio_resid(uio);
+	if (resid_s <= 0) {
+		lck_mtx_unlock(&nx_camdev_lock);
+		return 0;
+	}
+	uint64_t avail = (uint64_t)total - off;
+	uint64_t want = (uint64_t)resid_s;
+	uint64_t n = want < avail ? want : avail;
+	if (n > (uint64_t)INT_MAX) {
+		n = (uint64_t)INT_MAX;
+	}
+	/* buf is immutable once published and never freed while kernel is alive */
+	lck_mtx_unlock(&nx_camdev_lock);
+
+	return uiomove((caddr_t)(buf + (size_t)off), (int)n, uio);
+}
+
+static const struct cdevsw nx_camdev_cdevsw = {
+	.d_open = nx_camdev_open,
+	.d_close = nx_camdev_close,
+	.d_read = nx_camdev_read,
+	.d_write = eno_rdwrt,
+	.d_ioctl = eno_ioctl,
+	.d_stop = eno_stop,
+	.d_reset = eno_reset,
+	.d_select = eno_select,
+	.d_mmap = eno_mmap,
+	.d_strategy = eno_strat,
+	.d_type = 0,
+};
+
+static bool
+nx_camdev_publish(const struct nx_cam_export_hdr *hdr, const uint8_t *raw_payload, size_t payload_bytes)
+{
+	size_t total = sizeof(*hdr) + payload_bytes;
+	uint8_t *copy = (uint8_t *)kalloc_data((vm_size_t)total, Z_WAITOK);
+	if (copy == NULL) {
+		say("s3b: kalloc_data(%zu B) for /dev/redwood-camera FAILED\n", total);
+		return false;
+	}
+	memcpy(copy, hdr, sizeof(*hdr));
+	memcpy(copy + sizeof(*hdr), raw_payload, payload_bytes);
+
+	lck_mtx_lock(&nx_camdev_lock);
+	uint8_t *old_buf = nx_export_buf;
+	size_t old_len = nx_export_len;
+	nx_export_buf = copy;
+	nx_export_len = total;
+	__atomic_store_n(&nx_export_ready, 1u, __ATOMIC_RELEASE);
+	bool need_node = !nx_camdev_made;
+	if (need_node) {
+		nx_camdev_made = true;
+	}
+	lck_mtx_unlock(&nx_camdev_lock);
+
+	if (old_buf != NULL && old_len != 0) {
+		kfree_data(old_buf, (vm_size_t)old_len);
+	}
+	if (need_node) {
+		int major = cdevsw_add(-1, &nx_camdev_cdevsw);
+		if (major < 0 ||
+		    devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666,
+		    "redwood-camera") == NULL) {
+			say("s3b: /dev/redwood-camera registration FAILED (major=%d)\n", major);
+			return false;
+		}
+		say("s3b: /dev/redwood-camera ready (major=%d, %zu B = 64B RWCF + %zuB RAW10)\n",
+		    major, total, payload_bytes);
+	}
+	return true;
+}
+
+struct s3b_clk_state {
+	bool mmcx_voted;
+	bool mm1_voted;
+	bool gdsc_changed;
+	uint32_t gdsc_orig;
+	bool camcc_pll0_started;
+	bool mclkcc_ctl_changed;
+	uint32_t sleep_orig;
+	uint32_t ctl4100_orig;
+	uint32_t ctl410c_orig;
+	bool mclk_pll0_on;
+	bool use_24mhz;
+	struct s3_cbcr_desc gcc[8];
+	struct s3_rcg_desc rcgs[8];
+	struct s3_cbcr_desc camcc[15];
+};
+
+static struct s3b_clk_state s3b_clk_ctx;
+
+static void
+s3b_clocks_down(struct s3b_clk_state *st)
+{
+	if (s2_mclkcc_va != 0 && s2_gcc_va != 0 &&
+	    (rd(s2_gcc_va + 0xa0004u) & (1u << 31)) == 0) {
+		wr(s2_mclkcc_va + S2_MCLK0_CBCR, rd(s2_mclkcc_va + S2_MCLK0_CBCR) & ~1u);
+		wr(s2_mclkcc_va + S2_MCLK0_RCG + S2_RCG_CMD, rd(s2_mclkcc_va + S2_MCLK0_RCG + S2_RCG_CMD) & ~2u);
+		if (st->mclk_pll0_on) {
+			stage2_pll0_down(s2_mclkcc_va);
+			st->mclk_pll0_on = false;
+			s2_pll0_enabled = false;
+		}
+		if (st->mclkcc_ctl_changed) {
+			wr(s2_mclkcc_va + 0x410c, st->ctl410c_orig);
+			wr(s2_mclkcc_va + 0x4100, st->ctl4100_orig);
+			wr(s2_mclkcc_va + 0x40f8, st->sleep_orig);
+			st->mclkcc_ctl_changed = false;
+		}
+	}
+	if (s2_camcc_va != 0 && s2_gcc_va != 0 &&
+	    (rd(s2_gcc_va + 0x26004u) & (1u << 31)) == 0) {
+		for (int i = (int)(sizeof(st->camcc) / sizeof(st->camcc[0])) - 1; i >= 0; i--) {
+			if (st->camcc[i].changed) {
+				wr(s2_camcc_va + st->camcc[i].off, st->camcc[i].orig);
+				st->camcc[i].changed = false;
+			}
+		}
+		for (int i = (int)(sizeof(st->rcgs) / sizeof(st->rcgs[0])) - 1; i >= 0; i--) {
+			if (st->rcgs[i].changed) {
+				uint32_t cmd = st->rcgs[i].cmd_off;
+				wr(s2_camcc_va + cmd + 4u, st->rcgs[i].orig_cfg);
+				wr(s2_camcc_va + cmd, rd(s2_camcc_va + cmd) | 1u);
+				for (unsigned t = 0; t < 100u && (rd(s2_camcc_va + cmd) & 1u) != 0; t++) {
+					us(10);
+				}
+				wr(s2_camcc_va + cmd, rd(s2_camcc_va + cmd) & ~2u);
+				st->rcgs[i].changed = false;
+			}
+		}
+		if (st->camcc_pll0_started) {
+			s3_camcc_pll0_down(s2_camcc_va);
+			st->camcc_pll0_started = false;
+			s3_camcc_pll0_on = false;
+		}
+		if (st->gdsc_changed) {
+			wr(s2_camcc_va + 0x1134cu, st->gdsc_orig | 1u);
+			for (unsigned i = 0; i < 200u && (rd(s2_camcc_va + 0x11350u) & (1u << 16)) != 0; i++) {
+				us(10);
+			}
+			say("s3b: titan_top_gdsc collapsed: gdscr=%#x cfg=%#x\n",
+			    rd(s2_camcc_va + 0x1134cu), rd(s2_camcc_va + 0x11350u));
+			st->gdsc_changed = false;
+			s3_gdsc_on = false;
+		}
+	}
+	if (s2_gcc_va != 0) {
+		for (int i = (int)(sizeof(st->gcc) / sizeof(st->gcc[0])) - 1; i >= 0; i--) {
+			if (st->gcc[i].changed) {
+				wr(s2_gcc_va + st->gcc[i].off, st->gcc[i].orig);
+				st->gcc[i].changed = false;
+			}
+		}
+	}
+	/*
+	 * Release camera/video-only MM1 BCM only.
+	 * NEVER zero shared MM0, mmcx.lvl, mxc.lvl, or CSIPHY rails ldog3/ldoi3/ldof1.
+	 */
+	if (st->mm1_voted) {
+		(void)hakios_rpmh_write("MM1", 1u << 30);
+		st->mm1_voted = false;
+	}
+	if (st->mmcx_voted) {
+		say("s3b: skipping mmcx.lvl=0 teardown (shared with MDSS/DPU/DSI0; ldog3/ldof1/ldoi3/MM0 untouched)\n");
+		st->mmcx_voted = false;
+	}
+	say("s3b: clocks/PLLs/GDSC/MM1 restored (shared rails preserved)\n");
+}
+
+static bool
+s3b_cbcr_enable(vm_offset_t base, struct s3_cbcr_desc *b, const char *log_prefix)
+{
+	uint32_t before = rd(base + b->off);
+	uint32_t target = before | 1u;
+
+	b->orig = before;
+	if (b->clear_hwcg && b->halt_skip) {
+		target &= ~2u;
+	}
+	wr(base + b->off, target);
+	b->changed = true;
+	if (b->halt_skip) {
+		us(50);
+		if (log_prefix != NULL) {
+			say("%s %s(%#x): %#x -> %#x\n", log_prefix, b->name, b->off, before, rd(base + b->off));
+		}
+		return true;
+	}
+	for (unsigned t = 0; t < 100u && (rd(base + b->off) & (1u << 31)) != 0; t++) {
+		us(10);
+	}
+	if ((rd(base + b->off) & (1u << 31)) != 0 && b->clear_hwcg && (before & 2u) != 0) {
+		wr(base + b->off, (before | 1u) & ~2u);
+		for (unsigned t = 0; t < 100u && (rd(base + b->off) & (1u << 31)) != 0; t++) {
+			us(10);
+		}
+	}
+	uint32_t after = rd(base + b->off);
+	if (log_prefix != NULL) {
+		say("%s %s(%#x): %#x -> %#x\n", log_prefix, b->name, b->off, before, after);
+	}
+	return (after & (1u << 31)) == 0;
+}
+
+static bool
+s3b_rcg2_set(vm_offset_t base, struct s3_rcg_desc *r)
+{
+	uint32_t cfg_off = r->cmd_off + 4u;
+	uint32_t orig = rd(base + cfg_off);
+	uint32_t next = (orig & ~0x371fu) | r->cfg_val;
+
+	r->orig_cfg = orig;
+	wr(base + r->cmd_off, rd(base + r->cmd_off) | 2u); /* ROOT_EN */
+	wr(base + cfg_off, next);
+	r->changed = true;
+	wr(base + r->cmd_off, rd(base + r->cmd_off) | 1u); /* UPDATE */
+	for (unsigned t = 0; t < 100u; t++) {
+		if ((rd(base + r->cmd_off) & 1u) == 0) {
+			return true;
+		}
+		us(10);
+	}
+	return false;
+}
+
+static bool
+s3b_clocks_up(struct s3b_clk_state *st)
+{
+	static const struct s3_cbcr_desc gcc_init[8] = {
+		{ "gcc_camera_ahb",          0x26004u, false, true,  0u, false },
+		{ "gcc_qmip_camera_nrt_ahb", 0x26008u, false, true,  0u, false },
+		{ "gcc_qmip_camera_rt_ahb",  0x2600cu, false, true,  0u, false },
+		{ "gcc_qmip_camera_cmd_ahb", 0x26010u, false, true,  0u, false },
+		{ "gcc_camera_hf_axi",       0x26014u, true,  true,  0u, false },
+		{ "gcc_camera_sf_axi",       0x26024u, true,  true,  0u, false },
+		{ "gcc_camera_xo",           0x26034u, false, false, 0u, false },
+		{ "gcc_cambist_mclk_ahb",    0xa0004u, false, true,  0u, false },
+	};
+	static const struct s3_rcg_desc rcg_init[8] = {
+		{ "cam_cc_xo_src (19.2M)",            0x11364u, 0x000u, 0u, false },
+		{ "cam_cc_slow_ahb_src (80M)",        0x10100u, 0x20eu, 0u, false },
+		{ "cam_cc_fast_ahb_src (300M)",       0x100dcu, 0x203u, 0u, false },
+		{ "cam_cc_camnoc_rt_axi_src (200M)",  0x112e8u, 0x205u, 0u, false },
+		{ "cam_cc_cphy_rx_src (400M)",        0x11068u, 0x105u, 0u, false },
+		{ "cam_cc_csi0phytimer_src (400M)",   0x10000u, 0x105u, 0u, false }, /* PLL0_MAIN(1200) / 3 */
+		{ "cam_cc_ife_lite_src (400M)",       0x11150u, 0x105u, 0u, false },
+		{ "cam_cc_ife_lite_csid_src (400M)",  0x1117cu, 0x105u, 0u, false },
+	};
+	static const struct s3_cbcr_desc camcc_init[15] = {
+		{ "cam_top_ahb",        0x113acu, false, true,  0u, false },
+		{ "cam_top_fast_ahb",   0x1139cu, false, true,  0u, false },
+		{ "core_ahb",           0x11360u, true,  false, 0u, false },
+		{ "qdss_debug_xo",      0x11348u, false, true,  0u, false },
+		{ "camnoc_dcd_xo",      0x11320u, false, true,  0u, false },
+		{ "camnoc_rt_axi",      0x11300u, false, true,  0u, false },
+		{ "camnoc_nrt_axi",     0x11310u, false, true,  0u, false },
+		{ "ife_lite_ahb",       0x111a8u, false, true,  0u, false },
+		{ "ife_lite",           0x11168u, false, true,  0u, false },
+		{ "camnoc_rt_ife_lite", 0x11178u, false, true,  0u, false },
+		{ "ife_lite_csid",      0x11194u, false, true,  0u, false },
+		{ "ife_lite_cphy_rx",   0x111a4u, false, true,  0u, false },
+		{ "csid_csiphy_rx",     0x10020u, false, true,  0u, false },
+		{ "csi0phytimer",       0x10018u, false, true,  0u, false },
+		{ "csiphy0",            0x1001cu, false, true,  0u, false },
+	};
+	uint32_t mmcx_lvl = 128u;
+	uint32_t vote_bcm = 1u;
+
+	memset(st, 0, sizeof(*st));
+	memcpy(st->gcc, gcc_init, sizeof(gcc_init));
+	memcpy(st->rcgs, rcg_init, sizeof(rcg_init));
+	memcpy(st->camcc, camcc_init, sizeof(camcc_init));
+	(void)PE_parse_boot_argn("cam_probe_mmcx", &mmcx_lvl, sizeof(mmcx_lvl));
+	(void)PE_parse_boot_argn("cam_probe_bcm", &vote_bcm, sizeof(vote_bcm));
+
+	/* 1) RPMh XO + MMCX + MMSS NOC BCMs */
+	bool xo_ok = hakios_rpmh_write("xo.lvl", 3u);
+	bool mmcx_ok = hakios_rpmh_level("mmcx.lvl", mmcx_lvl);
+	st->mmcx_voted = mmcx_ok;
+	say("s3b: RPMh xo.lvl(3)=%s mmcx.lvl(%u)=%s\n",
+	    xo_ok ? "ok" : "FAIL", mmcx_lvl, mmcx_ok ? "ok" : "FAIL");
+	if (!xo_ok || !mmcx_ok) {
+		s3b_err = 1u;
+		goto fail;
+	}
+	if (vote_bcm != 0) {
+		uint32_t mm1_on = (1u << 30) | (1u << 29) | (1u << 14) | 1u;
+		uint32_t mm0_bw = (1u << 30) | (1u << 29) | (0x200u << 14) | 0x200u;
+		bool mm1_ok = hakios_rpmh_write("MM1", mm1_on);
+		bool mm0_ok = hakios_rpmh_write("MM0", mm0_bw);
+		st->mm1_voted = mm1_ok;
+		say("s3b: RPMh BCM MM1(%#x)=%s MM0(%#x)=%s\n",
+		    mm1_on, mm1_ok ? "ok" : "FAIL", mm0_bw, mm0_ok ? "ok" : "FAIL");
+	}
+
+	/* 2) GCC camera + cambist_mclk AHB/AXI/XO branches */
+	if (s2_gcc_va == 0) {
+		s2_gcc_va = ml_io_map(GCC_PHYS, PROBE_GCC_SIZE);
+	}
+	if (s2_gcc_va == 0) {
+		say("s3b: GCC map failed\n");
+		s3b_err = 2u;
+		goto fail;
+	}
+	for (unsigned i = 0; i < (sizeof(st->gcc) / sizeof(st->gcc[0])); i++) {
+		if (!s3b_cbcr_enable(s2_gcc_va, &st->gcc[i], "s3b: GCC")) {
+			say("s3b: aborting on cold GCC %s (%#x)\n", st->gcc[i].name, st->gcc[i].off);
+			s3b_err = 3u;
+			goto fail;
+		}
+	}
+
+	/* 3) CAMCC titan_top_gdsc */
+	if (s2_camcc_va == 0) {
+		s2_camcc_va = ml_io_map(PROBE_CAMCC_PHYS, PROBE_CAMCC_SIZE);
+	}
+	if (s2_camcc_va == 0) {
+		say("s3b: CAMCC map failed\n");
+		s3b_err = 4u;
+		goto fail;
+	}
+	st->gdsc_orig = rd(s2_camcc_va + 0x1134cu);
+	wr(s2_camcc_va + 0x1134cu, st->gdsc_orig & ~1u);
+	st->gdsc_changed = true;
+	s3_gdsc_on = true;
+	for (unsigned i = 0; i < 200u && (rd(s2_camcc_va + 0x11350u) & (1u << 16)) == 0; i++) {
+		us(10);
+	}
+	bool gdsc_ok = (rd(s2_camcc_va + 0x11350u) & (1u << 16)) != 0;
+	s2_gdsc_ok = gdsc_ok ? 1u : 0u;
+	if (!gdsc_ok) {
+		say("s3b: titan_top_gdsc failed to power on (gdscr=%#x cfg=%#x)\n",
+		    rd(s2_camcc_va + 0x1134cu), rd(s2_camcc_va + 0x11350u));
+		s3b_err = 5u;
+		goto fail;
+	}
+	say("s3b: titan_top_gdsc ON (gdscr=%#x cfg=%#x)\n",
+	    rd(s2_camcc_va + 0x1134cu), rd(s2_camcc_va + 0x11350u));
+
+	/* 4) CAMBISTMCLKCC (0x01760000) + Rivian ELU PLL0 @ 960 MHz for 24 MHz MCLK0 */
+	if (s2_mclkcc_va == 0) {
+		s2_mclkcc_va = ml_io_map(MCLKCC_PHYS, PROBE_MCLKCC_SIZE);
+	}
+	if (s2_mclkcc_va == 0) {
+		say("s3b: CAMBISTMCLKCC map failed\n");
+		s3b_err = 6u;
+		goto fail;
+	}
+	st->sleep_orig = rd(s2_mclkcc_va + 0x40f8);
+	st->ctl4100_orig = rd(s2_mclkcc_va + 0x4100);
+	st->ctl410c_orig = rd(s2_mclkcc_va + 0x410c);
+	wr(s2_mclkcc_va + 0x40f8, st->sleep_orig | 1u);
+	wr(s2_mclkcc_va + 0x4100, st->ctl4100_orig | 1u);
+	wr(s2_mclkcc_va + 0x410c, st->ctl410c_orig | 1u);
+	st->mclkcc_ctl_changed = true;
+	us(50);
+
+	if (stage2_pll0_up(s2_mclkcc_va)) {
+		st->mclk_pll0_on = true;
+		st->use_24mhz = true;
+		s2_pll0_enabled = true;
+		s2_pll0_locked = 1u;
+		s2_mclk_khz = 24000u;
+	} else {
+		st->use_24mhz = false;
+		s2_mclk_khz = 19200u;
+		say("s3b: MCLKCC PLL0 failed; falling back to 19.2 MHz TCXO\n");
+	}
+
+	/* 5) CAMCC Taycan ELU PLL0 (1200/600/400 MHz) + 8 RCG2s + 15 CBCRs (incl. CSIPHY0) */
+	if (!s3_camcc_pll0_up(s2_camcc_va, &st->camcc_pll0_started)) {
+		s3b_err = 7u;
+		goto fail;
+	}
+	for (unsigned i = 0; i < (sizeof(st->rcgs) / sizeof(st->rcgs[0])); i++) {
+		if (!s3b_rcg2_set(s2_camcc_va, &st->rcgs[i])) {
+			say("s3b: RCG2 %s (%#x) UPDATE TIMEOUT\n", st->rcgs[i].name, st->rcgs[i].cmd_off);
+			s3b_err = 8u;
+			goto fail;
+		}
+	}
+	for (unsigned i = 0; i < (sizeof(st->camcc) / sizeof(st->camcc[0])); i++) {
+		if (!s3b_cbcr_enable(s2_camcc_va, &st->camcc[i], NULL)) {
+			say("s3b: CAMCC CBCR %s (%#x) HALTED (val=%#x)\n",
+			    st->camcc[i].name, st->camcc[i].off, rd(s2_camcc_va + st->camcc[i].off));
+			s3b_err = 9u;
+			goto fail;
+		}
+	}
+	say("s3b: CAMCC clocks ON (8 RCGs, 15/15 CBCRs incl. csi0phytimer/csiphy0)\n");
+	return true;
+
+fail:
+	s3b_clocks_down(st);
+	return false;
+}
+
+static bool
+s3b_csiphy0_up(uint32_t settle_cnt)
+{
+	if (s3b_csiphy0_va == 0) {
+		s3b_csiphy0_va = ml_io_map(S3B_CSIPHY0_PHYS, S3B_CSIPHY0_SIZE);
+	}
+	if (s3b_csiphy0_va == 0) {
+		say("s3b: CSIPHY0 MMIO map failed\n");
+		return false;
+	}
+
+	/* 1) Enter CSIPHY reset (cam_csiphy_reset: 0x1000=0x01, 1us) */
+	wr(s3b_csiphy0_va + S3B_CSIPHY_CMN_CTRL0, 0x01u);
+	us(10);
+
+	/* 2) Poll REFGEN_STATUS (0x1184) BIT(7) == 1 (500us step, 10ms timeout) */
+	uint32_t refgen = 0u;
+	bool refgen_ok = false;
+	for (unsigned t = 0; t < 20u; t++) {
+		refgen = rd(s3b_csiphy0_va + S3B_CSIPHY_REFGEN_STATUS);
+		if ((refgen & (1u << 7)) != 0u) {
+			refgen_ok = true;
+			break;
+		}
+		us(500);
+	}
+	if (!refgen_ok) {
+		say("s3b: CSIPHY0 REFGEN_STATUS (0x1184) TIMEOUT: val=%#x (shared ldog3/ldof1?)\n", refgen);
+		return false;
+	}
+
+	/* 3) Read CSIPHY0 HW revision via SHOW_REV_ID (CTRL6 BIT(1) -> STATUS12..15) */
+	wr(s3b_csiphy0_va + S3B_CSIPHY_CMN_CTRL6, 0x02u);
+	s3b_csiphy_ver = (rd(s3b_csiphy0_va + S3B_CSIPHY_CMN_STATUS12) & 0xffu) |
+	    ((rd(s3b_csiphy0_va + S3B_CSIPHY_CMN_STATUS12 + 4u) & 0xffu) << 8) |
+	    ((rd(s3b_csiphy0_va + S3B_CSIPHY_CMN_STATUS12 + 8u) & 0xffu) << 16) |
+	    ((rd(s3b_csiphy0_va + S3B_CSIPHY_CMN_STATUS12 + 12u) & 0xffu) << 24);
+	say("s3b: CSIPHY0 refgen=%#x hw_ver=%#08x settle_cnt=%u (lane_en=0x81)\n",
+	    refgen, s3b_csiphy_ver, settle_cnt);
+
+	/* 4) Lane enable: 1-lane D-PHY (LN0 BIT(0) | CLK BIT(7) = 0x81) */
+	wr(s3b_csiphy0_va + S3B_CSIPHY_CMN_CTRL5, 0x81u);
+
+	/* 5) Common registers (2PH D-PHY, cam_csiphy_2_3_0_hwreg.h L31-37) */
+	wr(s3b_csiphy0_va + S3B_CSIPHY_CMN_CTRL33, 0x00u);
+	wr(s3b_csiphy0_va + S3B_CSIPHY_CMN_CTRL35, 0x00u);
+	us(10);
+	wr(s3b_csiphy0_va + S3B_CSIPHY_CMN_CTRL7, 0x7au);
+	wr(s3b_csiphy0_va + S3B_CSIPHY_CMN_CTRL6, 0x01u);
+
+	/* 6) 2PH v2.3.0 lane table (skip S3B_PHY_SKEW per Linux camss/phy so 0x0094=0x07 stays intact) */
+	for (unsigned i = 0; i < (sizeof(s3b_csiphy_2ph_230) / sizeof(s3b_csiphy_2ph_230[0])); i++) {
+		const struct s3b_phy_reg *r = &s3b_csiphy_2ph_230[i];
+		uint32_t v;
+		if (r->type == S3B_PHY_SKEW) {
+			continue;
+		}
+		v = (r->type == S3B_PHY_SETTLE) ? (settle_cnt & 0xffu) : (uint32_t)r->val;
+		wr(s3b_csiphy0_va + (vm_offset_t)r->off, v);
+		if (r->delay_us > 0u) {
+			us(r->delay_us);
+		}
+	}
+
+	/* 7) IRQ masks (cam_csiphy_2_3_0_hwreg.h L49-61) */
+	for (unsigned i = 0; i < (sizeof(s3b_csiphy_irq_230) / sizeof(s3b_csiphy_irq_230[0])); i++) {
+		wr(s3b_csiphy0_va + (vm_offset_t)s3b_csiphy_irq_230[i].off, s3b_csiphy_irq_230[i].val);
+		if (s3b_csiphy_irq_230[i].delay_us > 0u) {
+			us(s3b_csiphy_irq_230[i].delay_us);
+		}
+	}
+
+	/* 8) Release from reset (2PH mission mode: 0x1000 = 0x02, cam_csiphy_2_3_0_hwreg.h L44) */
+	wr(s3b_csiphy0_va + S3B_CSIPHY_CMN_CTRL0, 0x02u);
+	us(100);
+	__atomic_store_n(&s3b_csiphy0_active, 1u, __ATOMIC_RELEASE);
+	return true;
+}
+
+static void
+s3b_csiphy0_down(void)
+{
+	if (__atomic_load_n(&s3b_csiphy0_active, __ATOMIC_ACQUIRE) == 0u || s3b_csiphy0_va == 0) {
+		return;
+	}
+	/* Reverse of cam_csiphy_core.c CAM_STOP_PHYDEV: common=0 -> lane_en=0 -> reset=1 */
+	wr(s3b_csiphy0_va + S3B_CSIPHY_CMN_CTRL33, 0x00u);
+	wr(s3b_csiphy0_va + S3B_CSIPHY_CMN_CTRL35, 0x00u);
+	us(10);
+	wr(s3b_csiphy0_va + S3B_CSIPHY_CMN_CTRL7, 0x00u);
+	wr(s3b_csiphy0_va + S3B_CSIPHY_CMN_CTRL6, 0x00u);
+	wr(s3b_csiphy0_va + S3B_CSIPHY_CMN_CTRL5, 0x00u);
+	wr(s3b_csiphy0_va + S3B_CSIPHY_CMN_CTRL0, 0x01u);
+	us(10);
+	__atomic_store_n(&s3b_csiphy0_active, 0u, __ATOMIC_RELEASE);
+}
+
+static uint64_t
+s3b_isqrt64(uint64_t x)
+{
+	uint64_t res = 0u;
+	uint64_t bit = 1ULL << 62;
+
+	while (bit > x) {
+		bit >>= 2;
+	}
+	while (bit != 0u) {
+		if (x >= res + bit) {
+			x -= res + bit;
+			res = (res >> 1) + bit;
+		} else {
+			res >>= 1;
+		}
+		bit >>= 2;
+	}
+	return res;
+}
+
+struct s3b_frame_stats {
+	uint32_t min_px;
+	uint32_t max_px;
+	uint32_t mean_x100;
+	uint32_t std_x100;
+	uint32_t nz_pct;
+	uint32_t chg_bytes;
+	uint32_t fnv;
+	uint32_t bars;
+	uint32_t edges;
+	uint32_t bar_avg[8];
+};
+
+static void
+s3b_analyze_raw10(const uint8_t *buf, uint32_t width, uint32_t height, uint32_t stride,
+    uint32_t frame_bytes, struct s3b_frame_stats *out)
+{
+	uint32_t nz = 0u, chg = 0u, fnv = 2166136261u;
+	uint32_t min_px = 1023u, max_px = 0u;
+	uint64_t sum = 0u, sum_sq = 0u, n_px = 0u;
+
+	memset(out, 0, sizeof(*out));
+	for (uint32_t i = 0; i < frame_bytes; i++) {
+		uint8_t b = buf[i];
+		if (b != 0u) {
+			nz++;
+		}
+		if (b != 0x5au) {
+			chg++;
+		}
+		fnv ^= (uint32_t)b;
+		fnv *= 16777619u;
+	}
+
+	uint32_t groups = width / 4u;
+	uint64_t zone_sum[8] = { 0 };
+	uint32_t zone_cnt[8] = { 0 };
+	uint32_t zone_w = width / 8u;
+	uint32_t mid_y0 = height / 4u;
+	uint32_t mid_y1 = (height * 3u) / 4u;
+
+	for (uint32_t y = 0; y < height; y++) {
+		const uint8_t *row = buf + (size_t)y * stride;
+		bool in_mid = (y >= mid_y0 && y < mid_y1 && (y & 7u) == 0u);
+		for (uint32_t g = 0; g < groups; g++) {
+			const uint8_t *p = row + g * 5u;
+			uint8_t lsb = p[4];
+			uint32_t px[4];
+			px[0] = ((uint32_t)p[0] << 2) | (lsb & 3u);
+			px[1] = ((uint32_t)p[1] << 2) | ((lsb >> 2) & 3u);
+			px[2] = ((uint32_t)p[2] << 2) | ((lsb >> 4) & 3u);
+			px[3] = ((uint32_t)p[3] << 2) | ((lsb >> 6) & 3u);
+			for (unsigned k = 0; k < 4u; k++) {
+				uint32_t v = px[k];
+				if (v < min_px) {
+					min_px = v;
+				}
+				if (v > max_px) {
+					max_px = v;
+				}
+				sum += (uint64_t)v;
+				sum_sq += (uint64_t)v * (uint64_t)v;
+				n_px++;
+				if (in_mid && zone_w > 0u) {
+					uint32_t x = g * 4u + k;
+					uint32_t z = x / zone_w;
+					if (z < 8u) {
+						zone_sum[z] += (uint64_t)v;
+						zone_cnt[z]++;
+					}
+				}
+			}
+		}
+	}
+
+	uint32_t mean_x100 = n_px > 0u ? (uint32_t)((sum * 100ULL) / n_px) : 0u;
+	uint64_t ex2_x10000 = n_px > 0u ? ((sum_sq * 10000ULL) / n_px) : 0u;
+	uint64_t mean_sq = (uint64_t)mean_x100 * (uint64_t)mean_x100;
+	uint64_t var_x10000 = ex2_x10000 > mean_sq ? (ex2_x10000 - mean_sq) : 0ULL;
+
+	uint32_t edges = 0u, distinct = 0u;
+	uint32_t seen[8] = { 0 };
+	for (unsigned z = 0; z < 8u; z++) {
+		out->bar_avg[z] = zone_cnt[z] > 0u ? (uint32_t)(zone_sum[z] / zone_cnt[z]) : 0u;
+		if (z > 0u) {
+			int32_t diff = (int32_t)out->bar_avg[z] - (int32_t)out->bar_avg[z - 1u];
+			if (diff < 0) {
+				diff = -diff;
+			}
+			if (diff >= 40) {
+				edges++;
+			}
+		}
+		bool dup = false;
+		for (unsigned j = 0; j < distinct; j++) {
+			int32_t diff = (int32_t)out->bar_avg[z] - (int32_t)seen[j];
+			if (diff < 0) {
+				diff = -diff;
+			}
+			if (diff < 32) {
+				dup = true;
+				break;
+			}
+		}
+		if (!dup && distinct < 8u) {
+			seen[distinct++] = out->bar_avg[z];
+		}
+	}
+
+	out->min_px = n_px > 0u ? min_px : 0u;
+	out->max_px = max_px;
+	out->mean_x100 = mean_x100;
+	out->std_x100 = (uint32_t)s3b_isqrt64(var_x10000);
+	out->nz_pct = frame_bytes > 0u ? (uint32_t)(((uint64_t)nz * 100ULL) / frame_bytes) : 0u;
+	out->chg_bytes = chg;
+	out->fnv = fnv;
+	out->bars = distinct;
+	out->edges = edges;
+}
+
+static uint32_t
+s3b_capture_frames(uint64_t pa0, uint64_t pa1, uint32_t target, uint32_t timeout_ms,
+    uint32_t *cur_slot_io, uint32_t *last_slot_out, uint32_t *sof_out, uint32_t *eof_out,
+    uint32_t *rup_out, uint32_t *top_out, uint32_t *rx_out, uint32_t *rdi_out)
+{
+	uint32_t done = 0u;
+	uint32_t cur = *cur_slot_io;
+	uint32_t last = cur;
+	uint32_t sof = 0u, eof = 0u, rup = 0u;
+	uint32_t acc_top = 0u, acc_rx = 0u, acc_rdi = 0u;
+	unsigned max_steps = timeout_ms * 2u; /* 500 us step */
+
+	for (unsigned step = 0; step < max_steps; step++) {
+		if (__atomic_load_n(&cam_quiescing, __ATOMIC_ACQUIRE) != 0u) {
+			break;
+		}
+		uint32_t buf_irq = rd(s3_csid_va + S3_CSID_BUF_DONE_IRQ_STATUS);
+		uint32_t top_irq = rd(s3_csid_va + S3_CSID_TOP_IRQ_STATUS);
+		uint32_t rdi_irq = rd(s3_csid_va + S3_CSID_RDI0_IRQ_STATUS);
+		uint32_t rx_irq = rd(s3_csid_va + S3_CSID_CSI2_RX_IRQ_STATUS);
+
+		acc_top |= top_irq;
+		acc_rx |= rx_irq;
+		if (rdi_irq != 0u) {
+			acc_rdi |= rdi_irq;
+			if ((rdi_irq & S3_CSID_RDI0_IRQ_SOF) != 0u) {
+				sof++;
+			}
+			if ((rdi_irq & S3_CSID_RDI0_IRQ_EOF) != 0u) {
+				eof++;
+			}
+			if ((rdi_irq & S3_CSID_RDI0_IRQ_RUP_DONE) != 0u) {
+				rup++;
+			}
+		}
+
+		if ((buf_irq & S3_CSID_BUF_DONE_RDI0) != 0u) {
+			wr(s3_csid_va + S3_CSID_BUF_DONE_IRQ_CLEAR, buf_irq);
+			if (top_irq != 0u) {
+				wr(s3_csid_va + S3_CSID_TOP_IRQ_CLEAR, top_irq);
+			}
+			if (rdi_irq != 0u) {
+				wr(s3_csid_va + S3_CSID_RDI0_IRQ_CLEAR, rdi_irq);
+			}
+			if (rx_irq != 0u) {
+				wr(s3_csid_va + S3_CSID_CSI2_RX_IRQ_CLEAR, rx_irq);
+			}
+			wr(s3_csid_va + S3_CSID_IRQ_CMD, 1u);
+
+			done++;
+			last = cur;
+			/* Always redirect WM0 to the OTHER slot immediately so a trailing frame never tears `last` */
+			cur ^= 1u;
+			uint64_t next_pa = (cur == 0u) ? pa0 : pa1;
+			wr(s3_vfe_va + S3_VFE_BUS_WM0_IMAGE_ADDR, (uint32_t)(next_pa >> 8));
+			wr(s3_csid_va + S3_CSID_LITE_RUP_AUP_CMD, S3_CSID_LITE_AUP_RDI0);
+			if (done >= target) {
+				break;
+			}
+		} else if (rdi_irq != 0u || rx_irq != 0u || top_irq != 0u) {
+			if (top_irq != 0u) {
+				wr(s3_csid_va + S3_CSID_TOP_IRQ_CLEAR, top_irq);
+			}
+			if (rdi_irq != 0u) {
+				wr(s3_csid_va + S3_CSID_RDI0_IRQ_CLEAR, rdi_irq);
+			}
+			if (rx_irq != 0u) {
+				wr(s3_csid_va + S3_CSID_CSI2_RX_IRQ_CLEAR, rx_irq);
+			}
+			wr(s3_csid_va + S3_CSID_IRQ_CMD, 1u);
+		}
+		us(500);
+	}
+
+	*cur_slot_io = cur;
+	*last_slot_out = last;
+	*sof_out = sof;
+	*eof_out = eof;
+	*rup_out = rup;
+	*top_out = acc_top;
+	*rx_out = acc_rx;
+	*rdi_out = acc_rdi;
+	return done;
+}
+
+static bool
+s3b_ov02f10_stream(const struct s2_bus *bus, bool on)
+{
+	return s2_i2c_write(bus, NX_S3_I2C_ADDR7, 0xfdu, 1u, 0x03u) &&
+	    s2_i2c_write(bus, NX_S3_I2C_ADDR7, 0xc2u, 1u, on ? 0x01u : 0x00u);
+}
+
+static bool
+s3b_ov02f10_set_pattern(const struct s2_bus *bus, uint8_t pat_reg, uint8_t pat_val)
+{
+	/* Match zte_ov02f10_aston.bin testPattern (sid=877: 0xfd=1, 0x0d=1) + 0xfe=2 latch */
+	return s2_i2c_write(bus, NX_S3_I2C_ADDR7, 0xfdu, 1u, 0x01u) &&
+	    s2_i2c_write(bus, NX_S3_I2C_ADDR7, pat_reg, 1u, pat_val) &&
+	    s2_i2c_write(bus, NX_S3_I2C_ADDR7, 0xfeu, 1u, 0x02u);
+}
+
+static bool
+s3b_ov02f10_set_scene(const struct s2_bus *bus, uint32_t exp_lines, uint32_t gain)
+{
+	/*
+	 * Restore factory initSettings[86] (P1 0x0d=0x44: bit0=0 disables test pattern while
+	 * preserving factory bits[6,2]) and apply FillExposureSettings (com.zte.sensor.ov02f10_aston.so):
+	 *   0xfd=1, 0x0d=0x44, 0x0e/0x0f=exp, 0x22=gain(0x10..0xf8), 0x9b=0x40(1x dgain), 0xfe=0x02, 0xfd=0
+	 */
+	if (exp_lines < 8u) {
+		exp_lines = 8u;
+	}
+	if (exp_lines > 1236u) {
+		exp_lines = 1236u;
+	}
+	if (gain < 0x10u) {
+		gain = 0x10u;
+	}
+	if (gain > 0xf8u) {
+		gain = 0xf8u;
+	}
+	return s2_i2c_write(bus, NX_S3_I2C_ADDR7, 0xfdu, 1u, 0x01u) &&
+	    s2_i2c_write(bus, NX_S3_I2C_ADDR7, 0x0du, 1u, 0x44u) &&
+	    s2_i2c_write(bus, NX_S3_I2C_ADDR7, 0x0eu, 1u, (uint8_t)(exp_lines >> 8)) &&
+	    s2_i2c_write(bus, NX_S3_I2C_ADDR7, 0x0fu, 1u, (uint8_t)(exp_lines & 0xffu)) &&
+	    s2_i2c_write(bus, NX_S3_I2C_ADDR7, 0x22u, 1u, (uint8_t)gain) &&
+	    s2_i2c_write(bus, NX_S3_I2C_ADDR7, 0x9bu, 1u, 0x40u) &&
+	    s2_i2c_write(bus, NX_S3_I2C_ADDR7, 0xfeu, 1u, 0x02u) &&
+	    s2_i2c_write(bus, NX_S3_I2C_ADDR7, 0xfdu, 1u, 0x00u);
+}
+
+static void
+nx789j_probe_stage3b_thread(__unused void *arg, __unused wait_result_t wr_unused)
+{
+	uint32_t wait_s = 40u;
+	uint32_t settle_cnt = 30u;  /* SM8750 400 MHz timer: (85 + 6*1.515ns)/2.5ns - 6..10 = 27..31 */
+	uint32_t exp_lines = 640u;  /* ~16.7 ms @ 30 fps (half-frame, avoids pitch-black 5-line default) */
+	uint32_t gain = 0x40u;      /* 4.0x analog gain (0x10 = 1x, 0xf8 = 15.5x) */
+	uint32_t pat_reg = 0x0du;
+	uint32_t pat_val = 0x01u;
+	const char *dev = hakios_soc_device();
+
+	vm_offset_t dma_va = 0;
+	vm_size_t dma_bytes = 0;
+	bool clks_ready = false, smmu_ready = false, smmu_existed = false;
+	bool vio_on = false, vana_on = false, mclk_on = false, sensor_streaming = false;
+	struct s2_saved_pin p_rst = { 0 }, p_mclk = { 0 };
+	struct s2_bus bus = { .name = "CCI0-M0", .sda = NX_S3_GPIO_SDA, .scl = NX_S3_GPIO_SCL };
+	uint32_t pre_sgfsr = 0u, post_sgfsr = 0u, post_sgfsynr1 = 0u;
+	uint32_t pat_ok = 0u, scene_ok = 0u;
+	uint32_t scene_slot = 0u;
+	bool have_scene = false;
+	struct s3b_frame_stats pat_st = { 0 }, scene_st = { 0 };
+
+	__atomic_store_n(&cam_state_code, 1u, __ATOMIC_RELEASE);
+	if (!PE_parse_boot_argn("cam_probe_delay", &wait_s, sizeof(wait_s))) {
+		(void)PE_parse_boot_argn("dadacam_delay", &wait_s, sizeof(wait_s));
+	}
+	if (wait_s > 120u) {
+		wait_s = 120u;
+	}
+	(void)PE_parse_boot_argn("cam_probe_settle", &settle_cnt, sizeof(settle_cnt));
+	if (settle_cnt < 10u || settle_cnt > 120u) {
+		settle_cnt = 30u;
+	}
+	(void)PE_parse_boot_argn("cam_probe_exp", &exp_lines, sizeof(exp_lines));
+	(void)PE_parse_boot_argn("cam_probe_gain", &gain, sizeof(gain));
+	(void)PE_parse_boot_argn("cam_probe_pat_reg", &pat_reg, sizeof(pat_reg));
+	(void)PE_parse_boot_argn("cam_probe_pat_val", &pat_val, sizeof(pat_val));
+
+	probe_sleep_s_interruptible(wait_s);
+	if (__atomic_load_n(&cam_quiescing, __ATOMIC_ACQUIRE) != 0u) {
+		__atomic_store_n(&cam_state_code, 4u, __ATOMIC_RELEASE);
+		thread_terminate(current_thread());
+		return;
+	}
+
+	uint32_t slot_stride = (S3B_OV02F10_FRAME_BYTES + 4095u) & ~4095u;
+	dma_bytes = round_page((vm_size_t)slot_stride * 2u);
+
+	say("=== NX789J SM8750 Camera Stage 3B-1 OV02F10 start (dev=%s, delay=%us, 1600x1200 RAW10, settle=%u, exp=%u, gain=%#x) ===\n",
+	    dev != NULL ? dev : "unknown", wait_s, settle_cnt, exp_lines, gain);
+
+	/* 1) Allocate dual ping-pong contiguous DMA pool (freed immediately after export copy) */
+	if (kmem_alloc_contig(kernel_map, &dma_va, dma_bytes, PAGE_MASK, 0, 0,
+	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		say("s3b: kmem_alloc_contig(%zu B) FAILED\n", (size_t)dma_bytes);
+		s3b_err = 10u;
+		goto out;
+	}
+	uint64_t pa0 = kvtophys(dma_va);
+	uint64_t pa1 = kvtophys(dma_va + slot_stride);
+	if (pa0 == 0 || pa1 == 0 || (pa0 & 0xffULL) != 0 || (pa1 & 0xffULL) != 0 ||
+	    (pa0 >> 40) != 0 || (pa1 >> 40) != 0) {
+		say("s3b: invalid DMA PA pa0=%#llx pa1=%#llx\n",
+		    (unsigned long long)pa0, (unsigned long long)pa1);
+		s3b_err = 11u;
+		goto out;
+	}
+	memset((void *)dma_va, 0x5a, dma_bytes);
+	s3_cache_civac(dma_va, dma_bytes);
+	say("s3b: DMA pool ready: pa0=%#llx pa1=%#llx (%zu KiB, poisoned 0x5a)\n",
+	    (unsigned long long)pa0, (unsigned long long)pa1, (size_t)(dma_bytes >> 10));
+
+	/* 2) Bring up combined CAMBISTMCLKCC + CAMCC (incl. CSIPHY0) clocks */
+	__atomic_store_n(&s3b_hw_active, 1u, __ATOMIC_RELEASE);
+	if (!s3b_clocks_up(&s3b_clk_ctx)) {
+		goto out;
+	}
+	clks_ready = true;
+	if (__atomic_load_n(&cam_quiescing, __ATOMIC_ACQUIRE) != 0u) {
+		goto out;
+	}
+
+	/* 3) Power up rear macro OV02F10 (strict zte_ov02f10_aston.bin pwrup sequence) */
+	if (!s2_pin_save(&p_rst, NX_S3_GPIO_RESET) || !s2_pin_save(&p_mclk, NX_S3_GPIO_MCLK)) {
+		s3b_err = 12u;
+		goto out;
+	}
+	s2_rst3_va = p_rst.va;
+	s2_rst3_orig_cfg = p_rst.cfg;
+
+	s2_pin_out(&p_rst, false);
+	__atomic_store_n(&s2_rst3_active, 1u, __ATOMIC_RELEASE);
+	us(3000);
+	vio_on = hakios_rpmh_regulator("ldom5", 1800u, true, 0u);
+	if (!vio_on) {
+		say("s3b: ov02f10 ldom5 (1800 mV) NOT VOTED\n");
+		s3b_err = 13u;
+		goto out;
+	}
+	us(3000);
+	vana_on = hakios_rpmh_regulator("ldom6", 2800u, true, 0u);
+	if (!vana_on) {
+		say("s3b: ov02f10 ldom6 (2800 mV) NOT VOTED\n");
+		s3b_err = 14u;
+		goto out;
+	}
+	us(10000);
+	s2_pin_out(&p_rst, true);
+	us(10000);
+	mclk_on = stage2_mclk_on(0u, S2_MCLK0_RCG, S2_MCLK0_CBCR, &p_mclk,
+	    s3b_clk_ctx.use_24mhz, &s2_s3_mclk_ones);
+	us(5000);
+
+	/* 4) Verify OV02F10 Chip ID (0x02 == 0x56), then program 147 init + mode0 (keep streamOff / LP-11) */
+	if (!s2_bus_take(&bus, &s2_s3_bus_idle)) {
+		s3b_err = 15u;
+		goto out;
+	}
+	uint16_t cid = 0u;
+	if (!s2_i2c_read(&bus, NX_S3_I2C_ADDR7, NX_S3_ID_REG, 1u, &cid, 1u) || cid != NX_S3_ID_EXPECTED) {
+		say("s3b: OV02F10 Chip ID mismatch/fail: got=%#04x exp=0x56 (mclk_ok=%u)\n",
+		    cid, mclk_on ? 1u : 0u);
+		s3b_err = 16u;
+		goto out;
+	}
+	s2_s3_id = cid;
+	s2_s3_ok = 1u;
+	for (unsigned i = 0; i < (sizeof(s3b_ov02f10_init) / sizeof(s3b_ov02f10_init[0])); i++) {
+		if (!s2_i2c_write(&bus, NX_S3_I2C_ADDR7, s3b_ov02f10_init[i].reg, 1u, s3b_ov02f10_init[i].val)) {
+			say("s3b: OV02F10 init write failed at idx=%u\n", i);
+			s3b_err = 17u;
+			goto out;
+		}
+		if (s3b_ov02f10_init[i].delay_us > 0u) {
+			us(s3b_ov02f10_init[i].delay_us);
+		}
+	}
+	/* mode0 (sid=48: 0xfb=0x01) + ensure streamOff (0xfd=3, 0xc2=0) so MIPI stays in LP-11 */
+	if (!s2_i2c_write(&bus, NX_S3_I2C_ADDR7, 0xfbu, 1u, 0x01u) || !s3b_ov02f10_stream(&bus, false)) {
+		s3b_err = 18u;
+		goto out;
+	}
+	say("s3b: OV02F10 id=0x%02x init(147)+mode0 OK, held in streamOff (LP-11)\n", cid);
+
+	/* 5) Configure SMMU SID=0x1c00 bypass + map CSID-Lite0 / VFE-Lite0 */
+	if (!s3_smmu_bypass_up(&smmu_existed, &pre_sgfsr)) {
+		s3b_err = 19u;
+		goto out;
+	}
+	smmu_ready = true;
+
+	if (s3_csid_va == 0) {
+		s3_csid_va = ml_io_map(S3_CSID_LITE0_PHYS, S3_CSID_LITE0_SIZE);
+	}
+	if (s3_vfe_va == 0) {
+		s3_vfe_va = ml_io_map(S3_VFE_LITE0_PHYS, S3_VFE_LITE0_SIZE);
+	}
+	if (s3_csid_va == 0 || s3_vfe_va == 0) {
+		s3b_err = 20u;
+		goto out;
+	}
+	s3a_csidver = rd(s3_csid_va + S3_CSID_HW_VERSION);
+	s3a_vfever = rd(s3_vfe_va + S3_VFE_HW_VERSION);
+
+	/* 6) Reset CSID-Lite 0 */
+	wr(s3_csid_va + S3_CSID_TOP_IRQ_CLEAR, 0xffffffffu);
+	wr(s3_csid_va + S3_CSID_BUF_DONE_IRQ_CLEAR, 0xffffffffu);
+	wr(s3_csid_va + S3_CSID_CSI2_RX_IRQ_CLEAR, 0xffffffffu);
+	wr(s3_csid_va + S3_CSID_RDI0_IRQ_CLEAR, 0xffffffffu);
+	wr(s3_csid_va + S3_CSID_IRQ_CMD, 1u);
+	wr(s3_csid_va + S3_CSID_TOP_IRQ_MASK, S3_CSID_TOP_RST_DONE | S3_CSID_TOP_BUF_DONE | S3_CSID_TOP_RDI0_IRQ | S3_CSID_TOP_RX_IRQ);
+	wr(s3_csid_va + S3_CSID_BUF_DONE_IRQ_MASK, S3_CSID_BUF_DONE_RDI0);
+	wr(s3_csid_va + S3_CSID_RST_CFG, (1u << 4) | 1u);
+	wr(s3_csid_va + S3_CSID_RST_CMD, (1u << 0) | (1u << 2));
+	bool rst_ok = false;
+	for (unsigned i = 0; i < 1000u; i++) {
+		if ((rd(s3_csid_va + S3_CSID_TOP_IRQ_STATUS) & S3_CSID_TOP_RST_DONE) != 0u) {
+			rst_ok = true;
+			break;
+		}
+		us(100);
+	}
+	if (!rst_ok) {
+		say("s3b: CSID-Lite 0 reset TIMEOUT\n");
+		s3b_err = 21u;
+		goto out;
+	}
+	wr(s3_csid_va + S3_CSID_TOP_IRQ_CLEAR, S3_CSID_TOP_RST_DONE);
+	wr(s3_csid_va + S3_CSID_IRQ_CMD, 1u);
+
+	/* 7) Configure VFE-Lite 0 WM0 (1600x1200 RAW10 = 2,400,000 B) + CSID-Lite 0 external CSIPHY0 */
+	wr(s3_vfe_va + S3_VFE_BUS_WM_CGC_OVERRIDE, 0x07ffffffu);
+	wr(s3_vfe_va + S3_VFE_BUS_WM_TEST_BUS_CTRL, 0u);
+	wr(s3_vfe_va + S3_VFE_BUS_WM0_IMAGE_ADDR, (uint32_t)(pa0 >> 8));
+	wr(s3_vfe_va + S3_VFE_BUS_WM0_FRAME_INCR, S3B_OV02F10_FRAME_BYTES >> 8);
+	wr(s3_vfe_va + S3_VFE_BUS_WM0_IMAGE_CFG_0, 0xffffu);
+	wr(s3_vfe_va + S3_VFE_BUS_WM0_IMAGE_CFG_2, 0xffffu);
+	wr(s3_vfe_va + S3_VFE_BUS_WM0_PACKER_CFG, 0u);
+	wr(s3_vfe_va + S3_VFE_BUS_WM0_IRQ_SUB_PERIOD, 0u);
+	wr(s3_vfe_va + S3_VFE_BUS_WM0_IRQ_SUB_PATTERN, 1u);
+	wr(s3_vfe_va + S3_VFE_BUS_WM0_MMU_PREF_CFG, 1u);
+	wr(s3_vfe_va + S3_VFE_BUS_WM0_MMU_PREF_MAX, 0xffffffffu);
+	wr(s3_vfe_va + S3_VFE_BUS_WM0_CFG, S3_VFE_WM_CFG_EN | S3_VFE_WM_CFG_FRAME_MODE);
+
+	wr(s3_csid_va + S3_CSID_CSI2_RX_CFG0, S3B_CSID_RX_CFG0_CSIPHY0_1LN);
+	wr(s3_csid_va + S3_CSID_CSI2_RX_CFG1, 1u | (1u << 6)); /* ECC_CORRECTION_EN | MISR_EN */
+
+	uint32_t rdi0_cfg0 = (1u << 5) | (1u << 6) | (1u << 8) |
+	    (0xfu << 12) | (0x2bu << 16) | (0u << 22) | (0u << 27);
+	wr(s3_csid_va + S3_CSID_RDI0_CFG0, rdi0_cfg0);
+	wr(s3_csid_va + S3_CSID_RDI0_CFG1, 1u << 15);
+	wr(s3_csid_va + S3_CSID_RDI0_CTRL, 0u);
+	wr(s3_csid_va + S3_CSID_RDI0_CFG0, rdi0_cfg0 | (1u << 31));
+
+	wr(s3_csid_va + S3_CSID_TOP_IRQ_MASK, S3_CSID_TOP_RST_DONE | S3_CSID_TOP_BUF_DONE | S3_CSID_TOP_RDI0_IRQ | S3_CSID_TOP_RX_IRQ);
+	wr(s3_csid_va + S3_CSID_BUF_DONE_IRQ_MASK, S3_CSID_BUF_DONE_RDI0);
+	wr(s3_csid_va + S3_CSID_CSI2_RX_IRQ_MASK, 0x0fffffffu);
+	wr(s3_csid_va + S3_CSID_RDI0_IRQ_MASK, 0x3fffffffu);
+	wr(s3_csid_va + S3_CSID_BUF_DONE_IRQ_CLEAR, 0xffffffffu);
+	wr(s3_csid_va + S3_CSID_RDI0_IRQ_CLEAR, 0xffffffffu);
+	wr(s3_csid_va + S3_CSID_CSI2_RX_IRQ_CLEAR, 0xffffffffu);
+	wr(s3_csid_va + S3_CSID_TOP_IRQ_CLEAR, 0xffffffffu);
+	wr(s3_csid_va + S3_CSID_IRQ_CMD, 1u);
+
+	wr(s3_csid_va + S3_CSID_LITE_RUP_AUP_CMD, S3_CSID_LITE_RUP_RDI0 | S3_CSID_LITE_AUP_RDI0);
+	wr(s3_csid_va + S3_CSID_RDI0_CTRL, 1u);
+	__atomic_store_n(&s3_streaming, 1u, __ATOMIC_RELEASE);
+
+	/* 8) Bring up CSIPHY0 (1-lane D-PHY v2.3.0) while sensor sits cleanly in LP-11 */
+	if (!s3b_csiphy0_up(settle_cnt)) {
+		s3b_err = 22u;
+		goto out;
+	}
+
+	/* 9) Phase A: OV02F10 test pattern (0xfd=1, 0x0d=1 -> streamOn -> capture >=2 frames -> streamOff) */
+	uint32_t cur_slot = 0u, pat_slot = 0u;
+	uint32_t sof = 0u, eof = 0u, rup = 0u, top_i = 0u, rx_i = 0u, rdi_i = 0u;
+	if (!s3b_ov02f10_set_pattern(&bus, (uint8_t)pat_reg, (uint8_t)pat_val) ||
+	    !s3b_ov02f10_stream(&bus, true)) {
+		s3b_err = 23u;
+		goto out;
+	}
+	sensor_streaming = true;
+
+	s3b_pat_frames = s3b_capture_frames(pa0, pa1, 2u, 2000u, &cur_slot, &pat_slot,
+	    &sof, &eof, &rup, &top_i, &rx_i, &rdi_i);
+	(void)s3b_ov02f10_stream(&bus, false);
+	sensor_streaming = false;
+	/* Wait >1 frame (40 ms) so any in-flight MIPI frame finishes cleanly before touching DMA pool */
+	us(40000);
+
+	uint32_t pat_pkts = rd(s3_csid_va + S3_CSID_CSI2_RX_TOTAL_PKTS);
+	uint32_t pat_ecc = rd(s3_csid_va + S3_CSID_CSI2_RX_STATS_ECC);
+	uint32_t pat_crc = rd(s3_csid_va + S3_CSID_CSI2_RX_TOTAL_CRC_ERR);
+	uint32_t pat_misr0 = rd(s3_csid_va + S3_CSID_CSI2_RX_LANE0_MISR);
+	uint32_t pat_phy0 = rd(s3b_csiphy0_va + S3B_CSIPHY_2PH_STATUS0);
+	uint32_t pat_sgfsr = rd(s3_smmu_va + S3_SMMU_SGFSR);
+	uint32_t pat_sf = (pat_sgfsr != 0u && pat_sgfsr != pre_sgfsr) ? pat_sgfsr : 0u;
+
+	say("s3b[pat]: frames=%u/2 slot=%u sof=%u eof=%u rup=%u pkts=%u ecc=%u crc=%u rx_irq=%#x rdi_irq=%#x misr0=%#x phy0=%#x sf=%#x\n",
+	    s3b_pat_frames, pat_slot, sof, eof, rup, pat_pkts, pat_ecc, pat_crc,
+	    rx_i, rdi_i, pat_misr0, pat_phy0, pat_sf);
+
+	if (s3b_pat_frames >= 2u) {
+		vm_offset_t pva = dma_va + (vm_offset_t)pat_slot * slot_stride;
+		s3_cache_civac(pva, S3B_OV02F10_FRAME_BYTES);
+		s3b_analyze_raw10((const uint8_t *)pva, S3B_OV02F10_WIDTH, S3B_OV02F10_HEIGHT,
+		    S3B_OV02F10_STRIDE, S3B_OV02F10_FRAME_BYTES, &pat_st);
+		pat_ok = (pat_ecc == 0u && pat_crc == 0u && pat_sf == 0u &&
+		    pat_st.nz_pct > 0u && pat_st.chg_bytes >= (S3B_OV02F10_FRAME_BYTES * 9u) / 10u) ? 1u : 0u;
+		say("s3b[pat]: px min=%u max=%u mean=%u.%02u std=%u.%02u nz=%u%% chg=%u bars=%u edges=%u fnv=0x%08x ok=%u\n",
+		    pat_st.min_px, pat_st.max_px, pat_st.mean_x100 / 100u, pat_st.mean_x100 % 100u,
+		    pat_st.std_x100 / 100u, pat_st.std_x100 % 100u, pat_st.nz_pct, pat_st.chg_bytes,
+		    pat_st.bars, pat_st.edges, pat_st.fnv, pat_ok);
+		say("s3b[pat]: bar_avg[0..7]=%u,%u,%u,%u,%u,%u,%u,%u\n",
+		    pat_st.bar_avg[0], pat_st.bar_avg[1], pat_st.bar_avg[2], pat_st.bar_avg[3],
+		    pat_st.bar_avg[4], pat_st.bar_avg[5], pat_st.bar_avg[6], pat_st.bar_avg[7]);
+	} else {
+		say("s3b[pat]: NO FRAMES (phy_cmn0=%#x camif=%#x/%#x)\n",
+		    rd(s3b_csiphy0_va + S3B_CSIPHY_CMN_STATUS0),
+		    rd(s3_csid_va + S3_CSID_RDI0_DEBUG_CAMIF0),
+		    rd(s3_csid_va + S3_CSID_RDI0_DEBUG_CAMIF1));
+	}
+
+	/* 10) Phase B: Re-poison DMA pool, switch in-place to real optical scene (exp/gain), capture >=4 frames */
+	if (__atomic_load_n(&cam_quiescing, __ATOMIC_ACQUIRE) != 0u) {
+		goto out;
+	}
+	memset((void *)dma_va, 0x5a, dma_bytes);
+	s3_cache_civac(dma_va, dma_bytes);
+
+	cur_slot = 0u;
+	wr(s3_vfe_va + S3_VFE_BUS_WM0_IMAGE_ADDR, (uint32_t)(pa0 >> 8));
+	wr(s3_csid_va + S3_CSID_BUF_DONE_IRQ_CLEAR, 0xffffffffu);
+	wr(s3_csid_va + S3_CSID_RDI0_IRQ_CLEAR, 0xffffffffu);
+	wr(s3_csid_va + S3_CSID_CSI2_RX_IRQ_CLEAR, 0xffffffffu);
+	wr(s3_csid_va + S3_CSID_TOP_IRQ_CLEAR, 0xffffffffu);
+	wr(s3_csid_va + S3_CSID_IRQ_CMD, 1u);
+	wr(s3_csid_va + S3_CSID_LITE_RUP_AUP_CMD, S3_CSID_LITE_AUP_RDI0);
+
+	if (!s3b_ov02f10_set_scene(&bus, exp_lines, gain) ||
+	    !s3b_ov02f10_stream(&bus, true)) {
+		s3b_err = 24u;
+		goto out;
+	}
+	sensor_streaming = true;
+
+	/* Capture 4 frames (frames 1..3 settle shadow exposure latch; frame 4 kept as final scene) */
+	s3b_scene_frames = s3b_capture_frames(pa0, pa1, 4u, 2500u, &cur_slot, &scene_slot,
+	    &sof, &eof, &rup, &top_i, &rx_i, &rdi_i);
+	(void)s3b_ov02f10_stream(&bus, false);
+	sensor_streaming = false;
+	us(40000);
+
+	uint32_t sc_pkts = rd(s3_csid_va + S3_CSID_CSI2_RX_TOTAL_PKTS);
+	uint32_t sc_ecc = rd(s3_csid_va + S3_CSID_CSI2_RX_STATS_ECC);
+	uint32_t sc_crc = rd(s3_csid_va + S3_CSID_CSI2_RX_TOTAL_CRC_ERR);
+	uint32_t sc_misr0 = rd(s3_csid_va + S3_CSID_CSI2_RX_LANE0_MISR);
+	uint32_t sc_phy0 = rd(s3b_csiphy0_va + S3B_CSIPHY_2PH_STATUS0);
+
+	/* 11) Strict reverse teardown BEFORE analyzing/publishing so hardware & rails are idle */
+	s3_pipeline_stop();
+	s3b_csiphy0_down();
+
+	post_sgfsr = rd(s3_smmu_va + S3_SMMU_SGFSR);
+	post_sgfsynr1 = rd(s3_smmu_va + S3_SMMU_SGFSYNR1);
+	uint32_t cam_smmu_fault = (post_sgfsr != 0u && post_sgfsr != pre_sgfsr &&
+	    (post_sgfsynr1 & 0x7fffu) == S3_CAM_IFE_SID) ? post_sgfsr : 0u;
+	s3a_smmu_fault = cam_smmu_fault;
+
+	s3_smmu_bypass_down(smmu_existed);
+	smmu_ready = false;
+
+	s2_bus_give_back(&bus);
+	stage2_mclk_off(S2_MCLK0_RCG, S2_MCLK0_CBCR, &p_mclk);
+	mclk_on = false;
+	us(1000);
+	if (p_rst.saved) {
+		s2_pin_out(&p_rst, false);
+		us(1000);
+	}
+	if (vio_on) {
+		(void)hakios_rpmh_regulator("ldom5", 0u, false, 0u);
+		vio_on = false;
+		us(1000);
+	}
+	if (vana_on) {
+		(void)hakios_rpmh_regulator("ldom6", 0u, false, 0u);
+		vana_on = false;
+		us(1000);
+	}
+	s2_pin_restore(&p_rst);
+	__atomic_store_n(&s2_rst3_active, 0u, __ATOMIC_RELEASE);
+
+	s3b_clocks_down(&s3b_clk_ctx);
+	clks_ready = false;
+	__atomic_store_n(&s3b_hw_active, 0u, __ATOMIC_RELEASE);
+
+	say("s3b[scene]: frames=%u/4 slot=%u sof=%u eof=%u rup=%u pkts=%u ecc=%u crc=%u rx_irq=%#x rdi_irq=%#x misr0=%#x phy0=%#x sgfsr=%#x(synr1=%#x)\n",
+	    s3b_scene_frames, scene_slot, sof, eof, rup, sc_pkts, sc_ecc, sc_crc,
+	    rx_i, rdi_i, sc_misr0, sc_phy0, cam_smmu_fault, post_sgfsynr1);
+
+	/* 12) Validate settled scene frame, export to /dev/redwood-camera, immediately free DMA pool */
+	if (s3b_scene_frames >= 3u) {
+		vm_offset_t sva = dma_va + (vm_offset_t)scene_slot * slot_stride;
+		s3_cache_civac(sva, S3B_OV02F10_FRAME_BYTES);
+		s3b_analyze_raw10((const uint8_t *)sva, S3B_OV02F10_WIDTH, S3B_OV02F10_HEIGHT,
+		    S3B_OV02F10_STRIDE, S3B_OV02F10_FRAME_BYTES, &scene_st);
+		s3b_fnv = scene_st.fnv;
+		scene_ok = (sc_ecc == 0u && sc_crc == 0u && cam_smmu_fault == 0u &&
+		    scene_st.nz_pct > 0u && scene_st.chg_bytes >= (S3B_OV02F10_FRAME_BYTES * 9u) / 10u) ? 1u : 0u;
+		have_scene = true;
+
+		say("s3b[scene]: px min=%u max=%u mean=%u.%02u std=%u.%02u nz=%u%% chg=%u/%u fnv=0x%08x ok=%u\n",
+		    scene_st.min_px, scene_st.max_px, scene_st.mean_x100 / 100u, scene_st.mean_x100 % 100u,
+		    scene_st.std_x100 / 100u, scene_st.std_x100 % 100u, scene_st.nz_pct,
+		    scene_st.chg_bytes, S3B_OV02F10_FRAME_BYTES, scene_st.fnv, scene_ok);
+
+		struct nx_cam_export_hdr hdr = {
+			.magic = { 'R', 'W', 'C', 'F' },
+			.version = 1u,
+			.width = S3B_OV02F10_WIDTH,
+			.height = S3B_OV02F10_HEIGHT,
+			.stride = S3B_OV02F10_STRIDE,
+			.format = 0x2bu,
+			.cfa = S3B_OV02F10_CFA_GBRG,
+			.frame_bytes = S3B_OV02F10_FRAME_BYTES,
+			.fnv = scene_st.fnv,
+			.pat_ok = pat_ok,
+			.scene_ok = scene_ok,
+			.min_px = scene_st.min_px,
+			.max_px = scene_st.max_px,
+			.mean_x100 = scene_st.mean_x100,
+			.std_x100 = scene_st.std_x100,
+			.reserved = 0u,
+		};
+		if (!nx_camdev_publish(&hdr, (const uint8_t *)sva, S3B_OV02F10_FRAME_BYTES)) {
+			s3b_err = 25u;
+		}
+	} else {
+		s3b_err = 26u;
+		say("s3b[scene]: insufficient frames (%u/4)\n", s3b_scene_frames);
+	}
+
+	s3b_ok = (pat_ok != 0u && scene_ok != 0u && have_scene && s3b_err == 0u) ? 1u : 0u;
+
+out:
+	if (sensor_streaming && bus.taken) {
+		(void)s3b_ov02f10_stream(&bus, false);
+		sensor_streaming = false;
+		us(20000);
+	}
+	if (__atomic_load_n(&s3_streaming, __ATOMIC_ACQUIRE) != 0u) {
+		s3_pipeline_stop();
+	}
+	if (__atomic_load_n(&s3b_csiphy0_active, __ATOMIC_ACQUIRE) != 0u) {
+		s3b_csiphy0_down();
+	}
+	if (smmu_ready) {
+		s3_smmu_bypass_down(smmu_existed);
+	}
+	if (bus.taken) {
+		s2_bus_give_back(&bus);
+	}
+	if (mclk_on) {
+		stage2_mclk_off(S2_MCLK0_RCG, S2_MCLK0_CBCR, &p_mclk);
+		us(1000);
+	} else if (p_mclk.saved) {
+		s2_pin_restore(&p_mclk);
+	}
+	if (p_rst.saved) {
+		s2_pin_out(&p_rst, false);
+		us(1000);
+	}
+	if (vio_on) {
+		(void)hakios_rpmh_regulator("ldom5", 0u, false, 0u);
+		us(1000);
+	}
+	if (vana_on) {
+		(void)hakios_rpmh_regulator("ldom6", 0u, false, 0u);
+		us(1000);
+	}
+	if (p_rst.saved) {
+		s2_pin_restore(&p_rst);
+	}
+	__atomic_store_n(&s2_rst3_active, 0u, __ATOMIC_RELEASE);
+	if (clks_ready) {
+		s3b_clocks_down(&s3b_clk_ctx);
+	}
+	__atomic_store_n(&s3b_hw_active, 0u, __ATOMIC_RELEASE);
+	if (dma_va != 0) {
+		kmem_free(kernel_map, dma_va, dma_bytes);
+		dma_va = 0;
+		say("s3b: DMA pool freed (%zu KiB, dma_held=0)\n", (size_t)(dma_bytes >> 10));
+	}
+	__atomic_store_n(&cam_state_code,
+	    __atomic_load_n(&cam_quiescing, __ATOMIC_ACQUIRE) != 0u ? 4u : 2u, __ATOMIC_RELEASE);
+	say("=== NX789J SM8750 Camera Stage 3B-1 done: ok=%u pat=%u(ok=%u) scene=%u(ok=%u) fnv=0x%08x err=%u ===\n",
+	    s3b_ok, s3b_pat_frames, pat_ok, s3b_scene_frames, scene_ok, s3b_fnv, s3b_err);
+	thread_terminate(current_thread());
+}
+
+/*
  * Shutdown / reboot / panic quiesce (one CPU, interrupts off, no locks, no sleeping, no RPMh):
- * complete no-op when cam_probe=0/1 or Stage 2/3A already powered down cleanly.
+ * complete no-op when cam_probe=0/1 or Stage 2/3A/3B already powered down cleanly.
  * Hook point in osfmk/arm64/loader_return.c: declare beside hakios_dada_audio_quiesce() (L62)
  * and call right after hakios_dada_audio_quiesce() (L539).
  */
@@ -3216,9 +4726,11 @@ void
 hakios_dada_camera_quiesce(void)
 {
 	__atomic_store_n(&cam_quiescing, 1u, __ATOMIC_RELEASE);
+	__atomic_store_n(&nx_export_ready, 0u, __ATOMIC_RELEASE);
 	uint32_t s2_act = __atomic_load_n(&s2_hw_active, __ATOMIC_ACQUIRE);
 	uint32_t s3_act = __atomic_load_n(&s3_hw_active, __ATOMIC_ACQUIRE);
-	if (s2_act == 0u && s3_act == 0u) {
+	uint32_t s3b_act = __atomic_load_n(&s3b_hw_active, __ATOMIC_ACQUIRE);
+	if (s2_act == 0u && s3_act == 0u && s3b_act == 0u) {
 		return;
 	}
 	if (s2_act != 0u) {
@@ -3263,7 +4775,7 @@ hakios_dada_camera_quiesce(void)
 		}
 		__atomic_store_n(&s2_hw_active, 0u, __ATOMIC_RELEASE);
 	}
-	if (s3_act != 0u) {
+	if (s3_act != 0u || s3b_act != 0u) {
 		bool camcc_hot = (s2_camcc_va != 0 && s2_gcc_va != 0 &&
 		    (rd(s2_gcc_va + 0x26004u) & (1u << 31)) == 0);
 		if (__atomic_load_n(&s3_streaming, __ATOMIC_ACQUIRE) != 0 && camcc_hot &&
@@ -3284,6 +4796,18 @@ hakios_dada_camera_quiesce(void)
 			__atomic_store_n(&s3_streaming, 0u, __ATOMIC_RELEASE);
 			s3_spin_us(100);
 		}
+		if (__atomic_load_n(&s3b_csiphy0_active, __ATOMIC_ACQUIRE) != 0u &&
+		    s3b_csiphy0_va != 0 && camcc_hot &&
+		    (rd(s2_camcc_va + 0x11350u) & (1u << 16)) != 0 &&
+		    (rd(s2_camcc_va + 0x1001cu) & (1u << 31)) == 0) {
+			wr(s3b_csiphy0_va + S3B_CSIPHY_CMN_CTRL33, 0u);
+			wr(s3b_csiphy0_va + S3B_CSIPHY_CMN_CTRL35, 0u);
+			wr(s3b_csiphy0_va + S3B_CSIPHY_CMN_CTRL7, 0u);
+			wr(s3b_csiphy0_va + S3B_CSIPHY_CMN_CTRL6, 0u);
+			wr(s3b_csiphy0_va + S3B_CSIPHY_CMN_CTRL5, 0u);
+			wr(s3b_csiphy0_va + S3B_CSIPHY_CMN_CTRL0, 0x01u);
+			__atomic_store_n(&s3b_csiphy0_active, 0u, __ATOMIC_RELEASE);
+		}
 		if (__atomic_load_n(&s3_smmu_active, __ATOMIC_ACQUIRE) != 0 &&
 		    s3_smmu_va != 0 && s3_smmu_slot != ~0u) {
 			/* Clear SMR VALID=0 ONLY; never write S2CR back to 0 (QHEE/CB0 SError on SM8750) */
@@ -3291,6 +4815,26 @@ hakios_dada_camera_quiesce(void)
 			(void)rd(s3_smmu_va + S3_SMMU_SMR(s3_smmu_slot));
 			__atomic_store_n(&s3_smmu_active, 0u, __ATOMIC_RELEASE);
 			s3_smmu_slot = ~0u;
+		}
+		if (s3b_act != 0u) {
+			if (s2_mclkcc_va != 0 && s2_gcc_va != 0 &&
+			    (rd(s2_gcc_va + 0xa0004u) & (1u << 31)) == 0) {
+				wr(s2_mclkcc_va + S2_MCLK0_CBCR, rd(s2_mclkcc_va + S2_MCLK0_CBCR) & ~1u);
+				wr(s2_mclkcc_va + S2_MCLK0_RCG + S2_RCG_CMD, rd(s2_mclkcc_va + S2_MCLK0_RCG + S2_RCG_CMD) & ~2u);
+				if (s2_pll0_enabled) {
+					stage2_pll0_down(s2_mclkcc_va);
+					s2_pll0_enabled = false;
+				}
+			}
+			if (__atomic_load_n(&s2_rst3_active, __ATOMIC_ACQUIRE) != 0 && s2_rst3_va != 0) {
+				uint32_t cfg = CFG_DRIVE(2) | CFG_OUTPUT;
+				if ((s2_rst3_orig_cfg & (1u << 11)) != 0) {
+					cfg |= (1u << 11) | (1u << 12);
+				}
+				wr(s2_rst3_va + 4, 0u);
+				wr(s2_rst3_va, cfg);
+				__atomic_store_n(&s2_rst3_active, 0u, __ATOMIC_RELEASE);
+			}
 		}
 		if (camcc_hot) {
 			if (s3_camcc_pll0_on) {
@@ -3303,9 +4847,10 @@ hakios_dada_camera_quiesce(void)
 			}
 		}
 		__atomic_store_n(&s3_hw_active, 0u, __ATOMIC_RELEASE);
+		__atomic_store_n(&s3b_hw_active, 0u, __ATOMIC_RELEASE);
 	}
 	__atomic_store_n(&s2_quiesced, 1u, __ATOMIC_RELEASE);
-	say("quiesce: camera blocks/PLL/reset/SMMU/GDSC safely gated off\n");
+	say("quiesce: camera blocks/CSIPHY/PLL/reset/SMMU/GDSC safely gated off\n");
 }
 
 static int
@@ -3313,7 +4858,7 @@ sysctl_nx789j_cam_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
     struct sysctl_req *req)
 {
 	static const char *const state_names[] = { "idle", "running", "done", "refused", "aborted" };
-	char buf[512];
+	char buf[640];
 	const char *dev = hakios_soc_device();
 	uint32_t sc = __atomic_load_n(&cam_state_code, __ATOMIC_ACQUIRE);
 	const char *st = sc < (sizeof(state_names) / sizeof(state_names[0])) ? state_names[sc] : "unknown";
@@ -3325,7 +4870,9 @@ sysctl_nx789j_cam_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	    "gdsc=%u pll0=%u mclk_khz=%u s3_id=0x%02x s3_ok=%u s3_mclk=%u s3_bus=%u/%u "
 	    "s0_id=0x%04x s0_ok=%u s0_mclk=%u s0_bus=%u/%u "
 	    "s3a_tpg=0x%x s3a_csid=0x%x s3a_vfe=0x%x s3a_frames=%u s3a_nz=%u s3a_bars=%u "
-	    "s3a_fnv=0x%08x s3a_sf=0x%x s3a_ok=%u s3a_err=%u active=%u q=%u",
+	    "s3a_fnv=0x%08x s3a_sf=0x%x s3a_ok=%u s3a_err=%u "
+	    "s3b_ok=%u s3b_pat_frames=%u s3b_scene_frames=%u s3b_fnv=0x%08x s3b_err=%u "
+	    "active=%u q=%u",
 	    dev != NULL ? dev : "unknown", cam_probe_mode, st,
 	    s1_cmddb_found, s1_pm8010m_cnt,
 	    s1_smmu_free_smr, s1_smmu_total_smr, s1_smmu_free_cb, s1_smmu_total_cb,
@@ -3334,7 +4881,10 @@ sysctl_nx789j_cam_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	    s2_s0_id, s2_s0_ok, s2_s0_mclk_ones, s2_s0_bus_idle & 1u, (s2_s0_bus_idle >> 1) & 1u,
 	    s3a_tpgver, s3a_csidver, s3a_vfever, s3a_frames, s3a_nz_pct, s3a_bars,
 	    s3a_fnv, s3a_smmu_fault, s3a_ok, s3a_err,
-	    (__atomic_load_n(&s2_hw_active, __ATOMIC_ACQUIRE) | __atomic_load_n(&s3_hw_active, __ATOMIC_ACQUIRE)),
+	    s3b_ok, s3b_pat_frames, s3b_scene_frames, s3b_fnv, s3b_err,
+	    (__atomic_load_n(&s2_hw_active, __ATOMIC_ACQUIRE) |
+	     __atomic_load_n(&s3_hw_active, __ATOMIC_ACQUIRE) |
+	     __atomic_load_n(&s3b_hw_active, __ATOMIC_ACQUIRE)),
 	    __atomic_load_n(&s2_quiesced, __ATOMIC_ACQUIRE));
 	len = (n < 0) ? 0 : ((size_t)n >= sizeof(buf) ? sizeof(buf) - 1 : (size_t)n);
 	return SYSCTL_OUT(req, buf, len + 1);
@@ -3342,7 +4892,7 @@ sysctl_nx789j_cam_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 
 SYSCTL_PROC(_hw, OID_AUTO, nx789j_cam_stats,
     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
-    NULL, 0, sysctl_nx789j_cam_stats, "A", "NX789J SM8750 camera Stage 1/2/3A probe stats");
+    NULL, 0, sysctl_nx789j_cam_stats, "A", "NX789J SM8750 camera Stage 1/2/3A/3B probe stats");
 
 void hakios_dada_camera_init(void);
 
@@ -3389,10 +4939,22 @@ hakios_dada_camera_init(void)
 		}
 		return;
 	}
-	if (probe > 3u) {
+	if (probe == 4u) {
+		cam_probe_mode = 4u;
+		if (!hakios_soc_is_sm8750()) {
+			__atomic_store_n(&cam_state_code, 3u, __ATOMIC_RELEASE);
+			say("refusing cam_probe=4 on non-SM8750 device\n");
+			return;
+		}
+		if (kernel_thread_start(nx789j_probe_stage3b_thread, NULL, &thread) == KERN_SUCCESS) {
+			thread_deallocate(thread);
+		}
+		return;
+	}
+	if (probe > 4u) {
 		cam_probe_mode = probe;
 		__atomic_store_n(&cam_state_code, 3u, __ATOMIC_RELEASE);
-		say("refusing unsupported cam_probe=%u (valid: 1=zero-write, 2=stage2 chip-id, 3=stage3a tpg)\n", probe);
+		say("refusing unsupported cam_probe=%u (valid: 1=zero-write, 2=stage2 chip-id, 3=stage3a tpg, 4=stage3b ov02f10)\n", probe);
 		return;
 	}
 	/* Legacy Xiaomi 15 (dada) OVX9100 active power-up: only on dada with dadacam>=2 */
