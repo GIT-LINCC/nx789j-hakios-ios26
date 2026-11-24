@@ -178,6 +178,7 @@ ALLOWED_PRIOR_A = {
         'c1609a1981836eddb2d684e2600c998fc1f2c6d3a055563df20b9e9896895c8e',  # hakios stage2 trial-101-mic3-3way vendor_boot.img (Mic Stage 3 + 4-ch OBJECT_CODEC + AID8021 + BuiltInMicSelection=1)
         '3b3a1f8ab7988cfb5710772840fd2ad42edf21be0404c270fb827218204781a9',  # hakios stage2 trial-102-cam3 vendor_boot.img (Stage 3 common kernel + cam_probe=3 + 3-way audio baseline)
         'f086c5e53bfeb85f51d8fda4f636ef4c58df2d9279ac83e4f38a11f2f1416787',  # hakios stage2 trial-102-mpss4 vendor_boot.img (Stage 3 common kernel + mpss_probe=4 L3a + 3-way audio baseline)
+        '9863f6d292c08ec61b2ec40b17e2ea992d635d6fd5c8c547f0ed79eae8b21413',  # hakios stage2 trial-102-cam3-v2 vendor_boot.img (Stage 3A TPG v2.3.0 + SMMU S2CR fix + 3-way audio baseline)
     },
 }
 
