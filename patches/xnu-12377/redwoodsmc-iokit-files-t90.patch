@@ -1,0 +1,10 @@
+--- a/iokit/conf/files
++++ b/iokit/conf/files
+@@ -87,6 +87,7 @@
+ iokit/Kernel/RedwoodWLAN.cpp			optional iokitcpp
+ iokit/Kernel/RedwoodBT.cpp			optional iokitcpp
+ iokit/Kernel/RedwoodBattery.cpp			optional iokitcpp
++iokit/Kernel/RedwoodSMC.cpp			optional iokitcpp
+ iokit/Kernel/MiniAppleKeyStore.cpp			optional iokitcpp
+ iokit/Kernel/MiniIONetworkStack.cpp			optional iokitcpp
+ iokit/Kernel/IOPlatformIO.cpp				optional iokitcpp

@@ -65,7 +65,7 @@ type_name(int32_t type)
 		{ 79, "STA_STATS" }, { 80, "ROAM_THRESH" }, { 85, "IE" }, { 86, "SCAN_REQ_MULTIPLE" }, { 87, "BTCOEX_MODE" },
 		{ 90, "SCANCACHE_CLEAR" }, { 94, "VIRTUAL_IF_CREATE" }, { 95, "VIRTUAL_IF_DELETE" }, { 103, "CURRENT_NETWORK" },
 		{ 106, "RSSI_BOUNDS" }, { 107, "ROAM" }, { 207, "CHANNELS_INFO" }, { 254, "HW_SUPPORTED_CHANNELS" },
-		{ 382, "ABORT_SCAN" },
+		{ 382, "ABORT_SCAN" }, { 564, "EVENT_FILTER" },
 	};
 
 	for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
@@ -200,6 +200,21 @@ struct apple80211_assoc_event {
 #define CIPHER_PMK              6
 #define CIPHER_PASSPHRASE       10
 
+/* the SSID and BSSID events' data (IO80211's WiFiDeviceClient::getLinkStatus reads both, empty means "not on a net") */
+struct apple80211_ssid_changed {
+	uint32_t version, ssid_length;
+	uint8_t ssid[32];
+};
+struct apple80211_bssid_changed {
+	uint32_t version;
+	uint8_t bssid[6], unused[10];
+};
+
+/* the power event's data (IO80211's apple80211_power_data: the radio's new state) */
+struct apple80211_power_changed {
+	uint32_t version, state;
+};
+
 /* the link event's data (at least 32 bytes, or the framework drops the event) */
 struct apple80211_link_changed {
 	uint8_t down, unused_0[3];
@@ -211,6 +226,13 @@ struct apple80211_link_changed {
 	uint8_t unused_3[4];
 };
 
+/* EVENT_LQM_CHANGED (39) payload in iOS 26 (472 B = 0x1d8; rssi_known at +0, rssi at +4 for SBSystemStatusWifiDataProvider) */
+struct apple80211_lqm_changed {
+	uint8_t rssi_known, unused_0[3];
+	int32_t rssi;
+	uint8_t unused_1[0x1d0];
+};
+
 _Static_assert(sizeof(struct apple80211_assoc_params) == 0x7c && offsetof(struct apple80211_assoc_params, key) == 0x3c,
     "common association parameters");
 _Static_assert(sizeof(struct apple80211_assoc_16) == 592 && offsetof(struct apple80211_assoc_16, params) == 0x0c,
@@ -220,8 +242,16 @@ _Static_assert(sizeof(struct apple80211_assoc_26) == 0x8c && offsetof(struct app
 _Static_assert(sizeof(struct apple80211_assoc_event) == 0x1cc && offsetof(struct apple80211_assoc_event, result) == 0x1c4 &&
     offsetof(struct apple80211_assoc_event, has_result) == 0x1c8,
     "the association-done event as iOS 26 (23G90) reads it");
+_Static_assert(sizeof(struct apple80211_ssid_changed) == 40 && offsetof(struct apple80211_ssid_changed, ssid) == 8,
+    "the SSID event as IO80211 reads it");
+_Static_assert(sizeof(struct apple80211_bssid_changed) == 20 && offsetof(struct apple80211_bssid_changed, bssid) == 4,
+    "the BSSID event as IO80211 reads it");
+_Static_assert(sizeof(struct apple80211_power_changed) == 8 && offsetof(struct apple80211_power_changed, state) == 4,
+    "the power event as IO80211 reads it");
 _Static_assert(sizeof(struct apple80211_link_changed) == 32 && offsetof(struct apple80211_link_changed, reason) == 0x14,
     "the link event as IO80211 reads it");
+_Static_assert(sizeof(struct apple80211_lqm_changed) == 0x1d8 && offsetof(struct apple80211_lqm_changed, rssi) == 4,
+    "the LQM event as IO80211 reads it");
 _Static_assert(sizeof(struct apple80211_channels) == 4824, "the channel list as IO80211 has it");
 _Static_assert(sizeof(struct apple80211_channels_info) == 10016 && offsetof(struct apple80211_channels_info, number) == 0x32e &&
     offsetof(struct apple80211_channels_info, flags) == 0x12d0, "the channels' description as IO80211 has it");
@@ -235,13 +265,81 @@ _Static_assert(sizeof(struct apple80211_scan_result) == 0x8e0 && offsetof(struct
 
 /* Apple80211's events (APPLE80211_M_...) */
 enum { EVENT_POWER_CHANGED = 1, EVENT_SSID_CHANGED = 2, EVENT_BSSID_CHANGED = 3, EVENT_LINK_CHANGED = 4, EVENT_ASSOC_DONE = 9,
-       EVENT_SCAN_DONE = 10 };
+       EVENT_SCAN_DONE = 10, EVENT_LQM_CHANGED = 39 };
 
 static const char interface_name[16] = "en0";   /* (bsd/dev/redwood_net.c makes one interface, and that is its name) */
 
 static LCK_GRP_DECLARE(apple80211_lock_group, "redwood-apple80211");
 static LCK_MTX_DECLARE(apple80211_lock, &apple80211_lock_group);
-static unsigned result_next;                    /* which of what the last scan heard a SCAN_RESULT request gets next */
+
+#define RESULT_READERS_CAP 16
+static struct {
+	int pid;
+	unsigned next;
+} result_readers[RESULT_READERS_CAP];           /* per-PID SCAN_RESULT (11) cursor so wifid/locationd/Preferences never steal entries */
+static unsigned result_reader_evict;
+static uint64_t last_lqm_ns;
+
+static unsigned *
+result_cursor_locked(int pid)
+{
+	unsigned empty = RESULT_READERS_CAP;
+
+	if (pid <= 0) {
+		pid = 1;
+	}
+	for (unsigned i = 0; i < RESULT_READERS_CAP; i++) {
+		if (result_readers[i].pid == pid) {
+			return &result_readers[i].next;
+		}
+		if (empty == RESULT_READERS_CAP && result_readers[i].pid == 0) {
+			empty = i;
+		}
+	}
+	if (empty == RESULT_READERS_CAP) {
+		empty = result_reader_evict;
+		result_reader_evict = (result_reader_evict + 1) % RESULT_READERS_CAP;
+	}
+	result_readers[empty].pid = pid;
+	result_readers[empty].next = 0;
+	return &result_readers[empty].next;
+}
+
+static void
+result_reset_all_locked(void)
+{
+	bzero(result_readers, sizeof(result_readers));
+}
+
+static void post(uint32_t code, const void *data, uint32_t length);
+
+static void
+post_lqm(int32_t rssi, bool force)
+{
+	struct apple80211_lqm_changed *lqm;
+	uint64_t now_ns = 0;
+	bool should = false;
+
+	absolutetime_to_nanoseconds(mach_continuous_time(), &now_ns);
+	lck_mtx_lock(&apple80211_lock);
+	if (force || last_lqm_ns == 0 || now_ns - last_lqm_ns >= 1000000000ULL) {
+		last_lqm_ns = now_ns;
+		should = true;
+	}
+	lck_mtx_unlock(&apple80211_lock);
+	if (!should) {
+		return;
+	}
+	lqm = kalloc_data(sizeof(*lqm), Z_WAITOK | Z_ZERO);
+	if (lqm == NULL) {
+		return;
+	}
+	lqm->rssi_known = 1;
+	lqm->rssi = rssi != 0 ? rssi : -55;
+	post(EVENT_LQM_CHANGED, lqm, sizeof(*lqm));
+	kfree_data(lqm, sizeof(*lqm));
+}
+
 static uint32_t join_result;                    /* of the last join asked for: 0 while it runs, then Apple80211's number */
 static int join_security = REDWOOD_STA_OPEN;    /* security of the last requested join, for AUTH_TYPE (2) */
 static bool join_modern = true;                 /* true when the caller used iOS 26's >=656 B ASSOCIATE layout */
@@ -309,12 +407,13 @@ answer_value(struct apple80211req *request, uint32_t value)
 
 /* An access point in the form a scan's result has; preserves caller_tag at 0x88c and stamps continuous time at 0x8d0. */
 static int
-give_network(const struct apple80211req *request, const struct redwood_sta_bss *bss)
+give_network(const struct apple80211req *request, const struct redwood_sta_bss *bss, uint32_t max_age_ms)
 {
 	struct apple80211_scan_result *result = kalloc_data(sizeof(*result), Z_WAITOK | Z_ZERO);
 	uint16_t caller_elem_room = 0;
 	uint8_t saved_tag[64] = { 0 };
 	unsigned room = 0;
+	uint32_t eff_age_ms = bss->age_ms > max_age_ms ? max_age_ms : bss->age_ms;
 	uint64_t now_ns = 0, age_ns;
 	int error;
 
@@ -349,12 +448,12 @@ give_network(const struct apple80211req *request, const struct redwood_sta_bss *
 	memcpy(result->bssid, bss->bssid, sizeof(result->bssid));
 	result->ssid_length = bss->ssid_length > 32 ? 32 : bss->ssid_length;
 	memcpy(result->ssid, bss->ssid, result->ssid_length);
-	result->age_ms = bss->age_ms;
+	result->age_ms = eff_age_ms;
 	result->elements_length = (uint16_t)(bss->elements_length <= room ? bss->elements_length : room);
 	memcpy(result->elements, bss->elements, result->elements_length);
 	memcpy(result->caller_tag, saved_tag, sizeof(saved_tag));
 	absolutetime_to_nanoseconds(mach_continuous_time(), &now_ns);
-	age_ns = (uint64_t)bss->age_ms * 1000000ULL;
+	age_ns = (uint64_t)eff_age_ms * 1000000ULL;
 	result->timestamp = now_ns > age_ns ? now_ns - age_ns : 0;
 
 	/* the rates it says it has (elements 1 and 50: units of 500 kbit/s, the top bit marks the ones everybody must have) */
@@ -500,7 +599,9 @@ get(struct apple80211req *request)
 		static unsigned shown_results;
 		struct redwood_sta_bss *bss = kalloc_data(sizeof(*bss), Z_WAITOK);
 		struct redwood_sta_state *cur = kalloc_data(sizeof(*cur), Z_WAITOK | Z_ZERO);
-		bool there = false;
+		int pid = proc_selfpid();
+		bool there = false, joined = false, is_cur_ap = false;
+		uint32_t stale_limit, max_age_ms;
 		unsigned index = 0;
 
 		if (bss == NULL || cur == NULL) {
@@ -513,19 +614,21 @@ get(struct apple80211req *request)
 			return ENOMEM;
 		}
 		redwood_sta_state(cur);
+		joined = cur->phase >= REDWOOD_STA_JOINING;
+		stale_limit = joined ? 3600000u : STALE_BSS_MS;
 		for (;;) {
 			lck_mtx_lock(&apple80211_lock);
-			index = result_next++;
+			index = (*result_cursor_locked(pid))++;
 			lck_mtx_unlock(&apple80211_lock);
 			there = redwood_sta_heard(index, bss);
 			if (!there) {
 				lck_mtx_lock(&apple80211_lock);
-				result_next = 0;
+				*result_cursor_locked(pid) = 0;
 				lck_mtx_unlock(&apple80211_lock);
 				break;
 			}
-			if (bss->age_ms <= STALE_BSS_MS ||
-			    (cur->phase >= REDWOOD_STA_JOINING && memcmp(bss->bssid, cur->bss.bssid, 6) == 0)) {
+			is_cur_ap = joined && memcmp(bss->bssid, cur->bss.bssid, 6) == 0;
+			if (bss->age_ms <= stale_limit || is_cur_ap) {
 				break;
 			}
 		}
@@ -534,7 +637,8 @@ get(struct apple80211req *request)
 			printf("apple80211: scan result #%u: %u MHz, %d dBm, ssid_len=%u, ie_len=%u\n",
 			    index, bss->frequency, (int)bss->rssi, bss->ssid_length, bss->elements_length);
 		}
-		error = there ? give_network(request, bss) : EIO;
+		max_age_ms = is_cur_ap ? 0u : (joined ? 4000u : 0xffffffffu);
+		error = there ? give_network(request, bss, max_age_ms) : EIO;
 		kfree_data(bss, sizeof(*bss));
 		kfree_data(cur, sizeof(*cur));
 		return error;
@@ -602,10 +706,16 @@ get(struct apple80211req *request)
 
 		error = (request->req_type == 16 && state->phase != REDWOOD_STA_JOINED) ? ENXIO :
 		    give(request, &answer, sizeof(answer));
+		if (error == 0 && request->req_type == 16 && state->phase == REDWOOD_STA_JOINED) {
+			post_lqm(state->bss.rssi, false);
+		}
 		break;
 	}
 	case 103:                               /* CURRENT_NETWORK (2272 B in iOS 26) */
-		error = state->phase != REDWOOD_STA_JOINED ? ENXIO : give_network(request, &state->bss);
+		error = state->phase != REDWOOD_STA_JOINED ? ENXIO : give_network(request, &state->bss, 0u);
+		if (error == 0) {
+			post_lqm(state->bss.rssi, false);
+		}
 		break;
 	case 2: {                               /* AUTH_TYPE: lower=1 (open system), upper=0x10 (WPA2 personal) or 0 (open) */
 		uint32_t upper;
@@ -773,14 +883,14 @@ set_scan(const struct apple80211req *request, char *said, size_t said_size)
 	/* scan_type == 3 (kScanTypeCached): IO80211 reads held results immediately without waiting on EVENT_SCAN_DONE. */
 	if (scan_type == SCAN_TYPE_CACHED && redwood_sta_heard_count() > 0) {
 		lck_mtx_lock(&apple80211_lock);
-		result_next = 0;
+		*result_cursor_locked(proc_selfpid()) = 0;
 		lck_mtx_unlock(&apple80211_lock);
 		error = 0;
 		goto out;
 	}
 
 	lck_mtx_lock(&apple80211_lock);
-	result_next = 0;
+	*result_cursor_locked(proc_selfpid()) = 0;
 	lck_mtx_unlock(&apple80211_lock);
 	error = redwood_sta_ask_scan(what);
 
@@ -960,14 +1070,62 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 	case 10:                                /* SCAN_REQ */
 	case 86:                                /* SCAN_REQ_MULTIPLE */
 		return set_scan(request, said, said_size);
+	case 564: {                             /* EVENT_FILTER: re-push current link + LQM when already joined */
+		struct redwood_sta_state *state = kalloc_data(sizeof(*state), Z_WAITOK | Z_ZERO);
+
+		if (state != NULL) {
+			redwood_sta_state(state);
+			if (state->phase == REDWOOD_STA_JOINED) {
+				struct apple80211_ssid_changed ssid = {
+					.version = 1,
+					.ssid_length = state->bss.ssid_length > sizeof(ssid.ssid) ? sizeof(ssid.ssid) : state->bss.ssid_length,
+				};
+				struct apple80211_bssid_changed bssid = { .version = 1 };
+				struct apple80211_link_changed link = {
+					.down = 0,
+					.rssi = state->bss.rssi,
+					.snr = state->bss.rssi > -95 ? (uint16_t)(state->bss.rssi + 95) : 0,
+					.noise = (uint16_t)-95,
+				};
+
+				memcpy(ssid.ssid, state->bss.ssid, ssid.ssid_length);
+				memcpy(bssid.bssid, state->bss.bssid, 6);
+				post(EVENT_SSID_CHANGED, &ssid, sizeof(ssid));
+				post(EVENT_BSSID_CHANGED, &bssid, sizeof(bssid));
+				post(EVENT_LINK_CHANGED, &link, sizeof(link));
+				post_lqm(state->bss.rssi, true);
+			}
+			kfree_data(state, sizeof(*state));
+		}
+		return 0;
+	}
 	case 2:                                 /* AUTH_TYPE */
 	case 3:                                 /* CIPHER_KEY */
 	case 5:                                 /* POWERSAVE */
+	case 25:                                /* HOST_AP_MODE */
 	case 28:                                /* LOCALE */
 	case 51:                                /* COUNTRY_CODE */
 	case 87:                                /* BTCOEX_MODE */
 	case 90:                                /* SCANCACHE_CLEAR */
 	case 382:                               /* ABORT_SCAN */
+	case 471:
+	case 473:
+	case 481:
+	case 483:
+	case 485:
+	case 487:
+	case 512:
+	case 531:
+	case 539:
+	case 542:
+	case 543:
+	case 544:
+	case 545:
+	case 546:
+	case 547:
+	case 548:
+	case 572:
+	case 582:
 		return 0;
 	default:
 		return EOPNOTSUPP;
@@ -1005,12 +1163,15 @@ redwood_apple80211_event(enum redwood_sta_event event, int status)
 		    "a scan is over" : event == REDWOOD_STA_JOIN_DONE ? "a join is over" : "the link", status);
 	}
 	switch (event) {
-	case REDWOOD_STA_POWER:
-		post(EVENT_POWER_CHANGED, NULL, 0);
+	case REDWOOD_STA_POWER: {
+		struct apple80211_power_changed power = { .version = 1, .state = status == 1 ? 1 : 0 };
+
+		post(EVENT_POWER_CHANGED, &power, sizeof(power));
 		break;
+	}
 	case REDWOOD_STA_SCAN_DONE:
 		lck_mtx_lock(&apple80211_lock);
-		result_next = 0;
+		result_reset_all_locked();
 		lck_mtx_unlock(&apple80211_lock);
 		post(EVENT_SCAN_DONE, NULL, 0);
 		break;
@@ -1049,6 +1210,8 @@ redwood_apple80211_event(enum redwood_sta_event event, int status)
 		break;
 	}
 	case REDWOOD_STA_LINK: {
+		struct apple80211_ssid_changed ssid = { .version = 1 };
+		struct apple80211_bssid_changed bssid = { .version = 1 };
 		struct apple80211_link_changed link = {
 			.down = status != 1,
 			.noise = (uint16_t)-95,
@@ -1062,17 +1225,21 @@ redwood_apple80211_event(enum redwood_sta_event event, int status)
 			if (status == 1) {
 				link.rssi = state->bss.rssi;
 				link.snr = state->bss.rssi > -95 ? (uint16_t)(state->bss.rssi + 95) : 0;
+				ssid.ssid_length = state->bss.ssid_length > sizeof(ssid.ssid) ? sizeof(ssid.ssid) : state->bss.ssid_length;
+				memcpy(ssid.ssid, state->bss.ssid, ssid.ssid_length);
+				memcpy(bssid.bssid, state->bss.bssid, 6);
 			}
 			kfree_data(state, sizeof(*state));
 		}
 		if (status == 1) {
-			post(EVENT_SSID_CHANGED, NULL, 0);
-			post(EVENT_BSSID_CHANGED, NULL, 0);
+			post(EVENT_SSID_CHANGED, &ssid, sizeof(ssid));
+			post(EVENT_BSSID_CHANGED, &bssid, sizeof(bssid));
 			post(EVENT_LINK_CHANGED, &link, sizeof(link));
+			post_lqm(link.rssi, true);
 		} else {
 			post(EVENT_LINK_CHANGED, &link, sizeof(link));
-			post(EVENT_SSID_CHANGED, NULL, 0);
-			post(EVENT_BSSID_CHANGED, NULL, 0);
+			post(EVENT_SSID_CHANGED, &ssid, sizeof(ssid));
+			post(EVENT_BSSID_CHANGED, &bssid, sizeof(bssid));
 		}
 		break;
 	}

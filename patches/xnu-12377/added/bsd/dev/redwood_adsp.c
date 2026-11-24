@@ -650,10 +650,15 @@ static LCK_MTX_DECLARE(doorbell_lock, &adsp_lock_group);
 static volatile uint32_t mpss_rings;
 static uint32_t strays_said;            /* a bit per client whose ring was cleared unasked for, and said */
 
+extern int get_preemption_level(void);
+
 static void
 doorbells(void)
 {
-	lck_mtx_lock(&doorbell_lock);
+	bool take_lock = (get_preemption_level() == 0);
+	if (take_lock) {
+		lck_mtx_lock(&doorbell_lock);
+	}
 	for (unsigned i = 0; i < 8; i++) {
 		uint32_t who = rd(ipcc.base + IPCC_RECEIVED);
 
@@ -690,7 +695,9 @@ doorbells(void)
 			    who & 0xffff);
 		}
 	}
-	lck_mtx_unlock(&doorbell_lock);
+	if (take_lock) {
+		lck_mtx_unlock(&doorbell_lock);
+	}
 }
 
 static uint32_t our_box;                /* where in the message memory our mailbox is; 0: not open */
@@ -1113,8 +1120,10 @@ send:
 		wr(rsc.base + RSC_TCS_BASE, irq_enable);
 	}
 	lck_mtx_unlock(&rpmh_lock);
-	printf("rpmh: %s (%#x): %u mV, %s, mode %u: %s\n", name, address, mv, enable ? "on" : "off", mode,
-	    done ? "done" : "NOT DONE");
+	if (!done || mode != 0xffffffffu || (strcmp(name, "MC0") != 0 && strcmp(name, "SH0") != 0)) {
+		printf("rpmh: %s (%#x): %u mV, %s, mode %u: %s\n", name, address, mv, enable ? "on" : "off", mode,
+		    done ? "done" : "NOT DONE");
+	}
 	return done != 0;
 }
 
@@ -3319,7 +3328,8 @@ apr_ask(uint8_t service, uint32_t opcode, const void *payload, uint32_t length, 
  * answer, or 2, a notice; an opcode) and its words; a property is asked for with opcode 0x30 (the
  * battery's) or 0x32 (the USB port's), the battery's number (0), the property's number and a word
  * that a get does not use, and is answered with the property's number, its value and a result (0:
- * good). Only gets are sent from here: nothing is set, no limit, no current, no notice asked for.
+ * good). Gets only, but for one set (opcode 0x33, BC_USB_STATUS_SET) of the USB input current limit when boot-arg
+ * battmgr_icl= asks for one (battmgr_input_limit()); no charge limit, no battery current, no notice asked for.
  * With adsp=1 (battmgr=0: not) it is asked every BATTMGR_SECONDS while the DSP runs, and what it says
  * goes to bsd/dev/redwood_battery.c (redwood_battery_report()), and from there to the power source
  * that iOS reads (iokit/Kernel/RedwoodBattery.cpp). battmgr=2: every property once, for the log.
@@ -3349,8 +3359,10 @@ apr_ask(uint8_t service, uint32_t opcode, const void *payload, uint32_t length, 
 #define BATT_CHG_FULL           18              /* the full charge as the fuel gauge has learnt it, uAh */
 #define USB_VOLT_NOW            1               /* uV */
 #define USB_CURR_NOW            3               /* uA, what the port gives */
+#define USB_INPUT_CURR_LIMIT    5               /* uA, the input current limit the charger keeps to (Android: input_current_limit) */
 #define USB_TYPE                6               /* Linux's POWER_SUPPLY_USB_TYPE_*: 1 here, a computer's port */
 #define USB_ONLINE              0
+#define BATTMGR_USB_SET         0x33            /* qti_battery_charger.c BC_USB_STATUS_SET: write_property_id(usb, prop, value) */
 #define BATTMGR_SECONDS         10
 #define MCA_READ                1
 #define MCA_CHG_STATUS          0x2001
@@ -3494,6 +3506,81 @@ battmgr_get(uint32_t opcode, uint32_t property, uint32_t *value)
 		sleep_ms(1);
 	}
 	return false;
+}
+
+/*
+ * One property set, as qti_battery_charger.c's write_property_id() (request: battery 0, property, value; answer: the
+ * property, its value and a result, 0 good) -- a second at most for the answer; battmgr_thread alone calls it.
+ */
+static bool
+battmgr_set(uint32_t opcode, uint32_t property, uint32_t value)
+{
+	struct battmgr_message q = { BATTMGR_OWNER, BATTMGR_REQUEST, opcode, { 0, property, value } };
+	uint32_t before = os_atomic_load(&battmgr.answers, acquire);
+
+	if (glink_send(&glink, &glink.channel[CHANNEL_PMIC], &q, sizeof(q)) != 0) {
+		return false;
+	}
+	for (unsigned ms = 0; ms < 1000; ms++) {
+		if (os_atomic_load(&battmgr.answers, acquire) != before) {
+			if (battmgr.opcode != opcode || battmgr.property != property || battmgr.length < sizeof(struct battmgr_message)) {
+				before = battmgr.answers;
+				continue;
+			}
+			return battmgr.result == 0;
+		}
+		sleep_ms(1);
+	}
+	return false;
+}
+
+/*
+ * boot-arg battmgr_icl=MA (default 0: the firmware's own limit, untouched): the USB input current limit asked of the
+ * charger, as Android's dwc3-msm does through qti_battery_charger's usb_psy_set_icl() once the gadget is configured
+ * (500 mA high-speed, 900 mA SuperSpeed). Android on this phone and cable keeps 500 mA (HS link, legacy cable:
+ * usb_typec_compliant 0) and charges because its whole phone needs 0.8-1.3 W; a computer's USB 3 port gives 900 mA. 100 to
+ * 1500 mA. Kept to while the port is online (the firmware sets its own again at every attach); dropped back to 500 mA for
+ * good if the bus falls under 4.5 V (a port that cannot give it: the charger's AICL already backs off, this stops asking).
+ */
+static void
+battmgr_input_limit(uint32_t usb_icl, uint32_t usb_volt, bool online)
+{
+	static uint32_t wanted_ma = ~0u, writes, refused;
+	static bool backed_off;
+	uint32_t want_ua;
+
+	if (wanted_ma == ~0u) {
+		wanted_ma = 0;
+		PE_parse_boot_argn("battmgr_icl", &wanted_ma, sizeof(wanted_ma));
+		if (wanted_ma != 0) {
+			wanted_ma = MAX(100u, MIN(wanted_ma, 1500u));
+			tell("adsp: battmgr: USB input current limit to be %u mA (battmgr_icl)\n", wanted_ma);
+		}
+	}
+	if (wanted_ma == 0 || !online || refused >= 3) {
+		return;
+	}
+	if (!backed_off && wanted_ma > 500 && usb_volt != 0 && usb_volt < 4500000) {
+		backed_off = true;
+		tell("adsp: battmgr: the bus is at %u uV under %u uA: back to 500 mA for good\n", usb_volt, usb_icl);
+	}
+	want_ua = (backed_off ? MIN(wanted_ma, 500u) : wanted_ma) * 1000;
+	if (usb_icl + 25000 >= want_ua && usb_icl <= want_ua + 25000) {
+		return;
+	}
+	{
+		bool ok = battmgr_set(BATTMGR_USB_SET, USB_INPUT_CURR_LIMIT, want_ua);
+		uint32_t now = 0;
+
+		(void)battmgr_get(BATTMGR_USB_GET, USB_INPUT_CURR_LIMIT, &now);
+		if (!ok || (now + 25000 < want_ua || now > want_ua + 25000)) {
+			refused++;
+		}
+		if (writes++ < 6 || refused >= 3) {
+			tell("adsp: battmgr: USB input current limit %u -> %u uA: %s, reads %u uA%s\n", usb_icl, want_ua,
+			    ok ? "answered" : "NOT ANSWERED", now, refused >= 3 ? " (not kept to: no more asking)" : "");
+		}
+	}
 }
 
 static void
@@ -3649,7 +3736,7 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 	for (unsigned round = 0; !xiaomi_mca && battmgr.wanted && glink.up && glink.channel[CHANNEL_PMIC].open; round++) {
 		struct redwood_battery_state b = { .size = sizeof(b) };
 		uint32_t capacity = 0, status = 0, present = 0, volt = 0, curr = 0, temp = 0, usb = 0;
-		uint32_t usb_type = 0, usb_volt = 0, usb_curr = 0, charge = 0;
+		uint32_t usb_type = 0, usb_volt = 0, usb_curr = 0, usb_icl = 0, charge = 0;
 		/* Standard Qualcomm SM8750 qcom_battmgr.c has no +1 Xiaomi property shift above 9: temp=12, chg=14, cyc=15, des=16, full=17. */
 		uint32_t off = dada ? 1u : 0u;
 		static uint32_t full, design, cycles;
@@ -3669,7 +3756,9 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 				(void)battmgr_get(BATTMGR_USB_GET, USB_TYPE, &usb_type);
 				(void)battmgr_get(BATTMGR_USB_GET, USB_VOLT_NOW, &usb_volt);
 				(void)battmgr_get(BATTMGR_USB_GET, USB_CURR_NOW, &usb_curr);
+				(void)battmgr_get(BATTMGR_USB_GET, USB_INPUT_CURR_LIMIT, &usb_icl);
 			}
+			battmgr_input_limit(usb_icl, usb_volt, usb != 0);
 			if (round % 30 == 0 || full == 0) {
 				(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_FULL - off, &full);
 				(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_FULL_DESIGN - off, &design);
@@ -3697,9 +3786,9 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 		}
 		if (round < 3 || round % 6 == 0 || !good) {
 			tell("adsp: battmgr: %s capacity %u (hundredths of a percent), status %u, present %u, %d uV, %d uA, temperature %d "
-			    "(hundredths of a degree), charge %u uAh, USB online %u (type %u, %u uV, %u uA)\n",
+			    "(hundredths of a degree), charge %u uAh, USB online %u (type %u, %u uV, %u uA, limit %u uA)\n",
 			    good ? "the DSP says:" : "NO ANSWER to all of", capacity, status, present, (int)volt, (int)curr, (int)temp,
-			    charge, usb, usb_type, usb_volt, usb_curr);
+			    charge, usb, usb_type, usb_volt, usb_curr, usb_icl);
 			if (round % 30 == 0 && good) {
 				tell("adsp: battmgr: full charge %u uAh, as designed %u uAh, %u cycles\n", full, design, cycles);
 			}
@@ -3755,12 +3844,23 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 	struct glink_packet *packet;
 	bool gave_up = false;
 
+	extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
+	unsigned idle_loops = 0;
+
 	bzero(&last, sizeof(last));
 	dsp_words(&last);
 	while (link_wanted) {
-		sleep_us(1000);
+		uint32_t wait_us = 1000;
+		if (idle_loops >= 50) {
+			bool dark = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
+			wait_us = dark ? 50000u : 10000u;
+		}
+		sleep_us(wait_us);
+		uint32_t db_before = doorbell.glink + doorbell.smp2p;
 		doorbells();
+		bool had_activity = (doorbell.glink + doorbell.smp2p) != db_before;
 		if (dsp_words(&words) && memcmp(&words, &last, sizeof(words)) != 0) {
+			had_activity = true;
 			last = words;
 			dsp_listen(&words);
 			if ((dsp_state(&words) & DSP_FATAL) && !gave_up) {
@@ -3788,6 +3888,7 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 			if (packet == NULL) {
 				break;
 			}
+			had_activity = true;
 			if (from == CHANNEL_QRTR) {
 				qrtr_input(packet->data, packet->length);
 			} else if (from == CHANNEL_PMIC) {
@@ -3800,6 +3901,11 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 				}
 			}
 			kfree_data(packet, sizeof(*packet) + packet->length);
+		}
+		if (had_activity) {
+			idle_loops = 0;
+		} else if (idle_loops < 1000) {
+			idle_loops++;
 		}
 	}
 	link_runs = false;

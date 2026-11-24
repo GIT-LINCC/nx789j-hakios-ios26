@@ -62,9 +62,22 @@ psci_smp_boot_cpu(void)
 
 #if defined(GENERIC_PSCI_SMP)
 
+#define PSCI_CPU_SUSPEND        0xC4000001u
 #define PSCI_CPU_OFF            0x84000002u
 #define PSCI_CPU_ON             0xC4000003u
 #define PSCI_AFFINITY_INFO      0xC4000004u
+#define PSCI_FEATURES           0x8400000Au
+#define PSCI_SET_SUSPEND_MODE   0x8400000Eu
+
+/* Qualcomm SM8750 PSCI 1.0 retention idle states (StateType bit 30 == 0: standby/retention, returns inline like WFI) */
+#define PSCI_STATE_CORE_RET     0x00000004u     /* medium/large-cluster c4 ret (min residency 560 us) */
+#define PSCI_STATE_CLUS_RET_PLL 0x01000054u     /* cluster cl5 ret-pll-off (min residency 9144 us) */
+
+static uint32_t psci_idle_mode;
+static bool     psci_idle_supported;
+static volatile uint32_t psci_c4_disabled, psci_cl5_disabled;
+static volatile uint64_t psci_c4_ok, psci_cl5_ok, psci_idle_errs;
+static volatile int64_t  psci_idle_last_err;
 #define PSCI_AFFINITY_OFF       1
 
 #define PSCI_SMP_START_SECONDS  5       /* how long a started core is waited for */
@@ -156,7 +169,62 @@ psci_smp_init(void)
 		snprintf(line, sizeof(line), "hakios: psci_smp_init: secondary-entry %s, size %u, 0x%llx\n",
 		    found ? "found" : "not found", found ? size : 0, psci_smp_loader_entry);
 		loader_log_line(line);
+		static bool psci_osi_tried;
+		(void)PE_parse_boot_argn("psci_idle", &psci_idle_mode, sizeof(psci_idle_mode));
+		int64_t feat = psci_call(PSCI_FEATURES, PSCI_CPU_SUSPEND, 0, 0);
+		psci_idle_supported = (feat >= 0);
+		int64_t osi_rc = -1;
+		if (!psci_osi_tried && psci_smp_started == 0 && psci_idle_mode >= 2u && feat >= 0 && (feat & 1)) {
+			psci_osi_tried = true;
+			osi_rc = psci_call(PSCI_SET_SUSPEND_MODE, 1, 0, 0);
+		}
+		snprintf(line, sizeof(line), "hakios: psci_smp_init: CPU_SUSPEND feat=%lld (%#llx) psci_idle=%u osi=%lld\n",
+		    feat, (unsigned long long)feat, psci_idle_mode, osi_rc);
+		loader_log_line(line);
 	}
+}
+
+bool
+psci_smp_idle(uint64_t rem_ns)
+{
+	uint32_t state = 0;
+
+	if (!psci_idle_supported || psci_idle_mode == 0 || os_atomic_load(&psci_smp_stopping, acquire)) {
+		return false;
+	}
+	if (psci_idle_mode >= 2u && rem_ns >= 10000000ULL && !os_atomic_load(&psci_cl5_disabled, relaxed)) {
+		state = PSCI_STATE_CLUS_RET_PLL;
+	} else if (psci_idle_mode >= 1u && rem_ns >= 600000ULL && !os_atomic_load(&psci_c4_disabled, relaxed)) {
+		state = PSCI_STATE_CORE_RET;
+	} else {
+		return false;
+	}
+	int64_t rc = psci_call(PSCI_CPU_SUSPEND, state, 0, 0);
+	if (rc == 0) {
+		if (state == PSCI_STATE_CLUS_RET_PLL) {
+			os_atomic_inc(&psci_cl5_ok, relaxed);
+		} else {
+			os_atomic_inc(&psci_c4_ok, relaxed);
+		}
+		return true;
+	}
+	psci_idle_last_err = rc;
+	os_atomic_inc(&psci_idle_errs, relaxed);
+	if (state == PSCI_STATE_CLUS_RET_PLL) {
+		os_atomic_store(&psci_cl5_disabled, 1u, release);
+	} else {
+		os_atomic_store(&psci_c4_disabled, 1u, release);
+	}
+	return false;
+}
+
+void
+psci_smp_idle_stats(uint64_t *c4, uint64_t *cl5, uint64_t *err, int64_t *last_err)
+{
+	if (c4) *c4 = os_atomic_load(&psci_c4_ok, relaxed);
+	if (cl5) *cl5 = os_atomic_load(&psci_cl5_ok, relaxed);
+	if (err) *err = os_atomic_load(&psci_idle_errs, relaxed);
+	if (last_err) *last_err = psci_idle_last_err;
 }
 
 /* A processor other than the boot processor says how far it has come. */

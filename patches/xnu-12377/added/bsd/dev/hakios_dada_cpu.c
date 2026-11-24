@@ -630,6 +630,8 @@ extern int hakios_cpu_cluster(int cpu);
 extern uint64_t hakios_dada_gpu_busy_us(void);
 extern uint32_t hakios_dada_gpu_speeds(uint32_t *mhz, uint32_t max);
 extern bool hakios_dada_gpu_set_speed(uint32_t index);
+extern bool hakios_dada_gpu_set_idle_bw(bool idle) __attribute__((weak));
+extern bool hakios_dada_gpu_set_slumber(bool sleep) __attribute__((weak));
 
 #define WINDOW_MS               20
 #define MAX_CPUS                8
@@ -732,7 +734,12 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 	int cluster[MAX_CPUS];
 	int32_t temp = INT32_MIN, gpu_temp = INT32_MIN;
 	uint32_t gpu_high = GPU_HIGH, gpu_low = 1, boost_khz = 1800000;
-	uint32_t ddr_active_ib = 0x1000, ddr_idle_ib = 0x200, ddr_quiet = 0;
+	uint32_t ddr_active_ib = 0x1000, ddr_idle_ib = 0x200, ddr_dark_ib = 0x400, ddr_acv_dark = 1, ddr_quiet = 0, gov_log = 0;
+	uint32_t dark_ticks = 0, cur_ddr_ib = 0;
+	bool gpu_dark_idle = false, acv_dropped = false;
+	(void)PE_parse_boot_argn("dadacpu_log", &gov_log, sizeof(gov_log));
+	(void)PE_parse_boot_argn("dadaddr_dark", &ddr_dark_ib, sizeof(ddr_dark_ib));
+	(void)PE_parse_boot_argn("dadaddr_acv_dark", &ddr_acv_dark, sizeof(ddr_acv_dark));
 	bool ddr_dynamic = false, ddr_high = true;
 	extern bool hakios_rpmh_write(const char *name, uint32_t value);
 
@@ -747,11 +754,19 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 	}
 	if (!memlat_running) {
 		uint32_t wifi_on = 0;
+		bool idle_explicit;
 
 		PE_parse_boot_argn("dadawifi", &wifi_on, sizeof(wifi_on));
 		PE_parse_boot_argn("dadaddr", &ddr_active_ib, sizeof(ddr_active_ib));
-		PE_parse_boot_argn("dadaddr_idle", &ddr_idle_ib, sizeof(ddr_idle_ib));
-		ddr_dynamic = wifi_on == 0 && ddr_active_ib != 0 && ddr_idle_ib < ddr_active_ib;
+		idle_explicit = PE_parse_boot_argn("dadaddr_idle", &ddr_idle_ib, sizeof(ddr_idle_ib));
+		if (wifi_on != 0 && idle_explicit && ddr_idle_ib < 0x600u) {
+			ddr_idle_ib = 0x600u;           /* keep PCIe/Wi-Fi DMA floor safe */
+		}
+		ddr_dynamic = (wifi_on == 0 || idle_explicit) && ddr_active_ib != 0 && ddr_idle_ib < ddr_active_ib;
+		if (ddr_dynamic) {
+			say("the governor: dynamic DDR/LLCC floor %#x -> %#x at idle (dadaddr/dadaddr_idle)\n",
+			    ddr_active_ib, ddr_idle_ib);
+		}
 	}
 	if (therm_split) {
 		gpu_high = gpu_speeds > 1 ? gpu_speeds - 1 : GPU_HIGH;
@@ -799,8 +814,10 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 	for (;;) {
 		uint64_t now, elapsed, gpu_now;
 		uint32_t busy[4] = { 0 }, gpu_busy;
+		extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
+		bool dark_sleep = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
 
-		delay_for_interval(WINDOW_MS, NSEC_PER_MSEC);
+		delay_for_interval(dark_sleep && dark_ticks >= 10 ? 160u : WINDOW_MS, NSEC_PER_MSEC);
 		now = mach_absolute_time();
 		elapsed = now - at_was;
 		if (elapsed < window / 2) {
@@ -854,9 +871,15 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			}
 		}
 
-		/* touch boost (dadaboost) */
+		/* touch boost (dadaboost); suppressed when display is off */
+		bool panel_dark = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
+		if (panel_dark) {
+			if (dark_ticks < 1000) dark_ticks++;
+		} else {
+			dark_ticks = 0;
+		}
 		bool boosted = false;
-		if (touch_boost_ms != 0 && redwood_touch_last != 0) {
+		if (!panel_dark && touch_boost_ms != 0 && redwood_touch_last != 0) {
 			uint64_t since;
 
 			absolutetime_to_nanoseconds(now - redwood_touch_last, &since);
@@ -900,7 +923,10 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 		{
 			uint32_t want = gpu;
 
-			if (gpu_busy > 750 && gpu < gpu_cap) {
+			if (panel_dark) {
+				want = gpu_low;
+				gpu_down = 0;
+			} else if (gpu_busy > 750 && gpu < gpu_cap) {
 				want = gpu + 1;
 				gpu_down = 0;
 			} else if (gpu_busy < 350 && gpu > gpu_low) {
@@ -916,35 +942,71 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 				gpu_down = 0;
 			}
 			want = MIN(want, gpu_cap);
-			if (want != gpu && hakios_dada_gpu_set_speed(want)) {
-				gpu = want;
+			if (panel_dark && dark_ticks >= 15 && gpu_busy == 0) {
+				if (!gpu_dark_idle) {
+					if (hakios_dada_gpu_set_idle_bw != NULL) {
+						(void)hakios_dada_gpu_set_idle_bw(true);
+					}
+					if (hakios_dada_gpu_set_slumber != NULL) {
+						(void)hakios_dada_gpu_set_slumber(true);
+					}
+					if (ddr_acv_dark && !acv_dropped) {
+						uint32_t sn4 = 1u << 30 | 1u << 29 | (ddr_dark_ib & 0x3fff) << 14 | (ddr_dark_ib & 0x3fff);
+						(void)hakios_rpmh_write("SN4", sn4);
+						(void)hakios_rpmh_write("ACV", 1u << 30); /* commit, valid=0: release active-only DDR/CX lock */
+						acv_dropped = true;
+					}
+					gpu_dark_idle = true;
+				}
+			} else {
+				if (acv_dropped) {
+					uint32_t on = 1u << 30 | 1u << 29 | 1u << 14 | 1u;
+					uint32_t sn4 = 1u << 30 | 1u << 29 | (0x1000u & 0x3fff) << 14 | (0x1000u & 0x3fff);
+					(void)hakios_rpmh_write("ACV", on);
+					(void)hakios_rpmh_write("SN4", sn4);
+					acv_dropped = false;
+				}
+				if (gpu_dark_idle) {
+					if (hakios_dada_gpu_set_slumber != NULL) {
+						(void)hakios_dada_gpu_set_slumber(false);
+					}
+					if (hakios_dada_gpu_set_idle_bw != NULL) {
+						(void)hakios_dada_gpu_set_idle_bw(false);
+					}
+					gpu_dark_idle = false;
+				}
+				if (want != gpu && hakios_dada_gpu_set_speed(want)) {
+					gpu = want;
+				}
 			}
 			gpu_busy_shown = MAX(gpu_busy_shown, gpu_busy);
 		}
 
-		/* dynamic RPMh DDR/LLCC floor when memlat is off: drop MC0/SH0 to ddr_idle_ib after 1 s of idle */
+		/* dynamic RPMh DDR/LLCC floor when memlat is off: active -> idle -> dark */
 		if (ddr_dynamic) {
-			bool active = boosted || gpu_busy > 150 || busy[0] > 350 || (domains > 1 && busy[1] > 350);
+			bool active = !panel_dark && (boosted || gpu_busy > 150 || level[0] >= 2 || busy[0] > 750 || (domains > 1 && (level[1] >= 1 || busy[1] > 650)));
+			uint32_t target_ib = active ? ddr_active_ib : (panel_dark ? MIN(ddr_idle_ib, ddr_dark_ib) : ddr_idle_ib);
 
 			if (active) {
 				ddr_quiet = 0;
-				if (!ddr_high) {
-					uint32_t v = 1u << 30 | 1u << 29 | (ddr_active_ib & 0x3fff) << 14 | (ddr_active_ib & 0x3fff);
-
+				if (cur_ddr_ib != target_ib) {
+					uint32_t v = 1u << 30 | 1u << 29 | (target_ib & 0x3fff) << 14 | (target_ib & 0x3fff);
 					(void)hakios_rpmh_write("MC0", v);
 					(void)hakios_rpmh_write("SH0", v);
+					cur_ddr_ib = target_ib;
 					ddr_high = true;
 				}
-			} else if (ddr_high && ++ddr_quiet >= (1000 / WINDOW_MS)) {
-				uint32_t v = 1u << 30 | 1u << 29 | (ddr_idle_ib & 0x3fff) << 14 | (ddr_idle_ib & 0x3fff);
-
+			} else if (cur_ddr_ib != target_ib && (panel_dark || ++ddr_quiet >= (1000 / WINDOW_MS))) {
+				uint32_t v = 1u << 30 | 1u << 29 | (target_ib & 0x3fff) << 14 | (target_ib & 0x3fff);
 				(void)hakios_rpmh_write("MC0", v);
 				(void)hakios_rpmh_write("SH0", v);
+				cur_ddr_ib = target_ib;
 				ddr_high = false;
 			}
 		}
 
-		if (++ticks % (2000 / WINDOW_MS) == 0) {
+		uint32_t log_every = gov_log ? (2000 / WINDOW_MS) : (panel_dark ? 150u : (10000 / WINDOW_MS));
+		if (++ticks % log_every == 0) {
 			say("governor: cpu %u kHz (level %u/%u, busiest %u%%) prime %u kHz (level %u/%u, busiest %u%%); GPU %u MHz "
 			    "(cap %u MHz, busiest %u%%); hottest %d.%d C (sensor %u), the GPU's %d C\n", dom[0].khz[level[0]], level[0], cap[0],
 			    busy_shown[0] / 10, domains > 1 ? dom[1].khz[level[1]] : 0, domains > 1 ? level[1] : 0,
@@ -955,10 +1017,18 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 				int at = 0;
 
 				for (uint32_t c = 0; c < cpus; c++) {
-					at += snprintf(each + at, sizeof(each) - (size_t)at, " %u", cpu_busy_sum[c] / (2000 / WINDOW_MS) / 10);
+					at += snprintf(each + at, sizeof(each) - (size_t)at, " %u", cpu_busy_sum[c] / log_every / 10);
 					cpu_busy_sum[c] = 0;
 				}
-				say("governor: each CPU busy %% over 2 s:%s\n", each);
+					extern void psci_smp_idle_stats(uint64_t *c4, uint64_t *cl5, uint64_t *err, int64_t *last_err) __attribute__((weak));
+				if (psci_smp_idle_stats != NULL) {
+					uint64_t c4 = 0, cl5 = 0, perr = 0; int64_t lerr = 0;
+					psci_smp_idle_stats(&c4, &cl5, &perr, &lerr);
+					say("governor: each CPU busy %% over 2 s:%s | psci c4=%llu cl5=%llu err=%llu(%lld) acv=%d\n",
+					    each, c4, cl5, perr, lerr, acv_dropped ? 0 : 1);
+				} else {
+					say("governor: each CPU busy %% over 2 s:%s\n", each);
+				}
 			}
 			if (memlat_running && memlat_readback) {
 				memlat_votes("now");

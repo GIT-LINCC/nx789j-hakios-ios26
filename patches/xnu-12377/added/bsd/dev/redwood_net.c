@@ -203,9 +203,8 @@ net_ioctl(ifnet_t ifp, u_long command, void *data)
 		ifnet_set_flags(ifp, IFF_UP, IFF_UP);
 		break;
 	case SIOCSIFFLAGS:
-		/* wired links are running whenever up; wireless links are running when up AND associated */
-		ifnet_set_flags(ifp, ((ifnet_flags(ifp) & IFF_UP) && (!net_link->wireless || net_link_up)) ? IFF_RUNNING : 0,
-		    IFF_RUNNING);
+		/* running whenever it is up: the link is there or it is not, nothing is switched on */
+		ifnet_set_flags(ifp, (ifnet_flags(ifp) & IFF_UP) ? IFF_RUNNING : 0, IFF_RUNNING);
 		break;
 	case SIOCGIFMEDIA32:
 	case SIOCGIFMEDIA64:
@@ -265,7 +264,6 @@ redwood_net_link_state(bool up)
 		return;
 	}
 	net_link_up = up;
-	ifnet_set_flags(net_ifp, (up && (ifnet_flags(net_ifp) & IFF_UP)) ? IFF_RUNNING : 0, IFF_RUNNING);
 	printf("net: the link (%s) is %s\n", net_link->name, up ? "up" : "down");
 	net_link_event(net_ifp, up ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF);
 }

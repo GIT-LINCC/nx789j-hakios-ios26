@@ -2361,7 +2361,7 @@ static uint32_t nx_fw_utrlba, nx_fw_utrlbau, nx_fw_utrlrsr;
 static uint64_t nx_meta_start_lba, nx_data_start_lba;
 static efi_block_media nx_meta_media, nx_data_media;
 static efi_block_io nx_meta_bio, nx_data_bio;
-#define NX_MAX_RO_PARTS 8U
+#define NX_MAX_RO_PARTS 12U
 struct nx_ro_part {
 	char name[24];
 	uint8_t lun;
@@ -3496,6 +3496,23 @@ nx_ufshc_init(void)
 			rp->bio.media = &rp->media;
 			rp->bio.read_blocks = nx_bio_read_blocks;
 			nx_ro_part_count++;
+		} else if (nx_gpt_name_eq(e + 56, "unixnu") && nx_ro_part_count < NX_MAX_RO_PARTS) {
+			struct nx_ro_part *rp = &nx_ro_parts[nx_ro_part_count];
+			memset(rp, 0, sizeof(*rp));
+			memcpy(rp->name, "unixnu", 7);
+			rp->lun = 0;
+			rp->start_lba = ef;
+			rp->media.media_id = 10U + nx_ro_part_count;
+			rp->media.present = 1U;
+			rp->media.logical = 1U;
+			rp->media.read_only = 1U;
+			rp->media.block_size = 4096U;
+			rp->media.io_align = 4096U;
+			rp->media.last_block = el - ef;
+			rp->bio.revision = 0x00010000ULL;
+			rp->bio.media = &rp->media;
+			rp->bio.read_blocks = nx_bio_read_blocks;
+			nx_ro_part_count++;
 		}
 	}
 	if (meta_found != 1 || data_found != 1) {
@@ -4103,7 +4120,7 @@ block_io2_probe(efi_handle h, efi_block_io *bio)
 }
 
 /* one request, if there is one: called from core 0's watch loop while the kernel runs */
-static void
+static int
 block_poll(void)
 {
 	uint64_t ask = (uint64_t)(uintptr_t)&block_shared.ask;
@@ -4115,7 +4132,7 @@ block_poll(void)
 	flush_dcache(ask, ask + sizeof(block_shared.ask));
 	request = block_shared.ask.request;
 	if (request == block_shared.answer.answered) {
-		return;
+		return 0;
 	}
 	part = block_shared.ask.part;
 	lba = block_shared.ask.lba;
@@ -4201,6 +4218,7 @@ block_poll(void)
 	block_shared.answer.answered = request;
 	clean_dcache((uint64_t)(uintptr_t)&block_shared.answer,
 	    (uint64_t)(uintptr_t)&block_shared.answer + sizeof(block_shared.answer));
+	return 1;
 }
 
 static void
@@ -4294,7 +4312,7 @@ static int64_t
 run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const struct kernel_live *live, uint64_t slide,
     uint64_t budget)
 {
-	uint64_t daif = 0, group1 = 0, started, last_pet, last_battery, last_beat_at, last_beat = 0, noted = 0;
+	uint64_t daif = 0, group1 = 0, orig_cntk = 0, started, last_pet, last_battery, last_beat_at, last_beat = 0, noted = 0;
 	int64_t status;
 	int arrived = 0, watching_only = 0;
 
@@ -4362,6 +4380,9 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 			__asm__ volatile ("msr daifset, #0xf");
 			group1 = READ_SYSREG(S3_0_C12_C12_7);          /* ICC_IGRPEN1_EL1 */
 			__asm__ volatile ("msr S3_0_C12_C12_7, %0\nisb" : : "r" ((uint64_t)0));
+			orig_cntk = READ_SYSREG(CNTKCTL_EL1);
+			/* Enable ARMv8 Event Stream (EVNTEN=1, EVNTI=15 -> 3.41 ms WFE wakeup on 19.2 MHz timer) */
+			__asm__ volatile ("msr cntkctl_el1, %0\nisb" : : "r" ((orig_cntk & ~(0xfull << 4)) | (15ull << 4) | (1ull << 2)));
 		}
 		/* both are written by a core with its caches off: look at memory, not at our copy */
 		flush_dcache((uint64_t)(uintptr_t)&other_cpu_done, (uint64_t)(uintptr_t)&other_cpu_done + 8);
@@ -4391,7 +4412,7 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 			last_pet = READ_SYSREG(CNTVCT_EL0);
 		}
 		/* Qualcomm's UEFI charger stack owns the PMIC/GLINK side; keep XNU's cache live. */
-		if (charger_enabled && seconds_since(last_battery) >= 5 && hc_list_is_uefis()) {
+		if (!watching_only && charger_enabled && seconds_since(last_battery) >= 5 && hc_list_is_uefis()) {
 			/* (not while the kernel's own transfer list is in: Qualcomm's DXEs are not to touch the storage) */
 			charger_poll();
 			last_battery = READ_SYSREG(CNTVCT_EL0);
@@ -4405,29 +4426,63 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 				status = OTHER_CPU_HUNG;
 			}
 		}
-		if (block_enabled) {
-			block_poll();
-		}
-		usb_poll_command();
-		if (block_enabled) {
-			/*
-			 * The pause is spent looking at the kernel's mailbox: with one look a pass, a
-			 * request waited 60-75 us on average before this core noticed it, more than a
-			 * 4 KB ReadBlocks takes (27 us). Same length of pause as below.
-			 */
-			for (int k = 0; k < 64; k++) {
-				block_poll();
-				for (volatile int i = 0; i < 300; i++) {
+		if (watching_only) {
+			static unsigned ufs_hot;
+			if (block_enabled && block_poll()) {
+				ufs_hot = 64;
+			}
+			usb_poll_command();
+			if (ufs_hot > 0) {
+				for (int k = 0; k < 32; k++) {
+					if (block_enabled && block_poll()) {
+						ufs_hot = 64;
+					}
+					for (volatile int i = 0; i < 200; i++) {
+					}
+				}
+				if (ufs_hot > 0) {
+					ufs_hot--;
+				}
+			} else {
+				/* UFS idle: park core 0 in WFE (woken <50ns by redwood_ufs SEV, or 3.41ms event stream) */
+				for (int k = 0; k < 25; k++) {
+					__asm__ volatile ("wfe" ::: "memory");
+					if (block_enabled && block_poll()) {
+						ufs_hot = 64;
+						break;
+					}
+					flush_dcache((uint64_t)(uintptr_t)&other_cpu_done, (uint64_t)(uintptr_t)&other_cpu_done + 8);
+					if (other_cpu_done) {
+						break;
+					}
 				}
 			}
 		} else {
-			for (volatile int i = 0; i < 20000; i++) {
+			if (block_enabled) {
+				block_poll();
+			}
+			usb_poll_command();
+			if (block_enabled) {
+				/*
+				 * The pause is spent looking at the kernel's mailbox: with one look a pass, a
+				 * request waited 60-75 us on average before this core noticed it, more than a
+				 * 4 KB ReadBlocks takes (27 us). Same length of pause as below.
+				 */
+				for (int k = 0; k < 64; k++) {
+					block_poll();
+					for (volatile int i = 0; i < 300; i++) {
+					}
+				}
+			} else {
+				for (volatile int i = 0; i < 20000; i++) {
+				}
 			}
 		}
 	}
 	running_live = NULL;
 
 	if (watching_only) {
+		__asm__ volatile ("msr cntkctl_el1, %0\nisb" : : "r" (orig_cntk));
 		__asm__ volatile ("msr S3_0_C12_C12_7, %0\nisb" : : "r" (group1));
 		__asm__ volatile ("msr daif, %0" : : "r" (daif));
 	}

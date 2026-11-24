@@ -1611,8 +1611,13 @@ nx789j_touch_thread(__unused void *parameter, __unused wait_result_t result)
 
 	for (unsigned tick = 1;; tick++) {
 		extern uint64_t redwood_touch_last;
+		extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
 		uint32_t sleep_now = poll_us;
 
+		if (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off() && !any_contact_down()) {
+			sleep_us(50000u);
+			continue;
+		}
 		nx789j_touch_poll_tick(idle_looks, active_looks, &idle, &before, &reading, &reads, latency);
 		if (tick % (30 * (1000000 / poll_us)) == 0) {
 			say("30s: %u rep in %u polls (%u bad, %u heal), %u pts (last %u,%u), int %s, avg %llu us\n",

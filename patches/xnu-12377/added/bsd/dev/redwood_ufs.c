@@ -329,7 +329,7 @@ ufs_request(uint32_t op, uint32_t part, uint64_t lba, uint64_t count, uint8_t *d
 	ufs_page->ask.op = op;
 	__asm__ volatile ("dmb sy" ::: "memory");
 	ufs_page->ask.request = seq;
-	__asm__ volatile ("dmb sy" ::: "memory");
+	__asm__ volatile ("dsb sy\nsev" ::: "memory");
 
 	started = mach_absolute_time();
 	while (ufs_page->answer.answered != seq) {

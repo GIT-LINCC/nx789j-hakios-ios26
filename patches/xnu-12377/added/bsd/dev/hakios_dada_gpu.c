@@ -967,12 +967,21 @@ phase_gmu_start(void)
 
 #define HFI_MSG_BW_TABLE        3
 #define HFI_MSG_START           10
+#define HFI_MSG_FEATURE_CTRL    11
+#define HFI_FEATURE_IFPC        9
 #define HFI_MSG_CORE_FW_START   14
 #define HFI_MSG_TABLE           15
 #define HFI_MSG_GX_BW_PERF_VOTE 30
 #define HFI_MSG_PREPARE_SLUMBER 33
 #define HFI_F2H_ERROR           100
 #define HFI_TABLE_GPU_PERF      1
+
+static TUNABLE(uint32_t, gpu_hwcg_on, "dadagpu_hwcg", 1);
+static TUNABLE(uint32_t, gpu_ifpc_on, "dadagpu_ifpc", 0);
+static bool gpu_ifpc_ready, gpu_slumbering, gpu_idle_bw;
+static uint32_t gpu_cur_speed = 1;
+static lck_grp_t *gpu_speed_grp;
+static lck_mtx_t *gpu_speed_lock;
 
 static uint32_t hfi_seqnum;
 
@@ -1459,8 +1468,20 @@ phase_core_power(void)
 	}
 
 	if (!hfi_send("the table of speeds", HFI_MSG_TABLE, perf, at) ||
-	    !hfi_send("the table of bus votes", HFI_MSG_BW_TABLE, bw, BW_WORDS) ||
-	    !hfi_send("core firmware start", HFI_MSG_CORE_FW_START, empty, 2) ||
+	    !hfi_send("the table of bus votes", HFI_MSG_BW_TABLE, bw, BW_WORDS)) {
+		return false;
+	}
+	if (gpu_ifpc_on) {
+		uint32_t ifpc_msg[4] = { 0, HFI_FEATURE_IFPC, 1, 0x1680 };
+		if (hfi_send("enable IFPC", HFI_MSG_FEATURE_CTRL, ifpc_msg, 4)) {
+			gpu_ifpc_ready = true;
+			say("4: GMU IFPC feature enabled (hyst 0x1680)\n");
+		} else {
+			gpu_ifpc_ready = false;
+			say("4: GMU IFPC feature ctrl failed, continuing without IFPC\n");
+		}
+	}
+	if (!hfi_send("core firmware start", HFI_MSG_CORE_FW_START, empty, 2) ||
 	    !hfi_send("start", HFI_MSG_START, empty, 1)) {
 		return false;
 	}
@@ -1774,6 +1795,21 @@ phase_core_start(void)
 	say("5: sqe base %08x rb base %08x cntl %08x status %08x\n", G(G8_CP_SQE_INSTR_BASE), G(G8_CP_RB_BASE),
 	    G(G8_CP_RB_CNTL), G(G8_RBBM_STATUS));
 
+	if (gpu_hwcg_on) {
+		/* Linux upstream a8xx_set_hwcg(gpu, true) for Adreno 830 (0x44050001) */
+		Gw(G8_RBBM_CGC_0_PC, 0x00000702);
+		Gw(G8_GPU_GMU_AO_GMU_CGC_MODE_CNTL, 0);
+		Gw(G8_GPU_GMU_AO_GMU_CGC_DELAY_CNTL, 0x110111);
+		Gw(G8_GPU_GMU_AO_GMU_CGC_HYST_CNTL, 0x55555);
+		Gw(G8_RBBM_CLOCK_CNTL_GLOBAL, 1);
+		Gw(G8_RBBM_CGC_GLOBAL_LOAD_CMD, 1);
+		Gw(G8_RBBM_CGC_P2S_TRIG_CMD, 1);
+		for (int t = 0; t < 100 && !(G(G8_RBBM_CGC_P2S_STATUS) & 1u); t++) {
+			sleep_us(1);
+		}
+		Gw(G8_RBBM_CLOCK_CNTL_GLOBAL, 0);
+		say("5: Adreno 830 HWCG enabled (p2s %08x)\n", G(G8_RBBM_CGC_P2S_STATUS));
+	}
 	say("5: the command processor started\n");
 	hold();
 	core_runs = true;
@@ -2603,10 +2639,27 @@ extern void dada_gpu_report(const char *why);
  * reset of the core is written for dada yet; one that is must set both rings up again, as phase_core_start and
  * preempt_setup do). True: look again soon.
  */
+static void
+gpu_oob_wake_locked(void)
+{
+	if (!gpu_slumbering) {
+		return;
+	}
+	uint32_t granted = 0;
+	Gw(G8_GMU_HOST2GMU_INTR_SET, 1u << 30);
+	for (int i = 0; i < 500 && !(granted & (1u << 31)); i++) {
+		sleep_us(100);
+		granted = G(G8_GMU_GMU2HOST_INTR_INFO);
+	}
+	Gw(G8_GMU_GMU2HOST_INTR_CLR, 1u << 31);
+	gpu_slumbering = false;
+	say("IFPC wake (g2h %08x gx %08x)\n", granted, rd(gpu + GX_GDSCR_OFFSET));
+}
+
 static bool
 preempt_poll(void)
 {
-	if (!preempt_on || preempt_halted) {
+	if (!preempt_on || preempt_halted || gpu_slumbering) {
 		return false;
 	}
 	if (preempt_state == PREEMPT_TRIGGERED) {
@@ -2982,7 +3035,14 @@ submit_rings(const uint64_t *addresses, const uint32_t *words, uint32_t count)
 	uint32_t r = submit_ring, wanted = 96 + 4 * count, room = 0, ticket, slot;
 
 	submit_ring = 0;
+	if (gpu_idle_bw) {
+		extern bool hakios_dada_gpu_set_idle_bw(bool idle);
+		(void)hakios_dada_gpu_set_idle_bw(false);
+	}
 	lck_mtx_lock(preempt_lock);
+	if (gpu_slumbering) {
+		gpu_oob_wake_locked();
+	}
 	for (int i = 0; i < 20000; i++) {
 		room = (ring_rptr(r) + RING_WORDS - *ring_ats[r] - 1) % RING_WORDS;
 		if (room >= wanted) {
@@ -3194,6 +3254,11 @@ void
 dada_gpu_stop(void)
 {
 	if (kept) {
+		if (preempt_on && preempt_lock != NULL) {
+			lck_mtx_lock(preempt_lock);
+			gpu_oob_wake_locked();
+			lck_mtx_unlock(preempt_lock);
+		}
 		uint32_t waited = 0;
 
 		kept = false;
@@ -3387,27 +3452,92 @@ hakios_dada_gpu_speeds(uint32_t *mhz, uint32_t max)
 	return GPU_SPEEDS;
 }
 
+static bool
+gpu_send_vote(uint32_t freq_idx, uint32_t bw_idx)
+{
+	uint32_t vote[4] = { 0, 1, freq_idx, bw_idx };
+	bool ok;
+
+	if (!core_powered || !gmu_runs) {
+		return false;
+	}
+	if (gpu_speed_lock == NULL) {
+		gpu_speed_grp = lck_grp_alloc_init("dada gpu speed", LCK_GRP_ATTR_NULL);
+		gpu_speed_lock = lck_mtx_alloc_init(gpu_speed_grp, LCK_ATTR_NULL);
+	}
+	lck_mtx_lock(gpu_speed_lock);
+	hfi_quiet = true;
+	ok = hfi_send("a speed", HFI_MSG_GX_BW_PERF_VOTE, vote, 4);
+	hfi_quiet = false;
+	lck_mtx_unlock(gpu_speed_lock);
+	return ok;
+}
+
 bool hakios_dada_gpu_set_speed(uint32_t index);
 bool
 hakios_dada_gpu_set_speed(uint32_t index)
 {
-	static lck_grp_t *group;
-	static lck_mtx_t *lock;
-	uint32_t vote[4] = { 0, 1, index, 0 };  /* {header, ack_type blocking, freq index, bw index} (see the first vote) */
-	bool ok;
-
-	if (index < 1 || index >= GPU_SPEEDS || !core_powered || !gmu_runs) {
+	if (index < 1 || index >= GPU_SPEEDS) {
 		return false;
 	}
-	vote[3] = gpu_bus_index(index);         /* a6xx_gmu_set_freq: the OPP's bandwidth's index, with every speed */
-	if (lock == NULL) {
-		group = lck_grp_alloc_init("dada gpu speed", LCK_GRP_ATTR_NULL);
-		lock = lck_mtx_alloc_init(group, LCK_ATTR_NULL);
+	gpu_cur_speed = index;
+	gpu_idle_bw = false;
+	return gpu_send_vote(index, gpu_bus_index(index));
+}
+
+/* Drop/restore GMU RPMh DDR/LLCC/ACV bandwidth vote (bw=0 = 0 KB/s, releases SH0/MC0/ACV during screen-off idle) */
+bool hakios_dada_gpu_set_idle_bw(bool idle);
+bool
+hakios_dada_gpu_set_idle_bw(bool idle)
+{
+	if (!core_powered || !gmu_runs) {
+		return false;
 	}
-	lck_mtx_lock(lock);
-	hfi_quiet = true;
-	ok = hfi_send("a speed", HFI_MSG_GX_BW_PERF_VOTE, vote, 4);
-	hfi_quiet = false;
-	lck_mtx_unlock(lock);
-	return ok;
+	if (idle == gpu_idle_bw) {
+		return true;
+	}
+	if (idle) {
+		if (gpu_send_vote(1, 0)) {
+			gpu_idle_bw = true;
+			return true;
+		}
+		return false;
+	}
+	uint32_t sp = gpu_cur_speed >= 1 && gpu_cur_speed < GPU_SPEEDS ? gpu_cur_speed : 1;
+	if (gpu_send_vote(sp, gpu_bus_index(sp))) {
+		gpu_idle_bw = false;
+		return true;
+	}
+	return false;
+}
+
+/* Screen-off IFPC GX power collapse (opt-in dadagpu_ifpc=1): release OOB_GPU when panel off & idle; re-acquire on wake/submit */
+bool hakios_dada_gpu_set_slumber(bool sleep);
+bool
+hakios_dada_gpu_set_slumber(bool sleep)
+{
+	if (!gpu_ifpc_ready || !kept || !core_runs || !gmu_runs || !preempt_on || preempt_lock == NULL) {
+		return false;
+	}
+	lck_mtx_lock(preempt_lock);
+	if (sleep) {
+		if (gpu_slumbering) {
+			lck_mtx_unlock(preempt_lock);
+			return true;
+		}
+		if (!all_done() || preempt_state != PREEMPT_NONE) {
+			lck_mtx_unlock(preempt_lock);
+			return false;
+		}
+		Gw(G8_GMU_HOST2GMU_INTR_SET, 1u << 31);   /* OOB GPU clear -> GMU collapses GX via IFPC */
+		gpu_slumbering = true;
+		lck_mtx_unlock(preempt_lock);
+		sleep_ms(15);
+		say("IFPC screen-off slumber entered (gx %08x)\n", rd(gpu + GX_GDSCR_OFFSET));
+		return true;
+	} else {
+		gpu_oob_wake_locked();
+		lck_mtx_unlock(preempt_lock);
+		return true;
+	}
 }

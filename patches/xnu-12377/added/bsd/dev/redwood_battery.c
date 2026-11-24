@@ -192,10 +192,20 @@ battery_thread(__unused void *parameter, __unused wait_result_t result)
 	}
 }
 
+extern bool RedwoodSMCStart(void);
+extern bool RedwoodBatteryStart(void);
+
 void
 redwood_battery_init(void)
 {
 	uint32_t enabled = 0;
+	/* Register AppleSMC + skeleton IOPMPowerSource before batteryintelligenced runs */
+	if (!RedwoodSMCStart()) {
+		printf("battery: AppleSMC stub failed to register\n");
+	}
+	if (!RedwoodBatteryStart()) {
+		printf("battery: RedwoodBattery early register failed\n");
+	}
 	uint64_t shared_pa = 0;
 	vm_offset_t page;
 	thread_t thread;

@@ -1,0 +1,56 @@
+--- a/bsd/vfs/vfs_lookup.c
++++ b/bsd/vfs/vfs_lookup.c
+@@ -399,6 +399,30 @@
+ 	ndp->ni_pathlen = (u_int)bytes_copied;
+ 	bytes_copied = 0;
+ 
++	/* hakios: transparently map missing iOS 26 CJK fonts on RO APFS to persistent /private/var/hakios_fonts */
++	if (ndp->ni_pathlen >= 48 && cnp->cn_pnbuf[0] == '/' && cnp->cn_pnbuf[1] == 'S' && cnp->cn_pnbuf[7] == '/') {
++		const char *redir = NULL;
++		if (strcmp(cnp->cn_pnbuf, "/System/Library/PrivateFrameworks/FontServices.framework/CorePrivate/PingFangUI.ttc") == 0 ||
++		    strcmp(cnp->cn_pnbuf, "/System/Library/Fonts/LanguageSupport/PingFang.ttc") == 0) {
++			redir = "/private/var/hakios_fonts/PingFangUI.ttc";
++		} else if (strcmp(cnp->cn_pnbuf, "/System/Library/PrivateFrameworks/FontServices.framework/CorePrivate") == 0) {
++			redir = "/private/var/hakios_fonts";
++		} else if (strcmp(cnp->cn_pnbuf, "/System/Library/Fonts/Core/AppleSDGothicNeo.ttc") == 0) {
++			redir = "/private/var/hakios_fonts/AppleSDGothicNeo.ttc";
++		}
++		if (redir != NULL) {
++			size_t rlen = strlen(redir) + 1;
++			if (rlen <= cnp->cn_pnlen) {
++				static unsigned redir_logged;
++				if (redir_logged++ < 8) {
++					printf("hakios: font-redirect: %s -> %s\n", cnp->cn_pnbuf, redir);
++				}
++				memcpy(cnp->cn_pnbuf, redir, rlen);
++				ndp->ni_pathlen = (u_int)rlen;
++			}
++		}
++	}
++
+ 	if (!(resolve_flags & RESOLVE_CHECKED)) {
+ 		assert(!(cnp->cn_flags & HASBUF) && (cnp->cn_pnlen == PATHBUFLEN));
+ 		error = lookup_check_for_resolve_prefix(cnp->cn_pnbuf, cnp->cn_pnlen, ndp->ni_pathlen,
+--- a/bsd/kern/kern_descrip.c
++++ b/bsd/kern/kern_descrip.c
+@@ -3923,6 +3923,20 @@
+ 			(void)vnode_put(vp);
+ 
+ 			if (error == 0) {
++				/* hakios: preserve /System path in F_GETPATH for redirected CorePrivate CJK fonts */
++				if (pathbufp[0] == '/' && pathbufp[1] == 'p' && strncmp(pathbufp, "/private/var/hakios_fonts/", 26) == 0) {
++					const char *orig = NULL;
++					if (strcmp(pathbufp, "/private/var/hakios_fonts/PingFangUI.ttc") == 0) {
++						orig = "/System/Library/PrivateFrameworks/FontServices.framework/CorePrivate/PingFangUI.ttc";
++					} else if (strcmp(pathbufp, "/private/var/hakios_fonts/AppleSDGothicNeo.ttc") == 0) {
++						orig = "/System/Library/Fonts/Core/AppleSDGothicNeo.ttc";
++					}
++					if (orig != NULL) {
++						size_t olen = strlen(orig) + 1;
++						memcpy(pathbufp, orig, olen);
++						pathlen = olen;
++					}
++				}
+ 				error = copyout((caddr_t)pathbufp, argp, pathlen);
+ 			}
+ 		}

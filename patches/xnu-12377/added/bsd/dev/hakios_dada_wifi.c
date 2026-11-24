@@ -488,7 +488,7 @@ rails(void)
 		uint32_t mv, nom, mode, top;    /* nom: healthy active nominal (dadawifi_pdc >= 3); top: DT max */
 	} r[] = {
 		{ "ldof3", 1800, 1800, 7, 1800 }, { "ldof2", 1200, 1200, 7, 1200 },
-		{ "smpd4", 876, 920, 0, 1036 },   { "smpf5", 876, 920, 0, 1000 },
+		{ "smpd4", 876, 960, 0, 1036 },   { "smpf5", 876, 920, 0, 1000 },
 		{ "smpg3", 1860, 1900, 0, 2000 }, { "smpi7", 1312, 1328, 0, 1340 },
 		{ "ldok6", 1800, 1800, 7, 1860 },
 	};
@@ -504,8 +504,13 @@ rails(void)
 	 */
 	(void)PE_parse_boot_argn("dadawifi_antshare", &antshare, sizeof(antshare));
 	for (unsigned i = 0; i < sizeof(r) / sizeof(r[0]); i++) {
-		uint32_t mode = r[i].mode != 0 || !more ? r[i].mode : 7;
-		uint32_t mv = top ? r[i].top : (pdc_mode >= 3 ? r[i].nom : r[i].mv);
+		/* On NX789J, force all 4 WCN7860 SMPS rails (smpd4/smpf5/smpg3/smpi7, including 1.9V PA & 1.3V RF)
+		 * to HPM (mode 7) so sustained 5 GHz 80 MHz VHT large-frame bursts cannot droop any RF/PA rail. */
+		uint32_t smps_auto = 0;
+		(void)PE_parse_boot_argn("dadawifi_smps_auto", &smps_auto, sizeof(smps_auto));
+		bool force_hpm = (more || is_nx789j_board()) && !smps_auto;
+		uint32_t mode = r[i].mode != 0 || !force_hpm ? r[i].mode : 7;
+		uint32_t mv = top ? r[i].top : ((pdc_mode >= 3 || is_nx789j_board()) ? r[i].nom : r[i].mv);
 
 		if (strcmp(r[i].name, "ldok6") == 0 && !more && !antshare) {
 			continue;
@@ -2846,6 +2851,8 @@ link_state(const char *after)
  * is a string in it ("... .c:LINE ... assert"). Printed a few seconds after the RDDM event, from the driver's loop. */
 static uint64_t rddm_at;
 static bool rddm_scanned;
+static const uint8_t *rddm_seg0_va;
+static uint64_t rddm_seg0_pa;
 
 /* whether `needle` is in `hay` (the kernel has no strstr) */
 static bool
@@ -2866,11 +2873,33 @@ rddm_scan(void)
 {
 	static const char *const keys[] = { "ssert", ".c:", "FATAL", "atal ", "rror", "xception", "PANIC", "panic" };
 	const char *mem = (const char *)hp.base_va;
-	uint64_t at = 0, start = 0;
+	uint64_t at = 0, start = 0, scan_len = hp.used;
 	unsigned shown = 0, run = 0;
 
-	say("rddm: looking through %llu MB of DMA memory for the firmware's reason\n", hp.used >> 20);
-	for (at = 0; at < hp.used && shown < 40; at++) {
+	if (rddm_seg0_va != NULL) {
+		uint32_t ver = 0, hlen = 0;
+		memcpy(&ver, rddm_seg0_va, 4);
+		memcpy(&hlen, rddm_seg0_va + 4, 4);
+		say("rddm: seg0 pa=%#llx ver=%#x hlen=%#x\n", (unsigned long long)rddm_seg0_pa, ver, hlen);
+		if (ver != 1 || hlen < 0x48 || hlen > 0x400) {
+			say("rddm: seg0 not populated (no RDDM captured); skipping full DMA heap scan\n");
+			return;
+		}
+		{
+			char sfr[128];
+			size_t k = 0;
+			for (size_t j = 0; j < 0x78 && k + 1 < sizeof(sfr); j++) {
+				uint8_t ch = rddm_seg0_va[hlen + j];
+				sfr[k++] = (ch >= 0x20 && ch < 0x7f) ? (char)ch : '.';
+			}
+			sfr[k] = 0;
+			say("rddm: Q6-SFR (+%#x): %s\n", hlen, sfr);
+		}
+		mem = (const char *)rddm_seg0_va;
+		scan_len = 512u << 10;
+	}
+	say("rddm: looking through %llu KiB of DMA memory for the firmware's reason\n", scan_len >> 10);
+	for (at = 0; at < scan_len && shown < 40; at++) {
 		char c = mem[at];
 
 		if (c >= 0x20 && c < 0x7f) {
@@ -2979,7 +3008,7 @@ ol_cpr(const char *line)
 		mv /= 1000;             /* (in microvolts) */
 	}
 	for (unsigned i = 0; i < sizeof(map) / sizeof(map[0]); i++) {
-		uint32_t floor = pdc_mode >= 3 ? map[i].nom : map[i].min;
+		uint32_t floor = (pdc_mode >= 3 || is_nx789j_board()) ? map[i].nom : map[i].min;
 		uint32_t want = mv > map[i].max ? map[i].max : mv;
 		bool raise = want > floor;
 
@@ -3008,7 +3037,8 @@ plat_log(int level __unused, const char *line)
 	/* the lines that come by the dozen and say nothing a run needs: past ~1.4 MB the loader's live log no longer
 	 * comes back at all (runs wifi15, wifi18: only the loader's own 32 KB) */
 	static const char *const chatter[] = { "target_reg ", "bdf download req fixed addr", "bdf download request remaining",
-		"qrtr: data from", "ext irq:", "rx ce pipe ", "WMI chan scan list chan[", "mac channel [" };
+		"qrtr: data from", "ext irq:", "rx ce pipe ", "WMI chan scan list chan[", "mac channel [",
+		"event mgmt rx", "mgmt rx event status" };
 
 	for (size_t k = 0; k < sizeof(chatter) / sizeof(chatter[0]); k++) {
 		if (has(line, chatter[k])) {
@@ -3065,12 +3095,24 @@ plat_dma_alloc(size_t n, uint64_t *bus)
 	void *p = hp_alloc(n, bus);
 
 	if (n >= (256u << 10)) {
+		if (rddm_seg0_va == NULL && n == (512u << 10) && p != NULL) {
+			rddm_seg0_va = (const uint8_t *)p;
+			rddm_seg0_pa = bus ? *bus : 0ULL;
+		}
 		say("dma: %zu bytes at %#llx (%p)\n", n, bus ? *bus : 0ULL, p);
 		wifi_slow(1);
 	}
 	return p;
 }
-static void plat_dma_free(size_t n __unused, void *p, uint64_t bus __unused) { hp_free(p); }
+static void
+plat_dma_free(size_t n __unused, void *p, uint64_t bus __unused)
+{
+	if (p != NULL && (const uint8_t *)p == rddm_seg0_va) {
+		rddm_seg0_va = NULL;
+		rddm_seg0_pa = 0;
+	}
+	hp_free(p);
+}
 
 static uint64_t
 plat_dma_map(void *p, size_t n __unused, int dir __unused)
@@ -3185,10 +3227,32 @@ cfg_read(int off, int size, uint32_t *v)
 	return 0;
 }
 
+static uint32_t
+wifi_mrrs_opt(void)
+{
+	static int32_t cached = -1;
+
+	if (cached < 0) {
+		uint32_t m = 0;
+
+		(void)PE_parse_boot_argn("dadawifi_mrrs", &m, sizeof(m));
+		cached = (int32_t)(m & 7u);
+	}
+	return (uint32_t)cached;
+}
+
 static int
 cfg_write(int off, int size, uint32_t v)
 {
 	uint32_t real = (off & 0x80000000u) ? (uint32_t)cfg_pcie + (off & 0xffff) : (uint32_t)off;
+
+	if (off == (int)0x80000008u && size == 2) {
+		uint32_t m = wifi_mrrs_opt();
+
+		if (m != 0) {
+			v = (v & ~0x7000u) | (m << 12) | 0x1fu;
+		}
+	}
 
 	if (ep_conf == 0 || real + 4 > 0x1000) {
 		return 1;
@@ -3259,6 +3323,23 @@ hakios_dada_wifi_idle_ps(void)
 	return no == 0;
 }
 
+/* 802.11 STA power save (WMI_STA_PS_MODE_ENABLED) after WPA2 authorization:
+ * boot-arg dadawifi_staps=MS (default 200 ms inactivity timeout; 0 disables) */
+int hakios_dada_wifi_sta_ps(void);
+
+int
+hakios_dada_wifi_sta_ps(void)
+{
+	static uint32_t ms_val = 0xffffffffu;
+
+	if (ms_val == 0xffffffffu) {
+		ms_val = 200;
+		(void)PE_parse_boot_argn("dadawifi_staps", &ms_val, sizeof(ms_val));
+		say("ath12k: STA power save timeout %u ms (dadawifi_staps)\n", ms_val);
+	}
+	return (int)ms_val;
+}
+
 /* the hw mode sent at start (tools/mk-ath12k.sh 18): boot-arg dadawifi_hwmode=N, 255 = none (as cld3), default 1 = DBS */
 int hakios_dada_wifi_hw_mode(void);
 
@@ -3283,7 +3364,7 @@ hakios_dada_wifi_sar(void)
 	if (cached < 0) {
 		const char *dev = hakios_soc_device();
 		bool is_nx789j = dev != NULL && strcmp(dev, "nx789j") == 0;
-		uint32_t v = is_nx789j ? 24u : 0u;      /* default 12 dBm (24 half-dBm) on NX789J WCN7860 */
+		uint32_t v = is_nx789j ? 30u : 0u;      /* default 15 dBm (30 half-dBm, qcacld default) on NX789J WCN7860 */
 
 		(void)PE_parse_boot_argn("dadawifi_sar", &v, sizeof(v));
 		cached = (int32_t)v;
@@ -3292,7 +3373,7 @@ hakios_dada_wifi_sar(void)
 	return (int)cached;
 }
 
-/* Maximum negotiated STA channel bandwidth in MHz (boot-arg dadawifi_maxbw=N; default 40 on NX789J WCN7860) */
+/* Maximum negotiated STA channel bandwidth in MHz (boot-arg dadawifi_maxbw=N; default 80 MHz, matching stock Android & piano) */
 int hakios_dada_wifi_max_bw(void);
 
 int
@@ -3301,18 +3382,114 @@ hakios_dada_wifi_max_bw(void)
 	static int32_t cached = -1;
 
 	if (cached < 0) {
-		const char *dev = hakios_soc_device();
-		bool is_nx789j = dev != NULL && strcmp(dev, "nx789j") == 0;
-		uint32_t bw = is_nx789j ? 40u : 80u;
+		uint32_t bw = 80u;
 
 		(void)PE_parse_boot_argn("dadawifi_maxbw", &bw, sizeof(bw));
 		if (bw != 20u && bw != 40u && bw != 80u && bw != 160u) {
-			bw = 40u;
+			bw = 80u;
 		}
 		cached = (int32_t)bw;
 		say("ath12k: max STA channel bandwidth %u MHz (dadawifi_maxbw)\n", bw);
 	}
 	return (int)cached;
+}
+
+/* Maximum negotiated STA spatial streams (boot-arg dadawifi_maxnss=N; default 2, range 1..2) */
+int hakios_dada_wifi_max_nss(void);
+
+int
+hakios_dada_wifi_max_nss(void)
+{
+	static int32_t cached = -1;
+
+	if (cached < 0) {
+		uint32_t nss = 2u;
+
+		(void)PE_parse_boot_argn("dadawifi_maxnss", &nss, sizeof(nss));
+		if (nss < 1u || nss > 2u) {
+			nss = 2u;
+		}
+		cached = (int32_t)nss;
+		say("ath12k: max STA spatial streams %u (dadawifi_maxnss)\n", nss);
+	}
+	return (int)cached;
+}
+
+/* Enable/disable HT (802.11n) & VHT (802.11ac) negotiation for isolation (dadawifi_ht / dadawifi_vht; default 1) */
+int hakios_dada_wifi_ht_en(void);
+
+int
+hakios_dada_wifi_ht_en(void)
+{
+	static int32_t cached = -1;
+
+	if (cached < 0) {
+		uint32_t v = 1u;
+
+		(void)PE_parse_boot_argn("dadawifi_ht", &v, sizeof(v));
+		cached = v != 0 ? 1 : 0;
+		if (!cached) {
+			say("ath12k: HT disabled (dadawifi_ht=0)\n");
+		}
+	}
+	return (int)cached;
+}
+
+int hakios_dada_wifi_vht_en(void);
+
+int
+hakios_dada_wifi_vht_en(void)
+{
+	static int32_t cached = -1;
+
+	if (cached < 0) {
+		uint32_t v = 1u;
+
+		(void)PE_parse_boot_argn("dadawifi_vht", &v, sizeof(v));
+		cached = v != 0 ? 1 : 0;
+		if (!cached) {
+			say("ath12k: VHT disabled (dadawifi_vht=0)\n");
+		}
+	}
+	return (int)cached;
+}
+
+/* Optional: downgrade 5 GHz vdev_start phymode from 11be-eht* to 11ac-vht* (dadawifi_vdev_ac=1; default 0) */
+int hakios_dada_wifi_vdev_ac(void);
+
+int
+hakios_dada_wifi_vdev_ac(void)
+{
+	static int32_t cached = -1;
+
+	if (cached < 0) {
+		uint32_t v = 0u;
+
+		(void)PE_parse_boot_argn("dadawifi_vdev_ac", &v, sizeof(v));
+		cached = v != 0 ? 1 : 0;
+		if (cached) {
+			say("ath12k: 5 GHz vdev_start downgraded to 11ac-vht (dadawifi_vdev_ac=1)\n");
+		}
+	}
+	return (int)cached;
+}
+
+/* Optional: ring-pumped settle in ms after each large (>=400 B) TX frame (dadawifi_tx_pace=MS; default 0) */
+uint32_t hakios_dada_wifi_tx_pace_ms(void);
+
+uint32_t
+hakios_dada_wifi_tx_pace_ms(void)
+{
+	static uint32_t cached = 0xffffffffu;
+
+	if (cached == 0xffffffffu) {
+		cached = 0u;
+		(void)PE_parse_boot_argn("dadawifi_tx_pace", &cached, sizeof(cached));
+		if (cached != 0u) {
+			say("ath12k: large TX frame pacing %u ms (dadawifi_tx_pace)\n", cached);
+		}
+	}
+	return cached;
 }
 
 /* passive scans only (tools/mk-ath12k.sh 20): boot-arg dadawifi_passive=1 */
@@ -3476,8 +3653,21 @@ hakios_dada_wifi_post_hot_rst(void)
 		wr(ep_conf + 0x04, cmd_before | 6u);
 		us(50);
 	}
-	if (cfg_read(0x80000008, 2, &devctl) == 0 && (devctl & 0x7000u) != 0) {
-		(void)cfg_write(0x80000008, 2, devctl & ~0x7000u);
+	if (cfg_read(0x80000008, 2, &devctl) == 0) {
+		uint32_t m = wifi_mrrs_opt();
+
+		if (m != 0) {
+			(void)cfg_write(0x80000008, 2, (devctl & ~0x7000u) | (m << 12) | 0x1fu);
+			/* Match Android msm_pcie_config_controller RC DevCtl (MRRS=4096B + RO/NoSnoop/ErrRpt: 0x581f) */
+			if (ep_dbi != 0) {
+				uint32_t rc = rd(ep_dbi + 0x78);
+
+				wr(ep_dbi + 0x78, (rc & ~0x7000u) | (5u << 12) | 0x81fu);
+			}
+		} else if ((devctl & 0x7000u) != 0) {
+			(void)cfg_write(0x80000008, 2, devctl & ~0x7000u);
+		}
+		(void)cfg_read(0x80000008, 2, &devctl);
 	}
 	(void)PE_parse_boot_argn("dadawifi_ltr", &ltr, sizeof(ltr));
 	if (ltr != 0) {
@@ -3512,6 +3702,36 @@ hakios_dada_wifi_post_hot_rst(void)
  * driven high, which makes the firmware crash and dump (cnss_pci_assert_host_sol); dev SOL (gpio203) watched for its answer.
  * The dump is read by rddm_scan() once MHI says RDDM. True: done (no restart).
  */
+/* Non-destructive read-only hardware state snapshot called once when connected RX/TX goes quiet. */
+void hakios_dada_wifi_quiet_diag(void);
+
+void
+hakios_dada_wifi_quiet_diag(void)
+{
+	uint32_t dev_sol = tlmm != 0 ? (rd(tlmm + 0x1000UL * 203 + 4) & 1u) : 0xffu;
+
+	link_state("quiet-diag");
+	if (ep_mhi != 0) {
+		uint32_t mhist = rd(ep_mhi + 0x48), mhictrl = rd(ep_mhi + 0x38);
+		uint32_t bhi = rd(ep_mhi + 0x28);
+
+		if (bhi >= ep_bar_size || bhi == 0xffffffffu) {
+			bhi = 0x100;
+		}
+		say("quiet-diag: dev_sol=%u rddm_at=%llu mhist=%#x mhictrl=%#x bhi=%#x ee=%#x bhist=%#x err=%#x dbg=%#x %#x %#x\n",
+		    dev_sol, (unsigned long long)rddm_at, mhist, mhictrl, bhi,
+		    rd(ep_mhi + bhi + 0x28), rd(ep_mhi + bhi + 0x2c), rd(ep_mhi + bhi + 0x30),
+		    rd(ep_mhi + bhi + 0x34), rd(ep_mhi + bhi + 0x38), rd(ep_mhi + bhi + 0x3c));
+		if (dev_sol == 1 && !rddm_scanned) {
+			rddm_scanned = true;
+			rddm_scan();
+		}
+	} else {
+		say("quiet-diag: dev_sol=%u rddm_at=%llu (no ep_mhi)\n",
+		    dev_sol, (unsigned long long)rddm_at);
+	}
+}
+
 int hakios_dada_wifi_sol_crash(void);
 
 int
@@ -3524,17 +3744,33 @@ hakios_dada_wifi_sol_crash(void)
 	if (tlmm != 0) {
 		dev_sol = rd(tlmm + 0x1000UL * 203 + 4) & 1;
 	}
+	if (ep_mhi != 0 && ep_dbi != 0) {
+		uint32_t lnk = rd(ep_dbi + DBI_LINK_CONTROL);
+		uint32_t mhist = rd(ep_mhi + 0x48), mhictrl = rd(ep_mhi + 0x38);
+		uint32_t bhi = rd(ep_mhi + 0x28);
+		if (bhi >= ep_bar_size || bhi == 0xffffffffu) {
+			bhi = 0x100;
+		}
+		say("stuck: diag lnk=%#x mhist=%#x mhictrl=%#x bhi=%#x ee=%#x bhist=%#x err=%#x dbg=%#x %#x %#x\n",
+		    lnk, mhist, mhictrl, bhi, rd(ep_mhi + bhi + 0x28), rd(ep_mhi + bhi + 0x2c),
+		    rd(ep_mhi + bhi + 0x30), rd(ep_mhi + bhi + 0x34), rd(ep_mhi + bhi + 0x38), rd(ep_mhi + bhi + 0x3c));
+	}
 	/* Never assert gpio202 (HOST_SOL) unless dadawifi_solrddm=1 is explicitly set:
-	 * asserting HOST_SOL drops PCIe0 link and wedges SM8750 USB DWC3 on NX789J. */
+	 * asserting HOST_SOL drops PCIe0 link and wedges SM8750 USB DWC3 on NX789J.
+	 * Return 2 under dadawifi_norestart=1 so nw_wifi.c skips destructive PCIe/WLAN_EN reset
+	 * and instead safely asks MHI for RDDM via MMIO SYS_ERR (capturing Q6-SFR if FW responds). */
 	if (on == 0 || tlmm == 0) {
 		if (norestart != 0) {
-			say("stuck: skipping destructive live PCIe/MHI reset cycle to keep SoC & USB stable (dadawifi_norestart=1, dev_sol=%u, rddm_at=%llu)\n",
+			say("stuck: skipping destructive live PCIe/MHI reset cycle; requesting safe MMIO RDDM capture (dadawifi_norestart=1, dev_sol=%u, rddm_at=%llu)\n",
 			    dev_sol, (unsigned long long)rddm_at);
-			if (!rddm_scanned && hp.base_va != 0 && hp.used != 0) {
-				rddm_scanned = true;
-				rddm_scan();
+			if (rddm_at != 0) {
+				if (!rddm_scanned && now_ms() - rddm_at > 3000 && hp.base_va != 0 && hp.used != 0) {
+					rddm_scanned = true;
+					rddm_scan();
+				}
+				return 1;
 			}
-			return 1;
+			return 2;
 		}
 		return 0;
 	}
@@ -3612,20 +3848,30 @@ hakios_dada_wifi_no_cbc(void)
 	return no != 0;
 }
 
+uint32_t hakios_dada_wifi_settle_ms(void);
+
+uint32_t
+hakios_dada_wifi_settle_ms(void)
+{
+	static uint32_t settle = 0xffffffffu;
+
+	if (settle == 0xffffffffu) {
+		settle = is_nx789j_board() ? 150u : 0u;
+		(void)PE_parse_boot_argn("dadawifi_settle", &settle, sizeof(settle));
+		if (settle != 0) {
+			say("ath12k: a %u ms ring-pumped settle after each vdev create (dadawifi_settle)\n", settle);
+		}
+	}
+	return settle;
+}
+
 void hakios_dada_wifi_settle(void);
 
 void
 hakios_dada_wifi_settle(void)
 {
-	static uint32_t settle = 0xffffffffu;
+	uint32_t settle = hakios_dada_wifi_settle_ms();
 
-	if (settle == 0xffffffffu) {
-		settle = 0;
-		(void)PE_parse_boot_argn("dadawifi_settle", &settle, sizeof(settle));
-		if (settle != 0) {
-			say("ath12k: a %u ms settle after each vdev create (dadawifi_settle)\n", settle);
-		}
-	}
 	if (settle != 0) {
 		ms(settle);
 	}
@@ -3818,7 +4064,9 @@ driver(void)
 				say("ath12k: the driver's idle pause: %u us (dadawifi_pollus%s)\n", poll_us,
 				    poll_custom ? "" : ", adaptive 6000 us when quiet");
 			}
-			sleep_us_now = (!poll_custom && nw_wifi_stats.stage >= 6 && quiet >= 100) ? 6000u : poll_us;
+			extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
+			bool dark = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
+			sleep_us_now = (!poll_custom && nw_wifi_stats.stage >= 6 && quiet >= 12) ? (dark && quiet >= 18 ? 16000u : 8000u) : poll_us;
 			if (sleep_us_now >= 1000) {
 				ms(sleep_us_now / 1000);
 			} else {
@@ -3827,6 +4075,26 @@ driver(void)
 			quiet += sleep_us_now >= 2000 ? 1 : (i % (2000 / (sleep_us_now ? sleep_us_now : 1)) == 0);
 		} else {
 			quiet = 0;
+		}
+		if (nw_wifi_stats.stage >= 6) {
+			static bool aspm_done;
+			if (!aspm_done) {
+				uint32_t aspm = 0;
+				aspm_done = true;
+				(void)PE_parse_boot_argn("dadawifi_aspm", &aspm, sizeof(aspm));
+				if (aspm >= 1 && ep_dbi != 0 && ep_conf != 0) {
+					if (aspm >= 2) {
+						uint32_t th = is_nx789j_board() ? 0x40960000u : 0x40df0000u;
+						wr(ep_dbi + 0x184, (rd(ep_dbi + 0x184) & 0x0000fff0u) | th | 0xfu);
+						wr(ep_conf + 0x204, (rd(ep_conf + 0x204) & 0x0000fff0u) | th | 0xfu);
+					}
+					/* ASPM L1 only (bit 1 = 2u, clear L0s bit 0 per QCOM SM8750 Linux) */
+					wr(ep_dbi + DBI_LINK_CONTROL, (rd(ep_dbi + DBI_LINK_CONTROL) & ~3u) | 2u);
+					wr(ep_conf + 0x80, (rd(ep_conf + 0x80) & ~3u) | 2u);
+					say("ath12k: post-boot PCIe ASPM (dadawifi_aspm=%u): rp lnkctl %#x l1ss %#x; ep lnkctl %#x l1ss %#x\n",
+					    aspm, rd(ep_dbi + DBI_LINK_CONTROL), rd(ep_dbi + 0x184), rd(ep_conf + 0x80), rd(ep_conf + 0x204));
+				}
+			}
 		}
 		if (nw_wifi_stats.stage != stage_was || nw_wifi_stats.scans != scans_was || (quiet % 1500) == 1499) {
 			say("ath12k: stage %u, scans %u, networks seen %u, error %d; where %llu/%#llx depth %llu\n",
@@ -3870,10 +4138,14 @@ wifi_thread(void *arg, wait_result_t w __unused)
 	 * change the firmware's death at its first radio work: run wifi40, 28 October.)
 	 */
 	{
-		uint32_t cold = 0;
+		uint32_t cold = 0, bten = 0;
 		int apid = spmi_apid(0x58a);
 
+		if (apid >= 0) {
+			pmic_gpio_look("BT_EN before", apid);
+		}
 		(void)PE_parse_boot_argn("dadawifi_coldms", &cold, sizeof(cold));
+		(void)PE_parse_boot_argn("dadawifi_bten", &bten, sizeof(bten));
 		if (cold != 0 && stage >= 2) {
 			pin(PIN_WLAN_EN, 1u | 7u << 6 | 1u << 9, 0);
 			if (apid >= 0) {
@@ -3883,6 +4155,15 @@ wifi_thread(void *arg, wait_result_t w __unused)
 			}
 			say("the chip held off (WLAN_EN and BT_EN low) for %u ms\n", cold);
 			ms(cold);
+		}
+		if (bten != 0 && apid >= 0 && stage >= 2) {
+			(void)spmi_write8(apid, 0x40, 1);                       /* BT_EN: digital output */
+			(void)spmi_write8(apid, 0x41, 0);                       /* power source 0 */
+			(void)spmi_write8(apid, 0x42, 5);                       /* no pull */
+			(void)spmi_write8(apid, 0x44, 0x80);                    /* output high */
+			(void)spmi_write8(apid, 0x46, 0x80);                    /* enable */
+			ms(20);
+			pmic_gpio_look("BT_EN after (dadawifi_bten)", apid);
 		}
 	}
 	{

@@ -130,6 +130,27 @@ ALLOWED_PRIOR_A = {
         '785bd529d4df0ed72e79ac5778a26ef78c11fa7fc223482c5735bf554f037188',  # hakios stage2 trial-67 vendor_boot.img
         '2b670745cab4b9dfd0a6c721bf2805e9ca05cb0e6bb06b6f07efab1e928adfa5',  # hakios stage2 trial-68 vendor_boot.img
         '74b00e06ca70a3ca1cf8dc17a0207aeb7ccf58372024dadd6c50b753cc6b0b4d',  # hakios stage2 trial-69 vendor_boot.img
+        '6c48791f1f8531cf5298360051b1e54afbce42564c92b491afb73e393f625cc7',  # hakios stage2 trial-70 vendor_boot.img
+        '1a7c1d2e909cd811ec42f1eb65f2572dd4965640aae8d049b0347c12261d8470',  # hakios stage2 trial-71 vendor_boot.img
+        '20ded698f3cfda14a5a5fde149aa35ad35ec1f998003eebc1a0d8eb10ae43bc6',  # hakios stage2 trial-72 vendor_boot.img
+        'b5d02bd4c0132d64508fc46d3076c99d5ce0371bc3212549a69142b37e34aef8',  # hakios stage2 trial-73 vendor_boot.img
+        '0a113c36adf2dbdaeffee5b21950182ff148a0612b81bedb5e564a738b10dbb2',  # hakios stage2 trial-74 vendor_boot.img
+        '9bb4180b01a144cd2ca5bcd519aa6c2d6134c65db9883e009eca7bf4a26a2015',  # hakios stage2 trial-75 vendor_boot.img
+        '5a938eacdeb380829e883554769d3b17bc538338b83e709cc7edf7eb6bf73102',  # hakios stage2 trial-76 vendor_boot.img
+        '13731312ede240d264331b5c532e379a0eb29c6d04f417d34db00ebb970d1aea',  # hakios stage2 trial-77 vendor_boot.img
+        '309cc4c87c6523c30a16a7b2c989ff89f43326ab210f62eb7b59a6d42ab440fc',  # hakios stage2 trial-78 vendor_boot.img
+        '4dc941d23509bac1975c2428ea8d4079e9136e1ff83f1b4b7ed5aaa9d6299748',  # hakios stage2 trial-79 vendor_boot.img
+        '5b13cc9eb4a3b46f0eb5c029acc9a6b9ce80d12c257a415b3f0e4bc49bf7f575',  # hakios stage2 trial-80 vendor_boot.img
+        'd4041d305c5dee407f59ad2aa8a56b8d402349b0e10c9e2c456fb4da53c4ad6e',  # hakios stage2 trial-81 vendor_boot.img
+        '0f01dc47261acd04c33e70effb662f3fbd2ca391ae37dcc3cbc14840518c8bbc',  # hakios stage2 trial-82 vendor_boot.img
+        '93fa146039eb244ce48ad92a507fbcccb3c6774272e3795844aa4e0a82214f3d',  # hakios stage2 trial-83 vendor_boot.img
+        '6f3e548e53e9919999106b51052c52522f868e4e0f1350369125b401209442c8',  # hakios stage2 trial-84 vendor_boot.img
+        'a42a8593c9418903a31876b0e9d8045aaf6ba943cae62e0c5f09e66a1eff98b8',  # hakios stage2 trial-85 vendor_boot.img
+        '71da61ced870a05ca6985d6e9da93d93b153e5a7daa1eb1dc170ddb7142d2c9e',  # hakios stage2 trial-86 vendor_boot.img
+        'd4f0c23a8e22646333496d29c9de258b6015edaa46a5fb1769596122a28b9e49',  # hakios stage2 trial-87 vendor_boot.img
+        'f3e983fc1a2fb36c6151a9a026b03f33444af466081ef4f513fe6aaff399c3eb',  # hakios stage2 trial-88 vendor_boot.img
+        'c0e9714d42db6d82fcf6a8b75587f6d036acd2a67f1880f603f0c8c0b2d1eefd',  # hakios stage2 trial-89 vendor_boot.img
+        '43d3e16ed1826dbc1d99761a8fa717ea5d48e322ab4f364ccd9fa69058f83006',  # hakios stage2 trial-90 vendor_boot.img
     },
 }
 

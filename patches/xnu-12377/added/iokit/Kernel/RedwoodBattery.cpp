@@ -42,6 +42,7 @@ struct redwood_battery_state {
 };
 
 extern "C" void RedwoodBatteryReport(const void * state, unsigned size);
+extern "C" bool RedwoodBatteryStart(void);
 
 class RedwoodBattery : public IOPMPowerSource
 {
@@ -49,11 +50,13 @@ class RedwoodBattery : public IOPMPowerSource
 
 public:
 	void report(const struct redwood_battery_state * b);
+	void placeholders(void);
 
 private:
 	void number(const char * key, long long value);
 	void flag(const char * key, bool value);
 	void object(const char * key, OSObject * value);
+	void dicts(int32_t cycles);
 };
 
 OSDefineMetaClassAndStructors(RedwoodBattery, IOPMPowerSource);
@@ -113,6 +116,34 @@ family_code(int usb_type)
 }
 
 void
+RedwoodBattery::dicts(int32_t cycles)
+{
+	OSDictionary * battData = OSDictionary::withCapacity(4);
+	OSDictionary * lifetime = OSDictionary::withCapacity(3);
+	OSDictionary * chargerData = OSDictionary::withCapacity(2);
+	if (battData != NULL && lifetime != NULL && chargerData != NULL) {
+		OSNumber * n;
+		if (cycles > 0 &&
+		    (n = OSNumber::withNumber((unsigned long long) cycles, 32)) != NULL) {
+			battData->setObject("CycleCount", n);
+			n->release();
+		}
+		battData->setObject("LifetimeData", lifetime);
+		object("BatteryData", battData);
+		object("ChargerData", chargerData);
+	}
+	OSSafeReleaseNULL(battData);
+	OSSafeReleaseNULL(lifetime);
+	OSSafeReleaseNULL(chargerData);
+}
+
+void
+RedwoodBattery::placeholders(void)
+{
+	dicts(0);
+}
+
+void
 RedwoodBattery::report(const struct redwood_battery_state * b)
 {
 	int percent = (b->percent_hundredths + 50) / 100;
@@ -144,6 +175,7 @@ RedwoodBattery::report(const struct redwood_battery_state * b)
 	if (b->cycles > 0) {
 		setCycleCount((unsigned) b->cycles);
 	}
+	dicts(b->cycles);
 
 	if (b->external) {
 		OSDictionary * adapter = OSDictionary::withCapacity(6);
@@ -185,12 +217,44 @@ RedwoodBattery::report(const struct redwood_battery_state * b)
 	updateStatus();
 }
 
-/* With every reading of the battery (bsd/dev/redwood_battery.c); the first one makes the service. One caller at a time. */
+static RedwoodBattery *
+make_service(void)
+{
+	RedwoodBattery * made = OSTypeAlloc(RedwoodBattery);
+	IOService * platform = IOService::getPlatform();
+
+	if (platform == NULL || made == NULL || !made->init()) {
+		OSSafeReleaseNULL(made);
+		return NULL;
+	}
+	made->placeholders();
+	if (!made->attach(platform)) {
+		made->release();
+		return NULL;
+	}
+	made->setName("RedwoodBattery");
+	if (!made->start(platform)) {
+		made->detach(platform);
+		made->release();
+		return NULL;
+	}
+	made->registerService();
+	return made;
+}
+
+bool
+RedwoodBatteryStart(void)
+{
+	if (battery == NULL) {
+		battery = make_service();
+	}
+	return battery != NULL;
+}
+
 void
 RedwoodBatteryReport(const void * state, unsigned size)
 {
 	const struct redwood_battery_state * b = (const struct redwood_battery_state *) state;
-	IOService * platform;
 
 	if (size != sizeof(struct redwood_battery_state) || b->size != sizeof(struct redwood_battery_state)) {
 		static bool said;
@@ -202,29 +266,14 @@ RedwoodBatteryReport(const void * state, unsigned size)
 		}
 		return;
 	}
-	if (battery == NULL) {
-		RedwoodBattery * made = OSTypeAlloc(RedwoodBattery);
-
-		if ((platform = IOService::getPlatform()) == NULL || made == NULL || !made->init()) {
-			OSSafeReleaseNULL(made);
-			return;
-		}
-		made->report(b);        /* (the properties are there before anybody finds the service) */
-		if (!made->attach(platform)) {
-			made->release();
-			return;
-		}
-		made->setName("RedwoodBattery");
-		if (!made->start(platform)) {
-			made->detach(platform);
-			made->release();
-			return;
-		}
-		made->registerService();
-		battery = made;
-		IOLog("RedwoodBattery: the battery's power source is up: %d%%, %s\n", (b->percent_hundredths + 50) / 100,
-		    b->external ? (b->status == 1 ? "charging" : "on a charger, not charging") : "not on a charger");
+	if (battery == NULL && !RedwoodBatteryStart()) {
 		return;
 	}
 	battery->report(b);
+	static bool announced;
+	if (!announced) {
+		announced = true;
+		IOLog("RedwoodBattery: the battery's power source is up: %d%%, %s\n", (b->percent_hundredths + 50) / 100,
+		    b->external ? (b->status == 1 ? "charging" : "on a charger, not charging") : "not on a charger");
+	}
 }

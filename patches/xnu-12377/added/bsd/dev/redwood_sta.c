@@ -32,6 +32,7 @@ extern void thread_set_thread_name(thread_t thread, const char *name);
 
 #define HEARD_MOST      128
 #define CHANNELS_MOST   96
+#define ASKED_SCANS_CAP 8
 
 static LCK_GRP_DECLARE(sta_lock_group, "redwood-sta");
 static LCK_MTX_DECLARE(sta_lock, &sta_lock_group);
@@ -43,9 +44,11 @@ static unsigned sta_reads;                      /* ... and so many others are in
 static bool sta_on;                             /* the radio's power, as last asked for */
 
 /* what has been asked for and not begun */
-static bool asked_power, asked_power_on, asked_scan, asked_join, asked_leave;
-static struct redwood_sta_scan asked_scan_what;
+static bool asked_power, asked_power_on, asked_join, asked_leave;
+static struct redwood_sta_scan asked_scans[ASKED_SCANS_CAP];
+static unsigned asked_scans_head, asked_scans_count;
 static struct redwood_sta_join asked_join_what;
+static bool power_report_pending;               /* the "radio on" event, held until the standing join it asked for is done */
 static struct redwood_sta_join standing;        /* the network joined whenever the radio comes on (ssid_length 0: none) */
 static struct redwood_sta_join fallback;        /* ... as it was before a join that has not come through yet */
 
@@ -76,7 +79,7 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 		int error = 0;
 
 		lck_mtx_lock(&sta_lock);
-		while (sta_ops == NULL || !(asked_power || asked_leave || asked_join || asked_scan)) {
+		while (sta_ops == NULL || !(asked_power || asked_leave || asked_join || asked_scans_count != 0)) {
 			lck_mtx_sleep(&sta_lock, LCK_SLEEP_DEFAULT, (event_t)&sta_ops, THREAD_UNINT);
 		}
 		ops = sta_ops;
@@ -95,8 +98,9 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			asked_join = false;
 		} else {
 			do_scan = true;
-			scan = asked_scan_what;
-			asked_scan = false;
+			scan = asked_scans[asked_scans_head];
+			asked_scans_head = (asked_scans_head + 1) % ASKED_SCANS_CAP;
+			asked_scans_count--;
 		}
 		sta_calls = true;
 		lck_mtx_unlock(&sta_lock);
@@ -114,19 +118,35 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			if (!power_on && was_joined) {
 				redwood_apple80211_event(REDWOOD_STA_LINK, 0);
 			}
-			redwood_apple80211_event(REDWOOD_STA_POWER, error == 0 ? power_on : !power_on);
 			lck_mtx_lock(&sta_lock);
-			if (error == 0 && power_on && standing.ssid_length != 0 && !asked_join) {
+			bool defer = error == 0 && power_on && !was_joined && standing.ssid_length != 0 && !asked_join;
+			if (defer) {
+				/* wifid enumerates the device the moment "power on" arrives: hold it until the
+				 * standing join it triggers is done, so the enumeration finds the network. */
 				asked_join_what = standing;
 				asked_join = true;
+				power_report_pending = true;
 			}
 			lck_mtx_unlock(&sta_lock);
+			if (!defer) {
+				redwood_apple80211_event(REDWOOD_STA_POWER, error == 0 ? power_on : !power_on);
+			}
+			if (error == 0 && power_on && was_joined) {
+				redwood_apple80211_event(REDWOOD_STA_LINK, 1);
+			}
 		} else if (leave) {
 			ops->leave();
 			redwood_apple80211_event(REDWOOD_STA_LINK, 0);
 		} else if (do_join) {
 			error = ops->join(&join);
 			bzero(&join, sizeof(join));
+			lck_mtx_lock(&sta_lock);
+			bool report_power = power_report_pending && sta_on;
+			power_report_pending = false;
+			lck_mtx_unlock(&sta_lock);
+			if (report_power) {
+				redwood_apple80211_event(REDWOOD_STA_POWER, 1);
+			}
 			redwood_apple80211_event(REDWOOD_STA_JOIN_DONE, error);
 			if (error == 0) {
 				redwood_apple80211_event(REDWOOD_STA_LINK, 1);
@@ -165,7 +185,9 @@ redwood_sta_attach(const struct redwood_sta_ops *ops)
 	if (ops == NULL) {
 		lck_mtx_lock(&sta_lock);
 		sta_ops = NULL;
-		asked_power = asked_scan = asked_join = asked_leave = false;
+		asked_power = asked_join = asked_leave = false;
+		power_report_pending = false;
+		asked_scans_head = asked_scans_count = 0;
 		while (sta_calls || sta_reads != 0) {
 			lck_mtx_sleep(&sta_lock, LCK_SLEEP_DEFAULT, (event_t)&sta_calls, THREAD_UNINT);
 		}
@@ -247,7 +269,7 @@ redwood_sta_busy(void)
 	bool busy;
 
 	lck_mtx_lock(&sta_lock);
-	busy = sta_ops != NULL && (sta_calls || asked_power || asked_leave || asked_join || asked_scan);
+	busy = sta_ops != NULL && (sta_calls || asked_power || asked_leave || asked_join || asked_scans_count != 0);
 	lck_mtx_unlock(&sta_lock);
 	return busy;
 }
@@ -264,7 +286,9 @@ redwood_sta_ask_power(bool on)
 	asked_power = true;
 	asked_power_on = on;
 	if (!on) {
-		asked_scan = asked_join = asked_leave = false;
+		asked_join = asked_leave = false;
+		asked_scans_head = asked_scans_count = 0;
+		power_report_pending = false;           /* the join never runs; "power off" is said on its own */
 	}
 	lck_mtx_unlock(&sta_lock);
 	thread_wakeup((event_t)&sta_ops);
@@ -279,8 +303,12 @@ redwood_sta_ask_scan(const struct redwood_sta_scan *what)
 		lck_mtx_unlock(&sta_lock);
 		return sta_ops == NULL ? ENXIO : ENETDOWN;
 	}
-	asked_scan_what = *what;
-	asked_scan = true;
+	if (asked_scans_count == ASKED_SCANS_CAP) {
+		asked_scans_head = (asked_scans_head + 1) % ASKED_SCANS_CAP;
+		asked_scans_count--;
+	}
+	asked_scans[(asked_scans_head + asked_scans_count) % ASKED_SCANS_CAP] = *what;
+	asked_scans_count++;
 	lck_mtx_unlock(&sta_lock);
 	thread_wakeup((event_t)&sta_ops);
 	return 0;
@@ -331,7 +359,12 @@ redwood_sta_ask_leave(void)
 	asked_join = false;
 	bzero(&asked_join_what, sizeof(asked_join_what));
 	bzero(&fallback, sizeof(fallback));
+	bool flush_power = power_report_pending;
+	power_report_pending = false;
 	lck_mtx_unlock(&sta_lock);
+	if (flush_power) {
+		redwood_apple80211_event(REDWOOD_STA_POWER, 1); /* the radio stays on; "power on" can no longer wait for a join */
+	}
 	thread_wakeup((event_t)&sta_ops);
 	return 0;
 }

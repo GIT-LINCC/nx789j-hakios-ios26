@@ -50,6 +50,8 @@ bool hakios_dada_scanout_show(uint32_t stride, uint32_t w, uint32_t h);
 void hakios_dada_scanout_panel(void);
 void hakios_dada_scanout_end(uint8_t * fb, uint32_t row_bytes);
 bool hakios_dada_scanout_active(const volatile uint8_t ** pixels, uint32_t * width, uint32_t * height, uint32_t * stride);
+bool hakios_dada_panel_power(bool on);
+bool hakios_dada_panel_is_off(void);
 uint64_t kvtophys(vm_offset_t va);
 }
 /* hakios: once user space owns the console the kernel's IOLog reaches no log we can read: say it in the loader's */
@@ -1633,8 +1635,9 @@ IOMobileFramebufferUserClient::armVSync(void)
 {
 	uint64_t period, now = mach_absolute_time();
 
-	/* one refresh after the last, not after whenever we got round to this: the rate does not drift */
-	nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &period);
+	/* one refresh after the last; pace down to 2 Hz while the OLED panel is off to eliminate 120 Hz wakeups */
+	uint32_t hz = hakios_dada_panel_is_off() ? 2u : refreshHz();
+	nanoseconds_to_absolutetime(NSEC_PER_SEC / hz, &period);
 	fVSyncTime += period;
 	if (fVSyncTime <= now || fVSyncTime > now + 2 * period) {
 		fVSyncTime = now + period;
@@ -1769,10 +1772,23 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 			    args->scalarInputCount > 1 ? in[1] : 0, args->scalarInputCount > 2 ? in[2] : 0, micros(mach_absolute_time()));
 		}
 		return kIOReturnSuccess;
+	case kFBMethodRequestPowerChange:               /* in: 0 the display off (lock), else on (backboardd) */
+		if (fOwner->fScan && args->scalarInputCount >= 1) {
+			bool on = in[0] != 0;
+			(void) hakios_dada_panel_power(on);
+			if (on) {
+				IOLockLock(fLock);
+				if (fVSyncRunning && !fClosed) {
+					fVSyncTime = 0;
+					armVSync();
+				}
+				IOLockUnlock(fLock);
+			}
+		}
+		return kIOReturnSuccess;
 	case kFBMethodSwapSignal:
 	case kFBMethodSwapCancel:
 	case kFBMethodSwapCancelAll:
-	case kFBMethodRequestPowerChange:
 	case kFBMethodChangeFrameInfo:
 		return kIOReturnSuccess;
 

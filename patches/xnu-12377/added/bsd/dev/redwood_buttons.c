@@ -536,7 +536,11 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 			printf("buttons: more than half of %llu reads have failed: giving up\n", bus.reads);
 			break;
 		}
-		delay_for_interval(POLL_MS, NSEC_PER_MSEC);
+		{
+			extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
+			uint32_t pause_ms = (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off()) ? 60u : 25u;
+			delay_for_interval(pause_ms, NSEC_PER_MSEC);
+		}
 	}
 out:
 	if (steps < 5) {

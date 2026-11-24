@@ -335,7 +335,23 @@ sta_scan(const struct redwood_sta_scan *what)
 		nw_wifi_status_get(&s);
 	}
 	if (have > 0) {
-		/* Joining or first 15 s of a link: stay on channel so EAPOL 4-way handshake and DHCP are never dropped. */
+		static int32_t assoc_scan = -1;
+
+		if (assoc_scan < 0) {
+			uint32_t v = 0;
+
+			(void)PE_parse_boot_argn("dadawifi_assocscan", &v, sizeof(v));
+			assoc_scan = v != 0 ? 1 : 0;
+		}
+		/*
+		 * While joining or associated on WCN7860 (peach), stay on home channel and answer from cached BSS
+		 * entries unless dadawifi_assocscan=1: off-channel multi-PHY scans while arvif->is_up drop EAPOL/DHCP
+		 * frames and can wedge WCN7860 TX queues (-108, dev_sol=0; kettlelinux 1422-1423).
+		 */
+		if (s.state >= NW_STA_AUTH && !assoc_scan) {
+			ms(60);
+			return 0;
+		}
 		if (s.state >= NW_STA_AUTH && (s.state != NW_STA_UP || now - link_up_ms < 15000)) {
 			ms(80);
 			return 0;

@@ -25,6 +25,7 @@
  * dadascan=2, the look alone; dadascan=3, the clocks alone.
  */
 #include <kern/clock.h>
+#include <kern/locks.h>
 #include <kern/startup.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
@@ -33,6 +34,7 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 
+#include "hakios_soc.h"         /* which phone is this (the panel commands below are nx789j's) */
 #define say(...) redwood_tl("ddpu: " __VA_ARGS__)
 extern void redwood_tl(const char *format, ...) __printflike(1, 2);
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -300,13 +302,23 @@ intf1_measure_100ms(void)
 	return dpu(INTF(1) + INTF_FRAME_COUNT) - f0;
 }
 
+/*
+ * One DCS write through the DSI controller's command DMA fed from the test-pattern FIFO (Qualcomm's
+ * dsi_ctrl_hw_cmn_kickoff_fifo_command): words in Linux's msm_dsi dsi_cmd_dma_add() layout -- header bytes
+ * {WC/data0, WC hi/data1, DT, flags: 0x80 last, 0x40 long} then the payload, padded with 0xff.
+ * N = 1: a DCS short write without parameter (DT 0x05, the stock panel's "05 01 .. 01 28"); N = 2 or 3: a DCS long
+ * write (DT 0x39, as the stock panel's "39 01 .. 03 51 hi lo").
+ */
 static int
-nx789j_dsi_send_dcs2(vm_offset_t dsi, uint8_t reg, uint8_t val)
+nx789j_dsi_send_dcs(vm_offset_t dsi, const uint8_t *bytes, unsigned count)
 {
 	const uint32_t enable_mask = 0xa222aa02u;
 	uint32_t dma, dma1, length, enables;
 	unsigned n;
 
+	if (count == 0 || count > 3) {
+		return -22;
+	}
 	if ((rd(dsi + 0x04) & 1u) == 0 || rd(dsi + 0x15c) != 0) {
 		return -19;
 	}
@@ -322,11 +334,21 @@ nx789j_dsi_send_dcs2(vm_offset_t dsi, uint8_t reg, uint8_t val)
 	enables = rd(dsi + 0x110) & enable_mask;
 	wr(dsi + 0x110, enables | 1u);
 	wr(dsi + 0x15c, 0x30006u);
-	wr(dsi + 0x17c, 0xc0390002u);
-	wr(dsi + 0x17c, 0xffff0000u | ((uint32_t)val << 8) | (uint32_t)reg);
+	if (count == 1) {
+		wr(dsi + 0x17c, 0x80050000u | (uint32_t)bytes[0]);
+	} else {
+		uint32_t payload = 0xffffffffu;
+
+		for (unsigned k = 0; k < count; k++) {
+			payload &= ~(0xffu << (8 * k));
+			payload |= (uint32_t)bytes[k] << (8 * k);
+		}
+		wr(dsi + 0x17c, 0xc0390000u | count);
+		wr(dsi + 0x17c, payload);
+	}
 	wr(dsi + 0x3c, (dma & ~0xc0000000u) | 0x14000000u);
 	wr(dsi + 0x390, dma1 & ~2u);
-	wr(dsi + 0x4c, 8u);
+	wr(dsi + 0x4c, count == 1 ? 4u : 8u);
 	wr(dsi + 0x90, 1u);
 	for (n = 0; n < 5000 && (rd(dsi + 0x110) & 1u) == 0; n++) {
 		delay(10);
@@ -343,6 +365,14 @@ nx789j_dsi_send_dcs2(vm_offset_t dsi, uint8_t reg, uint8_t val)
 	wr(dsi + 0x390, dma1);
 	wr(dsi + 0x4c, length);
 	return 0;
+}
+
+static int
+nx789j_dsi_send_dcs2(vm_offset_t dsi, uint8_t reg, uint8_t val)
+{
+	const uint8_t b[2] = { reg, val };
+
+	return nx789j_dsi_send_dcs(dsi, b, 2);
 }
 
 static const uint8_t nx789j_120hz_cmds[72][2] = {
@@ -452,6 +482,161 @@ nx789j_configure_refresh(void)
 	}
 }
 
+/* ---- the panel's own power and brightness (nx789j) ---------------------------------------------------------------- */
+
+/*
+ * Nothing here ever told the panel anything but the 120 Hz switch: it stayed lit at whatever brightness the boot loader
+ * left (no DCS 0x51), and when iOS turned the display off (backboardd: IOMobileFramebuffer selector 12, 0 on lock, 1 on
+ * wake) the panel kept emitting -- the OLED is the largest single consumer of an idle phone (Android, same cable: screen
+ * off 0.82 W, on at 43 % 1.33 W; iOS trial-77 idle 3.9 W).
+ *
+ *   nx789j_bl=DBV   (0: leave the loader's) the panel's brightness (DCS 0x51, two bytes, high first: the stock panel's
+ *                   qcom,mdss-dsi-bl-inverted-dbv, "39 01 .. 03 51 hi lo"), set once the display is ours and again at
+ *                   each wake; at most 0xdbb, the stock panel's qcom,mdss-dsi-bl-max-level (Android 43 % ~ 0x5ec).
+ *   fb_power=0      iOS's display power requests ignored, as before (default 1: DCS 0x28 display off / 0x29 on, the
+ *                   stock panel's lp1/nolp commands without the doze mode; the panel keeps its RAM and the DPU's
+ *                   autorefresh runs on, so a wake is one command and nothing has to be restarted).
+ *
+ * The commands go as the 120 Hz switch's do: INTF1's autorefresh paused for the transfer (well under a millisecond),
+ * page 0 (fe 00) first.
+ */
+static LCK_GRP_DECLARE(panel_group, "dada panel");
+static LCK_MTX_DECLARE(panel_lock, &panel_group);
+static vm_offset_t panel_dsi;
+static uint32_t panel_bl;               /* the DBV asked for (nx789j_bl), 0: never set */
+static bool panel_off, panel_ours;
+static uint32_t panel_saved_ar;
+static TUNABLE(uint32_t, panel_power_on, "fb_power", 1);
+
+#define NX789J_BL_MAX           0xdbbu
+
+/* COUNT commands {length, bytes...}, autorefresh paused around them (or kept paused if keep_paused); 0 or error */
+static int
+panel_dcs_ex(const uint8_t (*cmds)[4], unsigned count, bool keep_paused)
+{
+	uint32_t i = INTF(1), ar;
+	int rc = 0;
+
+	if (sc.mdss == 0) {
+		return -19;
+	}
+	if (panel_dsi == 0) {
+		panel_dsi = ml_io_map(DSI0_PHYS, DSI0_SIZE);
+		if (panel_dsi == 0) {
+			return -12;
+		}
+	}
+	ar = dpu(i + INTF_TEAR_AUTOREFRESH_CONFIG);
+	if (ar & 0x80000000u) {
+		panel_saved_ar = ar;
+		wr(sc.mdss + i + INTF_TEAR_AUTOREFRESH_CONFIG, ar & ~0x80000000u);
+	}
+	for (unsigned w = 0; w < 4000 && (rd(panel_dsi + 0x08) & 6u) != 0; w++) {
+		delay(10);
+	}
+	for (unsigned k = 0; k < count && rc == 0; k++) {
+		rc = nx789j_dsi_send_dcs(panel_dsi, &cmds[k][1], cmds[k][0]);
+		delay(20);
+	}
+	if (!keep_paused) {
+		uint32_t restore = (ar & 0x80000000u) ? ar : panel_saved_ar;
+		if (restore & 0x80000000u) {
+			wr(sc.mdss + i + INTF_TEAR_AUTOREFRESH_CONFIG, restore);
+		}
+	}
+	return rc;
+}
+
+static int
+panel_dcs(const uint8_t (*cmds)[4], unsigned count)
+{
+	return panel_dcs_ex(cmds, count, panel_off);
+}
+
+static int
+panel_brightness_locked(uint32_t dbv)
+{
+	const uint8_t cmds[2][4] = { { 2, 0xfe, 0x00 }, { 3, 0x51, (uint8_t)(dbv >> 8), (uint8_t)dbv } };
+
+	return panel_dcs(cmds, 2);
+}
+
+/* once the display is ours (hakios_dada_scanout_init): the brightness asked for */
+static void
+panel_init(void)
+{
+	uint32_t dbv = 0;
+
+	panel_ours = hakios_soc_device() != NULL && strcmp(hakios_soc_device(), "nx789j") == 0;
+	if (!panel_ours) {
+		return;
+	}
+	if (PE_parse_boot_argn("nx789j_bl", &dbv, sizeof(dbv)) && dbv != 0) {
+		int rc;
+
+		panel_bl = MIN(dbv, NX789J_BL_MAX);
+		lck_mtx_lock(&panel_lock);
+		rc = panel_brightness_locked(panel_bl);
+		lck_mtx_unlock(&panel_lock);
+		say("panel: brightness DBV %u (%#x) of %#x (nx789j_bl): %d\n", panel_bl, panel_bl, NX789J_BL_MAX, rc);
+	}
+	say("panel: display power requests from iOS %s (fb_power=%u)\n", panel_power_on ? "followed" : "ignored", panel_power_on);
+}
+
+/*
+ * iOS's display power (MiniIOMobileFramebuffer, selector 12: in[0] 0 off, else on). True when the panel was told (or
+ * already was so).
+ */
+bool hakios_dada_panel_is_off(void);
+bool
+hakios_dada_panel_is_off(void)
+{
+	return panel_off;
+}
+
+bool hakios_dada_panel_power(bool on);
+bool
+hakios_dada_panel_power(bool on)
+{
+	static const uint8_t off_cmds[2][4] = { { 2, 0xfe, 0x00 }, { 1, 0x28 } };
+	static const uint8_t on_cmds[2][4] = { { 2, 0xfe, 0x00 }, { 1, 0x29 } };
+	int rc;
+
+	if (!sc.ready || !panel_ours || panel_power_on == 0) {
+		return false;
+	}
+	lck_mtx_lock(&panel_lock);
+	if (panel_off == !on) {
+		lck_mtx_unlock(&panel_lock);
+		return true;
+	}
+	if (on) {
+		rc = panel_dcs_ex(on_cmds, 2, false);
+		if (rc == 0 && panel_bl != 0) {
+			const uint8_t bcmds[2][4] = { { 2, 0xfe, 0x00 }, { 3, 0x51, (uint8_t)(panel_bl >> 8), (uint8_t)panel_bl } };
+			(void)panel_dcs_ex(bcmds, 2, false);
+		}
+	} else {
+		/* Pause INTF1 120 Hz autorefresh while screen is dark: eliminates 1.57 GB/s DPU DRAM DMA & DSI HS bursts */
+		rc = panel_dcs_ex(off_cmds, 2, true);
+	}
+	if (rc == 0) {
+		panel_off = !on;
+	} else if (on) {
+		/* never leave it dark: once more, then as a long write (DT 0x39, 0x29 and a parameter the panel ignores) */
+		static const uint8_t on_long[1][4] = { { 2, 0x29, 0x00 } };
+
+		rc = panel_dcs_ex(on_cmds, 2, false);
+		if (rc != 0) {
+			rc = panel_dcs_ex(on_long, 1, false);
+		}
+		panel_off = false;
+	}
+	lck_mtx_unlock(&panel_lock);
+	say("panel: display %s (iOS asked): %d\n", on ? "on" : "off", rc);
+	return rc == 0;
+}
+
 int hakios_dada_scanout_init(uint64_t fb, uint32_t panel_w, uint32_t panel_h, uint32_t row_bytes, uint32_t frame_bytes);
 int
 hakios_dada_scanout_init(uint64_t fb, uint32_t panel_w, uint32_t panel_h, uint32_t row_bytes, uint32_t frame_bytes)
@@ -545,6 +730,7 @@ hakios_dada_scanout_init(uint64_t fb, uint32_t panel_w, uint32_t panel_h, uint32
 	sc.shown = -1;
 	sc.on_panel = true;
 	sc.ready = true;
+	panel_init();
 	return 0;
 }
 
@@ -664,6 +850,9 @@ hakios_dada_scanout_active(const volatile uint8_t **pixels, uint32_t *width, uin
 void
 hakios_dada_scanout_end(uint8_t *fb, uint32_t row_bytes)
 {
+	if (panel_off) {
+		(void)hakios_dada_panel_power(true);    /* (the loader's menu and the next kernel need a lit panel) */
+	}
 	if (!sc.ready || sc.on_panel || sc.shown < 0) {
 		if (sc.mdss != 0 && sc.tear_modified) {
 			uint32_t i = INTF(1);
