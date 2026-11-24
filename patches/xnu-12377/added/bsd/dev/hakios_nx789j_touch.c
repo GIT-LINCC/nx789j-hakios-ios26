@@ -89,6 +89,8 @@ sleep_ms(uint32_t ms)
 #define TLMM_SIZE               0x102000UL
 #define GPIO_CFG(n)             (tlmm + 0x1000UL * (n))         /* [1:0] pull, [5:2] function, [8:6] drive, [9] output */
 #define GPIO_IO(n)              (tlmm + 0x1000UL * (n) + 4)     /* bit 0 in, bit 1 out */
+#define GPIO_INTR_CFG(n)        (tlmm + 0x1000UL * (n) + 8)     /* [0] enable, [1] polarity, [3:2] detect (2=neg edge), [4] raw status */
+#define GPIO_INTR_STATUS(n)     (tlmm + 0x1000UL * (n) + 0xc)   /* [0] latched edge status */
 #define PULL_NONE               0
 #define PULL_DOWN               1
 #define PULL_UP                 3
@@ -690,6 +692,7 @@ static uint32_t flip;
 
 TOUCH_STATIC struct {
 	uint32_t polls, reports, touches, bad, healed_ups, last_x, last_y;
+	uint32_t trig_edge, trig_lvl, trig_fb, edge_empty;
 } seen;
 
 TOUCH_STATIC struct {
@@ -1401,31 +1404,74 @@ goodix_poll(void)
 	return false;
 }
 
+#ifndef HOST_TOUCH_TEST
+/*
+ * GT9916 on SM8750 emits a brief falling-edge pulse on PIN_INT (gpio162) rather than holding
+ * the line low until read; polling only gpio_get(PIN_INT) misses most pulses between sleeps
+ * and leaves fast taps/swipes waiting on fallback reads. Enable SM8750 TLMM raw status latching
+ * (bit 4=raw_status, bits 3:2=2 neg edge, bit 1=1 polarity, bit 0=0 GIC IRQ off — matching
+ * Linux pinctrl-sm8750.c and upstream iola1999 annibale_goodix.c) so every edge is captured in
+ * GPIO_INTR_STATUS(PIN_INT) bit 0.
+ */
+static bool int_latched;
+
+static void
+int_latch_on(void)
+{
+	uint32_t before = rd(GPIO_INTR_CFG(PIN_INT));
+
+	wr(GPIO_INTR_CFG(PIN_INT), (before & ~0x1fu) | (1u << 4) | (2u << 2) | (1u << 1));
+	wr(GPIO_INTR_STATUS(PIN_INT), 0);
+	int_latched = true;
+	say("int latch pin %u: intr_cfg %#x -> %#x\n", PIN_INT, before, rd(GPIO_INTR_CFG(PIN_INT)));
+}
+#endif
+
 TOUCH_STATIC void
-nx789j_touch_poll_tick(uint32_t idle_looks, uint32_t active_looks, uint32_t *idle,
+nx789j_touch_poll_tick(uint32_t idle_fb_us, uint32_t active_fb_us, uint64_t *last_poll_us,
     uint64_t *before, uint64_t *reading, uint32_t *reads, uint32_t latency)
 {
 	uint64_t looked = micros_now(), read_at;
+	bool lvl = !gpio_get(PIN_INT);
+	bool edge = false;
 
-	if (!gpio_get(PIN_INT)) {
+#ifndef HOST_TOUCH_TEST
+	if (int_latched && (rd(GPIO_INTR_STATUS(PIN_INT)) & 1u)) {
+		/* Clear status BEFORE SPI read so a new edge during the ~750 us transfer stays latched. */
+		wr(GPIO_INTR_STATUS(PIN_INT), 0);
+		edge = true;
+	}
+#endif
+	if (lvl || edge) {
+		uint32_t rep_before = seen.reports;
 		bool ok = goodix_poll();
 
 		read_at = micros_now();
 		*reads += 1;
 		*reading += read_at - looked;
-		*idle = (!ok && any_contact_down()) ? active_looks : 0;
+		if (edge) {
+			seen.trig_edge++;
+			if (seen.reports == rep_before) {
+				seen.edge_empty++;
+			}
+		} else {
+			seen.trig_lvl++;
+		}
+		*last_poll_us = (!ok && any_contact_down()) ? 0 : read_at;
 		if (latency) {
 			redwood_tl("tl: c before %llu seen %llu read %llu\n", *before, looked, read_at);
 		}
 	} else {
-		uint32_t limit = any_contact_down() ? active_looks : idle_looks;
+		uint32_t fb_us = any_contact_down() ? active_fb_us : idle_fb_us;
 
-		if (++(*idle) >= limit) {
+		if (*last_poll_us == 0 || (looked >= *last_poll_us && (looked - *last_poll_us) >= fb_us)) {
 			bool ok = goodix_poll();
 
+			read_at = micros_now();
 			*reads += 1;
-			*reading += micros_now() - looked;
-			*idle = (!ok && any_contact_down()) ? active_looks : 0;
+			*reading += read_at - looked;
+			seen.trig_fb++;
+			*last_poll_us = (!ok && any_contact_down()) ? 0 : read_at;
 		}
 	}
 	*before = looked;
@@ -1552,13 +1598,13 @@ micros_now(void)
 static void
 nx789j_touch_thread(__unused void *parameter, __unused wait_result_t result)
 {
-	uint32_t poll_us = 4000, latency = 0, start_s = 0, rate = 0;
-	uint32_t stop = 99, idle = 0, idle_looks, active_looks, reads = 0;
-	uint64_t before = 0, reading = 0;
+	uint32_t poll_us = 2000, latency = 0, start_s = 0, rate = 0;
+	uint32_t stop = 99, reads = 0;
+	uint64_t last_poll_us = 0, last_stat_us = 0, before = 0, reading = 0;
 
 	PE_parse_boot_argn("touch_poll_us", &poll_us, sizeof(poll_us));
 	if (poll_us < 250 || poll_us > 100000) {
-		poll_us = 4000;
+		poll_us = 2000;
 	}
 	PE_parse_boot_argn("touch_lat", &latency, sizeof(latency));
 	PE_parse_boot_argn("nx789jtouch_delay", &start_s, sizeof(start_s));
@@ -1570,14 +1616,6 @@ nx789j_touch_thread(__unused void *parameter, __unused wait_result_t result)
 	}
 	if (fb_h == 0) {
 		fb_h = 2688;
-	}
-	idle_looks = 80000 / poll_us;
-	if (idle_looks == 0) {
-		idle_looks = 1;
-	}
-	active_looks = 16000 / poll_us;
-	if (active_looks == 0) {
-		active_looks = 1;
 	}
 
 	if (start_s) {
@@ -1601,37 +1639,45 @@ nx789j_touch_thread(__unused void *parameter, __unused wait_result_t result)
 		return;
 	}
 	goodix_enter_touch_mode();
+	int_latch_on();
 	if (PE_parse_boot_argn("touch_rate", &rate, sizeof(rate)) && rate == 480) {
 		bool ack = goodix_command(GOODIX_CMD_HIGH_RATE, 1);
 
 		report_rate = ack ? "480 (ack)" : "240 (480 nack)";
 	}
-	say("ready (%ux%u -> fb %ux%u); poll %u us, rate %s Hz, sw %u\n",
-	    max_x, max_y, fb_w, fb_h, poll_us, report_rate, sram_table_switched ? 1U : 0U);
+	say("ready (%ux%u -> fb %ux%u); poll %u us, fb 16/8 ms, latch=%u, rate %s Hz, sw %u\n",
+	    max_x, max_y, fb_w, fb_h, poll_us, int_latched ? 1U : 0U, report_rate, sram_table_switched ? 1U : 0U);
+	last_stat_us = micros_now();
 
-	for (unsigned tick = 1;; tick++) {
+	for (;;) {
 		extern uint64_t redwood_touch_last;
 		extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
 		uint32_t sleep_now = poll_us;
+		uint64_t now_us;
 
 		if (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off() && !any_contact_down()) {
 			sleep_us(50000u);
 			continue;
 		}
-		nx789j_touch_poll_tick(idle_looks, active_looks, &idle, &before, &reading, &reads, latency);
-		if (tick % (30 * (1000000 / poll_us)) == 0) {
-			say("30s: %u rep in %u polls (%u bad, %u heal), %u pts (last %u,%u), int %s, avg %llu us\n",
-			    seen.reports, seen.polls, seen.bad, seen.healed_ups, seen.touches, seen.last_x, seen.last_y,
+		/* Wall-clock fallback: 16 ms when idle, 8 ms when touching (never stretched by sleep backoff). */
+		nx789j_touch_poll_tick(16000u, 8000u, &last_poll_us, &before, &reading, &reads, latency);
+		now_us = micros_now();
+		if (now_us >= last_stat_us + 30000000ULL) {
+			last_stat_us = now_us;
+			say("30s: %u rep in %u polls (edge %u/%uemp lvl %u fb %u; %u bad, %u heal), %u pts (last %u,%u), int %s, avg %llu us\n",
+			    seen.reports, seen.polls, seen.trig_edge, seen.edge_empty, seen.trig_lvl, seen.trig_fb,
+			    seen.bad, seen.healed_ups, seen.touches, seen.last_x, seen.last_y,
 			    gpio_get(PIN_INT) ? "hi" : "lo", reads ? reading / reads : 0);
 		}
-		if (!any_contact_down() && poll_us < 8000u) {
+		if (!any_contact_down() && poll_us < 6000u) {
 			uint64_t since_ns = 0;
 
 			if (redwood_touch_last != 0) {
 				absolutetime_to_nanoseconds(mach_absolute_time() - redwood_touch_last, &since_ns);
 			}
-			if (redwood_touch_last == 0 || since_ns > 500ULL * NSEC_PER_MSEC) {
-				sleep_now = 8000u;
+			/* Keep 2 ms responsiveness for 2 s after any touch (typing/scrolling); 6 ms idle (<1 frame, edge-latched). */
+			if (redwood_touch_last == 0 || since_ns > 2000ULL * NSEC_PER_MSEC) {
+				sleep_now = 6000u;
 			}
 		}
 		sleep_us(sleep_now);
