@@ -174,6 +174,8 @@ ALLOWED_PRIOR_A = {
         'ce2078106b1f503439e5fdb5d3c4e18cf9e91713139ca932021cd8f165ef69b1',  # hakios stage2 trial-101-mic2 vendor_boot.img (Mic Stage 2 dadamic=2 dadamic_amic=1)
         '82baa93321caed5e76e53b7983f3b6cb6bc47efb2a2be9fdb2b0a7d81a416006',  # hakios stage2 trial-101-mic3 vendor_boot.img (Mic Stage 3 dadamic=3 + DisableInputProcessing)
         '8f0eed556fdf1ebffb1adc56f3ed78cc427de5a0bf9f52c524f79f53044da321',  # hakios stage2 trial-101-mic3-v2 vendor_boot.img (Mic Stage 3 dadamic=3 + 1-ch CLEAN_MIC_DSPG in AID8021)
+        'd4afb3a44bc441eefcb971c16ae457649fbeed1a677b47738946ab4309723a34',  # hakios stage2 trial-101-mic3-4ch vendor_boot.img (Mic Stage 3 dadamic=3 + 4-ch OBJECT_CODEC RedwoodAudio + native 4-ch AID8021)
+        'c1609a1981836eddb2d684e2600c998fc1f2c6d3a055563df20b9e9896895c8e',  # hakios stage2 trial-101-mic3-3way vendor_boot.img (Mic Stage 3 + 4-ch OBJECT_CODEC + AID8021 + BuiltInMicSelection=1)
     },
 }
 

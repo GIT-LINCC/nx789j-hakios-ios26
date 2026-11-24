@@ -26,10 +26,11 @@
  *   "Actuator"  one output of one channel: the iPhone's Taptic Engine, on which iOS plays its
  *               haptics as waveforms (through the chain 'd22_actuator_general'); its samples go to
  *               the kernel's motor driver, /dev/redwood-haptic (see actuator_write())
- *   "Codec"     one input of one channel: on an iPhone, the audio codec that the built-in
- *               microphones are on, of which the virtual audio device makes the built-in microphone
- *               port; its samples come from the kernel, /dev/redwood-mic (the phone's main
- *               microphone, boot-arg mic=4), which listens only while this input runs (see codec_read())
+ *   "Codec"     one input of four channels (replicating the kernel's mono /dev/redwood-mic stream
+ *               across all four interleaved slots so VirtualAudio under ProductIDOverride=9 / AID8021
+ *               binds Built-In Microphone regardless of which channel its DSP graph selects): on an
+ *               iPhone, the audio codec that the built-in microphones are on, which listens only
+ *               while this input runs (see codec_read())
  *
  * CoreAudio's own null device ("Null_Device", described in the framework's Info.plist, playing
  * into nowhere) stays as it is: it is the only device the virtual audio device takes while it
@@ -219,12 +220,15 @@ struct device {
 	UInt64 periods;                 /* whole timestamp periods since */
 };
 
+#define CODEC_INPUT_CHANNELS    4       /* matches AID8021 4-mic VAD graphs under ProductIDOverride=9 */
+#define CODEC_READ_CHUNK        1024    /* stack-bounded mono chunk (2 KiB) per non-blocking read() */
+
 static struct device devices[] = {
 	{ .object = OBJECT_SPEAKER, .uid = CFSTR("Speaker"), .output = OBJECT_SPEAKER_OUTPUT, .input = OBJECT_SPEAKER_INPUT,
 	  .output_channels = REDWOOD_AUDIO_CHANNELS, .input_channels = 2 },
 	{ .object = OBJECT_HAWKING, .uid = CFSTR("Hawking"), .input = OBJECT_HAWKING_INPUT, .input_channels = 1 },
 	{ .object = OBJECT_ACTUATOR, .uid = CFSTR("Actuator"), .output = OBJECT_ACTUATOR_OUTPUT, .output_channels = 1 },
-	{ .object = OBJECT_CODEC, .uid = CFSTR("Codec"), .input = OBJECT_CODEC_INPUT, .input_channels = 1 },
+	{ .object = OBJECT_CODEC, .uid = CFSTR("Codec"), .input = OBJECT_CODEC_INPUT, .input_channels = CODEC_INPUT_CHANNELS },
 };
 #define DEVICES                 (sizeof(devices) / sizeof(devices[0]))
 
@@ -929,20 +933,50 @@ codec_close(void)
 static void
 codec_read(int16_t *samples, UInt32 frames)
 {
-	ssize_t got = mic >= 0 ? read(mic, samples, (size_t)frames * 2) : -1;
-	UInt32 have = got > 0 ? (UInt32)got / 2 : 0;
+	int16_t mono[CODEC_READ_CHUNK];
+	UInt32 have = 0;
 
+	while (have < frames && mic >= 0) {
+		UInt32 chunk = frames - have;
+		ssize_t got;
+		UInt32 n;
+
+		if (chunk > CODEC_READ_CHUNK) {
+			chunk = CODEC_READ_CHUNK;
+		}
+		got = read(mic, mono, (size_t)chunk * sizeof(int16_t));
+		if (got <= 0) {
+			break;
+		}
+		n = (UInt32)((size_t)got / sizeof(int16_t));
+		if (n == 0) {
+			break;
+		}
+		if (n > chunk) {
+			n = chunk;
+		}
+		for (UInt32 i = 0; i < n; i++) {
+			int16_t s = mono[i];
+			int v = s < 0 ? -(int)s : (int)s;
+			int16_t *dst = samples + (size_t)(have + i) * CODEC_INPUT_CHANNELS;
+
+			mic_peak = v > mic_peak ? v : mic_peak;
+			for (UInt32 ch = 0; ch < CODEC_INPUT_CHANNELS; ch++) {
+				dst[ch] = s;
+			}
+		}
+		have += n;
+		if (n < chunk) {
+			break;
+		}
+	}
 	if (have > 0 && mic_heard == 0) {
 		say("redwood: audio: the microphone's first samples, %llu.%02llu s after the input started\n",
 		    mic_frames / REDWOOD_AUDIO_RATE, mic_frames % REDWOOD_AUDIO_RATE * 100 / REDWOOD_AUDIO_RATE);
 	}
-	for (UInt32 i = 0; i < have; i++) {
-		int v = samples[i] < 0 ? -samples[i] : samples[i];
-
-		mic_peak = v > mic_peak ? v : mic_peak;
-	}
 	if (have < frames) {
-		memset(samples + have, 0, (size_t)(frames - have) * 2);
+		memset(samples + (size_t)have * CODEC_INPUT_CHANNELS, 0,
+		    (size_t)(frames - have) * CODEC_INPUT_CHANNELS * sizeof(int16_t));
 		mic_short += mic_heard > 0;
 	}
 	mic_frames += frames;

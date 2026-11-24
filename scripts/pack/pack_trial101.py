@@ -85,8 +85,10 @@ PROFILES = {
     "mic3": {
         "probe_args": "cam_probe=1 mpss_probe=1 dadamic=3",
         "log_id": "t101a3",
-        "clean_mic_graph": True,
-        "purpose": "Batch 3B: Microphone Stage 3 (/dev/redwood-mic + 1-ch CLEAN_MIC_DSPG in AID8021 for simultaneous Speaker+Haptics+Mic)",
+        "clean_mic_graph": False,
+        "built_in_mic_selection": 1,
+        "acoustic_id_folder": "AID8021",
+        "purpose": "Batch 3B: Microphone Stage 3 (/dev/redwood-mic + 4-ch OBJECT_CODEC + AID8021 + BuiltInMicSelection=1 for simultaneous Speaker+Haptics+Mic)",
     },
 }
 
@@ -327,9 +329,11 @@ def main():
     gp_bytes = plistlib.dumps(global_prefs, fmt=plistlib.FMT_BINARY)
     va_dict = {
         "ProductIDOverride": 9,
-        "AcousticIDFolder": "../../../redwood/tunings/AID8021",
+        "AcousticIDFolder": prof.get("acoustic_id_folder", "../../../redwood/tunings/AID8021"),
         "DisableOutputProcessing": True,
     }
+    if "built_in_mic_selection" in prof:
+        va_dict["BuiltInMicSelection"] = prof["built_in_mic_selection"]
     va_prefs = plistlib.dumps(va_dict, fmt=plistlib.FMT_BINARY)
     for home in ("mobile", "root"):
         pdir = STAGE_T101 / f"var/{home}/Library/Preferences"
