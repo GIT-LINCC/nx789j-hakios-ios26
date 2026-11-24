@@ -1,52 +1,39 @@
 /*
- * The flashlight of the POCO X5 Pro (redwood): the flash LED module of the PM8350C (SPMI slave 2,
- * registers 0xee00; "qcom,pm8350c-flash-led", four channels), the rear flash LED on its channel 0.
- * Every address and number below belongs to this phone, from Android's own device tree, Xiaomi's
- * driver for it (drivers/leds/leds-qti-flash.c of the phone's kernel, MiCode redwood-s-oss) and
- * what Android does when its own flashlight is switched on (its LED class devices read, nothing
- * written by us):
+ * The flashlight of the POCO X5 Pro (redwood, PM8350C slave 2, SPMI v5) and
+ * the Nubia RedMagic 10 Pro / SM8750 (nx789j, PM8550 slave 1, SPMI v7):
  *
- *   Android's torch    led:torch_0 at 125 mA through led:switch_0 (channel 0 alone), current
- *                      resolution 12.5 mA ("qcom,ires-ua" 12500): IRESOLUTION bit 0 clear, ITARGET
- *                      code round(125 / 12.5) - 1 = 9; the module enabled (0x46 = 0x80), then the
- *                      channel (0x4e bit 0). Off in the reverse order, ITARGET back to 0. The
- *                      torch has no safety timer (its bit is kept clear, as the driver keeps it)
- *   at Android's probe channel 0's strobe is the software's (0x4a: bits 6:4 and 2 clear) and its
- *                      safety timer off (0x3e bit 7 clear)
+ *   redwood (v5)   qcom,pm8350c-flash-led at SPMI PPID 0x2ee (slave 2, 0xee00)
+ *                  temp alarm at PPID 0x20a (slave 2, 0x0a00)
+ *   nx789j (v7)    qcom,qti-pm8350c-flash-led under qcom,pm8550@1 at SPMI PPID 0x1ee
+ *                  (nx789j-stock.dts: qcom,flash_led@ee00, torch_0..3 max 500 mA, ires 12.5 mA;
+ *                   camera-flash1..4 use torch_0 as primary channel);
+ *                  temp alarm at PPID 0x10a (pm8550-temp-alarm@a00);
+ *                  SPMI arbiter v7 (qcom,spmi@c42d000: core 0xc400000, cnfg 0xc42d000,
+ *                   chnls 0xc500000 stride 0x1000, obsrvr 0xc440000 stride 0x20,
+ *                   APID map at core+0x2000+4*n, APID owner at cnfg+4*n per Linux pmic_arb_apid_owner_v7).
  *
- * Writing to a PMIC is not like writing anywhere else: the PMICs make the phone's supplies. So
- * every write goes through one function that takes only this module's registers above (the
- * peripheral the arbiter's channel is checked to be, the registers by a list), every write is
- * read back, and any surprise ends all writing for the run. Transfers through the arbiter are made
- * one at a time with the buttons' driver (redwood_spmi_lock()): two at once, and it drops one.
+ * Writing to a PMIC is never done blindly:
+ *   - Every write passes through put(), restricted to an explicit register whitelist of this flash
+ *     module only, after re-verifying the arbiter APID->PPID mapping still points at FLASH_PPID.
+ *   - Every write is read back (with a 1 ms re-check on slow settle); any mismatch disables all
+ *     further writes for the run.
+ *   - All SPMI transfers are serialized with redwood_buttons.c via redwood_spmi_lock().
+ *   - While lit, a 10 Hz watchdog monitors FLASH_INT_RT_STS, FLASH_STATUS1, FLASH_STATUS2
+ *     (OTST1/OTST2/VPH_LOW), PMIC temp-alarm stage, battery temperature (< 45 C), and torch_max_s.
+ *   - On reboot / shutdown / panic, redwood_torch_quiesce() turns the LED dark.
  *
- * What iOS's flashlight is on this machine: the loader says the camera has a flash (with torch=N,
- * /product/camera "flash": MobileGestalt's camera-flash, Control Center's flashlight button), and
- * libredwood-media.dylib in mediaserverd hands FigFlashlight, which finds no camera here, a device
- * of ours whose torch level is written to /dev/redwood-torch (userland/src/inject_media.c).
- *
- * Nothing here is done unless a boot-arg asks for it:
- *
- *   torch=1    a look, reading only: the arbiter's channel for the module and who may write
- *              through it, the module's type, its registers, the PMIC's temperature alarm
- *   torch=2    ... and the light on once at Android's torch current for torch_secs (default 2),
- *              then off, every write read back
- *   torch=3    ... no light at the start; the light for iOS until the run ends: /dev/redwood-torch
- *              takes a level of 0 to 1000 (a 32-bit number; thousandths of Android's current, 0
- *              off) and the module is set to it -- never above Android's 125 mA; a read gives
- *              what is lit now
- *
- * Limits, whatever asks: Android's current at most; the light on for torch_max_s at a time at most
- * (default 30, never more than 120), after which it stays off until it is asked for anew (0, then
- * more); while it is on, ten times a second, the module's fault and over-temperature flags, the
- * PMIC's temperature alarm and the battery's temperature (at most 45 C; from the audio DSP's battery
- * manager with adsp=1, or the firmware's with battery=1; with neither the other two guard): any of
- * them, a read that fails or a write that does not read back, and the light goes off and stays off
- * for the rest of the run. At the run's end (and on a panic's way out) it goes off.
- *
- * Register layouts: Linux drivers/spmi/spmi-pmic-arb.c (arbiter version 5: a system's write
- * channel for a peripheral is 0x10000 bytes of "chnls" per channel), Xiaomi's leds-qti-flash.c,
- * drivers/thermal/qcom/qcom-spmi-temp-alarm.c.
+ * Boot-args (nothing is touched unless torch=N is set):
+ *   torch=1          Read-only probe: map arbiter, locate flash & temp-alarm channels, verify
+ *                    owner/type/subtype, dump all 0x00..0xff flash registers. Writes ZERO bytes.
+ *   torch=2          Hardware blink test: light channel mask at torch_ma (default 125 mA) for
+ *                    torch_secs (default 2, max 10) seconds, then dark again.
+ *   torch=3          iOS service mode: create /dev/redwood-torch (binary uint32_t 0..1000 or
+ *                    ASCII "0".."1000"/"0.5"/"on"/"off"), driven by iOS Control Center /
+ *                    AVFlashlight via cameracaptured (libredwood-torch26.dylib) or mediaserverd.
+ *   torch_ma=M       Max current in mA (default 125, clamped 1..500; DTS torch_0 max is 500 mA).
+ *   torch_max_s=S    Max continuous on-time in seconds (default 30, clamped 1..120).
+ *   torch_mask=X     4-bit LED channel bitmask (default 0x1 = ch0/torch_0; clamped 0x1..0xf;
+ *                    multi-channel splits torch_ma evenly so total current never exceeds torch_ma).
  */
 #include <kern/clock.h>
 #include <kern/thread.h>
@@ -58,19 +45,26 @@
 #include <sys/conf.h>
 #include <sys/redwood_audio.h>
 #include <sys/redwood_input.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/uio.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t thread_terminate(thread_t thread);
 extern void loader_log_putc(char c);
+extern bool hakios_soc_is_sm8750(void);
 
+static bool sm8750;
 static uint32_t level;
+static uint32_t torch_ma = 125;
+static uint32_t ch_mask = 0x01;
 static bool broken, leaving;
+static uint8_t flash_type_seen, flash_subtype_seen;
+static uint32_t total_times_lit;
+static uint8_t last_alarm_stage;
 
 static int say(const char *format, ...) __printflike(1, 2);
 
-/* every line to the loader's log as well (and to the console when that may be written) */
 static int
 say(const char *format, ...)
 {
@@ -90,10 +84,6 @@ say(const char *format, ...)
 	return length;
 }
 
-/*
- * The events that matter (lit, off, cut, trouble) are also kept, and said again at the run's end:
- * the log of a long run keeps its beginning and its end, and these happen in between.
- */
 #define NOTES                   24
 static char notes[NOTES][200];
 static unsigned noted;
@@ -149,24 +139,27 @@ wait_ms(uint32_t ms)
 	}
 }
 
-/* ---- the PMIC arbiter (version 5) ---------------------------------------------------------------- */
+/* ---- the PMIC arbiter (v5 on redwood, v7 on SM8750/nx789j) --------------------------------------- */
 
-#define ARB_CORE_PHYS           0x0c440000UL    /* the version, and which peripheral each channel is */
-#define ARB_CORE_SIZE           0x1100UL
-#define ARB_CNFG_PHYS           0x0c40a000UL    /* which system may write through each channel */
-#define ARB_CNFG_SIZE           0x1000UL
-#define ARB_OBSERVER_PHYS       0x0e600000UL    /* reads: 0x80 per channel for our system (the first) */
-#define ARB_OBSERVER_SIZE       0x10000UL
-#define ARB_CHNLS_PHYS          0x0c600000UL    /* writes: 0x10000 per channel */
-#define ARB_SYSTEM              0               /* who we are to the arbiter: the device tree's "qcom,ee" */
+#define ARB_CORE_PHYS           (sm8750 ? 0x0c400000UL : 0x0c440000UL)
+#define ARB_CORE_SIZE           (sm8750 ? 0x3000UL : 0x1100UL)
+#define ARB_CNFG_PHYS           (sm8750 ? 0x0c42d000UL : 0x0c40a000UL)
+#define ARB_CNFG_SIZE           (sm8750 ? 0x4000UL : 0x1000UL)
+#define ARB_OBSERVER_PHYS       (sm8750 ? 0x0c440000UL : 0x0e600000UL)
+#define ARB_OBSERVER_SIZE       (sm8750 ? 0x80000UL : 0x10000UL)
+#define ARB_CHNLS_PHYS          (sm8750 ? 0x0c500000UL : 0x0c600000UL)
+#define ARB_CHNL_STRIDE         (sm8750 ? 0x1000UL : 0x10000UL)
+#define ARB_SYSTEM              0
 
 #define ARB_VERSION             0x000
 #define ARB_VERSION_5           0x50000000u
 #define ARB_VERSION_7           0x70000000u
+#define ARB_VERSION_8           0x80000000u
 #define ARB_FEATURES            0x004
-#define ARB_CHANNEL(n)          (0x900 + 4 * (n))       /* [19:8] slave and peripheral */
-#define ARB_OWNER(n)            (0x700 + 4 * (n))       /* [2:0] the system that may write through channel n */
-#define ARB_MAX_CHANNELS        512
+#define ARB_CHANNEL(n)          ((sm8750 ? 0x2000UL : 0x900UL) + 4UL * (n))
+/* Linux drivers/spmi/spmi-pmic-arb.c: pmic_arb_apid_owner_v7 = cnfg + 4*n (v5 = cnfg + 0x700 + 4*n) */
+#define ARB_OWNER(n)            ((sm8750 ? 0x0UL : 0x700UL) + 4UL * (n))
+#define ARB_MAX_CHANNELS        (sm8750 ? 1024u : 512u)
 
 #define CHANNEL_COMMAND         0x00
 #define CHANNEL_STATUS          0x08
@@ -177,10 +170,11 @@ wait_ms(uint32_t ms)
 #define STATUS_FAILURE          0x2
 #define STATUS_DENIED           0x4
 #define STATUS_DROPPED          0x8
-#define COMMAND_WRITE           (0u << 27)      /* "extended register write long"; [11:4] register, [2:0] bytes - 1 */
-#define COMMAND_READ            (1u << 27)      /* "extended register read long" */
+#define COMMAND_WRITE           (0u << 27)      /* extended register write long */
+#define COMMAND_READ            (1u << 27)      /* extended register read long */
 #define TRANSFER_TIMEOUT_US     2000
 #define DROPPED                 "the transfer was dropped"
+#define NO_ANSWER               "no answer from the arbiter"
 
 struct peripheral {
 	const char *    name;
@@ -189,13 +183,12 @@ struct peripheral {
 	bool            found, writable;
 	vm_offset_t     write;          /* its write channel, mapped (only the flash module's) */
 };
-static struct peripheral flash = { .name = "the PM8350C's flash LED module", .id = 0x2ee };
-static struct peripheral alarm = { .name = "the PM8350C's temperature alarm", .id = 0x20a };
+static struct peripheral flash = { .name = "the flash LED module", .id = 0x2ee };
+static struct peripheral alarm = { .name = "the PMIC temperature alarm", .id = 0x20a };
 
 static vm_offset_t arb_core, arb_cnfg, arb_observer;
 static uint8_t alarm_subtype;
 
-/* (the arbiter one transfer at a time with the buttons' driver; at the run's end the others are stopped, perhaps holding it) */
 static void
 lock(void)
 {
@@ -222,15 +215,26 @@ wait_done(vm_offset_t channel)
 	do {
 		status = rd(channel + CHANNEL_STATUS);
 	} while (!(status & STATUS_DONE) && mach_absolute_time() - start < interval);
-	return !(status & STATUS_DONE) ? "no answer from the arbiter" : (status & STATUS_DENIED) ? "the arbiter refuses" :
+	return !(status & STATUS_DONE) ? NO_ANSWER : (status & STATUS_DENIED) ? "the arbiter refuses" :
 	       (status & STATUS_FAILURE) ? "the transfer failed" : (status & STATUS_DROPPED) ? DROPPED : NULL;
 }
 
-/*
- * `count' (1 to 8) registers from `reg' on; NULL, or what went wrong. A transfer the arbiter drops
- * now and then (the buttons' driver sees one in a thousand or so, from whatever else is on the bus)
- * is asked for again, twice at most.
- */
+static void
+wait_idle(vm_offset_t channel)
+{
+	uint64_t start = mach_absolute_time(), interval;
+	uint32_t st;
+
+	nanoseconds_to_absolutetime(TRANSFER_TIMEOUT_US * (uint64_t)NSEC_PER_USEC, &interval);
+	while (mach_absolute_time() - start < interval) {
+		st = rd(channel + CHANNEL_STATUS);
+		if (st == 0 || (st & (STATUS_DONE | STATUS_DROPPED | STATUS_FAILURE | STATUS_DENIED))) {
+			break;
+		}
+		spin_us(1);
+	}
+}
+
 static const char *spmi_read_once(const struct peripheral *p, uint8_t reg, uint8_t *bytes, uint32_t count);
 
 static const char *
@@ -238,10 +242,12 @@ spmi_read(const struct peripheral *p, uint8_t reg, uint8_t *bytes, uint32_t coun
 {
 	const char *problem = NULL;
 
-	for (int tries = 0; tries < 3; tries++) {
-		if ((problem = spmi_read_once(p, reg, bytes, count)) == NULL || strcmp(problem, DROPPED) != 0) {
+	for (int tries = 0; tries < 10; tries++) {
+		problem = spmi_read_once(p, reg, bytes, count);
+		if (problem == NULL || (strcmp(problem, DROPPED) != 0 && strcmp(problem, NO_ANSWER) != 0)) {
 			break;
 		}
+		spin_us(150);
 	}
 	return problem;
 }
@@ -249,7 +255,9 @@ spmi_read(const struct peripheral *p, uint8_t reg, uint8_t *bytes, uint32_t coun
 static const char *
 spmi_read_once(const struct peripheral *p, uint8_t reg, uint8_t *bytes, uint32_t count)
 {
-	vm_offset_t channel = arb_observer + 0x10000UL * ARB_SYSTEM + 0x80UL * p->channel;
+	vm_offset_t channel = sm8750 ?
+	    (arb_observer + 0x8000UL * ARB_SYSTEM + 0x20UL * p->channel) :
+	    (arb_observer + 0x10000UL * ARB_SYSTEM + 0x80UL * p->channel);
 	const char *problem;
 	uint32_t data[2];
 
@@ -257,6 +265,7 @@ spmi_read_once(const struct peripheral *p, uint8_t reg, uint8_t *bytes, uint32_t
 		return "no channel";
 	}
 	lock();
+	wait_idle(channel);
 	wr(channel + CHANNEL_COMMAND, COMMAND_READ | (uint32_t)reg << 4 | (count - 1));
 	problem = wait_done(channel);
 	data[0] = rd(channel + OBSERVER_DATA0);
@@ -271,37 +280,39 @@ spmi_read_once(const struct peripheral *p, uint8_t reg, uint8_t *bytes, uint32_t
 	return NULL;
 }
 
-/* ---- the flash LED module -------------------------------------------------------------------------- */
+/* ---- the flash LED module (qcom,qti-pm8350c-flash-led: type 0x18, subtype 0x07) ------------------- */
 
 #define FLASH_REVISION1         0x00
-#define FLASH_TYPE              0x04            /* 0x18: a flash LED module */
-#define FLASH_SUBTYPE           0x05            /* 0x07: four channels */
-#define FLASH_STATUS1           0x06            /* a channel open or shorted */
+#define FLASH_TYPE              0x04            /* 0x18: flash LED module */
+#define FLASH_SUBTYPE           0x05            /* 0x07: 4-channel flash LED */
+#define FLASH_STATUS1           0x06            /* per-channel open / short */
 #define FLASH_STATUS2           0x07
-#define  STATUS2_OTST1          0x20            /* over-temperature, the first and the second threshold */
-#define  STATUS2_OTST2          0x10
-#define  STATUS2_VPH_LOW        0x01            /* the supply drooped */
+#define  STATUS2_OTST1          0x20            /* over-temperature stage 1 */
+#define  STATUS2_OTST2          0x10            /* over-temperature stage 2 */
+#define  STATUS2_VPH_LOW        0x01            /* VPH supply droop */
 #define FLASH_INT_RT_STS        0x10
-#define  RT_STS_FAULT           0x01            /* open, short, or its supply not ready */
-#define FLASH_SAFETY_TIMER0     0x3e            /* [7] on */
-#define FLASH_ITARGET0          0x42            /* [6:0]: (code + 1) x the resolution */
-#define FLASH_MODULE_EN         0x46            /* [7] */
-#define FLASH_IRESOLUTION       0x49            /* a bit per channel: 0 12.5 mA, 1 5 mA */
-#define FLASH_STROBE_CTRL0      0x4a            /* [6:4] hardware strobe's kind, [2] hardware strobe */
-#define FLASH_EN_LED_CTRL       0x4e            /* a bit per channel */
-#define FLASH_OTST2_CFG1        0x78
-#define FLASH_OTST1_CFG1        0x7a
+#define  RT_STS_FAULT           0x01            /* open, short, or supply not ready */
+#define FLASH_SAFETY_TIMER(c)   ((uint8_t)(0x3e + (c)))   /* [7] timer armed */
+#define FLASH_ITARGET(c)        ((uint8_t)(0x42 + (c)))   /* [6:0] current step */
+#define FLASH_MODULE_EN         0x46            /* [7] module enable */
+#define FLASH_IRESOLUTION       0x49            /* [3:0] per-channel: 0 = 12.5 mA, 1 = 5 mA */
+#define FLASH_STROBE_CTRL(c)    ((uint8_t)(0x4a + (c)))   /* [6:4] hw strobe sel, [2] hw strobe en */
+#define FLASH_EN_LED_CTRL       0x4e            /* [3:0] per-channel enable */
 
-#define ALARM_SUBTYPE           0x05            /* 0x08: the first generation, 0x09 the second */
-#define ALARM_STATUS            0x08            /* the over-temperature stage: [1:0] (first generation) or [6:4] */
+#define ALARM_SUBTYPE           0x05            /* 0x08 gen1, 0x09 gen2 */
+#define ALARM_STATUS            0x08            /* temp stage: [1:0] gen1 or [6:4] gen2 */
 
-#define ANDROID_TORCH_MA        125             /* led:torch_0 while Android's flashlight is on */
-#define IRES_UA                 12500           /* its resolution ("qcom,ires-ua") */
-#define ANDROID_ITARGET         9               /* round(125000 / 12500) - 1: the most ever written */
+#define TORCH_MAX_MA            500             /* nx789j-stock.dts qcom,torch_0..3 max-current-ma = 0x1f4 */
+#define IRES_UA                 12500           /* nx789j-stock.dts qcom,ires-ua = 0x30d4 */
 #define HOTTEST_BATTERY_C       45
 
 static const uint8_t writable_regs[] = {
-	FLASH_SAFETY_TIMER0, FLASH_ITARGET0, FLASH_MODULE_EN, FLASH_IRESOLUTION, FLASH_STROBE_CTRL0, FLASH_EN_LED_CTRL,
+	0x3e, 0x3f, 0x40, 0x41, /* SAFETY_TIMER 0..3 */
+	0x42, 0x43, 0x44, 0x45, /* ITARGET 0..3 */
+	FLASH_MODULE_EN,        /* 0x46 */
+	FLASH_IRESOLUTION,      /* 0x49 */
+	0x4a, 0x4b, 0x4c, 0x4d, /* STROBE_CTRL 0..3 */
+	FLASH_EN_LED_CTRL,      /* 0x4e */
 };
 
 static void
@@ -313,38 +324,37 @@ give_up(const char *why)
 	}
 }
 
-/*
- * One register of the flash module (and of the six above only) written and read back: false, and
- * no more writing, if it cannot be or does not read back.
- */
 static bool
 put(uint8_t reg, uint8_t value)
 {
-	const char *problem;
+	const char *problem = NULL;
 	uint8_t back = 0xff;
+	uint16_t expected_ppid = sm8750 ? 0x1ee : 0x2ee;
 	bool allowed = false;
 
 	for (size_t i = 0; i < sizeof(writable_regs); i++) {
-		allowed |= writable_regs[i] == reg;
+		allowed |= (writable_regs[i] == reg);
 	}
-	if (broken || !allowed || !flash.writable || flash.write == 0 || flash.id != 0x2ee) {
+	if (broken || !allowed || !flash.writable || flash.write == 0 || flash.id != expected_ppid) {
 		give_up(allowed ? "a write that may not be made" : "a register that is not to be written");
 		return false;
 	}
-	/* (the channel is still the module's: its entry in the arbiter's table is looked at again) */
+	/* Re-verify the arbiter table entry still maps this channel to FLASH_PPID before every write */
 	if (((rd(arb_core + ARB_CHANNEL(flash.channel)) >> 8) & 0xfff) != flash.id) {
 		give_up("the arbiter's channel is no longer the flash module's");
 		return false;
 	}
-	for (int tries = 0; tries < 3; tries++) {
+	for (int tries = 0; tries < 10; tries++) {
 		lock();
+		wait_idle(flash.write);
 		wr(flash.write + CHANNEL_WDATA0, value);
 		wr(flash.write + CHANNEL_COMMAND, COMMAND_WRITE | (uint32_t)reg << 4);
 		problem = wait_done(flash.write);
 		unlock();
-		if (problem == NULL || strcmp(problem, DROPPED) != 0) {
-			break;          /* (a dropped write has not been made: asked for again, then read back) */
+		if (problem == NULL || (strcmp(problem, DROPPED) != 0 && strcmp(problem, NO_ANSWER) != 0)) {
+			break;
 		}
+		spin_us(150);
 	}
 	if (problem != NULL || (problem = spmi_read(&flash, reg, &back, 1)) != NULL) {
 		say("torch: %#04x <- %#04x: %s\n", reg, value, problem);
@@ -352,9 +362,15 @@ put(uint8_t reg, uint8_t value)
 		return false;
 	}
 	if (back != value) {
-		say("torch: %#04x <- %#04x, but it reads %#04x\n", reg, value, back);
-		give_up("a register that did not read back as written");
-		return false;
+		uint8_t later = back;
+
+		wait_ms(1);
+		(void)spmi_read(&flash, reg, &later, 1);
+		if (later != value) {
+			say("torch: %#04x <- %#04x, read back %#04x (%#04x after 1 ms)\n", reg, value, back, later);
+			give_up("a register that did not read back as written");
+			return false;
+		}
 	}
 	return true;
 }
@@ -371,7 +387,6 @@ get(const struct peripheral *p, uint8_t reg, uint8_t *value)
 	return true;
 }
 
-/* only the bits of `mask' changed, as the driver's masked writes do */
 static bool
 put_bits(uint8_t reg, uint8_t mask, uint8_t value)
 {
@@ -394,16 +409,16 @@ find_channel(struct peripheral *p, uint32_t channels)
 			continue;
 		}
 		owner = rd(arb_cnfg + ARB_OWNER(n)) & 7;
-		say("torch: channel %u is %s (%#x); written by system %u%s\n", n, p->name, map, owner,
+		say("torch: channel %u is %s (ppid %#x, map %#x); written by system %u%s\n", n, p->name, p->id, map, owner,
 		    owner == ARB_SYSTEM ? ", which is us" : "");
 		if (!p->found || owner == ARB_SYSTEM) {
 			p->found = true;
 			p->channel = (uint16_t)n;
-			p->writable = owner == ARB_SYSTEM;
+			p->writable = (owner == ARB_SYSTEM);
 		}
 	}
 	if (!p->found) {
-		say("torch: no channel of the arbiter is %s\n", p->name);
+		say("torch: no channel of the arbiter is %s (ppid %#x)\n", p->name, p->id);
 	}
 }
 
@@ -429,26 +444,28 @@ show_registers(void)
 	}
 }
 
-/* What would make the light go off now, or NULL. */
 static const char *
 trouble(void)
 {
 	static char why[180];
-	uint8_t rt = 0, status1 = 0, status2 = 0, alarm_status = 0, stage;
+	uint8_t rt = 0, status1 = 0, status2 = 0, alarm_status = 0, stage = 0;
 
 	if (!get(&flash, FLASH_INT_RT_STS, &rt) || !get(&flash, FLASH_STATUS1, &status1) ||
 	    !get(&flash, FLASH_STATUS2, &status2) || (alarm.found && !get(&alarm, ALARM_STATUS, &alarm_status))) {
 		return "a read of the flags that failed";
 	}
-	stage = alarm_subtype == 0x08 ? alarm_status & 0x03 : (alarm_status >> 4) & 0x07;
+	if (alarm.found) {
+		stage = alarm_subtype == 0x08 ? (alarm_status & 0x03) : ((alarm_status >> 4) & 0x07);
+		last_alarm_stage = stage;
+	}
 	if ((rt & RT_STS_FAULT) || status1 != 0 || (status2 & (STATUS2_OTST1 | STATUS2_OTST2 | STATUS2_VPH_LOW)) || stage != 0) {
 		uint8_t more[8] = { 0 }, latched[2] = { 0 };
 
 		(void)spmi_read(&flash, 0x06, more, 8);
 		(void)spmi_read(&flash, 0x18, latched, 2);
-		snprintf(why, sizeof(why), "the module says fault %#x, channels %#x, temperature and supply %#x (0x06-0x0d: %02x %02x %02x "
-		    "%02x %02x %02x %02x %02x, latched %#x); the PMIC's temperature stage %u", rt, status1, status2, more[0], more[1],
-		    more[2], more[3], more[4], more[5], more[6], more[7], latched[0], stage);
+		snprintf(why, sizeof(why), "fault rt=%#x ch=%#x temp_vph=%#x (0x06-0x0d: %02x %02x %02x %02x %02x %02x %02x %02x, "
+		    "latched=%#x) pmic_temp_stage=%u", rt, status1, status2, more[0], more[1], more[2], more[3], more[4], more[5],
+		    more[6], more[7], latched[0], stage);
 		return why;
 	}
 	if (redwood_battery_temperature() >= HOTTEST_BATTERY_C) {
@@ -460,80 +477,183 @@ trouble(void)
 
 static bool configured, lit;
 
-/* Android's probe, once: channel 0 strobed by software, its safety timer off. */
+static unsigned
+mask_popcount(uint32_t m)
+{
+	unsigned c = 0;
+
+	for (unsigned i = 0; i < 4; i++) {
+		if (m & (1u << i)) {
+			c++;
+		}
+	}
+	return c ? c : 1;
+}
+
 static bool
 configure(void)
 {
-	if (!configured && put_bits(FLASH_STROBE_CTRL0, 0x74, 0x00) && put_bits(FLASH_SAFETY_TIMER0, 0x80, 0x00)) {
-		configured = true;
+	if (configured) {
+		return true;
 	}
-	return configured;
+	for (unsigned ch = 0; ch < 4; ch++) {
+		if (!(ch_mask & (1u << ch))) {
+			continue;
+		}
+		if (!put_bits(FLASH_STROBE_CTRL(ch), 0x74, 0x00) ||
+		    !put_bits(FLASH_SAFETY_TIMER(ch), 0x80, 0x00)) {
+			return false;
+		}
+	}
+	configured = true;
+	return true;
 }
 
-/* The light at `permille' of Android's current: its writes in its order. */
 static bool
 light(uint32_t permille)
 {
-	uint32_t ua = ANDROID_TORCH_MA * 1000 * permille / 1000, code;
+	unsigned nch = mask_popcount(ch_mask);
+	uint32_t total_ua = torch_ma * 1000u * permille / 1000u;
+	uint32_t per_ch_ua = total_ua / nch;
+	uint32_t max_code, code;
 	const char *why;
 
-	if (ua < IRES_UA) {
-		ua = IRES_UA;           /* (the driver's least: one step) */
+	if (per_ch_ua < IRES_UA) {
+		per_ch_ua = IRES_UA;
 	}
-	code = (ua + IRES_UA / 2) / IRES_UA - 1;
-	if (code > ANDROID_ITARGET) {
-		code = ANDROID_ITARGET;
+	code = (per_ch_ua + IRES_UA / 2u) / IRES_UA - 1u;
+	max_code = ((torch_ma * 1000u / nch) + IRES_UA / 2u) / IRES_UA;
+	max_code = max_code > 0 ? max_code - 1u : 0;
+	if (code > max_code) {
+		code = max_code;
+	}
+	if (code > 0x7f) {
+		code = 0x7f;
 	}
 	if (!lit && (why = trouble()) != NULL) {
 		note("not lit: %s", why);
 		give_up("trouble before the light");
 		return false;
 	}
-	if (!configure() || !put_bits(FLASH_IRESOLUTION, 0x01, 0x00) || !put_bits(FLASH_ITARGET0, 0x7f, (uint8_t)code)) {
+	if (!configure() || !put_bits(FLASH_IRESOLUTION, (uint8_t)ch_mask, 0x00)) {
 		return false;
 	}
-	if (!lit && (!put(FLASH_MODULE_EN, 0x80) || !put_bits(FLASH_EN_LED_CTRL, 0x01, 0x01))) {
+	for (unsigned ch = 0; ch < 4; ch++) {
+		if (!(ch_mask & (1u << ch))) {
+			continue;
+		}
+		if (!put_bits(FLASH_ITARGET(ch), 0x7f, (uint8_t)code)) {
+			return false;
+		}
+	}
+	if (!lit && (!put(FLASH_MODULE_EN, 0x80) || !put_bits(FLASH_EN_LED_CTRL, (uint8_t)ch_mask, (uint8_t)ch_mask))) {
 		return false;
 	}
 	lit = true;
 	return true;
 }
 
-/* Off, in Android's order: the channel, the module, the target current, the timer's bit. */
 static bool
 dark(void)
 {
-	bool ok = put_bits(FLASH_EN_LED_CTRL, 0x01, 0x00) && put(FLASH_MODULE_EN, 0x00) && put_bits(FLASH_ITARGET0, 0x7f, 0x00) &&
-	    put_bits(FLASH_SAFETY_TIMER0, 0x80, 0x00);
+	bool ok = put_bits(FLASH_EN_LED_CTRL, (uint8_t)ch_mask, 0x00) && put(FLASH_MODULE_EN, 0x00);
 
+	for (unsigned ch = 0; ok && ch < 4; ch++) {
+		if (!(ch_mask & (1u << ch))) {
+			continue;
+		}
+		ok = put_bits(FLASH_ITARGET(ch), 0x7f, 0x00) && put_bits(FLASH_SAFETY_TIMER(ch), 0x80, 0x00);
+	}
 	lit = !ok && lit;
 	return ok;
 }
 
-/* ---- torch=3: the light for iOS --------------------------------------------------------------------- */
+/* ---- torch=3: /dev/redwood-torch + sysctl hw.nx789j_torch_stats ----------------------------------- */
 
-static volatile uint32_t wanted;                /* the level asked for last, 0 to 1000 */
-static volatile uint32_t asked;                 /* how many times one was */
+static volatile uint32_t wanted;
+static volatile uint32_t asked;
 static uint32_t max_secs = 30;
+static uint32_t shown;
+
+static uint32_t
+parse_torch_ascii(const char *buf, size_t len)
+{
+	size_t i = 0;
+	uint32_t whole = 0, frac = 0, frac_div = 1;
+	bool seen_digit = false, seen_dot = false;
+
+	while (i < len && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\n' || buf[i] == '\r')) {
+		i++;
+	}
+	if (i + 2 <= len && (buf[i] == 'o' || buf[i] == 'O')) {
+		return (buf[i + 1] == 'n' || buf[i + 1] == 'N') ? 1000u : 0u;
+	}
+	for (; i < len; i++) {
+		char c = buf[i];
+		if (c >= '0' && c <= '9') {
+			seen_digit = true;
+			if (!seen_dot) {
+				whole = whole * 10u + (uint32_t)(c - '0');
+			} else if (frac_div < 1000u) {
+				frac = frac * 10u + (uint32_t)(c - '0');
+				frac_div *= 10u;
+			}
+		} else if (c == '.' && !seen_dot) {
+			seen_dot = true;
+		} else {
+			break;
+		}
+	}
+	if (!seen_digit) {
+		return 0;
+	}
+	if (seen_dot) {
+		return whole >= 1 ? 1000u : (frac * 1000u) / frac_div;
+	}
+	if (whole == 0) {
+		return 0;
+	}
+	if (whole <= 4) {
+		return whole * 250u;
+	}
+	return whole > 1000u ? 1000u : whole;
+}
 
 static int
 torch_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 {
-	uint32_t value;
+	user_ssize_t resid = uio_resid(uio);
+	uint8_t raw[32] = { 0 };
 	int error;
 
-	while (uio_resid(uio) >= (user_ssize_t)sizeof(value)) {
+	if (resid <= 0) {
+		return 0;
+	}
+	if (resid == (user_ssize_t)sizeof(uint32_t)) {
+		uint32_t value = 0;
+
 		if ((error = uiomove((caddr_t)&value, sizeof(value), uio)) != 0) {
 			return error;
 		}
-		wanted = value > 1000 ? 1000 : value;
+		if (value <= 1000u) {
+			wanted = value;
+		} else {
+			memcpy(raw, &value, sizeof(value));
+			wanted = parse_torch_ascii((const char *)raw, sizeof(value));
+		}
 		asked++;
+		return 0;
 	}
+	if (resid > (user_ssize_t)(sizeof(raw) - 1)) {
+		resid = (user_ssize_t)(sizeof(raw) - 1);
+	}
+	if ((error = uiomove((caddr_t)raw, (int)resid, uio)) != 0) {
+		return error;
+	}
+	wanted = parse_torch_ascii((const char *)raw, (size_t)resid);
+	asked++;
 	return 0;
 }
-
-/* what is lit now: the level, 0 if nothing */
-static uint32_t shown;
 
 static int
 torch_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
@@ -555,6 +675,22 @@ static const struct cdevsw torch_cdevsw = {
 	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
 };
 
+static int
+sysctl_nx789j_torch_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	char buf[220];
+
+	snprintf(buf, sizeof(buf),
+	    "mode=%u sm8750=%u found=%u apid=%u writable=%u type=0x%02x sub=0x%02x lit=%u shown=%u ma=%u mask=0x%x times=%u asked=%u broken=%u alarm_st=%u",
+	    level, sm8750 ? 1u : 0u, flash.found ? 1u : 0u, (unsigned)flash.channel, flash.writable ? 1u : 0u,
+	    (unsigned)flash_type_seen, (unsigned)flash_subtype_seen, lit ? 1u : 0u, shown, torch_ma, ch_mask,
+	    total_times_lit, asked, broken ? 1u : 0u, (unsigned)last_alarm_stage);
+	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_torch_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_torch_stats, "A", "NX789J PM8550 flash LED / torch status");
+
 static uint64_t
 now_ms(void)
 {
@@ -567,17 +703,16 @@ now_ms(void)
 static void
 serve(void)
 {
-	uint32_t applied = 0, times = 0, cut = 0;
+	uint32_t applied = 0, cut = 0;
 	uint64_t since = 0, last_look = 0;
-	bool waiting_for_off = false;           /* cut at the limit: dark until iOS asks for 0 */
+	bool waiting_for_off = false;
 	int major = cdevsw_add(-1, &torch_cdevsw);
 
 	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "redwood-torch") == NULL) {
 		say("torch: /dev/redwood-torch cannot be made\n");
 		return;
 	}
-	say("torch: THE LIGHT IS IOS'S (/dev/redwood-torch) from here on, until the run ends: at most Android's %u mA, at most %u s "
-	    "at a time\n", ANDROID_TORCH_MA, max_secs);
+	say("torch: ready on /dev/redwood-torch: max %u mA (mask %#x), limit %u s\n", torch_ma, ch_mask, max_secs);
 	while (!broken) {
 		uint32_t want = wanted;
 		uint64_t now = now_ms();
@@ -590,14 +725,15 @@ serve(void)
 		}
 		if (want != applied) {
 			if (want == 0 ? dark() : light(want)) {
-				if (applied == 0) {
+				if (applied == 0 && want != 0) {
 					since = now;
-					times++;
+					total_times_lit++;
 				}
 				if (want == 0) {
 					note("off (iOS asked for 0)");
 				} else {
-					note("ON (iOS asked for %u of 1000; the battery %d C)", wanted, redwood_battery_temperature());
+					note("ON (iOS asked for %u/1000, max %u mA, batt %d C)", wanted, torch_ma,
+					    redwood_battery_temperature());
 				}
 				applied = want;
 				shown = want;
@@ -633,10 +769,8 @@ serve(void)
 		(void)dark();
 	}
 	shown = 0;
-	say("torch: the light is given up on (%u times lit, %u cut at %u s)\n", times, cut, max_secs);
+	say("torch: service stopped (%u times lit, %u cut at %u s)\n", total_times_lit, cut, max_secs);
 }
-
-/* ---- the start ------------------------------------------------------------------------------------- */
 
 static void
 torch_thread(__unused void *parameter, __unused wait_result_t result)
@@ -644,16 +778,28 @@ torch_thread(__unused void *parameter, __unused wait_result_t result)
 	uint32_t version, channels;
 	uint8_t id[2] = { 0, 0 }, revision = 0, alarm_status = 0;
 
-	say("torch: level %u: %s\n", level, level == 1 ? "a look, reading only" : level == 2 ? "the light on once" :
-	    "the light for iOS");
+	say("torch: level %u (%s): %s\n", level, sm8750 ? "SM8750 SPMI v7 / PM8550 0x1ee" : "redwood SPMI v5 / PM8350C 0x2ee",
+	    level == 1 ? "read-only probe" : level == 2 ? "blink test" : "iOS /dev/redwood-torch service");
 	arb_core = ml_io_map(ARB_CORE_PHYS, ARB_CORE_SIZE);
 	arb_cnfg = ml_io_map(ARB_CNFG_PHYS, ARB_CNFG_SIZE);
 	arb_observer = ml_io_map(ARB_OBSERVER_PHYS, ARB_OBSERVER_SIZE);
+	if (arb_core == 0 || arb_cnfg == 0 || arb_observer == 0) {
+		say("torch: arbiter windows cannot be mapped\n");
+		goto out;
+	}
 	version = rd(arb_core + ARB_VERSION);
 	channels = rd(arb_core + ARB_FEATURES) & 0x7ff;
-	if (version < ARB_VERSION_5 || version >= ARB_VERSION_7) {
-		say("torch: PMIC arbiter version %#x, not 5: nothing done\n", version);
-		goto out;
+	say("torch: PMIC arbiter version %#x, %u channels\n", version, channels);
+	if (sm8750) {
+		if (version < ARB_VERSION_7 || version >= ARB_VERSION_8) {
+			say("torch: expected SPMI arbiter v7, got %#x: nothing done\n", version);
+			goto out;
+		}
+	} else {
+		if (version < ARB_VERSION_5 || version >= ARB_VERSION_7) {
+			say("torch: expected SPMI arbiter v5, got %#x: nothing done\n", version);
+			goto out;
+		}
 	}
 	if (channels == 0 || channels > ARB_MAX_CHANNELS) {
 		channels = ARB_MAX_CHANNELS;
@@ -664,14 +810,17 @@ torch_thread(__unused void *parameter, __unused wait_result_t result)
 		say("torch: the flash module cannot be read\n");
 		goto out;
 	}
-	say("torch: the module says type %#x, subtype %#x, revision %#x%s\n", id[0], id[1], revision,
-	    id[0] == 0x18 && id[1] == 0x07 ? ": a flash LED module of four channels, as Android's driver expects" : ": NOT WHAT WAS EXPECTED");
+	flash_type_seen = id[0];
+	flash_subtype_seen = id[1];
+	say("torch: module says type %#02x, subtype %#02x, rev %#02x%s\n", id[0], id[1], revision,
+	    id[0] == 0x18 && id[1] == 0x07 ? " (qti 4-ch flash LED OK)" : " (UNEXPECTED)");
 	show_registers();
 	if (alarm.found && get(&alarm, ALARM_SUBTYPE, &alarm_subtype) && get(&alarm, ALARM_STATUS, &alarm_status)) {
-		uint8_t stage = alarm_subtype == 0x08 ? alarm_status & 0x03 : (alarm_status >> 4) & 0x07;
+		uint8_t stage = alarm_subtype == 0x08 ? (alarm_status & 0x03) : ((alarm_status >> 4) & 0x07);
 
-		say("torch: the PMIC's temperature alarm (subtype %#x) says %#x: stage %u%s\n", alarm_subtype, alarm_status, stage,
-		    stage == 0 ? " (all is well)" : "");
+		last_alarm_stage = stage;
+		say("torch: PMIC temp alarm (subtype %#x) status %#x -> stage %u%s\n", alarm_subtype, alarm_status, stage,
+		    stage == 0 ? " (ok)" : "");
 	} else {
 		alarm.found = false;
 	}
@@ -679,10 +828,14 @@ torch_thread(__unused void *parameter, __unused wait_result_t result)
 		goto out;
 	}
 	if (!flash.writable) {
-		say("torch: the channel is not ours to write through: nothing written\n");
+		say("torch: channel %u is NOT owned by system 0 (APSS): refusing to write\n", flash.channel);
 		goto out;
 	}
-	flash.write = ml_io_map(ARB_CHNLS_PHYS + 0x10000UL * flash.channel, 0x1000);
+	flash.write = ml_io_map(ARB_CHNLS_PHYS + ARB_CHNL_STRIDE * flash.channel, 0x1000UL);
+	if (flash.write == 0) {
+		say("torch: write channel %u cannot be mapped\n", flash.channel);
+		goto out;
+	}
 	PE_parse_boot_argn("torch_max_s", &max_secs, sizeof(max_secs));
 	max_secs = max_secs < 1 ? 1 : max_secs > 120 ? 120 : max_secs;
 	if (level == 2) {
@@ -691,18 +844,18 @@ torch_thread(__unused void *parameter, __unused wait_result_t result)
 		const char *why = NULL;
 
 		PE_parse_boot_argn("torch_secs", &secs, sizeof(secs));
-		secs = secs < 1 ? 1 : secs > max_secs ? max_secs : secs;
-		say("torch: the light ON at Android's %u mA (ITARGET %u, 12.5 mA steps) for %u s\n", ANDROID_TORCH_MA, ANDROID_ITARGET,
-		    secs);
+		secs = secs < 1 ? 1 : secs > 10 ? 10 : secs;
+		say("torch: blink test ON at %u mA (mask %#x) for %u s\n", torch_ma, ch_mask, secs);
 		if (light(1000)) {
 			uint8_t rt = 0, s1 = 0, s2 = 0;
 
+			total_times_lit++;
 			wait_ms(50);
 			(void)get(&flash, FLASH_INT_RT_STS, &rt);
 			(void)get(&flash, FLASH_STATUS1, &s1);
 			(void)get(&flash, FLASH_STATUS2, &s2);
-			note("lit at Android's %u mA; 50 ms on: interrupt status %#x (%s), channels %#x, temperature and supply %#x",
-			    ANDROID_TORCH_MA, rt, (rt & 0x10) ? "ramped up" : "NOT ramped up", s1, s2);
+			note("lit at %u mA; 50ms: rt=%#x (%s) s1=%#x s2=%#x", torch_ma, rt,
+			    (rt & 0x10) ? "ramped" : "not-ramped", s1, s2);
 			show_registers();
 			for (until = now_ms() + secs * 1000ull; now_ms() < until && (why = trouble()) == NULL;) {
 				wait_ms(100);
@@ -732,12 +885,32 @@ redwood_torch_init(void)
 		return;
 	}
 	level = level > 3 ? 3 : level;
+	sm8750 = hakios_soc_is_sm8750();
+	if (sm8750) {
+		flash.name = "PM8550 flash LED";
+		flash.id = 0x1ee;
+		alarm.name = "PM8550 temp alarm";
+		alarm.id = 0x10a;
+	} else {
+		flash.name = "PM8350C flash LED";
+		flash.id = 0x2ee;
+		alarm.name = "PM8350C temp alarm";
+		alarm.id = 0x20a;
+	}
+	PE_parse_boot_argn("torch_ma", &torch_ma, sizeof(torch_ma));
+	if (torch_ma < 1 || torch_ma > TORCH_MAX_MA) {
+		torch_ma = 125;
+	}
+	PE_parse_boot_argn("torch_mask", &ch_mask, sizeof(ch_mask));
+	ch_mask &= 0x0fu;
+	if (ch_mask == 0) {
+		ch_mask = 0x01;
+	}
 	if (kernel_thread_start(torch_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}
 }
 
-/* At the run's end and on a panic's way out: the light off, if it was ever lit. */
 void
 redwood_torch_quiesce(void)
 {
@@ -748,16 +921,16 @@ redwood_torch_quiesce(void)
 	}
 	leaving = true;
 	if (lit) {
-		broken = false;         /* (one last time, whatever went before) */
-		say("torch: at the run's end: the light %s\n", dark() ? "switched off" : "COULD NOT BE SWITCHED OFF");
+		broken = false;
+		say("torch: quiesce: light %s\n", dark() ? "switched off" : "COULD NOT BE SWITCHED OFF");
 	}
-	say("torch: what happened in this run (%u events):\n", noted);
+	say("torch: session summary (%u events):\n", noted);
 	for (unsigned i = noted > NOTES ? noted - NOTES : 0; i < noted; i++) {
 		say("torch:   %s\n", notes[i % NOTES]);
 	}
 	(void)spmi_read(&flash, FLASH_MODULE_EN, &module, 1);
 	(void)spmi_read(&flash, FLASH_EN_LED_CTRL, &channels, 1);
-	(void)spmi_read(&flash, FLASH_ITARGET0, &target, 1);
-	say("torch: at the run's end the module reads: enable %#04x, channels %#04x, target %#04x%s\n", module, channels, target,
-	    module == 0 && (channels & 0x01) == 0 && target == 0 ? " (dark)" : " (NOT DARK)");
+	(void)spmi_read(&flash, FLASH_ITARGET(0), &target, 1);
+	say("torch: quiesce readback: enable=%#04x channels=%#04x target0=%#04x%s\n", module, channels, target,
+	    module == 0 && (channels & (uint8_t)ch_mask) == 0 && target == 0 ? " (dark)" : " (NOT DARK)");
 }

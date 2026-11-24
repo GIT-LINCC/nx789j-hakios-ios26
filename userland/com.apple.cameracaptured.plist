@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>KeepAlive</key>
+	<false/>
+	<key>Label</key>
+	<string>com.apple.cameracaptured</string>
+	<key>MachServices</key>
+	<dict>
+		<key>com.apple.coremedia.flashlight</key>
+		<true/>
+		<key>com.apple.coremedia.capturesession</key>
+		<true/>
+		<key>com.apple.coremedia.capturesource</key>
+		<true/>
+		<key>com.apple.coremedia.cameraviewfinder</key>
+		<true/>
+		<key>com.apple.coremedia.sandboxserver.xpc</key>
+		<true/>
+		<key>com.apple.coremedia.externalstoragedevicemanager.xpc</key>
+		<true/>
+		<key>com.apple.coremedia.capture.deferred.containermanager.xpc</key>
+		<true/>
+		<key>com.apple.coremedia.figvirtualcapturecard.xpc</key>
+		<true/>
+		<key>com.apple.mediasafetynet.exceptions.cam</key>
+		<true/>
+	</dict>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/libexec/cameracaptured</string>
+	</array>
+	<key>ThrottleInterval</key>
+	<integer>5</integer>
+	<key>UserName</key>
+	<string>mobile</string>
+</dict>
+</plist>

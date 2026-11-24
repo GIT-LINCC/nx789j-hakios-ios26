@@ -116,7 +116,7 @@ static bool dada;
 #define ARB_FEATURES            0x004           /* [10:0] the number of channels */
 #define ARB_CHANNEL(n)          ((dada ? 0x2000 : 0x900) + 4 * (n))     /* core: [19:8] slave and peripheral, [24] interrupts go to the owner */
 #define ARB_CHANNEL_INTERRUPTS  (1u << 24)
-#define ARB_OWNER(n)            (0x700 + 4 * (n))       /* cnfg: [2:0] the system that may write through channel n */
+#define ARB_OWNER(n)            ((dada ? 0x0 : 0x700) + 4 * (n))       /* cnfg: [2:0] the system that may write through channel n (v7=cnfg+4*n) */
 #define ARB_MAX_CHANNELS        (dada ? 1024 : 512)
 
 #define OBSERVER_COMMAND        0x00
