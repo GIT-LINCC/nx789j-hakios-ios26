@@ -179,6 +179,7 @@ ALLOWED_PRIOR_A = {
         '3b3a1f8ab7988cfb5710772840fd2ad42edf21be0404c270fb827218204781a9',  # hakios stage2 trial-102-cam3 vendor_boot.img (Stage 3 common kernel + cam_probe=3 + 3-way audio baseline)
         'f086c5e53bfeb85f51d8fda4f636ef4c58df2d9279ac83e4f38a11f2f1416787',  # hakios stage2 trial-102-mpss4 vendor_boot.img (Stage 3 common kernel + mpss_probe=4 L3a + 3-way audio baseline)
         '9863f6d292c08ec61b2ec40b17e2ea992d635d6fd5c8c547f0ed79eae8b21413',  # hakios stage2 trial-102-cam3-v2 vendor_boot.img (Stage 3A TPG v2.3.0 + SMMU S2CR fix + 3-way audio baseline)
+        'f43cc94ee6728e701ce84614aa3848d1502052bbb4e7912e079e5446809bb037',  # hakios stage2 trial-102-cam3-v2.1 vendor_boot.img (Stage 3A + preserve shared mmcx.lvl for MDSS/DSI display)
     },
 }
 

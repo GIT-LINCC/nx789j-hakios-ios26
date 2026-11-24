@@ -31,20 +31,22 @@
  *        MCLK2 gpio91 + eGPIO reset gpio3 bit11/12; leaves OIS/AF ldom7 & gpio111 untouched by
  *        default -> bit-bang CCI0 M1 gpio115/116, 7-bit 0x36, 2B reg 0x300b == 0x5045) and
  *        powers down in strict reverse order, restoring all GPIOs;
- *      - Tears down PLL0, MCLKCC ctl, titan_top_gdsc, GCC branches, and mmcx.lvl cleanly.
+ *      - Tears down PLL0, MCLKCC ctl, titan_top_gdsc, and GCC camera branches cleanly
+ *        (preserves shared RPMh mmcx.lvl/mxc.lvl used by MDSS/DPU/DSI0).
  *    Exports lock-free/IRQ-safe `hakios_dada_camera_quiesce()` and read-only `sysctl hw.nx789j_cam_stats`.
  *
  * 3) RedMagic 10 Pro (NX789J, SM8750) Stage 3A Titan 980 on-chip TPG colorbar loopback (`cam_probe=3`):
  *    Triggered by boot-arg `cam_probe=3` on SM8750 only (refused on non-SM8750), zero external sensor
  *    dependency. Delays 40 s by default (`cam_probe_delay` / `dadacam_delay`). Brings up RPMh (`xo.lvl`,
  *    `mmcx.lvl`, `MM1`/`MM0` BCM) + GCC camera AHB/AXI/XO + `titan_top_gdsc` + CAMCC Taycan ELU `PLL0`
- *    (1200 MHz Main / 600 MHz Even / 400 MHz Odd) + RCG2s (`slow_ahb` 80 MHz, `camnoc_rt_axi` 200 MHz,
- *    `cphy_rx`/`ife_lite`/`ife_lite_csid` 400 MHz, `xo`) + CBCRs; sets up Apps SMMU (`0x15000000`) safe
- *    bypass SMR for `SID=0x1c00` under `redwood_smmu_lock`; allocates 2 contiguous DMA frame slots; runs
- *    `tpg13@0ad8b000` (v1.4.0 RAW10 colorbars) -> `csid_lite0@0ad6d000` (`TPG_MUX_EN|TPG_NUM_SEL=1`) ->
- *    `vfe_lite0@0ad6e000` (RDI0 WM0 frame-mode DMA to RAM); polls `CSID_BUF_DONE_IRQ_STATUS` for >=3
- *    frames; validates non-zero pixels, colorbar horizontal transitions, and FNV-1a hash; then stops
- *    streaming and tears down SMMU/clocks/PLL0/GDSC/MM1/MMCX in strict reverse order.
+ *    (1200 MHz Main / 600 MHz Even / 400 MHz Odd) + RCG2s (`slow_ahb` 80 MHz, `fast_ahb` 300 MHz,
+ *    `camnoc_rt_axi` 200 MHz, `cphy_rx`/`ife_lite`/`ife_lite_csid` 400 MHz, `xo`) + CBCRs; sets up
+ *    Apps SMMU (`0x15000000`) safe bypass SMR for `SID=0x1c00` under `redwood_smmu_lock`; allocates 2
+ *    contiguous DMA frame slots; runs `tpg13@0ad8b000` (v1.4.0 RAW10 colorbars) -> `csid_lite0@0ad6d000`
+ *    (`TPG_MUX_EN|TPG_NUM_SEL=1`) -> `vfe_lite0@0ad6e000` (RDI0 WM0 frame-mode DMA to RAM); polls
+ *    `CSID_BUF_DONE_IRQ_STATUS` for >=3 frames; validates non-zero pixels, colorbar horizontal transitions,
+ *    and FNV-1a hash; then stops streaming and tears down SMMU/clocks/PLL0/GDSC/MM1 in strict reverse
+ *    order (preserves shared RPMh mmcx.lvl and MM0 used by MDSS/DPU/DSI0).
  *
  * 4) Legacy Xiaomi 15 (dada) OVX9100 active power-up prototype:
  *    Retained strictly behind `dadacam>=2` on `dada` only (refused on `nx789j`).
@@ -1542,15 +1544,20 @@ stage2_clocks_down(struct s2_clk_state *st)
 		}
 		st->gcc_changed_mask = 0;
 	}
+	/*
+	 * NEVER zero shared RPMh domains (mmcx.lvl / mxc.lvl) on teardown or error rollback:
+	 * APSS has a single active-set vote per RPMh resource with no cross-driver refcount,
+	 * and MDSS/DPU/DSI0 rely on MMCX staying powered (zeroing mmcx.lvl stalls DSI & freezes display).
+	 */
 	if (st->mxc_voted) {
-		(void)hakios_rpmh_level("mxc.lvl", 0);
+		say("s2: skipping mxc.lvl=0 teardown (shared SoC domain)\n");
 		st->mxc_voted = false;
 	}
 	if (st->mmcx_voted) {
-		(void)hakios_rpmh_level("mmcx.lvl", 0);
+		say("s2: skipping mmcx.lvl=0 teardown (shared with MDSS/DPU/DSI0)\n");
 		st->mmcx_voted = false;
 	}
-	say("s2: camera clocks/GDSC/MMCX restored\n");
+	say("s2: camera clocks/GDSC restored (shared mmcx.lvl preserved)\n");
 }
 
 static bool
@@ -2346,16 +2353,20 @@ s3_clocks_down(struct s3_clk_state *st)
 			}
 		}
 	}
-	/* Release camera-private MM1 BCM only; NEVER zero shared MM0/MC0/SH0 used by Display/CPU */
+	/*
+	 * Release camera/video-only MM1 BCM (`qnm_camnoc_*`/`qns_mem_noc_sf` in Linux sm8750.c).
+	 * NEVER zero shared MM0 (`qns_mem_noc_hf`), MC0/SH0, or mmcx.lvl: APSS has a single active-set
+	 * RPMh vote with no cross-driver refcount, and MDSS/DPU/DSI0 depend on MMCX + MM0 staying on.
+	 */
 	if (st->mm1_voted) {
 		(void)hakios_rpmh_write("MM1", 1u << 30); /* commit=1, valid=0 */
 		st->mm1_voted = false;
 	}
 	if (st->mmcx_voted) {
-		(void)hakios_rpmh_level("mmcx.lvl", 0u);
+		say("s3a: skipping mmcx.lvl=0 teardown (shared with MDSS/DPU/DSI0)\n");
 		st->mmcx_voted = false;
 	}
-	say("s3a: clocks/PLL0/GDSC/MM1/MMCX restored\n");
+	say("s3a: clocks/PLL0/GDSC/MM1 restored (shared mmcx.lvl/MM0 preserved)\n");
 }
 
 static bool
