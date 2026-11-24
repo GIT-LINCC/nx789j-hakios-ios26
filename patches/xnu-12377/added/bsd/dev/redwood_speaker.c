@@ -67,6 +67,7 @@
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/redwood_audio.h>
 
@@ -74,10 +75,17 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t thread_terminate(thread_t thread);
 extern void loader_log_putc(char c);
+extern bool hakios_soc_is_sm8750(void);
 
 static vm_offset_t tlmm, gcc, cmd_db;
+static bool sm8750;
 static uint32_t probe_level;
 static bool leaving;                    /* on a panic's way out: nothing sleeps, nothing is said but to the loader */
+static uint16_t seen_chip_id[2];
+static uint32_t stat_starts, stat_stops, stat_faults;
+static int stat_temp[2], stat_vbat[2];
+static uint32_t stat_dsp_periods, stat_dsp_refused, stat_dsp_last_st;
+static bool stat_dsp_up, stat_amps_active;
 
 /* Every line to the loader's log as well: what is written to the amplifiers should be known even if the kernel dies. */
 static int say(const char *format, ...) __printflike(1, 2);
@@ -111,6 +119,7 @@ static inline void
 wr(vm_offset_t address, uint32_t value)
 {
 	*(volatile uint32_t *)address = value;
+	__builtin_arm_dsb(0xf);
 }
 
 /* Waits without sleeping (also with interrupts off, on a panic's way out). */
@@ -139,32 +148,73 @@ wait_ms(uint32_t ms)
 
 #define TLMM_PHYS               0x0f100000UL
 #define TLMM_SIZE               0x100000UL
+#define TLMM_SIZE_SM8750        0x102000UL
 #define GPIO_CFG(n)             (tlmm + 0x1000UL * (n))         /* [1:0] pull, [5:2] function, [8:6] drive, [9] output */
 #define GPIO_IO(n)              (tlmm + 0x1000UL * (n) + 4)     /* bit 0 in, bit 1 out */
-#define CFG_PULL_UP             3
+#define CFG_PULL_UP             3u
 #define CFG_OUTPUT              (1u << 9)
+#define CFG_I2C_PULL            (1u << 13)      /* SM8750 TLMM strong I2C hub pull-up (qcom,i2c_pull) */
 
-#define PIN_SDA                 12      /* the serial engine's first pin is the data line, the second the clock */
-#define PIN_SCL                 13
+static unsigned pin_sda = 12;
+static unsigned pin_scl = 13;
+static uint32_t i2c_pull = CFG_PULL_UP;
+
+#define PIN_SDA                 pin_sda
+#define PIN_SCL                 pin_scl
+
+static void
+speaker_hw_init(void)
+{
+	if (tlmm != 0) {
+		return;
+	}
+	sm8750 = hakios_soc_is_sm8750();
+	if (sm8750) {
+		/* NX789J SM8750: qupv3_hub_i2c3 (i2c@98c000), GPIO70 SDA / GPIO71 SCL + qcom,i2c_pull */
+		pin_sda = 70;
+		pin_scl = 71;
+		i2c_pull = CFG_PULL_UP | CFG_I2C_PULL;
+		tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE_SM8750);
+	} else {
+		pin_sda = 12;
+		pin_scl = 13;
+		i2c_pull = CFG_PULL_UP;
+		tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE);
+	}
+}
 
 static const struct {
 	unsigned pin;
 	const char *what;
-} pins[] = {
+} pins_redwood[] = {
 	{ 12, "I2C data" }, { 13, "I2C clock" }, { 97, "MI2S 0 bit clock" }, { 100, "MI2S 0 word select" },
 	{ 98, "MI2S 0 data 0" }, { 99, "MI2S 0 data 1" }, { 102, "the amplifier 0x35's interrupt" },
 	{ 45, "the amplifier 0x34's interrupt" },
 };
 
+static const struct {
+	unsigned pin;
+	const char *what;
+} pins_sm8750[] = {
+	{ 70, "I2C data (hub_i2c3)" }, { 71, "I2C clock (hub_i2c3)" },
+	{ 126, "I2S0 bit clock" }, { 127, "I2S0 data 0 (RX)" },
+	{ 128, "I2S0 data 1 (TX)" }, { 129, "I2S0 word select" },
+};
+
 static void
 show_pins(void)
 {
-	for (unsigned i = 0; i < sizeof(pins) / sizeof(pins[0]); i++) {
-		uint32_t cfg = rd(GPIO_CFG(pins[i].pin)), io = rd(GPIO_IO(pins[i].pin));
+	const unsigned count = sm8750 ? (unsigned)(sizeof(pins_sm8750) / sizeof(pins_sm8750[0])) :
+	    (unsigned)(sizeof(pins_redwood) / sizeof(pins_redwood[0]));
 
-		say("speaker: gpio%u (%s): function %u, pull %u, %u mA, %s, reads %u\n", pins[i].pin, pins[i].what,
-		    (cfg >> 2) & 15, cfg & 3, (((cfg >> 6) & 7) + 1) * 2, (cfg & CFG_OUTPUT) ? (io & 2 ? "drives high" : "drives low") :
-		    "input", io & 1);
+	for (unsigned i = 0; i < count; i++) {
+		unsigned pin = sm8750 ? pins_sm8750[i].pin : pins_redwood[i].pin;
+		const char *what = sm8750 ? pins_sm8750[i].what : pins_redwood[i].what;
+		uint32_t cfg = rd(GPIO_CFG(pin)), io = rd(GPIO_IO(pin));
+
+		say("speaker: gpio%u (%s): raw=%#x func %u, pull %u, i2c_pull %u, %u mA, %s, reads %u\n", pin, what,
+		    cfg, (cfg >> 2) & 15, cfg & 3, (cfg >> 13) & 1, (((cfg >> 6) & 7) + 1) * 2,
+		    (cfg & CFG_OUTPUT) ? (io & 2 ? "drives high" : "drives low") : "input", io & 1);
 	}
 }
 
@@ -181,7 +231,7 @@ static void
 line(unsigned pin, bool high)
 {
 	wr(GPIO_IO(pin), 0);
-	wr(GPIO_CFG(pin), CFG_PULL_UP | (high ? 0 : CFG_OUTPUT));
+	wr(GPIO_CFG(pin), i2c_pull | (high ? 0 : CFG_OUTPUT));
 }
 
 static bool
@@ -624,6 +674,8 @@ static void
 power_down_now(const char *why)
 {
 	broken = true;
+	stat_faults++;
+	stat_amps_active = false;
 	say("speaker: %s: BOTH AMPLIFIERS ARE POWERED DOWN AT ONCE (0x04: amplifier power-down and power-down set)\n", why);
 	for (unsigned i = 0; i < 2; i++) {
 		struct amplifier *a = &amplifiers[i];
@@ -729,9 +781,7 @@ faulty(struct amplifier *a, uint16_t *status)
 bool
 redwood_speaker_prepare(const uint8_t *acf, uint64_t size)
 {
-	if (tlmm == 0) {
-		tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE);
-	}
+	speaker_hw_init();
 	broken = false;
 	say("speaker: the amplifiers are prepared as Android's driver prepares them; the I2C pins as found:\n");
 	show_pins();
@@ -749,6 +799,7 @@ redwood_speaker_prepare(const uint8_t *acf, uint64_t size)
 			power_down_now("an amplifier does not answer");
 			return false;
 		}
+		seen_chip_id[i] = id;
 		say("speaker: the amplifier %s: chip ID %#06x, %s\n", a->where, id, amplifier_name(id));
 		if (id != AW_ID_AW88261) {
 			return false;
@@ -884,6 +935,8 @@ redwood_speaker_start(void)
 		}
 		say("speaker: THE AMPLIFIER %s RUNS, unmuted at the lowest volume (status %#06x)\n", a->where, status);
 	}
+	stat_starts++;
+	stat_amps_active = true;
 	return true;
 }
 
@@ -1012,6 +1065,8 @@ redwood_speaker_monitor(bool tell)
 		}
 		t /= (int)(a->looks < 3 ? a->looks : 3);
 		v /= (int)(a->looks < 3 ? a->looks : 3);
+		stat_temp[i] = t;
+		stat_vbat[i] = v;
 		a->temp_row = monitor_row(a, true, t, a->temp_row);
 		a->vbat_row = monitor_row(a, false, v, a->vbat_row);
 		less = (a->temp_row >= 0 ? a->temp_rows[a->temp_row].less : 0) + (a->vbat_row >= 0 ? a->vbat_rows[a->vbat_row].less : 0);
@@ -1062,6 +1117,8 @@ redwood_speaker_stop(void)
 		a->started = false;
 		say("speaker: THE AMPLIFIER %s IS POWERED DOWN\n", a->where);
 	}
+	stat_stops++;
+	stat_amps_active = false;
 }
 
 void
@@ -1097,6 +1154,7 @@ show_amplifiers(void)
 			say("speaker: nobody at I2C address %#x: not powered, or not there\n", amplifiers[i].address);
 			continue;
 		}
+		seen_chip_id[i] = id;
 		say("speaker: the amplifier %s is there: chip ID %#06x, %s\n", amplifiers[i].where, id, amplifier_name(id));
 		for (unsigned r = 0; r < sizeof(more) / sizeof(more[0]); r++) {
 			if (register_read(amplifiers[i].address, more[r].reg, &value)) {
@@ -1182,14 +1240,15 @@ show_power(void)
 static void
 probe_thread(__unused void *parameter, __unused wait_result_t result)
 {
-	if (tlmm == 0) {
-		tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE);
-	}
-	gcc = ml_io_map(GCC_PHYS, GCC_SIZE);
-	cmd_db = ml_io_map_wcomb(CMD_DB_PHYS, CMD_DB_SIZE);      /* memory, not registers: no alignment rules */
-	say("speaker: a look at the phone's sound hardware (level %u; nothing is switched on)\n", probe_level);
+	speaker_hw_init();
+	say("speaker: a look at the phone's sound hardware (sm8750=%u level=%u sda=%u scl=%u; nothing is switched on)\n",
+	    sm8750 ? 1u : 0u, probe_level, pin_sda, pin_scl);
 	show_pins();
-	show_power();
+	if (!sm8750) {
+		gcc = ml_io_map(GCC_PHYS, GCC_SIZE);
+		cmd_db = ml_io_map_wcomb(CMD_DB_PHYS, CMD_DB_SIZE);      /* memory, not registers: no alignment rules */
+		show_power();
+	}
 	if (probe_level >= 2) {
 		show_amplifiers();
 	}
@@ -1197,13 +1256,56 @@ probe_thread(__unused void *parameter, __unused wait_result_t result)
 	thread_terminate(current_thread());
 }
 
+void redwood_speaker_audio_stats_set(uint32_t periods, uint32_t refused, uint32_t last_status, bool dsp_up, bool amps_on);
+
+void
+redwood_speaker_audio_stats_set(uint32_t periods, uint32_t refused, uint32_t last_status, bool dsp_up, bool amps_on)
+{
+	stat_dsp_periods = periods;
+	stat_dsp_refused = refused;
+	stat_dsp_last_st = last_status;
+	stat_dsp_up = dsp_up;
+	stat_amps_active = amps_on;
+}
+
+static int
+sysctl_nx789j_speaker_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	char buf[256];
+	int n;
+
+	n = snprintf(buf, sizeof(buf),
+	    "sm8750=%u probe=%u chip0=0x%04x chip1=0x%04x prep=%u/%u on=%u/%u broken=%u "
+	    "vol=%u/%u temp=%d/%d vbat=%d/%d starts=%u stops=%u faults=%u "
+	    "dsp_up=%u periods=%u refused=%u last_st=0x%x active=%u",
+	    sm8750 ? 1u : 0u, probe_level, seen_chip_id[0], seen_chip_id[1],
+	    amplifiers[0].prepared ? 1u : 0u, amplifiers[1].prepared ? 1u : 0u,
+	    amplifiers[0].started ? 1u : 0u, amplifiers[1].started ? 1u : 0u,
+	    broken ? 1u : 0u, amplifiers[0].volume, amplifiers[1].volume,
+	    stat_temp[0], stat_temp[1], stat_vbat[0], stat_vbat[1],
+	    stat_starts, stat_stops, stat_faults,
+	    stat_dsp_up ? 1u : 0u, stat_dsp_periods, stat_dsp_refused, stat_dsp_last_st,
+	    stat_amps_active ? 1u : 0u);
+	return SYSCTL_OUT(req, buf, (size_t)n + 1);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_speaker_stats,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_nx789j_speaker_stats, "A", "NX789J AW88261 dual speaker and AudioReach stats");
+
 void
 redwood_speaker_init(void)
 {
 	thread_t thread;
 
 	if (!PE_parse_boot_argn("speaker_probe", &probe_level, sizeof(probe_level)) || probe_level == 0) {
-		return;
+		uint32_t da = 0;
+
+		if (hakios_soc_is_sm8750() && PE_parse_boot_argn("dadaaudio", &da, sizeof(da)) && da == 1) {
+			probe_level = 2;
+		} else {
+			return;
+		}
 	}
 	if (kernel_thread_start(probe_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);

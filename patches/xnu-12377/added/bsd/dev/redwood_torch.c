@@ -881,11 +881,17 @@ redwood_torch_init(void)
 {
 	thread_t thread;
 
-	if (!PE_parse_boot_argn("torch", &level, sizeof(level)) || level == 0) {
+	sm8750 = hakios_soc_is_sm8750();
+	if (!PE_parse_boot_argn("torch", &level, sizeof(level))) {
+		if (!sm8750) {
+			return;
+		}
+		level = 3;      /* default enabled on SM8750 NX789J (override with torch=0) */
+	}
+	if (level == 0) {
 		return;
 	}
 	level = level > 3 ? 3 : level;
-	sm8750 = hakios_soc_is_sm8750();
 	if (sm8750) {
 		flash.name = "PM8550 flash LED";
 		flash.id = 0x1ee;

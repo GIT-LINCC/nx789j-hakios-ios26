@@ -1103,7 +1103,13 @@ redwood_haptic_init(void)
 {
 	thread_t thread;
 
-	if (!PE_parse_boot_argn("haptic", &level, sizeof(level)) || level == 0) {
+	if (!PE_parse_boot_argn("haptic", &level, sizeof(level))) {
+		if (!hakios_soc_is_sm8750()) {
+			return;
+		}
+		level = 5;      /* default enabled on SM8750 NX789J (override with haptic=0) */
+	}
+	if (level == 0) {
 		return;
 	}
 	if (level > 5) {

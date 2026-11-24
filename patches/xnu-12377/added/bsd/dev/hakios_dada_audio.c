@@ -51,6 +51,9 @@ extern void (*hakios_adsp_gpr_event)(uint32_t opcode, uint32_t token, const uint
 extern bool hakios_dada_amp_setup(void);
 extern void hakios_dada_amp_power(bool on);
 extern void hakios_dada_amp_status(const char *when);
+extern bool hakios_soc_is_sm8750(void);
+extern const uint8_t *redwood_wifi_file(const char *name, uint64_t *size);
+extern void redwood_speaker_audio_stats_set(uint32_t periods, uint32_t refused, uint32_t last_status, bool dsp_up, bool amps_on);
 
 #define APPS_SMMU_PHYS          0x15000000UL
 #define APPS_SMMU_SIZE          0x100000UL
@@ -111,6 +114,10 @@ static uint64_t buffer_pa, dsp_address;
 static volatile uint8_t *buffer;
 static uint32_t map_handle;
 static uint32_t token = 100;
+static bool nx_aw88261;                 /* SM8750 NX789J: Primary MI2S 32-bit SD0 + dual AW88261 + redwood_guard */
+static uint32_t nx_below = 48;          /* default 6.0 dB under Android's -2.125 dB profile (override via sound_below=) */
+static uint32_t nx_gain = 0;            /* optional pre-guard gain in eighths of a dB (override via sound_gain=) */
+static int16_t period_pcm[PERIOD_FRAMES * CHANNELS];
 
 static inline uint32_t
 rd(vm_offset_t a)
@@ -389,15 +396,23 @@ graph_open_ex(struct pkt *p, uint32_t sg, uint32_t direction, uint32_t scenario,
 }
 
 static void
-pcm_output(struct pkt *p, uint32_t iid, uint32_t interleaving)
+pcm_output_bits(struct pkt *p, uint32_t iid, uint32_t interleaving, uint16_t bits)
 {
 	uint32_t at = param_begin(p, iid, 0x08001008);
+	uint16_t container = (bits == 24) ? 32 : bits;
 
 	put32(p, 1); put32(p, 0x09001000); put32(p, (16u + CHANNELS + 3u) & ~3u);
-	put16(p, 16); put16(p, 1); put16(p, 16); put16(p, 15); put16(p, 1); put16(p, interleaving); put16(p, 0);
+	put16(p, bits); put16(p, 1); put16(p, container); put16(p, (uint16_t)(bits - 1));
+	put16(p, 1); put16(p, interleaving); put16(p, 0);
 	put16(p, CHANNELS);
 	put8(p, 1); put8(p, 2);         /* front left, front right */
 	param_end(p, at);
+}
+
+static void
+pcm_output(struct pkt *p, uint32_t iid, uint32_t interleaving)
+{
+	pcm_output_bits(p, iid, interleaving, 16);
 }
 
 /* A packet sent and its answer waited for: true for a basic result of status 0 (or a map's handle). */
@@ -499,12 +514,22 @@ graphs_up(void)
 	}
 	begin(&p, OUR_PORT, APM_IID, OP_SET_CFG);
 	cmd = cmd_begin(&p);
-	at = param_begin(&p, IID_SPEAKER_I2S, 0x08001019);      /* LPAIF, secondary, data line 1, our frame clock */
-	put32(&p, 0); put32(&p, 1); put16(&p, 2); put16(&p, 1);
-	param_end(&p, at);
-	at = param_begin(&p, IID_SPEAKER_I2S, 0x08001017);      /* 48 kHz, 16 bits, 2 channels, fixed point */
-	put32(&p, RATE); put16(&p, 16); put16(&p, CHANNELS); put32(&p, 1);
-	param_end(&p, at);
+	if (nx_aw88261) {
+		/* NX789J MTP_acdb_cal.acdb (blk_4075): LPAIF=0, PRIMARY=0, SD0=1 (gpio127), WS internal=1; 48 kHz 32-bit stereo */
+		at = param_begin(&p, IID_SPEAKER_I2S, 0x08001019);
+		put32(&p, 0); put32(&p, 0); put16(&p, 1); put16(&p, 1);
+		param_end(&p, at);
+		at = param_begin(&p, IID_SPEAKER_I2S, 0x08001017);
+		put32(&p, RATE); put16(&p, 32); put16(&p, CHANNELS); put32(&p, 1);
+		param_end(&p, at);
+	} else {
+		at = param_begin(&p, IID_SPEAKER_I2S, 0x08001019);      /* LPAIF, secondary, data line 1, our frame clock */
+		put32(&p, 0); put32(&p, 1); put16(&p, 2); put16(&p, 1);
+		param_end(&p, at);
+		at = param_begin(&p, IID_SPEAKER_I2S, 0x08001017);      /* 48 kHz, 16 bits, 2 channels, fixed point */
+		put32(&p, RATE); put16(&p, 16); put16(&p, CHANNELS); put32(&p, 1);
+		param_end(&p, at);
+	}
 	at = param_begin(&p, IID_SPEAKER_I2S, 0x08001018);      /* frame size factor 1 */
 	put32(&p, 1);
 	param_end(&p, at);
@@ -519,8 +544,8 @@ graphs_up(void)
 	}
 	begin(&p, OUR_PORT, APM_IID, OP_SET_CFG);
 	cmd = cmd_begin(&p);
-	pcm_output(&p, IID_PLAY_DEC, 1);
-	pcm_output(&p, IID_PLAY_CNV, 3);
+	pcm_output_bits(&p, IID_PLAY_DEC, 1, 16);
+	pcm_output_bits(&p, IID_PLAY_CNV, 3, nx_aw88261 ? 32 : 16);
 	cmd_end(&p, cmd);
 	finish(&p);
 	if (!command(&p, "the decoder's and converter's formats")) {
@@ -634,11 +659,21 @@ fill_period(uint32_t slot)
 			r = ring[2 * at + 1];
 			ring_tail++;
 		}
-		out[2 * i] = l;
-		out[2 * i + 1] = r;
+		period_pcm[2 * i] = l;
+		period_pcm[2 * i + 1] = r;
 		loud |= (l > 8 || l < -8 || r > 8 || r < -8);
 	}
 	lck_spin_unlock(&ring_lock);
+	if (nx_aw88261) {
+		/* Always run redwood_guard (200 Hz HPF + 0.2s/3s/60s RMS + peak + monitor limiters) */
+		redwood_guard_process(period_pcm, PERIOD_FRAMES);
+		if (loud && redwood_audio_recording_fed()) {
+			redwood_audio_record_fed(period_pcm, PERIOD_FRAMES);
+		}
+	}
+	for (uint32_t i = 0; i < PERIOD_FRAMES * CHANNELS; i++) {
+		out[i] = period_pcm[i];
+	}
 	return loud;
 }
 
@@ -668,34 +703,112 @@ wait_done(uint32_t ms)
 static void
 feeder(void)
 {
-	uint32_t next = 0, quiet = QUIET_PERIODS, reported = 0;
-	bool amps_on = false;
-	uint64_t last_report = mach_absolute_time(), now, interval;
+	uint32_t next = 0, quiet_limit = nx_aw88261 ? (3 * RATE / PERIOD_FRAMES) : QUIET_PERIODS;
+	uint32_t quiet = quiet_limit, reported = 0;
+	bool amps_on = false, given_up = false, muted = false;
+	uint32_t extra = 0, vol_gen = 0, monitor = 0, mon_looks = 0;
+	uint64_t last_report = mach_absolute_time(), last_health = 0, last_mon = 0, now, interval, health_int, mon_int;
 
 	nanoseconds_to_absolutetime(10ull * NSEC_PER_SEC, &interval);
+	nanoseconds_to_absolutetime(200ull * NSEC_PER_MSEC, &health_int);
+	nanoseconds_to_absolutetime(1000ull * NSEC_PER_MSEC, &mon_int);
 	for (;;) {
+		if (nx_aw88261) {
+			uint32_t ex_now = 0, gen_now = 0;
+			bool mut_now = false;
+
+			if (redwood_audio_volume(&ex_now, &mut_now, &gen_now) && gen_now != vol_gen) {
+				vol_gen = gen_now;
+				extra = ex_now;
+				muted = mut_now;
+				say("sound: iOS volume update: %s%u.%03u dB below cap (%u.%03u dB under Android)\n",
+				    muted ? "muted; " : "", extra / 8, extra % 8 * 125, (nx_below + extra) / 8,
+				    (nx_below + extra) % 8 * 125);
+				if (muted) {
+					redwood_guard_attenuation(REDWOOD_GUARD_SILENT);
+					if (amps_on) {
+						redwood_speaker_stop();
+						amps_on = false;
+					}
+				} else if (amps_on && !given_up) {
+					if (!redwood_speaker_volume(nx_below + extra, 1)) {
+						redwood_guard_attenuation(REDWOOD_GUARD_SILENT);
+						amps_on = false;
+						given_up = true;
+					} else {
+						redwood_guard_attenuation(nx_below + extra);
+					}
+				}
+			}
+		}
 		while (sent_count - done_count < IN_FLIGHT) {
 			bool loud = fill_period(next % SLOTS);
 
 			quiet = loud ? 0 : quiet + 1;
-			if (loud && !amps_on) {
-				hakios_dada_amp_power(true);
-				amps_on = true;
-				say("sound: the amplifiers on\n");
+			if (loud && !amps_on && !given_up && !muted) {
+				if (nx_aw88261) {
+					if (!redwood_speaker_start() || !redwood_speaker_volume(nx_below + extra, 1)) {
+						say("sound: AW88261 amplifiers failed to start; continuing silently\n");
+						redwood_guard_attenuation(REDWOOD_GUARD_SILENT);
+						given_up = true;
+					} else {
+						redwood_guard_attenuation(nx_below + extra);
+						amps_on = true;
+						last_health = mach_absolute_time();
+						last_mon = 0;
+						say("sound: dual AW88261 amplifiers ON (below=%u.%03u dB)\n",
+						    (nx_below + extra) / 8, (nx_below + extra) % 8 * 125);
+					}
+				} else {
+					hakios_dada_amp_power(true);
+					amps_on = true;
+					say("sound: the amplifiers on\n");
+				}
 			}
 			if (!send_period(next % SLOTS)) {
 				say("a period could not be sent: the feeder stops\n");
+				if (nx_aw88261 && amps_on) {
+					redwood_guard_attenuation(REDWOOD_GUARD_SILENT);
+					redwood_speaker_stop();
+				}
 				return;
 			}
 			next++;
 		}
-		if (amps_on && quiet >= QUIET_PERIODS) {
-			hakios_dada_amp_power(false);
+		if (amps_on && quiet >= quiet_limit) {
+			if (nx_aw88261) {
+				redwood_guard_attenuation(REDWOOD_GUARD_SILENT);
+				redwood_speaker_stop();
+				say("silence: dual AW88261 amplifiers OFF\n");
+			} else {
+				hakios_dada_amp_power(false);
+				say("silence: the amplifiers off\n");
+			}
 			amps_on = false;
-			say("silence: the amplifiers off\n");
 		}
 		wait_done(100);
 		now = mach_absolute_time();
+		if (nx_aw88261) {
+			if (amps_on && now - last_health >= health_int) {
+				last_health = now;
+				if (!redwood_speaker_healthy()) {
+					redwood_guard_attenuation(REDWOOD_GUARD_SILENT);
+					amps_on = false;
+					given_up = true;
+				} else if (last_mon == 0 || now - last_mon >= mon_int) {
+					uint32_t wanted = redwood_speaker_monitor((mon_looks++ % 10) == 0);
+
+					last_mon = now;
+					if (wanted != monitor) {
+						say("sound: AW88261 monitor attenuation %u.%03u -> %u.%03u dB\n",
+						    monitor / 8, monitor % 8 * 125, wanted / 8, wanted % 8 * 125);
+						monitor = wanted;
+						redwood_guard_monitor(monitor);
+					}
+				}
+			}
+			redwood_speaker_audio_stats_set(done_count, done_bad, last_bad_status, true, amps_on);
+		}
 		if (now - last_report > interval && done_count != reported) {
 			say("%u periods played (%u refused, last status %#x)\n", done_count, done_bad, last_bad_status);
 			reported = done_count;
@@ -709,13 +822,15 @@ feeder(void)
 static void
 pins(void)
 {
-	static const unsigned i2s[] = { 121, 122, 123, 124 };
+	static const unsigned i2s_dada[] = { 121, 122, 123, 124 };
+	static const unsigned i2s_nx[] = { 126, 127, 128, 129 };
+	const unsigned *i2s = nx_aw88261 ? i2s_nx : i2s_dada;
 
-	for (unsigned i = 0; i < sizeof(i2s) / sizeof(i2s[0]); i++) {
+	for (unsigned i = 0; i < 4; i++) {
 		vm_offset_t cfg = ml_io_map(TLMM_PHYS + 0x1000UL * i2s[i], 0x1000);
 		uint32_t old = rd(cfg);
 
-		/* function 1 (i2s1_*), 8 mA, no pull; the eGPIO pads given to the application processor */
+		/* function 1 (i2s0_* on NX789J / i2s1_* on dada), 8 mA, no pull; preserve eGPIO bit if set */
 		wr(cfg, (old & (1u << 11)) | ((old & (1u << 11)) ? 1u << 12 : 0) | 1u << 2 | 3u << 6);
 		say("gpio%u: %#x -> %#x\n", i2s[i], old, rd(cfg));
 	}
@@ -1652,8 +1767,31 @@ audio_thread(void *arg __unused, wait_result_t wr_ __unused)
 			}
 		}
 	}
+	const uint8_t *acf = NULL;
+	uint64_t acf_size = 0;
+
+	if (hakios_soc_is_sm8750()) {
+		acf = redwood_wifi_file("aw882xx_acf.bin", &acf_size);
+		if (acf != NULL && acf_size >= 0x50) {
+			nx_aw88261 = true;
+			PE_parse_boot_argn("sound_below", &nx_below, sizeof(nx_below));
+			PE_parse_boot_argn("sound_gain", &nx_gain, sizeof(nx_gain));
+			if (nx_gain > REDWOOD_GUARD_MAX_GAIN) {
+				nx_gain = REDWOOD_GUARD_MAX_GAIN;
+			}
+			say("NX789J SM8750 dual AW88261 mode (fw/aw882xx_acf.bin %llu B, Primary MI2S SD0 32-bit, below=%u.%03u dB, gain=%u.%03u dB)\n",
+			    acf_size, nx_below / 8, nx_below % 8 * 125, nx_gain / 8, nx_gain % 8 * 125);
+		}
+	}
 	pins();
-	if (!hakios_dada_amp_setup()) {
+	if (nx_aw88261) {
+		if (!redwood_speaker_prepare(acf, acf_size)) {
+			say("dual AW88261 prepare failed: no sound\n");
+			return;
+		}
+		redwood_guard_configure(true, nx_gain);
+		redwood_guard_attenuation(REDWOOD_GUARD_SILENT);
+	} else if (!hakios_dada_amp_setup()) {
 		say("no amplifier: no sound\n");
 		return;
 	}
@@ -1668,8 +1806,20 @@ audio_thread(void *arg __unused, wait_result_t wr_ __unused)
 		return;
 	}
 	say("the graphs run\n");
-	hakios_dada_amp_status("before");
-	hakios_dada_amp_power(true);
+	bool test_amps_ok = false;
+	if (nx_aw88261) {
+		delay_for_interval(10, NSEC_PER_MSEC);
+		if (redwood_speaker_start() && redwood_speaker_volume(nx_below, 1)) {
+			test_amps_ok = true;
+			redwood_guard_attenuation(nx_below);
+		} else {
+			say("dual AW88261 failed to start for test tone (continuing DSP check only)\n");
+		}
+	} else {
+		hakios_dada_amp_status("before");
+		hakios_dada_amp_power(true);
+		test_amps_ok = true;
+	}
 	{
 		uint32_t next = 0, periods = RATE / 2 / PERIOD_FRAMES;
 		uint64_t start = mach_absolute_time(), end, ns;
@@ -1679,6 +1829,9 @@ audio_thread(void *arg __unused, wait_result_t wr_ __unused)
 				tone_period(next % SLOTS);
 				if (!send_period(next % SLOTS)) {
 					say("the test tone: a period could not be sent\n");
+					if (nx_aw88261 && test_amps_ok) {
+						redwood_speaker_stop();
+					}
 					return;
 				}
 				next++;
@@ -1699,8 +1852,18 @@ audio_thread(void *arg __unused, wait_result_t wr_ __unused)
 		say("the test tone: %u periods sent, %u done (%u refused, status %#x) in %llu ms (%llu ms of sound)\n", sent_count,
 		    done_count, done_bad, last_bad_status, ns / NSEC_PER_MSEC, (uint64_t)done_count * PERIOD_FRAMES * 1000 / RATE);
 	}
-	hakios_dada_amp_status("with the tone");
-	hakios_dada_amp_power(false);
+	if (nx_aw88261) {
+		if (test_amps_ok) {
+			(void)redwood_speaker_healthy();
+			(void)redwood_speaker_monitor(true);
+			redwood_guard_attenuation(REDWOOD_GUARD_SILENT);
+			redwood_speaker_stop();
+		}
+		redwood_speaker_audio_stats_set(done_count, done_bad, last_bad_status, done_count > 0, false);
+	} else {
+		hakios_dada_amp_status("with the tone");
+		hakios_dada_amp_power(false);
+	}
 	if (done_count == 0) {
 		say("the DSP took no period: what iOS plays does not go to it\n");
 		return;
@@ -1722,7 +1885,7 @@ audio_thread(void *arg __unused, wait_result_t wr_ __unused)
 	if (ring == NULL) {
 		return;
 	}
-	redwood_audio_set_sink("the speakers (the audio DSP, dada)", sink);
+	redwood_audio_set_sink(nx_aw88261 ? "the speakers (SM8750 AudioReach + dual AW88261)" : "the speakers (the audio DSP, dada)", sink);
 	feeder();
 }
 

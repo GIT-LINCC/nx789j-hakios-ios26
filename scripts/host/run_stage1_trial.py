@@ -160,6 +160,10 @@ ALLOWED_PRIOR_A = {
         '8619a0c4798e8ebf36dd6b2924217684079ff413b985ba5705f61a9ce7214ec9',  # hakios stage2 trial-95 vendor_boot.img (PM8550 0x1ee torch + fixed FigCapturePreloadShaders)
         'b4269a39979059edb044e5829e50f613bd1351e85b55e6a7bfcae4751e5b3865',  # hakios stage2 trial-96-v1 vendor_boot.img (AW86927 linear haptic + AHSFirmwareReadyNotifier)
         'd6d9477b8cc3fba4a9a6430a35745075a79249c2ffe0283bad593e41300ff413',  # hakios stage2 trial-96 vendor_boot.img (AW86927 + AID8021 dual-route + native SpringBoard haptics)
+        '68684f7824a7f903ecfc04f8960276007c9a5e3a788860241ff18a8d8b495408',  # hakios stage2 trial-97-probe vendor_boot.img (read-only AW88261 + SMMU probe)
+        'f087d46d136c9c8ddd99a58ff409d3eeed16826f8b3c9b14a6c946faa392ce47',  # hakios stage2 trial-97-v1 vendor_boot.img (dual AW88261 + AudioReach)
+        'cd11743a1f0a05dbd46b0dddc820e1dab859b6e27c80edb5ad9742a4354c1f5c',  # hakios stage2 trial-97-v2 vendor_boot.img (torch=3 + AUVolume)
+        '9f5bc00572042f6e5cdcdedf4b839596c94223cb0680cd041da744420d9aee25',  # hakios stage2 trial-97 vendor_boot.img (dual AW88261 + AudioReach + DisableOutputProcessing + torch=3)
     },
 }
 
