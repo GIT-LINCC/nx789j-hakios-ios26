@@ -155,6 +155,7 @@ ALLOWED_PRIOR_A = {
         '5202fc2592a8b1dad37078d9ebbe4421168701db575a102e362aaa10a528f640',  # hakios stage2 trial-92 vendor_boot.img
         '968c386edd4b936ebbc9c1306c4d1cfdb6b81707e01e3e19305464a5254ace5b',  # hakios stage2 trial-93-v1 vendor_boot.img (zh-Hans prefs)
         '74085809677050ef549ce438822a0a83df8515f70f3f617ef10826c8e1b7637b',  # hakios stage2 trial-93 vendor_boot.img (dsu_unixnu=1 + zh-Hans UI + Pinyin)
+        '966ee5669f99bd9c8a75182d6da4cbc29b11176d029bb831f82bb24cc5dc9c56',  # hakios stage2 trial-94 vendor_boot.img (MiniAppleARMBacklight dynamic slider)
     },
 }
 

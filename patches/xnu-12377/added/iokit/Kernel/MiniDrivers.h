@@ -15,6 +15,8 @@
 
 void MiniIOSurfaceStart(IOService * provider);
 void MiniIOMobileFramebufferStart(IOService * provider);
+void MiniAppleARMBacklightStart(IOService * provider);
+IOReturn MiniAppleARMBacklightFramebufferProperties(OSObject * properties);
 void MiniAppleKeyStoreStart(void);
 void MiniIONetworkStackStart(void);
 

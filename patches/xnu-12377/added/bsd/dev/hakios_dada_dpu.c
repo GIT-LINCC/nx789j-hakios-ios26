@@ -32,6 +32,7 @@
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
 #include <sys/param.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 
 #include "hakios_soc.h"         /* which phone is this (the panel commands below are nx789j's) */
@@ -506,8 +507,10 @@ static vm_offset_t panel_dsi;
 static uint32_t panel_bl;               /* the DBV asked for (nx789j_bl), 0: never set */
 static bool panel_off, panel_ours;
 static uint32_t panel_saved_ar;
+static uint32_t panel_bl_ok, panel_bl_err;
 static TUNABLE(uint32_t, panel_power_on, "fb_power", 1);
 
+#define NX789J_BL_MIN           16u
 #define NX789J_BL_MAX           0xdbbu
 
 /* COUNT commands {length, bytes...}, autorefresh paused around them (or kept paused if keep_paused); 0 or error */
@@ -636,6 +639,80 @@ hakios_dada_panel_power(bool on)
 	say("panel: display %s (iOS asked): %d\n", on ? "on" : "off", rc);
 	return rc == 0;
 }
+
+uint32_t hakios_dada_panel_get_brightness(void);
+uint32_t
+hakios_dada_panel_get_brightness(void)
+{
+	return panel_bl;
+}
+
+bool hakios_dada_panel_set_brightness(uint32_t dbv);
+bool
+hakios_dada_panel_set_brightness(uint32_t dbv)
+{
+	int rc = 0;
+
+	if (!sc.ready || !panel_ours) {
+		return false;
+	}
+	if (dbv == 0) {
+		/* Panel blanking is owned by hakios_dada_panel_power(false); preserve panel_bl for wake. */
+		return true;
+	}
+	if (dbv < NX789J_BL_MIN) {
+		dbv = NX789J_BL_MIN;
+	} else if (dbv > NX789J_BL_MAX) {
+		dbv = NX789J_BL_MAX;
+	}
+	lck_mtx_lock(&panel_lock);
+	if (panel_bl == dbv) {
+		lck_mtx_unlock(&panel_lock);
+		return true;
+	}
+	panel_bl = dbv;
+	if (!panel_off) {
+		rc = panel_brightness_locked(dbv);
+		if (rc == 0) {
+			panel_bl_ok++;
+		} else {
+			panel_bl_err++;
+		}
+	}
+	lck_mtx_unlock(&panel_lock);
+	return rc == 0;
+}
+
+static int
+sysctl_nx789j_bl_stats SYSCTL_HANDLER_ARGS
+{
+	#pragma unused(oidp, arg1, arg2)
+	char buf[128];
+
+	snprintf(buf, sizeof(buf), "dbv=%u max=%u min=%u ok=%u err=%u off=%u ours=%u",
+	    panel_bl, NX789J_BL_MAX, NX789J_BL_MIN, panel_bl_ok, panel_bl_err,
+	    panel_off ? 1u : 0u, panel_ours ? 1u : 0u);
+	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_bl_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_nx789j_bl_stats, "A", "NX789J OLED panel DCS brightness state and counters");
+
+static int
+sysctl_nx789j_bl_set SYSCTL_HANDLER_ARGS
+{
+	#pragma unused(oidp, arg1, arg2)
+	int val = (int)panel_bl;
+	int error = sysctl_handle_int(oidp, &val, 0, req);
+
+	if (error == 0 && req->newptr != USER_ADDR_NULL && val > 0) {
+		(void)hakios_dada_panel_set_brightness((uint32_t)val);
+	}
+	return error;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_bl_dbv, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_nx789j_bl_set, "I", "NX789J OLED panel live DCS 0x51 DBV (16..3515)");
 
 int hakios_dada_scanout_init(uint64_t fb, uint32_t panel_w, uint32_t panel_h, uint32_t row_bytes, uint32_t frame_bytes);
 int

@@ -1,0 +1,494 @@
+/*
+ * MiniAppleARMBacklight: stand-in for Apple's AppleARMBacklight service for NX789J iOS 26 (23G90).
+ *
+ * Adapted from upstream iola1999/hackios-xnu-kernel (k90-port) MiniAppleARMBacklight.cpp:
+ * - Provides the exact CoreBrightness (23G90) IORegistry contract so backboardd never crashes or
+ *   stalls: backlight-control=true, IODisplayParameters (brightness 0..65536 slider domain,
+ *   rawBrightness 16..3515 NX789J DBV, BrightnessMilliNits 5000..400000),
+ *   backlight-calibration-parameters (5/140/400 nits), 11-point backlight-marketing-table,
+ *   and use-AAP/use-cabal/use-new-AAP-ramp = 0.
+ * - Accepts live updates from both AppleARMBacklight::setProperties (brightness / brightness-nits /
+ *   DisplayBrightness) and IOMobileFramebuffer::setProperties (IOMFBBrightnessLevel), while ignoring
+ *   iBoot DisplayBrightnessNitsNVRAM seeds.
+ * - Dispatches physical OLED DSI DCS 0x51 updates asynchronously via a coalesced thread_call_t so
+ *   backboardd's IPC thread returns in microseconds with zero touch or animation stutter.
+ * - Escape hatch: boot-arg nx789j_dyn_bl=0 disables registration cleanly.
+ */
+#include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
+#include <IOKit/IOPlatformExpert.h>
+#include <IOKit/IOService.h>
+#include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSCollectionIterator.h>
+#include <libkern/c++/OSData.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSSymbol.h>
+#include <kern/clock.h>
+#include <kern/thread_call.h>
+#include <pexpert/pexpert.h>
+#include <sys/proc.h>
+#include <sys/systm.h>
+
+#include "MiniDrivers.h"
+
+extern "C" {
+uint32_t hakios_dada_panel_get_brightness(void);
+bool hakios_dada_panel_set_brightness(uint32_t dbv);
+}
+
+#define kBLValueMin             16u
+#define kBLValueMax             0xdbbu          /* NX789J stock qcom,mdss-dsi-bl-max-level (3515) */
+#define kBLValueDefault         900u
+#define kBLMilliNitsMin         5000u
+#define kBLMilliNitsMid         140000u
+#define kBLMilliNitsMax         400000u
+#define kBLLogMS                150u
+#define kBLApplyMinMS           8u              /* coalesce rapid slider bursts to <= 125 Hz */
+
+/* 11-point 5 + 395*x^1.55 perceptual curve matching CoreBrightness 23G90 (0x1e2746810). */
+static const uint32_t kBLMarketingMilliNits[] = {
+	5000, 16160, 37660, 66190, 100550, 140000, 184050, 232340, 284570, 340520, 400000,
+};
+
+static inline uint64_t
+fixed_nits(uint64_t millinits)
+{
+	return (millinits << 16) / 1000;
+}
+
+static void
+bl_setNumber(OSDictionary * dict, const char * key, uint64_t value)
+{
+	OSNumber * n = OSNumber::withNumber(value, 32);
+
+	if (n != NULL) {
+		dict->setObject(key, n);
+		n->release();
+	}
+}
+
+static uint32_t
+millinits_to_slider16(uint32_t millinits)
+{
+	const unsigned n = sizeof(kBLMarketingMilliNits) / sizeof(kBLMarketingMilliNits[0]);
+	const unsigned segments = n - 1;
+
+	if (millinits <= kBLMarketingMilliNits[0]) {
+		return 0;
+	}
+	if (millinits >= kBLMarketingMilliNits[segments]) {
+		return 65536u;
+	}
+	for (unsigned i = 0; i < segments; i++) {
+		uint32_t lo = kBLMarketingMilliNits[i];
+		uint32_t hi = kBLMarketingMilliNits[i + 1];
+
+		if (millinits <= hi && hi > lo) {
+			uint64_t span = hi - lo;
+			uint64_t num = ((uint64_t) i * span + (millinits - lo)) * 65536ULL;
+			uint64_t den = (uint64_t) segments * span;
+
+			return (uint32_t) ((num + den / 2) / den);
+		}
+	}
+	return 65536u;
+}
+
+static uint64_t
+dbv_to_millinits(uint64_t v)
+{
+	if (v <= kBLValueMin) {
+		return kBLMilliNitsMin;
+	}
+	if (v >= kBLValueMax) {
+		return kBLMilliNitsMax;
+	}
+	return kBLMilliNitsMin + (v - kBLValueMin) * (kBLMilliNitsMax - kBLMilliNitsMin) / (kBLValueMax - kBLValueMin);
+}
+
+static uint64_t
+millinits_to_dbv(uint64_t mn)
+{
+	if (mn <= kBLMilliNitsMin) {
+		return kBLValueMin;
+	}
+	if (mn >= kBLMilliNitsMax) {
+		return kBLValueMax;
+	}
+	return kBLValueMin + (mn - kBLMilliNitsMin) * (kBLValueMax - kBLValueMin) / (kBLMilliNitsMax - kBLMilliNitsMin);
+}
+
+class AppleARMBacklight : public IOService
+{
+	OSDeclareDefaultStructors(AppleARMBacklight);
+
+public:
+	virtual IOReturn setProperties(OSObject * properties) APPLE_KEXT_OVERRIDE;
+	void publish(uint64_t value, uint64_t millinits);
+};
+
+OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
+
+static struct {
+	AppleARMBacklight *     service;
+	IOLock *                lock;
+	thread_call_t           log_call;
+	thread_call_t           apply_call;
+	uint64_t                logged;
+	uint64_t                last_apply;
+	uint64_t                last_v;
+	uint64_t                last_millinits;
+	uint32_t                pending_v;
+	uint32_t                applied_v;
+	uint32_t                req_count;
+	uint32_t                unlogged;
+	bool                    apply_pending;
+	char                    line[320];
+} bl;
+
+static OSDictionary *
+bl_range(uint64_t min, uint64_t max, uint64_t value)
+{
+	OSDictionary * dict = OSDictionary::withCapacity(3);
+
+	if (dict != NULL) {
+		bl_setNumber(dict, "min", min);
+		bl_setNumber(dict, "max", max);
+		bl_setNumber(dict, "value", value);
+	}
+	return dict;
+}
+
+void
+AppleARMBacklight::publish(uint64_t value, uint64_t millinits)
+{
+	OSDictionary * parameters = OSDictionary::withCapacity(3);
+	uint64_t pos = millinits_to_slider16((uint32_t) millinits);
+	OSDictionary * brightness = bl_range(0, 65536u, pos);
+	OSDictionary * raw = bl_range(kBLValueMin, kBLValueMax, value);
+	OSDictionary * nits = bl_range(kBLMilliNitsMin, kBLMilliNitsMax, millinits);
+
+	if (parameters != NULL && brightness != NULL && raw != NULL && nits != NULL) {
+		parameters->setObject("brightness", brightness);
+		parameters->setObject("rawBrightness", raw);
+		parameters->setObject("BrightnessMilliNits", nits);
+		setProperty("IODisplayParameters", parameters);
+	}
+	OSSafeReleaseNULL(nits);
+	OSSafeReleaseNULL(raw);
+	OSSafeReleaseNULL(brightness);
+	OSSafeReleaseNULL(parameters);
+}
+
+static void
+publish_calibration(IOService * service)
+{
+	OSDictionary * calibration = OSDictionary::withCapacity(9);
+	uint32_t table[sizeof(kBLMarketingMilliNits) / sizeof(kBLMarketingMilliNits[0])];
+	uint32_t zero = 0;
+	OSData * marketing;
+	OSData * zero_data = OSData::withBytes(&zero, sizeof(zero));
+
+	for (unsigned i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
+		table[i] = (uint32_t) fixed_nits(kBLMarketingMilliNits[i]);
+	}
+	marketing = OSData::withBytes(table, sizeof(table));
+	if (calibration != NULL) {
+		bl_setNumber(calibration, "lMinPanel", fixed_nits(kBLMilliNitsMin));
+		bl_setNumber(calibration, "lMidPanel", fixed_nits(kBLMilliNitsMid));
+		bl_setNumber(calibration, "lMaxPanel", fixed_nits(kBLMilliNitsMax));
+		bl_setNumber(calibration, "lMinProduct", fixed_nits(kBLMilliNitsMin));
+		bl_setNumber(calibration, "lMidProduct", fixed_nits(kBLMilliNitsMid));
+		bl_setNumber(calibration, "lMaxProduct", fixed_nits(kBLMilliNitsMax));
+		bl_setNumber(calibration, "current-for-max-backlight", 0);
+		bl_setNumber(calibration, "current-for-mid-backlight", 0);
+		bl_setNumber(calibration, "hardware-max-current-limit", 0);
+		service->setProperty("backlight-calibration-parameters", calibration);
+	}
+	if (marketing != NULL) {
+		service->setProperty("backlight-marketing-table", marketing);
+	}
+	if (zero_data != NULL) {
+		service->setProperty("use-AAP", zero_data);
+		service->setProperty("use-cabal", zero_data);
+		service->setProperty("use-new-AAP-ramp", zero_data);
+	}
+	OSSafeReleaseNULL(zero_data);
+	OSSafeReleaseNULL(marketing);
+	OSSafeReleaseNULL(calibration);
+}
+
+static size_t
+list_keys(char * line, size_t size, size_t used, OSDictionary * dict)
+{
+	OSCollectionIterator * each = OSCollectionIterator::withCollection(dict);
+	OSSymbol * key;
+
+	while (each != NULL && used < size && (key = OSDynamicCast(OSSymbol, each->getNextObject())) != NULL) {
+		OSObject * obj = dict->getObject(key);
+		OSNumber * n = OSDynamicCast(OSNumber, obj);
+		OSDictionary * sub = OSDynamicCast(OSDictionary, obj);
+
+		if (n != NULL) {
+			used += (size_t) snprintf(line + used, size - used, " %s=%llu", key->getCStringNoCopy(), n->unsigned64BitValue());
+		} else if (sub != NULL) {
+			used += (size_t) snprintf(line + used, size - used, " %s={", key->getCStringNoCopy());
+			used = list_keys(line, size, used < size ? used : size, sub);
+			if (used < size) {
+				used += (size_t) snprintf(line + used, size - used, " }");
+			}
+		} else {
+			used += (size_t) snprintf(line + used, size - used, " %s=?", key->getCStringNoCopy());
+		}
+	}
+	OSSafeReleaseNULL(each);
+	return used < size ? used : size;
+}
+
+static void
+bl_print(uint64_t now)
+{
+	if (bl.unlogged > 1) {
+		IOLog("MiniAppleARMBacklight: %s (last of %u)\n", bl.line, bl.unlogged);
+	} else {
+		IOLog("MiniAppleARMBacklight: %s\n", bl.line);
+	}
+	bl.logged = now;
+	bl.unlogged = 0;
+}
+
+static void
+bl_log(void)
+{
+	uint64_t now = mach_absolute_time(), interval;
+
+	nanoseconds_to_absolutetime(kBLLogMS * NSEC_PER_MSEC, &interval);
+	bl.unlogged++;
+	if (bl.logged == 0 || now - bl.logged >= interval) {
+		bl_print(now);
+	} else if (bl.unlogged == 1) {
+		thread_call_enter_delayed(bl.log_call, bl.logged + interval);
+	}
+}
+
+static void
+bl_log_later(thread_call_param_t, thread_call_param_t)
+{
+	IOLockLock(bl.lock);
+	if (bl.unlogged != 0) {
+		bl_print(mach_absolute_time());
+	}
+	IOLockUnlock(bl.lock);
+}
+
+static void
+bl_apply_worker(thread_call_param_t, thread_call_param_t)
+{
+	uint32_t v = 0;
+
+	IOLockLock(bl.lock);
+	if (!bl.apply_pending) {
+		IOLockUnlock(bl.lock);
+		return;
+	}
+	v = bl.pending_v;
+	bl.apply_pending = false;
+	bl.last_apply = mach_absolute_time();
+	IOLockUnlock(bl.lock);
+
+	if (v != 0 && hakios_dada_panel_set_brightness(v)) {
+		IOLockLock(bl.lock);
+		bl.applied_v = v;
+		IOLockUnlock(bl.lock);
+	}
+}
+
+static void
+bl_schedule_apply_locked(uint32_t v)
+{
+	uint64_t now = mach_absolute_time(), min_gap;
+
+	if (v == bl.applied_v && !bl.apply_pending) {
+		return;
+	}
+	bl.pending_v = v;
+	if (bl.apply_pending) {
+		return;
+	}
+	bl.apply_pending = true;
+	nanoseconds_to_absolutetime(kBLApplyMinMS * NSEC_PER_MSEC, &min_gap);
+	if (bl.last_apply == 0 || now - bl.last_apply >= min_gap) {
+		thread_call_enter(bl.apply_call);
+	} else {
+		thread_call_enter_delayed(bl.apply_call, bl.last_apply + min_gap);
+	}
+}
+
+static void
+bl_take(OSDictionary * dict, const char * value_key, const char * nits_key)
+{
+	OSNumber * nits = OSDynamicCast(OSNumber, dict->getObject(nits_key));
+	OSNumber * value = value_key != NULL ? OSDynamicCast(OSNumber, dict->getObject(value_key)) : NULL;
+	OSDictionary * db_dict = OSDynamicCast(OSDictionary, dict->getObject("DisplayBrightness"));
+	bool plain_nits = false;
+	uint64_t v, millinits;
+	char who[24] = "?";
+	size_t used;
+
+	if (value_key != NULL && nits == NULL && value == NULL && db_dict != NULL) {
+		nits = OSDynamicCast(OSNumber, db_dict->getObject("NitsPhysical"));
+		if (nits == NULL) {
+			nits = OSDynamicCast(OSNumber, db_dict->getObject("Nits"));
+		}
+		plain_nits = nits != NULL;
+	}
+
+	proc_selfname(who, sizeof(who));
+	used = (size_t) snprintf(bl.line, sizeof(bl.line), "%s[%d] -> %s:", who, proc_selfpid(),
+	    value_key != NULL ? "backlight" : "framebuffer");
+	used = list_keys(bl.line, sizeof(bl.line), used < sizeof(bl.line) ? used : sizeof(bl.line), dict);
+
+	if (nits != NULL) {
+		uint64_t n16 = nits->unsigned64BitValue();
+		int64_t s16 = (int64_t) n16;
+
+		if (s16 <= 0) {
+			/* Panel off handled by IOMobileFramebuffer power selector; preserve last brightness for wake. */
+			snprintf(bl.line + used, sizeof(bl.line) - used,
+			    "; off (%lld), keeping dbv=%llu (%llu.%03llu nits)",
+			    (long long) s16, bl.last_v, bl.last_millinits / 1000, bl.last_millinits % 1000);
+			bl_log();
+			return;
+		}
+		if (plain_nits) {
+			millinits = (n16 < kBLMilliNitsMax / 1000 ? n16 : kBLMilliNitsMax / 1000) * 1000;
+		} else {
+			millinits = (n16 < fixed_nits(kBLMilliNitsMax) ? n16 : fixed_nits(kBLMilliNitsMax)) * 1000 >> 16;
+		}
+		millinits = millinits < kBLMilliNitsMin ? kBLMilliNitsMin :
+		    millinits > kBLMilliNitsMax ? kBLMilliNitsMax : millinits;
+		v = millinits_to_dbv(millinits);
+	} else if (value != NULL) {
+		v = value->unsigned64BitValue();
+		if (v == 0) {
+			snprintf(bl.line + used, sizeof(bl.line) - used,
+			    "; off (value 0), keeping dbv=%llu (%llu.%03llu nits)",
+			    bl.last_v, bl.last_millinits / 1000, bl.last_millinits % 1000);
+			bl_log();
+			return;
+		}
+		v = v < kBLValueMin ? kBLValueMin : v > kBLValueMax ? kBLValueMax : v;
+		millinits = dbv_to_millinits(v);
+	} else {
+		snprintf(bl.line + used, sizeof(bl.line) - used, "; ignored");
+		bl_log();
+		return;
+	}
+
+	bl.req_count++;
+	bl.last_v = v;
+	bl.last_millinits = millinits;
+	bl_schedule_apply_locked((uint32_t) v);
+	bl.service->publish(v, millinits);
+	snprintf(bl.line + used, sizeof(bl.line) - used, "; dbv=%llu (%llu.%03llu nits) req=%u",
+	    v, millinits / 1000, millinits % 1000, bl.req_count);
+	bl_log();
+}
+
+IOReturn
+AppleARMBacklight::setProperties(OSObject * properties)
+{
+	OSDictionary * dict = OSDynamicCast(OSDictionary, properties);
+
+	if (dict == NULL) {
+		return kIOReturnBadArgument;
+	}
+	IOLockLock(bl.lock);
+	OSNumber * nvram_nits = OSDynamicCast(OSNumber, dict->getObject("DisplayBrightnessNitsNVRAM"));
+	if (nvram_nits != NULL &&
+	    dict->getObject("brightness-nits") == NULL &&
+	    dict->getObject("brightness") == NULL &&
+	    dict->getObject("DisplayBrightness") == NULL) {
+		IOLockUnlock(bl.lock);
+		return kIOReturnSuccess;
+	}
+	bl_take(dict, "brightness", "brightness-nits");
+	IOLockUnlock(bl.lock);
+	return kIOReturnSuccess;
+}
+
+IOReturn
+MiniAppleARMBacklightFramebufferProperties(OSObject * properties)
+{
+	OSDictionary * dict = OSDynamicCast(OSDictionary, properties);
+
+	if (dict == NULL || bl.service == NULL || OSDynamicCast(OSNumber, dict->getObject("IOMFBBrightnessLevel")) == NULL) {
+		return kIOReturnUnsupported;
+	}
+	IOLockLock(bl.lock);
+	bl_take(dict, NULL, "IOMFBBrightnessLevel");
+	IOLockUnlock(bl.lock);
+	return kIOReturnSuccess;
+}
+
+void
+MiniAppleARMBacklightStart(IOService * provider)
+{
+	uint32_t enabled = 1;
+	uint32_t boot_v;
+	uint64_t boot_mn;
+	AppleARMBacklight * backlight;
+
+	if (PE_parse_boot_argn("nx789j_dyn_bl", &enabled, sizeof(enabled)) && enabled == 0) {
+		IOLog("MiniAppleARMBacklight: disabled by nx789j_dyn_bl=0\n");
+		return;
+	}
+
+	backlight = OSTypeAlloc(AppleARMBacklight);
+	bl.lock = IOLockAlloc();
+	bl.log_call = thread_call_allocate(bl_log_later, NULL);
+	bl.apply_call = thread_call_allocate(bl_apply_worker, NULL);
+	if (bl.lock == NULL || bl.log_call == NULL || bl.apply_call == NULL ||
+	    backlight == NULL || !backlight->init()) {
+		OSSafeReleaseNULL(backlight);
+		IOLog("MiniAppleARMBacklight: cannot create service\n");
+		return;
+	}
+
+	boot_v = hakios_dada_panel_get_brightness();
+	if (boot_v == 0) {
+		boot_v = kBLValueDefault;
+	}
+	if (boot_v < kBLValueMin) {
+		boot_v = kBLValueMin;
+	} else if (boot_v > kBLValueMax) {
+		boot_v = kBLValueMax;
+	}
+	boot_mn = dbv_to_millinits(boot_v);
+	bl.last_v = boot_v;
+	bl.applied_v = boot_v;
+	bl.pending_v = boot_v;
+	bl.last_millinits = boot_mn;
+
+	backlight->setProperty("backlight-control", kOSBooleanTrue);
+	backlight->publish(bl.last_v, bl.last_millinits);
+	publish_calibration(backlight);
+	if (!backlight->attach(provider)) {
+		backlight->release();
+		IOLog("MiniAppleARMBacklight: cannot attach service\n");
+		return;
+	}
+	backlight->setName("backlight");
+	if (!backlight->start(provider)) {
+		backlight->detach(provider);
+		backlight->release();
+		return;
+	}
+	bl.service = backlight;
+	backlight->registerService();
+	IOLog("MiniAppleARMBacklight: ready dbv %u..%u (start=%u, %llu.%03llu nits), calibration %u/%u/%u nits\n",
+	    kBLValueMin, kBLValueMax, boot_v, boot_mn / 1000, boot_mn % 1000,
+	    kBLMilliNitsMin / 1000, kBLMilliNitsMid / 1000, kBLMilliNitsMax / 1000);
+}
