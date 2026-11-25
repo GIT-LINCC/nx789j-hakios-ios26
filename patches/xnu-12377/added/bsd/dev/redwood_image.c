@@ -30,6 +30,9 @@ int redwood_modem_fat_iter(int (*cb)(const char *name, uint32_t size, bool is_di
 int redwood_modem_fat_open(const char *name, void **handle_out, uint64_t *size_out);
 int redwood_modem_fat_read(void *handle, uint64_t offset, void *buf, size_t len, size_t *got_out);
 void redwood_modem_fat_close(void *handle);
+int redwood_bt_fat_info(char *part_out, size_t part_cap, uint32_t *fat_bits_out, uint32_t *bps_out, uint32_t *csz_out, uint32_t *entries_out, bool *has_image_dir_out);
+int redwood_bt_fat_iter(int (*cb)(const char *name, uint32_t size, bool is_dir, void *ctx), void *ctx);
+int redwood_bt_fat_iter_subdir(const char *subdir, int (*cb)(const char *name, uint32_t size, bool is_dir, void *ctx), void *ctx);
 
 /* ---- APFS ---- */
 
@@ -271,18 +274,27 @@ fat_read_chain(uint16_t first_clus, uint32_t want_bytes, bool is_dir, size_t *ou
 	return buf;
 }
 
-static bool
-fat_dir_find(const uint8_t *dir_buf, size_t dir_len, const char *want, bool want_dir, uint16_t *out_clus, uint32_t *out_size)
+struct fat_find_ctx {
+	const char *want;
+	bool        want_dir;
+	bool        found;
+	uint32_t    clus;
+	uint32_t    size;
+};
+
+static int
+fat_dir_walk_buf(const uint8_t *dir_buf, size_t dir_len, bool is_fat32,
+    int (*cb)(const char *name, uint32_t size, bool is_dir, uint32_t clus, void *ctx), void *ctx)
 {
 	static const uint8_t lfn_offs[13] = { 1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30 };
 	char lfn[260];
 	bool have_lfn = false;
 
-	if (dir_buf == NULL) {
-		return false;
+	if (dir_buf == NULL || dir_len < 32U || cb == NULL) {
+		return ENOENT;
 	}
 	memset(lfn, 0, sizeof(lfn));
-	for (size_t off = 0; off + 32 <= dir_len; off += 32) {
+	for (size_t off = 0; off + 32U <= dir_len; off += 32U) {
 		const uint8_t *e = dir_buf + off;
 		uint8_t attr = e[11];
 
@@ -298,9 +310,9 @@ fat_dir_find(const uint8_t *dir_buf, size_t dir_len, const char *want, bool want
 			if ((e[0] & 0x40U) != 0) {
 				memset(lfn, 0, sizeof(lfn));
 			}
-			if (ord >= 1 && ord <= 19) {
+			if (ord >= 1U && ord <= 19U) {
 				uint32_t base = (ord - 1U) * 13U;
-				for (uint32_t k = 0; k < 13U && base + k < sizeof(lfn) - 1; k++) {
+				for (uint32_t k = 0; k < 13U && base + k < sizeof(lfn) - 1U; k++) {
 					uint16_t ch = fat_le16(e + lfn_offs[k]);
 					if (ch == 0 || ch == 0xffffU) {
 						lfn[base + k] = 0;
@@ -318,27 +330,98 @@ fat_dir_find(const uint8_t *dir_buf, size_t dir_len, const char *want, bool want
 		}
 		char sfn[16];
 		unsigned p = 0;
-		for (unsigned k = 0; k < 8 && e[k] != ' '; k++) {
+		for (unsigned k = 0; k < 8U && e[k] != ' '; k++) {
 			sfn[p++] = fat_lower((char)e[k]);
 		}
 		if (e[8] != ' ') {
 			sfn[p++] = '.';
-			for (unsigned k = 8; k < 11 && e[k] != ' '; k++) {
+			for (unsigned k = 8U; k < 11U && e[k] != ' '; k++) {
 				sfn[p++] = fat_lower((char)e[k]);
 			}
 		}
 		sfn[p] = 0;
 		const char *cand = (have_lfn && lfn[0] != 0) ? lfn : sfn;
 		bool is_dir = (attr & 0x10U) != 0;
+		uint32_t fsize = fat_le32(e + 28);
+		uint32_t clus = (uint32_t)fat_le16(e + 26);
+		if (is_fat32) {
+			clus |= ((uint32_t)fat_le16(e + 20) << 16);
+		}
 		have_lfn = false;
 
-		if (is_dir == want_dir && fat_name_eq(cand, want)) {
-			*out_clus = fat_le16(e + 26);
-			*out_size = fat_le32(e + 28);
-			return true;
+		int rc = cb(cand, fsize, is_dir, clus, ctx);
+		if (rc != 0) {
+			return rc;
 		}
 	}
-	return false;
+	return 0;
+}
+
+static int
+fat_find_cb(const char *name, uint32_t size, bool is_dir, uint32_t clus, void *vctx)
+{
+	struct fat_find_ctx *ctx = vctx;
+
+	if (is_dir == ctx->want_dir && fat_name_eq(name, ctx->want)) {
+		ctx->found = true;
+		ctx->clus = clus;
+		ctx->size = size;
+		return 1;
+	}
+	return 0;
+}
+
+static bool
+fat_dir_find_ex(const uint8_t *dir_buf, size_t dir_len, const char *want, bool want_dir, bool is_fat32, uint32_t *out_clus, uint32_t *out_size)
+{
+	struct fat_find_ctx ctx = { .want = want, .want_dir = want_dir, .found = false, .clus = 0, .size = 0 };
+
+	(void)fat_dir_walk_buf(dir_buf, dir_len, is_fat32, fat_find_cb, &ctx);
+	if (!ctx.found) {
+		return false;
+	}
+	*out_clus = ctx.clus;
+	*out_size = ctx.size;
+	return true;
+}
+
+static bool
+fat_dir_find(const uint8_t *dir_buf, size_t dir_len, const char *want, bool want_dir, uint16_t *out_clus, uint32_t *out_size)
+{
+	uint32_t clus = 0;
+
+	if (!fat_dir_find_ex(dir_buf, dir_len, want, want_dir, false, &clus, out_size)) {
+		return false;
+	}
+	*out_clus = (uint16_t)clus;
+	return true;
+}
+
+struct fat_iter_wrap {
+	int (*cb)(const char *name, uint32_t size, bool is_dir, void *ctx);
+	void *ctx;
+};
+
+static int
+fat_iter_cb(const char *name, uint32_t size, bool is_dir, __unused uint32_t clus, void *vctx)
+{
+	struct fat_iter_wrap *w = vctx;
+
+	if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+		return 0;
+	}
+	return w->cb(name, size, is_dir, w->ctx);
+}
+
+static int
+fat_dir_iter_buf(const uint8_t *dir_buf, size_t dir_len, int (*cb)(const char *name, uint32_t size, bool is_dir, void *ctx), void *ctx)
+{
+	struct fat_iter_wrap w = { .cb = cb, .ctx = ctx };
+
+	if (cb == NULL) {
+		return EINVAL;
+	}
+	return fat_dir_walk_buf(dir_buf, dir_len, false, fat_iter_cb, &w);
 }
 
 static void
@@ -569,12 +652,6 @@ redwood_modem_fat_stat(const char *name, uint64_t *size_out)
 int
 redwood_modem_fat_iter(int (*cb)(const char *name, uint32_t size, bool is_dir, void *ctx), void *ctx)
 {
-	static const uint8_t lfn_offs[13] = { 1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30 };
-	const uint8_t *dir_buf;
-	size_t dir_len;
-	char lfn[260];
-	bool have_lfn = false;
-
 	if (cb == NULL) {
 		return EINVAL;
 	}
@@ -582,72 +659,7 @@ redwood_modem_fat_iter(int (*cb)(const char *name, uint32_t size, bool is_dir, v
 		return ENOENT;
 	}
 	/* fat_image_dir is immutable once fat_ready becomes true; iterate unlocked so callbacks cannot deadlock. */
-	dir_buf = fat_image_dir;
-	dir_len = fat_image_dir_len;
-	if (dir_buf == NULL || dir_len < 32) {
-		return ENOENT;
-	}
-	memset(lfn, 0, sizeof(lfn));
-	for (size_t off = 0; off + 32 <= dir_len; off += 32) {
-		const uint8_t *e = dir_buf + off;
-		uint8_t attr = e[11];
-
-		if (e[0] == 0x00) {
-			break;
-		}
-		if (e[0] == 0xe5) {
-			have_lfn = false;
-			continue;
-		}
-		if (attr == 0x0f) {
-			uint32_t ord = e[0] & 0x1fU;
-			if ((e[0] & 0x40U) != 0) {
-				memset(lfn, 0, sizeof(lfn));
-			}
-			if (ord >= 1 && ord <= 19) {
-				uint32_t base = (ord - 1U) * 13U;
-				for (uint32_t k = 0; k < 13U && base + k < sizeof(lfn) - 1; k++) {
-					uint16_t ch = fat_le16(e + lfn_offs[k]);
-					if (ch == 0 || ch == 0xffffU) {
-						lfn[base + k] = 0;
-						break;
-					}
-					lfn[base + k] = ch < 0x80U ? (char)ch : '?';
-				}
-				have_lfn = true;
-			}
-			continue;
-		}
-		if ((attr & 0x08U) != 0) {
-			have_lfn = false;
-			continue;
-		}
-		char sfn[16];
-		unsigned p = 0;
-		for (unsigned k = 0; k < 8 && e[k] != ' '; k++) {
-			sfn[p++] = fat_lower((char)e[k]);
-		}
-		if (e[8] != ' ') {
-			sfn[p++] = '.';
-			for (unsigned k = 8; k < 11 && e[k] != ' '; k++) {
-				sfn[p++] = fat_lower((char)e[k]);
-			}
-		}
-		sfn[p] = 0;
-		const char *cand = (have_lfn && lfn[0] != 0) ? lfn : sfn;
-		bool is_dir = (attr & 0x10U) != 0;
-		uint32_t fsize = fat_le32(e + 28);
-		have_lfn = false;
-
-		if (strcmp(cand, ".") == 0 || strcmp(cand, "..") == 0) {
-			continue;
-		}
-		int rc = cb(cand, fsize, is_dir, ctx);
-		if (rc != 0) {
-			return rc;
-		}
-	}
-	return 0;
+	return fat_dir_iter_buf(fat_image_dir, fat_image_dir_len, cb, ctx);
 }
 
 int
@@ -819,4 +831,324 @@ redwood_modem_fat_close(void *handle)
 	if (s != NULL) {
 		kfree_type(struct redwood_fat_stream, s);
 	}
+}
+
+/*
+ * ---- UFS bluetooth_b / bluetooth_a FAT12/FAT16/FAT32 read-only firmware survey ----
+ *
+ * Strictly read-only access to LUN 4 bluetooth_b (fallback bluetooth_a) through
+ * redwood_ufs_read_named(). Supports FAT12, FAT16, and FAT32 per Microsoft FAT spec
+ * because Qualcomm BTFM.bin partitions are often small enough (< 4085 clusters) to
+ * use FAT12 or FAT16. Occupies 0 bytes of stage2 ramdisk.
+ */
+
+static bool     bt_fat_probed, bt_fat_ready, bt_fat_has_image_dir;
+static char     bt_fat_part_name[16];
+static uint32_t bt_fat_bits, bt_fat_bps, bt_fat_csz, bt_fat_entries, bt_fat_bytes;
+static uint64_t bt_fat_data_off;
+static uint8_t  *bt_fat_raw;
+static uint8_t  *bt_fat_dir_buf;
+static size_t   bt_fat_dir_len;
+
+static bool
+bt_fat_part_is_ro(void)
+{
+	return bt_fat_ready && bt_fat_csz != 0 && bt_fat_raw != NULL && bt_fat_dir_buf != NULL &&
+	       (strcmp(bt_fat_part_name, "bluetooth_b") == 0 || strcmp(bt_fat_part_name, "bluetooth_a") == 0);
+}
+
+static uint32_t __attribute__((minsize))
+bt_fat_next(uint32_t clus)
+{
+	if (bt_fat_raw == NULL || clus < 2U) {
+		return 0x0fffffffU;
+	}
+	if (bt_fat_bits == 12U) {
+		uint32_t byte_off = clus + (clus >> 1);
+		uint32_t raw, val;
+
+		if (byte_off + 1U >= bt_fat_bytes) {
+			return 0x0fffffffU;
+		}
+		raw = (uint32_t)bt_fat_raw[byte_off] | ((uint32_t)bt_fat_raw[byte_off + 1U] << 8);
+		val = (clus & 1U) ? (raw >> 4) : (raw & 0xfffU);
+		return val >= 0xff8U ? 0x0fffffffU : val;
+	}
+	if (bt_fat_bits == 16U) {
+		uint32_t byte_off = clus * 2U;
+		uint32_t val;
+
+		if (byte_off + 1U >= bt_fat_bytes) {
+			return 0x0fffffffU;
+		}
+		val = fat_le16(bt_fat_raw + byte_off);
+		return val >= 0xfff8U ? 0x0fffffffU : val;
+	}
+	{
+		uint32_t byte_off = clus * 4U;
+		uint32_t val;
+
+		if (byte_off + 3U >= bt_fat_bytes) {
+			return 0x0fffffffU;
+		}
+		val = fat_le32(bt_fat_raw + byte_off) & 0x0fffffffU;
+		return val >= 0x0ffffff8U ? 0x0fffffffU : val;
+	}
+}
+
+static uint8_t * __attribute__((minsize))
+bt_fat_read_dir_chain(uint32_t first_clus, size_t *out_len)
+{
+	uint32_t scan = first_clus, clusters = 0, cur = first_clus, guard = 0;
+	uint32_t cap;
+	uint8_t *buf;
+	size_t pos = 0;
+
+	if (first_clus < 2U || first_clus >= bt_fat_entries || bt_fat_csz == 0) {
+		return NULL;
+	}
+	while (scan >= 2U && scan < bt_fat_entries && clusters < 256U) {
+		clusters++;
+		scan = bt_fat_next(scan);
+	}
+	if (clusters == 0 || (uint64_t)clusters * bt_fat_csz > (4U << 20)) {
+		return NULL;
+	}
+	cap = clusters * bt_fat_csz;
+	buf = kalloc_data((vm_size_t)cap, Z_WAITOK);
+	if (buf == NULL) {
+		return NULL;
+	}
+	while (cur >= 2U && cur < bt_fat_entries && pos < cap && guard++ < 256U) {
+		uint32_t run_start = cur;
+		uint32_t run_clus = 1U;
+		uint64_t byte_off;
+		size_t take;
+
+		cur = bt_fat_next(cur);
+		while (pos + (size_t)run_clus * bt_fat_csz < cap && run_clus < 64U &&
+		    cur == run_start + run_clus && cur < bt_fat_entries) {
+			run_clus++;
+			cur = bt_fat_next(cur);
+		}
+		byte_off = bt_fat_data_off + (uint64_t)(run_start - 2U) * bt_fat_csz;
+		take = (size_t)run_clus * bt_fat_csz;
+		if (pos + take > cap) {
+			take = cap - pos;
+		}
+		if (redwood_ufs_read_named(bt_fat_part_name, byte_off, buf + pos, take) != 0) {
+			kfree_data(buf, (vm_size_t)cap);
+			return NULL;
+		}
+		pos += take;
+	}
+	if (pos < cap) {
+		memset(buf + pos, 0, cap - pos);
+	}
+	*out_len = cap;
+	return buf;
+}
+
+static void __attribute__((minsize))
+bt_fat_init_locked(void)
+{
+	static const char *const candidates[] = { "bluetooth_b", "bluetooth_a" };
+	uint8_t bpb[512];
+
+	if (bt_fat_probed) {
+		return;
+	}
+	bt_fat_probed = true;
+	for (unsigned c = 0; c < sizeof(candidates) / sizeof(candidates[0]); c++) {
+		uint32_t bps, spc, res, nfats, rde, tot16, spf16, tot32, spf32, spf, tot_sec;
+		uint32_t root_sec, first_data_sec, data_sec, clusters, fat_bytes, bits;
+		uint64_t fat_off, root_off;
+		uint8_t *root_buf = NULL;
+		size_t root_len = 0;
+		uint32_t img_clus = 0, dummy_sz = 0;
+		int err;
+
+		err = redwood_ufs_read_named(candidates[c], 0, bpb, sizeof(bpb));
+		if (err != 0) {
+			printf("redwood_image: BT /dev/rufs_%s BPB err=%d\n", candidates[c], err);
+			continue;
+		}
+		bps = fat_le16(bpb + 11);
+		spc = bpb[13];
+		res = fat_le16(bpb + 14);
+		nfats = bpb[16];
+		rde = fat_le16(bpb + 17);
+		tot16 = fat_le16(bpb + 19);
+		spf16 = fat_le16(bpb + 22);
+		tot32 = fat_le32(bpb + 32);
+		spf32 = fat_le32(bpb + 36);
+		spf = spf16 != 0 ? spf16 : spf32;
+		tot_sec = tot16 != 0 ? tot16 : tot32;
+
+		if (bpb[510] != 0x55 || bpb[511] != 0xaa || bps < 512U || bps > 16384U || (bps & (bps - 1U)) != 0 ||
+		    spc == 0 || res == 0 || nfats == 0 || spf == 0 || (uint64_t)spf * bps > (2U << 20)) {
+			printf("redwood_image: BT /dev/rufs_%s bad BPB (%02x%02x bps=%u spc=%u spf=%u)\n",
+			    candidates[c], (unsigned)bpb[510], (unsigned)bpb[511], bps, spc, spf);
+			continue;
+		}
+		root_sec = (rde * 32U + bps - 1U) / bps;
+		first_data_sec = res + nfats * spf + root_sec;
+		if (tot_sec > first_data_sec) {
+			data_sec = tot_sec - first_data_sec;
+			clusters = data_sec / spc;
+			if (spf16 == 0 && rde == 0) {
+				bits = 32U;
+			} else if (clusters < 4085U) {
+				bits = 12U;
+			} else if (clusters < 65525U) {
+				bits = 16U;
+			} else {
+				bits = 32U;
+			}
+		} else {
+			bits = (spf16 == 0 && rde == 0) ? 32U : 16U;
+			clusters = 0;
+		}
+
+		fat_off = (uint64_t)res * bps;
+		fat_bytes = spf * bps;
+		root_off = fat_off + (uint64_t)nfats * fat_bytes;
+
+		strlcpy(bt_fat_part_name, candidates[c], sizeof(bt_fat_part_name));
+		bt_fat_bits = bits;
+		bt_fat_bps = bps;
+		bt_fat_csz = bps * spc;
+		bt_fat_bytes = fat_bytes;
+		bt_fat_entries = (bits == 12U) ? ((fat_bytes * 2U) / 3U) :
+		    (bits == 16U) ? (fat_bytes / 2U) : (fat_bytes / 4U);
+		if (clusters != 0 && clusters + 2U < bt_fat_entries) {
+			bt_fat_entries = clusters + 2U;
+		}
+		bt_fat_data_off = root_off + (uint64_t)root_sec * bps;
+
+		bt_fat_raw = kalloc_data((vm_size_t)fat_bytes, Z_WAITOK);
+		if (bt_fat_raw == NULL || redwood_ufs_read_named(bt_fat_part_name, fat_off, bt_fat_raw, fat_bytes) != 0) {
+			if (bt_fat_raw != NULL) {
+				kfree_data(bt_fat_raw, (vm_size_t)fat_bytes);
+				bt_fat_raw = NULL;
+			}
+			continue;
+		}
+
+		if (bits == 32U && rde == 0) {
+			uint32_t root_clus = fat_le32(bpb + 44) & 0x0fffffffU;
+			root_buf = bt_fat_read_dir_chain(root_clus, &root_len);
+		} else {
+			uint32_t root_sz = rde * 32U;
+			if (root_sz >= 32U && root_sz <= (2U << 20)) {
+				root_buf = kalloc_data((vm_size_t)root_sz, Z_WAITOK);
+				if (root_buf != NULL && redwood_ufs_read_named(bt_fat_part_name, root_off, root_buf, root_sz) == 0) {
+					root_len = root_sz;
+				} else if (root_buf != NULL) {
+					kfree_data(root_buf, (vm_size_t)root_sz);
+					root_buf = NULL;
+				}
+			}
+		}
+		if (root_buf == NULL) {
+			kfree_data(bt_fat_raw, (vm_size_t)fat_bytes);
+			bt_fat_raw = NULL;
+			continue;
+		}
+
+		if (fat_dir_find_ex(root_buf, root_len, "image", true, bits == 32U, &img_clus, &dummy_sz)) {
+			bt_fat_dir_buf = bt_fat_read_dir_chain(img_clus, &bt_fat_dir_len);
+			if (bt_fat_dir_buf != NULL) {
+				bt_fat_has_image_dir = true;
+				kfree_data(root_buf, (vm_size_t)root_len);
+			}
+		}
+		if (bt_fat_dir_buf == NULL) {
+			bt_fat_has_image_dir = false;
+			bt_fat_dir_buf = root_buf;
+			bt_fat_dir_len = root_len;
+		}
+		bt_fat_ready = true;
+		printf("redwood_image: BT FAT%u /dev/rufs_%s ready (bps=%u csz=%u %s=%zu)\n",
+		    bt_fat_bits, bt_fat_part_name, bt_fat_bps, bt_fat_csz,
+		    bt_fat_has_image_dir ? "image" : "root", bt_fat_dir_len);
+		return;
+	}
+}
+
+static bool
+bt_fat_ensure_ready(void)
+{
+	bool ok;
+
+	lck_mtx_lock(&image_lock);
+	bt_fat_init_locked();
+	ok = bt_fat_part_is_ro();
+	lck_mtx_unlock(&image_lock);
+	return ok;
+}
+
+int
+redwood_bt_fat_info(char *part_out, size_t part_cap, uint32_t *fat_bits_out, uint32_t *bps_out, uint32_t *csz_out, uint32_t *entries_out, bool *has_image_dir_out)
+{
+	if (!bt_fat_ensure_ready()) {
+		return ENOENT;
+	}
+	if (part_out != NULL && part_cap != 0) {
+		strlcpy(part_out, bt_fat_part_name, part_cap);
+	}
+	if (fat_bits_out != NULL) {
+		*fat_bits_out = bt_fat_bits;
+	}
+	if (bps_out != NULL) {
+		*bps_out = bt_fat_bps;
+	}
+	if (csz_out != NULL) {
+		*csz_out = bt_fat_csz;
+	}
+	if (entries_out != NULL) {
+		*entries_out = bt_fat_entries;
+	}
+	if (has_image_dir_out != NULL) {
+		*has_image_dir_out = bt_fat_has_image_dir;
+	}
+	return 0;
+}
+
+int
+redwood_bt_fat_iter(int (*cb)(const char *name, uint32_t size, bool is_dir, void *ctx), void *ctx)
+{
+	if (cb == NULL) {
+		return EINVAL;
+	}
+	if (!bt_fat_ensure_ready()) {
+		return ENOENT;
+	}
+	return fat_dir_iter_buf(bt_fat_dir_buf, bt_fat_dir_len, cb, ctx);
+}
+
+int
+redwood_bt_fat_iter_subdir(const char *subdir, int (*cb)(const char *name, uint32_t size, bool is_dir, void *ctx), void *ctx)
+{
+	uint32_t clus = 0, dummy_sz = 0;
+	uint8_t *sub_buf;
+	size_t sub_len = 0;
+	int rc;
+
+	if (subdir == NULL || subdir[0] == '\0' || cb == NULL) {
+		return EINVAL;
+	}
+	if (!bt_fat_ensure_ready()) {
+		return ENOENT;
+	}
+	if (!fat_dir_find_ex(bt_fat_dir_buf, bt_fat_dir_len, subdir, true, bt_fat_bits == 32U, &clus, &dummy_sz)) {
+		return ENOENT;
+	}
+	sub_buf = bt_fat_read_dir_chain(clus, &sub_len);
+	if (sub_buf == NULL) {
+		return EIO;
+	}
+	rc = fat_dir_iter_buf(sub_buf, sub_len, cb, ctx);
+	kfree_data(sub_buf, (vm_size_t)sub_len);
+	return rc;
 }

@@ -283,4 +283,9 @@ redwood_input_init(void)
 
 		hakios_nx789j_modem_init();    /* boot-arg mpss_probe=1: SM8750 MPSS L1 read-only survey */
 	}
+	{
+		extern void redwood_rtc_init(void);
+
+		redwood_rtc_init();            /* Step 24/22/27 read-only Stage 1 hardware probe (periph_probe=0 to disable) */
+	}
 }
