@@ -181,6 +181,7 @@ ALLOWED_PRIOR_A = {
         '9863f6d292c08ec61b2ec40b17e2ea992d635d6fd5c8c547f0ed79eae8b21413',  # hakios stage2 trial-102-cam3-v2 vendor_boot.img (Stage 3A TPG v2.3.0 + SMMU S2CR fix + 3-way audio baseline)
         'f43cc94ee6728e701ce84614aa3848d1502052bbb4e7912e079e5446809bb037',  # hakios stage2 trial-102-cam3-v2.1 vendor_boot.img (Stage 3A + preserve shared mmcx.lvl for MDSS/DSI display)
         'a21c11483b03ce157ae7a6302b69043e70954e520571ce19eb6dd18ea2e82cc3',  # hakios stage2 trial-103-cam4 vendor_boot.img (Stage 3B-1 OV02F10 1-lane D-PHY + /dev/redwood-camera)
+        'c2221bc464fc7fa6c689992237b21affe7cade9d8ae31148d906c6badf138613',  # hakios stage2 trial-104-cam5 vendor_boot.img (Stage 3B-2 OV50E40 3-trio C-PHY + /dev/redwood-camera)
     },
 }
 
