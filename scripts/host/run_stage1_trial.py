@@ -196,6 +196,7 @@ ALLOWED_PRIOR_A = {
         'bb32fef077fb228c24abb569121608277a83ca03b98ec65cb1da42441ca5a1dd',  # hakios stage2 trial-107-cam_live-v2 vendor_boot.img (Batch 3 v2 upstream var_store_acl.inc restore_acl + drop_inherited_acl)
         'dafed369e53427cffe46cb7b496e1f74d1a053784793734c48a9383a4680556e',  # hakios stage2 trial-108-cam_live vendor_boot.img (4-in-1 RO periph probe: RTC/SDAM + BT FAT/GPIO + RM slider/fan)
         'be54733f30ace4f4806005786be0995856559ad1293891866d154cff4183556c',  # hakios stage2 trial-108-cam_live-camfix vendor_boot.img (4-in-1 RO periph probe + RedwoodMetal_t108 IOSurface usecount fix)
+        'a419d0065504a3edb941afb26eb4c56c73f71aca19524ba6b14011bd3cb2e200',  # hakios stage2 trial-109-cam_live vendor_boot.img (Step 29A video 8-bit SDR + Step 29B true 0-nit OLED sleep/wake + Step 29C PSCI_SYSTEM_OFF & seld prune)
     },
 }
 

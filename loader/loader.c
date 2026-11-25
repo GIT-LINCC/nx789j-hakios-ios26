@@ -1070,7 +1070,13 @@ jump_to_kernel(uint64_t entry, uint64_t boot_args_pa)
 #define PSCI_CPU_OFF       0x84000002u
 #define PSCI_CPU_ON        0xC4000003u
 #define PSCI_AFFINITY_INFO 0xC4000004u      /* (MPIDR, 0): 0 = that core is on, 1 = off, 2 = being started */
+#define PSCI_SYSTEM_OFF    0x84000008u
 #define PSCI_NOT_SUPPORTED (-1)
+
+#define LOADER_INTENT_MAGIC    0x52455455524E0000ULL /* "RETURN\0\0" in CTX_ELR (x4) on reason == 0 */
+#define LOADER_INTENT_POWEROFF 1ULL
+#define LOADER_INTENT_RESTART  2ULL
+static uint64_t kernel_return_intent;
 
 /* each alone in a cache line: one core reads them with its caches off */
 static struct {
@@ -6236,6 +6242,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	const char *klog = (const char *)loader_ctx[CTX_LOG_PA];
 	uint64_t klog_len = loader_ctx[CTX_LOG_LEN];
 	uint64_t reason = loader_ctx[CTX_REASON];
+	kernel_return_intent = 0;
 	if (checkpoint == CHECKPOINT_SELFTEST) {
 		print("return-path self test passed\n");
 		set_result("selftest-ok", 0, 0);
@@ -6253,6 +6260,13 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			set_result("early-exception", 0, loader_ctx[CTX_ELR]);
 			klog_len = klog_len > (1u << 20) ? 0 : klog_len;
 		} else {
+			if ((loader_ctx[CTX_ELR] & ~0xffULL) == LOADER_INTENT_MAGIC) {
+				kernel_return_intent = loader_ctx[CTX_ELR] & 0xffULL;
+				print("iOS asked to %s (intent=%d)\n",
+				    kernel_return_intent == LOADER_INTENT_POWEROFF ? "power off" :
+				    kernel_return_intent == LOADER_INTENT_RESTART ? "restart" : "return",
+				    kernel_return_intent);
+			}
 			set_result("returned", klog_len, 0);
 		}
 	}
@@ -7149,6 +7163,30 @@ checkpoint_ramoops(const char *tag)
 	ramoops_mirror(NULL, 0);
 }
 
+static void __attribute__((noreturn))
+poweroff(void)
+{
+	int64_t st;
+
+	print("loader: orderly poweroff requested by iOS\n");
+	hc_take_back("before poweroff");
+	nx_ufshc_restore("before poweroff");
+	wdt_pet();
+	if (PLAT == &platform_nx789j) {
+		(void)nx789j_clear_dload_sdi();
+	}
+	flush_log();
+	st = psci_call(PSCI_SYSTEM_OFF, 0, 0, 0);
+	print("loader: PSCI_SYSTEM_OFF returned %x; trying EfiResetShutdown\n", (uint64_t)st);
+	flush_log();
+	ST->rt->reset_system(2 /* EfiResetShutdown */, 0, 0, NULL);
+	print("loader: EfiResetShutdown returned; falling back to reboot\n");
+	flush_log();
+	reboot();
+	for (;;) {
+	}
+}
+
 efi_status EFIAPI
 efi_main(efi_handle image, efi_system_table *st)
 {
@@ -7213,9 +7251,13 @@ efi_main(efi_handle image, efi_system_table *st)
 		return 0;
 	}
 
-	/* One-shot mode: run the kernel that came with the image, then reset. */
+	/* One-shot mode: run the kernel that came with the image, then honor poweroff or reset. */
 	if (have_payload) {
+		kernel_return_intent = 0;
 		run_kernel(0, 0);
+		if (kernel_return_intent == LOADER_INTENT_POWEROFF) {
+			poweroff();
+		}
 	}
 	reboot();
 	return 0;

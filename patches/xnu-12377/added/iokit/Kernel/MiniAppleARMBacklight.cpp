@@ -36,6 +36,8 @@
 extern "C" {
 uint32_t hakios_dada_panel_get_brightness(void);
 bool hakios_dada_panel_set_brightness(uint32_t dbv);
+bool hakios_dada_panel_blank_dbv(void);
+bool hakios_dada_panel_is_off(void);
 }
 
 #define kBLValueMin             16u
@@ -326,7 +328,7 @@ bl_schedule_apply_locked(uint32_t v)
 	}
 }
 
-static void
+static bool
 bl_take(OSDictionary * dict, const char * value_key, const char * nits_key)
 {
 	OSNumber * nits = OSDynamicCast(OSNumber, dict->getObject(nits_key));
@@ -355,12 +357,16 @@ bl_take(OSDictionary * dict, const char * value_key, const char * nits_key)
 		int64_t s16 = (int64_t) n16;
 
 		if (s16 <= 0) {
-			/* Panel off handled by IOMobileFramebuffer power selector; preserve last brightness for wake. */
+			/* Cancel any queued brightness apply and drive DBV 0x0000 while preserving last_v for wake. */
+			bl.apply_pending = false;
+			bl.pending_v = 0;
+			bl.applied_v = 0;
+			thread_call_cancel(bl.apply_call);
 			snprintf(bl.line + used, sizeof(bl.line) - used,
-			    "; off (%lld), keeping dbv=%llu (%llu.%03llu nits)",
+			    "; off (%lld), blanking dbv=0 (keeping wake dbv=%llu, %llu.%03llu nits)",
 			    (long long) s16, bl.last_v, bl.last_millinits / 1000, bl.last_millinits % 1000);
 			bl_log();
-			return;
+			return true;
 		}
 		if (plain_nits) {
 			millinits = (n16 < kBLMilliNitsMax / 1000 ? n16 : kBLMilliNitsMax / 1000) * 1000;
@@ -373,18 +379,22 @@ bl_take(OSDictionary * dict, const char * value_key, const char * nits_key)
 	} else if (value != NULL) {
 		v = value->unsigned64BitValue();
 		if (v == 0) {
+			bl.apply_pending = false;
+			bl.pending_v = 0;
+			bl.applied_v = 0;
+			thread_call_cancel(bl.apply_call);
 			snprintf(bl.line + used, sizeof(bl.line) - used,
-			    "; off (value 0), keeping dbv=%llu (%llu.%03llu nits)",
+			    "; off (value 0), blanking dbv=0 (keeping wake dbv=%llu, %llu.%03llu nits)",
 			    bl.last_v, bl.last_millinits / 1000, bl.last_millinits % 1000);
 			bl_log();
-			return;
+			return true;
 		}
 		v = v < kBLValueMin ? kBLValueMin : v > kBLValueMax ? kBLValueMax : v;
 		millinits = dbv_to_millinits(v);
 	} else {
 		snprintf(bl.line + used, sizeof(bl.line) - used, "; ignored");
 		bl_log();
-		return;
+		return false;
 	}
 
 	bl.req_count++;
@@ -395,12 +405,14 @@ bl_take(OSDictionary * dict, const char * value_key, const char * nits_key)
 	snprintf(bl.line + used, sizeof(bl.line) - used, "; dbv=%llu (%llu.%03llu nits) req=%u",
 	    v, millinits / 1000, millinits % 1000, bl.req_count);
 	bl_log();
+	return false;
 }
 
 IOReturn
 AppleARMBacklight::setProperties(OSObject * properties)
 {
 	OSDictionary * dict = OSDynamicCast(OSDictionary, properties);
+	bool blank;
 
 	if (dict == NULL) {
 		return kIOReturnBadArgument;
@@ -414,8 +426,11 @@ AppleARMBacklight::setProperties(OSObject * properties)
 		IOLockUnlock(bl.lock);
 		return kIOReturnSuccess;
 	}
-	bl_take(dict, "brightness", "brightness-nits");
+	blank = bl_take(dict, "brightness", "brightness-nits");
 	IOLockUnlock(bl.lock);
+	if (blank && !hakios_dada_panel_is_off()) {
+		(void) hakios_dada_panel_blank_dbv();
+	}
 	return kIOReturnSuccess;
 }
 
@@ -423,13 +438,17 @@ IOReturn
 MiniAppleARMBacklightFramebufferProperties(OSObject * properties)
 {
 	OSDictionary * dict = OSDynamicCast(OSDictionary, properties);
+	bool blank;
 
 	if (dict == NULL || bl.service == NULL || OSDynamicCast(OSNumber, dict->getObject("IOMFBBrightnessLevel")) == NULL) {
 		return kIOReturnUnsupported;
 	}
 	IOLockLock(bl.lock);
-	bl_take(dict, NULL, "IOMFBBrightnessLevel");
+	blank = bl_take(dict, NULL, "IOMFBBrightnessLevel");
 	IOLockUnlock(bl.lock);
+	if (blank && !hakios_dada_panel_is_off()) {
+		(void) hakios_dada_panel_blank_dbv();
+	}
 	return kIOReturnSuccess;
 }
 

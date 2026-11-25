@@ -53,6 +53,7 @@ void hakios_dada_scanout_end(uint8_t * fb, uint32_t row_bytes);
 bool hakios_dada_scanout_active(const volatile uint8_t ** pixels, uint32_t * width, uint32_t * height, uint32_t * stride);
 bool hakios_dada_panel_power(bool on);
 bool hakios_dada_panel_is_off(void);
+void hakios_dada_panel_poweroff(uint8_t * fb, uint32_t row_bytes);
 uint64_t kvtophys(vm_offset_t va);
 }
 /* hakios: once user space owns the console the kernel's IOLog reaches no log we can read: say it in the loader's */
@@ -1321,6 +1322,12 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		    swapWord(swap, SWAP_ID), fSwapsShown, swapWord(swap, SWAP_SURFACE(0)), swapWord(swap, SWAP_SURFACE(1)),
 		    swapWord(swap, SWAP_SURFACE(2)), swapWord(swap, SWAP_SURFACE(3)), set, swapWord(swap, SWAP_LAYERS_CLEARED));
 	}
+	if (fScan && hakios_dada_panel_is_off()) {
+		/* Panel is dark and INTF1 autorefresh is paused: skip DPU kick and CPU copy cleanly. */
+		fStatLost++;
+		IOLockUnlock(fLock);
+		return;
+	}
 	bool scanned = false;
 	if (fScan && swapWord(swap, SWAP_SURFACE(1)) == 0 && swapWord(swap, SWAP_SURFACE(2)) == 0 &&
 	    swapWord(swap, SWAP_SURFACE(3)) == 0 && surfaces[0] != NULL) {
@@ -1534,6 +1541,24 @@ MiniIOMobileFramebufferEnd(void)
 		hakios_dada_scanout_end(fb->fBase, fb->fRowBytes);
 		fb->fScan = false;
 		IOLockUnlock(fb->fLock);
+	}
+}
+
+/* Orderly poweroff: blank boot framebuffer & turn OLED panel off (0x28 + 0x10) without re-lighting it. */
+extern "C" void
+MiniIOMobileFramebufferPowerOff(void)
+{
+	IOMobileFramebuffer * fb = gFramebuffer;
+
+	if (fb != NULL) {
+		bool locked = IOLockTryLock(fb->fLock);
+		hakios_dada_panel_poweroff(fb->fBase, fb->fRowBytes);
+		fb->fScan = false;
+		if (locked) {
+			IOLockUnlock(fb->fLock);
+		}
+	} else if (vinfo.v_baseaddr != 0 && vinfo.v_rowbytes != 0) {
+		hakios_dada_panel_poweroff((uint8_t *) vinfo.v_baseaddr, (uint32_t) vinfo.v_rowbytes);
 	}
 }
 

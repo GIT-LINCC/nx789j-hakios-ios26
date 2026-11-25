@@ -46,6 +46,8 @@ extern void gic_v3_irq_cpu_shutdown(void);
 
 void loader_log_putc(char c);
 void loader_return(void);
+void loader_return_for(bool poweroff);
+extern void MiniIOMobileFramebufferPowerOff(void);
 extern void redwood_adreno_quiesce(void);
 extern void hakios_dada_gpu_quiesce(void);
 extern void redwood_adreno_stop(void);
@@ -71,6 +73,12 @@ void loader_checkpoint(uint64_t n);
 char     loader_log[LOADER_LOG_SIZE];
 uint32_t loader_log_len;
 static bool     loader_return_entered;
+
+#define LOADER_INTENT_MAGIC    0x52455455524E0000ULL /* "RETURN\0\0" passed in x4 -> CTX_ELR on reason == 0 */
+#define LOADER_INTENT_POWEROFF 1ULL
+#define LOADER_INTENT_RESTART  2ULL
+static uint64_t loader_return_intent;
+static uint32_t loader_quiesce_done;
 
 /* One L1 table and one L2 table are enough to map a single 2 MB block. */
 static uint64_t loader_l1[512] __attribute__((aligned(4096)));
@@ -449,6 +457,7 @@ loader_jump(uint64_t reason, uint64_t code)
 	register uint64_t r_stub __asm__("x5") = stub;
 	register uint64_t r_reason __asm__("x6") = reason;
 	register uint64_t r_code __asm__("x7") = code;
+	register uint64_t r_intent __asm__("x8") = (reason == 0) ? __atomic_load_n(&loader_return_intent, __ATOMIC_ACQUIRE) : 0;
 
 	__asm__ volatile (
                 "msr DAIFSet, #0xf\n"
@@ -463,8 +472,9 @@ loader_jump(uint64_t reason, uint64_t code)
                 "mov x1, x3\n"
                 "mov x2, x6\n"
                 "mov x3, x7\n"
+                "mov x4, x8\n"
                 "br x5\n"
-                : : "r" (r_ttbr0), "r" (r_log), "r" (r_len), "r" (r_tcr), "r" (r_stub), "r" (r_reason), "r" (r_code));
+                : : "r" (r_ttbr0), "r" (r_log), "r" (r_len), "r" (r_tcr), "r" (r_stub), "r" (r_reason), "r" (r_code), "r" (r_intent));
 	__builtin_unreachable();
 #else
 	(void)reason; (void)code;
@@ -566,6 +576,67 @@ loader_return(void)
 	loader_jump(0, 0);
 }
 
+/*
+ * Orderly halt / restart from GenericARMPE::haltRestart() or halt_all_cpus().
+ * boot-arg psci_poweroff:
+ *   1 (default): orderly quiesce + pass LOADER_INTENT_POWEROFF to loader-nx789j.efi (UEFI restores UFS,
+ *                clears dload/SDI cookie, flushes log, calls PSCI_SYSTEM_OFF -> EfiResetShutdown -> reboot).
+ *   2          : orderly quiesce + direct kernel psci_smp_system_off() after stopping other CPUs (fallback loader).
+ *   0          : escape hatch -- downgrade poweroff to restart (returns to loader and reboots as before).
+ */
+void
+loader_return_for(bool poweroff)
+{
+	uint32_t psci_po = 1;
+
+	(void)PE_parse_boot_argn("psci_poweroff", &psci_po, sizeof(psci_po));
+	if (poweroff && psci_po == 0) {
+		loader_log_puts("\nhakios: loader_return_for: psci_poweroff=0, downgrading poweroff -> restart\n");
+		poweroff = false;
+	}
+	if (__atomic_exchange_n(&loader_quiesce_done, 1u, __ATOMIC_ACQ_REL) == 0) {
+		loader_log_puts(poweroff ? "\n--- orderly poweroff requested by iOS ---\n" :
+		    "\n--- orderly restart requested by iOS ---\n");
+		redwood_wifi_stop();
+		redwood_adsp_stop();
+		redwood_torch_quiesce();
+		if (poweroff) {
+			/* Blank boot fb & put OLED in 0x28+0x10 before redwood_adreno_stop() stops GPU without re-lighting panel. */
+			MiniIOMobileFramebufferPowerOff();
+		}
+		redwood_adreno_stop();
+#if XNU_QCOM_USB_DEBUG
+		(void)qcom_usb_debug_wait_drained(500);
+		(void)qcom_usb_debug_stop();
+#endif
+	}
+	__atomic_store_n(&loader_return_intent,
+	    LOADER_INTENT_MAGIC | (poweroff ? LOADER_INTENT_POWEROFF : LOADER_INTENT_RESTART),
+	    __ATOMIC_RELEASE);
+	if (poweroff && psci_po == 2) {
+		redwood_ufs_close();
+#if defined(GENERIC_PSCI_SMP)
+		psci_smp_stop_others();
+#endif
+		redwood_ufs_quiesce();
+		redwood_adreno_quiesce();
+		hakios_dada_gpu_quiesce();
+		redwood_wifi_quiesce();
+		redwood_adsp_quiesce();
+		redwood_ddr_quiesce();
+		redwood_haptic_quiesce();
+		redwood_torch_quiesce();
+		redwood_camera_quiesce();
+		redwood_mic_quiesce();
+		hakios_dada_audio_quiesce();
+		hakios_dada_camera_quiesce();
+		hakios_nx789j_modem_quiesce();
+		(void)psci_smp_system_off();
+		loader_log_puts("hakios: direct PSCI_SYSTEM_OFF returned, falling back to loader poweroff intent\n");
+	}
+	loader_return();
+}
+
 /* Bring-up aid: stop here if the loader asked for checkpoint n. */
 void
 loader_checkpoint(uint64_t n)
@@ -638,6 +709,8 @@ loader_return_finish(const char *banner, uint32_t as_panic)
 {
 	uint32_t cpu = 0;
 
+	/* Debug/timer/COM6 REBOOT paths always return for reboot, never poweroff. */
+	__atomic_store_n(&loader_return_intent, 0, __ATOMIC_RELEASE);
 	for (const char *c = banner; *c; c++) {
 		loader_log_putc(*c);
 	}
@@ -725,6 +798,7 @@ loader_stop_poll(__unused thread_call_param_t p0, __unused thread_call_param_t p
 
 	if (loader_live.stop) {
 		static const char banner[] = "\n--- the host asked for the end of the run: back to the loader ---\n";
+		__atomic_store_n(&loader_return_intent, 0, __ATOMIC_RELEASE);
 		for (const char *c = banner; *c; c++) {
 			loader_log_putc(*c);
 		}

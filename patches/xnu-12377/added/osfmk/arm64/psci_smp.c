@@ -66,6 +66,7 @@ psci_smp_boot_cpu(void)
 #define PSCI_CPU_OFF            0x84000002u
 #define PSCI_CPU_ON             0xC4000003u
 #define PSCI_AFFINITY_INFO      0xC4000004u
+#define PSCI_SYSTEM_OFF         0x84000008u
 #define PSCI_FEATURES           0x8400000Au
 #define PSCI_SET_SUSPEND_MODE   0x8400000Eu
 
@@ -501,6 +502,35 @@ psci_smp_stop_here(void)
 			__builtin_arm_wfi();
 		}
 	}
+}
+
+int64_t
+psci_smp_system_off(void)
+{
+	extern void loader_log_line(const char *line);
+	char line[128];
+	int64_t feat, rc;
+
+	feat = psci_call(PSCI_FEATURES, PSCI_SYSTEM_OFF, 0, 0);
+	snprintf(line, sizeof(line), "hakios: psci_smp_system_off: PSCI_SYSTEM_OFF feat=%lld (%s), invoking...\n",
+	    (long long)feat, feat >= 0 ? "supported" : psci_error(feat));
+	loader_log_line(line);
+	if (feat < 0) {
+		return feat;
+	}
+	rc = psci_call(PSCI_SYSTEM_OFF, 0, 0, 0);
+	snprintf(line, sizeof(line), "hakios: psci_smp_system_off: PSCI_SYSTEM_OFF returned %lld (%s)\n",
+	    (long long)rc, psci_error(rc));
+	loader_log_line(line);
+	return rc;
+}
+
+#else /* !defined(GENERIC_PSCI_SMP) */
+
+int64_t
+psci_smp_system_off(void)
+{
+	return -1;
 }
 
 #endif /* defined(GENERIC_PSCI_SMP) */

@@ -214,6 +214,7 @@ static LCK_MTX_DECLARE(ufs_write_mtx, &ufs_lck_grp);
 #define VAR_SAVE_MS        45000        /* at most this long on the way out (var_save_ms=N) */
 
 static volatile int ufs_var_save = VAR_SAVE_NONE;
+static volatile int ufs_var_save_pid;
 static int ufs_var_busy_pid;
 
 /* ufs_write=1 and the one partition it is for: everything else answers EROFS as it always did */
@@ -261,11 +262,14 @@ ufs_sysctl_var_save(__unused struct sysctl_oid *oidp, __unused void *arg1, __unu
 		return error;
 	}
 	if (value == VAR_SAVE_IDLE && ufs_var_save != VAR_SAVE_WANTED) {
+		ufs_var_save_pid = proc_selfpid();
 		ufs_var_save = VAR_SAVE_IDLE;           /* a saver is there; it is the one that will be asked */
-	} else if (value == VAR_SAVE_DONE && ufs_var_save == VAR_SAVE_WANTED) {
-		ufs_var_save = VAR_SAVE_DONE;           /* and it has finished: the way out may go on */
+	} else if (value == VAR_SAVE_DONE && (ufs_var_save == VAR_SAVE_WANTED || ufs_var_save == VAR_SAVE_IDLE)) {
+		ufs_var_save = VAR_SAVE_DONE;           /* finished (kernel-asked or SIGTERM-driven): way out may go on */
+		ufs_var_save_pid = 0;
 	} else if (value == VAR_SAVE_NONE) {
 		ufs_var_save = VAR_SAVE_NONE;
+		ufs_var_save_pid = 0;
 	} else {
 		return EINVAL;
 	}
@@ -938,14 +942,35 @@ redwood_var_save_on_return(void)
 {
 	uint32_t ms = VAR_SAVE_MS;
 	uint64_t waited = 0;
+	int pid;
 
 	if (!ufs_ready || ufs_write_part < 0 || ufs_var_save != VAR_SAVE_IDLE) {
 		return;
 	}
+	pid = ufs_var_save_pid;
+	if (pid > 0) {
+		proc_t p = proc_find(pid);
+		if (p == NULL) {
+			printf("var_store: saver pid %d already exited before shutdown save; skipping wait\n", pid);
+			ufs_var_save = VAR_SAVE_NONE;
+			ufs_var_save_pid = 0;
+			return;
+		}
+		proc_rele(p);
+	}
 	PE_parse_boot_argn("var_save_ms", &ms, sizeof(ms));
-	printf("var_store: the run is ending: the data volume is asked for\n");
+	printf("var_store: the run is ending: the data volume is asked for (pid %d)\n", pid);
 	ufs_var_save = VAR_SAVE_WANTED;
 	while (ufs_var_save != VAR_SAVE_DONE && waited < ms) {
+		if (pid > 0) {
+			proc_t p = proc_find(pid);
+			if (p == NULL) {
+				printf("var_store: saver pid %d exited after %llu ms while waiting; aborting wait\n",
+				    pid, waited);
+				break;
+			}
+			proc_rele(p);
+		}
 		IOSleep(20);
 		waited += 20;
 	}

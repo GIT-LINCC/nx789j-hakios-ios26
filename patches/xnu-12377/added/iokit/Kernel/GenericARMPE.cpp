@@ -35,6 +35,7 @@ kern_return_t psci_smp_start_cpu(int cpu);
 void psci_smp_cpu_running(void);
 void psci_smp_cpu_off(void) __dead2;
 void gic_v3_irq_signal(uint32_t phys_id);
+void loader_return_for(bool poweroff);
 }
 
 /*
@@ -192,6 +193,7 @@ public:
 	virtual bool getMachineName(char * name, int maxLength) APPLE_KEXT_OVERRIDE;
 	virtual long getGMTTimeOfDay(void) APPLE_KEXT_OVERRIDE;
 	virtual void setGMTTimeOfDay(long secs) APPLE_KEXT_OVERRIDE;
+	virtual int haltRestart(unsigned int type) APPLE_KEXT_OVERRIDE;
 };
 
 #define super IODTPlatformExpert
@@ -410,4 +412,37 @@ GenericARMPE::getMachineName(char * name, int maxLength)
 		strlcpy(name, "arm64", maxLength);
 	}
 	return true;
+}
+
+int
+GenericARMPE::haltRestart(unsigned int type)
+{
+	uint64_t ns = 0;
+
+	switch (type) {
+	case kPEPanicSync:
+	case kPEPagingOff:
+	case kPEPanicBegin:
+	case kPEPanicEnd:
+	case kPEPanicDiagnosticsDone:
+	case kPEPanicDiagnosticsInProgress:
+	case kPEPanicRestartCPU:
+	case kPEPanicRestartCPUNoCallouts:
+		return 0;
+
+	case kPEHaltCPU:
+	case kPEUPSDelayHaltCPU:
+	case kPERestartCPU: {
+		bool poweroff = (type == kPEHaltCPU || type == kPEUPSDelayHaltCPU);
+
+		absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+		IOLog("GenericARMPE: haltRestart(type=%u, %s) at %llu ms\n",
+		    type, poweroff ? "poweroff" : "restart", (unsigned long long)(ns / NSEC_PER_MSEC));
+		loader_return_for(poweroff);
+		return 0;
+	}
+
+	default:
+		return 0;
+	}
 }

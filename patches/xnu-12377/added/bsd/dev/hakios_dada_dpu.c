@@ -337,6 +337,7 @@ nx789j_dsi_send_dcs(vm_offset_t dsi, const uint8_t *bytes, unsigned count)
 	wr(dsi + 0x15c, 0x30006u);
 	if (count == 1) {
 		wr(dsi + 0x17c, 0x80050000u | (uint32_t)bytes[0]);
+		wr(dsi + 0x17c, 0u);    /* SM8750 DSI v2.9 64-bit TPG FIFO takes words in pairs */
 	} else {
 		uint32_t payload = 0xffffffffu;
 
@@ -374,6 +375,92 @@ nx789j_dsi_send_dcs2(vm_offset_t dsi, uint8_t reg, uint8_t val)
 	const uint8_t b[2] = { reg, val };
 
 	return nx789j_dsi_send_dcs(dsi, b, 2);
+}
+
+/*
+ * DCS short read (0x0A GET_POWER_MODE etc.): Set Maximum Return Packet Size (DT 0x37, 2 bytes),
+ * then DCS Read No Parameter with BTA (DT 0x06, bit 29). Paired 64-bit TPG FIFO writes required.
+ * Returns 1- or 2-byte response (>= 0), or negative errno on error/timeout.
+ */
+static int
+nx789j_dsi_read_dcs(vm_offset_t dsi, uint8_t cmd)
+{
+	const uint32_t enable_mask = 0xa222aa02u;
+	uint32_t dma, dma1, length, enables, d0, to, type;
+	unsigned n;
+
+	if ((rd(dsi + 0x04) & 1u) == 0 || rd(dsi + 0x15c) != 0) {
+		return -19;
+	}
+	for (n = 0; n < 2000 && (rd(dsi + 0x08) & 6u) != 0; n++) {
+		delay(10);
+	}
+	if (n == 2000) {
+		return -16;
+	}
+	dma = rd(dsi + 0x3c);
+	dma1 = rd(dsi + 0x390);
+	length = rd(dsi + 0x4c);
+	enables = rd(dsi + 0x110) & enable_mask;
+
+	/* 1. Set Maximum Return Packet Size = 2 (DT 0x37) */
+	wr(dsi + 0x110, enables | 1u);
+	wr(dsi + 0x15c, 0x30006u);
+	wr(dsi + 0x17c, 0x80370002u);
+	wr(dsi + 0x17c, 0u);
+	wr(dsi + 0x3c, (dma & ~0xc0000000u) | 0x14000000u);
+	wr(dsi + 0x390, dma1 & ~2u);
+	wr(dsi + 0x4c, 4u);
+	wr(dsi + 0x90, 1u);
+	for (n = 0; n < 5000 && (rd(dsi + 0x110) & 1u) == 0; n++) {
+		delay(10);
+	}
+	wr(dsi + 0x110, enables | 1u);
+	wr(dsi + 0x15c, 0u);
+	wr(dsi + 0x1ec, 1u);
+	delay(1);
+	wr(dsi + 0x1ec, 0u);
+	if (n == 5000) {
+		wr(dsi + 0x3c, dma);
+		wr(dsi + 0x390, dma1);
+		wr(dsi + 0x4c, length);
+		return -110;
+	}
+
+	/* 2. DCS Read No Parameter (DT 0x06) + BTA (bit 29) */
+	wr(dsi + 0x110, enables | 1u);
+	wr(dsi + 0x15c, 0x30006u);
+	wr(dsi + 0x17c, 0xa0060000u | (uint32_t)cmd);
+	wr(dsi + 0x17c, 0u);
+	wr(dsi + 0x3c, (dma & ~0xc0000000u) | 0x14000000u);
+	wr(dsi + 0x390, dma1 & ~2u);
+	wr(dsi + 0x4c, 4u);
+	wr(dsi + 0x90, 1u);
+	for (n = 0; n < 5000 && (rd(dsi + 0x110) & 1u) == 0; n++) {
+		delay(10);
+	}
+	delay(200);
+	d0 = rd(dsi + 0x6c);
+	to = rd(dsi + 0xc0);
+	wr(dsi + 0x110, enables | 1u);
+	wr(dsi + 0x15c, 0u);
+	wr(dsi + 0x1ec, 1u);
+	delay(1);
+	wr(dsi + 0x1ec, 0u);
+	wr(dsi + 0x3c, dma);
+	wr(dsi + 0x390, dma1);
+	wr(dsi + 0x4c, length);
+	if (n == 5000 || (to & 0x110u) != 0) {
+		return -110;
+	}
+	type = d0 >> 24;
+	if (type == 0x21u) {
+		return (int)((d0 >> 16) & 0xffu);
+	}
+	if (type == 0x22u) {
+		return (int)((d0 >> 8) & 0xffffu);
+	}
+	return -5;
 }
 
 static const uint8_t nx789j_120hz_cmds[72][2] = {
@@ -504,18 +591,53 @@ nx789j_configure_refresh(void)
 static LCK_GRP_DECLARE(panel_group, "dada panel");
 static LCK_MTX_DECLARE(panel_lock, &panel_group);
 static vm_offset_t panel_dsi;
-static uint32_t panel_bl;               /* the DBV asked for (nx789j_bl), 0: never set */
-static bool panel_off, panel_ours;
+static uint32_t panel_bl;               /* the DBV asked for (nx789j_bl / CoreBrightness), 0: never set */
+static bool panel_off, panel_ours, panel_in_sleep;
+static bool panel_read_disabled;
+static int panel_last_pwr_mode = -1;
 static uint32_t panel_saved_ar;
 static uint32_t panel_bl_ok, panel_bl_err;
+static uint32_t panel_off_cnt, panel_on_cnt, panel_blank_cnt;
 static TUNABLE(uint32_t, panel_power_on, "fb_power", 1);
 
 #define NX789J_BL_MIN           16u
 #define NX789J_BL_MAX           0xdbbu
 
-/* COUNT commands {length, bytes...}, autorefresh paused around them (or kept paused if keep_paused); 0 or error */
+struct panel_dcs_cmd {
+	uint8_t  len;
+	uint8_t  b[3];
+	uint16_t wait_ms;
+};
+
+static inline void
+panel_wait_ms(uint16_t ms, bool allow_sleep)
+{
+	if (ms == 0) {
+		delay(20);
+	} else if (allow_sleep) {
+		IOSleep(ms);
+	} else {
+		delay((uint32_t)ms * 1000u);
+	}
+}
+
+static void
+panel_resume_ar_locked(void)
+{
+	uint32_t i = INTF(1);
+
+	if (sc.mdss != 0 && (panel_saved_ar & 0x80000000u) != 0) {
+		wr(sc.mdss + i + INTF_TEAR_AUTOREFRESH_CONFIG, panel_saved_ar);
+	}
+}
+
+/*
+ * Run COUNT DCS commands with per-command millisecond delays (BOE NT37801 DTS timing).
+ * Pauses INTF1 autorefresh around the transfer; if keep_paused is true, leaves AR paused.
+ * If allow_sleep is false (interrupt-disabled shutdown path), uses delay() instead of IOSleep().
+ */
 static int
-panel_dcs_ex(const uint8_t (*cmds)[4], unsigned count, bool keep_paused)
+panel_dcs_run(const struct panel_dcs_cmd *cmds, unsigned count, bool keep_paused, bool allow_sleep)
 {
 	uint32_t i = INTF(1), ar;
 	int rc = 0;
@@ -538,8 +660,10 @@ panel_dcs_ex(const uint8_t (*cmds)[4], unsigned count, bool keep_paused)
 		delay(10);
 	}
 	for (unsigned k = 0; k < count && rc == 0; k++) {
-		rc = nx789j_dsi_send_dcs(panel_dsi, &cmds[k][1], cmds[k][0]);
-		delay(20);
+		rc = nx789j_dsi_send_dcs(panel_dsi, cmds[k].b, cmds[k].len);
+		if (rc == 0) {
+			panel_wait_ms(cmds[k].wait_ms, allow_sleep);
+		}
 	}
 	if (!keep_paused) {
 		uint32_t restore = (ar & 0x80000000u) ? ar : panel_saved_ar;
@@ -550,18 +674,35 @@ panel_dcs_ex(const uint8_t (*cmds)[4], unsigned count, bool keep_paused)
 	return rc;
 }
 
-static int
-panel_dcs(const uint8_t (*cmds)[4], unsigned count)
+/* Called with panel_lock held and INTF1 AR paused. Degrades silently on read error/timeout. */
+static void
+panel_read_power_mode_locked(const char *tag)
 {
-	return panel_dcs_ex(cmds, count, panel_off);
+	int pm;
+
+	if (panel_read_disabled || panel_dsi == 0) {
+		return;
+	}
+	pm = nx789j_dsi_read_dcs(panel_dsi, 0x0au);
+	if (pm < 0) {
+		panel_read_disabled = true;
+		say("panel: DCS 0x0A readback (%s) unavailable (rc=%d), disabling further reads\n", tag, pm);
+		return;
+	}
+	panel_last_pwr_mode = pm;
+	say("panel: DCS 0x0A (%s) = 0x%02x (DISON=%u SLPOUT=%u)\n", tag, (unsigned)pm,
+	    ((unsigned)pm >> 2) & 1u, ((unsigned)pm >> 4) & 1u);
 }
 
 static int
 panel_brightness_locked(uint32_t dbv)
 {
-	const uint8_t cmds[2][4] = { { 2, 0xfe, 0x00 }, { 3, 0x51, (uint8_t)(dbv >> 8), (uint8_t)dbv } };
+	const struct panel_dcs_cmd cmds[2] = {
+		{ 2, { 0xfe, 0x00, 0x00 }, 0 },
+		{ 3, { 0x51, (uint8_t)(dbv >> 8), (uint8_t)dbv }, 0 },
+	};
 
-	return panel_dcs(cmds, 2);
+	return panel_dcs_run(cmds, 2, panel_off, true);
 }
 
 /* once the display is ours (hakios_dada_scanout_init): the brightness asked for */
@@ -597,13 +738,88 @@ hakios_dada_panel_is_off(void)
 	return panel_off;
 }
 
+/* Drive panel DBV to 0x0000 (true black) without overwriting panel_bl so wake restores user brightness. */
+bool hakios_dada_panel_blank_dbv(void);
+bool
+hakios_dada_panel_blank_dbv(void)
+{
+	static const struct panel_dcs_cmd blank_cmds[2] = {
+		{ 2, { 0xfe, 0x00, 0x00 }, 0 },
+		{ 3, { 0x51, 0x00, 0x00 }, 0 },
+	};
+	int rc;
+
+	if (!sc.ready || !panel_ours) {
+		return false;
+	}
+	lck_mtx_lock(&panel_lock);
+	if (panel_off) {
+		lck_mtx_unlock(&panel_lock);
+		return true;
+	}
+	rc = panel_dcs_run(blank_cmds, 2, false, true);
+	if (rc == 0) {
+		panel_blank_cnt++;
+	}
+	lck_mtx_unlock(&panel_lock);
+	return rc == 0;
+}
+
+static void
+panel_verify_120hz_locked(void)
+{
+	uint32_t panel_hz = 0, d, i = INTF(1), ar;
+
+	if (!PE_parse_boot_argn("nx789j_panel_hz", &panel_hz, sizeof(panel_hz)) || panel_hz != 120u || panel_dsi == 0) {
+		return;
+	}
+	d = intf1_measure_100ms();
+	if (d >= 9u) {
+		return;
+	}
+	say("panel: post-wake refresh dropped (+%u frames/100ms), re-sending 120Hz DCS sequence\n", d);
+	ar = dpu(i + INTF_TEAR_AUTOREFRESH_CONFIG);
+	if (ar & 0x80000000u) {
+		wr(sc.mdss + i + INTF_TEAR_AUTOREFRESH_CONFIG, ar & ~0x80000000u);
+	}
+	for (unsigned w = 0; w < 4000 && (rd(panel_dsi + 0x08) & 6u) != 0; w++) {
+		delay(10);
+	}
+	for (unsigned k = 0; k < sizeof(nx789j_120hz_cmds) / sizeof(nx789j_120hz_cmds[0]); k++) {
+		if (nx789j_dsi_send_dcs2(panel_dsi, nx789j_120hz_cmds[k][0], nx789j_120hz_cmds[k][1]) != 0) {
+			break;
+		}
+		delay(20);
+	}
+	if (ar & 0x80000000u) {
+		wr(sc.mdss + i + INTF_TEAR_AUTOREFRESH_CONFIG, ar);
+	}
+	d = intf1_measure_100ms();
+	say("panel: post-wake 120Hz recovery: +%u frames in 100 ms (~%u Hz)\n", d, d * 10u);
+}
+
 bool hakios_dada_panel_power(bool on);
 bool
 hakios_dada_panel_power(bool on)
 {
-	static const uint8_t off_cmds[2][4] = { { 2, 0xfe, 0x00 }, { 1, 0x28 } };
-	static const uint8_t on_cmds[2][4] = { { 2, 0xfe, 0x00 }, { 1, 0x29 } };
-	int rc;
+	/* Stock BOE NT37801 DTS off timing: fe 00 (20ms) -> 51 00 00 (1ms) -> 28 (16ms) [+ 10 (120ms) if fb_power>=2] */
+	static const struct panel_dcs_cmd off_cmds[3] = {
+		{ 2, { 0xfe, 0x00, 0x00 }, 20 },
+		{ 3, { 0x51, 0x00, 0x00 }, 1 },
+		{ 1, { 0x28, 0x00, 0x00 }, 16 },
+	};
+	static const struct panel_dcs_cmd slpin_cmd[1] = {
+		{ 1, { 0x10, 0x00, 0x00 }, 120 },
+	};
+	static const struct panel_dcs_cmd slpout_cmds[2] = {
+		{ 2, { 0xfe, 0x00, 0x00 }, 1 },
+		{ 1, { 0x11, 0x00, 0x00 }, 100 },
+	};
+	static const struct panel_dcs_cmd on_cmds[2] = {
+		{ 2, { 0xfe, 0x00, 0x00 }, 1 },
+		{ 1, { 0x29, 0x00, 0x00 }, 20 },
+	};
+	int rc = 0;
 
 	if (!sc.ready || !panel_ours || panel_power_on == 0) {
 		return false;
@@ -613,31 +829,110 @@ hakios_dada_panel_power(bool on)
 		lck_mtx_unlock(&panel_lock);
 		return true;
 	}
-	if (on) {
-		rc = panel_dcs_ex(on_cmds, 2, false);
-		if (rc == 0 && panel_bl != 0) {
-			const uint8_t bcmds[2][4] = { { 2, 0xfe, 0x00 }, { 3, 0x51, (uint8_t)(panel_bl >> 8), (uint8_t)panel_bl } };
-			(void)panel_dcs_ex(bcmds, 2, false);
+	if (!on) {
+		/* Pause INTF1 120 Hz autorefresh while screen is dark: eliminates DPU DRAM DMA & DSI HS bursts */
+		rc = panel_dcs_run(off_cmds, 3, true, true);
+		if (rc == 0 && panel_power_on >= 2u) {
+			rc = panel_dcs_run(slpin_cmd, 1, true, true);
+			if (rc == 0) {
+				panel_in_sleep = true;
+			}
+		}
+		if (rc == 0) {
+			panel_off = true;
+			panel_off_cnt++;
+			if (panel_off_cnt == 1u) {
+				panel_read_power_mode_locked("off");
+			}
 		}
 	} else {
-		/* Pause INTF1 120 Hz autorefresh while screen is dark: eliminates 1.57 GB/s DPU DRAM DMA & DSI HS bursts */
-		rc = panel_dcs_ex(off_cmds, 2, true);
-	}
-	if (rc == 0) {
-		panel_off = !on;
-	} else if (on) {
-		/* never leave it dark: once more, then as a long write (DT 0x39, 0x29 and a parameter the panel ignores) */
-		static const uint8_t on_long[1][4] = { { 2, 0x29, 0x00 } };
+		bool woke_from_sleep = panel_in_sleep;
+		uint32_t dbv = panel_bl != 0 ? panel_bl : 900u;
+		const struct panel_dcs_cmd bcmds[2] = {
+			{ 2, { 0xfe, 0x00, 0x00 }, 0 },
+			{ 3, { 0x51, (uint8_t)(dbv >> 8), (uint8_t)dbv }, 0 },
+		};
 
-		rc = panel_dcs_ex(on_cmds, 2, false);
-		if (rc != 0) {
-			rc = panel_dcs_ex(on_long, 1, false);
+		if (panel_in_sleep) {
+			rc = panel_dcs_run(slpout_cmds, 2, true, true);
+			if (rc == 0) {
+				panel_in_sleep = false;
+			}
 		}
+		if (rc == 0) {
+			rc = panel_dcs_run(on_cmds, 2, true, true);
+		}
+		if (rc != 0) {
+			/* Never leave the panel dark: retry short 0x29, then long-write fallback (DT 0x39). */
+			static const struct panel_dcs_cmd on_long[1] = {
+				{ 2, { 0x29, 0x00, 0x00 }, 20 },
+			};
+			rc = panel_dcs_run(on_cmds, 2, true, true);
+			if (rc != 0) {
+				rc = panel_dcs_run(on_long, 1, true, true);
+			}
+		}
+		(void)panel_dcs_run(bcmds, 2, true, true);
+		if (panel_on_cnt == 0u) {
+			panel_read_power_mode_locked("on");
+		}
+		panel_resume_ar_locked();
 		panel_off = false;
+		panel_on_cnt++;
+		if (woke_from_sleep) {
+			panel_verify_120hz_locked();
+		}
 	}
 	lck_mtx_unlock(&panel_lock);
-	say("panel: display %s (iOS asked): %d\n", on ? "on" : "off", rc);
+	say("panel: display %s (fb_power=%u, mode0A=%d): %d\n", on ? "on" : "off", panel_power_on, panel_last_pwr_mode, rc);
 	return rc == 0;
+}
+
+/*
+ * Interrupt-safe orderly poweroff path: zero boot fb & scanout buffers with aligned 32-bit stores
+ * (device memory forbids bzero / DC ZVA), pause INTF1 AR, and issue 0x51 00 00 + 0x28 + 0x10
+ * using busy delay() only (never IOSleep() or sleeping lock). Leaves panel dark & AR paused.
+ */
+void hakios_dada_panel_poweroff(uint8_t *fb, uint32_t row_bytes);
+void
+hakios_dada_panel_poweroff(uint8_t *fb, uint32_t row_bytes)
+{
+	static const struct panel_dcs_cmd po_cmds[4] = {
+		{ 2, { 0xfe, 0x00, 0x00 }, 20 },
+		{ 3, { 0x51, 0x00, 0x00 }, 1 },
+		{ 1, { 0x28, 0x00, 0x00 }, 16 },
+		{ 1, { 0x10, 0x00, 0x00 }, 120 },
+	};
+	bool locked = lck_mtx_try_lock(&panel_lock);
+	int rc = 0;
+
+	if (fb != NULL && sc.panel_w != 0 && sc.panel_h != 0 && row_bytes >= sc.panel_w * 4u) {
+		for (uint32_t y = 0; y < sc.panel_h; y++) {
+			volatile uint32_t *row = (volatile uint32_t *)(fb + (size_t)y * row_bytes);
+			for (uint32_t x = 0; x < sc.panel_w; x++) {
+				row[x] = 0;
+			}
+		}
+	}
+	for (unsigned b = 0; b < BUFFERS; b++) {
+		if (sc.buffer[b] != NULL && sc.buffer_bytes >= 4u) {
+			volatile uint32_t *p = (volatile uint32_t *)sc.buffer[b];
+			uint32_t words = sc.buffer_bytes / 4u;
+			for (uint32_t w = 0; w < words; w++) {
+				p[w] = 0;
+			}
+		}
+	}
+	__builtin_arm_dsb(0xf);
+	if (sc.mdss != 0 && panel_ours) {
+		rc = panel_dcs_run(po_cmds, 4, true, false);
+		panel_off = true;
+		panel_in_sleep = true;
+	}
+	if (locked) {
+		lck_mtx_unlock(&panel_lock);
+	}
+	say("panel: orderly poweroff (0x28+0x10, AR paused): %d\n", rc);
 }
 
 uint32_t hakios_dada_panel_get_brightness(void);
@@ -657,8 +952,8 @@ hakios_dada_panel_set_brightness(uint32_t dbv)
 		return false;
 	}
 	if (dbv == 0) {
-		/* Panel blanking is owned by hakios_dada_panel_power(false); preserve panel_bl for wake. */
-		return true;
+		/* Panel blanking is owned by hakios_dada_panel_blank_dbv() / panel_power(false); preserve panel_bl for wake. */
+		return hakios_dada_panel_blank_dbv();
 	}
 	if (dbv < NX789J_BL_MIN) {
 		dbv = NX789J_BL_MIN;
@@ -666,9 +961,16 @@ hakios_dada_panel_set_brightness(uint32_t dbv)
 		dbv = NX789J_BL_MAX;
 	}
 	lck_mtx_lock(&panel_lock);
-	if (panel_bl == dbv) {
+	if (panel_bl == dbv && !panel_off) {
+		/* Still allow re-applying after a blank_dbv() without changing stored panel_bl? */
+		rc = panel_brightness_locked(dbv);
+		if (rc == 0) {
+			panel_bl_ok++;
+		} else {
+			panel_bl_err++;
+		}
 		lck_mtx_unlock(&panel_lock);
-		return true;
+		return rc == 0;
 	}
 	panel_bl = dbv;
 	if (!panel_off) {
@@ -687,11 +989,13 @@ static int
 sysctl_nx789j_bl_stats SYSCTL_HANDLER_ARGS
 {
 	#pragma unused(oidp, arg1, arg2)
-	char buf[128];
+	char buf[192];
 
-	snprintf(buf, sizeof(buf), "dbv=%u max=%u min=%u ok=%u err=%u off=%u ours=%u",
+	snprintf(buf, sizeof(buf),
+	    "dbv=%u max=%u min=%u ok=%u err=%u off=%u ours=%u fb_power=%u off_cnt=%u on_cnt=%u blk=%u mode0a=%d",
 	    panel_bl, NX789J_BL_MAX, NX789J_BL_MIN, panel_bl_ok, panel_bl_err,
-	    panel_off ? 1u : 0u, panel_ours ? 1u : 0u);
+	    panel_off ? 1u : 0u, panel_ours ? 1u : 0u, panel_power_on,
+	    panel_off_cnt, panel_on_cnt, panel_blank_cnt, panel_last_pwr_mode);
 	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
 }
 

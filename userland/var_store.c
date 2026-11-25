@@ -1296,11 +1296,71 @@ bootok(void)
 	return 1;
 }
 
+/* XNU arm64e raw syscall ABI for trampoline-free SIGTERM/SIGINT capture under -nostdlib */
+#define MINI_SYS_SIGPROCMASK    48
+#define MINI_SYS_KQUEUE         362
+#define MINI_SYS_KEVENT         363
+#define MINI_SIG_BLOCK          1
+#define MINI_SIGINT             2
+#define MINI_SIGTERM            15
+#define MINI_EVFILT_SIGNAL      (-6)
+#define MINI_EV_ADD             0x0001u
+#define MINI_EV_ENABLE          0x0004u
+#define MINI_EV_CLEAR           0x0020u
+
+struct mini_kevent {
+	uint64_t ident;
+	int16_t  filter;
+	uint16_t flags;
+	uint32_t fflags;
+	int64_t  data;
+	void    *udata;
+};
+
+struct mini_timespec {
+	int64_t tv_sec;
+	int64_t tv_nsec;
+};
+
+_Static_assert(sizeof(struct mini_kevent) == 32, "kevent ABI mismatch");
+_Static_assert(sizeof(struct mini_timespec) == 16, "timespec ABI mismatch");
+
+static int
+watch_signal_kq_open(void)
+{
+	uint32_t mask = (1u << (MINI_SIGTERM - 1)) | (1u << (MINI_SIGINT - 1));
+	struct mini_kevent chg[2];
+	int kq;
+
+	/* Block SIGTERM/SIGINT so launchd shutdown signals are delivered cleanly via kqueue. */
+	if (mini_syscall(MINI_SYS_SIGPROCMASK, MINI_SIG_BLOCK, (long)&mask, 0, 0, 0, 0) < 0) {
+		return -1;
+	}
+	kq = (int)mini_syscall(MINI_SYS_KQUEUE, 0, 0, 0, 0, 0, 0);
+	if (kq < 0) {
+		return -1;
+	}
+	memset(chg, 0, sizeof(chg));
+	chg[0].ident = MINI_SIGTERM;
+	chg[0].filter = MINI_EVFILT_SIGNAL;
+	chg[0].flags = MINI_EV_ADD | MINI_EV_ENABLE | MINI_EV_CLEAR;
+	chg[1].ident = MINI_SIGINT;
+	chg[1].filter = MINI_EVFILT_SIGNAL;
+	chg[1].flags = MINI_EV_ADD | MINI_EV_ENABLE | MINI_EV_CLEAR;
+	if (mini_syscall(MINI_SYS_KEVENT, kq, (long)chg, 2, 0, 0, 0) < 0) {
+		close(kq);
+		return -1;
+	}
+	return kq;
+}
+
 static int
 watch(int seconds)
 {
 	uint64_t last = 0;
 	int asked = 0;
+	int signaled = 0;
+	int kq = -1;
 
 	fd = open(DEVICE, O_RDWR, 0);
 	if (fd < 0) {
@@ -1310,12 +1370,16 @@ watch(int seconds)
 	}
 	close(fd);
 	fd = -1;
+	kq = watch_signal_kq_open();
 	if (sysctl_set_int("kern.redwood.var_save", VAR_SAVE_IDLE) != 0) {
 		printf("var_store: this kernel does not keep the data volume (%s)\n", strerror(errno));
+		if (kq >= 0) {
+			close(kq);
+		}
 		return 0;
 	}
-	printf("var_store: watching: the volume is saved when the run ends%s\n",
-	    seconds > 0 ? ", and in between" : "");
+	printf("var_store: watching: the volume is saved when the run ends%s%s\n",
+	    seconds > 0 ? ", and in between" : "", kq >= 0 ? " (SIGTERM armed)" : "");
 	{
 		struct timeval tv = { 0, 0 };
 
@@ -1333,20 +1397,37 @@ watch(int seconds)
 		if ((uint64_t)tv.tv_sec < last) {
 			last = (uint64_t)tv.tv_sec;
 		}
-		if (asked || (seconds > 0 && (uint64_t)tv.tv_sec - last >= (uint64_t)seconds)) {
-			int ok = save_once();
+		if (asked || signaled != 0 || (seconds > 0 && (uint64_t)tv.tv_sec - last >= (uint64_t)seconds)) {
+			int ok;
 
+			if (signaled != 0) {
+				printf("var_store: received signal %d: saving before exit\n", signaled);
+			}
+			ok = save_once();
 			if (!ok) {
 				printf("var_store: this save came to nothing; the store keeps what it had\n");
 			}
 			last = (uint64_t)tv.tv_sec;
-			if (asked) {
-				/* answered either way: the kernel is waiting on this to go back to the loader */
+			if (asked || signaled != 0) {
+				/* Answered either way: tell kernel shutdown path the save is already complete. */
 				(void)sysctl_set_int("kern.redwood.var_save", VAR_SAVE_DONE);
+				if (kq >= 0) {
+					close(kq);
+				}
 				return ok;
 			}
 		}
-		usleep(100000);
+		if (kq >= 0) {
+			struct mini_kevent ev;
+			struct mini_timespec ts = { 0, 100000000LL }; /* 100 ms */
+			long n = mini_syscall(MINI_SYS_KEVENT, kq, 0, 0, (long)&ev, 1, (long)&ts);
+
+			if (n > 0 && ev.filter == MINI_EVFILT_SIGNAL) {
+				signaled = (int)ev.ident;
+			}
+		} else {
+			usleep(100000);
+		}
 	}
 }
 

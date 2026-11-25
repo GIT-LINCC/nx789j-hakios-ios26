@@ -1,0 +1,92 @@
+diff --git a/bsd/kern/kern_xxx.c b/bsd/kern/kern_xxx.c
+--- a/bsd/kern/kern_xxx.c
++++ b/bsd/kern/kern_xxx.c
+@@ -151,6 +151,11 @@ skip_cred_check:
+ #endif
+ #endif
+ 	if (!error) {
++		char who[32] = "?";
++
++		proc_selfname(who, sizeof(who));
++		printf("nx789j: reboot syscall by %s[%d] howto=0x%x\n",
++		    who, proc_selfpid(), uap->opt);
+ 		OSBitOrAtomic(P_REBOOT, &p->p_flag);  /* No more signals for this proc */
+ 		error = reboot_kernel(uap->opt, message);
+ 	}
+diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
+--- a/bsd/kern/kern_shutdown.c
++++ b/bsd/kern/kern_shutdown.c
+@@ -199,10 +199,22 @@ reboot_kernel(int howto, char *message)
+ 		return EBUSY;
+ 	}
+ 
++	{
++		uint64_t ns = 0;
++		absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++		printf("nx789j: reboot_kernel enter howto=0x%x at %llu ms\n",
++		    howto, (unsigned long long)(ns / NSEC_PER_MSEC));
++	}
+ 	if ((howto & (RB_PANIC | RB_QUICK | RB_NOSYNC)) == 0) {
+ 		extern void redwood_var_save_on_return(void);
+ 		redwood_var_save_on_return();
+ 	}
++	{
++		uint64_t ns = 0;
++		absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++		printf("nx789j: reboot_kernel after var_save at %llu ms\n",
++		    (unsigned long long)(ns / NSEC_PER_MSEC));
++	}
+ 
+ 	lck_mtx_lock(&vm_swap_data_lock);
+ 
+@@ -305,6 +317,12 @@ reboot_kernel(int howto, char *message)
+ 			startTime = mach_absolute_time();
+ 			vfs_unmountall(FALSE);
+ 			halt_log_enter("vfs_unmountall", 0, mach_absolute_time() - startTime);
++			{
++				uint64_t ns = 0;
++				absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++				printf("nx789j: reboot_kernel after vfs_unmountall(FALSE) at %llu ms\n",
++				    (unsigned long long)(ns / NSEC_PER_MSEC));
++			}
+ 		}
+ 
+ 
+@@ -357,6 +375,12 @@ force_reboot:
+ 		hostboot_option = HOST_REBOOT_UPSDELAY;
+ 	}
+ 
++	{
++		uint64_t ns = 0;
++		absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++		printf("nx789j: reboot_kernel calling host_reboot(opt=%d) at %llu ms\n",
++		    hostboot_option, (unsigned long long)(ns / NSEC_PER_MSEC));
++	}
+ 	host_reboot(host_priv_self(), hostboot_option);
+ 	/*
+ 	 * should not be reached
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -907,8 +907,7 @@ ml_get_machine_mem(void)
+ 	return machine_info.memory_size;
+ }
+ 
+-extern void loader_return(void);
+-extern void redwood_adreno_stop(void);
++extern void loader_return_for(bool poweroff);
+ 
+ __attribute__((noreturn))
+ void
+@@ -921,9 +920,8 @@ halt_all_cpus(boolean_t reboot)
+ 		printf("CPU halted\n");
+ 		PEHaltRestart(kPEHaltCPU);
+ 	}
+-	/* No platform driver powers the machine off: hand control (and the log) back to the loader. */
+-	redwood_adreno_stop();
+-	loader_return();
++	/* Fallback if GenericARMPE::haltRestart() returned (e.g. early boot before PE registration). */
++	loader_return_for(!reboot);
+ 	while (1) {
+ 		;
+ 	}

@@ -989,6 +989,115 @@ register_flashlight_classes(void)
 	stream_class = make_class("RedwoodFlashlightStream26", stream_methods, sizeof(stream_methods) / sizeof(stream_methods[0]));
 }
 
+/*
+ * Coerce 10-bit video formats ('x420'/'x422'/'xf20'/'p420'/'p422') and HDR color spaces
+ * (>=2, HLG_BT2020/AppleLog) to 8-bit SDR ('420v', sRGB=0) on FigCaptureSourceConfiguration
+ * inside cameracaptured before BWGraph builds nodes:
+ *   - On 23G90 (V53 / iPhone18,1), Camera.app defaults Video/Slo-Mo to 10-bit HDR ('x420',
+ *     ColorSpace=2). BWPreviewStitcherNode then picks packed 10-bit 'p420' and invokes
+ *     VTRotationCeleste, which requires VideoToolbox.framework/default.metallib (2.4 MB, not
+ *     packed in vendor_boot) and fails every frame with kVTPixelRotationNotSupportedErr (-12914).
+ *   - Coercing here preserves all 67 AVCaptureDeviceFormats for Camera.app mode matching (so
+ *     Video keeps native 16:9 1920x1080 single-scaler format 24 instead of falling back to
+ *     Photo's 4032x3024 dual-scaler format), eliminates CPU 10-bit shift work, and routes
+ *     clean 8-bit NV12 ('420v' -> '420f') through BWPreviewStitcherNode with zero errors.
+ */
+static IMP original_src_cfg_init_xpc;
+static IMP original_src_cfg_set_req_fmt;
+static IMP original_src_cfg_set_cs;
+
+static bool
+is_ten_bit_pixel_format(uint32_t pf)
+{
+	return pf == 0x78343230u /* 'x420' */ ||
+	    pf == 0x78343232u /* 'x422' */ ||
+	    pf == 0x78663230u /* 'xf20' */ ||
+	    pf == 0x70343230u /* 'p420' */ ||
+	    pf == 0x70343232u /* 'p422' */;
+}
+
+static id
+coerce_source_format_to_8bit(id fmt)
+{
+	if (fmt == nil) {
+		return nil;
+	}
+	SEL fmt_sel = sel_registerName("format");
+	SEL copy_sel = sel_registerName("copyWithNewPixelFormat:");
+	if (!((BOOL (*)(id, SEL, SEL))objc_msgSend)(fmt, sel_registerName("respondsToSelector:"), fmt_sel) ||
+	    !((BOOL (*)(id, SEL, SEL))objc_msgSend)(fmt, sel_registerName("respondsToSelector:"), copy_sel)) {
+		return nil;
+	}
+	uint32_t pf = ((uint32_t (*)(id, SEL))objc_msgSend)(fmt, fmt_sel);
+	if (!is_ten_bit_pixel_format(pf)) {
+		return nil;
+	}
+	id fmt8 = ((id (*)(id, SEL, uint32_t))objc_msgSend)(fmt, copy_sel, 0x34323076u /* '420v' */);
+	if (fmt8 != nil) {
+		static unsigned log_cnt;
+		if (log_cnt < 16) {
+			log_cnt++;
+			say("redwood: media: coerced 10-bit source format '%c%c%c%c' -> '420v' (8-bit SDR)\n",
+			    pf_ch(pf, 24), pf_ch(pf, 16), pf_ch(pf, 8), pf_ch(pf, 0));
+		}
+	}
+	return fmt8;
+}
+
+static id
+src_cfg_init_xpc(id self, SEL selector, id xpc)
+{
+	id obj = ((id (*)(id, SEL, id))original_src_cfg_init_xpc)(self, selector, xpc);
+	if (obj == nil) {
+		return nil;
+	}
+	id req = ((id (*)(id, SEL))objc_msgSend)(obj, sel_registerName("requiredFormat"));
+	id fmt8 = coerce_source_format_to_8bit(req);
+	if (fmt8 != nil) {
+		if (original_src_cfg_set_req_fmt != NULL) {
+			((void (*)(id, SEL, id))original_src_cfg_set_req_fmt)(obj, sel_registerName("setRequiredFormat:"), fmt8);
+		} else {
+			((void (*)(id, SEL, id))objc_msgSend)(obj, sel_registerName("setRequiredFormat:"), fmt8);
+		}
+		CFRelease((CFTypeRef)fmt8);
+	}
+	int cs = ((int (*)(id, SEL))objc_msgSend)(obj, sel_registerName("colorSpace"));
+	if (cs >= 2 || (fmt8 != nil && cs != 0)) {
+		static unsigned cs_log;
+		if (cs_log < 16) {
+			cs_log++;
+			say("redwood: media: clamped source colorSpace %d -> 0 (sRGB)\n", cs);
+		}
+		if (original_src_cfg_set_cs != NULL) {
+			((void (*)(id, SEL, int))original_src_cfg_set_cs)(obj, sel_registerName("setColorSpace:"), 0);
+		} else {
+			((void (*)(id, SEL, int))objc_msgSend)(obj, sel_registerName("setColorSpace:"), 0);
+		}
+	}
+	return obj;
+}
+
+static void
+src_cfg_set_req_fmt(id self, SEL selector, id fmt)
+{
+	id fmt8 = coerce_source_format_to_8bit(fmt);
+	if (fmt8 != nil) {
+		((void (*)(id, SEL, id))original_src_cfg_set_req_fmt)(self, selector, fmt8);
+		CFRelease((CFTypeRef)fmt8);
+		return;
+	}
+	((void (*)(id, SEL, id))original_src_cfg_set_req_fmt)(self, selector, fmt);
+}
+
+static void
+src_cfg_set_cs(id self, SEL selector, int cs)
+{
+	if (cs >= 2) {
+		cs = 0;
+	}
+	((void (*)(id, SEL, int))original_src_cfg_set_cs)(self, selector, cs);
+}
+
 static struct replacement {
 	const char *class_name;
 	const char *selector;
@@ -1049,6 +1158,12 @@ static struct replacement {
 	  (IMP)ms_allocate_pools, &original_ms_allocate_pools, true, false },
 	{ "BWMultiStreamCameraSourceNode", "prepareForCurrentConfigurationToBecomeLive",
 	  (IMP)ms_prepare, &original_ms_prepare, true, false },
+	{ "FigCaptureSourceConfiguration", "initWithXPCEncoding:",
+	  (IMP)src_cfg_init_xpc, &original_src_cfg_init_xpc, true, false },
+	{ "FigCaptureSourceConfiguration", "setRequiredFormat:",
+	  (IMP)src_cfg_set_req_fmt, &original_src_cfg_set_req_fmt, true, false },
+	{ "FigCaptureSourceConfiguration", "setColorSpace:",
+	  (IMP)src_cfg_set_cs, &original_src_cfg_set_cs, true, false },
 	{ "BWMultiStreamCameraSourceNode", "start:",
 	  (IMP)ms_start, &original_ms_start, true, false },
 };
