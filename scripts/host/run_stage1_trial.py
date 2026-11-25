@@ -199,6 +199,8 @@ ALLOWED_PRIOR_A = {
         'a419d0065504a3edb941afb26eb4c56c73f71aca19524ba6b14011bd3cb2e200',  # hakios stage2 trial-109-cam_live vendor_boot.img (Step 29A video 8-bit SDR + Step 29B true 0-nit OLED sleep/wake + Step 29C PSCI_SYSTEM_OFF & seld prune)
         '7bae698a24232dd723cc3eb550ef8c476be766732d3a6bda96df7185c0885527',  # hakios stage2 trial-109-cam_live-v2 vendor_boot.img (Step 29C apfs_vfsops vnode_ref/vnode_put shutdown deadlock fix + 29B DCS 0x0A/bl polish)
         'b399d1823b50c9f51a1561b0157a7a42c07aedd337c90f00c2da403e7fa565ad',  # hakios stage2 trial-109-cam_live-v3 vendor_boot.img (Step 29C apfs_vfsops deadlock fix + IOPMrootDomain 2s bounded PM quiesce)
+        '4017a033e2a24a28ef13c227cc3fea288d5276efbb4bcd8739e4cae6e9578bd7',  # hakios stage2 trial-110-cam_live vendor_boot.img (iOS 26 BulkAttachments 0x84@0x34 wallpaper alpha fix + MiniIOSurface trapLock/M2Scaler GPU->CPU sync & dc civac)
+        '3da4d1dc499d17ea181f5dc6ef673924eb43d8671a740f74d133f25286985415',  # hakios stage2 trial-110-cam_live-v2 vendor_boot.img (+ iOS 26 trap 8 RemoveCoreVideoBridgedValues & trap 9 RemoveBulkAttachments + selector 54 bridged keys)
     },
 }
 

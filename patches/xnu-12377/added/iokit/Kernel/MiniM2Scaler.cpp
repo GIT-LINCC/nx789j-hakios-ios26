@@ -997,6 +997,9 @@ AppleM2ScalerCSCDriverUserClient::externalMethod(uint32_t selector, IOExternalMe
 			}
 			if (!m2Aborted(&fAbortGen, startGen)) {
 				(void) MiniIOSurfaceDrawn(src, 250);
+				if (__atomic_load_n(&src->drawn, __ATOMIC_ACQUIRE) != 0) {
+					MiniIOSurfaceFlushPixels(src);
+				}
 			}
 			if (!m2Aborted(&fAbortGen, startGen)) {
 				ret = m2ExecuteTransfer(req, src, dst, &fAbortGen, startGen);
@@ -1009,6 +1012,7 @@ AppleM2ScalerCSCDriverUserClient::externalMethod(uint32_t selector, IOExternalMe
 					bcopy(hist, fLastHist, sizeof(fLastHist));
 					IOLockUnlock(fLock);
 				}
+				MiniIOSurfaceFlushPixels(dst);
 				__atomic_add_fetch(&dst->shared()->seed, 1u, __ATOMIC_RELEASE);
 			}
 			MiniIOSurfaceDrop(src);

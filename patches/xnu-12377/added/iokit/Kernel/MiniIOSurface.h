@@ -82,13 +82,15 @@ struct minisurf_shared {
 	uint8_t  reserved15[3];
 	uint64_t useCount;                      /* 0x18 two 32-bit counters, one per category */
 	uint32_t valuesSeed;                    /* 0x20 */
-	uint32_t ycbcrMatrix;                   /* 0x24 */
+	uint32_t wiringAssertionCount;          /* 0x24 (was ycbcrMatrix in iOS 16.5) */
 	uint32_t valuesSize;                    /* 0x28 room needed to fetch the values; 0 = none */
 	uint8_t  pixelSizeCasting;              /* 0x2c */
 	uint8_t  displayable;                   /* 0x2d */
 	uint8_t  sysMemOnly;                    /* 0x2e */
-	uint8_t  reserved2f;
-	uint8_t  attachments[0x70];             /* 0x30 the "bulk attachments" */
+	uint8_t  dataPropertyMask;              /* 0x2f */
+	uint8_t  memoryRegionUsed;              /* 0x30 */
+	uint8_t  reserved31[3];                 /* 0x31 */
+	uint8_t  attachments[0x84];             /* 0x34 iOS 26 (23G90) "bulk attachments" (132 bytes) */
 };
 
 struct minisurf_aux {
@@ -127,6 +129,8 @@ public:
 	uint32_t                        snapshotSeed;
 	uint32_t                        drawn;          /* the GPU's last submission that names the pixels (0: none; RedwoodGPU.cpp) */
 	uint32_t                        drawnOn[2];     /* ... the last on each ring, with two (boot-arg dadagpu_preempt): `drawn` done is not both done */
+	uint32_t                        drawnFlushed;   /* last `drawn` fence already waited & D-cache invalidated for CPU readers */
+	uint32_t                        drawnFlushedOn[2];
 	struct minisurf_result          info;           /* addresses not filled in */
 	struct minisurf_plane           planes[MINISURF_MAX_PLANES];
 	OSDictionary *                  values;
@@ -174,6 +178,8 @@ void            MiniIOSurfaceCost(uint32_t * made, uint64_t * making, uint32_t *
 void            MiniIOSurfaceClearKept(void);
 /* Wait, for so many milliseconds at most, until the GPU is done with a surface's pixels (RedwoodGPU.cpp). */
 bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds);
+/* Clean & invalidate CPU D-cache covering a surface's pixel buffer (for GPU<->CPU coherency on non-coherent DMA). */
+void            MiniIOSurfaceFlushPixels(MiniIOSurface * surface);
 MiniIOSurface * MiniIOSurfaceCreateSimple(uint32_t width, uint32_t height, uint32_t pixelFormat);
 void            MiniIOSurfaceDrop(MiniIOSurface * surface);
 /* A Mach send right for the surface in the task (what IOSurfaceCreateMachPort gives); 0 on failure. */

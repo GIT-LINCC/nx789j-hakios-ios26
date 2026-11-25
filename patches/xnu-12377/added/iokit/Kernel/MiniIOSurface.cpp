@@ -24,7 +24,7 @@
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSString.h>
-#include <libkern/c++/OSSymbol.h>
+#include <libkern/c++/OSData.h>
 #include <kern/thread_call.h>
 #include <sys/systm.h>
 #include <sys/proc.h>
@@ -37,10 +37,11 @@ extern "C" void redwood_tl(const char * format, ...) __printflike(1, 2);
 
 static_assert(sizeof(struct minisurf_plane) == 0x80, "plane layout");
 static_assert(sizeof(struct minisurf_result) == 0x68, "result layout");
-static_assert(offsetof(struct minisurf_shared, attachments) == 0x30, "shared layout");
+static_assert(offsetof(struct minisurf_shared, attachments) == 0x34, "iOS 26 shared layout");
+static_assert(sizeof(struct minisurf_shared) == 0xb8, "iOS 26 shared size");
 static_assert(sizeof(struct minisurf_result) + 20 * sizeof(struct minisurf_plane) == MINISURF_RESULT_MAX, "result size");
 
-/* IOConnectCallMethod selectors of IOSurfaceRootUserClient (iOS 16.5) */
+/* IOConnectCallMethod selectors of IOSurfaceRootUserClient (iOS 16.5 / iOS 26) */
 enum {
 	kSurfaceMethodCreate            = 0,
 	kSurfaceMethodLookup            = 4,
@@ -69,6 +70,7 @@ enum {
 	kSurfaceMethodEventRemoveListener = 41, /* in the listener */
 	kSurfaceMethodDetachModeCode    = 43,
 	kSurfaceMethodSetOwnershipIdentity = 44,
+	kSurfaceMethodSetCoreVideoBridgedKeys = 54,
 	kSurfaceMethodQueryTransactionList = 58,
 };
 
@@ -82,10 +84,27 @@ enum {
 	kSurfaceTrapRelease             = 5,
 	kSurfaceTrapEventWait           = 6,    /* the event's port, the value, a timeout in ms */
 	kSurfaceTrapEventSignal         = 7,    /* the event's port, the value */
+	kSurfaceTrapRemoveCoreVideoBridgedValues = 8, /* sid, &seedOut */
+	kSurfaceTrapRemoveBulkAttachments        = 9, /* sid, 22-bit field mask */
 	kSurfaceTrapCount
 };
 
+/* iOS 26 (23G90) 22-field bulk attachment layout inside minisurf_shared::attachments[0x84]. */
+static const struct {
+	uint8_t from, to;
+} kBulkAttachmentFields[22] = {
+	{ 0x00, 0x20 }, { 0x20, 0x30 }, { 0x30, 0x38 }, { 0x38, 0x39 },
+	{ 0x39, 0x3a }, { 0x3a, 0x3b }, { 0x3b, 0x3c }, { 0x3c, 0x3d },
+	{ 0x3d, 0x3e }, { 0x3e, 0x3f }, { 0x3f, 0x40 }, { 0x40, 0x58 },
+	{ 0x58, 0x5c }, { 0x5c, 0x64 }, { 0x64, 0x65 }, { 0x68, 0x70 },
+	{ 0x70, 0x74 }, { 0x65, 0x66 }, { 0x66, 0x67 }, { 0x74, 0x80 },
+	{ 0x80, 0x82 }, { 0x82, 0x84 },
+};
+
+static OSArray *        gCoreVideoBridgedKeys;                  /* under gSurfaceLock */
+
 #define kSurfaceLockReadOnly    1u
+#define kSurfaceLockAvoidSync   2u
 
 #define MINISURF_TABLE_SIZE     16384
 #define MINISURF_MAX_DIMENSION  16384
@@ -181,6 +200,14 @@ surfaceMemoryWriteBack(const void * from, vm_size_t bytes)
 		__asm__ volatile ("dc civac, %0" : : "r" (line) : "memory");
 	}
 	__asm__ volatile ("dsb sy" ::: "memory");
+}
+
+void
+MiniIOSurfaceFlushPixels(MiniIOSurface * surface)
+{
+	if (surface != NULL && surface->client == NULL && surface->kpixels != NULL && surface->info.allocSize != 0) {
+		surfaceMemoryWriteBack(surface->kpixels, surface->info.allocSize);
+	}
 }
 
 void
@@ -805,6 +832,12 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	sh->pixelSizeCasting = (uint8_t) dictNumber(props, "IOSurfacePixelSizeCastingAllowed", 1);
 	sh->displayable = 1;
 	sh->sysMemOnly = (uint8_t) dictNumber(props, "IOSurfaceSysMemOnly", 0);
+	if (OSData * ba = OSDynamicCast(OSData, props->getObject("IOSurfaceBulkAttachments"))) {
+		unsigned int blen = ba->getLength();
+		if (blen > 0 && blen <= sizeof(sh->attachments)) {
+			memcpy(sh->attachments, ba->getBytesNoCopy(), blen);
+		}
+	}
 	IOLockUnlock(gSurfaceLock);
 
 	if (gSurfaceKeepB3a8 != 0) {
@@ -1065,6 +1098,7 @@ class IOSurfaceRootUserClient : public IOUserClient
 	IOReturn methodCopyValue(IOExternalMethodArguments * args, const uint8_t * in, size_t inSize);
 	IOReturn methodRemoveValue(IOExternalMethodArguments * args, const uint8_t * in, size_t inSize);
 	IOReturn methodSetBulkAttachments(const uint8_t * in, size_t inSize);
+	IOReturn methodSetCoreVideoBridgedKeys(const uint8_t * in, size_t inSize);
 
 	IOReturn trapIncrementUseCount(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6);
 	IOReturn trapDecrementUseCount(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6);
@@ -1074,6 +1108,8 @@ class IOSurfaceRootUserClient : public IOUserClient
 	IOReturn trapRelease(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6);
 	IOReturn trapEventWait(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6);
 	IOReturn trapEventSignal(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6);
+	IOReturn trapRemoveCoreVideoBridgedValues(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6);
+	IOReturn trapRemoveBulkAttachments(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6);
 	MiniSharedEvent * copyEvent(mach_port_name_t name);
 	IOReturn mapEvent(MiniSharedEvent * event, uint64_t * address);
 	IOReturn methodEventCreate(IOExternalMethodArguments * args);
@@ -1084,7 +1120,7 @@ class IOSurfaceRootUserClient : public IOUserClient
 	void forgetEventWaits(void);
 	static void eventTell(MiniSharedEvent * event, uint64_t value);
 	static MiniSharedEvent * copyEventInTask(task_t task, mach_port_name_t name);
-	IOReturn lockCommon(uint32_t sid, uint32_t options, user_addr_t seedOut);
+	IOReturn lockCommon(uint32_t sid, uint32_t options, user_addr_t seedOut, bool locking);
 	IOReturn useCountCommon(uint32_t sid, uint32_t category, int delta);
 
 public:
@@ -1131,6 +1167,8 @@ IOSurfaceRootUserClient::start(IOService * provider)
 	fTraps[kSurfaceTrapRelease].func = (IOTrap) & IOSurfaceRootUserClient::trapRelease;
 	fTraps[kSurfaceTrapEventWait].func = (IOTrap) & IOSurfaceRootUserClient::trapEventWait;
 	fTraps[kSurfaceTrapEventSignal].func = (IOTrap) & IOSurfaceRootUserClient::trapEventSignal;
+	fTraps[kSurfaceTrapRemoveCoreVideoBridgedValues].func = (IOTrap) & IOSurfaceRootUserClient::trapRemoveCoreVideoBridgedValues;
+	fTraps[kSurfaceTrapRemoveBulkAttachments].func = (IOTrap) & IOSurfaceRootUserClient::trapRemoveBulkAttachments;
 	for (unsigned i = 0; i < kSurfaceTrapCount; i++) {
 		fTraps[i].object = this;
 	}
@@ -1872,31 +1910,37 @@ IOSurfaceRootUserClient::methodCopyValue(IOExternalMethodArguments * args, const
 }
 
 /*
- * Colour space, transfer function and the like: a fixed structure kept in the shared page.
- * The request: the structure, its size, a mask of the fields that changed, the surface number.
+ * Colour space, transfer function, alpha channel mode and the like: a fixed structure kept in the shared page.
+ * iOS 26 (23G90) widened bulk attachments to 0x84 bytes (22 fields, starting at shared+0x34) with a 0xa0-byte
+ * request: attachments[0x84], 4B pad, uint64_t size@0x88, uint64_t mask@0x90, uint32_t sid@0x98.
+ * Legacy iOS 16.5 requests (0x88 bytes: attachments[0x70], size@0x70, mask@0x78, sid@0x80) are still accepted.
  */
 IOReturn
 IOSurfaceRootUserClient::methodSetBulkAttachments(const uint8_t * in, size_t inSize)
 {
-	static const struct {
-		uint8_t from, to;
-	} fields[15] = {
-		{ 0x00, 0x20 }, { 0x20, 0x30 }, { 0x30, 0x38 }, { 0x38, 0x39 }, { 0x39, 0x3a }, { 0x3a, 0x3b }, { 0x3b, 0x3c },
-		{ 0x3c, 0x3d }, { 0x3d, 0x3e }, { 0x3e, 0x3f }, { 0x3f, 0x40 }, { 0x40, 0x58 }, { 0x58, 0x5c }, { 0x5c, 0x64 },
-		{ 0x64, 0x65 },
-	};
 	uint64_t size, mask;
 	uint32_t sid;
+	unsigned fieldCount;
+	size_t maxSize;
 	struct minisurf_client_ref * ref;
 	IOReturn ret = kIOReturnNotFound;
 
-	if (inSize < 0x88) {
+	if (inSize >= 0xa0) {
+		memcpy(&size, in + 0x88, sizeof(size));
+		memcpy(&mask, in + 0x90, sizeof(mask));
+		memcpy(&sid, in + 0x98, sizeof(sid));
+		maxSize = 0x84;
+		fieldCount = 22;
+	} else if (inSize >= 0x88) {
+		memcpy(&size, in + 0x70, sizeof(size));
+		memcpy(&mask, in + 0x78, sizeof(mask));
+		memcpy(&sid, in + 0x80, sizeof(sid));
+		maxSize = 0x70;
+		fieldCount = 15;
+	} else {
 		return kIOReturnBadArgument;
 	}
-	memcpy(&size, in + 0x70, sizeof(size));
-	memcpy(&mask, in + 0x78, sizeof(mask));
-	memcpy(&sid, in + 0x80, sizeof(sid));
-	if (size > 0x70) {
+	if (size > maxSize) {
 		return kIOReturnBadArgument;
 	}
 	IOLockLock(gSurfaceLock);
@@ -1904,15 +1948,43 @@ IOSurfaceRootUserClient::methodSetBulkAttachments(const uint8_t * in, size_t inS
 	if (ref != NULL) {
 		uint8_t * attachments = ref->surface->shared()->attachments;
 
-		for (unsigned i = 0; i < 15; i++) {
-			if ((mask & (1ULL << i)) && fields[i].to <= size) {
-				memcpy(attachments + fields[i].from, in + fields[i].from, fields[i].to - fields[i].from);
+		for (unsigned i = 0; i < fieldCount; i++) {
+			if ((mask & (1ULL << i)) && kBulkAttachmentFields[i].to <= size) {
+				memcpy(attachments + kBulkAttachmentFields[i].from, in + kBulkAttachmentFields[i].from,
+				    kBulkAttachmentFields[i].to - kBulkAttachmentFields[i].from);
 			}
 		}
 		ret = kIOReturnSuccess;
 	}
 	IOLockUnlock(gSurfaceLock);
 	return ret;
+}
+
+/*
+ * Selector 54: _IOSurfaceClientSetCoreVideoBridgedKeys sends a 12-byte header followed by a
+ * binary-serialized CFArray of bridged key strings. Store the array so trap 8 can clear them.
+ */
+IOReturn
+IOSurfaceRootUserClient::methodSetCoreVideoBridgedKeys(const uint8_t * in, size_t inSize)
+{
+	OSObject * obj = NULL;
+
+	if (inSize >= 16) {
+		obj = unserialize(in + 12, inSize - 12);
+	}
+	if (obj == NULL && inSize >= 12) {
+		obj = unserialize(in + 8, inSize - 8);
+	}
+	OSArray * arr = OSDynamicCast(OSArray, obj);
+	if (arr != NULL) {
+		IOLockLock(gSurfaceLock);
+		OSSafeReleaseNULL(gCoreVideoBridgedKeys);
+		gCoreVideoBridgedKeys = arr;
+		IOLockUnlock(gSurfaceLock);
+	} else {
+		OSSafeReleaseNULL(obj);
+	}
+	return kIOReturnSuccess;
 }
 
 IOReturn
@@ -1961,6 +2033,7 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 	case kSurfaceMethodCopyValue:
 	case kSurfaceMethodRemoveValue:
 	case kSurfaceMethodSetBulkAttachments:
+	case kSurfaceMethodSetCoreVideoBridgedKeys:
 		if (args->structureInputDescriptor != NULL) {
 			inMap = args->structureInputDescriptor->map(kIOMapReadOnly);
 			if (inMap == NULL) {
@@ -1977,8 +2050,10 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 			ret = methodCopyValue(args, in, inSize);
 		} else if (selector == kSurfaceMethodRemoveValue) {
 			ret = methodRemoveValue(args, in, inSize);
-		} else {
+		} else if (selector == kSurfaceMethodSetBulkAttachments) {
 			ret = methodSetBulkAttachments(in, inSize);
+		} else {
+			ret = methodSetCoreVideoBridgedKeys(in, inSize);
 		}
 		OSSafeReleaseNULL(inMap);
 		return ret;
@@ -2023,7 +2098,8 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		IOLockLock(gSurfaceLock);
 		ref = findRef((uint32_t) args->scalarInput[0], false);
 		if (ref != NULL) {
-			ref->surface->shared()->ycbcrMatrix = (uint32_t) args->scalarInput[1];
+			/* iOS 26 _IOSurfaceClientGetYCbCrMatrix reads byte shared+0x6e == attachments[0x3a]. */
+			ref->surface->shared()->attachments[0x3a] = (uint8_t) args->scalarInput[1];
 		}
 		IOLockUnlock(gSurfaceLock);
 		return ref ? kIOReturnSuccess : kIOReturnNotFound;
@@ -2451,27 +2527,68 @@ IOSurfaceRootUserClient::trapDecrementUseCount(void * p1, void * p2, void * p3, 
 
 /*
  * Lock and unlock do not exclude anybody: the memory is shared and always mapped.
- * What matters is the seed, which tells readers that the pixels may have changed.
+ * What matters is the seed, which tells readers that the pixels may have changed,
+ * and on non-coherent Adreno DMA, ensuring any prior GPU render targeting this surface
+ * has finished and CPU D-cache lines covering its pixels are invalidated before CPU reads.
  */
 IOReturn
-IOSurfaceRootUserClient::lockCommon(uint32_t sid, uint32_t options, user_addr_t seedOut)
+IOSurfaceRootUserClient::lockCommon(uint32_t sid, uint32_t options, user_addr_t seedOut, bool locking)
 {
 	struct minisurf_client_ref * ref;
+	MiniIOSurface * s = NULL;
 	uint32_t seed = 0;
+	uint32_t d = 0, d0 = 0, d1 = 0;
+	bool needSync = false;
 
 	IOLockLock(gSurfaceLock);
 	ref = findRef(sid, false);
 	if (ref != NULL) {
-		struct minisurf_shared * sh = ref->surface->shared();
-
-		if (!(options & kSurfaceLockReadOnly)) {
-			sh->seed++;
+		s = ref->surface;
+		if (locking) {
+			d = __atomic_load_n(&s->drawn, __ATOMIC_ACQUIRE);
+			d0 = __atomic_load_n(&s->drawnOn[0], __ATOMIC_ACQUIRE);
+			d1 = __atomic_load_n(&s->drawnOn[1], __ATOMIC_ACQUIRE);
+			if (d != 0 && (d != s->drawnFlushed || d0 != s->drawnFlushedOn[0] || d1 != s->drawnFlushedOn[1])) {
+				needSync = true;
+				surfaceHold(s);
+			}
 		}
-		seed = sh->seed;
+		if (!needSync) {
+			struct minisurf_shared * sh = s->shared();
+
+			if (!(options & kSurfaceLockReadOnly)) {
+				sh->seed++;
+			}
+			seed = sh->seed;
+		}
 	}
 	IOLockUnlock(gSurfaceLock);
 	if (ref == NULL) {
 		return kIOReturnNotFound;
+	}
+	if (needSync) {
+		bool done = false;
+
+		if (!(options & kSurfaceLockAvoidSync)) {
+			done = MiniIOSurfaceDrawn(s, 500);
+		}
+		MiniIOSurfaceFlushPixels(s);
+		IOLockLock(gSurfaceLock);
+		if (done &&
+		    __atomic_load_n(&s->drawn, __ATOMIC_ACQUIRE) == d &&
+		    __atomic_load_n(&s->drawnOn[0], __ATOMIC_ACQUIRE) == d0 &&
+		    __atomic_load_n(&s->drawnOn[1], __ATOMIC_ACQUIRE) == d1) {
+			s->drawnFlushed = d;
+			s->drawnFlushedOn[0] = d0;
+			s->drawnFlushedOn[1] = d1;
+		}
+		struct minisurf_shared * sh = s->shared();
+		if (!(options & kSurfaceLockReadOnly)) {
+			sh->seed++;
+		}
+		seed = sh->seed;
+		surfaceUnhold(s);
+		IOLockUnlock(gSurfaceLock);
 	}
 	if (seedOut != 0) {
 		copyout(&seed, seedOut, sizeof(seed));
@@ -2482,13 +2599,13 @@ IOSurfaceRootUserClient::lockCommon(uint32_t sid, uint32_t options, user_addr_t 
 IOReturn
 IOSurfaceRootUserClient::trapLock(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6)
 {
-	return lockCommon((uint32_t) (uintptr_t) p1, (uint32_t) (uintptr_t) p2, (user_addr_t) (uintptr_t) p3);
+	return lockCommon((uint32_t) (uintptr_t) p1, (uint32_t) (uintptr_t) p2, (user_addr_t) (uintptr_t) p3, true);
 }
 
 IOReturn
 IOSurfaceRootUserClient::trapUnlock(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6)
 {
-	return lockCommon((uint32_t) (uintptr_t) p1, (uint32_t) (uintptr_t) p2, (user_addr_t) (uintptr_t) p3);
+	return lockCommon((uint32_t) (uintptr_t) p1, (uint32_t) (uintptr_t) p2, (user_addr_t) (uintptr_t) p3, false);
 }
 
 /*
@@ -2522,6 +2639,80 @@ IOSurfaceRootUserClient::trapRelease(void * p1, void * p2, void * p3, void * p4,
 	}
 	if (ref != NULL) {
 		dropRef(ref);
+	}
+	IOLockUnlock(gSurfaceLock);
+	return ref ? kIOReturnSuccess : kIOReturnNotFound;
+}
+
+/*
+ * Fast trap 8: _IOSurfaceClientRemoveCoreVideoBridgedValues(sid, &seedOut).
+ * Clears all bulk attachments and removes any keys previously registered via selector 54
+ * (kSurfaceMethodSetCoreVideoBridgedKeys) from s->values, then returns the new valuesSeed.
+ */
+IOReturn
+IOSurfaceRootUserClient::trapRemoveCoreVideoBridgedValues(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6)
+{
+	uint32_t sid = (uint32_t) (uintptr_t) p1;
+	user_addr_t seedOut = (user_addr_t) (uintptr_t) p2;
+	struct minisurf_client_ref * ref;
+	uint32_t seed = 0;
+
+	(void)p3; (void)p4; (void)p5; (void)p6;
+	IOLockLock(gSurfaceLock);
+	ref = findRef(sid, false);
+	if (ref != NULL) {
+		MiniIOSurface * s = ref->surface;
+
+		bzero(s->shared()->attachments, sizeof(s->shared()->attachments));
+		if (s->values != NULL && gCoreVideoBridgedKeys != NULL) {
+			unsigned int n = gCoreVideoBridgedKeys->getCount();
+			for (unsigned int i = 0; i < n; i++) {
+				OSString * key = OSDynamicCast(OSString, gCoreVideoBridgedKeys->getObject(i));
+				if (key != NULL) {
+					s->values->removeObject(key);
+				}
+			}
+		}
+		s->updateValuesState();
+		seed = s->shared()->valuesSeed;
+	}
+	IOLockUnlock(gSurfaceLock);
+	if (ref == NULL) {
+		return kIOReturnNotFound;
+	}
+	if (seedOut != 0) {
+		copyout(&seed, seedOut, sizeof(seed));
+	}
+	return kIOReturnSuccess;
+}
+
+/*
+ * Fast trap 9: kIOSurfaceTrapRemoveBulkAttachments(sid, mask).
+ * Zeroes each bulk attachment field selected by the 22-bit field mask in shared->attachments.
+ */
+IOReturn
+IOSurfaceRootUserClient::trapRemoveBulkAttachments(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6)
+{
+	uint32_t sid = (uint32_t) (uintptr_t) p1;
+	uint64_t mask = (uint64_t) (uintptr_t) p2;
+	struct minisurf_client_ref * ref;
+
+	(void)p3; (void)p4; (void)p5; (void)p6;
+	IOLockLock(gSurfaceLock);
+	ref = findRef(sid, false);
+	if (ref != NULL) {
+		uint8_t * attachments = ref->surface->shared()->attachments;
+
+		if ((mask & 0x3fffffULL) == 0x3fffffULL) {
+			bzero(attachments, sizeof(ref->surface->shared()->attachments));
+		} else {
+			for (unsigned i = 0; i < 22; i++) {
+				if (mask & (1ULL << i)) {
+					bzero(attachments + kBulkAttachmentFields[i].from,
+					    kBulkAttachmentFields[i].to - kBulkAttachmentFields[i].from);
+				}
+			}
+		}
 	}
 	IOLockUnlock(gSurfaceLock);
 	return ref ? kIOReturnSuccess : kIOReturnNotFound;
