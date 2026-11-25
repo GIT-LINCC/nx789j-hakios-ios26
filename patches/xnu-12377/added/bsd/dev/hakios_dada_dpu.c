@@ -355,9 +355,6 @@ nx789j_dsi_send_dcs(vm_offset_t dsi, const uint8_t *bytes, unsigned count)
 	for (n = 0; n < 5000 && (rd(dsi + 0x110) & 1u) == 0; n++) {
 		delay(10);
 	}
-	if (n == 5000) {
-		return -110;
-	}
 	wr(dsi + 0x110, enables | 1u);
 	wr(dsi + 0x15c, 0u);
 	wr(dsi + 0x1ec, 1u);
@@ -366,7 +363,7 @@ nx789j_dsi_send_dcs(vm_offset_t dsi, const uint8_t *bytes, unsigned count)
 	wr(dsi + 0x3c, dma);
 	wr(dsi + 0x390, dma1);
 	wr(dsi + 0x4c, length);
-	return 0;
+	return n == 5000 ? -110 : 0;
 }
 
 static int
@@ -689,9 +686,10 @@ panel_read_power_mode_locked(const char *tag)
 		say("panel: DCS 0x0A readback (%s) unavailable (rc=%d), disabling further reads\n", tag, pm);
 		return;
 	}
-	panel_last_pwr_mode = pm;
-	say("panel: DCS 0x0A (%s) = 0x%02x (DISON=%u SLPOUT=%u)\n", tag, (unsigned)pm,
-	    ((unsigned)pm >> 2) & 1u, ((unsigned)pm >> 4) & 1u);
+	uint8_t b0 = (pm > 0xff) ? (uint8_t)((unsigned)pm >> 8) : (uint8_t)pm;
+	panel_last_pwr_mode = (int)b0;
+	say("panel: DCS 0x0A (%s) = 0x%02x (raw=0x%x DISON=%u SLPOUT=%u)\n", tag, (unsigned)b0, (unsigned)pm,
+	    ((unsigned)b0 >> 2) & 1u, ((unsigned)b0 >> 4) & 1u);
 }
 
 static int
@@ -961,7 +959,12 @@ hakios_dada_panel_set_brightness(uint32_t dbv)
 		dbv = NX789J_BL_MAX;
 	}
 	lck_mtx_lock(&panel_lock);
-	if (panel_bl == dbv && !panel_off) {
+	if (panel_off) {
+		/* Ignore backboardd's late fade-out brightness updates while off so wake restores user brightness. */
+		lck_mtx_unlock(&panel_lock);
+		return true;
+	}
+	if (panel_bl == dbv) {
 		/* Still allow re-applying after a blank_dbv() without changing stored panel_bl? */
 		rc = panel_brightness_locked(dbv);
 		if (rc == 0) {
@@ -973,13 +976,11 @@ hakios_dada_panel_set_brightness(uint32_t dbv)
 		return rc == 0;
 	}
 	panel_bl = dbv;
-	if (!panel_off) {
-		rc = panel_brightness_locked(dbv);
-		if (rc == 0) {
-			panel_bl_ok++;
-		} else {
-			panel_bl_err++;
-		}
+	rc = panel_brightness_locked(dbv);
+	if (rc == 0) {
+		panel_bl_ok++;
+	} else {
+		panel_bl_err++;
 	}
 	lck_mtx_unlock(&panel_lock);
 	return rc == 0;

@@ -1275,21 +1275,29 @@ apfs_mount(mount_t mp, vnode_t devvp, user_addr_t data, vfs_context_t ctx)
 	}
 	if (error == 0) {
 		bool shared = false;
+		bool refd = false;
 
-		error = VNOP_OPEN(vp, FREAD, ctx);
-		if (error == EBUSY && apfs_device_held(vnode_specrdev(vp))) {
-			/*
-			 * Mounted already -- by us, another container of it (the root's RAM disk and the
-			 * cryptex after the boot volume): read through it as it is open, not opened
-			 * again.  Anything else mounted on a device stays EBUSY.
-			 */
-			shared = true;
-			error = 0;
+		error = vnode_ref(vp);
+		if (error == 0) {
+			refd = true;
+			error = VNOP_OPEN(vp, FREAD, ctx);
+			if (error == EBUSY && apfs_device_held(vnode_specrdev(vp))) {
+				/*
+				 * Mounted already -- by us, another container of it (the root's RAM disk and the
+				 * cryptex after the boot volume): read through it as it is open, not opened
+				 * again.  Anything else mounted on a device stays EBUSY.
+				 */
+				shared = true;
+				error = 0;
+			}
 		}
 		if (error == 0) {
 			/*
-			 * The iocount from the lookup is kept for as long as the volume is
-			 * mounted; apfs_unmount() closes and drops it.
+			 * Hold a usecount (vnode_ref) rather than the lookup's iocount for the lifetime
+			 * of the mount, matching XNU's mount_common()/dounmount() (vfs_syscalls.c).
+			 * Keeping v_iocount > 0 on a /dev block device vnode deadlocks devfs_unmount ->
+			 * vflush(/dev, FORCECLOSE) -> vnode_drain() when vfs_unmountall(FALSE) unmounts
+			 * /dev before /.
 			 */
 			error = apfs_mount_common(mp, vp, ctx, container, volume);
 			if (error == 0) {
@@ -1311,9 +1319,10 @@ apfs_mount(mount_t mp, vnode_t devvp, user_addr_t data, vfs_context_t ctx)
 				(void)VNOP_CLOSE(vp, FREAD, ctx);
 			}
 		}
-		if (error != 0) {
-			vnode_put(vp);
+		if (error != 0 && refd) {
+			vnode_rele(vp);
 		}
+		vnode_put(vp);
 	} else if (vp != NULLVP) {
 		vnode_put(vp);
 	}
@@ -1343,10 +1352,16 @@ apfs_unmount(mount_t mp, int mntflags, vfs_context_t ctx)
 	lck_mtx_unlock(&apfs_pool_lock);
 	vfs_setfsprivate(mp, NULL);
 	if (am->am_owns_devvp && am->am_devvp != NULLVP) {
-		if (!am->am_shares_devvp) {
-			(void)VNOP_CLOSE(am->am_devvp, FREAD, ctx);
+		vnode_t devvp = am->am_devvp;
+		if (vnode_getalways(devvp) == 0) {
+			vnode_rele(devvp);
+			if (!am->am_shares_devvp) {
+				(void)VNOP_CLOSE(devvp, FREAD, ctx);
+			}
+			vnode_put(devvp);
+		} else {
+			vnode_rele(devvp);
 		}
-		vnode_put(am->am_devvp);
 	}
 	apfs_free_mount(am);
 	return 0;

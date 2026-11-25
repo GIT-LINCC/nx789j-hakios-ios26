@@ -595,6 +595,8 @@ loader_return_for(bool poweroff)
 		poweroff = false;
 	}
 	if (__atomic_exchange_n(&loader_quiesce_done, 1u, __ATOMIC_ACQ_REL) == 0) {
+		printf("nx789j: loader_return_for(poweroff=%u, psci_po=%u) entering quiesce\n",
+		    poweroff ? 1u : 0u, psci_po);
 		loader_log_puts(poweroff ? "\n--- orderly poweroff requested by iOS ---\n" :
 		    "\n--- orderly restart requested by iOS ---\n");
 		redwood_wifi_stop();
@@ -605,6 +607,8 @@ loader_return_for(bool poweroff)
 			MiniIOMobileFramebufferPowerOff();
 		}
 		redwood_adreno_stop();
+		printf("nx789j: loader_return_for: quiesce done, jumping to loader (poweroff=%u)\n",
+		    poweroff ? 1u : 0u);
 #if XNU_QCOM_USB_DEBUG
 		(void)qcom_usb_debug_wait_drained(500);
 		(void)qcom_usb_debug_stop();

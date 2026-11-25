@@ -135,14 +135,18 @@ if [ "$SKIP_KERNEL" -eq 0 ]; then
   cp -f "$SRC/added/config/MASTER.arm64.bcm2837" "$XNU/config/MASTER.arm64.bcm2837"
   cp -f "$SRC/added/bsd/dev/redwood_ufs.c" "$XNU/bsd/dev/redwood_ufs.c"
   cp -f "$SRC/added/bsd/dev/redwood_rtc.c" "$XNU/bsd/dev/redwood_rtc.c"
+  cp -f "$SRC/added/bsd/miscfs/apfs/apfs_vfsops.c" "$XNU/bsd/miscfs/apfs/apfs_vfsops.c"
 
   # Idempotently apply kernel patches (all --fuzz=0)
   for pfile in \
     sched-jetsam-t106.patch \
     varstore-shutdown-t107.patch \
     native-union-root-checkdirs.patch \
-    shutdown-poweroff-t109.patch; do
-    if patch -R -p1 --dry-run -s -d "$XNU" -i "$SRC/$pfile" >/dev/null 2>&1; then
+    shutdown-poweroff-t109.patch \
+    pm-quiesce-timeout-t109.patch; do
+    if [ "$pfile" = "varstore-shutdown-t107.patch" ] && grep -q "redwood_var_save_on_return" "$XNU/bsd/kern/kern_shutdown.c"; then
+      echo "$pfile already applied (present in kern_shutdown.c)"
+    elif patch -R -p1 --dry-run -s -d "$XNU" -i "$SRC/$pfile" >/dev/null 2>&1; then
       echo "$pfile already applied"
     else
       patch -p1 --fuzz=0 -d "$XNU" -i "$SRC/$pfile"

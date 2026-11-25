@@ -1,0 +1,34 @@
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -6152,21 +6152,29 @@
+ 	}
+ #endif /* !defined(XNU_TARGET_OS_OSX) */
+ 
+-	// Wait for PM to quiesce
++	// Wait for PM to quiesce (bounded on NX789J so stale PM requests cannot trip the 30s panic)
+ 	if ((kPEPagingOff != pe_type) && gPMHaltLock) {
+ 		gHaltRestartCtx.phase = kQuiescePM;
+ 		AbsoluteTime quiesceTime = mach_absolute_time();
++		AbsoluteTime quiesceDeadline;
++		clock_interval_to_deadline(2, kSecondScale, &quiesceDeadline);
+ 
+ 		IOLockLock(gPMHaltLock);
+ 		gPMQuiesced = false;
+ 		if (quiescePowerTree(this, &quiescePowerTreeCallback, &gPMQuiesced) ==
+ 		    kIOReturnSuccess) {
+ 			while (!gPMQuiesced) {
+-				IOLockSleep(gPMHaltLock, &gPMQuiesced, THREAD_UNINT);
++				if (IOLockSleepDeadline(gPMHaltLock, &gPMQuiesced,
++				    quiesceDeadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
++					printf("nx789j: PM quiesce timed out after 2s; proceeding to haltRestart\n");
++					break;
++				}
+ 			}
+ 		}
+ 		IOLockUnlock(gPMHaltLock);
+ 		deltaTime = computeDeltaTimeMS(&quiesceTime, &elapsedTime);
++		printf("nx789j: PM quiesce done (%s) in %u ms\n",
++		    gPMQuiesced ? "ok" : "timeout", deltaTime);
+ 		DLOG("PM quiesce took %u ms\n", deltaTime);
+ 		halt_log_enter("Quiesce", NULL, elapsedTime);
+ 	}
