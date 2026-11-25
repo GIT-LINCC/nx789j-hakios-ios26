@@ -608,10 +608,14 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 				p->size = p->bytesPerRow * ((p->height + peh - 1) / peh);
 			}
 			p->offset = dictNumber(pd, "IOSurfacePlaneOffset", dictNumber(pd, "IOSurfacePlaneBase", (uint32_t) needed));
-			p->extendedPixels[0] = dictNumber(pd, "IOSurfacePlaneExtendedPixelsOnLeft", 0);
-			p->extendedPixels[1] = dictNumber(pd, "IOSurfacePlaneExtendedPixelsOnRight", 0);
-			p->extendedPixels[2] = dictNumber(pd, "IOSurfacePlaneExtendedPixelsOnTop", 0);
-			p->extendedPixels[3] = dictNumber(pd, "IOSurfacePlaneExtendedPixelsOnBottom", 0);
+			/*
+			 * 23G90 IOSurfaceClientGetExtendedPixelsOfPlane (0x1b2291638) reads extendedPixels[0..3]
+			 * at plane+0x70 in order: [0]=Right (+0x180), [1]=Bottom (+0x184), [2]=Left (+0x188), [3]=Top (+0x18c).
+			 */
+			p->extendedPixels[0] = dictNumber(pd, "IOSurfacePlaneExtendedPixelsOnRight", 0);
+			p->extendedPixels[1] = dictNumber(pd, "IOSurfacePlaneExtendedPixelsOnBottom", 0);
+			p->extendedPixels[2] = dictNumber(pd, "IOSurfacePlaneExtendedPixelsOnLeft", 0);
+			p->extendedPixels[3] = dictNumber(pd, "IOSurfacePlaneExtendedPixelsOnTop", 0);
 			if ((uint64_t) p->offset + p->size > needed) {
 				needed = (uint64_t) p->offset + p->size;
 			}
@@ -1079,6 +1083,7 @@ class IOSurfaceRootUserClient : public IOUserClient
 	IOReturn methodEventRemoveListener(IOExternalMethodArguments * args);
 	void forgetEventWaits(void);
 	static void eventTell(MiniSharedEvent * event, uint64_t value);
+	static MiniSharedEvent * copyEventInTask(task_t task, mach_port_name_t name);
 	IOReturn lockCommon(uint32_t sid, uint32_t options, user_addr_t seedOut);
 	IOReturn useCountCommon(uint32_t sid, uint32_t category, int delta);
 
@@ -1091,6 +1096,8 @@ public:
 	    IOExternalMethodDispatch * dispatch, OSObject * target, void * reference) APPLE_KEXT_OVERRIDE;
 	virtual IOExternalTrap * getTargetAndTrapForIndex(IOService ** targetP, UInt32 index) APPLE_KEXT_OVERRIDE;
 	static mach_port_name_t makeSendRight(task_t task, MiniIOSurface * surface);
+	static IOReturn waitSharedEventInTask(task_t task, mach_port_name_t portName, uint64_t target, uint64_t timeoutMS);
+	static IOReturn signalSharedEventInTask(task_t task, mach_port_name_t portName, uint64_t value);
 };
 
 OSDefineMetaClassAndStructors(IOSurfaceRootUserClient, IOUserClient);
@@ -2052,12 +2059,15 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 /* IOSurfaceSharedEvent (MiniSharedEvent above) */
 
 MiniSharedEvent *
-IOSurfaceRootUserClient::copyEvent(mach_port_name_t name)
+IOSurfaceRootUserClient::copyEventInTask(task_t task, mach_port_name_t name)
 {
 	OSObject * obj = NULL;
 	MiniSharedEvent * event;
 
-	if (copyObjectForPortNameInTask(fTask, name, &obj) != kIOReturnSuccess) {
+	if (task == TASK_NULL || name == 0) {
+		return NULL;
+	}
+	if (copyObjectForPortNameInTask(task, name, &obj) != kIOReturnSuccess) {
 		return NULL;
 	}
 	event = OSDynamicCast(IOSurfaceSendRight, obj);
@@ -2066,6 +2076,12 @@ IOSurfaceRootUserClient::copyEvent(mach_port_name_t name)
 		return NULL;
 	}
 	return event;
+}
+
+MiniSharedEvent *
+IOSurfaceRootUserClient::copyEvent(mach_port_name_t name)
+{
+	return copyEventInTask(fTask, name);
 }
 
 /* The event's page, read-only, in this client's task (kept until the client goes): its value's address there. */
@@ -2314,11 +2330,12 @@ IOSurfaceRootUserClient::forgetEventWaits(void)
 }
 
 IOReturn
-IOSurfaceRootUserClient::trapEventSignal(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6)
+IOSurfaceRootUserClient::signalSharedEventInTask(task_t task, mach_port_name_t portName, uint64_t value)
 {
-	MiniSharedEvent * event = copyEvent((mach_port_name_t) (uintptr_t) p1);
-	uint64_t value = (uint64_t) p2;
-
+	if (gEventLock == NULL) {
+		return kIOReturnNotReady;
+	}
+	MiniSharedEvent * event = copyEventInTask(task, portName);
 	if (event == NULL) {
 		return kIOReturnBadArgument;
 	}
@@ -2332,16 +2349,19 @@ IOSurfaceRootUserClient::trapEventSignal(void * p1, void * p2, void * p3, void *
 }
 
 IOReturn
-IOSurfaceRootUserClient::trapEventWait(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6)
+IOSurfaceRootUserClient::waitSharedEventInTask(task_t task, mach_port_name_t portName, uint64_t target, uint64_t timeoutMS)
 {
-	MiniSharedEvent * event = copyEvent((mach_port_name_t) (uintptr_t) p1);
-	uint64_t target = (uint64_t) p2, ms = (uint64_t) p3, deadline;
+	if (gEventLock == NULL) {
+		return kIOReturnNotReady;
+	}
+	MiniSharedEvent * event = copyEventInTask(task, portName);
+	uint64_t deadline;
 	IOReturn ret = kIOReturnSuccess;
 
 	if (event == NULL) {
 		return kIOReturnBadArgument;
 	}
-	clock_interval_to_deadline((uint32_t) MIN(ms, 0xffffffffull), kMillisecondScale, &deadline);
+	clock_interval_to_deadline((uint32_t) MIN(timeoutMS, 0xffffffffull), kMillisecondScale, &deadline);
 	IOLockLock(gEventLock);
 	while (*event->ev->value < target) {
 		int r = IOLockSleepDeadline(gEventLock, (event_t) event, deadline, THREAD_ABORTSAFE);
@@ -2354,6 +2374,32 @@ IOSurfaceRootUserClient::trapEventWait(void * p1, void * p2, void * p3, void * p
 	IOLockUnlock(gEventLock);
 	event->release();
 	return ret;
+}
+
+IOReturn
+MiniIOSurfaceWaitSharedEvent(task_t task, mach_port_name_t portName, uint64_t target, uint64_t timeoutMS)
+{
+	return IOSurfaceRootUserClient::waitSharedEventInTask(task, portName, target, timeoutMS);
+}
+
+IOReturn
+MiniIOSurfaceSignalSharedEvent(task_t task, mach_port_name_t portName, uint64_t value)
+{
+	return IOSurfaceRootUserClient::signalSharedEventInTask(task, portName, value);
+}
+
+IOReturn
+IOSurfaceRootUserClient::trapEventSignal(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6)
+{
+	(void)p3; (void)p4; (void)p5; (void)p6;
+	return signalSharedEventInTask(fTask, (mach_port_name_t) (uintptr_t) p1, (uint64_t) p2);
+}
+
+IOReturn
+IOSurfaceRootUserClient::trapEventWait(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6)
+{
+	(void)p4; (void)p5; (void)p6;
+	return waitSharedEventInTask(fTask, (mach_port_name_t) (uintptr_t) p1, (uint64_t) p2, (uint64_t) p3);
 }
 
 IOExternalTrap *

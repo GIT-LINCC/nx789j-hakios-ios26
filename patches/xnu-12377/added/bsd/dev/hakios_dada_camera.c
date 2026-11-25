@@ -68,6 +68,7 @@
 #include <kern/kalloc.h>
 #include <kern/locks.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
@@ -75,6 +76,8 @@
 #include <miscfs/devfs/devfs.h>
 #include <pexpert/pexpert.h>
 #include <sys/conf.h>
+#include <sys/errno.h>
+#include <sys/redwood_camera.h>
 #include <sys/redwood_input.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
@@ -160,6 +163,17 @@ us(uint32_t n)
 	delay_for_interval(n, NSEC_PER_USEC);
 }
 
+static void
+s3_spin_us(uint32_t n)
+{
+	uint64_t deadline;
+
+	nanoseconds_to_absolutetime((uint64_t)n * NSEC_PER_USEC, &deadline);
+	deadline += mach_absolute_time();
+	while (mach_absolute_time() < deadline) {
+	}
+}
+
 static vm_offset_t
 pin(unsigned n)
 {
@@ -193,7 +207,8 @@ pin_out(unsigned n, bool high)
 static void
 half_bit(void)
 {
-	us(5);
+	/* Exact 5 us half-period (100 kHz Standard-Mode I2C) without Mach timer oversleep */
+	s3_spin_us(5u);
 }
 
 static void
@@ -2197,6 +2212,7 @@ nx789j_probe_stage2_thread(void *arg __unused, wait_result_t w __unused)
 #define S3_CSID_RDI0_CFG0               0x500u
 #define S3_CSID_RDI0_CTRL               0x504u
 #define S3_CSID_RDI0_CFG1               0x510u
+#define S3_CSID_RDI0_ERR_RECOVERY_CFG0  0x514u
 #define S3_CSID_RDI0_BYTES_PING         0x520u
 #define S3_CSID_RDI0_BYTES_PONG         0x524u
 #define S3_CSID_RDI0_DEBUG_CAMIF1       0x538u
@@ -2228,6 +2244,8 @@ nx789j_probe_stage2_thread(void *arg __unused, wait_result_t w __unused)
 #define S3_VFE_BUS_WM0_IRQ_SUB_PATTERN  0x734u
 #define S3_VFE_BUS_WM0_MMU_PREF_CFG     0x760u
 #define S3_VFE_BUS_WM0_MMU_PREF_MAX     0x764u
+#define S3_VFE_BUS_WM0_CONSUMED_ADDR    0x790u
+#define S3_VFE_BUS_WM0_FIFO_COUNT       0x798u
 #define S3_VFE_WM_CFG_EN                (1u << 0)
 #define S3_VFE_WM_CFG_FRAME_MODE        (1u << 16)
 
@@ -2283,17 +2301,6 @@ s3_cache_civac(vm_offset_t addr, vm_size_t len)
 		__asm__ volatile ("dc civac, %0" : : "r" (p) : "memory");
 	}
 	__asm__ volatile ("dsb sy" : : : "memory");
-}
-
-static void
-s3_spin_us(uint32_t n)
-{
-	uint64_t deadline;
-
-	nanoseconds_to_absolutetime((uint64_t)n * NSEC_PER_USEC, &deadline);
-	deadline += mach_absolute_time();
-	while (mach_absolute_time() < deadline) {
-	}
 }
 
 static bool
@@ -5775,8 +5782,1160 @@ out:
 }
 
 /*
+ * ============================================================================
+ * Stage 4 (`cam=5`, no `cam_probe`): RedMagic 10 Pro (NX789J, SM8750) Live
+ * On-Demand Streaming Camera Driver for iOS 26 (`cameracaptured` / `AVCapture`)
+ *   Device : /dev/redwood-camera (ABI contract in <sys/redwood_camera.h>)
+ *   Sensor : Rear Wide OV50E40_ASTON (`sensor=1`, CCI0-M1 0x36, MCLK2 24 MHz,
+ *            eGPIO RST GPIO3, camera-private PM8010M ldom3 2.8V / ldom5 1.8V /
+ *            ldom1 1.104V NPM; OIS/AF ldom7 & GPIO111 NEVER touched)
+ *   PHY/ISP: CSIPHY2 @ 0x0adad000 (3-trio C-PHY v2.3.0) -> CSID-Lite 0 ->
+ *            VFE-Lite 0 RDI0 WM0 -> Apps SMMU SID=0x1c00 bypass -> dual ping-pong DDR
+ *   Format : Mode 8 1280x720@30.05fps MIPI RAW10 (DT=0x2b, stride=1600,
+ *            1,152,000 B/frame, bayer=3 [BGGR], black=64, line_ns=2744)
+ *
+ * Lifecycle & Guardrails:
+ *   - Boot (`cam=5`): registers `/dev/redwood-camera` ONLY (ZERO HW power-up,
+ *     ZERO MMIO writes, ZERO DMA allocation -> `active=0 dma_held=0`).
+ *   - `open()`, `CAMIOC_G_INFO`, 120B header-only `read()`: ZERO HW power-up.
+ *   - First `CAMIOC_CAPTURE` (or full-frame `read()`): lazily powers up pipeline.
+ *   - Live AE updates (`REDWOOD_CAMERA_EXPOSURE`): applied via verified factory
+ *     OV50E40 CCI group-hold (`0x3208=0x00 .. 0x10, 0xa0`, ~4.5 ms inside 31.3 ms VBI).
+ *   - `close()`, `CAMIOC_STOP`, capture error/timeout, OR 3 s idle watchdog:
+ *     strict reverse teardown + `kmem_free` DMA pool (`active=0 dma_held=0`).
+ *   - Shared rails (`ldog3/ldoi3/ldof1/mmcx.lvl/mxc.lvl/MM0`) NEVER disabled/zeroed;
+ *     SMMU teardown clears SMR VALID=0 ONLY (ZERO S2CR writes); ZERO `ml_io_unmap`.
+ * ============================================================================
+ */
+
+#define NX_LIVE_WIDTH                   S3B2_OV50E40_WIDTH       /* 1280 */
+#define NX_LIVE_HEIGHT                  S3B2_OV50E40_HEIGHT      /* 720 */
+#define NX_LIVE_STRIDE                  S3B2_OV50E40_STRIDE      /* 1600 */
+#define NX_LIVE_FRAME_BYTES             S3B2_OV50E40_FRAME_BYTES /* 1,152,000 */
+#define NX_LIVE_BAYER_BGGR              3u                       /* 0=RGGB 1=GRBG 2=GBRG 3=BGGR */
+#define NX_LIVE_BLACK                   64u                      /* 10-bit black level */
+#define NX_LIVE_LINE_NS                 2744u                    /* 1 / (480.85 * 758) s */
+#define NX_LIVE_GAIN_UNITY              256u                     /* 0x0100 = 1.0x */
+#define NX_LIVE_GAIN_MAX                16320u                   /* 0x3fc0 = 63.75x */
+#define NX_LIVE_FRAME_LINES_MIN         12128u                   /* 0x2f60 -> ~30.05 fps */
+#define NX_LIVE_FRAME_LINES_MAX         65534u                   /* ~5.56 fps */
+#define NX_LIVE_MARGIN                  16u                      /* exp <= vts - 16 */
+#define NX_LIVE_FPS_MILLI               30050u                   /* 30.050 fps */
+#define NX_LIVE_INIT_VTS                12128u                   /* 0x2f60 */
+#define NX_LIVE_INIT_EXP                6144u                    /* 0x1800 (~16.86 ms) */
+#define NX_LIVE_INIT_GAIN               768u                     /* 0x0300 (3.0x) */
+#define NX_LIVE_IDLE_TIMEOUT_MS         3000u                    /* 3 s idle watchdog */
+
+static LCK_MTX_DECLARE(nx_live_lock, &nx_camdev_lck_grp);
+static LCK_MTX_DECLARE(nx_live_exp_lock, &nx_camdev_lck_grp);
+static thread_call_t nx_live_wdog;
+
+static uint32_t nx_live_mode;
+static volatile uint32_t nx_live_dma_held;
+static volatile uint32_t nx_live_stop_req;
+static bool nx_live_opened;
+static bool nx_live_streaming;
+static bool nx_live_frame_ready;
+static bool nx_live_clks_ready;
+static bool nx_live_smmu_ready;
+static bool nx_live_smmu_existed;
+static bool nx_live_vana_on;
+static bool nx_live_vio_on;
+static bool nx_live_vdig_on;
+static bool nx_live_mclk_on;
+static bool nx_live_sensor_streaming;
+static struct s2_saved_pin nx_live_p_rst;
+static struct s2_saved_pin nx_live_p_mclk;
+static struct s2_bus nx_live_bus = {
+	.name = "CCI0-M1",
+	.sda = NX_S0_GPIO_SDA,
+	.scl = NX_S0_GPIO_SCL,
+};
+static vm_offset_t nx_live_dma_va;
+static vm_size_t nx_live_dma_bytes;
+static uint32_t nx_live_slot_stride;
+static uint64_t nx_live_pa[2];
+static uint32_t nx_live_writing_slot;
+static uint32_t nx_live_ready_slot;
+static uint32_t nx_live_pre_sgfsr;
+static uint32_t nx_live_reset_status;
+static uint64_t nx_live_seq;
+static uint64_t nx_live_total_frames;
+static uint64_t nx_live_session_frames;
+static uint32_t nx_live_err;
+static uint32_t nx_live_rearms;
+static uint32_t nx_live_wdog_trips;
+static uint64_t nx_live_last_activity;
+
+/* Exposure tracking: active (current frame), staged (group-held for next frame), written (I2C cache) */
+static uint32_t nx_live_active_vts = NX_LIVE_INIT_VTS;
+static uint32_t nx_live_active_exp = NX_LIVE_INIT_EXP;
+static uint32_t nx_live_active_gain = NX_LIVE_INIT_GAIN;
+static uint32_t nx_live_staged_vts = NX_LIVE_INIT_VTS;
+static uint32_t nx_live_staged_exp = NX_LIVE_INIT_EXP;
+static uint32_t nx_live_staged_gain = NX_LIVE_INIT_GAIN;
+static bool nx_live_staged_valid;
+static uint32_t nx_live_written_vts = NX_LIVE_INIT_VTS;
+static uint32_t nx_live_written_exp = NX_LIVE_INIT_EXP;
+static uint32_t nx_live_written_gain = NX_LIVE_INIT_GAIN;
+
+/* Protected by nx_live_exp_lock */
+static uint32_t nx_live_req_vts = NX_LIVE_INIT_VTS;
+static uint32_t nx_live_req_exp = NX_LIVE_INIT_EXP;
+static uint32_t nx_live_req_gain = NX_LIVE_INIT_GAIN;
+static bool nx_live_req_pending;
+
+static struct redwood_camera_capture nx_live_cap;
+static struct redwood_camera_frame nx_live_hdr;
+
+static void
+nx_live_clamp_exp(uint32_t lines, uint32_t gain, uint32_t frame_lines,
+    uint32_t *vts_out, uint32_t *exp_out, uint32_t *gain_out)
+{
+	uint32_t exp = lines;
+	uint32_t vts = frame_lines;
+	uint32_t g = gain;
+
+	if (exp < 8u) {
+		exp = 8u;
+	}
+	if (exp > NX_LIVE_FRAME_LINES_MAX - NX_LIVE_MARGIN) {
+		exp = NX_LIVE_FRAME_LINES_MAX - NX_LIVE_MARGIN;
+	}
+	if (vts == 0u) {
+		vts = exp + NX_LIVE_MARGIN;
+	}
+	if (vts < NX_LIVE_FRAME_LINES_MIN) {
+		vts = NX_LIVE_FRAME_LINES_MIN;
+	}
+	if (vts > NX_LIVE_FRAME_LINES_MAX) {
+		vts = NX_LIVE_FRAME_LINES_MAX;
+	}
+	vts &= ~1u;
+	if (exp > vts - NX_LIVE_MARGIN) {
+		exp = vts - NX_LIVE_MARGIN;
+	}
+	if (g < NX_LIVE_GAIN_UNITY) {
+		g = NX_LIVE_GAIN_UNITY;
+	}
+	if (g > NX_LIVE_GAIN_MAX) {
+		g = NX_LIVE_GAIN_MAX;
+	}
+	g &= ~1u;
+	*vts_out = vts;
+	*exp_out = exp;
+	*gain_out = g;
+}
+
+static bool
+nx_live_ov50e40_apply_exp_grouphold(const struct s2_bus *bus, uint32_t vts,
+    uint32_t exp_lines, uint32_t gain)
+{
+	uint8_t r3506 = (gain >= 0x0400u) ? 0xfbu : 0xf9u;
+
+	/*
+	 * Factory com.zte.sensormodule.zte_ov50e40_aston.bin:
+	 *   groupHoldOn  (sid=18164): 0x3208 = 0x00
+	 *   groupHoldOff (sid=18170): 0x3208 = 0x10, 0x3208 = 0xa0
+	 * 12 bit-bang I2C writes (~4.6 ms) fit well within the 31.3 ms mode-8 VBI.
+	 */
+	return s2_i2c_write(bus, NX_S0_I2C_ADDR7, 0x3208u, 2u, 0x00u) &&
+	    s2_i2c_write(bus, NX_S0_I2C_ADDR7, 0x3506u, 2u, r3506) &&
+	    s2_i2c_write(bus, NX_S0_I2C_ADDR7, 0x3840u, 2u, (uint8_t)((vts >> 16) & 0xffu)) &&
+	    s2_i2c_write(bus, NX_S0_I2C_ADDR7, 0x380eu, 2u, (uint8_t)((vts >> 8) & 0xffu)) &&
+	    s2_i2c_write(bus, NX_S0_I2C_ADDR7, 0x380fu, 2u, (uint8_t)(vts & 0xffu)) &&
+	    s2_i2c_write(bus, NX_S0_I2C_ADDR7, 0x3500u, 2u, (uint8_t)((exp_lines >> 16) & 0xffu)) &&
+	    s2_i2c_write(bus, NX_S0_I2C_ADDR7, 0x3501u, 2u, (uint8_t)((exp_lines >> 8) & 0xffu)) &&
+	    s2_i2c_write(bus, NX_S0_I2C_ADDR7, 0x3502u, 2u, (uint8_t)(exp_lines & 0xffu)) &&
+	    s2_i2c_write(bus, NX_S0_I2C_ADDR7, 0x3508u, 2u, (uint8_t)((gain >> 8) & 0xffu)) &&
+	    s2_i2c_write(bus, NX_S0_I2C_ADDR7, 0x3509u, 2u, (uint8_t)(gain & 0xfeu)) &&
+	    s2_i2c_write(bus, NX_S0_I2C_ADDR7, 0x3208u, 2u, 0x10u) &&
+	    s2_i2c_write(bus, NX_S0_I2C_ADDR7, 0x3208u, 2u, 0xa0u);
+}
+
+static void
+nx_live_fill_hdr(struct redwood_camera_frame *hdr, uint64_t seq, uint64_t done_time,
+    uint32_t vts, uint32_t exp_lines, uint32_t gain)
+{
+	memset(hdr, 0, sizeof(*hdr));
+	memcpy(hdr->magic, REDWOOD_CAMERA_MAGIC, sizeof(hdr->magic));
+	hdr->header_bytes = (uint32_t)sizeof(*hdr);
+	hdr->width = NX_LIVE_WIDTH;
+	hdr->height = NX_LIVE_HEIGHT;
+	hdr->stride = NX_LIVE_STRIDE;
+	hdr->format = 1u;
+	hdr->bayer = NX_LIVE_BAYER_BGGR;
+	hdr->black = NX_LIVE_BLACK;
+	hdr->sequence = seq;
+	hdr->time = done_time;
+	hdr->exposure_lines = exp_lines;
+	hdr->line_ns = NX_LIVE_LINE_NS;
+	hdr->gain = gain;
+	hdr->gain_unity = NX_LIVE_GAIN_UNITY;
+	hdr->gain_max = NX_LIVE_GAIN_MAX;
+	hdr->frame_lines = vts;
+	hdr->frame_lines_min = NX_LIVE_FRAME_LINES_MIN;
+	hdr->frame_lines_max = NX_LIVE_FRAME_LINES_MAX;
+	hdr->margin = NX_LIVE_MARGIN;
+	hdr->sensor = 1u;
+	hdr->focus = REDWOOD_CAMERA_NO_FOCUS;
+}
+
+static void
+nx_live_arm_watchdog_locked(void)
+{
+	uint64_t deadline = 0;
+
+	nx_live_last_activity = mach_absolute_time();
+	if (nx_live_wdog != NULL) {
+		clock_interval_to_deadline(NX_LIVE_IDLE_TIMEOUT_MS, NSEC_PER_MSEC, &deadline);
+		(void)thread_call_enter_delayed(nx_live_wdog, deadline);
+	}
+}
+
+static inline void
+nx_live_arm_slot(uint64_t pa)
+{
+	/*
+	 * Titan 980 CSID-Lite 0 (`cam_ife_csid_lite880.h` rup_aup_mask = 0x100010,
+	 * `only_master_rup = 1`): always issue BOTH RUP_RDI0 | AUP_RDI0 atomically
+	 * with WM0_IMAGE_ADDR (< 0.5 us IRQ-masked) so no interrupt splits the pair.
+	 */
+	boolean_t istate = ml_set_interrupts_enabled(FALSE);
+	wr(s3_vfe_va + S3_VFE_BUS_WM0_IMAGE_ADDR, (uint32_t)(pa >> 8));
+	wr(s3_csid_va + S3_CSID_LITE_RUP_AUP_CMD,
+	    S3_CSID_LITE_RUP_RDI0 | S3_CSID_LITE_AUP_RDI0);
+	ml_set_interrupts_enabled(istate);
+}
+
+static void
+nx_live_stop_locked(const char *reason)
+{
+	bool had_hw = nx_live_streaming || nx_live_clks_ready || nx_live_smmu_ready ||
+	    nx_live_vana_on || nx_live_vio_on || nx_live_vdig_on || nx_live_mclk_on ||
+	    nx_live_bus.taken || nx_live_p_rst.saved || nx_live_p_mclk.saved ||
+	    nx_live_dma_va != 0 || __atomic_load_n(&s3b2_hw_active, __ATOMIC_ACQUIRE) != 0u;
+
+	if (nx_live_wdog != NULL) {
+		(void)thread_call_cancel(nx_live_wdog);
+	}
+	nx_live_frame_ready = false;
+	nx_live_streaming = false;
+	if (!had_hw) {
+		return;
+	}
+
+	/* Strict reverse teardown matching proven Stage 3B-2 (zero shared-rail disable, zero S2CR write) */
+	if (nx_live_sensor_streaming && nx_live_bus.taken) {
+		(void)s3b2_ov50e40_stream(&nx_live_bus, false);
+		nx_live_sensor_streaming = false;
+		uint32_t drain_us = (uint32_t)(((uint64_t)nx_live_active_vts * NX_LIVE_LINE_NS) / 1000ULL) + 10000u;
+		if (drain_us < 45000u) {
+			drain_us = 45000u;
+		}
+		if (drain_us > 200000u) {
+			drain_us = 200000u;
+		}
+		us(drain_us);
+	}
+	if (__atomic_load_n(&s3_streaming, __ATOMIC_ACQUIRE) != 0u) {
+		s3_pipeline_stop();
+	}
+	if (__atomic_load_n(&s3b2_csiphy2_active, __ATOMIC_ACQUIRE) != 0u) {
+		s3b2_csiphy2_down();
+	}
+	if (nx_live_smmu_ready) {
+		if (s3_smmu_va != 0) {
+			uint32_t sgfsr = rd(s3_smmu_va + S3_SMMU_SGFSR);
+			uint32_t synr1 = rd(s3_smmu_va + S3_SMMU_SGFSYNR1);
+			if (sgfsr != 0u && sgfsr != nx_live_pre_sgfsr &&
+			    (synr1 & 0x7fffu) == S3_CAM_IFE_SID) {
+				s3a_smmu_fault = sgfsr;
+				say("live: SMMU fault detected during stop: sgfsr=%#x synr1=%#x\n", sgfsr, synr1);
+			}
+		}
+		s3_smmu_bypass_down(nx_live_smmu_existed);
+		nx_live_smmu_ready = false;
+		nx_live_smmu_existed = false;
+	}
+	if (nx_live_bus.taken) {
+		s2_bus_give_back(&nx_live_bus);
+	}
+	if (nx_live_mclk_on) {
+		stage2_mclk_off(S2_MCLK2_RCG, S2_MCLK2_CBCR, &nx_live_p_mclk);
+		nx_live_mclk_on = false;
+		us(2000);
+	} else if (nx_live_p_mclk.saved) {
+		s2_pin_restore(&nx_live_p_mclk);
+	}
+	if (nx_live_p_rst.saved) {
+		s2_pin_out(&nx_live_p_rst, false);
+		us(1000);
+	}
+	if (nx_live_vdig_on) {
+		(void)hakios_rpmh_regulator("ldom1", 0u, false, 0u);
+		nx_live_vdig_on = false;
+		us(1000);
+	}
+	if (nx_live_vio_on) {
+		(void)hakios_rpmh_regulator("ldom5", 0u, false, 0u);
+		nx_live_vio_on = false;
+		us(1000);
+	}
+	if (nx_live_vana_on) {
+		(void)hakios_rpmh_regulator("ldom3", 0u, false, 0u);
+		nx_live_vana_on = false;
+		us(1000);
+	}
+	if (nx_live_p_rst.saved) {
+		s2_pin_restore(&nx_live_p_rst);
+	}
+	__atomic_store_n(&s2_rst0_active, 0u, __ATOMIC_RELEASE);
+	if (nx_live_clks_ready) {
+		s3b_clocks_down(&s3b_clk_ctx);
+		nx_live_clks_ready = false;
+	}
+	__atomic_store_n(&s3b2_hw_active, 0u, __ATOMIC_RELEASE);
+	if (nx_live_dma_va != 0) {
+		kmem_free(kernel_map, nx_live_dma_va, nx_live_dma_bytes);
+		nx_live_dma_va = 0;
+		nx_live_dma_bytes = 0;
+		nx_live_pa[0] = 0;
+		nx_live_pa[1] = 0;
+	}
+	__atomic_store_n(&nx_live_dma_held, 0u, __ATOMIC_RELEASE);
+	say("live: powered down (%s, session_frames=%llu, active=0 dma_held=0)\n",
+	    reason != NULL ? reason : "stop", (unsigned long long)nx_live_session_frames);
+}
+
+static void
+nx_live_watchdog_cb(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+{
+	if (__atomic_load_n(&cam_quiescing, __ATOMIC_ACQUIRE) != 0u) {
+		return;
+	}
+	lck_mtx_lock(&nx_live_lock);
+	if (!nx_live_streaming) {
+		lck_mtx_unlock(&nx_live_lock);
+		return;
+	}
+	uint64_t now = mach_absolute_time();
+	uint64_t elapsed_ns = 0;
+	if (now > nx_live_last_activity) {
+		absolutetime_to_nanoseconds(now - nx_live_last_activity, &elapsed_ns);
+	}
+	uint64_t limit_ns = (uint64_t)NX_LIVE_IDLE_TIMEOUT_MS * NSEC_PER_MSEC;
+	if (elapsed_ns + 100ULL * NSEC_PER_MSEC < limit_ns) {
+		uint64_t rem_ms = (limit_ns - elapsed_ns) / NSEC_PER_MSEC + 1ULL;
+		uint64_t deadline = 0;
+		clock_interval_to_deadline((uint32_t)rem_ms, NSEC_PER_MSEC, &deadline);
+		if (nx_live_wdog != NULL) {
+			(void)thread_call_enter_delayed(nx_live_wdog, deadline);
+		}
+		lck_mtx_unlock(&nx_live_lock);
+		return;
+	}
+	nx_live_wdog_trips++;
+	say("live: 3s idle watchdog fired (%llu ms idle) -> automatic power-down\n",
+	    (unsigned long long)(elapsed_ns / NSEC_PER_MSEC));
+	nx_live_stop_locked("watchdog-3s");
+	lck_mtx_unlock(&nx_live_lock);
+}
+
+static int
+nx_live_start_locked(void)
+{
+	uint32_t settle_cnt = 28u;
+	uint32_t init_vts = NX_LIVE_INIT_VTS;
+	uint32_t init_exp = NX_LIVE_INIT_EXP;
+	uint32_t init_gain = NX_LIVE_INIT_GAIN;
+	int err = EIO;
+
+	if (nx_live_streaming) {
+		return 0;
+	}
+	if (__atomic_load_n(&cam_quiescing, __ATOMIC_ACQUIRE) != 0u ||
+	    __atomic_load_n(&nx_live_stop_req, __ATOMIC_ACQUIRE) != 0u) {
+		return EINTR;
+	}
+
+	(void)PE_parse_boot_argn("cam_probe_settle", &settle_cnt, sizeof(settle_cnt));
+	if (settle_cnt < 10u || settle_cnt > 120u) {
+		settle_cnt = 28u;
+	}
+
+	lck_mtx_lock(&nx_live_exp_lock);
+	if (nx_live_req_pending) {
+		init_vts = nx_live_req_vts;
+		init_exp = nx_live_req_exp;
+		init_gain = nx_live_req_gain;
+		nx_live_req_pending = false;
+	}
+	lck_mtx_unlock(&nx_live_exp_lock);
+
+	nx_live_err = 0u;
+	nx_live_session_frames = 0u;
+	nx_live_slot_stride = (NX_LIVE_FRAME_BYTES + 4095u) & ~4095u;
+	nx_live_dma_bytes = round_page((vm_size_t)nx_live_slot_stride * 2u);
+
+	/* 1) Allocate dual ping-pong contiguous DMA pool on demand */
+	if (kmem_alloc_contig(kernel_map, &nx_live_dma_va, nx_live_dma_bytes, PAGE_MASK, 0, 0,
+	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		say("live: kmem_alloc_contig(%zu B) FAILED\n", (size_t)nx_live_dma_bytes);
+		nx_live_err = 10u;
+		err = ENOMEM;
+		goto fail;
+	}
+	__atomic_store_n(&nx_live_dma_held, 1u, __ATOMIC_RELEASE);
+	nx_live_pa[0] = kvtophys(nx_live_dma_va);
+	nx_live_pa[1] = kvtophys(nx_live_dma_va + nx_live_slot_stride);
+	if (nx_live_pa[0] == 0 || nx_live_pa[1] == 0 ||
+	    (nx_live_pa[0] & 0xffULL) != 0 || (nx_live_pa[1] & 0xffULL) != 0 ||
+	    (nx_live_pa[0] >> 40) != 0 || (nx_live_pa[1] >> 40) != 0) {
+		say("live: invalid DMA PA pa0=%#llx pa1=%#llx\n",
+		    (unsigned long long)nx_live_pa[0], (unsigned long long)nx_live_pa[1]);
+		nx_live_err = 11u;
+		goto fail;
+	}
+	s3_cache_civac(nx_live_dma_va, nx_live_dma_bytes);
+
+	/* 2) Clocks & power domains for CSIPHY2 + CSID-Lite 0 + VFE-Lite 0 */
+	__atomic_store_n(&s3b2_hw_active, 1u, __ATOMIC_RELEASE);
+	if (!s3b_clocks_up_phy(&s3b_clk_ctx, 2u)) {
+		nx_live_err = 12u;
+		goto fail;
+	}
+	nx_live_clks_ready = true;
+
+	/* 3) OV50E40 factory power-up sequence (OIS/AF ldom7 & GPIO111 untouched) */
+	if (!s2_pin_save(&nx_live_p_rst, NX_S0_GPIO_RESET) ||
+	    !s2_pin_save(&nx_live_p_mclk, NX_S0_GPIO_MCLK)) {
+		nx_live_err = 13u;
+		goto fail;
+	}
+	s2_rst0_va = nx_live_p_rst.va;
+	s2_rst0_orig_cfg = nx_live_p_rst.cfg;
+
+	s2_pin_out(&nx_live_p_rst, false);
+	__atomic_store_n(&s2_rst0_active, 1u, __ATOMIC_RELEASE);
+	us(1000);
+	nx_live_vana_on = hakios_rpmh_regulator("ldom3", 2800u, true, 0u);
+	if (!nx_live_vana_on) {
+		nx_live_err = 14u;
+		goto fail;
+	}
+	us(1000);
+	nx_live_vio_on = hakios_rpmh_regulator("ldom5", 1800u, true, 0u);
+	if (!nx_live_vio_on) {
+		nx_live_err = 15u;
+		goto fail;
+	}
+	us(1000);
+	nx_live_vdig_on = hakios_rpmh_regulator("ldom1", 1104u, true, 7u);
+	if (!nx_live_vdig_on) {
+		nx_live_err = 16u;
+		goto fail;
+	}
+	us(1000);
+	nx_live_mclk_on = stage2_mclk_on(2u, S2_MCLK2_RCG, S2_MCLK2_CBCR, &nx_live_p_mclk,
+	    s3b_clk_ctx.use_24mhz, &s2_s0_mclk_ones);
+	us(5000);
+	s2_pin_out(&nx_live_p_rst, true);
+	us(10000);
+
+	/* 4) Verify OV50E40 Chip ID (0x5045), upload init[823] + mode8[352], keep LP-11 */
+	if (!s2_bus_take(&nx_live_bus, &s2_s0_bus_idle)) {
+		nx_live_err = 17u;
+		goto fail;
+	}
+	uint16_t cid = 0u;
+	if (!s2_i2c_read(&nx_live_bus, NX_S0_I2C_ADDR7, NX_S0_ID_REG, 2u, &cid, 2u) ||
+	    cid != NX_S0_ID_EXPECTED) {
+		say("live: OV50E40 Chip ID mismatch: got=%#06x exp=0x5045\n", cid);
+		nx_live_err = 18u;
+		goto fail;
+	}
+	s2_s0_id = cid;
+	s2_s0_ok = 1u;
+
+	for (unsigned i = 0; i < (sizeof(s3b2_ov50e40_init) / sizeof(s3b2_ov50e40_init[0])); i++) {
+		if ((i & 63u) == 0u &&
+		    (__atomic_load_n(&cam_quiescing, __ATOMIC_ACQUIRE) != 0u ||
+		     __atomic_load_n(&nx_live_stop_req, __ATOMIC_ACQUIRE) != 0u)) {
+			err = EINTR;
+			goto fail;
+		}
+		if (!s2_i2c_write(&nx_live_bus, NX_S0_I2C_ADDR7, s3b2_ov50e40_init[i].reg, 2u,
+		    s3b2_ov50e40_init[i].val)) {
+			say("live: OV50E40 init write failed at idx=%u reg=%#06x\n",
+			    i, s3b2_ov50e40_init[i].reg);
+			nx_live_err = 19u;
+			goto fail;
+		}
+		if (i == 0u && s3b2_ov50e40_init[i].reg == 0x0103u && s3b2_ov50e40_init[i].val == 0x01u) {
+			us(5000);
+		} else if ((i & 127u) == 127u) {
+			us(500); /* Polite scheduler yield every ~70 ms of spin-timed I2C */
+		}
+	}
+	for (unsigned i = 0; i < (sizeof(s3b2_ov50e40_mode8) / sizeof(s3b2_ov50e40_mode8[0])); i++) {
+		if ((i & 63u) == 0u &&
+		    (__atomic_load_n(&cam_quiescing, __ATOMIC_ACQUIRE) != 0u ||
+		     __atomic_load_n(&nx_live_stop_req, __ATOMIC_ACQUIRE) != 0u)) {
+			err = EINTR;
+			goto fail;
+		}
+		if (!s2_i2c_write(&nx_live_bus, NX_S0_I2C_ADDR7, s3b2_ov50e40_mode8[i].reg, 2u,
+		    s3b2_ov50e40_mode8[i].val)) {
+			say("live: OV50E40 mode8 write failed at idx=%u reg=%#06x\n",
+			    i, s3b2_ov50e40_mode8[i].reg);
+			nx_live_err = 20u;
+			goto fail;
+		}
+		if ((i & 127u) == 127u) {
+			us(500);
+		}
+	}
+	if (!s3b2_ov50e40_set_pattern(&nx_live_bus, 0x5081u, 0x00u) ||
+	    !s3b2_ov50e40_set_timing_exp(&nx_live_bus, init_vts, init_exp, init_gain) ||
+	    !s3b2_ov50e40_stream(&nx_live_bus, false)) {
+		nx_live_err = 21u;
+		goto fail;
+	}
+	nx_live_active_vts = nx_live_staged_vts = nx_live_written_vts = init_vts;
+	nx_live_active_exp = nx_live_staged_exp = nx_live_written_exp = init_exp;
+	nx_live_active_gain = nx_live_staged_gain = nx_live_written_gain = init_gain;
+	nx_live_staged_valid = false;
+
+	/* 5) SMMU SID=0x1c00 bypass + CSID-Lite 0 / VFE-Lite 0 MMIO */
+	if (!s3_smmu_bypass_up(&nx_live_smmu_existed, &nx_live_pre_sgfsr)) {
+		nx_live_err = 22u;
+		goto fail;
+	}
+	nx_live_smmu_ready = true;
+
+	if (s3_csid_va == 0) {
+		s3_csid_va = ml_io_map(S3_CSID_LITE0_PHYS, S3_CSID_LITE0_SIZE);
+	}
+	if (s3_vfe_va == 0) {
+		s3_vfe_va = ml_io_map(S3_VFE_LITE0_PHYS, S3_VFE_LITE0_SIZE);
+	}
+	if (s3_csid_va == 0 || s3_vfe_va == 0) {
+		nx_live_err = 23u;
+		goto fail;
+	}
+	s3a_csidver = rd(s3_csid_va + S3_CSID_HW_VERSION);
+	s3a_vfever = rd(s3_vfe_va + S3_VFE_HW_VERSION);
+
+	/* 6) CSIPHY2 (3-trio C-PHY v2.3.0) FIRST while OV50E40 sits in LP-11 */
+	if (!s3b2_csiphy2_up(settle_cnt)) {
+		nx_live_err = 24u;
+		goto fail;
+	}
+
+	/* 7) Reset CSID-Lite 0 AFTER CSIPHY2 is stable */
+	wr(s3_csid_va + S3_CSID_TOP_IRQ_CLEAR, 0xffffffffu);
+	wr(s3_csid_va + S3_CSID_BUF_DONE_IRQ_CLEAR, 0xffffffffu);
+	wr(s3_csid_va + S3_CSID_CSI2_RX_IRQ_CLEAR, 0xffffffffu);
+	wr(s3_csid_va + S3_CSID_RDI0_IRQ_CLEAR, 0xffffffffu);
+	wr(s3_csid_va + S3_CSID_IRQ_CMD, 1u);
+	wr(s3_csid_va + S3_CSID_TOP_IRQ_MASK,
+	    S3_CSID_TOP_RST_DONE | S3_CSID_TOP_BUF_DONE | S3_CSID_TOP_RDI0_IRQ | S3_CSID_TOP_RX_IRQ);
+	wr(s3_csid_va + S3_CSID_BUF_DONE_IRQ_MASK, S3_CSID_BUF_DONE_RDI0);
+	wr(s3_csid_va + S3_CSID_RST_CFG, (1u << 4) | 1u);
+	wr(s3_csid_va + S3_CSID_RST_CMD, (1u << 0) | (1u << 2));
+	bool rst_ok = false;
+	for (unsigned i = 0; i < 1000u; i++) {
+		uint32_t st = rd(s3_csid_va + S3_CSID_TOP_IRQ_STATUS);
+		if ((st & S3_CSID_TOP_RST_DONE) != 0u) {
+			nx_live_reset_status = st;
+			rst_ok = true;
+			break;
+		}
+		us(100);
+	}
+	if (!rst_ok) {
+		say("live: CSID-Lite 0 reset TIMEOUT\n");
+		nx_live_err = 25u;
+		goto fail;
+	}
+	wr(s3_csid_va + S3_CSID_TOP_IRQ_CLEAR, S3_CSID_TOP_RST_DONE);
+	wr(s3_csid_va + S3_CSID_IRQ_CMD, 1u);
+
+	/* 8) Arm VFE-Lite 0 WM0 + CSID-Lite 0 external CSIPHY2 3-trio C-PHY */
+	wr(s3_vfe_va + S3_VFE_BUS_WM_CGC_OVERRIDE, 0x07ffffffu);
+	wr(s3_vfe_va + S3_VFE_BUS_WM_TEST_BUS_CTRL, 0u);
+	wr(s3_vfe_va + S3_VFE_BUS_WM0_FRAME_INCR, NX_LIVE_FRAME_BYTES >> 8);
+	wr(s3_vfe_va + S3_VFE_BUS_WM0_IMAGE_CFG_0, 0xffffu);
+	wr(s3_vfe_va + S3_VFE_BUS_WM0_IMAGE_CFG_2, 0xffffu);
+	wr(s3_vfe_va + S3_VFE_BUS_WM0_PACKER_CFG, 0u);
+	wr(s3_vfe_va + S3_VFE_BUS_WM0_IRQ_SUB_PERIOD, 0u);
+	wr(s3_vfe_va + S3_VFE_BUS_WM0_IRQ_SUB_PATTERN, 1u);
+	wr(s3_vfe_va + S3_VFE_BUS_WM0_MMU_PREF_CFG, 1u);
+	wr(s3_vfe_va + S3_VFE_BUS_WM0_MMU_PREF_MAX, 0xffffffffu);
+	wr(s3_vfe_va + S3_VFE_BUS_WM0_CFG, S3_VFE_WM_CFG_EN | S3_VFE_WM_CFG_FRAME_MODE);
+
+	wr(s3_csid_va + S3_CSID_CSI2_RX_CFG0, S3B2_CSID_RX_CFG0_CSIPHY2_3TRIO);
+	wr(s3_csid_va + S3_CSID_CSI2_RX_CFG1, 1u | (1u << 6)); /* ECC_CORRECTION_EN | MISR_EN */
+
+	uint32_t rdi0_cfg0 = (1u << 5) | (1u << 6) | (1u << 8) |
+	    (0xfu << 12) | (0x2bu << 16) | (0u << 22) | (0u << 27);
+	wr(s3_csid_va + S3_CSID_RDI0_CFG0, rdi0_cfg0);
+	wr(s3_csid_va + S3_CSID_RDI0_CFG1, 1u << 15);
+	wr(s3_csid_va + S3_CSID_RDI0_ERR_RECOVERY_CFG0, 9u); /* ERR_RECOVERY_EN | DROP_FRAME_ON_OVF */
+	wr(s3_csid_va + S3_CSID_RDI0_CTRL, 0u);
+	wr(s3_csid_va + S3_CSID_RDI0_CFG0, rdi0_cfg0 | (1u << 31));
+
+	wr(s3_csid_va + S3_CSID_TOP_IRQ_MASK,
+	    S3_CSID_TOP_RST_DONE | S3_CSID_TOP_BUF_DONE | S3_CSID_TOP_RDI0_IRQ | S3_CSID_TOP_RX_IRQ);
+	wr(s3_csid_va + S3_CSID_BUF_DONE_IRQ_MASK, S3_CSID_BUF_DONE_RDI0);
+	wr(s3_csid_va + S3_CSID_CSI2_RX_IRQ_MASK, 0x0fffffffu);
+	wr(s3_csid_va + S3_CSID_RDI0_IRQ_MASK, 0x3fffffffu);
+	wr(s3_csid_va + S3_CSID_BUF_DONE_IRQ_CLEAR, 0xffffffffu);
+	wr(s3_csid_va + S3_CSID_RDI0_IRQ_CLEAR, 0xffffffffu);
+	wr(s3_csid_va + S3_CSID_CSI2_RX_IRQ_CLEAR, 0xffffffffu);
+	wr(s3_csid_va + S3_CSID_TOP_IRQ_CLEAR, 0xffffffffu);
+	wr(s3_csid_va + S3_CSID_IRQ_CMD, 1u);
+
+	/* Push slot 0 ONCE into WM0's 2-deep address FIFO (init_fifo must stay 1, never 2) */
+	nx_live_arm_slot(nx_live_pa[0]);
+	uint32_t init_fifo = rd(s3_vfe_va + S3_VFE_BUS_WM0_FIFO_COUNT);
+	wr(s3_csid_va + S3_CSID_RDI0_CTRL, 1u);
+	__atomic_store_n(&s3_streaming, 1u, __ATOMIC_RELEASE);
+
+	/* 9) Start OV50E40 real optical scene stream */
+	if (!s3b2_ov50e40_stream(&nx_live_bus, true)) {
+		nx_live_err = 26u;
+		goto fail;
+	}
+	nx_live_sensor_streaming = true;
+	nx_live_writing_slot = 0u;
+	nx_live_ready_slot = 0u;
+	nx_live_frame_ready = false;
+	nx_live_streaming = true;
+	nx_live_arm_watchdog_locked();
+	say("live: OV50E40 stream started (1280x720 BGGR, settle=%u, vts=%u exp=%u gain=%#x, init_fifo=%u, pa=%#llx/%#llx)\n",
+	    settle_cnt, init_vts, init_exp, init_gain, init_fifo,
+	    (unsigned long long)nx_live_pa[0], (unsigned long long)nx_live_pa[1]);
+	return 0;
+
+fail:
+	nx_live_stop_locked("start-fail");
+	return err;
+}
+
+static void
+nx_live_capture_one_locked(void)
+{
+	uint64_t prev_seq = nx_live_seq;
+
+	memset(&nx_live_cap, 0, sizeof(nx_live_cap));
+	nx_live_cap.state = REDWOOD_CAM_CAPTURE_RUNNING;
+	nx_live_cap.width = NX_LIVE_WIDTH;
+	nx_live_cap.height = NX_LIVE_HEIGHT;
+	nx_live_cap.stride = NX_LIVE_STRIDE;
+	nx_live_cap.bytes = NX_LIVE_FRAME_BYTES;
+	nx_live_cap.sequence = prev_seq;
+
+	if (__atomic_load_n(&cam_quiescing, __ATOMIC_ACQUIRE) != 0u ||
+	    __atomic_load_n(&nx_live_stop_req, __ATOMIC_ACQUIRE) != 0u) {
+		nx_live_cap.state = REDWOOD_CAM_CAPTURE_FAILED;
+		nx_live_cap.error = EINTR;
+		return;
+	}
+
+	if (!nx_live_streaming) {
+		int rc = nx_live_start_locked();
+		if (rc != 0) {
+			nx_live_cap.state = REDWOOD_CAM_CAPTURE_FAILED;
+			nx_live_cap.error = (uint32_t)rc;
+			return;
+		}
+	} else {
+		/* Apply queued AE update via OV50E40 CCI group-hold 0x3208 in VBI */
+		bool have_req = false;
+		uint32_t req_vts = 0u, req_exp = 0u, req_gain = 0u;
+
+		lck_mtx_lock(&nx_live_exp_lock);
+		if (nx_live_req_pending) {
+			req_vts = nx_live_req_vts;
+			req_exp = nx_live_req_exp;
+			req_gain = nx_live_req_gain;
+			nx_live_req_pending = false;
+			have_req = true;
+		}
+		lck_mtx_unlock(&nx_live_exp_lock);
+
+		if (have_req &&
+		    (req_vts != nx_live_written_vts || req_exp != nx_live_written_exp ||
+		     req_gain != nx_live_written_gain)) {
+			if (!nx_live_ov50e40_apply_exp_grouphold(&nx_live_bus, req_vts, req_exp, req_gain)) {
+				say("live: group-hold exposure I2C write FAILED (vts=%u exp=%u gain=%#x)\n",
+				    req_vts, req_exp, req_gain);
+				nx_live_err = 30u;
+				nx_live_stop_locked("exp-i2c-fail");
+				nx_live_cap.state = REDWOOD_CAM_CAPTURE_FAILED;
+				nx_live_cap.error = EIO;
+				return;
+			}
+			nx_live_written_vts = req_vts;
+			nx_live_written_exp = req_exp;
+			nx_live_written_gain = req_gain;
+			nx_live_staged_vts = req_vts;
+			nx_live_staged_exp = req_exp;
+			nx_live_staged_gain = req_gain;
+			nx_live_staged_valid = true;
+		}
+	}
+
+	uint32_t sof = 0u, last_rearm_sof = 0u, rearm_cnt = 0u;
+	uint32_t acc_top = 0u, acc_rx = 0u, acc_rdi = 0u;
+	uint64_t deadline = 0;
+	int err = ETIMEDOUT;
+
+	/* Wall-clock 1200 ms timeout (covers up to 18 frames @ 15 fps); aborts <=0.5 ms on stop/quiesce */
+	clock_interval_to_deadline(1200u, NSEC_PER_MSEC, &deadline);
+	while (mach_absolute_time() < deadline) {
+		if (__atomic_load_n(&cam_quiescing, __ATOMIC_ACQUIRE) != 0u ||
+		    __atomic_load_n(&nx_live_stop_req, __ATOMIC_ACQUIRE) != 0u) {
+			err = EINTR;
+			break;
+		}
+		uint32_t buf_irq = rd(s3_csid_va + S3_CSID_BUF_DONE_IRQ_STATUS);
+		uint32_t top_irq = rd(s3_csid_va + S3_CSID_TOP_IRQ_STATUS);
+		uint32_t rdi_irq = rd(s3_csid_va + S3_CSID_RDI0_IRQ_STATUS);
+		uint32_t rx_irq = rd(s3_csid_va + S3_CSID_CSI2_RX_IRQ_STATUS);
+
+		if (buf_irq == UINT32_MAX || top_irq == UINT32_MAX) {
+			err = EIO;
+			break;
+		}
+		acc_top |= top_irq;
+		acc_rx |= rx_irq;
+		if (rdi_irq != 0u) {
+			acc_rdi |= rdi_irq;
+			if ((rdi_irq & S3_CSID_RDI0_IRQ_SOF) != 0u) {
+				sof++;
+			}
+		}
+
+		if ((buf_irq & S3_CSID_BUF_DONE_RDI0) != 0u) {
+			uint64_t done_time = mach_absolute_time();
+			uint32_t consumed = rd(s3_vfe_va + S3_VFE_BUS_WM0_CONSUMED_ADDR);
+			uint32_t fifo = rd(s3_vfe_va + S3_VFE_BUS_WM0_FIFO_COUNT);
+			uint32_t wm_cfg = rd(s3_vfe_va + S3_VFE_BUS_WM0_CFG);
+
+			wr(s3_csid_va + S3_CSID_BUF_DONE_IRQ_CLEAR, buf_irq);
+			if (top_irq != 0u) {
+				wr(s3_csid_va + S3_CSID_TOP_IRQ_CLEAR, top_irq);
+			}
+			if (rdi_irq != 0u) {
+				wr(s3_csid_va + S3_CSID_RDI0_IRQ_CLEAR, rdi_irq);
+			}
+			if (rx_irq != 0u) {
+				wr(s3_csid_va + S3_CSID_CSI2_RX_IRQ_CLEAR, rx_irq);
+			}
+			wr(s3_csid_va + S3_CSID_IRQ_CMD, 1u);
+
+			uint32_t finished = nx_live_writing_slot;
+			uint32_t expect_addr = (uint32_t)(nx_live_pa[finished] >> 8);
+			uint32_t next = finished ^ 1u;
+
+			uint32_t sgfsr = (s3_smmu_va != 0) ? rd(s3_smmu_va + S3_SMMU_SGFSR) : 0u;
+			uint32_t synr1 = (s3_smmu_va != 0) ? rd(s3_smmu_va + S3_SMMU_SGFSYNR1) : 0u;
+			bool smmu_bad = (sgfsr != 0u && sgfsr != nx_live_pre_sgfsr &&
+			    (synr1 & 0x7fffu) == S3_CAM_IFE_SID);
+
+			nx_live_cap.buf_done = buf_irq;
+			nx_live_cap.top_irq = acc_top;
+			nx_live_cap.rx_irq = acc_rx;
+			nx_live_cap.path_irq = acc_rdi;
+			nx_live_cap.consumed_addr = consumed;
+			nx_live_cap.fifo_count = fifo;
+			nx_live_cap.reset_status = nx_live_reset_status;
+			nx_live_cap.wm_cfg = wm_cfg;
+			nx_live_cap.dma_address = nx_live_pa[finished];
+			nx_live_cap.flags = REDWOOD_CAM_CAPTURE_BUF_DONE;
+
+			if (consumed != expect_addr || smmu_bad || fifo != 0u) {
+				say("live: frame error (consumed=%#x exp=%#x fifo=%u sgfsr=%#x synr1=%#x)\n",
+				    consumed, expect_addr, fifo, sgfsr, synr1);
+				nx_live_err = smmu_bad ? 31u : (fifo != 0u ? 34u : 32u);
+				err = EIO;
+				break;
+			}
+			nx_live_cap.flags |= REDWOOD_CAM_CAPTURE_ADDR_MATCH;
+
+			/* Invariant: fifo == 0 confirmed; atomically push alternate slot + RUP_RDI0|AUP_RDI0 */
+			nx_live_arm_slot(nx_live_pa[next]);
+			nx_live_writing_slot = next;
+
+			vm_offset_t fin_va = nx_live_dma_va + (vm_offset_t)finished * nx_live_slot_stride;
+			s3_cache_civac(fin_va, NX_LIVE_FRAME_BYTES);
+
+			nx_live_seq++;
+			nx_live_total_frames++;
+			nx_live_session_frames++;
+			nx_live_cap.state = REDWOOD_CAM_CAPTURE_STREAMING;
+			nx_live_cap.error = 0u;
+			nx_live_cap.sequence = nx_live_seq;
+			nx_live_cap.time = done_time;
+			nx_live_fill_hdr(&nx_live_hdr, nx_live_seq, done_time,
+			    nx_live_active_vts, nx_live_active_exp, nx_live_active_gain);
+
+			/* Advance 1-frame sensor exposure pipeline shadow for the next frame */
+			if (nx_live_staged_valid) {
+				nx_live_active_vts = nx_live_staged_vts;
+				nx_live_active_exp = nx_live_staged_exp;
+				nx_live_active_gain = nx_live_staged_gain;
+				nx_live_staged_valid = false;
+			}
+
+			nx_live_ready_slot = finished;
+			nx_live_frame_ready = true;
+			nx_live_arm_watchdog_locked();
+			if (nx_live_session_frames == 1u) {
+				say("live: first frame ready (seq=%llu pa=%#llx consumed=%#x fifo=%u exp=%u gain=%#x vts=%u)\n",
+				    (unsigned long long)nx_live_seq, (unsigned long long)nx_live_pa[finished],
+				    consumed, fifo, nx_live_hdr.exposure_lines, nx_live_hdr.gain,
+				    nx_live_hdr.frame_lines);
+			}
+			return;
+		} else if (rdi_irq != 0u || rx_irq != 0u || top_irq != 0u) {
+			if (top_irq != 0u) {
+				wr(s3_csid_va + S3_CSID_TOP_IRQ_CLEAR, top_irq);
+			}
+			if (rdi_irq != 0u) {
+				wr(s3_csid_va + S3_CSID_RDI0_IRQ_CLEAR, rdi_irq);
+			}
+			if (rx_irq != 0u) {
+				wr(s3_csid_va + S3_CSID_CSI2_RX_IRQ_CLEAR, rx_irq);
+			}
+			wr(s3_csid_va + S3_CSID_IRQ_CMD, 1u);
+
+			/*
+			 * In-place VBI recovery for ANY frame if a prior RUP/AUP missed its window:
+			 * right at CAMIF_EOF (start of the 31-65 ms VBI), wait 300 us for any AXI tail
+			 * to raise BUF_DONE. Strict single-entry FIFO invariant:
+			 *   - fifo == 0 -> push WM0_IMAGE_ADDR + RUP_RDI0|AUP_RDI0 atomically;
+			 *   - fifo != 0 (after >=2 missed frames) -> strobe RUP_RDI0|AUP_RDI0 ONLY,
+			 *     NEVER push a duplicate address into WM0's 2-deep FIFO!
+			 */
+			if (rearm_cnt < 4u && sof >= 1u && (sof - last_rearm_sof) >= 1u &&
+			    (rdi_irq & S3_CSID_RDI0_IRQ_EOF) != 0u) {
+				s3_spin_us(300u);
+				uint32_t buf_now = rd(s3_csid_va + S3_CSID_BUF_DONE_IRQ_STATUS);
+				if ((buf_now & S3_CSID_BUF_DONE_RDI0) != 0u) {
+					continue;
+				}
+				uint32_t fifo_now = rd(s3_vfe_va + S3_VFE_BUS_WM0_FIFO_COUNT);
+				if (fifo_now == 0u) {
+					nx_live_arm_slot(nx_live_pa[nx_live_writing_slot]);
+					last_rearm_sof = sof;
+					rearm_cnt++;
+					nx_live_rearms++;
+					if (nx_live_rearms <= 5u || (nx_live_rearms % 50u) == 0u) {
+						say("live: VBI in-place RUP|AUP re-arm #%u (seq=%llu sof=%u fifo=0)\n",
+						    nx_live_rearms, (unsigned long long)prev_seq, sof);
+					}
+				} else if ((sof - last_rearm_sof) >= 2u) {
+					wr(s3_csid_va + S3_CSID_LITE_RUP_AUP_CMD,
+					    S3_CSID_LITE_RUP_RDI0 | S3_CSID_LITE_AUP_RDI0);
+					last_rearm_sof = sof;
+					rearm_cnt++;
+					nx_live_rearms++;
+					if (nx_live_rearms <= 5u || (nx_live_rearms % 50u) == 0u) {
+						say("live: VBI RUP|AUP-only strobe #%u (seq=%llu sof=%u fifo=%u)\n",
+						    nx_live_rearms, (unsigned long long)prev_seq, sof, fifo_now);
+					}
+				}
+			} else if (rearm_cnt < 4u && (sof - last_rearm_sof) >= 2u) {
+				/* Fallback if CAMIF_EOF was missed: wait past 1.98 ms active readout into VBI */
+				us(2500);
+				uint32_t buf_now = rd(s3_csid_va + S3_CSID_BUF_DONE_IRQ_STATUS);
+				if ((buf_now & S3_CSID_BUF_DONE_RDI0) != 0u) {
+					continue;
+				}
+				uint32_t fifo_now = rd(s3_vfe_va + S3_VFE_BUS_WM0_FIFO_COUNT);
+				if (fifo_now == 0u) {
+					nx_live_arm_slot(nx_live_pa[nx_live_writing_slot]);
+				} else {
+					wr(s3_csid_va + S3_CSID_LITE_RUP_AUP_CMD,
+					    S3_CSID_LITE_RUP_RDI0 | S3_CSID_LITE_AUP_RDI0);
+				}
+				last_rearm_sof = sof;
+				rearm_cnt++;
+				nx_live_rearms++;
+				if (nx_live_rearms <= 5u || (nx_live_rearms % 50u) == 0u) {
+					say("live: SOF-fallback RUP|AUP re-arm #%u (seq=%llu sof=%u fifo=%u)\n",
+					    nx_live_rearms, (unsigned long long)prev_seq, sof, fifo_now);
+				}
+			}
+		}
+		us(500);
+	}
+
+	nx_live_cap.top_irq = acc_top;
+	nx_live_cap.rx_irq = acc_rx;
+	nx_live_cap.path_irq = acc_rdi;
+	nx_live_cap.state = REDWOOD_CAM_CAPTURE_FAILED;
+	nx_live_cap.error = (uint32_t)err;
+	if (err == ETIMEDOUT) {
+		nx_live_err = 33u;
+		say("live: capture TIMEOUT (seq=%llu sof=%u rearm=%u fifo=%u rx=%#x rdi=%#x camif=%#x/%#x trios=%#x/%#x/%#x)\n",
+		    (unsigned long long)prev_seq, sof, rearm_cnt,
+		    rd(s3_vfe_va + S3_VFE_BUS_WM0_FIFO_COUNT), acc_rx, acc_rdi,
+		    rd(s3_csid_va + S3_CSID_RDI0_DEBUG_CAMIF0),
+		    rd(s3_csid_va + S3_CSID_RDI0_DEBUG_CAMIF1),
+		    s3b2_csiphy2_va != 0 ? (rd(s3b2_csiphy2_va + S3B2_CSIPHY_3PH_TRIO0_STATUS) & 0x1fu) : 0u,
+		    s3b2_csiphy2_va != 0 ? (rd(s3b2_csiphy2_va + S3B2_CSIPHY_3PH_TRIO1_STATUS) & 0x1fu) : 0u,
+		    s3b2_csiphy2_va != 0 ? (rd(s3b2_csiphy2_va + S3B2_CSIPHY_3PH_TRIO2_STATUS) & 0x1fu) : 0u);
+	}
+	nx_live_stop_locked(err == EINTR ? "aborted" : "capture-err");
+}
+
+static int
+nx_live_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
+{
+	if (__atomic_load_n(&cam_quiescing, __ATOMIC_ACQUIRE) != 0u) {
+		return EIO;
+	}
+	lck_mtx_lock(&nx_live_lock);
+	if (nx_live_opened) {
+		lck_mtx_unlock(&nx_live_lock);
+		return EBUSY;
+	}
+	nx_live_opened = true;
+	__atomic_store_n(&nx_live_stop_req, 0u, __ATOMIC_RELEASE);
+	lck_mtx_unlock(&nx_live_lock);
+	/* Lightweight open: ZERO hardware power-up, ZERO DMA allocation */
+	return 0;
+}
+
+static int
+nx_live_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
+{
+	__atomic_store_n(&nx_live_stop_req, 1u, __ATOMIC_RELEASE);
+	lck_mtx_lock(&nx_live_lock);
+	nx_live_stop_locked("close");
+	nx_live_opened = false;
+	nx_live_seq = 0u;
+	memset(&nx_live_cap, 0, sizeof(nx_live_cap));
+	lck_mtx_lock(&nx_live_exp_lock);
+	nx_live_req_pending = false;
+	lck_mtx_unlock(&nx_live_exp_lock);
+	__atomic_store_n(&nx_live_stop_req, 0u, __ATOMIC_RELEASE);
+	lck_mtx_unlock(&nx_live_lock);
+	return 0;
+}
+
+static int
+nx_live_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __unused struct proc *p)
+{
+	if (__atomic_load_n(&cam_quiescing, __ATOMIC_ACQUIRE) != 0u) {
+		return EIO;
+	}
+	switch (cmd) {
+	case CAMIOC_G_INFO: {
+		struct redwood_camera_info *info = (struct redwood_camera_info *)data;
+		if (info == NULL) {
+			return EINVAL;
+		}
+		lck_mtx_lock(&nx_live_lock);
+		memset(info, 0, sizeof(*info));
+		info->flags = REDWOOD_CAM_INFO_FLAG_SMMU_BYPASS |
+		    REDWOOD_CAM_INFO_FLAG_WIDE_DETECTED |
+		    REDWOOD_CAM_INFO_FLAG_HW_DMA_VERIFIED |
+		    REDWOOD_CAM_INFO_FLAG_NATIVE_PROFILE |
+		    REDWOOD_CAM_INFO_FLAG_BUILTIN_WIDE;
+		info->wide_chip_id = NX_S0_ID_EXPECTED;
+		info->front_chip_id = 0u;
+		info->wide_slave = NX_S0_I2C_ADDR7;
+		info->front_slave = 0u;
+		info->active_sensor = 1u;
+		info->smmu_slot = (__atomic_load_n(&s3_smmu_active, __ATOMIC_ACQUIRE) != 0u &&
+		    s3_smmu_slot < 0xffu) ? (uint8_t)s3_smmu_slot : 0xffu;
+		info->csid_hw_ver = (s3a_csidver != 0u) ? s3a_csidver : 0x30000004u;
+		info->ife_hw_ver = (s3a_vfever != 0u) ? s3a_vfever : 0x20050000u;
+		info->width = NX_LIVE_WIDTH;
+		info->height = NX_LIVE_HEIGHT;
+		info->stride = NX_LIVE_STRIDE;
+		info->bayer = NX_LIVE_BAYER_BGGR;
+		info->fps_milli = NX_LIVE_FPS_MILLI;
+		info->black = NX_LIVE_BLACK;
+		lck_mtx_unlock(&nx_live_lock);
+		return 0;
+	}
+	case CAMIOC_CAPTURE:
+		if (data == NULL) {
+			return EINVAL;
+		}
+		lck_mtx_lock(&nx_live_lock);
+		nx_live_capture_one_locked();
+		memcpy(data, &nx_live_cap, sizeof(nx_live_cap));
+		lck_mtx_unlock(&nx_live_lock);
+		return 0;
+	case CAMIOC_STOP:
+		__atomic_store_n(&nx_live_stop_req, 1u, __ATOMIC_RELEASE);
+		lck_mtx_lock(&nx_live_lock);
+		nx_live_stop_locked("ioctl-stop");
+		__atomic_store_n(&nx_live_stop_req, 0u, __ATOMIC_RELEASE);
+		lck_mtx_unlock(&nx_live_lock);
+		return 0;
+	default:
+		return ENOTTY;
+	}
+}
+
+static int
+nx_live_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+{
+	if (__atomic_load_n(&cam_quiescing, __ATOMIC_ACQUIRE) != 0u) {
+		return EIO;
+	}
+	user_ssize_t resid = uio_resid(uio);
+	if (resid < (user_ssize_t)sizeof(struct redwood_camera_frame)) {
+		return EINVAL;
+	}
+
+	/* 120-byte header-only geometry probe: ZERO hardware power-up */
+	if (resid == (user_ssize_t)sizeof(struct redwood_camera_frame)) {
+		struct redwood_camera_frame hdr;
+		lck_mtx_lock(&nx_live_lock);
+		if (nx_live_frame_ready) {
+			hdr = nx_live_hdr;
+		} else {
+			nx_live_fill_hdr(&hdr, 0u, 0u,
+			    nx_live_active_vts, nx_live_active_exp, nx_live_active_gain);
+		}
+		lck_mtx_unlock(&nx_live_lock);
+		return uiomove((caddr_t)&hdr, (int)sizeof(hdr), uio);
+	}
+
+	if (resid < (user_ssize_t)(sizeof(struct redwood_camera_frame) + NX_LIVE_FRAME_BYTES)) {
+		return EINVAL;
+	}
+
+	lck_mtx_lock(&nx_live_lock);
+	if (!nx_live_frame_ready) {
+		/* Support direct read() streaming without prior CAMIOC_CAPTURE */
+		nx_live_capture_one_locked();
+		if (!REDWOOD_CAM_CAPTURE_HAS_FRAME(&nx_live_cap) || !nx_live_frame_ready) {
+			int err = (int)(nx_live_cap.error != 0u ? nx_live_cap.error : EIO);
+			lck_mtx_unlock(&nx_live_lock);
+			return err;
+		}
+	}
+	if (nx_live_dma_va == 0 || nx_live_ready_slot >= 2u) {
+		nx_live_frame_ready = false;
+		lck_mtx_unlock(&nx_live_lock);
+		return EIO;
+	}
+
+	nx_live_arm_watchdog_locked();
+	vm_offset_t src = nx_live_dma_va + (vm_offset_t)nx_live_ready_slot * nx_live_slot_stride;
+	int err = uiomove((caddr_t)&nx_live_hdr, (int)sizeof(nx_live_hdr), uio);
+	if (err == 0) {
+		err = uiomove((caddr_t)src, (int)NX_LIVE_FRAME_BYTES, uio);
+	}
+	nx_live_frame_ready = false;
+	if (nx_live_streaming) {
+		nx_live_arm_watchdog_locked();
+	}
+	lck_mtx_unlock(&nx_live_lock);
+	return err;
+}
+
+static int
+nx_live_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+{
+	struct redwood_camera_command cmd;
+	int err;
+
+	if (__atomic_load_n(&cam_quiescing, __ATOMIC_ACQUIRE) != 0u) {
+		return EIO;
+	}
+	if (uio_resid(uio) < (user_ssize_t)sizeof(cmd)) {
+		return EINVAL;
+	}
+	err = uiomove((caddr_t)&cmd, (int)sizeof(cmd), uio);
+	if (err != 0) {
+		return err;
+	}
+
+	switch (cmd.command) {
+	case REDWOOD_CAMERA_EXPOSURE: {
+		uint32_t vts = 0u, exp = 0u, gain = 0u;
+		nx_live_clamp_exp(cmd.a, cmd.b, cmd.c, &vts, &exp, &gain);
+		lck_mtx_lock(&nx_live_exp_lock);
+		nx_live_req_vts = vts;
+		nx_live_req_exp = exp;
+		nx_live_req_gain = gain;
+		nx_live_req_pending = true;
+		lck_mtx_unlock(&nx_live_exp_lock);
+		return 0;
+	}
+	case REDWOOD_CAMERA_SENSOR:
+		return (cmd.a == 1u) ? 0 : ENOTSUP;
+	case REDWOOD_CAMERA_FOCUS:
+		return ENOTSUP;
+	case REDWOOD_CAMERA_KEEP: {
+		uint8_t sink[256];
+		uint64_t left = cmd.bytes;
+		while (left > 0u && uio_resid(uio) > 0) {
+			uint64_t chunk = left < sizeof(sink) ? left : sizeof(sink);
+			user_ssize_t rem = uio_resid(uio);
+			if (chunk > (uint64_t)rem) {
+				chunk = (uint64_t)rem;
+			}
+			err = uiomove((caddr_t)sink, (int)chunk, uio);
+			if (err != 0) {
+				return err;
+			}
+			left -= chunk;
+		}
+		return 0;
+	}
+	case REDWOOD_CAMERA_PROFILE:
+		return ENOTSUP;
+	default:
+		return EINVAL;
+	}
+}
+
+static const struct cdevsw nx_live_cdevsw = {
+	.d_open = nx_live_open,
+	.d_close = nx_live_close,
+	.d_read = nx_live_read,
+	.d_write = nx_live_write,
+	.d_ioctl = nx_live_ioctl,
+	.d_stop = eno_stop,
+	.d_reset = eno_reset,
+	.d_select = eno_select,
+	.d_mmap = eno_mmap,
+	.d_strategy = eno_strat,
+	.d_type = 0,
+};
+
+static void
+nx_live_register(void)
+{
+	nx_live_wdog = thread_call_allocate(nx_live_watchdog_cb, NULL);
+	int major = cdevsw_add(-1, &nx_live_cdevsw);
+	if (major < 0 ||
+	    devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666,
+	    "redwood-camera") == NULL) {
+		say("live: /dev/redwood-camera registration FAILED (major=%d)\n", major);
+		return;
+	}
+	nx_live_mode = 1u;
+	say("live: /dev/redwood-camera ready (major=%d, on-demand OV50E40 1280x720 BGGR, active=0 dma_held=0)\n",
+	    major);
+}
+
+/*
  * Shutdown / reboot / panic quiesce (one CPU, interrupts off, no locks, no sleeping, no RPMh):
- * complete no-op when cam_probe=0/1 or Stage 2/3A/3B already powered down cleanly.
+ * complete no-op when cam_probe=0/1 or Stage 2/3A/3B/4 already powered down cleanly.
  * Hook point in osfmk/arm64/loader_return.c: declare beside hakios_dada_audio_quiesce() (L62)
  * and call right after hakios_dada_audio_quiesce() (L539).
  */
@@ -5786,6 +6945,7 @@ void
 hakios_dada_camera_quiesce(void)
 {
 	__atomic_store_n(&cam_quiescing, 1u, __ATOMIC_RELEASE);
+	__atomic_store_n(&nx_live_stop_req, 1u, __ATOMIC_RELEASE);
 	__atomic_store_n(&nx_export_ready, 0u, __ATOMIC_RELEASE);
 	uint32_t s2_act = __atomic_load_n(&s2_hw_active, __ATOMIC_ACQUIRE);
 	uint32_t s3_act = __atomic_load_n(&s3_hw_active, __ATOMIC_ACQUIRE);
@@ -5952,7 +7112,7 @@ sysctl_nx789j_cam_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
     struct sysctl_req *req)
 {
 	static const char *const state_names[] = { "idle", "running", "done", "refused", "aborted" };
-	char buf[640];
+	char buf[768];
 	const char *dev = hakios_soc_device();
 	uint32_t sc = __atomic_load_n(&cam_state_code, __ATOMIC_ACQUIRE);
 	const char *st = sc < (sizeof(state_names) / sizeof(state_names[0])) ? state_names[sc] : "unknown";
@@ -5966,6 +7126,7 @@ sysctl_nx789j_cam_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	    "s3a_tpg=0x%x s3a_csid=0x%x s3a_vfe=0x%x s3a_frames=%u s3a_nz=%u s3a_bars=%u "
 	    "s3a_fnv=0x%08x s3a_sf=0x%x s3a_ok=%u s3a_err=%u "
 	    "s3b_ok=%u s3b_pat_frames=%u s3b_scene_frames=%u s3b_fnv=0x%08x s3b_err=%u "
+	    "live=%u live_on=%u live_frames=%llu live_err=%u live_rearm=%u live_wdog=%u dma_held=%u "
 	    "active=%u q=%u",
 	    dev != NULL ? dev : "unknown", cam_probe_mode, st,
 	    s1_cmddb_found, s1_pm8010m_cnt,
@@ -5976,6 +7137,8 @@ sysctl_nx789j_cam_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	    s3a_tpgver, s3a_csidver, s3a_vfever, s3a_frames, s3a_nz_pct, s3a_bars,
 	    s3a_fnv, s3a_smmu_fault, s3a_ok, s3a_err,
 	    s3b_ok, s3b_pat_frames, s3b_scene_frames, s3b_fnv, s3b_err,
+	    nx_live_mode, nx_live_streaming ? 1u : 0u, (unsigned long long)nx_live_total_frames,
+	    nx_live_err, nx_live_rearms, nx_live_wdog_trips, __atomic_load_n(&nx_live_dma_held, __ATOMIC_ACQUIRE),
 	    (__atomic_load_n(&s2_hw_active, __ATOMIC_ACQUIRE) |
 	     __atomic_load_n(&s3_hw_active, __ATOMIC_ACQUIRE) |
 	     __atomic_load_n(&s3b_hw_active, __ATOMIC_ACQUIRE) |
@@ -5987,7 +7150,7 @@ sysctl_nx789j_cam_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 
 SYSCTL_PROC(_hw, OID_AUTO, nx789j_cam_stats,
     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
-    NULL, 0, sysctl_nx789j_cam_stats, "A", "NX789J SM8750 camera Stage 1/2/3A/3B probe stats");
+    NULL, 0, sysctl_nx789j_cam_stats, "A", "NX789J SM8750 camera Stage 1/2/3A/3B/4 stats");
 
 void hakios_dada_camera_init(void);
 
@@ -5996,10 +7159,21 @@ hakios_dada_camera_init(void)
 {
 	uint32_t probe = 0;
 	uint32_t level = 0;
+	uint32_t cam_lvl = 0;
 	thread_t thread;
 
 	(void)PE_parse_boot_argn("cam_probe", &probe, sizeof(probe));
 	(void)PE_parse_boot_argn("dadacam", &level, sizeof(level));
+	(void)PE_parse_boot_argn("cam", &cam_lvl, sizeof(cam_lvl));
+	if (probe == 0u && hakios_soc_is_sm8750() && cam_lvl >= 5u) {
+		/*
+		 * Stage 4 on-demand live streaming (`cam=5`, no `cam_probe`):
+		 * registers /dev/redwood-camera ONLY; zero hardware power-up,
+		 * zero MMIO writes, zero DMA allocation at boot (active=0 dma_held=0).
+		 */
+		nx_live_register();
+		return;
+	}
 	if (probe == 0 && level == 0) {
 		return;
 	}

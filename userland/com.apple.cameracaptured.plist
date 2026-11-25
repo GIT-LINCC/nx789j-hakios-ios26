@@ -33,6 +33,8 @@
 	<array>
 		<string>/usr/libexec/cameracaptured</string>
 	</array>
+	<key>StandardErrorPath</key>
+	<string>/tmp/cameracaptured.log</string>
 	<key>ThrottleInterval</key>
 	<integer>5</integer>
 	<key>UserName</key>

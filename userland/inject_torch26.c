@@ -1,34 +1,41 @@
 /*
- * libredwood-torch26.dylib: iOS 26 (23G90) cameracaptured FigFlashlight bridge -> /dev/redwood-torch.
+ * libredwood-torch26.dylib: iOS 26 (23G90 / V53 / iPhone18,1) cameracaptured & deferredmediad bridge
+ * for NX789J (SM8750):
  *
- * Verified against iOS 26 (23G90) CMCapture.framework (0x1ae946000) disassembly:
- *   - com.apple.coremedia.flashlight is served by /usr/libexec/cameracaptured (_FigFlashlightServerStart).
- *   - FigFlashlight calls +[BWFigCaptureDeviceVendor sharedCaptureDeviceVendor] from 3 code regions:
- *       1) 0x1ae9849e0..0x1ae984c00 (flashlight_videoDeviceAvailabilityListener_block_invoke)
- *       2) 0x1ae986080..0x1ae986240 (flashlight_teardownDevice)
- *       3) 0x1aead3c00..0x1aead4650 (flashlight_IsAvailable / _NotifyForCurrentState / _setupDevice / _createDeviceAndStream)
- *   - Exact iOS 26 selectors invoked on BWFigCaptureDeviceVendor & BWFigCaptureStream:
- *       Vendor:
- *         - isActiveDefaultDeviceAvailableToFlashlight: (B@:@)
- *         - registerClientWithPID:clientDescription:clientPriority:canStealFromClientsWithSamePriority:
- *             deviceSharingWithOtherClientsAllowed:clientType:deviceAvailabilityChangedHandler: (i@:i@iBBi@)
- *         - copyDeviceForClient:informClientWhenDeviceAvailableAgain:error: (@@:iB^i)
- *         - copyStreamWithoutControlFromDevice:position:deviceType:error: (@@:@ii^i)
- *         - takeBackDevice:forClient:informClientWhenDeviceAvailableAgain:prefersDeviceInvalidatedImmediately: (v@:@iBB)
- *         - unregisterClient: (v@:i)
- *       Stream:
- *         - supportedProperties (@@:)
- *         - setProperty:value: (i@:@@)   [handles CFSTR("TorchLevel") float 0..1 -> uint32_t 0..1000]
- *         - getProperty:error: / getPropertyIfSupported:error: (@@:@^i)
- *
- * Also neutralizes +[BWCoreImageFilterRenderer prewarmPortraitFilterVersion:semanticStyleFilters:]
- * and removes Metal device from cameracaptured (unless mediamtl=1) so missing AppleCVAPhoto
- * cvadepth-iOS.metallib never crashes cameracaptured on startup.
+ *   1. Camera (/dev/redwood-camera): supplies redwood_camera_device_create (camera_device.c) to
+ *      BWFigCaptureDeviceVendor so AVFoundation / Camera.app discover the Back Wide OV50E40 camera,
+ *      stream live NV12 preview frames, and capture still photos (HEIC via VCPHEVC software encoder
+ *      or JPEG) with Path B1 CPU-only GNR passthrough (stillImageNoiseReductionAndFusionScheme=1).
+ *   2. Flashlight (/dev/redwood-torch):
+ *      - When /dev/redwood-camera is present: BWFigCaptureDeviceVendor serves the Back Camera stream
+ *        whose ReadWrite "TorchLevel" property directly controls /dev/redwood-torch without powering
+ *        on the camera sensor.
+ *      - When /dev/redwood-camera is absent (e.g. cam=0): 100% preserves the verified 23G90
+ *        RedwoodFlashlightVendor26 (6 iOS 26 selectors) + RedwoodFlashlightStream26 (4 selectors)
+ *        fallback matched against FigFlashlight's exact 3 unslid code regions.
+ *   3. Stability, Metal & compression alignment (Path B1):
+ *      - Leaves Metal enabled inside cameracaptured by default (matching upstream iola1999@ed1b53d6,
+ *        opt-out via boot-arg mediamtl=0) because 23G90 FigCapturePreviewSinkPipeline unconditionally
+ *        requires +[FigMetalContext metalDevice] + newCommandQueue before connecting _previewOutput
+ *        (returning 0 with an unwired pipeline when nil, which leaves [_previewOutput videoFormat]==nil
+ *        and triggers NSInternalInconsistencyException in allocateOrReuseBufferPoolsFromSourceNode:).
+ *      - Still skips FigCapturePreloadShaders() at cameracaptured startup (unless campreload=1) so
+ *        idle boot and flashlight use zero GPU buffers/shaders.
+ *      - Aligns CMCapture's 4 hardcoded V53 compression capability flags to 0 when CoreVideo has
+ *        no compressed pixel format descriptions ('&xf2').
+ *      - Registers Apple's software HEVC encoder (VCPHEVC.videocodec) with VideoToolbox for 'hvc1'.
+ *      - Neutralizes VIS stabilization, mic-absent 'nope' errors, portrait shader prewarm, >1 still
+ *        quality prioritization (no multi-frame SIS bracket), and BWGNRNode Metal dependency.
  */
 #include <CoreFoundation/CoreFoundation.h>
+#include <CoreMedia/CoreMedia.h>
+#include <CoreVideo/CoreVideo.h>
+#include <IOSurface/IOSurfaceRef.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <mach/mach_time.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <pthread.h>
@@ -37,14 +44,53 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+
+#define STRIP_FN(p) ((uintptr_t)ptrauth_strip((void *)(p), ptrauth_key_function_pointer))
+#define REDWOOD_LOG_CAP_BYTES (256u * 1024u)
+
+static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
+static size_t g_log_bytes;
+static int g_log_file_fd = -2; /* -2 uninitialized, -1 unavailable/unused, >=0 fallback file */
+
+void redwood_media_log_line(const char *buf, size_t len);
+
+void
+redwood_media_log_line(const char *buf, size_t len)
+{
+	if (buf == NULL || len == 0) {
+		return;
+	}
+	pthread_mutex_lock(&g_log_lock);
+	if (g_log_bytes >= REDWOOD_LOG_CAP_BYTES) {
+		pthread_mutex_unlock(&g_log_lock);
+		return;
+	}
+	if (g_log_file_fd == -2) {
+		struct stat st;
+		if (fstat(2, &st) == 0 && S_ISREG(st.st_mode)) {
+			/* launchd StandardErrorPath already points fd 2 at /tmp/cameracaptured.log */
+			g_log_file_fd = -1;
+		} else {
+			g_log_file_fd = open("/tmp/cameracaptured.log", O_WRONLY | O_CREAT | O_APPEND, 0666);
+		}
+	}
+	(void)write(2, buf, len);
+	if (g_log_file_fd >= 0) {
+		(void)write(g_log_file_fd, buf, len);
+	}
+	g_log_bytes += len;
+	pthread_mutex_unlock(&g_log_lock);
+}
 
 static void
 say(const char *format, ...)
 {
-	char line[256];
+	char line[320];
 	va_list ap;
 	int n;
 
@@ -55,7 +101,7 @@ say(const char *format, ...)
 		n = (int)sizeof(line) - 1;
 	}
 	if (n > 0) {
-		(void)write(2, line, (size_t)n);
+		redwood_media_log_line(line, (size_t)n);
 	}
 }
 
@@ -69,13 +115,23 @@ say(const char *format, ...)
 extern bool _os_feature_enabled_impl(const char *domain, const char *feature);
 extern id MTLCreateSystemDefaultDevice(void);
 extern int FigCapturePreloadShaders(void);
+extern OSStatus redwood_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, void **out);
 
 static bool metal_left_alone;
+static bool preload_shaders_allowed;
+
+static bool
+in_cameracaptured(void)
+{
+	const char *name = getprogname();
+
+	return name != NULL && strcmp(name, "cameracaptured") == 0;
+}
 
 static int
 my_FigCapturePreloadShaders(void)
 {
-	if (!metal_left_alone) {
+	if (!preload_shaders_allowed && in_cameracaptured()) {
 		say("torch26: skipped FigCapturePreloadShaders()\n");
 		return 0;
 	}
@@ -97,12 +153,27 @@ DYLD_INTERPOSE(my_os_feature_enabled_impl, _os_feature_enabled_impl)
 static id
 my_MTLCreateSystemDefaultDevice(void)
 {
-	if (!metal_left_alone) {
+	if (!metal_left_alone && in_cameracaptured()) {
 		return NULL;
 	}
 	return MTLCreateSystemDefaultDevice();
 }
 DYLD_INTERPOSE(my_MTLCreateSystemDefaultDevice, MTLCreateSystemDefaultDevice)
+
+static void *
+my_dlopen(const char *path, int mode)
+{
+	if (!metal_left_alone && in_cameracaptured() && path != NULL && strstr(path, "RedwoodMetal") != NULL) {
+		static bool said;
+		if (!said) {
+			said = true;
+			say("redwood: media: blocked dlopen(%s) in cameracaptured (Path B1; mediamtl=1 to allow)\n", path);
+		}
+		return NULL;
+	}
+	return dlopen(path, mode);
+}
+DYLD_INTERPOSE(my_dlopen, dlopen)
 
 static bool
 boot_arg(const char *needle)
@@ -116,7 +187,8 @@ boot_arg(const char *needle)
 	return strstr(args, needle) != NULL;
 }
 
-/* Unslid _FigFlashlightCreate in iOS 26 (23G90) CMCapture.framework */
+/* ---- Flashlight fallback (exact verified 23G90 CMCapture.framework addresses & selectors) ---------- */
+
 #define FIG_FLASHLIGHT_CREATE_UNSLID 0x1aead35e4UL
 
 static const struct { uintptr_t from, to; } flashlight_code[] = {
@@ -126,10 +198,12 @@ static const struct { uintptr_t from, to; } flashlight_code[] = {
 };
 
 static int torch_fd = -1;
+static bool camera_present;
 static uintptr_t cm_slide;
 static bool cm_slide_known;
 static Class vendor_class, device_class, stream_class;
 static IMP original_shared_vendor;
+static IMP original_shared_vendor_with_func;
 static unsigned torch_said;
 
 static void
@@ -140,7 +214,7 @@ resolve_cm_slide(void)
 	}
 	void *sym = dlsym(RTLD_DEFAULT, "FigFlashlightCreate");
 	if (sym != NULL) {
-		uintptr_t addr = (uintptr_t)ptrauth_strip(sym, ptrauth_key_function_pointer);
+		uintptr_t addr = STRIP_FN(sym);
 		cm_slide = addr - FIG_FLASHLIGHT_CREATE_UNSLID;
 		cm_slide_known = true;
 		say("torch26: CMCapture slide=%#lx (FigFlashlightCreate=%#lx)\n",
@@ -165,17 +239,67 @@ flashlight_set(uint32_t level)
 	}
 }
 
+/* +[BWFigCaptureDeviceVendor sharedCaptureDeviceVendorWithDefaultDeviceCreateFunction:] */
+static id
+shared_vendor_with_func(id self, SEL selector, void *func)
+{
+	if (!camera_present && access("/dev/redwood-camera", F_OK) == 0) {
+		camera_present = true;
+		say("redwood: media: camera device node appeared (/dev/redwood-camera)\n");
+	}
+	if (func == NULL && camera_present) {
+		func = (void *)redwood_camera_device_create;
+		say("redwood: media: supplying redwood_camera_device_create to sharedCaptureDeviceVendor\n");
+	}
+	return ((id (*)(id, SEL, void *))original_shared_vendor_with_func)(self, selector, func);
+}
+
 /* +[BWFigCaptureDeviceVendor sharedCaptureDeviceVendor] */
 static id
 shared_vendor(id self, SEL selector)
 {
 	void *ra = ptrauth_strip(__builtin_return_address(0), ptrauth_key_return_address);
-	id vendor = original_shared_vendor ? ((id (*)(id, SEL))original_shared_vendor)(self, selector) : NULL;
-	static id ours;
+	static id ours, camera_vendor;
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 
+	if (!camera_present && access("/dev/redwood-camera", F_OK) == 0) {
+		camera_present = true;
+		say("redwood: media: camera device node appeared (/dev/redwood-camera)\n");
+	}
+	if (camera_present && original_shared_vendor_with_func != NULL) {
+		return shared_vendor_with_func(self,
+		    sel_registerName("sharedCaptureDeviceVendorWithDefaultDeviceCreateFunction:"),
+		    (void *)redwood_camera_device_create);
+	}
+
+	id vendor = original_shared_vendor ? ((id (*)(id, SEL))original_shared_vendor)(self, selector) : NULL;
 	if (vendor != NULL) {
 		return vendor;
 	}
+	if (camera_present) {
+		pthread_mutex_lock(&lock);
+		if (camera_vendor == NULL) {
+			Class vcls = objc_getClass("BWFigCaptureDeviceVendor");
+			id made = ((id (*)(Class, SEL))objc_msgSend)(vcls, sel_registerName("alloc"));
+
+			if (class_getInstanceMethod(vcls, sel_registerName("initWithDeviceCreateFunction:")) != NULL) {
+				camera_vendor = ((id (*)(id, SEL, void *))objc_msgSend)(made,
+				    sel_registerName("initWithDeviceCreateFunction:"),
+				    (void *)redwood_camera_device_create);
+			} else if (class_getInstanceMethod(vcls,
+			    sel_registerName("initWithDefaultDeviceCreateFunction:cmioExtensionDeviceCreateFunction:")) != NULL) {
+				camera_vendor = ((id (*)(id, SEL, void *, void *))objc_msgSend)(made,
+				    sel_registerName("initWithDefaultDeviceCreateFunction:cmioExtensionDeviceCreateFunction:"),
+				    (void *)redwood_camera_device_create, NULL);
+			}
+			say("redwood: media: camera device vendor %s\n",
+			    camera_vendor != NULL ? "created (camera_device.c)" : "FAILED");
+		}
+		pthread_mutex_unlock(&lock);
+		return camera_vendor;
+	}
+
+	/* Camera absent: exact 23G90 FigFlashlight fallback */
 	if (torch_fd < 0) {
 		torch_fd = open("/dev/redwood-torch", O_WRONLY);
 	}
@@ -283,9 +407,542 @@ fl_stream_set_prop(__unused id self, __unused SEL selector, id key, id value)
 	return 0;
 }
 
+/* ---- CMCapture pipeline hooks (FigPulseGenerator, Metal Path B1, VIS, audio, GNR, diagnostics) ----- */
+
+/*
+ * On 23G90 (V53), cameracaptured carries com.apple.private.master-sync-generator.user-access, so
+ * +[FigPulseGenerator isSupported] returns YES and -[FigPulseGenerator init] calls AppleMSG
+ * _MSGCreate(1, 0) -> MSGController::MSGController(), which throws an uncaught C++ exception
+ * ("Failed to Instantiate MSGController") and aborts when AppleMSGKext is absent.
+ */
+static BOOL
+pulse_gen_is_supported(__unused id self, __unused SEL selector)
+{
+	return NO;
+}
+
+static id
+pulse_gen_shared_instance(__unused id self, __unused SEL selector)
+{
+	return nil;
+}
+
+static id
+pulse_gen_init(id self, __unused SEL selector)
+{
+	if (self != nil) {
+		((void (*)(id, SEL))objc_msgSend)(self, sel_registerName("release"));
+	}
+	return nil;
+}
+
+/*
+ * Block RedwoodMetal.bundle before Metal.framework ever dlopens it inside cameracaptured (Path B1).
+ * Because dyld add_image fires before libobjc registers classes from a dynamically loaded bundle,
+ * intercepting NSBundle (+bundleWithPath:, -loadAndReturnError:, -principalClass) plus dlopen
+ * stops RedwoodMetal / Turnip / metal2vulkan-room from loading at all (unless mediamtl=1).
+ */
+static IMP original_bundle_with_path;
+static IMP original_bundle_load_err;
+static IMP original_bundle_principal;
+
+static bool
+nsstr_has_redwood_metal(id obj)
+{
+	char buf[256];
+
+	if (obj == nil || CFGetTypeID((CFTypeRef)obj) != CFStringGetTypeID()) {
+		return false;
+	}
+	return CFStringGetCString((CFStringRef)obj, buf, sizeof(buf), kCFStringEncodingUTF8) &&
+	    strstr(buf, "RedwoodMetal") != NULL;
+}
+
+static bool
+bundle_is_redwood_metal(id bundle)
+{
+	if (bundle == nil) {
+		return false;
+	}
+	id path = ((id (*)(id, SEL))objc_msgSend)(bundle, sel_registerName("bundlePath"));
+	return nsstr_has_redwood_metal(path);
+}
+
+static id
+hook_bundle_with_path(id self, SEL selector, id path)
+{
+	if (!metal_left_alone && in_cameracaptured() && nsstr_has_redwood_metal(path)) {
+		static bool said;
+		if (!said) {
+			said = true;
+			say("redwood: media: blocked +[NSBundle bundleWithPath:RedwoodMetal] in cameracaptured (Path B1)\n");
+		}
+		return nil;
+	}
+	return ((id (*)(id, SEL, id))original_bundle_with_path)(self, selector, path);
+}
+
+static BOOL
+hook_bundle_load_err(id self, SEL selector, id *error)
+{
+	if (!metal_left_alone && in_cameracaptured() && bundle_is_redwood_metal(self)) {
+		static bool said;
+		if (!said) {
+			said = true;
+			say("redwood: media: blocked -[NSBundle loadAndReturnError:] for RedwoodMetal in cameracaptured (Path B1)\n");
+		}
+		if (error != NULL) {
+			*error = nil;
+		}
+		return NO;
+	}
+	return ((BOOL (*)(id, SEL, id *))original_bundle_load_err)(self, selector, error);
+}
+
+static Class
+hook_bundle_principal(id self, SEL selector)
+{
+	if (!metal_left_alone && in_cameracaptured() && bundle_is_redwood_metal(self)) {
+		static bool said;
+		if (!said) {
+			said = true;
+			say("redwood: media: blocked -[NSBundle principalClass] for RedwoodMetal in cameracaptured (Path B1)\n");
+		}
+		return Nil;
+	}
+	return ((Class (*)(id, SEL))original_bundle_principal)(self, selector);
+}
+
+static id
+deny_metal_device_init(id self, __unused SEL selector, __unused uint32_t port)
+{
+	static bool said;
+
+	if (!said) {
+		said = true;
+		say("redwood: media: suppressed NativeAdrenoMetalDevice in cameracaptured (Path B1; mediamtl=1 to allow)\n");
+	}
+	if (self != nil) {
+		((void (*)(id, SEL))objc_msgSend)(self, sel_registerName("release"));
+	}
+	return nil;
+}
+
 static void
 noop_prewarm(__unused id self, __unused SEL selector, __unused int version, __unused BOOL styles)
 {
+}
+
+static int
+video_stabilization_method(__unused id self, __unused SEL selector)
+{
+	return 0;
+}
+
+static int
+video_stabilization_type(__unused id self, __unused SEL selector)
+{
+	return 0;
+}
+
+#define ERROR_NO_SUCH_THING 1852797029 /* 'nope' */
+
+static IMP original_audio_source_start;
+
+static BOOL
+audio_source_start(id self, SEL selector, id *error)
+{
+	BOOL started = ((BOOL (*)(id, SEL, id *))original_audio_source_start)(self, selector, error);
+	id made = error != NULL ? *error : NULL;
+	static bool said;
+
+	if (started || made == NULL || ((long (*)(id, SEL))objc_msgSend)(made, sel_registerName("code")) != ERROR_NO_SUCH_THING) {
+		return started;
+	}
+	*error = NULL;
+	if (!said) {
+		said = true;
+		say("redwood: media: no capture audio HAL ('nope'): continuing camera graph without mic\n");
+	}
+	return YES;
+}
+
+static IMP original_quality_prioritization;
+
+static int
+quality_prioritization(id self, SEL selector)
+{
+	int asked = ((int (*)(id, SEL))original_quality_prioritization)(self, selector);
+	static bool said;
+
+	if (asked > 1 && !said) {
+		said = true;
+		say("redwood: media: clamping still qualityPrioritization %d -> 1 (speed / single-frame)\n", asked);
+	}
+	return asked > 1 ? 1 : asked;
+}
+
+/*
+ * Path B1: legacy FigSampleBufferProcessor nodes (BWGNRNode, BWHDRNode, BWSISNode) rely on
+ * GNR/HDR/SIS VideoProcessors bundles absent on 23G90 (V53). BWHDRNode::_setupSampleBufferProcessor
+ * (CMCapture+0x4fa420) dereferences CMBaseObjectGetVTable(NULL)->baseClass (SIGSEGV far=8) during
+ * background deferredPrepare. Skip _setupSampleBufferProcessor by calling only BWNode's super
+ * prepareForCurrentConfigurationToBecomeLive, and pass still buffers straight downstream.
+ */
+static void
+sbp_node_prepare(id self, SEL selector)
+{
+	Class super_cls = self != nil ? class_getSuperclass(object_getClass(self)) : Nil;
+	Method m = super_cls != Nil ? class_getInstanceMethod(super_cls, selector) : NULL;
+	IMP super_imp = m != NULL ? method_getImplementation(m) : NULL;
+	static unsigned log_cnt;
+
+	if (log_cnt < 12) {
+		log_cnt++;
+		say("redwood: media: -[%s prepareForCurrentConfigurationToBecomeLive] super-only (Path B1)\n",
+		    self != nil ? object_getClassName(self) : "nil");
+	}
+	if (super_imp != NULL) {
+		((void (*)(id, SEL))super_imp)(self, selector);
+	}
+}
+
+static void
+sbp_node_render(id self, __unused SEL selector, void *sample_buffer, __unused id input)
+{
+	id output = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("output"));
+	static unsigned log_cnt;
+
+	if (log_cnt < 8) {
+		log_cnt++;
+		say("redwood: media: %s passthrough active (Path B1)\n",
+		    self != nil ? object_getClassName(self) : "nil");
+	}
+	if (output != nil) {
+		((void (*)(id, SEL, void *))objc_msgSend)(output, sel_registerName("emitSampleBuffer:"), sample_buffer);
+	}
+}
+
+static bool
+is_node(id node, const char *name)
+{
+	return node != nil && strcmp(object_getClassName(node), name) == 0;
+}
+
+static void
+time_photo_encoder(id output, CMSampleBufferRef sample_buffer)
+{
+	CVImageBufferRef image = CMSampleBufferGetImageBuffer(sample_buffer);
+	CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sample_buffer);
+	id node = ((id (*)(id, SEL))objc_msgSend)(output, sel_registerName("node"));
+	static uint64_t began;
+	static mach_timebase_info_data_t timebase;
+
+	if (is_node(node, "BWPhotoEncoderNode")) {
+		if (began != 0) {
+			if (timebase.denom == 0) {
+				mach_timebase_info(&timebase);
+			}
+			size_t blk_len = block != NULL ? CMBlockBufferGetDataLength(block) : 0;
+			size_t w = image != NULL ? CVPixelBufferGetWidth(image) : 0;
+			size_t h = image != NULL ? CVPixelBufferGetHeight(image) : 0;
+			say("redwood: media: photo (%zux%zu, block=%zu B) encoded in %.0f ms\n",
+			    w, h, blk_len,
+			    (double)(mach_absolute_time() - began) * timebase.numer / timebase.denom / 1e6);
+		}
+		began = 0;
+		return;
+	}
+	if (image == NULL || CVPixelBufferGetWidth(image) < 1000) {
+		return;
+	}
+	id connection = ((id (*)(id, SEL))objc_msgSend)(output, sel_registerName("connection"));
+	id input = connection != nil ? ((id (*)(id, SEL))objc_msgSend)(connection, sel_registerName("input")) : nil;
+	if (input != nil && is_node(((id (*)(id, SEL))objc_msgSend)(input, sel_registerName("node")), "BWPhotoEncoderNode")) {
+		began = mach_absolute_time();
+	}
+}
+
+static IMP original_emit_sample_buffer;
+static IMP original_emit_node_error;
+static IMP original_ms_configure;
+static IMP original_ms_allocate_pools;
+static IMP original_ms_prepare;
+static IMP original_ms_start;
+static IMP original_graph_commit;
+static IMP original_graph_start;
+
+static BOOL
+graph_commit(id self, SEL selector, int64_t config_id, id *error)
+{
+	BOOL ok = ((BOOL (*)(id, SEL, int64_t, id *))original_graph_commit)(self, selector, config_id, error);
+	static unsigned log_cnt;
+	if (!ok || log_cnt < 8) {
+		log_cnt++;
+		id err = (error != NULL) ? *error : nil;
+		long code = 0;
+		const char *desc = "nil";
+		char buf[160] = "nil";
+		if (err != nil) {
+			code = ((long (*)(id, SEL))objc_msgSend)(err, sel_registerName("code"));
+			CFStringRef d = CFCopyDescription((CFTypeRef)err);
+			if (d != NULL) {
+				if (CFStringGetCString(d, buf, sizeof(buf), kCFStringEncodingUTF8)) {
+					desc = buf;
+				}
+				CFRelease(d);
+			}
+		}
+		say("redwood: media: -[BWGraph commitConfigurationWithID:%lld error:] -> %d code=%ld err=%s\n",
+		    (long long)config_id, (int)ok, code, desc);
+	}
+	return ok;
+}
+
+static BOOL
+graph_start(id self, SEL selector, id *error)
+{
+	BOOL ok = ((BOOL (*)(id, SEL, id *))original_graph_start)(self, selector, error);
+	static unsigned log_cnt;
+	if (!ok || log_cnt < 16) {
+		log_cnt++;
+		id err = (error != NULL) ? *error : nil;
+		long code = 0;
+		const char *desc = "nil";
+		char buf[160] = "nil";
+		if (err != nil) {
+			code = ((long (*)(id, SEL))objc_msgSend)(err, sel_registerName("code"));
+			CFStringRef d = CFCopyDescription((CFTypeRef)err);
+			if (d != NULL) {
+				if (CFStringGetCString(d, buf, sizeof(buf), kCFStringEncodingUTF8)) {
+					desc = buf;
+				}
+				CFRelease(d);
+			}
+		}
+		say("redwood: media: -[BWGraph start:] -> %d code=%ld err=%s\n", (int)ok, code, desc);
+	}
+	return ok;
+}
+
+static int
+ms_configure(id self, SEL selector, id *error)
+{
+	int err = ((int (*)(id, SEL, id *))original_ms_configure)(self, selector, error);
+	say("redwood: media: -[BWMultiStreamCameraSourceNode configure:] -> %d\n", err);
+	return err;
+}
+
+static int
+pf_ch(uint32_t pf, unsigned shift)
+{
+	unsigned c = (pf >> shift) & 0xffu;
+	return (c >= 0x20u && c <= 0x7eu) ? (int)c : '.';
+}
+
+static int
+ms_allocate_pools(id self, SEL selector, id node)
+{
+	static unsigned log_cnt;
+	if (log_cnt < 8 && self != nil) {
+		log_cnt++;
+		id pout = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("previewOutput"));
+		id pconn = pout != nil ? ((id (*)(id, SEL))objc_msgSend)(pout, sel_registerName("connection")) : nil;
+		id vfmt = pout != nil ? ((id (*)(id, SEL))objc_msgSend)(pout, sel_registerName("videoFormat")) : nil;
+		uint32_t pf = vfmt != nil ? ((uint32_t (*)(id, SEL))objc_msgSend)(vfmt, sel_registerName("pixelFormat")) : 0;
+		unsigned long pw = vfmt != nil ? ((unsigned long (*)(id, SEL))objc_msgSend)(vfmt, sel_registerName("width")) : 0;
+		unsigned long ph = vfmt != nil ? ((unsigned long (*)(id, SEL))objc_msgSend)(vfmt, sel_registerName("height")) : 0;
+		say("redwood: media: ms_allocate_pools previewOut=%p conn=%p fmt=0x%08x (%c%c%c%c %lux%lu)\n",
+		    (void *)pout, (void *)pconn, pf,
+		    pf_ch(pf, 24), pf_ch(pf, 16), pf_ch(pf, 8), pf_ch(pf, 0), pw, ph);
+	}
+	int err = ((int (*)(id, SEL, id))original_ms_allocate_pools)(self, selector, node);
+	say("redwood: media: -[BWMultiStreamCameraSourceNode allocateOrReuseBufferPoolsFromSourceNode:] -> %d\n", err);
+	return err;
+}
+
+static void
+ms_prepare(id self, SEL selector)
+{
+	say("redwood: media: -[BWMultiStreamCameraSourceNode prepareForCurrentConfigurationToBecomeLive] begin\n");
+	((void (*)(id, SEL))original_ms_prepare)(self, selector);
+	say("redwood: media: -[BWMultiStreamCameraSourceNode prepareForCurrentConfigurationToBecomeLive] done\n");
+}
+
+static BOOL
+ms_start(id self, SEL selector, id *error)
+{
+	BOOL ok = ((BOOL (*)(id, SEL, id *))original_ms_start)(self, selector, error);
+	say("redwood: media: -[BWMultiStreamCameraSourceNode start:] -> %d\n", (int)ok);
+	return ok;
+}
+
+static void
+emit_sample_buffer(id self, SEL selector, CMSampleBufferRef sample_buffer)
+{
+	static bool said_null;
+	static unsigned emit_trace_count;
+	static unsigned preview_trace_count;
+
+	if (sample_buffer == NULL) {
+		if (!said_null) {
+			said_null = true;
+			say("redwood: media: dropping NULL sample buffer (silent audio source)\n");
+		}
+		return;
+	}
+	id node = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("node"));
+	BOOL still = is_node(node, "BWStillImageCoordinatorNode") ||
+	    is_node(node, "BWPhotonicEngineNode") || is_node(node, "BWPhotoEncoderNode");
+	BOOL preview_src = NO;
+	unsigned preview_seq = 0;
+	if (is_node(node, "BWMultiStreamCameraSourceNode")) {
+		preview_seq = ++preview_trace_count;
+		preview_src = (preview_seq <= 3 || preview_seq == 15 || preview_seq == 45);
+	}
+	if ((still && emit_trace_count < 32) || preview_src) {
+		unsigned seq = still ? ++emit_trace_count : preview_seq;
+		CVImageBufferRef img = CMSampleBufferGetImageBuffer(sample_buffer);
+		CMBlockBufferRef bb = CMSampleBufferGetDataBuffer(sample_buffer);
+		unsigned surf = 0, lum = 0;
+		int lum_ok = -1;
+		IOSurfaceRef sf = img != NULL ? CVPixelBufferGetIOSurface(img) : NULL;
+
+		if (sf != NULL) {
+			surf = IOSurfaceGetID(sf);
+		}
+		if (img != NULL && CVPixelBufferLockBaseAddress(img, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess) {
+			size_t w = CVPixelBufferGetWidth(img), h = CVPixelBufferGetHeight(img);
+			uint32_t fmt = CVPixelBufferGetPixelFormatType(img);
+			const uint8_t *base = NULL;
+			size_t stride = 0;
+
+			if (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+			    fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
+				base = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(img, 0);
+				stride = CVPixelBufferGetBytesPerRowOfPlane(img, 0);
+				if (base != NULL && w >= 16 && h >= 16 && stride >= w) {
+					size_t sx = w / 16, sy = h / 16;
+					for (unsigned i = 0; i < 64; i++) {
+						size_t x = (w / 4) + (i % 8) * sx;
+						size_t y = (h / 4) + (i / 8) * sy;
+						lum += base[y * stride + x];
+					}
+					lum /= 64;
+					lum_ok = 1;
+				}
+			}
+			CVPixelBufferUnlockBaseAddress(img, kCVPixelBufferLock_ReadOnly);
+		}
+		say("redwood: media: emit %s img=%zux%zu blk=%zu lum=%d:%u surf=%u seq=%u\n",
+		    object_getClassName(node),
+		    img != NULL ? CVPixelBufferGetWidth(img) : 0,
+		    img != NULL ? CVPixelBufferGetHeight(img) : 0,
+		    bb != NULL ? CMBlockBufferGetDataLength(bb) : 0,
+		    lum_ok, lum, surf, seq);
+	}
+	time_photo_encoder(self, sample_buffer);
+	((void (*)(id, SEL, CMSampleBufferRef))original_emit_sample_buffer)(self, selector, sample_buffer);
+}
+
+static void
+emit_node_error(id self, SEL selector, id nodeError)
+{
+	static unsigned err_trace_count;
+
+	if (err_trace_count < 32) {
+		err_trace_count++;
+		id node = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("node"));
+		int code = 0;
+		if (nodeError != nil &&
+		    ((BOOL (*)(id, SEL, SEL))objc_msgSend)(nodeError, sel_registerName("respondsToSelector:"),
+		        sel_registerName("errorCode"))) {
+			code = ((int (*)(id, SEL))objc_msgSend)(nodeError, sel_registerName("errorCode"));
+		}
+		say("redwood: media: emitNodeError node=%s code=%d\n",
+		    node != nil ? object_getClassName(node) : "nil", code);
+	}
+	if (original_emit_node_error != NULL) {
+		((void (*)(id, SEL, id))original_emit_node_error)(self, selector, nodeError);
+	}
+}
+
+/* Register Apple's software HEVC encoder in VCPHEVC.videocodec with VideoToolbox for HEIC still encoding. */
+static void
+register_hevc_encoder(void)
+{
+	void *codec = dlopen("/System/Library/VideoCodecs/VCPHEVC.videocodec", RTLD_NOW | RTLD_LOCAL);
+	void *vt = dlopen("/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox", RTLD_NOW | RTLD_GLOBAL);
+	void *create = codec != NULL ? dlsym(codec, "HEVCVideoEncoder_CreateInstance") : NULL;
+	int (*reg_fn)(uint32_t, CFDictionaryRef, void *) = vt != NULL ? dlsym(vt, "VTRegisterVideoEncoderWithInfo") : NULL;
+	CFStringRef *id_key = vt != NULL ? dlsym(vt, "kVTVideoEncoderList_EncoderID") : NULL;
+	CFStringRef *name_key = vt != NULL ? dlsym(vt, "kVTVideoEncoderList_EncoderName") : NULL;
+	CFStringRef *hw_key = vt != NULL ? dlsym(vt, "kVTVideoEncoderList_IsHardwareAccelerated") : NULL;
+
+	if (create == NULL || reg_fn == NULL || id_key == NULL || name_key == NULL || hw_key == NULL) {
+		say("redwood: media: software HEVC encoder unavailable (%s)\n",
+		    codec == NULL ? "no VCPHEVC.videocodec" :
+		    create == NULL ? "no HEVCVideoEncoder_CreateInstance" : "no VTRegisterVideoEncoderWithInfo");
+		return;
+	}
+	const void *keys[] = { *id_key, *name_key, *hw_key };
+	const void *values[] = { CFSTR("com.apple.videotoolbox.videoencoder.hevc.vcp"),
+		CFSTR("HEVC (VCPHEVC, software)"), kCFBooleanFalse };
+	CFDictionaryRef info = CFDictionaryCreate(NULL, keys, values, 3,
+	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	int status = reg_fn('hvc1', info, create);
+
+	CFRelease(info);
+	say("redwood: media: VCPHEVC software HEVC encoder registered for 'hvc1' (%d)\n", status);
+}
+
+/* Clear CMCapture's 4 hardcoded compression flags when CoreVideo has no compressed pixel formats ('&xf2'). */
+static int
+clear_cmcapture_compression_flag(const char *sym)
+{
+	typedef uint8_t (*cap_fn_t)(void);
+	void *raw = dlsym(RTLD_DEFAULT, sym);
+	if (raw == NULL) {
+		return -1;
+	}
+	cap_fn_t fn = (cap_fn_t)raw;
+	if (fn() == 0) {
+		return 0;
+	}
+	uintptr_t pc = STRIP_FN(raw) + 0x10u;
+	const uint32_t *insns = (const uint32_t *)pc;
+	uint32_t i_adrp = insns[0];
+	uint32_t i_ldrb = insns[1];
+	uint32_t i_ret = insns[2];
+
+	if ((i_adrp & 0x9f00001fu) != 0x90000008u ||
+	    (i_ldrb & 0xffc003ffu) != 0x39400100u ||
+	    i_ret != 0xd65f03c0u) {
+		return -2;
+	}
+	int64_t imm21 = (int64_t)(((i_adrp >> 5) & 0x7ffffu) << 2 | ((i_adrp >> 29) & 0x3u));
+	imm21 = (imm21 << 43) >> 43;
+	uint32_t imm12 = (i_ldrb >> 10) & 0xfffu;
+	uintptr_t addr = (pc & ~(uintptr_t)0xfffu) + (uintptr_t)((uint64_t)imm21 << 12) + imm12;
+	*(volatile uint8_t *)addr = 0;
+	return fn() == 0 ? 1 : -3;
+}
+
+static void
+align_cmcapture_compression_caps(void)
+{
+	CFDictionaryRef d10 = CVPixelFormatDescriptionCreateWithPixelFormatType(
+	    kCFAllocatorDefault, 0x26786632u /* '&xf2' */);
+	if (d10 != NULL) {
+		CFRelease(d10);
+		return;
+	}
+	int r_univ = clear_cmcapture_compression_flag("FigCapturePlatformSupportsUniversalCompression");
+	int r_lossy = clear_cmcapture_compression_flag("FigCapturePlatformSupportsUniversalLossyCompression");
+	int r_h16 = clear_cmcapture_compression_flag("FigCapturePlatformSupportsHTPC16x8Compression");
+	int r_h32 = clear_cmcapture_compression_flag("FigCapturePlatformSupportsHTPC32x4Compression");
+	say("redwood: media: aligned CMCapture compression caps (univ=%d lossy=%d htpc16=%d htpc32=%d)\n",
+	    r_univ, r_lossy, r_h16, r_h32);
 }
 
 struct method_spec {
@@ -332,34 +989,110 @@ register_flashlight_classes(void)
 	stream_class = make_class("RedwoodFlashlightStream26", stream_methods, sizeof(stream_methods) / sizeof(stream_methods[0]));
 }
 
-static bool vendor_hooked, prewarm_hooked;
+static struct replacement {
+	const char *class_name;
+	const char *selector;
+	IMP replacement;
+	IMP *original;
+	bool instance;
+	bool done;
+} replacements[] = {
+	{ "NSBundle", "bundleWithPath:",
+	  (IMP)hook_bundle_with_path, &original_bundle_with_path, false, false },
+	{ "NSBundle", "loadAndReturnError:",
+	  (IMP)hook_bundle_load_err, &original_bundle_load_err, true, false },
+	{ "NSBundle", "principalClass",
+	  (IMP)hook_bundle_principal, &original_bundle_principal, true, false },
+	{ "FigPulseGenerator", "isSupported",
+	  (IMP)pulse_gen_is_supported, NULL, false, false },
+	{ "FigPulseGenerator", "sharedInstance",
+	  (IMP)pulse_gen_shared_instance, NULL, false, false },
+	{ "FigPulseGenerator", "init",
+	  (IMP)pulse_gen_init, NULL, true, false },
+	{ "BWGraph", "commitConfigurationWithID:error:",
+	  (IMP)graph_commit, &original_graph_commit, true, false },
+	{ "BWGraph", "start:",
+	  (IMP)graph_start, &original_graph_start, true, false },
+	{ "BWCoreImageFilterRenderer", "prewarmPortraitFilterVersion:semanticStyleFilters:",
+	  (IMP)noop_prewarm, NULL, false, false },
+	{ "BWFigCaptureDeviceVendor", "sharedCaptureDeviceVendorWithDefaultDeviceCreateFunction:",
+	  (IMP)shared_vendor_with_func, &original_shared_vendor_with_func, false, false },
+	{ "BWFigCaptureDeviceVendor", "sharedCaptureDeviceVendor",
+	  (IMP)shared_vendor, &original_shared_vendor, false, false },
+	{ "BWAudioSourceNode", "start:",
+	  (IMP)audio_source_start, &original_audio_source_start, true, false },
+	{ "FigVideoCaptureConnectionConfiguration", "videoStabilizationMethod",
+	  (IMP)video_stabilization_method, NULL, true, false },
+	{ "FigVideoCaptureConnectionConfiguration", "videoStabilizationType",
+	  (IMP)video_stabilization_type, NULL, true, false },
+	{ "FigCaptureStillImageSettings", "qualityPrioritization",
+	  (IMP)quality_prioritization, &original_quality_prioritization, true, false },
+	{ "BWGNRNode", "prepareForCurrentConfigurationToBecomeLive",
+	  (IMP)sbp_node_prepare, NULL, true, false },
+	{ "BWGNRNode", "renderSampleBuffer:forInput:",
+	  (IMP)sbp_node_render, NULL, true, false },
+	{ "BWHDRNode", "prepareForCurrentConfigurationToBecomeLive",
+	  (IMP)sbp_node_prepare, NULL, true, false },
+	{ "BWHDRNode", "renderSampleBuffer:forInput:",
+	  (IMP)sbp_node_render, NULL, true, false },
+	{ "BWSISNode", "prepareForCurrentConfigurationToBecomeLive",
+	  (IMP)sbp_node_prepare, NULL, true, false },
+	{ "BWSISNode", "renderSampleBuffer:forInput:",
+	  (IMP)sbp_node_render, NULL, true, false },
+	{ "BWNodeOutput", "emitSampleBuffer:",
+	  (IMP)emit_sample_buffer, &original_emit_sample_buffer, true, false },
+	{ "BWNodeOutput", "emitNodeError:",
+	  (IMP)emit_node_error, &original_emit_node_error, true, false },
+	{ "BWMultiStreamCameraSourceNode", "configure:",
+	  (IMP)ms_configure, &original_ms_configure, true, false },
+	{ "BWMultiStreamCameraSourceNode", "allocateOrReuseBufferPoolsFromSourceNode:",
+	  (IMP)ms_allocate_pools, &original_ms_allocate_pools, true, false },
+	{ "BWMultiStreamCameraSourceNode", "prepareForCurrentConfigurationToBecomeLive",
+	  (IMP)ms_prepare, &original_ms_prepare, true, false },
+	{ "BWMultiStreamCameraSourceNode", "start:",
+	  (IMP)ms_start, &original_ms_start, true, false },
+};
+
+static bool metal_init_hooked;
 
 static void
 image_added(__unused const struct mach_header *header, __unused intptr_t image_slide)
 {
 	resolve_cm_slide();
 
-	if (!vendor_hooked) {
-		Class cls = objc_getClass("BWFigCaptureDeviceVendor");
-		if (cls != NULL) {
-			Method m = class_getClassMethod(cls, sel_registerName("sharedCaptureDeviceVendor"));
+	if (!metal_init_hooked && !metal_left_alone && in_cameracaptured()) {
+		Class mcls = objc_getClass("NativeAdrenoMetalDevice");
+		if (mcls != NULL) {
+			Method m = class_getInstanceMethod(mcls, sel_registerName("initWithAcceleratorPort:"));
 			if (m != NULL) {
-				original_shared_vendor = method_setImplementation(m, (IMP)shared_vendor);
-				vendor_hooked = true;
-				say("torch26: hooked +[BWFigCaptureDeviceVendor sharedCaptureDeviceVendor]\n");
+				method_setImplementation(m, (IMP)deny_metal_device_init);
+				metal_init_hooked = true;
+				say("redwood: media: hooked -[NativeAdrenoMetalDevice initWithAcceleratorPort:] -> nil (Path B1)\n");
 			}
 		}
 	}
-	if (!prewarm_hooked) {
-		Class cls = objc_getClass("BWCoreImageFilterRenderer");
-		if (cls != NULL) {
-			Method m = class_getClassMethod(cls, sel_registerName("prewarmPortraitFilterVersion:semanticStyleFilters:"));
-			if (m != NULL) {
-				method_setImplementation(m, (IMP)noop_prewarm);
-				prewarm_hooked = true;
-				say("torch26: skipped +[BWCoreImageFilterRenderer prewarmPortraitFilterVersion:semanticStyleFilters:]\n");
-			}
+
+	for (size_t i = 0; i < sizeof(replacements) / sizeof(replacements[0]); i++) {
+		struct replacement *r = &replacements[i];
+		if (r->done) {
+			continue;
 		}
+		Class cls = objc_getClass(r->class_name);
+		if (cls == NULL) {
+			continue;
+		}
+		Method m = r->instance ? class_getInstanceMethod(cls, sel_registerName(r->selector)) :
+		    class_getClassMethod(cls, sel_registerName(r->selector));
+		IMP orig = m != NULL ? method_getImplementation(m) : NULL;
+		if (orig == NULL) {
+			continue;
+		}
+		r->done = true;
+		if (r->original != NULL) {
+			*r->original = orig;
+		}
+		method_setImplementation(m, r->replacement);
+		say("redwood: media: hooked %c[%s %s]\n", r->instance ? '-' : '+', r->class_name, r->selector);
 	}
 }
 
@@ -369,12 +1102,47 @@ redwood_torch26_init(void)
 {
 	const char *name = getprogname();
 
-	if (name == NULL || strcmp(name, "cameracaptured") != 0) {
+	if (name == NULL || (strcmp(name, "cameracaptured") != 0 &&
+	    strcmp(name, "mediaserverd") != 0 &&
+	    strcmp(name, "deferredmediad") != 0)) {
 		return;
 	}
-	metal_left_alone = boot_arg("mediamtl=1");
+	if (strcmp(name, "deferredmediad") == 0) {
+		register_hevc_encoder();
+		(void)dlopen("/System/Library/PrivateFrameworks/CMCapture.framework/CMCapture", RTLD_LAZY | RTLD_GLOBAL);
+		align_cmcapture_compression_caps();
+		say("redwood: media: loaded in deferredmediad (pid %d)\n", getpid());
+		return;
+	}
+
+	metal_left_alone = !boot_arg("mediamtl=0");
+	preload_shaders_allowed = boot_arg("campreload=1");
 	torch_fd = open("/dev/redwood-torch", O_WRONLY);
+	camera_present = access("/dev/redwood-camera", F_OK) == 0;
 	register_flashlight_classes();
-	say("torch26: loaded in cameracaptured (pid %d, /dev/redwood-torch fd=%d)\n", getpid(), torch_fd);
 	_dyld_register_func_for_add_image(image_added);
+
+	if (camera_present) {
+		register_hevc_encoder();
+	}
+	if (strcmp(name, "cameracaptured") == 0) {
+		unlink("/private/var/mobile/Library/Preferences/com.apple.cameracapture.volatile.plist");
+		unlink("/private/var/root/Library/Preferences/com.apple.cameracapture.volatile.plist");
+		unlink("/private/var/preferences/com.apple.cameracapture.volatile.plist");
+		CFPreferencesSetValue(CFSTR("CaptureSourceInfo"), NULL, CFSTR("com.apple.cameracapture.volatile"),
+		    kCFPreferencesCurrentUser, kCFPreferencesCurrentHost);
+		CFPreferencesSynchronize(CFSTR("com.apple.cameracapture.volatile"),
+		    kCFPreferencesCurrentUser, kCFPreferencesCurrentHost);
+		const char *fn = getenv("REDWOOD_FIG_NOTES");
+		bool want_notes = (fn != NULL && fn[0] != '\0' && strcmp(fn, "0") != 0) ||
+		    access("/private/var/tmp/fig_notes", F_OK) == 0;
+		CFPreferencesSetAppValue(CFSTR("fig_notes"), want_notes ? CFSTR("stderr") : NULL,
+		    CFSTR("com.apple.coremedia"));
+		CFPreferencesAppSynchronize(CFSTR("com.apple.coremedia"));
+		(void)dlopen("/System/Library/PrivateFrameworks/CMCapture.framework/CMCapture", RTLD_LAZY | RTLD_GLOBAL);
+		align_cmcapture_compression_caps();
+	}
+	say("redwood: media: loaded in %s (pid %d, camera=%d, torch_fd=%d, mediamtl=%d, preload=%d)\n",
+	    name, getpid(), camera_present ? 1 : 0, torch_fd,
+	    metal_left_alone ? 1 : 0, preload_shaders_allowed ? 1 : 0);
 }

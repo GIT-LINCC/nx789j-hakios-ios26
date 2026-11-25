@@ -182,6 +182,13 @@ ALLOWED_PRIOR_A = {
         'f43cc94ee6728e701ce84614aa3848d1502052bbb4e7912e079e5446809bb037',  # hakios stage2 trial-102-cam3-v2.1 vendor_boot.img (Stage 3A + preserve shared mmcx.lvl for MDSS/DSI display)
         'a21c11483b03ce157ae7a6302b69043e70954e520571ce19eb6dd18ea2e82cc3',  # hakios stage2 trial-103-cam4 vendor_boot.img (Stage 3B-1 OV02F10 1-lane D-PHY + /dev/redwood-camera)
         'c2221bc464fc7fa6c689992237b21affe7cade9d8ae31148d906c6badf138613',  # hakios stage2 trial-104-cam5 vendor_boot.img (Stage 3B-2 OV50E40 3-trio C-PHY + /dev/redwood-camera)
+        '9aebd24066bd4cd639f707901deb853aff9ea94773edb5bff661b3d682e0e469',  # hakios stage2 trial-105-cam_live vendor_boot.img (Stage 4 live Camera.app OV50E40 + MiniM2Scaler + V53 Path B1)
+        '1965b874787abd0d0fe7535a0afa2c5666a2e0c17412206571855b45cb818751',  # hakios stage2 trial-105-cam_live-v2 vendor_boot.img (Stage 4 v2 FigPulseGenerator/AppleMSG + NativeAdrenoMetalDevice isolation + camera_avtest streaming)
+        '692b6492038c77a5040f4bfa076b2be9adc932bad569e875084f0ebf94df1be0',  # hakios stage2 trial-105-cam_live-v3 vendor_boot.img (Stage 4 v3 4-layer RedwoodMetal block + V53 inference strip + cameracaptured.log)
+        '18e65ecda02b8cda1b5358ee48403c8ae938b01067b4bfa608cdf816cc2ee5da',  # hakios stage2 trial-105-cam_live-v4 vendor_boot.img (Stage 4 v4 upstream mediamtl=1 + V53 inference strip + FigCapturePreloadShaders skip)
+        '0f08d839e1966b9515abdf6132fa14404f9501ee6830fee8f2575dba5212af76',  # hakios stage2 trial-105-cam_live-v5 vendor_boot.img (Stage 4 v5 BWHDRNode/BWGNRNode/BWSISNode dual-guard + HDRSupported=False + AE telemetry)
+        'c8a69d2bbadfa9cbbdecc62e9fa7a616bbf4e953fff448e93aa030f948f00c8b',  # hakios stage2 trial-105-cam_live-v6 vendor_boot.img (Stage 4 v6 atomic RUP|AUP + VBI in-place rearm + 100kHz spin I2C zero-freeze)
+        '12271a3befa35140b173c4c14bad00669a966f828bec7ee6d2fef0ebc9cab717',  # hakios stage2 trial-105-cam_live-v7 vendor_boot.img (Stage 4 v7 single-enqueue WM0_FIFO==0 invariant + 100kHz spin I2C + VBI recovery)
     },
 }
 

@@ -304,6 +304,7 @@ GenericARMPE::start(IOService * provider)
 
 	/* Stand-ins for the closed graphics drivers that the iOS window server talks to. */
 	MiniIOSurfaceStart(this);
+	MiniM2ScalerStart(this);
 	MiniIOMobileFramebufferStart(this);
 	MiniAppleARMBacklightStart(this);
 	MiniAppleKeyStoreStart();
