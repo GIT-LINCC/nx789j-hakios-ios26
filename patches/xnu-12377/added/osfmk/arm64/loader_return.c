@@ -761,8 +761,8 @@ static uint32_t hv_wdt_enabled;
 
 #define MEMORY_REPORT_BEATS     6               /* a line about memory every so many heartbeats */
 
-extern unsigned int memorystatus_available_pages, memorystatus_available_pages_critical,
-    memorystatus_available_pages_critical_base;
+extern unsigned int memorystatus_available_pages;
+extern uint32_t memstat_critical_threshold, memstat_idle_threshold, memstat_reaper_threshold;
 extern uint32_t c_segment_pages_compressed;
 extern _Atomic uint64_t ramfs_pages_in_use;
 extern void MiniIOSurfaceUsage(uint32_t *count, uint64_t *bytes);
@@ -770,8 +770,8 @@ extern void MiniIOSurfaceUsage(uint32_t *count, uint64_t *bytes);
 /*
  * Where the memory is, in megabytes: for reading a session's log afterwards. "available" is what
  * the kernel's own count says (free and file-backed): below the first threshold it kills idle
- * daemons, and once none is left and it is below the second, whatever is next in line -- the
- * window server included.
+ * daemons, below the second whatever is next in line (critical), and below the third the long-idle
+ * reaper sweeps JETSAM_PRIORITY_IDLE processes.
  */
 void redwood_memory_line(char *buf, size_t len);
 
@@ -785,13 +785,13 @@ redwood_memory_line(char *buf, size_t len)
 
 	MiniIOSurfaceUsage(&surfaces, &surface_bytes);
 	snprintf(buf, len, "memory: free %u, files %u, programs %u, wired %u (%u surfaces %u, ramfs %u), compressor %u "
-	    "(holding %u) MB; available %u, kills below %u (the idle) and %u (anybody)\n",
+	    "(holding %u) MB; available %u, kills below %u (idle) / %u (crit) / %u (reap)\n",
 	    MB(vm_page_free_count), MB(vm_page_pageable_external_count), MB(vm_page_pageable_internal_count),
 	    MB(vm_page_wire_count), surfaces, (unsigned int)(surface_bytes >> 20),
 	    MB(os_atomic_load(&ramfs_pages_in_use, relaxed)),
 	    MB(VM_PAGE_COMPRESSOR_COUNT), MB(c_segment_pages_compressed),
 	    MB(memorystatus_available_pages),
-	    MB(memorystatus_available_pages_critical), MB(memorystatus_available_pages_critical_base));
+	    MB(memstat_idle_threshold), MB(memstat_critical_threshold), MB(memstat_reaper_threshold));
 #undef MB
 }
 
@@ -870,7 +870,7 @@ hk_crash_report(const char *name, int pid, int sig)
 	}
 	snprintf(line, sizeof(line), "hakios: crash %s[%d] signal %d pc %llx lr %llx sp %llx far %llx esr %x slide %x\n",
 	    name, pid, sig, HK_USER_ADDR(get_saved_state_pc(ss)), HK_USER_ADDR(get_saved_state_lr(ss)),
-	    get_saved_state_sp(ss), get_saved_state_far(ss), get_saved_state_esr(ss), task->task_shared_region_slide);
+	    get_saved_state_sp(ss), get_saved_state_far(ss), (unsigned int)get_saved_state_esr(ss), task->task_shared_region_slide);
 	loader_log_line(line);
 	snprintf(line, sizeof(line), "hakios:   x0 %llx x1 %llx x2 %llx x3 %llx x8 %llx x16 %llx\n",
 	    get_saved_state_reg(ss, 0), get_saved_state_reg(ss, 1), get_saved_state_reg(ss, 2),

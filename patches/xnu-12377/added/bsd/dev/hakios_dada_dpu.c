@@ -813,6 +813,14 @@ hakios_dada_scanout_init(uint64_t fb, uint32_t panel_w, uint32_t panel_h, uint32
 
 /* The buffer to copy the next frame into (the one not on screen), BYTES at most; NULL: none. */
 uint8_t *hakios_dada_scanout_buffer(uint32_t bytes);
+bool hakios_dada_scanout_pending(void);
+
+bool
+hakios_dada_scanout_pending(void)
+{
+	return sc.ready && sc.pending;
+}
+
 uint8_t *
 hakios_dada_scanout_buffer(uint32_t bytes)
 {
@@ -821,8 +829,13 @@ hakios_dada_scanout_buffer(uint32_t bytes)
 	}
 	/* the buffer given is the one the flip before last left: the last flip must be taken before it is written again */
 	if (sc.pending) {
+		if (panel_off) {
+			/* INTF1 autorefresh is paused while panel is off: do not overwrite the live buffer or spin 40 ms */
+			return NULL;
+		}
 		if (!flush_taken(40000)) {
 			sc.waits_long++;
+			return NULL;
 		}
 		sc.pending = false;
 	}
@@ -897,7 +910,9 @@ hakios_dada_scanout_panel(void)
 	if (sc.ready && !sc.on_panel && flush_taken(20000)) {
 		pipes_to_panel();
 		__atomic_store_n(&sc.shown, -1, __ATOMIC_RELEASE);
-		(void)flush_taken(40000);
+		if (flush_taken(40000)) {
+			sc.pending = false;
+		}
 	}
 }
 
@@ -940,20 +955,36 @@ hakios_dada_scanout_end(uint8_t *fb, uint32_t row_bytes)
 		return;
 	}
 	{
-		int32_t cx = ((int32_t)sc.w - (int32_t)sc.panel_w) / 2;
-		uint32_t rows = MIN(sc.h, sc.panel_h), dy = sc.h < sc.panel_h ? (sc.panel_h - sc.h) / 2 : 0;
-		uint32_t sy = sc.h > sc.panel_h ? (sc.h - sc.panel_h) / 2 : 0;
+		bool accepted = !sc.pending || flush_taken(40000);
 
-		for (uint32_t y = 0; y < sc.panel_h; y++) {
-			volatile uint32_t *to = (volatile uint32_t *)(fb + (size_t)y * row_bytes);
-			const uint32_t *from = (const uint32_t *)(sc.buffer[sc.shown] + (size_t)(y - dy + sy) * sc.stride) + cx;
+		if (accepted) {
+			int32_t cx = ((int32_t)sc.w - (int32_t)sc.panel_w) / 2;
+			uint32_t rows = MIN(sc.h, sc.panel_h), dy = sc.h < sc.panel_h ? (sc.panel_h - sc.h) / 2 : 0;
+			uint32_t sy = sc.h > sc.panel_h ? (sc.h - sc.panel_h) / 2 : 0;
 
-			for (uint32_t x = 0; x < sc.panel_w; x++) {
-				to[x] = (y >= dy && y < dy + rows) ? from[x] : 0;
+			sc.pending = false;
+			for (uint32_t y = 0; y < sc.panel_h; y++) {
+				volatile uint32_t *to = (volatile uint32_t *)(fb + (size_t)y * row_bytes);
+				const uint32_t *from = (const uint32_t *)(sc.buffer[sc.shown] + (size_t)(y - dy + sy) * sc.stride) + cx;
+
+				for (uint32_t x = 0; x < sc.panel_w; x++) {
+					to[x] = (y >= dy && y < dy + rows) ? from[x] : 0;
+				}
 			}
+		} else {
+			say("the run ends: last scanout flip still pending, leaving boot framebuffer intact\n");
 		}
 	}
-	hakios_dada_scanout_panel();
+	/* Always request boot framebuffer pipes back at handoff even if the previous flip timed out. */
+	if (!sc.on_panel) {
+		pipes_to_panel();
+		__atomic_store_n(&sc.shown, -1, __ATOMIC_RELEASE);
+		if (flush_taken(40000)) {
+			sc.pending = false;
+		} else {
+			say("the run ends: boot framebuffer flush still pending at handoff\n");
+		}
+	}
 	if (sc.tear_modified) {
 		uint32_t i = INTF(1);
 		wr(sc.mdss + i + INTF_TEAR_SYNC_CONFIG_VSYNC, sc.saved_vsync);

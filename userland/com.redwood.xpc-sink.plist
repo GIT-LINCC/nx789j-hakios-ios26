@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>EnablePressuredExit</key>
+	<false/>
+	<key>JetsamProperties</key>
+	<dict>
+		<key>ActiveSoftMemoryLimit</key>
+		<integer>32</integer>
+		<key>InactiveHardMemoryLimit</key>
+		<integer>32</integer>
+		<key>JetsamPriority</key>
+		<integer>90</integer>
+	</dict>
+	<key>Label</key>
+	<string>com.redwood.xpc-sink</string>
+	<key>MachServices</key>
+	<dict>
+		<key>com.apple.BTAudioHALPlugin.xpc</key>
+		<true/>
+		<key>com.apple.backupd</key>
+		<true/>
+		<key>com.apple.bluetooth.xpc</key>
+		<true/>
+		<key>com.apple.wifianalyticsd</key>
+		<true/>
+		<key>com.apple.wifianalyticsd.devicestore</key>
+		<true/>
+	</dict>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/redwood/bin/pandora_sink</string>
+		<string>/redwood/LaunchDaemons/com.redwood.xpc-sink.plist</string>
+	</array>
+	<key>RunAtLoad</key>
+	<false/>
+	<key>StandardErrorPath</key>
+	<string>/dev/null</string>
+	<key>StandardOutPath</key>
+	<string>/dev/null</string>
+	<key>UserName</key>
+	<string>root</string>
+</dict>
+</plist>

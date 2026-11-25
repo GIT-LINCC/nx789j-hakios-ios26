@@ -46,6 +46,7 @@ extern "C" void redwood_tl(const char * format, ...) __printflike(1, 2);
 extern "C" {
 int hakios_dada_scanout_init(uint64_t fb, uint32_t panel_w, uint32_t panel_h, uint32_t row_bytes, uint32_t frame_bytes);
 uint8_t * hakios_dada_scanout_buffer(uint32_t bytes);
+bool hakios_dada_scanout_pending(void);
 bool hakios_dada_scanout_show(uint32_t stride, uint32_t w, uint32_t h);
 void hakios_dada_scanout_panel(void);
 void hakios_dada_scanout_end(uint8_t * fb, uint32_t row_bytes);
@@ -350,7 +351,7 @@ public:
 	bool            fScan;
 	uint32_t        fScanShown, fScanCopied;
 	uint64_t        fScanCopying;
-	bool scanout(MiniIOSurface * s, const int32_t * src, const int32_t * dst);
+	int scanout(MiniIOSurface * s, const int32_t * src, const int32_t * dst);
 };
 
 OSDefineMetaClassAndStructors(IOMobileFramebuffer, IOService);
@@ -808,7 +809,7 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 	const uint8_t * pixels = job->pixels;
 	uint32_t stride = job->stride;
 	int32_t sx = job->sx, sy = job->sy, sw = job->sw, sh = job->sh;
-	int32_t px0 = job->px0, py0 = job->py0, px1 = job->px1, py1 = job->py1, cx0 = job->cx0, cx1 = job->cx1;
+	int32_t px0 = job->px0, py0 = job->py0, py1 = job->py1, cx0 = job->cx0, cx1 = job->cx1;
 	bool filter = job->filter;
 
 	for (int32_t y = y0; y < y1; y++) {
@@ -1160,9 +1161,10 @@ IOMobileFramebuffer::presenter(void)
 
 /*
  * dada: the surface shown by the display controller from a buffer of its own, if it can be: 32 bits a pixel, one
- * plane, of the display's whole size. False: it is drawn onto the panel as before.
+ * plane, of the display's whole size. Returns 1 if shown, 0 if ineligible (draw onto panel), -1 if previous DPU
+ * flip is still pending (caller must not overwrite live buffer or fall back to CPU copy).
  */
-bool
+int
 IOMobileFramebuffer::scanout(MiniIOSurface * s, const int32_t * src, const int32_t * dst)
 {
 	uint32_t bytes = s->info.bytesPerRow * s->info.height;
@@ -1171,9 +1173,12 @@ IOMobileFramebuffer::scanout(MiniIOSurface * s, const int32_t * src, const int32
 
 	(void) src;
 	(void) dst;
-	if (s->info.bytesPerElement != 4 || s->info.planeCount != 0 || s->info.width != fWidth || s->info.height != fHeight ||
-	    (buffer = hakios_dada_scanout_buffer(bytes)) == NULL) {
-		return false;
+	if (s->info.bytesPerElement != 4 || s->info.planeCount != 0 || s->info.width != fWidth || s->info.height != fHeight) {
+		return 0;
+	}
+	buffer = hakios_dada_scanout_buffer(bytes);
+	if (buffer == NULL) {
+		return hakios_dada_scanout_pending() ? -1 : 0;
 	}
 	/*
 	 * What the GPU drew is in memory and not in this processor's cache, which may still hold lines of the surface
@@ -1205,14 +1210,14 @@ IOMobileFramebuffer::scanout(MiniIOSurface * s, const int32_t * src, const int32
 	__asm__ volatile ("dsb sy" ::: "memory");
 	fScanCopying += mach_absolute_time() - began;
 	if (!hakios_dada_scanout_show(s->info.bytesPerRow, s->info.width, s->info.height)) {
-		return false;
+		return 0;
 	}
 	if (++fScanShown % 600 == 1) {
 		absolutetime_to_nanoseconds(fScanCopying, &nanos);
 		IOLog("MiniIOMobileFramebuffer: %u frames shown from the display's buffers, %llu us a copy (surface %u, %u bytes a "
 		    "row)\n", fScanShown, nanos / fScanShown / NSEC_PER_USEC, s->sid, s->info.bytesPerRow);
 	}
-	return true;
+	return 1;
 }
 
 /* A swap's surfaces onto the panel, once the GPU is done with them. */
@@ -1320,10 +1325,33 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	if (fScan && swapWord(swap, SWAP_SURFACE(1)) == 0 && swapWord(swap, SWAP_SURFACE(2)) == 0 &&
 	    swapWord(swap, SWAP_SURFACE(3)) == 0 && surfaces[0] != NULL) {
 		int32_t src[4], dst[4];
+		int scanRes;
 
 		memcpy(src, swap + SWAP_SOURCE(0), sizeof(src));
 		memcpy(dst, swap + SWAP_DEST(0), sizeof(dst));
-		scanned = scanout(surfaces[0], src, dst);
+		scanRes = scanout(surfaces[0], src, dst);
+		if (scanRes < 0) {
+			/* Previous DPU flip still pending (or panel autorefresh paused while dark).
+			 * Never overwrite the live buffer and never tear down scanout to CPU fallback. */
+			bool drop = hakios_dada_panel_is_off();
+
+			if (!drop) {
+				IOLockUnlock(fLock);
+				IOLockLock(fSwapLock);
+				drop = (fSwapsWaiting > 0);
+				IOLockUnlock(fSwapLock);
+				IOLockLock(fLock);
+			}
+			if (!drop) {
+				scanRes = scanout(surfaces[0], src, dst);
+			}
+			if (scanRes < 0) {
+				fStatLost++;
+				IOLockUnlock(fLock);
+				return;
+			}
+		}
+		scanned = (scanRes > 0);
 	}
 	if (fScan && !scanned) {
 		if (fScanCopied++ < 4) {

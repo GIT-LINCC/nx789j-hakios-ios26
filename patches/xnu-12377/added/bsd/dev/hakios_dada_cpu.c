@@ -663,7 +663,7 @@ static uint32_t therm_split = 1;
  * starts to move (Android's touch boost does the same). 0: off.
  */
 extern uint64_t redwood_touch_last;
-static uint32_t touch_boost_ms = 1500, gpu_boost = 9;
+static uint32_t touch_boost_ms = 800, gpu_boost = 9;
 static int32_t any_too_hot = 950;   /* any sensor over this halves every cap (dadaanyhot, tenths; was 110 C) */
 #define ANY_TOO_HOT             any_too_hot
 
@@ -733,14 +733,14 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 	uint32_t gpu_down = 0, ticks = 0, busy_shown[4] = { 0 }, gpu_busy_shown = 0, cpu_busy_sum[MAX_CPUS] = { 0 };
 	int cluster[MAX_CPUS];
 	int32_t temp = INT32_MIN, gpu_temp = INT32_MIN;
-	uint32_t gpu_high = GPU_HIGH, gpu_low = 1, boost_khz = 1800000;
+	uint32_t gpu_high = GPU_HIGH, gpu_low = GPU_LOW, boost_khz = 2227200;
 	uint32_t ddr_active_ib = 0x1000, ddr_idle_ib = 0x200, ddr_dark_ib = 0x400, ddr_acv_dark = 1, ddr_quiet = 0, gov_log = 0;
 	uint32_t dark_ticks = 0, cur_ddr_ib = 0;
 	bool gpu_dark_idle = false, acv_dropped = false;
 	(void)PE_parse_boot_argn("dadacpu_log", &gov_log, sizeof(gov_log));
 	(void)PE_parse_boot_argn("dadaddr_dark", &ddr_dark_ib, sizeof(ddr_dark_ib));
 	(void)PE_parse_boot_argn("dadaddr_acv_dark", &ddr_acv_dark, sizeof(ddr_acv_dark));
-	bool ddr_dynamic = false, ddr_high = true;
+	bool ddr_dynamic = false;
 	extern bool hakios_rpmh_write(const char *name, uint32_t value);
 
 	nanoseconds_to_absolutetime((uint64_t)WINDOW_MS * NSEC_PER_MSEC, &window);
@@ -800,7 +800,8 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 		gpu_cap = MIN(gpu_cap, gpu_high);
 		gpu = MIN(gpu, gpu_cap);
 		(void)hakios_dada_gpu_set_speed(gpu);  /* (a dadagpu_speed= start may be above the ceiling) */
-		say("the governor: ceilings: CPU %u kHz, GPU %u MHz (dadacpu_khz, dadagpu_mhz)\n", max_khz, gpu_mhz[gpu_high]);
+		say("the governor: ceilings: CPU %u kHz, GPU %u MHz (low %u MHz, boost %u ms/%u kHz, dadacpu_khz, dadagpu_mhz)\n",
+		    max_khz, gpu_mhz[gpu_high], gpu_mhz[gpu_low], touch_boost_ms, boost_khz);
 	}
 	for (uint32_t d = 0; d < domains; d++) {
 		level[d] = dom[d].top_sustained;
@@ -813,7 +814,7 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 	    cluster[1], cluster[2], cluster[3], cluster[4], cluster[5], cluster[6], cluster[7], domains, gpu_speeds);
 	for (;;) {
 		uint64_t now, elapsed, gpu_now;
-		uint32_t busy[4] = { 0 }, gpu_busy;
+		uint32_t busy[4] = { 0 }, busy_sum[4] = { 0 }, gpu_busy;
 		extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
 		bool dark_sleep = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
 
@@ -823,15 +824,20 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 		if (elapsed < window / 2) {
 			continue;
 		}
-		/* each domain's busiest CPU, in thousandths */
+		/* each domain's busiest CPU and aggregate concurrent load, in thousandths */
 		for (uint32_t c = 0; c < cpus; c++) {
 			uint64_t idle = hakios_cpu_idle_mach((int)c), spent = idle - idle_was[c];
 			uint32_t b = spent >= elapsed ? 0 : (uint32_t)((elapsed - spent) * 1000 / elapsed);
 
 			idle_was[c] = idle;
 			cpu_busy_sum[c] += b;
-			if (cluster[c] >= 0 && (uint32_t)cluster[c] < domains && b > busy[cluster[c]]) {
-				busy[cluster[c]] = b;
+			if (cluster[c] >= 0 && (uint32_t)cluster[c] < domains) {
+				uint32_t d = (uint32_t)cluster[c];
+
+				if (b > busy[d]) {
+					busy[d] = b;
+				}
+				busy_sum[d] += b;
 			}
 		}
 		gpu_now = hakios_dada_gpu_busy_us();
@@ -886,13 +892,23 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			boosted = since < (uint64_t)touch_boost_ms * NSEC_PER_MSEC;
 		}
 
-		/* the CPU domains */
+		/* the CPU domains: multi-core concurrent load weighting + 65% target util (1.55x headroom) */
 		for (uint32_t d = 0; d < domains; d++) {
-			uint64_t want_khz = (uint64_t)dom[d].khz[level[d]] * busy[d] * 125 / 100000;
+			uint32_t extra = busy_sum[d] > busy[d] ? (busy_sum[d] - busy[d]) / 3u : 0u;
+			uint32_t eff_busy = MIN(1000u, busy[d] + extra);
+			uint64_t want_khz = (uint64_t)dom[d].khz[level[d]] * eff_busy * 155 / 100000;
 			uint32_t want = 0;
 
-			if (busy[d] > 850) {
+			if (eff_busy > 780u) {
 				want_khz = MAX(want_khz, 2ull * dom[d].khz[level[d]]);
+			}
+			/* Bright-screen concurrent load floor (>= 1.2 busy cores): prevents downclock spiral while
+			 * keeping single-core idle and dark-screen standby at 384 / 1017 MHz (~0.8 W). */
+			if (!panel_dark && busy_sum[d] >= 1200u) {
+				uint64_t floor_khz = (d == 0) ? 1363000ull : 1689000ull;
+				if (want_khz < floor_khz) {
+					want_khz = floor_khz;
+				}
 			}
 			while (want < dom[d].top_sustained && dom[d].khz[want] < want_khz) {
 				want++;
@@ -926,12 +942,15 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			if (panel_dark) {
 				want = gpu_low;
 				gpu_down = 0;
-			} else if (gpu_busy > 750 && gpu < gpu_cap) {
-				want = gpu + 1;
+			} else if (gpu_busy > 800 && gpu < gpu_cap) {
+				want = MIN(gpu + 2u, gpu_cap);
 				gpu_down = 0;
-			} else if (gpu_busy < 350 && gpu > gpu_low) {
+			} else if (gpu_busy > 550 && gpu < gpu_cap) {
+				want = gpu + 1u;
+				gpu_down = 0;
+			} else if (gpu_busy < 300 && gpu > gpu_low) {
 				if (++gpu_down >= (gpu_busy == 0 ? 5u : 10u)) {
-					want = gpu - 1;
+					want = gpu - 1u;
 					gpu_down = 0;
 				}
 			} else {
@@ -994,14 +1013,12 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 					(void)hakios_rpmh_write("MC0", v);
 					(void)hakios_rpmh_write("SH0", v);
 					cur_ddr_ib = target_ib;
-					ddr_high = true;
 				}
 			} else if (cur_ddr_ib != target_ib && (panel_dark || ++ddr_quiet >= (1000 / WINDOW_MS))) {
 				uint32_t v = 1u << 30 | 1u << 29 | (target_ib & 0x3fff) << 14 | (target_ib & 0x3fff);
 				(void)hakios_rpmh_write("MC0", v);
 				(void)hakios_rpmh_write("SH0", v);
 				cur_ddr_ib = target_ib;
-				ddr_high = false;
 			}
 		}
 

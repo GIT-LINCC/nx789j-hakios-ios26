@@ -95,6 +95,9 @@ options   CONFIG_VNODES=1024		# <xsmall>
 
 options   CONFIG_FREEZE_SUSPENDED_MIN=4		# <xsmall>
 
+options   CONFIG_TASK_MAX=1024		# <xsmall>
+options   CONFIG_THREAD_MAX=3072		# <xsmall>
+
 options	  CONFIG_MACH_APPROXIMATE_TIME
 
 options   CONFIG_KERNEL_INTEGRITY		# <kernel_integrity>

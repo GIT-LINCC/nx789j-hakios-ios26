@@ -361,10 +361,16 @@ flash_root(const char *dev)
 		return;
 	}
 	check(synthetic_dir("/flash/redwood"), "a synthetic /redwood on it, for this image");
-	check(bind_dir(in_image("/LaunchDaemons"), "/flash/System/Library/LaunchDaemons") &&
-	    bind_dir(in_image("/empty"), "/flash/System/Library/NanoLaunchDaemons") &&
-	    bind_dir(in_image("/empty"), "/flash/System/Library/LaunchAngels") &&
-	    bind_dir(in_image("/xpc"), "/flash/System/Library/xpc"), "our launchd jobs, not iOS's");
+	{
+		const char *angels_rel = (stat(in_image("/LaunchAngels"), &fw_st) == 0) ? "/LaunchAngels" : "/empty";
+		if (stat("/flash/System/Library/LaunchAngels", &fw_st) != 0) {
+			(void)synthetic_dir("/flash/System/Library/LaunchAngels");
+		}
+		check(bind_dir(in_image("/LaunchDaemons"), "/flash/System/Library/LaunchDaemons") &&
+		    bind_dir(in_image("/empty"), "/flash/System/Library/NanoLaunchDaemons") &&
+		    bind_dir(in_image(angels_rel), "/flash/System/Library/LaunchAngels") &&
+		    bind_dir(in_image("/xpc"), "/flash/System/Library/xpc"), "our launchd jobs, not iOS's");
+	}
 	check(bind_dir(in_image("/hal"), "/flash/System/Library/Audio/Plug-Ins/HAL"),
 	    "our audio device, not Apple's plug-ins");
 	if (stat("/fw", &fw_st) == 0) {
@@ -1806,6 +1812,7 @@ main(int argc, char **argv, char **envp)
 			const char *dst;
 		} fw_binds[] = {
 			{ "/LaunchDaemons", "/System/Library/LaunchDaemons" },
+			{ "/LaunchAngels", "/System/Library/LaunchAngels" },
 			{ "/lib/CMCaptureResources/V53", "/System/Library/PrivateFrameworks/CMCapture.framework/V53" },
 			{ "/frameworks/QuartzCore.framework", "/System/Library/Frameworks/QuartzCore.framework" },
 			{ "/frameworks/MPSCore.framework", "/System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/MPSCore.framework" },
@@ -1849,6 +1856,10 @@ main(int argc, char **argv, char **envp)
 		for (i = 0; i < sizeof(fw_binds) / sizeof(fw_binds[0]); i++) {
 			const char *from = in_image(fw_binds[i].rel);
 			if (stat(from, &fw_st) == 0) {
+				struct stat dst_st;
+				if (stat(fw_binds[i].dst, &dst_st) != 0) {
+					check(synthetic_dir(fw_binds[i].dst), fw_binds[i].dst);
+				}
 				check(bind_dir(from, fw_binds[i].dst),
 				    fw_binds[i].rel);
 			}

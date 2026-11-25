@@ -1,0 +1,50 @@
+diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -1101,7 +1101,7 @@ TUNABLE_DT(uint32_t, memorystatus_idle_threshold_mb, "/defaults",
+ TUNABLE_DT(uint32_t, memorystatus_pressure_threshold_mb, "/defaults",
+     "kern.memstat_pressure_mb", "memorystatus_pressure_threshold_mb", 0, TUNABLE_DT_NONE);
+ TUNABLE_DT(uint32_t, memorystatus_reaper_threshold_mb, "/defaults",
+-    "kern.memstat_reaper_mb", "memorystatus_reaper_threshold_mb", 0, TUNABLE_DT_NONE);
++    "kern.memstat_reaper_mb", "memorystatus_reaper_threshold_mb", 2800, TUNABLE_DT_NONE);
+ TUNABLE_DT(uint32_t, memstat_ballast_offset_mb, "/defaults",
+     "kern.memstat_ballast_mb", "memstat_ballast_offset_mb", 0, TUNABLE_DT_NONE);
+ TUNABLE(uint32_t, memstat_ctd_offset_mb, "memstat_ballast_offset_mb", 0);
+@@ -1116,7 +1116,7 @@ uint32_t _Atomic memorystatus_kill_counts[JETSAM_PRIORITY_MAX + 1][JETSAM_REASON
+ uint32_t _Atomic memorystatus_idle_exit_kill_count = 0;
+ 
+ TUNABLE_DT(int32_t, memorystatus_reaper_minimum_age_seconds, "/defaults",
+-    "kern.memstat_reaper_minage_secs", "memorystatus_reaper_minimum_age_seconds", MEMORYSTATUS_REAPER_SENTINAL_VALUE_MEANING_USE_DEFAULT, TUNABLE_DT_NONE);
++    "kern.memstat_reaper_minage_secs", "memorystatus_reaper_minimum_age_seconds", 120, TUNABLE_DT_NONE);
+ TUNABLE_DT(int32_t, memorystatus_reaper_minimum_age_apps_seconds, "/defaults",
+     "kern.memstat_reaper_minapp_secs", "memorystatus_reaper_minimum_age_apps_seconds", MEMORYSTATUS_REAPER_SENTINAL_VALUE_MEANING_USE_DEFAULT, TUNABLE_DT_NONE);
+ TUNABLE_DT(uint32_t, memorystatus_reaper_rescan_delay_seconds, "/defaults",
+@@ -2105,7 +2105,9 @@ memorystatus_init_at_boot_snapshot(void)
+ 	memstat_reaper_max_priority = MEMORYSTATUS_REAPER_MAX_PRIORITY_DEFAULT;
+ 
+ 	if (memorystatus_reaper_threshold_mb != 0) {
+-		memstat_reaper_threshold = atop_32(memorystatus_reaper_threshold_mb << 20);
++		uint32_t req_pages = atop_32((uint64_t)memorystatus_reaper_threshold_mb << 20);
++		uint32_t max_pages = MEMSTAT_PAGE_SHORTAGE_THRESHOLD_MAX;
++		memstat_reaper_threshold = (max_pages > 1 && req_pages >= max_pages) ? (max_pages - 1) : req_pages;
+ 	} else {
+ 		if ((max_mem > MEMORYSTATUS_SMALL_MEMORY_THRESHOLD) &&
+ 		    (max_mem <= MEMORYSTATUS_MEDIUM_MEMORY_THRESHOLD)) {
+diff --git a/config/MASTER b/config/MASTER
+--- a/config/MASTER
++++ b/config/MASTER
+@@ -658,12 +658,12 @@ pseudo-device  pty      16 init pty_init       # <xsmall>
+ #  sync with bsd/conf/MASTER until we fix the config system... todo XXX
+ #
+ options   CONFIG_THREAD_MAX=2560		# <medium,large,xlarge>
+-options   CONFIG_THREAD_MAX=1536		# <small,xsmall>
++options   CONFIG_THREAD_MAX=1536		# <small>
+ options   CONFIG_THREAD_MAX=1024		# <bsmall>
+ 
+ options   CONFIG_TASK_MAX=1024			# <medium,large,xlarge>
+ options   CONFIG_TASK_MAX=768			# <small,>
+-options   CONFIG_TASK_MAX=512			# <xsmall,bsmall>
++options   CONFIG_TASK_MAX=512			# <bsmall>
+ 
+ #
+ # Minimum zone map size: 115 MB

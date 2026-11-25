@@ -189,6 +189,9 @@ ALLOWED_PRIOR_A = {
         '0f08d839e1966b9515abdf6132fa14404f9501ee6830fee8f2575dba5212af76',  # hakios stage2 trial-105-cam_live-v5 vendor_boot.img (Stage 4 v5 BWHDRNode/BWGNRNode/BWSISNode dual-guard + HDRSupported=False + AE telemetry)
         'c8a69d2bbadfa9cbbdecc62e9fa7a616bbf4e953fff448e93aa030f948f00c8b',  # hakios stage2 trial-105-cam_live-v6 vendor_boot.img (Stage 4 v6 atomic RUP|AUP + VBI in-place rearm + 100kHz spin I2C zero-freeze)
         '12271a3befa35140b173c4c14bad00669a966f828bec7ee6d2fef0ebc9cab717',  # hakios stage2 trial-105-cam_live-v7 vendor_boot.img (Stage 4 v7 single-enqueue WM0_FIFO==0 invariant + 100kHz spin I2C + VBI recovery)
+        'cf865df0d133b8620a120658e0896a24f6b7be2b98472725c6de5fdf3d3f7969',  # hakios stage2 trial-106-cam_live vendor_boot.img (Batch 1+2 120Hz DVFS/DPU sync + V53 Jetsam + xpc-sink + TASK_MAX=1024)
+        '9d53cf4541801493276a5c53214c1006d1f4ff647d1c880f68403ea019dc5781',  # hakios stage2 trial-106-cam_live-v2 vendor_boot.img (Batch 1+2 v2 split 31 LaunchAngels + kern.apfs_synthetic mount)
+        '420c864a45d5a8a8106a2c3d78f4eba741a26ca1603d30ccea4fd1f84e7cc39e',  # hakios stage2 trial-106-cam_live-v3 vendor_boot.img (Batch 1+2 v3 restore nanoregistryd/nanoregistrylaunchd + 31 LaunchAngels)
     },
 }
 
