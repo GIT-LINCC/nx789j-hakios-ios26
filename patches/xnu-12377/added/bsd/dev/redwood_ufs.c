@@ -75,9 +75,21 @@ extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);   /* osfmk/arm
  * (blocks 0..1374207) and the two cryptexes behind it (..2042367). The loader keeps the same
  * bounds and the GUIDs of the partition besides (xnuloader/loader.c, BLOCK_WRITE_FIRST).
  */
-#define UFS_WRITE_FIRST    2042368ULL                  /* darwin's blocks of 4096 */
-#define UFS_DARWIN_FIRST   25374720ULL                 /* its first LBA on the unit, as the GPT has it */
-#define UFS_DARWIN_BLOCKS  5242875ULL
+#define UFS_WRITE_FIRST       2042368ULL               /* darwin's blocks of 4096 */
+#define UFS_DARWIN_FIRST      25374720ULL              /* its first LBA on the unit, as the GPT has it */
+#define UFS_DARWIN_BLOCKS     5242875ULL
+
+/*
+ * NX789J (SM8750) LUN 0 "unixnu" (sda13, 32 GiB):
+ *   [0, 6 GiB)         system-zh.apfs + growth reserve (NEVER writable)
+ *   [6 GiB, 19.5 GiB)  safe writable window (13.5 GiB, relative LBA [1572864, 5111808))
+ *   [19.5 GiB, 20 GiB) 512 MiB guard band (NEVER writable)
+ *   [20 GiB, 20.073 G) HKFONT01 CJK font bundle (NEVER writable)
+ */
+#define UFS_NX_WRITE_FIRST    1572864ULL               /* 6 GiB / 4096 (inclusive) */
+#define UFS_NX_WRITE_END      5111808ULL               /* 19.5 GiB / 4096 (exclusive) */
+#define UFS_NX_UNIXNU_FIRST   115482368ULL             /* unixnu start LBA on LUN 0 */
+#define UFS_NX_UNIXNU_BLOCKS  8388608ULL               /* unixnu total 4K blocks (32 GiB) */
 
 struct loader_block_part {
 	char name[36];
@@ -105,6 +117,7 @@ struct loader_block {
 	uint32_t write_part_plus_one;
 	uint32_t write_reserved;
 	uint64_t write_first;
+	uint64_t write_end;            /* exclusive upper bound in partition blocks (0: legacy darwin unbounded) */
 	struct {
 		volatile uint32_t request;
 		uint32_t part;
@@ -198,16 +211,24 @@ static LCK_MTX_DECLARE(ufs_write_mtx, &ufs_lck_grp);
 #define VAR_SAVE_IDLE      1
 #define VAR_SAVE_WANTED    2
 #define VAR_SAVE_DONE      3
-#define VAR_SAVE_MS        20000        /* at most this long on the way out (var_save_ms=N) */
+#define VAR_SAVE_MS        45000        /* at most this long on the way out (var_save_ms=N) */
 
 static volatile int ufs_var_save = VAR_SAVE_NONE;
 static int ufs_var_busy_pid;
 
 /* ufs_write=1 and the one partition it is for: everything else answers EROFS as it always did */
 static int ufs_write_part = -1;
+static uint64_t ufs_write_first_lba;    /* inclusive lower bound in native 4K blocks */
+static uint64_t ufs_write_end_lba;      /* exclusive upper bound in native 4K blocks */
 static volatile bool ufs_write_busy;            /* a write of ours has this kernel's list out: not a failure */
 static bool ufs_write_out, ufs_write_was_native;        /* the list is out for writing, and was in before */
 static uint64_t ufs_writes, ufs_write_bytes, ufs_write_errors, ufs_write_refused;
+
+static bool
+ufs_write_range_ok(uint64_t lba, uint64_t count, uint64_t first, uint64_t end)
+{
+	return count != 0 && first < end && lba >= first && lba < end && count <= end - lba;
+}
 
 SYSCTL_DECL(_kern_redwood);
 SYSCTL_QUAD(_kern_redwood, OID_AUTO, ufs_requests, CTLFLAG_RD | CTLFLAG_LOCKED, &ufs_requests,
@@ -429,8 +450,10 @@ redwood_ufs_report(const char *when)
 	    "copying %llu ms\n", when, ufs_requests, ufs_small, ufs_medium, ufs_large, ufs_sequential,
 	    ufs_errors, ufs_bytes, ufs_wait_us / 1000, loader_ns / 1000000, ufs_copy_us / 1000);
 	if (ufs_write_part >= 0 || ufs_writes != 0 || ufs_write_refused != 0) {
-		printf("ufs: %s: %llu writes into darwin, %llu bytes, read back by the loader; %llu did not "
-		    "finish, %llu refused here\n", when, ufs_writes, ufs_write_bytes, ufs_write_errors,
+		const char *wname = (ufs_write_part >= 0 && (uint32_t)ufs_write_part < ufs_parts)
+		    ? (const char *)ufs_page->part[ufs_write_part].name : "none";
+		printf("ufs: %s: %llu writes into %s, %llu bytes, read back by the loader; %llu did not "
+		    "finish, %llu refused here\n", when, ufs_writes, wname, ufs_write_bytes, ufs_write_errors,
 		    ufs_write_refused);
 	}
 }
@@ -566,20 +589,24 @@ ufs_read(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
 static int
 ufs_write(uint32_t part, uint64_t offset, const uint8_t *src, uint64_t len)
 {
-	uint64_t nbs, per;
+	uint64_t nbs, per, part_bytes, lba, blk_count;
 	int error = 0;
 
-	if (!ufs_ready || ufs_write_part < 0 || part != (uint32_t)ufs_write_part) {
+	if (!ufs_ready || ufs_write_part < 0 || part != (uint32_t)ufs_write_part ||
+	    ufs_write_first_lba >= ufs_write_end_lba) {
 		ufs_write_refused++;
 		return EROFS;
 	}
 	nbs = ufs_page->part[part].block_size;
-	if (len == 0 || offset % nbs != 0 || len % nbs != 0) {
-		return EINVAL;          /* whole blocks only: nothing is read before a write */
+	if (nbs != 4096ULL || len == 0 || offset % nbs != 0 || len % nbs != 0) {
+		return EINVAL;          /* whole 4K blocks only: nothing is read before a write */
 	}
-	if (offset / nbs < UFS_WRITE_FIRST || offset > ufs_part_bytes(part) ||
-	    len > ufs_part_bytes(part) - offset) {
-		/* the iOS volume, the cryptexes, and anything past the partition's end: never */
+	part_bytes = ufs_part_bytes(part);
+	lba = offset / nbs;
+	blk_count = len / nbs;
+	if (offset > part_bytes || len > part_bytes - offset ||
+	    !ufs_write_range_ok(lba, blk_count, ufs_write_first_lba, ufs_write_end_lba)) {
+		/* Outside safe writable window (system-zh.apfs, HKFONT01 @ 20 GiB, or past end): NEVER */
 		ufs_write_refused++;
 		return EROFS;
 	}
@@ -599,7 +626,7 @@ ufs_write(uint32_t part, uint64_t offset, const uint8_t *src, uint64_t len)
 		ufs_write_out = true;
 		if (ufs_write_was_native) {
 			ufs_native_on = false;
-			ufs_native_out("writing the data volume into darwin");
+			ufs_native_out("writing the data volume into flash");
 		}
 	}
 	while (len > 0 && error == 0) {
@@ -837,8 +864,14 @@ ufs_cwrite(dev_t dev, struct uio *uio, __unused int ioflag)
 		return EPERM;
 	}
 	nbs = ufs_page->part[part].block_size;
-	if (uio_offset(uio) < 0 || (uint64_t)uio_offset(uio) % nbs != 0 || (uint64_t)uio_resid(uio) % nbs != 0) {
+	if (nbs != 4096ULL || uio_offset(uio) < 0 || uio_resid(uio) <= 0 ||
+	    (uint64_t)uio_offset(uio) % nbs != 0 || (uint64_t)uio_resid(uio) % nbs != 0) {
 		return EINVAL;
+	}
+	if (!ufs_write_range_ok((uint64_t)uio_offset(uio) / nbs, (uint64_t)uio_resid(uio) / nbs,
+	    ufs_write_first_lba, ufs_write_end_lba)) {
+		ufs_write_refused++;
+		return EROFS;
 	}
 	bounce = kalloc_data(ufs_buffer_size, Z_WAITOK);
 	if (bounce == NULL) {
@@ -1461,7 +1494,7 @@ redwood_ufs_init(void)
 	ufs_parts = ufs_page->parts;
 	ufs_buffer_size = ufs_page->buffer_size;
 	buffer_pa = ufs_page->buffer_pa;
-	ufs_buffer = (const uint8_t *)(ml_io_map_unmappable((vm_offset_t)(buffer_pa & ~(UFS_PAGE - 1)),
+	ufs_buffer = (uint8_t *)(ml_io_map_unmappable((vm_offset_t)(buffer_pa & ~(UFS_PAGE - 1)),
 	    ((buffer_pa & (UFS_PAGE - 1)) + ufs_buffer_size + UFS_PAGE - 1) & ~(UFS_PAGE - 1), VM_WIMG_DEFAULT) +
 	    (buffer_pa & (UFS_PAGE - 1)));
 	ufs_seq = ufs_page->answer.answered;      /* a loader that served an earlier kernel counts on from there */
@@ -1493,52 +1526,100 @@ redwood_ufs_init(void)
 	    "through the loader's page at %llx and its %u KB buffer\n", made, pa, ufs_buffer_size >> 10);
 
 	/*
-	 * ufs_write=1: /dev/rufs_darwin takes writes, past the iOS volume and the cryptexes. darwin
-	 * has to be the partition the port was set up with, in everything the loader's table says of
-	 * it; the loader looks at its GUIDs besides, and refuses the same bounds of its own accord.
+	 * ufs_write=1: /dev/rufs_unixnu (NX789J, [6 GiB, 19.5 GiB)) or /dev/rufs_darwin (legacy) takes
+	 * writes. Both sides (loader + kernel) independently verify partition identity and intersect
+	 * their writable LBA windows; block devices /dev/ufs_* remain permanently EROFS.
 	 */
 	check = 0;
 	if (PE_parse_boot_argn("ufs_write", &check, sizeof(check)) && check == 1) {
 		uint32_t offered = ufs_page->write_part_plus_one;
+		uint64_t l_first = ufs_page->write_first;
+		uint64_t l_end = ufs_page->write_end;
+		uint32_t unixnu_count = 0, darwin_count = 0;
 
-		if (offered == 0 || offered > ufs_parts || ufs_page->write_first != UFS_WRITE_FIRST) {
+		/* Pre-count non-unit target partitions so duplicate names ALWAYS revoke write permission. */
+		for (uint32_t i = 0; i < ufs_parts; i++) {
+			if (ufs_page->part[i].flags & BLOCK_PART_UNIT) {
+				continue;
+			}
+			if (strncmp((const char *)ufs_page->part[i].name, "unixnu", 7) == 0) {
+				unixnu_count++;
+			} else if (strncmp((const char *)ufs_page->part[i].name, "darwin", 7) == 0) {
+				darwin_count++;
+			}
+		}
+
+		if (offered == 0 || offered > ufs_parts) {
 			printf("ufs: the loader offers no partition to write into (ufs_write=1 on its command "
 			    "line too, and a loader that knows about writes)\n");
 		}
-		for (uint32_t i = 0; offered != 0 && i < ufs_parts; i++) {
+		for (uint32_t i = 0; offered != 0 && offered <= ufs_parts && i < ufs_parts; i++) {
 			const char *why = NULL;
+			bool is_unixnu = (strncmp((const char *)ufs_page->part[i].name, "unixnu", 7) == 0);
+			bool is_darwin = (strncmp((const char *)ufs_page->part[i].name, "darwin", 7) == 0);
 
-			if (strncmp((const char *)ufs_page->part[i].name, "darwin", 7) != 0) {
+			if (!is_unixnu && !is_darwin) {
 				continue;
 			}
-			if (i != offered - 1) {
-				why = "the loader offers another partition";
-			} else if (ufs_page->part[i].flags & BLOCK_PART_UNIT) {
+			if (ufs_page->part[i].flags & BLOCK_PART_UNIT) {
 				why = "it is a whole logical unit, not the partition";
-			} else if (ufs_page->part[i].unit != 0) {
-				/* the first unit UEFI lists, which this kernel's own driver reads as LUN 0 and
-				 * has compared with the loader's reads; the device path this firmware gives
-				 * says no logical unit number at all, so part[].lun is 0xff for every unit */
-				why = "it is not on the first logical unit";
-			} else if (ufs_page->part[i].start_lba != UFS_DARWIN_FIRST) {
-				why = "it does not begin where it did";
-			} else if (ufs_page->part[i].blocks != UFS_DARWIN_BLOCKS) {
-				why = "it is not the size it was";
+			} else if (is_unixnu && unixnu_count != 1) {
+				why = "duplicate unixnu partition";
+			} else if (is_darwin && darwin_count != 1) {
+				why = "duplicate darwin partition";
+			} else if (i != offered - 1) {
+				why = "the loader offers another partition";
 			} else if (ufs_page->part[i].block_size != 4096) {
 				why = "its blocks are not 4096 bytes";
+			} else if (is_unixnu) {
+				uint64_t first = l_first > UFS_NX_WRITE_FIRST ? l_first : UFS_NX_WRITE_FIRST;
+				uint64_t end = (l_end != 0 && l_end < UFS_NX_WRITE_END) ? l_end : UFS_NX_WRITE_END;
+
+				if (ufs_page->part[i].unit != 0xffff && ufs_page->part[i].unit != 0) {
+					why = "unexpected unit index for unixnu";
+				} else if (ufs_page->part[i].start_lba != UFS_NX_UNIXNU_FIRST) {
+					why = "unixnu start LBA mismatch";
+				} else if (ufs_page->part[i].blocks != UFS_NX_UNIXNU_BLOCKS) {
+					why = "unixnu block count mismatch";
+				} else if (l_end == 0 || l_first < UFS_NX_WRITE_FIRST || l_end > UFS_NX_WRITE_END) {
+					why = "loader write window outside NX789J [6 GiB, 19.5 GiB) safe bounds";
+				} else if (first >= end || end > UFS_NX_UNIXNU_BLOCKS) {
+					why = "empty intersected write window";
+				} else {
+					ufs_write_part = (int)i;
+					ufs_write_first_lba = first;
+					ufs_write_end_lba = end;
+				}
+			} else {
+				uint64_t end = (l_end != 0 && l_end < UFS_DARWIN_BLOCKS) ? l_end : UFS_DARWIN_BLOCKS;
+
+				if (l_first != UFS_WRITE_FIRST) {
+					why = "loader write_first mismatch for darwin";
+				} else if (ufs_page->part[i].unit != 0) {
+					why = "it is not on the first logical unit";
+				} else if (ufs_page->part[i].start_lba != UFS_DARWIN_FIRST) {
+					why = "it does not begin where it did";
+				} else if (ufs_page->part[i].blocks != UFS_DARWIN_BLOCKS) {
+					why = "it is not the size it was";
+				} else if (UFS_WRITE_FIRST >= end) {
+					why = "empty write window";
+				} else {
+					ufs_write_part = (int)i;
+					ufs_write_first_lba = UFS_WRITE_FIRST;
+					ufs_write_end_lba = end;
+				}
 			}
 			if (why != NULL) {
-				printf("ufs: darwin: no write will be asked for: %s\n", why);
-				continue;
+				printf("ufs: %s: no write will be asked for: %s\n", ufs_page->part[i].name, why);
 			}
-			ufs_write_part = (int)i;
 		}
 		if (ufs_write_part >= 0) {
-			printf("ufs: /dev/rufs_darwin takes writes, whole blocks from %llu on (%llu MB of it); "
-			    "everything else of the storage is read only\n", UFS_WRITE_FIRST,
-			    (UFS_DARWIN_BLOCKS - UFS_WRITE_FIRST) * 4096 >> 20);
+			printf("ufs: /dev/rufs_%s takes writes, whole 4K blocks [%llu, %llu) (%llu MB); "
+			    "everything else of the storage is read only\n",
+			    ufs_page->part[ufs_write_part].name, ufs_write_first_lba, ufs_write_end_lba,
+			    (ufs_write_end_lba - ufs_write_first_lba) * 4096ULL >> 20);
 		} else {
-			printf("ufs: nothing takes writes: darwin is not among the partitions\n");
+			printf("ufs: nothing takes writes: no verified writable partition\n");
 		}
 	}
 

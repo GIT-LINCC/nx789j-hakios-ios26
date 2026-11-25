@@ -1,0 +1,15 @@
+diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
+--- a/bsd/kern/kern_shutdown.c
++++ b/bsd/kern/kern_shutdown.c
+@@ -199,6 +199,11 @@ reboot_kernel(int howto, char *message)
+ 		return EBUSY;
+ 	}
+ 
++	if ((howto & (RB_PANIC | RB_QUICK | RB_NOSYNC)) == 0) {
++		extern void redwood_var_save_on_return(void);
++		redwood_var_save_on_return();
++	}
++
+ 	lck_mtx_lock(&vm_swap_data_lock);
+ 
+ 	/* Turn OFF future swapfile reclaimation / compaction etc.*/

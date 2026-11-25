@@ -1941,6 +1941,23 @@ ufs_survey(void)
 #define BLOCK_DARWIN_UNIQ  { 0xfd6854ad, 0x24aa, 0x4fc3, { 0x94, 0xfe, 0x29, 0x01, 0x16, 0x85, 0x8d, 0x68 } }
 
 /*
+ * NX789J (SM8750) LUN 0 "unixnu" (sda13, 32 GiB):
+ *   [0, 6 GiB)         system-zh.apfs + growth reserve (NEVER writable)
+ *   [6 GiB, 19.5 GiB)  safe writable window (13.5 GiB, relative LBA [1572864, 5111808))
+ *   [19.5 GiB, 20 GiB) 512 MiB guard band (NEVER writable)
+ *   [20 GiB, 20.073 G) HKFONT01 CJK font bundle (NEVER writable)
+ */
+#define BLOCK_NX_UNIXNU_FIRST     115482368ULL
+#define BLOCK_NX_UNIXNU_LAST      123870975ULL
+#define BLOCK_NX_UNIXNU_BLOCKS    8388608ULL
+#define BLOCK_NX_WRITE_FIRST      1572864ULL           /* 6 GiB / 4096 (inclusive) */
+#define BLOCK_NX_WRITE_END        5111808ULL           /* 19.5 GiB / 4096 (exclusive) */
+#define BLOCK_NX_ABS_WRITE_FIRST  (BLOCK_NX_UNIXNU_FIRST + BLOCK_NX_WRITE_FIRST)  /* 117055232 */
+#define BLOCK_NX_ABS_WRITE_END    (BLOCK_NX_UNIXNU_FIRST + BLOCK_NX_WRITE_END)    /* 120594176 */
+#define BLOCK_NX_UNIXNU_TYPE      { 0x0fc63daf, 0x8483, 0x4772, { 0x8e, 0x79, 0x3d, 0x69, 0xd8, 0x47, 0x7d, 0xe4 } }
+#define BLOCK_NX_UNIXNU_UNIQ      { 0x4fdf0d56, 0x34e0, 0x4ca0, { 0x8f, 0x16, 0x1c, 0x0e, 0x3f, 0xc9, 0x68, 0xa7 } }
+
+/*
  * The partitions first, then the logical units they are on (BLOCK_PART_UNIT, named unit0, unit1,
  * ... in the order UEFI lists them). Each partition says which of those it is on and where it
  * begins there, so that a reader of the units themselves -- the kernel's own UFS driver -- finds
@@ -1974,6 +1991,7 @@ struct loader_block {
 	uint32_t write_part_plus_one;
 	uint32_t write_reserved;
 	uint64_t write_first;
+	uint64_t write_end;            /* exclusive upper bound in partition blocks (0: legacy darwin unbounded) */
 	/* written by the kernel: what it wants, then request is advanced */
 	struct {
 		volatile uint32_t request;
@@ -2024,6 +2042,8 @@ static efi_block_io *block_bios[BLOCK_MAX_PARTS];
 static int block_enabled;
 static int block_write_requested;       /* ufs_write=1 on the command line */
 static int block_write_part = -1;       /* the only partition a write may reach; -1: none, writes refused */
+static uint64_t block_write_first_lba;  /* inclusive lower bound in partition blocks */
+static uint64_t block_write_end_lba;    /* exclusive upper bound in partition blocks */
 static int block_dsu_part = -1;         /* the DSU image's entry (BLOCK_PART_DSU); -1: none */
 static uint64_t block_writes, block_writes_refused, block_write_bytes;
 
@@ -2331,10 +2351,12 @@ static unsigned dsu_extents;
 static uint64_t dsu_bytes;
 
 /* ------------------------------------------------------------------------ */
-/* NX789J bare-metal read-only UFSHCI (0x1d84000) + Apps SMMU SID 0x60      */
+/* NX789J bare-metal UFSHCI (0x1d84000) + Apps SMMU SID 0x60                */
 /* fallback when 60-module UEFI has no HWIODxe / EFI_PARTITION_INFO_GUID.   */
-/* Strictly read-only (direction 0 or 2 READ(10) 0x28 only, write_blocks=0) */
-/* and strictly timer-counter polled (CNTVCT_EL0/CNTFRQ_EL0, no BS->stall). */
+/* Read-only by default; ONLY when ufs_write=1 AND LUN 0 unixnu uniquely    */
+/* passes dual-GUID + LBA verification is WRITE(10) 0x2A + SYNCHRONIZE      */
+/* CACHE(10) 0x35 enabled strictly inside [6 GiB, 19.5 GiB).                */
+/* Strictly timer-counter polled (CNTVCT_EL0/CNTFRQ_EL0, no BS->stall).     */
 
 enum {
 	kUcdOffset  = 4096,
@@ -2366,13 +2388,25 @@ struct nx_ro_part {
 	char name[24];
 	uint8_t lun;
 	uint64_t start_lba;
+	uint64_t end_lba;
+	efi_guid type_guid;
+	efi_guid unique_guid;
 	efi_block_media media;
 	efi_block_io bio;
 };
 static struct nx_ro_part nx_ro_parts[NX_MAX_RO_PARTS];
 static uint32_t nx_ro_part_count;
+static uint32_t nx_unixnu_gpt_count;  /* total LUN 0 GPT entries named "unixnu" (must be == 1 to arm writes) */
+static efi_block_io *nx_unixnu_bio;     /* non-NULL ONLY when ufs_write=1 and unixnu GPT identity fully verified */
 static uint64_t nx_ufshc_reads, nx_ufshc_read_errors;
+static uint64_t nx_ufshc_writes, nx_ufshc_write_errors, nx_ufshc_flushes;
 static uint32_t nx_ufshc_last_ocs, nx_ufshc_last_proto, nx_ufshc_last_scsi;
+
+static int
+nx_write_range_ok(uint64_t lba, uint64_t count, uint64_t first, uint64_t end)
+{
+	return count != 0 && first < end && lba >= first && lba < end && count <= end - lba;
+}
 
 struct nx_efi_cpu_arch {
 	void *flush_data_cache, *enable_interrupt, *disable_interrupt, *get_interrupt_state, *init;
@@ -2752,7 +2786,7 @@ nx_ufshc_clear_ucd(void)
 	return 1;
 }
 
-/* Read-only UTP submission: direction MUST be 0 (no data) or 2 (device -> host). */
+/* UTP submission: direction 0 (no data), 2 (device -> host read), or 1 (host -> device write, gated on unixnu). */
 static int
 nx_ufshc_submit(uint32_t direction, uint32_t data_bytes, uint64_t timeout_us, uint32_t *ocs_out)
 {
@@ -2763,8 +2797,18 @@ nx_ufshc_submit(uint32_t direction, uint32_t data_bytes, uint64_t timeout_us, ui
 	int final_sample = 0;
 
 	*ocs_out = 15U;
-	if (timeout_us == 0 || data_bytes > kDataMax || (data_bytes & 3U) != 0 ||
-	    (data_bytes != 0 ? direction != 2U : direction != 0U)) {
+	if (timeout_us == 0 || data_bytes > kDataMax || (data_bytes & 3U) != 0) {
+		return -1;
+	}
+	if (data_bytes == 0) {
+		if (direction != 0U) {
+			return -1;
+		}
+	} else if (direction == 1U) {
+		if (!block_write_requested || nx_unixnu_bio == NULL) {
+			return -1;
+		}
+	} else if (direction != 2U) {
 		return -1;
 	}
 	if (nx_ufshc_poisoned) {
@@ -2833,7 +2877,7 @@ nx_ufshc_submit(uint32_t direction, uint32_t data_bytes, uint64_t timeout_us, ui
 			nx_delay_us(2);
 		}
 	}
-	inval_dcache(dma_pa, dma_pa + kDataOffset + data_bytes);
+	inval_dcache(dma_pa, dma_pa + kDataOffset + (direction == 2U ? data_bytes : 0U));
 	nx_ufshc_last_ocs = *ocs_out;
 	return *ocs_out == 0 ? 0 : -6;
 }
@@ -2934,12 +2978,11 @@ nx_ufshc_query_read(uint8_t opcode, uint8_t idn, uint32_t *val_out)
 	return 0;
 }
 
-/* Read-only SCSI command: direction is 0 (no data) or 2 (device -> host). */
+/* SCSI command over UTP: direction 0 (no data), 2 (device -> host read), or 1 (host -> device write). */
 static int
-nx_ufshc_scsi(uint8_t lun, const uint8_t *cdb, unsigned cdb_len, uint32_t data_bytes,
+nx_ufshc_scsi_ex(uint8_t lun, uint32_t direction, const uint8_t *cdb, unsigned cdb_len, uint32_t data_bytes,
     uint64_t timeout_us, uint32_t *scsi_out)
 {
-	uint32_t direction = data_bytes != 0 ? 2U : 0U;
 	uint32_t ocs = 15U, residual;
 	unsigned len;
 	uint8_t *ucd;
@@ -2949,12 +2992,15 @@ nx_ufshc_scsi(uint8_t lun, const uint8_t *cdb, unsigned cdb_len, uint32_t data_b
 	if (cdb == NULL || cdb_len == 0 || cdb_len > 16U || data_bytes > kDataMax || (data_bytes & 3U) != 0) {
 		return -1;
 	}
+	if (direction == 1U && (!block_write_requested || nx_unixnu_bio == NULL || lun != 0U)) {
+		return -1;
+	}
 	if (!nx_ufshc_clear_ucd()) {
 		return -2;
 	}
 	ucd = nx_ufs_dma + kUcdOffset;
 	ucd[0] = 0x01U;
-	ucd[1] = direction == 2U ? 0x40U : 0x00U;
+	ucd[1] = direction == 2U ? 0x40U : (direction == 1U ? 0x20U : 0x00U);
 	ucd[2] = lun;
 	nx_put_be32(ucd + 12, data_bytes);
 	for (unsigned i = 0; i < cdb_len; i++) {
@@ -2982,6 +3028,109 @@ nx_ufshc_scsi(uint8_t lun, const uint8_t *cdb, unsigned cdb_len, uint32_t data_b
 		return nx_ufshc_proto_err(6);
 	}
 	return *scsi_out == 0 ? 0 : -5;
+}
+
+/* Read-only SCSI command: direction is 0 (no data) or 2 (device -> host). */
+static int
+nx_ufshc_scsi(uint8_t lun, const uint8_t *cdb, unsigned cdb_len, uint32_t data_bytes,
+    uint64_t timeout_us, uint32_t *scsi_out)
+{
+	return nx_ufshc_scsi_ex(lun, data_bytes != 0 ? 2U : 0U, cdb, cdb_len, data_bytes, timeout_us, scsi_out);
+}
+
+/* Hard-locked WRITE(10) strictly inside NX789J LUN 0 unixnu [6 GiB, 19.5 GiB). */
+static int
+nx_ufshc_write4k(uint8_t lun, uint64_t abs_lba, uint32_t blocks, const void *src)
+{
+	uint8_t cdb[10];
+	uint32_t scsi = 0;
+
+	if (!block_write_requested || nx_unixnu_bio == NULL || !nx_ufshc_ready ||
+	    lun != 0U || src == NULL || blocks == 0 || blocks > kDataMax / 4096U ||
+	    !nx_write_range_ok(abs_lba, blocks, BLOCK_NX_ABS_WRITE_FIRST, BLOCK_NX_ABS_WRITE_END) ||
+	    abs_lba > 0xffffffffULL - (blocks - 1U)) {
+		nx_ufshc_write_errors++;
+		return 0;
+	}
+	memcpy(nx_ufs_dma + kDataOffset, src, (size_t)blocks * 4096U);
+	cdb[0] = 0x2aU; /* WRITE(10) */
+	cdb[1] = 0;
+	cdb[2] = (uint8_t)(abs_lba >> 24);
+	cdb[3] = (uint8_t)(abs_lba >> 16);
+	cdb[4] = (uint8_t)(abs_lba >> 8);
+	cdb[5] = (uint8_t)abs_lba;
+	cdb[6] = 0;
+	cdb[7] = (uint8_t)(blocks >> 8);
+	cdb[8] = (uint8_t)blocks;
+	cdb[9] = 0;
+	if (nx_ufshc_scsi_ex(0U, 1U, cdb, 10U, blocks * 4096U, 3000000ULL, &scsi) != 0) {
+		nx_ufshc_write_errors++;
+		return 0;
+	}
+	nx_ufshc_writes++;
+	return 1;
+}
+
+static efi_status EFIAPI
+nx_bio_write_blocks(efi_block_io *self, uint32_t media_id, uint64_t lba, uint64_t size, void *buf)
+{
+	uint64_t blocks, abs_lba;
+	const uint8_t *src = (const uint8_t *)buf;
+	const struct nx_ro_part *rp = NULL;
+
+	if (!block_write_requested || nx_unixnu_bio == NULL || self == NULL || self != nx_unixnu_bio ||
+	    self->media == NULL || self->media->read_only || buf == NULL || media_id != self->media->media_id) {
+		return 0x800000000000000FULL; /* EFI_ACCESS_DENIED */
+	}
+	if (size == 0 || (size & 4095ULL) != 0) {
+		return 0x8000000000000002ULL; /* EFI_INVALID_PARAMETER */
+	}
+	blocks = size / 4096ULL;
+	if (!nx_write_range_ok(lba, blocks, BLOCK_NX_WRITE_FIRST, BLOCK_NX_WRITE_END)) {
+		return 0x800000000000000FULL; /* EFI_ACCESS_DENIED */
+	}
+	for (uint32_t k = 0; k < nx_ro_part_count; k++) {
+		if (self == &nx_ro_parts[k].bio) {
+			rp = &nx_ro_parts[k];
+			break;
+		}
+	}
+	if (rp == NULL || rp->lun != 0U || rp->start_lba != BLOCK_NX_UNIXNU_FIRST ||
+	    rp->end_lba != BLOCK_NX_UNIXNU_LAST || rp->media.last_block != BLOCK_NX_UNIXNU_BLOCKS - 1ULL) {
+		return 0x800000000000000FULL;
+	}
+	abs_lba = rp->start_lba + lba;
+	if (!nx_write_range_ok(abs_lba, blocks, BLOCK_NX_ABS_WRITE_FIRST, BLOCK_NX_ABS_WRITE_END)) {
+		return 0x800000000000000FULL;
+	}
+	while (blocks > 0) {
+		uint32_t take = blocks > (kDataMax / 4096U) ? (kDataMax / 4096U) : (uint32_t)blocks;
+
+		if (!nx_ufshc_write4k(0U, abs_lba, take, src)) {
+			return 0x8000000000000007ULL; /* EFI_DEVICE_ERROR */
+		}
+		src += (uint64_t)take * 4096ULL;
+		abs_lba += take;
+		blocks -= take;
+	}
+	return 0;
+}
+
+static efi_status EFIAPI
+nx_bio_flush_blocks(efi_block_io *self)
+{
+	static const uint8_t sync_cdb[10] = { 0x35U, 0, 0, 0, 0, 0, 0, 0, 0, 0 }; /* SYNCHRONIZE CACHE(10) */
+	uint32_t scsi = 0;
+
+	if (!block_write_requested || nx_unixnu_bio == NULL || self != nx_unixnu_bio || !nx_ufshc_ready) {
+		return 0x800000000000000FULL;
+	}
+	if (nx_ufshc_scsi_ex(0U, 0U, sync_cdb, 10U, 0U, 5000000ULL, &scsi) != 0) {
+		nx_ufshc_write_errors++;
+		return 0x8000000000000007ULL; /* EFI_DEVICE_ERROR */
+	}
+	nx_ufshc_flushes++;
+	return 0;
 }
 
 static int
@@ -3214,6 +3363,8 @@ nx_ufshc_restore(const char *when)
 	nx_ufshc_active = 0;
 	nx_ufshc_ready = 0;
 	nx_ufshc_parts_ready = 0;
+	nx_unixnu_gpt_count = 0;
+	nx_unixnu_bio = NULL;
 }
 
 static int
@@ -3234,8 +3385,13 @@ nx_ufshc_init(void)
 	nx_ufshc_poisoned = 0;
 	nx_ufshc_ready = 0;
 	nx_ufshc_parts_ready = 0;
+	nx_unixnu_gpt_count = 0;
+	nx_unixnu_bio = NULL;
 	nx_ufshc_reads = 0;
 	nx_ufshc_read_errors = 0;
+	nx_ufshc_writes = 0;
+	nx_ufshc_write_errors = 0;
+	nx_ufshc_flushes = 0;
 
 	if (!nx_ensure_mmio_mapped(NX_GCC_UFS_PAGE, NX_GCC_UFS_MAP_SIZE) ||
 	    !nx_ensure_mmio_mapped(NX_UFSHC_PA, NX_UFSHC_MAP_SIZE) ||
@@ -3451,6 +3607,7 @@ nx_ufshc_init(void)
 		return 0;
 	}
 	nx_ro_part_count = 0;
+	nx_unixnu_gpt_count = 0;
 	for (uint32_t i = 0; i < entry_count; i++) {
 		const uint8_t *e = ufs_buffer + i * 128U;
 		uint64_t ef, el;
@@ -3496,23 +3653,32 @@ nx_ufshc_init(void)
 			rp->bio.media = &rp->media;
 			rp->bio.read_blocks = nx_bio_read_blocks;
 			nx_ro_part_count++;
-		} else if (nx_gpt_name_eq(e + 56, "unixnu") && nx_ro_part_count < NX_MAX_RO_PARTS) {
-			struct nx_ro_part *rp = &nx_ro_parts[nx_ro_part_count];
-			memset(rp, 0, sizeof(*rp));
-			memcpy(rp->name, "unixnu", 7);
-			rp->lun = 0;
-			rp->start_lba = ef;
-			rp->media.media_id = 10U + nx_ro_part_count;
-			rp->media.present = 1U;
-			rp->media.logical = 1U;
-			rp->media.read_only = 1U;
-			rp->media.block_size = 4096U;
-			rp->media.io_align = 4096U;
-			rp->media.last_block = el - ef;
-			rp->bio.revision = 0x00010000ULL;
-			rp->bio.media = &rp->media;
-			rp->bio.read_blocks = nx_bio_read_blocks;
-			nx_ro_part_count++;
+		} else if (nx_gpt_name_eq(e + 56, "unixnu")) {
+			/* Count EVERY LUN 0 GPT entry named "unixnu" even if NX_MAX_RO_PARTS is full. */
+			nx_unixnu_gpt_count++;
+			if (nx_ro_part_count < NX_MAX_RO_PARTS) {
+				struct nx_ro_part *rp = &nx_ro_parts[nx_ro_part_count];
+				memset(rp, 0, sizeof(*rp));
+				memcpy(rp->name, "unixnu", 7);
+				rp->lun = 0;
+				rp->start_lba = ef;
+				rp->end_lba = el;
+				memcpy(&rp->type_guid, e + 0, sizeof(rp->type_guid));
+				memcpy(&rp->unique_guid, e + 16, sizeof(rp->unique_guid));
+				rp->media.media_id = 10U + nx_ro_part_count;
+				rp->media.present = 1U;
+				rp->media.logical = 1U;
+				rp->media.read_only = 1U;
+				rp->media.block_size = 4096U;
+				rp->media.io_align = 4096U;
+				rp->media.last_block = el - ef;
+				rp->bio.revision = 0x00010000ULL;
+				rp->bio.media = &rp->media;
+				rp->bio.read_blocks = nx_bio_read_blocks;
+				rp->bio.write_blocks = NULL;
+				rp->bio.flush_blocks = NULL;
+				nx_ro_part_count++;
+			}
 		}
 	}
 	if (meta_found != 1 || data_found != 1) {
@@ -3944,6 +4110,8 @@ block_start(void)
 		}
 		if (block_write_requested && block_is_darwin(info, bio, bp)) {
 			block_write_part = (int)block_shared.parts;
+			block_write_first_lba = BLOCK_WRITE_FIRST;
+			block_write_end_lba = bp->blocks;
 		}
 		block_bios[block_shared.parts++] = bio;
 		if (block_probe_requested && bp->name[0] == 'd' && bp->name[1] == 'a' && bp->name[2] == 'r' &&
@@ -3968,21 +4136,76 @@ block_start(void)
 		block_bios[block_shared.parts++] = units[u].bio;
 	}
 	if (PLAT == &platform_nx789j && nx_ufshc_parts_ready && count == 0) {
+		static const efi_guid nx_type = BLOCK_NX_UNIXNU_TYPE;
+		static const efi_guid nx_uniq = BLOCK_NX_UNIXNU_UNIQ;
+		uint32_t unixnu_count = 0;
+
+		/* Pass 1: reset ALL partitions read-only and count every "unixnu" entry before arming any write. */
+		nx_unixnu_bio = NULL;
+		block_write_part = -1;
+		block_write_first_lba = 0;
+		block_write_end_lba = 0;
+		for (uint32_t k = 0; k < nx_ro_part_count; k++) {
+			nx_ro_parts[k].media.read_only = 1U;
+			nx_ro_parts[k].bio.write_blocks = NULL;
+			nx_ro_parts[k].bio.flush_blocks = NULL;
+			if (str_eq(nx_ro_parts[k].name, "unixnu")) {
+				unixnu_count++;
+			}
+		}
+		if (block_write_requested && (nx_unixnu_gpt_count != 1U || unixnu_count != 1U)) {
+			print("ufs: nx789j: unixnu: writes REFUSED (non-unique unixnu: gpt=%d parts=%d)\n",
+			    (uint64_t)nx_unixnu_gpt_count, (uint64_t)unixnu_count);
+		}
+
+		/* Pass 2: publish partitions and arm writes ONLY if unixnu is globally unique and verified. */
 		for (uint32_t k = 0; k < nx_ro_part_count && block_shared.parts + 1 < BLOCK_MAX_PARTS; k++) {
+			struct nx_ro_part *rp = &nx_ro_parts[k];
 			struct loader_block_part *bp = &block_shared.part[block_shared.parts];
 			unsigned m = 0;
 
 			memset(bp, 0, sizeof(*bp));
-			while (nx_ro_parts[k].name[m] != 0 && m + 1 < sizeof(bp->name)) {
-				bp->name[m] = nx_ro_parts[k].name[m];
+			while (rp->name[m] != 0 && m + 1 < sizeof(bp->name)) {
+				bp->name[m] = rp->name[m];
 				m++;
 			}
 			bp->block_size = 4096U;
-			bp->blocks = nx_ro_parts[k].media.last_block + 1ULL;
-			bp->start_lba = nx_ro_parts[k].start_lba;
+			bp->blocks = rp->media.last_block + 1ULL;
+			bp->start_lba = rp->start_lba;
 			bp->unit = 0xffff;
 			bp->lun = 0xff; /* keep kernel native UFS off so all reads use nx_ufshc mailbox cleanly */
-			block_bios[block_shared.parts++] = &nx_ro_parts[k].bio;
+
+			if (block_write_requested && nx_unixnu_gpt_count == 1U && unixnu_count == 1U &&
+			    str_eq(rp->name, "unixnu")) {
+				const char *why = NULL;
+
+				if (rp->lun != 0U) {
+					why = "not on LUN 0";
+				} else if (memcmp(&rp->type_guid, &nx_type, sizeof(nx_type)) != 0) {
+					why = "type GUID mismatch";
+				} else if (memcmp(&rp->unique_guid, &nx_uniq, sizeof(nx_uniq)) != 0) {
+					why = "unique GUID mismatch";
+				} else if (rp->start_lba != BLOCK_NX_UNIXNU_FIRST || rp->end_lba != BLOCK_NX_UNIXNU_LAST) {
+					why = "start/end LBA mismatch";
+				} else if (bp->block_size != 4096U || bp->blocks != BLOCK_NX_UNIXNU_BLOCKS) {
+					why = "block size/count mismatch";
+				}
+				if (why != NULL) {
+					print("ufs: nx789j: unixnu: writes REFUSED (%s)\n", why);
+				} else {
+					rp->media.read_only = 0U;
+					rp->bio.write_blocks = nx_bio_write_blocks;
+					rp->bio.flush_blocks = nx_bio_flush_blocks;
+					nx_unixnu_bio = &rp->bio;
+					block_write_part = (int)block_shared.parts;
+					block_write_first_lba = BLOCK_NX_WRITE_FIRST;
+					block_write_end_lba = BLOCK_NX_WRITE_END;
+					print("ufs: nx789j: unixnu (LUN0 LBA %d..%d): safe write window [%d, %d) (abs [%d, %d))\n",
+					    rp->start_lba, rp->end_lba, block_write_first_lba, block_write_end_lba,
+					    BLOCK_NX_ABS_WRITE_FIRST, BLOCK_NX_ABS_WRITE_END);
+				}
+			}
+			block_bios[block_shared.parts++] = &rp->bio;
 		}
 	}
 	/*
@@ -4036,7 +4259,8 @@ block_start(void)
 	block_writes = block_writes_refused = block_write_bytes = 0;
 	if (block_write_part >= 0) {
 		block_shared.write_part_plus_one = (uint32_t)block_write_part + 1;
-		block_shared.write_first = BLOCK_WRITE_FIRST;
+		block_shared.write_first = block_write_first_lba;
+		block_shared.write_end = block_write_end_lba;
 	}
 	block_shared.magic = BLOCK_MAGIC;
 	block_shared.version = BLOCK_VERSION;
@@ -4171,8 +4395,10 @@ block_poll(void)
 				flush_dcache((uint64_t)(uintptr_t)block_buffer, (uint64_t)(uintptr_t)block_buffer + bytes);
 			}
 		} else if (op == BLOCK_OP_WRITE) {
-			if (block_write_part < 0 || part != (uint32_t)block_write_part || lba < BLOCK_WRITE_FIRST) {
-				/* not darwin, or not past what the build writes from the computer: never */
+			if (block_write_part < 0 || part != (uint32_t)block_write_part ||
+			    !nx_write_range_ok(lba, count, block_write_first_lba, block_write_end_lba) ||
+			    bio->write_blocks == NULL || bio->flush_blocks == NULL) {
+				/* outside the verified partition or outside [write_first, write_end): never */
 				if (block_writes_refused++ < 8) {
 					print("ufs: a write of %d blocks from %d of %s: REFUSED\n", count, lba,
 					    block_shared.part[part].name);
@@ -4182,9 +4408,9 @@ block_poll(void)
 			} else {
 				/*
 				 * The kernel filled the buffer and cleaned its lines of it; drop whatever this
-				 * core holds, write, and read back -- the answer says the blocks hold what the
-				 * kernel gave, or the write is no good. The read back overwrites the buffer,
-				 * which the kernel does not need: it has the data.
+				 * core holds, write, flush, and read back -- the answer says the blocks hold
+				 * what the kernel gave, or the write is no good. The read back overwrites the
+				 * buffer, which the kernel does not need: it has the data.
 				 */
 				uint32_t want;
 
@@ -4193,13 +4419,15 @@ block_poll(void)
 				want = ufs_crc32(block_buffer, bytes);
 				s = bio->write_blocks(bio, bio->media->media_id, lba, bytes, block_buffer);
 				if (!EFI_ERROR(s)) {
-					bio->flush_blocks(bio);
+					s = bio->flush_blocks(bio);
+				}
+				if (!EFI_ERROR(s)) {
 					s = bio->read_blocks(bio, bio->media->media_id, lba, bytes, block_buffer);
 					flush_dcache((uint64_t)(uintptr_t)block_buffer,
 					    (uint64_t)(uintptr_t)block_buffer + bytes);
 					if (!EFI_ERROR(s) && ufs_crc32(block_buffer, bytes) != want) {
-						print("ufs: %d blocks from %d of darwin read back DIFFERENT\n",
-						    count, lba);
+						print("ufs: %d blocks from %d of %s read back DIFFERENT\n",
+						    count, lba, block_shared.part[part].name);
 						s = 0x800000000000000AULL;      /* EFI_VOLUME_CORRUPTED */
 					}
 				}
@@ -5414,6 +5642,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	 * loader asked for (the loader stays resident across runs) */
 	block_write_requested = 0;
 	block_write_part = -1;
+	block_write_first_lba = 0;
+	block_write_end_lba = 0;
+	nx_unixnu_bio = NULL;
 	dsu_prefer_unixnu = 0;
 	for (const char *c = pi.cmdline; *c; c++) {
 		if (starts_with(c, "bootcpu=") && (c == pi.cmdline || c[-1] == ' ') && c[8] >= '0' && c[8] <= '7') {
@@ -5954,7 +6185,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	wdt_set_ms(WDT_BITE_MS);
 	hc_take_back("the kernel came back");   /* before anything here touches the storage */
 	if (nx_ufshc_active) {
-		print("ufs: nx789j: served %d read chunks (%d errors)\n", nx_ufshc_reads, nx_ufshc_read_errors);
+		print("ufs: nx789j: served %d read chunks (%d err), %d write chunks (%d err, %d flushes)\n",
+		    nx_ufshc_reads, nx_ufshc_read_errors, nx_ufshc_writes, nx_ufshc_write_errors, nx_ufshc_flushes);
 		nx_ufshc_restore("the kernel came back");
 	}
 	if (hc_known) {
@@ -5964,8 +6196,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		    (uint64_t)block_shared.kernel_native.switched_in, (uint64_t)block_shared.kernel_native.switched_out);
 	}
 	if (block_write_requested) {
-		print("ufs: %d writes into darwin, %d bytes, read back the same; %d refused\n", block_writes,
-		    block_write_bytes, block_writes_refused);
+		const char *wname = (block_write_part >= 0 && (uint32_t)block_write_part < block_shared.parts)
+		    ? block_shared.part[block_write_part].name : "none";
+		print("ufs: %d writes into %s, %d bytes, read back the same; %d refused\n", block_writes,
+		    wname, block_write_bytes, block_writes_refused);
 	}
 	/* ... and its other cores should all be off again: the next kernel cannot start one that is not */
 	for (int i = 1; i < cpu_count; i++) {

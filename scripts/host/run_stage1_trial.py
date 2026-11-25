@@ -192,6 +192,8 @@ ALLOWED_PRIOR_A = {
         'cf865df0d133b8620a120658e0896a24f6b7be2b98472725c6de5fdf3d3f7969',  # hakios stage2 trial-106-cam_live vendor_boot.img (Batch 1+2 120Hz DVFS/DPU sync + V53 Jetsam + xpc-sink + TASK_MAX=1024)
         '9d53cf4541801493276a5c53214c1006d1f4ff647d1c880f68403ea019dc5781',  # hakios stage2 trial-106-cam_live-v2 vendor_boot.img (Batch 1+2 v2 split 31 LaunchAngels + kern.apfs_synthetic mount)
         '420c864a45d5a8a8106a2c3d78f4eba741a26ca1603d30ccea4fd1f84e7cc39e',  # hakios stage2 trial-106-cam_live-v3 vendor_boot.img (Batch 1+2 v3 restore nanoregistryd/nanoregistrylaunchd + 31 LaunchAngels)
+        '5a4cf5faae1ec07e620a9c18e318ef459e974ceed5c37e1961ea6df3d5433af3',  # hakios stage2 trial-107-cam_live vendor_boot.img (Batch 3 triple-locked unixnu [6,19.5 GiB) A/B var_store persistence)
+        'bb32fef077fb228c24abb569121608277a83ca03b98ec65cb1da42441ca5a1dd',  # hakios stage2 trial-107-cam_live-v2 vendor_boot.img (Batch 3 v2 upstream var_store_acl.inc restore_acl + drop_inherited_acl)
     },
 }
 
