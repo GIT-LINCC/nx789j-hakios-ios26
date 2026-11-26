@@ -19,6 +19,7 @@ RTC_SYNC_C = REPO / "userland/rtc_sync.c"
 BUTTONS_C = REPO / "patches/xnu-12377/added/bsd/dev/redwood_buttons.c"
 FAN_C = REPO / "patches/xnu-12377/added/bsd/dev/redwood_rm_fan.c"
 HOOKS_PATCH = REPO / "patches/xnu-12377/periph-t111-hooks.patch"
+INJECT112_PY = REPO / "scripts/userland/build_inject26_t112.py"
 
 
 def pick_host_cc() -> str:
@@ -94,6 +95,8 @@ def test_static_redlines():
     # 3. Step 27A redwood_buttons.c: RO TLMM slider + no boot haptic + exact redwood_touch_post(type, finger, 0, 0) order
     btn_nocmt = re.sub(r"/\*.*?\*/", "", btn_src, flags=re.S)
     assert "nx789j_slider_stats" in btn_nocmt
+    assert "nx789j_slider_event" in btn_nocmt
+    assert "nx789j_slider_test" in btn_nocmt
     assert "RM_SLIDER_GPIO_N" in btn_nocmt and "RM_SLIDER_GPIO_S" in btn_nocmt
     assert "REDWOOD_BUTTON_RINGER" in btn_nocmt
     # Ensure rm_slider never writes to rm_tlmm (only rd(rm_tlmm + ...))
@@ -108,7 +111,7 @@ def test_static_redlines():
         btn_nocmt,
     ), "redwood_buttons.c missing canonical (REDWOOD_BUTTON_DOWN/UP, REDWOOD_BUTTON_RINGER, 0, 0) call"
 
-    # 4. Step 27B redwood_rm_fan.c: 0x1ee hard-skip, SPMI lock balance, default OFF, quiesce
+    # 4. Step 27B redwood_rm_fan.c: 0x1ee hard-skip, SPMI lock balance, default OFF, quiesce, subtype 0x0b mask
     fan_nocmt = re.sub(r"/\*.*?\*/", "", fan_src, flags=re.S)
     assert "PPID_PM8550_FLASH" in fan_nocmt
     assert "0x1ee" in fan_nocmt.lower()
@@ -118,8 +121,26 @@ def test_static_redlines():
     assert "nx789j_fan_duty" in fan_nocmt and "nx789j_fan_stats" in fan_nocmt
     assert "redwood_rm_fan_quiesce" in fan_nocmt
     assert "hakios_dada_panel_is_off" in fan_nocmt
+    assert "g_lpg.subtype == LPG_SUBTYPE_PWM" in fan_nocmt
     assert HOOKS_PATCH.is_file(), "Missing periph-t111-hooks.patch"
-    print("[PASS] Static redline audit (0 ml_io_unmap, 0 RTC writes, 0 slider TLMM writes, 0x1ee guarded, balanced SPMI locks)")
+
+    # 5. Step 27A + 29C-v5 companion dylib script static audit
+    assert INJECT112_PY.is_file(), "Missing scripts/userland/build_inject26_t112.py"
+    inj_src = INJECT112_PY.read_text(encoding="utf-8")
+    assert "\r\n" not in inj_src, "build_inject26_t112.py: CRLF line endings found"
+    for tok in (
+        "hw.nx789j_slider_event",
+        "hw.nx789j_shutdown_blank",
+        "previewRingerStateForReason:",
+        "setRingerMuted:withFeedback:reason:clientType:",
+        "invalidateWithResult:",
+        "SBUIPowerDownView",
+        "SBRestartManager",
+        "FBAsynchronousShutdownTask",
+        "CBController",
+    ):
+        assert tok in inj_src, f"build_inject26_t112.py missing {tok}"
+    print("[PASS] Static redline audit (0 ml_io_unmap, 0 RTC writes, 0 slider TLMM writes, 0x1ee guarded, LPG 0x46=0x80, t112 dylib clean)")
 
 
 def test_step24_rtc_sync(cc: str, tmpdir: Path):
@@ -253,9 +274,9 @@ def test_step27a_slider(cc: str, tmpdir: Path):
     slider_code = extract_c_block(
         btn_src,
         "#define RM_TLMM_PHYS",
-        "static int\nsysctl_nx789j_slider_stats(",
+        "static int\nsysctl_nx789j_slider_event(",
     )
-    # Strip XNU SYSCTL_INT lines so we compile the EXACT rm_slider_step + rm_slider_poll verbatim on host
+    # Strip XNU SYSCTL_INT lines so we compile the EXACT rm_slider_pack_event + rm_slider_step + rm_slider_poll verbatim on host
     slider_code = re.sub(r"SYSCTL_INT\([^;]+;", "", slider_code, flags=re.S)
     harness = tmpdir / "test_slider.c"
     harness.write_text(
@@ -365,33 +386,63 @@ int main(void) {{
     assert(rm_slider.usable);
     mock_now_ns = 0ULL; rm_slider_poll();
     mock_now_ns = 35ULL * NSEC_PER_MSEC; rm_slider_poll();
-    /* Boot SILENT: posts (DOWN=4, RINGER=5, 0, 0) and ZERO boot haptic! */
+    /* Boot SILENT: posts (DOWN=4, RINGER=5, 0, 0), seq==0 (silent boot, no HUD!), ZERO boot haptic! */
     assert(mock_evt_cnt == 1);
     assert(mock_evts[0].type == REDWOOD_BUTTON_DOWN && mock_evts[0].finger == REDWOOD_BUTTON_RINGER);
     assert(mock_evts[0].x == 0 && mock_evts[0].y == 0);
     assert(mock_haptic_cnt == 0);
+    uint64_t ev = rm_slider_pack_event();
+    assert((ev >> 8) == 0ULL && (ev & 1ULL) == 1ULL && (ev & (1ULL << 1)) != 0 && (ev & (1ULL << 4)) != 0);
+    assert((ev & (1ULL << 2)) == 0 && (ev & (1ULL << 3)) == 0);
 
-    /* Live user toggle SILENT -> RING: posts (UP=5, RINGER=5, 0, 0) + ONE haptic tap 24000 */
+    /* Live user toggle SILENT -> RING (haptic=1 default): seq==1, ONE kernel tap 24000, ios_haptic==0 (no double buzz!) */
     mock_g198_io = 0u; mock_g199_io = 1u;
     mock_now_ns = 100ULL * NSEC_PER_MSEC; rm_slider_poll();
     mock_now_ns = 135ULL * NSEC_PER_MSEC; rm_slider_poll();
     assert(mock_evt_cnt == 2);
     assert(mock_evts[1].type == REDWOOD_BUTTON_UP && mock_evts[1].finger == REDWOOD_BUTTON_RINGER);
     assert(mock_haptic_cnt == 1 && mock_haptic_peaks[0] == RM_SLIDER_HAPTIC_PEAK);
+    ev = rm_slider_pack_event();
+    assert((ev >> 8) == 1ULL && (ev & 1ULL) == 0ULL && (ev & (1ULL << 2)) == 0 && (ev & (1ULL << 3)) == 0);
 
     /* Next poll clears haptic with pretend(0) */
     mock_now_ns = 160ULL * NSEC_PER_MSEC; rm_slider_poll();
     assert(mock_haptic_cnt == 2 && mock_haptic_peaks[1] == 0u);
 
-    /* Live user toggle RING -> SILENT: posts (DOWN=4, RINGER=5, 0, 0) + ONE haptic tap 24000 */
+    /* Mode 2 (haptic=2): delegates feedback to iOS (ios_haptic==1) and triggers ZERO kernel tap -> zero double buzz! */
+    rm_slider_haptic = 2;
     mock_g198_io = 1u; mock_g199_io = 0u;
     mock_now_ns = 200ULL * NSEC_PER_MSEC; rm_slider_poll();
     mock_now_ns = 235ULL * NSEC_PER_MSEC; rm_slider_poll();
     assert(mock_evt_cnt == 3);
     assert(mock_evts[2].type == REDWOOD_BUTTON_DOWN && mock_evts[2].finger == REDWOOD_BUTTON_RINGER);
+    assert(mock_haptic_cnt == 2); /* ZERO new kernel haptic calls in mode 2! */
+    ev = rm_slider_pack_event();
+    assert((ev >> 8) == 2ULL && (ev & 1ULL) == 1ULL && (ev & (1ULL << 2)) != 0 && (ev & (1ULL << 3)) == 0);
+
+    /* Simulated test override (sim RING while physical pins still SILENT): seq++ with sim=1, ios_haptic=0, 0 kernel tap; poll does NOT fight it! */
+    rm_slider_test = 0;
+    rm_slider.eff_muted = false;
+    rm_slider.last_event_simulated = true;
+    rm_slider.sim_toggles++;
+    __atomic_add_fetch(&rm_slider.event_seq, 1ULL, __ATOMIC_RELEASE);
+    mock_now_ns = 280ULL * NSEC_PER_MSEC; rm_slider_poll();
+    mock_now_ns = 330ULL * NSEC_PER_MSEC; rm_slider_poll();
+    ev = rm_slider_pack_event();
+    assert((ev >> 8) == 3ULL && (ev & 1ULL) == 0ULL && (ev & (1ULL << 2)) == 0 && (ev & (1ULL << 3)) != 0);
+    assert(mock_haptic_cnt == 2);
+
+    /* Real physical slide to RING auto-clears test override and increments seq to 4 */
+    rm_slider_haptic = 1;
+    mock_g198_io = 0u; mock_g199_io = 1u;
+    mock_now_ns = 400ULL * NSEC_PER_MSEC; rm_slider_poll();
+    mock_now_ns = 435ULL * NSEC_PER_MSEC; rm_slider_poll();
+    assert(rm_slider_test == -1);
+    ev = rm_slider_pack_event();
+    assert((ev >> 8) == 4ULL && (ev & 1ULL) == 0ULL && (ev & (1ULL << 3)) == 0);
     assert(mock_haptic_cnt == 3 && mock_haptic_peaks[2] == RM_SLIDER_HAPTIC_PEAK);
 
-    printf("[PASS] Step 27A RedMagic slider host tests (9/9 assertions incl. rm_slider_poll arg order, ASan+UBSan clean)\\n");
+    printf("[PASS] Step 27A RedMagic slider host tests (11/11 assertions incl. packed event/test override/zero-double-haptic, ASan+UBSan clean)\\n");
     return 0;
 }}
 """,
@@ -562,6 +613,9 @@ static void mmio_wr(vm_offset_t addr, uint32_t val) {{
             if (ppid == 0x1ebu && reg == 0x47u) {{
                 /* Hardware self-clearing sync strobe: value clears back to 0 immediately! */
                 r[reg] = 0x00u;
+            }} else if (ppid == 0x1ebu && reg == 0x46u) {{
+                /* Real NX789J PM8550@1 LPG3 (subtype=0x0b PWM) only implements BIT(7); bits [6:0] are RAZ! */
+                r[reg] = (uint8_t)(mock_wdata0 & 0x80u);
             }} else {{
                 r[reg] = (uint8_t)(mock_wdata0 & 0xffu);
             }}
@@ -661,7 +715,7 @@ int main(void) {{
     assert(mock_pmic_190[0x40] == 0x01u && mock_pmic_190[0x44] == 0x02u && mock_pmic_190[0x45] == 0x03u && mock_pmic_190[0x46] == 0x80u);
     assert(mock_pmic_1eb[0x41] == 0x03u && mock_pmic_1eb[0x42] == 0x22u);
     assert(mock_pmic_1eb[0x44] == 32u && mock_pmic_1eb[0x45] == 0u);
-    assert(mock_pmic_1eb[0x46] == 0xa4u && mock_pmic_1eb[0x43] == 0x00u);
+    assert(mock_pmic_1eb[0x46] == 0x80u && mock_pmic_1eb[0x43] == 0x00u);
     assert(mock_lpg_val_writes_after_enable == 2); /* LPG HW bug: LSB+MSB rewritten after 0x46 enable! */
     assert((mock_tlmm_io[TLMM_GPIO_FAN_PWR] & TLMM_IO_OUT) != 0);
     assert((mock_tlmm_cfg[TLMM_GPIO_FAN_HALL] & 3u) == TLMM_CFG_PULL_UP);

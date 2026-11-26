@@ -386,29 +386,69 @@ buttons_poll(void)
 struct rm_slider_state {
 	bool     usable;
 	bool     initialized;
-	bool     muted;                 /* logical iOS mute/ringer state: 0=ring, 1=silent */
+	bool     muted;                 /* physical debounced mute state: 0=ring, 1=silent */
+	bool     eff_muted;             /* effective logical state delivered to SpringBoard (incl. test override) */
 	bool     boot_muted;
 	bool     cand_valid;
 	bool     cand_muted;
 	bool     haptic_clear_pending;
+	bool     last_event_simulated;  /* true when triggered via hw.nx789j_slider_test (silent, 0 haptic) */
 	uint64_t cand_since_ns;
 	uint64_t last_toggle_ns;
+	uint64_t event_seq;             /* monotonic live/test toggle sequence (0 at boot -> silent boot) */
 	uint32_t last_in198;
 	uint32_t last_in199;
 	uint32_t toggles;
+	uint32_t sim_toggles;
 	uint32_t glitches;
 	uint32_t haptic_taps;
 };
 
 static vm_offset_t rm_tlmm;
 static struct rm_slider_state rm_slider;
-static int rm_slider_haptic = 1;        /* RW sysctl hw.nx789j_slider_haptic: 1=tap on live toggle */
+static int rm_slider_haptic = 1;        /* RW sysctl hw.nx789j_slider_haptic: 0=off, 1=kernel AW86927 tap, 2=iOS native feedback */
 static int rm_slider_invert = 0;        /* RW sysctl hw.nx789j_slider_invert: 0=(198=1,199=0)->muted */
+static int rm_slider_test = -1;         /* RW sysctl hw.nx789j_slider_test: -1=live HW, 0=sim RING, 1=sim SILENT */
 
 SYSCTL_INT(_hw, OID_AUTO, nx789j_slider_haptic, CTLFLAG_RW | CTLFLAG_LOCKED,
-    &rm_slider_haptic, 0, "Play AW86927 tap on RedMagic side slider live toggle (never on boot)");
+    &rm_slider_haptic, 0, "RedMagic slider live toggle feedback: 0=off, 1=kernel AW86927 tap, 2=iOS native");
 SYSCTL_INT(_hw, OID_AUTO, nx789j_slider_invert, CTLFLAG_RW | CTLFLAG_LOCKED,
     &rm_slider_invert, 0, "Invert RedMagic side slider mute polarity");
+
+/*
+ * Packed 64-bit slider event word consumed by SpringBoard (libredwood26_t112.dylib):
+ *   bits [63:8] : monotonic event_seq (0 at boot; increments only on live physical slide or test toggle)
+ *   bit  [4]    : initialized
+ *   bit  [3]    : last_event_simulated (SpringBoard MUST suppress feedback when set)
+ *   bit  [2]    : ios_haptic (1 iff hw.nx789j_slider_haptic == 2 and !simulated -> zero double vibration)
+ *   bit  [1]    : usable
+ *   bit  [0]    : eff_muted (1=SILENT, 0=RING)
+ */
+static uint64_t
+rm_slider_pack_event(void)
+{
+	uint64_t seq = __atomic_load_n(&rm_slider.event_seq, __ATOMIC_ACQUIRE);
+	bool eff_muted = __atomic_load_n(&rm_slider.eff_muted, __ATOMIC_RELAXED);
+	bool sim = __atomic_load_n(&rm_slider.last_event_simulated, __ATOMIC_RELAXED);
+	uint64_t flags = 0;
+
+	if (eff_muted) {
+		flags |= (1ULL << 0);
+	}
+	if (rm_slider.usable) {
+		flags |= (1ULL << 1);
+	}
+	if (rm_slider_haptic == 2 && !sim) {
+		flags |= (1ULL << 2);
+	}
+	if (sim) {
+		flags |= (1ULL << 3);
+	}
+	if (rm_slider.initialized) {
+		flags |= (1ULL << 4);
+	}
+	return (seq << 8) | flags;
+}
 
 /*
  * Pure state-machine step for the complementary dual-pin slider (gpio198/gpio199).
@@ -519,6 +559,9 @@ rm_slider_poll(void)
 	absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
 	rc = rm_slider_step(&rm_slider, in198, in199, now_ns, rm_slider_invert != 0, &new_muted);
 	if (rc == 1) {
+		if (__atomic_load_n(&rm_slider_test, __ATOMIC_RELAXED) < 0) {
+			__atomic_store_n(&rm_slider.eff_muted, new_muted, __ATOMIC_RELAXED);
+		}
 		printf("buttons: slider: boot state=%s (g198=%u g199=%u, silent boot sync)\n",
 		    new_muted ? "SILENT" : "RING", in198, in199);
 		/* Sync initial state to HID without any haptic vibration (#262 silent boot compliance). */
@@ -526,11 +569,16 @@ rm_slider_poll(void)
 			redwood_touch_post(REDWOOD_BUTTON_DOWN, REDWOOD_BUTTON_RINGER, 0, 0);
 		}
 	} else if (rc == 2) {
-		printf("buttons: slider: toggled -> %s (g198=%u g199=%u, #%u)\n",
-		    new_muted ? "SILENT" : "RING", in198, in199, rm_slider.toggles);
+		__atomic_store_n(&rm_slider_test, -1, __ATOMIC_RELAXED);
+		__atomic_store_n(&rm_slider.eff_muted, new_muted, __ATOMIC_RELAXED);
+		__atomic_store_n(&rm_slider.last_event_simulated, false, __ATOMIC_RELAXED);
+		uint64_t seq = __atomic_add_fetch(&rm_slider.event_seq, 1ULL, __ATOMIC_RELEASE);
+		printf("buttons: slider: toggled -> %s (g198=%u g199=%u, #%u seq=%llu)\n",
+		    new_muted ? "SILENT" : "RING", in198, in199, rm_slider.toggles, (unsigned long long)seq);
 		redwood_touch_post(new_muted ? REDWOOD_BUTTON_DOWN : REDWOOD_BUTTON_UP,
 		    REDWOOD_BUTTON_RINGER, 0, 0);
-		if (rm_slider_haptic != 0 && redwood_haptic_pretend != NULL) {
+		/* Mode 1 = single crisp kernel AW86927 tap; Mode 2 = iOS native feedback (never both!). */
+		if (rm_slider_haptic == 1 && redwood_haptic_pretend != NULL) {
 			redwood_haptic_pretend(RM_SLIDER_HAPTIC_PEAK);
 			rm_slider.haptic_clear_pending = true;
 			rm_slider.haptic_taps++;
@@ -539,17 +587,67 @@ rm_slider_poll(void)
 }
 
 static int
+sysctl_nx789j_slider_event(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	uint64_t val = rm_slider_pack_event();
+
+	return SYSCTL_OUT(req, &val, sizeof(val));
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_slider_event, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_slider_event, "Q", "NX789J RedMagic slider packed event word for SpringBoard");
+
+static int
+sysctl_nx789j_slider_test(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	int val = __atomic_load_n(&rm_slider_test, __ATOMIC_RELAXED);
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+
+	if (err != 0 || req->newptr == USER_ADDR_NULL) {
+		return err;
+	}
+	if (val < -1 || val > 1) {
+		return EINVAL;
+	}
+	__atomic_store_n(&rm_slider_test, val, __ATOMIC_RELAXED);
+	if (val < 0) {
+		__atomic_store_n(&rm_slider.eff_muted, rm_slider.muted, __ATOMIC_RELAXED);
+		__atomic_store_n(&rm_slider.last_event_simulated, false, __ATOMIC_RELAXED);
+		printf("buttons: slider: test override cleared (hw=%s)\n",
+		    rm_slider.muted ? "SILENT" : "RING");
+		return 0;
+	}
+	/* Silent simulated toggle for automated UI verification (0 haptic, 0 speaker sound per #262). */
+	bool sim_muted = (val != 0);
+	__atomic_store_n(&rm_slider.eff_muted, sim_muted, __ATOMIC_RELAXED);
+	__atomic_store_n(&rm_slider.last_event_simulated, true, __ATOMIC_RELAXED);
+	rm_slider.sim_toggles++;
+	uint64_t seq = __atomic_add_fetch(&rm_slider.event_seq, 1ULL, __ATOMIC_RELEASE);
+	printf("buttons: slider: test -> %s (sim#%u seq=%llu, silent)\n",
+	    sim_muted ? "SILENT" : "RING", rm_slider.sim_toggles, (unsigned long long)seq);
+	redwood_touch_post(sim_muted ? REDWOOD_BUTTON_DOWN : REDWOOD_BUTTON_UP,
+	    REDWOOD_BUTTON_RINGER, 0, 0);
+	return 0;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_slider_test, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_slider_test, "I", "Simulate RedMagic slider toggle (-1=live, 0=RING, 1=SILENT; silent)");
+
+static int
 sysctl_nx789j_slider_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
     struct sysctl_req *req)
 {
-	char buf[256];
+	char buf[320];
+	uint64_t seq = __atomic_load_n(&rm_slider.event_seq, __ATOMIC_ACQUIRE);
 	int len = snprintf(buf, sizeof(buf),
-	    "ready=%u init=%u in198=%u in199=%u muted=%u boot_muted=%u invert=%d haptic=%d toggles=%u glitches=%u taps=%u",
+	    "ready=%u init=%u in198=%u in199=%u muted=%u eff_muted=%u boot_muted=%u invert=%d haptic=%d test=%d seq=%llu toggles=%u sim=%u glitches=%u taps=%u",
 	    rm_slider.usable ? 1u : 0u, rm_slider.initialized ? 1u : 0u,
 	    rm_slider.last_in198, rm_slider.last_in199,
-	    rm_slider.muted ? 1u : 0u, rm_slider.boot_muted ? 1u : 0u,
-	    rm_slider_invert, rm_slider_haptic,
-	    rm_slider.toggles, rm_slider.glitches, rm_slider.haptic_taps);
+	    rm_slider.muted ? 1u : 0u, rm_slider.eff_muted ? 1u : 0u, rm_slider.boot_muted ? 1u : 0u,
+	    rm_slider_invert, rm_slider_haptic, rm_slider_test, (unsigned long long)seq,
+	    rm_slider.toggles, rm_slider.sim_toggles, rm_slider.glitches, rm_slider.haptic_taps);
 
 	if (len < 0) {
 		return EINVAL;

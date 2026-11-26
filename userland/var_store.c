@@ -1516,8 +1516,10 @@ watch(int seconds)
 			if (signaled != 0) {
 				printf("var_store: received signal %d: saving before exit\n", signaled);
 				if (signaled == MINI_SIGTERM) {
-					/* Orderly iOS shutdown: blank OLED immediately to eliminate frozen status-bar UI. */
-					(void)sysctl_set_int("hw.nx789j_panel_power", 0);
+					/* Orderly iOS shutdown: irreversibly latch OLED dark (fallback to panel_power=0 on older kernels). */
+					if (sysctl_set_int("hw.nx789j_shutdown_blank", 1) != 0) {
+						(void)sysctl_set_int("hw.nx789j_panel_power", 0);
+					}
 				}
 			}
 			ok = save_once();

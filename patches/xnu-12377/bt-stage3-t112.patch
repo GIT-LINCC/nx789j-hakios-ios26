@@ -1,0 +1,145 @@
+# Trial-112 Step 22 Bluetooth Stage 3 minimal XNU integration hooks (--fuzz=0)
+#
+# Owned files already in tree:
+#   - patches/xnu-12377/added/bsd/dev/redwood_bt.h       (Stage 2+3 API & VSC/Skywalk structs)
+#   - patches/xnu-12377/added/bsd/dev/redwood_bt.c       (Stage 2+3 driver: auto post-Wi-Fi bring-up,
+#                                                         RedwoodBT, /dev/uart.bluetooth, kctl,
+#                                                         Skywalk H4 bridge, Broadcom VSC shim, 0x1002 patch)
+#   - patches/xnu-12377/added/bsd/dev/hakios_dada_btsk.c (routes Skywalk kpipe TX/RX to redwood_bt)
+#   - userland/bluetool_nx789j.c                         (com.apple.BlueTool XPC shim + lpcore plist + <1ms SIGTERM)
+#   - scripts/kernel/test_bt_host.py                     (ASan+UBSan host unit tests: Stage 2 + Stage 3)
+#
+# Zero cmdline growth (0 B), zero ramdisk firmware growth (0 B), zero s7i/shared-rail touch!
+#
+# Userland / pack_trial112.py wiring notes for @integrator (outside xnu-12377):
+#   1. Compile & ad-hoc codesign userland/bluetool_nx789j.c with iOS 26 SDK (-arch arm64e -Os -fblocks)
+#      and install as /redwood/bin/bluetool (0755).
+#   2. Copy stock ios26pro/rootfs/System/Library/LaunchDaemons/com.apple.bluetoothd.plist into
+#      /redwood/LaunchDaemons/com.apple.bluetoothd.plist (adding EnvironmentVariables
+#      BT_HCI_TRANSPORT="H4:POSIX", BT_CHIP="ACI BT", ExitTimeOut=5, plus keeping
+#      OS_ACTIVITY_ENABLE_DYNAMIC="1", RunAtLoad=True, KeepAlive={SuccessfulExit:False}),
+#      and add com.apple.bluetoothd.plist + com.apple.BlueTool.plist to PROTECTED_LAUNCH_DAEMONS.
+#   3. Update /redwood/LaunchDaemons/com.apple.BlueTool.plist: ProgramArguments=["/redwood/bin/bluetool"],
+#      UserName="root", ExitTimeOut=3, pop ThrottleInterval=0 (avoids launchd warning).
+#   4. Remove "com.apple.bluetooth.xpc" and "com.apple.BTAudioHALPlugin.xpc" from
+#      userland/com.redwood.xpc-sink.plist (both now owned by com.apple.bluetoothd.plist!).
+#   5. Install var/mobile/Library/Preferences/com.apple.MobileBluetooth.debug.plist
+#      (DisableLowPowerCoreScan=true, LowPowerCoreScan=false, EnableScanCore=false) into STAGE + var.skel
+#      (f 600 501 501 /private/var/mobile/Library/Preferences/com.apple.MobileBluetooth.debug.plist ...).
+#   6. Optionally keep com.apple.bluetoothuserd.plist and com.apple.bluetoothuiservice.plist unpruned
+#      (both RunAtLoad=None, 0 idle cost; helpful for pairing UI banners).
+
+--- a/bsd/dev/hakios_dada_btsk.c
++++ b/bsd/dev/hakios_dada_btsk.c
+@@ -12,6 +12,9 @@
+ 
+ extern void hakios_bt_put(const uint8_t *p, uint32_t n);     /* to the chip (hakios_dada_wifi.c) */
+ extern uint32_t hakios_bt_take(uint8_t *p, uint32_t most);   /* from the chip, what is waiting */
++extern bool redwood_bt_sk_active(void);                      /* Stage 3 NX789J (redwood_bt.c) */
++extern void redwood_bt_sk_put(const uint8_t *p, uint32_t n);
++extern uint32_t redwood_bt_sk_take(uint8_t *p, uint32_t most);
+ 
+ void hakios_btsk_start(void);
+ bool hakios_btsk_uuid(uint8_t uuid[16]);
+@@ -53,21 +56,21 @@ btsk_pre_connect(kern_nexus_provider_t nxprov __unused, proc_t p __unused, kern_
+ static errno_t
+ btsk_connected(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused, kern_channel_t channel __unused)
+ {
+-	btsk_up = 1;
++	__atomic_store_n(&btsk_up, 1, __ATOMIC_RELEASE);
+ 	SAY("the channel is connected: the H4 stream runs through it\n");
+ 	return 0;
+ }
+ 
+ static void
+ btsk_pre_disconnect(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused, kern_channel_t channel __unused)
+ {
+-	btsk_up = 0;
++	__atomic_store_n(&btsk_up, 0, __ATOMIC_RELEASE);
+ }
+ 
+ static void
+ btsk_disconnected(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused, kern_channel_t channel __unused)
+ {
+-	btsk_up = 0;
++	__atomic_store_n(&btsk_up, 0, __ATOMIC_RELEASE);
+ 	btsk_rx_pp = NULL;
+ 	SAY("the channel is closed\n");
+ }
+@@ -117,6 +120,7 @@ btsk_sync_tx(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused,
+ {
+ 	kern_channel_slot_t ts, last = NULL;
+ 	uint32_t slots = 0;
++	bool use_redwood = redwood_bt_sk_active();
+ 
+ 	for (ts = kern_channel_get_next_slot(ring, NULL, NULL); ts != NULL; ts = kern_channel_get_next_slot(ring, ts, NULL)) {
+ 		kern_packet_t ph = kern_channel_slot_get_packet(ring, ts);
+@@ -127,7 +131,11 @@ btsk_sync_tx(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused,
+ 			uint32_t len = kern_buflet_get_data_length(buf), off = kern_buflet_get_data_offset(buf);
+ 
+ 			if (base != NULL && len != 0) {
+-				hakios_bt_put(base + off, len);
++				if (use_redwood) {
++					redwood_bt_sk_put(base + off, len);
++				} else {
++					hakios_bt_put(base + off, len);
++				}
+ 			}
+ 		}
+ 		last = ts;
+@@ -145,6 +153,7 @@ btsk_sync_rx(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused,
+     uint32_t flags __unused)
+ {
+ 	kern_channel_slot_t rs, last = NULL;
++	bool use_redwood = redwood_bt_sk_active();
+ 
+ 	(void)kern_channel_reclaim(ring);
+ 	if (btsk_rx_pp == NULL) {
+@@ -162,7 +171,11 @@ btsk_sync_rx(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused,
+ 		buf = kern_packet_get_next_buflet(ph, NULL);
+ 		base = buf != NULL ? kern_buflet_get_data_address(buf) : NULL;
+ 		room = (uint32_t)MIN(btsk_bufsz, 1024ull);
+-		n = base != NULL ? hakios_bt_take(base, room) : 0;
++		if (base != NULL) {
++			n = use_redwood ? redwood_bt_sk_take(base, room) : hakios_bt_take(base, room);
++		} else {
++			n = 0;
++		}
+ 		if (n == 0) {
+ 			kern_pbufpool_free(btsk_rx_pp, ph);
+ 			break;
+@@ -188,7 +201,7 @@ hakios_btsk_kick(void)
+ {
+ 	kern_channel_ring_t ring = btsk_rxring;
+ 
+-	if (btsk_up && ring != NULL) {
++	if (__atomic_load_n(&btsk_up, __ATOMIC_ACQUIRE) && ring != NULL) {
+ 		kern_channel_notify(ring, 0);
+ 	}
+ }
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -3003,7 +3003,10 @@ exec_activate_image(struct image_params *imgp)
+ 
+ 		if (!swap_read) {
+ 			swap_read = 1;
+-			(void)PE_parse_boot_arg_str("exec_swap", swap, sizeof(swap));
++			extern bool redwood_bt_stage3_enabled(void);
++			if (!PE_parse_boot_arg_str("exec_swap", swap, sizeof(swap)) && redwood_bt_stage3_enabled()) {
++				strlcpy(swap, "BlueTool:/redwood/bin/bluetool", sizeof(swap));
++			}
+ 		}
+ 		colon = swap[0] != 0 ? strchr(swap, ':') : NULL;
+ 		base = strrchr(excpath, '/');
+@@ -7156,7 +7159,10 @@ exec_copyout_strings(struct image_params *imgp, user_addr_t *stackp)
+ 
+ 		if (!rule_read) {
+ 			rule_read = 1;
+-			(void)PE_parse_boot_arg_str("exec_env", rule, sizeof(rule));
++			extern bool redwood_bt_stage3_enabled(void);
++			if (!PE_parse_boot_arg_str("exec_env", rule, sizeof(rule)) && redwood_bt_stage3_enabled()) {
++				strlcpy(rule, "bluetoothd:BT_HCI_TRANSPORT=H4:POSIX;BT_CHIP=ACI~BT", sizeof(rule));
++			}
+ 		}
+ 		colon = rule[0] != 0 ? strchr(rule, ':') : NULL;
+ 		/* NAME:VAR=VALUE[;VAR=VALUE...], '~' for a space (boot-args end at spaces) */

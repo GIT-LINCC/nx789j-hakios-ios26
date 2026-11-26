@@ -202,6 +202,7 @@ ALLOWED_PRIOR_A = {
         '4017a033e2a24a28ef13c227cc3fea288d5276efbb4bcd8739e4cae6e9578bd7',  # hakios stage2 trial-110-cam_live vendor_boot.img (iOS 26 BulkAttachments 0x84@0x34 wallpaper alpha fix + MiniIOSurface trapLock/M2Scaler GPU->CPU sync & dc civac)
         '3da4d1dc499d17ea181f5dc6ef673924eb43d8671a740f74d133f25286985415',  # hakios stage2 trial-110-cam_live-v2 vendor_boot.img (+ iOS 26 trap 8 RemoveCoreVideoBridgedValues & trap 9 RemoveBulkAttachments + selector 54 bridged keys)
         '7beae941215716c82428098adc4d0cc0cb55d84bc8100b78ed454d37b724f783',  # hakios stage2 trial-111-cam_live vendor_boot.img (Step 29C-v4 fast shutdown + Step 24 RTC offset + Step 27A/B slider/fan + Step 23 SSC sensors + Step 22 BT Stage 2)
+        '50eeba0a70b2e6525224abfc2c6cf233e87ce2f144b66e1c7c920f861b056988',  # hakios stage2 trial-112-cam_live vendor_boot.img (Step 29C-v5 <50ms dark shutdown + ~2s fast off + Step 27A native silent HUD + Step 27B fan 0x46=0x80 + Step 22 BT Stage 3 + Step 23 SSC FastRPC)
     },
 }
 

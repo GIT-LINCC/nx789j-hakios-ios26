@@ -305,16 +305,340 @@ uint32_t rw_sensors_lux_to_millinits(uint32_t lux_milli);
 bool     rw_als_filter_update(struct rw_als_filter *f, uint32_t lux_milli, uint64_t now_ms,
              uint32_t *millinits_out);
 
+/* ========================================================================== *
+ * Stage 2 FastRPC sensorspd Reverse-RPC + Read-Only ext4 Persist Registry    *
+ * Wire-verified against Linux drivers/misc/fastrpc.c & qualcomm/fastrpc 1.0.7*
+ * ========================================================================== */
+
+/* ---- FastRPC transport constants (Linux drivers/misc/fastrpc.c) ---- */
+#define RW_FRPC_SENSORS_PD              2u
+#define RW_FRPC_INIT_HANDLE             1u
+#define RW_FRPC_RMID_INIT_ATTACH        0u
+#define RW_FRPC_RMID_INIT_RELEASE       1u
+
+#define RW_FRPC_LISTENER_HANDLE         3u      /* _const_adsp_listener_handle (non-domain) */
+#define RW_FRPC_LISTENER1_HANDLE        7u      /* _const_adsp_listener1_handle (domain) */
+#define RW_FRPC_REMOTECTL_HANDLE        0u      /* _const_remotectl_handle (non-domain) */
+#define RW_FRPC_REMOTECTL1_HANDLE       8u      /* _const_remotectl1_handle (domain) */
+
+#define RW_FRPC_PD_NOTIFY_CTX           0xABCDABCDULL
+#define RW_FRPC_ALIGN                   128u
+#define RW_FRPC_PAGE_SIZE               4096u   /* Linux/DSP FastRPC 4 KiB page granule */
+#define RW_FRPC_MAX_FDLIST              16u
+#define RW_FRPC_MAX_CRCLIST             64u
+#define RW_FRPC_MAX_ARGS                16u
+
+/* Reverse-RPC local handles served to ADSP sensorspd */
+#define RW_FRPC_H_REMOTECTL             0u
+#define RW_FRPC_H_APPS_STD              0x10u
+#define RW_FRPC_H_APPS_MEM              0x11u
+#define RW_FRPC_H_ADSPMSGD              0x12u
+
+/* FastRPC scalars helpers (matching Linux & qualcomm/fastrpc remote.h) */
+#define RW_FRPC_SCALARS_EX(attr, mid, inb, outb, inh, outh) \
+	((((uint32_t)(attr) & 0x07u) << 29) | \
+	 (((uint32_t)(mid)  & 0x1Fu) << 24) | \
+	 (((uint32_t)(inb)  & 0xFFu) << 16) | \
+	 (((uint32_t)(outb) & 0xFFu) <<  8) | \
+	 (((uint32_t)(inh)  & 0x0Fu) <<  4) | \
+	  ((uint32_t)(outh) & 0x0Fu))
+#define RW_FRPC_SCALARS(mid, inb, outb) RW_FRPC_SCALARS_EX(0u, (mid), (inb), (outb), 0u, 0u)
+
+#define RW_FRPC_SC_METHOD(sc)           (((sc) >> 24) & 0x1Fu)
+#define RW_FRPC_SC_INBUFS(sc)           (((sc) >> 16) & 0xFFu)
+#define RW_FRPC_SC_OUTBUFS(sc)          (((sc) >>  8) & 0xFFu)
+#define RW_FRPC_SC_INHANDLES(sc)        (((sc) >>  4) & 0x0Fu)
+#define RW_FRPC_SC_OUTHANDLES(sc)       ((sc) & 0x0Fu)
+#define RW_FRPC_SC_NBUFS(sc)            (RW_FRPC_SC_INBUFS(sc) + RW_FRPC_SC_OUTBUFS(sc))
+
+/* HLOS AEE error codes (qualcomm/fastrpc inc/AEEStdErr.h, AEE_EOFFSET == 0 on HLOS) */
+#define RW_AEE_SUCCESS                  0
+#define RW_AEE_EFAILED                  0x001
+#define RW_AEE_ENOMEMORY                0x002
+#define RW_AEE_EBADSTATE                0x00D
+#define RW_AEE_EBADPARM                 0x00E
+#define RW_AEE_EUNSUPPORTED             0x014
+#define RW_AEE_EBUFFERTOOSMALL          0x026
+#define RW_AEE_ENOSUCHMOD               0x03E
+#define RW_AEE_EFILE                    0x201
+
+/* DSP-originating AEE error codes (DSP_AEE_EOFFSET == 0x80000400) */
+#define RW_DSP_AEE_EOFFSET              0x80000400u
+#define RW_DSP_AEE_EBADSTATE            (RW_DSP_AEE_EOFFSET + 0x00Du)
+#define RW_DSP_AEE_EUNSUPPORTED         (RW_DSP_AEE_EOFFSET + 0x014u)
+#define RW_DSP_AEE_ENOSUCHMOD           (RW_DSP_AEE_EOFFSET + 0x03Eu)
+#define RW_DSP_AEE_ERPC                 (RW_DSP_AEE_EOFFSET + 0x200u)
+
+/* Linux ARM64 ABI errnos expected by ADSP apps_std client */
+#define RW_LIN_ENOENT                   2
+#define RW_LIN_EBADF                    9
+#define RW_LIN_ENOMEM                   12
+#define RW_LIN_EACCES                   13
+#define RW_LIN_EEXIST                   17
+#define RW_LIN_ENOTDIR                  20
+#define RW_LIN_EISDIR                   21
+#define RW_LIN_EINVAL                   22
+#define RW_LIN_EMFILE                   24
+#define RW_LIN_ENOSPC                   28
+#define RW_LIN_ESTALE                   116
+
+/* FastRPC GLINK wire structures (exact layout from Linux drivers/misc/fastrpc.c) */
+struct rw_frpc_msg {
+	int32_t  client_id;
+	int32_t  tid;
+	uint64_t ctx;
+	uint32_t handle;
+	uint32_t sc;
+	uint64_t addr;
+	uint64_t size;
+};
+
+struct rw_frpc_rsp {
+	uint64_t ctx;
+	int32_t  retval;
+	uint32_t pad;
+};
+
+struct rw_frpc_remote_buf {
+	uint64_t pv;
+	uint64_t len;
+};
+
+struct rw_frpc_invoke_buf {
+	uint32_t num;
+	uint32_t pgidx;
+};
+
+struct rw_frpc_phy_page {
+	uint64_t addr;
+	uint64_t size;
+};
+
+struct rw_frpc_arg {
+	void    *ptr;
+	uint64_t len;
+};
+
+/* apps_std_STAT (96 B exact wire layout from qualcomm/fastrpc apps_std.h) */
+struct rw_apps_std_stat {
+	uint64_t tsz;
+	uint64_t dev;
+	uint64_t ino;
+	uint32_t mode;
+	uint32_t nlink;
+	uint64_t rdev;
+	uint64_t size;
+	int64_t  atime;
+	int64_t  atimensec;
+	int64_t  mtime;
+	int64_t  mtimensec;
+	int64_t  ctime;
+	int64_t  ctimensec;
+};
+
+/* ---- Read-only ext4 filesystem reader (zero heap, zero writes) ---- */
+
+typedef int (*rw_block_read_fn)(void *ctx, uint64_t off, void *buf, uint64_t len);
+
+struct rw_ext4_fs {
+	bool             mounted;
+	rw_block_read_fn read_fn;
+	void            *read_ctx;
+	uint32_t         block_size;
+	uint32_t         blocks_per_group;
+	uint32_t         inodes_per_group;
+	uint32_t         inode_size;
+	uint32_t         desc_size;
+	uint32_t         first_data_block;
+	uint32_t         groups_count;
+	uint32_t         inodes_count;
+	uint64_t         blocks_count;
+	uint32_t         feature_incompat;
+	uint8_t          blk_buf[4096];
+	uint8_t          ind_buf[4096];
+	uint8_t          dind_buf[4096];
+	uint8_t          ext_buf[4096];
+};
+
+struct rw_ext4_stat {
+	uint32_t ino;
+	uint16_t mode;
+	uint16_t nlink;
+	uint64_t size;
+	int64_t  atime;
+	int64_t  mtime;
+	int64_t  ctime;
+	bool     is_dir;
+	bool     is_reg;
+};
+
+struct rw_ext4_dir_cursor {
+	uint32_t dir_ino;
+	uint64_t dir_size;
+	uint64_t byte_off;
+};
+
+struct rw_ext4_dirent {
+	uint32_t ino;
+	uint8_t  file_type;
+	char     name[256];
+};
+
+bool rw_ext4_mount(struct rw_ext4_fs *fs, rw_block_read_fn read_fn, void *read_ctx);
+bool rw_ext4_lookup(struct rw_ext4_fs *fs, const char *path, struct rw_ext4_stat *st_out);
+int  rw_ext4_read_file(struct rw_ext4_fs *fs, uint32_t ino, uint64_t offset, uint8_t *dst,
+         size_t len, size_t *read_out);
+bool rw_ext4_opendir(struct rw_ext4_fs *fs, const char *path, struct rw_ext4_dir_cursor *cur);
+int  rw_ext4_readdir(struct rw_ext4_fs *fs, struct rw_ext4_dir_cursor *cur,
+         struct rw_ext4_dirent *ent_out, bool *eof_out);
+
+/* ---- Virtual Sensor Registry VFS (persist ext4 RO + virtual config + RAM overlay) ---- */
+
+#define RW_REGFS_MAX_JSON               128u
+#define RW_REGFS_JSON_LST_CAP           8192u
+#define RW_REGFS_MAX_OVERLAY            8u
+#define RW_REGFS_OVERLAY_CAP            8192u
+#define RW_REGFS_MAX_FDS                16u
+#define RW_REGFS_MAX_DIRS               8u
+#define RW_REGFS_FD_BASE                100
+
+struct rw_regfs_json_entry {
+	char     name[64];
+	int64_t  mtime;
+	uint64_t size;
+};
+
+struct rw_regfs_overlay {
+	bool     used;
+	bool     deleted;
+	char     path[160];
+	uint32_t len;
+	int64_t  mtime;
+	uint8_t  data[RW_REGFS_OVERLAY_CAP];
+};
+
+enum rw_regfs_fd_kind {
+	RW_REGFS_FD_NONE = 0,
+	RW_REGFS_FD_EXT4,
+	RW_REGFS_FD_VIRT_CFG,
+	RW_REGFS_FD_VIRT_JSON_LST,
+	RW_REGFS_FD_VIRT_EMPTY_JSON,
+	RW_REGFS_FD_OVERLAY,
+};
+
+struct rw_regfs_fd {
+	enum rw_regfs_fd_kind kind;
+	bool                  writable;
+	uint32_t              ext4_ino;
+	uint32_t              overlay_idx;
+	uint64_t              size;
+	uint64_t              pos;
+	bool                  eof_flag;
+};
+
+enum rw_regfs_dir_kind {
+	RW_REGFS_DIR_NONE = 0,
+	RW_REGFS_DIR_EXT4,
+	RW_REGFS_DIR_VIRT_SENSORS,
+	RW_REGFS_DIR_VIRT_CONFIG,
+};
+
+struct rw_regfs_dir {
+	enum rw_regfs_dir_kind    kind;
+	uint64_t                  handle;
+	uint32_t                  virt_idx;
+	struct rw_ext4_dir_cursor ext4_cur;
+};
+
+struct rw_regfs {
+	struct rw_ext4_fs         *ext4;
+	bool                       persist_ok;
+	uint32_t                   json_count;
+	struct rw_regfs_json_entry json_entries[RW_REGFS_MAX_JSON];
+	char                       json_lst[RW_REGFS_JSON_LST_CAP];
+	uint32_t                   json_lst_len;
+	struct rw_regfs_overlay    overlays[RW_REGFS_MAX_OVERLAY];
+	struct rw_regfs_fd         fds[RW_REGFS_MAX_FDS];
+	struct rw_regfs_dir        dirs[RW_REGFS_MAX_DIRS];
+	uint64_t                   next_dir_handle;
+
+	/* Diagnostic counters for hw.nx789j_sensor_stats */
+	uint32_t                   open_ok;
+	uint32_t                   open_err;
+	uint32_t                   stat_ok;
+	uint32_t                   stat_err;
+	uint32_t                   read_ops;
+	uint32_t                   write_ops;
+	uint32_t                   dir_ops;
+	uint32_t                   persist_reg_files;
+	char                       last_path[64];
+	char                       last_miss[64];
+};
+
+struct rw_frpc_rev_stats {
+	uint32_t rev_total;
+	uint32_t remotectl_calls;
+	uint32_t apps_std_calls;
+	uint32_t apps_mem_calls;
+	uint32_t adspmsgd_calls;
+	uint32_t unknown_calls;
+	char     last_mod_open[48];
+	char     last_unknown_mod[48];
+};
+
+void rw_regfs_init(struct rw_regfs *vfs, struct rw_ext4_fs *ext4);
+int  rw_regfs_fopen(struct rw_regfs *vfs, const char *path, const char *mode, int32_t *fd_out);
+int  rw_regfs_fclose(struct rw_regfs *vfs, int32_t fd);
+int  rw_regfs_fread(struct rw_regfs *vfs, int32_t fd, uint8_t *dst, uint32_t len,
+         uint32_t *nread_out, int32_t *eof_out);
+int  rw_regfs_fwrite(struct rw_regfs *vfs, int32_t fd, const uint8_t *src, uint32_t len,
+         uint32_t *nwritten_out, int32_t *eof_out);
+int  rw_regfs_fgets(struct rw_regfs *vfs, int32_t fd, uint8_t *dst, uint32_t len, int32_t *eof_out);
+int  rw_regfs_fseek(struct rw_regfs *vfs, int32_t fd, int32_t off, int32_t whence);
+int  rw_regfs_ftell(struct rw_regfs *vfs, int32_t fd, int32_t *pos_out);
+int  rw_regfs_flen(struct rw_regfs *vfs, int32_t fd, uint64_t *len_out);
+int  rw_regfs_feof(struct rw_regfs *vfs, int32_t fd, int32_t *eof_out);
+int  rw_regfs_ftrunc(struct rw_regfs *vfs, int32_t fd, int32_t new_len);
+int  rw_regfs_stat(struct rw_regfs *vfs, const char *path, struct rw_apps_std_stat *st_out);
+int  rw_regfs_file_exists(struct rw_regfs *vfs, const char *path, uint8_t *exists_out);
+int  rw_regfs_opendir(struct rw_regfs *vfs, const char *path, uint64_t *handle_out);
+int  rw_regfs_readdir(struct rw_regfs *vfs, uint64_t handle, int32_t *ino_out,
+         char name_out[255], int32_t *eof_out);
+int  rw_regfs_closedir(struct rw_regfs *vfs, uint64_t handle);
+int  rw_regfs_mkdir(struct rw_regfs *vfs, const char *path, int32_t mode);
+int  rw_regfs_remove(struct rw_regfs *vfs, const char *path);
+int  rw_regfs_rename(struct rw_regfs *vfs, const char *oldp, const char *newp);
+
+/* ---- FastRPC wire codec & reverse-RPC dispatcher (pure C, host-testable) ---- */
+
+int  rw_frpc_pack_invoke_buf(uint32_t sc, const struct rw_frpc_arg *args, uint32_t nbufs,
+         uint8_t *slot_buf, size_t slot_cap, uint64_t slot_dma_base,
+         uint32_t *out_arg_offs, size_t *pkt_size_out);
+bool rw_frpc_unpack_invoke_buf(uint32_t sc, struct rw_frpc_arg *args, uint32_t nbufs,
+         const uint8_t *slot_buf, size_t slot_cap, const uint32_t *arg_offs);
+int  rw_frpc_sbuf_unpack_in(const uint8_t *in_buf, size_t in_len, uint32_t sc,
+         struct rw_frpc_arg *args, uint32_t max_args);
+int  rw_frpc_sbuf_pack_out_prepare(uint8_t *out_buf, size_t out_cap, uint32_t sc,
+         struct rw_frpc_arg *args, uint32_t max_args, size_t *out_len_out);
+int  rw_frpc_dispatch_rev(struct rw_regfs *vfs, struct rw_frpc_rev_stats *stats,
+         uint32_t handle, uint32_t sc, const uint8_t *in_buf, size_t in_len,
+         uint8_t *out_buf, size_t out_cap, size_t *out_len_out);
+
 #ifdef KERNEL
 /* ---- Kernel lifecycle hooks (called by bsd/dev/redwood_adsp.c) ---- */
 typedef void (*redwood_adsp_qrtr_rx_t)(uint32_t from_node, uint32_t from_port, uint32_t to_port,
     const uint8_t *data, uint32_t length);
+typedef void (*redwood_adsp_fastrpc_rx_t)(const uint8_t *data, uint32_t length);
 
 extern bool redwood_adsp_qrtr_find(uint32_t service, uint32_t *node_out, uint32_t *port_out);
 extern int  redwood_adsp_qrtr_send(uint32_t from_port, uint32_t to_node, uint32_t to_port,
     const void *data, uint32_t length);
 extern int  redwood_adsp_qrtr_del_client(uint32_t local_port);
 extern void redwood_adsp_qrtr_set_rx(uint32_t local_port, redwood_adsp_qrtr_rx_t cb);
+
+extern bool redwood_adsp_fastrpc_is_open(void);
+extern int  redwood_adsp_fastrpc_send(const void *data, uint32_t length);
+extern void redwood_adsp_fastrpc_set_rx(redwood_adsp_fastrpc_rx_t cb);
 
 void redwood_sensors_adsp_up(void);
 void redwood_sensors_adsp_down(void);

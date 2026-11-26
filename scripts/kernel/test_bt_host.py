@@ -17,12 +17,18 @@ import tempfile
 REPO = Path(__file__).resolve().parents[2]
 BT_H_PATH = REPO / "patches/xnu-12377/added/bsd/dev/redwood_bt.h"
 BT_C_PATH = REPO / "patches/xnu-12377/added/bsd/dev/redwood_bt.c"
+BTSK_C_PATH = REPO / "patches/xnu-12377/added/bsd/dev/hakios_dada_btsk.c"
 HOOK_PATH = REPO / "patches/xnu-12377/bt-hook-t111.patch"
+STAGE3_PATCH_PATH = REPO / "patches/xnu-12377/bt-stage3-t112.patch"
+BLUETOOL_PATH = REPO / "userland/bluetool_nx789j.c"
 SELF_PATH = Path(__file__).resolve()
 
 BT_H = BT_H_PATH.read_text(encoding="utf-8")
 BT_C = BT_C_PATH.read_text(encoding="utf-8")
+BTSK_C = BTSK_C_PATH.read_text(encoding="utf-8")
 HOOK = HOOK_PATH.read_text(encoding="utf-8")
+STAGE3_PATCH = STAGE3_PATCH_PATH.read_text(encoding="utf-8")
+BLUETOOL_C = BLUETOOL_PATH.read_text(encoding="utf-8")
 
 
 def extract_func(text: str, signature_prefix: str) -> str:
@@ -73,8 +79,8 @@ def run_c_test(name: str, code: str):
 
 
 def test_static_redlines():
-    # 1. Pure LF (CR=0) on all deliverables
-    for p in (BT_H_PATH, BT_C_PATH, HOOK_PATH, SELF_PATH):
+    # 1. Pure LF (CR=0) on all Stage 2 + Stage 3 deliverables
+    for p in (BT_H_PATH, BT_C_PATH, BTSK_C_PATH, HOOK_PATH, STAGE3_PATCH_PATH, BLUETOOL_PATH, SELF_PATH):
         raw = p.read_bytes()
         assert b"\r" not in raw, f"CR found in {p}"
 
@@ -140,11 +146,37 @@ def test_static_redlines():
     assert "hakios_bt_put" not in code_only
     assert "hakios_bt_take" not in code_only
 
-    # 11. Minimal hook patch references all 3 expected kernel files cleanly
+    # 11. Minimal hook patches reference all expected kernel files cleanly
     for expected in ("bsd/dev/redwood_bt.c\tstandard", "redwood_bt_init()", "redwood_bt_stop()", "redwood_bt_quiesce()"):
         assert expected in HOOK, f"missing {expected} in bt-hook-t111.patch"
+    for expected in (
+        "bsd/dev/hakios_dada_btsk.c",
+        "bsd/kern/kern_exec.c",
+        "redwood_bt_sk_active()",
+        "redwood_bt_sk_put(",
+        "redwood_bt_sk_take(",
+        "BlueTool:/redwood/bin/bluetool",
+        "bluetoothd:BT_HCI_TRANSPORT=H4:POSIX;BT_CHIP=ACI~BT",
+    ):
+        assert expected in STAGE3_PATCH, f"missing {expected} in bt-stage3-t112.patch"
 
-    print("[PASS] Static redline, s7i protection, SPMI-lock & zero-boot-write checks (11/11 PASS)")
+    # 12. Skywalk kpipe routes cleanly to redwood_bt_sk_{put,take} without touching s7i
+    btsk_code = strip_c_comments(BTSK_C)
+    assert "redwood_bt_sk_active()" in btsk_code
+    assert "redwood_bt_sk_put(" in btsk_code
+    assert "redwood_bt_sk_take(" in btsk_code
+
+    # 13. BlueTool userland shim enforces Broadcom manufacturer=15, DisableLowPowerCoreScan,
+    #     <1ms SIGTERM, nx789j_bt=0 escape hatch (s3(en=0), no boot-race ctl=1 on state=idle, & 40s wait
+    bt_tool_code = strip_c_comments(BLUETOOL_C)
+    assert '"manufacturer", 15' in bt_tool_code
+    assert "DisableLowPowerCoreScan" in bt_tool_code
+    assert "SIGTERM" in bt_tool_code
+    assert "hw.nx789j_bt_stats" in bt_tool_code
+    assert 'strstr(stats, "s3(en=0")' in bt_tool_code
+    assert "160u" in bt_tool_code
+
+    print("[PASS] Static redline, s7i protection, SPMI-lock, Stage 3 wiring & zero-boot-write checks (13/13 PASS)")
 
 
 def test_suite_protocol_and_policy():
@@ -163,6 +195,10 @@ def test_suite_protocol_and_policy():
         extract_func(BT_C, "static int\nredwood_bt_patch_nvm_blob("),
         extract_func(BT_C, "static int\nredwood_bt_pack_tlv_segment("),
         extract_func(BT_C, "static void\nredwood_bt_format_fw_names("),
+        extract_func(BT_C, "static void\nredwood_bt_derive_fallback_bdaddr("),
+        extract_func(BT_C, "static bool\nredwood_bt_vsc_build_reply("),
+        extract_func(BT_C, "static void\nredwood_bt_filter_rx_stream("),
+        BLUETOOL_C[BLUETOOL_C.index("enum bt_wait_action {"):BLUETOOL_C.index("static bool\nensure_kernel_bt_ready(")],
     ]
 
     code = r'''
@@ -339,7 +375,86 @@ int main(void) {
     redwood_bt_format_fw_names("gng", 0x10u, 0xffffu, f1, sizeof(f1), f2, sizeof(f2), f3, sizeof(f3), f4, sizeof(f4));
     assert(strcmp(f1, "gngbtfw10.tlv") == 0 && f3[0] == '\0' && strcmp(f4, "gngbtnv10.bin") == 0);
 
-    printf("[PASS] Suite 1 QCA protocol, baudrate, TLV/ELF/NVM & SPMI whitelist (all assertions, ASan+UBSan clean)\n");
+    /* 8. Stage 3: deterministic fallback BD_ADDR (locally-administered unicast) */
+    uint8_t fb1[6], fb2[6];
+    redwood_bt_derive_fallback_bdaddr(&v, fb1);
+    redwood_bt_derive_fallback_bdaddr(&v, fb2);
+    assert(memcmp(fb1, fb2, 6u) == 0);
+    assert((fb1[0] & 0x03u) == 0x02u); /* bit1=1 locally-admin, bit0=0 unicast */
+    assert(fb1[1] == 0x78u && fb1[2] == 0x9eu);
+
+    /* 9. Stage 3: Broadcom/Apple VSC & iOS 26 bluetoothd HCI shim */
+    uint8_t ev16[16];
+    uint32_t ev_len = 0;
+    /* 9a. Broadcom/Apple OGF 0x3f VSC -> 16-byte CC echoing pkt[4] + 8 zero bytes */
+    uint8_t vsc_cmd[6] = { 0x01, 0xd7, 0xfd, 0x02, 0x3a, 0x99 };
+    assert(redwood_bt_vsc_build_reply(vsc_cmd, sizeof(vsc_cmd), false, NULL, 0, NULL, 0, ev16, &ev_len));
+    assert(ev_len == 16u && ev16[0] == 0x04 && ev16[1] == 0x0e && ev16[2] == 13u &&
+           ev16[4] == 0xd7 && ev16[5] == 0xfd && ev16[6] == 0x00 && ev16[7] == 0x3a);
+    for (unsigned k = 8u; k < 16u; k++) assert(ev16[k] == 0x00u);
+    /* 9b. dadabt_short override collapses VSC to 7-byte status-only CC */
+    uint16_t short_list[1] = { 0xfdd7u };
+    assert(redwood_bt_vsc_build_reply(vsc_cmd, sizeof(vsc_cmd), false, NULL, 0, short_list, 1u, ev16, &ev_len));
+    assert(ev_len == 7u && ev16[2] == 4u && ev16[6] == 0x00u);
+    /* 9c. pass_all_vsc=true passes VSC through */
+    assert(!redwood_bt_vsc_build_reply(vsc_cmd, sizeof(vsc_cmd), true, NULL, 0, NULL, 0, ev16, &ev_len));
+    /* 9d. Read Default Erroneous Data Reporting (0x0c5a) -> 8-byte CC with setting=0x00 */
+    uint8_t rd_err[4] = { 0x01, 0x5a, 0x0c, 0x00 };
+    assert(redwood_bt_vsc_build_reply(rd_err, sizeof(rd_err), false, NULL, 0, NULL, 0, ev16, &ev_len));
+    assert(ev_len == 8u && ev16[2] == 5u && ev16[4] == 0x5a && ev16[5] == 0x0c && ev16[6] == 0x00 && ev16[7] == 0x00);
+    /* 9e. 0x0c5b and all 5 iOS 26 bluetoothd LE opcodes -> 7-byte status=0 CC */
+    uint16_t fake_ops[6] = { 0x0c5bu, 0x2074u, 0x207du, 0x2031u, 0x2024u, 0x204au };
+    for (unsigned i = 0; i < 6u; i++) {
+        uint8_t cmd[4] = { 0x01, (uint8_t)fake_ops[i], (uint8_t)(fake_ops[i] >> 8), 0x00 };
+        assert(redwood_bt_vsc_build_reply(cmd, sizeof(cmd), false, NULL, 0, NULL, 0, ev16, &ev_len));
+        assert(ev_len == 7u && ev16[2] == 4u && ev16[4] == cmd[1] && ev16[5] == cmd[2] && ev16[6] == 0x00);
+    }
+    /* 9f. Real standard HCI commands & ACL packets are NOT intercepted */
+    uint8_t hci_rst[4] = { 0x01, 0x03, 0x0c, 0x00 };
+    uint8_t le_scan[6] = { 0x01, 0x0c, 0x20, 0x02, 0x01, 0x00 };
+    uint8_t acl_pkt[8] = { 0x02, 0x01, 0x20, 0x03, 0x00, 0xfc, 0xfd, 0xfe };
+    assert(!redwood_bt_vsc_build_reply(hci_rst, sizeof(hci_rst), false, NULL, 0, NULL, 0, ev16, &ev_len));
+    assert(!redwood_bt_vsc_build_reply(le_scan, sizeof(le_scan), false, NULL, 0, NULL, 0, ev16, &ev_len));
+    assert(!redwood_bt_vsc_build_reply(acl_pkt, sizeof(acl_pkt), false, NULL, 0, NULL, 0, ev16, &ev_len));
+
+    /* 10. Stage 3: Stateful RX stream filter (0x1002 octet 18 |= 0x0c + refusal observer across 1-byte splits) */
+    struct redwood_bt_rx_filter_state flt;
+    memset(&flt, 0, sizeof(flt));
+    uint8_t supp_ev[71];
+    memset(supp_ev, 0, sizeof(supp_ev));
+    supp_ev[0] = 0x04; supp_ev[1] = 0x0e; supp_ev[2] = 0x44;
+    supp_ev[3] = 0x01; supp_ev[4] = 0x02; supp_ev[5] = 0x10; supp_ev[6] = 0x00;
+    supp_ev[7 + 18] = 0x01; /* bit 0 already set -> must become 0x0d */
+    /* Feed 1 byte at a time to stress chunk-boundary matching */
+    for (unsigned i = 0; i < sizeof(supp_ev); i++) {
+        redwood_bt_filter_rx_stream(&flt, supp_ev + i, 1u);
+    }
+    assert(flt.supp_patched == 1u && supp_ev[7 + 18] == 0x0du && flt.refused_cnt == 0u);
+    /* Feed ACL packet with 0xFC/0xFD/0xFE -> 100% untouched */
+    uint8_t acl_copy[8];
+    memcpy(acl_copy, acl_pkt, sizeof(acl_pkt));
+    redwood_bt_filter_rx_stream(&flt, acl_copy, sizeof(acl_copy));
+    assert(memcmp(acl_copy, acl_pkt, sizeof(acl_pkt)) == 0);
+    /* Feed refused Command Complete (0x2099 status=0x01) + refused Command Status (0x0405 status=0x11) */
+    uint8_t ref_cc[7] = { 0x04, 0x0e, 0x04, 0x01, 0x99, 0x20, 0x01 };
+    uint8_t ref_cs[7] = { 0x04, 0x0f, 0x04, 0x11, 0x01, 0x05, 0x04 };
+    redwood_bt_filter_rx_stream(&flt, ref_cc, 3u);
+    redwood_bt_filter_rx_stream(&flt, ref_cc + 3u, 4u);
+    assert(flt.refused_cnt == 1u && flt.last_refused_op == 0x2099u && flt.last_refused_st == 0x01u);
+    redwood_bt_filter_rx_stream(&flt, ref_cs, sizeof(ref_cs));
+    assert(flt.refused_cnt == 2u && flt.last_refused_op == 0x0405u && flt.last_refused_st == 0x11u);
+
+    /* 11. Stage 3 BlueTool policy: respect nx789j_bt=0 (s3(en=0)) & never race Wi-Fi on state=idle */
+    assert(bluetool_decide_action("boot", "state=idle s3(en=0,srv=0)") == BT_ACT_DISABLED);
+    assert(bluetool_decide_action("init", "state=off s3(en=0,srv=0)") == BT_ACT_DISABLED);
+    assert(bluetool_decide_action("boot", "state=idle s3(en=1,srv=0)") == BT_ACT_WAIT_AUTO);
+    assert(bluetool_decide_action("boot", "state=probing s3(en=1,srv=0)") == BT_ACT_WAIT_AUTO);
+    assert(bluetool_decide_action("boot", "state=ready s3(en=1,srv=1)") == BT_ACT_READY);
+    assert(bluetool_decide_action("boot", "state=off s3(en=1,srv=0)") == BT_ACT_TRIGGER_UP);
+    assert(bluetool_decide_action("init", "state=error s3(en=1,srv=0)") == BT_ACT_TRIGGER_UP);
+    assert(bluetool_decide_action("deepsleep", "state=idle s3(en=0,srv=0)") == BT_ACT_READY);
+
+    printf("[PASS] Suite 1 QCA protocol, baudrate, TLV/ELF/NVM, SPMI whitelist & Stage 3 VSC/RX-filter/BlueTool (all assertions, ASan+UBSan clean)\n");
     return 0;
 }
 '''
@@ -416,6 +531,7 @@ static void kfree_data(void *p, vm_size_t sz) { (void)sz; free(p); }
 static void lck_mtx_lock(int *l) { (void)l; mock_mtx_lock_ops++; }
 static void lck_mtx_unlock(int *l) { (void)l; }
 static bool lck_mtx_try_lock(int *l) { (void)l; return true; }
+static bool PE_parse_boot_argn(const char *arg, void *buf, int len) { (void)arg; (void)buf; (void)len; return false; }
 static kern_return_t thread_terminate(thread_t t) { (void)t; return KERN_SUCCESS; }
 static thread_t current_thread(void) { return NULL; }
 static size_t strlcpy(char *dst, const char *src, size_t cap) {
@@ -459,6 +575,16 @@ static bool mock_gpio18_written = false;
 
 /* Simulated QCC2072 controller attached to SE14 */
 static bool mock_chip_ignore_fc48 = false;
+static bool mock_chip_is_peach = true;
+static bool mock_chip_placeholder_mac = false;
+static uint8_t mock_chip_bdaddr_le[6] = { 0x66, 0x55, 0x44, 0x33, 0x22, 0x12 };
+static bool mock_got_write_bdaddr = false;
+static uint8_t mock_acl_rx[64];
+static uint32_t mock_acl_rx_len = 0;
+static uint32_t mock_s3_notify_calls = 0;
+static uint32_t mock_s3_on_ready_calls = 0;
+static uint32_t mock_s3_plumbing_calls = 0;
+static uint32_t mock_s3_auto_calls = 0;
 static uint32_t mock_chip_baud = 115200u;
 static uint32_t mock_host_baud = 115200u;
 static uint8_t mock_tx_acc[512];
@@ -481,6 +607,12 @@ static uint32_t q_used(void) { return mock_rx_tail - mock_rx_head; }
 static void mock_chip_handle_cmd(const uint8_t *p, uint32_t n) {
     if (mock_bten_regs[0x44] != 0x80u) return; /* chip powered off */
     if (mock_host_baud != mock_chip_baud) return; /* baud mismatch -> silent */
+    if (n >= 1 && p[0] == 0x02) {
+        /* Raw ACL packet: capture verbatim */
+        mock_acl_rx_len = n < sizeof(mock_acl_rx) ? n : (uint32_t)sizeof(mock_acl_rx);
+        memcpy(mock_acl_rx, p, mock_acl_rx_len);
+        return;
+    }
     if (n < 4 || p[0] != 0x01) return;
     uint16_t op = (uint16_t)(p[1] | (p[2] << 8));
     if (op == 0xfc48 && n >= 5) {
@@ -494,7 +626,8 @@ static void mock_chip_handle_cmd(const uint8_t *p, uint32_t n) {
         if (sub == 0x19) {
             uint8_t ev[21] = {
                 0x04, 0x0e, 0x12, 0x01, 0x00, 0xfc, 0x00, 0x19, 0x00,
-                0x21, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x02, 0x21, 0x40
+                0x21, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02,
+                0x00, 0x02, mock_chip_is_peach ? 0x21u : 0x20u, 0x40
             };
             q_push(ev, sizeof(ev));
         } else if (sub == 0x1e && n >= 6) {
@@ -524,6 +657,12 @@ static void mock_chip_handle_cmd(const uint8_t *p, uint32_t n) {
             memcpy(ev + 9, lbl, strlen(lbl));
             q_push(ev, (uint32_t)(9 + strlen(lbl)));
         }
+    } else if (op == 0xfc14 && n >= 10) {
+        mock_got_write_bdaddr = true;
+        memcpy(mock_chip_bdaddr_le, p + 4, 6u);
+        mock_chip_placeholder_mac = false;
+        uint8_t ev[7] = { 0x04, 0x0e, 0x04, 0x01, 0x14, 0xfc, 0x00 };
+        q_push(ev, sizeof(ev));
     } else if (op == 0xfc17) {
         uint8_t ev[7] = { 0x04, 0x0e, 0x04, 0x01, 0x17, 0xfc, 0x00 };
         q_push(ev, sizeof(ev));
@@ -533,8 +672,20 @@ static void mock_chip_handle_cmd(const uint8_t *p, uint32_t n) {
     } else if (op == 0x1001) {
         uint8_t ev[15] = { 0x04, 0x0e, 0x0c, 0x01, 0x01, 0x10, 0x00, 13, 0x00, 0x20, 13, 0x1d, 0x00, 0x02, 0x00 };
         q_push(ev, sizeof(ev));
+    } else if (op == 0x1002) {
+        /* Read Local Supported Commands: octet 18 initially 0x00 -> Stage 3 filter must patch |= 0x0c! */
+        uint8_t ev[71];
+        memset(ev, 0, sizeof(ev));
+        ev[0] = 0x04; ev[1] = 0x0e; ev[2] = 0x44; ev[3] = 0x01; ev[4] = 0x02; ev[5] = 0x10; ev[6] = 0x00;
+        q_push(ev, sizeof(ev));
     } else if (op == 0x1009) {
-        uint8_t ev[13] = { 0x04, 0x0e, 0x0a, 0x01, 0x09, 0x10, 0x00, 0x66, 0x55, 0x44, 0x33, 0x22, 0x12 };
+        uint8_t ev[13] = { 0x04, 0x0e, 0x0a, 0x01, 0x09, 0x10, 0x00, 0, 0, 0, 0, 0, 0 };
+        if (mock_chip_placeholder_mac) {
+            uint8_t ph[6] = { 0x00, 0xbd, 0x00, 0x00, 0xbd, 0x00 };
+            memcpy(ev + 7, ph, 6u);
+        } else {
+            memcpy(ev + 7, mock_chip_bdaddr_le, 6u);
+        }
         q_push(ev, sizeof(ev));
     } else if (op == 0xfc08) {
         mock_got_preshutdown = true;
@@ -564,6 +715,30 @@ static void mock_mmio_wr32(vm_offset_t addr, uint32_t val);
 ''' + body_mock.replace("static inline uint32_t\nmmio_rd32(", "static inline uint32_t\nunused_mmio_rd32(").replace("static inline void\nmmio_wr32(", "static inline void\nunused_mmio_wr32(") + r'''
 #undef mmio_rd32
 #undef mmio_wr32
+
+static void bt_stage3_notify_rx(void) { (void)g_bt_kctl_up; mock_s3_notify_calls++; }
+static void bt_stage3_setup_plumbing(void) {
+    mock_s3_plumbing_calls++;
+    g_bt.s3_node_made = true;
+    g_bt.s3_kctl_reg = true;
+    __atomic_store_n(&g_bt_s3_owned, 1u, __ATOMIC_RELEASE);
+}
+static void bt_stage3_spawn_auto(void) { mock_s3_auto_calls++; }
+static void bt_stage3_on_ready(void) {
+    mock_s3_on_ready_calls++;
+    bt_h4_ring_reset();
+    __atomic_store_n(&g_bt_kctl_up, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_bt_serving, 1u, __ATOMIC_RELEASE);
+}
+static void bt_stage3_parse_boot_overrides(bool *pass_all_vsc,
+    uint16_t extra_fake[8], uint32_t *extra_fake_cnt,
+    uint16_t short_ops[8], uint32_t *short_ops_cnt) {
+    *pass_all_vsc = false;
+    *extra_fake_cnt = 0;
+    *short_ops_cnt = 0;
+    (void)extra_fake;
+    (void)short_ops;
+}
 
 static uint32_t mock_mmio_rd32(vm_offset_t addr) {
     if (addr >= (vm_offset_t)mock_se14 && addr < (vm_offset_t)mock_se14 + sizeof(mock_se14)) {
@@ -803,21 +978,25 @@ int main(void) {
     build_mock_fat16();
     init_mock_hw();
 
-    /* Case 1: Boot Stage 1 zero-write invariant */
+    /* Case 1: Boot zero-write invariant + Stage 3 software plumbing armed */
     redwood_bt_init();
     assert(g_bt.state == REDWOOD_BT_STATE_IDLE);
     assert(mock_spmi_lock_ops == 0 && mock_bten_regs[0x44] == 0x00u);
+    assert(mock_s3_plumbing_calls == 1u && mock_s3_auto_calls == 1u);
+    assert(redwood_bt_stage3_enabled() && redwood_bt_sk_active());
 
-    /* Case 2: Full Stage 2 bring-up at 3.2 Mbps (mode=1) */
-    mock_chip_ignore_fc48 = false;
+    /* Case 2: NX789J Peach chip (soc=0x40210200 rom=0x200 prod=0x21) ctl=1 skips 0xFC48 (0 BT_EN bounce!) */
+    mock_chip_is_peach = true;
+    mock_chip_ignore_fc48 = true;
     bt_stage2_worker((void *)(uintptr_t)REDWOOD_BT_CTL_UP_FAST, 0);
     assert(g_bt.state == REDWOOD_BT_STATE_READY && g_bt.last_err == 0);
-    assert(g_bt.baud_active == 3200000u && g_bt.baud_fallback_115200 == false);
+    assert(g_bt.baud_active == 115200u && g_bt.baud_fallback_115200 == true);
+    assert(g_bt.power_up_cnt == 1u); /* ZERO wasted BT_EN bounce on Peach! */
     assert(g_bt.tx_fifo_depth == 48u && g_bt.rx_fifo_depth == 48u);
     assert(strcmp(g_bt.patch_name, "gngbtfw20.mbn") == 0 && g_bt.patch_bytes == sizeof(expected_mbn));
     assert(mock_patch_rx_len == sizeof(expected_mbn) && memcmp(mock_patch_rx, expected_mbn, sizeof(expected_mbn)) == 0);
     assert(strcmp(g_bt.nvm_name, "gngbtnv20.b2a") == 0 && g_bt.nvm_bytes == sizeof(expected_nvm));
-    assert(g_bt.nvm_info.new_hci_baud == QCA_BAUDRATE_3200000 && g_bt.nvm_info.new_hci_flags == 0x00);
+    assert(g_bt.nvm_info.new_hci_baud == QCA_BAUDRATE_115200 && g_bt.nvm_info.new_hci_flags == 0x00);
     assert(g_bt.nvm_info.new_ds_flags == 0x00);
     assert(g_bt.hci_reset_ok && g_bt.local_ver_ok && g_bt.local_ver.manufacturer == 0x001du);
     assert(g_bt.bdaddr_ok && g_bt.bdaddr_disp[0] == 0x12u && g_bt.bdaddr_disp[5] == 0x66u);
@@ -826,32 +1005,75 @@ int main(void) {
     assert(mock_gpio18_written == false);                               /* SW_CTRL NEVER written! */
     assert(g_bt.shared_rails_touched == 0u);                            /* s7i NEVER touched! */
     assert(mock_spmi_lock_ops > 0 && mock_spmi_lock_depth == 0);        /* SPMI lock balanced */
-    assert(redwood_bt_is_ready());
-    uint8_t bd[6];
-    assert(redwood_bt_get_bdaddr(bd) && bd[0] == 0x12u && bd[5] == 0x66u);
+    assert(redwood_bt_is_ready() && mock_s3_on_ready_calls == 1u && g_bt_serving == 1u);
 
-    /* Case 3: Clean power-down (BT_EN LOW only, TLMM restored, pre-shutdown sent, 0x41 preserved) */
+    /* Case 3: Stage 3 Skywalk H4 session (coalesced VSC/fake + real 0x1002 chunked octet18 patch + transparent ACL) */
+    uint8_t coalesced_tx[] = {
+        0x01, 0xd7, 0xfd, 0x01, 0x42,       /* Broadcom/Apple VSC -> local 16 B CC echoing 0x42 */
+        0x01, 0x5a, 0x0c, 0x00,             /* Read Default Erroneous Data Reporting -> local 8 B CC */
+        0x01, 0x74, 0x20, 0x01, 0x00,       /* LE Set Host Feature -> local 7 B CC */
+        0x01, 0x02, 0x10, 0x00,             /* Read Local Supported Commands -> real chip -> 71 B CC */
+    };
+    mock_s3_notify_calls = 0;
+    redwood_bt_sk_put(coalesced_tx, sizeof(coalesced_tx));
+    assert(mock_s3_notify_calls == 3u && g_bt.s3_vsc_answered == 3u);
+    /* Pump SE14 RX FIFO into g_h4_ring and read out in 3-byte fragmented chunks */
+    assert(bt_se14_pull() == 71u);
+    uint8_t rx_all[128];
+    uint32_t rx_total = 0;
+    for (;;) {
+        uint32_t got = redwood_bt_sk_take(rx_all + rx_total, 3u);
+        if (got == 0) break;
+        rx_total += got;
+    }
+    assert(rx_total == 16u + 8u + 7u + 71u);
+    /* Verify 16 B VSC CC */
+    assert(rx_all[0] == 0x04 && rx_all[1] == 0x0e && rx_all[2] == 13u && rx_all[4] == 0xd7 && rx_all[5] == 0xfd && rx_all[7] == 0x42);
+    /* Verify 8 B 0x0c5a CC */
+    assert(rx_all[16] == 0x04 && rx_all[17] == 0x0e && rx_all[18] == 5u && rx_all[20] == 0x5a && rx_all[23] == 0x00);
+    /* Verify 7 B 0x2074 CC */
+    assert(rx_all[24] == 0x04 && rx_all[25] == 0x0e && rx_all[26] == 4u && rx_all[28] == 0x74 && rx_all[30] == 0x00);
+    /* Verify 71 B real chip 0x1002 CC has octet 18 patched 0x00 -> 0x0c */
+    assert(rx_all[31] == 0x04 && rx_all[32] == 0x0e && rx_all[33] == 0x44 && rx_all[35] == 0x02 && rx_all[36] == 0x10);
+    assert(rx_all[31 + 7 + 18] == 0x0cu && g_h4_rx_filter.supp_patched == 1u);
+    /* Verify raw ACL with 0xFC/0xFD/0xFE passes verbatim to chip */
+    uint8_t acl_tx[9] = { 0x02, 0x40, 0x20, 0x04, 0x00, 0xfc, 0xfd, 0xfe, 0x99 };
+    mock_acl_rx_len = 0;
+    redwood_bt_sk_put(acl_tx, sizeof(acl_tx));
+    assert(mock_acl_rx_len == sizeof(acl_tx) && memcmp(mock_acl_rx, acl_tx, sizeof(acl_tx)) == 0);
+
+    /* Case 4: Clean power-down clears g_bt_serving, lowers ONLY BT_EN, preserves 0x41 */
     assert(bt_power_down_locked(true) == 0);
-    assert(mock_got_preshutdown == true);
+    assert(mock_got_preshutdown == true && g_bt_serving == 0u);
     assert(g_bt.state == REDWOOD_BT_STATE_OFF && mock_bten_regs[0x44] == 0x00u);
     assert(mock_bten_regs[0x41] == 0x02u && mock_r41_written == false);
     for (unsigned g = 24u; g <= 27u; g++) assert(*(uint32_t *)(mock_tlmm + 0x1000u * g) == 0x1u);
 
-    /* Case 4: Peach no-0xFC48 ROM quirk -> automatic BT_EN recovery & full download at 115200 bps */
+    /* Case 5: Diagnostic ctl=5 (FORCE_3200K) on silent Peach -> automatic BT_EN-only 115200 recovery + fallback MAC via 0xFC14 */
+    mock_chip_is_peach = true;
     mock_chip_ignore_fc48 = true;
+    mock_chip_placeholder_mac = true;
+    mock_got_write_bdaddr = false;
+    bt_stage2_worker((void *)(uintptr_t)REDWOOD_BT_CTL_FORCE_3200K, 0);
+    assert(g_bt.state == REDWOOD_BT_STATE_READY && g_bt.baud_active == 115200u && g_bt.baud_fallback_115200 == true);
+    assert(mock_got_write_bdaddr == true && g_bt.bdaddr_derived == true && g_bt.bdaddr_is_default == false);
+    assert((g_bt.bdaddr_disp[0] & 0x03u) == 0x02u);
+
+    /* Case 6: Non-Peach chip (soc=0x40200200) ctl=1 switches to 3.2 Mbps cleanly */
+    mock_chip_is_peach = false;
+    mock_chip_ignore_fc48 = false;
     bt_stage2_worker((void *)(uintptr_t)REDWOOD_BT_CTL_UP_FAST, 0);
-    assert(g_bt.state == REDWOOD_BT_STATE_READY && g_bt.last_err == 0);
-    assert(g_bt.baud_active == 115200u && g_bt.baud_fallback_115200 == true);
-    assert(g_bt.nvm_info.new_hci_baud == QCA_BAUDRATE_115200);
-    assert(mock_patch_rx_len == sizeof(expected_mbn) && memcmp(mock_patch_rx, expected_mbn, sizeof(expected_mbn)) == 0);
+    assert(g_bt.state == REDWOOD_BT_STATE_READY && g_bt.baud_active == 3200000u && g_bt.baud_fallback_115200 == false);
+    assert(g_bt.nvm_info.new_hci_baud == QCA_BAUDRATE_3200000);
     assert(mock_r41_written == false && g_bt.shared_rails_touched == 0u);
 
-    /* Case 5: IRQ-off / panic redwood_bt_quiesce() -> ZERO sleeps, ZERO blocking locks, BT_EN=0 */
+    /* Case 7: IRQ-off / panic redwood_bt_quiesce() -> ZERO sleeps, ZERO blocking locks, serving=0, BT_EN=0 */
     int spmi_ops_before = mock_spmi_lock_ops;
     int mtx_ops_before = mock_mtx_lock_ops;
     int sleeps_before = mock_sleep_calls;
     mock_irqs_enabled = false;
     redwood_bt_quiesce();
+    assert(g_bt_serving == 0u);
     assert(mock_sleep_calls == sleeps_before);     /* ZERO sleep in panic context */
     assert(mock_mtx_lock_ops == mtx_ops_before);   /* ZERO mutex in panic context */
     assert(mock_spmi_lock_ops == spmi_ops_before); /* ZERO spinlock in single-CPU panic context */
@@ -863,7 +1085,7 @@ int main(void) {
     free(g_bt_fat.fat_raw);
     free(g_bt_fat.dir_buf);
 
-    printf("[PASS] Suite 2 FAT16 streaming + Stage 2 mock HW (3.2M + Peach fallback + poweroff + panic quiesce, ASan+UBSan clean)\n");
+    printf("[PASS] Suite 2+3 FAT16 streaming + Stage 2/3 mock HW (Peach zero-bounce + Skywalk H4 VSC/0x1002/ACL + 0xFC14 + 3.2M + fallback + panic quiesce, ASan+UBSan clean)\n");
     return 0;
 }
 '''
@@ -874,4 +1096,4 @@ if __name__ == "__main__":
     test_static_redlines()
     test_suite_protocol_and_policy()
     test_suite_fat_and_stage2_mock()
-    print("ALL_BT_STAGE2_HOST_TESTS_PASS")
+    print("ALL_BT_STAGE2_STAGE3_HOST_TESTS_PASS")

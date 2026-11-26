@@ -1023,7 +1023,7 @@ hfi_receive(unsigned which, uint32_t seqnum, uint32_t *error)
 static bool hfi_quiet;                  /* the governor's speed votes, many a second: not each said */
 
 static bool
-hfi_send(const char *what, uint32_t id, uint32_t *message, uint32_t words)
+hfi_send_timeout(const char *what, uint32_t id, uint32_t *message, uint32_t words, int max_polls)
 {
 	volatile struct hfi_queue_header *h = hfi_header(0);
 	volatile uint32_t *data = hfi_data(0);
@@ -1042,7 +1042,7 @@ hfi_send(const char *what, uint32_t id, uint32_t *message, uint32_t words)
 	h->write_index = at;
 	__asm__ volatile ("dsb sy");
 	Gw(G8_GMU_HOST2GMU_INTR_SET, 1);
-	for (int i = 0; i < 10000 && !answered; i++) {
+	for (int i = 0; i < max_polls && !answered; i++) {
 		sleep_us(100);
 		if (G(G8_GMU_GMU2HOST_INTR_INFO) & 1) {
 			Gw(G8_GMU_GMU2HOST_INTR_CLR, 1);
@@ -1056,6 +1056,12 @@ hfi_send(const char *what, uint32_t id, uint32_t *message, uint32_t words)
 		return false;
 	}
 	return true;
+}
+
+static bool
+hfi_send(const char *what, uint32_t id, uint32_t *message, uint32_t words)
+{
+	return hfi_send_timeout(what, id, message, words, 10000);
 }
 
 /* dt: aop_cmd_db_region: the boot loader's list of what RPMh can switch (drivers/soc/qcom/cmd-db.c) */
@@ -3250,8 +3256,12 @@ all_done(void)
 	return dada_gpu_done(fence);
 }
 
+static void gpu_block_stop_for(bool poweroff);
+void dada_gpu_stop_for(bool poweroff);
+void dada_gpu_stop(void);
+
 void
-dada_gpu_stop(void)
+dada_gpu_stop_for(bool poweroff)
 {
 	if (kept) {
 		if (preempt_on && preempt_lock != NULL) {
@@ -3273,15 +3283,21 @@ dada_gpu_stop(void)
 			lck_mtx_unlock(preempt_lock);
 		}
 		say("the run is about to end: the GPU is given back (%s)\n", all_done() ? "idle" : "STILL AT WORK");
-		gpu_block_stop();
+		gpu_block_stop_for(poweroff);
 	}
+}
+
+void
+dada_gpu_stop(void)
+{
+	dada_gpu_stop_for(false);
 }
 
 /* ---- the way back --------------------------------------------------------------------------------- */
 
 /* nothing of the GPU block may outlive the kernel that started it: its SMMU context points into our memory */
 static void
-gpu_block_stop(void)
+gpu_block_stop_for(bool poweroff)
 {
 	if (core_runs) {
 		Gw(G8_CP_SQE_CNTL, 0);
@@ -3293,7 +3309,8 @@ gpu_block_stop(void)
 
 		Gw(G8_GMU_HOST2GMU_INTR_SET, 1u << 31);         /* OOB GPU clear */
 		sleep_ms(5);
-		hfi_send("prepare slumber", HFI_MSG_PREPARE_SLUMBER, empty, 2);
+		/* Poweroff bounds HFI prepare-slumber to 30 ms before CM3 reset + CX collapse; reboot keeps full 1000 ms. */
+		hfi_send_timeout("prepare slumber", HFI_MSG_PREPARE_SLUMBER, empty, 2, poweroff ? 300 : 10000);
 		core_powered = false;
 	}
 	if (gmu_runs) {
@@ -3330,6 +3347,12 @@ gpu_block_stop(void)
 		cx_off_done = true;
 	}
 	say("stop: the GPU block given back (cx %08x)\n", rd(gpucc + CX_GDSCR));
+}
+
+static void
+gpu_block_stop(void)
+{
+	gpu_block_stop_for(false);
 }
 
 /* on the way back to the loader, with no time for asking: the GMU out of our memory */

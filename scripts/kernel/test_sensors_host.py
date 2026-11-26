@@ -690,9 +690,470 @@ test_fuzz_boundaries(void)
 	printf("PASS test_fuzz_boundaries (1200 cases, ASan+UBSan clean)\n");
 }
 
+/* ---- Stage 2 tests: real ext4 image + virtual regfs + FastRPC wire & reverse-RPC ---- */
+
+struct mem_blk_dev {
+	const uint8_t *data;
+	size_t         size;
+};
+
+static int
+mem_blk_read(void *ctx, uint64_t off, void *buf, uint64_t len)
+{
+	struct mem_blk_dev *d = (struct mem_blk_dev *)ctx;
+	if (off > (uint64_t)d->size || len > (uint64_t)d->size - off) {
+		return -1;
+	}
+	memcpy(buf, d->data + (size_t)off, (size_t)len);
+	return 0;
+}
+
+static uint8_t *
+load_file_bytes(const char *path, size_t *sz_out)
+{
+	FILE *fp = fopen(path, "rb");
+	CHECK(fp != NULL);
+	CHECK(fseek(fp, 0, SEEK_END) == 0);
+	long sz = ftell(fp);
+	CHECK(sz > 0);
+	rewind(fp);
+	uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+	CHECK(buf != NULL);
+	CHECK(fread(buf, 1, (size_t)sz, fp) == (size_t)sz);
+	fclose(fp);
+	*sz_out = (size_t)sz;
+	return buf;
+}
+
+/* Independent sbuf encoder matching qualcomm/fastrpc listener_buf.h */
+static size_t
+sbuf_pack_req(uint8_t *dst, size_t cap,
+    const void *const *in_ptrs, const uint32_t *in_lens, uint32_t nin,
+    const uint32_t *out_lens, uint32_t nout)
+{
+	size_t pos = 0;
+	for (uint32_t i = 0; i < nin; i++) {
+		CHECK(pos + 4 <= cap);
+		uint32_t l = in_lens[i];
+		dst[pos + 0] = (uint8_t)(l & 0xFFu);
+		dst[pos + 1] = (uint8_t)((l >> 8) & 0xFFu);
+		dst[pos + 2] = (uint8_t)((l >> 16) & 0xFFu);
+		dst[pos + 3] = (uint8_t)(l >> 24);
+		pos += 4;
+		if (l != 0) {
+			size_t al = (pos + 7u) & ~7u;
+			CHECK(al + l <= cap);
+			while (pos < al) {
+				dst[pos++] = 0;
+			}
+			memcpy(dst + pos, in_ptrs[i], l);
+			pos += l;
+		}
+	}
+	for (uint32_t i = 0; i < nout; i++) {
+		CHECK(pos + 4 <= cap);
+		uint32_t l = out_lens[i];
+		dst[pos + 0] = (uint8_t)(l & 0xFFu);
+		dst[pos + 1] = (uint8_t)((l >> 8) & 0xFFu);
+		dst[pos + 2] = (uint8_t)((l >> 16) & 0xFFu);
+		dst[pos + 3] = (uint8_t)(l >> 24);
+		pos += 4;
+	}
+	return pos;
+}
+
+static void
+sbuf_unpack_resp(const uint8_t *src, size_t len, uint32_t nout,
+    const uint8_t **out_ptrs, uint32_t *out_lens)
+{
+	size_t pos = 0;
+	for (uint32_t i = 0; i < nout; i++) {
+		CHECK(pos + 4 <= len);
+		uint32_t l = (uint32_t)src[pos] | ((uint32_t)src[pos + 1] << 8) |
+		             ((uint32_t)src[pos + 2] << 16) | ((uint32_t)src[pos + 3] << 24);
+		pos += 4;
+		out_lens[i] = l;
+		if (l != 0) {
+			pos = (pos + 7u) & ~7u;
+			CHECK(pos + l <= len);
+			out_ptrs[i] = src + pos;
+			pos += l;
+		} else {
+			out_ptrs[i] = NULL;
+		}
+	}
+}
+
+static uint32_t
+u32_le(const uint8_t *p)
+{
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+	       ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t
+u64_le(const uint8_t *p)
+{
+	return (uint64_t)u32_le(p) | ((uint64_t)u32_le(p + 4) << 32);
+}
+
+static void
+test_ext4_and_regfs_and_fastrpc(const char *ext4_img_path, const char *ext4_legacy_path)
+{
+	/* 1. Mount real mkfs.ext4 (4 KiB blocks, extents) image */
+	size_t img_sz = 0;
+	uint8_t *img = load_file_bytes(ext4_img_path, &img_sz);
+	struct mem_blk_dev dev = { .data = img, .size = img_sz };
+	struct rw_ext4_fs *fs = (struct rw_ext4_fs *)calloc(1, sizeof(*fs));
+	CHECK(fs != NULL);
+	CHECK(rw_ext4_mount(fs, mem_blk_read, &dev));
+	CHECK(fs->block_size == 4096u);
+
+	struct rw_ext4_stat st;
+	CHECK(rw_ext4_lookup(fs, "sensors/registry/parsed_file_list.csv", &st));
+	CHECK(st.is_reg && st.size > 40u);
+
+	/* Multi-block (24 KiB) file read across block boundaries & unaligned offsets */
+	CHECK(rw_ext4_lookup(fs, "sensors/registry/registry/large_cal.bin", &st));
+	CHECK(st.is_reg && st.size == 24576u);
+	uint8_t *big = (uint8_t *)malloc(24576u);
+	CHECK(big != NULL);
+	size_t got = 0;
+	CHECK(rw_ext4_read_file(fs, st.ino, 0, big, 24576u, &got) == 0 && got == 24576u);
+	for (size_t i = 0; i < 24576u; i++) {
+		CHECK(big[i] == (uint8_t)((i * 37u + 11u) & 0xFFu));
+	}
+	/* Unaligned slice crossing 4 KiB boundary */
+	uint8_t slice[500];
+	CHECK(rw_ext4_read_file(fs, st.ino, 4000u, slice, sizeof(slice), &got) == 0 && got == sizeof(slice));
+	CHECK(memcmp(slice, big + 4000u, sizeof(slice)) == 0);
+	free(big);
+
+	/* Multi-block directory (>150 entries) enumeration */
+	struct rw_ext4_dir_cursor dcur;
+	struct rw_ext4_dirent ent;
+	bool eof = false;
+	unsigned entry_cnt = 0;
+	bool saw_bmi = false, saw_stk = false, saw_last = false;
+	CHECK(rw_ext4_opendir(fs, "sensors/registry/registry", &dcur));
+	CHECK(dcur.dir_size >= 8192u); /* proved multi-block dir */
+	while (rw_ext4_readdir(fs, &dcur, &ent, &eof) == 0 && !eof) {
+		entry_cnt++;
+		if (strcmp(ent.name, "pakala_bmi26x_0.json.bmi26x_0") == 0) saw_bmi = true;
+		if (strcmp(ent.name, "pakala_stk3a7x_0.json.stk3a7x_0") == 0) saw_stk = true;
+		if (strcmp(ent.name, "pakala_synth_149.json.item_149") == 0) saw_last = true;
+	}
+	CHECK(entry_cnt >= 155u && saw_bmi && saw_stk && saw_last);
+
+	/* Corrupt superblock & corrupt directory entry bounds tests */
+	{
+		uint8_t *bad_img = (uint8_t *)malloc(img_sz);
+		CHECK(bad_img != NULL);
+		memcpy(bad_img, img, img_sz);
+		bad_img[1024 + 0x38] ^= 0xFFu; /* break magic */
+		struct mem_blk_dev bdev = { .data = bad_img, .size = img_sz };
+		struct rw_ext4_fs *bfs = (struct rw_ext4_fs *)calloc(1, sizeof(*bfs));
+		CHECK(bfs != NULL);
+		CHECK(!rw_ext4_mount(bfs, mem_blk_read, &bdev));
+		/* Restore magic, break log_block_size = 9 */
+		memcpy(bad_img, img, img_sz);
+		bad_img[1024 + 0x18] = 9u;
+		CHECK(!rw_ext4_mount(bfs, mem_blk_read, &bdev));
+		free(bfs);
+		free(bad_img);
+	}
+	printf("PASS test_ext4_real_4k_extents (entries=%u, dir_size=%" PRIu64 ")\n", entry_cnt, dcur.dir_size);
+
+	/* 2. Mount real legacy 1 KiB block indirect-mapped ext4 image (-O ^extent) */
+	if (ext4_legacy_path != NULL && ext4_legacy_path[0] != '\0') {
+		size_t lsz = 0;
+		uint8_t *limg = load_file_bytes(ext4_legacy_path, &lsz);
+		struct mem_blk_dev ldev = { .data = limg, .size = lsz };
+		struct rw_ext4_fs *lfs = (struct rw_ext4_fs *)calloc(1, sizeof(*lfs));
+		CHECK(lfs != NULL);
+		CHECK(rw_ext4_mount(lfs, mem_blk_read, &ldev));
+		CHECK(lfs->block_size == 1024u);
+		CHECK(rw_ext4_lookup(lfs, "sensors/registry/registry/large_cal.bin", &st));
+		CHECK(st.is_reg && st.size == 24576u);
+		uint8_t *lbig = (uint8_t *)malloc(24576u);
+		CHECK(lbig != NULL);
+		CHECK(rw_ext4_read_file(lfs, st.ino, 0, lbig, 24576u, &got) == 0 && got == 24576u);
+		for (size_t i = 0; i < 24576u; i++) {
+			CHECK(lbig[i] == (uint8_t)((i * 37u + 11u) & 0xFFu));
+		}
+		free(lbig);
+		free(lfs);
+		free(limg);
+		printf("PASS test_ext4_real_1k_indirect (24 KiB indirect blocks verified)\n");
+	}
+
+	/* 3. Virtual Registry VFS tests */
+	struct rw_regfs *vfs = (struct rw_regfs *)calloc(1, sizeof(*vfs));
+	CHECK(vfs != NULL);
+	rw_regfs_init(vfs, fs);
+	CHECK(vfs->persist_ok && vfs->json_count == 4u && vfs->persist_reg_files >= 153u);
+	CHECK(strstr(vfs->json_lst, "pakala_bmi26x_0.json\n") != NULL);
+	CHECK(strstr(vfs->json_lst, "pakala_stk3a7x_0.json\n") != NULL);
+	CHECK(strstr(vfs->json_lst, "pakala_ak991x_0.json\n") != NULL);
+	CHECK(strstr(vfs->json_lst, "pakala_default_sensors.json\n") != NULL);
+
+	/* Verify stat on virtual .json matches parsed_file_list.csv mtime & size */
+	struct rw_apps_std_stat vst;
+	CHECK(rw_regfs_stat(vfs, "/vendor/etc/sensors/config/pakala_bmi26x_0.json", &vst) == 0);
+	CHECK(vst.mtime == 1230768000LL && vst.size == 4321ULL);
+	CHECK(rw_regfs_stat(vfs, "/mnt/vendor/persist/sensors/registry/registry/pakala_bmi26x_0.json.bmi26x_0", &vst) == 0);
+	CHECK(vst.size > 50ULL);
+
+	/* Verify RAM write overlay isolation (never touches ext4 image) */
+	int32_t wfd = -1;
+	uint32_t nwr = 0, nrd = 0;
+	int32_t weof = 0;
+	const char *ov_msg = "overlay_test_line\n";
+	CHECK(rw_regfs_fopen(vfs, "/mnt/vendor/persist/sensors/registry/corrupted_file_list.csv", "w", &wfd) == 0);
+	CHECK(rw_regfs_fwrite(vfs, wfd, (const uint8_t *)ov_msg, (uint32_t)strlen(ov_msg), &nwr, &weof) == 0);
+	CHECK(nwr == strlen(ov_msg));
+	CHECK(rw_regfs_fclose(vfs, wfd) == 0);
+	uint8_t rbuf[64];
+	memset(rbuf, 0, sizeof(rbuf));
+	CHECK(rw_regfs_fopen(vfs, "/mnt/vendor/persist/sensors/registry/corrupted_file_list.csv", "r", &wfd) == 0);
+	CHECK(rw_regfs_fread(vfs, wfd, rbuf, sizeof(rbuf), &nrd, &weof) == 0);
+	CHECK(nrd == strlen(ov_msg) && weof == 1 && memcmp(rbuf, ov_msg, nrd) == 0);
+	CHECK(rw_regfs_fclose(vfs, wfd) == 0);
+	printf("PASS test_regfs_vfs (json=%u, reg_files=%u, RAM overlay isolated)\n",
+	    vfs->json_count, vfs->persist_reg_files);
+
+	/* 4. FastRPC wire invoke buffer packing & unpacking */
+	{
+		uint8_t slot[16384];
+		uint32_t arg_offs[4] = { 0 };
+		size_t pkt_sz = 0;
+		int32_t cid = 1;
+		struct rw_frpc_arg a1[1] = { { .ptr = &cid, .len = sizeof(cid) } };
+		uint64_t dma_base = (3ULL << 32) | 0xB9800000ULL;
+		CHECK(rw_frpc_pack_invoke_buf(RW_FRPC_SCALARS(RW_FRPC_RMID_INIT_ATTACH, 1u, 0u),
+		    a1, 1u, slot, sizeof(slot), dma_base, arg_offs, &pkt_sz) == 0);
+		CHECK(pkt_sz == 4096u);
+		CHECK(arg_offs[0] == 512u); /* align128(1*40 + 388 = 428) == 512 */
+		CHECK((u64_le(slot + 0) & 0xFFFULL) == (arg_offs[0] & 0xFFFULL)); /* pv low12 == off low12 */
+		CHECK(u64_le(slot + 8) == 4ULL); /* rpra[0].len */
+		CHECK(u32_le(slot + 16) == 1u && u32_le(slot + 20) == 0u); /* list[0] = {1, 0} */
+		CHECK(u64_le(slot + 24) == ((3ULL << 32) | 0xB9800000ULL)); /* pages[0].addr */
+		CHECK(u64_le(slot + 32) == 4096ULL); /* pages[0].size */
+		CHECK(u32_le(slot + arg_offs[0]) == 1u);
+
+		/* Multi-arg (2 in, 2 out) pack + simulated DSP write + unpack */
+		uint8_t in0[16] = { 1, 2, 3, 4 };
+		uint8_t out0[16] = { 0 }, out1[256] = { 0 };
+		struct rw_frpc_arg a4[4] = {
+			{ in0, sizeof(in0) },
+			{ NULL, 0u },
+			{ out0, sizeof(out0) },
+			{ out1, sizeof(out1) },
+		};
+		CHECK(rw_frpc_pack_invoke_buf(RW_FRPC_SCALARS(6u, 2u, 2u),
+		    a4, 4u, slot, sizeof(slot), dma_base, arg_offs, &pkt_sz) == 0);
+		CHECK(arg_offs[1] == 0u && arg_offs[2] > arg_offs[0] && arg_offs[3] > arg_offs[2]);
+		/* Simulate DSP writing into out0 and out1 inside slot */
+		slot[arg_offs[2] + 0] = 0xAAu;
+		slot[arg_offs[3] + 255] = 0x55u;
+		CHECK(rw_frpc_unpack_invoke_buf(RW_FRPC_SCALARS(6u, 2u, 2u), a4, 4u, slot, sizeof(slot), arg_offs));
+		CHECK(out0[0] == 0xAAu && out1[255] == 0x55u);
+
+		/* Misaligned dma_base and undersized slot must fail */
+		CHECK(rw_frpc_pack_invoke_buf(RW_FRPC_SCALARS(0u, 1u, 0u), a1, 1u, slot, sizeof(slot),
+		    dma_base + 128u, arg_offs, &pkt_sz) < 0);
+		CHECK(rw_frpc_pack_invoke_buf(RW_FRPC_SCALARS(0u, 1u, 0u), a1, 1u, slot, 512u,
+		    dma_base, arg_offs, &pkt_sz) < 0);
+		printf("PASS test_fastrpc_wire_pack_unpack\n");
+	}
+
+	/* 5. Reverse-RPC Dispatcher end-to-end simulation (apps_remotectl + apps_std 0..36 + apps_mem + adspmsgd) */
+	{
+		struct rw_frpc_rev_stats rstats;
+		memset(&rstats, 0, sizeof(rstats));
+		uint8_t sbuf_in[2048], sbuf_out[4096];
+		const uint8_t *optrs[8];
+		uint32_t olens[8];
+		size_t out_len = 0;
+
+		/* 5a. apps_remotectl_open("apps_std") -> handle 0x10 */
+		const char *mod_std = "apps_std";
+		uint32_t pin_open[2] = { (uint32_t)strlen(mod_std) + 1u, 64u };
+		const void *iptrs2[2] = { pin_open, mod_std };
+		uint32_t ilens2[2] = { 8u, pin_open[0] };
+		uint32_t olens2[2] = { 8u, 64u };
+		size_t slen = sbuf_pack_req(sbuf_in, sizeof(sbuf_in), iptrs2, ilens2, 2u, olens2, 2u);
+		CHECK(rw_frpc_dispatch_rev(vfs, &rstats, RW_FRPC_H_REMOTECTL, RW_FRPC_SCALARS(0u, 2u, 2u),
+		    sbuf_in, slen, sbuf_out, sizeof(sbuf_out), &out_len) == 0);
+		sbuf_unpack_resp(sbuf_out, out_len, 2u, optrs, olens);
+		CHECK(u32_le(optrs[0]) == RW_FRPC_H_APPS_STD && u32_le(optrs[0] + 4) == 0u);
+
+		/* 5b. apps_remotectl_open("libsns_registry_skel.so") -> dl_err = AEE_ENOSUCHMOD */
+		const char *mod_unk = "libsns_registry_skel.so";
+		pin_open[0] = (uint32_t)strlen(mod_unk) + 1u;
+		iptrs2[1] = mod_unk; ilens2[1] = pin_open[0];
+		slen = sbuf_pack_req(sbuf_in, sizeof(sbuf_in), iptrs2, ilens2, 2u, olens2, 2u);
+		CHECK(rw_frpc_dispatch_rev(vfs, &rstats, RW_FRPC_H_REMOTECTL, RW_FRPC_SCALARS(0u, 2u, 2u),
+		    sbuf_in, slen, sbuf_out, sizeof(sbuf_out), &out_len) == 0);
+		sbuf_unpack_resp(sbuf_out, out_len, 2u, optrs, olens);
+		CHECK(u32_le(optrs[0]) == 0u && u32_le(optrs[0] + 4) == RW_AEE_ENOSUCHMOD);
+		CHECK(strcmp(rstats.last_unknown_mod, mod_unk) == 0);
+
+		/* 5c. apps_std_fopen_with_env("ADSP_LIBRARY_PATH", ";", "sns_reg_config", "r") -> fread -> fclose */
+		const char *s_env = "ADSP_LIBRARY_PATH", *s_del = ";", *s_cfg = "sns_reg_config", *s_mode = "r";
+		uint32_t pin_fenv[4] = {
+			(uint32_t)strlen(s_env) + 1u, (uint32_t)strlen(s_del) + 1u,
+			(uint32_t)strlen(s_cfg) + 1u, (uint32_t)strlen(s_mode) + 1u
+		};
+		const void *iptrs5[5] = { pin_fenv, s_env, s_del, s_cfg, s_mode };
+		uint32_t ilens5[5] = { 16u, pin_fenv[0], pin_fenv[1], pin_fenv[2], pin_fenv[3] };
+		uint32_t olens1[1] = { 4u };
+		slen = sbuf_pack_req(sbuf_in, sizeof(sbuf_in), iptrs5, ilens5, 5u, olens1, 1u);
+		CHECK(rw_frpc_dispatch_rev(vfs, &rstats, RW_FRPC_H_APPS_STD, RW_FRPC_SCALARS(19u, 5u, 1u),
+		    sbuf_in, slen, sbuf_out, sizeof(sbuf_out), &out_len) == 0);
+		sbuf_unpack_resp(sbuf_out, out_len, 1u, optrs, olens);
+		uint32_t cfg_fd = u32_le(optrs[0]);
+		CHECK(cfg_fd >= (uint32_t)RW_REGFS_FD_BASE);
+
+		/* fread(cfg_fd, 256) */
+		uint32_t pin_rd[2] = { cfg_fd, 256u };
+		const void *iptrs1[1] = { pin_rd };
+		uint32_t ilens1[1] = { 8u };
+		uint32_t olens_rd[2] = { 8u, 256u };
+		slen = sbuf_pack_req(sbuf_in, sizeof(sbuf_in), iptrs1, ilens1, 1u, olens_rd, 2u);
+		CHECK(rw_frpc_dispatch_rev(vfs, &rstats, RW_FRPC_H_APPS_STD, RW_FRPC_SCALARS(4u, 1u, 2u),
+		    sbuf_in, slen, sbuf_out, sizeof(sbuf_out), &out_len) == 0);
+		sbuf_unpack_resp(sbuf_out, out_len, 2u, optrs, olens);
+		uint32_t got_cfg = u32_le(optrs[0]);
+		CHECK(got_cfg > 20u && u32_le(optrs[0] + 4) == 1u);
+		CHECK(strstr((const char *)optrs[1], "file=input=json.lst") != NULL);
+
+		/* fclose(cfg_fd) */
+		uint32_t pin_cl[1] = { cfg_fd };
+		iptrs1[0] = pin_cl; ilens1[0] = 4u;
+		slen = sbuf_pack_req(sbuf_in, sizeof(sbuf_in), iptrs1, ilens1, 1u, NULL, 0u);
+		CHECK(rw_frpc_dispatch_rev(vfs, &rstats, RW_FRPC_H_APPS_STD, RW_FRPC_SCALARS(3u, 1u, 0u),
+		    sbuf_in, slen, sbuf_out, sizeof(sbuf_out), &out_len) == 0);
+
+		/* 5d. apps_std_stat via extended method-31 trampoline (SC_METHOD == 31, primIn[0] == 31) */
+		const char *s_bmi = "pakala_bmi26x_0.json";
+		uint32_t pin_stat[2] = { 31u, (uint32_t)strlen(s_bmi) + 1u };
+		const void *iptrs_st[2] = { pin_stat, s_bmi };
+		uint32_t ilens_st[2] = { 8u, pin_stat[1] };
+		uint32_t olens_st[1] = { 96u };
+		slen = sbuf_pack_req(sbuf_in, sizeof(sbuf_in), iptrs_st, ilens_st, 2u, olens_st, 1u);
+		CHECK(rw_frpc_dispatch_rev(vfs, &rstats, RW_FRPC_H_APPS_STD, RW_FRPC_SCALARS(31u, 2u, 1u),
+		    sbuf_in, slen, sbuf_out, sizeof(sbuf_out), &out_len) == 0);
+		sbuf_unpack_resp(sbuf_out, out_len, 1u, optrs, olens);
+		CHECK(olens[0] == 96u);
+		CHECK(u64_le(optrs[0] + 40) == 4321ULL);        /* size */
+		CHECK(u64_le(optrs[0] + 64) == 1230768000ULL);  /* mtime */
+
+		/* 5e. apps_std_fileExists -> 1 for existing, 0 for missing */
+		const char *s_ex = "/mnt/vendor/persist/sensors/registry/registry/pakala_bmi26x_0.json.bmi26x_0";
+		uint32_t pin_ex[1] = { (uint32_t)strlen(s_ex) + 1u };
+		const void *iptrs_ex[2] = { pin_ex, s_ex };
+		uint32_t ilens_ex[2] = { 4u, pin_ex[0] };
+		uint32_t olens_ex[1] = { 1u };
+		slen = sbuf_pack_req(sbuf_in, sizeof(sbuf_in), iptrs_ex, ilens_ex, 2u, olens_ex, 1u);
+		CHECK(rw_frpc_dispatch_rev(vfs, &rstats, RW_FRPC_H_APPS_STD, RW_FRPC_SCALARS(22u, 2u, 1u),
+		    sbuf_in, slen, sbuf_out, sizeof(sbuf_out), &out_len) == 0);
+		sbuf_unpack_resp(sbuf_out, out_len, 1u, optrs, olens);
+		CHECK(optrs[0][0] == 1u);
+
+		/* 5f. apps_std_opendir / readdir / closedir on /mnt/vendor/persist/sensors/registry/registry */
+		const char *s_dir = "/mnt/vendor/persist/sensors/registry/registry";
+		uint32_t pin_od[1] = { (uint32_t)strlen(s_dir) + 1u };
+		const void *iptrs_od[2] = { pin_od, s_dir };
+		uint32_t ilens_od[2] = { 4u, pin_od[0] };
+		uint32_t olens_od[1] = { 8u };
+		slen = sbuf_pack_req(sbuf_in, sizeof(sbuf_in), iptrs_od, ilens_od, 2u, olens_od, 1u);
+		CHECK(rw_frpc_dispatch_rev(vfs, &rstats, RW_FRPC_H_APPS_STD, RW_FRPC_SCALARS(26u, 2u, 1u),
+		    sbuf_in, slen, sbuf_out, sizeof(sbuf_out), &out_len) == 0);
+		sbuf_unpack_resp(sbuf_out, out_len, 1u, optrs, olens);
+		uint64_t dh = u64_le(optrs[0]);
+		CHECK(dh != 0ULL);
+
+		unsigned rpc_dir_cnt = 0;
+		for (;;) {
+			uint8_t pin_dh[8];
+			for (int b = 0; b < 8; b++) pin_dh[b] = (uint8_t)(dh >> (b * 8));
+			const void *iptrs_rd[1] = { pin_dh };
+			uint32_t ilens_rd[1] = { 8u };
+			uint32_t olens_re[1] = { 264u };
+			slen = sbuf_pack_req(sbuf_in, sizeof(sbuf_in), iptrs_rd, ilens_rd, 1u, olens_re, 1u);
+			CHECK(rw_frpc_dispatch_rev(vfs, &rstats, RW_FRPC_H_APPS_STD, RW_FRPC_SCALARS(28u, 1u, 1u),
+			    sbuf_in, slen, sbuf_out, sizeof(sbuf_out), &out_len) == 0);
+			sbuf_unpack_resp(sbuf_out, out_len, 1u, optrs, olens);
+			if (u32_le(optrs[0] + 260) != 0u) {
+				break;
+			}
+			rpc_dir_cnt++;
+			CHECK(rpc_dir_cnt < 500u);
+		}
+		CHECK(rpc_dir_cnt >= 155u);
+		{
+			uint8_t pin_dh[8];
+			for (int b = 0; b < 8; b++) pin_dh[b] = (uint8_t)(dh >> (b * 8));
+			const void *iptrs_cd[1] = { pin_dh };
+			uint32_t ilens_cd[1] = { 8u };
+			slen = sbuf_pack_req(sbuf_in, sizeof(sbuf_in), iptrs_cd, ilens_cd, 1u, NULL, 0u);
+			CHECK(rw_frpc_dispatch_rev(vfs, &rstats, RW_FRPC_H_APPS_STD, RW_FRPC_SCALARS(27u, 1u, 0u),
+			    sbuf_in, slen, sbuf_out, sizeof(sbuf_out), &out_len) == 0);
+		}
+
+		/* 5g. apps_std_getenv + apps_mem (EUNSUPPORTED) + adspmsgd (0) */
+		const char *s_gn = "ADSP_LIBRARY_PATH";
+		uint32_t pin_gn[2] = { (uint32_t)strlen(s_gn) + 1u, 256u };
+		const void *iptrs_gn[2] = { pin_gn, s_gn };
+		uint32_t ilens_gn[2] = { 8u, pin_gn[0] };
+		uint32_t olens_gn[2] = { 4u, 256u };
+		slen = sbuf_pack_req(sbuf_in, sizeof(sbuf_in), iptrs_gn, ilens_gn, 2u, olens_gn, 2u);
+		CHECK(rw_frpc_dispatch_rev(vfs, &rstats, RW_FRPC_H_APPS_STD, RW_FRPC_SCALARS(16u, 2u, 2u),
+		    sbuf_in, slen, sbuf_out, sizeof(sbuf_out), &out_len) == 0);
+		sbuf_unpack_resp(sbuf_out, out_len, 2u, optrs, olens);
+		CHECK(strstr((const char *)optrs[1], "/vendor/etc/sensors") != NULL);
+
+		CHECK(rw_frpc_dispatch_rev(vfs, &rstats, RW_FRPC_H_APPS_MEM, 0u,
+		    sbuf_in, 0u, sbuf_out, sizeof(sbuf_out), &out_len) == RW_AEE_EUNSUPPORTED);
+		CHECK(rw_frpc_dispatch_rev(vfs, &rstats, RW_FRPC_H_ADSPMSGD, 0u,
+		    sbuf_in, 0u, sbuf_out, sizeof(sbuf_out), &out_len) == 0);
+
+		/* 5h. Adversarial reverse-RPC fuzzing (600 malformed buffers across all handles & methods 0..36) */
+		uint64_t rng = 0xCAFEFACE12345678ULL;
+		uint8_t fbuf[384];
+		static const uint32_t kHandles[5] = {
+			RW_FRPC_H_REMOTECTL, RW_FRPC_H_APPS_STD, RW_FRPC_H_APPS_MEM, RW_FRPC_H_ADSPMSGD, 0x99u
+		};
+		for (unsigned it = 0; it < 600u; it++) {
+			rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+			size_t flen = (size_t)(rng % sizeof(fbuf));
+			for (size_t j = 0; j < flen; j++) {
+				rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+				fbuf[j] = (uint8_t)rng;
+			}
+			uint32_t fh = kHandles[it % 5u];
+			uint32_t fmid = it % 32u;
+			uint32_t fin = (uint32_t)((rng >> 8) % 6u);
+			uint32_t fout = (uint32_t)((rng >> 16) % 4u);
+			uint32_t fsc = RW_FRPC_SCALARS(fmid, fin, fout);
+			(void)rw_frpc_dispatch_rev(vfs, &rstats, fh, fsc, fbuf, flen, sbuf_out, sizeof(sbuf_out), &out_len);
+		}
+		printf("PASS test_fastrpc_rev_dispatch (rpc_dir=%u, rev=%u, +600 fuzz cases ASan+UBSan clean)\n",
+		    rpc_dir_cnt, rstats.rev_total);
+	}
+
+	free(vfs);
+	free(fs);
+	free(img);
+}
+
 int
 main(int argc, char **argv)
 {
+	const char *ext4_img = getenv("RW_TEST_EXT4_IMG");
+	const char *ext4_legacy = getenv("RW_TEST_EXT4_LEGACY_IMG");
+
 	test_ieee754();
 	emit_encoded_vectors_for_python();
 	test_mount_and_rate();
@@ -700,6 +1161,8 @@ main(int argc, char **argv)
 	test_als_filter();
 	test_wire_cases_from_args(argc, argv);
 	test_fuzz_boundaries();
+	CHECK(ext4_img != NULL && ext4_img[0] != '\0');
+	test_ext4_and_regfs_and_fastrpc(ext4_img, ext4_legacy);
 	printf("ALL C HOST TESTS PASSED\n");
 	return 0;
 }
@@ -887,6 +1350,48 @@ def win_to_wsl(p: Path) -> str:
     return s.replace("\\", "/")
 
 
+def build_ext4_test_tree(root: Path) -> None:
+    """Populate a realistic NX789J persist/sensors tree for real mke2fs ext4 image testing."""
+    reg_root = root / "sensors" / "registry"
+    reg_dir = reg_root / "registry"
+    reg_dir.mkdir(parents=True, exist_ok=True)
+
+    csv_content = (
+        "pakala_bmi26x_0.json,1230768000,4321\n"
+        "pakala_stk3a7x_0.json,1230768000,2910\n"
+        "pakala_ak991x_0.json,1230768000,1850\n"
+        "pakala_default_sensors.json\n"
+    )
+    (reg_root / "parsed_file_list.csv").write_text(csv_content, encoding="utf-8", newline="\n")
+    (reg_root / "corrupted_file_list.csv").write_text("", encoding="utf-8", newline="\n")
+    (reg_dir / "DIR").write_text("DIR", encoding="utf-8", newline="\n")
+    (reg_dir / "pakala_bmi26x_0.json.bmi26x_0").write_text(
+        '{"bmi26x_0":{"owner":"bmi26x","accel":{"type":"grp","ver":"0","data":""},'
+        '"gyro":{"type":"grp","ver":"0","data":""}}}\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    (reg_dir / "pakala_stk3a7x_0.json.stk3a7x_0").write_text(
+        '{"stk3a7x_0":{"owner":"sns_stk3a7x","ambient_light":{"type":"grp","ver":"0","data":""}}}\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    (reg_dir / "pakala_ak991x_0.json.ak0991x_0").write_text(
+        '{"ak0991x_0":{"owner":"ak0991x","mag":{"type":"grp","ver":"0","data":""}}}\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    # 150 synthetic files to guarantee a multi-block ext4 directory (>= 8 KiB)
+    for idx in range(150):
+        (reg_dir / f"pakala_synth_{idx:03d}.json.item_{idx:03d}").write_text(
+            f'{{"item_{idx}":{{"ver":"0"}}}}\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+    # 24 KiB deterministic binary file to verify multi-block extent & legacy indirect reads
+    (reg_dir / "large_cal.bin").write_bytes(bytes((i * 37 + 11) & 0xFF for i in range(24576)))
+
+
 def run_compiled_suite(wire_args: list[str]) -> str:
     use_wsl = platform.system() == "Windows" and shutil.which("clang") is None and shutil.which("gcc") is None
 
@@ -898,11 +1403,43 @@ def run_compiled_suite(wire_args: list[str]) -> str:
             "TD=$(mktemp -d /tmp/nx789j_sensors_test.XXXXXX); "
             "trap 'rm -rf \"$TD\"' EXIT; "
             "cat > \"$TD/harness.c\"; "
+            "python3 - \"$TD/tree\" <<'PYEOF'\n"
+            "import pathlib, sys\n"
+            "root = pathlib.Path(sys.argv[1])\n"
+            "rr = root / 'sensors' / 'registry'\n"
+            "rd = rr / 'registry'\n"
+            "rd.mkdir(parents=True, exist_ok=True)\n"
+            "(rr / 'parsed_file_list.csv').write_text("
+            "'pakala_bmi26x_0.json,1230768000,4321\\n"
+            "pakala_stk3a7x_0.json,1230768000,2910\\n"
+            "pakala_ak991x_0.json,1230768000,1850\\n"
+            "pakala_default_sensors.json\\n')\n"
+            "(rr / 'corrupted_file_list.csv').write_text('')\n"
+            "(rd / 'DIR').write_text('DIR')\n"
+            "(rd / 'pakala_bmi26x_0.json.bmi26x_0').write_text("
+            "'{\"bmi26x_0\":{\"owner\":\"bmi26x\",\"accel\":{\"type\":\"grp\",\"ver\":\"0\",\"data\":\"\"}}}\\n')\n"
+            "(rd / 'pakala_stk3a7x_0.json.stk3a7x_0').write_text("
+            "'{\"stk3a7x_0\":{\"owner\":\"sns_stk3a7x\"}}\\n')\n"
+            "(rd / 'pakala_ak991x_0.json.ak0991x_0').write_text("
+            "'{\"ak0991x_0\":{\"owner\":\"ak0991x\"}}\\n')\n"
+            "for i in range(150):\n"
+            "    (rd / f'pakala_synth_{i:03d}.json.item_{i:03d}').write_text(f'{{\"i\":{i}}}\\n')\n"
+            "(rd / 'large_cal.bin').write_bytes(bytes((i * 37 + 11) & 0xFF for i in range(24576)))\n"
+            "PYEOF\n"
+            "truncate -s 4M \"$TD/persist_4k.img\"; "
+            "/usr/sbin/mke2fs -q -t ext4 -b 4096 -d \"$TD/tree\" \"$TD/persist_4k.img\"; "
+            "truncate -s 4M \"$TD/persist_1k.img\"; "
+            "/usr/sbin/mke2fs -q -t ext4 -b 1024 -O ^extent,^64bit -d \"$TD/tree\" \"$TD/persist_1k.img\"; "
+            "SHA_BEFORE=$(sha256sum \"$TD/persist_4k.img\" \"$TD/persist_1k.img\"); "
             "CC=$(command -v clang || command -v gcc); "
             "\"$CC\" -std=c11 -O1 -g -Wall -Wextra -Werror "
             "-fsanitize=address,undefined -fno-omit-frame-pointer "
             f"-I'{wsl_inc}' '{wsl_src}' \"$TD/harness.c\" -o \"$TD/test_sensors\" -lm; "
-            "\"$TD/test_sensors\" " + " ".join(wire_args)
+            "RW_TEST_EXT4_IMG=\"$TD/persist_4k.img\" RW_TEST_EXT4_LEGACY_IMG=\"$TD/persist_1k.img\" "
+            "\"$TD/test_sensors\" " + " ".join(wire_args) + "; "
+            "SHA_AFTER=$(sha256sum \"$TD/persist_4k.img\" \"$TD/persist_1k.img\"); "
+            "test \"$SHA_BEFORE\" = \"$SHA_AFTER\"; "
+            "echo 'PASS ext4_images_strictly_readonly (SHA-256 unchanged)'"
         )
         proc = subprocess.run(
             ["wsl", "-e", "bash", "-c", tmp_sh],
@@ -915,9 +1452,28 @@ def run_compiled_suite(wire_args: list[str]) -> str:
         cc = shutil.which("clang") or shutil.which("gcc")
         if not cc:
             raise RuntimeError("No C compiler (clang/gcc) or WSL available to run host unit tests")
+        mke2fs = shutil.which("mke2fs") or "/usr/sbin/mke2fs"
+        if not os.path.isfile(mke2fs):
+            raise RuntimeError("mke2fs not found for ext4 image host tests")
         with tempfile.TemporaryDirectory(prefix="nx789j_sensors_test_") as td:
-            harness_c = Path(td) / "harness.c"
-            out_bin = Path(td) / "test_sensors"
+            td_path = Path(td)
+            tree_dir = td_path / "tree"
+            build_ext4_test_tree(tree_dir)
+            img_4k = td_path / "persist_4k.img"
+            img_1k = td_path / "persist_1k.img"
+            with open(img_4k, "wb") as fp:
+                fp.truncate(4 * 1024 * 1024)
+            with open(img_1k, "wb") as fp:
+                fp.truncate(4 * 1024 * 1024)
+            subprocess.run([mke2fs, "-q", "-t", "ext4", "-b", "4096", "-d", str(tree_dir), str(img_4k)], check=True)
+            subprocess.run([mke2fs, "-q", "-t", "ext4", "-b", "1024", "-O", "^extent,^64bit", "-d", str(tree_dir), str(img_1k)], check=True)
+            import hashlib
+            sha_before = (
+                hashlib.sha256(img_4k.read_bytes()).hexdigest(),
+                hashlib.sha256(img_1k.read_bytes()).hexdigest(),
+            )
+            harness_c = td_path / "harness.c"
+            out_bin = td_path / "test_sensors"
             harness_c.write_text(C_HARNESS, encoding="utf-8", newline="\n")
             compile_cmd = [
                 cc, "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
@@ -929,7 +1485,15 @@ def run_compiled_suite(wire_args: list[str]) -> str:
             if cproc.returncode != 0:
                 sys.stderr.write(cproc.stdout + cproc.stderr)
                 raise SystemExit(cproc.returncode)
-            proc = subprocess.run([str(out_bin), *wire_args], text=True, capture_output=True, check=False)
+            env = dict(os.environ)
+            env["RW_TEST_EXT4_IMG"] = str(img_4k)
+            env["RW_TEST_EXT4_LEGACY_IMG"] = str(img_1k)
+            proc = subprocess.run([str(out_bin), *wire_args], text=True, capture_output=True, env=env, check=False)
+            sha_after = (
+                hashlib.sha256(img_4k.read_bytes()).hexdigest(),
+                hashlib.sha256(img_1k.read_bytes()).hexdigest(),
+            )
+            assert sha_before == sha_after, "ext4 test image was mutated!"
 
     if proc.returncode != 0:
         sys.stderr.write(proc.stdout)

@@ -32,7 +32,9 @@
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
+#include <sys/kauth.h>
 #include <sys/param.h>
+#include <sys/proc.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
 
@@ -592,6 +594,10 @@ static vm_offset_t panel_dsi;
 static uint32_t panel_bl;               /* the DBV asked for (nx789j_bl / CoreBrightness), 0: never set */
 static bool panel_off, panel_ours, panel_in_sleep;
 static bool panel_read_disabled;
+static volatile uint32_t panel_shutting_down;
+static volatile uint32_t panel_shutdown_blanked;
+static uint8_t *panel_boot_fb;
+static uint32_t panel_boot_row_bytes;
 static int panel_last_pwr_mode = -1;
 static uint32_t panel_saved_ar;
 static uint32_t panel_bl_ok, panel_bl_err;
@@ -730,11 +736,26 @@ panel_init(void)
  * iOS's display power (MiniIOMobileFramebuffer, selector 12: in[0] 0 off, else on). True when the panel was told (or
  * already was so).
  */
+void hakios_dada_panel_register_fb(uint8_t *fb, uint32_t row_bytes);
+void
+hakios_dada_panel_register_fb(uint8_t *fb, uint32_t row_bytes)
+{
+	panel_boot_fb = fb;
+	panel_boot_row_bytes = row_bytes;
+}
+
+bool hakios_dada_panel_is_shutting_down(void);
+bool
+hakios_dada_panel_is_shutting_down(void)
+{
+	return __atomic_load_n(&panel_shutting_down, __ATOMIC_ACQUIRE) != 0u;
+}
+
 bool hakios_dada_panel_is_off(void);
 bool
 hakios_dada_panel_is_off(void)
 {
-	return panel_off;
+	return panel_off || hakios_dada_panel_is_shutting_down();
 }
 
 /* Drive panel DBV to 0x0000 (true black) without overwriting panel_bl so wake restores user brightness. */
@@ -748,11 +769,14 @@ hakios_dada_panel_blank_dbv(void)
 	};
 	int rc;
 
+	if (hakios_dada_panel_is_shutting_down()) {
+		return true;
+	}
 	if (!sc.ready || !panel_ours) {
 		return false;
 	}
 	lck_mtx_lock(&panel_lock);
-	if (panel_off) {
+	if (panel_off || hakios_dada_panel_is_shutting_down()) {
 		lck_mtx_unlock(&panel_lock);
 		return true;
 	}
@@ -820,10 +844,18 @@ hakios_dada_panel_power(bool on)
 	};
 	int rc = 0;
 
+	if (hakios_dada_panel_is_shutting_down()) {
+		/* Irreversible shutdown latch: permanently refuse display-on re-lighting. */
+		return !on;
+	}
 	if (!sc.ready || !panel_ours || panel_power_on == 0) {
 		return false;
 	}
 	lck_mtx_lock(&panel_lock);
+	if (hakios_dada_panel_is_shutting_down()) {
+		lck_mtx_unlock(&panel_lock);
+		return !on;
+	}
 	if (panel_off == !on) {
 		lck_mtx_unlock(&panel_lock);
 		return true;
@@ -840,9 +872,8 @@ hakios_dada_panel_power(bool on)
 		if (rc == 0) {
 			panel_off = true;
 			panel_off_cnt++;
-			if (panel_off_cnt == 1u) {
-				panel_read_power_mode_locked("off");
-			}
+			/* Read back DCS 0x0A on every screen-off to confirm DISON=0 (never reuse stale wake cache). */
+			panel_read_power_mode_locked("off");
 		}
 	} else {
 		bool woke_from_sleep = panel_in_sleep;
@@ -888,23 +919,50 @@ hakios_dada_panel_power(bool on)
 }
 
 /*
- * Interrupt-safe orderly poweroff path: zero boot fb & scanout buffers with aligned 32-bit stores
- * (device memory forbids bzero / DC ZVA), pause INTF1 AR, and issue 0x51 00 00 + 0x28 + 0x10
- * using busy delay() only (never IOSleep() or sleeping lock). Leaves panel dark & AR paused.
+ * Irreversible orderly shutdown true-black latch:
+ *   1. Permanently latches panel_shutting_down=1 so no concurrent display-on / brightness / SwapEnd /
+ *      scanout_end can ever re-light the OLED or paint status-bar pixels.
+ *   2. Drives 0xfe 00 (1ms) -> 0x51 00 00 (1ms) -> 0x28 (16ms) with INTF1 AR paused (~18 ms to DISON=0),
+ *      reads back DCS 0x0A to confirm DISON=0, zeroes boot fb & sc.buffer[0/1] using aligned 32-bit stores
+ *      (device memory forbids bzero / DC ZVA), then sends 0x10 (SLPIN: 20 ms when allow_sleep=true so
+ *      SpringBoard slider completes in <50 ms while 120+ ms naturally elapses before PSCI_SYSTEM_OFF;
+ *      120 ms busy delay when allow_sleep=false at terminal poweroff).
+ *   3. Idempotent: subsequent calls after the first latch return in 0 ms.
  */
-void hakios_dada_panel_poweroff(uint8_t *fb, uint32_t row_bytes);
+void hakios_dada_panel_shutdown_blank(uint8_t *fb, uint32_t row_bytes, bool allow_sleep);
 void
-hakios_dada_panel_poweroff(uint8_t *fb, uint32_t row_bytes)
+hakios_dada_panel_shutdown_blank(uint8_t *fb, uint32_t row_bytes, bool allow_sleep)
 {
-	static const struct panel_dcs_cmd po_cmds[4] = {
-		{ 2, { 0xfe, 0x00, 0x00 }, 20 },
+	static const struct panel_dcs_cmd dark_cmds[3] = {
+		{ 2, { 0xfe, 0x00, 0x00 }, 1 },
 		{ 3, { 0x51, 0x00, 0x00 }, 1 },
 		{ 1, { 0x28, 0x00, 0x00 }, 16 },
-		{ 1, { 0x10, 0x00, 0x00 }, 120 },
 	};
-	bool locked = lck_mtx_try_lock(&panel_lock);
+	const struct panel_dcs_cmd slpin_cmd[1] = {
+		{ 1, { 0x10, 0x00, 0x00 }, allow_sleep ? 20 : 120 },
+	};
+	bool locked = false;
 	int rc = 0;
 
+	__atomic_store_n(&panel_shutting_down, 1u, __ATOMIC_RELEASE);
+	if (__atomic_exchange_n(&panel_shutdown_blanked, 1u, __ATOMIC_ACQ_REL) != 0u) {
+		return;
+	}
+	if (allow_sleep) {
+		lck_mtx_lock(&panel_lock);
+		locked = true;
+	} else {
+		locked = lck_mtx_try_lock(&panel_lock);
+	}
+	if (fb == NULL) {
+		fb = panel_boot_fb;
+		row_bytes = panel_boot_row_bytes;
+	}
+	if (sc.mdss != 0 && panel_ours) {
+		rc = panel_dcs_run(dark_cmds, 3, true, allow_sleep);
+		panel_off = true;
+		panel_read_power_mode_locked("shutdown");
+	}
 	if (fb != NULL && sc.panel_w != 0 && sc.panel_h != 0 && row_bytes >= sc.panel_w * 4u) {
 		for (uint32_t y = 0; y < sc.panel_h; y++) {
 			volatile uint32_t *row = (volatile uint32_t *)(fb + (size_t)y * row_bytes);
@@ -924,14 +982,25 @@ hakios_dada_panel_poweroff(uint8_t *fb, uint32_t row_bytes)
 	}
 	__builtin_arm_dsb(0xf);
 	if (sc.mdss != 0 && panel_ours) {
-		rc = panel_dcs_run(po_cmds, 4, true, false);
-		panel_off = true;
+		int rc2 = panel_dcs_run(slpin_cmd, 1, true, allow_sleep);
+		if (rc == 0) {
+			rc = rc2;
+		}
 		panel_in_sleep = true;
+		panel_off_cnt++;
 	}
 	if (locked) {
 		lck_mtx_unlock(&panel_lock);
 	}
-	say("panel: orderly poweroff (0x28+0x10, AR paused): %d\n", rc);
+	say("panel: orderly shutdown blank (0x51=0+0x28+0x10, AR paused, mode0A=%d, sleep=%u): %d\n",
+	    panel_last_pwr_mode, allow_sleep ? 1u : 0u, rc);
+}
+
+void hakios_dada_panel_poweroff(uint8_t *fb, uint32_t row_bytes);
+void
+hakios_dada_panel_poweroff(uint8_t *fb, uint32_t row_bytes)
+{
+	hakios_dada_panel_shutdown_blank(fb, row_bytes, false);
 }
 
 uint32_t hakios_dada_panel_get_brightness(void);
@@ -947,6 +1016,9 @@ hakios_dada_panel_set_brightness(uint32_t dbv)
 {
 	int rc = 0;
 
+	if (hakios_dada_panel_is_shutting_down()) {
+		return false;
+	}
 	if (!sc.ready || !panel_ours) {
 		return false;
 	}
@@ -960,10 +1032,10 @@ hakios_dada_panel_set_brightness(uint32_t dbv)
 		dbv = NX789J_BL_MAX;
 	}
 	lck_mtx_lock(&panel_lock);
-	if (panel_off) {
+	if (panel_off || hakios_dada_panel_is_shutting_down()) {
 		/* Ignore backboardd's late fade-out brightness updates while off so wake restores user brightness. */
 		lck_mtx_unlock(&panel_lock);
-		return true;
+		return !hakios_dada_panel_is_shutting_down();
 	}
 	if (panel_bl == dbv) {
 		/* Still allow re-applying after a blank_dbv() without changing stored panel_bl? */
@@ -994,10 +1066,11 @@ sysctl_nx789j_bl_stats SYSCTL_HANDLER_ARGS
 	char buf[192];
 
 	snprintf(buf, sizeof(buf),
-	    "dbv=%u max=%u min=%u ok=%u err=%u off=%u ours=%u fb_power=%u off_cnt=%u on_cnt=%u blk=%u mode0a=%d",
+	    "dbv=%u max=%u min=%u ok=%u err=%u off=%u ours=%u fb_power=%u off_cnt=%u on_cnt=%u blk=%u mode0a=%d shut=%u",
 	    panel_bl, NX789J_BL_MAX, NX789J_BL_MIN, panel_bl_ok, panel_bl_err,
 	    panel_off ? 1u : 0u, panel_ours ? 1u : 0u, panel_power_on,
-	    panel_off_cnt, panel_on_cnt, panel_blank_cnt, panel_last_pwr_mode);
+	    panel_off_cnt, panel_on_cnt, panel_blank_cnt, panel_last_pwr_mode,
+	    hakios_dada_panel_is_shutting_down() ? 1u : 0u);
 	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
 }
 
@@ -1038,6 +1111,32 @@ sysctl_nx789j_panel_power SYSCTL_HANDLER_ARGS
 
 SYSCTL_PROC(_hw, OID_AUTO, nx789j_panel_power, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, sysctl_nx789j_panel_power, "I", "NX789J OLED panel power (0=off, 1=on)");
+
+static int
+sysctl_nx789j_shutdown_blank SYSCTL_HANDLER_ARGS
+{
+	#pragma unused(oidp, arg1, arg2)
+	int val = hakios_dada_panel_is_shutting_down() ? 1 : 0;
+	int error = sysctl_handle_int(oidp, &val, 0, req);
+
+	if (error == 0 && req->newptr != USER_ADDR_NULL) {
+		char pname[32] = "";
+		bool is_root = (suser(kauth_cred_get(), NULL) == 0);
+
+		proc_selfname(pname, sizeof(pname));
+		if (!is_root && strcmp(pname, "SpringBoard") != 0) {
+			return EPERM;
+		}
+		if (val != 1) {
+			return EINVAL;
+		}
+		hakios_dada_panel_shutdown_blank(NULL, 0, true);
+	}
+	return error;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_shutdown_blank, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_nx789j_shutdown_blank, "I", "NX789J irreversible OLED shutdown blank latch (1=latch, root/SpringBoard only)");
 
 int hakios_dada_scanout_init(uint64_t fb, uint32_t panel_w, uint32_t panel_h, uint32_t row_bytes, uint32_t frame_bytes);
 int
@@ -1149,7 +1248,7 @@ hakios_dada_scanout_pending(void)
 uint8_t *
 hakios_dada_scanout_buffer(uint32_t bytes)
 {
-	if (!sc.ready || bytes > sc.buffer_bytes) {
+	if (hakios_dada_panel_is_shutting_down() || !sc.ready || bytes > sc.buffer_bytes) {
 		return NULL;
 	}
 	/* the buffer given is the one the flip before last left: the last flip must be taken before it is written again */
@@ -1182,7 +1281,7 @@ hakios_dada_scanout_show(uint32_t stride, uint32_t w, uint32_t h)
 	uint32_t dy = h < sc.panel_h ? (sc.panel_h - h) / 2 : 0;
 	int next = sc.shown == 0 ? 1 : 0;
 
-	if (!sc.ready || cx < 0 || !flush_taken(20000)) {
+	if (hakios_dada_panel_is_shutting_down() || !sc.ready || cx < 0 || !flush_taken(20000)) {
 		return false;
 	}
 	__builtin_arm_dsb(0xf);         /* (the copy's writes out of the write buffers before the display reads them) */
@@ -1232,6 +1331,9 @@ void hakios_dada_scanout_panel(void);
 void
 hakios_dada_scanout_panel(void)
 {
+	if (hakios_dada_panel_is_shutting_down()) {
+		return;
+	}
 	if (sc.ready && !sc.on_panel && flush_taken(20000)) {
 		pipes_to_panel();
 		__atomic_store_n(&sc.shown, -1, __ATOMIC_RELEASE);
@@ -1267,6 +1369,9 @@ hakios_dada_scanout_active(const volatile uint8_t **pixels, uint32_t *width, uin
 void
 hakios_dada_scanout_end(uint8_t *fb, uint32_t row_bytes)
 {
+	if (hakios_dada_panel_is_shutting_down()) {
+		return;
+	}
 	if (panel_off) {
 		(void)hakios_dada_panel_power(true);    /* (the loader's menu and the next kernel need a lit panel) */
 	}

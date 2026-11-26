@@ -3174,6 +3174,7 @@ extern uint32_t dada_gpu_submit(const uint64_t *addresses, const uint32_t *words
 extern void dada_gpu_report(const char *why);
 extern bool dada_gpu_recover(void);
 extern void dada_gpu_stop(void);
+extern void dada_gpu_stop_for(bool poweroff);
 #define DADA                    hakios_dada_gpu_ready()
 
 /* ---- the GPU kept on, for the system to draw with --------------------------------------------------- */
@@ -3314,11 +3315,13 @@ static void gpu_block_stop(void);
  * next kernel's step 4 takes it down (stale_stop()). Boot-arg adreno_dirty=1 makes every ending
  * a panic's in this respect, to see that work.
  */
+static volatile uint32_t gpu_stop_poweroff;
+
 void
 redwood_gpu_stop(void)
 {
 	if (DADA) {
-		dada_gpu_stop();
+		dada_gpu_stop_for(__atomic_load_n(&gpu_stop_poweroff, __ATOMIC_ACQUIRE) != 0u);
 		return;
 	}
 	if (gpu_kept) {
@@ -3345,14 +3348,24 @@ redwood_gpu_stop(void)
 extern void MiniIOMobileFramebufferEnd(void);
 
 void
-redwood_adreno_stop(void)
+redwood_adreno_stop_for(bool poweroff)
 {
 	uint32_t dirty = 0;
 
-	MiniIOMobileFramebufferEnd();   /* (dada: the frame on screen back in the panel's memory, before anything stops) */
-	if ((gpu_kept || DADA) && !(PE_parse_boot_argn("adreno_dirty", &dirty, sizeof(dirty)) && dirty)) {
-		RedwoodGPUStop();
+	if (!poweroff) {
+		MiniIOMobileFramebufferEnd();   /* (dada: the frame on screen back in the panel's memory, before anything stops) */
 	}
+	if ((gpu_kept || DADA) && !(PE_parse_boot_argn("adreno_dirty", &dirty, sizeof(dirty)) && dirty)) {
+		__atomic_store_n(&gpu_stop_poweroff, poweroff ? 1u : 0u, __ATOMIC_RELEASE);
+		RedwoodGPUStop();
+		__atomic_store_n(&gpu_stop_poweroff, 0u, __ATOMIC_RELEASE);
+	}
+}
+
+void
+redwood_adreno_stop(void)
+{
+	redwood_adreno_stop_for(false);
 }
 
 bool

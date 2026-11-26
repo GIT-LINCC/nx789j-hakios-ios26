@@ -627,7 +627,14 @@ fan_apply_lpg(bool enable, uint16_t pwm_val)
 {
 	uint8_t lsb = (uint8_t)(pwm_val & 0xffu);
 	uint8_t msb = (uint8_t)((pwm_val >> 8) & 0xffu);
-	uint8_t ctrl = (uint8_t)(LPG_EN_BUF_TRISTATE | LPG_EN_SRC_PWM | (enable ? LPG_EN_OUTPUT : 0u));
+	/*
+	 * Standalone PWM subtypes (0x0b PWM / 0x0c HI_RES_PWM, verified on NX789J PM8550@1
+	 * PPID 0x1eb subtype=0x0b in trial-111) only implement BIT(7) (LPG_EN_OUTPUT=0x80)
+	 * in PWM_ENABLE_CONTROL_REG (0x46); bits 5 (BUF_TRISTATE) and 2 (SRC_PWM) are RAZ.
+	 */
+	uint8_t ctrl = (g_lpg.subtype == LPG_SUBTYPE_PWM || g_lpg.subtype == LPG_SUBTYPE_HI_RES_PWM) ?
+	    (enable ? LPG_EN_OUTPUT : 0x00u) :
+	    (uint8_t)(LPG_EN_BUF_TRISTATE | LPG_EN_SRC_PWM | (enable ? LPG_EN_OUTPUT : 0u));
 
 	if (enable) {
 		/* Mainline leds-qcom-lpg.c lpg_apply() order: */

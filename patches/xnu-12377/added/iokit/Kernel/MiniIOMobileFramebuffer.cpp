@@ -53,6 +53,9 @@ void hakios_dada_scanout_end(uint8_t * fb, uint32_t row_bytes);
 bool hakios_dada_scanout_active(const volatile uint8_t ** pixels, uint32_t * width, uint32_t * height, uint32_t * stride);
 bool hakios_dada_panel_power(bool on);
 bool hakios_dada_panel_is_off(void);
+bool hakios_dada_panel_is_shutting_down(void);
+void hakios_dada_panel_register_fb(uint8_t * fb, uint32_t row_bytes);
+void hakios_dada_panel_shutdown_blank(uint8_t * fb, uint32_t row_bytes, bool allow_sleep);
 void hakios_dada_panel_poweroff(uint8_t * fb, uint32_t row_bytes);
 uint64_t kvtophys(vm_offset_t va);
 }
@@ -609,6 +612,7 @@ IOMobileFramebuffer::start(IOService * provider)
 	fPanelWidth = vinfo.v_width;
 	fPanelHeight = vinfo.v_height;
 	fRowBytes = vinfo.v_rowbytes;
+	hakios_dada_panel_register_fb(fBase, fRowBytes);
 	fWidth = gFBWidth ? gFBWidth : fPanelWidth;
 	fHeight = gFBHeight ? gFBHeight : fPanelHeight;
 	if (gFBScale != 0 && gFBScale != kFBDefaultScale) {
@@ -1096,6 +1100,9 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 {
 	AbsoluteTime deadline;
 
+	if (hakios_dada_panel_is_shutting_down()) {
+		return;
+	}
 	uint64_t now = mach_absolute_time(), period, pause;
 
 	/* (a frame that is late on the panel was late here already, or it was not: for telling whose it is) */
@@ -1322,8 +1329,8 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		    swapWord(swap, SWAP_ID), fSwapsShown, swapWord(swap, SWAP_SURFACE(0)), swapWord(swap, SWAP_SURFACE(1)),
 		    swapWord(swap, SWAP_SURFACE(2)), swapWord(swap, SWAP_SURFACE(3)), set, swapWord(swap, SWAP_LAYERS_CLEARED));
 	}
-	if (fScan && hakios_dada_panel_is_off()) {
-		/* Panel is dark and INTF1 autorefresh is paused: skip DPU kick and CPU copy cleanly. */
+	if (hakios_dada_panel_is_shutting_down() || (fScan && hakios_dada_panel_is_off())) {
+		/* Panel is shutting down or dark with INTF1 AR paused: skip DPU kick and CPU copy cleanly. */
 		fStatLost++;
 		IOLockUnlock(fLock);
 		return;
@@ -1536,6 +1543,12 @@ MiniIOMobileFramebufferEnd(void)
 {
 	IOMobileFramebuffer * fb = gFramebuffer;
 
+	if (hakios_dada_panel_is_shutting_down()) {
+		if (fb != NULL) {
+			fb->fScan = false;
+		}
+		return;
+	}
 	if (fb != NULL && fb->fScan) {
 		IOLockLock(fb->fLock);
 		hakios_dada_scanout_end(fb->fBase, fb->fRowBytes);
@@ -1544,7 +1557,7 @@ MiniIOMobileFramebufferEnd(void)
 	}
 }
 
-/* Orderly poweroff: blank boot framebuffer & turn OLED panel off (0x28 + 0x10) without re-lighting it. */
+/* Orderly poweroff: irreversibly blank boot framebuffer & turn OLED panel off (0x28 + 0x10) without re-lighting it. */
 extern "C" void
 MiniIOMobileFramebufferPowerOff(void)
 {
@@ -1552,13 +1565,15 @@ MiniIOMobileFramebufferPowerOff(void)
 
 	if (fb != NULL) {
 		bool locked = IOLockTryLock(fb->fLock);
-		hakios_dada_panel_poweroff(fb->fBase, fb->fRowBytes);
+		hakios_dada_panel_shutdown_blank(fb->fBase, fb->fRowBytes, false);
 		fb->fScan = false;
 		if (locked) {
 			IOLockUnlock(fb->fLock);
 		}
 	} else if (vinfo.v_baseaddr != 0 && vinfo.v_rowbytes != 0) {
-		hakios_dada_panel_poweroff((uint8_t *) vinfo.v_baseaddr, (uint32_t) vinfo.v_rowbytes);
+		hakios_dada_panel_shutdown_blank((uint8_t *) vinfo.v_baseaddr, (uint32_t) vinfo.v_rowbytes, false);
+	} else {
+		hakios_dada_panel_shutdown_blank(NULL, 0, false);
 	}
 }
 
@@ -1692,6 +1707,10 @@ IOMobileFramebufferUserClient::armVSync(void)
 {
 	uint64_t period, now = mach_absolute_time();
 
+	if (hakios_dada_panel_is_shutting_down()) {
+		fVSyncRunning = false;
+		return;
+	}
 	/* one refresh after the last; pace down to 2 Hz while the OLED panel is off to eliminate 120 Hz wakeups */
 	uint32_t hz = hakios_dada_panel_is_off() ? 2u : refreshHz();
 	nanoseconds_to_absolutetime(NSEC_PER_SEC / hz, &period);
@@ -1803,6 +1822,9 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		return kIOReturnSuccess;
 
 	case kFBMethodSwapEnd:
+		if (hakios_dada_panel_is_shutting_down()) {
+			return kIOReturnSuccess;
+		}
 		if (args->structureInput == NULL || args->structureInputSize < SWAP_SIZE) {
 			IOLog("MiniIOMobileFramebuffer: swap request of %u bytes, expected %u\n", args->structureInputSize, SWAP_SIZE);
 			return kIOReturnBadArgument;
@@ -1830,6 +1852,9 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		}
 		return kIOReturnSuccess;
 	case kFBMethodRequestPowerChange:               /* in: 0 the display off (lock), else on (backboardd) */
+		if (hakios_dada_panel_is_shutting_down()) {
+			return kIOReturnSuccess;
+		}
 		if (fOwner->fScan && args->scalarInputCount >= 1) {
 			bool on = in[0] != 0;
 			(void) hakios_dada_panel_power(on);
@@ -2101,6 +2126,9 @@ publishAccelerator(IOService * provider)
 extern "C" void
 MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t height, uint32_t rowBytes)
 {
+	if (hakios_dada_panel_is_shutting_down()) {
+		return;
+	}
 	uint32_t columns = width < vinfo.v_width ? width : (uint32_t) vinfo.v_width;
 	uint32_t rows = height < vinfo.v_height ? height : (uint32_t) vinfo.v_height;
 

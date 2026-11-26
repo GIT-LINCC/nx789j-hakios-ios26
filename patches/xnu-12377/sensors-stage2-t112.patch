@@ -1,0 +1,83 @@
+--- a/bsd/dev/redwood_adsp.c
++++ b/bsd/dev/redwood_adsp.c
+@@ -2272,7 +2272,7 @@
+  * carries APR, the audio services' own protocol (below; Android's apr_tal_rpmsg.c asks for no
+  * particular intents: what the DSP sends there is a few hundred bytes, up to a few kilobytes).
+  */
+-enum { CHANNEL_QRTR, CHANNEL_APR, CHANNEL_PMIC, CHANNELS };
++enum { CHANNEL_QRTR, CHANNEL_APR, CHANNEL_PMIC, CHANNEL_FASTRPC, CHANNELS };
+ 
+ struct glink_channel {
+ 	const char *name;
+@@ -2322,6 +2322,8 @@
+ 		[CHANNEL_APR] = { .name = "apr_audio_svc", .ours = 2, .intents = { { 0x200, 8 }, { 0x1000, 4 }, { 0x2000, 2 } } },
+ 		/* the battery manager's (battmgr below): answers of a few dozen bytes, a name of 128 */
+ 		[CHANNEL_PMIC] = { .name = "PMIC_RTR_ADSP_APPS", .ours = 3, .intents = { { 0x200, 6 }, { 0x1000, 2 }, { 0, 0 } } },
++		/* FastRPC (sensorspd reverse-RPC registry loader): 16-byte invoke responses */
++		[CHANNEL_FASTRPC] = { .name = "fastrpcglink-apps-dsp", .ours = 4, .intents = { { 0x100, 16 }, { 0, 0 }, { 0, 0 } } },
+ 	},
+ };
+ 
+@@ -2781,12 +2783,18 @@
+     const uint8_t *data, uint32_t length);
+ static uint32_t qrtr_rx_port;
+ static redwood_adsp_qrtr_rx_t qrtr_rx_cb;
++typedef void (*redwood_adsp_fastrpc_rx_t)(const uint8_t *data, uint32_t length);
++static redwood_adsp_fastrpc_rx_t fastrpc_rx_cb;
+ 
+ extern bool redwood_adsp_qrtr_find(uint32_t service, uint32_t *node_out, uint32_t *port_out);
+ extern int  redwood_adsp_qrtr_send(uint32_t from_port, uint32_t to_node, uint32_t to_port,
+     const void *data, uint32_t length);
+ extern int  redwood_adsp_qrtr_del_client(uint32_t local_port);
+ extern void redwood_adsp_qrtr_set_rx(uint32_t local_port, redwood_adsp_qrtr_rx_t cb);
++
++extern bool redwood_adsp_fastrpc_is_open(void);
++extern int  redwood_adsp_fastrpc_send(const void *data, uint32_t length);
++extern void redwood_adsp_fastrpc_set_rx(redwood_adsp_fastrpc_rx_t cb);
+ 
+ extern void redwood_sensors_adsp_up(void) __attribute__((weak));
+ extern void redwood_sensors_adsp_down(void) __attribute__((weak));
+@@ -2886,6 +2894,30 @@
+ 	}
+ }
+ 
++bool
++redwood_adsp_fastrpc_is_open(void)
++{
++	return glink.up && glink.channel[CHANNEL_FASTRPC].open;
++}
++
++int
++redwood_adsp_fastrpc_send(const void *data, uint32_t length)
++{
++	if (data == NULL || length == 0 || length > 256) {
++		return EINVAL;
++	}
++	if (!glink.up || !glink.channel[CHANNEL_FASTRPC].open) {
++		return ENOTCONN;
++	}
++	return glink_send(&glink, &glink.channel[CHANNEL_FASTRPC], data, length);
++}
++
++void
++redwood_adsp_fastrpc_set_rx(redwood_adsp_fastrpc_rx_t cb)
++{
++	__atomic_store_n(&fastrpc_rx_cb, cb, __ATOMIC_RELEASE);
++}
++
+ static void
+ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *control)
+ {
+@@ -3991,6 +4023,12 @@
+ 				qrtr_input(packet->data, packet->length);
+ 			} else if (from == CHANNEL_PMIC) {
+ 				battmgr_input(packet->data, packet->length);
++			} else if (from == CHANNEL_FASTRPC) {
++				redwood_adsp_fastrpc_rx_t cb = __atomic_load_n(&fastrpc_rx_cb, __ATOMIC_ACQUIRE);
++
++				if (cb != NULL) {
++					cb(packet->data, packet->length);
++				}
+ 			} else {
+ 				if (dada) {
+ 					gpr_input(packet->data, packet->length);

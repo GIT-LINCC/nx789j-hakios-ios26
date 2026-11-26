@@ -28,6 +28,7 @@
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
+#include <mach/vm_types.h>
 #include <miscfs/devfs/devfs.h>
 #include <pexpert/pexpert.h>
 #include <sys/conf.h>
@@ -42,7 +43,11 @@
 #include "hakios_soc.h"
 
 extern kern_return_t thread_terminate(thread_t thread);
+extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 extern void loader_log_putc(char c);
+extern int redwood_ufs_read_named(const char *name, uint64_t offset, void *buf, uint64_t len);
+extern lck_mtx_t redwood_smmu_lock;
 extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
 extern bool MiniAppleARMBacklightSetAutoMillinits(uint32_t millinits) __attribute__((weak));
 #else
@@ -1515,13 +1520,2609 @@ rw_als_filter_update(struct rw_als_filter *f, uint32_t lux_milli, uint64_t now_m
 }
 
 /* ========================================================================== *
- * Section 5: XNU Kernel Driver Runtime (Stage 1 + Stage 2 + Sysctl + devfs)  *
+ * Section 5: Read-only ext4 filesystem reader (zero heap, zero UFS writes)   *
+ * ========================================================================== */
+
+_Static_assert(sizeof(struct rw_frpc_msg) == 40u, "rw_frpc_msg wire size must be 40 B");
+_Static_assert(sizeof(struct rw_frpc_rsp) == 16u, "rw_frpc_rsp wire size must be 16 B");
+_Static_assert(sizeof(struct rw_apps_std_stat) == 96u, "rw_apps_std_stat wire size must be 96 B");
+
+#define RW_EXT4_SUPER_OFF               1024ULL
+#define RW_EXT4_SUPER_MAGIC             0xEF53u
+#define RW_EXT4_ROOT_INO                2u
+#define RW_EXT4_INCOMPAT_64BIT          0x0080u
+#define RW_EXT4_EXTENTS_FL              0x00080000u
+#define RW_EXT4_EXT_MAGIC               0xF30Au
+#define RW_EXT4_S_IFMT                  0xF000u
+#define RW_EXT4_S_IFDIR                 0x4000u
+#define RW_EXT4_S_IFREG                 0x8000u
+
+static size_t
+rw_copy_str(char *dst, const char *src, size_t cap)
+{
+	size_t n = 0u;
+
+	if (dst == NULL || cap == 0u) {
+		return 0u;
+	}
+	if (src == NULL) {
+		dst[0] = '\0';
+		return 0u;
+	}
+	while (src[n] != '\0' && n + 1u < cap) {
+		dst[n] = src[n];
+		n++;
+	}
+	dst[n] = '\0';
+	while (src[n] != '\0') {
+		n++;
+	}
+	return n;
+}
+
+static const char *
+rw_find_substr(const char *hay, const char *needle)
+{
+	size_t nlen;
+
+	if (hay == NULL || needle == NULL) {
+		return NULL;
+	}
+	nlen = strlen(needle);
+	if (nlen == 0u) {
+		return hay;
+	}
+	for (const char *p = hay; *p != '\0'; p++) {
+		if (*p == needle[0] && strncmp(p, needle, nlen) == 0) {
+			return p;
+		}
+	}
+	return NULL;
+}
+
+static bool
+ext4_read_bytes(struct rw_ext4_fs *fs, uint64_t off, void *buf, uint64_t len)
+{
+	if (fs == NULL || fs->read_fn == NULL || buf == NULL) {
+		return false;
+	}
+	if (len == 0ULL) {
+		return true;
+	}
+	return fs->read_fn(fs->read_ctx, off, buf, len) == 0;
+}
+
+bool
+rw_ext4_mount(struct rw_ext4_fs *fs, rw_block_read_fn read_fn, void *read_ctx)
+{
+	uint8_t sb[512];
+	uint32_t log_bs, rev, bpg, ipg, ino_cnt, blk_lo, blk_hi, incompat, first_blk;
+	uint16_t magic, ino_sz, desc_sz;
+	uint64_t total_blks, groups;
+
+	if (fs == NULL || read_fn == NULL) {
+		return false;
+	}
+	memset(fs, 0, sizeof(*fs));
+	fs->read_fn = read_fn;
+	fs->read_ctx = read_ctx;
+
+	if (!ext4_read_bytes(fs, RW_EXT4_SUPER_OFF, sb, sizeof(sb))) {
+		return false;
+	}
+	magic = rd_le16(sb + 0x38u);
+	if (magic != RW_EXT4_SUPER_MAGIC) {
+		return false;
+	}
+	log_bs = rd_le32(sb + 0x18u);
+	if (log_bs > 2u) {
+		return false;                   /* support 1 KiB, 2 KiB, 4 KiB blocks */
+	}
+	fs->block_size = 1024u << log_bs;
+	ino_cnt = rd_le32(sb + 0x00u);
+	blk_lo = rd_le32(sb + 0x04u);
+	first_blk = rd_le32(sb + 0x14u);
+	bpg = rd_le32(sb + 0x20u);
+	ipg = rd_le32(sb + 0x28u);
+	rev = rd_le32(sb + 0x4Cu);
+	incompat = rd_le32(sb + 0x60u);
+	blk_hi = ((incompat & RW_EXT4_INCOMPAT_64BIT) != 0u) ? rd_le32(sb + 0x150u) : 0u;
+	total_blks = ((uint64_t)blk_hi << 32) | (uint64_t)blk_lo;
+
+	if (rev == 0u) {
+		ino_sz = 128u;
+	} else {
+		ino_sz = rd_le16(sb + 0x58u);
+	}
+	if (ino_sz < 128u || ino_sz > 1024u || (ino_sz & (ino_sz - 1u)) != 0u) {
+		return false;
+	}
+	if ((incompat & RW_EXT4_INCOMPAT_64BIT) != 0u) {
+		desc_sz = rd_le16(sb + 0xFEu);
+		if (desc_sz < 64u) {
+			desc_sz = 32u;
+		} else if (desc_sz > 64u) {
+			desc_sz = 64u;
+		}
+	} else {
+		desc_sz = 32u;
+	}
+
+	if (ino_cnt < RW_EXT4_ROOT_INO || bpg == 0u || ipg == 0u || total_blks == 0ULL ||
+	    first_blk > 1u || total_blks <= (uint64_t)first_blk) {
+		return false;
+	}
+	groups = ((total_blks - (uint64_t)first_blk) + (uint64_t)bpg - 1ULL) / (uint64_t)bpg;
+	if (groups == 0ULL || groups > 65536ULL) {
+		return false;
+	}
+
+	fs->blocks_per_group = bpg;
+	fs->inodes_per_group = ipg;
+	fs->inode_size = ino_sz;
+	fs->desc_size = desc_sz;
+	fs->first_data_block = first_blk;
+	fs->groups_count = (uint32_t)groups;
+	fs->inodes_count = ino_cnt;
+	fs->blocks_count = total_blks;
+	fs->feature_incompat = incompat;
+	fs->mounted = true;
+	return true;
+}
+
+static bool
+ext4_read_inode_raw(struct rw_ext4_fs *fs, uint32_t ino, uint8_t raw[128])
+{
+	uint32_t grp, idx;
+	uint64_t desc_off, itbl_blk, ino_off;
+	uint8_t desc[64];
+
+	if (!fs->mounted || ino == 0u || ino > fs->inodes_count) {
+		return false;
+	}
+	grp = (ino - 1u) / fs->inodes_per_group;
+	idx = (ino - 1u) % fs->inodes_per_group;
+	if (grp >= fs->groups_count) {
+		return false;
+	}
+	desc_off = (uint64_t)(fs->first_data_block + 1u) * (uint64_t)fs->block_size +
+	    (uint64_t)grp * (uint64_t)fs->desc_size;
+	memset(desc, 0, sizeof(desc));
+	if (!ext4_read_bytes(fs, desc_off, desc, fs->desc_size)) {
+		return false;
+	}
+	itbl_blk = (uint64_t)rd_le32(desc + 0x08u);
+	if (fs->desc_size >= 64u) {
+		itbl_blk |= (uint64_t)rd_le32(desc + 0x28u) << 32;
+	}
+	if (itbl_blk == 0ULL || itbl_blk >= fs->blocks_count) {
+		return false;
+	}
+	ino_off = itbl_blk * (uint64_t)fs->block_size + (uint64_t)idx * (uint64_t)fs->inode_size;
+	return ext4_read_bytes(fs, ino_off, raw, 128u);
+}
+
+static void
+ext4_decode_inode_stat(uint32_t ino, const uint8_t raw[128], struct rw_ext4_stat *st)
+{
+	uint16_t mode = rd_le16(raw + 0x00u);
+	uint64_t sz = (uint64_t)rd_le32(raw + 0x04u);
+
+	if ((mode & RW_EXT4_S_IFMT) == RW_EXT4_S_IFREG) {
+		sz |= (uint64_t)rd_le32(raw + 0x6Cu) << 32;
+	}
+	memset(st, 0, sizeof(*st));
+	st->ino = ino;
+	st->mode = mode;
+	st->nlink = rd_le16(raw + 0x1Au);
+	st->size = sz;
+	st->atime = (int64_t)(uint64_t)rd_le32(raw + 0x08u);
+	st->ctime = (int64_t)(uint64_t)rd_le32(raw + 0x0Cu);
+	st->mtime = (int64_t)(uint64_t)rd_le32(raw + 0x10u);
+	st->is_dir = ((mode & RW_EXT4_S_IFMT) == RW_EXT4_S_IFDIR);
+	st->is_reg = ((mode & RW_EXT4_S_IFMT) == RW_EXT4_S_IFREG);
+}
+
+static bool
+ext4_map_extent_block(struct rw_ext4_fs *fs, const uint8_t inode_raw[128], uint32_t lblock,
+    uint64_t *pblock_out, bool *hole_out)
+{
+	const uint8_t *node = inode_raw + 0x28u;
+	uint32_t node_cap = 60u;
+	uint16_t prev_depth = 0xFFFFu;
+
+	*pblock_out = 0ULL;
+	*hole_out = true;
+
+	for (unsigned level = 0u; level < 6u; level++) {
+		uint16_t magic = rd_le16(node + 0u);
+		uint16_t entries = rd_le16(node + 2u);
+		uint16_t depth = rd_le16(node + 6u);
+		uint32_t max_possible = (node_cap - 12u) / 12u;
+
+		if (magic != RW_EXT4_EXT_MAGIC || depth > 5u || (uint32_t)entries > max_possible) {
+			return false;
+		}
+		if (prev_depth != 0xFFFFu && depth != prev_depth - 1u) {
+			return false;           /* prevent corrupted tree loop */
+		}
+		prev_depth = depth;
+
+		if (depth == 0u) {
+			for (uint16_t i = 0u; i < entries; i++) {
+				const uint8_t *e = node + 12u + (size_t)i * 12u;
+				uint32_t ee_blk = rd_le32(e + 0u);
+				uint16_t ee_len_raw = rd_le16(e + 4u);
+				uint16_t ee_hi = rd_le16(e + 6u);
+				uint32_t ee_lo = rd_le32(e + 8u);
+				bool unwritten = (ee_len_raw > 32768u);
+				uint32_t ee_len = unwritten ? (uint32_t)(ee_len_raw - 32768u) : (uint32_t)ee_len_raw;
+
+				if (ee_len == 0u) {
+					continue;
+				}
+				if (lblock >= ee_blk && lblock - ee_blk < ee_len) {
+					if (unwritten) {
+						*hole_out = true;
+						return true;
+					}
+					uint64_t pb = (((uint64_t)ee_hi << 32) | (uint64_t)ee_lo) +
+					    (uint64_t)(lblock - ee_blk);
+					if (pb >= fs->blocks_count) {
+						return false;
+					}
+					*pblock_out = pb;
+					*hole_out = false;
+					return true;
+				}
+			}
+			*hole_out = true;
+			return true;
+		} else {
+			int match = -1;
+			for (uint16_t i = 0u; i < entries; i++) {
+				const uint8_t *idx = node + 12u + (size_t)i * 12u;
+				uint32_t ei_blk = rd_le32(idx + 0u);
+				if (ei_blk <= lblock) {
+					match = (int)i;
+				} else {
+					break;
+				}
+			}
+			if (match < 0) {
+				*hole_out = true;
+				return true;
+			}
+			const uint8_t *idx = node + 12u + (size_t)match * 12u;
+			uint32_t leaf_lo = rd_le32(idx + 4u);
+			uint16_t leaf_hi = rd_le16(idx + 8u);
+			uint64_t leaf_blk = ((uint64_t)leaf_hi << 32) | (uint64_t)leaf_lo;
+			if (leaf_blk == 0ULL || leaf_blk >= fs->blocks_count) {
+				return false;
+			}
+			if (!ext4_read_bytes(fs, leaf_blk * (uint64_t)fs->block_size, fs->ext_buf, fs->block_size)) {
+				return false;
+			}
+			node = fs->ext_buf;
+			node_cap = fs->block_size;
+		}
+	}
+	return false;
+}
+
+static bool
+ext4_map_legacy_block(struct rw_ext4_fs *fs, const uint8_t inode_raw[128], uint32_t lblock,
+    uint64_t *pblock_out, bool *hole_out)
+{
+	uint32_t ptrs = fs->block_size / 4u;
+	uint32_t pb32 = 0u;
+
+	*pblock_out = 0ULL;
+	*hole_out = true;
+
+	if (lblock < 12u) {
+		pb32 = rd_le32(inode_raw + 0x28u + (size_t)lblock * 4u);
+	} else if (lblock < 12u + ptrs) {
+		uint32_t ind = rd_le32(inode_raw + 0x28u + 12u * 4u);
+		if (ind == 0u) {
+			return true;
+		}
+		if ((uint64_t)ind >= fs->blocks_count ||
+		    !ext4_read_bytes(fs, (uint64_t)ind * (uint64_t)fs->block_size, fs->ind_buf, fs->block_size)) {
+			return false;
+		}
+		pb32 = rd_le32(fs->ind_buf + (size_t)(lblock - 12u) * 4u);
+	} else {
+		uint64_t rem = (uint64_t)lblock - 12ULL - (uint64_t)ptrs;
+		uint64_t cap2 = (uint64_t)ptrs * (uint64_t)ptrs;
+		uint32_t dind, ind;
+
+		if (rem >= cap2) {
+			return false;
+		}
+		dind = rd_le32(inode_raw + 0x28u + 13u * 4u);
+		if (dind == 0u) {
+			return true;
+		}
+		if ((uint64_t)dind >= fs->blocks_count ||
+		    !ext4_read_bytes(fs, (uint64_t)dind * (uint64_t)fs->block_size, fs->dind_buf, fs->block_size)) {
+			return false;
+		}
+		ind = rd_le32(fs->dind_buf + (size_t)(rem / ptrs) * 4u);
+		if (ind == 0u) {
+			return true;
+		}
+		if ((uint64_t)ind >= fs->blocks_count ||
+		    !ext4_read_bytes(fs, (uint64_t)ind * (uint64_t)fs->block_size, fs->ind_buf, fs->block_size)) {
+			return false;
+		}
+		pb32 = rd_le32(fs->ind_buf + (size_t)(rem % ptrs) * 4u);
+	}
+
+	if (pb32 == 0u) {
+		*hole_out = true;
+		return true;
+	}
+	if ((uint64_t)pb32 >= fs->blocks_count) {
+		return false;
+	}
+	*pblock_out = (uint64_t)pb32;
+	*hole_out = false;
+	return true;
+}
+
+static bool
+ext4_read_inode_lblock(struct rw_ext4_fs *fs, const uint8_t inode_raw[128], uint32_t lblock,
+    uint8_t *dst_blk)
+{
+	uint32_t flags = rd_le32(inode_raw + 0x20u);
+	uint64_t pblock = 0ULL;
+	bool hole = true;
+	bool ok;
+
+	if ((flags & RW_EXT4_EXTENTS_FL) != 0u) {
+		ok = ext4_map_extent_block(fs, inode_raw, lblock, &pblock, &hole);
+	} else {
+		ok = ext4_map_legacy_block(fs, inode_raw, lblock, &pblock, &hole);
+	}
+	if (!ok) {
+		return false;
+	}
+	if (hole) {
+		memset(dst_blk, 0, fs->block_size);
+		return true;
+	}
+	return ext4_read_bytes(fs, pblock * (uint64_t)fs->block_size, dst_blk, fs->block_size);
+}
+
+int
+rw_ext4_read_file(struct rw_ext4_fs *fs, uint32_t ino, uint64_t offset, uint8_t *dst,
+    size_t len, size_t *read_out)
+{
+	uint8_t raw[128];
+	struct rw_ext4_stat st;
+	size_t done = 0u;
+	uint64_t to_read;
+
+	if (read_out != NULL) {
+		*read_out = 0u;
+	}
+	if (fs == NULL || !fs->mounted || dst == NULL) {
+		return -1;
+	}
+	if (!ext4_read_inode_raw(fs, ino, raw)) {
+		return -1;
+	}
+	ext4_decode_inode_stat(ino, raw, &st);
+	if (offset >= st.size || len == 0u) {
+		return 0;
+	}
+	to_read = st.size - offset;
+	if (to_read > (uint64_t)len) {
+		to_read = (uint64_t)len;
+	}
+	while (done < (size_t)to_read) {
+		uint64_t cur_off = offset + (uint64_t)done;
+		uint64_t lblock64 = cur_off / (uint64_t)fs->block_size;
+		uint32_t in_blk = (uint32_t)(cur_off % (uint64_t)fs->block_size);
+		size_t take = (size_t)(fs->block_size - in_blk);
+		size_t rem = (size_t)to_read - done;
+
+		if (lblock64 > 0xFFFFFFFFULL) {
+			return -1;
+		}
+		if (take > rem) {
+			take = rem;
+		}
+		if (!ext4_read_inode_lblock(fs, raw, (uint32_t)lblock64, fs->blk_buf)) {
+			return -1;
+		}
+		memcpy(dst + done, fs->blk_buf + in_blk, take);
+		done += take;
+	}
+	if (read_out != NULL) {
+		*read_out = done;
+	}
+	return 0;
+}
+
+int
+rw_ext4_readdir(struct rw_ext4_fs *fs, struct rw_ext4_dir_cursor *cur,
+    struct rw_ext4_dirent *ent_out, bool *eof_out)
+{
+	uint8_t raw[128];
+
+	if (eof_out != NULL) {
+		*eof_out = true;
+	}
+	if (fs == NULL || !fs->mounted || cur == NULL || ent_out == NULL || eof_out == NULL) {
+		return -1;
+	}
+	if (cur->byte_off >= cur->dir_size) {
+		*eof_out = true;
+		return 0;
+	}
+	if (!ext4_read_inode_raw(fs, cur->dir_ino, raw)) {
+		return -1;
+	}
+
+	while (cur->byte_off < cur->dir_size) {
+		uint64_t lblock64 = cur->byte_off / (uint64_t)fs->block_size;
+		uint32_t in_blk = (uint32_t)(cur->byte_off % (uint64_t)fs->block_size);
+		uint32_t rem = fs->block_size - in_blk;
+		const uint8_t *p;
+		uint32_t ent_ino;
+		uint16_t rec_len;
+		uint8_t name_len, ftype;
+
+		if (lblock64 > 0xFFFFFFFFULL) {
+			return -1;
+		}
+		if (rem < 8u) {
+			cur->byte_off += (uint64_t)rem;
+			continue;
+		}
+		if (!ext4_read_inode_lblock(fs, raw, (uint32_t)lblock64, fs->blk_buf)) {
+			return -1;
+		}
+		p = fs->blk_buf + in_blk;
+		ent_ino = rd_le32(p + 0u);
+		rec_len = rd_le16(p + 4u);
+		name_len = p[6];
+		ftype = p[7];
+
+		if (rec_len < 8u || (rec_len & 3u) != 0u || (uint32_t)rec_len > rem) {
+			return -1;
+		}
+		cur->byte_off += (uint64_t)rec_len;
+
+		if (ent_ino != 0u && name_len > 0u && (uint32_t)name_len <= (uint32_t)rec_len - 8u) {
+			size_t n = (size_t)name_len;
+			if (n > sizeof(ent_out->name) - 1u) {
+				n = sizeof(ent_out->name) - 1u;
+			}
+			ent_out->ino = ent_ino;
+			ent_out->file_type = ftype;
+			memcpy(ent_out->name, p + 8u, n);
+			ent_out->name[n] = '\0';
+			*eof_out = false;
+			return 0;
+		}
+	}
+	*eof_out = true;
+	return 0;
+}
+
+bool
+rw_ext4_lookup(struct rw_ext4_fs *fs, const char *path, struct rw_ext4_stat *st_out)
+{
+	uint8_t raw[128];
+	struct rw_ext4_stat cur_st;
+	uint32_t cur_ino = RW_EXT4_ROOT_INO;
+	const char *p = path;
+	unsigned depth = 0u;
+
+	if (fs == NULL || !fs->mounted || path == NULL || st_out == NULL) {
+		return false;
+	}
+	if (!ext4_read_inode_raw(fs, cur_ino, raw)) {
+		return false;
+	}
+	ext4_decode_inode_stat(cur_ino, raw, &cur_st);
+
+	while (*p != '\0') {
+		char comp[256];
+		size_t clen = 0u;
+		struct rw_ext4_dir_cursor dcur;
+		struct rw_ext4_dirent ent;
+		bool eof = false, found = false;
+
+		while (*p == '/') {
+			p++;
+		}
+		if (*p == '\0') {
+			break;
+		}
+		if (++depth > 16u || !cur_st.is_dir) {
+			return false;
+		}
+		while (*p != '\0' && *p != '/') {
+			if (clen + 1u >= sizeof(comp)) {
+				return false;
+			}
+			comp[clen++] = *p++;
+		}
+		comp[clen] = '\0';
+		if (clen == 1u && comp[0] == '.') {
+			continue;
+		}
+
+		dcur.dir_ino = cur_ino;
+		dcur.dir_size = cur_st.size;
+		dcur.byte_off = 0ULL;
+		while (rw_ext4_readdir(fs, &dcur, &ent, &eof) == 0 && !eof) {
+			if (strcmp(ent.name, comp) == 0) {
+				cur_ino = ent.ino;
+				found = true;
+				break;
+			}
+		}
+		if (!found || !ext4_read_inode_raw(fs, cur_ino, raw)) {
+			return false;
+		}
+		ext4_decode_inode_stat(cur_ino, raw, &cur_st);
+	}
+	*st_out = cur_st;
+	return true;
+}
+
+bool
+rw_ext4_opendir(struct rw_ext4_fs *fs, const char *path, struct rw_ext4_dir_cursor *cur)
+{
+	struct rw_ext4_stat st;
+
+	if (fs == NULL || cur == NULL || !rw_ext4_lookup(fs, path, &st) || !st.is_dir) {
+		return false;
+	}
+	cur->dir_ino = st.ino;
+	cur->dir_size = st.size;
+	cur->byte_off = 0ULL;
+	return true;
+}
+
+/* ========================================================================== *
+ * Section 6: Virtual Sensor Registry VFS (persist RO + virtual config + RAM) *
+ * ========================================================================== */
+
+#define RW_REGFS_DEFAULT_MTIME          1230768000LL    /* 2009-01-01 00:00:00 UTC (/vendor epoch) */
+#define RW_REGFS_MODE_REG               0100644u
+#define RW_REGFS_MODE_DIR               0040755u
+
+static const char kVirtRegConfig[] =
+    "version=7\n"
+    "file=input=json.lst\n"
+    "file=output=/mnt/vendor/persist/sensors/registry/registry\n";
+
+static const char kVirtEmptyJson[] = "{}\n";
+
+static void
+regfs_normalize_path(const char *in, char *out, size_t cap)
+{
+	size_t w = 0u;
+	bool prev_slash = false;
+
+	if (out == NULL || cap == 0u) {
+		return;
+	}
+	if (in == NULL) {
+		out[0] = '\0';
+		return;
+	}
+	for (size_t i = 0u; in[i] != '\0' && w + 1u < cap; i++) {
+		char c = in[i];
+		if (c == '/') {
+			if (prev_slash) {
+				continue;
+			}
+			prev_slash = true;
+		} else {
+			prev_slash = false;
+		}
+		out[w++] = c;
+	}
+	while (w > 1u && out[w - 1u] == '/') {
+		w--;
+	}
+	out[w] = '\0';
+}
+
+static bool
+regfs_ends_with(const char *s, const char *suffix)
+{
+	size_t sl = strlen(s);
+	size_t fl = strlen(suffix);
+
+	return (sl >= fl && strcmp(s + (sl - fl), suffix) == 0);
+}
+
+static const char *
+regfs_strip_persist_prefix(const char *norm)
+{
+	if (strcmp(norm, "/mnt/vendor/persist") == 0) {
+		return "";
+	}
+	if (strncmp(norm, "/mnt/vendor/persist/", 20u) == 0) {
+		return norm + 20u;
+	}
+	if (strcmp(norm, "/persist") == 0) {
+		return "";
+	}
+	if (strncmp(norm, "/persist/", 9u) == 0) {
+		return norm + 9u;
+	}
+	return NULL;
+}
+
+static bool
+regfs_is_virt_cfg_path(const char *norm)
+{
+	return strcmp(norm, "/vendor/etc/sensors/sns_reg_config") == 0 ||
+	       strcmp(norm, "/etc/sensors/sns_reg_config") == 0 ||
+	       strcmp(norm, "/odm/etc/sensors/sns_reg_config") == 0 ||
+	       strcmp(norm, "sns_reg_config") == 0;
+}
+
+static bool
+regfs_is_virt_json_lst_path(const char *norm)
+{
+	return strcmp(norm, "/vendor/etc/sensors/config/json.lst") == 0 ||
+	       strcmp(norm, "/odm/etc/sensors/config/json.lst") == 0 ||
+	       strcmp(norm, "/etc/sensors/config/json.lst") == 0 ||
+	       strcmp(norm, "/vendor/etc/sensors/json.lst") == 0 ||
+	       strcmp(norm, "json.lst") == 0;
+}
+
+static const char *
+regfs_match_virt_json_name(const char *norm)
+{
+	const char *base = NULL;
+
+	if (strncmp(norm, "/vendor/etc/sensors/config/", 27u) == 0) {
+		base = norm + 27u;
+	} else if (strncmp(norm, "/odm/etc/sensors/config/", 24u) == 0) {
+		base = norm + 24u;
+	} else if (strncmp(norm, "/etc/sensors/config/", 20u) == 0) {
+		base = norm + 20u;
+	} else if (strchr(norm, '/') == NULL) {
+		base = norm;
+	}
+	if (base != NULL && strchr(base, '/') == NULL && regfs_ends_with(base, ".json")) {
+		return base;
+	}
+	return NULL;
+}
+
+static int
+regfs_find_json_entry(const struct rw_regfs *vfs, const char *name)
+{
+	for (uint32_t i = 0u; i < vfs->json_count; i++) {
+		if (strcmp(vfs->json_entries[i].name, name) == 0) {
+			return (int)i;
+		}
+	}
+	return -1;
+}
+
+static void
+regfs_add_json_entry(struct rw_regfs *vfs, const char *name, int64_t mtime, uint64_t size)
+{
+	size_t nlen;
+
+	if (vfs->json_count >= RW_REGFS_MAX_JSON || name == NULL || name[0] == '\0') {
+		return;
+	}
+	nlen = strlen(name);
+	if (nlen >= sizeof(vfs->json_entries[0].name) || !regfs_ends_with(name, ".json")) {
+		return;
+	}
+	if (regfs_find_json_entry(vfs, name) >= 0) {
+		return;
+	}
+	rw_copy_str(vfs->json_entries[vfs->json_count].name, name, sizeof(vfs->json_entries[0].name));
+	vfs->json_entries[vfs->json_count].mtime = (mtime != 0) ? mtime : RW_REGFS_DEFAULT_MTIME;
+	vfs->json_entries[vfs->json_count].size = (size != 0ULL) ? size : (uint64_t)(sizeof(kVirtEmptyJson) - 1u);
+	vfs->json_count++;
+
+	if ((size_t)vfs->json_lst_len + nlen + 2u <= sizeof(vfs->json_lst)) {
+		memcpy(vfs->json_lst + vfs->json_lst_len, name, nlen);
+		vfs->json_lst_len += (uint32_t)nlen;
+		vfs->json_lst[vfs->json_lst_len++] = '\n';
+		vfs->json_lst[vfs->json_lst_len] = '\0';
+	}
+}
+
+static uint64_t
+regfs_parse_u64(const char *s, bool *ok_out)
+{
+	uint64_t v = 0ULL;
+	bool any = false;
+
+	*ok_out = false;
+	if (s == NULL) {
+		return 0ULL;
+	}
+	while (*s == ' ' || *s == '\t') {
+		s++;
+	}
+	while (*s >= '0' && *s <= '9') {
+		uint64_t d = (uint64_t)(*s - '0');
+		if (v > (UINT64_MAX - d) / 10ULL) {
+			return 0ULL;
+		}
+		v = v * 10ULL + d;
+		any = true;
+		s++;
+	}
+	*ok_out = any;
+	return v;
+}
+
+static void
+regfs_parse_csv_line(struct rw_regfs *vfs, char *line)
+{
+	char *c1, *c2;
+	char *slash;
+	const char *base;
+	int64_t mtime = 0;
+	uint64_t fsz = 0ULL;
+
+	while (*line == ' ' || *line == '\t') {
+		line++;
+	}
+	if (*line == '\0' || *line == '#') {
+		return;
+	}
+	c1 = strchr(line, ',');
+	if (c1 != NULL) {
+		*c1++ = '\0';
+		c2 = strchr(c1, ',');
+		if (c2 != NULL) {
+			*c2++ = '\0';
+		}
+		bool ok1 = false, ok2 = false;
+		uint64_t v1 = regfs_parse_u64(c1, &ok1);
+		uint64_t v2 = (c2 != NULL) ? regfs_parse_u64(c2, &ok2) : 0ULL;
+		if (ok1) {
+			if (v1 >= 1000000000ULL) {
+				mtime = (int64_t)v1;
+			} else if (v1 > 0ULL) {
+				fsz = v1;
+			}
+		}
+		if (ok2) {
+			if (v2 >= 1000000000ULL) {
+				mtime = (int64_t)v2;
+			} else if (v2 > 0ULL && fsz == 0ULL) {
+				fsz = v2;
+			}
+		}
+	}
+	slash = strrchr(line, '/');
+	base = (slash != NULL) ? (slash + 1) : line;
+	if (regfs_ends_with(base, ".json")) {
+		regfs_add_json_entry(vfs, base, mtime, fsz);
+	}
+}
+
+static void
+regfs_index_persist(struct rw_regfs *vfs)
+{
+	struct rw_ext4_stat st;
+	struct rw_ext4_dir_cursor cur;
+	struct rw_ext4_dirent ent;
+	bool eof = false;
+
+	if (vfs->ext4 == NULL || !vfs->ext4->mounted) {
+		return;
+	}
+	/* 1. Parse sensors/registry/parsed_file_list.csv in 512 B chunks (tiny stack) */
+	if (rw_ext4_lookup(vfs->ext4, "sensors/registry/parsed_file_list.csv", &st) && st.is_reg) {
+		uint8_t chunk[512];
+		char line[160];
+		size_t lpos = 0u;
+		uint64_t off = 0ULL;
+		uint64_t limit = (st.size > 65536ULL) ? 65536ULL : st.size;
+
+		while (off < limit) {
+			size_t got = 0u;
+			size_t ask = sizeof(chunk);
+			if ((uint64_t)ask > limit - off) {
+				ask = (size_t)(limit - off);
+			}
+			if (rw_ext4_read_file(vfs->ext4, st.ino, off, chunk, ask, &got) != 0 || got == 0u) {
+				break;
+			}
+			off += (uint64_t)got;
+			for (size_t i = 0u; i < got; i++) {
+				char c = (char)chunk[i];
+				if (c == '\r' || c == '\n') {
+					if (lpos > 0u) {
+						line[lpos] = '\0';
+						regfs_parse_csv_line(vfs, line);
+						lpos = 0u;
+					}
+				} else if (lpos + 1u < sizeof(line)) {
+					line[lpos++] = c;
+				}
+			}
+		}
+		if (lpos > 0u) {
+			line[lpos] = '\0';
+			regfs_parse_csv_line(vfs, line);
+		}
+	}
+
+	/* 2. Scan sensors/registry/registry for file count & fallback .json prefix synthesis */
+	if (rw_ext4_opendir(vfs->ext4, "sensors/registry/registry", &cur)) {
+		bool need_fallback = (vfs->json_count == 0u);
+		while (rw_ext4_readdir(vfs->ext4, &cur, &ent, &eof) == 0 && !eof) {
+			if (strcmp(ent.name, ".") == 0 || strcmp(ent.name, "..") == 0) {
+				continue;
+			}
+			vfs->persist_reg_files++;
+			if (need_fallback) {
+				const char *dot_json = rw_find_substr(ent.name, ".json");
+				if (dot_json != NULL) {
+					size_t plen = (size_t)(dot_json - ent.name) + 5u;
+					if (plen < 64u) {
+						char jname[64];
+						memcpy(jname, ent.name, plen);
+						jname[plen] = '\0';
+						regfs_add_json_entry(vfs, jname, RW_REGFS_DEFAULT_MTIME, 0ULL);
+					}
+				}
+			}
+		}
+	}
+	vfs->persist_ok = (vfs->persist_reg_files > 0u || vfs->json_count > 0u);
+}
+
+void
+rw_regfs_init(struct rw_regfs *vfs, struct rw_ext4_fs *ext4)
+{
+	if (vfs == NULL) {
+		return;
+	}
+	memset(vfs, 0, sizeof(*vfs));
+	vfs->ext4 = ext4;
+	vfs->next_dir_handle = 0x1000ULL;
+	regfs_index_persist(vfs);
+}
+
+static int
+regfs_find_overlay(const struct rw_regfs *vfs, const char *norm)
+{
+	for (uint32_t i = 0u; i < RW_REGFS_MAX_OVERLAY; i++) {
+		if (vfs->overlays[i].used && strcmp(vfs->overlays[i].path, norm) == 0) {
+			return (int)i;
+		}
+	}
+	return -1;
+}
+
+static int
+regfs_alloc_overlay(struct rw_regfs *vfs, const char *norm)
+{
+	int idx = regfs_find_overlay(vfs, norm);
+	if (idx >= 0) {
+		return idx;
+	}
+	for (uint32_t i = 0u; i < RW_REGFS_MAX_OVERLAY; i++) {
+		if (!vfs->overlays[i].used) {
+			memset(&vfs->overlays[i], 0, sizeof(vfs->overlays[i]));
+			vfs->overlays[i].used = true;
+			vfs->overlays[i].mtime = RW_REGFS_DEFAULT_MTIME;
+			rw_copy_str(vfs->overlays[i].path, norm, sizeof(vfs->overlays[i].path));
+			return (int)i;
+		}
+	}
+	return -1;
+}
+
+static struct rw_regfs_fd *
+regfs_get_fd(struct rw_regfs *vfs, int32_t fd)
+{
+	int32_t slot;
+
+	if (vfs == NULL || fd < RW_REGFS_FD_BASE) {
+		return NULL;
+	}
+	slot = fd - RW_REGFS_FD_BASE;
+	if (slot < 0 || (uint32_t)slot >= RW_REGFS_MAX_FDS) {
+		return NULL;
+	}
+	if (vfs->fds[slot].kind == RW_REGFS_FD_NONE) {
+		return NULL;
+	}
+	return &vfs->fds[slot];
+}
+
+static void
+regfs_record_path(struct rw_regfs *vfs, const char *norm, bool hit)
+{
+	rw_copy_str(vfs->last_path, norm, sizeof(vfs->last_path));
+	if (!hit) {
+		rw_copy_str(vfs->last_miss, norm, sizeof(vfs->last_miss));
+	}
+}
+
+int
+rw_regfs_fopen(struct rw_regfs *vfs, const char *path, const char *mode, int32_t *fd_out)
+{
+	char norm[192];
+	bool want_write = false, want_trunc = false, want_append = false;
+	int slot = -1;
+	int ov_idx;
+	const char *rel;
+	const char *jname;
+
+	if (vfs == NULL || path == NULL || mode == NULL || fd_out == NULL) {
+		return RW_LIN_EINVAL;
+	}
+	regfs_normalize_path(path, norm, sizeof(norm));
+	for (size_t i = 0u; mode[i] != '\0'; i++) {
+		if (mode[i] == 'w') {
+			want_write = true;
+			want_trunc = true;
+		} else if (mode[i] == 'a') {
+			want_write = true;
+			want_append = true;
+		} else if (mode[i] == '+') {
+			want_write = true;
+		}
+	}
+
+	for (uint32_t i = 0u; i < RW_REGFS_MAX_FDS; i++) {
+		if (vfs->fds[i].kind == RW_REGFS_FD_NONE) {
+			slot = (int)i;
+			break;
+		}
+	}
+	if (slot < 0) {
+		vfs->open_err++;
+		return RW_LIN_EMFILE;
+	}
+
+	/* 1. Write/update open -> RAM overlay ONLY (never writes UFS/persist!) */
+	if (want_write) {
+		ov_idx = regfs_alloc_overlay(vfs, norm);
+		if (ov_idx < 0) {
+			vfs->open_err++;
+			regfs_record_path(vfs, norm, false);
+			return RW_LIN_ENOSPC;
+		}
+		if (want_trunc) {
+			vfs->overlays[ov_idx].len = 0u;
+			vfs->overlays[ov_idx].deleted = false;
+		} else if (vfs->overlays[ov_idx].len == 0u && !vfs->overlays[ov_idx].deleted) {
+			/* Pre-seed overlay from RO persist ext4 if file exists and fits */
+			rel = regfs_strip_persist_prefix(norm);
+			if (rel != NULL && vfs->ext4 != NULL && vfs->ext4->mounted) {
+				struct rw_ext4_stat st;
+				if (rw_ext4_lookup(vfs->ext4, rel, &st) && st.is_reg &&
+				    st.size <= RW_REGFS_OVERLAY_CAP) {
+					size_t got = 0u;
+					if (rw_ext4_read_file(vfs->ext4, st.ino, 0ULL,
+					    vfs->overlays[ov_idx].data, (size_t)st.size, &got) == 0) {
+						vfs->overlays[ov_idx].len = (uint32_t)got;
+					}
+				}
+			}
+		}
+		vfs->overlays[ov_idx].deleted = false;
+		memset(&vfs->fds[slot], 0, sizeof(vfs->fds[slot]));
+		vfs->fds[slot].kind = RW_REGFS_FD_OVERLAY;
+		vfs->fds[slot].writable = true;
+		vfs->fds[slot].overlay_idx = (uint32_t)ov_idx;
+		vfs->fds[slot].size = vfs->overlays[ov_idx].len;
+		vfs->fds[slot].pos = want_append ? (uint64_t)vfs->overlays[ov_idx].len : 0ULL;
+		*fd_out = RW_REGFS_FD_BASE + slot;
+		vfs->open_ok++;
+		regfs_record_path(vfs, norm, true);
+		return 0;
+	}
+
+	/* 2. Check RAM overlay first on reads */
+	ov_idx = regfs_find_overlay(vfs, norm);
+	if (ov_idx >= 0) {
+		if (vfs->overlays[ov_idx].deleted) {
+			vfs->open_err++;
+			regfs_record_path(vfs, norm, false);
+			return RW_LIN_ENOENT;
+		}
+		memset(&vfs->fds[slot], 0, sizeof(vfs->fds[slot]));
+		vfs->fds[slot].kind = RW_REGFS_FD_OVERLAY;
+		vfs->fds[slot].overlay_idx = (uint32_t)ov_idx;
+		vfs->fds[slot].size = vfs->overlays[ov_idx].len;
+		*fd_out = RW_REGFS_FD_BASE + slot;
+		vfs->open_ok++;
+		regfs_record_path(vfs, norm, true);
+		return 0;
+	}
+
+	/* 3. Persist ext4 read-only files */
+	rel = regfs_strip_persist_prefix(norm);
+	if (rel != NULL) {
+		struct rw_ext4_stat st;
+		if (vfs->ext4 != NULL && vfs->ext4->mounted &&
+		    rw_ext4_lookup(vfs->ext4, rel, &st) && st.is_reg) {
+			memset(&vfs->fds[slot], 0, sizeof(vfs->fds[slot]));
+			vfs->fds[slot].kind = RW_REGFS_FD_EXT4;
+			vfs->fds[slot].ext4_ino = st.ino;
+			vfs->fds[slot].size = st.size;
+			*fd_out = RW_REGFS_FD_BASE + slot;
+			vfs->open_ok++;
+			regfs_record_path(vfs, norm, true);
+			return 0;
+		}
+		vfs->open_err++;
+		regfs_record_path(vfs, norm, false);
+		return RW_LIN_ENOENT;
+	}
+
+	/* 4. Virtual vendor sns_reg_config */
+	if (regfs_is_virt_cfg_path(norm)) {
+		memset(&vfs->fds[slot], 0, sizeof(vfs->fds[slot]));
+		vfs->fds[slot].kind = RW_REGFS_FD_VIRT_CFG;
+		vfs->fds[slot].size = sizeof(kVirtRegConfig) - 1u;
+		*fd_out = RW_REGFS_FD_BASE + slot;
+		vfs->open_ok++;
+		regfs_record_path(vfs, norm, true);
+		return 0;
+	}
+
+	/* 5. Virtual synthesized json.lst */
+	if (regfs_is_virt_json_lst_path(norm)) {
+		memset(&vfs->fds[slot], 0, sizeof(vfs->fds[slot]));
+		vfs->fds[slot].kind = RW_REGFS_FD_VIRT_JSON_LST;
+		vfs->fds[slot].size = vfs->json_lst_len;
+		*fd_out = RW_REGFS_FD_BASE + slot;
+		vfs->open_ok++;
+		regfs_record_path(vfs, norm, true);
+		return 0;
+	}
+
+	/* 6. Virtual listed .json files (fallback empty JSON if ADSP opens despite parsed_file_list) */
+	jname = regfs_match_virt_json_name(norm);
+	if (jname != NULL && regfs_find_json_entry(vfs, jname) >= 0) {
+		memset(&vfs->fds[slot], 0, sizeof(vfs->fds[slot]));
+		vfs->fds[slot].kind = RW_REGFS_FD_VIRT_EMPTY_JSON;
+		vfs->fds[slot].size = sizeof(kVirtEmptyJson) - 1u;
+		*fd_out = RW_REGFS_FD_BASE + slot;
+		vfs->open_ok++;
+		regfs_record_path(vfs, norm, true);
+		return 0;
+	}
+
+	vfs->open_err++;
+	regfs_record_path(vfs, norm, false);
+	return RW_LIN_ENOENT;
+}
+
+int
+rw_regfs_fclose(struct rw_regfs *vfs, int32_t fd)
+{
+	struct rw_regfs_fd *f = regfs_get_fd(vfs, fd);
+
+	if (f == NULL) {
+		return RW_LIN_EBADF;
+	}
+	memset(f, 0, sizeof(*f));
+	return 0;
+}
+
+int
+rw_regfs_fread(struct rw_regfs *vfs, int32_t fd, uint8_t *dst, uint32_t len,
+    uint32_t *nread_out, int32_t *eof_out)
+{
+	struct rw_regfs_fd *f = regfs_get_fd(vfs, fd);
+	uint64_t avail, take;
+
+	if (nread_out != NULL) {
+		*nread_out = 0u;
+	}
+	if (eof_out != NULL) {
+		*eof_out = 0;
+	}
+	if (f == NULL || (dst == NULL && len != 0u)) {
+		return RW_LIN_EBADF;
+	}
+	vfs->read_ops++;
+
+	if (f->kind == RW_REGFS_FD_OVERLAY) {
+		f->size = vfs->overlays[f->overlay_idx].len;
+	}
+	if (f->pos >= f->size) {
+		f->eof_flag = true;
+		if (eof_out != NULL) {
+			*eof_out = 1;
+		}
+		return 0;
+	}
+	avail = f->size - f->pos;
+	take = ((uint64_t)len < avail) ? (uint64_t)len : avail;
+
+	if (take > 0ULL) {
+		switch (f->kind) {
+		case RW_REGFS_FD_EXT4: {
+			size_t got = 0u;
+			if (vfs->ext4 == NULL ||
+			    rw_ext4_read_file(vfs->ext4, f->ext4_ino, f->pos, dst, (size_t)take, &got) != 0) {
+				return RW_AEE_EFILE;
+			}
+			take = (uint64_t)got;
+			break;
+		}
+		case RW_REGFS_FD_VIRT_CFG:
+			memcpy(dst, kVirtRegConfig + f->pos, (size_t)take);
+			break;
+		case RW_REGFS_FD_VIRT_JSON_LST:
+			memcpy(dst, vfs->json_lst + f->pos, (size_t)take);
+			break;
+		case RW_REGFS_FD_VIRT_EMPTY_JSON:
+			memcpy(dst, kVirtEmptyJson + f->pos, (size_t)take);
+			break;
+		case RW_REGFS_FD_OVERLAY:
+			memcpy(dst, vfs->overlays[f->overlay_idx].data + f->pos, (size_t)take);
+			break;
+		default:
+			return RW_LIN_EBADF;
+		}
+		f->pos += take;
+	}
+	if (nread_out != NULL) {
+		*nread_out = (uint32_t)take;
+	}
+	if (take < (uint64_t)len || f->pos >= f->size) {
+		f->eof_flag = (f->pos >= f->size);
+	}
+	if (eof_out != NULL) {
+		/* Match apps_std_fread: bEOF set when short read hits EOF */
+		*eof_out = (take < (uint64_t)len && f->pos >= f->size) ? 1 : 0;
+	}
+	return 0;
+}
+
+int
+rw_regfs_fwrite(struct rw_regfs *vfs, int32_t fd, const uint8_t *src, uint32_t len,
+    uint32_t *nwritten_out, int32_t *eof_out)
+{
+	struct rw_regfs_fd *f = regfs_get_fd(vfs, fd);
+	struct rw_regfs_overlay *ov;
+	uint32_t take;
+
+	if (nwritten_out != NULL) {
+		*nwritten_out = 0u;
+	}
+	if (eof_out != NULL) {
+		*eof_out = 0;
+	}
+	if (f == NULL || !f->writable || f->kind != RW_REGFS_FD_OVERLAY || (src == NULL && len != 0u)) {
+		return RW_LIN_EBADF;
+	}
+	vfs->write_ops++;
+	ov = &vfs->overlays[f->overlay_idx];
+	if (f->pos >= RW_REGFS_OVERLAY_CAP) {
+		return RW_LIN_ENOSPC;
+	}
+	take = len;
+	if ((uint64_t)take > (uint64_t)RW_REGFS_OVERLAY_CAP - f->pos) {
+		take = (uint32_t)((uint64_t)RW_REGFS_OVERLAY_CAP - f->pos);
+	}
+	if (take > 0u) {
+		memcpy(ov->data + f->pos, src, take);
+		f->pos += (uint64_t)take;
+		if (f->pos > (uint64_t)ov->len) {
+			ov->len = (uint32_t)f->pos;
+		}
+		f->size = ov->len;
+	}
+	if (nwritten_out != NULL) {
+		*nwritten_out = take;
+	}
+	return 0;
+}
+
+int
+rw_regfs_fgets(struct rw_regfs *vfs, int32_t fd, uint8_t *dst, uint32_t len, int32_t *eof_out)
+{
+	struct rw_regfs_fd *f = regfs_get_fd(vfs, fd);
+	uint32_t out_pos = 0u;
+
+	if (eof_out != NULL) {
+		*eof_out = 0;
+	}
+	if (f == NULL || dst == NULL || len == 0u) {
+		return RW_LIN_EBADF;
+	}
+	if (len == 1u) {
+		dst[0] = '\0';
+		return 0;
+	}
+	while (out_pos + 1u < len) {
+		uint8_t ch = 0u;
+		uint32_t got = 0u;
+		int32_t eof = 0;
+		int rc = rw_regfs_fread(vfs, fd, &ch, 1u, &got, &eof);
+		if (rc != 0) {
+			return rc;
+		}
+		if (got == 0u) {
+			if (out_pos == 0u && eof_out != NULL) {
+				*eof_out = 1;
+			}
+			break;
+		}
+		dst[out_pos++] = ch;
+		if (ch == '\n') {
+			break;
+		}
+	}
+	dst[out_pos] = '\0';
+	return 0;
+}
+
+int
+rw_regfs_fseek(struct rw_regfs *vfs, int32_t fd, int32_t off, int32_t whence)
+{
+	struct rw_regfs_fd *f = regfs_get_fd(vfs, fd);
+	int64_t base, np;
+
+	if (f == NULL) {
+		return RW_LIN_EBADF;
+	}
+	if (f->kind == RW_REGFS_FD_OVERLAY) {
+		f->size = vfs->overlays[f->overlay_idx].len;
+	}
+	if (whence == 0) {
+		base = 0;
+	} else if (whence == 1) {
+		base = (int64_t)f->pos;
+	} else if (whence == 2) {
+		base = (int64_t)f->size;
+	} else {
+		return RW_LIN_EINVAL;
+	}
+	np = base + (int64_t)off;
+	if (np < 0 || (uint64_t)np > f->size) {
+		return RW_LIN_EINVAL;
+	}
+	f->pos = (uint64_t)np;
+	f->eof_flag = false;
+	return 0;
+}
+
+int
+rw_regfs_ftell(struct rw_regfs *vfs, int32_t fd, int32_t *pos_out)
+{
+	struct rw_regfs_fd *f = regfs_get_fd(vfs, fd);
+
+	if (f == NULL || pos_out == NULL) {
+		return RW_LIN_EBADF;
+	}
+	*pos_out = (f->pos > 0x7FFFFFFFULL) ? 0x7FFFFFFF : (int32_t)f->pos;
+	return 0;
+}
+
+int
+rw_regfs_flen(struct rw_regfs *vfs, int32_t fd, uint64_t *len_out)
+{
+	struct rw_regfs_fd *f = regfs_get_fd(vfs, fd);
+
+	if (f == NULL || len_out == NULL) {
+		return RW_LIN_EBADF;
+	}
+	if (f->kind == RW_REGFS_FD_OVERLAY) {
+		f->size = vfs->overlays[f->overlay_idx].len;
+	}
+	*len_out = f->size;
+	return 0;
+}
+
+int
+rw_regfs_feof(struct rw_regfs *vfs, int32_t fd, int32_t *eof_out)
+{
+	struct rw_regfs_fd *f = regfs_get_fd(vfs, fd);
+
+	if (f == NULL || eof_out == NULL) {
+		return RW_LIN_EBADF;
+	}
+	*eof_out = f->eof_flag ? 1 : 0;
+	f->eof_flag = false;
+	return 0;
+}
+
+int
+rw_regfs_ftrunc(struct rw_regfs *vfs, int32_t fd, int32_t new_len)
+{
+	struct rw_regfs_fd *f = regfs_get_fd(vfs, fd);
+	struct rw_regfs_overlay *ov;
+
+	if (f == NULL || !f->writable || f->kind != RW_REGFS_FD_OVERLAY || new_len < 0) {
+		return RW_LIN_EBADF;
+	}
+	if ((uint32_t)new_len > RW_REGFS_OVERLAY_CAP) {
+		return RW_LIN_ENOSPC;
+	}
+	ov = &vfs->overlays[f->overlay_idx];
+	if ((uint32_t)new_len > ov->len) {
+		memset(ov->data + ov->len, 0, (uint32_t)new_len - ov->len);
+	}
+	ov->len = (uint32_t)new_len;
+	f->size = (uint64_t)new_len;
+	if (f->pos > f->size) {
+		f->pos = f->size;
+	}
+	return 0;
+}
+
+static bool
+regfs_is_virt_sensors_dir(const char *norm)
+{
+	return strcmp(norm, "/vendor/etc/sensors") == 0 ||
+	       strcmp(norm, "/odm/etc/sensors") == 0 ||
+	       strcmp(norm, "/etc/sensors") == 0;
+}
+
+static bool
+regfs_is_virt_config_dir(const char *norm)
+{
+	return strcmp(norm, "/vendor/etc/sensors/config") == 0 ||
+	       strcmp(norm, "/odm/etc/sensors/config") == 0 ||
+	       strcmp(norm, "/etc/sensors/config") == 0;
+}
+
+int
+rw_regfs_stat(struct rw_regfs *vfs, const char *path, struct rw_apps_std_stat *st_out)
+{
+	char norm[192];
+	int ov_idx;
+	const char *rel, *jname;
+
+	if (vfs == NULL || path == NULL || st_out == NULL) {
+		return RW_LIN_EINVAL;
+	}
+	memset(st_out, 0, sizeof(*st_out));
+	regfs_normalize_path(path, norm, sizeof(norm));
+
+	ov_idx = regfs_find_overlay(vfs, norm);
+	if (ov_idx >= 0) {
+		if (vfs->overlays[ov_idx].deleted) {
+			vfs->stat_err++;
+			return RW_LIN_ENOENT;
+		}
+		st_out->dev = 1ULL;
+		st_out->ino = (uint64_t)(0x9000 + ov_idx);
+		st_out->mode = RW_REGFS_MODE_REG;
+		st_out->nlink = 1u;
+		st_out->size = vfs->overlays[ov_idx].len;
+		st_out->atime = vfs->overlays[ov_idx].mtime;
+		st_out->mtime = vfs->overlays[ov_idx].mtime;
+		st_out->ctime = vfs->overlays[ov_idx].mtime;
+		vfs->stat_ok++;
+		return 0;
+	}
+
+	rel = regfs_strip_persist_prefix(norm);
+	if (rel != NULL) {
+		struct rw_ext4_stat est;
+		if (vfs->ext4 != NULL && vfs->ext4->mounted && rw_ext4_lookup(vfs->ext4, rel, &est)) {
+			st_out->dev = 1ULL;
+			st_out->ino = est.ino;
+			st_out->mode = est.mode;
+			st_out->nlink = est.nlink;
+			st_out->size = est.size;
+			st_out->atime = est.atime;
+			st_out->mtime = est.mtime;
+			st_out->ctime = est.ctime;
+			vfs->stat_ok++;
+			return 0;
+		}
+		vfs->stat_err++;
+		return RW_LIN_ENOENT;
+	}
+
+	if (regfs_is_virt_cfg_path(norm)) {
+		st_out->dev = 2ULL;
+		st_out->ino = 1001ULL;
+		st_out->mode = RW_REGFS_MODE_REG;
+		st_out->nlink = 1u;
+		st_out->size = sizeof(kVirtRegConfig) - 1u;
+		st_out->atime = RW_REGFS_DEFAULT_MTIME;
+		st_out->mtime = RW_REGFS_DEFAULT_MTIME;
+		st_out->ctime = RW_REGFS_DEFAULT_MTIME;
+		vfs->stat_ok++;
+		return 0;
+	}
+	if (regfs_is_virt_json_lst_path(norm)) {
+		st_out->dev = 2ULL;
+		st_out->ino = 1002ULL;
+		st_out->mode = RW_REGFS_MODE_REG;
+		st_out->nlink = 1u;
+		st_out->size = vfs->json_lst_len;
+		st_out->atime = RW_REGFS_DEFAULT_MTIME;
+		st_out->mtime = RW_REGFS_DEFAULT_MTIME;
+		st_out->ctime = RW_REGFS_DEFAULT_MTIME;
+		vfs->stat_ok++;
+		return 0;
+	}
+	if (regfs_is_virt_sensors_dir(norm) || regfs_is_virt_config_dir(norm)) {
+		st_out->dev = 2ULL;
+		st_out->ino = regfs_is_virt_sensors_dir(norm) ? 1000ULL : 1003ULL;
+		st_out->mode = RW_REGFS_MODE_DIR;
+		st_out->nlink = 2u;
+		st_out->size = 4096ULL;
+		st_out->atime = RW_REGFS_DEFAULT_MTIME;
+		st_out->mtime = RW_REGFS_DEFAULT_MTIME;
+		st_out->ctime = RW_REGFS_DEFAULT_MTIME;
+		vfs->stat_ok++;
+		return 0;
+	}
+	jname = regfs_match_virt_json_name(norm);
+	if (jname != NULL) {
+		int ji = regfs_find_json_entry(vfs, jname);
+		if (ji >= 0) {
+			st_out->dev = 2ULL;
+			st_out->ino = (uint64_t)(2000 + ji);
+			st_out->mode = RW_REGFS_MODE_REG;
+			st_out->nlink = 1u;
+			st_out->size = vfs->json_entries[ji].size;
+			st_out->atime = vfs->json_entries[ji].mtime;
+			st_out->mtime = vfs->json_entries[ji].mtime;
+			st_out->ctime = vfs->json_entries[ji].mtime;
+			vfs->stat_ok++;
+			return 0;
+		}
+	}
+
+	vfs->stat_err++;
+	return RW_LIN_ENOENT;
+}
+
+int
+rw_regfs_file_exists(struct rw_regfs *vfs, const char *path, uint8_t *exists_out)
+{
+	struct rw_apps_std_stat st;
+
+	if (vfs == NULL || path == NULL || exists_out == NULL) {
+		return RW_AEE_EBADPARM;
+	}
+	*exists_out = (rw_regfs_stat(vfs, path, &st) == 0) ? 1u : 0u;
+	return 0;
+}
+
+int
+rw_regfs_opendir(struct rw_regfs *vfs, const char *path, uint64_t *handle_out)
+{
+	char norm[192];
+	int slot = -1;
+	const char *rel;
+
+	if (vfs == NULL || path == NULL || handle_out == NULL) {
+		return RW_LIN_EINVAL;
+	}
+	vfs->dir_ops++;
+	regfs_normalize_path(path, norm, sizeof(norm));
+	for (uint32_t i = 0u; i < RW_REGFS_MAX_DIRS; i++) {
+		if (vfs->dirs[i].kind == RW_REGFS_DIR_NONE) {
+			slot = (int)i;
+			break;
+		}
+	}
+	if (slot < 0) {
+		return RW_LIN_EMFILE;
+	}
+
+	rel = regfs_strip_persist_prefix(norm);
+	if (rel != NULL) {
+		struct rw_ext4_dir_cursor cur;
+		if (vfs->ext4 != NULL && vfs->ext4->mounted && rw_ext4_opendir(vfs->ext4, rel, &cur)) {
+			memset(&vfs->dirs[slot], 0, sizeof(vfs->dirs[slot]));
+			vfs->dirs[slot].kind = RW_REGFS_DIR_EXT4;
+			vfs->dirs[slot].handle = ++vfs->next_dir_handle;
+			vfs->dirs[slot].ext4_cur = cur;
+			*handle_out = vfs->dirs[slot].handle;
+			return 0;
+		}
+		return RW_LIN_ENOENT;
+	}
+	if (regfs_is_virt_sensors_dir(norm)) {
+		memset(&vfs->dirs[slot], 0, sizeof(vfs->dirs[slot]));
+		vfs->dirs[slot].kind = RW_REGFS_DIR_VIRT_SENSORS;
+		vfs->dirs[slot].handle = ++vfs->next_dir_handle;
+		*handle_out = vfs->dirs[slot].handle;
+		return 0;
+	}
+	if (regfs_is_virt_config_dir(norm)) {
+		memset(&vfs->dirs[slot], 0, sizeof(vfs->dirs[slot]));
+		vfs->dirs[slot].kind = RW_REGFS_DIR_VIRT_CONFIG;
+		vfs->dirs[slot].handle = ++vfs->next_dir_handle;
+		*handle_out = vfs->dirs[slot].handle;
+		return 0;
+	}
+	return RW_LIN_ENOENT;
+}
+
+static struct rw_regfs_dir *
+regfs_get_dir(struct rw_regfs *vfs, uint64_t handle)
+{
+	if (vfs == NULL || handle == 0ULL) {
+		return NULL;
+	}
+	for (uint32_t i = 0u; i < RW_REGFS_MAX_DIRS; i++) {
+		if (vfs->dirs[i].kind != RW_REGFS_DIR_NONE && vfs->dirs[i].handle == handle) {
+			return &vfs->dirs[i];
+		}
+	}
+	return NULL;
+}
+
+int
+rw_regfs_readdir(struct rw_regfs *vfs, uint64_t handle, int32_t *ino_out,
+    char name_out[255], int32_t *eof_out)
+{
+	struct rw_regfs_dir *d = regfs_get_dir(vfs, handle);
+
+	if (ino_out == NULL || name_out == NULL || eof_out == NULL) {
+		return RW_LIN_EINVAL;
+	}
+	*ino_out = 0;
+	name_out[0] = '\0';
+	*eof_out = 1;
+	if (d == NULL) {
+		return RW_LIN_ESTALE;
+	}
+	vfs->dir_ops++;
+
+	if (d->kind == RW_REGFS_DIR_EXT4) {
+		struct rw_ext4_dirent ent;
+		bool eof = true;
+		if (vfs->ext4 == NULL || rw_ext4_readdir(vfs->ext4, &d->ext4_cur, &ent, &eof) != 0) {
+			return RW_AEE_EFILE;
+		}
+		if (eof) {
+			*eof_out = 1;
+			return 0;
+		}
+		*ino_out = (int32_t)ent.ino;
+		rw_copy_str(name_out, ent.name, 255u);
+		*eof_out = 0;
+		return 0;
+	}
+	if (d->kind == RW_REGFS_DIR_VIRT_SENSORS) {
+		static const char *const entries[4] = { ".", "..", "sns_reg_config", "config" };
+		if (d->virt_idx >= 4u) {
+			*eof_out = 1;
+			return 0;
+		}
+		*ino_out = (int32_t)(1000u + d->virt_idx);
+		rw_copy_str(name_out, entries[d->virt_idx], 255u);
+		d->virt_idx++;
+		*eof_out = 0;
+		return 0;
+	}
+	if (d->kind == RW_REGFS_DIR_VIRT_CONFIG) {
+		uint32_t idx = d->virt_idx;
+		if (idx == 0u) {
+			*ino_out = 1003;
+			rw_copy_str(name_out, ".", 255u);
+		} else if (idx == 1u) {
+			*ino_out = 1000;
+			rw_copy_str(name_out, "..", 255u);
+		} else if (idx == 2u) {
+			*ino_out = 1002;
+			rw_copy_str(name_out, "json.lst", 255u);
+		} else if (idx - 3u < vfs->json_count) {
+			*ino_out = (int32_t)(2000u + (idx - 3u));
+			rw_copy_str(name_out, vfs->json_entries[idx - 3u].name, 255u);
+		} else {
+			*eof_out = 1;
+			return 0;
+		}
+		d->virt_idx++;
+		*eof_out = 0;
+		return 0;
+	}
+	return RW_LIN_ESTALE;
+}
+
+int
+rw_regfs_closedir(struct rw_regfs *vfs, uint64_t handle)
+{
+	struct rw_regfs_dir *d = regfs_get_dir(vfs, handle);
+
+	if (d == NULL) {
+		return RW_LIN_ESTALE;
+	}
+	memset(d, 0, sizeof(*d));
+	return 0;
+}
+
+int
+rw_regfs_mkdir(struct rw_regfs *vfs, const char *path, int32_t mode)
+{
+	struct rw_apps_std_stat st;
+	(void)mode;
+
+	if (vfs == NULL || path == NULL) {
+		return RW_LIN_EINVAL;
+	}
+	if (rw_regfs_stat(vfs, path, &st) == 0) {
+		return RW_LIN_EEXIST;
+	}
+	return 0;                           /* virtual success, never writes UFS */
+}
+
+int
+rw_regfs_remove(struct rw_regfs *vfs, const char *path)
+{
+	char norm[192];
+	int ov_idx;
+
+	if (vfs == NULL || path == NULL) {
+		return RW_LIN_EINVAL;
+	}
+	regfs_normalize_path(path, norm, sizeof(norm));
+	ov_idx = regfs_alloc_overlay(vfs, norm);
+	if (ov_idx >= 0) {
+		vfs->overlays[ov_idx].deleted = true;
+		vfs->overlays[ov_idx].len = 0u;
+	}
+	return 0;
+}
+
+int
+rw_regfs_rename(struct rw_regfs *vfs, const char *oldp, const char *newp)
+{
+	char onorm[192], nnorm[192];
+	int oidx, nidx;
+
+	if (vfs == NULL || oldp == NULL || newp == NULL) {
+		return RW_LIN_EINVAL;
+	}
+	regfs_normalize_path(oldp, onorm, sizeof(onorm));
+	regfs_normalize_path(newp, nnorm, sizeof(nnorm));
+	oidx = regfs_find_overlay(vfs, onorm);
+	if (oidx >= 0 && !vfs->overlays[oidx].deleted) {
+		nidx = regfs_alloc_overlay(vfs, nnorm);
+		if (nidx < 0) {
+			return RW_LIN_ENOSPC;
+		}
+		if (nidx != oidx) {
+			memcpy(vfs->overlays[nidx].data, vfs->overlays[oidx].data, vfs->overlays[oidx].len);
+			vfs->overlays[nidx].len = vfs->overlays[oidx].len;
+			vfs->overlays[nidx].deleted = false;
+			vfs->overlays[oidx].deleted = true;
+			vfs->overlays[oidx].len = 0u;
+		}
+		return 0;
+	}
+	return 0;
+}
+
+/* ========================================================================== *
+ * Section 7: FastRPC Wire Codec + sbuf + Reverse-RPC Dispatcher              *
+ * ========================================================================== */
+
+static inline size_t
+rw_align_up(size_t v, size_t a)
+{
+	return (v + (a - 1u)) & ~(a - 1u);
+}
+
+/*
+ * Pack a FastRPC invoke metadata + inline argument buffer matching Linux fastrpc_get_args().
+ *   slot_dma_base = (sid << 32) | slot_phys (4 KiB aligned!)
+ *   pkt_size_out  = total payload size rounded up to 4096 B (Linux PAGE_SIZE) for msg.size.
+ */
+int
+rw_frpc_pack_invoke_buf(uint32_t sc, const struct rw_frpc_arg *args, uint32_t nbufs,
+    uint8_t *slot_buf, size_t slot_cap, uint64_t slot_dma_base,
+    uint32_t *out_arg_offs, size_t *pkt_size_out)
+{
+	uint32_t inbufs = RW_FRPC_SC_INBUFS(sc);
+	uint32_t expected = RW_FRPC_SC_NBUFS(sc);
+	size_t meta_len, cur_off, total_sz;
+	uint64_t low_phys = slot_dma_base & 0xFFFFFFFFULL;
+	uint64_t sid_hi = slot_dma_base & ~0xFFFFFFFFULL;
+
+	if (slot_buf == NULL || pkt_size_out == NULL || expected != nbufs || nbufs > RW_FRPC_MAX_ARGS ||
+	    RW_FRPC_SC_INHANDLES(sc) != 0u || RW_FRPC_SC_OUTHANDLES(sc) != 0u) {
+		return -1;
+	}
+	if ((low_phys & (RW_FRPC_PAGE_SIZE - 1u)) != 0ULL) {
+		return -1;
+	}
+	if (nbufs > 0u && args == NULL) {
+		return -1;
+	}
+
+	meta_len = (size_t)nbufs * (sizeof(struct rw_frpc_remote_buf) +
+	                            sizeof(struct rw_frpc_invoke_buf) +
+	                            sizeof(struct rw_frpc_phy_page)) +
+	           (size_t)RW_FRPC_MAX_FDLIST * sizeof(uint64_t) +
+	           (size_t)RW_FRPC_MAX_CRCLIST * sizeof(uint32_t) +
+	           sizeof(uint32_t);
+
+	cur_off = rw_align_up(meta_len, RW_FRPC_ALIGN);
+	for (uint32_t i = 0u; i < nbufs; i++) {
+		if (args[i].len == 0ULL) {
+			continue;
+		}
+		cur_off = rw_align_up(cur_off, RW_FRPC_ALIGN);
+		if (args[i].len > slot_cap || cur_off > slot_cap - (size_t)args[i].len) {
+			return -1;
+		}
+		cur_off += (size_t)args[i].len;
+	}
+	total_sz = rw_align_up(cur_off, RW_FRPC_PAGE_SIZE);
+	if (total_sz > slot_cap) {
+		return -1;
+	}
+
+	memset(slot_buf, 0, cur_off);
+
+	size_t rpra_base = 0u;
+	size_t list_base = (size_t)nbufs * sizeof(struct rw_frpc_remote_buf);
+	size_t page_base = list_base + (size_t)nbufs * sizeof(struct rw_frpc_invoke_buf);
+	uint64_t pv_base = (low_phys != 0ULL) ? low_phys : 0x10000000ULL;
+
+	cur_off = rw_align_up(meta_len, RW_FRPC_ALIGN);
+	for (uint32_t i = 0u; i < nbufs; i++) {
+		uint64_t len = args[i].len;
+		size_t rpra_off = rpra_base + (size_t)i * sizeof(struct rw_frpc_remote_buf);
+		size_t list_off = list_base + (size_t)i * sizeof(struct rw_frpc_invoke_buf);
+		size_t page_off = page_base + (size_t)i * sizeof(struct rw_frpc_phy_page);
+
+		wr_le64(slot_buf + rpra_off + 8u, len);
+		wr_le32(slot_buf + list_off + 0u, (len != 0ULL) ? 1u : 0u);
+		wr_le32(slot_buf + list_off + 4u, i);
+
+		if (out_arg_offs != NULL) {
+			out_arg_offs[i] = 0u;
+		}
+		if (len == 0ULL) {
+			continue;
+		}
+
+		cur_off = rw_align_up(cur_off, RW_FRPC_ALIGN);
+		if (out_arg_offs != NULL) {
+			out_arg_offs[i] = (uint32_t)cur_off;
+		}
+
+		/*
+		 * DSP computes byte offset within pages[i].addr from (rpra[i].buf.pv & 0xFFF).
+		 * Because pv_base and low_phys are both 4 KiB aligned, (pv_base + cur_off) & 0xFFF
+		 * equals (low_phys + cur_off) & 0xFFF identically.
+		 */
+		uint64_t arg_pv = pv_base + (uint64_t)cur_off;
+		uint64_t arg_phys = low_phys + (uint64_t)cur_off;
+		uint64_t pg_start = arg_phys >> 12;
+		uint64_t pg_end = (arg_phys + len - 1ULL) >> 12;
+		uint64_t pg_addr = sid_hi | (arg_phys & ~(uint64_t)(RW_FRPC_PAGE_SIZE - 1u));
+		uint64_t pg_size = (pg_end - pg_start + 1ULL) * (uint64_t)RW_FRPC_PAGE_SIZE;
+
+		wr_le64(slot_buf + rpra_off + 0u, arg_pv);
+		wr_le64(slot_buf + page_off + 0u, pg_addr);
+		wr_le64(slot_buf + page_off + 8u, pg_size);
+
+		if (i < inbufs && args[i].ptr != NULL) {
+			memcpy(slot_buf + cur_off, args[i].ptr, (size_t)len);
+		}
+		cur_off += (size_t)len;
+	}
+
+	*pkt_size_out = total_sz;
+	return 0;
+}
+
+bool
+rw_frpc_unpack_invoke_buf(uint32_t sc, struct rw_frpc_arg *args, uint32_t nbufs,
+    const uint8_t *slot_buf, size_t slot_cap, const uint32_t *arg_offs)
+{
+	uint32_t inbufs = RW_FRPC_SC_INBUFS(sc);
+
+	if (slot_buf == NULL || arg_offs == NULL || nbufs != RW_FRPC_SC_NBUFS(sc) ||
+	    nbufs > RW_FRPC_MAX_ARGS) {
+		return false;
+	}
+	for (uint32_t i = inbufs; i < nbufs; i++) {
+		if (args[i].len == 0ULL || args[i].ptr == NULL) {
+			continue;
+		}
+		if (arg_offs[i] > slot_cap || args[i].len > slot_cap - arg_offs[i]) {
+			return false;
+		}
+		memcpy(args[i].ptr, slot_buf + arg_offs[i], (size_t)args[i].len);
+	}
+	return true;
+}
+
+/*
+ * Unpack listener_buf.h sbuf input payload:
+ *   - inbufs entries: [u32 len] [align8 + len bytes if len != 0]
+ *   - outbufs lengths: [u32 out_len] * outbufs
+ */
+int
+rw_frpc_sbuf_unpack_in(const uint8_t *in_buf, size_t in_len, uint32_t sc,
+    struct rw_frpc_arg *args, uint32_t max_args)
+{
+	uint32_t inb = RW_FRPC_SC_INBUFS(sc);
+	uint32_t outb = RW_FRPC_SC_OUTBUFS(sc);
+	uint32_t total = inb + outb;
+	size_t pos = 0u;
+
+	if (args == NULL || total > max_args ||
+	    RW_FRPC_SC_INHANDLES(sc) != 0u || RW_FRPC_SC_OUTHANDLES(sc) != 0u) {
+		return RW_AEE_EBADPARM;
+	}
+	memset(args, 0, sizeof(*args) * total);
+	if (total == 0u) {
+		return 0;
+	}
+	if (in_buf == NULL) {
+		return RW_AEE_EBADPARM;
+	}
+
+	for (uint32_t i = 0u; i < inb; i++) {
+		uint32_t blen;
+		if (in_len - pos < 4u) {
+			return RW_AEE_EBADPARM;
+		}
+		blen = rd_le32(in_buf + pos);
+		pos += 4u;
+		args[i].len = blen;
+		if (blen != 0u) {
+			pos = rw_align_up(pos, 8u);
+			if (pos > in_len || (size_t)blen > in_len - pos) {
+				return RW_AEE_EBADPARM;
+			}
+			/* Reverse-RPC dispatcher never mutates input slices */
+			args[i].ptr = (void *)(uintptr_t)(in_buf + pos);
+			pos += (size_t)blen;
+		}
+	}
+	for (uint32_t i = 0u; i < outb; i++) {
+		if (in_len - pos < 4u) {
+			return RW_AEE_EBADPARM;
+		}
+		args[inb + i].len = rd_le32(in_buf + pos);
+		args[inb + i].ptr = NULL;
+		pos += 4u;
+	}
+	return 0;
+}
+
+/*
+ * Prepare listener_buf.h sbuf output payload:
+ *   For each outbuf i: writes [u32 len], aligns to 8 bytes if len > 0, zeroes [len] bytes,
+ *   and sets args[inb + i].ptr to that slice inside out_buf.
+ */
+int
+rw_frpc_sbuf_pack_out_prepare(uint8_t *out_buf, size_t out_cap, uint32_t sc,
+    struct rw_frpc_arg *args, uint32_t max_args, size_t *out_len_out)
+{
+	uint32_t inb = RW_FRPC_SC_INBUFS(sc);
+	uint32_t outb = RW_FRPC_SC_OUTBUFS(sc);
+	size_t pos = 0u;
+
+	if (out_len_out != NULL) {
+		*out_len_out = 0u;
+	}
+	if (args == NULL || inb + outb > max_args || (outb > 0u && out_buf == NULL)) {
+		return RW_AEE_EBADPARM;
+	}
+	for (uint32_t i = 0u; i < outb; i++) {
+		uint64_t blen64 = args[inb + i].len;
+		if (blen64 > 0xFFFFFFFFULL || out_cap - pos < 4u) {
+			return RW_AEE_EBUFFERTOOSMALL;
+		}
+		uint32_t blen = (uint32_t)blen64;
+		wr_le32(out_buf + pos, blen);
+		pos += 4u;
+		if (blen != 0u) {
+			size_t aligned = rw_align_up(pos, 8u);
+			if (aligned > out_cap || (size_t)blen > out_cap - aligned) {
+				return RW_AEE_EBUFFERTOOSMALL;
+			}
+			if (aligned > pos) {
+				memset(out_buf + pos, 0, aligned - pos);
+			}
+			pos = aligned;
+			memset(out_buf + pos, 0, blen);
+			args[inb + i].ptr = out_buf + pos;
+			pos += blen;
+		}
+	}
+	if (out_len_out != NULL) {
+		*out_len_out = pos;
+	}
+	return 0;
+}
+
+static bool
+frpc_arg_cstr(const struct rw_frpc_arg *a, uint32_t req_len, const char **str_out)
+{
+	const char *s;
+
+	if (a == NULL || a->ptr == NULL || req_len == 0u || (uint64_t)req_len > a->len) {
+		return false;
+	}
+	s = (const char *)a->ptr;
+	if (s[req_len - 1u] != '\0') {
+		return false;
+	}
+	*str_out = s;
+	return true;
+}
+
+static int
+frpc_dispatch_remotectl(struct rw_frpc_rev_stats *stats, uint32_t sc, struct rw_frpc_arg *args)
+{
+	uint32_t mid = RW_FRPC_SC_METHOD(sc);
+	uint32_t inb = RW_FRPC_SC_INBUFS(sc);
+	uint32_t outb = RW_FRPC_SC_OUTBUFS(sc);
+
+	if (stats != NULL) {
+		stats->remotectl_calls++;
+	}
+	if (mid == 0u) {
+		/* apps_remotectl_open(name, &handle, dlerr, dlerrLen, &dl_nErr) */
+		const uint8_t *pin;
+		uint8_t *pout;
+		const char *name = NULL;
+		uint32_t name_len, dlerr_len;
+		uint32_t h = 0u;
+		int32_t dl_err = RW_AEE_SUCCESS;
+
+		if (inb != 2u || outb != 2u || args[0].len < 8u || args[2].len < 8u) {
+			return RW_AEE_EBADPARM;
+		}
+		pin = (const uint8_t *)args[0].ptr;
+		pout = (uint8_t *)args[2].ptr;
+		name_len = rd_le32(pin + 0u);
+		dlerr_len = rd_le32(pin + 4u);
+		if (!frpc_arg_cstr(&args[1], name_len, &name) || (uint64_t)dlerr_len > args[3].len) {
+			return RW_AEE_EBADPARM;
+		}
+		if (stats != NULL) {
+			rw_copy_str(stats->last_mod_open, name, sizeof(stats->last_mod_open));
+		}
+		if (rw_find_substr(name, "apps_std") != NULL) {
+			h = RW_FRPC_H_APPS_STD;
+		} else if (rw_find_substr(name, "apps_mem") != NULL) {
+			h = RW_FRPC_H_APPS_MEM;
+		} else if (rw_find_substr(name, "adspmsgd_apps") != NULL) {
+			h = RW_FRPC_H_ADSPMSGD;
+		} else {
+			dl_err = RW_AEE_ENOSUCHMOD;
+			if (stats != NULL) {
+				rw_copy_str(stats->last_unknown_mod, name, sizeof(stats->last_unknown_mod));
+			}
+			if (dlerr_len > 0u && args[3].ptr != NULL) {
+				rw_copy_str((char *)args[3].ptr, "not found", dlerr_len);
+			}
+		}
+		wr_le32(pout + 0u, h);
+		wr_le32(pout + 4u, (uint32_t)dl_err);
+		return RW_AEE_SUCCESS;
+	}
+	if (mid == 1u) {
+		/* apps_remotectl_close(handle, dlerr, dlerrLen, &dl_nErr) */
+		if (inb != 1u || outb != 2u || args[0].len < 8u || args[1].len < 4u) {
+			return RW_AEE_EBADPARM;
+		}
+		wr_le32((uint8_t *)args[1].ptr, 0u);
+		return RW_AEE_SUCCESS;
+	}
+	return RW_AEE_EUNSUPPORTED;
+}
+
+static const char *const kRegSearchDirs[4] = {
+	"/vendor/etc/sensors",
+	"/vendor/etc/sensors/config",
+	"/mnt/vendor/persist/sensors/registry",
+	"/mnt/vendor/persist/sensors/registry/registry",
+};
+
+static int
+frpc_apps_std_open_search(struct rw_regfs *vfs, const char *name, const char *mode, int32_t *fd_out)
+{
+	char full[224];
+	int rc;
+
+	if (name == NULL || mode == NULL || fd_out == NULL) {
+		return RW_LIN_EINVAL;
+	}
+	rc = rw_regfs_fopen(vfs, name, mode, fd_out);
+	if (rc == 0 || name[0] == '/') {
+		return rc;
+	}
+	for (unsigned i = 0u; i < 4u; i++) {
+		size_t dl = strlen(kRegSearchDirs[i]);
+		size_t nl = strlen(name);
+		if (dl + 1u + nl + 1u <= sizeof(full)) {
+			memcpy(full, kRegSearchDirs[i], dl);
+			full[dl] = '/';
+			memcpy(full + dl + 1u, name, nl + 1u);
+			rc = rw_regfs_fopen(vfs, full, mode, fd_out);
+			if (rc == 0) {
+				return 0;
+			}
+		}
+	}
+	return RW_LIN_ENOENT;
+}
+
+static int
+frpc_apps_std_stat_search(struct rw_regfs *vfs, const char *name, struct rw_apps_std_stat *st_out)
+{
+	char full[224];
+	int rc;
+
+	if (name == NULL || st_out == NULL) {
+		return RW_LIN_EINVAL;
+	}
+	rc = rw_regfs_stat(vfs, name, st_out);
+	if (rc == 0 || name[0] == '/') {
+		return rc;
+	}
+	for (unsigned i = 0u; i < 4u; i++) {
+		size_t dl = strlen(kRegSearchDirs[i]);
+		size_t nl = strlen(name);
+		if (dl + 1u + nl + 1u <= sizeof(full)) {
+			memcpy(full, kRegSearchDirs[i], dl);
+			full[dl] = '/';
+			memcpy(full + dl + 1u, name, nl + 1u);
+			rc = rw_regfs_stat(vfs, full, st_out);
+			if (rc == 0) {
+				return 0;
+			}
+		}
+	}
+	return RW_LIN_ENOENT;
+}
+
+static void
+frpc_pack_stat(uint8_t *dst, const struct rw_apps_std_stat *st)
+{
+	wr_le64(dst +  0u, st->tsz);
+	wr_le64(dst +  8u, st->dev);
+	wr_le64(dst + 16u, st->ino);
+	wr_le32(dst + 24u, st->mode);
+	wr_le32(dst + 28u, st->nlink);
+	wr_le64(dst + 32u, st->rdev);
+	wr_le64(dst + 40u, st->size);
+	wr_le64(dst + 48u, (uint64_t)st->atime);
+	wr_le64(dst + 56u, (uint64_t)st->atimensec);
+	wr_le64(dst + 64u, (uint64_t)st->mtime);
+	wr_le64(dst + 72u, (uint64_t)st->mtimensec);
+	wr_le64(dst + 80u, (uint64_t)st->ctime);
+	wr_le64(dst + 88u, (uint64_t)st->ctimensec);
+}
+
+static int
+frpc_dispatch_apps_std(struct rw_regfs *vfs, struct rw_frpc_rev_stats *stats,
+    uint32_t sc, struct rw_frpc_arg *args)
+{
+	uint32_t mid = RW_FRPC_SC_METHOD(sc);
+	uint32_t inb = RW_FRPC_SC_INBUFS(sc);
+	uint32_t outb = RW_FRPC_SC_OUTBUFS(sc);
+	const uint8_t *pin;
+	uint8_t *pout;
+
+	if (stats != NULL) {
+		stats->apps_std_calls++;
+	}
+	if (vfs == NULL || inb < 1u || args[0].ptr == NULL) {
+		return RW_AEE_EBADPARM;
+	}
+	pin = (const uint8_t *)args[0].ptr;
+	pout = (outb >= 1u) ? (uint8_t *)args[inb].ptr : NULL;
+
+	/* Extended method trampoline for methods >= 31 (fastrpc_apps_std_skel.c L1440) */
+	if (mid == 31u) {
+		uint32_t ext_mid;
+		if (args[0].len < 4u) {
+			return RW_AEE_EBADPARM;
+		}
+		ext_mid = rd_le32(pin + 0u);
+		if (ext_mid == 31u) {
+			/* apps_std_stat(name, &stat): in=2, out=1, primIn[0]=31, primIn[1]=nameLen, primROut=96B */
+			const char *name = NULL;
+			struct rw_apps_std_stat st;
+			int rc;
+			if (inb != 2u || outb != 1u || args[0].len < 8u || args[2].len < 96u || pout == NULL) {
+				return RW_AEE_EBADPARM;
+			}
+			if (!frpc_arg_cstr(&args[1], rd_le32(pin + 4u), &name)) {
+				return RW_AEE_EBADPARM;
+			}
+			rc = frpc_apps_std_stat_search(vfs, name, &st);
+			if (rc == 0) {
+				frpc_pack_stat(pout, &st);
+			}
+			return rc;
+		}
+		if (ext_mid == 32u) {
+			/* apps_std_ftrunc(sin, offset): in=1, out=0, primIn[0]=32, primIn[1]=sin, primIn[2]=off */
+			if (inb != 1u || outb != 0u || args[0].len < 12u) {
+				return RW_AEE_EBADPARM;
+			}
+			return rw_regfs_ftrunc(vfs, (int32_t)rd_le32(pin + 4u), (int32_t)rd_le32(pin + 8u));
+		}
+		if (ext_mid == 33u) {
+			/* apps_std_frename(old, new): in=3, out=0, primIn[0]=33, primIn[1]=oldLen, primIn[2]=newLen */
+			const char *oldp = NULL, *newp = NULL;
+			if (inb != 3u || outb != 0u || args[0].len < 12u) {
+				return RW_AEE_EBADPARM;
+			}
+			if (!frpc_arg_cstr(&args[1], rd_le32(pin + 4u), &oldp) ||
+			    !frpc_arg_cstr(&args[2], rd_le32(pin + 8u), &newp)) {
+				return RW_AEE_EBADPARM;
+			}
+			return rw_regfs_rename(vfs, oldp, newp);
+		}
+		/* 34=fopen_fd, 35=fclose_fd, 36=fopen_with_env_fd -> fallback to standard fopen/fread */
+		return RW_AEE_EUNSUPPORTED;
+	}
+
+	switch (mid) {
+	case 0u: { /* fopen(name, mode, &psout) */
+		const char *name = NULL, *mode = NULL;
+		int32_t fd = -1;
+		int rc;
+		if (inb != 3u || outb != 1u || args[0].len < 8u || args[3].len < 4u || pout == NULL) {
+			return RW_AEE_EBADPARM;
+		}
+		if (!frpc_arg_cstr(&args[1], rd_le32(pin + 0u), &name) ||
+		    !frpc_arg_cstr(&args[2], rd_le32(pin + 4u), &mode)) {
+			return RW_AEE_EBADPARM;
+		}
+		rc = rw_regfs_fopen(vfs, name, mode, &fd);
+		if (rc == 0) {
+			wr_le32(pout, (uint32_t)fd);
+		}
+		return rc;
+	}
+	case 1u: { /* freopen(sin, name, mode, &psout) */
+		const char *name = NULL, *mode = NULL;
+		int32_t fd = -1;
+		int rc;
+		if (inb != 3u || outb != 1u || args[0].len < 12u || args[3].len < 4u || pout == NULL) {
+			return RW_AEE_EBADPARM;
+		}
+		if (!frpc_arg_cstr(&args[1], rd_le32(pin + 4u), &name) ||
+		    !frpc_arg_cstr(&args[2], rd_le32(pin + 8u), &mode)) {
+			return RW_AEE_EBADPARM;
+		}
+		(void)rw_regfs_fclose(vfs, (int32_t)rd_le32(pin + 0u));
+		rc = rw_regfs_fopen(vfs, name, mode, &fd);
+		if (rc == 0) {
+			wr_le32(pout, (uint32_t)fd);
+		}
+		return rc;
+	}
+	case 2u: /* fflush(sin) */
+	case 23u: { /* fsync(sin) */
+		int32_t pos = 0;
+		if (inb != 1u || outb != 0u || args[0].len < 4u) {
+			return RW_AEE_EBADPARM;
+		}
+		return rw_regfs_ftell(vfs, (int32_t)rd_le32(pin + 0u), &pos);
+	}
+	case 3u: { /* fclose(sin) */
+		if (inb != 1u || outb != 0u || args[0].len < 4u) {
+			return RW_AEE_EBADPARM;
+		}
+		return rw_regfs_fclose(vfs, (int32_t)rd_le32(pin + 0u));
+	}
+	case 4u: { /* fread(sin, buf, bufLen, &bytesRead, &bEOF) */
+		uint32_t blen, nread = 0u;
+		int32_t eof = 0;
+		int rc;
+		if (inb != 1u || outb != 2u || args[0].len < 8u || args[1].len < 8u || pout == NULL) {
+			return RW_AEE_EBADPARM;
+		}
+		blen = rd_le32(pin + 4u);
+		if ((uint64_t)blen > args[2].len) {
+			return RW_AEE_EBADPARM;
+		}
+		rc = rw_regfs_fread(vfs, (int32_t)rd_le32(pin + 0u), (uint8_t *)args[2].ptr,
+		    blen, &nread, &eof);
+		if (rc == 0) {
+			wr_le32(pout + 0u, nread);
+			wr_le32(pout + 4u, (uint32_t)eof);
+		}
+		return rc;
+	}
+	case 5u: { /* fwrite(sin, buf, bufLen, &bytesWritten, &bEOF) */
+		uint32_t blen, nwr = 0u;
+		int32_t eof = 0;
+		int rc;
+		if (inb != 2u || outb != 1u || args[0].len < 8u || args[2].len < 8u || pout == NULL) {
+			return RW_AEE_EBADPARM;
+		}
+		blen = rd_le32(pin + 4u);
+		if ((uint64_t)blen > args[1].len) {
+			return RW_AEE_EBADPARM;
+		}
+		rc = rw_regfs_fwrite(vfs, (int32_t)rd_le32(pin + 0u), (const uint8_t *)args[1].ptr,
+		    blen, &nwr, &eof);
+		if (rc == 0) {
+			wr_le32(pout + 0u, nwr);
+			wr_le32(pout + 4u, (uint32_t)eof);
+		}
+		return rc;
+	}
+	case 6u: { /* fgetpos(sin, pos, posLen, &posLenReq) */
+		int32_t pos = 0;
+		uint32_t plen;
+		int rc;
+		if (inb != 1u || outb != 2u || args[0].len < 8u || args[1].len < 4u || pout == NULL) {
+			return RW_AEE_EBADPARM;
+		}
+		plen = rd_le32(pin + 4u);
+		if ((uint64_t)plen > args[2].len) {
+			return RW_AEE_EBADPARM;
+		}
+		rc = rw_regfs_ftell(vfs, (int32_t)rd_le32(pin + 0u), &pos);
+		if (rc == 0) {
+			uint8_t tmp[8];
+			wr_le64(tmp, (uint64_t)(uint32_t)pos);
+			if (plen > 0u && args[2].ptr != NULL) {
+				memcpy(args[2].ptr, tmp, (plen < 8u) ? plen : 8u);
+			}
+			wr_le32(pout, 8u);
+		}
+		return rc;
+	}
+	case 7u: { /* fsetpos(sin, pos, posLen) */
+		uint32_t plen;
+		uint64_t pval;
+		if (inb != 2u || outb != 0u || args[0].len < 8u) {
+			return RW_AEE_EBADPARM;
+		}
+		plen = rd_le32(pin + 4u);
+		if (plen != 8u || args[1].len < 8u || args[1].ptr == NULL) {
+			return RW_LIN_EBADF;
+		}
+		pval = rd_le64((const uint8_t *)args[1].ptr);
+		if (pval > 0x7FFFFFFFULL) {
+			return RW_LIN_EINVAL;
+		}
+		return rw_regfs_fseek(vfs, (int32_t)rd_le32(pin + 0u), (int32_t)pval, 0);
+	}
+	case 8u: { /* ftell(sin, &pos) */
+		int32_t pos = 0;
+		int rc;
+		if (inb != 1u || outb != 1u || args[0].len < 4u || args[1].len < 4u || pout == NULL) {
+			return RW_AEE_EBADPARM;
+		}
+		rc = rw_regfs_ftell(vfs, (int32_t)rd_le32(pin + 0u), &pos);
+		if (rc == 0) {
+			wr_le32(pout, (uint32_t)pos);
+		}
+		return rc;
+	}
+	case 9u: { /* fseek(sin, offset, whence) */
+		if (inb != 1u || outb != 0u || args[0].len < 12u) {
+			return RW_AEE_EBADPARM;
+		}
+		return rw_regfs_fseek(vfs, (int32_t)rd_le32(pin + 0u),
+		    (int32_t)rd_le32(pin + 4u), (int32_t)rd_le32(pin + 8u));
+	}
+	case 10u: { /* flen(sin, &len64) */
+		uint64_t fl = 0ULL;
+		int rc;
+		if (inb != 1u || outb != 1u || args[0].len < 4u || args[1].len < 8u || pout == NULL) {
+			return RW_AEE_EBADPARM;
+		}
+		rc = rw_regfs_flen(vfs, (int32_t)rd_le32(pin + 0u), &fl);
+		if (rc == 0) {
+			wr_le64(pout, fl);
+		}
+		return rc;
+	}
+	case 11u: { /* rewind(sin) */
+		if (inb != 1u || outb != 0u || args[0].len < 4u) {
+			return RW_AEE_EBADPARM;
+		}
+		return rw_regfs_fseek(vfs, (int32_t)rd_le32(pin + 0u), 0, 0);
+	}
+	case 12u: { /* feof(sin, &bEOF) */
+		int32_t eof = 0;
+		int rc;
+		if (inb != 1u || outb != 1u || args[0].len < 4u || args[1].len < 4u || pout == NULL) {
+			return RW_AEE_EBADPARM;
+		}
+		rc = rw_regfs_feof(vfs, (int32_t)rd_le32(pin + 0u), &eof);
+		if (rc == 0) {
+			wr_le32(pout, (uint32_t)eof);
+		}
+		return rc;
+	}
+	case 13u: { /* ferror(sin, &err) */
+		int32_t pos = 0;
+		int rc;
+		if (inb != 1u || outb != 1u || args[0].len < 4u || args[1].len < 4u || pout == NULL) {
+			return RW_AEE_EBADPARM;
+		}
+		rc = rw_regfs_ftell(vfs, (int32_t)rd_le32(pin + 0u), &pos);
+		if (rc == 0) {
+			wr_le32(pout, 0u);
+		}
+		return rc;
+	}
+	case 14u: { /* clearerr(sin) */
+		int32_t eof = 0;
+		if (inb != 1u || outb != 0u || args[0].len < 4u) {
+			return RW_AEE_EBADPARM;
+		}
+		return rw_regfs_feof(vfs, (int32_t)rd_le32(pin + 0u), &eof);
+	}
+	case 15u: /* print_string(str) */
+	case 18u: /* unsetenv(name) */
+	case 30u: /* rmdir(name) */
+		return (inb == 2u && outb == 0u && args[0].len >= 4u) ? 0 : RW_AEE_EBADPARM;
+	case 16u: { /* getenv(name, val, valLen, &valLenReq) */
+		const char *name = NULL;
+		const char *val = NULL;
+		uint32_t vlen;
+		if (inb != 2u || outb != 2u || args[0].len < 8u || args[2].len < 4u || pout == NULL) {
+			return RW_AEE_EBADPARM;
+		}
+		vlen = rd_le32(pin + 4u);
+		if (!frpc_arg_cstr(&args[1], rd_le32(pin + 0u), &name) || (uint64_t)vlen > args[3].len) {
+			return RW_AEE_EBADPARM;
+		}
+		if (strcmp(name, "ADSP_LIBRARY_PATH") == 0 || strcmp(name, "DSP_LIBRARY_PATH") == 0) {
+			val = "/vendor/etc/sensors;/vendor/etc/sensors/config;/mnt/vendor/persist/sensors/registry";
+		} else {
+			return RW_LIN_ENOENT;
+		}
+		uint32_t req = (uint32_t)strlen(val) + 1u;
+		wr_le32(pout, req);
+		if (vlen > 0u && args[3].ptr != NULL) {
+			rw_copy_str((char *)args[3].ptr, val, (vlen < req) ? vlen : req);
+		}
+		return 0;
+	}
+	case 17u: /* setenv(name, val, override) */
+		return (inb == 3u && outb == 0u && args[0].len >= 12u) ? 0 : RW_AEE_EBADPARM;
+	case 19u: { /* fopen_with_env(env, delim, name, mode, &psout) */
+		const char *env = NULL, *delim = NULL, *name = NULL, *mode = NULL;
+		int32_t fd = -1;
+		int rc;
+		if (inb != 5u || outb != 1u || args[0].len < 16u || args[5].len < 4u || pout == NULL) {
+			return RW_AEE_EBADPARM;
+		}
+		if (!frpc_arg_cstr(&args[1], rd_le32(pin + 0u), &env) ||
+		    !frpc_arg_cstr(&args[2], rd_le32(pin + 4u), &delim) ||
+		    !frpc_arg_cstr(&args[3], rd_le32(pin + 8u), &name) ||
+		    !frpc_arg_cstr(&args[4], rd_le32(pin + 12u), &mode)) {
+			return RW_AEE_EBADPARM;
+		}
+		(void)env;
+		(void)delim;
+		rc = frpc_apps_std_open_search(vfs, name, mode, &fd);
+		if (rc == 0) {
+			wr_le32(pout, (uint32_t)fd);
+		}
+		return rc;
+	}
+	case 20u: { /* fgets(sin, buf, bufLen, &bEOF) */
+		uint32_t blen;
+		int32_t eof = 0;
+		int rc;
+		if (inb != 1u || outb != 2u || args[0].len < 8u || args[1].len < 4u || pout == NULL) {
+			return RW_AEE_EBADPARM;
+		}
+		blen = rd_le32(pin + 4u);
+		if ((uint64_t)blen > args[2].len) {
+			return RW_AEE_EBADPARM;
+		}
+		rc = rw_regfs_fgets(vfs, (int32_t)rd_le32(pin + 0u), (uint8_t *)args[2].ptr, blen, &eof);
+		if (rc == 0) {
+			wr_le32(pout, (uint32_t)eof);
+		}
+		return rc;
+	}
+	case 21u: { /* get_search_paths_with_env(env, delim, paths[], pathsLen, &numPaths, &maxPathLen) */
+		uint32_t plen, max_pl = 0u;
+		const uint8_t *caps_buf;
+		if (inb < 4u || outb < 1u || args[0].len < 12u || args[inb].len < 6u || pout == NULL) {
+			return RW_AEE_EBADPARM;
+		}
+		plen = rd_le32(pin + 8u);
+		if ((uint64_t)plen * 4ULL > args[3].len || plen > outb - 1u) {
+			return RW_AEE_EBADPARM;
+		}
+		caps_buf = (const uint8_t *)args[3].ptr;
+		for (uint32_t i = 0u; i < 3u; i++) {
+			uint32_t slen = (uint32_t)strlen(kRegSearchDirs[i]) + 1u;
+			if (slen > max_pl) {
+				max_pl = slen;
+			}
+			if (i < plen && caps_buf != NULL && args[inb + 1u + i].ptr != NULL) {
+				uint32_t cap_i = rd_le32(caps_buf + (size_t)i * 4u);
+				if ((uint64_t)cap_i > args[inb + 1u + i].len) {
+					cap_i = (uint32_t)args[inb + 1u + i].len;
+				}
+				if (cap_i > 0u) {
+					rw_copy_str((char *)args[inb + 1u + i].ptr, kRegSearchDirs[i], cap_i);
+				}
+			}
+		}
+		wr_le32(pout + 0u, 3u);
+		wr_le16(pout + 4u, (uint16_t)max_pl);
+		return 0;
+	}
+	case 22u: { /* fileExists(path, &exists) */
+		const char *path = NULL;
+		uint8_t exists = 0u;
+		int rc;
+		if (inb != 2u || outb != 1u || args[0].len < 4u || args[2].len < 1u || pout == NULL) {
+			return RW_AEE_EBADPARM;
+		}
+		if (!frpc_arg_cstr(&args[1], rd_le32(pin + 0u), &path)) {
+			return RW_AEE_EBADPARM;
+		}
+		rc = rw_regfs_file_exists(vfs, path, &exists);
+		if (rc == 0) {
+			pout[0] = exists;
+		}
+		return rc;
+	}
+	case 24u: { /* fremove(name) */
+		const char *name = NULL;
+		if (inb != 2u || outb != 0u || args[0].len < 4u ||
+		    !frpc_arg_cstr(&args[1], rd_le32(pin + 0u), &name)) {
+			return RW_AEE_EBADPARM;
+		}
+		return rw_regfs_remove(vfs, name);
+	}
+	case 25u: /* fdopen_decrypt */
+		return RW_AEE_EUNSUPPORTED;
+	case 26u: { /* opendir(name, &dir) */
+		const char *name = NULL;
+		uint64_t dh = 0ULL;
+		int rc;
+		if (inb != 2u || outb != 1u || args[0].len < 4u || args[2].len < 8u || pout == NULL) {
+			return RW_AEE_EBADPARM;
+		}
+		if (!frpc_arg_cstr(&args[1], rd_le32(pin + 0u), &name)) {
+			return RW_AEE_EBADPARM;
+		}
+		rc = rw_regfs_opendir(vfs, name, &dh);
+		if (rc == 0) {
+			wr_le64(pout, dh);
+		}
+		return rc;
+	}
+	case 27u: { /* closedir(&dir) */
+		if (inb != 1u || outb != 0u || args[0].len < 8u) {
+			return RW_AEE_EBADPARM;
+		}
+		return rw_regfs_closedir(vfs, rd_le64(pin));
+	}
+	case 28u: { /* readdir(&dir, &dirent, &bEOF) */
+		int32_t ino = 0, eof = 1;
+		char ename[255];
+		int rc;
+		if (inb != 1u || outb != 1u || args[0].len < 8u || args[1].len < 264u || pout == NULL) {
+			return RW_AEE_EBADPARM;
+		}
+		rc = rw_regfs_readdir(vfs, rd_le64(pin), &ino, ename, &eof);
+		if (rc == 0) {
+			memset(pout, 0, 264u);
+			wr_le32(pout + 0u, (uint32_t)ino);
+			memcpy(pout + 4u, ename, 255u);
+			wr_le32(pout + 260u, (uint32_t)eof);
+		}
+		return rc;
+	}
+	case 29u: { /* mkdir(name, mode) */
+		const char *name = NULL;
+		if (inb != 2u || outb != 0u || args[0].len < 8u ||
+		    !frpc_arg_cstr(&args[1], rd_le32(pin + 0u), &name)) {
+			return RW_AEE_EBADPARM;
+		}
+		return rw_regfs_mkdir(vfs, name, (int32_t)rd_le32(pin + 4u));
+	}
+	default:
+		return RW_AEE_EUNSUPPORTED;
+	}
+}
+
+int
+rw_frpc_dispatch_rev(struct rw_regfs *vfs, struct rw_frpc_rev_stats *stats,
+    uint32_t handle, uint32_t sc, const uint8_t *in_buf, size_t in_len,
+    uint8_t *out_buf, size_t out_cap, size_t *out_len_out)
+{
+	struct rw_frpc_arg args[RW_FRPC_MAX_ARGS];
+	int rc;
+
+	if (out_len_out != NULL) {
+		*out_len_out = 0u;
+	}
+	if (stats != NULL) {
+		stats->rev_total++;
+	}
+	rc = rw_frpc_sbuf_unpack_in(in_buf, in_len, sc, args, RW_FRPC_MAX_ARGS);
+	if (rc != 0) {
+		return rc;
+	}
+	rc = rw_frpc_sbuf_pack_out_prepare(out_buf, out_cap, sc, args, RW_FRPC_MAX_ARGS, out_len_out);
+	if (rc != 0) {
+		return rc;
+	}
+
+	switch (handle) {
+	case RW_FRPC_H_REMOTECTL:
+		return frpc_dispatch_remotectl(stats, sc, args);
+	case RW_FRPC_H_APPS_STD:
+		return frpc_dispatch_apps_std(vfs, stats, sc, args);
+	case RW_FRPC_H_APPS_MEM:
+		if (stats != NULL) {
+			stats->apps_mem_calls++;
+		}
+		return RW_AEE_EUNSUPPORTED;
+	case RW_FRPC_H_ADSPMSGD:
+		if (stats != NULL) {
+			stats->adspmsgd_calls++;
+		}
+		return RW_AEE_SUCCESS;
+	default:
+		if (stats != NULL) {
+			stats->unknown_calls++;
+		}
+		return RW_AEE_ENOSUCHMOD;
+	}
+}
+
+/* ========================================================================== *
+ * Section 8: XNU Kernel Driver Runtime (FastRPC + Stage 1 + Stage 2 + devfs) *
  * ========================================================================== */
 
 #ifdef KERNEL
 
 #define SENSOR_RING_SIZE        64u             /* power of two, static BSS */
 #define SENSOR_PROBE_WAIT_MS    400u            /* per-request SUID/ATTR response budget */
+
+/* APPS SMMU (SM8750 compute-cb@3: iommus = <0x1003 0x80>, <0x1043 0x20>) */
+#define RW_APPS_SMMU_PHYS       0x15000000UL
+#define RW_APPS_SMMU_SIZE       0x100000UL
+#define RW_SMMU_IDR0            0x20u
+#define RW_SMMU_IDR1            0x24u
+#define RW_SMMU_SMR(n)          (0x800u + 4u * (n))
+#define RW_SMMU_S2CR(n)         (0xC00u + 4u * (n))
+#define RW_SMMU_CBAR(n)         (0x1000u + 4u * (n))
+#define RW_SMMU_CBA2R(n)        (0x1800u + 4u * (n))
+#define RW_SMMU_SMR_VALID       (1u << 31)
+
+/* Free < 4 GiB lowdma window: [+1.5 MiB .. +1.75 MiB), clear of Audio/ADSP-PIL/Modem/Wi-Fi */
+#define RW_FRPC_LOWDMA_OFF      0x180000ULL
+#define RW_FRPC_LOWDMA_SPAN     0x30000u        /* 192 KiB total */
+#define RW_FRPC_SLOT0_OFF       0x00000u        /* 64 KiB control slot */
+#define RW_FRPC_SLOT0_STAGE     32768u
+#define RW_FRPC_SLOT1_OFF       0x10000u        /* 128 KiB listener slot */
+#define RW_FRPC_SLOT1_STAGE     98304u
+#define RW_FRPC_LISTENER_BUFSZ  32768u
+#define RW_FRPC_DMA_SID         3ULL            /* SM8750 ADSP compute-cb@3 */
+#define RW_FRPC_CLIENT_ID       1
+#define RW_FRPC_TID_CTRL        101
+#define RW_FRPC_TID_LISTENER    102
 
 static const char *const kSensorTypes[RW_SENSOR_COUNT] = {
 	[RW_SENSOR_ACCEL] = "accel",
@@ -1551,8 +4152,52 @@ struct rw_sensor_slot {
 	uint32_t                active_rate_mhz;
 };
 
+struct sensors_frpc_slot {
+	bool                    in_use;
+	bool                    done;
+	uint64_t                ctx;
+	int32_t                 retval;
+	uint64_t                pa;
+	vm_offset_t             va;
+	uint32_t                dma_cap;
+	uint8_t                *stage;
+	uint32_t                stage_cap;
+};
+
 static LCK_GRP_DECLARE(sensors_lck_grp, "nx789j-sensors");
 static LCK_MTX_DECLARE(sensors_lock, &sensors_lck_grp);
+static LCK_MTX_DECLARE(frpc_lock, &sensors_lck_grp);
+
+/* Static BSS backing for RO ext4, virtual VFS, and FastRPC staging (0 B Mach-O image bloat) */
+static struct rw_ext4_fs g_ext4;
+static struct rw_regfs   g_regfs;
+static uint8_t           g_frpc_stage0[RW_FRPC_SLOT0_STAGE];
+static uint8_t           g_frpc_stage1[RW_FRPC_SLOT1_STAGE];
+static uint8_t           g_frpc_inbuf[RW_FRPC_LISTENER_BUFSZ];
+static uint8_t           g_frpc_outbuf[RW_FRPC_LISTENER_BUFSZ];
+
+static struct {
+	bool                     enabled;
+	bool                     smmu_ok;
+	bool                     attached;
+	bool                     listener_running;
+	bool                     listener_ready;
+	bool                     registered;
+	bool                     domain_api;
+	vm_offset_t              smmu_va;
+	uint64_t                 dma_pa;
+	vm_offset_t              dma_va;
+	uint32_t                 seq;
+	int32_t                  attach_rc;
+	int32_t                  init2_rc;
+	int32_t                  reg_rc;
+	uint32_t                 rx_rsp;
+	uint32_t                 rx_pd_notify;
+	uint32_t                 rx_unmatched;
+	char                     state[16];     /* off/init/no_ch/no_dma/no_smmu/att_err/running/stopped */
+	struct sensors_frpc_slot slot[2];
+	struct rw_frpc_rev_stats rev_stats;
+} g_frpc;
 
 /* All driver state in __bss (0 B binary bloat, zero dynamic allocation) */
 static struct {
@@ -2233,12 +4878,699 @@ static const struct cdevsw sensors_cdevsw = {
 	.d_select = eno_select, .d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
 };
 
+/* ---- FastRPC sensorspd Reverse-RPC bridge (SMMU bypass + lowdma + RO persist) ---- */
+
+static inline uint32_t
+smmu_rd32(vm_offset_t addr)
+{
+	return *(volatile uint32_t *)addr;
+}
+
+static inline void
+smmu_wr32(vm_offset_t addr, uint32_t v)
+{
+	*(volatile uint32_t *)addr = v;
+	__builtin_arm_dsb(0xf);
+}
+
+/*
+ * Safe volatile Device-GRE copy helpers (lowdma outside Wi-Fi normal_nc window is Device-GRE;
+ * never call memset/bzero/memcpy directly on ml_io_map_wcomb VA to avoid DC ZVA alignment faults).
+ */
+static void
+frpc_copy_to_io(vm_offset_t dst_va, const uint8_t *src, size_t len)
+{
+	volatile uint64_t *d64 = (volatile uint64_t *)dst_va;
+	size_t off = 0u;
+
+	while (off + 8u <= len) {
+		uint64_t w = rd_le64(src + off);
+		*d64++ = w;
+		off += 8u;
+	}
+	while (off < len) {
+		*(volatile uint8_t *)(dst_va + off) = src[off];
+		off++;
+	}
+	__builtin_arm_dsb(0xf);
+}
+
+static void
+frpc_copy_from_io(uint8_t *dst, vm_offset_t src_va, size_t len)
+{
+	volatile uint64_t *s64 = (volatile uint64_t *)src_va;
+	size_t off = 0u;
+
+	__builtin_arm_dsb(0xf);
+	while (off + 8u <= len) {
+		uint64_t w = *s64++;
+		wr_le64(dst + off, w);
+		off += 8u;
+	}
+	while (off < len) {
+		dst[off] = *(volatile uint8_t *)(src_va + off);
+		off++;
+	}
+}
+
+static int
+sensors_persist_ufs_read(__unused void *ctx, uint64_t off, void *buf, uint64_t len)
+{
+	return redwood_ufs_read_named("persist", off, buf, len);
+}
+
+static bool
+sensors_smmu_setup_bypass(void)
+{
+	/* SM8750 sm8750.dtsi compute-cb@3: iommus = <&apps_smmu 0x1003 0x80>, <&apps_smmu 0x1043 0x20> */
+	static const uint32_t kSids[4] = { 0x1003u, 0x1083u, 0x1043u, 0x1063u };
+	uint32_t idr0, idr1, count, banks, pages, bank, cb_off;
+
+	if (g_frpc.smmu_ok) {
+		return true;
+	}
+	if (g_frpc.smmu_va == 0) {
+		g_frpc.smmu_va = ml_io_map(RW_APPS_SMMU_PHYS, RW_APPS_SMMU_SIZE);
+		if (g_frpc.smmu_va == 0) {
+			sensors_say("sensors: FastRPC SMMU map failed\n");
+			return false;
+		}
+	}
+
+	lck_mtx_lock(&redwood_smmu_lock);
+	idr0 = smmu_rd32(g_frpc.smmu_va + RW_SMMU_IDR0);
+	idr1 = smmu_rd32(g_frpc.smmu_va + RW_SMMU_IDR1);
+	count = idr0 & 0xFFu;
+	banks = idr1 & 0xFFu;
+	pages = 1u << (((idr1 >> 28) & 7u) + 1u);
+	if (count > 128u) {
+		count = 128u;
+	}
+	if ((idr1 >> 31) != 0u || banks < 2u || pages > 128u ||
+	    (uint64_t)(pages + banks) * 0x1000ULL > RW_APPS_SMMU_SIZE) {
+		lck_mtx_unlock(&redwood_smmu_lock);
+		sensors_say("sensors: FastRPC unsupported SMMU geometry (%#x/%#x)\n", idr0, idr1);
+		return false;
+	}
+
+	bank = banks - 1u;
+	cb_off = (pages + bank) * 0x1000u;
+	if ((smmu_rd32(g_frpc.smmu_va + cb_off) & 1u) != 0u) {
+		lck_mtx_unlock(&redwood_smmu_lock);
+		sensors_say("sensors: FastRPC SMMU last CB[%u] translating; refusing\n", bank);
+		return false;
+	}
+	if (smmu_rd32(g_frpc.smmu_va + cb_off) != 0u ||
+	    smmu_rd32(g_frpc.smmu_va + RW_SMMU_CBAR(bank)) != 0x10000u ||
+	    smmu_rd32(g_frpc.smmu_va + RW_SMMU_CBA2R(bank)) != 1u) {
+		smmu_wr32(g_frpc.smmu_va + cb_off, 0u);
+		smmu_wr32(g_frpc.smmu_va + RW_SMMU_CBA2R(bank), 1u);
+		smmu_wr32(g_frpc.smmu_va + RW_SMMU_CBAR(bank), 0x10000u);
+	}
+	if (smmu_rd32(g_frpc.smmu_va + cb_off) != 0u ||
+	    smmu_rd32(g_frpc.smmu_va + RW_SMMU_CBA2R(bank)) != 1u ||
+	    smmu_rd32(g_frpc.smmu_va + RW_SMMU_CBAR(bank)) != 0x10000u) {
+		lck_mtx_unlock(&redwood_smmu_lock);
+		sensors_say("sensors: FastRPC SMMU CB[%u] readback mismatch\n", bank);
+		return false;
+	}
+
+	for (unsigned s = 0u; s < 4u; s++) {
+		uint32_t sid = kSids[s];
+		uint32_t free_slot = ~0u;
+		bool have = false;
+
+		for (uint32_t i = 0u; i < count; i++) {
+			uint32_t smr = smmu_rd32(g_frpc.smmu_va + RW_SMMU_SMR(i));
+			if ((smr & RW_SMMU_SMR_VALID) == 0u) {
+				if (free_slot == ~0u) {
+					free_slot = i;
+				}
+				continue;
+			}
+			uint32_t s2cr = smmu_rd32(g_frpc.smmu_va + RW_SMMU_S2CR(i));
+			uint32_t mask = (smr >> 16) & 0x7FFFu;
+			if ((((smr ^ sid) & 0x7FFFu) & ~mask) == 0u) {
+				if (((s2cr >> 16) & 3u) == 0u && (s2cr & 0xFFu) == bank) {
+					have = true;
+					break;
+				}
+				lck_mtx_unlock(&redwood_smmu_lock);
+				sensors_say("sensors: FastRPC SMMU SID %#x already claimed (SMR[%u]=%#x S2CR=%#x)\n",
+				    sid, i, smr, s2cr);
+				return false;
+			}
+		}
+		if (have) {
+			continue;
+		}
+		if (free_slot == ~0u) {
+			lck_mtx_unlock(&redwood_smmu_lock);
+			sensors_say("sensors: FastRPC SMMU out of SMR slots for SID %#x\n", sid);
+			return false;
+		}
+		/* Never write 0 back to S2CR (CB0 is QHEE/GPU-protected on SM8750) */
+		smmu_wr32(g_frpc.smmu_va + RW_SMMU_S2CR(free_slot), bank);
+		if (smmu_rd32(g_frpc.smmu_va + RW_SMMU_S2CR(free_slot)) != bank) {
+			lck_mtx_unlock(&redwood_smmu_lock);
+			sensors_say("sensors: FastRPC SMMU S2CR[%u] write rejected\n", free_slot);
+			return false;
+		}
+		smmu_wr32(g_frpc.smmu_va + RW_SMMU_SMR(free_slot), RW_SMMU_SMR_VALID | sid);
+		if (smmu_rd32(g_frpc.smmu_va + RW_SMMU_SMR(free_slot)) != (RW_SMMU_SMR_VALID | sid)) {
+			smmu_wr32(g_frpc.smmu_va + RW_SMMU_SMR(free_slot), 0u);
+			lck_mtx_unlock(&redwood_smmu_lock);
+			sensors_say("sensors: FastRPC SMMU SMR[%u] write rejected\n", free_slot);
+			return false;
+		}
+	}
+	lck_mtx_unlock(&redwood_smmu_lock);
+	g_frpc.smmu_ok = true;
+	return true;
+}
+
+static bool
+sensors_dma_setup(void)
+{
+	uint64_t low = 0ULL;
+	uint32_t mb = 128u;
+	uint64_t pa;
+
+	if (g_frpc.dma_va != 0) {
+		return true;
+	}
+	if (!PE_parse_boot_argn("lowdma", &low, sizeof(low)) || low == 0ULL) {
+		return false;
+	}
+	(void)PE_parse_boot_argn("lowdma_mb", &mb, sizeof(mb));
+	if (mb < 4u || mb > 1024u || low + ((uint64_t)mb << 20) > 0x100000000ULL) {
+		return false;
+	}
+	pa = (low + RW_FRPC_LOWDMA_OFF + (uint64_t)PAGE_MASK) & ~(uint64_t)PAGE_MASK;
+	if (pa + (uint64_t)RW_FRPC_LOWDMA_SPAN > low + 0x200000ULL || pa + (uint64_t)RW_FRPC_LOWDMA_SPAN > 0x100000000ULL) {
+		return false;
+	}
+	g_frpc.dma_va = ml_io_map_wcomb((vm_offset_t)pa, RW_FRPC_LOWDMA_SPAN);
+	if (g_frpc.dma_va == 0) {
+		return false;
+	}
+	g_frpc.dma_pa = pa;
+
+	g_frpc.slot[0].pa = pa + RW_FRPC_SLOT0_OFF;
+	g_frpc.slot[0].va = g_frpc.dma_va + RW_FRPC_SLOT0_OFF;
+	g_frpc.slot[0].dma_cap = 0x10000u;
+	g_frpc.slot[0].stage = g_frpc_stage0;
+	g_frpc.slot[0].stage_cap = sizeof(g_frpc_stage0);
+
+	g_frpc.slot[1].pa = pa + RW_FRPC_SLOT1_OFF;
+	g_frpc.slot[1].va = g_frpc.dma_va + RW_FRPC_SLOT1_OFF;
+	g_frpc.slot[1].dma_cap = 0x20000u;
+	g_frpc.slot[1].stage = g_frpc_stage1;
+	g_frpc.slot[1].stage_cap = sizeof(g_frpc_stage1);
+	return true;
+}
+
+/* FastRPC GLINK RX callback (runs in redwood_adsp.c link_thread: never sleep!). */
+static void
+sensors_fastrpc_rx(const uint8_t *data, uint32_t length)
+{
+	uint64_t ctx;
+	int32_t retval;
+
+	if (g_sns.quiesced || data == NULL || length < 12u) {
+		return;
+	}
+	ctx = rd_le64(data + 0u);
+	retval = (int32_t)rd_le32(data + 8u);
+
+	if (ctx == RW_FRPC_PD_NOTIFY_CTX) {
+		lck_mtx_lock(&frpc_lock);
+		g_frpc.rx_pd_notify++;
+		lck_mtx_unlock(&frpc_lock);
+		return;
+	}
+
+	lck_mtx_lock(&frpc_lock);
+	g_frpc.rx_rsp++;
+	bool matched = false;
+	for (unsigned i = 0u; i < 2u; i++) {
+		if (g_frpc.slot[i].in_use && g_frpc.slot[i].ctx == ctx) {
+			g_frpc.slot[i].retval = retval;
+			g_frpc.slot[i].done = true;
+			wakeup(&g_frpc.slot[i]);
+			matched = true;
+			break;
+		}
+	}
+	if (!matched) {
+		g_frpc.rx_unmatched++;
+	}
+	lck_mtx_unlock(&frpc_lock);
+}
+
+/*
+ * Blocking FastRPC invoke on slot_idx (0 = control thread, 1 = listener thread).
+ * timeout_ms == 0 means wait indefinitely until DSP responds or g_sns.stopping becomes true.
+ * Returns 0 on transport success (DSP result stored in *dsp_rc_out), or negative errno on transport fail.
+ */
+static int
+sensors_fastrpc_invoke(unsigned slot_idx, bool kernel_msg, int32_t tid, uint32_t handle,
+    uint32_t sc, struct rw_frpc_arg *args, uint32_t nbufs, uint32_t timeout_ms, int32_t *dsp_rc_out)
+{
+	struct sensors_frpc_slot *sl;
+	uint32_t arg_offs[RW_FRPC_MAX_ARGS];
+	size_t pkt_sz = 0u;
+	uint64_t dma_base, ctx;
+	struct rw_frpc_msg msg;
+	uint64_t deadline = 0ULL;
+	int err;
+
+	if (slot_idx >= 2u || dsp_rc_out == NULL || nbufs > RW_FRPC_MAX_ARGS) {
+		return -EINVAL;
+	}
+	*dsp_rc_out = -1;
+	sl = &g_frpc.slot[slot_idx];
+	if (sl->va == 0 || sl->stage == NULL) {
+		return -ENXIO;
+	}
+
+	dma_base = (RW_FRPC_DMA_SID << 32) | sl->pa;
+	memset(arg_offs, 0, sizeof(arg_offs));
+	if (rw_frpc_pack_invoke_buf(sc, args, nbufs, sl->stage, sl->stage_cap, dma_base,
+	    arg_offs, &pkt_sz) != 0 || pkt_sz > sl->dma_cap) {
+		return -EINVAL;
+	}
+
+	/* Copy packed metadata + inline inbufs into Device-GRE DMA slot */
+	frpc_copy_to_io(sl->va, sl->stage, pkt_sz);
+
+	lck_mtx_lock(&frpc_lock);
+	uint32_t seq = ++g_frpc.seq;
+	if (seq == 0u) {
+		seq = ++g_frpc.seq;
+	}
+	ctx = ((uint64_t)seq << 16) | ((uint64_t)(slot_idx + 1u) << 8) | (uint64_t)RW_FRPC_SENSORS_PD;
+	sl->ctx = ctx;
+	sl->done = false;
+	sl->retval = -1;
+	sl->in_use = true;
+	lck_mtx_unlock(&frpc_lock);
+
+	memset(&msg, 0, sizeof(msg));
+	msg.client_id = kernel_msg ? 0 : RW_FRPC_CLIENT_ID;
+	msg.tid = tid;
+	msg.ctx = ctx;
+	msg.handle = handle;
+	msg.sc = sc;
+	msg.addr = dma_base;
+	msg.size = pkt_sz;
+
+	err = redwood_adsp_fastrpc_send(&msg, (uint32_t)sizeof(msg));
+	if (err != 0) {
+		lck_mtx_lock(&frpc_lock);
+		sl->in_use = false;
+		lck_mtx_unlock(&frpc_lock);
+		return -err;
+	}
+
+	if (timeout_ms != 0u) {
+		deadline = sensors_now_ms() + (uint64_t)timeout_ms;
+	}
+	lck_mtx_lock(&frpc_lock);
+	while (!sl->done && !g_sns.stopping) {
+		struct timespec ts = { .tv_sec = 0, .tv_nsec = 50 * NSEC_PER_MSEC };
+		if (timeout_ms != 0u && sensors_now_ms() >= deadline) {
+			break;
+		}
+		msleep(sl, &frpc_lock, PZERO, "nx789j-frpc", &ts);
+	}
+	bool done = sl->done;
+	int32_t rc = sl->retval;
+	sl->in_use = false;
+	lck_mtx_unlock(&frpc_lock);
+
+	if (!done) {
+		return g_sns.stopping ? -EINTR : -ETIMEDOUT;
+	}
+	*dsp_rc_out = rc;
+
+	/* Copy outbufs back from Device-GRE DMA slot if any */
+	if (RW_FRPC_SC_OUTBUFS(sc) > 0u) {
+		frpc_copy_from_io(sl->stage, sl->va, pkt_sz);
+		if (!rw_frpc_unpack_invoke_buf(sc, args, nbufs, sl->stage, sl->stage_cap, arg_offs)) {
+			return -EIO;
+		}
+	}
+	return 0;
+}
+
+static void
+sensors_fastrpc_listener_thread(__unused void *param, __unused wait_result_t wres)
+{
+	uint32_t l_handle = RW_FRPC_LISTENER1_HANDLE;
+	uint32_t mid_next2 = 6u;
+	uint32_t mid_getin = 7u;
+	bool use_dom = true;
+	int32_t dsp_rc = -1;
+	int trc;
+
+	/* 1. Try domain API adsp_listener1_init2 (handle 7, mid 5), fallback to adsp_listener_init2 (3, 3) */
+	trc = sensors_fastrpc_invoke(1u, false, RW_FRPC_TID_LISTENER, RW_FRPC_LISTENER1_HANDLE,
+	    RW_FRPC_SCALARS(5u, 0u, 0u), NULL, 0u, 3000u, &dsp_rc);
+	if (trc == 0 && ((uint32_t)dsp_rc == RW_DSP_AEE_ENOSUCHMOD || (uint32_t)dsp_rc == RW_DSP_AEE_ERPC)) {
+		use_dom = false;
+		l_handle = RW_FRPC_LISTENER_HANDLE;
+		mid_next2 = 4u;
+		mid_getin = 5u;
+		trc = sensors_fastrpc_invoke(1u, false, RW_FRPC_TID_LISTENER, RW_FRPC_LISTENER_HANDLE,
+		    RW_FRPC_SCALARS(3u, 0u, 0u), NULL, 0u, 3000u, &dsp_rc);
+	}
+
+	lck_mtx_lock(&frpc_lock);
+	g_frpc.init2_rc = (trc == 0) ? dsp_rc : trc;
+	g_frpc.domain_api = use_dom;
+	if (trc != 0 || dsp_rc != 0) {
+		g_frpc.listener_running = false;
+		g_frpc.listener_ready = true;
+		wakeup(&g_frpc);
+		lck_mtx_unlock(&frpc_lock);
+		sensors_say("sensors: FastRPC listener init2 failed (trc=%d dsp=%#x dom=%u)\n",
+		    trc, (unsigned)dsp_rc, use_dom ? 1u : 0u);
+		thread_terminate(current_thread());
+	}
+	g_frpc.listener_ready = true;
+	wakeup(&g_frpc);
+	lck_mtx_unlock(&frpc_lock);
+
+	/* 2. Reverse-RPC service loop (adsp_listener[1]_next2 -> dispatch -> loop) */
+	uint32_t prev_ctx = 0u;
+	int32_t prev_res = 0;
+	size_t prev_out_len = 0u;
+
+	while (!g_sns.stopping) {
+		uint8_t prim_in[16];
+		uint8_t prim_out[16];
+		struct rw_frpc_arg a[4];
+		uint32_t next_ctx, rev_handle, rev_sc, req_len;
+
+		wr_le32(prim_in +  0u, prev_ctx);
+		wr_le32(prim_in +  4u, (uint32_t)prev_res);
+		wr_le32(prim_in +  8u, (uint32_t)prev_out_len);
+		wr_le32(prim_in + 12u, (uint32_t)sizeof(g_frpc_inbuf));
+
+		a[0].ptr = prim_in;
+		a[0].len = sizeof(prim_in);
+		a[1].ptr = (prev_out_len > 0u) ? (void *)g_frpc_outbuf : NULL;
+		a[1].len = prev_out_len;
+		a[2].ptr = prim_out;
+		a[2].len = sizeof(prim_out);
+		a[3].ptr = g_frpc_inbuf;
+		a[3].len = sizeof(g_frpc_inbuf);
+
+		trc = sensors_fastrpc_invoke(1u, false, RW_FRPC_TID_LISTENER, l_handle,
+		    RW_FRPC_SCALARS(mid_next2, 2u, 2u), a, 4u, 0u, &dsp_rc);
+		if (g_sns.stopping || trc != 0) {
+			break;
+		}
+		if (dsp_rc != 0) {
+			if (dsp_rc == 46) {     /* AEE_EINTERRUPTED: retry with reset ctx */
+				prev_ctx = 0u;
+				prev_res = -1;
+				prev_out_len = 0u;
+				continue;
+			}
+			if ((uint32_t)dsp_rc == RW_DSP_AEE_EBADSTATE) {
+				break;
+			}
+			/* One retry reporting error back, else exit (matches listener_android.c) */
+			prev_res = dsp_rc;
+			prev_out_len = 0u;
+			break;
+		}
+
+		next_ctx = rd_le32(prim_out + 0u);
+		rev_handle = rd_le32(prim_out + 4u);
+		rev_sc = rd_le32(prim_out + 8u);
+		req_len = rd_le32(prim_out + 12u);
+
+		if (req_len > sizeof(g_frpc_inbuf)) {
+			/* Overflow > 32 KiB static buffer: report ENOMEMORY safely without OOB */
+			prev_ctx = next_ctx;
+			prev_res = RW_AEE_ENOMEMORY;
+			prev_out_len = 0u;
+			continue;
+		}
+		(void)mid_getin;
+
+		size_t out_len = 0u;
+		int drc = rw_frpc_dispatch_rev(&g_regfs, &g_frpc.rev_stats, rev_handle, rev_sc,
+		    g_frpc_inbuf, (req_len > 0u) ? (size_t)req_len : sizeof(g_frpc_inbuf),
+		    g_frpc_outbuf, sizeof(g_frpc_outbuf), &out_len);
+
+		prev_ctx = next_ctx;
+		prev_res = drc;
+		prev_out_len = out_len;
+	}
+
+	lck_mtx_lock(&frpc_lock);
+	g_frpc.listener_running = false;
+	wakeup(&g_frpc);
+	lck_mtx_unlock(&frpc_lock);
+	thread_terminate(current_thread());
+}
+
+static bool
+sensors_fastrpc_register_default_listener(void)
+{
+	static const char kDomUri[] =
+	    "file:///libadsp_default_listener1_skel.so?adsp_default_listener1_skel_handle_invoke&_modver=1.0&_dom=adsp";
+	static const char kLegName[] = "adsp_default_listener";
+	uint8_t pin[8], pout[8];
+	char dlerr[128];
+	struct rw_frpc_arg a[4];
+	int32_t dsp_rc = -1;
+	int trc;
+
+	if (g_frpc.domain_api) {
+		uint32_t ulen = (uint32_t)sizeof(kDomUri);
+		wr_le32(pin + 0u, ulen);
+		wr_le32(pin + 4u, (uint32_t)sizeof(dlerr));
+		memset(pout, 0, sizeof(pout));
+		memset(dlerr, 0, sizeof(dlerr));
+
+		a[0].ptr = pin;   a[0].len = sizeof(pin);
+		a[1].ptr = (void *)(uintptr_t)kDomUri; a[1].len = ulen;
+		a[2].ptr = pout;  a[2].len = sizeof(pout);
+		a[3].ptr = dlerr; a[3].len = sizeof(dlerr);
+
+		trc = sensors_fastrpc_invoke(0u, false, RW_FRPC_TID_CTRL, RW_FRPC_REMOTECTL1_HANDLE,
+		    RW_FRPC_SCALARS(2u, 2u, 2u), a, 4u, 4000u, &dsp_rc);
+		if (trc == 0 && dsp_rc == 0) {
+			uint32_t lh = rd_le32(pout + 0u);
+			int32_t dl_err = (int32_t)rd_le32(pout + 4u);
+			if (dl_err == 0 && lh != 0u) {
+				trc = sensors_fastrpc_invoke(0u, false, RW_FRPC_TID_CTRL, lh,
+				    RW_FRPC_SCALARS(2u, 0u, 0u), NULL, 0u, 4000u, &dsp_rc);
+				g_frpc.reg_rc = (trc == 0) ? dsp_rc : trc;
+				if (trc == 0 && dsp_rc == 0) {
+					return true;
+				}
+			} else {
+				g_frpc.reg_rc = dl_err ? dl_err : -ENOENT;
+			}
+		} else {
+			g_frpc.reg_rc = (trc == 0) ? dsp_rc : trc;
+		}
+	}
+
+	/* Fallback: non-domain remotectl_open("adsp_default_listener") + register(mid=0) */
+	{
+		uint32_t nlen = (uint32_t)sizeof(kLegName);
+		wr_le32(pin + 0u, nlen);
+		wr_le32(pin + 4u, (uint32_t)sizeof(dlerr));
+		memset(pout, 0, sizeof(pout));
+		memset(dlerr, 0, sizeof(dlerr));
+
+		a[0].ptr = pin;   a[0].len = sizeof(pin);
+		a[1].ptr = (void *)(uintptr_t)kLegName; a[1].len = nlen;
+		a[2].ptr = pout;  a[2].len = sizeof(pout);
+		a[3].ptr = dlerr; a[3].len = sizeof(dlerr);
+
+		trc = sensors_fastrpc_invoke(0u, false, RW_FRPC_TID_CTRL, RW_FRPC_REMOTECTL_HANDLE,
+		    RW_FRPC_SCALARS(0u, 2u, 2u), a, 4u, 4000u, &dsp_rc);
+		if (trc == 0 && dsp_rc == 0) {
+			uint32_t lh = rd_le32(pout + 0u);
+			int32_t dl_err = (int32_t)rd_le32(pout + 4u);
+			if (dl_err == 0 && lh != 0u) {
+				trc = sensors_fastrpc_invoke(0u, false, RW_FRPC_TID_CTRL, lh,
+				    RW_FRPC_SCALARS(0u, 0u, 0u), NULL, 0u, 4000u, &dsp_rc);
+				g_frpc.reg_rc = (trc == 0) ? dsp_rc : trc;
+				return (trc == 0 && dsp_rc == 0);
+			}
+			g_frpc.reg_rc = dl_err ? dl_err : -ENOENT;
+		} else {
+			g_frpc.reg_rc = (trc == 0) ? dsp_rc : trc;
+		}
+	}
+	return false;
+}
+
+static void
+sensors_fastrpc_start(void)
+{
+	uint32_t rpc_en = 1u;
+	uint64_t deadline;
+	int32_t cid = RW_FRPC_CLIENT_ID;
+	int32_t dsp_rc = -1;
+	struct rw_frpc_arg a[1];
+	thread_t lthread;
+	int trc;
+
+	if (PE_parse_boot_argn("nx789j_sensors_rpc", &rpc_en, sizeof(rpc_en)) && rpc_en == 0u) {
+		rw_copy_str(g_frpc.state, "off", sizeof(g_frpc.state));
+		return;
+	}
+	g_frpc.enabled = true;
+	rw_copy_str(g_frpc.state, "init", sizeof(g_frpc.state));
+
+	/* 1. Wait up to 3 s for GLINK channel "fastrpcglink-apps-dsp" */
+	deadline = sensors_now_ms() + 3000ULL;
+	while (!g_sns.stopping && !redwood_adsp_fastrpc_is_open() && sensors_now_ms() < deadline) {
+		lck_mtx_lock(&frpc_lock);
+		struct timespec ts = { .tv_sec = 0, .tv_nsec = 50 * NSEC_PER_MSEC };
+		msleep(&g_frpc, &frpc_lock, PZERO, "nx789j-frpc-ch", &ts);
+		lck_mtx_unlock(&frpc_lock);
+	}
+	if (g_sns.stopping || !redwood_adsp_fastrpc_is_open()) {
+		rw_copy_str(g_frpc.state, "no_ch", sizeof(g_frpc.state));
+		sensors_say("sensors: FastRPC GLINK channel fastrpcglink-apps-dsp not open; skipping\n");
+		return;
+	}
+
+	/* 2. Mount persist ext4 read-only via UFS + build virtual registry VFS */
+	bool ext4_ok = rw_ext4_mount(&g_ext4, sensors_persist_ufs_read, NULL);
+	rw_regfs_init(&g_regfs, ext4_ok ? &g_ext4 : NULL);
+
+	/* 3. Map <4 GiB lowdma slot & configure APPS SMMU bypass for compute-cb@3 */
+	if (!sensors_dma_setup()) {
+		rw_copy_str(g_frpc.state, "no_dma", sizeof(g_frpc.state));
+		sensors_say("sensors: FastRPC lowdma setup failed; skipping\n");
+		return;
+	}
+	if (!sensors_smmu_setup_bypass()) {
+		rw_copy_str(g_frpc.state, "no_smmu", sizeof(g_frpc.state));
+		return;
+	}
+
+	/* 4. Attach to SENSORS_PD (2) via FASTRPC_RMID_INIT_ATTACH */
+	redwood_adsp_fastrpc_set_rx(sensors_fastrpc_rx);
+	a[0].ptr = &cid;
+	a[0].len = sizeof(cid);
+	trc = sensors_fastrpc_invoke(0u, true, RW_FRPC_TID_CTRL, RW_FRPC_INIT_HANDLE,
+	    RW_FRPC_SCALARS(RW_FRPC_RMID_INIT_ATTACH, 1u, 0u), a, 1u, 5000u, &dsp_rc);
+	g_frpc.attach_rc = (trc == 0) ? dsp_rc : trc;
+	if (trc != 0 || dsp_rc != 0) {
+		rw_copy_str(g_frpc.state, "att_err", sizeof(g_frpc.state));
+		sensors_say("sensors: FastRPC INIT_ATTACH(SENSORS_PD) failed (trc=%d dsp=%#x)\n",
+		    trc, (unsigned)dsp_rc);
+		return;
+	}
+	g_frpc.attached = true;
+
+	/* 5. Launch reverse-RPC listener thread BEFORE registering default listener */
+	lck_mtx_lock(&frpc_lock);
+	g_frpc.listener_ready = false;
+	g_frpc.listener_running = true;
+	lck_mtx_unlock(&frpc_lock);
+	if (kernel_thread_start(sensors_fastrpc_listener_thread, NULL, &lthread) == KERN_SUCCESS) {
+		thread_deallocate(lthread);
+	} else {
+		lck_mtx_lock(&frpc_lock);
+		g_frpc.listener_running = false;
+		lck_mtx_unlock(&frpc_lock);
+		rw_copy_str(g_frpc.state, "thr_err", sizeof(g_frpc.state));
+		return;
+	}
+
+	deadline = sensors_now_ms() + 3500ULL;
+	lck_mtx_lock(&frpc_lock);
+	while (!g_sns.stopping && !g_frpc.listener_ready && sensors_now_ms() < deadline) {
+		struct timespec ts = { .tv_sec = 0, .tv_nsec = 25 * NSEC_PER_MSEC };
+		msleep(&g_frpc, &frpc_lock, PZERO, "nx789j-frpc-i2", &ts);
+	}
+	bool l_ok = g_frpc.listener_running;
+	lck_mtx_unlock(&frpc_lock);
+	if (!l_ok || g_sns.stopping) {
+		rw_copy_str(g_frpc.state, "i2_err", sizeof(g_frpc.state));
+		return;
+	}
+
+	/* 6. Register as default listener for sensorspd */
+	if (sensors_fastrpc_register_default_listener()) {
+		g_frpc.registered = true;
+		rw_copy_str(g_frpc.state, "running", sizeof(g_frpc.state));
+		sensors_say("sensors: FastRPC sensorspd active (dom=%u, ext4=%u, json=%u, reg_files=%u, dma=%#llx)\n",
+		    g_frpc.domain_api ? 1u : 0u, ext4_ok ? 1u : 0u, g_regfs.json_count,
+		    g_regfs.persist_reg_files, (unsigned long long)g_frpc.dma_pa);
+	} else {
+		rw_copy_str(g_frpc.state, "reg_err", sizeof(g_frpc.state));
+		sensors_say("sensors: FastRPC default_listener register failed (rc=%#x, rev=%u)\n",
+		    (unsigned)g_frpc.reg_rc, g_frpc.rev_stats.rev_total);
+	}
+}
+
+static void
+sensors_fastrpc_stop(void)
+{
+	if (g_frpc.attached && !g_sns.quiesced && redwood_adsp_fastrpc_is_open()) {
+		int32_t cid = RW_FRPC_CLIENT_ID;
+		int32_t dsp_rc = 0;
+		struct rw_frpc_arg a[1] = { { .ptr = &cid, .len = sizeof(cid) } };
+		/* Best-effort 200 ms PD release so ADSP cleans up sensorspd listener state */
+		(void)sensors_fastrpc_invoke(0u, true, RW_FRPC_TID_CTRL, RW_FRPC_INIT_HANDLE,
+		    RW_FRPC_SCALARS(RW_FRPC_RMID_INIT_RELEASE, 1u, 0u), a, 1u, 200u, &dsp_rc);
+		g_frpc.attached = false;
+	}
+	lck_mtx_lock(&frpc_lock);
+	wakeup(&g_frpc.slot[0]);
+	wakeup(&g_frpc.slot[1]);
+	wakeup(&g_frpc);
+	uint64_t deadline = sensors_now_ms() + 300ULL;
+	while (g_frpc.listener_running && sensors_now_ms() < deadline) {
+		struct timespec ts = { .tv_sec = 0, .tv_nsec = 10 * NSEC_PER_MSEC };
+		msleep(&g_frpc, &frpc_lock, PZERO, "nx789j-frpc-end", &ts);
+	}
+	if (g_frpc.enabled) {
+		rw_copy_str(g_frpc.state, "stopped", sizeof(g_frpc.state));
+	}
+	lck_mtx_unlock(&frpc_lock);
+	redwood_adsp_fastrpc_set_rx(NULL);
+}
+
 /* ---- Asynchronous worker thread (zero boot-path blocking) ---- */
+
+static unsigned
+sensors_count_discovered(void)
+{
+	unsigned n = 0u;
+
+	lck_mtx_lock(&sensors_lock);
+	for (unsigned i = 0u; i < RW_SENSOR_COUNT; i++) {
+		if (g_sns.slots[i].discovered) {
+			n++;
+		}
+	}
+	lck_mtx_unlock(&sensors_lock);
+	return n;
+}
 
 static void
 sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 {
 	uint32_t node = 0u, port = 0u;
+
+	/* Bring up FastRPC sensorspd reverse-RPC registry loader first (async, zero boot delay) */
+	sensors_fastrpc_start();
 
 	/* Wait up to 15 s for QRTR service 400 (SNS_CLIENT_SVC) without blocking boot */
 	{
@@ -2262,6 +5594,7 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 		}
 	}
 	if (g_sns.stopping || node == 0u) {
+		sensors_fastrpc_stop();
 		lck_mtx_lock(&sensors_lock);
 		strlcpy(g_sns.state, g_sns.stopping ? "stopped" : "no_svc400", sizeof(g_sns.state));
 		g_sns.worker_running = false;
@@ -2280,6 +5613,32 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 
 	redwood_adsp_qrtr_set_rx(RW_SSC_QRTR_LOCAL_PORT, sensors_qrtr_rx);
 	sensors_run_stage1();
+
+	/*
+	 * If FastRPC sensorspd listener is active and ADSP sns_registry is still ingesting persist
+	 * files, retry Stage 1 discovery up to 6 s (8 x 750 ms) until real hardware SUIDs appear.
+	 */
+	if (g_frpc.registered) {
+		for (unsigned retry = 0u; retry < 8u && !g_sns.stopping; retry++) {
+			unsigned found = sensors_count_discovered();
+			bool reg_ok;
+			lck_mtx_lock(&sensors_lock);
+			reg_ok = g_sns.registry_found;
+			lck_mtx_unlock(&sensors_lock);
+			if (reg_ok && found >= 3u) {
+				break;
+			}
+			lck_mtx_lock(&sensors_lock);
+			if (!g_sns.stopping) {
+				struct timespec ts = { .tv_sec = 0, .tv_nsec = 750 * NSEC_PER_MSEC };
+				msleep(&g_sns, &sensors_lock, PZERO, "nx789j-sns-rtry", &ts);
+			}
+			lck_mtx_unlock(&sensors_lock);
+			if (!g_sns.stopping) {
+				sensors_run_stage1();
+			}
+		}
+	}
 
 	/* Stage 2 supervisory loop: dynamic sysctl gating + screen-off zero-power auto-unsubscribe */
 	while (!g_sns.stopping) {
@@ -2355,11 +5714,12 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 		lck_mtx_unlock(&sensors_lock);
 	}
 
-	/* Clean teardown while QRTR is still up */
+	/* Clean teardown while QRTR/FastRPC GLINK channels are still up */
 	sensors_unsubscribe_slot(RW_SENSOR_ACCEL, "shutdown");
 	sensors_unsubscribe_slot(RW_SENSOR_ALS, "shutdown");
 	redwood_adsp_qrtr_set_rx(0u, NULL);
 	(void)redwood_adsp_qrtr_del_client(RW_SSC_QRTR_LOCAL_PORT);
+	sensors_fastrpc_stop();
 
 	lck_mtx_lock(&sensors_lock);
 	strlcpy(g_sns.state, "stopped", sizeof(g_sns.state));
@@ -2376,7 +5736,7 @@ static int
 sysctl_nx789j_sensor_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
     struct sysctl_req *req)
 {
-	char buf[960];
+	char buf[1280];
 	size_t pos = 0u;
 
 	lck_mtx_lock(&sensors_lock);
@@ -2422,12 +5782,26 @@ sysctl_nx789j_sensor_stats(__unused struct sysctl_oid *oidp, __unused void *arg1
 		pos = buf_append(buf, sizeof(buf), pos, "lux=na ");
 	}
 	if (g_sns.prox_valid) {
-		pos = buf_append(buf, sizeof(buf), pos, "prox=%s(d=%d,a=%d)",
+		pos = buf_append(buf, sizeof(buf), pos, "prox=%s(d=%d,a=%d) ",
 		    g_sns.prox_near ? "near" : "far", g_sns.prox_dist, g_sns.prox_acc);
 	} else {
-		pos = buf_append(buf, sizeof(buf), pos, "prox=na");
+		pos = buf_append(buf, sizeof(buf), pos, "prox=na ");
 	}
 	lck_mtx_unlock(&sensors_lock);
+
+	lck_mtx_lock(&frpc_lock);
+	pos = buf_append(buf, sizeof(buf), pos,
+	    "rpc=%s(dom=%u,att=%#x,reg=%#x,rev=%u,std=%u,pst=%u/%u,j=%u,op=%u/%u,st=%u/%u,um=%s,lp=%s,lm=%s)",
+	    g_frpc.state[0] ? g_frpc.state : "idle",
+	    g_frpc.domain_api ? 1u : 0u,
+	    (unsigned)g_frpc.attach_rc, (unsigned)g_frpc.reg_rc,
+	    g_frpc.rev_stats.rev_total, g_frpc.rev_stats.apps_std_calls,
+	    g_ext4.mounted ? 1u : 0u, g_regfs.persist_reg_files, g_regfs.json_count,
+	    g_regfs.open_ok, g_regfs.open_err, g_regfs.stat_ok, g_regfs.stat_err,
+	    g_frpc.rev_stats.last_unknown_mod[0] ? g_frpc.rev_stats.last_unknown_mod : "-",
+	    g_regfs.last_path[0] ? g_regfs.last_path : "-",
+	    g_regfs.last_miss[0] ? g_regfs.last_miss : "-");
+	lck_mtx_unlock(&frpc_lock);
 	return SYSCTL_OUT(req, buf, pos + 1u);
 }
 
@@ -2587,13 +5961,23 @@ redwood_sensors_adsp_down(void)
 	g_sns.stopping = true;
 	wakeup(&g_sns);
 	wakeup(&g_sns.evt_ring);
-	deadline = sensors_now_ms() + 500ULL;
+	lck_mtx_unlock(&sensors_lock);
+
+	lck_mtx_lock(&frpc_lock);
+	wakeup(&g_frpc.slot[0]);
+	wakeup(&g_frpc.slot[1]);
+	wakeup(&g_frpc);
+	lck_mtx_unlock(&frpc_lock);
+
+	lck_mtx_lock(&sensors_lock);
+	deadline = sensors_now_ms() + 600ULL;
 	while (g_sns.worker_running && sensors_now_ms() < deadline) {
 		msleep(&g_sns, &sensors_lock, PZERO, "nx789j-sns-stop", &ts);
 	}
 	lck_mtx_unlock(&sensors_lock);
-	/* Defense-in-depth: detach QRTR RX hook even if worker timed out */
+	/* Defense-in-depth: detach QRTR & FastRPC RX hooks even if worker timed out */
 	redwood_adsp_qrtr_set_rx(0u, NULL);
+	redwood_adsp_fastrpc_set_rx(NULL);
 }
 
 /* Panic / interrupt-off path: lock-free, sleep-free immediate silence. */
@@ -2603,6 +5987,7 @@ redwood_sensors_quiesce(void)
 	g_sns.quiesced = true;
 	g_sns.stopping = true;
 	redwood_adsp_qrtr_set_rx(0u, NULL);
+	redwood_adsp_fastrpc_set_rx(NULL);
 }
 
 #endif /* KERNEL */

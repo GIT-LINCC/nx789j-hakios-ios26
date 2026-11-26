@@ -2130,6 +2130,8 @@ static uint64_t block_write_first_lba;  /* inclusive lower bound in partition bl
 static uint64_t block_write_end_lba;    /* exclusive upper bound in partition blocks */
 static int block_dsu_part = -1;         /* the DSU image's entry (BLOCK_PART_DSU); -1: none */
 static uint64_t block_writes, block_writes_refused, block_write_bytes;
+static int block_writes_dirty;
+#define BLOCK_STREAM_VERIFY_MAX 16ULL /* <= 64 KiB (slot headers / small metadata): full sync+readback+CRC */
 
 /* the bytes of a device path before its end node */
 static uint64_t
@@ -2447,9 +2449,10 @@ enum {
 	kRspOffset  = 512,
 	kPrdtOffset = 1024,
 	kDataOffset = 8192,
-	kDataMax    = 131072,
-	kDmaBytes   = kDataOffset + kDataMax, /* 139264 B (~140 KiB), 4K aligned */
+	kDataMax    = 262144, /* 256 KiB: UFS single-PRD hardware max (dbc = 0x3ffff) */
+	kDmaBytes   = kDataOffset + kDataMax, /* 270336 B (264 KiB), 4K aligned */
 };
+_Static_assert(kDataMax <= 262144U && (kDataMax & 4095U) == 0, "UFS single-PRD max is 256 KiB");
 
 #define NX_GCC_UFS_PAGE      0x00177000ULL
 #define NX_GCC_UFS_MAP_SIZE  0x00001000ULL
@@ -3217,6 +3220,25 @@ nx_bio_flush_blocks(efi_block_io *self)
 	return 0;
 }
 
+static efi_status
+block_flush_dirty_writes(void)
+{
+	efi_status s = 0;
+
+	if (!block_writes_dirty) {
+		return 0;
+	}
+	if (nx_unixnu_bio != NULL && nx_ufshc_ready && nx_unixnu_bio->flush_blocks != NULL) {
+		s = nx_unixnu_bio->flush_blocks(nx_unixnu_bio);
+		if (!EFI_ERROR(s)) {
+			block_writes_dirty = 0;
+		}
+	} else {
+		block_writes_dirty = 0;
+	}
+	return s;
+}
+
 static int
 nx_ufshc_read4k(uint8_t lun, uint64_t lba, uint32_t blocks, void *dst)
 {
@@ -3422,6 +3444,7 @@ nx_ufshc_restore(const char *when)
 	if (!nx_ufshc_active || !nx_ufshc_saved) {
 		return;
 	}
+	(void)block_flush_dirty_writes();
 	start = READ_SYSREG(CNTVCT_EL0);
 	limit = nx_ticks_from_us(200000);
 	while ((db = nx_hc_rd(HC_UTRLDBR)) != 0 && READ_SYSREG(CNTVCT_EL0) - start < limit) {
@@ -4341,6 +4364,7 @@ block_start(void)
 	/* per run, like the two above: this loader stays resident across runs, and a tally carried
 	 * over from the run before is read as this one's */
 	block_writes = block_writes_refused = block_write_bytes = 0;
+	block_writes_dirty = 0;
 	if (block_write_part >= 0) {
 		block_shared.write_part_plus_one = (uint32_t)block_write_part + 1;
 		block_shared.write_first = block_write_first_lba;
@@ -4489,19 +4513,42 @@ block_poll(void)
 				}
 				s = 0x800000000000000FULL;      /* EFI_ACCESS_DENIED */
 				bytes = 0;
+			} else if (count > BLOCK_STREAM_VERIFY_MAX && nx_ufshc_active && bio == nx_unixnu_bio) {
+				/*
+				 * Streaming payload write (e.g. var_store 4 MiB body chunks): keep all 4 layers of
+				 * [6 GiB, 19.5 GiB) write guards active, issue 256 KiB WRITE(10) bursts, and defer
+				 * SYNCHRONIZE CACHE(10) until the atomic slot-header barrier (count <= 16) or exit.
+				 */
+				flush_dcache((uint64_t)(uintptr_t)block_buffer,
+				    (uint64_t)(uintptr_t)block_buffer + bytes);
+				s = bio->write_blocks(bio, bio->media->media_id, lba, bytes, block_buffer);
+				if (!EFI_ERROR(s)) {
+					block_writes_dirty = 1;
+					block_writes++;
+					block_write_bytes += bytes;
+				}
 			} else {
 				/*
-				 * The kernel filled the buffer and cleaned its lines of it; drop whatever this
-				 * core holds, write, flush, and read back -- the answer says the blocks hold
-				 * what the kernel gave, or the write is no good. The read back overwrites the
-				 * buffer, which the kernel does not need: it has the data.
+				 * Slot header / small metadata write (count <= 16, including var_store slot-zero
+				 * and final slot-commit headers): if streaming payload writes are pending, flush
+				 * the full cache to NAND FIRST to preserve A/B atomic ordering, then write, flush,
+				 * and read-back verify via IEEE CRC32.
 				 */
 				uint32_t want;
 
-				flush_dcache((uint64_t)(uintptr_t)block_buffer,
-				    (uint64_t)(uintptr_t)block_buffer + bytes);
-				want = ufs_crc32(block_buffer, bytes);
-				s = bio->write_blocks(bio, bio->media->media_id, lba, bytes, block_buffer);
+				s = 0;
+				if (block_writes_dirty) {
+					s = bio->flush_blocks(bio);
+					if (!EFI_ERROR(s)) {
+						block_writes_dirty = 0;
+					}
+				}
+				if (!EFI_ERROR(s)) {
+					flush_dcache((uint64_t)(uintptr_t)block_buffer,
+					    (uint64_t)(uintptr_t)block_buffer + bytes);
+					want = ufs_crc32(block_buffer, bytes);
+					s = bio->write_blocks(bio, bio->media->media_id, lba, bytes, block_buffer);
+				}
 				if (!EFI_ERROR(s)) {
 					s = bio->flush_blocks(bio);
 				}
@@ -7247,6 +7294,7 @@ poweroff(void)
 	int64_t st;
 
 	print("loader: orderly poweroff requested by iOS\n");
+	(void)block_flush_dirty_writes();
 	hc_take_back("before poweroff");
 	nx_ufshc_restore("before poweroff");
 	wdt_pet();

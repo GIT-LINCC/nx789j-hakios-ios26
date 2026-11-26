@@ -1,17 +1,21 @@
 /*
- * dada: the Skywalk side of iOS 26's Bluetooth UART, com.apple.uart.sk.bluetooth.
+ * dada / nx789j: the Skywalk side of iOS 26's Bluetooth UART, com.apple.uart.sk.bluetooth.
  *
- * bluetoothd's serial driver ("POSIX", transport H4) connects the kernel control of that name (hakios_dada_wifi.c
- * bt_kctl_*), sets the line through socket options, reads a 16-byte nexus UUID from option 0x40105412 and opens a
- * Skywalk channel on it (os_channel_create): the H4 stream then goes through that channel's rings. This is that nexus:
- * a kernel pipe (like bsd/skywalk/nexus/kpipe/nx_kpipe_loopback.c) whose TX ring empties into the chip's UART and whose
- * RX ring fills from what the chip said (the UART pump's ring, hakios_bt_take).
+ * bluetoothd's serial driver ("POSIX", transport H4) connects the kernel control of that name
+ * (redwood_bt.c Stage 3 or legacy hakios_dada_wifi.c bt_kctl_*), sets the line through socket
+ * options, reads a 16-byte nexus UUID from option 0x40105412 and opens a Skywalk channel on it
+ * (os_channel_create): the H4 stream then goes through that channel's rings. This is that nexus:
+ * a kernel pipe (like bsd/skywalk/nexus/kpipe/nx_kpipe_loopback.c) whose TX ring empties into the
+ * chip's UART and whose RX ring fills from what the chip said.
  */
 #include <skywalk/os_skywalk_private.h>
 #include <skywalk/nexus/kpipe/nx_kernel_pipe.h>
 
-extern void hakios_bt_put(const uint8_t *p, uint32_t n);     /* to the chip (hakios_dada_wifi.c) */
-extern uint32_t hakios_bt_take(uint8_t *p, uint32_t most);   /* from the chip, what is waiting */
+extern void hakios_bt_put(const uint8_t *p, uint32_t n);     /* legacy dadabt=4 (hakios_dada_wifi.c) */
+extern uint32_t hakios_bt_take(uint8_t *p, uint32_t most);   /* legacy dadabt=4 */
+extern bool redwood_bt_sk_active(void);                      /* Stage 3 NX789J (redwood_bt.c) */
+extern void redwood_bt_sk_put(const uint8_t *p, uint32_t n);
+extern uint32_t redwood_bt_sk_take(uint8_t *p, uint32_t most);
 
 void hakios_btsk_start(void);
 bool hakios_btsk_uuid(uint8_t uuid[16]);
@@ -53,7 +57,7 @@ btsk_pre_connect(kern_nexus_provider_t nxprov __unused, proc_t p __unused, kern_
 static errno_t
 btsk_connected(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused, kern_channel_t channel __unused)
 {
-	btsk_up = 1;
+	__atomic_store_n(&btsk_up, 1, __ATOMIC_RELEASE);
 	SAY("the channel is connected: the H4 stream runs through it\n");
 	return 0;
 }
@@ -61,13 +65,13 @@ btsk_connected(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unuse
 static void
 btsk_pre_disconnect(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused, kern_channel_t channel __unused)
 {
-	btsk_up = 0;
+	__atomic_store_n(&btsk_up, 0, __ATOMIC_RELEASE);
 }
 
 static void
 btsk_disconnected(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused, kern_channel_t channel __unused)
 {
-	btsk_up = 0;
+	__atomic_store_n(&btsk_up, 0, __ATOMIC_RELEASE);
 	btsk_rx_pp = NULL;
 	SAY("the channel is closed\n");
 }
@@ -117,6 +121,7 @@ btsk_sync_tx(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused,
 {
 	kern_channel_slot_t ts, last = NULL;
 	uint32_t slots = 0;
+	bool use_redwood = redwood_bt_sk_active();
 
 	for (ts = kern_channel_get_next_slot(ring, NULL, NULL); ts != NULL; ts = kern_channel_get_next_slot(ring, ts, NULL)) {
 		kern_packet_t ph = kern_channel_slot_get_packet(ring, ts);
@@ -127,7 +132,11 @@ btsk_sync_tx(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused,
 			uint32_t len = kern_buflet_get_data_length(buf), off = kern_buflet_get_data_offset(buf);
 
 			if (base != NULL && len != 0) {
-				hakios_bt_put(base + off, len);
+				if (use_redwood) {
+					redwood_bt_sk_put(base + off, len);
+				} else {
+					hakios_bt_put(base + off, len);
+				}
 			}
 		}
 		last = ts;
@@ -145,6 +154,7 @@ btsk_sync_rx(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused,
     uint32_t flags __unused)
 {
 	kern_channel_slot_t rs, last = NULL;
+	bool use_redwood = redwood_bt_sk_active();
 
 	(void)kern_channel_reclaim(ring);
 	if (btsk_rx_pp == NULL) {
@@ -162,7 +172,11 @@ btsk_sync_rx(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused,
 		buf = kern_packet_get_next_buflet(ph, NULL);
 		base = buf != NULL ? kern_buflet_get_data_address(buf) : NULL;
 		room = (uint32_t)MIN(btsk_bufsz, 1024ull);
-		n = base != NULL ? hakios_bt_take(base, room) : 0;
+		if (base != NULL) {
+			n = use_redwood ? redwood_bt_sk_take(base, room) : hakios_bt_take(base, room);
+		} else {
+			n = 0;
+		}
 		if (n == 0) {
 			kern_pbufpool_free(btsk_rx_pp, ph);
 			break;
@@ -188,7 +202,7 @@ hakios_btsk_kick(void)
 {
 	kern_channel_ring_t ring = btsk_rxring;
 
-	if (btsk_up && ring != NULL) {
+	if (__atomic_load_n(&btsk_up, __ATOMIC_ACQUIRE) && ring != NULL) {
 		kern_channel_notify(ring, 0);
 	}
 }

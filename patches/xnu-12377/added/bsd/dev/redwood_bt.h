@@ -1,39 +1,43 @@
 /*
- * redwood_bt.h -- NX789J (SM8750) QCC2072 / WCN7851 Bluetooth Stage 2 driver
+ * redwood_bt.h -- NX789J (SM8750) QCC2072 / WCN7851 Bluetooth Stage 2 + Stage 3 driver
  *
- * Stage 1 (boot default, 0 B cmdline cost, ZERO hardware writes):
- *   - Driver registers hw.nx789j_bt_ctl (RW int) and hw.nx789j_bt_stats (RO string)
- *     without touching SPMI, TLMM, GCC, SE14, or any power rail at boot.
+ * Stage 1 (boot safety, 0 B cmdline cost, ZERO hardware writes in redwood_bt_init):
+ *   - Registers hw.nx789j_bt_ctl (RW int) and hw.nx789j_bt_stats (RO string),
+ *     plus software-only Stage 3 plumbing (/dev/cu.bluetooth, /dev/uart.bluetooth,
+ *     IOKit "bluetooth" via RedwoodBTStart, Skywalk kpipe nexus via hakios_btsk_start,
+ *     and PF_SYSTEM kernel control "com.apple.uart.sk.bluetooth").
  *   - Read-only boot survey remains in redwood_rtc.c (hw.nx789j_bt_probe).
+ *   - Escape hatch: boot-arg nx789j_bt=0 disables automatic Stage 3 bring-up.
  *
- * Stage 2 (explicit sysctl trigger: sysctl -w hw.nx789j_bt_ctl=1):
+ * Stage 2 (QCC2072 hardware bring-up, auto-started after Wi-Fi stage >= 6 or via ctl=1):
  *   - Power-on BT_EN (PM8550VE@5 GPIO3, PPID 0x58a) under redwood_spmi_lock()
  *     while preserving DIG_VIN_CTL (0x41=0x02) and NEVER touching s7i or any of
  *     the 7 shared Wi-Fi/BT power rails.
  *   - Configure TLMM gpio24..27 (4-wire HSUART0) and GCC wrap2_s6 + GENI se14@0x898000
  *     at 115200 8N1 with hardware RTS/CTS flow control.
- *   - Issue QCA EDL_PATCH_VER_REQ (0xFC00/0x19), switch to 3.2 Mbps (with automatic
- *     safe recovery to 115200 if silicon exhibits the Peach no-0xFC48 ROM quirk),
- *     stream matched rampatch (gngbtfw*.tlv / gngbtfw*.mbn) + board NVM
+ *   - Issue QCA EDL_PATCH_VER_REQ (0xFC00/0x19); skip pre-rampatch 0xFC48 directly
+ *     when silicon matches the Peach no-0xFC48 ROM tuple (zero BT_EN bounce), or
+ *     switch to 3.2 Mbps with automatic safe 115200 fallback on non-Peach silicon.
+ *   - Stream matched rampatch (gngbtfw*.tlv / gngbtfw*.mbn) + board NVM
  *     (gngbtnv*.bXX / .bin) directly from LUN 4 /dev/rufs_bluetooth_b /image/
  *     (0 B ramdisk overhead), disable SoC logging, issue HCI_RESET +
- *     EDL_GET_BUILD_INFO + HCI_Read_Local_Version_Info + HCI_Read_BD_ADDR.
+ *     EDL_GET_BUILD_INFO + HCI_Read_Local_Version_Info + HCI_Read_BD_ADDR
+ *     (deriving & programming a deterministic unicast MAC via QCA 0xFC14 only if
+ *     the chip reports a placeholder address).
  *   - Clean power-down (hw.nx789j_bt_ctl=0) & orderly/panic shutdown hooks
  *     (redwood_bt_stop / redwood_bt_quiesce) lower ONLY BT_EN, never s7i.
  *
- * Stage 3 interface design (iOS 26 23G90 bluetoothd integration):
- *   - iOS 26 bluetoothd discovers the controller via IOKit service "bluetooth"
- *     (iokit/Kernel/RedwoodBT.cpp: "BSD Name"="uart.bluetooth", "local-mac-address"),
- *     runs com.apple.BlueTool XPC scripts (returning result=0, manufacturer=15),
- *     and opens a PF_SYSTEM kernel control socket "com.apple.uart.sk.bluetooth"
- *     whose getsockopt(0x40105412) returns a Skywalk kpipe nexus UUID
- *     (bsd/dev/hakios_dada_btsk.c) carrying raw H4 frames.
- *   - This header exposes the minimal Stage 3 transport boundary
- *     (redwood_bt_is_ready, redwood_bt_get_bdaddr, redwood_bt_hci_send_raw,
- *     redwood_bt_hci_recv_raw) plus an optional /dev/redwood-bt debug char dev
- *     path so Stage 3 can bridge bluetoothd + Broadcom VSC shim + persist
- *     .bt_nv.bin / SoC-derived BD_ADDR (via QCA 0xFC14) cleanly on top of Stage 2
- *     without colliding with hakios_dada_wifi.c symbols.
+ * Stage 3 (iOS 26 23G90 bluetoothd integration):
+ *   - Publishes real BD_ADDR via RedwoodBTSetAddress() so bluetoothd passes
+ *     FindLocalMacAddress, runs /redwood/bin/bluetool (com.apple.BlueTool XPC
+ *     returning result=0, manufacturer=15), and opens com.apple.uart.sk.bluetooth
+ *     -> Skywalk kpipe H4 rings (hakios_dada_btsk.c -> redwood_bt_sk_put/take).
+ *   - Intercepts Broadcom/Apple OGF 0x3f VSCs (16 B Command Complete echoing
+ *     param[0] + 8 zero bytes), 0x0c5a (8 B CC), and {0x0c5b, 0x2074, 0x207d,
+ *     0x2031, 0x2024, 0x204a} (7 B status=0 CC), and patches Read Local Supported
+ *     Commands (0x1002) octet 18 |= 0x0c across arbitrary RX stream chunk splits.
+ *   - Adaptive-sleep bt-uart-pump drains SE14 RX FIFO under g_bt_lock -> g_h4_lock
+ *     and wakes Skywalk RX rings immediately via hakios_btsk_kick().
  */
 #ifndef _BSD_DEV_REDWOOD_BT_H_
 #define _BSD_DEV_REDWOOD_BT_H_
@@ -42,7 +46,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 
-/* ---- Hardware addresses & identities verified on NX789J (trial-108 + stock DTS) ---- */
+/* ---- Hardware addresses & identities verified on NX789J (trial-108/111 + stock DTS) ---- */
 
 #define REDWOOD_BT_ARB_CORE_PHYS        0x0c400000UL
 #define REDWOOD_BT_ARB_CORE_SIZE        0x3000UL
@@ -93,7 +97,9 @@
 
 #define QCA_HCI_PKT_CMD                 0x01u
 #define QCA_HCI_PKT_ACL                 0x02u
+#define QCA_HCI_PKT_SCO                 0x03u
 #define QCA_HCI_PKT_EVT                 0x04u
+#define QCA_HCI_PKT_ISO                 0x05u
 
 #define QCA_HCI_EVT_CMD_COMPLETE        0x0eu
 #define QCA_HCI_EVT_CMD_STATUS          0x0fu
@@ -106,7 +112,10 @@
 
 #define QCA_HCI_OP_SET_EVENT_MASK       0x0c01u
 #define QCA_HCI_OP_RESET                0x0c03u
+#define QCA_HCI_OP_RD_DEF_ERR_DATA_RPT  0x0c5au
+#define QCA_HCI_OP_WR_DEF_ERR_DATA_RPT  0x0c5bu
 #define QCA_HCI_OP_READ_LOCAL_VER       0x1001u
+#define QCA_HCI_OP_READ_LOCAL_CMDS      0x1002u
 #define QCA_HCI_OP_READ_BD_ADDR         0x1009u
 #define QCA_HCI_OP_LE_SET_SCAN_PARAM    0x200bu
 #define QCA_HCI_OP_LE_SET_SCAN_ENABLE   0x200cu
@@ -151,16 +160,17 @@
 
 enum redwood_bt_ctl_mode {
 	REDWOOD_BT_CTL_OFF          = 0,  /* Clean power-down (BT_EN LOW only, zero s7i touch) */
-	REDWOOD_BT_CTL_UP_FAST      = 1,  /* Stage 2 full bring-up (3.2 Mbps + safe 115200 fallback) */
-	REDWOOD_BT_CTL_UP_115200    = 2,  /* Stage 2 bring-up staying at 115200 bps (skip 0xFC48) */
-	REDWOOD_BT_CTL_UP_AND_SCAN  = 3,  /* Stage 2 bring-up + 3 s LE scan sanity check */
+	REDWOOD_BT_CTL_UP_FAST      = 1,  /* Stage 2+3 bring-up (Peach skips 0xFC48; non-Peach 3.2M+fallback) */
+	REDWOOD_BT_CTL_UP_115200    = 2,  /* Stage 2+3 bring-up staying at 115200 bps */
+	REDWOOD_BT_CTL_UP_AND_SCAN  = 3,  /* Stage 2 bring-up + 3 s kernel LE scan + Stage 3 handoff */
 	REDWOOD_BT_CTL_RO_REFRESH   = 4,  /* Read-only hardware/FAT snapshot refresh (0 writes) */
+	REDWOOD_BT_CTL_FORCE_3200K  = 5,  /* Diagnostic: force 3.2 Mbps 0xFC48 probe even on Peach */
 };
 
 enum redwood_bt_state {
 	REDWOOD_BT_STATE_IDLE       = 0,  /* Boot Stage 1: zero hardware writes */
 	REDWOOD_BT_STATE_PROBING    = 1,  /* Stage 2 worker thread running */
-	REDWOOD_BT_STATE_READY      = 2,  /* Firmware downloaded & HCI verified */
+	REDWOOD_BT_STATE_READY      = 2,  /* Firmware downloaded & HCI verified (Stage 3 serving) */
 	REDWOOD_BT_STATE_OFF        = 3,  /* Cleanly powered down */
 	REDWOOD_BT_STATE_ERROR      = 4,  /* Stage 2 failed (see err & phase in stats) */
 };
@@ -210,13 +220,33 @@ struct redwood_bt_nvm_info {
 	uint8_t  new_ds_flags;
 };
 
-/* ---- Kernel lifecycle hooks (wired by bt-hook-t111.patch) ---- */
+/* Stateful stream patcher for HCI Read Local Supported Commands (0x1002) */
+struct redwood_bt_rx_filter_state {
+	uint8_t  supp_matched;
+	uint8_t  supp_after;
+	uint32_t supp_patched;
+	uint8_t  evt_state;     /* 0=idle, 1=have 0x04, 2=have code, 3=reading hdr/payload */
+	uint8_t  evt_code;
+	uint8_t  evt_plen;
+	uint8_t  evt_idx;
+	uint8_t  evt_hdr[8];
+	uint32_t refused_cnt;
+	uint16_t last_refused_op;
+	uint8_t  last_refused_st;
+};
+
+/* ---- Kernel lifecycle hooks (wired by bt-hook-t111.patch + bt-stage3-t112.patch) ---- */
 
 void redwood_bt_init(void);
 void redwood_bt_stop(void);     /* Orderly shutdown (interrupts enabled, holds redwood_spmi_lock) */
 void redwood_bt_quiesce(void);  /* Panic / single-CPU IRQ-off shutdown (no sleep, no blocking lock) */
 
-/* ---- Stage 3 bluetoothd / RedwoodBT / Skywalk bridge boundary ---- */
+/* ---- Stage 3 bluetoothd / kern_exec / Skywalk kpipe bridge boundary ---- */
+
+bool     redwood_bt_stage3_enabled(void);  /* true on SM8750 unless nx789j_bt=0 or dadabt!=0 */
+bool     redwood_bt_sk_active(void);       /* true when redwood_bt owns com.apple.uart.sk.bluetooth */
+void     redwood_bt_sk_put(const uint8_t *p, uint32_t n);
+uint32_t redwood_bt_sk_take(uint8_t *p, uint32_t most);
 
 bool     redwood_bt_is_ready(void);
 bool     redwood_bt_get_bdaddr(uint8_t out_display[6]);

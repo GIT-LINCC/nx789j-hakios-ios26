@@ -51,6 +51,7 @@ extern void MiniIOMobileFramebufferPowerOff(void);
 extern void redwood_adreno_quiesce(void);
 extern void hakios_dada_gpu_quiesce(void);
 extern void redwood_adreno_stop(void);
+extern void redwood_adreno_stop_for(bool poweroff);
 extern void redwood_adreno_minute(void);
 extern void redwood_wifi_stop(void);
 extern void redwood_wifi_quiesce(void);
@@ -603,14 +604,14 @@ loader_return_for(bool poweroff)
 		redwood_adsp_stop();
 		redwood_torch_quiesce();
 		if (poweroff) {
-			/* Blank boot fb & put OLED in 0x28+0x10 before redwood_adreno_stop() stops GPU without re-lighting panel. */
+			/* Blank boot fb & put OLED in 0x28+0x10 before redwood_adreno_stop_for() stops GPU without re-lighting panel. */
 			MiniIOMobileFramebufferPowerOff();
 		}
-		redwood_adreno_stop();
+		redwood_adreno_stop_for(poweroff);
 		printf("nx789j: loader_return_for: quiesce done, jumping to loader (poweroff=%u)\n",
 		    poweroff ? 1u : 0u);
 #if XNU_QCOM_USB_DEBUG
-		(void)qcom_usb_debug_wait_drained(500);
+		(void)qcom_usb_debug_wait_drained(poweroff ? 50 : 500);
 		(void)qcom_usb_debug_stop();
 #endif
 	}
