@@ -1,0 +1,89 @@
+# Trial-111 Step 24 / Step 27A / Step 27B minimal XNU kernel integration hooks (--fuzz=0)
+#
+# Owned files already in tree:
+#   - patches/xnu-12377/added/bsd/dev/redwood_rtc.c     (Step 24: early hw.nx789j_rtc_sec RO)
+#   - patches/xnu-12377/added/bsd/dev/redwood_buttons.c (Step 27A: sw198/sw199 slider + haptic)
+#   - patches/xnu-12377/added/bsd/dev/redwood_rm_fan.c  (Step 27B: cooling fan LPG/GPIO9/TLMM210/183)
+#   - userland/rtc_sync.c                               (Step 24: offline clock restore/save/watch)
+#   - scripts/kernel/test_periph_t111_host.py           (ASan+UBSan host unit tests)
+#
+# Userland / pack wiring notes for @integrator (outside xnu-12377):
+#   1. Build userland/rtc_sync.c identically to userland/var_store.c (libmini -static -nostdlib)
+#      and install as /redwood/bin/rtc_sync (ad-hoc codesign -f -s -).
+#   2. In userland/init.c right after restore_var() (and before SpringBoard launch):
+#      spawn /redwood/bin/rtc_sync restore (always returns 0, safe on first boot).
+#   3. Optional LaunchDaemon /System/Library/LaunchDaemons/com.redwood.rtcsync.plist running
+#      /redwood/bin/rtc_sync watch 30 with ExitTimeOut=5 (SIGTERM armed via kqueue, exits <5 ms).
+#   4. In libredwood26 (inject26.c) send_button(): handle REDWOOD_BUTTON_RINGER (5):
+#      dispatch IOHIDEventCreateKeyboardEvent(NULL, t->time, 0x0b /*kHIDPage_Telephony*/,
+#      0x2d /*kHIDUsage_Tfon_RingEnable*/, t->type == REDWOOD_BUTTON_DOWN, 0) on a Telephony
+#      usage pair (0x0b/0x2d) and/or mirror com.apple.springboard.ringerstate (0=silent, 1=ring).
+
+diff -ruN a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files	2026-11-26 22:12:03.982275716 +0800
++++ b/bsd/conf/files	2026-11-26 22:12:04.010589486 +0800
+@@ -149,6 +149,7 @@
+ bsd/dev/redwood_image.c	standard
+ bsd/dev/hakios_nx789j_modem.c	standard
+ bsd/dev/redwood_rtc.c	standard
++bsd/dev/redwood_rm_fan.c	standard
+ bsd/dev/redwood_virtio_blk.c	standard
+ bsd/dev/redwood_sparse.c	standard
+ bsd/dev/redwood_sound.c	standard
+diff -ruN a/bsd/dev/redwood_input.c b/bsd/dev/redwood_input.c
+--- a/bsd/dev/redwood_input.c	2026-11-26 22:12:03.985704973 +0800
++++ b/bsd/dev/redwood_input.c	2026-11-26 22:12:04.010948801 +0800
+@@ -288,4 +288,5 @@
+ 
+ 		redwood_rtc_init();            /* Step 24/22/27 read-only Stage 1 hardware probe (periph_probe=0 to disable) */
+ 	}
++	redwood_rm_fan_init();                 /* Step 27B: NX789J active cooling fan (default OFF at boot) */
+ }
+diff -ruN a/bsd/sys/redwood_input.h b/bsd/sys/redwood_input.h
+--- a/bsd/sys/redwood_input.h	2026-11-26 22:12:03.984177261 +0800
++++ b/bsd/sys/redwood_input.h	2026-11-26 22:12:04.010859679 +0800
+@@ -27,6 +27,7 @@
+ #define REDWOOD_BUTTON_VOLUME_UP 2
+ #define REDWOOD_BUTTON_VOLUME_DOWN 3
+ #define REDWOOD_BUTTON_HOME     4
++#define REDWOOD_BUTTON_RINGER   5       /* RedMagic side gaming slider -> iOS mute/ringer switch */
+ 
+ struct redwood_touch {
+ 	uint64_t time;                  /* mach_absolute_time() when the sample was posted */
+@@ -53,6 +54,9 @@
+ /* one transfer at a time through the PMIC arbiter for this system (bsd/dev/redwood_buttons.c) */
+ void redwood_spmi_lock(void);
+ void redwood_spmi_unlock(void);
++bool redwood_rtc_read_sec(uint32_t *sec_out);   /* Step 24: PMK8550 RTC read-only monotonic seconds */
++void redwood_rm_fan_init(void);                 /* Step 27B: NX789J cooling fan (default OFF at boot) */
++void redwood_rm_fan_quiesce(void);              /* Step 27B: interrupt-safe shutdown/reboot/panic stop */
+ /*
+  * How the battery is, as the audio DSP's battery manager says (bsd/dev/redwood_adsp.c, with adsp=1):
+  * handed to bsd/dev/redwood_battery.c, which keeps it for the sysctls kern.redwood.battery_* and
+diff -ruN a/osfmk/arm64/loader_return.c b/osfmk/arm64/loader_return.c
+--- a/osfmk/arm64/loader_return.c	2026-11-26 22:12:03.987139376 +0800
++++ b/osfmk/arm64/loader_return.c	2026-11-26 22:12:04.011109400 +0800
+@@ -59,6 +59,7 @@
+ extern void redwood_ddr_quiesce(void);
+ extern void redwood_haptic_quiesce(void);
+ extern void redwood_torch_quiesce(void);
++extern void redwood_rm_fan_quiesce(void);
+ extern void redwood_camera_quiesce(void);
+ extern void redwood_mic_quiesce(void);
+ extern void hakios_dada_audio_quiesce(void);
+@@ -546,6 +547,7 @@
+ 	redwood_ddr_quiesce();          /* and the vote for the memory's bandwidth taken away */
+ 	redwood_haptic_quiesce();       /* the vibration motor's chip back into reset, if it was let out */
+ 	redwood_torch_quiesce();        /* the flashlight off, if it was lit */
++	redwood_rm_fan_quiesce();       /* the cooling fan off, if it was spinning */
+ 	redwood_camera_quiesce();       /* the camera powered down, if it was powered up */
+ 	redwood_mic_quiesce();          /* (what the microphones' path did, said again: it happens in the log's middle) */
+ 	hakios_dada_audio_quiesce();    /* WCD9395 micbias/TX quiesce if dadamic=2/3 was active */
+@@ -602,6 +604,7 @@
+ 		redwood_wifi_stop();
+ 		redwood_adsp_stop();
+ 		redwood_torch_quiesce();
++		redwood_rm_fan_quiesce();
+ 		if (poweroff) {
+ 			/* Blank boot fb & put OLED in 0x28+0x10 before redwood_adreno_stop() stops GPU without re-lighting panel. */
+ 			MiniIOMobileFramebufferPowerOff();

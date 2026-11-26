@@ -39,6 +39,7 @@ extern int redwood_bt_fat_iter(int (*cb)(const char *name, uint32_t size, bool i
 extern int redwood_bt_fat_iter_subdir(const char *subdir, int (*cb)(const char *name, uint32_t size, bool is_dir, void *ctx), void *ctx);
 
 void redwood_rtc_init(void);
+bool redwood_rtc_read_sec(uint32_t *sec_out);
 
 #define ARB_CORE_PHYS           0x0c400000UL
 #define ARB_CORE_SIZE           0x3000UL
@@ -726,6 +727,131 @@ probe_redmagic_ro(void)
 	lck_mtx_unlock(&probe_lock);
 }
 
+/* ---- Early read-only SPMI arbiter & PMK8550 RTC channel discovery (Step 24 offline clock) ------- */
+
+static bool g_rtc_fast_probed;
+static struct spmi_target g_rtc_fast_tgt;
+
+static bool PROBE_COLD
+rtc_ensure_arb_mapped(void)
+{
+	lck_mtx_lock(&probe_lock);
+	if (g_arb_ready) {
+		lck_mtx_unlock(&probe_lock);
+		return true;
+	}
+	if (g_arb_core == 0) {
+		g_arb_core = ml_io_map(ARB_CORE_PHYS, ARB_CORE_SIZE);
+	}
+	if (g_arb_cnfg == 0) {
+		g_arb_cnfg = ml_io_map(ARB_CNFG_PHYS, ARB_CNFG_SIZE);
+	}
+	if (g_arb_observer == 0) {
+		g_arb_observer = ml_io_map(ARB_OBSERVER_PHYS, ARB_OBSERVER_SIZE);
+	}
+	if (g_arb_core != 0 && g_arb_cnfg != 0 && g_arb_observer != 0) {
+		g_arb_version = mmio_rd32(g_arb_core + ARB_VERSION);
+		g_arb_channels = mmio_rd32(g_arb_core + ARB_FEATURES) & 0x7ffu;
+		if (g_arb_channels == 0 || g_arb_channels > ARB_MAX_CHANNELS) {
+			g_arb_channels = ARB_MAX_CHANNELS;
+		}
+		if (g_arb_version >= ARB_VERSION_7 && g_arb_version < ARB_VERSION_8) {
+			__asm__ volatile ("dmb ishst" ::: "memory");
+			g_arb_ready = true;
+		}
+	}
+	lck_mtx_unlock(&probe_lock);
+	return g_arb_ready;
+}
+
+static bool PROBE_COLD
+rtc_ensure_channel(uint16_t *apid_out)
+{
+	struct spmi_target tgt;
+
+	if (!hakios_soc_is_sm8750()) {
+		return false;
+	}
+	if (!rtc_ensure_arb_mapped()) {
+		return false;
+	}
+	lck_mtx_lock(&probe_lock);
+	if (g_rtc.rtc.found) {
+		*apid_out = g_rtc.rtc.apid;
+		lck_mtx_unlock(&probe_lock);
+		return true;
+	}
+	if (g_rtc_fast_probed) {
+		bool found = g_rtc_fast_tgt.found;
+		if (found) {
+			*apid_out = g_rtc_fast_tgt.apid;
+		}
+		lck_mtx_unlock(&probe_lock);
+		return found;
+	}
+	lck_mtx_unlock(&probe_lock);
+
+	(void)spmi_find_and_id(PPID_PMK_RTC, &tgt);
+
+	lck_mtx_lock(&probe_lock);
+	if (!g_rtc_fast_probed) {
+		g_rtc_fast_tgt = tgt;
+		g_rtc_fast_probed = true;
+	}
+	if (g_rtc_fast_tgt.found) {
+		*apid_out = g_rtc_fast_tgt.apid;
+		lck_mtx_unlock(&probe_lock);
+		return true;
+	}
+	lck_mtx_unlock(&probe_lock);
+	return false;
+}
+
+/*
+ * Step 24: strictly read-only live monotonic seconds from PMK8550 rtc@6100 (PPID 0x061).
+ * Available immediately at early boot (before init / SpringBoard) without waiting for
+ * the 15s full peripheral survey thread. ZERO PMIC/RTC writes.
+ */
+bool
+redwood_rtc_read_sec(uint32_t *sec_out)
+{
+	uint16_t apid = 0;
+	uint8_t ctrl = 0;
+	uint32_t sec = 0;
+
+	if (sec_out == NULL) {
+		return false;
+	}
+	if (!rtc_ensure_channel(&apid)) {
+		return false;
+	}
+	if (!rtc_read_stable(apid, &ctrl, &sec)) {
+		return false;
+	}
+	if ((ctrl & 0x80u) == 0) {
+		/* RTC_EN bit is clear: counter is not running; do not return untrusted seconds. */
+		return false;
+	}
+	*sec_out = sec;
+	return true;
+}
+
+static int
+sysctl_nx789j_rtc_sec(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	uint32_t sec32 = 0;
+	uint64_t sec64;
+
+	if (!redwood_rtc_read_sec(&sec32)) {
+		return ENXIO;
+	}
+	sec64 = (uint64_t)sec32;
+	return SYSCTL_OUT(req, &sec64, sizeof(sec64));
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_rtc_sec, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_rtc_sec, "Q", "NX789J PMK8550 RTC read-only monotonic seconds");
+
 /* ---- Sysctls: hw.nx789j_rtc_stats / hw.nx789j_bt_probe / hw.nx789j_rm_stats ---------------------- */
 
 static int PROBE_COLD
@@ -875,22 +1001,15 @@ periph_probe_thread(void *param, __unused wait_result_t result)
 		delay_for_interval(delay_s, NSEC_PER_SEC);
 	}
 
-	g_arb_core = ml_io_map(ARB_CORE_PHYS, ARB_CORE_SIZE);
-	g_arb_cnfg = ml_io_map(ARB_CNFG_PHYS, ARB_CNFG_SIZE);
-	g_arb_observer = ml_io_map(ARB_OBSERVER_PHYS, ARB_OBSERVER_SIZE);
-	g_tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE_SM8750);
-	g_gcc = ml_io_map(GCC_PHYS, GCC_SIZE_PROBE);
+	(void)rtc_ensure_arb_mapped();
+	if (g_tlmm == 0) {
+		g_tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE_SM8750);
+	}
+	if (g_gcc == 0) {
+		g_gcc = ml_io_map(GCC_PHYS, GCC_SIZE_PROBE);
+	}
 
-	if (g_arb_core != 0 && g_arb_cnfg != 0 && g_arb_observer != 0) {
-		g_arb_version = mmio_rd32(g_arb_core + ARB_VERSION);
-		g_arb_channels = mmio_rd32(g_arb_core + ARB_FEATURES) & 0x7ffu;
-		if (g_arb_channels == 0 || g_arb_channels > ARB_MAX_CHANNELS) {
-			g_arb_channels = ARB_MAX_CHANNELS;
-		}
-		if (g_arb_version >= ARB_VERSION_7 && g_arb_version < ARB_VERSION_8) {
-			__asm__ volatile ("dmb ishst" ::: "memory");
-			g_arb_ready = true;
-		}
+	if (g_arb_ready) {
 		say("periph-probe: SPMI v7 ready=%u ver=%#x ch=%u tlmm=%u gcc=%u\n",
 		    g_arb_ready ? 1u : 0u, g_arb_version, g_arb_channels,
 		    g_tlmm != 0 ? 1u : 0u, g_gcc != 0 ? 1u : 0u);
@@ -908,10 +1027,16 @@ void
 redwood_rtc_init(void)
 {
 	uint32_t enabled = 0, delay_s = PERIPH_PROBE_DEFAULT_DELAY_S;
+	uint32_t early_sec = 0;
 	thread_t thread;
 
 	if (!hakios_soc_is_sm8750()) {
 		return;
+	}
+	/* Step 24: make read-only hw.nx789j_rtc_sec available immediately before init / SpringBoard. */
+	if (redwood_rtc_read_sec(&early_sec)) {
+		say("periph-rtc: PMK8550 RO RTC ready early (apid=%u owner=%u sec=%u, 0 hw writes)\n",
+		    (unsigned)g_rtc_fast_tgt.apid, (unsigned)g_rtc_fast_tgt.owner, early_sec);
 	}
 	if (!PE_parse_boot_argn("periph_probe", &enabled, sizeof(enabled))) {
 		enabled = 1u;

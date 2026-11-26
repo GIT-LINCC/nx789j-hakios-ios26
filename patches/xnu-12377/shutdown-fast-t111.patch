@@ -1,0 +1,38 @@
+diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
+--- a/bsd/kern/kern_shutdown.c
++++ b/bsd/kern/kern_shutdown.c
+@@ -205,6 +205,13 @@ reboot_kernel(int howto, char *message)
+ 		printf("nx789j: reboot_kernel enter howto=0x%x at %llu ms\n",
+ 		    howto, (unsigned long long)(ns / NSEC_PER_MSEC));
+ 	}
++	if ((howto & (RB_HALT | RB_PANIC)) == RB_HALT) {
++		extern bool hakios_dada_panel_is_off(void);
++		extern bool hakios_dada_panel_power(bool on);
++		if (!hakios_dada_panel_is_off()) {
++			(void)hakios_dada_panel_power(false);
++		}
++	}
+ 	if ((howto & (RB_PANIC | RB_QUICK | RB_NOSYNC)) == 0) {
+ 		extern void redwood_var_save_on_return(void);
+ 		redwood_var_save_on_return();
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -6157,7 +6157,7 @@ IOPMrootDomain::handlePlatformHaltRestart( UInt32 pe_type )
+ 		gHaltRestartCtx.phase = kQuiescePM;
+ 		AbsoluteTime quiesceTime = mach_absolute_time();
+ 		AbsoluteTime quiesceDeadline;
+-		clock_interval_to_deadline(2, kSecondScale, &quiesceDeadline);
++		clock_interval_to_deadline(250, kMillisecondScale, &quiesceDeadline);
+ 
+ 		IOLockLock(gPMHaltLock);
+ 		gPMQuiesced = false;
+@@ -6166,7 +6166,7 @@ IOPMrootDomain::handlePlatformHaltRestart( UInt32 pe_type )
+ 			while (!gPMQuiesced) {
+ 				if (IOLockSleepDeadline(gPMHaltLock, &gPMQuiesced,
+ 				    quiesceDeadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
+-					printf("nx789j: PM quiesce timed out after 2s; proceeding to haltRestart\n");
++					printf("nx789j: PM quiesce timed out after 250ms; proceeding to haltRestart\n");
+ 					break;
+ 				}
+ 			}

@@ -49,11 +49,17 @@
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
 #include <sys/redwood_input.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern bool hakios_soc_is_sm8750(void);
 extern kern_return_t thread_terminate(thread_t thread);
+extern void redwood_haptic_pretend(uint32_t peak) __attribute__((weak));
+
+#ifndef REDWOOD_BUTTON_RINGER
+#define REDWOOD_BUTTON_RINGER   5       /* RedMagic side physical gaming slider -> iOS mute/ringer switch */
+#endif
 
 /*
  * Every line goes to the loader's log directly as well: without -v the kernel's own messages
@@ -364,6 +370,199 @@ buttons_poll(void)
 	}
 }
 
+/* ---- Step 27A: NX789J RedMagic side physical gaming slider (TLMM gpio198/gpio199, RO) ------------ */
+
+#define RM_TLMM_PHYS            0x0f100000UL
+#define RM_TLMM_SIZE            0x102000UL
+#define RM_SLIDER_GPIO_N        198u            /* 0xc6: game_sw gpion (trial-108: cfg=0x801, rest=0) */
+#define RM_SLIDER_GPIO_S        199u            /* 0xc7: game_sw gpios (trial-108: cfg=0x801, rest=1) */
+#define RM_TLMM_CFG(g)          ((vm_offset_t)(g) * 0x1000UL)
+#define RM_TLMM_IO(g)           ((vm_offset_t)(g) * 0x1000UL + 4UL)
+#define RM_TLMM_FUNC_MASK       (0xfu << 2)
+#define RM_TLMM_OE_BIT          (1u << 9)
+#define RM_SLIDER_DEBOUNCE_NS   (30ULL * NSEC_PER_MSEC) /* nx789j-stock.dts debounce-interval = <0x1e> */
+#define RM_SLIDER_HAPTIC_PEAK   24000u          /* crisp single AW86927 tap via redwood_haptic_pretend */
+
+struct rm_slider_state {
+	bool     usable;
+	bool     initialized;
+	bool     muted;                 /* logical iOS mute/ringer state: 0=ring, 1=silent */
+	bool     boot_muted;
+	bool     cand_valid;
+	bool     cand_muted;
+	bool     haptic_clear_pending;
+	uint64_t cand_since_ns;
+	uint64_t last_toggle_ns;
+	uint32_t last_in198;
+	uint32_t last_in199;
+	uint32_t toggles;
+	uint32_t glitches;
+	uint32_t haptic_taps;
+};
+
+static vm_offset_t rm_tlmm;
+static struct rm_slider_state rm_slider;
+static int rm_slider_haptic = 1;        /* RW sysctl hw.nx789j_slider_haptic: 1=tap on live toggle */
+static int rm_slider_invert = 0;        /* RW sysctl hw.nx789j_slider_invert: 0=(198=1,199=0)->muted */
+
+SYSCTL_INT(_hw, OID_AUTO, nx789j_slider_haptic, CTLFLAG_RW | CTLFLAG_LOCKED,
+    &rm_slider_haptic, 0, "Play AW86927 tap on RedMagic side slider live toggle (never on boot)");
+SYSCTL_INT(_hw, OID_AUTO, nx789j_slider_invert, CTLFLAG_RW | CTLFLAG_LOCKED,
+    &rm_slider_invert, 0, "Invert RedMagic side slider mute polarity");
+
+/*
+ * Pure state-machine step for the complementary dual-pin slider (gpio198/gpio199).
+ * Returns:
+ *   0: no committed state change
+ *   1: boot initial state latched (NEVER triggers haptic; silent boot per #262)
+ *   2: live user toggle committed (may trigger one crisp AW86927 tap)
+ */
+static int
+rm_slider_step(struct rm_slider_state *s, uint32_t in198, uint32_t in199,
+    uint64_t now_ns, bool invert, bool *new_muted_out)
+{
+	bool raw_slid, logical_muted;
+
+	s->last_in198 = in198 & 1u;
+	s->last_in199 = in199 & 1u;
+
+	/* Complementary invariant: valid physical positions are strictly (0,1) or (1,0). */
+	if ((s->last_in198 ^ s->last_in199) != 1u) {
+		s->glitches++;
+		s->cand_valid = false;
+		return 0;
+	}
+
+	raw_slid = (s->last_in198 == 1u);
+	logical_muted = invert ? !raw_slid : raw_slid;
+
+	if (!s->cand_valid || s->cand_muted != logical_muted) {
+		s->cand_valid = true;
+		s->cand_muted = logical_muted;
+		s->cand_since_ns = now_ns;
+		return 0;
+	}
+	if (now_ns < s->cand_since_ns || (now_ns - s->cand_since_ns) < RM_SLIDER_DEBOUNCE_NS) {
+		return 0;
+	}
+
+	if (!s->initialized) {
+		s->initialized = true;
+		s->muted = logical_muted;
+		s->boot_muted = logical_muted;
+		if (new_muted_out != NULL) {
+			*new_muted_out = logical_muted;
+		}
+		return 1;
+	}
+	if (logical_muted != s->muted) {
+		s->muted = logical_muted;
+		s->toggles++;
+		s->last_toggle_ns = now_ns;
+		if (new_muted_out != NULL) {
+			*new_muted_out = logical_muted;
+		}
+		return 2;
+	}
+	return 0;
+}
+
+static void
+rm_slider_init(void)
+{
+	uint32_t cfg198, cfg199, io198, io199;
+
+	if (!dada) {
+		return;
+	}
+	rm_tlmm = ml_io_map(RM_TLMM_PHYS, RM_TLMM_SIZE);
+	if (rm_tlmm == 0) {
+		printf("buttons: slider: TLMM map failed\n");
+		return;
+	}
+	/* Strictly read-only: verify firmware left gpio198/199 as GPIO inputs (func=0, OE=0). */
+	cfg198 = rd(rm_tlmm + RM_TLMM_CFG(RM_SLIDER_GPIO_N));
+	cfg199 = rd(rm_tlmm + RM_TLMM_CFG(RM_SLIDER_GPIO_S));
+	io198 = rd(rm_tlmm + RM_TLMM_IO(RM_SLIDER_GPIO_N)) & 1u;
+	io199 = rd(rm_tlmm + RM_TLMM_IO(RM_SLIDER_GPIO_S)) & 1u;
+	if (((cfg198 & (RM_TLMM_FUNC_MASK | RM_TLMM_OE_BIT)) != 0) ||
+	    ((cfg199 & (RM_TLMM_FUNC_MASK | RM_TLMM_OE_BIT)) != 0)) {
+		printf("buttons: slider: gpio198(%#x)/gpio199(%#x) not GPIO inputs: left alone\n", cfg198, cfg199);
+		return;
+	}
+	rm_slider.usable = true;
+	rm_slider.last_in198 = io198;
+	rm_slider.last_in199 = io199;
+	printf("buttons: slider: RedMagic side switch ready (RO TLMM g198=%#x/%u g199=%#x/%u, 30ms debounce)\n",
+	    cfg198, io198, cfg199, io199);
+}
+
+static void
+rm_slider_poll(void)
+{
+	uint32_t in198, in199;
+	uint64_t now_ns = 0;
+	bool new_muted = false;
+	int rc;
+
+	if (!rm_slider.usable || rm_tlmm == 0) {
+		return;
+	}
+	if (rm_slider.haptic_clear_pending) {
+		rm_slider.haptic_clear_pending = false;
+		if (redwood_haptic_pretend != NULL) {
+			redwood_haptic_pretend(0);
+		}
+	}
+	in198 = rd(rm_tlmm + RM_TLMM_IO(RM_SLIDER_GPIO_N)) & 1u;
+	in199 = rd(rm_tlmm + RM_TLMM_IO(RM_SLIDER_GPIO_S)) & 1u;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
+	rc = rm_slider_step(&rm_slider, in198, in199, now_ns, rm_slider_invert != 0, &new_muted);
+	if (rc == 1) {
+		printf("buttons: slider: boot state=%s (g198=%u g199=%u, silent boot sync)\n",
+		    new_muted ? "SILENT" : "RING", in198, in199);
+		/* Sync initial state to HID without any haptic vibration (#262 silent boot compliance). */
+		if (new_muted) {
+			redwood_touch_post(REDWOOD_BUTTON_DOWN, REDWOOD_BUTTON_RINGER, 0, 0);
+		}
+	} else if (rc == 2) {
+		printf("buttons: slider: toggled -> %s (g198=%u g199=%u, #%u)\n",
+		    new_muted ? "SILENT" : "RING", in198, in199, rm_slider.toggles);
+		redwood_touch_post(new_muted ? REDWOOD_BUTTON_DOWN : REDWOOD_BUTTON_UP,
+		    REDWOOD_BUTTON_RINGER, 0, 0);
+		if (rm_slider_haptic != 0 && redwood_haptic_pretend != NULL) {
+			redwood_haptic_pretend(RM_SLIDER_HAPTIC_PEAK);
+			rm_slider.haptic_clear_pending = true;
+			rm_slider.haptic_taps++;
+		}
+	}
+}
+
+static int
+sysctl_nx789j_slider_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	char buf[256];
+	int len = snprintf(buf, sizeof(buf),
+	    "ready=%u init=%u in198=%u in199=%u muted=%u boot_muted=%u invert=%d haptic=%d toggles=%u glitches=%u taps=%u",
+	    rm_slider.usable ? 1u : 0u, rm_slider.initialized ? 1u : 0u,
+	    rm_slider.last_in198, rm_slider.last_in199,
+	    rm_slider.muted ? 1u : 0u, rm_slider.boot_muted ? 1u : 0u,
+	    rm_slider_invert, rm_slider_haptic,
+	    rm_slider.toggles, rm_slider.glitches, rm_slider.haptic_taps);
+
+	if (len < 0) {
+		return EINVAL;
+	}
+	if ((size_t)len >= sizeof(buf)) {
+		len = (int)sizeof(buf) - 1;
+	}
+	return SYSCTL_OUT(req, buf, (size_t)len + 1u);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_slider_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_slider_stats, "A", "NX789J RedMagic side gaming slider stats");
+
 /* Step 3: is each peripheral what the registers above are those of? */
 static bool
 identify(const struct peripheral *p, uint8_t type, uint8_t subtype_from, uint8_t subtype_to)
@@ -526,8 +725,10 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 
 	printf("buttons: step 5: watching%s%s%s, every %u ms: power is the side button\n", power.usable ? " power" : "",
 	    volume_up.usable ? " volume-up" : "", volume_down.usable ? " volume-down" : "", POLL_MS);
+	rm_slider_init();
 	for (unsigned tick = 1;; tick++) {
 		buttons_poll();
+		rm_slider_poll();
 		/* once early on as well: a short run is to say what the reads cost too */
 		if (tick % MINUTE_TICKS == 0 || tick == 10 * 1000 / POLL_MS) {
 			say_summary();

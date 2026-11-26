@@ -76,10 +76,20 @@
 /* the directories whose contents are not kept (the directory itself is) */
 static const char *const SKIP[] = {
 	"tmp",                  /* its name says it */
+	"mobile/tmp",           /* mobile user transient temp files (audiomxd/assetsd caches) */
 	"run",                  /* runtime sockets and pid files: this boot's, not the last one's */
 	"vm",                   /* the compressor's swap */
 	"log", "logs",          /* what the last boot said */
 	"db/diagnostics", "db/uuidtext",        /* logd's archive: tens of MB a boot, and remade */
+	"db/systemstats",       /* binary telemetry stats, regenerated on demand */
+	"db/dscsym",            /* dyld shared cache symbolication metadata, regenerated on demand */
+	"Keychains/Analytics",  /* keychain telemetry only (preserves Keychains/keychain-2.db*) */
+	"root/Library/Caches/com.apple.coresymbolicationd",     /* ~50 MiB crash symbol cache (keeps org.unixnu.metal) */
+	"mobile/Library/Caches/GeoServices",                    /* ~50 MiB Maps/geod tile & icon cache (keeps m2v-shared) */
+	"mobile/Library/Caches/com.apple.amsengagementd",       /* App Store engagement cache */
+	"mobile/Library/Caches/com.apple.amsengagementd.classicdatavault", /* App Store analytics cache */
+	"mobile/Library/Caches/com.apple.AppleMediaServices",   /* AppleMediaServices cache */
+	"mobile/Library/DuetExpertCenter",                      /* pruned duetexpertd stale biome streams */
 	"jb",                   /* the package prefix, grafted from the read-only image at every boot */
 	"hakios_fonts",         /* extracted from 20 GiB HKFONT01 bundle by font_load at every boot */
 	"redwood-hot",          /* hotd transient staging directory */
@@ -191,8 +201,9 @@ release(void)
 	(void)sysctl_set_int("kern.redwood.var_busy", 0);
 }
 
-/* ---- checksum (the same one the loader reads a write back with) ---- */
+/* ---- checksum (the same IEEE 802.3 0xedb88320 one the loader reads a write back with) ---- */
 
+#if !defined(__aarch64__)
 static uint32_t crc_table[256];
 
 static void
@@ -218,6 +229,72 @@ crc_add(uint32_t c, const void *p, uint64_t n)
 	}
 	return c;
 }
+#else
+static void
+crc_init(void)
+{
+}
+
+static uint32_t
+crc_add(uint32_t c, const void *p, uint64_t n)
+{
+	const uint8_t *b = p;
+
+	if (n >= 1 && (((uintptr_t)b) & 1u)) {
+		uint32_t v = *b++;
+		__asm__(".arch_extension crc\n\tcrc32b %w0, %w0, %w1" : "+r"(c) : "r"(v));
+		n--;
+	}
+	if (n >= 2 && (((uintptr_t)b) & 2u)) {
+		uint32_t v = *(const uint16_t *)b;
+		__asm__(".arch_extension crc\n\tcrc32h %w0, %w0, %w1" : "+r"(c) : "r"(v));
+		b += 2;
+		n -= 2;
+	}
+	if (n >= 4 && (((uintptr_t)b) & 4u)) {
+		uint32_t v = *(const uint32_t *)b;
+		__asm__(".arch_extension crc\n\tcrc32w %w0, %w0, %w1" : "+r"(c) : "r"(v));
+		b += 4;
+		n -= 4;
+	}
+	while (n >= 32) {
+		const uint64_t *q = (const uint64_t *)b;
+		uint64_t v0 = q[0], v1 = q[1], v2 = q[2], v3 = q[3];
+		__asm__(
+			".arch_extension crc\n\t"
+			"crc32x %w0, %w0, %x1\n\t"
+			"crc32x %w0, %w0, %x2\n\t"
+			"crc32x %w0, %w0, %x3\n\t"
+			"crc32x %w0, %w0, %x4"
+			: "+r"(c) : "r"(v0), "r"(v1), "r"(v2), "r"(v3));
+		b += 32;
+		n -= 32;
+	}
+	while (n >= 8) {
+		uint64_t v = *(const uint64_t *)b;
+		__asm__(".arch_extension crc\n\tcrc32x %w0, %w0, %x1" : "+r"(c) : "r"(v));
+		b += 8;
+		n -= 8;
+	}
+	if (n >= 4) {
+		uint32_t v = *(const uint32_t *)b;
+		__asm__(".arch_extension crc\n\tcrc32w %w0, %w0, %w1" : "+r"(c) : "r"(v));
+		b += 4;
+		n -= 4;
+	}
+	if (n >= 2) {
+		uint32_t v = *(const uint16_t *)b;
+		__asm__(".arch_extension crc\n\tcrc32h %w0, %w0, %w1" : "+r"(c) : "r"(v));
+		b += 2;
+		n -= 2;
+	}
+	if (n >= 1) {
+		uint32_t v = *b;
+		__asm__(".arch_extension crc\n\tcrc32b %w0, %w0, %w1" : "+r"(c) : "r"(v));
+	}
+	return c;
+}
+#endif
 
 static uint32_t
 head_checksum(const struct head *h)
@@ -234,6 +311,11 @@ static int fd = -1;
 static uint8_t *buffer;
 static uint8_t *already;                /* what the slot holds there now, to not write it again */
 static uint64_t skipped_blocks, written_blocks;
+#define COMPARE_MISS_LIMIT      2       /* stop pre-reading after N consecutive 4 MiB mismatches (shifted stream) */
+static int compare_active;              /* 1 while pre-reading target slot to deduplicate unchanged 4 MiB chunks */
+static int compare_misses;
+static off_t compare_limit;             /* exclusive byte offset of prior valid archive in target slot */
+static uint64_t compare_reads_skipped;
 static uint64_t buffered;               /* bytes in the buffer: to be written, or still to be read */
 static uint64_t taken;                  /* of those, already read out (load) */
 static off_t at;                        /* where in the device the buffer begins */
@@ -323,19 +405,30 @@ out_flush(int last)
 		return 0;
 	}
 	/*
-	 * What is already there is read first, and if it is what we were about to write, it is not
-	 * written. A volume that iOS has stopped touching packs to the very same bytes -- measured:
-	 * two saves a minute apart came out with the same checksum -- and the slots hold alternate
-	 * copies of it, so a save that changes nothing then costs reads and no writes at all. Reads
-	 * of this storage are several times cheaper than writes, and flash wears by writing.
+	 * What is already there is read first while the target slot held a valid prior archive and
+	 * the stream has not diverged. Once an early file changes size, every subsequent byte shifts
+	 * in the flat archive; stopping pre-reads after COMPARE_MISS_LIMIT consecutive 4 MiB misses
+	 * (or immediately when the target slot had no valid header) avoids hundreds of MB of futile
+	 * UFS reads while still preserving zero-write deduplication for unchanged saves.
 	 */
-	if (already != NULL && device_read(at, already, n) && memcmp(already, buffer, (size_t)n) == 0) {
-		skipped_blocks += n / BLOCK;
-	} else if (!device_write(at, buffer, n)) {
-		return 0;
-	} else {
-		written_blocks += n / BLOCK;
+	if (already != NULL && compare_active && at + (off_t)n <= compare_limit) {
+		if (device_read(at, already, n) && memcmp(already, buffer, (size_t)n) == 0) {
+			skipped_blocks += n / BLOCK;
+			compare_misses = 0;
+			at += (off_t)n;
+			buffered = 0;
+			return 1;
+		}
+		if (++compare_misses >= COMPARE_MISS_LIMIT) {
+			compare_active = 0;
+		}
+	} else if (already != NULL) {
+		compare_reads_skipped += n / BLOCK;
 	}
+	if (!device_write(at, buffer, n)) {
+		return 0;
+	}
+	written_blocks += n / BLOCK;
 	at += (off_t)n;
 	buffered = 0;
 	return 1;
@@ -841,15 +934,21 @@ pack_tree(const char *relative)
 static int
 save(void)
 {
-	struct head old, h;
-	int slot, best;
+	struct head old, prev_target, h;
+	struct timeval t0 = { 0, 0 }, t1 = { 0, 0 };
+	uint64_t elapsed_ms = 0;
+	int slot, best, target_valid;
 	static uint8_t block[BLOCK];
 
+	gettimeofday(&t0, NULL);
 	memset(&old, 0, sizeof(old));
+	memset(&prev_target, 0, sizeof(prev_target));
 	best = newest(&old);
 	slot = best < 0 ? 0 : (best + 1) % SLOTS;
-	printf("var_store: saving into slot %d (slot %d holds generation %llu)\n", slot, best,
-	    best < 0 ? 0ULL : (unsigned long long)old.generation);
+	target_valid = read_head(slot, &prev_target);
+	printf("var_store: saving into slot %d (slot %d holds generation %llu%s)\n", slot, best,
+	    best < 0 ? 0ULL : (unsigned long long)old.generation,
+	    target_valid ? "" : ", target slot empty");
 
 	/* the slot's header first, so that a save cut short cannot leave an old header over a new archive */
 	memset(block, 0, sizeof(block));
@@ -861,6 +960,12 @@ save(void)
 	last_saved_at = best < 0 ? 0 : old.seconds;
 	changed_entries = changed_bytes = 0;
 	skipped_blocks = written_blocks = 0;
+	compare_active = target_valid ? 1 : 0;
+	compare_misses = 0;
+	compare_limit = target_valid
+	    ? slot_at(slot) + BLOCK + (off_t)((prev_target.bytes + BLOCK - 1) & ~(uint64_t)(BLOCK - 1))
+	    : 0;
+	compare_reads_skipped = 0;
 	arena_used = names_used = unsorted_dirs = 0;
 	/* a watcher saves more than once: nothing of the save before is carried into this one */
 	memset(links, 0, LINKS * sizeof(*links));
@@ -894,6 +999,12 @@ save(void)
 	if (!device_write(slot_at(slot), block, BLOCK)) {
 		return 0;
 	}
+	gettimeofday(&t1, NULL);
+	{
+		int64_t dm = ((int64_t)t1.tv_sec - (int64_t)t0.tv_sec) * 1000 +
+		    ((int64_t)t1.tv_usec - (int64_t)t0.tv_usec) / 1000;
+		elapsed_ms = dm > 0 ? (uint64_t)dm : 0;
+	}
 	printf("var_store: slot %d: generation %llu, %llu entries, %llu bytes, crc %08x%s%s\n", slot,
 	    (unsigned long long)h.generation, (unsigned long long)h.entries, (unsigned long long)h.bytes,
 	    h.crc, skipped_kinds ? " (sockets and the like left out)" : "",
@@ -903,8 +1014,10 @@ save(void)
 		    "(%llu seconds ago)\n", (unsigned long long)changed_entries,
 		    (unsigned long long)changed_bytes, (unsigned long long)(h.seconds - last_saved_at));
 	}
-	printf("var_store: %llu blocks into the flash, %llu left alone (they held this already)%s\n",
+	printf("var_store: %llu blocks into the flash, %llu left alone (they held this already), "
+	    "%llu pre-reads skipped, %llu ms%s\n",
 	    (unsigned long long)written_blocks, (unsigned long long)skipped_blocks,
+	    (unsigned long long)compare_reads_skipped, (unsigned long long)elapsed_ms,
 	    unsorted_dirs ? " (a directory was too big to put in order)" : "");
 	return 1;
 }
@@ -1402,6 +1515,10 @@ watch(int seconds)
 
 			if (signaled != 0) {
 				printf("var_store: received signal %d: saving before exit\n", signaled);
+				if (signaled == MINI_SIGTERM) {
+					/* Orderly iOS shutdown: blank OLED immediately to eliminate frozen status-bar UI. */
+					(void)sysctl_set_int("hw.nx789j_panel_power", 0);
+				}
 			}
 			ok = save_once();
 			if (!ok) {

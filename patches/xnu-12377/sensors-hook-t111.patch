@@ -1,0 +1,260 @@
+--- a/bsd/dev/redwood_adsp.c
++++ b/bsd/dev/redwood_adsp.c
+@@ -2776,6 +2776,22 @@
+ 	bool there;
+ } qrtr_servers[64];
+ static uint32_t qrtr_peer, qrtr_in, qrtr_out, qrtr_hellos, qrtr_lookups;
++static LCK_MTX_DECLARE(qrtr_srv_lock, &adsp_lock_group);
++typedef void (*redwood_adsp_qrtr_rx_t)(uint32_t from_node, uint32_t from_port, uint32_t to_port,
++    const uint8_t *data, uint32_t length);
++static uint32_t qrtr_rx_port;
++static redwood_adsp_qrtr_rx_t qrtr_rx_cb;
++
++extern bool redwood_adsp_qrtr_find(uint32_t service, uint32_t *node_out, uint32_t *port_out);
++extern int  redwood_adsp_qrtr_send(uint32_t from_port, uint32_t to_node, uint32_t to_port,
++    const void *data, uint32_t length);
++extern int  redwood_adsp_qrtr_del_client(uint32_t local_port);
++extern void redwood_adsp_qrtr_set_rx(uint32_t local_port, redwood_adsp_qrtr_rx_t cb);
++
++extern void redwood_sensors_adsp_up(void) __attribute__((weak));
++extern void redwood_sensors_adsp_down(void) __attribute__((weak));
++extern void redwood_sensors_quiesce(void) __attribute__((weak));
++extern void redwood_sensors_service_event(bool arrived, uint32_t node, uint32_t port) __attribute__((weak));
+ 
+ /* a datagram from our node on an edge's IPCRTR (the audio DSP's: qrtr_out_packet(); the modem's: mpss_qrtr_out()) */
+ static int
+@@ -2812,6 +2828,64 @@
+ 	return error;
+ }
+ 
++bool
++redwood_adsp_qrtr_find(uint32_t service, uint32_t *node_out, uint32_t *port_out)
++{
++	bool hit = false;
++
++	lck_mtx_lock(&qrtr_srv_lock);
++	for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
++		if (qrtr_servers[i].there && qrtr_servers[i].service == service) {
++			if (node_out != NULL) {
++				*node_out = qrtr_servers[i].node;
++			}
++			if (port_out != NULL) {
++				*port_out = qrtr_servers[i].port;
++			}
++			hit = true;
++			break;
++		}
++	}
++	lck_mtx_unlock(&qrtr_srv_lock);
++	return hit;
++}
++
++int
++redwood_adsp_qrtr_send(uint32_t from_port, uint32_t to_node, uint32_t to_port, const void *data, uint32_t length)
++{
++	if (data == NULL || length == 0 || length > 4096) {
++		return EINVAL;
++	}
++	if (!glink.up || !glink.channel[CHANNEL_QRTR].open) {
++		return ENOTCONN;
++	}
++	return qrtr_out_packet(QRTR_DATA, from_port, to_node, to_port, data, length);
++}
++
++int
++redwood_adsp_qrtr_del_client(uint32_t local_port)
++{
++	struct qrtr_control del = { .command = QRTR_DEL_CLIENT, .words = { QRTR_US, local_port } };
++
++	if (!glink.up || !glink.channel[CHANNEL_QRTR].open || qrtr_peer == 0) {
++		return ENOTCONN;
++	}
++	return qrtr_out_packet(QRTR_DEL_CLIENT, QRTR_CONTROL, qrtr_peer, QRTR_CONTROL, &del, sizeof(del));
++}
++
++/* Lock-free atomic registration so panic quiesce can detach safely with interrupts off. */
++void
++redwood_adsp_qrtr_set_rx(uint32_t local_port, redwood_adsp_qrtr_rx_t cb)
++{
++	if (cb == NULL) {
++		__atomic_store_n(&qrtr_rx_cb, (redwood_adsp_qrtr_rx_t)NULL, __ATOMIC_RELEASE);
++		__atomic_store_n(&qrtr_rx_port, 0u, __ATOMIC_RELEASE);
++	} else {
++		__atomic_store_n(&qrtr_rx_port, local_port, __ATOMIC_RELEASE);
++		__atomic_store_n(&qrtr_rx_cb, cb, __ATOMIC_RELEASE);
++	}
++}
++
+ static void
+ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *control)
+ {
+@@ -2827,6 +2901,7 @@
+ 		printf("adsp: qrtr: HELLO FROM NODE %u; ours to it: %s\n", header->from_node, error == 0 ? "SENT" : "NOT SENT");
+ 		break;
+ 	case QRTR_NEW_SERVER:
++		lck_mtx_lock(&qrtr_srv_lock);
+ 		for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
+ 			if (qrtr_servers[i].there && qrtr_servers[i].node == control->words[2] && qrtr_servers[i].port == control->words[3]) {
+ 				found = (int)i;
+@@ -2843,16 +2918,25 @@
+ 			qrtr_servers[found].node = control->words[2];
+ 			qrtr_servers[found].port = control->words[3];
+ 		}
++		lck_mtx_unlock(&qrtr_srv_lock);
+ 		printf("adsp: qrtr: a service: %u (%#x), version %u, instance %u, at node %u port %u\n", control->words[0],
+ 		    control->words[0], control->words[1] & 0xff, control->words[1] >> 8, control->words[2], control->words[3]);
++		if (control->words[0] == 400u && redwood_sensors_service_event != NULL) {
++			redwood_sensors_service_event(true, control->words[2], control->words[3]);
++		}
+ 		break;
+ 	case QRTR_DEL_SERVER:
+ 		printf("adsp: qrtr: service %u at node %u port %u has gone\n", control->words[0], control->words[2], control->words[3]);
++		lck_mtx_lock(&qrtr_srv_lock);
+ 		for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
+ 			if (qrtr_servers[i].there && qrtr_servers[i].node == control->words[2] && qrtr_servers[i].port == control->words[3]) {
+ 				qrtr_servers[i].there = false;
+ 			}
+ 		}
++		lck_mtx_unlock(&qrtr_srv_lock);
++		if (control->words[0] == 400u && redwood_sensors_service_event != NULL) {
++			redwood_sensors_service_event(false, 0, 0);
++		}
+ 		break;
+ 	case QRTR_NEW_LOOKUP:
+ 		/* the DSP looks for a service of ours (a protection domain's locator, say): there are none yet */
+@@ -2863,7 +2947,12 @@
+ 		break;
+ 	case QRTR_BYE:
+ 		printf("adsp: qrtr: BYE from node %u\n", header->from_node);
++		lck_mtx_lock(&qrtr_srv_lock);
+ 		bzero(qrtr_servers, sizeof(qrtr_servers));
++		lck_mtx_unlock(&qrtr_srv_lock);
++		if (redwood_sensors_service_event != NULL) {
++			redwood_sensors_service_event(false, 0, 0);
++		}
+ 		break;
+ 	default:
+ 		break;
+@@ -2934,6 +3023,15 @@
+ 		qrtr_control(&header, &control);
+ 		return;
+ 	}
++	{
++		redwood_adsp_qrtr_rx_t rx = __atomic_load_n(&qrtr_rx_cb, __ATOMIC_ACQUIRE);
++		uint32_t rx_port = __atomic_load_n(&qrtr_rx_port, __ATOMIC_ACQUIRE);
++
++		if (header.type == QRTR_DATA && rx != NULL && header.to_port == rx_port) {
++			rx(header.from_node, header.from_port, header.to_port, data + at, header.size);
++			return;
++		}
++	}
+ 	printf("adsp: qrtr: a datagram of %u bytes from node %u port %u to our port %u: nobody here listens there\n", header.size,
+ 	    header.from_node, header.from_port, header.to_port);
+ }
+@@ -3939,7 +4037,13 @@
+ 		channel->last = NULL;
+ 	}
+ 	lck_mtx_unlock(&glink_lock);
+-	bzero(qrtr_servers, sizeof(qrtr_servers));
++	if (!leaving) {
++		lck_mtx_lock(&qrtr_srv_lock);
++		bzero(qrtr_servers, sizeof(qrtr_servers));
++		lck_mtx_unlock(&qrtr_srv_lock);
++	} else {
++		bzero(qrtr_servers, sizeof(qrtr_servers));
++	}
+ 	qrtr_peer = 0;
+ }
+ 
+@@ -4157,6 +4261,9 @@
+ void
+ redwood_adsp_stop(void)
+ {
++	if (redwood_sensors_adsp_down != NULL) {
++		redwood_sensors_adsp_down();
++	}
+ 	battmgr_stop();
+ 	redwood_sound_dsp_down();               /* the amplifiers, the stream and the port first, while the DSP still listens */
+ 	redwood_mic_dsp_down();                 /* and what the microphones' path has asked for */
+@@ -4182,6 +4289,9 @@
+ void
+ redwood_adsp_quiesce(void)
+ {
++	if (redwood_sensors_quiesce != NULL) {
++		redwood_sensors_quiesce();
++	}
+ 	redwood_sound_quiesce();                /* the amplifiers off, whatever the DSP's state */
+ 	if (!dsp_started) {
+ 		return;
+@@ -4249,6 +4359,9 @@
+ 		redwood_sound_dsp_up();         /* (boot-arg sound=N: the speakers' path, redwood_sound.c) */
+ 		redwood_mic_dsp_up();           /* (boot-arg mic=N: the microphones' path, redwood_mic.c) */
+ 		battmgr_start();                /* (how the battery is, from the DSP; battmgr=0: not asked) */
++		if (redwood_sensors_adsp_up != NULL) {
++			redwood_sensors_adsp_up();
++		}
+ 	} else {
+ 		tell("adsp: THE AUDIO DSP DID NOT COME UP: step %u failed (%s); see the kernel's own log for the steps\n", step + 1,
+ 		    last_write);
+--- a/iokit/Kernel/MiniAppleARMBacklight.cpp
++++ b/iokit/Kernel/MiniAppleARMBacklight.cpp
+@@ -48,6 +48,7 @@
+ #define kBLMilliNitsMax         400000u
+ #define kBLLogMS                150u
+ #define kBLApplyMinMS           8u              /* coalesce rapid slider bursts to <= 125 Hz */
++#define kBLAutoYieldMS          30000u          /* yield ALS auto-BL for 30 s after manual brightness */
+ 
+ /* 11-point 5 + 395*x^1.55 perceptual curve matching CoreBrightness 23G90 (0x1e2746810). */
+ static const uint32_t kBLMarketingMilliNits[] = {
+@@ -140,6 +141,7 @@
+ 	thread_call_t           apply_call;
+ 	uint64_t                logged;
+ 	uint64_t                last_apply;
++	uint64_t                last_manual;
+ 	uint64_t                last_v;
+ 	uint64_t                last_millinits;
+ 	uint32_t                pending_v;
+@@ -398,6 +400,7 @@
+ 	}
+ 
+ 	bl.req_count++;
++	bl.last_manual = mach_absolute_time();
+ 	bl.last_v = v;
+ 	bl.last_millinits = millinits;
+ 	bl_schedule_apply_locked((uint32_t) v);
+@@ -452,6 +455,35 @@
+ 	return kIOReturnSuccess;
+ }
+ 
++extern "C" bool MiniAppleARMBacklightSetAutoMillinits(uint32_t millinits);
++
++extern "C" bool
++MiniAppleARMBacklightSetAutoMillinits(uint32_t millinits)
++{
++	uint64_t now, grace, mn, v;
++
++	if (bl.service == NULL || bl.lock == NULL || hakios_dada_panel_is_off()) {
++		return false;
++	}
++	now = mach_absolute_time();
++	nanoseconds_to_absolutetime((uint64_t) kBLAutoYieldMS * NSEC_PER_MSEC, &grace);
++	IOLockLock(bl.lock);
++	if ((bl.applied_v == 0 && !bl.apply_pending) ||
++	    (bl.last_manual != 0 && now >= bl.last_manual && (now - bl.last_manual) < grace)) {
++		IOLockUnlock(bl.lock);
++		return false;
++	}
++	mn = millinits < kBLMilliNitsMin ? kBLMilliNitsMin :
++	    millinits > kBLMilliNitsMax ? kBLMilliNitsMax : millinits;
++	v = millinits_to_dbv(mn);
++	bl.last_v = v;
++	bl.last_millinits = mn;
++	bl_schedule_apply_locked((uint32_t) v);
++	bl.service->publish(v, mn);
++	IOLockUnlock(bl.lock);
++	return true;
++}
++
+ void
+ MiniAppleARMBacklightStart(IOService * provider)
+ {

@@ -1,0 +1,69 @@
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -149,6 +149,7 @@ bsd/dev/redwood_adsp.c	standard
+ bsd/dev/redwood_image.c	standard
+ bsd/dev/hakios_nx789j_modem.c	standard
+ bsd/dev/redwood_rtc.c	standard
++bsd/dev/redwood_bt.c	standard
+ bsd/dev/redwood_virtio_blk.c	standard
+ bsd/dev/redwood_sparse.c	standard
+ bsd/dev/redwood_sound.c	standard
+--- a/bsd/dev/redwood_input.c
++++ b/bsd/dev/redwood_input.c
+@@ -286,6 +286,11 @@ redwood_input_init(void)
+ 	{
+ 		extern void redwood_rtc_init(void);
+ 
+ 		redwood_rtc_init();            /* Step 24/22/27 read-only Stage 1 hardware probe (periph_probe=0 to disable) */
+ 	}
++	{
++		extern void redwood_bt_init(void);
++
++		redwood_bt_init();             /* Step 22 QCC2072 BT Stage 2 (boot zero-write; hw.nx789j_bt_ctl trigger) */
++	}
+ }
+--- a/osfmk/arm64/loader_return.c
++++ b/osfmk/arm64/loader_return.c
+@@ -64,6 +64,8 @@ extern void redwood_mic_quiesce(void);
+ extern void hakios_dada_audio_quiesce(void);
+ extern void hakios_dada_camera_quiesce(void);
+ extern void hakios_nx789j_modem_quiesce(void);
++extern void redwood_bt_stop(void);
++extern void redwood_bt_quiesce(void);
+ extern void redwood_ufs_quiesce(void);
+ extern void redwood_ufs_close(void);
+ extern void redwood_var_save_on_return(void);   /* bsd/dev/redwood_ufs.c: the data volume into the flash */
+@@ -551,6 +553,7 @@ loader_return(void)
+ 	hakios_dada_audio_quiesce();    /* WCD9395 micbias/TX quiesce if dadamic=2/3 was active */
+ 	hakios_dada_camera_quiesce();   /* SM8750 camera sensors/clocks/LDOs quiesce if cam_probe=2 was active */
+ 	hakios_nx789j_modem_quiesce();  /* SM8750 MPSS PAS shutdown if mpss_probe=2/3 was active */
++	redwood_bt_quiesce();           /* SM8750 QCC2072 BT_EN low only (never touches s7i) */
+ 	/*
+ 	 * A panic's text is first collected in the panic buffer and only later
+ 	 * flushed to the console; if the console itself is what failed, that
+@@ -599,6 +602,7 @@ loader_return_for(bool poweroff)
+ 		    poweroff ? 1u : 0u, psci_po);
+ 		loader_log_puts(poweroff ? "\n--- orderly poweroff requested by iOS ---\n" :
+ 		    "\n--- orderly restart requested by iOS ---\n");
++		redwood_bt_stop();
+ 		redwood_wifi_stop();
+ 		redwood_adsp_stop();
+ 		redwood_torch_quiesce();
+@@ -635,6 +639,7 @@ loader_return_for(bool poweroff)
+ 		hakios_dada_audio_quiesce();
+ 		hakios_dada_camera_quiesce();
+ 		hakios_nx789j_modem_quiesce();
++		redwood_bt_quiesce();
+ 		(void)psci_smp_system_off();
+ 		loader_log_puts("hakios: direct PSCI_SYSTEM_OFF returned, falling back to loader poweroff intent\n");
+ 	}
+@@ -724,6 +729,7 @@ loader_return_finish(const char *banner, uint32_t as_panic)
+ 	if (!as_panic) {
+ 		redwood_var_save_on_return();   /* the data volume kept, while the system is still whole */
+ 		redwood_adreno_stop();          /* a GPU kept for the system is given back while there is a thread to wait in */
++		redwood_bt_stop();              /* QCC2072 BT off before Wi-Fi stop (BT_EN low only, s7i untouched) */
+ 		redwood_wifi_stop();            /* and the Wi-Fi DSP, if it runs, shut down */
+ 		redwood_adsp_stop();            /* and the audio DSP */
+ #if XNU_QCOM_USB_DEBUG
+ 		(void)qcom_usb_debug_wait_drained(500);
+ 		(void)qcom_usb_debug_stop();

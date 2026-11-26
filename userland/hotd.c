@@ -60,6 +60,13 @@ static uint32_t crc_tab[256];
 static uint8_t req_buf[HOT_MAX_PAYLOAD + 16];
 static uint8_t rep_buf[HOT_MAX_PAYLOAD + 16];
 static time_t start_time;
+static volatile sig_atomic_t g_stop;
+
+static void on_term_signal(int sig)
+{
+    (void)sig;
+    g_stop = 1;
+}
 
 static void crc32_init(void)
 {
@@ -101,13 +108,19 @@ static int read_exact(int fd, uint8_t *buf, size_t n)
 {
     size_t off = 0;
     while (off < n) {
+        if (g_stop) return -1;
         ssize_t r = read(fd, buf + off, n - off);
         if (r > 0) {
             off += (size_t)r;
         } else if (r == 0) {
+            if (g_stop) return -1;
             usleep(1000);
         } else {
-            if (errno == EINTR || errno == EAGAIN) continue;
+            if (errno == EINTR) {
+                if (g_stop) return -1;
+                continue;
+            }
+            if (errno == EAGAIN) continue;
             return -1;
         }
     }
@@ -118,11 +131,16 @@ static int write_exact(int fd, const uint8_t *buf, size_t n)
 {
     size_t off = 0;
     while (off < n) {
+        if (g_stop) return -1;
         ssize_t w = write(fd, buf + off, n - off);
         if (w > 0) {
             off += (size_t)w;
         } else if (w < 0) {
-            if (errno == EINTR || errno == EAGAIN) continue;
+            if (errno == EINTR) {
+                if (g_stop) return -1;
+                continue;
+            }
+            if (errno == EAGAIN) continue;
             return -1;
         }
     }
@@ -578,6 +596,10 @@ static void handle_run(int fd, uint32_t seq, const uint8_t *p, uint32_t len)
     struct timeval tv0, tv1;
     gettimeofday(&tv0, NULL);
     for (;;) {
+        if (g_stop) {
+            kill(pid, SIGKILL);
+            break;
+        }
         gettimeofday(&tv1, NULL);
         long elapsed_ms = (tv1.tv_sec - tv0.tv_sec) * 1000L + (tv1.tv_usec - tv0.tv_usec) / 1000L;
         if (elapsed_ms >= 20000L) {
@@ -586,6 +608,13 @@ static void handle_run(int fd, uint32_t seq, const uint8_t *p, uint32_t len)
         }
         struct pollfd pf = { .fd = pfd[0], .events = POLLIN };
         int pr = poll(&pf, 1, 200);
+        if (pr < 0 && errno == EINTR) {
+            if (g_stop) {
+                kill(pid, SIGKILL);
+                break;
+            }
+            continue;
+        }
         if (pr > 0) {
             ssize_t r = read(pfd[0], rep_buf + used, (cap - used > 4096) ? 4096 : (cap - used));
             if (r > 0) {
@@ -692,19 +721,29 @@ static void ensure_writable_redwood_lib(void)
 int main(void)
 {
     signal(SIGPIPE, SIG_IGN);
+    {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = on_term_signal;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = 0; /* no SA_RESTART so blocking /dev/redwood-usb read exits immediately on SIGTERM */
+        (void)sigaction(SIGTERM, &sa, NULL);
+        (void)sigaction(SIGINT, &sa, NULL);
+    }
     crc32_init();
     start_time = time(NULL);
     ensure_writable_redwood_lib();
     klog("hotd: starting (pid=%d, dev=%s)\n", (int)getpid(), HOT_DEV_PATH);
 
-    for (;;) {
+    while (!g_stop) {
         int fd = open(HOT_DEV_PATH, O_RDWR);
         if (fd < 0) {
+            if (g_stop) break;
             sleep(1);
             continue;
         }
         klog("hotd: attached %s\n", HOT_DEV_PATH);
-        for (;;) {
+        while (!g_stop) {
             if (read_frame_magic(fd) < 0) break;
             struct hot_req_hdr hdr;
             memcpy(hdr.magic, "HOT1", 4);
@@ -775,7 +814,9 @@ int main(void)
         }
         upload_abort();
         close(fd);
+        if (g_stop) break;
         sleep(1);
     }
+    klog("hotd: exiting cleanly on shutdown signal\n");
     return 0;
 }

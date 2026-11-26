@@ -1682,19 +1682,97 @@ ufs_hash_partition(efi_block_io *bio, const char *name, uint64_t bytes)
 	    (READ_SYSREG(CNTVCT_EL0) - started) * 1000 / READ_SYSREG(CNTFRQ_EL0));
 }
 
-/* CRC-32 as GPT uses it (IEEE 802.3, reflected, 0xedb88320) */
+/* CRC-32 as GPT and UFS write verification use it (IEEE 802.3, reflected, 0xedb88320). */
+static uint32_t ufs_crc32_table[256];
+
 static uint32_t
-ufs_crc32(const uint8_t *p, uint64_t n)
+ufs_crc32_sw(const uint8_t *p, uint64_t n)
 {
 	uint32_t c = 0xffffffffu;
 
-	for (uint64_t i = 0; i < n; i++) {
-		c ^= p[i];
-		for (int k = 0; k < 8; k++) {
-			c = (c >> 1) ^ (0xedb88320u & (0u - (c & 1)));
+	if (ufs_crc32_table[1] == 0) {
+		for (uint32_t i = 0; i < 256u; i++) {
+			uint32_t v = i;
+
+			for (int k = 0; k < 8; k++) {
+				v = (v >> 1) ^ (0xedb88320u & (0u - (v & 1u)));
+			}
+			ufs_crc32_table[i] = v;
 		}
 	}
+	for (uint64_t i = 0; i < n; i++) {
+		c = ufs_crc32_table[(c ^ p[i]) & 0xffu] ^ (c >> 8);
+	}
 	return ~c;
+}
+
+static uint32_t
+ufs_crc32(const uint8_t *p, uint64_t n)
+{
+	if (n == 0) {
+		return 0;
+	}
+#if defined(__aarch64__)
+	if (((READ_SYSREG(ID_AA64ISAR0_EL1) >> 16) & 0xfu) != 0) {
+		uint32_t c = 0xffffffffu;
+
+		/* Align to 8-byte boundary before 64-bit hardware crc32x loop (IEEE 0xedb88320). */
+		if (n >= 1 && (((uintptr_t)p) & 1u)) {
+			uint32_t b = *p++;
+			__asm__(".arch_extension crc\n\tcrc32b %w0, %w0, %w1" : "+r"(c) : "r"(b));
+			n--;
+		}
+		if (n >= 2 && (((uintptr_t)p) & 2u)) {
+			uint32_t h = *(const uint16_t *)p;
+			__asm__(".arch_extension crc\n\tcrc32h %w0, %w0, %w1" : "+r"(c) : "r"(h));
+			p += 2;
+			n -= 2;
+		}
+		if (n >= 4 && (((uintptr_t)p) & 4u)) {
+			uint32_t w = *(const uint32_t *)p;
+			__asm__(".arch_extension crc\n\tcrc32w %w0, %w0, %w1" : "+r"(c) : "r"(w));
+			p += 4;
+			n -= 4;
+		}
+		while (n >= 32) {
+			const uint64_t *q = (const uint64_t *)p;
+			uint64_t v0 = q[0], v1 = q[1], v2 = q[2], v3 = q[3];
+			__asm__(
+				".arch_extension crc\n\t"
+				"crc32x %w0, %w0, %x1\n\t"
+				"crc32x %w0, %w0, %x2\n\t"
+				"crc32x %w0, %w0, %x3\n\t"
+				"crc32x %w0, %w0, %x4"
+				: "+r"(c) : "r"(v0), "r"(v1), "r"(v2), "r"(v3));
+			p += 32;
+			n -= 32;
+		}
+		while (n >= 8) {
+			uint64_t v = *(const uint64_t *)p;
+			__asm__(".arch_extension crc\n\tcrc32x %w0, %w0, %x1" : "+r"(c) : "r"(v));
+			p += 8;
+			n -= 8;
+		}
+		if (n >= 4) {
+			uint32_t w = *(const uint32_t *)p;
+			__asm__(".arch_extension crc\n\tcrc32w %w0, %w0, %w1" : "+r"(c) : "r"(w));
+			p += 4;
+			n -= 4;
+		}
+		if (n >= 2) {
+			uint32_t h = *(const uint16_t *)p;
+			__asm__(".arch_extension crc\n\tcrc32h %w0, %w0, %w1" : "+r"(c) : "r"(h));
+			p += 2;
+			n -= 2;
+		}
+		if (n >= 1) {
+			uint32_t b = *p;
+			__asm__(".arch_extension crc\n\tcrc32b %w0, %w0, %w1" : "+r"(c) : "r"(b));
+		}
+		return ~c;
+	}
+#endif
+	return ufs_crc32_sw(p, n);
 }
 
 /*

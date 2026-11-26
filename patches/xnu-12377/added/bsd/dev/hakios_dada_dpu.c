@@ -31,6 +31,7 @@
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
+#include <sys/errno.h>
 #include <sys/param.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
@@ -1018,6 +1019,25 @@ sysctl_nx789j_bl_set SYSCTL_HANDLER_ARGS
 
 SYSCTL_PROC(_hw, OID_AUTO, nx789j_bl_dbv, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, sysctl_nx789j_bl_set, "I", "NX789J OLED panel live DCS 0x51 DBV (16..3515)");
+
+static int
+sysctl_nx789j_panel_power SYSCTL_HANDLER_ARGS
+{
+	#pragma unused(oidp, arg1, arg2)
+	int val = panel_off ? 0 : 1;
+	int error = sysctl_handle_int(oidp, &val, 0, req);
+
+	if (error == 0 && req->newptr != USER_ADDR_NULL) {
+		if (val != 0 && val != 1) {
+			return EINVAL;
+		}
+		(void)hakios_dada_panel_power(val != 0);
+	}
+	return error;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_panel_power, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_nx789j_panel_power, "I", "NX789J OLED panel power (0=off, 1=on)");
 
 int hakios_dada_scanout_init(uint64_t fb, uint32_t panel_w, uint32_t panel_h, uint32_t row_bytes, uint32_t frame_bytes);
 int
