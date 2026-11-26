@@ -577,6 +577,7 @@ static bool mock_gpio18_written = false;
 static bool mock_chip_ignore_fc48 = false;
 static bool mock_chip_is_peach = true;
 static bool mock_chip_placeholder_mac = false;
+static uint32_t mock_fail_hci_reset_cnt = 0;
 static uint8_t mock_chip_bdaddr_le[6] = { 0x66, 0x55, 0x44, 0x33, 0x22, 0x12 };
 static bool mock_got_write_bdaddr = false;
 static uint8_t mock_acl_rx[64];
@@ -667,6 +668,12 @@ static void mock_chip_handle_cmd(const uint8_t *p, uint32_t n) {
         uint8_t ev[7] = { 0x04, 0x0e, 0x04, 0x01, 0x17, 0xfc, 0x00 };
         q_push(ev, sizeof(ev));
     } else if (op == 0x0c03) {
+        if (mock_fail_hci_reset_cnt > 0) {
+            mock_fail_hci_reset_cnt--;
+            uint8_t ev[7] = { 0x04, 0x0e, 0x04, 0x01, 0x03, 0x0c, 0x01 }; /* simulate transient warm-reboot error */
+            q_push(ev, sizeof(ev));
+            return;
+        }
         uint8_t ev[7] = { 0x04, 0x0e, 0x04, 0x01, 0x03, 0x0c, 0x00 };
         q_push(ev, sizeof(ev));
     } else if (op == 0x1001) {
@@ -1048,6 +1055,21 @@ int main(void) {
     assert(g_bt.state == REDWOOD_BT_STATE_OFF && mock_bten_regs[0x44] == 0x00u);
     assert(mock_bten_regs[0x41] == 0x02u && mock_r41_written == false);
     for (unsigned g = 24u; g <= 27u; g++) assert(*(uint32_t *)(mock_tlmm + 0x1000u * g) == 0x1u);
+
+    /* Case 4b: Simulate trial-112 Boot 2 warm-reboot hci_reset err=5 (both in-place tries fail)
+       -> must cleanly drop ONLY BT_EN (100 ms) and succeed on auto-retry 2/2 with zero s7i/r41 touch! */
+    uint32_t retries_before = g_bt.bringup_retries;
+    uint32_t pups_before = g_bt.power_up_cnt;
+    mock_chip_is_peach = true;
+    mock_chip_ignore_fc48 = true;
+    mock_chip_placeholder_mac = false;
+    mock_fail_hci_reset_cnt = 2u; /* fail both in-place HCI_RESET tries on attempt 1 -> force full BT_EN retry */
+    bt_stage2_worker((void *)(uintptr_t)REDWOOD_BT_CTL_UP_FAST, 0);
+    assert(g_bt.state == REDWOOD_BT_STATE_READY && g_bt.last_err == 0);
+    assert(g_bt.bringup_retries == retries_before + 1u);
+    assert(g_bt.power_up_cnt == pups_before + 2u); /* attempt 1 + clean BT_EN retry 2 */
+    assert(mock_fail_hci_reset_cnt == 0u && g_bt_serving == 1u);
+    assert(mock_r41_written == false && mock_bten_regs[0x41] == 0x02u && g_bt.shared_rails_touched == 0u);
 
     /* Case 5: Diagnostic ctl=5 (FORCE_3200K) on silent Peach -> automatic BT_EN-only 115200 recovery + fallback MAC via 0xFC14 */
     mock_chip_is_peach = true;

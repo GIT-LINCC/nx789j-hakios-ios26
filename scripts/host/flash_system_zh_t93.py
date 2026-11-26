@@ -42,7 +42,10 @@ def main() -> int:
     expected_sha = SHA_FILE.read_text().strip().split()[0]
     total_bytes = SYS_IMG.stat().st_size
     assert total_bytes % BLK == 0, f"Image size {total_bytes} is not 4096-aligned"
-    assert total_bytes < (18 << 30), f"Image size {total_bytes} exceeds 18 GiB safety cap (HKFONT01 @ 20 GiB)"
+    max_sys_bytes = int(5.8 * (1 << 30))
+    assert total_bytes < max_sys_bytes, (
+        f"Image size {total_bytes} exceeds 5.8 GiB safety cap (var_store @ 6 GiB, HKFONT01 @ 20 GiB)"
+    )
     total_blks = total_bytes // BLK
 
     with SYS_IMG.open("rb") as f:
@@ -70,6 +73,9 @@ def main() -> int:
     hk_before = su(f"dd if=/dev/block/by-name/unixnu bs=1048576 skip={HKFONT_OFF_MIB} count=1 status=none | head -c 8")
     print(f"   HKFONT01 header before write: {hk_before!r}", flush=True)
     assert hk_before == b"HKFONT01", f"Unexpected header at 20 GiB before write: {hk_before!r}"
+    vs0_before = su("dd if=/dev/block/by-name/unixnu bs=1048576 skip=6144 count=1 status=none | sha256sum").decode().split()[0]
+    vs1_before = su("dd if=/dev/block/by-name/unixnu bs=1048576 skip=10240 count=1 status=none | sha256sum").decode().split()[0]
+    print(f"   var_store headers before write: slot0={vs0_before[:16]} slot1={vs1_before[:16]}", flush=True)
 
     print("3. Streaming system-zh.apfs in 512 MiB chunks -> /dev/block/by-name/unixnu (offset 0, conv=notrunc,fsync)...", flush=True)
     t0 = time.monotonic()
@@ -141,6 +147,12 @@ def main() -> int:
 
     hk_after = su(f"dd if=/dev/block/by-name/unixnu bs=1048576 skip={HKFONT_OFF_MIB} count=1 status=none | head -c 8")
     assert hk_after == b"HKFONT01", f"HKFONT01 corrupted after write: {hk_after!r}"
+    vs0_after = su("dd if=/dev/block/by-name/unixnu bs=1048576 skip=6144 count=1 status=none | sha256sum").decode().split()[0]
+    vs1_after = su("dd if=/dev/block/by-name/unixnu bs=1048576 skip=10240 count=1 status=none | sha256sum").decode().split()[0]
+    assert vs0_after == vs0_before and vs1_after == vs1_before, (
+        f"var_store boundary modified! slot0={vs0_before}->{vs0_after} slot1={vs1_before}->{vs1_after}"
+    )
+    print(f"   var_store headers INTACT: slot0={vs0_after[:16]} slot1={vs1_after[:16]}", flush=True)
 
     for line in su("sha256sum /dev/block/by-name/boot_b /dev/block/by-name/vendor_boot_b").decode().splitlines():
         digest, path = line.split()

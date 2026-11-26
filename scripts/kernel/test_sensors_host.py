@@ -845,6 +845,20 @@ test_ext4_and_regfs_and_fastrpc(const char *ext4_img_path, const char *ext4_lega
 	}
 	CHECK(entry_cnt >= 155u && saw_bmi && saw_stk && saw_last);
 
+	/* Verify 16-slot block + inode cache eliminates repeated UFS reads on multi-block dir */
+	{
+		uint32_t io_before = fs->io_reads;
+		for (unsigned rep = 0; rep < 50u; rep++) {
+			CHECK(rw_ext4_lookup(fs, "sensors/registry/registry/pakala_synth_149.json.item_149", &st));
+			CHECK(st.is_reg && st.size > 0u);
+		}
+		uint32_t io_delta = fs->io_reads - io_before;
+		/* Without block+inode cache, 50 lookups across 155+ entries take >15,000 block reads;
+		 * with 16-slot dir block cache + inode/grp cache, delta must be <= 60 (<= 2 per lookup). */
+		CHECK(io_delta <= 60u);
+		printf("PASS test_ext4_cache_efficiency (50 multi-block dir lookups -> %u raw io_reads)\n", io_delta);
+	}
+
 	/* Corrupt superblock & corrupt directory entry bounds tests */
 	{
 		uint8_t *bad_img = (uint8_t *)malloc(img_sz);
@@ -891,20 +905,23 @@ test_ext4_and_regfs_and_fastrpc(const char *ext4_img_path, const char *ext4_lega
 	struct rw_regfs *vfs = (struct rw_regfs *)calloc(1, sizeof(*vfs));
 	CHECK(vfs != NULL);
 	rw_regfs_init(vfs, fs);
-	CHECK(vfs->persist_ok && vfs->json_count == 4u && vfs->persist_reg_files >= 153u);
+	CHECK(vfs->persist_ok && vfs->json_count == 5u && vfs->persist_reg_files >= 153u);
 	CHECK(strstr(vfs->json_lst, "pakala_bmi26x_0.json\n") != NULL);
 	CHECK(strstr(vfs->json_lst, "pakala_stk3a7x_0.json\n") != NULL);
 	CHECK(strstr(vfs->json_lst, "pakala_ak991x_0.json\n") != NULL);
 	CHECK(strstr(vfs->json_lst, "pakala_default_sensors.json\n") != NULL);
+	CHECK(strstr(vfs->json_lst, "sns_gyro_cal.json\n") != NULL);
 
 	/* Verify stat on virtual .json matches parsed_file_list.csv mtime & size */
 	struct rw_apps_std_stat vst;
 	CHECK(rw_regfs_stat(vfs, "/vendor/etc/sensors/config/pakala_bmi26x_0.json", &vst) == 0);
 	CHECK(vst.mtime == 1230768000LL && vst.size == 4321ULL);
+	CHECK(rw_regfs_stat(vfs, "/vendor/etc/sensors/config/sns_gyro_cal.json", &vst) == 0);
+	CHECK(vst.mtime == 1230768000LL);
 	CHECK(rw_regfs_stat(vfs, "/mnt/vendor/persist/sensors/registry/registry/pakala_bmi26x_0.json.bmi26x_0", &vst) == 0);
 	CHECK(vst.size > 50ULL);
 
-	/* Verify RAM write overlay isolation (never touches ext4 image) */
+	/* Verify RAM write overlay isolation including >15 KiB file (parsed_file_list.csv = 14931 B) */
 	int32_t wfd = -1;
 	uint32_t nwr = 0, nrd = 0;
 	int32_t weof = 0;
@@ -919,7 +936,21 @@ test_ext4_and_regfs_and_fastrpc(const char *ext4_img_path, const char *ext4_lega
 	CHECK(rw_regfs_fread(vfs, wfd, rbuf, sizeof(rbuf), &nrd, &weof) == 0);
 	CHECK(nrd == strlen(ov_msg) && weof == 1 && memcmp(rbuf, ov_msg, nrd) == 0);
 	CHECK(rw_regfs_fclose(vfs, wfd) == 0);
-	printf("PASS test_regfs_vfs (json=%u, reg_files=%u, RAM overlay isolated)\n",
+
+	{
+		static uint8_t ov_big[16384];
+		static uint8_t ov_rd[16384];
+		for (size_t i = 0; i < sizeof(ov_big); i++) ov_big[i] = (uint8_t)((i * 13u + 7u) & 0xFFu);
+		CHECK(rw_regfs_fopen(vfs, "/mnt/vendor/persist/sensors/registry/parsed_file_list.csv", "w", &wfd) == 0);
+		CHECK(rw_regfs_fwrite(vfs, wfd, ov_big, (uint32_t)sizeof(ov_big), &nwr, &weof) == 0);
+		CHECK(nwr == sizeof(ov_big));
+		CHECK(rw_regfs_fclose(vfs, wfd) == 0);
+		CHECK(rw_regfs_fopen(vfs, "/mnt/vendor/persist/sensors/registry/parsed_file_list.csv", "r", &wfd) == 0);
+		CHECK(rw_regfs_fread(vfs, wfd, ov_rd, (uint32_t)sizeof(ov_rd), &nrd, &weof) == 0);
+		CHECK(nrd == sizeof(ov_big) && memcmp(ov_rd, ov_big, sizeof(ov_big)) == 0);
+		CHECK(rw_regfs_fclose(vfs, wfd) == 0);
+	}
+	printf("PASS test_regfs_vfs (json=%u, reg_files=%u, 16 KiB RAM overlay isolated)\n",
 	    vfs->json_count, vfs->persist_reg_files);
 
 	/* 4. FastRPC wire invoke buffer packing & unpacking */
@@ -1114,8 +1145,20 @@ test_ext4_and_regfs_and_fastrpc(const char *ext4_img_path, const char *ext4_lega
 		sbuf_unpack_resp(sbuf_out, out_len, 2u, optrs, olens);
 		CHECK(strstr((const char *)optrs[1], "/vendor/etc/sensors") != NULL);
 
+		/* Verify harmless ENOENT on apps_std does not trip rev_err_cnt, while apps_mem EUNSUPPORTED does */
+		CHECK(rstats.rev_err_cnt == 0u);
+		const char *s_oem = "oemconfig.so";
+		pin_fenv[2] = (uint32_t)strlen(s_oem) + 1u;
+		iptrs5[3] = s_oem; ilens5[3] = pin_fenv[2];
+		slen = sbuf_pack_req(sbuf_in, sizeof(sbuf_in), iptrs5, ilens5, 5u, olens1, 1u);
+		CHECK(rw_frpc_dispatch_rev(vfs, &rstats, RW_FRPC_H_APPS_STD, RW_FRPC_SCALARS(19u, 5u, 1u),
+		    sbuf_in, slen, sbuf_out, sizeof(sbuf_out), &out_len) == RW_LIN_ENOENT);
+		CHECK(rstats.rev_err_cnt == 0u);
+
 		CHECK(rw_frpc_dispatch_rev(vfs, &rstats, RW_FRPC_H_APPS_MEM, 0u,
 		    sbuf_in, 0u, sbuf_out, sizeof(sbuf_out), &out_len) == RW_AEE_EUNSUPPORTED);
+		CHECK(rstats.rev_err_cnt == 1u && rstats.last_err_handle == RW_FRPC_H_APPS_MEM &&
+		    rstats.last_err_rc == RW_AEE_EUNSUPPORTED);
 		CHECK(rw_frpc_dispatch_rev(vfs, &rstats, RW_FRPC_H_ADSPMSGD, 0u,
 		    sbuf_in, 0u, sbuf_out, sizeof(sbuf_out), &out_len) == 0);
 
@@ -1346,7 +1389,8 @@ def verify_c_encoded_vectors(hex_map: dict[str, bytes]) -> None:
 def win_to_wsl(p: Path) -> str:
     s = str(p.resolve())
     if len(s) >= 2 and s[1] == ":":
-        return f"/mnt/{s[0].lower()}/{s[2:].lstrip('\\/').replace('\\', '/')}"
+        rest = s[2:].lstrip("\\/").replace("\\", "/")
+        return f"/mnt/{s[0].lower()}/{rest}"
     return s.replace("\\", "/")
 
 
@@ -1360,7 +1404,10 @@ def build_ext4_test_tree(root: Path) -> None:
         "pakala_bmi26x_0.json,1230768000,4321\n"
         "pakala_stk3a7x_0.json,1230768000,2910\n"
         "pakala_ak991x_0.json,1230768000,1850\n"
-        "pakala_default_sensors.json\n"
+        "pakala_default_sensors.json.default_sensors.accel.attr_0\n"
+        "sns_gyro_cal.json.sns_gyro_cal_config\n"
+        "sns_reg_config\n"
+        "sns_gyro_cal_persist_s0\n"
     )
     (reg_root / "parsed_file_list.csv").write_text(csv_content, encoding="utf-8", newline="\n")
     (reg_root / "corrupted_file_list.csv").write_text("", encoding="utf-8", newline="\n")
@@ -1413,7 +1460,10 @@ def run_compiled_suite(wire_args: list[str]) -> str:
             "'pakala_bmi26x_0.json,1230768000,4321\\n"
             "pakala_stk3a7x_0.json,1230768000,2910\\n"
             "pakala_ak991x_0.json,1230768000,1850\\n"
-            "pakala_default_sensors.json\\n')\n"
+            "pakala_default_sensors.json.default_sensors.accel.attr_0\\n"
+            "sns_gyro_cal.json.sns_gyro_cal_config\\n"
+            "sns_reg_config\\n"
+            "sns_gyro_cal_persist_s0\\n')\n"
             "(rr / 'corrupted_file_list.csv').write_text('')\n"
             "(rd / 'DIR').write_text('DIR')\n"
             "(rd / 'pakala_bmi26x_0.json.bmi26x_0').write_text("

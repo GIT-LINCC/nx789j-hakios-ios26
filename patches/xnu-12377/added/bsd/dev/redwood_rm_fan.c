@@ -78,6 +78,16 @@ mmio_wr(vm_offset_t addr, uint32_t val)
 	*(volatile uint32_t *)addr = val;
 }
 
+static inline void
+hw_dsb(void)
+{
+#if defined(__aarch64__)
+	__asm__ volatile ("dsb sy" ::: "memory");
+#else
+	__sync_synchronize();
+#endif
+}
+
 /* ---- Hardware constants (SM8750 SPMI Arbiter v7 + TLMM + PM8550@1) ------------------------------- */
 
 #define ARB_CORE_PHYS           0x0c400000UL
@@ -121,6 +131,8 @@ mmio_wr(vm_offset_t addr, uint32_t val)
 #define TLMM_CFG_DRV_8MA        (3u << 6)
 #define TLMM_CFG_DRV_16MA       (7u << 6)
 #define TLMM_CFG_OE             (1u << 9)
+#define TLMM_CFG_EGPIO_PRESENT  (1u << 11)      /* SM8750 eGPIO-capable pad (boot cfg 0x801) */
+#define TLMM_CFG_EGPIO_ENABLE   (1u << 12)      /* SM8750 MUST set bit 12 so APPS TLMM owns pad! */
 #define TLMM_IO_IN              (1u << 0)
 #define TLMM_IO_OUT             (1u << 1)
 
@@ -139,7 +151,7 @@ mmio_wr(vm_offset_t addr, uint32_t val)
 #define PMIC_GPIO_DIG_VIN_CTL   0x41u           /* power-source 0..2 */
 #define PMIC_GPIO_DIG_PULL_CTL  0x42u           /* 4=pull-down, 5=disable */
 #define PMIC_GPIO_OUT_SRC_CTL   0x44u           /* LV/MV: [7]=invert, [3:0]=func (2=func1) */
-#define PMIC_GPIO_DIG_OUT_CTL   0x45u           /* [5:4]=buf(0=CMOS), [1:0]=drv(3=high) */
+#define PMIC_GPIO_DIG_OUT_CTL   0x45u           /* [5:4]=buf(0=CMOS), [1:0]=drv(1=DT strength 3 LOW) */
 #define PMIC_GPIO_EN_CTL        0x46u           /* [7]=master enable */
 
 /* QCOM LPG / PWM registers (drivers/leds/rgb/leds-qcom-lpg.c) */
@@ -160,9 +172,10 @@ mmio_wr(vm_offset_t addr, uint32_t val)
 #define  LPG_SYNC_PWM           (1u << 0)
 
 #define FAN_PWM_PERIOD_NS       40000ULL        /* nx789j-stock.dts: pwms = <0x873 3 0x9c40> (25 kHz) */
-#define FAN_TACH_PULSES_PER_REV 2u              /* standard 2 pulses/rev BLDC Hall tachometer */
+#define FAN_PWR_STABILIZE_MS    100u            /* stock soc_fan.ko fan_level_set: msleep(100) after en-gpio=1 */
+#define FAN_TACH_PULSES_PER_REV 3u              /* stock soc_fan.ko fan_speed_show: count * 40 / 500ms -> 3 ppr */
 #define FAN_TACH_WINDOW_MS      100u
-#define FAN_TACH_SAMPLE_US      150u            /* Nyquist >> 23,000 RPM (767 Hz -> 1304 us period) */
+#define FAN_TACH_SAMPLE_US      100u            /* 4.35x Nyquist oversampling at 23,000 RPM (1,150 Hz) */
 
 /* ---- Pure LPG frequency & duty calculation (verbatim mainline leds-qcom-lpg.c) ------------------ */
 
@@ -196,7 +209,13 @@ fan_lpg_calc_freq(uint8_t subtype, uint64_t period_ns, struct fan_lpg_cfg *out)
 	static const uint32_t clk_std[4] = { 0u, 1024u, 32768u, 19200000u };
 	static const uint32_t clk_hires[5] = { 0u, 1024u, 32768u, 19200000u, 76800000u };
 	static const uint32_t pre_divs[4] = { 1u, 3u, 5u, 6u };
-	static const uint32_t res_std[2] = { 6u, 9u };
+	/*
+	 * Official NX789J stock leds-qcom-lpg.ko (.rodata.cst4 lpg_pwm_resolution = { 9 })
+	 * uses 9-bit resolution exclusively for LPG_SUBTYPE_PWM (0x0b), always writing
+	 * SIZE_CLK_REG (0x41) = clk_sel | 0x04 (pwm_max = 511, actual_period_ns = 26,615 ns
+	 * for 40,000 ns target with clk=19.2 MHz, pre_div=1, exp=0).
+	 */
+	static const uint32_t res_std[1] = { 9u };
 	static const uint32_t res_hires[8] = { 8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u };
 	const uint32_t *clk_arr;
 	const uint32_t *res_arr;
@@ -218,7 +237,7 @@ fan_lpg_calc_freq(uint8_t subtype, uint64_t period_ns, struct fan_lpg_cfg *out)
 		clk_arr = clk_std;
 		clk_len = 4u;
 		res_arr = res_std;
-		res_cnt = 2u;
+		res_cnt = 1u;
 	}
 	min_period = (1000000000ULL * ((1ULL << res_arr[0]) - 1ULL)) / clk_arr[clk_len - 1u];
 	if (period_ns <= min_period) {
@@ -265,11 +284,13 @@ fan_lpg_calc_freq(uint8_t subtype, uint64_t period_ns, struct fan_lpg_cfg *out)
 	out->clk_sel = (uint8_t)best_clk;
 	out->pre_div_sel = (uint8_t)best_div;
 	out->pre_div_exp = (uint8_t)best_m;
-	out->res_sel = (uint8_t)best_res;
 	if (subtype == LPG_SUBTYPE_HI_RES_PWM) {
+		out->res_sel = (uint8_t)best_res;
 		out->size_clk_reg = (uint8_t)((best_clk & 0x7u) | ((best_res & 0x7u) << 4));
 	} else {
-		out->size_clk_reg = (uint8_t)((best_clk & 0x3u) | ((best_res & 0x1u) << 2));
+		/* LPG_SUBTYPE_PWM (0x0b): bit 2 = 1 selects 9-bit PWM size (matches leds-qcom-lpg.ko). */
+		out->res_sel = 1u;
+		out->size_clk_reg = (uint8_t)((best_clk & 0x3u) | 0x04u);
 	}
 	out->prediv_clk_reg = (uint8_t)(((best_div & 0x3u) << 5) | (best_m & 0x7u));
 	out->pwm_max = (uint16_t)((1u << res_arr[best_res]) - 1u);
@@ -283,7 +304,7 @@ fan_lpg_calc_duty(const struct fan_lpg_cfg *cfg, uint32_t duty_pct, uint64_t per
 	static const uint32_t clk_std[4] = { 0u, 1024u, 32768u, 19200000u };
 	static const uint32_t clk_hires[5] = { 0u, 1024u, 32768u, 19200000u, 76800000u };
 	static const uint32_t pre_divs[4] = { 1u, 3u, 5u, 6u };
-	uint64_t clk_rate, duty_ns, denom, val;
+	uint64_t clk_rate, eff_period_ns, duty_ns, denom, val;
 
 	if (cfg == NULL || duty_pct == 0) {
 		return 0;
@@ -293,7 +314,9 @@ fan_lpg_calc_duty(const struct fan_lpg_cfg *cfg, uint32_t duty_pct, uint64_t per
 	}
 	clk_rate = (cfg->subtype == LPG_SUBTYPE_HI_RES_PWM) ?
 	    clk_hires[cfg->clk_sel] : clk_std[cfg->clk_sel];
-	duty_ns = (period_ns * (uint64_t)duty_pct) / 100ULL;
+	/* Scale against actual achieved LPG period (e.g. 26,615 ns for 9-bit) so 1..99% is linear. */
+	eff_period_ns = (cfg->actual_period_ns != 0) ? cfg->actual_period_ns : period_ns;
+	duty_ns = (eff_period_ns * (uint64_t)duty_pct) / 100ULL;
 	denom = 1000000000ULL * (uint64_t)pre_divs[cfg->pre_div_sel] * (1ULL << cfg->pre_div_exp);
 	if (denom == 0) {
 		return 0;
@@ -306,12 +329,12 @@ fan_lpg_calc_duty(const struct fan_lpg_cfg *cfg, uint32_t duty_pct, uint64_t per
 }
 
 static uint32_t
-fan_tach_calc_rpm(uint32_t rising_edges, uint32_t window_ms)
+fan_tach_calc_rpm(uint32_t edges, uint32_t window_ms)
 {
 	if (window_ms == 0 || FAN_TACH_PULSES_PER_REV == 0) {
 		return 0;
 	}
-	return (uint32_t)(((uint64_t)rising_edges * 60000ULL) /
+	return (uint32_t)(((uint64_t)edges * 60000ULL) /
 	    ((uint64_t)window_ms * (uint64_t)FAN_TACH_PULSES_PER_REV));
 }
 
@@ -342,6 +365,8 @@ static struct fan_lpg_cfg g_lpg_cfg;
 
 static uint8_t  g_gpio9_boot[7];
 static bool     g_gpio9_boot_valid;
+static uint32_t g_pwr_boot_cfg;
+static bool     g_pwr_cfg_saved;
 static uint32_t g_hall_boot_cfg;
 static bool     g_hall_cfg_changed;
 
@@ -350,10 +375,11 @@ static volatile bool     g_broken;
 static volatile bool     g_ready;
 static volatile bool     g_running;
 static volatile bool     g_paused_dark;
+static volatile bool     g_cfg_dirty;
 static volatile int      g_target_duty;         /* user requested 0..100, DEFAULT 0 (OFF) */
 static volatile int      g_active_duty;         /* currently applied 0..100 */
 static volatile int      g_max_duty = 100;
-static volatile int      g_pwm_invert = 0;      /* optional invert bit on 0x190:0x44[7] */
+static volatile int      g_pwm_invert = 1;      /* stock DTS fan_pwm output-high -> 0x190:0x44=0x82 active-low! */
 static volatile uint16_t g_last_pwm_val;
 static volatile uint32_t g_rpm;
 static volatile uint32_t g_last_pulses;
@@ -419,19 +445,37 @@ reg_is_whitelisted(uint16_t ppid, uint8_t reg)
 	return false;
 }
 
+static inline uint32_t
+tlmm_with_egpio(uint32_t boot_cfg, uint32_t low_bits)
+{
+	/*
+	 * SM8750 (sun) eGPIO rule (verified via stock pinctrl-msm.ko msm_pinmux_set_mux &
+	 * hakios_dada_audio.c): when BIT(11) (EGPIO_PRESENT) is set in TLMM_CFG, BIT(12)
+	 * (EGPIO_ENABLE) MUST be set to 1 so APPS TLMM owns the physical pad instead of Island!
+	 */
+	uint32_t egpio = (boot_cfg & TLMM_CFG_EGPIO_PRESENT) ?
+	    (TLMM_CFG_EGPIO_PRESENT | TLMM_CFG_EGPIO_ENABLE) : 0u;
+	return egpio | low_bits;
+}
+
 static void
 tlmm_fan_pwr(bool on)
 {
 	if (g_tlmm == 0) {
 		return;
 	}
-	if (on) {
-		mmio_wr(g_tlmm + TLMM_CFG(TLMM_GPIO_FAN_PWR), TLMM_CFG_PULL_NONE | TLMM_CFG_DRV_8MA | TLMM_CFG_OE);
-		mmio_wr(g_tlmm + TLMM_IO(TLMM_GPIO_FAN_PWR), TLMM_IO_OUT);
-	} else {
-		mmio_wr(g_tlmm + TLMM_IO(TLMM_GPIO_FAN_PWR), 0u);
-		mmio_wr(g_tlmm + TLMM_CFG(TLMM_GPIO_FAN_PWR), TLMM_CFG_PULL_NONE | TLMM_CFG_DRV_8MA | TLMM_CFG_OE);
+	if (!g_pwr_cfg_saved) {
+		g_pwr_boot_cfg = mmio_rd(g_tlmm + TLMM_CFG(TLMM_GPIO_FAN_PWR));
+		g_pwr_cfg_saved = true;
 	}
+	/*
+	 * Match pinctrl-msm.ko msm_gpio_direction_output: write TLMM_IO output level FIRST,
+	 * then enable OE + EGPIO_ENABLE in TLMM_CFG, followed by DSB SY.
+	 */
+	mmio_wr(g_tlmm + TLMM_IO(TLMM_GPIO_FAN_PWR), on ? TLMM_IO_OUT : 0u);
+	mmio_wr(g_tlmm + TLMM_CFG(TLMM_GPIO_FAN_PWR),
+	    tlmm_with_egpio(g_pwr_boot_cfg, TLMM_CFG_PULL_NONE | TLMM_CFG_DRV_8MA | TLMM_CFG_OE));
+	hw_dsb();
 }
 
 static void
@@ -443,12 +487,15 @@ tlmm_hall_configure(bool active)
 	if (active) {
 		if (!g_hall_cfg_changed) {
 			g_hall_boot_cfg = mmio_rd(g_tlmm + TLMM_CFG(TLMM_GPIO_FAN_HALL));
-			/* Open-drain Hall sensor needs pull-up input (nx789j-stock.dts fan_speed). */
-			mmio_wr(g_tlmm + TLMM_CFG(TLMM_GPIO_FAN_HALL), TLMM_CFG_PULL_UP | TLMM_CFG_DRV_16MA);
+			/* Open-drain Hall sensor needs pull-up input + EGPIO_ENABLE (nx789j-stock.dts). */
+			mmio_wr(g_tlmm + TLMM_CFG(TLMM_GPIO_FAN_HALL),
+			    tlmm_with_egpio(g_hall_boot_cfg, TLMM_CFG_PULL_UP | TLMM_CFG_DRV_16MA));
+			hw_dsb();
 			g_hall_cfg_changed = true;
 		}
 	} else if (g_hall_cfg_changed) {
 		mmio_wr(g_tlmm + TLMM_CFG(TLMM_GPIO_FAN_HALL), g_hall_boot_cfg);
+		hw_dsb();
 		g_hall_cfg_changed = false;
 	}
 }
@@ -597,14 +644,21 @@ spmi_write_byte(const struct fan_periph *p, uint8_t reg, uint8_t val, bool verif
 }
 
 static bool
-fan_apply_gpio9(bool enable_pwm)
+fan_apply_gpio9(bool enable_pwm, bool invert)
 {
 	if (enable_pwm) {
-		uint8_t src = (uint8_t)(0x02u | (g_pwm_invert ? 0x80u : 0x00u)); /* func1 */
+		/*
+		 * Official pinctrl-spmi-gpio.ko + nx789j-stock.dts fan_pwm:
+		 *   0x41 = 0x00 (power-source 0), 0x42 = 0x05 (bias-disable),
+		 *   0x44 = 0x02 | (invert << 7) (func1; 0x82 = inverted active-low PWM, 0x02 = level-5 solid LOW),
+		 *   0x45 = 0x01 (CMOS push-pull + DT qcom,drive-strength=<3> -> reg 0x01),
+		 *   0x40 = 0x01 (output-enable, input-disable), 0x46 = 0x80 (master enable).
+		 */
+		uint8_t src = (uint8_t)(0x02u | (invert ? 0x80u : 0x00u));
 		return spmi_write_byte(&g_pwm_gpio, PMIC_GPIO_DIG_VIN_CTL, 0x00u, true) &&
 		    spmi_write_byte(&g_pwm_gpio, PMIC_GPIO_DIG_PULL_CTL, 0x05u, true) &&
 		    spmi_write_byte(&g_pwm_gpio, PMIC_GPIO_OUT_SRC_CTL, src, true) &&
-		    spmi_write_byte(&g_pwm_gpio, PMIC_GPIO_DIG_OUT_CTL, 0x03u, true) &&
+		    spmi_write_byte(&g_pwm_gpio, PMIC_GPIO_DIG_OUT_CTL, 0x01u, true) &&
 		    spmi_write_byte(&g_pwm_gpio, PMIC_GPIO_MODE_CTL, 0x01u, true) &&
 		    spmi_write_byte(&g_pwm_gpio, PMIC_GPIO_EN_CTL, 0x80u, true);
 	}
@@ -673,9 +727,9 @@ fan_set_hardware(int duty_pct)
 {
 	if (duty_pct <= 0) {
 		bool was_running = g_running;
-		tlmm_fan_pwr(false);
 		(void)fan_apply_lpg(false, 0u);
-		(void)fan_apply_gpio9(false);
+		(void)fan_apply_gpio9(false, false);
+		tlmm_fan_pwr(false);
 		tlmm_hall_configure(false);
 		g_running = false;
 		g_active_duty = 0;
@@ -696,18 +750,42 @@ fan_set_hardware(int duty_pct)
 	if (duty_pct > 100) {
 		duty_pct = 100;
 	}
-	uint16_t pwm_val = fan_lpg_calc_duty(&g_lpg_cfg, (uint32_t)duty_pct, FAN_PWM_PERIOD_NS);
-	if (!fan_apply_gpio9(true) || !fan_apply_lpg(true, pwm_val)) {
-		fan_fail_closed("failed to program PWM/GPIO9");
-		return false;
+
+	/*
+	 * Official soc_fan.ko fan_level_set() power-on sequence:
+	 *   1. Assert TLMM gpio210 (fan,en-gpio) = HIGH FIRST and wait 100 ms for fan rail stabilization.
+	 *   2. Program PM8550@1 GPIO9 (0x190) + LPG3 (0x1eb). At 100% with active-low polarity (invert=1),
+	 *      match stock Level 5: 0x44=0x02 (non-inverted) + LPG OFF -> constant LOW (100% max speed).
+	 */
+	bool cold_start = !g_running;
+	if (cold_start) {
+		tlmm_hall_configure(true);
+		tlmm_fan_pwr(true);
+		wait_ms(FAN_PWR_STABILIZE_MS);
 	}
-	tlmm_hall_configure(true);
-	tlmm_fan_pwr(true);
-	if (!g_running) {
+
+	bool invert = (g_pwm_invert != 0);
+	uint16_t pwm_val = fan_lpg_calc_duty(&g_lpg_cfg, (uint32_t)duty_pct, FAN_PWM_PERIOD_NS);
+	if (duty_pct >= 100 && invert) {
+		if (!fan_apply_gpio9(true, false) || !fan_apply_lpg(false, 0u)) {
+			fan_fail_closed("failed to program level-5 max PWM/GPIO9");
+			return false;
+		}
+		g_last_pwm_val = g_lpg_cfg.pwm_max;
+	} else {
+		if (!fan_apply_gpio9(true, invert) || !fan_apply_lpg(true, pwm_val)) {
+			fan_fail_closed("failed to program PWM/GPIO9");
+			return false;
+		}
+	}
+	if (cold_start) {
+		uint32_t io210 = g_tlmm ? mmio_rd(g_tlmm + TLMM_IO(TLMM_GPIO_FAN_PWR)) : 0u;
+		uint32_t cfg210 = g_tlmm ? mmio_rd(g_tlmm + TLMM_CFG(TLMM_GPIO_FAN_PWR)) : 0u;
 		g_starts++;
-		say("rm-fan: started duty=%d%% (pwm=%u/%u, period=%lluns, starts=%u)\n",
-		    duty_pct, (unsigned)pwm_val, (unsigned)g_lpg_cfg.pwm_max,
-		    (unsigned long long)g_lpg_cfg.actual_period_ns, g_starts);
+		say("rm-fan: started duty=%d%% (pwm=%u/%u inv=%d period=%lluns c210=%#x g210=%u/%u starts=%u)\n",
+		    duty_pct, (unsigned)g_last_pwm_val, (unsigned)g_lpg_cfg.pwm_max,
+		    invert ? 1 : 0, (unsigned long long)g_lpg_cfg.actual_period_ns,
+		    cfg210, io210 & 1u, (io210 >> 1) & 1u, g_starts);
 	}
 	g_running = true;
 	g_active_duty = duty_pct;
@@ -732,7 +810,8 @@ fan_sample_tach_rpm(uint32_t *pulses_out)
 	prev = mmio_rd(g_tlmm + TLMM_IO(TLMM_GPIO_FAN_HALL)) & TLMM_IO_IN;
 	while (mach_absolute_time() < end && g_running && !g_leaving) {
 		uint32_t cur = mmio_rd(g_tlmm + TLMM_IO(TLMM_GPIO_FAN_HALL)) & TLMM_IO_IN;
-		if (cur != 0 && prev == 0) {
+		/* Match stock soc_fan.ko IRQF_TRIGGER_FALLING on open-drain Hall tachometer. */
+		if (prev != 0 && cur == 0) {
 			edges++;
 		}
 		prev = cur;
@@ -865,7 +944,8 @@ fan_thread(__unused void *param, __unused wait_result_t result)
 		}
 
 		lck_mtx_lock(&fan_lock);
-		if (eff_duty != g_active_duty) {
+		if (eff_duty != g_active_duty || (g_cfg_dirty && eff_duty > 0)) {
+			g_cfg_dirty = false;
 			(void)fan_set_hardware(eff_duty);
 		}
 		lck_mtx_unlock(&fan_lock);
@@ -915,21 +995,46 @@ SYSCTL_PROC(_hw, OID_AUTO, nx789j_fan_duty, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_L
     0, 0, sysctl_nx789j_fan_duty, "I", "NX789J cooling fan PWM duty cycle (0=off .. 100)");
 
 static int
+sysctl_nx789j_fan_invert(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	int val = g_pwm_invert;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+
+	if (err != 0 || req->newptr == USER_ADDR_NULL) {
+		return err;
+	}
+	if (val != 0 && val != 1) {
+		return EINVAL;
+	}
+	if (val != g_pwm_invert) {
+		g_pwm_invert = val;
+		g_cfg_dirty = true;
+	}
+	return 0;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_fan_invert, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_fan_invert, "I", "NX789J cooling fan PWM polarity invert (1=active-low stock, 0=normal)");
+
+static int
 sysctl_nx789j_fan_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
     struct sysctl_req *req)
 {
 	char buf[384];
+	uint32_t cfg210 = g_tlmm ? mmio_rd(g_tlmm + TLMM_CFG(TLMM_GPIO_FAN_PWR)) : 0u;
 	uint32_t io210 = g_tlmm ? mmio_rd(g_tlmm + TLMM_IO(TLMM_GPIO_FAN_PWR)) : 0u;
+	uint32_t cfg183 = g_tlmm ? mmio_rd(g_tlmm + TLMM_CFG(TLMM_GPIO_FAN_HALL)) : 0u;
 	uint32_t io183 = g_tlmm ? mmio_rd(g_tlmm + TLMM_IO(TLMM_GPIO_FAN_HALL)) : 0u;
 	int batt_c = (redwood_battery_temperature != NULL) ? redwood_battery_temperature() : -1;
 	int len = snprintf(buf, sizeof(buf),
 	    "ready=%u broken=%u duty=%d target=%d running=%u dark_pause=%u rpm=%u pulses=%u "
-	    "starts=%u stops=%u g210=%u/%u g183=%u pwm190=a%u/o%u/t%02x/s%02x "
+	    "starts=%u stops=%u c210=%#x g210=%u/%u c183=%#x g183=%u inv=%d pwm190=a%u/o%u/t%02x/s%02x "
 	    "lpg1eb=a%u/o%u/t%02x/s%02x/val%u/%u batt_c=%d err=%u",
 	    g_ready ? 1u : 0u, g_broken ? 1u : 0u, g_active_duty, g_target_duty,
 	    g_running ? 1u : 0u, g_paused_dark ? 1u : 0u, g_rpm, g_last_pulses,
-	    g_starts, g_stops, io210 & 1u, (io210 >> 1) & 1u, io183 & 1u,
-	    (unsigned)g_pwm_gpio.apid, (unsigned)g_pwm_gpio.owner,
+	    g_starts, g_stops, cfg210, io210 & 1u, (io210 >> 1) & 1u, cfg183, io183 & 1u,
+	    g_pwm_invert, (unsigned)g_pwm_gpio.apid, (unsigned)g_pwm_gpio.owner,
 	    (unsigned)g_pwm_gpio.type, (unsigned)g_pwm_gpio.subtype,
 	    (unsigned)g_lpg.apid, (unsigned)g_lpg.owner,
 	    (unsigned)g_lpg.type, (unsigned)g_lpg.subtype,
@@ -972,9 +1077,9 @@ redwood_rm_fan_quiesce(void)
 	g_leaving = true;
 	g_target_duty = 0;
 	if (g_running || g_active_duty > 0) {
-		tlmm_fan_pwr(false);
 		(void)fan_apply_lpg(false, 0u);
-		(void)fan_apply_gpio9(false);
+		(void)fan_apply_gpio9(false, false);
+		tlmm_fan_pwr(false);
 		tlmm_hall_configure(false);
 		g_running = false;
 		g_active_duty = 0;

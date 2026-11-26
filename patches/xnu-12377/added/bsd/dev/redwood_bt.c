@@ -1500,6 +1500,7 @@ static struct {
 	bool                           bten_on;
 	uint32_t                       power_up_cnt;
 	uint32_t                       power_dn_cnt;
+	uint32_t                       bringup_retries;
 	uint32_t                       shared_rails_touched; /* INVARIANT: ALWAYS 0 */
 
 	/* TLMM saved pre-bringup configs for gpio24..27 */
@@ -2311,7 +2312,7 @@ bt_hci_cmd(uint16_t opcode, const uint8_t *param, uint32_t plen,
 	if (wait_ms == 0 || ev == NULL || max_len == 0) {
 		return 0;
 	}
-	for (unsigned others = 0; others < 16u; others++) {
+	for (unsigned others = 0; others < 32u; others++) {
 		uint32_t got = bt_hci_read_event(ev, max_len, wait_ms);
 		if (got == 0) {
 			return 0;
@@ -2855,11 +2856,11 @@ bt_power_on_and_handshake_115200(uint32_t *os_out, struct redwood_bt_edl_version
 	static const uint32_t os_list[2] = { 16u, 32u };
 	uint8_t ev[64];
 
-	/* Clean reset pulse on BT_EN (50 ms LOW -> HIGH + 200 ms ROM boot settle) */
+	/* Clean reset pulse on BT_EN (100 ms LOW -> HIGH + 200 ms ROM boot settle) */
 	if (bt_bten_set(false) != 0) {
 		return false;
 	}
-	bt_sleep_ms(50u);
+	bt_sleep_ms(100u);
 	if (bt_bten_set(true) != 0) {
 		return false;
 	}
@@ -2905,12 +2906,20 @@ bt_stage2_worker(void *param, __unused wait_result_t wres)
 	uint8_t active_baud_code = QCA_BAUDRATE_115200;
 	uint8_t ev[260];
 	char name_tlv[32], name_mbn[32], name_bid[32], name_def[32];
+	unsigned max_attempts = (mode == REDWOOD_BT_CTL_RO_REFRESH ||
+	    mode == REDWOOD_BT_CTL_FORCE_3200K) ? 1u : 2u;
+	unsigned attempt = 0;
 	int err = 0;
 
 	lck_mtx_lock(&g_bt_lock);
 	__atomic_store_n(&g_bt_serving, 0u, __ATOMIC_RELEASE);
-	g_bt.state = REDWOOD_BT_STATE_PROBING;
 	g_bt.last_mode = mode;
+
+retry_attempt:
+	err = 0;
+	os = 16u;
+	active_baud_code = QCA_BAUDRATE_115200;
+	g_bt.state = REDWOOD_BT_STATE_PROBING;
 	g_bt.last_err = 0;
 	g_bt.ver_ok = false;
 	g_bt.bid_ok = false;
@@ -3013,15 +3022,32 @@ bt_stage2_worker(void *param, __unused wait_result_t wres)
 		goto fail;
 	}
 
-	/* Phase 5: Disable SoC logging + HCI_RESET + Build Info + Local Version + BD_ADDR */
+	/* Phase 5: Post-NVM settle + Disable SoC logging + HCI_RESET (with in-place retry) */
 	bt_set_phase("hci_post");
 	{
 		static const uint8_t disable_log[2] = { QCA_DISABLE_LOGGING_SUB_OP, 0x00u };
-		bt_sleep_ms(10u);
+		bt_sleep_ms(50u);
 		(void)bt_hci_cmd(QCA_DISABLE_LOGGING_OPCODE, disable_log, sizeof(disable_log), ev, sizeof(ev), 500u);
+		(void)bt_se14_pull();
+		g_rx_len = 0;
+		bt_sleep_ms(20u);
 	}
 	{
-		uint32_t n = bt_hci_cmd(QCA_HCI_OP_RESET, NULL, 0, ev, sizeof(ev), 2000u);
+		uint32_t n = 0;
+		for (unsigned r = 0; r < 2u; r++) {
+			memset(ev, 0, 16u);
+			n = bt_hci_cmd(QCA_HCI_OP_RESET, NULL, 0, ev, sizeof(ev), 2000u);
+			if (n >= 7u && ev[6] == 0x00u) {
+				break;
+			}
+			say("bt: HCI_RESET try %u/%u failed (n=%u ev1=%#x st=%#x)\n",
+			    r + 1u, 2u, n, (unsigned)ev[1], (unsigned)ev[6]);
+			if (r == 0 && !__atomic_load_n(&g_bt_abort, __ATOMIC_ACQUIRE)) {
+				(void)bt_se14_pull();
+				g_rx_len = 0;
+				bt_sleep_ms(200u);
+			}
+		}
 		if (n < 7u || ev[6] != 0x00u) {
 			err = EIO;
 			bt_set_phase("hci_reset");
@@ -3104,15 +3130,26 @@ bt_stage2_worker(void *param, __unused wait_result_t wres)
 	goto out;
 
 fail:
-	/* On any failure, safely drop BT_EN LOW without touching s7i */
+	/* On failure, safely drop ONLY BT_EN LOW without touching s7i */
 	__atomic_store_n(&g_bt_serving, 0u, __ATOMIC_RELEASE);
-	say("bt: Stage 2 FAILED at phase=%s err=%d -> clean BT_EN power-off\n", g_bt.phase, err);
 	bt_se14_stop_m_cmd();
 	bt_se14_stop_s_cmd();
 	if (g_bt.bten_found && g_bt.bten_writable) {
 		(void)bt_bten_set(false);
 	}
 	bt_pins_park();
+	if (attempt + 1u < max_attempts &&
+	    !__atomic_load_n(&g_bt_abort, __ATOMIC_ACQUIRE) &&
+	    !__atomic_load_n(&g_bt_leaving, __ATOMIC_ACQUIRE) &&
+	    g_bt.bten_found && g_bt.bten_writable) {
+		attempt++;
+		g_bt.bringup_retries++;
+		say("bt: Stage 2 attempt 1 failed at phase=%s err=%d -> clean BT_EN 100ms reset & retry %u/%u\n",
+		    g_bt.phase, err, attempt + 1u, max_attempts);
+		bt_sleep_ms(100u);
+		goto retry_attempt;
+	}
+	say("bt: Stage 2 FAILED at phase=%s err=%d -> clean BT_EN power-off\n", g_bt.phase, err);
 	g_bt.state = REDWOOD_BT_STATE_ERROR;
 	g_bt.last_err = err;
 
@@ -3609,7 +3646,7 @@ sysctl_nx789j_bt_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
 	const char *st_s = (g_bt.state <= REDWOOD_BT_STATE_ERROR) ? state_names[g_bt.state] : "unk";
 	pos = buf_append(buf, sizeof(buf), pos,
 	    "state=%s mode=%u err=%d phase=%s "
-	    "bt_en(f=%u,a=%u,o=%u,r41=%#04x,on=%u,up=%u,dn=%u,brk=%u) sw_ctrl=%u "
+	    "bt_en(f=%u,a=%u,o=%u,r41=%#04x,on=%u,up=%u,dn=%u,rt=%u,brk=%u) sw_ctrl=%u "
 	    "se14(map=%u,fw=%#x,p=%u,txd=%u,rxd=%u,baud=%u,os=%u,div=%u,fb=%u) "
 	    "chip(ok=%u,prod=%#x,soc=%#x,rom=%#x,patch=%#x,sv=%#x,rv=%02x,pq=%u,bid=%#x/%u) "
 	    "fw(part=%s,patch=%s/%uB/%us/m%u,nvm=%s/%uB/%us) "
@@ -3621,7 +3658,7 @@ sysctl_nx789j_bt_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
 	    st_s, g_bt.last_mode, g_bt.last_err, g_bt.phase[0] ? g_bt.phase : "idle",
 	    g_bt.bten_found ? 1u : 0u, (unsigned)g_bt.bten_apid, (unsigned)g_bt.bten_owner,
 	    (unsigned)g_bt.bten_r41_saved, g_bt.bten_on ? 1u : 0u, g_bt.power_up_cnt,
-	    g_bt.power_dn_cnt, g_bt.spmi_broken ? 1u : 0u, g_bt.sw_ctrl_level,
+	    g_bt.power_dn_cnt, g_bt.bringup_retries, g_bt.spmi_broken ? 1u : 0u, g_bt.sw_ctrl_level,
 	    g_bt.se14_mapped ? 1u : 0u, g_bt.se14_fw, g_bt.se14_proto, g_bt.tx_fifo_depth,
 	    g_bt.rx_fifo_depth, g_bt.baud_active, g_bt.oversampling, g_bt.clk_div,
 	    g_bt.baud_fallback_115200 ? 1u : 0u,

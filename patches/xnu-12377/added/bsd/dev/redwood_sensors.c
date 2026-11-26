@@ -819,13 +819,14 @@ copy_sanitized_ascii(char *dst, size_t cap, const uint8_t *src, size_t len)
 bool
 rw_ssc_pb_decode_suid_event(const uint8_t *payload, size_t len, struct rw_ssc_suid_event *out)
 {
-	const uint8_t *p = payload;
-	const uint8_t *end = payload + len;
+	const uint8_t *p, *end;
 	bool got_type = false;
 
 	if (payload == NULL || out == NULL || len == 0u) {
 		return false;
 	}
+	p = payload;
+	end = payload + len;
 	memset(out, 0, sizeof(*out));
 	while (p < end) {
 		uint64_t tag = 0ULL;
@@ -1052,12 +1053,13 @@ pb_decode_one_attr(const uint8_t *buf, size_t len, struct rw_ssc_attr_info *out)
 bool
 rw_ssc_pb_decode_attr_event(const uint8_t *payload, size_t len, struct rw_ssc_attr_info *out)
 {
-	const uint8_t *p = payload;
-	const uint8_t *end = payload + len;
+	const uint8_t *p, *end;
 
 	if (payload == NULL || out == NULL || len == 0u) {
 		return false;
 	}
+	p = payload;
+	end = payload + len;
 	memset(out, 0, sizeof(*out));
 	while (p < end) {
 		uint64_t tag = 0ULL;
@@ -1104,12 +1106,13 @@ rw_ssc_pb_decode_attr_event(const uint8_t *payload, size_t len, struct rw_ssc_at
 bool
 rw_ssc_pb_decode_std_sensor_event(const uint8_t *payload, size_t len, struct rw_ssc_std_event *out)
 {
-	const uint8_t *p = payload;
-	const uint8_t *end = payload + len;
+	const uint8_t *p, *end;
 
 	if (payload == NULL || out == NULL || len == 0u) {
 		return false;
 	}
+	p = payload;
+	end = payload + len;
 	memset(out, 0, sizeof(*out));
 	while (p < end) {
 		uint64_t tag = 0ULL;
@@ -1171,12 +1174,13 @@ rw_ssc_pb_decode_std_sensor_event(const uint8_t *payload, size_t len, struct rw_
 bool
 rw_ssc_pb_decode_prox_event(const uint8_t *payload, size_t len, struct rw_ssc_prox_event *out)
 {
-	const uint8_t *p = payload;
-	const uint8_t *end = payload + len;
+	const uint8_t *p, *end;
 
 	if (payload == NULL || out == NULL || len == 0u) {
 		return false;
 	}
+	p = payload;
+	end = payload + len;
 	memset(out, 0, sizeof(*out));
 	while (p < end) {
 		uint64_t tag = 0ULL;
@@ -1589,7 +1593,29 @@ ext4_read_bytes(struct rw_ext4_fs *fs, uint64_t off, void *buf, uint64_t len)
 	if (len == 0ULL) {
 		return true;
 	}
+	fs->io_reads++;
 	return fs->read_fn(fs->read_ctx, off, buf, len) == 0;
+}
+
+static bool
+ext4_read_pblock_cached(struct rw_ext4_fs *fs, uint64_t pblock, uint8_t *dst_blk)
+{
+	uint32_t victim;
+
+	for (uint32_t i = 0u; i < RW_EXT4_BLK_CACHE_SLOTS; i++) {
+		if (fs->cache_blk[i].valid && fs->cache_blk[i].pblock == pblock) {
+			memcpy(dst_blk, fs->cache_blk[i].data, fs->block_size);
+			return true;
+		}
+	}
+	if (!ext4_read_bytes(fs, pblock * (uint64_t)fs->block_size, dst_blk, fs->block_size)) {
+		return false;
+	}
+	victim = fs->cache_blk_next++ % RW_EXT4_BLK_CACHE_SLOTS;
+	fs->cache_blk[victim].valid = true;
+	fs->cache_blk[victim].pblock = pblock;
+	memcpy(fs->cache_blk[victim].data, dst_blk, fs->block_size);
+	return true;
 }
 
 bool
@@ -1673,33 +1699,50 @@ rw_ext4_mount(struct rw_ext4_fs *fs, rw_block_read_fn read_fn, void *read_ctx)
 static bool
 ext4_read_inode_raw(struct rw_ext4_fs *fs, uint32_t ino, uint8_t raw[128])
 {
-	uint32_t grp, idx;
+	uint32_t grp, idx, victim;
 	uint64_t desc_off, itbl_blk, ino_off;
-	uint8_t desc[64];
 
 	if (!fs->mounted || ino == 0u || ino > fs->inodes_count) {
 		return false;
+	}
+	for (uint32_t i = 0u; i < RW_EXT4_INO_CACHE_SLOTS; i++) {
+		if (fs->cache_ino[i].valid && fs->cache_ino[i].ino == ino) {
+			memcpy(raw, fs->cache_ino[i].raw, 128u);
+			return true;
+		}
 	}
 	grp = (ino - 1u) / fs->inodes_per_group;
 	idx = (ino - 1u) % fs->inodes_per_group;
 	if (grp >= fs->groups_count) {
 		return false;
 	}
-	desc_off = (uint64_t)(fs->first_data_block + 1u) * (uint64_t)fs->block_size +
-	    (uint64_t)grp * (uint64_t)fs->desc_size;
-	memset(desc, 0, sizeof(desc));
-	if (!ext4_read_bytes(fs, desc_off, desc, fs->desc_size)) {
-		return false;
+	if (!fs->cache_grp_valid || fs->cache_grp != grp) {
+		desc_off = (uint64_t)(fs->first_data_block + 1u) * (uint64_t)fs->block_size +
+		    (uint64_t)grp * (uint64_t)fs->desc_size;
+		memset(fs->cache_desc, 0, sizeof(fs->cache_desc));
+		if (!ext4_read_bytes(fs, desc_off, fs->cache_desc, fs->desc_size)) {
+			fs->cache_grp_valid = false;
+			return false;
+		}
+		fs->cache_grp = grp;
+		fs->cache_grp_valid = true;
 	}
-	itbl_blk = (uint64_t)rd_le32(desc + 0x08u);
+	itbl_blk = (uint64_t)rd_le32(fs->cache_desc + 0x08u);
 	if (fs->desc_size >= 64u) {
-		itbl_blk |= (uint64_t)rd_le32(desc + 0x28u) << 32;
+		itbl_blk |= (uint64_t)rd_le32(fs->cache_desc + 0x28u) << 32;
 	}
 	if (itbl_blk == 0ULL || itbl_blk >= fs->blocks_count) {
 		return false;
 	}
 	ino_off = itbl_blk * (uint64_t)fs->block_size + (uint64_t)idx * (uint64_t)fs->inode_size;
-	return ext4_read_bytes(fs, ino_off, raw, 128u);
+	if (!ext4_read_bytes(fs, ino_off, raw, 128u)) {
+		return false;
+	}
+	victim = fs->cache_ino_next++ % RW_EXT4_INO_CACHE_SLOTS;
+	fs->cache_ino[victim].valid = true;
+	fs->cache_ino[victim].ino = ino;
+	memcpy(fs->cache_ino[victim].raw, raw, 128u);
+	return true;
 }
 
 static void
@@ -1892,7 +1935,7 @@ ext4_read_inode_lblock(struct rw_ext4_fs *fs, const uint8_t inode_raw[128], uint
 		memset(dst_blk, 0, fs->block_size);
 		return true;
 	}
-	return ext4_read_bytes(fs, pblock * (uint64_t)fs->block_size, dst_blk, fs->block_size);
+	return ext4_read_pblock_cached(fs, pblock, dst_blk);
 }
 
 int
@@ -2311,6 +2354,21 @@ regfs_parse_csv_line(struct rw_regfs *vfs, char *line)
 	base = (slash != NULL) ? (slash + 1) : line;
 	if (regfs_ends_with(base, ".json")) {
 		regfs_add_json_entry(vfs, base, mtime, fsz);
+	} else {
+		/*
+		 * SM8750 persist parsed_file_list.csv lists parsed registry node names such as
+		 * "pakala_bmi26x_0.json.bmi26x_0.accel.config"; extract the leading "*.json" stem.
+		 */
+		const char *dot_json = rw_find_substr(base, ".json");
+		if (dot_json != NULL) {
+			size_t plen = (size_t)(dot_json - base) + 5u;
+			if (plen < 64u) {
+				char jname[64];
+				memcpy(jname, base, plen);
+				jname[plen] = '\0';
+				regfs_add_json_entry(vfs, jname, mtime, fsz);
+			}
+		}
 	}
 }
 
@@ -4070,25 +4128,42 @@ rw_frpc_dispatch_rev(struct rw_regfs *vfs, struct rw_frpc_rev_stats *stats,
 
 	switch (handle) {
 	case RW_FRPC_H_REMOTECTL:
-		return frpc_dispatch_remotectl(stats, sc, args);
+		rc = frpc_dispatch_remotectl(stats, sc, args);
+		break;
 	case RW_FRPC_H_APPS_STD:
-		return frpc_dispatch_apps_std(vfs, stats, sc, args);
+		rc = frpc_dispatch_apps_std(vfs, stats, sc, args);
+		break;
 	case RW_FRPC_H_APPS_MEM:
 		if (stats != NULL) {
 			stats->apps_mem_calls++;
 		}
-		return RW_AEE_EUNSUPPORTED;
+		rc = RW_AEE_EUNSUPPORTED;
+		break;
 	case RW_FRPC_H_ADSPMSGD:
 		if (stats != NULL) {
 			stats->adspmsgd_calls++;
 		}
-		return RW_AEE_SUCCESS;
+		rc = RW_AEE_SUCCESS;
+		break;
 	default:
 		if (stats != NULL) {
 			stats->unknown_calls++;
 		}
-		return RW_AEE_ENOSUCHMOD;
+		rc = RW_AEE_ENOSUCHMOD;
+		break;
 	}
+	if (rc != 0 && stats != NULL &&
+	    !(handle == RW_FRPC_H_APPS_STD && rc == RW_LIN_ENOENT)) {
+		uint32_t mid = RW_FRPC_SC_METHOD(sc);
+		if (handle == RW_FRPC_H_APPS_STD && mid == 31u && args[0].ptr != NULL && args[0].len >= 4u) {
+			mid = rd_le32((const uint8_t *)args[0].ptr);
+		}
+		stats->rev_err_cnt++;
+		stats->last_err_handle = handle;
+		stats->last_err_mid = mid;
+		stats->last_err_rc = rc;
+	}
+	return rc;
 }
 
 /* ========================================================================== *
@@ -4191,6 +4266,9 @@ static struct {
 	int32_t                  attach_rc;
 	int32_t                  init2_rc;
 	int32_t                  reg_rc;
+	int32_t                  exit_trc;
+	int32_t                  exit_dsp;
+	uint32_t                 overflow_cnt;
 	uint32_t                 rx_rsp;
 	uint32_t                 rx_pd_notify;
 	uint32_t                 rx_unmatched;
@@ -4221,11 +4299,13 @@ static struct {
 	uint16_t                next_txn;
 	uint64_t                client_id;
 	bool                    registry_found;
+	bool                    need_attr_probe;
 	uint32_t                tx_req;
 	uint32_t                tx_err;
 	uint32_t                rx_resp;
 	uint32_t                rx_ind;
 	uint32_t                rx_bad;
+	uint32_t                suid_ev_cnt;
 	uint32_t                qmi_err_cnt;
 	uint32_t                last_qmi_err;
 	uint32_t                last_sns_err;
@@ -4379,6 +4459,7 @@ sensors_dispatch_pb_event(void *ctx, struct rw_ssc_suid suid, uint32_t msg_id,
 			return;
 		}
 		lck_mtx_lock(&sensors_lock);
+		g_sns.suid_ev_cnt++;
 		if (strcmp(sev.data_type, "registry") == 0) {
 			if (sev.suid_count > 0u) {
 				g_sns.registry_found = true;
@@ -4392,9 +4473,21 @@ sensors_dispatch_pb_event(void *ctx, struct rw_ssc_suid suid, uint32_t msg_id,
 					sl->suid = sev.suids[0];
 					sl->discovered = true;
 					rw_ssc_mount_matrix_identity(sl->attr.mount_q16);
+					g_sns.need_attr_probe = true;
 				}
 			}
 		}
+		g_sns.suid_reply_seq++;
+		wakeup(&g_sns);
+		lck_mtx_unlock(&sensors_lock);
+		return;
+	}
+	if (suid.low == RW_SSC_SUID_LOOKUP_LOW && suid.high == RW_SSC_SUID_LOOKUP_HIGH &&
+	    msg_id == 129u) {
+		/* SNS_STD_MSGID_SNS_STD_ERROR_EVENT on SUID_LOOKUP */
+		lck_mtx_lock(&sensors_lock);
+		g_sns.qmi_err_cnt++;
+		g_sns.last_sns_err = msg_id;
 		g_sns.suid_reply_seq++;
 		wakeup(&g_sns);
 		lck_mtx_unlock(&sensors_lock);
@@ -4638,71 +4731,21 @@ sensors_wait_seq_change(uint32_t *seq_field, uint32_t before, uint32_t timeout_m
 
 /* ---- Stage 1: Read-only SUID_LOOKUP + GET_ATTRIBUTES discovery ---- */
 
-static void
-sensors_run_stage1(void)
+static unsigned
+sensors_fetch_missing_attrs(void)
 {
 	uint8_t pb[RW_SSC_MAX_REQ_PB];
-	int len;
-	uint32_t seq;
 	unsigned found_total = 0u;
 
-	lck_mtx_lock(&sensors_lock);
-	strlcpy(g_sns.state, "probing", sizeof(g_sns.state));
-	lck_mtx_unlock(&sensors_lock);
-
-	/* 1. Probe "registry" health check first (retry up to 3x, 300 ms each) */
-	for (unsigned attempt = 0; attempt < 3u && !g_sns.stopping; attempt++) {
-		bool reg_ok;
-		lck_mtx_lock(&sensors_lock);
-		seq = g_sns.suid_reply_seq;
-		reg_ok = g_sns.registry_found;
-		lck_mtx_unlock(&sensors_lock);
-		if (reg_ok) {
-			break;
-		}
-
-		len = rw_ssc_pb_encode_suid_req("registry", false, true, pb, sizeof(pb));
-		if (sensors_send_pb(pb, len)) {
-			sensors_wait_seq_change(&g_sns.suid_reply_seq, seq, 300u);
-		}
-		lck_mtx_lock(&sensors_lock);
-		reg_ok = g_sns.registry_found;
-		if (!reg_ok && !g_sns.stopping) {
-			struct timespec ts = { .tv_sec = 0, .tv_nsec = 150 * NSEC_PER_MSEC };
-			msleep(&g_sns, &sensors_lock, PZERO, "nx789j-sns-reg", &ts);
-			reg_ok = g_sns.registry_found;
-		}
-		lck_mtx_unlock(&sensors_lock);
-		if (reg_ok) {
-			break;
-		}
-	}
-
-	/* 2. Enumerate the 5 target sensor data types (default_only=true, fallback false if 0) */
-	for (unsigned i = 0; i < RW_SENSOR_COUNT && !g_sns.stopping; i++) {
-		for (unsigned pass = 0; pass < 2u && !g_sns.stopping; pass++) {
-			bool def_only = (pass == 0u);
-			lck_mtx_lock(&sensors_lock);
-			bool already = g_sns.slots[i].discovered;
-			seq = g_sns.suid_reply_seq;
-			lck_mtx_unlock(&sensors_lock);
-			if (already) {
-				break;
-			}
-			len = rw_ssc_pb_encode_suid_req(kSensorTypes[i], false, def_only, pb, sizeof(pb));
-			if (sensors_send_pb(pb, len)) {
-				sensors_wait_seq_change(&g_sns.suid_reply_seq, seq, SENSOR_PROBE_WAIT_MS);
-			}
-		}
-	}
-
-	/* 3. Read-only GET_ATTRIBUTES (msg_id=1) for every discovered sensor */
 	for (unsigned i = 0; i < RW_SENSOR_COUNT && !g_sns.stopping; i++) {
 		struct rw_ssc_suid uid;
-		bool disc;
+		uint32_t seq;
+		bool disc, done;
+		int len;
 
 		lck_mtx_lock(&sensors_lock);
 		disc = g_sns.slots[i].discovered;
+		done = g_sns.slots[i].attr_done;
 		uid = g_sns.slots[i].suid;
 		seq = g_sns.attr_reply_seq;
 		lck_mtx_unlock(&sensors_lock);
@@ -4711,27 +4754,37 @@ sensors_run_stage1(void)
 			continue;
 		}
 		found_total++;
+		if (done) {
+			continue;
+		}
 		len = rw_ssc_pb_encode_attr_req(uid, pb, sizeof(pb));
 		if (sensors_send_pb(pb, len)) {
 			sensors_wait_seq_change(&g_sns.attr_reply_seq, seq, SENSOR_PROBE_WAIT_MS);
 		}
 	}
+	lck_mtx_lock(&sensors_lock);
+	g_sns.need_attr_probe = false;
+	lck_mtx_unlock(&sensors_lock);
+	return found_total;
+}
 
-	{
-		uint32_t snode, sport, stx, sresp, sind, sqerr;
-		bool sreg;
-		lck_mtx_lock(&sensors_lock);
-		snode = g_sns.svc_node;
-		sport = g_sns.svc_port;
-		sreg = g_sns.registry_found;
-		stx = g_sns.tx_req;
-		sresp = g_sns.rx_resp;
-		sind = g_sns.rx_ind;
-		sqerr = g_sns.qmi_err_cnt;
-		lck_mtx_unlock(&sensors_lock);
-		sensors_say("sensors: Stage 1 RO discovery done (svc 400@%u:%u, registry=%u, found=%u/5, tx=%u resp=%u ind=%u err=%u)\n",
-		    snode, sport, sreg ? 1u : 0u, found_total, stx, sresp, sind, sqerr);
-	}
+static void
+sensors_log_stage1_summary(unsigned found_total)
+{
+	uint32_t snode, sport, stx, sresp, sind, sqerr;
+	bool sreg;
+
+	lck_mtx_lock(&sensors_lock);
+	snode = g_sns.svc_node;
+	sport = g_sns.svc_port;
+	sreg = g_sns.registry_found;
+	stx = g_sns.tx_req;
+	sresp = g_sns.rx_resp;
+	sind = g_sns.rx_ind;
+	sqerr = g_sns.qmi_err_cnt;
+	lck_mtx_unlock(&sensors_lock);
+	sensors_say("sensors: Stage 1 RO discovery done (svc 400@%u:%u, registry=%u, found=%u/5, tx=%u resp=%u ind=%u err=%u)\n",
+	    snode, sport, sreg ? 1u : 0u, found_total, stx, sresp, sind, sqerr);
 	for (unsigned i = 0; i < RW_SENSOR_COUNT; i++) {
 		struct rw_sensor_slot sl;
 		lck_mtx_lock(&sensors_lock);
@@ -4744,6 +4797,65 @@ sensors_run_stage1(void)
 			    sl.attr.vendor[0] ? sl.attr.vendor : "?",
 			    sl.attr.has_stream_type ? sl.attr.stream_type : 0u, sl.attr.rate_count);
 		}
+	}
+}
+
+static void
+sensors_run_stage1(bool reg_updates, bool force_log)
+{
+	uint8_t pb[RW_SSC_MAX_REQ_PB];
+	int len;
+	uint32_t seq;
+	bool reg_before, reg_after;
+	unsigned found_before = 0u, found_total;
+
+	lck_mtx_lock(&sensors_lock);
+	strlcpy(g_sns.state, "probing", sizeof(g_sns.state));
+	reg_before = g_sns.registry_found;
+	for (unsigned i = 0; i < RW_SENSOR_COUNT; i++) {
+		if (g_sns.slots[i].discovered) {
+			found_before++;
+		}
+	}
+	lck_mtx_unlock(&sensors_lock);
+
+	/* 1. Probe "registry" health check (register_updates=true catches late registration) */
+	if (!reg_before && !g_sns.stopping) {
+		lck_mtx_lock(&sensors_lock);
+		seq = g_sns.suid_reply_seq;
+		lck_mtx_unlock(&sensors_lock);
+		len = rw_ssc_pb_encode_suid_req("registry", reg_updates, true, pb, sizeof(pb));
+		if (sensors_send_pb(pb, len)) {
+			sensors_wait_seq_change(&g_sns.suid_reply_seq, seq, 300u);
+		}
+	}
+
+	/* 2. Enumerate the 5 target sensor data types (default_only=true, fallback false + updates) */
+	for (unsigned i = 0; i < RW_SENSOR_COUNT && !g_sns.stopping; i++) {
+		for (unsigned pass = 0; pass < 2u && !g_sns.stopping; pass++) {
+			bool def_only = (pass == 0u);
+			lck_mtx_lock(&sensors_lock);
+			bool already = g_sns.slots[i].discovered;
+			seq = g_sns.suid_reply_seq;
+			lck_mtx_unlock(&sensors_lock);
+			if (already) {
+				break;
+			}
+			len = rw_ssc_pb_encode_suid_req(kSensorTypes[i],
+			    (!def_only && reg_updates), def_only, pb, sizeof(pb));
+			if (sensors_send_pb(pb, len)) {
+				sensors_wait_seq_change(&g_sns.suid_reply_seq, seq, SENSOR_PROBE_WAIT_MS);
+			}
+		}
+	}
+
+	/* 3. Read-only GET_ATTRIBUTES (msg_id=1) for every newly discovered sensor */
+	found_total = sensors_fetch_missing_attrs();
+	lck_mtx_lock(&sensors_lock);
+	reg_after = g_sns.registry_found;
+	lck_mtx_unlock(&sensors_lock);
+	if (force_log || reg_after != reg_before || found_total != found_before) {
+		sensors_log_stage1_summary(found_total);
 	}
 }
 
@@ -5290,6 +5402,8 @@ sensors_fastrpc_listener_thread(__unused void *param, __unused wait_result_t wre
 		trc = sensors_fastrpc_invoke(1u, false, RW_FRPC_TID_LISTENER, l_handle,
 		    RW_FRPC_SCALARS(mid_next2, 2u, 2u), a, 4u, 0u, &dsp_rc);
 		if (g_sns.stopping || trc != 0) {
+			g_frpc.exit_trc = trc;
+			g_frpc.exit_dsp = dsp_rc;
 			break;
 		}
 		if (dsp_rc != 0) {
@@ -5299,6 +5413,8 @@ sensors_fastrpc_listener_thread(__unused void *param, __unused wait_result_t wre
 				prev_out_len = 0u;
 				continue;
 			}
+			g_frpc.exit_trc = trc;
+			g_frpc.exit_dsp = dsp_rc;
 			if ((uint32_t)dsp_rc == RW_DSP_AEE_EBADSTATE) {
 				break;
 			}
@@ -5315,6 +5431,7 @@ sensors_fastrpc_listener_thread(__unused void *param, __unused wait_result_t wre
 
 		if (req_len > sizeof(g_frpc_inbuf)) {
 			/* Overflow > 32 KiB static buffer: report ENOMEMORY safely without OOB */
+			g_frpc.overflow_cnt++;
 			prev_ctx = next_ctx;
 			prev_res = RW_AEE_ENOMEMORY;
 			prev_out_len = 0u;
@@ -5612,41 +5729,49 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 	lck_mtx_unlock(&sensors_lock);
 
 	redwood_adsp_qrtr_set_rx(RW_SSC_QRTR_LOCAL_PORT, sensors_qrtr_rx);
-	sensors_run_stage1();
 
 	/*
-	 * If FastRPC sensorspd listener is active and ADSP sns_registry is still ingesting persist
-	 * files, retry Stage 1 discovery up to 6 s (8 x 750 ms) until real hardware SUIDs appear.
+	 * Give FastRPC sensorspd a brief settle window (up to 2.5 s) so the cached ext4
+	 * registry burst completes before the initial SUID_LOOKUP pass, then keep watching
+	 * asynchronously via register_updates=true and gentle 2 s retries for up to 60 s
+	 * (matching upstream piano-sensors-wait TIMEOUT=60).
 	 */
 	if (g_frpc.registered) {
-		for (unsigned retry = 0u; retry < 8u && !g_sns.stopping; retry++) {
-			unsigned found = sensors_count_discovered();
-			bool reg_ok;
-			lck_mtx_lock(&sensors_lock);
-			reg_ok = g_sns.registry_found;
-			lck_mtx_unlock(&sensors_lock);
-			if (reg_ok && found >= 3u) {
-				break;
-			}
+		uint64_t settle_end = sensors_now_ms() + 2500ULL;
+		uint32_t last_rev = g_frpc.rev_stats.rev_total;
+		uint32_t quiet_ticks = 0u;
+
+		while (!g_sns.stopping && sensors_now_ms() < settle_end) {
 			lck_mtx_lock(&sensors_lock);
 			if (!g_sns.stopping) {
-				struct timespec ts = { .tv_sec = 0, .tv_nsec = 750 * NSEC_PER_MSEC };
-				msleep(&g_sns, &sensors_lock, PZERO, "nx789j-sns-rtry", &ts);
+				struct timespec ts = { .tv_sec = 0, .tv_nsec = 150 * NSEC_PER_MSEC };
+				msleep(&g_sns, &sensors_lock, PZERO, "nx789j-sns-stl", &ts);
 			}
 			lck_mtx_unlock(&sensors_lock);
-			if (!g_sns.stopping) {
-				sensors_run_stage1();
+			uint32_t cur_rev = g_frpc.rev_stats.rev_total;
+			if (cur_rev > 0u && cur_rev == last_rev) {
+				if (++quiet_ticks >= 2u) {
+					break;
+				}
+			} else {
+				last_rev = cur_rev;
+				quiet_ticks = 0u;
 			}
 		}
 	}
+
+	uint64_t probe_deadline = sensors_now_ms() + 60000ULL;
+	uint64_t last_probe_ms = sensors_now_ms();
+	sensors_run_stage1(true, true);
 
 	/* Stage 2 supervisory loop: dynamic sysctl gating + screen-off zero-power auto-unsubscribe */
 	while (!g_sns.stopping) {
 		bool dark = (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off());
 		uint32_t en, active, want, target_hz, applied_hz;
-		bool do_bl = false;
+		bool do_bl = false, need_attr = false, reg_ok = false;
 		uint32_t bl_mn = 0u;
 		bool svc_ok;
+		unsigned found = sensors_count_discovered();
 
 		lck_mtx_lock(&sensors_lock);
 		g_sns.panel_dark = dark;
@@ -5655,6 +5780,8 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 		target_hz = g_sns.accel_hz;
 		applied_hz = g_sns.applied_accel_hz;
 		svc_ok = g_sns.svc_online;
+		reg_ok = g_sns.registry_found;
+		need_attr = g_sns.need_attr_probe;
 		want = (dark || !svc_ok) ? 0u : (en & (RW_SENSOR_EN_ACCEL | RW_SENSOR_EN_ALS));
 		if (g_sns.pending_bl_update) {
 			g_sns.pending_bl_update = false;
@@ -5674,6 +5801,23 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 			strlcpy(g_sns.state, "ready", sizeof(g_sns.state));
 		}
 		lck_mtx_unlock(&sensors_lock);
+
+		/* Async SUID_EVENT arrived via register_updates=true -> fetch attributes now */
+		if (need_attr && svc_ok) {
+			found = sensors_fetch_missing_attrs();
+			sensors_log_stage1_summary(found);
+		}
+
+		/* Gentle background re-probe (2 s cadence up to 60 s, or on-demand when en!=0 & found<3) */
+		if (svc_ok && !(reg_ok && found >= 3u)) {
+			uint64_t now_ms = sensors_now_ms();
+			bool in_window = (g_frpc.registered && now_ms < probe_deadline);
+			bool user_want = (en != 0u && found < 3u);
+			if ((in_window || user_want) && now_ms >= last_probe_ms + 2000ULL) {
+				last_probe_ms = now_ms;
+				sensors_run_stage1(true, false);
+			}
+		}
 
 		/* Unsubscribe disabled / screen-off sensors first */
 		if ((active & RW_SENSOR_EN_ACCEL) != 0u && (want & RW_SENSOR_EN_ACCEL) == 0u) {
@@ -5791,13 +5935,20 @@ sysctl_nx789j_sensor_stats(__unused struct sysctl_oid *oidp, __unused void *arg1
 
 	lck_mtx_lock(&frpc_lock);
 	pos = buf_append(buf, sizeof(buf), pos,
-	    "rpc=%s(dom=%u,att=%#x,reg=%#x,rev=%u,std=%u,pst=%u/%u,j=%u,op=%u/%u,st=%u/%u,um=%s,lp=%s,lm=%s)",
+	    "rpc=%s(dom=%u,lr=%u,lrc=%d/%#x,ovf=%u,att=%#x,reg=%#x,rev=%u,std=%u,"
+	    "rerr=%u(%u:%#x:%#x),pst=%u/%u,uc=%u,j=%u,op=%u/%u,st=%u/%u,rd=%u,wr=%u,dr=%u,um=%s,lp=%s,lm=%s)",
 	    g_frpc.state[0] ? g_frpc.state : "idle",
 	    g_frpc.domain_api ? 1u : 0u,
+	    g_frpc.listener_running ? 1u : 0u,
+	    g_frpc.exit_trc, (unsigned)g_frpc.exit_dsp, g_frpc.overflow_cnt,
 	    (unsigned)g_frpc.attach_rc, (unsigned)g_frpc.reg_rc,
 	    g_frpc.rev_stats.rev_total, g_frpc.rev_stats.apps_std_calls,
-	    g_ext4.mounted ? 1u : 0u, g_regfs.persist_reg_files, g_regfs.json_count,
+	    g_frpc.rev_stats.rev_err_cnt, g_frpc.rev_stats.last_err_handle,
+	    g_frpc.rev_stats.last_err_mid, (unsigned)g_frpc.rev_stats.last_err_rc,
+	    g_ext4.mounted ? 1u : 0u, g_regfs.persist_reg_files, g_ext4.io_reads,
+	    g_regfs.json_count,
 	    g_regfs.open_ok, g_regfs.open_err, g_regfs.stat_ok, g_regfs.stat_err,
+	    g_regfs.read_ops, g_regfs.write_ops, g_regfs.dir_ops,
 	    g_frpc.rev_stats.last_unknown_mod[0] ? g_frpc.rev_stats.last_unknown_mod : "-",
 	    g_regfs.last_path[0] ? g_regfs.last_path : "-",
 	    g_regfs.last_miss[0] ? g_regfs.last_miss : "-");

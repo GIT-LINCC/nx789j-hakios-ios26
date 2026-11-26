@@ -183,6 +183,25 @@ P0_SCUBE_FRAMEWORKS = (
 )
 P0_CORENLP_MARKERS = ("cj_quant", "latin_quant", "UniversalDependencies")
 
+# Trial-113 (Step 22 BT Stage 3 + Step 31 Settings):
+# - BT_T113_EXACT: @bt-lead #416 exact 9 files (11.80 MiB, incl. usr/sbin/bluetoothd)
+# - SETTINGS_T113_PREFIXES: @cam-modes #427 System/Library/UserNotifications/ (29.88 MiB after KEEP_LANG)
+BT_T113_EXACT = {
+    "usr/sbin/bluetoothd",
+    "System/Library/PreinstalledAssetsV2/RequiredByOs/com_apple_MobileAsset_MobileBluetoothAssets/616319aa31477bfe848e0c6be2396c7801c9a8b6.asset/Info.plist",
+    "System/Library/PreinstalledAssetsV2/RequiredByOs/com_apple_MobileAsset_MobileBluetoothAssets/616319aa31477bfe848e0c6be2396c7801c9a8b6.asset/AssetData/MobileBluetoothConfig.plist",
+    "System/Library/PreinstalledAssetsV2/RequiredByOs/com_apple_MobileAsset_MobileBluetoothAssets/6df6675e3dfe9f5158c27c1ebdbacee24a426365.asset/Info.plist",
+    "System/Library/PreinstalledAssetsV2/RequiredByOs/com_apple_MobileAsset_MobileBluetoothAssets/6df6675e3dfe9f5158c27c1ebdbacee24a426365.asset/AssetData/device_workarounds.db",
+    "System/Library/UserNotifications/Bundles/com.apple.bluetoothuserd.UserNotification.bundle/Assets.car",
+    "System/Library/UserNotifications/Bundles/com.apple.bluetoothuserd.UserNotification.bundle/Info.plist",
+    "System/Library/UserNotifications/Bundles/com.apple.bluetoothuserd.UserNotification.bundle/InfoPlist.loctable",
+    "System/Library/UserNotifications/Bundles/com.apple.bluetoothuserd.UserNotification.bundle/Localizable.loctable",
+}
+SETTINGS_T113_PREFIXES = (
+    "System/Library/UserNotifications/",
+)
+MAX_SYSTEM_ZH_BYTES = int(5.8 * (1 << 30))  # Strict < 5.8 GiB cap (var_store starts at 6.0 GiB)
+
 
 def in_p0_prefixes(path: str) -> bool:
     if not path.startswith(P0_PREFIXES):
@@ -243,6 +262,9 @@ def wanted_file(path: str, size: int) -> bool:
         return False
     # Phase 2 P0 software assets allowlist (strictly after KEEP_LANG filter)
     if path in P0_EXACT or in_p0_prefixes(path):
+        return True
+    # Trial-113 BT Stage 3 (9 files) + Settings UserNotifications (after KEEP_LANG filter)
+    if path in BT_T113_EXACT or path.startswith(SETTINGS_T113_PREFIXES):
         return True
     if path.startswith(P0_AUDIO_FRAMEWORKS) and path.lower().endswith((".caf", ".wav")):
         return True
@@ -404,6 +426,7 @@ def main():
                 or path.startswith(ZH_PINYIN_PREFIXES)
                 or path.startswith(TONES_PREFIXES)
                 or (in_p0_prefixes(path) and not (lproj and lproj.group(1) not in KEEP_LANG))
+                or (path.startswith(SETTINGS_T113_PREFIXES) and not (lproj and lproj.group(1) not in KEEP_LANG))
             )
         else:
             lproj = re.search(r"/([^/]+)\.lproj$", path)
@@ -417,6 +440,7 @@ def main():
                         (path.startswith(WHOLE) and not path.startswith(SKIP_PREFIX))
                         or (path.startswith(AUDIO) and not path.startswith(SKIP_AUDIO))
                         or in_p0_prefixes(path + "/")
+                        or path.startswith(SETTINGS_T113_PREFIXES)
                     )
                 )
             )
@@ -499,6 +523,11 @@ def main():
         "/System/Library/Audio/Tunings/IRs/AID8021/XTCIR_default.ir",
         "/System/Library/PrivateFrameworks/UIKitCore.framework/key_press_click.caf",
         "/System/Library/PrivateFrameworks/CameraUI.framework/camera_timer_countdown.caf",
+        # Trial-113 BT Stage 3 + Settings UserNotifications spot checks
+        "/usr/sbin/bluetoothd",
+        "/System/Library/PreinstalledAssetsV2/RequiredByOs/com_apple_MobileAsset_MobileBluetoothAssets/616319aa31477bfe848e0c6be2396c7801c9a8b6.asset/AssetData/MobileBluetoothConfig.plist",
+        "/System/Library/PreinstalledAssetsV2/RequiredByOs/com_apple_MobileAsset_MobileBluetoothAssets/6df6675e3dfe9f5158c27c1ebdbacee24a426365.asset/AssetData/device_workarounds.db",
+        "/System/Library/UserNotifications/Bundles/com.apple.bluetoothuserd.UserNotification.bundle/Info.plist",
         "/sbin/launchd",
     ]
     overlay_must_exist = [
@@ -786,11 +815,13 @@ runpy.run_path(script, run_name='__main__')
         r = subprocess.run([str(APFS_TOOL), "stat", str(tmp_apfs), p], capture_output=True, text=True)
         assert r.returncode != 0, f"Unexpected forbidden path present: {p}"
 
-    # Verify APFS superblock magic NXSB at offset 32 & size < 18 GiB (well below 20 GiB HKFONT01)
+    # Verify APFS superblock magic NXSB at offset 32 & size < 5.8 GiB (strict guard below 6 GiB var_store & 20 GiB HKFONT01)
     with tmp_apfs.open("rb") as f:
         head = f.read(64)
     assert head[32:36] == b"NXSB", f"Bad APFS magic: {head[32:36]!r}"
-    assert tmp_apfs.stat().st_size < (18 << 30), "Image too big for 20 GiB HKFONT01 boundary!"
+    assert tmp_apfs.stat().st_size < MAX_SYSTEM_ZH_BYTES, (
+        f"Image too big ({tmp_apfs.stat().st_size} B >= {MAX_SYSTEM_ZH_BYTES} B 5.8 GiB cap; var_store @ 6.0 GiB)!"
+    )
 
     # Copy to L:\hakios-artifacts\nx789j\stage2\trial-93-input\system-zh.apfs & verify SHA-256
     src_sha = sha256_file(tmp_apfs)

@@ -111,7 +111,7 @@ def test_static_redlines():
         btn_nocmt,
     ), "redwood_buttons.c missing canonical (REDWOOD_BUTTON_DOWN/UP, REDWOOD_BUTTON_RINGER, 0, 0) call"
 
-    # 4. Step 27B redwood_rm_fan.c: 0x1ee hard-skip, SPMI lock balance, default OFF, quiesce, subtype 0x0b mask
+    # 4. Step 27B redwood_rm_fan.c: 0x1ee hard-skip, SPMI lock balance, default OFF, quiesce, subtype 0x0b mask, SM8750 eGPIO bit 12
     fan_nocmt = re.sub(r"/\*.*?\*/", "", fan_src, flags=re.S)
     assert "PPID_PM8550_FLASH" in fan_nocmt
     assert "0x1ee" in fan_nocmt.lower()
@@ -119,9 +119,11 @@ def test_static_redlines():
         "redwood_rm_fan.c unbalanced SPMI lock/unlock"
     )
     assert "nx789j_fan_duty" in fan_nocmt and "nx789j_fan_stats" in fan_nocmt
+    assert "nx789j_fan_invert" in fan_nocmt
     assert "redwood_rm_fan_quiesce" in fan_nocmt
     assert "hakios_dada_panel_is_off" in fan_nocmt
     assert "g_lpg.subtype == LPG_SUBTYPE_PWM" in fan_nocmt
+    assert "TLMM_CFG_EGPIO_ENABLE" in fan_nocmt and "TLMM_CFG_EGPIO_PRESENT" in fan_nocmt
     assert HOOKS_PATCH.is_file(), "Missing periph-t111-hooks.patch"
 
     # 5. Step 27A + 29C-v5 companion dylib script static audit
@@ -456,7 +458,7 @@ def test_step27b_fan(cc: str, tmpdir: Path):
     fan_src = FAN_C.read_text(encoding="utf-8")
     # Extract the exact constants + pure LPG/tach functions + whitelist + SPMI/fan control logic via mock MMIO!
     # We replace only the XNU header includes & lock/map/time primitives with deterministic host mocks.
-    body = fan_src[fan_src.index("/* ---- Hardware constants") :]
+    body = fan_src[fan_src.index("static inline void\nhw_dsb(") :]
     # Strip XNU-only macros / thread / sysctl sections for clean host driver test, keeping ALL HW logic!
     body = re.sub(r"static LCK_GRP_DECLARE\([^;]+;", "", body)
     body = re.sub(r"static LCK_MTX_DECLARE\([^;]+;", "", body)
@@ -483,6 +485,8 @@ typedef size_t vm_size_t;
 static int mock_spmi_lock_depth = 0;
 static int mock_spmi_lock_ops = 0;
 static uint64_t mock_time_ns = 1000000ULL;
+static uint64_t mock_pwr_on_time_ns = 0;
+static uint64_t mock_first_pwm_time_ns = 0;
 static bool mock_panel_off = false;
 static bool mock_fail_readback = false;
 static bool mock_drift_ppid = false;
@@ -548,6 +552,24 @@ static uint8_t *ppid_regs(uint16_t ppid) {{
     return NULL;
 }}
 
+/*
+ * Faithful SM8750 eGPIO TLMM pad physics:
+ *   When BIT(11) (EGPIO_PRESENT) is set in TLMM_CFG, APPS TLMM owns the pad ONLY if
+ *   BIT(12) (EGPIO_ENABLE) is also set! Without BIT(12), TLMM_IO_IN reads 0 even if
+ *   OE=1 and TLMM_IO_OUT=1 (reproducing the exact trial-112 g210=0/1 bug if regressed).
+ */
+static void mock_tlmm_update_pad(uint32_t g) {{
+    uint32_t cfg = mock_tlmm_cfg[g];
+    bool apps_owns = ((cfg & (1u << 11)) == 0) || ((cfg & (1u << 12)) != 0);
+    bool oe = (cfg & (1u << 9)) != 0;
+    bool out_hi = (mock_tlmm_io[g] & (1u << 1)) != 0;
+    if (apps_owns && oe && out_hi) {{
+        mock_tlmm_io[g] |= (1u << 0);
+    }} else {{
+        mock_tlmm_io[g] &= ~(1u << 0);
+    }}
+}}
+
 static uint32_t mmio_rd(vm_offset_t addr) {{
     if (addr >= TAG_ARB_CORE && addr < TAG_ARB_CORE + 0x4000UL) {{
         uint32_t off = (uint32_t)(addr - TAG_ARB_CORE);
@@ -610,6 +632,9 @@ static void mmio_wr(vm_offset_t addr, uint32_t val) {{
             uint16_t ppid = apid_to_ppid(apid);
             uint8_t *r = ppid_regs(ppid);
             assert(r != NULL);
+            if (ppid == 0x1ebu && mock_first_pwm_time_ns == 0) {{
+                mock_first_pwm_time_ns = mock_time_ns;
+            }}
             if (ppid == 0x1ebu && reg == 0x47u) {{
                 /* Hardware self-clearing sync strobe: value clears back to 0 immediately! */
                 r[reg] = 0x00u;
@@ -631,8 +656,20 @@ static void mmio_wr(vm_offset_t addr, uint32_t val) {{
     if (addr >= TAG_TLMM && addr < TAG_TLMM + 0x200000UL) {{
         uint32_t off = (uint32_t)(addr - TAG_TLMM);
         uint32_t g = off / 0x1000u;
-        if ((off % 0x1000u) == 0u) mock_tlmm_cfg[g] = val;
-        if ((off % 0x1000u) == 4u) mock_tlmm_io[g] = val;
+        if ((off % 0x1000u) == 0u) {{
+            mock_tlmm_cfg[g] = val;
+            mock_tlmm_update_pad(g);
+            if (g == 210u && (mock_tlmm_io[g] & 1u) != 0 && mock_pwr_on_time_ns == 0) {{
+                mock_pwr_on_time_ns = mock_time_ns;
+            }}
+        }}
+        if ((off % 0x1000u) == 4u) {{
+            mock_tlmm_io[g] = (mock_tlmm_io[g] & 1u) | (val & ~1u);
+            mock_tlmm_update_pad(g);
+            if (g == 210u && (mock_tlmm_io[g] & 1u) != 0 && mock_pwr_on_time_ns == 0) {{
+                mock_pwr_on_time_ns = mock_time_ns;
+            }}
+        }}
         return;
     }}
 }}
@@ -642,22 +679,22 @@ static void mmio_wr(vm_offset_t addr, uint32_t val) {{
 {quiesce_code}
 
 int main(void) {{
-    /* 1. LPG frequency & duty calculation matches mainline Linux leds-qcom-lpg.c for 40,000 ns (25 kHz) */
+    /* 1. LPG frequency & duty calculation matches official NX789J stock leds-qcom-lpg.ko (9-bit!) */
     struct fan_lpg_cfg cfg;
     assert(fan_lpg_calc_freq(LPG_SUBTYPE_PWM, 40000ULL, &cfg));
     assert(cfg.clk_sel == 3u);           /* 19.2 MHz */
-    assert(cfg.res_sel == 0u);           /* 6-bit (max 63) */
-    assert(cfg.pre_div_sel == 1u);       /* pre_div = 3 */
-    assert(cfg.pre_div_exp == 2u);       /* 2^2 = 4 */
-    assert(cfg.size_clk_reg == 0x03u);
-    assert(cfg.prediv_clk_reg == 0x22u);
-    assert(cfg.pwm_max == 63u);
-    assert(cfg.actual_period_ns == 39375ULL);
+    assert(cfg.res_sel == 1u);           /* 9-bit (max 511) */
+    assert(cfg.pre_div_sel == 0u);       /* pre_div = 1 */
+    assert(cfg.pre_div_exp == 0u);       /* 2^0 = 1 */
+    assert(cfg.size_clk_reg == 0x07u);   /* clk=3 | bit2(9-bit)=0x04 */
+    assert(cfg.prediv_clk_reg == 0x00u); /* pre_div=1, exp=0 */
+    assert(cfg.pwm_max == 511u);
+    assert(cfg.actual_period_ns == 26615ULL);
     assert(fan_lpg_calc_duty(&cfg, 0u, 40000ULL) == 0u);
-    assert(fan_lpg_calc_duty(&cfg, 20u, 40000ULL) == 12u);
-    assert(fan_lpg_calc_duty(&cfg, 50u, 40000ULL) == 32u);
-    assert(fan_lpg_calc_duty(&cfg, 75u, 40000ULL) == 48u);
-    assert(fan_lpg_calc_duty(&cfg, 100u, 40000ULL) == 63u);
+    assert(fan_lpg_calc_duty(&cfg, 20u, 40000ULL) == 102u);
+    assert(fan_lpg_calc_duty(&cfg, 50u, 40000ULL) == 255u);
+    assert(fan_lpg_calc_duty(&cfg, 75u, 40000ULL) == 383u);
+    assert(fan_lpg_calc_duty(&cfg, 100u, 40000ULL) == 511u);
 
     /* Hi-Res PWM subtype 0x0c also supported */
     struct fan_lpg_cfg hcfg;
@@ -665,10 +702,11 @@ int main(void) {{
     assert(hcfg.pwm_max >= 255u);
     assert(!fan_lpg_calc_freq(0x99u, 40000ULL, &hcfg));
 
-    /* 2. Tachometer RPM math (2 pulses/rev, 100 ms window) */
+    /* 2. Tachometer RPM math (official soc_fan.ko 3 pulses/rev -> count * 40 over 500 ms!) */
     assert(fan_tach_calc_rpm(0u, 100u) == 0u);
-    assert(fan_tach_calc_rpm(50u, 100u) == 15000u);
-    assert(fan_tach_calc_rpm(76u, 100u) == 22800u);
+    assert(fan_tach_calc_rpm(100u, 500u) == 4000u);
+    assert(fan_tach_calc_rpm(50u, 100u) == 10000u);
+    assert(fan_tach_calc_rpm(115u, 100u) == 23000u);
 
     /* 3. Register whitelist + HARD-SKIP 0x1ee flash LED */
     assert(!reg_is_whitelisted(PPID_PM8550_FLASH, 0x46u));
@@ -678,7 +716,7 @@ int main(void) {{
     assert(reg_is_whitelisted(PPID_FAN_LPG, 0x46u));
     assert(reg_is_whitelisted(PPID_FAN_LPG, 0x47u));
 
-    /* 4. Mock hardware discovery (boot state: 0x190 = trial-108 capture, 0x1eb = type 0x13/0x0b) */
+    /* 4. Mock hardware discovery (boot state: 0x190 = trial-108 capture, 0x1eb = type 0x13/0x0b, TLMM = 0x801 eGPIO!) */
     mock_pmic_190[0x04] = 0x10u; mock_pmic_190[0x05] = 0x13u;
     uint8_t boot190[7] = {{ 0x00, 0x00, 0x04, 0x00, 0x00, 0x01, 0x80 }};
     memcpy(&mock_pmic_190[0x40], boot190, 7);
@@ -700,6 +738,7 @@ int main(void) {{
     assert(g_lpg.found && g_lpg.apid == 616u && g_lpg.writable);
     assert(mock_1ee_touches == 0); /* 0x1ee NEVER touched during scan! */
     assert(g_target_duty == 0 && !g_running && mock_tlmm_io[TLMM_GPIO_FAN_PWR] == 0u);
+    assert(g_pwm_invert == 1); /* Stock DTS fan_pwm active-low default! */
 
     /* Snapshot boot GPIO9 & prepare LPG cfg */
     for (uint8_t i = 0; i < 7u; i++) assert(spmi_read_byte(&g_pwm_gpio, 0x40u + i, &g_gpio9_boot[i]));
@@ -707,35 +746,44 @@ int main(void) {{
     assert(fan_lpg_calc_freq(g_lpg.subtype, FAN_PWM_PERIOD_NS, &g_lpg_cfg));
     g_ready = true;
 
-    /* 5. Start fan at 50%: verifies GPIO9 func1, LPG sequence, HW bug double-write, self-clearing 0x47, TLMM210=1, Hall pull-up */
+    /* 5. Start fan at 50%: verifies SM8750 eGPIO BIT(12), g210=1/1, 100ms delay before PWM, 0x44=0x82, 0x45=0x01, 9-bit LPG */
     mock_lpg_enabled_seen = false;
     mock_lpg_val_writes_after_enable = 0;
+    mock_pwr_on_time_ns = 0;
+    mock_first_pwm_time_ns = 0;
     assert(fan_set_hardware(50));
     assert(g_running && g_active_duty == 50);
-    assert(mock_pmic_190[0x40] == 0x01u && mock_pmic_190[0x44] == 0x02u && mock_pmic_190[0x45] == 0x03u && mock_pmic_190[0x46] == 0x80u);
-    assert(mock_pmic_1eb[0x41] == 0x03u && mock_pmic_1eb[0x42] == 0x22u);
-    assert(mock_pmic_1eb[0x44] == 32u && mock_pmic_1eb[0x45] == 0u);
+    assert(mock_tlmm_cfg[TLMM_GPIO_FAN_PWR] == (TLMM_CFG_EGPIO_ENABLE | TLMM_CFG_EGPIO_PRESENT | TLMM_CFG_OE | TLMM_CFG_DRV_8MA));
+    assert((mock_tlmm_io[TLMM_GPIO_FAN_PWR] & (TLMM_IO_IN | TLMM_IO_OUT)) == (TLMM_IO_IN | TLMM_IO_OUT)); /* g210=1/1! */
+    assert(mock_pwr_on_time_ns > 0 && mock_first_pwm_time_ns >= mock_pwr_on_time_ns + 100ULL * NSEC_PER_MSEC);
+    assert(mock_pmic_190[0x40] == 0x01u && mock_pmic_190[0x44] == 0x82u && mock_pmic_190[0x45] == 0x01u && mock_pmic_190[0x46] == 0x80u);
+    assert(mock_pmic_1eb[0x41] == 0x07u && mock_pmic_1eb[0x42] == 0x00u);
+    assert(mock_pmic_1eb[0x44] == 255u && mock_pmic_1eb[0x45] == 0u);
     assert(mock_pmic_1eb[0x46] == 0x80u && mock_pmic_1eb[0x43] == 0x00u);
     assert(mock_lpg_val_writes_after_enable == 2); /* LPG HW bug: LSB+MSB rewritten after 0x46 enable! */
-    assert((mock_tlmm_io[TLMM_GPIO_FAN_PWR] & TLMM_IO_OUT) != 0);
-    assert((mock_tlmm_cfg[TLMM_GPIO_FAN_HALL] & 3u) == TLMM_CFG_PULL_UP);
+    assert(mock_tlmm_cfg[TLMM_GPIO_FAN_HALL] == (TLMM_CFG_EGPIO_ENABLE | TLMM_CFG_EGPIO_PRESENT | TLMM_CFG_DRV_16MA | TLMM_CFG_PULL_UP));
     assert(mock_1ee_touches == 0 && mock_spmi_lock_depth == 0 && mock_spmi_lock_ops > 0);
 
-    /* 6. Stop fan (duty=0): restores exact boot GPIO9 & Hall cfg, disables LPG & TLMM210=0 */
+    /* 5b. 100% Level-5 max speed mode (stock soc_fan.ko): 0x44=0x02 (non-inverted) + LPG OFF -> constant LOW! */
+    assert(fan_set_hardware(100));
+    assert(g_running && g_active_duty == 100 && g_last_pwm_val == 511u);
+    assert(mock_pmic_190[0x44] == 0x02u && (mock_pmic_1eb[0x46] & 0x80u) == 0);
+
+    /* 6. Stop fan (duty=0): restores exact boot GPIO9 & Hall cfg, disables LPG & TLMM210=0/0 */
     assert(fan_set_hardware(0));
     assert(!g_running && g_active_duty == 0);
-    assert((mock_tlmm_io[TLMM_GPIO_FAN_PWR] & TLMM_IO_OUT) == 0);
+    assert((mock_tlmm_io[TLMM_GPIO_FAN_PWR] & (TLMM_IO_IN | TLMM_IO_OUT)) == 0);
     assert(mock_tlmm_cfg[TLMM_GPIO_FAN_HALL] == 0x801u);
     assert(mock_pmic_190[0x40] == 0x00u && mock_pmic_190[0x42] == 0x04u && mock_pmic_190[0x44] == 0x00u);
     assert((mock_pmic_1eb[0x46] & 0x80u) == 0);
 
     /* 7. Panic/shutdown quiesce stops running fan without taking sleeping locks */
     assert(fan_set_hardware(75));
-    assert(g_running);
+    assert(g_running && mock_pmic_1eb[0x44] == (383u & 0xffu) && mock_pmic_1eb[0x45] == (383u >> 8));
     int locks_before = mock_spmi_lock_ops;
     redwood_rm_fan_quiesce();
     assert(!g_running && g_active_duty == 0 && g_leaving);
-    assert((mock_tlmm_io[TLMM_GPIO_FAN_PWR] & TLMM_IO_OUT) == 0);
+    assert((mock_tlmm_io[TLMM_GPIO_FAN_PWR] & (TLMM_IO_IN | TLMM_IO_OUT)) == 0);
     assert((mock_pmic_1eb[0x46] & 0x80u) == 0);
     assert(mock_spmi_lock_ops == locks_before); /* Zero lock acquisitions in leaving/panic path! */
 
@@ -744,7 +792,7 @@ int main(void) {{
     g_broken = false;
     mock_drift_ppid = true;
     assert(!fan_set_hardware(40));
-    assert(g_broken && !g_running && (mock_tlmm_io[TLMM_GPIO_FAN_PWR] & TLMM_IO_OUT) == 0);
+    assert(g_broken && !g_running && (mock_tlmm_io[TLMM_GPIO_FAN_PWR] & (TLMM_IO_IN | TLMM_IO_OUT)) == 0);
 
     g_broken = false;
     mock_drift_ppid = false;
@@ -756,7 +804,7 @@ int main(void) {{
     mock_drift_owner = false;
     mock_fail_readback = true;
     assert(!fan_set_hardware(40));
-    assert(g_broken && !g_running && (mock_tlmm_io[TLMM_GPIO_FAN_PWR] & TLMM_IO_OUT) == 0);
+    assert(g_broken && !g_running && (mock_tlmm_io[TLMM_GPIO_FAN_PWR] & (TLMM_IO_IN | TLMM_IO_OUT)) == 0);
 
     /* 9. Explicit attempt to write 0x1ee Flash LED is hard-refused */
     struct fan_periph evil = {{ .name = "FLASH", .ppid = 0x1eeu, .apid = 619u, .found = true, .writable = true, .write_ch = TAG_ARB_CHNL + 619u * 0x1000UL }};
@@ -774,13 +822,14 @@ int main(void) {{
     assert(g_running && g_active_duty == 60);
     mock_panel_off = true;
     assert(fan_set_hardware(mock_panel_off ? 0 : g_target_duty));
-    assert(!g_running && g_active_duty == 0 && (mock_tlmm_io[TLMM_GPIO_FAN_PWR] & TLMM_IO_OUT) == 0);
+    assert(!g_running && g_active_duty == 0 && (mock_tlmm_io[TLMM_GPIO_FAN_PWR] & (TLMM_IO_IN | TLMM_IO_OUT)) == 0);
     (void)g_paused_dark;
+    (void)g_cfg_dirty;
     (void)g_rpm;
     (void)g_last_pulses;
     (void)fan_sample_tach_rpm;
 
-    printf("[PASS] Step 27B RedMagic cooling fan host tests (10/10 assertions, 0x1ee=0 touches, ASan+UBSan clean)\\n");
+    printf("[PASS] Step 27B RedMagic cooling fan host tests (11/11 assertions, eGPIO12+9bit+activeLow+0x1ee=0, ASan+UBSan clean)\\n");
     return 0;
 }}
 """,

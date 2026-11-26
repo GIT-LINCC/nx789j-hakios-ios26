@@ -440,24 +440,47 @@ struct rw_apps_std_stat {
 
 typedef int (*rw_block_read_fn)(void *ctx, uint64_t off, void *buf, uint64_t len);
 
+#define RW_EXT4_BLK_CACHE_SLOTS         16u
+#define RW_EXT4_INO_CACHE_SLOTS         16u
+
+struct rw_ext4_blk_slot {
+	bool     valid;
+	uint64_t pblock;
+	uint8_t  data[4096];
+};
+
+struct rw_ext4_ino_slot {
+	bool     valid;
+	uint32_t ino;
+	uint8_t  raw[128];
+};
+
 struct rw_ext4_fs {
-	bool             mounted;
-	rw_block_read_fn read_fn;
-	void            *read_ctx;
-	uint32_t         block_size;
-	uint32_t         blocks_per_group;
-	uint32_t         inodes_per_group;
-	uint32_t         inode_size;
-	uint32_t         desc_size;
-	uint32_t         first_data_block;
-	uint32_t         groups_count;
-	uint32_t         inodes_count;
-	uint64_t         blocks_count;
-	uint32_t         feature_incompat;
-	uint8_t          blk_buf[4096];
-	uint8_t          ind_buf[4096];
-	uint8_t          dind_buf[4096];
-	uint8_t          ext_buf[4096];
+	bool                    mounted;
+	rw_block_read_fn        read_fn;
+	void                   *read_ctx;
+	uint32_t                block_size;
+	uint32_t                blocks_per_group;
+	uint32_t                inodes_per_group;
+	uint32_t                inode_size;
+	uint32_t                desc_size;
+	uint32_t                first_data_block;
+	uint32_t                groups_count;
+	uint32_t                inodes_count;
+	uint64_t                blocks_count;
+	uint32_t                feature_incompat;
+	uint32_t                io_reads;       /* underlying block read_fn calls */
+	bool                    cache_grp_valid;
+	uint32_t                cache_grp;
+	uint8_t                 cache_desc[64];
+	uint32_t                cache_ino_next;
+	struct rw_ext4_ino_slot cache_ino[RW_EXT4_INO_CACHE_SLOTS];
+	uint32_t                cache_blk_next;
+	struct rw_ext4_blk_slot cache_blk[RW_EXT4_BLK_CACHE_SLOTS];
+	uint8_t                 blk_buf[4096];
+	uint8_t                 ind_buf[4096];
+	uint8_t                 dind_buf[4096];
+	uint8_t                 ext_buf[4096];
 };
 
 struct rw_ext4_stat {
@@ -496,9 +519,9 @@ int  rw_ext4_readdir(struct rw_ext4_fs *fs, struct rw_ext4_dir_cursor *cur,
 
 #define RW_REGFS_MAX_JSON               128u
 #define RW_REGFS_JSON_LST_CAP           8192u
-#define RW_REGFS_MAX_OVERLAY            8u
-#define RW_REGFS_OVERLAY_CAP            8192u
-#define RW_REGFS_MAX_FDS                16u
+#define RW_REGFS_MAX_OVERLAY            16u
+#define RW_REGFS_OVERLAY_CAP            24576u
+#define RW_REGFS_MAX_FDS                32u
 #define RW_REGFS_MAX_DIRS               8u
 #define RW_REGFS_FD_BASE                100
 
@@ -571,8 +594,8 @@ struct rw_regfs {
 	uint32_t                   write_ops;
 	uint32_t                   dir_ops;
 	uint32_t                   persist_reg_files;
-	char                       last_path[64];
-	char                       last_miss[64];
+	char                       last_path[96];
+	char                       last_miss[96];
 };
 
 struct rw_frpc_rev_stats {
@@ -582,6 +605,10 @@ struct rw_frpc_rev_stats {
 	uint32_t apps_mem_calls;
 	uint32_t adspmsgd_calls;
 	uint32_t unknown_calls;
+	uint32_t rev_err_cnt;
+	uint32_t last_err_handle;
+	uint32_t last_err_mid;
+	int32_t  last_err_rc;
 	char     last_mod_open[48];
 	char     last_unknown_mod[48];
 };
