@@ -215,6 +215,8 @@ ALLOWED_PRIOR_A = {
         '7369a0351a5a6c53d27a71dc2defc45956ce15af0ee465b7b7af4ed43236dd35',  # hakios stage2 trial-118a vendor_boot.img (+ BTAudioHALPlugin.driver A2DP HAL + var_fs=hfs + dadamemlat=1)
         '1d193ccd1698963d784f3b25652db8f24c2122ea3fff2d9ff9238d78d6307d14',  # hakios stage2 trial-118a-v2 vendor_boot.img (+ hfs_journal vnode cap + Track A BTAudioHAL + Track B1 6pt/1.0x EDR + var_fs=hfs + dadamemlat=1)
         '462fc88221a0c66981e29cb787ac8149ba97c7350e29e0795ac02bdf570ca24a',  # hakios stage2 trial-118v3 vendor_boot.img (+ init_t118 /hal bindfs + in_image migration + var_store_t118 native HFSX standby + Track A + Track B1 + var_fs=hfs)
+        '117b4db42467134f0277171ccc5f2fd85ce2c04729df2942ac349e5e2e762747',  # hakios stage2 trial-119 vendor_boot.img (14GiB 4-layer UFS write lock + 7.72GiB near-unpruned system + var_fs=hfs)
+        '616eaaa4d1e4413746bc4f3ee9c70d6ab9741b166e1a54905de6a08757bb355e',  # hakios stage2 trial-120 vendor_boot.img (GPU G2 3-layer selective RW_HOST flush + RedwoodMetal_t120 + Turnip_t120)
     },
 }
 

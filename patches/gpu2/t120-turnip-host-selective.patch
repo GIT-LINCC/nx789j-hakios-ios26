@@ -1,0 +1,105 @@
+diff --git a/src/freedreno/vulkan/tu_knl_darwin_redwood.h b/src/freedreno/vulkan/tu_knl_darwin_redwood.h
+index 56e27a8..54563b1 100644
+--- a/src/freedreno/vulkan/tu_knl_darwin_redwood.h
++++ b/src/freedreno/vulkan/tu_knl_darwin_redwood.h
+@@ -55,7 +55,7 @@ static struct {
+    struct { uint32_t id; uint64_t base, bytes; } surfaces[256];
+    unsigned surface_next;
+    uint32_t queue;                          /* the msm submit queue (0: the default one) */
+-   uint32_t hosts[512];                     /* the live RW_HOST handles */
++   struct { uint32_t handle; uint64_t addr, bytes; uint8_t dirty; } hosts[512]; /* live RW_HOST handles */
+    unsigned host_count;
+    /*
+     * dada: the live IOSurface imports, also named in every submission. RedwoodGPU marks a surface "drawn" by the last
+@@ -168,6 +168,29 @@ tu_darwin_note_surface(uint32_t id, const void *base, uint64_t bytes)
+    pthread_mutex_unlock(&rw.lock);
+ }
+ 
++/* Exported for Metal Runtime v2 (G2): mark active writable RW_HOST buffer(s) dirty for next submit.
++ * Passing ptr == NULL or bytes == 0 conservatively marks all live RW_HOST entries dirty. */
++extern "C" __attribute__((visibility("default"))) void tu_darwin_touch_host(const void *ptr, uint64_t bytes);
++extern "C" __attribute__((visibility("default"))) void
++tu_darwin_touch_host(const void *ptr, uint64_t bytes)
++{
++   pthread_mutex_lock(&rw.lock);
++   if (!ptr || !bytes) {
++      for (unsigned i = 0; i < rw.host_count; i++)
++         rw.hosts[i].dirty = 1;
++   } else {
++      const uint64_t addr = (uint64_t)(uintptr_t)ptr;
++      const uint64_t end = addr + bytes;
++      for (unsigned i = 0; i < rw.host_count; i++) {
++         const uint64_t hb = rw.hosts[i].addr;
++         const uint64_t he = hb + (rw.hosts[i].bytes ? rw.hosts[i].bytes : 1);
++         if (addr < he && hb < end)
++            rw.hosts[i].dirty = 1;
++      }
++   }
++   pthread_mutex_unlock(&rw.lock);
++}
++
+ /* dada: what the kernel or this transport refused, on the console (the clients' own logs do not reach it): the first 40 in a process,
+  * then every 200th. */
+ static void PRINTFLIKE(1, 2)
+@@ -381,8 +404,13 @@ rw_call_inner(uint32_t method, const void *in, size_t in_size, void *out, size_t
+             struct rw_bo *b = rw_bo_slot(host.handle, false);
+             if (b)
+                b->host = true;
+-            if (rw.host_count < ARRAY_SIZE(rw.hosts))
+-               rw.hosts[rw.host_count++] = host.handle;
++            if (rw.host_count < ARRAY_SIZE(rw.hosts)) {
++               rw.hosts[rw.host_count].handle = host.handle;
++               rw.hosts[rw.host_count].addr = a->address;
++               rw.hosts[rw.host_count].bytes = a->bytes;
++               rw.hosts[rw.host_count].dirty = 1;
++               rw.host_count++;
++            }
+             pthread_mutex_unlock(&rw.lock);
+             r->handle = host.handle;
+             return KERN_SUCCESS;
+@@ -444,7 +472,7 @@ rw_call_inner(uint32_t method, const void *in, size_t in_size, void *out, size_t
+       }
+       if (b && b->host) {
+          for (unsigned i = 0; i < rw.host_count; i++)
+-            if (rw.hosts[i] == (uint32_t)f->handle) {
++            if (rw.hosts[i].handle == (uint32_t)f->handle) {
+                rw.hosts[i] = rw.hosts[--rw.host_count];
+                break;
+             }
+@@ -496,16 +524,32 @@ rw_call_inner(uint32_t method, const void *in, size_t in_size, void *out, size_t
+          cmds[i] = (struct drm_msm_gem_submit_cmd){.type = MSM_SUBMIT_CMD_BUF, .submit_idx = at,
+                                                    .submit_offset = (uint32_t)(b->iova - base), .size = (uint32_t)b->bytes};
+       }
+-      /* the caller's own pages (RW_HOST) in every submission: the kernel pushes them out of the cache for the GPU to read */
++      /* the caller's own pages (RW_HOST) in every submission: fence-track all live handles, but when
++       * TU_DARWIN_HOST_SELECTIVE=1 is enabled by Runtime v2, only dirty (active writable) handles omit
++       * GPU_SUBMIT_BO_TRACK (0x8000) so untouched resident buffers skip redundant kernel dc cvac. */
++      static int host_selective = -1;
++      if (host_selective < 0) {
++         const char *env_sel = getenv("TU_DARWIN_HOST_SELECTIVE");
++         host_selective = (env_sel && *env_sel == '1') ? 1 : 0;
++      }
+       pthread_mutex_lock(&rw.lock);
+       for (unsigned h = 0; h < rw.host_count; h++) {
++         const uint32_t hnd = rw.hosts[h].handle;
++         uint32_t hfl = MSM_SUBMIT_BO_READ;
++         if (host_selective) {
++            if (!rw.hosts[h].dirty)
++               hfl |= 0x8000u;
++            rw.hosts[h].dirty = 0;
++         }
+          unsigned at = 0;
+-         while (at < nbos && bos[at].handle != rw.hosts[h])
++         while (at < nbos && bos[at].handle != hnd)
+             at++;
+          if (at == nbos) {
+-            struct rw_bo *hb = rw_bo_slot(rw.hosts[h], false);
+-            bos[nbos++] = (struct drm_msm_gem_submit_bo){.flags = MSM_SUBMIT_BO_READ, .handle = rw.hosts[h],
++            struct rw_bo *hb = rw_bo_slot(hnd, false);
++            bos[nbos++] = (struct drm_msm_gem_submit_bo){.flags = hfl, .handle = hnd,
+                                                          .presumed = hb ? hb->iova : 0};
++         } else if (!(hfl & 0x8000u)) {
++            bos[at].flags &= ~0x8000u;
+          }
+       }
+       for (unsigned h = 0; h < rw.surf_count; h++) {

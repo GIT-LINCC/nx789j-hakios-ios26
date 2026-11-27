@@ -263,6 +263,10 @@ static id clientDevice(unsigned port) {
     if (void *library = dlopen(turnip, RTLD_NOW | RTLD_NOLOAD)) {
         if (auto note = (void (*)(uint32_t, const void *, uint64_t))dlsym(library, "tu_darwin_note_surface"))
             native_bridge_metal_set_surface_note(note);
+        if (auto touch = (void (*)(const void *, uint64_t))dlsym(library, "tu_darwin_touch_host")) {
+            native_bridge_metal_set_host_touch(touch);
+            setenv("TU_DARWIN_HOST_SELECTIVE", "1", 0);
+        }
         if (auto lost = (const char *(*)(void))dlsym(library, "tu_darwin_lost_reason"))
             native_bridge_metal_set_lost_reason(lost);
     }

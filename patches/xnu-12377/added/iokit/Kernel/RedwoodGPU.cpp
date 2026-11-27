@@ -253,6 +253,9 @@ static bool gGPUSaidSetIova;                    /* MSM_INFO_SET_IOVA has been re
 static struct {
 	uint64_t since, flushing, waiting, taking;      /* times of the processor's clock */
 	uint64_t flushed;                       /* bytes sent out of the cache */
+	uint64_t host_ro_skipped;               /* read-only RW_HOST bytes skipped (flushed once on import) */
+	uint64_t host_track_skipped;            /* tracked-idle RW_HOST bytes skipped via GPU_SUBMIT_BO_TRACK */
+	uint64_t host_rw_flushed;               /* writable active RW_HOST bytes flushed */
 	uint32_t submissions, commands, buffers, surfaces, waits, over;
 	uint32_t made, given_again;             /* buffers of their own made for programs, and of those kept ones given again */
 	uint64_t making;                        /* ... and the time it took to make the others */
@@ -1097,6 +1100,10 @@ RedwoodGPUUserClient::hostBuffer(struct redwood_host * request)
 		memory->release();
 		return kIOReturnVMError;
 	}
+	/* Clean CPU D-cache once at import (outside gGPULock) so immutable read-only pages and
+	 * freshly imported host buffers are immediately coherent with DRAM before first GPU read. */
+	redwood_gpu_to_memory((uint8_t *) map->getVirtualAddress() + from, request->bytes);
+	redwood_gpu_to_memory(NULL, 0);
 	IOLockLock(gGPULock);
 	b = newBuffer(memory, from, size, GPU_BUFFER_HOST | (readonly ? MSM_BO_GPU_READONLY : 0), &request->handle);
 	if (b != NULL && size >= (12u << 20)) {
@@ -1458,7 +1465,13 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
 	for (uint32_t i = 0; i < request->nr_bos; i++) {
 		struct gpu_buffer * b = buffer(bos[i].handle);
 
-		if (b == NULL || (bos[i].flags & GPU_SUBMIT_BO_TRACK)) {
+		if (b == NULL) {
+			continue;
+		}
+		if (bos[i].flags & GPU_SUBMIT_BO_TRACK) {
+			if (b->flags & GPU_BUFFER_HOST) {
+				gGPUStat.host_track_skipped += b->flushSize ? b->flushSize : b->size;
+			}
 			continue;
 		}
 		if (b->surface != NULL) {
@@ -1482,14 +1495,24 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
 				b->seed = seed;
 				b->pushed = began;
 			}
-		} else if (!(b->flags & GPU_BUFFER_HOST) && (!b->seen || !gGPUCached)) {
-			continue;               /* (a kRedwoodHost buffer is the program's cached memory: pushed out every time) */
+		} else if (b->flags & GPU_BUFFER_HOST) {
+			if (b->flags & MSM_BO_GPU_READONLY) {
+				/* Read-only host pages were flushed once in hostBuffer(); CPU cannot modify them. */
+				gGPUStat.host_ro_skipped += b->flushSize ? b->flushSize : b->size;
+				continue;
+			}
+		} else if (!b->seen || !gGPUCached) {
+			continue;
 		}
 		if (b->kernel == NULL) {
 			continue;               /* (a buffer of no kernel mapping: write-combined for the program, nothing cached) */
 		}
-		redwood_gpu_to_memory(b->kernel, b->flushSize ? b->flushSize : b->size);
-		gGPUStat.flushed += b->flushSize ? b->flushSize : b->size;
+		uint64_t flush_len = b->flushSize ? b->flushSize : b->size;
+		redwood_gpu_to_memory(b->kernel, flush_len);
+		gGPUStat.flushed += flush_len;
+		if (b->flags & GPU_BUFFER_HOST) {
+			gGPUStat.host_rw_flushed += flush_len;
+		}
 	}
 	redwood_gpu_to_memory(NULL, 0);                 /* (and what was written last is in memory: a barrier) */
 	gGPUStat.flushing += mach_absolute_time() - began;
@@ -1609,6 +1632,12 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
 		    gGPUStat.waits, gGPUStat.waits ? waiting / NSEC_PER_USEC / gGPUStat.waits : 0, gGPUStat.over,
 		    gGPUStat.surfaces, gGPUStat.surfaces ? taking / NSEC_PER_USEC / gGPUStat.surfaces : 0, fBufferCount,
 		    fBufferBytes >> 20);
+		if (gGPUStat.host_ro_skipped || gGPUStat.host_track_skipped || gGPUStat.host_rw_flushed) {
+			IOLog("RedwoodGPU: host-cache/sub: rw_flushed=%llu KB ro_skipped=%llu KB track_skipped=%llu KB\n",
+			    (gGPUStat.host_rw_flushed >> 10) / gGPUStat.submissions,
+			    (gGPUStat.host_ro_skipped >> 10) / gGPUStat.submissions,
+			    (gGPUStat.host_track_skipped >> 10) / gGPUStat.submissions);
+		}
 		{
 			char by_pid[256];
 

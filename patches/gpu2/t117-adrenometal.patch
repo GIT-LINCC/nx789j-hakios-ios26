@@ -1,33 +1,36 @@
 diff --git a/NativeBridgeMetalFrontend.h b/NativeBridgeMetalFrontend.h
-index 380b11c..240d023 100644
+index 380b11c..0b946de 100644
 --- a/NativeBridgeMetalFrontend.h
 +++ b/NativeBridgeMetalFrontend.h
-@@ -9,6 +9,9 @@ extern "C" {
+@@ -9,6 +9,10 @@ extern "C" {
  // Opens the process's one device: loader exports vkGetInstanceProcAddr (Turnip), cache is a writable shader-cache directory, registryID is the
  // accelerator service's registry entry. missing (may be null) is told the class and selector of every unimplemented call.
  id native_bridge_metal_open(const char *loader, const char *cache, uint64_t registryID, void (*missing)(const char *, const char *));
 +// NX789J/RedwoodGPU: Turnip surface ID table (tu_darwin_note_surface) and device-lost reason (tu_darwin_lost_reason).
 +void native_bridge_metal_set_surface_note(void (*note)(uint32_t, const void *, uint64_t));
++void native_bridge_metal_set_host_touch(void (*touch)(const void *, uint64_t));
 +void native_bridge_metal_set_lost_reason(const char *(*reason)(void));
  // The system shader cache (SharedShaderCache.h), named before native_bridge_metal_open. A reader passes the layer's directory and the
  // user ids whose files it trusts there: its device then asks that directory, read only and by the layer's owner and mode rules, for
  // what its own cache lacks. The process that fills the layer passes writer true and opens its device in the layer's directory: what
 diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
-index f98bb57..79a4955 100644
+index f98bb57..61b3086 100644
 --- a/NativeBridgeMetalFrontend.mm
 +++ b/NativeBridgeMetalFrontend.mm
-@@ -57,6 +57,10 @@
+@@ -57,6 +57,12 @@
  extern "C" void sys_dcache_flush(void *start, size_t length);
  
  static NmbDevice *gDevice;
 +static void (*gSurfaceNote)(uint32_t,const void *,uint64_t);
++static void (*gHostTouch)(const void *,uint64_t);
 +extern "C" void native_bridge_metal_set_surface_note(void (*note)(uint32_t,const void *,uint64_t)) {gSurfaceNote=note;nmb_set_surface_note(note);}
++extern "C" void native_bridge_metal_set_host_touch(void (*touch)(const void *,uint64_t)) {gHostTouch=touch;}
 +static const char *(*gLostReason)(void);
 +extern "C" void native_bridge_metal_set_lost_reason(const char *(*reason)(void)) {gLostReason=reason;}
  static std::string gLoaderPath;   // the Turnip library the runtime loaded (its own handle is local to it)
  static id gDeviceObject;
  static bool (*gFrameTransport)(uint32_t,const void *,uint32_t);
-@@ -1095,10 +1099,10 @@ static void waitForResource(id resource);
+@@ -1095,10 +1101,10 @@ static void waitForResource(id resource);
  @property(nonatomic,strong) id<MTLTexture> parent;
  @property(nonatomic,strong) id<MTLHeap> parentHeap;
  @property(nonatomic) NSUInteger heapOffset;
@@ -41,7 +44,7 @@ index f98bb57..79a4955 100644
  static const bool gCountsSurfaceUse=nativeIsRenderServer();
  // A no-copy import keeps its pages until the runtime frees it, which can be after the buffer object goes (a command buffer still using
  // it). The owner's release (Metal's deallocator, an IOSurface's mapping) waits for that, as Metal's does: run earlier, the owner could
-@@ -1109,7 +1113,7 @@ static void releaseBlock(void *context,void *pointer,uint64_t length) {
+@@ -1109,7 +1115,7 @@ static void releaseBlock(void *context,void *pointer,uint64_t length) {
   DetailSpan timing(6,(uintptr_t)pointer,blockInvoke((__bridge id)context),true);
   void (^deallocator)(void *,NSUInteger)=(__bridge_transfer void (^)(void *,NSUInteger))context;deallocator(pointer,(NSUInteger)length);
  }
@@ -50,7 +53,7 @@ index f98bb57..79a4955 100644
  @implementation NBBuffer {
   uint8_t _purgeCounted;   // which of gPurgeable[3] and [4] counts its bytes (0: neither)
  }
-@@ -1136,6 +1140,8 @@ static void releaseSurface(void *context,void *,uint64_t) {DetailSpan timing(7,(
+@@ -1136,6 +1142,8 @@ static void releaseSurface(void *context,void *,uint64_t) {DetailSpan timing(7,(
   return notePurgeable(0,nmb_buffer_set_purgeable_state(_handle,state),state,[self allocatedSize],_purgeCounted,"buffer");
  }
  - (NSUInteger)allocatedSize {return nmb_buffer_length(_handle);}
@@ -59,7 +62,7 @@ index f98bb57..79a4955 100644
  - (IOSurfaceRef)iosurface {return nullptr;}   // a buffer is never the backing of a surface here (surfaces back textures)
  NB_RESOURCE_SPI
  @end
-@@ -1254,8 +1260,9 @@ static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) {
+@@ -1254,8 +1262,9 @@ static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) {
   NBBuffer *buffer=key?[gSurfaceImports objectForKey:key]:nil;
   if(buffer){if(key)holdImport(value.identity,value.address,value.bytes,buffer,gone);return buffer;}
   // The surface keeps its CPU mapping (the imported pages) until the import is freed.
@@ -71,7 +74,7 @@ index f98bb57..79a4955 100644
   gSurfaceImportsMade++;buffer=[NBBuffer new];buffer.handle=handle;buffer.options=MTLResourceStorageModeShared;buffer.importedSurface=surface;
   if(key) {
    // Associations whose import is gone are pruned whenever the table has doubled since the last pruning; a live one is never evicted.
-@@ -1389,6 +1396,7 @@ static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out)
+@@ -1389,6 +1398,7 @@ static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out)
  }
  - (BOOL)purgeHold:(BOOL)hold {if(hold)return nmb_texture_hold(_handle);nmb_texture_unhold(_handle);return NO;}
  - (NSUInteger)allocatedSize {return nmb_texture_allocated_size(_handle);}
@@ -79,7 +82,7 @@ index f98bb57..79a4955 100644
  - (BOOL)isAliasable {return nmb_texture_is_aliasable(_handle);}
  - (void)makeAliasable {if(!nmb_texture_make_aliasable(_handle))NBLOG(@"native-metal: texture makeAliasable: %@",lastError());}
  - (MTLTextureSwizzleChannels)swizzle {
-@@ -1399,11 +1407,10 @@ static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out)
+@@ -1399,11 +1409,10 @@ static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out)
  - (void)dealloc {
   DetailSpan timing(5,(uintptr_t)_handle);
   if(_purgeCounted)countPurgeable(_purgeCounted,0,nmb_texture_allocated_size(_handle));
@@ -92,7 +95,7 @@ index f98bb57..79a4955 100644
  - (MTLTextureType)textureType {return (MTLTextureType)_descriptor.type;}
  - (MTLPixelFormat)pixelFormat {return (MTLPixelFormat)(_pvrtc?_pvrtc:_descriptor.format);}
  - (NSUInteger)width {return _descriptor.width;}
-@@ -1434,7 +1441,7 @@ NB_RESOURCE_SPI
+@@ -1434,7 +1443,7 @@ NB_RESOURCE_SPI
   if(!handle){NBLOG(@"native-metal: texture view refused: %@",lastError());return nil;}
   NBTexture *view=[NBTexture new];view.handle=handle;NmbTextureDescriptor descriptor;nmb_texture_describe(handle,&descriptor);view.descriptor=descriptor;
   view.parent=(id<MTLTexture>)self;view.buffer=_buffer;view.offset=_offset;view.rowBytes=_rowBytes;
@@ -101,7 +104,7 @@ index f98bb57..79a4955 100644
   return (id<MTLTexture>)view;
  }
  - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format {
-@@ -2164,6 +2171,8 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
+@@ -2164,6 +2173,8 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
   uint32_t createCpu,createTid,commitCpu,commitTid;
   BOOL earlyEligible;   // made by the render server's thread: its completed handlers may run at submission (see fireEarly)
   std::vector<WatchedSource> watched;
@@ -110,7 +113,7 @@ index f98bb57..79a4955 100644
  }
  @property(nonatomic) NmbCommandBuffer *handle;
  @property(nonatomic,strong) NBQueue *queue;
-@@ -2603,7 +2612,7 @@ static uint64_t encodeCommandOf(id object) {
+@@ -2603,7 +2614,7 @@ static uint64_t encodeCommandOf(id object) {
  }
  - (void)memoryBarrierWithScope:(MTLBarrierScope)scope {[self memoryBarrierWithScope:scope afterStages:0 beforeStages:0];}
  - (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before {
@@ -119,7 +122,7 @@ index f98bb57..79a4955 100644
    [self.commandBuffer refuse:@"invalid barrier scope"];return;
   }
   [self barrierAfter:after before:before];
-@@ -3447,12 +3456,31 @@ static char kUserDictionaryKey;
+@@ -3447,12 +3458,31 @@ static char kUserDictionaryKey;
   if(_resourceOwners.count!=before) {
    if([(NBObject *)resource purgeHold:YES])noteLateUse();
    if(![(NBObject *)resource keepForCommand:_handle])[self refuse:lastError()];
@@ -151,7 +154,7 @@ index f98bb57..79a4955 100644
  }
  - (void)watchTexture:(NBTexture *)texture {
   const uint8_t *bytes=texture.surface?(const uint8_t *)IOSurfaceGetBaseAddress(texture.surface):(const uint8_t *)texture.buffer.wrapped;
-@@ -3785,8 +3813,19 @@ static char kUserDictionaryKey;
+@@ -3785,8 +3815,19 @@ static char kUserDictionaryKey;
   if(queue)dispatch_async(queue,run);else run();
   frontStage(traceNumber,self.commitIndex,14);
  }
@@ -171,7 +174,25 @@ index f98bb57..79a4955 100644
   self.committed=YES;
   self.committedUs=nowUs();
   commitCpu=threadCpuUs();commitTid=threadIdLow();
-@@ -4815,6 +4854,7 @@ static void fillBaseLimits(id device);
+@@ -3824,6 +3865,17 @@ static char kUserDictionaryKey;
+  if(!self.encodeFailure) {
+   frontStage(traceNumber,self.commitIndex,4);
+   const uint64_t flushed=flushSurfaces(_surfaces);
++  if(gHostTouch) {
++   for(id res in _resourceOwners) {
++    NBBuffer *hb=nil;
++    if([res isKindOfClass:[NBBuffer class]])hb=(NBBuffer *)res;
++    else if([res isKindOfClass:[NBTexture class]])hb=((NBTexture *)res).buffer;
++    if(hb && hb.handle) {
++     const void *aliasPtr=nullptr;uint64_t aliasLen=0;
++     if(nmb_buffer_host_alias(hb.handle,&aliasPtr,&aliasLen))gHostTouch(aliasPtr,aliasLen);
++    }
++   }
++  }
+   frontStage(traceNumber,self.commitIndex,5,flushed,(uint32_t)_surfaces.count);
+   if(gLogTextures)dumpSurfacesOnce(_surfaces,_resourceOwners);
+   for(WatchedSource &source:watched){source.hash=hashSource(source.bytes,source.length);gSourcesWatched[source.surface]++;}
+@@ -4815,6 +4867,7 @@ static void fillBaseLimits(id device);
  }
  - (id<MTLBuffer>)newBufferWithBytesNoCopy:(void *)pointer length:(NSUInteger)length options:(MTLResourceOptions)options deallocator:(void (^)(void *,NSUInteger))deallocator {
   if(!pointer)return nil;
@@ -179,7 +200,7 @@ index f98bb57..79a4955 100644
   void *context=deallocator?(__bridge_retained void *)[deallocator copy]:nullptr;
   NmbBuffer *handle=nmb_buffer_new_no_copy_releasing(gDevice,pointer,length,options,context?releaseBlock:nullptr,context);
   if(!handle) {
-@@ -4859,14 +4899,127 @@ static void fillBaseLimits(id device);
+@@ -4859,14 +4912,127 @@ static void fillBaseLimits(id device);
   NBTexture *texture=planes>=2?textureOnSurface(buffer,d,surface,plane,start-(uintptr_t)base,row):textureOnBuffer(buffer,d,start-(uintptr_t)base,row,true);
   if(!texture){refuseSurface(5,surface,d,plane,start-(uintptr_t)base,row);return nil;}
   if(gLogTextures)logTexture("iosurface",d,surface,plane,base,start-(uintptr_t)base,row,texture!=nil);
@@ -310,7 +331,7 @@ index f98bb57..79a4955 100644
   if(error)*error=nil;return (id<MTLLibrary>)library;
  }
  // A library file that cannot be read (macOS run36: QuartzCore's default.metallib failed with NSCocoaErrorDomain 260 on a fresh Data
-@@ -4885,13 +5038,51 @@ static void reportUnreadableLibrary(NSString *path) {
+@@ -4885,13 +5051,51 @@ static void reportUnreadableLibrary(NSString *path) {
   }
   os_log(OS_LOG_DEFAULT,"NativeAdrenoMetal library unreadable: %{public}s open errno %d:%{public}s",full,openErrno,walk.c_str());
  }
@@ -366,7 +387,7 @@ index f98bb57..79a4955 100644
   if(error)*error=nil;return (id<MTLLibrary>)library;
  }
  - (id<MTLLibrary>)newLibraryWithURL:(NSURL *)url error:(NSError **)error {
-@@ -4900,8 +5091,17 @@ static void reportUnreadableLibrary(NSString *path) {
+@@ -4900,8 +5104,17 @@ static void reportUnreadableLibrary(NSString *path) {
  }
  - (id<MTLLibrary>)newDefaultLibraryWithBundle:(NSBundle *)bundle error:(NSError **)error {
   NSURL *url=[bundle URLForResource:@"default" withExtension:@"metallib"];
@@ -571,10 +592,10 @@ index 73574c3..ef6aeb8 100644
 +    }
  }
 diff --git a/bridge/NativeMetalObjects.h b/bridge/NativeMetalObjects.h
-index d505567..b59e3fc 100644
+index d505567..7833846 100644
 --- a/bridge/NativeMetalObjects.h
 +++ b/bridge/NativeMetalObjects.h
-@@ -168,6 +168,10 @@ NmbBuffer *nmb_buffer_new_no_copy(NmbDevice *, void *pointer, uint64_t length, u
+@@ -168,11 +168,16 @@ NmbBuffer *nmb_buffer_new_no_copy(NmbDevice *, void *pointer, uint64_t length, u
   * buffer and every command buffer using them are gone). A refused call (NULL) never runs it. */
  NmbBuffer *nmb_buffer_new_no_copy_releasing(NmbDevice *, void *pointer, uint64_t length, uint64_t options,
                                              void (*release)(void *context, void *pointer, uint64_t length), void *context);
@@ -585,8 +606,14 @@ index d505567..b59e3fc 100644
  void nmb_buffer_release(NmbBuffer *);
  /* The CPU pointer and the GPU address are the buffer's for its life: once either is handed out the buffer is never discarded. */
  void *nmb_buffer_contents(const NmbBuffer *);
+ uint64_t nmb_buffer_length(const NmbBuffer *);
+ uint64_t nmb_buffer_gpu_address(const NmbBuffer *);
++bool nmb_buffer_host_alias(const NmbBuffer *, const void **out_pointer, uint64_t *out_length);
+ /* A command buffer names the resource from the hold until the unhold (its completion, or its release without a commit): the
+  * resource is not discarded meanwhile. The hold comes before the command that names the resource is encoded. It answers true where
+  * the resource is discarded at that moment: its caller names it without having set it NonVolatile first, and the command will find
 diff --git a/bridge/NativeMetalObjects.rs b/bridge/NativeMetalObjects.rs
-index ba27412..65e10f9 100644
+index ba27412..3707d3a 100644
 --- a/bridge/NativeMetalObjects.rs
 +++ b/bridge/NativeMetalObjects.rs
 @@ -800,9 +800,10 @@ pub unsafe extern "C" fn nmb_device_answer(device: *const NmbDevice, selector: *
@@ -683,7 +710,34 @@ index ba27412..65e10f9 100644
              // Noted as they are once the buffer pinned them (pinning for writing may give the range objects of its own).
              match (&buffer, pages_identity(range.0, range.1)) {
                  (Ok(_), Some(pages)) => {
-@@ -1454,7 +1494,11 @@ pub unsafe extern "C" fn nmb_texture_replace(texture: *mut NmbTexture, region_wo
+@@ -1057,6 +1097,26 @@ pub extern "C" fn nmb_buffer_length(buffer: *const NmbBuffer) -> u64 {
+     guard(0, || Ok(get(buffer)?.0.bytes()))
+ }
+ 
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn nmb_buffer_host_alias(
++    buffer: *const NmbBuffer,
++    out_pointer: *mut *const c_void,
++    out_length: *mut u64,
++) -> bool {
++    guard(false, || {
++        let Some((addr, len)) = get(buffer)?.0.live()?.host_alias() else {
++            return Ok(false);
++        };
++        if !out_pointer.is_null() {
++            unsafe { *out_pointer = addr as *const c_void; }
++        }
++        if !out_length.is_null() {
++            unsafe { *out_length = len; }
++        }
++        Ok(true)
++    })
++}
++
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_buffer_gpu_address(buffer: *const NmbBuffer) -> u64 {
+     guard(0, || {
+@@ -1454,7 +1514,11 @@ pub unsafe extern "C" fn nmb_texture_replace(texture: *mut NmbTexture, region_wo
          }
          // SAFETY: the caller's contract.
          let bytes = unsafe { metal2vulkan_runtime::HostBytes::from_raw(bytes.cast(), usize::try_from(length).map_err(e("texture byte count"))?) };
@@ -696,7 +750,7 @@ index ba27412..65e10f9 100644
              .map_err(e("replace region"))?;
          Ok(true)
      })
-@@ -1472,6 +1516,9 @@ pub unsafe extern "C" fn nmb_texture_get_bytes(texture: *const NmbTexture, bytes
+@@ -1472,6 +1536,9 @@ pub unsafe extern "C" fn nmb_texture_get_bytes(texture: *const NmbTexture, bytes
          // SAFETY: the caller's contract.
          let bytes = unsafe { std::slice::from_raw_parts_mut(bytes as *mut u8, length as usize) };
          let texture = get(texture)?.0.live()?;
@@ -706,7 +760,7 @@ index ba27412..65e10f9 100644
          texture.refresh_ycbcr_for_use(0)?;
          texture.get_bytes(bytes, bytes_per_row, bytes_per_image, region(region_words)?, narrow(level)?, narrow(slice)?)
              .map_err(e("get bytes"))?;
-@@ -2838,6 +2885,8 @@ pub extern "C" fn nmb_encoder_wait_fence(encoder: *mut NmbEncoder, fence: *mut N
+@@ -2838,6 +2905,8 @@ pub extern "C" fn nmb_encoder_wait_fence(encoder: *mut NmbEncoder, fence: *mut N
  pub struct NmbEncoder {
      command_buffer_id: u64,
      kind: NmbEncoderKind,
@@ -715,7 +769,7 @@ index ba27412..65e10f9 100644
  }
  
  enum NmbEncoderKind {
-@@ -2863,6 +2912,8 @@ pub extern "C" fn nmb_compute_encoder_with_dispatch(command_buffer: *mut NmbComm
+@@ -2863,6 +2932,8 @@ pub extern "C" fn nmb_compute_encoder_with_dispatch(command_buffer: *mut NmbComm
          Ok(boxed(NmbEncoder {
              command_buffer_id: cb.2,
              kind: NmbEncoderKind::Compute(cb.0.compute_command_encoder(dispatch).map_err(e("compute encoder"))?),
@@ -724,7 +778,7 @@ index ba27412..65e10f9 100644
          }))
      })
  }
-@@ -2874,6 +2925,8 @@ pub extern "C" fn nmb_blit_encoder_new(command_buffer: *mut NmbCommandBuffer) ->
+@@ -2874,6 +2945,8 @@ pub extern "C" fn nmb_blit_encoder_new(command_buffer: *mut NmbCommandBuffer) ->
          Ok(boxed(NmbEncoder {
              command_buffer_id: cb.2,
              kind: NmbEncoderKind::Blit(cb.0.blit_command_encoder().map_err(e("blit encoder"))?),
@@ -733,7 +787,7 @@ index ba27412..65e10f9 100644
          }))
      })
  }
-@@ -2971,10 +3024,47 @@ pub extern "C" fn nmb_render_encoder_new(command_buffer: *mut NmbCommandBuffer,
+@@ -2971,10 +3044,47 @@ pub extern "C" fn nmb_render_encoder_new(command_buffer: *mut NmbCommandBuffer,
              pass.visibility_result_buffer = Some((**get(d.visibility)?.0.live()?).clone());
          }
          let cb = get(command_buffer)?;
@@ -781,7 +835,7 @@ index ba27412..65e10f9 100644
          }))
      })
  }
-@@ -2987,11 +3077,17 @@ pub extern "C" fn nmb_encoder_end(encoder: *mut NmbEncoder) -> bool {
+@@ -2987,11 +3097,17 @@ pub extern "C" fn nmb_encoder_end(encoder: *mut NmbEncoder) -> bool {
          }
          // SAFETY: from `boxed`; ending releases it.
          let encoder = unsafe { Box::from_raw(encoder) };
@@ -800,7 +854,7 @@ index ba27412..65e10f9 100644
          Ok(true)
      })
  }
-@@ -3458,6 +3554,9 @@ pub extern "C" fn nmb_blit_copy_texture(encoder: *mut NmbEncoder, source: *mut N
+@@ -3458,6 +3574,9 @@ pub extern "C" fn nmb_blit_copy_texture(encoder: *mut NmbEncoder, source: *mut N
          let src = get(source)?.0.live()?;
          src.refresh_ycbcr_for_use(use_tag)?;
          let dst = get(destination)?.0.live()?;
@@ -810,7 +864,7 @@ index ba27412..65e10f9 100644
          blit(encoder)?.copy_from_texture(&*src,
              metal2vulkan_runtime::TexturePlace { slice: narrow(source_slice)?, level: narrow(source_level)?, origin: origin(source_origin)? },
              size(extent)?, &*dst,
-@@ -3473,8 +3572,12 @@ pub extern "C" fn nmb_blit_buffer_to_texture(encoder: *mut NmbEncoder, source: *
+@@ -3473,8 +3592,12 @@ pub extern "C" fn nmb_blit_buffer_to_texture(encoder: *mut NmbEncoder, source: *
                                               bytes_per_image: u64, extent: *const u64, destination: *mut NmbTexture, slice: u64,
                                               level: u64, destination_origin: *const u64) -> bool {
      guard(false, || {
@@ -824,7 +878,7 @@ index ba27412..65e10f9 100644
              metal2vulkan_runtime::TexturePlace { slice: narrow(slice)?, level: narrow(level)?, origin: origin(destination_origin)? })
              .map_err(e("buffer to texture"))?;
          Ok(true)
-@@ -3489,6 +3592,9 @@ pub extern "C" fn nmb_blit_texture_to_buffer(encoder: *mut NmbEncoder, source: *
+@@ -3489,6 +3612,9 @@ pub extern "C" fn nmb_blit_texture_to_buffer(encoder: *mut NmbEncoder, source: *
      guard(false, || {
          let use_tag = get(encoder)?.command_buffer_id;
          let src = get(source)?.0.live()?;
@@ -835,10 +889,34 @@ index ba27412..65e10f9 100644
          blit(encoder)?.copy_from_texture_to_buffer(&*src,
              metal2vulkan_runtime::TexturePlace { slice: narrow(slice)?, level: narrow(level)?, origin: origin(source_origin)? },
 diff --git a/bridge/NativeMetalResources.rs b/bridge/NativeMetalResources.rs
-index 5100bf8..0ac418e 100644
+index 5100bf8..222b857 100644
 --- a/bridge/NativeMetalResources.rs
 +++ b/bridge/NativeMetalResources.rs
-@@ -259,6 +259,19 @@ impl Buffer {
+@@ -76,6 +76,7 @@ pub struct Buffer {
+     // Claims keep placement IDs valid for views constructed after this call.
+     _blocks: Arc<Vec<rt::Block>>,
+     imported_pointer: Option<usize>,
++    host_alias: Option<(usize, u64)>,
+     lease: Option<Arc<crate::heap::Lease>>,
+     pub(crate) ownership: Arc<crate::ownership::Ownership>,
+ }
+@@ -101,6 +102,7 @@ impl Buffer {
+             state: Arc::new(AtomicU64::new(2)),
+             _blocks: Arc::new(Vec::new()),
+             imported_pointer: None,
++            host_alias: None,
+             ownership: crate::ownership::Ownership::new(vec![lease.clone()]),
+             lease: Some(lease),
+         }
+@@ -163,6 +165,7 @@ impl Buffer {
+             state: Arc::new(AtomicU64::new(2)),
+             _blocks: Arc::new(blocks),
+             imported_pointer: None,
++            host_alias: None,
+             ownership: crate::ownership::Ownership::new(placements.into_iter().map(|p| p as crate::ownership::Owner).collect()),
+             lease: None,
+         };
+@@ -259,6 +262,19 @@ impl Buffer {
          length: u64,
          options: ResourceOptions,
          release: Option<Box<dyn FnOnce(NonNull<u8>, u64) + Send>>,
@@ -858,7 +936,15 @@ index 5100bf8..0ac418e 100644
      ) -> Result<Self, String> {
          if !matches!(
              options.storage_mode(),
-@@ -285,12 +298,17 @@ impl Buffer {
+@@ -278,19 +294,24 @@ impl Buffer {
+         // virtual address the client gave. Read-only aliases stay read-only and are pinned
+         // read-only by the kernel driver. This mapping is released after Vulkan frees the import.
+         let mut min_align = 4096u64;
+-        let (block, offset) = loop {
++        let (block, offset, alias_addr, alias_len, alias_ro) = loop {
+             let mapping =
+                 unsafe { crate::host_mapping::HostMapping::alias(pointer, length, min_align) }?;
+             if !mapping.is_writable() && options.storage_mode() == StorageMode::Managed {
                  return Err("read-only host pages require Shared storage".into());
              }
              let imported = mapping.page_pointer();
@@ -876,7 +962,12 @@ index 5100bf8..0ac418e 100644
                  drop(mapping);
                  if let Some(callback) = callback {
                      callback();
-@@ -311,9 +329,13 @@ impl Buffer {
+@@ -307,13 +328,17 @@ impl Buffer {
+                 unsafe { device.import_host_memory(imported, imported_len, Some(callback)) }
+             };
+             match attempt {
+-                Ok((block, _)) => break (block, offset),
++                Ok((block, _)) => break (block, offset, imported_addr, imported_len, read_only),
                  Err(rt::Error::Limit(rt::Limit::ImportAlignment { alignment, .. }))
                      if alignment > min_align && alignment.is_power_of_two() =>
                  {
@@ -891,6 +982,24 @@ index 5100bf8..0ac418e 100644
              }
          };
          let mut blocks = vec![block];
+@@ -350,11 +375,17 @@ impl Buffer {
+             state: Arc::new(AtomicU64::new(2)),
+             _blocks: Arc::new(blocks),
+             imported_pointer: Some(pointer.as_ptr() as usize),
++            host_alias: if surface_id == 0 && !alias_ro { Some((alias_addr, alias_len)) } else { None },
+             ownership: crate::ownership::Ownership::new(vec![]),
+             lease: None,
+         })
+     }
+ 
++    /// Alias `(page_pointer, page_length)` for writable non-surface RW_HOST imports (G2 selective flush).
++    pub fn host_alias(&self) -> Option<(usize, u64)> {
++        self.host_alias
++    }
++
+     pub fn contents(&self) -> Option<NonNull<u8>> {
+         if self.options.storage_mode() == StorageMode::Private {
+             return None;
 diff --git a/bridge/NativeMetalRotation.rs b/bridge/NativeMetalRotation.rs
 new file mode 100644
 index 0000000..0212e15
