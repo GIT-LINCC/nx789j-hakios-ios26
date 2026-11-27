@@ -50,6 +50,22 @@ struct redwood_audio_host_clock {
 };
 #define REDWOOD_AUDIO_SET_HOST_CLOCK _IOWR('r', 2, struct redwood_audio_host_clock)
 
+/*
+ * ioctl(REDWOOD_AUDIO_PATCH_SWIFT_CLOCK): patch libswift_Concurrency.dylib's hardcoded
+ * 24 MHz (ns * 3 / 125) deadline-to-Mach-tick conversion slots in the dyld shared cache
+ * to this board's actual timer frequency (19.2 MHz on SM8750), preventing +0.25*uptime
+ * stalls in ContinuousClock.sleep / SuspendingClock.sleep / Task.sleep across all processes.
+ * Requires root (kauth_cred_getuid == 0).
+ */
+struct redwood_swift_clock_patch {
+	uint64_t slot_a_address;        /* in: user VA of 9-insn overflow-path 24 MHz slot */
+	uint64_t slot_b_address;        /* in: user VA of 9-insn normal-path 24 MHz slot */
+	uint64_t hz_applied;            /* out: actual timer frequency in Hz (e.g. 19200000) */
+	uint32_t status;                /* out: 0=patched, 1=already-patched, 2=noop-24mhz */
+	uint32_t reserved;
+};
+#define REDWOOD_AUDIO_PATCH_SWIFT_CLOCK _IOWR('r', 3, struct redwood_swift_clock_patch)
+
 #ifdef KERNEL
 #include <stdbool.h>
 

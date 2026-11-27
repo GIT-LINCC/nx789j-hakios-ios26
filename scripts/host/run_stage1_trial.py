@@ -207,6 +207,7 @@ ALLOWED_PRIOR_A = {
         '1b16defe5ff74fe3a27e87ca6b87444ec8b0cac6afee9d05b436684afc143245',  # hakios stage2 trial-114-cam_live vendor_boot.img (Step 28C 49.77MiB metallib migrate + Step 32 /var/jb Procursus/Sileo/SSH/ElleKit + Step 22 BT scan + Step 23 auto-rotate/BL + Step 31B Storage/About)
         'a0678fd1fabc0d12d620850fce293018efc0fc6c916655d31dea9912f732a111',  # hakios stage2 trial-114-v2 vendor_boot.img (jb-t114.patch pure arm64 PAC + BT H4 rx reassembly & 7-dict plist + SpringBoard auto-rotate + Settings Storage/ComputerName fix)
         'bee8e3b8d38c46c82e31ceef8c3ae25a0b22bdea646baf2010bbbfcf24906ddf',  # hakios stage2 trial-114-v3 vendor_boot.img (jb-boot.sh dpkg/status self-heal + Sileo uicache + metal2vulkan iOS rotated fb pitch fix)
+        'b4eba8fb0882c891b0db359262d2adbdceabbcdd6e13c51028e708d5b6b740db',  # hakios stage2 trial-115 vendor_boot.img (ControlCenter siriactionsd restore + system-wide libswift_Concurrency 19.2MHz clock patch)
     },
 }
 

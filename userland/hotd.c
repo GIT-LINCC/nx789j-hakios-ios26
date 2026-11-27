@@ -3,17 +3,22 @@
  * Talks binary HOT1/HOTR protocol over /dev/redwood-usb (DWC3 Port 1).
  */
 #include <dirent.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <mach/mach_time.h>
+#include <mach-o/loader.h>
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
@@ -718,6 +723,179 @@ static void ensure_writable_redwood_lib(void)
     klog("hotd: mounted writable ramfs overlay on /redwood/lib\n");
 }
 
+struct redwood_swift_clock_patch {
+    uint64_t slot_a_address;
+    uint64_t slot_b_address;
+    uint64_t hz_applied;
+    uint32_t status;
+    uint32_t reserved;
+};
+_Static_assert(sizeof(struct redwood_swift_clock_patch) == 32, "redwood_swift_clock_patch ABI size");
+#define REDWOOD_AUDIO_PATCH_SWIFT_CLOCK _IOWR('r', 3, struct redwood_swift_clock_patch)
+
+static bool build_expected_swift_patch(uint32_t out[9], uint32_t numer, uint32_t denom)
+{
+    if (numer == 0 || denom == 0 || denom >= numer) return false;
+    unsigned s = 0;
+    uint64_t rem = (uint64_t)denom;
+    while ((rem << 1) < (uint64_t)numer && s < 63u) {
+        rem <<= 1;
+        s++;
+    }
+    if ((rem << 1) < (uint64_t)numer) return false;
+    uint64_t hi_num = rem << 32;
+    uint64_t q_hi = hi_num / (uint64_t)numer;
+    uint64_t r_hi = hi_num % (uint64_t)numer;
+    uint64_t lo_num = r_hi << 32;
+    uint64_t q_lo = lo_num / (uint64_t)numer;
+    uint64_t r_lo = lo_num % (uint64_t)numer;
+    uint64_t magic = (q_hi << 32) | q_lo;
+    if (r_lo != 0) {
+        if (magic == ~0ULL) return false;
+        magic++;
+    }
+    out[0] = 0xd2800009u | ((uint32_t)(magic & 0xffffu) << 5);
+    out[1] = 0xf2a00009u | ((uint32_t)((magic >> 16) & 0xffffu) << 5);
+    out[2] = 0xf2c00009u | ((uint32_t)((magic >> 32) & 0xffffu) << 5);
+    out[3] = 0xf2e00009u | ((uint32_t)((magic >> 48) & 0xffffu) << 5);
+    out[4] = 0x9bc97d09u;
+    out[5] = 0xd340fd35u | ((s & 63u) << 16);
+    out[6] = 0xd503201fu;
+    out[7] = 0xd503201fu;
+    out[8] = 0xd503201fu;
+    return true;
+}
+
+/*
+ * Patch libswift_Concurrency.dylib's hardcoded 24 MHz (ns * 3 / 125) deadline-to-Mach-tick
+ * conversion slots in the dyld shared cache to the board's real hardware timebase (19.2 MHz on
+ * SM8750) via /dev/redwood-audio, then mlock() the single 16 KiB page so memory pressure never
+ * evicts the patched page back to the unpatched on-disk shared cache. Runs once at hotd startup
+ * independently of USB attachment.
+ */
+static void patch_swift_concurrency_timebase(void)
+{
+    static const uint32_t k_slot_a[9] = {
+        0xd297cee9u, 0xf2a353e9u, 0xf2dba5e9u, 0xf2e0c489u,
+        0x9bc97d09u, 0xcb090108u, 0x8b480528u, 0xd346fd08u, 0x8b080515u,
+    };
+    static const uint32_t k_slot_b[9] = {
+        0x8b080508u, 0xd297cee9u, 0xf2a353e9u, 0xf2dba5e9u,
+        0xf2e0c489u, 0x9bc97d09u, 0xcb090108u, 0x8b480528u, 0xd346fd15u,
+    };
+    static void *s_swift_handle = NULL;
+
+    mach_timebase_info_data_t tb = { 0, 0 };
+    if (mach_timebase_info(&tb) != KERN_SUCCESS || tb.numer == 0 || tb.denom == 0) {
+        klog("hotd: swift-clock: mach_timebase_info failed\n");
+        return;
+    }
+    if (tb.numer == 125u && tb.denom == 3u) {
+        return;
+    }
+    uint32_t expected[9];
+    if (!build_expected_swift_patch(expected, tb.numer, tb.denom)) {
+        klog("hotd: swift-clock: unsupported timebase %u/%u\n", tb.numer, tb.denom);
+        return;
+    }
+
+    if (!s_swift_handle) {
+        s_swift_handle = dlopen("/usr/lib/swift/libswift_Concurrency.dylib", RTLD_LAZY);
+    }
+    void *sym = dlsym(s_swift_handle ? s_swift_handle : RTLD_DEFAULT, "swift_task_enqueueGlobal");
+    Dl_info dli;
+    if (!sym || !dladdr(sym, &dli) || !dli.dli_fbase) {
+        klog("hotd: swift-clock: libswift_Concurrency symbol lookup failed\n");
+        return;
+    }
+    const struct mach_header_64 *mh = (const struct mach_header_64 *)dli.dli_fbase;
+    if (mh->magic != MH_MAGIC_64) {
+        klog("hotd: swift-clock: unexpected mach header 0x%x\n", mh->magic);
+        return;
+    }
+
+    uintptr_t text_addr = 0;
+    size_t text_size = 0;
+    const uint8_t *cmdp = (const uint8_t *)(mh + 1);
+    for (uint32_t i = 0; i < mh->ncmds; i++) {
+        const struct load_command *lc = (const struct load_command *)cmdp;
+        if (lc->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *seg = (const struct segment_command_64 *)cmdp;
+            if (strcmp(seg->segname, "__TEXT") == 0) {
+                uintptr_t slide = (uintptr_t)mh - (uintptr_t)seg->vmaddr;
+                const struct section_64 *sec = (const struct section_64 *)(seg + 1);
+                for (uint32_t j = 0; j < seg->nsects; j++) {
+                    if (strcmp(sec[j].sectname, "__text") == 0) {
+                        text_addr = (uintptr_t)sec[j].addr + slide;
+                        text_size = (size_t)sec[j].size;
+                    }
+                }
+            }
+        }
+        cmdp += lc->cmdsize;
+    }
+    if (!text_addr || text_size < sizeof(k_slot_a)) {
+        klog("hotd: swift-clock: __TEXT,__text not found\n");
+        return;
+    }
+
+    const uint32_t *insns = (const uint32_t *)text_addr;
+    size_t n = text_size / sizeof(uint32_t);
+    uintptr_t slot_a = 0, slot_b = 0;
+    unsigned hits_a = 0, hits_b = 0;
+    for (size_t i = 0; i + 9u <= n; i++) {
+        if (insns[i] == k_slot_a[0] && memcmp(&insns[i], k_slot_a, sizeof(k_slot_a)) == 0) {
+            slot_a = (uintptr_t)&insns[i];
+            hits_a++;
+        } else if (insns[i] == k_slot_b[0] && memcmp(&insns[i], k_slot_b, sizeof(k_slot_b)) == 0) {
+            slot_b = (uintptr_t)&insns[i];
+            hits_b++;
+        }
+    }
+    if (hits_a == 0 && hits_b == 0) {
+        /* Handle hotd restart after page was already patched in-place: locate patched pair to re-mlock */
+        for (size_t i = 0; i + 61u <= n; i++) {
+            if (insns[i] == expected[0] &&
+                memcmp(&insns[i], expected, sizeof(expected)) == 0 &&
+                memcmp(&insns[i + 52u], expected, sizeof(expected)) == 0) {
+                slot_a = (uintptr_t)&insns[i];
+                slot_b = (uintptr_t)&insns[i + 52u];
+                hits_a = 1;
+                hits_b = 1;
+                break;
+            }
+        }
+    }
+    if (hits_a != 1 || hits_b != 1 || !slot_a || !slot_b) {
+        klog("hotd: swift-clock: signature scan failed (hits_a=%u hits_b=%u)\n", hits_a, hits_b);
+        return;
+    }
+
+    int afd = open("/dev/redwood-audio", O_RDWR);
+    if (afd < 0) {
+        klog("hotd: swift-clock: open /dev/redwood-audio failed: %s\n", strerror(errno));
+        return;
+    }
+    struct redwood_swift_clock_patch req;
+    memset(&req, 0, sizeof(req));
+    req.slot_a_address = (uint64_t)slot_a;
+    req.slot_b_address = (uint64_t)slot_b;
+    int rc = ioctl(afd, REDWOOD_AUDIO_PATCH_SWIFT_CLOCK, &req);
+    int saved_err = errno;
+    close(afd);
+    if (rc != 0) {
+        klog("hotd: swift-clock: ioctl failed: %s\n", strerror(saved_err));
+        return;
+    }
+
+    uintptr_t page_start = slot_a & ~(uintptr_t)0x3fffu;
+    int mrc = mlock((const void *)page_start, 16384u);
+    klog("hotd: swift-clock: status=%u hz=%llu a=0x%llx b=0x%llx mlock=%d(%s)\n",
+         req.status, (unsigned long long)req.hz_applied,
+         (unsigned long long)slot_a, (unsigned long long)slot_b,
+         mrc, mrc == 0 ? "ok" : strerror(errno));
+}
+
 int main(void)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -733,6 +911,7 @@ int main(void)
     crc32_init();
     start_time = time(NULL);
     ensure_writable_redwood_lib();
+    patch_swift_concurrency_timebase();
     klog("hotd: starting (pid=%d, dev=%s)\n", (int)getpid(), HOT_DEV_PATH);
 
     while (!g_stop) {

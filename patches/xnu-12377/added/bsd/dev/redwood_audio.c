@@ -36,12 +36,13 @@
 #include <pexpert/pexpert.h>
 #include <sys/conf.h>
 #include <sys/errno.h>
+#include <sys/kauth.h>
 #include <sys/proc.h>
 #include <sys/redwood_audio.h>
 #include <sys/systm.h>
 #include <sys/uio.h>
 #include <vm/vm_kern.h>
-#include <vm/vm_kern_xnu.h>  /* xnu-12377: KMA_*/kmem_alloc moved to the internal header */
+#include <vm/vm_kern_xnu.h>  /* xnu-12377: KMA_* / kmem_alloc moved to the internal header */
 
 extern uint64_t kvtophys(vm_offset_t va);       /* pmap_paddr_t */
 extern vm_offset_t phystokv(uint64_t pa);
@@ -331,11 +332,230 @@ audio_set_host_clock(struct redwood_audio_host_clock *req)
 	return 0;
 }
 
+static bool
+swift_clock_build_patch(uint32_t out[9], uint32_t numer, uint32_t denom, unsigned *shift_out, uint64_t *magic_out)
+{
+	unsigned s = 0;
+	uint64_t rem, hi_num, q_hi, r_hi, lo_num, q_lo, r_lo, magic;
+
+	if (numer == 0 || denom == 0 || denom >= numer) {
+		return false;
+	}
+	/*
+	 * Find minimal shift s in [0, 63] such that (denom * 2^(64+s)) / numer >= 2^63,
+	 * i.e. denom * 2^(s+1) >= numer. Maintains rem = denom * 2^s < numer <= UINT32_MAX.
+	 */
+	rem = (uint64_t)denom;
+	while ((rem << 1) < (uint64_t)numer && s < 63u) {
+		rem <<= 1;
+		s++;
+	}
+	if ((rem << 1) < (uint64_t)numer) {
+		return false;
+	}
+	/*
+	 * Exact 64-bit ceil((rem * 2^64) / numer) via two 64-by-32 hardware divisions
+	 * (zero __uint128_t / ___udivti3 dependency in XNU kernel).
+	 */
+	hi_num = rem << 32;
+	q_hi = hi_num / (uint64_t)numer;
+	r_hi = hi_num % (uint64_t)numer;
+	lo_num = r_hi << 32;
+	q_lo = lo_num / (uint64_t)numer;
+	r_lo = lo_num % (uint64_t)numer;
+	magic = (q_hi << 32) | q_lo;
+	if (r_lo != 0) {
+		if (magic == ~0ULL) {
+			return false;
+		}
+		magic++;
+	}
+
+	/*
+	 * Compute x21 = umulh(x8, magic) >> s  (zero-overflow 128-bit fixed-point ns -> Mach ticks).
+	 * On SM8750 (19.2 MHz, numer=625, denom=12): s=5, magic=0x9d495182a9930be1 (0-tick exact
+	 * over [0, 230.93 years], <= +1 tick up to 292 years). Only x8 (in), x9 (dead scratch), x21 (out).
+	 */
+	out[0] = 0xd2800009u | ((uint32_t)(magic & 0xffffu) << 5);                 /* mov  x9, #imm0 */
+	out[1] = 0xf2a00009u | ((uint32_t)((magic >> 16) & 0xffffu) << 5);         /* movk x9, #imm1, lsl #16 */
+	out[2] = 0xf2c00009u | ((uint32_t)((magic >> 32) & 0xffffu) << 5);         /* movk x9, #imm2, lsl #32 */
+	out[3] = 0xf2e00009u | ((uint32_t)((magic >> 48) & 0xffffu) << 5);         /* movk x9, #imm3, lsl #48 */
+	out[4] = 0x9bc97d09u;                                                      /* umulh x9, x8, x9 */
+	out[5] = 0xd340fd35u | ((s & 63u) << 16);                                  /* lsr  x21, x9, #s */
+	out[6] = 0xd503201fu;                                                      /* nop */
+	out[7] = 0xd503201fu;                                                      /* nop */
+	out[8] = 0xd503201fu;                                                      /* nop */
+	if (shift_out != NULL) {
+		*shift_out = s;
+	}
+	if (magic_out != NULL) {
+		*magic_out = magic;
+	}
+	return true;
+}
+
+static void
+swift_clock_sync_icache(uintptr_t kv_a, uintptr_t kv_b, size_t len)
+{
+	const uintptr_t stride = 32u;
+	uintptr_t p;
+
+	for (p = kv_a & ~(stride - 1u); p < kv_a + len; p += stride) {
+		__asm__ __volatile__ ("dc cvau, %0" :: "r" (p) : "memory");
+	}
+	for (p = kv_b & ~(stride - 1u); p < kv_b + len; p += stride) {
+		__asm__ __volatile__ ("dc cvau, %0" :: "r" (p) : "memory");
+	}
+	__asm__ __volatile__ ("dsb ish" ::: "memory");
+	__asm__ __volatile__ ("ic ialluis" ::: "memory");
+	__asm__ __volatile__ ("dsb ish\n\tisb" ::: "memory");
+}
+
+static int
+audio_patch_swift_clock(struct redwood_swift_clock_patch *req)
+{
+	/* Exact 23G90 libswift_Concurrency.dylib 24 MHz (ns * 3 / 125) signatures inside 0x18160c850 */
+	static const uint32_t k_slot_a[9] = {
+		0xd297cee9u, /* mov   x9, #0xbe77 */
+		0xf2a353e9u, /* movk  x9, #0x1a9f, lsl #16 */
+		0xf2dba5e9u, /* movk  x9, #0xdd2f, lsl #32 */
+		0xf2e0c489u, /* movk  x9, #0x0624, lsl #48 */
+		0x9bc97d09u, /* umulh x9, x8, x9 */
+		0xcb090108u, /* sub   x8, x8, x9 */
+		0x8b480528u, /* add   x8, x9, x8, lsr #1 */
+		0xd346fd08u, /* lsr   x8, x8, #6 */
+		0x8b080515u, /* add   x21, x8, x8, lsl #1 */
+	};
+	static const uint32_t k_slot_b[9] = {
+		0x8b080508u, /* add   x8, x8, x8, lsl #1 */
+		0xd297cee9u, /* mov   x9, #0xbe77 */
+		0xf2a353e9u, /* movk  x9, #0x1a9f, lsl #16 */
+		0xf2dba5e9u, /* movk  x9, #0xdd2f, lsl #32 */
+		0xf2e0c489u, /* movk  x9, #0x0624, lsl #48 */
+		0x9bc97d09u, /* umulh x9, x8, x9 */
+		0xcb090108u, /* sub   x8, x8, x9 */
+		0x8b480528u, /* add   x8, x9, x8, lsr #1 */
+		0xd346fd15u, /* lsr   x21, x8, #6 */
+	};
+	const uint64_t k_slot_bytes = sizeof(k_slot_a);
+	const uint64_t k_page_mask = ~0x3fffULL;
+	uint64_t addr_a = req->slot_a_address;
+	uint64_t addr_b = req->slot_b_address;
+	uint64_t pa_a, pa_b, hz, magic = 0;
+	unsigned shift = 0;
+	mach_timebase_info_data_t tb = { 0, 0 };
+	uint32_t patch[9], seen_a[9], seen_b[9], after_a[9], after_b[9];
+	uint32_t cur_a[9], cur_b[9];
+	volatile uint32_t *kv_a, *kv_b;
+
+	if (kauth_cred_getuid(kauth_cred_get()) != 0) {
+		return EPERM;
+	}
+	if ((addr_a & 3ULL) != 0 || (addr_b & 3ULL) != 0 ||
+	    addr_a < 0x180000000ULL || addr_a >= 0x400000000ULL - k_slot_bytes ||
+	    addr_b < 0x180000000ULL || addr_b >= 0x400000000ULL - k_slot_bytes) {
+		printf("redwood-audio: swift clock: rejected addresses a=%#llx b=%#llx\n", addr_a, addr_b);
+		return EINVAL;
+	}
+	if ((addr_a & k_page_mask) != (addr_b & k_page_mask) ||
+	    ((addr_a + k_slot_bytes - 1ULL) & k_page_mask) != (addr_a & k_page_mask) ||
+	    ((addr_b + k_slot_bytes - 1ULL) & k_page_mask) != (addr_b & k_page_mask) ||
+	    (addr_a < addr_b + k_slot_bytes && addr_b < addr_a + k_slot_bytes)) {
+		printf("redwood-audio: swift clock: invalid page/overlap a=%#llx b=%#llx\n", addr_a, addr_b);
+		return EINVAL;
+	}
+
+	clock_timebase_info(&tb);
+	if (tb.numer == 0 || tb.denom == 0) {
+		return EINVAL;
+	}
+	hz = (1000000000ULL * (uint64_t)tb.denom) / (uint64_t)tb.numer;
+	if (tb.numer == 125u && tb.denom == 3u) {
+		req->hz_applied = 24000000ULL;
+		req->status = 2u;
+		req->reserved = 0u;
+		return 0;
+	}
+	if (!swift_clock_build_patch(patch, tb.numer, tb.denom, &shift, &magic)) {
+		printf("redwood-audio: swift clock: unsupported timebase %u/%u\n", tb.numer, tb.denom);
+		return EOPNOTSUPP;
+	}
+
+	/* Fault the dyld shared cache __TEXT page into the caller's pmap and verify exact instructions. */
+	if (copyin((user_addr_t)addr_a, seen_a, sizeof(seen_a)) != 0 ||
+	    copyin((user_addr_t)addr_b, seen_b, sizeof(seen_b)) != 0) {
+		printf("redwood-audio: swift clock: copyin failed a=%#llx b=%#llx\n", addr_a, addr_b);
+		return EFAULT;
+	}
+	if (memcmp(seen_a, patch, sizeof(patch)) == 0 && memcmp(seen_b, patch, sizeof(patch)) == 0) {
+		req->hz_applied = hz;
+		req->status = 1u;
+		req->reserved = 0u;
+		return 0;
+	}
+	if (memcmp(seen_a, k_slot_a, sizeof(k_slot_a)) != 0 || memcmp(seen_b, k_slot_b, sizeof(k_slot_b)) != 0) {
+		printf("redwood-audio: swift clock: signature mismatch at a=%#llx (0x%08x) b=%#llx (0x%08x)\n",
+		    addr_a, seen_a[0], addr_b, seen_b[0]);
+		return EOPNOTSUPP;
+	}
+
+	pa_a = pmap_find_pa(get_task_pmap(current_task()), addr_a);
+	pa_b = pmap_find_pa(get_task_pmap(current_task()), addr_b);
+	if (pa_a == 0 || pa_b == 0 || (pa_a & k_page_mask) != (pa_b & k_page_mask)) {
+		printf("redwood-audio: swift clock: pmap_find_pa failed pa_a=%#llx pa_b=%#llx\n", pa_a, pa_b);
+		return EFAULT;
+	}
+
+	lck_mtx_lock(&audio_lock);
+	kv_a = (volatile uint32_t *)phystokv(pa_a);
+	kv_b = (volatile uint32_t *)phystokv(pa_b);
+	for (unsigned i = 0; i < 9u; i++) {
+		cur_a[i] = kv_a[i];
+		cur_b[i] = kv_b[i];
+	}
+	if (memcmp(cur_a, patch, sizeof(patch)) == 0 && memcmp(cur_b, patch, sizeof(patch)) == 0) {
+		lck_mtx_unlock(&audio_lock);
+		req->hz_applied = hz;
+		req->status = 1u;
+		req->reserved = 0u;
+		return 0;
+	}
+	if (memcmp(cur_a, k_slot_a, sizeof(k_slot_a)) != 0 || memcmp(cur_b, k_slot_b, sizeof(k_slot_b)) != 0) {
+		lck_mtx_unlock(&audio_lock);
+		printf("redwood-audio: swift clock: PA mismatch pa_a=%#llx (0x%08x) pa_b=%#llx (0x%08x)\n",
+		    pa_a, cur_a[0], pa_b, cur_b[0]);
+		return EIO;
+	}
+	for (unsigned i = 0; i < 9u; i++) {
+		kv_a[i] = patch[i];
+		kv_b[i] = patch[i];
+	}
+	swift_clock_sync_icache((uintptr_t)kv_a, (uintptr_t)kv_b, sizeof(patch));
+	lck_mtx_unlock(&audio_lock);
+
+	if (copyin((user_addr_t)addr_a, after_a, sizeof(after_a)) != 0 ||
+	    copyin((user_addr_t)addr_b, after_b, sizeof(after_b)) != 0 ||
+	    memcmp(after_a, patch, sizeof(patch)) != 0 ||
+	    memcmp(after_b, patch, sizeof(patch)) != 0) {
+		printf("redwood-audio: swift clock: verify failed at a=%#llx b=%#llx\n", addr_a, addr_b);
+		return EIO;
+	}
+	req->hz_applied = hz;
+	req->status = 0u;
+	req->reserved = 0u;
+	printf("redwood-audio: Swift Concurrency clock patched a=%#llx b=%#llx (pa %#llx): 24000000 -> %llu Hz (tb=%u/%u s=%u M=0x%016llx)\n",
+	    addr_a, addr_b, pa_a & k_page_mask, hz, tb.numer, tb.denom, shift, magic);
+	return 0;
+}
+
 static int
 audio_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flags, __unused struct proc *p)
 {
 	if (command == REDWOOD_AUDIO_SET_HOST_CLOCK) {
 		return audio_set_host_clock((struct redwood_audio_host_clock *)data);
+	}
+	if (command == REDWOOD_AUDIO_PATCH_SWIFT_CLOCK) {
+		return audio_patch_swift_clock((struct redwood_swift_clock_patch *)data);
 	}
 	if (command != REDWOOD_AUDIO_SET_VOLUME) {
 		return ENOTTY;
