@@ -380,8 +380,33 @@ test_mount_and_rate(void)
 
 	/* 90 deg Z rotation: x' = -y, y' = x, z' = z */
 	int32_t rot90[9] = { 0, -65536, 0,  65536, 0, 0,  0, 0, 65536 };
+	CHECK(rw_ssc_mount_matrix_is_valid(ident));
+	CHECK(rw_ssc_mount_matrix_is_valid(rot90));
+	CHECK(!rw_ssc_mount_matrix_is_valid(NULL));
 	rw_ssc_apply_mount_matrix_mg(rot90, 9807, 0, 0, &ox, &oy, &oz);
 	CHECK(ox == 0 && oy >= 999 && oy <= 1001 && oz == 0);
+
+	/* Regression for trial-113 accel_mg=(102,0,0): non-orthogonal placement [0,0,0.102,0...] MUST be rejected */
+	int32_t bad_plc_102[9] = { 0, 0, 6684,  0, 0, 0,  0, 0, 0 };
+	int32_t bad_3x4_misaligned[9] = { 65536, 0, 0,  0, 0, 65536,  0, 0, 0 };
+	int32_t bad_scaled[9] = { 131072, 0, 0,  0, 131072, 0,  0, 0, 131072 };
+	int32_t all_zero[9] = { 0 };
+	CHECK(!rw_ssc_mount_matrix_is_valid(bad_plc_102));
+	CHECK(!rw_ssc_mount_matrix_is_valid(bad_3x4_misaligned));
+	CHECK(!rw_ssc_mount_matrix_is_valid(bad_scaled));
+	CHECK(!rw_ssc_mount_matrix_is_valid(all_zero));
+	/* Flat on desk (0, 0, +9.80665 m/s^2) must yield (0, 0, +1000) mg, never (102, 0, 0)! */
+	rw_ssc_apply_mount_matrix_mg(bad_plc_102, 0, 0, 9807, &ox, &oy, &oz);
+	CHECK(ox == 0 && oy == 0 && oz >= 999 && oz <= 1001);
+
+	/* Stage 2 default auto-enable policy (0 B cmdline, boot_mode & user_override gating) */
+	CHECK(rw_sensors_default_enable_mask(2u, 0u, false, 0u) == 0u);  /* wait until >=1 sensor discovered */
+	CHECK(rw_sensors_default_enable_mask(2u, 1u, false, 0u) == RW_SENSOR_EN_DEFAULT_STAGE2);
+	CHECK(rw_sensors_default_enable_mask(2u, 5u, false, 0u) == 0x07u);
+	CHECK(rw_sensors_default_enable_mask(2u, 5u, true,  0u) == 0u);  /* explicit sysctl=0 respected */
+	CHECK(rw_sensors_default_enable_mask(2u, 5u, true,  3u) == 3u);  /* explicit sysctl=3 respected */
+	CHECK(rw_sensors_default_enable_mask(1u, 5u, false, 0u) == 0u);  /* nx789j_sensors=1 stays RO */
+	CHECK(rw_sensors_default_enable_mask(0u, 5u, false, 0u) == 0u);  /* nx789j_sensors=0 stays off */
 
 	/* Rate selection */
 	struct rw_ssc_attr_info attr;
@@ -517,6 +542,34 @@ test_als_filter(void)
 	}
 	CHECK(fired);
 	CHECK(!rw_als_filter_update(NULL, 50000u, 5000ULL, &mn));
+
+	/* 30 s manual backlight yield recovery: revert applied baseline & backoff 2 s */
+	rw_als_filter_init(&f);
+	CHECK(rw_als_filter_update(&f, 50000u, 1000ULL, &mn));
+	rw_als_filter_on_yield(&f, 1000ULL);
+	CHECK(!f.initialized && f.yield_count == 1u);
+	CHECK(!rw_als_filter_update(&f, 50000u, 2500ULL, &mn)); /* inside 2 s backoff */
+	CHECK(rw_als_filter_update(&f, 50000u, 3000ULL, &mn));  /* backoff elapsed -> retries cleanly */
+	CHECK(mn == 110000u);
+
+	/* Steady-state step yielded by manual slider: baseline stays 50 lux and converges after backoff */
+	bool yielded_once = false, recovered = false;
+	for (uint64_t t = 4000; t <= 12000; t += 600) {
+		if (rw_als_filter_update(&f, 500000u, t, &mn)) {
+			if (!yielded_once) {
+				yielded_once = true;
+				rw_als_filter_on_yield(&f, t);
+				CHECK(f.last_applied_lux_milli == 50000u);
+				CHECK(!rw_als_filter_update(&f, 500000u, t + 1000ULL, &mn)); /* backoff */
+			} else {
+				CHECK(mn > 110000u);
+				recovered = true;
+				break;
+			}
+		}
+	}
+	CHECK(yielded_once && recovered && f.yield_count == 2u);
+	rw_als_filter_on_yield(NULL, 0ULL);
 	printf("PASS test_als_filter\n");
 }
 
@@ -581,8 +634,21 @@ test_wire_cases_from_args(int argc, char **argv)
 			CHECK(a.has_stream_type && a.stream_type == RW_SSC_STREAM_CONTINUOUS);
 			CHECK(a.rate_count == 3u);
 			CHECK(a.rates_milli_hz[0] == 12500u && a.rates_milli_hz[1] == 26000u && a.rates_milli_hz[2] == 52000u);
-			CHECK(a.has_mount_matrix);
-			CHECK(a.mount_q16[1] == -65536 && a.mount_q16[3] == 65536 && a.mount_q16[8] == 65536);
+			/* attr_id=20 (PLACEMENT) is decoded diagnostically without mutating mount_q16 away from identity */
+			CHECK(!a.has_mount_matrix);
+			CHECK(a.mount_q16[0] == 65536 && a.mount_q16[4] == 65536 && a.mount_q16[8] == 65536);
+			CHECK(a.placement_count == 9u && a.placement_milli[1] == -1000 && a.placement_milli[3] == 1000 && a.placement_milli[8] == 1000);
+		} else if (strcmp(name, "pb_attr_nx789j_placement_102") == 0) {
+			/* Regression for trial-113 NX789J accel_mg=(102,0,0): 12-float placement metadata */
+			struct rw_ssc_attr_info a;
+			int32_t ox = 0, oy = 0, oz = 0;
+			CHECK(rw_ssc_pb_decode_attr_event(buf, len, &a));
+			CHECK(strcmp(a.name, "bmi26x") == 0 && strcmp(a.vendor, "BOSCH") == 0);
+			CHECK(!a.has_mount_matrix);
+			CHECK(a.placement_count == 12u);
+			CHECK(a.placement_milli[2] == 102 && a.placement_milli[9] == 30 && a.placement_milli[10] == 100 && a.placement_milli[11] == 5);
+			rw_ssc_apply_mount_matrix_mg(a.mount_q16, 0, 0, 9807, &ox, &oy, &oz);
+			CHECK(ox == 0 && oy == 0 && oz >= 999 && oz <= 1001);
 		} else if (strcmp(name, "pb_attr_zero_mat") == 0) {
 			struct rw_ssc_attr_info a;
 			CHECK(rw_ssc_pb_decode_attr_event(buf, len, &a));
@@ -1279,6 +1345,20 @@ def build_wire_test_args() -> list[str]:
     )
     add("pb_attr_rot", attr_rot)
 
+    # 5b. Regression for trial-113 NX789J 12-float placement metadata (0.102 in idx 2)
+    attr_nx789j_102 = (
+        pb_bytes(1, build_attr_item(0, [build_attr_val(s="bmi26x")]))
+        + pb_bytes(1, build_attr_item(1, [build_attr_val(s="BOSCH")]))
+        + pb_bytes(1, build_attr_item(3, [build_attr_val(b=True)]))
+        + pb_bytes(1, build_attr_item(16, [build_attr_val(i=0)]))
+        + pb_bytes(1, build_attr_item(20, [
+            build_attr_val(f=0.0), build_attr_val(f=0.0), build_attr_val(f=0.102), build_attr_val(f=0.0),
+            build_attr_val(f=0.0), build_attr_val(f=0.0), build_attr_val(f=0.0), build_attr_val(f=0.0),
+            build_attr_val(f=0.0), build_attr_val(f=0.03), build_attr_val(f=0.10), build_attr_val(f=0.005),
+        ]))
+    )
+    add("pb_attr_nx789j_placement_102", attr_nx789j_102)
+
     # 6. ATTR_EVENT (128) with all-zero mount matrix (must fallback to identity) & ON_CHANGE
     attr_zero = (
         pb_bytes(1, build_attr_item(16, [build_attr_val(i=1)]))
@@ -1552,6 +1632,155 @@ def run_compiled_suite(wire_args: list[str]) -> str:
     return proc.stdout
 
 
+def run_bridge_host_tests() -> None:
+    """Compile & run pure C decision helpers of build_sensors_bridge_t114.py under ASan+UBSan."""
+    bridge_script = REPO_ROOT / "scripts" / "userland" / "build_sensors_bridge_t114.py"
+    assert bridge_script.is_file(), f"missing {bridge_script}"
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("build_sensors_bridge_t114", bridge_script)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    bridge_c = mod.SENSORS_BRIDGE_T114_C
+
+    bridge_harness = r"""
+#define RW_SENSORS_BRIDGE_HOST_TEST 1
+#include "bridge_src.c"
+#include "redwood_sensors.h"
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#define BCHECK(c) do { if (!(c)) { fprintf(stderr, "BRIDGE FAIL line %d: %s\n", __LINE__, #c); exit(1); } } while (0)
+
+int main(void) {
+    /* Exact 32-byte ABI match between kernel header & userland companion dylib */
+    BCHECK(sizeof(struct rw_sensor_dev_event) == sizeof(struct redwood_sensor_event));
+    BCHECK(offsetof(struct rw_sensor_dev_event, timestamp_abs) == offsetof(struct redwood_sensor_event, timestamp_abs));
+    BCHECK(offsetof(struct rw_sensor_dev_event, type) == offsetof(struct redwood_sensor_event, type));
+    BCHECK(offsetof(struct rw_sensor_dev_event, flags) == offsetof(struct redwood_sensor_event, flags));
+    BCHECK(offsetof(struct rw_sensor_dev_event, v0) == offsetof(struct redwood_sensor_event, v0));
+    BCHECK(offsetof(struct rw_sensor_dev_event, v1) == offsetof(struct redwood_sensor_event, v1));
+    BCHECK(offsetof(struct rw_sensor_dev_event, v2) == offsetof(struct redwood_sensor_event, v2));
+    BCHECK(RW_SENSOR_EVT_ORIENTATION == REDWOOD_SENSOR_EVT_ORIENTATION);
+    BCHECK(RW_SENSOR_EVT_ACCEL == REDWOOD_SENSOR_EVT_ACCEL);
+    BCHECK(RW_SENSOR_FLAG_TEST == REDWOOD_SENSOR_FLAG_TEST);
+
+    /* Strict process scoping: backboardd + SpringBoard ONLY */
+    BCHECK(rw_sensors_process_role("backboardd") == RW_SENSORS_ROLE_BACKBOARDD);
+    BCHECK(rw_sensors_process_role("SpringBoard") == RW_SENSORS_ROLE_SPRINGBOARD);
+    BCHECK(rw_sensors_process_role("Preferences") == RW_SENSORS_ROLE_NONE);
+    BCHECK(rw_sensors_process_role("MobileSafari") == RW_SENSORS_ROLE_NONE);
+    BCHECK(rw_sensors_process_role("launchd") == RW_SENSORS_ROLE_NONE);
+    BCHECK(rw_sensors_process_role("") == RW_SENSORS_ROLE_NONE);
+    BCHECK(rw_sensors_process_role(NULL) == RW_SENSORS_ROLE_NONE);
+    BCHECK(rw_sensors_is_target_process("backboardd"));
+    BCHECK(rw_sensors_is_target_process("SpringBoard"));
+    BCHECK(!rw_sensors_is_target_process("Preferences"));
+    BCHECK(!rw_sensors_is_target_process("MobileSafari"));
+    BCHECK(!rw_sensors_is_target_process("launchd"));
+    BCHECK(!rw_sensors_is_target_process(""));
+    BCHECK(!rw_sensors_is_target_process(NULL));
+
+    /* SpringBoard SBTraitsEmbeddedDisplayPipelineManager sync decision state machine */
+    /* 1. SBBacklightController not yet instantiated -> wait, take no action */
+    BCHECK(rw_sb_orient_sync_actions(-1, 0, 0, 1, 0, 3u) == 0u);
+    /* 2. Exact 23G90 boot ordering bug (0x2246b4a74 vs 0x2246b4b98): screenOn=1, ivar=1, accEn=0 -> update state */
+    BCHECK(rw_sb_orient_sync_actions(1, 1, 0, 0, 0, 0u) == RW_SB_ACT_UPDATE_STATE);
+    /* 3. Late SBBacklightController init: screenOn=1, ivar=0, accEn=0, stale defer=1, sys_defer=0, raw=3 -> sync+update+forward */
+    BCHECK(rw_sb_orient_sync_actions(1, 0, 0, 1, 0, 3u) ==
+        (RW_SB_ACT_SYNC_IVAR | RW_SB_ACT_UPDATE_STATE | RW_SB_ACT_FORWARD_RAW));
+    /* 4. Already synchronized & screen ON -> no-op */
+    BCHECK(rw_sb_orient_sync_actions(1, 1, 1, 0, 0, 3u) == 0u);
+    /* 5. Real active system deferral while screen ON -> val_defer=1 matches want_defer=1 -> no-op (honors deferral) */
+    BCHECK(rw_sb_orient_sync_actions(1, 1, 1, 1, 1, 3u) == 0u);
+    /* 6. Stale deferral left over after boot while sys_defer=0 -> refresh state only */
+    BCHECK(rw_sb_orient_sync_actions(1, 1, 1, 1, 0, 3u) == RW_SB_ACT_UPDATE_STATE);
+    /* 7. Screen OFF (panel-off zero-power): never forces enabled or forwards raw orientation */
+    BCHECK(rw_sb_orient_sync_actions(0, 0, 0, 1, 0, 3u) == 0u);
+    BCHECK(rw_sb_orient_sync_actions(0, 1, 1, 0, 0, 3u) == (RW_SB_ACT_SYNC_IVAR | RW_SB_ACT_UPDATE_STATE));
+    /* 8. Screen ON with accEn=0 and invalid raw=0/7 -> updates state, never forwards invalid raw */
+    BCHECK(rw_sb_orient_sync_actions(1, 1, 0, 0, 0, 0u) == RW_SB_ACT_UPDATE_STATE);
+    BCHECK(rw_sb_orient_sync_actions(1, 1, 0, 0, 0, 7u) == RW_SB_ACT_UPDATE_STATE);
+
+    /* Orientation validation & exact 23G90 backboardd 0x1000685d0 HID usage mapping */
+    BCHECK(!rw_sensors_is_valid_orient(0u));
+    BCHECK(rw_sensors_is_valid_orient(1u));
+    BCHECK(rw_sensors_is_valid_orient(2u));
+    BCHECK(rw_sensors_is_valid_orient(3u));
+    BCHECK(rw_sensors_is_valid_orient(4u));
+    BCHECK(!rw_sensors_is_valid_orient(5u));
+    BCHECK(!rw_sensors_is_valid_orient(99u));
+
+    BCHECK(rw_sensors_orient_to_hid_usage(0u) == 0x64u);
+    BCHECK(rw_sensors_orient_to_hid_usage(1u) == 0x65u);
+    BCHECK(rw_sensors_orient_to_hid_usage(2u) == 0x66u);
+    BCHECK(rw_sensors_orient_to_hid_usage(3u) == 0x67u);
+    BCHECK(rw_sensors_orient_to_hid_usage(4u) == 0x68u);
+    BCHECK(rw_sensors_orient_to_hid_usage(5u) == 0x69u);
+    BCHECK(rw_sensors_orient_to_hid_usage(6u) == 0x6Au);
+    BCHECK(rw_sensors_orient_to_hid_usage(7u) == 0x64u);
+
+    /* Android/QSH mg -> Apple CoreMotion/IOHID g sign convention */
+    BCHECK(fabs(rw_sensors_mg_to_apple_g(1000) - (-1.0)) < 1e-9);
+    BCHECK(fabs(rw_sensors_mg_to_apple_g(-1000) - 1.0) < 1e-9);
+    BCHECK(fabs(rw_sensors_mg_to_apple_g(0)) < 1e-9);
+
+    /* Labels match kernel rw_orient_name */
+    BCHECK(strcmp(rw_sensors_orient_label(1u), "portrait") == 0);
+    BCHECK(strcmp(rw_sensors_orient_label(2u), "upside_down") == 0);
+    BCHECK(strcmp(rw_sensors_orient_label(3u), "land_left") == 0);
+    BCHECK(strcmp(rw_sensors_orient_label(4u), "land_right") == 0);
+    BCHECK(strcmp(rw_sensors_orient_label(0u), "unknown") == 0);
+
+    printf("PASS test_sensors_bridge_host (ABI + scoping + 23G90 HID usage mapping)\n");
+    return 0;
+}
+"""
+    use_wsl = platform.system() == "Windows" and shutil.which("clang") is None and shutil.which("gcc") is None
+    if use_wsl:
+        wsl_inc = win_to_wsl(SENSORS_DIR)
+        wsl_bridge = win_to_wsl(bridge_script)
+        tmp_sh = (
+            "set -euo pipefail; "
+            "TD=$(mktemp -d /tmp/nx789j_sensors_bridge_test.XXXXXX); "
+            "trap 'rm -rf \"$TD\"' EXIT; "
+            "cat > \"$TD/test_bridge.c\"; "
+            f"python3 '{wsl_bridge}' --emit-c \"$TD/bridge_src.c\" --out-dylib \"$TD/dummy.dylib\" >/dev/null 2>&1 || "
+            f"python3 -c \"import importlib.util, pathlib; s=importlib.util.spec_from_file_location('m','{wsl_bridge}'); "
+            "m=importlib.util.module_from_spec(s); s.loader.exec_module(m); "
+            "pathlib.Path('$TD/bridge_src.c').write_text(m.SENSORS_BRIDGE_T114_C)\"; "
+            "CC=$(command -v clang || command -v gcc); "
+            "\"$CC\" -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined "
+            f"-I\"$TD\" -I'{wsl_inc}' \"$TD/test_bridge.c\" -o \"$TD/test_bridge\" -lm; "
+            "\"$TD/test_bridge\""
+        )
+        proc = subprocess.run(["wsl", "-e", "bash", "-c", tmp_sh], input=bridge_harness, text=True, capture_output=True, check=False)
+    else:
+        cc = shutil.which("clang") or shutil.which("gcc")
+        assert cc is not None
+        with tempfile.TemporaryDirectory(prefix="nx789j_sensors_bridge_test_") as td:
+            tdp = Path(td)
+            (tdp / "bridge_src.c").write_text(bridge_c, encoding="utf-8", newline="\n")
+            (tdp / "test_bridge.c").write_text(bridge_harness, encoding="utf-8", newline="\n")
+            out_bin = tdp / "test_bridge"
+            cproc = subprocess.run(
+                [cc, "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+                 "-fsanitize=address,undefined", f"-I{tdp}", f"-I{SENSORS_DIR}",
+                 str(tdp / "test_bridge.c"), "-o", str(out_bin), "-lm"],
+                text=True, capture_output=True, check=False,
+            )
+            if cproc.returncode != 0:
+                sys.stderr.write(cproc.stdout + cproc.stderr)
+                raise SystemExit(cproc.returncode)
+            proc = subprocess.run([str(out_bin)], text=True, capture_output=True, check=False)
+
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stdout + proc.stderr)
+        raise SystemExit(proc.returncode)
+    print(proc.stdout.strip())
+
+
 def main() -> int:
     assert SENSORS_C.is_file(), f"missing {SENSORS_C}"
     assert SENSORS_H.is_file(), f"missing {SENSORS_H}"
@@ -1565,6 +1794,7 @@ def main() -> int:
         else:
             print(line)
     verify_c_encoded_vectors(hex_map)
+    run_bridge_host_tests()
     print("OK: redwood_sensors host unit test suite passed 100%")
     return 0
 

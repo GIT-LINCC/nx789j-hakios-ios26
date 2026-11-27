@@ -90,7 +90,14 @@ static const char *const SKIP[] = {
 	"mobile/Library/Caches/com.apple.amsengagementd.classicdatavault", /* App Store analytics cache */
 	"mobile/Library/Caches/com.apple.AppleMediaServices",   /* AppleMediaServices cache */
 	"mobile/Library/DuetExpertCenter",                      /* pruned duetexpertd stale biome streams */
-	"jb",                   /* the package prefix, grafted from the read-only image at every boot */
+	"jb/tmp",               /* jailbreak transient temp files */
+	"jb/var/tmp",           /* jailbreak transient temp files */
+	"jb/var/run",           /* jailbreak runtime pid/marker files (sshd.pid, .prep_done) */
+	"jb/var/log",           /* jailbreak runtime logs */
+	"jb/var/cache/apt",     /* apt .deb download & binary pkgcache (~30-100 MiB regenerable) */
+	"jb/var/lib/apt/lists/partial",      /* partial apt index downloads */
+	"jb/var/lib/apt/sileolists/partial", /* partial Sileo index downloads */
+	"jb/var/mobile/Library/Caches",      /* Sileo transient caches */
 	"hakios_fonts",         /* extracted from 20 GiB HKFONT01 bundle by font_load at every boot */
 	"redwood-hot",          /* hotd transient staging directory */
 	"redwood-lib-orig",     /* hotd runtime backup of read-only /redwood/lib */
@@ -700,6 +707,9 @@ pack_one(const char *relative, const struct stat *st)
 		if (n <= 0) {
 			return 1;
 		}
+		if (strncmp(relative, "jb/", 3) == 0 && n >= 4 && memcmp(target, "/jb/", 4) == 0) {
+			return 1;       /* read-only /jb skeleton symlink: recreated by init graft_tree */
+		}
 		kind = ENT_SYMLINK;
 		size = (uint64_t)n;
 		tail = target;
@@ -1103,7 +1113,11 @@ unpack_one(int make)
 				made_dirs++;
 			}
 			break;
-		case ENT_FILE:
+		case ENT_FILE: {
+			struct stat lst;
+			if (lstat(path, &lst) == 0 && (lst.st_mode & S_IFMT) == S_IFLNK) {
+				(void)unlink(path); /* break graft_tree symlink to RO /jb before restoring upgraded file */
+			}
 			out_fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, (int)e.mode);
 			if (out_fd < 0) {
 				printf("var_store: %s cannot be made: %s\n", path, strerror(errno));
@@ -1111,6 +1125,7 @@ unpack_one(int make)
 				made_files++;
 			}
 			break;
+		}
 		default:
 			break;
 		}

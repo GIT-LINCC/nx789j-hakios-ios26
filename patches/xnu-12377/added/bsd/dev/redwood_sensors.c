@@ -39,6 +39,7 @@
 #include <sys/systm.h>
 #include <sys/time.h>
 #include <sys/uio.h>
+#include <sys/vnode.h>
 
 #include "hakios_soc.h"
 
@@ -1029,11 +1030,21 @@ pb_decode_one_attr(const uint8_t *buf, size_t len, struct rw_ssc_attr_info *out)
 				}
 				break;
 			case RW_SSC_ATTR_MOUNT_MATRIX:
-				if (idx < 9u && item.has_f) {
+				/*
+				 * Qualcomm SEE attr_id=20 (SNS_STD_SENSOR_ATTRID_PLACEMENT / Android
+				 * AINFO_SENSOR_PLACEMENT) is a 12-float 3x4 physical mounting pose/location
+				 * metadata vector (in meters), NOT an unapplied axis-rotation matrix:
+				 * ADSP IMU drivers (bmi26x/lsm6dso) already apply *.orient before publishing
+				 * SNS_STD_SENSOR_EVENT in standard Android device coordinates (m/s^2).
+				 * Record all 12 floats for diagnostics only; never corrupt mount_q16.
+				 */
+				if (idx < RW_SSC_MAX_PLACEMENT_FLOATS && item.has_f) {
 					int64_t mv = 0;
-					if (rw_f32_bits_to_milli(item.f_bits, &mv) && mv >= -10000 && mv <= 10000) {
-						out->mount_q16[idx] = (int32_t)((mv * 65536LL) / 1000LL);
-						out->has_mount_matrix = true;
+					if (rw_f32_bits_to_milli(item.f_bits, &mv) && mv >= -1000000 && mv <= 1000000) {
+						out->placement_milli[idx] = (int32_t)mv;
+					}
+					if (idx + 1u > out->placement_count) {
+						out->placement_count = idx + 1u;
 					}
 				}
 				break;
@@ -1082,19 +1093,13 @@ rw_ssc_pb_decode_attr_event(const uint8_t *payload, size_t len, struct rw_ssc_at
 			}
 		}
 	}
-	/* Validate mount matrix: fallback to identity if absent or all-zero (matches libssc) */
-	if (out->has_mount_matrix) {
-		int64_t nz = 0;
-		for (unsigned i = 0; i < 9u; i++) {
-			nz += (out->mount_q16[i] < 0) ? -(int64_t)out->mount_q16[i] : (int64_t)out->mount_q16[i];
-		}
-		if (nz == 0) {
-			rw_ssc_mount_matrix_identity(out->mount_q16);
-			out->has_mount_matrix = false;
-		}
-	} else {
-		rw_ssc_mount_matrix_identity(out->mount_q16);
-	}
+	/*
+	 * Always keep mount_q16 at identity for Qualcomm SEE SNS_STD_SENSOR_EVENT:
+	 * ADSP drivers already apply platform .orient internally, while attr_id=20
+	 * (PLACEMENT) is recorded separately in placement_milli[0..11] for diagnostics.
+	 */
+	rw_ssc_mount_matrix_identity(out->mount_q16);
+	out->has_mount_matrix = false;
 	return true;
 }
 
@@ -1251,6 +1256,44 @@ mps2_milli_to_mg(int64_t mps2_milli)
 	return clamp_i32(res, -32000, 32000);
 }
 
+/*
+ * Pure-integer orthogonality check for a 3x3 Q16.16 rotation matrix:
+ * rejects zero, scaled, or misaligned placement vectors (e.g. [0,0,0.102,...])
+ * by requiring every row norm^2 in [0.85, 1.15] and |det| in [0.85, 1.15].
+ */
+bool
+rw_ssc_mount_matrix_is_valid(const int32_t mat_q16[9])
+{
+	int64_t c0, c1, c2, det;
+
+	if (mat_q16 == NULL) {
+		return false;
+	}
+	for (unsigned i = 0u; i < 9u; i++) {
+		int64_t a = (mat_q16[i] < 0) ? -(int64_t)mat_q16[i] : (int64_t)mat_q16[i];
+		if (a > 75366LL) {              /* > 1.15 in Q16.16 */
+			return false;
+		}
+	}
+	for (unsigned r = 0u; r < 3u; r++) {
+		int64_t x = mat_q16[r * 3u + 0u];
+		int64_t y = mat_q16[r * 3u + 1u];
+		int64_t z = mat_q16[r * 3u + 2u];
+		int64_t n2 = (x * x + y * y + z * z) / 65536LL;
+		if (n2 < 55705LL || n2 > 75366LL) {     /* [0.85, 1.15] in Q16.16 */
+			return false;
+		}
+	}
+	c0 = ((int64_t)mat_q16[4] * mat_q16[8] - (int64_t)mat_q16[5] * mat_q16[7]) / 65536LL;
+	c1 = ((int64_t)mat_q16[3] * mat_q16[8] - (int64_t)mat_q16[5] * mat_q16[6]) / 65536LL;
+	c2 = ((int64_t)mat_q16[3] * mat_q16[7] - (int64_t)mat_q16[4] * mat_q16[6]) / 65536LL;
+	det = ((int64_t)mat_q16[0] * c0 - (int64_t)mat_q16[1] * c1 + (int64_t)mat_q16[2] * c2) / 65536LL;
+	if (det < 0) {
+		det = -det;
+	}
+	return det >= 55705LL && det <= 75366LL;
+}
+
 void
 rw_ssc_apply_mount_matrix_mg(const int32_t mat_q16[9],
     int32_t x_mps2_milli, int32_t y_mps2_milli, int32_t z_mps2_milli,
@@ -1260,7 +1303,7 @@ rw_ssc_apply_mount_matrix_mg(const int32_t mat_q16[9],
 	const int32_t *m = mat_q16;
 	int64_t rx, ry, rz;
 
-	if (m == NULL) {
+	if (m == NULL || !rw_ssc_mount_matrix_is_valid(m)) {
 		rw_ssc_mount_matrix_identity(ident);
 		m = ident;
 	}
@@ -1276,6 +1319,22 @@ rw_ssc_apply_mount_matrix_mg(const int32_t mat_q16[9],
 	if (oz_mg != NULL) {
 		*oz_mg = mps2_milli_to_mg(rz);
 	}
+}
+
+uint32_t
+rw_sensors_default_enable_mask(uint32_t boot_mode, unsigned discovered_count,
+    bool user_override, uint32_t cur_mask)
+{
+	if (user_override) {
+		return cur_mask;
+	}
+	if (boot_mode < 2u) {
+		return cur_mask;
+	}
+	if (discovered_count >= 1u && cur_mask == 0u) {
+		return RW_SENSOR_EN_DEFAULT_STAGE2;
+	}
+	return cur_mask;
 }
 
 uint32_t
@@ -1474,6 +1533,7 @@ rw_als_filter_init(struct rw_als_filter *f)
  * Returns true and sets *millinits_out only when a meaningful backlight update should apply.
  */
 #define ALS_MIN_INTERVAL_MS     500ULL
+#define ALS_YIELD_BACKOFF_MS    2000ULL         /* gentle retry backoff while manual slider holds yield */
 #define ALS_ABS_HYST_MLUX       10000u          /* >= 10 lux change */
 #define ALS_REL_HYST_PCT        15u             /* >= 15% relative change */
 
@@ -1487,12 +1547,20 @@ rw_als_filter_update(struct rw_als_filter *f, uint32_t lux_milli, uint64_t now_m
 		return false;
 	}
 	if (!f->initialized) {
+		if (f->yield_backoff_until_ms != 0ULL && now_ms < f->yield_backoff_until_ms) {
+			f->smooth_lux_milli = lux_milli;
+			return false;
+		}
+		f->prev_initialized = false;
+		f->prev_applied_lux_milli = 0u;
+		f->prev_applied_millinits = 0u;
 		f->initialized = true;
 		f->smooth_lux_milli = lux_milli;
 		f->last_applied_lux_milli = lux_milli;
 		target_mn = rw_sensors_lux_to_millinits(lux_milli);
 		f->last_applied_millinits = target_mn;
 		f->last_apply_ms = now_ms;
+		f->yield_backoff_until_ms = 0ULL;
 		f->apply_count++;
 		if (millinits_out != NULL) {
 			*millinits_out = target_mn;
@@ -1502,6 +1570,9 @@ rw_als_filter_update(struct rw_als_filter *f, uint32_t lux_milli, uint64_t now_m
 	/* 0.75 * old + 0.25 * new integer EMA */
 	f->smooth_lux_milli = (uint32_t)(((uint64_t)f->smooth_lux_milli * 3ULL + (uint64_t)lux_milli + 2ULL) / 4ULL);
 
+	if (f->yield_backoff_until_ms != 0ULL && now_ms < f->yield_backoff_until_ms) {
+		return false;
+	}
 	if (now_ms < f->last_apply_ms || (now_ms - f->last_apply_ms) < ALS_MIN_INTERVAL_MS) {
 		return false;
 	}
@@ -1512,15 +1583,32 @@ rw_als_filter_update(struct rw_als_filter *f, uint32_t lux_milli, uint64_t now_m
 	if (diff < ALS_ABS_HYST_MLUX || diff < rel_thresh) {
 		return false;
 	}
+	f->prev_initialized = true;
+	f->prev_applied_lux_milli = f->last_applied_lux_milli;
+	f->prev_applied_millinits = f->last_applied_millinits;
 	target_mn = rw_sensors_lux_to_millinits(f->smooth_lux_milli);
 	f->last_applied_lux_milli = f->smooth_lux_milli;
 	f->last_applied_millinits = target_mn;
 	f->last_apply_ms = now_ms;
+	f->yield_backoff_until_ms = 0ULL;
 	f->apply_count++;
 	if (millinits_out != NULL) {
 		*millinits_out = target_mn;
 	}
 	return true;
+}
+
+void
+rw_als_filter_on_yield(struct rw_als_filter *f, uint64_t now_ms)
+{
+	if (f == NULL) {
+		return;
+	}
+	f->initialized = f->prev_initialized;
+	f->last_applied_lux_milli = f->prev_applied_lux_milli;
+	f->last_applied_millinits = f->prev_applied_millinits;
+	f->yield_backoff_until_ms = now_ms + ALS_YIELD_BACKOFF_MS;
+	f->yield_count++;
 }
 
 /* ========================================================================== *
@@ -4290,11 +4378,15 @@ static struct {
 	uint32_t                svc_node;
 	uint32_t                svc_port;
 
+	uint32_t                boot_mode;      /* 0=off, 1=Stage1 RO, 2=Stage1+auto Stage2 (default) */
+	bool                    enable_user_override;
+	bool                    stage2_auto_logged;
 	uint32_t                enable_mask;    /* hw.nx789j_sensor_enable */
 	uint32_t                active_sub_mask;/* currently active SSC subscriptions */
 	uint32_t                accel_hz;       /* hw.nx789j_sensor_accel_hz (10..25) */
 	uint32_t                applied_accel_hz;
 	bool                    panel_dark;
+	uint32_t                orient_test_override; /* hw.nx789j_sensor_orient_test (0=live, 1..4=test) */
 
 	uint16_t                next_txn;
 	uint64_t                client_id;
@@ -4318,6 +4410,7 @@ static struct {
 
 	/* Latest decoded telemetry */
 	bool                    accel_valid;
+	int32_t                 accel_raw_mps2_milli[3];
 	int32_t                 accel_mg[3];
 	int32_t                 accel_acc;
 	struct rw_orient_fsm    orient_fsm;
@@ -4330,6 +4423,7 @@ static struct {
 	uint32_t                pending_bl_millinits;
 	uint32_t                last_bl_millinits;
 	uint32_t                bl_updates_ok;
+	uint32_t                bl_updates_yield;
 
 	bool                    prox_valid;
 	int32_t                 prox_near;
@@ -4546,21 +4640,25 @@ sensors_dispatch_pb_event(void *ctx, struct rw_ssc_suid suid, uint32_t msg_id,
 		}
 		if (idx == RW_SENSOR_ACCEL && ev.count >= 3u &&
 		    ev.val_valid[0] && ev.val_valid[1] && ev.val_valid[2]) {
+			int32_t rx = clamp_i32(ev.val_milli[0], -200000, 200000);
+			int32_t ry = clamp_i32(ev.val_milli[1], -200000, 200000);
+			int32_t rz = clamp_i32(ev.val_milli[2], -200000, 200000);
 			int32_t ax_mg = 0, ay_mg = 0, az_mg = 0;
 			uint32_t new_orient = RW_ORIENT_UNKNOWN;
 
+			g_sns.accel_raw_mps2_milli[0] = rx;
+			g_sns.accel_raw_mps2_milli[1] = ry;
+			g_sns.accel_raw_mps2_milli[2] = rz;
 			rw_ssc_apply_mount_matrix_mg(g_sns.slots[RW_SENSOR_ACCEL].attr.mount_q16,
-			    clamp_i32(ev.val_milli[0], -200000, 200000),
-			    clamp_i32(ev.val_milli[1], -200000, 200000),
-			    clamp_i32(ev.val_milli[2], -200000, 200000),
-			    &ax_mg, &ay_mg, &az_mg);
+			    rx, ry, rz, &ax_mg, &ay_mg, &az_mg);
 			g_sns.accel_mg[0] = ax_mg;
 			g_sns.accel_mg[1] = ay_mg;
 			g_sns.accel_mg[2] = az_mg;
 			g_sns.accel_acc = ev.has_accuracy ? ev.accuracy : 0;
 			g_sns.accel_valid = true;
 
-			if (rw_orient_fsm_update(&g_sns.orient_fsm, ax_mg, ay_mg, az_mg, now_ms, &new_orient)) {
+			if (g_sns.orient_test_override == 0u &&
+			    rw_orient_fsm_update(&g_sns.orient_fsm, ax_mg, ay_mg, az_mg, now_ms, &new_orient)) {
 				sensors_ring_push_locked(REDWOOD_SENSOR_EVT_ORIENTATION, new_orient,
 				    ax_mg, ay_mg, az_mg);
 			}
@@ -4791,11 +4889,14 @@ sensors_log_stage1_summary(unsigned found_total)
 		sl = g_sns.slots[i];
 		lck_mtx_unlock(&sensors_lock);
 		if (sl.discovered) {
-			sensors_say("sensors:   %-13s suid=%016llx:%016llx (n=%u) name=\"%s\" vendor=\"%s\" st=%u rates=%u\n",
+			sensors_say("sensors:   %-13s suid=%016llx:%016llx (n=%u) name=\"%s\" vendor=\"%s\" st=%u rates=%u plc=%u(%d,%d,%d,%d)\n",
 			    kSensorTypes[i], (unsigned long long)sl.suid.high, (unsigned long long)sl.suid.low,
 			    sl.suid_count, sl.attr.name[0] ? sl.attr.name : "?",
 			    sl.attr.vendor[0] ? sl.attr.vendor : "?",
-			    sl.attr.has_stream_type ? sl.attr.stream_type : 0u, sl.attr.rate_count);
+			    sl.attr.has_stream_type ? sl.attr.stream_type : 0u, sl.attr.rate_count,
+			    sl.attr.placement_count,
+			    sl.attr.placement_milli[0], sl.attr.placement_milli[1],
+			    sl.attr.placement_milli[2], sl.attr.placement_milli[3]);
 		}
 	}
 }
@@ -4939,6 +5040,14 @@ sensors_unsubscribe_slot(enum rw_sensor_kind kind, const char *reason)
 static int
 sensors_dev_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
 {
+	lck_mtx_lock(&sensors_lock);
+	if (g_sns.evt_head == g_sns.evt_tail &&
+	    g_sns.orient_fsm.current >= RW_ORIENT_PORTRAIT &&
+	    g_sns.orient_fsm.current <= RW_ORIENT_LANDSCAPE_RIGHT) {
+		sensors_ring_push_locked(REDWOOD_SENSOR_EVT_ORIENTATION, g_sns.orient_fsm.current,
+		    g_sns.accel_mg[0], g_sns.accel_mg[1], g_sns.accel_mg[2]);
+	}
+	lck_mtx_unlock(&sensors_lock);
 	return 0;
 }
 
@@ -4949,7 +5058,7 @@ sensors_dev_close(__unused dev_t dev, __unused int flags, __unused int devtype, 
 }
 
 static int
-sensors_dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+sensors_dev_read(__unused dev_t dev, struct uio *uio, int ioflag)
 {
 	struct redwood_sensor_event ev;
 	int error = 0, moved = 0;
@@ -4962,6 +5071,10 @@ sensors_dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		if (g_sns.stopping) {
 			lck_mtx_unlock(&sensors_lock);
 			return ENXIO;
+		}
+		if ((ioflag & IO_NDELAY) != 0) {
+			lck_mtx_unlock(&sensors_lock);
+			return EWOULDBLOCK;
 		}
 		error = msleep(&g_sns.evt_ring, &sensors_lock, PZERO | PCATCH, "rw-sensors", NULL);
 		if (error != 0) {
@@ -5773,8 +5886,24 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 		bool svc_ok;
 		unsigned found = sensors_count_discovered();
 
+		bool auto_promoted = false;
+		uint32_t auto_mask = 0u;
+
 		lck_mtx_lock(&sensors_lock);
+		if (dark && !g_sns.panel_dark) {
+			rw_als_filter_init(&g_sns.als_filter);
+			g_sns.pending_bl_update = false;
+		}
 		g_sns.panel_dark = dark;
+		auto_mask = rw_sensors_default_enable_mask(g_sns.boot_mode, found,
+		    g_sns.enable_user_override, g_sns.enable_mask);
+		if (auto_mask != g_sns.enable_mask) {
+			g_sns.enable_mask = auto_mask;
+			if (!g_sns.stage2_auto_logged) {
+				g_sns.stage2_auto_logged = true;
+				auto_promoted = true;
+			}
+		}
 		en = g_sns.enable_mask;
 		active = g_sns.active_sub_mask;
 		target_hz = g_sns.accel_hz;
@@ -5801,6 +5930,11 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 			strlcpy(g_sns.state, "ready", sizeof(g_sns.state));
 		}
 		lck_mtx_unlock(&sensors_lock);
+
+		if (auto_promoted) {
+			sensors_say("sensors: Stage 2 auto-enabled (en=%#x, found=%u/5, panel-off zero-power armed)\n",
+			    auto_mask, found);
+		}
 
 		/* Async SUID_EVENT arrived via register_updates=true -> fetch attributes now */
 		if (need_attr && svc_ok) {
@@ -5836,12 +5970,18 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 			sensors_subscribe_slot(RW_SENSOR_ALS, 0u);
 		}
 
-		/* Asynchronous ALS -> MiniAppleARMBacklight update (lock-free, never in link_thread) */
+		/* Asynchronous ALS -> MiniAppleARMBacklight update (lock-free, respects 30 s manual yield) */
 		if (do_bl && MiniAppleARMBacklightSetAutoMillinits != NULL) {
 			if (MiniAppleARMBacklightSetAutoMillinits(bl_mn)) {
 				lck_mtx_lock(&sensors_lock);
 				g_sns.last_bl_millinits = bl_mn;
 				g_sns.bl_updates_ok++;
+				lck_mtx_unlock(&sensors_lock);
+			} else {
+				uint64_t y_ms = sensors_now_ms();
+				lck_mtx_lock(&sensors_lock);
+				rw_als_filter_on_yield(&g_sns.als_filter, y_ms);
+				g_sns.bl_updates_yield++;
 				lck_mtx_unlock(&sensors_lock);
 			}
 		}
@@ -5910,18 +6050,21 @@ sysctl_nx789j_sensor_stats(__unused struct sysctl_oid *oidp, __unused void *arg1
 	pos = buf_append(buf, sizeof(buf), pos, "] ");
 
 	if (g_sns.accel_valid) {
-		pos = buf_append(buf, sizeof(buf), pos, "accel_mg=(%d,%d,%d,a=%d) ",
-		    g_sns.accel_mg[0], g_sns.accel_mg[1], g_sns.accel_mg[2], g_sns.accel_acc);
+		pos = buf_append(buf, sizeof(buf), pos, "accel_mg=(%d,%d,%d,a=%d) raw_mps2=(%d,%d,%d) ",
+		    g_sns.accel_mg[0], g_sns.accel_mg[1], g_sns.accel_mg[2], g_sns.accel_acc,
+		    g_sns.accel_raw_mps2_milli[0], g_sns.accel_raw_mps2_milli[1], g_sns.accel_raw_mps2_milli[2]);
 	} else {
 		pos = buf_append(buf, sizeof(buf), pos, "accel_mg=na ");
 	}
-	pos = buf_append(buf, sizeof(buf), pos, "orient=%s(%u,chg=%u) ",
-	    rw_orient_name(g_sns.orient_fsm.current), g_sns.orient_fsm.current, g_sns.orient_fsm.transitions);
+	pos = buf_append(buf, sizeof(buf), pos, "orient=%s(%u,chg=%u,tst=%u) ",
+	    rw_orient_name(g_sns.orient_fsm.current), g_sns.orient_fsm.current,
+	    g_sns.orient_fsm.transitions, g_sns.orient_test_override);
 
 	if (g_sns.als_valid) {
-		pos = buf_append(buf, sizeof(buf), pos, "lux=%u.%02u(a=%d,bl=%u/%u) ",
+		pos = buf_append(buf, sizeof(buf), pos, "lux=%u.%02u(a=%d,bl=%u/%u/%u) ",
 		    g_sns.als_lux_milli / 1000u, (g_sns.als_lux_milli % 1000u) / 10u,
-		    g_sns.als_acc, g_sns.last_bl_millinits / 1000u, g_sns.bl_updates_ok);
+		    g_sns.als_acc, g_sns.last_bl_millinits / 1000u,
+		    g_sns.bl_updates_ok, g_sns.bl_updates_yield);
 	} else {
 		pos = buf_append(buf, sizeof(buf), pos, "lux=na ");
 	}
@@ -5976,6 +6119,7 @@ sysctl_nx789j_sensor_enable(__unused struct sysctl_oid *oidp, __unused void *arg
 			return EINVAL;
 		}
 		lck_mtx_lock(&sensors_lock);
+		g_sns.enable_user_override = true;
 		g_sns.enable_mask = (uint32_t)val;
 		if (((uint32_t)val & RW_SENSOR_EN_ALS) == 0u) {
 			rw_als_filter_init(&g_sns.als_filter);
@@ -6017,6 +6161,44 @@ sysctl_nx789j_sensor_accel_hz(__unused struct sysctl_oid *oidp, __unused void *a
 SYSCTL_PROC(_hw, OID_AUTO, nx789j_sensor_accel_hz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, sysctl_nx789j_sensor_accel_hz, "I", "NX789J SSC accelerometer sample rate in Hz (10..25)");
 
+static int
+sysctl_nx789j_sensor_orient_test(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	int val;
+	int error;
+
+	lck_mtx_lock(&sensors_lock);
+	val = (int)g_sns.orient_test_override;
+	lck_mtx_unlock(&sensors_lock);
+
+	error = sysctl_handle_int(oidp, &val, 0, req);
+	if (error == 0 && req->newptr != USER_ADDR_NULL) {
+		if (val < 0 || val > (int)RW_ORIENT_LANDSCAPE_RIGHT) {
+			return EINVAL;
+		}
+		lck_mtx_lock(&sensors_lock);
+		g_sns.orient_test_override = (uint32_t)val;
+		if (val >= (int)RW_ORIENT_PORTRAIT && val <= (int)RW_ORIENT_LANDSCAPE_RIGHT) {
+			int32_t gx = (val == (int)RW_ORIENT_LANDSCAPE_LEFT) ? 1000 :
+			    (val == (int)RW_ORIENT_LANDSCAPE_RIGHT) ? -1000 : 0;
+			int32_t gy = (val == (int)RW_ORIENT_PORTRAIT) ? 1000 :
+			    (val == (int)RW_ORIENT_PORTRAIT_UPSIDE_DOWN) ? -1000 : 0;
+			g_sns.orient_fsm.current = (uint32_t)val;
+			g_sns.orient_fsm.pending = RW_ORIENT_UNKNOWN;
+			g_sns.orient_fsm.pending_samples = 0u;
+			g_sns.orient_fsm.transitions++;
+			sensors_ring_push_locked(REDWOOD_SENSOR_EVT_ORIENTATION,
+			    (uint32_t)val | REDWOOD_SENSOR_FLAG_TEST, gx, gy, 0);
+		}
+		lck_mtx_unlock(&sensors_lock);
+	}
+	return error;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_sensor_orient_test, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_nx789j_sensor_orient_test, "I", "NX789J orientation test injector (0=live, 1=P 2=UD 3=LL 4=LR)");
+
 /* ---- Lifecycle entrypoints called by bsd/dev/redwood_adsp.c ---- */
 
 void
@@ -6044,13 +6226,17 @@ redwood_sensors_service_event(bool arrived, uint32_t node, uint32_t port)
 void
 redwood_sensors_adsp_up(void)
 {
-	uint32_t mode = 1u;
+	uint32_t mode = 2u;
 	thread_t thread;
 
 	if (!hakios_soc_is_sm8750()) {
 		return;
 	}
-	/* Default ON (Stage 1 RO only, 0 B cmdline). Escape hatch: nx789j_sensors=0 disables. */
+	/*
+	 * Default ON (0 B cmdline): Stage 1 RO discovery, then auto-enable low-power Stage 2
+	 * (accel + ALS + auto-BL with 30 s manual yield + screen-off zero-power auto-unsubscribe).
+	 * Escape hatches: nx789j_sensors=0 disables completely; nx789j_sensors=1 stays Stage 1 RO only.
+	 */
 	if (PE_parse_boot_argn("nx789j_sensors", &mode, sizeof(mode)) && mode == 0u) {
 		sensors_say("sensors: disabled by nx789j_sensors=0\n");
 		return;
@@ -6064,11 +6250,11 @@ redwood_sensors_adsp_up(void)
 	g_sns.started = true;
 	g_sns.stopping = false;
 	g_sns.quiesced = false;
+	g_sns.boot_mode = mode;
+	g_sns.stage2_auto_logged = false;
+	g_sns.orient_test_override = 0u;
 	if (g_sns.accel_hz < RW_SENSOR_ACCEL_HZ_MIN || g_sns.accel_hz > RW_SENSOR_ACCEL_HZ_MAX) {
 		g_sns.accel_hz = RW_SENSOR_ACCEL_HZ_DEFAULT;
-	}
-	if (g_sns.enable_mask == 0u && mode >= 2u) {
-		g_sns.enable_mask = RW_SENSOR_EN_ACCEL | RW_SENSOR_EN_ALS;
 	}
 	rw_orient_fsm_init(&g_sns.orient_fsm);
 	rw_als_filter_init(&g_sns.als_filter);

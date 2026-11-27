@@ -98,6 +98,7 @@
 #define RW_SSC_MAX_SUIDS_PER_EVENT      8u
 #define RW_SSC_MAX_STD_FLOATS           8u
 #define RW_SSC_MAX_ATTR_RATES           8u
+#define RW_SSC_MAX_PLACEMENT_FLOATS     12u
 
 /* Stage 2 enable bitmask (sysctl hw.nx789j_sensor_enable) */
 #define RW_SENSOR_EN_ACCEL              (1u << 0)       /* subscribe "accel" + orientation FSM */
@@ -105,6 +106,7 @@
 #define RW_SENSOR_EN_AUTO_BL            (1u << 2)       /* couple ALS -> MiniAppleARMBacklight (requires EN_ALS) */
 #define RW_SENSOR_EN_RAW_ACCEL_DEV      (1u << 3)       /* also push raw accel stream to /dev/redwood-sensors */
 #define RW_SENSOR_EN_MASK               0x0Fu
+#define RW_SENSOR_EN_DEFAULT_STAGE2     (RW_SENSOR_EN_ACCEL | RW_SENSOR_EN_ALS | RW_SENSOR_EN_AUTO_BL)
 
 #define RW_SENSOR_ACCEL_HZ_MIN          10u
 #define RW_SENSOR_ACCEL_HZ_MAX          25u
@@ -168,6 +170,7 @@ enum rw_device_orientation {
 #define REDWOOD_SENSOR_EVT_ACCEL        2u
 #define REDWOOD_SENSOR_EVT_ALS          3u
 #define REDWOOD_SENSOR_EVT_PROX         4u
+#define REDWOOD_SENSOR_FLAG_TEST        (1u << 16)      /* synthetic event from hw.nx789j_sensor_orient_test */
 
 struct redwood_sensor_event {
 	uint64_t timestamp_abs;                 /* mach_absolute_time() when event was queued */
@@ -222,6 +225,8 @@ struct rw_ssc_attr_info {
 	uint32_t rates_milli_hz[RW_SSC_MAX_ATTR_RATES];
 	bool     has_mount_matrix;
 	int32_t  mount_q16[9];                  /* 3x3 Q16.16 fixed-point (65536 = 1.0) */
+	uint32_t placement_count;               /* raw attr_id=20 (SNS_STD_SENSOR_ATTRID_PLACEMENT) count */
+	int32_t  placement_milli[RW_SSC_MAX_PLACEMENT_FLOATS]; /* diagnostic milli-units (never applied to accel) */
 };
 
 struct rw_ssc_std_event {
@@ -263,6 +268,11 @@ struct rw_als_filter {
 	uint32_t last_applied_millinits;
 	uint64_t last_apply_ms;
 	uint32_t apply_count;
+	bool     prev_initialized;
+	uint32_t prev_applied_lux_milli;
+	uint32_t prev_applied_millinits;
+	uint64_t yield_backoff_until_ms;
+	uint32_t yield_count;
 };
 
 /* ---- Pure-C protocol, math & state-machine API (tested on host & linked in kernel) ---- */
@@ -290,10 +300,13 @@ bool rw_ssc_pb_decode_std_sensor_event(const uint8_t *payload, size_t len, struc
 bool rw_ssc_pb_decode_prox_event(const uint8_t *payload, size_t len, struct rw_ssc_prox_event *out);
 
 void rw_ssc_mount_matrix_identity(int32_t mat_q16[9]);
+bool rw_ssc_mount_matrix_is_valid(const int32_t mat_q16[9]);
 void rw_ssc_apply_mount_matrix_mg(const int32_t mat_q16[9],
          int32_t x_mps2_milli, int32_t y_mps2_milli, int32_t z_mps2_milli,
          int32_t *ox_mg, int32_t *oy_mg, int32_t *oz_mg);
 uint32_t rw_ssc_pick_accel_rate_milli_hz(const struct rw_ssc_attr_info *attr, uint32_t target_hz);
+uint32_t rw_sensors_default_enable_mask(uint32_t boot_mode, unsigned discovered_count,
+             bool user_override, uint32_t cur_mask);
 
 void rw_orient_fsm_init(struct rw_orient_fsm *fsm);
 bool rw_orient_fsm_update(struct rw_orient_fsm *fsm, int32_t ax_mg, int32_t ay_mg, int32_t az_mg,
@@ -304,6 +317,7 @@ void     rw_als_filter_init(struct rw_als_filter *f);
 uint32_t rw_sensors_lux_to_millinits(uint32_t lux_milli);
 bool     rw_als_filter_update(struct rw_als_filter *f, uint32_t lux_milli, uint64_t now_ms,
              uint32_t *millinits_out);
+void     rw_als_filter_on_yield(struct rw_als_filter *f, uint64_t now_ms);
 
 /* ========================================================================== *
  * Stage 2 FastRPC sensorspd Reverse-RPC + Read-Only ext4 Persist Registry    *

@@ -9,6 +9,7 @@
     (3.2 Mbps fast path, Peach no-0xFC48 automatic fallback to 115200, clean power-off, panic quiesce)
 """
 from pathlib import Path
+import plistlib
 import re
 import shutil
 import subprocess
@@ -166,17 +167,77 @@ def test_static_redlines():
     assert "redwood_bt_sk_put(" in btsk_code
     assert "redwood_bt_sk_take(" in btsk_code
 
-    # 13. BlueTool userland shim enforces Broadcom manufacturer=15, DisableLowPowerCoreScan,
-    #     <1ms SIGTERM, nx789j_bt=0 escape hatch (s3(en=0), no boot-race ctl=1 on state=idle, & 40s wait
+    # 13. BlueTool userland shim enforces Broadcom manufacturer=15, nested-dict scan overrides
+    #     (verified against iOS 26 23G90 bluetoothd DebugPrefs::getBool @ 0x10005ee00), cfprefsd
+    #     uid-501 cache sync, <1ms SIGTERM, nx789j_bt=0 escape hatch (s3(en=0)), & 40s wait
     bt_tool_code = strip_c_comments(BLUETOOL_C)
-    assert '"manufacturer", 15' in bt_tool_code
-    assert "DisableLowPowerCoreScan" in bt_tool_code
-    assert "SIGTERM" in bt_tool_code
-    assert "hw.nx789j_bt_stats" in bt_tool_code
-    assert 'strstr(stats, "s3(en=0")' in bt_tool_code
-    assert "160u" in bt_tool_code
+    for tok in (
+        '"manufacturer", 15',
+        "DisableLowPowerCoreScan",
+        "DisableLowPowerCoreScanWithLimitedRSSIReading",
+        "DisableLEConnectionStatsV1",
+        "DisableVSCScanParams",
+        "DisableScanEnhancements",
+        "DisableRemoveMultipleDupliateEntries",
+        "KeepDupFilterWhenScanEnable",
+        "DisableExtScans",
+        "EnableScanCore",
+        "AppleExtendedAdvertisingReport",
+        "DisableADVBuffers",
+        "DisableMatchBuffers",
+        "DisableMatchTableConfigV2",
+        "DisableMatchTableConfigV3",
+        "CFPreferencesSetAppValue",
+        "CFPreferencesAppSynchronize",
+        "setuid(501)",
+        "SIGTERM",
+        "hw.nx789j_bt_stats",
+        'strstr(stats, "s3(en=0")',
+        "160u",
+    ):
+        assert tok in bt_tool_code, f"missing {tok} in bluetool_nx789j.c"
 
-    print("[PASS] Static redline, s7i protection, SPMI-lock, Stage 3 wiring & zero-boot-write checks (13/13 PASS)")
+    # Extract kMobileBtDebugPlistXml string literal and validate exact 7-dict schema
+    m_xml = re.search(r"kMobileBtDebugPlistXml\[\]\s*=\s*(.*?);\n", BLUETOOL_C, flags=re.S)
+    assert m_xml is not None, "kMobileBtDebugPlistXml not found in bluetool_nx789j.c"
+    parts = re.findall(r'"((?:\\.|[^"\\])*)"', m_xml.group(1))
+    plist_xml = "".join(bytes(p, "utf-8").decode("unicode_escape") for p in parts)
+    parsed = plistlib.loads(plist_xml.encode("utf-8"))
+    assert parsed == {
+        "AE": {"DisableExtScans": True},
+        "LE": {
+            "AppleExtendedAdvertisingReport": False,
+            "DisableADVBuffers": True,
+            "DisableMatchBuffers": True,
+        },
+        "LowPowerCoreScan": {
+            "DisableLEConnectionStatsV1": True,
+            "DisableLowPowerCoreScan": True,
+            "DisableLowPowerCoreScanWithLimitedRSSIReading": True,
+        },
+        "Scan": {
+            "DisableMatchTableConfigV2": True,
+            "DisableMatchTableConfigV3": True,
+        },
+        "ScanCore": {"EnableScanCore": False},
+        "ScanEnhancements": {
+            "DisableRemoveMultipleDupliateEntries": True,
+            "DisableScanEnhancements": True,
+            "KeepDupFilterWhenScanEnable": True,
+        },
+        "VSCScanParams": {"DisableVSCScanParams": True},
+    }, f"unexpected MobileBluetooth.debug.plist schema: {parsed}"
+
+    # 14. Zero hardcoded fake device name in BT driver or BlueTool (belongs to SystemConfiguration)
+    assert "iPhone" not in bt_tool_code, "bluetool_nx789j.c must not hardcode device name"
+
+    # 15. bt_se14_pull never calls say() while holding g_h4_lock
+    pull_fn = strip_c_comments(extract_func(BT_C, "static uint32_t\nbt_se14_pull("))
+    lock_pos = pull_fn.index("lck_mtx_lock(&g_h4_lock);")
+    unlock_pos = pull_fn.index("lck_mtx_unlock(&g_h4_lock);")
+    assert "say(" not in pull_fn[lock_pos:unlock_pos], "bt_se14_pull must never call say() under g_h4_lock"
+
+    print("[PASS] Static redline, s7i protection, SPMI-lock, 7-dict debug plist & Stage 3 checks (15/15 PASS)")
 
 
 def test_suite_protocol_and_policy():
@@ -197,7 +258,10 @@ def test_suite_protocol_and_policy():
         extract_func(BT_C, "static void\nredwood_bt_format_fw_names("),
         extract_func(BT_C, "static void\nredwood_bt_derive_fallback_bdaddr("),
         extract_func(BT_C, "static bool\nredwood_bt_vsc_build_reply("),
+        extract_func(BT_C, "static bool\nredwood_bt_h4_rx_feed_byte("),
+        extract_func(BT_C, "static void\nredwood_bt_parse_ad_summary("),
         extract_func(BT_C, "static void\nredwood_bt_filter_rx_stream("),
+        extract_func(BLUETOOL_C, "static bool\nbluetool_plist_needs_upgrade("),
         BLUETOOL_C[BLUETOOL_C.index("enum bt_wait_action {"):BLUETOOL_C.index("static bool\nensure_kernel_bt_ready(")],
     ]
 
@@ -356,16 +420,22 @@ int main(void) {
     t[12] = 0x03;
 
     struct redwood_bt_nvm_info ninfo;
-    assert(redwood_bt_patch_nvm_blob(nvm, 8u + inner_len, QCA_BAUDRATE_3200000, true, true, &ninfo) == 0);
-    assert(ninfo.total_tags == 3u && ninfo.has_bdaddr_tag && ninfo.patched_hci_tag && ninfo.patched_ds_tag);
+    assert(redwood_bt_patch_nvm_blob(nvm, 8u + inner_len, QCA_BAUDRATE_3200000, true, true, NULL, &ninfo) == 0);
+    assert(ninfo.total_tags == 3u && ninfo.has_bdaddr_tag && !ninfo.patched_bdaddr_tag &&
+           ninfo.patched_hci_tag && ninfo.patched_ds_tag);
+    assert(ninfo.nvm_bdaddr_le[0] == 0xaa && ninfo.nvm_bdaddr_le[5] == 0xff);
     assert(ninfo.old_hci_flags == 0x85 && ninfo.new_hci_flags == 0x05);
     assert(ninfo.old_hci_baud == 0x00 && ninfo.new_hci_baud == QCA_BAUDRATE_3200000);
     assert(ninfo.old_ds_flags == 0x03 && ninfo.new_ds_flags == 0x02);
     assert(nvm[8 + 18 + 12] == 0x05 && nvm[8 + 18 + 13] == QCA_BAUDRATE_3200000);
     assert(nvm[8 + 18 + 16 + 12] == 0x02);
+    /* Override Tag 2 BD_ADDR in RAM so controller MAC survives subsequent HCI_Reset */
+    const uint8_t ov_mac[6] = { 0x69, 0xab, 0xf2, 0x9e, 0x78, 0x02 };
+    assert(redwood_bt_patch_nvm_blob(nvm, 8u + inner_len, QCA_BAUDRATE_115200, true, true, ov_mac, &ninfo) == 0);
+    assert(ninfo.patched_bdaddr_tag && ninfo.nvm_bdaddr_le[0] == 0xaa && memcmp(nvm + 8 + 12, ov_mac, 6u) == 0);
     /* Corrupt tag_len overflowing inner_len must be rejected */
     put_le16(nvm + 8 + 2, 999u);
-    assert(redwood_bt_patch_nvm_blob(nvm, 8u + inner_len, QCA_BAUDRATE_115200, true, true, &ninfo) == EINVAL);
+    assert(redwood_bt_patch_nvm_blob(nvm, 8u + inner_len, QCA_BAUDRATE_115200, true, true, NULL, &ninfo) == EINVAL);
 
     /* 7. Firmware filename selection */
     char f1[32], f2[32], f3[32], f4[32];
@@ -402,13 +472,17 @@ int main(void) {
     uint8_t rd_err[4] = { 0x01, 0x5a, 0x0c, 0x00 };
     assert(redwood_bt_vsc_build_reply(rd_err, sizeof(rd_err), false, NULL, 0, NULL, 0, ev16, &ev_len));
     assert(ev_len == 8u && ev16[2] == 5u && ev16[4] == 0x5a && ev16[5] == 0x0c && ev16[6] == 0x00 && ev16[7] == 0x00);
-    /* 9e. 0x0c5b and all 5 iOS 26 bluetoothd LE opcodes -> 7-byte status=0 CC */
-    uint16_t fake_ops[6] = { 0x0c5bu, 0x2074u, 0x207du, 0x2031u, 0x2024u, 0x204au };
-    for (unsigned i = 0; i < 6u; i++) {
+    /* 9e. 0x0c5b and 4 iOS 26 bluetoothd LE opcodes -> 7-byte status=0 CC;
+     *     0x204a (LE_Read_Periodic_Advertiser_List_Size) -> 8-byte CC (status=0, size=0) */
+    uint16_t fake_ops[5] = { 0x0c5bu, 0x2074u, 0x207du, 0x2031u, 0x2024u };
+    for (unsigned i = 0; i < 5u; i++) {
         uint8_t cmd[4] = { 0x01, (uint8_t)fake_ops[i], (uint8_t)(fake_ops[i] >> 8), 0x00 };
         assert(redwood_bt_vsc_build_reply(cmd, sizeof(cmd), false, NULL, 0, NULL, 0, ev16, &ev_len));
         assert(ev_len == 7u && ev16[2] == 4u && ev16[4] == cmd[1] && ev16[5] == cmd[2] && ev16[6] == 0x00);
     }
+    uint8_t rd_per_sz[4] = { 0x01, 0x4a, 0x20, 0x00 };
+    assert(redwood_bt_vsc_build_reply(rd_per_sz, sizeof(rd_per_sz), false, NULL, 0, NULL, 0, ev16, &ev_len));
+    assert(ev_len == 8u && ev16[2] == 5u && ev16[4] == 0x4a && ev16[5] == 0x20 && ev16[6] == 0x00 && ev16[7] == 0x00);
     /* 9f. Real standard HCI commands & ACL packets are NOT intercepted */
     uint8_t hci_rst[4] = { 0x01, 0x03, 0x0c, 0x00 };
     uint8_t le_scan[6] = { 0x01, 0x0c, 0x20, 0x02, 0x01, 0x00 };
@@ -417,7 +491,8 @@ int main(void) {
     assert(!redwood_bt_vsc_build_reply(le_scan, sizeof(le_scan), false, NULL, 0, NULL, 0, ev16, &ev_len));
     assert(!redwood_bt_vsc_build_reply(acl_pkt, sizeof(acl_pkt), false, NULL, 0, NULL, 0, ev16, &ev_len));
 
-    /* 10. Stage 3: Stateful RX stream filter (0x1002 octet 18 |= 0x0c + refusal observer across 1-byte splits) */
+    /* 10. Stage 3: H4-frame-aware RX stream filter (0x1002 octet 18 |= 0x0c + ACL framing immunity
+     *     + refusal/LE-adv/inquiry observers across 1-byte splits) */
     struct redwood_bt_rx_filter_state flt;
     memset(&flt, 0, sizeof(flt));
     uint8_t supp_ev[71];
@@ -430,11 +505,14 @@ int main(void) {
         redwood_bt_filter_rx_stream(&flt, supp_ev + i, 1u);
     }
     assert(flt.supp_patched == 1u && supp_ev[7 + 18] == 0x0du && flt.refused_cnt == 0u);
-    /* Feed ACL packet with 0xFC/0xFD/0xFE -> 100% untouched */
-    uint8_t acl_copy[8];
-    memcpy(acl_copy, acl_pkt, sizeof(acl_pkt));
-    redwood_bt_filter_rx_stream(&flt, acl_copy, sizeof(acl_copy));
-    assert(memcmp(acl_copy, acl_pkt, sizeof(acl_pkt)) == 0);
+    /* Feed ACL packet whose payload embeds a fake 0x04 refused-CC byte sequence -> MUST be ignored & untouched! */
+    uint8_t acl_tricky[12] = { 0x02, 0x01, 0x20, 0x07, 0x00, 0x04, 0x0e, 0x04, 0x01, 0x99, 0x20, 0x01 };
+    uint8_t acl_copy[12];
+    memcpy(acl_copy, acl_tricky, sizeof(acl_tricky));
+    for (unsigned i = 0; i < sizeof(acl_copy); i++) {
+        redwood_bt_filter_rx_stream(&flt, acl_copy + i, 1u);
+    }
+    assert(memcmp(acl_copy, acl_tricky, sizeof(acl_tricky)) == 0 && flt.refused_cnt == 0u);
     /* Feed refused Command Complete (0x2099 status=0x01) + refused Command Status (0x0405 status=0x11) */
     uint8_t ref_cc[7] = { 0x04, 0x0e, 0x04, 0x01, 0x99, 0x20, 0x01 };
     uint8_t ref_cs[7] = { 0x04, 0x0f, 0x04, 0x11, 0x01, 0x05, 0x04 };
@@ -443,8 +521,102 @@ int main(void) {
     assert(flt.refused_cnt == 1u && flt.last_refused_op == 0x2099u && flt.last_refused_st == 0x01u);
     redwood_bt_filter_rx_stream(&flt, ref_cs, sizeof(ref_cs));
     assert(flt.refused_cnt == 2u && flt.last_refused_op == 0x0405u && flt.last_refused_st == 0x11u);
+    /* Feed LE Advertising Report (sub 0x02) + LE Extended Adv Report (sub 0x0d) across 1-byte splits */
+    uint8_t le_adv[10] = { 0x04, 0x3e, 0x07, 0x02, 0x01, 0x00, 0x01, 0xaa, 0xbb, 0xcc };
+    uint8_t le_ext[10] = { 0x04, 0x3e, 0x07, 0x0d, 0x01, 0x13, 0x00, 0x11, 0x22, 0x33 };
+    uint8_t le_adv_orig[10], le_ext_orig[10];
+    memcpy(le_adv_orig, le_adv, sizeof(le_adv));
+    memcpy(le_ext_orig, le_ext, sizeof(le_ext));
+    for (unsigned i = 0; i < sizeof(le_adv); i++) redwood_bt_filter_rx_stream(&flt, le_adv + i, 1u);
+    for (unsigned i = 0; i < sizeof(le_ext); i++) redwood_bt_filter_rx_stream(&flt, le_ext + i, 1u);
+    assert(flt.le_adv_evts == 2u && memcmp(le_adv, le_adv_orig, sizeof(le_adv)) == 0 &&
+           memcmp(le_ext, le_ext_orig, sizeof(le_ext)) == 0);
+    /* Feed Classic Inquiry (0x02), Inquiry w/ RSSI (0x22), Extended Inquiry (0x2f), Inquiry Complete (0x01) */
+    uint8_t inq1[5] = { 0x04, 0x02, 0x02, 0x01, 0x00 };
+    uint8_t inq2[5] = { 0x04, 0x22, 0x02, 0x01, 0x00 };
+    uint8_t inq3[5] = { 0x04, 0x2f, 0x02, 0x01, 0x00 };
+    uint8_t inqc[4] = { 0x04, 0x01, 0x01, 0x00 };
+    redwood_bt_filter_rx_stream(&flt, inq1, sizeof(inq1));
+    redwood_bt_filter_rx_stream(&flt, inq2, sizeof(inq2));
+    redwood_bt_filter_rx_stream(&flt, inq3, sizeof(inq3));
+    redwood_bt_filter_rx_stream(&flt, inqc, sizeof(inqc));
+    assert(flt.inq_evts == 3u && flt.inq_comp_evts == 1u && flt.refused_cnt == 2u);
 
-    /* 11. Stage 3 BlueTool policy: respect nx789j_bt=0 (s3(en=0)) & never race Wi-Fi on state=idle */
+    /* 10b. Atomic H4 RX frame assembler (IBS stripping between frames, IBS preserved inside ACL,
+     *      0-byte payload event, oversized frame resync) + AD/EIR summary parser */
+    struct redwood_bt_h4_rx_asm rxasm;
+    memset(&rxasm, 0, sizeof(rxasm));
+    uint32_t flen = 0;
+    /* Inter-frame IBS bytes dropped cleanly */
+    assert(!redwood_bt_h4_rx_feed_byte(&rxasm, QCA_IBS_SLEEP_IND, &flen));
+    assert(!redwood_bt_h4_rx_feed_byte(&rxasm, QCA_IBS_WAKE_IND, &flen));
+    assert(!redwood_bt_h4_rx_feed_byte(&rxasm, QCA_IBS_WAKE_ACK, &flen));
+    assert(rxasm.ibs_dropped == 3u && rxasm.resync_drops == 0u);
+    /* ACL packet carrying 0xFC/0xFD/0xFE in payload MUST NOT drop them */
+    uint8_t acl_ibs[8] = { 0x02, 0x01, 0x20, 0x03, 0x00, 0xfc, 0xfd, 0xfe };
+    for (unsigned i = 0; i < sizeof(acl_ibs) - 1u; i++) {
+        assert(!redwood_bt_h4_rx_feed_byte(&rxasm, acl_ibs[i], &flen));
+    }
+    assert(redwood_bt_h4_rx_feed_byte(&rxasm, acl_ibs[7], &flen) && flen == 8u);
+    assert(memcmp(rxasm.buf, acl_ibs, sizeof(acl_ibs)) == 0 && rxasm.ibs_dropped == 3u && rxasm.frames_ok == 1u);
+    /* 0-byte payload event completes immediately on 3rd byte */
+    assert(!redwood_bt_h4_rx_feed_byte(&rxasm, 0x04, &flen));
+    assert(!redwood_bt_h4_rx_feed_byte(&rxasm, 0xff, &flen));
+    assert(redwood_bt_h4_rx_feed_byte(&rxasm, 0x00, &flen) && flen == 3u && rxasm.frames_ok == 2u);
+    /* Oversized ACL header (len=2000 > REDWOOD_BT_H4_MAX_FRAME) resyncs cleanly */
+    uint8_t bad_acl[5] = { 0x02, 0x01, 0x20, 0xd0, 0x07 };
+    for (unsigned i = 0; i < sizeof(bad_acl); i++) {
+        assert(!redwood_bt_h4_rx_feed_byte(&rxasm, bad_acl[i], &flen));
+    }
+    assert(rxasm.resync_drops == 1u);
+    /* Next valid event still assembles cleanly after resync */
+    for (unsigned i = 0; i < sizeof(inqc) - 1u; i++) {
+        assert(!redwood_bt_h4_rx_feed_byte(&rxasm, inqc[i], &flen));
+    }
+    assert(redwood_bt_h4_rx_feed_byte(&rxasm, inqc[3], &flen) && flen == 4u && rxasm.frames_ok == 3u);
+
+    /* Non-mutating AD / EIR parser (name + UUID16 + mfg + malformed bounds) */
+    uint8_t ad_sample[] = {
+        0x02, 0x01, 0x06,                                 /* Flags */
+        0x03, 0x03, 0x12, 0x18,                           /* Complete 16-bit UUID: 0x1812 (HID) */
+        0x05, 0xff, 0x4c, 0x00, 0x10, 0x05,               /* Manufacturer: 0x004c (Apple) */
+        0x08, 0x09, 'K', 'e', 'y', '"', 'P', 'a', 'd',    /* Complete Local Name with quote */
+    };
+    char ad_name[24];
+    uint16_t ad_u16 = 0, ad_mfg = 0;
+    redwood_bt_parse_ad_summary(ad_sample, sizeof(ad_sample), ad_name, sizeof(ad_name), &ad_u16, &ad_mfg);
+    assert(strcmp(ad_name, "Key?Pad") == 0 && ad_u16 == 0x1812u && ad_mfg == 0x004cu);
+    uint8_t ad_trunc[] = { 0x09, 0x09, 'A', 'B' }; /* length overflows buffer -> must not OOB read */
+    redwood_bt_parse_ad_summary(ad_trunc, sizeof(ad_trunc), ad_name, sizeof(ad_name), &ad_u16, &ad_mfg);
+    assert(ad_name[0] == '\0' && ad_u16 == 0u && ad_mfg == 0u);
+
+    /* 11. Stage 3 BlueTool policy: 7-dict plist upgrade detection + nx789j_bt=0 + no Wi-Fi race */
+    assert(bluetool_plist_needs_upgrade(NULL) == true);
+    assert(bluetool_plist_needs_upgrade("") == true);
+    assert(bluetool_plist_needs_upgrade(
+        "<plist><dict><key>LowPowerCoreScan</key><false/>"
+        "<key>DisableLowPowerCoreScan</key><true/><key>ScanCore</key><false/></dict></plist>") == true);
+    /* Legacy trial-114 5-dict plist (missing LE/Scan HW-offload disable keys) MUST trigger upgrade! */
+    assert(bluetool_plist_needs_upgrade(
+        "<plist><dict><key>AE</key><dict><key>DisableExtScans</key><true/></dict>"
+        "<key>LowPowerCoreScan</key><dict><key>DisableLowPowerCoreScan</key><true/></dict>"
+        "<key>ScanCore</key><dict><key>EnableScanCore</key><false/></dict>"
+        "<key>ScanEnhancements</key><dict><key>DisableScanEnhancements</key><true/>"
+        "<key>KeepDupFilterWhenScanEnable</key><true/></dict>"
+        "<key>VSCScanParams</key><dict><key>DisableVSCScanParams</key><true/></dict></dict></plist>") == true);
+    /* Full trial-114-v2 7-dict plist passes without rewrite */
+    assert(bluetool_plist_needs_upgrade(
+        "<plist><dict><key>AE</key><dict><key>DisableExtScans</key><true/></dict>"
+        "<key>LE</key><dict><key>AppleExtendedAdvertisingReport</key><false/>"
+        "<key>DisableADVBuffers</key><true/><key>DisableMatchBuffers</key><true/></dict>"
+        "<key>LowPowerCoreScan</key><dict><key>DisableLowPowerCoreScan</key><true/></dict>"
+        "<key>Scan</key><dict><key>DisableMatchTableConfigV2</key><true/>"
+        "<key>DisableMatchTableConfigV3</key><true/></dict>"
+        "<key>ScanCore</key><dict><key>EnableScanCore</key><false/></dict>"
+        "<key>ScanEnhancements</key><dict><key>DisableScanEnhancements</key><true/>"
+        "<key>KeepDupFilterWhenScanEnable</key><true/></dict>"
+        "<key>VSCScanParams</key><dict><key>DisableVSCScanParams</key><true/></dict></dict></plist>") == false);
+
     assert(bluetool_decide_action("boot", "state=idle s3(en=0,srv=0)") == BT_ACT_DISABLED);
     assert(bluetool_decide_action("init", "state=off s3(en=0,srv=0)") == BT_ACT_DISABLED);
     assert(bluetool_decide_action("boot", "state=idle s3(en=1,srv=0)") == BT_ACT_WAIT_AUTO);
@@ -698,6 +870,42 @@ static void mock_chip_handle_cmd(const uint8_t *p, uint32_t n) {
         mock_got_preshutdown = true;
         uint8_t ev[7] = { 0x04, 0x0e, 0x04, 0x01, 0x08, 0xfc, 0x00 };
         q_push(ev, sizeof(ev));
+    } else if (op == 0x200b) {
+        uint8_t ev[7] = { 0x04, 0x0e, 0x04, 0x01, 0x0b, 0x20, 0x00 };
+        q_push(ev, sizeof(ev));
+    } else if (op == 0x200c) {
+        uint8_t ev[7] = { 0x04, 0x0e, 0x04, 0x01, 0x0c, 0x20, 0x00 };
+        q_push(ev, sizeof(ev));
+        if (n >= 5u && p[4] == 1u) {
+            /* Emit realistic 18-byte HCI LE Advertising Report (subevent 0x02) */
+            uint8_t adv[18] = {
+                0x04, 0x3e, 0x0f, 0x02, 0x01, 0x00, 0x01,
+                0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x03, 0x02, 0x01, 0x06, 0xc8
+            };
+            q_push(adv, sizeof(adv));
+        }
+    } else if (op == 0x0c13) {
+        uint8_t ev[7] = { 0x04, 0x0e, 0x04, 0x01, 0x13, 0x0c, 0x00 };
+        q_push(ev, sizeof(ev));
+    } else if (op == 0x0c1a) {
+        uint8_t ev[7] = { 0x04, 0x0e, 0x04, 0x01, 0x1a, 0x0c, 0x00 };
+        q_push(ev, sizeof(ev));
+    } else if (op == 0x0401) {
+        /* Command Status (0x0f) + 258-byte Extended Inquiry Result (0x2f) + Inquiry Complete (0x01) */
+        uint8_t cs[7] = { 0x04, 0x0f, 0x04, 0x00, 0x01, 0x01, 0x04 };
+        q_push(cs, sizeof(cs));
+        uint8_t eir[258];
+        memset(eir, 0, sizeof(eir));
+        eir[0] = 0x04; eir[1] = 0x2f; eir[2] = 0xff; eir[3] = 0x01;
+        eir[4] = 0xaa; eir[5] = 0xbb; eir[6] = 0xcc; eir[7] = 0xdd; eir[8] = 0xee; eir[9] = 0x10;
+        eir[10] = 0x01; eir[11] = 0x00;
+        eir[12] = 0x0c; eir[13] = 0x02; eir[14] = 0x5a; /* CoD: Smartphone */
+        eir[17] = (uint8_t)(int8_t)-52;
+        eir[18] = 0x0a; eir[19] = 0x09;
+        memcpy(eir + 20, "TestPhone", 9u);
+        q_push(eir, sizeof(eir));
+        uint8_t ic[4] = { 0x04, 0x01, 0x01, 0x00 };
+        q_push(ic, sizeof(ic));
     }
 }
 
@@ -1003,6 +1211,7 @@ int main(void) {
     assert(strcmp(g_bt.patch_name, "gngbtfw20.mbn") == 0 && g_bt.patch_bytes == sizeof(expected_mbn));
     assert(mock_patch_rx_len == sizeof(expected_mbn) && memcmp(mock_patch_rx, expected_mbn, sizeof(expected_mbn)) == 0);
     assert(strcmp(g_bt.nvm_name, "gngbtnv20.b2a") == 0 && g_bt.nvm_bytes == sizeof(expected_nvm));
+    assert(g_bt.nvm_info.patched_bdaddr_tag == true); /* Tag 2 BD_ADDR patched in RAM for HCI_Reset persistence */
     assert(g_bt.nvm_info.new_hci_baud == QCA_BAUDRATE_115200 && g_bt.nvm_info.new_hci_flags == 0x00);
     assert(g_bt.nvm_info.new_ds_flags == 0x00);
     assert(g_bt.hci_reset_ok && g_bt.local_ver_ok && g_bt.local_ver.manufacturer == 0x001du);
@@ -1048,6 +1257,82 @@ int main(void) {
     mock_acl_rx_len = 0;
     redwood_bt_sk_put(acl_tx, sizeof(acl_tx));
     assert(mock_acl_rx_len == sizeof(acl_tx) && memcmp(mock_acl_rx, acl_tx, sizeof(acl_tx)) == 0);
+    /* 0xfdd7 (_ACI_LEMetaMatchingRules) is NOT counted as disabled HW-offload VSC */
+    assert(g_bt.s3_lpcore_vsc == 0u);
+
+    /* Case 3b: Standard HCI LE scan (0x200b + 0x200c) + Write_Local_Name (0x0c13) telemetry & LE adv RX */
+    uint8_t std_scan_tx[] = {
+        0x01, 0x0b, 0x20, 0x07, 0x01, 0x30, 0x00, 0x30, 0x00, 0x00, 0x00, /* LE_Set_Scan_Parameters */
+        0x01, 0x0c, 0x20, 0x02, 0x01, 0x00,                               /* LE_Set_Scan_Enable=1 */
+        0x01, 0x13, 0x0c, 0x07, 'i', 'P', 'h', 'o', 'n', 'e', '\0',       /* Write_Local_Name */
+    };
+    redwood_bt_sk_put(std_scan_tx, sizeof(std_scan_tx));
+    assert(g_bt.s3_scan_cmds == 2u && g_bt.s3_scan_enabled == 1u);
+    assert(bt_se14_pull() == 7u + 7u + 18u + 7u);
+    uint8_t scan_rx[64];
+    uint32_t scan_rx_total = 0;
+    for (;;) {
+        uint32_t got = redwood_bt_sk_take(scan_rx + scan_rx_total, 5u);
+        if (got == 0) break;
+        scan_rx_total += got;
+    }
+    assert(scan_rx_total == 39u);
+    assert(g_h4_rx_filter.le_adv_evts == 1u && g_h4_rx_filter.refused_cnt == 0u);
+
+    /* Case 3c: 115200 bps VSC/Event anti-splicing test (exact trial-114 root-cause regression!)
+     * Partial LE AdvReport arrives on SE14 -> synchronous VSC CC (0xfff0) fires mid-frame ->
+     * remaining LE AdvReport bytes arrive -> g_h4_ring MUST contain [16 B VSC CC][28 B intact AdvReport]
+     * with ZERO byte interleaving, plus leading QCA IBS 0xFE stripped cleanly! */
+    uint8_t adv_split[28] = {
+        0x04, 0x3e, 0x19, 0x02, 0x01, 0x00, 0x01,
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06,
+        0x0d,                                     /* AD length = 13 */
+        0x03, 0x03, 0x12, 0x18,                   /* UUID16 = 0x1812 (HID) */
+        0x08, 0x09, 'H', 'I', 'D', '-', 'P', 'a', 'd', /* Complete Local Name */
+        (uint8_t)(int8_t)-48,                     /* RSSI */
+    };
+    uint32_t ibs_before = g_bt.rx_ibs_dropped;
+    uint8_t ibs_byte = QCA_IBS_WAKE_IND;
+    q_push(&ibs_byte, 1u);
+    q_push(adv_split, 10u);                       /* First 10 bytes only (mid-frame @ 115200 bps) */
+    assert(bt_se14_pull() == 11u);
+    assert(g_bt.rx_ibs_dropped == ibs_before + 1u);
+    uint8_t tmp_chk[64];
+    assert(redwood_bt_sk_take(tmp_chk, sizeof(tmp_chk)) == 0u); /* Partial frame NOT leaked to ring! */
+    /* Synchronous Broadcom VSC (0xfff0 MatchTableConfigV2) arrives mid-frame */
+    uint8_t vsc_fff0[6] = { 0x01, 0xf0, 0xff, 0x02, 0x07, 0x01 };
+    redwood_bt_sk_put(vsc_fff0, sizeof(vsc_fff0));
+    assert(g_bt.s3_lpcore_vsc == 1u);
+    /* Remaining 18 bytes of the LE AdvReport finish arriving */
+    q_push(adv_split + 10u, 18u);
+    assert(bt_se14_pull() == 18u);
+    uint32_t unspliced_len = redwood_bt_sk_take(tmp_chk, sizeof(tmp_chk));
+    assert(unspliced_len == 16u + 28u);
+    /* First 16 bytes: intact synthetic CC for 0xfff0 */
+    assert(tmp_chk[0] == 0x04 && tmp_chk[1] == 0x0e && tmp_chk[2] == 13u &&
+           tmp_chk[4] == 0xf0 && tmp_chk[5] == 0xff && tmp_chk[6] == 0x00 && tmp_chk[7] == 0x07);
+    /* Next 28 bytes: intact LE AdvReport with ZERO splicing */
+    assert(memcmp(tmp_chk + 16u, adv_split, sizeof(adv_split)) == 0);
+    assert(g_h4_rx_filter.le_adv_evts == 2u && g_h4_rx_asm.resync_drops == 0u);
+
+    /* Case 3d: Classic Inquiry (0x0401) + Write_Scan_Enable (0x0c1a) + 258-byte EIR (0x2f) + Inquiry Complete (0x01) */
+    uint8_t classic_tx[] = {
+        0x01, 0x1a, 0x0c, 0x01, 0x03,                         /* Write_Scan_Enable = Inq+Page */
+        0x01, 0x01, 0x04, 0x05, 0x33, 0x8b, 0x9e, 0x08, 0x00, /* HCI_Inquiry GIAC 8*1.28s */
+    };
+    redwood_bt_sk_put(classic_tx, sizeof(classic_tx));
+    assert(g_bt.s3_scan_en_mode == 0x03u && g_bt.s3_inq_cmds == 1u);
+    assert(bt_se14_pull() == 7u + 7u + 258u + 4u);
+    uint8_t classic_rx[320];
+    uint32_t classic_got = 0;
+    for (;;) {
+        uint32_t got = redwood_bt_sk_take(classic_rx + classic_got, 31u);
+        if (got == 0) break;
+        classic_got += got;
+    }
+    assert(classic_got == 7u + 7u + 258u + 4u);
+    assert(g_h4_rx_filter.inq_evts == 1u && g_h4_rx_filter.inq_comp_evts == 1u &&
+           g_h4_rx_filter.refused_cnt == 0u && g_h4_rx_asm.resync_drops == 0u);
 
     /* Case 4: Clean power-down clears g_bt_serving, lowers ONLY BT_EN, preserves 0x41 */
     assert(bt_power_down_locked(true) == 0);

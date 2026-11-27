@@ -571,11 +571,14 @@ redwood_bt_validate_patch_hdr(uint8_t fw_type, const uint8_t *hdr, size_t hdr_le
  * Validate and patch QCA NVM TLV blob in-place (btqca.c qca_tlv_check_data).
  * Handles both direct TLV type 2 and wrapped TLV type 4 -> type 2 layouts.
  * Clears IBS (tag 17 bit 7) and deep sleep (tag 27 bit 0) for plain H4 Stage 2,
- * and sets tag 17 UART baud rate byte (d[1]) to the active QCA baud code.
+ * sets tag 17 UART baud rate byte (d[1]) to the active QCA baud code, and when
+ * override_bdaddr_le is provided patches Tag 2 (BD_ADDR) in RAM so our derived
+ * unicast MAC survives every subsequent HCI_Reset issued by iOS bluetoothd.
  */
 static int
 redwood_bt_patch_nvm_blob(uint8_t *buf, size_t size, uint8_t qca_baud_code,
-    bool disable_ibs, bool disable_deep_sleep, struct redwood_bt_nvm_info *info_out)
+    bool disable_ibs, bool disable_deep_sleep, const uint8_t *override_bdaddr_le,
+    struct redwood_bt_nvm_info *info_out)
 {
 	struct redwood_bt_nvm_info info;
 	size_t at = 0;
@@ -625,6 +628,10 @@ redwood_bt_patch_nvm_blob(uint8_t *buf, size_t size, uint8_t qca_baud_code,
 			}
 			memcpy(info.nvm_bdaddr_le, d, 6u);
 			info.has_bdaddr_tag = true;
+			if (override_bdaddr_le != NULL) {
+				memcpy(d, override_bdaddr_le, 6u);
+				info.patched_bdaddr_tag = true;
+			}
 		} else if (tag_id == QCA_EDL_TAG_ID_HCI) {
 			if (tag_len < 3u) {
 				return EINVAL;
@@ -819,8 +826,8 @@ redwood_bt_vsc_build_reply(const uint8_t *pkt, uint32_t len, bool pass_all_vsc,
 	if (is_vendor) {
 		ev_out[7] = len > 4u ? pkt[4] : 0x00u;
 		ev_len = 16u; /* 7-byte CC header + 1-byte echoed sub-op + 8 zero bytes */
-	} else if (op == QCA_HCI_OP_RD_DEF_ERR_DATA_RPT) {
-		ev_out[7] = 0x00u; /* erroneous data reporting = disabled */
+	} else if (op == QCA_HCI_OP_RD_DEF_ERR_DATA_RPT || op == QCA_HCI_OP_LE_RD_PER_ADV_SZ) {
+		ev_out[7] = 0x00u; /* erroneous data reporting=off (0x0c5a) / periodic adv list size=0 (0x204a) */
 		ev_len = 8u;
 	} else {
 		ev_len = 7u;
@@ -833,12 +840,147 @@ redwood_bt_vsc_build_reply(const uint8_t *pkt, uint32_t len, bool pass_all_vsc,
 }
 
 /*
- * Stateful H4 RX stream filter (safe across arbitrary chunk splits):
+ * Stage 3 UART -> H4 frame assembler (one byte at a time, zero allocation):
+ * Returns true with *frame_len_out set when a complete H4 frame (EVT 0x04, ACL 0x02,
+ * SCO 0x03, ISO 0x05) has been assembled in a->buf[0..*frame_len_out-1].
+ * Drops stray QCA IBS bytes (0xFC/0xFD/0xFE) and garbage ONLY while idle between frames,
+ * guaranteeing that synthetic VSC replies can never splice mid-packet at 115200 bps.
+ */
+static bool
+redwood_bt_h4_rx_feed_byte(struct redwood_bt_h4_rx_asm *a, uint8_t b, uint32_t *frame_len_out)
+{
+	if (frame_len_out != NULL) {
+		*frame_len_out = 0;
+	}
+	if (a == NULL) {
+		return false;
+	}
+	if (a->have == 0) {
+		if (b == QCA_HCI_PKT_EVT) {
+			a->buf[0] = b;
+			a->have = 1u;
+			a->hdr_len = 3u;
+			a->expect = 0;
+		} else if (b == QCA_HCI_PKT_ACL || b == QCA_HCI_PKT_ISO) {
+			a->buf[0] = b;
+			a->have = 1u;
+			a->hdr_len = 5u;
+			a->expect = 0;
+		} else if (b == QCA_HCI_PKT_SCO) {
+			a->buf[0] = b;
+			a->have = 1u;
+			a->hdr_len = 4u;
+			a->expect = 0;
+		} else if (b == QCA_IBS_SLEEP_IND || b == QCA_IBS_WAKE_IND || b == QCA_IBS_WAKE_ACK) {
+			a->ibs_dropped++;
+		} else {
+			a->resync_drops++;
+		}
+		return false;
+	}
+
+	if (a->have >= REDWOOD_BT_H4_MAX_FRAME) {
+		a->resync_drops++;
+		a->have = 0;
+		a->expect = 0;
+		a->hdr_len = 0;
+		return false;
+	}
+	a->buf[a->have++] = b;
+
+	if (a->expect == 0 && a->have == a->hdr_len) {
+		uint32_t total = 0;
+		if (a->buf[0] == QCA_HCI_PKT_EVT) {
+			total = 3u + (uint32_t)a->buf[2];
+		} else if (a->buf[0] == QCA_HCI_PKT_SCO) {
+			total = 4u + (uint32_t)a->buf[3];
+		} else if (a->buf[0] == QCA_HCI_PKT_ACL) {
+			total = 5u + (uint32_t)bt_le16(a->buf + 3u);
+		} else if (a->buf[0] == QCA_HCI_PKT_ISO) {
+			total = 5u + (uint32_t)(bt_le16(a->buf + 3u) & 0x3fffu);
+		}
+		if (total < (uint32_t)a->hdr_len || total > REDWOOD_BT_H4_MAX_FRAME) {
+			a->resync_drops++;
+			a->have = 0;
+			a->expect = 0;
+			a->hdr_len = 0;
+			return false;
+		}
+		a->expect = (uint16_t)total;
+	}
+
+	if (a->expect != 0 && a->have >= a->expect) {
+		uint32_t flen = a->expect;
+		a->have = 0;
+		a->expect = 0;
+		a->hdr_len = 0;
+		a->frames_ok++;
+		if (frame_len_out != NULL) {
+			*frame_len_out = flen;
+		}
+		return true;
+	}
+	return false;
+}
+
+/*
+ * Non-mutating AD / EIR parser for bounded Stage 3 discovery diagnostics:
+ * Extracts sanitized Shortened/Complete Local Name (AD types 0x08/0x09) and
+ * first 16-bit Service UUID (AD types 0x02/0x03) or Company ID (AD type 0xff).
+ */
+static void
+redwood_bt_parse_ad_summary(const uint8_t *ad, uint32_t ad_len,
+    char *name_out, size_t name_cap, uint16_t *uuid16_out, uint16_t *mfg_out)
+{
+	if (name_out != NULL && name_cap > 0) {
+		name_out[0] = '\0';
+	}
+	if (uuid16_out != NULL) {
+		*uuid16_out = 0;
+	}
+	if (mfg_out != NULL) {
+		*mfg_out = 0;
+	}
+	if (ad == NULL || ad_len < 2u) {
+		return;
+	}
+	uint32_t i = 0;
+	while (i + 1u < ad_len) {
+		uint32_t flen = ad[i];
+		if (flen == 0 || i + 1u + flen > ad_len) {
+			break;
+		}
+		uint8_t ftype = ad[i + 1u];
+		const uint8_t *fval = ad + i + 2u;
+		uint32_t vlen = flen - 1u;
+
+		if ((ftype == 0x08u || ftype == 0x09u) && vlen > 0 &&
+		    name_out != NULL && name_cap > 1u && name_out[0] == '\0') {
+			uint32_t copy = vlen < (uint32_t)(name_cap - 1u) ? vlen : (uint32_t)(name_cap - 1u);
+			for (uint32_t k = 0; k < copy; k++) {
+				uint8_t c = fval[k];
+				name_out[k] = (c >= 0x20u && c < 0x7fu && c != '"') ? (char)c : '?';
+			}
+			name_out[copy] = '\0';
+		} else if ((ftype == 0x02u || ftype == 0x03u) && vlen >= 2u &&
+		    uuid16_out != NULL && *uuid16_out == 0) {
+			*uuid16_out = bt_le16(fval);
+		} else if (ftype == 0xffu && vlen >= 2u && mfg_out != NULL && *mfg_out == 0) {
+			*mfg_out = bt_le16(fval);
+		}
+		i += 1u + flen;
+	}
+}
+
+/*
+ * Stateful H4-frame-aware RX stream filter (safe across arbitrary chunk splits):
  *   1. Patches Read Local Supported Commands (0x1002) Command Complete payload
  *      octet 18 |= 0x0c (Read/Write Default Erroneous Data Reporting), which
  *      iOS 26 bluetoothd requires to avoid aborting with status 628.
- *   2. Observes non-zero Command Complete / Command Status refusals for telemetry
- *      without mutating any other byte (ACL/SCO/LE payloads 100% transparent).
+ *   2. Tracks exact H4 frame boundaries (EVT 0x04, ACL 0x02, SCO 0x03, ISO 0x05)
+ *      so payload bytes in ACL/SCO/ISO frames never desync event telemetry, and
+ *      observes refused HCI commands, LE Advertising Reports (0x3e/0x02,0x0d),
+ *      and Classic Inquiry Results (0x02/0x22/0x2f) with ZERO payload mutation.
  */
 static void
 redwood_bt_filter_rx_stream(struct redwood_bt_rx_filter_state *st, uint8_t *buf, uint32_t len)
@@ -853,7 +995,7 @@ redwood_bt_filter_rx_stream(struct redwood_bt_rx_filter_state *st, uint8_t *buf,
 	for (uint32_t i = 0; i < len; i++) {
 		uint8_t b = buf[i];
 
-		/* 1. Patch 0x1002 octet 18 |= 0x0c */
+		/* 1. Patch 0x1002 octet 18 |= 0x0c (only outside non-EVT payload bodies) */
 		if (st->supp_after != 0) {
 			if (st->supp_after == 19u) {
 				buf[i] = (uint8_t)(b | 0x0cu);
@@ -863,7 +1005,7 @@ redwood_bt_filter_rx_stream(struct redwood_bt_rx_filter_state *st, uint8_t *buf,
 			} else {
 				st->supp_after++;
 			}
-		} else {
+		} else if (st->h4_type == 0 || st->h4_type == QCA_HCI_PKT_EVT) {
 			if (b == supp_hdr[st->supp_matched]) {
 				st->supp_matched++;
 				if (st->supp_matched == (uint8_t)sizeof(supp_hdr)) {
@@ -873,30 +1015,64 @@ redwood_bt_filter_rx_stream(struct redwood_bt_rx_filter_state *st, uint8_t *buf,
 			} else {
 				st->supp_matched = (b == supp_hdr[0]) ? 1u : 0u;
 			}
+		} else {
+			st->supp_matched = 0;
 		}
 
-		/* 2. Lightweight HCI Event refusal observer (Command Complete 0x0e / Status 0x0f) */
-		switch (st->evt_state) {
-		case 0u:
+		/* 2. H4-frame-aware telemetry observer (zero byte mutation) */
+		if (st->h4_type == 0) {
 			if (b == QCA_HCI_PKT_EVT) {
-				st->evt_state = 1u;
+				st->h4_type = b;
+				st->h4_hdr_need = 2u;
+				st->h4_hdr_got = 0;
+				st->h4_pay_rem = 0;
+			} else if (b == QCA_HCI_PKT_ACL || b == QCA_HCI_PKT_ISO) {
+				st->h4_type = b;
+				st->h4_hdr_need = 4u;
+				st->h4_hdr_got = 0;
+				st->h4_pay_rem = 0;
+			} else if (b == QCA_HCI_PKT_SCO) {
+				st->h4_type = b;
+				st->h4_hdr_need = 3u;
+				st->h4_hdr_got = 0;
+				st->h4_pay_rem = 0;
 			}
-			break;
-		case 1u:
-			st->evt_code = b;
-			st->evt_state = 2u;
-			break;
-		case 2u:
-			st->evt_plen = b;
-			st->evt_idx = 0;
-			st->evt_state = (b == 0) ? 0u : 3u;
-			break;
-		case 3u:
-			if (st->evt_idx < sizeof(st->evt_hdr)) {
-				st->evt_hdr[st->evt_idx] = b;
+			continue;
+		}
+		if (st->h4_hdr_got < st->h4_hdr_need) {
+			st->h4_hdr[st->h4_hdr_got++] = b;
+			if (st->h4_hdr_got == st->h4_hdr_need) {
+				uint16_t plen = 0;
+				if (st->h4_type == QCA_HCI_PKT_EVT) {
+					st->evt_code = st->h4_hdr[0];
+					st->evt_plen = st->h4_hdr[1];
+					st->evt_idx = 0;
+					plen = st->evt_plen;
+				} else if (st->h4_type == QCA_HCI_PKT_ACL) {
+					plen = bt_le16(st->h4_hdr + 2u);
+				} else if (st->h4_type == QCA_HCI_PKT_ISO) {
+					plen = (uint16_t)(bt_le16(st->h4_hdr + 2u) & 0x3fffu);
+				} else if (st->h4_type == QCA_HCI_PKT_SCO) {
+					plen = st->h4_hdr[2];
+				}
+				st->h4_pay_rem = plen;
+				if (plen == 0) {
+					st->h4_type = 0;
+				}
 			}
+			continue;
+		}
+		if (st->h4_type == QCA_HCI_PKT_EVT && st->evt_idx < sizeof(st->evt_hdr)) {
+			st->evt_hdr[st->evt_idx] = b;
+		}
+		if (st->h4_type == QCA_HCI_PKT_EVT) {
 			st->evt_idx++;
-			if (st->evt_idx == st->evt_plen) {
+		}
+		if (st->h4_pay_rem > 0) {
+			st->h4_pay_rem--;
+		}
+		if (st->h4_pay_rem == 0) {
+			if (st->h4_type == QCA_HCI_PKT_EVT) {
 				if (st->evt_code == QCA_HCI_EVT_CMD_COMPLETE && st->evt_plen >= 4u &&
 				    st->evt_hdr[3] != 0x00u) {
 					st->refused_cnt++;
@@ -909,13 +1085,19 @@ redwood_bt_filter_rx_stream(struct redwood_bt_rx_filter_state *st, uint8_t *buf,
 					st->last_refused_op = (uint16_t)((uint16_t)st->evt_hdr[2] |
 					    ((uint16_t)st->evt_hdr[3] << 8));
 					st->last_refused_st = st->evt_hdr[0];
+				} else if (st->evt_code == QCA_HCI_EVT_LE_META && st->evt_plen >= 1u &&
+				    (st->evt_hdr[0] == QCA_HCI_LE_SUB_ADV_REPORT ||
+				     st->evt_hdr[0] == QCA_HCI_LE_SUB_EXT_ADV_REPORT)) {
+					st->le_adv_evts++;
+				} else if (st->evt_code == QCA_HCI_EVT_INQ_RESULT ||
+				    st->evt_code == QCA_HCI_EVT_INQ_RSSI ||
+				    st->evt_code == QCA_HCI_EVT_EXT_INQ_RESULT) {
+					st->inq_evts++;
+				} else if (st->evt_code == QCA_HCI_EVT_INQ_COMPLETE) {
+					st->inq_comp_evts++;
 				}
-				st->evt_state = 0u;
 			}
-			break;
-		default:
-			st->evt_state = 0u;
-			break;
+			st->h4_type = 0;
 		}
 	}
 }
@@ -1481,6 +1663,7 @@ static uint8_t  g_h4_ring[BT_H4_RING_CAP];
 static uint32_t g_h4_in;
 static uint32_t g_h4_out;
 static struct redwood_bt_rx_filter_state g_h4_rx_filter;
+static struct redwood_bt_h4_rx_asm g_h4_rx_asm;
 
 static struct {
 	enum redwood_bt_state          state;
@@ -1559,6 +1742,11 @@ static struct {
 	uint32_t                       s3_sk_tx_bytes;
 	uint32_t                       s3_sk_rx_bytes;
 	uint32_t                       s3_vsc_answered;
+	uint32_t                       s3_lpcore_vsc;
+	uint32_t                       s3_scan_cmds;
+	uint8_t                        s3_scan_enabled;
+	uint32_t                       s3_inq_cmds;
+	uint8_t                        s3_scan_en_mode;
 	uint32_t                       s3_h4_dropped;
 } g_bt;
 
@@ -2142,15 +2330,32 @@ bt_se14_reconfig_baud(const struct redwood_bt_uart_clk_cfg *clk_cfg)
 	return 0;
 }
 
-/* Drain hardware RX FIFO into g_h4_ring (Stage 3) or g_rx_buf[] (Stage 2). Caller holds g_bt_lock. */
+/* Drain hardware RX FIFO into g_h4_ring (Stage 3, atomic complete H4 frames) or g_rx_buf[] (Stage 2).
+ * Caller holds g_bt_lock. Never calls say() while holding g_h4_lock. */
 static uint32_t
 bt_se14_pull(void)
 {
+	static uint32_t le_disc_logged;
+	static uint32_t le_named_logged;
+	static uint32_t inq_disc_logged;
+	static uint32_t inq_comp_logged;
+	struct {
+		uint8_t  kind;      /* 0=none, 1=le_adv, 2=classic_inq, 3=inq_complete */
+		uint8_t  ev_type;
+		uint8_t  addr_type;
+		int8_t   rssi;
+		uint8_t  addr[6];
+		uint32_t cod;
+		uint16_t uuid16;
+		uint16_t mfg;
+		char     name[24];
+	} dlog;
 	uint32_t got = 0;
 
 	if (g_se14 == 0) {
 		return 0;
 	}
+	dlog.kind = 0;
 	uint32_t st = mmio_rd32(g_se14 + SE_GENI_RX_FIFO_STATUS);
 	uint32_t words = st & 0x1ffffffu;
 	bool last_valid = (st & (1u << 31)) != 0;
@@ -2169,11 +2374,85 @@ bt_se14_pull(void)
 		for (uint32_t k = 0; k < nbytes; k++) {
 			uint8_t b = (uint8_t)(w >> (8u * k));
 			if (to_h4) {
-				if ((g_h4_in - g_h4_out) < BT_H4_RING_CAP) {
-					g_h4_ring[g_h4_in++ & (BT_H4_RING_CAP - 1u)] = b;
-				} else {
-					g_bt.s3_h4_dropped++;
-					g_bt.rx_lost++;
+				uint32_t ibs_before = g_h4_rx_asm.ibs_dropped;
+				uint32_t flen = 0;
+				bool done = redwood_bt_h4_rx_feed_byte(&g_h4_rx_asm, b, &flen);
+				if (g_h4_rx_asm.ibs_dropped != ibs_before) {
+					g_bt.rx_ibs_dropped += (g_h4_rx_asm.ibs_dropped - ibs_before);
+				}
+				if (done) {
+					if ((BT_H4_RING_CAP - (g_h4_in - g_h4_out)) >= flen) {
+						for (uint32_t m = 0; m < flen; m++) {
+							g_h4_ring[g_h4_in++ & (BT_H4_RING_CAP - 1u)] =
+							    g_h4_rx_asm.buf[m];
+						}
+					} else {
+						g_bt.s3_h4_dropped += flen;
+						g_bt.rx_lost += flen;
+					}
+					if (dlog.kind == 0 && g_h4_rx_asm.buf[0] == QCA_HCI_PKT_EVT && flen >= 4u) {
+						const uint8_t *f = g_h4_rx_asm.buf;
+						uint8_t ec = f[1];
+						if (ec == QCA_HCI_EVT_LE_META && flen >= 15u &&
+						    f[3] == QCA_HCI_LE_SUB_ADV_REPORT && f[4] >= 1u) {
+							uint32_t dlen = f[13];
+							if (15u + dlen <= flen &&
+							    (le_disc_logged < 12u || le_named_logged < 8u)) {
+								char tmp_name[24];
+								uint16_t u16 = 0, mfg = 0;
+								redwood_bt_parse_ad_summary(f + 14u, dlen,
+								    tmp_name, sizeof(tmp_name), &u16, &mfg);
+								if (le_disc_logged < 12u ||
+								    ((tmp_name[0] != '\0' || u16 != 0) &&
+								     le_named_logged < 8u)) {
+									dlog.kind = 1u;
+									dlog.ev_type = f[5];
+									dlog.addr_type = f[6];
+									memcpy(dlog.addr, f + 7u, 6u);
+									dlog.rssi = (int8_t)f[14u + dlen];
+									dlog.cod = 0;
+									dlog.uuid16 = u16;
+									dlog.mfg = mfg;
+									memcpy(dlog.name, tmp_name, sizeof(dlog.name));
+								}
+							}
+						} else if ((ec == QCA_HCI_EVT_INQ_RESULT ||
+						    ec == QCA_HCI_EVT_INQ_RSSI ||
+						    ec == QCA_HCI_EVT_EXT_INQ_RESULT) &&
+						    flen >= 18u && f[3] >= 1u && inq_disc_logged < 12u) {
+							dlog.kind = 2u;
+							dlog.ev_type = ec;
+							dlog.addr_type = 0;
+							memcpy(dlog.addr, f + 4u, 6u);
+							if (ec == QCA_HCI_EVT_INQ_RESULT) {
+								dlog.cod = (uint32_t)f[13] |
+								    ((uint32_t)f[14] << 8) |
+								    ((uint32_t)f[15] << 16);
+								dlog.rssi = 0;
+								dlog.uuid16 = 0;
+								dlog.mfg = 0;
+								dlog.name[0] = '\0';
+							} else {
+								dlog.cod = (uint32_t)f[12] |
+								    ((uint32_t)f[13] << 8) |
+								    ((uint32_t)f[14] << 16);
+								dlog.rssi = (int8_t)f[17];
+								if (ec == QCA_HCI_EVT_EXT_INQ_RESULT && flen > 18u) {
+									redwood_bt_parse_ad_summary(f + 18u,
+									    flen - 18u, dlog.name, sizeof(dlog.name),
+									    &dlog.uuid16, &dlog.mfg);
+								} else {
+									dlog.uuid16 = 0;
+									dlog.mfg = 0;
+									dlog.name[0] = '\0';
+								}
+							}
+						} else if (ec == QCA_HCI_EVT_INQ_COMPLETE &&
+						    inq_comp_logged < 8u) {
+							dlog.kind = 3u;
+							dlog.ev_type = f[3];
+						}
+					}
 				}
 			} else {
 				if (g_rx_len < BT_RX_BUF_CAP) {
@@ -2188,6 +2467,26 @@ bt_se14_pull(void)
 	}
 	if (words != 0 && to_h4) {
 		lck_mtx_unlock(&g_h4_lock);
+	}
+	if (dlog.kind == 1u) {
+		if (le_disc_logged < 12u) {
+			le_disc_logged++;
+		} else {
+			le_named_logged++;
+		}
+		say("bt: s3 rx LE adv %02x:%02x:%02x:%02x:%02x:%02x (ev=%u,at=%u,rssi=%d,u16=%#06x,mfg=%#06x,nm=\"%s\")\n",
+		    dlog.addr[5], dlog.addr[4], dlog.addr[3], dlog.addr[2], dlog.addr[1], dlog.addr[0],
+		    (unsigned)dlog.ev_type, (unsigned)dlog.addr_type, (int)dlog.rssi,
+		    (unsigned)dlog.uuid16, (unsigned)dlog.mfg, dlog.name);
+	} else if (dlog.kind == 2u) {
+		inq_disc_logged++;
+		say("bt: s3 rx Classic inq(%#04x) %02x:%02x:%02x:%02x:%02x:%02x (cod=%#08x,rssi=%d,u16=%#06x,nm=\"%s\")\n",
+		    (unsigned)dlog.ev_type,
+		    dlog.addr[5], dlog.addr[4], dlog.addr[3], dlog.addr[2], dlog.addr[1], dlog.addr[0],
+		    dlog.cod, (int)dlog.rssi, (unsigned)dlog.uuid16, dlog.name);
+	} else if (dlog.kind == 3u) {
+		inq_comp_logged++;
+		say("bt: s3 rx Inquiry_Complete (status=%#04x)\n", (unsigned)dlog.ev_type);
 	}
 	if ((mmio_rd32(g_se14 + SE_GENI_S_IRQ_STATUS) & GENI_IRQ_CMD_DONE) != 0 &&
 	    (mmio_rd32(g_se14 + SE_GENI_RX_FIFO_STATUS) & 0x1ffffffu) == 0) {
@@ -2514,17 +2813,24 @@ bt_download_nvm(const char *name, uint8_t qca_baud_code)
 		return err != 0 ? err : EIO;
 	}
 
-	err = redwood_bt_patch_nvm_blob(blob, st.size, qca_baud_code, true, true, &ninfo);
+	uint8_t derived[6], derived_le[6];
+	redwood_bt_derive_fallback_bdaddr(&g_bt.ver, derived);
+	for (unsigned i = 0; i < 6u; i++) {
+		derived_le[i] = derived[5u - i];
+	}
+
+	err = redwood_bt_patch_nvm_blob(blob, st.size, qca_baud_code, true, true, derived_le, &ninfo);
 	if (err != 0) {
 		say("bt: NVM %s invalid TLV header/tags (err=%d)\n", name, err);
 		kfree_data(blob, (vm_size_t)st.size);
 		return err;
 	}
-	say("bt: sending NVM %s (%u B, tags=%u, hci %02x/%02x->%02x/%02x, ds %02x->%02x)\n",
+	say("bt: sending NVM %s (%u B, tags=%u, hci %02x/%02x->%02x/%02x, ds %02x->%02x, mac_tag=%u)\n",
 	    name, st.size, ninfo.total_tags,
 	    (unsigned)ninfo.old_hci_flags, (unsigned)ninfo.old_hci_baud,
 	    (unsigned)ninfo.new_hci_flags, (unsigned)ninfo.new_hci_baud,
-	    (unsigned)ninfo.old_ds_flags, (unsigned)ninfo.new_ds_flags);
+	    (unsigned)ninfo.old_ds_flags, (unsigned)ninfo.new_ds_flags,
+	    ninfo.patched_bdaddr_tag ? 1u : 0u);
 
 	while (sent < st.size) {
 		if (__atomic_load_n(&g_bt_abort, __ATOMIC_ACQUIRE)) {
@@ -2651,6 +2957,7 @@ bt_h4_ring_reset(void)
 	g_h4_in = 0;
 	g_h4_out = 0;
 	memset(&g_h4_rx_filter, 0, sizeof(g_h4_rx_filter));
+	memset(&g_h4_rx_asm, 0, sizeof(g_h4_rx_asm));
 	lck_mtx_unlock(&g_h4_lock);
 }
 
@@ -2658,12 +2965,12 @@ static void
 bt_h4_push_synthetic(const uint8_t *ev, uint32_t ev_len)
 {
 	lck_mtx_lock(&g_h4_lock);
-	for (uint32_t i = 0; i < ev_len; i++) {
-		if ((g_h4_in - g_h4_out) < BT_H4_RING_CAP) {
+	if ((BT_H4_RING_CAP - (g_h4_in - g_h4_out)) >= ev_len) {
+		for (uint32_t i = 0; i < ev_len; i++) {
 			g_h4_ring[g_h4_in++ & (BT_H4_RING_CAP - 1u)] = ev[i];
-		} else {
-			g_bt.s3_h4_dropped++;
 		}
+	} else {
+		g_bt.s3_h4_dropped += ev_len;
 	}
 	g_bt.s3_vsc_answered++;
 	lck_mtx_unlock(&g_h4_lock);
@@ -2693,13 +3000,78 @@ bt_vsc_try_answer(const uint8_t *pkt, uint32_t len)
 	    extra_fake, extra_fake_cnt, short_ops, short_ops_cnt, ev, &ev_len)) {
 		return false;
 	}
+	uint16_t op = (uint16_t)((uint16_t)pkt[1] | ((uint16_t)pkt[2] << 8));
+	if (op == 0xff3eu || op == 0xff42u || op == 0xfff0u) {
+		g_bt.s3_lpcore_vsc++;
+	}
 	bt_h4_push_synthetic(ev, ev_len);
 	if (logged++ < 64u) {
-		uint16_t op = (uint16_t)((uint16_t)pkt[1] | ((uint16_t)pkt[2] << 8));
 		say("bt: s3 local CC for %#06x (plen=%u -> %u B)\n",
 		    (unsigned)op, (unsigned)pkt[3], ev_len);
 	}
 	return true;
+}
+
+static void
+bt_h4_observe_tx_cmd(const uint8_t *cmd, uint32_t len)
+{
+	static uint32_t scan_logged;
+	static uint32_t inq_cmd_logged;
+	static uint32_t scan_en_logged;
+	static uint32_t name_logged;
+	uint16_t op;
+	uint8_t plen;
+
+	if (cmd == NULL || len < 4u || cmd[0] != QCA_HCI_PKT_CMD) {
+		return;
+	}
+	op = (uint16_t)((uint16_t)cmd[1] | ((uint16_t)cmd[2] << 8));
+	plen = cmd[3];
+
+	if (op == QCA_HCI_OP_LE_SET_SCAN_PARAM || op == QCA_HCI_OP_LE_SET_SCAN_ENABLE ||
+	    op == QCA_HCI_OP_LE_SET_EXT_SCAN_PRM || op == QCA_HCI_OP_LE_SET_EXT_SCAN_ENA) {
+		g_bt.s3_scan_cmds++;
+		if ((op == QCA_HCI_OP_LE_SET_SCAN_ENABLE || op == QCA_HCI_OP_LE_SET_EXT_SCAN_ENA) &&
+		    len >= 5u) {
+			g_bt.s3_scan_enabled = cmd[4];
+		}
+		if (scan_logged < 16u) {
+			scan_logged++;
+			say("bt: s3 std LE scan cmd %#06x (plen=%u, p0=%#x, p1=%#x)\n",
+			    (unsigned)op, (unsigned)plen,
+			    len >= 5u ? (unsigned)cmd[4] : 0u,
+			    len >= 6u ? (unsigned)cmd[5] : 0u);
+		}
+	} else if (op == QCA_HCI_OP_INQUIRY || op == QCA_HCI_OP_INQUIRY_CANCEL) {
+		g_bt.s3_inq_cmds++;
+		if (inq_cmd_logged < 16u) {
+			inq_cmd_logged++;
+			if (op == QCA_HCI_OP_INQUIRY && len >= 9u) {
+				say("bt: s3 Classic Inquiry (0x0401): lap=%02x%02x%02x len=%u nresp=%u\n",
+				    (unsigned)cmd[6], (unsigned)cmd[5], (unsigned)cmd[4],
+				    (unsigned)cmd[7], (unsigned)cmd[8]);
+			} else {
+				say("bt: s3 Classic Inquiry cmd %#06x (plen=%u)\n",
+				    (unsigned)op, (unsigned)plen);
+			}
+		}
+	} else if (op == QCA_HCI_OP_WRITE_SCAN_ENABLE && len >= 5u) {
+		g_bt.s3_scan_en_mode = cmd[4];
+		if (scan_en_logged < 8u) {
+			scan_en_logged++;
+			say("bt: s3 Write_Scan_Enable (0x0c1a): mode=%#x\n", (unsigned)cmd[4]);
+		}
+	} else if (op == QCA_HCI_OP_WRITE_LOCAL_NAME && len > 4u && name_logged < 4u) {
+		char nm[48];
+		uint32_t n = 0;
+		for (uint32_t i = 4u; i < len && n + 1u < sizeof(nm) && cmd[i] != '\0'; i++) {
+			uint8_t c = cmd[i];
+			nm[n++] = (c >= 0x20u && c < 0x7fu && c != '"') ? (char)c : '?';
+		}
+		nm[n] = '\0';
+		name_logged++;
+		say("bt: s3 Write_Local_Name (0x0c13): \"%s\"\n", nm);
+	}
 }
 
 static bool
@@ -2743,6 +3115,7 @@ bt_h4_dispatch_tx(const uint8_t *p, uint32_t n)
 			uint32_t cmd_len = 4u + (uint32_t)cur[3];
 			if (cmd_len <= rem) {
 				if (!bt_vsc_try_answer(cur, cmd_len)) {
+					bt_h4_observe_tx_cmd(cur, cmd_len);
 					if (!bt_h4_send_chip(cur, cmd_len)) {
 						all_ok = false;
 					}
@@ -3083,6 +3456,8 @@ retry_attempt:
 			bt_set_phase("hci_bdaddr");
 			goto fail;
 		}
+		uint8_t derived[6];
+		redwood_bt_derive_fallback_bdaddr(&g_bt.ver, derived);
 		if (!is_ph && g_bt.nvm_info.has_bdaddr_tag) {
 			uint8_t nvm_disp[6];
 			for (unsigned i = 0; i < 6u; i++) {
@@ -3094,10 +3469,12 @@ retry_attempt:
 		}
 		g_bt.bdaddr_ok = true;
 		g_bt.bdaddr_is_default = is_ph;
-		if (is_ph) {
-			/* Program deterministic locally-administered unicast MAC via QCA 0xFC14 */
-			uint8_t derived[6], mac_le[6];
-			redwood_bt_derive_fallback_bdaddr(&g_bt.ver, derived);
+		if (g_bt.nvm_info.patched_bdaddr_tag && memcmp(g_bt.bdaddr_disp, derived, 6u) == 0) {
+			g_bt.bdaddr_derived = true;
+			g_bt.bdaddr_is_default = false;
+		} else if (is_ph) {
+			/* Fallback: program deterministic unicast MAC via QCA 0xFC14 if NVM lacked Tag 2 */
+			uint8_t mac_le[6];
 			for (unsigned i = 0; i < 6u; i++) {
 				mac_le[i] = derived[5u - i];
 			}
@@ -3631,7 +4008,8 @@ sysctl_nx789j_bt_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
 	static const char *const state_names[5] = { "idle", "probing", "ready", "off", "error" };
 	char buf[1024];
 	size_t pos = 0;
-	uint32_t supp_p = 0, ref_cnt = 0;
+	uint32_t supp_p = 0, ref_cnt = 0, adv_cnt = 0, inq_cnt = 0, inq_comp = 0;
+	uint32_t h4_ok = 0, h4_resync = 0;
 	uint16_t ref_op = 0;
 	uint8_t ref_st = 0;
 
@@ -3641,6 +4019,11 @@ sysctl_nx789j_bt_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
 	ref_cnt = g_h4_rx_filter.refused_cnt;
 	ref_op = g_h4_rx_filter.last_refused_op;
 	ref_st = g_h4_rx_filter.last_refused_st;
+	adv_cnt = g_h4_rx_filter.le_adv_evts;
+	inq_cnt = g_h4_rx_filter.inq_evts;
+	inq_comp = g_h4_rx_filter.inq_comp_evts;
+	h4_ok = g_h4_rx_asm.frames_ok;
+	h4_resync = g_h4_rx_asm.resync_drops;
 	lck_mtx_unlock(&g_h4_lock);
 
 	const char *st_s = (g_bt.state <= REDWOOD_BT_STATE_ERROR) ? state_names[g_bt.state] : "unk";
@@ -3653,7 +4036,7 @@ sysctl_nx789j_bt_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
 	    "hci(rst=%u,ver=%u,rev=%#x,lmp=%u,mfg=%#06x,sub=%#x) "
 	    "bdaddr=%02x:%02x:%02x:%02x:%02x:%02x(ok=%u,def=%u,drv=%u) "
 	    "rx(tot=%u,lost=%u,ibs=%u) le(rep=%u,dev=%u) "
-	    "s3(en=%u,srv=%u,kctl=%u/%u,tx=%u/%uB,rx=%uB,vsc=%u,p18=%u,ref=%u/%#x:%#x) "
+	    "s3(en=%u,srv=%u,kctl=%u/%u,tx=%u/%uB,rx=%uB,vsc=%u,lp=%u,sc=%u/%u,iq=%u/%u,se=%u,adv=%u,inq=%u,h4=%u/%u,p18=%u,ref=%u/%#x:%#x) "
 	    "shared_rails_touched=%u",
 	    st_s, g_bt.last_mode, g_bt.last_err, g_bt.phase[0] ? g_bt.phase : "idle",
 	    g_bt.bten_found ? 1u : 0u, (unsigned)g_bt.bten_apid, (unsigned)g_bt.bten_owner,
@@ -3682,7 +4065,10 @@ sysctl_nx789j_bt_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
 	    g_bt.s3_enabled ? 1u : 0u, __atomic_load_n(&g_bt_serving, __ATOMIC_ACQUIRE),
 	    __atomic_load_n(&g_bt_kctl_up, __ATOMIC_ACQUIRE), g_bt.s3_kctl_conns,
 	    g_bt.s3_sk_tx_pkts, g_bt.s3_sk_tx_bytes, g_bt.s3_sk_rx_bytes,
-	    g_bt.s3_vsc_answered, supp_p, ref_cnt, (unsigned)ref_op, (unsigned)ref_st,
+	    g_bt.s3_vsc_answered, g_bt.s3_lpcore_vsc, g_bt.s3_scan_cmds,
+	    (unsigned)g_bt.s3_scan_enabled, g_bt.s3_inq_cmds, inq_comp,
+	    (unsigned)g_bt.s3_scan_en_mode, adv_cnt, inq_cnt, h4_ok, h4_resync,
+	    supp_p, ref_cnt, (unsigned)ref_op, (unsigned)ref_st,
 	    g_bt.shared_rails_touched);
 	if (g_bt.build_info[0] != '\0') {
 		pos = buf_append(buf, sizeof(buf), pos, " build=\"%s\"", g_bt.build_info);

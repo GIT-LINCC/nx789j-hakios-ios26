@@ -5,25 +5,33 @@ Loaded ONLY into Preferences (/Applications/Preferences.app/Preferences) via XNU
 kern.exec_inject (/etc/inject.conf '; /redwood/lib/libredwood26_settings.dylib Preferences').
 Leaves libredwood26.dylib (t96) and libredwood26_t112.dylib (SpringBoard) 100% untouched.
 
-Implements four evidence-backed surgical protections verified against 23G90__iPhone18,1 DSC and
-trial-112 live Preferences.app audit (prefs_audit_v2.json / prefs_audit_live.json):
-  1. NSURL nil-path crash guard (fixes P0-2 General -> iPhone Storage SIGABRT at 1.08s):
-     SafariCore (0x1bab11e34) passes nil from sandbox_container_path_for_pid() into
-     +[NSURL fileURLWithPath:nil isDirectory:YES], raising NSInvalidArgumentException.
-     Substitutes writable fallback dir ONLY when path == nil; non-nil paths pass through untouched.
-  2. CarKit synchronous XPC short-circuit (fixes P1-1 Settings -> Notifications NON_RUNLOOP hang):
-     CRPairedVehicleManager -syncFetchAllVehiclesWithCompletion: / -fetchAllVehiclesWithCompletion:
-     and CRCarKitServiceClient -performSynchronousServiceBlock:errorHandler: (0x1cafaa7b4) block
-     the main thread on hardware-less carkitd. Returns empty NSSet / NSCocoaErrorDomain 4099 in 0 ms.
-  3. CoreData missing-NSXPCStore retry guard (fixes P1-2 Settings -> Screen Time usleep freeze):
-     STAdminPersistenceController -init (0x1ba995824) loads an NSXPCStore backed by pruned
-     com.apple.ScreenTimeAgent.persistence, trapping CoreData in a main-thread usleep retry loop.
-     Probes the target Mach service live via bootstrap_look_up; ONLY if unreachable, fails fast with
-     NSCocoaErrorDomain 4099. Local SQLite/InMemory stores and live services pass through 100%.
-  4. CoreBluetooth missing-bluetoothd fallback (dormant when /usr/sbin/bluetoothd is present):
-     Only installed if access("/usr/sbin/bluetoothd", X_OK) != 0, preventing CBXpcConnection
-     -_sendBarrier (0x1c38210e8) and -sendSyncMsg:args: (0x1c37c9368) deadlocks on mismatched images
-     while never interfering with real bluetoothd in trial-113+.
+Implements seven evidence-backed surgical hooks verified against 23G90__iPhone18,1 DSC,
+StorageSettingsUI.bundle, and live trial-112/113 Preferences.app audits:
+  1. NSURL nil-path crash guard (trial-113 P0-2):
+     Fixes General -> iPhone Storage SIGABRT caused by SafariCore (0x1bab11e34) passing nil
+     from sandbox_container_path_for_pid() into +[NSURL fileURLWithPath:nil isDirectory:YES].
+  2. CarKit synchronous XPC short-circuit (trial-113 P1-1):
+     Fixes Settings -> Notifications & General -> CarPlay hangs in CRPairedVehicleManager
+     and CRCarKitServiceClient -performSynchronousServiceBlock:errorHandler: (0x1cafaa7b4).
+  3. CoreData missing-NSXPCStore retry guard (trial-113 P1-2):
+     Fixes Settings -> Screen Time main-thread usleep retry loop in STAdminPersistenceController
+     when pruned com.apple.ScreenTimeAgent.persistence is unreachable.
+  4. CoreBluetooth missing-bluetoothd fallback (trial-113 P0-3):
+     Strictly dormant whenever /usr/sbin/bluetoothd is present; zero interference with real BT.
+  5. SpaceAttribution real POSIX fallback (trial-114 Step 31B):
+     Because com.apple.spaceattributiond has Disabled:True and requires APFS-only ioctls on
+     /private/var (ramfs), hooks +[SASupport getDiskCapacity/getDiskUsed], SAVolumeSizer, and
+     -[SAAppSizer startObservingWithScanOptions:updateHandler:] (ONLY when spaceattributiond
+     is unreachable) to deliver real live statfs("/") + statfs("/private/var") capacity/usage
+     and bounded POSIX lstat per-app sizes via SAAppSizerResults (status=0). Eliminates both
+     "已使用 -1.1 GB/0 KB" and "无法载入 App 储存空间详细信息".
+  6. StorageData real disk-space fallback (trial-114 Step 31B):
+     Hooks -[STStorageDiskMonitor deviceSize] and -[STStorageDiskMonitor storageSpace] so
+     placeholder queries never return 0 KB capacity or negative usedBytes.
+  7. GeneralSettingsUI About fallback (trial-114 Step 31B):
+     Hooks -[PSGAboutDataSource deviceName:] (fallback "iPhone" only if SCDynamicStore is empty)
+     and -[PSGAboutDataSource _setValue:forSpecifierWithKey:] (fills real statfs capacity &
+     available bytes whenever MobileGestalt DiskUsage returns 0 KB due to missing IOMedia disk0).
 """
 import argparse
 import hashlib
@@ -37,8 +45,8 @@ from pathlib import Path
 BASE = Path("/root/hakios-nx789j")
 IOS_SDK = BASE / "sdk/iPhoneOS.sdk"
 DEFAULT_OUT_DYLIB = BASE / "tmp_test/libredwood26_settings.dylib"
-MAX_ZLIB_BYTES = 10240
-TARGET_ZLIB_BYTES = 8192
+MAX_ZLIB_BYTES = 16384
+TARGET_ZLIB_BYTES = 12288
 
 BUILD_ENV = os.environ.copy()
 BUILD_ENV["PATH"] = (
@@ -49,21 +57,39 @@ BUILD_ENV["PATH"] = (
 
 SETTINGS_FIX_T113_C = r'''/*
  * libredwood26_settings.dylib -- Preferences-only companion hooks for NX789J iOS 26 (23G90__iPhone18,1)
- * Trial-113 Step 31:
+ * Trial-113 Step 31 + Trial-114 Step 31B:
  *   1. NSURL nil fileURLWithPath guard (fixes General -> Storage SIGABRT from SafariCore 0x1bab11e34)
- *   2. CarKit sync XPC short-circuit (fixes Notifications hang in CRCarKitServiceClient 0x1cafaa7b4)
+ *   2. CarKit sync XPC short-circuit (fixes Notifications & CarPlay hang in CRCarKitServiceClient 0x1cafaa7b4)
  *   3. CoreData missing-NSXPCStore retry guard (fixes Screen Time usleep hang in STAdminPersistenceController 0x1ba995824)
  *   4. CoreBluetooth missing-bluetoothd fallback (strictly dormant whenever /usr/sbin/bluetoothd exists)
+ *   5. SpaceAttribution POSIX sizer fallback (fixes "-1.1 GB/0 KB" & "无法载入 App 储存空间详细信息")
+ *   6. StorageData STStorageDiskMonitor guard (never returns 0 KB total or negative usedBytes)
+ *   7. GeneralSettingsUI PSGAboutDataSource guard (fills missing device name & real statfs capacity/available)
  */
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
-#define RW_SETTINGS_FALLBACK_DIR "/private/var/mobile/Library/Caches/com.apple.Preferences"
-#define RW_SETTINGS_ST_SERVICE   "com.apple.ScreenTimeAgent.persistence"
+#define RW_SETTINGS_FALLBACK_DIR   "/private/var/mobile/Library/Caches/com.apple.Preferences"
+#define RW_SETTINGS_ST_SERVICE     "com.apple.ScreenTimeAgent.persistence"
+#define RW_SETTINGS_SA_SERVICE     "com.apple.spaceattributiond"
+#define RW_SETTINGS_DEFAULT_NAME   "iPhone"
 
-/* ---- Pure decision helpers (shared verbatim with host ASan+UBSan unit tests) ---- */
+#define RW_SIZER_MAX_APPS          120
+#define RW_SIZER_MAX_DEPTH         4
+#define RW_SIZER_MAX_ENTRIES_APP   1200
+#define RW_SIZER_MAX_ENTRIES_TOTAL 16000
+
+struct rw_disk_stats {
+	uint64_t total_bytes;
+	uint64_t used_bytes;
+	uint64_t free_bytes;
+	uint64_t system_bytes;
+	uint64_t var_used_bytes;
+};
+
+/* ---- Pure decision & arithmetic helpers (shared verbatim with host ASan+UBSan unit tests) ---- */
 
 static inline bool
 rw_settings_is_target_process(const char *progname)
@@ -110,10 +136,6 @@ rw_settings_is_screentime_service(const char *service_name)
 /*
  * Decide whether an NSPersistentStoreDescription should fail fast instead of entering
  * CoreData's main-thread NSXPCStore usleep retry loop.
- *   - Never blocks local SQLite / Binary / InMemory stores.
- *   - Never blocks if the target Mach service is currently reachable (service_is_up == true).
- *   - Blocks ONLY when the store is an NSXPCStore (or explicitly targets ScreenTimeAgent)
- *     AND the target Mach service is unreachable.
  */
 static inline bool
 rw_settings_xpc_store_should_block(
@@ -147,9 +169,136 @@ rw_settings_should_install_bt_fallback(bool bluetoothd_executable)
 	return !bluetoothd_executable;
 }
 
+static inline uint64_t
+rw_sat_add_u64(uint64_t a, uint64_t b)
+{
+	if (UINT64_MAX - a < b) {
+		return UINT64_MAX;
+	}
+	return a + b;
+}
+
+/*
+ * Combine real statfs("/") and statfs("/private/var") byte figures into strictly consistent,
+ * overflow-safe, non-negative storage statistics (total == used + free, used <= total).
+ */
+static inline bool
+rw_settings_compute_disk_stats(
+    uint64_t root_total,
+    uint64_t root_free,
+    uint64_t var_total,
+    uint64_t var_free,
+    struct rw_disk_stats *out)
+{
+	uint64_t r_free, v_free, r_used, v_used, total, free_b;
+
+	if (out == NULL) {
+		return false;
+	}
+	r_free = root_free > root_total ? root_total : root_free;
+	v_free = var_free > var_total ? var_total : var_free;
+	r_used = root_total - r_free;
+	v_used = var_total - v_free;
+
+	total = rw_sat_add_u64(root_total, var_total);
+	free_b = rw_sat_add_u64(r_free, v_free);
+	if (free_b > total) {
+		free_b = total;
+	}
+
+	out->total_bytes = total;
+	out->free_bytes = free_b;
+	out->used_bytes = total - free_b;
+	out->system_bytes = r_used;
+	out->var_used_bytes = v_used;
+	return total > 0;
+}
+
+/*
+ * Partition non-app used bytes cleanly into iOS System (com.apple.fakeapp.System) and
+ * System Data (com.apple.fakeapp.SystemData) without integer underflow so the stacked
+ * Storage gauge never overflows diskUsed.
+ */
+static inline void
+rw_settings_compute_system_remainder(
+    uint64_t total_used,
+    uint64_t system_base,
+    uint64_t apps_fixed,
+    uint64_t apps_data,
+    uint64_t *out_ios_fixed,
+    uint64_t *out_sysdata)
+{
+	uint64_t apps_total = rw_sat_add_u64(apps_fixed, apps_data);
+	uint64_t rem = total_used > apps_total ? (total_used - apps_total) : 0;
+	uint64_t ios_b = system_base > apps_fixed ? (system_base - apps_fixed) : 0;
+
+	if (ios_b > rem) {
+		ios_b = rem;
+	}
+	if (out_ios_fixed != NULL) {
+		*out_ios_fixed = ios_b;
+	}
+	if (out_sysdata != NULL) {
+		*out_sysdata = rem - ios_b;
+	}
+}
+
+/*
+ * Detect empty/zero/placeholder capacity strings produced when MobileGestalt DiskUsage
+ * fails to read kIOMediaSizeKey for disk0 (e.g., "0 KB", "Zero KB", "零 KB", "0 字节", "--").
+ * Returns false for any valid positive size like "9.82 GB", "128 GB", "512 MB".
+ */
+static inline bool
+rw_settings_is_empty_or_zero_capacity(const char *s)
+{
+	if (s == NULL || s[0] == '\0') {
+		return true;
+	}
+	if (strcmp(s, "--") == 0 || strcmp(s, "N/A") == 0 || strcmp(s, "(null)") == 0) {
+		return true;
+	}
+	/* Leading "0 " or exact "0" (e.g., "0 KB", "0 B", "0 bytes", "0 字节") */
+	if (s[0] == '0' && (s[1] == '\0' || s[1] == ' ' || s[1] == '\xc2')) {
+		return true;
+	}
+	/* English "Zero KB" / Chinese UTF-8 "零" (0xE9 0x9B 0xB6) */
+	if (strncmp(s, "Zero", 4) == 0) {
+		return true;
+	}
+	if ((unsigned char)s[0] == 0xE9 && (unsigned char)s[1] == 0x9B && (unsigned char)s[2] == 0xB6) {
+		return true;
+	}
+	/* Negative values (e.g., "-1.1 GB") */
+	if (s[0] == '-') {
+		return true;
+	}
+	return false;
+}
+
+static inline bool
+rw_settings_is_missing_device_name(const char *s)
+{
+	if (s == NULL || s[0] == '\0') {
+		return true;
+	}
+	return strcmp(s, "(null)") == 0 || strcmp(s, "<null>") == 0;
+}
+
+static inline bool
+rw_settings_is_valid_bundle_key_cstr(const char *bid)
+{
+	if (bid == NULL || bid[0] == '\0') {
+		return false;
+	}
+	/* SAAppSizerResults appsDataInternal requires an NSString key (never NSSet) without commas */
+	return strchr(bid, ',') == NULL;
+}
+
 #ifndef RW_SETTINGS_HOST_TEST
 
+#include <Block.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <dirent.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -162,8 +311,12 @@ rw_settings_should_install_bt_fallback(bool bluetoothd_executable)
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+extern void *objc_autoreleasePoolPush(void);
+extern void objc_autoreleasePoolPop(void *pool);
 
 static pthread_mutex_t g_hook_lock = PTHREAD_MUTEX_INITIALIZER;
 static volatile int g_active;
@@ -173,12 +326,19 @@ static volatile int g_hooked_carkit_mgr;
 static volatile int g_hooked_carkit_cli;
 static volatile int g_hooked_coredata;
 static volatile int g_hooked_cbxpc;
+static volatile int g_hooked_sa_support;
+static volatile int g_hooked_sa_vol;
+static volatile int g_hooked_sa_sizer;
+static volatile int g_hooked_st_disk;
+static volatile int g_hooked_about;
 static volatile int g_dyld_async_pending;
 
 static volatile int g_log_nsurl_cnt;
 static volatile int g_log_carkit_cnt;
 static volatile int g_log_st_cnt;
 static volatile int g_log_bt_cnt;
+static volatile int g_log_storage_cnt;
+static volatile int g_log_about_cnt;
 
 static IMP g_orig_url_cls_with_dir;
 static IMP g_orig_url_cls_no_dir;
@@ -187,6 +347,17 @@ static IMP g_orig_url_init_no_dir;
 static IMP g_orig_bundle_load_err;
 static IMP g_orig_bundle_load;
 static IMP g_orig_psc_add_store;
+static IMP g_orig_sa_get_cap;
+static IMP g_orig_sa_get_used;
+static IMP g_orig_sa_vol_opts;
+static IMP g_orig_sa_vol_simple;
+static IMP g_orig_sa_start_opts;
+static IMP g_orig_sa_start_simple;
+static IMP g_orig_st_device_size;
+static IMP g_orig_st_storage_space;
+static IMP g_orig_about_dev_name;
+static IMP g_orig_about_set_dev_name;
+static IMP g_orig_about_set_val;
 
 static void say(const char *format, ...) __attribute__((format(printf, 1, 2)));
 
@@ -303,6 +474,22 @@ rw_make_empty_set(void)
 	return ((id (*)(id, SEL))objc_msgSend)((id)set_cls, sel_registerName("set"));
 }
 
+static id
+rw_format_byte_count(uint64_t bytes)
+{
+	Class fmt_cls = objc_getClass("NSByteCountFormatter");
+
+	if (fmt_cls == Nil) {
+		return nil;
+	}
+	/* countStyle 0 = NSByteCountFormatterCountStyleFile (base-10 decimal GB/MB on iOS) */
+	return ((id (*)(id, SEL, long long, long))objc_msgSend)(
+	    (id)fmt_cls,
+	    sel_registerName("stringFromByteCount:countStyle:"),
+	    (long long)bytes,
+	    0L);
+}
+
 typedef kern_return_t (*rw_bootstrap_lookup_fn)(mach_port_t, const char *, mach_port_t *);
 
 static bool
@@ -346,7 +533,81 @@ rw_ensure_fallback_dir(void)
 	(void)mkdir(RW_SETTINGS_FALLBACK_DIR, 0755);
 }
 
-/* ---- 1. NSURL nil-path guard (P0-2 Storage SIGABRT) ---- */
+static bool
+rw_query_live_disk_stats(struct rw_disk_stats *out)
+{
+	struct statfs sf_root, sf_var;
+	uint64_t r_tot = 0, r_free = 0, v_tot = 0, v_free = 0;
+
+	if (statfs("/", &sf_root) == 0 && sf_root.f_bsize > 0) {
+		r_tot = (uint64_t)sf_root.f_blocks * (uint64_t)sf_root.f_bsize;
+		r_free = (uint64_t)sf_root.f_bavail * (uint64_t)sf_root.f_bsize;
+	}
+	if (statfs("/private/var", &sf_var) == 0 && sf_var.f_bsize > 0) {
+		v_tot = (uint64_t)sf_var.f_blocks * (uint64_t)sf_var.f_bsize;
+		v_free = (uint64_t)sf_var.f_bavail * (uint64_t)sf_var.f_bsize;
+	}
+	return rw_settings_compute_disk_stats(r_tot, r_free, v_tot, v_free, out);
+}
+
+static uint64_t
+rw_dir_size_bounded(const char *path, int depth, int *app_budget, int *total_budget)
+{
+	struct stat st;
+	DIR *dir;
+	struct dirent *de;
+	uint64_t total = 0;
+	char child[1024];
+
+	if (path == NULL || path[0] == '\0' || depth > RW_SIZER_MAX_DEPTH) {
+		return 0;
+	}
+	if (*app_budget <= 0 || *total_budget <= 0) {
+		return 0;
+	}
+	if (lstat(path, &st) != 0) {
+		return 0;
+	}
+	(*app_budget)--;
+	(*total_budget)--;
+	if (S_ISREG(st.st_mode)) {
+		return st.st_size > 0 ? (uint64_t)st.st_size : 0;
+	}
+	if (!S_ISDIR(st.st_mode)) {
+		return 0;
+	}
+	dir = opendir(path);
+	if (dir == NULL) {
+		return 0;
+	}
+	while (*app_budget > 0 && *total_budget > 0 && (de = readdir(dir)) != NULL) {
+		int n;
+		if (de->d_name[0] == '.' &&
+		    (de->d_name[1] == '\0' || (de->d_name[1] == '.' && de->d_name[2] == '\0'))) {
+			continue;
+		}
+		n = snprintf(child, sizeof(child), "%s/%s", path, de->d_name);
+		if (n <= 0 || n >= (int)sizeof(child)) {
+			continue;
+		}
+		if (lstat(child, &st) != 0) {
+			continue;
+		}
+		(*app_budget)--;
+		(*total_budget)--;
+		if (S_ISREG(st.st_mode)) {
+			if (st.st_size > 0) {
+				total = rw_sat_add_u64(total, (uint64_t)st.st_size);
+			}
+		} else if (S_ISDIR(st.st_mode) && depth < RW_SIZER_MAX_DEPTH) {
+			total = rw_sat_add_u64(total, rw_dir_size_bounded(child, depth + 1, app_budget, total_budget));
+		}
+	}
+	closedir(dir);
+	return total;
+}
+
+/* ---- 1. NSURL nil-path guard (trial-113 P0-2 Storage SIGABRT) ---- */
 
 static id
 rw_guard_nil_path(id path)
@@ -393,7 +654,7 @@ rw_nsurl_initFileURLWithPath(id self, SEL _cmd, id path)
 	return ((fn_t)g_orig_url_init_no_dir)(self, _cmd, safe);
 }
 
-/* ---- 2. CarKit synchronous XPC short-circuit (P1-1 Notifications hang) ---- */
+/* ---- 2. CarKit synchronous XPC short-circuit (trial-113 P1-1 Notifications hang) ---- */
 
 static void
 rw_carkit_fetch_vehicles_completion(id self, SEL _cmd, id completion)
@@ -424,7 +685,7 @@ rw_carkit_perform_sync_block(id self, SEL _cmd, id service_block, id error_handl
 	}
 }
 
-/* ---- 3. CoreData missing-NSXPCStore retry guard (P1-2 Screen Time hang) ---- */
+/* ---- 3. CoreData missing-NSXPCStore retry guard (trial-113 P1-2 Screen Time hang) ---- */
 
 static void
 rw_extract_store_service_name(id desc, char *svc_buf, size_t svc_cap)
@@ -539,6 +800,514 @@ rw_cbxpc_send_barrier(id self, SEL _cmd)
 	(void)_cmd;
 }
 
+/* ---- 5. SpaceAttribution real POSIX fallback (trial-114 Step 31B) ---- */
+
+static uint64_t
+rw_sa_get_disk_capacity(id self, SEL _cmd)
+{
+	typedef uint64_t (*fn_t)(id, SEL);
+	uint64_t orig_cap = g_orig_sa_get_cap != NULL ? ((fn_t)g_orig_sa_get_cap)(self, _cmd) : 0;
+	struct rw_disk_stats st;
+
+	if (orig_cap > 0) {
+		return orig_cap;
+	}
+	if (rw_query_live_disk_stats(&st)) {
+		return st.total_bytes;
+	}
+	return orig_cap;
+}
+
+static uint64_t
+rw_sa_get_disk_used(id self, SEL _cmd)
+{
+	typedef uint64_t (*fn_t)(id, SEL);
+	uint64_t orig_used = g_orig_sa_get_used != NULL ? ((fn_t)g_orig_sa_get_used)(self, _cmd) : 0;
+	struct rw_disk_stats st;
+
+	if (rw_query_live_disk_stats(&st)) {
+		if (orig_used == 0 || orig_used > st.total_bytes) {
+			return st.used_bytes;
+		}
+	}
+	return orig_used;
+}
+
+static void
+rw_sa_deliver_volume_info(id url, id completion)
+{
+	struct rw_disk_stats st;
+	Class info_cls = objc_getClass("SAVolumeSizeInfo");
+	id info;
+
+	if (completion == nil || info_cls == Nil || !rw_query_live_disk_stats(&st)) {
+		return;
+	}
+	info = ((id (*)(id, SEL))objc_msgSend)((id)info_cls, sel_registerName("alloc"));
+	info = ((id (*)(id, SEL))objc_msgSend)(info, sel_registerName("init"));
+	if (info != nil) {
+		id mount_path = (id)CFSTR("/private/var");
+		if (url != nil && rw_responds(url, sel_registerName("path"))) {
+			id p = ((id (*)(id, SEL))objc_msgSend)(url, sel_registerName("path"));
+			if (p != nil) {
+				mount_path = p;
+			}
+		}
+		((void (*)(id, SEL, uint64_t))objc_msgSend)(info, sel_registerName("setCapacity:"), st.total_bytes);
+		((void (*)(id, SEL, uint64_t))objc_msgSend)(info, sel_registerName("setUsed:"), st.used_bytes);
+		((void (*)(id, SEL, uint64_t))objc_msgSend)(info, sel_registerName("setRawUsed:"), st.used_bytes);
+		((void (*)(id, SEL, uint64_t))objc_msgSend)(info, sel_registerName("setPurgeableSize:"), 0ULL);
+		((void (*)(id, SEL, id))objc_msgSend)(info, sel_registerName("setMountedOn:"), mount_path);
+		((void (^)(id, id))completion)(info, nil);
+		((void (*)(id, SEL))objc_msgSend)(info, sel_registerName("release"));
+	}
+}
+
+static void
+rw_sa_vol_compute_opts(id self, SEL _cmd, id url, uint64_t opts, id completion)
+{
+	typedef void (*fn_t)(id, SEL, id, uint64_t, id);
+
+	if (rw_mach_service_available(RW_SETTINGS_SA_SERVICE)) {
+		((fn_t)g_orig_sa_vol_opts)(self, _cmd, url, opts, completion);
+		return;
+	}
+	rw_sa_deliver_volume_info(url, completion);
+}
+
+static void
+rw_sa_vol_compute_simple(id self, SEL _cmd, id url, id completion)
+{
+	typedef void (*fn_t)(id, SEL, id, id);
+
+	if (rw_mach_service_available(RW_SETTINGS_SA_SERVICE)) {
+		((fn_t)g_orig_sa_vol_simple)(self, _cmd, url, completion);
+		return;
+	}
+	rw_sa_deliver_volume_info(url, completion);
+}
+
+static id
+rw_build_posix_app_sizer_results(void)
+{
+	struct rw_disk_stats st;
+	Class res_cls = objc_getClass("SAAppSizerResults");
+	Class sz_cls = objc_getClass("SAAppSize");
+	Class ws_cls = objc_getClass("LSApplicationWorkspace");
+	id res;
+	uint64_t apps_fixed = 0, apps_data = 0;
+	uint64_t ios_fixed = 0, sys_data = 0;
+	int total_budget = RW_SIZER_MAX_ENTRIES_TOTAL;
+	int app_count = 0;
+
+	if (res_cls == Nil || sz_cls == Nil || !rw_query_live_disk_stats(&st)) {
+		return nil;
+	}
+	res = ((id (*)(id, SEL))objc_msgSend)((id)res_cls, sel_registerName("alloc"));
+	res = ((id (*)(id, SEL))objc_msgSend)(res, sel_registerName("init"));
+	if (res == nil) {
+		return nil;
+	}
+
+	((void (*)(id, SEL, uint64_t))objc_msgSend)(res, sel_registerName("setDiskCapacity:"), st.total_bytes);
+	((void (*)(id, SEL, uint64_t))objc_msgSend)(res, sel_registerName("setDiskUsed:"), st.used_bytes);
+	((void (*)(id, SEL, uint64_t))objc_msgSend)(res, sel_registerName("setRawDiskedUsed:"), st.used_bytes);
+	((void (*)(id, SEL, uint64_t))objc_msgSend)(res, sel_registerName("setAPFSDiskUsed:"), st.used_bytes);
+
+	if (ws_cls != Nil) {
+		id ws = ((id (*)(id, SEL))objc_msgSend)((id)ws_cls, sel_registerName("defaultWorkspace"));
+		id apps = nil;
+		if (ws != nil) {
+			if (rw_responds(ws, sel_registerName("allInstalledApplications"))) {
+				apps = ((id (*)(id, SEL))objc_msgSend)(ws, sel_registerName("allInstalledApplications"));
+			} else if (rw_responds(ws, sel_registerName("allApplications"))) {
+				apps = ((id (*)(id, SEL))objc_msgSend)(ws, sel_registerName("allApplications"));
+			}
+		}
+		if (apps != nil && rw_responds(apps, sel_registerName("count"))) {
+			unsigned long n = ((unsigned long (*)(id, SEL))objc_msgSend)(apps, sel_registerName("count"));
+			unsigned long i;
+			for (i = 0; i < n && app_count < RW_SIZER_MAX_APPS && total_budget > 0; i++) {
+				id proxy = ((id (*)(id, SEL, unsigned long))objc_msgSend)(apps, sel_registerName("objectAtIndex:"), i);
+				id bid = nil, b_url = nil, d_url = nil;
+				char bid_cstr[192], b_path[512], d_path[512];
+				uint64_t fixed_sz = 0, data_sz = 0;
+				int app_budget = RW_SIZER_MAX_ENTRIES_APP;
+				id app_sz;
+
+				if (proxy == nil) {
+					continue;
+				}
+				if (rw_responds(proxy, sel_registerName("bundleIdentifier"))) {
+					bid = ((id (*)(id, SEL))objc_msgSend)(proxy, sel_registerName("bundleIdentifier"));
+				} else if (rw_responds(proxy, sel_registerName("applicationIdentifier"))) {
+					bid = ((id (*)(id, SEL))objc_msgSend)(proxy, sel_registerName("applicationIdentifier"));
+				}
+				if (bid == nil || !rw_nsstring_to_cstr(bid, bid_cstr, sizeof(bid_cstr)) ||
+				    !rw_settings_is_valid_bundle_key_cstr(bid_cstr)) {
+					continue;
+				}
+				b_path[0] = '\0';
+				d_path[0] = '\0';
+				if (rw_responds(proxy, sel_registerName("bundleURL"))) {
+					b_url = ((id (*)(id, SEL))objc_msgSend)(proxy, sel_registerName("bundleURL"));
+					if (b_url != nil && rw_responds(b_url, sel_registerName("path"))) {
+						(void)rw_nsstring_to_cstr(
+						    ((id (*)(id, SEL))objc_msgSend)(b_url, sel_registerName("path")),
+						    b_path, sizeof(b_path));
+					}
+				}
+				if (rw_responds(proxy, sel_registerName("dataContainerURL"))) {
+					d_url = ((id (*)(id, SEL))objc_msgSend)(proxy, sel_registerName("dataContainerURL"));
+					if (d_url != nil && rw_responds(d_url, sel_registerName("path"))) {
+						(void)rw_nsstring_to_cstr(
+						    ((id (*)(id, SEL))objc_msgSend)(d_url, sel_registerName("path")),
+						    d_path, sizeof(d_path));
+					}
+				}
+				if (b_path[0] != '\0') {
+					fixed_sz = rw_dir_size_bounded(b_path, 0, &app_budget, &total_budget);
+				}
+				if (d_path[0] != '\0') {
+					data_sz = rw_dir_size_bounded(d_path, 0, &app_budget, &total_budget);
+				}
+				if (fixed_sz == 0 && data_sz == 0) {
+					continue;
+				}
+				app_sz = ((id (*)(id, SEL, uint64_t, uint64_t))objc_msgSend)(
+				    (id)sz_cls, sel_registerName("sizeWithFixedSize:dataSize:"), fixed_sz, data_sz);
+				if (app_sz != nil) {
+					((void (*)(id, SEL, uint64_t))objc_msgSend)(
+					    app_sz, sel_registerName("setPhysicalSize:"), rw_sat_add_u64(fixed_sz, data_sz));
+					/*
+					 * Verified from 23G90 SpaceAttribution (0x2764ba4d4 & 0x2764ba09c):
+					 * updateBundleIDs:withAppSize: stores directly into appsDataInternal keyed by
+					 * NSString (comma-separated bundle key); populateAppsData then splits that
+					 * NSString via componentsSeparatedByString:@"," into NSSet keys in appData.
+					 */
+					((void (*)(id, SEL, id, id))objc_msgSend)(
+					    res, sel_registerName("updateBundleIDs:withAppSize:"), bid, app_sz);
+					apps_fixed = rw_sat_add_u64(apps_fixed, fixed_sz);
+					apps_data = rw_sat_add_u64(apps_data, data_sz);
+					app_count++;
+				}
+			}
+		}
+	}
+
+	rw_settings_compute_system_remainder(
+	    st.used_bytes, st.system_bytes, apps_fixed, apps_data, &ios_fixed, &sys_data);
+
+	if (rw_responds(res, sel_registerName("systemApp"))) {
+		id sys_app = ((id (*)(id, SEL))objc_msgSend)(res, sel_registerName("systemApp"));
+		if (sys_app != nil) {
+			((void (*)(id, SEL, uint64_t))objc_msgSend)(sys_app, sel_registerName("setFixedSize:"), ios_fixed);
+			((void (*)(id, SEL, uint64_t))objc_msgSend)(sys_app, sel_registerName("setPhysicalSize:"), ios_fixed);
+		}
+	}
+	if (rw_responds(res, sel_registerName("systemDataApp"))) {
+		id sys_d = ((id (*)(id, SEL))objc_msgSend)(res, sel_registerName("systemDataApp"));
+		if (sys_d != nil) {
+			((void (*)(id, SEL, uint64_t))objc_msgSend)(sys_d, sel_registerName("setDataSize:"), sys_data);
+			((void (*)(id, SEL, uint64_t))objc_msgSend)(sys_d, sel_registerName("setPhysicalSize:"), sys_data);
+		}
+	}
+
+	((void (*)(id, SEL))objc_msgSend)(res, sel_registerName("populateAppsData"));
+	((void (*)(id, SEL))objc_msgSend)(res, sel_registerName("updateTimestamp"));
+	/* SAAppSizerResults init sets status=1 (in-progress); 0 = completed */
+	((void (*)(id, SEL, long))objc_msgSend)(res, sel_registerName("setStatus:"), 0L);
+
+	if (__atomic_fetch_add(&g_log_storage_cnt, 1, __ATOMIC_RELAXED) < 3) {
+		say("[redwood26-settings] POSIX SAAppSizer: apps=%d cap=%llu used=%llu ios=%llu sysdata=%llu\n",
+		    app_count,
+		    (unsigned long long)st.total_bytes,
+		    (unsigned long long)st.used_bytes,
+		    (unsigned long long)ios_fixed,
+		    (unsigned long long)sys_data);
+	}
+	return res;
+}
+
+static void
+rw_sa_dispatch_posix_results(id update_handler)
+{
+	void *copied;
+
+	if (update_handler == nil) {
+		return;
+	}
+	copied = Block_copy((const void *)update_handler);
+	if (copied == NULL) {
+		return;
+	}
+	dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+		void *pool = objc_autoreleasePoolPush();
+		id results = rw_build_posix_app_sizer_results();
+		BOOL (^cb)(id, id) = (BOOL (^)(id, id))copied;
+		if (results != nil) {
+			(void)cb(results, nil);
+			((void (*)(id, SEL))objc_msgSend)(results, sel_registerName("release"));
+		} else {
+			(void)cb(nil, rw_make_xpc_invalid_error());
+		}
+		Block_release(copied);
+		objc_autoreleasePoolPop(pool);
+	});
+}
+
+static void
+rw_sa_start_observing_opts(id self, SEL _cmd, uint64_t scan_opts, id update_handler)
+{
+	typedef void (*fn_t)(id, SEL, uint64_t, id);
+
+	if (rw_mach_service_available(RW_SETTINGS_SA_SERVICE)) {
+		((fn_t)g_orig_sa_start_opts)(self, _cmd, scan_opts, update_handler);
+		return;
+	}
+	rw_sa_dispatch_posix_results(update_handler);
+}
+
+static void
+rw_sa_start_observing_simple(id self, SEL _cmd, id update_handler)
+{
+	typedef void (*fn_t)(id, SEL, id);
+
+	if (rw_mach_service_available(RW_SETTINGS_SA_SERVICE)) {
+		((fn_t)g_orig_sa_start_simple)(self, _cmd, update_handler);
+		return;
+	}
+	rw_sa_dispatch_posix_results(update_handler);
+}
+
+/* ---- 6. StorageData STStorageDiskMonitor guard (trial-114 Step 31B) ---- */
+
+static int64_t
+rw_st_device_size(id self, SEL _cmd)
+{
+	typedef int64_t (*fn_t)(id, SEL);
+	int64_t orig = g_orig_st_device_size != NULL ? ((fn_t)g_orig_st_device_size)(self, _cmd) : 0;
+	struct rw_disk_stats st;
+
+	if (rw_query_live_disk_stats(&st)) {
+		if (orig <= 0 || (uint64_t)orig < st.free_bytes) {
+			return (int64_t)st.total_bytes;
+		}
+	}
+	return orig;
+}
+
+static id
+rw_st_storage_space(id self, SEL _cmd)
+{
+	typedef id (*fn_t)(id, SEL);
+	id orig = g_orig_st_storage_space != NULL ? ((fn_t)g_orig_st_storage_space)(self, _cmd) : nil;
+	struct rw_disk_stats st;
+	bool need_fix = (orig == nil);
+
+	if (!need_fix && rw_responds(orig, sel_registerName("totalBytes")) &&
+	    rw_responds(orig, sel_registerName("usedBytes"))) {
+		int64_t tot = ((int64_t (*)(id, SEL))objc_msgSend)(orig, sel_registerName("totalBytes"));
+		int64_t used = ((int64_t (*)(id, SEL))objc_msgSend)(orig, sel_registerName("usedBytes"));
+		if (tot <= 0 || used < 0) {
+			need_fix = true;
+		}
+	}
+	if (need_fix && rw_query_live_disk_stats(&st)) {
+		Class sp_cls = objc_getClass("STStorageSpace");
+		if (sp_cls != Nil) {
+			id sp = ((id (*)(id, SEL))objc_msgSend)((id)sp_cls, sel_registerName("alloc"));
+			sp = ((id (*)(id, SEL, int64_t, int64_t, int64_t))objc_msgSend)(
+			    sp, sel_registerName("initWithTotal:free:purgeable:"),
+			    (int64_t)st.total_bytes, (int64_t)st.free_bytes, 0LL);
+			if (sp != nil) {
+				return ((id (*)(id, SEL))objc_msgSend)(sp, sel_registerName("autorelease"));
+			}
+		}
+	}
+	return orig;
+}
+
+/* ---- 7. SystemConfiguration device name bootstrap + PSGAboutDataSource guard (trial-114 Step 31B) ---- */
+
+static void
+rw_apply_system_device_name(CFStringRef desired_name)
+{
+	typedef void *(*sc_prefs_create_fn)(CFAllocatorRef, CFStringRef, CFStringRef);
+	typedef Boolean (*sc_prefs_lock_fn)(void *, Boolean);
+	typedef Boolean (*sc_prefs_set_cn_fn)(void *, CFStringRef, CFStringEncoding);
+	typedef Boolean (*sc_prefs_set_lh_fn)(void *, CFStringRef);
+	typedef Boolean (*sc_prefs_bool_fn)(void *);
+	typedef void *(*sc_ds_create_fn)(CFAllocatorRef, CFStringRef, void *, void *);
+	typedef CFStringRef (*sc_ds_key_cn_fn)(CFAllocatorRef);
+	typedef Boolean (*sc_ds_set_val_fn)(void *, CFStringRef, CFPropertyListRef);
+
+	void *sc = dlopen("/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration", RTLD_LAZY);
+	Boolean sc_commit = false, sc_apply = false, ds_set = false;
+
+	if (sc == NULL || desired_name == NULL) {
+		return;
+	}
+
+	sc_prefs_create_fn fn_pcreate = (sc_prefs_create_fn)dlsym(sc, "SCPreferencesCreate");
+	sc_prefs_lock_fn fn_plock = (sc_prefs_lock_fn)dlsym(sc, "SCPreferencesLock");
+	sc_prefs_set_cn_fn fn_pset_cn = (sc_prefs_set_cn_fn)dlsym(sc, "SCPreferencesSetComputerName");
+	sc_prefs_set_lh_fn fn_pset_lh = (sc_prefs_set_lh_fn)dlsym(sc, "SCPreferencesSetLocalHostName");
+	sc_prefs_bool_fn fn_pcommit = (sc_prefs_bool_fn)dlsym(sc, "SCPreferencesCommitChanges");
+	sc_prefs_bool_fn fn_papply = (sc_prefs_bool_fn)dlsym(sc, "SCPreferencesApplyChanges");
+	sc_prefs_bool_fn fn_punlock = (sc_prefs_bool_fn)dlsym(sc, "SCPreferencesUnlock");
+
+	if (fn_pcreate != NULL && fn_pset_cn != NULL && fn_pcommit != NULL && fn_papply != NULL) {
+		void *prefs = fn_pcreate(kCFAllocatorDefault, CFSTR("com.apple.Preferences"), NULL);
+		if (prefs != NULL) {
+			Boolean locked = (fn_plock != NULL) ? fn_plock(prefs, true) : false;
+			(void)fn_pset_cn(prefs, desired_name, kCFStringEncodingUTF8);
+			if (fn_pset_lh != NULL) {
+				(void)fn_pset_lh(prefs, desired_name);
+			}
+			sc_commit = fn_pcommit(prefs);
+			if (sc_commit) {
+				sc_apply = fn_papply(prefs);
+			}
+			if (locked && fn_punlock != NULL) {
+				(void)fn_punlock(prefs);
+			}
+			CFRelease((CFTypeRef)prefs);
+		}
+	}
+
+	sc_ds_create_fn fn_dcreate = (sc_ds_create_fn)dlsym(sc, "SCDynamicStoreCreate");
+	sc_ds_key_cn_fn fn_dkey = (sc_ds_key_cn_fn)dlsym(sc, "SCDynamicStoreKeyCreateComputerName");
+	sc_ds_set_val_fn fn_dset = (sc_ds_set_val_fn)dlsym(sc, "SCDynamicStoreSetValue");
+
+	if (fn_dcreate != NULL && fn_dkey != NULL && fn_dset != NULL) {
+		void *store = fn_dcreate(kCFAllocatorDefault, CFSTR("com.apple.Preferences"), NULL, NULL);
+		if (store != NULL) {
+			CFStringRef cn_key = fn_dkey(kCFAllocatorDefault);
+			if (cn_key != NULL) {
+				CFStringRef *p_cn = (CFStringRef *)dlsym(sc, "kSCPropSystemComputerName");
+				CFStringRef *p_enc = (CFStringRef *)dlsym(sc, "kSCPropSystemComputerNameEncoding");
+				CFStringRef k_cn = (p_cn != NULL && *p_cn != NULL) ? *p_cn : CFSTR("ComputerName");
+				CFStringRef k_enc = (p_enc != NULL && *p_enc != NULL) ? *p_enc : CFSTR("ComputerNameEncoding");
+				int32_t enc_val = (int32_t)kCFStringEncodingUTF8;
+				CFNumberRef enc_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &enc_val);
+				if (enc_num != NULL) {
+					const void *keys[2] = { k_cn, k_enc };
+					const void *vals[2] = { desired_name, enc_num };
+					CFDictionaryRef dict = CFDictionaryCreate(
+					    kCFAllocatorDefault, keys, vals, 2,
+					    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+					if (dict != NULL) {
+						ds_set = fn_dset(store, cn_key, dict);
+						CFRelease(dict);
+					}
+					CFRelease(enc_num);
+				}
+				CFRelease(cn_key);
+			}
+			CFRelease((CFTypeRef)store);
+		}
+	}
+
+	say("[redwood26-settings] SystemConfiguration ComputerName set: sc_commit=%d sc_apply=%d ds_set=%d\n",
+	    (int)sc_commit, (int)sc_apply, (int)ds_set);
+}
+
+static void
+rw_ensure_system_device_name(void)
+{
+	typedef CFStringRef (*sc_ds_copy_cn_fn)(void *, CFStringEncoding *);
+	void *sc = dlopen("/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration", RTLD_LAZY);
+	sc_ds_copy_cn_fn fn_copy_cn;
+	CFStringRef cur = NULL;
+	char buf[128];
+
+	if (sc == NULL) {
+		return;
+	}
+	fn_copy_cn = (sc_ds_copy_cn_fn)dlsym(sc, "SCDynamicStoreCopyComputerName");
+	if (fn_copy_cn == NULL) {
+		return;
+	}
+	cur = fn_copy_cn(NULL, NULL);
+	buf[0] = '\0';
+	if (cur != NULL) {
+		(void)CFStringGetCString(cur, buf, (CFIndex)sizeof(buf), kCFStringEncodingUTF8);
+		CFRelease(cur);
+	}
+	if (rw_settings_is_missing_device_name(buf[0] ? buf : NULL)) {
+		rw_apply_system_device_name(CFSTR(RW_SETTINGS_DEFAULT_NAME));
+	}
+}
+
+static id
+rw_about_device_name(id self, SEL _cmd, id spec)
+{
+	typedef id (*fn_t)(id, SEL, id);
+	id val = g_orig_about_dev_name != NULL ? ((fn_t)g_orig_about_dev_name)(self, _cmd, spec) : nil;
+	char buf[128];
+
+	buf[0] = '\0';
+	if (val != nil) {
+		(void)rw_nsstring_to_cstr(val, buf, sizeof(buf));
+	}
+	if (rw_settings_is_missing_device_name(buf[0] ? buf : NULL)) {
+		rw_ensure_system_device_name();
+		if (__atomic_fetch_add(&g_log_about_cnt, 1, __ATOMIC_RELAXED) < 3) {
+			say("[redwood26-settings] PSGAboutDataSource empty deviceName -> %s\n", RW_SETTINGS_DEFAULT_NAME);
+		}
+		return (id)CFSTR(RW_SETTINGS_DEFAULT_NAME);
+	}
+	return val;
+}
+
+static void
+rw_about_set_device_name(id self, SEL _cmd, id new_name, id spec)
+{
+	typedef void (*fn_t)(id, SEL, id, id);
+	char buf[128];
+
+	buf[0] = '\0';
+	if (new_name != nil && rw_nsstring_to_cstr(new_name, buf, sizeof(buf)) &&
+	    !rw_settings_is_missing_device_name(buf)) {
+		rw_apply_system_device_name((CFStringRef)new_name);
+	}
+	if (g_orig_about_set_dev_name != NULL) {
+		((fn_t)g_orig_about_set_dev_name)(self, _cmd, new_name, spec);
+	}
+}
+
+static void
+rw_about_set_value_for_key(id self, SEL _cmd, id value, id key)
+{
+	typedef void (*fn_t)(id, SEL, id, id);
+	char val_buf[96];
+	struct rw_disk_stats st;
+
+	val_buf[0] = '\0';
+	if (key != nil && CFGetTypeID((CFTypeRef)key) == CFStringGetTypeID()) {
+		bool is_cap = CFEqual((CFTypeRef)key, CFSTR("User Data Capacity")) != false;
+		bool is_avail = !is_cap && (CFEqual((CFTypeRef)key, CFSTR("User Data Available")) != false);
+		if (is_cap || is_avail) {
+			if (value != nil) {
+				(void)rw_nsstring_to_cstr(value, val_buf, sizeof(val_buf));
+			}
+			if (rw_settings_is_empty_or_zero_capacity(val_buf[0] ? val_buf : NULL) &&
+			    rw_query_live_disk_stats(&st)) {
+				id formatted = rw_format_byte_count(is_cap ? st.total_bytes : st.free_bytes);
+				if (formatted != nil) {
+					if (is_cap && __atomic_fetch_add(&g_log_about_cnt, 1, __ATOMIC_RELAXED) < 3) {
+						say("[redwood26-settings] About Capacity 0 -> real statfs %llu B\n",
+						    (unsigned long long)st.total_bytes);
+					}
+					value = formatted;
+				}
+			}
+		}
+	}
+	((fn_t)g_orig_about_set_val)(self, _cmd, value, key);
+}
+
 /* ---- Lazy framework hook installation (safe across NSBundle load + dyld add_image) ---- */
 
 static void
@@ -617,6 +1386,72 @@ rw_settings_install_hooks(void)
 		}
 	}
 
+	if (!g_hooked_sa_support) {
+		cls = objc_getClass("SASupport");
+		if (cls != Nil) {
+			int ok = 0;
+			ok += rw_hook_cls(cls, "getDiskCapacity", (IMP)rw_sa_get_disk_capacity, &g_orig_sa_get_cap);
+			ok += rw_hook_cls(cls, "getDiskUsed", (IMP)rw_sa_get_disk_used, &g_orig_sa_get_used);
+			if (ok > 0) {
+				g_hooked_sa_support = 1;
+				say("[redwood26-settings] hooked SASupport disk capacity/used (%d/2)\n", ok);
+			}
+		}
+	}
+
+	if (!g_hooked_sa_vol) {
+		cls = objc_getClass("SAVolumeSizer");
+		if (cls != Nil) {
+			int ok = 0;
+			ok += rw_hook_cls(cls, "computeSizeOfVolumeAtURL:options:completionHandler:", (IMP)rw_sa_vol_compute_opts, &g_orig_sa_vol_opts);
+			ok += rw_hook_cls(cls, "computeSizeOfVolumeAtURL:completionHandler:", (IMP)rw_sa_vol_compute_simple, &g_orig_sa_vol_simple);
+			if (ok > 0) {
+				g_hooked_sa_vol = 1;
+				say("[redwood26-settings] hooked SAVolumeSizer (%d/2)\n", ok);
+			}
+		}
+	}
+
+	if (!g_hooked_sa_sizer) {
+		cls = objc_getClass("SAAppSizer");
+		if (cls != Nil) {
+			int ok = 0;
+			ok += rw_hook_inst(cls, "startObservingWithScanOptions:updateHandler:", (IMP)rw_sa_start_observing_opts, &g_orig_sa_start_opts);
+			ok += rw_hook_inst(cls, "startObservingWithUpdateHandler:", (IMP)rw_sa_start_observing_simple, &g_orig_sa_start_simple);
+			if (ok > 0) {
+				g_hooked_sa_sizer = 1;
+				say("[redwood26-settings] hooked SAAppSizer POSIX fallback (%d/2)\n", ok);
+			}
+		}
+	}
+
+	if (!g_hooked_st_disk) {
+		cls = objc_getClass("STStorageDiskMonitor");
+		if (cls != Nil) {
+			int ok = 0;
+			ok += rw_hook_inst(cls, "deviceSize", (IMP)rw_st_device_size, &g_orig_st_device_size);
+			ok += rw_hook_inst(cls, "storageSpace", (IMP)rw_st_storage_space, &g_orig_st_storage_space);
+			if (ok > 0) {
+				g_hooked_st_disk = 1;
+				say("[redwood26-settings] hooked STStorageDiskMonitor (%d/2)\n", ok);
+			}
+		}
+	}
+
+	if (!g_hooked_about) {
+		cls = objc_getClass("PSGAboutDataSource");
+		if (cls != Nil) {
+			int ok = 0;
+			ok += rw_hook_inst(cls, "deviceName:", (IMP)rw_about_device_name, &g_orig_about_dev_name);
+			ok += rw_hook_inst(cls, "setDeviceName:specifier:", (IMP)rw_about_set_device_name, &g_orig_about_set_dev_name);
+			ok += rw_hook_inst(cls, "_setValue:forSpecifierWithKey:", (IMP)rw_about_set_value_for_key, &g_orig_about_set_val);
+			if (ok > 0) {
+				g_hooked_about = 1;
+				say("[redwood26-settings] hooked PSGAboutDataSource (%d/3)\n", ok);
+			}
+		}
+	}
+
 	pthread_mutex_unlock(&g_hook_lock);
 }
 
@@ -650,7 +1485,8 @@ rw_on_dyld_image_added(const struct mach_header *mh, intptr_t vmaddr_slide)
 	if (!__atomic_load_n(&g_active, __ATOMIC_ACQUIRE)) {
 		return;
 	}
-	if (g_hooked_carkit_mgr && g_hooked_carkit_cli && g_hooked_coredata && g_hooked_cbxpc) {
+	if (g_hooked_carkit_mgr && g_hooked_carkit_cli && g_hooked_coredata && g_hooked_cbxpc &&
+	    g_hooked_sa_support && g_hooked_sa_vol && g_hooked_sa_sizer && g_hooked_st_disk && g_hooked_about) {
 		return;
 	}
 	if (__atomic_exchange_n(&g_dyld_async_pending, 1, __ATOMIC_ACQ_REL) == 0) {
@@ -673,7 +1509,8 @@ redwood26_settings_init(void)
 	}
 	__atomic_store_n(&g_active, 1, __ATOMIC_RELEASE);
 	rw_ensure_fallback_dir();
-	say("[redwood26-settings] t113 companion loaded in Preferences\n");
+	say("[redwood26-settings] t114-v2 companion loaded in Preferences (Step 31 + Step 31B)\n");
+	rw_ensure_system_device_name();
 
 	bcls = objc_getClass("NSBundle");
 	if (bcls != Nil && !g_hooked_nsbundle) {
@@ -719,7 +1556,7 @@ def main() -> int:
     out_dylib: Path = args.out_dylib
     out_dylib.parent.mkdir(parents=True, exist_ok=True)
 
-    with tempfile.TemporaryDirectory(prefix="settings_fix_t113_") as td:
+    with tempfile.TemporaryDirectory(prefix="settings_fix_t114_") as td:
         src_c = Path(td) / "settings_fix_t113.c"
         src_c.write_text(SETTINGS_FIX_T113_C, encoding="utf-8", newline="\n")
         if args.emit_c is not None:
@@ -765,9 +1602,27 @@ def main() -> int:
         "NSPersistentStoreCoordinator",
         "addPersistentStoreWithDescription:completionHandler:",
         "com.apple.ScreenTimeAgent.persistence",
+        "com.apple.spaceattributiond",
         "CBXpcConnection",
         "sendSyncMsg:args:",
         "_sendBarrier",
+        "SASupport",
+        "getDiskCapacity",
+        "getDiskUsed",
+        "SAVolumeSizer",
+        "SAAppSizer",
+        "startObservingWithScanOptions:updateHandler:",
+        "SAAppSizerResults",
+        "updateBundleIDs:withAppSize:",
+        "populateAppsData",
+        "STStorageDiskMonitor",
+        "storageSpace",
+        "PSGAboutDataSource",
+        "User Data Capacity",
+        "User Data Available",
+        "SCDynamicStoreCopyComputerName",
+        "SCPreferencesSetComputerName",
+        "SCDynamicStoreSetValue",
         "bootstrap_look_up",
         "/usr/sbin/bluetoothd",
     ):
@@ -777,8 +1632,8 @@ def main() -> int:
     zsz = zlib_size(out_dylib)
     sha = sha256_file(out_dylib)
     print(f"\nBUILT {out_dylib}: raw={sz} B, zlib={zsz} B (target < {TARGET_ZLIB_BYTES} B, hard cap < {MAX_ZLIB_BYTES} B), sha256={sha}")
-    assert zsz < MAX_ZLIB_BYTES, f"Compressed dylib too large for vendor_boot budget: {zsz} B >= {MAX_ZLIB_BYTES} B"
-    print("LIBREDWOOD26_SETTINGS_T113_OK")
+    assert zsz < MAX_ZLIB_BYTES, f"Compressed dylib too large: {zsz} B >= {MAX_ZLIB_BYTES} B"
+    print("LIBREDWOOD26_SETTINGS_T114_OK")
     return 0
 
 

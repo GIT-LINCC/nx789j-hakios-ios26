@@ -101,17 +101,29 @@
 #define QCA_HCI_PKT_EVT                 0x04u
 #define QCA_HCI_PKT_ISO                 0x05u
 
+#define QCA_HCI_EVT_INQ_COMPLETE        0x01u
+#define QCA_HCI_EVT_INQ_RESULT          0x02u
 #define QCA_HCI_EVT_CMD_COMPLETE        0x0eu
 #define QCA_HCI_EVT_CMD_STATUS          0x0fu
+#define QCA_HCI_EVT_INQ_RSSI            0x22u
+#define QCA_HCI_EVT_EXT_INQ_RESULT      0x2fu
 #define QCA_HCI_EVT_LE_META             0x3eu
 #define QCA_HCI_EVT_VENDOR              0xffu
+
+#define QCA_HCI_LE_SUB_ADV_REPORT       0x02u
+#define QCA_HCI_LE_SUB_EXT_ADV_REPORT   0x0du
 
 #define QCA_IBS_SLEEP_IND               0xfeu
 #define QCA_IBS_WAKE_IND                0xfdu
 #define QCA_IBS_WAKE_ACK                0xfcu
 
+#define QCA_HCI_OP_INQUIRY              0x0401u
+#define QCA_HCI_OP_INQUIRY_CANCEL       0x0402u
 #define QCA_HCI_OP_SET_EVENT_MASK       0x0c01u
 #define QCA_HCI_OP_RESET                0x0c03u
+#define QCA_HCI_OP_WRITE_LOCAL_NAME     0x0c13u
+#define QCA_HCI_OP_WRITE_SCAN_ENABLE    0x0c1au
+#define QCA_HCI_OP_WRITE_INQ_MODE       0x0c45u
 #define QCA_HCI_OP_RD_DEF_ERR_DATA_RPT  0x0c5au
 #define QCA_HCI_OP_WR_DEF_ERR_DATA_RPT  0x0c5bu
 #define QCA_HCI_OP_READ_LOCAL_VER       0x1001u
@@ -119,6 +131,9 @@
 #define QCA_HCI_OP_READ_BD_ADDR         0x1009u
 #define QCA_HCI_OP_LE_SET_SCAN_PARAM    0x200bu
 #define QCA_HCI_OP_LE_SET_SCAN_ENABLE   0x200cu
+#define QCA_HCI_OP_LE_SET_EXT_SCAN_PRM  0x2041u
+#define QCA_HCI_OP_LE_SET_EXT_SCAN_ENA  0x2042u
+#define QCA_HCI_OP_LE_RD_PER_ADV_SZ     0x204au
 
 #define QCA_EDL_PATCH_CMD_OPCODE        0xfc00u
 #define QCA_PRE_SHUTDOWN_CMD_OPCODE     0xfc08u
@@ -210,6 +225,7 @@ struct redwood_bt_nvm_info {
 	uint32_t total_tags;
 	bool     patched_hci_tag;
 	bool     patched_ds_tag;
+	bool     patched_bdaddr_tag;
 	bool     has_bdaddr_tag;
 	uint8_t  nvm_bdaddr_le[6];
 	uint8_t  old_hci_flags;
@@ -220,12 +236,35 @@ struct redwood_bt_nvm_info {
 	uint8_t  new_ds_flags;
 };
 
-/* Stateful stream patcher for HCI Read Local Supported Commands (0x1002) */
+#define REDWOOD_BT_H4_MAX_FRAME         1100u
+
+/*
+ * Stage 3 UART -> H4 frame assembler (protected by g_h4_lock):
+ * Buffers partial UART RX bytes (critical at 115200 bps where a 43 B LE AdvReport
+ * takes 3.7 ms and a 257 B Extended Inquiry Result takes 22.3 ms) and commits ONLY
+ * complete H4 packets into g_h4_ring[], preventing synchronous synthetic VSC replies
+ * (bt_h4_push_synthetic) from ever splicing into the middle of an in-flight chip frame.
+ */
+struct redwood_bt_h4_rx_asm {
+	uint8_t  buf[REDWOOD_BT_H4_MAX_FRAME];
+	uint16_t have;
+	uint16_t expect;        /* 0 while idle or waiting for length header */
+	uint8_t  hdr_len;       /* 3=EVT, 4=SCO, 5=ACL/ISO */
+	uint32_t frames_ok;     /* complete H4 frames committed atomically */
+	uint32_t ibs_dropped;   /* QCA 0xFC/0xFD/0xFE dropped between frames */
+	uint32_t resync_drops;  /* unexpected non-H4 bytes or oversized frames dropped */
+};
+
+/* Stateful H4-frame-aware RX stream filter (0x1002 octet 18 patcher + telemetry observer) */
 struct redwood_bt_rx_filter_state {
 	uint8_t  supp_matched;
 	uint8_t  supp_after;
 	uint32_t supp_patched;
-	uint8_t  evt_state;     /* 0=idle, 1=have 0x04, 2=have code, 3=reading hdr/payload */
+	uint8_t  h4_type;       /* active H4 packet type (0=idle, 0x02/0x03/0x04/0x05) */
+	uint8_t  h4_hdr_need;   /* header bytes required after type byte */
+	uint8_t  h4_hdr_got;
+	uint8_t  h4_hdr[4];
+	uint16_t h4_pay_rem;    /* remaining payload bytes in active H4 frame */
 	uint8_t  evt_code;
 	uint8_t  evt_plen;
 	uint8_t  evt_idx;
@@ -233,6 +272,9 @@ struct redwood_bt_rx_filter_state {
 	uint32_t refused_cnt;
 	uint16_t last_refused_op;
 	uint8_t  last_refused_st;
+	uint32_t le_adv_evts;   /* LE Advertising / Extended Advertising Report events */
+	uint32_t inq_evts;      /* Classic Inquiry Result events (0x02/0x22/0x2f) */
+	uint32_t inq_comp_evts; /* Classic Inquiry Complete events (0x01) */
 };
 
 /* ---- Kernel lifecycle hooks (wired by bt-hook-t111.patch + bt-stage3-t112.patch) ---- */

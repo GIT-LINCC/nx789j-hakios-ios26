@@ -7,22 +7,31 @@
  *
  * Responsibilities:
  *   1. Ensure /private/var/mobile/Library/Preferences/com.apple.MobileBluetooth.debug.plist
- *      disables Apple Low-Power-Core LE scan (0xFDD7) so bluetoothd uses standard
- *      HCI LE scanning (0x200B/0x200C), matching superboyyy's verified btnolpcore=1.
+ *      uses the exact nested-dictionary schema expected by iOS 26 23G90 bluetoothd
+ *      (DebugPrefs::getBool @ 0x10005ee00 checks [CFPreferencesCopyAppValue(section)
+ *      isKindOfClass:[NSDictionary class]]) to disable all Apple-proprietary scan VSCs
+ *      (LowPowerCoreScan 0xFDD7, VSCScanParams, ScanCore, ScanEnhancements 0xFF3E/0xFF42,
+ *      AE Extended Scans) so bluetoothd scans via standard HCI LE 0x200B/0x200C +
+ *      0x3E/0x02 LE Advertising Reports. Also synchronizes mobile's cfprefsd cache
+ *      (via fork + setuid(501) + dlopen CoreFoundation) before answering bluetoothd,
+ *      upgrading any legacy flat plist restored from var_store.
  *   2. Listen on Mach service "com.apple.BlueTool" and reply to RunBuiltinScript /
  *      RunExternalScript / RunCommand with result=0, manufacturer=15 (Broadcom, so
  *      bluetoothd drives the UART H4 Skywalk transport whose VSCs redwood_bt.c shims).
- *   3. On "boot" / "init" / "reset" scripts, check hw.nx789j_bt_stats: if the kernel
- *      driver is idle/off, trigger hw.nx789j_bt_ctl=1 and wait (bounded <= 25 s) for
- *      state=ready before replying. Never touches s7i or shared Wi-Fi rails.
+ *   3. On "boot" / "init" / "reset" scripts, check hw.nx789j_bt_stats: respect
+ *      nx789j_bt=0 (s3(en=0)), wait cleanly for nx789j-bt-auto on state=idle/probing
+ *      (<= 40 s), and only trigger hw.nx789j_bt_ctl=1 when recovering state=off/error.
+ *      Never touches s7i or shared Wi-Fi rails, and never hardcodes a fake device name
+ *      (device name comes from SystemConfiguration/preferences.plist -> configd).
  *   4. Exit cleanly (<1 ms) on SIGTERM / SIGINT so orderly shutdown stays fast.
  *
- * Build (arm64e iOS 26 SDK):
+ * Build (arm64e iOS 26 SDK -- zero extra linker flags required):
  *   xnu-clang -arch arm64e -isysroot "$IOS_SDK" -Os -Wall -Wextra -Werror \
  *     -fblocks -o bluetool_nx789j userland/bluetool_nx789j.c
  *   codesign -f -s - bluetool_nx789j
  */
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -33,6 +42,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <xpc/xpc.h>
 
@@ -40,21 +50,87 @@
 extern xpc_connection_t bt_listen_on(const char *name, dispatch_queue_t queue, uint64_t flags)
     __asm__("_xpc_connection_create_mach_service");
 
+static const char kMobileBtDebugDomain[] = "com.apple.MobileBluetooth.debug";
 static const char kMobileBtDebugPlistPath[] =
     "/private/var/mobile/Library/Preferences/com.apple.MobileBluetooth.debug.plist";
+static const char kMobileBtDebugPlistTmpPath[] =
+    "/private/var/mobile/Library/Preferences/.com.apple.MobileBluetooth.debug.plist.tmp";
 
+/*
+ * Exact nested-dictionary schema verified against iOS 26 23G90 bluetoothd
+ * (DebugPrefs::getBool @ 0x10005ee00, initCoreStack @ 0x1005a41e0..0x1005a482c,
+ * LE_Scan @ 0x10008c38c..0x10008c470, ADV/MatchBuffers @ 0x1004a34a4..0x1004a40fc,
+ * AppleExtendedAdvertisingReport @ 0x1003d7e14..0x1003d7fec):
+ *   - AE.DisableExtScans = true                      -> forces standard 0x200B/0x200C
+ *   - LE.AppleExtendedAdvertisingReport = false      -> disables Apple enhanced adv reports
+ *   - LE.DisableADVBuffers = true                    -> disables HW ADV buffering (0x1004a34a4)
+ *   - LE.DisableMatchBuffers = true                  -> disables HW Match buffering (0x1004a3808)
+ *   - LowPowerCoreScan.DisableLowPowerCoreScan = true
+ *   - LowPowerCoreScan.DisableLowPowerCoreScanWithLimitedRSSIReading = true
+ *   - LowPowerCoreScan.DisableLEConnectionStatsV1 = true
+ *   - Scan.DisableMatchTableConfigV2 = true          -> disables 0xFFF0 MatchTableV2 (0x1004a3ec4)
+ *   - Scan.DisableMatchTableConfigV3 = true          -> disables MatchTableV3 (0x1004a4060)
+ *   - ScanCore.EnableScanCore = false                -> clears 0x100b56630
+ *   - ScanEnhancements.DisableScanEnhancements = true -> clears 0x100b5662d (0xFF3E/0xFF42)
+ *   - ScanEnhancements.DisableRemoveMultipleDupliateEntries = true
+ *   - ScanEnhancements.KeepDupFilterWhenScanEnable = true -> clears 0x100b56631
+ *   - VSCScanParams.DisableVSCScanParams = true      -> clears 0x100b5662b
+ */
 static const char kMobileBtDebugPlistXml[] =
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
     "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
     "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
     "<plist version=\"1.0\">\n"
     "<dict>\n"
-    "\t<key>DisableLowPowerCoreScan</key>\n"
-    "\t<true/>\n"
+    "\t<key>AE</key>\n"
+    "\t<dict>\n"
+    "\t\t<key>DisableExtScans</key>\n"
+    "\t\t<true/>\n"
+    "\t</dict>\n"
+    "\t<key>LE</key>\n"
+    "\t<dict>\n"
+    "\t\t<key>AppleExtendedAdvertisingReport</key>\n"
+    "\t\t<false/>\n"
+    "\t\t<key>DisableADVBuffers</key>\n"
+    "\t\t<true/>\n"
+    "\t\t<key>DisableMatchBuffers</key>\n"
+    "\t\t<true/>\n"
+    "\t</dict>\n"
     "\t<key>LowPowerCoreScan</key>\n"
-    "\t<false/>\n"
-    "\t<key>EnableScanCore</key>\n"
-    "\t<false/>\n"
+    "\t<dict>\n"
+    "\t\t<key>DisableLEConnectionStatsV1</key>\n"
+    "\t\t<true/>\n"
+    "\t\t<key>DisableLowPowerCoreScan</key>\n"
+    "\t\t<true/>\n"
+    "\t\t<key>DisableLowPowerCoreScanWithLimitedRSSIReading</key>\n"
+    "\t\t<true/>\n"
+    "\t</dict>\n"
+    "\t<key>Scan</key>\n"
+    "\t<dict>\n"
+    "\t\t<key>DisableMatchTableConfigV2</key>\n"
+    "\t\t<true/>\n"
+    "\t\t<key>DisableMatchTableConfigV3</key>\n"
+    "\t\t<true/>\n"
+    "\t</dict>\n"
+    "\t<key>ScanCore</key>\n"
+    "\t<dict>\n"
+    "\t\t<key>EnableScanCore</key>\n"
+    "\t\t<false/>\n"
+    "\t</dict>\n"
+    "\t<key>ScanEnhancements</key>\n"
+    "\t<dict>\n"
+    "\t\t<key>DisableRemoveMultipleDupliateEntries</key>\n"
+    "\t\t<true/>\n"
+    "\t\t<key>DisableScanEnhancements</key>\n"
+    "\t\t<true/>\n"
+    "\t\t<key>KeepDupFilterWhenScanEnable</key>\n"
+    "\t\t<true/>\n"
+    "\t</dict>\n"
+    "\t<key>VSCScanParams</key>\n"
+    "\t<dict>\n"
+    "\t\t<key>DisableVSCScanParams</key>\n"
+    "\t\t<true/>\n"
+    "\t</dict>\n"
     "</dict>\n"
     "</plist>\n";
 
@@ -67,27 +143,251 @@ on_term_signal(int sig __unused)
 	_exit(0);
 }
 
-static void
-ensure_lpcore_disabled_plist(void)
+/*
+ * Pure policy helper (shared with host unit tests):
+ * Returns true if the on-disk com.apple.MobileBluetooth.debug.plist content is
+ * missing, truncated, using the legacy flat-boolean schema, or missing the
+ * trial-114-v2 LE/Scan HW-offload disable dictionaries (e.g. restored from var_store).
+ */
+static bool
+bluetool_plist_needs_upgrade(const char *xml)
 {
-	struct stat st;
-	if (stat(kMobileBtDebugPlistPath, &st) == 0 && st.st_size > 0) {
-		return;
+	if (xml == NULL || xml[0] == '\0') {
+		return true;
 	}
-	int fd = open(kMobileBtDebugPlistPath, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-	if (fd < 0) {
-		fprintf(stderr, "bluetool: open(%s) failed: %s\n",
-		    kMobileBtDebugPlistPath, strerror(errno));
-		return;
+	if (strstr(xml, "<key>LowPowerCoreScan</key>") == NULL ||
+	    strstr(xml, "<key>DisableLowPowerCoreScan</key>") == NULL ||
+	    strstr(xml, "<key>DisableVSCScanParams</key>") == NULL ||
+	    strstr(xml, "<key>DisableScanEnhancements</key>") == NULL ||
+	    strstr(xml, "<key>DisableExtScans</key>") == NULL ||
+	    strstr(xml, "<key>KeepDupFilterWhenScanEnable</key>") == NULL ||
+	    strstr(xml, "<key>ScanCore</key>") == NULL ||
+	    strstr(xml, "<key>DisableADVBuffers</key>") == NULL ||
+	    strstr(xml, "<key>DisableMatchBuffers</key>") == NULL ||
+	    strstr(xml, "<key>AppleExtendedAdvertisingReport</key>") == NULL ||
+	    strstr(xml, "<key>DisableMatchTableConfigV2</key>") == NULL ||
+	    strstr(xml, "<key>DisableMatchTableConfigV3</key>") == NULL) {
+		return true;
 	}
-	size_t want = sizeof(kMobileBtDebugPlistXml) - 1u;
-	ssize_t wr = write(fd, kMobileBtDebugPlistXml, want);
-	(void)fchown(fd, 501, 501);
-	(void)fchmod(fd, 0600);
-	close(fd);
-	if (wr == (ssize_t)want) {
-		fprintf(stderr, "bluetool: installed MobileBluetooth.debug.plist (DisableLowPowerCoreScan=true)\n");
+	/* Reject legacy flat layout where <key>LowPowerCoreScan</key> was followed by <false/> */
+	const char *lp = strstr(xml, "<key>LowPowerCoreScan</key>");
+	const char *sub_dict = strstr(lp, "<dict>");
+	const char *sub_false = strstr(lp, "<false/>");
+	if (sub_dict == NULL || (sub_false != NULL && sub_false < sub_dict)) {
+		return true;
 	}
+	return false;
+}
+
+/*
+ * Synchronize mobile's (uid 501) running cfprefsd in-memory cache with the exact
+ * nested-dictionary schema via dlopen(CoreFoundation) in a short-lived uid-501 child.
+ * Zero extra link-time frameworks required; bounded <= 500 ms wait so startup never stalls.
+ */
+struct bt_cf_kv {
+	const char *key;
+	bool        val;
+};
+
+struct bt_cf_section {
+	const char           *section;
+	const struct bt_cf_kv *items;
+	size_t                count;
+};
+
+static bool
+bt_cf_sync_as_mobile_child(void)
+{
+	typedef const void *(*cf_str_fn)(const void *, const char *, uint32_t);
+	typedef const void *(*cf_dict_fn)(const void *, const void **, const void **,
+	    long, const void *, const void *);
+	typedef void (*cf_set_app_fn)(const void *, const void *, const void *);
+	typedef unsigned char (*cf_sync_app_fn)(const void *);
+	typedef void (*cf_rel_fn)(const void *);
+
+	static const struct bt_cf_kv ae_kv[] = {
+		{ "DisableExtScans", true },
+	};
+	static const struct bt_cf_kv le_kv[] = {
+		{ "AppleExtendedAdvertisingReport", false },
+		{ "DisableADVBuffers", true },
+		{ "DisableMatchBuffers", true },
+	};
+	static const struct bt_cf_kv lp_kv[] = {
+		{ "DisableLowPowerCoreScan", true },
+		{ "DisableLowPowerCoreScanWithLimitedRSSIReading", true },
+		{ "DisableLEConnectionStatsV1", true },
+	};
+	static const struct bt_cf_kv scan_kv[] = {
+		{ "DisableMatchTableConfigV2", true },
+		{ "DisableMatchTableConfigV3", true },
+	};
+	static const struct bt_cf_kv sc_kv[] = {
+		{ "EnableScanCore", false },
+	};
+	static const struct bt_cf_kv se_kv[] = {
+		{ "DisableScanEnhancements", true },
+		{ "DisableRemoveMultipleDupliateEntries", true },
+		{ "KeepDupFilterWhenScanEnable", true },
+	};
+	static const struct bt_cf_kv vsc_kv[] = {
+		{ "DisableVSCScanParams", true },
+	};
+	static const struct bt_cf_section sections[] = {
+		{ "AE", ae_kv, sizeof(ae_kv) / sizeof(ae_kv[0]) },
+		{ "LE", le_kv, sizeof(le_kv) / sizeof(le_kv[0]) },
+		{ "LowPowerCoreScan", lp_kv, sizeof(lp_kv) / sizeof(lp_kv[0]) },
+		{ "Scan", scan_kv, sizeof(scan_kv) / sizeof(scan_kv[0]) },
+		{ "ScanCore", sc_kv, sizeof(sc_kv) / sizeof(sc_kv[0]) },
+		{ "ScanEnhancements", se_kv, sizeof(se_kv) / sizeof(se_kv[0]) },
+		{ "VSCScanParams", vsc_kv, sizeof(vsc_kv) / sizeof(vsc_kv[0]) },
+	};
+	static const char *const legacy_flat_keys[] = {
+		"DisableLowPowerCoreScan",
+		"EnableScanCore",
+	};
+
+	void *cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", RTLD_LAZY);
+	if (cf == NULL) {
+		return false;
+	}
+	cf_str_fn p_str = (cf_str_fn)dlsym(cf, "CFStringCreateWithCString");
+	cf_dict_fn p_dict = (cf_dict_fn)dlsym(cf, "CFDictionaryCreate");
+	cf_set_app_fn p_set = (cf_set_app_fn)dlsym(cf, "CFPreferencesSetAppValue");
+	cf_sync_app_fn p_sync = (cf_sync_app_fn)dlsym(cf, "CFPreferencesAppSynchronize");
+	cf_rel_fn p_rel = (cf_rel_fn)dlsym(cf, "CFRelease");
+	const void *kcb = dlsym(cf, "kCFTypeDictionaryKeyCallBacks");
+	const void *vcb = dlsym(cf, "kCFTypeDictionaryValueCallBacks");
+	const void *const *p_true = (const void *const *)dlsym(cf, "kCFBooleanTrue");
+	const void *const *p_false = (const void *const *)dlsym(cf, "kCFBooleanFalse");
+
+	if (p_str == NULL || p_dict == NULL || p_set == NULL || p_sync == NULL ||
+	    p_rel == NULL || kcb == NULL || vcb == NULL || p_true == NULL || p_false == NULL) {
+		return false;
+	}
+	const uint32_t kUtf8 = 0x08000100u;
+	const void *domain = p_str(NULL, kMobileBtDebugDomain, kUtf8);
+	if (domain == NULL) {
+		return false;
+	}
+
+	/* Clear obsolete flat top-level keys from pre-trial-114 var_store */
+	for (size_t i = 0; i < sizeof(legacy_flat_keys) / sizeof(legacy_flat_keys[0]); i++) {
+		const void *k = p_str(NULL, legacy_flat_keys[i], kUtf8);
+		if (k != NULL) {
+			p_set(k, NULL, domain);
+			p_rel(k);
+		}
+	}
+
+	/* Write all 5 nested dictionaries expected by bluetoothd DebugPrefs::getBool */
+	for (size_t s = 0; s < sizeof(sections) / sizeof(sections[0]); s++) {
+		const void *keys[4];
+		const void *vals[4];
+		size_t n = sections[s].count;
+		if (n > 4u) {
+			n = 4u;
+		}
+		size_t built = 0;
+		for (size_t j = 0; j < n; j++) {
+			keys[j] = p_str(NULL, sections[s].items[j].key, kUtf8);
+			vals[j] = sections[s].items[j].val ? *p_true : *p_false;
+			if (keys[j] == NULL) {
+				break;
+			}
+			built++;
+		}
+		if (built == n) {
+			const void *sec_key = p_str(NULL, sections[s].section, kUtf8);
+			const void *dict = p_dict(NULL, keys, vals, (long)n, kcb, vcb);
+			if (sec_key != NULL && dict != NULL) {
+				p_set(sec_key, dict, domain);
+			}
+			if (dict != NULL) {
+				p_rel(dict);
+			}
+			if (sec_key != NULL) {
+				p_rel(sec_key);
+			}
+		}
+		for (size_t j = 0; j < built; j++) {
+			p_rel(keys[j]);
+		}
+	}
+
+	bool synced = p_sync(domain) != 0;
+	p_rel(domain);
+	return synced;
+}
+
+static bool
+sync_bt_debug_prefs_via_cfprefsd(void)
+{
+	pid_t pid = fork();
+	if (pid < 0) {
+		return false;
+	}
+	if (pid == 0) {
+		if (setgid(501) != 0 || setuid(501) != 0) {
+			_exit(2);
+		}
+		(void)setenv("HOME", "/private/var/mobile", 1);
+		_exit(bt_cf_sync_as_mobile_child() ? 0 : 1);
+	}
+	int status = 0;
+	for (unsigned i = 0; i < 50u; i++) {
+		pid_t r = waitpid(pid, &status, WNOHANG);
+		if (r == pid) {
+			return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+		}
+		if (r < 0) {
+			return false;
+		}
+		usleep(10000);
+	}
+	(void)kill(pid, SIGKILL);
+	(void)waitpid(pid, &status, 0);
+	return false;
+}
+
+static void
+ensure_bt_scan_debug_prefs(void)
+{
+	char cur[2048];
+	bool need_write = true;
+
+	int rfd = open(kMobileBtDebugPlistPath, O_RDONLY);
+	if (rfd >= 0) {
+		ssize_t got = read(rfd, cur, sizeof(cur) - 1u);
+		close(rfd);
+		if (got > 0) {
+			cur[got] = '\0';
+			need_write = bluetool_plist_needs_upgrade(cur);
+		}
+	}
+
+	if (need_write) {
+		int fd = open(kMobileBtDebugPlistTmpPath, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+		if (fd < 0) {
+			fprintf(stderr, "bluetool: open(%s) failed: %s\n",
+			    kMobileBtDebugPlistTmpPath, strerror(errno));
+		} else {
+			size_t want = sizeof(kMobileBtDebugPlistXml) - 1u;
+			ssize_t wr = write(fd, kMobileBtDebugPlistXml, want);
+			(void)fchown(fd, 501, 501);
+			(void)fchmod(fd, 0600);
+			close(fd);
+			if (wr == (ssize_t)want && rename(kMobileBtDebugPlistTmpPath, kMobileBtDebugPlistPath) == 0) {
+				fprintf(stderr, "bluetool: upgraded MobileBluetooth.debug.plist to nested-dict schema\n");
+			} else {
+				(void)unlink(kMobileBtDebugPlistTmpPath);
+			}
+		}
+	}
+
+	bool cf_ok = sync_bt_debug_prefs_via_cfprefsd();
+	fprintf(stderr, "bluetool: cfprefsd sync (uid=501, nested scan overrides) -> %s\n",
+	    cf_ok ? "ok" : "fallback-disk");
 }
 
 static bool
@@ -245,7 +545,7 @@ main(void)
 	(void)sigaction(SIGINT, &sa, NULL);
 
 	setvbuf(stderr, NULL, _IOLBF, 0);
-	ensure_lpcore_disabled_plist();
+	ensure_bt_scan_debug_prefs();
 
 	xpc_connection_t listener = bt_listen_on("com.apple.BlueTool", NULL,
 	    XPC_CONNECTION_MACH_SERVICE_LISTENER);

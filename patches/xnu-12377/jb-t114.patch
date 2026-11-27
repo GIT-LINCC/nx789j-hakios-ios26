@@ -1,0 +1,308 @@
+diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
+--- a/osfmk/arm64/locore.s
++++ b/osfmk/arm64/locore.s
+@@ -1093,6 +1093,18 @@
+ 	adrp	x24, EXT(pac_std_keys)@page
+ 	add		x24, x24, EXT(pac_std_keys)@pageoff
+ 	PAC_STD_LOAD_KEYS x24, x9, x10
++	/*
++	 * hakios/HAS_STD_PAC: returning to a pure arm64 (ARM_MACHINE_THREAD_DISABLE_USER_JOP)
++	 * EL0 thread clears SCTLR_EL1.{EnIA,EnIB,EnDA,EnDB}.  Restore all four bits here
++	 * before pacia x1, sp and any kernel C code execute.  arm64e EL0 threads keep EnIA=1
++	 * and skip the SCTLR_EL1 write on the hot path.
++	 */
++	mrs		x9, SCTLR_EL1
++	tbnz	x9, #SCTLR_PACIA_ENABLED_SHIFT, 8f
++	MOV64	x10, SCTLR_PAC_KEYS_ENABLED
++	orr		x9, x9, x10
++	msr		SCTLR_EL1, x9
++8:
+ 	isb	sy
+ 9:
+ 	/*
+@@ -2111,6 +2123,28 @@
+ Lskip_eret_isb:
+ #endif /* ERET_NEEDS_ISB */
+ 
++#if HAS_STD_PAC
++	/*
++	 * hakios/HAS_STD_PAC: pure arm64 (IMGPF_NOJOP) processes execute unsigned arm64 code
++	 * alongside arm64e dyld and dyld_shared_cache.  Clearing SCTLR_EL1.{EnIA,EnIB,EnDA,EnDB}
++	 * for EL0 turns arm64e PAC/AUT/BLRAA/RETAB into architectural NOPs / plain branches
++	 * (ARM DDI 0487), matching Apple silicon's JOP-disabled arm64 execution mode.
++	 * Executed after AUTH_THREAD_STATE_IN_X0 with DAIF masked; fleh_dispatch64 restores
++	 * all four bits on every EL0->EL1 entry.  arm64e threads and EL1 returns skip the write.
++	 */
++	ldr		w2, [x0, SS64_CPSR]
++	tbnz	w2, PSR64_MODE_EL_SHIFT, Lpac_std_eret_done
++	mrs		x1, TPIDR_EL1
++	ldr		w2, [x1, TH_ARM_MACHINE_FLAGS]
++	tbz		w2, #ARM_MACHINE_THREAD_DISABLE_USER_JOP_SHIFT, Lpac_std_eret_done
++	mrs		x2, SCTLR_EL1
++	MOV64	x3, SCTLR_PAC_KEYS_ENABLED
++	bic		x2, x2, x3
++	msr		SCTLR_EL1, x2
++	isb		sy
++Lpac_std_eret_done:
++#endif /* HAS_STD_PAC */
++
+ 	/* Restore arm_saved_state64 */
+ 
+ 	// Skip x0, x1 - we're using them
+diff --git a/osfmk/vm/vm_shared_region_internal.h b/osfmk/vm/vm_shared_region_internal.h
+--- a/osfmk/vm/vm_shared_region_internal.h
++++ b/osfmk/vm/vm_shared_region_internal.h
+@@ -40,7 +40,8 @@
+ 	vm_offset_t                   vaddr,
+ 	mach_vm_offset_t              uservaddr,
+ 	uint32_t                      pageIndex,
+-	uint64_t                      jop_key);
++	uint64_t                      jop_key,
++	bool                          sign_ptrs);
+ 
+ #endif /* MACH_KERNEL_PRIVATE */
+ 
+diff --git a/osfmk/vm/vm_protos_internal.h b/osfmk/vm/vm_protos_internal.h
+--- a/osfmk/vm/vm_protos_internal.h
++++ b/osfmk/vm/vm_protos_internal.h
+@@ -57,7 +57,8 @@
+ 	vm_object_t             backing_object,
+ 	vm_object_offset_t      backing_offset,
+ 	struct vm_shared_region_slide_info *slide_info,
+-	uint64_t                jop_key);
++	uint64_t                jop_key,
++	bool                    sign_ptrs);
+ 
+ extern uint64_t apple_protect_pager_purge_all(void);
+ extern uint64_t shared_region_pager_purge_all(void);
+@@ -68,7 +69,8 @@
+ 	vm_object_t             backing_object,
+ 	vm_object_offset_t      backing_offset,
+ 	struct vm_shared_region_slide_info *slide_info,
+-	uint64_t                jop_key);
++	uint64_t                jop_key,
++	bool                    sign_ptrs);
+ 
+ extern void shared_region_pager_match_task_key(memory_object_t memobj, task_t task);
+ #endif /* __has_feature(ptrauth_calls) */
+diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -1306,7 +1306,7 @@
+ 		 */
+ 		object = si->si_slide_object;
+ 		sr_pager = shared_region_pager_match(object, si->si_start, si,
+-		    use_ptr_auth ? task->jop_pid : 0);
++		    use_ptr_auth ? task->jop_pid : 0, (bool)use_ptr_auth);
+ 		if (sr_pager == MEMORY_OBJECT_NULL) {
+ 			printf("%s(): shared_region_pager_match() failed\n", __func__);
+ 			kr = KERN_FAILURE;
+@@ -2748,7 +2748,7 @@
+ 	 */
+ 
+ 	/* create a "shared_region" sliding pager */
+-	sr_pager = shared_region_pager_setup(VME_OBJECT(tmp_entry), VME_OFFSET(tmp_entry), si, 0);
++	sr_pager = shared_region_pager_setup(VME_OBJECT(tmp_entry), VME_OFFSET(tmp_entry), si, 0, false);
+ 	if (sr_pager == MEMORY_OBJECT_NULL) {
+ 		kr = KERN_RESOURCE_SHORTAGE;
+ 		goto done;
+@@ -3273,7 +3273,11 @@
+ #if !__has_feature(ptrauth_calls)
+ 	__unused
+ #endif /* !__has_feature(ptrauth_calls) */
+-	uint64_t jop_key)
++	uint64_t jop_key,
++#if !__has_feature(ptrauth_calls)
++	__unused
++#endif /* !__has_feature(ptrauth_calls) */
++	bool sign_ptrs)
+ {
+ 	vm_shared_region_slide_info_entry_v3_t s_info = &si->si_slide_info_entry->v3;
+ 	const uint32_t slide_amount = si->si_slide;
+@@ -3349,7 +3353,7 @@
+ 				discriminator = __builtin_ptrauth_blend_discriminator((void*)(((uintptr_t)uservaddr) + pageOffset), discriminator);
+ 			}
+ 
+-			if (si->si_ptrauth && !arm_user_jop_disabled()) {
++			if (sign_ptrs && si->si_ptrauth && !arm_user_jop_disabled()) {
+ #if CONFIG_SPTM
+ 				pmap_batch_sign_user_ptr(rebaseLocation, (void *)value, key, discriminator, jop_key);
+ #else /* CONFIG_SPTM */
+@@ -3502,7 +3506,11 @@
+ #if !__has_feature(ptrauth_calls)
+ 	__unused
+ #endif /* !__has_feature(ptrauth_calls) */
+-	uint64_t jop_key)
++	uint64_t jop_key,
++#if !__has_feature(ptrauth_calls)
++	__unused
++#endif /* !__has_feature(ptrauth_calls) */
++	bool sign_ptrs)
+ {
+ 	vm_shared_region_slide_info_entry_v5_t s_info = &si->si_slide_info_entry->v5;
+ 	const uint32_t slide_amount = si->si_slide;
+@@ -3568,7 +3576,7 @@
+ 				discriminator = __builtin_ptrauth_blend_discriminator((void*)(((uintptr_t)uservaddr) + pageOffset), discriminator);
+ 			}
+ 
+-			if (si->si_ptrauth && !arm_user_jop_disabled()) {
++			if (sign_ptrs && si->si_ptrauth && !arm_user_jop_disabled()) {
+ #if CONFIG_SPTM
+ 				pmap_batch_sign_user_ptr(rebaseLocation, (void *)value, key, discriminator, jop_key);
+ #else /* CONFIG_SPTM */
+@@ -3607,7 +3615,8 @@
+ 	vm_offset_t vaddr,
+ 	mach_vm_offset_t uservaddr,
+ 	uint32_t pageIndex,
+-	uint64_t jop_key)
++	uint64_t jop_key,
++	bool sign_ptrs)
+ {
+ 	switch (si->si_slide_info_entry->version) {
+ 	case 1:
+@@ -3615,11 +3624,11 @@
+ 	case 2:
+ 		return vm_shared_region_slide_page_v2(si, vaddr, pageIndex);
+ 	case 3:
+-		return vm_shared_region_slide_page_v3(si, vaddr, uservaddr, pageIndex, jop_key);
++		return vm_shared_region_slide_page_v3(si, vaddr, uservaddr, pageIndex, jop_key, sign_ptrs);
+ 	case 4:
+ 		return vm_shared_region_slide_page_v4(si, vaddr, pageIndex);
+ 	case 5:
+-		return vm_shared_region_slide_page_v5(si, vaddr, uservaddr, pageIndex, jop_key);
++		return vm_shared_region_slide_page_v5(si, vaddr, uservaddr, pageIndex, jop_key, sign_ptrs);
+ 	default:
+ 		return KERN_FAILURE;
+ 	}
+diff --git a/osfmk/vm/vm_shared_region_pager.c b/osfmk/vm/vm_shared_region_pager.c
+--- a/osfmk/vm/vm_shared_region_pager.c
++++ b/osfmk/vm/vm_shared_region_pager.c
+@@ -318,7 +318,8 @@
+ 	vm_object_offset_t      srp_backing_offset;
+ 	vm_shared_region_slide_info_t srp_slide_info;
+ #if __has_feature(ptrauth_calls)
+-	uint64_t                srp_jop_key;        /* zero if used for arm64 */
++	uint64_t                srp_jop_key;        /* zero for default arm64e region or arm64 */
++	bool                    srp_sign_ptrs;      /* false for non-authenticating arm64 tasks */
+ #endif /* __has_feature(ptrauth_calls) */
+ } *shared_region_pager_t;
+ #define SHARED_REGION_PAGER_NULL        ((shared_region_pager_t) NULL)
+@@ -739,9 +740,11 @@
+ 			    (mach_vm_offset_t) (offset_in_sliding_range + slide_start_address),
+ 			    (uint32_t) (offset_in_sliding_range / slide_info_page_size),
+ #if __has_feature(ptrauth_calls)
+-			    pager->srp_slide_info->si_ptrauth ? pager->srp_jop_key : 0
++			    pager->srp_slide_info->si_ptrauth ? pager->srp_jop_key : 0,
++			    pager->srp_slide_info->si_ptrauth && pager->srp_sign_ptrs
+ #else /* __has_feature(ptrauth_calls) */
+-			    0
++			    0,
++			    false
+ #endif /* __has_feature(ptrauth_calls) */
+ 			    );
+ 			if (hakios_dyld_trace && hakios_dyld_trace_pages < 12) {
+@@ -1172,7 +1175,11 @@
+ #if !__has_feature(ptrauth_calls)
+ 	__unused
+ #endif /* !__has_feature(ptrauth_calls) */
+-	uint64_t                jop_key)
++	uint64_t                jop_key,
++#if !__has_feature(ptrauth_calls)
++	__unused
++#endif /* !__has_feature(ptrauth_calls) */
++	bool                    sign_ptrs)
+ {
+ 	shared_region_pager_t   pager;
+ 	memory_object_control_t control;
+@@ -1205,6 +1212,7 @@
+ 	pager->srp_slide_info = slide_info;
+ #if __has_feature(ptrauth_calls)
+ 	pager->srp_jop_key = jop_key;
++	pager->srp_sign_ptrs = sign_ptrs;
+ 	/*
+ 	 * If we're getting slide_info from the shared_region,
+ 	 * take a reference, so it can't disappear from under us.
+@@ -1266,13 +1274,14 @@
+ 	vm_object_t             backing_object,
+ 	vm_object_offset_t      backing_offset,
+ 	struct vm_shared_region_slide_info *slide_info,
+-	uint64_t                jop_key)
++	uint64_t                jop_key,
++	bool                    sign_ptrs)
+ {
+ 	shared_region_pager_t   pager;
+ 
+ 	/* create new pager */
+ 	pager = shared_region_pager_create(backing_object,
+-	    backing_offset, slide_info, jop_key);
++	    backing_offset, slide_info, jop_key, sign_ptrs);
+ 	if (pager == SHARED_REGION_PAGER_NULL) {
+ 		/* could not create a new pager */
+ 		return MEMORY_OBJECT_NULL;
+@@ -1302,7 +1311,8 @@
+ 	vm_object_t                   backing_object,
+ 	vm_object_offset_t            backing_offset,
+ 	vm_shared_region_slide_info_t slide_info,
+-	uint64_t                      jop_key)
++	uint64_t                      jop_key,
++	bool                          sign_ptrs)
+ {
+ 	shared_region_pager_t         pager;
+ 	vm_shared_region_slide_info_t si;
+@@ -1319,6 +1329,9 @@
+ 
+ 		/* If there's no AUTH section then it can't match (slide_info is always !NULL) */
+ 		if (!si->si_ptrauth) {
++			continue;
++		}
++		if (pager->srp_sign_ptrs != sign_ptrs) {
+ 			continue;
+ 		}
+ 		if (pager->srp_jop_key != jop_key) {
+@@ -1356,7 +1369,7 @@
+ 	 * waste a little memory.
+ 	 */
+ 	lck_mtx_unlock(&shared_region_pager_lock);
+-	return shared_region_pager_setup(backing_object->vo_copy, backing_offset, slide_info, jop_key);
++	return shared_region_pager_setup(backing_object->vo_copy, backing_offset, slide_info, jop_key, sign_ptrs);
+ }
+ 
+ void
+@@ -1364,6 +1377,7 @@
+ {
+ 	__unused shared_region_pager_t  pager = (shared_region_pager_t)memobj;
+ 
++	assert(pager->srp_sign_ptrs);
+ 	assert(pager->srp_jop_key == task->jop_pid);
+ }
+ #endif /* __has_feature(ptrauth_calls) */
+diff --git a/osfmk/vm/vm_dyld_pager.c b/osfmk/vm/vm_dyld_pager.c
+--- a/osfmk/vm/vm_dyld_pager.c
++++ b/osfmk/vm/vm_dyld_pager.c
+@@ -245,6 +245,7 @@
+ 	mach_vm_size_t          dyld_size[MWL_MAX_REGION_COUNT];
+ #if defined(HAS_APPLE_PAC)
+ 	uint64_t                dyld_a_key;
++	bool                    dyld_sign_ptrs;
+ #endif /* defined(HAS_APPLE_PAC) */
+ };
+ 
+@@ -592,7 +593,7 @@
+ 		 * authenticates with it, so we must sign for key 0 too (same as the shared-region
+ 		 * pager -- vm_shared_region.c; docs/ARM64E.md milestone 3).
+ 		 */
+-		if (arm_user_jop_disabled()) {
++		if (!pager->dyld_sign_ptrs || arm_user_jop_disabled()) {
+ 			*signedAddr = unsignedAddr;
+ 		} else {
+ 			*signedAddr = (uintptr_t)pmap_sign_user_ptr((void *)unsignedAddr, key, extendedDiscriminator, pager->dyld_a_key);
+@@ -1557,7 +1558,8 @@
+ 	pager->dyld_link_info = link_info; /* pager takes ownership of this pointer here */
+ 	pager->dyld_link_info_size = link_info_size;
+ #if defined(HAS_APPLE_PAC)
+-	pager->dyld_a_key = (task->map && task->map->pmap && !task->map->pmap->disable_jop) ? task->jop_pid : 0;
++	pager->dyld_sign_ptrs = (task->map && task->map->pmap && !task->map->pmap->disable_jop);
++	pager->dyld_a_key = pager->dyld_sign_ptrs ? task->jop_pid : 0;
+ #endif /* defined(HAS_APPLE_PAC) */
+ 
+ 	vm_object_reference(backing_object);

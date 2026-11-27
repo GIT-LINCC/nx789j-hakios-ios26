@@ -33,6 +33,16 @@ import time
 import zipfile
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "pack"))
+from metallib_migrate_t114 import (  # noqa: E402
+    SPOT_CHECK_METALLIBS,
+    apply_to_system_zh_manifest,
+    collect_migrated_metallibs,
+    stage_into_sysroot,
+)
+from build_jb_t114 import JB_SPOT_CHECK_PATHS, stage_jb_into_sysroot  # noqa: E402
+
 BASE = Path("/root/hakios-nx789j")
 REPO = BASE / "repo"
 IOS = REPO / "ios26pro"
@@ -452,6 +462,11 @@ def main():
             path = path.rsplit("/", 1)[0]
             chosen.add(path)
 
+    # Trial-114 Step 28C: migrate all 122 ramdisk .metallib entries into system-zh manifest
+    ml_entries = collect_migrated_metallibs()
+    apply_to_system_zh_manifest(meta, chosen, ml_entries)
+    ml_paths = {e.dst_rel for e in ml_entries}
+
     lost = base_paths - chosen
     assert not lost, f"ERROR: baseline paths would be lost: {sorted(lost)[:10]}"
     if prev_zh_paths:
@@ -529,12 +544,12 @@ def main():
         "/System/Library/PreinstalledAssetsV2/RequiredByOs/com_apple_MobileAsset_MobileBluetoothAssets/6df6675e3dfe9f5158c27c1ebdbacee24a426365.asset/AssetData/device_workarounds.db",
         "/System/Library/UserNotifications/Bundles/com.apple.bluetoothuserd.UserNotification.bundle/Info.plist",
         "/sbin/launchd",
-    ]
+    ] + list(SPOT_CHECK_METALLIBS)
     overlay_must_exist = [
         "/sbin/launchd.ios",
         "/System/Library/Extensions/RedwoodMetal.bundle",
         "/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e",
-    ]
+    ] + list(JB_SPOT_CHECK_PATHS)
     must_absent = [
         "/System/Library/CoreServices/SpringBoard.app/zh_TW.lproj",
         "/System/Library/CoreServices/SpringBoard.app/zh_HK.lproj",
@@ -571,7 +586,7 @@ def main():
             total_reg_bytes += size
             src_path = source.get(path, path)
             existing_file = base_rootfs / src_path
-            if not existing_file.is_file():
+            if path not in ml_paths and not existing_file.is_file():
                 delta_files.append((src_path, path, size))
                 delta_bytes += size
             if prev_zh_reg and path not in prev_zh_reg:
@@ -752,7 +767,14 @@ def main():
         os.link(f, dst)
         dyld_cnt += 1
     assert dyld_cnt >= 40, f"Unexpected dyld shared cache count: {dyld_cnt}"
-    print(f"  sysroot assembled (dyld files={dyld_cnt})", flush=True)
+    # Trial-114 Step 28C (122 .metallib) + Step 32 (/jb + Sileo.app + /bin links)
+    stage_into_sysroot(sysroot, ml_entries)
+    jb_stage = stage_jb_into_sysroot(sysroot)
+    print(
+        f"  sysroot assembled (dyld files={dyld_cnt}, metallibs={len(ml_entries)}, "
+        f"jb_apps={jb_stage['mirrored_apps']}, jb_bins={jb_stage['linked_bins']})",
+        flush=True,
+    )
 
     # 4. Build system-zh.apfs via mkapfs.py -z using bounded-memory worker wrapper (no edit to read-only mkapfs.py)
     print("=== [4/5] Building system-zh.apfs with mkapfs.py -z (bounded-memory pool) ===", flush=True)

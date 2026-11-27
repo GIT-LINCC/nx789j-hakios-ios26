@@ -1,0 +1,202 @@
+diff --git a/crates/metal2vulkan-runtime/src/buffer_texture.rs b/crates/metal2vulkan-runtime/src/buffer_texture.rs
+index ec9cf2b..aa8e9b5 100644
+--- a/crates/metal2vulkan-runtime/src/buffer_texture.rs
++++ b/crates/metal2vulkan-runtime/src/buffer_texture.rs
+@@ -1575,6 +1575,21 @@ pub(super) fn turned_plane(
+     texture: &BufferTexture,
+     rotation: u8,
+     buffer: &BufferFacts,
++) -> Result<(u8, Placed), Error> {
++    // On iOS 26 (23G90), QuartzCore CA::OGL::MetalContext::set_destination_iosurface wraps the
++    // portrait display IOSurface (e.g. 1216x2688, bytesPerRow=4864) with swapped landscape extent
++    // (2688x1216, framebufferOnly=YES, rotation=3). Validate against the stored extent's pitch
++    // (`plan_buffer_texture(&stored, buffer)`) on iOS, while `check_rotated_reach` guards against
++    // overlapping-row CPU/blit access when `row_pitch < rotated row_bytes`.
++    turned_plane_with_policy(call, texture, rotation, buffer, cfg!(target_os = "ios"))
++}
++
++pub(super) fn turned_plane_with_policy(
++    call: &'static str,
++    texture: &BufferTexture,
++    rotation: u8,
++    buffer: &BufferFacts,
++    allow_stored_row_pitch: bool,
+ ) -> Result<(u8, Placed), Error> {
+     let measured = texture.offset.is_multiple_of(LINEAR_ALIGNMENT)
+         && texture.bytes_per_row.is_multiple_of(LINEAR_ALIGNMENT)
+@@ -1583,7 +1598,9 @@ pub(super) fn turned_plane(
+     if !measured {
+         return Err(Error::NotImplemented(RuntimeGap::RotatedTexture));
+     }
+-    covers_its_row(texture).map_err(|problem| refusal_error(call, problem.into()))?;
++    if !allow_stored_row_pitch {
++        covers_its_row(texture).map_err(|problem| refusal_error(call, problem.into()))?;
++    }
+     let [width, height, depth] = texture.layout.extent;
+     let [width, height] = rotated::stored_extent(rotation, [width, height]);
+     let stored = BufferTexture {
+@@ -2213,6 +2230,14 @@ impl Texels {
+         self.tail.is_some() || self.span().end <= self.kept
+     }
+ 
++    /// Whether the plane's `bytesPerRow` is shorter than one packed row of `self.layout`: true on
++    /// iOS rotated quarter-turn framebuffers (`2688x1216` over a `1216x2688` IOSurface), where GPU
++    /// render passes target the stored `1216x2688` layout while direct CPU/blit row access must be
++    /// refused (`Texture::check_rotated_reach`).
++    pub(super) fn row_pitch_short(&self) -> bool {
++        self.layout.row_pitch < self.layout.row_bytes
++    }
++
+     /// Whether Metal's GPU reads and writes two of the texels' rows over bytes they share: an
+     /// IOSurface plane's at its pitch rounded down to 16, or wider than its pitch, the shapes
+     /// that do ([`plane_rows_share_bytes`]). The shadow's copies hold the sharing
+diff --git a/crates/metal2vulkan-runtime/src/tests/buffer_texture.rs b/crates/metal2vulkan-runtime/src/tests/buffer_texture.rs
+index 4dc4e7f..cec60c2 100644
+--- a/crates/metal2vulkan-runtime/src/tests/buffer_texture.rs
++++ b/crates/metal2vulkan-runtime/src/tests/buffer_texture.rs
+@@ -4,7 +4,7 @@
+ //! plane, which no test may build the texture for.
+ 
+ use super::super::buffer_texture::{
+-    inside_rows, rotated_rows, staged_rows_back, turned_plane, view_usage, ViewUsage,
++    inside_rows, rotated_rows, staged_rows_back, turned_plane, turned_plane_with_policy, view_usage, ViewUsage,
+ };
+ use super::super::error::{Error, Invalid, Problem, RuntimeGap};
+ use super::super::linear_plan::{
+@@ -395,3 +395,121 @@ fn a_tail_s_rows_back_stop_at_the_buffer_s_length() {
+     // Every texel past the length: no row back.
+     assert!(inside_rows(staged_rows_back(&whole, 0, 0), 0, 0).is_empty());
+ }
++
++/// iOS 26 (23G90) QuartzCore `CA::OGL::MetalContext::set_destination_iosurface` creates a
++/// `2688x1216` BGRA8 `framebufferOnly=YES, rotation=3` texture over the `1216x2688` portrait
++/// display IOSurface (`bytes_per_row = 4864`, `length = 1216 * 2688 * 4`). Under the iOS policy,
++/// `turned_plane_with_policy` validates `bytes_per_row` against the stored portrait extent
++/// (`1216 * 4 = 4864`) and buffer length, while still refusing short stored pitches, unaligned
++/// pitches, truncated buffers, and non-quarter-turn 180-degree rotations whose stored width is
++/// `2688`.
++#[test]
++fn ios_quartzcore_rotated_framebuffer_pitch_validated_against_stored_extent() {
++    let portrait_bpr: u64 = 1216 * 4; // 4864
++    let alloc_len: u64 = portrait_bpr * 2688; // 13,074,432
++    let facts = BufferFacts {
++        length: alloc_len,
++        allocation: Allocation::Own,
++    };
++    let texture = over_a_plane(2688, 1216, portrait_bpr);
++
++    // Non-iOS policy keeps macOS M3 Max pre-rotation pitch assertion semantics.
++    assert_eq!(
++        turned_plane_with_policy("new_texture_with_iosurface_plane", &texture, 3, &facts, false),
++        Err(Error::Invalid(Invalid {
++            call: "new_texture_with_iosurface_plane",
++            problem: Problem::BufferTexture(BufferTextureProblem::RowPitch {
++                bytes_per_row: 4864,
++                row_bytes: 10752,
++            }),
++        }))
++    );
++
++    // iOS policy accepts quarter-turn rotations (1, 3, 4) over the 1216x2688 portrait plane.
++    for rotation in [1u8, 3, 4] {
++        let (rot, placed) = turned_plane_with_policy(
++            "new_texture_with_iosurface_plane",
++            &texture,
++            rotation,
++            &facts,
++            true,
++        )
++        .expect("iOS quarter-turn framebuffer over 1216x2688 IOSurface must be accepted");
++        assert_eq!(rot, rotation);
++        assert_eq!(placed.gpu.row_pitch, portrait_bpr);
++        assert_eq!(placed.gpu.row_bytes, portrait_bpr);
++        assert_eq!(placed.gpu.rows, 2688);
++        assert_eq!(placed.gpu.end(), alloc_len);
++    }
++
++    // `rotated_rows` carries row_pitch (4864) < row_bytes (10752), which `check_rotated_reach`
++    // rejects for direct CPU/blit row access.
++    let rows = rotated_rows(&texture);
++    assert!(rows.row_pitch < rows.row_bytes);
++
++    // 180-degree rotation (2) stores 2688x1216, so stored row_bytes is 10752 -> still refused!
++    assert_eq!(
++        turned_plane_with_policy("new_texture_with_iosurface_plane", &texture, 2, &facts, true),
++        Err(Error::Invalid(Invalid {
++            call: "new_texture_with_iosurface_plane",
++            problem: Problem::BufferTexture(BufferTextureProblem::RowPitch {
++                bytes_per_row: 4864,
++                row_bytes: 10752,
++            }),
++        }))
++    );
++
++    // Stored pitch below 1216*4 (4848 < 4864) -> still refused against stored extent!
++    let short_stored = over_a_plane(2688, 1216, 4848);
++    assert_eq!(
++        turned_plane_with_policy(
++            "new_texture_with_iosurface_plane",
++            &short_stored,
++            3,
++            &facts,
++            true,
++        ),
++        Err(Error::Invalid(Invalid {
++            call: "new_texture_with_iosurface_plane",
++            problem: Problem::BufferTexture(BufferTextureProblem::RowPitch {
++                bytes_per_row: 4848,
++                row_bytes: 4864,
++            }),
++        }))
++    );
++
++    // Pitch not a multiple of 16 -> still refused with NotImplemented(RotatedTexture).
++    let unaligned = over_a_plane(2688, 1216, 4868);
++    assert_eq!(
++        turned_plane_with_policy(
++            "new_texture_with_iosurface_plane",
++            &unaligned,
++            3,
++            &facts,
++            true,
++        ),
++        Err(Error::NotImplemented(RuntimeGap::RotatedTexture))
++    );
++
++    // Buffer shorter than stored 1216x2688 frame -> still refused with PastBuffer.
++    let short_buf = BufferFacts {
++        length: alloc_len - 4096,
++        allocation: Allocation::Own,
++    };
++    assert_eq!(
++        turned_plane_with_policy(
++            "new_texture_with_iosurface_plane",
++            &texture,
++            3,
++            &short_buf,
++            true,
++        ),
++        Err(Error::Invalid(Invalid {
++            call: "new_texture_with_iosurface_plane",
++            problem: Problem::BufferTexture(BufferTextureProblem::PastBuffer {
++                counted: alloc_len,
++                length: alloc_len - 4096,
++            }),
++        }))
++    );
++}
+diff --git a/crates/metal2vulkan-runtime/src/texture/rotation.rs b/crates/metal2vulkan-runtime/src/texture/rotation.rs
+index 8701414..204c154 100644
+--- a/crates/metal2vulkan-runtime/src/texture/rotation.rs
++++ b/crates/metal2vulkan-runtime/src/texture/rotation.rs
+@@ -98,7 +98,9 @@ impl Texture {
+     /// access and blits address them, run past its buffer (the module docs).
+     pub(crate) fn check_rotated_reach(&self) -> Result<(), Error> {
+         match self.buffer_texels() {
+-            Some(texels) if !texels.reached() => {
++            Some(texels)
++                if !texels.reached() || (self.rotation() != 0 && texels.row_pitch_short()) =>
++            {
+                 Err(Error::NotImplemented(RuntimeGap::RotatedTexture))
+             }
+             _ => Ok(()),
