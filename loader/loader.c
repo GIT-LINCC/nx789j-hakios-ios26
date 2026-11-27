@@ -2025,19 +2025,22 @@ ufs_survey(void)
 #define BLOCK_DARWIN_UNIQ  { 0xfd6854ad, 0x24aa, 0x4fc3, { 0x94, 0xfe, 0x29, 0x01, 0x16, 0x85, 0x8d, 0x68 } }
 
 /*
- * NX789J (SM8750) LUN 0 "unixnu" (sda13, 32 GiB):
- *   [0, 6 GiB)         system-zh.apfs + growth reserve (NEVER writable)
- *   [6 GiB, 19.5 GiB)  safe writable window (13.5 GiB, relative LBA [1572864, 5111808))
+ * NX789J (SM8750) LUN 0 "unixnu" (sda13, 32 GiB) -- Milestone S3 (trial-119):
+ *   [0, 14 GiB)        expanded read-only system-full.apfs (NEVER writable; legacy [6, 14 GiB) var_store retired)
+ *   [14 GiB, 19.5 GiB) safe writable window for /dev/ufs_var HFSX (5.5 GiB, rel LBA [3670016, 5111808))
  *   [19.5 GiB, 20 GiB) 512 MiB guard band (NEVER writable)
  *   [20 GiB, 20.073 G) HKFONT01 CJK font bundle (NEVER writable)
  */
 #define BLOCK_NX_UNIXNU_FIRST     115482368ULL
 #define BLOCK_NX_UNIXNU_LAST      123870975ULL
 #define BLOCK_NX_UNIXNU_BLOCKS    8388608ULL
-#define BLOCK_NX_WRITE_FIRST      1572864ULL           /* 6 GiB / 4096 (inclusive) */
+#define BLOCK_NX_WRITE_FIRST      3670016ULL           /* 14 GiB / 4096 (inclusive) */
 #define BLOCK_NX_WRITE_END        5111808ULL           /* 19.5 GiB / 4096 (exclusive) */
-#define BLOCK_NX_ABS_WRITE_FIRST  (BLOCK_NX_UNIXNU_FIRST + BLOCK_NX_WRITE_FIRST)  /* 117055232 */
+#define BLOCK_NX_ABS_WRITE_FIRST  (BLOCK_NX_UNIXNU_FIRST + BLOCK_NX_WRITE_FIRST)  /* 119152384 */
 #define BLOCK_NX_ABS_WRITE_END    (BLOCK_NX_UNIXNU_FIRST + BLOCK_NX_WRITE_END)    /* 120594176 */
+_Static_assert(BLOCK_NX_WRITE_FIRST == 3670016ULL, "NX789J write lower bound must be 14 GiB");
+_Static_assert(BLOCK_NX_ABS_WRITE_FIRST == 119152384ULL, "NX789J abs write lower bound must be 119152384");
+_Static_assert(BLOCK_NX_ABS_WRITE_END == 120594176ULL, "NX789J abs write upper bound must be 120594176");
 #define BLOCK_NX_UNIXNU_TYPE      { 0x0fc63daf, 0x8483, 0x4772, { 0x8e, 0x79, 0x3d, 0x69, 0xd8, 0x47, 0x7d, 0xe4 } }
 #define BLOCK_NX_UNIXNU_UNIQ      { 0x4fdf0d56, 0x34e0, 0x4ca0, { 0x8f, 0x16, 0x1c, 0x0e, 0x3f, 0xc9, 0x68, 0xa7 } }
 
@@ -2441,7 +2444,7 @@ static uint64_t dsu_bytes;
 /* fallback when 60-module UEFI has no HWIODxe / EFI_PARTITION_INFO_GUID.   */
 /* Read-only by default; ONLY when ufs_write=1 AND LUN 0 unixnu uniquely    */
 /* passes dual-GUID + LBA verification is WRITE(10) 0x2A + SYNCHRONIZE      */
-/* CACHE(10) 0x35 enabled strictly inside [6 GiB, 19.5 GiB).                */
+/* CACHE(10) 0x35 enabled strictly inside [14 GiB, 19.5 GiB).               */
 /* Strictly timer-counter polled (CNTVCT_EL0/CNTFRQ_EL0, no BS->stall).     */
 
 enum {
@@ -3079,8 +3082,20 @@ nx_ufshc_scsi_ex(uint8_t lun, uint32_t direction, const uint8_t *cdb, unsigned c
 	if (cdb == NULL || cdb_len == 0 || cdb_len > 16U || data_bytes > kDataMax || (data_bytes & 3U) != 0) {
 		return -1;
 	}
-	if (direction == 1U && (!block_write_requested || nx_unixnu_bio == NULL || lun != 0U)) {
-		return -1;
+	if (direction == 1U) {
+		uint64_t cdb_lba, cdb_blks;
+
+		if (!block_write_requested || nx_unixnu_bio == NULL || lun != 0U ||
+		    cdb_len < 10U || cdb[0] != 0x2aU) {
+			return -1;
+		}
+		cdb_lba = ((uint64_t)cdb[2] << 24) | ((uint64_t)cdb[3] << 16) |
+		    ((uint64_t)cdb[4] << 8) | (uint64_t)cdb[5];
+		cdb_blks = ((uint64_t)cdb[7] << 8) | (uint64_t)cdb[8];
+		if (!nx_write_range_ok(cdb_lba, cdb_blks, BLOCK_NX_ABS_WRITE_FIRST, BLOCK_NX_ABS_WRITE_END) ||
+		    data_bytes != cdb_blks * 4096ULL) {
+			return -1;
+		}
 	}
 	if (!nx_ufshc_clear_ucd()) {
 		return -2;
@@ -3125,7 +3140,7 @@ nx_ufshc_scsi(uint8_t lun, const uint8_t *cdb, unsigned cdb_len, uint32_t data_b
 	return nx_ufshc_scsi_ex(lun, data_bytes != 0 ? 2U : 0U, cdb, cdb_len, data_bytes, timeout_us, scsi_out);
 }
 
-/* Hard-locked WRITE(10) strictly inside NX789J LUN 0 unixnu [6 GiB, 19.5 GiB). */
+/* Hard-locked WRITE(10) strictly inside NX789J LUN 0 unixnu [14 GiB, 19.5 GiB). */
 static int
 nx_ufshc_write4k(uint8_t lun, uint64_t abs_lba, uint32_t blocks, const void *src)
 {
@@ -4028,7 +4043,7 @@ dsu_try_unixnu(efi_block_io **userdata_out)
 			    !EFI_ERROR(ux->read_blocks(ux, ux->media->media_id, 0, ubs, ufs_buffer)) &&
 			    *(const uint32_t *)(ufs_buffer + 32) == 0x4253584eu) {
 				uint64_t total = (ux->media->last_block + 1) * ubs;
-				uint64_t cap = 24ULL << 30;
+				uint64_t cap = 14ULL << 30; /* Strictly [0, 14 GiB) read-only system image; [14, 19.5 GiB) is HFSX /dev/ufs_var */
 
 				if (total > cap) {
 					total = cap;

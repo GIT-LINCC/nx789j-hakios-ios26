@@ -13,7 +13,7 @@
  *   unixnu start LBA on LUN 0: 115,482,368 (4 KiB blocks)
  *   [14 GiB, 19.5 GiB) rel:    [3,670,016, 5,111,808) (1,441,792 blocks = 5.5 GiB)
  *   [14 GiB, 19.5 GiB) abs:    [119,152,384, 120,594,176)
- * Strictly past [0, 6 GiB) system-zh.apfs and [6, 14 GiB) var_store A/B slots,
+ * Strictly past [0, 14 GiB) expanded system-full.apfs (legacy var_store retired),
  * and strictly before [19.5, 20 GiB) guard band and 20 GiB HKFONT01.
  */
 #define UFSHC_NX_UNIXNU_FIRST      115482368ULL

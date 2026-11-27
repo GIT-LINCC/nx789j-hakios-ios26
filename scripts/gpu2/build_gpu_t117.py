@@ -323,14 +323,15 @@ def run_host_unit_tests(rid):
         )
         print(out.strip())
         stats.append((f"test:{flt}", rss, dt))
-    # 2. AdrenoMetal P4 rotation + AIR->SPIR-V translation tests
-    rss, dt, out = run_timed(
-        [CARGO, "test", "-j1", "--offline", "--manifest-path", manifest, "--lib",
-         "--target-dir", HOST_TARGET_DIR, "rotation::tests", "--", "--nocapture"],
-        env=env, label="host-test-rotation",
-    )
-    print(out.strip())
-    stats.append(("test:rotation", rss, dt))
+    # 2. AdrenoMetal P4 rotation + AIR->SPIR-V translation tests & P6 capability alignment/memoryless tests
+    for flt in ["rotation::tests", "capabilities::tests"]:
+        rss, dt, out = run_timed(
+            [CARGO, "test", "-j1", "--offline", "--manifest-path", manifest, "--lib",
+             "--target-dir", HOST_TARGET_DIR, flt, "--", "--nocapture"],
+            env=env, label=f"host-test-{flt.split('::')[0]}",
+        )
+        print(out.strip())
+        stats.append((f"test:{flt.split('::')[0]}", rss, dt))
     return stats
 
 

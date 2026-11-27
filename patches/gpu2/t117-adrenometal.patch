@@ -432,6 +432,144 @@ index 4cb9537..0ee9b8d 100644
  #[path = "NativeMetalResources.rs"]
  pub mod resources;
  
+diff --git a/bridge/NativeMetalCapabilities.rs b/bridge/NativeMetalCapabilities.rs
+index 73574c3..ef6aeb8 100644
+--- a/bridge/NativeMetalCapabilities.rs
++++ b/bridge/NativeMetalCapabilities.rs
+@@ -60,6 +60,36 @@ pub const PRIVATE_FLAGS: &[&str] = &[
+     "supportsTileShaders",
+ ];
+ 
++/// Minimum Metal linear texture alignment in bytes (Apple GPU ABI).
++pub const METAL_MIN_LINEAR_ALIGNMENT: u64 = 16;
++/// Maximum linear texture / IOSurface row alignment advertised to iOS clients.
++///
++/// Adreno 830 / Turnip linear images align rows to 64 texels (256 B for BGRA8Unorm,
++/// 512 B for RGBA16Float). iOS 26 QuartzCore (`backboardd`) validates display IOSurfaces
++/// against this alignment (NX789J 1216x2688 BGRA8Unorm `bytesPerRow = 4864` satisfies 64 B
++/// and 256 B, but `4864 % 512 = 256 != 0`) and skips display rendering entirely (`s0/0`, `c0/0`)
++/// when the advertised alignment exceeds 64 B. Runtime v2 `Buffer::new_texture` still checks
++/// real hardware linear pitch internally (running 4864 B BGRA8Unorm in-place and falling back
++/// to staged copies for tighter pitches).
++pub const IOS_MAX_LINEAR_ALIGNMENT: u64 = 64;
++
++/// Clamp a runtime-reported linear texture alignment for Metal capability queries.
++pub fn clamp_linear_alignment(raw: u64, is_ios: bool) -> u64 {
++    if is_ios {
++        raw.clamp(METAL_MIN_LINEAR_ALIGNMENT, IOS_MAX_LINEAR_ALIGNMENT)
++    } else {
++        raw
++    }
++}
++
++/// Effective linear texture alignment advertised to Metal clients for `format`.
++pub fn linear_texture_alignment(device: &Device, format: PixelFormat) -> Result<u64, String> {
++    let raw = device
++        .minimum_linear_texture_alignment(format)
++        .map_err(|e| format!("linear alignment: {e:?}"))?;
++    Ok(clamp_linear_alignment(raw, cfg!(target_os = "ios")))
++}
++
+ pub fn answer(device: &Device, selector: &str, arg: u64) -> Result<u64, String> {
+     let translator = device.translator();
+     let p = translator.metal_properties();
+@@ -80,11 +110,10 @@ pub fn answer(device: &Device, selector: &str, arg: u64) -> Result<u64, String>
+             .min(l.max_fragment_output_attachments)
+             .min(8) as u64,
+         "minConstantBufferAlignmentBytes" => 4,
+-        "minimumLinearTextureAlignmentForPixelFormat:" => device
+-            .minimum_linear_texture_alignment(
+-                PixelFormat::try_from(narrow(arg)?).map_err(|_| "invalid pixel format")?,
+-            )
+-            .map_err(|e| format!("linear alignment: {e:?}"))?,
++        "minimumLinearTextureAlignmentForPixelFormat:" => {
++            let pf = PixelFormat::try_from(narrow(arg)?).map_err(|_| "invalid pixel format")?;
++            linear_texture_alignment(device, pf)?
++        }
+         "deviceLinearReadOnlyTextureAlignmentBytes"
+         | "deviceLinearTextureAlignmentBytes"
+         | "linearTextureAlignmentBytes"
+@@ -95,11 +124,8 @@ pub fn answer(device: &Device, selector: &str, arg: u64) -> Result<u64, String>
+             PixelFormat::RGBA16Float,
+         ]
+         .into_iter()
+-        .try_fold(16, |a, pf| {
+-            device
+-                .minimum_linear_texture_alignment(pf)
+-                .map(|b| a.max(b))
+-                .map_err(|e| format!("linear alignment: {e:?}"))
++        .try_fold(METAL_MIN_LINEAR_ALIGNMENT, |a, pf| {
++            linear_texture_alignment(device, pf).map(|b| a.max(b))
+         })?,
+         "maxVertexBuffers"
+         | "maxFragmentBuffers"
+@@ -130,7 +156,10 @@ pub fn answer(device: &Device, selector: &str, arg: u64) -> Result<u64, String>
+         "areRasterOrderGroupsSupported" | "supportsRasterOrderGroups" => {
+             profile.fragment().pixel_interlock as u64
+         }
+-        "isDepth24Stencil8PixelFormatSupported" => p.supports_depth24_stencil8 as u64,
++        // Apple iOS GPUs do not support Depth24Unorm_Stencil8 (clients use Depth32Float_Stencil8).
++        "isDepth24Stencil8PixelFormatSupported" => {
++            (!cfg!(target_os = "ios") && p.supports_depth24_stencil8) as u64
++        }
+         "supports32BitFloatFiltering" => p.supports_32bit_float_filtering as u64,
+         "supportsNativeHardwareFP16" => profile
+             .enabled()
+@@ -164,9 +193,10 @@ pub fn answer(device: &Device, selector: &str, arg: u64) -> Result<u64, String>
+         "supportsVertexAmplificationCount:" => (arg == 1) as u64,
+         // Keep the frontend's existing OS compatibility families. No higher family is inferred from the Vulkan floor.
+         "supportsFamily:" => [1001, 1002, 1003, 3001, 3002].contains(&arg) as u64,
+-        "isFramebufferReadSupported" => 1,
++        // NativeMetalTexture.rs maps StorageMode::Memoryless onto pooled Private storage while
++        // preserving Memoryless metadata, enabling QuartzCore's iOS 26 transient attachment path.
++        "isFramebufferReadSupported" | "supportsMemorylessRenderTargets" => 1,
+         "isRGB10A2GammaSupported"
+-        | "supportsMemorylessRenderTargets"
+         | "supportsTileShaders"
+         | "supportsImageBlocks"
+         | "supportsNonSquareTileShaders"
+@@ -223,4 +253,41 @@ mod tests {
+             "registered selectors missing from capabilities::answer: {missing:?}"
+         );
+     }
++
++    #[test]
++    fn ios_linear_alignment_clamps_turnip_512_for_quartzcore_display_surfaces() {
++        // Non-iOS preserves raw runtime/driver pitch alignment.
++        assert_eq!(clamp_linear_alignment(512, false), 512);
++        assert_eq!(clamp_linear_alignment(256, false), 256);
++        assert_eq!(clamp_linear_alignment(16, false), 16);
++
++        // iOS clamps into [16, 64] so 64B-aligned display IOSurfaces (e.g. 1216x2688 BGRA8Unorm
++        // bytesPerRow = 4864, where 4864 % 512 == 256 != 0) are accepted by QuartzCore.
++        assert_eq!(clamp_linear_alignment(512, true), 64);
++        assert_eq!(clamp_linear_alignment(256, true), 64);
++        assert_eq!(clamp_linear_alignment(64, true), 64);
++        assert_eq!(clamp_linear_alignment(32, true), 32);
++        assert_eq!(clamp_linear_alignment(16, true), 16);
++        assert_eq!(clamp_linear_alignment(4, true), 16);
++
++        let nx789j_display_bpr: u64 = 1216 * 4; // 4864
++        assert_ne!(nx789j_display_bpr % 512, 0);
++        assert_eq!(nx789j_display_bpr % clamp_linear_alignment(512, true), 0);
++    }
++
++    #[test]
++    fn memoryless_render_targets_capability_matches_texture_support() {
++        let source = include_str!("NativeMetalCapabilities.rs");
++        let answer_body = source
++            .split("pub fn answer(")
++            .nth(1)
++            .expect("answer function body")
++            .split("#[cfg(test)]")
++            .next()
++            .expect("answer before tests");
++        assert!(
++            answer_body.contains(r#""isFramebufferReadSupported" | "supportsMemorylessRenderTargets" => 1,"#),
++            "supportsMemorylessRenderTargets must answer 1 to match NativeMetalTexture Memoryless backing"
++        );
++    }
+ }
 diff --git a/bridge/NativeMetalObjects.h b/bridge/NativeMetalObjects.h
 index d505567..b59e3fc 100644
 --- a/bridge/NativeMetalObjects.h
@@ -448,10 +586,24 @@ index d505567..b59e3fc 100644
  /* The CPU pointer and the GPU address are the buffer's for its life: once either is handed out the buffer is never discarded. */
  void *nmb_buffer_contents(const NmbBuffer *);
 diff --git a/bridge/NativeMetalObjects.rs b/bridge/NativeMetalObjects.rs
-index ba27412..6aa2f5a 100644
+index ba27412..65e10f9 100644
 --- a/bridge/NativeMetalObjects.rs
 +++ b/bridge/NativeMetalObjects.rs
-@@ -867,12 +867,33 @@ pub unsafe extern "C" fn nmb_buffer_new(device: *mut NmbDevice, length: u64, opt
+@@ -800,9 +800,10 @@ pub unsafe extern "C" fn nmb_device_answer(device: *const NmbDevice, selector: *
+ pub extern "C" fn nmb_device_linear_bytes_per_row(device: *const NmbDevice, format: u64, width: u64) -> u64 {
+     guard(0, || {
+         let d = &get(device)?.0;
+-        let alignment = d
+-            .minimum_linear_texture_alignment(raw::<PixelFormat>(format, "pixel format")?)
+-            .map_err(e("linear texture"))?;
++        let alignment = crate::capabilities::linear_texture_alignment(
++            d,
++            raw::<PixelFormat>(format, "pixel format")?,
++        )?;
+         let info = d.pixel_format_info(format);
+         // Flags bit 0x400: a format of blocks, which the alignment query has refused already.
+         if info.flags & 0x400 != 0 || info.words[0] == 0 {
+@@ -867,12 +868,33 @@ pub unsafe extern "C" fn nmb_buffer_new(device: *mut NmbDevice, length: u64, opt
  pub unsafe extern "C" fn nmb_buffer_new_no_copy(device: *mut NmbDevice, pointer: *mut c_void, length: u64, options_word: u64)
                                                  -> *mut NmbBuffer {
      // SAFETY: the caller's contract.
@@ -486,7 +638,7 @@ index ba27412..6aa2f5a 100644
  struct ReleaseContext(*mut c_void);
  // SAFETY: the caller hands the context over for a call on any thread (Metal's deallocator contract).
  unsafe impl Send for ReleaseContext {}
-@@ -895,7 +916,25 @@ pub unsafe extern "C" fn nmb_buffer_new_no_copy_releasing(device: *mut NmbDevice
+@@ -895,7 +917,25 @@ pub unsafe extern "C" fn nmb_buffer_new_no_copy_releasing(device: *mut NmbDevice
          }) as Deallocator
      });
      // SAFETY: the caller's contract.
@@ -513,7 +665,7 @@ index ba27412..6aa2f5a 100644
  }
  
  /// The pages each no-copy range had when a buffer was last made over exactly it (`pages_identity`), under the device's no-copy gate.
-@@ -983,7 +1022,7 @@ pub extern "C" fn nmb_no_copy_remaps(out: *mut u64) -> bool {
+@@ -983,7 +1023,7 @@ pub extern "C" fn nmb_no_copy_remaps(out: *mut u64) -> bool {
      true
  }
  
@@ -522,7 +674,7 @@ index ba27412..6aa2f5a 100644
                    -> *mut NmbBuffer {
      guard(std::ptr::null_mut(), || {
          let device = get(device)?;
-@@ -1015,7 +1054,7 @@ unsafe fn no_copy(device: *mut NmbDevice, pointer: *mut c_void, length: u64, opt
+@@ -1015,7 +1055,7 @@ unsafe fn no_copy(device: *mut NmbDevice, pointer: *mut c_void, length: u64, opt
                  NO_COPY_REMAPS[1].fetch_add(1, Relaxed);
              }
              // SAFETY: as above.
@@ -531,7 +683,7 @@ index ba27412..6aa2f5a 100644
              // Noted as they are once the buffer pinned them (pinning for writing may give the range objects of its own).
              match (&buffer, pages_identity(range.0, range.1)) {
                  (Ok(_), Some(pages)) => {
-@@ -1454,7 +1493,11 @@ pub unsafe extern "C" fn nmb_texture_replace(texture: *mut NmbTexture, region_wo
+@@ -1454,7 +1494,11 @@ pub unsafe extern "C" fn nmb_texture_replace(texture: *mut NmbTexture, region_wo
          }
          // SAFETY: the caller's contract.
          let bytes = unsafe { metal2vulkan_runtime::HostBytes::from_raw(bytes.cast(), usize::try_from(length).map_err(e("texture byte count"))?) };
@@ -544,7 +696,7 @@ index ba27412..6aa2f5a 100644
              .map_err(e("replace region"))?;
          Ok(true)
      })
-@@ -1472,6 +1515,9 @@ pub unsafe extern "C" fn nmb_texture_get_bytes(texture: *const NmbTexture, bytes
+@@ -1472,6 +1516,9 @@ pub unsafe extern "C" fn nmb_texture_get_bytes(texture: *const NmbTexture, bytes
          // SAFETY: the caller's contract.
          let bytes = unsafe { std::slice::from_raw_parts_mut(bytes as *mut u8, length as usize) };
          let texture = get(texture)?.0.live()?;
@@ -554,7 +706,7 @@ index ba27412..6aa2f5a 100644
          texture.refresh_ycbcr_for_use(0)?;
          texture.get_bytes(bytes, bytes_per_row, bytes_per_image, region(region_words)?, narrow(level)?, narrow(slice)?)
              .map_err(e("get bytes"))?;
-@@ -2838,6 +2884,8 @@ pub extern "C" fn nmb_encoder_wait_fence(encoder: *mut NmbEncoder, fence: *mut N
+@@ -2838,6 +2885,8 @@ pub extern "C" fn nmb_encoder_wait_fence(encoder: *mut NmbEncoder, fence: *mut N
  pub struct NmbEncoder {
      command_buffer_id: u64,
      kind: NmbEncoderKind,
@@ -563,7 +715,7 @@ index ba27412..6aa2f5a 100644
  }
  
  enum NmbEncoderKind {
-@@ -2863,6 +2911,8 @@ pub extern "C" fn nmb_compute_encoder_with_dispatch(command_buffer: *mut NmbComm
+@@ -2863,6 +2912,8 @@ pub extern "C" fn nmb_compute_encoder_with_dispatch(command_buffer: *mut NmbComm
          Ok(boxed(NmbEncoder {
              command_buffer_id: cb.2,
              kind: NmbEncoderKind::Compute(cb.0.compute_command_encoder(dispatch).map_err(e("compute encoder"))?),
@@ -572,7 +724,7 @@ index ba27412..6aa2f5a 100644
          }))
      })
  }
-@@ -2874,6 +2924,8 @@ pub extern "C" fn nmb_blit_encoder_new(command_buffer: *mut NmbCommandBuffer) ->
+@@ -2874,6 +2925,8 @@ pub extern "C" fn nmb_blit_encoder_new(command_buffer: *mut NmbCommandBuffer) ->
          Ok(boxed(NmbEncoder {
              command_buffer_id: cb.2,
              kind: NmbEncoderKind::Blit(cb.0.blit_command_encoder().map_err(e("blit encoder"))?),
@@ -581,7 +733,7 @@ index ba27412..6aa2f5a 100644
          }))
      })
  }
-@@ -2971,10 +3023,47 @@ pub extern "C" fn nmb_render_encoder_new(command_buffer: *mut NmbCommandBuffer,
+@@ -2971,10 +3024,47 @@ pub extern "C" fn nmb_render_encoder_new(command_buffer: *mut NmbCommandBuffer,
              pass.visibility_result_buffer = Some((**get(d.visibility)?.0.live()?).clone());
          }
          let cb = get(command_buffer)?;
@@ -629,7 +781,7 @@ index ba27412..6aa2f5a 100644
          }))
      })
  }
-@@ -2987,11 +3076,17 @@ pub extern "C" fn nmb_encoder_end(encoder: *mut NmbEncoder) -> bool {
+@@ -2987,11 +3077,17 @@ pub extern "C" fn nmb_encoder_end(encoder: *mut NmbEncoder) -> bool {
          }
          // SAFETY: from `boxed`; ending releases it.
          let encoder = unsafe { Box::from_raw(encoder) };
@@ -648,7 +800,7 @@ index ba27412..6aa2f5a 100644
          Ok(true)
      })
  }
-@@ -3458,6 +3553,9 @@ pub extern "C" fn nmb_blit_copy_texture(encoder: *mut NmbEncoder, source: *mut N
+@@ -3458,6 +3554,9 @@ pub extern "C" fn nmb_blit_copy_texture(encoder: *mut NmbEncoder, source: *mut N
          let src = get(source)?.0.live()?;
          src.refresh_ycbcr_for_use(use_tag)?;
          let dst = get(destination)?.0.live()?;
@@ -658,7 +810,7 @@ index ba27412..6aa2f5a 100644
          blit(encoder)?.copy_from_texture(&*src,
              metal2vulkan_runtime::TexturePlace { slice: narrow(source_slice)?, level: narrow(source_level)?, origin: origin(source_origin)? },
              size(extent)?, &*dst,
-@@ -3473,8 +3571,12 @@ pub extern "C" fn nmb_blit_buffer_to_texture(encoder: *mut NmbEncoder, source: *
+@@ -3473,8 +3572,12 @@ pub extern "C" fn nmb_blit_buffer_to_texture(encoder: *mut NmbEncoder, source: *
                                               bytes_per_image: u64, extent: *const u64, destination: *mut NmbTexture, slice: u64,
                                               level: u64, destination_origin: *const u64) -> bool {
      guard(false, || {
@@ -672,7 +824,7 @@ index ba27412..6aa2f5a 100644
              metal2vulkan_runtime::TexturePlace { slice: narrow(slice)?, level: narrow(level)?, origin: origin(destination_origin)? })
              .map_err(e("buffer to texture"))?;
          Ok(true)
-@@ -3489,6 +3591,9 @@ pub extern "C" fn nmb_blit_texture_to_buffer(encoder: *mut NmbEncoder, source: *
+@@ -3489,6 +3592,9 @@ pub extern "C" fn nmb_blit_texture_to_buffer(encoder: *mut NmbEncoder, source: *
      guard(false, || {
          let use_tag = get(encoder)?.command_buffer_id;
          let src = get(source)?.0.live()?;

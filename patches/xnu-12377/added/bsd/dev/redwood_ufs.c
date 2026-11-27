@@ -80,19 +80,19 @@ extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);   /* osfmk/arm
 #define UFS_DARWIN_BLOCKS     5242875ULL
 
 /*
- * NX789J (SM8750) LUN 0 "unixnu" (sda13, 32 GiB):
- *   [0, 6 GiB)         system-zh.apfs + growth reserve (NEVER writable)
- *   [6 GiB, 19.5 GiB)  safe writable window (13.5 GiB, relative LBA [1572864, 5111808))
+ * NX789J (SM8750) LUN 0 "unixnu" (sda13, 32 GiB) -- Milestone S3 (trial-119):
+ *   [0, 14 GiB)        expanded read-only system-full.apfs (NEVER writable; legacy [6, 14 GiB) var_store retired)
+ *   [14 GiB, 19.5 GiB) safe writable window for /dev/ufs_var HFSX (5.5 GiB, rel LBA [3670016, 5111808))
  *   [19.5 GiB, 20 GiB) 512 MiB guard band (NEVER writable)
  *   [20 GiB, 20.073 G) HKFONT01 CJK font bundle (NEVER writable)
  */
-#define UFS_NX_WRITE_FIRST    1572864ULL               /* 6 GiB / 4096 (inclusive) */
+#define UFS_NX_WRITE_FIRST    3670016ULL               /* 14 GiB / 4096 (inclusive) */
 #define UFS_NX_WRITE_END      5111808ULL               /* 19.5 GiB / 4096 (exclusive) */
 #define UFS_NX_UNIXNU_FIRST   115482368ULL             /* unixnu start LBA on LUN 0 */
 #define UFS_NX_UNIXNU_BLOCKS  8388608ULL               /* unixnu total 4K blocks (32 GiB) */
 
 /*
- * Bounded writable block device /dev/ufs_var (Milestone S1):
+ * Bounded writable block device /dev/ufs_var (Milestone S1/S3):
  *   Logical offset 0 maps to unixnu 14 GiB (rel LBA 3,670,016; LUN 0 abs LBA 119,152,384).
  *   Logical size is 5.5 GiB (1,441,792 blocks of 4 KiB -> rel LBA 5,111,808; abs LBA 120,594,176).
  *   /dev/ufs_unixnu remains permanently read-only; [0, 14 GiB) and [19.5, 32 GiB) are unreachable.
@@ -104,12 +104,12 @@ extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);   /* osfmk/arm
 #define UFS_NX_VAR_BYTES      (UFS_NX_VAR_BLOCKS * 4096ULL)
 #define UFS_VAR_MINOR         BLOCK_MAX_PARTS          /* virtual minor 160, disjoint from GPT parts */
 
+_Static_assert(UFS_NX_WRITE_FIRST == UFS_NX_VAR_FIRST && UFS_NX_WRITE_END == UFS_NX_VAR_END,
+    "NX789J write window must be hard-locked strictly to [14 GiB, 19.5 GiB)");
 _Static_assert(UFS_NX_VAR_FIRST == UFSHC_NX_VAR_REL_FIRST, "var first LBA mismatch with ufshc");
 _Static_assert(UFS_NX_VAR_END == UFSHC_NX_VAR_REL_END, "var end LBA mismatch with ufshc");
 _Static_assert(UFS_NX_UNIXNU_FIRST + UFS_NX_VAR_FIRST == UFSHC_NX_VAR_ABS_FIRST, "var abs first mismatch");
 _Static_assert(UFS_NX_UNIXNU_FIRST + UFS_NX_VAR_END == UFSHC_NX_VAR_ABS_END, "var abs end mismatch");
-_Static_assert(UFS_NX_VAR_FIRST >= UFS_NX_WRITE_FIRST && UFS_NX_VAR_END <= UFS_NX_WRITE_END,
-    "var window must lie strictly inside NX789J safe write window");
 
 struct loader_block_part {
 	char name[36];
@@ -2025,7 +2025,7 @@ redwood_ufs_init(void)
 				} else if (ufs_page->part[i].blocks != UFS_NX_UNIXNU_BLOCKS) {
 					why = "unixnu block count mismatch";
 				} else if (l_end == 0 || l_first < UFS_NX_WRITE_FIRST || l_end > UFS_NX_WRITE_END) {
-					why = "loader write window outside NX789J [6 GiB, 19.5 GiB) safe bounds";
+					why = "loader write window outside NX789J [14 GiB, 19.5 GiB) safe bounds";
 				} else if (first >= end || end > UFS_NX_UNIXNU_BLOCKS) {
 					why = "empty intersected write window";
 				} else {
