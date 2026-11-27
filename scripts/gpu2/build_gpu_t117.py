@@ -314,8 +314,8 @@ def run_host_unit_tests(rid):
     env = bridge_env(rid, for_ios=False, m2_mode=False)
     manifest = os.path.join(BB_DIR, "Cargo.toml")
     stats = []
-    # 1. m2v-runtime P5a/P5c unit tests
-    for flt in ["nx789j_cache_cap_tests", "nx789j_block_len_tests"]:
+    # 1. m2v-runtime P5a/P5c/P5f unit tests
+    for flt in ["nx789j_cache_cap_tests", "nx789j_block_len_tests", "nx789j_floor_memory_fallback_tests"]:
         rss, dt, out = run_timed(
             [CARGO, "test", "-j1", "--offline", "--manifest-path", os.path.join(M2V_DIR, "Cargo.toml"),
              "-p", "metal2vulkan-runtime", "--lib", "--target-dir", HOST_TARGET_DIR, flt, "--", "--nocapture"],
@@ -344,7 +344,7 @@ def verify_binary(path):
     assert "arm64e" in file_out, f"Not arm64e: {file_out}"
     otool_h = subprocess.check_output([OTOOL, "-hv", path], text=True)
     print("  otool -hv:\n" + otool_h.strip())
-    assert "CAPS00" in otool_h or "PAC00" in otool_h or "ARM64E" in otool_h, "Unexpected header"
+    assert "ARM64" in otool_h and ("USR00" in otool_h or "PAC00" in otool_h) and "BUNDLE" in otool_h, "Unexpected header"
     otool_l = subprocess.check_output([OTOOL, "-L", path], text=True)
     print("  otool -L:\n" + otool_l.strip())
     for line in otool_l.splitlines()[1:]:

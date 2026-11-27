@@ -1545,6 +1545,65 @@ bad_replay:
 #define DEFAULT_TRANSACTION_BUFFER_SIZE  (128*1024)
 #define MAX_TRANSACTION_BUFFER_SIZE      (3072*1024)
 
+/* HFS_JNL_GROUP_COMMIT_START */
+#define HFS_JNL_BUILTIN_MAX_TBUFFER_SIZE (512 * 1024)
+#define HFS_JNL_MAX_PINNED_BLOCKS        128
+#define HFS_JNL_MIN_PINNED_BLOCKS        32
+
+/*
+ * Bound per-transaction journal group-commit vnode pinning: up to 2 transactions may
+ * hold vnode_ref()s concurrently (one flushing in finish_end_transaction() and one
+ * accumulating in jnl->cur_tr). Capping each transaction at min(128, desiredvnodes / 16)
+ * guarantees total journal-pinned vnodes stay strictly <= desiredvnodes / 8
+ * (<= 128 under CONFIG_VNODES=1024 during early boot graft_tree/bulk symlinks).
+ */
+static int
+journal_pinned_block_limit(int desired_vnodes)
+{
+	int budget = desired_vnodes / 16;
+
+	if (budget < HFS_JNL_MIN_PINNED_BLOCKS) {
+		budget = HFS_JNL_MIN_PINNED_BLOCKS;
+	}
+	if (budget > HFS_JNL_MAX_PINNED_BLOCKS) {
+		budget = HFS_JNL_MAX_PINNED_BLOCKS;
+	}
+	return budget;
+}
+
+static int
+journal_group_commit_allow(int num_blhdrs, int total_bytes, int tbuffer_size,
+    int pinned_blocks, int desired_vnodes)
+{
+	int block_limit = journal_pinned_block_limit(desired_vnodes);
+
+	if (num_blhdrs >= 2) {
+		return 0;
+	}
+	if (pinned_blocks >= block_limit) {
+		return 0;
+	}
+	if (total_bytes > ((tbuffer_size * num_blhdrs) - (tbuffer_size / 8))) {
+		return 0;
+	}
+	return 1;
+}
+/* HFS_JNL_GROUP_COMMIT_END */
+
+static int
+journal_tr_pinned_blocks(const transaction *tr)
+{
+	const block_list_header *b;
+	int blocks = 0;
+
+	for (b = tr->blhdr; b != NULL; b = (const block_list_header *)((long)b->binfo[0].bnum)) {
+		if (b->num_blocks > 1) {
+			blocks += b->num_blocks - 1;
+		}
+	}
+	return blocks;
+}
+
 // XXXdbg - so I can change it in the debugger
 int def_tbuffer_size = 0;
 
@@ -1609,6 +1668,11 @@ size_up_tbuffer(journal *jnl, int tbuffer_size, int phys_blksz)
 	if (jnl->tbuffer_size > MAX_TRANSACTION_BUFFER_SIZE) {
 		jnl->tbuffer_size = MAX_TRANSACTION_BUFFER_SIZE;
 	}
+#ifdef HFS_BUILTIN_XNU
+	if (jnl->tbuffer_size > HFS_JNL_BUILTIN_MAX_TBUFFER_SIZE) {
+		jnl->tbuffer_size = HFS_JNL_BUILTIN_MAX_TBUFFER_SIZE;
+	}
+#endif
 
 	jnl->jhdr->blhdr_size = (jnl->tbuffer_size / jnl->jhdr->jhdr_size) * sizeof(block_info);
 	if (jnl->jhdr->blhdr_size < phys_blksz) {
@@ -3834,6 +3898,22 @@ end_transaction(transaction *tr, int force_it, errno_t (*callback)(void*), void 
     // trim error, then we stop issuing trims for this
     // volume, so we can also coalesce transactions.
 	//
+#ifdef HFS_BUILTIN_XNU
+	{
+		extern int desiredvnodes;
+		int pinned_blocks = journal_tr_pinned_blocks(tr);
+
+		if (force_it == 0
+		    && (jnl->flags & JOURNAL_NO_GROUP_COMMIT) == 0
+		    && journal_group_commit_allow(tr->num_blhdrs, tr->total_bytes, tr->tbuffer_size,
+		        pinned_blocks, desiredvnodes)
+		    && (!(jnl->flags & JOURNAL_USE_UNMAP) || (tr->trim.extent_count < jnl_trim_flush_limit))) {
+
+			jnl->cur_tr = tr;
+			goto done;
+		}
+	}
+#else
     if (   force_it == 0
 		   && (jnl->flags & JOURNAL_NO_GROUP_COMMIT) == 0 
 		   && tr->num_blhdrs < 3
@@ -3843,6 +3923,7 @@ end_transaction(transaction *tr, int force_it, errno_t (*callback)(void*), void 
 		jnl->cur_tr = tr;
 		goto done;
 	}
+#endif
 
 	KERNEL_DEBUG(0xbbbbc018|DBG_FUNC_START, jnl, tr, drop_lock, must_wait, 0);
 

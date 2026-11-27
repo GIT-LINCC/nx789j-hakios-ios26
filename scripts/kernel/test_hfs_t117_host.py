@@ -51,13 +51,15 @@ HFS_DIR = REPO / "patches/xnu-12377/added/bsd/hfs"
 HFS_PATCH = REPO / "patches/xnu-12377/hfs-t117.patch"
 REDWOOD_UFS_C = REPO / "patches/xnu-12377/added/bsd/dev/redwood_ufs.c"
 INIT_C = REPO / "userland/init.c"
+VAR_STORE_C = REPO / "userland/var_store.c"
 DOC_MD = REPO / "docs/hfs_s2_t117.md"
 SELF_PY = Path(__file__).resolve()
 CPU_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_dada_cpu.c"
 LIBMINI = Path("/root/hakios-nx789j/repo/userland/userland/libmini")
 MINI_OBJ = Path("/root/hakios-nx789j/repo/userland/userland/obj/mini.o")
 START_OBJ = Path("/root/hakios-nx789j/repo/userland/userland/obj/start.o")
-INIT_T117_OUT = Path("/root/hakios-nx789j/tmp_test/init_t117")
+INIT_T118_OUT = Path("/root/hakios-nx789j/tmp_test/init_t118")
+VAR_STORE_T118_OUT = Path("/root/hakios-nx789j/tmp_test/var_store_t118")
 HFS_FS_TOOLS = Path("/root/hakios-nx789j/repo/ios26pro/rootfs/System/Library/Filesystems/hfs.fs")
 
 REQUIRED_EXPORTS = [
@@ -118,7 +120,7 @@ def gate1_static_and_lf() -> list[Path]:
     for ex in EXCLUDED_FILES:
         assert not (HFS_DIR / ex).exists(), f"Excluded file present: {ex}"
 
-    all_owned = hfs_files + [HFS_PATCH, REDWOOD_UFS_C, INIT_C, DOC_MD, SELF_PY]
+    all_owned = hfs_files + [HFS_PATCH, REDWOOD_UFS_C, INIT_C, VAR_STORE_C, DOC_MD, SELF_PY]
     cr_hits = []
     for f in all_owned:
         raw = f.read_bytes()
@@ -157,6 +159,10 @@ def gate1_static_and_lf() -> list[Path]:
         assert "2*sizeof(HFSPlusForkData)" not in txt, f"{cf.name} has cross-field dataFork+resourceFork bzero"
         assert "bcopy(data_ptr, &recp->attrData.attrData" not in txt, f"{cf.name} has fake-flex-array attrData[2] bcopy"
 
+    hfs_jnl_txt = (HFS_DIR / "hfs_journal.c").read_text(encoding="utf-8", errors="replace")
+    assert "HFS_JNL_BUILTIN_MAX_TBUFFER_SIZE (512 * 1024)" in hfs_jnl_txt, "hfs_journal.c missing 512 KiB tbuffer cap"
+    assert "journal_group_commit_allow(" in hfs_jnl_txt and "desiredvnodes" in hfs_jnl_txt, "hfs_journal.c missing desiredvnodes group-commit cap"
+
     hfs_h = (HFS_DIR / "hfs.h").read_text(encoding="utf-8", errors="replace")
     assert "10.5" not in hfs_h, "Floating point literal 10.5 still in hfs.h"
 
@@ -169,8 +175,24 @@ def gate1_static_and_lf() -> list[Path]:
     assert "hw.nx789j_shutdown_blank" in init_txt, "init.c HFS standby missing panel shutdown blank latch"
     assert "kern.redwood.var_save" not in init_txt, "init.c must never arm kern.redwood.var_save"
     assert 'mount("ramfs", "/private/var", 0, NULL)' in init_txt, "init.c must preserve default ramfs path"
+    assert '{ "/hal", "/System/Library/Audio/Plug-Ins/HAL" }' in init_txt, "init.c fw_binds[] missing /hal bind for dsu_unixnu=1"
+    assert 'in_image("/bin/var_store")' in init_txt, "init.c migration must resolve var_store via in_image()"
+    assert "MINI_SYS_STATFS64" in init_txt and "(rbin_sf.f_flags & MNT_RDONLY) != 0" in init_txt, "init.c missing RO /redwood/bin check"
 
-    print(f"  PASS: {len(c_files)} .c + {len(h_files)} .h + patch/init/doc/test all CR=0, curated & safe.")
+    vs_txt = VAR_STORE_C.read_text(encoding="utf-8")
+    assert "sdf" not in vs_txt, "var_store.c must never reference LUN 5 / sdf"
+    for req in (
+        "MINI_SYS_STATFS64",
+        "MINI_SYS_SYNC",
+        "VAR_STORE_HFS_LOGIC_START",
+        "watch_hfs_standby",
+        "hfs_readonly_guard",
+        "hw.nx789j_shutdown_blank",
+        'strcmp(fstypename, "hfs") == 0',
+    ):
+        assert req in vs_txt, f"var_store.c missing HFS standby guard: {req}"
+
+    print(f"  PASS: {len(c_files)} .c + {len(h_files)} .h + patch/init/var_store/doc/test all CR=0, curated & safe.")
     return c_files
 
 
@@ -188,6 +210,22 @@ def gate2_host_asan_ubsan() -> None:
     )
     assert m_sio, "UFS_STRATEGY_IO_START..END block not found in redwood_ufs.c"
     prod_sio = m_sio.group(1)
+
+    m_jgc = re.search(
+        r"/\* HFS_JNL_GROUP_COMMIT_START \*/(.*?)/\* HFS_JNL_GROUP_COMMIT_END \*/",
+        (HFS_DIR / "hfs_journal.c").read_text(encoding="utf-8", errors="replace"),
+        re.S,
+    )
+    assert m_jgc, "HFS_JNL_GROUP_COMMIT_START..END block not found in hfs_journal.c"
+    prod_jgc = m_jgc.group(1)
+
+    m_vs = re.search(
+        r"/\* VAR_STORE_HFS_LOGIC_START \*/(.*?)/\* VAR_STORE_HFS_LOGIC_END \*/",
+        VAR_STORE_C.read_text(encoding="utf-8"),
+        re.S,
+    )
+    assert m_vs, "VAR_STORE_HFS_LOGIC_START..END block not found in userland/var_store.c"
+    prod_vs = m_vs.group(1)
 
     harness = r"""
 #include <assert.h>
@@ -270,7 +308,7 @@ static int ufs_read(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len) 
     return g_mock_part_read_rc;
 }
 
-""" + prod_sio + "\n" + prod_logic + r"""
+""" + prod_sio + "\n" + prod_jgc + "\n" + prod_vs + "\n" + prod_logic + r"""
 
 static void put_be16(uint8_t *p, uint16_t v) {
     p[0] = (uint8_t)(v >> 8);
@@ -432,7 +470,59 @@ int main(void) {
         assert(bzero.map_calls == 0 && bzero.unmap_calls == 0);
     }
 
-    printf("HOST_ASAN_UBSAN_OK (12 test groups passed, incl. ufs_strategy_io UPL buf_map/buf_unmap)\n");
+    /* 13. hfs_journal.c group-commit & desiredvnodes vnode-pinning cap tests */
+    {
+        assert(HFS_JNL_BUILTIN_MAX_TBUFFER_SIZE == 512 * 1024);
+        /* At CONFIG_VNODES=1024: per-txn limit = 64 -> 2 concurrent txns <= 128 == desiredvnodes / 8 */
+        assert(journal_pinned_block_limit(1024) == 64);
+        assert(journal_pinned_block_limit(1024) * 2 <= 1024 / 8);
+        /* Low floor & high cap */
+        assert(journal_pinned_block_limit(256) == 32);
+        assert(journal_pinned_block_limit(512) == 32);
+        assert(journal_pinned_block_limit(2048) == 128);
+        assert(journal_pinned_block_limit(32768) == 128);
+
+        /* Under CONFIG_VNODES=1024: allow up to 63 pinned blocks in 1 blhdr, force flush at 64 */
+        assert(journal_group_commit_allow(1, 256 * 1024, 512 * 1024, 63, 1024) == 1);
+        assert(journal_group_commit_allow(1, 256 * 1024, 512 * 1024, 64, 1024) == 0);
+        /* Under 32768 vnodes: allow 127 pinned blocks within 448 KiB, force flush at 128 or > 448 KiB */
+        assert(journal_group_commit_allow(1, 448 * 1024, 512 * 1024, 111, 32768) == 1);
+        assert(journal_group_commit_allow(1, 448 * 1024 + 4096, 512 * 1024, 112, 32768) == 0);
+        assert(journal_group_commit_allow(1, 256 * 1024, 512 * 1024, 128, 32768) == 0);
+        /* 2nd blhdr ALWAYS forces flush */
+        assert(journal_group_commit_allow(2, 64 * 1024, 512 * 1024, 16, 32768) == 0);
+    }
+
+    /* 14. var_store.c native statfs64 HFSX detection & RO/standby dispatch tests */
+    {
+        /* Trust real mounted fstype when statfs64 succeeds */
+        assert(var_fstype_is_hfs(0, "hfs", 0) == 1);
+        assert(var_fstype_is_hfs(0, "hfs", 1) == 1);
+        assert(var_fstype_is_hfs(0, "ramfs", 1) == 0); /* HFS fallback -> ramfs must NOT lock out ramfs var_store */
+        assert(var_fstype_is_hfs(0, "apfs", 0) == 0);
+        assert(var_fstype_is_hfs(0, "", 1) == 0);
+        /* Fallback to boot-arg only if statfs64 syscall itself fails */
+        assert(var_fstype_is_hfs(-1, NULL, 1) == 1);
+        assert(var_fstype_is_hfs(-1, NULL, 0) == 0);
+
+        /* Ramfs mode (is_hfs=0): 100% legacy normal dispatch */
+        assert(var_store_dispatch_action("watch", 0) == VAR_ACT_NORMAL);
+        assert(var_store_dispatch_action("save", 0) == VAR_ACT_NORMAL);
+        assert(var_store_dispatch_action("erase", 0) == VAR_ACT_NORMAL);
+        assert(var_store_dispatch_action("load", 0) == VAR_ACT_NORMAL);
+        assert(var_store_dispatch_action("show", 0) == VAR_ACT_NORMAL);
+
+        /* HFSX mode (is_hfs=1): watch -> standby, save/erase -> refuse, load/show/other -> RO */
+        assert(var_store_dispatch_action("watch", 1) == VAR_ACT_HFS_STANDBY);
+        assert(var_store_dispatch_action("save", 1) == VAR_ACT_HFS_REFUSE_RW);
+        assert(var_store_dispatch_action("erase", 1) == VAR_ACT_HFS_REFUSE_RW);
+        assert(var_store_dispatch_action("load", 1) == VAR_ACT_HFS_ALLOW_RO);
+        assert(var_store_dispatch_action("show", 1) == VAR_ACT_HFS_ALLOW_RO);
+        assert(var_store_dispatch_action("unknown", 1) == VAR_ACT_HFS_ALLOW_RO);
+        assert(var_store_dispatch_action(NULL, 1) == VAR_ACT_HFS_ALLOW_RO);
+    }
+
+    printf("HOST_ASAN_UBSAN_OK (14 test groups passed, incl. ufs_strategy_io, hfs_journal cap & var_store HFS standby)\n");
     return 0;
 }
 """
@@ -551,6 +641,13 @@ def gate4_xnu_shadow_compile(c_files: list[Path]) -> None:
             if ln.strip()
         }
         assert "_buf_map" in rufs_undef and "_buf_unmap" in rufs_undef, "redwood_ufs.o must import _buf_map and _buf_unmap"
+        jnl_o = td_p / "hfs_journal.o"
+        jnl_undef = {
+            ln.strip()
+            for ln in run([llvm_nm, "-u", str(jnl_o)]).stdout.splitlines()
+            if ln.strip()
+        }
+        assert "_desiredvnodes" in jnl_undef, "hfs_journal.o must reference _desiredvnodes for group-commit vnode cap"
 
         defs_all: set[str] = set()
         for _, o in objs:
@@ -624,11 +721,12 @@ def gate4_xnu_shadow_compile(c_files: list[Path]) -> None:
 
 
 def gate5_userland_and_memlat() -> None:
-    print("=== Gate 5: init_t117 arm64e build+sign, 23G90 hfs.fs tools, dadamemlat=1 readiness ===")
+    print("=== Gate 5: init_t118 & var_store_t118 arm64e build+sign, statfs64 ABI, 23G90 hfs.fs tools ===")
     assert MINI_OBJ.is_file() and START_OBJ.is_file() and LIBMINI.is_dir()
-    INIT_T117_OUT.parent.mkdir(parents=True, exist_ok=True)
+    INIT_T118_OUT.parent.mkdir(parents=True, exist_ok=True)
     base = Path("/root/hakios-nx789j")
     sdk = base / "sdk/iPhoneOS.xnu.sdk"
+    llvm_objdump = shutil.which("llvm-objdump") or "/usr/local/bin/llvm-objdump"
     tc_env = dict(os.environ)
     tc_env["PATH"] = f"{base}/host-bin:/opt/unixnu-linux/CommandLineTools/usr/bin:/opt/unixnu-linux/bin:{tc_env.get('PATH', '')}"
     tc_env["XNU_TOOLCHAIN_BIN"] = f"{base}/host-bin /opt/unixnu-linux/CommandLineTools/usr/bin /opt/unixnu-linux/XcodeDefault.xctoolchain/usr/bin"
@@ -639,17 +737,43 @@ def gate5_userland_and_memlat() -> None:
     tc_env["XNU_SDK_PATH"] = str(sdk)
     tc_env["LC_ALL"] = "C"
 
-    run([
-        "xnu-clang", "-arch", "arm64e", "-Os", "-static", "-nostdlib", "-ffreestanding",
-        "-fno-stack-protector", "-fno-builtin", "-Wall", "-Wextra", "-Werror",
-        f"-I{LIBMINI}", "-Wl,-e,_start", "-Wl,-pagezero_size,0x100000000",
-        "-o", str(INIT_T117_OUT),
-        str(INIT_C), str(MINI_OBJ), str(START_OBJ),
-    ], env=tc_env)
-    run(["codesign", "-f", "-s", "-", str(INIT_T117_OUT)], env=tc_env)
-    run(["codesign", "-v", str(INIT_T117_OUT)], env=tc_env)
-    os.chmod(INIT_T117_OUT, 0o755)
-    print(f"  PASS: {INIT_T117_OUT} size={INIT_T117_OUT.stat().st_size} B sha256={sha256_file(INIT_T117_OUT)}")
+    # Cross-check struct statfs (__DARWIN_STRUCT_STATFS64) layout directly against arm64e iPhoneOS.sdk <sys/mount.h>
+    ios_sdk = base / "sdk/iPhoneOS.sdk"
+    with tempfile.TemporaryDirectory(prefix="hfs_abi_chk_") as td:
+        abi_c = Path(td) / "abi_statfs64.c"
+        abi_c.write_text(
+            "#include <stddef.h>\n"
+            "#include <sys/mount.h>\n"
+            "_Static_assert(sizeof(struct statfs) == 2168, \"sdk statfs64 size\");\n"
+            "_Static_assert(offsetof(struct statfs, f_flags) == 64, \"sdk f_flags off\");\n"
+            "_Static_assert(offsetof(struct statfs, f_fstypename) == 72, \"sdk f_fstypename off\");\n",
+            encoding="utf-8",
+        )
+        run(["xnu-clang", "-arch", "arm64e", "-isysroot", str(ios_sdk), "-fsyntax-only", str(abi_c)], env=tc_env)
+    print("  PASS: arm64e iPhoneOS.sdk struct statfs(64) ABI verified (sizeof=2168, f_flags@64, f_fstypename@72).")
+
+    for name, src_c, out_bin in (
+        ("init_t118", INIT_C, INIT_T118_OUT),
+        ("var_store_t118", VAR_STORE_C, VAR_STORE_T118_OUT),
+    ):
+        run([
+            "xnu-clang", "-arch", "arm64e", "-Os", "-static", "-nostdlib", "-ffreestanding",
+            "-fno-stack-protector", "-fno-builtin", "-Wall", "-Wextra", "-Werror",
+            f"-I{LIBMINI}", "-Wl,-e,_start", "-Wl,-pagezero_size,0x100000000",
+            "-o", str(out_bin),
+            str(src_c), str(MINI_OBJ), str(START_OBJ),
+        ], env=tc_env)
+        run(["codesign", "-f", "-s", "-", str(out_bin)], env=tc_env)
+        run(["codesign", "-v", str(out_bin)], env=tc_env)
+        os.chmod(out_bin, 0o755)
+        print(f"  PASS: {out_bin} size={out_bin.stat().st_size} B sha256={sha256_file(out_bin)}")
+
+    # Verify var_store_t118 uses hardware IEEE CRC32 (0 Castagnoli crc32c)
+    vs_dis = run([llvm_objdump, "-d", str(VAR_STORE_T118_OUT)]).stdout
+    ieee_cnt = len(re.findall(r"\bcrc32[bhwx]\b", vs_dis))
+    cast_cnt = len(re.findall(r"\bcrc32c[bhwx]\b", vs_dis))
+    assert ieee_cnt > 0 and cast_cnt == 0, f"var_store_t118 CRC32 mismatch: ieee={ieee_cnt}, castagnoli={cast_cnt}"
+    print(f"  PASS: var_store_t118 CRC32 hardware instructions verified (ieee={ieee_cnt}, castagnoli={cast_cnt}).")
 
     # Verify official Apple HFS userland tools already ship in 23G90 rootfs
     for tool in ("newfs_hfs", "fsck_hfs", "mount_hfs"):
@@ -681,7 +805,19 @@ def gate6_manifest() -> None:
     for p in hfs_files:
         tree_h.update(p.name.encode("utf-8") + b"\0" + p.read_bytes())
     print(f"  bsd/hfs/*          : {len(hfs_files)} files ({c_cnt} .c, {h_cnt} .h), {total_hfs_bytes} B, tree_sha256={tree_h.hexdigest()}")
-    for p in (HFS_DIR / "hfs_catalog.c", HFS_DIR / "hfs_xattr.c", REDWOOD_UFS_C, HFS_PATCH, INIT_C, DOC_MD, SELF_PY, INIT_T117_OUT):
+    for p in (
+        HFS_DIR / "hfs_catalog.c",
+        HFS_DIR / "hfs_xattr.c",
+        HFS_DIR / "hfs_journal.c",
+        REDWOOD_UFS_C,
+        HFS_PATCH,
+        INIT_C,
+        VAR_STORE_C,
+        DOC_MD,
+        SELF_PY,
+        INIT_T118_OUT,
+        VAR_STORE_T118_OUT,
+    ):
         print(f"  {p.name:22s}: {p.stat().st_size:8d} B, sha256={sha256_file(p)}")
 
 

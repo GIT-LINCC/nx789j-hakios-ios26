@@ -97,6 +97,109 @@ index 11cdfaf..e27471d 100644
              &counters,
          );
          // The translator's window: the device's `maxPushConstantsSize` up to 256 bytes.
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index f907ed1..cf6a4f6 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -302,6 +302,14 @@ pub(crate) const SHARED_MEMORY: vk::MemoryPropertyFlags = vk::MemoryPropertyFlag
+         | vk::MemoryPropertyFlags::HOST_CACHED.as_raw(),
+ );
+ 
++/// NX789J P5f: Fallback Shared memory flags for unified-memory write-combined Turnip/RedwoodGPU
++/// drivers that expose DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT without HOST_CACHED.
++pub(crate) const SHARED_MEMORY_FALLBACK: vk::MemoryPropertyFlags =
++    vk::MemoryPropertyFlags::from_raw(
++        vk::MemoryPropertyFlags::HOST_VISIBLE.as_raw()
++            | vk::MemoryPropertyFlags::HOST_COHERENT.as_raw(),
++    );
++
+ /// The flags of the memory type the parameter ring lives in: memory the GPU reads at its own speed
+ /// and the host writes without a flush.
+ pub(crate) const RING_MEMORY: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::from_raw(
+@@ -1542,6 +1550,19 @@ pub(crate) unsafe fn memory_types(
+ pub(crate) fn choose(
+     memory: &vk::PhysicalDeviceMemoryProperties,
+     usable: u32,
++) -> Result<MemoryTypes, Vec<Missing>> {
++    let allow_uncached_shared = cfg!(target_os = "ios")
++        || std::env::var("M2V_ALLOW_UNCACHED_SHARED")
++            .ok()
++            .as_deref()
++            == Some("1");
++    choose_with_fallback(memory, usable, allow_uncached_shared)
++}
++
++pub(crate) fn choose_with_fallback(
++    memory: &vk::PhysicalDeviceMemoryProperties,
++    usable: u32,
++    allow_uncached_shared: bool,
+ ) -> Result<MemoryTypes, Vec<Missing>> {
+     let first = |flags: vk::MemoryPropertyFlags| {
+         (0u32..)
+@@ -1549,9 +1570,16 @@ pub(crate) fn choose(
+             .find(|(index, kind)| usable & (1 << index) != 0 && kind.property_flags.contains(flags))
+             .map(|(index, _)| index)
+     };
++    let shared = first(SHARED_MEMORY).or_else(|| {
++        if allow_uncached_shared {
++            first(SHARED_MEMORY_FALLBACK)
++        } else {
++            None
++        }
++    });
+     match (
+         first(PRIVATE_MEMORY),
+-        first(SHARED_MEMORY),
++        shared,
+         first(RING_MEMORY),
+     ) {
+         (Some(private), Some(shared), Some(ring)) => Ok(MemoryTypes {
+@@ -1734,3 +1762,45 @@ pub(crate) fn time_domain_name(domain: vk::TimeDomainKHR) -> &'static str {
+         _ => "an unnamed time domain",
+     }
+ }
++#[cfg(test)]
++mod nx789j_floor_memory_fallback_tests {
++    use super::*;
++
++    fn mk_props(flags: &[vk::MemoryPropertyFlags]) -> vk::PhysicalDeviceMemoryProperties {
++        let mut p = vk::PhysicalDeviceMemoryProperties::default();
++        p.memory_type_count = flags.len() as u32;
++        for (i, &f) in flags.iter().enumerate() {
++            p.memory_types[i] = vk::MemoryType {
++                property_flags: f,
++                heap_index: 0,
++            };
++        }
++        p
++    }
++
++    #[test]
++    fn turnip_write_combine_shared_fallback_and_strict_contract() {
++        let wc_only = mk_props(&[RING_MEMORY]);
++        // Strict upstream contract refuses when HOST_CACHED is absent.
++        let err = choose_with_fallback(&wc_only, u32::MAX, false).unwrap_err();
++        assert_eq!(err.len(), 1);
++        assert!(matches!(err[0], Missing::MemoryType { .. }));
++
++        // iOS / NX789J Turnip fallback accepts HOST_VISIBLE | HOST_COHERENT.
++        let picked = choose_with_fallback(&wc_only, u32::MAX, true).unwrap();
++        assert_eq!(picked.private, 0);
++        assert_eq!(picked.shared, 0);
++        assert_eq!(picked.ring, 0);
++
++        // When HOST_CACHED IS present, always prefer it even with fallback enabled.
++        let with_cached = mk_props(&[RING_MEMORY, SHARED_MEMORY]);
++        let pref = choose_with_fallback(&with_cached, u32::MAX, true).unwrap();
++        assert_eq!(pref.private, 0);
++        assert_eq!(pref.shared, 1);
++        assert_eq!(pref.ring, 0);
++
++        // Without HOST_COHERENT, even fallback still refuses.
++        let no_coherent = mk_props(&[vk::MemoryPropertyFlags::DEVICE_LOCAL]);
++        assert!(choose_with_fallback(&no_coherent, u32::MAX, true).is_err());
++    }
++}
 diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
 index 0d1bdc8..bc0ca5f 100644
 --- a/crates/metal2vulkan-runtime/src/memory.rs

@@ -315,6 +315,7 @@ head_checksum(const struct head *h)
 /* ---- the store, as a stream of bytes in one slot ---- */
 
 static int fd = -1;
+static int hfs_readonly_guard;
 static uint8_t *buffer;
 static uint8_t *already;                /* what the slot holds there now, to not write it again */
 static uint64_t skipped_blocks, written_blocks;
@@ -343,6 +344,11 @@ device_write(off_t where, const void *data, uint64_t n)
 {
 	const uint8_t *p = data;
 
+	if (hfs_readonly_guard) {
+		printf("var_store[hfs-standby]: REFUSED write (%llu bytes at %lld) while /private/var is native HFSX\n",
+		    (unsigned long long)n, (long long)where);
+		return 0;
+	}
 	if (where < STORE_AT || where >= STORE_END || n == 0 ||
 	    (where % BLOCK) != 0 || (n % BLOCK) != 0 ||
 	    n > (uint64_t)(STORE_END - where)) {
@@ -1424,8 +1430,10 @@ bootok(void)
 	return 1;
 }
 
-/* XNU arm64e raw syscall ABI for trampoline-free SIGTERM/SIGINT capture under -nostdlib */
+/* XNU arm64e raw syscall ABI for trampoline-free SIGTERM/SIGINT capture, statfs64 & sync under -nostdlib */
+#define MINI_SYS_SYNC           36
 #define MINI_SYS_SIGPROCMASK    48
+#define MINI_SYS_STATFS64       345
 #define MINI_SYS_KQUEUE         362
 #define MINI_SYS_KEVENT         363
 #define MINI_SIG_BLOCK          1
@@ -1435,6 +1443,8 @@ bootok(void)
 #define MINI_EV_ADD             0x0001u
 #define MINI_EV_ENABLE          0x0004u
 #define MINI_EV_CLEAR           0x0020u
+#define MINI_MFSTYPENAMELEN     16
+#define MINI_MAXPATHLEN         1024
 
 struct mini_kevent {
 	uint64_t ident;
@@ -1450,8 +1460,85 @@ struct mini_timespec {
 	int64_t tv_nsec;
 };
 
+struct mini_statfs64 {
+	uint32_t f_bsize;
+	int32_t  f_iosize;
+	uint64_t f_blocks;
+	uint64_t f_bfree;
+	uint64_t f_bavail;
+	uint64_t f_files;
+	uint64_t f_ffree;
+	int32_t  f_fsid[2];
+	uint32_t f_owner;
+	uint32_t f_type;
+	uint32_t f_flags;
+	uint32_t f_fssubtype;
+	char     f_fstypename[MINI_MFSTYPENAMELEN];
+	char     f_mntonname[MINI_MAXPATHLEN];
+	char     f_mntfromname[MINI_MAXPATHLEN];
+	uint32_t f_flags_ext;
+	uint32_t f_reserved[7];
+};
+
 _Static_assert(sizeof(struct mini_kevent) == 32, "kevent ABI mismatch");
 _Static_assert(sizeof(struct mini_timespec) == 16, "timespec ABI mismatch");
+_Static_assert(sizeof(struct mini_statfs64) == 2168, "statfs64 ABI mismatch");
+_Static_assert(offsetof(struct mini_statfs64, f_flags) == 64, "statfs64 f_flags offset mismatch");
+_Static_assert(offsetof(struct mini_statfs64, f_fstypename) == 72, "statfs64 f_fstypename offset mismatch");
+
+/* VAR_STORE_HFS_LOGIC_START */
+enum var_hfs_action {
+	VAR_ACT_NORMAL = 0,         /* ramfs mode: legacy var_store archive behavior */
+	VAR_ACT_HFS_STANDBY = 1,    /* HFSX mode + watch: <10ms SIGTERM blank+sync standby */
+	VAR_ACT_HFS_REFUSE_RW = 2,  /* HFSX mode + save/erase: refuse write ([6, 14 GiB) RO) */
+	VAR_ACT_HFS_ALLOW_RO = 3,   /* HFSX mode + load/show: allow read-only archive inspection/migration */
+};
+
+static int
+var_fstype_is_hfs(int statfs_rc, const char *fstypename, int bootarg_var_fs_hfs)
+{
+	if (statfs_rc == 0 && fstypename != NULL) {
+		return strcmp(fstypename, "hfs") == 0;
+	}
+	return bootarg_var_fs_hfs != 0;
+}
+
+static enum var_hfs_action
+var_store_dispatch_action(const char *what, int is_hfs)
+{
+	if (!is_hfs) {
+		return VAR_ACT_NORMAL;
+	}
+	if (what != NULL && strcmp(what, "watch") == 0) {
+		return VAR_ACT_HFS_STANDBY;
+	}
+	if (what != NULL && (strcmp(what, "save") == 0 || strcmp(what, "erase") == 0)) {
+		return VAR_ACT_HFS_REFUSE_RW;
+	}
+	return VAR_ACT_HFS_ALLOW_RO;
+}
+/* VAR_STORE_HFS_LOGIC_END */
+
+static int
+var_detect_hfs(char fstype_out[MINI_MFSTYPENAMELEN])
+{
+	struct mini_statfs64 sf;
+	long rc;
+
+	memset(&sf, 0, sizeof(sf));
+	rc = mini_syscall(MINI_SYS_STATFS64, (long)ROOT, (long)&sf, 0, 0, 0, 0);
+	sf.f_fstypename[MINI_MFSTYPENAMELEN - 1] = '\0';
+	if (fstype_out != NULL) {
+		if (rc == 0) {
+			memcpy(fstype_out, sf.f_fstypename, MINI_MFSTYPENAMELEN);
+		} else {
+			static const char unk[] = "unknown";
+			memcpy(fstype_out, unk, sizeof(unk));
+		}
+	}
+	return var_fstype_is_hfs(rc == 0 ? 0 : -1, rc == 0 ? sf.f_fstypename : NULL,
+	    boot_arg_is("var_fs", "hfs"));
+}
 
 static int
 watch_signal_kq_open(void)
@@ -1480,6 +1567,49 @@ watch_signal_kq_open(void)
 		return -1;
 	}
 	return kq;
+}
+
+/*
+ * Native HFSX+Journal standby daemon when /private/var is mounted on /dev/ufs_var.
+ * Never opens /dev/rufs_unixnu or arms kern.redwood.var_save, so the legacy [6, 14 GiB)
+ * archive stays strictly read-only while SIGTERM still blanks OLED and flushes HFS buffers
+ * in < 10 ms at 0% idle CPU.
+ */
+static int
+watch_hfs_standby(const char *fstype)
+{
+	int kq;
+
+	printf("var_store[hfs-standby]: /private/var is native %s; [6, 14 GiB) archive read-only & untouched\n",
+	    fstype != NULL ? fstype : "hfs");
+	kq = watch_signal_kq_open();
+	if (kq < 0) {
+		printf("var_store[hfs-standby]: kqueue signal setup failed (%s)\n", strerror(errno));
+		return 1;
+	}
+	for (;;) {
+		struct mini_kevent ev;
+		long n = mini_syscall(MINI_SYS_KEVENT, kq, 0, 0, (long)&ev, 1, 0);
+
+		if (n > 0 && ev.filter == MINI_EVFILT_SIGNAL) {
+			if (ev.ident == MINI_SIGTERM) {
+				if (sysctl_set_int("hw.nx789j_shutdown_blank", 1) != 0) {
+					(void)sysctl_set_int("hw.nx789j_panel_power", 0);
+				}
+			}
+			(void)mini_syscall(MINI_SYS_SYNC, 0, 0, 0, 0, 0, 0);
+			printf("var_store[hfs-standby]: signal %llu -> %ssync complete, exiting\n",
+			    (unsigned long long)ev.ident,
+			    ev.ident == MINI_SIGTERM ? "blank+" : "");
+			close(kq);
+			return 1;
+		}
+		if (n < 0 && errno != 4 /* EINTR */) {
+			break;
+		}
+	}
+	close(kq);
+	return 1;
 }
 
 static int
@@ -1611,7 +1741,9 @@ int
 main(int argc, char **argv, char **envp)
 {
 	const char *what = argc > 1 ? argv[1] : "show";
-	int ok;
+	char fstype[MINI_MFSTYPENAMELEN];
+	int is_hfs, need_rw, ok;
+	enum var_hfs_action action;
 
 	(void)envp;
 	crc_init();
@@ -1620,6 +1752,19 @@ main(int argc, char **argv, char **envp)
 	}
 	if (strcmp(what, "stamp") == 0) {
 		return stamp(argc > 2 ? argv[2] : "/private/var/redwood-stamp") ? 0 : 1;
+	}
+	is_hfs = var_detect_hfs(fstype);
+	if (is_hfs) {
+		hfs_readonly_guard = 1;
+	}
+	action = var_store_dispatch_action(what, is_hfs);
+	if (action == VAR_ACT_HFS_STANDBY) {
+		return watch_hfs_standby(fstype) ? 0 : 1;
+	}
+	if (action == VAR_ACT_HFS_REFUSE_RW) {
+		printf("var_store[hfs-standby]: refusing '%s' while /private/var is native %s ([6, 14 GiB) archive is read-only)\n",
+		    what, fstype);
+		return 0;
 	}
 	buffer = mmap(NULL, BUFFER, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
 	links = mmap(NULL, LINKS * sizeof(*links), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -1639,7 +1784,12 @@ main(int argc, char **argv, char **envp)
 		}
 		return watch(argc > 2 ? (int)parse_number(argv[2]) : 0) ? 0 : 1;
 	}
-	fd = open(DEVICE, strcmp(what, "load") == 0 || strcmp(what, "show") == 0 ? O_RDONLY : O_RDWR, 0);
+	need_rw = (strcmp(what, "save") == 0 || strcmp(what, "erase") == 0);
+	if (need_rw && hfs_readonly_guard) {
+		printf("var_store[hfs-standby]: REFUSED O_RDWR open for '%s' in HFSX mode\n", what);
+		return 0;
+	}
+	fd = open(DEVICE, need_rw ? O_RDWR : O_RDONLY, 0);
 	if (fd < 0) {
 		printf("var_store: %s: %s (the kernel takes writes with ufs_write=1)\n", DEVICE,
 		    strerror(errno));

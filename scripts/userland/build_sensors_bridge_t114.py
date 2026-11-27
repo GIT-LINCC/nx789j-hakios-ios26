@@ -203,6 +203,34 @@ rw_sensors_orient_label(uint32_t orient)
 	}
 }
 
+/*
+ * B1 (trial-119) pure EDR 1.0x clamp helpers (shared verbatim with host ASan+UBSan unit tests):
+ *   On NX789J MiniIOMobileFramebuffer (no DPU hardware EDR matrix), CoreBrightness's libEDR
+ *   grants 1.200000x headroom (Nits=177.6375 -> NitsPhysical=213.165) on iOS 26 Liquid Glass,
+ *   scaling GPU-composited SDR white to sRGB(1/1.2)*255 = RGB(235,235,235) while Direct Scanout
+ *   emits raw RGB(255,255,255) on app-launch completion -> single-frame +20% brightness flash.
+ *   Clamping EDR headroom to 1.0f in backboardd keeps GPU compositing and Direct Scanout
+ *   bit-identical (RGB 255, NitsPhysical == Nits) while preserving manual backlight control.
+ */
+static inline bool
+rw_bb_edr_clamp_disabled(const char *env_val)
+{
+	if (env_val == NULL || env_val[0] == '\0') {
+		return false;
+	}
+	return strcmp(env_val, "1") == 0 || strcmp(env_val, "true") == 0 ||
+	       strcmp(env_val, "TRUE") == 0 || strcmp(env_val, "yes") == 0;
+}
+
+static inline float
+rw_bb_clamp_edr_headroom(float h)
+{
+	if (!(h == h) || h <= 0.0f || h > 1.0f) {
+		return 1.0f;
+	}
+	return h;
+}
+
 #ifndef RW_SENSORS_BRIDGE_HOST_TEST
 
 #include <CoreFoundation/CoreFoundation.h>
@@ -210,6 +238,7 @@ rw_sensors_orient_label(uint32_t orient)
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <mach-o/dyld.h>
 #include <mach/mach_time.h>
 #include <notify.h>
 #include <objc/message.h>
@@ -974,6 +1003,167 @@ rw_sb_install_traits_hook(void)
 	return g_orig_sb_setup_pipeline != NULL;
 }
 
+/* ---- B1 (trial-119): backboardd early EDR 1.0x clamp (eliminates RGB 235->255 launch brightness flash) ---- */
+static volatile int g_bb_edr_enabled;
+static volatile int g_bb_edr_cbedr_hooked;
+static volatile int g_bb_edr_proxy_hooked;
+
+typedef id (*fn_cbedr_init_t)(id, SEL, unsigned long, float, float);
+typedef void (*fn_cb_set_f_t)(id, SEL, float);
+typedef float (*fn_cb_get_f_t)(id, SEL);
+typedef float (*fn_cb_map_f_t)(id, SEL, float);
+
+static fn_cbedr_init_t g_orig_cbedr_init;
+static fn_cb_set_f_t g_orig_cbedr_set_max;
+static fn_cb_map_f_t g_orig_cbedr_clamp;
+static fn_cb_get_f_t g_orig_cbedr_avail;
+static fn_cb_map_f_t g_orig_cbedr_capped;
+static fn_cb_set_f_t g_orig_proxy_set_hr;
+static fn_cb_set_f_t g_orig_proxy_set_pot;
+static fn_cb_set_f_t g_orig_proxy_set_ref;
+
+static int
+rw_bb_hook_inst(Class cls, const char *sel_name, IMP repl, IMP *orig)
+{
+	Method m = cls != Nil ? class_getInstanceMethod(cls, sel_registerName(sel_name)) : NULL;
+	IMP cur;
+
+	if (m == NULL) {
+		return 0;
+	}
+	cur = method_getImplementation(m);
+	if (cur != repl) {
+		if (orig != NULL && *orig == NULL) {
+			*orig = cur;
+		}
+		method_setImplementation(m, repl);
+	}
+	return 1;
+}
+
+static id
+rw_bb_cbedr_init_hook(id self, SEL _cmd, unsigned long policy, float pot, float ref)
+{
+	pot = rw_bb_clamp_edr_headroom(pot);
+	ref = rw_bb_clamp_edr_headroom(ref);
+	return g_orig_cbedr_init != NULL ? g_orig_cbedr_init(self, _cmd, policy, pot, ref) : self;
+}
+
+static void
+rw_bb_cbedr_set_max_hook(id self, SEL _cmd, float h)
+{
+	if (g_orig_cbedr_set_max != NULL) {
+		g_orig_cbedr_set_max(self, _cmd, rw_bb_clamp_edr_headroom(h));
+	}
+}
+
+static float
+rw_bb_cbedr_clamp_hook(id self, SEL _cmd, float h)
+{
+	float r = g_orig_cbedr_clamp != NULL ? g_orig_cbedr_clamp(self, _cmd, rw_bb_clamp_edr_headroom(h)) : 1.0f;
+	return rw_bb_clamp_edr_headroom(r);
+}
+
+static float
+rw_bb_cbedr_avail_hook(id self, SEL _cmd)
+{
+	float r = g_orig_cbedr_avail != NULL ? g_orig_cbedr_avail(self, _cmd) : 1.0f;
+	return rw_bb_clamp_edr_headroom(r);
+}
+
+static float
+rw_bb_cbedr_capped_hook(id self, SEL _cmd, float h)
+{
+	float r = g_orig_cbedr_capped != NULL ? g_orig_cbedr_capped(self, _cmd, rw_bb_clamp_edr_headroom(h)) : 1.0f;
+	return rw_bb_clamp_edr_headroom(r);
+}
+
+static void
+rw_bb_proxy_set_hr_hook(id self, SEL _cmd, float h)
+{
+	if (g_orig_proxy_set_hr != NULL) {
+		g_orig_proxy_set_hr(self, _cmd, rw_bb_clamp_edr_headroom(h));
+	}
+}
+
+static void
+rw_bb_proxy_set_pot_hook(id self, SEL _cmd, float h)
+{
+	if (g_orig_proxy_set_pot != NULL) {
+		g_orig_proxy_set_pot(self, _cmd, rw_bb_clamp_edr_headroom(h));
+	}
+}
+
+static void
+rw_bb_proxy_set_ref_hook(id self, SEL _cmd, float h)
+{
+	if (g_orig_proxy_set_ref != NULL) {
+		g_orig_proxy_set_ref(self, _cmd, rw_bb_clamp_edr_headroom(h));
+	}
+}
+
+static void
+rw_bb_apply_edr_hooks(void)
+{
+	if (!g_bb_edr_enabled) {
+		return;
+	}
+	if (!g_bb_edr_cbedr_hooked) {
+		Class c = objc_getClass("CBEDR");
+		if (c != Nil && __sync_bool_compare_and_swap(&g_bb_edr_cbedr_hooked, 0, 1)) {
+			int h1 = rw_bb_hook_inst(c, "initWithRampPolicy:potentialHeadroom:andReferenceHeadroom:",
+			    (IMP)rw_bb_cbedr_init_hook, (IMP *)&g_orig_cbedr_init);
+			int h2 = rw_bb_hook_inst(c, "setMaxHeadroom:",
+			    (IMP)rw_bb_cbedr_set_max_hook, (IMP *)&g_orig_cbedr_set_max);
+			int h3 = rw_bb_hook_inst(c, "clampHeadroom:",
+			    (IMP)rw_bb_cbedr_clamp_hook, (IMP *)&g_orig_cbedr_clamp);
+			int h4 = rw_bb_hook_inst(c, "availableHeadroom",
+			    (IMP)rw_bb_cbedr_avail_hook, (IMP *)&g_orig_cbedr_avail);
+			int h5 = rw_bb_hook_inst(c, "cappedHeadroomFromUncapped:",
+			    (IMP)rw_bb_cbedr_capped_hook, (IMP *)&g_orig_cbedr_capped);
+			say("[redwood26-sensors] edr-clamp: CBEDR hooks=%d/%d/%d/%d/%d\n", h1, h2, h3, h4, h5);
+		}
+	}
+	if (!g_bb_edr_proxy_hooked) {
+		Class p = objc_getClass("CBBrightnessProxyCA");
+		if (p != Nil && __sync_bool_compare_and_swap(&g_bb_edr_proxy_hooked, 0, 1)) {
+			int h1 = rw_bb_hook_inst(p, "setHeadroom:",
+			    (IMP)rw_bb_proxy_set_hr_hook, (IMP *)&g_orig_proxy_set_hr);
+			int h2 = rw_bb_hook_inst(p, "setPotentialHeadroom:",
+			    (IMP)rw_bb_proxy_set_pot_hook, (IMP *)&g_orig_proxy_set_pot);
+			int h3 = rw_bb_hook_inst(p, "setReferenceHeadroom:",
+			    (IMP)rw_bb_proxy_set_ref_hook, (IMP *)&g_orig_proxy_set_ref);
+			say("[redwood26-sensors] edr-clamp: CBBrightnessProxyCA hooks=%d/%d/%d\n", h1, h2, h3);
+		}
+	}
+}
+
+static void
+rw_bb_edr_image_added(const struct mach_header *mh, intptr_t slide)
+{
+	(void)mh;
+	(void)slide;
+	rw_bb_apply_edr_hooks();
+}
+
+static void
+rw_bb_init_edr_clamp(void)
+{
+	if (rw_bb_edr_clamp_disabled(getenv("RW_ALLOW_EDR"))) {
+		say("[redwood26-sensors] edr-clamp: bypassed via RW_ALLOW_EDR\n");
+		return;
+	}
+	/* Set QuartzCore EDR/IOMFB env vars at constructor time BEFORE CARenderServerStart(). */
+	setenv("CA_DISPLAY_EDR_HEADROOM", "1", 1);
+	setenv("CA_FRAMEBUFFER_EDR_HEADROOM", "1", 1);
+	setenv("CA_FP16_MIN_HEADROOM", "1e30", 1);
+	setenv("CA_ALLOW_EDR_MIRRORING", "0", 1);
+	setenv("CA_USE_IOMFB_EDRFACTOR", "0", 1);
+	g_bb_edr_enabled = 1;
+	rw_bb_apply_edr_hooks();
+	_dyld_register_func_for_add_image(rw_bb_edr_image_added);
+}
+
 __attribute__((constructor))
 static void
 redwood26_sensors_init(void)
@@ -983,13 +1173,14 @@ redwood26_sensors_init(void)
 	pthread_t thr;
 
 	if (role == RW_SENSORS_ROLE_BACKBOARDD) {
-		say("[redwood26-sensors] t114v2 companion loaded in backboardd\n");
+		say("[redwood26-sensors] t114v2+b1 companion loaded in backboardd\n");
+		rw_bb_init_edr_clamp();
 		if (pthread_create(&thr, NULL, rw_sensors_bridge_thread, NULL) == 0) {
 			pthread_detach(thr);
 		}
 	} else if (role == RW_SENSORS_ROLE_SPRINGBOARD) {
 		bool hooked = rw_sb_install_traits_hook();
-		say("[redwood26-sensors] t114v2 companion loaded in SpringBoard (traits_hook=%d)\n",
+		say("[redwood26-sensors] t114v2+b1 companion loaded in SpringBoard (traits_hook=%d)\n",
 		    hooked ? 1 : 0);
 	}
 }
@@ -1059,7 +1250,7 @@ def main() -> int:
 
     # Strict symbol, install_name & selector audits (verified against 23G90__iPhone18,1 backboardd + SpringBoard)
     assert "/redwood/lib/libredwood26_sensors.dylib" in otool_l
-    for forbidden in ("IOKit.framework", "SpringBoard.framework", "BackBoardServices.framework", "UIKitCore.framework"):
+    for forbidden in ("IOKit.framework", "SpringBoard.framework", "BackBoardServices.framework", "UIKitCore.framework", "CoreBrightness.framework", "QuartzCore.framework"):
         assert forbidden not in otool_l, f"Must NOT hard-link private framework {forbidden} (use ObjC runtime/dlsym)"
     for tok in (
         "backboardd",
@@ -1078,6 +1269,15 @@ def main() -> int:
         "_updateOrientationInputsDeferralAnimated:",
         "SBBacklightController",
         "accelerometer:didChangeDeviceOrientation:",
+        "CA_DISPLAY_EDR_HEADROOM",
+        "CA_FRAMEBUFFER_EDR_HEADROOM",
+        "CA_USE_IOMFB_EDRFACTOR",
+        "RW_ALLOW_EDR",
+        "CBEDR",
+        "CBBrightnessProxyCA",
+        "initWithRampPolicy:potentialHeadroom:andReferenceHeadroom:",
+        "setPotentialHeadroom:",
+        "cappedHeadroomFromUncapped:",
     ):
         assert tok in strings_out, f"Missing expected token in dylib: {tok}"
 

@@ -44,7 +44,10 @@
 5. **块设备 UPL 缓冲区映射修复（`patches/xnu-12377/added/bsd/dev/redwood_ufs.c`）**：
    - `ufs_strategy()` 此前直接将 `buf_dataptr(bp)` 传给 `ufs_var_read`/`ufs_var_write`/`ufs_read`，对 `buf_getblk()` 元数据缓冲区有效，但 HFSX 普通文件读写经 `cluster_io()` 下发的 `B_CLUSTER` UPL-backed `buf_t` 携带 `b_datap == 0` 导致空指针崩溃；
    - 新增 `ufs_strategy_io()` 在全部 `/dev/ufs_var` 读/写及只读 GPT 分区读路径统一成对调用 XNU 标准 `buf_map(bp, &io_addr)` / `buf_unmap(bp)`（对照 `bsd/vfs/vfs_bio.c` 与 `bsd/dev/memdev.c` 语义：非 `B_CLUSTER` 零开销返回 `b_datap`，UPL-backed 自动映射/卸载并加空指针防线），且无论传输成败均严格配对 `buf_unmap(bp)`。
-6. **VFS 注册补丁（`patches/xnu-12377/hfs-t117.patch`）**：
+6. **Journal Group-Commit vnode 钉死上限修复（`patches/xnu-12377/added/bsd/hfs/hfs_journal.c`）**：
+   - `MASTER.arm64.bcm2837` 启动早期 `CONFIG_VNODES=1024`，而上游 `hfs_journal.c` 在 8 GiB RAM 下将 `tbuffer_size` 设为 `3 MiB` 且允许累积至 `tr->num_blhdrs < 3`（~`5.625 MiB` / ~`1,440` 个 4 KiB 块）；`graft_tree("/jb", "/private/var/jb")` 或 `dpkg`/`Sileo` 连续新建大量软链时，`journal_modify_block_end()` 对每个软链块调 `vnode_ref(vp)` 直到 `finish_end_transaction()` 刷盘才释放，直接打爆 `1024` vnode 表触发 `panic: vnode table is full`；
+   - 在 `size_up_tbuffer()` 下按 `HFS_BUILTIN_XNU` 将 `jnl->tbuffer_size` 钳制至 `<= 512 KiB`（单 `blhdr` 最多 127 块，并节省 ~2.5 MiB wired RAM），并在 `end_transaction()` 引入 `journal_group_commit_allow()`：按 `min(128, desiredvnodes / 16)`（下限 `32`）限制单事务钉死块数且 `num_blhdrs >= 2` 立即刷盘，确保并发最多 2 个事务（1 个异步刷盘 + 1 个累积）总钉死 vnode 数严格 **`<= desiredvnodes / 8`**（启动期 `1024` 时 `<= 128`，永远保留 `> 896` 空闲 vnode；`configure_vnodes` 扩至 `32768` 后单事务保留 `128` 块 / `512 KiB` 批量刷盘性能）。
+7. **VFS 注册补丁（`patches/xnu-12377/hfs-t117.patch`）**：
    - `bsd/vfs/vfs_conf.c`：注册 `FT_HFS = 0x68667370` (`"hfs"`, `MNT_LOCAL`, `VFC_VFSLOCALARGS | VFC_VFS64BITREADY | VFC_VFSNATIVEXATTR | VFC_VFSREADDIR_EXTENDED | VFC_VFSVNOP_PAGEINV2 | VFC_VFSVNOP_PAGEOUTV2 | VFC_VFSVNOP_SECLUDE_RENAME | VFC_VFSCANMOUNTROOT`) 及 3 张 vnodeop 表（`hfs_vnodeop_opv_desc`、`hfs_specop_opv_desc`、`hfs_fifoop_opv_desc`）；
    - `bsd/conf/files`：紧接 `bsd/miscfs/ramfs/ramfs.c` 登记 35 个 `bsd/hfs/*.c standard`（与其它 Track 的 `bsd/dev/` 补丁完全零上下文重叠）。
 
@@ -117,3 +120,16 @@
      7. 后续随 `governor_thread` 周期打印 `memlat: votes now, per monitor (MHz; DDR_QOS level): ...`（空闲回落、滑动/高载抬升）。
    - 安全降级路径（若 NX789J CPUCP 固件拒绝协议 `0x80`）：
      - 串口输出 `memlat not started`，`memlat_running` 保持 `false`，内核自动回退至静态 `dadaddr` + `ddr_dynamic` 调频，**零崩溃、零性能回退**。
+     - （`trial-118a-v2` 实机实证：CPUCP 应答 `COMMON_EV_MAP: NOT_SUPPORTED` 后优雅退让；因此后续 `trial-118-v3` 移除 `dadamemlat=1` 省回 cmdline 空间。）
+
+## 6. `trial-118` `dsu_unixnu=1` 用户态接线加固（`init_t118` + `var_store_t118`）
+
+1. **`userland/init.c` (`init_t118`)**：
+   - `fw_binds[]` 补齐 `{ "/hal", "/System/Library/Audio/Plug-Ins/HAL" }`，确保 `dsu_unixnu=1` 模式下 `/redwood/hal/{RedwoodAudio.driver,BTAudioHALPlugin.driver}` 对 `audiomxd` 双插件可见。
+   - 首次无损迁移优先解析 `in_image("/bin/var_store")`（`dsu_unixnu=1` 下为 `/redwood/bin/var_store`），缺失时再回退 `/private/preboot/redwood/bin/var_store`。
+   - 通过 `statfs64("/redwood/bin")` 识别只读 `/redwood`（`MNT_RDONLY`），不再尝试 `unlink/symlink /redwood/bin/var_store`（零 WARNING）。
+2. **`userland/var_store.c` (`var_store_t118`)**：
+   - 入口通过 `statfs64("/private/var")` 原生识别 `f_fstypename == "hfs"`（失败时回退 `boot_arg_is("var_fs", "hfs")`；若 `/private/var` 实际回退至 `ramfs` 则如实按 `ramfs` 放行）：
+     - `watch`：直接进入 `watch_hfs_standby()`（零 `mmap`、零打开 `/dev/rufs_unixnu`、零注册 `kern.redwood.var_save`、0% 空闲 CPU；收 `SIGTERM` 立即锁存 `hw.nx789j_shutdown_blank=1` + `sync()` 毫秒级退出）。
+     - `save` / `erase`：直接拒绝并返回 0，配合 `hfs_readonly_guard` 入口/打开/`device_write()` 三重锁，确保 `[6, 14 GiB)` 旧归档严格物理只读零写入。
+     - `load` / `show`：放行 `O_RDONLY` 只读解包/查看，供首次无损迁移使用。

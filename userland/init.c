@@ -22,9 +22,10 @@
 #define MNT_NOATIME             0x10000000
 #endif
 
-/* XNU arm64e raw syscall ABI for HFS standby daemon & sync under -nostdlib */
+/* XNU arm64e raw syscall ABI for HFS standby daemon, statfs64 & sync under -nostdlib */
 #define MINI_SYS_SYNC           36
 #define MINI_SYS_SIGPROCMASK    48
+#define MINI_SYS_STATFS64       345
 #define MINI_SYS_KQUEUE         362
 #define MINI_SYS_KEVENT         363
 #define MINI_SIG_BLOCK          1
@@ -34,6 +35,8 @@
 #define MINI_EV_ADD             0x0001u
 #define MINI_EV_ENABLE          0x0004u
 #define MINI_EV_CLEAR           0x0020u
+#define MINI_MFSTYPENAMELEN     16
+#define MINI_MAXPATHLEN         1024
 
 struct mini_kevent {
 	uint64_t ident;
@@ -49,8 +52,31 @@ struct mini_timespec {
 	int64_t tv_nsec;
 };
 
+struct mini_statfs64 {
+	uint32_t f_bsize;
+	int32_t  f_iosize;
+	uint64_t f_blocks;
+	uint64_t f_bfree;
+	uint64_t f_bavail;
+	uint64_t f_files;
+	uint64_t f_ffree;
+	int32_t  f_fsid[2];
+	uint32_t f_owner;
+	uint32_t f_type;
+	uint32_t f_flags;
+	uint32_t f_fssubtype;
+	char     f_fstypename[MINI_MFSTYPENAMELEN];
+	char     f_mntonname[MINI_MAXPATHLEN];
+	char     f_mntfromname[MINI_MAXPATHLEN];
+	uint32_t f_flags_ext;
+	uint32_t f_reserved[7];
+};
+
 _Static_assert(sizeof(struct mini_kevent) == 32, "kevent ABI mismatch");
 _Static_assert(sizeof(struct mini_timespec) == 16, "timespec ABI mismatch");
+_Static_assert(sizeof(struct mini_statfs64) == 2168, "statfs64 ABI mismatch");
+_Static_assert(offsetof(struct mini_statfs64, f_flags) == 64, "statfs64 f_flags offset mismatch");
+_Static_assert(offsetof(struct mini_statfs64, f_fstypename) == 72, "statfs64 f_fstypename offset mismatch");
 
 /* HFS_INIT_LOGIC_START */
 #define HFSX_SIG_WORD           0x4858u         /* 'HX' (case-sensitive HFSX) */
@@ -1790,23 +1816,41 @@ mount_writable(void)
 		if (hfs_first_boot) {
 			const char *vs = boot_arg("var_store");
 
-			if (vs != NULL && strcmp(vs, "1") == 0 &&
-			    stat("/private/preboot/redwood/bin/var_store", &st) == 0) {
-				char *load_argv[] = {
-					(char *)"/private/preboot/redwood/bin/var_store",
-					(char *)"load",
-					NULL,
-				};
-				int rc;
+			if (vs != NULL && strcmp(vs, "1") == 0) {
+				char vs_path[256];
+				const char *cand = in_image("/bin/var_store");
 
-				printf("  var_fs=hfs: one-time lossless migration from [6, 14 GiB) var_store (read-only)\n");
-				rc = run_tool(load_argv);
-				printf("  var_fs=hfs: var_store load exited %d\n", rc);
+				vs_path[0] = 0;
+				if (stat(cand, &st) == 0) {
+					size_t len = strlen(cand);
+					if (len < sizeof(vs_path)) {
+						memcpy(vs_path, cand, len + 1);
+					}
+				} else if (stat("/private/preboot/redwood/bin/var_store", &st) == 0) {
+					static const char fb[] = "/private/preboot/redwood/bin/var_store";
+					memcpy(vs_path, fb, sizeof(fb));
+				}
+				if (vs_path[0] != 0) {
+					char *load_argv[] = {
+						vs_path,
+						(char *)"load",
+						NULL,
+					};
+					int rc;
+
+					printf("  var_fs=hfs: one-time lossless migration from [6, 14 GiB) var_store via %s (read-only)\n",
+					    vs_path);
+					rc = run_tool(load_argv);
+					printf("  var_fs=hfs: var_store load exited %d\n", rc);
+				} else {
+					printf("  var_fs=hfs: WARNING: var_store binary not found (%s); skipping migration\n",
+					    cand);
+				}
 			}
 			mini_sync();
 			fd = open(hfs_migrated_marker, O_WRONLY | O_CREAT | O_TRUNC, 0644);
 			if (fd >= 0) {
-				static const char stamp[] = "hfsx-s2-t117\n";
+				static const char stamp[] = "hfsx-s2-t118\n";
 				(void)write(fd, stamp, sizeof(stamp) - 1);
 				(void)fsync(fd);
 				close(fd);
@@ -1814,27 +1858,42 @@ mount_writable(void)
 			mini_sync();
 		}
 		/*
-		 * Redirect /redwood/bin/var_store in the writable ramfs hot-overlay to this init binary
-		 * (/redwood/sbin/init) so launchd's com.redwood.varstore enters HFS standby mode
-		 * (< 10 ms SIGTERM blank+sync) and NEVER writes to the [6, 14 GiB) legacy archive.
+		 * On read-only /redwood (dsu_unixnu=1 APFS ramdisk), /redwood/bin/var_store itself
+		 * detects native HFSX via statfs64("/private/var") == "hfs" and enters HFS standby
+		 * mode (< 10 ms SIGTERM blank+sync, [6, 14 GiB) strictly read-only) with zero symlink
+		 * mutation needed. Only redirect /redwood/bin/var_store -> /redwood/sbin/init when
+		 * /redwood/bin is mounted writable (legacy ramfs hot-overlay).
 		 */
 		{
-			const char *self_init =
-			    stat("/redwood/sbin/init", &st) == 0 ? "/redwood/sbin/init" :
-			    stat("/private/preboot/redwood/sbin/init", &st) == 0 ? "/private/preboot/redwood/sbin/init" : NULL;
+			struct mini_statfs64 rbin_sf;
+			int rbin_ro = 0;
 
-			if (stat("/redwood/bin", &st) == 0 && self_init != NULL) {
-				(void)unlink("/redwood/bin/var_store");
-				if (symlink(self_init, "/redwood/bin/var_store") == 0) {
-					printf("  var_fs=hfs: armed HFS standby wrapper on /redwood/bin/var_store -> %s ([6, 14 GiB) untouched)\n",
-					    self_init);
-				} else {
-					printf("  var_fs=hfs: WARNING: symlink /redwood/bin/var_store -> %s failed: %s\n",
-					    self_init, strerror(errno));
-				}
+			memset(&rbin_sf, 0, sizeof(rbin_sf));
+			if (mini_syscall(MINI_SYS_STATFS64, (long)"/redwood/bin", (long)&rbin_sf, 0, 0, 0, 0) == 0) {
+				rbin_sf.f_fstypename[MINI_MFSTYPENAMELEN - 1] = 0;
+				rbin_ro = (rbin_sf.f_flags & MNT_RDONLY) != 0;
+			}
+			if (rbin_ro) {
+				printf("  var_fs=hfs: /redwood/bin is read-only (%s); native /redwood/bin/var_store HFS standby armed ([6, 14 GiB) untouched)\n",
+				    rbin_sf.f_fstypename);
 			} else {
-				printf("  var_fs=hfs: WARNING: cannot arm HFS standby wrapper (self_init=%s)\n",
-				    self_init ? self_init : "missing");
+				const char *self_init =
+				    stat("/redwood/sbin/init", &st) == 0 ? "/redwood/sbin/init" :
+				    stat("/private/preboot/redwood/sbin/init", &st) == 0 ? "/private/preboot/redwood/sbin/init" : NULL;
+
+				if (stat("/redwood/bin", &st) == 0 && self_init != NULL) {
+					(void)unlink("/redwood/bin/var_store");
+					if (symlink(self_init, "/redwood/bin/var_store") == 0) {
+						printf("  var_fs=hfs: armed HFS standby wrapper on /redwood/bin/var_store -> %s ([6, 14 GiB) untouched)\n",
+						    self_init);
+					} else {
+						printf("  var_fs=hfs: native /redwood/bin/var_store HFS standby active (symlink skipped: %s)\n",
+						    strerror(errno));
+					}
+				} else {
+					printf("  var_fs=hfs: native /redwood/bin/var_store HFS standby active (self_init=%s)\n",
+					    self_init ? self_init : "missing");
+				}
 			}
 		}
 	}
@@ -2354,6 +2413,7 @@ main(int argc, char **argv, char **envp)
 		} fw_binds[] = {
 			{ "/LaunchDaemons", "/System/Library/LaunchDaemons" },
 			{ "/LaunchAngels", "/System/Library/LaunchAngels" },
+			{ "/hal", "/System/Library/Audio/Plug-Ins/HAL" },
 			{ "/lib/CMCaptureResources/V53", "/System/Library/PrivateFrameworks/CMCapture.framework/V53" },
 			{ "/frameworks/QuartzCore.framework", "/System/Library/Frameworks/QuartzCore.framework" },
 			{ "/frameworks/MPSCore.framework", "/System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/MPSCore.framework" },

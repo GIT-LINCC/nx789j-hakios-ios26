@@ -212,6 +212,9 @@ ALLOWED_PRIOR_A = {
         'f732be734d839dcef9094bbb3f35e97fa47c44d0ec500d35985cb69f9dc76c70',  # hakios stage2 trial-117 vendor_boot.img (BT RF NVM .b24 + MiniIOHIDResource + OLED BL zero-drift/ak0991x + builtin HFSX+Journal S2 + Stage 2B locationd/WPS/Compass)
         '2fca5e1e2a772b3b064bee3b72190aee309d9b68303c7b3913c2922008f1d2d6',  # hakios stage2 trial-117-v2 vendor_boot.img (+ HFSX hfs_catalog/hfs_xattr _FORTIFY_SOURCE=2 cross-field & fake-flex fix)
         'fa100e712067c1784e1063ddadde8ab3c7cc771276b95d6332549fb530d6f7e3',  # hakios stage2 trial-117-v3 vendor_boot.img (+ redwood_ufs.c ufs_strategy UPL buf_map/buf_unmap fix)
+        '7369a0351a5a6c53d27a71dc2defc45956ce15af0ee465b7b7af4ed43236dd35',  # hakios stage2 trial-118a vendor_boot.img (+ BTAudioHALPlugin.driver A2DP HAL + var_fs=hfs + dadamemlat=1)
+        '1d193ccd1698963d784f3b25652db8f24c2122ea3fff2d9ff9238d78d6307d14',  # hakios stage2 trial-118a-v2 vendor_boot.img (+ hfs_journal vnode cap + Track A BTAudioHAL + Track B1 6pt/1.0x EDR + var_fs=hfs + dadamemlat=1)
+        '462fc88221a0c66981e29cb787ac8149ba97c7350e29e0795ac02bdf570ca24a',  # hakios stage2 trial-118v3 vendor_boot.img (+ init_t118 /hal bindfs + in_image migration + var_store_t118 native HFSX standby + Track A + Track B1 + var_fs=hfs)
     },
 }
 

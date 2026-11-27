@@ -111,7 +111,7 @@ struct OpenArgs {
     const char *cache;
     uint64_t registryID;
     id device;
-    const char *lastError;
+    char lastError[512];
 };
 static void *openDeviceWorker(void *arg) {
     auto *a = static_cast<OpenArgs *>(arg);
@@ -120,16 +120,18 @@ static void *openDeviceWorker(void *arg) {
             a->device = native_bridge_metal_open(a->turnip, a->cache, a->registryID, nullptr);
         } @catch (NSException *exception) {
             a->device = nil;
-            a->lastError = "exception";
+            strlcpy(a->lastError, "exception", sizeof a->lastError);
         }
-        if (!a->device && (!a->lastError || !a->lastError[0])) {
-            a->lastError = nmb_last_error();
+        if (!a->device && !a->lastError[0]) {
+            // Copy thread-local error before worker thread exits so caller never reads freed TLS.
+            const char *err = nmb_last_error();
+            if (err && err[0]) strlcpy(a->lastError, err, sizeof a->lastError);
         }
     }
     return nullptr;
 }
-static id openDeviceSafeStack(const char *turnip, const char *cache, uint64_t registryID, const char **outError) {
-    OpenArgs args{turnip, cache, registryID, nil, ""};
+static id openDeviceSafeStack(const char *turnip, const char *cache, uint64_t registryID, char *outError, size_t outErrorSize) {
+    OpenArgs args{turnip, cache, registryID, nil, {}};
     pthread_attr_t attr;
     if (pthread_attr_init(&attr) == 0) {
         pthread_attr_setstacksize(&attr, 2u * 1024u * 1024u);
@@ -137,13 +139,15 @@ static id openDeviceSafeStack(const char *turnip, const char *cache, uint64_t re
         if (pthread_create(&th, &attr, openDeviceWorker, &args) == 0) {
             pthread_join(th, nullptr);
             pthread_attr_destroy(&attr);
-            if (outError && (!*outError || !(*outError)[0])) *outError = args.lastError;
+            if (outError && outErrorSize && !outError[0] && args.lastError[0])
+                strlcpy(outError, args.lastError, outErrorSize);
             return args.device;
         }
         pthread_attr_destroy(&attr);
     }
     openDeviceWorker(&args);
-    if (outError && (!*outError || !(*outError)[0])) *outError = args.lastError;
+    if (outError && outErrorSize && !outError[0] && args.lastError[0])
+        strlcpy(outError, args.lastError, outErrorSize);
     return args.device;
 }
 
@@ -209,7 +213,7 @@ static id clientDevice(unsigned port) {
     if (!confstr(_CS_DARWIN_USER_TEMP_DIR, candidates[3], sizeof candidates[3] - 16)) candidates[3][0] = 0;
 
     id device = nil;
-    const char *lastError = "";
+    char lastError[512] = {};
     unsigned usable = 0;
     for (unsigned i = 0; i < 4 && !device; ++i) {
         if (!candidates[i][0]) continue;
@@ -242,13 +246,13 @@ static id clientDevice(unsigned port) {
                 NSLog(@"gpu2-metal: pipeline pack: %d files into %s", imported, candidates[i]);
             }
         }
-        device = openDeviceSafeStack(turnip, candidates[i], registryID, &lastError);
+        device = openDeviceSafeStack(turnip, candidates[i], registryID, lastError, sizeof lastError);
         if (device) gCacheDirectory = candidates[i];
     }
     if (!device && !usable) {
         setenv("METAL2VULKAN_SHADER_CACHE_OPTIONAL", "1", 1);
         const char *path = candidates[2][0] ? candidates[2] : candidates[3][0] ? candidates[3] : "/var/mobile/tmp/m2v";
-        device = openDeviceSafeStack(turnip, path, registryID, &lastError);
+        device = openDeviceSafeStack(turnip, path, registryID, lastError, sizeof lastError);
     }
     if (!device) {
         consoleLog("gpu2-metal[%s %d]: %s %s\n", me, getpid(), usable ? "no-device" : "no-cachedir", lastError);
@@ -283,7 +287,7 @@ static id clientDevice(unsigned port) {
                 pthread_setname_np("redwood-metal-telemetry");
                 static char buf[4096];
                 for (unsigned round = 0; round < 6; ++round) {
-                    sleep(30);
+                    sleep(round == 0 ? 8 : 30);
                     buf[0] = 0;
                     native_bridge_metal_telemetry(buf, sizeof buf);
                     unsigned lines = 0;

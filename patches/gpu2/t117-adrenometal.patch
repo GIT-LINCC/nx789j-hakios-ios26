@@ -741,10 +741,10 @@ index 5100bf8..0ac418e 100644
          let mut blocks = vec![block];
 diff --git a/bridge/NativeMetalRotation.rs b/bridge/NativeMetalRotation.rs
 new file mode 100644
-index 0000000..0b544d5
+index 0000000..0212e15
 --- /dev/null
 +++ b/bridge/NativeMetalRotation.rs
-@@ -0,0 +1,417 @@
+@@ -0,0 +1,431 @@
 +// SPDX-License-Identifier: MIT
 +//! Consumer-side rotated framebuffer IOSurface support for runtime v2 (iOS 26 landscape rotation).
 +//!
@@ -933,8 +933,11 @@ index 0000000..0b544d5
 +        if let Some(ref p) = *guard {
 +            return Ok(p.clone());
 +        }
-+        let library = Library::from_air(ROTATE_SURFACE_AIR)?;
-+        let function = library.new_function_with_name("rotate_surface")?;
++        let library = Library::from_air(ROTATE_SURFACE_AIR)
++            .map_err(|e| format!("rotate_surface air: {e:?}"))?;
++        let function = library
++            .new_function_with_name("rotate_surface")
++            .map_err(|e| format!("rotate_surface fn: {e:?}"))?;
 +        let descriptor =
 +            ComputePipelineDescriptor::new(StageSource::Function(function.function_descriptor()));
 +        let state = crate::pipelines::compute(device, &descriptor)?;
@@ -1155,9 +1158,20 @@ index 0000000..0b544d5
 +        let names = lib.function_names();
 +        assert!(names.iter().any(|n| n == "rotate_surface"), "functions={names:?}");
 +        let func = lib.new_function_with_name("rotate_surface").unwrap();
-+        let profile = metal2vulkan::device::DeviceProfile::default();
++        let profile_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
++            .join("../metal2vulkan/crates/metal2vulkan-validation/profiles/runtime-floor.json");
++        let json = std::fs::read_to_string(&profile_path)
++            .unwrap_or_else(|e| panic!("read {}: {e}", profile_path.display()));
++        let desc_vk = metal2vulkan::device::DeviceDescription::from_khronos_json(&json, None)
++            .expect("runtime-floor profile parses");
++        let dev = metal2vulkan::device::Device::from_queries(
++            desc_vk,
++            metal2vulkan::device::DevicePolicy::default(),
++        )
++        .expect("runtime-floor device derives");
 +        let desc = ComputePipelineDescriptor::new(StageSource::Function(func.function_descriptor()));
-+        let compiled = metal2vulkan::pipeline::compile_compute(&desc, &profile)
++        let compiled = dev
++            .compile_compute_pipeline(&desc, &metal2vulkan::Budget::default())
 +            .expect("rotate_surface must translate cleanly to SPIR-V");
 +        assert!(!compiled.stage.spirv.is_empty());
 +    }

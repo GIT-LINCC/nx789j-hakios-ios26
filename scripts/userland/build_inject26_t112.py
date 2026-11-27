@@ -37,7 +37,74 @@ INJECT26_T112_C = r'''/*
  * libredwood26_t112.dylib -- SpringBoard companion hooks for NX789J iOS 26 (23G90__iPhone18,1):
  *   1. Step 27A: RedMagic side physical gaming slider -> native iOS 26 Silent Mode + Dynamic Island HUD
  *   2. Step 29C-v5: Instant OLED shutdown blackout + skip blocking shutdown LPEM tasks (#400)
+ *   3. B1 (trial-119): Match UIScreen._displayCornerRadius & SBFluidSwitcher card corners to NX789J
+ *      physical 6pt OLED bezel curvature (eliminates V53AP 62pt/186px four-corner pop-in on app launch)
  */
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ---- B1 pure corner-radius decision helpers (shared verbatim with host ASan+UBSan unit tests) ---- */
+#define RW_DISPLAY_CORNER_RADIUS_DEFAULT         6.0
+#define RW_DISPLAY_CORNER_RADIUS_CLAMP_THRESHOLD 28.0
+#define RW_DISPLAY_CORNER_RADIUS_MAX             62.0
+
+typedef struct {
+	double topLeft;
+	double bottomLeft;
+	double bottomRight;
+	double topRight;
+} rw_corner_radii_t;
+
+static inline double
+rw_sb_parse_corner_radius_env(const char *env_val, bool *override_enabled)
+{
+	char *endp = NULL;
+	double v;
+
+	if (override_enabled != NULL) {
+		*override_enabled = true;
+	}
+	if (env_val == NULL || env_val[0] == '\0') {
+		return RW_DISPLAY_CORNER_RADIUS_DEFAULT;
+	}
+	if (strcmp(env_val, "native") == 0 || strcmp(env_val, "off") == 0 || strcmp(env_val, "-1") == 0) {
+		if (override_enabled != NULL) {
+			*override_enabled = false;
+		}
+		return RW_DISPLAY_CORNER_RADIUS_MAX;
+	}
+	v = strtod(env_val, &endp);
+	if (endp == env_val || (endp != NULL && *endp != '\0') || !(v == v) ||
+	    v < 0.0 || v > RW_DISPLAY_CORNER_RADIUS_MAX) {
+		return RW_DISPLAY_CORNER_RADIUS_DEFAULT;
+	}
+	return v;
+}
+
+static inline double
+rw_sb_clamp_corner_radius(double r, double target)
+{
+	if (!(r == r)) {
+		return r;
+	}
+	return (r > RW_DISPLAY_CORNER_RADIUS_CLAMP_THRESHOLD) ? target : r;
+}
+
+static inline rw_corner_radii_t
+rw_sb_clamp_corner_radii(rw_corner_radii_t r, double target)
+{
+	r.topLeft = rw_sb_clamp_corner_radius(r.topLeft, target);
+	r.bottomLeft = rw_sb_clamp_corner_radius(r.bottomLeft, target);
+	r.bottomRight = rw_sb_clamp_corner_radius(r.bottomRight, target);
+	r.topRight = rw_sb_clamp_corner_radius(r.topRight, target);
+	return r;
+}
+
+#ifndef RW_T112_HOST_TEST
+
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
 #include <errno.h>
@@ -47,11 +114,7 @@ INJECT26_T112_C = r'''/*
 #include <objc/runtime.h>
 #include <pthread.h>
 #include <stdarg.h>
-#include <stdbool.h>
-#include <stdint.h>
 #include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
 
@@ -562,6 +625,99 @@ rw_sb_slider_ringer_fixes(const char *name)
 	}
 }
 
+/* ---- B1: NX789J 6pt physical display corner radius in SpringBoard (fixes 62pt/186px four-corner pop-in) ---- */
+static bool g_rw_corner_override = true;
+static double g_rw_corner_target = RW_DISPLAY_CORNER_RADIUS_DEFAULT;
+static volatile int g_rw_corner_scr_hooked;
+static volatile int g_rw_corner_sw_hooked;
+static double (*orig_rw_scr_dcr)(id, SEL);
+static void (*orig_rw_pv_set_cr)(id, SEL, rw_corner_radii_t);
+static void (*orig_rw_ic_set_cr)(id, SEL, rw_corner_radii_t);
+
+static double
+rw_sb_scr_display_corner_radius(id self, SEL sel)
+{
+	if (g_rw_corner_override) {
+		return g_rw_corner_target;
+	}
+	return orig_rw_scr_dcr != NULL ? orig_rw_scr_dcr(self, sel) : RW_DISPLAY_CORNER_RADIUS_MAX;
+}
+
+static void
+rw_sb_pv_set_corner_radii(id self, SEL sel, rw_corner_radii_t r)
+{
+	if (g_rw_corner_override) {
+		r = rw_sb_clamp_corner_radii(r, g_rw_corner_target);
+	}
+	if (orig_rw_pv_set_cr != NULL) {
+		orig_rw_pv_set_cr(self, sel, r);
+	}
+}
+
+static void
+rw_sb_ic_set_content_corner_radii(id self, SEL sel, rw_corner_radii_t r)
+{
+	if (g_rw_corner_override) {
+		r = rw_sb_clamp_corner_radii(r, g_rw_corner_target);
+	}
+	if (orig_rw_ic_set_cr != NULL) {
+		orig_rw_ic_set_cr(self, sel, r);
+	}
+}
+
+static void
+rw_sb_corner_apply_hooks(void)
+{
+	if (!g_rw_corner_override) {
+		return;
+	}
+	if (!g_rw_corner_scr_hooked) {
+		Class scr = objc_getClass("UIScreen");
+		if (scr != Nil && __sync_bool_compare_and_swap(&g_rw_corner_scr_hooked, 0, 1)) {
+			int ok = rw_hook_class_method_inst(scr, "_displayCornerRadius",
+			    (IMP)rw_sb_scr_display_corner_radius, (IMP *)&orig_rw_scr_dcr);
+			say("[redwood26] corner-radius: UIScreen._displayCornerRadius -> %.1fpt (hook=%d)\n",
+			    g_rw_corner_target, ok);
+		}
+	}
+	if (!g_rw_corner_sw_hooked) {
+		Class pv = objc_getClass("SBAppSwitcherPageView");
+		Class ic = objc_getClass("SBFluidSwitcherItemContainer");
+		if (pv != Nil && ic != Nil && __sync_bool_compare_and_swap(&g_rw_corner_sw_hooked, 0, 1)) {
+			int ok1 = rw_hook_class_method_inst(pv, "setCornerRadii:",
+			    (IMP)rw_sb_pv_set_corner_radii, (IMP *)&orig_rw_pv_set_cr);
+			int ok2 = rw_hook_class_method_inst(ic, "setContentCornerRadii:",
+			    (IMP)rw_sb_ic_set_content_corner_radii, (IMP *)&orig_rw_ic_set_cr);
+			say("[redwood26] corner-radius: switcher hooks pv=%d ic=%d (target=%.1fpt)\n",
+			    ok1, ok2, g_rw_corner_target);
+		}
+	}
+}
+
+static void
+rw_sb_corner_image_added(const struct mach_header *mh, intptr_t slide)
+{
+	(void)mh;
+	(void)slide;
+	rw_sb_corner_apply_hooks();
+}
+
+static void
+rw_sb_display_corner_fixes(const char *name)
+{
+	if (name == NULL || strcmp(name, "SpringBoard") != 0) {
+		return;
+	}
+	g_rw_corner_target = rw_sb_parse_corner_radius_env(
+	    getenv("RW_DISPLAY_CORNER_RADIUS"), &g_rw_corner_override);
+	if (!g_rw_corner_override) {
+		say("[redwood26] corner-radius: native override disabled via RW_DISPLAY_CORNER_RADIUS\n");
+		return;
+	}
+	rw_sb_corner_apply_hooks();
+	_dyld_register_func_for_add_image(rw_sb_corner_image_added);
+}
+
 __attribute__((constructor))
 static void
 redwood26_t112_init(void)
@@ -569,11 +725,14 @@ redwood26_t112_init(void)
 	const char *name = getprogname();
 
 	if (name != NULL && strcmp(name, "SpringBoard") == 0) {
-		say("[redwood26] t112 companion loaded in SpringBoard (Step 27A slider UI + Step 29C-v5 fast shutdown)\n");
+		say("[redwood26] t112 companion loaded in SpringBoard (Step 27A slider UI + Step 29C-v5 fast shutdown + B1 6pt corners)\n");
 		rw_sb_fast_shutdown_fixes(name);
 		rw_sb_slider_ringer_fixes(name);
+		rw_sb_display_corner_fixes(name);
 	}
 }
+
+#endif /* !RW_T112_HOST_TEST */
 '''
 
 
@@ -657,6 +816,13 @@ def main() -> int:
         "startTaskWithName:timeout:workItem:",
         "CBController",
         "activateWithCompletion:",
+        "UIScreen",
+        "_displayCornerRadius",
+        "SBAppSwitcherPageView",
+        "setCornerRadii:",
+        "SBFluidSwitcherItemContainer",
+        "setContentCornerRadii:",
+        "RW_DISPLAY_CORNER_RADIUS",
     ):
         assert tok in strings_out, f"Missing expected token in dylib: {tok}"
 
