@@ -42,6 +42,7 @@ from metallib_migrate_t114 import (  # noqa: E402
     stage_into_sysroot,
 )
 from build_jb_t114 import JB_SPOT_CHECK_PATHS, stage_jb_into_sysroot  # noqa: E402
+from build_location_t117 import LOCATION_T117_EXACT, LOCATION_T117_SPOT_CHECK_PATHS  # noqa: E402
 
 BASE = Path("/root/hakios-nx789j")
 REPO = BASE / "repo"
@@ -273,8 +274,8 @@ def wanted_file(path: str, size: int) -> bool:
     # Phase 2 P0 software assets allowlist (strictly after KEEP_LANG filter)
     if path in P0_EXACT or in_p0_prefixes(path):
         return True
-    # Trial-113 BT Stage 3 (9 files) + Settings UserNotifications (after KEEP_LANG filter)
-    if path in BT_T113_EXACT or path.startswith(SETTINGS_T113_PREFIXES):
+    # Trial-113 BT Stage 3 (9 files) + Trial-117 Location Stage 2B (11 files) + Settings UserNotifications
+    if path in BT_T113_EXACT or path in LOCATION_T117_EXACT or path.startswith(SETTINGS_T113_PREFIXES):
         return True
     if path.startswith(P0_AUDIO_FRAMEWORKS) and path.lower().endswith((".caf", ".wav")):
         return True
@@ -544,7 +545,7 @@ def main():
         "/System/Library/PreinstalledAssetsV2/RequiredByOs/com_apple_MobileAsset_MobileBluetoothAssets/6df6675e3dfe9f5158c27c1ebdbacee24a426365.asset/AssetData/device_workarounds.db",
         "/System/Library/UserNotifications/Bundles/com.apple.bluetoothuserd.UserNotification.bundle/Info.plist",
         "/sbin/launchd",
-    ] + list(SPOT_CHECK_METALLIBS)
+    ] + list(SPOT_CHECK_METALLIBS) + list(LOCATION_T117_SPOT_CHECK_PATHS)
     overlay_must_exist = [
         "/sbin/launchd.ios",
         "/System/Library/Extensions/RedwoodMetal.bundle",

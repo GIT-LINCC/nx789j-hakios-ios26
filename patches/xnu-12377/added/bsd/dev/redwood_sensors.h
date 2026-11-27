@@ -14,13 +14,15 @@
  *       QMI SNS_CLIENT_REQ (0x0020) SUID_LOOKUP (msg_id=512) + GET_ATTRIBUTES (msg_id=1)
  *       and reports all discovered SUIDs, metadata, sample counts and latest readings through
  *       sysctl hw.nx789j_sensor_stats.
- *   - Stage 2 (opt-in via RW sysctl hw.nx789j_sensor_enable, auto-unsubscribes on panel-off
- *       and shutdown for zero idle power draw):
+ *   - Stage 2 (auto-enabled on adsp=1 with 0 B cmdline, auto-unsubscribes on panel-off
+ *       and shutdown for zero idle power draw; configurable via RW sysctl hw.nx789j_sensor_enable):
  *       bit 0 (0x01): Subscribe "accel" (10..25 Hz, hw.nx789j_sensor_accel_hz) + gravity
  *                     4-way orientation hysteresis FSM (Portrait/UpsideDown/LandLeft/LandRight).
  *       bit 1 (0x02): Subscribe "ambient_light" (on-change or low-rate fallback) -> lux telemetry.
- *       bit 2 (0x04): Couple EMA+hysteresis filtered ALS lux to MiniAppleARMBacklight
- *                     (requires bit 1; yields to manual brightness slider).
+ *       bit 2 (0x04): Opt-in experimental kernel ALS -> MiniAppleARMBacklight coupling with
+ *                     OLED under-display crosstalk deadband + full-wake-cycle manual yield
+ *                     (default OFF because NX789J stk_stk3a7x sits under BOE NT37801 OLED
+ *                     with +51..+223 lux white-page self-emission crosstalk).
  *       bit 3 (0x08): Also emit raw accel stream records to /dev/redwood-sensors
  *                     (orientation transitions & ALS updates are emitted whenever subscribed).
  *
@@ -105,8 +107,10 @@
 #define RW_SENSOR_EN_ALS                (1u << 1)       /* subscribe "ambient_light" lux telemetry */
 #define RW_SENSOR_EN_AUTO_BL            (1u << 2)       /* couple ALS -> MiniAppleARMBacklight (requires EN_ALS) */
 #define RW_SENSOR_EN_RAW_ACCEL_DEV      (1u << 3)       /* also push raw accel stream to /dev/redwood-sensors */
-#define RW_SENSOR_EN_MASK               0x0Fu
-#define RW_SENSOR_EN_DEFAULT_STAGE2     (RW_SENSOR_EN_ACCEL | RW_SENSOR_EN_ALS | RW_SENSOR_EN_AUTO_BL)
+#define RW_SENSOR_EN_MAG                (1u << 4)       /* opt-in subscribe "mag" (ak0991x, default OFF) */
+#define RW_SENSOR_EN_MASK               0x1Fu
+#define RW_SENSOR_EN_DEFAULT_STAGE2     (RW_SENSOR_EN_ACCEL | RW_SENSOR_EN_ALS)
+#define RW_SENSOR_EN_AUTO_BL_OPTIN      (RW_SENSOR_EN_ACCEL | RW_SENSOR_EN_ALS | RW_SENSOR_EN_AUTO_BL)
 
 #define RW_SENSOR_ACCEL_HZ_MIN          10u
 #define RW_SENSOR_ACCEL_HZ_MAX          25u
@@ -170,6 +174,7 @@ enum rw_device_orientation {
 #define REDWOOD_SENSOR_EVT_ACCEL        2u
 #define REDWOOD_SENSOR_EVT_ALS          3u
 #define REDWOOD_SENSOR_EVT_PROX         4u
+#define REDWOOD_SENSOR_EVT_MAG          5u              /* v0/v1/v2 = mx/my/mz in milli-uT, flags&0xFF = accuracy */
 #define REDWOOD_SENSOR_FLAG_TEST        (1u << 16)      /* synthetic event from hw.nx789j_sensor_orient_test */
 
 struct redwood_sensor_event {
@@ -273,6 +278,11 @@ struct rw_als_filter {
 	uint32_t prev_applied_millinits;
 	uint64_t yield_backoff_until_ms;
 	uint32_t yield_count;
+	uint32_t last_crosstalk_mlux;           /* OLED white-page crosstalk upper bound for current DBV */
+	uint32_t last_eff_hyst_mlux;            /* effective hysteresis deadband (mLux) */
+	uint64_t dwell_since_ms;                /* monotonic timestamp when sustained excursion started */
+	int8_t   dwell_dir;                     /* -1 = dimming, 0 = inside deadband, +1 = brightening */
+	bool     manual_hold;                   /* yielded for rest of wake cycle after CoreBrightness/manual write */
 };
 
 /* ---- Pure-C protocol, math & state-machine API (tested on host & linked in kernel) ---- */
@@ -315,9 +325,13 @@ const char *rw_orient_name(uint32_t orient);
 
 void     rw_als_filter_init(struct rw_als_filter *f);
 uint32_t rw_sensors_lux_to_millinits(uint32_t lux_milli);
+uint32_t rw_als_white_crosstalk_mlux(uint32_t panel_dbv);
 bool     rw_als_filter_update(struct rw_als_filter *f, uint32_t lux_milli, uint64_t now_ms,
              uint32_t *millinits_out);
+bool     rw_als_filter_update_ex(struct rw_als_filter *f, uint32_t lux_milli, uint32_t panel_dbv,
+             uint64_t now_ms, uint32_t *millinits_out);
 void     rw_als_filter_on_yield(struct rw_als_filter *f, uint64_t now_ms);
+void     rw_als_filter_on_manual_hold(struct rw_als_filter *f);
 
 /* ========================================================================== *
  * Stage 2 FastRPC sensorspd Reverse-RPC + Read-Only ext4 Persist Registry    *

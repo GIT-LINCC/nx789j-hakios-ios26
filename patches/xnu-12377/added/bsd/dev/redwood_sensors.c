@@ -50,7 +50,11 @@ extern void loader_log_putc(char c);
 extern int redwood_ufs_read_named(const char *name, uint64_t offset, void *buf, uint64_t len);
 extern lck_mtx_t redwood_smmu_lock;
 extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
+extern uint32_t hakios_dada_panel_get_brightness(void) __attribute__((weak));
 extern bool MiniAppleARMBacklightSetAutoMillinits(uint32_t millinits) __attribute__((weak));
+extern bool MiniAppleARMBacklightSetAutoMillinitsEx(uint32_t millinits, uint32_t expected_manual_seq) __attribute__((weak));
+extern uint32_t MiniAppleARMBacklightGetManualSeq(void) __attribute__((weak));
+extern uint32_t MiniAppleARMBacklightGetCurrentDBV(void) __attribute__((weak));
 #else
 #include <stdio.h>
 #include <string.h>
@@ -1332,7 +1336,13 @@ rw_sensors_default_enable_mask(uint32_t boot_mode, unsigned discovered_count,
 		return cur_mask;
 	}
 	if (discovered_count >= 1u && cur_mask == 0u) {
-		return RW_SENSOR_EN_DEFAULT_STAGE2;
+		/*
+		 * boot_mode == 2 (default): ACCEL + ALS telemetry only (0x03).
+		 * NX789J's stk_stk3a7x sits under the BOE NT37801 OLED panel (+51..+223 lux
+		 * white-page self-emission crosstalk) and CoreBrightness owns brightness control.
+		 * boot_mode >= 3 (nx789j_sensors=3): opt-in crosstalk-guarded kernel auto-BL (0x07).
+		 */
+		return (boot_mode >= 3u) ? RW_SENSOR_EN_AUTO_BL_OPTIN : RW_SENSOR_EN_DEFAULT_STAGE2;
 	}
 	return cur_mask;
 }
@@ -1520,6 +1530,48 @@ rw_sensors_lux_to_millinits(uint32_t lux_milli)
 	return curve[n - 1u].mn;
 }
 
+/*
+ * Empirically measured BOE NT37801 OLED -> under-display stk_stk3a7x white-page
+ * self-emission crosstalk envelope (trial-116 live sweep, ambient held at 48.85 lux):
+ *   DBV   50 -> +3.73 lux   (model:   4.0 lux)
+ *   DBV  500 -> +7.30 lux   (model:   8.0 lux)
+ *   DBV 1200 -> +26.09 lux  (model:  27.0 lux)
+ *   DBV 1710 -> +51.01 lux  (model:  52.0 lux)
+ *   DBV 2200 -> +81.42 lux  (model:  82.0 lux)
+ *   DBV 3500 -> +223.32 lux (model: 225.0 lux at max 3515)
+ * Pure integer piecewise-linear interpolation (zero FPU).
+ */
+uint32_t
+rw_als_white_crosstalk_mlux(uint32_t panel_dbv)
+{
+	static const struct { uint32_t dbv; uint32_t mlux; } tbl[] = {
+		{    0u,      0u },
+		{   50u,   4000u },
+		{  500u,   8000u },
+		{ 1200u,  27000u },
+		{ 1710u,  52000u },
+		{ 2200u,  82000u },
+		{ 3515u, 225000u },
+	};
+	const unsigned n = (unsigned)(sizeof(tbl) / sizeof(tbl[0]));
+
+	if (panel_dbv == 0u) {
+		return 0u;
+	}
+	if (panel_dbv >= tbl[n - 1u].dbv) {
+		return tbl[n - 1u].mlux;
+	}
+	for (unsigned i = 1u; i < n; i++) {
+		if (panel_dbv <= tbl[i].dbv) {
+			uint64_t dx = tbl[i].dbv - tbl[i - 1u].dbv;
+			uint64_t dy = tbl[i].mlux - tbl[i - 1u].mlux;
+			uint64_t pos = panel_dbv - tbl[i - 1u].dbv;
+			return (uint32_t)(tbl[i - 1u].mlux + (dy * pos + dx / 2ULL) / dx);
+		}
+	}
+	return tbl[n - 1u].mlux;
+}
+
 void
 rw_als_filter_init(struct rw_als_filter *f)
 {
@@ -1529,23 +1581,49 @@ rw_als_filter_init(struct rw_als_filter *f)
 }
 
 /*
- * EMA + relative/absolute hysteresis + 500 ms rate limit to prevent backlight pumping.
- * Returns true and sets *millinits_out only when a meaningful backlight update should apply.
+ * EMA + hysteresis + rate limit + under-display OLED self-emission anti-pumping guard.
+ *   - When panel_dbv == 0 (legacy/non-UD-ALS mode): applies first sample immediately with
+ *     500 ms interval and 10 lux / 15% hysteresis.
+ *   - When panel_dbv > 0 (NX789J under-display OLED mode):
+ *       1. Latches initial lux baseline on first sample without slamming user brightness.
+ *       2. Computes dynamic deadband >= max(15 lux, 20% of baseline, 1.20 * white_crosstalk(dbv))
+ *          so black<->white page switches cannot trigger positive-feedback pumping.
+ *       3. Requires sustained same-direction excursion for >= 1500 ms before updating.
+ *       4. Stays permanently quiet for the rest of the wake cycle once manual_hold is set.
  */
 #define ALS_MIN_INTERVAL_MS     500ULL
-#define ALS_YIELD_BACKOFF_MS    2000ULL         /* gentle retry backoff while manual slider holds yield */
-#define ALS_ABS_HYST_MLUX       10000u          /* >= 10 lux change */
-#define ALS_REL_HYST_PCT        15u             /* >= 15% relative change */
+#define ALS_YIELD_BACKOFF_MS    2000ULL         /* gentle retry backoff in legacy yield mode */
+#define ALS_ABS_HYST_MLUX       10000u          /* >= 10 lux change (legacy panel_dbv == 0) */
+#define ALS_REL_HYST_PCT        15u             /* >= 15% relative change (legacy) */
+#define ALS_UD_ABS_HYST_MLUX    15000u          /* >= 15 lux floor in under-display mode */
+#define ALS_UD_REL_HYST_PCT     20u             /* >= 20% relative floor in under-display mode */
+#define ALS_UD_XTALK_MARGIN_PCT 120u            /* 1.20x measured white-page crosstalk bound */
+#define ALS_UD_DWELL_MS         1500ULL         /* sustained excursion dwell to reject page flips */
 
 bool
-rw_als_filter_update(struct rw_als_filter *f, uint32_t lux_milli, uint64_t now_ms,
-    uint32_t *millinits_out)
+rw_als_filter_update_ex(struct rw_als_filter *f, uint32_t lux_milli, uint32_t panel_dbv,
+    uint64_t now_ms, uint32_t *millinits_out)
 {
-	uint32_t diff, rel_thresh, target_mn;
+	uint32_t diff, xtalk, eff_hyst, target_mn;
+	uint64_t rel_thresh, xtalk_guard;
+	bool ud_mode = (panel_dbv > 0u);
+	int8_t dir;
 
 	if (f == NULL) {
 		return false;
 	}
+	xtalk = rw_als_white_crosstalk_mlux(panel_dbv);
+	f->last_crosstalk_mlux = xtalk;
+
+	if (f->manual_hold) {
+		f->smooth_lux_milli = f->initialized ?
+		    (uint32_t)(((uint64_t)f->smooth_lux_milli * 3ULL + (uint64_t)lux_milli + 2ULL) / 4ULL) :
+		    lux_milli;
+		f->dwell_dir = 0;
+		f->dwell_since_ms = 0ULL;
+		return false;
+	}
+
 	if (!f->initialized) {
 		if (f->yield_backoff_until_ms != 0ULL && now_ms < f->yield_backoff_until_ms) {
 			f->smooth_lux_milli = lux_milli;
@@ -1557,32 +1635,95 @@ rw_als_filter_update(struct rw_als_filter *f, uint32_t lux_milli, uint64_t now_m
 		f->initialized = true;
 		f->smooth_lux_milli = lux_milli;
 		f->last_applied_lux_milli = lux_milli;
-		target_mn = rw_sensors_lux_to_millinits(lux_milli);
-		f->last_applied_millinits = target_mn;
 		f->last_apply_ms = now_ms;
 		f->yield_backoff_until_ms = 0ULL;
+		f->dwell_dir = 0;
+		f->dwell_since_ms = 0ULL;
+		if (ud_mode) {
+			/* Latch baseline silently on first UD-ALS sample; never slam current DBV. */
+			xtalk_guard = ((uint64_t)xtalk * ALS_UD_XTALK_MARGIN_PCT + 50ULL) / 100ULL;
+			rel_thresh = ((uint64_t)lux_milli * ALS_UD_REL_HYST_PCT) / 100ULL;
+			eff_hyst = ALS_UD_ABS_HYST_MLUX;
+			if (rel_thresh > eff_hyst) {
+				eff_hyst = (rel_thresh > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (uint32_t)rel_thresh;
+			}
+			if (xtalk_guard > eff_hyst) {
+				eff_hyst = (xtalk_guard > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (uint32_t)xtalk_guard;
+			}
+			f->last_eff_hyst_mlux = eff_hyst;
+			return false;
+		}
+		target_mn = rw_sensors_lux_to_millinits(lux_milli);
+		f->last_applied_millinits = target_mn;
+		f->last_eff_hyst_mlux = ALS_ABS_HYST_MLUX;
 		f->apply_count++;
 		if (millinits_out != NULL) {
 			*millinits_out = target_mn;
 		}
 		return true;
 	}
+
 	/* 0.75 * old + 0.25 * new integer EMA */
 	f->smooth_lux_milli = (uint32_t)(((uint64_t)f->smooth_lux_milli * 3ULL + (uint64_t)lux_milli + 2ULL) / 4ULL);
 
 	if (f->yield_backoff_until_ms != 0ULL && now_ms < f->yield_backoff_until_ms) {
 		return false;
 	}
-	if (now_ms < f->last_apply_ms || (now_ms - f->last_apply_ms) < ALS_MIN_INTERVAL_MS) {
-		return false;
-	}
+
 	diff = (f->smooth_lux_milli > f->last_applied_lux_milli) ?
 	    (f->smooth_lux_milli - f->last_applied_lux_milli) :
 	    (f->last_applied_lux_milli - f->smooth_lux_milli);
-	rel_thresh = (uint32_t)(((uint64_t)f->last_applied_lux_milli * ALS_REL_HYST_PCT) / 100ULL);
-	if (diff < ALS_ABS_HYST_MLUX || diff < rel_thresh) {
-		return false;
+
+	if (ud_mode) {
+		uint32_t raw_diff = (lux_milli > f->last_applied_lux_milli) ?
+		    (lux_milli - f->last_applied_lux_milli) :
+		    (f->last_applied_lux_milli - lux_milli);
+		int8_t raw_dir = (lux_milli > f->last_applied_lux_milli) ? 1 : -1;
+
+		rel_thresh = ((uint64_t)f->last_applied_lux_milli * ALS_UD_REL_HYST_PCT) / 100ULL;
+		xtalk_guard = ((uint64_t)xtalk * ALS_UD_XTALK_MARGIN_PCT + 50ULL) / 100ULL;
+		eff_hyst = ALS_UD_ABS_HYST_MLUX;
+		if (rel_thresh > eff_hyst) {
+			eff_hyst = (rel_thresh > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (uint32_t)rel_thresh;
+		}
+		if (xtalk_guard > eff_hyst) {
+			eff_hyst = (xtalk_guard > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (uint32_t)xtalk_guard;
+		}
+		f->last_eff_hyst_mlux = eff_hyst;
+
+		/* Both raw sample and EMA must lie outside the deadband in the same direction (blocks EMA tail false-triggers). */
+		dir = (f->smooth_lux_milli > f->last_applied_lux_milli) ? 1 : -1;
+		if (diff < eff_hyst || raw_diff < eff_hyst || raw_dir != dir) {
+			f->dwell_dir = 0;
+			f->dwell_since_ms = 0ULL;
+			return false;
+		}
+		if (dir != f->dwell_dir) {
+			f->dwell_dir = dir;
+			f->dwell_since_ms = now_ms;
+			return false;
+		}
+		if (now_ms < f->dwell_since_ms || (now_ms - f->dwell_since_ms) < ALS_UD_DWELL_MS) {
+			return false;
+		}
+		if (now_ms < f->last_apply_ms || (now_ms - f->last_apply_ms) < ALS_MIN_INTERVAL_MS) {
+			return false;
+		}
+	} else {
+		rel_thresh = ((uint64_t)f->last_applied_lux_milli * ALS_REL_HYST_PCT) / 100ULL;
+		eff_hyst = (rel_thresh > ALS_ABS_HYST_MLUX) ?
+		    ((rel_thresh > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (uint32_t)rel_thresh) :
+		    ALS_ABS_HYST_MLUX;
+		f->last_eff_hyst_mlux = eff_hyst;
+
+		if (now_ms < f->last_apply_ms || (now_ms - f->last_apply_ms) < ALS_MIN_INTERVAL_MS) {
+			return false;
+		}
+		if (diff < eff_hyst) {
+			return false;
+		}
 	}
+
 	f->prev_initialized = true;
 	f->prev_applied_lux_milli = f->last_applied_lux_milli;
 	f->prev_applied_millinits = f->last_applied_millinits;
@@ -1591,11 +1732,20 @@ rw_als_filter_update(struct rw_als_filter *f, uint32_t lux_milli, uint64_t now_m
 	f->last_applied_millinits = target_mn;
 	f->last_apply_ms = now_ms;
 	f->yield_backoff_until_ms = 0ULL;
+	f->dwell_dir = 0;
+	f->dwell_since_ms = 0ULL;
 	f->apply_count++;
 	if (millinits_out != NULL) {
 		*millinits_out = target_mn;
 	}
 	return true;
+}
+
+bool
+rw_als_filter_update(struct rw_als_filter *f, uint32_t lux_milli, uint64_t now_ms,
+    uint32_t *millinits_out)
+{
+	return rw_als_filter_update_ex(f, lux_milli, 0u, now_ms, millinits_out);
 }
 
 void
@@ -1608,6 +1758,20 @@ rw_als_filter_on_yield(struct rw_als_filter *f, uint64_t now_ms)
 	f->last_applied_lux_milli = f->prev_applied_lux_milli;
 	f->last_applied_millinits = f->prev_applied_millinits;
 	f->yield_backoff_until_ms = now_ms + ALS_YIELD_BACKOFF_MS;
+	f->dwell_dir = 0;
+	f->dwell_since_ms = 0ULL;
+	f->yield_count++;
+}
+
+void
+rw_als_filter_on_manual_hold(struct rw_als_filter *f)
+{
+	if (f == NULL) {
+		return;
+	}
+	f->manual_hold = true;
+	f->dwell_dir = 0;
+	f->dwell_since_ms = 0ULL;
 	f->yield_count++;
 }
 
@@ -4419,6 +4583,10 @@ static struct {
 	uint32_t                als_lux_milli;
 	int32_t                 als_acc;
 	struct rw_als_filter    als_filter;
+	uint32_t                cur_panel_dbv;          /* cached live OLED DBV (sampled lock-free outside sensors_lock) */
+	uint32_t                bl_manual_seq;          /* latched CoreBrightness req_count when opt-in AUTO_BL armed */
+	bool                    bl_manual_seq_valid;
+	bool                    bl_sync_manual_seq;
 	bool                    pending_bl_update;
 	uint32_t                pending_bl_millinits;
 	uint32_t                last_bl_millinits;
@@ -4429,6 +4597,10 @@ static struct {
 	int32_t                 prox_near;
 	int32_t                 prox_dist;
 	int32_t                 prox_acc;
+
+	bool                    mag_valid;
+	int32_t                 mag_mut[3];             /* mx/my/mz in milli-uT (ak0991x) */
+	int32_t                 mag_acc;
 
 	/* Fixed 64-entry /dev/redwood-sensors ring */
 	struct redwood_sensor_event evt_ring[SENSOR_RING_SIZE];
@@ -4669,10 +4841,12 @@ sensors_dispatch_pb_event(void *ctx, struct rw_ssc_suid suid, uint32_t msg_id,
 		} else if (idx == RW_SENSOR_ALS && ev.count >= 1u && ev.val_valid[0] && ev.val_milli[0] >= 0) {
 			uint32_t lux_m = (ev.val_milli[0] > 100000000LL) ? 100000000u : (uint32_t)ev.val_milli[0];
 			uint32_t target_mn = 0u;
+			uint32_t panel_dbv = g_sns.cur_panel_dbv;
 
 			g_sns.als_lux_milli = lux_m;
 			g_sns.als_acc = ev.has_accuracy ? ev.accuracy : 0;
 			g_sns.als_valid = true;
+			g_sns.als_filter.last_crosstalk_mlux = rw_als_white_crosstalk_mlux(panel_dbv);
 
 			sensors_ring_push_locked(REDWOOD_SENSOR_EVT_ALS,
 			    (uint32_t)(g_sns.als_acc & 0xFF), (int32_t)lux_m, 0, 0);
@@ -4680,11 +4854,25 @@ sensors_dispatch_pb_event(void *ctx, struct rw_ssc_suid suid, uint32_t msg_id,
 			if ((g_sns.enable_mask & (RW_SENSOR_EN_ALS | RW_SENSOR_EN_AUTO_BL)) ==
 			    (RW_SENSOR_EN_ALS | RW_SENSOR_EN_AUTO_BL) &&
 			    !g_sns.panel_dark &&
-			    rw_als_filter_update(&g_sns.als_filter, lux_m, now_ms, &target_mn)) {
+			    g_sns.bl_manual_seq_valid &&
+			    rw_als_filter_update_ex(&g_sns.als_filter, lux_m, panel_dbv, now_ms, &target_mn)) {
 				g_sns.pending_bl_millinits = target_mn;
 				g_sns.pending_bl_update = true;
 				wakeup(&g_sns);
 			}
+		} else if (idx == RW_SENSOR_MAG && ev.count >= 3u &&
+		    ev.val_valid[0] && ev.val_valid[1] && ev.val_valid[2]) {
+			int32_t mx = clamp_i32(ev.val_milli[0], -5000000, 5000000);
+			int32_t my = clamp_i32(ev.val_milli[1], -5000000, 5000000);
+			int32_t mz = clamp_i32(ev.val_milli[2], -5000000, 5000000);
+
+			g_sns.mag_mut[0] = mx;
+			g_sns.mag_mut[1] = my;
+			g_sns.mag_mut[2] = mz;
+			g_sns.mag_acc = ev.has_accuracy ? ev.accuracy : 0;
+			g_sns.mag_valid = true;
+			sensors_ring_push_locked(REDWOOD_SENSOR_EVT_MAG,
+			    (uint32_t)(g_sns.mag_acc & 0xFF), mx, my, mz);
 		}
 		lck_mtx_unlock(&sensors_lock);
 		return;
@@ -4993,12 +5181,17 @@ sensors_subscribe_slot(enum rw_sensor_kind kind, uint32_t target_hz)
 			    attr.rates_milli_hz[0] <= 10000u) ? attr.rates_milli_hz[0] : 1000u;
 			len = rw_ssc_pb_encode_enable_continuous(uid, rate_mhz, pb, sizeof(pb));
 		}
+	} else if (kind == RW_SENSOR_MAG) {
+		rate_mhz = rw_ssc_pick_accel_rate_milli_hz(&attr, target_hz ? target_hz : 10u);
+		len = rw_ssc_pb_encode_enable_continuous(uid, rate_mhz, pb, sizeof(pb));
 	}
 	if (len > 0 && sensors_send_pb(pb, len)) {
+		uint32_t sub_bit = (kind == RW_SENSOR_ACCEL) ? RW_SENSOR_EN_ACCEL :
+		    (kind == RW_SENSOR_MAG) ? RW_SENSOR_EN_MAG : RW_SENSOR_EN_ALS;
 		lck_mtx_lock(&sensors_lock);
 		g_sns.slots[kind].subscribed = true;
 		g_sns.slots[kind].active_rate_mhz = rate_mhz;
-		g_sns.active_sub_mask |= (kind == RW_SENSOR_ACCEL) ? RW_SENSOR_EN_ACCEL : RW_SENSOR_EN_ALS;
+		g_sns.active_sub_mask |= sub_bit;
 		if (kind == RW_SENSOR_ACCEL) {
 			g_sns.applied_accel_hz = target_hz;
 		}
@@ -5015,6 +5208,8 @@ sensors_unsubscribe_slot(enum rw_sensor_kind kind, const char *reason)
 	struct rw_ssc_suid uid;
 	bool was_sub;
 	int len;
+	uint32_t sub_bit = (kind == RW_SENSOR_ACCEL) ? RW_SENSOR_EN_ACCEL :
+	    (kind == RW_SENSOR_MAG) ? RW_SENSOR_EN_MAG : RW_SENSOR_EN_ALS;
 
 	lck_mtx_lock(&sensors_lock);
 	was_sub = g_sns.slots[kind].subscribed;
@@ -5030,7 +5225,7 @@ sensors_unsubscribe_slot(enum rw_sensor_kind kind, const char *reason)
 	lck_mtx_lock(&sensors_lock);
 	g_sns.slots[kind].subscribed = false;
 	g_sns.slots[kind].active_rate_mhz = 0u;
-	g_sns.active_sub_mask &= ~((kind == RW_SENSOR_ACCEL) ? RW_SENSOR_EN_ACCEL : RW_SENSOR_EN_ALS);
+	g_sns.active_sub_mask &= ~sub_bit;
 	lck_mtx_unlock(&sensors_lock);
 	sensors_say("sensors: unsubscribed %s (%s)\n", kSensorTypes[kind], reason);
 }
@@ -5880,25 +6075,43 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 	/* Stage 2 supervisory loop: dynamic sysctl gating + screen-off zero-power auto-unsubscribe */
 	while (!g_sns.stopping) {
 		bool dark = (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off());
+		uint32_t live_dbv = 0u;
 		uint32_t en, active, want, target_hz, applied_hz;
-		bool do_bl = false, need_attr = false, reg_ok = false;
-		uint32_t bl_mn = 0u;
+		bool do_bl = false, need_attr = false, reg_ok = false, need_mseq_sync = false;
+		uint32_t bl_mn = 0u, bl_mseq = 0u;
 		bool svc_ok;
 		unsigned found = sensors_count_discovered();
 
 		bool auto_promoted = false;
 		uint32_t auto_mask = 0u;
 
+		/* Sample live OLED DBV outside sensors_lock to avoid any cross-subsystem lock order */
+		if (!dark) {
+			if (MiniAppleARMBacklightGetCurrentDBV != NULL) {
+				live_dbv = MiniAppleARMBacklightGetCurrentDBV();
+			} else if (hakios_dada_panel_get_brightness != NULL) {
+				live_dbv = hakios_dada_panel_get_brightness();
+			}
+		}
+
 		lck_mtx_lock(&sensors_lock);
+		g_sns.cur_panel_dbv = live_dbv;
 		if (dark && !g_sns.panel_dark) {
 			rw_als_filter_init(&g_sns.als_filter);
 			g_sns.pending_bl_update = false;
+			g_sns.bl_manual_seq_valid = false;
+		} else if (!dark && g_sns.panel_dark &&
+		    (g_sns.enable_mask & RW_SENSOR_EN_AUTO_BL) != 0u) {
+			g_sns.bl_sync_manual_seq = true;
 		}
 		g_sns.panel_dark = dark;
 		auto_mask = rw_sensors_default_enable_mask(g_sns.boot_mode, found,
 		    g_sns.enable_user_override, g_sns.enable_mask);
 		if (auto_mask != g_sns.enable_mask) {
 			g_sns.enable_mask = auto_mask;
+			if ((auto_mask & RW_SENSOR_EN_AUTO_BL) != 0u) {
+				g_sns.bl_sync_manual_seq = true;
+			}
 			if (!g_sns.stage2_auto_logged) {
 				g_sns.stage2_auto_logged = true;
 				auto_promoted = true;
@@ -5911,18 +6124,25 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 		svc_ok = g_sns.svc_online;
 		reg_ok = g_sns.registry_found;
 		need_attr = g_sns.need_attr_probe;
-		want = (dark || !svc_ok) ? 0u : (en & (RW_SENSOR_EN_ACCEL | RW_SENSOR_EN_ALS));
+		if (!dark && (en & RW_SENSOR_EN_AUTO_BL) != 0u &&
+		    (g_sns.bl_sync_manual_seq || !g_sns.bl_manual_seq_valid)) {
+			need_mseq_sync = true;
+			g_sns.bl_sync_manual_seq = false;
+		}
+		want = (dark || !svc_ok) ? 0u : (en & (RW_SENSOR_EN_ACCEL | RW_SENSOR_EN_ALS | RW_SENSOR_EN_MAG));
 		if (g_sns.pending_bl_update) {
 			g_sns.pending_bl_update = false;
-			if (!dark && (en & (RW_SENSOR_EN_ALS | RW_SENSOR_EN_AUTO_BL)) ==
+			if (!dark && !need_mseq_sync && g_sns.bl_manual_seq_valid &&
+			    (en & (RW_SENSOR_EN_ALS | RW_SENSOR_EN_AUTO_BL)) ==
 			    (RW_SENSOR_EN_ALS | RW_SENSOR_EN_AUTO_BL)) {
 				do_bl = true;
 				bl_mn = g_sns.pending_bl_millinits;
+				bl_mseq = g_sns.bl_manual_seq;
 			}
 		}
 		if (!svc_ok) {
 			strlcpy(g_sns.state, "svc_down", sizeof(g_sns.state));
-		} else if (dark && (en & (RW_SENSOR_EN_ACCEL | RW_SENSOR_EN_ALS)) != 0u) {
+		} else if (dark && (en & (RW_SENSOR_EN_ACCEL | RW_SENSOR_EN_ALS | RW_SENSOR_EN_MAG)) != 0u) {
 			strlcpy(g_sns.state, "suspended", sizeof(g_sns.state));
 		} else if (active != 0u) {
 			strlcpy(g_sns.state, "streaming", sizeof(g_sns.state));
@@ -5930,6 +6150,17 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 			strlcpy(g_sns.state, "ready", sizeof(g_sns.state));
 		}
 		lck_mtx_unlock(&sensors_lock);
+
+		if (need_mseq_sync) {
+			uint32_t mseq = (MiniAppleARMBacklightGetManualSeq != NULL) ?
+			    MiniAppleARMBacklightGetManualSeq() : 0u;
+			lck_mtx_lock(&sensors_lock);
+			if (!g_sns.panel_dark && (g_sns.enable_mask & RW_SENSOR_EN_AUTO_BL) != 0u) {
+				g_sns.bl_manual_seq = mseq;
+				g_sns.bl_manual_seq_valid = true;
+			}
+			lck_mtx_unlock(&sensors_lock);
+		}
 
 		if (auto_promoted) {
 			sensors_say("sensors: Stage 2 auto-enabled (en=%#x, found=%u/5, panel-off zero-power armed)\n",
@@ -5960,6 +6191,9 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 		if ((active & RW_SENSOR_EN_ALS) != 0u && (want & RW_SENSOR_EN_ALS) == 0u) {
 			sensors_unsubscribe_slot(RW_SENSOR_ALS, dark ? "panel-off" : "disabled");
 		}
+		if ((active & RW_SENSOR_EN_MAG) != 0u && (want & RW_SENSOR_EN_MAG) == 0u) {
+			sensors_unsubscribe_slot(RW_SENSOR_MAG, dark ? "panel-off" : "disabled");
+		}
 
 		/* Subscribe newly requested sensors (or reconfigure accel rate) */
 		if ((want & RW_SENSOR_EN_ACCEL) != 0u &&
@@ -5969,20 +6203,37 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 		if ((want & RW_SENSOR_EN_ALS) != 0u && (active & RW_SENSOR_EN_ALS) == 0u) {
 			sensors_subscribe_slot(RW_SENSOR_ALS, 0u);
 		}
+		if ((want & RW_SENSOR_EN_MAG) != 0u && (active & RW_SENSOR_EN_MAG) == 0u) {
+			sensors_subscribe_slot(RW_SENSOR_MAG, 10u);
+		}
 
-		/* Asynchronous ALS -> MiniAppleARMBacklight update (lock-free, respects 30 s manual yield) */
-		if (do_bl && MiniAppleARMBacklightSetAutoMillinits != NULL) {
-			if (MiniAppleARMBacklightSetAutoMillinits(bl_mn)) {
-				lck_mtx_lock(&sensors_lock);
-				g_sns.last_bl_millinits = bl_mn;
-				g_sns.bl_updates_ok++;
-				lck_mtx_unlock(&sensors_lock);
-			} else {
-				uint64_t y_ms = sensors_now_ms();
-				lck_mtx_lock(&sensors_lock);
-				rw_als_filter_on_yield(&g_sns.als_filter, y_ms);
-				g_sns.bl_updates_yield++;
-				lck_mtx_unlock(&sensors_lock);
+		/* Opt-in ALS -> MiniAppleARMBacklight update (strictly yields full wake cycle on manual/CB write) */
+		if (do_bl) {
+			if (MiniAppleARMBacklightSetAutoMillinitsEx != NULL) {
+				if (MiniAppleARMBacklightSetAutoMillinitsEx(bl_mn, bl_mseq)) {
+					lck_mtx_lock(&sensors_lock);
+					g_sns.last_bl_millinits = bl_mn;
+					g_sns.bl_updates_ok++;
+					lck_mtx_unlock(&sensors_lock);
+				} else {
+					lck_mtx_lock(&sensors_lock);
+					rw_als_filter_on_manual_hold(&g_sns.als_filter);
+					g_sns.bl_updates_yield++;
+					lck_mtx_unlock(&sensors_lock);
+				}
+			} else if (MiniAppleARMBacklightSetAutoMillinits != NULL) {
+				if (MiniAppleARMBacklightSetAutoMillinits(bl_mn)) {
+					lck_mtx_lock(&sensors_lock);
+					g_sns.last_bl_millinits = bl_mn;
+					g_sns.bl_updates_ok++;
+					lck_mtx_unlock(&sensors_lock);
+				} else {
+					uint64_t y_ms = sensors_now_ms();
+					lck_mtx_lock(&sensors_lock);
+					rw_als_filter_on_yield(&g_sns.als_filter, y_ms);
+					g_sns.bl_updates_yield++;
+					lck_mtx_unlock(&sensors_lock);
+				}
 			}
 		}
 
@@ -6001,6 +6252,7 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 	/* Clean teardown while QRTR/FastRPC GLINK channels are still up */
 	sensors_unsubscribe_slot(RW_SENSOR_ACCEL, "shutdown");
 	sensors_unsubscribe_slot(RW_SENSOR_ALS, "shutdown");
+	sensors_unsubscribe_slot(RW_SENSOR_MAG, "shutdown");
 	redwood_adsp_qrtr_set_rx(0u, NULL);
 	(void)redwood_adsp_qrtr_del_client(RW_SSC_QRTR_LOCAL_PORT);
 	sensors_fastrpc_stop();
@@ -6061,10 +6313,12 @@ sysctl_nx789j_sensor_stats(__unused struct sysctl_oid *oidp, __unused void *arg1
 	    g_sns.orient_fsm.transitions, g_sns.orient_test_override);
 
 	if (g_sns.als_valid) {
-		pos = buf_append(buf, sizeof(buf), pos, "lux=%u.%02u(a=%d,bl=%u/%u/%u) ",
+		pos = buf_append(buf, sizeof(buf), pos, "lux=%u.%02u(a=%d,bl=%u/%u/%u,hold=%u,xt=%u) ",
 		    g_sns.als_lux_milli / 1000u, (g_sns.als_lux_milli % 1000u) / 10u,
 		    g_sns.als_acc, g_sns.last_bl_millinits / 1000u,
-		    g_sns.bl_updates_ok, g_sns.bl_updates_yield);
+		    g_sns.bl_updates_ok, g_sns.bl_updates_yield,
+		    g_sns.als_filter.manual_hold ? 1u : 0u,
+		    g_sns.als_filter.last_crosstalk_mlux / 1000u);
 	} else {
 		pos = buf_append(buf, sizeof(buf), pos, "lux=na ");
 	}
@@ -6073,6 +6327,16 @@ sysctl_nx789j_sensor_stats(__unused struct sysctl_oid *oidp, __unused void *arg1
 		    g_sns.prox_near ? "near" : "far", g_sns.prox_dist, g_sns.prox_acc);
 	} else {
 		pos = buf_append(buf, sizeof(buf), pos, "prox=na ");
+	}
+	if (g_sns.mag_valid) {
+		int32_t ax = iabs32(g_sns.mag_mut[0]);
+		int32_t ay = iabs32(g_sns.mag_mut[1]);
+		int32_t az = iabs32(g_sns.mag_mut[2]);
+		pos = buf_append(buf, sizeof(buf), pos, "mag_ut=(%s%d.%01d,%s%d.%01d,%s%d.%01d,a=%d) ",
+		    g_sns.mag_mut[0] < 0 ? "-" : "", ax / 1000, (ax % 1000) / 100,
+		    g_sns.mag_mut[1] < 0 ? "-" : "", ay / 1000, (ay % 1000) / 100,
+		    g_sns.mag_mut[2] < 0 ? "-" : "", az / 1000, (az % 1000) / 100,
+		    g_sns.mag_acc);
 	}
 	lck_mtx_unlock(&sensors_lock);
 
@@ -6121,9 +6385,18 @@ sysctl_nx789j_sensor_enable(__unused struct sysctl_oid *oidp, __unused void *arg
 		lck_mtx_lock(&sensors_lock);
 		g_sns.enable_user_override = true;
 		g_sns.enable_mask = (uint32_t)val;
-		if (((uint32_t)val & RW_SENSOR_EN_ALS) == 0u) {
+		if (((uint32_t)val & (RW_SENSOR_EN_ALS | RW_SENSOR_EN_AUTO_BL)) !=
+		    (RW_SENSOR_EN_ALS | RW_SENSOR_EN_AUTO_BL)) {
 			rw_als_filter_init(&g_sns.als_filter);
 			g_sns.pending_bl_update = false;
+			g_sns.bl_manual_seq_valid = false;
+			g_sns.bl_sync_manual_seq = false;
+		} else {
+			/* Re-arming opt-in AUTO_BL clears prior manual_hold and latches fresh manual_seq */
+			rw_als_filter_init(&g_sns.als_filter);
+			g_sns.pending_bl_update = false;
+			g_sns.bl_manual_seq_valid = false;
+			g_sns.bl_sync_manual_seq = true;
 		}
 		wakeup(&g_sns);
 		lck_mtx_unlock(&sensors_lock);
@@ -6132,7 +6405,7 @@ sysctl_nx789j_sensor_enable(__unused struct sysctl_oid *oidp, __unused void *arg
 }
 
 SYSCTL_PROC(_hw, OID_AUTO, nx789j_sensor_enable, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    NULL, 0, sysctl_nx789j_sensor_enable, "I", "NX789J SSC Stage 2 bitmask (1=accel 2=als 4=auto_bl 8=raw_dev)");
+    NULL, 0, sysctl_nx789j_sensor_enable, "I", "NX789J SSC Stage 2 bitmask (1=accel 2=als 4=auto_bl 8=raw_dev 16=mag)");
 
 static int
 sysctl_nx789j_sensor_accel_hz(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
@@ -6234,7 +6507,9 @@ redwood_sensors_adsp_up(void)
 	}
 	/*
 	 * Default ON (0 B cmdline): Stage 1 RO discovery, then auto-enable low-power Stage 2
-	 * (accel + ALS + auto-BL with 30 s manual yield + screen-off zero-power auto-unsubscribe).
+	 * (accel + ALS telemetry, en=0x3, panel-off zero-power auto-unsubscribe).
+	 * Kernel AUTO_BL (bit 2, 0x04) stays OFF by default so under-display OLED crosstalk
+	 * never fights CoreBrightness; opt-in via nx789j_sensors=3 or sysctl hw.nx789j_sensor_enable=7.
 	 * Escape hatches: nx789j_sensors=0 disables completely; nx789j_sensors=1 stays Stage 1 RO only.
 	 */
 	if (PE_parse_boot_argn("nx789j_sensors", &mode, sizeof(mode)) && mode == 0u) {
@@ -6253,6 +6528,10 @@ redwood_sensors_adsp_up(void)
 	g_sns.boot_mode = mode;
 	g_sns.stage2_auto_logged = false;
 	g_sns.orient_test_override = 0u;
+	g_sns.cur_panel_dbv = 0u;
+	g_sns.bl_manual_seq = 0u;
+	g_sns.bl_manual_seq_valid = false;
+	g_sns.bl_sync_manual_seq = false;
 	if (g_sns.accel_hz < RW_SENSOR_ACCEL_HZ_MIN || g_sns.accel_hz > RW_SENSOR_ACCEL_HZ_MAX) {
 		g_sns.accel_hz = RW_SENSOR_ACCEL_HZ_DEFAULT;
 	}

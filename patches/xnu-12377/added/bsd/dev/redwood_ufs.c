@@ -946,6 +946,41 @@ ufs_cclose(dev_t dev, int flags, int devtype, proc_t p)
 	return ufs_close(dev, flags, devtype, p);
 }
 
+/* UFS_STRATEGY_IO_START */
+static int
+ufs_strategy_io(buf_t bp, uint32_t part, bool is_var, bool is_read, uint64_t offset, uint64_t len)
+{
+	caddr_t io_addr = NULL;
+	int error;
+
+	if (len == 0) {
+		return 0;
+	}
+	/*
+	 * Metadata buffers from buf_getblk() already carry b_datap; cluster_io()
+	 * UPL-backed data buffers carry b_datap == 0 and require buf_map()/buf_unmap()
+	 * around the transfer to establish and tear down a kernel virtual mapping.
+	 */
+	error = buf_map(bp, &io_addr);
+	if (error != 0) {
+		return error;
+	}
+	if (io_addr == NULL) {
+		(void)buf_unmap(bp);
+		return EIO;
+	}
+	if (is_var) {
+		error = is_read
+		    ? ufs_var_read(offset, (uint8_t *)io_addr, len)
+		    : ufs_var_write(offset, (const uint8_t *)io_addr, len);
+	} else {
+		error = ufs_read(part, offset, (uint8_t *)io_addr, len);
+	}
+	(void)buf_unmap(bp);
+	return error;
+}
+/* UFS_STRATEGY_IO_END */
+
 static void
 ufs_strategy(buf_t bp)
 {
@@ -984,7 +1019,7 @@ ufs_strategy(buf_t bp)
 			if (len > UFS_NX_VAR_BYTES - offset) {
 				len = UFS_NX_VAR_BYTES - offset;
 			}
-			error = ufs_var_read(offset, (uint8_t *)buf_dataptr(bp), len);
+			error = ufs_strategy_io(bp, part, true, true, offset, len);
 		} else {
 			if (len == 0 || (offset % 4096ULL) != 0 || (len % 4096ULL) != 0) {
 				error = EINVAL;
@@ -992,7 +1027,7 @@ ufs_strategy(buf_t bp)
 				os_atomic_inc(&ufs_write_refused, relaxed);
 				error = EROFS;
 			} else {
-				error = ufs_var_write(offset, (const uint8_t *)buf_dataptr(bp), len);
+				error = ufs_strategy_io(bp, part, true, false, offset, len);
 			}
 		}
 		buf_setresid(bp, (uint32_t)(buf_count(bp) - (error ? 0 : len)));
@@ -1024,7 +1059,7 @@ ufs_strategy(buf_t bp)
 	if (offset + len > size) {
 		len = size - offset;
 	}
-	error = ufs_read(part, offset, (uint8_t *)buf_dataptr(bp), len);
+	error = ufs_strategy_io(bp, part, false, true, offset, len);
 	buf_setresid(bp, (uint32_t)(buf_count(bp) - (error ? 0 : len)));
 	if (error) {
 		buf_seterror(bp, error);

@@ -400,11 +400,17 @@ test_mount_and_rate(void)
 	CHECK(ox == 0 && oy == 0 && oz >= 999 && oz <= 1001);
 
 	/* Stage 2 default auto-enable policy (0 B cmdline, boot_mode & user_override gating) */
+	CHECK(RW_SENSOR_EN_DEFAULT_STAGE2 == (RW_SENSOR_EN_ACCEL | RW_SENSOR_EN_ALS));
+	CHECK((RW_SENSOR_EN_DEFAULT_STAGE2 & (RW_SENSOR_EN_AUTO_BL | RW_SENSOR_EN_MAG)) == 0u);
+	CHECK(RW_SENSOR_EN_MAG == 0x10u && RW_SENSOR_EN_MASK == 0x1Fu);
+	CHECK(REDWOOD_SENSOR_EVT_MAG == 5u && sizeof(struct redwood_sensor_event) == 32u);
+	CHECK(RW_SENSOR_EN_AUTO_BL_OPTIN == 0x07u);
 	CHECK(rw_sensors_default_enable_mask(2u, 0u, false, 0u) == 0u);  /* wait until >=1 sensor discovered */
 	CHECK(rw_sensors_default_enable_mask(2u, 1u, false, 0u) == RW_SENSOR_EN_DEFAULT_STAGE2);
-	CHECK(rw_sensors_default_enable_mask(2u, 5u, false, 0u) == 0x07u);
+	CHECK(rw_sensors_default_enable_mask(2u, 5u, false, 0u) == 0x03u); /* default: ACCEL+ALS only, AUTO_BL OFF */
+	CHECK(rw_sensors_default_enable_mask(3u, 5u, false, 0u) == 0x07u); /* nx789j_sensors=3 opt-in AUTO_BL */
 	CHECK(rw_sensors_default_enable_mask(2u, 5u, true,  0u) == 0u);  /* explicit sysctl=0 respected */
-	CHECK(rw_sensors_default_enable_mask(2u, 5u, true,  3u) == 3u);  /* explicit sysctl=3 respected */
+	CHECK(rw_sensors_default_enable_mask(2u, 5u, true,  7u) == 7u);  /* explicit sysctl=7 respected */
 	CHECK(rw_sensors_default_enable_mask(1u, 5u, false, 0u) == 0u);  /* nx789j_sensors=1 stays RO */
 	CHECK(rw_sensors_default_enable_mask(0u, 5u, false, 0u) == 0u);  /* nx789j_sensors=0 stays off */
 
@@ -570,6 +576,87 @@ test_als_filter(void)
 	}
 	CHECK(yielded_once && recovered && f.yield_count == 2u);
 	rw_als_filter_on_yield(NULL, 0ULL);
+
+	/* ---- trial-117 P0 regression tests: BOE NT37801 + stk_stk3a7x under-display OLED crosstalk ---- */
+	/* 1. White-page crosstalk envelope monotonicity & empirical bounds */
+	uint32_t prev_xt = 0u;
+	CHECK(rw_als_white_crosstalk_mlux(0u) == 0u);
+	for (uint32_t d = 0u; d <= 4000u; d += 25u) {
+		uint32_t xt = rw_als_white_crosstalk_mlux(d);
+		CHECK(xt >= prev_xt && xt <= 225000u);
+		prev_xt = xt;
+	}
+	CHECK(rw_als_white_crosstalk_mlux(50u)   >= 3730u);
+	CHECK(rw_als_white_crosstalk_mlux(500u)  >= 7300u);
+	CHECK(rw_als_white_crosstalk_mlux(1200u) >= 26090u);
+	CHECK(rw_als_white_crosstalk_mlux(1710u) >= 51010u);
+	CHECK(rw_als_white_crosstalk_mlux(2200u) >= 81420u);
+	CHECK(rw_als_white_crosstalk_mlux(3500u) >= 223320u);
+	CHECK(rw_als_white_crosstalk_mlux(9999u) == 225000u);
+
+	/* 2. Exact trial-116 live replay at DBV=1710: dark Calculator (48.85 lux) <-> white Notes (99.86 lux) */
+	rw_als_filter_init(&f);
+	/* First UD-ALS sample latches baseline silently without slamming CoreBrightness DBV */
+	CHECK(!rw_als_filter_update_ex(&f, 48850u, 1710u, 1000ULL, &mn));
+	CHECK(f.initialized && f.apply_count == 0u && f.last_eff_hyst_mlux >= 62000u);
+	uint64_t t_ud = 1100ULL;
+	for (int cyc = 0; cyc < 5; cyc++) {
+		/* White page for 5 s (+51.01 lux OLED leakage) -> MUST NOT fire */
+		for (int s = 0; s < 25; s++, t_ud += 200ULL) {
+			CHECK(!rw_als_filter_update_ex(&f, 99860u, 1710u, t_ud, &mn));
+		}
+		/* Dark page for 5 s (returns to 48.85 lux) -> MUST NOT fire */
+		for (int s = 0; s < 25; s++, t_ud += 200ULL) {
+			CHECK(!rw_als_filter_update_ex(&f, 48850u, 1710u, t_ud, &mn));
+		}
+	}
+	CHECK(f.apply_count == 0u);
+
+	/* 3. Max-brightness DBV=3500 anti-runaway: 48.85 -> 272.18 lux (+223.32 lux white leakage) MUST NOT fire */
+	rw_als_filter_init(&f);
+	CHECK(!rw_als_filter_update_ex(&f, 48850u, 3500u, 1000ULL, &mn));
+	for (uint64_t t = 1200ULL; t <= 12000ULL; t += 200ULL) {
+		CHECK(!rw_als_filter_update_ex(&f, 272180u, 3500u, t, &mn));
+	}
+	CHECK(f.apply_count == 0u);
+
+	/* 4. Real outdoor transition (48.85 -> 1500 lux at DBV=1710): requires >= 1500 ms sustained dwell */
+	rw_als_filter_init(&f);
+	CHECK(!rw_als_filter_update_ex(&f, 48850u, 1710u, 1000ULL, &mn));
+	/* Brief 800 ms flash must NOT trigger */
+	for (uint64_t t = 1200ULL; t <= 1800ULL; t += 200ULL) {
+		CHECK(!rw_als_filter_update_ex(&f, 1500000u, 1710u, t, &mn));
+	}
+	/* Drops back inside deadband -> resets dwell timer */
+	for (uint64_t t = 2000ULL; t <= 3400ULL; t += 200ULL) {
+		CHECK(!rw_als_filter_update_ex(&f, 48850u, 1710u, t, &mn));
+	}
+	CHECK(f.apply_count == 0u && f.dwell_dir == 0);
+	/* Sustained outdoor 1500 lux -> fires cleanly once dwell >= 1500 ms */
+	bool ud_fired = false;
+	uint64_t ud_fire_t = 0ULL;
+	for (uint64_t t = 4000ULL; t <= 10000ULL; t += 200ULL) {
+		if (rw_als_filter_update_ex(&f, 1500000u, 1710u, t, &mn)) {
+			ud_fired = true;
+			ud_fire_t = t;
+			CHECK(mn > 170000u && mn <= 310000u);
+			break;
+		}
+	}
+	CHECK(ud_fired && ud_fire_t >= 5500ULL && f.apply_count == 1u);
+
+	/* 5. Full-wake-cycle manual hold: once manual slider/CoreBrightness writes, stays silent forever until re-init */
+	rw_als_filter_on_manual_hold(&f);
+	CHECK(f.manual_hold && f.yield_count == 1u);
+	for (uint64_t t = 11000ULL; t <= 120000ULL; t += 500ULL) {
+		CHECK(!rw_als_filter_update_ex(&f, 10000000u, 1710u, t, &mn));
+	}
+	CHECK(f.apply_count == 1u);
+	rw_als_filter_on_manual_hold(NULL);
+	/* Panel-off / sysctl re-arm calls rw_als_filter_init() -> clears manual_hold */
+	rw_als_filter_init(&f);
+	CHECK(!f.manual_hold);
+
 	printf("PASS test_als_filter\n");
 }
 
@@ -1781,6 +1868,152 @@ int main(void) {
     print(proc.stdout.strip())
 
 
+def run_t117_static_patch_and_xnu_gates() -> None:
+    """Verify LF-only, patch compatibility with sensors-hook-t111.patch, and real XNU arm64e clang-24 builds."""
+    bl_cpp = REPO_ROOT / "patches" / "xnu-12377" / "added" / "iokit" / "Kernel" / "MiniAppleARMBacklight.cpp"
+    adsp_c = REPO_ROOT / "patches" / "xnu-12377" / "added" / "bsd" / "dev" / "redwood_adsp.c"
+    hook_patch = REPO_ROOT / "patches" / "xnu-12377" / "sensors-hook-t111.patch"
+    stage2_patch = REPO_ROOT / "patches" / "xnu-12377" / "sensors-stage2-t112.patch"
+    this_py = Path(__file__).resolve()
+
+    # 1. Pure LF (CR=0) across all owned files
+    for fp in (SENSORS_H, SENSORS_C, bl_cpp, this_py):
+        raw = fp.read_bytes()
+        assert b"\r" not in raw, f"CR byte found in {fp}"
+
+    # 2. Static redlines: default Stage 2 mask must NOT enable AUTO_BL; zero float/double in kernel C/C++
+    h_txt = SENSORS_H.read_text(encoding="utf-8")
+    assert "#define RW_SENSOR_EN_DEFAULT_STAGE2     (RW_SENSOR_EN_ACCEL | RW_SENSOR_EN_ALS)" in h_txt
+    bl_txt = bl_cpp.read_text(encoding="utf-8")
+    for sym in (
+        "MiniAppleARMBacklightGetManualSeq",
+        "MiniAppleARMBacklightGetCurrentDBV",
+        "MiniAppleARMBacklightSetAutoMillinitsEx",
+    ):
+        assert sym in bl_txt, f"missing {sym} in MiniAppleARMBacklight.cpp"
+
+    # 3. Verify sensors-hook-t111.patch & sensors-stage2-t112.patch still apply with --fuzz=0
+    #    and run real XNU-12377 arm64e clang-24 -Werror shadow compilation in WSL when available.
+    wsl_code = f"""
+import json, re, shutil, subprocess, sys, tempfile
+from pathlib import Path
+
+REPO = Path({win_to_wsl(REPO_ROOT)!r})
+BASE = Path("/root/hakios-nx789j")
+OBJ  = BASE / "xnu-12377/BUILD/obj/DEVELOPMENT_ARM64_BCM2837"
+SNS_JSON = OBJ / "bsd/DEVELOPMENT/redwood_sensors.o.json"
+BL_JSON  = OBJ / "iokit/DEVELOPMENT/MiniAppleARMBacklight.cpo.json"
+MACH_K   = OBJ / "mach.development.bcm2837"
+LLVM_NM  = shutil.which("llvm-nm") or "/usr/local/bin/llvm-nm"
+OBJDUMP  = shutil.which("llvm-objdump") or "/usr/local/bin/llvm-objdump"
+
+FP_RE = re.compile(r"\\t(?:fadd|fsub|fmul|fdiv|fmadd|fmsub|fnmadd|fnmsub|fcvt|scvtf|ucvtf|fcmp|fcmpe|fsqrt|fneg|fabs)\\b")
+
+with tempfile.TemporaryDirectory(prefix="nx789j_t117_als_bl_") as td:
+    tdp = Path(td)
+    (tdp / "bsd/dev").mkdir(parents=True)
+    (tdp / "iokit/Kernel").mkdir(parents=True)
+    shutil.copy2(REPO / "patches/xnu-12377/added/bsd/dev/redwood_adsp.c", tdp / "bsd/dev/redwood_adsp.c")
+    shutil.copy2(REPO / "patches/xnu-12377/added/iokit/Kernel/MiniAppleARMBacklight.cpp", tdp / "iokit/Kernel/MiniAppleARMBacklight.cpp")
+    shutil.copy2(REPO / "patches/xnu-12377/added/bsd/dev/redwood_sensors.h", tdp / "bsd/dev/redwood_sensors.h")
+    shutil.copy2(REPO / "patches/xnu-12377/added/bsd/dev/redwood_sensors.c", tdp / "bsd/dev/redwood_sensors.c")
+
+    for pname in ("sensors-hook-t111.patch", "sensors-stage2-t112.patch"):
+        pfile = REPO / "patches/xnu-12377" / pname
+        r = subprocess.run(["patch", "-p1", "--fuzz=0", "--batch", "-i", str(pfile)], cwd=tdp, capture_output=True, text=True)
+        assert r.returncode == 0, f"{{pname}} --fuzz=0 failed:\\n{{r.stdout}}\\n{{r.stderr}}"
+    print("PASS gate_patch_fuzz0 (sensors-hook-t111.patch + sensors-stage2-t112.patch)")
+
+    if not (SNS_JSON.is_file() and BL_JSON.is_file() and MACH_K.is_file()):
+        print("SKIP gate_xnu_shadow_compile (XNU BUILD/obj not present in this environment)")
+        sys.exit(0)
+
+    def compile_from_json(json_path: Path, src_file: Path, out_obj: Path, extra_flags: list[str], extra_inc: Path) -> None:
+        raw_j = json_path.read_text().strip().rstrip(",")
+        entry = json.loads(raw_j)
+        if isinstance(entry, list):
+            entry = entry[0]
+        args = list(entry["arguments"])
+        new_args = []
+        i = 0
+        while i < len(args):
+            a = args[i]
+            if a == "-o" and i + 1 < len(args):
+                new_args.extend(["-o", str(out_obj)])
+                i += 2
+                continue
+            if a in ("-MJ", "-MF", "-MT", "-MQ") and i + 1 < len(args):
+                i += 2
+                continue
+            if a in ("-MMD", "-MD", "-flto=thin", "-flto", "-w") or a.startswith("--ld-path="):
+                i += 1
+                continue
+            if a.endswith(src_file.name):
+                new_args.append(str(src_file))
+                i += 1
+                continue
+            new_args.append(a)
+            i += 1
+        new_args.extend(["-fno-lto", f"-I{{extra_inc}}"] + extra_flags)
+        r = subprocess.run(new_args, cwd=entry["directory"], capture_output=True, text=True)
+        assert r.returncode == 0, f"XNU compile {{src_file.name}} failed:\\n{{r.stdout}}\\n{{r.stderr}}"
+        # Check FP_ARITH=0
+        d = subprocess.run([OBJDUMP, "-d", str(out_obj)], capture_output=True, text=True, check=True)
+        fp_hits = FP_RE.findall(d.stdout)
+        assert not fp_hits, f"FP instructions found in {{out_obj.name}}: {{fp_hits[:10]}}"
+
+    sns_o = tdp / "redwood_sensors.o"
+    bl_o  = tdp / "MiniAppleARMBacklight.o"
+    compile_from_json(SNS_JSON, tdp / "bsd/dev/redwood_sensors.c", sns_o,
+                      ["-I/root/hakios-nx789j/xnu-12377/bsd/dev", "-Wall", "-Wextra", "-Wformat=2", "-Werror", "-Wframe-larger-than=2048"], tdp / "bsd/dev")
+    compile_from_json(BL_JSON, tdp / "iokit/Kernel/MiniAppleARMBacklight.cpp", bl_o,
+                      ["-I/root/hakios-nx789j/xnu-12377/iokit/Kernel", "-Wall", "-Wextra", "-Werror",
+                       "-Wno-reorder-init-list", "-Wno-missing-designated-field-initializers"], tdp / "iokit/Kernel")
+
+    # Verify symbol closure across redwood_sensors.o + MiniAppleARMBacklight.o + mach.development.bcm2837
+    def nm_set(path: Path, flag: str) -> set[str]:
+        r = subprocess.run([LLVM_NM, flag, str(path)], capture_output=True, text=True, check=True)
+        out = set()
+        for ln in r.stdout.splitlines():
+            parts = ln.split()
+            if parts:
+                out.add(parts[-1])
+        return out
+
+    kern_defs = nm_set(MACH_K, "--defined-only")
+    sns_defs  = nm_set(sns_o, "--defined-only")
+    bl_defs   = nm_set(bl_o, "--defined-only")
+    sns_und   = nm_set(sns_o, "--undefined-only")
+    bl_und    = nm_set(bl_o, "--undefined-only")
+    all_defs  = kern_defs | sns_defs | bl_defs
+
+    for must in (
+        "_MiniAppleARMBacklightSetAutoMillinits",
+        "_MiniAppleARMBacklightSetAutoMillinitsEx",
+        "_MiniAppleARMBacklightGetManualSeq",
+        "_MiniAppleARMBacklightGetCurrentDBV",
+    ):
+        assert must in bl_defs, f"missing defined symbol {{must}} in MiniAppleARMBacklight.o"
+    for must in ("_rw_als_white_crosstalk_mlux", "_rw_als_filter_update_ex", "_rw_als_filter_on_manual_hold"):
+        assert must in sns_defs, f"missing defined symbol {{must}} in redwood_sensors.o"
+
+    miss_sns = sorted(sns_und - all_defs)
+    miss_bl  = sorted(bl_und - all_defs)
+    assert not miss_sns, f"Unresolved symbols in redwood_sensors.o: {{miss_sns}}"
+    assert not miss_bl,  f"Unresolved symbols in MiniAppleARMBacklight.o: {{miss_bl}}"
+    assert "___udivti3" not in sns_und and "___udivti3" not in bl_und
+    print(f"PASS gate_xnu_shadow_compile (redwood_sensors.o={{sns_o.stat().st_size}}B {{len(sns_und)}}/{{len(sns_und)}} syms FP=0; MiniAppleARMBacklight.o={{bl_o.stat().st_size}}B {{len(bl_und)}}/{{len(bl_und)}} syms FP=0)")
+"""
+    if platform.system() == "Windows":
+        proc = subprocess.run(["wsl.exe", "-u", "root", "--", "python3", "-"], input=wsl_code, text=True, capture_output=True)
+    else:
+        proc = subprocess.run([sys.executable, "-"], input=wsl_code, text=True, capture_output=True)
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stdout + proc.stderr)
+        raise SystemExit(proc.returncode)
+    print(proc.stdout.strip())
+
+
 def main() -> int:
     assert SENSORS_C.is_file(), f"missing {SENSORS_C}"
     assert SENSORS_H.is_file(), f"missing {SENSORS_H}"
@@ -1795,6 +2028,7 @@ def main() -> int:
             print(line)
     verify_c_encoded_vectors(hex_map)
     run_bridge_host_tests()
+    run_t117_static_patch_and_xnu_gates()
     print("OK: redwood_sensors host unit test suite passed 100%")
     return 0
 

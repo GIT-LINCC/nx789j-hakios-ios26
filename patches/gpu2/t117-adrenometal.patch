@@ -1,0 +1,1401 @@
+diff --git a/NativeBridgeMetalFrontend.h b/NativeBridgeMetalFrontend.h
+index 380b11c..240d023 100644
+--- a/NativeBridgeMetalFrontend.h
++++ b/NativeBridgeMetalFrontend.h
+@@ -9,6 +9,9 @@ extern "C" {
+ // Opens the process's one device: loader exports vkGetInstanceProcAddr (Turnip), cache is a writable shader-cache directory, registryID is the
+ // accelerator service's registry entry. missing (may be null) is told the class and selector of every unimplemented call.
+ id native_bridge_metal_open(const char *loader, const char *cache, uint64_t registryID, void (*missing)(const char *, const char *));
++// NX789J/RedwoodGPU: Turnip surface ID table (tu_darwin_note_surface) and device-lost reason (tu_darwin_lost_reason).
++void native_bridge_metal_set_surface_note(void (*note)(uint32_t, const void *, uint64_t));
++void native_bridge_metal_set_lost_reason(const char *(*reason)(void));
+ // The system shader cache (SharedShaderCache.h), named before native_bridge_metal_open. A reader passes the layer's directory and the
+ // user ids whose files it trusts there: its device then asks that directory, read only and by the layer's owner and mode rules, for
+ // what its own cache lacks. The process that fills the layer passes writer true and opens its device in the layer's directory: what
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index f98bb57..79a4955 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -57,6 +57,10 @@
+ extern "C" void sys_dcache_flush(void *start, size_t length);
+ 
+ static NmbDevice *gDevice;
++static void (*gSurfaceNote)(uint32_t,const void *,uint64_t);
++extern "C" void native_bridge_metal_set_surface_note(void (*note)(uint32_t,const void *,uint64_t)) {gSurfaceNote=note;nmb_set_surface_note(note);}
++static const char *(*gLostReason)(void);
++extern "C" void native_bridge_metal_set_lost_reason(const char *(*reason)(void)) {gLostReason=reason;}
+ static std::string gLoaderPath;   // the Turnip library the runtime loaded (its own handle is local to it)
+ static id gDeviceObject;
+ static bool (*gFrameTransport)(uint32_t,const void *,uint32_t);
+@@ -1095,10 +1099,10 @@ static void waitForResource(id resource);
+ @property(nonatomic,strong) id<MTLTexture> parent;
+ @property(nonatomic,strong) id<MTLHeap> parentHeap;
+ @property(nonatomic) NSUInteger heapOffset;
+-@property(nonatomic) BOOL counted;   // its surface counted in use (countUse)
+-- (void)countUse;
+ @end
+-// The render server counts the surfaces it textures in use while the textures live (countUse).
++// The render server counts the surfaces it textures in use while a command buffer referencing them is in flight
++// (NOT for NBTexture lifetime: QuartzCore caches MTLTextures across frames for CAImageQueue rings like Camera/Video,
++// so holding IOSurfaceIncrementUseCount on NBTexture permanently exhausts BWPixelBufferPool once the ring fills).
+ static const bool gCountsSurfaceUse=nativeIsRenderServer();
+ // A no-copy import keeps its pages until the runtime frees it, which can be after the buffer object goes (a command buffer still using
+ // it). The owner's release (Metal's deallocator, an IOSurface's mapping) waits for that, as Metal's does: run earlier, the owner could
+@@ -1109,7 +1113,7 @@ static void releaseBlock(void *context,void *pointer,uint64_t length) {
+  DetailSpan timing(6,(uintptr_t)pointer,blockInvoke((__bridge id)context),true);
+  void (^deallocator)(void *,NSUInteger)=(__bridge_transfer void (^)(void *,NSUInteger))context;deallocator(pointer,(NSUInteger)length);
+ }
+-static void releaseSurface(void *context,void *,uint64_t) {DetailSpan timing(7,(uintptr_t)context);gSurfaceImportsReleased++;CFRelease((IOSurfaceRef)context);}
++static void releaseSurface(void *context,void *pointer,uint64_t length) {DetailSpan timing(7,(uintptr_t)context);gSurfaceImportsReleased++;if(gSurfaceNote && pointer)gSurfaceNote(0,pointer,length);CFRelease((IOSurfaceRef)context);}
+ @implementation NBBuffer {
+  uint8_t _purgeCounted;   // which of gPurgeable[3] and [4] counts its bytes (0: neither)
+ }
+@@ -1136,6 +1140,8 @@ static void releaseSurface(void *context,void *,uint64_t) {DetailSpan timing(7,(
+  return notePurgeable(0,nmb_buffer_set_purgeable_state(_handle,state),state,[self allocatedSize],_purgeCounted,"buffer");
+ }
+ - (NSUInteger)allocatedSize {return nmb_buffer_length(_handle);}
++- (void *)virtualAddress {return nmb_buffer_contents(_handle);}
++- (NSUInteger)bufferOffset {return 0;}
+ - (IOSurfaceRef)iosurface {return nullptr;}   // a buffer is never the backing of a surface here (surfaces back textures)
+ NB_RESOURCE_SPI
+ @end
+@@ -1254,8 +1260,9 @@ static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) {
+  NBBuffer *buffer=key?[gSurfaceImports objectForKey:key]:nil;
+  if(buffer){if(key)holdImport(value.identity,value.address,value.bytes,buffer,gone);return buffer;}
+  // The surface keeps its CPU mapping (the imported pages) until the import is freed.
+- NmbBuffer *handle=nmb_buffer_new_no_copy_releasing(gDevice,base,bytes,MTLResourceStorageModeShared,releaseSurface,(void *)CFRetain(surface));
+- if(!handle){CFRelease(surface);NBLOG(@"native-metal: surface import refused: %@",lastError());return nil;}
++ // RedwoodGPU imports IOSurfaces by surface ID via Turnip tu_darwin_note_surface on the remapped alias.
++ NmbBuffer *handle=nmb_buffer_new_no_copy_surface(gDevice,base,bytes,MTLResourceStorageModeShared,(uint32_t)value.identity,releaseSurface,(void *)CFRetain(surface));
++ if(!handle){if(gSurfaceNote)gSurfaceNote(0,base,bytes);CFRelease(surface);NBLOG(@"native-metal: surface import refused: %@",lastError());return nil;}
+  gSurfaceImportsMade++;buffer=[NBBuffer new];buffer.handle=handle;buffer.options=MTLResourceStorageModeShared;buffer.importedSurface=surface;
+  if(key) {
+   // Associations whose import is gone are pruned whenever the table has doubled since the last pruning; a live one is never evicted.
+@@ -1389,6 +1396,7 @@ static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out)
+ }
+ - (BOOL)purgeHold:(BOOL)hold {if(hold)return nmb_texture_hold(_handle);nmb_texture_unhold(_handle);return NO;}
+ - (NSUInteger)allocatedSize {return nmb_texture_allocated_size(_handle);}
++- (void *)virtualAddress {return _buffer?(uint8_t *)[_buffer contents]+_offset:nullptr;}
+ - (BOOL)isAliasable {return nmb_texture_is_aliasable(_handle);}
+ - (void)makeAliasable {if(!nmb_texture_make_aliasable(_handle))NBLOG(@"native-metal: texture makeAliasable: %@",lastError());}
+ - (MTLTextureSwizzleChannels)swizzle {
+@@ -1399,11 +1407,10 @@ static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out)
+ - (void)dealloc {
+  DetailSpan timing(5,(uintptr_t)_handle);
+  if(_purgeCounted)countPurgeable(_purgeCounted,0,nmb_texture_allocated_size(_handle));
+- nmb_texture_release(_handle);if(_surface){if(_counted)IOSurfaceDecrementUseCount(_surface);CFRelease(_surface);}
++ nmb_texture_release(_handle);if(_surface)CFRelease(_surface);
+  // What it was made of (a viewed texture, a buffer, a heap) may be discarded now: the age timer runs again if that waits for it.
+  if(_parent || _parentHeap || _buffer)armPurgeAge();
+ }
+-- (void)countUse {if(_surface && !_counted && gCountsSurfaceUse){IOSurfaceIncrementUseCount(_surface);_counted=YES;}}
+ - (MTLTextureType)textureType {return (MTLTextureType)_descriptor.type;}
+ - (MTLPixelFormat)pixelFormat {return (MTLPixelFormat)(_pvrtc?_pvrtc:_descriptor.format);}
+ - (NSUInteger)width {return _descriptor.width;}
+@@ -1434,7 +1441,7 @@ NB_RESOURCE_SPI
+  if(!handle){NBLOG(@"native-metal: texture view refused: %@",lastError());return nil;}
+  NBTexture *view=[NBTexture new];view.handle=handle;NmbTextureDescriptor descriptor;nmb_texture_describe(handle,&descriptor);view.descriptor=descriptor;
+  view.parent=(id<MTLTexture>)self;view.buffer=_buffer;view.offset=_offset;view.rowBytes=_rowBytes;
+- if(_surface){view.surface=(IOSurfaceRef)CFRetain(_surface);view.surfacePlane=_surfacePlane;[view countUse];}
++ if(_surface){view.surface=(IOSurfaceRef)CFRetain(_surface);view.surfacePlane=_surfacePlane;}
+  return (id<MTLTexture>)view;
+ }
+ - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format {
+@@ -2164,6 +2171,8 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
+  uint32_t createCpu,createTid,commitCpu,commitTid;
+  BOOL earlyEligible;   // made by the render server's thread: its completed handlers may run at submission (see fireEarly)
+  std::vector<WatchedSource> watched;
++ std::mutex surfaceUseLock;
++ std::vector<IOSurfaceRef> countedSurfaces;
+ }
+ @property(nonatomic) NmbCommandBuffer *handle;
+ @property(nonatomic,strong) NBQueue *queue;
+@@ -2603,7 +2612,7 @@ static uint64_t encodeCommandOf(id object) {
+ }
+ - (void)memoryBarrierWithScope:(MTLBarrierScope)scope {[self memoryBarrierWithScope:scope afterStages:0 beforeStages:0];}
+ - (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before {
+- if(scope&~(MTLBarrierScopeBuffers|MTLBarrierScopeTextures|MTLBarrierScopeRenderTargets)) {
++ if(scope&~(MTLBarrierScopeBuffers|MTLBarrierScopeTextures|(MTLBarrierScope)(1ull<<2))) {
+   [self.commandBuffer refuse:@"invalid barrier scope"];return;
+  }
+  [self barrierAfter:after before:before];
+@@ -3447,12 +3456,31 @@ static char kUserDictionaryKey;
+  if(_resourceOwners.count!=before) {
+   if([(NBObject *)resource purgeHold:YES])noteLateUse();
+   if(![(NBObject *)resource keepForCommand:_handle])[self refuse:lastError()];
++  if(gCountsSurfaceUse && [resource isKindOfClass:[NBTexture class]]) {
++   IOSurfaceRef surface=[(NBTexture *)resource surface];
++   if(surface) {
++    std::lock_guard<std::mutex> guard(surfaceUseLock);
++    if(std::find(countedSurfaces.begin(),countedSurfaces.end(),surface)==countedSurfaces.end()) {
++     countedSurfaces.push_back((IOSurfaceRef)CFRetain(surface));
++     IOSurfaceIncrementUseCount(surface);
++    }
++   }
++  }
+  }
+ }
+ // The resources go: the command buffer completed, was refused, or was released without a commit.
+ - (void)disown {
+  for(NBObject *resource in _resourceOwners)[resource purgeHold:NO];
+  [_resourceOwners removeAllObjects];
++ std::vector<IOSurfaceRef> releaseSurfaces;
++ {
++  std::lock_guard<std::mutex> guard(surfaceUseLock);
++  releaseSurfaces.swap(countedSurfaces);
++ }
++ for(IOSurfaceRef surface:releaseSurfaces) {
++  IOSurfaceDecrementUseCount(surface);
++  CFRelease(surface);
++ }
+ }
+ - (void)watchTexture:(NBTexture *)texture {
+  const uint8_t *bytes=texture.surface?(const uint8_t *)IOSurfaceGetBaseAddress(texture.surface):(const uint8_t *)texture.buffer.wrapped;
+@@ -3785,8 +3813,19 @@ static char kUserDictionaryKey;
+  if(queue)dispatch_async(queue,run);else run();
+  frontStage(traceNumber,self.commitIndex,14);
+ }
++static uint64_t nbMinCommitUs() {
++ static const uint64_t us=[]{const char *v=getenv("NB_MIN_COMMIT_MS");return v?(uint64_t)strtoull(v,nullptr,10)*1000:0;}();
++ return us;
++}
+ - (void)commit {
+  if(self.committed){NBLOG(@"native-metal: commit twice");return;}
++ if(const uint64_t gap=nbMinCommitUs()) {
++  static std::mutex paced;static uint64_t lastUs;
++  std::lock_guard<std::mutex> lock(paced);
++  const uint64_t now=nowUs();
++  if(lastUs && now-lastUs<gap)usleep((useconds_t)(gap-(now-lastUs)));
++  lastUs=nowUs();
++ }
+  self.committed=YES;
+  self.committedUs=nowUs();
+  commitCpu=threadCpuUs();commitTid=threadIdLow();
+@@ -4815,6 +4854,7 @@ static void fillBaseLimits(id device);
+ }
+ - (id<MTLBuffer>)newBufferWithBytesNoCopy:(void *)pointer length:(NSUInteger)length options:(MTLResourceOptions)options deallocator:(void (^)(void *,NSUInteger))deallocator {
+  if(!pointer)return nil;
++ if(gSurfaceNote)gSurfaceNote(0,pointer,(uint64_t)length);
+  void *context=deallocator?(__bridge_retained void *)[deallocator copy]:nullptr;
+  NmbBuffer *handle=nmb_buffer_new_no_copy_releasing(gDevice,pointer,length,options,context?releaseBlock:nullptr,context);
+  if(!handle) {
+@@ -4859,14 +4899,127 @@ static void fillBaseLimits(id device);
+  NBTexture *texture=planes>=2?textureOnSurface(buffer,d,surface,plane,start-(uintptr_t)base,row):textureOnBuffer(buffer,d,start-(uintptr_t)base,row,true);
+  if(!texture){refuseSurface(5,surface,d,plane,start-(uintptr_t)base,row);return nil;}
+  if(gLogTextures)logTexture("iosurface",d,surface,plane,base,start-(uintptr_t)base,row,texture!=nil);
+- gSurfaceTextures++;texture.surface=(IOSurfaceRef)CFRetain(surface);texture.surfacePlane=plane;[texture countUse];return (id<MTLTexture>)texture;
++ gSurfaceTextures++;texture.surface=(IOSurfaceRef)CFRetain(surface);texture.surfacePlane=plane;return (id<MTLTexture>)texture;
++}
++static uint16_t readLE16(const uint8_t *p) {
++ return uint16_t(p[0])|(uint16_t(p[1])<<8);
++}
++static uint32_t readLE32(const uint8_t *p) {
++ return uint32_t(p[0])|(uint32_t(p[1])<<8)|(uint32_t(p[2])<<16)|(uint32_t(p[3])<<24);
++}
++static uint32_t readBE32(const uint8_t *p) {
++ return (uint32_t(p[0])<<24)|(uint32_t(p[1])<<16)|(uint32_t(p[2])<<8)|uint32_t(p[3]);
++}
++static uint64_t readLE64(const uint8_t *p) {
++ uint64_t v=0;
++ for(int i=0;i<8;++i)v|=(uint64_t(p[i])<<(i*8));
++ return v;
++}
++static bool hasMtlbHeader(const uint8_t *p,size_t len) {
++ return len>=88 && p[0]=='M' && p[1]=='T' && p[2]=='L' && p[3]=='B';
++}
++static bool mtlbSliceAllEntriesHaveName(const uint8_t *s,size_t totalSize,uint32_t *outFnCount) {
++ if(!hasMtlbHeader(s,totalSize) || s[10]>2)return false;
++ const uint64_t fnOff64=readLE64(s+24);
++ const uint64_t fnSize64=readLE64(s+32);
++ if(fnOff64<88 || fnOff64>totalSize-4 || fnSize64>totalSize-fnOff64-4)return false;
++ const size_t fnOff=size_t(fnOff64);
++ const size_t entriesEnd=fnOff+4+size_t(fnSize64);
++ const uint32_t count=readLE32(s+fnOff);
++ if(count==0 || count>size_t(fnSize64)/8)return false;
++ size_t at=fnOff+4;
++ for(uint32_t i=0;i<count;++i) {
++  if(at+8>entriesEnd)return false;
++  const uint32_t entrySize=readLE32(s+at);
++  if(entrySize<8 || entrySize>entriesEnd-at)return false;
++  const size_t entryEnd=at+size_t(entrySize);
++  size_t pos=at+4;
++  bool sawName=false,sawEndt=false;
++  while(pos+4<=entryEnd) {
++   const uint8_t *tag=s+pos;
++   if(tag[0]=='E'&&tag[1]=='N'&&tag[2]=='D'&&tag[3]=='T') {
++    if(pos+4!=entryEnd)return false;
++    sawEndt=true;
++    break;
++   }
++   if(pos+6>entryEnd)return false;
++   const uint16_t tagLen=readLE16(tag+4);
++   if(tagLen>entryEnd-(pos+6))return false;
++   if(tag[0]=='N'&&tag[1]=='A'&&tag[2]=='M'&&tag[3]=='E')sawName=true;
++   pos+=6+size_t(tagLen);
++  }
++  if(!sawEndt || !sawName)return false;
++  at=entryEnd;
++ }
++ if(at!=entriesEnd)return false;
++ if(outFnCount)*outFnCount=count;
++ return true;
++}
++static bool extractEmbeddedMtlbSlice(const void *rawBuf,size_t len,size_t *outOff,size_t *outSize) {
++ if(!rawBuf||!outOff||!outSize||len<4)return false;
++ const uint8_t *buf=static_cast<const uint8_t *>(rawBuf);
++ if(hasMtlbHeader(buf,len)){*outOff=0;*outSize=len;return true;}
++ if(len>=28 && buf[0]==0xca && buf[1]==0xfe && buf[2]==0xba && buf[3]==0xbe) {
++  const uint32_t nfat=readBE32(buf+4);
++  if(nfat<=(len-8)/20) {
++   size_t fallbackOff=0,fallbackSize=0;
++   for(uint32_t i=0;i<nfat;++i) {
++    const uint8_t *e=buf+8+size_t(i)*20;
++    const uint32_t cputype=readBE32(e),offset=readBE32(e+8),size=readBE32(e+12);
++    if(offset<=len && size<=len-offset) {
++     if(hasMtlbHeader(buf+offset,size)) {
++      if(cputype==0x01000017u){*outOff=offset;*outSize=size;return true;}
++      if(!fallbackSize){fallbackOff=offset;fallbackSize=size;}
++     } else if(size>=92 && buf[offset]==0xcf && buf[offset+1]==0xfa && buf[offset+2]==0xed && buf[offset+3]==0xfe) {
++      size_t subOff=0,subSize=0;
++      if(!fallbackSize && extractEmbeddedMtlbSlice(buf+offset,size,&subOff,&subSize)) {
++       fallbackOff=offset+subOff;fallbackSize=subSize;
++      }
++     }
++    }
++   }
++   if(fallbackSize){*outOff=fallbackOff;*outSize=fallbackSize;return true;}
++  }
++ }
++ if(len>=92 && buf[0]==0xcf && buf[1]==0xfa && buf[2]==0xed && buf[3]==0xfe) {
++  size_t bestOff=0,bestSize=0;
++  uint32_t bestCount=0;
++  size_t off=0;
++  while(off+92<=len) {
++   const void *hit=memchr(buf+off,'M',len-off-87);
++   if(!hit)break;
++   off=size_t(static_cast<const uint8_t *>(hit)-buf);
++   if(buf[off+1]=='T'&&buf[off+2]=='L'&&buf[off+3]=='B'&&buf[off+4]==0x01) {
++    const uint64_t totalSize64=readLE64(buf+off+16);
++    if(totalSize64>=88 && totalSize64<=len-off) {
++     const size_t totalSize=size_t(totalSize64);
++     uint32_t fnCount=0;
++     if(mtlbSliceAllEntriesHaveName(buf+off,totalSize,&fnCount)) {
++      if(fnCount>bestCount || (fnCount==bestCount && totalSize>bestSize)) {
++       bestCount=fnCount;bestSize=totalSize;bestOff=off;
++      }
++     }
++     off+=totalSize;
++     continue;
++    }
++   }
++   off+=1;
++  }
++  if(bestSize>0){*outOff=bestOff;*outSize=bestSize;return true;}
++ }
++ return false;
+ }
+ - (id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError **)error {
+  const void *bytes=nullptr;size_t size=0;dispatch_data_t mapped=dispatch_data_create_map(data,&bytes,&size);
++ size_t sliceOff=0,sliceSize=0;
++ const void *sliceBytes=bytes;size_t sliceLen=size;
++ if(extractEmbeddedMtlbSlice(bytes,size,&sliceOff,&sliceSize)) {
++  sliceBytes=static_cast<const uint8_t *>(bytes)+sliceOff;sliceLen=sliceSize;
++ }
+  const uint64_t libraryBegan=nowUs();
+- NmbLibrary *handle=nmb_library_new(gDevice,bytes,size,false);gTimeLibrary.add(libraryBegan);
++ NmbLibrary *handle=nmb_library_new(gDevice,sliceBytes,sliceLen,false);gTimeLibrary.add(libraryBegan);
+  if(!handle)return failWith<id<MTLLibrary>>(error,@"library",nil);
+- NBLibrary *library=[NBLibrary new];library.handle=handle;library.storage=mapped;libraryAirBytes(library,bytes,size);
++ NBLibrary *library=[NBLibrary new];library.handle=handle;library.storage=mapped;libraryAirBytes(library,sliceBytes,sliceLen);
+  if(error)*error=nil;return (id<MTLLibrary>)library;
+ }
+ // A library file that cannot be read (macOS run36: QuartzCore's default.metallib failed with NSCocoaErrorDomain 260 on a fresh Data
+@@ -4885,13 +5038,51 @@ static void reportUnreadableLibrary(NSString *path) {
+  }
+  os_log(OS_LOG_DEFAULT,"NativeAdrenoMetal library unreadable: %{public}s open errno %d:%{public}s",full,openErrno,walk.c_str());
+ }
++static bool fileHasMtlbMagic(NSString *p) {
++ if(!p.length)return false;
++ int fd=open(p.fileSystemRepresentation,O_RDONLY);
++ if(fd<0)return false;
++ uint8_t magic[4]={};
++ const ssize_t n=read(fd,magic,4);
++ close(fd);
++ if(n!=4)return false;
++ if(magic[0]=='M'&&magic[1]=='T'&&magic[2]=='L'&&magic[3]=='B')return true;
++ if((magic[0]==0xca&&magic[1]==0xfe&&magic[2]==0xba&&magic[3]==0xbe)||
++    (magic[0]==0xcf&&magic[1]==0xfa&&magic[2]==0xed&&magic[3]==0xfe)) {
++  NSData *mapped=[NSData dataWithContentsOfFile:p options:NSDataReadingMappedIfSafe error:nil];
++  size_t sliceOff=0,sliceSize=0;
++  return mapped && extractEmbeddedMtlbSlice(mapped.bytes,mapped.length,&sliceOff,&sliceSize);
++ }
++ return false;
++}
++static NSString *resolveCachedMetallibPath(NSString *path) {
++ if(!path.length)return nil;
++ if(fileHasMtlbMagic(path))return path;
++ NSString *rel=path;
++ for(NSString *prefix in @[@"/private/preboot/Cryptexes/OS",@"/System/Cryptexes/OS",@"/private/preboot"]) {
++  if([rel hasPrefix:prefix]) {rel=[rel substringFromIndex:prefix.length];break;}
++ }
++ if(![rel hasPrefix:@"/"])rel=[@"/" stringByAppendingString:rel];
++ for(NSString *cacheRoot in @[@"/private/var/redwood-hot/metallib-cache",@"/redwood/metallib-cache"]) {
++  NSString *cand=[cacheRoot stringByAppendingString:rel];
++  if(fileHasMtlbMagic(cand))return cand;
++ }
++ return [[NSFileManager defaultManager] fileExistsAtPath:path]?path:nil;
++}
+ - (id<MTLLibrary>)newLibraryWithFile:(NSString *)path error:(NSError **)error {
+- NSData *bytes=path?[NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:error]:nil;
+- if(!bytes){if(path)reportUnreadableLibrary(path);return nil;}
++ NSString *resolved=resolveCachedMetallibPath(path);
++ NSString *target=resolved?resolved:path;
++ NSData *bytes=target?[NSData dataWithContentsOfFile:target options:NSDataReadingMappedIfSafe error:error]:nil;
++ if(!bytes){if(target)reportUnreadableLibrary(target);return nil;}
++ size_t sliceOff=0,sliceSize=0;
++ const void *sliceBytes=bytes.bytes;size_t sliceLen=bytes.length;
++ if(extractEmbeddedMtlbSlice(bytes.bytes,bytes.length,&sliceOff,&sliceSize)) {
++  sliceBytes=static_cast<const uint8_t *>(bytes.bytes)+sliceOff;sliceLen=sliceSize;
++ }
+  const uint64_t libraryBegan=nowUs();
+- NmbLibrary *handle=nmb_library_new(gDevice,bytes.bytes,bytes.length,false);gTimeLibrary.add(libraryBegan);
++ NmbLibrary *handle=nmb_library_new(gDevice,sliceBytes,sliceLen,false);gTimeLibrary.add(libraryBegan);
+  if(!handle)return failWith<id<MTLLibrary>>(error,@"library",nil);
+- NBLibrary *library=[NBLibrary new];library.handle=handle;library.storage=bytes;libraryAirBytes(library,bytes.bytes,bytes.length);
++ NBLibrary *library=[NBLibrary new];library.handle=handle;library.storage=bytes;libraryAirBytes(library,sliceBytes,sliceLen);
+  if(error)*error=nil;return (id<MTLLibrary>)library;
+ }
+ - (id<MTLLibrary>)newLibraryWithURL:(NSURL *)url error:(NSError **)error {
+@@ -4900,8 +5091,17 @@ static void reportUnreadableLibrary(NSString *path) {
+ }
+ - (id<MTLLibrary>)newDefaultLibraryWithBundle:(NSBundle *)bundle error:(NSError **)error {
+  NSURL *url=[bundle URLForResource:@"default" withExtension:@"metallib"];
+- if(!url){if(error)*error=nbError(@"the bundle has no default.metallib");return nil;}
+- return [(id<MTLDevice>)self newLibraryWithURL:url error:error];
++ if(url)return [(id<MTLDevice>)self newLibraryWithURL:url error:error];
++ NSString *bp=bundle.bundlePath;
++ if(bp.length) {
++  for(NSString *sub in @[@"default.metallib",@"Resources/default.metallib"]) {
++   NSString *cand=resolveCachedMetallibPath([bp stringByAppendingPathComponent:sub]);
++   if(cand)return [(id<MTLDevice>)self newLibraryWithFile:cand error:error];
++  }
++  NBLOG(@"native-metal: missing default.metallib for bundle %@",bp);
++ }
++ if(error)*error=nbError(@"the bundle has no default.metallib");
++ return nil;
+ }
+ - (id<MTLLibrary>)newDefaultLibrary {return [(id<MTLDevice>)self newDefaultLibraryWithBundle:[NSBundle mainBundle] error:nil];}
+ - (id<MTLLibrary>)newLibraryWithSource:(NSString *)source options:(MTLCompileOptions *)options error:(NSError **)error {
+diff --git a/NativeTurnipSmoke.h b/NativeTurnipSmoke.h
+index 4d17e26..028dcf8 100644
+--- a/NativeTurnipSmoke.h
++++ b/NativeTurnipSmoke.h
+@@ -647,6 +647,7 @@ static bool libraryPath(char *path, size_t size) {
+     char *slash = strrchr(path, '/');
+     if (!slash) return false;
+     snprintf(slash + 1, size - size_t(slash + 1 - path), "libvulkan_freedreno.dylib");
++    if (access(path, R_OK) != 0) snprintf(path, size, "%s", "/redwood/lib/RedwoodMetal.bundle/libvulkan_freedreno.dylib");
+     return true;
+ }
+ 
+diff --git a/bridge/NativeMetalArchive.rs b/bridge/NativeMetalArchive.rs
+index ed32a0d..4b60e04 100644
+--- a/bridge/NativeMetalArchive.rs
++++ b/bridge/NativeMetalArchive.rs
+@@ -57,6 +57,7 @@ fn hex(bytes: &[u8]) -> String {
+ 
+ pub struct Registry {
+     pub buffers: crate::buffer_arena::BufferArena,
++    pub rotator: crate::rotation::Rotator,
+     archives: Mutex<Vec<Weak<Mutex<Files>>>>,
+     indices: [Arc<crate::ownership::IndexPool>; 2],
+     cache_root: PathBuf,
+@@ -91,6 +92,7 @@ impl Registry {
+             cache_root,
+             shared_writer: crate::system_cache::cache_readable_by_all(),
+             buffers: crate::buffer_arena::BufferArena::default(),
++            rotator: crate::rotation::Rotator::new(),
+             archives: Mutex::default(),
+             warmed: Mutex::default(),
+             indices: [crate::ownership::IndexPool::new(rt::IndexClass::Texture), crate::ownership::IndexPool::new(rt::IndexClass::Sampler)],
+diff --git a/bridge/NativeMetalBridge.rs b/bridge/NativeMetalBridge.rs
+index 4cb9537..0ee9b8d 100644
+--- a/bridge/NativeMetalBridge.rs
++++ b/bridge/NativeMetalBridge.rs
+@@ -47,6 +47,9 @@ pub mod texture;
+ #[path = "NativeMetalYCbCr.rs"]
+ pub mod ycbcr;
+ 
++#[path = "NativeMetalRotation.rs"]
++pub mod rotation;
++
+ #[path = "NativeMetalResources.rs"]
+ pub mod resources;
+ 
+diff --git a/bridge/NativeMetalObjects.h b/bridge/NativeMetalObjects.h
+index d505567..b59e3fc 100644
+--- a/bridge/NativeMetalObjects.h
++++ b/bridge/NativeMetalObjects.h
+@@ -168,6 +168,10 @@ NmbBuffer *nmb_buffer_new_no_copy(NmbDevice *, void *pointer, uint64_t length, u
+  * buffer and every command buffer using them are gone). A refused call (NULL) never runs it. */
+ NmbBuffer *nmb_buffer_new_no_copy_releasing(NmbDevice *, void *pointer, uint64_t length, uint64_t options,
+                                             void (*release)(void *context, void *pointer, uint64_t length), void *context);
++/* RedwoodGPU/Turnip: register tu_darwin_note_surface callback and import an IOSurface-backed no-copy buffer with its surface ID. */
++void nmb_set_surface_note(void (*note)(uint32_t, const void *, uint64_t));
++NmbBuffer *nmb_buffer_new_no_copy_surface(NmbDevice *, void *pointer, uint64_t length, uint64_t options, uint32_t surface_id,
++                                          void (*release)(void *context, void *pointer, uint64_t length), void *context);
+ void nmb_buffer_release(NmbBuffer *);
+ /* The CPU pointer and the GPU address are the buffer's for its life: once either is handed out the buffer is never discarded. */
+ void *nmb_buffer_contents(const NmbBuffer *);
+diff --git a/bridge/NativeMetalObjects.rs b/bridge/NativeMetalObjects.rs
+index ba27412..6aa2f5a 100644
+--- a/bridge/NativeMetalObjects.rs
++++ b/bridge/NativeMetalObjects.rs
+@@ -867,12 +867,33 @@ pub unsafe extern "C" fn nmb_buffer_new(device: *mut NmbDevice, length: u64, opt
+ pub unsafe extern "C" fn nmb_buffer_new_no_copy(device: *mut NmbDevice, pointer: *mut c_void, length: u64, options_word: u64)
+                                                 -> *mut NmbBuffer {
+     // SAFETY: the caller's contract.
+-    unsafe { no_copy(device, pointer, length, options_word, None) }
++    unsafe { no_copy(device, pointer, length, options_word, 0, None) }
+ }
+ 
+ /// The C side of a no-copy deallocator: `release(context, pointer, length)`.
+ pub type NmbRelease = unsafe extern "C" fn(*mut c_void, *mut c_void, u64);
+ 
++pub type NmbSurfaceNoteFn = unsafe extern "C" fn(u32, *const c_void, u64);
++static SURFACE_NOTE: std::sync::atomic::AtomicPtr<c_void> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_set_surface_note(note: Option<NmbSurfaceNoteFn>) {
++    let ptr = match note {
++        Some(f) => f as *mut c_void,
++        None => std::ptr::null_mut(),
++    };
++    SURFACE_NOTE.store(ptr, std::sync::atomic::Ordering::Release);
++}
++
++pub(crate) fn note_surface(surface_id: u32, base: *const c_void, bytes: u64) {
++    let ptr = SURFACE_NOTE.load(std::sync::atomic::Ordering::Acquire);
++    if !ptr.is_null() && !base.is_null() {
++        // SAFETY: `nmb_set_surface_note` stores a valid C function pointer (`tu_darwin_note_surface`).
++        let f: NmbSurfaceNoteFn = unsafe { std::mem::transmute(ptr) };
++        unsafe { f(surface_id, base, bytes) };
++    }
++}
++
+ struct ReleaseContext(*mut c_void);
+ // SAFETY: the caller hands the context over for a call on any thread (Metal's deallocator contract).
+ unsafe impl Send for ReleaseContext {}
+@@ -895,7 +916,25 @@ pub unsafe extern "C" fn nmb_buffer_new_no_copy_releasing(device: *mut NmbDevice
+         }) as Deallocator
+     });
+     // SAFETY: the caller's contract.
+-    unsafe { no_copy(device, pointer, length, options_word, deallocator) }
++    unsafe { no_copy(device, pointer, length, options_word, 0, deallocator) }
++}
++
++/// `nmb_buffer_new_no_copy_releasing` with an IOSurface ID for RedwoodGPU/Turnip (`tu_darwin_note_surface`).
++/// # Safety
++/// `pointer` is page aligned, holds `length` bytes and stays mapped until `release` runs.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn nmb_buffer_new_no_copy_surface(device: *mut NmbDevice, pointer: *mut c_void, length: u64, options_word: u64,
++                                                        surface_id: u32, release: Option<NmbRelease>, context: *mut c_void) -> *mut NmbBuffer {
++    let deallocator = release.map(|release| {
++        let context = ReleaseContext(context);
++        Box::new(move |pointer: NonNull<u8>, length: u64| {
++            let context = context;
++            // SAFETY: the caller's contract.
++            unsafe { release(context.0, pointer.as_ptr() as *mut c_void, length) }
++        }) as Deallocator
++    });
++    // SAFETY: the caller's contract.
++    unsafe { no_copy(device, pointer, length, options_word, surface_id, deallocator) }
+ }
+ 
+ /// The pages each no-copy range had when a buffer was last made over exactly it (`pages_identity`), under the device's no-copy gate.
+@@ -983,7 +1022,7 @@ pub extern "C" fn nmb_no_copy_remaps(out: *mut u64) -> bool {
+     true
+ }
+ 
+-unsafe fn no_copy(device: *mut NmbDevice, pointer: *mut c_void, length: u64, options_word: u64, deallocator: Option<Deallocator>)
++unsafe fn no_copy(device: *mut NmbDevice, pointer: *mut c_void, length: u64, options_word: u64, surface_id: u32, deallocator: Option<Deallocator>)
+                   -> *mut NmbBuffer {
+     guard(std::ptr::null_mut(), || {
+         let device = get(device)?;
+@@ -1015,7 +1054,7 @@ unsafe fn no_copy(device: *mut NmbDevice, pointer: *mut c_void, length: u64, opt
+                 NO_COPY_REMAPS[1].fetch_add(1, Relaxed);
+             }
+             // SAFETY: as above.
+-            let buffer = unsafe { Buffer::import(&device.0, base, length, modes, deallocator) };
++            let buffer = unsafe { Buffer::import_with_surface(&device.0, base, length, modes, surface_id, deallocator) };
+             // Noted as they are once the buffer pinned them (pinning for writing may give the range objects of its own).
+             match (&buffer, pages_identity(range.0, range.1)) {
+                 (Ok(_), Some(pages)) => {
+@@ -1454,7 +1493,11 @@ pub unsafe extern "C" fn nmb_texture_replace(texture: *mut NmbTexture, region_wo
+         }
+         // SAFETY: the caller's contract.
+         let bytes = unsafe { metal2vulkan_runtime::HostBytes::from_raw(bytes.cast(), usize::try_from(length).map_err(e("texture byte count"))?) };
+-        get(texture)?.0.live()?.replace_region(region(region_words)?, narrow(level)?, narrow(slice)?, bytes, bytes_per_row, bytes_per_image)
++        let tex = get(texture)?.0.live()?;
++        if tex.is_rotated_row_pitch_short() {
++            return Err("rotated texture direct replace_region refused".into());
++        }
++        tex.replace_region(region(region_words)?, narrow(level)?, narrow(slice)?, bytes, bytes_per_row, bytes_per_image)
+             .map_err(e("replace region"))?;
+         Ok(true)
+     })
+@@ -1472,6 +1515,9 @@ pub unsafe extern "C" fn nmb_texture_get_bytes(texture: *const NmbTexture, bytes
+         // SAFETY: the caller's contract.
+         let bytes = unsafe { std::slice::from_raw_parts_mut(bytes as *mut u8, length as usize) };
+         let texture = get(texture)?.0.live()?;
++        if texture.is_rotated_row_pitch_short() {
++            return Err("rotated texture direct get_bytes refused".into());
++        }
+         texture.refresh_ycbcr_for_use(0)?;
+         texture.get_bytes(bytes, bytes_per_row, bytes_per_image, region(region_words)?, narrow(level)?, narrow(slice)?)
+             .map_err(e("get bytes"))?;
+@@ -2838,6 +2884,8 @@ pub extern "C" fn nmb_encoder_wait_fence(encoder: *mut NmbEncoder, fence: *mut N
+ pub struct NmbEncoder {
+     command_buffer_id: u64,
+     kind: NmbEncoderKind,
++    post_rotate_cb: Option<(CommandBuffer, Device)>,
++    post_rotates: Vec<crate::rotation::PendingRotate>,
+ }
+ 
+ enum NmbEncoderKind {
+@@ -2863,6 +2911,8 @@ pub extern "C" fn nmb_compute_encoder_with_dispatch(command_buffer: *mut NmbComm
+         Ok(boxed(NmbEncoder {
+             command_buffer_id: cb.2,
+             kind: NmbEncoderKind::Compute(cb.0.compute_command_encoder(dispatch).map_err(e("compute encoder"))?),
++            post_rotate_cb: None,
++            post_rotates: Vec::new(),
+         }))
+     })
+ }
+@@ -2874,6 +2924,8 @@ pub extern "C" fn nmb_blit_encoder_new(command_buffer: *mut NmbCommandBuffer) ->
+         Ok(boxed(NmbEncoder {
+             command_buffer_id: cb.2,
+             kind: NmbEncoderKind::Blit(cb.0.blit_command_encoder().map_err(e("blit encoder"))?),
++            post_rotate_cb: None,
++            post_rotates: Vec::new(),
+         }))
+     })
+ }
+@@ -2971,10 +3023,47 @@ pub extern "C" fn nmb_render_encoder_new(command_buffer: *mut NmbCommandBuffer,
+             pass.visibility_result_buffer = Some((**get(d.visibility)?.0.live()?).clone());
+         }
+         let cb = get(command_buffer)?;
++        let mut post_rotates: Vec<crate::rotation::PendingRotate> = Vec::new();
++        for a in d.colors.iter() {
++            let load = LoadAction::from_raw(a.load).map_err(e("load action"))?;
++            let store = StoreAction::from_raw(a.store).map_err(e("store action"))?;
++            if !a.texture.is_null() {
++                let tex = get(a.texture)?.0.live()?;
++                if let Some(rot) = tex.rotated_surface() {
++                    if load == LoadAction::Load {
++                        rot.encode_load(&cb.0, &cb.1, &*tex)?;
++                    }
++                    if matches!(store, StoreAction::Store | StoreAction::StoreAndMultisampleResolve) {
++                        post_rotates.push(crate::rotation::PendingRotate {
++                            surface: Arc::clone(rot),
++                            twin: (**tex).clone(),
++                        });
++                    }
++                }
++            }
++            if !a.resolve_texture.is_null() {
++                let rtex = get(a.resolve_texture)?.0.live()?;
++                if let Some(rot) = rtex.rotated_surface() {
++                    if matches!(store, StoreAction::MultisampleResolve | StoreAction::StoreAndMultisampleResolve) {
++                        post_rotates.push(crate::rotation::PendingRotate {
++                            surface: Arc::clone(rot),
++                            twin: (**rtex).clone(),
++                        });
++                    }
++                }
++            }
++        }
+         let encoder = cb.0.render_command_encoder(&pass).map_err(e("render encoder"))?;
++        let post_rotate_cb = if post_rotates.is_empty() {
++            None
++        } else {
++            Some((cb.0.clone(), cb.1.clone()))
++        };
+         Ok(boxed(NmbEncoder {
+             command_buffer_id: cb.2,
+             kind: NmbEncoderKind::Render(encoder),
++            post_rotate_cb,
++            post_rotates,
+         }))
+     })
+ }
+@@ -2987,11 +3076,17 @@ pub extern "C" fn nmb_encoder_end(encoder: *mut NmbEncoder) -> bool {
+         }
+         // SAFETY: from `boxed`; ending releases it.
+         let encoder = unsafe { Box::from_raw(encoder) };
+-        match encoder.kind {
++        let NmbEncoder { kind, post_rotate_cb, post_rotates, .. } = *encoder;
++        match kind {
+             NmbEncoderKind::Compute(c) => c.end_encoding(),
+             NmbEncoderKind::Render(r) => r.end_encoding(),
+             NmbEncoderKind::Blit(b) => b.end_encoding(),
+         };
++        if let Some((cb, dev)) = post_rotate_cb {
++            for pending in post_rotates {
++                pending.surface.encode_store(&cb, &dev, &pending.twin)?;
++            }
++        }
+         Ok(true)
+     })
+ }
+@@ -3458,6 +3553,9 @@ pub extern "C" fn nmb_blit_copy_texture(encoder: *mut NmbEncoder, source: *mut N
+         let src = get(source)?.0.live()?;
+         src.refresh_ycbcr_for_use(use_tag)?;
+         let dst = get(destination)?.0.live()?;
++        if src.is_rotated_row_pitch_short() || dst.is_rotated_row_pitch_short() {
++            return Err("rotated texture direct blit refused".into());
++        }
+         blit(encoder)?.copy_from_texture(&*src,
+             metal2vulkan_runtime::TexturePlace { slice: narrow(source_slice)?, level: narrow(source_level)?, origin: origin(source_origin)? },
+             size(extent)?, &*dst,
+@@ -3473,8 +3571,12 @@ pub extern "C" fn nmb_blit_buffer_to_texture(encoder: *mut NmbEncoder, source: *
+                                              bytes_per_image: u64, extent: *const u64, destination: *mut NmbTexture, slice: u64,
+                                              level: u64, destination_origin: *const u64) -> bool {
+     guard(false, || {
++        let dst = get(destination)?.0.live()?;
++        if dst.is_rotated_row_pitch_short() {
++            return Err("rotated texture direct buffer-to-texture blit refused".into());
++        }
+         blit(encoder)?.copy_from_buffer(&*get(source)?.0.live()?,
+-            metal2vulkan_runtime::BufferLayout { offset, bytes_per_row, bytes_per_image }, size(extent)?, &*get(destination)?.0.live()?,
++            metal2vulkan_runtime::BufferLayout { offset, bytes_per_row, bytes_per_image }, size(extent)?, &*dst,
+             metal2vulkan_runtime::TexturePlace { slice: narrow(slice)?, level: narrow(level)?, origin: origin(destination_origin)? })
+             .map_err(e("buffer to texture"))?;
+         Ok(true)
+@@ -3489,6 +3591,9 @@ pub extern "C" fn nmb_blit_texture_to_buffer(encoder: *mut NmbEncoder, source: *
+     guard(false, || {
+         let use_tag = get(encoder)?.command_buffer_id;
+         let src = get(source)?.0.live()?;
++        if src.is_rotated_row_pitch_short() {
++            return Err("rotated texture direct texture-to-buffer blit refused".into());
++        }
+         src.refresh_ycbcr_for_use(use_tag)?;
+         blit(encoder)?.copy_from_texture_to_buffer(&*src,
+             metal2vulkan_runtime::TexturePlace { slice: narrow(slice)?, level: narrow(level)?, origin: origin(source_origin)? },
+diff --git a/bridge/NativeMetalResources.rs b/bridge/NativeMetalResources.rs
+index 5100bf8..0ac418e 100644
+--- a/bridge/NativeMetalResources.rs
++++ b/bridge/NativeMetalResources.rs
+@@ -259,6 +259,19 @@ impl Buffer {
+         length: u64,
+         options: ResourceOptions,
+         release: Option<Box<dyn FnOnce(NonNull<u8>, u64) + Send>>,
++    ) -> Result<Self, String> {
++        unsafe { Self::import_with_surface(device, pointer, length, options, 0, release) }
++    }
++
++    /// Import host pages with an optional IOSurface ID for RedwoodGPU/Turnip (`tu_darwin_note_surface`).
++    /// Registers the `mach_vm_remap` alias pointer before Vulkan imports it and evicts it before unmapping.
++    pub unsafe fn import_with_surface(
++        device: &rt::Device,
++        pointer: NonNull<u8>,
++        length: u64,
++        options: ResourceOptions,
++        surface_id: u32,
++        release: Option<Box<dyn FnOnce(NonNull<u8>, u64) + Send>>,
+     ) -> Result<Self, String> {
+         if !matches!(
+             options.storage_mode(),
+@@ -285,12 +298,17 @@ impl Buffer {
+                 return Err("read-only host pages require Shared storage".into());
+             }
+             let imported = mapping.page_pointer();
++            let imported_addr = imported.as_ptr() as usize;
+             let imported_len = mapping.page_length();
+             let offset = mapping.offset();
+             let read_only = !mapping.is_writable() || requested_read_only;
++            // RedwoodGPU/Turnip looks up IOSurface IDs by the exact host pointer passed to Vulkan
++            // (the remapped alias address), and evicts stale surface entries on non-surface imports.
++            crate::objects::note_surface(surface_id, imported_addr as *const std::ffi::c_void, imported_len);
+             let freed_cb = freed.clone();
+             let callback = Box::new(move || {
+                 let callback = freed_cb.lock().unwrap_or_else(|e| e.into_inner()).take();
++                crate::objects::note_surface(0, imported_addr as *const std::ffi::c_void, imported_len);
+                 drop(mapping);
+                 if let Some(callback) = callback {
+                     callback();
+@@ -311,9 +329,13 @@ impl Buffer {
+                 Err(rt::Error::Limit(rt::Limit::ImportAlignment { alignment, .. }))
+                     if alignment > min_align && alignment.is_power_of_two() =>
+                 {
++                    crate::objects::note_surface(0, imported_addr as *const std::ffi::c_void, imported_len);
+                     min_align = alignment;
+                 }
+-                Err(e) => return Err(format!("host-page import: {e:?}")),
++                Err(e) => {
++                    crate::objects::note_surface(0, imported_addr as *const std::ffi::c_void, imported_len);
++                    return Err(format!("host-page import: {e:?}"));
++                }
+             }
+         };
+         let mut blocks = vec![block];
+diff --git a/bridge/NativeMetalRotation.rs b/bridge/NativeMetalRotation.rs
+new file mode 100644
+index 0000000..0b544d5
+--- /dev/null
++++ b/bridge/NativeMetalRotation.rs
+@@ -0,0 +1,417 @@
++// SPDX-License-Identifier: MIT
++//! Consumer-side rotated framebuffer IOSurface support for runtime v2 (iOS 26 landscape rotation).
++//!
++//! On iOS 26 (23G90), QuartzCore `CA::OGL::MetalContext::set_destination_iosurface` wraps a
++//! portrait display IOSurface (e.g. 1216x2688, bytesPerRow = 4864) with a swapped landscape
++//! descriptor (`2688x1216`, `framebufferOnly = YES`, `rotation = 3`). Upstream runtime v2 does
++//! not implement Metal's `rotation` SPI, so this module backs rotated framebuffer textures with
++//! an unrotated private twin texture of logical extent `W x H` and turns texels between the twin
++//! and the underlying IOSurface buffer on GPU via the `rotate_surface` compute kernel in the
++//! same command buffer.
++
++use crate::library::Library;
++use crate::pipelines::ComputePipelineState;
++use crate::resources::{Buffer, ResourceOptions};
++use crate::texture::TextureDescriptor;
++use metal2vulkan::metal::{PixelFormat, TextureType};
++use metal2vulkan::pipeline::{ComputePipelineDescriptor, StageSource};
++use metal2vulkan_runtime as rt;
++use std::sync::{Arc, Mutex};
++
++/// Assembled AIR bitcode of `shaders/rotate_surface.ll`.
++static ROTATE_SURFACE_AIR: &[u8] = include_bytes!(env!("NMB_ROTATE_AIR"));
++
++/// Metal's linear plane alignment for rotated IOSurfaces (16 bytes).
++pub const LINEAR_ALIGNMENT: u64 = 16;
++
++/// Validated layout of a rotated framebuffer texture over an IOSurface buffer.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct RotatedPlan {
++    pub rotation: u8,
++    pub logical_width: u32,
++    pub logical_height: u32,
++    pub stored_width: u32,
++    pub stored_height: u32,
++    pub bytes_per_pixel: u64,
++    pub offset: u64,
++    pub bytes_per_row: u64,
++    pub stored_end: u64,
++    /// True when `bytes_per_row < logical_width * bytes_per_pixel` (iOS quarter-turn landscape
++    /// framebuffer over portrait IOSurface); direct CPU/blit row access must be refused.
++    pub row_pitch_short: bool,
++}
++
++/// Whether `rotation` is a quarter turn (90/270 deg), swapping stored width and height.
++pub fn is_quarter_turn(rotation: u8) -> bool {
++    matches!(rotation, 1 | 3 | 4)
++}
++
++/// Extent stored in the underlying IOSurface plane for logical `[width, height]` at `rotation`.
++pub fn stored_extent(rotation: u8, [width, height]: [u32; 2]) -> [u32; 2] {
++    if is_quarter_turn(rotation) {
++        [height, width]
++    } else {
++        [width, height]
++    }
++}
++
++/// Supported texel byte width (4 or 8 bytes) for GPU `rotate_surface` word transfers.
++pub fn rotated_bpp(format: PixelFormat) -> Option<u64> {
++    match format {
++        PixelFormat::BGRA8Unorm
++        | PixelFormat::BGRA8UnormSRGB
++        | PixelFormat::RGBA8Unorm
++        | PixelFormat::RGBA8UnormSRGB
++        | PixelFormat::RGB10A2Unorm
++        | PixelFormat::BGR10A2Unorm
++        | PixelFormat::BGR10XR
++        | PixelFormat::BGR10XRSRGB => Some(4),
++        PixelFormat::RGBA16Float
++        | PixelFormat::RGBA16Unorm
++        | PixelFormat::BGRA10XR
++        | PixelFormat::BGRA10XRSRGB => Some(8),
++        _ => None,
++    }
++}
++
++/// Validate a rotated IOSurface plane texture.
++///
++/// When `allow_stored_row_pitch` is true (iOS), `bytes_per_row` is validated against the stored
++/// extent (`stored_w * bpp`) rather than the pre-rotation logical width (`logical_w * bpp`),
++/// allowing iOS 26 QuartzCore's `2688x1216 rotation=3` framebuffer over a `1216x2688` IOSurface
++/// while still rejecting short stored pitches, unaligned pitches, 180-degree short pitches, and
++/// truncated buffers.
++pub fn plan_rotated_surface(
++    desc: &TextureDescriptor,
++    offset: u64,
++    bytes_per_row: u64,
++    buffer_len: u64,
++    allow_stored_row_pitch: bool,
++) -> Result<RotatedPlan, String> {
++    let rotation = u8::try_from(desc.rotation)
++        .ok()
++        .filter(|&r| (1..=4).contains(&r))
++        .ok_or_else(|| format!("invalid rotated texture rotation {}", desc.rotation))?;
++    if !desc.framebuffer_only {
++        return Err("rotated texture must be framebufferOnly".into());
++    }
++    if desc.texture_type != TextureType::Type2D
++        || desc.depth != 1
++        || desc.mipmap_level_count != 1
++        || desc.sample_count != 1
++        || desc.array_length != 1
++    {
++        return Err("rotated texture must be single-level 2D single-sample".into());
++    }
++    let width = u32::try_from(desc.width)
++        .ok()
++        .filter(|&w| w > 0)
++        .ok_or_else(|| "invalid rotated texture width".to_owned())?;
++    let height = u32::try_from(desc.height)
++        .ok()
++        .filter(|&h| h > 0)
++        .ok_or_else(|| "invalid rotated texture height".to_owned())?;
++    let bpp = rotated_bpp(desc.pixel_format)
++        .ok_or_else(|| format!("unsupported rotated texture pixel format {:?}", desc.pixel_format))?;
++    if !offset.is_multiple_of(LINEAR_ALIGNMENT)
++        || !bytes_per_row.is_multiple_of(LINEAR_ALIGNMENT)
++        || !offset.is_multiple_of(bpp)
++        || !bytes_per_row.is_multiple_of(bpp)
++    {
++        return Err(format!(
++            "unaligned rotated texture layout: offset={offset} bytes_per_row={bytes_per_row}"
++        ));
++    }
++    let logical_row = u64::from(width)
++        .checked_mul(bpp)
++        .ok_or_else(|| "rotated logical row overflow".to_owned())?;
++    if !allow_stored_row_pitch && bytes_per_row < logical_row {
++        return Err(format!(
++            "rotated texture row pitch {bytes_per_row} shorter than logical row {logical_row}"
++        ));
++    }
++    let [stored_width, stored_height] = stored_extent(rotation, [width, height]);
++    let stored_row = u64::from(stored_width)
++        .checked_mul(bpp)
++        .ok_or_else(|| "rotated stored row overflow".to_owned())?;
++    if bytes_per_row < stored_row {
++        return Err(format!(
++            "rotated texture row pitch {bytes_per_row} shorter than stored row {stored_row}"
++        ));
++    }
++    let stored_end = u64::from(stored_height - 1)
++        .checked_mul(bytes_per_row)
++        .and_then(|s| s.checked_add(stored_row))
++        .and_then(|s| s.checked_add(offset))
++        .ok_or_else(|| "rotated stored span overflow".to_owned())?;
++    if stored_end > buffer_len {
++        return Err(format!(
++            "rotated texture stored span {stored_end} exceeds buffer length {buffer_len}"
++        ));
++    }
++    Ok(RotatedPlan {
++        rotation,
++        logical_width: width,
++        logical_height: height,
++        stored_width,
++        stored_height,
++        bytes_per_pixel: bpp,
++        offset,
++        bytes_per_row,
++        stored_end,
++        row_pitch_short: bytes_per_row < logical_row,
++    })
++}
++
++/// Lazily compiled `rotate_surface` compute pipeline cached per device.
++pub struct Rotator {
++    pipeline: Mutex<Option<ComputePipelineState>>,
++}
++
++impl Default for Rotator {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++impl Rotator {
++    pub fn new() -> Self {
++        Self {
++            pipeline: Mutex::new(None),
++        }
++    }
++
++    pub fn pipeline(&self, device: &rt::Device) -> Result<ComputePipelineState, String> {
++        let mut guard = self.pipeline.lock().unwrap_or_else(|e| e.into_inner());
++        if let Some(ref p) = *guard {
++            return Ok(p.clone());
++        }
++        let library = Library::from_air(ROTATE_SURFACE_AIR)?;
++        let function = library.new_function_with_name("rotate_surface")?;
++        let descriptor =
++            ComputePipelineDescriptor::new(StageSource::Function(function.function_descriptor()));
++        let state = crate::pipelines::compute(device, &descriptor)?;
++        *guard = Some(state.clone());
++        Ok(state)
++    }
++}
++
++/// Underlying IOSurface buffer + private staging buffer bound to a rotated twin texture.
++pub struct RotatedSurface {
++    pub surface_buffer: Buffer,
++    pub staging_buffer: Buffer,
++    pub plan: RotatedPlan,
++}
++
++impl RotatedSurface {
++    pub fn new(device: &rt::Device, surface_buffer: Buffer, plan: RotatedPlan) -> Result<Self, String> {
++        let logical_bytes = u64::from(plan.logical_width)
++            .checked_mul(u64::from(plan.logical_height))
++            .and_then(|px| px.checked_mul(plan.bytes_per_pixel))
++            .ok_or_else(|| "rotated staging buffer size overflow".to_owned())?;
++        let staging_buffer = Buffer::allocate(device, logical_bytes, ResourceOptions::private(), None)?;
++        Ok(Self {
++            surface_buffer,
++            staging_buffer,
++            plan,
++        })
++    }
++
++    fn dispatch_kernel(
++        &self,
++        cb: &rt::CommandBuffer,
++        device: &rt::Device,
++        dir: u32,
++    ) -> Result<(), String> {
++        let registry = crate::archive::Registry::for_device(device)?;
++        let pipeline = registry.rotator.pipeline(device)?;
++        let wpt = (self.plan.bytes_per_pixel / 4) as u32;
++        let logical_stride = self
++            .plan
++            .logical_width
++            .checked_mul(wpt)
++            .ok_or_else(|| "rotated logical stride overflow".to_owned())?;
++        let stored_stride = u32::try_from(self.plan.bytes_per_row / 4)
++            .map_err(|_| "rotated stored stride exceeds u32".to_owned())?;
++        let plane_off = u32::try_from(self.plan.offset / 4)
++            .map_err(|_| "rotated plane offset exceeds u32".to_owned())?;
++        let params: [u32; 8] = [
++            self.plan.logical_width,
++            self.plan.logical_height,
++            logical_stride,
++            stored_stride,
++            u32::from(self.plan.rotation),
++            dir,
++            wpt,
++            plane_off,
++        ];
++        let mut param_bytes = [0u8; 32];
++        for (i, word) in params.iter().enumerate() {
++            param_bytes[i * 4..(i + 1) * 4].copy_from_slice(&word.to_le_bytes());
++        }
++        let mut enc = cb
++            .compute_command_encoder(rt::DispatchType::Serial)
++            .map_err(|e| format!("rotate compute encoder: {e:?}"))?;
++        enc.set_compute_pipeline_state(&pipeline)
++            .map_err(|e| format!("rotate set pipeline: {e:?}"))?;
++        if dir == 0 {
++            enc.set_buffer(Some(&self.staging_buffer), 0, 0)
++                .map_err(|e| format!("rotate set src: {e:?}"))?;
++            enc.set_buffer(Some(&self.surface_buffer), 0, 1)
++                .map_err(|e| format!("rotate set dst: {e:?}"))?;
++        } else {
++            enc.set_buffer(Some(&self.surface_buffer), 0, 0)
++                .map_err(|e| format!("rotate set src: {e:?}"))?;
++            enc.set_buffer(Some(&self.staging_buffer), 0, 1)
++                .map_err(|e| format!("rotate set dst: {e:?}"))?;
++        }
++        enc.set_bytes(&param_bytes, 2)
++            .map_err(|e| format!("rotate set params: {e:?}"))?;
++        enc.dispatch_threads(
++            [self.plan.logical_width, self.plan.logical_height, 1],
++            [16, 16, 1],
++        )
++        .map_err(|e| format!("rotate dispatch: {e:?}"))?;
++        enc.end_encoding();
++        Ok(())
++    }
++
++    /// Before a render pass with `LoadAction::Load`: rotate IOSurface plane -> staging -> twin.
++    pub fn encode_load(
++        &self,
++        cb: &rt::CommandBuffer,
++        device: &rt::Device,
++        twin: &rt::Texture,
++    ) -> Result<(), String> {
++        self.dispatch_kernel(cb, device, 1)?;
++        let row_bytes = u64::from(self.plan.logical_width) * self.plan.bytes_per_pixel;
++        let mut blit = cb
++            .blit_command_encoder()
++            .map_err(|e| format!("rotate load blit encoder: {e:?}"))?;
++        blit.copy_from_buffer(
++            &self.staging_buffer,
++            rt::BufferLayout {
++                offset: 0,
++                bytes_per_row: row_bytes,
++                bytes_per_image: 0,
++            },
++            [self.plan.logical_width, self.plan.logical_height, 1],
++            twin,
++            rt::TexturePlace {
++                slice: 0,
++                level: 0,
++                origin: [0, 0, 0],
++            },
++        )
++        .map_err(|e| format!("rotate load blit: {e:?}"))?;
++        blit.end_encoding();
++        Ok(())
++    }
++
++    /// After a render pass with `StoreAction::Store`: copy twin -> staging, then rotate into IOSurface.
++    pub fn encode_store(
++        &self,
++        cb: &rt::CommandBuffer,
++        device: &rt::Device,
++        twin: &rt::Texture,
++    ) -> Result<(), String> {
++        let row_bytes = u64::from(self.plan.logical_width) * self.plan.bytes_per_pixel;
++        let mut blit = cb
++            .blit_command_encoder()
++            .map_err(|e| format!("rotate store blit encoder: {e:?}"))?;
++        blit.copy_from_texture_to_buffer(
++            twin,
++            rt::TexturePlace {
++                slice: 0,
++                level: 0,
++                origin: [0, 0, 0],
++            },
++            [self.plan.logical_width, self.plan.logical_height, 1],
++            &self.staging_buffer,
++            rt::BufferLayout {
++                offset: 0,
++                bytes_per_row: row_bytes,
++                bytes_per_image: 0,
++            },
++        )
++        .map_err(|e| format!("rotate store blit: {e:?}"))?;
++        blit.end_encoding();
++        self.dispatch_kernel(cb, device, 0)?;
++        Ok(())
++    }
++}
++
++/// Pending post-render-pass rotation to emit when the render encoder ends.
++pub struct PendingRotate {
++    pub surface: Arc<RotatedSurface>,
++    pub twin: rt::Texture,
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn landscape_fb(rotation: u64) -> TextureDescriptor {
++        let mut d = TextureDescriptor::texture_2d(PixelFormat::BGRA8Unorm, 2688, 1216, false);
++        d.framebuffer_only = true;
++        d.rotation = rotation;
++        d.usage = metal2vulkan::metal::TextureUsage::RENDER_TARGET;
++        d
++    }
++
++    #[test]
++    fn ios_quartzcore_rotated_framebuffer_pitch_validated_against_stored_extent() {
++        let portrait_bpr: u64 = 1216 * 4; // 4864
++        let alloc_len: u64 = portrait_bpr * 2688; // 13,074,432
++
++        // Non-iOS policy keeps pre-rotation pitch rejection semantics.
++        assert!(plan_rotated_surface(&landscape_fb(3), 0, portrait_bpr, alloc_len, false).is_err());
++
++        // iOS policy accepts quarter-turn rotations (1, 3, 4) over the 1216x2688 portrait plane.
++        for rot in [1u64, 3, 4] {
++            let plan = plan_rotated_surface(&landscape_fb(rot), 0, portrait_bpr, alloc_len, true)
++                .expect("iOS quarter-turn framebuffer over 1216x2688 IOSurface must be accepted");
++            assert_eq!(plan.rotation, rot as u8);
++            assert_eq!(plan.logical_width, 2688);
++            assert_eq!(plan.logical_height, 1216);
++            assert_eq!(plan.stored_width, 1216);
++            assert_eq!(plan.stored_height, 2688);
++            assert_eq!(plan.stored_end, alloc_len);
++            assert!(plan.row_pitch_short);
++        }
++
++        // 180-degree rotation (2) stores 2688x1216 (row = 10752 > 4864) -> still refused!
++        assert!(plan_rotated_surface(&landscape_fb(2), 0, portrait_bpr, alloc_len, true).is_err());
++
++        // Stored pitch below 1216*4 (4848 < 4864) -> refused!
++        assert!(plan_rotated_surface(&landscape_fb(3), 0, 4848, alloc_len, true).is_err());
++
++        // Pitch not a multiple of 16 -> refused!
++        assert!(plan_rotated_surface(&landscape_fb(3), 0, 4868, alloc_len, true).is_err());
++
++        // Buffer shorter than stored 1216x2688 frame -> refused!
++        assert!(plan_rotated_surface(&landscape_fb(3), 0, portrait_bpr, alloc_len - 4096, true).is_err());
++
++        // Non-framebufferOnly -> refused!
++        let mut non_fb = landscape_fb(3);
++        non_fb.framebuffer_only = false;
++        assert!(plan_rotated_surface(&non_fb, 0, portrait_bpr, alloc_len, true).is_err());
++
++        // Rotation > 4 -> refused!
++        assert!(plan_rotated_surface(&landscape_fb(5), 0, portrait_bpr, alloc_len, true).is_err());
++    }
++
++    #[test]
++    fn rotate_surface_air_translates_to_valid_spirv() {
++        let lib = Library::from_air(ROTATE_SURFACE_AIR)
++            .expect("rotate_surface.air must decode as valid AIR");
++        let names = lib.function_names();
++        assert!(names.iter().any(|n| n == "rotate_surface"), "functions={names:?}");
++        let func = lib.new_function_with_name("rotate_surface").unwrap();
++        let profile = metal2vulkan::device::DeviceProfile::default();
++        let desc = ComputePipelineDescriptor::new(StageSource::Function(func.function_descriptor()));
++        let compiled = metal2vulkan::pipeline::compile_compute(&desc, &profile)
++            .expect("rotate_surface must translate cleanly to SPIR-V");
++        assert!(!compiled.stage.spirv.is_empty());
++    }
++}
+diff --git a/bridge/NativeMetalTexture.rs b/bridge/NativeMetalTexture.rs
+index 9e47a6d..8f57a64 100644
+--- a/bridge/NativeMetalTexture.rs
++++ b/bridge/NativeMetalTexture.rs
+@@ -110,6 +110,7 @@ pub struct Texture {
+     backing_size: u64,
+     backing: Arc<crate::ownership::Ownership>,
+     ycbcr: Option<Arc<crate::ycbcr::YCbCrRefresh>>,
++    rotated: Option<Arc<crate::rotation::RotatedSurface>>,
+ }
+ impl Deref for Texture {
+     type Target = rt::Texture;
+@@ -141,6 +142,7 @@ impl Texture {
+             backing_size,
+             lease: Some(lease),
+             ycbcr: None,
++            rotated: None,
+         }
+     }
+     pub fn make_aliasable(&self) -> Result<(), String> {
+@@ -175,6 +177,7 @@ impl Texture {
+             backing_size: allocation_size(device, descriptor),
+             lease: None,
+             ycbcr: None,
++            rotated: None,
+         })
+     }
+     pub(crate) fn allocate_ycbcr_target(
+@@ -220,6 +223,7 @@ impl Texture {
+             backing_size,
+             lease: None,
+             ycbcr: Some(ycbcr),
++            rotated: None,
+         }
+     }
+ 
+@@ -236,6 +240,52 @@ impl Texture {
+         bytes_per_row: u64,
+     ) -> Result<Self, String> {
+         let device = buffer.device();
++        if descriptor.rotation != 0 {
++            let plan = crate::rotation::plan_rotated_surface(
++                descriptor,
++                offset,
++                bytes_per_row,
++                buffer.length(),
++                cfg!(target_os = "ios"),
++            )?;
++            let mut twin_desc = descriptor.clone();
++            twin_desc.rotation = 0;
++            twin_desc.framebuffer_only = false;
++            twin_desc.resource_options = ResourceOptions::private();
++            twin_desc.usage |= TextureUsage::RENDER_TARGET;
++            let runtime = twin_desc.runtime()?;
++            let index = if texture_needs_index(runtime.pixel_format, runtime.usage) {
++                Some(crate::ownership::reserve(device, rt::IndexClass::Texture)?)
++            } else {
++                None
++            };
++            let raw = device
++                .new_texture(&runtime, index.as_ref().map(|r| r.index()))
++                .map_err(|e| format!("rotated twin texture: {e:?}"))?;
++            let rotated = Arc::new(crate::rotation::RotatedSurface::new(
++                device,
++                buffer.clone(),
++                plan,
++            )?);
++            let mut owners: Vec<crate::ownership::Owner> = Vec::with_capacity(3);
++            if let Some(index) = index {
++                owners.push(index.owner());
++            }
++            owners.push(buffer.ownership.clone());
++            owners.push(rotated.staging_buffer.ownership.clone());
++            return Ok(Self {
++                raw,
++                descriptor: descriptor.clone(),
++                device: device.clone(),
++                state: Arc::new(AtomicU64::new(2)),
++                ownership: crate::ownership::Ownership::new(owners),
++                backing_size: buffer.length(),
++                backing: crate::ownership::Ownership::new(vec![buffer.ownership.clone()]),
++                lease: None,
++                ycbcr: None,
++                rotated: Some(rotated),
++            });
++        }
+         let runtime = descriptor.runtime()?;
+         let index = if texture_needs_index(runtime.pixel_format, runtime.usage) {
+             Some(crate::ownership::reserve(device, rt::IndexClass::Texture)?)
+@@ -265,8 +315,17 @@ impl Texture {
+             backing: crate::ownership::Ownership::new(vec![buffer.ownership.clone()]),
+             lease: None,
+             ycbcr: None,
++            rotated: None,
+         })
+     }
++    pub fn rotated_surface(&self) -> Option<&Arc<crate::rotation::RotatedSurface>> {
++        self.rotated.as_ref()
++    }
++    pub fn is_rotated_row_pitch_short(&self) -> bool {
++        self.rotated
++            .as_ref()
++            .is_some_and(|r| r.plan.row_pitch_short)
++    }
+     pub fn new_texture_view(&self, format: PixelFormat) -> Result<Self, String> {
+         let d = self.raw.descriptor();
+         let layers = if matches!(d.texture_type, TextureType::Cube | TextureType::CubeArray) {
+@@ -364,6 +423,7 @@ impl Texture {
+             backing_size: self.backing_size,
+             lease: self.lease.clone(),
+             ycbcr: self.ycbcr.clone(),
++            rotated: self.rotated.clone(),
+         })
+     }
+     pub fn texture_type(&self) -> TextureType {
+diff --git a/shaders/rotate_surface.ll b/shaders/rotate_surface.ll
+new file mode 100644
+index 0000000..34f4e2e
+--- /dev/null
++++ b/shaders/rotate_surface.ll
+@@ -0,0 +1,116 @@
++; SPDX-License-Identifier: MIT
++; GPU rotation compute kernel for rotated framebuffer-only IOSurfaces (iOS 26 QuartzCore landscape rotation).
++;   kernel void rotate_surface(device const uint *src [[buffer(0)]], device uint *dst [[buffer(1)]],
++;                              constant uint *p [[buffer(2)]], uint2 gid [[thread_position_in_grid]])
++; p[0..8]: width, height, logical_stride_words, stored_stride_words, rotation (1..4), dir (0=store, 1=load),
++;          words_per_texel (1 or 2), plane_offset_words.
++target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
++target triple = "air64_v28-apple-macosx26.0.0"
++
++define void @rotate_surface(ptr addrspace(1) noundef readonly "air-buffer-no-alias" %src, ptr addrspace(1) noundef "air-buffer-no-alias" %dst, ptr addrspace(2) noundef readonly align 4 dereferenceable(32) "air-buffer-no-alias" %p, <2 x i32> noundef %gid) local_unnamed_addr #0 {
++entry:
++  %w = load i32, ptr addrspace(2) %p, align 4
++  %ph = getelementptr inbounds i32, ptr addrspace(2) %p, i64 1
++  %h = load i32, ptr addrspace(2) %ph, align 4
++  %pls = getelementptr inbounds i32, ptr addrspace(2) %p, i64 2
++  %lstride = load i32, ptr addrspace(2) %pls, align 4
++  %pss = getelementptr inbounds i32, ptr addrspace(2) %p, i64 3
++  %sstride = load i32, ptr addrspace(2) %pss, align 4
++  %prot = getelementptr inbounds i32, ptr addrspace(2) %p, i64 4
++  %rot = load i32, ptr addrspace(2) %prot, align 4
++  %pdir = getelementptr inbounds i32, ptr addrspace(2) %p, i64 5
++  %dir = load i32, ptr addrspace(2) %pdir, align 4
++  %pwpt = getelementptr inbounds i32, ptr addrspace(2) %p, i64 6
++  %wpt = load i32, ptr addrspace(2) %pwpt, align 4
++  %poff = getelementptr inbounds i32, ptr addrspace(2) %p, i64 7
++  %poff_w = load i32, ptr addrspace(2) %poff, align 4
++  %x = extractelement <2 x i32> %gid, i64 0
++  %y = extractelement <2 x i32> %gid, i64 1
++  %inx = icmp ult i32 %x, %w
++  %iny = icmp ult i32 %y, %h
++  %in = and i1 %inx, %iny
++  br i1 %in, label %body, label %done
++
++body:
++  %wm1 = add i32 %w, -1
++  %hm1 = add i32 %h, -1
++  %wm1_x = sub i32 %wm1, %x
++  %hm1_y = sub i32 %hm1, %y
++  %is_r1 = icmp eq i32 %rot, 1
++  %is_r2 = icmp eq i32 %rot, 2
++  %is_r3 = icmp eq i32 %rot, 3
++  %is_load = icmp ne i32 %dir, 0
++  %sx_4 = select i1 %is_load, i32 %y, i32 %hm1_y
++  %sx_3 = select i1 %is_r3, i32 %y, i32 %sx_4
++  %sx_2 = select i1 %is_r2, i32 %wm1_x, i32 %sx_3
++  %sx = select i1 %is_r1, i32 %hm1_y, i32 %sx_2
++  %sy_3 = select i1 %is_r3, i32 %wm1_x, i32 %x
++  %sy_2 = select i1 %is_r2, i32 %hm1_y, i32 %sy_3
++  %sy = select i1 %is_r1, i32 %x, i32 %sy_2
++  %x64 = zext i32 %x to i64
++  %y64 = zext i32 %y to i64
++  %sx64 = zext i32 %sx to i64
++  %sy64 = zext i32 %sy to i64
++  %ls64 = zext i32 %lstride to i64
++  %ss64 = zext i32 %sstride to i64
++  %wpt64 = zext i32 %wpt to i64
++  %poff64 = zext i32 %poff_w to i64
++  %lrow = mul i64 %y64, %ls64
++  %lx = mul i64 %x64, %wpt64
++  %lidx = add i64 %lrow, %lx
++  %srow = mul i64 %sy64, %ss64
++  %sxw = mul i64 %sx64, %wpt64
++  %srel = add i64 %srow, %sxw
++  %sidx = add i64 %poff64, %srel
++  %ridx = select i1 %is_load, i64 %sidx, i64 %lidx
++  %widx = select i1 %is_load, i64 %lidx, i64 %sidx
++  %sp0 = getelementptr inbounds i32, ptr addrspace(1) %src, i64 %ridx
++  %v0 = load i32, ptr addrspace(1) %sp0, align 4
++  %dp0 = getelementptr inbounds i32, ptr addrspace(1) %dst, i64 %widx
++  store i32 %v0, ptr addrspace(1) %dp0, align 4
++  %has2 = icmp ugt i32 %wpt, 1
++  br i1 %has2, label %word1, label %done
++
++word1:
++  %ridx1 = add i64 %ridx, 1
++  %widx1 = add i64 %widx, 1
++  %sp1 = getelementptr inbounds i32, ptr addrspace(1) %src, i64 %ridx1
++  %v1 = load i32, ptr addrspace(1) %sp1, align 4
++  %dp1 = getelementptr inbounds i32, ptr addrspace(1) %dst, i64 %widx1
++  store i32 %v1, ptr addrspace(1) %dp1, align 4
++  br label %done
++
++done:
++  ret void
++}
++
++attributes #0 = { mustprogress nofree norecurse nosync nounwind willreturn "frame-pointer"="all" "min-legal-vector-width"="0" "no-builtins" "no-trapping-math"="true" "stack-protector-buffer-size"="8" }
++
++!llvm.module.flags = !{!0, !1, !2, !3, !4, !5, !6, !7, !8}
++!air.kernel = !{!9}
++!air.compile_options = !{!16, !17}
++!llvm.ident = !{!18}
++!air.version = !{!19}
++!air.language_version = !{!20}
++
++!0 = !{i32 2, !"SDK Version", [2 x i32] [i32 27, i32 0]}
++!1 = !{i32 1, !"wchar_size", i32 4}
++!2 = !{i32 7, !"frame-pointer", i32 2}
++!3 = !{i32 7, !"air.max_device_buffers", i32 31}
++!4 = !{i32 7, !"air.max_constant_buffers", i32 31}
++!5 = !{i32 7, !"air.max_threadgroup_buffers", i32 31}
++!6 = !{i32 7, !"air.max_textures", i32 128}
++!7 = !{i32 7, !"air.max_read_write_textures", i32 8}
++!8 = !{i32 7, !"air.max_samplers", i32 16}
++!9 = !{ptr @rotate_surface, !10, !11}
++!10 = !{}
++!11 = !{!12, !13, !14, !15}
++!12 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"src"}
++!13 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"dst"}
++!14 = !{i32 2, !"air.buffer", !"air.buffer_size", i32 32, !"air.location_index", i32 2, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"p"}
++!15 = !{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"gid"}
++!16 = !{!"air.compile.denorms_disable"}
++!17 = !{!"air.compile.fast_math_enable"}
++!18 = !{!"Apple metal version 32023.921 (metalfe-32023.921.6)"}
++!19 = !{i32 2, i32 8, i32 0}
++!20 = !{!"Metal", i32 4, i32 0, i32 0}

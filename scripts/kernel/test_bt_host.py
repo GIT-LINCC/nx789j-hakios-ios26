@@ -143,7 +143,9 @@ def test_static_redlines():
 
     # 10. Sysctls present and zero symbol collision with hakios_dada_wifi.c
     assert "SYSCTL_PROC(_hw, OID_AUTO, nx789j_bt_ctl" in code_only
+    assert "SYSCTL_PROC(_hw, OID_AUTO, nx789j_bt_nvm" in code_only
     assert "SYSCTL_PROC(_hw, OID_AUTO, nx789j_bt_stats" in code_only
+    assert 'REDWOOD_BT_PEACH_PROD_NVM_EXT   "b24"' in BT_H
     assert "hakios_bt_put" not in code_only
     assert "hakios_bt_take" not in code_only
 
@@ -270,6 +272,8 @@ def test_suite_protocol_and_policy():
         extract_func(BT_C, "static int\nredwood_bt_patch_nvm_blob("),
         extract_func(BT_C, "static int\nredwood_bt_pack_tlv_segment("),
         extract_func(BT_C, "static void\nredwood_bt_format_fw_names("),
+        extract_func(BT_C, "static bool\nredwood_bt_nvm_ext_valid("),
+        extract_func(BT_C, "static void\nredwood_bt_select_nvm_candidates("),
         extract_func(BT_C, "static void\nredwood_bt_derive_fallback_bdaddr("),
         extract_func(BT_C, "static bool\nredwood_bt_vsc_build_reply("),
         extract_func(BT_C, "static bool\nredwood_bt_h4_rx_feed_byte("),
@@ -709,7 +713,94 @@ int main(void) {
     assert(bluetool_decide_action("init", "state=error s3(en=1,srv=0)") == BT_ACT_TRIGGER_UP);
     assert(bluetool_decide_action("deepsleep", "state=idle s3(en=0,srv=0)") == BT_ACT_READY);
 
-    printf("[PASS] Suite 1 QCA protocol, baudrate, TLV/ELF/NVM, SPMI whitelist & Stage 3 VSC/RX-filter/BlueTool (all assertions, ASan+UBSan clean)\n");
+    /* 12. trial-117 Peach/Ganges 2.0 production RF NVM selection, RF tag extraction & RSSI telemetry */
+    assert(redwood_bt_nvm_ext_valid("b24") == true);
+    assert(redwood_bt_nvm_ext_valid("b2d") == true);
+    assert(redwood_bt_nvm_ext_valid("b2e") == true);
+    assert(redwood_bt_nvm_ext_valid("bin") == true);
+    assert(redwood_bt_nvm_ext_valid(NULL) == false);
+    assert(redwood_bt_nvm_ext_valid("") == false);
+    assert(redwood_bt_nvm_ext_valid("B24") == false);
+    assert(redwood_bt_nvm_ext_valid("../bin") == false);
+    assert(redwood_bt_nvm_ext_valid("123456789") == false);
+
+    char p_nvm[32], f_nvm[32];
+    /* Peach 2.0 with unprogrammed OTP bid=0x0000 MUST select production gngbtnv20.b24 (fallback .bin) */
+    redwood_bt_select_nvm_candidates("gng", 0x40210200u, 0x20u, 0x0000u, NULL, p_nvm, sizeof(p_nvm), f_nvm, sizeof(f_nvm));
+    assert(strcmp(p_nvm, "gngbtnv20.b24") == 0 && strcmp(f_nvm, "gngbtnv20.bin") == 0);
+    /* Peach 2.0 with bid=0xffff also selects gngbtnv20.b24 */
+    redwood_bt_select_nvm_candidates("gng", 0x40210200u, 0x20u, 0xffffu, NULL, p_nvm, sizeof(p_nvm), f_nvm, sizeof(f_nvm));
+    assert(strcmp(p_nvm, "gngbtnv20.b24") == 0 && strcmp(f_nvm, "gngbtnv20.bin") == 0);
+    /* Peach 2.0 with valid OTP bid=0x002d honors OTP gngbtnv20.b2d */
+    redwood_bt_select_nvm_candidates("gng", 0x40210200u, 0x20u, 0x002du, NULL, p_nvm, sizeof(p_nvm), f_nvm, sizeof(f_nvm));
+    assert(strcmp(p_nvm, "gngbtnv20.b2d") == 0 && strcmp(f_nvm, "gngbtnv20.bin") == 0);
+    /* Explicit override "bin" forces gngbtnv20.bin with empty fallback */
+    redwood_bt_select_nvm_candidates("gng", 0x40210200u, 0x20u, 0x0000u, "bin", p_nvm, sizeof(p_nvm), f_nvm, sizeof(f_nvm));
+    assert(strcmp(p_nvm, "gngbtnv20.bin") == 0 && f_nvm[0] == '\0');
+    /* Explicit override "b2e" tries gngbtnv20.b2e -> fallback gngbtnv20.bin */
+    redwood_bt_select_nvm_candidates("gng", 0x40210200u, 0x20u, 0x002du, "b2e", p_nvm, sizeof(p_nvm), f_nvm, sizeof(f_nvm));
+    assert(strcmp(p_nvm, "gngbtnv20.b2e") == 0 && strcmp(f_nvm, "gngbtnv20.bin") == 0);
+    /* Non-Peach or ROM 1.0 with bid=0 falls back to standard .bin */
+    redwood_bt_select_nvm_candidates("gng", 0x40210100u, 0x10u, 0x0000u, NULL, p_nvm, sizeof(p_nvm), f_nvm, sizeof(f_nvm));
+    assert(strcmp(p_nvm, "gngbtnv10.bin") == 0 && f_nvm[0] == '\0');
+
+    /* Verify RF Tag 86 / Tag 222 / Tag 267 telemetry extraction in redwood_bt_patch_nvm_blob */
+    {
+        uint8_t rf_nvm[256];
+        memset(rf_nvm, 0, sizeof(rf_nvm));
+        uint32_t body_len = (12u + 4u) + (12u + 52u) + (12u + 96u); /* 188 B */
+        rf_nvm[0] = QCA_TLV_TYPE_NVM;
+        rf_nvm[1] = (uint8_t)(body_len & 0xffu);
+        rf_nvm[2] = (uint8_t)((body_len >> 8) & 0xffu);
+        rf_nvm[3] = 0u;
+        uint8_t *p = rf_nvm + 4u;
+        /* Tag 86 (len 4): b24 production header 03 01 aa 01 */
+        p[0] = 86u; p[1] = 0u; p[2] = 4u; p[3] = 0u;
+        p[12] = 0x03u; p[13] = 0x01u; p[14] = 0xaau; p[15] = 0x01u;
+        p += 16u;
+        /* Tag 222 (len 52): offset 44 = 0x01 (RFFE enabled) */
+        p[0] = 222u; p[1] = 0u; p[2] = 52u; p[3] = 0u;
+        p[12 + 44] = 0x01u;
+        p += 64u;
+        /* Tag 267 (len 96): offset 12..13 = 44 0a (production FEM op0) */
+        p[0] = (uint8_t)(267u & 0xffu); p[1] = (uint8_t)(267u >> 8);
+        p[2] = 96u; p[3] = 0u;
+        p[12 + 12] = 0x44u; p[12 + 13] = 0x0au;
+        struct redwood_bt_nvm_info rfi;
+        assert(redwood_bt_patch_nvm_blob(rf_nvm, 4u + body_len, QCA_BAUDRATE_3200000, true, true, NULL, &rfi) == 0);
+        assert(rfi.has_tag86 && rfi.tag86_b0 == 0x03u && rfi.tag86_b1 == 0x01u);
+        assert(rfi.has_tag222 && rfi.tag222_en == 0x01u);
+        assert(rfi.has_tag267 && rfi.tag267_len == 96u && rfi.tag267_op0 == 0x440au);
+    }
+
+    /* Verify non-mutating RSSI telemetry in redwood_bt_filter_rx_stream across 1-byte chunk splits */
+    {
+        struct redwood_bt_rx_filter_state rfst;
+        memset(&rfst, 0, sizeof(rfst));
+        /* LE Adv Report #1: RSSI = -98 (0x9e) */
+        uint8_t adv1[16] = { 0x04, 0x3e, 13, 0x02, 0x01, 0x00, 0x01, 1,2,3,4,5,6, 0x01, 0xaa, (uint8_t)(int8_t)-98 };
+        /* LE Adv Report #2: RSSI = -48 (0xd0) */
+        uint8_t adv2[16] = { 0x04, 0x3e, 13, 0x02, 0x01, 0x00, 0x01, 1,2,3,4,5,6, 0x01, 0xbb, (uint8_t)(int8_t)-48 };
+        /* LE Adv Report #3: invalid/unavailable RSSI = +127 (0x7f) -> must NOT overwrite best/last */
+        uint8_t adv3[16] = { 0x04, 0x3e, 13, 0x02, 0x01, 0x00, 0x01, 1,2,3,4,5,6, 0x01, 0xcc, 0x7fu };
+        /* Classic EIR (0x2f): Num=1, param[14] = -53 (0xcb) */
+        uint8_t eir1[258];
+        memset(eir1, 0, sizeof(eir1));
+        eir1[0] = 0x04; eir1[1] = 0x2f; eir1[2] = 255u; eir1[3] = 1u; eir1[3 + 14] = (uint8_t)(int8_t)-53;
+        uint8_t eir_copy[258];
+        memcpy(eir_copy, eir1, sizeof(eir1));
+        for (size_t i = 0; i < sizeof(adv1); i++) redwood_bt_filter_rx_stream(&rfst, &adv1[i], 1u);
+        assert(rfst.has_adv_rssi && rfst.best_adv_rssi == -98 && rfst.last_adv_rssi == -98);
+        for (size_t i = 0; i < sizeof(adv2); i++) redwood_bt_filter_rx_stream(&rfst, &adv2[i], 1u);
+        assert(rfst.has_adv_rssi && rfst.best_adv_rssi == -48 && rfst.last_adv_rssi == -48);
+        for (size_t i = 0; i < sizeof(adv3); i++) redwood_bt_filter_rx_stream(&rfst, &adv3[i], 1u);
+        assert(rfst.le_adv_evts == 3u && rfst.best_adv_rssi == -48 && rfst.last_adv_rssi == -48);
+        for (size_t i = 0; i < sizeof(eir1); i++) redwood_bt_filter_rx_stream(&rfst, &eir1[i], 1u);
+        assert(rfst.inq_evts == 1u && rfst.has_inq_rssi && rfst.best_inq_rssi == -53 && rfst.last_inq_rssi == -53);
+        assert(memcmp(eir1, eir_copy, sizeof(eir1)) == 0); /* ZERO mutation! */
+    }
+
+    printf("[PASS] Suite 1 QCA protocol, baudrate, TLV/ELF/NVM, RF-NVM policy, RSSI telemetry & Stage 3 VSC/BlueTool (ASan+UBSan clean)\n");
     return 0;
 }
 '''
@@ -831,6 +922,7 @@ static bool mock_gpio18_written = false;
 /* Simulated QCC2072 controller attached to SE14 */
 static bool mock_chip_ignore_fc48 = false;
 static bool mock_chip_is_peach = true;
+static uint16_t mock_chip_board_id = 0x002au;
 static bool mock_chip_accept_peri_baud = true;
 static bool mock_pending_peri_reply = false;
 static bool mock_chip_placeholder_mac = false;
@@ -937,7 +1029,10 @@ static void mock_chip_handle_cmd(const uint8_t *p, uint32_t n) {
                 q_push(ev, sizeof(ev));
             }
         } else if (sub == 0x23) {
-            uint8_t ev[11] = { 0x04, 0x0e, 0x08, 0x01, 0x00, 0xfc, 0x00, 0x23, 0x00, 0x00, 0x2a };
+            uint8_t ev[11] = {
+                0x04, 0x0e, 0x08, 0x01, 0x00, 0xfc, 0x00, 0x23, 0x00,
+                (uint8_t)(mock_chip_board_id >> 8), (uint8_t)(mock_chip_board_id & 0xffu)
+            };
             q_push(ev, sizeof(ev));
         } else if (sub == 0x20) {
             const char *lbl = "GANGES-20-TEST";
@@ -1185,9 +1280,12 @@ static void mock_mmio_wr32(vm_offset_t addr, uint32_t val) {
     }
 }
 
-/* Build a valid FAT16 image with /image/gngbtfw20.mbn (6000 B across 3 clusters) and /image/gngbtnv20.b2a */
+/* Build a valid FAT16 image with /image/gngbtfw20.mbn (6000 B across 3 clusters),
+ * /image/gngbtnv20.b2a, /image/gngbtnv20.b24 (production RF tags), and /image/gngbtnv20.bin (QRD tags) */
 static uint8_t expected_mbn[6000];
 static uint8_t expected_nvm[55];
+static uint8_t expected_nvm_b24[240];
+static uint8_t expected_nvm_bin[240];
 
 static void put16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
 static void put32(uint8_t *p, uint32_t v) {
@@ -1216,12 +1314,16 @@ static void build_mock_fat16(void) {
     /* FAT chain:
      * clus 2: /image dir (EOC)
      * clus 3 -> 4 -> 5: gngbtfw20.mbn (6000 B across 3 clusters)
-     * clus 6: gngbtnv20.b2a (55 B) */
+     * clus 6: gngbtnv20.b2a (55 B)
+     * clus 7: gngbtnv20.b24 (239 B, production RF/eLNA/RFFE tags)
+     * clus 8: gngbtnv20.bin (239 B, QRD eval tags) */
     put16(mock_fat_img + fat_off + 2 * 2, 0xffffu);
     put16(mock_fat_img + fat_off + 3 * 2, 4u);
     put16(mock_fat_img + fat_off + 4 * 2, 5u);
     put16(mock_fat_img + fat_off + 5 * 2, 0xffffu);
     put16(mock_fat_img + fat_off + 6 * 2, 0xffffu);
+    put16(mock_fat_img + fat_off + 7 * 2, 0xffffu);
+    put16(mock_fat_img + fat_off + 8 * 2, 0xffffu);
 
     /* Root dir entry 0: IMAGE (dir, clus 2) */
     memcpy(mock_fat_img + root_off, "IMAGE      ", 11);
@@ -1251,6 +1353,26 @@ static void build_mock_fat16(void) {
     put16(idir + 96 + 26, 6u);
     put32(idir + 96 + 28, sizeof(expected_nvm));
 
+    /* LFN + SFN for gngbtnv20.b24 */
+    const char *lfn3 = "gngbtnv20.b24";
+    idir[128 + 0] = 0x41u;
+    idir[128 + 11] = 0x0fu;
+    for (unsigned i = 0; i < 13u; i++) put16(idir + 128 + lfn_offs[i], (uint16_t)lfn3[i]);
+    memcpy(idir + 160, "GNGBTN~2B24", 11);
+    idir[160 + 11] = 0x20u;
+    put16(idir + 160 + 26, 7u);
+    put32(idir + 160 + 28, 239u);
+
+    /* LFN + SFN for gngbtnv20.bin */
+    const char *lfn4 = "gngbtnv20.bin";
+    idir[192 + 0] = 0x41u;
+    idir[192 + 11] = 0x0fu;
+    for (unsigned i = 0; i < 13u; i++) put16(idir + 192 + lfn_offs[i], (uint16_t)lfn4[i]);
+    memcpy(idir + 224, "GNGBTN~3BIN", 11);
+    idir[224 + 11] = 0x20u;
+    put16(idir + 224 + 26, 8u);
+    put32(idir + 224 + 28, 239u);
+
     /* Populate gngbtfw20.mbn with valid ELF header + deterministic payload */
     memset(expected_mbn, 0, sizeof(expected_mbn));
     expected_mbn[0] = 0x7fu; expected_mbn[1] = 'E'; expected_mbn[2] = 'L'; expected_mbn[3] = 'F';
@@ -1272,6 +1394,35 @@ static void build_mock_fat16(void) {
     put16(t + 0, QCA_EDL_TAG_ID_DEEP_SLEEP); put16(t + 2, 1u);
     t[12] = 0x01;
     memcpy(mock_fat_img + data_off + (6u - 2u) * csz, expected_nvm, sizeof(expected_nvm));
+
+    /* Populate gngbtnv20.b24 (production RF tags) and gngbtnv20.bin (QRD RF tags), 239 B each */
+    for (unsigned variant = 0u; variant < 2u; variant++) {
+        uint8_t *dst = (variant == 0u) ? expected_nvm_b24 : expected_nvm_bin;
+        memset(dst, 0, 240u);
+        uint32_t body = (12u + 6u) + (12u + 4u) + (12u + 1u) + (12u + 4u) + (12u + 52u) + (12u + 96u); /* 235 B -> total 239 B */
+        put32(dst, (body << 8) | QCA_TLV_TYPE_NVM);
+        uint8_t *p = dst + 4u;
+        put16(p, QCA_EDL_TAG_ID_BD_ADDR); put16(p + 2, 6u);
+        p[12] = 0x10; p[13] = 0x20; p[14] = 0x30; p[15] = 0x40; p[16] = 0x50; p[17] = 0x60;
+        p += 18u;
+        put16(p, QCA_EDL_TAG_ID_HCI); put16(p + 2, 4u);
+        p[12] = 0x15; p[13] = 0x11; p[14] = 0x01; p[15] = 0x00;
+        p += 16u;
+        put16(p, QCA_EDL_TAG_ID_DEEP_SLEEP); put16(p + 2, 1u);
+        p[12] = 0x01;
+        p += 13u;
+        put16(p, QCA_EDL_TAG_ID_ELNA_ANT); put16(p + 2, 4u);
+        p[12] = (variant == 0u) ? 0x03u : 0x01u;
+        p[13] = (variant == 0u) ? 0x01u : 0x02u;
+        p += 16u;
+        put16(p, QCA_EDL_TAG_ID_RFFE_CTL); put16(p + 2, 52u);
+        p[12 + 44] = (variant == 0u) ? 0x01u : 0x00u;
+        p += 64u;
+        put16(p, QCA_EDL_TAG_ID_RFFE_SEQ); put16(p + 2, 96u);
+        p[12 + 12] = (variant == 0u) ? 0x44u : 0x42u;
+        p[12 + 13] = (variant == 0u) ? 0x0au : 0xafu;
+        memcpy(mock_fat_img + data_off + ((variant == 0u ? 7u : 8u) - 2u) * csz, dst, 239u);
+    }
 }
 
 static void init_mock_hw(void) {
@@ -1582,6 +1733,29 @@ int main(void) {
     assert(g_bt.state == REDWOOD_BT_STATE_READY && g_bt.baud_active == 3200000u && g_bt.baud_fallback_115200 == false);
     assert(g_bt.nvm_info.new_hci_baud == QCA_BAUDRATE_3200000);
     assert(mock_r41_written == false && g_bt.shared_rails_touched == 0u);
+
+    /* Case 6b: NX789J real-hardware Peach 2.0 unprogrammed OTP (board_id=0x0000):
+     *          MUST auto-select production gngbtnv20.b24 (Tag 86=0301, Tag 222=1, Tag 267=440a)
+     *          instead of QRD eval outlier gngbtnv20.bin, while nvm_override="bin" still works! */
+    mock_chip_is_peach = true;
+    mock_chip_ignore_fc48 = true;
+    mock_chip_accept_peri_baud = true;
+    mock_chip_board_id = 0x0000u;
+    g_bt.nvm_override[0] = '\0';
+    bt_stage2_worker((void *)(uintptr_t)REDWOOD_BT_CTL_UP_FAST, 0);
+    assert(g_bt.state == REDWOOD_BT_STATE_READY && g_bt.last_err == 0);
+    assert(g_bt.board_id == 0x0000u && g_bt.bid_ok == true);
+    assert(g_bt.baud_active == 3200000u && g_bt.peri_baud_ok == true);
+    assert(strcmp(g_bt.nvm_name, "gngbtnv20.b24") == 0);
+    assert(g_bt.nvm_info.tag86_b0 == 0x03u && g_bt.nvm_info.tag86_b1 == 0x01u &&
+           g_bt.nvm_info.tag222_en == 0x01u && g_bt.nvm_info.tag267_op0 == 0x440au);
+    strlcpy(g_bt.nvm_override, "bin", sizeof(g_bt.nvm_override));
+    bt_stage2_worker((void *)(uintptr_t)REDWOOD_BT_CTL_UP_FAST, 0);
+    assert(g_bt.state == REDWOOD_BT_STATE_READY && strcmp(g_bt.nvm_name, "gngbtnv20.bin") == 0);
+    assert(g_bt.nvm_info.tag86_b0 == 0x01u && g_bt.nvm_info.tag86_b1 == 0x02u &&
+           g_bt.nvm_info.tag222_en == 0x00u && g_bt.nvm_info.tag267_op0 == 0x42afu);
+    g_bt.nvm_override[0] = '\0';
+    mock_chip_board_id = 0x002au;
 
     /* Case 7: IRQ-off / panic redwood_bt_quiesce() -> ZERO sleeps, ZERO blocking locks, serving=0, BT_EN=0 */
     int spmi_ops_before = mock_spmi_lock_ops;

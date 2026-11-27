@@ -209,6 +209,9 @@ ALLOWED_PRIOR_A = {
         'bee8e3b8d38c46c82e31ceef8c3ae25a0b22bdea646baf2010bbbfcf24906ddf',  # hakios stage2 trial-114-v3 vendor_boot.img (jb-boot.sh dpkg/status self-heal + Sileo uicache + metal2vulkan iOS rotated fb pitch fix)
         'b4eba8fb0882c891b0db359262d2adbdceabbcdd6e13c51028e708d5b6b740db',  # hakios stage2 trial-115 vendor_boot.img (ControlCenter siriactionsd restore + system-wide libswift_Concurrency 19.2MHz clock patch)
         '2eb68ecf0f106f01cf39ff0dbb92087ab6a041db0d6bb1aaa4319b5a7b934042',  # hakios stage2 trial-116 vendor_boot.img (Swift vm_page_wire + 0ms pandora_sink + poster ATX->PNG + BT 3.2M/bluetoothaudiod + USB-C telemetry/tunnel + GPS S1 + /dev/ufs_var S1 + GPU P6)
+        'f732be734d839dcef9094bbb3f35e97fa47c44d0ec500d35985cb69f9dc76c70',  # hakios stage2 trial-117 vendor_boot.img (BT RF NVM .b24 + MiniIOHIDResource + OLED BL zero-drift/ak0991x + builtin HFSX+Journal S2 + Stage 2B locationd/WPS/Compass)
+        '2fca5e1e2a772b3b064bee3b72190aee309d9b68303c7b3913c2922008f1d2d6',  # hakios stage2 trial-117-v2 vendor_boot.img (+ HFSX hfs_catalog/hfs_xattr _FORTIFY_SOURCE=2 cross-field & fake-flex fix)
+        'fa100e712067c1784e1063ddadde8ab3c7cc771276b95d6332549fb530d6f7e3',  # hakios stage2 trial-117-v3 vendor_boot.img (+ redwood_ufs.c ufs_strategy UPL buf_map/buf_unmap fix)
     },
 }
 

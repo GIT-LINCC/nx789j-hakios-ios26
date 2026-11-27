@@ -1,0 +1,32 @@
+diff --git a/iokit/Kernel/GenericARMPE.cpp b/iokit/Kernel/GenericARMPE.cpp
+--- a/iokit/Kernel/GenericARMPE.cpp
++++ b/iokit/Kernel/GenericARMPE.cpp
+@@ -311,6 +311,7 @@
+ 	MiniAppleARMBacklightStart(this);
+ 	MiniAppleKeyStoreStart();
+ 	MiniIONetworkStackStart();
++	MiniIOHIDResourceStart(this);
+ 	return true;
+ }
+ 
+diff --git a/iokit/Kernel/MiniDrivers.h b/iokit/Kernel/MiniDrivers.h
+--- a/iokit/Kernel/MiniDrivers.h
++++ b/iokit/Kernel/MiniDrivers.h
+@@ -21,5 +21,6 @@
+ IOReturn MiniAppleARMBacklightFramebufferProperties(OSObject * properties);
+ void MiniAppleKeyStoreStart(void);
+ void MiniIONetworkStackStart(void);
++void MiniIOHIDResourceStart(IOService * provider);
+ 
+ #endif /* _IOKIT_MINIDRIVERS_H */
+diff --git a/iokit/conf/files b/iokit/conf/files
+--- a/iokit/conf/files
++++ b/iokit/conf/files
+@@ -92,6 +92,7 @@
+ iokit/Kernel/MiniAppleARMBacklight.cpp		optional iokitcpp
+ iokit/Kernel/MiniAppleKeyStore.cpp			optional iokitcpp
+ iokit/Kernel/MiniIONetworkStack.cpp			optional iokitcpp
++iokit/Kernel/MiniIOHIDResource.cpp			optional iokitcpp
+ iokit/Kernel/IOPlatformIO.cpp				optional iokitcpp
+ 
+ iokit/Kernel/IOCPU.cpp					optional iokitcpp

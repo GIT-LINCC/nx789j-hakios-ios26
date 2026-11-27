@@ -18,7 +18,145 @@
 #define PATTERN_SIZE    300000
 #define RB_HALT         0x08
 
+#ifndef MNT_NOATIME
+#define MNT_NOATIME             0x10000000
+#endif
+
+/* XNU arm64e raw syscall ABI for HFS standby daemon & sync under -nostdlib */
+#define MINI_SYS_SYNC           36
+#define MINI_SYS_SIGPROCMASK    48
+#define MINI_SYS_KQUEUE         362
+#define MINI_SYS_KEVENT         363
+#define MINI_SIG_BLOCK          1
+#define MINI_SIGINT             2
+#define MINI_SIGTERM            15
+#define MINI_EVFILT_SIGNAL      (-6)
+#define MINI_EV_ADD             0x0001u
+#define MINI_EV_ENABLE          0x0004u
+#define MINI_EV_CLEAR           0x0020u
+
+struct mini_kevent {
+	uint64_t ident;
+	int16_t  filter;
+	uint16_t flags;
+	uint32_t fflags;
+	int64_t  data;
+	void    *udata;
+};
+
+struct mini_timespec {
+	int64_t tv_sec;
+	int64_t tv_nsec;
+};
+
+_Static_assert(sizeof(struct mini_kevent) == 32, "kevent ABI mismatch");
+_Static_assert(sizeof(struct mini_timespec) == 16, "timespec ABI mismatch");
+
+/* HFS_INIT_LOGIC_START */
+#define HFSX_SIG_WORD           0x4858u         /* 'HX' (case-sensitive HFSX) */
+#define HFSX_VERSION            5u
+#define HFSX_VH_OFFSET          1024u           /* sector 2 (byte 1024) */
+#define HFSX_BLOCK_SIZE         4096u
+#define HFSX_VOL_JOURNALED_MASK 0x00002000u     /* kHFSVolumeJournaledMask (bit 13) */
+#define HFSX_MAX_UFS_VAR_BLOCKS 1441792u        /* 5.5 GiB / 4096 B */
+
+struct user_hfs_timezone {
+	int32_t tz_minuteswest;
+	int32_t tz_dsttime;
+};
+
+/* Matches Apple hfs_mount.h struct hfs_mount_args (48 B user / 40 B kernel after fspec) */
+struct user_hfs_mount_args {
+	const char               *fspec;
+	uint32_t                  hfs_uid;
+	uint32_t                  hfs_gid;
+	uint16_t                  hfs_mask;
+	uint16_t                  hfs_mask_pad;
+	uint32_t                  hfs_encoding;
+	struct user_hfs_timezone  hfs_timezone;
+	int32_t                   flags;
+	int32_t                   journal_tbuffer_size;
+	int32_t                   journal_flags;
+	int32_t                   journal_disable;
+};
+
+_Static_assert(sizeof(struct user_hfs_mount_args) == 48, "hfs_mount_args ABI mismatch");
+
+static uint16_t
+hfs_be16(const uint8_t *p)
+{
+	return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
+}
+
+static uint32_t
+hfs_be32(const uint8_t *p)
+{
+	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+	       ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+/*
+ * Validate primary HFSPlusVolumeHeader at byte offset 1024 inside block 0 (4096 B).
+ * Requires case-sensitive HFSX ('HX', version 5), 4096 B allocation blocks,
+ * totalBlocks in (0, 5.5 GiB / 4 KiB], and (when require_journal != 0)
+ * kHFSVolumeJournaledMask with a valid journalInfoBlock < totalBlocks.
+ */
+static int
+hfs_header_is_valid(const uint8_t *blk0, size_t len, int require_journal)
+{
+	const uint8_t *vh;
+	uint16_t sig, ver;
+	uint32_t attr, jinfo, bsize, total_blocks;
+
+	if (blk0 == NULL || len < HFSX_VH_OFFSET + 512u) {
+		return 0;
+	}
+	vh = blk0 + HFSX_VH_OFFSET;
+	sig = hfs_be16(vh + 0);
+	ver = hfs_be16(vh + 2);
+	attr = hfs_be32(vh + 4);
+	jinfo = hfs_be32(vh + 12);
+	bsize = hfs_be32(vh + 40);
+	total_blocks = hfs_be32(vh + 44);
+
+	if (sig != HFSX_SIG_WORD || ver != HFSX_VERSION) {
+		return 0;
+	}
+	if (bsize != HFSX_BLOCK_SIZE) {
+		return 0;
+	}
+	if (total_blocks == 0 || total_blocks > HFSX_MAX_UFS_VAR_BLOCKS) {
+		return 0;
+	}
+	if (require_journal) {
+		if ((attr & HFSX_VOL_JOURNALED_MASK) == 0) {
+			return 0;
+		}
+		if (jinfo == 0 || jinfo >= total_blocks) {
+			return 0;
+		}
+	}
+	return 1;
+}
+
+static int
+is_var_store_argv0(const char *arg0)
+{
+	size_t n;
+
+	if (arg0 == NULL) {
+		return 0;
+	}
+	if (strcmp(arg0, "var_store") == 0) {
+		return 1;
+	}
+	n = strlen(arg0);
+	return n >= 10 && strcmp(arg0 + n - 10, "/var_store") == 0;
+}
+/* HFS_INIT_LOGIC_END */
+
 static int checks, failures;
+static int var_hfs_active;
 
 /* Where this program's own image is mounted ("" when it is the root itself). */
 static const char *base = "";
@@ -1101,71 +1239,388 @@ read_whole(const char *path, char *buf, size_t size)
 }
 
 static void
+mini_sync(void)
+{
+	(void)mini_syscall(MINI_SYS_SYNC, 0, 0, 0, 0, 0, 0);
+}
+
+static int
+run_tool(char *const argv[])
+{
+	static char *const tool_envp[] = {
+		"PATH=/System/Library/Filesystems/hfs.fs:/var/jb/usr/sbin:/var/jb/usr/bin:/sbin:/bin:/usr/sbin:/usr/bin",
+		"HOME=/var/root",
+		NULL,
+	};
+	int status = 0;
+	pid_t pid = fork();
+
+	if (pid == 0) {
+		execve(argv[0], argv, tool_envp);
+		printf("  %s: execve failed: %s\n", argv[0], strerror(errno));
+		_exit(127);
+	}
+	if (pid < 0 || wait4(pid, &status, 0, NULL) != pid) {
+		printf("  %s: wait4 failed: %s\n", argv[0], strerror(errno));
+		return -1;
+	}
+	if (!WIFEXITED(status)) {
+		printf("  %s: killed by signal %d\n", argv[0], WTERMSIG(status));
+		return -1;
+	}
+	return WEXITSTATUS(status);
+}
+
+static void
+clean_dir_contents(const char *dir)
+{
+	char dbuf[4096];
+	off_t pos = 0;
+	int dfd = open(dir, O_RDONLY | O_DIRECTORY, 0);
+	ssize_t n;
+
+	if (dfd < 0) {
+		return;
+	}
+	while ((n = getdirentries(dfd, dbuf, sizeof(dbuf), &pos)) > 0) {
+		ssize_t off = 0;
+		while (off < n) {
+			struct dirent *de = (struct dirent *)(void *)(dbuf + off);
+			size_t dlen, nlen;
+			char child[512];
+
+			if (de->d_reclen == 0) {
+				break;
+			}
+			off += de->d_reclen;
+			if (de->d_name[0] == '.' &&
+			    (de->d_name[1] == '\0' || (de->d_name[1] == '.' && de->d_name[2] == '\0'))) {
+				continue;
+			}
+			dlen = strlen(dir);
+			nlen = strlen(de->d_name);
+			if (dlen + 1 + nlen >= sizeof(child)) {
+				continue;
+			}
+			memcpy(child, dir, dlen);
+			child[dlen] = '/';
+			memcpy(child + dlen + 1, de->d_name, nlen + 1);
+			rw_rm_rf(child, 0);
+		}
+	}
+	close(dfd);
+}
+
+static int
+probe_ufs_var_hfs_header(int require_journal)
+{
+	static uint8_t blk0[HFSX_BLOCK_SIZE];
+	int fd;
+	ssize_t n;
+
+	memset(blk0, 0, sizeof(blk0));
+	fd = open("/dev/rufs_var", O_RDONLY, 0);
+	if (fd < 0) {
+		printf("  var_fs=hfs: open(/dev/rufs_var): %s\n", strerror(errno));
+		return -1;
+	}
+	n = pread(fd, blk0, sizeof(blk0), 0);
+	close(fd);
+	if (n != (ssize_t)sizeof(blk0)) {
+		printf("  var_fs=hfs: pread(/dev/rufs_var, 4096): %ld (%s)\n", (long)n, strerror(errno));
+		return -1;
+	}
+	return hfs_header_is_valid(blk0, sizeof(blk0), require_journal);
+}
+
+static int
+mount_ufs_var_hfs(void)
+{
+	struct user_hfs_mount_args args;
+
+	memset(&args, 0, sizeof(args));
+	args.fspec = "/dev/ufs_var";
+	args.hfs_uid = 0;
+	args.hfs_gid = 0;
+	args.hfs_mask = 0755;
+	args.flags = 0;
+	if (mount("hfs", "/private/var", MNT_NOATIME, &args) == 0) {
+		return 1;
+	}
+	printf("  var_fs=hfs: mount(/dev/ufs_var -> /private/var): %s\n", strerror(errno));
+	return 0;
+}
+
+static int
+var_fs_hfs_try_mount(int *freshly_formatted_out)
+{
+	static const char newfs_path[] = "/System/Library/Filesystems/hfs.fs/newfs_hfs";
+	static const char fsck_path[] = "/System/Library/Filesystems/hfs.fs/fsck_hfs";
+	const char *vfs = boot_arg("var_fs");
+	uint32_t ready = 0;
+	size_t rlen = sizeof(ready);
+	struct stat st;
+	int valid, rc;
+
+	*freshly_formatted_out = 0;
+	if (vfs == NULL || strcmp(vfs, "hfs") != 0) {
+		return 0;
+	}
+	printf("  var_fs=hfs: opt-in native HFSX+Journal /private/var requested\n");
+	if (sysctlbyname("kern.redwood.ufs_var_ready", &ready, &rlen, NULL, 0) != 0 || ready == 0) {
+		printf("  var_fs=hfs: kern.redwood.ufs_var_ready=%u -> fallback to ramfs\n", ready);
+		return 0;
+	}
+	if (stat("/dev/ufs_var", &st) != 0 || stat("/dev/rufs_var", &st) != 0) {
+		printf("  var_fs=hfs: /dev/[r]ufs_var missing -> fallback to ramfs\n");
+		return 0;
+	}
+
+	valid = probe_ufs_var_hfs_header(1);
+	if (valid < 0) {
+		printf("  var_fs=hfs: probe I/O error -> fallback to ramfs\n");
+		return 0;
+	}
+	if (valid == 0) {
+		char *newfs_argv[] = {
+			(char *)newfs_path,
+			(char *)"-s",
+			(char *)"-J",
+			(char *)"8M",
+			(char *)"-b",
+			(char *)"4096",
+			(char *)"-v",
+			(char *)"Data",
+			(char *)"/dev/rufs_var",
+			NULL,
+		};
+
+		if (stat(newfs_path, &st) != 0) {
+			printf("  var_fs=hfs: %s missing -> fallback to ramfs\n", newfs_path);
+			return 0;
+		}
+		printf("  var_fs=hfs: no valid HFSX+Journal volume on /dev/rufs_var -> formatting 5.5 GiB HFSX (-s -J 8M -b 4096)\n");
+		rc = run_tool(newfs_argv);
+		if (rc != 0) {
+			printf("  var_fs=hfs: newfs_hfs exited %d -> fallback to ramfs\n", rc);
+			return 0;
+		}
+		if (probe_ufs_var_hfs_header(1) != 1) {
+			printf("  var_fs=hfs: post-format HFSX header check failed -> fallback to ramfs\n");
+			return 0;
+		}
+		*freshly_formatted_out = 1;
+		printf("  var_fs=hfs: newfs_hfs succeeded and verified ('HX' v5 4096B journaled)\n");
+	} else {
+		printf("  var_fs=hfs: existing HFSX+Journal volume verified on /dev/rufs_var\n");
+	}
+
+	if (mount_ufs_var_hfs()) {
+		return 1;
+	}
+	if (!*freshly_formatted_out && stat(fsck_path, &st) == 0) {
+		char *fsck_argv[] = {
+			(char *)fsck_path,
+			(char *)"-fy",
+			(char *)"/dev/rufs_var",
+			NULL,
+		};
+
+		printf("  var_fs=hfs: mount failed on existing volume -> running fsck_hfs -fy once\n");
+		rc = run_tool(fsck_argv);
+		printf("  var_fs=hfs: fsck_hfs exited %d\n", rc);
+		if (mount_ufs_var_hfs()) {
+			return 1;
+		}
+	}
+	printf("  var_fs=hfs: mount failed -> falling back cleanly to ramfs + var_store\n");
+	return 0;
+}
+
+/*
+ * Standby replacement for /redwood/bin/var_store when /private/var is native HFSX+Journal.
+ * Never opens the legacy var_store block/raw device and never arms the shutdown save
+ * handshake sysctl, so the [6, 14 GiB) archive remains strictly untouched while orderly
+ * shutdown still latches the panel dark and flushes HFS buffers in < 10 ms.
+ */
+static int
+var_store_hfs_standby(void)
+{
+	uint32_t mask = (1u << (MINI_SIGTERM - 1)) | (1u << (MINI_SIGINT - 1));
+	struct mini_kevent chg[2];
+	int kq;
+
+	printf("var_store[hfs-standby]: /private/var is native HFSX on /dev/ufs_var; [6, 14 GiB) archive untouched\n");
+	if (mini_syscall(MINI_SYS_SIGPROCMASK, MINI_SIG_BLOCK, (long)&mask, 0, 0, 0, 0) < 0) {
+		return 0;
+	}
+	kq = (int)mini_syscall(MINI_SYS_KQUEUE, 0, 0, 0, 0, 0, 0);
+	if (kq < 0) {
+		return 0;
+	}
+	memset(chg, 0, sizeof(chg));
+	chg[0].ident = MINI_SIGTERM;
+	chg[0].filter = MINI_EVFILT_SIGNAL;
+	chg[0].flags = MINI_EV_ADD | MINI_EV_ENABLE | MINI_EV_CLEAR;
+	chg[1].ident = MINI_SIGINT;
+	chg[1].filter = MINI_EVFILT_SIGNAL;
+	chg[1].flags = MINI_EV_ADD | MINI_EV_ENABLE | MINI_EV_CLEAR;
+	if (mini_syscall(MINI_SYS_KEVENT, kq, (long)chg, 2, 0, 0, 0) < 0) {
+		close(kq);
+		return 0;
+	}
+	for (;;) {
+		struct mini_kevent ev;
+		long n = mini_syscall(MINI_SYS_KEVENT, kq, 0, 0, (long)&ev, 1, 0);
+
+		if (n > 0 && ev.filter == MINI_EVFILT_SIGNAL) {
+			if (ev.ident == MINI_SIGTERM) {
+				int one = 1, zero = 0;
+
+				if (sysctlbyname("hw.nx789j_shutdown_blank", NULL, NULL, &one, sizeof(one)) != 0) {
+					(void)sysctlbyname("hw.nx789j_panel_power", NULL, NULL, &zero, sizeof(zero));
+				}
+			}
+			mini_sync();
+			printf("var_store[hfs-standby]: signal %llu -> sync complete, exiting\n",
+			    (unsigned long long)ev.ident);
+			close(kq);
+			return 0;
+		}
+		if (n < 0 && errno != 4 /* EINTR */) {
+			break;
+		}
+	}
+	close(kq);
+	return 0;
+}
+
+static void
 mount_writable(void)
 {
 	static char skeleton[16384];
+	static const char hfs_migrated_marker[] = "/private/var/.redwood_hfs_migrated";
 	static const char *const markers[] = { "/private/var/db/diagnostics/.migrated",
 		                               "/private/var/db/diagnostics/timesync/.migrated", "/private/var/db/uuidtext/.migrated" };
+	static const char *const hfs_transient_dirs[] = {
+		"/private/var/run",
+		"/private/var/tmp",
+		"/private/var/jb/var/run",
+		"/private/var/jb/tmp",
+	};
 	int ok, fd, made = 0, files = 0;
+	int hfs_fresh = 0, hfs_first_boot = 0;
 	const char *jb;
 	struct stat st;
 
 	printf("\n-- writable filesystem --\n");
-	ok = mount("ramfs", "/private/var", 0, NULL) == 0;
-	if (!ok) {
-		printf("  mount: %s\n", strerror(errno));
-	}
-	check(ok, "mount a memory filesystem on /private/var");
-
-	/* the directories of the data volume, as listed in the template that ships with iOS (ios165/mkvarskel.py) */
-	read_whole(in_image("/etc/var.skel"), skeleton, sizeof(skeleton));
-	for (char *line = skeleton; ok && *line;) {
-		char *end = strchr(line, '\n'), *f[6];
-		int count;
-
-		if (end) {
-			*end = 0;
+	var_hfs_active = var_fs_hfs_try_mount(&hfs_fresh);
+	if (var_hfs_active) {
+		ok = 1;
+		check(1, "mount native HFSX+Journal /dev/ufs_var on /private/var (var_fs=hfs)");
+		hfs_first_boot = hfs_fresh || (stat(hfs_migrated_marker, &st) != 0);
+	} else {
+		ok = mount("ramfs", "/private/var", 0, NULL) == 0;
+		if (!ok) {
+			printf("  mount: %s\n", strerror(errno));
 		}
-		count = split_tabs(line, f, 6);
-		if (count == 5 && f[0][0] == 'd') {
-			int mode = (int)parse_number(f[1], 8);
+		check(ok, "mount a memory filesystem on /private/var");
+	}
 
-			/* (one that is there already is not a failure: a template with a directory twice once
-			 * stopped every line after it, and none of the files of ours were made) */
-			ok = (mkdir(f[4], mode) == 0 || errno == EEXIST) && chmod(f[4], mode) == 0 &&
-			    chown(f[4], (int)parse_number(f[2], 10), (int)parse_number(f[3], 10)) == 0;
-			if (!ok) {
-				printf("  %s: %s\n", f[4], strerror(errno));
+	if (var_hfs_active && !hfs_first_boot) {
+		printf("  var_fs=hfs: persistent volume already migrated; cleaning transient dirs and verifying base dirs\n");
+		for (unsigned i = 0; i < sizeof(hfs_transient_dirs) / sizeof(hfs_transient_dirs[0]); i++) {
+			clean_dir_contents(hfs_transient_dirs[i]);
+		}
+		/* Ensure required base skeleton directories exist without clobbering user data */
+		read_whole(in_image("/etc/var.skel"), skeleton, sizeof(skeleton));
+		for (char *line = skeleton; ok && *line;) {
+			char *end = strchr(line, '\n'), *f[6];
+			int count;
+
+			if (end) {
+				*end = 0;
 			}
-			made++;
-		} else if (count == 3 && f[0][0] == 'l') {
-			symlink(f[1], f[2]);
-		} else if (count == 6 && f[0][0] == 'f') {
-			/* a file of ours to start with (build.sh: the var/ directory): mode, owner, group, path, source in the image */
-			if (!copy_file(in_image(f[5]), f[4], (int)parse_number(f[1], 8), (int)parse_number(f[2], 10),
-			    (int)parse_number(f[3], 10))) {
-				printf("  %s: %s\n", f[4], strerror(errno));
+			count = split_tabs(line, f, 6);
+			if (count == 5 && f[0][0] == 'd') {
+				int mode = (int)parse_number(f[1], 8);
+
+				if (mkdir(f[4], mode) == 0) {
+					(void)chmod(f[4], mode);
+					(void)chown(f[4], (int)parse_number(f[2], 10), (int)parse_number(f[3], 10));
+				}
+				made++;
+			} else if (count == 3 && f[0][0] == 'l') {
+				if (lstat(f[2], &st) != 0) {
+					(void)symlink(f[1], f[2]);
+				}
 			}
-			files++;
+			if (!end) {
+				break;
+			}
+			line = end + 1;
 		}
-		if (!end) {
-			break;
+		for (unsigned i = 0; ok && i < sizeof(markers) / sizeof(markers[0]); i++) {
+			if (stat(markers[i], &st) != 0) {
+				fd = open(markers[i], O_WRONLY | O_CREAT, 0644);
+				if (fd >= 0) {
+					(void)chown(markers[i], 272, 272);
+					close(fd);
+				}
+			}
 		}
-		line = end + 1;
-	}
-	/*
-	 * logd takes a log directory without this marker for one left by an
-	 * older system, to be converted by logd_helper; these are brand new.
-	 */
-	for (unsigned i = 0; ok && i < sizeof(markers) / sizeof(markers[0]); i++) {
-		fd = open(markers[i], O_WRONLY | O_CREAT, 0644);
-		ok = fd >= 0 && chown(markers[i], 272, 272) == 0;
-		close(fd);
-	}
-	printf("  %d directories, %d files\n", made, files);
-	check(ok && made > 50, "create the directories of the data volume");
-	if (ok) {
-		var_pack();
+		check(ok && made > 50, "verify persistent data volume skeleton");
+	} else {
+		/* the directories of the data volume, as listed in the template that ships with iOS (ios165/mkvarskel.py) */
+		read_whole(in_image("/etc/var.skel"), skeleton, sizeof(skeleton));
+		for (char *line = skeleton; ok && *line;) {
+			char *end = strchr(line, '\n'), *f[6];
+			int count;
+
+			if (end) {
+				*end = 0;
+			}
+			count = split_tabs(line, f, 6);
+			if (count == 5 && f[0][0] == 'd') {
+				int mode = (int)parse_number(f[1], 8);
+
+				/* (one that is there already is not a failure: a template with a directory twice once
+				 * stopped every line after it, and none of the files of ours were made) */
+				ok = (mkdir(f[4], mode) == 0 || errno == EEXIST) && chmod(f[4], mode) == 0 &&
+				    chown(f[4], (int)parse_number(f[2], 10), (int)parse_number(f[3], 10)) == 0;
+				if (!ok) {
+					printf("  %s: %s\n", f[4], strerror(errno));
+				}
+				made++;
+			} else if (count == 3 && f[0][0] == 'l') {
+				symlink(f[1], f[2]);
+			} else if (count == 6 && f[0][0] == 'f') {
+				/* a file of ours to start with (build.sh: the var/ directory): mode, owner, group, path, source in the image */
+				if (!copy_file(in_image(f[5]), f[4], (int)parse_number(f[1], 8), (int)parse_number(f[2], 10),
+				    (int)parse_number(f[3], 10))) {
+					printf("  %s: %s\n", f[4], strerror(errno));
+				}
+				files++;
+			}
+			if (!end) {
+				break;
+			}
+			line = end + 1;
+		}
+		/*
+		 * logd takes a log directory without this marker for one left by an
+		 * older system, to be converted by logd_helper; these are brand new.
+		 */
+		for (unsigned i = 0; ok && i < sizeof(markers) / sizeof(markers[0]); i++) {
+			fd = open(markers[i], O_WRONLY | O_CREAT, 0644);
+			ok = fd >= 0 && chown(markers[i], 272, 272) == 0;
+			close(fd);
+		}
+		printf("  %d directories, %d files\n", made, files);
+		check(ok && made > 50, "create the directories of the data volume");
+		if (ok) {
+			var_pack();
+		}
 	}
 
 	/*
@@ -1247,76 +1702,141 @@ mount_writable(void)
 	jb = stat("/jb", &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR ? "/jb" :
 	    stat("/private/preboot/jb", &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR ? "/private/preboot/jb" : NULL;
 	if (ok && jb != NULL) {
-		const char *to = "/private/var/jb";
-		int dirs = 0, entries = 0, grafted, users = 0;
+		if (var_hfs_active && stat("/private/var/jb", &st) == 0) {
+			int users = 0;
 
-		/*
-		 * With the root on the flash, the prefix's writable copy goes into a memory filesystem of its own
-		 * on the boot volume's jb-rw, as procursus, and /var/jb is a link to it: where /var/jb leads on
-		 * an iPhone with a rootless jailbreak, into /private/preboot. LaunchServices registers an
-		 * application from there, and from /private/var not at all -- everything a package put in
-		 * /var/jb/Applications was "Unable to register", with nothing on the files even looked at.
-		 */
-		if (strcmp(jb, "/private/preboot/jb") == 0 && stat("/private/preboot/jb-rw", &st) == 0) {
-			if (mount("ramfs", "/private/preboot/jb-rw", 0, NULL) == 0 &&
-			    symlink("/private/preboot/jb-rw/procursus", "/private/var/jb") == 0) {
-				to = "/private/preboot/jb-rw/procursus";
-			} else {
-				printf("  the prefix on /private/preboot/jb-rw: %s\n", strerror(errno));
-			}
-		}
-		grafted = graft_tree(jb, to, 1, &dirs, &entries);
-
-		/*
-		 * All of it belongs to root, as it does on a phone, but for the user's corner of it: an
-		 * application of the prefix runs as mobile and keeps its data there (Sileo's database).
-		 */
-		static const char *const mobiles[] = { "/private/var/jb/var/mobile", "/private/var/jb/var/mobile/Library",
-			                               "/private/var/jb/var/mobile/Library/Caches",
-			                               "/private/var/jb/var/mobile/Library/Preferences",
-			                               "/private/var/jb/var/mobile/Documents",
-			                               /*
-			                                * Sileo keeps the indexes of its repositories apart from
-			                                * apt's own (it runs apt with -oDir::State::lists=
-			                                * sileolists/), and it is mobile who writes them.
-			                                */
-			                               "/private/var/jb/var/lib/apt/sileolists",
-			                               "/private/var/jb/var/lib/apt/sileolists/partial" };
-
-		for (unsigned i = 0; i < sizeof(mobiles) / sizeof(mobiles[0]); i++) {
-			mkdir(mobiles[i], 0755);
-			grafted = chown(mobiles[i], 501, 501) == 0 && grafted;
-		}
-		grafted = own_tree("/private/var/jb/var/mobile", 501) && grafted;
-		/*
-		 * The prefix's own user database. Its programs do not ask iOS who a user is: they are
-		 * built against libiosexec, which carries an ie_getpwnam of its own and reads
-		 * /var/jb/etc/pwd.db -- a Berkeley database that pwd_mkdb makes from master.passwd and
-		 * that the bootstrap does not ship, only the text it is made from. Without it every
-		 * program of the prefix answers "no such user": an sshd from here refused every login
-		 * with "Invalid user root" while iOS's own /bin/ps resolved users perfectly -- and the
-		 * asymmetry is exactly this, not anything about iOS's own database or the launchd domain
-		 * its server sits in, because a program of the prefix never asks iOS at all. The
-		 * writable copy of the prefix is new at every boot, so the database is made at every
-		 * boot; it takes milliseconds.
-		 */
-		if (stat("/private/var/jb/usr/sbin/pwd_mkdb", &st) == 0) {
-			char *argv[] = { "/var/jb/usr/sbin/pwd_mkdb", "-p", "/var/jb/etc/master.passwd", NULL };
-			char *envp[] = { "PATH=/var/jb/usr/sbin:/var/jb/usr/bin:/usr/bin:/bin", NULL };
-			int status = 0;
-			pid_t pid = fork();
-
-			if (pid == 0) {
-				execve(argv[0], argv, envp);
-				_exit(127);
-			}
-			if (pid > 0 && wait4(pid, &status, 0, NULL) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+			if (stat("/private/var/jb/etc/pwd.db", &st) != 0 &&
+			    stat("/private/var/jb/usr/sbin/pwd_mkdb", &st) == 0) {
+				char *pargv[] = {
+					(char *)"/var/jb/usr/sbin/pwd_mkdb",
+					(char *)"-p",
+					(char *)"/var/jb/etc/master.passwd",
+					NULL,
+				};
+				if (run_tool(pargv) == 0) {
+					users = 1;
+				}
+			} else if (stat("/private/var/jb/etc/pwd.db", &st) == 0) {
 				users = 1;
 			}
+			printf("  /var/jb persistent on HFSX%s\n", users ? " (pwd.db ready)" : "");
+			check(1, "preserve persistent /var/jb prefix on HFSX");
+		} else {
+			const char *to = "/private/var/jb";
+			int dirs = 0, entries = 0, grafted, users = 0;
+
+			/*
+			 * With the root on the flash, the prefix's writable copy goes into a memory filesystem of its own
+			 * on the boot volume's jb-rw, as procursus, and /var/jb is a link to it: where /var/jb leads on
+			 * an iPhone with a rootless jailbreak, into /private/preboot. LaunchServices registers an
+			 * application from there, and from /private/var not at all -- everything a package put in
+			 * /var/jb/Applications was "Unable to register", with nothing on the files even looked at.
+			 */
+			if (strcmp(jb, "/private/preboot/jb") == 0 && stat("/private/preboot/jb-rw", &st) == 0) {
+				if (mount("ramfs", "/private/preboot/jb-rw", 0, NULL) == 0 &&
+				    symlink("/private/preboot/jb-rw/procursus", "/private/var/jb") == 0) {
+					to = "/private/preboot/jb-rw/procursus";
+				} else {
+					printf("  the prefix on /private/preboot/jb-rw: %s\n", strerror(errno));
+				}
+			}
+			grafted = graft_tree(jb, to, 1, &dirs, &entries);
+
+			/*
+			 * All of it belongs to root, as it does on a phone, but for the user's corner of it: an
+			 * application of the prefix runs as mobile and keeps its data there (Sileo's database).
+			 */
+			static const char *const mobiles[] = { "/private/var/jb/var/mobile", "/private/var/jb/var/mobile/Library",
+				                               "/private/var/jb/var/mobile/Library/Caches",
+				                               "/private/var/jb/var/mobile/Library/Preferences",
+				                               "/private/var/jb/var/mobile/Documents",
+				                               /*
+				                                * Sileo keeps the indexes of its repositories apart from
+				                                * apt's own (it runs apt with -oDir::State::lists=
+				                                * sileolists/), and it is mobile who writes them.
+				                                */
+				                               "/private/var/jb/var/lib/apt/sileolists",
+				                               "/private/var/jb/var/lib/apt/sileolists/partial" };
+
+			for (unsigned i = 0; i < sizeof(mobiles) / sizeof(mobiles[0]); i++) {
+				mkdir(mobiles[i], 0755);
+				grafted = chown(mobiles[i], 501, 501) == 0 && grafted;
+			}
+			grafted = own_tree("/private/var/jb/var/mobile", 501) && grafted;
+			/*
+			 * The prefix's own user database. Its programs do not ask iOS who a user is: they are
+			 * built against libiosexec, which carries an ie_getpwnam of its own and reads
+			 * /var/jb/etc/pwd.db -- a Berkeley database that pwd_mkdb makes from master.passwd and
+			 * that the bootstrap does not ship, only the text it is made from.
+			 */
+			if (stat("/private/var/jb/usr/sbin/pwd_mkdb", &st) == 0) {
+				char *pargv[] = {
+					(char *)"/var/jb/usr/sbin/pwd_mkdb",
+					(char *)"-p",
+					(char *)"/var/jb/etc/master.passwd",
+					NULL,
+				};
+				if (run_tool(pargv) == 0) {
+					users = 1;
+				}
+			}
+			printf("  /var/jb from %s, in %s: %d directories, %d files and links%s\n", jb, to, dirs, entries,
+			    users ? ", users resolvable" : "");
+			check(grafted, "graft the package manager's prefix onto the data volume");
 		}
-		printf("  /var/jb from %s, in %s: %d directories, %d files and links%s\n", jb, to, dirs, entries,
-		    users ? ", users resolvable" : "");
-		check(grafted, "graft the package manager's prefix onto the data volume");
+	}
+
+	if (var_hfs_active) {
+		if (hfs_first_boot) {
+			const char *vs = boot_arg("var_store");
+
+			if (vs != NULL && strcmp(vs, "1") == 0 &&
+			    stat("/private/preboot/redwood/bin/var_store", &st) == 0) {
+				char *load_argv[] = {
+					(char *)"/private/preboot/redwood/bin/var_store",
+					(char *)"load",
+					NULL,
+				};
+				int rc;
+
+				printf("  var_fs=hfs: one-time lossless migration from [6, 14 GiB) var_store (read-only)\n");
+				rc = run_tool(load_argv);
+				printf("  var_fs=hfs: var_store load exited %d\n", rc);
+			}
+			mini_sync();
+			fd = open(hfs_migrated_marker, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+			if (fd >= 0) {
+				static const char stamp[] = "hfsx-s2-t117\n";
+				(void)write(fd, stamp, sizeof(stamp) - 1);
+				(void)fsync(fd);
+				close(fd);
+			}
+			mini_sync();
+		}
+		/*
+		 * Redirect /redwood/bin/var_store in the writable ramfs hot-overlay to this init binary
+		 * (/redwood/sbin/init) so launchd's com.redwood.varstore enters HFS standby mode
+		 * (< 10 ms SIGTERM blank+sync) and NEVER writes to the [6, 14 GiB) legacy archive.
+		 */
+		{
+			const char *self_init =
+			    stat("/redwood/sbin/init", &st) == 0 ? "/redwood/sbin/init" :
+			    stat("/private/preboot/redwood/sbin/init", &st) == 0 ? "/private/preboot/redwood/sbin/init" : NULL;
+
+			if (stat("/redwood/bin", &st) == 0 && self_init != NULL) {
+				(void)unlink("/redwood/bin/var_store");
+				if (symlink(self_init, "/redwood/bin/var_store") == 0) {
+					printf("  var_fs=hfs: armed HFS standby wrapper on /redwood/bin/var_store -> %s ([6, 14 GiB) untouched)\n",
+					    self_init);
+				} else {
+					printf("  var_fs=hfs: WARNING: symlink /redwood/bin/var_store -> %s failed: %s\n",
+					    self_init, strerror(errno));
+				}
+			} else {
+				printf("  var_fs=hfs: WARNING: cannot arm HFS standby wrapper (self_init=%s)\n",
+				    self_init ? self_init : "missing");
+			}
+		}
 	}
 }
 
@@ -1338,6 +1858,10 @@ restore_var(void)
 	int status = 0;
 	pid_t pid;
 
+	if (var_hfs_active) {
+		printf("\n-- the data volume is native HFSX+Journal (/dev/ufs_var): skipping ramfs var_store load --\n");
+		return;
+	}
 	if (wanted == NULL || strcmp(wanted, "1") != 0) {
 		return;
 	}
@@ -1778,8 +2302,21 @@ main(int argc, char **argv, char **envp)
 	if (argc > 0 && strncmp(argv[0], "/redwood/", 9) == 0) {
 		base = "/redwood";
 	}
-	/* Not process 1: a command runner, "init FILE" (this is how a launchd job runs a list of commands). */
+	/* Not process 1: either HFS-mode var_store standby wrapper or command runner ("init FILE"). */
 	if (getpid() != 1) {
+		if (argc > 0 && is_var_store_argv0(argv[0])) {
+			if (argc > 1 && strcmp(argv[1], "watch") == 0) {
+				return var_store_hfs_standby();
+			}
+			if (argc > 1 && (strcmp(argv[1], "save") == 0 || strcmp(argv[1], "erase") == 0)) {
+				printf("var_store[hfs-standby]: refusing '%s' while /private/var is native HFSX ([6, 14 GiB) archive is read-only)\n",
+				    argv[1]);
+				return 0;
+			}
+			execve("/private/preboot/redwood/bin/var_store", argv, envp);
+			printf("var_store[hfs-standby]: execve fallback failed: %s\n", strerror(errno));
+			return 1;
+		}
 		if (argc > 1) {
 			run_rc(argv[1]);
 		}
@@ -1801,6 +2338,10 @@ main(int argc, char **argv, char **envp)
 	sync_gpu_build_icon_cache();
 	test_files();
 	test_writable();
+	if (var_hfs_active) {
+		rw_rm_rf("/tmp/t", 0);
+		mini_sync();
+	}
 	test_memory();
 	test_processes();
 	test_dynamic();

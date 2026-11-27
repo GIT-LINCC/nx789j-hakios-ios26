@@ -656,6 +656,23 @@ redwood_bt_patch_nvm_blob(uint8_t *buf, size_t size, uint8_t qca_baud_code,
 			}
 			info.new_ds_flags = d[0];
 			info.patched_ds_tag = true;
+		} else if (tag_id == QCA_EDL_TAG_ID_ELNA_ANT) {
+			info.has_tag86 = true;
+			if (tag_len >= 2u) {
+				info.tag86_b0 = d[0];
+				info.tag86_b1 = d[1];
+			}
+		} else if (tag_id == QCA_EDL_TAG_ID_RFFE_CTL) {
+			info.has_tag222 = true;
+			if (tag_len > 44u) {
+				info.tag222_en = d[44];
+			}
+		} else if (tag_id == QCA_EDL_TAG_ID_RFFE_SEQ) {
+			info.has_tag267 = true;
+			info.tag267_len = tag_len;
+			if (tag_len >= 14u) {
+				info.tag267_op0 = (uint16_t)(((uint16_t)d[12] << 8) | (uint16_t)d[13]);
+			}
 		}
 		idx += 12u + (uint32_t)tag_len;
 	}
@@ -718,6 +735,96 @@ redwood_bt_format_fw_names(const char *stem, uint8_t rom_ver_byte, uint16_t boar
 	}
 	if (nvm_def_out != NULL && nvm_def_cap > 0) {
 		snprintf(nvm_def_out, nvm_def_cap, "%sbtnv%02x.bin", s, (unsigned)rom_ver_byte);
+	}
+}
+
+/*
+ * Validate an explicit NVM filename extension override (from boot-arg
+ * nx789j_bt_nvm=<ext> or sysctl hw.nx789j_bt_nvm): 1..8 lowercase ASCII
+ * alphanumeric characters (e.g. "b24", "b2d", "b2e", "bin"), zero path chars.
+ */
+static bool
+redwood_bt_nvm_ext_valid(const char *ext)
+{
+	if (ext == NULL || ext[0] == '\0') {
+		return false;
+	}
+	size_t n = 0;
+	while (ext[n] != '\0') {
+		char c = ext[n];
+		bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+		if (!ok || n >= 8u) {
+			return false;
+		}
+		n++;
+	}
+	return n >= 1u;
+}
+
+/*
+ * Select primary & fallback QCA NVM filenames for Stage 2 bring-up:
+ *   1. Valid explicit override ext (e.g. "b24", "b2d", "b2e", "bin") ->
+ *        primary = "<stem>btnv<rv>.<ext>", fallback = "<stem>btnv<rv>.bin"
+ *        (empty fallback when ext is already "bin").
+ *   2. Controller-reported valid OTP board_id (bid != 0 && bid != 0xffff) ->
+ *        primary = "<stem>btnv<rv>.b<bid>", fallback = "<stem>btnv<rv>.bin".
+ *   3. Peach/Ganges 2.0 (soc_id == 0x40210200, rom_ver_byte == 0x20, stem == "gng")
+ *      with unprogrammed OTP board_id (0x0000/0xffff, verified on NX789J where
+ *      ath12k QMI also reports board_id=0xff):
+ *      gngbtnv20.bin is a QRD eval-board outlier (Tag 222[44]=0x00, Tag 86=01 02,
+ *      Tag 267=42af...) causing ~35-45 dB RF attenuation (-91..-106 dBm BLE,
+ *      2/174 Classic inquiries). 18/21 production board NVMs (b11, b24..b2c,
+ *      b2f..b33, b3a..b3d) AND brhbtnv20.bin share the identical SM8750
+ *      smartphone RF/eLNA/RFFE table (Tag 86=03 01, Tag 222[44]=0x01, Tag 267=440a...).
+ *        primary = "gngbtnv20.b24", fallback = "gngbtnv20.bin".
+ *   4. All other SoCs/ROMs ->
+ *        primary = "<stem>btnv<rv>.bin", fallback = "".
+ */
+static void
+redwood_bt_select_nvm_candidates(const char *stem, uint32_t soc_id, uint8_t rom_ver_byte,
+    uint16_t board_id, const char *override_ext,
+    char *primary_out, size_t primary_cap, char *fallback_out, size_t fallback_cap)
+{
+	const char *s = (stem != NULL && stem[0] != '\0') ? stem : "gng";
+
+	if (primary_out != NULL && primary_cap > 0) {
+		primary_out[0] = '\0';
+	}
+	if (fallback_out != NULL && fallback_cap > 0) {
+		fallback_out[0] = '\0';
+	}
+	if (redwood_bt_nvm_ext_valid(override_ext)) {
+		if (primary_out != NULL && primary_cap > 0) {
+			snprintf(primary_out, primary_cap, "%sbtnv%02x.%s", s,
+			    (unsigned)rom_ver_byte, override_ext);
+		}
+		if (fallback_out != NULL && fallback_cap > 0 && strcmp(override_ext, "bin") != 0) {
+			snprintf(fallback_out, fallback_cap, "%sbtnv%02x.bin", s, (unsigned)rom_ver_byte);
+		}
+		return;
+	}
+	if (board_id != 0 && board_id != 0xffffu) {
+		if (primary_out != NULL && primary_cap > 0) {
+			snprintf(primary_out, primary_cap, "%sbtnv%02x.b%02x", s,
+			    (unsigned)rom_ver_byte, (unsigned)board_id);
+		}
+		if (fallback_out != NULL && fallback_cap > 0) {
+			snprintf(fallback_out, fallback_cap, "%sbtnv%02x.bin", s, (unsigned)rom_ver_byte);
+		}
+		return;
+	}
+	if (soc_id == 0x40210200u && rom_ver_byte == 0x20u && strcmp(s, "gng") == 0) {
+		if (primary_out != NULL && primary_cap > 0) {
+			snprintf(primary_out, primary_cap, "%sbtnv%02x.%s", s,
+			    (unsigned)rom_ver_byte, REDWOOD_BT_PEACH_PROD_NVM_EXT);
+		}
+		if (fallback_out != NULL && fallback_cap > 0) {
+			snprintf(fallback_out, fallback_cap, "%sbtnv%02x.bin", s, (unsigned)rom_ver_byte);
+		}
+		return;
+	}
+	if (primary_out != NULL && primary_cap > 0) {
+		snprintf(primary_out, primary_cap, "%sbtnv%02x.bin", s, (unsigned)rom_ver_byte);
 	}
 }
 
@@ -1226,10 +1333,14 @@ redwood_bt_filter_rx_stream(struct redwood_bt_rx_filter_state *st, uint8_t *buf,
 			}
 			continue;
 		}
-		if (st->h4_type == QCA_HCI_PKT_EVT && st->evt_idx < sizeof(st->evt_hdr)) {
-			st->evt_hdr[st->evt_idx] = b;
-		}
 		if (st->h4_type == QCA_HCI_PKT_EVT) {
+			if (st->evt_idx < sizeof(st->evt_hdr)) {
+				st->evt_hdr[st->evt_idx] = b;
+			}
+			if (st->evt_idx == 14u) {
+				st->evt_b14 = b;
+			}
+			st->evt_last = b;
 			st->evt_idx++;
 		}
 		if (st->h4_pay_rem > 0) {
@@ -1253,10 +1364,32 @@ redwood_bt_filter_rx_stream(struct redwood_bt_rx_filter_state *st, uint8_t *buf,
 				    (st->evt_hdr[0] == QCA_HCI_LE_SUB_ADV_REPORT ||
 				     st->evt_hdr[0] == QCA_HCI_LE_SUB_EXT_ADV_REPORT)) {
 					st->le_adv_evts++;
+					if (st->evt_hdr[0] == QCA_HCI_LE_SUB_ADV_REPORT && st->evt_plen >= 12u) {
+						int8_t rssi = (int8_t)st->evt_last;
+						if (rssi >= -127 && rssi <= 20) {
+							st->last_adv_rssi = rssi;
+							if (!st->has_adv_rssi || rssi > st->best_adv_rssi) {
+								st->best_adv_rssi = rssi;
+								st->has_adv_rssi = true;
+							}
+						}
+					}
 				} else if (st->evt_code == QCA_HCI_EVT_INQ_RESULT ||
 				    st->evt_code == QCA_HCI_EVT_INQ_RSSI ||
 				    st->evt_code == QCA_HCI_EVT_EXT_INQ_RESULT) {
 					st->inq_evts++;
+					if ((st->evt_code == QCA_HCI_EVT_INQ_RSSI ||
+					     st->evt_code == QCA_HCI_EVT_EXT_INQ_RESULT) &&
+					    st->evt_plen >= 15u && st->evt_hdr[0] == 1u) {
+						int8_t rssi = (int8_t)st->evt_b14;
+						if (rssi >= -127 && rssi <= 20) {
+							st->last_inq_rssi = rssi;
+							if (!st->has_inq_rssi || rssi > st->best_inq_rssi) {
+								st->best_inq_rssi = rssi;
+								st->has_inq_rssi = true;
+							}
+						}
+					}
 				} else if (st->evt_code == QCA_HCI_EVT_INQ_COMPLETE) {
 					st->inq_comp_evts++;
 				} else if (st->evt_code == QCA_HCI_EVT_HW_ERROR && st->evt_plen >= 1u) {
@@ -1882,6 +2015,9 @@ static struct {
 	bool                           ver_ok;
 	uint16_t                       board_id;
 	bool                           bid_ok;
+	uint8_t                        bid_raw[6];
+	uint32_t                       bid_raw_len;
+	char                           nvm_override[16];
 	char                           patch_name[32];
 	uint32_t                       patch_bytes;
 	uint32_t                       patch_segs;
@@ -2818,12 +2954,25 @@ bt_qca_read_version(struct redwood_bt_edl_version *out)
 }
 
 static bool BT_COLD
-bt_qca_read_board_id(uint16_t *bid_out)
+bt_qca_read_board_id(uint16_t *bid_out, uint8_t raw_out[6], uint32_t *raw_len_out)
 {
 	uint8_t sub = QCA_EDL_GET_BID_REQ_CMD;
 	uint8_t ev[64];
 	uint32_t n = bt_hci_cmd(QCA_EDL_PATCH_CMD_OPCODE, &sub, 1u, ev, sizeof(ev), 500u);
 
+	if (raw_len_out != NULL) {
+		*raw_len_out = 0;
+	}
+	if (raw_out != NULL && n > 6u) {
+		uint32_t copy = n - 6u;
+		if (copy > 6u) {
+			copy = 6u;
+		}
+		memcpy(raw_out, ev + 6u, copy);
+		if (raw_len_out != NULL) {
+			*raw_len_out = copy;
+		}
+	}
 	return redwood_bt_parse_edl_board_id(ev, n, bid_out);
 }
 
@@ -3107,12 +3256,14 @@ bt_download_nvm(const char *name, uint8_t qca_baud_code)
 		kfree_data(blob, (vm_size_t)st.size);
 		return err;
 	}
-	say("bt: sending NVM %s (%u B, tags=%u, hci %02x/%02x->%02x/%02x, ds %02x->%02x, mac_tag=%u)\n",
+	say("bt: sending NVM %s (%u B, tags=%u, hci %02x/%02x->%02x/%02x, ds %02x->%02x, mac_tag=%u, rf=86:%02x%02x,222:%u,267:%u/%04x)\n",
 	    name, st.size, ninfo.total_tags,
 	    (unsigned)ninfo.old_hci_flags, (unsigned)ninfo.old_hci_baud,
 	    (unsigned)ninfo.new_hci_flags, (unsigned)ninfo.new_hci_baud,
 	    (unsigned)ninfo.old_ds_flags, (unsigned)ninfo.new_ds_flags,
-	    ninfo.patched_bdaddr_tag ? 1u : 0u);
+	    ninfo.patched_bdaddr_tag ? 1u : 0u,
+	    (unsigned)ninfo.tag86_b0, (unsigned)ninfo.tag86_b1,
+	    (unsigned)ninfo.tag222_en, (unsigned)ninfo.tag267_len, (unsigned)ninfo.tag267_op0);
 
 	while (sent < st.size) {
 		if (__atomic_load_n(&g_bt_abort, __ATOMIC_ACQUIRE)) {
@@ -3713,19 +3864,39 @@ retry_attempt:
 	}
 	bt_sleep_ms(10u);
 
-	/* Phase 4: Read board ID + download matched NVM (.bXX -> fallback .bin) */
+	/* Phase 4: Read board ID + download matched NVM (override -> bid -> Peach prod b24 -> .bin) */
 	bt_set_phase("fw_board_id");
-	g_bt.bid_ok = bt_qca_read_board_id(&g_bt.board_id);
-	say("bt: board_id=%#04x (ok=%u)\n", (unsigned)g_bt.board_id, g_bt.bid_ok ? 1u : 0u);
+	memset(g_bt.bid_raw, 0, sizeof(g_bt.bid_raw));
+	g_bt.bid_raw_len = 0;
+	g_bt.bid_ok = bt_qca_read_board_id(&g_bt.board_id, g_bt.bid_raw, &g_bt.bid_raw_len);
+	say("bt: board_id=%#04x (ok=%u, raw=%uB:%02x %02x %02x %02x %02x)\n",
+	    (unsigned)g_bt.board_id, g_bt.bid_ok ? 1u : 0u, g_bt.bid_raw_len,
+	    (unsigned)g_bt.bid_raw[0], (unsigned)g_bt.bid_raw[1], (unsigned)g_bt.bid_raw[2],
+	    (unsigned)g_bt.bid_raw[3], (unsigned)g_bt.bid_raw[4]);
 
 	bt_set_phase("fw_nvm");
-	redwood_bt_format_fw_names("gng", g_bt.ver.rom_ver_byte, g_bt.bid_ok ? g_bt.board_id : 0u,
-	    NULL, 0, NULL, 0, name_bid, sizeof(name_bid), name_def, sizeof(name_def));
+	{
+		char nvm_ov[16];
+		nvm_ov[0] = '\0';
+		if (g_bt.nvm_override[0] != '\0') {
+			strlcpy(nvm_ov, g_bt.nvm_override, sizeof(nvm_ov));
+		} else {
+			char ba_ov[16];
+			memset(ba_ov, 0, sizeof(ba_ov));
+			if (PE_parse_boot_argn("nx789j_bt_nvm", ba_ov, sizeof(ba_ov) - 1u) &&
+			    redwood_bt_nvm_ext_valid(ba_ov)) {
+				strlcpy(nvm_ov, ba_ov, sizeof(nvm_ov));
+			}
+		}
+		redwood_bt_select_nvm_candidates("gng", g_bt.ver.soc_id, g_bt.ver.rom_ver_byte,
+		    g_bt.bid_ok ? g_bt.board_id : 0u, nvm_ov[0] != '\0' ? nvm_ov : NULL,
+		    name_bid, sizeof(name_bid), name_def, sizeof(name_def));
+	}
 	err = ENOENT;
 	if (name_bid[0] != '\0') {
 		err = bt_download_nvm(name_bid, active_baud_code);
 	}
-	if (err == ENOENT) {
+	if (err == ENOENT && name_def[0] != '\0') {
 		err = bt_download_nvm(name_def, active_baud_code);
 	}
 	if (err != 0) {
@@ -4413,17 +4584,54 @@ SYSCTL_PROC(_hw, OID_AUTO, nx789j_bt_ctl, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOC
     0, 0, sysctl_nx789j_bt_ctl, "I", "NX789J QCC2072 BT Stage 2/3 control (0=off,1=up,2=115200,3=scan,4=ro,5=force3.2M)");
 
 static int BT_COLD
+sysctl_nx789j_bt_nvm(__unused struct sysctl_oid *oidp, __unused void *arg1,
+    __unused int arg2, struct sysctl_req *req)
+{
+	char val[16];
+	int err;
+
+	lck_mtx_lock(&g_bt_lock);
+	strlcpy(val, g_bt.nvm_override[0] ? g_bt.nvm_override : "auto", sizeof(val));
+	lck_mtx_unlock(&g_bt_lock);
+
+	err = sysctl_handle_string(oidp, val, sizeof(val), req);
+	if (err != 0 || req->newptr == USER_ADDR_NULL) {
+		return err;
+	}
+	if (!hakios_soc_is_sm8750()) {
+		return ENODEV;
+	}
+	if (val[0] == '\0' || strcmp(val, "auto") == 0) {
+		lck_mtx_lock(&g_bt_lock);
+		g_bt.nvm_override[0] = '\0';
+		lck_mtx_unlock(&g_bt_lock);
+		return 0;
+	}
+	if (!redwood_bt_nvm_ext_valid(val)) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&g_bt_lock);
+	strlcpy(g_bt.nvm_override, val, sizeof(g_bt.nvm_override));
+	lck_mtx_unlock(&g_bt_lock);
+	return 0;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_bt_nvm, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_bt_nvm, "A", "NX789J QCC2072 BT NVM extension override (auto|b24|b2d|b2e|bin)");
+
+static int BT_COLD
 sysctl_nx789j_bt_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
     __unused int arg2, struct sysctl_req *req)
 {
 	static const char *const state_names[5] = { "idle", "probing", "ready", "off", "error" };
-	char buf[1024];
+	char buf[1280];
 	size_t pos = 0;
 	uint32_t supp_p = 0, ref_cnt = 0, adv_cnt = 0, inq_cnt = 0, inq_comp = 0;
 	uint32_t h4_ok = 0, h4_resync = 0;
 	uint32_t acl_tx = 0, acl_rx = 0, sco_tx = 0, sco_rx = 0, hwe_cnt = 0;
 	uint16_t ref_op = 0;
 	uint8_t ref_st = 0;
+	int adv_best = -127, adv_last = -127, inq_best = -127, inq_last = -127;
 
 	lck_mtx_lock(&g_bt_lock);
 	lck_mtx_lock(&g_h4_lock);
@@ -4437,6 +4645,14 @@ sysctl_nx789j_bt_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
 	acl_rx = g_h4_rx_filter.acl_rx_pkts;
 	sco_rx = g_h4_rx_filter.sco_rx_pkts;
 	hwe_cnt = g_h4_rx_filter.hw_err_evts;
+	if (g_h4_rx_filter.has_adv_rssi) {
+		adv_best = (int)g_h4_rx_filter.best_adv_rssi;
+		adv_last = (int)g_h4_rx_filter.last_adv_rssi;
+	}
+	if (g_h4_rx_filter.has_inq_rssi) {
+		inq_best = (int)g_h4_rx_filter.best_inq_rssi;
+		inq_last = (int)g_h4_rx_filter.last_inq_rssi;
+	}
 	h4_ok = g_h4_rx_asm.frames_ok;
 	h4_resync = g_h4_rx_asm.resync_drops;
 	acl_tx = g_h4_tx_state.acl_pkts;
@@ -4449,10 +4665,11 @@ sysctl_nx789j_bt_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
 	    "bt_en(f=%u,a=%u,o=%u,r41=%#04x,on=%u,up=%u,dn=%u,rt=%u,brk=%u) sw_ctrl=%u "
 	    "se14(map=%u,fw=%#x,p=%u,txd=%u,rxd=%u,baud=%u,os=%u,div=%u,peri=%u,fb=%u) "
 	    "chip(ok=%u,prod=%#x,soc=%#x,rom=%#x,patch=%#x,sv=%#x,rv=%02x,pq=%u,bid=%#x/%u) "
-	    "fw(part=%s,patch=%s/%uB/%us/m%u,nvm=%s/%uB/%us) "
+	    "fw(part=%s,patch=%s/%uB/%us/m%u,nvm=%s/%uB/%us,rf=86:%02x%02x/222:%u/267:%u:%04x) "
 	    "hci(rst=%u,ver=%u,rev=%#x,lmp=%u,mfg=%#06x,sub=%#x) "
 	    "bdaddr=%02x:%02x:%02x:%02x:%02x:%02x(ok=%u,def=%u,drv=%u) "
 	    "rx(tot=%u,lost=%u,ibs=%u) le(rep=%u,dev=%u) "
+	    "rssi(adv=%d/%d,inq=%d/%d) "
 	    "s3(en=%u,srv=%u,kctl=%u/%u,tx=%u/%uB,rx=%uB,vsc=%u,lp=%u,sc=%u/%u,iq=%u/%u,se=%u,adv=%u,inq=%u,h4=%u/%u,acl=%u/%u,sco=%u/%u,hwe=%u,p18=%u,ref=%u/%#x:%#x) "
 	    "shared_rails_touched=%u",
 	    st_s, g_bt.last_mode, g_bt.last_err, g_bt.phase[0] ? g_bt.phase : "idle",
@@ -4470,6 +4687,9 @@ sysctl_nx789j_bt_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
 	    g_bt.patch_name[0] ? g_bt.patch_name : "none", g_bt.patch_bytes, g_bt.patch_segs,
 	    (unsigned)g_bt.patch_dnld_mode,
 	    g_bt.nvm_name[0] ? g_bt.nvm_name : "none", g_bt.nvm_bytes, g_bt.nvm_segs,
+	    (unsigned)g_bt.nvm_info.tag86_b0, (unsigned)g_bt.nvm_info.tag86_b1,
+	    (unsigned)g_bt.nvm_info.tag222_en, (unsigned)g_bt.nvm_info.tag267_len,
+	    (unsigned)g_bt.nvm_info.tag267_op0,
 	    g_bt.hci_reset_ok ? 1u : 0u,
 	    (unsigned)g_bt.local_ver.hci_ver, (unsigned)g_bt.local_ver.hci_rev,
 	    (unsigned)g_bt.local_ver.lmp_ver, (unsigned)g_bt.local_ver.manufacturer,
@@ -4479,6 +4699,7 @@ sysctl_nx789j_bt_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
 	    g_bt.bdaddr_ok ? 1u : 0u, g_bt.bdaddr_is_default ? 1u : 0u, g_bt.bdaddr_derived ? 1u : 0u,
 	    g_bt.rx_bytes_total, g_bt.rx_lost, g_bt.rx_ibs_dropped,
 	    g_bt.le_reports, g_bt.le_devices,
+	    adv_best, adv_last, inq_best, inq_last,
 	    g_bt.s3_enabled ? 1u : 0u, __atomic_load_n(&g_bt_serving, __ATOMIC_ACQUIRE),
 	    __atomic_load_n(&g_bt_kctl_up, __ATOMIC_ACQUIRE), g_bt.s3_kctl_conns,
 	    g_bt.s3_sk_tx_pkts, g_bt.s3_sk_tx_bytes, g_bt.s3_sk_rx_bytes,

@@ -180,6 +180,21 @@
 #define QCA_EDL_TAG_ID_BD_ADDR          2u
 #define QCA_EDL_TAG_ID_HCI              17u
 #define QCA_EDL_TAG_ID_DEEP_SLEEP       27u
+#define QCA_EDL_TAG_ID_RF_CFG           85u
+#define QCA_EDL_TAG_ID_ELNA_ANT         86u
+#define QCA_EDL_TAG_ID_RFFE_CTL         222u
+#define QCA_EDL_TAG_ID_RFFE_SEQ         267u
+
+/*
+ * Production SM8750 QCC2072/WCN7851 (Peach/Ganges 2.0) consensus board NVM ext:
+ * Verified on NX789J /dev/rufs_bluetooth_b /image/: 18/21 gngbtnv20.bXX files
+ * (b11, b24..b2c, b2f..b33, b3a..b3d) AND brhbtnv20.bin share the identical
+ * production smartphone RF/eLNA/RFFE configuration (Tag 86=03 01...,
+ * Tag 222[44]=0x01, Tag 267=440a 8523 8635...), whereas gngbtnv20.bin alone
+ * is a QRD eval-board outlier (Tag 222[44]=0x00, Tag 86=01 02..., Tag 267=42af...)
+ * that attenuates RX/TX by ~35-45 dB when OTP board_id reads 0x0000.
+ */
+#define REDWOOD_BT_PEACH_PROD_NVM_EXT   "b24"
 
 #define QCA_BAUDRATE_115200             0x00u
 #define QCA_BAUDRATE_921600             0x0au
@@ -243,6 +258,9 @@ struct redwood_bt_nvm_info {
 	bool     patched_ds_tag;
 	bool     patched_bdaddr_tag;
 	bool     has_bdaddr_tag;
+	bool     has_tag86;
+	bool     has_tag222;
+	bool     has_tag267;
 	uint8_t  nvm_bdaddr_le[6];
 	uint8_t  old_hci_flags;
 	uint8_t  new_hci_flags;
@@ -250,6 +268,11 @@ struct redwood_bt_nvm_info {
 	uint8_t  new_hci_baud;
 	uint8_t  old_ds_flags;
 	uint8_t  new_ds_flags;
+	uint8_t  tag86_b0;
+	uint8_t  tag86_b1;
+	uint8_t  tag222_en;
+	uint16_t tag267_len;
+	uint16_t tag267_op0;
 };
 
 #define REDWOOD_BT_H4_MAX_FRAME         2060u
@@ -302,6 +325,8 @@ struct redwood_bt_rx_filter_state {
 	uint8_t  evt_plen;
 	uint8_t  evt_idx;
 	uint8_t  evt_hdr[8];
+	uint8_t  evt_b14;       /* HCI event param[14] (RSSI for 0x22/0x2f when Num_Responses==1) */
+	uint8_t  evt_last;      /* last payload byte of active HCI event (RSSI for 0x3e/0x02) */
 	uint32_t refused_cnt;
 	uint16_t last_refused_op;
 	uint8_t  last_refused_st;
@@ -313,6 +338,12 @@ struct redwood_bt_rx_filter_state {
 	uint32_t iso_rx_pkts;   /* RX ISO frames (0x05, LE Audio) */
 	uint32_t hw_err_evts;   /* HCI Hardware Error events (0x10) */
 	uint8_t  last_hw_err;   /* last HCI Hardware Error code */
+	bool     has_adv_rssi;
+	bool     has_inq_rssi;
+	int8_t   last_adv_rssi; /* last LE Advertising Report RSSI (dBm) */
+	int8_t   best_adv_rssi; /* strongest LE Advertising Report RSSI seen (dBm) */
+	int8_t   last_inq_rssi; /* last Classic Inquiry Result RSSI (dBm) */
+	int8_t   best_inq_rssi; /* strongest Classic Inquiry Result RSSI seen (dBm) */
 };
 
 /* ---- Kernel lifecycle hooks (wired by bt-hook-t111.patch + bt-stage3-t112.patch) ---- */

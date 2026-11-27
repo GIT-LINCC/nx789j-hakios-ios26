@@ -511,3 +511,72 @@ MiniAppleARMBacklightStart(IOService * provider)
 	    kBLValueMin, kBLValueMax, boot_v, boot_mn / 1000, boot_mn % 1000,
 	    kBLMilliNitsMin / 1000, kBLMilliNitsMid / 1000, kBLMilliNitsMax / 1000);
 }
+
+/*
+ * Single-owner CoreBrightness arbitration helpers for optional kernel ALS coupling
+ * (added at file tail to preserve 100% fuzz=0 compatibility with sensors-hook-t111.patch).
+ */
+extern "C" uint32_t MiniAppleARMBacklightGetManualSeq(void);
+extern "C" uint32_t MiniAppleARMBacklightGetCurrentDBV(void);
+extern "C" bool MiniAppleARMBacklightSetAutoMillinitsEx(uint32_t millinits, uint32_t expected_manual_seq);
+
+extern "C" uint32_t
+MiniAppleARMBacklightGetManualSeq(void)
+{
+	uint32_t seq;
+
+	if (bl.lock == NULL) {
+		return 0;
+	}
+	IOLockLock(bl.lock);
+	seq = bl.req_count;
+	IOLockUnlock(bl.lock);
+	return seq;
+}
+
+extern "C" uint32_t
+MiniAppleARMBacklightGetCurrentDBV(void)
+{
+	uint32_t v;
+
+	if (bl.lock == NULL) {
+		return hakios_dada_panel_get_brightness();
+	}
+	IOLockLock(bl.lock);
+	v = bl.applied_v != 0 ? bl.applied_v : (uint32_t) bl.last_v;
+	IOLockUnlock(bl.lock);
+	return v;
+}
+
+/*
+ * Opt-in ALS auto-brightness writer that strictly refuses to fight CoreBrightness or
+ * manual slider writes: if bl.req_count has advanced beyond expected_manual_seq, returns
+ * false so the caller latches a full-wake-cycle manual hold instead of overwriting the
+ * user's brightness after a fixed timer.
+ */
+extern "C" bool
+MiniAppleARMBacklightSetAutoMillinitsEx(uint32_t millinits, uint32_t expected_manual_seq)
+{
+	uint64_t mn, v;
+
+	if (bl.service == NULL || bl.lock == NULL || hakios_dada_panel_is_off()) {
+		return false;
+	}
+	IOLockLock(bl.lock);
+	if ((bl.applied_v == 0 && !bl.apply_pending) || bl.req_count != expected_manual_seq) {
+		IOLockUnlock(bl.lock);
+		return false;
+	}
+	mn = millinits < kBLMilliNitsMin ? kBLMilliNitsMin :
+	    millinits > kBLMilliNitsMax ? kBLMilliNitsMax : millinits;
+	v = millinits_to_dbv(mn);
+	bl.last_v = v;
+	bl.last_millinits = mn;
+	bl_schedule_apply_locked((uint32_t) v);
+	bl.service->publish(v, mn);
+	snprintf(bl.line, sizeof(bl.line), "auto_bl -> backlight: dbv=%llu (%llu.%03llu nits) mseq=%u",
+	    v, mn / 1000, mn % 1000, bl.req_count);
+	bl_log();
+	IOLockUnlock(bl.lock);
+	return true;
+}

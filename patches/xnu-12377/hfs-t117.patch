@@ -1,0 +1,115 @@
+--- a/bsd/vfs/vfs_conf.c
++++ b/bsd/vfs/vfs_conf.c
+@@ -112,6 +112,8 @@
+ extern  int apfs_mountroot(mount_t, vnode_t, vfs_context_t);
+ #endif /* APFS */
+ 
++extern  const struct vfsops hfs_vfsops;
++
+ enum fs_type_num {
+ 	FT_DEVFS = 19,
+ 	FT_SYNTHFS = 20,
+@@ -120,7 +122,8 @@
+ 	FT_BINDFS = 23,
+ 	FT_MOCKFS  = 0x6D6F636B,
+ 	FT_RAMFS   = 0x72616D66,
+-	FT_APFS    = 0x61706673
++	FT_APFS    = 0x61706673,
++	FT_HFS     = 0x68667370
+ };
+ 
+ int fstypenumstart = FT_BINDFS + 1;
+@@ -252,6 +255,25 @@
+ 	},
+ #endif /* APFS */
+ 
++	/* Apple HFSX + Journal (hfs-715.120.4, builtin for opt-in var_fs=hfs on /dev/ufs_var) */
++	{
++		.vfc_vfsops = &hfs_vfsops,
++		.vfc_name = "hfs",
++		.vfc_typenum = FT_HFS,
++		.vfc_refcount = 0,
++		.vfc_flags = MNT_LOCAL,
++		.vfc_mountroot = NULL,
++		.vfc_next = NULL,
++		.vfc_reserved1 = 0,
++		.vfc_reserved2 = 0,
++		.vfc_vfsflags = VFC_VFSLOCALARGS | VFC_VFS64BITREADY | VFC_VFSNATIVEXATTR |
++		    VFC_VFSREADDIR_EXTENDED | VFC_VFSVNOP_PAGEINV2 | VFC_VFSVNOP_PAGEOUTV2 |
++		    VFC_VFSVNOP_SECLUDE_RENAME | VFC_VFSCANMOUNTROOT,
++		.vfc_descptr = NULL,
++		.vfc_descsize = 0,
++		.vfc_sysctl = NULL
++	},
++
+ #if MOCKFS
+ 	/* If we are configured for it, mockfs should always be the last standard entry (and thus the last FS we attempt mountroot with) */
+ 	{
+@@ -365,6 +387,12 @@
+ extern const struct vnodeopv_desc apfs_vnodeop_opv_desc;
+ #endif /* APFS */
+ 
++extern const struct vnodeopv_desc hfs_vnodeop_opv_desc;
++extern const struct vnodeopv_desc hfs_specop_opv_desc;
++#if FIFO && SOCKETS
++extern const struct vnodeopv_desc hfs_fifoop_opv_desc;
++#endif
++
+ extern const struct vnodeopv_desc nullfs_vnodeop_opv_desc;
+ extern const struct vnodeopv_desc bindfs_vnodeop_opv_desc;
+ 
+@@ -400,5 +428,10 @@
+ #if APFS
+ 	&apfs_vnodeop_opv_desc,
+ #endif /* APFS */
++	&hfs_vnodeop_opv_desc,
++	&hfs_specop_opv_desc,
++#if FIFO && SOCKETS
++	&hfs_fifoop_opv_desc,
++#endif
+ 	NULL
+ };
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -216,6 +216,41 @@
+ bsd/miscfs/apfs/apfs_vfsops.c		optional apfs
+ bsd/miscfs/apfs/apfs_vnops.c		optional apfs
+ bsd/miscfs/ramfs/ramfs.c			optional ramfs
++bsd/hfs/BTree.c			standard
++bsd/hfs/BTreeAllocate.c			standard
++bsd/hfs/BTreeMiscOps.c			standard
++bsd/hfs/BTreeNodeOps.c			standard
++bsd/hfs/BTreeNodeReserve.c			standard
++bsd/hfs/BTreeScanner.c			standard
++bsd/hfs/BTreeTreeOps.c			standard
++bsd/hfs/BTreeWrapper.c			standard
++bsd/hfs/CatalogUtilities.c			standard
++bsd/hfs/FileExtentMapping.c			standard
++bsd/hfs/FileIDsServices.c			standard
++bsd/hfs/MacOSStubs.c			standard
++bsd/hfs/UnicodeWrappers.c			standard
++bsd/hfs/VolumeAllocation.c			standard
++bsd/hfs/hfs_attrlist.c			standard
++bsd/hfs/hfs_btreeio.c			standard
++bsd/hfs/hfs_builtin.c			standard
++bsd/hfs/hfs_catalog.c			standard
++bsd/hfs/hfs_chash.c			standard
++bsd/hfs/hfs_cnode.c			standard
++bsd/hfs/hfs_endian.c			standard
++bsd/hfs/hfs_extents.c			standard
++bsd/hfs/hfs_fsinfo.c			standard
++bsd/hfs/hfs_hotfiles.c			standard
++bsd/hfs/hfs_journal.c			standard
++bsd/hfs/hfs_link.c			standard
++bsd/hfs/hfs_lookup.c			standard
++bsd/hfs/hfs_notification.c			standard
++bsd/hfs/hfs_readwrite.c			standard
++bsd/hfs/hfs_resize.c			standard
++bsd/hfs/hfs_vfsops.c			standard
++bsd/hfs/hfs_vfsutils.c			standard
++bsd/hfs/hfs_vnops.c			standard
++bsd/hfs/hfs_xattr.c			standard
++bsd/hfs/rangelist.c			standard
+ 
+ bsd/miscfs/routefs/routefs_ops.c	optional routefs
+ 
