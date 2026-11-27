@@ -91,6 +91,26 @@ extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);   /* osfmk/arm
 #define UFS_NX_UNIXNU_FIRST   115482368ULL             /* unixnu start LBA on LUN 0 */
 #define UFS_NX_UNIXNU_BLOCKS  8388608ULL               /* unixnu total 4K blocks (32 GiB) */
 
+/*
+ * Bounded writable block device /dev/ufs_var (Milestone S1):
+ *   Logical offset 0 maps to unixnu 14 GiB (rel LBA 3,670,016; LUN 0 abs LBA 119,152,384).
+ *   Logical size is 5.5 GiB (1,441,792 blocks of 4 KiB -> rel LBA 5,111,808; abs LBA 120,594,176).
+ *   /dev/ufs_unixnu remains permanently read-only; [0, 14 GiB) and [19.5, 32 GiB) are unreachable.
+ */
+#define UFS_NX_VAR_FIRST      3670016ULL               /* 14 GiB / 4096 (inclusive) */
+#define UFS_NX_VAR_END        5111808ULL               /* 19.5 GiB / 4096 (exclusive) */
+#define UFS_NX_VAR_BLOCKS     (UFS_NX_VAR_END - UFS_NX_VAR_FIRST)
+#define UFS_NX_VAR_OFFSET     (UFS_NX_VAR_FIRST * 4096ULL)
+#define UFS_NX_VAR_BYTES      (UFS_NX_VAR_BLOCKS * 4096ULL)
+#define UFS_VAR_MINOR         BLOCK_MAX_PARTS          /* virtual minor 160, disjoint from GPT parts */
+
+_Static_assert(UFS_NX_VAR_FIRST == UFSHC_NX_VAR_REL_FIRST, "var first LBA mismatch with ufshc");
+_Static_assert(UFS_NX_VAR_END == UFSHC_NX_VAR_REL_END, "var end LBA mismatch with ufshc");
+_Static_assert(UFS_NX_UNIXNU_FIRST + UFS_NX_VAR_FIRST == UFSHC_NX_VAR_ABS_FIRST, "var abs first mismatch");
+_Static_assert(UFS_NX_UNIXNU_FIRST + UFS_NX_VAR_END == UFSHC_NX_VAR_ABS_END, "var abs end mismatch");
+_Static_assert(UFS_NX_VAR_FIRST >= UFS_NX_WRITE_FIRST && UFS_NX_VAR_END <= UFS_NX_WRITE_END,
+    "var window must lie strictly inside NX789J safe write window");
+
 struct loader_block_part {
 	char name[36];
 	uint32_t block_size;
@@ -225,10 +245,22 @@ static volatile bool ufs_write_busy;            /* a write of ours has this kern
 static bool ufs_write_out, ufs_write_was_native;        /* the list is out for writing, and was in before */
 static uint64_t ufs_writes, ufs_write_bytes, ufs_write_errors, ufs_write_refused;
 
+/* Bounded /dev/ufs_var ([14, 19.5 GiB) of verified LUN 0 unixnu); never auto-mounted. */
+static uint32_t ufs_var_ready;
+static uint32_t ufs_var_bsize = 4096;
+static uint64_t ufs_var_reads, ufs_var_read_bytes, ufs_var_writes, ufs_var_write_bytes, ufs_var_syncs, ufs_var_errors;
+
 static bool
 ufs_write_range_ok(uint64_t lba, uint64_t count, uint64_t first, uint64_t end)
 {
 	return count != 0 && first < end && lba >= first && lba < end && count <= end - lba;
+}
+
+static bool
+ufs_var_write_span_ok(uint64_t offset, uint64_t len)
+{
+	return len != 0 && (offset % 4096ULL) == 0 && (len % 4096ULL) == 0 &&
+	    offset < UFS_NX_VAR_BYTES && len <= UFS_NX_VAR_BYTES - offset;
 }
 
 SYSCTL_DECL(_kern_redwood);
@@ -250,6 +282,20 @@ SYSCTL_QUAD(_kern_redwood, OID_AUTO, ufs_write_errors, CTLFLAG_RD | CTLFLAG_LOCK
     "writes the loader refused or did not finish");
 SYSCTL_QUAD(_kern_redwood, OID_AUTO, ufs_write_refused, CTLFLAG_RD | CTLFLAG_LOCKED, &ufs_write_refused,
     "writes refused here: not darwin, or not past what the build writes");
+SYSCTL_UINT(_kern_redwood, OID_AUTO, ufs_var_ready, CTLFLAG_RD | CTLFLAG_LOCKED, &ufs_var_ready, 0,
+    "1 when bounded writable /dev/ufs_var ([14, 19.5 GiB)) is armed");
+SYSCTL_QUAD(_kern_redwood, OID_AUTO, ufs_var_reads, CTLFLAG_RD | CTLFLAG_LOCKED, &ufs_var_reads,
+    "reads served by /dev/ufs_var");
+SYSCTL_QUAD(_kern_redwood, OID_AUTO, ufs_var_read_bytes, CTLFLAG_RD | CTLFLAG_LOCKED, &ufs_var_read_bytes,
+    "bytes read from /dev/ufs_var");
+SYSCTL_QUAD(_kern_redwood, OID_AUTO, ufs_var_writes, CTLFLAG_RD | CTLFLAG_LOCKED, &ufs_var_writes,
+    "writes served by /dev/ufs_var");
+SYSCTL_QUAD(_kern_redwood, OID_AUTO, ufs_var_write_bytes, CTLFLAG_RD | CTLFLAG_LOCKED, &ufs_var_write_bytes,
+    "bytes written to /dev/ufs_var");
+SYSCTL_QUAD(_kern_redwood, OID_AUTO, ufs_var_syncs, CTLFLAG_RD | CTLFLAG_LOCKED, &ufs_var_syncs,
+    "cache synchronize ioctls completed on /dev/ufs_var");
+SYSCTL_QUAD(_kern_redwood, OID_AUTO, ufs_var_errors, CTLFLAG_RD | CTLFLAG_LOCKED, &ufs_var_errors,
+    "I/O errors on /dev/ufs_var");
 
 /* The handshake: 1 to register as the saver, 3 to say the volume is in the flash. 2 is the kernel's. */
 static int
@@ -673,25 +719,210 @@ ufs_write_restore(void)
 	lck_mtx_unlock(&ufs_write_mtx);
 }
 
+/* ---- bounded writable /dev/ufs_var ([14, 19.5 GiB) of verified LUN 0 unixnu) ---- */
+
+static void
+ufs_arm_native_var_window(void)
+{
+	if (!ufs_var_ready || ufs_write_part < 0 || !ufs_native_mapped || !ufshc_available()) {
+		return;
+	}
+	if (ufs_lun[ufs_write_part] != 0 ||
+	    ufs_lun_offset[ufs_write_part] != UFS_NX_UNIXNU_FIRST * 4096ULL ||
+	    ufs_write_first_lba > UFS_NX_VAR_FIRST || ufs_write_end_lba < UFS_NX_VAR_END) {
+		ufshc_disarm_write_window();
+		return;
+	}
+	(void)ufshc_set_write_window(0, UFSHC_NX_VAR_ABS_FIRST, UFSHC_NX_VAR_ABS_END);
+}
+
+static int
+ufs_var_read(uint64_t offset, uint8_t *dst, uint64_t len)
+{
+	int error;
+
+	if (!ufs_ready || !ufs_var_ready || ufs_write_part < 0) {
+		return ENXIO;
+	}
+	if (offset > UFS_NX_VAR_BYTES || len > UFS_NX_VAR_BYTES - offset) {
+		return EINVAL;
+	}
+	if (len == 0) {
+		return 0;
+	}
+	error = ufs_read((uint32_t)ufs_write_part, UFS_NX_VAR_OFFSET + offset, dst, len);
+	if (error == 0) {
+		os_atomic_inc(&ufs_var_reads, relaxed);
+		os_atomic_add(&ufs_var_read_bytes, len, relaxed);
+	} else {
+		os_atomic_inc(&ufs_var_errors, relaxed);
+	}
+	return error;
+}
+
+/*
+ * Mailbox fallback for /dev/ufs_var when ufs_native=0 or while var_store temporarily switched
+ * the transfer list out. Uses <= 16-block (64 KiB) chunks so loader.c flushes and CRC32-verifies
+ * every chunk; restores the native transfer list immediately if this call switched it out.
+ */
+static int
+ufs_var_write_mailbox(uint64_t offset, const uint8_t *src, uint64_t len)
+{
+	const uint64_t nbs = 4096ULL;
+	uint64_t rel_lba, blk_count, per;
+	bool switched_locally = false;
+	int error = 0;
+
+	if (!ufs_ready || !ufs_var_ready || ufs_write_part < 0) {
+		return ENXIO;
+	}
+	if (!ufs_var_write_span_ok(offset, len)) {
+		os_atomic_inc(&ufs_write_refused, relaxed);
+		return (offset >= UFS_NX_VAR_BYTES || len > UFS_NX_VAR_BYTES - offset) ? EROFS : EINVAL;
+	}
+	rel_lba = UFS_NX_VAR_FIRST + (offset / nbs);
+	blk_count = len / nbs;
+	if (!ufs_write_range_ok(rel_lba, blk_count, UFS_NX_VAR_FIRST, UFS_NX_VAR_END) ||
+	    !ufs_write_range_ok(rel_lba, blk_count, ufs_write_first_lba, ufs_write_end_lba)) {
+		os_atomic_inc(&ufs_write_refused, relaxed);
+		return EROFS;
+	}
+	per = ufs_buffer_size / nbs;
+	if (per > 16ULL) {
+		per = 16ULL;                    /* stay within loader.c sync+CRC32 verify threshold */
+	}
+	lck_mtx_lock(&ufs_write_mtx);
+	if (!ufs_write_out) {
+		ufs_write_was_native = ufs_native_on;
+		ufs_write_busy = true;
+		ufs_write_out = true;
+		switched_locally = true;
+		if (ufs_write_was_native) {
+			ufs_native_on = false;
+			ufs_native_out("bounded /dev/ufs_var mailbox write");
+		}
+	}
+	while (blk_count > 0 && error == 0) {
+		uint64_t count = blk_count > per ? per : blk_count;
+
+		lck_mtx_lock(&ufs_lock);
+		if (ufshc_list_in()) {
+			error = EIO;
+		} else {
+			error = ufs_request(BLOCK_OP_WRITE, (uint32_t)ufs_write_part, rel_lba, count, NULL, src);
+		}
+		lck_mtx_unlock(&ufs_lock);
+		rel_lba += count;
+		src += count * nbs;
+		blk_count -= count;
+	}
+	if (switched_locally) {
+		if (ufs_write_was_native && ufs_native_in(false) == 0) {
+			ufs_native_on = true;
+		}
+		ufs_write_busy = false;
+		ufs_write_out = false;
+	}
+	lck_mtx_unlock(&ufs_write_mtx);
+	return error;
+}
+
+static int
+ufs_var_write(uint64_t offset, const uint8_t *src, uint64_t len)
+{
+	int error;
+
+	if (!ufs_ready || !ufs_var_ready || ufs_write_part < 0) {
+		return ENXIO;
+	}
+	if (len == 0 || (offset % 4096ULL) != 0 || (len % 4096ULL) != 0) {
+		return EINVAL;
+	}
+	if (!ufs_var_write_span_ok(offset, len)) {
+		os_atomic_inc(&ufs_write_refused, relaxed);
+		return EROFS;
+	}
+	if (ufs_native_on && ufshc_write_armed() &&
+	    ufs_lun[ufs_write_part] == 0 &&
+	    ufs_lun_offset[ufs_write_part] == UFS_NX_UNIXNU_FIRST * 4096ULL) {
+		error = ufshc_write(0, UFSHC_NX_VAR_ABS_FIRST * 4096ULL + offset, src, len);
+		if (error == 0) {
+			os_atomic_inc(&ufs_var_writes, relaxed);
+			os_atomic_add(&ufs_var_write_bytes, len, relaxed);
+			return 0;
+		}
+		if (!(error == ENXIO && !ufs_dead && !ufs_closing)) {
+			os_atomic_inc(&ufs_var_errors, relaxed);
+			return error;
+		}
+	}
+	error = ufs_var_write_mailbox(offset, src, len);
+	if (error == 0) {
+		os_atomic_inc(&ufs_var_writes, relaxed);
+		os_atomic_add(&ufs_var_write_bytes, len, relaxed);
+	} else {
+		os_atomic_inc(&ufs_var_errors, relaxed);
+	}
+	return error;
+}
+
+static int
+ufs_var_sync(void)
+{
+	int error = 0;
+
+	if (!ufs_ready || !ufs_var_ready || ufs_write_part < 0) {
+		return ENXIO;
+	}
+	if (ufs_native_on && ufshc_write_armed()) {
+		error = ufshc_sync(0);
+		if (error == ENXIO && ufs_write_busy) {
+			error = 0;      /* mailbox fallback already flushes every <=16-block write */
+		}
+	}
+	if (error == 0) {
+		os_atomic_inc(&ufs_var_syncs, relaxed);
+	} else {
+		os_atomic_inc(&ufs_var_errors, relaxed);
+	}
+	return error;
+}
+
 /* ---- the devices ---- */
 
 static int
 ufs_open(dev_t dev, int flags, __unused int devtype, __unused proc_t p)
 {
-	if (!ufs_ready || (uint32_t)minor(dev) >= ufs_parts || (ufs_page->part[minor(dev)].flags & BLOCK_PART_UNIT)) {
+	uint32_t part = (uint32_t)minor(dev);
+
+	if (!ufs_ready) {
+		return ENXIO;
+	}
+	if (part == UFS_VAR_MINOR) {
+		if (!ufs_var_ready) {
+			return ENXIO;
+		}
+		return 0;               /* /dev/ufs_var: bounded [14, 19.5 GiB) allows read & write */
+	}
+	if (part >= ufs_parts || (ufs_page->part[part].flags & BLOCK_PART_UNIT)) {
 		return ENXIO;
 	}
 	if (flags & FWRITE) {
-		return EROFS;           /* a block device of this driver never writes */
+		return EROFS;           /* all GPT block devices (/dev/ufs_unixnu, ...) remain permanently EROFS */
 	}
 	return 0;
 }
 
-/* The same, for the character devices: the one partition that takes writes may be opened for them. */
+/* The same, for the character devices: /dev/rufs_var and the verified var_store partition allow writes. */
 static int
 ufs_copen(dev_t dev, int flags, int devtype, proc_t p)
 {
-	if ((flags & FWRITE) && ufs_write_part >= 0 && (uint32_t)minor(dev) == (uint32_t)ufs_write_part) {
+	uint32_t part = (uint32_t)minor(dev);
+
+	if (part == UFS_VAR_MINOR) {
+		return ufs_open(dev, flags, devtype, p);
+	}
+	if ((flags & FWRITE) && ufs_write_part >= 0 && part == (uint32_t)ufs_write_part) {
 		flags &= ~FWRITE;
 	}
 	return ufs_open(dev, flags, devtype, p);
@@ -703,13 +934,13 @@ ufs_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused
 	return 0;
 }
 
-static void ufs_write_restore(void);
-
 /* The last close of /dev/rufs_darwin ends the writing: this kernel's own transfer list goes back in. */
 static int
 ufs_cclose(dev_t dev, int flags, int devtype, proc_t p)
 {
-	if (ufs_write_part >= 0 && (uint32_t)minor(dev) == (uint32_t)ufs_write_part) {
+	uint32_t part = (uint32_t)minor(dev);
+
+	if (part != UFS_VAR_MINOR && ufs_write_part >= 0 && part == (uint32_t)ufs_write_part) {
 		ufs_write_restore();
 	}
 	return ufs_close(dev, flags, devtype, p);
@@ -722,13 +953,62 @@ ufs_strategy(buf_t bp)
 	uint64_t offset, len, size;
 	int error;
 
-	if (!ufs_ready || part >= ufs_parts) {
+	if (!ufs_ready) {
+		buf_seterror(bp, ENXIO);
+		buf_biodone(bp);
+		return;
+	}
+	if (part == UFS_VAR_MINOR) {
+		uint64_t blk = (uint64_t)buf_blkno(bp);
+
+		if (!ufs_var_ready) {
+			buf_seterror(bp, ENXIO);
+			buf_biodone(bp);
+			return;
+		}
+		if (buf_blkno(bp) < 0 || blk > UFS_NX_VAR_BYTES / ufs_var_bsize) {
+			buf_seterror(bp, (buf_flags(bp) & B_READ) ? EINVAL : EROFS);
+			buf_setresid(bp, buf_count(bp));
+			buf_biodone(bp);
+			return;
+		}
+		offset = blk * ufs_var_bsize;
+		len = buf_count(bp);
+		if (buf_flags(bp) & B_READ) {
+			if (offset >= UFS_NX_VAR_BYTES) {
+				buf_seterror(bp, offset == UFS_NX_VAR_BYTES ? 0 : EINVAL);
+				buf_setresid(bp, buf_count(bp));
+				buf_biodone(bp);
+				return;
+			}
+			if (len > UFS_NX_VAR_BYTES - offset) {
+				len = UFS_NX_VAR_BYTES - offset;
+			}
+			error = ufs_var_read(offset, (uint8_t *)buf_dataptr(bp), len);
+		} else {
+			if (len == 0 || (offset % 4096ULL) != 0 || (len % 4096ULL) != 0) {
+				error = EINVAL;
+			} else if (offset >= UFS_NX_VAR_BYTES || len > UFS_NX_VAR_BYTES - offset) {
+				os_atomic_inc(&ufs_write_refused, relaxed);
+				error = EROFS;
+			} else {
+				error = ufs_var_write(offset, (const uint8_t *)buf_dataptr(bp), len);
+			}
+		}
+		buf_setresid(bp, (uint32_t)(buf_count(bp) - (error ? 0 : len)));
+		if (error) {
+			buf_seterror(bp, error);
+		}
+		buf_biodone(bp);
+		return;
+	}
+	if (part >= ufs_parts) {
 		buf_seterror(bp, ENXIO);
 		buf_biodone(bp);
 		return;
 	}
 	if (!(buf_flags(bp) & B_READ)) {
-		buf_seterror(bp, EROFS);         /* this device never writes */
+		buf_seterror(bp, EROFS);         /* /dev/ufs_unixnu and all GPT block devices NEVER write */
 		buf_biodone(bp);
 		return;
 	}
@@ -757,7 +1037,58 @@ ufs_ioctl(dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __unused proc
 {
 	uint32_t part = (uint32_t)minor(dev), native;
 
-	if (!ufs_ready || part >= ufs_parts) {
+	if (!ufs_ready) {
+		return ENXIO;
+	}
+	if (part == UFS_VAR_MINOR) {
+		uint64_t max_io;
+
+		if (!ufs_var_ready) {
+			return ENXIO;
+		}
+		max_io = ufs_native_on ? (uint64_t)ufshc_slot_buffer_bytes() : (uint64_t)ufs_buffer_size;
+		if (max_io < 4096ULL) {
+			max_io = 4096ULL;
+		}
+		switch (cmd) {
+		case DKIOCGETBLOCKSIZE:
+			*(uint32_t *)data = ufs_var_bsize;
+			return 0;
+		case DKIOCSETBLOCKSIZE:
+			if (*(uint32_t *)data < 512 || *(uint32_t *)data > 4096 ||
+			    (*(uint32_t *)data & (*(uint32_t *)data - 1)) != 0) {
+				return EINVAL;
+			}
+			ufs_var_bsize = *(uint32_t *)data;
+			return 0;
+		case DKIOCGETPHYSICALBLOCKSIZE:
+			*(uint32_t *)data = 4096;
+			return 0;
+		case DKIOCGETBLOCKCOUNT:
+			*(uint64_t *)data = UFS_NX_VAR_BYTES / ufs_var_bsize;
+			return 0;
+		case DKIOCISWRITABLE:
+			*(uint32_t *)data = ufs_var_ready ? 1u : 0u;
+			return 0;
+		case DKIOCISSOLIDSTATE:
+			*(uint32_t *)data = 1u;
+			return 0;
+		case DKIOCGETMAXBLOCKCOUNTREAD:
+		case DKIOCGETMAXBLOCKCOUNTWRITE:
+			*(uint64_t *)data = max_io / ufs_var_bsize;
+			return 0;
+		case DKIOCGETMAXBYTECOUNTREAD:
+		case DKIOCGETMAXBYTECOUNTWRITE:
+			*(uint64_t *)data = max_io;
+			return 0;
+		case DKIOCSYNCHRONIZECACHE:
+		case DKIOCSYNCHRONIZE:
+			return ufs_var_sync();
+		default:
+			return ENOTTY;
+		}
+	}
+	if (part >= ufs_parts) {
 		return ENXIO;
 	}
 	native = ufs_page->part[part].block_size;
@@ -786,6 +1117,9 @@ ufs_ioctl(dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __unused proc
 	case DKIOCISWRITABLE:
 		*(uint32_t *)data = 0;  /* the block device, which is what a filesystem would ask */
 		return 0;
+	case DKIOCISSOLIDSTATE:
+		*(uint32_t *)data = 1;
+		return 0;
 	case DKIOCGETMAXBLOCKCOUNTREAD:
 		*(uint64_t *)data = ufs_buffer_size / ufs_bsize[part];
 		return 0;
@@ -799,15 +1133,18 @@ ufs_psize(dev_t dev)
 {
 	uint32_t part = (uint32_t)minor(dev);
 
-	return ufs_ready && part < ufs_parts ? (int)ufs_bsize[part] : -1;
+	if (!ufs_ready) {
+		return -1;
+	}
+	if (part == UFS_VAR_MINOR) {
+		return ufs_var_ready ? (int)ufs_var_bsize : -1;
+	}
+	return part < ufs_parts ? (int)ufs_bsize[part] : -1;
 }
 
 /*
- * A read of /dev/rufs_NAME: a bufferful at a time into memory of this kernel's and out to the
- * reader with uiomove. Not physio, which hands the driver the reader's own address to copy to --
- * and this kernel may not touch user memory itself (PAN): the copy has to go through uiomove.
- * Nothing of this driver is held while it does, for a fault in the reader's memory can come back
- * here as a read of the storage.
+ * A read of /dev/rufs_NAME (or /dev/rufs_var): a bufferful at a time into memory of this kernel's
+ * and out to the reader with uiomove.
  */
 static int
 ufs_cread(dev_t dev, struct uio *uio, __unused int ioflag)
@@ -817,10 +1154,19 @@ ufs_cread(dev_t dev, struct uio *uio, __unused int ioflag)
 	uint8_t *bounce;
 	int error = 0;
 
-	if (!ufs_ready || part >= ufs_parts) {
+	if (!ufs_ready) {
 		return ENXIO;
 	}
-	size = ufs_part_bytes(part);
+	if (part == UFS_VAR_MINOR) {
+		if (!ufs_var_ready) {
+			return ENXIO;
+		}
+		size = UFS_NX_VAR_BYTES;
+	} else if (part < ufs_parts) {
+		size = ufs_part_bytes(part);
+	} else {
+		return ENXIO;
+	}
 	if (uio_offset(uio) < 0) {
 		return EINVAL;
 	}
@@ -837,7 +1183,7 @@ ufs_cread(dev_t dev, struct uio *uio, __unused int ioflag)
 		if (want > size - at) {
 			want = size - at;
 		}
-		error = ufs_read(part, at, bounce, want);
+		error = (part == UFS_VAR_MINOR) ? ufs_var_read(at, bounce, want) : ufs_read(part, at, bounce, want);
 		if (error == 0) {
 			error = uiomove((caddr_t)bounce, (int)want, uio);
 		}
@@ -847,9 +1193,7 @@ ufs_cread(dev_t dev, struct uio *uio, __unused int ioflag)
 }
 
 /*
- * A write to /dev/rufs_darwin: whole blocks, out of user memory a bufferful at a time and into the
- * partition. Nothing of this driver is held while user memory is touched -- a fault there can come
- * back as a read of the storage -- so the bytes are taken first and written after.
+ * A write to /dev/rufs_unixnu (var_store) or /dev/rufs_var (bounded [14, 19.5 GiB)): whole 4K blocks.
  */
 static int
 ufs_cwrite(dev_t dev, struct uio *uio, __unused int ioflag)
@@ -859,7 +1203,45 @@ ufs_cwrite(dev_t dev, struct uio *uio, __unused int ioflag)
 	uint8_t *bounce;
 	int error = 0;
 
-	if (!ufs_ready || part >= ufs_parts || ufs_write_part < 0 || part != (uint32_t)ufs_write_part) {
+	if (!ufs_ready) {
+		return ENXIO;
+	}
+	if (part == UFS_VAR_MINOR) {
+		if (!ufs_var_ready) {
+			return EROFS;
+		}
+		if (uio_offset(uio) < 0 || uio_resid(uio) <= 0 ||
+		    (uint64_t)uio_offset(uio) % 4096ULL != 0 || (uint64_t)uio_resid(uio) % 4096ULL != 0) {
+			return EINVAL;
+		}
+		if (!ufs_var_write_span_ok((uint64_t)uio_offset(uio), (uint64_t)uio_resid(uio))) {
+			os_atomic_inc(&ufs_write_refused, relaxed);
+			return EROFS;
+		}
+		bounce = kalloc_data(ufs_buffer_size, Z_WAITOK);
+		if (bounce == NULL) {
+			return ENOMEM;
+		}
+		while (error == 0 && uio_resid(uio) > 0) {
+			user_ssize_t want = uio_resid(uio);
+			off_t at = uio_offset(uio);
+
+			if (want > (user_ssize_t)ufs_buffer_size) {
+				want = (user_ssize_t)ufs_buffer_size;
+			}
+			error = uiomove((caddr_t)bounce, (int)want, uio);
+			if (error == 0) {
+				error = ufs_var_write((uint64_t)at, bounce, (uint64_t)want);
+				if (error != 0) {
+					uio_setoffset(uio, at);
+					uio_setresid(uio, uio_resid(uio) + want);
+				}
+			}
+		}
+		kfree_data(bounce, ufs_buffer_size);
+		return error;
+	}
+	if (part >= ufs_parts || ufs_write_part < 0 || part != (uint32_t)ufs_write_part) {
 		return EROFS;
 	}
 	if (ufs_var_busy_pid != proc_selfpid()) {
@@ -1213,7 +1595,7 @@ static uint64_t ufs_cmp_mailbox_ns, ufs_cmp_native_ns, ufs_cmp_bytes, ufs_cmp_sp
 static bool
 ufs_compare_batch(const struct ufs_span *s, uint32_t n, const char *what, bool quiet)
 {
-	uint64_t at, t, ns, hx = 0xcbf29ce484222325ULL, hy = hx, bytes = 0, mailbox_ns, native_ns;
+	uint64_t at, t, hx = 0xcbf29ce484222325ULL, hy = hx, bytes = 0, mailbox_ns, native_ns;
 	bool same = true;
 	int e = 0;
 
@@ -1360,7 +1742,7 @@ ufs_native_check(void)
 	/* darwin: 32 spread megabytes, 256 scattered blocks, 32 pieces that begin and end inside a block */
 	if (going && (part = ufs_entry("darwin")) < BLOCK_MAX_PARTS && ufs_lun[part] != 0xff) {
 		struct ufs_span s[256];
-		uint64_t bytes = ufs_part_bytes(part), seed = 0x9e3779b97f4a7c15ULL, total = 0;
+		uint64_t bytes = ufs_part_bytes(part), seed = 0x9e3779b97f4a7c15ULL;
 
 		for (uint32_t k = 0; k < 32; k++) {
 			s[k] = (struct ufs_span){ part, (bytes - (1 << 20)) / 32 * k / 4096 * 4096, 1 << 20 };
@@ -1374,7 +1756,6 @@ ufs_native_check(void)
 		for (uint32_t k = 0; k < 32; k++) {
 			seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
 			s[k] = (struct ufs_span){ part, (seed >> 16) % (bytes - (2 << 20)), 1 + (seed >> 40) % (512 << 10) };
-			total += s[k].len;
 		}
 		going = going && ufs_compare_batch(s, 32, "unaligned pieces", false);
 	}
@@ -1483,9 +1864,11 @@ ufs_sysctl_native(__unused struct sysctl_oid *oidp, __unused void *arg1, __unuse
 		if (!(ufs_native_mapped && ufshc_available()) || ufs_native_in(true) != 0) {
 			return ENXIO;
 		}
+		ufs_arm_native_var_window();
 		ufs_native_on = true;
 	} else {
 		ufs_native_on = false;
+		ufshc_disarm_write_window();
 		ufs_native_out("kern.redwood.ufs_native=0");
 	}
 	return 0;
@@ -1643,6 +2026,25 @@ redwood_ufs_init(void)
 			    "everything else of the storage is read only\n",
 			    ufs_page->part[ufs_write_part].name, ufs_write_first_lba, ufs_write_end_lba,
 			    (ufs_write_end_lba - ufs_write_first_lba) * 4096ULL >> 20);
+			/*
+			 * Expose bounded writable /dev/ufs_var ONLY for verified unique LUN 0 unixnu
+			 * when the intersected write window covers the entire [14, 19.5 GiB) region.
+			 * Never auto-mounted; /dev/ufs_unixnu stays permanently read-only.
+			 */
+			if (strncmp((const char *)ufs_page->part[ufs_write_part].name, "unixnu", 7) == 0 &&
+			    ufs_page->part[ufs_write_part].start_lba == UFS_NX_UNIXNU_FIRST &&
+			    ufs_page->part[ufs_write_part].blocks == UFS_NX_UNIXNU_BLOCKS &&
+			    ufs_write_first_lba <= UFS_NX_VAR_FIRST && ufs_write_end_lba >= UFS_NX_VAR_END) {
+				if (devfs_make_node(makedev(ufs_bmajor, UFS_VAR_MINOR), DEVFS_BLOCK,
+				    UID_ROOT, GID_OPERATOR, 0640, "ufs_var") != NULL) {
+					(void)devfs_make_node(makedev(ufs_cmajor, UFS_VAR_MINOR), DEVFS_CHAR,
+					    UID_ROOT, GID_OPERATOR, 0640, "rufs_var");
+					ufs_var_ready = 1u;
+					printf("ufs: /dev/ufs_var (%llu MB, unixnu [14, 19.5 GiB), abs LBA [%llu, %llu)) "
+					    "ready (not auto-mounted; /dev/ufs_unixnu remains read-only)\n",
+					    UFS_NX_VAR_BYTES >> 20, UFSHC_NX_VAR_ABS_FIRST, UFSHC_NX_VAR_ABS_END);
+				}
+			}
 		} else {
 			printf("ufs: nothing takes writes: no verified writable partition\n");
 		}
@@ -1690,6 +2092,7 @@ redwood_ufs_init(void)
 				redwood_ufs_report("after the check");
 				loader_return();
 			}
+			ufs_arm_native_var_window();
 			ufs_native_on = true;
 			compare = 0;
 			if (PE_parse_boot_argn("ufs_native_bench", &compare, sizeof(compare)) && compare != 0) {

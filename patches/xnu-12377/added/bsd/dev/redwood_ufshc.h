@@ -7,6 +7,23 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+/*
+ * NX789J (SM8750) LUN 0 "unixnu" [14 GiB, 19.5 GiB) compile-time hard-locked
+ * native writable window for /dev/ufs_var (Milestone S1):
+ *   unixnu start LBA on LUN 0: 115,482,368 (4 KiB blocks)
+ *   [14 GiB, 19.5 GiB) rel:    [3,670,016, 5,111,808) (1,441,792 blocks = 5.5 GiB)
+ *   [14 GiB, 19.5 GiB) abs:    [119,152,384, 120,594,176)
+ * Strictly past [0, 6 GiB) system-zh.apfs and [6, 14 GiB) var_store A/B slots,
+ * and strictly before [19.5, 20 GiB) guard band and 20 GiB HKFONT01.
+ */
+#define UFSHC_NX_UNIXNU_FIRST      115482368ULL
+#define UFSHC_NX_VAR_REL_FIRST     3670016ULL
+#define UFSHC_NX_VAR_REL_END       5111808ULL
+#define UFSHC_NX_VAR_ABS_FIRST     (UFSHC_NX_UNIXNU_FIRST + UFSHC_NX_VAR_REL_FIRST)
+#define UFSHC_NX_VAR_ABS_END       (UFSHC_NX_UNIXNU_FIRST + UFSHC_NX_VAR_REL_END)
+#define UFSHC_NX_VAR_BLOCKS        (UFSHC_NX_VAR_ABS_END - UFSHC_NX_VAR_ABS_FIRST)
+#define UFSHC_NX_VAR_BYTES         (UFSHC_NX_VAR_BLOCKS * 4096ULL)
+
 /* what the loader's page says about it (struct loader_block's native sections) */
 struct ufshc_loader {
 	uint64_t hc_pa;                         /* the controller's registers; 0: not offered */
@@ -22,10 +39,16 @@ struct ufshc_loader {
 bool ufshc_probe(const struct ufshc_loader *loader, bool only);
 bool ufshc_available(void);
 void ufshc_set_luns(uint32_t mask);
+bool ufshc_set_write_window(uint8_t lun, uint64_t abs_first, uint64_t abs_end);
+void ufshc_disarm_write_window(void);
+bool ufshc_write_armed(void);
+uint32_t ufshc_slot_buffer_bytes(void);
 int ufshc_switch_in(bool prove);
 int ufshc_switch_out(const char *why);
 bool ufshc_list_in(void);
 int ufshc_read(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len);
+int ufshc_write(uint8_t lun, uint64_t offset, const uint8_t *src, uint64_t len);
+int ufshc_sync(uint8_t lun);
 void ufshc_report(const char *when);
 void redwood_ufs_quiesce(void);
 

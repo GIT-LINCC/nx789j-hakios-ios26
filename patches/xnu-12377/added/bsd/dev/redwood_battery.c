@@ -127,6 +127,10 @@ battery_poll(void)
 	b.usb_type = battery_charger_present ? 5 : 0;
 	b.usb_voltage_uv = battery_charger_present ? 5000000 : 0;
 	b.usb_current_ua = battery_charger_present ? 1500000 : 0;
+	b.usb_temp_deci_c = -2730;
+	b.usb_typec_compliant = -1;
+	b.usb_scope = -1;
+	b.typec_cc_orient = -1;
 	RedwoodBatteryReport(&b, sizeof(b));
 }
 
@@ -136,6 +140,99 @@ battery_poll(void)
  * and passed on to the power source that iOS reads (iokit/Kernel/RedwoodBattery.cpp).
  */
 static int battery_full_uah, battery_design_uah, battery_cycles, battery_source_dsp;
+static int usbc_online, usbc_type, usbc_adap_type, usbc_real_type;
+static int usbc_vbus_mv, usbc_curr_ma, usbc_vmax_mv, usbc_cmax_ma, usbc_icl_ma;
+static int usbc_temp_deci_c = -2730, usbc_typec_compliant = -1, usbc_scope = -1, usbc_cc_orient = -1;
+
+/*
+ * Official NX789J stock qti_battery_charger.ko protocol enum:
+ *   power_supply_usb_type_text[0..9]    = Unknown, SDP, DCP, CDP, ACA, C, PD, PD_DRP, PD_PPS, BrickID
+ *   qc_power_supply_usb_type_text[0..2] = HVDCP (0x80), HVDCP_3 (0x81), HVDCP_3P5 (0x82)
+ */
+static const char *
+usbc_protocol_name(int online, int real_type, int adap_type, int usb_type)
+{
+	int code = (real_type != 0) ? real_type : ((adap_type != 0) ? adap_type : usb_type);
+
+	if (!online && code == 0) {
+		return "NONE";
+	}
+	switch (code) {
+	case 0: return "Unknown";
+	case 1: return "SDP";
+	case 2: return "DCP";
+	case 3: return "CDP";
+	case 4: return "ACA";
+	case 5: return "USB-C";
+	case 6: return "PD";
+	case 7: return "PD_DRP";
+	case 8: return "PD_PPS";
+	case 9: return "BrickID";
+	case 0x80: return "HVDCP";
+	case 0x81: return "HVDCP_3";
+	case 0x82: return "HVDCP_3P5";
+	default: return "Other";
+	}
+}
+
+static const char *
+usbc_cc_name(int cc)
+{
+	switch (cc) {
+	case 0: return "open";
+	case 1: return "CC1";
+	case 2: return "CC2";
+	default: return "unk";
+	}
+}
+
+static int
+sysctl_nx789j_usbc_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	char buf[384];
+	char tbuf[16];
+	int online = usbc_online;
+	int vbus_mv = usbc_vbus_mv;
+	int curr_ma = usbc_curr_ma;
+	int vmax_mv = usbc_vmax_mv;
+	int cmax_ma = usbc_cmax_ma;
+	int icl_ma = usbc_icl_ma;
+	int temp_dc = usbc_temp_deci_c;
+	int bmv = battery_voltage_mv > 0 ? battery_voltage_mv : 0;
+	int bma = battery_current_ma;
+	int64_t power_mw = ((int64_t)vbus_mv * (int64_t)curr_ma) / 1000LL;
+	int64_t max_w = ((int64_t)vmax_mv * (int64_t)cmax_ma + 500000LL) / 1000000LL;
+	int64_t batt_mw = ((int64_t)bmv * (int64_t)bma) / 1000LL;
+	const char *proto = usbc_protocol_name(online, usbc_real_type, usbc_adap_type, usbc_type);
+
+	if (temp_dc <= -2700) {
+		snprintf(tbuf, sizeof(tbuf), "na");
+	} else {
+		int neg = temp_dc < 0;
+		int abs_t = neg ? -temp_dc : temp_dc;
+		snprintf(tbuf, sizeof(tbuf), "%s%d.%d", neg ? "-" : "", abs_t / 10, abs_t % 10);
+	}
+	int len = snprintf(buf, sizeof(buf),
+	    "online=%d protocol=%s type=%d adap=%d real=%d vbus_mv=%d curr_ma=%d power_mw=%lld "
+	    "vmax_mv=%d cmax_ma=%d max_w=%lld icl_ma=%d cc=%s typec=%d scope=%d usb_c=%s "
+	    "batt_mv=%d batt_ma=%d batt_mw=%lld soc=%d status=%d from_dsp=%d updates=%llu",
+	    online, proto, usbc_type, usbc_adap_type, usbc_real_type, vbus_mv, curr_ma,
+	    (long long)power_mw, vmax_mv, cmax_ma, (long long)max_w, icl_ma,
+	    usbc_cc_name(usbc_cc_orient), usbc_typec_compliant, usbc_scope, tbuf,
+	    bmv, bma, (long long)batt_mw, battery_soc_percent, battery_charger_action,
+	    battery_source_dsp, (unsigned long long)battery_updates);
+	if (len < 0) {
+		return EINVAL;
+	}
+	if ((size_t)len >= sizeof(buf)) {
+		len = (int)sizeof(buf) - 1;
+	}
+	return SYSCTL_OUT(req, buf, (size_t)len + 1u);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_usbc_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_usbc_stats, "A", "NX789J USB-C fast-charge protocol and power telemetry (read-only)");
 
 SYSCTL_INT(_kern_redwood, OID_AUTO, battery_full_uah, CTLFLAG_RD | CTLFLAG_LOCKED,
     &battery_full_uah, 0, "the battery's full charge as the fuel gauge has learnt it, in uAh (0 if unknown)");
@@ -171,6 +268,19 @@ redwood_battery_report(const struct redwood_battery_state *b)
 	if (b->cycles > 0) {
 		battery_cycles = b->cycles;
 	}
+	usbc_online = b->external != 0;
+	usbc_type = b->usb_type;
+	usbc_adap_type = b->usb_adap_type;
+	usbc_real_type = b->usb_real_type;
+	usbc_vbus_mv = b->usb_voltage_uv / 1000;
+	usbc_curr_ma = b->usb_current_ua / 1000;
+	usbc_vmax_mv = b->usb_volt_max_uv / 1000;
+	usbc_cmax_ma = b->usb_curr_max_ua / 1000;
+	usbc_icl_ma = b->usb_icl_ua / 1000;
+	usbc_temp_deci_c = b->usb_temp_deci_c;
+	usbc_typec_compliant = b->usb_typec_compliant;
+	usbc_scope = b->usb_scope;
+	usbc_cc_orient = b->typec_cc_orient;
 	battery_source_dsp = 1;
 	battery_updates++;
 	RedwoodBatteryReport(b, sizeof(*b));

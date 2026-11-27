@@ -62,9 +62,19 @@
 #include <sys/systm.h>
 #include <sys/sysctl.h>
 #include <vm/vm_kern.h>
-#include <vm/vm_kern_xnu.h>  /* xnu-12377: KMA_*/kmem_alloc moved to the internal header */
+#include <vm/vm_kern_xnu.h>  /* xnu-12377: KMA_* / kmem_alloc moved to the internal header */
 #include <vm/memory_types.h>
 #include "redwood_ufshc.h"
+
+/*
+ * Layer 1 (compile-time) hardware write lock for NX789J /dev/ufs_var:
+ * strictly LUN 0, absolute 4 KiB LBA [119,152,384, 120,594,176) = unixnu [14, 19.5 GiB).
+ */
+_Static_assert(UFSHC_NX_VAR_ABS_FIRST == 119152384ULL, "NX789J 14 GiB abs LBA mismatch");
+_Static_assert(UFSHC_NX_VAR_ABS_END == 120594176ULL, "NX789J 19.5 GiB abs LBA mismatch");
+_Static_assert(UFSHC_NX_VAR_BLOCKS == 1441792ULL, "NX789J 5.5 GiB block count mismatch");
+_Static_assert(UFSHC_NX_VAR_BYTES == 5905580032ULL, "NX789J 5.5 GiB byte size mismatch");
+_Static_assert(UFSHC_NX_VAR_ABS_END <= 0xffffffffULL, "abs LBA must fit SCSI READ(10)/WRITE(10)");
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
@@ -152,15 +162,19 @@ static volatile uint32_t *hc_uefi_list;         /* UEFI's list, not cached here,
 static uint64_t hc_uefi_map_pa, hc_uefi_map_size;
 static vm_offset_t hc_uefi_map_va;
 static struct hc_slot hc_slots[SLOTS];
-static uint32_t hc_nslots;                      /* slots 1..hc_nslots carry reads */
 static uint32_t hc_free;                        /* bit i: hc_slots[i] free */
 static uint32_t hc_slot_buffer = SLOT_BUFFER_DEFAULT;
 static uint32_t hc_lun_mask = 1;                /* the logical units reads may go to: LUN 0 */
+/* Layer 2 (runtime) write window: disarmed by default, strictly a subset of [UFSHC_NX_VAR_ABS_FIRST, END). */
+static uint32_t hc_write_armed_flag;
+static uint64_t hc_write_abs_first;
+static uint64_t hc_write_abs_end;
 static bool hc_usable;
 static uint32_t hc_leave;                       /* ufs_native_leave=1 (a test): the list left in at the end, for the loader */
 static volatile bool hc_in, hc_closed, hc_dead;
 static uint32_t hc_is_in, hc_cnr_in;            /* IS and UTRLCNR when this kernel's list went in */
 static uint64_t hc_requests, hc_errors, hc_bytes, hc_wait_us, hc_refused, hc_most_in_flight, hc_proofs;
+static uint64_t hc_writes, hc_write_bytes, hc_write_errors, hc_syncs;
 static uint64_t hc_switch_in_count, hc_switch_out_count;
 static uint32_t hc_in_flight;
 /* where the time goes: doorbell reads while waiting, waits for a free slot, taking hc_lock, how many in flight */
@@ -182,6 +196,16 @@ SYSCTL_QUAD(_kern_redwood, OID_AUTO, ufs_native_refused, CTLFLAG_RD | CTLFLAG_LO
     "commands the whitelist refused (there should never be one)");
 SYSCTL_QUAD(_kern_redwood, OID_AUTO, ufs_native_most_in_flight, CTLFLAG_RD | CTLFLAG_LOCKED, &hc_most_in_flight,
     "the most reads this kernel's own UFS driver has had in flight at once");
+SYSCTL_QUAD(_kern_redwood, OID_AUTO, ufs_native_writes, CTLFLAG_RD | CTLFLAG_LOCKED, &hc_writes,
+    "bounded WRITE(10) commands this kernel's own UFS driver has completed");
+SYSCTL_QUAD(_kern_redwood, OID_AUTO, ufs_native_write_bytes, CTLFLAG_RD | CTLFLAG_LOCKED, &hc_write_bytes,
+    "bytes written by this kernel's own UFS driver inside the locked [14, 19.5 GiB) window");
+SYSCTL_QUAD(_kern_redwood, OID_AUTO, ufs_native_write_errors, CTLFLAG_RD | CTLFLAG_LOCKED, &hc_write_errors,
+    "native bounded write or synchronize commands that failed");
+SYSCTL_QUAD(_kern_redwood, OID_AUTO, ufs_native_syncs, CTLFLAG_RD | CTLFLAG_LOCKED, &hc_syncs,
+    "SYNCHRONIZE CACHE(10) commands this kernel's own UFS driver has completed");
+SYSCTL_UINT(_kern_redwood, OID_AUTO, ufs_native_write_armed, CTLFLAG_RD | CTLFLAG_LOCKED, &hc_write_armed_flag, 0,
+    "1 when native bounded [14, 19.5 GiB) LUN 0 write window is armed");
 
 /*
  * What this file says goes to the kernel's log, and the last lines are kept: the start of a long
@@ -250,39 +274,118 @@ hc_us_since(uint64_t start)
 
 /* ---- the whitelist: the one check every command passes before it goes into a slot ---- */
 
+static bool
+hc_lba_span_in_window(uint64_t lba, uint64_t blocks, uint64_t first, uint64_t end)
+{
+	return blocks != 0 && first < end && lba >= first && lba < end && blocks <= end - lba;
+}
+
+/*
+ * Layer 3 (command-level) pure whitelist check:
+ *   - Default (write_armed == false): strictly read-only, identical to original policy.
+ *   - Armed (write_armed == true): additionally permits ONLY LUN 0 WRITE(10) (0x2A) strictly
+ *     within BOTH the compile-time [UFSHC_NX_VAR_ABS_FIRST, UFSHC_NX_VAR_ABS_END) window AND
+ *     the runtime [write_first, write_end) window, and LUN 0 SYNCHRONIZE CACHE(10) (0x35).
+ *     Every other write/destructive opcode (WRITE(16), UNMAP, FORMAT, MODE SELECT, etc.),
+ *     every other LUN, and every out-of-window / zero-length / overflow LBA is refused.
+ */
 static const char *
-hc_refusal(const uint8_t *upiu, uint32_t dw0, uint32_t lun_mask, bool any_command_type)
+hc_refusal_ext(const uint8_t *upiu, uint32_t dw0, uint32_t lun_mask, bool any_command_type,
+    bool write_armed, uint64_t write_first, uint64_t write_end)
 {
 	const uint8_t *cdb = upiu + 16;
 	uint32_t dd = dw0 & UTRD_DD_MASK;
 	uint64_t expected = (uint64_t)upiu[12] << 24 | (uint64_t)upiu[13] << 16 | (uint64_t)upiu[14] << 8 | upiu[15];
 	uint8_t lun = upiu[2];
 
-	/* the data direction: from the device, or none -- never to it */
-	if (dd == UTRD_DD_OUT || dd == UTRD_DD_MASK) {
-		return "data from host to device";
+	if (dd == UTRD_DD_MASK) {
+		return "reserved data direction";
 	}
 	if (!any_command_type && (dw0 & UTRD_CT_MASK) != UTRD_CT_UFS) {
 		return "not a UFS storage command type";
 	}
-	/* a SCSI command, and its flags: never W */
 	if ((upiu[0] & 0x3f) != UPIU_COMMAND) {
 		return "not a SCSI command (a query, task management, NOP, ...)";
-	}
-	if (upiu[1] & UPIU_FLAG_WRITE) {
-		return "the W flag";
 	}
 	if (upiu[4] & 0x0f) {
 		return "not the SCSI command set";
 	}
-	/* a normal logical unit, and one reads may go to now */
 	if (lun & LUN_WELL_KNOWN) {
 		return "a well-known logical unit";
 	}
 	if (lun >= 8 || (lun_mask & (1u << lun)) == 0) {
-		return "a logical unit reads do not go to now";
+		return "a logical unit commands do not go to now";
 	}
-	/* the operation */
+
+	/* Bounded native write opcodes: strictly gated on armed LUN 0 [14, 19.5 GiB) window. */
+	if (cdb[0] == 0x2a) {           /* WRITE(10) */
+		uint64_t lba = ((uint64_t)cdb[2] << 24) | ((uint64_t)cdb[3] << 16) |
+		    ((uint64_t)cdb[4] << 8) | (uint64_t)cdb[5];
+		uint64_t blocks = ((uint64_t)cdb[7] << 8) | (uint64_t)cdb[8];
+
+		if (!write_armed) {
+			return "WRITE(10) while write window is disarmed";
+		}
+		if (lun != 0) {
+			return "WRITE(10) on non-LUN0 logical unit";
+		}
+		if (write_first < UFSHC_NX_VAR_ABS_FIRST || write_end > UFSHC_NX_VAR_ABS_END ||
+		    write_first >= write_end) {
+			return "armed write window outside compile-time bounds";
+		}
+		if (dd != UTRD_DD_OUT || upiu[1] != UPIU_FLAG_WRITE) {
+			return "WRITE(10) without exact host-to-device W flag";
+		}
+		if ((cdb[1] != 0x00 && cdb[1] != 0x08) || cdb[6] != 0 || cdb[9] != 0) {
+			return "WRITE(10) with disallowed CDB flags";
+		}
+		if (blocks == 0 || expected != blocks * BLOCK) {
+			return "WRITE(10) whose length is zero or mismatches UPIU";
+		}
+		if (!hc_lba_span_in_window(lba, blocks, UFSHC_NX_VAR_ABS_FIRST, UFSHC_NX_VAR_ABS_END)) {
+			return "WRITE(10) outside compile-time NX789J [14, 19.5 GiB) window";
+		}
+		if (!hc_lba_span_in_window(lba, blocks, write_first, write_end)) {
+			return "WRITE(10) outside armed write window";
+		}
+		return NULL;
+	}
+	if (cdb[0] == 0x35) {           /* SYNCHRONIZE CACHE(10) */
+		uint64_t lba = ((uint64_t)cdb[2] << 24) | ((uint64_t)cdb[3] << 16) |
+		    ((uint64_t)cdb[4] << 8) | (uint64_t)cdb[5];
+		uint64_t blocks = ((uint64_t)cdb[7] << 8) | (uint64_t)cdb[8];
+
+		if (!write_armed) {
+			return "SYNCHRONIZE CACHE(10) while write window is disarmed";
+		}
+		if (lun != 0) {
+			return "SYNCHRONIZE CACHE(10) on non-LUN0 logical unit";
+		}
+		if (write_first < UFSHC_NX_VAR_ABS_FIRST || write_end > UFSHC_NX_VAR_ABS_END ||
+		    write_first >= write_end) {
+			return "armed write window outside compile-time bounds";
+		}
+		if (dd != UTRD_DD_NONE || upiu[1] != 0 || expected != 0) {
+			return "SYNCHRONIZE CACHE(10) with data or R/W flags";
+		}
+		if (cdb[1] != 0 || cdb[6] != 0 || cdb[9] != 0) {
+			return "SYNCHRONIZE CACHE(10) with disallowed CDB flags";
+		}
+		if ((lba != 0 || blocks != 0) &&
+		    (!hc_lba_span_in_window(lba, blocks, UFSHC_NX_VAR_ABS_FIRST, UFSHC_NX_VAR_ABS_END) ||
+		     !hc_lba_span_in_window(lba, blocks, write_first, write_end))) {
+			return "SYNCHRONIZE CACHE(10) range outside [14, 19.5 GiB) window";
+		}
+		return NULL;
+	}
+
+	/* All non-write commands remain strictly read-only / no-data-out. */
+	if (dd == UTRD_DD_OUT) {
+		return "data from host to device";
+	}
+	if (upiu[1] & UPIU_FLAG_WRITE) {
+		return "the W flag";
+	}
 	switch (cdb[0]) {
 	case 0x28:      /* READ(10) */
 	case 0x88: {    /* READ(16) */
@@ -311,15 +414,24 @@ hc_refusal(const uint8_t *upiu, uint32_t dw0, uint32_t lun_mask, bool any_comman
 	}
 }
 
+static const char *
+hc_refusal(const uint8_t *upiu, uint32_t dw0, uint32_t lun_mask, bool any_command_type)
+{
+	return hc_refusal_ext(upiu, dw0, lun_mask, any_command_type, false, 0, 0);
+}
+
 static bool
 ufshc_permitted(const uint8_t *upiu, uint32_t dw0)
 {
-	const char *why = hc_refusal(upiu, dw0, hc_lun_mask, false);
+	bool armed = os_atomic_load(&hc_write_armed_flag, acquire) != 0;
+	uint64_t wfirst = armed ? hc_write_abs_first : 0;
+	uint64_t wend = armed ? hc_write_abs_end : 0;
+	const char *why = hc_refusal_ext(upiu, dw0, hc_lun_mask, false, armed, wfirst, wend);
 
 	if (why == NULL) {
 		return true;
 	}
-	hc_refused++;
+	os_atomic_inc(&hc_refused, relaxed);
 	hc_say("ufs: native: REFUSED (%s): UPIU %02x %02x %02x %02x, CDB %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x, "
 	    "descriptor %08x; it goes into no slot\n", why, upiu[0], upiu[1], upiu[2], upiu[3], upiu[16], upiu[17], upiu[18],
 	    upiu[19], upiu[20], upiu[21], upiu[22], upiu[23], upiu[24], upiu[25], dw0);
@@ -348,6 +460,41 @@ hc_make_read(struct hc_cmd *c, uint8_t lun, uint8_t tag, uint32_t lba, uint32_t 
 	c->upiu[23] = (uint8_t)(blocks >> 8);
 	c->upiu[24] = (uint8_t)blocks;
 	c->dw0 = UTRD_CT_UFS | UTRD_DD_IN;      /* no interrupt, no inline encryption */
+}
+
+static void
+hc_make_write(struct hc_cmd *c, uint8_t lun, uint8_t tag, uint32_t lba, uint32_t blocks)
+{
+	uint32_t bytes = blocks * BLOCK;
+
+	bzero(c, sizeof(*c));
+	c->upiu[0] = UPIU_COMMAND;
+	c->upiu[1] = UPIU_FLAG_WRITE;           /* simple task attribute, W only */
+	c->upiu[2] = lun;
+	c->upiu[3] = tag;
+	c->upiu[12] = (uint8_t)(bytes >> 24);
+	c->upiu[13] = (uint8_t)(bytes >> 16);
+	c->upiu[14] = (uint8_t)(bytes >> 8);
+	c->upiu[15] = (uint8_t)bytes;
+	c->upiu[16] = 0x2a;                     /* WRITE(10) */
+	c->upiu[18] = (uint8_t)(lba >> 24);
+	c->upiu[19] = (uint8_t)(lba >> 16);
+	c->upiu[20] = (uint8_t)(lba >> 8);
+	c->upiu[21] = (uint8_t)lba;
+	c->upiu[23] = (uint8_t)(blocks >> 8);
+	c->upiu[24] = (uint8_t)blocks;
+	c->dw0 = UTRD_CT_UFS | UTRD_DD_OUT;
+}
+
+static void
+hc_make_sync(struct hc_cmd *c, uint8_t lun, uint8_t tag)
+{
+	bzero(c, sizeof(*c));
+	c->upiu[0] = UPIU_COMMAND;
+	c->upiu[2] = lun;
+	c->upiu[3] = tag;
+	c->upiu[16] = 0x35;                     /* SYNCHRONIZE CACHE(10), full LUN */
+	c->dw0 = UTRD_CT_UFS | UTRD_DD_NONE;
 }
 
 static void
@@ -447,12 +594,30 @@ hc_whitelist_selftest(void)
 		right &= hc_refusal(c.upiu, c.dw0, 1u << 0, false) != NULL;
 		hc_make_tur(&c, 0, 0);
 		right &= hc_refusal(c.upiu, c.dw0, 1u << 0, false) == NULL;
+
+		/* Bounded native write whitelist checks (disarmed vs armed [14, 19.5 GiB)) */
+		hc_make_write(&c, 0, 1, (uint32_t)UFSHC_NX_VAR_ABS_FIRST, 1);
+		right &= hc_refusal_ext(c.upiu, c.dw0, 1u << 0, false, false, 0, 0) != NULL;
+		right &= hc_refusal_ext(c.upiu, c.dw0, 1u << 0, false, true, UFSHC_NX_VAR_ABS_FIRST, UFSHC_NX_VAR_ABS_END) == NULL;
+		hc_make_write(&c, 0, 1, (uint32_t)(UFSHC_NX_VAR_ABS_END - 1), 1);
+		right &= hc_refusal_ext(c.upiu, c.dw0, 1u << 0, false, true, UFSHC_NX_VAR_ABS_FIRST, UFSHC_NX_VAR_ABS_END) == NULL;
+		hc_make_write(&c, 0, 1, (uint32_t)(UFSHC_NX_VAR_ABS_FIRST - 1), 1);
+		right &= hc_refusal_ext(c.upiu, c.dw0, 1u << 0, false, true, UFSHC_NX_VAR_ABS_FIRST, UFSHC_NX_VAR_ABS_END) != NULL;
+		hc_make_write(&c, 0, 1, (uint32_t)UFSHC_NX_VAR_ABS_END, 1);
+		right &= hc_refusal_ext(c.upiu, c.dw0, 1u << 0, false, true, UFSHC_NX_VAR_ABS_FIRST, UFSHC_NX_VAR_ABS_END) != NULL;
+		hc_make_write(&c, 0, 1, (uint32_t)(UFSHC_NX_VAR_ABS_END - 1), 2);
+		right &= hc_refusal_ext(c.upiu, c.dw0, 1u << 0, false, true, UFSHC_NX_VAR_ABS_FIRST, UFSHC_NX_VAR_ABS_END) != NULL;
+		hc_make_write(&c, 1, 1, (uint32_t)UFSHC_NX_VAR_ABS_FIRST, 1);
+		right &= hc_refusal_ext(c.upiu, c.dw0, 0xff, false, true, UFSHC_NX_VAR_ABS_FIRST, UFSHC_NX_VAR_ABS_END) != NULL;
+		hc_make_sync(&c, 0, 1);
+		right &= hc_refusal_ext(c.upiu, c.dw0, 1u << 0, false, false, 0, 0) != NULL;
+		right &= hc_refusal_ext(c.upiu, c.dw0, 1u << 0, false, true, UFSHC_NX_VAR_ABS_FIRST, UFSHC_NX_VAR_ABS_END) == NULL;
+		hc_make_sync(&c, 1, 1);
+		right &= hc_refusal_ext(c.upiu, c.dw0, 0xff, false, true, UFSHC_NX_VAR_ABS_FIRST, UFSHC_NX_VAR_ABS_END) != NULL;
 	}
-	hc_say("ufs: native: whitelist tried on %u commands made up and never sent -- READ(10/16), TEST UNIT READY, READ "
-	    "CAPACITY of LUN 0 pass; WRITE(10/16), UNMAP, a READ with data host to device, a READ with the W flag, the "
-	    "RPMB/BOOT/device/REPORT LUNS units, LUN 3, FORMAT, START STOP, SYNCHRONIZE CACHE, WRITE BUFFER, SECURITY "
-	    "PROTOCOL, MODE SELECT, query, task management, NOP refused: %s\n",
-	    (unsigned)(sizeof(cases) / sizeof(cases[0])) + 3, right ? "as it should" : "WRONG");
+	hc_say("ufs: native: whitelist tried on %u commands made up and never sent -- read-only baseline + bounded LUN0 "
+	    "[14, 19.5 GiB) WRITE(10)/SYNCHRONIZE CACHE(10) gates: %s\n",
+	    (unsigned)(sizeof(cases) / sizeof(cases[0])) + 13, right ? "as it should" : "WRONG");
 	return right;
 }
 
@@ -477,7 +642,8 @@ hc_put(volatile uint32_t *to, const void *from, uint32_t bytes)
 static int
 hc_place(struct hc_slot *s, const struct hc_cmd *c, uint32_t bytes)
 {
-	uint32_t n = 0, back[8];
+	uint32_t n = 0, back[8], utrd0, utrd7;
+	uint32_t want_utrd7;
 
 	if (!ufshc_permitted(c->upiu, c->dw0)) {
 		return EPERM;
@@ -496,6 +662,7 @@ hc_place(struct hc_slot *s, const struct hc_cmd *c, uint32_t bytes)
 		prd[2] = 0;
 		prd[3] = len - 1;
 	}
+	want_utrd7 = ((UCD_PRDT / 4) << 16) | n;
 	s->utrd[0] = c->dw0;
 	s->utrd[1] = 0;
 	s->utrd[2] = OCS_INVALID;
@@ -503,16 +670,26 @@ hc_place(struct hc_slot *s, const struct hc_cmd *c, uint32_t bytes)
 	s->utrd[4] = (uint32_t)s->ucd_pa;
 	s->utrd[5] = (uint32_t)(s->ucd_pa >> 32);
 	s->utrd[6] = ((UCD_RESPONSE / 4) << 16) | (UCD_RESPONSE / 4);   /* response: offset, length in dwords */
-	s->utrd[7] = ((UCD_PRDT / 4) << 16) | n;                        /* PRD table: offset in dwords, entries */
+	s->utrd[7] = want_utrd7;                                        /* PRD table: offset in dwords, entries */
 	__asm__ volatile ("dsb sy" ::: "memory");
 	for (int i = 0; i < 8; i++) {
 		back[i] = s->ucd[i];
 	}
-	if (memcmp(back, c->upiu, sizeof(back)) != 0 || s->utrd[0] != c->dw0 ||
-	    !ufshc_permitted((const uint8_t *)back, s->utrd[0])) {
-		hc_say("ufs: native: slot %u does not hold what was put in it: not rung\n", s->number);
-		hc_refused++;
-		return EPERM;
+	utrd0 = s->utrd[0];
+	utrd7 = s->utrd[7];
+	{
+		const uint8_t *bp = (const uint8_t *)back;
+		uint64_t back_expected = ((uint64_t)bp[12] << 24) | ((uint64_t)bp[13] << 16) |
+		    ((uint64_t)bp[14] << 8) | (uint64_t)bp[15];
+		bool write_prdt_bad = ((utrd0 & UTRD_DD_MASK) == UTRD_DD_OUT) &&
+		    (bytes == 0 || n == 0 || back_expected != (uint64_t)bytes);
+
+		if (memcmp(back, c->upiu, sizeof(back)) != 0 || utrd0 != c->dw0 || utrd7 != want_utrd7 ||
+		    write_prdt_bad || !ufshc_permitted(bp, utrd0)) {
+			hc_say("ufs: native: slot %u does not hold what was put in it: not rung\n", s->number);
+			os_atomic_inc(&hc_refused, relaxed);
+			return EPERM;
+		}
 	}
 	return 0;
 }
@@ -826,6 +1003,147 @@ ufshc_read(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len)
 	return error;
 }
 
+/*
+ * Bounded concurrent native WRITE(10) into LUN 0 [14, 19.5 GiB): whole 4 KiB blocks only.
+ * Shares the 31-slot transfer list concurrently with system-zh.apfs reads without switching
+ * back to UEFI's single-slot mailbox. Every slot is double-checked by hc_place() before doorbell.
+ */
+int
+ufshc_write(uint8_t lun, uint64_t offset, const uint8_t *src, uint64_t len)
+{
+	struct {
+		struct hc_slot *slot;
+		uint32_t lba, blocks;
+	} q[SLOTS];
+	uint32_t head = 0, tail = 0, per = hc_slot_buffer / BLOCK;
+	uint64_t first_lba, total_blocks, wfirst, wend;
+	int error = 0;
+
+	if (!hc_usable || !hc_in || hc_dead || hc_closed || !ufshc_write_armed()) {
+		return ENXIO;
+	}
+	if (lun != 0 || src == NULL || len == 0 || (offset % BLOCK) != 0 || (len % BLOCK) != 0) {
+		return EINVAL;
+	}
+	first_lba = offset / BLOCK;
+	total_blocks = len / BLOCK;
+	wfirst = hc_write_abs_first;
+	wend = hc_write_abs_end;
+	if (!hc_lba_span_in_window(first_lba, total_blocks, UFSHC_NX_VAR_ABS_FIRST, UFSHC_NX_VAR_ABS_END) ||
+	    !hc_lba_span_in_window(first_lba, total_blocks, wfirst, wend)) {
+		os_atomic_inc(&hc_refused, relaxed);
+		return EROFS;
+	}
+	if (per > 0xffffu) {
+		per = 0xffffu;                  /* WRITE(10) 16-bit transfer length limit */
+	}
+	while ((len > 0 && error == 0) || head != tail) {
+		while (len > 0 && error == 0 && tail - head < SLOTS) {
+			uint64_t lba = offset / BLOCK;
+			uint64_t blocks = len / BLOCK;
+			struct hc_slot *s = hc_take(head == tail);
+			struct hc_cmd c;
+			int e;
+
+			if (s == NULL) {
+				if (head == tail) {
+					error = ENXIO;
+				}
+				break;
+			}
+			if (blocks > per) {
+				blocks = per;
+			}
+			if (!hc_lba_span_in_window(lba, blocks, UFSHC_NX_VAR_ABS_FIRST, UFSHC_NX_VAR_ABS_END) ||
+			    !hc_lba_span_in_window(lba, blocks, wfirst, wend)) {
+				hc_give(s);
+				os_atomic_inc(&hc_refused, relaxed);
+				error = EROFS;
+				break;
+			}
+			memcpy(s->data, src, (size_t)blocks * BLOCK);
+			FlushPoC_DcacheRegion((vm_offset_t)s->data, (size_t)blocks * BLOCK);
+			hc_make_write(&c, 0, (uint8_t)s->number, (uint32_t)lba, (uint32_t)blocks);
+			e = hc_place(s, &c, (uint32_t)blocks * BLOCK);
+			if (e == 0) {
+				e = hc_ring(s);
+			}
+			if (e != 0) {
+				hc_give(s);
+				error = e;
+				break;
+			}
+			q[tail % SLOTS].slot = s;
+			q[tail % SLOTS].lba = (uint32_t)lba;
+			q[tail % SLOTS].blocks = (uint32_t)blocks;
+			tail++;
+			offset += blocks * BLOCK;
+			src += blocks * BLOCK;
+			len -= blocks * BLOCK;
+		}
+		if (head != tail) {
+			typeof(q[0]) *e = &q[head % SLOTS];
+			char what[56];
+			int r;
+
+			snprintf(what, sizeof(what), "LUN 0 WRITE blocks %u..%u", e->lba, e->lba + e->blocks - 1);
+			r = hc_complete(e->slot, what, false);
+			if (r == 0) {
+				os_atomic_inc(&hc_writes, relaxed);
+				os_atomic_add(&hc_write_bytes, (uint64_t)e->blocks * BLOCK, relaxed);
+			} else {
+				os_atomic_inc(&hc_write_errors, relaxed);
+				if (error == 0) {
+					error = r;
+				}
+			}
+			if (r != ETIMEDOUT) {
+				hc_give(e->slot);
+			}
+			head++;
+		}
+	}
+	return error;
+}
+
+/* Native SCSI SYNCHRONIZE CACHE(10) on LUN 0: flushes volatile device write cache to NAND. */
+int
+ufshc_sync(uint8_t lun)
+{
+	struct hc_slot *s;
+	struct hc_cmd c;
+	int e;
+
+	if (!hc_usable || !hc_in || hc_dead || hc_closed || !ufshc_write_armed()) {
+		return ENXIO;
+	}
+	if (lun != 0) {
+		os_atomic_inc(&hc_refused, relaxed);
+		return EROFS;
+	}
+	s = hc_take(true);
+	if (s == NULL) {
+		return ENXIO;
+	}
+	hc_make_sync(&c, 0, (uint8_t)s->number);
+	e = hc_place(s, &c, 0);
+	if (e == 0) {
+		e = hc_ring(s);
+	}
+	if (e == 0) {
+		e = hc_complete(s, "LUN 0 SYNCHRONIZE CACHE(10)", false);
+	}
+	if (e == 0) {
+		os_atomic_inc(&hc_syncs, relaxed);
+	} else {
+		os_atomic_inc(&hc_write_errors, relaxed);
+	}
+	if (e != ETIMEDOUT) {
+		hc_give(s);
+	}
+	return e;
+}
+
 /* ---- the proof, and the switches ---- */
 
 /* UEFI's slot 0 holds a read (what the controller would run were it to take no notice of this list) */
@@ -1092,6 +1410,58 @@ ufshc_set_luns(uint32_t mask)
 	hc_lun_mask = mask & 0xff;
 }
 
+/*
+ * Arm the Layer 2 runtime write window. Strictly refuses anything outside LUN 0 or outside
+ * the compile-time [UFSHC_NX_VAR_ABS_FIRST, UFSHC_NX_VAR_ABS_END) bounds.
+ */
+bool
+ufshc_set_write_window(uint8_t lun, uint64_t abs_first, uint64_t abs_end)
+{
+	bool ok = false;
+
+	lck_mtx_lock(&hc_lock);
+	os_atomic_store(&hc_write_armed_flag, 0u, release);
+	hc_write_abs_first = 0;
+	hc_write_abs_end = 0;
+	if (lun == 0 && (hc_lun_mask & 1u) != 0 && abs_first < abs_end &&
+	    abs_first >= UFSHC_NX_VAR_ABS_FIRST && abs_end <= UFSHC_NX_VAR_ABS_END) {
+		hc_write_abs_first = abs_first;
+		hc_write_abs_end = abs_end;
+		os_atomic_store(&hc_write_armed_flag, 1u, release);
+		ok = true;
+	}
+	lck_mtx_unlock(&hc_lock);
+	if (ok) {
+		hc_say("ufs: native: armed LUN 0 bounded write window abs LBA [%llu, %llu) (%llu MB)\n",
+		    abs_first, abs_end, ((abs_end - abs_first) * BLOCK) >> 20);
+	} else {
+		hc_say("ufs: native: write window REFUSED (lun=%u abs=[%llu, %llu))\n", lun, abs_first, abs_end);
+	}
+	return ok;
+}
+
+void
+ufshc_disarm_write_window(void)
+{
+	lck_mtx_lock(&hc_lock);
+	os_atomic_store(&hc_write_armed_flag, 0u, release);
+	hc_write_abs_first = 0;
+	hc_write_abs_end = 0;
+	lck_mtx_unlock(&hc_lock);
+}
+
+bool
+ufshc_write_armed(void)
+{
+	return os_atomic_load(&hc_write_armed_flag, acquire) != 0;
+}
+
+uint32_t
+ufshc_slot_buffer_bytes(void)
+{
+	return hc_slot_buffer;
+}
+
 static void
 hc_report(const char *when, bool late)
 {
@@ -1099,6 +1469,10 @@ hc_report(const char *when, bool late)
 	    "in flight, %llu refused, list in %llu times and out %llu times, %llu proofs%s\n", when, hc_requests, hc_errors,
 	    hc_bytes, hc_wait_us / 1000, hc_most_in_flight, hc_refused, hc_switch_in_count, hc_switch_out_count, hc_proofs,
 	    hc_dead ? "; THE PATH IS OFF" : "");
+	if (hc_writes != 0 || hc_syncs != 0 || hc_write_errors != 0 || ufshc_write_armed()) {
+		(late ? hc_say_late : hc_say)("ufs: native: %s: bounded writes %llu (%llu bytes), syncs %llu, write errors %llu, armed %u\n",
+		    when, hc_writes, hc_write_bytes, hc_syncs, hc_write_errors, ufshc_write_armed() ? 1u : 0u);
+	}
 	{
 		uint64_t wait_ns, lock_ns;
 
@@ -1281,7 +1655,6 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 		}
 		thread_deallocate(th);
 	}
-	hc_nslots = slots;
 	hc_free = (uint32_t)(((1ULL << (slots + 1)) - 1) & ~1ULL);       /* slots 1..n */
 	hc_usable = true;
 	hc_say("ufs: native: usable: a list of %u slots at %llx (the loader's), reads in %u of them, %u KB each (the logical units reads may go to are set by redwood_ufs.c)%s\n",
@@ -1311,6 +1684,7 @@ redwood_ufs_quiesce(void)
 	if (!hc_usable) {
 		return;
 	}
+	os_atomic_store(&hc_write_armed_flag, 0u, relaxed);
 	hc_closed = true;
 	__asm__ volatile ("dsb sy" ::: "memory");
 	hc_say_late("ufs: native: at the end: entered with doorbell %08x, %u reads of this kernel's in flight, its list %s\n",

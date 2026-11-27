@@ -237,7 +237,21 @@ def test_static_redlines():
     unlock_pos = pull_fn.index("lck_mtx_unlock(&g_h4_lock);")
     assert "say(" not in pull_fn[lock_pos:unlock_pos], "bt_se14_pull must never call say() under g_h4_lock"
 
-    print("[PASS] Static redline, s7i protection, SPMI-lock, 7-dict debug plist & Stage 3 checks (15/15 PASS)")
+    # 16. trial-116 A2DP/HFP/HID readiness: UART_PARAM_RFR_OPEN, 2060 B H4 frame, 32 KiB ring,
+    #     Peach PERI 0x31/0x34 protocol, termios ABI, and zero chip I/O under g_h4_lock
+    assert "UART_PARAM_RFR_OPEN" in code_only and "(1u << 7)" in code_only
+    assert "#define REDWOOD_BT_H4_MAX_FRAME         2060u" in BT_H
+    assert "#define BT_H4_RING_CAP          (32u << 10)" in code_only
+    assert "#define QCA_PERI_PKT_CMD                0x31u" in BT_H
+    assert "#define QCA_PERI_PKT_EVT                0x34u" in BT_H
+    assert "struct bt_termios64" in code_only and "BT_TIOCGETA" in code_only
+    disp_fn = strip_c_comments(extract_func(BT_C, "static bool\nbt_h4_dispatch_tx("))
+    d_lock = disp_fn.index("lck_mtx_lock(&g_h4_lock);")
+    d_unlock = disp_fn.index("lck_mtx_unlock(&g_h4_lock);")
+    assert "bt_h4_send_chip" not in disp_fn[d_lock:d_unlock]
+    assert "say(" not in disp_fn[d_lock:d_unlock]
+
+    print("[PASS] Static redline, s7i protection, SPMI-lock, 7-dict debug plist & Stage 3/A2DP checks (16/16 PASS)")
 
 
 def test_suite_protocol_and_policy():
@@ -259,6 +273,9 @@ def test_suite_protocol_and_policy():
         extract_func(BT_C, "static void\nredwood_bt_derive_fallback_bdaddr("),
         extract_func(BT_C, "static bool\nredwood_bt_vsc_build_reply("),
         extract_func(BT_C, "static bool\nredwood_bt_h4_rx_feed_byte("),
+        extract_func(BT_C, "static void\nredwood_bt_build_peri_baud_cmd("),
+        extract_func(BT_C, "static bool\nredwood_bt_parse_peri_event("),
+        extract_func(BT_C, "static bool\nredwood_bt_h4_tx_step("),
         extract_func(BT_C, "static void\nredwood_bt_parse_ad_summary("),
         extract_func(BT_C, "static void\nredwood_bt_filter_rx_stream("),
         extract_func(BLUETOOL_C, "static bool\nbluetool_plist_needs_upgrade("),
@@ -540,10 +557,18 @@ int main(void) {
     redwood_bt_filter_rx_stream(&flt, inq2, sizeof(inq2));
     redwood_bt_filter_rx_stream(&flt, inq3, sizeof(inq3));
     redwood_bt_filter_rx_stream(&flt, inqc, sizeof(inqc));
-    assert(flt.inq_evts == 3u && flt.inq_comp_evts == 1u && flt.refused_cnt == 2u);
+    assert(flt.inq_evts == 3u && flt.inq_comp_evts == 1u && flt.refused_cnt == 2u && flt.acl_rx_pkts == 1u);
+    /* Feed SCO (0x03), ISO (0x05), and HCI Hardware Error (0x10) across 1-byte splits */
+    uint8_t sco_rx_f[7] = { 0x03, 0x02, 0x00, 0x03, 0xaa, 0xbb, 0xcc };
+    uint8_t iso_rx_f[8] = { 0x05, 0x03, 0x00, 0x03, 0x00, 0x11, 0x22, 0x33 };
+    uint8_t hwe_rx_f[4] = { 0x04, 0x10, 0x01, 0x2a };
+    for (unsigned i = 0; i < sizeof(sco_rx_f); i++) redwood_bt_filter_rx_stream(&flt, sco_rx_f + i, 1u);
+    for (unsigned i = 0; i < sizeof(iso_rx_f); i++) redwood_bt_filter_rx_stream(&flt, iso_rx_f + i, 1u);
+    for (unsigned i = 0; i < sizeof(hwe_rx_f); i++) redwood_bt_filter_rx_stream(&flt, hwe_rx_f + i, 1u);
+    assert(flt.sco_rx_pkts == 1u && flt.iso_rx_pkts == 1u && flt.hw_err_evts == 1u && flt.last_hw_err == 0x2au);
 
     /* 10b. Atomic H4 RX frame assembler (IBS stripping between frames, IBS preserved inside ACL,
-     *      0-byte payload event, oversized frame resync) + AD/EIR summary parser */
+     *      0-byte payload event, 2055 B full A2DP ACL, oversized frame resync) + AD/EIR summary parser */
     struct redwood_bt_h4_rx_asm rxasm;
     memset(&rxasm, 0, sizeof(rxasm));
     uint32_t flen = 0;
@@ -563,8 +588,17 @@ int main(void) {
     assert(!redwood_bt_h4_rx_feed_byte(&rxasm, 0x04, &flen));
     assert(!redwood_bt_h4_rx_feed_byte(&rxasm, 0xff, &flen));
     assert(redwood_bt_h4_rx_feed_byte(&rxasm, 0x00, &flen) && flen == 3u && rxasm.frames_ok == 2u);
-    /* Oversized ACL header (len=2000 > REDWOOD_BT_H4_MAX_FRAME) resyncs cleanly */
-    uint8_t bad_acl[5] = { 0x02, 0x01, 0x20, 0xd0, 0x07 };
+    /* Valid 2055 B A2DP ACL (5 B hdr + 2050 B payload <= REDWOOD_BT_H4_MAX_FRAME) assembles cleanly */
+    uint8_t big_acl_hdr[5] = { 0x02, 0x0b, 0x20, 0x02, 0x08 }; /* 0x0802 = 2050 */
+    for (unsigned i = 0; i < sizeof(big_acl_hdr); i++) {
+        assert(!redwood_bt_h4_rx_feed_byte(&rxasm, big_acl_hdr[i], &flen));
+    }
+    for (unsigned i = 0; i < 2049u; i++) {
+        assert(!redwood_bt_h4_rx_feed_byte(&rxasm, (uint8_t)(i & 0xffu), &flen));
+    }
+    assert(redwood_bt_h4_rx_feed_byte(&rxasm, 0x5au, &flen) && flen == 2055u && rxasm.frames_ok == 3u);
+    /* Oversized ACL header (len=2500 > REDWOOD_BT_H4_MAX_FRAME=2060) resyncs cleanly */
+    uint8_t bad_acl[5] = { 0x02, 0x01, 0x20, 0xc4, 0x09 };
     for (unsigned i = 0; i < sizeof(bad_acl); i++) {
         assert(!redwood_bt_h4_rx_feed_byte(&rxasm, bad_acl[i], &flen));
     }
@@ -573,7 +607,56 @@ int main(void) {
     for (unsigned i = 0; i < sizeof(inqc) - 1u; i++) {
         assert(!redwood_bt_h4_rx_feed_byte(&rxasm, inqc[i], &flen));
     }
-    assert(redwood_bt_h4_rx_feed_byte(&rxasm, inqc[3], &flen) && flen == 4u && rxasm.frames_ok == 3u);
+    assert(redwood_bt_h4_rx_feed_byte(&rxasm, inqc[3], &flen) && flen == 4u && rxasm.frames_ok == 4u);
+
+    /* 10c. Peach PERI 0x31/0x34 baud command/event + stateful H4 TX framer (coalesced [ACL][VSC] & split ACL) */
+    uint8_t peri_cmd[7];
+    redwood_bt_build_peri_baud_cmd(QCA_BAUDRATE_3200000, peri_cmd);
+    assert(peri_cmd[0] == 0x31 && peri_cmd[1] == 0x00 && peri_cmd[2] == 0xf1 && peri_cmd[3] == 0xff &&
+           peri_cmd[4] == 0x02 && peri_cmd[5] == 0x02 && peri_cmd[6] == QCA_BAUDRATE_3200000);
+    uint8_t peri_ev_ok[9] = { 0x34, 0x00, 0x0e, 0x05, 0x01, 0xf1, 0xff, 0x00, 0x02 };
+    uint32_t peri_flen = 0;
+    uint8_t peri_st = 0xff;
+    assert(redwood_bt_parse_peri_event(peri_ev_ok, sizeof(peri_ev_ok), &peri_flen, &peri_st));
+    assert(peri_flen == 9u && peri_st == 0x00u);
+    assert(!redwood_bt_parse_peri_event(peri_ev_ok, 8u, &peri_flen, &peri_st)); /* truncated */
+    uint8_t peri_ev_err[9] = { 0x34, 0x00, 0x0e, 0x05, 0x01, 0xf1, 0xff, 0x0c, 0x02 };
+    assert(redwood_bt_parse_peri_event(peri_ev_err, sizeof(peri_ev_err), &peri_flen, &peri_st) && peri_st == 0x0cu);
+
+    struct redwood_bt_h4_tx_state txst;
+    memset(&txst, 0, sizeof(txst));
+    uint8_t tx_combo[] = {
+        0x02, 0x0b, 0x20, 0x04, 0x00, 0x11, 0x22, 0x33, 0x44, /* 9 B ACL */
+        0x01, 0xd7, 0xfd, 0x01, 0x42,                         /* 5 B VSC */
+        0x03, 0x01, 0x00, 0x03, 0xaa, 0xbb, 0xcc,             /* 7 B SCO */
+        0x05, 0x02, 0x00, 0x04, 0x00, 0xde, 0xad, 0xbe, 0xef, /* 9 B ISO */
+    };
+    uint32_t tx_off = 0, span = 0;
+    bool is_cmd = false;
+    assert(redwood_bt_h4_tx_step(&txst, tx_combo + tx_off, (uint32_t)sizeof(tx_combo) - tx_off, &span, &is_cmd));
+    assert(span == 9u && !is_cmd); tx_off += span;
+    assert(redwood_bt_h4_tx_step(&txst, tx_combo + tx_off, (uint32_t)sizeof(tx_combo) - tx_off, &span, &is_cmd));
+    assert(span == 5u && is_cmd); tx_off += span;
+    assert(redwood_bt_h4_tx_step(&txst, tx_combo + tx_off, (uint32_t)sizeof(tx_combo) - tx_off, &span, &is_cmd));
+    assert(span == 7u && !is_cmd); tx_off += span;
+    assert(redwood_bt_h4_tx_step(&txst, tx_combo + tx_off, (uint32_t)sizeof(tx_combo) - tx_off, &span, &is_cmd));
+    assert(span == 9u && !is_cmd); tx_off += span;
+    assert(tx_off == sizeof(tx_combo) && txst.rem_bytes == 0u &&
+           txst.acl_pkts == 1u && txst.acl_bytes == 9u &&
+           txst.sco_pkts == 1u && txst.sco_bytes == 7u && txst.iso_pkts == 1u);
+    /* Split 1029 B ACL whose chunk 2 starts with raw audio bytes matching a Broadcom VSC (0x01 d7 fd 01 42) */
+    uint8_t split_c1[512], split_c2[512], split_c3[10];
+    memset(split_c1, 0xaa, sizeof(split_c1));
+    split_c1[0] = 0x02; split_c1[1] = 0x0b; split_c1[2] = 0x20; split_c1[3] = 0x00; split_c1[4] = 0x04; /* 1024 B payload -> 1029 B total */
+    memset(split_c2, 0xbb, sizeof(split_c2));
+    split_c2[0] = 0x01; split_c2[1] = 0xd7; split_c2[2] = 0xfd; split_c2[3] = 0x01; split_c2[4] = 0x42; /* tricky audio payload! */
+    split_c3[0] = 0xcc; split_c3[1] = 0xdd; split_c3[2] = 0xee; split_c3[3] = 0xff; split_c3[4] = 0x99; /* last 5 B of ACL */
+    split_c3[5] = 0x01; split_c3[6] = 0xd7; split_c3[7] = 0xfd; split_c3[8] = 0x01; split_c3[9] = 0x77; /* real trailing VSC */
+    assert(redwood_bt_h4_tx_step(&txst, split_c1, sizeof(split_c1), &span, &is_cmd) && span == 512u && !is_cmd && txst.rem_bytes == 517u);
+    assert(redwood_bt_h4_tx_step(&txst, split_c2, sizeof(split_c2), &span, &is_cmd) && span == 512u && !is_cmd && txst.rem_bytes == 5u);
+    assert(redwood_bt_h4_tx_step(&txst, split_c3, sizeof(split_c3), &span, &is_cmd) && span == 5u && !is_cmd && txst.rem_bytes == 0u);
+    assert(redwood_bt_h4_tx_step(&txst, split_c3 + 5u, 5u, &span, &is_cmd) && span == 5u && is_cmd);
+    assert(txst.acl_pkts == 2u && txst.acl_bytes == 9u + 1029u);
 
     /* Non-mutating AD / EIR parser (name + UUID16 + mfg + malformed bounds) */
     uint8_t ad_sample[] = {
@@ -748,21 +831,26 @@ static bool mock_gpio18_written = false;
 /* Simulated QCC2072 controller attached to SE14 */
 static bool mock_chip_ignore_fc48 = false;
 static bool mock_chip_is_peach = true;
+static bool mock_chip_accept_peri_baud = true;
+static bool mock_pending_peri_reply = false;
 static bool mock_chip_placeholder_mac = false;
 static uint32_t mock_fail_hci_reset_cnt = 0;
 static uint8_t mock_chip_bdaddr_le[6] = { 0x66, 0x55, 0x44, 0x33, 0x22, 0x12 };
 static bool mock_got_write_bdaddr = false;
-static uint8_t mock_acl_rx[64];
+static uint8_t mock_acl_rx[2060];
 static uint32_t mock_acl_rx_len = 0;
+static uint32_t mock_acl_rem = 0;
+static uint32_t mock_sco_rx_cnt = 0;
+static uint32_t mock_sco_rx_bytes = 0;
 static uint32_t mock_s3_notify_calls = 0;
 static uint32_t mock_s3_on_ready_calls = 0;
 static uint32_t mock_s3_plumbing_calls = 0;
 static uint32_t mock_s3_auto_calls = 0;
 static uint32_t mock_chip_baud = 115200u;
 static uint32_t mock_host_baud = 115200u;
-static uint8_t mock_tx_acc[512];
+static uint8_t mock_tx_acc[2560];
 static uint32_t mock_tx_expect = 0, mock_tx_have = 0;
-static uint8_t mock_rx_q[4096];
+static uint8_t mock_rx_q[8192];
 static uint32_t mock_rx_head = 0, mock_rx_tail = 0;
 static uint8_t mock_patch_rx[16384];
 static uint32_t mock_patch_rx_len = 0, mock_patch_segs = 0;
@@ -780,10 +868,37 @@ static uint32_t q_used(void) { return mock_rx_tail - mock_rx_head; }
 static void mock_chip_handle_cmd(const uint8_t *p, uint32_t n) {
     if (mock_bten_regs[0x44] != 0x80u) return; /* chip powered off */
     if (mock_host_baud != mock_chip_baud) return; /* baud mismatch -> silent */
-    if (n >= 1 && p[0] == 0x02) {
-        /* Raw ACL packet: capture verbatim */
+    if (mock_acl_rem > 0) {
+        uint32_t take = n < mock_acl_rem ? n : mock_acl_rem;
+        if (mock_acl_rx_len + take <= sizeof(mock_acl_rx)) {
+            memcpy(mock_acl_rx + mock_acl_rx_len, p, take);
+            mock_acl_rx_len += take;
+        }
+        mock_acl_rem -= take;
+        return;
+    }
+    if (n == 7 && p[0] == QCA_PERI_PKT_CMD && p[1] == 0x00 && p[2] == 0xf1 && p[3] == 0xff &&
+        p[4] == 0x02 && p[5] == QCA_PERI_SUB_SET_BAUD) {
+        /* Host must have disabled HW flow control before PERI set-baud */
+        assert((*(uint32_t *)(mock_se14 + 0x25cu) & (1u << 1)) != 0);
+        assert(*(uint32_t *)(mock_se14 + 0x2acu) == ((1u << 31) | (1u << 1)));
+        if (mock_chip_accept_peri_baud && p[6] == QCA_BAUDRATE_3200000) {
+            mock_chip_baud = 3200000u;
+            mock_pending_peri_reply = true; /* delivered once host switches rate & drops RFR */
+        }
+        return;
+    }
+    if (n >= 5 && p[0] == 0x02) {
+        /* Raw ACL packet (single or first chunk of split frame): capture verbatim */
+        uint32_t total = 5u + (uint32_t)p[3] + ((uint32_t)p[4] << 8);
         mock_acl_rx_len = n < sizeof(mock_acl_rx) ? n : (uint32_t)sizeof(mock_acl_rx);
         memcpy(mock_acl_rx, p, mock_acl_rx_len);
+        mock_acl_rem = total > n ? (total - n) : 0u;
+        return;
+    }
+    if (n >= 4 && p[0] == 0x03) {
+        mock_sco_rx_cnt++;
+        mock_sco_rx_bytes += n;
         return;
     }
     if (n < 4 || p[0] != 0x01) return;
@@ -1008,6 +1123,8 @@ static void mock_mmio_wr32(vm_offset_t addr, uint32_t val) {
             if (reg == 0x44u && wv == 0x00u) {
                 /* Chip reset when BT_EN lowered */
                 mock_chip_baud = 115200u;
+                mock_pending_peri_reply = false;
+                mock_acl_rem = 0;
                 mock_rx_head = mock_rx_tail = 0;
                 mock_patch_rx_len = mock_patch_segs = 0;
                 mock_nvm_rx_len = mock_nvm_segs = 0;
@@ -1038,7 +1155,17 @@ static void mock_mmio_wr32(vm_offset_t addr, uint32_t val) {
     if (addr >= (vm_offset_t)mock_se14 && addr < (vm_offset_t)mock_se14 + sizeof(mock_se14)) {
         uint32_t off = (uint32_t)(addr - (vm_offset_t)mock_se14);
         *(uint32_t *)(mock_se14 + off) = val;
-        if (off == SE_UART_TX_TRANS_LEN) {
+        if (off == SE_GENI_S_CMD0) {
+            /* Every secondary UART_START_READ MUST include UART_PARAM_RFR_OPEN (bit 7)! */
+            assert((val & UART_PARAM_RFR_OPEN) != 0);
+        } else if (off == SE_UART_MANUAL_RFR && val == 0u) {
+            /* Host released RFR -> deliver pending PERI baudreply if clocks match */
+            if (mock_pending_peri_reply && mock_host_baud == mock_chip_baud) {
+                static const uint8_t peri_cc[9] = { 0x34, 0x00, 0x0e, 0x05, 0x01, 0xf1, 0xff, 0x00, 0x02 };
+                mock_pending_peri_reply = false;
+                q_push(peri_cc, sizeof(peri_cc));
+            }
+        } else if (off == SE_UART_TX_TRANS_LEN) {
             mock_tx_expect = val;
             mock_tx_have = 0;
         } else if (off == SE_GENI_TX_FIFO) {
@@ -1200,19 +1327,20 @@ int main(void) {
     assert(mock_s3_plumbing_calls == 1u && mock_s3_auto_calls == 1u);
     assert(redwood_bt_stage3_enabled() && redwood_bt_sk_active());
 
-    /* Case 2: NX789J Peach chip (soc=0x40210200 rom=0x200 prod=0x21) ctl=1 skips 0xFC48 (0 BT_EN bounce!) */
+    /* Case 2: NX789J Peach chip (soc=0x40210200 rom=0x200 prod=0x21) ctl=1 switches to 3.2 Mbps via PERI 0x31/0x34 (0 BT_EN bounce!) */
     mock_chip_is_peach = true;
     mock_chip_ignore_fc48 = true;
+    mock_chip_accept_peri_baud = true;
     bt_stage2_worker((void *)(uintptr_t)REDWOOD_BT_CTL_UP_FAST, 0);
     assert(g_bt.state == REDWOOD_BT_STATE_READY && g_bt.last_err == 0);
-    assert(g_bt.baud_active == 115200u && g_bt.baud_fallback_115200 == true);
+    assert(g_bt.baud_active == 3200000u && g_bt.peri_baud_ok == true && g_bt.baud_fallback_115200 == false);
     assert(g_bt.power_up_cnt == 1u); /* ZERO wasted BT_EN bounce on Peach! */
     assert(g_bt.tx_fifo_depth == 48u && g_bt.rx_fifo_depth == 48u);
     assert(strcmp(g_bt.patch_name, "gngbtfw20.mbn") == 0 && g_bt.patch_bytes == sizeof(expected_mbn));
     assert(mock_patch_rx_len == sizeof(expected_mbn) && memcmp(mock_patch_rx, expected_mbn, sizeof(expected_mbn)) == 0);
     assert(strcmp(g_bt.nvm_name, "gngbtnv20.b2a") == 0 && g_bt.nvm_bytes == sizeof(expected_nvm));
     assert(g_bt.nvm_info.patched_bdaddr_tag == true); /* Tag 2 BD_ADDR patched in RAM for HCI_Reset persistence */
-    assert(g_bt.nvm_info.new_hci_baud == QCA_BAUDRATE_115200 && g_bt.nvm_info.new_hci_flags == 0x00);
+    assert(g_bt.nvm_info.new_hci_baud == QCA_BAUDRATE_3200000 && g_bt.nvm_info.new_hci_flags == 0x00);
     assert(g_bt.nvm_info.new_ds_flags == 0x00);
     assert(g_bt.hci_reset_ok && g_bt.local_ver_ok && g_bt.local_ver.manufacturer == 0x001du);
     assert(g_bt.bdaddr_ok && g_bt.bdaddr_disp[0] == 0x12u && g_bt.bdaddr_disp[5] == 0x66u);
@@ -1334,6 +1462,75 @@ int main(void) {
     assert(g_h4_rx_filter.inq_evts == 1u && g_h4_rx_filter.inq_comp_evts == 1u &&
            g_h4_rx_filter.refused_cnt == 0u && g_h4_rx_asm.resync_drops == 0u);
 
+    /* Case 3e: A2DP/HFP/HID high-throughput data path at 3.2 Mbps:
+     *   - Coalesced [1029 B ACL][5 B VSC 0xfdd7] -> ACL intact at chip, VSC answered locally
+     *   - Split 1400 B ACL whose 2nd chunk starts with raw audio bytes 0x01 d7 fd 01 42 -> ZERO false VSC!
+     *   - TX 64 B HFP SCO forwarded verbatim
+     *   - RX 1200 B ACL (> old 1100 B cap!) + RX 64 B SCO + RX 0x10 HW Error -> assembled atomically */
+    uint32_t vsc_before_3e = g_bt.s3_vsc_answered;
+    uint8_t coal_acl_vsc[1029 + 5];
+    coal_acl_vsc[0] = 0x02; coal_acl_vsc[1] = 0x0b; coal_acl_vsc[2] = 0x20;
+    coal_acl_vsc[3] = 0x00; coal_acl_vsc[4] = 0x04; /* 1024 B ACL payload -> 1029 B frame */
+    for (unsigned i = 5u; i < 1029u; i++) coal_acl_vsc[i] = (uint8_t)(i ^ 0x33u);
+    coal_acl_vsc[1029] = 0x01; coal_acl_vsc[1030] = 0xd7; coal_acl_vsc[1031] = 0xfd;
+    coal_acl_vsc[1032] = 0x01; coal_acl_vsc[1033] = 0x55;
+    mock_acl_rx_len = 0; mock_acl_rem = 0;
+    redwood_bt_sk_put(coal_acl_vsc, sizeof(coal_acl_vsc));
+    assert(mock_acl_rx_len == 1029u && memcmp(mock_acl_rx, coal_acl_vsc, 1029u) == 0);
+    assert(g_bt.s3_vsc_answered == vsc_before_3e + 1u);
+    uint8_t vsc_cc_3e[32];
+    assert(redwood_bt_sk_take(vsc_cc_3e, sizeof(vsc_cc_3e)) == 16u && vsc_cc_3e[7] == 0x55u);
+
+    uint8_t big_split_acl[1400];
+    big_split_acl[0] = 0x02; big_split_acl[1] = 0x0b; big_split_acl[2] = 0x20;
+    big_split_acl[3] = (uint8_t)(1395u & 0xffu); big_split_acl[4] = (uint8_t)(1395u >> 8);
+    for (unsigned i = 5u; i < sizeof(big_split_acl); i++) big_split_acl[i] = (uint8_t)((i * 13u) & 0xffu);
+    /* Inject VSC-looking audio bytes at offset 512 (start of chunk 2) */
+    big_split_acl[512] = 0x01; big_split_acl[513] = 0xd7; big_split_acl[514] = 0xfd;
+    big_split_acl[515] = 0x01; big_split_acl[516] = 0x42;
+    mock_acl_rx_len = 0; mock_acl_rem = 0;
+    uint32_t vsc_before_split = g_bt.s3_vsc_answered;
+    redwood_bt_sk_put(big_split_acl, 512u);
+    redwood_bt_sk_put(big_split_acl + 512u, 512u);
+    redwood_bt_sk_put(big_split_acl + 1024u, 376u);
+    assert(g_bt.s3_vsc_answered == vsc_before_split); /* ZERO false VSC interception! */
+    assert(mock_acl_rx_len == sizeof(big_split_acl) && mock_acl_rem == 0u);
+    assert(memcmp(mock_acl_rx, big_split_acl, sizeof(big_split_acl)) == 0);
+
+    uint8_t sco_tx_pkt[64];
+    sco_tx_pkt[0] = 0x03; sco_tx_pkt[1] = 0x01; sco_tx_pkt[2] = 0x00; sco_tx_pkt[3] = 60u;
+    memset(sco_tx_pkt + 4, 0x77, 60u);
+    mock_sco_rx_cnt = 0; mock_sco_rx_bytes = 0;
+    redwood_bt_sk_put(sco_tx_pkt, sizeof(sco_tx_pkt));
+    assert(mock_sco_rx_cnt == 1u && mock_sco_rx_bytes == 64u && g_h4_tx_state.sco_pkts == 1u);
+
+    uint8_t rx_big_acl[1200];
+    rx_big_acl[0] = 0x02; rx_big_acl[1] = 0x0b; rx_big_acl[2] = 0x20;
+    rx_big_acl[3] = (uint8_t)(1195u & 0xffu); rx_big_acl[4] = (uint8_t)(1195u >> 8);
+    for (unsigned i = 5u; i < sizeof(rx_big_acl); i++) rx_big_acl[i] = (uint8_t)(i ^ 0xa5u);
+    uint8_t rx_sco_pkt[64];
+    rx_sco_pkt[0] = 0x03; rx_sco_pkt[1] = 0x01; rx_sco_pkt[2] = 0x00; rx_sco_pkt[3] = 60u;
+    memset(rx_sco_pkt + 4, 0x88, 60u);
+    uint8_t rx_hwe_pkt[4] = { 0x04, 0x10, 0x01, 0x2a };
+    q_push(rx_big_acl, sizeof(rx_big_acl));
+    q_push(rx_sco_pkt, sizeof(rx_sco_pkt));
+    q_push(rx_hwe_pkt, sizeof(rx_hwe_pkt));
+    assert(bt_se14_pull() == 1200u + 64u + 4u);
+    uint8_t rx_3e_out[1400];
+    uint32_t rx_3e_got = 0;
+    for (;;) {
+        uint32_t g = redwood_bt_sk_take(rx_3e_out + rx_3e_got, 257u);
+        if (g == 0) break;
+        rx_3e_got += g;
+    }
+    assert(rx_3e_got == 1200u + 64u + 4u);
+    assert(memcmp(rx_3e_out, rx_big_acl, sizeof(rx_big_acl)) == 0);
+    assert(memcmp(rx_3e_out + 1200u, rx_sco_pkt, sizeof(rx_sco_pkt)) == 0);
+    assert(memcmp(rx_3e_out + 1264u, rx_hwe_pkt, sizeof(rx_hwe_pkt)) == 0);
+    assert(g_h4_rx_filter.acl_rx_pkts == 1u && g_h4_rx_filter.sco_rx_pkts == 1u &&
+           g_h4_rx_filter.hw_err_evts == 1u && g_h4_rx_filter.last_hw_err == 0x2au &&
+           g_h4_rx_asm.resync_drops == 0u);
+
     /* Case 4: Clean power-down clears g_bt_serving, lowers ONLY BT_EN, preserves 0x41 */
     assert(bt_power_down_locked(true) == 0);
     assert(mock_got_preshutdown == true && g_bt_serving == 0u);
@@ -1341,18 +1538,30 @@ int main(void) {
     assert(mock_bten_regs[0x41] == 0x02u && mock_r41_written == false);
     for (unsigned g = 24u; g <= 27u; g++) assert(*(uint32_t *)(mock_tlmm + 0x1000u * g) == 0x1u);
 
-    /* Case 4b: Simulate trial-112 Boot 2 warm-reboot hci_reset err=5 (both in-place tries fail)
-       -> must cleanly drop ONLY BT_EN (100 ms) and succeed on auto-retry 2/2 with zero s7i/r41 touch! */
+    /* Case 4a: Peach PERI silent -> automatic clean BT_EN-only fallback to 115200 bps */
+    mock_chip_is_peach = true;
+    mock_chip_ignore_fc48 = true;
+    mock_chip_accept_peri_baud = false;
+    bt_stage2_worker((void *)(uintptr_t)REDWOOD_BT_CTL_UP_FAST, 0);
+    assert(g_bt.state == REDWOOD_BT_STATE_READY && g_bt.last_err == 0);
+    assert(g_bt.baud_active == 115200u && g_bt.peri_baud_ok == false && g_bt.baud_fallback_115200 == true);
+    assert(g_bt.nvm_info.new_hci_baud == QCA_BAUDRATE_115200);
+    assert(mock_r41_written == false && g_bt.shared_rails_touched == 0u);
+
+    /* Case 4b: Attempt 1 succeeds PERI 3.2M but fails HCI_RESET twice -> Attempt 2 auto-drops ONLY BT_EN
+     *          and forces safe 115200 bps with zero s7i/r41 touch! */
     uint32_t retries_before = g_bt.bringup_retries;
     uint32_t pups_before = g_bt.power_up_cnt;
     mock_chip_is_peach = true;
     mock_chip_ignore_fc48 = true;
+    mock_chip_accept_peri_baud = true;
     mock_chip_placeholder_mac = false;
     mock_fail_hci_reset_cnt = 2u; /* fail both in-place HCI_RESET tries on attempt 1 -> force full BT_EN retry */
     bt_stage2_worker((void *)(uintptr_t)REDWOOD_BT_CTL_UP_FAST, 0);
     assert(g_bt.state == REDWOOD_BT_STATE_READY && g_bt.last_err == 0);
     assert(g_bt.bringup_retries == retries_before + 1u);
     assert(g_bt.power_up_cnt == pups_before + 2u); /* attempt 1 + clean BT_EN retry 2 */
+    assert(g_bt.baud_active == 115200u && g_bt.peri_baud_ok == false && g_bt.baud_fallback_115200 == true);
     assert(mock_fail_hci_reset_cnt == 0u && g_bt_serving == 1u);
     assert(mock_r41_written == false && mock_bten_regs[0x41] == 0x02u && g_bt.shared_rails_touched == 0u);
 

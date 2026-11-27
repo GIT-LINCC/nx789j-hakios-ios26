@@ -15,9 +15,11 @@
  *     the 7 shared Wi-Fi/BT power rails.
  *   - Configure TLMM gpio24..27 (4-wire HSUART0) and GCC wrap2_s6 + GENI se14@0x898000
  *     at 115200 8N1 with hardware RTS/CTS flow control.
- *   - Issue QCA EDL_PATCH_VER_REQ (0xFC00/0x19); skip pre-rampatch 0xFC48 directly
- *     when silicon matches the Peach no-0xFC48 ROM tuple (zero BT_EN bounce), or
- *     switch to 3.2 Mbps with automatic safe 115200 fallback on non-Peach silicon.
+ *   - Issue QCA EDL_PATCH_VER_REQ (0xFC00/0x19); on Peach/Ganges silicon
+ *     (soc=0x40210200, rom=0x0200, prod=0x21), switch UART to 3.2 Mbps via
+ *     PERI generic set-baud (0x31 00 f1 ff 02 02 <baud>) with automatic clean
+ *     BT_EN-only 115200 bps fallback; on non-Peach silicon use 0xFC48 with
+ *     automatic 115200 fallback.
  *   - Stream matched rampatch (gngbtfw*.tlv / gngbtfw*.mbn) + board NVM
  *     (gngbtnv*.bXX / .bin) directly from LUN 4 /dev/rufs_bluetooth_b /image/
  *     (0 B ramdisk overhead), disable SoC logging, issue HCI_RESET +
@@ -101,10 +103,17 @@
 #define QCA_HCI_PKT_EVT                 0x04u
 #define QCA_HCI_PKT_ISO                 0x05u
 
+/* QCA Peach/Ganges PERI subsystem UART packets (Linux/SunUEFI QCA_WCN7861) */
+#define QCA_PERI_PKT_CMD                0x31u
+#define QCA_PERI_PKT_EVT                0x34u
+#define QCA_PERI_OP_GENERIC             0xfff1u
+#define QCA_PERI_SUB_SET_BAUD           0x02u
+
 #define QCA_HCI_EVT_INQ_COMPLETE        0x01u
 #define QCA_HCI_EVT_INQ_RESULT          0x02u
 #define QCA_HCI_EVT_CMD_COMPLETE        0x0eu
 #define QCA_HCI_EVT_CMD_STATUS          0x0fu
+#define QCA_HCI_EVT_HW_ERROR            0x10u
 #define QCA_HCI_EVT_INQ_RSSI            0x22u
 #define QCA_HCI_EVT_EXT_INQ_RESULT      0x2fu
 #define QCA_HCI_EVT_LE_META             0x3eu
@@ -119,10 +128,15 @@
 
 #define QCA_HCI_OP_INQUIRY              0x0401u
 #define QCA_HCI_OP_INQUIRY_CANCEL       0x0402u
+#define QCA_HCI_OP_CREATE_CONN          0x0405u
+#define QCA_HCI_OP_DISCONNECT           0x0406u
+#define QCA_HCI_OP_SETUP_SYNC_CONN      0x0428u
+#define QCA_HCI_OP_ENH_SETUP_SYNC       0x043du
 #define QCA_HCI_OP_SET_EVENT_MASK       0x0c01u
 #define QCA_HCI_OP_RESET                0x0c03u
 #define QCA_HCI_OP_WRITE_LOCAL_NAME     0x0c13u
 #define QCA_HCI_OP_WRITE_SCAN_ENABLE    0x0c1au
+#define QCA_HCI_OP_WR_SCO_FLOW_CTL      0x0c2fu
 #define QCA_HCI_OP_WRITE_INQ_MODE       0x0c45u
 #define QCA_HCI_OP_RD_DEF_ERR_DATA_RPT  0x0c5au
 #define QCA_HCI_OP_WR_DEF_ERR_DATA_RPT  0x0c5bu
@@ -131,8 +145,10 @@
 #define QCA_HCI_OP_READ_BD_ADDR         0x1009u
 #define QCA_HCI_OP_LE_SET_SCAN_PARAM    0x200bu
 #define QCA_HCI_OP_LE_SET_SCAN_ENABLE   0x200cu
+#define QCA_HCI_OP_LE_CREATE_CONN       0x200du
 #define QCA_HCI_OP_LE_SET_EXT_SCAN_PRM  0x2041u
 #define QCA_HCI_OP_LE_SET_EXT_SCAN_ENA  0x2042u
+#define QCA_HCI_OP_LE_EXT_CREATE_CONN   0x2043u
 #define QCA_HCI_OP_LE_RD_PER_ADV_SZ     0x204au
 
 #define QCA_EDL_PATCH_CMD_OPCODE        0xfc00u
@@ -236,13 +252,13 @@ struct redwood_bt_nvm_info {
 	uint8_t  new_ds_flags;
 };
 
-#define REDWOOD_BT_H4_MAX_FRAME         1100u
+#define REDWOOD_BT_H4_MAX_FRAME         2060u
 
 /*
  * Stage 3 UART -> H4 frame assembler (protected by g_h4_lock):
- * Buffers partial UART RX bytes (critical at 115200 bps where a 43 B LE AdvReport
- * takes 3.7 ms and a 257 B Extended Inquiry Result takes 22.3 ms) and commits ONLY
- * complete H4 packets into g_h4_ring[], preventing synchronous synthetic VSC replies
+ * Buffers partial UART RX bytes (supporting full A2DP/HID ACL up to 2055 B
+ * and 115200..3.2 Mbps links) and commits ONLY complete H4 packets into
+ * g_h4_ring[], preventing synchronous synthetic VSC replies
  * (bt_h4_push_synthetic) from ever splicing into the middle of an in-flight chip frame.
  */
 struct redwood_bt_h4_rx_asm {
@@ -253,6 +269,23 @@ struct redwood_bt_h4_rx_asm {
 	uint32_t frames_ok;     /* complete H4 frames committed atomically */
 	uint32_t ibs_dropped;   /* QCA 0xFC/0xFD/0xFE dropped between frames */
 	uint32_t resync_drops;  /* unexpected non-H4 bytes or oversized frames dropped */
+};
+
+/*
+ * Stateful H4 TX framer (protected by g_h4_lock):
+ * Tracks exact boundaries of all 4 TX H4 packet types (0x01 CMD, 0x02 ACL,
+ * 0x03 SCO, 0x05 ISO) so coalesced [ACL][VSC] writes still intercept the VSC
+ * while multi-chunk split A2DP/HID ACL payloads starting with 0x01 are NEVER
+ * falsely intercepted as HCI commands.
+ */
+struct redwood_bt_h4_tx_state {
+	uint32_t rem_bytes;     /* remaining continuation bytes of active split frame */
+	uint8_t  rem_type;      /* active continuation H4 packet type */
+	uint32_t acl_pkts;      /* TX ACL packets (A2DP/HID/L2CAP/SDP) */
+	uint32_t acl_bytes;     /* TX ACL bytes */
+	uint32_t sco_pkts;      /* TX SCO/eSCO packets (HFP voice) */
+	uint32_t sco_bytes;     /* TX SCO/eSCO bytes */
+	uint32_t iso_pkts;      /* TX ISO packets (LE Audio) */
 };
 
 /* Stateful H4-frame-aware RX stream filter (0x1002 octet 18 patcher + telemetry observer) */
@@ -275,6 +308,11 @@ struct redwood_bt_rx_filter_state {
 	uint32_t le_adv_evts;   /* LE Advertising / Extended Advertising Report events */
 	uint32_t inq_evts;      /* Classic Inquiry Result events (0x02/0x22/0x2f) */
 	uint32_t inq_comp_evts; /* Classic Inquiry Complete events (0x01) */
+	uint32_t acl_rx_pkts;   /* RX ACL frames (0x02, A2DP/HID/L2CAP/SDP) */
+	uint32_t sco_rx_pkts;   /* RX SCO/eSCO frames (0x03, HFP voice) */
+	uint32_t iso_rx_pkts;   /* RX ISO frames (0x05, LE Audio) */
+	uint32_t hw_err_evts;   /* HCI Hardware Error events (0x10) */
+	uint8_t  last_hw_err;   /* last HCI Hardware Error code */
 };
 
 /* ---- Kernel lifecycle hooks (wired by bt-hook-t111.patch + bt-stage3-t112.patch) ---- */

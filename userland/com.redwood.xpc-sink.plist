@@ -4,6 +4,14 @@
 <dict>
 	<key>EnablePressuredExit</key>
 	<false/>
+	<key>ExitTimeOut</key>
+	<integer>3</integer>
+	<key>ImmediateRejectServices</key>
+	<array>
+		<string>com.apple.biome.access.system</string>
+		<string>com.apple.biome.access.user</string>
+		<string>com.apple.coremedia.endpointmanager.xpc</string>
+	</array>
 	<key>JetsamProperties</key>
 	<dict>
 		<key>ActiveSoftMemoryLimit</key>
@@ -21,7 +29,13 @@
 		<true/>
 		<key>com.apple.backupd</key>
 		<true/>
+		<key>com.apple.biome.access.system</key>
+		<true/>
+		<key>com.apple.biome.access.user</key>
+		<true/>
 		<key>com.apple.bluetooth.xpc</key>
+		<true/>
+		<key>com.apple.coremedia.endpointmanager.xpc</key>
 		<true/>
 		<key>com.apple.wifianalyticsd</key>
 		<true/>

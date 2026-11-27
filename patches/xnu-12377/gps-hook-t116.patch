@@ -1,0 +1,105 @@
+--- a/bsd/dev/hakios_nx789j_modem.c
++++ b/bsd/dev/hakios_nx789j_modem.c
+@@ -63,6 +63,7 @@
+ #include <vm/memory_types.h>
+ 
+ #include "hakios_soc.h"
++#include "redwood_gps.h"
+ 
+ extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
+ extern void ml_io_unmap(vm_offset_t addr, vm_size_t sz);
+@@ -1690,6 +1691,8 @@
+ 	uint32_t active = __atomic_exchange_n(&mpss_pas_active_mask, 0U, __ATOMIC_ACQ_REL);
+ 	uint64_t ans = 0;
+ 
++	redwood_gps_quiesce();
++
+ 	if (active == 0U) {
+ 		return;
+ 	}
+@@ -2683,6 +2686,13 @@
+ 	return err;
+ }
+ 
++static int
++mpss_gps_tx_cb(void *ctx, uint32_t src_port, uint32_t dst_node, uint32_t dst_port,
++    const uint8_t *qmi_pkt, uint32_t len)
++{
++	return qrtr_send((struct mpss_gl_ctx *)ctx, QRTR_PKT_DATA, src_port, dst_node, dst_port, qmi_pkt, len);
++}
++
+ static void
+ qmi_send_empty_req(struct mpss_gl_ctx *g, uint32_t src_port, uint32_t dst_node, uint32_t dst_port,
+     uint16_t txn, uint16_t msg_id)
+@@ -2770,6 +2780,7 @@
+ 		if (vl >= 1U) {
+ 			q->dms_op_mode = (int32_t)v[0];
+ 			q->dms_ok_mask |= (1U << 3);
++			redwood_gps_on_dms_op_mode(q->dms_op_mode);
+ 			say("mpss-l2:   QMI DMS OP_MODE: %d\n", q->dms_op_mode);
+ 		}
+ 		break;
+@@ -3416,6 +3427,8 @@
+ 					qmi_handle_pdmap_req(g, q, h.src_node, h.src_port, txn, msg_id, body + 7U, tlv_len);
+ 				} else if (q->l3a_servers && h.dst_port == QRTR_LOCAL_PORT_RMTFS && flags == QMI_FLAG_REQ) {
+ 					qmi_handle_rmtfs_req(g, q, h.src_node, h.src_port, txn, msg_id, body + 7U, tlv_len);
++				} else if (h.dst_port == RW_GPS_QRTR_LOCAL_PORT) {
++					redwood_gps_on_qmi_rx(h.src_node, h.src_port, body, h.size, now_ms());
+ 				}
+ 			}
+ 		}
+@@ -3440,10 +3453,12 @@
+ 		uint32_t ver = inst & 0xFFU, idx = inst >> 8;
+ 		q->svcs++;
+ 		if (q->svcs <= 28U || svc == QMI_SVC_DMS || svc == QMI_SVC_UIM || svc == QMI_SVC_NAS ||
+-		    svc == QMI_SVC_EFS || svc == QMI_SVC_IPA || svc == QMI_SVC_SERVREG || svc == QMI_SVC_SSCTL) {
++		    svc == QMI_SVC_EFS || svc == QMI_SVC_IPA || svc == QMI_SVC_SERVREG || svc == QMI_SVC_SSCTL ||
++		    svc == RW_GPS_QRTR_SVC_LOC) {
+ 			say("mpss-l2:   QRTR NEW_SERVER svc=%u v%u.%u @ node %u port %u\n",
+ 			    svc, ver, idx, node, port);
+ 		}
++		redwood_gps_on_qrtr_server(svc, inst, node, port);
+ 		if (svc == QMI_SVC_DMS && !q->dms_found) {
+ 			q->dms_found = true;
+ 			q->dms_node = node;
+@@ -3919,6 +3934,7 @@
+ 			}
+ 			if (glp->open && t_open == 0) {
+ 				t_open = now;
++				redwood_gps_bind_transport(mpss_gps_tx_cb, glp);
+ 			}
+ 			while (glp->rx_head != NULL) {
+ 				struct mpss_gl_pkt *pkt = glp->rx_head;
+@@ -3969,6 +3985,8 @@
+ 				qmi_send_empty_req(glp, QRTR_LOCAL_PORT_UIM, qmip->uim_node, qmip->uim_port, 12U, QMI_UIM_GET_SLOTS_STATUS);
+ 				qmi_send_empty_req(glp, QRTR_LOCAL_PORT_UIM, qmip->uim_node, qmip->uim_port, 13U, QMI_UIM_GET_CARD_STATUS);
+ 			}
++			/* Stage 1 strictly read-only QMI_LOC probe (no-op if svc=16 absent) */
++			redwood_gps_poll_stage1(now);
+ 			/* Early exit 500 ms after both DMS and UIM responses arrive */
+ 			if (qmip->dms_ok_mask == 0xFU && qmip->uim_ok_mask == 0x3U) {
+ 				if (t_done == 0) {
+@@ -4062,6 +4080,7 @@
+ 				sleep_ms(50);
+ 			}
+ 		}
++		redwood_gps_unbind_transport();
+ 		gl_cleanup(glp);
+ 	}
+ 
+@@ -4101,6 +4120,7 @@
+ 		kfree_data(bounce, MPSS_L1_STREAM_CHUNK);
+ 	}
+ 	if (ctx != NULL) {
++		redwood_gps_unbind_transport();
+ 		gl_cleanup(&ctx->gl);
+ 		rmtfs_cleanup(&ctx->qmi);
+ 	}
+@@ -4286,6 +4306,7 @@
+ 	uint32_t mode = 0;
+ 	thread_t thread = THREAD_NULL;
+ 
++	redwood_gps_init();
+ 	if (!PE_parse_boot_argn("mpss_probe", &mode, sizeof(mode)) || mode == 0) {
+ 		return;
+ 	}

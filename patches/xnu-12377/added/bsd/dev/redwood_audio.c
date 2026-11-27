@@ -43,10 +43,14 @@
 #include <sys/uio.h>
 #include <vm/vm_kern.h>
 #include <vm/vm_kern_xnu.h>  /* xnu-12377: KMA_* / kmem_alloc moved to the internal header */
+#include <vm/vm_page.h>
 
 extern uint64_t kvtophys(vm_offset_t va);       /* pmap_paddr_t */
 extern vm_offset_t phystokv(uint64_t pa);
 extern uint64_t pmap_find_pa(pmap_t pmap, uint64_t va);
+extern boolean_t vm_object_lock_try(vm_object_t object);
+extern void vm_object_unlock(vm_object_t object);
+extern void vm_page_wire(vm_page_t mem, vm_tag_t tag, boolean_t check_memorystatus);
 
 #define CHUNK_FRAMES    1024            /* what one pass of write() moves */
 #define QUIET_MS        500             /* no write for this long: the writer has stopped */
@@ -411,6 +415,95 @@ swift_clock_sync_icache(uintptr_t kv_a, uintptr_t kv_b, size_t len)
 	__asm__ __volatile__ ("dsb ish\n\tisb" ::: "memory");
 }
 
+static uint64_t swift_clock_wired_pa;
+static bool swift_clock_wiring;
+
+/*
+ * Permanently wire the single patched 16 KiB dyld shared cache physical page via XNU's
+ * canonical vm_page_wire() without unnesting or CoW-breaking code signing (unlike user
+ * mlock() / vm_map_wire_kernel(), which rejects VM_PROT_EXECUTE on iOS). Uses non-blocking
+ * vm_object_lock_try() while holding vm_page_queue_lock so lock-order inversion is impossible,
+ * and records swift_clock_wired_pa under audio_lock so repeated ioctl calls never increment
+ * vmp_wire_count more than once.
+ */
+static bool
+swift_clock_wire_page_once(uint64_t page_pa, uint32_t *wire_count_out)
+{
+	ppnum_t pnum;
+	vm_page_t m;
+	vm_object_t obj;
+	bool wired = false;
+	uint32_t wc = 0;
+
+	lck_mtx_lock(&audio_lock);
+	if (swift_clock_wired_pa == page_pa) {
+		lck_mtx_unlock(&audio_lock);
+		if (wire_count_out != NULL) {
+			*wire_count_out = 1u;
+		}
+		return true;
+	}
+	if (swift_clock_wiring) {
+		lck_mtx_unlock(&audio_lock);
+		return false;
+	}
+	swift_clock_wiring = true;
+	lck_mtx_unlock(&audio_lock);
+
+	pnum = (ppnum_t)(page_pa >> PAGE_SHIFT);
+	m = vm_page_find_canonical(pnum);
+	if (m != VM_PAGE_NULL) {
+		for (int attempt = 0; attempt < 16; attempt++) {
+			lck_mtx_lock(&vm_page_queue_lock);
+			obj = VM_PAGE_OBJECT(m);
+			if (obj == VM_OBJECT_NULL) {
+				lck_mtx_unlock(&vm_page_queue_lock);
+				break;
+			}
+			if (!vm_object_lock_try(obj)) {
+				lck_mtx_unlock(&vm_page_queue_lock);
+				delay(10);
+				continue;
+			}
+			if (VM_PAGE_OBJECT(m) != obj ||
+			    VM_PAGE_GET_PHYS_PAGE(m) != pnum ||
+			    !m->vmp_canonical || !m->vmp_tabled ||
+			    m->vmp_unusual || m->vmp_absent || m->vmp_error ||
+			    m->vmp_cleaning || m->vmp_free_when_done ||
+			    m->vmp_q_state == VM_PAGE_ON_FREE_Q ||
+			    m->vmp_q_state == VM_PAGE_ON_FREE_LOCAL_Q) {
+				lck_mtx_unlock(&vm_page_queue_lock);
+				vm_object_unlock(obj);
+				break;
+			}
+			if (m->vmp_busy) {
+				lck_mtx_unlock(&vm_page_queue_lock);
+				vm_object_unlock(obj);
+				delay(10);
+				continue;
+			}
+			vm_page_wire(m, VM_KERN_MEMORY_OSFMK, FALSE);
+			wc = (uint32_t)m->vmp_wire_count;
+			lck_mtx_unlock(&vm_page_queue_lock);
+			vm_object_unlock(obj);
+			wired = true;
+			break;
+		}
+	}
+
+	lck_mtx_lock(&audio_lock);
+	if (wired) {
+		swift_clock_wired_pa = page_pa;
+	}
+	swift_clock_wiring = false;
+	lck_mtx_unlock(&audio_lock);
+
+	if (wire_count_out != NULL) {
+		*wire_count_out = wc;
+	}
+	return wired;
+}
+
 static int
 audio_patch_swift_clock(struct redwood_swift_clock_patch *req)
 {
@@ -441,8 +534,10 @@ audio_patch_swift_clock(struct redwood_swift_clock_patch *req)
 	const uint64_t k_page_mask = ~0x3fffULL;
 	uint64_t addr_a = req->slot_a_address;
 	uint64_t addr_b = req->slot_b_address;
-	uint64_t pa_a, pa_b, hz, magic = 0;
+	uint64_t pa_a, pa_b, page_pa, hz, magic = 0;
 	unsigned shift = 0;
+	uint32_t wire_count = 0;
+	bool page_wired = false;
 	mach_timebase_info_data_t tb = { 0, 0 };
 	uint32_t patch[9], seen_a[9], seen_b[9], after_a[9], after_b[9];
 	uint32_t cur_a[9], cur_b[9];
@@ -488,6 +583,10 @@ audio_patch_swift_clock(struct redwood_swift_clock_patch *req)
 		return EFAULT;
 	}
 	if (memcmp(seen_a, patch, sizeof(patch)) == 0 && memcmp(seen_b, patch, sizeof(patch)) == 0) {
+		pa_a = pmap_find_pa(get_task_pmap(current_task()), addr_a);
+		if (pa_a != 0) {
+			(void)swift_clock_wire_page_once(pa_a & k_page_mask, &wire_count);
+		}
 		req->hz_applied = hz;
 		req->status = 1u;
 		req->reserved = 0u;
@@ -505,6 +604,8 @@ audio_patch_swift_clock(struct redwood_swift_clock_patch *req)
 		printf("redwood-audio: swift clock: pmap_find_pa failed pa_a=%#llx pa_b=%#llx\n", pa_a, pa_b);
 		return EFAULT;
 	}
+	page_pa = pa_a & k_page_mask;
+	page_wired = swift_clock_wire_page_once(page_pa, &wire_count);
 
 	lck_mtx_lock(&audio_lock);
 	kv_a = (volatile uint32_t *)phystokv(pa_a);
@@ -543,8 +644,8 @@ audio_patch_swift_clock(struct redwood_swift_clock_patch *req)
 	req->hz_applied = hz;
 	req->status = 0u;
 	req->reserved = 0u;
-	printf("redwood-audio: Swift Concurrency clock patched a=%#llx b=%#llx (pa %#llx): 24000000 -> %llu Hz (tb=%u/%u s=%u M=0x%016llx)\n",
-	    addr_a, addr_b, pa_a & k_page_mask, hz, tb.numer, tb.denom, shift, magic);
+	printf("redwood-audio: Swift Concurrency clock patched a=%#llx b=%#llx (pa %#llx wired=%d wc=%u): 24000000 -> %llu Hz (tb=%u/%u s=%u M=0x%016llx)\n",
+	    addr_a, addr_b, page_pa, page_wired ? 1 : 0, wire_count, hz, tb.numer, tb.denom, shift, magic);
 	return 0;
 }
 

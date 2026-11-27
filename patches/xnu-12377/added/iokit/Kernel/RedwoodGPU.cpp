@@ -1069,22 +1069,36 @@ RedwoodGPUUserClient::hostBuffer(struct redwood_host * request)
 	if (request->bytes == 0 || (request->address & 4095) != 0 || size > GPU_BUFFER_MAX || end <= start) {
 		return kIOReturnBadArgument;
 	}
-	memory = IOMemoryDescriptor::withAddressRange(start, end - start, kIODirectionInOut, fTask);
+	bool readonly = (request->flags & MSM_BO_GPU_READONLY) != 0;
+	memory = IOMemoryDescriptor::withAddressRange(start, end - start,
+	    readonly ? kIODirectionOut : kIODirectionInOut, fTask);
 	if (memory == NULL) {
 		return kIOReturnNoMemory;
 	}
 	if ((ret = memory->prepare()) != kIOReturnSuccess) {
 		memory->release();
-		return ret;
+		if (readonly) {
+			return ret;
+		}
+		/* Fallback for read-only host mappings when caller omitted MSM_BO_GPU_READONLY. */
+		readonly = true;
+		memory = IOMemoryDescriptor::withAddressRange(start, end - start, kIODirectionOut, fTask);
+		if (memory == NULL) {
+			return kIOReturnNoMemory;
+		}
+		if ((ret = memory->prepare()) != kIOReturnSuccess) {
+			memory->release();
+			return ret;
+		}
 	}
-	IOMemoryMap * map = memory->map(kIOMapAnywhere);       /* the kernel's view, to push the program's writes out of the cache */
+	IOMemoryMap * map = memory->map(kIOMapAnywhere | (readonly ? kIOMapReadOnly : 0));       /* the kernel's view, to push the program's writes out of the cache */
 	if (map == NULL) {
 		memory->complete();
 		memory->release();
 		return kIOReturnVMError;
 	}
 	IOLockLock(gGPULock);
-	b = newBuffer(memory, from, size, GPU_BUFFER_HOST | (request->flags & MSM_BO_GPU_READONLY), &request->handle);
+	b = newBuffer(memory, from, size, GPU_BUFFER_HOST | (readonly ? MSM_BO_GPU_READONLY : 0), &request->handle);
 	if (b != NULL && size >= (12u << 20)) {
 		static uint32_t said;
 

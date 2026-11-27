@@ -71,6 +71,16 @@ struct redwood_battery_state {
 	int32_t charge_uah, full_uah, design_uah, cycles;      /* 0 when not known (yet) */
 	int32_t usb_type;               /* Linux's POWER_SUPPLY_USB_TYPE_*: 1 a computer's port, 2 a charger, ... */
 	int32_t usb_voltage_uv, usb_current_ua;                 /* what the port gives */
+	/* Step 26 read-only USB-C fast-charge & power telemetry (ADSP battmgr, zero charger writes) */
+	int32_t usb_volt_max_uv;        /* USB_VOLT_MAX (2), negotiated max voltage in uV */
+	int32_t usb_curr_max_ua;        /* USB_CURR_MAX (4), negotiated max current in uA */
+	int32_t usb_icl_ua;             /* USB_INPUT_CURR_LIMIT (5), active charger ICL in uA */
+	int32_t usb_adap_type;          /* USB_ADAP_TYPE (7), Qualcomm adapter type */
+	int32_t usb_real_type;          /* USB_REAL_TYPE (11), real fast-charge protocol (0..9, 0x80..0x82) */
+	int32_t usb_temp_deci_c;        /* USB_TEMP (10), USB-C connector temp in 0.1 C (-2730 if unknown) */
+	int32_t usb_typec_compliant;    /* USB_TYPEC_COMPLIANT (12): 0/1, or -1 if unknown */
+	int32_t usb_scope;              /* USB_SCOPE (13): 0=unknown, 1=sink, 2=source, or -1 if unknown */
+	int32_t typec_cc_orient;        /* BATT_TYPEC_CC_ORIENTATION (31): 0=none, 1=CC1, 2=CC2, or -1 if unknown */
 };
 void redwood_battery_report(const struct redwood_battery_state *state);
 void redwood_net_init(void);            /* en0, if there is something to carry its frames: sys/redwood_net.h */

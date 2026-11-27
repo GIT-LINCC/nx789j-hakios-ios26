@@ -61,11 +61,14 @@ def check_source_invariants() -> None:
     assert 'dlopen("/usr/lib/swift/libswift_Concurrency.dylib", RTLD_LAZY)' in hc
     assert "mlock(" in hc
 
-    # Ensure patch_swift_concurrency_timebase() runs BEFORE the USB open loop
-    pos_patch = hc.index("patch_swift_concurrency_timebase();")
-    pos_usb_loop = hc.index("while (!g_stop)")
+    # Ensure patch_swift_concurrency_timebase() runs BEFORE the USB open loop inside main()
+    main_body = hc[hc.index("int main("):]
+    pos_patch = main_body.index("patch_swift_concurrency_timebase();")
+    pos_usb_loop = main_body.index("while (!g_stop)")
     assert pos_patch < pos_usb_loop, "patch_swift_concurrency_timebase must run before USB loop"
-    print("  PASS: root auth, ARM64 dc/dsb/ic/isb, ABI match, USB-independent hotd init verified")
+    assert "swift_clock_wire_page_once(" in kc, "missing kernel-side vm_page_wire helper"
+    assert "vm_page_find_canonical(" in kc and "vm_page_wire(" in kc and "vm_object_lock_try(" in kc
+    print("  PASS: root auth, ARM64 dc/dsb/ic/isb, kernel vm_page_wire, ABI match, USB-independent hotd init verified")
 
 
 def check_asan_ubsan_logic() -> None:
@@ -162,14 +165,56 @@ exec_emitted_arm64(const uint32_t insns[9], uint64_t x8)
     return hi >> s;
 }
 
-/* Mock kernel ioctl state machine mirroring redwood_audio.c:audio_patch_swift_clock */
+/* Mock kernel ioctl state machine mirroring redwood_audio.c:audio_patch_swift_clock + swift_clock_wire_page_once */
+struct mock_vm_page {
+    uint64_t pnum;
+    bool canonical;
+    bool tabled;
+    bool unusual;
+    bool free_q;
+    int busy_retries;
+    int lock_try_fails;
+    uint32_t wire_count;
+};
+
 struct mock_kernel {
     uint32_t uid;
     uint32_t tb_numer, tb_denom;
     uint64_t page_va;
+    uint64_t page_pa;
     uint32_t page[4096]; /* 16 KiB */
     int icache_sync_calls;
+    uint64_t wired_pa;
+    struct mock_vm_page vm_page;
 };
+
+static bool
+mock_wire_page_once(struct mock_kernel *k, uint64_t page_pa)
+{
+    if (k->wired_pa == page_pa) {
+        return true;
+    }
+    struct mock_vm_page *m = &k->vm_page;
+    uint64_t pnum = page_pa >> 14;
+    if (m->pnum != pnum) return false;
+    for (int attempt = 0; attempt < 16; attempt++) {
+        if (m->lock_try_fails > 0) {
+            m->lock_try_fails--;
+            continue;
+        }
+        if (!m->canonical || !m->tabled || m->unusual || m->free_q) {
+            return false;
+        }
+        if (m->busy_retries > 0) {
+            m->busy_retries--;
+            continue;
+        }
+        m->wire_count++;
+        k->wired_pa = page_pa;
+        return true;
+    }
+    return false;
+}
 
 static int
 mock_ioctl_patch(struct mock_kernel *k, struct redwood_swift_clock_patch *req)
@@ -199,6 +244,7 @@ mock_ioctl_patch(struct mock_kernel *k, struct redwood_swift_clock_patch *req)
     size_t idx_a = (size_t)((a - k->page_va) / 4u);
     size_t idx_b = (size_t)((b - k->page_va) / 4u);
     if (memcmp(&k->page[idx_a], patch, 36) == 0 && memcmp(&k->page[idx_b], patch, 36) == 0) {
+        (void)mock_wire_page_once(k, k->page_pa);
         req->hz_applied = hz;
         req->status = 1u;
         req->reserved = 0u;
@@ -207,6 +253,7 @@ mock_ioctl_patch(struct mock_kernel *k, struct redwood_swift_clock_patch *req)
     if (memcmp(&k->page[idx_a], k_slot_a, 36) != 0 || memcmp(&k->page[idx_b], k_slot_b, 36) != 0) {
         return EOPNOTSUPP;
     }
+    (void)mock_wire_page_once(k, k->page_pa);
     memcpy(&k->page[idx_a], patch, 36);
     memcpy(&k->page[idx_b], patch, 36);
     k->icache_sync_calls++;
@@ -307,6 +354,12 @@ int main(int argc, char **argv)
     k.tb_numer = 625u;
     k.tb_denom = 12u;
     k.page_va = 0x18160c000ULL;
+    k.page_pa = 0x8d6990000ULL;
+    k.vm_page.pnum = k.page_pa >> 14;
+    k.vm_page.canonical = true;
+    k.vm_page.tabled = true;
+    k.vm_page.lock_try_fails = 2; /* verify lock_try contention retry */
+    k.vm_page.busy_retries = 1;   /* verify vmp_busy retry */
     memcpy(&k.page[0x9c8 / 4], k_slot_a, 36);
     memcpy(&k.page[0xa98 / 4], k_slot_b, 36);
 
@@ -332,14 +385,32 @@ int main(int argc, char **argv)
     k.tb_numer = 125u; k.tb_denom = 3u;
     assert(mock_ioctl_patch(&k, &req) == 0 && req.status == 2u && req.hz_applied == 24000000ULL && k.icache_sync_calls == 0);
 
-    /* 19.2 MHz real patch + idempotent 2nd call */
+    /* 19.2 MHz real patch + kernel vm_page_wire once + idempotent 2nd/3rd calls (wire_count must stay 1!) */
     k.tb_numer = 625u; k.tb_denom = 12u;
     assert(mock_ioctl_patch(&k, &req) == 0 && req.status == 0u && req.hz_applied == 19200000ULL && k.icache_sync_calls == 1);
+    assert(k.vm_page.wire_count == 1u && k.wired_pa == k.page_pa);
     assert(memcmp(&k.page[0x9c8 / 4], patch192, 36) == 0);
     assert(memcmp(&k.page[0xa98 / 4], patch192, 36) == 0);
     assert(mock_ioctl_patch(&k, &req) == 0 && req.status == 1u && req.hz_applied == 19200000ULL && k.icache_sync_calls == 1);
+    assert(mock_ioctl_patch(&k, &req) == 0 && req.status == 1u && k.vm_page.wire_count == 1u);
 
-    printf("HARNESS_PASS: 1.1M 19.2MHz [0..230.93y] 0-tick exact, 200k (230.93..292.47y] +0/+1 tick, 8 freqs <=1 tick, all security/idempotency gates PASS\n");
+    /* Reject wiring free/unusual/uncanonical pages cleanly without crashing */
+    struct mock_kernel k_bad;
+    memset(&k_bad, 0, sizeof(k_bad));
+    k_bad.page_pa = 0x900000000ULL;
+    k_bad.vm_page.pnum = k_bad.page_pa >> 14;
+    k_bad.vm_page.canonical = true;
+    k_bad.vm_page.tabled = true;
+    k_bad.vm_page.free_q = true;
+    assert(!mock_wire_page_once(&k_bad, k_bad.page_pa) && k_bad.vm_page.wire_count == 0u);
+    k_bad.vm_page.free_q = false;
+    k_bad.vm_page.unusual = true;
+    assert(!mock_wire_page_once(&k_bad, k_bad.page_pa) && k_bad.vm_page.wire_count == 0u);
+    k_bad.vm_page.unusual = false;
+    k_bad.vm_page.canonical = false;
+    assert(!mock_wire_page_once(&k_bad, k_bad.page_pa) && k_bad.vm_page.wire_count == 0u);
+
+    printf("HARNESS_PASS: 1.1M 19.2MHz [0..230.93y] 0-tick exact, 200k (230.93..292.47y] +0/+1 tick, 8 freqs <=1 tick, vm_page_wire idempotency + all security gates PASS\n");
     return 0;
 }
 '''
@@ -475,8 +546,8 @@ def check_xnu_shadow_compile() -> None:
             elif a.startswith("--ld-path="):
                 pass
             elif a == "-w":
-                # Replace -w with strict -Wall -Wextra -Werror so any real bug/warning fails immediately
-                cmd.extend(["-Wall", "-Wextra", "-Werror"])
+                # Replace -w with strict -Wall -Wextra -Werror -Wframe-larger-than=2048 so any real bug/warning fails immediately
+                cmd.extend(["-Wall", "-Wextra", "-Werror", "-Wframe-larger-than=2048"])
             elif a == "-I" and i + 1 < len(orig_args) and orig_args[i + 1] == "/root/hakios-nx789j/xnu-12377/bsd":
                 # Prepend our repo's modified added/bsd header dir before XNU's copy
                 cmd.extend(["-I", str(REPO / "patches/xnu-12377/added/bsd"), "-I", orig_args[i + 1]])
@@ -506,9 +577,25 @@ def check_xnu_shadow_compile() -> None:
         assert "dc\tcvau" in dis or "dc cvau" in dis, "dc cvau missing in redwood_audio.o"
         assert "ic\tialluis" in dis or "ic ialluis" in dis, "ic ialluis missing in redwood_audio.o"
         assert "___udivti3" not in nm_set, "unexpected ___udivti3 kernel compiler-rt dependency in redwood_audio.o"
-        for sym in ("_kauth_cred_getuid", "_kauth_cred_get", "_clock_timebase_info", "_pmap_find_pa", "_phystokv", "_copyin"):
+        fp_cnt = len(re.findall(r"\t(fadd|fsub|fmul|fdiv|scvtf|ucvtf|fcvtz)", dis))
+        assert fp_cnt == 0, f"unexpected FP arithmetic instructions in kernel object: {fp_cnt}"
+        for sym in (
+            "_kauth_cred_getuid", "_kauth_cred_get", "_clock_timebase_info",
+            "_pmap_find_pa", "_phystokv", "_copyin",
+            "_vm_page_find_canonical", "_vm_page_wire", "_vm_page_locks",
+            "_vm_object_lock_try", "_vm_object_unlock",
+        ):
             assert sym in nm_set, f"{sym} missing in redwood_audio.o undefined symbols"
-        print(f"  PASS: real XNU-12377 arm64e clang-24 -Werror shadow compile 0 errors/0 warnings ({out_o.stat().st_size} B, dc cvau + ic ialluis + kauth_cred_getuid + 0 ___udivti3 verified)")
+        mk = BASE / "xnu-12377/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837"
+        if mk.is_file():
+            mk_syms = {
+                l.split()[2]
+                for l in subprocess.run([llvm_nm, str(mk)], capture_output=True, text=True, check=True).stdout.splitlines()
+                if len(l.split()) >= 3 and l.split()[1] != "U"
+            }
+            missing = sorted(s for s in nm_set if s not in mk_syms)
+            assert not missing, f"unresolved kernel symbols against mach_kernel: {missing}"
+        print(f"  PASS: real XNU-12377 arm64e clang-24 -Werror shadow compile 0 errors/0 warnings ({out_o.stat().st_size} B, dc cvau + ic ialluis + vm_page_wire + {len(nm_set)}/{len(nm_set)} syms resolved + 0 ___udivti3 + FP_ARITH=0)")
 
 
 def check_hotd_artifact() -> None:

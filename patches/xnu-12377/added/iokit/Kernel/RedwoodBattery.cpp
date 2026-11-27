@@ -26,6 +26,7 @@
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSString.h>
 #include <libkern/c++/OSSymbol.h>
 
 /* The same as struct redwood_battery_state in bsd/sys/redwood_input.h, which is not seen from here. */
@@ -39,6 +40,15 @@ struct redwood_battery_state {
 	int32_t charge_uah, full_uah, design_uah, cycles;
 	int32_t usb_type;
 	int32_t usb_voltage_uv, usb_current_ua;
+	int32_t usb_volt_max_uv;
+	int32_t usb_curr_max_ua;
+	int32_t usb_icl_ua;
+	int32_t usb_adap_type;
+	int32_t usb_real_type;
+	int32_t usb_temp_deci_c;
+	int32_t usb_typec_compliant;
+	int32_t usb_scope;
+	int32_t typec_cc_orient;
 };
 
 extern "C" void RedwoodBatteryReport(const void * state, unsigned size);
@@ -100,18 +110,55 @@ RedwoodBattery::object(const char * key, OSObject * value)
 
 /*
  * What iOS calls the charger by (IOPSKeysPrivate.h's kIOPSFamilyCode*, iokit_family_err(sub_iokit_usb, n)),
- * from Linux's POWER_SUPPLY_USB_TYPE_*, as the DSP gives it.
+ * from official NX789J qti_battery_charger.ko power_supply_usb_type_text (0..9) + qc_power_supply_usb_type_text (0x80..0x82).
  */
 static unsigned
 family_code(int usb_type)
 {
 	switch (usb_type) {
 	case 1: return 0xe0004000;      /* SDP, a computer's port: kIOPSFamilyCodeUSBHost */
-	case 2: return 0xe0004004;      /* DCP, a charger: kIOPSFamilyCodeUSBChargingPortDedicated */
+	case 2: case 9:                 /* DCP / BrickID */
+	case 0x80: case 0x81: case 0x82: /* Qualcomm HVDCP / HVDCP_3 / HVDCP_3P5 (QC) */
+		return 0xe0004004;      /* kIOPSFamilyCodeUSBChargingPortDedicated */
 	case 3: return 0xe0004005;      /* CDP, a computer's charging port: kIOPSFamilyCodeUSBChargingPortDownstream */
 	case 5: return 0xe0004009;      /* USB-C: kIOPSFamilyCodeUSBCTypeC */
-	case 6: case 7: case 8: return 0xe000400a;      /* USB Power Delivery: kIOPSFamilyCodeUSBCPD */
+	case 6: case 7: case 8: return 0xe000400a;      /* USB PD / PD_DRP / PD_PPS: kIOPSFamilyCodeUSBCPD */
 	default: return 0xe0004007;     /* kIOPSFamilyCodeUSBUnknown */
+	}
+}
+
+static const char *
+adapter_protocol_name(int usb_type)
+{
+	switch (usb_type) {
+	case 1: return "SDP";
+	case 2: return "DCP";
+	case 3: return "CDP";
+	case 4: return "ACA";
+	case 5: return "USB-C";
+	case 6: return "PD";
+	case 7: return "PD_DRP";
+	case 8: return "PD_PPS";
+	case 9: return "BrickID";
+	case 0x80: return "HVDCP";
+	case 0x81: return "HVDCP_3";
+	case 0x82: return "HVDCP_3P5";
+	default: return "Unknown";
+	}
+}
+
+static const char *
+adapter_description(int usb_type)
+{
+	switch (usb_type) {
+	case 1: return "usb host";
+	case 2: return "dcp charger";
+	case 3: return "cdp host";
+	case 5: return "usb-c charger";
+	case 6: case 7: return "pd charger";
+	case 8: return "pd pps charger";
+	case 0x80: case 0x81: case 0x82: return "qc charger";
+	default: return "usb charger";
 	}
 }
 
@@ -178,25 +225,61 @@ RedwoodBattery::report(const struct redwood_battery_state * b)
 	dicts(b->cycles);
 
 	if (b->external) {
-		OSDictionary * adapter = OSDictionary::withCapacity(6);
-		long long mv = b->usb_voltage_uv / 1000, ma = b->usb_current_ua / 1000;
+		OSDictionary * adapter = OSDictionary::withCapacity(12);
+		long long live_mv = b->usb_voltage_uv > 0 ? (b->usb_voltage_uv / 1000) : 0;
+		long long live_ma = b->usb_current_ua > 0 ? (b->usb_current_ua / 1000) : 0;
+		long long max_mv = b->usb_volt_max_uv > 0 ? (b->usb_volt_max_uv / 1000) : 0;
+		long long max_ma = b->usb_curr_max_ua > 0 ? (b->usb_curr_max_ua / 1000) : 0;
+		long long icl_ma = b->usb_icl_ua > 0 ? (b->usb_icl_ua / 1000) : 0;
+		long long rep_mv = live_mv > 0 ? live_mv : max_mv;
+		long long rep_ma = max_ma > 0 ? max_ma : (live_ma > 0 ? live_ma : icl_ma);
+		long long live_mw = (live_mv * live_ma) / 1000;
+		long long rated_w = (max_mv > 0 && max_ma > 0) ? ((max_mv * max_ma + 500000) / 1000000) :
+		    ((rep_mv * rep_ma + 500000) / 1000000);
+		int eff_type = b->usb_real_type != 0 ? b->usb_real_type :
+		    (b->usb_adap_type != 0 ? b->usb_adap_type : b->usb_type);
 		OSNumber * n;
+		OSString * s;
 
 		if (adapter != NULL) {
-			if ((n = OSNumber::withNumber((unsigned long long) ((mv * ma + 500000) / 1000000), 32)) != NULL) {
+			if ((n = OSNumber::withNumber((unsigned long long) rated_w, 32)) != NULL) {
 				adapter->setObject(kIOPMPSAdapterDetailsWattsKey, n);
 				n->release();
 			}
-			if ((n = OSNumber::withNumber((unsigned long long) ma, 32)) != NULL) {
+			if ((n = OSNumber::withNumber((unsigned long long) rep_ma, 32)) != NULL) {
 				adapter->setObject(kIOPMPSAdapterDetailsAmperageKey, n);
 				n->release();
 			}
-			if ((n = OSNumber::withNumber((unsigned long long) mv, 32)) != NULL) {
+			if ((n = OSNumber::withNumber((unsigned long long) rep_mv, 32)) != NULL) {
 				adapter->setObject(kIOPMPSAdapterDetailsVoltage, n);
 				n->release();
 			}
-			if ((n = OSNumber::withNumber((unsigned long long) family_code(b->usb_type), 32)) != NULL) {
+			if ((n = OSNumber::withNumber((unsigned long long) family_code(eff_type), 32)) != NULL) {
 				adapter->setObject(kIOPMPSAdapterDetailsFamilyKey, n);
+				n->release();
+			}
+			if ((s = OSString::withCString(adapter_description(eff_type))) != NULL) {
+				adapter->setObject("Description", s);
+				s->release();
+			}
+			if ((s = OSString::withCString(adapter_protocol_name(eff_type))) != NULL) {
+				adapter->setObject("Protocol", s);
+				s->release();
+			}
+			if ((n = OSNumber::withNumber((unsigned long long) live_mv, 32)) != NULL) {
+				adapter->setObject("LiveVoltage", n);
+				n->release();
+			}
+			if ((n = OSNumber::withNumber((unsigned long long) live_ma, 32)) != NULL) {
+				adapter->setObject("LiveCurrent", n);
+				n->release();
+			}
+			if ((n = OSNumber::withNumber((unsigned long long) live_mw, 32)) != NULL) {
+				adapter->setObject("LiveMilliWatts", n);
+				n->release();
+			}
+			if (icl_ma > 0 && (n = OSNumber::withNumber((unsigned long long) icl_ma, 32)) != NULL) {
+				adapter->setObject("InputCurrentLimit", n);
 				n->release();
 			}
 			adapter->setObject("IsWireless", kOSBooleanFalse);

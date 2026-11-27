@@ -3357,11 +3357,19 @@ apr_ask(uint8_t service, uint32_t opcode, const void *payload, uint32_t length, 
 #define BATT_CYCLE_COUNT        16
 #define BATT_CHG_FULL_DESIGN    17              /* 5000000 uAh */
 #define BATT_CHG_FULL           18              /* the full charge as the fuel gauge has learnt it, uAh */
+#define BATT_TYPEC_CC_ORIENT    31              /* stock NX789J qti_battery_charger.ko: 0=open, 1=CC1, 2=CC2 */
+#define USB_ONLINE              0
 #define USB_VOLT_NOW            1               /* uV */
+#define USB_VOLT_MAX            2               /* uV, negotiated max adapter voltage */
 #define USB_CURR_NOW            3               /* uA, what the port gives */
+#define USB_CURR_MAX            4               /* uA, negotiated max adapter current */
 #define USB_INPUT_CURR_LIMIT    5               /* uA, the input current limit the charger keeps to (Android: input_current_limit) */
 #define USB_TYPE                6               /* Linux's POWER_SUPPLY_USB_TYPE_*: 1 here, a computer's port */
-#define USB_ONLINE              0
+#define USB_ADAP_TYPE           7               /* stock qti_battery_charger.ko: adapter type (0..9, 0x80..0x82) */
+#define USB_TEMP                10              /* USB-C connector temperature in 0.1 C */
+#define USB_REAL_TYPE           11              /* real fast-charge protocol (SDP/DCP/CDP/C/PD/PD_DRP/PD_PPS/HVDCP*) */
+#define USB_TYPEC_COMPLIANT     12              /* 0=legacy, 1=USB Type-C compliant */
+#define USB_SCOPE               13              /* 0=unknown, 1=system/sink, 2=device/source */
 #define BATTMGR_USB_SET         0x33            /* qti_battery_charger.c BC_USB_STATUS_SET: write_property_id(usb, prop, value) */
 #define BATTMGR_SECONDS         10
 #define MCA_READ                1
@@ -3634,7 +3642,7 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 
 			tell("adsp: battmgr: battery property %u: %s %u (%d)\n", p, ok ? "" : "NO ANSWER", v, (int)v);
 		}
-		for (uint32_t p = 0; mode == 2 && p < 12; p++) {
+		for (uint32_t p = 0; mode == 2 && p < 16; p++) {
 			uint32_t v = 0;
 			bool ok = battmgr_get(BATTMGR_USB_GET, p, &v);
 
@@ -3722,6 +3730,10 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 				b.charge_uah = (int32_t)((uint64_t)5300000 * percent / 10000);
 			}
 			b.usb_voltage_uv = (int32_t)bus;
+			b.usb_temp_deci_c = -2730;
+			b.usb_typec_compliant = -1;
+			b.usb_scope = -1;
+			b.typec_cc_orient = -1;
 			redwood_battery_report(&b);
 		}
 		if (round < 3 || round % 6 == 0 || !good) {
@@ -3736,7 +3748,9 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 	for (unsigned round = 0; !xiaomi_mca && battmgr.wanted && glink.up && glink.channel[CHANNEL_PMIC].open; round++) {
 		struct redwood_battery_state b = { .size = sizeof(b) };
 		uint32_t capacity = 0, status = 0, present = 0, volt = 0, curr = 0, temp = 0, usb = 0;
-		uint32_t usb_type = 0, usb_volt = 0, usb_curr = 0, usb_icl = 0, charge = 0;
+		uint32_t usb_type = 0, usb_volt = 0, usb_volt_max = 0, usb_curr = 0, usb_curr_max = 0;
+		uint32_t usb_icl = 0, usb_adap_type = 0, usb_real_type = 0, charge = 0, opt_val = 0;
+		int32_t usb_temp_deci_c = -2730, usb_typec_compliant = -1, usb_scope = -1, typec_cc_orient = -1;
 		/* Standard Qualcomm SM8750 qcom_battmgr.c has no +1 Xiaomi property shift above 9: temp=12, chg=14, cyc=15, des=16, full=17. */
 		uint32_t off = dada ? 1u : 0u;
 		static uint32_t full, design, cycles;
@@ -3755,8 +3769,24 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 			if (usb) {
 				(void)battmgr_get(BATTMGR_USB_GET, USB_TYPE, &usb_type);
 				(void)battmgr_get(BATTMGR_USB_GET, USB_VOLT_NOW, &usb_volt);
+				(void)battmgr_get(BATTMGR_USB_GET, USB_VOLT_MAX, &usb_volt_max);
 				(void)battmgr_get(BATTMGR_USB_GET, USB_CURR_NOW, &usb_curr);
+				(void)battmgr_get(BATTMGR_USB_GET, USB_CURR_MAX, &usb_curr_max);
 				(void)battmgr_get(BATTMGR_USB_GET, USB_INPUT_CURR_LIMIT, &usb_icl);
+				(void)battmgr_get(BATTMGR_USB_GET, USB_ADAP_TYPE, &usb_adap_type);
+				(void)battmgr_get(BATTMGR_USB_GET, USB_REAL_TYPE, &usb_real_type);
+				if (battmgr_get(BATTMGR_USB_GET, USB_TYPEC_COMPLIANT, &opt_val)) {
+					usb_typec_compliant = (int32_t)opt_val;
+				}
+				if (battmgr_get(BATTMGR_USB_GET, USB_SCOPE, &opt_val)) {
+					usb_scope = (int32_t)opt_val;
+				}
+			}
+			if (battmgr_get(BATTMGR_USB_GET, USB_TEMP, &opt_val)) {
+				usb_temp_deci_c = (int32_t)opt_val;
+			}
+			if (battmgr_get(BATTMGR_BATTERY_GET, BATT_TYPEC_CC_ORIENT, &opt_val)) {
+				typec_cc_orient = (int32_t)opt_val;
 			}
 			battmgr_input_limit(usb_icl, usb_volt, usb != 0);
 			if (round % 30 == 0 || full == 0) {
@@ -3782,13 +3812,23 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 			b.usb_type = (int32_t)usb_type;
 			b.usb_voltage_uv = (int32_t)usb_volt;
 			b.usb_current_ua = (int32_t)usb_curr;
+			b.usb_volt_max_uv = (int32_t)usb_volt_max;
+			b.usb_curr_max_ua = (int32_t)usb_curr_max;
+			b.usb_icl_ua = (int32_t)usb_icl;
+			b.usb_adap_type = (int32_t)usb_adap_type;
+			b.usb_real_type = (int32_t)usb_real_type;
+			b.usb_temp_deci_c = usb_temp_deci_c;
+			b.usb_typec_compliant = usb_typec_compliant;
+			b.usb_scope = usb_scope;
+			b.typec_cc_orient = typec_cc_orient;
 			redwood_battery_report(&b);
 		}
 		if (round < 3 || round % 6 == 0 || !good) {
 			tell("adsp: battmgr: %s capacity %u (hundredths of a percent), status %u, present %u, %d uV, %d uA, temperature %d "
-			    "(hundredths of a degree), charge %u uAh, USB online %u (type %u, %u uV, %u uA, limit %u uA)\n",
+			    "(hundredths of a degree), charge %u uAh, USB online %u (type %u adap %u real %u, %u/%u uV, %u/%u uA, limit %u uA, cc %d)\n",
 			    good ? "the DSP says:" : "NO ANSWER to all of", capacity, status, present, (int)volt, (int)curr, (int)temp,
-			    charge, usb, usb_type, usb_volt, usb_curr, usb_icl);
+			    charge, usb, usb_type, usb_adap_type, usb_real_type, usb_volt, usb_volt_max, usb_curr, usb_curr_max, usb_icl,
+			    typec_cc_orient);
 			if (round % 30 == 0 && good) {
 				tell("adsp: battmgr: full charge %u uAh, as designed %u uAh, %u cycles\n", full, design, cycles);
 			}

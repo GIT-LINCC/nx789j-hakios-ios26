@@ -1,17 +1,24 @@
 /*
  * pandora_sink: runs in place of a disabled launchd daemon (upstream data-a-live 5fc9d2f).
  *
- * Adapted cleanly for trial-48:
+ * Adapted cleanly for trial-48 / trial-116:
  *   - Supports either a single-job LaunchDaemon plist path passed in argv[1]
- *     (e.g. /redwood/LaunchDaemons/com.apple.CommCenter.plist) or upstream's
+ *     (e.g. /redwood/LaunchDaemons/com.redwood.xpc-sink.plist) or upstream's
  *     /System/Library/xpc/launchd.plist lookup by XPC_SERVICE_NAME / argv[0].
  *   - Checks in every Mach service listed in the job's MachServices dict via
  *     bootstrap_check_in(), adds them to a port set, and drains requests:
  *       * MIG requests (0 < msgh_id < 0x10000000) carrying a reply port receive
  *         an immediate MIG_BAD_ID error reply.
- *       * Non-MIG (XPC) requests are held in a 256-slot ring for 1 second
+ *       * Services listed in ImmediateRejectServices (trial-116, e.g. synchronous
+ *         clients such as CoreMedia endpointmanager.xpc and Biome access.{system,user})
+ *         are destroyed immediately (0 ms) so synchronous callers (audiomxd, Control
+ *         Center volume slider, SpringBoard, backboardd) NEVER stall for 1 second.
+ *         A per-service burst guard (>256 msgs in 100 ms) applies a 5 ms micro-backoff
+ *         only against pathological infinite retry loops.
+ *       * Other non-MIG (XPC) requests are held in a 256-slot ring for 1 second
  *         (HOLD_NS) before mach_msg_destroy(), preventing tight-loop XPC reconnect
  *         CPU storms while still returning an error to synchronous callers in ~1s.
+ *   - Installs SIGTERM/SIGINT handler (no SA_RESTART) for instant clean shutdown.
  *   - Logs check-in summary and first 24 messages to both os_log and /dev/console.
  */
 #include <CoreFoundation/CoreFoundation.h>
@@ -20,7 +27,9 @@
 #include <mach/mig_errors.h>
 #include <mach/ndr.h>
 #include <os/log.h>
+#include <signal.h>
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,6 +46,14 @@ extern kern_return_t bootstrap_check_in(mach_port_t bp, const char *service_name
 static os_log_t sink_log;
 static int console_fd = -1;
 static char job[128] = "?";
+static volatile sig_atomic_t g_stop = 0;
+
+static void
+on_term_signal(int sig)
+{
+	(void)sig;
+	g_stop = 1;
+}
 
 static void
 sink_console_log(const char *fmt, ...)
@@ -58,10 +75,13 @@ sink_console_log(const char *fmt, ...)
 	}
 }
 
-#define HOLD_NS  (1000ull * 1000 * 1000)
-#define HOLD_MAX 256
+#define HOLD_NS           (1000ull * 1000 * 1000)
+#define BURST_WINDOW_NS   (100ull * 1000 * 1000)
+#define BURST_LIMIT       256u
+#define BURST_BACKOFF_NS  (5ull * 1000 * 1000)
+#define HOLD_MAX          256
 static mach_msg_header_t *held[HOLD_MAX];
-static uint64_t held_at[HOLD_MAX];
+static uint64_t held_until[HOLD_MAX];
 static unsigned held_head, held_count;
 
 static void
@@ -80,13 +100,21 @@ drop_oldest(void)
 static void
 release_held(uint64_t now)
 {
-	while (held_count && now - held_at[held_head] >= HOLD_NS) {
+	while (held_count && now >= held_until[held_head]) {
 		drop_oldest();
 	}
 }
 
 static void
-hold(mach_msg_header_t *m, uint64_t now)
+release_all_held(void)
+{
+	while (held_count) {
+		drop_oldest();
+	}
+}
+
+static void
+hold_for(mach_msg_header_t *m, uint64_t now, uint64_t duration_ns)
 {
 	mach_msg_header_t *copy = malloc(m->msgh_size);
 	if (copy == NULL) {
@@ -97,10 +125,42 @@ hold(mach_msg_header_t *m, uint64_t now)
 	if (held_count == HOLD_MAX) {
 		drop_oldest();
 	}
-	const unsigned at = (held_head + held_count) % HOLD_MAX;
+	const uint64_t deadline = now + duration_ns;
+	/* Insert sorted by deadline so short 5 ms burst-guard items never queue behind 1 s items. */
+	unsigned pos = held_count;
+	while (pos > 0) {
+		unsigned prev_idx = (held_head + pos - 1) % HOLD_MAX;
+		if (held_until[prev_idx] <= deadline) {
+			break;
+		}
+		unsigned dst_idx = (held_head + pos) % HOLD_MAX;
+		held[dst_idx] = held[prev_idx];
+		held_until[dst_idx] = held_until[prev_idx];
+		pos--;
+	}
+	unsigned at = (held_head + pos) % HOLD_MAX;
 	held[at] = copy;
-	held_at[at] = now;
+	held_until[at] = deadline;
 	held_count++;
+}
+
+static bool
+array_contains_cstr(CFArrayRef arr, const char *target)
+{
+	if (!arr || !target || CFGetTypeID(arr) != CFArrayGetTypeID()) {
+		return false;
+	}
+	const CFIndex n = CFArrayGetCount(arr);
+	for (CFIndex i = 0; i < n; i++) {
+		char buf[128];
+		CFTypeRef v = CFArrayGetValueAtIndex(arr, i);
+		if (v && CFGetTypeID(v) == CFStringGetTypeID() &&
+		    CFStringGetCString(v, buf, sizeof(buf), kCFStringEncodingUTF8) &&
+		    strcmp(buf, target) == 0) {
+			return true;
+		}
+	}
+	return false;
 }
 
 static CFDictionaryRef
@@ -189,6 +249,15 @@ find_job(CFDictionaryRef plist, const char *label, const char *path)
 int
 main(int argc, char **argv)
 {
+	{
+		struct sigaction sa;
+		memset(&sa, 0, sizeof(sa));
+		sa.sa_handler = on_term_signal;
+		sigemptyset(&sa.sa_mask);
+		sa.sa_flags = 0; /* no SA_RESTART so blocking mach_msg exits immediately on SIGTERM */
+		(void)sigaction(SIGTERM, &sa, NULL);
+		(void)sigaction(SIGINT, &sa, NULL);
+	}
 	sink_log = os_log_create("com.data-a-live.sink", "sink");
 	const char *label = getenv("XPC_SERVICE_NAME");
 	const char *path = argc > 0 ? argv[0] : NULL;
@@ -196,7 +265,15 @@ main(int argc, char **argv)
 	mach_port_t set = MACH_PORT_NULL;
 	char names[MAX_SERVICES][128];
 	mach_port_t ports[MAX_SERVICES];
+	bool immediate[MAX_SERVICES];
+	uint64_t burst_win_start[MAX_SERVICES];
+	uint32_t burst_count[MAX_SERVICES];
 	unsigned count = 0;
+	unsigned imm_count = 0;
+
+	memset(immediate, 0, sizeof(immediate));
+	memset(burst_win_start, 0, sizeof(burst_win_start));
+	memset(burst_count, 0, sizeof(burst_count));
 
 	CFDictionaryRef plist = load_plist_at(plist_path);
 	CFDictionaryRef j = plist ? find_job(plist, label, path) : NULL;
@@ -207,6 +284,7 @@ main(int argc, char **argv)
 		}
 	}
 	CFDictionaryRef services = j ? CFDictionaryGetValue(j, CFSTR("MachServices")) : NULL;
+	CFArrayRef imm_list = j ? (CFArrayRef)CFDictionaryGetValue(j, CFSTR("ImmediateRejectServices")) : NULL;
 	if (services && CFGetTypeID(services) == CFDictionaryGetTypeID() &&
 	    mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_PORT_SET, &set) == KERN_SUCCESS) {
 		const CFIndex n = CFDictionaryGetCount(services);
@@ -224,7 +302,12 @@ main(int argc, char **argv)
 				if (kr == KERN_SUCCESS &&
 				    mach_port_insert_member(mach_task_self(), port, set) == KERN_SUCCESS) {
 					strlcpy(names[count], name, sizeof(names[count]));
-					ports[count++] = port;
+					ports[count] = port;
+					immediate[count] = array_contains_cstr(imm_list, name);
+					if (immediate[count]) {
+						imm_count++;
+					}
+					count++;
 				} else {
 					os_log_error(sink_log, "pandora-sink %{public}s: check-in of %{public}s -> %#x",
 					    job, name, kr);
@@ -237,18 +320,19 @@ main(int argc, char **argv)
 	if (plist) {
 		CFRelease(plist);
 	}
-	os_log_error(sink_log, "pandora-sink: in place of %{public}s (%{public}s, label %{public}s, plist %{public}s): %u services checked in",
-	    job, path ? path : "?", label ? label : "none", plist_path, count);
-	sink_console_log("pandora-sink: in place of %s (%s, label %s, plist %s): %u services checked in\n",
-	    job, path ? path : "?", label ? label : "none", plist_path, count);
+	os_log_error(sink_log, "pandora-sink: in place of %{public}s (%{public}s, label %{public}s, plist %{public}s): %u services (%u immediate-reject) checked in",
+	    job, path ? path : "?", label ? label : "none", plist_path, count, imm_count);
+	sink_console_log("pandora-sink: in place of %s (%s, label %s, plist %s): %u services (%u immediate-reject) checked in\n",
+	    job, path ? path : "?", label ? label : "none", plist_path, count, imm_count);
 	if (!count) {
-		for (;;) {
+		while (!g_stop) {
 			pause();
 		}
+		return 0;
 	}
 
 	unsigned logged = 0;
-	for (;;) {
+	while (!g_stop) {
 		union {
 			mach_msg_header_t head;
 			uint8_t bytes[16384 + MAX_TRAILER_SIZE];
@@ -256,10 +340,17 @@ main(int argc, char **argv)
 		const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 		release_held(now);
 		const mach_msg_timeout_t wait = held_count ?
-		    (mach_msg_timeout_t)((held_at[held_head] + HOLD_NS - now) / 1000000 + 1) : MACH_MSG_TIMEOUT_NONE;
+		    (mach_msg_timeout_t)((held_until[held_head] > now ? held_until[held_head] - now : 0) / 1000000 + 1) :
+		    MACH_MSG_TIMEOUT_NONE;
 		kern_return_t kr = mach_msg(&in.head, MACH_RCV_MSG | MACH_RCV_LARGE | (held_count ? MACH_RCV_TIMEOUT : 0),
 		    0, sizeof(in), set, wait, MACH_PORT_NULL);
-		if (kr == MACH_RCV_TIMED_OUT) {
+		if (g_stop) {
+			if (kr == KERN_SUCCESS) {
+				mach_msg_destroy(&in.head);
+			}
+			break;
+		}
+		if (kr == MACH_RCV_TIMED_OUT || kr == MACH_RCV_INTERRUPTED) {
 			continue;
 		}
 		if (kr == MACH_RCV_TOO_LARGE) {
@@ -276,26 +367,50 @@ main(int argc, char **argv)
 			continue;
 		}
 		const char *service = "?";
+		int svc_idx = -1;
 		for (unsigned i = 0; i < count; i++) {
 			if (ports[i] == in.head.msgh_local_port) {
 				service = names[i];
+				svc_idx = (int)i;
 				break;
 			}
 		}
 		const mach_msg_bits_t reply_type = MACH_MSGH_BITS_REMOTE(in.head.msgh_bits);
 		const mach_port_t reply = in.head.msgh_remote_port;
 		const bool mig = in.head.msgh_id > 0 && in.head.msgh_id < 0x10000000;
+		const bool is_imm = (svc_idx >= 0) && immediate[svc_idx];
+		const uint64_t msg_now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+		bool imm_throttled = false;
+		if (!mig && is_imm) {
+			if (burst_win_start[svc_idx] == 0 || msg_now - burst_win_start[svc_idx] >= BURST_WINDOW_NS) {
+				burst_win_start[svc_idx] = msg_now;
+				burst_count[svc_idx] = 1u;
+			} else {
+				burst_count[svc_idx]++;
+				if (burst_count[svc_idx] > BURST_LIMIT) {
+					imm_throttled = true;
+				}
+			}
+		}
 		if (logged < 64) {
+			const char *action = (mig && reply) ? "MIG error reply" :
+			    (is_imm ? (imm_throttled ? "burst-throttled 5 ms" : "dropped immediately") : "dropped after 1 s");
 			logged++;
 			os_log_error(sink_log, "pandora-sink %{public}s: message %d on %{public}s, %{public}s",
-			    job, in.head.msgh_id, service, mig && reply ? "MIG error reply" : "dropped after 1 s");
+			    job, in.head.msgh_id, service, action);
 			if (logged <= 24) {
 				sink_console_log("pandora-sink %s: message %d on %s, %s\n",
-				    job, in.head.msgh_id, service, mig && reply ? "MIG error reply" : "dropped after 1 s");
+				    job, in.head.msgh_id, service, action);
 			}
 		}
 		if (!mig) {
-			hold(&in.head, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+			if (is_imm && !imm_throttled) {
+				mach_msg_destroy(&in.head);
+			} else if (is_imm) {
+				hold_for(&in.head, msg_now, BURST_BACKOFF_NS);
+			} else {
+				hold_for(&in.head, msg_now, HOLD_NS);
+			}
 			continue;
 		}
 		if (mig && reply != MACH_PORT_NULL && reply_type != 0) {
@@ -316,4 +431,6 @@ main(int argc, char **argv)
 		}
 		mach_msg_destroy(&in.head);
 	}
+	release_all_held();
+	return 0;
 }

@@ -2,12 +2,12 @@
  * /redwood/bin/hotd: High-speed USB hot-update, file transfer, exec & respring daemon for NX789J iOS 26.
  * Talks binary HOT1/HOTR protocol over /dev/redwood-usb (DWC3 Port 1).
  */
+#include <arpa/inet.h>
 #include <dirent.h>
-#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <mach/mach_time.h>
-#include <mach-o/loader.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
@@ -19,17 +19,29 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
-#include <sys/mount.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/sysctl.h>
 #include <sys/time.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
+
+#ifndef HOTD_HOST_TEST
+#include <dlfcn.h>
+#include <mach/mach_time.h>
+#include <mach-o/loader.h>
+#include <sys/mount.h>
+#include <sys/sysctl.h>
+#endif
 
 extern char **environ;
 
 #define HOT_DEV_PATH "/dev/redwood-usb"
 #define HOT_MAX_PAYLOAD (512u * 1024u)
+#define HOT_MAX_TUNNELS 16u
+#define HOT_TUN_TX_CAP  65536u
+#define HOT_TUN_TX_FLAG_EOF    (1u << 0)
+#define HOT_TUN_CLOSE_SHUT_WR  (1u << 0)
 
 #define OP_PING        1u
 #define OP_PUT_BEGIN   2u
@@ -44,6 +56,10 @@ extern char **environ;
 #define OP_BENCH_RX   11u
 #define OP_BENCH_TX   12u
 #define OP_STAT       13u
+#define OP_TUN_OPEN   14u
+#define OP_TUN_CLOSE  15u
+#define OP_TUN_XFER   16u
+#define OP_TUN_RESET  17u
 
 struct __attribute__((packed)) hot_req_hdr {
     uint8_t  magic[4]; /* "HOT1" */
@@ -102,11 +118,15 @@ static void klog(const char *fmt, ...)
     int n = vsnprintf(msg, sizeof(msg), fmt, ap);
     va_end(ap);
     if (n <= 0) return;
+#ifdef HOTD_HOST_TEST
+    (void)msg;
+#else
     int fd = open("/dev/console", O_WRONLY);
     if (fd >= 0) {
         (void)write(fd, msg, (size_t)n);
         close(fd);
     }
+#endif
 }
 
 static int read_exact(int fd, uint8_t *buf, size_t n)
@@ -118,8 +138,12 @@ static int read_exact(int fd, uint8_t *buf, size_t n)
         if (r > 0) {
             off += (size_t)r;
         } else if (r == 0) {
+#ifdef HOTD_HOST_TEST
+            return -1;
+#else
             if (g_stop) return -1;
             usleep(1000);
+#endif
         } else {
             if (errno == EINTR) {
                 if (g_stop) return -1;
@@ -436,6 +460,7 @@ static void handle_revert(int fd, uint32_t seq, const uint8_t *p, uint32_t len)
     send_text(fd, seq, 0, "reverted %s -> %s", path, base);
 }
 
+#ifndef HOTD_HOST_TEST
 static struct kinfo_proc *fetch_procs(size_t *out_count)
 {
     int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
@@ -549,6 +574,22 @@ static void handle_sysctl(int fd, uint32_t seq, const uint8_t *p, uint32_t len)
     out[olen] = '\0';
     send_reply(fd, seq, 0, out, (uint32_t)olen);
 }
+#else
+static void handle_ps(int fd, uint32_t seq)
+{
+    send_text(fd, seq, ENOSYS, "ps disabled in host test");
+}
+static void handle_respring(int fd, uint32_t seq, const uint8_t *p, uint32_t len)
+{
+    (void)p; (void)len;
+    send_text(fd, seq, ENOSYS, "respring disabled in host test");
+}
+static void handle_sysctl(int fd, uint32_t seq, const uint8_t *p, uint32_t len)
+{
+    (void)p; (void)len;
+    send_text(fd, seq, ENOSYS, "sysctl disabled in host test");
+}
+#endif
 
 static void handle_run(int fd, uint32_t seq, const uint8_t *p, uint32_t len)
 {
@@ -638,6 +679,419 @@ static void handle_run(int fd, uint32_t seq, const uint8_t *p, uint32_t len)
     send_reply(fd, seq, 0, rep_buf, (uint32_t)used);
 }
 
+/* ---- Step 26: Multiplexed non-blocking TCP port-forwarding tunnel (SSH/SFTP over USB-C) ---------- */
+
+struct hot_tunnel {
+    int      fd;
+    bool     used;
+    bool     shut_wr;
+    bool     want_shut_wr;
+    uint32_t tx_off;
+    uint32_t tx_len;
+    uint8_t  tx_buf[HOT_TUN_TX_CAP];
+};
+
+struct __attribute__((packed)) hot_tun_xfer_rep_hdr {
+    uint32_t active_mask;
+    uint32_t eof_mask;
+    uint32_t rx_count;
+    uint32_t reserved;
+    uint32_t tx_free[HOT_MAX_TUNNELS];
+};
+_Static_assert(sizeof(struct hot_tun_xfer_rep_hdr) == 80, "hot_tun_xfer_rep_hdr ABI size");
+
+static struct hot_tunnel g_tunnels[HOT_MAX_TUNNELS];
+
+static void tun_slot_close(uint32_t id)
+{
+    if (id >= HOT_MAX_TUNNELS) return;
+    if (g_tunnels[id].used) {
+        if (g_tunnels[id].fd >= 0) {
+            close(g_tunnels[id].fd);
+        }
+        g_tunnels[id].fd = -1;
+        g_tunnels[id].used = false;
+        g_tunnels[id].shut_wr = false;
+        g_tunnels[id].want_shut_wr = false;
+        g_tunnels[id].tx_off = 0;
+        g_tunnels[id].tx_len = 0;
+    }
+}
+
+static uint32_t tun_close_all(void)
+{
+    uint32_t closed = 0;
+    for (uint32_t i = 0; i < HOT_MAX_TUNNELS; i++) {
+        if (g_tunnels[i].used) {
+            tun_slot_close(i);
+            closed++;
+        }
+    }
+    return closed;
+}
+
+static uint32_t tun_active_count(void)
+{
+    uint32_t cnt = 0;
+    for (uint32_t i = 0; i < HOT_MAX_TUNNELS; i++) {
+        if (g_tunnels[i].used) cnt++;
+    }
+    return cnt;
+}
+
+static int tun_set_nonblock_nodelay(int sfd)
+{
+    int fl = fcntl(sfd, F_GETFL, 0);
+    if (fl < 0 || fcntl(sfd, F_SETFL, fl | O_NONBLOCK) < 0) return -1;
+    int one = 1;
+    (void)setsockopt(sfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#ifdef SO_NOSIGPIPE
+    (void)setsockopt(sfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+    return 0;
+}
+
+static bool tun_flush_tx(uint32_t id)
+{
+    struct hot_tunnel *t = &g_tunnels[id];
+    while (t->tx_len > 0) {
+        ssize_t w = send(t->fd, t->tx_buf + t->tx_off, t->tx_len, MSG_DONTWAIT);
+        if (w > 0) {
+            t->tx_off += (uint32_t)w;
+            t->tx_len -= (uint32_t)w;
+            if (t->tx_len == 0) t->tx_off = 0;
+        } else if (w < 0 && (errno == EINTR)) {
+            continue;
+        } else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            break;
+        } else {
+            return false;
+        }
+    }
+    if (t->tx_len == 0 && t->want_shut_wr && !t->shut_wr) {
+        (void)shutdown(t->fd, SHUT_WR);
+        t->shut_wr = true;
+    }
+    return true;
+}
+
+static bool tun_queue_tx(uint32_t id, const uint8_t *data, uint32_t len, bool eof)
+{
+    struct hot_tunnel *t = &g_tunnels[id];
+    if (!t->used || t->shut_wr) return false;
+
+    /* Fast path: write directly when nothing is queued */
+    uint32_t off = 0;
+    if (t->tx_len == 0 && len > 0) {
+        while (off < len) {
+            ssize_t w = send(t->fd, data + off, len - off, MSG_DONTWAIT);
+            if (w > 0) {
+                off += (uint32_t)w;
+            } else if (w < 0 && errno == EINTR) {
+                continue;
+            } else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                break;
+            } else {
+                return false;
+            }
+        }
+    }
+    uint32_t rem = len - off;
+    if (rem > 0) {
+        if (t->tx_off > 0) {
+            if (t->tx_len > 0) {
+                memmove(t->tx_buf, t->tx_buf + t->tx_off, t->tx_len);
+            }
+            t->tx_off = 0;
+        }
+        if (rem > HOT_TUN_TX_CAP - t->tx_len) {
+            return false; /* Host violated flow control credit */
+        }
+        memcpy(t->tx_buf + t->tx_len, data + off, rem);
+        t->tx_len += rem;
+    }
+    if (eof) {
+        t->want_shut_wr = true;
+        if (t->tx_len == 0 && !t->shut_wr) {
+            (void)shutdown(t->fd, SHUT_WR);
+            t->shut_wr = true;
+        }
+    }
+    return true;
+}
+
+static void handle_tun_open(int fd, uint32_t seq, const uint8_t *p, uint32_t len)
+{
+    if (len < 4u) {
+        send_text(fd, seq, EINVAL, "tun_open too short");
+        return;
+    }
+    uint16_t port = 0, flags = 0;
+    memcpy(&port, p, 2);
+    memcpy(&flags, p + 2, 2);
+    (void)flags;
+    if (port == 0) {
+        send_text(fd, seq, EINVAL, "tun_open port=0");
+        return;
+    }
+
+    char host[64] = "127.0.0.1";
+    if (len > 4u) {
+        size_t hlen = len - 4u;
+        if (hlen >= sizeof(host)) hlen = sizeof(host) - 1u;
+        memcpy(host, p + 4, hlen);
+        host[hlen] = '\0';
+        host[strnlen(host, sizeof(host) - 1u)] = '\0';
+        if (host[0] == '\0' || strcmp(host, "localhost") == 0) {
+            strcpy(host, "127.0.0.1");
+        }
+    }
+
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_port = htons(port);
+    if (inet_pton(AF_INET, host, &sin.sin_addr) != 1) {
+        send_text(fd, seq, EINVAL, "tun_open bad ipv4: %s", host);
+        return;
+    }
+
+    uint32_t slot = HOT_MAX_TUNNELS;
+    for (uint32_t i = 0; i < HOT_MAX_TUNNELS; i++) {
+        if (!g_tunnels[i].used) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot >= HOT_MAX_TUNNELS) {
+        send_text(fd, seq, EMFILE, "max %u tunnels reached", HOT_MAX_TUNNELS);
+        return;
+    }
+
+    int sfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (sfd < 0) {
+        int e = errno;
+        send_text(fd, seq, (uint32_t)e, "socket: %s", strerror(e));
+        return;
+    }
+    if (tun_set_nonblock_nodelay(sfd) < 0) {
+        int e = errno;
+        close(sfd);
+        send_text(fd, seq, (uint32_t)e, "fcntl: %s", strerror(e));
+        return;
+    }
+
+    int rc = connect(sfd, (struct sockaddr *)&sin, sizeof(sin));
+    if (rc < 0 && errno != EINPROGRESS) {
+        int e = errno;
+        close(sfd);
+        send_text(fd, seq, (uint32_t)e, "connect %s:%u: %s", host, (unsigned)port, strerror(e));
+        return;
+    }
+    if (rc < 0) {
+        int waited = 0;
+        bool connected = false;
+        while (waited < 3000 && !g_stop) {
+            struct pollfd pf = { .fd = sfd, .events = POLLOUT };
+            int pr = poll(&pf, 1, 50);
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                int e = errno;
+                close(sfd);
+                send_text(fd, seq, (uint32_t)e, "connect poll: %s", strerror(e));
+                return;
+            }
+            if (pr > 0) {
+                int soerr = 0;
+                socklen_t slen = sizeof(soerr);
+                if (getsockopt(sfd, SOL_SOCKET, SO_ERROR, &soerr, &slen) < 0) soerr = errno;
+                if (soerr != 0) {
+                    close(sfd);
+                    send_text(fd, seq, (uint32_t)soerr, "connect %s:%u: %s",
+                              host, (unsigned)port, strerror(soerr));
+                    return;
+                }
+                connected = true;
+                break;
+            }
+            waited += 50;
+        }
+        if (!connected) {
+            close(sfd);
+            send_text(fd, seq, ETIMEDOUT, "connect %s:%u timed out", host, (unsigned)port);
+            return;
+        }
+    }
+
+    g_tunnels[slot].fd = sfd;
+    g_tunnels[slot].used = true;
+    g_tunnels[slot].shut_wr = false;
+    g_tunnels[slot].want_shut_wr = false;
+    g_tunnels[slot].tx_off = 0;
+    g_tunnels[slot].tx_len = 0;
+
+    uint32_t rep[2] = { slot, HOT_TUN_TX_CAP };
+    send_reply(fd, seq, 0, rep, sizeof(rep));
+}
+
+static void handle_tun_close(int fd, uint32_t seq, const uint8_t *p, uint32_t len)
+{
+    if (len < 4u) {
+        send_text(fd, seq, EINVAL, "tun_close too short");
+        return;
+    }
+    uint32_t id = 0, flags = 0;
+    memcpy(&id, p, 4);
+    if (len >= 8u) memcpy(&flags, p + 4, 4);
+    if (id >= HOT_MAX_TUNNELS) {
+        send_text(fd, seq, EINVAL, "bad tun_id %u", id);
+        return;
+    }
+    if (g_tunnels[id].used) {
+        if (flags & HOT_TUN_CLOSE_SHUT_WR) {
+            g_tunnels[id].want_shut_wr = true;
+            if (!tun_flush_tx(id)) tun_slot_close(id);
+        } else {
+            tun_slot_close(id);
+        }
+    }
+    send_reply(fd, seq, 0, &id, sizeof(id));
+}
+
+static void handle_tun_xfer(int fd, uint32_t seq, const uint8_t *p, uint32_t len)
+{
+    if (len < 12u) {
+        send_text(fd, seq, EINVAL, "tun_xfer too short");
+        return;
+    }
+    uint32_t wait_ms = 0, max_rx = 0, tx_count = 0;
+    memcpy(&wait_ms, p, 4);
+    memcpy(&max_rx, p + 4, 4);
+    memcpy(&tx_count, p + 8, 4);
+    if (wait_ms > 50u) wait_ms = 50u;
+    uint32_t max_payload_rx = HOT_MAX_PAYLOAD - (uint32_t)sizeof(struct hot_tun_xfer_rep_hdr) - 256u;
+    if (max_rx > max_payload_rx) max_rx = max_payload_rx;
+
+    uint32_t eof_mask = 0;
+    size_t pos = 12u;
+    for (uint32_t i = 0; i < tx_count; i++) {
+        if (pos + 12u > len) {
+            send_text(fd, seq, EINVAL, "tun_xfer truncated tx header");
+            return;
+        }
+        uint32_t tid = 0, tflags = 0, dlen = 0;
+        memcpy(&tid, p + pos, 4);
+        memcpy(&tflags, p + pos + 4, 4);
+        memcpy(&dlen, p + pos + 8, 4);
+        pos += 12u;
+        if (dlen > len - pos) {
+            send_text(fd, seq, EINVAL, "tun_xfer truncated tx data");
+            return;
+        }
+        if (tid < HOT_MAX_TUNNELS && g_tunnels[tid].used) {
+            bool want_eof = (tflags & HOT_TUN_TX_FLAG_EOF) != 0;
+            if (!tun_queue_tx(tid, p + pos, dlen, want_eof)) {
+                eof_mask |= (1u << tid);
+                tun_slot_close(tid);
+            }
+        } else if (tid < HOT_MAX_TUNNELS) {
+            eof_mask |= (1u << tid);
+        }
+        pos += dlen;
+    }
+
+    /* Flush pending TX and collect active sockets for poll() */
+    struct pollfd pfds[HOT_MAX_TUNNELS];
+    uint32_t pids[HOT_MAX_TUNNELS];
+    nfds_t nfds = 0;
+    for (uint32_t i = 0; i < HOT_MAX_TUNNELS; i++) {
+        if (!g_tunnels[i].used) continue;
+        if (g_tunnels[i].tx_len > 0 && !tun_flush_tx(i)) {
+            eof_mask |= (1u << i);
+            tun_slot_close(i);
+            continue;
+        }
+        pfds[nfds].fd = g_tunnels[i].fd;
+        pfds[nfds].events = POLLIN | (g_tunnels[i].tx_len > 0 ? POLLOUT : 0);
+        pfds[nfds].revents = 0;
+        pids[nfds] = i;
+        nfds++;
+    }
+
+    int pr = 0;
+    if (nfds > 0) {
+        pr = poll(pfds, nfds, 0);
+        if (pr == 0 && wait_ms > 0 && !g_stop && eof_mask == 0) {
+            pr = poll(pfds, nfds, (int)wait_ms);
+        }
+    }
+
+    size_t out_pos = sizeof(struct hot_tun_xfer_rep_hdr);
+    uint32_t rx_count = 0;
+    uint32_t rx_budget = max_rx;
+    uint32_t per_tun_cap = (nfds > 1u) ? 65536u : rx_budget;
+    if (per_tun_cap < 4096u) per_tun_cap = rx_budget;
+
+    if (pr > 0) {
+        for (nfds_t k = 0; k < nfds; k++) {
+            uint32_t id = pids[k];
+            if (!g_tunnels[id].used) continue;
+            short rev = pfds[k].revents;
+            if ((rev & POLLOUT) && g_tunnels[id].tx_len > 0) {
+                if (!tun_flush_tx(id)) {
+                    eof_mask |= (1u << id);
+                    tun_slot_close(id);
+                    continue;
+                }
+            }
+            if ((rev & (POLLIN | POLLHUP | POLLERR)) && rx_budget > 8u && out_pos + 8u < HOT_MAX_PAYLOAD) {
+                uint32_t want = rx_budget;
+                if (want > per_tun_cap) want = per_tun_cap;
+                uint32_t room = (uint32_t)(HOT_MAX_PAYLOAD - out_pos - 8u);
+                if (want > room) want = room;
+                ssize_t r = recv(g_tunnels[id].fd, rep_buf + out_pos + 8u, want, MSG_DONTWAIT);
+                if (r > 0) {
+                    uint32_t rlen = (uint32_t)r;
+                    memcpy(rep_buf + out_pos, &id, 4);
+                    memcpy(rep_buf + out_pos + 4, &rlen, 4);
+                    out_pos += 8u + rlen;
+                    rx_budget -= rlen;
+                    rx_count++;
+                } else if (r == 0) {
+                    eof_mask |= (1u << id);
+                    tun_slot_close(id);
+                } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                    eof_mask |= (1u << id);
+                    tun_slot_close(id);
+                }
+            } else if ((rev & (POLLERR | POLLNVAL)) != 0) {
+                eof_mask |= (1u << id);
+                tun_slot_close(id);
+            }
+        }
+    }
+
+    struct hot_tun_xfer_rep_hdr rhdr;
+    memset(&rhdr, 0, sizeof(rhdr));
+    rhdr.eof_mask = eof_mask;
+    rhdr.rx_count = rx_count;
+    for (uint32_t i = 0; i < HOT_MAX_TUNNELS; i++) {
+        if (g_tunnels[i].used) {
+            rhdr.active_mask |= (1u << i);
+            rhdr.tx_free[i] = g_tunnels[i].shut_wr ? 0u : (HOT_TUN_TX_CAP - g_tunnels[i].tx_len);
+        }
+    }
+    memcpy(rep_buf, &rhdr, sizeof(rhdr));
+    send_reply(fd, seq, 0, rep_buf, (uint32_t)out_pos);
+}
+
+static void handle_tun_reset(int fd, uint32_t seq)
+{
+    uint32_t closed = tun_close_all();
+    send_text(fd, seq, 0, "reset closed=%u", closed);
+}
+
+#ifndef HOTD_HOST_TEST
 static int copy_tree_hot(const char *src_dir, const char *dst_dir)
 {
     mkdir(dst_dir, 0755);
@@ -895,7 +1349,96 @@ static void patch_swift_concurrency_timebase(void)
          (unsigned long long)slot_a, (unsigned long long)slot_b,
          mrc, mrc == 0 ? "ok" : strerror(errno));
 }
+#endif /* !HOTD_HOST_TEST */
 
+static void hotd_serve_fd(int fd)
+{
+    while (!g_stop) {
+        if (read_frame_magic(fd) < 0) break;
+        struct hot_req_hdr hdr;
+        memcpy(hdr.magic, "HOT1", 4);
+        if (read_exact(fd, ((uint8_t *)&hdr) + 4, sizeof(hdr) - 4) < 0) break;
+        if (hdr.payload_len > HOT_MAX_PAYLOAD) {
+            send_text(fd, hdr.seq, EMSGSIZE, "payload_len %u > max", hdr.payload_len);
+            continue;
+        }
+        if (hdr.payload_len > 0) {
+            if (read_exact(fd, req_buf, hdr.payload_len) < 0) break;
+        }
+        uint32_t calc = crc32_calc(req_buf, hdr.payload_len);
+        if (calc != hdr.payload_crc32) {
+            send_text(fd, hdr.seq, EILSEQ, "crc mismatch %08x!=%08x", calc, hdr.payload_crc32);
+            continue;
+        }
+
+        switch (hdr.op) {
+        case OP_PING:
+            send_text(fd, hdr.seq, 0, "hotd-v1 pid=%d up=%lds tun=%u",
+                      (int)getpid(), (long)(time(NULL) - start_time), tun_active_count());
+            break;
+        case OP_PUT_BEGIN:
+            handle_put_begin(fd, hdr.seq, req_buf, hdr.payload_len);
+            break;
+        case OP_PUT_CHUNK:
+            handle_put_chunk(fd, hdr.seq, req_buf, hdr.payload_len);
+            break;
+        case OP_PUT_FINISH:
+            handle_put_finish(fd, hdr.seq, req_buf, hdr.payload_len);
+            break;
+        case OP_GET_FILE:
+            handle_get_file(fd, hdr.seq, req_buf, hdr.payload_len);
+            break;
+        case OP_SYSCTL:
+            handle_sysctl(fd, hdr.seq, req_buf, hdr.payload_len);
+            break;
+        case OP_RESPRING:
+            handle_respring(fd, hdr.seq, req_buf, hdr.payload_len);
+            break;
+        case OP_REVERT:
+            handle_revert(fd, hdr.seq, req_buf, hdr.payload_len);
+            break;
+        case OP_PS:
+            handle_ps(fd, hdr.seq);
+            break;
+        case OP_RUN:
+            handle_run(fd, hdr.seq, req_buf, hdr.payload_len);
+            break;
+        case OP_BENCH_RX:
+            send_reply(fd, hdr.seq, 0, &hdr.payload_len, 4);
+            break;
+        case OP_BENCH_TX: {
+            uint32_t want = 65536u;
+            if (hdr.payload_len >= 4u) memcpy(&want, req_buf, 4);
+            if (want > HOT_MAX_PAYLOAD) want = HOT_MAX_PAYLOAD;
+            for (uint32_t i = 0; i < want; i++) rep_buf[i] = (uint8_t)(i & 0xffu);
+            send_reply(fd, hdr.seq, 0, rep_buf, want);
+            break;
+        }
+        case OP_STAT:
+            handle_stat(fd, hdr.seq, req_buf, hdr.payload_len);
+            break;
+        case OP_TUN_OPEN:
+            handle_tun_open(fd, hdr.seq, req_buf, hdr.payload_len);
+            break;
+        case OP_TUN_CLOSE:
+            handle_tun_close(fd, hdr.seq, req_buf, hdr.payload_len);
+            break;
+        case OP_TUN_XFER:
+            handle_tun_xfer(fd, hdr.seq, req_buf, hdr.payload_len);
+            break;
+        case OP_TUN_RESET:
+            handle_tun_reset(fd, hdr.seq);
+            break;
+        default:
+            send_text(fd, hdr.seq, ENOSYS, "unknown op %u", hdr.op);
+            break;
+        }
+    }
+    (void)tun_close_all();
+    upload_abort();
+}
+
+#ifndef HOTD_HOST_TEST
 int main(void)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -909,6 +1452,7 @@ int main(void)
         (void)sigaction(SIGINT, &sa, NULL);
     }
     crc32_init();
+    for (uint32_t i = 0; i < HOT_MAX_TUNNELS; i++) g_tunnels[i].fd = -1;
     start_time = time(NULL);
     ensure_writable_redwood_lib();
     patch_swift_concurrency_timebase();
@@ -922,76 +1466,7 @@ int main(void)
             continue;
         }
         klog("hotd: attached %s\n", HOT_DEV_PATH);
-        while (!g_stop) {
-            if (read_frame_magic(fd) < 0) break;
-            struct hot_req_hdr hdr;
-            memcpy(hdr.magic, "HOT1", 4);
-            if (read_exact(fd, ((uint8_t *)&hdr) + 4, sizeof(hdr) - 4) < 0) break;
-            if (hdr.payload_len > HOT_MAX_PAYLOAD) {
-                send_text(fd, hdr.seq, EMSGSIZE, "payload_len %u > max", hdr.payload_len);
-                continue;
-            }
-            if (hdr.payload_len > 0) {
-                if (read_exact(fd, req_buf, hdr.payload_len) < 0) break;
-            }
-            uint32_t calc = crc32_calc(req_buf, hdr.payload_len);
-            if (calc != hdr.payload_crc32) {
-                send_text(fd, hdr.seq, EILSEQ, "crc mismatch %08x!=%08x", calc, hdr.payload_crc32);
-                continue;
-            }
-
-            switch (hdr.op) {
-            case OP_PING:
-                send_text(fd, hdr.seq, 0, "hotd-v1 pid=%d up=%lds",
-                          (int)getpid(), (long)(time(NULL) - start_time));
-                break;
-            case OP_PUT_BEGIN:
-                handle_put_begin(fd, hdr.seq, req_buf, hdr.payload_len);
-                break;
-            case OP_PUT_CHUNK:
-                handle_put_chunk(fd, hdr.seq, req_buf, hdr.payload_len);
-                break;
-            case OP_PUT_FINISH:
-                handle_put_finish(fd, hdr.seq, req_buf, hdr.payload_len);
-                break;
-            case OP_GET_FILE:
-                handle_get_file(fd, hdr.seq, req_buf, hdr.payload_len);
-                break;
-            case OP_SYSCTL:
-                handle_sysctl(fd, hdr.seq, req_buf, hdr.payload_len);
-                break;
-            case OP_RESPRING:
-                handle_respring(fd, hdr.seq, req_buf, hdr.payload_len);
-                break;
-            case OP_REVERT:
-                handle_revert(fd, hdr.seq, req_buf, hdr.payload_len);
-                break;
-            case OP_PS:
-                handle_ps(fd, hdr.seq);
-                break;
-            case OP_RUN:
-                handle_run(fd, hdr.seq, req_buf, hdr.payload_len);
-                break;
-            case OP_BENCH_RX:
-                send_reply(fd, hdr.seq, 0, &hdr.payload_len, 4);
-                break;
-            case OP_BENCH_TX: {
-                uint32_t want = 65536u;
-                if (hdr.payload_len >= 4u) memcpy(&want, req_buf, 4);
-                if (want > HOT_MAX_PAYLOAD) want = HOT_MAX_PAYLOAD;
-                for (uint32_t i = 0; i < want; i++) rep_buf[i] = (uint8_t)(i & 0xffu);
-                send_reply(fd, hdr.seq, 0, rep_buf, want);
-                break;
-            }
-            case OP_STAT:
-                handle_stat(fd, hdr.seq, req_buf, hdr.payload_len);
-                break;
-            default:
-                send_text(fd, hdr.seq, ENOSYS, "unknown op %u", hdr.op);
-                break;
-            }
-        }
-        upload_abort();
+        hotd_serve_fd(fd);
         close(fd);
         if (g_stop) break;
         sleep(1);
@@ -999,3 +1474,4 @@ int main(void)
     klog("hotd: exiting cleanly on shutdown signal\n");
     return 0;
 }
+#endif /* !HOTD_HOST_TEST */
