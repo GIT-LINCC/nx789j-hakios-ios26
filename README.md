@@ -38,19 +38,17 @@
 
 ---
 
-## 三、关联开源仓库全景
+## 三、项目仓库结构与上游基线
 
-本项目协同以下公开仓库共同构成完整闭环（均已公开）：
+本移植已实现**单仓自足**：所有刷机、内核、UEFI 驱动提取与 GPU 交叉编译辅助文件均已收编至本主仓；外部仅按需配合独立 Recovery 仓库与开源上游代码：
 
 | 仓库 | 角色与用途 |
 | :--- | :--- |
-| **[GIT-LINCC/nx789j-hakios-ios26](https://github.com/GIT-LINCC/nx789j-hakios-ios26)**（本仓库） | iOS 26.6.2 核心源码：UEFI Loader（14 GiB 硬件写锁）、XNU `12377` 全量补丁与驱动、`usbcdc/` 双 CDC 栈、GPU2 G1/G2 补丁、用户态组件、跨平台安全刷机脚本与 Release 启动/字体镜像 |
-| **[GIT-LINCC/nx789j-hakios-gpu2](https://github.com/GIT-LINCC/nx789j-hakios-gpu2)** | Adreno 830 GPU2 交叉编译配方：Dockerfile、Mesa Turnip iOS 交叉编译脚本、`arm64e-apple-ios-pauth` Rust 目标配置与基础补丁 |
-| **[GIT-LINCC/UniXNU-nx789j](https://github.com/GIT-LINCC/UniXNU-nx789j)** | 红魔 10 Pro (`NX789J`) 硬件档案、屏幕面板参数（`panel-nx789j.json`）、GPT 分区表记录、设备树（`nx789j.dts`）及从本机原厂固件提取 UEFI DXE 驱动的脚本（`extract-uefi-drivers.py`） |
-| **[GIT-LINCC/skyward-nx789j](https://github.com/GIT-LINCC/skyward-nx789j)** | Rust 编写的 Android Recovery（已适配红魔 10 Pro `NX789J`），可用于分区调整、数据备份与救砖维护 |
+| **[GIT-LINCC/nx789j-hakios-ios26](https://github.com/GIT-LINCC/nx789j-hakios-ios26)**（本主仓，唯一必看） | iOS 26.6.2 全部现役源码、UEFI Loader（14 GiB 硬件写锁）、UEFI 驱动提取脚本（`scripts/uefi/extract-uefi-drivers.py`）、XNU `12377` 补丁与驱动、`usbcdc/` 双 CDC 栈、GPU2 G1/G2 补丁与交叉编译配置、跨平台刷机脚本及 Release 启动/字体镜像 |
+| **[GIT-LINCC/skyward-nx789j](https://github.com/GIT-LINCC/skyward-nx789j)**（独立 Recovery） | Rust 编写的 Android Recovery（已适配红魔 10 Pro `NX789J`），用于在刷机前划出 `32 GiB unixnu` 分区或救砖维护 |
 | 上游开源基线 | [UniXNU/uefi-sheng](https://github.com/UniXNU/uefi-sheng)（`66421cb`）、[apple-oss-distributions/xnu](https://github.com/apple-oss-distributions/xnu)（`12377.121.6`）、[apple-oss-distributions/hfs](https://github.com/apple-oss-distributions/hfs)（`715.120.4`）、[UniXNU/AdrenoMetal](https://github.com/UniXNU/AdrenoMetal)（`0b7094bf`）、[UniXNU/metal2vulkan](https://github.com/UniXNU/metal2vulkan)（`87a869f7`）、[Mesa Turnip](https://gitlab.freedesktop.org/mesa/mesa)（`85fda3b`）、[superboyyy/hakios-arm64e-dada](https://github.com/superboyyy/hakios-arm64e-dada) |
 
-> 注：早期用于 Stage-A UEFI 联调的厂商闭源驱动暂存仓（`nx789j-build`，含 54 个原厂高通/中兴 `.efi` 二进制）按合规原则保持私有；使用 Release 启动镜像无需此仓，从源码重编 UEFI 时请使用 `UniXNU-nx789j/scripts/extract-uefi-drivers.py` 直接从你自己的设备原厂固件提取对应驱动（清单见 [patches/uefi-nx789j/excluded-binaries.txt](patches/uefi-nx789j/excluded-binaries.txt)）。
+> 注：本仓库不分发厂商闭源 UEFI 驱动；使用 Release 启动镜像无需自编 UEFI，如需从源码重编 UEFI，请使用内置的 [scripts/uefi/extract-uefi-drivers.py](scripts/uefi/extract-uefi-drivers.py) 直接从你自己的设备原厂 `uefi` 固件提取所需 `.efi` 驱动（清单见 [patches/uefi-nx789j/excluded-binaries.txt](patches/uefi-nx789j/excluded-binaries.txt)）。
 
 ---
 
@@ -227,10 +225,8 @@ python scripts/host/run_stage1_trial.py --trial-dir ./release/trial-120 --backup
    mkdir -p "$WORKDIR"
 
    # 准备工具链：clang-24 (/opt/unixnu-linux Apple CLT 兼容层)、clang-18 + lld-link (UEFI)、
-   # rustc nightly + cargo (arm64e-apple-ios-pauth，目标配置见 nx789j-hakios-gpu2/rust/)、meson/ninja
-   # 拉取配套与上游源码树至 $WORKDIR：
-   # - https://github.com/GIT-LINCC/nx789j-hakios-gpu2       (GPU2 构建脚本与 Docker 配方)
-   # - https://github.com/GIT-LINCC/UniXNU-nx789j            (含 scripts/extract-uefi-drivers.py 提取本机原厂 UEFI 驱动)
+   # rustc nightly + cargo (arm64e-apple-ios-pauth，目标配置见 patches/gpu2/arm64e-apple-ios-pauth.json)、meson/ninja
+   # 拉取上游开源基线源码树至 $WORKDIR：
    # - https://github.com/UniXNU/uefi-sheng @ 66421cb        (UEFI 基线 + patches/uefi-nx789j/)
    # - https://github.com/apple-oss-distributions/xnu @ 12377.121.6 (+ apple-oss-distributions/hfs @ 715.120.4)
    # - https://github.com/UniXNU/AdrenoMetal @ 0b7094bf + UniXNU/metal2vulkan @ 87a869f7 + Mesa Turnip @ 85fda3b
@@ -245,9 +241,9 @@ python scripts/host/run_stage1_trial.py --trial-dir ./release/trial-120 --backup
      ```
    - 构建完成后会产出经 `apfsck -cw` 与 `apfs-tool` 全量回读验真的 `system-full-t119.apfs` 及 `.sha256`，复制到 `./release/` 即可按第五节刷入。
 3. **（可选）从源码全量重编 UEFI / XNU / GPU2 / `vendor_boot.img`**：
-   - **UEFI 与 Loader（含 14 GiB 四层写锁）**：应用 `patches/uefi-nx789j/` + 使用 `UniXNU-nx789j/scripts/extract-uefi-drivers.py` 提取你设备原厂 `.efi` 驱动，调整脚本路径后调用 `scripts/uefi/build_uefi_nx789j.sh`、`scripts/uefi/build_loader_nx789j.sh` 与 `scripts/kernel/test_system_full_t119_host.py`（6/6 宿主机边界单测）。
+   - **UEFI 与 Loader（含 14 GiB 四层写锁）**：应用 `patches/uefi-nx789j/` + 使用内置 `scripts/uefi/extract-uefi-drivers.py` 提取你设备原厂 `.efi` 驱动，调整脚本路径后调用 `scripts/uefi/build_uefi_nx789j.sh`、`scripts/uefi/build_loader_nx789j.sh` 与 `scripts/kernel/test_system_full_t119_host.py`（6/6 宿主机边界单测）。
    - **USB Dual-CDC + Wi-Fi (`ath12k`) + XNU `12377.121.6`**：运行 `scripts/kernel/build_usbcdc_12377.py` 与 `scripts/kernel/build_ath12k_nx789j.sh` 生成静态库，合入 `patches/xnu-12377/` 并编译 `mach.development.bcm2837`。
-   - **Adreno 830 GPU2（Runtime v2 + G2 三层按需冲刷）**：参考 [GIT-LINCC/nx789j-hakios-gpu2](https://github.com/GIT-LINCC/nx789j-hakios-gpu2) 与 `patches/gpu2/t120-turnip-host-selective.patch` 编译 `libvulkan_freedreno_t120.dylib`，运行 `scripts/gpu2/build_gpu_t117.py --apply-patches` 编测 `RedwoodMetal_t120`。
+   - **Adreno 830 GPU2（Runtime v2 + G2 三层按需冲刷）**：参考 `scripts/gpu2/build_turnip_ios.sh`、`patches/gpu2/arm64e-apple-ios-pauth.json` 与 `patches/gpu2/t120-turnip-host-selective.patch` 编译 `libvulkan_freedreno_t120.dylib`，运行 `scripts/gpu2/build_gpu_t117.py --apply-patches` 编测 `RedwoodMetal_t120`。
    - **打包 `vendor_boot.img`**：运行 `scripts/pack/pack_trial120.py --profile cam_live --skip-kernel --dadamemlat 0`。
 
 ---

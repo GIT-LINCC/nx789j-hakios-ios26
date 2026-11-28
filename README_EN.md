@@ -38,19 +38,17 @@ Source code, kernel/UEFI/GPU patches, build recipes, and cross-platform safety-h
 
 ---
 
-## 3. Companion Public Repositories
+## 3. Repository Structure & Upstream Baselines
 
-All open-source companion repositories used by this port are publicly available:
+This port is **self-contained in this single repository** (including UEFI driver extraction and GPU cross-compile configs); externally, it pairs only with the standalone Recovery repo and upstream open-source projects:
 
 | Repository | Role & Purpose |
 | :--- | :--- |
-| **[GIT-LINCC/nx789j-hakios-ios26](https://github.com/GIT-LINCC/nx789j-hakios-ios26)** (this repo) | Core iOS 26.6.2 port: UEFI Loader (14 GiB write lock), XNU `12377` patches & drivers, Dual-CDC `usbcdc/`, GPU2 G1/G2 patches, userland tools, portable host flashers & Release boot/font images |
-| **[GIT-LINCC/nx789j-hakios-gpu2](https://github.com/GIT-LINCC/nx789j-hakios-gpu2)** | Adreno 830 GPU2 cross-compilation recipes: Dockerfile, Mesa Turnip iOS build scripts, `arm64e-apple-ios-pauth` Rust target spec, and base patches |
-| **[GIT-LINCC/UniXNU-nx789j](https://github.com/GIT-LINCC/UniXNU-nx789j)** | RedMagic 10 Pro (`NX789J`) hardware inventory, panel JSON (`panel-nx789j.json`), GPT layout notes, DTS (`nx789j.dts`), and `extract-uefi-drivers.py` for extracting stock UEFI DXE drivers from your own device |
-| **[GIT-LINCC/skyward-nx789j](https://github.com/GIT-LINCC/skyward-nx789j)** | Rust Android Recovery with RedMagic 10 Pro (`NX789J`) support for partitioning, backup, and recovery |
+| **[GIT-LINCC/nx789j-hakios-ios26](https://github.com/GIT-LINCC/nx789j-hakios-ios26)** (this repo, primary entry) | Complete iOS 26.6.2 port: UEFI Loader (14 GiB write lock), UEFI driver extractor (`scripts/uefi/extract-uefi-drivers.py`), XNU `12377` patches & drivers, Dual-CDC `usbcdc/`, GPU2 G1/G2 patches & cross-compile configs, portable host flashers & Release boot/font images |
+| **[GIT-LINCC/skyward-nx789j](https://github.com/GIT-LINCC/skyward-nx789j)** (standalone Recovery) | Rust Android Recovery with RedMagic 10 Pro (`NX789J`) support for carving the `32 GiB unixnu` partition and recovery |
 | Upstream Baselines | [UniXNU/uefi-sheng](https://github.com/UniXNU/uefi-sheng) (`66421cb`), [apple-oss-distributions/xnu](https://github.com/apple-oss-distributions/xnu) (`12377.121.6`), [apple-oss-distributions/hfs](https://github.com/apple-oss-distributions/hfs) (`715.120.4`), [UniXNU/AdrenoMetal](https://github.com/UniXNU/AdrenoMetal) (`0b7094bf`), [UniXNU/metal2vulkan](https://github.com/UniXNU/metal2vulkan) (`87a869f7`), [Mesa Turnip](https://gitlab.freedesktop.org/mesa/mesa) (`85fda3b`), [superboyyy/hakios-arm64e-dada](https://github.com/superboyyy/hakios-arm64e-dada) |
 
-> Note: An early Stage-A staging repo (`nx789j-build`) containing 54 proprietary Qualcomm/ZTE stock `.efi` binaries intentionally remains private. Flashing with Release boot images does not require it; developers rebuilding UEFI from source can extract the required drivers directly from their own device's stock firmware using `UniXNU-nx789j/scripts/extract-uefi-drivers.py` (see [patches/uefi-nx789j/excluded-binaries.txt](patches/uefi-nx789j/excluded-binaries.txt)).
+> Note: Proprietary vendor UEFI `.efi` binaries are never redistributed here. Flashing with Release boot images does not require rebuilding UEFI; developers rebuilding UEFI from source can extract the required drivers directly from their own device's stock firmware using the bundled [scripts/uefi/extract-uefi-drivers.py](scripts/uefi/extract-uefi-drivers.py) (see [patches/uefi-nx789j/excluded-binaries.txt](patches/uefi-nx789j/excluded-binaries.txt)).
 
 ---
 
@@ -220,10 +218,8 @@ Use **Linux / WSL2 (Ubuntu 24.04, `≥ 16 GB` RAM, `≥ 60 GB` free disk)**:
    mkdir -p "$WORKDIR"
 
    # Toolchain: clang-24 (/opt/unixnu-linux Apple CLT shim), clang-18 + lld-link (UEFI),
-   # rustc nightly + cargo (arm64e-apple-ios-pauth from nx789j-hakios-gpu2/rust/), meson/ninja.
-   # Clone companion & upstream trees into $WORKDIR:
-   # - https://github.com/GIT-LINCC/nx789j-hakios-gpu2       (GPU2 Docker & Turnip build scripts)
-   # - https://github.com/GIT-LINCC/UniXNU-nx789j            (scripts/extract-uefi-drivers.py for your device's stock UEFI DXE)
+   # rustc nightly + cargo (arm64e-apple-ios-pauth from patches/gpu2/arm64e-apple-ios-pauth.json), meson/ninja.
+   # Clone upstream trees into $WORKDIR:
    # - https://github.com/UniXNU/uefi-sheng @ 66421cb        (+ patches/uefi-nx789j/)
    # - https://github.com/apple-oss-distributions/xnu @ 12377.121.6 (+ apple-oss-distributions/hfs @ 715.120.4)
    # - https://github.com/UniXNU/AdrenoMetal @ 0b7094bf + UniXNU/metal2vulkan @ 87a869f7 + Mesa Turnip @ 85fda3b
@@ -238,9 +234,9 @@ Use **Linux / WSL2 (Ubuntu 24.04, `≥ 16 GB` RAM, `≥ 60 GB` free disk)**:
      ```
    - Copy the resulting `system-full-t119.apfs` and `system-full-t119.apfs.sha256` (verified by both `apfsck -cw` and `apfs-tool`) into `./release/` and continue from Section 5.
 3. **(Optional) Full From-Source Rebuild of UEFI / XNU / GPU2 / `vendor_boot.img`**:
-   - **UEFI & Loader (14 GiB write lock)**: Apply `patches/uefi-nx789j/` + extract your own stock `.efi` drivers via `UniXNU-nx789j/scripts/extract-uefi-drivers.py`, update script paths, then run `scripts/uefi/build_uefi_nx789j.sh`, `scripts/uefi/build_loader_nx789j.sh`, and `scripts/kernel/test_system_full_t119_host.py` (6/6 host gates).
+   - **UEFI & Loader (14 GiB write lock)**: Apply `patches/uefi-nx789j/` + extract your own stock `.efi` drivers via the bundled `scripts/uefi/extract-uefi-drivers.py`, update script paths, then run `scripts/uefi/build_uefi_nx789j.sh`, `scripts/uefi/build_loader_nx789j.sh`, and `scripts/kernel/test_system_full_t119_host.py` (6/6 host gates).
    - **USB Dual-CDC + Wi-Fi (`ath12k`) + XNU `12377.121.6`**: Build static archives with `scripts/kernel/build_usbcdc_12377.py` and `scripts/kernel/build_ath12k_nx789j.sh`, apply `patches/xnu-12377/`, and build `mach.development.bcm2837`.
-   - **Adreno 830 GPU2 (Runtime v2 + G2 Selective Flush)**: Build `libvulkan_freedreno_t120.dylib` with [GIT-LINCC/nx789j-hakios-gpu2](https://github.com/GIT-LINCC/nx789j-hakios-gpu2) + `patches/gpu2/t120-turnip-host-selective.patch`, then run `scripts/gpu2/build_gpu_t117.py --apply-patches` for `RedwoodMetal_t120`.
+   - **Adreno 830 GPU2 (Runtime v2 + G2 Selective Flush)**: Build `libvulkan_freedreno_t120.dylib` using `scripts/gpu2/build_turnip_ios.sh`, `patches/gpu2/arm64e-apple-ios-pauth.json`, and `patches/gpu2/t120-turnip-host-selective.patch`, then run `scripts/gpu2/build_gpu_t117.py --apply-patches` for `RedwoodMetal_t120`.
    - **Pack `vendor_boot.img`**: Run `scripts/pack/pack_trial120.py --profile cam_live --skip-kernel --dadamemlat 0`.
 
 ---
