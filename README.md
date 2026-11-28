@@ -97,9 +97,10 @@
 | :--- | :---: | :--- |
 | `trial-120-boot-images.zip` | `34.6 MiB` | 内含 `boot.img`（UEFI）、`vendor_boot.img`（XNU + GPU G2）及 `payload.json` / `manifest.json` / `vendor_boot.json` |
 | `hkfont01.bin` + `hkfont01.bin.sha256` | `73.0 MiB` | `HKFONT01` CJK 中日韩字体包（写入 `unixnu @ 20 GiB`） |
-| `system-full-t119.apfs.part01` ~ `part05` + `system-full-t119.apfs.sha256` | `7.72 GiB`（5 卷） | 近全量原厂 iOS 26 APFS 系统镜像（因 GitHub 单文件 `2 GiB` 限制切为 5 卷；刷机脚本**支持直接跨卷流式刷入，无需手动合并**） |
 | `com.redwood.fpsmeter_1.0.0_iphoneos-arm64.deb` | `25 KiB` | （可选）屏幕角落实时刷新率插件（支持在设置中开关/切角位/改格式，Sileo 可随时卸载） |
 | `SHA256SUMS.txt` | `<1 KiB` | 全部 Release 文件的 SHA-256 校验清单 |
+
+> **关于 `7.72 GiB` 系统镜像（`system-full-t119.apfs`）**：因体积较大且由 Apple 原厂 iOS 26.0（`23G90`）IPSW 解包组装，**不随 GitHub Release 分发**。请按第六节使用你合法自备的 `iPhone18,1` iOS 26.0 (`23G90`) IPSW 运行 `scripts/userland/build_system_full_t119.py` 本地生成 `system-full-t119.apfs` 与 `system-full-t119.apfs.sha256`，再放入 `./release/` 目录刷入。
 
 可使用 GitHub CLI 一键拉取全部文件，并解压启动镜像包到 `./release/trial-120/`：
 
@@ -164,13 +165,14 @@ python scripts/host/flash_hkfont01.py --image ./release/hkfont01.bin --dry-run
 python scripts/host/flash_hkfont01.py --image ./release/hkfont01.bin --backup-dir ./work/backup
 # 成功标志：HKFONT01_FLASH_VERIFIED_OK ... hfs14G=INTACT slot_b=INTACT
 
-# 2. 离线校验 5 卷 7.720 GiB 系统镜像（验证 APFS NXSB、体积 < 13.80 GiB 与合并后全量 SHA-256）
-python scripts/host/flash_system_full_t119.py --parts-dir ./release --dry-run
+# 2. 离线校验本地构建好的 7.720 GiB 系统镜像（验证 APFS NXSB、体积 < 13.80 GiB 与全量 SHA-256）
+#    （如你的镜像被拆分为 *.part01..NN，也可将 --image 替换为 --parts-dir ./release 直接跨卷流式刷入）
+python scripts/host/flash_system_full_t119.py --image ./release/system-full-t119.apfs --dry-run
 
-# 3. 直接从 5 个分卷流式刷入 unixnu[0..7.720 GiB)（无需额外 8 GiB 硬盘合并空间）
+# 3. 安全分块（512 MiB/块）刷入 unixnu[0..7.720 GiB)
 #    - 首次全新安装（[14 GiB] 尚未格式化 HFSX）：附加 --allow-blank-hfs
 #    - 已有数据升级重刷（强制保护现有 [14 GiB] HFSX 用户数据零触碰）：省略 --allow-blank-hfs
-python scripts/host/flash_system_full_t119.py --parts-dir ./release --backup-dir ./work/backup --allow-blank-hfs
+python scripts/host/flash_system_full_t119.py --image ./release/system-full-t119.apfs --backup-dir ./work/backup --allow-blank-hfs
 # 成功标志：SYSTEM_FULL_T119_FLASH_VERIFIED_OK ... hfs14G=INTACT hkfont01=INTACT slot_b=INTACT
 ```
 

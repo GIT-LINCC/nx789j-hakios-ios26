@@ -97,9 +97,10 @@ Download all assets from **[Releases (`trial-120`)](https://github.com/GIT-LINCC
 | :--- | :---: | :--- |
 | `trial-120-boot-images.zip` | `34.6 MiB` | Contains `boot.img` (UEFI), `vendor_boot.img` (XNU + GPU G2), and `payload.json` / `manifest.json` / `vendor_boot.json` |
 | `hkfont01.bin` + `hkfont01.bin.sha256` | `73.0 MiB` | `HKFONT01` CJK font bundle (flashed at `unixnu @ 20 GiB`) |
-| `system-full-t119.apfs.part01` .. `part05` + `system-full-t119.apfs.sha256` | `7.72 GiB` (5 parts) | Near-unpruned iOS 26 APFS system image (split `< 1.6 GiB`/part for GitHub's 2 GiB limit; **streamed directly from parts by the flasher with zero concatenation needed**) |
 | `com.redwood.fpsmeter_1.0.0_iphoneos-arm64.deb` | `25 KiB` | (Optional) Real-time corner refresh-rate HUD tweak (Settings configurable, Sileo uninstallable) |
 | `SHA256SUMS.txt` | `<1 KiB` | Complete SHA-256 manifest for every Release asset |
+
+> **About the `7.72 GiB` System Image (`system-full-t119.apfs`)**: Because of its multi-GB size and Apple IPSW derivation, `system-full-t119.apfs` is **not hosted on GitHub Releases**. Build `system-full-t119.apfs` + `system-full-t119.apfs.sha256` locally from your own legally obtained `iPhone18,1` iOS 26.0 (`23G90`) IPSW using `scripts/userland/build_system_full_t119.py` (see Section 6) and place them into `./release/`.
 
 Download via `gh` CLI (or browser) and unpack the boot images into `./release/trial-120/`:
 
@@ -155,13 +156,14 @@ python scripts/host/flash_hkfont01.py --image ./release/hkfont01.bin --dry-run
 python scripts/host/flash_hkfont01.py --image ./release/hkfont01.bin --backup-dir ./work/backup
 # Expected: HKFONT01_FLASH_VERIFIED_OK ... hfs14G=INTACT slot_b=INTACT
 
-# 2. Offline validation of the 5-part 7.720 GiB APFS system image (NXSB, < 13.80 GiB, full SHA-256)
-python scripts/host/flash_system_full_t119.py --parts-dir ./release --dry-run
+# 2. Offline validation of your locally built 7.720 GiB APFS system image (NXSB, < 13.80 GiB, full SHA-256)
+#    (If your image is split into *.part01..NN, you can pass --parts-dir ./release instead of --image)
+python scripts/host/flash_system_full_t119.py --image ./release/system-full-t119.apfs --dry-run
 
-# 3. Stream directly from the 5 split parts into unixnu[0..7.720 GiB) (zero 8 GiB merge file needed!)
+# 3. Stream in verified 512 MiB chunks into unixnu[0..7.720 GiB)
 #    - Fresh install ([14 GiB] blank): pass --allow-blank-hfs
 #    - Upgrade preserving existing [14 GiB] HFSX /private/var data: omit --allow-blank-hfs
-python scripts/host/flash_system_full_t119.py --parts-dir ./release --backup-dir ./work/backup --allow-blank-hfs
+python scripts/host/flash_system_full_t119.py --image ./release/system-full-t119.apfs --backup-dir ./work/backup --allow-blank-hfs
 # Expected: SYSTEM_FULL_T119_FLASH_VERIFIED_OK ... hfs14G=INTACT hkfont01=INTACT slot_b=INTACT
 ```
 
