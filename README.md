@@ -1,20 +1,20 @@
-# NX789J iOS 26 (`hakios` / `arm64e`) 双系统移植项目 — `trial-120` 里程碑
+# NX789J iOS 26 (`hakios` / `arm64e`) 双系统移植项目 — `trial-121` 里程碑
 
-> **[简体中文](README.md) | [English](README_EN.md)** · **[GitHub Releases 刷机启动/字体镜像](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/trial-120)**
+> **[简体中文](README.md) | [English](README_EN.md)** · **[GitHub Releases 刷机启动/字体镜像](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases)**
 
 本项目为 **努比亚红魔 10 Pro（`NX789J`，Snapdragon 8 Elite / SM8750，Adreno 830）** 运行原生 **iOS 26.6.2（`23G90`，`iPhone18,1` / `V53AP`，XNU `12377.121.6`）** 的开源源码、内核/UEFI/GPU 补丁、构建与安全刷机工具链，采用 **Slot A（iOS 26）+ Slot B（原厂 Root Android 15，只读保底）** 无损双系统架构。
 
-> **免责声明与仓库边界**：本 Git 仓库正文仅包含纯源码、补丁、构建/打包/刷机脚本与技术文档，不包含大体积镜像或闭源固件；[GitHub Releases (`trial-120`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/trial-120) 仅提供轻量级的预编译启动镜像（`boot.img` + `vendor_boot.img`）与 CJK 字体包（`hkfont01.bin`），**不托管** `7.72 GiB` 的 Apple IPSW 衍生系统镜像（需使用自备原厂 IPSW 本地组装）。本项目仅供技术研究与学习交流，刷机存在风险，请务必按教程完成原厂 A/B 槽二进制校验备份，并严守 `LUN 5` 零触碰红线。
+> **免责声明与仓库边界**：本 Git 仓库正文仅包含纯源码、补丁、构建/打包/刷机脚本与技术文档，不包含大体积镜像或闭源固件；[GitHub Releases](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases) 仅提供轻量级的预编译启动镜像（`boot.img` + `vendor_boot.img`）与 CJK 字体包（`hkfont01.bin`），**不托管** `7.72 GiB` 的 Apple IPSW 衍生系统镜像（需使用自备原厂 IPSW 本地组装）。本项目仅供技术研究与学习交流，刷机存在风险，请务必按教程完成原厂 A/B 槽二进制校验备份，并严守 `LUN 5` 零触碰红线。
 
 ---
 
-## 一、当前封板里程碑：`trial-120`（Step 28D 存储 + GPU 全栈闭环）
+## 一、当前验证里程碑：`trial-121`（扫描同步双保险 + 上游 PR #74 + Step 28D 全栈闭环）
 
-- **最新 Release / 标签**：[`trial-120`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/trial-120) / `milestone-t120-gpu-g2-120hz-selective-host-flush`
+- **最新源码标签**：`trial-121` / `milestone-t121-scanout-sync-and-iosurface-usecount`（详细排障与遥测见 [docs/scanout_sync_t121.md](docs/scanout_sync_t121.md)）
 - **核心架构突破**：
   1. **原生 `5.5 GiB` HFSX+Journal 持久数据卷（`var_fs=hfs`）**：在 XNU `12377` 中静态集成 Apple 开源 `hfs-715.120.4`，直接挂载 `unixnu [14, 19.5 GiB)`（`/dev/ufs_var`）作为原生可写 `/private/var`，**净释放 `916 MiB` Wired RAM**（稳态 Wired RAM 仅 `~1.32 GiB`，总可用内存 `>4.4 GiB`），彻底告别 `ramfs` + 关机全量打包。
   2. **四层硬件写锁收紧至 `[14, 19.5 GiB)` + `7.720 GiB` 近全量原厂系统**：退役 `[6, 14 GiB)` 旧 `var_store` 槽位，在 UEFI Loader、XNU `redwood_ufs`、XNU `redwood_ufshc` 与 APFS VFS 四层将写权限锁死在 `[14, 19.5 GiB)`（`[0, 14 GiB)` 系统区与 `[20 GiB]` 字体区硬件只读）；产出并双引擎验真 **`7.720 GiB`** 近全量原厂系统（`231,508` 文件，`apfsck -cw clean` + `278,310` 条目全回读 PASS）。
-  3. **新一代 Adreno 830 GPU 运行时 + G2 三层按需 `RW_HOST` 冲刷（满血 120 Hz）**：升级至 **`UniXNU/AdrenoMetal 0b7094bf` + `UniXNU/metal2vulkan 87a869f7`**（Runtime v2 + P1–P6），叠加 `RedwoodGPU.cpp` + Turnip (`tu_darwin_touch_host`) + `AdrenoMetal` 三层按需宿主缓存冲刷，每提交 CPU `dc cvac` 从 **`6,039–17,600 µs`（`79.5 MB`）骤降至 `8 µs`（`90 KB`，-99.89%）**，`MiniIOMobileFramebuffer` 达成 **`84.4%` 帧间隔 `< 10 ms`、中位 `< 9 ms`**，`vendor_boot_a` Payload 净瘦身 **`-7.84 MB`（`36.80 / 95.90 MB`）**。
+  3. **新一代 Adreno 830 GPU 运行时 + G2 三层按需 `RW_HOST` 冲刷 + `trial-121` 扫描同步双保险（满血 120 Hz 无撕裂）**：升级至 **`UniXNU/AdrenoMetal 0b7094bf` + `UniXNU/metal2vulkan 87a869f7`**（Runtime v2 + P1–P6 + 上游 PR #74 16 B `IOSurface` 行对齐修复 SF Symbols），叠加 G2 三层按需宿主缓存冲刷（`8 µs` / `90 KB`，-99.89%）；在 `trial-121` 中为 `backboardd` 写表面提交增加精准同步等待，并在内核 `MiniIOSurface` / `MiniIOMobileFramebuffer` 中新增 `MiniIOSurfaceSetKernelUse` 及 `scanout()` 完成后再释放 `fSwapLock`，彻底根治锁屏唤醒/息屏/多任务黑带与 64 px 锯齿撕裂（实机连续 6 窗口 `fStatStale=0/0`、`fStatHeld=0`、驱动耗时 `1.59–2.64 ms`、中位帧间隔 `< 9–10 ms`，`vendor_boot_a` Payload `36.81 / 95.90 MB`）。
 
 ---
 

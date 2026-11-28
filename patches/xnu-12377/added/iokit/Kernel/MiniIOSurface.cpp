@@ -914,6 +914,24 @@ MiniIOSurfaceUsage(uint32_t * count, uint64_t * bytes)
 }
 
 void
+MiniIOSurfaceSetKernelUse(MiniIOSurface * s, int delta)
+{
+	if (s == NULL || gSurfaceLock == NULL) {
+		return;
+	}
+	IOLockLock(gSurfaceLock);
+	if (delta > 0 || s->useCount[0] != 0) {
+		s->useCount[0] += (uint32_t) delta;
+		if (s->kbase != NULL) {
+			__atomic_store_n(&s->shared()->useCount,
+			    ((uint64_t) s->useCount[1] << 32) | s->useCount[0],
+			    __ATOMIC_RELEASE);
+		}
+	}
+	IOLockUnlock(gSurfaceLock);
+}
+
+void
 MiniIOSurfaceDrop(MiniIOSurface * s)
 {
 	if (s == NULL) {

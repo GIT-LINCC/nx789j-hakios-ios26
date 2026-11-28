@@ -1,20 +1,20 @@
-# NX789J iOS 26 (`hakios` / `arm64e`) Dual-Boot Port — `trial-120` Milestone
+# NX789J iOS 26 (`hakios` / `arm64e`) Dual-Boot Port — `trial-121` Milestone
 
-> **[English](README_EN.md) | [简体中文](README.md)** · **[GitHub Releases Boot & Font Images](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/trial-120)**
+> **[English](README_EN.md) | [简体中文](README.md)** · **[GitHub Releases Boot & Font Images](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases)**
 
 Source code, kernel/UEFI/GPU patches, build recipes, and cross-platform safety-hardened flashing toolchain for running native **iOS 26.6.2 (`23G90`, `iPhone18,1` / `V53AP`, XNU `12377.121.6`)** on the **nubia RedMagic 10 Pro (`NX789J`, Snapdragon 8 Elite / SM8750, Adreno 830)** in a lossless **Slot A (iOS 26) + Slot B (Stock Rooted Android 15 fallback)** dual-boot setup.
 
-> **Disclaimer & Scope**: The Git source tree stores pure source code, patches, build/flashing scripts, and documentation only (no disk images or closed-source firmware). [GitHub Releases (`trial-120`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/trial-120) hosts lightweight pre-built boot images (`boot.img` + `vendor_boot.img`) and the CJK font bundle (`hkfont01.bin`), and intentionally **does not** distribute the `7.72 GiB` Apple IPSW-derived APFS root filesystem (build it locally from your own IPSW). This project is strictly for technical research and educational use; complete the binary-verified Slot A/B backup below and strictly obey the `LUN 5` zero-touch redline.
+> **Disclaimer & Scope**: The Git source tree stores pure source code, patches, build/flashing scripts, and documentation only (no disk images or closed-source firmware). [GitHub Releases](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases) hosts lightweight pre-built boot images (`boot.img` + `vendor_boot.img`) and the CJK font bundle (`hkfont01.bin`), and intentionally **does not** distribute the `7.72 GiB` Apple IPSW-derived APFS root filesystem (build it locally from your own IPSW). This project is strictly for technical research and educational use; complete the binary-verified Slot A/B backup below and strictly obey the `LUN 5` zero-touch redline.
 
 ---
 
-## 1. Current Sealed Milestone: `trial-120` (Step 28D Storage + GPU Full-Stack Closure)
+## 1. Current Verified Milestone: `trial-121` (Scanout Sync Hardening + Upstream PR #74 + Step 28D Closure)
 
-- **Latest Release / Tag**: [`trial-120`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/trial-120) / `milestone-t120-gpu-g2-120hz-selective-host-flush`
+- **Latest Source Tag**: `trial-121` / `milestone-t121-scanout-sync-and-iosurface-usecount` (full root-cause analysis & telemetry in [docs/scanout_sync_t121.md](docs/scanout_sync_t121.md))
 - **Key Architectural Breakthroughs**:
   1. **Native `5.5 GiB` HFSX+Journal Persistent `/private/var` (`var_fs=hfs`)**: Statically integrates Apple's open-source `hfs-715.120.4` into XNU `12377`, mounting `unixnu [14, 19.5 GiB)` (`/dev/ufs_var`) directly as read-write `/private/var`. **Reclaims `916 MiB` of Wired RAM** (`~1.32 GiB` steady Wired RAM, `>4.4 GiB` available RAM) and retires legacy `ramfs` + shutdown archiving.
   2. **4-Layer Hardware Write Lock Tightened to `[14, 19.5 GiB)` + `7.720 GiB` Near-Unpruned Stock System**: Retires legacy `[6, 14 GiB)` `var_store` slots and locks all writes across UEFI Loader, XNU `redwood_ufs`, XNU `redwood_ufshc`, and APFS VFS strictly to `[14, 19.5 GiB)` (keeping `[0, 14 GiB)` system & `[20 GiB]` fonts hardware read-only). Produces a dual-verified **`7.720 GiB`** near-unpruned stock iOS 26.6.2 image (`231,508` files, `apfsck -cw clean` + `278,310`-entry full readback PASS).
-  3. **Next-Gen Adreno 830 Metal Runtime + G2 3-Layer Selective `RW_HOST` Flush (Full 120 Hz)**: Upgrades to **`UniXNU/AdrenoMetal 0b7094bf` + `UniXNU/metal2vulkan 87a869f7`** (Runtime v2 + P1–P6) paired with 3-layer selective host cache flushing across `RedwoodGPU.cpp`, Turnip (`tu_darwin_touch_host`), and `AdrenoMetal`. Cuts per-submit CPU `dc cvac` cost from **`6,039–17,600 µs` (`79.5 MB`) down to `8 µs` (`90 KB`, -99.89%)**, delivering **`84.4%` frame intervals `< 10 ms` (median `< 9 ms`)** while shrinking `vendor_boot_a` payload by **`-7.84 MB` (`36.80 / 95.90 MB`)**.
+  3. **Next-Gen Adreno 830 Metal Runtime + G2 Selective Flush + `trial-121` Scanout Sync Hardening (Tearing-Free 120 Hz)**: Upgrades to **`UniXNU/AdrenoMetal 0b7094bf` + `UniXNU/metal2vulkan 87a869f7`** (Runtime v2 + P1–P6 + upstream PR #74 16-byte IOSurface row alignment for SF Symbols) paired with G2 3-layer selective `RW_HOST` cache flushing (`8 µs` / `90 KB`, -99.89%). `trial-121` adds targeted `backboardd` surface-presentation commit sync plus kernel `MiniIOSurfaceSetKernelUse` and post-`scanout()` `fSwapLock` release in `MiniIOMobileFramebuffer`, eliminating Lock Screen wake/sleep and App Switcher horizontal black bands & 64-px tile tearing (`fStatStale=0/0`, `fStatHeld=0`, `1.59–2.64 ms` driver time, `< 9–10 ms` median frame interval, `36.81 / 95.90 MB` payload).
 
 ---
 

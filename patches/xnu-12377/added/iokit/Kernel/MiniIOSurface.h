@@ -181,6 +181,8 @@ bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t millisecond
 /* Clean & invalidate CPU D-cache covering a surface's pixel buffer (for GPU<->CPU coherency on non-coherent DMA). */
 void            MiniIOSurfaceFlushPixels(MiniIOSurface * surface);
 MiniIOSurface * MiniIOSurfaceCreateSimple(uint32_t width, uint32_t height, uint32_t pixelFormat);
+/* Kernel-held IOSurface useCount (e.g. IOMobileFramebuffer scanout in flight, visible via IOSurfaceIsInUse). */
+void            MiniIOSurfaceSetKernelUse(MiniIOSurface * surface, int delta);
 void            MiniIOSurfaceDrop(MiniIOSurface * surface);
 /* A Mach send right for the surface in the task (what IOSurfaceCreateMachPort gives); 0 on failure. */
 mach_port_name_t MiniIOSurfaceMakeSendRight(task_t task, MiniIOSurface * surface);

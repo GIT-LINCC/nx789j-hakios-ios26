@@ -14,7 +14,7 @@ index 380b11c..0b946de 100644
  // user ids whose files it trusts there: its device then asks that directory, read only and by the layer's owner and mode rules, for
  // what its own cache lacks. The process that fills the layer passes writer true and opens its device in the layer's directory: what
 diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
-index f98bb57..61b3086 100644
+index f98bb57..39d9d3b 100644
 --- a/NativeBridgeMetalFrontend.mm
 +++ b/NativeBridgeMetalFrontend.mm
 @@ -57,6 +57,12 @@
@@ -174,7 +174,25 @@ index f98bb57..61b3086 100644
   self.committed=YES;
   self.committedUs=nowUs();
   commitCpu=threadCpuUs();commitTid=threadIdLow();
-@@ -3824,6 +3865,17 @@ static char kUserDictionaryKey;
+@@ -3803,6 +3844,17 @@ static char kUserDictionaryKey;
+  frontStage(traceNumber,self.commitIndex,2);
+  ENCODE([self submit]);
+  encodeFlush();
++ // NX789J / MiniIOMobileFramebuffer scanout synchronization:
++ // MiniIOMobileFramebuffer double-buffers two display IOSurfaces and copies each 13 MB frame on 4 CPU
++ // scanoutSlice threads (~3.6 ms) without holding IOSurface useCount. Under async Runtime v2 commits,
++ // backboardd submits swaps before RedwoodGPU finishes (fStatStale / fStatStaleShown) and pipelines
++ // frame N+2 into the surface being copied, causing horizontal black bands and 64-px stepped tearing.
++ // Waiting only on the render server's surface-writing command buffers eliminates the race (fStatStale
++ // 0/0, driver time 6.05 ms -> 2.07 ms, 73 -> 82 fps) while keeping client and non-surface CBs async.
++ if(nativeIsRenderServer() && self.nativePresentation) {
++  encodeDrain();
++  if(!self.failedLocally && _handle)nmb_command_buffer_wait(_handle,0);
++ }
+ }
+ // The runtime's half of a commit, on the encoding thread after the command buffer's encoders.
+ - (void)submit {
+@@ -3824,6 +3876,17 @@ static char kUserDictionaryKey;
   if(!self.encodeFailure) {
    frontStage(traceNumber,self.commitIndex,4);
    const uint64_t flushed=flushSurfaces(_surfaces);
@@ -192,7 +210,27 @@ index f98bb57..61b3086 100644
    frontStage(traceNumber,self.commitIndex,5,flushed,(uint32_t)_surfaces.count);
    if(gLogTextures)dumpSurfacesOnce(_surfaces,_resourceOwners);
    for(WatchedSource &source:watched){source.hash=hashSource(source.bytes,source.length);gSourcesWatched[source.surface]++;}
-@@ -4815,6 +4867,7 @@ static void fillBaseLimits(id device);
+@@ -4664,11 +4727,14 @@ static void fillBaseLimits(id device);
+ - (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(NSUInteger)format {
+  return ((NSUInteger (*)(id,SEL,NSUInteger))objc_msgSend)(self,sel_registerName("minimumLinearTextureAlignmentForPixelFormat:"),format);
+ }
+-// SPI: the row alignment a read-only texture over an IOSurface needs. Answered unasked it was 0 (a divisor for its callers); the linear
+-// texture alignment of the widest common format is the same rule this GPU applies to any linear image.
+-- (NSUInteger)iosurfaceReadOnlyTextureAlignmentBytes {
+- return ((NSUInteger (*)(id,SEL,NSUInteger))objc_msgSend)(self,sel_registerName("minimumLinearTextureAlignmentForPixelFormat:"),MTLPixelFormatRGBA16Float);
+-}
++// SPI: the row alignment a texture over an IOSurface needs (unanswered it was 0, a divisor for its callers). Core Image
++// (CIMetalTextureCreateFromPaddedIOSurface) and Metal's stride check refuse a surface whose rows are not a multiple of it, and
++// IOSurfaceCreate and CGBitmapContext align 8-bit four-channel rows to 16 or 32 bytes (SF Symbol rasterization in IconFoundation:
++// 72x52 at 288 bytes, 36x26 and 38x38 at 160): answering the linear alignment (64) dropped those glyphs. A texture over a buffer
++// whose rows the device's linear image does not take is the runtime's copy (check_over), so 16 is safe; the runtime answer is the
++// same (capabilities::IOSURFACE_ROW_ALIGNMENT). Linear textures over buffers keep the device's linear alignment.
++- (NSUInteger)iosurfaceTextureAlignmentBytes {return 16;}
++- (NSUInteger)iosurfaceReadOnlyTextureAlignmentBytes {return 16;}
+ - (uint64_t)registryID {return gRegistryID;}
+ - (NSUInteger)maxBufferLength {return nmb_device_max_buffer_length(gDevice);}
+ - (BOOL)hasUnifiedMemory {return YES;}
+@@ -4815,6 +4881,7 @@ static void fillBaseLimits(id device);
  }
  - (id<MTLBuffer>)newBufferWithBytesNoCopy:(void *)pointer length:(NSUInteger)length options:(MTLResourceOptions)options deallocator:(void (^)(void *,NSUInteger))deallocator {
   if(!pointer)return nil;
@@ -200,7 +238,7 @@ index f98bb57..61b3086 100644
   void *context=deallocator?(__bridge_retained void *)[deallocator copy]:nullptr;
   NmbBuffer *handle=nmb_buffer_new_no_copy_releasing(gDevice,pointer,length,options,context?releaseBlock:nullptr,context);
   if(!handle) {
-@@ -4859,14 +4912,127 @@ static void fillBaseLimits(id device);
+@@ -4859,14 +4926,127 @@ static void fillBaseLimits(id device);
   NBTexture *texture=planes>=2?textureOnSurface(buffer,d,surface,plane,start-(uintptr_t)base,row):textureOnBuffer(buffer,d,start-(uintptr_t)base,row,true);
   if(!texture){refuseSurface(5,surface,d,plane,start-(uintptr_t)base,row);return nil;}
   if(gLogTextures)logTexture("iosurface",d,surface,plane,base,start-(uintptr_t)base,row,texture!=nil);
@@ -331,7 +369,7 @@ index f98bb57..61b3086 100644
   if(error)*error=nil;return (id<MTLLibrary>)library;
  }
  // A library file that cannot be read (macOS run36: QuartzCore's default.metallib failed with NSCocoaErrorDomain 260 on a fresh Data
-@@ -4885,13 +5051,51 @@ static void reportUnreadableLibrary(NSString *path) {
+@@ -4885,13 +5065,51 @@ static void reportUnreadableLibrary(NSString *path) {
   }
   os_log(OS_LOG_DEFAULT,"NativeAdrenoMetal library unreadable: %{public}s open errno %d:%{public}s",full,openErrno,walk.c_str());
  }
@@ -387,7 +425,7 @@ index f98bb57..61b3086 100644
   if(error)*error=nil;return (id<MTLLibrary>)library;
  }
  - (id<MTLLibrary>)newLibraryWithURL:(NSURL *)url error:(NSError **)error {
-@@ -4900,8 +5104,17 @@ static void reportUnreadableLibrary(NSString *path) {
+@@ -4900,8 +5118,17 @@ static void reportUnreadableLibrary(NSString *path) {
  }
  - (id<MTLLibrary>)newDefaultLibraryWithBundle:(NSBundle *)bundle error:(NSError **)error {
   NSURL *url=[bundle URLForResource:@"default" withExtension:@"metallib"];
@@ -454,13 +492,30 @@ index 4cb9537..0ee9b8d 100644
  pub mod resources;
  
 diff --git a/bridge/NativeMetalCapabilities.rs b/bridge/NativeMetalCapabilities.rs
-index 73574c3..ef6aeb8 100644
+index 73574c3..3a1c330 100644
 --- a/bridge/NativeMetalCapabilities.rs
 +++ b/bridge/NativeMetalCapabilities.rs
-@@ -60,6 +60,36 @@ pub const PRIVATE_FLAGS: &[&str] = &[
+@@ -60,7 +60,57 @@ pub const PRIVATE_FLAGS: &[&str] = &[
      "supportsTileShaders",
  ];
  
++/// The row alignment a texture over an IOSurface plane needs. Core Image (`CIMetalTextureCreateFromPaddedIOSurface`) and
++/// Metal's stride check refuse a surface whose rows are not a multiple of it, and `IOSurfaceCreate` and `CGBitmapContext`
++/// align 8-bit four-channel rows to 16 or 32 bytes (SF Symbol rasterization: 72x52 at 288 bytes, 36x26 and 38x38 at 160).
++/// The runtime's texture over a buffer takes any row pitch that is a whole number of texels: in place where the device's
++/// linear image takes it, else its copy (`check_over`). Linear textures over buffers keep the device's linear alignment.
++pub const IOSURFACE_ROW_ALIGNMENT: u64 = 16;
++
++/// The answers that need no device.
++pub fn fixed_answer(selector: &str) -> Option<u64> {
++    match selector {
++        "iosurfaceTextureAlignmentBytes" | "iosurfaceReadOnlyTextureAlignmentBytes" => {
++            Some(IOSURFACE_ROW_ALIGNMENT)
++        }
++        _ => None,
++    }
++}
++
 +/// Minimum Metal linear texture alignment in bytes (Apple GPU ABI).
 +pub const METAL_MIN_LINEAR_ALIGNMENT: u64 = 16;
 +/// Maximum linear texture / IOSurface row alignment advertised to iOS clients.
@@ -492,9 +547,13 @@ index 73574c3..ef6aeb8 100644
 +}
 +
  pub fn answer(device: &Device, selector: &str, arg: u64) -> Result<u64, String> {
++    if let Some(value) = fixed_answer(selector) {
++        return Ok(value);
++    }
      let translator = device.translator();
      let p = translator.metal_properties();
-@@ -80,11 +110,10 @@ pub fn answer(device: &Device, selector: &str, arg: u64) -> Result<u64, String>
+     let profile = translator.profile();
+@@ -80,26 +130,20 @@ pub fn answer(device: &Device, selector: &str, arg: u64) -> Result<u64, String>
              .min(l.max_fragment_output_attachments)
              .min(8) as u64,
          "minConstantBufferAlignmentBytes" => 4,
@@ -509,8 +568,12 @@ index 73574c3..ef6aeb8 100644
 +        }
          "deviceLinearReadOnlyTextureAlignmentBytes"
          | "deviceLinearTextureAlignmentBytes"
-         | "linearTextureAlignmentBytes"
-@@ -95,11 +124,8 @@ pub fn answer(device: &Device, selector: &str, arg: u64) -> Result<u64, String>
+-        | "linearTextureAlignmentBytes"
+-        | "iosurfaceTextureAlignmentBytes"
+-        | "iosurfaceReadOnlyTextureAlignmentBytes" => [
++        | "linearTextureAlignmentBytes" => [
+             PixelFormat::BGRA8Unorm,
+             PixelFormat::RGBA8Unorm,
              PixelFormat::RGBA16Float,
          ]
          .into_iter()
@@ -524,7 +587,7 @@ index 73574c3..ef6aeb8 100644
          })?,
          "maxVertexBuffers"
          | "maxFragmentBuffers"
-@@ -130,7 +156,10 @@ pub fn answer(device: &Device, selector: &str, arg: u64) -> Result<u64, String>
+@@ -130,7 +174,10 @@ pub fn answer(device: &Device, selector: &str, arg: u64) -> Result<u64, String>
          "areRasterOrderGroupsSupported" | "supportsRasterOrderGroups" => {
              profile.fragment().pixel_interlock as u64
          }
@@ -536,7 +599,7 @@ index 73574c3..ef6aeb8 100644
          "supports32BitFloatFiltering" => p.supports_32bit_float_filtering as u64,
          "supportsNativeHardwareFP16" => profile
              .enabled()
-@@ -164,9 +193,10 @@ pub fn answer(device: &Device, selector: &str, arg: u64) -> Result<u64, String>
+@@ -164,9 +211,10 @@ pub fn answer(device: &Device, selector: &str, arg: u64) -> Result<u64, String>
          "supportsVertexAmplificationCount:" => (arg == 1) as u64,
          // Keep the frontend's existing OS compatibility families. No higher family is inferred from the Vulkan floor.
          "supportsFamily:" => [1001, 1002, 1003, 3001, 3002].contains(&arg) as u64,
@@ -549,7 +612,38 @@ index 73574c3..ef6aeb8 100644
          | "supportsTileShaders"
          | "supportsImageBlocks"
          | "supportsNonSquareTileShaders"
-@@ -223,4 +253,41 @@ mod tests {
+@@ -195,6 +243,21 @@ pub fn answer(device: &Device, selector: &str, arg: u64) -> Result<u64, String>
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn iosurface_row_alignment_is_16_and_linear_alignment_stays_the_runtimes() {
++        assert_eq!(fixed_answer("iosurfaceTextureAlignmentBytes"), Some(16));
++        assert_eq!(fixed_answer("iosurfaceReadOnlyTextureAlignmentBytes"), Some(16));
++        assert_eq!(IOSURFACE_ROW_ALIGNMENT, 16);
++        for linear in [
++            "linearTextureAlignmentBytes",
++            "deviceLinearTextureAlignmentBytes",
++            "deviceLinearReadOnlyTextureAlignmentBytes",
++            "minimumLinearTextureAlignmentForPixelFormat:",
++        ] {
++            assert_eq!(fixed_answer(linear), None, "{linear}");
++        }
++    }
++
+     #[test]
+     fn every_registered_selector_has_a_match_arm_in_answer() {
+         let source = include_str!("NativeMetalCapabilities.rs");
+@@ -214,7 +277,7 @@ mod tests {
+             .chain(crate::objects::PUBLIC_ANSWERS.iter().map(|(s, _)| *s))
+         {
+             let needle = format!("\"{selector}\"");
+-            if !answer_body.contains(&needle) {
++            if fixed_answer(selector).is_none() && !answer_body.contains(&needle) {
+                 missing.push(selector);
+             }
+         }
+@@ -223,4 +286,41 @@ mod tests {
              "registered selectors missing from capabilities::answer: {missing:?}"
          );
      }

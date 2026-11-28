@@ -1131,6 +1131,10 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
 
 		fSwapSurfaces[slot][layer] = sid != 0 ? MiniIOSurfaceCopy(sid) : NULL;
+		if (fSwapSurfaces[slot][layer] != NULL) {
+			/* Keep IOSurfaceIsInUse() true until presenter() finishes scanout()/drawLayer(). */
+			MiniIOSurfaceSetKernelUse(fSwapSurfaces[slot][layer], 1);
+		}
 	}
 	fSwapsWaiting++;
 	IOLockWakeup(fSwapLock, fSwap, true);
@@ -1160,9 +1164,16 @@ IOMobileFramebuffer::presenter(void)
 		show(swap, surfaces);
 		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 			if (surfaces[layer] != NULL) {
+				MiniIOSurfaceSetKernelUse(surfaces[layer], -1);
 				MiniIOSurfaceDrop(surfaces[layer]);
 			}
 		}
+		/* Release the swap slot only after scanout()/drawLayer() has finished reading the surfaces. */
+		IOLockLock(fSwapLock);
+		fSwapFirst = (fSwapFirst + 1) % SWAP_QUEUE;
+		fSwapsWaiting--;
+		IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
+		IOLockUnlock(fSwapLock);
 		MiniIOSurfaceClearKept();               /* (the next frame is some milliseconds away) */
 	}
 }
@@ -1305,12 +1316,6 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		}
 	}
 	shown = began;
-	/* its turn has come: the swap after it may be handed over */
-	IOLockLock(fSwapLock);
-	fSwapFirst = (fSwapFirst + 1) % SWAP_QUEUE;
-	fSwapsWaiting--;
-	IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
-	IOLockUnlock(fSwapLock);
 	IOLockLock(fLock);
 	if (fLastFrame != 0) {
 		absolutetime_to_nanoseconds(began - fLastFrame, &nanos);
@@ -1352,7 +1357,8 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			if (!drop) {
 				IOLockUnlock(fLock);
 				IOLockLock(fSwapLock);
-				drop = (fSwapsWaiting > 0);
+				/* Current swap is still counted in fSwapsWaiting until presenter() finishes; >1 means a newer swap waits. */
+				drop = (fSwapsWaiting > 1);
 				IOLockUnlock(fSwapLock);
 				IOLockLock(fLock);
 			}

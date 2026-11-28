@@ -215,6 +215,7 @@ ALLOWED_PRIOR_A = {
         '462fc88221a0c66981e29cb787ac8149ba97c7350e29e0795ac02bdf570ca24a',  # hakios stage2 trial-118v3 vendor_boot.img (+ init_t118 /hal bindfs + in_image migration + var_store_t118 native HFSX standby + Track A + Track B1 + var_fs=hfs)
         '117b4db42467134f0277171ccc5f2fd85ce2c04729df2942ac349e5e2e762747',  # hakios stage2 trial-119 vendor_boot.img (14GiB 4-layer UFS write lock + 7.72GiB near-unpruned system + var_fs=hfs)
         '616eaaa4d1e4413746bc4f3ee9c70d6ab9741b166e1a54905de6a08757bb355e',  # hakios stage2 trial-120 vendor_boot.img (GPU G2 3-layer selective RW_HOST flush + RedwoodMetal_t120 + Turnip_t120)
+        'fea6ea0db73217b3e3c6e650b3d19d73a5f3a29eb5578f04fdddf9adfe2fb45c',  # hakios stage2 trial-121 vendor_boot.img (RedwoodMetal_t121 bb-surface sync + PR #74 16B IOSurface align + XNU MiniIOSurfaceSetKernelUse & post-scanout fSwapLock)
     },
 }
 
