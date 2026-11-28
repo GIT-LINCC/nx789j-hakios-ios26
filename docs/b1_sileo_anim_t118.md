@@ -42,13 +42,17 @@
 
 ## 3. 最小干净修复方案（零内核改动、零 `cmdline`/`inject.conf` 增长）
 
-### 3.1 B1a（SpringBoard `6pt` 圆角）：`scripts/userland/build_inject26_t112.py` -> `libredwood26_t112.dylib`
+### 3.1 B1a / B1-v2（SpringBoard 全屏终态 `6pt` 圆角）：`scripts/userland/build_inject26_t112.py` -> `libredwood26_t112.dylib`
 
-- 严格限定 `SpringBoard` 进程（不修改全局 `loader/identity.h`，避免影响第三方 App 安全区/灵动岛布局）。
-- 经 `_dyld_register_func_for_add_image` 早期 hook：
-  - `-[UIScreen _displayCornerRadius]` -> 返回 `6.0`（支持 `RW_DISPLAY_CORNER_RADIUS=0..62` 调参或 `native`/`off`/`-1` 关闭）；
-  - `-[SBAppSwitcherPageView setCornerRadii:]` 与 `-[SBFluidSwitcherItemContainer setContentCornerRadii:]` -> 防御性钳制 `> 28.0pt -> 6.0pt`，完好保留 `0..28pt` 小卡片/文件夹/图标圆角。
-- **真机实拍已验真**（`b1_fix_sileo_mid.png` / `b1_fix_sileo_end.png`）：日志实锤 `IC setContentCornerRadii: (6.0,6.0)`、`PV setCornerRadii: (6.0,6.0,6.0,6.0)`；展开中帧四角呈平滑 `6pt` 近直角、无瞬间弹出，稳态状态栏/灵动岛/HomeBar 零错位。
+- **B1-v2 精准演进（随 `trial-121` 修订版合入）**：早期 B1a 全局 hook `-[UIScreen _displayCornerRadius] -> 6.0` 与 `SBAppSwitcherPageView`/`SBFluidSwitcherItemContainer` `>28pt` 钳制虽消除了末帧四角突现，但副作用是把同样依赖 `_displayCornerRadius` 的**灵动岛（SystemAperture）**与**多任务卡片（`SBDeckSwitcherModifier`）**一起压成了小圆角矩形，并截断了图标展开起始端（`~90pt` / iOS 26 Genie）向边缘过渡的大圆角曲线。
+- 经 `23G90` `SpringBoard.framework` 实机反汇编核验，B1-v2 **完全撤销**对 `UIScreen._displayCornerRadius`、`SBAppSwitcherPageView` 与 `SBFluidSwitcherItemContainer` 的全局拦截，改为仅通过 `_dyld_register_func_for_add_image` 精准 hook 6 个**全屏终态 `SBSwitcherModifier`** 的 `cornerRadiiForIndex:`（将 `>= 38pt` 映射为 `6.0pt`，支持 `RW_DISPLAY_CORNER_RADIUS=0..62` 或 `native`/`off`/`-1`）：
+  - `_SBFullScreenAppFloorSwitcherModifier`（全屏底板 + `SBFullScreenToHomeIconZoomSwitcherModifier` 图标展开/收起及 Genie 全屏终态）
+  - `SBDeckToFullScreenSwitcherModifier`（仅 `_direction == 0 && isUpdatingLayout`，多任务点击卡片进全屏终态）
+  - `SBHomeToFullScreenCenterZoomSwitcherModifier`（仅 `isUpdatingLayout`）
+  - `SBFullScreenToHomeCenterZoomDownSwitcherModifier`（仅 `isPreparingLayout`）
+  - `SBDosidoSwitcherModifier`（仅 `isUpdatingLayout`）
+  - `SBGridToActiveAppLayoutsSwitcherModifier`（仅 `_isEffectivelyFullScreen`）
+- **实机验证结果**：`COM6` 确认 6 项钩子全部命中（`floor=1 deck2fs=1 dirOff=168 hcz=1 fcd=1 dosido=1 grid2fs=1`）；灵动岛与多任务界面 100% 恢复原版大圆角造型，应用展开/收起恢复“大圆角丝滑过渡到 `6pt` 物理屏边缘”且末帧四角零突现。
 
 ### 3.2 B1b（`backboardd` 早期 `1.0×` EDR 锁定）：`scripts/userland/build_sensors_bridge_t114.py` -> `libredwood26_sensors.dylib`
 

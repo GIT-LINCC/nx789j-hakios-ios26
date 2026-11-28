@@ -37,8 +37,12 @@ INJECT26_T112_C = r'''/*
  * libredwood26_t112.dylib -- SpringBoard companion hooks for NX789J iOS 26 (23G90__iPhone18,1):
  *   1. Step 27A: RedMagic side physical gaming slider -> native iOS 26 Silent Mode + Dynamic Island HUD
  *   2. Step 29C-v5: Instant OLED shutdown blackout + skip blocking shutdown LPEM tasks (#400)
- *   3. B1 (trial-119): Match UIScreen._displayCornerRadius & SBFluidSwitcher card corners to NX789J
- *      physical 6pt OLED bezel curvature (eliminates V53AP 62pt/186px four-corner pop-in on app launch)
+ *   3. B1-v2 (trial-122): Scope NX789J 6pt physical display corners strictly to Full-Screen
+ *      SBSwitcherModifier endpoints (_SBFullScreenAppFloorSwitcherModifier, Deck->FullScreen,
+ *      CenterZoom, Dosido, Grid->FullScreen). Leaves UIScreen._displayCornerRadius (62pt),
+ *      Dynamic Island (SystemAperture), App Switcher cards (SBDeckSwitcherModifier), and
+ *      icon-zoom start/Genie large corners 100% native so apps smoothly morph from large
+ *      rounded corners to the 6pt screen edge with zero four-corner pop-in.
  */
 #include <stdbool.h>
 #include <stddef.h>
@@ -46,9 +50,9 @@ INJECT26_T112_C = r'''/*
 #include <stdlib.h>
 #include <string.h>
 
-/* ---- B1 pure corner-radius decision helpers (shared verbatim with host ASan+UBSan unit tests) ---- */
+/* ---- B1-v2 pure full-screen corner-radius decision helpers (shared with host ASan+UBSan unit tests) ---- */
 #define RW_DISPLAY_CORNER_RADIUS_DEFAULT         6.0
-#define RW_DISPLAY_CORNER_RADIUS_CLAMP_THRESHOLD 28.0
+#define RW_DISPLAY_CORNER_RADIUS_FS_THRESHOLD    38.0
 #define RW_DISPLAY_CORNER_RADIUS_MAX             62.0
 
 typedef struct {
@@ -84,23 +88,32 @@ rw_sb_parse_corner_radius_env(const char *env_val, bool *override_enabled)
 	return v;
 }
 
+/* Only rewrite full-screen display-bezel corners (>= 38pt, e.g. V53AP 62pt) down to target;
+ * never inflate smaller corners (split-view inner corners, home-button fallback) and never alter NaN. */
 static inline double
-rw_sb_clamp_corner_radius(double r, double target)
+rw_sb_fullscreen_corner_radius(double r, double target)
 {
 	if (!(r == r)) {
 		return r;
 	}
-	return (r > RW_DISPLAY_CORNER_RADIUS_CLAMP_THRESHOLD) ? target : r;
+	return (r >= RW_DISPLAY_CORNER_RADIUS_FS_THRESHOLD && target < r) ? target : r;
 }
 
 static inline rw_corner_radii_t
-rw_sb_clamp_corner_radii(rw_corner_radii_t r, double target)
+rw_sb_fullscreen_corner_radii(rw_corner_radii_t r, double target)
 {
-	r.topLeft = rw_sb_clamp_corner_radius(r.topLeft, target);
-	r.bottomLeft = rw_sb_clamp_corner_radius(r.bottomLeft, target);
-	r.bottomRight = rw_sb_clamp_corner_radius(r.bottomRight, target);
-	r.topRight = rw_sb_clamp_corner_radius(r.topRight, target);
+	r.topLeft = rw_sb_fullscreen_corner_radius(r.topLeft, target);
+	r.bottomLeft = rw_sb_fullscreen_corner_radius(r.bottomLeft, target);
+	r.bottomRight = rw_sb_fullscreen_corner_radius(r.bottomRight, target);
+	r.topRight = rw_sb_fullscreen_corner_radius(r.topRight, target);
 	return r;
+}
+
+static inline bool
+rw_sb_deck_to_fs_should_flatten(long direction, bool is_updating_layout)
+{
+	/* Verified against 23G90 SBDeckToFullScreenSwitcherModifier: _direction == 0 is Deck->FullScreen. */
+	return direction == 0 && is_updating_layout;
 }
 
 #ifndef RW_T112_HOST_TEST
@@ -625,73 +638,149 @@ rw_sb_slider_ringer_fixes(const char *name)
 	}
 }
 
-/* ---- B1: NX789J 6pt physical display corner radius in SpringBoard (fixes 62pt/186px four-corner pop-in) ---- */
+/* ---- B1-v2: Full-Screen-only 6pt bezel corners in SpringBoard (preserves Dynamic Island, Switcher cards & smooth icon->edge morph) ---- */
 static bool g_rw_corner_override = true;
 static double g_rw_corner_target = RW_DISPLAY_CORNER_RADIUS_DEFAULT;
-static volatile int g_rw_corner_scr_hooked;
-static volatile int g_rw_corner_sw_hooked;
-static double (*orig_rw_scr_dcr)(id, SEL);
-static void (*orig_rw_pv_set_cr)(id, SEL, rw_corner_radii_t);
-static void (*orig_rw_ic_set_cr)(id, SEL, rw_corner_radii_t);
+static volatile int g_rw_corner_fs_hooked;
+static ptrdiff_t g_rw_deck_to_fs_dir_off = -1;
 
-static double
-rw_sb_scr_display_corner_radius(id self, SEL sel)
+typedef rw_corner_radii_t (*rw_corner_radii_for_index_fn)(id, SEL, unsigned long);
+static rw_corner_radii_for_index_fn orig_rw_fs_floor_cr;
+static rw_corner_radii_for_index_fn orig_rw_deck_to_fs_cr;
+static rw_corner_radii_for_index_fn orig_rw_home_center_zoom_cr;
+static rw_corner_radii_for_index_fn orig_rw_fs_center_down_cr;
+static rw_corner_radii_for_index_fn orig_rw_dosido_cr;
+static rw_corner_radii_for_index_fn orig_rw_grid_to_active_cr;
+
+static bool
+rw_sb_call_bool_sel(id obj, const char *sel_name)
 {
-	if (g_rw_corner_override) {
-		return g_rw_corner_target;
+	SEL s = sel_registerName(sel_name);
+	if (obj == nil || !((BOOL (*)(id, SEL, SEL))objc_msgSend)(obj, sel_registerName("respondsToSelector:"), s)) {
+		return false;
 	}
-	return orig_rw_scr_dcr != NULL ? orig_rw_scr_dcr(self, sel) : RW_DISPLAY_CORNER_RADIUS_MAX;
+	return ((BOOL (*)(id, SEL))objc_msgSend)(obj, s) ? true : false;
 }
 
-static void
-rw_sb_pv_set_corner_radii(id self, SEL sel, rw_corner_radii_t r)
+static rw_corner_radii_t
+rw_sb_fs_floor_corner_radii(id self, SEL sel, unsigned long idx)
 {
+	rw_corner_radii_t r = orig_rw_fs_floor_cr(self, sel, idx);
 	if (g_rw_corner_override) {
-		r = rw_sb_clamp_corner_radii(r, g_rw_corner_target);
+		r = rw_sb_fullscreen_corner_radii(r, g_rw_corner_target);
 	}
-	if (orig_rw_pv_set_cr != NULL) {
-		orig_rw_pv_set_cr(self, sel, r);
-	}
+	return r;
 }
 
-static void
-rw_sb_ic_set_content_corner_radii(id self, SEL sel, rw_corner_radii_t r)
+static rw_corner_radii_t
+rw_sb_deck_to_fs_corner_radii(id self, SEL sel, unsigned long idx)
 {
-	if (g_rw_corner_override) {
-		r = rw_sb_clamp_corner_radii(r, g_rw_corner_target);
+	rw_corner_radii_t r = orig_rw_deck_to_fs_cr(self, sel, idx);
+	if (g_rw_corner_override && g_rw_deck_to_fs_dir_off > 0) {
+		long dir = 1;
+		memcpy(&dir, (const char *)self + g_rw_deck_to_fs_dir_off, sizeof(dir));
+		if (rw_sb_deck_to_fs_should_flatten(dir, rw_sb_call_bool_sel(self, "isUpdatingLayout"))) {
+			r = rw_sb_fullscreen_corner_radii(r, g_rw_corner_target);
+		}
 	}
-	if (orig_rw_ic_set_cr != NULL) {
-		orig_rw_ic_set_cr(self, sel, r);
+	return r;
+}
+
+static rw_corner_radii_t
+rw_sb_home_center_zoom_corner_radii(id self, SEL sel, unsigned long idx)
+{
+	rw_corner_radii_t r = orig_rw_home_center_zoom_cr(self, sel, idx);
+	if (g_rw_corner_override && rw_sb_call_bool_sel(self, "isUpdatingLayout")) {
+		r = rw_sb_fullscreen_corner_radii(r, g_rw_corner_target);
 	}
+	return r;
+}
+
+static rw_corner_radii_t
+rw_sb_fs_center_down_corner_radii(id self, SEL sel, unsigned long idx)
+{
+	rw_corner_radii_t r = orig_rw_fs_center_down_cr(self, sel, idx);
+	if (g_rw_corner_override && rw_sb_call_bool_sel(self, "isPreparingLayout")) {
+		r = rw_sb_fullscreen_corner_radii(r, g_rw_corner_target);
+	}
+	return r;
+}
+
+static rw_corner_radii_t
+rw_sb_dosido_corner_radii(id self, SEL sel, unsigned long idx)
+{
+	rw_corner_radii_t r = orig_rw_dosido_cr(self, sel, idx);
+	if (g_rw_corner_override && rw_sb_call_bool_sel(self, "isUpdatingLayout")) {
+		r = rw_sb_fullscreen_corner_radii(r, g_rw_corner_target);
+	}
+	return r;
+}
+
+static rw_corner_radii_t
+rw_sb_grid_to_active_corner_radii(id self, SEL sel, unsigned long idx)
+{
+	rw_corner_radii_t r = orig_rw_grid_to_active_cr(self, sel, idx);
+	if (g_rw_corner_override && rw_sb_call_bool_sel(self, "_isEffectivelyFullScreen")) {
+		r = rw_sb_fullscreen_corner_radii(r, g_rw_corner_target);
+	}
+	return r;
 }
 
 static void
 rw_sb_corner_apply_hooks(void)
 {
-	if (!g_rw_corner_override) {
+	if (!g_rw_corner_override || g_rw_corner_fs_hooked) {
 		return;
 	}
-	if (!g_rw_corner_scr_hooked) {
-		Class scr = objc_getClass("UIScreen");
-		if (scr != Nil && __sync_bool_compare_and_swap(&g_rw_corner_scr_hooked, 0, 1)) {
-			int ok = rw_hook_class_method_inst(scr, "_displayCornerRadius",
-			    (IMP)rw_sb_scr_display_corner_radius, (IMP *)&orig_rw_scr_dcr);
-			say("[redwood26] corner-radius: UIScreen._displayCornerRadius -> %.1fpt (hook=%d)\n",
-			    g_rw_corner_target, ok);
+	Class fs_floor = objc_getClass("_SBFullScreenAppFloorSwitcherModifier");
+	if (fs_floor == Nil || !__sync_bool_compare_and_swap(&g_rw_corner_fs_hooked, 0, 1)) {
+		return;
+	}
+	int ok_fs = rw_hook_class_method_inst(fs_floor, "cornerRadiiForIndex:",
+	    (IMP)rw_sb_fs_floor_corner_radii, (IMP *)&orig_rw_fs_floor_cr);
+
+	int ok_deck = 0;
+	Class deck_to_fs = objc_getClass("SBDeckToFullScreenSwitcherModifier");
+	if (deck_to_fs != Nil) {
+		Ivar dir_iv = class_getInstanceVariable(deck_to_fs, "_direction");
+		if (dir_iv != NULL) {
+			g_rw_deck_to_fs_dir_off = ivar_getOffset(dir_iv);
+			ok_deck = rw_hook_class_method_inst(deck_to_fs, "cornerRadiiForIndex:",
+			    (IMP)rw_sb_deck_to_fs_corner_radii, (IMP *)&orig_rw_deck_to_fs_cr);
 		}
 	}
-	if (!g_rw_corner_sw_hooked) {
-		Class pv = objc_getClass("SBAppSwitcherPageView");
-		Class ic = objc_getClass("SBFluidSwitcherItemContainer");
-		if (pv != Nil && ic != Nil && __sync_bool_compare_and_swap(&g_rw_corner_sw_hooked, 0, 1)) {
-			int ok1 = rw_hook_class_method_inst(pv, "setCornerRadii:",
-			    (IMP)rw_sb_pv_set_corner_radii, (IMP *)&orig_rw_pv_set_cr);
-			int ok2 = rw_hook_class_method_inst(ic, "setContentCornerRadii:",
-			    (IMP)rw_sb_ic_set_content_corner_radii, (IMP *)&orig_rw_ic_set_cr);
-			say("[redwood26] corner-radius: switcher hooks pv=%d ic=%d (target=%.1fpt)\n",
-			    ok1, ok2, g_rw_corner_target);
-		}
+
+	int ok_hcz = 0;
+	Class hcz = objc_getClass("SBHomeToFullScreenCenterZoomSwitcherModifier");
+	if (hcz != Nil) {
+		ok_hcz = rw_hook_class_method_inst(hcz, "cornerRadiiForIndex:",
+		    (IMP)rw_sb_home_center_zoom_corner_radii, (IMP *)&orig_rw_home_center_zoom_cr);
 	}
+
+	int ok_fcd = 0;
+	Class fcd = objc_getClass("SBFullScreenToHomeCenterZoomDownSwitcherModifier");
+	if (fcd != Nil) {
+		ok_fcd = rw_hook_class_method_inst(fcd, "cornerRadiiForIndex:",
+		    (IMP)rw_sb_fs_center_down_corner_radii, (IMP *)&orig_rw_fs_center_down_cr);
+	}
+
+	int ok_dos = 0;
+	Class dos = objc_getClass("SBDosidoSwitcherModifier");
+	if (dos != Nil) {
+		ok_dos = rw_hook_class_method_inst(dos, "cornerRadiiForIndex:",
+		    (IMP)rw_sb_dosido_corner_radii, (IMP *)&orig_rw_dosido_cr);
+	}
+
+	int ok_grid = 0;
+	Class g2a = objc_getClass("SBGridToActiveAppLayoutsSwitcherModifier");
+	if (g2a != Nil) {
+		ok_grid = rw_hook_class_method_inst(g2a, "cornerRadiiForIndex:",
+		    (IMP)rw_sb_grid_to_active_corner_radii, (IMP *)&orig_rw_grid_to_active_cr);
+	}
+
+	say("[redwood26] corner-radius-v2: full-screen endpoints -> %.1fpt "
+	    "(floor=%d deck2fs=%d dirOff=%td hcz=%d fcd=%d dosido=%d grid2fs=%d; UIScreen/Island/Switcher native)\n",
+	    g_rw_corner_target, ok_fs, ok_deck, g_rw_deck_to_fs_dir_off, ok_hcz, ok_fcd, ok_dos, ok_grid);
 }
 
 static void
@@ -711,7 +800,7 @@ rw_sb_display_corner_fixes(const char *name)
 	g_rw_corner_target = rw_sb_parse_corner_radius_env(
 	    getenv("RW_DISPLAY_CORNER_RADIUS"), &g_rw_corner_override);
 	if (!g_rw_corner_override) {
-		say("[redwood26] corner-radius: native override disabled via RW_DISPLAY_CORNER_RADIUS\n");
+		say("[redwood26] corner-radius-v2: native override disabled via RW_DISPLAY_CORNER_RADIUS\n");
 		return;
 	}
 	rw_sb_corner_apply_hooks();
@@ -725,7 +814,7 @@ redwood26_t112_init(void)
 	const char *name = getprogname();
 
 	if (name != NULL && strcmp(name, "SpringBoard") == 0) {
-		say("[redwood26] t112 companion loaded in SpringBoard (Step 27A slider UI + Step 29C-v5 fast shutdown + B1 6pt corners)\n");
+		say("[redwood26] t112 companion loaded in SpringBoard (Step 27A slider UI + Step 29C-v5 fast shutdown + B1-v2 full-screen 6pt corners)\n");
 		rw_sb_fast_shutdown_fixes(name);
 		rw_sb_slider_ringer_fixes(name);
 		rw_sb_display_corner_fixes(name);
@@ -816,15 +905,21 @@ def main() -> int:
         "startTaskWithName:timeout:workItem:",
         "CBController",
         "activateWithCompletion:",
-        "UIScreen",
-        "_displayCornerRadius",
-        "SBAppSwitcherPageView",
-        "setCornerRadii:",
-        "SBFluidSwitcherItemContainer",
-        "setContentCornerRadii:",
+        "_SBFullScreenAppFloorSwitcherModifier",
+        "SBDeckToFullScreenSwitcherModifier",
+        "SBHomeToFullScreenCenterZoomSwitcherModifier",
+        "SBFullScreenToHomeCenterZoomDownSwitcherModifier",
+        "SBDosidoSwitcherModifier",
+        "SBGridToActiveAppLayoutsSwitcherModifier",
+        "cornerRadiiForIndex:",
+        "isUpdatingLayout",
+        "isPreparingLayout",
+        "_isEffectivelyFullScreen",
         "RW_DISPLAY_CORNER_RADIUS",
     ):
         assert tok in strings_out, f"Missing expected token in dylib: {tok}"
+    for forbidden in ("_displayCornerRadius", "SBAppSwitcherPageView", "SBFluidSwitcherItemContainer"):
+        assert forbidden not in strings_out, f"Forbidden global hook token still present: {forbidden}"
 
     sz = out_dylib.stat().st_size
     zsz = zlib_size(out_dylib)

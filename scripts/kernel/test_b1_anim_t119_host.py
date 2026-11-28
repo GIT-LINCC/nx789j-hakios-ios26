@@ -81,21 +81,29 @@ int main(void) {
     CHECK(fabs(rw_sb_parse_corner_radius_env("63.5", &en) - 6.0) < 1e-9 && en);
     CHECK(fabs(rw_sb_parse_corner_radius_env("nan", &en) - 6.0) < 1e-9 && en);
 
-    /* 2. Switcher card corner clamp: V53AP 62pt clamped to 6pt, small radii (<=28pt) untouched */
-    CHECK(fabs(rw_sb_clamp_corner_radius(0.0, 6.0) - 0.0) < 1e-9);
-    CHECK(fabs(rw_sb_clamp_corner_radius(6.0, 6.0) - 6.0) < 1e-9);
-    CHECK(fabs(rw_sb_clamp_corner_radius(14.0, 6.0) - 14.0) < 1e-9);
-    CHECK(fabs(rw_sb_clamp_corner_radius(28.0, 6.0) - 28.0) < 1e-9);
-    CHECK(fabs(rw_sb_clamp_corner_radius(28.1, 6.0) - 6.0) < 1e-9);
-    CHECK(fabs(rw_sb_clamp_corner_radius(62.0, 6.0) - 6.0) < 1e-9);
-    CHECK(isnan(rw_sb_clamp_corner_radius((double)NAN, 6.0)));
+    /* 2. Full-screen endpoint corner rewrite: V53AP 62pt (>=38pt) -> target, smaller radii & NaN preserved */
+    CHECK(fabs(rw_sb_fullscreen_corner_radius(0.0, 6.0) - 0.0) < 1e-9);
+    CHECK(fabs(rw_sb_fullscreen_corner_radius(6.0, 6.0) - 6.0) < 1e-9);
+    CHECK(fabs(rw_sb_fullscreen_corner_radius(14.0, 6.0) - 14.0) < 1e-9);
+    CHECK(fabs(rw_sb_fullscreen_corner_radius(37.9, 6.0) - 37.9) < 1e-9);
+    CHECK(fabs(rw_sb_fullscreen_corner_radius(38.0, 6.0) - 6.0) < 1e-9);
+    CHECK(fabs(rw_sb_fullscreen_corner_radius(62.0, 6.0) - 6.0) < 1e-9);
+    CHECK(fabs(rw_sb_fullscreen_corner_radius(62.0, 62.0) - 62.0) < 1e-9);
+    CHECK(fabs(rw_sb_fullscreen_corner_radius(40.0, 50.0) - 40.0) < 1e-9);
+    CHECK(isnan(rw_sb_fullscreen_corner_radius((double)NAN, 6.0)));
 
     rw_corner_radii_t cr = { 62.0, 62.0, 18.0, 62.0 };
-    rw_corner_radii_t cl = rw_sb_clamp_corner_radii(cr, 6.0);
+    rw_corner_radii_t cl = rw_sb_fullscreen_corner_radii(cr, 6.0);
     CHECK(fabs(cl.topLeft - 6.0) < 1e-9);
     CHECK(fabs(cl.bottomLeft - 6.0) < 1e-9);
     CHECK(fabs(cl.bottomRight - 18.0) < 1e-9);
     CHECK(fabs(cl.topRight - 6.0) < 1e-9);
+
+    /* Deck -> FullScreen flattens ONLY when direction==0 (to FullScreen) and isUpdatingLayout */
+    CHECK(!rw_sb_deck_to_fs_should_flatten(0, false));
+    CHECK(rw_sb_deck_to_fs_should_flatten(0, true));
+    CHECK(!rw_sb_deck_to_fs_should_flatten(1, false));
+    CHECK(!rw_sb_deck_to_fs_should_flatten(1, true));
 
     /* 3. backboardd B1b EDR 1.0x clamp helpers */
     CHECK(!rw_bb_edr_clamp_disabled(NULL));

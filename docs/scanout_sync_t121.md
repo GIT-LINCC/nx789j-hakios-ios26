@@ -35,10 +35,12 @@
 3. **XNU 内核 `scanout` 双保险加固**（`MiniIOSurface.{h,cpp}` + `MiniIOMobileFramebuffer.cpp`）：
    - 新增 `MiniIOSurfaceSetKernelUse(MiniIOSurface * s, int delta)`（`gSurfaceLock` 保护 + `__ATOMIC_RELEASE` 发布至 `shared()->useCount`），与客户端 `ref->use` 完全正交；
    - `IOMobileFramebuffer::present()` 入队时对各层表面 `+1`，`presenter()` 在 `show()`（含 4 线程 `scanoutSlice` 与 `drawLayer`）全部完成后对称 `-1` + `MiniIOSurfaceDrop()`，再锁 `fSwapLock` 推进 `fSwapFirst`、`fSwapsWaiting--` 并唤醒等待者（`show()` 中 `scanRes < 0` 判据同步更新为 `fSwapsWaiting > 1`）。
+4. **B1-v2 精准全屏终态 `6pt` 圆角修复**（`scripts/userland/build_inject26_t112.py` -> `libredwood26_t112.dylib` `sha=4e61159f...`）：
+   - 撤销旧版对 `UIScreen._displayCornerRadius`、`SBAppSwitcherPageView` 与 `SBFluidSwitcherItemContainer` 的全局拦截，改为仅 hook 6 个全屏终态 `SBSwitcherModifier` 的 `cornerRadiiForIndex:`，彻底消除灵动岛/多任务卡片被压成小圆角矩形的副作用，并恢复应用展开从大圆角丝滑过渡到 `6pt` 物理屏边缘（详见 [b1_sileo_anim_t118.md](file:///H:/nx789j-hakios-ios26/docs/b1_sileo_anim_t118.md)）。
 
 ## 4. 实机冷启验收数据（`trial-121`）
 
-- 产物哈希：`kernel_sha=fc9301ae...`（对比 `t120` 符号表仅增 `MiniIOSurfaceSetKernelUse`，`+80 B`）、`RedwoodMetal_t121 sha=b61f27d7...`、`root-trial121.apfs sha=04b3cfa4...`（`apfsck -cw clean`）、`vendor_boot.img sha=fea6ea0d...`（`payload=36,810,832 B`，余量 `59.09 MB`，`cmdline=897 B`）。
+- 产物哈希：`kernel_sha=fc9301ae...`（对比 `t120` 符号表仅增 `MiniIOSurfaceSetKernelUse`，`+80 B`）、`RedwoodMetal_t121 sha=b61f27d7...`、`libredwood26_t112.dylib (B1-v2) sha=4e61159f...`、`root-trial121.apfs sha=259e5766...`（`apfsck -cw clean`）、`vendor_boot.img sha=c109afdd...`（`payload=36,814,928 B`，余量 `59.09 MB`，`cmdline=897 B`）。
 - 实机冷启后连续 6 个交互统计窗口（含打开 `Preferences[241]`、877 次 GPU 提交/5s）：
 
 | 指标 | `trial-120` 异步竞态（Test 6A） | `trial-121` 双保险正式版（冷启实测） |
