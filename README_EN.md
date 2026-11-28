@@ -1,10 +1,10 @@
 # NX789J iOS 26 (`hakios` / `arm64e`) Dual-Boot Port — `trial-120` Milestone
 
-> **[English](README_EN.md) | [简体中文](README.md)** · **[GitHub Releases Pre-built Flash Images](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/trial-120)**
+> **[English](README_EN.md) | [简体中文](README.md)** · **[GitHub Releases Boot & Font Images](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/trial-120)**
 
-Source code, kernel/UEFI/GPU patches, build recipes, and cross-platform safety-hardened flashing toolchain for running native **iOS 26.0 (`23G90`, `iPhone18,1` / `V53AP`, XNU `12377.121.6`)** on the **nubia RedMagic 10 Pro (`NX789J`, Snapdragon 8 Elite / SM8750, Adreno 830)** in a lossless **Slot A (iOS 26) + Slot B (Stock Rooted Android 15 fallback)** dual-boot setup.
+Source code, kernel/UEFI/GPU patches, build recipes, and cross-platform safety-hardened flashing toolchain for running native **iOS 26.6.2 (`23G90`, `iPhone18,1` / `V53AP`, XNU `12377.121.6`)** on the **nubia RedMagic 10 Pro (`NX789J`, Snapdragon 8 Elite / SM8750, Adreno 830)** in a lossless **Slot A (iOS 26) + Slot B (Stock Rooted Android 15 fallback)** dual-boot setup.
 
-> **Disclaimer & Scope**: The Git source tree stores pure source code, patches, build/flashing scripts, and documentation only (no disk images or closed-source binaries). For convenience on the same hardware, [GitHub Releases (`trial-120`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/trial-120) provides matching pre-built flashable images. This project is strictly for technical research and educational purposes. Flashing carries inherent risk — complete the binary-verified Slot A/B backup below and strictly obey the `LUN 5` zero-touch redline.
+> **Disclaimer & Scope**: The Git source tree stores pure source code, patches, build/flashing scripts, and documentation only (no disk images or closed-source firmware). [GitHub Releases (`trial-120`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/trial-120) hosts lightweight pre-built boot images (`boot.img` + `vendor_boot.img`) and the CJK font bundle (`hkfont01.bin`), and intentionally **does not** distribute the `7.72 GiB` Apple IPSW-derived APFS root filesystem (build it locally from your own IPSW). This project is strictly for technical research and educational use; complete the binary-verified Slot A/B backup below and strictly obey the `LUN 5` zero-touch redline.
 
 ---
 
@@ -13,7 +13,7 @@ Source code, kernel/UEFI/GPU patches, build recipes, and cross-platform safety-h
 - **Latest Release / Tag**: [`trial-120`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/trial-120) / `milestone-t120-gpu-g2-120hz-selective-host-flush`
 - **Key Architectural Breakthroughs**:
   1. **Native `5.5 GiB` HFSX+Journal Persistent `/private/var` (`var_fs=hfs`)**: Statically integrates Apple's open-source `hfs-715.120.4` into XNU `12377`, mounting `unixnu [14, 19.5 GiB)` (`/dev/ufs_var`) directly as read-write `/private/var`. **Reclaims `916 MiB` of Wired RAM** (`~1.32 GiB` steady Wired RAM, `>4.4 GiB` available RAM) and retires legacy `ramfs` + shutdown archiving.
-  2. **4-Layer Hardware Write Lock Tightened to `[14, 19.5 GiB)` + `7.720 GiB` Near-Unpruned Stock System**: Retires legacy `[6, 14 GiB)` `var_store` slots and locks all writes across UEFI Loader, XNU `redwood_ufs`, XNU `redwood_ufshc`, and APFS VFS strictly to `[14, 19.5 GiB)` (keeping `[0, 14 GiB)` system & `[20 GiB]` fonts hardware read-only). Produces a dual-verified **`7.720 GiB`** near-unpruned stock iOS 26 image (`231,508` files, `apfsck -cw clean` + `278,310`-entry full readback PASS).
+  2. **4-Layer Hardware Write Lock Tightened to `[14, 19.5 GiB)` + `7.720 GiB` Near-Unpruned Stock System**: Retires legacy `[6, 14 GiB)` `var_store` slots and locks all writes across UEFI Loader, XNU `redwood_ufs`, XNU `redwood_ufshc`, and APFS VFS strictly to `[14, 19.5 GiB)` (keeping `[0, 14 GiB)` system & `[20 GiB]` fonts hardware read-only). Produces a dual-verified **`7.720 GiB`** near-unpruned stock iOS 26.6.2 image (`231,508` files, `apfsck -cw clean` + `278,310`-entry full readback PASS).
   3. **Next-Gen Adreno 830 Metal Runtime + G2 3-Layer Selective `RW_HOST` Flush (Full 120 Hz)**: Upgrades to **`UniXNU/AdrenoMetal 0b7094bf` + `UniXNU/metal2vulkan 87a869f7`** (Runtime v2 + P1–P6) paired with 3-layer selective host cache flushing across `RedwoodGPU.cpp`, Turnip (`tu_darwin_touch_host`), and `AdrenoMetal`. Cuts per-submit CPU `dc cvac` cost from **`6,039–17,600 µs` (`79.5 MB`) down to `8 µs` (`90 KB`, -99.89%)**, delivering **`84.4%` frame intervals `< 10 ms` (median `< 9 ms`)** while shrinking `vendor_boot_a` payload by **`-7.84 MB` (`36.80 / 95.90 MB`)**.
 
 ---
@@ -22,7 +22,7 @@ Source code, kernel/UEFI/GPU patches, build recipes, and cross-platform safety-h
 
 | Subsystem | Status | Implementation & Verified Metrics |
 | :--- | :---: | :--- |
-| **Display & Animations** | ✅ Working | BOE NT37801 `1216×2688 @ 120 Hz` hardware DPU scanout, true 0-nit OLED sleep/wake (`DCS 0x0A 0x98↔0x9C`), `6.0 pt` corner radius + `1.0×` EDR headroom lock (zero brightness pop or corner snap) |
+| **Display & Animations** | ✅ Working | `1216×2688 @ 120 Hz` OLED hardware DPU scanout, true 0-nit OLED sleep/wake (`DCS 0x0A 0x98↔0x9C`), `6.0 pt` corner radius + `1.0×` EDR headroom lock (zero brightness pop or corner snap) |
 | **GPU (Adreno 830)** | ✅ Working | `RedwoodMetal_t120` (`16.45 MB`) + `libvulkan_freedreno_t120.dylib` + dual-ring `RedwoodGPU`; G2 selective host flush (`8 µs/sub`), GPU Compute 90° rotation (P4), YCbCr camera AIR shaders, Liquid Glass live Gaussian blur |
 | **Storage & Persistence** | ✅ Working | `7.720 GiB` RO near-unpruned APFS `/` + `5.5 GiB` native RW HFSX+Journal `/private/var` (survives cold boots & system upgrades) + `20 GiB` `HKFONT01` automatic CJK font VFS redirect |
 | **Touch & Physical Controls** | ✅ Working | Goodix GT9916 SPI + SM8750 TLMM hardware falling-edge latch (`99.95%` capture, `240 Hz`); power/volume buttons; RedMagic physical mute slider native iOS 26 HUD; built-in cooling fan PM8550 9-bit PWM (`0%` silent at boot) |
@@ -32,7 +32,7 @@ Source code, kernel/UEFI/GPU patches, build recipes, and cross-platform safety-h
 | **Camera (OV50E40)** | ✅ Working | Stock `Camera.app` Photo / 1080p SDR Video / Panorama live preview & capture, on-demand power sequencing, native `Photos.app` library |
 | **Sensors, Battery & Location** | ✅ Working | SM8750 ADSP FastRPC + SSC 5/5 sensors (accel/gyro/anti-crosstalk under-display ALS/`ak0991x` 3D Compass), `locationd` + Wi-Fi WPS, real battery capacity/cycles + USB-C telemetry, net-positive charging on 500 mA USB2 with Wi-Fi on |
 | **Power & Shutdown** | ✅ Working | `<50 ms` irreversible OLED black screen on slide-to-power-off (zero status-bar ghosting), `~2–3 s` shutdown, `PSCI_SYSTEM_OFF` true hardware power-off |
-| **Localization & Rootless Jailbreak** | ✅ Working | Full native Simplified Chinese + Pinyin predictive keyboard; `/var/jb` rootless jailbreak (Procursus 1800 / `dpkg` / `apt` / `Sileo 2.5.1` / `ElleKit 1.2` / `OpenSSH 9.7` / `PreferenceLoader`) + optional native `com.redwood.fpsmeter` corner refresh-rate HUD |
+| **Localization & Rootless Jailbreak** | ✅ Working | Full native Simplified Chinese + Pinyin predictive keyboard; `/var/jb` rootless jailbreak (Procursus 1800 / `dpkg` / `apt` / `Sileo 2.5.1` / `ElleKit 1.2` / `OpenSSH 9.7` / `PreferenceLoader`) |
 | **USB Debug & High-Speed Link** | ✅ Working | Dual-CDC: console (`SXNU1`) + `hotd` `22 MiB/s` high-speed link (auto-detected by VID/PID; file transfer, hot-swap, `0.2 s` screenshots, and 16-stream TCP/SSH tunnel) |
 | **Hardware / Platform Limits** | ⚠️ Limited | Apple ID / iCloud / App Store / Biometrics (Apple SEP required), Apple Intelligence / ANE `.hwx` (no H18 ANE), cellular voice/data (deferred; `LUN 5` permanently write-blocked) |
 
@@ -44,13 +44,13 @@ All open-source companion repositories used by this port are publicly available:
 
 | Repository | Role & Purpose |
 | :--- | :--- |
-| **[GIT-LINCC/nx789j-hakios-ios26](https://github.com/GIT-LINCC/nx789j-hakios-ios26)** (this repo) | Core iOS 26 port: UEFI Loader (14 GiB write lock), XNU `12377` patches & drivers, Dual-CDC `usbcdc/`, GPU2 G1/G2 patches, userland tools, portable host flashers & Release images |
+| **[GIT-LINCC/nx789j-hakios-ios26](https://github.com/GIT-LINCC/nx789j-hakios-ios26)** (this repo) | Core iOS 26.6.2 port: UEFI Loader (14 GiB write lock), XNU `12377` patches & drivers, Dual-CDC `usbcdc/`, GPU2 G1/G2 patches, userland tools, portable host flashers & Release boot/font images |
 | **[GIT-LINCC/nx789j-hakios-gpu2](https://github.com/GIT-LINCC/nx789j-hakios-gpu2)** | Adreno 830 GPU2 cross-compilation recipes: Dockerfile, Mesa Turnip iOS build scripts, `arm64e-apple-ios-pauth` Rust target spec, and base patches |
 | **[GIT-LINCC/UniXNU-nx789j](https://github.com/GIT-LINCC/UniXNU-nx789j)** | RedMagic 10 Pro (`NX789J`) hardware inventory, panel JSON (`panel-nx789j.json`), GPT layout notes, DTS (`nx789j.dts`), and `extract-uefi-drivers.py` for extracting stock UEFI DXE drivers from your own device |
 | **[GIT-LINCC/skyward-nx789j](https://github.com/GIT-LINCC/skyward-nx789j)** | Rust Android Recovery with RedMagic 10 Pro (`NX789J`) support for partitioning, backup, and recovery |
 | Upstream Baselines | [UniXNU/uefi-sheng](https://github.com/UniXNU/uefi-sheng) (`66421cb`), [apple-oss-distributions/xnu](https://github.com/apple-oss-distributions/xnu) (`12377.121.6`), [apple-oss-distributions/hfs](https://github.com/apple-oss-distributions/hfs) (`715.120.4`), [UniXNU/AdrenoMetal](https://github.com/UniXNU/AdrenoMetal) (`0b7094bf`), [UniXNU/metal2vulkan](https://github.com/UniXNU/metal2vulkan) (`87a869f7`), [Mesa Turnip](https://gitlab.freedesktop.org/mesa/mesa) (`85fda3b`), [superboyyy/hakios-arm64e-dada](https://github.com/superboyyy/hakios-arm64e-dada) |
 
-> Note: An early Stage-A staging repo (`nx789j-build`) containing 54 proprietary Qualcomm/ZTE stock `.efi` binaries intentionally remains private. Installing from GitHub Releases does not require it; developers rebuilding UEFI from source can extract the required drivers directly from their own device's stock firmware using `UniXNU-nx789j/scripts/extract-uefi-drivers.py` (see [patches/uefi-nx789j/excluded-binaries.txt](patches/uefi-nx789j/excluded-binaries.txt)).
+> Note: An early Stage-A staging repo (`nx789j-build`) containing 54 proprietary Qualcomm/ZTE stock `.efi` binaries intentionally remains private. Flashing with Release boot images does not require it; developers rebuilding UEFI from source can extract the required drivers directly from their own device's stock firmware using `UniXNU-nx789j/scripts/extract-uefi-drivers.py` (see [patches/uefi-nx789j/excluded-binaries.txt](patches/uefi-nx789j/excluded-binaries.txt)).
 
 ---
 
@@ -60,7 +60,7 @@ All iOS 26 disk storage is strictly confined to `LUN 0 /dev/block/sda13` (`unixn
 
 | `unixnu` Region | Relative 4K LBA | LUN 0 Absolute 4K LBA | Hardware Access | Purpose |
 | :--- | :--- | :--- | :--- | :--- |
-| `[0, 13.80 GiB)` (actual `7.720 GiB`) | `[0, 3,617,587)` | `[115,482,368, 119,099,955)` | **4-Layer HW RO** | Near-unpruned stock iOS 26 `system-full-t119.apfs` |
+| `[0, 13.80 GiB)` (actual `7.720 GiB`) | `[0, 3,617,587)` | `[115,482,368, 119,099,955)` | **4-Layer HW RO** | Near-unpruned stock iOS 26.6.2 `system-full-t119.apfs` |
 | `[13.80 GiB, 14.00 GiB)` | `[3,617,587, 3,670,016)` | `[119,099,955, 119,152,384)` | **4-Layer HW RO** | Leading guard band (`6.280 GiB` actual margin) |
 | **`[14.00 GiB, 19.50 GiB)` (`5.50 GiB`)** | **`[3,670,016, 5,111,808)`** | **`[119,152,384, 120,594,176)`** | **Sole RW Window** | Native HFSX+Journal `/private/var` (`/dev/ufs_var`) |
 | `[19.50 GiB, 20.00 GiB)` | `[5,111,808, 5,242,880)` | `[120,594,176, 120,725,248)` | **4-Layer HW RO** | Trailing guard band (`512 MiB`) |
@@ -70,16 +70,20 @@ All iOS 26 disk storage is strictly confined to `LUN 0 /dev/block/sda13` (`unixn
 
 ---
 
-## 5. Quick Installation Guide for RedMagic 10 Pro (`NX789J`) — Pre-built Release Images
+## 5. Deployment & Flashing Guide for RedMagic 10 Pro (`NX789J`)
 
-All commands use portable relative paths from the cloned repository root — **no hardcoded local drive letters or machine-specific hashes** — and work identically on Windows, macOS, and Linux. Every host script auto-detects the connected ADB device (pass `--serial <ID>` or set `ADB_SERIAL` if multiple devices are attached).
+All flashing commands below are **single-line, cross-platform commands** (work identically on Windows PowerShell / CMD, macOS, and Linux — **no hardcoded drive letters or machine-specific hashes**). Every host script auto-detects the connected ADB device (pass `--serial <ID>` or set `ADB_SERIAL` if multiple devices are attached).
+
+> **What Release Provides vs. What You Build**:
+> - **[GitHub Release (`trial-120`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/trial-120)** provides pre-built `boot.img` (UEFI), `vendor_boot.img` (XNU `12377` + Adreno 830 GPU G2), and `hkfont01.bin` (CJK fonts), saving you from compiling UEFI, XNU, and GPU2;
+> - The **`7.72 GiB` APFS root filesystem (`system-full-t119.apfs`) is NOT hosted on GitHub Releases** — build it locally in Linux/WSL2 from your own legally obtained **`iPhone18,1_26.6.2_23G90_Restore.ipsw`** (Section 6) and place it into `./release/`.
 
 ### Step 0: Prerequisites
 
 1. **Device (nubia RedMagic 10 Pro / `NX789J`)**:
    - Unlocked bootloader, booted into **Android 15 on Slot B (`_b`)** with working root (`adb shell su -c id` returns `uid=0(root)`);
    - USB debugging authorized, battery `≥ 40%`, connected via a reliable USB data cable.
-2. **Host Machine (Windows / macOS / Linux, `≥ 12 GB` free disk space)**:
+2. **Host Machine (Windows / macOS / Linux)**:
    - Python `3.10+`, Android Platform-Tools (`adb` / `fastboot`), plus `pyserial` and `Pillow`:
      ```bash
      git clone https://github.com/GIT-LINCC/nx789j-hakios-ios26.git
@@ -89,26 +93,25 @@ All commands use portable relative paths from the cloned repository root — **n
 
 ---
 
-### Step 1: Download & Verify Release Assets
+### Step 1: Download Release Boot/Font Assets & Place `system-full-t119.apfs`
 
 Download all assets from **[Releases (`trial-120`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/trial-120)** into `./release/`:
 
 | Asset | Size | Purpose |
 | :--- | :---: | :--- |
-| `trial-120-boot-images.zip` | `34.6 MiB` | Contains `boot.img` (UEFI), `vendor_boot.img` (XNU + GPU G2), and `payload.json` / `manifest.json` / `vendor_boot.json` |
-| `hkfont01.bin` + `hkfont01.bin.sha256` | `73.0 MiB` | `HKFONT01` CJK font bundle (flashed at `unixnu @ 20 GiB`) |
-| `com.redwood.fpsmeter_1.0.0_iphoneos-arm64.deb` | `25 KiB` | (Optional) Real-time corner refresh-rate HUD tweak (Settings configurable, Sileo uninstallable) |
-| `SHA256SUMS.txt` | `<1 KiB` | Complete SHA-256 manifest for every Release asset |
-
-> **About the `7.72 GiB` System Image (`system-full-t119.apfs`)**: Because of its multi-GB size and Apple IPSW derivation, `system-full-t119.apfs` is **not hosted on GitHub Releases**. Build `system-full-t119.apfs` + `system-full-t119.apfs.sha256` locally from your own legally obtained `iPhone18,1` iOS 26.0 (`23G90`) IPSW using `scripts/userland/build_system_full_t119.py` (see Section 6) and place them into `./release/`.
+| `trial-120-boot-images.zip` | `34.63 MiB` | Contains `boot.img` (UEFI), `vendor_boot.img` (XNU + GPU G2), and `payload.json` / `manifest.json` / `vendor_boot.json` |
+| `hkfont01.bin` + `hkfont01.bin.sha256` | `73.00 MiB` | `HKFONT01` CJK font bundle (flashed at `unixnu @ 20 GiB`) |
+| `SHA256SUMS.txt` | `< 1 KiB` | Complete SHA-256 manifest for the Release assets above |
 
 Download via `gh` CLI (or browser) and unpack the boot images into `./release/trial-120/`:
 
 ```bash
-mkdir -p release
+mkdir release
 gh release download trial-120 -R GIT-LINCC/nx789j-hakios-ios26 -D ./release
 python -m zipfile -e ./release/trial-120-boot-images.zip ./release/trial-120
 ```
+
+Then build `system-full-t119.apfs` + `system-full-t119.apfs.sha256` locally from your own **`iPhone18,1_26.6.2_23G90_Restore.ipsw`** (Section 6) and place them into `./release/`.
 
 ---
 
@@ -119,7 +122,6 @@ With the phone booted into **Android `_b`**, run the built-in cross-platform bac
 ```bash
 adb devices
 adb shell "getprop ro.product.model; getprop ro.boot.slot_suffix; su -c id"
-
 python scripts/host/backup_stock_slots.py --out ./work/backup
 ```
 
@@ -172,10 +174,7 @@ python scripts/host/flash_system_full_t119.py --image ./release/system-full-t119
 ### Step 5: Flash Slot A Boot Images & Single-Trial Cold Boot into iOS 26
 
 ```bash
-python scripts/host/run_stage1_trial.py \
-  --trial-dir  ./release/trial-120 \
-  --backup-dir ./work/backup \
-  --run-dir    ./work/run-t120
+python scripts/host/run_stage1_trial.py --trial-dir ./release/trial-120 --backup-dir ./work/backup --run-dir ./work/run-t120
 ```
 
 The script verifies Slot B against `./work/backup/`, writes `boot_a` + `vendor_boot_a` with full 96 MiB readback SHA-256 verification (skipping identical partitions), validates all 6 LUN GPT CRCs, arms `boot_a` for single-trial boot (`retries=1` so any failure automatically falls back to untouched **Android `_b`**), and reboots into iOS 26.
@@ -197,33 +196,22 @@ The script verifies Slot B against `./work/backup/`, writes `boot_a` + `vendor_b
    # Zero-Wi-Fi 22 MiB/s USB TCP/SSH tunnel (maps device OpenSSH :22 -> localhost:2222)
    python scripts/host/hot.py tunnel 2222 127.0.0.1:22
    ```
-2. **(Optional) Install Real-Time Corner Refresh-Rate HUD (`com.redwood.fpsmeter`)**:
-   ```bash
-   python scripts/host/hot.py push ./release/com.redwood.fpsmeter_1.0.0_iphoneos-arm64.deb /var/jb/tmp/fpsmeter.deb
-   python scripts/host/hot.py run /var/jb/bin/sh -c "export PATH=/var/jb/usr/bin:/var/jb/bin:/usr/bin:/bin; dpkg -i /var/jb/tmp/fpsmeter.deb && rm -f /var/jb/tmp/fpsmeter.deb"
-   python scripts/host/hot.py respring
-   ```
-   Configure live under **Settings → 实时刷新率** (toggle, 5 corners, `Hz`/`FPS`/numeric formats) or uninstall anytime in **Sileo**.
-3. **Switching Between OSes**:
+2. **Switching Between OSes**:
    - **iOS 26 → Android `_b`**: Send `SXNU1 REBOOT` over the console CDC port for a clean HFSX journal flush & reboot back to Slot B, or power-off/reboot to trigger single-trial Slot B fallback.
    - **Android `_b` → iOS 26**: Re-run Step 5 (`run_stage1_trial.py` skips identical images and re-arms Slot A single-trial boot).
-4. **Troubleshooting & Lossless Recovery**:
+3. **Troubleshooting & Lossless Recovery**:
    - **Boot Failure / Hang**: Force-reboot with the power key — single-trial GPT `retries=1` automatically returns to stock **Android `_b`**.
    - **One-Command Restore of Stock Slot A** (from Android `_b`):
      ```bash
-     python scripts/host/run_stage1_trial.py \
-       --trial-dir  ./release/trial-120 \
-       --backup-dir ./work/backup \
-       --run-dir    ./work/restore \
-       --collect-only --restore-a
+     python scripts/host/run_stage1_trial.py --trial-dir ./release/trial-120 --backup-dir ./work/backup --run-dir ./work/restore --collect-only --restore-a
      ```
    - **Jailbreak Tweak Boot Loop (Safe Mode)**: Run `python scripts/host/hot.py run /var/jb/bin/sh -c "touch /var/jb/.tweaks_disabled"` followed by `python scripts/host/hot.py respring` to disable all `/var/jb` tweaks and remove the offending package in Sileo.
 
 ---
 
-## 6. Building From Source (Advanced Developers)
+## 6. Building `system-full-t119.apfs` & Full Source Builds (Linux / WSL2)
 
-To customize the kernel, adjust `unixnu` write-lock LBAs, rebuild GPU2, or assemble a custom system image, use **Linux / WSL2 (Ubuntu 24.04, `≥ 16 GB` RAM, `≥ 60 GB` free disk)**:
+Use **Linux / WSL2 (Ubuntu 24.04, `≥ 16 GB` RAM, `≥ 60 GB` free disk)**:
 
 1. **Prepare Toolchain & Source Workspace**:
    ```bash
@@ -239,14 +227,21 @@ To customize the kernel, adjust `unixnu` write-lock LBAs, rebuild GPU2, or assem
    # - https://github.com/UniXNU/uefi-sheng @ 66421cb        (+ patches/uefi-nx789j/)
    # - https://github.com/apple-oss-distributions/xnu @ 12377.121.6 (+ apple-oss-distributions/hfs @ 715.120.4)
    # - https://github.com/UniXNU/AdrenoMetal @ 0b7094bf + UniXNU/metal2vulkan @ 87a869f7 + Mesa Turnip @ 85fda3b
-   # - https://github.com/superboyyy/hakios-arm64e-dada      (SM8750 sibling baseline)
-   # - Legally obtained iPhone 17 Pro (iPhone18,1) iOS 26.0 (23G90) IPSW & iPhoneOS SDK
+   # - https://github.com/superboyyy/hakios-arm64e-dada      (SM8750 sibling baseline with mkapfs.py / apfs-tool / userland)
+   # - Legally obtained iPhone 17 Pro (iPhone18,1) iOS 26.6.2 (23G90) IPSW (iPhone18,1_26.6.2_23G90_Restore.ipsw) & iPhoneOS SDK
    ```
-2. **Build Order** (adjust `BASE`/`STAGE2` constants or symlinks in the build scripts to match `$WORKDIR`):
-   - **UEFI & Loader (14 GiB write lock)**: Apply `patches/uefi-nx789j/` + extract your own stock `.efi` drivers via `UniXNU-nx789j/scripts/extract-uefi-drivers.py`, then run `scripts/uefi/build_uefi_nx789j.sh`, `scripts/uefi/build_loader_nx789j.sh`, and `scripts/kernel/test_system_full_t119_host.py` (6/6 host gates).
+2. **Build `system-full-t119.apfs` Only (to Pair with Release Boot Images)**:
+   - Point the path constants (`BASE` / `IPSW` / `OUT_DIR`) at the top of `scripts/userland/build_jb_t114.py` and `scripts/userland/build_system_full_t119.py` to your `$WORKDIR` and `iPhone18,1_26.6.2_23G90_Restore.ipsw`, then run:
+     ```bash
+     python3 scripts/userland/build_jb_t114.py
+     python3 scripts/userland/build_system_full_t119.py --local --workers 6
+     ```
+   - Copy the resulting `system-full-t119.apfs` and `system-full-t119.apfs.sha256` (verified by both `apfsck -cw` and `apfs-tool`) into `./release/` and continue from Section 5.
+3. **(Optional) Full From-Source Rebuild of UEFI / XNU / GPU2 / `vendor_boot.img`**:
+   - **UEFI & Loader (14 GiB write lock)**: Apply `patches/uefi-nx789j/` + extract your own stock `.efi` drivers via `UniXNU-nx789j/scripts/extract-uefi-drivers.py`, update script paths, then run `scripts/uefi/build_uefi_nx789j.sh`, `scripts/uefi/build_loader_nx789j.sh`, and `scripts/kernel/test_system_full_t119_host.py` (6/6 host gates).
    - **USB Dual-CDC + Wi-Fi (`ath12k`) + XNU `12377.121.6`**: Build static archives with `scripts/kernel/build_usbcdc_12377.py` and `scripts/kernel/build_ath12k_nx789j.sh`, apply `patches/xnu-12377/`, and build `mach.development.bcm2837`.
    - **Adreno 830 GPU2 (Runtime v2 + G2 Selective Flush)**: Build `libvulkan_freedreno_t120.dylib` with [GIT-LINCC/nx789j-hakios-gpu2](https://github.com/GIT-LINCC/nx789j-hakios-gpu2) + `patches/gpu2/t120-turnip-host-selective.patch`, then run `scripts/gpu2/build_gpu_t117.py --apply-patches` for `RedwoodMetal_t120`.
-   - **Rootless Jailbreak, Full System Image & `vendor_boot.img`**: Run `scripts/userland/build_jb_t114.py`, `scripts/userland/build_system_full_t119.py --local --workers 6`, `scripts/pack/pack_trial120.py --profile cam_live --skip-kernel --dadamemlat 0`, and optionally `scripts/userland/build_fpsmeter_deb.py`.
+   - **Pack `vendor_boot.img`**: Run `scripts/pack/pack_trial120.py --profile cam_live --skip-kernel --dadamemlat 0`.
 
 ---
 
@@ -264,7 +259,7 @@ To customize the kernel, adjust `unixnu` write-lock LBAs, rebuild GPU2, or assem
 | `loader/` & `patches/uefi-nx789j/` | NX789J UEFI Loader (14 GiB hardware write lock, `PSCI_SYSTEM_OFF`, ZTE Memorydump clear) |
 | `patches/xnu-12377/` & `usbcdc/` | XNU `12377.121.6` patches, added drivers (`hakios_*`, `redwood_*`, `hfs`, `apfs`, `RedwoodGPU`), and Dual-CDC USB stack |
 | `patches/gpu2/` | Reproducible pure-LF patches for `AdrenoMetal`, `metal2vulkan`, and `Mesa Turnip` + plugin source |
-| `userland/` | `init.c`, `var_store.c`, `hotd.c`, `font_load.c`, `pandora_sink.c`, `inject_tweaks_nx789j.c`, `tweak_fpsmeter.m`, etc. |
+| `userland/` | `init.c`, `var_store.c`, `hotd.c`, `font_load.c`, `pandora_sink.c`, `inject_tweaks_nx789j.c`, etc. |
 | `scripts/host/` | Cross-platform backup & flashing tools: `backup_stock_slots.py`, `flash_hkfont01.py`, `flash_system_full_t119.py`, `run_stage1_trial.py`, `slot_retry.py`, `hot.py` |
 
 ---
