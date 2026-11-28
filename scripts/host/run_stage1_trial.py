@@ -14,13 +14,11 @@ import subprocess
 import sys
 import time
 
-sys.path.insert(0, r'M:\unixnu-artifacts\root-readonly\implementation-20261107\trial-ufsro-20261107-05')
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from slot_retry import SECTOR, single_trial, validate  # noqa: E402
 
-DEFAULT_SERIAL = 'FY243261035B'
 SERVICE = 'android.hardware.boot.IBootControl/default'
-DEVICE_REPO = Path(r'H:\UniXNU-nx789j')
-DEFAULT_BACKUP = Path(r'M:\unixnu-artifacts\nx789j-21H461\phase5-trials\device-backup-20261116')
+DEFAULT_BACKUP = Path('./work/backup')
 EXPECTED_B = {
     'boot_b': '0c17a73b0b4267d326de5123d1be0ed00c874a7c386ae3e9caf36f69d6f493da',
     'vendor_boot_b': '9e0c14b0446db42e7710b93eee881d9e2cc50aaa1a290f39566898ca4b9602b5',
@@ -225,6 +223,67 @@ def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def sha_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open('rb') as f:
+        for chunk in iter(lambda: f.read(4 * 1024 * 1024), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def resolve_serial(explicit: str | None) -> str:
+    if explicit:
+        return explicit
+    env_serial = os.environ.get('ADB_SERIAL', '').strip()
+    if env_serial:
+        return env_serial
+    out = subprocess.check_output(['adb', 'devices'], text=True, timeout=30)
+    devs = [
+        line.strip().split()[0]
+        for line in out.splitlines()[1:]
+        if len(line.strip().split()) >= 2 and line.strip().split()[1] == 'device'
+    ]
+    if len(devs) == 1:
+        return devs[0]
+    if not devs:
+        raise RuntimeError('No authorized ADB device detected. Connect NX789J in Android _b.')
+    raise RuntimeError(f'Multiple ADB devices connected ({devs}); pass --serial <SERIAL> or set ADB_SERIAL.')
+
+
+def load_expected_b(backup_dir: Path) -> dict[str, str]:
+    manifest = backup_dir / 'sha256sums.json'
+    if manifest.is_file():
+        data = json.loads(manifest.read_text(encoding='utf-8'))
+        parts = data.get('partitions', {})
+        if 'boot_b' in parts and 'vendor_boot_b' in parts:
+            return {'boot_b': parts['boot_b']['sha256'].lower(), 'vendor_boot_b': parts['vendor_boot_b']['sha256'].lower()}
+    if (backup_dir / 'boot_b.img').is_file() and (backup_dir / 'vendor_boot_b.img').is_file():
+        return {
+            'boot_b': sha_file(backup_dir / 'boot_b.img'),
+            'vendor_boot_b': sha_file(backup_dir / 'vendor_boot_b.img'),
+        }
+    return dict(EXPECTED_B)
+
+
+def load_allowed_prior_a(backup_dir: Path, images_dir: Path) -> dict[str, set[str]]:
+    allowed = {k: set(v) for k, v in ALLOWED_PRIOR_A.items()}
+    manifest = backup_dir / 'sha256sums.json'
+    if manifest.is_file():
+        parts = json.loads(manifest.read_text(encoding='utf-8')).get('partitions', {})
+        for name in ('boot_a', 'vendor_boot_a'):
+            if name in parts and 'sha256' in parts[name]:
+                allowed[name].add(parts[name]['sha256'].lower())
+    for name in ('boot_a', 'vendor_boot_a'):
+        p = backup_dir / f'{name}.img'
+        if p.is_file():
+            allowed[name].add(sha_file(p))
+    for part_name, img_name in (('boot_a', 'boot.img'), ('vendor_boot_a', 'vendor_boot.img')):
+        p = images_dir / img_name
+        if p.is_file() and p.stat().st_size == 96 * 1024 * 1024:
+            allowed[part_name].add(sha_file(p))
+    return allowed
+
+
 def extract_nxlog_id(kernel_args: str) -> str:
     m = re.search(r'(?:^|\s)nxlog-id=(\S+)', kernel_args)
     if not m:
@@ -236,14 +295,19 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--trial-dir', type=Path, required=True)
     parser.add_argument('--backup-dir', type=Path, default=DEFAULT_BACKUP)
-    parser.add_argument('--serial', default=DEFAULT_SERIAL)
+    parser.add_argument('--serial', default=None, help='ADB device serial (default: auto-detect single device)')
     parser.add_argument('--collect-only', action='store_true')
     parser.add_argument('--run-dir', type=Path)
     parser.add_argument('--restore-a', action='store_true')
+    parser.add_argument('--allow-any-prior-a', action='store_true',
+                        help='Skip prior boot_a/vendor_boot_a allowlist check (Slot B & GPT guards still enforced)')
     args = parser.parse_args()
 
+    serial = resolve_serial(args.serial)
     images = args.trial_dir.resolve()
     backup_dir = args.backup_dir.resolve()
+    expected_b = load_expected_b(backup_dir)
+    allowed_prior_a = load_allowed_prior_a(backup_dir, images)
     payload_meta = json.loads((images / 'payload.json').read_text())
     expected_log_id = extract_nxlog_id(payload_meta['kernel_args'])
 
@@ -256,7 +320,7 @@ def main() -> int:
         report = {
             'expected_id': expected_log_id,
             'trial_dir': str(images),
-            'serial': args.serial,
+            'serial': serial,
             'commands': [],
             'image_write_allowlist': ['boot_a', 'vendor_boot_a'],
             'metadata_changes': ['Android boot-control select A', 'boot_a retries set to one with GPT CRCs'],
@@ -270,7 +334,7 @@ def main() -> int:
         report_path.write_text(json.dumps(report, indent=2) + '\n')
 
     def command(label: str, tail: list[str], *, timeout: int = 60, required: bool = True, data: bytes | None = None):
-        cmd = ['adb', '-s', args.serial, *tail]
+        cmd = ['adb', '-s', serial, *tail]
         item: dict = {'label': label, 'command': cmd, 'state': 'started'}
         if data is not None:
             item.update(stdin_bytes=len(data), stdin_sha256=sha(data))
@@ -367,7 +431,7 @@ def main() -> int:
         root('after-b-hashes', 'sha256sum /dev/block/by-name/boot_b /dev/block/by-name/vendor_boot_b')
         for line in (out / 'after-b-hashes.out').read_text().splitlines():
             digest, path = line.split()
-            assert EXPECTED_B[path.rsplit('/', 1)[-1]] == digest
+            assert expected_b[path.rsplit('/', 1)[-1]] == digest.lower()
         report['b_images_full_sha256_unchanged'] = True
         root('select-b-after-trial', f'service call {SERVICE} 9 i32 1')
         root('mark-b-successful-after', f'service call {SERVICE} 8')
@@ -398,15 +462,19 @@ def main() -> int:
     root('before-b-hashes', 'sha256sum /dev/block/by-name/boot_b /dev/block/by-name/vendor_boot_b')
     for line in (out / 'before-b-hashes.out').read_text().splitlines():
         digest, path = line.split()
-        assert EXPECTED_B[path.rsplit('/', 1)[-1]] == digest
+        assert expected_b[path.rsplit('/', 1)[-1]] == digest.lower()
 
     before_gpts = {}
     for lun, block in enumerate(('sda', 'sdb', 'sdc', 'sdd', 'sde', 'sdf')):
         before_gpts[lun] = primary_and_backup(f'lun{lun}-before', block)
 
     for name in ('boot_a', 'vendor_boot_a'):
-        actual_sha = root(f'{name}-prior-check', f'sha256sum /dev/block/by-name/{name}', timeout=120).split()[0].decode()
-        assert actual_sha in ALLOWED_PRIOR_A[name], f'{name} unexpected prior sha256: {actual_sha}'
+        actual_sha = root(f'{name}-prior-check', f'sha256sum /dev/block/by-name/{name}', timeout=120).split()[0].decode().lower()
+        if not args.allow_any_prior_a:
+            assert actual_sha in allowed_prior_a[name], (
+                f'{name} unexpected prior sha256: {actual_sha} '
+                '(ensure --backup-dir contains your stock Slot A backup, or pass --allow-any-prior-a)'
+            )
 
     write_image('boot_a', images / 'boot.img', 'candidate-boot-a')
     write_image('vendor_boot_a', images / 'vendor_boot.img', 'candidate-vendor-a')
@@ -421,7 +489,8 @@ def main() -> int:
     _, _, _, _, entries = validate(primary, 0, 1)
     part = entries['boot_a']
     report['slot_a_attributes_before_retry_limit'] = hex(part['attributes'])
-    assert part['start'] == 113318 and part['end'] == 137893
+    boot_a_bytes = (part['end'] - part['start'] + 1) * SECTOR
+    assert boot_a_bytes == 96 * 1024 * 1024, f'Unexpected boot_a partition size: {boot_a_bytes} B (expected 96 MiB)'
     for label, raw, first, header in [('backup', backup, sectors - 34, sectors - 1),
                                       ('primary', primary, 0, 1)]:
         modified, changed = single_trial(raw, first, header)
