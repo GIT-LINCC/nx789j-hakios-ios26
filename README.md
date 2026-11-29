@@ -202,8 +202,11 @@ python scripts/host/run_stage1_trial.py --trial-dir ./release/trial-120 --backup
    python scripts/host/hot.py tunnel 2222 127.0.0.1:22
    ```
 2. **双系统切换**：
-   - **iOS 26 → Android `_b`**：经控制台串口发送 `SXNU1 REBOOT` 平滑落盘卸载 HFSX 日志并回落 Slot B，或在 iOS 关机/长按重启后由单次试启机制自动回到 Android `_b`。
-   - **Android `_b` → iOS 26**：再次运行第 5 步的 `run_stage1_trial.py`（镜像一致会自动跳过写入，仅重新武装单次 Slot A 引导）。
+   - **默认无损方式（不修改 `boot_b`）**：
+     - **iOS 26 → Android `_b`**：经控制台串口发送 `SXNU1 REBOOT` 平滑落盘卸载 HFSX 日志并回落 Slot B，或在 iOS 关机/长按重启后由单次试启机制自动回到 Android `_b`。
+     - **Android `_b` → iOS 26**：再次运行第 5 步的 `run_stage1_trial.py`（镜像一致会自动跳过写入，仅重新武装单次 Slot A 引导）。
+   - **（可选）脱机开机双系统引导菜单（120 Hz 触控，基于自备 `boot_b.img` 本地构建）**：
+     如果你希望开机脱离电脑直接选择 **Android 15 / iOS 26.6.2 / Power Off / Other Modes（Recovery / Fastboot / EDL 9008 / Reboot）**，可使用仓库内置的 [`dualboot/`](dualboot/) 可选模块，直接基于**你自己备份的 `./work/backup/boot_b.img`**（原厂或已 Root 均可，自动保留 `ramdisk` 与 `AVB0`/`AVBf`）本地编译打包并先在 Slot A 单次试跑后再决定是否固化到 `boot_b`（已验证支持 120 Hz 硬件双缓冲、250 Hz 裸机触控、插线关机充电直通与 GKI v4 Recovery 直通）。详细构建、试跑与回滚/EDL 救砖教程见 **[docs/dualboot.md](docs/dualboot.md)**。
 3. **故障排查与无损回退**：
    - **开机失败 / 卡死**：强制长按电源键重启即会自动回退至原厂 **Android `_b`**。
    - **一键恢复原厂 Slot A**（在 Android `_b` 中执行）：
@@ -245,6 +248,17 @@ python scripts/host/run_stage1_trial.py --trial-dir ./release/trial-120 --backup
    - **USB Dual-CDC + Wi-Fi (`ath12k`) + XNU `12377.121.6`**：运行 `scripts/kernel/build_usbcdc_12377.py` 与 `scripts/kernel/build_ath12k_nx789j.sh` 生成静态库，合入 `patches/xnu-12377/` 并编译 `mach.development.bcm2837`。
    - **Adreno 830 GPU2（Runtime v2 + G2 三层按需冲刷）**：参考 `scripts/gpu2/build_turnip_ios.sh`、`patches/gpu2/arm64e-apple-ios-pauth.json` 与 `patches/gpu2/t120-turnip-host-selective.patch` 编译 `libvulkan_freedreno_t120.dylib`，运行 `scripts/gpu2/build_gpu_t117.py --apply-patches` 编测 `RedwoodMetal_t120`。
    - **打包 `vendor_boot.img`**：运行 `scripts/pack/pack_trial120.py --profile cam_live --skip-kernel --dadamemlat 0`。
+4. **（可选）基于自备系统 `boot_b.img` 构建开机图形化双系统引导镜像**：
+   - 无需分发或替换原厂 Android 内核；直接传入你在第 2 步备份好的 `./work/backup/boot_b.img`（兼容原厂及 Magisk/KernelSU）即可动态适配你的内核 `image_size` 与 AVB 结构：
+     ```bash
+     python3 dualboot/scripts/build_dualboot_boot_img.py \
+       --stock-boot ./work/backup/boot_b.img \
+       --uefi-dir "$WORKDIR/uefi-nx789j" \
+       --mu-dir "$WORKDIR/mu_basecore-8f10084c" \
+       --save-fd ./out/SILICIUM_UEFI_DUALBOOT.fd \
+       --out ./out/dualboot_boot.img
+     ```
+   - 后续更新系统或重新 Root 后，传入 `--uefi-fd ./out/SILICIUM_UEFI_DUALBOOT.fd` 即可 2 秒重打包；完整试跑、固化与一键恢复步骤见 [docs/dualboot.md](docs/dualboot.md)。
 
 ---
 
@@ -259,6 +273,7 @@ python scripts/host/run_stage1_trial.py --trial-dir ./release/trial-120 --backup
 | [docs/hfs_s2_t117.md](docs/hfs_s2_t117.md) | XNU 静态集成 `hfs-715.120.4` 实现原生可写 `5.5 GiB` HFSX+Journal `/private/var` |
 | [docs/jailbreak_t114.md](docs/jailbreak_t114.md) | `/var/jb` 无根越狱（Procursus / Sileo / ElleKit / OpenSSH）与纯 `arm64` PAC 兼容 |
 | [docs/btaudio_t118.md](docs/btaudio_t118.md) / [docs/b1_sileo_anim_t118.md](docs/b1_sileo_anim_t118.md) | 蓝牙耳机 `BTAudioHALPlugin` 音频输出与展开动画 `1.0×` EDR / `6pt` 圆角根治 |
+| [docs/dualboot.md](docs/dualboot.md) & `dualboot/` | （可选）120 Hz 触控双系统引导菜单（MD3 + 钛银暗黑液态玻璃）、参数化 `BootShim` 与基于自备 `boot_b.img` 的构建/部署/救砖工具链 |
 | `loader/` & `patches/uefi-nx789j/` | NX789J UEFI Loader（14 GiB 硬件写锁、`PSCI_SYSTEM_OFF`、ZTE Memorydump 清除） |
 | `patches/xnu-12377/` & `usbcdc/` | XNU `12377.121.6` 全量补丁、新增驱动（`hakios_*`、`redwood_*`、`hfs`、`apfs`、`RedwoodGPU`）与 Dual-CDC USB 栈 |
 | `patches/gpu2/` | `AdrenoMetal`、`metal2vulkan` 与 `Mesa Turnip` 可复现纯 LF 补丁及插件源码 |
@@ -272,4 +287,5 @@ python scripts/host/run_stage1_trial.py --trial-dir ./release/trial-120 --backup
 本项目深度站在开源社区肩膀上推进，特此致谢：
 - [UniXNU](https://github.com/UniXNU/UniXNU) / [UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng) / [AdrenoMetal](https://github.com/UniXNU/AdrenoMetal) / [metal2vulkan](https://github.com/UniXNU/metal2vulkan)
 - [superboyyy/hakios-arm64e-dada](https://github.com/superboyyy/hakios-arm64e-dada)（SM8750 同源底座）
+- [IO-ZetZor/Visor-BootManager](https://github.com/IO-ZetZor/Visor-BootManager)（`BSD-2-Clause`，可选双系统菜单子像素字体原语与 JetBrains Mono 字库）
 - `Mesa Turnip (Freedreno Gen8)`、`apple-oss-distributions/hfs`、`Procursus`、`ElleKit`、`Sileo` 及所有开源社区贡献者。

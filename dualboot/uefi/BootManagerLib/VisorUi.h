@@ -1,0 +1,181 @@
+#ifndef _VISOR_UI_H_
+#define _VISOR_UI_H_
+
+#include <Uefi.h>
+
+typedef struct {
+  UINT16  W;
+  UINT16  H;
+  INT16   Left;
+  INT16   Top;
+  UINT16  AdvanceQ6;
+  UINT32  PixelOffset;
+} VISOR_GLYPH;
+
+typedef struct {
+  UINT16             Size;
+  UINT16             Ascent;
+  UINT16             Descent;
+  UINT16             LineHeight;
+  UINT16             First;
+  UINT16             Last;
+  const VISOR_GLYPH  *Glyphs;
+  const UINT8        *Pixels;
+  UINT32             PackedSize;
+  UINT32             UnpackedSize;
+} VISOR_FONT;
+
+typedef struct {
+  UINT16       Width;
+  UINT16       Height;
+  const UINT8  *Packed;
+  UINT32       PackedSize;
+  UINT32       UnpackedSize;
+} VISOR_ICON;
+
+extern const VISOR_FONT gVisorFontSans;
+extern const VISOR_FONT gVisorFontMono;
+extern const VISOR_ICON gIconAndroid;
+extern const VISOR_ICON gIconApple;
+extern const VISOR_ICON gIconPower;
+
+/* Pages & Selection indices */
+#define VISOR_PAGE_MAIN       0U   /* 0=Android, 1=iOS, 2=Power Off, 3=Other Modes */
+#define VISOR_PAGE_MODES      1U   /* 0=Recovery, 1=Fastboot, 2=EDL 9008, 3=Reboot, 4=Back */
+#define VISOR_MAIN_COUNT      4U
+#define VISOR_MODES_COUNT     5U
+
+/* Unified input event (physical key OR touchscreen tap) */
+#define VISOR_EV_NONE         0U
+#define VISOR_EV_KEY          1U
+#define VISOR_EV_TAP          2U
+
+typedef struct {
+  UINT32         Type;
+  EFI_INPUT_KEY  Key;
+  UINT32         TapX;
+  UINT32         TapY;
+} VISOR_INPUT_EVENT;
+
+typedef BOOLEAN (*VISOR_POLL_EVENT_FN) (OUT VISOR_INPUT_EVENT *EvOut);
+
+typedef struct {
+  BOOLEAN  MmioReady;
+  BOOLEAN  Ready;
+  BOOLEAN  NeedStart;
+  BOOLEAN  Hz120Active;
+  BOOLEAN  TearModified;
+  BOOLEAN  BufIsWc;
+  BOOLEAN  Pending;
+  UINT32   MeasuredHz;
+  UINT32   CtlIdx;
+  UINT32   PipeMask;
+  UINT32   FlushMask;
+  UINT32   OrigSrc0[10];
+  UINT32   PipeAddrOff[10];
+  UINT32   SavedVsync;
+  UINT32   SavedAr;
+  UINT32   BufPa[2];
+  UINT32   BufBytes;
+  UINT32   *Buf[2];
+  INT32    Shown;
+} VISOR_DPU_CTX;
+
+typedef struct {
+  UINT32         *Fb;
+  UINT32         Width;
+  UINT32         Height;
+  UINT32         Stride;
+  UINT32         *BackBuf;
+  UINT32         *FromBuf;
+  UINT32         *TargetBuf;
+  UINT32         *SceneIosBuf;   /* Pre-baked monochrome titanium Apple Dark Liquid Glass scene */
+  UINT32         *StatusBgBuf;   /* Clean background slice y=2056..2218 for <0.2ms 120Hz status updates */
+  BOOLEAN        PrecheckOk;
+  BOOLEAN        TouchReady;
+  CHAR8          IosSub[96];
+  UINT8          *IconAlpha[3];
+  UINT8          *FontCovSans;
+  UINT8          *FontCovMono;
+  UINT32         CurrentPage;
+  UINT32         CurrentSel;
+  BOOLEAN        FirstFrameDone;
+  BOOLEAN        PressActive;
+  INT32          PressBandY0;
+  INT32          PressBandY1;
+  VISOR_DPU_CTX  Dpu;
+} VISOR_UI_CTX;
+
+BOOLEAN
+VisorUiInit (
+  OUT VISOR_UI_CTX  *Ctx,
+  IN  UINT32        *Fb,
+  IN  UINT32        Width,
+  IN  UINT32        Height,
+  IN  UINT32        Stride,
+  IN  BOOLEAN       PrecheckOk,
+  IN  CONST CHAR8   *PrecheckSub
+  );
+
+VOID
+VisorUiRender (
+  IN OUT VISOR_UI_CTX         *Ctx,
+  IN     UINT32               Page,
+  IN     UINT32               Sel,
+  IN     INT32                CountdownMs,
+  IN     INT32                MaxCountdownMs,
+  IN     CONST CHAR8          *StatusOverride,
+  IN     INT32                ProgressPct,
+  IN     BOOLEAN              Animate,
+  IN     VISOR_POLL_EVENT_FN  PollEvFn OPTIONAL,
+  OUT    VISOR_INPUT_EVENT    *InterruptedEv OPTIONAL,
+  OUT    BOOLEAN              *WasInterrupted OPTIONAL
+  );
+
+VOID
+VisorUiUpdateStatus (
+  IN OUT VISOR_UI_CTX  *Ctx,
+  IN     UINT32        Page,
+  IN     UINT32        Sel,
+  IN     INT32         CountdownMs,
+  IN     INT32         MaxCountdownMs,
+  IN     CONST CHAR8   *StatusOverride,
+  IN     INT32         ProgressPct
+  );
+
+/* Live 120Hz system-authentic touch press overlay:
+ * - Material Design 3 surfaces -> bounded tonal ink ripple expanding from (Fx, Fy)
+ * - Apple Dark Liquid Glass -> .interactive() monochrome luminous sheen + finger-tracking 1px rim catchlight */
+VOID
+VisorUiRenderPress (
+  IN OUT VISOR_UI_CTX  *Ctx,
+  IN     UINT32        Page,
+  IN     UINT32        Sel,
+  IN     INT32         HitIdx,
+  IN     INT32         Fx,
+  IN     INT32         Fy,
+  IN     UINT32        ElapsedMs,
+  IN     UINT32        Intensity256
+  );
+
+/* Cleanly clears active press overlay (or commits pressed band into BackBuf right before a morph) */
+VOID
+VisorUiEndPress (
+  IN OUT VISOR_UI_CTX  *Ctx,
+  IN     BOOLEAN       CommitToBackBuf
+  );
+
+INT32
+VisorUiHitTest (
+  IN UINT32  Page,
+  IN UINT32  X,
+  IN UINT32  Y
+  );
+
+VOID
+VisorUiDeinit (
+  IN OUT VISOR_UI_CTX  *Ctx,
+  IN     BOOLEAN       RevertPanel60Hz
+  );
+
+#endif /* _VISOR_UI_H_ */

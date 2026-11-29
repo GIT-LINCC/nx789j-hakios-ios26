@@ -1,0 +1,463 @@
+/*
+ * BootShim.Dualboot.S (v2) - RedMagic 10 Pro (NX789J, SM8750)
+ * Relocates stock Android 15 GKI kernel to exact 0xA8000000 via 0xA764A000 trampoline
+ * so Android always starts at exact 2 MiB-aligned stock load address regardless of ABL's gzip base!
+ */
+
+#ifndef ANDROID_KERNEL_OFFSET
+#define ANDROID_KERNEL_OFFSET 0x400000
+#endif
+#ifndef ANDROID_TARGET_PA
+#define ANDROID_TARGET_PA     0xA8000000
+#endif
+#ifndef ANDROID_KERNEL_BYTES
+#define ANDROID_KERNEL_BYTES  35904000
+#endif
+#ifndef ANDROID_IMAGE_SIZE
+#define ANDROID_IMAGE_SIZE    0x022D0000
+#endif
+#ifndef DUALBOOT_COOKIE_A
+#define DUALBOOT_COOKIE_A     0xA75FF000
+#endif
+#ifndef DUALBOOT_COOKIE_B
+#define DUALBOOT_COOKIE_B     0xA7FFF000
+#endif
+#ifndef SHIM_TRAMPOLINE_PA
+#define SHIM_TRAMPOLINE_PA    0xA764A000
+#endif
+#ifndef SHIM_SCRATCH_STACK
+#define SHIM_SCRATCH_STACK    0xA764C000
+#endif
+#ifndef RAMOOPS_BASE
+#define RAMOOPS_BASE          0xE4A00000
+#endif
+#ifndef RAMOOPS_SIZE
+#define RAMOOPS_SIZE          0x00200000
+#endif
+
+.section .text.head, "ax"
+.global _Head
+_Head:
+  adr   x1, _Head
+  b     _Start
+
+_StackBase:
+  .quad 0x0                 /* text_offset = 0 */
+_StackSize:
+  .quad IMAGE_SIZE          /* 0x400000 + 0x22d0000 = 0x26D0000 */
+  .quad 0x0a                /* flags = 0xa */
+  .quad 0
+  .quad 0
+  .quad 0
+  .ascii "ARM\x64"
+  .long 0
+
+_Start:
+  mov   x19, x0             /* x19 = original ABL FDT pointer */
+  mov   x20, x1             /* x20 = runtime _Head */
+
+  /* Cache D-cache line size: x26 = bytes, x27 = mask */
+  mrs   x9, ctr_el0
+  ubfx  x9, x9, #16, #4
+  mov   x10, #4
+  lsl   x26, x10, x9
+  sub   x27, x26, #1
+
+  /* Count cookie matches in Bank A (0xA75FF000) -> w21 and Bank B (0xA7FFF000) -> w22 */
+  ldr   x10, =DUALBOOT_COOKIE_A
+  bl    _CountCookie
+  mov   w21, w0
+  ldr   x10, =DUALBOOT_COOKIE_B
+  bl    _CountCookie
+  mov   w22, w0
+
+#ifdef FORCE_ANDROID_BOOT
+  mov   w23, #'F'
+  bl    _LogShimRamoops
+  b     _JumpAndroid
+#endif
+
+  /* If either bank has >= 8/16 valid 128-bit copies -> one-shot consume & boot Android! */
+  cmp   w21, #8
+  b.hs  _ConsumeAndBootAndroid
+  cmp   w22, #8
+  b.hs  _ConsumeAndBootAndroid
+
+  /* Check offline charger (1='C') or Recovery/Fastbootd (2='R') in FDT & initrd #BOOTCONFIG */
+  mov   x10, sp
+  ldr   x11, =SHIM_SCRATCH_STACK
+  mov   sp, x11
+  stp   x10, x30, [sp, #-16]!
+  mov   x0, x19
+  mov   x1, #0x400000
+  bl    nx789j_is_charger_boot
+  mov   w9, w0
+  ldp   x10, x30, [sp], #16
+  mov   sp, x10
+  cbz   w9, _BootUefi
+
+  mov   w23, #'C'
+  cmp   w9, #2
+  b.ne  1f
+  mov   w23, #'R'
+1:
+  bl    _LogShimRamoops
+  b     _JumpAndroid
+
+_ConsumeAndBootAndroid:
+  /* Clear BOTH cookie banks (256 B each) and flush to RAM before entering Android */
+  ldr   x10, =DUALBOOT_COOKIE_A
+  bl    _ClearCookie
+  ldr   x10, =DUALBOOT_COOKIE_B
+  bl    _ClearCookie
+  mov   w23, #'A'
+  bl    _LogShimRamoops
+  b     _JumpAndroid
+
+_BootUefi:
+  mov   w23, #'U'
+  bl    _LogShimRamoops
+
+  /* Copy SILICIUM_UEFI.fd from (_Head + 0x1000) -> FD_BASE (0xA7100000) */
+  ldr   x10, =FD_BASE
+  add   x11, x20, #0x1000
+  ldr   x12, =FD_SIZE
+  bl    _OverlapCopy
+
+  ldr   x5, =FD_BASE
+  mov   x10, x5
+  ldr   x11, =FD_SIZE
+  bl    _CleanDcacheRange
+  dsb   sy
+  ic    iallu
+  dsb   sy
+  isb
+  mov   x0, x19
+  br    x5
+
+/* Copy PIC trampoline to SHIM_TRAMPOLINE_PA (0xA764A000) so we can safely relocate
+ * stock Android GKI kernel from (x20 + 0x400000) to EXACT 0xA8000000 even if x20 == 0xA8000000! */
+_JumpAndroid:
+  ldr   x10, =SHIM_TRAMPOLINE_PA
+  adr   x11, _AndroidTrampoline
+  adr   x12, _AndroidTrampolineEnd
+  sub   x12, x12, x11
+  add   x12, x12, #15
+  and   x12, x12, #~15
+  bl    _OverlapCopy
+
+  ldr   x10, =SHIM_TRAMPOLINE_PA
+  mov   x11, #0x200
+  bl    _CleanDcacheRange
+  dsb   sy
+  ic    iallu
+  dsb   sy
+  isb
+
+  /* Pass parameters to trampoline:
+   *   x0 = dst (0xA8000000)
+   *   x1 = src (x20 + ANDROID_KERNEL_OFFSET)
+   *   x2 = len (ALIGN_UP(ANDROID_KERNEL_BYTES, 16))
+   *   x3 = FDT (x19)
+   *   x4 = dcache line bytes (x26)
+   *   x5 = dcache line mask  (x27)
+   */
+  ldr   x0, =ANDROID_TARGET_PA
+  ldr   x1, =ANDROID_KERNEL_OFFSET
+  add   x1, x20, x1
+  ldr   x2, =((ANDROID_KERNEL_BYTES + 15) & ~15)
+  mov   x3, x19
+  mov   x4, x26
+  mov   x5, x27
+  ldr   x6, =SHIM_TRAMPOLINE_PA
+  br    x6
+
+/* 100% self-contained position-independent trampoline executed at 0xA764A000 */
+.balign 16
+_AndroidTrampoline:
+  mov   x10, x0             /* dst = 0xA8000000 */
+  mov   x11, x1             /* src = _Head + 0x400000 */
+  mov   x12, x2             /* len */
+  cmp   x10, x11
+  b.eq  3f
+  b.lo  1f
+  add   x13, x11, x12
+  cmp   x10, x13
+  b.hs  1f
+  /* Backward overlap copy */
+  add   x10, x10, x12
+  add   x11, x11, x12
+2:
+  ldp   x14, x15, [x11, #-16]!
+  stp   x14, x15, [x10, #-16]!
+  subs  x12, x12, #16
+  b.hi  2b
+  b     3f
+1:
+  /* Forward copy */
+  ldp   x14, x15, [x11], #16
+  stp   x14, x15, [x10], #16
+  subs  x12, x12, #16
+  b.hi  1b
+3:
+  /* Zero .bss tail [dst + len, dst + ANDROID_IMAGE_SIZE) cleanly before cache clean */
+  add   x10, x0, x2
+  movz  x11, #(ANDROID_IMAGE_SIZE & 0xFFFF)
+  movk  x11, #((ANDROID_IMAGE_SIZE >> 16) & 0xFFFF), lsl #16
+  add   x11, x0, x11
+35:
+  cmp   x10, x11
+  b.hs  36f
+  stp   xzr, xzr, [x10], #16
+  b     35b
+36:
+  /* Clean D-cache for [dst, dst + ANDROID_IMAGE_SIZE) */
+  mov   x10, x0
+  movz  x11, #(ANDROID_IMAGE_SIZE & 0xFFFF)
+  movk  x11, #((ANDROID_IMAGE_SIZE >> 16) & 0xFFFF), lsl #16
+  add   x11, x0, x11
+  bic   x10, x10, x5
+4:
+  dc    cvac, x10
+  add   x10, x10, x4
+  cmp   x10, x11
+  b.lo  4b
+  dsb   sy
+  ic    iallu
+  dsb   sy
+  isb
+  /* Jump to stock Android 15 GKI kernel at EXACT 0xA8000000! */
+  mov   x6, x0
+  mov   x0, x3              /* x0 = FDT */
+  mov   x1, xzr
+  mov   x2, xzr
+  mov   x3, xzr
+  br    x6
+.balign 16
+_AndroidTrampolineEnd:
+
+/* Count matching 128-bit cookies in 16 slots at x10 -> w0
+ * Uses Hamming-distance tolerance (<= 24 differing bits out of 128) so VIRT_WDT
+ * LPDDR5X single-bit flips (typically 0..6 bits/slot) achieve 16/16 detection,
+ * while cleared/zero/random DRAM (~64 differing bits) stays strictly 0/16! */
+_CountCookie:
+  ldr   x11, =0x44424F4F54414E44
+  mvn   x12, x11
+  mov   w0, #0
+  mov   w14, #16
+  mov   x15, x10
+1:
+  ldp   x2, x3, [x15], #16
+  eor   x4, x2, x11
+  eor   x5, x3, x12
+  mov   w6, #0
+  cbz   x4, 11f
+10:
+  sub   x7, x4, #1
+  and   x4, x4, x7
+  add   w6, w6, #1
+  cbnz  x4, 10b
+11:
+  cbz   x5, 13f
+12:
+  sub   x7, x5, #1
+  and   x5, x5, x7
+  add   w6, w6, #1
+  cbnz  x5, 12b
+13:
+  cmp   w6, #24
+  b.hi  2f
+  add   w0, w0, #1
+2:
+  subs  w14, w14, #1
+  b.ne  1b
+  ret
+
+/* Clear 256 bytes at x10 and clean D-cache */
+_ClearCookie:
+  mov   x28, x30
+  mov   x15, x10
+  mov   w14, #16
+1:
+  stp   xzr, xzr, [x15], #16
+  subs  w14, w14, #1
+  b.ne  1b
+  mov   x11, #256
+  bl    _CleanDcacheRange
+  ret   x28
+
+/* Append "[DB_SHIM] x0=<hex64> x20=<hex64> m=<w21>/<w22> act=<w23>\n" to RAMOOPS */
+_LogShimRamoops:
+  mov   x24, x30
+  ldr   x9, =RAMOOPS_BASE
+  ldr   x12, =(RAMOOPS_SIZE - 12)
+  movz  w13, #0x4244
+  movk  w13, #0x4347, lsl #16 /* 'DBGC' */
+  ldr   w10, [x9, #0]
+  cmp   w10, w13
+  b.ne  1f
+  ldr   w10, [x9, #4]
+  ldr   w11, [x9, #8]
+  cmp   w10, w12
+  b.hs  1f
+  cmp   w11, w12
+  b.hi  1f
+  b     2f
+1:
+  mov   w10, wzr
+  mov   w11, wzr
+  dmb   sy
+  str   w13, [x9, #0]
+2:
+  mov   x25, x10
+  adr   x15, _MsgDbPre
+  bl    _RamoopsPuts
+  mov   x15, x19
+  bl    _RamoopsPutHex64
+  adr   x15, _MsgDbX20
+  bl    _RamoopsPuts
+  mov   x15, x20
+  bl    _RamoopsPutHex64
+  adr   x15, _MsgDbM
+  bl    _RamoopsPuts
+  mov   w0, w21
+  bl    _RamoopsPutHex8
+  mov   w0, #'/'
+  bl    _RamoopsPutc
+  mov   w0, w22
+  bl    _RamoopsPutHex8
+  adr   x15, _MsgDbAct
+  bl    _RamoopsPuts
+  mov   w0, w23
+  bl    _RamoopsPutc
+  mov   w0, #0x0A
+  bl    _RamoopsPutc
+
+  str   w10, [x9, #4]
+  str   w11, [x9, #8]
+  dmb   sy
+  str   w13, [x9, #0]
+
+  mov   x10, x9
+  mov   x11, #16
+  bl    _CleanDcacheRange
+  add   x10, x9, #12
+  add   x10, x10, x25
+  mov   x11, #256
+  bl    _CleanDcacheRange
+  add   x10, x9, #12
+  mov   x11, #256
+  bl    _CleanDcacheRange
+  ret   x24
+
+_RamoopsPuts:
+  mov   x28, x30
+1:
+  ldrb  w0, [x15], #1
+  cbz   w0, 2f
+  bl    _RamoopsPutc
+  b     1b
+2:
+  ret   x28
+
+_RamoopsPutHex64:
+  mov   x28, x30
+  mov   w16, #16
+1:
+  lsr   x17, x15, #60
+  cmp   w17, #10
+  b.lo  2f
+  add   w0, w17, #55
+  b     3f
+2:
+  add   w0, w17, #48
+3:
+  bl    _RamoopsPutc
+  lsl   x15, x15, #4
+  subs  w16, w16, #1
+  b.ne  1b
+  ret   x28
+
+_RamoopsPutHex8:
+  mov   x28, x30
+  mov   w16, w0
+  ubfx  w17, w16, #4, #4
+  cmp   w17, #10
+  b.lo  1f
+  add   w0, w17, #55
+  b     2f
+1:
+  add   w0, w17, #48
+2:
+  bl    _RamoopsPutc
+  and   w17, w16, #15
+  cmp   w17, #10
+  b.lo  3f
+  add   w0, w17, #55
+  b     4f
+3:
+  add   w0, w17, #48
+4:
+  bl    _RamoopsPutc
+  ret   x28
+
+_RamoopsPutc:
+  add   x14, x9, #12
+  strb  w0, [x14, x10]
+  add   w10, w10, #1
+  cmp   w10, w12
+  csel  w10, wzr, w10, hs
+  cmp   w11, w12
+  b.hs  1f
+  add   w11, w11, #1
+1:
+  ret
+
+_OverlapCopy:
+  cbz   x12, 9f
+  cmp   x10, x11
+  b.eq  9f
+  b.lo  1f
+  add   x13, x11, x12
+  cmp   x10, x13
+  b.hs  1f
+  add   x10, x10, x12
+  add   x11, x11, x12
+2:
+  ldp   x2, x3, [x11, #-16]!
+  stp   x2, x3, [x10, #-16]!
+  subs  x12, x12, #16
+  b.hi  2b
+  ret
+1:
+  ldp   x2, x3, [x11], #16
+  stp   x2, x3, [x10], #16
+  subs  x12, x12, #16
+  b.hi  1b
+9:
+  ret
+
+_CleanDcacheRange:
+  cbz   x11, 9f
+  add   x11, x10, x11
+  bic   x10, x10, x27
+1:
+  dc    cvac, x10
+  add   x10, x10, x26
+  cmp   x10, x11
+  b.lo  1b
+  dsb   sy
+9:
+  ret
+
+_MsgDbPre:
+  .asciz "\n[DB_SHIM] x0="
+_MsgDbX20:
+  .asciz " x20="
+_MsgDbM:
+  .asciz " m="
+_MsgDbAct:
+  .asciz " act="
+  .balign 4
+
+.ltorg

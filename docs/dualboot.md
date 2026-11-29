@@ -1,0 +1,158 @@
+# NX789J 可选开机图形化双系统引导菜单（Route-1 Dual-Boot）
+
+> **定位说明**：本模块（[`dualboot/`](../dualboot)）为 **完全可选（Optional）** 的开机双系统引导方案。
+> - 如果你希望保持 `boot_b` 100% 原厂零修改、仅在需要进入 iOS 时通过电脑运行 `run_stage1_trial.py` 单次引导，**无需使用本模块**；
+> - 如果你希望**脱离电脑、开机即选系统**（支持 120 Hz 触控/音量键选择 **Android 15 / iOS 26.6.2 / 关机 / Recovery / Fastboot / EDL**，同时保留原厂插线关机充电动画与 GKI v4 Recovery 直通），可使用本模块基于**你自己设备的系统 `boot_b.img`** 本地构建专属引导镜像。
+>
+> 本仓库**绝不分发**任何原厂 Android 内核或个人 `boot.img` 二进制，所有用户均基于自己备份的原厂/已 Root（如 Magisk / KernelSU）`boot_b.img` 动态打包，天然兼容不同红魔 OS 版本与自定义内核。
+
+---
+
+## 一、核心特性
+
+1. **零 Magisk / KernelSU 依赖，同时兼容已 Root `boot.img`**
+   - 将轻量化 `BootShim.Dualboot` + 交互式 UEFI 菜单与你自己的 Android GKI 内核整合进单个 `boot` 镜像；
+   - 自动解析你自备 `boot_b.img` 的头版本（v3/v4）、内核解压格式（raw ARM64 `Image` / `gzip` / `lz4`）、精确 `image_size`（含 `.bss`）、`os_version`、`cmdline`、任意现有 `ramdisk`（保留 Magisk/KernelSU）以及原厂 `AVB0` / `AVBf` 尾部结构。
+2. **真 120 Hz 硬件双缓冲 + 250 Hz 裸机触控**
+   - 移植并复用 BOE NT37801 120 Hz DCS 序列与 SM8750 DPU 12.0 硬件双缓冲（`Display_Reserved` 内 `0xFD500000` / `0xFE200000` 重映射为 `EFI_MEMORY_WC`、`SSPP_SRC0_ADDR` + `CTL_FLUSH` 无撕裂翻页）；
+   - 移植 Goodix GT9916 Berlin-D SPI 裸机驱动（RPMh `ldob4` 1.8V + `ldob14` 3.2V、GENI SPI + bitbang 回退、TLMM GPIO162 边沿锁存），支持 250 Hz 实时按下/滑动/抬起坐标流，同时保留音量键 + 电源键物理操控。
+3. **双第一方原生设计语言（无壁纸、克制低调度）**
+   - **`Android 15`（默认，8 秒倒计时自动启动）**：Google Material Design 3 Dark Tonal 哑光深绿（`#101412` / `#005136` / `#6DDBAB`），按下时在指尖落点渲染圆角裁剪的 120 Hz **MD3 Ink Ripple** 水波纹；
+   - **`iOS 26.6.2`**：Apple 极简纯银白/钛灰单色暗黑系统风（无壁纸深黑曜石底 + 熏黑钛灰液态玻璃卡片 + 1px 方向性银白菲涅尔高光细边 + 苹果圆角矩形徽章），按下/滑动时呈现 iOS 26 `.interactive()` **指尖冷白柔光内照 + 1px 银白细边跟手点亮**；
+   - **`Power Off`**：Google Material Design 3 Dark Error 哑光深红（`#161111` / `#7D161A` / `#FF6B62`），`PSCI_SYSTEM_OFF` 硬件断电；
+   - **`Other Modes`（第二屏）**：独立高级维护页，提供 **Recovery Mode**、**Fastboot / Bootloader**、**EDL Mode (9008)**、**Reboot System** 与 **Back to Menu**。
+4. **原厂硬件模式无缝直通（经 `abl_b` / `recovery_b` / `qcom-scm.ko` 实机核验）**
+   - **插线关机充电**：`charger_probe.c` 兼容带/不带引号的 `#BOOTCONFIG` 与 `bootargs`（实测 NX789J `LinuxLoader.efi` 写入无引号 `androidboot.mode=charger`），命中后直接放行原厂 Android 内核（`act=C`），正常进入原厂关机充电界面；
+   - **GKI v4 Recovery / Fastbootd 直通**：NX789J 原厂 `recovery_b` 为无内核纯 Ramdisk（`ks=0, rs=40.65 MiB`），进入 Recovery 时 ABL 借用 `boot_b` 内核并在 `#BOOTCONFIG` 省略 `androidboot.force_normal_boot`；`BootShim` 命中后直接放行（`act=R`），直接进入 Recovery / Fastbootd；
+   - **硬件重启模式**：
+     - `Recovery Mode` / `Fastboot`：经 SPMI v7 写 PMK8550 SDAM `0x71:0x48`（`bits <1 7>`：`0x01` = Recovery，`0x02` = Fastboot）并执行 `PSCI_SYSTEM_RESET`；
+     - `EDL Mode (9008)`：禁 SDI（`0x0109`）并通过 `QCOM_SCM_IO_WRITEL`（`0x0502`）向设备树 `qcom,dload-mode` 指定的 `0x01FD9000`（`TCSR_BOOT_MISC_DETECT`）写入 `1`，执行 `PSCI_SYSTEM_RESET2` 热复位进 9008。
+
+---
+
+## 二、目录结构
+
+```text
+dualboot/
+├── bootshim/
+│   ├── BootShim.Dualboot.S          # 参数化双系统 BootShim（动态 ANDROID_KERNEL_BYTES / ANDROID_IMAGE_SIZE）
+│   ├── BootShim.Dualboot.ld         # AArch64 链接脚本
+│   └── charger_probe.c              # FDT / #BOOTCONFIG 关机充电与 Recovery/Fastbootd 直通检测
+├── uefi/
+│   └── BootManagerLib/              # 覆盖至 uefi-nx789j 的交互式双系统 UEFI 库
+│       ├── BootManagerLib.inf
+│       ├── XnuLoader.c              # 双系统主循环、LUN 4 UFS 只读加载 XNUP、第二屏硬件重启
+│       ├── VisorUi.h / VisorUi.c    # 120 Hz DPU 双缓冲渲染引擎（MD3 + 钛银暗黑液态玻璃 + 按压动效）
+│       ├── NxTouch.h / NxTouch.c    # Goodix GT9916 SPI + RPMh 裸机 250 Hz 触控驱动
+│       ├── VisorFontSans.c          # 子像素抗锯齿无衬线字库
+│       ├── VisorFontMono.c          # JetBrains Mono 等宽字库（BSD-2-Clause，源自 Visor-BootManager）
+│       └── VisorIcons.c             # 抗锯齿 Android / Apple / Power 图标
+└── scripts/
+    ├── build_dualboot_boot_img.py   # 通用构建器：基于你的 --stock-boot 动态编译/打包（Linux / WSL2）
+    ├── deploy_dualboot.py           # 跨平台安全部署器：Slot A 单次试跑 / boot_b 固化 / 一键回滚
+    └── edl_restore_boot.py          # 高通 9008 EDL 硬件救砖脚本（严格限定 LUN 4）
+```
+
+---
+
+## 三、工作原理简述
+
+1. **启动 Android 15**：菜单在 `0xA75FF000` 与 `0xA7FFF000` 两处安全物理内存写入 16 份带汉明容错（`≤ 24/128 bit`）的 128-bit 魔数并触发 `VIRT_WDT` 热重启；`BootShim.Dualboot.S` 重启命中魔数后立即擦除双备份魔数，经 `0xA764A000` 位置无关跳板将你原厂 Android GKI 内核完整搬运至精确 `0xA8000000`、清空 `.bss` 并冲刷缓存，原封不动启动 Android 15。
+2. **启动 iOS 26.6.2**：菜单通过裸机只读 UFSHCI（`0x01D84000` + SMMU SID `0x60`）读取 `LUN 4 vendor_boot_a` 中的 `XNUP` 载荷到 `0xA8000000`（实时刷新进度条），随后 `NxTouchDeinit()` + `VisorUiDeinit(RevertPanel60Hz=TRUE)` 将面板恢复至 60 Hz 与原厂 `0xFC800000` SSPP 管道，再加载启动 `loader.efi`，确保 iOS 侧 `hakios_dada_dpu.c` 从 100% 原厂 ABL 状态接管。
+
+---
+
+## 四、基于你自己的系统 `boot.img` 构建与安全部署
+
+> **前置条件**：
+> 1. 已完成主 README 第 2 步的黄金备份，手头已有**你当前系统的** `./work/backup/boot_b.img` 与 `./work/backup/sha256sums.json`；
+> 2. 已按主 README 第 3–5 步刷好 `unixnu`（`HKFONT01` + `system-full-t119.apfs`）以及 `vendor_boot_a` 中的 iOS 26 `XNUP` 镜像。
+
+### 第 1 步：在 Linux / WSL2 上基于你的 `boot_b.img` 构建双系统镜像
+
+需要 `python3` 与 `clang-18` / `ld.lld-18` / `llvm-objcopy-18`（若你的内核为 LZ4 压缩另需 `lz4`）。
+
+#### 方式 A：首次从源码全量构建（同时编译 DualBoot `SILICIUM_UEFI.fd`）
+
+假设已按主 README 第六节准备好打好补丁并提取了原厂 `.efi` 驱动的 `$WORKDIR/uefi-nx789j` 与 `$WORKDIR/mu_basecore-8f10084c`：
+
+```bash
+python3 dualboot/scripts/build_dualboot_boot_img.py \
+  --stock-boot ./work/backup/boot_b.img \
+  --uefi-dir "$WORKDIR/uefi-nx789j" \
+  --mu-dir "$WORKDIR/mu_basecore-8f10084c" \
+  --save-fd ./out/SILICIUM_UEFI_DUALBOOT.fd \
+  --out ./out/dualboot_boot.img
+```
+
+> 脚本会自动备份并在构建结束后自动还原 `--uefi-dir` 中的原始 `BootManagerLib`，**不会污染**你原本用于单槽引导的 UEFI 源码树；同时会把编好的 `SILICIUM_UEFI_DUALBOOT.fd` 另存下来。
+
+#### 方式 B：后续系统 OTA / 更新 Magisk 或 KernelSU 后 2 秒快速重打包
+
+只要你保留了之前编好的 `SILICIUM_UEFI_DUALBOOT.fd`，每次更新 Android 系统或重打 Magisk/KernelSU 后，只需先导出新版 `boot_b.img`，再运行：
+
+```bash
+python3 dualboot/scripts/build_dualboot_boot_img.py \
+  --stock-boot ./work/new_boot_b.img \
+  --uefi-fd ./out/SILICIUM_UEFI_DUALBOOT.fd \
+  --out ./out/dualboot_boot.img
+```
+
+构建成功会输出 `DUALBOOT_BUILD_OK` 及 `./out/dualboot_boot.img` + `.sha256`。
+
+---
+
+### 第 2 步：先在 Slot A 单次试跑验证（零风险，严禁跳过）
+
+在手机处于 **Android `_b`** 时，先以 **Slot A 单次试跑模式（`retries=1`）** 验证你刚编好的镜像能否正常点亮 120 Hz 菜单、响应触控并正常启动 Android 15 与 iOS 26.6.2（此时 `boot_b` 完好无损）：
+
+```bash
+python dualboot/scripts/deploy_dualboot.py \
+  --mode slot-a \
+  --image ./out/dualboot_boot.img \
+  --backup-dir ./work/backup
+```
+
+- 验证正常后，若想正式常驻，继续执行第 3 步；若出现任何异常，强制重启即可自动回落原厂 `boot_b`。
+
+---
+
+### 第 3 步：（可选）固化安装到 `boot_b`
+
+确认第 2 步试跑完全满意、且 `./work/backup/boot_b.img` 已妥善保存在电脑后，方可写入 `boot_b`（脚本强制要求显式传入 `--confirm-boot-b` 并执行 100% SHA-256 回读校验）：
+
+```bash
+python dualboot/scripts/deploy_dualboot.py \
+  --mode boot-b \
+  --confirm-boot-b \
+  --image ./out/dualboot_boot.img \
+  --backup-dir ./work/backup
+```
+
+> 固化到 `boot_b` 后，才能完整体验**第二屏 `Recovery Mode`** 与**插线 `Power Off` 关机充电**（因为 ABL 在重启进 Recovery 或关机插线充电时会加载常驻槽位 `boot_b`）。
+
+---
+
+### 第 4 步：一键无损回滚与 EDL 9008 硬件救砖
+
+1. **在 Android `_b` 中一键恢复纯原厂 `boot_b`**：
+   ```bash
+   python dualboot/scripts/deploy_dualboot.py \
+     --mode restore-boot-b \
+     --backup-dir ./work/backup
+   ```
+2. **极端情况 EDL (9008) 硬件救砖**（脚本硬编码拒绝 `--lun 5`，仅操作 `LUN 4 boot_b` 并强制回读校验）：
+   ```bash
+   python dualboot/scripts/edl_restore_boot.py \
+     --backup ./work/backup/boot_b.img \
+     --loader /path/to/firehose-nx789j.bin \
+     --edl-dir /path/to/bkerler-edl
+   ```
+
+---
+
+## 五、硬件安全红线与开源致谢
+
+- **严禁触碰 `LUN 5`（`/dev/block/sdf`）**：所有部署与救砖脚本均只访问 `LUN 4` 的 `boot_a`/`boot_b`；
+- **严禁跳过原厂 `boot_b.img` 备份**：务必保留 `backup_stock_slots.py` 生成的黄金备份与 `sha256sums.json`；
+- **开源致谢**：字体子像素渲染原语与 JetBrains Mono 字库表改写自 [IO-ZetZor/Visor-BootManager](https://github.com/IO-ZetZor/Visor-BootManager)（`BSD-2-Clause`）；UEFI 底座来自 [UniXNU/uefi-sheng](https://github.com/UniXNU/uefi-sheng) 与本项目 `nx789j` 硬件驱动。
