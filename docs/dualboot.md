@@ -58,7 +58,10 @@ dualboot/
 ## 三、工作原理简述
 
 1. **启动 Android 15**：菜单在 `0xA75FF000` 与 `0xA7FFF000` 两处安全物理内存写入 16 份带汉明容错（`≤ 24/128 bit`）的 128-bit 魔数并触发 `VIRT_WDT` 热重启；`BootShim.Dualboot.S` 重启命中魔数后立即擦除双备份魔数，经 `0xA764A000` 位置无关跳板将你原厂 Android GKI 内核完整搬运至精确 `0xA8000000`、清空 `.bss` 并冲刷缓存，原封不动启动 Android 15。
-2. **启动 iOS 26.6.2**：菜单通过裸机只读 UFSHCI（`0x01D84000` + SMMU SID `0x60`）读取 `LUN 4 vendor_boot_a` 中的 `XNUP` 载荷到 `0xA8000000`（实时刷新进度条），随后 `NxTouchDeinit()` + `VisorUiDeinit(RevertPanel60Hz=TRUE)` 将面板恢复至 60 Hz 与原厂 `0xFC800000` SSPP 管道，再加载启动 `loader.efi`，确保 iOS 侧 `hakios_dada_dpu.c` 从 100% 原厂 ABL 状态接管。
+2. **启动 iOS 26.6.2（零残留交接）**：
+   - 双引导菜单的 5 块 UI 帧缓冲（约 51 MiB）优先从 **4 GiB 以上**常规内存分配，绝不挤占或碎片化 4 GiB 以下仅 171 MiB 的 `DXE_Heap`；
+   - 菜单通过裸机只读 UFSHCI（`0x01D84000` + SMMU SID `0x60`）读取 `LUN 4 vendor_boot_a` 中的 `XNUP` 载荷到 `0xA8000000`（实时刷新进度条）后，立即完整复原 UFSHCI 寄存器（`UTRLBA/UTRLBAU/UTRLRSR/UTRIACR/AHIT/IE`）并释放 UFS DMA 缓冲；
+   - 移交 `loader.efi` 前，`NxTouchDeinit()` 静默 QUP1 SE4 SPI 中断与 GPIO162 边沿锁存，`VisorUiDeinit(RevertPanel60Hz=TRUE)` 将面板恢复至 60 Hz 与原厂 `0xFC800000` SSPP 管道、把 `Display_Reserved` 离屏双缓冲清零并复原为原厂 `EFI_MEMORY_WT | EFI_MEMORY_XP` 属性、释放全部帧缓冲/字库/图标与字形缓存，最后执行 128 MiB `< 4 GiB` `lowdma` 实测自检，确保 `loader.efi` 与 XNU（Wi-Fi `ath12k`、音频 DSP、FastRPC 传感器、基带预检、120 Hz 显示、触控等）从与单槽启动完全一致的纯净状态接管。
 
 ---
 

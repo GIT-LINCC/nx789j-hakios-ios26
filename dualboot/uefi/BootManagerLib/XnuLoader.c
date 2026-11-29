@@ -180,6 +180,7 @@ STATIC UINT8   *mUfsDma = NULL;
 STATIC BOOLEAN  mUfsSaved = FALSE;
 STATIC BOOLEAN  mUfsActive = FALSE;
 STATIC UINT32   mFwUtrlba = 0, mFwUtrlbau = 0, mFwUtrlrsr = 0;
+STATIC UINT32   mFwIe = 0, mFwAhit = 0, mFwUtriacr = 0;
 
 STATIC UINT64 NxTicksFromUs (UINT64 Us) {
   UINT64 Freq = READ_SYSREG (CNTFRQ_EL0);
@@ -324,12 +325,22 @@ STATIC VOID NxUfsRestore (VOID) {
   HcWaitReg (HC_UTRLRSR, 1U, 0, 100000);
   HcWr (HC_UTRLBA, mFwUtrlba);
   HcWr (HC_UTRLBAU, mFwUtrlbau);
+  HcWr (HC_UTRIACR, mFwUtriacr);
+  HcWr (HC_AHIT, mFwAhit);
   HcWr (HC_IS, HcRd (HC_IS));
   if (mFwUtrlrsr && (mFwUtrlba != 0 || mFwUtrlbau != 0)) {
     HcWr (HC_UTRLRSR, 1U);
     HcWaitReg (HC_UTRLRSR, 1U, 1U, 100000);
   }
+  HcWr (HC_IE, mFwIe);
   mUfsActive = FALSE;
+}
+
+STATIC VOID NxUfsFreeDma (VOID) {
+  if (mUfsDma != NULL) {
+    gBS->FreePages ((EFI_PHYSICAL_ADDRESS)(UINTN)mUfsDma, EFI_SIZE_TO_PAGES (UFS_DMA_BYTES));
+    mUfsDma = NULL;
+  }
 }
 
 STATIC INT32 NxUfsSubmit (UINT32 Dir, UINT32 DataBytes, UINT64 TimeoutUs) {
@@ -444,7 +455,9 @@ STATIC BOOLEAN NxUfsInitAndOpen (OUT CHAR8 *ErrBuf, IN UINTN ErrCap) {
     return FALSE;
   }
   if (!mUfsSaved && (((UINT64)Hi << 32) | Lo) != DmaPa) {
-    mFwUtrlba = Lo; mFwUtrlbau = Hi; mFwUtrlrsr = Rsr & 1U; mUfsSaved = TRUE;
+    mFwUtrlba = Lo; mFwUtrlbau = Hi; mFwUtrlrsr = Rsr & 1U;
+    mFwIe = HcRd (HC_IE); mFwAhit = HcRd (HC_AHIT); mFwUtriacr = HcRd (HC_UTRIACR);
+    mUfsSaved = TRUE;
   }
   ZeroMem (mUfsDma, UFS_DMA_BYTES);
   WriteBackInvalidateDataCacheRange (mUfsDma, UFS_DMA_BYTES);
@@ -542,8 +555,9 @@ LoadXnupFromLun4VendorBootA (
   *XnupSizeOut = XSize;
   if (!LoadFullPayload) {
     NxUfsRestore ();
+    NxUfsFreeDma ();
     AsciiSPrint (DiagBuf, DiagCap, "HakiOS XNU  \xB7  vendor_boot_a (%u MB)", (XSize + 524288U) / 1048576U);
-    LogRaw ("[DualBoot-v8] UFS precheck OK: vendor_boot_a LBA %lu+%u XNUP %u B\r\n", VbStart, RamLbaOff, XSize);
+    LogRaw ("[DualBoot-v8r3] UFS precheck OK: vendor_boot_a LBA %lu+%u XNUP %u B\r\n", VbStart, RamLbaOff, XSize);
     return TRUE;
   }
 
@@ -705,15 +719,30 @@ STATIC VOID DualBootToEdl (VOID) {
   for (;;) {}
 }
 
+STATIC VOID VerifyLowDmaHeadroom (VOID) {
+  EFI_PHYSICAL_ADDRESS ProbeAddr = 0xFFFFFFFFULL;
+  CONST UINTN LowDmaPages = (UINTN)(0x8000000ULL >> EFI_PAGE_SHIFT); /* 128 MiB */
+  EFI_STATUS ProbeSt = gBS->AllocatePages (AllocateMaxAddress, EfiLoaderData, LowDmaPages, &ProbeAddr);
+  if (!EFI_ERROR (ProbeSt)) {
+    gBS->FreePages (ProbeAddr, LowDmaPages);
+    LogRaw ("[DualBoot-v8r3] Pre-handoff 128 MiB <4G lowdma self-test: PASS (pa=0x%lx)\r\n", ProbeAddr);
+  } else {
+    LogRaw ("[DualBoot-v8r3] WARNING: Pre-handoff 128 MiB <4G lowdma self-test FAILED (%r)!\r\n", ProbeSt);
+  }
+}
+
 STATIC BOOLEAN DualBootToIos (IN VISOR_UI_CTX *UiCtx, OUT CHAR8 *DiagBuf, IN UINTN DiagCap) {
   UINT32 XSize = 0;
   if (!LoadXnupFromLun4VendorBootA (TRUE, UiCtx, &XSize, DiagBuf, DiagCap)) {
-    LogRaw ("[DualBoot-v8] DualBootToIos failed: %a\r\n", DiagBuf);
+    NxUfsFreeDma ();
+    LogRaw ("[DualBoot-v8r3] DualBootToIos failed: %a\r\n", DiagBuf);
     return FALSE;
   }
   VisorUiUpdateStatus (UiCtx, VISOR_PAGE_MAIN, 1, -1, 0, "Starting HakiOS loader.efi...", 100);
+  NxUfsFreeDma ();
   NxTouchDeinit ();
   VisorUiDeinit (UiCtx, TRUE);
+  VerifyLowDmaHeadroom ();
 
   XNU_PAYLOAD_HEADER *Header = (XNU_PAYLOAD_HEADER *)(UINTN)XNU_PAYLOAD_BASE;
   UINT8 *Cursor = (UINT8 *)(Header + 1);
@@ -897,9 +926,10 @@ VOID XnuLoaderMain (VOID) {
 
   /* 2. Bring up Goodix GT9916 live 250Hz touch right after Frame 1 */
   Ui.TouchReady = NxTouchInit (Width, Height);
-  LogRaw ("[DualBoot-v8] 120Hz Interactive M3-Ripple + Apple-Titanium-Glass (%ux%u) dpu=%u hz=%u wc=%u touch=%u\r\n",
+  LogRaw ("[DualBoot-v8r3] 120Hz Interactive M3-Ripple + Apple-Titanium-Glass (%ux%u) dpu=%u hz=%u wc=%u touch=%u fb_hi=%u\r\n",
           Width, Height, Ui.Dpu.Ready ? 1 : 0, Ui.Dpu.MeasuredHz,
-          Ui.Dpu.BufIsWc ? 1 : 0, Ui.TouchReady ? 1 : 0);
+          Ui.Dpu.BufIsWc ? 1 : 0, Ui.TouchReady ? 1 : 0,
+          ((UINT64)(UINTN)Ui.BackBuf >= 0x100000000ULL) ? 1 : 0);
 
   UINT64 Freq = READ_SYSREG (CNTFRQ_EL0);
   if (Freq == 0ULL) Freq = 19200000ULL;

@@ -91,6 +91,8 @@ typedef struct {
   UINT32         *TargetBuf;
   UINT32         *SceneIosBuf;   /* Pre-baked monochrome titanium Apple Dark Liquid Glass scene */
   UINT32         *StatusBgBuf;   /* Clean background slice y=2056..2218 for <0.2ms 120Hz status updates */
+  UINTN          FbPages;
+  UINTN          StatusBgPages;
   BOOLEAN        PrecheckOk;
   BOOLEAN        TouchReady;
   CHAR8          IosSub[96];

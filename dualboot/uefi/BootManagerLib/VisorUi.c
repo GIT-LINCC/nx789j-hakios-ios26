@@ -1849,6 +1849,63 @@ VisorUiHitTest (
   return -1;
 }
 
+STATIC VOID *AllocUiPages (UINTN Pages) {
+  if (Pages == 0) return NULL;
+  /* Prefer >= 4 GiB conventional RAM so we never consume or fragment < 4 GiB DXE_Heap
+     needed by HakiOS loader.efi's 128 MiB lowdma allocation (Wi-Fi, Audio, Sensors, MPSS). */
+  UINTN MapSize = 0, MapKey = 0, DescSize = 0;
+  UINT32 DescVer = 0;
+  EFI_STATUS St = gBS->GetMemoryMap (&MapSize, NULL, &MapKey, &DescSize, &DescVer);
+  if (St == EFI_BUFFER_TOO_SMALL && DescSize > 0) {
+    MapSize += DescSize * 8U;
+    UINT8 *MapBuf = AllocatePool (MapSize);
+    if (MapBuf != NULL) {
+      if (!EFI_ERROR (gBS->GetMemoryMap (&MapSize, (EFI_MEMORY_DESCRIPTOR *)MapBuf, &MapKey, &DescSize, &DescVer))) {
+        UINT64 BestEnd = 0;
+        for (UINTN Off = 0; Off + DescSize <= MapSize; Off += DescSize) {
+          EFI_MEMORY_DESCRIPTOR *D = (EFI_MEMORY_DESCRIPTOR *)(MapBuf + Off);
+          if (D->Type != EfiConventionalMemory) continue;
+          if (D->PhysicalStart < 0x100000000ULL) continue;
+          if (D->NumberOfPages < Pages) continue;
+          UINT64 End = D->PhysicalStart + (D->NumberOfPages << EFI_PAGE_SHIFT);
+          if (End > BestEnd) BestEnd = End;
+        }
+        if (BestEnd >= ((UINT64)Pages << EFI_PAGE_SHIFT) + 0x100000000ULL) {
+          EFI_PHYSICAL_ADDRESS Addr = BestEnd - ((UINT64)Pages << EFI_PAGE_SHIFT);
+          if (!EFI_ERROR (gBS->AllocatePages (AllocateAddress, EfiBootServicesData, Pages, &Addr))) {
+            UINT64 LastPage = Addr + (((UINT64)Pages - 1ULL) << EFI_PAGE_SHIFT);
+            if (DpuPaMapped (Addr) && DpuPaMapped (LastPage)) {
+              FreePool (MapBuf);
+              return (VOID *)(UINTN)Addr;
+            }
+            gBS->FreePages (Addr, Pages);
+          }
+        }
+      }
+      FreePool (MapBuf);
+    }
+  }
+  return AllocatePages (Pages);
+}
+
+STATIC VOID FreeUiPages (VOID **Ptr, UINTN Pages) {
+  if (Ptr == NULL || *Ptr == NULL) return;
+  if (Pages > 0) {
+    gBS->FreePages ((EFI_PHYSICAL_ADDRESS)(UINTN)(*Ptr), Pages);
+  }
+  *Ptr = NULL;
+}
+
+STATIC VOID ClearGlyphCache (VOID) {
+  for (UINTN i = 0; i < VGLYPH_SLOTS; i++) {
+    if (mGlyphCache[i].Cov != NULL) {
+      FreePool (mGlyphCache[i].Cov);
+      mGlyphCache[i].Cov = NULL;
+    }
+  }
+  ZeroMem (mGlyphCache, sizeof (mGlyphCache));
+}
+
 BOOLEAN
 VisorUiInit (
   OUT VISOR_UI_CTX  *Ctx,
@@ -1861,6 +1918,7 @@ VisorUiInit (
   )
 {
   ZeroMem (Ctx, sizeof (*Ctx));
+  ClearGlyphCache ();
   Ctx->Fb = Fb; Ctx->Width = Width; Ctx->Height = Height; Ctx->Stride = Stride;
   Ctx->PrecheckOk = PrecheckOk;
   if (PrecheckSub != NULL && PrecheckSub[0] != 0) AsciiStrCpyS (Ctx->IosSub, sizeof (Ctx->IosSub), PrecheckSub);
@@ -1869,12 +1927,17 @@ VisorUiInit (
   DpuInit (Ctx);
 
   UINTN FbBytes = (UINTN)Width * Height * sizeof (UINT32);
-  Ctx->BackBuf     = AllocatePages (EFI_SIZE_TO_PAGES (FbBytes));
-  Ctx->FromBuf     = AllocatePages (EFI_SIZE_TO_PAGES (FbBytes));
-  Ctx->TargetBuf   = AllocatePages (EFI_SIZE_TO_PAGES (FbBytes));
-  Ctx->SceneIosBuf = AllocatePages (EFI_SIZE_TO_PAGES (FbBytes));
-  Ctx->StatusBgBuf = AllocatePages (EFI_SIZE_TO_PAGES ((UINTN)Width * STATUS_BAND_H * sizeof (UINT32)));
-  if (!Ctx->BackBuf || !Ctx->FromBuf || !Ctx->TargetBuf || !Ctx->SceneIosBuf || !Ctx->StatusBgBuf) return FALSE;
+  Ctx->FbPages       = EFI_SIZE_TO_PAGES (FbBytes);
+  Ctx->StatusBgPages = EFI_SIZE_TO_PAGES ((UINTN)Width * STATUS_BAND_H * sizeof (UINT32));
+  Ctx->BackBuf       = AllocUiPages (Ctx->FbPages);
+  Ctx->FromBuf       = AllocUiPages (Ctx->FbPages);
+  Ctx->TargetBuf     = AllocUiPages (Ctx->FbPages);
+  Ctx->SceneIosBuf   = AllocUiPages (Ctx->FbPages);
+  Ctx->StatusBgBuf   = AllocUiPages (Ctx->StatusBgPages);
+  if (!Ctx->BackBuf || !Ctx->FromBuf || !Ctx->TargetBuf || !Ctx->SceneIosBuf || !Ctx->StatusBgBuf) {
+    VisorUiDeinit (Ctx, TRUE);
+    return FALSE;
+  }
 
   Ctx->FontCovSans  = UnpackPackBits (gVisorFontSans.Pixels, gVisorFontSans.PackedSize, gVisorFontSans.UnpackedSize);
   Ctx->FontCovMono  = UnpackPackBits (gVisorFontMono.Pixels, gVisorFontMono.PackedSize, gVisorFontMono.UnpackedSize);
@@ -1990,6 +2053,19 @@ VisorUiDeinit (
     Dpu->Shown = -1; Dpu->Ready = FALSE;
   }
 
+  /* Restore Display_Reserved offscreen DPU buffer pages back to original WT | XP attribute */
+  if (Dpu->BufIsWc && Dpu->BufPa[0] != 0U && Dpu->BufBytes != 0U) {
+    UINTN TwoBufBytes = (UINTN)Dpu->BufBytes * 2U;
+    ZeroMem (Dpu->Buf[0], TwoBufBytes);
+    WriteBackInvalidateDataCacheRange (Dpu->Buf[0], TwoBufBytes);
+    EFI_CPU_ARCH_PROTOCOL *Cpu = NULL;
+    if (!EFI_ERROR (gBS->LocateProtocol (&gEfiCpuArchProtocolGuid, NULL, (VOID **)&Cpu)) && Cpu != NULL) {
+      (VOID)Cpu->SetMemoryAttributes (Cpu, (EFI_PHYSICAL_ADDRESS)Dpu->BufPa[0], (UINT64)TwoBufBytes,
+                                      EFI_MEMORY_WT | EFI_MEMORY_XP);
+    }
+    Dpu->BufIsWc = FALSE;
+  }
+
   if (RevertPanel60Hz && Dpu->MmioReady && (Dpu->Hz120Active || Dpu->TearModified)) {
     UINT64 IntfBase = DPU_MDSS_PHYS + DPU_INTF1;
     UINT32 ArCur = MmioRd32 (IntfBase + DPU_INTF_TEAR_AUTOREFRESH);
@@ -2004,6 +2080,24 @@ VisorUiDeinit (
       MmioWr32 (IntfBase + DPU_INTF_TEAR_SYNC_VSYNC, Dpu->SavedVsync);
       MmioWr32 (IntfBase + DPU_INTF_TEAR_AUTOREFRESH, Dpu->SavedAr);
       Dpu->TearModified = FALSE;
+    } else if ((ArCur & 0x80000000U) != 0U) {
+      MmioWr32 (IntfBase + DPU_INTF_TEAR_AUTOREFRESH, ArCur);
     }
   }
+
+  /* Release ALL allocated pages, font/icon pools, and glyph cache so zero bytes leak to loader.efi */
+  ClearGlyphCache ();
+  if (Ctx->FontCovSans != NULL) { FreePool (Ctx->FontCovSans); Ctx->FontCovSans = NULL; }
+  if (Ctx->FontCovMono != NULL) { FreePool (Ctx->FontCovMono); Ctx->FontCovMono = NULL; }
+  for (UINT32 i = 0; i < 3U; i++) {
+    if (Ctx->IconAlpha[i] != NULL) { FreePool (Ctx->IconAlpha[i]); Ctx->IconAlpha[i] = NULL; }
+  }
+  FreeUiPages ((VOID **)&Ctx->BackBuf,     Ctx->FbPages);
+  FreeUiPages ((VOID **)&Ctx->FromBuf,     Ctx->FbPages);
+  FreeUiPages ((VOID **)&Ctx->TargetBuf,   Ctx->FbPages);
+  FreeUiPages ((VOID **)&Ctx->SceneIosBuf, Ctx->FbPages);
+  FreeUiPages ((VOID **)&Ctx->StatusBgBuf, Ctx->StatusBgPages);
+  Ctx->FbPages       = 0;
+  Ctx->StatusBgPages = 0;
+  Ctx->PressActive   = FALSE;
 }

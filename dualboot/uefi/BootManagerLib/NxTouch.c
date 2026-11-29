@@ -927,5 +927,12 @@ NxTouchDeinit (
     Wr32 (GPIO_INTR_STATUS (PIN_INT), 0U);
     mIntLatched = FALSE;
   }
+  if (mReady && !mUseBitbang) {
+    /* Leave QUP1 SE4 GENI SPI completely quiet with zero pending IRQs before handing off to XNU */
+    Wr32 (GENI_M_IRQ_EN, 0U);
+    Wr32 (SE_IRQ_EN, 0U);
+    Wr32 (GENI_M_IRQ_CLEAR, 0xFFFFFFFFU);
+    Wr32 (GENI_S_IRQ_CLEAR, 0xFFFFFFFFU);
+  }
   mReady = FALSE;
 }
