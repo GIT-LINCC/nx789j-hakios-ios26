@@ -340,7 +340,11 @@ post_lqm(int32_t rssi, bool force)
 	kfree_data(lqm, sizeof(*lqm));
 }
 
-static uint32_t join_result;                    /* of the last join asked for: 0 while it runs, then Apple80211's number */
+static uint32_t join_result = 0xffff;           /* of the last join asked for: 0xffff while it runs, then Apple80211's number */
+static uint64_t join_requested_usec;
+static bool join_requested;
+static uint8_t event_filter[32];
+static bool event_filter_set;
 static int join_security = REDWOOD_STA_OPEN;    /* security of the last requested join, for AUTH_TYPE (2) */
 static uint32_t join_auth_lower = 1;            /* auth_lower of last ASSOCIATE (1 = open system) */
 static uint32_t join_auth_upper = 0;            /* auth_upper of last ASSOCIATE (8 = WPA2-PSK, 0 = open) */
@@ -1016,14 +1020,28 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
 	}
 	/* Every explicit ASSOCIATE runs asynchronously on the station thread so credentials are
 	 * genuinely verified and EVENT_ASSOC_DONE never races ahead of ioctl(SIOCSA80211) return. */
-	lck_mtx_lock(&apple80211_lock);
-	join_result = 0;
-	join_security = what->security;
-	join_auth_lower = auth_lower != 0 ? auth_lower : 1u;
-	join_auth_upper = auth_upper != 0 ? auth_upper : (what->security == REDWOOD_STA_WPA2_PSK ? 8u : 0u);
-	join_modern = modern;
-	lck_mtx_unlock(&apple80211_lock);
+	{
+		clock_sec_t sec = 0;
+		clock_usec_t usec = 0;
+
+		clock_get_system_microtime(&sec, &usec);
+		lck_mtx_lock(&apple80211_lock);
+		join_result = 0xffff;
+		join_requested_usec = (uint64_t)sec * 1000000ULL + (uint64_t)usec;
+		join_requested = true;
+		join_security = what->security;
+		join_auth_lower = auth_lower != 0 ? auth_lower : 1u;
+		join_auth_upper = auth_upper != 0 ? auth_upper : (what->security == REDWOOD_STA_WPA2_PSK ? 8u : 0u);
+		join_modern = modern;
+		lck_mtx_unlock(&apple80211_lock);
+	}
 	error = redwood_sta_ask_join(what);
+	if (error != 0) {
+		lck_mtx_lock(&apple80211_lock);
+		join_result = error == ETIMEDOUT ? 9 : error == EAUTH ? 21 : 2;
+		join_requested = false;
+		lck_mtx_unlock(&apple80211_lock);
+	}
 out:
 	memset_s(&params, sizeof(params), 0, sizeof(params));
 	if (what != NULL) {
@@ -1057,9 +1075,26 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 	case 10:                                /* SCAN_REQ */
 	case 86:                                /* SCAN_REQ_MULTIPLE */
 		return set_scan(request, said, said_size);
-	case 564: {                             /* EVENT_FILTER: re-push current link + LQM when already joined */
-		struct redwood_sta_state *state = kalloc_data(sizeof(*state), Z_WAITOK | Z_ZERO);
+	case 564: {                             /* Apple80211FilterMonitoringEvent (32-byte event mask, upstream af7b8847) */
+		struct redwood_sta_state *state;
+		uint8_t mask[32];
+		int error;
 
+		if (request->req_len > 0) {
+			if (request->req_len < sizeof(mask)) {
+				return EINVAL;
+			}
+			error = copyin(request->req_data, mask, sizeof(mask));
+			if (error != 0) {
+				return error;
+			}
+			lck_mtx_lock(&apple80211_lock);
+			memcpy(event_filter, mask, sizeof(event_filter));
+			event_filter_set = true;
+			lck_mtx_unlock(&apple80211_lock);
+			snprintf(said, said_size, " (event filter: all=%u)", mask[0]);
+		}
+		state = kalloc_data(sizeof(*state), Z_WAITOK | Z_ZERO);
 		if (state != NULL) {
 			redwood_sta_state(state);
 			if (state->phase == REDWOOD_STA_JOINED) {
@@ -1121,6 +1156,21 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 
 /* ---- events -------------------------------------------------------------------------------------------- */
 
+static bool
+event_allowed(uint32_t code)
+{
+	bool allowed = true;
+
+	lck_mtx_lock(&apple80211_lock);
+	if (event_filter_set && event_filter[0] == 0) {
+		uint32_t bit = code - 1;
+		allowed = code != 0 && (bit >> 3) < sizeof(event_filter) - 1 &&
+		    (event_filter[1 + (bit >> 3)] & (1u << (bit & 7))) != 0;
+	}
+	lck_mtx_unlock(&apple80211_lock);
+	return allowed;
+}
+
 static void
 post(uint32_t code, const void *data, uint32_t length)
 {
@@ -1128,6 +1178,9 @@ post(uint32_t code, const void *data, uint32_t length)
 		                   .event_code = code };
 	char name[16];
 
+	if (!event_allowed(code)) {
+		return;
+	}
 	memcpy(name, interface_name, sizeof(name));
 	message.dv[0].data_length = sizeof(name);
 	message.dv[0].data_ptr = name;
@@ -1169,13 +1222,30 @@ redwood_apple80211_event(enum redwood_sta_event event, int status)
 		break;
 	case REDWOOD_STA_JOIN_DONE: {
 		uint32_t res;
-		bool modern;
+		uint64_t requested_usec;
+		bool modern, requested;
 
 		lck_mtx_lock(&apple80211_lock);
 		res = status == 0 ? 1 : status == EAUTH ? 21 : status == ETIMEDOUT ? 9 : 2;
 		join_result = res;
 		modern = join_modern;
+		requested = join_requested;
+		requested_usec = join_requested_usec;
+		join_requested = false;
 		lck_mtx_unlock(&apple80211_lock);
+
+		if (requested) {
+			/* IO80211 _performAssociation arms listener after set(20) returns; avoid losing instant JOIN_DONE. */
+			clock_sec_t sec = 0;
+			clock_usec_t usec = 0;
+			uint64_t now_usec;
+
+			clock_get_system_microtime(&sec, &usec);
+			now_usec = (uint64_t)sec * 1000000ULL + (uint64_t)usec;
+			if (now_usec >= requested_usec && now_usec - requested_usec < 20000ULL) {
+				delay_for_interval(20, NSEC_PER_MSEC);
+			}
+		}
 
 		if (modern) {
 			struct apple80211_assoc_event *ev = kalloc_data(sizeof(*ev), Z_WAITOK | Z_ZERO);
@@ -1186,6 +1256,7 @@ redwood_apple80211_event(enum redwood_sta_event event, int status)
 					redwood_sta_state(st);
 					memcpy(ev->attempts[0], st->bss.bssid, 6);
 				}
+				ev->reason = res;
 				ev->result = res;
 				ev->has_result = 1;
 				post(EVENT_ASSOC_DONE, ev, sizeof(*ev));
@@ -1309,6 +1380,14 @@ redwood_apple80211_ioctl(u_long command, void *data)
 	important = request->req_type == 2 || request->req_type == 10 || request->req_type == 19 ||
 	    request->req_type == 20 || request->req_type == 21 || request->req_type == 22 ||
 	    request->req_type == 29 || request->req_type == 86;
+	/* Suppress repeated expected unjoined ENXIO console spam (still counted in note()). */
+	if (!is_set && error == ENXIO && (request->req_type == 103 || request->req_type == 254)) {
+		static unsigned nxio_said;
+		if (nxio_said >= 5) {
+			return error;
+		}
+		nxio_said++;
+	}
 	/* (a request that is repeated for ever is said a few hundred times; scan and join requests are always logged) */
 	if (said < 800 || important) {
 		if (said < 800) {

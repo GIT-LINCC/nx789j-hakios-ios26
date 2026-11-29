@@ -140,7 +140,10 @@ PRUNED_LAUNCH_DAEMONS = (
     "com.apple.SecureBackupDaemon.plist",
     "com.apple.mobile.cache_delete_mobile_backup.plist",
     "com.apple.routined.plist",
-    "com.apple.navd.plist",
+    # Step 36 (trial-123): restored com.apple.navd.plist (MapsSupport.framework/navd exists in system-full;
+    # eliminates 39.2 MB / 40,282x GeneralMapsWidget XPC storm); pruned com.apple.accessibility.heard.plist
+    # (no HearingModeService daemon on non-AirPods hardware; eliminates 81.3 MB / 70,144x storm & Jetsam -9).
+    "com.apple.accessibility.heard.plist",
     "com.apple.gamed.plist",
     "com.apple.gamesaved.plist",
     "com.apple.bookassetd.plist",
@@ -473,11 +476,12 @@ def main():
     shutil.copy2(FONT_LOAD_BIN, STAGE_T115 / "bin/font_load")
     os.chmod(STAGE_T115 / "bin/font_load", 0o755)
     (STAGE_T115 / "etc/rc").write_text(
-        "# Restore offline wall-clock offset (Step 24), run GPU smoke test, load fonts, and register Metal before launchd.\n"
+        "# Restore offline wall-clock offset (Step 24), run GPU smoke test, load fonts, register Metal, and pre-patch 19.2 MHz clocks before launchd.\n"
         "/redwood/bin/rtc_sync restore\n"
         "/redwood/bin/vktest\n"
         "/redwood/bin/font_load\n"
         "/redwood/bin/metal_props on RedwoodMetal NativeAdrenoMetalDevice\n"
+        "/redwood/bin/hotd --patch-clocks-only\n"
         "exec /sbin/launchd.ios\n"
     )
     os.chmod(STAGE_T115 / "etc/rc", 0o755)
@@ -509,6 +513,26 @@ def main():
     sa_dst = ld_dir / "com.apple.siriactionsd.plist"
     sa_dst.write_bytes(sa_raw)
     os.chmod(sa_dst, 0o644)
+
+    # Step 36 (trial-123): sanitize restored com.apple.navd.plist as on-demand (eliminates 39.2 MB GeneralMapsWidget storm)
+    navd_dst = ld_dir / "com.apple.navd.plist"
+    if navd_dst.is_file():
+        navd_d = plistlib.loads(navd_dst.read_bytes())
+        navd_d.pop("RunAtLoad", None)
+        navd_d.pop("KeepAlive", None)
+        navd_d["EnablePressuredExit"] = True
+        navd_d["ExitTimeOut"] = 3
+        navd_d["StandardOutPath"] = "/dev/null"
+        navd_d["StandardErrorPath"] = "/dev/null"
+        if "LaunchEvents" in navd_d:
+            le = dict(navd_d["LaunchEvents"])
+            le.pop("com.apple.xpc.activity", None)
+            if le:
+                navd_d["LaunchEvents"] = le
+            else:
+                navd_d.pop("LaunchEvents", None)
+        navd_dst.write_bytes(plistlib.dumps(navd_d, fmt=plistlib.FMT_BINARY))
+        os.chmod(navd_dst, 0o644)
 
     # Step 22 Stage 3: update com.apple.BlueTool.plist to launch /redwood/bin/bluetool as root (ExitTimeOut=3)
     bt_tool_dst = ld_dir / "com.apple.BlueTool.plist"

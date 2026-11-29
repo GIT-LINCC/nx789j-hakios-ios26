@@ -1228,7 +1228,7 @@ static bool build_expected_swift_patch(uint32_t out[9], uint32_t numer, uint32_t
  * evicts the patched page back to the unpatched on-disk shared cache. Runs once at hotd startup
  * independently of USB attachment.
  */
-static void patch_swift_concurrency_timebase(void)
+static int patch_swift_concurrency_timebase(void)
 {
     static const uint32_t k_slot_a[9] = {
         0xd297cee9u, 0xf2a353e9u, 0xf2dba5e9u, 0xf2e0c489u,
@@ -1243,15 +1243,15 @@ static void patch_swift_concurrency_timebase(void)
     mach_timebase_info_data_t tb = { 0, 0 };
     if (mach_timebase_info(&tb) != KERN_SUCCESS || tb.numer == 0 || tb.denom == 0) {
         klog("hotd: swift-clock: mach_timebase_info failed\n");
-        return;
+        return -1;
     }
     if (tb.numer == 125u && tb.denom == 3u) {
-        return;
+        return 1;
     }
     uint32_t expected[9];
     if (!build_expected_swift_patch(expected, tb.numer, tb.denom)) {
         klog("hotd: swift-clock: unsupported timebase %u/%u\n", tb.numer, tb.denom);
-        return;
+        return -1;
     }
 
     if (!s_swift_handle) {
@@ -1261,12 +1261,12 @@ static void patch_swift_concurrency_timebase(void)
     Dl_info dli;
     if (!sym || !dladdr(sym, &dli) || !dli.dli_fbase) {
         klog("hotd: swift-clock: libswift_Concurrency symbol lookup failed\n");
-        return;
+        return -1;
     }
     const struct mach_header_64 *mh = (const struct mach_header_64 *)dli.dli_fbase;
     if (mh->magic != MH_MAGIC_64) {
         klog("hotd: swift-clock: unexpected mach header 0x%x\n", mh->magic);
-        return;
+        return -1;
     }
 
     uintptr_t text_addr = 0;
@@ -1291,7 +1291,7 @@ static void patch_swift_concurrency_timebase(void)
     }
     if (!text_addr || text_size < sizeof(k_slot_a)) {
         klog("hotd: swift-clock: __TEXT,__text not found\n");
-        return;
+        return -1;
     }
 
     const uint32_t *insns = (const uint32_t *)text_addr;
@@ -1323,13 +1323,13 @@ static void patch_swift_concurrency_timebase(void)
     }
     if (hits_a != 1 || hits_b != 1 || !slot_a || !slot_b) {
         klog("hotd: swift-clock: signature scan failed (hits_a=%u hits_b=%u)\n", hits_a, hits_b);
-        return;
+        return -1;
     }
 
     int afd = open("/dev/redwood-audio", O_RDWR);
     if (afd < 0) {
         klog("hotd: swift-clock: open /dev/redwood-audio failed: %s\n", strerror(errno));
-        return;
+        return -1;
     }
     struct redwood_swift_clock_patch req;
     memset(&req, 0, sizeof(req));
@@ -1340,7 +1340,7 @@ static void patch_swift_concurrency_timebase(void)
     close(afd);
     if (rc != 0) {
         klog("hotd: swift-clock: ioctl failed: %s\n", strerror(saved_err));
-        return;
+        return -1;
     }
 
     uintptr_t page_start = slot_a & ~(uintptr_t)0x3fffu;
@@ -1349,6 +1349,7 @@ static void patch_swift_concurrency_timebase(void)
          req.status, (unsigned long long)req.hz_applied,
          (unsigned long long)slot_a, (unsigned long long)slot_b,
          mrc, mrc == 0 ? "ok" : strerror(errno));
+    return (int)req.status;
 }
 
 #define REDWOOD_CLK_KIND_DOUBLE_HZ      1u
@@ -1395,7 +1396,7 @@ static bool clk_is_bl(uint32_t w)    { return (w & 0xfc000000u) == 0x94000000u; 
  * AudioConvertNanosToHostTime / AVAudioTime all agree with SM8750's 19.2 MHz clock instead
  * of scheduling haptics +0.25 * uptime into the future.
  */
-static void patch_audio_haptic_timebase(void)
+static bool patch_audio_haptic_timebase(const char *phase)
 {
     static const char *const k_libs[] = {
         "/System/Library/Frameworks/CoreAudio.framework/CoreAudio",
@@ -1413,20 +1414,20 @@ static void patch_audio_haptic_timebase(void)
     mach_timebase_info_data_t tb = { 0, 0 };
 
     if (mach_timebase_info(&tb) != KERN_SUCCESS || tb.numer == 0 || tb.denom == 0) {
-        return;
+        return false;
     }
     if (tb.numer == 125u && tb.denom == 3u) {
-        return;
+        return true;
     }
     if (tb.numer > 65535u || tb.denom > 65535u) {
         klog("hotd: audio-clock: unsupported timebase %u/%u\n", tb.numer, tb.denom);
-        return;
+        return false;
     }
 
     int afd = open("/dev/redwood-audio", O_RDWR);
     if (afd < 0) {
         klog("hotd: audio-clock: open /dev/redwood-audio failed: %s\n", strerror(errno));
-        return;
+        return false;
     }
 
     for (size_t i = 0; i < n_libs; i++) {
@@ -1589,8 +1590,11 @@ static void patch_audio_haptic_timebase(void)
     }
 
     close(afd);
-    klog("hotd: audio-clock: libs=%u/%u const(ok=%u alr=%u err=%u) to_ns(ok=%u alr=%u err=%u) from_ns(ok=%u alr=%u err=%u)\n",
+    klog("hotd: audio-clock[%s]: libs=%u/%u const(ok=%u alr=%u err=%u) to_ns(ok=%u alr=%u err=%u) from_ns(ok=%u alr=%u err=%u)\n",
+         phase ? phase : "daemon",
          libs_hit, (unsigned)n_libs, c_ok, c_alr, c_err, t_ok, t_alr, t_err, f_ok, f_alr, f_err);
+    return (libs_hit == (unsigned)n_libs && c_err == 0u && t_err == 0u && f_err == 0u &&
+            (c_ok + c_alr + t_ok + t_alr + f_ok + f_alr) > 0u);
 }
 #endif /* !HOTD_HOST_TEST */
 
@@ -1682,8 +1686,19 @@ static void hotd_serve_fd(int fd)
 }
 
 #ifndef HOTD_HOST_TEST
-int main(void)
+int main(int argc, char **argv)
 {
+    if (argc >= 2 && strcmp(argv[1], "--patch-clocks-only") == 0) {
+        /* Patch & kernel-wire all 10 audio/haptic frameworks FIRST (outside launchd's 6 MB
+         * Jetsam limit), then commit swift-clock as the completion sentinel for hotd daemon. */
+        bool audio_ok = patch_audio_haptic_timebase("pre-launchd");
+        if (audio_ok) {
+            (void)patch_swift_concurrency_timebase();
+        } else {
+            klog("hotd: audio-clock[pre-launchd] incomplete; deferring swift-clock sentinel to daemon\n");
+        }
+        return 0;
+    }
     signal(SIGPIPE, SIG_IGN);
     {
         struct sigaction sa;
@@ -1697,9 +1712,25 @@ int main(void)
     crc32_init();
     for (uint32_t i = 0; i < HOT_MAX_TUNNELS; i++) g_tunnels[i].fd = -1;
     start_time = time(NULL);
+    /* Verify swift-clock (small ~1 MB footprint). When --patch-clocks-only already ran before
+     * launchd, swift-clock returns status==1, proving all 10 audio/haptic frameworks are already
+     * kernel-wired so the 6 MB Jetsam-capped hotd daemon does NOT dlopen those 10 frameworks. */
+    int swift_st = patch_swift_concurrency_timebase();
+    if (swift_st == 1) {
+        klog("hotd: audio-clock[daemon]: already wired pre-launchd (skipping 10-lib dlopen)\n");
+    } else {
+        pid_t cp = fork();
+        if (cp == 0) {
+            (void)patch_audio_haptic_timebase("daemon");
+            _exit(0);
+        } else if (cp > 0) {
+            int wst = 0;
+            while (waitpid(cp, &wst, 0) < 0 && errno == EINTR) {}
+        } else {
+            (void)patch_audio_haptic_timebase("daemon");
+        }
+    }
     ensure_writable_redwood_lib();
-    patch_swift_concurrency_timebase();
-    patch_audio_haptic_timebase();
     klog("hotd: starting (pid=%d, dev=%s)\n", (int)getpid(), HOT_DEV_PATH);
 
     while (!g_stop) {

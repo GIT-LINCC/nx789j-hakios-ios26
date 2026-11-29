@@ -333,7 +333,7 @@ def test_audio_clock_and_xpc_invariants():
 
     assert "REDWOOD_AUDIO_PATCH_CLOCK_SITE" in hdr and "REDWOOD_CLK_KIND_INSN_FROM_NS" in hdr
     assert "audio_patch_clock_site" in kc and "clock_wire_page_once" in kc and "clock_ieee754_ratio" in kc
-    assert "patch_audio_haptic_timebase();" in hc and "REDWOOD_AUDIO_PATCH_CLOCK_SITE" in hc
+    assert "patch_audio_haptic_timebase(" in hc and "REDWOOD_AUDIO_PATCH_CLOCK_SITE" in hc
     assert "d->seed++;" in ap and "d->object == OBJECT_SPEAKER" in ap and "elapsed_periods" in ap
     assert "com.apple.coremedia.endpointmanager.xpc" not in xp
 
