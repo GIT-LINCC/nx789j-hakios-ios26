@@ -683,6 +683,9 @@ def main():
         inject_txt = inject_txt.replace(old_t114_sensors_group, t114_sensors_group, 1)
     else:
         inject_txt = f"{inject_txt} ; {t114_sensors_group}"
+    t124_chrono_group = "/redwood/lib/libredwood26_chrono.dylib chronod"
+    if (STAGE_T115 / "lib/libredwood26_chrono.dylib").is_file() and t124_chrono_group not in inject_txt:
+        inject_txt = f"{inject_txt} ; {t124_chrono_group}"
     inject_txt += "\n"
     inject_bytes = inject_txt.encode("utf-8")
     assert len(inject_bytes) < 2000, f"inject.conf too large: {len(inject_bytes)}"
