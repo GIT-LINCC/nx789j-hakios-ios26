@@ -265,14 +265,82 @@ audio_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 static uint32_t volume_below, volume_generation;
 static bool volume_muted;
 
+/* Forward declaration for permanent canonical page wiring (shared by host/swift/audio clock patches). */
+static bool clock_wire_page_once(uint64_t page_pa, uint32_t *wire_count_out);
+
+static uint64_t
+clock_gcd64(uint64_t a, uint64_t b)
+{
+	while (b != 0) {
+		uint64_t t = a % b;
+		a = b;
+		b = t;
+	}
+	return a ? a : 1ULL;
+}
+
+/*
+ * Exact zero-FPU IEEE-754 binary64 encoding of rational num/den (round-to-nearest-even).
+ * Caller ensures 0 < num <= 2^50 and 0 < den <= 2^50 after GCD reduction.
+ */
+static bool
+clock_ieee754_ratio(uint64_t num, uint64_t den, uint64_t *bits_out)
+{
+	uint64_t g, a, b, mant = 0;
+	int exp = 0;
+	bool guard, sticky;
+
+	if (num == 0 || den == 0 || bits_out == NULL) {
+		return false;
+	}
+	g = clock_gcd64(num, den);
+	a = num / g;
+	b = den / g;
+	if (a > (1ULL << 50) || b > (1ULL << 50)) {
+		return false;
+	}
+	while (a < b) {
+		a <<= 1;
+		exp--;
+	}
+	while (a >= (b << 1)) {
+		b <<= 1;
+		exp++;
+	}
+	if (exp < -1022 || exp > 1023) {
+		return false;
+	}
+	a -= b;
+	for (unsigned i = 0; i < 53u; i++) {
+		a <<= 1;
+		mant <<= 1;
+		if (a >= b) {
+			a -= b;
+			mant |= 1ULL;
+		}
+	}
+	guard = (mant & 1ULL) != 0;
+	sticky = (a != 0);
+	mant >>= 1;
+	if (guard && (sticky || (mant & 1ULL))) {
+		mant++;
+		if (mant == (1ULL << 52)) {
+			mant = 0;
+			exp++;
+		}
+	}
+	*bits_out = ((uint64_t)(1023 + exp) << 52) | mant;
+	return true;
+}
+
 static int
 audio_set_host_clock(struct redwood_audio_host_clock *req)
 {
 	const uint64_t k_apple_24mhz = 0x4176e36000000000ULL;   /* IEEE-754 double 24000000.0 */
-	uint64_t addr = req->address, seen = 0, after = 0, pa, hz, bits;
+	uint64_t addr = req->address, seen = 0, after = 0, pa, hz, bits = 0;
 	mach_timebase_info_data_t tb = { 0, 0 };
 	volatile uint64_t *slot;
-	unsigned top;
+	bool wired;
 
 	if ((addr & 7ULL) != 0 || addr < 0x180000000ULL || addr >= 0x400000000ULL) {
 		printf("redwood-audio: host clock: rejected address %#llx\n", addr);
@@ -283,14 +351,9 @@ audio_set_host_clock(struct redwood_audio_host_clock *req)
 		return EINVAL;
 	}
 	hz = (1000000000ULL * (uint64_t)tb.denom) / (uint64_t)tb.numer;
-	if (hz == 0) {
+	if (hz == 0 || !clock_ieee754_ratio(1000000000ULL * (uint64_t)tb.denom, (uint64_t)tb.numer, &bits)) {
 		return EINVAL;
 	}
-	top = 63u - (unsigned)__builtin_clzll(hz);
-	if (top > 52u) {
-		return EINVAL;
-	}
-	bits = ((uint64_t)(1023u + top) << 52) | ((hz << (52u - top)) & ((1ULL << 52) - 1));
 
 	/* Fault the dyld shared cache page into the caller's pmap and read its current value. */
 	if (copyin((user_addr_t)addr, &seen, sizeof(seen)) != 0) {
@@ -298,6 +361,10 @@ audio_set_host_clock(struct redwood_audio_host_clock *req)
 		return EFAULT;
 	}
 	if (seen == bits) {
+		pa = pmap_find_pa(get_task_pmap(current_task()), addr);
+		if (pa != 0) {
+			(void)clock_wire_page_once(pa & ~0x3fffULL, NULL);
+		}
 		req->hz_applied = hz;
 		req->status = 1;
 		return 0;
@@ -311,6 +378,7 @@ audio_set_host_clock(struct redwood_audio_host_clock *req)
 		printf("redwood-audio: host clock: pmap_find_pa returned 0 for %#llx\n", addr);
 		return EFAULT;
 	}
+	wired = clock_wire_page_once(pa & ~0x3fffULL, NULL);
 	lck_mtx_lock(&audio_lock);
 	slot = (volatile uint64_t *)phystokv(pa);
 	if (*slot != seen && *slot != bits) {
@@ -331,8 +399,8 @@ audio_set_host_clock(struct redwood_audio_host_clock *req)
 	}
 	req->hz_applied = hz;
 	req->status = 0;
-	printf("redwood-audio: CoreAudio host clock patched %#llx (pa %#llx): 24000000 -> %llu Hz (0x%016llx)\n",
-	    addr, pa, hz, bits);
+	printf("redwood-audio: CoreAudio host clock patched %#llx (pa %#llx wired=%d): 24000000 -> %llu Hz (0x%016llx)\n",
+	    addr, pa, wired ? 1 : 0, hz, bits);
 	return 0;
 }
 
@@ -415,19 +483,21 @@ swift_clock_sync_icache(uintptr_t kv_a, uintptr_t kv_b, size_t len)
 	__asm__ __volatile__ ("dsb ish\n\tisb" ::: "memory");
 }
 
-static uint64_t swift_clock_wired_pa;
-static bool swift_clock_wiring;
+#define CLOCK_WIRED_MAX         128u
+static uint64_t clock_wired_pas[CLOCK_WIRED_MAX];
+static uint32_t clock_wired_count;
+static bool clock_wiring;
 
 /*
- * Permanently wire the single patched 16 KiB dyld shared cache physical page via XNU's
- * canonical vm_page_wire() without unnesting or CoW-breaking code signing (unlike user
- * mlock() / vm_map_wire_kernel(), which rejects VM_PROT_EXECUTE on iOS). Uses non-blocking
+ * Permanently wire a patched 16 KiB canonical physical page (DSC or signed Mach-O __TEXT)
+ * via XNU's canonical vm_page_wire() without unnesting or CoW-breaking code signing (unlike
+ * user mlock() / vm_map_wire_kernel(), which rejects VM_PROT_EXECUTE on iOS). Uses non-blocking
  * vm_object_lock_try() while holding vm_page_queue_lock so lock-order inversion is impossible,
- * and records swift_clock_wired_pa under audio_lock so repeated ioctl calls never increment
- * vmp_wire_count more than once.
+ * and deduplicates page_pa in clock_wired_pas[] under audio_lock so repeated ioctl calls never
+ * increment vmp_wire_count more than once per page.
  */
 static bool
-swift_clock_wire_page_once(uint64_t page_pa, uint32_t *wire_count_out)
+clock_wire_page_once(uint64_t page_pa, uint32_t *wire_count_out)
 {
 	ppnum_t pnum;
 	vm_page_t m;
@@ -435,20 +505,32 @@ swift_clock_wire_page_once(uint64_t page_pa, uint32_t *wire_count_out)
 	bool wired = false;
 	uint32_t wc = 0;
 
-	lck_mtx_lock(&audio_lock);
-	if (swift_clock_wired_pa == page_pa) {
-		lck_mtx_unlock(&audio_lock);
-		if (wire_count_out != NULL) {
-			*wire_count_out = 1u;
+	for (int wait_i = 0; wait_i < 32; wait_i++) {
+		lck_mtx_lock(&audio_lock);
+		for (uint32_t i = 0; i < clock_wired_count; i++) {
+			if (clock_wired_pas[i] == page_pa) {
+				lck_mtx_unlock(&audio_lock);
+				if (wire_count_out != NULL) {
+					*wire_count_out = 1u;
+				}
+				return true;
+			}
 		}
-		return true;
-	}
-	if (swift_clock_wiring) {
+		if (clock_wired_count >= CLOCK_WIRED_MAX) {
+			lck_mtx_unlock(&audio_lock);
+			return false;
+		}
+		if (!clock_wiring) {
+			clock_wiring = true;
+			lck_mtx_unlock(&audio_lock);
+			break;
+		}
 		lck_mtx_unlock(&audio_lock);
-		return false;
+		delay(10);
+		if (wait_i == 31) {
+			return false;
+		}
 	}
-	swift_clock_wiring = true;
-	lck_mtx_unlock(&audio_lock);
 
 	pnum = (ppnum_t)(page_pa >> PAGE_SHIFT);
 	m = vm_page_find_canonical(pnum);
@@ -492,16 +574,22 @@ swift_clock_wire_page_once(uint64_t page_pa, uint32_t *wire_count_out)
 	}
 
 	lck_mtx_lock(&audio_lock);
-	if (wired) {
-		swift_clock_wired_pa = page_pa;
+	if (wired && clock_wired_count < CLOCK_WIRED_MAX) {
+		clock_wired_pas[clock_wired_count++] = page_pa;
 	}
-	swift_clock_wiring = false;
+	clock_wiring = false;
 	lck_mtx_unlock(&audio_lock);
 
 	if (wire_count_out != NULL) {
 		*wire_count_out = wc;
 	}
 	return wired;
+}
+
+static bool
+swift_clock_wire_page_once(uint64_t page_pa, uint32_t *wire_count_out)
+{
+	return clock_wire_page_once(page_pa, wire_count_out);
 }
 
 static int
@@ -649,6 +737,272 @@ audio_patch_swift_clock(struct redwood_swift_clock_patch *req)
 	return 0;
 }
 
+static inline bool
+clock_insn_is_umulh(uint32_t w)
+{
+	return (w & 0xffe0fc00u) == 0x9bc07c00u;
+}
+
+static inline bool
+clock_insn_is_mul(uint32_t w)
+{
+	return (w & 0xffe0fc00u) == 0x9b007c00u;
+}
+
+static inline bool
+clock_insn_is_bl(uint32_t w)
+{
+	return (w & 0xfc000000u) == 0x94000000u;
+}
+
+static int
+audio_patch_clock_site(struct redwood_audio_clock_site *req)
+{
+	const uint64_t k_page_mask = ~0x3fffULL;
+	const uint64_t k_va_min = 0x100000000ULL;
+	const uint64_t k_va_max = 0x400000000ULL - 48ULL;
+	mach_timebase_info_data_t tb = { 0, 0 };
+	uint64_t addr_a = req->addr_a;
+	uint64_t addr_b = req->addr_b;
+	uint64_t addr_c = req->addr_c;
+	uint32_t kind = req->kind;
+
+	if (kauth_cred_getuid(kauth_cred_get()) != 0) {
+		return EPERM;
+	}
+	clock_timebase_info(&tb);
+	if (tb.numer == 0 || tb.denom == 0) {
+		return EINVAL;
+	}
+	if (tb.numer == 125u && tb.denom == 3u) {
+		req->status = 2u;
+		return 0;
+	}
+	if (addr_a < k_va_min || addr_a >= k_va_max) {
+		return EINVAL;
+	}
+
+	if (kind == REDWOOD_CLK_KIND_DOUBLE_HZ ||
+	    kind == REDWOOD_CLK_KIND_DOUBLE_INV_HZ ||
+	    kind == REDWOOD_CLK_KIND_DOUBLE_NS_TICK) {
+		uint64_t old_a = 0, old_b = 0, new_bits = 0, seen = 0, after = 0, pa;
+		volatile uint64_t *slot;
+		bool ok = false;
+
+		if ((addr_a & 7ULL) != 0) {
+			return EINVAL;
+		}
+		if (kind == REDWOOD_CLK_KIND_DOUBLE_HZ) {
+			old_a = old_b = 0x4176e36000000000ULL;          /* 24000000.0 */
+			ok = clock_ieee754_ratio(1000000000ULL * (uint64_t)tb.denom, (uint64_t)tb.numer, &new_bits);
+		} else if (kind == REDWOOD_CLK_KIND_DOUBLE_INV_HZ) {
+			old_a = old_b = 0x3e665e9f80f29212ULL;          /* 1.0 / 24000000.0 */
+			ok = clock_ieee754_ratio((uint64_t)tb.numer, 1000000000ULL * (uint64_t)tb.denom, &new_bits);
+		} else {
+			old_a = 0x4044d55555555555ULL;                  /* 125.0 / 3.0 (floor/round) */
+			old_b = 0x4044d55555555556ULL;
+			ok = clock_ieee754_ratio((uint64_t)tb.numer, (uint64_t)tb.denom, &new_bits);
+		}
+		if (!ok) {
+			return EOPNOTSUPP;
+		}
+		if (copyin((user_addr_t)addr_a, &seen, sizeof(seen)) != 0) {
+			return EFAULT;
+		}
+		if (seen == new_bits) {
+			pa = pmap_find_pa(get_task_pmap(current_task()), addr_a);
+			if (pa != 0) {
+				(void)clock_wire_page_once(pa & k_page_mask, NULL);
+			}
+			req->status = 1u;
+			return 0;
+		}
+		if (seen != old_a && seen != old_b) {
+			return EOPNOTSUPP;
+		}
+		pa = pmap_find_pa(get_task_pmap(current_task()), addr_a);
+		if (pa == 0) {
+			return EFAULT;
+		}
+		(void)clock_wire_page_once(pa & k_page_mask, NULL);
+		lck_mtx_lock(&audio_lock);
+		slot = (volatile uint64_t *)phystokv(pa);
+		if (*slot != seen && *slot != new_bits) {
+			lck_mtx_unlock(&audio_lock);
+			return EIO;
+		}
+		if (*slot == seen) {
+			*slot = new_bits;
+			__builtin_arm_dsb(0xf);
+		}
+		lck_mtx_unlock(&audio_lock);
+		if (copyin((user_addr_t)addr_a, &after, sizeof(after)) != 0 || after != new_bits) {
+			return EIO;
+		}
+		req->status = 0u;
+		return 0;
+	}
+
+	if (tb.numer > 65535u || tb.denom > 65535u) {
+		return EOPNOTSUPP;
+	}
+
+	if (kind == REDWOOD_CLK_KIND_INSN_TO_NS) {
+		uint32_t win[11], after_a = 0, after_b = 0;
+		uint64_t page_end, pa_a, pa_b;
+		uint32_t off_b, win_n, wa, wb, r, new_a, new_b;
+		bool has_mul = false, has_umulh = false, has_bl = false;
+		volatile uint32_t *kv_a, *kv_b;
+
+		if ((addr_a & 3ULL) != 0 || (addr_b & 3ULL) != 0 ||
+		    addr_b <= addr_a || addr_b - addr_a > 24ULL ||
+		    (addr_a & k_page_mask) != (addr_b & k_page_mask)) {
+			return EINVAL;
+		}
+		off_b = (uint32_t)((addr_b - addr_a) / 4ULL);
+		page_end = (addr_a & k_page_mask) + 0x4000ULL;
+		win_n = (uint32_t)((page_end - addr_a) / 4ULL);
+		if (win_n > 11u) {
+			win_n = 11u;
+		}
+		if (win_n <= off_b + 1u) {
+			return EINVAL;
+		}
+		if (copyin((user_addr_t)addr_a, win, (size_t)win_n * sizeof(uint32_t)) != 0) {
+			return EFAULT;
+		}
+		wa = win[0];
+		wb = win[off_b];
+		r = wa & 31u;
+		new_a = 0x52800000u | (tb.numer << 5) | r;
+		new_b = 0x52800002u | (tb.denom << 5);
+		for (uint32_t i = 1u; i < win_n && i <= off_b + 3u; i++) {
+			uint32_t u = win[i];
+			if (clock_insn_is_umulh(u) && ((((u >> 16) & 31u) == r) || (((u >> 5) & 31u) == r))) {
+				has_umulh = true;
+			}
+			if (clock_insn_is_mul(u) && ((((u >> 16) & 31u) == r) || (((u >> 5) & 31u) == r))) {
+				has_mul = true;
+			}
+		}
+		for (uint32_t i = off_b + 1u; i < win_n && i <= off_b + 4u; i++) {
+			if (clock_insn_is_bl(win[i])) {
+				has_bl = true;
+				break;
+			}
+		}
+		if (!has_mul || !has_umulh || !has_bl) {
+			return EOPNOTSUPP;
+		}
+		if (wa == new_a && wb == new_b) {
+			pa_a = pmap_find_pa(get_task_pmap(current_task()), addr_a);
+			if (pa_a != 0) {
+				(void)clock_wire_page_once(pa_a & k_page_mask, NULL);
+			}
+			req->status = 1u;
+			return 0;
+		}
+		if ((wa & 0xffffffe0u) != 0x52800fa0u || wb != 0x52800062u) {
+			return EOPNOTSUPP;
+		}
+		pa_a = pmap_find_pa(get_task_pmap(current_task()), addr_a);
+		pa_b = pmap_find_pa(get_task_pmap(current_task()), addr_b);
+		if (pa_a == 0 || pa_b == 0 || (pa_a & k_page_mask) != (pa_b & k_page_mask)) {
+			return EFAULT;
+		}
+		(void)clock_wire_page_once(pa_a & k_page_mask, NULL);
+		lck_mtx_lock(&audio_lock);
+		kv_a = (volatile uint32_t *)phystokv(pa_a);
+		kv_b = (volatile uint32_t *)phystokv(pa_b);
+		if (*kv_a == new_a && *kv_b == new_b) {
+			lck_mtx_unlock(&audio_lock);
+			req->status = 1u;
+			return 0;
+		}
+		if (*kv_a != wa || *kv_b != wb) {
+			lck_mtx_unlock(&audio_lock);
+			return EIO;
+		}
+		*kv_a = new_a;
+		*kv_b = new_b;
+		swift_clock_sync_icache((uintptr_t)kv_a, (uintptr_t)kv_b, sizeof(uint32_t));
+		lck_mtx_unlock(&audio_lock);
+		if (copyin((user_addr_t)addr_a, &after_a, sizeof(after_a)) != 0 ||
+		    copyin((user_addr_t)addr_b, &after_b, sizeof(after_b)) != 0 ||
+		    after_a != new_a || after_b != new_b) {
+			return EIO;
+		}
+		req->status = 0u;
+		return 0;
+	}
+
+	if (kind == REDWOOD_CLK_KIND_INSN_FROM_NS) {
+		uint32_t win[6], after[4];
+		uint64_t pa_a;
+		uint32_t u1, r, sreg, old_a, old_b, new_a, new_b, new_c;
+		volatile uint32_t *kv;
+
+		if ((addr_a & 3ULL) != 0 || addr_b != addr_a + 8ULL || addr_c != addr_a + 12ULL ||
+		    (addr_a & k_page_mask) != ((addr_a + 20ULL) & k_page_mask)) {
+			return EINVAL;
+		}
+		if (copyin((user_addr_t)addr_a, win, sizeof(win)) != 0) {
+			return EFAULT;
+		}
+		u1 = win[1];
+		if ((u1 & 0xffe0fc1fu) != 0x9bc07c01u || win[4] != 0xd2800003u || !clock_insn_is_bl(win[5])) {
+			return EOPNOTSUPP;
+		}
+		r = (u1 >> 16) & 31u;
+		sreg = (u1 >> 5) & 31u;
+		old_a = 0x52800060u | r;
+		old_b = 0x8b000400u | (sreg << 16) | (sreg << 5);
+		new_a = 0x52800000u | (tb.denom << 5) | r;
+		new_b = 0x9b007c00u | (r << 16) | (sreg << 5);
+		new_c = 0x52800002u | (tb.numer << 5);
+		if (win[0] == new_a && win[2] == new_b && win[3] == new_c) {
+			pa_a = pmap_find_pa(get_task_pmap(current_task()), addr_a);
+			if (pa_a != 0) {
+				(void)clock_wire_page_once(pa_a & k_page_mask, NULL);
+			}
+			req->status = 1u;
+			return 0;
+		}
+		if (win[0] != old_a || win[2] != old_b || win[3] != 0x52800fa2u) {
+			return EOPNOTSUPP;
+		}
+		pa_a = pmap_find_pa(get_task_pmap(current_task()), addr_a);
+		if (pa_a == 0) {
+			return EFAULT;
+		}
+		(void)clock_wire_page_once(pa_a & k_page_mask, NULL);
+		lck_mtx_lock(&audio_lock);
+		kv = (volatile uint32_t *)phystokv(pa_a);
+		if (kv[0] == new_a && kv[2] == new_b && kv[3] == new_c) {
+			lck_mtx_unlock(&audio_lock);
+			req->status = 1u;
+			return 0;
+		}
+		if (kv[0] != old_a || kv[2] != old_b || kv[3] != 0x52800fa2u) {
+			lck_mtx_unlock(&audio_lock);
+			return EIO;
+		}
+		kv[0] = new_a;
+		kv[2] = new_b;
+		kv[3] = new_c;
+		swift_clock_sync_icache((uintptr_t)kv, (uintptr_t)kv, 4u * sizeof(uint32_t));
+		lck_mtx_unlock(&audio_lock);
+		if (copyin((user_addr_t)addr_a, after, sizeof(after)) != 0 ||
+		    after[0] != new_a || after[2] != new_b || after[3] != new_c) {
+			return EIO;
+		}
+		req->status = 0u;
+		return 0;
+	}
+
+	return EINVAL;
+}
+
 static int
 audio_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flags, __unused struct proc *p)
 {
@@ -657,6 +1011,9 @@ audio_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flags
 	}
 	if (command == REDWOOD_AUDIO_PATCH_SWIFT_CLOCK) {
 		return audio_patch_swift_clock((struct redwood_swift_clock_patch *)data);
+	}
+	if (command == REDWOOD_AUDIO_PATCH_CLOCK_SITE) {
+		return audio_patch_clock_site((struct redwood_audio_clock_site *)data);
 	}
 	if (command != REDWOOD_AUDIO_SET_VOLUME) {
 		return ENOTTY;

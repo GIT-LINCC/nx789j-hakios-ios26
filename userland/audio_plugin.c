@@ -218,6 +218,7 @@ struct device {
 	unsigned running;               /* how many clients have started I/O */
 	UInt64 anchor;                  /* mach_absolute_time() when the first of them did */
 	UInt64 periods;                 /* whole timestamp periods since */
+	UInt64 seed;                    /* clock epoch: incremented each time I/O restarts */
 };
 
 #define CODEC_INPUT_CHANNELS    4       /* matches AID8021 4-mic VAD graphs under ProductIDOverride=9 */
@@ -995,7 +996,8 @@ start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unu
 	if (d->running++ == 0) {
 		d->anchor = mach_absolute_time();
 		d->periods = 0;
-		if (d->output != 0) {
+		d->seed++;
+		if (d->object == OBJECT_SPEAKER) {
 			written = refused = 0;
 			say("redwood: audio: playing\n");
 		}
@@ -1019,7 +1021,7 @@ stop_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unus
 	if (d->running != 0 && --d->running == 0) {
 		if (d->object == OBJECT_CODEC) {
 			codec_close();
-		} else if (d->output != 0) {
+		} else if (d->object == OBJECT_SPEAKER) {
 			say("redwood: audio: stopped after %llu.%02llu s (%llu frames not taken by %s)\n", written / REDWOOD_AUDIO_RATE,
 			    written % REDWOOD_AUDIO_RATE * 100 / REDWOOD_AUDIO_RATE, refused, REDWOOD_AUDIO_DEVICE);
 		}
@@ -1041,12 +1043,21 @@ get_zero_time_stamp(__unused AudioServerPlugInDriverRef driver, AudioObjectID ob
 		return kAudioHardwareBadObjectError;
 	}
 	pthread_mutex_lock(&lock);
-	while (now >= d->anchor + (UInt64)((Float64)(d->periods + 1) * ticks_per_period)) {
-		d->periods++;
+	if (d->anchor == 0) {
+		d->anchor = now;
+		d->periods = 0;
+		if (d->seed == 0) {
+			d->seed = 1;
+		}
+	} else if (now > d->anchor && ticks_per_period > 0.0) {
+		UInt64 elapsed_periods = (UInt64)((Float64)(now - d->anchor) / ticks_per_period);
+		if (elapsed_periods > d->periods) {
+			d->periods = elapsed_periods;
+		}
 	}
 	*sample_time = (Float64)d->periods * TIMESTAMP_PERIOD;
 	*host_time = d->anchor + (UInt64)((Float64)d->periods * ticks_per_period);
-	*seed = 1;
+	*seed = d->seed ? d->seed : 1;
 	pthread_mutex_unlock(&lock);
 	return 0;
 }

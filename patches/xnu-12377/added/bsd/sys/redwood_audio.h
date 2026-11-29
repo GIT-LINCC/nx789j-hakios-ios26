@@ -66,6 +66,28 @@ struct redwood_swift_clock_patch {
 };
 #define REDWOOD_AUDIO_PATCH_SWIFT_CLOCK _IOWR('r', 3, struct redwood_swift_clock_patch)
 
+/*
+ * ioctl(REDWOOD_AUDIO_PATCH_CLOCK_SITE): patch a single validated 24 MHz (125/3) audio/haptics
+ * timebase constant or ARM64 instruction sequence (CoreAudio, AudioToolbox, CoreHaptics,
+ * AVFAudio, AudioToolboxCore, caulk, AudioDSPGraph, AudioSession, libAudioToolboxUtility,
+ * VirtualAudio) to the board's real hardware timebase (19.2 MHz / 625/12 on SM8750), wiring
+ * each modified physical page once against VM eviction. Requires root (uid == 0).
+ */
+#define REDWOOD_CLK_KIND_DOUBLE_HZ      1u      /* IEEE-754 24000000.0 -> actual hz */
+#define REDWOOD_CLK_KIND_DOUBLE_INV_HZ  2u      /* IEEE-754 1/24000000.0 -> 1/hz */
+#define REDWOOD_CLK_KIND_DOUBLE_NS_TICK 3u      /* IEEE-754 125.0/3.0 -> numer/denom */
+#define REDWOOD_CLK_KIND_INSN_TO_NS     4u      /* mov wR,#125 + mov w2,#3 -> #numer + #denom */
+#define REDWOOD_CLK_KIND_INSN_FROM_NS   5u      /* mov wR,#3 + add x0,xS,xS,lsl#1 + mov w2,#125 */
+
+struct redwood_audio_clock_site {
+	uint64_t addr_a;                /* in: double VA, or mov #125 (TO_NS) / mov #3 (FROM_NS) */
+	uint64_t addr_b;                /* in: 0 (double), mov w2,#3 (TO_NS), add x0 (FROM_NS) */
+	uint64_t addr_c;                /* in: 0 (double/TO_NS), mov w2,#125 (FROM_NS) */
+	uint32_t kind;                  /* in: REDWOOD_CLK_KIND_* */
+	uint32_t status;                /* out: 0=patched, 1=already-patched, 2=noop-24mhz */
+};
+#define REDWOOD_AUDIO_PATCH_CLOCK_SITE _IOWR('r', 4, struct redwood_audio_clock_site)
+
 #ifdef KERNEL
 #include <stdbool.h>
 

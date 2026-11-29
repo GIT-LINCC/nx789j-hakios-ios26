@@ -516,9 +516,9 @@ nx789j_configure_refresh(void)
 			say("dsi0 map failed\n");
 			return;
 		}
-		say("dsi0 ver=%08x ctrl=%08x stat=%08x dma=%08x len=%08x intr=%08x tpg=%08x dma2=%08x\n",
+		say("dsi0 ver=%08x ctrl=%08x stat=%08x dma=%08x len=%08x trig=%08x intr=%08x tpg=%08x dma2=%08x\n",
 		    rd(dsi + 0x00), rd(dsi + 0x04), rd(dsi + 0x08), rd(dsi + 0x3c),
-		    rd(dsi + 0x4c), rd(dsi + 0x110), rd(dsi + 0x15c), rd(dsi + 0x390));
+		    rd(dsi + 0x4c), rd(dsi + 0x84), rd(dsi + 0x110), rd(dsi + 0x15c), rd(dsi + 0x390));
 		if ((rd(dsi + 0x04) & 1u) == 0 || rd(dsi + 0x15c) != 0) {
 			say("dsi0 not ready for DCS switch (ctrl=%08x tpg=%08x)\n", rd(dsi + 0x04), rd(dsi + 0x15c));
 			return;
@@ -593,14 +593,14 @@ static LCK_MTX_DECLARE(panel_lock, &panel_group);
 static vm_offset_t panel_dsi;
 static uint32_t panel_bl;               /* the DBV asked for (nx789j_bl / CoreBrightness), 0: never set */
 static bool panel_off, panel_ours, panel_in_sleep;
-static bool panel_read_disabled;
+static bool panel_read_disabled, panel_bl_blanked;
 static volatile uint32_t panel_shutting_down;
 static volatile uint32_t panel_shutdown_blanked;
 static uint8_t *panel_boot_fb;
 static uint32_t panel_boot_row_bytes;
 static int panel_last_pwr_mode = -1;
 static uint32_t panel_saved_ar;
-static uint32_t panel_bl_ok, panel_bl_err;
+static uint32_t panel_bl_ok, panel_bl_err, panel_bl_skip, panel_bl_vbsync;
 static uint32_t panel_off_cnt, panel_on_cnt, panel_blank_cnt;
 static TUNABLE(uint32_t, panel_power_on, "fb_power", 1);
 
@@ -699,6 +699,15 @@ panel_read_power_mode_locked(const char *tag)
 	    ((unsigned)b0 >> 2) & 1u, ((unsigned)b0 >> 4) & 1u);
 }
 
+/*
+ * Live OLED brightness write (page 0 + DCS 0x51 hi lo).
+ *
+ * When the panel is on, NEVER pause INTF1 autorefresh: toggling INTF_TEAR_AUTOREFRESH_CONFIG bit 31
+ * at slider-drag rates drops panel TE pulses, stalls CTL_FLUSH / hakios_dada_scanout_buffer for full
+ * 8.33 ms refreshes, and collides with BOE NT37801 DSC command-mode framing (partial-band flicker).
+ * Instead, synchronize to the falling edge of DSI_STATUS bit 2 (MDP_BUSY: active ~6.235 ms of each
+ * 8.333 ms 120 Hz frame) so our ~70 us LP DCS pair lands at the start of the fresh ~2.1 ms VBlank gap.
+ */
 static int
 panel_brightness_locked(uint32_t dbv)
 {
@@ -706,8 +715,47 @@ panel_brightness_locked(uint32_t dbv)
 		{ 2, { 0xfe, 0x00, 0x00 }, 0 },
 		{ 3, { 0x51, (uint8_t)(dbv >> 8), (uint8_t)dbv }, 0 },
 	};
+	int rc = 0;
 
-	return panel_dcs_run(cmds, 2, panel_off, true);
+	if (sc.mdss == 0) {
+		return -19;
+	}
+	if (panel_dsi == 0) {
+		panel_dsi = ml_io_map(DSI0_PHYS, DSI0_SIZE);
+		if (panel_dsi == 0) {
+			return -12;
+		}
+	}
+	if (panel_off) {
+		return panel_dcs_run(cmds, 2, true, true);
+	}
+	if ((dpu(INTF(1) + INTF_TEAR_AUTOREFRESH_CONFIG) & 0x80000000u) != 0) {
+		bool saw_mdp = (rd(panel_dsi + 0x08) & 4u) != 0;
+
+		if (!saw_mdp) {
+			/* Currently idle (possibly near end of VBlank right before TE): wait up to 3 ms for next transfer. */
+			for (unsigned w = 0; w < 150 && (rd(panel_dsi + 0x08) & 4u) == 0; w++) {
+				delay(20);
+			}
+			saw_mdp = (rd(panel_dsi + 0x08) & 4u) != 0;
+		}
+		if (saw_mdp) {
+			/* Wait for active MDP transfer (+ any DMA) to clear -> start of fresh ~2.1 ms VBlank window. */
+			for (unsigned w = 0; w < 240 && (rd(panel_dsi + 0x08) & 6u) != 0; w++) {
+				delay(50);
+			}
+			if ((rd(panel_dsi + 0x08) & 6u) == 0) {
+				panel_bl_vbsync++;
+			}
+		}
+	}
+	for (unsigned k = 0; k < 2 && rc == 0; k++) {
+		rc = nx789j_dsi_send_dcs(panel_dsi, cmds[k].b, cmds[k].len);
+		if (rc == 0 && k == 0) {
+			delay(5);
+		}
+	}
+	return rc;
 }
 
 /* once the display is ours (hakios_dada_scanout_init): the brightness asked for */
@@ -726,6 +774,9 @@ panel_init(void)
 		panel_bl = MIN(dbv, NX789J_BL_MAX);
 		lck_mtx_lock(&panel_lock);
 		rc = panel_brightness_locked(panel_bl);
+		if (rc == 0) {
+			panel_bl_blanked = false;
+		}
 		lck_mtx_unlock(&panel_lock);
 		say("panel: brightness DBV %u (%#x) of %#x (nx789j_bl): %d\n", panel_bl, panel_bl, NX789J_BL_MAX, rc);
 	}
@@ -763,10 +814,6 @@ bool hakios_dada_panel_blank_dbv(void);
 bool
 hakios_dada_panel_blank_dbv(void)
 {
-	static const struct panel_dcs_cmd blank_cmds[2] = {
-		{ 2, { 0xfe, 0x00, 0x00 }, 0 },
-		{ 3, { 0x51, 0x00, 0x00 }, 0 },
-	};
 	int rc;
 
 	if (hakios_dada_panel_is_shutting_down()) {
@@ -780,8 +827,9 @@ hakios_dada_panel_blank_dbv(void)
 		lck_mtx_unlock(&panel_lock);
 		return true;
 	}
-	rc = panel_dcs_run(blank_cmds, 2, false, true);
+	rc = panel_brightness_locked(0u);
 	if (rc == 0) {
+		panel_bl_blanked = true;
 		panel_blank_cnt++;
 	}
 	lck_mtx_unlock(&panel_lock);
@@ -903,6 +951,7 @@ hakios_dada_panel_power(bool on)
 			}
 		}
 		(void)panel_dcs_run(bcmds, 2, true, true);
+		panel_bl_blanked = false;
 		if (panel_on_cnt == 0u) {
 			panel_read_power_mode_locked("on");
 		}
@@ -1037,20 +1086,15 @@ hakios_dada_panel_set_brightness(uint32_t dbv)
 		lck_mtx_unlock(&panel_lock);
 		return !hakios_dada_panel_is_shutting_down();
 	}
-	if (panel_bl == dbv) {
-		/* Still allow re-applying after a blank_dbv() without changing stored panel_bl? */
-		rc = panel_brightness_locked(dbv);
-		if (rc == 0) {
-			panel_bl_ok++;
-		} else {
-			panel_bl_err++;
-		}
+	if (panel_bl == dbv && !panel_bl_blanked) {
+		panel_bl_skip++;
 		lck_mtx_unlock(&panel_lock);
-		return rc == 0;
+		return true;
 	}
 	panel_bl = dbv;
 	rc = panel_brightness_locked(dbv);
 	if (rc == 0) {
+		panel_bl_blanked = false;
 		panel_bl_ok++;
 	} else {
 		panel_bl_err++;
@@ -1063,11 +1107,11 @@ static int
 sysctl_nx789j_bl_stats SYSCTL_HANDLER_ARGS
 {
 	#pragma unused(oidp, arg1, arg2)
-	char buf[192];
+	char buf[224];
 
 	snprintf(buf, sizeof(buf),
-	    "dbv=%u max=%u min=%u ok=%u err=%u off=%u ours=%u fb_power=%u off_cnt=%u on_cnt=%u blk=%u mode0a=%d shut=%u",
-	    panel_bl, NX789J_BL_MAX, NX789J_BL_MIN, panel_bl_ok, panel_bl_err,
+	    "dbv=%u max=%u min=%u ok=%u err=%u skip=%u vbsync=%u off=%u ours=%u fb_power=%u off_cnt=%u on_cnt=%u blk=%u mode0a=%d shut=%u",
+	    panel_bl, NX789J_BL_MAX, NX789J_BL_MIN, panel_bl_ok, panel_bl_err, panel_bl_skip, panel_bl_vbsync,
 	    panel_off ? 1u : 0u, panel_ours ? 1u : 0u, panel_power_on,
 	    panel_off_cnt, panel_on_cnt, panel_blank_cnt, panel_last_pwr_mode,
 	    hakios_dada_panel_is_shutting_down() ? 1u : 0u);

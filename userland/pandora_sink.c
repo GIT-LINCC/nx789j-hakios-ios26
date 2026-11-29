@@ -75,11 +75,13 @@ sink_console_log(const char *fmt, ...)
 	}
 }
 
-#define HOLD_NS           (1000ull * 1000 * 1000)
-#define BURST_WINDOW_NS   (100ull * 1000 * 1000)
-#define BURST_LIMIT       256u
-#define BURST_BACKOFF_NS  (5ull * 1000 * 1000)
-#define HOLD_MAX          256
+#define HOLD_NS            (1000ull * 1000 * 1000)
+#define BURST_WINDOW_NS    (500ull * 1000 * 1000)
+#define BURST_LIMIT        8u
+#define BURST_BACKOFF_MIN  (50ull * 1000 * 1000)
+#define BURST_BACKOFF_MID  (200ull * 1000 * 1000)
+#define BURST_BACKOFF_MAX  (500ull * 1000 * 1000)
+#define HOLD_MAX           256
 static mach_msg_header_t *held[HOLD_MAX];
 static uint64_t held_until[HOLD_MAX];
 static unsigned held_head, held_count;
@@ -380,21 +382,25 @@ main(int argc, char **argv)
 		const bool mig = in.head.msgh_id > 0 && in.head.msgh_id < 0x10000000;
 		const bool is_imm = (svc_idx >= 0) && immediate[svc_idx];
 		const uint64_t msg_now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-		bool imm_throttled = false;
+		uint64_t imm_backoff_ns = 0;
 		if (!mig && is_imm) {
 			if (burst_win_start[svc_idx] == 0 || msg_now - burst_win_start[svc_idx] >= BURST_WINDOW_NS) {
 				burst_win_start[svc_idx] = msg_now;
 				burst_count[svc_idx] = 1u;
 			} else {
 				burst_count[svc_idx]++;
-				if (burst_count[svc_idx] > BURST_LIMIT) {
-					imm_throttled = true;
+				if (burst_count[svc_idx] > BURST_LIMIT * 4u) {
+					imm_backoff_ns = BURST_BACKOFF_MAX;
+				} else if (burst_count[svc_idx] > BURST_LIMIT * 2u) {
+					imm_backoff_ns = BURST_BACKOFF_MID;
+				} else if (burst_count[svc_idx] > BURST_LIMIT) {
+					imm_backoff_ns = BURST_BACKOFF_MIN;
 				}
 			}
 		}
 		if (logged < 64) {
 			const char *action = (mig && reply) ? "MIG error reply" :
-			    (is_imm ? (imm_throttled ? "burst-throttled 5 ms" : "dropped immediately") : "dropped after 1 s");
+			    (is_imm ? (imm_backoff_ns ? "burst-throttled" : "dropped immediately") : "dropped after 1 s");
 			logged++;
 			os_log_error(sink_log, "pandora-sink %{public}s: message %d on %{public}s, %{public}s",
 			    job, in.head.msgh_id, service, action);
@@ -404,10 +410,10 @@ main(int argc, char **argv)
 			}
 		}
 		if (!mig) {
-			if (is_imm && !imm_throttled) {
+			if (is_imm && imm_backoff_ns == 0) {
 				mach_msg_destroy(&in.head);
 			} else if (is_imm) {
-				hold_for(&in.head, msg_now, BURST_BACKOFF_NS);
+				hold_for(&in.head, msg_now, imm_backoff_ns);
 			} else {
 				hold_for(&in.head, msg_now, HOLD_NS);
 			}

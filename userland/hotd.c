@@ -29,6 +29,7 @@
 #ifndef HOTD_HOST_TEST
 #include <dlfcn.h>
 #include <mach/mach_time.h>
+#include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <sys/mount.h>
 #include <sys/sysctl.h>
@@ -1349,6 +1350,248 @@ static void patch_swift_concurrency_timebase(void)
          (unsigned long long)slot_a, (unsigned long long)slot_b,
          mrc, mrc == 0 ? "ok" : strerror(errno));
 }
+
+#define REDWOOD_CLK_KIND_DOUBLE_HZ      1u
+#define REDWOOD_CLK_KIND_DOUBLE_INV_HZ  2u
+#define REDWOOD_CLK_KIND_DOUBLE_NS_TICK 3u
+#define REDWOOD_CLK_KIND_INSN_TO_NS     4u
+#define REDWOOD_CLK_KIND_INSN_FROM_NS   5u
+
+struct redwood_audio_clock_site {
+    uint64_t addr_a;
+    uint64_t addr_b;
+    uint64_t addr_c;
+    uint32_t kind;
+    uint32_t status;
+};
+_Static_assert(sizeof(struct redwood_audio_clock_site) == 32, "redwood_audio_clock_site ABI size");
+#define REDWOOD_AUDIO_PATCH_CLOCK_SITE _IOWR('r', 4, struct redwood_audio_clock_site)
+
+static bool clk_has_adrp_ldr_ref(const uint32_t *ins, size_t n, uintptr_t text_start, uintptr_t target)
+{
+    for (size_t k = 0; k + 1u < n; k++) {
+        uint32_t a = ins[k], b = ins[k + 1u];
+        if ((a & 0x9f000000u) == 0x90000000u && (b & 0xffc00000u) == 0xfd400000u &&
+            ((b >> 5) & 31u) == (a & 31u)) {
+            int64_t pg = (int64_t)(((a >> 5) & 0x7ffffu) << 2 | ((a >> 29) & 3u));
+            if (pg & (1 << 20)) pg -= (1 << 21);
+            uintptr_t pc = text_start + k * 4u;
+            uintptr_t addr = (pc & ~(uintptr_t)0xfffu) + (uint64_t)(pg << 12) + ((b >> 10) & 0xfffu) * 8u;
+            if (addr == target) return true;
+        }
+    }
+    return false;
+}
+
+static bool clk_is_umulh(uint32_t w) { return (w & 0xffe0fc00u) == 0x9bc07c00u; }
+static bool clk_is_mul(uint32_t w)   { return (w & 0xffe0fc00u) == 0x9b007c00u; }
+static bool clk_is_bl(uint32_t w)    { return (w & 0xfc000000u) == 0x94000000u; }
+
+/*
+ * Patch hardcoded Apple 24 MHz (125/3) audio & haptics timebase constants and inlined
+ * HostTime <-> Nanos ARM64 instruction pairs across iOS 26 audio/haptics frameworks
+ * (CoreAudio, AudioToolbox, AudioToolboxCore, CoreHaptics, AVFAudio, caulk, AudioDSPGraph,
+ * AudioSession, libAudioToolboxUtility, VirtualAudio) so CoreHaptics / AVHapticServer /
+ * AudioConvertNanosToHostTime / AVAudioTime all agree with SM8750's 19.2 MHz clock instead
+ * of scheduling haptics +0.25 * uptime into the future.
+ */
+static void patch_audio_haptic_timebase(void)
+{
+    static const char *const k_libs[] = {
+        "/System/Library/Frameworks/CoreAudio.framework/CoreAudio",
+        "/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox",
+        "/System/Library/PrivateFrameworks/AudioToolboxCore.framework/AudioToolboxCore",
+        "/System/Library/Frameworks/CoreHaptics.framework/CoreHaptics",
+        "/System/Library/Frameworks/AVFAudio.framework/AVFAudio",
+        "/System/Library/PrivateFrameworks/caulk.framework/caulk",
+        "/usr/lib/libAudioToolboxUtility.dylib",
+        "/System/Library/PrivateFrameworks/AudioSession.framework/AudioSession",
+        "/System/Library/PrivateFrameworks/AudioDSPGraph.framework/AudioDSPGraph",
+        "/Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin/VirtualAudio",
+    };
+    const size_t n_libs = sizeof(k_libs) / sizeof(k_libs[0]);
+    mach_timebase_info_data_t tb = { 0, 0 };
+
+    if (mach_timebase_info(&tb) != KERN_SUCCESS || tb.numer == 0 || tb.denom == 0) {
+        return;
+    }
+    if (tb.numer == 125u && tb.denom == 3u) {
+        return;
+    }
+    if (tb.numer > 65535u || tb.denom > 65535u) {
+        klog("hotd: audio-clock: unsupported timebase %u/%u\n", tb.numer, tb.denom);
+        return;
+    }
+
+    int afd = open("/dev/redwood-audio", O_RDWR);
+    if (afd < 0) {
+        klog("hotd: audio-clock: open /dev/redwood-audio failed: %s\n", strerror(errno));
+        return;
+    }
+
+    for (size_t i = 0; i < n_libs; i++) {
+        (void)dlopen(k_libs[i], RTLD_LAZY | RTLD_LOCAL);
+    }
+
+    unsigned libs_hit = 0;
+    unsigned c_ok = 0, c_alr = 0, c_err = 0;
+    unsigned t_ok = 0, t_alr = 0, t_err = 0;
+    unsigned f_ok = 0, f_alr = 0, f_err = 0;
+    uint32_t img_cnt = _dyld_image_count();
+
+    for (uint32_t idx = 0; idx < img_cnt; idx++) {
+        const char *nm = _dyld_get_image_name(idx);
+        if (!nm) continue;
+        bool want = false;
+        bool is_audio_session = false;
+        for (size_t j = 0; j < n_libs; j++) {
+            if (strcmp(nm, k_libs[j]) == 0) {
+                want = true;
+                is_audio_session = (strstr(nm, "/AudioSession") != NULL);
+                break;
+            }
+        }
+        if (!want) continue;
+
+        const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(idx);
+        if (!mh || mh->magic != MH_MAGIC_64) continue;
+        intptr_t slide = _dyld_get_image_vmaddr_slide(idx);
+        libs_hit++;
+
+        uintptr_t text_start = 0;
+        size_t text_size = 0;
+        const uint8_t *cmdp = (const uint8_t *)(mh + 1);
+        for (uint32_t c = 0; c < mh->ncmds; c++) {
+            const struct load_command *lc = (const struct load_command *)cmdp;
+            if (lc->cmd == LC_SEGMENT_64) {
+                const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+                const struct section_64 *secs = (const struct section_64 *)(seg + 1);
+                for (uint32_t s = 0; s < seg->nsects; s++) {
+                    if (strcmp(secs[s].sectname, "__text") == 0 && strcmp(seg->segname, "__TEXT") == 0) {
+                        text_start = (uintptr_t)secs[s].addr + (uintptr_t)slide;
+                        text_size = (size_t)secs[s].size;
+                    }
+                }
+            }
+            cmdp += lc->cmdsize;
+        }
+        if (!text_start || text_size < 32u) continue;
+
+        const uint32_t *ins = (const uint32_t *)text_start;
+        size_t n_ins = text_size / sizeof(uint32_t);
+
+        /* Pass 1: __TEXT.__const / __literal8 24 MHz double constants referenced by __text */
+        cmdp = (const uint8_t *)(mh + 1);
+        for (uint32_t c = 0; c < mh->ncmds; c++) {
+            const struct load_command *lc = (const struct load_command *)cmdp;
+            if (lc->cmd == LC_SEGMENT_64) {
+                const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+                const struct section_64 *secs = (const struct section_64 *)(seg + 1);
+                for (uint32_t s = 0; s < seg->nsects; s++) {
+                    if (!strstr(secs[s].sectname, "const") && !strstr(secs[s].sectname, "literal")) continue;
+                    uintptr_t s_start = (uintptr_t)secs[s].addr + (uintptr_t)slide;
+                    size_t s_size = (size_t)secs[s].size;
+                    if (s_size < 8u || s_size > 32u * 1024u * 1024u) continue;
+                    const uint64_t *q = (const uint64_t *)((s_start + 7u) & ~(uintptr_t)7u);
+                    size_t nq = (s_start + s_size - (uintptr_t)q) / 8u;
+                    for (size_t k = 0; k < nq; k++) {
+                        uint64_t v = q[k];
+                        uint32_t kind = 0;
+                        if (v == 0x4176e36000000000ULL) {
+                            kind = REDWOOD_CLK_KIND_DOUBLE_HZ;
+                        } else if (v == 0x3e665e9f80f29212ULL) {
+                            kind = REDWOOD_CLK_KIND_DOUBLE_INV_HZ;
+                        } else if (is_audio_session &&
+                                   (v == 0x4044d55555555555ULL || v == 0x4044d55555555556ULL)) {
+                            kind = REDWOOD_CLK_KIND_DOUBLE_NS_TICK;
+                        }
+                        if (kind == 0) continue;
+                        uintptr_t ca = (uintptr_t)&q[k];
+                        if (!clk_has_adrp_ldr_ref(ins, n_ins, text_start, ca)) continue;
+                        struct redwood_audio_clock_site req;
+                        memset(&req, 0, sizeof(req));
+                        req.addr_a = (uint64_t)ca;
+                        req.kind = kind;
+                        if (ioctl(afd, REDWOOD_AUDIO_PATCH_CLOCK_SITE, &req) == 0) {
+                            if (req.status == 0u) c_ok++;
+                            else c_alr++;
+                        } else {
+                            c_err++;
+                        }
+                    }
+                }
+            }
+            cmdp += lc->cmdsize;
+        }
+
+        /* Pass 2: __TEXT.__text 125/3 HostTime <-> Nanos instruction sequences */
+        for (size_t k = 0; k + 8u < n_ins; k++) {
+            uint32_t wa = ins[k];
+            if ((wa & 0xffffffe0u) == 0x52800fa0u) {
+                uint32_t r = wa & 31u;
+                int pos_b = -1;
+                bool has_umulh = false, has_mul = false, has_bl = false;
+                for (int d = 1; d <= 6; d++) {
+                    uint32_t u = ins[k + (size_t)d];
+                    if (u == 0x52800062u && pos_b < 0) pos_b = d;
+                    if (clk_is_umulh(u) && ((((u >> 16) & 31u) == r) || (((u >> 5) & 31u) == r))) has_umulh = true;
+                    if (clk_is_mul(u) && ((((u >> 16) & 31u) == r) || (((u >> 5) & 31u) == r))) has_mul = true;
+                }
+                if (pos_b > 0) {
+                    for (int d = pos_b + 1; d <= pos_b + 4 && k + (size_t)d < n_ins; d++) {
+                        if (clk_is_bl(ins[k + (size_t)d])) {
+                            has_bl = true;
+                            break;
+                        }
+                    }
+                }
+                if (pos_b > 0 && has_umulh && has_mul && has_bl) {
+                    struct redwood_audio_clock_site req;
+                    memset(&req, 0, sizeof(req));
+                    req.addr_a = (uint64_t)(text_start + k * 4u);
+                    req.addr_b = (uint64_t)(text_start + (k + (size_t)pos_b) * 4u);
+                    req.kind = REDWOOD_CLK_KIND_INSN_TO_NS;
+                    if (ioctl(afd, REDWOOD_AUDIO_PATCH_CLOCK_SITE, &req) == 0) {
+                        if (req.status == 0u) t_ok++;
+                        else t_alr++;
+                    } else {
+                        t_err++;
+                    }
+                }
+            }
+            if ((wa & 0xffffffe0u) == 0x52800060u && k + 6u < n_ins) {
+                uint32_t r = wa & 31u;
+                uint32_t u1 = ins[k + 1u];
+                uint32_t u2 = ins[k + 2u];
+                uint32_t u3 = ins[k + 3u];
+                uint32_t u4 = ins[k + 4u];
+                uint32_t u5 = ins[k + 5u];
+                if ((u1 & 0xffe0fc1fu) == 0x9bc07c01u && ((u1 >> 16) & 31u) == r) {
+                    uint32_t sreg = (u1 >> 5) & 31u;
+                    uint32_t expect_add = 0x8b000400u | (sreg << 16) | (sreg << 5);
+                    if (u2 == expect_add && u3 == 0x52800fa2u && u4 == 0xd2800003u && clk_is_bl(u5)) {
+                        struct redwood_audio_clock_site req;
+                        memset(&req, 0, sizeof(req));
+                        req.addr_a = (uint64_t)(text_start + k * 4u);
+                        req.addr_b = (uint64_t)(text_start + (k + 2u) * 4u);
+                        req.addr_c = (uint64_t)(text_start + (k + 3u) * 4u);
+                        req.kind = REDWOOD_CLK_KIND_INSN_FROM_NS;
+                        if (ioctl(afd, REDWOOD_AUDIO_PATCH_CLOCK_SITE, &req) == 0) {
+                            if (req.status == 0u) f_ok++;
+                            else f_alr++;
+                        } else {
+                            f_err++;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    close(afd);
+    klog("hotd: audio-clock: libs=%u/%u const(ok=%u alr=%u err=%u) to_ns(ok=%u alr=%u err=%u) from_ns(ok=%u alr=%u err=%u)\n",
+         libs_hit, (unsigned)n_libs, c_ok, c_alr, c_err, t_ok, t_alr, t_err, f_ok, f_alr, f_err);
+}
 #endif /* !HOTD_HOST_TEST */
 
 static void hotd_serve_fd(int fd)
@@ -1456,6 +1699,7 @@ int main(void)
     start_time = time(NULL);
     ensure_writable_redwood_lib();
     patch_swift_concurrency_timebase();
+    patch_audio_haptic_timebase();
     klog("hotd: starting (pid=%d, dev=%s)\n", (int)getpid(), HOT_DEV_PATH);
 
     while (!g_stop) {

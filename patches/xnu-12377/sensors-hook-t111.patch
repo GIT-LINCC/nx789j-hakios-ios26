@@ -198,31 +198,31 @@
  		    last_write);
 --- a/iokit/Kernel/MiniAppleARMBacklight.cpp
 +++ b/iokit/Kernel/MiniAppleARMBacklight.cpp
-@@ -48,6 +48,7 @@
- #define kBLMilliNitsMax         400000u
+@@ -50,6 +50,7 @@
  #define kBLLogMS                150u
- #define kBLApplyMinMS           8u              /* coalesce rapid slider bursts to <= 125 Hz */
+ #define kBLApplyMinMS           16u             /* coalesce rapid slider bursts to <= 60 Hz */
+ #define kBLDedupUS              2000u           /* hold integer-nits DisplayBrightness 2 ms for 16.16 companion */
 +#define kBLAutoYieldMS          30000u          /* yield ALS auto-BL for 30 s after manual brightness */
  
- /* 11-point 5 + 395*x^1.55 perceptual curve matching CoreBrightness 23G90 (0x1e2746810). */
- static const uint32_t kBLMarketingMilliNits[] = {
-@@ -140,6 +141,7 @@
- 	thread_call_t           apply_call;
+ /*
+  * Single-writer arbitration & integer-nits dedup (adapted from upstream iola1999/hackios-xnu-kernel):
+@@ -154,6 +155,7 @@
+ 	thread_call_t           def_call;
  	uint64_t                logged;
  	uint64_t                last_apply;
 +	uint64_t                last_manual;
  	uint64_t                last_v;
  	uint64_t                last_millinits;
- 	uint32_t                pending_v;
+ 	uint64_t                precise_mn;
 @@ -398,6 +400,7 @@
- 	}
+ 	bool may = bl_may_write(from_service);
  
  	bl.req_count++;
 +	bl.last_manual = mach_absolute_time();
  	bl.last_v = v;
  	bl.last_millinits = millinits;
- 	bl_schedule_apply_locked((uint32_t) v);
-@@ -452,6 +455,35 @@
+ 	if (from_service) {
+@@ -586,6 +589,35 @@
  	return kIOReturnSuccess;
  }
  

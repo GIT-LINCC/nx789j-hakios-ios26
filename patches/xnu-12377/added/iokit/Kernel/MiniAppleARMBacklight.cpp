@@ -26,6 +26,7 @@
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSymbol.h>
 #include <kern/clock.h>
+#include <kern/startup.h>
 #include <kern/thread_call.h>
 #include <pexpert/pexpert.h>
 #include <sys/proc.h>
@@ -47,7 +48,19 @@ bool hakios_dada_panel_is_off(void);
 #define kBLMilliNitsMid         140000u
 #define kBLMilliNitsMax         400000u
 #define kBLLogMS                150u
-#define kBLApplyMinMS           8u              /* coalesce rapid slider bursts to <= 125 Hz */
+#define kBLApplyMinMS           16u             /* coalesce rapid slider bursts to <= 60 Hz */
+#define kBLDedupUS              2000u           /* hold integer-nits DisplayBrightness 2 ms for 16.16 companion */
+
+/*
+ * Single-writer arbitration & integer-nits dedup (adapted from upstream iola1999/hackios-xnu-kernel):
+ * - bl_arb=1 (default): once AppleARMBacklight receives its first positive brightness, only the service
+ *   path drives the physical panel so IOMFBBrightnessLevel cannot fight it mid-drag.
+ * - bl_dedup=1 (default): DisplayBrightness integer NitsPhysical/Nits arrives tens of microseconds ahead
+ *   of 16.16 brightness-nits; suppress matching integer restatements and defer non-matching ones by 2 ms
+ *   so the precise 16.16 value wins (eliminating up to ~9 DBV shimmer & sub-1-nit NitsPhysical=0 flashes).
+ */
+static TUNABLE(uint32_t, gBLArb, "bl_arb", 1);
+static TUNABLE(uint32_t, gBLDedup, "bl_dedup", 1);
 
 /* 11-point 5 + 395*x^1.55 perceptual curve matching CoreBrightness 23G90 (0x1e2746810). */
 static const uint32_t kBLMarketingMilliNits[] = {
@@ -138,16 +151,26 @@ static struct {
 	IOLock *                lock;
 	thread_call_t           log_call;
 	thread_call_t           apply_call;
+	thread_call_t           def_call;
 	uint64_t                logged;
 	uint64_t                last_apply;
 	uint64_t                last_v;
 	uint64_t                last_millinits;
+	uint64_t                precise_mn;
+	uint64_t                def_v;
+	uint64_t                def_millinits;
 	uint32_t                pending_v;
 	uint32_t                applied_v;
 	uint32_t                req_count;
 	uint32_t                unlogged;
 	bool                    apply_pending;
+	bool                    blank_pending;
+	bool                    service_active;
+	bool                    service_off;
+	bool                    precise_valid;
+	bool                    def_pending;
 	char                    line[320];
+	char                    def_line[320];
 } bl;
 
 static OSDictionary *
@@ -289,6 +312,7 @@ static void
 bl_apply_worker(thread_call_param_t, thread_call_param_t)
 {
 	uint32_t v = 0;
+	bool do_blank = false;
 
 	IOLockLock(bl.lock);
 	if (!bl.apply_pending) {
@@ -296,10 +320,23 @@ bl_apply_worker(thread_call_param_t, thread_call_param_t)
 		return;
 	}
 	v = bl.pending_v;
+	do_blank = bl.blank_pending;
 	bl.apply_pending = false;
+	bl.blank_pending = false;
 	bl.last_apply = mach_absolute_time();
 	IOLockUnlock(bl.lock);
 
+	if (do_blank) {
+		if (!hakios_dada_panel_is_off()) {
+			(void) hakios_dada_panel_blank_dbv();
+		}
+		IOLockLock(bl.lock);
+		if (!bl.apply_pending) {
+			bl.applied_v = 0;
+		}
+		IOLockUnlock(bl.lock);
+		return;
+	}
 	if (v != 0 && hakios_dada_panel_set_brightness(v)) {
 		IOLockLock(bl.lock);
 		bl.applied_v = v;
@@ -312,6 +349,7 @@ bl_schedule_apply_locked(uint32_t v)
 {
 	uint64_t now = mach_absolute_time(), min_gap;
 
+	bl.blank_pending = false;
 	if (v == bl.applied_v && !bl.apply_pending) {
 		return;
 	}
@@ -328,45 +366,122 @@ bl_schedule_apply_locked(uint32_t v)
 	}
 }
 
-static bool
+static void
+bl_schedule_blank_locked(void)
+{
+	bl.pending_v = 0;
+	bl.applied_v = 0;
+	bl.blank_pending = true;
+	bl.apply_pending = true;
+	thread_call_enter(bl.apply_call);
+}
+
+static inline bool
+bl_may_write(bool from_service)
+{
+	return from_service || gBLArb == 0 || (!bl.service_active && !bl.service_off);
+}
+
+static void
+bl_def_drop_locked(void)
+{
+	if (bl.def_pending) {
+		bl.def_pending = false;
+		(void) thread_call_cancel(bl.def_call);
+	}
+}
+
+static void
+bl_commit_locked(uint64_t v, uint64_t millinits, bool from_service)
+{
+	size_t used = strlen(bl.line);
+	bool may = bl_may_write(from_service);
+
+	bl.req_count++;
+	bl.last_v = v;
+	bl.last_millinits = millinits;
+	if (from_service) {
+		bl.service_active = true;
+		bl.service_off = false;
+	}
+	if (may) {
+		bl_schedule_apply_locked((uint32_t) v);
+	}
+	bl.service->publish(v, millinits);
+	snprintf(bl.line + used, sizeof(bl.line) - used, "; dbv=%llu (%llu.%03llu nits) req=%u%s",
+	    v, millinits / 1000, millinits % 1000, bl.req_count, may ? "" : " [arb-skip]");
+	bl_log();
+}
+
+static void
+bl_def_fire(thread_call_param_t, thread_call_param_t)
+{
+	IOLockLock(bl.lock);
+	if (bl.def_pending) {
+		uint64_t v = bl.def_v;
+		uint64_t mn = bl.def_millinits;
+
+		bl.def_pending = false;
+		memcpy(bl.line, bl.def_line, sizeof(bl.line));
+		bl_commit_locked(v, mn, true);
+	}
+	IOLockUnlock(bl.lock);
+}
+
+static void
 bl_take(OSDictionary * dict, const char * value_key, const char * nits_key)
 {
 	OSNumber * nits = OSDynamicCast(OSNumber, dict->getObject(nits_key));
 	OSNumber * value = value_key != NULL ? OSDynamicCast(OSNumber, dict->getObject(value_key)) : NULL;
 	OSDictionary * db_dict = OSDynamicCast(OSDictionary, dict->getObject("DisplayBrightness"));
+	OSNumber * db_nits = NULL;
+	bool from_service = value_key != NULL;
 	bool plain_nits = false;
-	uint64_t v, millinits;
+	uint64_t v, millinits, raw_nits = 0;
 	char who[24] = "?";
 	size_t used;
 
-	if (value_key != NULL && nits == NULL && value == NULL && db_dict != NULL) {
+	if (from_service && nits == NULL && value == NULL && db_dict != NULL) {
+		db_nits = OSDynamicCast(OSNumber, db_dict->getObject("Nits"));
 		nits = OSDynamicCast(OSNumber, db_dict->getObject("NitsPhysical"));
 		if (nits == NULL) {
-			nits = OSDynamicCast(OSNumber, db_dict->getObject("Nits"));
+			nits = db_nits;
 		}
 		plain_nits = nits != NULL;
 	}
 
 	proc_selfname(who, sizeof(who));
 	used = (size_t) snprintf(bl.line, sizeof(bl.line), "%s[%d] -> %s:", who, proc_selfpid(),
-	    value_key != NULL ? "backlight" : "framebuffer");
+	    from_service ? "backlight" : "framebuffer");
 	used = list_keys(bl.line, sizeof(bl.line), used < sizeof(bl.line) ? used : sizeof(bl.line), dict);
 
 	if (nits != NULL) {
 		uint64_t n16 = nits->unsigned64BitValue();
 		int64_t s16 = (int64_t) n16;
 
-		if (s16 <= 0) {
-			/* Cancel any queued brightness apply and drive DBV 0x0000 while preserving last_v for wake. */
-			bl.apply_pending = false;
-			bl.pending_v = 0;
-			bl.applied_v = 0;
-			thread_call_cancel(bl.apply_call);
+		raw_nits = n16;
+		/*
+		 * Guard against sub-1-nit integer truncation in DisplayBrightness: CoreBrightness emits
+		 * { NitsPhysical=0 Brightness=0 Nits=5 } during wake ramp-in or minimum slider drags.
+		 * Only treat <= 0 as panel-blank when Nits is also absent or <= 0.
+		 */
+		if (s16 <= 0 && (!plain_nits || db_nits == NULL || (int64_t) db_nits->unsigned64BitValue() <= 0)) {
+			bool may = bl_may_write(from_service);
+
+			if (from_service) {
+				bl.service_off = true;
+			}
+			if (may) {
+				bl_def_drop_locked();
+				bl.precise_valid = false;
+				bl_schedule_blank_locked();
+			}
 			snprintf(bl.line + used, sizeof(bl.line) - used,
-			    "; off (%lld), blanking dbv=0 (keeping wake dbv=%llu, %llu.%03llu nits)",
-			    (long long) s16, bl.last_v, bl.last_millinits / 1000, bl.last_millinits % 1000);
+			    "; off (%lld), %s (keeping wake dbv=%llu, %llu.%03llu nits)",
+			    (long long) s16, may ? "blanking dbv=0" : "arb-skip",
+			    bl.last_v, bl.last_millinits / 1000, bl.last_millinits % 1000);
 			bl_log();
-			return true;
+			return;
 		}
 		if (plain_nits) {
 			millinits = (n16 < kBLMilliNitsMax / 1000 ? n16 : kBLMilliNitsMax / 1000) * 1000;
@@ -379,40 +494,66 @@ bl_take(OSDictionary * dict, const char * value_key, const char * nits_key)
 	} else if (value != NULL) {
 		v = value->unsigned64BitValue();
 		if (v == 0) {
-			bl.apply_pending = false;
-			bl.pending_v = 0;
-			bl.applied_v = 0;
-			thread_call_cancel(bl.apply_call);
+			bool may = bl_may_write(from_service);
+
+			if (from_service) {
+				bl.service_off = true;
+			}
+			if (may) {
+				bl_def_drop_locked();
+				bl.precise_valid = false;
+				bl_schedule_blank_locked();
+			}
 			snprintf(bl.line + used, sizeof(bl.line) - used,
-			    "; off (value 0), blanking dbv=0 (keeping wake dbv=%llu, %llu.%03llu nits)",
+			    "; off (value 0), %s (keeping wake dbv=%llu, %llu.%03llu nits)",
+			    may ? "blanking dbv=0" : "arb-skip",
 			    bl.last_v, bl.last_millinits / 1000, bl.last_millinits % 1000);
 			bl_log();
-			return true;
+			return;
 		}
 		v = v < kBLValueMin ? kBLValueMin : v > kBLValueMax ? kBLValueMax : v;
 		millinits = dbv_to_millinits(v);
 	} else {
 		snprintf(bl.line + used, sizeof(bl.line) - used, "; ignored");
 		bl_log();
-		return false;
+		return;
 	}
 
-	bl.req_count++;
-	bl.last_v = v;
-	bl.last_millinits = millinits;
-	bl_schedule_apply_locked((uint32_t) v);
-	bl.service->publish(v, millinits);
-	snprintf(bl.line + used, sizeof(bl.line) - used, "; dbv=%llu (%llu.%03llu nits) req=%u",
-	    v, millinits / 1000, millinits % 1000, bl.req_count);
-	bl_log();
-	return false;
+	if (!plain_nits) {
+		if (nits != NULL && bl_may_write(from_service)) {
+			bl.precise_mn = millinits;
+			bl.precise_valid = true;
+		}
+		if (bl_may_write(from_service)) {
+			bl_def_drop_locked();
+		}
+		bl_commit_locked(v, millinits, from_service);
+		return;
+	}
+
+	if (gBLDedup != 0) {
+		if (bl.precise_valid && bl.precise_mn / 1000 == raw_nits) {
+			return;
+		}
+		uint64_t now = mach_absolute_time(), interval;
+
+		bl.def_v = v;
+		bl.def_millinits = millinits;
+		memcpy(bl.def_line, bl.line, sizeof(bl.def_line));
+		bl.def_pending = true;
+		nanoseconds_to_absolutetime((uint64_t) kBLDedupUS * NSEC_PER_USEC, &interval);
+		(void) thread_call_cancel(bl.def_call);
+		thread_call_enter_delayed(bl.def_call, now + interval);
+		return;
+	}
+
+	bl_commit_locked(v, millinits, from_service);
 }
 
 IOReturn
 AppleARMBacklight::setProperties(OSObject * properties)
 {
 	OSDictionary * dict = OSDynamicCast(OSDictionary, properties);
-	bool blank;
 
 	if (dict == NULL) {
 		return kIOReturnBadArgument;
@@ -426,11 +567,8 @@ AppleARMBacklight::setProperties(OSObject * properties)
 		IOLockUnlock(bl.lock);
 		return kIOReturnSuccess;
 	}
-	blank = bl_take(dict, "brightness", "brightness-nits");
+	bl_take(dict, "brightness", "brightness-nits");
 	IOLockUnlock(bl.lock);
-	if (blank && !hakios_dada_panel_is_off()) {
-		(void) hakios_dada_panel_blank_dbv();
-	}
 	return kIOReturnSuccess;
 }
 
@@ -438,17 +576,13 @@ IOReturn
 MiniAppleARMBacklightFramebufferProperties(OSObject * properties)
 {
 	OSDictionary * dict = OSDynamicCast(OSDictionary, properties);
-	bool blank;
 
 	if (dict == NULL || bl.service == NULL || OSDynamicCast(OSNumber, dict->getObject("IOMFBBrightnessLevel")) == NULL) {
 		return kIOReturnUnsupported;
 	}
 	IOLockLock(bl.lock);
-	blank = bl_take(dict, NULL, "IOMFBBrightnessLevel");
+	bl_take(dict, NULL, "IOMFBBrightnessLevel");
 	IOLockUnlock(bl.lock);
-	if (blank && !hakios_dada_panel_is_off()) {
-		(void) hakios_dada_panel_blank_dbv();
-	}
 	return kIOReturnSuccess;
 }
 
@@ -469,7 +603,8 @@ MiniAppleARMBacklightStart(IOService * provider)
 	bl.lock = IOLockAlloc();
 	bl.log_call = thread_call_allocate(bl_log_later, NULL);
 	bl.apply_call = thread_call_allocate(bl_apply_worker, NULL);
-	if (bl.lock == NULL || bl.log_call == NULL || bl.apply_call == NULL ||
+	bl.def_call = thread_call_allocate(bl_def_fire, NULL);
+	if (bl.lock == NULL || bl.log_call == NULL || bl.apply_call == NULL || bl.def_call == NULL ||
 	    backlight == NULL || !backlight->init()) {
 		OSSafeReleaseNULL(backlight);
 		IOLog("MiniAppleARMBacklight: cannot create service\n");

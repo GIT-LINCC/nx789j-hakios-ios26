@@ -29,7 +29,6 @@ SINK_BIN = BASE / "tmp_test/pandora_sink_t116"
 POSTER_DYLIB = BASE / "tmp_test/libredwood26_poster.dylib"
 
 EXPECTED_IMM = {
-    "com.apple.coremedia.endpointmanager.xpc",
     "com.apple.biome.access.system",
     "com.apple.biome.access.user",
 }
@@ -53,6 +52,7 @@ def check_plist_and_collisions() -> None:
     assert d.get("ExitTimeOut") == 3, f"expected ExitTimeOut=3, got {d.get('ExitTimeOut')}"
     ms = d.get("MachServices") or {}
     imm = set(d.get("ImmediateRejectServices") or [])
+    assert "com.apple.coremedia.endpointmanager.xpc" not in ms, "endpointmanager.xpc MUST NOT be hijacked (causes 61k/min CONNECTION_INTERRUPTED storm + audiomxd SIGTRAP)"
     assert EXPECTED_IMM.issubset(set(ms.keys())), f"missing services in MachServices: {EXPECTED_IMM - set(ms.keys())}"
     assert imm == EXPECTED_IMM, f"unexpected ImmediateRejectServices: {imm}"
     # Every ImmediateReject service must be a registered MachService
@@ -104,11 +104,13 @@ def check_pandora_sink_asan_logic() -> None:
 #include <stdlib.h>
 #include <string.h>
 
-#define HOLD_NS           (1000ull * 1000 * 1000)
-#define BURST_WINDOW_NS   (100ull * 1000 * 1000)
-#define BURST_LIMIT       256u
-#define BURST_BACKOFF_NS  (5ull * 1000 * 1000)
-#define HOLD_MAX          256
+#define HOLD_NS            (1000ull * 1000 * 1000)
+#define BURST_WINDOW_NS    (500ull * 1000 * 1000)
+#define BURST_LIMIT        8u
+#define BURST_BACKOFF_MIN  (50ull * 1000 * 1000)
+#define BURST_BACKOFF_MID  (200ull * 1000 * 1000)
+#define BURST_BACKOFF_MAX  (500ull * 1000 * 1000)
+#define HOLD_MAX           256
 
 struct fake_msg {
     uint32_t id;
@@ -170,48 +172,52 @@ int main(void) {
     hold_for(&m1, 1000, HOLD_NS);
     assert(held_count == 1 && destroyed_count == 0);
 
-    /* 2. Short 5ms burst-guard message inserted AFTER 1s message must sort BEFORE it! */
+    /* 2. Short 50ms burst-guard message inserted AFTER 1s message must sort BEFORE it! */
     struct fake_msg m2 = { .id = 2, .svc = 1 };
-    hold_for(&m2, 1000, BURST_BACKOFF_NS);
+    hold_for(&m2, 1000, BURST_BACKOFF_MIN);
     assert(held_count == 2);
-    assert(held_until[held_head] == 1000 + BURST_BACKOFF_NS);
+    assert(held_until[held_head] == 1000 + BURST_BACKOFF_MIN);
 
-    /* At t = 1000 + 5ms, m2 releases while m1 stays held */
-    release_held(1000 + BURST_BACKOFF_NS);
+    /* At t = 1000 + 50ms, m2 releases while m1 stays held */
+    release_held(1000 + BURST_BACKOFF_MIN);
     assert(held_count == 1 && destroyed_count == 1 && last_destroyed_id == 2);
 
     /* At t = 1000 + 1s, m1 releases */
     release_held(1000 + HOLD_NS);
     assert(held_count == 0 && destroyed_count == 2 && last_destroyed_id == 1);
 
-    /* 3. Per-service burst guard: first 256 msgs in 100ms window -> 0ms immediate destroy;
-     *    257th..300th -> 5ms micro-backoff; next 100ms window resets to 0ms! */
+    /* 3. Per-service escalating burst guard: first 8 msgs in 500ms -> 0ms immediate;
+     *    9..16 -> 50ms; 17..32 -> 200ms; >32 -> 500ms cap. */
     uint64_t win_start = 0;
     uint32_t win_cnt = 0;
-    uint32_t imm_drops = 0, throttled = 0;
+    uint32_t imm_drops = 0, b50 = 0, b200 = 0, b500 = 0;
     uint64_t t = 1000000000ULL;
-    for (uint32_t i = 0; i < 300; i++) {
-        t += 100000ULL; /* 0.1ms apart = 30ms total (inside 100ms window) */
-        bool th = false;
+    for (uint32_t i = 0; i < 40; i++) {
+        t += 100000ULL; /* 0.1ms apart = 4ms total (inside 500ms window) */
+        uint64_t backoff = 0;
         if (win_start == 0 || t - win_start >= BURST_WINDOW_NS) {
             win_start = t;
             win_cnt = 1;
         } else {
             win_cnt++;
-            if (win_cnt > BURST_LIMIT) th = true;
+            if (win_cnt > BURST_LIMIT * 4u) backoff = BURST_BACKOFF_MAX;
+            else if (win_cnt > BURST_LIMIT * 2u) backoff = BURST_BACKOFF_MID;
+            else if (win_cnt > BURST_LIMIT) backoff = BURST_BACKOFF_MIN;
         }
         struct fake_msg m = { .id = 100 + i, .svc = 2 };
-        if (!th) {
+        if (backoff == 0) {
             imm_drops++;
             destroyed_count++;
         } else {
-            throttled++;
-            hold_for(&m, t, BURST_BACKOFF_NS);
+            if (backoff == BURST_BACKOFF_MIN) b50++;
+            else if (backoff == BURST_BACKOFF_MID) b200++;
+            else b500++;
+            hold_for(&m, t, backoff);
         }
     }
-    assert(imm_drops == 256 && throttled == 44 && held_count == 44);
+    assert(imm_drops == 8 && b50 == 8 && b200 == 16 && b500 == 8 && held_count == 32);
 
-    /* Advance past 100ms window -> resets cleanly to immediate 0ms drop */
+    /* Advance past 500ms window -> resets cleanly to immediate 0ms drop */
     t += BURST_WINDOW_NS + 1;
     release_held(t);
     assert(held_count == 0);
@@ -223,7 +229,7 @@ int main(void) {
     /* 4. Ring wraparound stress test (600 inserts into 256-slot ring, zero leak under ASan) */
     for (uint32_t i = 0; i < 600; i++) {
         struct fake_msg m = { .id = 1000 + i, .svc = 0 };
-        hold_for(&m, t + i * 1000ULL, (i & 1) ? HOLD_NS : BURST_BACKOFF_NS);
+        hold_for(&m, t + i * 1000ULL, (i & 1) ? HOLD_NS : BURST_BACKOFF_MIN);
         /* verify monotonic deadline invariant */
         for (unsigned j = 1; j < held_count; j++) {
             unsigned a = (held_head + j - 1) % HOLD_MAX;
@@ -235,7 +241,7 @@ int main(void) {
     while (held_count) drop_oldest();
     assert(held_count == 0);
 
-    printf("XPC_SINK_HARNESS_PASS: 0ms immediate-reject, sorted-deadline 5ms burst guard, 600-msg ring wraparound & clean shutdown drain PASS\n");
+    printf("XPC_SINK_HARNESS_PASS: 0ms immediate-reject, escalating 50/200/500ms burst guard, 600-msg ring wraparound & clean shutdown drain PASS\n");
     return 0;
 }
 '''

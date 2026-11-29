@@ -354,9 +354,20 @@ RedwoodBatteryReport(const void * state, unsigned size)
 	}
 	battery->report(b);
 	static bool announced;
+	static int last_ext = -1, last_chg = -1;
+	int cur_ext = b->external ? 1 : 0;
+	int cur_chg = (b->external && b->status == 1) ? 1 : 0;
 	if (!announced) {
 		announced = true;
+		last_ext = cur_ext;
+		last_chg = cur_chg;
 		IOLog("RedwoodBattery: the battery's power source is up: %d%%, %s\n", (b->percent_hundredths + 50) / 100,
 		    b->external ? (b->status == 1 ? "charging" : "on a charger, not charging") : "not on a charger");
+	} else if (cur_ext != last_ext || cur_chg != last_chg) {
+		IOLog("RedwoodBattery: power transition: external %d->%d charging %d->%d (status=%d, %d%%, %d mA)\n",
+		    last_ext, cur_ext, last_chg, cur_chg, b->status,
+		    (b->percent_hundredths + 50) / 100, b->current_ua / 1000);
+		last_ext = cur_ext;
+		last_chg = cur_chg;
 	}
 }
