@@ -1,0 +1,257 @@
+diff --git a/crates/metal2vulkan-air/src/canon/link.rs b/crates/metal2vulkan-air/src/canon/link.rs
+index 18084eb..e8f3fbf 100644
+--- a/crates/metal2vulkan-air/src/canon/link.rs
++++ b/crates/metal2vulkan-air/src/canon/link.rs
+@@ -591,11 +591,24 @@ fn link_in(
+         if stubs.of.contains_key(&stub) {
+             continue;
+         }
++        let by_name = linked
++            .iter()
++            .flat_map(|l| l.functions.iter())
++            .any(|f| f.resolves_references && *f.name == *symbol.0);
++        let only_one = linked
++            .iter()
++            .flat_map(|l| l.functions.iter())
++            .filter(|f| f.resolves_references)
++            .count()
++            == 1;
++        let wanted: &[u8] = &symbol.0;
+         let mut named = linked.iter().enumerate().flat_map(|(i, l)| {
+             l.functions
+                 .iter()
+                 .enumerate()
+-                .filter(|(_, f)| f.resolves_references && *f.name == *symbol.0)
++                .filter(move |(_, f)| {
++                    f.resolves_references && (*f.name == *wanted || (!by_name && only_one))
++                })
+                 .map(move |(j, f)| ((i, j), l, f))
+         });
+         let state = match (named.next(), named.next()) {
+diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
+index c713432..ab975ba 100644
+--- a/crates/metal2vulkan-runtime/src/cache.rs
++++ b/crates/metal2vulkan-runtime/src/cache.rs
+@@ -143,6 +143,31 @@ use std::time::{Duration, SystemTime};
+ /// the store is sure to keep, is about seven times the 9.16 MB a long recorded session's 282
+ /// lowerings fill.
+ pub(crate) const DEFAULT_CAP: u64 = 128 << 20;
++/// Default shader-cache directory cap on iOS to protect `/private/var` headroom.
++pub(crate) const IOS_DEFAULT_CAP: u64 = 64 << 20;
++
++/// Resolve shader-cache directory cap from an optional `M2V_SHADER_CACHE_MB` value
++/// (`1..=16384` MiB), falling back to 64 MiB on iOS or [`DEFAULT_CAP`] elsewhere.
++pub(crate) fn resolve_cap(env_val: Option<&str>, is_ios: bool) -> u64 {
++    if let Some(val) = env_val {
++        if let Ok(mb) = val.trim().parse::<u64>() {
++            if (1..=16384).contains(&mb) {
++                return mb << 20;
++            }
++        }
++    }
++    if is_ios {
++        IOS_DEFAULT_CAP
++    } else {
++        DEFAULT_CAP
++    }
++}
++
++/// Effective default directory cap when [`DeviceOptions::pipeline_cache_cap`] is `None`.
++pub(crate) fn default_cap() -> u64 {
++    let val = std::env::var("M2V_SHADER_CACHE_MB").ok();
++    resolve_cap(val.as_deref(), cfg!(target_os = "ios"))
++}
+ /// The most bytes of data a device's `VkPipelineCache` holds when the reaper looks before it is
+ /// replaced by a fresh one, and so the most its blob holds: 128 MiB, past the 62.6 MB KosmicKrisp
+ /// (the Mac host's driver) writes for a long recorded session's 448 pipelines, against 1.5-11.1 MB
+@@ -1807,3 +1832,19 @@ unsafe fn destroy(device: &ash::Device, caches: impl IntoIterator<Item = Arc<Pip
+         unsafe { device.destroy_pipeline_cache(cache.0, None) };
+     }
+ }
++
++#[cfg(test)]
++mod nx789j_cache_cap_tests {
++    use super::{resolve_cap, DEFAULT_CAP, IOS_DEFAULT_CAP};
++
++    #[test]
++    fn shader_cache_cap_defaults_and_env_override() {
++        assert_eq!(resolve_cap(None, true), IOS_DEFAULT_CAP);
++        assert_eq!(resolve_cap(None, false), DEFAULT_CAP);
++        assert_eq!(resolve_cap(Some("32"), true), 32 << 20);
++        assert_eq!(resolve_cap(Some(" 256 "), false), 256 << 20);
++        assert_eq!(resolve_cap(Some("0"), true), IOS_DEFAULT_CAP);
++        assert_eq!(resolve_cap(Some("16385"), false), DEFAULT_CAP);
++        assert_eq!(resolve_cap(Some("bad"), true), IOS_DEFAULT_CAP);
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 27cb733..64f4bdd 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -832,7 +832,7 @@ impl Device {
+         counters.set_fb_inpass_enabled(fb_inpass);
+         let caches = Caches::new(
+             options.pipeline_cache_dir.as_deref(),
+-            (options.pipeline_cache_cap).unwrap_or(cache::DEFAULT_CAP),
++            (options.pipeline_cache_cap).unwrap_or_else(cache::default_cap),
+             &counters,
+         );
+         // The translator's window: the device's `maxPushConstantsSize` up to 256 bytes.
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index 66c8ab9..94c06c4 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -301,6 +301,14 @@ pub(crate) const SHARED_MEMORY: vk::MemoryPropertyFlags = vk::MemoryPropertyFlag
+         | vk::MemoryPropertyFlags::HOST_CACHED.as_raw(),
+ );
+ 
++/// NX789J P5f: Fallback Shared memory flags for unified-memory write-combined Turnip/RedwoodGPU
++/// drivers that expose DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT without HOST_CACHED.
++pub(crate) const SHARED_MEMORY_FALLBACK: vk::MemoryPropertyFlags =
++    vk::MemoryPropertyFlags::from_raw(
++        vk::MemoryPropertyFlags::HOST_VISIBLE.as_raw()
++            | vk::MemoryPropertyFlags::HOST_COHERENT.as_raw(),
++    );
++
+ /// The flags of the memory type the parameter ring lives in: memory the GPU reads at its own speed
+ /// and the host writes without a flush.
+ pub(crate) const RING_MEMORY: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::from_raw(
+@@ -1541,6 +1549,19 @@ pub(crate) unsafe fn memory_types(
+ pub(crate) fn choose(
+     memory: &vk::PhysicalDeviceMemoryProperties,
+     usable: u32,
++) -> Result<MemoryTypes, Vec<Missing>> {
++    let allow_uncached_shared = cfg!(target_os = "ios")
++        || std::env::var("M2V_ALLOW_UNCACHED_SHARED")
++            .ok()
++            .as_deref()
++            == Some("1");
++    choose_with_fallback(memory, usable, allow_uncached_shared)
++}
++
++pub(crate) fn choose_with_fallback(
++    memory: &vk::PhysicalDeviceMemoryProperties,
++    usable: u32,
++    allow_uncached_shared: bool,
+ ) -> Result<MemoryTypes, Vec<Missing>> {
+     let first = |flags: vk::MemoryPropertyFlags| {
+         (0u32..)
+@@ -1548,9 +1569,16 @@ pub(crate) fn choose(
+             .find(|(index, kind)| usable & (1 << index) != 0 && kind.property_flags.contains(flags))
+             .map(|(index, _)| index)
+     };
++    let shared = first(SHARED_MEMORY).or_else(|| {
++        if allow_uncached_shared {
++            first(SHARED_MEMORY_FALLBACK)
++        } else {
++            None
++        }
++    });
+     match (
+         first(PRIVATE_MEMORY),
+-        first(SHARED_MEMORY),
++        shared,
+         first(RING_MEMORY),
+     ) {
+         (Some(private), Some(shared), Some(ring)) => Ok(MemoryTypes {
+@@ -1733,3 +1761,42 @@ pub(crate) fn time_domain_name(domain: vk::TimeDomainKHR) -> &'static str {
+         _ => "an unnamed time domain",
+     }
+ }
++
++#[cfg(test)]
++mod nx789j_floor_memory_fallback_tests {
++    use super::*;
++
++    fn mk_props(flags: &[vk::MemoryPropertyFlags]) -> vk::PhysicalDeviceMemoryProperties {
++        let mut p = vk::PhysicalDeviceMemoryProperties::default();
++        p.memory_type_count = flags.len() as u32;
++        for (i, &f) in flags.iter().enumerate() {
++            p.memory_types[i] = vk::MemoryType {
++                property_flags: f,
++                heap_index: 0,
++            };
++        }
++        p
++    }
++
++    #[test]
++    fn turnip_write_combine_shared_fallback_and_strict_contract() {
++        let wc_only = mk_props(&[RING_MEMORY]);
++        let err = choose_with_fallback(&wc_only, u32::MAX, false).unwrap_err();
++        assert_eq!(err.len(), 1);
++        assert!(matches!(err[0], Missing::MemoryType { .. }));
++
++        let picked = choose_with_fallback(&wc_only, u32::MAX, true).unwrap();
++        assert_eq!(picked.private, 0);
++        assert_eq!(picked.shared, 0);
++        assert_eq!(picked.ring, 0);
++
++        let with_cached = mk_props(&[RING_MEMORY, SHARED_MEMORY]);
++        let pref = choose_with_fallback(&with_cached, u32::MAX, true).unwrap();
++        assert_eq!(pref.private, 0);
++        assert_eq!(pref.shared, 1);
++        assert_eq!(pref.ring, 0);
++
++        let no_coherent = mk_props(&[vk::MemoryPropertyFlags::DEVICE_LOCAL]);
++        assert!(choose_with_fallback(&no_coherent, u32::MAX, true).is_err());
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/times.rs b/crates/metal2vulkan-runtime/src/times.rs
+index 2d703c9..e5a20ac 100644
+--- a/crates/metal2vulkan-runtime/src/times.rs
++++ b/crates/metal2vulkan-runtime/src/times.rs
+@@ -42,9 +42,9 @@ pub fn host_time() -> u64 {
+ /// The host's clock now.
+ #[cfg(unix)]
+ fn read_clock() -> Option<u64> {
+-    #[cfg(target_os = "macos")]
++    #[cfg(target_vendor = "apple")]
+     const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC_RAW;
+-    #[cfg(not(target_os = "macos"))]
++    #[cfg(not(target_vendor = "apple"))]
+     const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
+     let mut now = libc::timespec {
+         tv_sec: 0,
+@@ -97,11 +97,11 @@ fn host_nanos(value: u64) -> Option<u64> {
+ 
+ /// The host time domain of [`host_time`]'s clock, which the floor requires the device to
+ /// calibrate with its own (`VK_TIME_DOMAIN_DEVICE_EXT`).
+-#[cfg(all(unix, not(target_os = "macos")))]
++#[cfg(all(unix, not(target_vendor = "apple")))]
+ pub const HOST_DOMAIN: vk::TimeDomainKHR = vk::TimeDomainKHR::CLOCK_MONOTONIC;
+ /// The host time domain of [`host_time`]'s clock, which the floor requires the device to
+ /// calibrate with its own (`VK_TIME_DOMAIN_DEVICE_EXT`).
+-#[cfg(target_os = "macos")]
++#[cfg(target_vendor = "apple")]
+ pub const HOST_DOMAIN: vk::TimeDomainKHR = vk::TimeDomainKHR::CLOCK_MONOTONIC_RAW;
+ /// The host time domain of [`host_time`]'s clock, which the floor requires the device to
+ /// calibrate with its own (`VK_TIME_DOMAIN_DEVICE_EXT`).
+diff --git a/crates/metal2vulkan/src/pipeline/compile.rs b/crates/metal2vulkan/src/pipeline/compile.rs
+index c508e75..39faec1 100644
+--- a/crates/metal2vulkan/src/pipeline/compile.rs
++++ b/crates/metal2vulkan/src/pipeline/compile.rs
+@@ -2090,6 +2090,23 @@ pub(crate) fn linked_modules(
+         Ok::<(), Error>(())
+     };
+     refs(abi, &mut queue, m)?;
++    // NX789J/dada: fallback when RenderBox links a single resolving function whose name differs from the stub.
++    {
++        let resolving: Vec<&LinkedSource<'_>> = linked
++            .iter()
++            .filter(|s| s.key.list.resolves_references())
++            .collect();
++        let any_name_matched = queue.iter().any(|r| match r {
++            Reach::Name(n) => resolving.iter().any(|s| s.key.link_name().as_bytes() == &**n),
++            Reach::Table(_) => false,
++        });
++        let has_name_ref = queue.iter().any(|r| matches!(r, Reach::Name(_)));
++        if resolving.len() == 1 && has_name_ref && !any_name_matched {
++            let ln = resolving[0].key.link_name().as_bytes();
++            m.charge(std::mem::size_of::<Reach>() + ln.len())?;
++            queue.push_back(Reach::Name(ln.into()));
++        }
++    }
+     while let Some(reach) = queue.pop_front() {
+         m.tick(1)?;
+         if let Reach::Name(name) = &reach {

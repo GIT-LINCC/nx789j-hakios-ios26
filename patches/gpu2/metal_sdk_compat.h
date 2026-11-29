@@ -16,5 +16,8 @@ enum {
     MTLMathFloatingPointFunctionsPrecise = 1,
 };
 #endif
+#ifndef MTLTextureUsageShaderAtomic
+#define MTLTextureUsageShaderAtomic ((MTLTextureUsage)0x0020)
+#endif
 typedef MTLArgumentAccess MTLBindingAccess;
 #endif

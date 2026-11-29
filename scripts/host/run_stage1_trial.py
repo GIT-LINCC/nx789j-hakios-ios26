@@ -303,12 +303,16 @@ def main() -> int:
     parser.add_argument('--restore-a', action='store_true')
     parser.add_argument('--allow-any-prior-a', action='store_true',
                         help='Skip prior boot_a/vendor_boot_a allowlist check (Slot B & GPT guards still enforced)')
+    parser.add_argument('--boot-b-sha', default=None,
+                        help='Expected SHA-256 for boot_b when DualBoot is installed on boot_b (vendor_boot_b still strictly matches stock backup)')
     args = parser.parse_args()
 
     serial = resolve_serial(args.serial)
     images = args.trial_dir.resolve()
     backup_dir = args.backup_dir.resolve()
     expected_b = load_expected_b(backup_dir)
+    if args.boot_b_sha:
+        expected_b['boot_b'] = args.boot_b_sha.strip().lower()
     allowed_prior_a = load_allowed_prior_a(backup_dir, images)
     payload_meta = json.loads((images / 'payload.json').read_text())
     expected_log_id = extract_nxlog_id(payload_meta['kernel_args'])

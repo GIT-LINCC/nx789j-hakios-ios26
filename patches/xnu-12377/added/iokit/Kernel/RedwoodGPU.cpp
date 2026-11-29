@@ -615,13 +615,20 @@ struct gpu_kept {
 #define GPU_KEPT_BYTES          (160ull << 20)
 #define GPU_KEPT_SECONDS        60              /* a buffer not asked for again in so long is let go */
 #define GPU_KEEP_FROM           (16u << 10)     /* reuse >= 16 KiB BOs to cut wired alloc + SMMU map churn */
+#define GPU_CLIENTS             64              /* live clients tracked for cross-client VA & wired memory reclaim */
+#define GPU_RECLAIM_WAIT_MS     50              /* max wait for in-flight retired buffers during VA reclaim */
 static TUNABLE(uint32_t, gGPUKeep, "gpu_keep", 1);      /* boot-arg gpu_keep=0 (a test): none kept; gpu_keep=2: kept ones cleared when given again */
+
+class RedwoodGPUUserClient;
+static RedwoodGPUUserClient * gGPUClients[GPU_CLIENTS];
 
 class RedwoodGPUUserClient : public IOUserClient
 {
 	OSDeclareDefaultStructors(RedwoodGPUUserClient);
 
 	task_t                  fTask;
+	pid_t                   fPid;
+	bool                    fClosed;
 	struct gpu_buffer *     fBuffers;               /* handle n is fBuffers[n - 1] */
 	uint32_t                fNextQueue;
 	uint32_t                fNextBuffer;            /* where the search for a free handle starts: one given back is not the next given */
@@ -637,6 +644,9 @@ class RedwoodGPUUserClient : public IOUserClient
 	uint64_t                fKeptBytes;
 
 	struct gpu_buffer * buffer(uint32_t handle);
+	void enlist(bool in);
+	uint64_t reclaimSpace(uint64_t size);
+	uint64_t reclaimMemory(uint64_t needed);
 	struct gpu_buffer * newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint64_t size, uint32_t flags, uint32_t * handle,
 	    uint64_t shift = 0, uint64_t length = 0);
 	void freeBuffer(struct gpu_buffer * b);
@@ -680,13 +690,21 @@ RedwoodGPUUserClient::start(IOService * provider)
 		return false;
 	}
 	fBuffers = IONewZero(struct gpu_buffer, GPU_BUFFERS);
+	if (fBuffers == NULL) {
+		return false;
+	}
 	{
 		char name[32] = "";
 
-		proc_name(proc_selfpid(), name, sizeof(name));
+		fPid = proc_selfpid();
+		fClosed = false;
+		proc_name(fPid, name, sizeof(name));
 		fYields = strcmp(name, "backboardd") != 0;
 	}
-	return fBuffers != NULL;
+	IOLockLock(gGPULock);
+	enlist(true);
+	IOLockUnlock(gGPULock);
+	return true;
 }
 
 /*
@@ -783,6 +801,8 @@ RedwoodGPUUserClient::clientClose(void)
 {
 	if (fBuffers != NULL) {
 		IOLockLock(gGPULock);
+		fClosed = true;
+		enlist(false);
 		/* what the client had the GPU do last may still be going on, in these buffers */
 		if (redwood_gpu_ready()) {
 			gpuWaitAll(1000);
@@ -810,6 +830,12 @@ RedwoodGPUUserClient::clientClose(void)
 void
 RedwoodGPUUserClient::free(void)
 {
+	if (gGPULock != NULL) {
+		IOLockLock(gGPULock);
+		fClosed = true;
+		enlist(false);
+		IOLockUnlock(gGPULock);
+	}
 	if (fBuffers != NULL) {
 		IODelete(fBuffers, struct gpu_buffer, GPU_BUFFERS);
 		fBuffers = NULL;
@@ -830,6 +856,161 @@ RedwoodGPUUserClient::buffer(uint32_t handle)
 	return &fBuffers[handle - 1];
 }
 
+/* With the lock held: register or unregister this client in gGPUClients for cross-client reclaim. */
+void
+RedwoodGPUUserClient::enlist(bool in)
+{
+	if (in) {
+		int freeSlot = -1;
+
+		for (uint32_t i = 0; i < GPU_CLIENTS; i++) {
+			if (gGPUClients[i] == this) {
+				return;
+			}
+			if (freeSlot < 0 && gGPUClients[i] == NULL) {
+				freeSlot = (int) i;
+			}
+		}
+		if (freeSlot >= 0) {
+			gGPUClients[freeSlot] = this;
+		}
+	} else {
+		for (uint32_t i = 0; i < GPU_CLIENTS; i++) {
+			if (gGPUClients[i] == this) {
+				gGPUClients[i] = NULL;
+			}
+		}
+	}
+}
+
+/*
+ * With the lock held, after redwood_gpu_address(size) found no free span:
+ * Every client shares the single GPU SMMU address space, so kept reuse buffers (fKept[]) and
+ * retired buffers waiting for the GPU (fLeft[]) held by any client are reclaimed across all live
+ * clients before failing. If retired buffers are still in flight, wait up to GPU_RECLAIM_WAIT_MS
+ * (dropping gGPULock during gpuWait; caller reserves VA before claiming a handle slot).
+ */
+uint64_t
+RedwoodGPUUserClient::reclaimSpace(uint64_t size)
+{
+	static uint64_t saidAt;
+	static uint32_t unsaidFound, unsaidRefused;
+	uint64_t began = mach_absolute_time(), elapsed = 0, address = 0, kept = 0, live = 0;
+	uint32_t given = 0, clients = 0;
+
+	for (;;) {
+		uint32_t pending = 0;
+		bool sawSelf = false;
+
+		clients = 0;
+		for (uint32_t i = 0; i <= GPU_CLIENTS; i++) {
+			RedwoodGPUUserClient * c = i < GPU_CLIENTS ? gGPUClients[i] : (sawSelf ? NULL : this);
+
+			if (c == NULL) {
+				continue;
+			}
+			if (c == this) {
+				sawSelf = true;
+			}
+			uint32_t had = c->fLeftCount;
+			c->reap();
+			given += had - c->fLeftCount;
+			for (uint32_t k = 0; k < GPU_KEPT; k++) {
+				if (c->fKept[k].memory != NULL) {
+					kept += c->fKept[k].size;
+					c->dropKept(&c->fKept[k]);
+				}
+			}
+			if (pending == 0 && c->fLeftCount != 0) {
+				pending = c->fLeft[0].fence;
+			}
+			clients++;
+		}
+		if (fClosed || !redwood_gpu_ready()) {
+			return 0;
+		}
+		address = redwood_gpu_address(size);
+		absolutetime_to_nanoseconds(mach_absolute_time() - began, &elapsed);
+		if (address != 0 || pending == 0 || elapsed >= GPU_RECLAIM_WAIT_MS * NSEC_PER_MSEC ||
+		    !gpuWait(pending, GPU_RECLAIM_WAIT_MS - elapsed / NSEC_PER_MSEC)) {
+			break;
+		}
+	}
+	uint64_t since;
+
+	absolutetime_to_nanoseconds(mach_absolute_time() - saidAt, &since);
+	if (saidAt != 0 && since < NSEC_PER_SEC) {
+		unsaidFound += address != 0;
+		unsaidRefused += address == 0;
+		return address;
+	}
+	saidAt = mach_absolute_time();
+	for (uint32_t i = 0; i < GPU_CLIENTS; i++) {
+		if (gGPUClients[i] != NULL) {
+			live += gGPUClients[i]->fBufferBytes;
+		}
+	}
+	IOLog("RedwoodGPU: VA reclaim for %llu KB: %u clients dropped %llu MB kept + %u retired (%llu ms wait, %llu MB live): %s (+%u ok/%u fail)\n",
+	    size >> 10, clients, kept >> 20, given, elapsed / NSEC_PER_MSEC, live >> 20,
+	    address != 0 ? "found" : "refused", unsaidFound, unsaidRefused);
+	unsaidFound = unsaidRefused = 0;
+	for (uint32_t i = 0; address == 0 && i < GPU_CLIENTS; i++) {
+		RedwoodGPUUserClient * c = gGPUClients[i];
+		char name[24] = "";
+
+		if (c == NULL) {
+			continue;
+		}
+		proc_name(c->fPid, name, sizeof(name));
+		IOLog("RedwoodGPU:   client %s[%d]: %llu MB in %u buffers, %u pending\n", name, c->fPid,
+		    c->fBufferBytes >> 20, c->fBufferCount, c->fLeftCount);
+	}
+	return address;
+}
+
+/*
+ * Called without gGPULock held when wired memory allocation in gemNew() fails:
+ * drain fLeft[] and fKept[] across all live clients so wired kernel memory returns to XNU VM.
+ */
+uint64_t
+RedwoodGPUUserClient::reclaimMemory(uint64_t needed)
+{
+	static uint64_t saidAt;
+	uint64_t kept = 0, since;
+	uint32_t given = 0, clients = 0;
+	bool sawSelf = false;
+
+	IOLockLock(gGPULock);
+	for (uint32_t i = 0; i <= GPU_CLIENTS; i++) {
+		RedwoodGPUUserClient * c = i < GPU_CLIENTS ? gGPUClients[i] : (sawSelf ? NULL : this);
+
+		if (c == NULL) {
+			continue;
+		}
+		if (c == this) {
+			sawSelf = true;
+		}
+		uint32_t had = c->fLeftCount;
+		c->reap();
+		given += had - c->fLeftCount;
+		for (uint32_t k = 0; k < GPU_KEPT; k++) {
+			if (c->fKept[k].memory != NULL) {
+				kept += c->fKept[k].size;
+				c->dropKept(&c->fKept[k]);
+			}
+		}
+		clients++;
+	}
+	IOLockUnlock(gGPULock);
+	absolutetime_to_nanoseconds(mach_absolute_time() - saidAt, &since);
+	if (kept > 0 && (saidAt == 0 || since >= NSEC_PER_SEC)) {
+		saidAt = mach_absolute_time();
+		IOLog("RedwoodGPU: mem reclaim for %llu KB: %u clients returned %llu MB kept + %u retired (free %u, wired %u)\n",
+		    needed >> 10, clients, kept >> 20, given, vm_page_free_count, vm_page_wire_count);
+	}
+	return kept;
+}
+
 /*
  * A handle and addresses of the GPU's for `size` bytes of a memory descriptor, from byte `from`
  * of it on (wired memory; both in whole pages). With the lock held; NULL: there is no room.
@@ -840,7 +1021,21 @@ RedwoodGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint
 {
 	struct gpu_buffer * b = NULL;
 	bool mapped = true;
+	uint64_t address = redwood_gpu_address(size);
 
+	if (address == 0) {
+		address = reclaimSpace(size);
+	}
+	if (address == 0) {
+		IOLog("RedwoodGPU: no addresses left for a buffer of %llu bytes\n", size);
+		return NULL;
+	}
+	if (fClosed || fBuffers == NULL || !redwood_gpu_ready()) {
+		if (redwood_gpu_ready()) {
+			redwood_gpu_address_free(address, size);
+		}
+		return NULL;
+	}
 	for (uint32_t n = 0; n < GPU_BUFFERS; n++) {
 		uint32_t i = (fNextBuffer + n) % GPU_BUFFERS;
 
@@ -851,10 +1046,12 @@ RedwoodGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint
 			break;
 		}
 	}
-	if (b == NULL || (b->address = redwood_gpu_address(size)) == 0) {
-		IOLog("RedwoodGPU: no %s left for a buffer of %llu bytes\n", b ? "addresses" : "handles", size);
+	if (b == NULL) {
+		redwood_gpu_address_free(address, size);
+		IOLog("RedwoodGPU: no handles left for a buffer of %llu bytes\n", size);
 		return NULL;
 	}
+	b->address = address;
 	for (uint64_t offset = 0; offset < size && mapped; offset += 4096) {
 		IOByteCount got = 0;
 		addr64_t phys;
@@ -1013,11 +1210,16 @@ RedwoodGPUUserClient::gemNew(struct msm_gem_new * request)
 	 * every allocation of the system's, IOSurfaces' too, failed with KERN_NO_SPACE (g2k4, g2k5: about 1.2 GB of buffers, with
 	 * gigabytes of memory free). The zeroes are pushed out of the cache through a passing kernel mapping.
 	 */
-	memory = IOBufferMemoryDescriptor::inTaskWithOptions(NULL, kIODirectionInOut | kIOMemoryPageable |
-	    (gGPUCached ? 0 : kIOMapWriteCombineCache), (vm_size_t) size, PAGE_SIZE);
-	if (memory != NULL && memory->prepare() != kIOReturnSuccess) {
-		memory->release();
-		memory = NULL;
+	for (int attempt = 0; attempt < 2; attempt++) {
+		memory = IOBufferMemoryDescriptor::inTaskWithOptions(NULL, kIODirectionInOut | kIOMemoryPageable |
+		    (gGPUCached ? 0 : kIOMapWriteCombineCache), (vm_size_t) size, PAGE_SIZE);
+		if (memory != NULL && memory->prepare() != kIOReturnSuccess) {
+			memory->release();
+			memory = NULL;
+		}
+		if (memory != NULL || attempt != 0 || reclaimMemory(size) == 0) {
+			break;
+		}
 	}
 	if (memory != NULL) {
 		IOMemoryMap * passing = memory->map(kIOMapAnywhere | kIOMapDefaultCache);
