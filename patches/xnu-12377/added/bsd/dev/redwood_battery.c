@@ -12,6 +12,7 @@
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
+#include <sys/hakios_rpmh.h>
 #include <sys/redwood_input.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
@@ -186,12 +187,46 @@ usbc_cc_name(int cc)
 	}
 }
 
+static const char *
+usbc_thermal_zone_name(int deci_c)
+{
+	if (deci_c <= -2700) {
+		return "na";
+	}
+	if (deci_c < 100) {
+		return "cold";
+	}
+	if (deci_c < 150) {
+		return "cool";
+	}
+	if (deci_c < 420) {
+		return "normal";
+	}
+	if (deci_c < 450) {
+		return "warm";
+	}
+	return "hot";
+}
+
+static void
+format_deci_c(char *dst, size_t dst_sz, int deci_c)
+{
+	if (deci_c <= -2700) {
+		snprintf(dst, dst_sz, "na");
+		return;
+	}
+	int neg = deci_c < 0;
+	int abs_t = neg ? -deci_c : deci_c;
+	snprintf(dst, dst_sz, "%s%d.%d", neg ? "-" : "", abs_t / 10, abs_t % 10);
+}
+
 static int
 sysctl_nx789j_usbc_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
     struct sysctl_req *req)
 {
-	char buf[384];
-	char tbuf[16];
+	char buf[512];
+	char tbuf[16], btbuf[16];
+	struct hakios_battmgr_telem telem;
 	int online = usbc_online;
 	int vbus_mv = usbc_vbus_mv;
 	int curr_ma = usbc_curr_ma;
@@ -206,22 +241,24 @@ sysctl_nx789j_usbc_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, 
 	int64_t batt_mw = ((int64_t)bmv * (int64_t)bma) / 1000LL;
 	const char *proto = usbc_protocol_name(online, usbc_real_type, usbc_adap_type, usbc_type);
 
-	if (temp_dc <= -2700) {
-		snprintf(tbuf, sizeof(tbuf), "na");
-	} else {
-		int neg = temp_dc < 0;
-		int abs_t = neg ? -temp_dc : temp_dc;
-		snprintf(tbuf, sizeof(tbuf), "%s%d.%d", neg ? "-" : "", abs_t / 10, abs_t % 10);
-	}
+	bzero(&telem, sizeof(telem));
+	telem.raw_batt_deci_c = -2730;
+	telem.chgr_state = -1;
+	hakios_battmgr_telemetry(&telem);
+	format_deci_c(tbuf, sizeof(tbuf), temp_dc);
+	format_deci_c(btbuf, sizeof(btbuf), telem.raw_batt_deci_c);
 	int len = snprintf(buf, sizeof(buf),
 	    "online=%d protocol=%s type=%d adap=%d real=%d vbus_mv=%d curr_ma=%d power_mw=%lld "
 	    "vmax_mv=%d cmax_ma=%d max_w=%lld icl_ma=%d cc=%s typec=%d scope=%d usb_c=%s "
-	    "batt_mv=%d batt_ma=%d batt_mw=%lld soc=%d status=%d from_dsp=%d updates=%llu",
+	    "batt_mv=%d batt_ma=%d batt_mw=%lld soc=%d status=%d from_dsp=%d updates=%llu "
+	    "batt_c=%s tzone=%s chgr=%d notices=%u wakes=%u chgr_wakes=%u ev=%u",
 	    online, proto, usbc_type, usbc_adap_type, usbc_real_type, vbus_mv, curr_ma,
 	    (long long)power_mw, vmax_mv, cmax_ma, (long long)max_w, icl_ma,
 	    usbc_cc_name(usbc_cc_orient), usbc_typec_compliant, usbc_scope, tbuf,
 	    bmv, bma, (long long)batt_mw, battery_soc_percent, battery_charger_action,
-	    battery_source_dsp, (unsigned long long)battery_updates);
+	    battery_source_dsp, (unsigned long long)battery_updates,
+	    btbuf, usbc_thermal_zone_name(telem.raw_batt_deci_c), telem.chgr_state,
+	    telem.notices, telem.wakes, telem.chgr_wakes, telem.event_driven);
 	if (len < 0) {
 		return EINVAL;
 	}

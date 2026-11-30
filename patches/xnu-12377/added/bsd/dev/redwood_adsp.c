@@ -79,6 +79,7 @@
 #include <kern/clock.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <os/atomic_private.h>
@@ -96,6 +97,7 @@
 #include <vm/vm_kern_xnu.h>  /* xnu-12377: KMA_*/kmem_alloc moved to the internal header */
 
 #include "hakios_soc.h"        /* which phone is this: its addresses, from its device tree */
+#include <sys/hakios_rpmh.h>
 #include <sys/redwood_audio.h>
 #include <sys/redwood_input.h>
 
@@ -1022,49 +1024,118 @@ bool hakios_rpmh_regulator(const char *name, uint32_t mv, bool enable, uint32_t 
 bool hakios_rpmh_write(const char *name, uint32_t value);
 
 static LCK_MTX_DECLARE(rpmh_lock, &adsp_lock_group);
+static LCK_MTX_DECLARE(rpmh_req_lock, &adsp_lock_group);
 
-bool
-hakios_rpmh_regulator(const char *name, uint32_t mv, bool enable, uint32_t mode)
+#define CMD_DB_HW_ARC           3u
+#define CMD_DB_HW_BCM           5u
+#define RPMH_REQUESTS           32u
+#define BCM_VOTE_MASK           0x3fffu
+#define BCM_CMD_COMMIT          (1u << 30)
+#define BCM_CMD_VALID           (1u << 29)
+#define BCM_VOTE_X_SHIFT        14u
+
+static struct rpmh_request {
+	uint32_t addr;                          /* 0: free */
+	bool     keepalive;
+	uint32_t level[HAKIOS_RPMH_CLIENTS];    /* ARC per-client requested level */
+	uint32_t x[HAKIOS_RPMH_CLIENTS];        /* BCM per-client average (VOTE_X) */
+	uint32_t y[HAKIOS_RPMH_CLIENTS];        /* BCM per-client peak (VOTE_Y) */
+} rpmh_requests[RPMH_REQUESTS];
+
+/* Ensure cmd_db is mapped and look up resource metadata (lock-free after first map). */
+static uint32_t
+cmd_db_lookup_entry(const char *name, uint32_t *slave_id_out, const uint8_t **aux_data, uint32_t *aux_len)
 {
-	uint32_t address = 0, offsets[3], values[3], n = 0, done = 0;
 	char id[8] = { 0 };
-	uint64_t began;
 
-	if (cmd_db == NULL) {
-		const struct hakios_soc_facts *soc = hakios_soc_facts();
-		if (soc != NULL && soc->cmd_db_phys != 0 && soc->rsc_phys != 0) {
-			cmd_db_phys = soc->cmd_db_phys;
-			if (rsc.base == 0) {
-				rsc.phys = soc->rsc_phys;
+	if (name == NULL || name[0] == '\0') {
+		return 0;
+	}
+	if (os_atomic_load(&cmd_db, acquire) == NULL) {
+		lck_mtx_lock(&rpmh_lock);
+		if (cmd_db == NULL) {
+			const struct hakios_soc_facts *soc = hakios_soc_facts();
+			if (soc != NULL && soc->cmd_db_phys != 0 && soc->rsc_phys != 0) {
+				cmd_db_phys = soc->cmd_db_phys;
+				if (rsc.base == 0) {
+					rsc.phys = soc->rsc_phys;
+				}
+				if (soc->rsc_phys == 0x16520000UL || soc->adsp_memory != 0) {
+					dada = true;
+				}
 			}
-			if (soc->rsc_phys == 0x16520000UL || soc->adsp_memory != 0) {
-				dada = true;
-			}
+			const struct cmd_db_header *mapped = (const struct cmd_db_header *)ml_io_map_unmappable(
+			    CMD_DB_PHYS, CMD_DB_SIZE, VM_WIMG_WCOMB);
+			os_atomic_store(&cmd_db, mapped, release);
 		}
-		cmd_db = (const struct cmd_db_header *)ml_io_map_unmappable(CMD_DB_PHYS, CMD_DB_SIZE, VM_WIMG_WCOMB);
+		lck_mtx_unlock(&rpmh_lock);
 	}
-	if (!(cmd_db->magic[0] == 0xdb && cmd_db->magic[1] == 0x30 && cmd_db->magic[2] == 0x03 && cmd_db->magic[3] == 0x0c)) {
-		return false;
+	const struct cmd_db_header *db = os_atomic_load(&cmd_db, acquire);
+	if (db == NULL || !(db->magic[0] == 0xdb && db->magic[1] == 0x30 && db->magic[2] == 0x03 && db->magic[3] == 0x0c)) {
+		return 0;
 	}
-	memcpy(id, name, MIN(strlen(name), sizeof(id)));  /* (8 characters, not NUL-terminated: "mmcx.lvl") */
-	for (unsigned s = 0; s < 8 && address == 0; s++) {
-		const struct cmd_db_slave *slave = &cmd_db->slave[s];
-		const struct cmd_db_entry *entry = (const struct cmd_db_entry *)(cmd_db->data + slave->header_offset);
+	memcpy(id, name, MIN(strlen(name), sizeof(id)));
+	for (unsigned s = 0; s < 8; s++) {
+		const struct cmd_db_slave *slave = &db->slave[s];
+		const struct cmd_db_entry *entry = (const struct cmd_db_entry *)(db->data + slave->header_offset);
 
 		if (slave->id == 0 || slave->count > 512) {
 			continue;
 		}
 		for (unsigned i = 0; i < slave->count; i++) {
 			if (memcmp(entry[i].id, id, sizeof(id)) == 0) {
-				address = entry[i].address;
-				break;
+				if (slave_id_out != NULL) {
+					*slave_id_out = slave->id;
+				}
+				if (aux_data != NULL || aux_len != NULL) {
+					if ((unsigned)slave->data_offset + entry[i].offset + entry[i].length <= CMD_DB_SIZE - 0x1000) {
+						if (aux_data != NULL) {
+							*aux_data = db->data + slave->data_offset + entry[i].offset;
+						}
+						if (aux_len != NULL) {
+							*aux_len = entry[i].length;
+						}
+					} else {
+						if (aux_data != NULL) {
+							*aux_data = NULL;
+						}
+						if (aux_len != NULL) {
+							*aux_len = 0;
+						}
+					}
+				}
+				return entry[i].address;
 			}
 		}
 	}
-	if (address == 0) {
-		printf("rpmh: no \"%s\" in the command database\n", name);
-		return false;
+	return 0;
+}
+
+static struct rpmh_request *
+rpmh_request_of(uint32_t addr)
+{
+	struct rpmh_request *spare = NULL;
+
+	for (unsigned i = 0; i < RPMH_REQUESTS; i++) {
+		if (rpmh_requests[i].addr == addr) {
+			return &rpmh_requests[i];
+		}
+		if (rpmh_requests[i].addr == 0 && spare == NULL) {
+			spare = &rpmh_requests[i];
+		}
 	}
+	if (spare != NULL) {
+		spare->addr = addr;
+	}
+	return spare;
+}
+
+static bool
+hakios_rpmh_send_raw(const char *name, uint32_t address, uint32_t mv, bool enable, uint32_t mode)
+{
+	uint32_t offsets[3], values[3], n = 0, done = 0;
+	uint64_t began;
+
 	if (mode == 0xffffffffu) {              /* (hakios_rpmh_write: one raw value at +0) */
 		offsets[n] = 0; values[n++] = mv;
 		goto send;
@@ -1120,7 +1191,8 @@ send:
 		wr(rsc.base + RSC_TCS_BASE, irq_enable);
 	}
 	lck_mtx_unlock(&rpmh_lock);
-	if (!done || mode != 0xffffffffu || (strcmp(name, "MC0") != 0 && strcmp(name, "SH0") != 0)) {
+	if (!done || mode != 0xffffffffu || (strcmp(name, "MC0") != 0 && strcmp(name, "SH0") != 0 &&
+	    strcmp(name, "SN0") != 0 && strcmp(name, "SN2") != 0 && strcmp(name, "SH1") != 0 && strcmp(name, "CN0") != 0)) {
 		printf("rpmh: %s (%#x): %u mV, %s, mode %u: %s\n", name, address, mv, enable ? "on" : "off", mode,
 		    done ? "done" : "NOT DONE");
 	}
@@ -1128,27 +1200,140 @@ send:
 }
 
 bool
+hakios_rpmh_regulator(const char *name, uint32_t mv, bool enable, uint32_t mode)
+{
+	uint32_t address = cmd_db_lookup_entry(name, NULL, NULL, NULL);
+
+	if (address == 0) {
+		printf("rpmh: no \"%s\" in the command database\n", name ? name : "(null)");
+		return false;
+	}
+	return hakios_rpmh_send_raw(name, address, mv, enable, mode);
+}
+
+bool
+hakios_rpmh_arc_request(uint32_t client, const char *name, uint32_t min_level)
+{
+	const uint8_t *data = NULL;
+	uint32_t len = 0, addr, level = 0, selector = 0;
+	struct rpmh_request *r;
+	bool matched = false, ok = false;
+
+	if (client >= HAKIOS_RPMH_CLIENTS) {
+		return false;
+	}
+	addr = cmd_db_lookup_entry(name, NULL, &data, &len);
+	if (addr == 0 || data == NULL || len < 2u) {
+		return false;
+	}
+	lck_mtx_lock(&rpmh_req_lock);
+	r = rpmh_request_of(addr);
+	if (r != NULL) {
+		r->level[client] = min_level;
+		for (unsigned c = 0; c < HAKIOS_RPMH_CLIENTS; c++) {
+			level = r->level[c] > level ? r->level[c] : level;
+		}
+		if (level == 0) {
+			matched = true;
+		}
+		for (unsigned i = 0; level != 0 && i < len / 2u && i < 16u; i++) {
+			uint32_t lv = (uint32_t)(data[2u * i] | ((uint32_t)data[2u * i + 1u] << 8));
+			if (lv >= level) {
+				selector = i;
+				matched = true;
+				break;
+			}
+		}
+		ok = matched && hakios_rpmh_send_raw(name, addr, selector, false, 0xffffffffu);
+	}
+	lck_mtx_unlock(&rpmh_req_lock);
+	return ok;
+}
+
+bool
+hakios_rpmh_bcm_request(uint32_t client, const char *name, uint32_t vote_x, uint32_t vote_y, bool keepalive)
+{
+	uint32_t addr, x = 0, y = 0, cmd;
+	struct rpmh_request *r;
+	bool ok = false;
+
+	if (client >= HAKIOS_RPMH_CLIENTS) {
+		return false;
+	}
+	addr = cmd_db_lookup_entry(name, NULL, NULL, NULL);
+	if (addr == 0) {
+		return false;
+	}
+	lck_mtx_lock(&rpmh_req_lock);
+	r = rpmh_request_of(addr);
+	if (r != NULL) {
+		r->x[client] = vote_x > BCM_VOTE_MASK ? BCM_VOTE_MASK : vote_x;
+		r->y[client] = vote_y > BCM_VOTE_MASK ? BCM_VOTE_MASK : vote_y;
+		r->keepalive = r->keepalive || keepalive;
+		for (unsigned c = 0; c < HAKIOS_RPMH_CLIENTS; c++) {
+			x += r->x[c];
+			y = r->y[c] > y ? r->y[c] : y;
+		}
+		x = x > BCM_VOTE_MASK ? BCM_VOTE_MASK : x;
+		if (x == 0 && y == 0 && r->keepalive) {
+			x = y = 1u;
+		}
+		cmd = BCM_CMD_COMMIT | ((x | y) != 0 ? BCM_CMD_VALID : 0u) | (x << BCM_VOTE_X_SHIFT) | y;
+		ok = hakios_rpmh_send_raw(name, addr, cmd, false, 0xffffffffu);
+	}
+	lck_mtx_unlock(&rpmh_req_lock);
+	return ok;
+}
+
+uint32_t
+hakios_rpmh_bcm_kbps(const char *name, uint64_t kbps, uint32_t divisor)
+{
+	const uint8_t *data = NULL;
+	uint32_t len = 0, unit, width;
+	uint64_t v;
+
+	if (kbps == 0 || cmd_db_lookup_entry(name, NULL, &data, &len) == 0 || data == NULL || len < 8u) {
+		return 0;
+	}
+	unit = (uint32_t)data[0] | ((uint32_t)data[1] << 8) | ((uint32_t)data[2] << 16) | ((uint32_t)data[3] << 24);
+	width = (uint32_t)data[4] | ((uint32_t)data[5] << 8);
+	if (unit == 0) {
+		return 0;
+	}
+	v = divisor != 0 ? kbps * width : kbps;
+	v = divisor == 0 ? v : (v < divisor ? 1u : v / divisor);
+	v *= 1000u;
+	v = v < unit ? 1u : v / unit;
+	return v > BCM_VOTE_MASK ? BCM_VOTE_MASK : (uint32_t)v;
+}
+
+bool
 hakios_rpmh_write(const char *name, uint32_t value)
 {
-	return hakios_rpmh_regulator(name, value, false, 0xffffffffu);
+	uint32_t slave_id = 0, addr;
+
+	addr = cmd_db_lookup_entry(name, &slave_id, NULL, NULL);
+	if (addr == 0) {
+		printf("rpmh: no \"%s\" in the command database\n", name ? name : "(null)");
+		return false;
+	}
+	if (slave_id == CMD_DB_HW_BCM) {
+		bool valid = (value & BCM_CMD_VALID) != 0;
+		uint32_t x = valid ? ((value >> BCM_VOTE_X_SHIFT) & BCM_VOTE_MASK) : 0u;
+		uint32_t y = valid ? (value & BCM_VOTE_MASK) : 0u;
+		return hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_LEGACY, name, x, y, false);
+	}
+	return hakios_rpmh_send_raw(name, addr, value, false, 0xffffffffu);
 }
 
 /*
- * A rail by level ("cx.lvl", 256 for nominal), as Linux's rpmhpd asks for one: the position, in the command database's
- * list of the rail's levels, of the first at or above the level wanted. True: RPMh said done.
+ * A rail by level ("cx.lvl", 256 for nominal), as Linux's rpmhpd asks for one: aggregated over
+ * all APPS DRV2 clients via hakios_rpmh_arc_request().
  */
-bool hakios_rpmh_level(const char *name, uint32_t level);
-
 bool
 hakios_rpmh_level(const char *name, uint32_t level)
 {
-	uint32_t address = 0;
-	int position = rail_position(name, level, &address);
-
-	if (position < 0 || address == 0) {
-		return false;
-	}
-	return hakios_rpmh_write(name, (uint32_t)position);
+	return hakios_rpmh_arc_request(HAKIOS_RPMH_CLIENT_LEGACY, name, level);
 }
 
 /* ---- step 1: the shared memory --------------------------------------------------------------------- */
@@ -2272,7 +2457,7 @@ struct glink_packet {
  * carries APR, the audio services' own protocol (below; Android's apr_tal_rpmsg.c asks for no
  * particular intents: what the DSP sends there is a few hundred bytes, up to a few kilobytes).
  */
-enum { CHANNEL_QRTR, CHANNEL_APR, CHANNEL_PMIC, CHANNELS };
+enum { CHANNEL_QRTR, CHANNEL_APR, CHANNEL_PMIC, CHANNEL_FASTRPC, CHANNELS };
 
 struct glink_channel {
 	const char *name;
@@ -2322,6 +2507,8 @@ static struct glink_edge glink = {
 		[CHANNEL_APR] = { .name = "apr_audio_svc", .ours = 2, .intents = { { 0x200, 8 }, { 0x1000, 4 }, { 0x2000, 2 } } },
 		/* the battery manager's (battmgr below): answers of a few dozen bytes, a name of 128 */
 		[CHANNEL_PMIC] = { .name = "PMIC_RTR_ADSP_APPS", .ours = 3, .intents = { { 0x200, 6 }, { 0x1000, 2 }, { 0, 0 } } },
+		/* FastRPC (sensorspd reverse-RPC registry loader): 16-byte invoke responses */
+		[CHANNEL_FASTRPC] = { .name = "fastrpcglink-apps-dsp", .ours = 4, .intents = { { 0x100, 16 }, { 0, 0 }, { 0, 0 } } },
 	},
 };
 
@@ -2776,6 +2963,28 @@ static struct {
 	bool there;
 } qrtr_servers[64];
 static uint32_t qrtr_peer, qrtr_in, qrtr_out, qrtr_hellos, qrtr_lookups;
+static LCK_MTX_DECLARE(qrtr_srv_lock, &adsp_lock_group);
+typedef void (*redwood_adsp_qrtr_rx_t)(uint32_t from_node, uint32_t from_port, uint32_t to_port,
+    const uint8_t *data, uint32_t length);
+static uint32_t qrtr_rx_port;
+static redwood_adsp_qrtr_rx_t qrtr_rx_cb;
+typedef void (*redwood_adsp_fastrpc_rx_t)(const uint8_t *data, uint32_t length);
+static redwood_adsp_fastrpc_rx_t fastrpc_rx_cb;
+
+extern bool redwood_adsp_qrtr_find(uint32_t service, uint32_t *node_out, uint32_t *port_out);
+extern int  redwood_adsp_qrtr_send(uint32_t from_port, uint32_t to_node, uint32_t to_port,
+    const void *data, uint32_t length);
+extern int  redwood_adsp_qrtr_del_client(uint32_t local_port);
+extern void redwood_adsp_qrtr_set_rx(uint32_t local_port, redwood_adsp_qrtr_rx_t cb);
+
+extern bool redwood_adsp_fastrpc_is_open(void);
+extern int  redwood_adsp_fastrpc_send(const void *data, uint32_t length);
+extern void redwood_adsp_fastrpc_set_rx(redwood_adsp_fastrpc_rx_t cb);
+
+extern void redwood_sensors_adsp_up(void) __attribute__((weak));
+extern void redwood_sensors_adsp_down(void) __attribute__((weak));
+extern void redwood_sensors_quiesce(void) __attribute__((weak));
+extern void redwood_sensors_service_event(bool arrived, uint32_t node, uint32_t port) __attribute__((weak));
 
 /* a datagram from our node on an edge's IPCRTR (the audio DSP's: qrtr_out_packet(); the modem's: mpss_qrtr_out()) */
 static int
@@ -2812,6 +3021,88 @@ qrtr_out_packet(uint32_t type, uint32_t from_port, uint32_t to_node, uint32_t to
 	return error;
 }
 
+bool
+redwood_adsp_qrtr_find(uint32_t service, uint32_t *node_out, uint32_t *port_out)
+{
+	bool hit = false;
+
+	lck_mtx_lock(&qrtr_srv_lock);
+	for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
+		if (qrtr_servers[i].there && qrtr_servers[i].service == service) {
+			if (node_out != NULL) {
+				*node_out = qrtr_servers[i].node;
+			}
+			if (port_out != NULL) {
+				*port_out = qrtr_servers[i].port;
+			}
+			hit = true;
+			break;
+		}
+	}
+	lck_mtx_unlock(&qrtr_srv_lock);
+	return hit;
+}
+
+int
+redwood_adsp_qrtr_send(uint32_t from_port, uint32_t to_node, uint32_t to_port, const void *data, uint32_t length)
+{
+	if (data == NULL || length == 0 || length > 4096) {
+		return EINVAL;
+	}
+	if (!glink.up || !glink.channel[CHANNEL_QRTR].open) {
+		return ENOTCONN;
+	}
+	return qrtr_out_packet(QRTR_DATA, from_port, to_node, to_port, data, length);
+}
+
+int
+redwood_adsp_qrtr_del_client(uint32_t local_port)
+{
+	struct qrtr_control del = { .command = QRTR_DEL_CLIENT, .words = { QRTR_US, local_port } };
+
+	if (!glink.up || !glink.channel[CHANNEL_QRTR].open || qrtr_peer == 0) {
+		return ENOTCONN;
+	}
+	return qrtr_out_packet(QRTR_DEL_CLIENT, QRTR_CONTROL, qrtr_peer, QRTR_CONTROL, &del, sizeof(del));
+}
+
+/* Lock-free atomic registration so panic quiesce can detach safely with interrupts off. */
+void
+redwood_adsp_qrtr_set_rx(uint32_t local_port, redwood_adsp_qrtr_rx_t cb)
+{
+	if (cb == NULL) {
+		__atomic_store_n(&qrtr_rx_cb, (redwood_adsp_qrtr_rx_t)NULL, __ATOMIC_RELEASE);
+		__atomic_store_n(&qrtr_rx_port, 0u, __ATOMIC_RELEASE);
+	} else {
+		__atomic_store_n(&qrtr_rx_port, local_port, __ATOMIC_RELEASE);
+		__atomic_store_n(&qrtr_rx_cb, cb, __ATOMIC_RELEASE);
+	}
+}
+
+bool
+redwood_adsp_fastrpc_is_open(void)
+{
+	return glink.up && glink.channel[CHANNEL_FASTRPC].open;
+}
+
+int
+redwood_adsp_fastrpc_send(const void *data, uint32_t length)
+{
+	if (data == NULL || length == 0 || length > 256) {
+		return EINVAL;
+	}
+	if (!glink.up || !glink.channel[CHANNEL_FASTRPC].open) {
+		return ENOTCONN;
+	}
+	return glink_send(&glink, &glink.channel[CHANNEL_FASTRPC], data, length);
+}
+
+void
+redwood_adsp_fastrpc_set_rx(redwood_adsp_fastrpc_rx_t cb)
+{
+	__atomic_store_n(&fastrpc_rx_cb, cb, __ATOMIC_RELEASE);
+}
+
 static void
 qrtr_control(const struct qrtr_header *header, const struct qrtr_control *control)
 {
@@ -2827,6 +3118,7 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 		printf("adsp: qrtr: HELLO FROM NODE %u; ours to it: %s\n", header->from_node, error == 0 ? "SENT" : "NOT SENT");
 		break;
 	case QRTR_NEW_SERVER:
+		lck_mtx_lock(&qrtr_srv_lock);
 		for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
 			if (qrtr_servers[i].there && qrtr_servers[i].node == control->words[2] && qrtr_servers[i].port == control->words[3]) {
 				found = (int)i;
@@ -2843,15 +3135,24 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 			qrtr_servers[found].node = control->words[2];
 			qrtr_servers[found].port = control->words[3];
 		}
+		lck_mtx_unlock(&qrtr_srv_lock);
 		printf("adsp: qrtr: a service: %u (%#x), version %u, instance %u, at node %u port %u\n", control->words[0],
 		    control->words[0], control->words[1] & 0xff, control->words[1] >> 8, control->words[2], control->words[3]);
+		if (control->words[0] == 400u && redwood_sensors_service_event != NULL) {
+			redwood_sensors_service_event(true, control->words[2], control->words[3]);
+		}
 		break;
 	case QRTR_DEL_SERVER:
 		printf("adsp: qrtr: service %u at node %u port %u has gone\n", control->words[0], control->words[2], control->words[3]);
+		lck_mtx_lock(&qrtr_srv_lock);
 		for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
 			if (qrtr_servers[i].there && qrtr_servers[i].node == control->words[2] && qrtr_servers[i].port == control->words[3]) {
 				qrtr_servers[i].there = false;
 			}
+		}
+		lck_mtx_unlock(&qrtr_srv_lock);
+		if (control->words[0] == 400u && redwood_sensors_service_event != NULL) {
+			redwood_sensors_service_event(false, 0, 0);
 		}
 		break;
 	case QRTR_NEW_LOOKUP:
@@ -2863,7 +3164,12 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 		break;
 	case QRTR_BYE:
 		printf("adsp: qrtr: BYE from node %u\n", header->from_node);
+		lck_mtx_lock(&qrtr_srv_lock);
 		bzero(qrtr_servers, sizeof(qrtr_servers));
+		lck_mtx_unlock(&qrtr_srv_lock);
+		if (redwood_sensors_service_event != NULL) {
+			redwood_sensors_service_event(false, 0, 0);
+		}
 		break;
 	default:
 		break;
@@ -2933,6 +3239,15 @@ qrtr_input(const uint8_t *data, uint32_t length)
 		memcpy(&control, data + at, header.size < sizeof(control) ? header.size : sizeof(control));
 		qrtr_control(&header, &control);
 		return;
+	}
+	{
+		redwood_adsp_qrtr_rx_t rx = __atomic_load_n(&qrtr_rx_cb, __ATOMIC_ACQUIRE);
+		uint32_t rx_port = __atomic_load_n(&qrtr_rx_port, __ATOMIC_ACQUIRE);
+
+		if (header.type == QRTR_DATA && rx != NULL && header.to_port == rx_port) {
+			rx(header.from_node, header.from_port, header.to_port, data + at, header.size);
+			return;
+		}
 	}
 	printf("adsp: qrtr: a datagram of %u bytes from node %u port %u to our port %u: nobody here listens there\n", header.size,
 	    header.from_node, header.from_port, header.to_port);
@@ -3384,12 +3699,210 @@ struct battmgr_message {
 	uint32_t words[3];                      /* asked: battery, property, value; answered: property, value, result */
 };
 
+static LCK_MTX_DECLARE(battmgr_lock, &adsp_lock_group);
+
+/*
+ * Event-driven timing (aligned with upstream f4b54ce5):
+ *   - BATTMGR_IDLE_MS:   steady-state poll period (5 s) when no event arrives
+ *   - BATTMGR_SOON_MS:   1 s follow-up after any plug/unplug/protocol/PD transition or early wake
+ *   - BATTMGR_GAP_MS:    250 ms minimum gap between consecutive samples to debounce notice storms
+ *   - BATTMGR_CHGR_MS:   500 ms read-only SPMI PMIH010X CHGR observer fallback check
+ */
+#define BATTMGR_IDLE_MS         5000u
+#define BATTMGR_SOON_MS         1000u
+#define BATTMGR_GAP_MS          250u
+#define BATTMGR_CHGR_MS         500u
+
+/* SM8750 SPMI Arbiter v7 read-only observer for PMIH010X CHGR (PPID 0x726, reg 0x06 CHGR_STATUS_1) */
+#define BATTMGR_SPMI_CORE_PHYS  0x0c400000UL
+#define BATTMGR_SPMI_CORE_SIZE  0x3000UL
+#define BATTMGR_SPMI_OBS_PHYS   0x0c440000UL
+#define BATTMGR_SPMI_OBS_SIZE   0x80000UL
+#define BATTMGR_SPMI_CHGR_PPID  0x726u
+#define BATTMGR_SPMI_CHGR_ST1   0x06u
+#define BATTMGR_SPMI_CHGR_MASK  0x07u
+
 static struct {
 	volatile uint32_t answers, notices;
 	uint32_t opcode, property, value, result, length, seq;
 	bool wanted;
 	volatile bool runs;
-} battmgr;
+	/* Event-driven wake & read-only thermal/charger telemetry (protected by battmgr_lock) */
+	bool notified;
+	uint32_t wakes, chgr_wakes;
+	uint32_t notice_op, notice_id, notice_val;
+	int32_t raw_batt_deci_c;
+	int32_t chgr_state;
+	uint32_t event_driven;
+	/* Strictly read-only SPMI observer channel for PMIH010X CHGR (never writes) */
+	bool chgr_probed, chgr_found;
+	uint16_t chgr_apid;
+	vm_offset_t chgr_obs_chnl;
+} battmgr = {
+	.raw_batt_deci_c = -2730,
+	.chgr_state = -1,
+};
+
+void
+hakios_battmgr_telemetry(struct hakios_battmgr_telem *out)
+{
+	if (out == NULL) {
+		return;
+	}
+	lck_mtx_lock(&battmgr_lock);
+	out->raw_batt_deci_c = battmgr.raw_batt_deci_c;
+	out->chgr_state = battmgr.chgr_state;
+	out->notices = battmgr.notices;
+	out->wakes = battmgr.wakes;
+	out->chgr_wakes = battmgr.chgr_wakes;
+	out->last_notice_op = battmgr.notice_op;
+	out->last_notice_id = battmgr.notice_id;
+	out->event_driven = battmgr.event_driven;
+	lck_mtx_unlock(&battmgr_lock);
+}
+
+static void
+battmgr_chgr_probe_ro(void)
+{
+	if (battmgr.chgr_probed) {
+		return;
+	}
+	battmgr.chgr_probed = true;
+	if (!hakios_soc_is_sm8750()) {
+		return;
+	}
+	vm_offset_t core = ml_io_map(BATTMGR_SPMI_CORE_PHYS, BATTMGR_SPMI_CORE_SIZE);
+	vm_offset_t obs = ml_io_map(BATTMGR_SPMI_OBS_PHYS, BATTMGR_SPMI_OBS_SIZE);
+	if (core == 0 || obs == 0) {
+		return;
+	}
+	uint32_t ver = rd(core + 0x000);
+	if ((ver & 0xf0000000u) < 0x70000000u) {
+		return;
+	}
+	for (uint32_t n = 0; n < 1024u; n++) {
+		uint32_t map = rd(core + 0x2000UL + 4UL * n);
+		uint16_t ppid = (uint16_t)((map >> 8) & 0xfffu);
+		if (map != 0 && ppid == BATTMGR_SPMI_CHGR_PPID) {
+			battmgr.chgr_apid = (uint16_t)n;
+			battmgr.chgr_obs_chnl = obs + 0x20UL * n;       /* ARB_SYSTEM = 0 */
+			battmgr.chgr_found = true;
+		}
+	}
+	if (battmgr.chgr_found) {
+		tell("adsp: battmgr: found PMIH010X CHGR at channel %u (ppid %#05x, read-only observer)\n",
+		    battmgr.chgr_apid, BATTMGR_SPMI_CHGR_PPID);
+	}
+}
+
+/* Strictly read-only 1-byte SPMI observer read of CHGR_STATUS_1 (0x06); zero PMIC writes. */
+static bool
+battmgr_chgr_read_status_ro(uint8_t *val_out)
+{
+	if (!battmgr.chgr_found || battmgr.chgr_obs_chnl == 0 || leaving) {
+		return false;
+	}
+	vm_offset_t ch = battmgr.chgr_obs_chnl;
+	bool ok = false;
+	uint32_t data0 = 0;
+
+	redwood_spmi_lock();
+	uint64_t t0 = now_us();
+	while (now_us() - t0 < 2000u) {
+		uint32_t st = rd(ch + 0x08);
+		if (st == 0 || (st & 0x0fu) != 0) {
+			break;
+		}
+		sleep_us(1);
+	}
+	/* Extended register read long (1u << 27), reg 0x06, count-1 = 0 */
+	wr(ch + 0x00, (1u << 27) | ((uint32_t)BATTMGR_SPMI_CHGR_ST1 << 4));
+	t0 = now_us();
+	uint32_t st = 0;
+	while (now_us() - t0 < 2000u) {
+		st = rd(ch + 0x08);
+		if ((st & 0x01u) != 0) {
+			break;
+		}
+		sleep_us(5);
+	}
+	if ((st & 0x0fu) == 0x01u) {
+		data0 = rd(ch + 0x18);
+		ok = true;
+	}
+	redwood_spmi_unlock();
+	if (ok && val_out != NULL) {
+		*val_out = (uint8_t)(data0 & 0xffu);
+	}
+	return ok;
+}
+
+static bool
+battmgr_wait(uint32_t interval_ms)
+{
+	static int chgr_was = -1;
+	uint64_t due = 0;
+
+	clock_interval_to_deadline(interval_ms, NSEC_PER_MSEC, &due);
+	/* Minimum gap so notice bursts never saturate GLINK / ADSP */
+	for (unsigned ms = 0; ms < BATTMGR_GAP_MS && battmgr.wanted && glink.up; ms += 25u) {
+		sleep_ms(25u);
+	}
+	for (;;) {
+		if (!battmgr.wanted || !glink.up || !glink.channel[CHANNEL_PMIC].open) {
+			return false;
+		}
+		uint64_t until = due;
+		if (battmgr.chgr_found) {
+			uint64_t slice = 0;
+			clock_interval_to_deadline(BATTMGR_CHGR_MS, NSEC_PER_MSEC, &slice);
+			if (slice < until) {
+				until = slice;
+			}
+		}
+		lck_mtx_lock(&battmgr_lock);
+		if (!battmgr.notified && battmgr.wanted && glink.up && mach_absolute_time() < until) {
+			(void)lck_mtx_sleep_deadline(&battmgr_lock, LCK_SLEEP_DEFAULT,
+			    (event_t)&battmgr.notified, THREAD_UNINT, until);
+		}
+		bool notified = battmgr.notified;
+		battmgr.notified = false;
+		uint32_t notices = battmgr.notices;
+		uint32_t nop = battmgr.notice_op;
+		uint32_t nid = battmgr.notice_id;
+		uint32_t wakes = notified ? ++battmgr.wakes : battmgr.wakes;
+		lck_mtx_unlock(&battmgr_lock);
+
+		if (!battmgr.wanted || !glink.up) {
+			return false;
+		}
+		if (notified) {
+			if (wakes <= 12u || (wakes % 20u) == 0u) {
+				tell("adsp: battmgr: DSP notice op=%#x id=%#x (notices=%u wakes=%u), sampling now\n",
+				    nop, nid, notices, wakes);
+			}
+			return true;
+		}
+		uint8_t st1 = 0;
+		if (battmgr_chgr_read_status_ro(&st1)) {
+			int cur = (int)(st1 & BATTMGR_SPMI_CHGR_MASK);
+			int prev = chgr_was;
+			chgr_was = cur;
+			lck_mtx_lock(&battmgr_lock);
+			battmgr.chgr_state = cur;
+			uint32_t cw = (prev >= 0 && cur != prev) ? ++battmgr.chgr_wakes : battmgr.chgr_wakes;
+			lck_mtx_unlock(&battmgr_lock);
+			if (prev >= 0 && cur != prev) {
+				tell("adsp: battmgr: PMIH010X CHGR state %d -> %d (chgr_wakes=%u), sampling now\n",
+				    prev, cur, cw);
+				return true;
+			}
+		}
+		if (mach_absolute_time() >= due) {
+			return false;
+		}
+	}
+}
 
 static void
 battmgr_input(const uint8_t *data, uint32_t length)
@@ -3404,7 +3917,15 @@ battmgr_input(const uint8_t *data, uint32_t length)
 		return;
 	}
 	if (m.type == BATTMGR_NOTICE) {
-		if (battmgr.notices++ < 8) {
+		lck_mtx_lock(&battmgr_lock);
+		uint32_t n = battmgr.notices++;
+		battmgr.notice_op = m.opcode;
+		battmgr.notice_id = m.words[0];
+		battmgr.notice_val = m.words[1];
+		battmgr.notified = true;
+		thread_wakeup((event_t)&battmgr.notified);
+		lck_mtx_unlock(&battmgr_lock);
+		if (n < 8u) {
 			tell("adsp: battmgr: < a notice, opcode %#x, %u bytes (%#x %#x %#x)\n", m.opcode, length, m.words[0], m.words[1],
 			    m.words[2]);
 		}
@@ -3745,6 +4266,13 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 			sleep_ms(50);
 		}
 	}
+		battmgr_chgr_probe_ro();
+		lck_mtx_lock(&battmgr_lock);
+		battmgr.event_driven = 1u;
+		lck_mtx_unlock(&battmgr_lock);
+		bool woken = false, battmgr_soon = false;
+		int32_t prev_ext = -1, prev_status = -1;
+		uint32_t prev_real_type = 0, prev_vmax = 0, prev_cmax = 0;
 	for (unsigned round = 0; !xiaomi_mca && battmgr.wanted && glink.up && glink.channel[CHANNEL_PMIC].open; round++) {
 		struct redwood_battery_state b = { .size = sizeof(b) };
 		uint32_t capacity = 0, status = 0, present = 0, volt = 0, curr = 0, temp = 0, usb = 0;
@@ -3766,9 +4294,9 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 			uint32_t cap = 35;
 			/* (what may be missing without harm, and the capacities and the cycles only now and then: they hardly change) */
 			(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_COUNTER - off, &charge);
+			bool usb_volt_ok = battmgr_get(BATTMGR_USB_GET, USB_VOLT_NOW, &usb_volt);
 			if (usb) {
 				(void)battmgr_get(BATTMGR_USB_GET, USB_TYPE, &usb_type);
-				(void)battmgr_get(BATTMGR_USB_GET, USB_VOLT_NOW, &usb_volt);
 				(void)battmgr_get(BATTMGR_USB_GET, USB_VOLT_MAX, &usb_volt_max);
 				(void)battmgr_get(BATTMGR_USB_GET, USB_CURR_NOW, &usb_curr);
 				(void)battmgr_get(BATTMGR_USB_GET, USB_CURR_MAX, &usb_curr_max);
@@ -3782,18 +4310,32 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 					usb_scope = (int32_t)opt_val;
 				}
 			}
+			/* Immediate unplug detection: VBUS collapsed (<3.8 V) with no active protocol or USB_ONLINE=0 */
+			bool ext_now = (usb != 0) && !(usb_volt_ok && usb_volt < 3800000u && usb_real_type == 0u && usb_adap_type == 0u);
+			if (!ext_now) {
+				usb_type = usb_volt = usb_volt_max = usb_curr = usb_curr_max = usb_icl = 0;
+				usb_adap_type = usb_real_type = 0;
+				if (status == 1u && (int32_t)curr < 0) {
+					status = 2u;    /* POWER_SUPPLY_STATUS_DISCHARGING */
+				}
+			}
 			if (battmgr_get(BATTMGR_USB_GET, USB_TEMP, &opt_val)) {
 				usb_temp_deci_c = (int32_t)opt_val;
 			}
 			if (battmgr_get(BATTMGR_BATTERY_GET, BATT_TYPEC_CC_ORIENT, &opt_val)) {
 				typec_cc_orient = (int32_t)opt_val;
 			}
-			battmgr_input_limit(usb_icl, usb_volt, usb != 0);
+			battmgr_input_limit(usb_icl, usb_volt, ext_now);
 			if (round % 30 == 0 || full == 0) {
 				(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_FULL - off, &full);
 				(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_FULL_DESIGN - off, &design);
 				(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CYCLE_COUNT - off, &cycles);
 			}
+			/* Record uncapped raw battery temp (0.1 C) for read-only RedMagic charging thermal zone telemetry */
+			lck_mtx_lock(&battmgr_lock);
+			battmgr.raw_batt_deci_c = ((int32_t)temp >= 0 ? ((int32_t)temp + 5) : ((int32_t)temp - 5)) / 10;
+			lck_mtx_unlock(&battmgr_lock);
+
 			b.percent_hundredths = (int32_t)capacity;
 			b.voltage_uv = (int32_t)volt;
 			b.current_ua = (int32_t)curr;
@@ -3803,7 +4345,7 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 				b.temperature_hundredths = (int32_t)(cap * 100);
 			}
 			b.present = present != 0;
-			b.external = usb != 0;
+			b.external = ext_now ? 1 : 0;
 			b.status = (int32_t)status;
 			b.charge_uah = (int32_t)charge;
 			b.full_uah = full > 0 ? (int32_t)full : (dada ? 7050000 : 0);
@@ -3822,20 +4364,29 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 			b.usb_scope = usb_scope;
 			b.typec_cc_orient = typec_cc_orient;
 			redwood_battery_report(&b);
+
+			battmgr_soon = (b.external != prev_ext) || (b.status != prev_status) ||
+			    (usb_real_type != prev_real_type) || (usb_volt_max != prev_vmax) ||
+			    (usb_curr_max != prev_cmax);
+			prev_ext = b.external;
+			prev_status = b.status;
+			prev_real_type = usb_real_type;
+			prev_vmax = usb_volt_max;
+			prev_cmax = usb_curr_max;
+		} else {
+			battmgr_soon = false;
 		}
-		if (round < 3 || round % 6 == 0 || !good) {
+		if (round < 3 || round % 12 == 0 || !good || battmgr_soon) {
 			tell("adsp: battmgr: %s capacity %u (hundredths of a percent), status %u, present %u, %d uV, %d uA, temperature %d "
 			    "(hundredths of a degree), charge %u uAh, USB online %u (type %u adap %u real %u, %u/%u uV, %u/%u uA, limit %u uA, cc %d)\n",
 			    good ? "the DSP says:" : "NO ANSWER to all of", capacity, status, present, (int)volt, (int)curr, (int)temp,
-			    charge, usb, usb_type, usb_adap_type, usb_real_type, usb_volt, usb_volt_max, usb_curr, usb_curr_max, usb_icl,
+			    charge, (unsigned)b.external, usb_type, usb_adap_type, usb_real_type, usb_volt, usb_volt_max, usb_curr, usb_curr_max, usb_icl,
 			    typec_cc_orient);
 			if (round % 30 == 0 && good) {
 				tell("adsp: battmgr: full charge %u uAh, as designed %u uAh, %u cycles\n", full, design, cycles);
 			}
 		}
-		for (unsigned ms = 0; ms < BATTMGR_SECONDS * 1000 && battmgr.wanted && glink.up; ms += 50) {
-			sleep_ms(50);
-		}
+		woken = battmgr_wait((good && (battmgr_soon || woken)) ? BATTMGR_SOON_MS : BATTMGR_IDLE_MS);
 	}
 	}
 	battmgr.runs = false;
@@ -3867,7 +4418,10 @@ battmgr_start(void)
 static void
 battmgr_stop(void)
 {
+	lck_mtx_lock(&battmgr_lock);
 	battmgr.wanted = false;
+	thread_wakeup((event_t)&battmgr.notified);
+	lck_mtx_unlock(&battmgr_lock);
 	for (unsigned ms = 0; ms < 2000 && battmgr.runs; ms++) {
 		sleep_ms(1);
 	}
@@ -3933,6 +4487,12 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 				qrtr_input(packet->data, packet->length);
 			} else if (from == CHANNEL_PMIC) {
 				battmgr_input(packet->data, packet->length);
+			} else if (from == CHANNEL_FASTRPC) {
+				redwood_adsp_fastrpc_rx_t cb = __atomic_load_n(&fastrpc_rx_cb, __ATOMIC_ACQUIRE);
+
+				if (cb != NULL) {
+					cb(packet->data, packet->length);
+				}
 			} else {
 				if (dada) {
 					gpr_input(packet->data, packet->length);
@@ -3979,7 +4539,13 @@ link_stop(void)
 		channel->last = NULL;
 	}
 	lck_mtx_unlock(&glink_lock);
-	bzero(qrtr_servers, sizeof(qrtr_servers));
+	if (!leaving) {
+		lck_mtx_lock(&qrtr_srv_lock);
+		bzero(qrtr_servers, sizeof(qrtr_servers));
+		lck_mtx_unlock(&qrtr_srv_lock);
+	} else {
+		bzero(qrtr_servers, sizeof(qrtr_servers));
+	}
 	qrtr_peer = 0;
 }
 
@@ -4197,6 +4763,9 @@ steps_over(uint32_t done)
 void
 redwood_adsp_stop(void)
 {
+	if (redwood_sensors_adsp_down != NULL) {
+		redwood_sensors_adsp_down();
+	}
 	battmgr_stop();
 	redwood_sound_dsp_down();               /* the amplifiers, the stream and the port first, while the DSP still listens */
 	redwood_mic_dsp_down();                 /* and what the microphones' path has asked for */
@@ -4222,6 +4791,9 @@ redwood_adsp_stop(void)
 void
 redwood_adsp_quiesce(void)
 {
+	if (redwood_sensors_quiesce != NULL) {
+		redwood_sensors_quiesce();
+	}
 	redwood_sound_quiesce();                /* the amplifiers off, whatever the DSP's state */
 	if (!dsp_started) {
 		return;
@@ -4289,6 +4861,9 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 		redwood_sound_dsp_up();         /* (boot-arg sound=N: the speakers' path, redwood_sound.c) */
 		redwood_mic_dsp_up();           /* (boot-arg mic=N: the microphones' path, redwood_mic.c) */
 		battmgr_start();                /* (how the battery is, from the DSP; battmgr=0: not asked) */
+		if (redwood_sensors_adsp_up != NULL) {
+			redwood_sensors_adsp_up();
+		}
 	} else {
 		tell("adsp: THE AUDIO DSP DID NOT COME UP: step %u failed (%s); see the kernel's own log for the steps\n", step + 1,
 		    last_write);

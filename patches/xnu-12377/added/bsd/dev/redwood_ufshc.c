@@ -50,6 +50,7 @@
 #include <kern/clock.h>
 #include <kern/locks.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <os/atomic_private.h>
 #include <libkern/libkern.h>
 #include <stdarg.h>
@@ -57,6 +58,7 @@
 #include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
+#include <sys/hakios_rpmh.h>
 #include <sys/param.h>
 #include <sys/proc.h>
 #include <sys/systm.h>
@@ -83,6 +85,7 @@ extern boolean_t pmap_valid_address(uint64_t addr);
 extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
 extern void IOSleep(unsigned int milliseconds);
 extern boolean_t ml_set_interrupts_enabled(boolean_t enable);
+extern bool hakios_soc_is_sm8750(void);
 
 #define UFSHC_PHYS          0x1d84000ULL        /* ufshc@1d84000, "ufs_mem", in the phone's Android device tree */
 #define UFSHC_SIZE          0x3000
@@ -861,11 +864,277 @@ hc_complete(struct hc_slot *s, const char *what, bool tur)
 	return 0;
 }
 
+/*
+ * SM8750 / NX789J UFS native clock-driven CX/MX corner voting and dynamic interconnect
+ * bandwidth scaling (adapted from upstream iola1999@38babf3c, using per-client RPMh
+ * aggregation HAKIOS_RPMH_CLIENT_UFS so CPU DDR scaling and Wi-Fi votes are never disturbed).
+ * Zero periodic wakeups when idle: a one-shot 50 ms delayed thread_call retires the UFS
+ * bandwidth vote once hc_in_flight drops to 0.
+ */
+#define UFS_GCC_PHYS            0x100000ULL     /* gcc: clock-controller@100000 */
+#define UFS_GCC_PAGE_PHYS       0x174000ULL     /* page holding UFS PHY RCGs */
+#define UFS_GCC_PAGE_SIZE       0x4000u
+#define UFS_RCG_AXI             0x77034u        /* gcc_ufs_phy_axi_clk_src.cmd_rcgr */
+#define UFS_RCG_ICE             0x7708cu        /* gcc_ufs_phy_ice_core_clk_src.cmd_rcgr */
+#define UFS_RCG_UNIPRO          0x770a4u        /* gcc_ufs_phy_unipro_core_clk_src.cmd_rcgr */
+#define RCG_CMD_ROOT_OFF        (1u << 31)
+#define RCG_CFG_OFFSET          4u
+#define UFS_MEM_PEAK_KBPS       7643136u        /* ufs_qcom_bw_table[MODE_MAX][0][0].mem_bw */
+#define UFS_GATING_DELAY_MS     50u             /* UFS_QCOM_CLK_GATING_DELAY_MS_PERF */
+#define UFS_MHZ                 1000000u
+
+static const struct {
+	uint32_t src, div2, hz;
+} ufs_rcg_rates[] = {
+	{ 0u, 1u,   19200000u },                /* bi_tcxo */
+	{ 6u, 23u,  25000000u },                /* gpll0_out_even / 12 */
+	{ 6u, 5u,  100000000u },                /* gpll0_out_even / 3 */
+	{ 5u, 7u,  201500000u },                /* gpll4 / 4 */
+	{ 5u, 3u,  403000000u },                /* gpll4 / 2 */
+};
+
+static const struct {
+	uint32_t hz, level;
+} ufs_rcg_corners[] = {
+	{ 100000000u, HAKIOS_RPMPD_LEVEL_LOW_SVS },
+	{ 201500000u, HAKIOS_RPMPD_LEVEL_SVS },
+	{ 403000000u, HAKIOS_RPMPD_LEVEL_NOM },
+};
+
+static const struct {
+	const char *bcm;
+	uint32_t    buswidth;                   /* 0: enable mask (1) */
+	bool        keepalive;
+} ufs_paths[] = {
+	{ "SN2", 16u, false },                  /* qnm_aggre1_noc */
+	{ "SN0", 16u, true },                   /* qns_gemnoc_sf */
+	{ "SH0", 16u, true },                   /* qns_llcc */
+	{ "MC0", 4u,  true },                   /* ebi */
+	{ "SH1", 0u,  false },                  /* chm_apps, qns_gem_noc_cnoc */
+	{ "CN0", 0u,  true },                   /* qnm_gemnoc_cnoc, qsm_cfg, qhs_ufs_mem_cfg */
+};
+#define UFS_PATH_BCMS           (sizeof(ufs_paths) / sizeof(ufs_paths[0]))
+
+static LCK_MTX_DECLARE(ufs_power_lock, &hc_lck_grp);
+static bool ufs_power_enabled;
+static volatile bool ufs_power_quiesced;
+static uint32_t ufs_io_in_flight;
+static bool ufs_bw_on;
+static bool ufs_cx_ok, ufs_mx_ok;
+static int32_t ufs_axi_mhz = -1, ufs_unipro_mhz = -1, ufs_ice_mhz = -1;
+static uint32_t ufs_corner_lvl;
+static uint64_t ufs_bw_last, ufs_bw_ons, ufs_bw_offs;
+static thread_call_t ufs_idle_call;
+
+static uint32_t
+ufs_rcg_hz(vm_offset_t page, uint32_t rcg)
+{
+	vm_offset_t at = page + (vm_offset_t)(UFS_GCC_PHYS + rcg - UFS_GCC_PAGE_PHYS);
+	uint32_t cmd = *(volatile uint32_t *)at;
+	uint32_t cfg = *(volatile uint32_t *)(at + RCG_CFG_OFFSET);
+
+	if ((cmd & RCG_CMD_ROOT_OFF) != 0) {
+		return 0;
+	}
+	for (unsigned i = 0; i < sizeof(ufs_rcg_rates) / sizeof(ufs_rcg_rates[0]); i++) {
+		if (((cfg >> 8) & 7u) == ufs_rcg_rates[i].src && (cfg & 0x1fu) == ufs_rcg_rates[i].div2) {
+			return ufs_rcg_rates[i].hz;
+		}
+	}
+	return UINT32_MAX;
+}
+
+static uint32_t
+ufs_corner_of(uint32_t hz)
+{
+	if (hz == 0) {
+		return 0;
+	}
+	for (unsigned i = 0; i < sizeof(ufs_rcg_corners) / sizeof(ufs_rcg_corners[0]); i++) {
+		if (hz <= ufs_rcg_corners[i].hz) {
+			return ufs_rcg_corners[i].level;
+		}
+	}
+	return ufs_rcg_corners[sizeof(ufs_rcg_corners) / sizeof(ufs_rcg_corners[0]) - 1].level;
+}
+
+static bool
+ufshc_power_bandwidth(bool on)
+{
+	bool ok = true;
+
+	for (unsigned i = 0; i < UFS_PATH_BCMS; i++) {
+		uint32_t y = !on ? 0u : (ufs_paths[i].buswidth == 0 ? 1u :
+		    hakios_rpmh_bcm_kbps(ufs_paths[i].bcm, UFS_MEM_PEAK_KBPS, ufs_paths[i].buswidth));
+		ok = hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_UFS, ufs_paths[i].bcm, 0, y, ufs_paths[i].keepalive) && ok;
+	}
+	return ok;
+}
+
+static void
+ufshc_power_idle_cb(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+{
+	if (!ufs_power_enabled || hc_dead || hc_closed || ufs_power_quiesced) {
+		return;
+	}
+	lck_mtx_lock(&ufs_power_lock);
+	if (ufs_bw_on && !hc_dead && !hc_closed && !ufs_power_quiesced &&
+	    os_atomic_load(&hc_in_flight, relaxed) == 0 &&
+	    os_atomic_load(&ufs_io_in_flight, relaxed) == 0) {
+		if (hc_us_since(os_atomic_load(&ufs_bw_last, relaxed)) >= UFS_GATING_DELAY_MS * 1000ULL) {
+			bool ok = ufshc_power_bandwidth(false);
+			os_atomic_store(&ufs_bw_on, false, release);
+			uint64_t offs = ++ufs_bw_offs;
+			if (offs == 1u) {
+				hc_say("ufs: native: bandwidth given back after %u ms idle: %s\n",
+				    UFS_GATING_DELAY_MS, ok ? "ok" : "a request failed");
+			}
+		} else if (ufs_idle_call != NULL) {
+			uint64_t deadline = 0;
+			clock_interval_to_deadline(UFS_GATING_DELAY_MS, NSEC_PER_MSEC, &deadline);
+			(void)thread_call_enter_delayed(ufs_idle_call, deadline);
+		}
+	}
+	lck_mtx_unlock(&ufs_power_lock);
+}
+
+static void
+ufshc_power_resident(void)
+{
+	uint32_t enable = 1u;
+
+	if (ufs_power_enabled || ufs_power_quiesced) {
+		return;
+	}
+	PE_parse_boot_argn("ufs_power", &enable, sizeof(enable));
+	if (enable == 0 || !hakios_soc_is_sm8750()) {
+		return;
+	}
+	vm_offset_t page = ml_io_map(UFS_GCC_PAGE_PHYS, UFS_GCC_PAGE_SIZE);
+	uint32_t hz[3] = { UINT32_MAX, UINT32_MAX, UINT32_MAX }, level = 0;
+
+	if (page != 0) {
+		hz[0] = ufs_rcg_hz(page, UFS_RCG_AXI);
+		hz[1] = ufs_rcg_hz(page, UFS_RCG_UNIPRO);
+		hz[2] = ufs_rcg_hz(page, UFS_RCG_ICE);
+	}
+	for (unsigned i = 0; i < 3u; i++) {
+		uint32_t c = ufs_corner_of(hz[i]);
+		if (c > level) {
+			level = c;
+		}
+	}
+	ufs_axi_mhz = hz[0] == UINT32_MAX ? -1 : (int32_t)(hz[0] / UFS_MHZ);
+	ufs_unipro_mhz = hz[1] == UINT32_MAX ? -1 : (int32_t)(hz[1] / UFS_MHZ);
+	ufs_ice_mhz = hz[2] == UINT32_MAX ? -1 : (int32_t)(hz[2] / UFS_MHZ);
+	ufs_corner_lvl = level;
+	if (level != 0) {
+		ufs_cx_ok = hakios_rpmh_arc_request(HAKIOS_RPMH_CLIENT_UFS, "cx.lvl", level);
+		ufs_mx_ok = hakios_rpmh_arc_request(HAKIOS_RPMH_CLIENT_UFS, "mx.lvl", level);
+	}
+	ufs_idle_call = thread_call_allocate(ufshc_power_idle_cb, NULL);
+	ufs_power_enabled = true;
+	hc_say("ufs: native: own votes: cx.lvl=%d mx.lvl=%d at level %u (axi %d, unipro %d, ice %d MHz)\n",
+	    ufs_cx_ok ? 1 : 0, ufs_mx_ok ? 1 : 0, level, ufs_axi_mhz, ufs_unipro_mhz, ufs_ice_mhz);
+}
+
+static uint64_t
+ufshc_power_busy(void)
+{
+	uint64_t now;
+
+	if (ufs_power_enabled && !hc_dead && !hc_closed && !ufs_power_quiesced && !os_atomic_load(&ufs_bw_on, acquire)) {
+		lck_mtx_lock(&ufs_power_lock);
+		if (!ufs_bw_on && !hc_dead && !hc_closed && !ufs_power_quiesced) {
+			bool ok = ufshc_power_bandwidth(true);
+			os_atomic_store(&ufs_bw_on, true, release);
+			if (ufs_bw_ons++ == 0) {
+				hc_say("ufs: native: bandwidth asked (MODE_MAX peak %u KB/s on ufs-ddr, cpu-ufs enabled): %s\n",
+				    UFS_MEM_PEAK_KBPS, ok ? "ok" : "a request failed");
+			}
+		}
+		lck_mtx_unlock(&ufs_power_lock);
+	}
+	now = mach_absolute_time();
+	os_atomic_store(&ufs_bw_last, now, relaxed);
+	return now;
+}
+
+static void
+ufshc_power_maybe_schedule_idle(void)
+{
+	if (ufs_power_enabled && ufs_idle_call != NULL && !hc_dead && !hc_closed && !ufs_power_quiesced &&
+	    os_atomic_load(&ufs_bw_on, acquire)) {
+		uint64_t deadline = 0;
+		os_atomic_store(&ufs_bw_last, mach_absolute_time(), relaxed);
+		clock_interval_to_deadline(UFS_GATING_DELAY_MS, NSEC_PER_MSEC, &deadline);
+		(void)thread_call_enter_delayed(ufs_idle_call, deadline);
+	}
+}
+
+void
+ufshc_power_init(void)
+{
+	ufshc_power_resident();
+}
+
+void
+ufshc_power_io_begin(void)
+{
+	if (!ufs_power_enabled || ufs_power_quiesced) {
+		return;
+	}
+	os_atomic_inc(&ufs_io_in_flight, relaxed);
+	(void)ufshc_power_busy();
+}
+
+void
+ufshc_power_io_end(void)
+{
+	if (!ufs_power_enabled) {
+		return;
+	}
+	if (os_atomic_dec(&ufs_io_in_flight, acq_rel) == 0) {
+		ufshc_power_maybe_schedule_idle();
+	}
+}
+
+void
+ufshc_power_quiesce(void)
+{
+	ufs_power_quiesced = true;
+	if (ufs_idle_call != NULL) {
+		(void)thread_call_cancel(ufs_idle_call);
+	}
+}
+
+static int
+sysctl_nx789j_ufs_power(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	char buf[256];
+	int len = snprintf(buf, sizeof(buf),
+	    "enabled=%u axi_mhz=%d unipro_mhz=%d ice_mhz=%d corner=%u cx=%u mx=%u bw_on=%u bw_ons=%llu bw_offs=%llu",
+	    ufs_power_enabled ? 1u : 0u, ufs_axi_mhz, ufs_unipro_mhz, ufs_ice_mhz, ufs_corner_lvl,
+	    ufs_cx_ok ? 1u : 0u, ufs_mx_ok ? 1u : 0u, os_atomic_load(&ufs_bw_on, relaxed) ? 1u : 0u,
+	    (unsigned long long)ufs_bw_ons, (unsigned long long)ufs_bw_offs);
+	if (len < 0) {
+		return EINVAL;
+	}
+	if ((size_t)len >= sizeof(buf)) {
+		len = (int)sizeof(buf) - 1;
+	}
+	return SYSCTL_OUT(req, buf, (size_t)len + 1u);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_ufs_power, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_ufs_power, "A", "NX789J UFS native clock corner & RPMh dynamic bandwidth telemetry");
+
 static struct hc_slot *
 hc_take(bool wait)
 {
 	struct hc_slot *s = NULL;
-	uint64_t t0 = mach_absolute_time();
+	uint64_t t0 = ufshc_power_busy();
 
 	lck_mtx_lock(&hc_lock);
 	hc_lock_ticks += mach_absolute_time() - t0;
@@ -896,11 +1165,16 @@ hc_take(bool wait)
 static void
 hc_give(struct hc_slot *s)
 {
+	uint32_t rem;
+
 	lck_mtx_lock(&hc_lock);
 	hc_free |= 1u << (s - hc_slots);
-	hc_in_flight--;
+	rem = --hc_in_flight;
 	wakeup(&hc_free);
 	lck_mtx_unlock(&hc_lock);
+	if (rem == 0) {
+		ufshc_power_maybe_schedule_idle();
+	}
 }
 
 /*
@@ -1657,6 +1931,7 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 	}
 	hc_free = (uint32_t)(((1ULL << (slots + 1)) - 1) & ~1ULL);       /* slots 1..n */
 	hc_usable = true;
+	ufshc_power_resident();
 	hc_say("ufs: native: usable: a list of %u slots at %llx (the loader's), reads in %u of them, %u KB each (the logical units reads may go to are set by redwood_ufs.c)%s\n",
 	    SLOTS, loader->area_pa, slots, hc_slot_buffer >> 10, hc_leave ? "; ufs_native_leave=1: the list is left in "
 	    "at the end, for the loader to take back" : "");
@@ -1673,6 +1948,7 @@ redwood_ufs_quiesce(void)
 {
 	struct hc_put_back_result r;
 
+	ufs_power_quiesced = true;
 	if (hc_kept_count != 0) {
 		hc_say_late("ufs: native: what happened in this run, again:\n");
 		for (uint32_t i = hc_kept_count > KEPT_LINES ? hc_kept_count - KEPT_LINES : 0; i < hc_kept_count; i++) {

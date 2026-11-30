@@ -50,6 +50,10 @@ int ufshc_read(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len);
 int ufshc_write(uint8_t lun, uint64_t offset, const uint8_t *src, uint64_t len);
 int ufshc_sync(uint8_t lun);
 void ufshc_report(const char *when);
+void ufshc_power_init(void);
+void ufshc_power_io_begin(void);
+void ufshc_power_io_end(void);
+void ufshc_power_quiesce(void);
 void redwood_ufs_quiesce(void);
 
 #endif

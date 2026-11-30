@@ -379,6 +379,7 @@ ufs_request(uint32_t op, uint32_t part, uint64_t lba, uint64_t count, uint8_t *d
 	if (ufs_dead || ufs_closing) {
 		return EIO;
 	}
+	ufshc_power_io_begin();
 	if (op == BLOCK_OP_READ) {
 		if (part == ufs_last_part && lba == ufs_last_end) {
 			ufs_sequential++;
@@ -421,6 +422,7 @@ ufs_request(uint32_t op, uint32_t part, uint64_t lba, uint64_t count, uint8_t *d
 			    seq, UFS_TIMEOUT_MS / 1000);
 			ufs_dead = true;
 			ufs_errors++;
+			ufshc_power_io_end();
 			return EIO;
 		}
 	}
@@ -437,12 +439,14 @@ ufs_request(uint32_t op, uint32_t part, uint64_t lba, uint64_t count, uint8_t *d
 		    ufs_page->part[part].name, lba, lba + count - 1,
 		    op == BLOCK_OP_WRITE ? "write" : "read", (uint64_t)status);
 		ufs_errors++;
+		ufshc_power_io_end();
 		return EIO;
 	}
 	if (op == BLOCK_OP_WRITE) {
 		/* the loader has read the blocks back and found them the same */
 		ufs_writes++;
 		ufs_write_bytes += bytes;
+		ufshc_power_io_end();
 		return 0;
 	}
 	started = mach_absolute_time();
@@ -470,6 +474,7 @@ ufs_request(uint32_t op, uint32_t part, uint64_t lba, uint64_t count, uint8_t *d
 	} else {
 		ufs_large++;
 	}
+	ufshc_power_io_end();
 	return 0;
 }
 
@@ -1967,6 +1972,7 @@ redwood_ufs_init(void)
 	ufs_ready = true;
 	printf("ufs: %u partitions of the phone's storage as /dev/ufs_NAME and /dev/rufs_NAME, read only, "
 	    "through the loader's page at %llx and its %u KB buffer\n", made, pa, ufs_buffer_size >> 10);
+	ufshc_power_init();
 
 	/*
 	 * ufs_write=1: /dev/rufs_unixnu (NX789J, [6 GiB, 19.5 GiB)) or /dev/rufs_darwin (legacy) takes
@@ -2178,6 +2184,7 @@ redwood_ufs_close(void)
 		return;
 	}
 	ufs_closing = true;
+	ufshc_power_quiesce();
 	__asm__ volatile ("dmb sy" ::: "memory");
 	clock_interval_to_deadline(2, NSEC_PER_SEC, &deadline);
 	while (ufs_page->answer.answered != ufs_page->ask.request && mach_absolute_time() < deadline) {
