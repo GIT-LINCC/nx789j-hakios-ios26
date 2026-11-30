@@ -11,7 +11,7 @@ static CFDictionaryRef
 stream_module_info(const struct stream *s)
 {
 	CFMutableDictionaryRef m = (CFMutableDictionaryRef)new_dict();
-	int32_t sensor_id = s->camera->sensor == 1 ? 0x0903 : 0x0914;
+	int32_t sensor_id = s->camera->sensor == 1 ? 0x0903 : (s->camera->sensor == 3 ? 0x0972 : 0x0914);
 
 	put(m, "sensorID", number_i32(sensor_id));
 	put(m, "SensorID", number_i32(sensor_id));
@@ -208,10 +208,14 @@ frame_metadata(const struct isp *isp, const struct redwood_camera_frame *f, CFSt
 	md_put(m, MD_ZOOM, number_f(isp->zoom));
 	if (af_status >= 0) {
 		md_put(m, MD_AFSTATUS, number_i(af_status));
-		md_put(m, MD_AFLOCKED, af_locked ? kCFBooleanTrue : kCFBooleanFalse);
+		md_put(m, MD_AFLOCKED, CFRetain(af_locked ? kCFBooleanTrue : kCFBooleanFalse));
+		md_put(m, MD_AFSTABLE, CFRetain(af_status == 2 ? kCFBooleanTrue : kCFBooleanFalse));
 		md_put(m, MD_FOCUSPOS, number_i((int64_t)focus_pos));
 		if (focus_cmdid != 0) {
 			md_put(m, MD_FOCUSCMDID, number_i(focus_cmdid));
+		}
+		if (md_focus_peaks != NULL) {
+			md_put(m, MD_FOCUSPEAKS, CFRetain(md_focus_peaks));
 		}
 	}
 	return m;
@@ -319,8 +323,8 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		CFMutableDictionaryRef m = CFDictionaryCreateMutableCopy(NULL, 0, metadata);
 
 		if (is_still) {
-			/* V53 DefaultSensorIDs: PortTypeBack = 0x0903, PortTypeFrontSuperWide = 0x0914 */
-			put(m, "SensorID", number_i32(s->camera->sensor == 1 ? 0x0903 : 0x0914));
+			/* V53 DefaultSensorIDs: PortTypeBack = 0x0903, PortTypeBackSuperWide = 0x0972, PortTypeFrontSuperWide = 0x0914 */
+			put(m, "SensorID", number_i32(s->camera->sensor == 1 ? 0x0903 : (s->camera->sensor == 3 ? 0x0972 : 0x0914)));
 			put(m, "ExifOrientation", number_i32(6));
 			put(m, "AWBRGain", number_i32((int32_t)(isp->wb[0] * 4096.0f + 0.5f)));
 			put(m, "AWBGGain", number_i32(4096));
@@ -399,7 +403,7 @@ colour_temperature(const struct isp *isp)
 /* Contrast AF state machine (no-op when f->focus == REDWOOD_CAMERA_NO_FOCUS). */
 enum { AF_WATCH, AF_STEADY, AF_SEARCH, AF_SETTLE };
 #define AF_NEAR         16
-#define AF_FAR          768
+#define AF_FAR          900
 #define AF_LONG_MOVE    100
 
 struct af {
@@ -577,7 +581,7 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 static void
 load_tuning(struct isp *isp, uint32_t sensor)
 {
-	static const char *const names[] = { NULL, "ov50e40", "front" };
+	static const char *const names[] = { NULL, "ov50e40", "ov16a1q", "ov50d40" };
 	char path[96];
 
 	if (sensor >= sizeof(names) / sizeof(names[0]) || names[sensor] == NULL) {
@@ -777,7 +781,7 @@ worker(void *context)
 		for (int i = 0; s->state == CAM_STREAM_ACTIVE && i < OUTPUTS; i++) {
 			struct output *out = &s->out[i];
 
-			if (strcmp(out->name, "Depth") == 0) {
+			if (strcmp(out->name, "Depth") == 0 || strcmp(out->name, "IntermediateTap") == 0) {
 				continue;
 			}
 			bool still = strncmp(out->name, "StillImage", 10) == 0;
@@ -834,9 +838,9 @@ worker(void *context)
 			longest = work = rendering = 0;
 		}
 		if (s->frames == 1 || s->frames == 10 || s->frames == 30 || s->frames == 60 || s->frames % 300 == 0) {
-			say("frame %llu: %ux%u RAW10, green %.0f above black; wb R %.2f B %.2f; exp=%u gain=%#x vts=%u dgain=%.2f",
-			    (unsigned long long)f->sequence, f->width, f->height, st.mean[1], isp.wb[0], isp.wb[2],
-			    f->exposure_lines, f->gain, f->frame_lines, isp.digital);
+			say("frame %llu: s%u %ux%u RAW10, green %.0f above black; wb R %.2f B %.2f; exp=%u gain=%#x vts=%u focus=%#x dgain=%.2f",
+			    (unsigned long long)f->sequence, f->sensor, f->width, f->height, st.mean[1], isp.wb[0], isp.wb[2],
+			    f->exposure_lines, f->gain, f->frame_lines, f->focus, isp.digital);
 		}
 	}
 	free(buffer);
@@ -860,7 +864,7 @@ worker(void *context)
 }
 
 /* Frames are read from the kernel from the graph's Start of a stream until its Stop. */
-#define MAX_STREAMS 2
+#define MAX_STREAMS 3
 static CMBaseObjectRef all_streams[MAX_STREAMS];
 static OSStatus stream_stop(CMBaseObjectRef o);
 

@@ -116,18 +116,21 @@ static CMBaseClassID (*device_class_id)(void);
 static CMBaseClassID (*stream_class_id)(void);
 static CFStringRef port_back;           /* kFigCapturePortType_BackFacingCamera */
 static CFStringRef port_front;          /* kFigCapturePortType_FrontFacingSuperWideCamera / FrontFacingCamera */
+static CFStringRef port_back_sw;        /* kFigCapturePortType_BackFacingSuperWideCamera */
 
 enum { MD_PORT, MD_PTS, MD_EXPOSURE, MD_AGC, MD_ISP_DGAIN, MD_FRAME_RATE, MD_ZOOM, MD_AFSTATUS, MD_AFLOCKED,
-    MD_FOCUSPOS, MD_FOCUSCMDID, MD_KEYS };
+    MD_FOCUSPOS, MD_FOCUSCMDID, MD_AFSTABLE, MD_FOCUSPEAKS, MD_KEYS };
 static const char *const md_names[MD_KEYS] = {
 	"kFigCaptureStreamMetadata_PortType", "kFigCaptureSampleBufferAttachmentKey_OriginalPresentationTimeStamp",
 	"kFigCaptureStreamMetadata_ExposureTime", "kFigCaptureStreamMetadata_AGC", "kFigCaptureStreamMetadata_ispDGain",
 	"kFigCaptureStreamMetadata_CurrentFrameRate", "kFigCaptureStreamMetadata_ZoomFactor",
 	"kFigCaptureStreamMetadata_AFStatus", "kFigCaptureStreamMetadata_AFLocked",
 	"kFigCaptureStreamMetadata_CurrentFocusPosition", "kFigCaptureStreamMetadata_FocusNowCommandID",
+	"kFigCaptureStreamMetadata_AFStable", "kFigCaptureStreamMetadata_FocusPeakSumArray",
 };
 static CFStringRef md_key[MD_KEYS];
 static CFStringRef md_attachment;       /* kFigCaptureSampleBufferAttachmentKey_MetadataDictionary */
+static CFArrayRef md_focus_peaks;       /* 16x SInt64(0) for FocusNow confirmation & still reference choice */
 
 static bool
 find_functions(void)
@@ -149,6 +152,8 @@ find_functions(void)
 		port = dlsym(RTLD_DEFAULT, "kFigCapturePortType_FrontFacingCamera");
 	}
 	port_front = port != NULL ? *port : NULL;
+	port = dlsym(RTLD_DEFAULT, "kFigCapturePortType_BackFacingSuperWideCamera");
+	port_back_sw = port != NULL ? *port : NULL;
 	port = dlsym(RTLD_DEFAULT, "kFigCaptureSampleBufferAttachmentKey_MetadataDictionary");
 	md_attachment = port != NULL ? *port : NULL;
 	for (int i = 0; i < MD_KEYS; i++) {
@@ -156,6 +161,21 @@ find_functions(void)
 		md_key[i] = port != NULL ? *port : NULL;
 		if (md_key[i] == NULL) {
 			say("%s is not there: the frames' metadata go without it", md_names[i]);
+		}
+	}
+	if (md_focus_peaks == NULL) {
+		int64_t zero = 0;
+		CFNumberRef z = CFNumberCreate(NULL, kCFNumberSInt64Type, &zero);
+
+		if (z != NULL) {
+			const void *peaks[16];
+
+			for (size_t i = 0; i < sizeof(peaks) / sizeof(peaks[0]); i++) {
+				peaks[i] = z;
+			}
+			md_focus_peaks = CFArrayCreate(NULL, peaks, (CFIndex)(sizeof(peaks) / sizeof(peaks[0])),
+			    &kCFTypeArrayCallBacks);
+			CFRelease(z);
 		}
 	}
 	if (md_attachment == NULL || md_key[MD_PORT] == NULL) {
@@ -344,10 +364,10 @@ struct output {
 
 static void let_go(struct output *out);
 
-#define OUTPUTS 6
+#define OUTPUTS 7
 static const char *const output_names[OUTPUTS] = {
 	"PrimaryScaler", "SecondaryScaler", "StillImage",
-	"StillImageQuadra", "StillImageRaw", "Depth"
+	"StillImageQuadra", "StillImageRaw", "Depth", "IntermediateTap"
 };
 #define PICTURE_OUTPUTS 4
 
@@ -377,10 +397,13 @@ static const struct camera {
 	const char      *name, *unique_id;
 	bool            turned;
 	double          field_of_view, pixel_size;
-} cameras[2] = {
-	/* NX789J Rear Wide OV50E40 (1.008 um pixel pitch, ~69.4 deg horizontal FOV) */
+} cameras[3] = {
+	/* NX789J Rear Wide OV50E40 (1.008 um pixel pitch, ~69.4 deg FOV) + DW9784 VCM AF */
 	{ 1, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", false, 69.4, 1.008 },
-	{ 2, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", true, 77.3, 0.702 },
+	/* NX789J Front UDC OV16A1Q (1.0 um pixel pitch, ~77.3 deg FOV) */
+	{ 2, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", false, 77.3, 1.000 },
+	/* NX789J Rear Ultra-Wide OV50D40 (0.612 um pixel pitch, ~115.0 deg FOV) */
+	{ 3, "Back Ultra Wide Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:5", false, 115.0, 0.612 },
 };
 
 enum camera_stream_state {
@@ -1085,7 +1108,8 @@ redwood_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, 
 	}
 	for (unsigned i = 0; i < sizeof(cameras) / sizeof(cameras[0]); i++) {
 		struct redwood_camera_profile profile;
-		CFStringRef port = cameras[i].sensor == 1 ? port_back : port_front;
+		CFStringRef port = cameras[i].sensor == 1 ? port_back :
+		    (cameras[i].sensor == 3 ? port_back_sw : port_front);
 
 		if (port == NULL) {
 			continue;

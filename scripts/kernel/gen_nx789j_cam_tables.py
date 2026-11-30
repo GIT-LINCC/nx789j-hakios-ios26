@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+"""Generate deterministic NX789J (RedMagic 10 Pro, SM8750) camera register tables
+from stock vendor sensormodule .bin blobs (Parameter Parser V5.0.7.3).
+
+Emits patches/xnu-12377/added/bsd/dev/nx789j_cam_tables.h containing:
+  - nx_ov50e40_mode7[352]  : Rear Wide OV50E40 1920x1080 3-trio C-PHY (full 93.8% FOV)
+  - nx_ov16a1q_mode1[650]  : Front UDC OV16A1Q 2304x1728 4-lane D-PHY (self-contained w/ 0x0103=1)
+  - nx_ov50d40_init[1649]  : Rear Ultra-Wide OV50D40 init table
+  - nx_ov50d40_mode1[116]  : Rear Ultra-Wide OV50D40 3840x2160 4-lane D-PHY (deskew=1)
+  - DW9784 VCM actuator & OIS centering constants (extracted & verified from ov50e40_aston.bin)
+"""
+import hashlib
+import pathlib
+import struct
+import sys
+import zlib
+
+CAM_DIR = pathlib.Path(r"L:\hakios-artifacts\nx789j\vendor-periph-dump\camera\sensormodules")
+OUT_HDR = pathlib.Path(r"H:\nx789j-hakios-ios26\patches\xnu-12377\added\bsd\dev\nx789j_cam_tables.h")
+
+
+class V5073Module:
+    def __init__(self, path: pathlib.Path):
+        self.path = path
+        self.data = path.read_bytes()
+        self.sha256 = hashlib.sha256(self.data).hexdigest()
+        assert self.data.startswith(b"QTI Chromatix Header\0"), f"{path.name}: bad magic"
+        assert self.data[0x28:0x3C] == b"Parameter Parser V5.", f"{path.name}: bad parser label"
+        declared_len = struct.unpack_from("<I", self.data, 0x1C)[0]
+        assert declared_len == len(self.data) - 4, f"{path.name}: length mismatch"
+        crc = struct.unpack_from("<I", self.data, len(self.data) - 4)[0]
+        assert crc == zlib.crc32(self.data[:-4]), f"{path.name}: CRC32 mismatch"
+
+        sections = {}
+        for i in range(4):
+            kind, offset, size = struct.unpack_from("<3I", self.data, 0xA8 + i * 12)
+            sections[kind] = (offset, size)
+        self.pool, self.pool_size = sections[1]
+        self.named = {}
+        off, sz = sections[0]
+        for at in range(off, off + sz, 60):
+            name = self.data[at + 4:at + 36].split(b"\0", 1)[0].decode("ascii")
+            fields = struct.unpack_from("<6I", self.data, at + 36)
+            self.named[name] = fields[3:5]
+        self.numeric = {}
+        off, sz = sections[3]
+        for at in range(off, off + sz, 16):
+            sid, ref, length, canonical = struct.unpack_from("<4I", self.data, at)
+            self.numeric[sid] = (ref, length, canonical)
+
+    def words(self, raw, offset, count):
+        return struct.unpack_from("<" + "I" * count, raw, offset)
+
+    def value(self, sid, expected=None):
+        ref, size, _ = self.numeric[sid]
+        if expected is not None:
+            assert size == expected, f"sid {sid}: size {size} != {expected}"
+        return self.data[self.pool + ref:self.pool + ref + size]
+
+    def array(self, raw, offset, stride):
+        count, sid = self.words(raw, offset, 2)
+        if count == 0:
+            return []
+        vals = self.value(sid, count * stride)
+        return [vals[i * stride:(i + 1) * stride] for i in range(count)]
+
+    def optional(self, raw, offset, width=None):
+        present, sid = self.words(raw, offset, 2)
+        if not present:
+            return None
+        payload = self.value(sid)
+        if width is not None:
+            assert len(payload) == width
+        return payload
+
+    def decode_reg_array(self, raw, offset):
+        count, sid = self.words(raw, offset, 2)
+        if count == 0:
+            return []
+        vals = self.value(sid)
+        stride = len(vals) // count
+        assert stride * count == len(vals)
+        regs = []
+        for i in range(count):
+            s = vals[i * stride:(i + 1) * stride]
+            w = self.words(s, 0, stride // 4)
+            if stride == 56:
+                addr, dcnt, dsid, at, dt, op = w[6], w[7], w[8], w[9], w[10], w[11]
+                dp = self.optional(s, 48, 4)
+                delay = struct.unpack("<I", dp)[0] if dp else 0
+            elif stride == 48:
+                addr, dcnt, dsid, at, dt, op = w[4], w[5], w[6], w[7], w[8], w[9]
+                dp = self.optional(s, 40, 4)
+                delay = struct.unpack("<I", dp)[0] if dp else 0
+            else:
+                raise ValueError(f"unsupported setting stride {stride}")
+            dvals = list(self.words(self.value(dsid, dcnt * 4), 0, dcnt))
+            regs.append((addr, dvals, at, dt, op, delay))
+        return regs
+
+    def driver_data(self):
+        ref, sz = self.named["sensorDriverData"]
+        assert sz == 680, f"{self.path.name}: unexpected sensorDriverData size {sz}"
+        return self.data[self.pool + ref:self.pool + ref + sz]
+
+    def init_regs(self):
+        drv = self.driver_data()
+        inits = self.array(drv, 512, 20)
+        assert len(inits) == 1
+        return self.decode_reg_array(inits[0], 12)
+
+    def mode_regs(self, idx: int):
+        drv = self.driver_data()
+        res_wraps = self.array(drv, 296, 16)
+        modes = self.array(res_wraps[0], 8, 340)
+        md = modes[idx]
+        mw = self.words(md, 0, 85)
+        fps = struct.unpack_from("<d", md, 72)[0]
+        streams = self.array(md, 28, 84)
+        sw0 = self.words(streams[0], 0, 21)
+        regs = self.decode_reg_array(md, 132)
+        return {
+            "w": sw0[5], "h": sw0[6], "dt": sw0[2], "bw": sw0[7],
+            "cfa": mw[6], "llp": mw[11], "fll": mw[12], "pclk": mw[15],
+            "fps": fps, "lanes": mw[22], "settle": mw[29], "is3ph": mw[30],
+            "deskew": mw[31], "regs": regs,
+        }
+
+
+def fmt_reg16_table(name: str, regs: list, comment: str) -> str:
+    for i, (addr, dvals, at, dt, op, delay) in enumerate(regs):
+        assert at == 2 and dt == 1 and op == 0 and delay == 0 and len(dvals) == 1, (
+            f"{name}[{i}] non-standard entry: {(hex(addr), dvals, at, dt, op, delay)}"
+        )
+        assert 0 <= addr <= 0xFFFF and 0 <= dvals[0] <= 0xFF
+    lines = [
+        f"/* {comment} */",
+        f"static const struct nx_cam_reg16 {name}[{len(regs)}] = {{",
+    ]
+    for i in range(0, len(regs), 6):
+        chunk = regs[i:i + 6]
+        row = ", ".join(f"{{ 0x{r[0]:04x}u, 0x{r[1][0]:02x}u, 0u }}" for r in chunk)
+        lines.append(f"\t{row},")
+    lines.append("};\n")
+    return "\n".join(lines)
+
+
+def main():
+    m50e = V5073Module(CAM_DIR / "com.zte.sensormodule.zte_ov50e40_aston.bin")
+    m16a = V5073Module(CAM_DIR / "com.zte.sensormodule.zte_ov16a1q_aston.bin")
+    m50d = V5073Module(CAM_DIR / "com.zte.sensormodule.zte_ov50d40_aston.bin")
+
+    ov50e_m7 = m50e.mode_regs(7)
+    assert (ov50e_m7["w"], ov50e_m7["h"], ov50e_m7["cfa"], ov50e_m7["lanes"], ov50e_m7["is3ph"]) == (1920, 1080, 4, 3, 1)
+    assert len(ov50e_m7["regs"]) == 352
+
+    ov16a_m1 = m16a.mode_regs(1)
+    assert (ov16a_m1["w"], ov16a_m1["h"], ov16a_m1["cfa"], ov16a_m1["lanes"], ov16a_m1["is3ph"], ov16a_m1["deskew"]) == (2304, 1728, 1, 4, 0, 0)
+    assert len(ov16a_m1["regs"]) == 650
+    assert ov16a_m1["regs"][0][0] == 0x0103 and ov16a_m1["regs"][0][1] == [1]
+
+    ov50d_init = m50d.init_regs()
+    ov50d_m1 = m50d.mode_regs(1)
+    assert (ov50d_m1["w"], ov50d_m1["h"], ov50d_m1["cfa"], ov50d_m1["lanes"], ov50d_m1["is3ph"], ov50d_m1["deskew"]) == (3840, 2160, 4, 4, 0, 1)
+    assert len(ov50d_init) == 1649 and len(ov50d_m1["regs"]) == 116
+    assert ov50d_init[0][0] == 0x0103 and ov50d_init[0][1] == [1]
+
+    # Verify DW9784 actuator init sequence inside ov50e40_aston.bin
+    act_ref, act_sz = m50e.named["actuatorDriver"]
+    act_raw = m50e.data[m50e.pool + act_ref:m50e.pool + act_ref + act_sz]
+    act_init = m50e.decode_reg_array(act_raw, 72)
+    assert [(r[0], r[1], r[2], r[3], r[5]) for r in act_init] == [
+        (0xD002, [0x0001], 2, 2, 4),
+        (0xD001, [0x0001], 2, 2, 25),
+        (0xEBF1, [0x56FA], 2, 2, 1),
+    ], f"unexpected DW9784 init: {act_init}"
+
+    hdr = f"""/*
+ * Auto-generated by scripts/kernel/gen_nx789j_cam_tables.py — DO NOT HAND-EDIT.
+ * Source stock vendor sensormodules (Parameter Parser V5.0.7.3, CRC32-verified):
+ *   - com.zte.sensormodule.zte_ov50e40_aston.bin sha256={m50e.sha256[:16]}...
+ *   - com.zte.sensormodule.zte_ov16a1q_aston.bin sha256={m16a.sha256[:16]}...
+ *   - com.zte.sensormodule.zte_ov50d40_aston.bin sha256={m50d.sha256[:16]}...
+ */
+#ifndef _NX789J_CAM_TABLES_H_
+#define _NX789J_CAM_TABLES_H_
+
+#include <stdint.h>
+
+struct nx_cam_reg16 {{
+\tuint16_t reg;
+\tuint8_t val;
+\tuint8_t pad;
+}};
+
+/* DW9784 VCM Autofocus + OIS Centering (CCI0-M1 GPIO 115/116, 7-bit 0x72, 16-bit BE reg & data) */
+#define NX_DW9784_ADDR7                 0x72u   /* 8-bit 0xE4 */
+#define NX_DW9784_REG_PWR_DN            0xD002u /* 0x0001 (+4 ms) */
+#define NX_DW9784_REG_DSP_EN            0xD001u /* 0x0001 (+25 ms DSP boot) */
+#define NX_DW9784_REG_UNLOCK            0xEBF1u /* 0x56FA (+1 ms unlock) */
+#define NX_DW9784_REG_OIS_MODE          0x7012u /* 0x0001 (+1 ms) */
+#define NX_DW9784_REG_OIS_CENTER        0x7011u /* 0x0001 (+1 ms hold lens centered) */
+#define NX_DW9784_REG_VCM_DAC           0xD013u /* 10-bit VCM DAC code 0..1023 */
+#define NX_DW9784_INIT_CODE             400u    /* Factory actuatorDriver initialCode = 400 (0x0190) */
+#define NX_DW9784_MAX_CODE              1023u
+#define NX_DW9784_SOFT_STEP             32u     /* Max DAC delta per soft-landing step */
+#define NX_DW9784_STEP_US               500u    /* Settling interval between soft-landing steps */
+
+{fmt_reg16_table("nx_ov50e40_mode7", ov50e_m7["regs"], "OV50E40_ASTON mode 7: 1920x1080 RAW10 BGGR 3-trio C-PHY (llp=237, fll=1318@240fps -> VTS=10544@30fps, 93.8% FOV)")}
+{fmt_reg16_table("nx_ov16a1q_mode1", ov16a_m1["regs"], "OV16A1Q_ASTON mode 1: 2304x1728 RAW10 GBRG 4-lane D-PHY (self-contained w/ 0x0103=1, llp=850, fll=3920@30fps)")}
+{fmt_reg16_table("nx_ov50d40_init", ov50d_init, "OV50D40_ASTON init: 1649 regs (starts w/ 0x0103=1)")}
+{fmt_reg16_table("nx_ov50d40_mode1", ov50d_m1["regs"], "OV50D40_ASTON mode 1: 3840x2160 RAW10 BGGR 4-lane D-PHY deskew=1 (llp=650, fll=2564@60fps -> VTS=5128@30fps)")}
+#endif /* _NX789J_CAM_TABLES_H_ */
+"""
+    OUT_HDR.write_text(hdr, encoding="utf-8", newline="\n")
+    print(f"GENERATED {OUT_HDR} ({len(hdr):,} B)")
+    print(f"  ov50e40_mode7 : {len(ov50e_m7['regs'])} regs ({ov50e_m7['w']}x{ov50e_m7['h']} fps={ov50e_m7['fps']:.2f})")
+    print(f"  ov16a1q_mode1 : {len(ov16a_m1['regs'])} regs ({ov16a_m1['w']}x{ov16a_m1['h']} fps={ov16a_m1['fps']:.2f})")
+    print(f"  ov50d40_init  : {len(ov50d_init)} regs")
+    print(f"  ov50d40_mode1 : {len(ov50d_m1['regs'])} regs ({ov50d_m1['w']}x{ov50d_m1['h']} fps={ov50d_m1['fps']:.2f})")
+
+
+if __name__ == "__main__":
+    main()

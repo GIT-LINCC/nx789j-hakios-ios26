@@ -38,8 +38,12 @@ camera_native_fill_profile(uint32_t sensor, const struct redwood_camera_info *in
 		supported = (info->flags & REDWOOD_CAM_INFO_FLAG_FRONT_DETECTED) != 0 &&
 		    info->front_chip_id != 0;
 		chip_id = info->front_chip_id;
+	} else if (sensor == 3) {
+		supported = (info->flags & REDWOOD_CAM_INFO_FLAG_ULTRA_DETECTED) != 0;
+		chip_id = 0x5044u;
 	}
-	if (!supported || info->width == 0 || info->height == 0 || info->stride < info->width) {
+	if (!supported || info->active_sensor != sensor ||
+	    info->width == 0 || info->height == 0 || info->stride < info->width) {
 		return false;
 	}
 	memset(profile, 0, sizeof(*profile));
@@ -54,6 +58,25 @@ camera_native_fill_profile(uint32_t sensor, const struct redwood_camera_info *in
 	profile->info_flags = info->flags;
 	profile->chip_id = chip_id;
 	return true;
+}
+
+static int
+camera_native_select_sensor(int fd, uint32_t sensor)
+{
+	struct redwood_camera_command cmd = {
+		.command = REDWOOD_CAMERA_SENSOR,
+		.a = sensor,
+		.b = ~0u,
+	};
+	ssize_t written = write(fd, &cmd, sizeof(cmd));
+
+	if (written != (ssize_t)sizeof(cmd)) {
+		if (written >= 0) {
+			errno = EIO;
+		}
+		return -1;
+	}
+	return 0;
 }
 
 static int
@@ -72,8 +95,8 @@ camera_native_open_fd(void)
 }
 
 /*
- * Lightweight zero-power probe for device creation: queries CAMIOC_G_INFO and closes immediately
- * without starting streaming or holding DMA buffers.
+ * Lightweight zero-power probe for device creation: selects sensor, queries CAMIOC_G_INFO,
+ * and closes immediately without starting streaming or holding DMA buffers.
  */
 static int
 camera_native_probe(uint32_t sensor, struct redwood_camera_profile *profile)
@@ -82,12 +105,18 @@ camera_native_probe(uint32_t sensor, struct redwood_camera_profile *profile)
 	int fd, err;
 
 	memset(profile, 0, sizeof(*profile));
-	if (sensor != 1 && sensor != 2) {
+	if (sensor < 1 || sensor > 3) {
 		errno = ENOTSUP;
 		return -1;
 	}
 	fd = camera_native_open_fd();
 	if (fd < 0) {
+		return -1;
+	}
+	if (camera_native_select_sensor(fd, sensor) != 0) {
+		err = errno;
+		close(fd);
+		errno = err;
 		return -1;
 	}
 	memset(&info, 0, sizeof(info));
@@ -116,13 +145,16 @@ camera_native_open(uint32_t sensor, struct redwood_camera_profile *profile)
 	int device = -1, err;
 
 	memset(profile, 0, sizeof(*profile));
-	if (sensor != 1 && sensor != 2) {
+	if (sensor < 1 || sensor > 3) {
 		errno = ENOTSUP;
 		return -1;
 	}
 	device = camera_native_open_fd();
 	if (device < 0) {
 		return -1;
+	}
+	if (camera_native_select_sensor(device, sensor) != 0) {
+		goto fail;
 	}
 	memset(&info, 0, sizeof(info));
 	if (ioctl(device, CAMIOC_G_INFO, &info) != 0) {
@@ -131,21 +163,6 @@ camera_native_open(uint32_t sensor, struct redwood_camera_profile *profile)
 	if (!camera_native_fill_profile(sensor, &info, profile)) {
 		errno = ENOTSUP;
 		goto fail;
-	}
-	if (info.active_sensor != sensor) {
-		struct redwood_camera_command cmd = {
-			.command = REDWOOD_CAMERA_SENSOR,
-			.a = sensor,
-			.b = ~0u,
-		};
-		ssize_t written = write(device, &cmd, sizeof(cmd));
-
-		if (written != (ssize_t)sizeof(cmd) && errno != ENOTSUP) {
-			if (written >= 0) {
-				errno = EIO;
-			}
-			goto fail;
-		}
 	}
 	return device;
 

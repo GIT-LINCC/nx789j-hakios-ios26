@@ -71,7 +71,9 @@ struct redwood_camera_command {
 #define REDWOOD_CAM_INFO_FLAG_NATIVE_PROFILE    (1u << 5)
 #define REDWOOD_CAM_INFO_FLAG_FRONT_MODE4       (1u << 6)
 #define REDWOOD_CAM_INFO_FLAG_BACK_MODE24       (1u << 7)
-#define REDWOOD_CAM_INFO_FLAG_BUILTIN_WIDE      (1u << 8) /* Built-in OV50E40 mode 8; no .tab upload needed */
+#define REDWOOD_CAM_INFO_FLAG_BUILTIN_WIDE      (1u << 8) /* Built-in OV50E40 mode 7 (1920x1080); no .tab upload */
+#define REDWOOD_CAM_INFO_FLAG_ULTRA_DETECTED    (1u << 9) /* Built-in OV50D40 Rear Ultra-Wide (3840x2160) */
+#define REDWOOD_CAM_INFO_FLAG_AF_VCM            (1u << 10) /* DW9784 VCM autofocus active on Rear Wide */
 
 struct redwood_camera_info {
 	uint32_t        flags;          /* REDWOOD_CAM_INFO_FLAG_* */
