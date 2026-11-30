@@ -1017,7 +1017,9 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 
 		/* dynamic RPMh DDR/LLCC floor when memlat is off: active -> idle -> dark */
 		if (ddr_dynamic) {
-			bool active = !panel_dark && (boosted || gpu_busy > 150 || level[0] >= 2 || busy[0] > 750 || (domains > 1 && (level[1] >= 1 || busy[1] > 650)));
+			extern bool hakios_dada_camera_streaming(void) __attribute__((weak));
+			bool cam_live = (hakios_dada_camera_streaming != NULL && hakios_dada_camera_streaming());
+			bool active = cam_live || (!panel_dark && (boosted || gpu_busy > 150 || level[0] >= 2 || busy[0] > 750 || (domains > 1 && (level[1] >= 1 || busy[1] > 650))));
 			uint32_t target_ib = active ? ddr_active_ib : (panel_dark ? MIN(ddr_idle_ib, ddr_dark_ib) : ddr_idle_ib);
 
 			if (active) {

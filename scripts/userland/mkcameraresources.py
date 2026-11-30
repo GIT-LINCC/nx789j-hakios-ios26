@@ -39,6 +39,9 @@ ISP_FEATURES = (
     "IrisSupported", "IrisVideoStabilizationSupported",
     # V53 (iPhone18,1) ANE/Espresso/Metal inference, smudge, smart-camera & multi-cam/VIS features
     "LensSmudgeDetectionSupported",
+    "SmartFramingSupported",
+    "FaceAwareVideoStabilizationSupported",
+    "CinematicFramingSupportedForContinuityCapture",
     "smartCameraSupported",
     "visionDataDeliverySupported",
     "realtimeFSDNetSupported",

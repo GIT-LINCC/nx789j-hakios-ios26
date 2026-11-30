@@ -38,6 +38,7 @@
 #include <mach/mach_time.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#include <os/lock.h>
 #include <pthread.h>
 #include <ptrauth.h>
 #include <stdarg.h>
@@ -623,6 +624,66 @@ sbp_node_render(id self, __unused SEL selector, void *sample_buffer, __unused id
 	}
 }
 
+/*
+ * On V53 (iPhone18,1), the front camera instantiates BWSmartFramingPerceptionSinkNode for
+ * Center Stage ANE gaze/face framing. Without ANE/Espresso, BWInferenceScheduler leaves the
+ * connection's BWInferenceSchedulerFramebuffer == nil, and performInferencesForConnection:...
+ * then dereferences [NULL + 0xc] (failedJobStatus, SIGSEGV far=0xc at CMCapture+0x1aee3d2ec).
+ * Neutralize the ANE sink node AND guard BWInferenceScheduler against any nil framebuffer.
+ */
+static void
+smart_framing_sink_render(id self, __unused SEL selector, __unused void *sample_buffer, __unused id input)
+{
+	static bool said;
+
+	if (!said) {
+		said = true;
+		say("redwood: media: %s render skipped (no ANE SmartFraming)\n",
+		    self != nil ? object_getClassName(self) : "nil");
+	}
+}
+
+static IMP original_inference_perform;
+
+static int
+inference_perform(id self, SEL selector, uint64_t conn_id,
+    CMSampleBufferRef input_sb, CMSampleBufferRef attach_sb, id skip_types)
+{
+	if (self != nil) {
+		Class cls = object_getClass(self);
+		Ivar lock_iv = class_getInstanceVariable(cls, "_connectionsLock");
+		Ivar map_iv = class_getInstanceVariable(cls, "_connectionsByIdentifier");
+		if (lock_iv != NULL && map_iv != NULL) {
+			os_unfair_lock_t lock = (os_unfair_lock_t)((char *)(void *)self + ivar_getOffset(lock_iv));
+			id map = *(id *)((char *)(void *)self + ivar_getOffset(map_iv));
+			id fb = nil;
+
+			os_unfair_lock_lock(lock);
+			if (map != nil) {
+				id conn = ((id (*)(id, SEL, id))objc_msgSend)(map,
+				    sel_registerName("objectForKey:"), (id)(uintptr_t)conn_id);
+				if (conn != nil) {
+					fb = ((id (*)(id, SEL))objc_msgSend)(conn, sel_registerName("framebuffer"));
+				}
+			}
+			os_unfair_lock_unlock(lock);
+
+			if (fb == nil) {
+				static unsigned skip_cnt;
+				if (skip_cnt < 8) {
+					skip_cnt++;
+					say("redwood: media: skipping BWInferenceScheduler performInferences "
+					    "(conn=%llu framebuffer=nil; avoids SIGSEGV far=0xc)\n",
+					    (unsigned long long)conn_id);
+				}
+				return 0;
+			}
+		}
+	}
+	return ((int (*)(id, SEL, uint64_t, CMSampleBufferRef, CMSampleBufferRef, id))original_inference_perform)(
+	    self, selector, conn_id, input_sb, attach_sb, skip_types);
+}
+
 static bool
 is_node(id node, const char *name)
 {
@@ -1148,6 +1209,13 @@ static struct replacement {
 	  (IMP)sbp_node_prepare, NULL, true, false },
 	{ "BWSISNode", "renderSampleBuffer:forInput:",
 	  (IMP)sbp_node_render, NULL, true, false },
+	{ "BWSmartFramingPerceptionSinkNode", "prepareForCurrentConfigurationToBecomeLive",
+	  (IMP)sbp_node_prepare, NULL, true, false },
+	{ "BWSmartFramingPerceptionSinkNode", "renderSampleBuffer:forInput:",
+	  (IMP)smart_framing_sink_render, NULL, true, false },
+	{ "BWInferenceScheduler",
+	  "performInferencesForConnection:usingInputSampleBuffer:attachingResultsToSampleBuffer:skippingInferencesWithTypes:",
+	  (IMP)inference_perform, &original_inference_perform, true, false },
 	{ "BWNodeOutput", "emitSampleBuffer:",
 	  (IMP)emit_sample_buffer, &original_emit_sample_buffer, true, false },
 	{ "BWNodeOutput", "emitNodeError:",

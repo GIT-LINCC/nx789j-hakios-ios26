@@ -2296,7 +2296,34 @@ nx789j_probe_stage2_thread(void *arg __unused, wait_result_t w __unused)
 #define S3_CSID_LITE_AUP_RDI0           (1u << 20)
 #define S3_CSID_RDI0_IRQ_EOF            (1u << 3)
 #define S3_CSID_RDI0_IRQ_SOF            (1u << 4)
+#define S3_CSID_RDI0_IRQ_OVERFLOW_REC   (1u << 19) /* cam_ife_csid_lite880.h: back-pressure/output FIFO overflow */
 #define S3_CSID_RDI0_IRQ_RUP_DONE       (1u << 23)
+
+/* SM8750 CAMNOC RT QoS for RT1 (IFE_LITE_0,1_RDI) — sun-camera.dtsi L1742 (enable-secure-qos-update)
+ * + qcom_scm.h L191-194 (QCOM_SCM_SVC_CAMERA=0x18, QCOM_SCM_CAMERA_UPDATE_CAMNOC_QOS=0x0A)
+ * + cpastop_v980_100.h L399-435 */
+#define S3_CAMNOC_RT_PHYS               0x0ad90000UL
+#define S3_CAMNOC_RT_SIZE               0x9000UL
+#define S3_CAMNOC_RT1_PRIORITYLUT_LOW   0x4830u
+#define S3_CAMNOC_RT1_PRIORITYLUT_HIGH  0x4834u
+#define S3_CAMNOC_RT1_URGENCY_LOW       0x4838u
+#define S3_CAMNOC_RT1_DANGERLUT_LOW     0x4840u
+#define S3_CAMNOC_RT1_SAFELUT_LOW       0x4848u
+#define S3_CAMNOC_RT1_PRIO_LOW_VAL      0x55544444u
+#define S3_CAMNOC_RT1_PRIO_HIGH_VAL     0x66666665u
+#define S3_CAMNOC_RT1_URGENCY_VAL       0x00001c40u
+#define S3_CAMNOC_RT1_DANGER_VAL        0xffffff00u
+#define S3_CAMNOC_RT1_SAFE_VAL          0x0000000fu
+#define S3_BCM_MM0_LIVE_IB              0x1000u /* >=3 GB/s camnoc-axi-min-ib-bw + 120 Hz DPU coexistence */
+
+/* Qualcomm ARM64 SMC calling convention (matches hakios_dada_gpu.c + Linux qcom_scm.h) */
+#define S3_SCM_64                       (1ULL << 30)
+#define S3_SCM_SIP                      (2ULL << 24)
+#define S3_SCM_CALL(svc, cmd)           (((uint64_t)(svc) << 8) | (uint64_t)(cmd))
+#define S3_SCM_SVC_CAMERA               0x18u
+#define S3_SCM_CAM_UPDATE_QOS           0x0Au
+#define S3_SCM_CAM_QOS_ARGINFO          0x83u /* QCOM_SCM_ARGS(3, VAL=0, RW=2, VAL=0) */
+#define S3_SCM_INTERRUPTED              1ULL
 
 /* IFE-Lite 0 v980 BUS WM0 registers (camss-vfe-gen4.c, base 0x0ad6e000, BUS_REG_BASE 0x200) */
 #define S3_VFE_HW_VERSION               0x000u
@@ -2319,7 +2346,70 @@ nx789j_probe_stage2_thread(void *arg __unused, wait_result_t w __unused)
 #define S3_VFE_WM_CFG_FRAME_MODE        (1u << 16)
 
 /* Persistent MMIO mappings & lock-free quiesce state for Stage 3A */
-static vm_offset_t s3_smmu_va, s3_csid_va, s3_vfe_va, s3_tpg_va;
+static vm_offset_t s3_smmu_va, s3_csid_va, s3_vfe_va, s3_tpg_va, s3_camnoc_rt_va;
+
+static int32_t
+s3_scm_call(uint64_t fn, uint64_t arginfo, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t *ans)
+{
+	uint64_t session = 0;
+
+	for (int i = 0; i < 100; i++) {
+		register uint64_t x0 __asm__("x0") = (i == 0) ? fn : S3_SCM_INTERRUPTED;
+		register uint64_t x1 __asm__("x1") = arginfo;
+		register uint64_t x2 __asm__("x2") = a0;
+		register uint64_t x3 __asm__("x3") = a1;
+		register uint64_t x4 __asm__("x4") = a2;
+		register uint64_t x5 __asm__("x5") = 0;
+		register uint64_t x6 __asm__("x6") = session;
+		register uint64_t x7 __asm__("x7") = 0;
+
+		__asm__ volatile ("smc #0"
+		    : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3),
+		      "+r" (x4), "+r" (x5), "+r" (x6), "+r" (x7)
+		    :
+		    : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+		session = x6;
+		if (x0 != S3_SCM_INTERRUPTED) {
+			if (ans != NULL) {
+				*ans = x1;
+			}
+			return (int32_t)x0;
+		}
+	}
+	return -1;
+}
+
+static void
+s3_camnoc_rt1_qos_up(void)
+{
+	uint64_t ans = ~0ULL;
+	int32_t scm_r = s3_scm_call(
+	    S3_SCM_64 | S3_SCM_SIP | S3_SCM_CALL(S3_SCM_SVC_CAMERA, S3_SCM_CAM_UPDATE_QOS),
+	    S3_SCM_CAM_QOS_ARGINFO, 0ULL /* CAM_QOS_UPDATE_TYPE_STATIC */, 0ULL, 0ULL, &ans);
+
+	if (s3_camnoc_rt_va == 0) {
+		s3_camnoc_rt_va = ml_io_map(S3_CAMNOC_RT_PHYS, S3_CAMNOC_RT_SIZE);
+	}
+	if (s3_camnoc_rt_va == 0) {
+		say("camnoc: SCM static QoS r=%d ans=%#llx (MMIO map failed)\n", scm_r, (unsigned long long)ans);
+		return;
+	}
+	if (scm_r != 0) {
+		/* Non-secure fallback if TZ declines */
+		wr(s3_camnoc_rt_va + S3_CAMNOC_RT1_PRIORITYLUT_LOW, S3_CAMNOC_RT1_PRIO_LOW_VAL);
+		wr(s3_camnoc_rt_va + S3_CAMNOC_RT1_PRIORITYLUT_HIGH, S3_CAMNOC_RT1_PRIO_HIGH_VAL);
+		wr(s3_camnoc_rt_va + S3_CAMNOC_RT1_URGENCY_LOW, S3_CAMNOC_RT1_URGENCY_VAL);
+		wr(s3_camnoc_rt_va + S3_CAMNOC_RT1_DANGERLUT_LOW, S3_CAMNOC_RT1_DANGER_VAL);
+		wr(s3_camnoc_rt_va + S3_CAMNOC_RT1_SAFELUT_LOW, S3_CAMNOC_RT1_SAFE_VAL);
+	}
+	say("camnoc: SCM static QoS r=%d ans=%#llx -> RT1 prio=%#x/%#x urg=%#x danger=%#x safe=%#x\n",
+	    scm_r, (unsigned long long)ans,
+	    rd(s3_camnoc_rt_va + S3_CAMNOC_RT1_PRIORITYLUT_LOW),
+	    rd(s3_camnoc_rt_va + S3_CAMNOC_RT1_PRIORITYLUT_HIGH),
+	    rd(s3_camnoc_rt_va + S3_CAMNOC_RT1_URGENCY_LOW),
+	    rd(s3_camnoc_rt_va + S3_CAMNOC_RT1_DANGERLUT_LOW),
+	    rd(s3_camnoc_rt_va + S3_CAMNOC_RT1_SAFELUT_LOW));
+}
 static uint32_t s3_hw_active;           /* atomic: 1 while Stage 3A clocks/blocks active */
 static uint32_t s3_streaming;           /* atomic: 1 while TPG/CSID/VFE enabled */
 static uint32_t s3_smmu_active;         /* atomic: 1 when we installed a new SID 0x1c00 SMR */
@@ -2513,15 +2603,15 @@ s3_clocks_up(struct s3_clk_state *st)
 		{ "gcc_camera_sf_axi",       0x26024u, true,  true,  0u, false },
 		{ "gcc_camera_xo",           0x26034u, false, false, 0u, false },
 	};
-	/* RCG2 CFG = (src << 8) | hid_div (Linux camcc-sm8750.c) */
+	/* RCG2 CFG = (src << 8) | hid_div (Linux camcc-sm8750.c; stock SVS @ mmcx.lvl=128) */
 	static const struct s3_rcg_desc rcg_init[7] = {
 		{ "cam_cc_xo_src (19.2M)",           0x11364u, 0x000u, 0u, false }, /* BI_TCXO_AO / 1 */
 		{ "cam_cc_slow_ahb_src (80M)",       0x10100u, 0x20eu, 0u, false }, /* PLL0_EVEN(600) / 7.5 */
 		{ "cam_cc_fast_ahb_src (300M)",      0x100dcu, 0x203u, 0u, false }, /* PLL0_EVEN(600) / 2 */
-		{ "cam_cc_camnoc_rt_axi_src (200M)", 0x112e8u, 0x205u, 0u, false }, /* PLL0_EVEN(600) / 3 */
-		{ "cam_cc_cphy_rx_src (400M)",       0x11068u, 0x105u, 0u, false }, /* PLL0_MAIN(1200) / 3 */
-		{ "cam_cc_ife_lite_src (400M)",      0x11150u, 0x105u, 0u, false }, /* PLL0_MAIN(1200) / 3 */
-		{ "cam_cc_ife_lite_csid_src (400M)", 0x1117cu, 0x105u, 0u, false }, /* PLL0_MAIN(1200) / 3 */
+		{ "cam_cc_camnoc_rt_axi_src (400M)", 0x112e8u, 0x202u, 0u, false }, /* PLL0_EVEN(600) / 1.5 (SVS) */
+		{ "cam_cc_cphy_rx_src (480M)",       0x11068u, 0x104u, 0u, false }, /* PLL0_MAIN(1200) / 2.5 (SVS) */
+		{ "cam_cc_ife_lite_src (480M)",      0x11150u, 0x104u, 0u, false }, /* PLL0_MAIN(1200) / 2.5 (SVS) */
+		{ "cam_cc_ife_lite_csid_src (480M)", 0x1117cu, 0x104u, 0u, false }, /* PLL0_MAIN(1200) / 2.5 (SVS) */
 	};
 	static const struct s3_cbcr_desc camcc_init[13] = {
 		{ "cam_top_ahb",        0x113acu, false, true,  0u, false },
@@ -2560,7 +2650,7 @@ s3_clocks_up(struct s3_clk_state *st)
 	}
 	if (vote_bcm != 0) {
 		uint32_t mm1_on = (1u << 30) | (1u << 29) | (1u << 14) | 1u;
-		uint32_t mm0_bw = (1u << 30) | (1u << 29) | (0x200u << 14) | 0x200u;
+		uint32_t mm0_bw = (1u << 30) | (1u << 29) | (S3_BCM_MM0_LIVE_IB << 14) | S3_BCM_MM0_LIVE_IB;
 		bool mm1_ok = hakios_rpmh_write("MM1", mm1_on);
 		bool mm0_ok = hakios_rpmh_write("MM0", mm0_bw);
 		st->mm1_voted = mm1_ok;
@@ -3837,11 +3927,11 @@ s3b_clocks_up_phy(struct s3b_clk_state *st, uint32_t phy_idx)
 		{ "cam_cc_xo_src (19.2M)",            0x11364u, 0x000u, 0u, false },
 		{ "cam_cc_slow_ahb_src (80M)",        0x10100u, 0x20eu, 0u, false },
 		{ "cam_cc_fast_ahb_src (300M)",       0x100dcu, 0x203u, 0u, false },
-		{ "cam_cc_camnoc_rt_axi_src (200M)",  0x112e8u, 0x205u, 0u, false },
-		{ "cam_cc_cphy_rx_src (400M)",        0x11068u, 0x105u, 0u, false },
+		{ "cam_cc_camnoc_rt_axi_src (400M)",  0x112e8u, 0x202u, 0u, false }, /* PLL0_EVEN(600) / 1.5 (SVS) */
+		{ "cam_cc_cphy_rx_src (480M)",        0x11068u, 0x104u, 0u, false }, /* PLL0_MAIN(1200) / 2.5 (SVS) */
 		{ "cam_cc_csi0phytimer_src (400M)",   0x10000u, 0x105u, 0u, false }, /* PLL0_MAIN(1200) / 3 */
-		{ "cam_cc_ife_lite_src (400M)",       0x11150u, 0x105u, 0u, false },
-		{ "cam_cc_ife_lite_csid_src (400M)",  0x1117cu, 0x105u, 0u, false },
+		{ "cam_cc_ife_lite_src (480M)",       0x11150u, 0x104u, 0u, false }, /* PLL0_MAIN(1200) / 2.5 (SVS) */
+		{ "cam_cc_ife_lite_csid_src (480M)",  0x1117cu, 0x104u, 0u, false }, /* PLL0_MAIN(1200) / 2.5 (SVS) */
 	};
 	static const struct s3_cbcr_desc camcc_init[15] = {
 		{ "cam_top_ahb",        0x113acu, false, true,  0u, false },
@@ -3899,7 +3989,7 @@ s3b_clocks_up_phy(struct s3b_clk_state *st, uint32_t phy_idx)
 	}
 	if (vote_bcm != 0) {
 		uint32_t mm1_on = (1u << 30) | (1u << 29) | (1u << 14) | 1u;
-		uint32_t mm0_bw = (1u << 30) | (1u << 29) | (0x200u << 14) | 0x200u;
+		uint32_t mm0_bw = (1u << 30) | (1u << 29) | (S3_BCM_MM0_LIVE_IB << 14) | S3_BCM_MM0_LIVE_IB;
 		bool mm1_ok = hakios_rpmh_write("MM1", mm1_on);
 		bool mm0_ok = hakios_rpmh_write("MM0", mm0_bw);
 		st->mm1_voted = mm1_ok;
@@ -4001,7 +4091,9 @@ s3b_clocks_up_phy(struct s3b_clk_state *st, uint32_t phy_idx)
 			goto fail;
 		}
 	}
-	say("s3b: CAMCC clocks ON (8 RCGs, 15/15 CBCRs incl. csi%uphytimer/csiphy%u)\n", phy_idx, phy_idx);
+	s3_camnoc_rt1_qos_up();
+	say("s3b: CAMCC clocks ON (SVS 400M camnoc/480M ife_lite, 15/15 CBCRs incl. csi%uphytimer/csiphy%u, CAMNOC RT1 QoS)\n",
+	    phy_idx, phy_idx);
 	return true;
 
 fail:
@@ -6091,6 +6183,7 @@ static uint64_t nx_live_session_frames;
 static uint64_t nx_live_sensor_frames[4];
 static uint32_t nx_live_err;
 static uint32_t nx_live_rearms;
+static uint32_t nx_live_ovf_rec;
 static uint32_t nx_live_wdog_trips;
 static uint64_t nx_live_last_activity;
 
@@ -6319,8 +6412,10 @@ nx_live_write_reg16_table(const struct s2_bus *bus, uint8_t addr7,
 
 /* ---- DW9784 VCM Autofocus + OIS Centering (Rear Wide OV50E40 on CCI0-M1 0x72) ---- */
 
+#define NX_DW9784_MAX_VBI_STEPS         10u     /* Keep live VBI focus slew <= ~12 ms (< 29.9 ms VBI) */
+
 static bool
-nx_live_vcm_walk_locked(uint32_t target)
+nx_live_vcm_walk_budget_locked(uint32_t target, uint32_t max_steps)
 {
 	if (!nx_live_vcm_ok || !nx_live_bus.taken) {
 		return false;
@@ -6332,6 +6427,7 @@ nx_live_vcm_walk_locked(uint32_t target)
 	if (cur == target) {
 		return true;
 	}
+	uint32_t moved = 0u;
 	while (cur != target) {
 		if (__atomic_load_n(&cam_quiescing, __ATOMIC_ACQUIRE) != 0u) {
 			return false;
@@ -6348,11 +6444,21 @@ nx_live_vcm_walk_locked(uint32_t target)
 		}
 		nx_live_vcm_pos = cur;
 		nx_live_vcm_steps++;
+		moved++;
+		if (max_steps != 0u && moved >= max_steps) {
+			break;
+		}
 		if (cur != target) {
 			us(NX_DW9784_STEP_US);
 		}
 	}
 	return true;
+}
+
+static bool
+nx_live_vcm_walk_locked(uint32_t target)
+{
+	return nx_live_vcm_walk_budget_locked(target, 0u);
 }
 
 static void
@@ -6842,6 +6948,109 @@ nx_live_watchdog_cb(__unused thread_call_param_t p0, __unused thread_call_param_
 	lck_mtx_unlock(&nx_live_lock);
 }
 
+static bool
+nx_live_isp_arm_locked(const struct nx_live_sensor_spec *sp, uint64_t slot_pa, uint32_t *init_fifo_out)
+{
+	/* Reset CSID-Lite 0 cleanly while sensor is in LP-11 */
+	wr(s3_csid_va + S3_CSID_TOP_IRQ_CLEAR, 0xffffffffu);
+	wr(s3_csid_va + S3_CSID_BUF_DONE_IRQ_CLEAR, 0xffffffffu);
+	wr(s3_csid_va + S3_CSID_CSI2_RX_IRQ_CLEAR, 0xffffffffu);
+	wr(s3_csid_va + S3_CSID_RDI0_IRQ_CLEAR, 0xffffffffu);
+	wr(s3_csid_va + S3_CSID_IRQ_CMD, 1u);
+	wr(s3_csid_va + S3_CSID_TOP_IRQ_MASK,
+	    S3_CSID_TOP_RST_DONE | S3_CSID_TOP_BUF_DONE | S3_CSID_TOP_RDI0_IRQ | S3_CSID_TOP_RX_IRQ);
+	wr(s3_csid_va + S3_CSID_BUF_DONE_IRQ_MASK, S3_CSID_BUF_DONE_RDI0);
+	wr(s3_csid_va + S3_CSID_RST_CFG, (1u << 4) | 1u);
+	wr(s3_csid_va + S3_CSID_RST_CMD, (1u << 0) | (1u << 2));
+	bool rst_ok = false;
+	for (unsigned i = 0; i < 1000u; i++) {
+		uint32_t st = rd(s3_csid_va + S3_CSID_TOP_IRQ_STATUS);
+		if ((st & S3_CSID_TOP_RST_DONE) != 0u) {
+			nx_live_reset_status = st;
+			rst_ok = true;
+			break;
+		}
+		us(100);
+	}
+	if (!rst_ok) {
+		return false;
+	}
+	wr(s3_csid_va + S3_CSID_TOP_IRQ_CLEAR, S3_CSID_TOP_RST_DONE);
+	wr(s3_csid_va + S3_CSID_IRQ_CMD, 1u);
+
+	/* Arm VFE-Lite 0 WM0 + CSID-Lite 0 external CSIPHY */
+	wr(s3_vfe_va + S3_VFE_BUS_WM_CGC_OVERRIDE, 0x07ffffffu);
+	wr(s3_vfe_va + S3_VFE_BUS_WM_TEST_BUS_CTRL, 0u);
+	wr(s3_vfe_va + S3_VFE_BUS_WM0_FRAME_INCR, sp->frame_bytes >> 8);
+	wr(s3_vfe_va + S3_VFE_BUS_WM0_IMAGE_CFG_0, 0xffffu);
+	wr(s3_vfe_va + S3_VFE_BUS_WM0_IMAGE_CFG_2, 0xffffu);
+	wr(s3_vfe_va + S3_VFE_BUS_WM0_PACKER_CFG, 0u);
+	wr(s3_vfe_va + S3_VFE_BUS_WM0_IRQ_SUB_PERIOD, 0u);
+	wr(s3_vfe_va + S3_VFE_BUS_WM0_IRQ_SUB_PATTERN, 1u);
+	wr(s3_vfe_va + S3_VFE_BUS_WM0_MMU_PREF_CFG, 1u);
+	wr(s3_vfe_va + S3_VFE_BUS_WM0_MMU_PREF_MAX, 0xffffffffu);
+	wr(s3_vfe_va + S3_VFE_BUS_WM0_CFG, S3_VFE_WM_CFG_EN | S3_VFE_WM_CFG_FRAME_MODE);
+
+	wr(s3_csid_va + S3_CSID_CSI2_RX_CFG0, sp->rx_cfg0);
+	wr(s3_csid_va + S3_CSID_CSI2_RX_CFG1, 1u | (1u << 6)); /* ECC_CORRECTION_EN | MISR_EN */
+
+	uint32_t rdi0_cfg0 = (1u << 5) | (1u << 6) | (1u << 8) |
+	    (0xfu << 12) | (0x2bu << 16) | (0u << 22) | (0u << 27);
+	wr(s3_csid_va + S3_CSID_RDI0_CFG0, rdi0_cfg0);
+	wr(s3_csid_va + S3_CSID_RDI0_CFG1, 1u << 15);
+	wr(s3_csid_va + S3_CSID_RDI0_ERR_RECOVERY_CFG0, 9u);
+	wr(s3_csid_va + S3_CSID_RDI0_CTRL, 0u);
+	wr(s3_csid_va + S3_CSID_RDI0_CFG0, rdi0_cfg0 | (1u << 31));
+
+	wr(s3_csid_va + S3_CSID_TOP_IRQ_MASK,
+	    S3_CSID_TOP_RST_DONE | S3_CSID_TOP_BUF_DONE | S3_CSID_TOP_RDI0_IRQ | S3_CSID_TOP_RX_IRQ);
+	wr(s3_csid_va + S3_CSID_BUF_DONE_IRQ_MASK, S3_CSID_BUF_DONE_RDI0);
+	wr(s3_csid_va + S3_CSID_CSI2_RX_IRQ_MASK, 0x0fffffffu);
+	wr(s3_csid_va + S3_CSID_RDI0_IRQ_MASK, 0x3fffffffu);
+	wr(s3_csid_va + S3_CSID_BUF_DONE_IRQ_CLEAR, 0xffffffffu);
+	wr(s3_csid_va + S3_CSID_RDI0_IRQ_CLEAR, 0xffffffffu);
+	wr(s3_csid_va + S3_CSID_CSI2_RX_IRQ_CLEAR, 0xffffffffu);
+	wr(s3_csid_va + S3_CSID_TOP_IRQ_CLEAR, 0xffffffffu);
+	wr(s3_csid_va + S3_CSID_IRQ_CMD, 1u);
+
+	nx_live_arm_slot(slot_pa);
+	uint32_t fifo = rd(s3_vfe_va + S3_VFE_BUS_WM0_FIFO_COUNT);
+	if (init_fifo_out != NULL) {
+		*init_fifo_out = fifo;
+	}
+	wr(s3_csid_va + S3_CSID_RDI0_CTRL, 1u);
+	__atomic_store_n(&s3_streaming, 1u, __ATOMIC_RELEASE);
+	return true;
+}
+
+static bool
+nx_live_soft_recover_locked(const struct nx_live_sensor_spec *sp, uint32_t readout_us)
+{
+	if (!nx_live_bus.taken || s3_csid_va == 0 || s3_vfe_va == 0) {
+		return false;
+	}
+	if (!nx_live_sensor_stream(sp, &nx_live_bus, false)) {
+		return false;
+	}
+	nx_live_sensor_streaming = false;
+	us(readout_us + 4000u);
+	s3_pipeline_stop();
+	uint32_t fifo = 0u;
+	if (!nx_live_isp_arm_locked(sp, nx_live_pa[nx_live_writing_slot], &fifo)) {
+		return false;
+	}
+	if (!nx_live_sensor_stream(sp, &nx_live_bus, true)) {
+		return false;
+	}
+	nx_live_sensor_streaming = true;
+	nx_live_ovf_rec++;
+	if (nx_live_ovf_rec <= 8u || (nx_live_ovf_rec % 20u) == 0u) {
+		say("live: %s soft CSID/VFE overflow recovery #%u OK (fifo=%u, zero sensor reboot)\n",
+		    sp->name, nx_live_ovf_rec, fifo);
+	}
+	return true;
+}
+
 static int
 nx_live_start_locked(void)
 {
@@ -7172,74 +7381,13 @@ nx_live_start_locked(void)
 		goto fail;
 	}
 
-	/* 7) Reset CSID-Lite 0 AFTER CSIPHY is stable */
-	wr(s3_csid_va + S3_CSID_TOP_IRQ_CLEAR, 0xffffffffu);
-	wr(s3_csid_va + S3_CSID_BUF_DONE_IRQ_CLEAR, 0xffffffffu);
-	wr(s3_csid_va + S3_CSID_CSI2_RX_IRQ_CLEAR, 0xffffffffu);
-	wr(s3_csid_va + S3_CSID_RDI0_IRQ_CLEAR, 0xffffffffu);
-	wr(s3_csid_va + S3_CSID_IRQ_CMD, 1u);
-	wr(s3_csid_va + S3_CSID_TOP_IRQ_MASK,
-	    S3_CSID_TOP_RST_DONE | S3_CSID_TOP_BUF_DONE | S3_CSID_TOP_RDI0_IRQ | S3_CSID_TOP_RX_IRQ);
-	wr(s3_csid_va + S3_CSID_BUF_DONE_IRQ_MASK, S3_CSID_BUF_DONE_RDI0);
-	wr(s3_csid_va + S3_CSID_RST_CFG, (1u << 4) | 1u);
-	wr(s3_csid_va + S3_CSID_RST_CMD, (1u << 0) | (1u << 2));
-	bool rst_ok = false;
-	for (unsigned i = 0; i < 1000u; i++) {
-		uint32_t st = rd(s3_csid_va + S3_CSID_TOP_IRQ_STATUS);
-		if ((st & S3_CSID_TOP_RST_DONE) != 0u) {
-			nx_live_reset_status = st;
-			rst_ok = true;
-			break;
-		}
-		us(100);
-	}
-	if (!rst_ok) {
+	/* 7-8) Reset CSID-Lite 0 + arm VFE-Lite 0 WM0 AFTER CSIPHY is stable */
+	uint32_t init_fifo = 0u;
+	if (!nx_live_isp_arm_locked(sp, nx_live_pa[0], &init_fifo)) {
 		say("live: %s CSID-Lite 0 reset TIMEOUT\n", sp->name);
 		nx_live_err = 25u;
 		goto fail;
 	}
-	wr(s3_csid_va + S3_CSID_TOP_IRQ_CLEAR, S3_CSID_TOP_RST_DONE);
-	wr(s3_csid_va + S3_CSID_IRQ_CMD, 1u);
-
-	/* 8) Arm VFE-Lite 0 WM0 + CSID-Lite 0 external CSIPHY */
-	wr(s3_vfe_va + S3_VFE_BUS_WM_CGC_OVERRIDE, 0x07ffffffu);
-	wr(s3_vfe_va + S3_VFE_BUS_WM_TEST_BUS_CTRL, 0u);
-	wr(s3_vfe_va + S3_VFE_BUS_WM0_FRAME_INCR, sp->frame_bytes >> 8);
-	wr(s3_vfe_va + S3_VFE_BUS_WM0_IMAGE_CFG_0, 0xffffu);
-	wr(s3_vfe_va + S3_VFE_BUS_WM0_IMAGE_CFG_2, 0xffffu);
-	wr(s3_vfe_va + S3_VFE_BUS_WM0_PACKER_CFG, 0u);
-	wr(s3_vfe_va + S3_VFE_BUS_WM0_IRQ_SUB_PERIOD, 0u);
-	wr(s3_vfe_va + S3_VFE_BUS_WM0_IRQ_SUB_PATTERN, 1u);
-	wr(s3_vfe_va + S3_VFE_BUS_WM0_MMU_PREF_CFG, 1u);
-	wr(s3_vfe_va + S3_VFE_BUS_WM0_MMU_PREF_MAX, 0xffffffffu);
-	wr(s3_vfe_va + S3_VFE_BUS_WM0_CFG, S3_VFE_WM_CFG_EN | S3_VFE_WM_CFG_FRAME_MODE);
-
-	wr(s3_csid_va + S3_CSID_CSI2_RX_CFG0, sp->rx_cfg0);
-	wr(s3_csid_va + S3_CSID_CSI2_RX_CFG1, 1u | (1u << 6)); /* ECC_CORRECTION_EN | MISR_EN */
-
-	uint32_t rdi0_cfg0 = (1u << 5) | (1u << 6) | (1u << 8) |
-	    (0xfu << 12) | (0x2bu << 16) | (0u << 22) | (0u << 27);
-	wr(s3_csid_va + S3_CSID_RDI0_CFG0, rdi0_cfg0);
-	wr(s3_csid_va + S3_CSID_RDI0_CFG1, 1u << 15);
-	wr(s3_csid_va + S3_CSID_RDI0_ERR_RECOVERY_CFG0, 9u);
-	wr(s3_csid_va + S3_CSID_RDI0_CTRL, 0u);
-	wr(s3_csid_va + S3_CSID_RDI0_CFG0, rdi0_cfg0 | (1u << 31));
-
-	wr(s3_csid_va + S3_CSID_TOP_IRQ_MASK,
-	    S3_CSID_TOP_RST_DONE | S3_CSID_TOP_BUF_DONE | S3_CSID_TOP_RDI0_IRQ | S3_CSID_TOP_RX_IRQ);
-	wr(s3_csid_va + S3_CSID_BUF_DONE_IRQ_MASK, S3_CSID_BUF_DONE_RDI0);
-	wr(s3_csid_va + S3_CSID_CSI2_RX_IRQ_MASK, 0x0fffffffu);
-	wr(s3_csid_va + S3_CSID_RDI0_IRQ_MASK, 0x3fffffffu);
-	wr(s3_csid_va + S3_CSID_BUF_DONE_IRQ_CLEAR, 0xffffffffu);
-	wr(s3_csid_va + S3_CSID_RDI0_IRQ_CLEAR, 0xffffffffu);
-	wr(s3_csid_va + S3_CSID_CSI2_RX_IRQ_CLEAR, 0xffffffffu);
-	wr(s3_csid_va + S3_CSID_TOP_IRQ_CLEAR, 0xffffffffu);
-	wr(s3_csid_va + S3_CSID_IRQ_CMD, 1u);
-
-	nx_live_arm_slot(nx_live_pa[0]);
-	uint32_t init_fifo = rd(s3_vfe_va + S3_VFE_BUS_WM0_FIFO_COUNT);
-	wr(s3_csid_va + S3_CSID_RDI0_CTRL, 1u);
-	__atomic_store_n(&s3_streaming, 1u, __ATOMIC_RELEASE);
 
 	/* 9) Start sensor MIPI stream */
 	if (!nx_live_sensor_stream(sp, &nx_live_bus, true)) {
@@ -7332,9 +7480,17 @@ nx_live_capture_one_locked(void)
 			nx_live_staged_valid = true;
 		}
 		if (have_focus && nx_live_vcm_ok && req_focus != nx_live_vcm_pos) {
-			if (nx_live_vcm_walk_locked(req_focus)) {
+			if (nx_live_vcm_walk_budget_locked(req_focus, NX_DW9784_MAX_VBI_STEPS)) {
 				nx_live_staged_focus = nx_live_vcm_pos;
 				nx_live_staged_focus_valid = true;
+				if (nx_live_vcm_pos != req_focus) {
+					lck_mtx_lock(&nx_live_exp_lock);
+					if (!nx_live_req_focus_pending) {
+						nx_live_req_focus = req_focus;
+						nx_live_req_focus_pending = true;
+					}
+					lck_mtx_unlock(&nx_live_exp_lock);
+				}
 			} else {
 				say("live: DW9784 focus move to %u failed (video kept alive)\n", req_focus);
 			}
@@ -7343,6 +7499,7 @@ nx_live_capture_one_locked(void)
 
 	uint32_t sof = 0u, last_rearm_sof = 0u, rearm_cnt = 0u;
 	uint32_t acc_top = 0u, acc_rx = 0u, acc_rdi = 0u;
+	uint32_t soft_rec_cnt = 0u;
 	uint32_t readout_us = (uint32_t)(((uint64_t)sp->height * sp->line_ns) / 1000ULL) + 1000u;
 	if (readout_us < 2500u) {
 		readout_us = 2500u;
@@ -7426,6 +7583,9 @@ nx_live_capture_one_locked(void)
 			nx_live_cap.flags |= REDWOOD_CAM_CAPTURE_ADDR_MATCH;
 
 			nx_live_arm_slot(nx_live_pa[next]);
+			if (rd(s3_vfe_va + S3_VFE_BUS_WM0_FIFO_COUNT) == 0u) {
+				nx_live_arm_slot(nx_live_pa[next]);
+			}
 			nx_live_writing_slot = next;
 
 			vm_offset_t fin_va = nx_live_dma_va + (vm_offset_t)finished * nx_live_slot_stride;
@@ -7479,6 +7639,20 @@ nx_live_capture_one_locked(void)
 				wr(s3_csid_va + S3_CSID_CSI2_RX_IRQ_CLEAR, rx_irq);
 			}
 			wr(s3_csid_va + S3_CSID_IRQ_CMD, 1u);
+
+			if ((rdi_irq & S3_CSID_RDI0_IRQ_OVERFLOW_REC) != 0u && soft_rec_cnt < 3u) {
+				s3_spin_us(300u);
+				if ((rd(s3_csid_va + S3_CSID_BUF_DONE_IRQ_STATUS) & S3_CSID_BUF_DONE_RDI0) != 0u) {
+					continue;
+				}
+				soft_rec_cnt++;
+				if (nx_live_soft_recover_locked(sp, readout_us)) {
+					sof = 0u;
+					last_rearm_sof = 0u;
+					rearm_cnt = 0u;
+					continue;
+				}
+			}
 
 			if (rearm_cnt < 4u && sof >= 1u && (sof - last_rearm_sof) >= 1u &&
 			    (rdi_irq & S3_CSID_RDI0_IRQ_EOF) != 0u) {
@@ -7865,6 +8039,14 @@ nx_quiesce_csiphy(vm_offset_t va, volatile uint32_t *flag, bool camcc_hot, uint3
 	}
 }
 
+bool hakios_dada_camera_streaming(void);
+
+bool
+hakios_dada_camera_streaming(void)
+{
+	return __atomic_load_n(&nx_live_hw_active, __ATOMIC_ACQUIRE) != 0u;
+}
+
 /*
  * Shutdown / reboot / panic quiesce (one CPU, interrupts off, no locks, no sleeping, no RPMh):
  * complete no-op when idle or already powered down cleanly.
@@ -8002,7 +8184,7 @@ sysctl_nx789j_cam_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	    "s3a_fnv=0x%08x s3a_sf=0x%x s3a_ok=%u s3a_err=%u "
 	    "s3b_ok=%u s3b_pat_frames=%u s3b_scene_frames=%u s3b_fnv=0x%08x s3b_err=%u "
 	    "live=%u live_on=%u live_sensor=%u live_frames=%llu s1=%llu s2=%llu s3=%llu "
-	    "vcm_ok=%u vcm_pos=%u vcm_steps=%u live_err=%u live_rearm=%u live_wdog=%u dma_held=%u "
+	    "vcm_ok=%u vcm_pos=%u vcm_steps=%u live_err=%u live_rearm=%u live_ovf=%u live_wdog=%u dma_held=%u "
 	    "active=%u q=%u",
 	    dev != NULL ? dev : "unknown", cam_probe_mode, st,
 	    s1_cmddb_found, s1_pm8010m_cnt,
@@ -8019,7 +8201,7 @@ sysctl_nx789j_cam_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	    (unsigned long long)nx_live_sensor_frames[2],
 	    (unsigned long long)nx_live_sensor_frames[3],
 	    nx_live_vcm_ok ? 1u : 0u, nx_live_vcm_pos, nx_live_vcm_steps,
-	    nx_live_err, nx_live_rearms, nx_live_wdog_trips, __atomic_load_n(&nx_live_dma_held, __ATOMIC_ACQUIRE),
+	    nx_live_err, nx_live_rearms, nx_live_ovf_rec, nx_live_wdog_trips, __atomic_load_n(&nx_live_dma_held, __ATOMIC_ACQUIRE),
 	    (__atomic_load_n(&s2_hw_active, __ATOMIC_ACQUIRE) |
 	     __atomic_load_n(&s3_hw_active, __ATOMIC_ACQUIRE) |
 	     __atomic_load_n(&s3b_hw_active, __ATOMIC_ACQUIRE) |

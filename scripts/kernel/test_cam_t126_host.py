@@ -26,16 +26,16 @@ C_TEST = r'''
 #include "nx789j_cam_tables.h"
 #include "camera_isp.h"
 
-/* Mirror kernel DW9784 soft-landing step logic */
+/* Mirror kernel DW9784 soft-landing step logic (max_steps == 0 means full walk) */
 static unsigned
-simulate_vcm_walk(uint32_t start, uint32_t target, uint32_t *final_out)
+simulate_vcm_walk_budget(uint32_t start, uint32_t target, uint32_t max_steps, uint32_t *final_out)
 {
 	if (target > NX_DW9784_MAX_CODE) {
 		target = NX_DW9784_MAX_CODE;
 	}
 	uint32_t cur = start;
 	unsigned steps = 0;
-	while (cur != target) {
+	while (cur != target && (max_steps == 0u || steps < max_steps)) {
 		uint32_t prev = cur;
 		if (target > cur) {
 			uint32_t d = target - cur;
@@ -51,6 +51,12 @@ simulate_vcm_walk(uint32_t start, uint32_t target, uint32_t *final_out)
 	}
 	*final_out = cur;
 	return steps;
+}
+
+static unsigned
+simulate_vcm_walk(uint32_t start, uint32_t target, uint32_t *final_out)
+{
+	return simulate_vcm_walk_budget(start, target, 0u, final_out);
 }
 
 /* Mirror kernel exposure clamping for sensors 1, 2, 3 */
@@ -149,6 +155,32 @@ main(void)
 	assert(pos == 1023u && s4 == 20u);
 	unsigned s5 = simulate_vcm_walk(1023u, 0u, &pos);
 	assert(pos == 0u && s5 == 32u);
+
+	/* 2b. Step 42 (trial-131): bounded live VBI VCM walk (<= 10 steps/frame = <= 320 codes/frame) */
+	uint32_t vbi_pos = 61u;
+	unsigned vbi_frames = 0;
+	while (vbi_pos != 900u) {
+		uint32_t next_pos = vbi_pos;
+		unsigned st = simulate_vcm_walk_budget(vbi_pos, 900u, 10u, &next_pos);
+		assert(st >= 1u && st <= 10u);
+		assert(next_pos > vbi_pos && (next_pos - vbi_pos) <= 10u * NX_DW9784_SOFT_STEP);
+		vbi_pos = next_pos;
+		vbi_frames++;
+		assert(vbi_frames <= 4u);
+	}
+	assert(vbi_pos == 900u && vbi_frames == 3u);
+	/* Reverse large jump 900 -> 61 also converges in 3 bounded frames */
+	vbi_frames = 0;
+	while (vbi_pos != 61u) {
+		uint32_t next_pos = vbi_pos;
+		unsigned st = simulate_vcm_walk_budget(vbi_pos, 61u, 10u, &next_pos);
+		assert(st >= 1u && st <= 10u);
+		assert(next_pos < vbi_pos && (vbi_pos - next_pos) <= 10u * NX_DW9784_SOFT_STEP);
+		vbi_pos = next_pos;
+		vbi_frames++;
+		assert(vbi_frames <= 4u);
+	}
+	assert(vbi_pos == 61u && vbi_frames == 3u);
 
 	/* 3. Per-sensor exposure clamping & OV50D40 << 1 encoding */
 	struct sensor_lim lims[3] = {
@@ -279,6 +311,75 @@ def main():
         print("$", " ".join(cmd))
         subprocess.run(cmd, check=True)
         subprocess.run([str(exe)], check=True)
+
+    # 5. Step 42 (trial-131) regression invariants: SM8750 SVS clocks/CAMNOC QoS/DDR floor + V53 Front SmartFraming guard
+    cam_src = (dev_inc / "hakios_dada_camera.c").read_text(encoding="utf-8")
+    for needle in (
+        "S3_CSID_RDI0_IRQ_OVERFLOW_REC",
+        "S3_CAMNOC_RT_PHYS",
+        "0x0ad90000UL",
+        "S3_CAMNOC_RT1_PRIORITYLUT_LOW",
+        "0x55544444u",
+        "0x66666665u",
+        "0x00001c40u",
+        "0xffffff00u",
+        "0x0000000fu",
+        "S3_BCM_MM0_LIVE_IB",
+        "0x1000u",
+        "0x202u",
+        "0x104u",
+        "s3_camnoc_rt1_qos_up()",
+        "s3_scm_call",
+        "S3_SCM_SVC_CAMERA",
+        "S3_SCM_CAM_UPDATE_QOS",
+        "S3_SCM_CAM_QOS_ARGINFO",
+        "NX_DW9784_MAX_VBI_STEPS",
+        "nx_live_soft_recover_locked",
+        "hakios_dada_camera_streaming(void)",
+        "live_ovf=%u",
+    ):
+        assert needle in cam_src, f"missing trial-131 invariant in hakios_dada_camera.c: {needle}"
+
+    cpu_src = (dev_inc / "hakios_dada_cpu.c").read_text(encoding="utf-8")
+    assert "hakios_dada_camera_streaming" in cpu_src, "missing camera DDR floor hook in hakios_dada_cpu.c"
+
+    inj_src = (userland / "inject_torch26.c").read_text(encoding="utf-8")
+    for needle in (
+        "BWSmartFramingPerceptionSinkNode",
+        "smart_framing_sink_render",
+        "BWInferenceScheduler",
+        "performInferencesForConnection:usingInputSampleBuffer:attachingResultsToSampleBuffer:skippingInferencesWithTypes:",
+        "_connectionsLock",
+        "_connectionsByIdentifier",
+        "framebuffer",
+    ):
+        assert needle in inj_src, f"missing trial-131 Front SIGSEGV guard in inject_torch26.c: {needle}"
+
+    mkres_path = repo / "scripts/userland/mkcameraresources.py"
+    if mkres_path.exists():
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("mkcameraresources_t131", mkres_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        for key in (
+            "SmartFramingSupported",
+            "FaceAwareVideoStabilizationSupported",
+            "CinematicFramingSupportedForContinuityCapture",
+        ):
+            assert key in mod.ISP_FEATURES, f"missing {key} in mkcameraresources.ISP_FEATURES"
+        sample = {
+            "SmartFramingSupported": True,
+            "FaceAwareVideoStabilizationSupported": True,
+            "CinematicFramingSupportedForContinuityCapture": True,
+            "nested": {"SmartFramingSupported": True, "keepTrue": True},
+        }
+        cleaned = mod.without_isp_features(sample)
+        assert cleaned["SmartFramingSupported"] is False
+        assert cleaned["FaceAwareVideoStabilizationSupported"] is False
+        assert cleaned["CinematicFramingSupportedForContinuityCapture"] is False
+        assert cleaned["nested"]["SmartFramingSupported"] is False
+        assert cleaned["nested"]["keepTrue"] is True
+        print("  trial-131 invariants + mkcameraresources SmartFraming strip PASS")
 
 
 if __name__ == "__main__":
