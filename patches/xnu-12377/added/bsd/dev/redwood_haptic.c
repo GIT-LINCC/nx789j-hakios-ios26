@@ -43,6 +43,8 @@
  *   - On shutdown, reboot, or panic, redwood_haptic_quiesce() asserts PIN_RESET low.
  */
 #include <kern/clock.h>
+#include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
@@ -72,6 +74,9 @@ static bool chip_found, dev_ready, ahs_published;
 static uint16_t chip_id_seen;
 static unsigned loaded_wavs;
 static uint32_t last_peak_seen;
+static uint32_t last_strength_seen;
+static uint32_t last_hz_seen;
+static unsigned last_wav_seen;
 static uint8_t last_gain_seen;
 
 /* every line to the loader's log as well (and to the console when that may be written) */
@@ -733,47 +738,49 @@ play_effect(unsigned effect)
 	return healthy("after playing");
 }
 
-/* ---- haptic=5: the motor for iOS ------------------------------------------------------------------- */
+/* ---- haptic=5: the motor for iOS (per-period linear first-difference mapping) ---------------------- */
 
-#define ACTIVE_US               30000           /* a write that was not silence counts for this long */
 #define SILENT_BELOW            640             /* of 32768 (~2%): reject DSP/filter ring-out tails (e.g. peak=258) */
-#define QUIET_GAP_US            15000           /* continuous silence needed before starting a fresh tap onset */
-#define TAP_US                  60000           /* longer than this, and it is a vibration, not a tap */
-#define SETTLE_US               8000            /* how long iOS's waveform is listened to before a tap: its loudness */
-#define FOLLOW_US               20000           /* how often a vibration's strength follows iOS's */
-
 #define TOLD_EVENTS             24              /* the first so many taps and vibrations are each said */
 #define HAPTIC_HIST_LEN         8
+
+#include "redwood_haptic_stream.inc"
 
 struct haptic_hist_entry {
 	uint64_t t_ms;
 	uint32_t peak;
+	uint32_t strength;
+	uint16_t hz;
+	uint8_t  wav;
 	uint8_t  gain;
 	uint8_t  panel_off;
 	char     kind;                          /* 'T' = tap, 'L' = loop */
 	char     src;                           /* 'I' = iOS /dev/redwood-haptic, 'P' = kernel pretend */
 };
 
+static LCK_GRP_DECLARE(haptic_lck_grp, "redwood-haptic");
+static LCK_SPIN_DECLARE(haptic_stream_lock, &haptic_lck_grp);
+
 static uint32_t haptic_thresh = SILENT_BELOW;   /* RW sysctl hw.nx789j_haptic_thresh (clamped 128..8192) */
-static volatile uint64_t heard_us;              /* when the last write that was not silence came */
-static volatile uint64_t quiet_us;              /* when continuous silence passed QUIET_GAP_US */
-static volatile uint64_t quiet_since_us;        /* when the current quiet run began (0 = active) */
-static volatile uint64_t onset_us;              /* when iOS's last waveform began: the first write not silence after a pause */
-static volatile uint32_t heard_peak;            /* the largest sample of that waveform, or since the service last looked */
-static volatile char heard_src = 'I';           /* source of current waveform ('I' iOS, 'P' kernel pretend) */
+static struct haptic_stream hstream;            /* protected by haptic_stream_lock */
+static uint64_t wrote_us;                       /* last write timestamp (under haptic_stream_lock) */
+static uint64_t rest_until_us;                  /* cooldown end after HAPTIC_MAX_MS cut (under haptic_stream_lock) */
 static uint64_t written_frames;
 static unsigned taps, loops, capped;            /* what has been played, for the run's end */
-static unsigned low_noise_drops;                /* writes with 0 < peak <= haptic_thresh suppressed as noise */
 static struct haptic_hist_entry haptic_hist[HAPTIC_HIST_LEN];
 static unsigned haptic_hist_count;
 
 static void
-haptic_record_event(uint64_t now, char kind, char src, uint32_t peak, uint8_t gain, bool off)
+haptic_record_event(uint64_t now, char kind, char src, uint32_t peak, uint32_t strength, uint32_t hz,
+    unsigned wav, uint8_t gain, bool off)
 {
 	unsigned idx = haptic_hist_count % HAPTIC_HIST_LEN;
 
 	haptic_hist[idx].t_ms = now / 1000ull;
 	haptic_hist[idx].peak = peak;
+	haptic_hist[idx].strength = strength;
+	haptic_hist[idx].hz = (uint16_t)(hz > 0xffffu ? 0xffffu : hz);
+	haptic_hist[idx].wav = (uint8_t)wav;
 	haptic_hist[idx].gain = gain;
 	haptic_hist[idx].panel_off = off ? 1u : 0u;
 	haptic_hist[idx].kind = kind;
@@ -790,14 +797,13 @@ now_us(void)
 	return ns / NSEC_PER_USEC;
 }
 
-/* From the audio server's I/O thread: never waits. Evaluates the full write once to avoid mid-buffer zero-crossing re-onsets. */
+/* From the audio server's I/O thread: never waits. Streams 48 kHz mono PCM into per-period linear analyzer. */
 static int
 haptic_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 {
 	int16_t samples[256];
-	uint32_t write_peak = 0;
-	uint64_t write_frames = 0;
 	uint32_t thresh = haptic_thresh;
+	bool should_wake = false;
 	int error = 0;
 
 	if (broken) {
@@ -805,6 +811,8 @@ haptic_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	}
 	while (uio_resid(uio) >= 2) {
 		user_ssize_t bytes = uio_resid(uio);
+		uint32_t count;
+		uint64_t now;
 
 		if (bytes > (user_ssize_t)sizeof(samples)) {
 			bytes = sizeof(samples);
@@ -813,71 +821,48 @@ haptic_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		if ((error = uiomove((caddr_t)samples, (int)bytes, uio)) != 0) {
 			break;
 		}
-		for (unsigned i = 0; i < bytes / 2; i++) {
-			uint32_t v = samples[i] < 0 ? (uint32_t)-(int32_t)samples[i] : (uint32_t)samples[i];
-
-			write_peak = v > write_peak ? v : write_peak;
-		}
-		write_frames += (uint64_t)bytes / 2;
-	}
-	if (write_frames == 0) {
-		return error;
-	}
-	written_frames += write_frames;
-	{
-		uint64_t now = now_us();
-
-		if (write_peak > thresh) {
-			if (heard_us == 0 || quiet_us > heard_us || now - heard_us >= ACTIVE_US) {
-				onset_us = now;
-				heard_peak = 0;
-			}
-			quiet_since_us = 0;
-			heard_us = now;
-			heard_src = 'I';
-			if (write_peak > heard_peak) {
-				heard_peak = write_peak;
-			}
-		} else {
-			if (write_peak > 0) {
-				low_noise_drops++;
-			}
-			if (quiet_since_us == 0) {
-				quiet_since_us = now;
-			}
-			if (now - quiet_since_us >= QUIET_GAP_US) {
-				quiet_us = now;
+		count = (uint32_t)(bytes / 2);
+		now = now_us();
+		lck_spin_lock(&haptic_stream_lock);
+		written_frames += count;
+		if (now >= rest_until_us) {
+			bool queued_new = haptic_stream_push_pcm(&hstream, samples, count, thresh);
+			if (queued_new || hstream.burst) {
+				wrote_us = now;
+				should_wake = true;
 			}
 		}
+		lck_spin_unlock(&haptic_stream_lock);
+	}
+	if (should_wake) {
+		thread_wakeup((event_t)&hstream);
 	}
 	return error;
 }
 
 /*
- * A test's stand-in for iOS's waveform (redwood_mic.c, mic_tap=1; redwood_buttons.c slider tap): as if
- * a write of this loudness (of 32767) had just come, or silence for 0. The service plays it with all its
- * own limits, as it plays iOS's.
+ * A test's stand-in for iOS's waveform (redwood_mic.c, mic_tap=1; redwood_buttons.c slider tap):
+ * queues a crisp 2-period tap at `peak' (of 32768), or cancels active burst for <= thresh.
  */
 void
 redwood_haptic_pretend(uint32_t peak)
 {
 	uint64_t now = now_us();
+	bool should_wake = false;
 
-	if (peak <= haptic_thresh) {
-		quiet_since_us = now;
-		quiet_us = now;
-		heard_us = 0;
+	if (broken || !dev_ready) {
 		return;
 	}
-	if (heard_us == 0 || quiet_us > heard_us || now - heard_us >= ACTIVE_US) {
-		onset_us = now;
-		heard_peak = 0;
+	lck_spin_lock(&haptic_stream_lock);
+	if (now >= rest_until_us) {
+		should_wake = haptic_stream_push_pretend(&hstream, peak, haptic_thresh);
+		if (should_wake) {
+			wrote_us = now;
+		}
 	}
-	quiet_since_us = 0;
-	heard_us = now;
-	heard_src = 'P';
-	if (peak > heard_peak) {
-		heard_peak = peak;
+	lck_spin_unlock(&haptic_stream_lock);
+	if (should_wake) {
+		thread_wakeup((event_t)&hstream);
 	}
 }
 
@@ -898,9 +883,16 @@ static bool
 start_waveform(unsigned waveform, bool forever, uint8_t gain)
 {
 	uint8_t go = 0x01;
+	uint8_t top = active_regs()[AW_PLAYCFG2];
 
 	if (waveform < 1 || waveform > loaded_wavs) {
 		waveform = 1;
+	}
+	if (gain == 0) {
+		gain = 1;
+	}
+	if (gain > top) {
+		gain = top;
 	}
 	if (!put(AW_PLAYCFG3, 0x04) || !put(AW_WAVCFG1, (uint8_t)waveform) || !put(AW_WAVCFG2, 0x00) ||
 	    !put(AW_WAVCFG9, forever ? 0xf0 : 0x00) || !put(AW_PLAYCFG2, gain)) {
@@ -934,26 +926,14 @@ chip_state(void)
 	return get(AW_GLBRD5, &state) ? state & 0x0f : 0xff;
 }
 
-/*
- * How strong to play what iOS plays: Android's gain (0x80) from a third of full scale up,
- * scaling gently down to 5/16 (~31%) for weak micro-pulses so subtle iOS ticks do not thump.
- */
-static uint8_t
-gain_for(uint32_t peak)
-{
-	uint32_t top = active_regs()[AW_PLAYCFG2], low = top * 5 / 16, third = 32767 / 3;
-
-	return (uint8_t)(peak >= third ? top : low + (top - low) * peak / third);
-}
-
 static void
 serve(void)
 {
 	enum { IDLE, TAP, LOOP, REST } state = IDLE;
-	uint64_t since = 0, rest_until = 0, last_look = 0, tap_onset = 0, followed = 0;
+	uint32_t active_burst_id = 0;
+	uint64_t since = 0, next_us = 0, last_look = 0;
 	uint8_t playing_gain = 0;
-	unsigned follows = 0;                   /* how often the vibration playing now has changed strength */
-	unsigned tap_wav = 1;
+	unsigned follows = 0;
 	unsigned loop_wav = (sm8750 && loaded_wavs >= 4) ? 4 : (loaded_wavs >= 11 ? 11 : loaded_wavs);
 	int major = cdevsw_add(-1, &haptic_cdevsw);
 
@@ -961,6 +941,12 @@ serve(void)
 		say("haptic: /dev/redwood-haptic cannot be made\n");
 		return;
 	}
+	lck_spin_lock(&haptic_stream_lock);
+	haptic_stream_init(&hstream, sm8750, active_regs()[AW_PLAYCFG2]);
+	wrote_us = 0;
+	rest_until_us = 0;
+	lck_spin_unlock(&haptic_stream_lock);
+
 	dev_ready = true;
 	for (unsigned tries = 0; tries < 20 && !ahs_published; tries++) {
 		ahs_published = RedwoodHapticsReadyStart();
@@ -968,116 +954,215 @@ serve(void)
 			wait_ms(50);
 		}
 	}
-	say("haptic: THE MOTOR PLAYS WHAT IOS PLAYS ON ITS ACTUATOR (/dev/redwood-haptic, tap=%u loop=%u ahs=%u) from here on\n",
-	    tap_wav, loop_wav, ahs_published ? 1 : 0);
-	while (!broken) {
+	say("haptic: THE MOTOR PLAYS WHAT IOS PLAYS ON ITS ACTUATOR (/dev/redwood-haptic, f0=%u.%uHz period=%uus "
+	    "taps=1..%u loop=%u top=%#04x thresh=%u ahs=%u, event-driven linear)\n",
+	    hstream.lra_f0_decihz / 10u, hstream.lra_f0_decihz % 10u, hstream.lra_period_us,
+	    sm8750 && loaded_wavs >= 3 ? 3u : 1u, loop_wav, active_regs()[AW_PLAYCFG2], haptic_thresh,
+	    ahs_published ? 1u : 0u);
+
+	while (!broken && !leaving) {
 		uint64_t now = now_us();
-		bool active = heard_us != 0 && now - heard_us < ACTIVE_US;
-		uint32_t peak = heard_peak;
-		uint8_t gain = gain_for(peak);
+		struct haptic_period_item it;
+		bool has_item = false;
+		uint32_t queued;
+		bool burst;
+		uint64_t rest_end;
+
+		lck_spin_lock(&haptic_stream_lock);
+		if (hstream.burst && wrote_us != 0 && now - wrote_us >= HAPTIC_STREAM_IDLE_US) {
+			haptic_stream_end(&hstream, haptic_thresh);
+		}
+		rest_end = rest_until_us;
+		queued = haptic_stream_queued(&hstream);
+		burst = hstream.burst;
+		if (state != REST && queued > 0) {
+			uint32_t peek_bid = hstream.ring[hstream.tail % HAPTIC_STREAM_RING].burst_id;
+			if (state == IDLE || now >= next_us || peek_bid != active_burst_id) {
+				has_item = haptic_stream_take_one(&hstream, &it);
+				if (has_item) {
+					queued--;
+				}
+			}
+		}
+		lck_spin_unlock(&haptic_stream_lock);
 
 		switch (state) {
 		case IDLE:
 		case TAP:
-			if (active && onset_us != tap_onset && now - onset_us >= SETTLE_US) {
-				uint64_t began = onset_us;
-				uint8_t g = gain ? gain : 1;
-				char src = heard_src;
+			if (has_item && (state == IDLE || it.burst_id != active_burst_id)) {
+				unsigned wav = haptic_stream_tap_waveform(it.strength, sm8750, loaded_wavs);
+				uint32_t hz = it.off_res ? (1000000u / it.drive_us) : (hstream.lra_f0_decihz / 10u);
 				bool p_off = (hakios_dada_panel_is_off != NULL) && hakios_dada_panel_is_off();
 
 				if (state == TAP && !wait_standby(0) && !stop_waveform()) {
 					break;
 				}
-				if (!start_waveform(tap_wav, false, g)) {
+				if (!start_waveform(wav, false, it.gain)) {
 					break;
 				}
 				state = TAP;
+				active_burst_id = it.burst_id;
 				since = now;
-				tap_onset = began;
-				last_peak_seen = peak;
-				last_gain_seen = g;
+				next_us = now + hstream.lra_period_us;
+				playing_gain = it.gain;
+				last_peak_seen = it.peak;
+				last_strength_seen = it.strength;
+				last_gain_seen = it.gain;
+				last_hz_seen = hz;
+				last_wav_seen = wav;
 				taps++;
-				haptic_record_event(now, 'T', src, peak, g, p_off);
+				haptic_record_event(now, 'T', it.src, it.peak, it.strength, hz, wav, it.gain, p_off);
 				if (taps + loops <= TOLD_EVENTS || p_off) {
-					wait_ms(4);
-					say("haptic: tap %u%s (src=%c): iOS's waveform peaks at %u of 32768: Android's waveform %u at gain %#04x; the "
-					    "chip's state %u\n", taps, p_off ? " [screen-off]" : "", src, peak, tap_wav, g, chip_state());
+					say("haptic: tap %u%s (src=%c): peak=%u str=%u (~%uHz) -> wav %u gain=%#04x state=%u\n",
+					    taps, p_off ? " [screen-off]" : "", it.src, it.peak, it.strength, hz, wav,
+					    it.gain, chip_state());
 				}
 				break;
 			}
-			if (state == IDLE) {
-				break;
-			}
-			if (active && quiet_us < tap_onset && now - since > TAP_US) {
-				uint8_t g = gain ? gain : 1;
-				char src = heard_src;
-				bool p_off = (hakios_dada_panel_is_off != NULL) && hakios_dada_panel_is_off();
+			if (has_item && state == TAP && it.burst_id == active_burst_id) {
+				next_us = now + hstream.lra_period_us;
+				if (it.age >= HAPTIC_STREAM_TRANSIENT) {
+					uint32_t hz = it.off_res ? (1000000u / it.drive_us) : (hstream.lra_f0_decihz / 10u);
+					bool p_off = (hakios_dada_panel_is_off != NULL) && hakios_dada_panel_is_off();
 
-				if (stop_waveform() && start_waveform(loop_wav, true, g)) {
-					state = LOOP;
-					since = followed = now;
-					playing_gain = g;
-					last_peak_seen = peak;
-					last_gain_seen = g;
-					follows = 0;
-					loops++;
-					heard_peak = 0;
-					haptic_record_event(now, 'L', src, peak, g, p_off);
-					if (taps + loops <= TOLD_EVENTS || p_off) {
-						wait_ms(4);
-						say("haptic: vibration %u%s (src=%c): iOS goes on playing (peak %u): Android's waveform %u over and over at "
-						    "gain %#04x, %u ms at most; the chip's state %u\n", loops, p_off ? " [screen-off]" : "", src,
-						    peak, loop_wav, g, HAPTIC_MAX_MS, chip_state());
+					if ((wait_standby(0) || stop_waveform()) && start_waveform(loop_wav, true, it.gain)) {
+						state = LOOP;
+						since = now;
+						playing_gain = it.gain;
+						last_peak_seen = it.peak;
+						last_strength_seen = it.strength;
+						last_gain_seen = it.gain;
+						last_hz_seen = hz;
+						last_wav_seen = loop_wav;
+						follows = 0;
+						loops++;
+						haptic_record_event(now, 'L', it.src, it.peak, it.strength, hz, loop_wav, it.gain, p_off);
+						if (taps + loops <= TOLD_EVENTS || p_off) {
+							say("haptic: vibration %u%s (src=%c): peak=%u str=%u (~%uHz%s) -> wav %u loop gain=%#04x max=%ums\n",
+							    loops, p_off ? " [screen-off]" : "", it.src, it.peak, it.strength, hz,
+							    it.off_res ? " off-res" : "", loop_wav, it.gain, HAPTIC_MAX_MS);
+						}
+					}
+				} else if (it.gain > playing_gain + 8u) {
+					if (put(AW_PLAYCFG2, it.gain)) {
+						playing_gain = it.gain;
+						last_strength_seen = it.strength;
+						last_gain_seen = it.gain;
 					}
 				}
-			} else if (!active && now - since > TAP_US) {
-				state = wait_standby(0) || stop_waveform() ? IDLE : state;
+				break;
+			}
+			if (state == TAP && !burst && queued == 0 && now >= since + 25000ull) {
+				if (wait_standby(0) || (now >= since + 60000ull && stop_waveform())) {
+					state = IDLE;
+				}
 			}
 			break;
-		case LOOP:
-			if (active && now - followed >= FOLLOW_US) {
-				followed = now;
-				heard_peak = 0;
-				if (peak != 0 && (gain > playing_gain + 8 || gain + 8 < playing_gain)) {
-					if (!put(AW_PLAYCFG2, gain)) {
+		case LOOP: {
+			bool cut = (now - since > HAPTIC_MAX_MS * 1000ull);
+
+			if (has_item && !cut) {
+				if (it.burst_id != active_burst_id) {
+					unsigned wav = haptic_stream_tap_waveform(it.strength, sm8750, loaded_wavs);
+					uint32_t hz = it.off_res ? (1000000u / it.drive_us) : (hstream.lra_f0_decihz / 10u);
+					bool p_off = (hakios_dada_panel_is_off != NULL) && hakios_dada_panel_is_off();
+
+					if (!stop_waveform() || !start_waveform(wav, false, it.gain)) {
 						break;
 					}
-					playing_gain = gain;
-					last_peak_seen = peak;
-					last_gain_seen = gain;
+					state = TAP;
+					active_burst_id = it.burst_id;
+					since = now;
+					next_us = now + hstream.lra_period_us;
+					playing_gain = it.gain;
+					last_peak_seen = it.peak;
+					last_strength_seen = it.strength;
+					last_gain_seen = it.gain;
+					last_hz_seen = hz;
+					last_wav_seen = wav;
+					taps++;
+					haptic_record_event(now, 'T', it.src, it.peak, it.strength, hz, wav, it.gain, p_off);
+					break;
+				}
+				next_us = now + hstream.lra_period_us;
+				if (it.gain >= playing_gain + 2u || playing_gain >= it.gain + 2u) {
+					if (!put(AW_PLAYCFG2, it.gain)) {
+						break;
+					}
+					playing_gain = it.gain;
+					last_peak_seen = it.peak;
+					last_strength_seen = it.strength;
+					last_gain_seen = it.gain;
+					last_hz_seen = it.off_res ? (1000000u / it.drive_us) : (hstream.lra_f0_decihz / 10u);
 					follows++;
 				}
 			}
-			if (!active || now - since > HAPTIC_MAX_MS * 1000ull) {
-				bool cut = now - since > HAPTIC_MAX_MS * 1000ull;
-
+			if (cut || (!has_item && queued == 0 && !burst && now >= next_us)) {
 				if (cut) {
 					capped++;
-					rest_until = now + HAPTIC_MAX_MS * 1000ull;
+					lck_spin_lock(&haptic_stream_lock);
+					haptic_stream_flush(&hstream);
+					rest_until_us = now + HAPTIC_MAX_MS * 1000ull;
+					lck_spin_unlock(&haptic_stream_lock);
 				}
 				if (stop_waveform()) {
-					state = rest_until > now ? REST : IDLE;
-					if (taps + loops <= TOLD_EVENTS + 1) {
-						say("haptic: vibration %u: %s after %llu ms (its strength changed %u times, last to gain %#04x); "
-						    "the chip is in standby\n", loops, cut ? "CUT at the limit" : "iOS stopped, and so does the motor",
-						    (now - since) / 1000, follows, playing_gain);
+					state = cut ? REST : IDLE;
+					if (taps + loops <= TOLD_EVENTS + 1 || cut) {
+						say("haptic: vibration %u: %s after %llu ms (gain updates=%u, last=%#04x); standby\n",
+						    loops, cut ? "CUT at limit" : "iOS stopped", (now - since) / 1000ull,
+						    follows, playing_gain);
 					}
 				}
 			}
 			break;
+		}
 		case REST:
-			if (now >= rest_until) {
+			if (now >= rest_end) {
 				state = IDLE;
 			}
 			break;
 		}
-		if (state != IDLE && state != REST && now - last_look > 50000) {
+
+		if (broken || leaving) {
+			break;
+		}
+		if ((state == TAP || state == LOOP) && now - last_look >= 50000ull) {
 			last_look = now;
 			if (!healthy("while playing")) {
 				break;
 			}
 		}
-		wait_ms(4);
+
+		/* Event-driven sleep: 0 wakeups when IDLE and quiet; period-paced while active. */
+		now = now_us();
+		if (state == IDLE && queued == 0 && !burst) {
+			assert_wait((event_t)&hstream, THREAD_INTERRUPTIBLE);
+		} else {
+			uint64_t wait_us = 4000ull;
+			if (state == REST) {
+				wait_us = rest_end > now ? (rest_end - now) : 1000ull;
+				if (wait_us > 50000ull) {
+					wait_us = 50000ull;
+				}
+			} else if (next_us > now) {
+				wait_us = next_us - now;
+				if (wait_us > 10000ull) {
+					wait_us = 10000ull;
+				}
+			}
+			assert_wait_timeout((event_t)&hstream, THREAD_INTERRUPTIBLE, (uint32_t)wait_us, NSEC_PER_USEC);
+		}
+		bool wake_now;
+		lck_spin_lock(&haptic_stream_lock);
+		wake_now = leaving || broken ||
+		    (state == IDLE && (haptic_stream_queued(&hstream) > 0 || hstream.burst)) ||
+		    ((state == TAP || state == LOOP) && now >= next_us && haptic_stream_queued(&hstream) > 0);
+		lck_spin_unlock(&haptic_stream_lock);
+		if (wake_now) {
+			clear_wait(current_thread(), THREAD_AWAKENED);
+		} else {
+			thread_block(THREAD_CONTINUE_NULL);
+		}
 	}
 	say("haptic: the motor is given up on (%u taps and %u vibrations played, %u cut at %u ms)\n", taps, loops, capped,
 	    HAPTIC_MAX_MS);
@@ -1087,13 +1172,33 @@ static int
 sysctl_nx789j_haptic_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
     struct sysctl_req *req)
 {
-	char buf[320];
+	char buf[384];
+	uint32_t drops, periods, off_res, pdrop;
+	uint64_t frames;
+
+	lck_spin_lock(&haptic_stream_lock);
+	drops = hstream.low_noise_drops;
+	periods = hstream.periods_emitted;
+	off_res = hstream.off_res_periods;
+	pdrop = hstream.periods_dropped;
+	frames = written_frames;
+	lck_spin_unlock(&haptic_stream_lock);
+
 	int len = snprintf(buf, sizeof(buf),
-	    "mode=%u sm8750=%u found=%u chip=0x%04x nwav=%u ready=%u ahs=%u broken=%u taps=%u loops=%u capped=%u dropped=%u thresh=%u frames=%llu last_peak=%u last_gain=0x%02x",
+	    "mode=%u sm8750=%u found=%u chip=0x%04x nwav=%u ready=%u ahs=%u broken=%u taps=%u loops=%u capped=%u "
+	    "dropped=%u thresh=%u frames=%llu last_peak=%u last_gain=0x%02x linear=1 last_str=%u last_hz=%u "
+	    "last_wav=%u periods=%u off_res=%u pdrop=%u",
 	    level, sm8750 ? 1 : 0, chip_found ? 1 : 0, chip_id_seen, loaded_wavs,
 	    dev_ready ? 1 : 0, ahs_published ? 1 : 0, broken ? 1 : 0,
-	    taps, loops, capped, low_noise_drops, haptic_thresh,
-	    (unsigned long long)written_frames, last_peak_seen, last_gain_seen);
+	    taps, loops, capped, drops, haptic_thresh,
+	    (unsigned long long)frames, last_peak_seen, last_gain_seen,
+	    last_strength_seen, last_hz_seen, last_wav_seen, periods, off_res, pdrop);
+	if (len < 0) {
+		return EINVAL;
+	}
+	if ((size_t)len >= sizeof(buf)) {
+		len = (int)sizeof(buf) - 1;
+	}
 	return SYSCTL_OUT(req, buf, (size_t)len + 1);
 }
 
@@ -1112,8 +1217,8 @@ sysctl_nx789j_haptic_recent(__unused struct sysctl_oid *oidp, __unused void *arg
 
 	for (unsigned i = 0; i < n && off > 0 && (size_t)off < sizeof(buf) - 1; i++) {
 		const struct haptic_hist_entry *e = &haptic_hist[(start + i) % HAPTIC_HIST_LEN];
-		off += snprintf(buf + off, sizeof(buf) - (size_t)off, " [%llu:%c%c:p%u:g%02x:o%u]",
-		    (unsigned long long)e->t_ms, e->kind, e->src, e->peak, e->gain, e->panel_off);
+		off += snprintf(buf + off, sizeof(buf) - (size_t)off, " [%llu:%c%c:w%u:p%u:s%u:%uHz:g%02x:o%u]",
+		    (unsigned long long)e->t_ms, e->kind, e->src, e->wav, e->peak, e->strength, e->hz, e->gain, e->panel_off);
 	}
 	return SYSCTL_OUT(req, buf, (size_t)strlen(buf) + 1);
 }
