@@ -1,4 +1,4 @@
-# NX789J iOS 26 (`hakios` / `arm64e`) Dual-Boot Port — `trial-129` Milestone
+# NX789J iOS 26 (`hakios` / `arm64e`) Dual-Boot Port — `trial-130` Milestone
 
 > **[English](README_EN.md) | [简体中文](README.md)** · **[GitHub Releases Boot & Font Images](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases)**
 

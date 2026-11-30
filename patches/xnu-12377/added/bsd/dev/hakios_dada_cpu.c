@@ -724,6 +724,42 @@ set_level(uint32_t d, uint32_t level)
 	return scmi(SCMI_PERF, 7, in, 2, out, 4, &n) == 0 && n >= 1 && out[0] == 0;
 }
 
+/* Pure-integer GPU DVFS step helper: when screen is on and GPU load spikes >70%
+ * (e.g. app-launch zoom/blur after tap boost ends), jump immediately to at least
+ * gpu_boost (734 MHz) instead of crawling from 342 MHz over 100+ ms, while keeping
+ * idle/dark-screen drop-back to gpu_low unchanged. */
+static uint32_t
+dada_gpu_next_level(bool panel_dark, bool boosted, uint32_t gpu, uint32_t gpu_busy,
+    uint32_t gpu_low, uint32_t gpu_cap, uint32_t gpu_boost_lvl, uint32_t gpu_speeds,
+    uint32_t *gpu_down)
+{
+	uint32_t want = gpu;
+
+	if (panel_dark) {
+		want = gpu_low;
+		*gpu_down = 0;
+	} else if (gpu_busy > 700 && gpu < gpu_cap) {
+		uint32_t fast = gpu_boost_lvl < gpu_speeds ? gpu_boost_lvl : gpu_cap;
+		want = MIN(MAX(gpu + 2u, fast), gpu_cap);
+		*gpu_down = 0;
+	} else if (gpu_busy > 500 && gpu < gpu_cap) {
+		want = gpu + 1u;
+		*gpu_down = 0;
+	} else if (gpu_busy < 300 && gpu > gpu_low) {
+		if (++(*gpu_down) >= (gpu_busy == 0 ? 5u : 10u)) {
+			want = gpu - 1u;
+			*gpu_down = 0;
+		}
+	} else {
+		*gpu_down = 0;
+	}
+	if (!panel_dark && boosted && want < gpu_boost_lvl && gpu_boost_lvl < gpu_speeds) {
+		want = gpu_boost_lvl;
+		*gpu_down = 0;
+	}
+	return MIN(want, gpu_cap);
+}
+
 static void
 governor_thread(void *arg __unused, wait_result_t w __unused)
 {
@@ -937,30 +973,8 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 
 		/* the 3D core */
 		{
-			uint32_t want = gpu;
-
-			if (panel_dark) {
-				want = gpu_low;
-				gpu_down = 0;
-			} else if (gpu_busy > 800 && gpu < gpu_cap) {
-				want = MIN(gpu + 2u, gpu_cap);
-				gpu_down = 0;
-			} else if (gpu_busy > 550 && gpu < gpu_cap) {
-				want = gpu + 1u;
-				gpu_down = 0;
-			} else if (gpu_busy < 300 && gpu > gpu_low) {
-				if (++gpu_down >= (gpu_busy == 0 ? 5u : 10u)) {
-					want = gpu - 1u;
-					gpu_down = 0;
-				}
-			} else {
-				gpu_down = 0;
-			}
-			if (boosted && want < gpu_boost && gpu_boost < gpu_speeds) {
-				want = gpu_boost;
-				gpu_down = 0;
-			}
-			want = MIN(want, gpu_cap);
+			uint32_t want = dada_gpu_next_level(panel_dark, boosted, gpu, gpu_busy,
+			    gpu_low, gpu_cap, gpu_boost, gpu_speeds, &gpu_down);
 			if (panel_dark && dark_ticks >= 15 && gpu_busy == 0) {
 				if (!gpu_dark_idle) {
 					if (hakios_dada_gpu_set_idle_bw != NULL) {

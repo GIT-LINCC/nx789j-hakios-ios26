@@ -1,4 +1,4 @@
-# NX789J iOS 26 (`hakios` / `arm64e`) 双系统移植项目 — `trial-129` 里程碑
+# NX789J iOS 26 (`hakios` / `arm64e`) 双系统移植项目 — `trial-130` 里程碑
 
 > **[简体中文](README.md) | [English](README_EN.md)** · **[GitHub Releases 刷机启动/字体镜像](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases)**
 

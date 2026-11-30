@@ -191,12 +191,10 @@ static id openDeviceSafeStack(const char *turnip, const char *cache, uint64_t re
     return args.device;
 }
 
-static void configureM50RuntimeEnv() {
+static void configureM50RuntimeEnv(bool isRenderServer) {
     // M4.6..M5.0 runtime optimizations promoted to default ON with =0 boot-arg kill-switches.
-    // OPT-B1 dynamic attachment feedback loop (0003) skips re-emitting vkCmdSetAttachmentFeedbackLoopEnableEXT
-    // across consecutive render passes, relying on Turnip's turnip-opt-b1-dynamic-feedback-rp-reset.patch to
-    // re-dirty disable_gmem. Keep default OFF (static feedback loop bit) until Turnip includes that patch;
-    // opt in with m2v-dyn-fb=1 once Turnip is upgraded.
+    // Keep OPT-B1 dynamic attachment feedback loop default OFF (opt in via m2v-dyn-fb=1) to preserve
+    // 93 us idle desktop GPU time and zero corner artifacts on libvulkan_freedreno_t120.dylib.
     if (bootArgSet("m2v-dyn-fb=1")) unsetenv("METAL2VULKAN_DYN_FEEDBACK_LOOP");
     else setenv("METAL2VULKAN_DYN_FEEDBACK_LOOP", "0", 1);
 
@@ -237,7 +235,11 @@ static void configureM50RuntimeEnv() {
     if (bootArgSet("m2v-wait-sched-surface=0")) setenv("METAL2VULKAN_WAIT_SCHED_SURFACE", "0", 1);
     else unsetenv("METAL2VULKAN_WAIT_SCHED_SURFACE");
 
-    // M6.2..M6.4 wired GPU memory reclamation (default ON; =0 kill-switches preserved).
+    // M6.2..M6.5 wired GPU memory reclamation (default ON; =0 kill-switches preserved).
+    // Render server (backboardd) composites 1216x2688 BGRA8 (12.5 MiB) and RGBA16F (25 MiB)
+    // zoom/Liquid-Glass blur targets; keep 32 MiB pooled blocks and a warmer 30 s / 16 MiB
+    // reserve so app-launch animations reuse pooled blocks instead of hitting RedwoodGPU::gemNew
+    // on every varying-size frame, while all client apps/daemons stay on compact 4 MiB slabs.
     if (bootArgSet("m2v-lazy-staging=0")) unsetenv("METAL2VULKAN_LAZY_STAGING");
     else setenv("METAL2VULKAN_LAZY_STAGING", "1", 1);
 
@@ -246,9 +248,11 @@ static void configureM50RuntimeEnv() {
 
     char val[32] = {};
     if (bootArgValue("m2v-reserve-idle-ms=", val, sizeof val)) setenv("METAL2VULKAN_RESERVE_IDLE_MS", val, 1);
+    else if (isRenderServer) setenv("METAL2VULKAN_RESERVE_IDLE_MS", "30000", 1);
     else unsetenv("METAL2VULKAN_RESERVE_IDLE_MS");
 
     if (bootArgValue("m2v-reserve-low-water-mb=", val, sizeof val)) setenv("METAL2VULKAN_RESERVE_LOW_WATER_MB", val, 1);
+    else if (isRenderServer) setenv("METAL2VULKAN_RESERVE_LOW_WATER_MB", "16", 1);
     else unsetenv("METAL2VULKAN_RESERVE_LOW_WATER_MB");
 
     if (bootArgSet("tu-bo-cache-trim=0")) unsetenv("TU_DARWIN_BO_CACHE_IDLE_TRIM");
@@ -285,6 +289,8 @@ static void configureM50RuntimeEnv() {
     else setenv("TU_EXPLICIT_LINEAR_EXACT_HEIGHT_RT", "1", 1);
 
     if (bootArgValue("m2v-block-mb=", val, sizeof val)) setenv("M2V_BLOCK_MB", val, 1);
+    else if (isRenderServer) setenv("M2V_BLOCK_MB", "32", 1);
+    else unsetenv("M2V_BLOCK_MB");
 }
 
 static id clientDevice(unsigned port) {
@@ -303,8 +309,8 @@ static id clientDevice(unsigned port) {
     setenv("TU_DARWIN_HOST_IMPORT", "1", 0);
     // Turnip compiles pipelines inline on the calling thread; skip redundant relay thread hop.
     setenv("METAL2VULKAN_COMPILE_ON_ASKING_THREAD", "1", 0);
-    // M5.0 / M6.2..M6.5 promoted runtime optimizations (4 MiB compact slabs via patch 0014; lazy staging; idle reserve trim).
-    configureM50RuntimeEnv();
+    // M5.0 / M6.2..M6.5 promoted runtime optimizations (32 MiB render-server blocks / 4 MiB client slabs; lazy staging; idle reserve trim).
+    configureM50RuntimeEnv(isRenderServer);
     if (isRenderServer) {
         setenv("CA_DISABLE_FRAMEBUFFER_COMPRESSION", "1", 1);
         setenv("CA_DISPLAY_EDR_HEADROOM", "1", 1);
@@ -420,11 +426,13 @@ static id clientDevice(unsigned port) {
         consoleLog("gpu2-metal[%s %d]: problem: %s\n", me, getpid(), problem);
 
     if (isRenderServer) {
-        consoleLog("redwood-metal: backboardd opened AdrenoMetal a4f768f6 M5.0 + m2v 87a869f7+0001..0014 (cache=%s TU_DEBUG=%s TU_AUTOTUNE=%s INLINE=%s PASS_FUSION=%s FB_INPASS=%s LAZY_STAGING=%s TRIM=%s HOST_IMPORT=%s)\n",
+        consoleLog("redwood-metal: backboardd opened AdrenoMetal a4f768f6 M5.0 + m2v 87a869f7+0001..0014 (cache=%s TU_DEBUG=%s TU_AUTOTUNE=%s BLOCK_MB=%s DYN_FB=%s INLINE=%s PASS_FUSION=%s FB_INPASS=%s LAZY_STAGING=%s TRIM=%s IDLE_MS=%s LOW_MB=%s HOST_IMPORT=%s)\n",
                    gCacheDirectory.c_str(), getenv("TU_DEBUG") ?: "", getenv("TU_AUTOTUNE_ALGO") ?: "bw",
+                   getenv("M2V_BLOCK_MB") ?: "4", getenv("METAL2VULKAN_DYN_FEEDBACK_LOOP") ?: "1",
                    getenv("METAL2VULKAN_INLINE_ENCODE") ?: "0", getenv("METAL2VULKAN_PASS_FUSION") ?: "0",
                    getenv("METAL2VULKAN_FB_INPASS") ?: "0", getenv("METAL2VULKAN_LAZY_STAGING") ?: "0",
-                   getenv("METAL2VULKAN_TRIM_RESERVES") ?: "0", getenv("TU_DARWIN_HOST_IMPORT") ?: "");
+                   getenv("METAL2VULKAN_TRIM_RESERVES") ?: "0", getenv("METAL2VULKAN_RESERVE_IDLE_MS") ?: "5000",
+                   getenv("METAL2VULKAN_RESERVE_LOW_WATER_MB") ?: "1", getenv("TU_DARWIN_HOST_IMPORT") ?: "");
         pthread_t mon;
         if (pthread_create(&mon, nullptr, [](void *) -> void * {
                 pthread_setname_np("redwood-metal-telemetry");

@@ -197,6 +197,149 @@ index 66c8ab9..94c06c4 100644
 +        assert!(choose_with_fallback(&no_coherent, u32::MAX, true).is_err());
 +    }
 +}
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index c344a8b..97a8bfd 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -40,6 +40,19 @@ use std::time::Duration;
+ /// once: the allocation it makes, a long allocation, serves later takes of that length.
+ const ALLOCATION_LEN: u64 = 4 << 20;
+ 
++fn parse_block_len_mb(raw: Option<&std::ffi::OsStr>) -> u64 {
++    raw.and_then(|s| s.to_str())
++        .and_then(|s| s.parse::<u64>().ok())
++        .filter(|&mb| mb >= 4)
++        .map(|mb| mb.min(64) << 20)
++        .unwrap_or(ALLOCATION_LEN)
++}
++
++pub(crate) fn allocation_len() -> u64 {
++    static LEN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    *LEN.get_or_init(|| parse_block_len_mb(std::env::var_os("M2V_BLOCK_MB").as_deref()))
++}
++
+ /// A block's length, and its first byte's offset in its allocation, are multiples of this, or of
+ /// the device's `bufferImageGranularity` where that is larger: no block shares a page of that
+ /// granularity with another, so a block of buffers lies beside a block of optimal images.
+@@ -150,8 +163,8 @@ impl MemoryClass {
+     /// class's allocations of this length is wholly free. A take that no free range fits makes an
+     /// allocation of this length, which later takes share, or of its own where it is longer, which
+     /// only later takes of that length share.
+-    pub const fn block_len(self) -> u64 {
+-        ALLOCATION_LEN
++    pub fn block_len(self) -> u64 {
++        allocation_len()
+     }
+ 
+     /// The gauge of the bytes of the class's live allocations.
+@@ -652,7 +665,7 @@ impl Allocation {
+     /// where a long one, made for a take longer than the unit, serves only a take of its own
+     /// length.
+     fn unit(&self) -> bool {
+-        self.len <= ALLOCATION_LEN
++        self.len <= allocation_len()
+     }
+ 
+     /// Whether a take of `len` bytes may land in it: a unit allocation for any take, a long one
+@@ -1251,7 +1264,7 @@ impl Pool {
+         site: Site,
+     ) -> Result<Memory, Error> {
+         let started = crate::host_time();
+-        let mut allocation = make_allocation(core, class, len.max(ALLOCATION_LEN), Some(site))?;
++        let mut allocation = make_allocation(core, class, len.max(allocation_len()), Some(site))?;
+         let made = crate::host_time();
+         allocation.made = (started, made.saturating_sub(started));
+         let bytes = allocation.len;
+@@ -1643,7 +1656,7 @@ impl State {
+         let index = class.index();
+         if trim_reserves
+             && self.reserve_suppressed[index]
+-            && len <= ALLOCATION_LEN
++            && len <= allocation_len()
+             && self.unit_free_bytes(class) < low_water
+         {
+             self.reserve_suppressed[index] = false;
+@@ -1764,7 +1777,7 @@ pub(crate) fn buffer_alignment(device: &ash::Device) -> u64 {
+ /// `None` where it was not made or not mapped.
+ fn ahead(core: &Core, class: MemoryClass) -> Option<Allocation> {
+     let started = crate::host_time();
+-    let mut allocation = make_allocation(core, class, ALLOCATION_LEN, None).ok()?;
++    let mut allocation = make_allocation(core, class, allocation_len(), None).ok()?;
+     allocation.made = (started, crate::host_time() - started);
+     (core.counters).timed(Part::MakerMake, allocation.len, allocation.made.1, true);
+     if !core.pool.map(&allocation, class, false) {
+@@ -3148,6 +3161,18 @@ mod m6_wired_memory_tests {
+         assert!(state.asked[Internal::RingBlock.index()]);
+     }
+ 
++    #[test]
++    fn nx789j_m2v_block_mb_parsing() {
++        use std::ffi::OsStr;
++        assert_eq!(parse_block_len_mb(None), 4 << 20);
++        assert_eq!(parse_block_len_mb(Some(OsStr::new("0"))), 4 << 20);
++        assert_eq!(parse_block_len_mb(Some(OsStr::new("2"))), 4 << 20);
++        assert_eq!(parse_block_len_mb(Some(OsStr::new("bad"))), 4 << 20);
++        assert_eq!(parse_block_len_mb(Some(OsStr::new("16"))), 16 << 20);
++        assert_eq!(parse_block_len_mb(Some(OsStr::new("32"))), 32 << 20);
++        assert_eq!(parse_block_len_mb(Some(OsStr::new("128"))), 64 << 20);
++    }
++
+     #[test]
+     fn m6_3_low_water_zero_churn_and_rearm() {
+         let policy = PoolPolicy {
+diff --git a/crates/metal2vulkan-runtime/src/places.rs b/crates/metal2vulkan-runtime/src/places.rs
+index f58ebd6..68d0145 100644
+--- a/crates/metal2vulkan-runtime/src/places.rs
++++ b/crates/metal2vulkan-runtime/src/places.rs
+@@ -27,7 +27,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
+ use std::sync::Mutex;
+ 
+ /// The length of the blocks a set takes for places no longer than it.
+-const BLOCK_LEN: u64 = MemoryClass::Private.block_len();
++fn block_len() -> u64 {
++    MemoryClass::Private.block_len()
++}
+ 
+ /// One set of blocks.
+ pub(crate) struct Places {
+@@ -91,7 +93,7 @@ impl PlaceBlock {
+ /// of `len` bytes taken or freed (`taken`), where it lies in a block of the block length, which
+ /// fills a unit of the pool: a place no longer than that length.
+ fn count_unit(core: &Core, len: u64, taken: bool) {
+-    match (len <= BLOCK_LEN, taken) {
++    match (len <= block_len(), taken) {
+         (true, true) => core.counters.rise_by(Gauge::PrivateUnitUsedBytes, len),
+         (true, false) => core.counters.fall_by(Gauge::PrivateUnitUsedBytes, len),
+         (false, _) => {}
+@@ -175,8 +177,8 @@ impl Places {
+     ) -> Result<(Place, Memory), Error> {
+         // A place no longer than the block length goes in a block of that length; a longer one
+         // only in an empty block, the one taken for it, whose bytes past it then stay free.
+-        let serves = |block: &PlaceBlock| match len <= BLOCK_LEN {
+-            true => block.memory.len == BLOCK_LEN,
++        let serves = |block: &PlaceBlock| match len <= block_len() {
++            true => block.memory.len == block_len(),
+             false => block.live == 0,
+         };
+         let mut blocks = lock(&self.blocks);
+@@ -201,7 +203,7 @@ impl Places {
+             }
+             drop(blocks);
+             let memory =
+-                core.take_memory(MemoryClass::Private, len.max(BLOCK_LEN), Site::TextureBlock)?;
++                core.take_memory(MemoryClass::Private, len.max(block_len()), Site::TextureBlock)?;
+             // A block that spilled out of device-local memory holds no place: textures then take
+             // memory of their own, and a Managed buffer's device copy a Private block of its own.
+             if memory.spilled() {
+@@ -233,7 +235,7 @@ impl Places {
+         let block = &mut blocks[index];
+         block.free.give(place.offset, place.len);
+         block.count(core, place.len, false);
+-        let standard = |block: &PlaceBlock| block.memory.len == BLOCK_LEN;
++        let standard = |block: &PlaceBlock| block.memory.len == block_len();
+         let empty = |block: &PlaceBlock| block.live == 0 && standard(block);
+         let surplus = !standard(block) || blocks.iter().filter(|block| empty(block)).count() > 1;
+         if blocks[index].live == 0 {
 diff --git a/crates/metal2vulkan-runtime/src/times.rs b/crates/metal2vulkan-runtime/src/times.rs
 index 2d703c9..e5a20ac 100644
 --- a/crates/metal2vulkan-runtime/src/times.rs
