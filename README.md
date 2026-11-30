@@ -1,4 +1,4 @@
-# NX789J iOS 26 (`hakios` / `arm64e`) 双系统移植项目 — `trial-121` 里程碑
+# NX789J iOS 26 (`hakios` / `arm64e`) 双系统移植项目 — `trial-129` 里程碑
 
 > **[简体中文](README.md) | [English](README_EN.md)** · **[GitHub Releases 刷机启动/字体镜像](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases)**
 
@@ -8,13 +8,14 @@
 
 ---
 
-## 一、当前验证里程碑：`trial-121`（扫描同步双保险 + 上游 PR #74 + Step 28D 全栈闭环）
+## 一、当前验证里程碑：`trial-129`（GPU M5/M6 同步 + 三摄与对焦 + 事件驱动电源/UFS 缩放 + 线性触感 + 风扇温控与静音闭环）
 
-- **最新源码标签**：`trial-121` / `milestone-t121-scanout-sync-and-iosurface-usecount`（详细排障与遥测见 [docs/scanout_sync_t121.md](docs/scanout_sync_t121.md)）
-- **核心架构突破**：
-  1. **原生 `5.5 GiB` HFSX+Journal 持久数据卷（`var_fs=hfs`）**：在 XNU `12377` 中静态集成 Apple 开源 `hfs-715.120.4`，直接挂载 `unixnu [14, 19.5 GiB)`（`/dev/ufs_var`）作为原生可写 `/private/var`，**净释放 `916 MiB` Wired RAM**（稳态 Wired RAM 仅 `~1.32 GiB`，总可用内存 `>4.4 GiB`），彻底告别 `ramfs` + 关机全量打包。
-  2. **四层硬件写锁收紧至 `[14, 19.5 GiB)` + `7.720 GiB` 近全量原厂系统**：退役 `[6, 14 GiB)` 旧 `var_store` 槽位，在 UEFI Loader、XNU `redwood_ufs`、XNU `redwood_ufshc` 与 APFS VFS 四层将写权限锁死在 `[14, 19.5 GiB)`（`[0, 14 GiB)` 系统区与 `[20 GiB]` 字体区硬件只读）；产出并双引擎验真 **`7.720 GiB`** 近全量原厂系统（`231,508` 文件，`apfsck -cw clean` + `278,310` 条目全回读 PASS）。
-  3. **新一代 Adreno 830 GPU 运行时 + G2 三层按需 `RW_HOST` 冲刷 + `trial-121` 扫描同步双保险与 B1-v2 精准全屏圆角（满血 120 Hz 无撕裂）**：升级至 **`UniXNU/AdrenoMetal 0b7094bf` + `UniXNU/metal2vulkan 87a869f7`**（Runtime v2 + P1–P6 + 上游 PR #74 16 B `IOSurface` 行对齐修复 SF Symbols），叠加 G2 三层按需宿主缓存冲刷（`8 µs` / `90 KB`，-99.89%）；在 `trial-121` 中为 `backboardd` 写表面提交增加精准同步等待，在内核 `MiniIOSurface` / `MiniIOMobileFramebuffer` 中新增 `MiniIOSurfaceSetKernelUse` 及 `scanout()` 完成后再释放 `fSwapLock`（彻底根治锁屏唤醒/息屏/多任务黑带与 64 px 锯齿撕裂，连续 6 窗口 `fStatStale=0/0`、`fStatHeld=0`、驱动耗时 `1.59–2.64 ms`、中位帧间隔 `< 9–10 ms`），同时将 `SpringBoard` `6pt` 圆角收束至 6 个全屏终态 `SBSwitcherModifier`（100% 保留原生灵动岛圆角、多任务大圆角卡片与大圆角丝滑过渡至物理屏边缘，`vendor_boot_a` Payload `36.81 / 95.90 MB`）。
+- **最新源码里程碑**：`trial-129`（完整 `trial-41 → trial-129` 演进与真机验真记录见 [docs/issue_tracker.md](docs/issue_tracker.md)；扫描同步架构见 [docs/scanout_sync_t121.md](docs/scanout_sync_t121.md)；远期基带调研见 [docs/baseband_upstream_notes.md](docs/baseband_upstream_notes.md)）
+- **核心架构与近期突破（`trial-120 → trial-129`）**：
+  1. **原生 `5.5 GiB` HFSX+Journal 持久数据卷 + 四层硬件写锁 + `7.720 GiB` 近全量原厂系统**：静态集成 Apple 开源 `hfs-715.120.4` 直接挂载 `unixnu [14, 19.5 GiB)`（`/dev/ufs_var`），四层硬件写锁严守 `[0, 14 GiB)` 系统区与 `[20 GiB]` 字体区只读；配套 `DualBoot v8r3` 可选 120 Hz 触控双系统菜单实现交接前零残留清理（`128 MiB lowdma`、12/12 外设全绿）。
+  2. **Adreno 830 GPU 上游大同步（`trial-125v2`）+ 满血 120 Hz 无撕裂显示（`trial-121 / 122v2`）**：同步至 **`UniXNU/AdrenoMetal a4f768f6`（PR #78 `M5.0` + `M6.2–M6.5` + PR #74 16B 对齐）+ `UniXNU/metal2vulkan 87a869f7`（全部 14 项上游桥接补丁）**，叠加 G2 三层按需冲刷（`8 µs`）、`MiniIOSurface` / `MiniIOMobileFramebuffer` 扫描同步双保险、`RedwoodGPU` 跨客户端 VA/有线显存回收（稳态 Wired RAM 压至 **`1.21 GiB`**、直出扫描 **`1.44 ms`**、`fStatStale=0/0`），以及 VBlank 同步保 AR 的 OLED 背光写入（控制中心急拉亮度 `119 FPS`、`err=0`）。
+  3. **三摄全通 + DW9784 自动对焦 + ARM64 NEON ISP（`trial-126v2`）**：基于红魔原厂参数包打通主摄 `OV50E40`（`1920×1080@30 fps` + `DW9784` VCM 自动对焦）、屏下前摄 `OV16A1Q`（`2304×1728`）与超广角 `OV50D40`（`4K 3840×2160`），原生 `Camera.app` 呈现 **`.5 / 1x / 2`** 焦段切换，退出相机自动断电零 DMA 残留（`active=0 dma_held=0`）。
+  4. **事件驱动电源、UFS 403 MHz 动态带宽缩放与精细化线性触感（`trial-122v2 / 127v2 / 128 / 129`）**：全链路校准 `24→19.2 MHz` 音频/触感时基（`ratio=1.0000`）；引入 32 槽按客户端 RPMh 聚合器、事件驱动 `pmic_glink` + 只读 SM8750 SPMI `PMIH010X CHGR`（`PPID 0x726`）充电检测、红魔温区遥测与 SM8750 UFS 403 MHz 角点 / `50 ms` 空闲动态带宽回收；升级 AW86927 每周期一阶差分线性振感（4 波形分级 + 离谐振追踪 + 事件驱动零空转，500 mA USB2 暗屏净充达 **`+71..+72 mA`**）；消除 `audiomxd` 与 `cloudd`/`analyticsd`/`powerlog`/`kvsd` 后台 XPC 查找风暴，并新增 opt-in 红魔主动风扇迟滞温控曲线（`hw.nx789j_fan_auto`，开机默认 `0%` 静默）。
 
 ---
 
@@ -22,19 +23,19 @@
 
 | 子系统 | 状态 | 实现要点与实测指标 |
 | :--- | :---: | :--- |
-| **显示与动效** | ✅ 完整 | `1216×2688 @ 120 Hz` OLED 硬件 DPU 直扫、真 0-nit OLED 息屏与可靠唤醒（`DCS 0x0A 0x98↔0x9C`）、`6.0 pt` 物理圆角对齐 + `1.0×` EDR 消除展开动画亮度跳变与四角突现 |
-| **GPU（Adreno 830）** | ✅ 完整 | `RedwoodMetal_t120`（`16.45 MB`）+ `libvulkan_freedreno_t120.dylib` + `RedwoodGPU` 双环抢占；G2 三层按需冲刷（`8 µs/sub`）、GPU Compute 90° 横屏旋转（P4）、YCbCr 相机着色器、Liquid Glass 实时高斯模糊 |
-| **存储与持久化** | ✅ 完整 | `7.720 GiB` 只读近全量 APFS `/` + `5.5 GiB` 原生可写 HFSX+Journal `/private/var`（跨系统升级与冷启零丢失）+ `20 GiB` `HKFONT01` 自动 CJK 字体 VFS 重定向 |
-| **触控与物理按键** | ✅ 完整 | Goodix GT9916 SPI + SM8750 TLMM 硬件下降沿锁存（`99.95%` 捕获、`240 Hz` 轨迹）；电源/音量键；红魔物理静音滑块原生 iOS 26 胶囊 HUD；内置主动散热风扇 PM8550 9-bit PWM（开机默认 `0%` 静默） |
+| **显示与动效** | ✅ 完整 | `1216×2688 @ 120 Hz` OLED 硬件 DPU 直扫、真 0-nit OLED 息屏与可靠唤醒、VBlank 同步保 AR 动态亮度（急拉 `119 FPS`、`err=0`）、B1-v2 精准 `6.0 pt` 全屏圆角 + `1.0×` EDR |
+| **GPU（Adreno 830）** | ✅ 完整 | `AdrenoMetal a4f768f6`（`M5.0` / `M6.2–M6.5` / PR #74）+ `metal2vulkan 87a869f7`（14 桥接补丁）+ `RedwoodGPU` 双环抢占与跨客户端 VA/显存回收；Wired RAM `1.21 GiB`、`1.44 ms` 扫描、G2 按需冲刷、Liquid Glass 实时模糊 |
+| **存储与持久化** | ✅ 完整 | `7.720 GiB` 四层硬件只读近全量 APFS `/` + `5.5 GiB` 原生可写 HFSX+Journal `/private/var` + `20 GiB` `HKFONT01` CJK 字体；SM8750 UFS `403 MHz` 角点 + `50 ms` 空闲动态带宽回收（`hw.nx789j_ufs_power`） |
+| **触控、触感与机身控制** | ✅ 完整 | Goodix GT9916 SPI + SM8750 TLMM 硬件下降沿锁存（`99.95%` 捕获、`240 Hz`）；AW86927 每周期一阶差分线性振感（4 波形分级、`5.75×` 动态层次、事件驱动零空转）；物理静音滑块原生 iOS 26 HUD；主动风扇 PM8550 9-bit PWM + opt-in 迟滞温控（`hw.nx789j_fan_auto=0/1/2`，开机默认 `0%` 静默，实测 `10,400 RPM @ 50%`） |
 | **Wi-Fi（QCC2072）** | ✅ 完整 | `ath12k` 80 MHz 2SS VHT 满速联网、Settings 手动连网零报错（`MCLBYTES` `kern_event`）、WPA2 钥匙串持久化、802.11 STA PS + PCIe ASPM L1 节能 |
-| **蓝牙 5.4 与耳机音频** | ✅ 完整 | QCC2072 `3.2 Mbps` PERI UART + 生产射频配置 `gngbtnv20.b24`（`+52 dB` RSSI，`-33..-41 dBm`）+ 23G90 原厂 `BTAudioHALPlugin.driver` A2DP 耳机输出 + `MiniIOHIDResource` |
-| **音频（扬声器与麦克风）** | ✅ 完整 | 双扬声器（AW882xx）+ 4 麦 ADSP 录音链路（`dadamic=3`） |
-| **相机（OV50E40）** | ✅ 完整 | 原生 `Camera.app` 照片 / 1080p SDR 视频 / 全景实时取景与拍摄、自动按需上下电、直通 `Photos.app` 图库 |
-| **传感器、电池与定位** | ✅ 完整 | SM8750 ADSP FastRPC + SSC 5/5 传感器（加速度/陀螺仪/光学屏下光感抗串扰/磁力计 `ak0991x` 3D 指南针）、`locationd` + Wi-Fi WPS 定位、电池真实容量/循环/USB-C 遥测、500 mA USB2 息屏 Wi-Fi 在线净正充电 |
+| **蓝牙 5.4 与耳机音频** | ✅ 完整 | QCC2072 `3.2 Mbps` PERI UART + 生产射频配置 `gngbtnv20.b24`（`+52 dB` RSSI，`-33..-41 dBm`）+ 23G90 原厂 `BTAudioHALPlugin.driver` + H4 ACL/SCO/ISO 透传（`HCI-SCO 0x0c2f` 就绪）+ `MiniIOHIDResource` |
+| **音频（扬声器与麦克风）** | ✅ 完整 | 双扬声器（AW882xx）+ 4 麦 ADSP 录音链路（`dadamic=3`）+ 全系统 `19.2 MHz` 精确时基（`ratio=1.0000`）+ `audiomxd` 日志零风暴 |
+| **三摄相机与对焦** | ✅ 完整 | 主摄 `OV50E40` 1080p + `DW9784` VCM 自动对焦、屏下前摄 `OV16A1Q`（`2304×1728`）、超广角 `OV50D40`（`4K`）；原生 `Camera.app` `.5 / 1x / 2` 切换 + ARM64 NEON ISP + 退出断电零 DMA 残留 |
+| **传感器、电池与定位** | ✅ 完整 | SM8750 ADSP FastRPC + SSC 5/5 传感器（加速度/陀螺仪/抗串扰屏下光感/`ak0991x` 3D 指南针）、`locationd` + Wi-Fi WPS；事件驱动 `pmic_glink` + 只读 `PMIH010X CHGR` + 红魔温区遥测、500 mA USB2 息屏/暗屏净正充电（实测达 `+71..+72 mA`） |
 | **电源与关机** | ✅ 完整 | 松手 `<50 ms` 不可逆 OLED 真黑屏（零状态栏残影）、`~2–3 s` 极速关机、`PSCI_SYSTEM_OFF` 硬件真断电 |
-| **中文本地化与越狱生态** | ✅ 完整 | 全系统原生简体中文 + 拼音预测输入法；`/var/jb` 无根越狱（Procursus 1800 / `dpkg` / `apt` / `Sileo 2.5.1` / `ElleKit 1.2` / `OpenSSH 9.7` / `PreferenceLoader`） |
+| **中文本地化与越狱生态** | ✅ 完整 | 全系统原生简体中文 + 拼音预测输入法；`/var/jb` 无根越狱（Procursus 1800 / `dpkg` / `apt` / `Sileo 2.5.1` / `ElleKit 1.2` / `OpenSSH 9.7` / `PreferenceLoader`）；后台残余 XPC 查找噪声清零 |
 | **USB 调试与高速通道** | ✅ 完整 | Dual-CDC：控制台串口（`SXNU1`）+ `hotd` `22 MiB/s` 高速通道（自动按 VID/PID 探测，支持文件收发、热更新、0.2 秒抓屏与 16 路并发 TCP/SSH 隧道） |
-| **硬件/板级受限项** | ⚠️ 受限 | Apple ID / iCloud / App Store / 生物识别（依赖 Apple SEP）、Apple Intelligence / ANE `.hwx`（无 H18 协处理器）、蜂窝基带数据/通话（暂缓，且 `LUN 5` 永久禁写） |
+| **硬件/板级受限项** | ⚠️ 受限 | Apple ID / iCloud / App Store / 生物识别（依赖 Apple SEP）、Apple Intelligence / ANE `.hwx`（无 H18 协处理器）、红魔电容肩键/RGB（遵循零盲写原则暂缓）、蜂窝基带数据/通话（远期 Step 42 调研归档，且 `LUN 5` 永久禁写） |
 
 ---
 
@@ -44,9 +45,9 @@
 
 | 仓库 | 角色与用途 |
 | :--- | :--- |
-| **[GIT-LINCC/nx789j-hakios-ios26](https://github.com/GIT-LINCC/nx789j-hakios-ios26)**（本主仓，唯一必看） | iOS 26.6.2 全部现役源码、UEFI Loader（14 GiB 硬件写锁）、UEFI 驱动提取脚本（`scripts/uefi/extract-uefi-drivers.py`）、XNU `12377` 补丁与驱动、`usbcdc/` 双 CDC 栈、GPU2 G1/G2 补丁与交叉编译配置、跨平台刷机脚本及 Release 启动/字体镜像 |
+| **[GIT-LINCC/nx789j-hakios-ios26](https://github.com/GIT-LINCC/nx789j-hakios-ios26)**（本主仓，唯一必看） | iOS 26.6.2 全部现役源码、UEFI Loader（14 GiB 硬件写锁）、UEFI 驱动提取脚本（`scripts/uefi/extract-uefi-drivers.py`）、XNU `12377` 补丁与驱动、`usbcdc/` 双 CDC 栈、GPU2（`a4f768f6` / `87a869f7`）补丁与交叉编译配置、跨平台刷机脚本及 Release 启动/字体镜像 |
 | **[GIT-LINCC/skyward-nx789j](https://github.com/GIT-LINCC/skyward-nx789j)**（独立 Recovery） | Rust 编写的 Android Recovery（已适配红魔 10 Pro `NX789J`），用于在刷机前划出 `32 GiB unixnu` 分区或救砖维护 |
-| 上游开源基线 | [UniXNU/uefi-sheng](https://github.com/UniXNU/uefi-sheng)（`66421cb`）、[apple-oss-distributions/xnu](https://github.com/apple-oss-distributions/xnu)（`12377.121.6`）、[apple-oss-distributions/hfs](https://github.com/apple-oss-distributions/hfs)（`715.120.4`）、[UniXNU/AdrenoMetal](https://github.com/UniXNU/AdrenoMetal)（`0b7094bf`）、[UniXNU/metal2vulkan](https://github.com/UniXNU/metal2vulkan)（`87a869f7`）、[Mesa Turnip](https://gitlab.freedesktop.org/mesa/mesa)（`85fda3b`）、[superboyyy/hakios-arm64e-dada](https://github.com/superboyyy/hakios-arm64e-dada) |
+| 上游开源基线 | [UniXNU/uefi-sheng](https://github.com/UniXNU/uefi-sheng)（`66421cb`）、[apple-oss-distributions/xnu](https://github.com/apple-oss-distributions/xnu)（`12377.121.6`）、[apple-oss-distributions/hfs](https://github.com/apple-oss-distributions/hfs)（`715.120.4`）、[UniXNU/AdrenoMetal](https://github.com/UniXNU/AdrenoMetal)（`a4f768f6`）、[UniXNU/metal2vulkan](https://github.com/UniXNU/metal2vulkan)（`87a869f7`）、[Mesa Turnip](https://gitlab.freedesktop.org/mesa/mesa)（`85fda3b`）、[superboyyy/hakios-arm64e-dada](https://github.com/superboyyy/hakios-arm64e-dada)、[iola1999/hackios-xnu-kernel](https://github.com/iola1999/hackios-xnu-kernel) |
 
 > 注：本仓库不分发厂商闭源 UEFI 驱动；使用 Release 启动镜像无需自编 UEFI，如需从源码重编 UEFI，请使用内置的 [scripts/uefi/extract-uefi-drivers.py](scripts/uefi/extract-uefi-drivers.py) 直接从你自己的设备原厂 `uefi` 固件提取所需 `.efi` 驱动（清单见 [patches/uefi-nx789j/excluded-binaries.txt](patches/uefi-nx789j/excluded-binaries.txt)）。
 
@@ -73,7 +74,7 @@
 本节所有刷机命令均为**单行跨平台命令**（Windows PowerShell / CMD、macOS 与 Linux 通用，**无任何本机盘符硬编码**），脚本自动探测唯一连接的 ADB 设备（多设备时附加 `--serial <设备序列号>` 或设置环境变量 `ADB_SERIAL`）。
 
 > **开始前请知悉分工**：
-> - **[GitHub Release (`trial-120`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/trial-120)** 已提供预编译的 `boot.img`（UEFI）、`vendor_boot.img`（XNU `12377` + Adreno 830 GPU G2）与 `hkfont01.bin`（CJK 字体包），**免去从头编译 UEFI、内核与 GPU 的繁琐过程**；
+> - **[GitHub Release (`trial-120`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/trial-120)** 为当前已公开发布的预编译镜像（含 `boot.img`、`vendor_boot.img` 与 `hkfont01.bin`），**免去从头编译 UEFI、内核与 GPU 的繁琐过程**；如需体验 `trial-121 → trial-129` 的最新源码特性（GPU M5/M6、三摄对焦、事件驱动电源/UFS 缩放、线性触感与风扇温控），可按第六节从本仓库源码编译；
 > - **`7.72 GiB` 的 APFS 系统卷 `system-full-t119.apfs` 不随 Release 分发**，需使用合法自备的 **`iPhone18,1_26.6.2_23G90_Restore.ipsw`** 在 Linux / WSL2 中按第六节组装生成（并放入 `./release/`），再通过本节脚本安全刷入。
 
 ### 第 0 步：准备软硬件环境
@@ -232,7 +233,7 @@ python scripts/host/run_stage1_trial.py --trial-dir ./release/trial-120 --backup
    # 拉取上游开源基线源码树至 $WORKDIR：
    # - https://github.com/UniXNU/uefi-sheng @ 66421cb        (UEFI 基线 + patches/uefi-nx789j/)
    # - https://github.com/apple-oss-distributions/xnu @ 12377.121.6 (+ apple-oss-distributions/hfs @ 715.120.4)
-   # - https://github.com/UniXNU/AdrenoMetal @ 0b7094bf + UniXNU/metal2vulkan @ 87a869f7 + Mesa Turnip @ 85fda3b
+   # - https://github.com/UniXNU/AdrenoMetal @ a4f768f6 + UniXNU/metal2vulkan @ 87a869f7 + Mesa Turnip @ 85fda3b
    # - https://github.com/superboyyy/hakios-arm64e-dada      (SM8750 同源底座，含 mkapfs.py / apfs-tool / userland)
    # - 合法自备的 iPhone 17 Pro (iPhone18,1) iOS 26.6.2 (23G90) IPSW (iPhone18,1_26.6.2_23G90_Restore.ipsw) 与 iPhoneOS SDK
    ```
@@ -243,11 +244,11 @@ python scripts/host/run_stage1_trial.py --trial-dir ./release/trial-120 --backup
      python3 scripts/userland/build_system_full_t119.py --local --workers 6
      ```
    - 构建完成后会产出经 `apfsck -cw` 与 `apfs-tool` 全量回读验真的 `system-full-t119.apfs` 及 `.sha256`，复制到 `./release/` 即可按第五节刷入。
-3. **（可选）从源码全量重编 UEFI / XNU / GPU2 / `vendor_boot.img`**：
+3. **（可选）从源码全量重编 UEFI / XNU / GPU2 / `vendor_boot.img`（含 `trial-121 → trial-129` 最新源码特性）**：
    - **UEFI 与 Loader（含 14 GiB 四层写锁）**：应用 `patches/uefi-nx789j/` + 使用内置 `scripts/uefi/extract-uefi-drivers.py` 提取你设备原厂 `.efi` 驱动，调整脚本路径后调用 `scripts/uefi/build_uefi_nx789j.sh`、`scripts/uefi/build_loader_nx789j.sh` 与 `scripts/kernel/test_system_full_t119_host.py`（6/6 宿主机边界单测）。
-   - **USB Dual-CDC + Wi-Fi (`ath12k`) + XNU `12377.121.6`**：运行 `scripts/kernel/build_usbcdc_12377.py` 与 `scripts/kernel/build_ath12k_nx789j.sh` 生成静态库，合入 `patches/xnu-12377/` 并编译 `mach.development.bcm2837`。
-   - **Adreno 830 GPU2（Runtime v2 + G2 三层按需冲刷）**：参考 `scripts/gpu2/build_turnip_ios.sh`、`patches/gpu2/arm64e-apple-ios-pauth.json` 与 `patches/gpu2/t120-turnip-host-selective.patch` 编译 `libvulkan_freedreno_t120.dylib`，运行 `scripts/gpu2/build_gpu_t117.py --apply-patches` 编测 `RedwoodMetal_t120`。
-   - **打包 `vendor_boot.img`**：运行 `scripts/pack/pack_trial120.py --profile cam_live --skip-kernel --dadamemlat 0`。
+   - **USB Dual-CDC + Wi-Fi (`ath12k`) + XNU `12377.121.6`**：运行 `scripts/kernel/build_usbcdc_12377.py` 与 `scripts/kernel/build_ath12k_nx789j.sh` 生成静态库，合入 `patches/xnu-12377/` 并编译 `mach.development.bcm2837`；可按需运行宿主机 ASan+UBSan 单测（`test_gpu_reclaim_t125_host.py`、`test_cam_t126_host.py`、`test_power_ufs_t127_host.py`、`test_haptic_t128_host.py`、`test_fan_t129_host.py`）。
+   - **Adreno 830 GPU2（`AdrenoMetal a4f768f6` M5/M6 + G2 三层按需冲刷）**：参考 `scripts/gpu2/build_turnip_ios.sh`、`patches/gpu2/arm64e-apple-ios-pauth.json` 与 `patches/gpu2/t120-turnip-host-selective.patch` 编译 `libvulkan_freedreno_t120.dylib`，运行 `scripts/gpu2/build_gpu_t125.py` 编测 `RedwoodMetal_t125`。
+   - **打包 `vendor_boot.img`**：运行打包脚本生成 `vendor_boot.img` 并通过 `run_stage1_trial.py` 单次试启验证。
 4. **（可选）基于自备系统 `boot_b.img` 构建开机图形化双系统引导镜像**：
    - 无需分发或替换原厂 Android 内核；直接传入你在第 2 步备份好的 `./work/backup/boot_b.img`（兼容原厂及 Magisk/KernelSU）即可动态适配你的内核 `image_size` 与 AVB 结构：
      ```bash
@@ -266,18 +267,20 @@ python scripts/host/run_stage1_trial.py --trial-dir ./release/trial-120 --backup
 
 | 路径 | 说明 |
 | :--- | :--- |
-| [docs/issue_tracker.md](docs/issue_tracker.md) | 完整研发演进台账（`trial-41` → `trial-120`）、上游吸收矩阵与问题闭环记录 |
+| [docs/issue_tracker.md](docs/issue_tracker.md) | 完整研发演进台账（`trial-41` → `trial-129`）、上游吸收矩阵与问题闭环记录 |
+| [docs/scanout_sync_t121.md](docs/scanout_sync_t121.md) | `trial-121` 扫描同步双保险、`MiniIOSurfaceSetKernelUse` 与 B1-v2 全屏圆角说明 |
 | [docs/gpu_g2_t120.md](docs/gpu_g2_t120.md) | `trial-120` GPU G2 三层按需 `RW_HOST` 冲刷架构与 120 Hz 实测对比 |
-| [docs/gpu_g1_t117.md](docs/gpu_g1_t117.md) | Runtime v2 (`AdrenoMetal 0b7094bf + metal2vulkan 87a869f7`) P1–P6 与 5 场景验收 |
+| [docs/gpu_g1_t117.md](docs/gpu_g1_t117.md) | Runtime v2 (`AdrenoMetal + metal2vulkan`) P1–P6 与 5 场景验收 |
 | [docs/system_full_t119.md](docs/system_full_t119.md) | `[0, 14 GiB)` 近全量原厂系统镜像扩容策略、黑名单与 14 GiB 四层写锁说明 |
 | [docs/hfs_s2_t117.md](docs/hfs_s2_t117.md) | XNU 静态集成 `hfs-715.120.4` 实现原生可写 `5.5 GiB` HFSX+Journal `/private/var` |
 | [docs/jailbreak_t114.md](docs/jailbreak_t114.md) | `/var/jb` 无根越狱（Procursus / Sileo / ElleKit / OpenSSH）与纯 `arm64` PAC 兼容 |
 | [docs/btaudio_t118.md](docs/btaudio_t118.md) / [docs/b1_sileo_anim_t118.md](docs/b1_sileo_anim_t118.md) | 蓝牙耳机 `BTAudioHALPlugin` 音频输出与展开动画 `1.0×` EDR / `6pt` 圆角根治 |
-| [docs/dualboot.md](docs/dualboot.md) & `dualboot/` | （可选）120 Hz 触控双系统引导菜单（MD3 + 钛银暗黑液态玻璃）、参数化 `BootShim` 与基于自备 `boot_b.img` 的构建/部署/救砖工具链 |
+| [docs/baseband_upstream_notes.md](docs/baseband_upstream_notes.md) | Step 42 远期蜂窝基带（`Mav25` / `QcomBaseband` / SM8750 IPA v5.5）上游调研与安全红线归档 |
+| [docs/dualboot.md](docs/dualboot.md) & `dualboot/` | （可选）120 Hz 触控双系统引导菜单（`v8r3`，MD3 + 钛银暗黑液态玻璃）、参数化 `BootShim` 与基于自备 `boot_b.img` 的构建/部署/救砖工具链 |
 | `loader/` & `patches/uefi-nx789j/` | NX789J UEFI Loader（14 GiB 硬件写锁、`PSCI_SYSTEM_OFF`、ZTE Memorydump 清除） |
 | `patches/xnu-12377/` & `usbcdc/` | XNU `12377.121.6` 全量补丁、新增驱动（`hakios_*`、`redwood_*`、`hfs`、`apfs`、`RedwoodGPU`）与 Dual-CDC USB 栈 |
 | `patches/gpu2/` | `AdrenoMetal`、`metal2vulkan` 与 `Mesa Turnip` 可复现纯 LF 补丁及插件源码 |
-| `userland/` | `init.c`、`var_store.c`、`hotd.c`、`font_load.c`、`pandora_sink.c`、`inject_tweaks_nx789j.c` 等 |
+| `userland/` | `init.c`、`var_store.c`、`hotd.c`、`font_load.c`、`pandora_sink.c`、`camera_isp.c`、`inject_tweaks_nx789j.c` 等 |
 | `scripts/host/` | 跨平台便携备份与刷机工具：`backup_stock_slots.py`、`flash_hkfont01.py`、`flash_system_full_t119.py`、`run_stage1_trial.py`、`slot_retry.py`、`hot.py` |
 
 ---
@@ -286,6 +289,6 @@ python scripts/host/run_stage1_trial.py --trial-dir ./release/trial-120 --backup
 
 本项目深度站在开源社区肩膀上推进，特此致谢：
 - [UniXNU](https://github.com/UniXNU/UniXNU) / [UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng) / [AdrenoMetal](https://github.com/UniXNU/AdrenoMetal) / [metal2vulkan](https://github.com/UniXNU/metal2vulkan)
-- [superboyyy/hakios-arm64e-dada](https://github.com/superboyyy/hakios-arm64e-dada)（SM8750 同源底座）
+- [superboyyy/hakios-arm64e-dada](https://github.com/superboyyy/hakios-arm64e-dada)（SM8750 同源底座）与 [iola1999/hackios-xnu-kernel](https://github.com/iola1999/hackios-xnu-kernel) / [hackios-xnu-userland](https://github.com/iola1999/hackios-xnu-userland)（SM8750 电源/UFS/触感/GPU 回收上游设计参考）
 - [IO-ZetZor/Visor-BootManager](https://github.com/IO-ZetZor/Visor-BootManager)（`BSD-2-Clause`，可选双系统菜单子像素字体原语与 JetBrains Mono 字库）
 - `Mesa Turnip (Freedreno Gen8)`、`apple-oss-distributions/hfs`、`Procursus`、`ElleKit`、`Sileo` 及所有开源社区贡献者。

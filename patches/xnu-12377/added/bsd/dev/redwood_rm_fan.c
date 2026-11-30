@@ -33,6 +33,7 @@
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
+#include <sys/hakios_rpmh.h>
 #include <sys/redwood_input.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
@@ -338,6 +339,52 @@ fan_tach_calc_rpm(uint32_t edges, uint32_t window_ms)
 	    ((uint64_t)window_ms * (uint64_t)FAN_TACH_PULSES_PER_REV));
 }
 
+/*
+ * Opt-in hysteresis thermal fan curve (pure integer, deci-Celsius, 2.0 C hysteresis):
+ *   mode 0 (default): OFF (manual hw.nx789j_fan_duty only, 0% silent boot)
+ *   mode 1 (quiet):   38.0 C -> 40%, 42.0 C -> 70%, 45.0 C -> 100% (stop <= 36.0 C)
+ *   mode 2 (perf):    35.0 C -> 50%, 39.0 C -> 80%, 42.0 C -> 100% (stop <= 33.0 C)
+ * Invalid/corrupt temperatures (<= -200.0 C or > 120.0 C) always fail safe to 0%.
+ */
+static int
+fan_thermal_curve_duty(int mode, int temp_dc, int prev_duty)
+{
+	int t_low, t_mid, t_high, d_low, d_mid, d_high;
+
+	if (mode != 1 && mode != 2) {
+		return 0;
+	}
+	if (temp_dc <= -2000 || temp_dc > 1200) {
+		return 0;
+	}
+	if (mode == 1) {
+		t_low = 380; t_mid = 420; t_high = 450;
+		d_low = 40;  d_mid = 70;  d_high = 100;
+	} else {
+		t_low = 350; t_mid = 390; t_high = 420;
+		d_low = 50;  d_mid = 80;  d_high = 100;
+	}
+	if (temp_dc >= t_high) {
+		return d_high;
+	}
+	if (prev_duty >= d_high && temp_dc >= t_high - 20) {
+		return d_high;
+	}
+	if (temp_dc >= t_mid) {
+		return d_mid;
+	}
+	if (prev_duty >= d_mid && temp_dc >= t_mid - 20) {
+		return d_mid;
+	}
+	if (temp_dc >= t_low) {
+		return d_low;
+	}
+	if (prev_duty > 0 && temp_dc > t_low - 20) {
+		return d_low;
+	}
+	return 0;
+}
+
 /* ---- Driver state & SPMI safety helpers ---------------------------------------------------------- */
 
 struct fan_periph {
@@ -377,6 +424,9 @@ static volatile bool     g_running;
 static volatile bool     g_paused_dark;
 static volatile bool     g_cfg_dirty;
 static volatile int      g_target_duty;         /* user requested 0..100, DEFAULT 0 (OFF) */
+static volatile int      g_auto_mode;           /* 0=manual/off (DEFAULT), 1=quiet curve, 2=perf curve */
+static volatile int      g_auto_duty;           /* last computed thermal-curve duty 0..100 */
+static volatile int      g_last_batt_dc = -2730;
 static volatile int      g_active_duty;         /* currently applied 0..100 */
 static volatile int      g_max_duty = 100;
 static volatile int      g_pwm_invert = 1;      /* stock DTS fan_pwm output-high -> 0x190:0x44=0x82 active-low! */
@@ -928,13 +978,34 @@ fan_thread(__unused void *param, __unused wait_result_t result)
 	uint32_t tach_div = 0;
 	while (!g_leaving) {
 		bool panel_off = (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off());
-		int want = g_target_duty;
-		int eff_duty;
+		int manual = g_target_duty;
+		int auto_mode = g_auto_mode;
+		int auto_duty = 0;
+		int want, eff_duty;
 
 		if (g_broken) {
 			wait_ms(1000u);
 			continue;
 		}
+		if (auto_mode > 0) {
+			int temp_dc = -2730;
+			struct hakios_battmgr_telem telem;
+
+			hakios_battmgr_telemetry(&telem);
+			if (telem.raw_batt_deci_c > -2000) {
+				temp_dc = telem.raw_batt_deci_c;
+			} else if (redwood_battery_temperature != NULL) {
+				int tc = redwood_battery_temperature();
+				if (tc > -200) {
+					temp_dc = tc * 10;
+				}
+			}
+			g_last_batt_dc = temp_dc;
+			auto_duty = fan_thermal_curve_duty(auto_mode, temp_dc, g_auto_duty);
+		}
+		g_auto_duty = auto_duty;
+		want = (auto_duty > manual) ? auto_duty : manual;
+
 		if (panel_off && want > 0) {
 			g_paused_dark = true;
 			eff_duty = 0;
@@ -995,6 +1066,35 @@ SYSCTL_PROC(_hw, OID_AUTO, nx789j_fan_duty, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_L
     0, 0, sysctl_nx789j_fan_duty, "I", "NX789J cooling fan PWM duty cycle (0=off .. 100)");
 
 static int
+sysctl_nx789j_fan_auto(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	int val = g_auto_mode;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+
+	if (err != 0 || req->newptr == USER_ADDR_NULL) {
+		return err;
+	}
+	if (val < 0 || val > 2) {
+		return EINVAL;
+	}
+	if (!g_ready && val > 0) {
+		return ENXIO;
+	}
+	if (g_broken && val > 0) {
+		return EIO;
+	}
+	g_auto_mode = val;
+	if (val == 0) {
+		g_auto_duty = 0;
+	}
+	return 0;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_fan_auto, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_fan_auto, "I", "NX789J cooling fan thermal curve mode (0=off/manual, 1=quiet, 2=perf)");
+
+static int
 sysctl_nx789j_fan_invert(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
     struct sysctl_req *req)
 {
@@ -1027,11 +1127,22 @@ sysctl_nx789j_fan_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	uint32_t cfg183 = g_tlmm ? mmio_rd(g_tlmm + TLMM_CFG(TLMM_GPIO_FAN_HALL)) : 0u;
 	uint32_t io183 = g_tlmm ? mmio_rd(g_tlmm + TLMM_IO(TLMM_GPIO_FAN_HALL)) : 0u;
 	int batt_c = (redwood_battery_temperature != NULL) ? redwood_battery_temperature() : -1;
+	int batt_dc = g_last_batt_dc;
+	if (batt_dc <= -2000) {
+		struct hakios_battmgr_telem telem;
+		hakios_battmgr_telemetry(&telem);
+		if (telem.raw_batt_deci_c > -2000) {
+			batt_dc = telem.raw_batt_deci_c;
+		} else if (batt_c > -200) {
+			batt_dc = batt_c * 10;
+		}
+	}
 	int len = snprintf(buf, sizeof(buf),
-	    "ready=%u broken=%u duty=%d target=%d running=%u dark_pause=%u rpm=%u pulses=%u "
+	    "ready=%u broken=%u duty=%d target=%d auto=%d auto_duty=%d running=%u dark_pause=%u rpm=%u pulses=%u "
 	    "starts=%u stops=%u c210=%#x g210=%u/%u c183=%#x g183=%u inv=%d pwm190=a%u/o%u/t%02x/s%02x "
-	    "lpg1eb=a%u/o%u/t%02x/s%02x/val%u/%u batt_c=%d err=%u",
+	    "lpg1eb=a%u/o%u/t%02x/s%02x/val%u/%u batt_c=%d batt_dc=%d err=%u",
 	    g_ready ? 1u : 0u, g_broken ? 1u : 0u, g_active_duty, g_target_duty,
+	    g_auto_mode, g_auto_duty,
 	    g_running ? 1u : 0u, g_paused_dark ? 1u : 0u, g_rpm, g_last_pulses,
 	    g_starts, g_stops, cfg210, io210 & 1u, (io210 >> 1) & 1u, cfg183, io183 & 1u,
 	    g_pwm_invert, (unsigned)g_pwm_gpio.apid, (unsigned)g_pwm_gpio.owner,
@@ -1039,7 +1150,7 @@ sysctl_nx789j_fan_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	    (unsigned)g_lpg.apid, (unsigned)g_lpg.owner,
 	    (unsigned)g_lpg.type, (unsigned)g_lpg.subtype,
 	    (unsigned)g_last_pwm_val, (unsigned)g_lpg_cfg.pwm_max,
-	    batt_c, g_spmi_errors);
+	    batt_c, batt_dc, g_spmi_errors);
 
 	if (len < 0) {
 		return EINVAL;
@@ -1076,6 +1187,8 @@ redwood_rm_fan_quiesce(void)
 {
 	g_leaving = true;
 	g_target_duty = 0;
+	g_auto_mode = 0;
+	g_auto_duty = 0;
 	if (g_running || g_active_duty > 0) {
 		(void)fan_apply_lpg(false, 0u);
 		(void)fan_apply_gpio9(false, false);

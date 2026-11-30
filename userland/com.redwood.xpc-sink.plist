@@ -8,8 +8,12 @@
 	<integer>3</integer>
 	<key>ImmediateRejectServices</key>
 	<array>
+		<string>com.apple.analyticsd</string>
 		<string>com.apple.biome.access.system</string>
 		<string>com.apple.biome.access.user</string>
+		<string>com.apple.cloudd</string>
+		<string>com.apple.kvsd</string>
+		<string>com.apple.powerlog.plxpclogger.xpc</string>
 	</array>
 	<key>JetsamProperties</key>
 	<dict>
@@ -24,7 +28,7 @@
 	<string>com.redwood.xpc-sink</string>
 	<key>MachServices</key>
 	<dict>
-		<key>com.apple.BTAudioHALPlugin.xpc</key>
+		<key>com.apple.analyticsd</key>
 		<true/>
 		<key>com.apple.backupd</key>
 		<true/>
@@ -32,7 +36,11 @@
 		<true/>
 		<key>com.apple.biome.access.user</key>
 		<true/>
-		<key>com.apple.bluetooth.xpc</key>
+		<key>com.apple.cloudd</key>
+		<true/>
+		<key>com.apple.kvsd</key>
+		<true/>
+		<key>com.apple.powerlog.plxpclogger.xpc</key>
 		<true/>
 		<key>com.apple.wifianalyticsd</key>
 		<true/>

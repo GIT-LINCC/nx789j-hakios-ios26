@@ -1,4 +1,4 @@
-# NX789J iOS 26 (`hakios` / `arm64e`) Dual-Boot Port — `trial-121` Milestone
+# NX789J iOS 26 (`hakios` / `arm64e`) Dual-Boot Port — `trial-129` Milestone
 
 > **[English](README_EN.md) | [简体中文](README.md)** · **[GitHub Releases Boot & Font Images](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases)**
 
@@ -8,13 +8,14 @@ Source code, kernel/UEFI/GPU patches, build recipes, and cross-platform safety-h
 
 ---
 
-## 1. Current Verified Milestone: `trial-121` (Scanout Sync Hardening + Upstream PR #74 + Step 28D Closure)
+## 1. Current Verified Milestone: `trial-129` (GPU M5/M6 Sync + 3-Sensor AF Camera + Event-Driven Power/UFS Scaling + Linear Haptics + Fan Curve & Noise Silence)
 
-- **Latest Source Tag**: `trial-121` / `milestone-t121-scanout-sync-and-iosurface-usecount` (full root-cause analysis & telemetry in [docs/scanout_sync_t121.md](docs/scanout_sync_t121.md))
-- **Key Architectural Breakthroughs**:
-  1. **Native `5.5 GiB` HFSX+Journal Persistent `/private/var` (`var_fs=hfs`)**: Statically integrates Apple's open-source `hfs-715.120.4` into XNU `12377`, mounting `unixnu [14, 19.5 GiB)` (`/dev/ufs_var`) directly as read-write `/private/var`. **Reclaims `916 MiB` of Wired RAM** (`~1.32 GiB` steady Wired RAM, `>4.4 GiB` available RAM) and retires legacy `ramfs` + shutdown archiving.
-  2. **4-Layer Hardware Write Lock Tightened to `[14, 19.5 GiB)` + `7.720 GiB` Near-Unpruned Stock System**: Retires legacy `[6, 14 GiB)` `var_store` slots and locks all writes across UEFI Loader, XNU `redwood_ufs`, XNU `redwood_ufshc`, and APFS VFS strictly to `[14, 19.5 GiB)` (keeping `[0, 14 GiB)` system & `[20 GiB]` fonts hardware read-only). Produces a dual-verified **`7.720 GiB`** near-unpruned stock iOS 26.6.2 image (`231,508` files, `apfsck -cw clean` + `278,310`-entry full readback PASS).
-  3. **Next-Gen Adreno 830 Metal Runtime + G2 Selective Flush + `trial-121` Scanout Sync & B1-v2 Full-Screen Corner Fix (Tearing-Free 120 Hz)**: Upgrades to **`UniXNU/AdrenoMetal 0b7094bf` + `UniXNU/metal2vulkan 87a869f7`** (Runtime v2 + P1–P6 + upstream PR #74 16-byte IOSurface row alignment for SF Symbols) paired with G2 3-layer selective `RW_HOST` cache flushing (`8 µs` / `90 KB`, -99.89%). `trial-121` adds targeted `backboardd` surface-presentation commit sync plus kernel `MiniIOSurfaceSetKernelUse` and post-`scanout()` `fSwapLock` release in `MiniIOMobileFramebuffer` (eliminating Lock Screen wake/sleep and App Switcher horizontal black bands & 64-px tile tearing: `fStatStale=0/0`, `fStatHeld=0`, `1.59–2.64 ms` driver time, `< 9–10 ms` median frame interval), and scopes `SpringBoard` `6pt` bezel corners strictly to the 6 full-screen `SBSwitcherModifier` endpoints so Dynamic Island, App Switcher cards, and smooth large-to-edge launch animations stay 100% native (`36.81 / 95.90 MB` payload).
+- **Latest Source Milestone**: `trial-129` (full `trial-41 → trial-129` engineering log in [docs/issue_tracker.md](docs/issue_tracker.md); scanout sync analysis in [docs/scanout_sync_t121.md](docs/scanout_sync_t121.md); future cellular baseband survey in [docs/baseband_upstream_notes.md](docs/baseband_upstream_notes.md))
+- **Key Architectural Breakthroughs (`trial-120 → trial-129`)**:
+  1. **Native `5.5 GiB` HFSX+Journal `/private/var` + 4-Layer HW Write Lock + `7.720 GiB` Near-Unpruned Stock System**: Statically integrates Apple `hfs-715.120.4` into XNU `12377` for `unixnu [14, 19.5 GiB)` (`/dev/ufs_var`) while locking `[0, 14 GiB)` system & `[20 GiB]` CJK fonts hardware read-only across 4 layers; optional `DualBoot v8r3` 120 Hz touch menu achieves pristine pre-handoff cleanup (`128 MiB lowdma`, 12/12 peripheral parity).
+  2. **Adreno 830 GPU Upstream Sync (`trial-125v2`) + Tearing-Free 120 Hz Display (`trial-121 / 122v2`)**: Upgrades to **`UniXNU/AdrenoMetal a4f768f6` (PR #78 `M5.0` + `M6.2–M6.5` + PR #74 16B alignment) + `UniXNU/metal2vulkan 87a869f7` (all 14 bridge patches)**, paired with G2 3-layer selective `RW_HOST` flushing (`8 µs`), `MiniIOSurface` / `MiniIOMobileFramebuffer` scanout sync hardening, kernel `RedwoodGPU` cross-client VA/wired memory reclaim (**`1.21 GiB`** Wired RAM, **`1.44 ms`** scanout, `fStatStale=0/0`), and VBlank-synced AR-preserving OLED backlight control (`119 FPS`, `err=0`).
+  3. **3-Sensor Camera + DW9784 VCM Autofocus + ARM64 NEON ISP (`trial-126v2`)**: Deterministic stock-calibrated tables bring up `OV50E40` Wide (`1920×1080@30 fps` + `DW9784` VCM AF), under-display Front `OV16A1Q` (`2304×1728`), and Ultra Wide `OV50D40` (`4K 3840×2160`) with stock `Camera.app` **`.5 / 1x / 2`** zoom switching and zero idle DMA retention (`active=0 dma_held=0`).
+  4. **Event-Driven Power, UFS 403 MHz Scaling & Linear Haptics (`trial-122v2 / 127v2 / 128 / 129`)**: Exact system-wide `24→19.2 MHz` audio/haptic clock calibration (`ratio=1.0000`); 32-slot per-client RPMh ARC/BCM aggregator, event-driven `pmic_glink` + read-only SM8750 SPMI `PMIH010X CHGR` (`PPID 0x726`), RedMagic thermal zone telemetry, and SM8750 UFS `403 MHz` CX/MX corner + `50 ms` idle one-shot dynamic BW scaling; AW86927 per-period first-difference linear haptics (4-waveform tiering, off-resonance tracking, event-driven zero-poll sleep, net **`+71..+72 mA`** idle USB2 charging); zero `audiomxd` / `cloudd` / `analyticsd` / `powerlog` / `kvsd` XPC lookup noise; and opt-in RedMagic active fan hysteresis thermal curve (`hw.nx789j_fan_auto`, silent `0%` at boot).
 
 ---
 
@@ -22,19 +23,19 @@ Source code, kernel/UEFI/GPU patches, build recipes, and cross-platform safety-h
 
 | Subsystem | Status | Implementation & Verified Metrics |
 | :--- | :---: | :--- |
-| **Display & Animations** | ✅ Working | `1216×2688 @ 120 Hz` OLED hardware DPU scanout, true 0-nit OLED sleep/wake (`DCS 0x0A 0x98↔0x9C`), `6.0 pt` corner radius + `1.0×` EDR headroom lock (zero brightness pop or corner snap) |
-| **GPU (Adreno 830)** | ✅ Working | `RedwoodMetal_t120` (`16.45 MB`) + `libvulkan_freedreno_t120.dylib` + dual-ring `RedwoodGPU`; G2 selective host flush (`8 µs/sub`), GPU Compute 90° rotation (P4), YCbCr camera AIR shaders, Liquid Glass live Gaussian blur |
-| **Storage & Persistence** | ✅ Working | `7.720 GiB` RO near-unpruned APFS `/` + `5.5 GiB` native RW HFSX+Journal `/private/var` (survives cold boots & system upgrades) + `20 GiB` `HKFONT01` automatic CJK font VFS redirect |
-| **Touch & Physical Controls** | ✅ Working | Goodix GT9916 SPI + SM8750 TLMM hardware falling-edge latch (`99.95%` capture, `240 Hz`); power/volume buttons; RedMagic physical mute slider native iOS 26 HUD; built-in cooling fan PM8550 9-bit PWM (`0%` silent at boot) |
+| **Display & Animations** | ✅ Working | `1216×2688 @ 120 Hz` OLED hardware DPU scanout, true 0-nit OLED sleep/wake, VBlank-synced AR-preserving OLED backlight (`119 FPS`, `err=0`), B1-v2 scoped `6.0 pt` full-screen corners + `1.0×` EDR |
+| **GPU (Adreno 830)** | ✅ Working | `AdrenoMetal a4f768f6` (`M5.0` / `M6.2–M6.5` / PR #74) + `metal2vulkan 87a869f7` (14 bridge patches) + dual-ring `RedwoodGPU` with cross-client VA/memory reclaim; `1.21 GiB` Wired RAM, `1.44 ms` scanout, G2 selective flush, Liquid Glass blur |
+| **Storage & Persistence** | ✅ Working | `7.720 GiB` 4-layer HW-RO near-unpruned APFS `/` + `5.5 GiB` native RW HFSX+Journal `/private/var` + `20 GiB` `HKFONT01` CJK fonts; SM8750 UFS `403 MHz` CX/MX corner & `50 ms` idle dynamic BW scaling (`hw.nx789j_ufs_power`) |
+| **Touch, Haptics & Controls** | ✅ Working | Goodix GT9916 SPI + SM8750 TLMM falling-edge latch (`99.95%` capture, `240 Hz`); AW86927 per-period first-difference linear haptics (4-wav tiering, `5.75×` dynamic range, zero-poll sleep); RedMagic physical mute slider iOS 26 HUD; active cooling fan PM8550 9-bit PWM + opt-in hysteresis curve (`hw.nx789j_fan_auto=0/1/2`, `0%` silent at boot, verified `10,400 RPM @ 50%`) |
 | **Wi-Fi (QCC2072)** | ✅ Working | `ath12k` 80 MHz 2SS VHT, Settings manual join (`MCLBYTES` `kern_event`), WPA2 Keychain persistence, 802.11 STA PS + PCIe ASPM L1 |
-| **Bluetooth 5.4 & Headset Audio** | ✅ Working | QCC2072 `3.2 Mbps` PERI UART + production RF NVM `gngbtnv20.b24` (`+52 dB` RSSI, `-33..-41 dBm`) + stock 23G90 `BTAudioHALPlugin.driver` A2DP output + `MiniIOHIDResource` |
-| **Audio (Speakers & Mics)** | ✅ Working | Dual stereo speakers (`AW882xx`) + 4-mic ADSP capture pipeline (`dadamic=3`) |
-| **Camera (OV50E40)** | ✅ Working | Stock `Camera.app` Photo / 1080p SDR Video / Panorama live preview & capture, on-demand power sequencing, native `Photos.app` library |
-| **Sensors, Battery & Location** | ✅ Working | SM8750 ADSP FastRPC + SSC 5/5 sensors (accel/gyro/anti-crosstalk under-display ALS/`ak0991x` 3D Compass), `locationd` + Wi-Fi WPS, real battery capacity/cycles + USB-C telemetry, net-positive charging on 500 mA USB2 with Wi-Fi on |
+| **Bluetooth 5.4 & Headset Audio** | ✅ Working | QCC2072 `3.2 Mbps` PERI UART + production RF NVM `gngbtnv20.b24` (`+52 dB` RSSI, `-33..-41 dBm`) + stock 23G90 `BTAudioHALPlugin.driver` + transparent H4 ACL/SCO/ISO (`HCI-SCO 0x0c2f` ready) + `MiniIOHIDResource` |
+| **Audio (Speakers & Mics)** | ✅ Working | Dual stereo speakers (`AW882xx`) + 4-mic ADSP capture (`dadamic=3`) + exact `19.2 MHz` system clock (`ratio=1.0000`) + zero `audiomxd` log storm |
+| **3-Sensor Camera & AF** | ✅ Working | Wide `OV50E40` 1080p + `DW9784` VCM AF, under-display Front `OV16A1Q` (`2304×1728`), Ultra Wide `OV50D40` (`4K`); stock `Camera.app` `.5 / 1x / 2` switcher + ARM64 NEON ISP + zero idle DMA retention |
+| **Sensors, Battery & Location** | ✅ Working | SM8750 ADSP FastRPC + SSC 5/5 sensors (accel/gyro/anti-crosstalk under-display ALS/`ak0991x` 3D Compass), `locationd` + Wi-Fi WPS; event-driven `pmic_glink` + read-only `PMIH010X CHGR` + RedMagic thermal zones, net-positive 500 mA USB2 idle charging (verified up to `+71..+72 mA`) |
 | **Power & Shutdown** | ✅ Working | `<50 ms` irreversible OLED black screen on slide-to-power-off (zero status-bar ghosting), `~2–3 s` shutdown, `PSCI_SYSTEM_OFF` true hardware power-off |
-| **Localization & Rootless Jailbreak** | ✅ Working | Full native Simplified Chinese + Pinyin predictive keyboard; `/var/jb` rootless jailbreak (Procursus 1800 / `dpkg` / `apt` / `Sileo 2.5.1` / `ElleKit 1.2` / `OpenSSH 9.7` / `PreferenceLoader`) |
+| **Localization & Rootless Jailbreak** | ✅ Working | Full native Simplified Chinese + Pinyin predictive keyboard; `/var/jb` rootless jailbreak (Procursus 1800 / `dpkg` / `apt` / `Sileo 2.5.1` / `ElleKit 1.2` / `OpenSSH 9.7` / `PreferenceLoader`); pruned-daemon XPC lookup noise silenced |
 | **USB Debug & High-Speed Link** | ✅ Working | Dual-CDC: console (`SXNU1`) + `hotd` `22 MiB/s` high-speed link (auto-detected by VID/PID; file transfer, hot-swap, `0.2 s` screenshots, and 16-stream TCP/SSH tunnel) |
-| **Hardware / Platform Limits** | ⚠️ Limited | Apple ID / iCloud / App Store / Biometrics (Apple SEP required), Apple Intelligence / ANE `.hwx` (no H18 ANE), cellular voice/data (deferred; `LUN 5` permanently write-blocked) |
+| **Hardware / Platform Limits** | ⚠️ Limited | Apple ID / iCloud / App Store / Biometrics (Apple SEP required), Apple Intelligence / ANE `.hwx` (no H18 ANE), RedMagic shoulder triggers/RGB (deferred to avoid blind register writes), cellular voice/data (deferred Step 42 survey; `LUN 5` permanently write-blocked) |
 
 ---
 
@@ -44,9 +45,9 @@ This port is **self-contained in this single repository** (including UEFI driver
 
 | Repository | Role & Purpose |
 | :--- | :--- |
-| **[GIT-LINCC/nx789j-hakios-ios26](https://github.com/GIT-LINCC/nx789j-hakios-ios26)** (this repo, primary entry) | Complete iOS 26.6.2 port: UEFI Loader (14 GiB write lock), UEFI driver extractor (`scripts/uefi/extract-uefi-drivers.py`), XNU `12377` patches & drivers, Dual-CDC `usbcdc/`, GPU2 G1/G2 patches & cross-compile configs, portable host flashers & Release boot/font images |
+| **[GIT-LINCC/nx789j-hakios-ios26](https://github.com/GIT-LINCC/nx789j-hakios-ios26)** (this repo, primary entry) | Complete iOS 26.6.2 port: UEFI Loader (14 GiB write lock), UEFI driver extractor (`scripts/uefi/extract-uefi-drivers.py`), XNU `12377` patches & drivers, Dual-CDC `usbcdc/`, GPU2 (`a4f768f6` / `87a869f7`) patches & cross-compile configs, portable host flashers & Release boot/font images |
 | **[GIT-LINCC/skyward-nx789j](https://github.com/GIT-LINCC/skyward-nx789j)** (standalone Recovery) | Rust Android Recovery with RedMagic 10 Pro (`NX789J`) support for carving the `32 GiB unixnu` partition and recovery |
-| Upstream Baselines | [UniXNU/uefi-sheng](https://github.com/UniXNU/uefi-sheng) (`66421cb`), [apple-oss-distributions/xnu](https://github.com/apple-oss-distributions/xnu) (`12377.121.6`), [apple-oss-distributions/hfs](https://github.com/apple-oss-distributions/hfs) (`715.120.4`), [UniXNU/AdrenoMetal](https://github.com/UniXNU/AdrenoMetal) (`0b7094bf`), [UniXNU/metal2vulkan](https://github.com/UniXNU/metal2vulkan) (`87a869f7`), [Mesa Turnip](https://gitlab.freedesktop.org/mesa/mesa) (`85fda3b`), [superboyyy/hakios-arm64e-dada](https://github.com/superboyyy/hakios-arm64e-dada) |
+| Upstream Baselines | [UniXNU/uefi-sheng](https://github.com/UniXNU/uefi-sheng) (`66421cb`), [apple-oss-distributions/xnu](https://github.com/apple-oss-distributions/xnu) (`12377.121.6`), [apple-oss-distributions/hfs](https://github.com/apple-oss-distributions/hfs) (`715.120.4`), [UniXNU/AdrenoMetal](https://github.com/UniXNU/AdrenoMetal) (`a4f768f6`), [UniXNU/metal2vulkan](https://github.com/UniXNU/metal2vulkan) (`87a869f7`), [Mesa Turnip](https://gitlab.freedesktop.org/mesa/mesa) (`85fda3b`), [superboyyy/hakios-arm64e-dada](https://github.com/superboyyy/hakios-arm64e-dada), [iola1999/hackios-xnu-kernel](https://github.com/iola1999/hackios-xnu-kernel) |
 
 > Note: Proprietary vendor UEFI `.efi` binaries are never redistributed here. Flashing with Release boot images does not require rebuilding UEFI; developers rebuilding UEFI from source can extract the required drivers directly from their own device's stock firmware using the bundled [scripts/uefi/extract-uefi-drivers.py](scripts/uefi/extract-uefi-drivers.py) (see [patches/uefi-nx789j/excluded-binaries.txt](patches/uefi-nx789j/excluded-binaries.txt)).
 
@@ -73,7 +74,7 @@ All iOS 26 disk storage is strictly confined to `LUN 0 /dev/block/sda13` (`unixn
 All flashing commands below are **single-line, cross-platform commands** (work identically on Windows PowerShell / CMD, macOS, and Linux — **no hardcoded drive letters or machine-specific hashes**). Every host script auto-detects the connected ADB device (pass `--serial <ID>` or set `ADB_SERIAL` if multiple devices are attached).
 
 > **What Release Provides vs. What You Build**:
-> - **[GitHub Release (`trial-120`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/trial-120)** provides pre-built `boot.img` (UEFI), `vendor_boot.img` (XNU `12377` + Adreno 830 GPU G2), and `hkfont01.bin` (CJK fonts), saving you from compiling UEFI, XNU, and GPU2;
+> - **[GitHub Release (`trial-120`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/trial-120)** is the latest published pre-built Release (`boot.img`, `vendor_boot.img`, and `hkfont01.bin`), saving you from compiling UEFI, XNU, and GPU2; to build the newest `trial-121 → trial-129` source features (GPU M5/M6, 3-sensor AF camera, event-driven power/UFS scaling, linear haptics, and fan thermal curve), follow Section 6;
 > - The **`7.72 GiB` APFS root filesystem (`system-full-t119.apfs`) is NOT hosted on GitHub Releases** — build it locally in Linux/WSL2 from your own legally obtained **`iPhone18,1_26.6.2_23G90_Restore.ipsw`** (Section 6) and place it into `./release/`.
 
 ### Step 0: Prerequisites
@@ -225,7 +226,7 @@ Use **Linux / WSL2 (Ubuntu 24.04, `≥ 16 GB` RAM, `≥ 60 GB` free disk)**:
    # Clone upstream trees into $WORKDIR:
    # - https://github.com/UniXNU/uefi-sheng @ 66421cb        (+ patches/uefi-nx789j/)
    # - https://github.com/apple-oss-distributions/xnu @ 12377.121.6 (+ apple-oss-distributions/hfs @ 715.120.4)
-   # - https://github.com/UniXNU/AdrenoMetal @ 0b7094bf + UniXNU/metal2vulkan @ 87a869f7 + Mesa Turnip @ 85fda3b
+   # - https://github.com/UniXNU/AdrenoMetal @ a4f768f6 + UniXNU/metal2vulkan @ 87a869f7 + Mesa Turnip @ 85fda3b
    # - https://github.com/superboyyy/hakios-arm64e-dada      (SM8750 sibling baseline with mkapfs.py / apfs-tool / userland)
    # - Legally obtained iPhone 17 Pro (iPhone18,1) iOS 26.6.2 (23G90) IPSW (iPhone18,1_26.6.2_23G90_Restore.ipsw) & iPhoneOS SDK
    ```
@@ -236,11 +237,11 @@ Use **Linux / WSL2 (Ubuntu 24.04, `≥ 16 GB` RAM, `≥ 60 GB` free disk)**:
      python3 scripts/userland/build_system_full_t119.py --local --workers 6
      ```
    - Copy the resulting `system-full-t119.apfs` and `system-full-t119.apfs.sha256` (verified by both `apfsck -cw` and `apfs-tool`) into `./release/` and continue from Section 5.
-3. **(Optional) Full From-Source Rebuild of UEFI / XNU / GPU2 / `vendor_boot.img`**:
+3. **(Optional) Full From-Source Rebuild of UEFI / XNU / GPU2 / `vendor_boot.img` (Including Latest `trial-121 → trial-129` Source Features)**:
    - **UEFI & Loader (14 GiB write lock)**: Apply `patches/uefi-nx789j/` + extract your own stock `.efi` drivers via the bundled `scripts/uefi/extract-uefi-drivers.py`, update script paths, then run `scripts/uefi/build_uefi_nx789j.sh`, `scripts/uefi/build_loader_nx789j.sh`, and `scripts/kernel/test_system_full_t119_host.py` (6/6 host gates).
-   - **USB Dual-CDC + Wi-Fi (`ath12k`) + XNU `12377.121.6`**: Build static archives with `scripts/kernel/build_usbcdc_12377.py` and `scripts/kernel/build_ath12k_nx789j.sh`, apply `patches/xnu-12377/`, and build `mach.development.bcm2837`.
-   - **Adreno 830 GPU2 (Runtime v2 + G2 Selective Flush)**: Build `libvulkan_freedreno_t120.dylib` using `scripts/gpu2/build_turnip_ios.sh`, `patches/gpu2/arm64e-apple-ios-pauth.json`, and `patches/gpu2/t120-turnip-host-selective.patch`, then run `scripts/gpu2/build_gpu_t117.py --apply-patches` for `RedwoodMetal_t120`.
-   - **Pack `vendor_boot.img`**: Run `scripts/pack/pack_trial120.py --profile cam_live --skip-kernel --dadamemlat 0`.
+   - **USB Dual-CDC + Wi-Fi (`ath12k`) + XNU `12377.121.6`**: Build static archives with `scripts/kernel/build_usbcdc_12377.py` and `scripts/kernel/build_ath12k_nx789j.sh`, apply `patches/xnu-12377/`, and build `mach.development.bcm2837`; optionally run the host ASan+UBSan suites (`test_gpu_reclaim_t125_host.py`, `test_cam_t126_host.py`, `test_power_ufs_t127_host.py`, `test_haptic_t128_host.py`, `test_fan_t129_host.py`).
+   - **Adreno 830 GPU2 (`AdrenoMetal a4f768f6` M5/M6 + G2 Selective Flush)**: Build `libvulkan_freedreno_t120.dylib` using `scripts/gpu2/build_turnip_ios.sh`, `patches/gpu2/arm64e-apple-ios-pauth.json`, and `patches/gpu2/t120-turnip-host-selective.patch`, then run `scripts/gpu2/build_gpu_t125.py` for `RedwoodMetal_t125`.
+   - **Pack `vendor_boot.img`**: Pack your built kernel & stage2 ramdisk into `vendor_boot.img` and validate via `run_stage1_trial.py` single-trial boot.
 4. **(Optional) Build the On-Device Graphical Dual-Boot Image From Your Own `boot_b.img`**:
    - No stock Android kernel binary is redistributed; pass your own Step-2 backup `./work/backup/boot_b.img` (stock or rooted) so `BootShim.Dualboot` automatically adapts to your exact kernel `image_size`, ramdisk, and AVB layout:
      ```bash
@@ -259,18 +260,20 @@ Use **Linux / WSL2 (Ubuntu 24.04, `≥ 16 GB` RAM, `≥ 60 GB` free disk)**:
 
 | Path | Description |
 | :--- | :--- |
-| [docs/issue_tracker.md](docs/issue_tracker.md) | Complete engineering log (`trial-41` → `trial-120`), upstream absorption matrix, and closed milestones |
+| [docs/issue_tracker.md](docs/issue_tracker.md) | Complete engineering log (`trial-41` → `trial-129`), upstream absorption matrix, and closed milestones |
+| [docs/scanout_sync_t121.md](docs/scanout_sync_t121.md) | `trial-121` scanout sync hardening, `MiniIOSurfaceSetKernelUse`, and B1-v2 full-screen corner fix |
 | [docs/gpu_g2_t120.md](docs/gpu_g2_t120.md) | `trial-120` GPU G2 3-layer selective `RW_HOST` flush architecture & live 120 Hz benchmarks |
-| [docs/gpu_g1_t117.md](docs/gpu_g1_t117.md) | Runtime v2 (`AdrenoMetal 0b7094bf + metal2vulkan 87a869f7`) P1–P6 & 5-scene verification |
+| [docs/gpu_g1_t117.md](docs/gpu_g1_t117.md) | Runtime v2 (`AdrenoMetal + metal2vulkan`) P1–P6 & 5-scene verification |
 | [docs/system_full_t119.md](docs/system_full_t119.md) | `[0, 14 GiB)` near-unpruned stock system expansion, blacklist, and 14 GiB 4-layer write lock |
 | [docs/hfs_s2_t117.md](docs/hfs_s2_t117.md) | Static XNU integration of `hfs-715.120.4` for native RW `5.5 GiB` HFSX+Journal `/private/var` |
 | [docs/jailbreak_t114.md](docs/jailbreak_t114.md) | `/var/jb` rootless jailbreak (Procursus / Sileo / ElleKit / OpenSSH) & pure `arm64` PAC fix |
 | [docs/btaudio_t118.md](docs/btaudio_t118.md) / [docs/b1_sileo_anim_t118.md](docs/b1_sileo_anim_t118.md) | Bluetooth headset `BTAudioHALPlugin` audio & app-launch `1.0×` EDR / `6pt` corner fixes |
-| [docs/dualboot.md](docs/dualboot.md) & `dualboot/` | (Optional) 120 Hz touch Dual-Boot menu (MD3 + monochrome titanium Apple Dark Glass), parameterized `BootShim`, and build/deploy/EDL toolchain from your own `boot_b.img` |
+| [docs/baseband_upstream_notes.md](docs/baseband_upstream_notes.md) | Deferred Step 42 cellular baseband (`Mav25` / `QcomBaseband` / SM8750 IPA v5.5) upstream survey & redlines |
+| [docs/dualboot.md](docs/dualboot.md) & `dualboot/` | (Optional) 120 Hz touch Dual-Boot menu (`v8r3`, MD3 + monochrome titanium Apple Dark Glass), parameterized `BootShim`, and build/deploy/EDL toolchain from your own `boot_b.img` |
 | `loader/` & `patches/uefi-nx789j/` | NX789J UEFI Loader (14 GiB hardware write lock, `PSCI_SYSTEM_OFF`, ZTE Memorydump clear) |
 | `patches/xnu-12377/` & `usbcdc/` | XNU `12377.121.6` patches, added drivers (`hakios_*`, `redwood_*`, `hfs`, `apfs`, `RedwoodGPU`), and Dual-CDC USB stack |
 | `patches/gpu2/` | Reproducible pure-LF patches for `AdrenoMetal`, `metal2vulkan`, and `Mesa Turnip` + plugin source |
-| `userland/` | `init.c`, `var_store.c`, `hotd.c`, `font_load.c`, `pandora_sink.c`, `inject_tweaks_nx789j.c`, etc. |
+| `userland/` | `init.c`, `var_store.c`, `hotd.c`, `font_load.c`, `pandora_sink.c`, `camera_isp.c`, `inject_tweaks_nx789j.c`, etc. |
 | `scripts/host/` | Cross-platform backup & flashing tools: `backup_stock_slots.py`, `flash_hkfont01.py`, `flash_system_full_t119.py`, `run_stage1_trial.py`, `slot_retry.py`, `hot.py` |
 
 ---
@@ -279,6 +282,6 @@ Use **Linux / WSL2 (Ubuntu 24.04, `≥ 16 GB` RAM, `≥ 60 GB` free disk)**:
 
 This project builds directly upon the open-source Apple-on-Snapdragon ecosystem:
 - [UniXNU](https://github.com/UniXNU/UniXNU) / [UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng) / [AdrenoMetal](https://github.com/UniXNU/AdrenoMetal) / [metal2vulkan](https://github.com/UniXNU/metal2vulkan)
-- [superboyyy/hakios-arm64e-dada](https://github.com/superboyyy/hakios-arm64e-dada) (SM8750 sibling baseline)
+- [superboyyy/hakios-arm64e-dada](https://github.com/superboyyy/hakios-arm64e-dada) (SM8750 sibling baseline) and [iola1999/hackios-xnu-kernel](https://github.com/iola1999/hackios-xnu-kernel) / [hackios-xnu-userland](https://github.com/iola1999/hackios-xnu-userland) (SM8750 power/UFS/haptics/GPU reclaim upstream references)
 - [IO-ZetZor/Visor-BootManager](https://github.com/IO-ZetZor/Visor-BootManager) (`BSD-2-Clause`, sub-pixel font primitives & JetBrains Mono glyphs used in the optional dual-boot menu)
 - `Mesa Turnip (Freedreno Gen8)`, `apple-oss-distributions/hfs`, `Procursus`, `ElleKit`, `Sileo`, and community contributors.
