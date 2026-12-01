@@ -1,0 +1,519 @@
+/*
+ * Biplanar 8-bit ('420v'/'420f') and 10-bit ('x420'/'xf20') YUV overlay scanout and
+ * single-pass cached-row multi-layer premultiplied srcOver compositing for
+ * MiniIOMobileFramebuffer. Pure integer arithmetic (FP_ARITH=0); zero WC reads and zero
+ * bzero()/DC ZVA on device-mapped panel memory. Included by MiniIOMobileFramebuffer.cpp
+ * and by the host ASan+UBSan test (MINI_FB_YUV_HOST_TEST).
+ */
+
+#ifndef _MINI_FRAMEBUFFER_YUV_H
+#define _MINI_FRAMEBUFFER_YUV_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+
+#ifndef FOURCC
+#define FOURCC(a, b, c, d) ((uint32_t)(a) << 24 | (uint32_t)(b) << 16 | (uint32_t)(c) << 8 | (uint32_t)(d))
+#endif
+
+static inline int32_t
+fbClampU8(int32_t v)
+{
+	return v < 0 ? 0 : (v > 255 ? 255 : v);
+}
+
+static inline bool
+fbIsBiplanarYuv420(uint32_t pixelFormat, uint32_t planeCount, bool * outWide, bool * outFull)
+{
+	if (planeCount != 2u) {
+		return false;
+	}
+	switch (pixelFormat) {
+	case FOURCC('4', '2', '0', 'v'):
+		if (outWide) *outWide = false;
+		if (outFull) *outFull = false;
+		return true;
+	case FOURCC('4', '2', '0', 'f'):
+		if (outWide) *outWide = false;
+		if (outFull) *outFull = true;
+		return true;
+	case FOURCC('x', '4', '2', '0'):
+		if (outWide) *outWide = true;
+		if (outFull) *outFull = false;
+		return true;
+	case FOURCC('x', 'f', '2', '0'):
+		if (outWide) *outWide = true;
+		if (outFull) *outFull = true;
+		return true;
+	default:
+		return false;
+	}
+}
+
+/*
+ * Convert one 8-bit YCbCr sample to opaque BGRA8888.
+ * matrix uses Apple/CICP IOSurfaceYCbCrMatrix values: 1 = BT.709, 9/10 = BT.2020, 0/5/6 = BT.601.
+ */
+static inline uint32_t
+fbYuvToBgra(uint8_t y8, uint8_t cb8, uint8_t cr8, bool fullRange, uint32_t matrix)
+{
+	int32_t cb = (int32_t) cb8 - 128;
+	int32_t cr = (int32_t) cr8 - 128;
+	int32_t r, g, b;
+
+	if (fullRange) {
+		int32_t y = (int32_t) y8;
+		if (matrix == 1u) {
+			r = fbClampU8(y + ((403 * cr + 128) >> 8));
+			g = fbClampU8(y - ((48 * cb + 120 * cr + 128) >> 8));
+			b = fbClampU8(y + ((475 * cb + 128) >> 8));
+		} else if (matrix == 9u || matrix == 10u) {
+			r = fbClampU8(y + ((378 * cr + 128) >> 8));
+			g = fbClampU8(y - ((42 * cb + 146 * cr + 128) >> 8));
+			b = fbClampU8(y + ((482 * cb + 128) >> 8));
+		} else {
+			r = fbClampU8(y + ((359 * cr + 128) >> 8));
+			g = fbClampU8(y - ((88 * cb + 183 * cr + 128) >> 8));
+			b = fbClampU8(y + ((454 * cb + 128) >> 8));
+		}
+	} else {
+		int32_t yy = 298 * ((int32_t) y8 - 16);
+		if (matrix == 1u) {
+			r = fbClampU8((yy + 459 * cr + 128) >> 8);
+			g = fbClampU8((yy - 55 * cb - 136 * cr + 128) >> 8);
+			b = fbClampU8((yy + 541 * cb + 128) >> 8);
+		} else if (matrix == 9u || matrix == 10u) {
+			r = fbClampU8((yy + 430 * cr + 128) >> 8);
+			g = fbClampU8((yy - 48 * cb - 166 * cr + 128) >> 8);
+			b = fbClampU8((yy + 548 * cb + 128) >> 8);
+		} else {
+			r = fbClampU8((yy + 409 * cr + 128) >> 8);
+			g = fbClampU8((yy - 100 * cb - 208 * cr + 128) >> 8);
+			b = fbClampU8((yy + 516 * cb + 128) >> 8);
+		}
+	}
+	return (uint32_t) b | ((uint32_t) g << 8) | ((uint32_t) r << 16) | 0xff000000u;
+}
+
+/* Premultiplied srcOver: out = clamp255(src + dst * (255 - srcA) / 255), BGRA8888 little-endian. */
+static inline uint32_t
+fbBlendPremulSrcOver(uint32_t dst, uint32_t src)
+{
+	uint32_t sa = src >> 24;
+	if (src == 0u) {
+		return dst;
+	}
+	if (sa == 255u) {
+		return src;
+	}
+	uint32_t inv = 255u - sa;
+	uint32_t sb = src & 0xffu, sg = (src >> 8) & 0xffu, sr = (src >> 16) & 0xffu;
+	uint32_t db = dst & 0xffu, dg = (dst >> 8) & 0xffu, dr = (dst >> 16) & 0xffu, da = dst >> 24;
+	uint32_t ob = sb + ((db * inv + 127u) / 255u);
+	uint32_t og = sg + ((dg * inv + 127u) / 255u);
+	uint32_t or_ = sr + ((dr * inv + 127u) / 255u);
+	uint32_t oa = sa + ((da * inv + 127u) / 255u);
+	if (ob > 255u) ob = 255u;
+	if (og > 255u) og = 255u;
+	if (or_ > 255u) or_ = 255u;
+	if (oa > 255u) oa = 255u;
+	return ob | (og << 8) | (or_ << 16) | (oa << 24);
+}
+
+struct fb_yuv420_plane_view {
+	const uint8_t * yBase;
+	const uint8_t * uvBase;
+	uint32_t        yW, yH, yBPR;
+	uint32_t        uvW, uvH, uvBPR;
+	bool            wide;      /* true for 10-bit MSB-aligned in 16-bit ('x420'/'xf20') */
+	bool            fullRange;
+	uint32_t        matrix;
+};
+
+struct fb_comp_layer {
+	bool            active;
+	bool            isYuv;
+	bool            isL10r;
+	struct fb_yuv420_plane_view yuv;
+	const uint8_t * bgraBase;
+	uint32_t        bgraW, bgraH, bgraBPR;
+	int32_t         sx, sy, sw, sh;
+	int32_t         px0, py0, px1, py1;
+	int32_t         cx0, cy0, cx1, cy1;
+};
+
+static bool
+fbPrepareRect(uint32_t srcW, uint32_t srcH, uint32_t dstW, uint32_t dstH,
+    int32_t sx, int32_t sy, int32_t sw, int32_t sh,
+    int32_t px0, int32_t py0, int32_t px1, int32_t py1,
+    struct fb_comp_layer * out)
+{
+	if (srcW == 0 || srcH == 0 || dstW == 0 || dstH == 0) {
+		return false;
+	}
+	if (sw <= 0 || sh <= 0) {
+		sx = sy = 0;
+		sw = (int32_t) srcW;
+		sh = (int32_t) srcH;
+	}
+	if (sx < 0 || sy < 0 || (uint32_t) sx >= srcW || (uint32_t) sy >= srcH) {
+		return false;
+	}
+	if ((uint64_t) (uint32_t) sx + (uint64_t) (uint32_t) sw > srcW) {
+		sw = (int32_t) (srcW - (uint32_t) sx);
+	}
+	if ((uint64_t) (uint32_t) sy + (uint64_t) (uint32_t) sh > srcH) {
+		sh = (int32_t) (srcH - (uint32_t) sy);
+	}
+	if (sw <= 0 || sh <= 0 || px1 <= px0 || py1 <= py0) {
+		return false;
+	}
+	int32_t cx0 = px0 < 0 ? 0 : px0;
+	int32_t cy0 = py0 < 0 ? 0 : py0;
+	int32_t cx1 = (uint32_t) px1 > dstW ? (int32_t) dstW : px1;
+	int32_t cy1 = (uint32_t) py1 > dstH ? (int32_t) dstH : py1;
+	if (cx1 <= cx0 || cy1 <= cy0) {
+		return false;
+	}
+	out->sx = sx; out->sy = sy; out->sw = sw; out->sh = sh;
+	out->px0 = px0; out->py0 = py0; out->px1 = px1; out->py1 = py1;
+	out->cx0 = cx0; out->cy0 = cy0; out->cx1 = cx1; out->cy1 = cy1;
+	return true;
+}
+
+/* Composite one full scanline y into cached rowBuf[0..dstW-1] from back-to-front layers[0..count-1]. */
+static void
+fbCompositeRow(uint32_t * rowBuf, uint32_t dstW, int32_t y,
+    const struct fb_comp_layer * layers, unsigned count)
+{
+	for (uint32_t x = 0; x < dstW; x++) {
+		rowBuf[x] = 0xff000000u;
+	}
+	bool hasPixel = false;
+	for (unsigned i = 0; i < count; i++) {
+		const struct fb_comp_layer * L = &layers[i];
+		if (!L->active || y < L->cy0 || y >= L->cy1) {
+			continue;
+		}
+		int64_t dw = (int64_t) L->px1 - L->px0;
+		int64_t dh = (int64_t) L->py1 - L->py0;
+		if (L->isYuv) {
+			const struct fb_yuv420_plane_view * v = &L->yuv;
+			uint32_t syRow = (uint32_t) (L->sy + (int64_t) (y - L->py0) * L->sh / dh);
+			if (syRow >= v->yH) syRow = v->yH - 1u;
+			uint32_t uvRow = syRow >> 1;
+			if (uvRow >= v->uvH) uvRow = v->uvH - 1u;
+			const uint8_t * yPtr = v->yBase + (size_t) syRow * v->yBPR;
+			const uint8_t * uvPtr = v->uvBase + (size_t) uvRow * v->uvBPR;
+			if (v->wide) {
+				const uint16_t * y16 = (const uint16_t *) yPtr;
+				const uint16_t * uv16 = (const uint16_t *) uvPtr;
+				for (int32_t x = L->cx0; x < L->cx1; x++) {
+					uint32_t sxCol = (uint32_t) (L->sx + (int64_t) (x - L->px0) * L->sw / dw);
+					if (sxCol >= v->yW) sxCol = v->yW - 1u;
+					uint32_t uvCol = sxCol >> 1;
+					if (uvCol >= v->uvW) uvCol = v->uvW - 1u;
+					uint8_t y8 = (uint8_t) (y16[sxCol] >> 8);
+					uint8_t cb8 = (uint8_t) (uv16[uvCol * 2u] >> 8);
+					uint8_t cr8 = (uint8_t) (uv16[uvCol * 2u + 1u] >> 8);
+					rowBuf[x] = fbYuvToBgra(y8, cb8, cr8, v->fullRange, v->matrix);
+				}
+			} else {
+				for (int32_t x = L->cx0; x < L->cx1; x++) {
+					uint32_t sxCol = (uint32_t) (L->sx + (int64_t) (x - L->px0) * L->sw / dw);
+					if (sxCol >= v->yW) sxCol = v->yW - 1u;
+					uint32_t uvCol = sxCol >> 1;
+					if (uvCol >= v->uvW) uvCol = v->uvW - 1u;
+					rowBuf[x] = fbYuvToBgra(yPtr[sxCol], uvPtr[uvCol * 2u], uvPtr[uvCol * 2u + 1u],
+					    v->fullRange, v->matrix);
+				}
+			}
+			hasPixel = true;
+		} else {
+			uint32_t syRow = (uint32_t) (L->sy + (int64_t) (y - L->py0) * L->sh / dh);
+			if (syRow >= L->bgraH) syRow = L->bgraH - 1u;
+			const uint32_t * from = (const uint32_t *) (L->bgraBase + (size_t) syRow * L->bgraBPR);
+			for (int32_t x = L->cx0; x < L->cx1; x++) {
+				uint32_t sxCol = (uint32_t) (L->sx + (int64_t) (x - L->px0) * L->sw / dw);
+				if (sxCol >= L->bgraW) sxCol = L->bgraW - 1u;
+				uint32_t sp = from[sxCol];
+				if (L->isL10r) {
+					uint32_t b = ((sp & 0x3ffu) * 255u + 511u) / 1023u;
+					uint32_t g = (((sp >> 10) & 0x3ffu) * 255u + 511u) / 1023u;
+					uint32_t r = (((sp >> 20) & 0x3ffu) * 255u + 511u) / 1023u;
+					uint32_t a = ((sp >> 30) & 0x3u) * 85u;
+					sp = b | (g << 8) | (r << 16) | (a << 24);
+				}
+				if (sp == 0u) {
+					continue;
+				}
+				uint32_t sa = sp >> 24;
+				rowBuf[x] = (!hasPixel || sa == 255u) ? sp : fbBlendPremulSrcOver(rowBuf[x], sp);
+			}
+			hasPixel = true;
+		}
+	}
+}
+
+/* Stream cached BGRA row to device/WC panel memory with aligned 64-bit stores (zero DC ZVA). */
+static inline void
+fbStreamRowToPanel(uint8_t * dstRow, const uint32_t * rowBuf, uint32_t dstW)
+{
+	volatile uint64_t * out64 = (volatile uint64_t *) dstRow;
+	const uint64_t * in64 = (const uint64_t *) rowBuf;
+	uint32_t pairs = dstW / 2u;
+
+	for (uint32_t i = 0; i < pairs; i++) {
+		out64[i] = in64[i];
+	}
+	if ((dstW & 1u) != 0) {
+		((volatile uint32_t *) dstRow)[dstW - 1u] = rowBuf[dstW - 1u];
+	}
+}
+
+/* Host-testable full-frame entry point for multi-layer YUV + BGRA compositing. */
+static bool
+fbCompositeLayersFrame(uint8_t * dstBase, uint32_t dstW, uint32_t dstH, uint32_t dstRowBytes,
+    uint32_t * rowBuf, const struct fb_comp_layer * layers, unsigned count)
+{
+	if (dstBase == NULL || rowBuf == NULL || dstW == 0 || dstH == 0 ||
+	    dstRowBytes < dstW * 4u || layers == NULL || count == 0) {
+		return false;
+	}
+	for (uint32_t y = 0; y < dstH; y++) {
+		fbCompositeRow(rowBuf, dstW, (int32_t) y, layers, count);
+		fbStreamRowToPanel(dstBase + (size_t) y * dstRowBytes, rowBuf, dstW);
+	}
+	return true;
+}
+
+#ifndef MINI_FB_YUV_HOST_TEST
+
+static inline uint32_t
+fbSurfaceYCbCrMatrix(const MiniIOSurface * s)
+{
+	if (s == NULL || s->kbase == NULL) {
+		return 0;
+	}
+	/* iOS 26 (23G90) bulk attachments live at shared+0x34; CICP YCbCr matrix byte is at shared+0x6e. */
+	return ((const uint8_t *) s->shared())[0x6e];
+}
+
+static bool
+fbValidateYuv420Surface(const MiniIOSurface * s, struct fb_yuv420_plane_view * out)
+{
+	bool wide = false, full = false;
+	if (s == NULL || s->kpixels == NULL ||
+	    !fbIsBiplanarYuv420(s->info.pixelFormat, s->info.planeCount, &wide, &full)) {
+		return false;
+	}
+	const struct minisurf_plane * p0 = &s->planes[0];
+	const struct minisurf_plane * p1 = &s->planes[1];
+	uint32_t expectYBPE = wide ? 2u : 1u;
+	uint32_t expectUVBPE = wide ? 4u : 2u;
+	uint32_t yW = p0->width ? p0->width : s->info.width;
+	uint32_t yH = p0->height ? p0->height : s->info.height;
+	uint32_t yBPR = p0->bytesPerRow ? p0->bytesPerRow : s->info.bytesPerRow;
+	uint32_t yBPE = p0->bytesPerElement ? p0->bytesPerElement : expectYBPE;
+	uint32_t uvW = p1->width;
+	uint32_t uvH = p1->height;
+	uint32_t uvBPR = p1->bytesPerRow;
+	uint32_t uvBPE = p1->bytesPerElement ? p1->bytesPerElement : expectUVBPE;
+
+	if (p0->elementWidth > 1u || p0->elementHeight > 1u ||
+	    p1->elementWidth > 1u || p1->elementHeight > 1u) {
+		return false;
+	}
+	if (yW == 0 || yH == 0 || uvW == 0 || uvH == 0 ||
+	    yBPE != expectYBPE || uvBPE != expectUVBPE ||
+	    yBPR < (uint64_t) yW * yBPE || uvBPR < (uint64_t) uvW * uvBPE) {
+		return false;
+	}
+	if (wide && (((p0->offset & 1u) != 0) || ((p1->offset & 1u) != 0) ||
+	    ((yBPR & 1u) != 0) || ((uvBPR & 1u) != 0))) {
+		return false;
+	}
+	uint64_t yEnd = (uint64_t) p0->offset + (uint64_t) (yH - 1u) * yBPR + (uint64_t) yW * yBPE;
+	uint64_t uvEnd = (uint64_t) p1->offset + (uint64_t) (uvH - 1u) * uvBPR + (uint64_t) uvW * uvBPE;
+	if (yEnd > s->info.allocSize || uvEnd > s->info.allocSize) {
+		return false;
+	}
+	out->yBase = s->kpixels + p0->offset;
+	out->uvBase = s->kpixels + p1->offset;
+	out->yW = yW;
+	out->yH = yH;
+	out->yBPR = yBPR;
+	out->uvW = uvW;
+	out->uvH = uvH;
+	out->uvBPR = uvBPR;
+	out->wide = wide;
+	out->fullRange = full;
+	out->matrix = fbSurfaceYCbCrMatrix(s);
+	return true;
+}
+
+/*
+ * Render all non-scanout swaps: single 32-bit BGRA layer keeps the fast drawLayer() path;
+ * multi-layer swaps or biplanar YUV ('420v'/'420f'/'x420'/'xf20') video overlays composite
+ * back-to-front (3 -> 0) into cached fCompRow and stream aligned 64-bit writes to fBase.
+ */
+void
+IOMobileFramebuffer::showLayers(const uint8_t * swap, MiniIOSurface ** surfaces, uint32_t set,
+    bool report, uint32_t * layersOut, MiniIOSurface ** recordedOut)
+{
+	uint32_t layers = 0;
+	unsigned activeCount = 0;
+	int singleIdx = -1;
+	static uint32_t sPlanarLogs;
+
+	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
+		if (sid != 0) {
+			layers |= 1u << layer;
+			activeCount++;
+			singleIdx = (int) layer;
+		}
+		for (unsigned i = 0; layer == 0 && sid != 0 && i < 8; i++) {
+			if (fStatSurfaces[i] == 0 || fStatSurfaces[i] == sid) {
+				fStatSurfaces[i] = sid;
+				break;
+			}
+		}
+	}
+	*layersOut = layers;
+
+	if (layers == 0) {
+		if ((set & 1) && fGraphics) {
+			for (uint32_t y = 0; y < fPanelHeight; y++) {
+				volatile uint64_t * row = (volatile uint64_t *) (fBase + (size_t) y * fRowBytes);
+				for (uint32_t x = 0; x < fPanelWidth / 2; x++) {
+					row[x] = 0;
+				}
+			}
+		}
+		return;
+	}
+
+	/* Fast path: single 32-bit BGRA layer uses existing multi-threaded drawLayer(). */
+	if (activeCount == 1u && singleIdx >= 0 && surfaces[singleIdx] != NULL &&
+	    surfaces[singleIdx]->info.bytesPerElement == 4 && surfaces[singleIdx]->info.planeCount == 0) {
+		MiniIOSurface * s = surfaces[singleIdx];
+		int32_t src[4], dst[4];
+		memcpy(src, swap + SWAP_SOURCE((unsigned) singleIdx), sizeof(src));
+		memcpy(dst, swap + SWAP_DEST((unsigned) singleIdx), sizeof(dst));
+		if (report) {
+			IOLog("MiniIOMobileFramebuffer: swap %u layer %d: surface %u (%ux%u '%c%c%c%c') "
+			    "from %d,%d %dx%d to %d,%d %dx%d, layers set 0x%x\n", swapWord(swap, SWAP_ID), singleIdx, s->sid,
+			    s->info.width, s->info.height,
+			    (int)(s->info.pixelFormat >> 24 & 0xff), (int)(s->info.pixelFormat >> 16 & 0xff),
+			    (int)(s->info.pixelFormat >> 8 & 0xff), (int)(s->info.pixelFormat & 0xff),
+			    src[0], src[1], src[2], src[3], dst[0], dst[1], dst[2], dst[3], set);
+		}
+		if (!fGraphics) {
+			fGraphics = true;
+			PE_initialize_console(NULL, kPEGraphicsMode);
+		}
+		drawLayer(s, src, dst);
+		if (singleIdx == 0) {
+			*recordedOut = s;
+		}
+		return;
+	}
+
+	/* Multi-layer or YUV overlay path: collect layers back-to-front (3 -> 0). */
+	struct fb_comp_layer comp[SWAP_LAYERS];
+	unsigned ncomp = 0;
+	bzero(comp, sizeof(comp));
+
+	for (int layer = SWAP_LAYERS - 1; layer >= 0; layer--) {
+		uint32_t sid = swapWord(swap, SWAP_SURFACE((unsigned) layer));
+		if (sid == 0) {
+			continue;
+		}
+		MiniIOSurface * s = surfaces[layer];
+		int32_t src[4], dst[4];
+		memcpy(src, swap + SWAP_SOURCE((unsigned) layer), sizeof(src));
+		memcpy(dst, swap + SWAP_DEST((unsigned) layer), sizeof(dst));
+		if (report) {
+			IOLog("MiniIOMobileFramebuffer: swap %u layer %d: surface %u%s (%ux%u '%c%c%c%c') "
+			    "from %d,%d %dx%d to %d,%d %dx%d, layers set 0x%x\n", swapWord(swap, SWAP_ID), layer, sid,
+			    s ? "" : " MISSING", s ? s->info.width : 0, s ? s->info.height : 0,
+			    s ? (int)(s->info.pixelFormat >> 24 & 0xff) : '?', s ? (int)(s->info.pixelFormat >> 16 & 0xff) : '?',
+			    s ? (int)(s->info.pixelFormat >> 8 & 0xff) : '?', s ? (int)(s->info.pixelFormat & 0xff) : '?',
+			    src[0], src[1], src[2], src[3], dst[0], dst[1], dst[2], dst[3], set);
+		}
+		if (s == NULL) {
+			continue;
+		}
+		int32_t dx = dst[0], dy = dst[1], dw = dst[2], dh = dst[3];
+		if (dw <= 0 || dh <= 0) {
+			dx = dy = 0;
+			dw = (int32_t) fWidth;
+			dh = (int32_t) fHeight;
+		}
+		int32_t px0 = (int32_t) ((int64_t) dx * fPanelWidth / fWidth);
+		int32_t py0 = (int32_t) ((int64_t) dy * fPanelHeight / fHeight);
+		int32_t px1 = (int32_t) ((int64_t) (dx + dw) * fPanelWidth / fWidth);
+		int32_t py1 = (int32_t) ((int64_t) (dy + dh) * fPanelHeight / fHeight);
+
+		struct fb_comp_layer * L = &comp[ncomp];
+		if (fbValidateYuv420Surface(s, &L->yuv)) {
+			if (s->drawn != 0) {
+				MiniIOSurfaceFlushPixels(s);
+			}
+			if (fbPrepareRect(L->yuv.yW, L->yuv.yH, fPanelWidth, fPanelHeight,
+			    src[0], src[1], src[2], src[3], px0, py0, px1, py1, L)) {
+				L->active = true;
+				L->isYuv = true;
+				if (sPlanarLogs < 8u || layers != fLayersShown) {
+					sPlanarLogs++;
+					IOLog("MiniIOMobileFramebuffer: planar layer %d surface %u '%c%c%c%c' %ux%u wide=%d "
+					    "src=%d,%d+%dx%d dst=%d,%d+%dx%d yBPR=%u uvBPR=%u ycbcr=%u layers=0x%x\n",
+					    layer, sid,
+					    (int)(s->info.pixelFormat >> 24 & 0xff), (int)(s->info.pixelFormat >> 16 & 0xff),
+					    (int)(s->info.pixelFormat >> 8 & 0xff), (int)(s->info.pixelFormat & 0xff),
+					    s->info.width, s->info.height, L->yuv.wide ? 1 : 0,
+					    src[0], src[1], src[2], src[3], dst[0], dst[1], dst[2], dst[3],
+					    L->yuv.yBPR, L->yuv.uvBPR, L->yuv.matrix, layers);
+				}
+				ncomp++;
+			}
+		} else if (s->info.bytesPerElement == 4 && s->info.planeCount == 0 && s->kpixels != NULL) {
+			uint64_t srcEnd = (uint64_t) s->info.offset +
+			    (uint64_t) (s->info.height > 0 ? s->info.height - 1u : 0u) * s->info.bytesPerRow +
+			    (uint64_t) s->info.width * 4u;
+			if (s->info.width != 0 && s->info.height != 0 && srcEnd <= s->info.allocSize) {
+				if (s->drawn != 0) {
+					MiniIOSurfaceFlushPixels(s);
+				}
+				if (fbPrepareRect(s->info.width, s->info.height, fPanelWidth, fPanelHeight,
+				    src[0], src[1], src[2], src[3], px0, py0, px1, py1, L)) {
+					L->active = true;
+					L->isYuv = false;
+					L->isL10r = (s->info.pixelFormat == FOURCC('l', '1', '0', 'r'));
+					L->bgraBase = s->pixels();
+					L->bgraW = s->info.width;
+					L->bgraH = s->info.height;
+					L->bgraBPR = s->info.bytesPerRow;
+					ncomp++;
+					if (layer == 0) {
+						*recordedOut = s;
+					}
+				}
+			}
+		}
+	}
+
+	if (ncomp == 0 || fCompRow == NULL) {
+		return;
+	}
+	if (!fGraphics) {
+		fGraphics = true;
+		PE_initialize_console(NULL, kPEGraphicsMode);
+	}
+	fbCompositeLayersFrame(fBase, fPanelWidth, fPanelHeight, fRowBytes, fCompRow, comp, ncomp);
+}
+
+#endif /* !MINI_FB_YUV_HOST_TEST */
+#endif /* _MINI_FRAMEBUFFER_YUV_H */

@@ -167,8 +167,12 @@ m2HasTexelAccess(uint32_t fmt)
 
 static uint8_t *
 m2PlaneBase(MiniIOSurface * s, uint32_t p, uint32_t * outW, uint32_t * outH,
-    uint32_t * outBPR, uint32_t * outBPE)
+    uint32_t * outBPR, uint32_t * outBPE, bool * outTiled)
 {
+	static uint32_t sRejectLogs;
+	if (outTiled != NULL) {
+		*outTiled = false;
+	}
 	if (s == NULL || s->kpixels == NULL || p >= MINISURF_MAX_PLANES) {
 		return NULL;
 	}
@@ -181,13 +185,40 @@ m2PlaneBase(MiniIOSurface * s, uint32_t p, uint32_t * outW, uint32_t * outH,
 	uint32_t h = pl->height ? pl->height : s->info.height;
 	uint32_t bpe = pl->bytesPerElement ? pl->bytesPerElement : s->info.bytesPerElement;
 	uint32_t bpr = pl->bytesPerRow ? pl->bytesPerRow : s->info.bytesPerRow;
+	uint32_t ew = pl->elementWidth ? pl->elementWidth : 1u;
+	uint32_t eh = pl->elementHeight ? pl->elementHeight : 1u;
 	uint32_t off = (s->info.planeCount == 0 ? s->info.offset : 0) + pl->offset;
 
-	if (w == 0 || h == 0 || bpe == 0 || bpr < w * bpe) {
+	if (ew > 1u || eh > 1u) {
+		if (outTiled != NULL) {
+			*outTiled = true;
+		}
+		if (sRejectLogs++ < 8u) {
+			uint32_t f = s->info.pixelFormat;
+			IOLog("MiniM2Scaler: tiled/packed plane rejected sid=%u fmt='%c%c%c%c' p=%u/%u %ux%u bpe=%u bpr=%u elem=%ux%u off=%u alloc=%u\n",
+			    s->sid, (char)(f >> 24), (char)(f >> 16), (char)(f >> 8), (char)f,
+			    p, pcount, w, h, bpe, bpr, ew, eh, off, s->info.allocSize);
+		}
 		return NULL;
 	}
-	uint64_t end = (uint64_t) off + (uint64_t) (h - 1) * bpr + (uint64_t) w * bpe;
+	uint64_t rowBytes = (uint64_t) w * bpe;
+	if (w == 0 || h == 0 || bpe == 0 || rowBytes == 0 || bpr < rowBytes) {
+		if (sRejectLogs++ < 8u) {
+			uint32_t f = s->info.pixelFormat;
+			IOLog("MiniM2Scaler: bad plane geom sid=%u fmt='%c%c%c%c' p=%u/%u %ux%u bpe=%u bpr=%u off=%u alloc=%u\n",
+			    s->sid, (char)(f >> 24), (char)(f >> 16), (char)(f >> 8), (char)f,
+			    p, pcount, w, h, bpe, bpr, off, s->info.allocSize);
+		}
+		return NULL;
+	}
+	uint64_t end = (uint64_t) off + (uint64_t) (h - 1u) * bpr + rowBytes;
 	if (end > s->info.allocSize) {
+		if (sRejectLogs++ < 8u) {
+			uint32_t f = s->info.pixelFormat;
+			IOLog("MiniM2Scaler: plane exceeds alloc sid=%u fmt='%c%c%c%c' p=%u/%u %ux%u bpe=%u bpr=%u off=%u end=%llu alloc=%u\n",
+			    s->sid, (char)(f >> 24), (char)(f >> 16), (char)(f >> 8), (char)f,
+			    p, pcount, w, h, bpe, bpr, off, end, s->info.allocSize);
+		}
 		return NULL;
 	}
 	*outW = w;
@@ -616,16 +647,17 @@ m2ExecuteTransfer(const struct m2scaler_req * req, MiniIOSurface * src, MiniIOSu
 {
 	uint32_t sw0 = 0, sh0 = 0, sbpr0 = 0, sbpe0 = 0;
 	uint32_t dw0 = 0, dh0 = 0, dbpr0 = 0, dbpe0 = 0;
-	uint8_t * sp0 = m2PlaneBase(src, 0, &sw0, &sh0, &sbpr0, &sbpe0);
-	uint8_t * dp0 = m2PlaneBase(dst, 0, &dw0, &dh0, &dbpr0, &dbpe0);
+	bool sTiled = false, dTiled = false;
+	uint8_t * sp0 = m2PlaneBase(src, 0, &sw0, &sh0, &sbpr0, &sbpe0, &sTiled);
+	uint8_t * dp0 = m2PlaneBase(dst, 0, &dw0, &dh0, &dbpr0, &dbpe0, &dTiled);
 	if (sp0 == NULL || dp0 == NULL) {
-		return kIOReturnBadArgument;
+		return (sTiled || dTiled) ? kIOReturnUnsupported : kIOReturnBadArgument;
 	}
 	if ((req->flags & kM2FlagZeroFill) != 0) {
 		uint32_t pcount = dst->info.planeCount ? dst->info.planeCount : 1;
 		for (uint32_t p = 0; p < pcount; p++) {
 			uint32_t pw, ph, pbpr, pbpe;
-			uint8_t * base = m2PlaneBase(dst, p, &pw, &ph, &pbpr, &pbpe);
+			uint8_t * base = m2PlaneBase(dst, p, &pw, &ph, &pbpr, &pbpe, NULL);
 			if (base != NULL) {
 				bzero(base, (size_t) (ph - 1) * pbpr + (size_t) pw * pbpe);
 			}
@@ -658,10 +690,10 @@ m2ExecuteTransfer(const struct m2scaler_req * req, MiniIOSurface * src, MiniIOSu
 	bool dbi = m2IsBiplanarYUV(dfmt, &dhsub, &dvsub, &dwide, &dfull);
 	uint32_t sw1p = 0, sh1p = 0, sbpr1 = 0, sbpe1 = 0;
 	uint32_t dw1p = 0, dh1p = 0, dbpr1 = 0, dbpe1 = 0;
-	uint8_t * sp1 = sbi ? m2PlaneBase(src, 1, &sw1p, &sh1p, &sbpr1, &sbpe1) : NULL;
-	uint8_t * dp1 = dbi ? m2PlaneBase(dst, 1, &dw1p, &dh1p, &dbpr1, &dbpe1) : NULL;
+	uint8_t * sp1 = sbi ? m2PlaneBase(src, 1, &sw1p, &sh1p, &sbpr1, &sbpe1, &sTiled) : NULL;
+	uint8_t * dp1 = dbi ? m2PlaneBase(dst, 1, &dw1p, &dh1p, &dbpr1, &dbpe1, &dTiled) : NULL;
 	if ((sbi && sp1 == NULL) || (dbi && dp1 == NULL)) {
-		return kIOReturnBadArgument;
+		return (sTiled || dTiled) ? kIOReturnUnsupported : kIOReturnBadArgument;
 	}
 
 	bool nearest = (req->flags & kM2FlagNearestFilter) != 0;
@@ -791,7 +823,7 @@ m2ComputeHistogram(const struct m2scaler_req * req, MiniIOSurface * dst, uint32_
 {
 	bzero(outHist, sizeof(uint32_t) * 3 * 128);
 	uint32_t dw0 = 0, dh0 = 0, dbpr0 = 0, dbpe0 = 0;
-	uint8_t * dp0 = m2PlaneBase(dst, 0, &dw0, &dh0, &dbpr0, &dbpe0);
+	uint8_t * dp0 = m2PlaneBase(dst, 0, &dw0, &dh0, &dbpr0, &dbpe0, NULL);
 	if (dp0 == NULL || dw0 == 0 || dh0 == 0) {
 		return;
 	}
@@ -806,7 +838,7 @@ m2ComputeHistogram(const struct m2scaler_req * req, MiniIOSurface * dst, uint32_
 	bool dwide = false, dfull = true;
 	bool dbi = m2IsBiplanarYUV(dst->info.pixelFormat, &dhsub, &dvsub, &dwide, &dfull);
 	uint32_t dw1p = 0, dh1p = 0, dbpr1 = 0, dbpe1 = 0;
-	uint8_t * dp1 = dbi ? m2PlaneBase(dst, 1, &dw1p, &dh1p, &dbpr1, &dbpe1) : NULL;
+	uint8_t * dp1 = dbi ? m2PlaneBase(dst, 1, &dw1p, &dh1p, &dbpr1, &dbpe1, NULL) : NULL;
 
 	for (uint32_t y = hy0; y < hy0 + hh; y++) {
 		for (uint32_t x = hx0; x < hx0 + hw; x++) {
@@ -1025,7 +1057,13 @@ AppleM2ScalerCSCDriverUserClient::externalMethod(uint32_t selector, IOExternalMe
 		if (req->dstEventPort != 0 && req->dstEventSignal != 0) {
 			(void) MiniIOSurfaceSignalSharedEvent(fTask, req->dstEventPort, req->dstEventSignal);
 		}
-		if (req->callback != 0 && (req->flags & kM2FlagSkipAsyncCallback) == 0) {
+		/*
+		 * Only send the IONotificationPort async completion when externalMethod() succeeds.
+		 * Returning a synchronous error while also posting sendAsyncResult64 causes callers
+		 * (notably QuartzCore/backboardd) to free refcon2 on the synchronous error path and
+		 * then dereference the freed pointer on the CFRunLoop async callback (UAF / PAC kill).
+		 */
+		if (ret == kIOReturnSuccess && req->callback != 0 && (req->flags & kM2FlagSkipAsyncCallback) == 0) {
 			OSAsyncReference64 ref;
 			bool shouldSend = false;
 

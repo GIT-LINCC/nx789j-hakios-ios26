@@ -207,6 +207,8 @@ extern bool _os_feature_enabled_impl(const char *domain, const char *feature);
 extern id MTLCreateSystemDefaultDevice(void);
 extern int FigCapturePreloadShaders(void);
 extern OSStatus redwood_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, void **out);
+extern OSStatus VTSessionSetProperty(CFTypeRef session, CFStringRef propertyKey, CFTypeRef propertyValue);
+extern OSStatus VTSessionSetProperties(CFTypeRef session, CFDictionaryRef propertyDictionary);
 
 static bool metal_left_alone;
 static bool preload_shaders_allowed;
@@ -218,6 +220,57 @@ in_cameracaptured(void)
 
 	return name != NULL && strcmp(name, "cameracaptured") == 0;
 }
+
+/*
+ * Camera input is already coerced to 8-bit SDR ('420v', sRGB/BT.709), yet V53 movie
+ * settings still pass HEVC_Main10_AutoLevel to VideoToolbox. Downgrading Main10 -> Main
+ * inside cameracaptured keeps SDR recordings 8-bit ('420v'), accelerating software
+ * VCPHEVC encoding and cutting Photos playback/thumbnail IOSurface memory in half.
+ */
+static bool
+is_hevc_main10_value(CFTypeRef val)
+{
+	return val != NULL && CFGetTypeID(val) == CFStringGetTypeID() &&
+	    CFStringHasPrefix((CFStringRef)val, CFSTR("HEVC_Main10"));
+}
+
+static OSStatus
+redwood_VTSessionSetProperty(CFTypeRef session, CFStringRef propertyKey, CFTypeRef propertyValue)
+{
+	if (in_cameracaptured() && propertyKey != NULL &&
+	    CFEqual(propertyKey, CFSTR("ProfileLevel")) && is_hevc_main10_value(propertyValue)) {
+		static unsigned log_cnt;
+		if (log_cnt++ < 8) {
+			say("redwood: media: coerced VT ProfileLevel HEVC_Main10 -> HEVC_Main_AutoLevel (8-bit SDR)\n");
+		}
+		propertyValue = CFSTR("HEVC_Main_AutoLevel");
+	}
+	return VTSessionSetProperty(session, propertyKey, propertyValue);
+}
+
+static OSStatus
+redwood_VTSessionSetProperties(CFTypeRef session, CFDictionaryRef propertyDictionary)
+{
+	if (in_cameracaptured() && propertyDictionary != NULL) {
+		CFTypeRef pv = CFDictionaryGetValue(propertyDictionary, CFSTR("ProfileLevel"));
+		if (is_hevc_main10_value(pv)) {
+			CFMutableDictionaryRef m = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, propertyDictionary);
+			if (m != NULL) {
+				static unsigned log_cnt;
+				if (log_cnt++ < 8) {
+					say("redwood: media: coerced VT Properties ProfileLevel HEVC_Main10 -> HEVC_Main_AutoLevel (8-bit SDR)\n");
+				}
+				CFDictionarySetValue(m, CFSTR("ProfileLevel"), CFSTR("HEVC_Main_AutoLevel"));
+				OSStatus st = VTSessionSetProperties(session, m);
+				CFRelease(m);
+				return st;
+			}
+		}
+	}
+	return VTSessionSetProperties(session, propertyDictionary);
+}
+DYLD_INTERPOSE(redwood_VTSessionSetProperty, VTSessionSetProperty)
+DYLD_INTERPOSE(redwood_VTSessionSetProperties, VTSessionSetProperties)
 
 static int
 my_FigCapturePreloadShaders(void)
