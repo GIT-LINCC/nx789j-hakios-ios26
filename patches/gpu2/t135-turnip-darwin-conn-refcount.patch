@@ -1,0 +1,103 @@
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -37,6 +37,7 @@
+ static struct {
+    io_connect_t conn;
+    bool open;
++   unsigned refcount;
+    pthread_mutex_t lock;
+    /* Fences of the submissions still possibly in flight, oldest first (the kernel keeps at most eight jobs). */
+    uint32_t inflight[8];
+@@ -114,6 +115,12 @@
+ static VkResult
+ dw_open_connection(struct tu_instance *instance)
+ {
++   pthread_mutex_lock(&dw.lock);
++   if (dw.open) {
++      dw.refcount++;
++      pthread_mutex_unlock(&dw.lock);
++      return VK_SUCCESS;
++   }
+    /* TU_DARWIN_SERVICE names the IOKit service (default: the AGX accelerator the original Metal discovery finds), TU_DARWIN_OPEN_TYPE its open
+     * type (default 0x4147, the type the driver serves to the plugin). NativeAdrenoGpuPublished with type 0 is the unsandboxed direct form. */
+    const char *service_name = getenv("TU_DARWIN_SERVICE");
+@@ -134,11 +141,13 @@
+    if (dw.redwood) {
+       dw.tunnel = false;
+    } else if (!service) {
++      pthread_mutex_unlock(&dw.lock);
+       return VK_ERROR_INCOMPATIBLE_DRIVER;
+    } else {
+       kr = IOServiceOpen(service, mach_task_self(), open_type, &dw.conn);
+       IOObjectRelease(service);
+       if (kr != KERN_SUCCESS) {
++         pthread_mutex_unlock(&dw.lock);
+          return vk_startup_errorf(instance, VK_ERROR_INITIALIZATION_FAILED,
+                                   "IOServiceOpen(%s, 0x%x) failed: 0x%x", service_name, open_type, kr);
+       }
+@@ -147,6 +156,8 @@
+    if (dw.tunnel && !dw_probe_selector()) {
+       IOServiceClose(dw.conn);
+       dw.conn = 0;
++      dw.redwood = false;
++      pthread_mutex_unlock(&dw.lock);
+       return vk_startup_errorf(instance, VK_ERROR_INITIALIZATION_FAILED, "no external-method selector is admitted for this process");
+    }
+ 
+@@ -158,23 +169,45 @@
+    if (kr != KERN_SUCCESS) {
+       IOServiceClose(dw.conn);
+       dw.conn = 0;
++      dw.redwood = false;
++      pthread_mutex_unlock(&dw.lock);
+       return vk_startup_errorf(instance, VK_ERROR_INITIALIZATION_FAILED,
+                                "NativeAdreno query failed: 0x%x", kr);
+    }
+    dw.open = true;
++   dw.refcount = 1;
+    dw.inflight_count = 0;
+    dw.last_fence = 0;
++   pthread_mutex_unlock(&dw.lock);
+    return VK_SUCCESS;
+ }
+ 
+ static void
+ dw_close_connection(void)
+ {
++   pthread_mutex_lock(&dw.lock);
+    if (dw.open) {
++      if (dw.refcount > 1) {
++         dw.refcount--;
++         pthread_mutex_unlock(&dw.lock);
++         return;
++      }
+       IOServiceClose(dw.conn);
+       dw.conn = 0;
+       dw.open = false;
++      dw.refcount = 0;
++      dw.redwood = false;
++      dw.inflight_count = 0;
++      dw.last_fence = 0;
++      pthread_mutex_lock(&rw.lock);
++      if (rw.bos && rw.capacity)
++         memset(rw.bos, 0, rw.capacity * sizeof(*rw.bos));
++      rw.host_count = 0;
++      rw.surf_count = 0;
++      rw.queue = 0;
++      pthread_mutex_unlock(&rw.lock);
+    }
++   pthread_mutex_unlock(&dw.lock);
+ }
+ 
+ static VkResult
+@@ -961,8 +994,8 @@
+ darwin_device_init(struct tu_device *dev)
+ {
+    dev->fd = -1;
+-   /* The enumeration probe closed its connection; take the single slot for this device. */
+-   if (!dw.open) {
++   /* Take a reference on the process-wide GPU connection (safe across multiple VkDevices). */
++   {
+       VkResult result = dw_open_connection(dev->physical_device->instance);
+       if (result != VK_SUCCESS)
+          return result;

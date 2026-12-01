@@ -1120,6 +1120,9 @@ emit_node_error(id self, SEL selector, id nodeError)
 	}
 }
 
+/* Register SM8750 Iris VPU v3.5 hardware H.265/H.264 video encoders (userland/iris_vt_encoder.c). */
+extern void nx789j_register_iris_video_encoders(void);
+
 /* Register Apple's software HEVC encoder in VCPHEVC.videocodec with VideoToolbox for HEIC still encoding. */
 static void
 register_hevc_encoder(void)
@@ -1818,12 +1821,20 @@ redwood_torch26_init(void)
 	}
 	if (name == NULL || (strcmp(name, "cameracaptured") != 0 &&
 	    strcmp(name, "mediaserverd") != 0 &&
-	    strcmp(name, "deferredmediad") != 0)) {
+	    strcmp(name, "deferredmediad") != 0 &&
+	    strcmp(name, "videocodecd") != 0)) {
 		return;
 	}
 	apply_vcphevc_preferences();
+	if (strcmp(name, "videocodecd") == 0) {
+		register_hevc_encoder();
+		nx789j_register_iris_video_encoders();
+		say("redwood: media: loaded in videocodecd (pid %d)\n", getpid());
+		return;
+	}
 	if (strcmp(name, "deferredmediad") == 0) {
 		register_hevc_encoder();
+		nx789j_register_iris_video_encoders();
 		(void)dlopen("/System/Library/PrivateFrameworks/CMCapture.framework/CMCapture", RTLD_LAZY | RTLD_GLOBAL);
 		align_cmcapture_compression_caps();
 		say("redwood: media: loaded in deferredmediad (pid %d)\n", getpid());
@@ -1839,6 +1850,7 @@ redwood_torch26_init(void)
 
 	if (camera_present) {
 		register_hevc_encoder();
+		nx789j_register_iris_video_encoders();
 	}
 	if (strcmp(name, "cameracaptured") == 0) {
 		invalidate_volatile_camera_cache_if_needed();

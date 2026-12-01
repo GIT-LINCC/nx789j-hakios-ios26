@@ -4,6 +4,7 @@
  * (included by camera_device.c).
  */
 #include <sys/sysctl.h>
+#include "camera_isp_gpu.h"
 
 /*
  * ModuleInfo follows V53/CameraSetup.plist's ModuleIDSchemeVersion 1 and BWFigVideoCaptureDevice:
@@ -281,9 +282,23 @@ render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t wi
 	}
 	CVPixelBufferLockBaseAddress(pb, 0);
 	began = mach_absolute_time();
-	dispatch_apply_f(job.pieces,
-	    dispatch_get_global_queue(governed ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INTERACTIVE, 0),
-	    &job, render_piece);
+
+	bool used_gpu = false;
+	double gpu_ms = 0.0;
+	if (pf != PF_BGRA) {
+		uint8_t *yp = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+		uint8_t *cp = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+		size_t ys = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+		size_t cs = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+		bool video_range = (pf == PF_420V || pf == PF_X420 || pf == PF_X422);
+		used_gpu = isp_gpu_render_nv12(isp, f, raw, yp, ys, cp, cs, width, height,
+		    video_range, job.still, &gpu_ms);
+	}
+	if (!used_gpu) {
+		dispatch_apply_f(job.pieces,
+		    dispatch_get_global_queue(governed ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INTERACTIVE, 0),
+		    &job, render_piece);
+	}
 
 	if (job.still) {
 		uint8_t *yp = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
@@ -293,7 +308,9 @@ render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t wi
 		bool video_range = (pf == PF_420V || pf == PF_X420 || pf == PF_X422);
 		unsigned n = 0;
 
-		isp_enhance_still_nv12(isp, f, yp, ys, cp, cs, width, height, video_range);
+		if (!used_gpu) {
+			isp_enhance_still_nv12(isp, f, yp, ys, cp, cs, width, height, video_range);
+		}
 		for (uint32_t y = 0; y + 1 < height; y += 16) {
 			for (uint32_t x = 0; x + 1 < width; x += 16, n++) {
 				still_y += yp[(size_t)y * ys + x];
@@ -347,10 +364,10 @@ render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t wi
 		if (tb.denom == 0) {
 			mach_timebase_info(&tb);
 		}
-		say("%s: %ux%u %c%c%c%c made of every pixel in %.0f ms (%u pieces on %s); Y %.0f Cb %.0f Cr %.0f; exposure %u lines gain %.2fx, AE's tone curve %.2f",
+		say("%s: %ux%u %c%c%c%c made of every pixel in %.0f ms (%s); Y %.0f Cb %.0f Cr %.0f; exposure %u lines gain %.2fx, AE's tone curve %.2f",
 		    out->name, width, height, pf >> 24, pf >> 16 & 255, pf >> 8 & 255, pf & 255,
 		    (double)(mach_absolute_time() - began) * tb.numer / tb.denom / 1e6,
-		    job.pieces, governed ? "QOS_CLASS_UTILITY" : "QOS_CLASS_USER_INTERACTIVE",
+		    used_gpu ? "Adreno830 GPU Vulkan" : (governed ? "CPU QOS_CLASS_UTILITY" : "CPU QOS_CLASS_USER_INTERACTIVE"),
 		    still_y, still_cb, still_cr,
 		    f->exposure_lines, f->gain_unity ? (double)f->gain / f->gain_unity : 0, isp->drc);
 	}

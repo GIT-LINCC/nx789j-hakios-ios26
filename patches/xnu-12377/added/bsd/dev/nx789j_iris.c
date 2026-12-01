@@ -1,0 +1,392 @@
+/*
+ * Character device /dev/redwood-iris for SM8750 Iris VPU v3.5 (encode + decode).
+ * Registration and open() perform zero hardware or firmware accesses; hardware
+ * bring-up runs lazily on OPEN_SESSION under iris_lock.
+ */
+#ifndef NX789J_IRIS_HOST_TEST
+#include <kern/locks.h>
+#include <libkern/libkern.h>
+#include <miscfs/devfs/devfs.h>
+#include <sys/conf.h>
+#include <sys/errno.h>
+#include <sys/ioccom.h>
+#include <sys/proc.h>
+#include <sys/sysctl.h>
+#endif
+
+#include "nx789j_iris_private.h"
+
+struct iris_controller g_iris;
+
+#ifndef NX789J_IRIS_HOST_TEST
+static LCK_GRP_DECLARE(iris_lck_grp, "nx789j-iris");
+static LCK_MTX_DECLARE(iris_lock, &iris_lck_grp);
+
+static void
+iris_lock_acquire(void)
+{
+	lck_mtx_lock(&iris_lock);
+}
+
+static void
+iris_lock_release(void)
+{
+	lck_mtx_unlock(&iris_lock);
+}
+
+static int
+iris_caller_pid(struct proc *p)
+{
+	return p != NULL ? proc_pid(p) : 0;
+}
+
+static bool
+iris_pid_alive(int pid)
+{
+	if (pid <= 0) {
+		return true;
+	}
+	proc_t p = proc_find(pid);
+	if (p != PROC_NULL) {
+		proc_rele(p);
+		return true;
+	}
+	return false;
+}
+#endif /* !NX789J_IRIS_HOST_TEST */
+
+static int
+iris_dev_open(dev_t dev __unused, int flags __unused, int devtype __unused, struct proc *p __unused)
+{
+	return 0;
+}
+
+static void
+iris_reap_dead_sessions(void)
+{
+	for (uint32_t i = 0; i < IRIS_MAX_SESSIONS; i++) {
+		struct iris_session *s = &g_iris.sessions[i];
+		if (!s->active || s->owner_pid <= 0) {
+			continue;
+		}
+		if (!iris_pid_alive(s->owner_pid)) {
+			iris_say("reaping orphaned slot=%u dead_pid=%d domain=%u\n",
+			    s->session_id, s->owner_pid, s->domain);
+			int res = iris_hfi_session_close(s);
+			if (res == 0) {
+				memset(s, 0, sizeof(*s));
+			} else {
+				iris_say("reap retained slot=%u err=%d\n", s->session_id, res);
+			}
+		}
+	}
+}
+
+static int
+iris_dev_close(dev_t dev __unused, int flags __unused, int devtype __unused, struct proc *p)
+{
+	int pid = iris_caller_pid(p);
+	int error = 0;
+
+	iris_lock_acquire();
+	for (uint32_t i = 0; i < IRIS_MAX_SESSIONS; i++) {
+		struct iris_session *s = &g_iris.sessions[i];
+		if (s->active && (pid == 0 || s->owner_pid == pid || !iris_pid_alive(s->owner_pid))) {
+			int result = iris_hfi_session_close(s);
+			if (result == 0) {
+				memset(s, 0, sizeof(*s));
+			} else {
+				if (error == 0) {
+					error = result;
+				}
+				iris_say("device close retained slot=%u error=%d\n", s->session_id, result);
+			}
+		}
+	}
+	iris_lock_release();
+	return error;
+}
+
+static int
+iris_ioctl_get_info(struct iris_device_info *info)
+{
+	struct iris_device_info out;
+
+	memset(&out, 0, sizeof(out));
+	out.version = IRIS_ABI_VERSION;
+	out.flags = IRIS_INFO_DEV_PRESENT | IRIS_INFO_ENCODER;
+	out.max_width = IRIS_MAX_WIDTH;
+	out.max_height = IRIS_MAX_HEIGHT;
+
+	if (iris_hw_probe_firmware()) {
+		out.flags |= IRIS_INFO_FW_PRESENT;
+		out.fw_size = g_iris.fw_size;
+		out.codecs_mask = IRIS_CODEC_MASK_H264 | IRIS_CODEC_MASK_HEVC;
+	}
+	if (g_iris.hw_ready) {
+		out.flags |= IRIS_INFO_HW_READY;
+	}
+	*info = out;
+	return 0;
+}
+
+static int
+iris_ioctl_open_session(struct iris_session_params *params, int pid)
+{
+	if ((params->codec_type != IRIS_CODEC_H264 && params->codec_type != IRIS_CODEC_HEVC) ||
+	    (params->domain != IRIS_DOMAIN_DECODER && params->domain != IRIS_DOMAIN_ENCODER) ||
+	    params->width < IRIS_MIN_DIM || params->width > IRIS_MAX_WIDTH ||
+	    params->height < IRIS_MIN_DIM || params->height > IRIS_MAX_HEIGHT ||
+	    (params->width & 1u) != 0 || (params->height & 1u) != 0) {
+		return EINVAL;
+	}
+	if (!iris_hw_ensure_ready()) {
+		return EOPNOTSUPP;
+	}
+
+	iris_reap_dead_sessions();
+
+	struct iris_session *slot = NULL;
+	uint32_t sid = 0;
+	for (uint32_t i = 0; i < IRIS_MAX_SESSIONS; i++) {
+		if (!g_iris.sessions[i].active) {
+			slot = &g_iris.sessions[i];
+			sid = i + 1u;
+			break;
+		}
+	}
+	if (slot == NULL) {
+		return EBUSY;
+	}
+
+	memset(slot, 0, sizeof(*slot));
+	slot->session_id = sid;
+	slot->domain = params->domain;
+	slot->codec_type = params->codec_type;
+	slot->width = params->width;
+	slot->height = params->height;
+	slot->owner_pid = pid;
+	slot->active = true;
+
+	if (slot->domain == IRIS_DOMAIN_ENCODER) {
+		uint32_t fps = params->fps ? params->fps : 30u;
+		if (fps > 240u) {
+			fps = 240u;
+		}
+		uint32_t bitrate = params->bitrate_bps;
+		if (bitrate == 0) {
+			/* Auto target bitrate by resolution & fps */
+			uint64_t pixels = (uint64_t)slot->width * (uint64_t)slot->height;
+			if (pixels >= 3840ULL * 2160ULL) {
+				bitrate = fps >= 50u ? 45000000u : 30000000u;
+			} else if (pixels >= 1920ULL * 1080ULL) {
+				bitrate = fps >= 100u ? 32000000u : (fps >= 50u ? 20000000u : 12000000u);
+			} else {
+				bitrate = 8000000u;
+			}
+		}
+		if (bitrate < 250000u) {
+			bitrate = 250000u;
+		}
+		if (bitrate > 160000000u) {
+			bitrate = 160000000u;
+		}
+		uint32_t gop = params->gop_frames ? params->gop_frames : fps;
+		if (gop > 600u) {
+			gop = 600u;
+		}
+		slot->enc_fps = fps;
+		slot->enc_bitrate = bitrate;
+		slot->enc_gop = gop;
+		slot->enc_rc_mode = params->rc_mode == IRIS_RC_MODE_CBR ? IRIS_RC_MODE_CBR : IRIS_RC_MODE_VBR;
+		slot->enc_stage = slot->enc_rc_mode == IRIS_RC_MODE_CBR ? 1u : 2u;
+		slot->enc_color_full_range = params->color_full_range ? 1u : 0u;
+		slot->enc_profile = params->profile;
+		slot->enc_level = params->level;
+	}
+
+	int err = iris_hfi_session_open(slot);
+	if (err != 0) {
+		g_iris.last_error = err;
+		int cleanup = iris_hfi_session_close(slot);
+		if (cleanup == 0) {
+			memset(slot, 0, sizeof(*slot));
+		} else {
+			iris_say("open cleanup retained slot=%u open_err=%d close_err=%d\n", sid, err, cleanup);
+		}
+		return cleanup != 0 ? cleanup : err;
+	}
+	if (slot->domain == IRIS_DOMAIN_ENCODER) {
+		g_iris.enc_sessions_opened++;
+	} else {
+		g_iris.dec_sessions_opened++;
+	}
+	params->session_id = sid;
+	return 0;
+}
+
+static struct iris_session *
+iris_find_session(uint32_t session_id, int pid)
+{
+	if (session_id == 0 || session_id > IRIS_MAX_SESSIONS) {
+		return NULL;
+	}
+	struct iris_session *s = &g_iris.sessions[session_id - 1u];
+	if (!s->active) {
+		return NULL;
+	}
+	if (pid != 0 && s->owner_pid != 0 && s->owner_pid != pid) {
+		return NULL;
+	}
+	return s;
+}
+
+static int
+iris_dev_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int flags __unused, struct proc *p)
+{
+	if (data == NULL) {
+		switch (cmd) {
+		case IRIS_IOC_GET_INFO:
+		case IRIS_IOC_OPEN_SESSION:
+		case IRIS_IOC_DECODE_FRAME:
+		case IRIS_IOC_ENCODE_FRAME:
+		case IRIS_IOC_FLUSH_SESSION:
+		case IRIS_IOC_CLOSE_SESSION:
+			return EINVAL;
+		default:
+			return ENOTTY;
+		}
+	}
+
+	int pid = iris_caller_pid(p);
+	int err = 0;
+	iris_lock_acquire();
+	switch (cmd) {
+	case IRIS_IOC_GET_INFO:
+		err = iris_ioctl_get_info((struct iris_device_info *)data);
+		break;
+	case IRIS_IOC_OPEN_SESSION:
+		err = iris_ioctl_open_session((struct iris_session_params *)data, pid);
+		break;
+	case IRIS_IOC_DECODE_FRAME: {
+		struct iris_decode_frame *req = (struct iris_decode_frame *)data;
+		struct iris_session *s = iris_find_session(req->session_id, pid);
+		err = (s != NULL && s->domain == IRIS_DOMAIN_DECODER) ? iris_hfi_decode_frame(s, req) : EINVAL;
+		break;
+	}
+	case IRIS_IOC_ENCODE_FRAME: {
+		struct iris_encode_frame *req = (struct iris_encode_frame *)data;
+		struct iris_session *s = iris_find_session(req->session_id, pid);
+		err = (s != NULL && s->domain == IRIS_DOMAIN_ENCODER) ? iris_hfi_encode_frame(s, req) : EINVAL;
+		break;
+	}
+	case IRIS_IOC_FLUSH_SESSION: {
+		uint32_t sid = *(const uint32_t *)data;
+		struct iris_session *s = iris_find_session(sid, pid);
+		err = (s != NULL) ? iris_hfi_session_flush(s) : EINVAL;
+		break;
+	}
+	case IRIS_IOC_CLOSE_SESSION: {
+		uint32_t sid = *(const uint32_t *)data;
+		struct iris_session *s = iris_find_session(sid, pid);
+		if (s == NULL) {
+			err = EINVAL;
+		} else {
+			err = iris_hfi_session_close(s);
+			if (err == 0) {
+				memset(s, 0, sizeof(*s));
+			} else {
+				iris_say("ioctl close retained slot=%u error=%d\n", sid, err);
+			}
+		}
+		break;
+	}
+	default:
+		err = ENOTTY;
+		break;
+	}
+	if (err != 0) {
+		g_iris.last_error = err;
+	}
+	iris_lock_release();
+	return err;
+}
+
+#ifndef NX789J_IRIS_HOST_TEST
+
+static int
+sysctl_nx789j_iris_diag(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	char buf[256];
+	uint32_t active = 0;
+	uint64_t enc_frames = 0, enc_avg_us = 0, dec_frames = 0;
+	uint32_t enc_max_us = 0, enc_sess = 0, dec_sess = 0;
+	bool fw = false, hw = false;
+	int last_err = 0;
+
+	iris_lock_acquire();
+	fw = g_iris.fw_present;
+	hw = g_iris.hw_ready;
+	enc_sess = g_iris.enc_sessions_opened;
+	dec_sess = g_iris.dec_sessions_opened;
+	enc_frames = g_iris.enc_frames_total;
+	enc_avg_us = enc_frames > 0 ? (g_iris.enc_us_total / enc_frames) : 0;
+	enc_max_us = g_iris.enc_us_max;
+	dec_frames = g_iris.dec_frames_total;
+	last_err = g_iris.last_error;
+	for (uint32_t i = 0; i < IRIS_MAX_SESSIONS; i++) {
+		if (g_iris.sessions[i].active) {
+			active++;
+		}
+	}
+	iris_lock_release();
+
+	snprintf(buf, sizeof(buf),
+	    "fw=%u hw=%u active=%u enc_sess=%u enc_frames=%llu enc_avg_us=%llu enc_max_us=%u dec_sess=%u dec_frames=%llu last_err=%d",
+	    fw ? 1u : 0u, hw ? 1u : 0u, active, enc_sess,
+	    (unsigned long long)enc_frames, (unsigned long long)enc_avg_us, enc_max_us,
+	    dec_sess, (unsigned long long)dec_frames, last_err);
+	return sysctl_io_string(req, buf, sizeof(buf), 0, NULL);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_iris_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_nx789j_iris_diag, "A", "NX789J SM8750 Iris VPU v3.5 diagnostics");
+
+static const struct cdevsw iris_cdevsw = {
+	.d_open = iris_dev_open,
+	.d_close = iris_dev_close,
+	.d_read = eno_rdwrt,
+	.d_write = eno_rdwrt,
+	.d_ioctl = iris_dev_ioctl,
+	.d_stop = eno_stop,
+	.d_reset = eno_reset,
+	.d_select = eno_select,
+	.d_mmap = eno_mmap,
+	.d_strategy = eno_strat,
+	.d_type = 0
+};
+
+void
+nx789j_iris_init(void)
+{
+	static bool initialized = false;
+
+	if (initialized) {
+		return;
+	}
+	initialized = true;
+
+	int major = cdevsw_add(-1, &iris_cdevsw);
+	if (major >= 0) {
+		if (devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "redwood-iris") != NULL) {
+			iris_say("/dev/redwood-iris registered (SM8750 Iris VPU v3.5 lazy)\n");
+		} else {
+			iris_say("warning: failed to create /dev/redwood-iris\n");
+		}
+	} else {
+		iris_say("warning: failed to allocate cdevsw major for iris\n");
+	}
+}
+
+#endif /* !NX789J_IRIS_HOST_TEST */

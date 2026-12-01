@@ -288,4 +288,9 @@ redwood_input_init(void)
 
 		redwood_rtc_init();            /* Step 24/22/27 read-only Stage 1 hardware probe (periph_probe=0 to disable) */
 	}
+	{
+		extern void nx789j_iris_init(void);
+
+		nx789j_iris_init();            /* Step 41h: SM8750 Iris VPU v3.5 (/dev/redwood-iris, lazy HW bring-up) */
+	}
 }

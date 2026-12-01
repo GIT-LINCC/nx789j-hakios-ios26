@@ -1,0 +1,148 @@
+#version 450
+/*
+ * Adreno 830 Vulkan Compute ISP: Post-demosaic NV12 still enhancement.
+ * Matches camera_isp.c isp_enhance_still_nv12():
+ *   1) Edge-preserving 3x3 chroma denoise on interleaved CbCr
+ *   2) C0-continuous coring luma denoise + halo-clamped 3x3 USM on Y
+ * Pure Vulkan 1.0 core (uint32 SSBOs, 1 invocation = 4x2 output pixels).
+ */
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+layout(std140, binding = 0) uniform IspParams {
+    uint  raw_w;
+    uint  raw_h;
+    uint  raw_stride;
+    uint  black;
+
+    uint  bayer;
+    uint  out_w;
+    uint  out_h;
+    uint  y_stride_u32;
+
+    uint  uv_stride_u32;
+    uint  video_range;
+    uint  rot_mode;
+    uint  lsc_on;
+
+    float crop_x0;
+    float crop_y0;
+    float step_x;
+    float step_y;
+
+    vec4  m0;
+    vec4  m1;
+    vec4  m2;
+
+    int   cth;
+    int   coring;
+    int   dn_q8;
+    int   usm_q8;
+
+    vec4  lsc[221];
+} P;
+
+layout(std430, binding = 1) readonly  buffer YInBuf  { uint y_in[];   };
+layout(std430, binding = 2) readonly  buffer UVInBuf { uint uv_in[];  };
+layout(std430, binding = 3) writeonly buffer YOutBuf { uint y_out[];  };
+layout(std430, binding = 4) writeonly buffer UVOutBuf{ uint uv_out[]; };
+
+int load_y(int x, int y) {
+    int cx = clamp(x, 0, int(P.out_w) - 1);
+    int cy = clamp(y, 0, int(P.out_h) - 1);
+    uint w = y_in[uint(cy) * P.y_stride_u32 + (uint(cx) >> 2u)];
+    return int((w >> ((uint(cx) & 3u) * 8u)) & 0xffu);
+}
+
+int load_uv_ch(int cx, int cy, int ch) {
+    int cw = int(P.out_w >> 1u);
+    int ch_h = int(P.out_h >> 1u);
+    int ux = clamp(cx, 0, cw - 1);
+    int uy = clamp(cy, 0, ch_h - 1);
+    uint byte_x = uint(ux) * 2u + uint(ch);
+    uint w = uv_in[uint(uy) * P.uv_stride_u32 + (byte_x >> 2u)];
+    return int((w >> ((byte_x & 3u) * 8u)) & 0xffu);
+}
+
+uint enhance_y_px(int x, int y, int ymin, int ymax) {
+    int c = load_y(x, y);
+    if (x <= 0 || x >= int(P.out_w) - 1 || y <= 0 || y >= int(P.out_h) - 1) {
+        return uint(c);
+    }
+    int blur = (4 * c
+        + 2 * (load_y(x, y - 1) + load_y(x, y + 1) + load_y(x - 1, y) + load_y(x + 1, y))
+        + (load_y(x - 1, y - 1) + load_y(x + 1, y - 1) + load_y(x - 1, y + 1) + load_y(x + 1, y + 1))
+        + 8) >> 4;
+    int diff = c - blur;
+    int adiff = abs(diff);
+    int delta;
+    if (adiff <= P.coring) {
+        int w = (P.coring - adiff) * P.dn_q8 / max(P.coring, 1);
+        delta = -(diff * w) >> 8;
+    } else {
+        int excess = (diff > 0) ? (diff - P.coring) : (diff + P.coring);
+        delta = clamp((excess * P.usm_q8) >> 8, -26, 26);
+    }
+    return uint(clamp(c + delta, ymin, ymax));
+}
+
+uint enhance_uv_px(int ux, int uy, int ch) {
+    int c = load_uv_ch(ux, uy, ch);
+    int cw = int(P.out_w >> 1u);
+    int ch_h = int(P.out_h >> 1u);
+    if (ux <= 0 || ux >= cw - 1 || uy <= 0 || uy >= ch_h - 1) {
+        return uint(c);
+    }
+    int sum = c * 4;
+    int wsum = 4;
+    int n0 = load_uv_ch(ux,     uy - 1, ch);
+    int s0 = load_uv_ch(ux,     uy + 1, ch);
+    int w0 = load_uv_ch(ux - 1, uy,     ch);
+    int e0 = load_uv_ch(ux + 1, uy,     ch);
+    int nw = load_uv_ch(ux - 1, uy - 1, ch);
+    int ne = load_uv_ch(ux + 1, uy - 1, ch);
+    int sw = load_uv_ch(ux - 1, uy + 1, ch);
+    int se = load_uv_ch(ux + 1, uy + 1, ch);
+    if (abs(n0 - c) <= P.cth) { sum += n0 * 2; wsum += 2; }
+    if (abs(s0 - c) <= P.cth) { sum += s0 * 2; wsum += 2; }
+    if (abs(w0 - c) <= P.cth) { sum += w0 * 2; wsum += 2; }
+    if (abs(e0 - c) <= P.cth) { sum += e0 * 2; wsum += 2; }
+    if (abs(nw - c) <= P.cth) { sum += nw;     wsum += 1; }
+    if (abs(ne - c) <= P.cth) { sum += ne;     wsum += 1; }
+    if (abs(sw - c) <= P.cth) { sum += sw;     wsum += 1; }
+    if (abs(se - c) <= P.cth) { sum += se;     wsum += 1; }
+    return uint((sum + (wsum >> 1)) / wsum);
+}
+
+void main() {
+    uint bx = gl_GlobalInvocationID.x;
+    uint by = gl_GlobalInvocationID.y;
+    uint ox = bx * 4u;
+    uint oy = by * 2u;
+    if (ox >= P.out_w || oy >= P.out_h) return;
+
+    int ymin = (P.video_range != 0u) ? 16 : 0;
+    int ymax = (P.video_range != 0u) ? 235 : 255;
+
+    int ix = int(ox);
+    int iy = int(oy);
+
+    y_out[oy * P.y_stride_u32 + bx] =
+          enhance_y_px(ix + 0, iy + 0, ymin, ymax)
+        | (enhance_y_px(ix + 1, iy + 0, ymin, ymax) << 8u)
+        | (enhance_y_px(ix + 2, iy + 0, ymin, ymax) << 16u)
+        | (enhance_y_px(ix + 3, iy + 0, ymin, ymax) << 24u);
+
+    y_out[(oy + 1u) * P.y_stride_u32 + bx] =
+          enhance_y_px(ix + 0, iy + 1, ymin, ymax)
+        | (enhance_y_px(ix + 1, iy + 1, ymin, ymax) << 8u)
+        | (enhance_y_px(ix + 2, iy + 1, ymin, ymax) << 16u)
+        | (enhance_y_px(ix + 3, iy + 1, ymin, ymax) << 24u);
+
+    int ux = int(bx * 2u);
+    int uy = int(by);
+    uv_out[by * P.uv_stride_u32 + bx] =
+          enhance_uv_px(ux + 0, uy, 0)
+        | (enhance_uv_px(ux + 0, uy, 1) << 8u)
+        | (enhance_uv_px(ux + 1, uy, 0) << 16u)
+        | (enhance_uv_px(ux + 1, uy, 1) << 24u);
+}

@@ -1,0 +1,505 @@
+/*
+ * Standalone verification tool for SM8750 Iris VPU v3.5 hardware encoder (/dev/redwood-iris)
+ * and VideoToolbox hardware encoder plugin (iris_vt_encoder.c).
+ *
+ * Usage:
+ *   /redwood/bin/iris_enc_test            # runs Phase 1 (ioctl) + Phase 2 (VideoToolbox)
+ *   /redwood/bin/iris_enc_test --ioctl    # ioctl-only bring-up test
+ *   /redwood/bin/iris_enc_test --vt       # VideoToolbox-only test
+ */
+#include <errno.h>
+#include <fcntl.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+#include <mach/mach_time.h>
+
+#include <CoreFoundation/CoreFoundation.h>
+#include <CoreMedia/CoreMedia.h>
+#include <CoreVideo/CoreVideo.h>
+#include <VideoToolbox/VideoToolbox.h>
+
+#include "../patches/xnu-12377/added/bsd/sys/nx789j_iris.h"
+#include "camera_isp.h"
+#include "camera_isp_gpu.h"
+
+extern void nx789j_register_iris_video_encoders(void);
+
+static uint64_t
+now_us(void)
+{
+	static mach_timebase_info_data_t tb;
+	if (tb.denom == 0) {
+		mach_timebase_info(&tb);
+	}
+	return (mach_absolute_time() * tb.numer) / (tb.denom * 1000ULL);
+}
+
+static void
+fill_nv12_pattern(uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride,
+    uint32_t w, uint32_t h, uint32_t frame_idx)
+{
+	for (uint32_t r = 0; r < h; r++) {
+		uint8_t *row = y + (size_t)r * y_stride;
+		uint8_t base = (uint8_t)(16u + ((r + frame_idx * 7u) % 210u));
+		for (uint32_t c = 0; c < w; c++) {
+			row[c] = (uint8_t)(16u + (((c >> 2) + base) % 219u));
+		}
+	}
+	for (uint32_t r = 0; r < h / 2u; r++) {
+		uint8_t *row = uv + (size_t)r * uv_stride;
+		uint8_t cb = (uint8_t)(64u + ((r + frame_idx * 3u) % 128u));
+		uint8_t cr = (uint8_t)(192u - ((r + frame_idx * 5u) % 128u));
+		for (uint32_t c = 0; c < w; c += 2u) {
+			row[c] = cb;
+			row[c + 1u] = cr;
+		}
+	}
+}
+
+static bool
+annexb_has_start_code(const uint8_t *buf, uint32_t len)
+{
+	if (len < 5u) return false;
+	return (buf[0] == 0 && buf[1] == 0 && buf[2] == 0 && buf[3] == 1) ||
+	       (buf[0] == 0 && buf[1] == 0 && buf[2] == 1);
+}
+
+static int
+run_ioctl_case(int fd, const char *label, uint32_t codec, uint32_t w, uint32_t h,
+    uint32_t fps, uint32_t bitrate, uint32_t nframes)
+{
+	struct iris_session_params sp;
+	memset(&sp, 0, sizeof(sp));
+	sp.codec_type = codec;
+	sp.width = w;
+	sp.height = h;
+	sp.domain = IRIS_DOMAIN_ENCODER;
+	sp.fps = fps;
+	sp.bitrate_bps = bitrate;
+	sp.gop_frames = fps;
+	sp.rc_mode = IRIS_RC_MODE_VBR;
+
+	uint64_t t0 = now_us();
+	if (ioctl(fd, IRIS_IOC_OPEN_SESSION, &sp) != 0) {
+		printf("FAIL [%s]: OPEN_SESSION errno=%d\n", label, errno);
+		return 1;
+	}
+	uint64_t open_us = now_us() - t0;
+
+	size_t y_stride = (w + 63u) & ~63u;
+	size_t uv_stride = y_stride;
+	uint8_t *y_buf = (uint8_t *)malloc(y_stride * h);
+	uint8_t *uv_buf = (uint8_t *)malloc(uv_stride * (h / 2u));
+	uint32_t out_cap = 2u * 1024u * 1024u;
+	uint8_t *out_buf = (uint8_t *)malloc(out_cap);
+	if (!y_buf || !uv_buf || !out_buf) {
+		printf("FAIL [%s]: OOM\n", label);
+		free(y_buf); free(uv_buf); free(out_buf);
+		ioctl(fd, IRIS_IOC_CLOSE_SESSION, &sp.session_id);
+		return 1;
+	}
+
+	uint32_t emitted = 0, keyframes = 0, bad_sc = 0;
+	uint64_t total_bytes = 0, total_hw_us = 0, max_hw_us = 0;
+	uint64_t t_enc0 = now_us();
+	int fail = 0;
+
+	for (uint32_t i = 0; i < nframes; i++) {
+		fill_nv12_pattern(y_buf, y_stride, uv_buf, uv_stride, w, h, i);
+		struct iris_encode_frame ef;
+		memset(&ef, 0, sizeof(ef));
+		ef.session_id = sp.session_id;
+		ef.flags = (i == 0) ? IRIS_ENC_FLAG_FORCE_KEYFRAME : 0u;
+		ef.in_user_y = (uint64_t)(uintptr_t)y_buf;
+		ef.in_user_uv = (uint64_t)(uintptr_t)uv_buf;
+		ef.in_y_stride = (uint32_t)y_stride;
+		ef.in_uv_stride = (uint32_t)uv_stride;
+		ef.in_tag = (uint64_t)(i + 1u);
+		ef.out_user_addr = (uint64_t)(uintptr_t)out_buf;
+		ef.out_capacity = out_cap;
+
+		if (ioctl(fd, IRIS_IOC_ENCODE_FRAME, &ef) != 0) {
+			printf("FAIL [%s]: ENCODE_FRAME #%u errno=%d\n", label, i, errno);
+			fail = 1;
+			break;
+		}
+		if ((ef.flags & IRIS_ENC_OUT_ENCODED) != 0 && ef.out_len > 0) {
+			emitted++;
+			total_bytes += ef.out_len;
+			total_hw_us += ef.encode_us;
+			if (ef.encode_us > max_hw_us) max_hw_us = ef.encode_us;
+			if ((ef.flags & IRIS_ENC_OUT_KEYFRAME) != 0) keyframes++;
+			if (!annexb_has_start_code(out_buf, ef.out_len)) bad_sc++;
+		}
+	}
+
+	/* Drain remaining frames */
+	if (!fail) {
+		for (uint32_t d = 0; d < 16u; d++) {
+			struct iris_encode_frame ef;
+			memset(&ef, 0, sizeof(ef));
+			ef.session_id = sp.session_id;
+			ef.flags = IRIS_ENC_FLAG_DRAIN;
+			ef.out_user_addr = (uint64_t)(uintptr_t)out_buf;
+			ef.out_capacity = out_cap;
+			if (ioctl(fd, IRIS_IOC_ENCODE_FRAME, &ef) != 0) {
+				printf("FAIL [%s]: DRAIN #%u errno=%d\n", label, d, errno);
+				fail = 1;
+				break;
+			}
+			if ((ef.flags & IRIS_ENC_OUT_ENCODED) != 0 && ef.out_len > 0) {
+				emitted++;
+				total_bytes += ef.out_len;
+				total_hw_us += ef.encode_us;
+				if (ef.encode_us > max_hw_us) max_hw_us = ef.encode_us;
+				if ((ef.flags & IRIS_ENC_OUT_KEYFRAME) != 0) keyframes++;
+				if (!annexb_has_start_code(out_buf, ef.out_len)) bad_sc++;
+			}
+			if ((ef.flags & IRIS_ENC_OUT_EOS) != 0) {
+				break;
+			}
+		}
+	}
+	uint64_t wall_us = now_us() - t_enc0;
+
+	uint32_t sid = sp.session_id;
+	if (ioctl(fd, IRIS_IOC_CLOSE_SESSION, &sid) != 0) {
+		printf("FAIL [%s]: CLOSE_SESSION errno=%d\n", label, errno);
+		fail = 1;
+	}
+	free(y_buf); free(uv_buf); free(out_buf);
+
+	double avg_ms = emitted > 0 ? (double)total_hw_us / emitted / 1000.0 : 0.0;
+	double max_ms = (double)max_hw_us / 1000.0;
+	double fps_eff = wall_us > 0 ? (double)emitted * 1e6 / (double)wall_us : 0.0;
+	if (emitted < nframes || keyframes == 0 || bad_sc > 0) {
+		fail = 1;
+	}
+	printf("%s [%s]: sid=%u open=%.1fms frames=%u/%u kf=%u bytes=%llu bad_sc=%u "
+	    "hw_avg=%.2fms hw_max=%.2fms eff_fps=%.1f\n",
+	    fail ? "FAIL" : "PASS", label, sp.session_id,
+	    (double)open_us / 1000.0, emitted, nframes, keyframes,
+	    (unsigned long long)total_bytes, bad_sc, avg_ms, max_ms, fps_eff);
+	return fail;
+}
+
+struct vt_cb_state {
+	uint32_t frames;
+	uint32_t keyframes;
+	uint32_t errors;
+	OSStatus first_err;
+	uint64_t total_bytes;
+	bool     fmt_ok;
+};
+
+static void
+vt_output_cb(void *outputCallbackRefCon, void *sourceFrameRefCon, OSStatus status,
+    VTEncodeInfoFlags infoFlags, CMSampleBufferRef sampleBuffer)
+{
+	(void)sourceFrameRefCon;
+	(void)infoFlags;
+	struct vt_cb_state *st = (struct vt_cb_state *)outputCallbackRefCon;
+	if (status != noErr || sampleBuffer == NULL) {
+		if (st->errors == 0) {
+			st->first_err = status;
+		}
+		st->errors++;
+		return;
+	}
+	CMBlockBufferRef bb = CMSampleBufferGetDataBuffer(sampleBuffer);
+	size_t blen = bb != NULL ? CMBlockBufferGetDataLength(bb) : 0;
+	if (blen == 0) {
+		st->errors++;
+		return;
+	}
+	if (CMSampleBufferGetFormatDescription(sampleBuffer) != NULL) {
+		st->fmt_ok = true;
+	}
+	st->frames++;
+	st->total_bytes += blen;
+
+	CFArrayRef atts = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
+	bool not_sync = false;
+	if (atts != NULL && CFArrayGetCount(atts) > 0) {
+		CFDictionaryRef d = (CFDictionaryRef)CFArrayGetValueAtIndex(atts, 0);
+		CFBooleanRef ns = d != NULL ? CFDictionaryGetValue(d, kCMSampleAttachmentKey_NotSync) : NULL;
+		if (ns != NULL && CFBooleanGetValue(ns)) {
+			not_sync = true;
+		}
+	}
+	if (!not_sync) {
+		st->keyframes++;
+	}
+}
+
+static int
+run_vt_case(const char *label, CMVideoCodecType codec, int32_t w, int32_t h,
+    int32_t fps, int32_t bitrate, uint32_t nframes)
+{
+	struct vt_cb_state cb = { 0 };
+	VTCompressionSessionRef sess = NULL;
+
+	OSStatus st = VTCompressionSessionCreate(kCFAllocatorDefault, w, h, codec,
+	    NULL, NULL, kCFAllocatorDefault, vt_output_cb, &cb, &sess);
+	if (st != noErr || sess == NULL) {
+		printf("FAIL [VT %s]: Create failed (%d)\n", label, (int)st);
+		return 1;
+	}
+
+	CFBooleanRef using_hw = NULL;
+	(void)VTSessionCopyProperty(sess, CFSTR("UsingHardwareAcceleratedVideoEncoder"),
+	    kCFAllocatorDefault, &using_hw);
+	bool hw_flag = (using_hw != NULL && CFGetTypeID(using_hw) == CFBooleanGetTypeID() &&
+	    CFBooleanGetValue(using_hw));
+	if (using_hw) CFRelease(using_hw);
+
+	CFStringRef cf_eid = NULL;
+	char eid_buf[96] = "<none>";
+	(void)VTSessionCopyProperty(sess, CFSTR("EncoderID"), kCFAllocatorDefault, &cf_eid);
+	if (cf_eid != NULL && CFGetTypeID(cf_eid) == CFStringGetTypeID()) {
+		(void)CFStringGetCString(cf_eid, eid_buf, sizeof(eid_buf), kCFStringEncodingUTF8);
+	}
+	if (cf_eid) CFRelease(cf_eid);
+	if (!hw_flag && strstr(eid_buf, "iris") != NULL) {
+		hw_flag = true;
+	}
+
+	CFNumberRef cf_br = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &bitrate);
+	CFNumberRef cf_fps = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &fps);
+	(void)VTSessionSetProperty(sess, kVTCompressionPropertyKey_AverageBitRate, cf_br);
+	(void)VTSessionSetProperty(sess, kVTCompressionPropertyKey_ExpectedFrameRate, cf_fps);
+	(void)VTSessionSetProperty(sess, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
+	(void)VTSessionSetProperty(sess, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
+	CFRelease(cf_br);
+	CFRelease(cf_fps);
+
+	st = VTCompressionSessionPrepareToEncodeFrames(sess);
+	if (st != noErr) {
+		printf("FAIL [VT %s]: Prepare failed (%d)\n", label, (int)st);
+		VTCompressionSessionInvalidate(sess);
+		CFRelease(sess);
+		return 1;
+	}
+
+	CVPixelBufferRef pb = NULL;
+	CVReturn cvr = CVPixelBufferCreate(kCFAllocatorDefault, (size_t)w, (size_t)h,
+	    kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, NULL, &pb);
+	if (cvr != kCVReturnSuccess || pb == NULL) {
+		printf("FAIL [VT %s]: CVPixelBufferCreate failed (%d)\n", label, (int)cvr);
+		VTCompressionSessionInvalidate(sess);
+		CFRelease(sess);
+		return 1;
+	}
+
+	uint64_t t0 = now_us();
+	for (uint32_t i = 0; i < nframes; i++) {
+		CVPixelBufferLockBaseAddress(pb, 0);
+		fill_nv12_pattern(
+		    CVPixelBufferGetBaseAddressOfPlane(pb, 0), CVPixelBufferGetBytesPerRowOfPlane(pb, 0),
+		    CVPixelBufferGetBaseAddressOfPlane(pb, 1), CVPixelBufferGetBytesPerRowOfPlane(pb, 1),
+		    (uint32_t)w, (uint32_t)h, i);
+		CVPixelBufferUnlockBaseAddress(pb, 0);
+
+		CMTime pts = CMTimeMake((int64_t)i, fps);
+		CMTime dur = CMTimeMake(1, fps);
+		st = VTCompressionSessionEncodeFrame(sess, pb, pts, dur, NULL, NULL, NULL);
+		if (st != noErr) {
+			printf("FAIL [VT %s]: EncodeFrame #%u failed (%d)\n", label, i, (int)st);
+			cb.errors++;
+			break;
+		}
+	}
+	uint64_t t_drain0 = now_us();
+	st = VTCompressionSessionCompleteFrames(sess, kCMTimeInvalid);
+	uint64_t drain_us = now_us() - t_drain0;
+	uint64_t total_us = now_us() - t0;
+
+	CVPixelBufferRelease(pb);
+	VTCompressionSessionInvalidate(sess);
+	CFRelease(sess);
+
+	int fail = (st != noErr || cb.errors > 0 || cb.frames < nframes || cb.keyframes == 0 || !cb.fmt_ok || !hw_flag);
+	printf("%s [VT %s]: hw=%d eid=%s frames=%u/%u kf=%u bytes=%llu fmt=%d err=%u(st=%d) total=%.1fms drain=%.1fms fps=%.1f\n",
+	    fail ? "FAIL" : "PASS", label, hw_flag ? 1 : 0, eid_buf, cb.frames, nframes, cb.keyframes,
+	    (unsigned long long)cb.total_bytes, cb.fmt_ok ? 1 : 0, cb.errors, (int)cb.first_err,
+	    (double)total_us / 1000.0, (double)drain_us / 1000.0,
+	    total_us > 0 ? (double)cb.frames * 1e6 / (double)total_us : 0.0);
+	return fail;
+}
+
+static int
+run_gpu_isp_case(const char *label, uint32_t raw_w, uint32_t raw_h,
+    uint32_t out_w, uint32_t out_h, bool still)
+{
+	setenv("REDWOOD_GPU_ISP", "all", 1);
+	struct isp isp;
+	isp_init(&isp);
+	isp.wb[0] = 1.65f;
+	isp.wb[1] = 1.0f;
+	isp.wb[2] = 1.45f;
+	/* Keep isp.drc = 1.0f matching isp_init(&isp)'s gamma LUT for exact CPU/GPU parity */
+	isp.lsc.on = true;
+	for (int c = 0; c < 3; c++) {
+		for (int ly = 0; ly < LSC_H; ly++) {
+			for (int lx = 0; lx < LSC_W; lx++) {
+				float dx = ((float)lx - 8.0f) / 8.0f;
+				float dy = ((float)ly - 6.0f) / 6.0f;
+				isp.lsc.gain[c][ly][lx] = 1.0f + 0.35f * (dx * dx + dy * dy);
+			}
+		}
+	}
+
+	uint32_t raw_stride = ((raw_w * 5u / 4u) + 15u) & ~15u;
+	size_t raw_bytes = (size_t)raw_h * raw_stride;
+	uint8_t *raw = (uint8_t *)calloc(1, raw_bytes);
+	size_t y_stride = (out_w + 63u) & ~63u;
+	size_t uv_stride = y_stride;
+	size_t y_bytes = (size_t)out_h * y_stride;
+	size_t uv_bytes = (size_t)(out_h / 2u) * uv_stride;
+	uint8_t *gy = (uint8_t *)malloc(y_bytes);
+	uint8_t *guv = (uint8_t *)malloc(uv_bytes);
+	uint8_t *cy = (uint8_t *)malloc(y_bytes);
+	uint8_t *cuv = (uint8_t *)malloc(uv_bytes);
+	if (!raw || !gy || !guv || !cy || !cuv) {
+		printf("FAIL [GPU-ISP %s]: OOM\n", label);
+		free(raw); free(gy); free(guv); free(cy); free(cuv);
+		return 1;
+	}
+
+	/* Fill synthetic 10-bit Bayer gradient (black=64, signal 120..880) */
+	for (uint32_t r = 0; r < raw_h; r++) {
+		uint8_t *line = raw + (size_t)r * raw_stride;
+		for (uint32_t x = 0; x < raw_w; x += 4u) {
+			uint8_t *g = line + (size_t)(x >> 2) * 5u;
+			uint8_t lsb = 0;
+			for (uint32_t k = 0; k < 4u; k++) {
+				uint32_t v = 140u + (((x + k) * 500u) / raw_w) + ((r * 220u) / raw_h);
+				if (v > 980u) v = 980u;
+				g[k] = (uint8_t)(v >> 2);
+				lsb |= (uint8_t)((v & 3u) << (k * 2u));
+			}
+			g[4] = lsb;
+		}
+	}
+
+	struct redwood_camera_frame f;
+	memset(&f, 0, sizeof(f));
+	f.width = raw_w;
+	f.height = raw_h;
+	f.stride = raw_stride;
+	f.black = 64u;
+	f.bayer = 0u; /* RGGB */
+	f.gain = 2048u;
+	f.gain_unity = 1024u;
+
+	/* Warmup + measure GPU */
+	double gpu_ms = 0.0;
+	bool ok = isp_gpu_render_nv12(&isp, &f, raw, gy, y_stride, guv, uv_stride,
+	    out_w, out_h, true, still, &gpu_ms);
+	if (ok) {
+		ok = isp_gpu_render_nv12(&isp, &f, raw, gy, y_stride, guv, uv_stride,
+		    out_w, out_h, true, still, &gpu_ms);
+	}
+
+	/* Measure CPU single-call reference */
+	uint64_t ct0 = now_us();
+	if (still) {
+		isp_render_still_nv12(&isp, &f, raw, cy, y_stride, cuv, uv_stride,
+		    out_w, out_h, 0, out_h, true);
+		isp_enhance_still_nv12(&isp, &f, cy, y_stride, cuv, uv_stride, out_w, out_h, true);
+	} else {
+		isp_render_nv12(&isp, &f, raw, cy, y_stride, cuv, uv_stride,
+		    out_w, out_h, 0, out_h, true);
+	}
+	double cpu_ms = (double)(now_us() - ct0) / 1000.0;
+
+	double y_mae = 0.0, uv_mae = 0.0;
+	int y_max = 0, uv_max = 0;
+	if (ok) {
+		uint64_t ys = 0, uvs = 0;
+		for (uint32_t r = 2; r + 2 < out_h; r++) {
+			for (uint32_t x = 2; x + 2 < out_w; x++) {
+				int d = abs((int)gy[(size_t)r * y_stride + x] - (int)cy[(size_t)r * y_stride + x]);
+				ys += (uint64_t)d;
+				if (d > y_max) y_max = d;
+			}
+		}
+		for (uint32_t r = 2; r + 2 < out_h / 2u; r++) {
+			for (uint32_t x = 2; x + 2 < out_w; x++) {
+				int d = abs((int)guv[(size_t)r * uv_stride + x] - (int)cuv[(size_t)r * uv_stride + x]);
+				uvs += (uint64_t)d;
+				if (d > uv_max) uv_max = d;
+			}
+		}
+		y_mae = (double)ys / (double)((uint64_t)(out_h - 4u) * (out_w - 4u));
+		uv_mae = (double)uvs / (double)((uint64_t)(out_h / 2u - 4u) * (out_w - 4u));
+	}
+
+	free(raw); free(gy); free(guv); free(cy); free(cuv);
+	int fail = (!ok || y_mae > 3.0 || uv_mae > 3.0);
+	printf("%s [GPU-ISP %s]: ok=%d gpu=%.2fms cpu_1t=%.1fms speedup=%.1fx y_mae=%.2f(max=%d) uv_mae=%.2f(max=%d)\n",
+	    fail ? "FAIL" : "PASS", label, ok ? 1 : 0, gpu_ms, cpu_ms,
+	    gpu_ms > 0.01 ? cpu_ms / gpu_ms : 0.0, y_mae, y_max, uv_mae, uv_max);
+	return fail;
+}
+
+int
+main(int argc, char **argv)
+{
+	bool do_ioctl = true, do_vt = true, do_gpu = true;
+	if (argc > 1 && strcmp(argv[1], "--ioctl") == 0) { do_vt = false; do_gpu = false; }
+	if (argc > 1 && strcmp(argv[1], "--vt") == 0) { do_ioctl = false; do_gpu = false; }
+	if (argc > 1 && strcmp(argv[1], "--gpu-isp") == 0) { do_ioctl = false; do_vt = false; }
+
+	int failures = 0;
+
+	if (do_ioctl) {
+		int fd = open("/dev/redwood-iris", O_RDWR);
+		if (fd < 0) {
+			printf("FAIL: open /dev/redwood-iris errno=%d\n", errno);
+			return 1;
+		}
+		struct iris_device_info info;
+		memset(&info, 0, sizeof(info));
+		if (ioctl(fd, IRIS_IOC_GET_INFO, &info) != 0) {
+			printf("FAIL: IRIS_IOC_GET_INFO errno=%d\n", errno);
+			close(fd);
+			return 1;
+		}
+		printf("INFO: ver=%u flags=0x%x codecs=0x%x max=%ux%u fw=%uB\n",
+		    info.version, info.flags, info.codecs_mask,
+		    info.max_width, info.max_height, info.fw_size);
+		if ((info.flags & (IRIS_INFO_DEV_PRESENT | IRIS_INFO_FW_PRESENT | IRIS_INFO_ENCODER)) !=
+		    (IRIS_INFO_DEV_PRESENT | IRIS_INFO_FW_PRESENT | IRIS_INFO_ENCODER)) {
+			printf("FAIL: Iris encoder not ready (flags=0x%x)\n", info.flags);
+			close(fd);
+			return 1;
+		}
+		failures += run_ioctl_case(fd, "HEVC-1080p60", IRIS_CODEC_HEVC, 1920, 1080, 60, 18000000, 30);
+		failures += run_ioctl_case(fd, "HEVC-4K60",    IRIS_CODEC_HEVC, 3840, 2160, 60, 40000000, 20);
+		failures += run_ioctl_case(fd, "H264-1080p60", IRIS_CODEC_H264, 1920, 1080, 60, 20000000, 20);
+		close(fd);
+	}
+
+	if (do_vt) {
+		nx789j_register_iris_video_encoders();
+		failures += run_vt_case("HEVC-1080p60", kCMVideoCodecType_HEVC, 1920, 1080, 60, 18000000, 30);
+		failures += run_vt_case("HEVC-4K60",    kCMVideoCodecType_HEVC, 3840, 2160, 60, 40000000, 15);
+		failures += run_vt_case("H264-1080p60", kCMVideoCodecType_H264, 1920, 1080, 60, 20000000, 20);
+	}
+
+	if (do_gpu) {
+		failures += run_gpu_isp_case("Preview-1080p", 4096, 3072, 1920, 1080, false);
+		failures += run_gpu_isp_case("Still-12.2MP",  4096, 3072, 4032, 3024, true);
+		isp_gpu_shutdown();
+	}
+
+	printf("=== iris_enc_test DONE: %s (failures=%d) ===\n",
+	    failures == 0 ? "ALL PASS" : "FAILED", failures);
+	return failures == 0 ? 0 : 1;
+}
