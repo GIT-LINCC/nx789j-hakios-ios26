@@ -360,6 +360,8 @@ struct output {
 	CVPixelBufferRef held[HELD];
 	unsigned        held_next;
 	bool            said_pool;
+	struct isp_tnr  tnr;                    /* worker-owned 3DNR/spatial-NR scratch & history */
+	bool            tnr_reset;              /* set atomically by let_go(); consumed by worker */
 };
 
 static void let_go(struct output *out);
@@ -449,6 +451,8 @@ struct stream {
 	struct redwood_camera_profile profile;
 	CFStringRef     port;
 	bool            af_now;
+	bool            af_window_changed;
+	bool            af_lock_after;
 	bool            af_locked;
 	int64_t         focus_cmdid;
 	float           af_window[4];
@@ -967,6 +971,7 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		} else if (key_is(key, "AutoFocusNow") || key_is(key, "ContinuousAutoFocusNow") || key_is(key, "FocusNow") ||
 		    key_is(key, "PeakTrackingFocusNow")) {
 			s->af_locked = false;
+			s->af_lock_after = false;
 			s->af_now = true;
 			if (value != NULL && CFGetTypeID(value) == CFDictionaryGetTypeID()) {
 				CFTypeRef id = CFDictionaryGetValue((CFDictionaryRef)value, CFSTR("CommandID"));
@@ -975,6 +980,7 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 				    CFNumberGetValue(id, kCFNumberSInt64Type, &n)) {
 					s->focus_cmdid = n;
 				}
+				s->af_lock_after = dict_bool((CFDictionaryRef)value, CFSTR("LockAfterFocus"));
 			}
 		}
 		pthread_mutex_unlock(&s->lock);

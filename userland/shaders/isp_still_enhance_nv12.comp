@@ -65,33 +65,68 @@ int load_uv_ch(int cx, int cy, int ch) {
 
 uint enhance_y_px(int x, int y, int ymin, int ymax) {
     int c = load_y(x, y);
-    if (x <= 0 || x >= int(P.out_w) - 1 || y <= 0 || y >= int(P.out_h) - 1) {
-        return uint(c);
+    int yth = max(int(P.m2.w + 0.5), 10);
+    int n0 = load_y(x,     y - 1);
+    int s0 = load_y(x,     y + 1);
+    int w0 = load_y(x - 1, y);
+    int e0 = load_y(x + 1, y);
+    int nw = load_y(x - 1, y - 1);
+    int ne = load_y(x + 1, y - 1);
+    int sw = load_y(x - 1, y + 1);
+    int se = load_y(x + 1, y + 1);
+
+    int sum = c * 4;
+    int wsum = 4;
+    if (abs(n0 - c) <= yth) { sum += n0 * 2; wsum += 2; }
+    if (abs(s0 - c) <= yth) { sum += s0 * 2; wsum += 2; }
+    if (abs(w0 - c) <= yth) { sum += w0 * 2; wsum += 2; }
+    if (abs(e0 - c) <= yth) { sum += e0 * 2; wsum += 2; }
+    if (abs(nw - c) <= yth) { sum += nw;     wsum += 1; }
+    if (abs(ne - c) <= yth) { sum += ne;     wsum += 1; }
+    if (abs(sw - c) <= yth) { sum += sw;     wsum += 1; }
+    if (abs(se - c) <= yth) { sum += se;     wsum += 1; }
+    if (P.m1.w >= 6.0) {
+        int n2 = load_y(x,     y - 2);
+        int s2 = load_y(x,     y + 2);
+        int w2 = load_y(x - 2, y);
+        int e2 = load_y(x + 2, y);
+        if (abs(n2 - c) <= yth) { sum += n2; wsum += 1; }
+        if (abs(s2 - c) <= yth) { sum += s2; wsum += 1; }
+        if (abs(w2 - c) <= yth) { sum += w2; wsum += 1; }
+        if (abs(e2 - c) <= yth) { sum += e2; wsum += 1; }
     }
-    int blur = (4 * c
-        + 2 * (load_y(x, y - 1) + load_y(x, y + 1) + load_y(x - 1, y) + load_y(x + 1, y))
-        + (load_y(x - 1, y - 1) + load_y(x + 1, y - 1) + load_y(x - 1, y + 1) + load_y(x + 1, y + 1))
-        + 8) >> 4;
-    int diff = c - blur;
-    int adiff = abs(diff);
-    int delta;
-    if (adiff <= P.coring) {
-        int w = (P.coring - adiff) * P.dn_q8 / max(P.coring, 1);
-        delta = -(diff * w) >> 8;
-    } else {
-        int excess = (diff > 0) ? (diff - P.coring) : (diff + P.coring);
-        delta = clamp((excess * P.usm_q8) >> 8, -26, 26);
+    int ep = (sum + (wsum >> 1)) / wsum;
+    int dn_y = c + (((ep - c) * P.dn_q8) / 256);
+
+    int blur = (4 * c + 2 * (n0 + s0 + w0 + e0) + (nw + ne + sw + se) + 8) >> 4;
+    int detail = dn_y - blur;
+    int adet = abs(detail);
+    int out_y = dn_y;
+    if (adet > P.coring) {
+        int excess = (detail > 0) ? (detail - P.coring) : (detail + P.coring);
+        int boost = clamp((excess * P.usm_q8) / 256, -22, 22);
+        out_y = dn_y + boost;
     }
-    return uint(clamp(c + delta, ymin, ymax));
+    return uint(clamp(out_y, ymin, ymax));
+}
+
+int shadow_sat_q8(int yv, float eff_gain) {
+    if (eff_gain < 2.0) {
+        return 256;
+    }
+    int y_floor = (P.video_range != 0u) ? 18 : 2;
+    int knee_span = clamp(int(eff_gain * 1.6), 8, 46);
+    int shadow_knee = y_floor + knee_span;
+    if (yv >= shadow_knee) {
+        return 256;
+    }
+    int num = max(yv - y_floor, 0);
+    int min_sat = (eff_gain >= 12.0) ? 24 : 48;
+    return min_sat + ((256 - min_sat) * num * num) / (knee_span * knee_span);
 }
 
 uint enhance_uv_px(int ux, int uy, int ch) {
     int c = load_uv_ch(ux, uy, ch);
-    int cw = int(P.out_w >> 1u);
-    int ch_h = int(P.out_h >> 1u);
-    if (ux <= 0 || ux >= cw - 1 || uy <= 0 || uy >= ch_h - 1) {
-        return uint(c);
-    }
     int sum = c * 4;
     int wsum = 4;
     int n0 = load_uv_ch(ux,     uy - 1, ch);
@@ -102,15 +137,33 @@ uint enhance_uv_px(int ux, int uy, int ch) {
     int ne = load_uv_ch(ux + 1, uy - 1, ch);
     int sw = load_uv_ch(ux - 1, uy + 1, ch);
     int se = load_uv_ch(ux + 1, uy + 1, ch);
-    if (abs(n0 - c) <= P.cth) { sum += n0 * 2; wsum += 2; }
-    if (abs(s0 - c) <= P.cth) { sum += s0 * 2; wsum += 2; }
-    if (abs(w0 - c) <= P.cth) { sum += w0 * 2; wsum += 2; }
-    if (abs(e0 - c) <= P.cth) { sum += e0 * 2; wsum += 2; }
-    if (abs(nw - c) <= P.cth) { sum += nw;     wsum += 1; }
-    if (abs(ne - c) <= P.cth) { sum += ne;     wsum += 1; }
-    if (abs(sw - c) <= P.cth) { sum += sw;     wsum += 1; }
-    if (abs(se - c) <= P.cth) { sum += se;     wsum += 1; }
-    return uint((sum + (wsum >> 1)) / wsum);
+    if (abs(n0 - c) <= P.cth) { sum += n0 * 3; wsum += 3; }
+    if (abs(s0 - c) <= P.cth) { sum += s0 * 3; wsum += 3; }
+    if (abs(w0 - c) <= P.cth) { sum += w0 * 3; wsum += 3; }
+    if (abs(e0 - c) <= P.cth) { sum += e0 * 3; wsum += 3; }
+    if (abs(nw - c) <= P.cth) { sum += nw * 2; wsum += 2; }
+    if (abs(ne - c) <= P.cth) { sum += ne * 2; wsum += 2; }
+    if (abs(sw - c) <= P.cth) { sum += sw * 2; wsum += 2; }
+    if (abs(se - c) <= P.cth) { sum += se * 2; wsum += 2; }
+    if (P.m1.w >= 3.0) {
+        int n2 = load_uv_ch(ux,     uy - 2, ch);
+        int s2 = load_uv_ch(ux,     uy + 2, ch);
+        int w2 = load_uv_ch(ux - 2, uy,     ch);
+        int e2 = load_uv_ch(ux + 2, uy,     ch);
+        if (abs(n2 - c) <= P.cth) { sum += n2 * 2; wsum += 2; }
+        if (abs(s2 - c) <= P.cth) { sum += s2 * 2; wsum += 2; }
+        if (abs(w2 - c) <= P.cth) { sum += w2 * 2; wsum += 2; }
+        if (abs(e2 - c) <= P.cth) { sum += e2 * 2; wsum += 2; }
+    }
+    int val = (sum + (wsum >> 1)) / wsum;
+    int yv = (load_y(ux * 2, uy * 2) + load_y(ux * 2 + 1, uy * 2)) >> 1;
+    int sat = shadow_sat_q8(yv, P.m1.w);
+    if (sat < 256) {
+        val = 128 + (((val - 128) * sat) / 256);
+    }
+    int cmin = (P.video_range != 0u) ? 16 : 0;
+    int cmax = (P.video_range != 0u) ? 240 : 255;
+    return uint(clamp(val, cmin, cmax));
 }
 
 void main() {

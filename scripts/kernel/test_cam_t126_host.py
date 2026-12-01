@@ -144,22 +144,22 @@ main(void)
 	assert(sizeof(nx_ov50d40_mode1) / sizeof(nx_ov50d40_mode1[0]) == 116u);
 	assert(nx_ov16a1q_mode1[0].reg == 0x0103u && nx_ov16a1q_mode1[0].val == 0x01u);
 	assert(nx_ov50d40_init[0].reg == 0x0103u && nx_ov50d40_init[0].val == 0x01u);
-	assert(NX_DW9784_ADDR7 == 0x72u && NX_DW9784_INIT_CODE == 400u && NX_DW9784_SOFT_STEP == 32u);
+	assert(NX_DW9784_ADDR7 == 0x72u && NX_DW9784_INIT_CODE == 400u && NX_DW9784_SOFT_STEP == 64u);
 	assert(NX_DW9784_REG_OIS_GYRO_CFG == 0x71E4u && NX_DW9784_OIS_GYRO_VAL == 0x02EEu);
 	assert(NX_DW9784_OIS_ON == 0x0000u && NX_DW9784_OIS_CENTER_HOLD == 0x0001u);
 
-	/* 2. DW9784 soft-landing walk tests */
+	/* 2. DW9784 soft-landing walk tests (SOFT_STEP=64) */
 	uint32_t pos = 0;
 	unsigned s1 = simulate_vcm_walk(400u, 16u, &pos);
-	assert(pos == 16u && s1 == 12u);
+	assert(pos == 16u && s1 == 6u);
 	unsigned s2 = simulate_vcm_walk(16u, 900u, &pos);
-	assert(pos == 900u && s2 == 28u);
+	assert(pos == 900u && s2 == 14u);
 	unsigned s3 = simulate_vcm_walk(900u, 400u, &pos);
-	assert(pos == 400u && s3 == 16u);
+	assert(pos == 400u && s3 == 8u);
 	unsigned s4 = simulate_vcm_walk(400u, 5000u, &pos);
-	assert(pos == 1023u && s4 == 20u);
+	assert(pos == 1023u && s4 == 10u);
 	unsigned s5 = simulate_vcm_walk(1023u, 0u, &pos);
-	assert(pos == 0u && s5 == 32u);
+	assert(pos == 0u && s5 == 16u);
 
 	/* 2b. Step 42 (trial-131): bounded live VBI VCM walk (<= 10 steps/frame = <= 320 codes/frame) */
 	uint32_t vbi_pos = 61u;
@@ -173,8 +173,8 @@ main(void)
 		vbi_frames++;
 		assert(vbi_frames <= 4u);
 	}
-	assert(vbi_pos == 900u && vbi_frames == 3u);
-	/* Reverse large jump 900 -> 61 also converges in 3 bounded frames */
+	assert(vbi_pos == 900u && vbi_frames == 2u);
+	/* Reverse large jump 900 -> 61 also converges in 2 bounded frames */
 	vbi_frames = 0;
 	while (vbi_pos != 61u) {
 		uint32_t next_pos = vbi_pos;
@@ -185,7 +185,7 @@ main(void)
 		vbi_frames++;
 		assert(vbi_frames <= 4u);
 	}
-	assert(vbi_pos == 61u && vbi_frames == 3u);
+	assert(vbi_pos == 61u && vbi_frames == 2u);
 
 	/* 3. Per-sensor exposure clamping & OV50D40 << 1 encoding (incl. 12.5MP modes) */
 	struct sensor_lim lims[3] = {
@@ -338,7 +338,7 @@ main(void)
 					post_uv += du * du;
 				}
 			}
-			assert(post_y < pre_y * 0.85 && post_uv < pre_uv * 0.5);
+			assert(post_y < pre_y * 0.50 && post_uv < pre_uv * 0.30);
 			/* Base-ISO edge contrast boost check: step edge becomes crisper without clipping */
 			f.gain = 256u;
 			for (int r = 0; r < 64; r++) {
@@ -350,8 +350,165 @@ main(void)
 			isp_enhance_still_nv12(&isp, &f, ny, 64u, nuv, 64u, 64u, 64u, false);
 			assert(ny[32 * 64 + 31] < 80u && ny[32 * 64 + 32] > 170u);
 			assert(ny[32 * 64 + 31] >= 54u && ny[32 * 64 + 32] <= 196u); /* halo clamp <= 26 */
-			printf("  trial-133 enhance: high-ISO denoise (Y %.0f->%.0f, UV %.0f->%.0f) & base-ISO USM PASS\n",
+			printf("  trial-133/136 still enhance: high-ISO denoise (Y %.0f->%.0f, UV %.0f->%.0f) & base-ISO USM PASS\n",
 			    pre_y, post_y, pre_uv, post_uv);
+
+			/* trial-136: AE dark-scene gain/DRC cap + 3DNR/spatial preview NR + shadow chroma suppression + motion safety */
+			{
+				struct isp ae_isp;
+				struct isp_stats dark_st;
+				struct redwood_camera_command ae_cmd;
+				isp_init(&ae_isp);
+				memset(&dark_st, 0, sizeof(dark_st));
+				dark_st.key = 2.0;
+				dark_st.bright = 4.0;
+				dark_st.cells = 1000u;
+				f.exposure_lines = 12484u;
+				f.gain = 16320u;
+				f.frame_lines = 12500u;
+				ae_isp.digital = 1.0f;
+				(void)isp_ae(&ae_isp, &f, &dark_st, &ae_cmd);
+				assert(ae_isp.digital <= 1.26f); /* never 4.0x digital noise explosion */
+				assert(ae_isp.drc <= 1.25f);     /* dark-scene DRC tapered cleanly */
+
+				/* 4-frame high-ISO noisy preview sequence: check temporal+spatial SNR & zero motion ghosting */
+				struct isp_tnr tnr;
+				memset(&tnr, 0, sizeof(tnr));
+				f.gain = 4096u; /* 16x ISO 1600 */
+				ae_isp.digital = 1.0f;
+				uint8_t py[64 * 64], puv[64 * 32];
+				double first_y_var = 0.0, last_y_var = 0.0, first_uv_var = 0.0, last_uv_var = 0.0;
+				for (uint32_t fr = 0; fr < 4u; fr++) {
+					for (int r = 0; r < 64; r++) {
+						for (int x = 0; x < 64; x++) {
+							int n = (int)(((fr * 31u + (uint32_t)r * 17u + (uint32_t)x * 13u) % 21u)) - 10;
+							int v = 100 + n;
+							if (fr == 3u && r >= 20 && r < 40 && x >= 20 && x < 40) {
+								v = 210; /* sudden moving bright object on frame 4 */
+							}
+							py[r * 64 + x] = (uint8_t)v;
+						}
+					}
+					for (int k = 0; k < 64 * 32; k++) {
+						int n = (int)(((fr * 29u + (uint32_t)k * 19u) % 25u)) - 12;
+						puv[k] = (uint8_t)(128 + n);
+					}
+					if (fr == 0u) {
+						for (int r = 4; r < 60; r++)
+							for (int x = 4; x < 60; x++) {
+								double d = (double)py[r * 64 + x] - 100.0;
+								first_y_var += d * d;
+							}
+						for (int r = 2; r < 30; r++)
+							for (int x = 4; x < 60; x++) {
+								double d = (double)puv[r * 64 + x] - 128.0;
+								first_uv_var += d * d;
+							}
+					}
+					isp_enhance_preview_nv12(&tnr, &ae_isp, &f, py, 64u, puv, 64u, 64u, 64u, false);
+					if (fr == 2u) {
+						for (int r = 4; r < 60; r++)
+							for (int x = 4; x < 60; x++) {
+								double d = (double)py[r * 64 + x] - 100.0;
+								last_y_var += d * d;
+							}
+						for (int r = 2; r < 30; r++)
+							for (int x = 4; x < 60; x++) {
+								double d = (double)puv[r * 64 + x] - 128.0;
+								last_uv_var += d * d;
+							}
+					}
+				}
+				assert(last_y_var < first_y_var * 0.20);
+				assert(last_uv_var < first_uv_var * 0.15);
+				/* Zero ghosting on frame 4 sudden bright moving object */
+				assert(py[30 * 64 + 30] >= 195u);
+
+				/* Localized low-contrast moving hand + colored patch: zero luma or chroma ghost trail! */
+				isp_tnr_reset(&tnr);
+				for (int y = 0; y < 64; y++) {
+					for (int x = 0; x < 64; x++) {
+						py[y * 64 + x] = (x >= 20 && x < 44 && y >= 20 && y < 44) ? 58u : 30u;
+					}
+				}
+				for (int y = 0; y < 32; y++) {
+					for (int x = 0; x < 32; x++) {
+						bool in_box = (x >= 10 && x < 22 && y >= 10 && y < 22);
+						puv[y * 64 + x * 2]     = in_box ? 162u : 128u;
+						puv[y * 64 + x * 2 + 1] = in_box ? 96u  : 128u;
+					}
+				}
+				isp_enhance_preview_nv12(&tnr, &ae_isp, &f, py, 64u, puv, 64u, 64u, 64u, false);
+				/* Move low-contrast (+28 LSB) colored object away: vacated center must snap to bg (30, 128, 128) */
+				memset(py, 30, sizeof(py));
+				memset(puv, 128, sizeof(puv));
+				isp_enhance_preview_nv12(&tnr, &ae_isp, &f, py, 64u, puv, 64u, 64u, 64u, false);
+				assert(abs((int)py[32 * 64 + 32] - 30) <= 4);
+				assert(abs((int)puv[16 * 64 + 32] - 128) <= 3);
+				assert(abs((int)puv[16 * 64 + 33] - 128) <= 3);
+
+				/* Global camera shake / pan: shifting patterned scene by 6px must bypass TNR (zero double-image) */
+				isp_tnr_reset(&tnr);
+				for (int y = 0; y < 64; y++) {
+					for (int x = 0; x < 64; x++) {
+						py[y * 64 + x] = (((x / 8) ^ (y / 8)) & 1) ? 110u : 70u;
+					}
+				}
+				memset(puv, 128, sizeof(puv));
+				isp_enhance_preview_nv12(&tnr, &ae_isp, &f, py, 64u, puv, 64u, 64u, 64u, false);
+				for (int y = 0; y < 64; y++) {
+					for (int x = 0; x < 64; x++) {
+						py[y * 64 + x] = ((((x + 4) / 8) ^ (y / 8)) & 1) ? 110u : 70u;
+					}
+				}
+				isp_enhance_preview_nv12(&tnr, &ae_isp, &f, py, 64u, puv, 64u, 64u, 64u, false);
+				assert(tnr.motion_boost_q8 >= 200u);
+
+				/* AF moving lens bypass check */
+				tnr.af_moving = true;
+				isp_tnr_estimate_motion(&tnr, &ae_isp, &f, py, 64u);
+				assert(tnr.motion_boost_q8 == 256u);
+				tnr.af_moving = false;
+
+				/* Dark-floor purple-cast chroma suppression check */
+				isp_tnr_reset(&tnr);
+				memset(py, 8, sizeof(py));
+				for (int k = 0; k < 64 * 32; k += 2) {
+					puv[k] = 152u;     /* strong blue/magenta cast */
+					puv[k + 1] = 156u; /* strong red/magenta cast */
+				}
+				isp_enhance_preview_nv12(&tnr, &ae_isp, &f, py, 64u, puv, 64u, 64u, 64u, false);
+				assert(abs((int)puv[16 * 64 + 32] - 128) <= 8);
+				assert(abs((int)puv[16 * 64 + 33] - 128) <= 8);
+
+				/* Resolution switch + 4K spatial-only (zero prev_y/prev_uv -> zero Jetsam) + destroy ASan safety */
+				uint8_t py2[96 * 64], puv2[96 * 32];
+				memset(py2, 120, sizeof(py2));
+				memset(puv2, 128, sizeof(puv2));
+				isp_enhance_preview_nv12(&tnr, &ae_isp, &f, py2, 96u, puv2, 96u, 96u, 64u, true);
+				assert(tnr.tnr_enabled && tnr.prev_y != NULL && tnr.prev_uv != NULL);
+
+				assert(isp_tnr_prepare(&tnr, &ae_isp, &f, 3840u, 2160u));
+				assert(!tnr.tnr_enabled && tnr.cur_y != NULL && tnr.cur_uv != NULL && tnr.prev_y == NULL && tnr.prev_uv == NULL);
+				memset(tnr.cur_y, 8, 3840u * 16u);
+				for (size_t k = 0; k < 3840u * 8u; k += 2u) {
+					tnr.cur_uv[k] = 152u;
+					tnr.cur_uv[k + 1u] = 156u;
+				}
+				uint8_t *out4k_y = malloc(3840u * 16u);
+				uint8_t *out4k_uv = malloc(3840u * 8u);
+				assert(out4k_y != NULL && out4k_uv != NULL);
+				isp_denoise_preview_slice(&tnr, &ae_isp, &f, out4k_y, 3840u, out4k_uv, 3840u, 0u, 16u, false);
+				assert(abs((int)out4k_uv[4 * 3840 + 1920] - 128) <= 8);
+				assert(abs((int)out4k_uv[4 * 3840 + 1921] - 128) <= 8);
+				free(out4k_y);
+				free(out4k_uv);
+
+				isp_tnr_destroy(&tnr);
+				isp_destroy(&ae_isp);
+				printf("  trial-136 preview 3DNR+spatial NR + 4K spatial-only: Y var %.0f->%.0f, UV var %.0f->%.0f, dark cast & motion PASS\n",
+				    first_y_var, last_y_var, first_uv_var, last_uv_var);
+			}
 		}
 
 		free(ybuf);
@@ -664,6 +821,31 @@ def main():
     ):
         assert needle in inj_src, f"missing trial-134 invariant in inject_torch26.c: {needle}"
     print("  trial-134 source invariants PASS")
+
+    # 9. Step 45 (trial-136) Android-parity Rear Portrait + Mode 4 full-res Slo-Mo + 3DNR/Spatial NR invariants
+    for needle in (
+        "OV50E40-1080p60-M4",
+        "OV50E40-1080p120-M4",
+        "OV50E40-1080p240-M4",
+        "nx_spec_wide_1080p120_sub",
+        "cam_hfr_sub",
+        "sof_crossed",
+        "eof_wait_us",
+    ):
+        assert needle in cam_src, f"missing trial-136 invariant in hakios_dada_camera.c: {needle}"
+    for needle in (
+        "_backPortraitModeSupported",
+        "_backSingleCameraPortraitModeSupported",
+        "isBackPortraitModeSupported",
+        "isPortraitModeSupportedForDevicePosition:",
+        "is_unsafe_portrait_ivar",
+    ):
+        assert needle in inj_src, f"missing trial-136 Rear Portrait invariant in inject_torch26.c: {needle}"
+    for needle in ("isp_tnr_prepare", "isp_tnr_estimate_motion", "isp_tnr_apply_slice", "isp_denoise_preview_slice", "isp_tnr_destroy", "AF_HILL", "AF_WAIT_AE", "already sharp"):
+        assert needle in stream_src, f"missing trial-136/137 preview 3DNR/AF invariant in camera_device_stream.inc: {needle}"
+    for needle in ("isp_shadow_sat_q8", "isp_tnr_estimate_motion", "isp_enhance_preview_nv12", "isp_bilat_usm_y_scalar"):
+        assert needle in isp_src, f"missing trial-136/137 ISP NR invariant in camera_isp.c: {needle}"
+    print("  trial-136 Android-parity Portrait + Mode4 Slo-Mo + 3DNR invariants PASS")
 
 
 if __name__ == "__main__":

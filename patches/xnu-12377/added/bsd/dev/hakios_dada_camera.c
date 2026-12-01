@@ -6132,9 +6132,58 @@ static const struct nx_live_sensor_spec nx_spec_wide_4k60 = {
 };
 
 static const struct nx_live_sensor_spec nx_spec_wide_1080p60 = {
-	.sensor = 1u, .name = "OV50E40-1080p60",
+	.sensor = 1u, .name = "OV50E40-1080p60-M4",
+	.width = 3840u, .height = 2160u, .stride = 4800u, .frame_bytes = 10368000u,
+	.bayer = 0u, .black = 64u, .line_ns = 3160u, /* stock mode 4 @ 60.00fps 3840x2160 -> exact 1:1 1920x1080 2x2 supersampled */
+	.gain_unity = 256u, .gain_max = 16320u,
+	.fll_min = 5274u, .fll_max = 65534u, .margin = 16u, .fps_milli = 60000u,
+	.init_vts = 5274u, .init_exp = 2636u, .init_gain = 768u,
+	.phy_idx = 2u, .is_cphy = true, .lane_en = 0x2au, .enable_skew = false,
+	.settle_default = 28u, .rx_cfg0 = S3B2_CSID_RX_CFG0_CSIPHY2_3TRIO,
+	.mclk_idx = 2u, .mclk_rcg = S2_MCLK2_RCG, .mclk_cbcr = S2_MCLK2_CBCR,
+	.gpio_mclk = NX_S0_GPIO_MCLK, .gpio_rst = NX_S0_GPIO_RESET,
+	.bus_name = "CCI0-M1", .gpio_sda = NX_S0_GPIO_SDA, .gpio_scl = NX_S0_GPIO_SCL,
+	.addr7 = NX_S0_I2C_ADDR7, .id_reg = NX_S0_ID_REG, .id_expected = NX_S0_ID_EXPECTED,
+	.tbl_id = 4u, .vbi_vcm_steps = 4u,
+};
+
+static const struct nx_live_sensor_spec nx_spec_wide_1080p120 = {
+	.sensor = 1u, .name = "OV50E40-1080p120-M4",
+	.width = 3840u, .height = 2160u, .stride = 4800u, .frame_bytes = 10368000u,
+	.bayer = 0u, .black = 64u, .line_ns = 3160u, /* stock mode 4 native 3840x2160@120.05fps -> 1:1 1920x1080 crisp Slo-Mo */
+	.gain_unity = 256u, .gain_max = 16320u,
+	.fll_min = 2636u, .fll_max = 65534u, .margin = 16u, .fps_milli = 120050u,
+	.init_vts = 2636u, .init_exp = 1318u, .init_gain = 768u,
+	.phy_idx = 2u, .is_cphy = true, .lane_en = 0x2au, .enable_skew = false,
+	.settle_default = 28u, .rx_cfg0 = S3B2_CSID_RX_CFG0_CSIPHY2_3TRIO,
+	.mclk_idx = 2u, .mclk_rcg = S2_MCLK2_RCG, .mclk_cbcr = S2_MCLK2_CBCR,
+	.gpio_mclk = NX_S0_GPIO_MCLK, .gpio_rst = NX_S0_GPIO_RESET,
+	.bus_name = "CCI0-M1", .gpio_sda = NX_S0_GPIO_SDA, .gpio_scl = NX_S0_GPIO_SCL,
+	.addr7 = NX_S0_I2C_ADDR7, .id_reg = NX_S0_ID_REG, .id_expected = NX_S0_ID_EXPECTED,
+	.tbl_id = 4u, .vbi_vcm_steps = 2u,
+};
+
+static const struct nx_live_sensor_spec nx_spec_wide_1080p240 = {
+	.sensor = 1u, .name = "OV50E40-1080p240-M4",
+	.width = 3840u, .height = 2160u, .stride = 4800u, .frame_bytes = 10368000u,
+	.bayer = 0u, .black = 64u, .line_ns = 3160u, /* stock mode 4 native 3840x2160@120.05fps sustained crisp Slo-Mo */
+	.gain_unity = 256u, .gain_max = 16320u,
+	.fll_min = 2636u, .fll_max = 65534u, .margin = 16u, .fps_milli = 120050u,
+	.init_vts = 2636u, .init_exp = 1318u, .init_gain = 768u,
+	.phy_idx = 2u, .is_cphy = true, .lane_en = 0x2au, .enable_skew = false,
+	.settle_default = 28u, .rx_cfg0 = S3B2_CSID_RX_CFG0_CSIPHY2_3TRIO,
+	.mclk_idx = 2u, .mclk_rcg = S2_MCLK2_RCG, .mclk_cbcr = S2_MCLK2_CBCR,
+	.gpio_mclk = NX_S0_GPIO_MCLK, .gpio_rst = NX_S0_GPIO_RESET,
+	.bus_name = "CCI0-M1", .gpio_sda = NX_S0_GPIO_SDA, .gpio_scl = NX_S0_GPIO_SCL,
+	.addr7 = NX_S0_I2C_ADDR7, .id_reg = NX_S0_ID_REG, .id_expected = NX_S0_ID_EXPECTED,
+	.tbl_id = 4u, .vbi_vcm_steps = 2u,
+};
+
+/* Optional boot-arg cam_hfr_sub=1 fallback: stock mode 7 (1920x1080 4x4 V-subsampled) */
+static const struct nx_live_sensor_spec nx_spec_wide_1080p60_sub = {
+	.sensor = 1u, .name = "OV50E40-1080p60-M7",
 	.width = 1920u, .height = 1080u, .stride = 2400u, .frame_bytes = 2592000u,
-	.bayer = 0u, .black = 64u, .line_ns = 3161u, /* stock mode 7 @ 60.00fps RGGB */
+	.bayer = 0u, .black = 64u, .line_ns = 3161u,
 	.gain_unity = 256u, .gain_max = 16320u,
 	.fll_min = 5272u, .fll_max = 65534u, .margin = 16u, .fps_milli = 60008u,
 	.init_vts = 5272u, .init_exp = 2636u, .init_gain = 768u,
@@ -6147,26 +6196,10 @@ static const struct nx_live_sensor_spec nx_spec_wide_1080p60 = {
 	.tbl_id = 7u, .vbi_vcm_steps = 6u,
 };
 
-static const struct nx_live_sensor_spec nx_spec_wide_1080p120 = {
-	.sensor = 1u, .name = "OV50E40-1080p120",
+static const struct nx_live_sensor_spec nx_spec_wide_1080p120_sub = {
+	.sensor = 1u, .name = "OV50E40-1080p120-M7",
 	.width = 1920u, .height = 1080u, .stride = 2400u, .frame_bytes = 2592000u,
-	.bayer = 0u, .black = 64u, .line_ns = 3161u, /* stock mode 7 @ 120.00fps Slo-Mo RGGB */
-	.gain_unity = 256u, .gain_max = 16320u,
-	.fll_min = 2636u, .fll_max = 65534u, .margin = 16u, .fps_milli = 120015u,
-	.init_vts = 2636u, .init_exp = 1318u, .init_gain = 768u,
-	.phy_idx = 2u, .is_cphy = true, .lane_en = 0x2au, .enable_skew = false,
-	.settle_default = 28u, .rx_cfg0 = S3B2_CSID_RX_CFG0_CSIPHY2_3TRIO,
-	.mclk_idx = 2u, .mclk_rcg = S2_MCLK2_RCG, .mclk_cbcr = S2_MCLK2_CBCR,
-	.gpio_mclk = NX_S0_GPIO_MCLK, .gpio_rst = NX_S0_GPIO_RESET,
-	.bus_name = "CCI0-M1", .gpio_sda = NX_S0_GPIO_SDA, .gpio_scl = NX_S0_GPIO_SCL,
-	.addr7 = NX_S0_I2C_ADDR7, .id_reg = NX_S0_ID_REG, .id_expected = NX_S0_ID_EXPECTED,
-	.tbl_id = 7u, .vbi_vcm_steps = 2u,
-};
-
-static const struct nx_live_sensor_spec nx_spec_wide_1080p240 = {
-	.sensor = 1u, .name = "OV50E40-1080p240",
-	.width = 1920u, .height = 1080u, .stride = 2400u, .frame_bytes = 2592000u,
-	.bayer = 0u, .black = 64u, .line_ns = 3161u, /* stock mode 7 @ 120.02fps sustained Slo-Mo RGGB (8.33ms > 5.8ms soft-ISP) */
+	.bayer = 0u, .black = 64u, .line_ns = 3161u,
 	.gain_unity = 256u, .gain_max = 16320u,
 	.fll_min = 2636u, .fll_max = 65534u, .margin = 16u, .fps_milli = 120015u,
 	.init_vts = 2636u, .init_exp = 1318u, .init_gain = 768u,
@@ -6283,6 +6316,7 @@ static thread_call_t nx_live_wdog;
 static uint32_t nx_live_mode;
 static uint32_t nx_live_wide_720p;
 static uint32_t nx_live_wide_1080p;
+static uint32_t nx_live_hfr_sub;
 static uint32_t nx_live_uw_4k16x9;
 static uint32_t nx_live_af_enable = 1u;
 static uint32_t nx_live_ois_enable = 1u;
@@ -6422,16 +6456,16 @@ nx_live_spec_for_mode(uint32_t sensor, uint32_t mode)
 		return (nx_live_uw_4k16x9 != 0u) ? &nx_spec_ultra : &nx_spec_ultra_12mp;
 	default:
 		if (m == 240u) {
-			return &nx_spec_wide_1080p240;
+			return (nx_live_hfr_sub != 0u) ? &nx_spec_wide_1080p120_sub : &nx_spec_wide_1080p240;
 		}
 		if (m == 120u) {
-			return &nx_spec_wide_1080p120;
+			return (nx_live_hfr_sub != 0u) ? &nx_spec_wide_1080p120_sub : &nx_spec_wide_1080p120;
 		}
 		if (m == 4060u) {
 			return &nx_spec_wide_4k60;
 		}
 		if (m == 60u) {
-			return &nx_spec_wide_1080p60;
+			return (nx_live_hfr_sub != 0u) ? &nx_spec_wide_1080p60_sub : &nx_spec_wide_1080p60;
 		}
 		if (nx_live_wide_720p != 0u) {
 			return &nx_spec_wide_720p;
@@ -7832,7 +7866,18 @@ nx_live_capture_one_locked(void)
 	uint32_t sof = 0u, last_rearm_sof = 0u, rearm_cnt = 0u;
 	uint32_t acc_top = 0u, acc_rx = 0u, acc_rdi = 0u;
 	uint32_t soft_rec_cnt = 0u;
-	uint32_t readout_us = (uint32_t)(((uint64_t)sp->height * sp->line_ns) / 1000ULL) + 1000u;
+	uint32_t cur_vts = nx_live_active_vts ? nx_live_active_vts : sp->init_vts;
+	uint32_t vbi_lines = (cur_vts > sp->height) ? (cur_vts - sp->height) : 0u;
+	uint32_t vbi_us = (uint32_t)(((uint64_t)vbi_lines * sp->line_ns) / 1000ULL);
+	uint32_t eof_wait_us = (vbi_us >= 800u) ? (vbi_us / 2u) : 400u;
+	if (eof_wait_us > 3000u) {
+		eof_wait_us = 3000u;
+	}
+	uint32_t readout_pad_us = (vbi_us >= 900u) ? (vbi_us / 3u) : 300u;
+	if (readout_pad_us > 1000u) {
+		readout_pad_us = 1000u;
+	}
+	uint32_t readout_us = (uint32_t)(((uint64_t)sp->height * sp->line_ns) / 1000ULL) + readout_pad_us;
 	if (readout_us < 2500u) {
 		readout_us = 2500u;
 	}
@@ -7986,24 +8031,35 @@ nx_live_capture_one_locked(void)
 				}
 			}
 
-			if (rearm_cnt < 4u && sof >= 1u && (sof - last_rearm_sof) >= 1u &&
+			if (rearm_cnt < 4u && sof >= 1u && (sof - last_rearm_sof) >= 2u &&
 			    (rdi_irq & S3_CSID_RDI0_IRQ_EOF) != 0u) {
-				/* Wait up to 3 ms for 15 MiB 12.5MP AXI writeback drain under GPU/HEVC load
-				 * before concluding that this frame missed BUF_DONE. */
+				/* Wait up to min(3 ms, VBI/2) for AXI writeback drain without ever crossing
+				 * the next frame's SOF (at 120fps VBI is only 1.5ms: crossing SOF pops our
+				 * FIFO entry into active DMA so re-arming would double-push -> fifo=1 EIO). */
 				bool buf_done_late = false;
-				for (unsigned w = 0u; w < 30u; w++) {
+				bool sof_crossed = false;
+				unsigned wait_steps = eof_wait_us / 100u;
+				for (unsigned w = 0u; w < wait_steps; w++) {
 					s3_spin_us(100u);
 					if ((rd(s3_csid_va + S3_CSID_BUF_DONE_IRQ_STATUS) &
 					    S3_CSID_BUF_DONE_RDI0) != 0u) {
 						buf_done_late = true;
 						break;
 					}
+					if ((rd(s3_csid_va + S3_CSID_RDI0_IRQ_STATUS) &
+					    S3_CSID_RDI0_IRQ_SOF) != 0u) {
+						sof_crossed = true;
+						break;
+					}
 				}
-				if (buf_done_late) {
+				if (buf_done_late || sof_crossed) {
 					continue;
 				}
 				uint32_t fifo_now = rd(s3_vfe_va + S3_VFE_BUS_WM0_FIFO_COUNT);
-				if (fifo_now == 0u && sof >= 2u) {
+				if ((rd(s3_csid_va + S3_CSID_RDI0_IRQ_STATUS) & S3_CSID_RDI0_IRQ_SOF) != 0u) {
+					continue;
+				}
+				if (fifo_now == 0u) {
 					nx_live_arm_slot(nx_live_pa[nx_live_writing_slot]);
 					last_rearm_sof = sof;
 					rearm_cnt++;
@@ -8012,7 +8068,7 @@ nx_live_capture_one_locked(void)
 						say("live: %s VBI in-place RUP|AUP re-arm #%u (seq=%llu sof=%u fifo=0)\n",
 						    sp->name, nx_live_rearms, (unsigned long long)prev_seq, sof);
 					}
-				} else if (fifo_now != 0u && (sof - last_rearm_sof) >= 2u) {
+				} else {
 					wr(s3_csid_va + S3_CSID_LITE_RUP_AUP_CMD,
 					    S3_CSID_LITE_RUP_RDI0 | S3_CSID_LITE_AUP_RDI0);
 					last_rearm_sof = sof;
@@ -8026,7 +8082,8 @@ nx_live_capture_one_locked(void)
 			} else if (rearm_cnt < 4u && (sof - last_rearm_sof) >= 2u) {
 				us(readout_us);
 				uint32_t buf_now = rd(s3_csid_va + S3_CSID_BUF_DONE_IRQ_STATUS);
-				if ((buf_now & S3_CSID_BUF_DONE_RDI0) != 0u) {
+				if ((buf_now & S3_CSID_BUF_DONE_RDI0) != 0u ||
+				    (rd(s3_csid_va + S3_CSID_RDI0_IRQ_STATUS) & S3_CSID_RDI0_IRQ_SOF) != 0u) {
 					continue;
 				}
 				uint32_t fifo_now = rd(s3_vfe_va + S3_VFE_BUS_WM0_FIFO_COUNT);
@@ -8337,6 +8394,7 @@ nx_live_register(void)
 {
 	(void)PE_parse_boot_argn("cam_wide_720p", &nx_live_wide_720p, sizeof(nx_live_wide_720p));
 	(void)PE_parse_boot_argn("cam_wide_1080p", &nx_live_wide_1080p, sizeof(nx_live_wide_1080p));
+	(void)PE_parse_boot_argn("cam_hfr_sub", &nx_live_hfr_sub, sizeof(nx_live_hfr_sub));
 	(void)PE_parse_boot_argn("cam_uw_4k16x9", &nx_live_uw_4k16x9, sizeof(nx_live_uw_4k16x9));
 	(void)PE_parse_boot_argn("cam_af", &nx_live_af_enable, sizeof(nx_live_af_enable));
 	(void)PE_parse_boot_argn("cam_ois", &nx_live_ois_enable, sizeof(nx_live_ois_enable));

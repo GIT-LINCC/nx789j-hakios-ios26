@@ -30,8 +30,8 @@ struct nx_cam_reg16 {
 #define NX_DW9784_REG_VCM_DAC           0xD013u /* 10-bit VCM DAC code 0..1023 */
 #define NX_DW9784_INIT_CODE             400u    /* Factory actuatorDriver initialCode = 400 (0x0190) */
 #define NX_DW9784_MAX_CODE              1023u
-#define NX_DW9784_SOFT_STEP             32u     /* Max DAC delta per soft-landing step */
-#define NX_DW9784_STEP_US               500u    /* Settling interval between soft-landing steps */
+#define NX_DW9784_SOFT_STEP             64u     /* Max DAC delta per closed-loop DSP soft-landing step */
+#define NX_DW9784_STEP_US               300u    /* Settling interval between soft-landing steps */
 
 /* OV50E40_ASTON mode 1: 4096x3072 RAW10 3-trio C-PHY (llp=400, fll=6250@30.00fps, 12.5MP 100% 4:3 FOV) */
 static const struct nx_cam_reg16 nx_ov50e40_mode1[352] = {

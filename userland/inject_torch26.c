@@ -1550,7 +1550,75 @@ comp_node_prepare(id self, SEL selector)
  *   (HEVC_Main10 -> HEVC_Main_AutoLevel 8-bit SDR) transparently.
  */
 static IMP original_cam_caps;
+static IMP original_portrait_for_pos;
+static IMP original_supported_mode_dev;
 static bool cam_ui_caps_done;
+
+static bool
+str_contains_ci(const char *hay, const char *needle)
+{
+	if (hay == NULL || needle == NULL || needle[0] == '\0') {
+		return false;
+	}
+	for (const char *h = hay; *h != '\0'; h++) {
+		const char *a = h, *b = needle;
+		while (*a != '\0' && *b != '\0') {
+			char ca = (*a >= 'A' && *a <= 'Z') ? (char)(*a + 32) : *a;
+			char cb = (*b >= 'A' && *b <= 'Z') ? (char)(*b + 32) : *b;
+			if (ca != cb) {
+				break;
+			}
+			a++;
+			b++;
+		}
+		if (*b == '\0') {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool
+is_unsafe_portrait_ivar(const char *name)
+{
+	static const char *const deny[] = {
+		"Dual", "Triple", "Quadra", "Telephoto", "SuperWide", "UltraWide",
+		"LiDAR", "TrueDepth", "Pearl", "Stereo", "Spatial", "SmartFraming",
+		"Macro", "Depth", "Zoom", "Split", "Matte", "AutoMacro",
+	};
+	for (size_t i = 0; i < sizeof(deny) / sizeof(deny[0]); i++) {
+		if (str_contains_ci(name, deny[i])) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool
+cam_ret_true(__unused id self, __unused SEL _cmd)
+{
+	return true;
+}
+
+static bool
+hook_portrait_for_pos(id self, SEL _cmd, long pos)
+{
+	if (pos == 0) {
+		return true;
+	}
+	return original_portrait_for_pos != NULL ?
+	    ((bool (*)(id, SEL, long))original_portrait_for_pos)(self, _cmd, pos) : false;
+}
+
+static bool
+hook_supported_mode_dev(id self, SEL _cmd, long mode, long dev)
+{
+	if (mode == 6 && dev == 0) {
+		return true;
+	}
+	return original_supported_mode_dev != NULL ?
+	    ((bool (*)(id, SEL, long, long))original_supported_mode_dev)(self, _cmd, mode, dev) : false;
+}
 
 static void
 set_bool_ivar(id obj, const char *ivar_name, bool value)
@@ -1575,19 +1643,118 @@ hook_cam_capabilities(id cls, SEL selector)
 	static bool patched;
 	if (caps != nil && !patched) {
 		patched = true;
+		Class cap_cls = object_getClass(caps);
 		int b_cin = get_bool_ivar(caps, "_backCinematicModeSupported");
 		int f_cin = get_bool_ivar(caps, "_frontCinematicModeSupported");
 		int b4k60 = get_bool_ivar(caps, "_back4k60VideoSupported");
 		int b120 = get_bool_ivar(caps, "_back1080p120Supported");
 		int b240 = get_bool_ivar(caps, "_back1080p240Supported");
+		int b_port = get_bool_ivar(caps, "_backPortraitModeSupported");
+		int f_port = get_bool_ivar(caps, "_frontPortraitModeSupported");
+		int b_sc_port = get_bool_ivar(caps, "_backSingleCameraPortraitModeSupported");
+		int f_sc_port = get_bool_ivar(caps, "_frontSingleCameraPortraitModeSupported");
 
 		set_bool_ivar(caps, "_backCinematicModeSupported", true);
 		set_bool_ivar(caps, "_back4k60VideoSupported", true);
 		set_bool_ivar(caps, "_back1080p120Supported", true);
 		set_bool_ivar(caps, "_back1080p240Supported", true);
 		set_bool_ivar(caps, "_backSlomoSupported", true);
-		say("redwood: camera-ui: CAMCaptureCapabilities patched (before: backCin=%d frontCin=%d 4k60=%d 120=%d 240=%d -> backCin=1 4k60/120/240=1)\n",
-		    b_cin, f_cin, b4k60, b120, b240);
+		set_bool_ivar(caps, "_backPortraitModeSupported", true);
+		set_bool_ivar(caps, "_backSingleCameraPortraitModeSupported", true);
+		set_bool_ivar(caps, "_portraitModeSupported", true);
+
+		/* Mirror any safe Front single-camera Portrait capability ivars onto Back */
+		unsigned int icnt = 0;
+		Ivar *ivars = class_copyIvarList(cap_cls, &icnt);
+		unsigned int mirrored = 0;
+		if (ivars != NULL) {
+			for (unsigned int i = 0; i < icnt; i++) {
+				const char *nm = ivar_getName(ivars[i]);
+				const char *tp = ivar_getTypeEncoding(ivars[i]);
+				if (nm == NULL || tp == NULL || (tp[0] != 'B' && tp[0] != 'c')) {
+					continue;
+				}
+				uint8_t val = *(uint8_t *)((char *)caps + ivar_getOffset(ivars[i]));
+				if (str_contains_ci(nm, "portrait") || str_contains_ci(nm, "singlecamera")) {
+					say("redwood: camera-ui: ivar %s=%u\n", nm, (unsigned)val);
+				}
+				if (val != 0 && strncmp(nm, "_front", 6) == 0 &&
+				    str_contains_ci(nm, "portrait") && !is_unsafe_portrait_ivar(nm)) {
+					char back_nm[128];
+					int n = snprintf(back_nm, sizeof(back_nm), "_back%s", nm + 6);
+					if (n > 0 && (size_t)n < sizeof(back_nm)) {
+						Ivar biv = class_getInstanceVariable(cap_cls, back_nm);
+						if (biv != NULL) {
+							const char *btp = ivar_getTypeEncoding(biv);
+							if (btp != NULL && (btp[0] == 'B' || btp[0] == 'c')) {
+								uint8_t *bp = (uint8_t *)((char *)caps + ivar_getOffset(biv));
+								if (*bp == 0) {
+									*bp = 1u;
+									mirrored++;
+									say("redwood: camera-ui: mirrored %s=1 -> %s=1\n", nm, back_nm);
+								}
+							}
+						}
+					}
+				}
+			}
+			free(ivars);
+		}
+
+		/* Method-level safeguards so Rear Portrait never falls back to Front */
+		int m_bport = -1, m_fport = -1, m_pos0 = -1, m_pos1 = -1, m_m6b = -1, m_m6f = -1;
+		SEL s_bport = sel_registerName("isBackPortraitModeSupported");
+		Method mm_bport = class_getInstanceMethod(cap_cls, s_bport);
+		if (mm_bport != NULL) {
+			IMP imp = method_getImplementation(mm_bport);
+			m_bport = ((bool (*)(id, SEL))imp)(caps, s_bport) ? 1 : 0;
+			if (m_bport == 0) {
+				method_setImplementation(mm_bport, (IMP)cam_ret_true);
+				m_bport = 2;
+			}
+		}
+		SEL s_bsc = sel_registerName("isBackSingleCameraPortraitModeSupported");
+		Method mm_bsc = class_getInstanceMethod(cap_cls, s_bsc);
+		if (mm_bsc != NULL) {
+			IMP imp = method_getImplementation(mm_bsc);
+			if (!((bool (*)(id, SEL))imp)(caps, s_bsc)) {
+				method_setImplementation(mm_bsc, (IMP)cam_ret_true);
+			}
+		}
+		SEL s_fport = sel_registerName("isFrontPortraitModeSupported");
+		Method mm_fport = class_getInstanceMethod(cap_cls, s_fport);
+		if (mm_fport != NULL) {
+			IMP imp = method_getImplementation(mm_fport);
+			m_fport = ((bool (*)(id, SEL))imp)(caps, s_fport) ? 1 : 0;
+		}
+		SEL s_pos = sel_registerName("isPortraitModeSupportedForDevicePosition:");
+		Method mm_pos = class_getInstanceMethod(cap_cls, s_pos);
+		if (mm_pos != NULL) {
+			IMP imp = method_getImplementation(mm_pos);
+			m_pos0 = ((bool (*)(id, SEL, long))imp)(caps, s_pos, 0) ? 1 : 0;
+			m_pos1 = ((bool (*)(id, SEL, long))imp)(caps, s_pos, 1) ? 1 : 0;
+			if (m_pos0 == 0 && m_pos1 == 1) {
+				original_portrait_for_pos = imp;
+				method_setImplementation(mm_pos, (IMP)hook_portrait_for_pos);
+				m_pos0 = 2;
+			}
+		}
+		SEL s_mdev = sel_registerName("isSupportedMode:withDevice:");
+		Method mm_mdev = class_getInstanceMethod(cap_cls, s_mdev);
+		if (mm_mdev != NULL) {
+			IMP imp = method_getImplementation(mm_mdev);
+			m_m6b = ((bool (*)(id, SEL, long, long))imp)(caps, s_mdev, 6, 0) ? 1 : 0;
+			m_m6f = ((bool (*)(id, SEL, long, long))imp)(caps, s_mdev, 6, 1) ? 1 : 0;
+			if (m_m6b == 0 && m_m6f == 1) {
+				original_supported_mode_dev = imp;
+				method_setImplementation(mm_mdev, (IMP)hook_supported_mode_dev);
+				m_m6b = 2;
+			}
+		}
+
+		say("redwood: camera-ui: CAMCaptureCapabilities patched (before: backCin=%d frontCin=%d 4k60=%d 120=%d 240=%d backPort=%d/%d frontPort=%d/%d mirrored=%u; methods: bPort=%d fPort=%d pos0/1=%d/%d m6=%d/%d)\n",
+		    b_cin, f_cin, b4k60, b120, b240, b_port, b_sc_port, f_port, f_sc_port,
+		    mirrored, m_bport, m_fport, m_pos0, m_pos1, m_m6b, m_m6f);
 	}
 	return caps;
 }

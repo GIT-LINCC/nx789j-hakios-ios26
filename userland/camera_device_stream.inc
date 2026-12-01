@@ -98,6 +98,10 @@ struct render_job {
 	CVPixelBufferRef pb;
 	uint32_t format, width, height, pieces;
 	bool still;                     /* the photograph: every pixel of the sensor (isp_render_still_nv12) */
+	uint8_t *dst_y;                 /* optional cached RAM target (avoids uncached IOSurface readback in TNR) */
+	size_t dst_y_stride;
+	uint8_t *dst_uv;
+	size_t dst_uv_stride;
 };
 
 static void
@@ -117,8 +121,11 @@ render_piece(void *context, size_t i)
 		    CVPixelBufferGetBytesPerRowOfPlane(j->pb, 1), j->width, j->height, first, end,
 		    j->format == PF_420V || j->format == PF_X420 || j->format == PF_X422);
 	} else {
-		isp_render_nv12(j->isp, j->f, j->raw, CVPixelBufferGetBaseAddressOfPlane(j->pb, 0), CVPixelBufferGetBytesPerRowOfPlane(j->pb, 0),
-		    CVPixelBufferGetBaseAddressOfPlane(j->pb, 1), CVPixelBufferGetBytesPerRowOfPlane(j->pb, 1), j->width, j->height, first, end,
+		uint8_t *dy = j->dst_y != NULL ? j->dst_y : CVPixelBufferGetBaseAddressOfPlane(j->pb, 0);
+		size_t dys = j->dst_y != NULL ? j->dst_y_stride : CVPixelBufferGetBytesPerRowOfPlane(j->pb, 0);
+		uint8_t *duv = j->dst_uv != NULL ? j->dst_uv : CVPixelBufferGetBaseAddressOfPlane(j->pb, 1);
+		size_t duvs = j->dst_uv != NULL ? j->dst_uv_stride : CVPixelBufferGetBytesPerRowOfPlane(j->pb, 1);
+		isp_render_nv12(j->isp, j->f, j->raw, dy, dys, duv, duvs, j->width, j->height, first, end,
 		    j->format == PF_420V || j->format == PF_X420 || j->format == PF_X422);
 	}
 }
@@ -167,6 +174,7 @@ typedef void (^pixel_buffer_handler)(CVPixelBufferRef, CMTime);
 static void
 let_go(struct output *out)
 {
+	__atomic_store_n(&out->tnr_reset, true, __ATOMIC_RELEASE);
 	for (unsigned i = 0; i < HELD; i++) {
 		if (out->held[i] != NULL) {
 			CVPixelBufferRelease(out->held[i]);
@@ -268,11 +276,54 @@ still_render_pieces(void)
 	return half < 2 ? 2 : half;
 }
 
+struct preview_nr_job {
+	struct isp_tnr *tnr;
+	const struct isp *isp;
+	const struct redwood_camera_frame *f;
+	uint8_t        *y;
+	size_t          y_stride;
+	uint8_t        *uv;
+	size_t          uv_stride;
+	uint32_t        width;
+	uint32_t        height;
+	uint32_t        pieces;
+	bool            video_range;
+};
+
+static void
+preview_tnr_piece(void *context, size_t i)
+{
+	struct preview_nr_job *j = context;
+	uint32_t rows = (j->height + j->pieces - 1u) / j->pieces;
+	rows = (rows + 1u) & ~1u;
+	uint32_t first = (uint32_t)i * rows;
+	if (first >= j->height) {
+		return;
+	}
+	uint32_t end = (i + 1u == j->pieces || first + rows > j->height) ? j->height : first + rows;
+	isp_tnr_apply_slice(j->tnr, j->isp, j->f, j->y, j->y_stride, j->uv, j->uv_stride, first, end);
+}
+
+static void
+preview_spatial_piece(void *context, size_t i)
+{
+	struct preview_nr_job *j = context;
+	uint32_t rows = (j->height + j->pieces - 1u) / j->pieces;
+	rows = (rows + 1u) & ~1u;
+	uint32_t first = (uint32_t)i * rows;
+	if (first >= j->height) {
+		return;
+	}
+	uint32_t end = (i + 1u == j->pieces || first + rows > j->height) ? j->height : first + rows;
+	isp_denoise_preview_slice(j->tnr, j->isp, j->f, j->y, j->y_stride, j->uv, j->uv_stride,
+	    first, end, j->video_range);
+}
+
 static void
 render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t width, uint32_t height,
     const struct isp *isp, const struct redwood_camera_frame *f, const uint8_t *raw, bool still)
 {
-	struct render_job job = { isp, f, raw, pb, pf, width, height, 8, still && pf != PF_BGRA };
+	struct render_job job = { isp, f, raw, pb, pf, width, height, 8, still && pf != PF_BGRA, NULL, 0, NULL, 0 };
 	bool governed = still && !rigging_switch_on("REDWOOD_STILL_SWARM", "/private/var/tmp/redwood_still_swarm");
 	uint64_t began;
 	double still_y = 0, still_cb = 0, still_cr = 0;
@@ -283,9 +334,25 @@ render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t wi
 	CVPixelBufferLockBaseAddress(pb, 0);
 	began = mach_absolute_time();
 
+	bool do_preview_nr = false;
+	if (!job.still && pf != PF_BGRA && out != NULL && width >= 640u && height >= 360u) {
+		if (__atomic_exchange_n(&out->tnr_reset, false, __ATOMIC_ACQ_REL)) {
+			isp_tnr_reset(&out->tnr);
+		}
+		if (isp_tnr_prepare(&out->tnr, isp, f, width, height)) {
+			do_preview_nr = true;
+			/* Render directly into L2-cached heap buffers; CVPixelBuffer (IOSurface) is written ONCE
+			 * sequentially at the end of Pass 2 with zero uncached readbacks! */
+			job.dst_y = out->tnr.cur_y;
+			job.dst_y_stride = width;
+			job.dst_uv = out->tnr.cur_uv;
+			job.dst_uv_stride = width;
+		}
+	}
+
 	bool used_gpu = false;
 	double gpu_ms = 0.0;
-	if (pf != PF_BGRA) {
+	if (pf != PF_BGRA && !do_preview_nr) {
 		uint8_t *yp = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
 		uint8_t *cp = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
 		size_t ys = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
@@ -298,6 +365,44 @@ render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t wi
 		dispatch_apply_f(job.pieces,
 		    dispatch_get_global_queue(governed ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INTERACTIVE, 0),
 		    &job, render_piece);
+	}
+
+	/* Motion-adaptive 3DNR + wide edge-preserving chroma/luma NR + adaptive USM for preview/video/Slo-Mo */
+	if (do_preview_nr) {
+		uint64_t t_after_render = mach_absolute_time();
+		uint8_t *yp = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+		uint8_t *cp = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+		size_t ys = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+		size_t cs = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+		bool video_range = (pf == PF_420V || pf == PF_X420 || pf == PF_X422);
+		struct preview_nr_job nr_sp = {
+			&out->tnr, isp, f, yp, ys, cp, cs, width, height, 8u, video_range
+		};
+		dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+		if (out->tnr.tnr_enabled) {
+			isp_tnr_estimate_motion(&out->tnr, isp, f, out->tnr.cur_y, width);
+			struct preview_nr_job nr_tnr = {
+				&out->tnr, isp, f, out->tnr.cur_y, width, out->tnr.cur_uv, width, width, height, 8u, video_range
+			};
+			dispatch_apply_f(nr_tnr.pieces, q, &nr_tnr, preview_tnr_piece);
+			isp_tnr_commit(&out->tnr, isp, f);
+		}
+		uint64_t t_after_tnr = mach_absolute_time();
+		dispatch_apply_f(nr_sp.pieces, q, &nr_sp, preview_spatial_piece);
+		uint64_t t_after_sp = mach_absolute_time();
+		if (out->delivered == 0 || (out->delivered % 300u) == 0u) {
+			static mach_timebase_info_data_t pnr_tb;
+			if (pnr_tb.denom == 0) {
+				mach_timebase_info(&pnr_tb);
+			}
+			double scale_ms = (double)pnr_tb.numer / (double)pnr_tb.denom / 1e6;
+			say("%s: preview-nr %ux%u (raw %ux%u, tnr=%d mot=%u) render=%.1fms tnr=%.1fms spatial=%.1fms",
+			    out->name, width, height, f->width, f->height, (int)out->tnr.tnr_enabled,
+			    out->tnr.motion_boost_q8,
+			    (double)(t_after_render - began) * scale_ms,
+			    (double)(t_after_tnr - t_after_render) * scale_ms,
+			    (double)(t_after_sp - t_after_tnr) * scale_ms);
+		}
 	}
 
 	if (job.still) {
@@ -665,12 +770,22 @@ colour_temperature(const struct isp *isp)
 	return kelvin[2];
 }
 
-/* Two-stage Coarse + Fine Contrast AF state machine (no-op when f->focus == REDWOOD_CAMERA_NO_FOCUS). */
-enum { AF_WATCH, AF_STEADY, AF_SEARCH, AF_FINE, AF_SETTLE };
-#define AF_NEAR         16
-#define AF_FAR          980
-#define AF_LONG_MOVE    100
-#define AF_FINE_SPAN    24
+/*
+ * Seamless Continuous + Tap-to-Focus Hybrid Hill-Climb / Fast-Coarse / Parabolic-Fine AF state machine:
+ *   - Waits briefly for startup AE stabilization (AF_WAIT_AE) so dark warmup frames never cause false locks.
+ *   - Immediately confirms redundant back-to-back iOS FocusNow (CommandID=2 right after CommandID=1) when
+ *     already sharply locked on the same ROI -> zero double-hunting!
+ *   - Starts every refocus with local hill-climbing (AF_HILL, +/-48 DAC probe -> +/-64 climb -> parabolic peak)
+ *     so the lens moves directly toward focus without violently blurring to extreme endpoints.
+ *   - Falls back to a fast 7-point full-range coarse sweep (AF_SEARCH) only when local gradient is flat.
+ */
+enum { AF_WATCH, AF_WAIT_AE, AF_STEADY, AF_HILL, AF_SEARCH, AF_FINE, AF_SETTLE };
+#define AF_NEAR         32u
+#define AF_FAR          1016u
+#define AF_HYPERFOCAL   400u
+#define AF_HILL_PROBE   48u
+#define AF_HILL_STEP    64u
+#define AF_FINE_SPAN    24u
 
 struct af {
 	int             state;
@@ -682,13 +797,29 @@ struct af {
 	float           sharpness, level;
 	float           last_sharpness, last_level;
 	unsigned        unlike, steady, steps;
-	bool            now;
-	float           sum_sharpness, sum_level;
-	unsigned        measured;
+	unsigned        ae_wait_frames;
 	unsigned        lag;
 	unsigned        skip;
+	uint32_t        fps_milli;
+	int             hill_dir;
+	unsigned        hill_phase; /* 0=init, 1=probed +dir, 2=climbing, 3=probed -dir */
+	uint32_t        hill_p0, hill_p1;
+	float           hill_s0, hill_s1;
+	bool            settled;
+	bool            lock_after;
 	uint64_t        began;
+	uint64_t        settled_at;
 };
+
+static double
+af_elapsed_ms(uint64_t from, uint64_t to)
+{
+	static mach_timebase_info_data_t tb;
+	if (tb.denom == 0) {
+		mach_timebase_info(&tb);
+	}
+	return to > from ? (double)(to - from) * (double)tb.numer / (double)tb.denom / 1e6 : 0.0;
+}
 
 static void
 af_go(int device, struct af *af, uint32_t target)
@@ -699,28 +830,27 @@ af_go(int device, struct af *af, uint32_t target)
 	af->at = c.a = target < AF_NEAR ? AF_NEAR : target > AF_FAR ? AF_FAR : target;
 	af->steps++;
 	af->lag = 0;
-	af->skip = (from > af->at ? from - af->at : af->at - from) > AF_LONG_MOVE ? 1 : 0;
-	af->sum_sharpness = af->sum_level = 0;
-	af->measured = 0;
+	/* At 30/60fps, frame period (16.7..33ms) already exceeds DW9784 closed-loop settling (<8ms).
+	 * Only skip 1 extra frame at >=100fps (8.3ms) after larger jumps (>80 DAC). */
+	uint32_t delta = from > af->at ? from - af->at : af->at - from;
+	af->skip = (af->fps_milli >= 100000u && delta > 80u) ? 1u : 0u;
 	(void)write(device, &c, sizeof(c));
 }
 
 static void
-af_search(int device, struct af *af)
+af_search_fast(int device, struct af *af)
 {
-	const struct af_search *p = &af->search;
-	uint32_t first = AF_NEAR + p->position[0] * (AF_FAR - AF_NEAR) / 255,
-	    last = AF_NEAR + p->position[p->count - 1] * (AF_FAR - AF_NEAR) / 255;
-	bool backwards = (af->at > first ? af->at - first : first - af->at) > (af->at > last ? af->at - last : last - af->at);
+	static const uint32_t coarse_pts[7] = { 64u, 224u, 384u, 544u, 704u, 864u, 1008u };
+	uint32_t first = coarse_pts[0], last = coarse_pts[6];
+	bool backwards = (af->at > first ? af->at - first : first - af->at) >
+	    (af->at > last ? af->at - last : last - af->at);
 
-	af->count = p->count;
-	for (unsigned i = 0; i < p->count; i++) {
-		af->pos[i] = AF_NEAR + p->position[backwards ? p->count - 1 - i : i] * (AF_FAR - AF_NEAR) / 255;
+	af->count = 7u;
+	for (unsigned i = 0; i < 7u; i++) {
+		af->pos[i] = coarse_pts[backwards ? (6u - i) : i];
 	}
 	af->state = AF_SEARCH;
 	af->next = af->best = af->below = 0;
-	af->steps = 0;
-	af->began = mach_absolute_time();
 	af_go(device, af, af->pos[0]);
 }
 
@@ -735,6 +865,9 @@ af_peak(const struct af *af)
 	double x0 = af->pos[b - 1], x1 = af->pos[b], x2 = af->pos[b + 1];
 	double y0 = af->sharp[b - 1], y1 = af->sharp[b], y2 = af->sharp[b + 1];
 	double d = (x0 - x1) * (x0 - x2) * (x1 - x2);
+	if (fabs(d) < 1e-6) {
+		return af->pos[b];
+	}
 	double a = (x2 * (y1 - y0) + x1 * (y0 - y2) + x0 * (y2 - y1)) / d;
 	double bb = (x2 * x2 * (y0 - y1) + x1 * x1 * (y2 - y0) + x0 * x0 * (y1 - y2)) / d;
 
@@ -747,10 +880,10 @@ af_peak(const struct af *af)
 }
 
 static void
-af_start_fine(int device, struct af *af, uint32_t center)
+af_start_fine(int device, struct af *af, uint32_t center, uint32_t span)
 {
-	uint32_t lo = center > AF_NEAR + AF_FINE_SPAN ? center - AF_FINE_SPAN : AF_NEAR;
-	uint32_t hi = center + AF_FINE_SPAN < AF_FAR ? center + AF_FINE_SPAN : AF_FAR;
+	uint32_t lo = center > AF_NEAR + span ? center - span : AF_NEAR;
+	uint32_t hi = center + span < AF_FAR ? center + span : AF_FAR;
 	uint32_t pts[3];
 	unsigned n = 0;
 
@@ -766,7 +899,6 @@ af_start_fine(int device, struct af *af, uint32_t center)
 		af_go(device, af, center);
 		return;
 	}
-	/* Sweep starting from the endpoint closest to current lens position to minimize VCM travel. */
 	bool rev = (af->at > pts[0] ? af->at - pts[0] : pts[0] - af->at) >
 	    (af->at > pts[n - 1] ? af->at - pts[n - 1] : pts[n - 1] - af->at);
 	af->count = n;
@@ -779,44 +911,116 @@ af_start_fine(int device, struct af *af, uint32_t center)
 }
 
 static void
-af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const uint8_t *raw, const float window[4], bool locked)
+af_start_hill(int device, struct af *af, float cur_sharp)
+{
+	uint32_t p0 = af->at < AF_NEAR ? AF_NEAR : (af->at > AF_FAR ? AF_FAR : af->at);
+	int dir = (p0 + AF_HILL_PROBE <= AF_FAR) ? 1 : -1;
+	uint32_t p1 = (uint32_t)((int32_t)p0 + dir * (int32_t)AF_HILL_PROBE);
+
+	af->state = AF_HILL;
+	af->steps = 0;
+	af->began = mach_absolute_time();
+	af->hill_dir = dir;
+	af->hill_phase = 1u;
+	af->hill_p0 = p0;
+	af->hill_s0 = cur_sharp;
+	af->hill_p1 = p1;
+	af->hill_s1 = 0.0f;
+	af->pos[0] = p0;
+	af->sharp[0] = cur_sharp;
+	af->next = 0;
+	af->best = 0;
+	af->below = 0;
+	af_go(device, af, p1);
+}
+
+static void
+af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const uint8_t *raw,
+    const float window[4], bool locked, bool af_now, bool win_changed, bool lock_after, bool ae_pending,
+    uint32_t fps_milli, uint32_t hfr_div, int64_t focus_cmdid)
 {
 	float level, sharpness;
-	unsigned needed = f->gain >= 16 * f->gain_unity ? 2 : 1;
 
 	if (f->focus == REDWOOD_CAMERA_NO_FOCUS) {
 		return;
 	}
+	af->fps_milli = fps_milli;
 	if (af->at == 0) {
 		af->at = f->focus;
 	}
-	if (f->focus != af->at && af->lag < 4) {
+	uint64_t now = mach_absolute_time();
+
+	/* Handle explicit FocusNow / Tap-to-Focus requests cleanly without double-hunting */
+	if (af_now) {
+		af->lock_after = lock_after;
+		bool busy = (af->state == AF_WAIT_AE || af->state == AF_HILL ||
+		    af->state == AF_SEARCH || af->state == AF_FINE || af->state == AF_SETTLE);
+		if (busy && !win_changed) {
+			/* Already converging on the same ROI; keep going without restarting */
+			af_now = false;
+		} else if (!win_changed && af->state == AF_WATCH && af->settled &&
+		    af_elapsed_ms(af->settled_at, now) < 1500.0) {
+			sharpness = isp_sharpness(f, raw, window[0], window[1], window[2], window[3], &level);
+			bool dark_or_still_sharp = (af->sharpness < 0.002f && sharpness < 0.004f) ||
+			    (af->sharpness >= 0.002f && sharpness >= af->sharpness * 0.78f);
+			if (dark_or_still_sharp &&
+			    level >= af->level * 0.72f && level <= af->level * 1.38f + 4.0f) {
+				af->settled_at = now;
+				af->unlike = 0;
+				say("focus: already sharp at %u (%.3f vs %.3f, cmdid=%lld) — skip re-sweep",
+				    af->at, sharpness, af->sharpness, (long long)focus_cmdid);
+				return;
+			}
+			af_start_hill(device, af, sharpness);
+			return;
+		} else if (!af->settled && !win_changed) {
+			af->state = AF_WAIT_AE;
+			af->ae_wait_frames = 0;
+			af->last_level = 0.0f;
+			return;
+		} else {
+			sharpness = isp_sharpness(f, raw, window[0], window[1], window[2], window[3], &level);
+			af_start_hill(device, af, sharpness);
+			return;
+		}
+	}
+
+	if (f->focus != af->at && af->lag < 4u) {
 		af->lag++;
 		return;
 	}
 	af->lag = 0;
-	if (af->skip > 0) {
+	if (af->skip > 0u) {
 		af->skip--;
 		return;
 	}
 	sharpness = isp_sharpness(f, raw, window[0], window[1], window[2], window[3], &level);
-	af->sum_sharpness += sharpness;
-	af->sum_level += level;
-	if (++af->measured < needed) {
-		return;
-	}
-	sharpness = af->sum_sharpness / af->measured;
-	level = af->sum_level / af->measured;
-	af->sum_sharpness = af->sum_level = 0;
-	af->measured = 0;
+
 	switch (af->state) {
-	case AF_WATCH:
-		if (locked || (af->sharpness > 0 && sharpness > af->sharpness * 0.6f && level > af->level * 0.7f &&
-		    level < af->level * 1.4f)) {
+	case AF_WATCH: {
+		if (locked || af->lock_after) {
 			af->unlike = 0;
 			return;
 		}
-		if (af->sharpness > 0 && ++af->unlike < 30) {
+		if (!af->settled) {
+			af->state = AF_WAIT_AE;
+			af->ae_wait_frames = 0;
+			af->last_level = level;
+			return;
+		}
+		if (af->sharpness < 0.002f) {
+			/* Featureless / pitch-dark scene: stay completely silent until light or texture appears */
+			if (sharpness < 0.008f && fabsf(level - af->level) <= fmaxf(af->level * 0.35f, 12.0f)) {
+				af->unlike = 0;
+				return;
+			}
+		} else if (sharpness > af->sharpness * 0.75f &&
+		    level > af->level * 0.75f && level < af->level * 1.35f + 4.0f) {
+			af->unlike = 0;
+			return;
+		}
+		unsigned trig = 6u * (hfr_div > 0u ? hfr_div : 1u);
+		if (++af->unlike < trig) {
 			return;
 		}
 		af->state = AF_STEADY;
@@ -824,39 +1028,169 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 		af->last_sharpness = sharpness;
 		af->last_level = level;
 		return;
+	}
+	case AF_WAIT_AE: {
+		af->ae_wait_frames++;
+		bool lv_ok = af->last_level > 0.0f &&
+		    fabsf(level - af->last_level) <= 0.15f * fmaxf(af->last_level, 8.0f);
+		af->last_level = level;
+		if ((!ae_pending && lv_ok && af->ae_wait_frames >= 2u) || af->ae_wait_frames >= 7u) {
+			af_start_hill(device, af, sharpness);
+		}
+		return;
+	}
 	case AF_STEADY: {
-		unsigned want_steady = af->sharpness == 0 ? 3u : 8u;
-		if (fabsf(sharpness - af->last_sharpness) < 0.15f * af->last_sharpness && fabsf(level - af->last_level) < 0.1f * af->last_level) {
+		unsigned want_steady = 3u * (hfr_div > 0u ? hfr_div : 1u);
+		if (fabsf(sharpness - af->last_sharpness) < 0.15f * fmaxf(af->last_sharpness, 0.001f) &&
+		    fabsf(level - af->last_level) < 0.12f * fmaxf(af->last_level, 8.0f)) {
 			af->steady++;
 		} else {
 			af->steady = 0;
 		}
 		af->last_sharpness = sharpness;
 		af->last_level = level;
-		if (af->steady < want_steady && !af->now) {
+		if (af->steady < want_steady) {
 			return;
 		}
-		af->now = false;
-		af_search(device, af);
+		af_start_hill(device, af, sharpness);
+		return;
+	}
+	case AF_HILL: {
+		if (af->hill_phase == 1u) {
+			/* Probed p1 = p0 + dir*48 */
+			af->hill_s1 = sharpness;
+			if (sharpness > af->hill_s0 * 1.03f) {
+				/* Uphill confirmed in +dir! */
+				af->pos[1] = af->at;
+				af->sharp[1] = sharpness;
+				af->next = 1u;
+				af->best = 1u;
+				af->below = 0;
+				af->hill_phase = 2u;
+				int32_t nxt = (int32_t)af->at + af->hill_dir * (int32_t)AF_HILL_STEP;
+				if (nxt < (int32_t)AF_NEAR) nxt = (int32_t)AF_NEAR;
+				if (nxt > (int32_t)AF_FAR) nxt = (int32_t)AF_FAR;
+				if ((uint32_t)nxt != af->at) {
+					af_go(device, af, (uint32_t)nxt);
+					return;
+				}
+				af->state = AF_SETTLE;
+				af_go(device, af, af->at);
+				return;
+			}
+			/* Not better in +dir: try opposite direction p2 = p0 - dir*48 */
+			int32_t p2 = (int32_t)af->hill_p0 - af->hill_dir * (int32_t)AF_HILL_PROBE;
+			if (p2 < (int32_t)AF_NEAR) p2 = (int32_t)AF_NEAR;
+			if (p2 > (int32_t)AF_FAR) p2 = (int32_t)AF_FAR;
+			if ((uint32_t)p2 != af->hill_p0 && (uint32_t)p2 != af->hill_p1) {
+				af->hill_phase = 3u;
+				af_go(device, af, (uint32_t)p2);
+				return;
+			}
+			/* p0 is at boundary and better than p1 -> fall back if flat, else settle at p0 */
+			if (fabsf(af->hill_s1 - af->hill_s0) <= af->hill_s0 * 0.03f) {
+				af_search_fast(device, af);
+				return;
+			}
+			af->state = AF_SETTLE;
+			af_go(device, af, af->hill_p0);
+			return;
+		}
+		if (af->hill_phase == 3u) {
+			/* Probed opposite p2 = p0 - dir*48 */
+			float s2 = sharpness;
+			uint32_t p2 = af->at;
+			if (s2 > af->hill_s0 * 1.03f) {
+				/* Uphill confirmed in -dir! Store monotonic (p1, p0, p2) */
+				af->pos[0] = af->hill_p1; af->sharp[0] = af->hill_s1;
+				af->pos[1] = af->hill_p0; af->sharp[1] = af->hill_s0;
+				af->pos[2] = p2;          af->sharp[2] = s2;
+				af->next = 2u;
+				af->best = 2u;
+				af->below = 0;
+				af->hill_dir = -af->hill_dir;
+				af->hill_phase = 2u;
+				int32_t nxt = (int32_t)p2 + af->hill_dir * (int32_t)AF_HILL_STEP;
+				if (nxt < (int32_t)AF_NEAR) nxt = (int32_t)AF_NEAR;
+				if (nxt > (int32_t)AF_FAR) nxt = (int32_t)AF_FAR;
+				if ((uint32_t)nxt != p2) {
+					af_go(device, af, (uint32_t)nxt);
+					return;
+				}
+				af->state = AF_SETTLE;
+				af_go(device, af, p2);
+				return;
+			}
+			if (af->hill_s0 > af->hill_s1 * 1.03f || af->hill_s0 > s2 * 1.03f) {
+				/* p0 is ALREADY a bracketed local peak -> direct parabolic peak settle! */
+				af->pos[0] = af->hill_p1; af->sharp[0] = af->hill_s1;
+				af->pos[1] = af->hill_p0; af->sharp[1] = af->hill_s0;
+				af->pos[2] = p2;          af->sharp[2] = s2;
+				af->next = 2u;
+				af->best = 1u;
+				af->state = AF_SETTLE;
+				af_go(device, af, af_peak(af));
+				return;
+			}
+			/* Completely flat plateau (lens far out of focus) -> fast 7-point full sweep */
+			af_search_fast(device, af);
+			return;
+		}
+		/* hill_phase == 2: monotonic uphill climb */
+		if (af->next + 1u < AF_POSITIONS) {
+			af->next++;
+			af->pos[af->next] = af->at;
+			af->sharp[af->next] = sharpness;
+		}
+		if (sharpness > af->sharp[af->best]) {
+			af->best = af->next;
+			af->below = 0;
+		} else if (sharpness < af->sharp[af->best] * 0.94f) {
+			/* Clear drop past peak -> parabolic fit & settle immediately! */
+			af->state = AF_SETTLE;
+			af_go(device, af, af_peak(af));
+			return;
+		} else {
+			af->below++;
+		}
+		int32_t nxt = (int32_t)af->at + af->hill_dir * (int32_t)AF_HILL_STEP;
+		if (nxt < (int32_t)AF_NEAR) nxt = (int32_t)AF_NEAR;
+		if (nxt > (int32_t)AF_FAR) nxt = (int32_t)AF_FAR;
+		if (af->below < 2u && af->next + 1u < AF_POSITIONS && (uint32_t)nxt != af->at) {
+			af_go(device, af, (uint32_t)nxt);
+			return;
+		}
+		/* Reached boundary or flat top: quick fine trim around peak if at boundary, else parabolic settle */
+		uint32_t pk = af_peak(af);
+		if (af->best == af->next && af->next >= 2u) {
+			af_start_fine(device, af, pk, AF_FINE_SPAN);
+		} else {
+			af->state = AF_SETTLE;
+			af_go(device, af, pk);
+		}
 		return;
 	}
 	case AF_SEARCH: {
-		const struct af_search *p = &af->search;
-
 		say("focus: coarse %u: sharpness %.4f level %.1f frame %llu", af->at, sharpness, level,
 		    (unsigned long long)f->sequence);
 		af->sharp[af->next] = sharpness;
 		if (sharpness > af->sharp[af->best]) {
 			af->best = af->next;
 			af->below = 0;
-		} else if (sharpness < af->sharp[af->best] * (1 - p->early_out_drop) && (af->best > 0 || p->early_out_at_start)) {
+		} else if (sharpness < af->sharp[af->best] * 0.88f) {
 			af->below++;
 		}
-		if (af->next + 1 < af->count && !(p->early_out && af->below >= p->early_out_count)) {
+		if (af->next + 1u < af->count && af->below < 2u) {
 			af_go(device, af, af->pos[++af->next]);
 			return;
 		}
-		af_start_fine(device, af, af_peak(af));
+		/* Featureless / pitch-dark scene across all 7 coarse stops: park cleanly at hyperfocal (400) */
+		if (af->sharp[af->best] < 0.002f) {
+			af->state = AF_SETTLE;
+			af_go(device, af, AF_HYPERFOCAL);
+			return;
+		}
+		af_start_fine(device, af, af_peak(af), 36u);
 		return;
 	}
 	case AF_FINE: {
@@ -866,7 +1200,7 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 		if (sharpness > af->sharp[af->best]) {
 			af->best = af->next;
 		}
-		if (af->next + 1 < af->count) {
+		if (af->next + 1u < af->count) {
 			af_go(device, af, af->pos[++af->next]);
 			return;
 		}
@@ -875,17 +1209,14 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 		return;
 	}
 	case AF_SETTLE: {
-		static mach_timebase_info_data_t tb;
-
-		if (tb.denom == 0) {
-			mach_timebase_info(&tb);
-		}
 		af->state = AF_WATCH;
+		af->settled = true;
 		af->sharpness = sharpness;
 		af->level = level;
 		af->unlike = 0;
+		af->settled_at = now;
 		say("focus: the lens at %u after %u moves in %.0f ms (sharpness %.3f, the best searched %.3f at %u)", af->at,
-		    af->steps, (double)(mach_absolute_time() - af->began) * tb.numer / tb.denom / 1e6, sharpness,
+		    af->steps, af_elapsed_ms(af->began, now), sharpness,
 		    af->sharp[af->best], af->pos[af->best]);
 		return;
 	}
@@ -1043,8 +1374,11 @@ worker(void *context)
 			last_sequence = 0;
 			isp.ae_wait = 0;
 			af.at = 0;
-			af.state = AF_STEADY;
-			af.now = true;
+			af.settled = false;
+			af.lock_after = false;
+			af.sharpness = 0.0f;
+			af.state = AF_WAIT_AE;
+			af.ae_wait_frames = 0;
 			say("stream: hot-switched sensor %u -> mode %u (%ux%u @ %.2f fps)",
 			    s->camera->sensor, active_mode, profile.width, profile.height,
 			    profile.fps_milli / 1000.0);
@@ -1056,8 +1390,11 @@ worker(void *context)
 				say("transient capture error (%u/3): state %u flags %#x error %u (%s)",
 				    consecutive_failures, capture.state, capture.flags, capture.error, strerror(errno));
 				af.at = 0;
-				af.state = AF_STEADY;
-				af.now = true;
+				af.settled = false;
+				af.lock_after = false;
+				af.sharpness = 0.0f;
+				af.state = AF_WAIT_AE;
+				af.ae_wait_frames = 0;
 				continue;
 			}
 			say("capture failed: state %u flags %#x error %u (%s)", capture.state, capture.flags,
@@ -1146,32 +1483,34 @@ worker(void *context)
 			(void)write(device, &c, sizeof(c));
 		}
 		mark[2] = mach_absolute_time();
-		bool af_now, af_locked;
+		bool af_now, af_win_changed = false, af_lock_after = false, af_locked;
 		float af_win[4];
+		int64_t focus_cmdid;
 		pthread_mutex_lock(&s->lock);
-		if (af.state != AF_SEARCH && af.state != AF_FINE && af.state != AF_SETTLE) {
+		if (af.state != AF_HILL && af.state != AF_SEARCH && af.state != AF_FINE && af.state != AF_SETTLE) {
 			af.search = s->af_search;
 		}
 		s->last_lux = lux;
 		s->last_cct = cct;
 		af_now = s->af_now;
 		s->af_now = false;
+		if (af_now) {
+			/* Only consume af_window_changed with FocusNow (iOS sends AFWindowParams ~250ms before FocusNow!) */
+			af_win_changed = s->af_window_changed;
+			s->af_window_changed = false;
+			af_lock_after = s->af_lock_after;
+		}
 		af_locked = s->af_locked;
+		focus_cmdid = s->focus_cmdid;
 		memcpy(af_win, s->af_window, sizeof(af_win));
 		pthread_mutex_unlock(&s->lock);
-		if (af_now) {
-			af.state = AF_STEADY;
-			af.now = true;
-		}
-		af_frame(device, &af, f, raw, af_win, af_locked);
+		af_frame(device, &af, f, raw, af_win, af_locked, af_now, af_win_changed, af_lock_after,
+		    isp_ae_pending(&isp, f), profile.fps_milli, hfr_div, focus_cmdid);
 		mark[3] = mach_absolute_time();
 		s->frames++;
 
-		int64_t focus_cmdid;
-		pthread_mutex_lock(&s->lock);
-		focus_cmdid = s->focus_cmdid;
-		pthread_mutex_unlock(&s->lock);
-		bool af_searching = af.state == AF_SEARCH || af.state == AF_FINE || af.state == AF_SETTLE;
+		bool af_searching = af.state == AF_HILL || af.state == AF_SEARCH ||
+		    af.state == AF_FINE || af.state == AF_SETTLE;
 		int af_status = f->focus == REDWOOD_CAMERA_NO_FOCUS ? -1 : (af_searching ? 2 : 4);
 		bool af_stable = af.state == AF_WATCH && af.unlike == 0;
 		CFDictionaryRef metadata = frame_metadata(&isp, f, s->port, af_status, af_locked, af_stable, af.at, focus_cmdid);
@@ -1229,6 +1568,7 @@ worker(void *context)
 					gave_still = true;
 				}
 			} else {
+				out->tnr.af_moving = af_searching;
 				deliver(s, out, &isp, f, raw, metadata);
 			}
 		}
@@ -1361,6 +1701,9 @@ stream_stop(CMBaseObjectRef o)
 	if (s->worker_started) {
 		pthread_join(s->worker, NULL);
 		s->worker_started = false;
+	}
+	for (int i = 0; i < OUTPUTS; i++) {
+		isp_tnr_destroy(&s->out[i].tnr);
 	}
 	pthread_mutex_lock(&s->lock);
 	if (s->flash_lit && s->torch >= 0) {

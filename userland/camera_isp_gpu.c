@@ -122,24 +122,30 @@ isp_gpu_fill_params(struct isp_gpu_params *p, const struct isp *isp,
 	float eff_gain = (f->gain_unity > 0 && f->gain > 0) ?
 	    ((float)f->gain / (float)f->gain_unity) * dig : 1.0f;
 	if (eff_gain < 1.0f) eff_gain = 1.0f;
-	if (eff_gain > 32.0f) eff_gain = 32.0f;
+	if (eff_gain > 64.0f) eff_gain = 64.0f;
 	p->m1[3] = eff_gain;
 
-	int cth = (int)(8.0f + eff_gain * 2.5f);
-	if (cth < 10) cth = 10;
-	if (cth > 36) cth = 36;
-	int coring = (int)(2.0f + eff_gain * 1.1f);
+	int cth = (int)(10.0f + eff_gain * 2.4f);
+	if (cth < 12) cth = 12;
+	if (cth > 56) cth = 56;
+	int yth = (int)(8.0f + eff_gain * 1.6f);
+	if (yth < 10) yth = 10;
+	if (yth > 46) yth = 46;
+	int coring = (int)(3.0f + eff_gain * 0.45f);
 	if (coring < 3) coring = 3;
-	if (coring > 14) coring = 14;
-	float t_usm = (eff_gain - 2.0f) / 10.0f;
+	if (coring > 12) coring = 12;
+	float t_usm = (eff_gain - 2.0f) / 14.0f;
 	if (t_usm < 0.0f) t_usm = 0.0f;
 	if (t_usm > 1.0f) t_usm = 1.0f;
-	int usm_q8 = (int)(160.0f - t_usm * 96.0f + 0.5f);
-	float t_dn = (eff_gain - 1.5f) / 6.5f;
+	int usm_q8 = still ?
+	    (int)(160.0f - t_usm * 112.0f + 0.5f) :
+	    (int)(148.0f - t_usm * 100.0f + 0.5f);
+	float t_dn = (eff_gain - 1.5f) / 12.5f;
 	if (t_dn < 0.0f) t_dn = 0.0f;
 	if (t_dn > 1.0f) t_dn = 1.0f;
-	int dn_q8 = (int)(48.0f + t_dn * 112.0f + 0.5f);
+	int dn_q8 = (int)(48.0f + t_dn * 194.0f + 0.5f);
 
+	p->m2[3] = (float)yth;
 	p->cth = cth;
 	p->coring = coring;
 	p->dn_q8 = dn_q8;

@@ -130,11 +130,49 @@ void isp_render_still_nv12(const struct isp *isp, const struct redwood_camera_fr
     size_t y_stride, uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row,
     bool video_range);
 /*
- * Post-demosaic still enhancement directly in NV12: ISO/gain-adaptive edge-preserving chroma
- * denoise on CbCr, plus C0-continuous coring luma denoise and halo-clamped unsharp mask on Y.
+ * Post-demosaic still enhancement directly in NV12: ISO/gain-adaptive wide edge-preserving
+ * chroma denoise + shadow chroma suppression on CbCr, plus edge-preserving bilateral luma
+ * denoise and halo-clamped unsharp mask on Y.
  */
 void isp_enhance_still_nv12(const struct isp *isp, const struct redwood_camera_frame *f, uint8_t *y, size_t y_stride,
     uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, bool video_range);
+
+/*
+ * Motion-adaptive temporal + spatial preview/video/Slo-Mo NV12 denoiser & sharpener state.
+ * Owned exclusively by the stream worker thread while streaming; freed in stream_stop() after
+ * pthread_join(worker) so output reconfiguration never races with active rendering.
+ */
+struct isp_tnr {
+	uint8_t        *cur_y;
+	uint8_t        *cur_uv;
+	uint8_t        *prev_y;
+	uint8_t        *prev_uv;
+	uint32_t        width;
+	uint32_t        height;
+	uint32_t        sensor;
+	float           prev_ev;
+	float           prev_zoom;
+	uint32_t        motion_boost_q8; /* 0 = static scene full TNR, 256 = camera shake / AF moving -> bypass */
+	bool            af_moving;       /* true while VCM lens is moving -> bypass temporal blend */
+	bool            tnr_enabled;
+	bool            valid;
+};
+
+void isp_tnr_reset(struct isp_tnr *t);
+void isp_tnr_destroy(struct isp_tnr *t);
+bool isp_tnr_prepare(struct isp_tnr *t, const struct isp *isp, const struct redwood_camera_frame *f,
+    uint32_t width, uint32_t height);
+void isp_tnr_estimate_motion(struct isp_tnr *t, const struct isp *isp, const struct redwood_camera_frame *f,
+    const uint8_t *y_in, size_t y_stride);
+void isp_tnr_apply_slice(struct isp_tnr *t, const struct isp *isp, const struct redwood_camera_frame *f,
+    const uint8_t *y_in, size_t y_stride, const uint8_t *uv_in, size_t uv_stride,
+    uint32_t first_row, uint32_t end_row);
+void isp_tnr_commit(struct isp_tnr *t, const struct isp *isp, const struct redwood_camera_frame *f);
+void isp_denoise_preview_slice(const struct isp_tnr *t, const struct isp *isp, const struct redwood_camera_frame *f,
+    uint8_t *y_out, size_t y_stride, uint8_t *uv_out, size_t uv_stride,
+    uint32_t first_row, uint32_t end_row, bool video_range);
+void isp_enhance_preview_nv12(struct isp_tnr *t, const struct isp *isp, const struct redwood_camera_frame *f,
+    uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, bool video_range);
 void isp_render_full_nv12(const struct isp *isp, const struct redwood_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
     uint8_t *uv, size_t uv_stride, uint32_t first_row, uint32_t end_row, bool video_range);
 /*

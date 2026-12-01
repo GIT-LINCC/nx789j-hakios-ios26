@@ -76,25 +76,35 @@ af_window(struct stream *s, CFTypeRef value)
 		x1 = h + width / 1000 > x1 ? h + width / 1000 : x1;
 		y1 = v + height / 1000 > y1 ? v + height / 1000 : y1;
 	}
+	float nx0, ny0, nx1, ny1;
 	if (x1 <= x0 || y1 <= y0) {
-		s->af_window[0] = s->af_window[1] = 0.3f;
-		s->af_window[2] = s->af_window[3] = 0.7f;
-		return;
+		nx0 = ny0 = 0.3f;
+		nx1 = ny1 = 0.7f;
+	} else {
+		if (x1 - x0 < 0.1) {
+			x0 -= (0.1 - (x1 - x0)) / 2;
+			x1 = x0 + 0.1;
+		}
+		if (y1 - y0 < 0.1) {
+			y0 -= (0.1 - (y1 - y0)) / 2;
+			y1 = y0 + 0.1;
+		}
+		x0 = x0 < 0 ? 0 : x1 > 1 ? x0 - (x1 - 1) : x0;
+		y0 = y0 < 0 ? 0 : y1 > 1 ? y0 - (y1 - 1) : y0;
+		x1 = x1 > 1 ? 1 : x1;
+		y1 = y1 > 1 ? 1 : y1;
+		nx0 = (float)x0;
+		ny0 = (float)y0;
+		nx1 = (float)x1;
+		ny1 = (float)y1;
 	}
-	if (x1 - x0 < 0.1) {
-		x0 -= (0.1 - (x1 - x0)) / 2;
-		x1 = x0 + 0.1;
+	/* Distinguish genuine tap-to-focus ROI moves (>3% of frame) from iOS matrix 0.1% jitter. */
+	if (fabsf(nx0 - s->af_window[0]) > 0.03f || fabsf(ny0 - s->af_window[1]) > 0.03f ||
+	    fabsf(nx1 - s->af_window[2]) > 0.03f || fabsf(ny1 - s->af_window[3]) > 0.03f) {
+		s->af_window_changed = true;
 	}
-	if (y1 - y0 < 0.1) {
-		y0 -= (0.1 - (y1 - y0)) / 2;
-		y1 = y0 + 0.1;
-	}
-	x0 = x0 < 0 ? 0 : x1 > 1 ? x0 - (x1 - 1) : x0;
-	y0 = y0 < 0 ? 0 : y1 > 1 ? y0 - (y1 - 1) : y0;
-	x1 = x1 > 1 ? 1 : x1;
-	y1 = y1 > 1 ? 1 : y1;
-	s->af_window[0] = (float)x0;
-	s->af_window[1] = (float)y0;
-	s->af_window[2] = (float)x1;
-	s->af_window[3] = (float)y1;
+	s->af_window[0] = nx0;
+	s->af_window[1] = ny0;
+	s->af_window[2] = nx1;
+	s->af_window[3] = ny1;
 }

@@ -309,8 +309,9 @@ test_gpu_isp_params_and_math(void)
 		assert(p.rot_mode == (uint32_t)r);
 		assert(p.step_x > 0.0f && p.step_y > 0.0f);
 		assert(isp_gpu_fill_params(&p, &isp, &f, 256, 192, 256, 256, false, true));
-		assert(p.cth >= 10 && p.cth <= 36);
-		assert(p.coring >= 3 && p.coring <= 14);
+		assert(p.cth >= 12 && p.cth <= 56);
+		assert(p.coring >= 3 && p.coring <= 12);
+		assert(p.m2[3] >= 10.0f && p.m2[3] <= 46.0f);
 	}
 	isp.rotate_deg = 0;
 
