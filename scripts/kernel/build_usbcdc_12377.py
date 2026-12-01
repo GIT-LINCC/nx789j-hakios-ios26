@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import shutil
 import struct
 import subprocess
 from pathlib import Path
@@ -133,9 +134,11 @@ def main() -> int:
 
     archive = OUT_DIR / 'libNx789jUsbCdc.a'
     archive.unlink(missing_ok=True)
-    subprocess.run(['llvm-ar', 'rcs', str(archive), *(str(o) for o in objs)], env=env, check=True)
+    ar_bin = next((shutil.which(n, path=env['PATH']) for n in ('llvm-ar', 'llvm-ar-18', 'ar') if shutil.which(n, path=env['PATH'])), 'ar')
+    nm_bin = next((shutil.which(n, path=env['PATH']) for n in ('llvm-nm', 'llvm-nm-18', 'nm') if shutil.which(n, path=env['PATH'])), 'nm')
+    subprocess.run([ar_bin, 'rcs', str(archive), *(str(o) for o in objs)], env=env, check=True)
 
-    defined = subprocess.check_output(['llvm-nm', '--defined-only', str(archive)], env=env, text=True)
+    defined = subprocess.check_output([nm_bin, '--defined-only', str(archive)], env=env, text=True)
     req_syms = (
         '_qcom_usb_debug_init',
         '_qcom_usb_debug_boot_cpu',

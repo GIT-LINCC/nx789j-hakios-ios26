@@ -113,6 +113,96 @@ say(const char *format, ...)
 		(const void *)(unsigned long)&_replacee \
 	};
 
+#include "inject_media_mg.inc"
+
+#define REDWOOD_VCP_HEVC_CFG_PATH "/redwood/lib/vcp_hevc.cfg"
+
+/*
+ * VCPHEVC.videocodec reads com.apple.VideoProcessing preferences via CFStringGetCStringPtr(),
+ * which returns NULL on arm64e NSTaggedPointerString (including XPC-deserialized short keys like
+ * "config", "threading", "max-threads"). Interpose com.apple.VideoProcessing reads in-process
+ * and return a single static compile-time CFSTR("config") -> CFSTR("/redwood/lib/vcp_hevc.cfg")
+ * pair (both non-tagged, world-readable inside cameracaptured's sandbox -> 3.7x faster, ~31 fps).
+ */
+static CFDictionaryRef
+redwood_vcp_prefs_dict(void)
+{
+	static CFDictionaryRef cached;
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+
+	pthread_mutex_lock(&lock);
+	if (cached == NULL && access(REDWOOD_VCP_HEVC_CFG_PATH, R_OK) == 0) {
+		const void *k = CFSTR("config");
+		const void *v = CFSTR(REDWOOD_VCP_HEVC_CFG_PATH);
+
+		cached = CFDictionaryCreate(kCFAllocatorDefault, &k, &v, 1,
+		    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+		say("redwood: media: VCPHEVC config active (%s)\n", REDWOOD_VCP_HEVC_CFG_PATH);
+	}
+	CFDictionaryRef out = cached != NULL ? (CFDictionaryRef)CFRetain(cached) : NULL;
+	pthread_mutex_unlock(&lock);
+	return out;
+}
+
+static bool
+is_vcp_domain(CFStringRef applicationID)
+{
+	return applicationID != NULL && CFEqual(applicationID, CFSTR("com.apple.VideoProcessing"));
+}
+
+static CFDictionaryRef
+redwood_CFPreferencesCopyMultiple(CFArrayRef keysToFetch, CFStringRef applicationID,
+    CFStringRef userName, CFStringRef hostName)
+{
+	if (is_vcp_domain(applicationID)) {
+		CFDictionaryRef d = redwood_vcp_prefs_dict();
+		if (d != NULL) {
+			return d;
+		}
+	}
+	return CFPreferencesCopyMultiple(keysToFetch, applicationID, userName, hostName);
+}
+
+static CFArrayRef
+redwood_CFPreferencesCopyKeyList(CFStringRef applicationID, CFStringRef userName, CFStringRef hostName)
+{
+	if (is_vcp_domain(applicationID)) {
+		CFDictionaryRef d = redwood_vcp_prefs_dict();
+		if (d != NULL) {
+			const void *k = CFSTR("config");
+			CFRelease(d);
+			return CFArrayCreate(kCFAllocatorDefault, &k, 1, &kCFTypeArrayCallBacks);
+		}
+	}
+	return CFPreferencesCopyKeyList(applicationID, userName, hostName);
+}
+
+static CFPropertyListRef
+redwood_CFPreferencesCopyAppValue(CFStringRef key, CFStringRef applicationID)
+{
+	if (is_vcp_domain(applicationID) && key != NULL && CFEqual(key, CFSTR("config")) &&
+	    access(REDWOOD_VCP_HEVC_CFG_PATH, R_OK) == 0) {
+		return CFRetain(CFSTR(REDWOOD_VCP_HEVC_CFG_PATH));
+	}
+	return CFPreferencesCopyAppValue(key, applicationID);
+}
+
+static CFPropertyListRef
+redwood_CFPreferencesCopyValue(CFStringRef key, CFStringRef applicationID,
+    CFStringRef userName, CFStringRef hostName)
+{
+	if (is_vcp_domain(applicationID) && key != NULL && CFEqual(key, CFSTR("config")) &&
+	    access(REDWOOD_VCP_HEVC_CFG_PATH, R_OK) == 0) {
+		return CFRetain(CFSTR(REDWOOD_VCP_HEVC_CFG_PATH));
+	}
+	return CFPreferencesCopyValue(key, applicationID, userName, hostName);
+}
+
+DYLD_INTERPOSE(redwood_CFPreferencesCopyMultiple, CFPreferencesCopyMultiple)
+DYLD_INTERPOSE(redwood_CFPreferencesCopyKeyList, CFPreferencesCopyKeyList)
+DYLD_INTERPOSE(redwood_CFPreferencesCopyAppValue, CFPreferencesCopyAppValue)
+DYLD_INTERPOSE(redwood_CFPreferencesCopyValue, CFPreferencesCopyValue)
+
 extern bool _os_feature_enabled_impl(const char *domain, const char *feature);
 extern id MTLCreateSystemDefaultDevice(void);
 extern int FigCapturePreloadShaders(void);
@@ -568,6 +658,37 @@ audio_source_start(id self, SEL selector, id *error)
 	return YES;
 }
 
+/*
+ * Clamp FigAudioCaptureConnectionConfiguration audioCaptureMode away from Cinematic (>=2),
+ * which requests 6-channel Spatial Audio Mix + E5RT/ANE AudioRemixSessionManager.
+ * Mode 1 (Stereo) / 0 (Mono) records clean synced AAC from RedwoodAudio's 4-ch Codec input.
+ */
+static IMP original_audio_cfg_set_mode;
+static IMP original_audio_cfg_get_mode;
+
+static void
+audio_cfg_set_mode(id self, SEL selector, int mode)
+{
+	static unsigned log_cnt;
+
+	if (mode >= 2) {
+		if (log_cnt < 8) {
+			log_cnt++;
+			say("redwood: media: clamping audioCaptureMode %d -> 1 (Stereo; no ANE Cinematic Audio Mix)\n", mode);
+		}
+		mode = 1;
+	}
+	((void (*)(id, SEL, int))original_audio_cfg_set_mode)(self, selector, mode);
+}
+
+static int
+audio_cfg_get_mode(id self, SEL selector)
+{
+	int mode = ((int (*)(id, SEL))original_audio_cfg_get_mode)(self, selector);
+
+	return mode >= 2 ? 1 : mode;
+}
+
 static IMP original_quality_prioritization;
 
 static int
@@ -594,10 +715,18 @@ static void
 sbp_node_prepare(id self, SEL selector)
 {
 	Class super_cls = self != nil ? class_getSuperclass(object_getClass(self)) : Nil;
-	Method m = super_cls != Nil ? class_getInstanceMethod(super_cls, selector) : NULL;
-	IMP super_imp = m != NULL ? method_getImplementation(m) : NULL;
+	IMP super_imp = NULL;
 	static unsigned log_cnt;
 
+	while (super_cls != Nil) {
+		Method m = class_getInstanceMethod(super_cls, selector);
+		IMP cand = m != NULL ? method_getImplementation(m) : NULL;
+		if (cand != NULL && cand != (IMP)sbp_node_prepare) {
+			super_imp = cand;
+			break;
+		}
+		super_cls = class_getSuperclass(super_cls);
+	}
 	if (log_cnt < 12) {
 		log_cnt++;
 		say("redwood: media: -[%s prepareForCurrentConfigurationToBecomeLive] super-only (Path B1)\n",
@@ -1191,6 +1320,14 @@ static struct replacement {
 	  (IMP)shared_vendor, &original_shared_vendor, false, false },
 	{ "BWAudioSourceNode", "start:",
 	  (IMP)audio_source_start, &original_audio_source_start, true, false },
+	{ "FigAudioCaptureConnectionConfiguration", "setAudioCaptureMode:",
+	  (IMP)audio_cfg_set_mode, &original_audio_cfg_set_mode, true, false },
+	{ "FigAudioCaptureConnectionConfiguration", "audioCaptureMode",
+	  (IMP)audio_cfg_get_mode, &original_audio_cfg_get_mode, true, false },
+	{ "BWAudioRemixAnalysisMetadataNode", "prepareForCurrentConfigurationToBecomeLive",
+	  (IMP)sbp_node_prepare, NULL, true, false },
+	{ "BWAudioRemixAnalysisMetadataNode", "renderSampleBuffer:forInput:",
+	  (IMP)sbp_node_render, NULL, true, false },
 	{ "FigVideoCaptureConnectionConfiguration", "videoStabilizationMethod",
 	  (IMP)video_stabilization_method, NULL, true, false },
 	{ "FigVideoCaptureConnectionConfiguration", "videoStabilizationType",
@@ -1264,8 +1401,10 @@ image_added(__unused const struct mach_header *header, __unused intptr_t image_s
 		if (cls == NULL) {
 			continue;
 		}
-		Method m = r->instance ? class_getInstanceMethod(cls, sel_registerName(r->selector)) :
-		    class_getClassMethod(cls, sel_registerName(r->selector));
+		SEL sel = sel_registerName(r->selector);
+		Class target_cls = r->instance ? cls : object_getClass((id)cls);
+		Method m = r->instance ? class_getInstanceMethod(cls, sel) :
+		    class_getClassMethod(cls, sel);
 		IMP orig = m != NULL ? method_getImplementation(m) : NULL;
 		if (orig == NULL) {
 			continue;
@@ -1274,9 +1413,71 @@ image_added(__unused const struct mach_header *header, __unused intptr_t image_s
 		if (r->original != NULL) {
 			*r->original = orig;
 		}
-		method_setImplementation(m, r->replacement);
+		/* Use class_addMethod first so hooking a subclass that inherits a method (e.g.
+		 * BWAudioRemixAnalysisMetadataNode -> BWNode) never overwrites the superclass IMP. */
+		if (!class_addMethod(target_cls, sel, r->replacement, method_getTypeEncoding(m))) {
+			method_setImplementation(m, r->replacement);
+		}
 		say("redwood: media: hooked %c[%s %s]\n", r->instance ? '-' : '+', r->class_name, r->selector);
 	}
+}
+
+#define REDWOOD_CAM_VOLATILE_STAMP_PATH "/private/var/mobile/Library/Preferences/.redwood_v53_cam_stamp"
+#define REDWOOD_CAM_VOLATILE_STAMP_VAL  "t132v2-v53-3cam-v2\n"
+
+/*
+ * Clear any stale com.apple.VideoProcessing short-string plist keys (VCPHEVC reads our static
+ * non-tagged CFSTR("config") -> /redwood/lib/vcp_hevc.cfg via DYLD_INTERPOSE above), and disable
+ * wirelessdisplay overhead in com.apple.coremedia.
+ */
+static void
+apply_vcphevc_preferences(void)
+{
+	int32_t zero = 0;
+	CFNumberRef z = CFNumberCreate(NULL, kCFNumberSInt32Type, &zero);
+
+	if (z != NULL) {
+		CFPreferencesSetAppValue(CFSTR("wirelessdisplay_max_count"), z, CFSTR("com.apple.coremedia"));
+		CFRelease(z);
+	}
+	CFPreferencesAppSynchronize(CFSTR("com.apple.coremedia"));
+}
+
+/*
+ * Only invalidate com.apple.cameracapture.volatile when our V53 resource stamp changes (or is
+ * missing), avoiding a ~1.6 s CaptureSourceInfo repopulation stall on every cold Camera launch.
+ */
+static void
+invalidate_volatile_camera_cache_if_needed(void)
+{
+	char cur[64] = { 0 };
+	bool match = false;
+	int fd = open(REDWOOD_CAM_VOLATILE_STAMP_PATH, O_RDONLY);
+
+	if (fd >= 0) {
+		ssize_t n = read(fd, cur, sizeof(cur) - 1);
+		close(fd);
+		if (n > 0 && strcmp(cur, REDWOOD_CAM_VOLATILE_STAMP_VAL) == 0) {
+			match = true;
+		}
+	}
+	if (match) {
+		say("redwood: media: reusing cached com.apple.cameracapture.volatile (stamp matched)\n");
+		return;
+	}
+	unlink("/private/var/mobile/Library/Preferences/com.apple.cameracapture.volatile.plist");
+	unlink("/private/var/root/Library/Preferences/com.apple.cameracapture.volatile.plist");
+	unlink("/private/var/preferences/com.apple.cameracapture.volatile.plist");
+	CFPreferencesSetValue(CFSTR("CaptureSourceInfo"), NULL, CFSTR("com.apple.cameracapture.volatile"),
+	    kCFPreferencesCurrentUser, kCFPreferencesCurrentHost);
+	CFPreferencesSynchronize(CFSTR("com.apple.cameracapture.volatile"),
+	    kCFPreferencesCurrentUser, kCFPreferencesCurrentHost);
+	fd = open(REDWOOD_CAM_VOLATILE_STAMP_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (fd >= 0) {
+		(void)write(fd, REDWOOD_CAM_VOLATILE_STAMP_VAL, strlen(REDWOOD_CAM_VOLATILE_STAMP_VAL));
+		close(fd);
+	}
+	say("redwood: media: refreshed com.apple.cameracapture.volatile for %s", REDWOOD_CAM_VOLATILE_STAMP_VAL);
 }
 
 __attribute__((constructor))
@@ -1290,6 +1491,7 @@ redwood_torch26_init(void)
 	    strcmp(name, "deferredmediad") != 0)) {
 		return;
 	}
+	apply_vcphevc_preferences();
 	if (strcmp(name, "deferredmediad") == 0) {
 		register_hevc_encoder();
 		(void)dlopen("/System/Library/PrivateFrameworks/CMCapture.framework/CMCapture", RTLD_LAZY | RTLD_GLOBAL);
@@ -1309,13 +1511,7 @@ redwood_torch26_init(void)
 		register_hevc_encoder();
 	}
 	if (strcmp(name, "cameracaptured") == 0) {
-		unlink("/private/var/mobile/Library/Preferences/com.apple.cameracapture.volatile.plist");
-		unlink("/private/var/root/Library/Preferences/com.apple.cameracapture.volatile.plist");
-		unlink("/private/var/preferences/com.apple.cameracapture.volatile.plist");
-		CFPreferencesSetValue(CFSTR("CaptureSourceInfo"), NULL, CFSTR("com.apple.cameracapture.volatile"),
-		    kCFPreferencesCurrentUser, kCFPreferencesCurrentHost);
-		CFPreferencesSynchronize(CFSTR("com.apple.cameracapture.volatile"),
-		    kCFPreferencesCurrentUser, kCFPreferencesCurrentHost);
+		invalidate_volatile_camera_cache_if_needed();
 		const char *fn = getenv("REDWOOD_FIG_NOTES");
 		bool want_notes = (fn != NULL && fn[0] != '\0' && strcmp(fn, "0") != 0) ||
 		    access("/private/var/tmp/fig_notes", F_OK) == 0;
@@ -1324,6 +1520,7 @@ redwood_torch26_init(void)
 		CFPreferencesAppSynchronize(CFSTR("com.apple.coremedia"));
 		(void)dlopen("/System/Library/PrivateFrameworks/CMCapture.framework/CMCapture", RTLD_LAZY | RTLD_GLOBAL);
 		align_cmcapture_compression_caps();
+		front_cam_rotation_watch_start();
 	}
 	say("redwood: media: loaded in %s (pid %d, camera=%d, torch_fd=%d, mediamtl=%d, preload=%d)\n",
 	    name, getpid(), camera_present ? 1 : 0, torch_fd,

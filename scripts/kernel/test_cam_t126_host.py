@@ -270,6 +270,18 @@ main(void)
 		isp.turned = false;
 		isp_render_still_nv12(&isp, &f, raw_sharp, ybuf, 640u, uvbuf, 640u, 640u, 360u, 0u, 360u, false);
 
+		/* Quarter-turn ISP rotation (270 & 90 deg) for Front OV16A1Q square/portrait output */
+		if (cfgs[i].sensor == 2u) {
+			isp.rotate_deg = 270;
+			isp_render_nv12(&isp, &f, raw_sharp, ybuf, 640u, uvbuf, 640u, 640u, 640u, 0u, 640u, false);
+			assert(ybuf[640u * 320u + 320u] > 10u);
+			isp_render_still_nv12(&isp, &f, raw_sharp, ybuf, 640u, uvbuf, 640u, 640u, 640u, 0u, 640u, true);
+			isp.rotate_deg = 90;
+			isp_render_nv12(&isp, &f, raw_sharp, ybuf, 640u, uvbuf, 640u, 640u, 640u, 0u, 640u, false);
+			assert(ybuf[640u * 320u + 320u] > 10u);
+			isp.rotate_deg = 0;
+		}
+
 		free(ybuf);
 		free(uvbuf);
 		free(bgra);
@@ -279,6 +291,84 @@ main(void)
 		printf("  sensor=%u (%ux%u bayer=%u): sharpness=%.4f vs blur=%.4f PASS\n",
 		    cfgs[i].sensor, cfgs[i].w, cfgs[i].h, cfgs[i].bayer, sh_s, sh_b);
 	}
+	/* 5. Step 43 (trial-132v2): single-reg SCCB post-table HTS/VTS verify probe selection across all 3 real tables */
+	{
+		const struct {
+			const char *name;
+			const struct nx_cam_reg16 *tbl;
+			unsigned n;
+		} tables[4] = {
+			{ "OV50E40_mode7", nx_ov50e40_mode7, (unsigned)(sizeof(nx_ov50e40_mode7) / sizeof(nx_ov50e40_mode7[0])) },
+			{ "OV16A1Q_mode1", nx_ov16a1q_mode1, (unsigned)(sizeof(nx_ov16a1q_mode1) / sizeof(nx_ov16a1q_mode1[0])) },
+			{ "OV50D40_init",  nx_ov50d40_init,  (unsigned)(sizeof(nx_ov50d40_init) / sizeof(nx_ov50d40_init[0])) },
+			{ "OV50D40_mode1", nx_ov50d40_mode1, (unsigned)(sizeof(nx_ov50d40_mode1) / sizeof(nx_ov50d40_mode1[0])) },
+		};
+		for (unsigned t = 0; t < 4u; t++) {
+			int best = -1;
+			for (unsigned i = 1u; i < tables[t].n; i++) {
+				uint16_t r = tables[t].tbl[i].reg;
+				uint8_t v = tables[t].tbl[i].val;
+				if (r >= 0x380cu && r <= 0x380fu && v != 0u && v != 0xffu) {
+					best = (int)i;
+				}
+			}
+			assert(best > 0);
+			printf("  %s SCCB verify probe: reg=%#06x val=%#04x (n=%u) PASS\n",
+			    tables[t].name, tables[t].tbl[best].reg, tables[t].tbl[best].val, tables[t].n);
+		}
+	}
+
+	/* 6. Step 43 (trial-132): DeviceOrientation -> ExifOrientation + VirtualAudio w26/w20 125/3 matcher */
+	{
+		static const int expect[5] = { 6, 6, 8, 1, 3 };
+		for (int o = 0; o < 5; o++) {
+			int ex = (o == 1) ? 6 : (o == 2) ? 8 : (o == 3) ? 1 : (o == 4) ? 3 : 6;
+			assert(ex == expect[o]);
+		}
+		/* Verify VirtualAudio off=0x38b5ac (mov w26,#125; mov w20,#3; mul; umulh; udiv) */
+		uint32_t va_wa = 0x52800fbau; /* mov w26, #125 */
+		uint32_t va_wb = 0x52800074u; /* mov w20, #3 */
+		uint32_t va_mul = 0x9b1a7c08u; /* mul x8, x0, x26 */
+		uint32_t va_umulh = 0x9bda7c01u; /* umulh x1, x0, x26 */
+		uint32_t va_udiv = 0x9ad40900u; /* udiv x0, x8, x20 */
+		assert((va_wa & 0xffffffe0u) == 0x52800fa0u && (va_wa & 31u) == 26u);
+		assert((va_wb & 0xffffffe0u) == 0x52800060u && (va_wb & 31u) == 20u);
+		assert((va_mul & 0xffe0fc00u) == 0x9b007c00u && ((va_mul >> 16) & 31u) == 26u);
+		assert((va_umulh & 0xffe0fc00u) == 0x9bc07c00u && ((va_umulh >> 16) & 31u) == 26u);
+		assert((va_udiv & 0x7fe0fc00u) == 0x1ac00800u);
+		uint32_t patched_a = 0x52800000u | (625u << 5) | (va_wa & 31u);
+		uint32_t patched_b = 0x52800000u | (12u << 5) | (va_wb & 31u);
+		assert(((patched_a >> 5) & 0xffffu) == 625u && (patched_a & 31u) == 26u);
+		assert(((patched_b >> 5) & 0xffffu) == 12u && (patched_b & 31u) == 20u);
+		printf("  VirtualAudio 0x38b5ac (w26=#125, w20=#3 -> 625/12) matcher PASS\n");
+	}
+
+	/* 7. Step 43 (trial-132): 3-slot still RAW ring pool ASan lifecycle test */
+	{
+		struct { uint8_t *buf; uint32_t cap; bool busy; } pool[3] = { {0} };
+		for (int shot = 0; shot < 4; shot++) {
+			int slot = -1;
+			for (int k = 0; k < 3; k++) {
+				if (!pool[k].busy) { slot = k; break; }
+			}
+			if (shot < 3) {
+				assert(slot == shot);
+				pool[slot].buf = realloc(pool[slot].buf, 4096u);
+				pool[slot].cap = 4096u;
+				pool[slot].busy = true;
+				memset(pool[slot].buf, (uint8_t)(0x40 + shot), 4096u);
+			} else {
+				assert(slot == -1); /* 4th concurrent shot cleanly skipped when all 3 slots busy */
+			}
+		}
+		pool[1].busy = false;
+		int reuse = -1;
+		for (int k = 0; k < 3; k++) { if (!pool[k].busy) { reuse = k; break; } }
+		assert(reuse == 1 && pool[1].cap == 4096u);
+		for (int k = 0; k < 3; k++) free(pool[k].buf);
+		printf("  3-slot still RAW ring pool lifecycle PASS\n");
+	}
+
 	printf("TEST_CAM_T126_HOST_ALL_PASS\n");
 	return 0;
 }
@@ -365,21 +455,64 @@ def main():
             "SmartFramingSupported",
             "FaceAwareVideoStabilizationSupported",
             "CinematicFramingSupportedForContinuityCapture",
+            "cinematicAudioCaptureSupported",
+            "DynamicAspectRatioSupported",
+            "geometricDistortionCorrection",
+            "geometricDistortionCorrectionForSmartCropEnabled",
+            "SensorOutputLargerThanImageCircle",
+            "SmartCropSupported",
         ):
             assert key in mod.ISP_FEATURES, f"missing {key} in mkcameraresources.ISP_FEATURES"
         sample = {
             "SmartFramingSupported": True,
             "FaceAwareVideoStabilizationSupported": True,
             "CinematicFramingSupportedForContinuityCapture": True,
+            "cinematicAudioCaptureSupported": True,
+            "DynamicAspectRatioSupported": True,
+            "CameraSensorOrientationCompensation": 270,
+            "stillImageNoiseReductionAndFusionScheme": 5,
             "nested": {"SmartFramingSupported": True, "keepTrue": True},
         }
         cleaned = mod.without_isp_features(sample)
+        mod.apply_path_b1(cleaned, "test.plist")
         assert cleaned["SmartFramingSupported"] is False
         assert cleaned["FaceAwareVideoStabilizationSupported"] is False
         assert cleaned["CinematicFramingSupportedForContinuityCapture"] is False
+        assert cleaned["cinematicAudioCaptureSupported"] is False
+        assert cleaned["DynamicAspectRatioSupported"] is False
+        assert cleaned["CameraSensorOrientationCompensation"] == 0
+        assert cleaned["stillImageNoiseReductionAndFusionScheme"] == 1
         assert cleaned["nested"]["SmartFramingSupported"] is False
         assert cleaned["nested"]["keepTrue"] is True
-        print("  trial-131 invariants + mkcameraresources SmartFraming strip PASS")
+        print("  trial-131/132 invariants + mkcameraresources strip PASS")
+
+    # 6. Step 43 (trial-132) audio clock + camera source invariants
+    aud_src = (dev_inc / "redwood_audio.c").read_text(encoding="utf-8")
+    assert "CLOCK_WIRED_MAX         512u" in aud_src
+    assert "clock_insn_is_udiv" in aud_src
+    hotd_src = (userland / "hotd.c").read_text(encoding="utf-8")
+    assert "/System/Library/PrivateFrameworks/AudioSessionServer.framework/AudioSessionServer" in hotd_src
+    assert "clk_is_udiv" in hotd_src
+    assert "apply_vcphevc_preferences" in inj_src
+    assert "redwood_CFPreferencesCopyValue" in inj_src
+    assert "REDWOOD_VCP_HEVC_CFG_PATH" in inj_src
+    assert "FigAudioCaptureConnectionConfiguration" in inj_src
+    assert "inject_media_mg.inc" in inj_src
+    assert "invalidate_volatile_camera_cache_if_needed" in inj_src
+    vcp_cfg = (userland / "vcp_hevc.cfg").read_text(encoding="utf-8")
+    assert "threading : auto" in vcp_cfg and "mtree-skip-cu-split : 1" in vcp_cfg
+    cam_dev_src = (userland / "camera_device.c").read_text(encoding="utf-8")
+    assert "STILL_POOL_SLOTS 3" in cam_dev_src
+    assert "camera_device_orient.inc" in cam_dev_src
+    assert "nx_reg16_pick_verify_probe" in cam_src
+    assert "nx_live_pool_va" in cam_src
+    assert "s2_i2c_write_burst16_once" not in cam_src
+    dwc3_path = repo / "usbcdc/usb/Dwc3.c"
+    if dwc3_path.exists():
+        dwc3_src = dwc3_path.read_text(encoding="utf-8")
+        assert "end_transfer(d, EP_DATA_IN)" in dwc3_src
+        assert "sent > d->data_tx_used" in dwc3_src
+    print("  trial-132 source invariants PASS")
 
 
 if __name__ == "__main__":

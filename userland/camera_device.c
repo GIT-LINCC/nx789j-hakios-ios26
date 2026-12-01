@@ -423,6 +423,13 @@ struct af_search {
 	bool            peak_prediction;
 };
 
+#define STILL_POOL_SLOTS 3
+struct still_slot {
+	uint8_t *buf;
+	uint32_t cap;
+	bool     busy;
+};
+
 struct stream {
 	CFArrayRef      formats;
 	CFDictionaryRef supported;
@@ -435,6 +442,8 @@ struct stream {
 	double          min_fps, max_fps;
 	float           zoom;
 	uint32_t        exposure_bias, said_bias;
+	int64_t         device_orientation;
+	int             exif_mode;
 	struct af_search af_search;
 	const struct camera *camera;
 	struct redwood_camera_profile profile;
@@ -446,6 +455,9 @@ struct stream {
 	struct output   out[OUTPUTS];
 	pthread_mutex_t lock;
 	pthread_t       worker;
+	dispatch_queue_t still_queue;
+	dispatch_queue_t still_deliver_queue;
+	struct still_slot still_pool[STILL_POOL_SLOTS];
 	volatile int    state;
 	bool            worker_started;
 	int             torch;
@@ -621,7 +633,11 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 
 		value = CFArrayCreate(NULL, (const void **)&srgb, 1, &kCFTypeArrayCallBacks);
 		CFRelease(srgb);
-	} else if (key_is(key, "ColorSpace") || key_is(key, "DeviceOrientation")) {
+	} else if (key_is(key, "DeviceOrientation")) {
+		pthread_mutex_lock(&s->lock);
+		value = number_i(s->device_orientation);
+		pthread_mutex_unlock(&s->lock);
+	} else if (key_is(key, "ColorSpace")) {
 		value = number_i(0);
 	} else if (key_is(key, "FlashMode")) {
 		pthread_mutex_lock(&s->lock);
@@ -705,6 +721,7 @@ dict_number(CFDictionaryRef d, const char *name, double otherwise)
 }
 
 #include "camera_device_focus.inc"
+#include "camera_device_orient.inc"
 
 static OSStatus
 stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
@@ -877,6 +894,10 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		s->flash_mode = fm;
 		pthread_mutex_unlock(&s->lock);
 		say("stream: flash mode %s", fm == 1 ? "ForceFlashOn" : (fm == 2 ? "Auto" : "ForceFlashOff"));
+		return 0;
+	}
+	if (key_is(key, "DeviceOrientation")) {
+		device_orientation_set(s, value);
 		return 0;
 	}
 	if (key_is(key, "StillImageCaptureNow")) {

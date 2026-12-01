@@ -1,7 +1,9 @@
 /*
  * Stream frame rendering, metadata attachment, contrast autofocus state machine,
- * and /dev/redwood-camera worker thread (included by camera_device.c).
+ * 3-slot still RAW ring pool + decoupled delivery queues, and /dev/redwood-camera worker thread
+ * (included by camera_device.c).
  */
+#include <sys/sysctl.h>
 
 /*
  * ModuleInfo follows V53/CameraSetup.plist's ModuleIDSchemeVersion 1 and BWFigVideoCaptureDevice:
@@ -186,7 +188,7 @@ md_put(CFMutableDictionaryRef m, int key, CFTypeRef value)
 /* the frame's metadata, as H10ISP/H16ISP's stream gives them (see md_names) */
 static CFDictionaryRef
 frame_metadata(const struct isp *isp, const struct redwood_camera_frame *f, CFStringRef port, int af_status,
-    bool af_locked, unsigned focus_pos, int64_t focus_cmdid)
+    bool af_locked, bool af_stable, unsigned focus_pos, int64_t focus_cmdid)
 {
 	CFMutableDictionaryRef m;
 	if (md_attachment == NULL) {
@@ -209,49 +211,79 @@ frame_metadata(const struct isp *isp, const struct redwood_camera_frame *f, CFSt
 	if (af_status >= 0) {
 		md_put(m, MD_AFSTATUS, number_i(af_status));
 		md_put(m, MD_AFLOCKED, CFRetain(af_locked ? kCFBooleanTrue : kCFBooleanFalse));
-		md_put(m, MD_AFSTABLE, CFRetain(af_status == 2 ? kCFBooleanTrue : kCFBooleanFalse));
+		md_put(m, MD_AFSTABLE, CFRetain(af_stable ? kCFBooleanTrue : kCFBooleanFalse));
 		md_put(m, MD_FOCUSPOS, number_i((int64_t)focus_pos));
 		if (focus_cmdid != 0) {
 			md_put(m, MD_FOCUSCMDID, number_i(focus_cmdid));
 		}
-		if (md_focus_peaks != NULL) {
-			md_put(m, MD_FOCUSPEAKS, CFRetain(md_focus_peaks));
-		}
+	}
+	if (md_focus_peaks != NULL) {
+		md_put(m, MD_FOCUSPEAKS, CFRetain(md_focus_peaks));
 	}
 	return m;
 }
 
-static void
-deliver(struct stream *s, struct output *out, const struct isp *isp, const struct redwood_camera_frame *f, const uint8_t *raw,
-    CFDictionaryRef metadata)
+struct shot_env {
+	float           lux, cct;
+	bool            redeye, flash_lit, torch;
+	int32_t         exif_orientation;
+};
+
+static CVPixelBufferRef
+picture_buffer(struct output *out, uint32_t *pf, uint32_t *width, uint32_t *height)
 {
 	CVPixelBufferRef pb = output_buffer(out);
-	uint32_t pf, width, height;
 
 	if (pb == NULL) {
-		return;
+		return NULL;
 	}
-	pf = CVPixelBufferGetPixelFormatType(pb);
-	width = (uint32_t)CVPixelBufferGetWidth(pb);
-	height = (uint32_t)CVPixelBufferGetHeight(pb);
-	if (width == 0 || height == 0 ||
-	    (pf != PF_420F && pf != PF_420V && pf != PF_X420 && pf != PF_X422 && pf != PF_XF20 && pf != PF_BGRA)) {
+	*pf = CVPixelBufferGetPixelFormatType(pb);
+	*width = (uint32_t)CVPixelBufferGetWidth(pb);
+	*height = (uint32_t)CVPixelBufferGetHeight(pb);
+	if (*width == 0 || *height == 0 ||
+	    (*pf != PF_420F && *pf != PF_420V && *pf != PF_X420 && *pf != PF_X422 && *pf != PF_XF20 && *pf != PF_BGRA)) {
 		if (out->delivered == 0 && out->said_shape == false) {
 			out->said_shape = true;
-			say("%s: %ux%u %c%c%c%c buffers are not for this ISP", out->name, width, height, pf >> 24, pf >> 16 & 255,
-			    pf >> 8 & 255, pf & 255);
+			say("%s: %ux%u %c%c%c%c buffers are not for this ISP", out->name, *width, *height, *pf >> 24,
+			    *pf >> 16 & 255, *pf >> 8 & 255, *pf & 255);
 		}
 		CVPixelBufferRelease(pb);
-		return;
+		return NULL;
+	}
+	return pb;
+}
+
+static uint32_t
+still_render_pieces(void)
+{
+	int ncpu = 0;
+	size_t size = sizeof(ncpu);
+	unsigned half;
+
+	if (sysctlbyname("hw.ncpu", &ncpu, &size, NULL, 0) != 0 || ncpu < 1) {
+		return 2;
+	}
+	half = (unsigned)ncpu / 2;
+	return half < 2 ? 2 : half;
+}
+
+static void
+render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t width, uint32_t height,
+    const struct isp *isp, const struct redwood_camera_frame *f, const uint8_t *raw, bool still)
+{
+	struct render_job job = { isp, f, raw, pb, pf, width, height, 8, still && pf != PF_BGRA };
+	bool governed = still && !rigging_switch_on("REDWOOD_STILL_SWARM", "/private/var/tmp/redwood_still_swarm");
+	uint64_t began;
+	double still_y = 0, still_cb = 0, still_cr = 0;
+
+	if (governed) {
+		job.pieces = still_render_pieces();
 	}
 	CVPixelBufferLockBaseAddress(pb, 0);
-
-	bool is_still = strncmp(out->name, "StillImage", 10) == 0;
-	struct render_job job = { isp, f, raw, pb, pf, width, height, 8, is_still && pf != PF_BGRA };
-	uint64_t began = mach_absolute_time();
-
-	dispatch_apply_f(job.pieces, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &job, render_piece);
-	double still_y = 0, still_cb = 0, still_cr = 0;
+	began = mach_absolute_time();
+	dispatch_apply_f(job.pieces,
+	    dispatch_get_global_queue(governed ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INTERACTIVE, 0),
+	    &job, render_piece);
 
 	if (job.still) {
 		const uint8_t *yp = CVPixelBufferGetBaseAddressOfPlane(pb, 0), *cp = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
@@ -311,43 +343,73 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		if (tb.denom == 0) {
 			mach_timebase_info(&tb);
 		}
-		say("%s: %ux%u %c%c%c%c made of every pixel in %.0f ms; Y %.0f Cb %.0f Cr %.0f; exposure %u lines gain %.2fx, AE's tone curve %.2f",
+		say("%s: %ux%u %c%c%c%c made of every pixel in %.0f ms (%u pieces on %s); Y %.0f Cb %.0f Cr %.0f; exposure %u lines gain %.2fx, AE's tone curve %.2f",
 		    out->name, width, height, pf >> 24, pf >> 16 & 255, pf >> 8 & 255, pf & 255,
-		    (double)(mach_absolute_time() - began) * tb.numer / tb.denom / 1e6, still_y, still_cb, still_cr,
+		    (double)(mach_absolute_time() - began) * tb.numer / tb.denom / 1e6,
+		    job.pieces, governed ? "QOS_CLASS_UTILITY" : "QOS_CLASS_USER_INTERACTIVE",
+		    still_y, still_cb, still_cr,
 		    f->exposure_lines, f->gain_unity ? (double)f->gain / f->gain_unity : 0, isp->drc);
 	}
 	CVPixelBufferUnlockBaseAddress(pb, 0);
-	CVBufferSetAttachments(pb, colour_attachments(), kCVAttachmentMode_ShouldPropagate);
+}
 
-	if (metadata != NULL) {
-		CFMutableDictionaryRef m = CFDictionaryCreateMutableCopy(NULL, 0, metadata);
+static void
+attach_metadata(struct stream *s, struct output *out, CVPixelBufferRef pb, CFDictionaryRef metadata,
+    const struct isp *isp, const struct shot_env *env)
+{
+	CFMutableDictionaryRef m;
 
-		if (is_still) {
-			/* V53 DefaultSensorIDs: PortTypeBack = 0x0903, PortTypeBackSuperWide = 0x0972, PortTypeFrontSuperWide = 0x0914 */
-			put(m, "SensorID", number_i32(s->camera->sensor == 1 ? 0x0903 : (s->camera->sensor == 3 ? 0x0972 : 0x0914)));
-			put(m, "ExifOrientation", number_i32(6));
-			put(m, "AWBRGain", number_i32((int32_t)(isp->wb[0] * 4096.0f + 0.5f)));
-			put(m, "AWBGGain", number_i32(4096));
-			put(m, "AWBBGain", number_i32((int32_t)(isp->wb[2] * 4096.0f + 0.5f)));
-			if (s->last_lux >= 0 && isfinite(s->last_lux)) {
-				put(m, "LuxLevel", number_f(s->last_lux));
-			}
-			if (s->last_cct > 0 && isfinite(s->last_cct)) {
-				put(m, "CCT", number_f(s->last_cct));
-			}
-			if (s->still_redeye_wanted) {
-				put(m, "RedEyeAuxiliaryImage", CFRetain(kCFBooleanTrue));
-			}
-			if (s->torch >= 0) {
-				CFMutableDictionaryRef exif = (CFMutableDictionaryRef)new_dict();
-
-				put(exif, "Flash", number_i32(s->flash_lit ? 1 : 16));
-				put(m, "{Exif}", exif);
-			}
-		}
-		CVBufferSetAttachment(pb, md_attachment, m, kCVAttachmentMode_ShouldPropagate);
-		CFRelease(m);
+	if (metadata == NULL) {
+		return;
 	}
+	m = CFDictionaryCreateMutableCopy(NULL, 0, metadata);
+	if (strncmp(out->name, "StillImage", 10) == 0) {
+		/* V53 DefaultSensorIDs: PortTypeBack = 0x0903, PortTypeBackSuperWide = 0x0972, PortTypeFrontSuperWide = 0x0914 */
+		put(m, "SensorID", number_i32(s->camera->sensor == 1 ? 0x0903 : (s->camera->sensor == 3 ? 0x0972 : 0x0914)));
+		if (env->exif_orientation != 0) {
+			put(m, "ExifOrientation", number_i32(env->exif_orientation));
+		}
+		put(m, "AWBRGain", number_i32((int32_t)(isp->wb[0] * 4096.0f + 0.5f)));
+		put(m, "AWBGGain", number_i32(4096));
+		put(m, "AWBBGain", number_i32((int32_t)(isp->wb[2] * 4096.0f + 0.5f)));
+		if (env->lux >= 0 && isfinite(env->lux)) {
+			put(m, "LuxLevel", number_f(env->lux));
+		}
+		if (env->cct > 0 && isfinite(env->cct)) {
+			put(m, "CCT", number_f(env->cct));
+		}
+		if (env->redeye) {
+			put(m, "RedEyeAuxiliaryImage", CFRetain(kCFBooleanTrue));
+		}
+		if (env->torch) {
+			CFMutableDictionaryRef exif = (CFMutableDictionaryRef)new_dict();
+
+			put(exif, "Flash", number_i32(env->flash_lit ? 1 : 16));
+			put(m, "{Exif}", exif);
+		}
+	}
+	CVBufferSetAttachment(pb, md_attachment, m, kCVAttachmentMode_ShouldPropagate);
+	CFRelease(m);
+}
+
+static void
+deliver(struct stream *s, struct output *out, const struct isp *isp, const struct redwood_camera_frame *f, const uint8_t *raw,
+    CFDictionaryRef metadata)
+{
+	uint32_t pf, width, height;
+	CVPixelBufferRef pb = picture_buffer(out, &pf, &width, &height);
+	struct shot_env env;
+	bool is_still;
+
+	if (pb == NULL) {
+		return;
+	}
+	is_still = strncmp(out->name, "StillImage", 10) == 0;
+	render_picture(out, pb, pf, width, height, isp, f, raw, is_still);
+	CVBufferSetAttachments(pb, colour_attachments(), kCVAttachmentMode_ShouldPropagate);
+	env = (struct shot_env){ s->last_lux, s->last_cct, s->still_redeye_wanted, s->flash_lit, s->torch >= 0,
+	    still_exif_orientation(s) };
+	attach_metadata(s, out, pb, metadata, isp, &env);
 
 	CMTime pts = CMClockMakeHostTimeFromSystemUnits(f->time);
 
@@ -364,6 +426,188 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 	if (out->delivered++ == 0) {
 		say("%s: the first picture given (%ux%u %c%c%c%c)", out->name, width, height, pf >> 24, pf >> 16 & 255,
 		    pf >> 8 & 255, pf & 255);
+	}
+}
+
+struct still_job {
+	struct stream *s;
+	struct output *out;
+	void *          handler;
+	CVPixelBufferRef pb;
+	CFDictionaryRef metadata;
+	struct isp      isp;
+	struct shot_env env;
+	uint32_t        pf, width, height;
+	uint32_t        frame_bytes;
+	int             slot_idx;
+	CMTime          pts;
+	uint64_t        enqueued;
+};
+
+static void
+still_release_slot(struct stream *s, int *slot_idx)
+{
+	if (*slot_idx >= 0 && *slot_idx < STILL_POOL_SLOTS) {
+		pthread_mutex_lock(&s->lock);
+		s->still_pool[*slot_idx].busy = false;
+		pthread_mutex_unlock(&s->lock);
+		*slot_idx = -1;
+	}
+}
+
+static void
+still_free(struct still_job *j)
+{
+	still_release_slot(j->s, &j->slot_idx);
+	CVPixelBufferRelease(j->pb);
+	if (j->handler != NULL) {
+		CFRelease(j->handler);
+	}
+	if (j->metadata != NULL) {
+		CFRelease(j->metadata);
+	}
+	free(j);
+}
+
+static void
+still_deliver(void *context)
+{
+	struct still_job *j = context;
+	struct stream *s = j->s;
+	static mach_timebase_info_data_t tb;
+	bool live;
+
+	if (tb.denom == 0) {
+		mach_timebase_info(&tb);
+	}
+	pthread_mutex_lock(&s->lock);
+	live = s->state == CAM_STREAM_ACTIVE;
+	pthread_mutex_unlock(&s->lock);
+	if (live && j->handler != NULL) {
+		uint64_t hand = mach_absolute_time();
+
+		((pixel_buffer_handler)j->handler)(j->pb, j->pts);
+		double handler_ms = (double)(mach_absolute_time() - hand) * tb.numer / tb.denom / 1e6;
+
+		if (j->out->delivered++ == 0) {
+			say("%s: the first picture given (%ux%u %c%c%c%c)", j->out->name, j->width, j->height,
+			    j->pf >> 24, j->pf >> 16 & 255, j->pf >> 8 & 255, j->pf & 255);
+		}
+		pthread_mutex_lock(&s->lock);
+		say("the photograph is given (%llu so far, exif=%d): %.0f ms in graph handler",
+		    (unsigned long long)++s->stills_given, j->env.exif_orientation, handler_ms);
+		pthread_mutex_unlock(&s->lock);
+	}
+	still_free(j);
+}
+
+static void
+still_run(void *context)
+{
+	struct still_job *j = context;
+	struct stream *s = j->s;
+	const uint8_t *frame = s->still_pool[j->slot_idx].buf;
+	const struct redwood_camera_frame *f = (const void *)frame;
+	const uint8_t *raw = frame + f->header_bytes;
+	static mach_timebase_info_data_t tb;
+	bool live;
+
+	if (tb.denom == 0) {
+		mach_timebase_info(&tb);
+	}
+	pthread_mutex_lock(&s->lock);
+	live = s->state == CAM_STREAM_ACTIVE;
+	pthread_mutex_unlock(&s->lock);
+	if (live) {
+		j->pts = CMClockMakeHostTimeFromSystemUnits(f->time);
+		say("the %s's photograph of frame %llu begins rendering after %.0f ms in queue",
+		    j->out->name, (unsigned long long)f->sequence,
+		    (double)(mach_absolute_time() - j->enqueued) * tb.numer / tb.denom / 1e6);
+		render_picture(j->out, j->pb, j->pf, j->width, j->height, &j->isp, f, raw, true);
+		CVBufferSetAttachments(j->pb, colour_attachments(), kCVAttachmentMode_ShouldPropagate);
+		attach_metadata(s, j->out, j->pb, j->metadata, &j->isp, &j->env);
+	}
+	still_release_slot(s, &j->slot_idx);
+	if (live) {
+		pthread_mutex_lock(&s->lock);
+		live = s->state == CAM_STREAM_ACTIVE;
+		pthread_mutex_unlock(&s->lock);
+	}
+	if (live && s->still_deliver_queue != NULL) {
+		dispatch_async_f(s->still_deliver_queue, j, still_deliver);
+		return;
+	}
+	if (live) {
+		still_deliver(j);
+		return;
+	}
+	still_free(j);
+}
+
+static struct still_job *
+still_prepare(struct stream *s, struct output *out, const struct isp *isp, uint32_t frame_bytes,
+    CFDictionaryRef metadata)
+{
+	uint32_t pf, width, height;
+	int slot_idx = -1;
+
+	for (int i = 0; i < STILL_POOL_SLOTS; i++) {
+		if (!s->still_pool[i].busy) {
+			slot_idx = i;
+			break;
+		}
+	}
+	if (slot_idx < 0) {
+		say("%s: all %d still RAW slots busy: photograph skipped", out->name, STILL_POOL_SLOTS);
+		return NULL;
+	}
+	if (s->still_pool[slot_idx].cap < frame_bytes) {
+		uint8_t *nb = realloc(s->still_pool[slot_idx].buf, frame_bytes);
+		if (nb == NULL) {
+			say("%s: no room for the photograph's frame: skipped", out->name);
+			return NULL;
+		}
+		s->still_pool[slot_idx].buf = nb;
+		s->still_pool[slot_idx].cap = frame_bytes;
+	}
+	CVPixelBufferRef pb = picture_buffer(out, &pf, &width, &height);
+	if (pb == NULL) {
+		return NULL;
+	}
+	struct still_job *j = calloc(1, sizeof(*j));
+	if (j == NULL) {
+		CVPixelBufferRelease(pb);
+		say("%s: no room for the photograph's job: skipped", out->name);
+		return NULL;
+	}
+	s->still_pool[slot_idx].busy = true;
+	j->s = s;
+	j->out = out;
+	j->handler = out->handler != NULL ? (void *)CFRetain(out->handler) : NULL;
+	j->pb = pb;
+	j->metadata = metadata != NULL ? (CFDictionaryRef)CFRetain(metadata) : NULL;
+	j->isp = *isp;
+	j->isp.tuning = NULL;
+	j->env = (struct shot_env){ s->last_lux, s->last_cct, s->still_redeye_wanted, s->flash_lit, s->torch >= 0,
+	    still_exif_orientation(s) };
+	j->pf = pf;
+	j->width = width;
+	j->height = height;
+	j->frame_bytes = frame_bytes;
+	j->slot_idx = slot_idx;
+	return j;
+}
+
+static void
+still_dispatch(struct stream *s, struct still_job *j, const uint8_t *frame)
+{
+	memcpy(s->still_pool[j->slot_idx].buf, frame, j->frame_bytes);
+	j->enqueued = mach_absolute_time();
+	if (s->still_queue != NULL) {
+		dispatch_async_f(s->still_queue, j, still_run);
+	} else {
+		say("%s: the stills' queue is not there: the photograph is skipped", j->out->name);
+		still_free(j);
 	}
 }
 
@@ -655,6 +899,14 @@ worker(void *context)
 
 	mach_timebase_info(&tb);
 	isp_init(&isp);
+	pthread_mutex_lock(&s->lock);
+	s->exif_mode = orient_exif_mode();
+	pthread_mutex_unlock(&s->lock);
+	if (s->exif_mode > 0) {
+		say("stream: photographs ExifOrientation fixed at %d", s->exif_mode);
+	} else if (s->exif_mode < 0) {
+		say("stream: photographs ExifOrientation auto from DeviceOrientation");
+	}
 	while (s->state == CAM_STREAM_ACTIVE) {
 		uint64_t asked = mach_absolute_time();
 
@@ -711,6 +963,27 @@ worker(void *context)
 		}
 		isp.zoom = s->zoom;
 		isp.turned = s->camera->turned;
+		isp.rotate_deg = 0;
+		if (s->camera->sensor == 2) {
+			/* On V53 (iPhone18,1), FrontSuperWide uses RotationDegrees=0 (square sensor
+			 * convention) while NX789J OV16A1Q is physically mounted at 270 deg landscape.
+			 * Rotate in ISP so preview, stills, and video are all upright portrait. */
+			char rbuf[16];
+			const char *rv = rigging_switch_value("REDWOOD_FRONT_ISP_ROT",
+			    "/private/var/tmp/redwood_front_isp_rot", rbuf, sizeof(rbuf));
+			int rdeg = 90;
+			if (rv != NULL) {
+				int parsed = atoi(rv);
+				if (parsed == 0 || parsed == 90 || parsed == 180 || parsed == 270) {
+					rdeg = parsed;
+				}
+			}
+			if (rdeg == 180) {
+				isp.turned = !isp.turned;
+			} else {
+				isp.rotate_deg = rdeg;
+			}
+		}
 		pthread_mutex_lock(&s->lock);
 		isp.bias = s->exposure_bias / 256.0f;
 		pthread_mutex_unlock(&s->lock);
@@ -744,9 +1017,10 @@ worker(void *context)
 		pthread_mutex_lock(&s->lock);
 		focus_cmdid = s->focus_cmdid;
 		pthread_mutex_unlock(&s->lock);
-		int af_status = f->focus == REDWOOD_CAMERA_NO_FOCUS ? -1 :
-		    (af.state == AF_SEARCH || af.state == AF_SETTLE ? 1 : 2);
-		CFDictionaryRef metadata = frame_metadata(&isp, f, s->port, af_status, af_locked, af.at, focus_cmdid);
+		bool af_searching = af.state == AF_SEARCH || af.state == AF_SETTLE;
+		int af_status = f->focus == REDWOOD_CAMERA_NO_FOCUS ? -1 : (af_searching ? 2 : 4);
+		bool af_stable = af.state == AF_WATCH && af.unlike == 0;
+		CFDictionaryRef metadata = frame_metadata(&isp, f, s->port, af_status, af_locked, af_stable, af.at, focus_cmdid);
 
 		if (metadata != NULL) {
 			pthread_mutex_lock(&s->metadata_lock);
@@ -776,6 +1050,8 @@ worker(void *context)
 			}
 		}
 		bool gave_still = false;
+		struct still_job *pending_stills[OUTPUTS];
+		unsigned pending_still_count = 0;
 		uint64_t render_from = mach_absolute_time();
 
 		for (int i = 0; s->state == CAM_STREAM_ACTIVE && i < OUTPUTS; i++) {
@@ -792,9 +1068,14 @@ worker(void *context)
 			if (still && (s->stills_wanted == 0 || hold_still)) {
 				continue;
 			}
-			deliver(s, out, &isp, f, raw, metadata);
 			if (still) {
-				gave_still = true;
+				struct still_job *j = still_prepare(s, out, &isp, (uint32_t)bytes, metadata);
+				if (j != NULL) {
+					pending_stills[pending_still_count++] = j;
+					gave_still = true;
+				}
+			} else {
+				deliver(s, out, &isp, f, raw, metadata);
 			}
 		}
 		mark[4] = mach_absolute_time();
@@ -812,9 +1093,11 @@ worker(void *context)
 				s->flash_lit = false;
 				s->still_flash_wanted = false;
 			}
-			say("the photograph is given (%llu so far)", (unsigned long long)++s->stills_given);
 		}
 		pthread_mutex_unlock(&s->lock);
+		for (unsigned k = 0; k < pending_still_count; k++) {
+			still_dispatch(s, pending_stills[k], buffer);
+		}
 		if (metadata != NULL) {
 			CFRelease(metadata);
 		}
@@ -842,6 +1125,12 @@ worker(void *context)
 			    (unsigned long long)f->sequence, f->sensor, f->width, f->height, st.mean[1], isp.wb[0], isp.wb[2],
 			    f->exposure_lines, f->gain, f->frame_lines, f->focus, isp.digital);
 		}
+	}
+	if (s->still_queue != NULL) {
+		dispatch_sync(s->still_queue, ^{});
+	}
+	if (s->still_deliver_queue != NULL) {
+		dispatch_sync(s->still_deliver_queue, ^{});
 	}
 	free(buffer);
 	isp_destroy(&isp);
@@ -1030,6 +1319,15 @@ stream_finalize(CMBaseObjectRef o)
 	if (s->metadata) {
 		CFRelease(s->metadata);
 	}
+	if (s->still_queue != NULL) {
+		dispatch_release(s->still_queue);
+	}
+	if (s->still_deliver_queue != NULL) {
+		dispatch_release(s->still_deliver_queue);
+	}
+	for (int i = 0; i < STILL_POOL_SLOTS; i++) {
+		free(s->still_pool[i].buf);
+	}
 	if (s->torch >= 0) {
 		close(s->torch);
 	}
@@ -1063,6 +1361,10 @@ stream_create(CFAllocatorRef allocator, const struct camera *camera, CFStringRef
 	memset(s, 0, sizeof(*s));
 	pthread_mutex_init(&s->lock, NULL);
 	pthread_mutex_init(&s->metadata_lock, NULL);
+	dispatch_queue_attr_t still_attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
+	    QOS_CLASS_USER_INITIATED, 0);
+	s->still_queue = dispatch_queue_create("redwood-camera-still", still_attr);
+	s->still_deliver_queue = dispatch_queue_create("redwood-camera-still-deliver", still_attr);
 	s->torch = torch_fd;
 	s->zoom = 1;
 	s->exposure_bias = s->said_bias = 256;

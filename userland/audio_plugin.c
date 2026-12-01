@@ -420,6 +420,11 @@ initialize(__unused AudioServerPlugInDriverRef driver, AudioServerPlugInHostRef 
 		sink = open(REDWOOD_AUDIO_DEVICE, O_WRONLY);
 	}
 	say("redwood: audio: the speaker is with the HAL (%s: %s)\n", REDWOOD_AUDIO_DEVICE, sink < 0 ? strerror(errno) : "open");
+	if (sink >= 0) {
+		pthread_mutex_lock(&lock);
+		volume_to_kernel();
+		pthread_mutex_unlock(&lock);
+	}
 	patch_host_clock();
 	return 0;
 }

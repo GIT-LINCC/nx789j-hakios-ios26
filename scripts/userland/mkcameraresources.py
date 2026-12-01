@@ -42,6 +42,10 @@ ISP_FEATURES = (
     "SmartFramingSupported",
     "FaceAwareVideoStabilizationSupported",
     "CinematicFramingSupportedForContinuityCapture",
+    "cinematicAudioCaptureSupported",
+    "DynamicAspectRatioSupported",
+    "geometricDistortionCorrection",
+    "geometricDistortionCorrectionForSmartCropEnabled",
     "smartCameraSupported",
     "visionDataDeliverySupported",
     "realtimeFSDNetSupported",
@@ -76,6 +80,8 @@ ISP_FEATURES = (
     "ConfigureForStereoPhotoCaptureSupport",
     "StereoVideoCaptureSupported",
     "MultiCamSupported",
+    "SensorOutputLargerThanImageCircle",
+    "SmartCropSupported",
 )
 
 OMITTED_KEYS = (
@@ -121,6 +127,9 @@ def apply_path_b1(value, path="", hits=None):
             if k == "stillImageNoiseReductionAndFusionScheme" and isinstance(v, int) and v > 1:
                 hits.append((f"{path}.{k}", v, 1))
                 value[k] = 1
+            elif k == "CameraSensorOrientationCompensation" and isinstance(v, int) and v != 0:
+                hits.append((f"{path}.{k}", v, 0))
+                value[k] = 0
             else:
                 apply_path_b1(v, f"{path}.{k}", hits)
     elif isinstance(value, list):

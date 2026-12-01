@@ -483,7 +483,7 @@ swift_clock_sync_icache(uintptr_t kv_a, uintptr_t kv_b, size_t len)
 	__asm__ __volatile__ ("dsb ish\n\tisb" ::: "memory");
 }
 
-#define CLOCK_WIRED_MAX         128u
+#define CLOCK_WIRED_MAX         512u
 static uint64_t clock_wired_pas[CLOCK_WIRED_MAX];
 static uint32_t clock_wired_count;
 static bool clock_wiring;
@@ -755,6 +755,12 @@ clock_insn_is_bl(uint32_t w)
 	return (w & 0xfc000000u) == 0x94000000u;
 }
 
+static inline bool
+clock_insn_is_udiv(uint32_t w)
+{
+	return (w & 0x7fe0fc00u) == 0x1ac00800u;
+}
+
 static int
 audio_patch_clock_site(struct redwood_audio_clock_site *req)
 {
@@ -848,10 +854,10 @@ audio_patch_clock_site(struct redwood_audio_clock_site *req)
 	}
 
 	if (kind == REDWOOD_CLK_KIND_INSN_TO_NS) {
-		uint32_t win[11], after_a = 0, after_b = 0;
+		uint32_t win[16], after_a = 0, after_b = 0;
 		uint64_t page_end, pa_a, pa_b;
-		uint32_t off_b, win_n, wa, wb, r, new_a, new_b;
-		bool has_mul = false, has_umulh = false, has_bl = false;
+		uint32_t off_b, win_n, wa, wb, r, rb, new_a, new_b;
+		bool has_mul = false, has_umulh = false, has_div = false;
 		volatile uint32_t *kv_a, *kv_b;
 
 		if ((addr_a & 3ULL) != 0 || (addr_b & 3ULL) != 0 ||
@@ -862,8 +868,8 @@ audio_patch_clock_site(struct redwood_audio_clock_site *req)
 		off_b = (uint32_t)((addr_b - addr_a) / 4ULL);
 		page_end = (addr_a & k_page_mask) + 0x4000ULL;
 		win_n = (uint32_t)((page_end - addr_a) / 4ULL);
-		if (win_n > 11u) {
-			win_n = 11u;
+		if (win_n > 16u) {
+			win_n = 16u;
 		}
 		if (win_n <= off_b + 1u) {
 			return EINVAL;
@@ -874,9 +880,10 @@ audio_patch_clock_site(struct redwood_audio_clock_site *req)
 		wa = win[0];
 		wb = win[off_b];
 		r = wa & 31u;
+		rb = wb & 31u;
 		new_a = 0x52800000u | (tb.numer << 5) | r;
-		new_b = 0x52800002u | (tb.denom << 5);
-		for (uint32_t i = 1u; i < win_n && i <= off_b + 3u; i++) {
+		new_b = 0x52800000u | (tb.denom << 5) | rb;
+		for (uint32_t i = 1u; i < win_n && i <= off_b + 6u; i++) {
 			uint32_t u = win[i];
 			if (clock_insn_is_umulh(u) && ((((u >> 16) & 31u) == r) || (((u >> 5) & 31u) == r))) {
 				has_umulh = true;
@@ -885,13 +892,13 @@ audio_patch_clock_site(struct redwood_audio_clock_site *req)
 				has_mul = true;
 			}
 		}
-		for (uint32_t i = off_b + 1u; i < win_n && i <= off_b + 4u; i++) {
-			if (clock_insn_is_bl(win[i])) {
-				has_bl = true;
+		for (uint32_t i = off_b + 1u; i < win_n && i <= off_b + 8u; i++) {
+			if (clock_insn_is_bl(win[i]) || clock_insn_is_udiv(win[i])) {
+				has_div = true;
 				break;
 			}
 		}
-		if (!has_mul || !has_umulh || !has_bl) {
+		if (!has_mul || !has_umulh || !has_div) {
 			return EOPNOTSUPP;
 		}
 		if (wa == new_a && wb == new_b) {
@@ -902,7 +909,7 @@ audio_patch_clock_site(struct redwood_audio_clock_site *req)
 			req->status = 1u;
 			return 0;
 		}
-		if ((wa & 0xffffffe0u) != 0x52800fa0u || wb != 0x52800062u) {
+		if ((wa & 0xffffffe0u) != 0x52800fa0u || (wb & 0xffffffe0u) != 0x52800060u) {
 			return EOPNOTSUPP;
 		}
 		pa_a = pmap_find_pa(get_task_pmap(current_task()), addr_a);

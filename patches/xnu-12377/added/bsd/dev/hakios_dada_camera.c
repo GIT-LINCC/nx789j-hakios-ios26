@@ -205,11 +205,21 @@ pin_out(unsigned n, bool high)
 
 /* ---- I2C by hand: an output low or let go (pulled up) ---- */
 
+/* Adaptive bit-bang half-period in us: default 2 us (~200 kHz Fast-Mode with TLMM MMIO
+ * overhead), automatically backing off to 3 us / 5 us on any bus NACK or readback mismatch. */
+static uint32_t s2_i2c_half_bit_us = 2u;
+
 static void
 half_bit(void)
 {
-	/* Exact 5 us half-period (100 kHz Standard-Mode I2C) without Mach timer oversleep */
-	s3_spin_us(5u);
+	uint32_t d = s2_i2c_half_bit_us;
+
+	if (d < 1u) {
+		d = 1u;
+	} else if (d > 5u) {
+		d = 5u;
+	}
+	s3_spin_us(d);
 }
 
 static void
@@ -1475,12 +1485,21 @@ s2_i2c_read(const struct s2_bus *b, uint8_t addr7, uint16_t reg, unsigned addr_b
 	if (s2_i2c_read_once(b, addr7, reg, addr_bytes, value, data_bytes, true, &stage)) {
 		return true;
 	}
+	if (s2_i2c_half_bit_us < 5u) {
+		s2_i2c_half_bit_us = 5u;
+		say("live: %s I2C rd NACK at reg=%#x (%s); backing off half_bit -> 5us\n",
+		    b->name, reg, stage != NULL ? stage : "unknown");
+		us(50);
+		if (s2_i2c_read_once(b, addr7, reg, addr_bytes, value, data_bytes, true, &stage)) {
+			return true;
+		}
+	}
 	say("s2: %s addr7=%#04x reg=%#x (P+S): NACK at %s\n",
 	    b->name, addr7, reg, stage != NULL ? stage : "unknown");
 	return false;
 }
 
-/* Sensor I2C register write (1B or 2B register address, 1B data, 1 retry on NACK) */
+/* Sensor I2C register write (1B or 2B register address, 1B data, adaptive backoff on NACK) */
 static bool
 s2_i2c_write_once(const struct s2_bus *b, uint8_t addr7, uint16_t reg, unsigned addr_bytes,
     uint8_t val, const char **fail_stage)
@@ -1512,9 +1531,23 @@ s2_i2c_write(const struct s2_bus *b, uint8_t addr7, uint16_t reg, unsigned addr_
 	if (s2_i2c_write_once(b, addr7, reg, addr_bytes, val, &stage)) {
 		return true;
 	}
+	if (s2_i2c_half_bit_us < 3u) {
+		s2_i2c_half_bit_us = 3u;
+		say("live: %s I2C NACK at reg=%#x (%s); backing off half_bit -> %uus\n",
+		    b->name, reg, stage != NULL ? stage : "unknown", s2_i2c_half_bit_us);
+	}
 	us(20);
 	if (s2_i2c_write_once(b, addr7, reg, addr_bytes, val, &stage)) {
 		return true;
+	}
+	if (s2_i2c_half_bit_us < 5u) {
+		s2_i2c_half_bit_us = 5u;
+		say("live: %s I2C NACK retry at reg=%#x (%s); backing off half_bit -> %uus\n",
+		    b->name, reg, stage != NULL ? stage : "unknown", s2_i2c_half_bit_us);
+		us(50);
+		if (s2_i2c_write_once(b, addr7, reg, addr_bytes, val, &stage)) {
+			return true;
+		}
 	}
 	say("s3b: %s wr addr7=%#04x reg=%#x val=%#04x FAILED (NACK at %s)\n",
 	    b->name, addr7, reg, val, stage != NULL ? stage : "unknown");
@@ -1555,9 +1588,19 @@ s2_i2c_write16(const struct s2_bus *b, uint8_t addr7, uint16_t reg, uint16_t val
 	if (s2_i2c_write16_once(b, addr7, reg, val, &stage)) {
 		return true;
 	}
+	if (s2_i2c_half_bit_us < 3u) {
+		s2_i2c_half_bit_us = 3u;
+	}
 	us(20);
 	if (s2_i2c_write16_once(b, addr7, reg, val, &stage)) {
 		return true;
+	}
+	if (s2_i2c_half_bit_us < 5u) {
+		s2_i2c_half_bit_us = 5u;
+		us(50);
+		if (s2_i2c_write16_once(b, addr7, reg, val, &stage)) {
+			return true;
+		}
 	}
 	say("live: %s wr16 addr7=%#04x reg=%#06x val=%#06x FAILED (NACK at %s)\n",
 	    b->name, addr7, reg, val, stage != NULL ? stage : "unknown");
@@ -6169,8 +6212,14 @@ static struct s2_saved_pin nx_live_p_vdig;
 static struct s2_saved_pin nx_live_p_vana;
 static struct s2_bus nx_live_bus;
 
-static vm_offset_t nx_live_dma_va;
-static vm_size_t nx_live_dma_bytes;
+/* Boot-reserved dual contiguous DMA slots (prevents ENOMEM after physical RAM fragmentation). */
+static vm_offset_t nx_live_pool_va[2];
+static vm_size_t nx_live_pool_slot_bytes;
+static uint64_t nx_live_pool_pa[2];
+static bool nx_live_pool_ready;
+
+static vm_offset_t nx_live_slot_va[2];
+static vm_size_t nx_live_slot_alloc_bytes;
 static uint32_t nx_live_slot_stride;
 static uint64_t nx_live_pa[2];
 static uint32_t nx_live_writing_slot;
@@ -6387,27 +6436,83 @@ nx_live_sensor_apply_exp(const struct nx_live_sensor_spec *sp, const struct s2_b
 	return ok;
 }
 
+/* Pick a reliable R/W timing register (prefer 0x380c..0x380f HTS/VTS) to read back after table write. */
+static bool
+nx_reg16_pick_verify_probe(const struct nx_cam_reg16 *tbl, unsigned count,
+    uint16_t *reg_out, uint8_t *val_out)
+{
+	int best = -1;
+
+	for (unsigned i = 1u; i < count; i++) {
+		uint16_t r = tbl[i].reg;
+		uint8_t v = tbl[i].val;
+
+		if (r >= 0x380cu && r <= 0x380fu && v != 0u && v != 0xffu) {
+			best = (int)i;
+		}
+	}
+	if (best < 0) {
+		for (unsigned i = 1u; i < count; i++) {
+			uint16_t r = tbl[i].reg;
+			uint8_t v = tbl[i].val;
+
+			if (r >= 0x3800u && r <= 0x381fu && v != 0u && v != 0xffu) {
+				best = (int)i;
+			}
+		}
+	}
+	if (best < 0) {
+		return false;
+	}
+	*reg_out = tbl[best].reg;
+	*val_out = tbl[best].val;
+	return true;
+}
+
 static bool
 nx_live_write_reg16_table(const struct s2_bus *bus, uint8_t addr7,
     const struct nx_cam_reg16 *tbl, unsigned count, const char *tag)
 {
-	for (unsigned i = 0; i < count; i++) {
-		if ((i & 63u) == 0u &&
-		    (__atomic_load_n(&cam_quiescing, __ATOMIC_ACQUIRE) != 0u ||
-		     __atomic_load_n(&nx_live_stop_req, __ATOMIC_ACQUIRE) != 0u)) {
-			return false;
+	uint16_t probe_reg = 0u;
+	uint8_t probe_val = 0u;
+	bool has_probe = nx_reg16_pick_verify_probe(tbl, count, &probe_reg, &probe_val);
+
+	for (unsigned attempt = 0u; attempt < 2u; attempt++) {
+		for (unsigned i = 0u; i < count; i++) {
+			if ((i & 63u) == 0u &&
+			    (__atomic_load_n(&cam_quiescing, __ATOMIC_ACQUIRE) != 0u ||
+			     __atomic_load_n(&nx_live_stop_req, __ATOMIC_ACQUIRE) != 0u)) {
+				return false;
+			}
+			if (!s2_i2c_write(bus, addr7, tbl[i].reg, 2u, tbl[i].val)) {
+				say("live: %s write failed at idx=%u reg=%#06x\n", tag, i, tbl[i].reg);
+				return false;
+			}
+			if (i == 0u && tbl[i].reg == 0x0103u && tbl[i].val == 0x01u) {
+				us(5000);
+			} else if ((i & 127u) == 127u) {
+				us(500);
+			}
 		}
-		if (!s2_i2c_write(bus, addr7, tbl[i].reg, 2u, tbl[i].val)) {
-			say("live: %s write failed at idx=%u reg=%#06x\n", tag, i, tbl[i].reg);
-			return false;
+		if (attempt == 0u && has_probe && s2_i2c_half_bit_us < 5u) {
+			uint16_t rb = 0u;
+			bool ok_rb = s2_i2c_read(bus, addr7, probe_reg, 2u, &rb, 1u);
+
+			if (!ok_rb || (uint8_t)rb != probe_val) {
+				say("live: %s verify reg=%#06x got=%#04x want=%#04x (ok=%u); backing off half_bit -> 5us and replaying\n",
+				    tag, probe_reg, (unsigned)(rb & 0xffu), (unsigned)probe_val, ok_rb ? 1u : 0u);
+				s2_i2c_half_bit_us = 5u;
+				continue;
+			}
+			say("live: %s reg16 done (%u single regs, verify %#06x=%#04x OK, half_bit=%uus)\n",
+			    tag, count, probe_reg, (unsigned)probe_val, s2_i2c_half_bit_us);
+			return true;
 		}
-		if (i == 0u && tbl[i].reg == 0x0103u && tbl[i].val == 0x01u) {
-			us(5000);
-		} else if ((i & 127u) == 127u) {
-			us(500);
-		}
+		say("live: %s reg16 done (%u single regs, half_bit=%uus)\n",
+		    tag, count, s2_i2c_half_bit_us);
+		return true;
 	}
-	return true;
+	return false;
 }
 
 /* ---- DW9784 VCM Autofocus + OIS Centering (Rear Wide OV50E40 on CCI0-M1 0x72) ---- */
@@ -6738,7 +6843,8 @@ nx_live_stop_locked(const char *reason)
 	    nx_live_vana_on || nx_live_vio_on || nx_live_vdig_on || nx_live_vaf_on ||
 	    nx_live_oisvdd_on || nx_live_mclk_on || nx_live_bus.taken ||
 	    nx_live_p_rst.saved || nx_live_p_mclk.saved || nx_live_p_oisvdd.saved ||
-	    nx_live_p_vdig.saved || nx_live_p_vana.saved || nx_live_dma_va != 0 ||
+	    nx_live_p_vdig.saved || nx_live_p_vana.saved ||
+	    nx_live_slot_va[0] != 0 || nx_live_slot_va[1] != 0 ||
 	    __atomic_load_n(&nx_live_hw_active, __ATOMIC_ACQUIRE) != 0u ||
 	    __atomic_load_n(&s3b2_hw_active, __ATOMIC_ACQUIRE) != 0u;
 
@@ -6902,13 +7008,18 @@ nx_live_stop_locked(const char *reason)
 	nx_live_started_sensor = 0u;
 	__atomic_store_n(&s3b2_hw_active, 0u, __ATOMIC_RELEASE);
 	__atomic_store_n(&nx_live_hw_active, 0u, __ATOMIC_RELEASE);
-	if (nx_live_dma_va != 0) {
-		kmem_free(kernel_map, nx_live_dma_va, nx_live_dma_bytes);
-		nx_live_dma_va = 0;
-		nx_live_dma_bytes = 0;
-		nx_live_pa[0] = 0;
-		nx_live_pa[1] = 0;
+	if (nx_live_slot_alloc_bytes != 0) {
+		for (unsigned i = 0u; i < 2u; i++) {
+			if (nx_live_slot_va[i] != 0) {
+				kmem_free(kernel_map, nx_live_slot_va[i], nx_live_slot_alloc_bytes);
+			}
+		}
 	}
+	nx_live_slot_va[0] = 0;
+	nx_live_slot_va[1] = 0;
+	nx_live_slot_alloc_bytes = 0;
+	nx_live_pa[0] = 0;
+	nx_live_pa[1] = 0;
 	__atomic_store_n(&nx_live_dma_held, 0u, __ATOMIC_RELEASE);
 	say("live: %s powered down (%s, session_frames=%llu, active=0 dma_held=0)\n",
 	    sp->name, reason != NULL ? reason : "stop", (unsigned long long)nx_live_session_frames);
@@ -7093,19 +7204,34 @@ nx_live_start_locked(void)
 	nx_live_session_frames = 0u;
 	nx_live_started_sensor = sp->sensor;
 	nx_live_slot_stride = (sp->frame_bytes + 4095u) & ~4095u;
-	nx_live_dma_bytes = round_page((vm_size_t)nx_live_slot_stride * 2u);
+	vm_size_t slot_alloc = round_page((vm_size_t)nx_live_slot_stride);
 
-	/* 1) Allocate dual ping-pong contiguous DMA pool on demand */
-	if (kmem_alloc_contig(kernel_map, &nx_live_dma_va, nx_live_dma_bytes, PAGE_MASK, 0, 0,
-	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
-		say("live: %s kmem_alloc_contig(%zu B) FAILED\n", sp->name, (size_t)nx_live_dma_bytes);
-		nx_live_err = 10u;
-		err = ENOMEM;
-		goto fail;
+	/* 1) Borrow boot-reserved dual contiguous DMA slots (or allocate two independent slots). */
+	if (nx_live_pool_ready && slot_alloc <= nx_live_pool_slot_bytes) {
+		nx_live_slot_va[0] = nx_live_pool_va[0];
+		nx_live_slot_va[1] = nx_live_pool_va[1];
+		nx_live_pa[0] = nx_live_pool_pa[0];
+		nx_live_pa[1] = nx_live_pool_pa[1];
+		nx_live_slot_alloc_bytes = 0;
+		bzero((void *)nx_live_slot_va[0], nx_live_slot_stride);
+		bzero((void *)nx_live_slot_va[1], nx_live_slot_stride);
+	} else {
+		nx_live_slot_va[0] = 0;
+		nx_live_slot_va[1] = 0;
+		nx_live_slot_alloc_bytes = slot_alloc;
+		for (unsigned i = 0u; i < 2u; i++) {
+			if (kmem_alloc_contig(kernel_map, &nx_live_slot_va[i], slot_alloc, PAGE_MASK, 0, 0,
+			    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+				say("live: %s kmem_alloc_contig slot%u(%zu B) FAILED\n",
+				    sp->name, i, (size_t)slot_alloc);
+				nx_live_err = 10u;
+				err = ENOMEM;
+				goto fail;
+			}
+			nx_live_pa[i] = kvtophys(nx_live_slot_va[i]);
+		}
 	}
 	__atomic_store_n(&nx_live_dma_held, 1u, __ATOMIC_RELEASE);
-	nx_live_pa[0] = kvtophys(nx_live_dma_va);
-	nx_live_pa[1] = kvtophys(nx_live_dma_va + nx_live_slot_stride);
 	if (nx_live_pa[0] == 0 || nx_live_pa[1] == 0 ||
 	    (nx_live_pa[0] & 0xffULL) != 0 || (nx_live_pa[1] & 0xffULL) != 0 ||
 	    (nx_live_pa[0] >> 40) != 0 || (nx_live_pa[1] >> 40) != 0) {
@@ -7114,7 +7240,8 @@ nx_live_start_locked(void)
 		nx_live_err = 11u;
 		goto fail;
 	}
-	s3_cache_civac(nx_live_dma_va, nx_live_dma_bytes);
+	s3_cache_civac(nx_live_slot_va[0], nx_live_slot_stride);
+	s3_cache_civac(nx_live_slot_va[1], nx_live_slot_stride);
 
 	/* 2) Clocks & power domains for active CSIPHY + CSID-Lite 0 + VFE-Lite 0 */
 	__atomic_store_n(&nx_live_hw_active, 1u, __ATOMIC_RELEASE);
@@ -7588,7 +7715,7 @@ nx_live_capture_one_locked(void)
 			}
 			nx_live_writing_slot = next;
 
-			vm_offset_t fin_va = nx_live_dma_va + (vm_offset_t)finished * nx_live_slot_stride;
+			vm_offset_t fin_va = nx_live_slot_va[finished];
 			s3_cache_civac(fin_va, sp->frame_bytes);
 
 			nx_live_seq++;
@@ -7866,14 +7993,14 @@ nx_live_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 			return err;
 		}
 	}
-	if (nx_live_dma_va == 0 || nx_live_ready_slot >= 2u) {
+	if (nx_live_ready_slot >= 2u || nx_live_slot_va[nx_live_ready_slot] == 0) {
 		nx_live_frame_ready = false;
 		lck_mtx_unlock(&nx_live_lock);
 		return EIO;
 	}
 
 	nx_live_arm_watchdog_locked();
-	vm_offset_t src = nx_live_dma_va + (vm_offset_t)nx_live_ready_slot * nx_live_slot_stride;
+	vm_offset_t src = nx_live_slot_va[nx_live_ready_slot];
 	int err = uiomove((caddr_t)&nx_live_hdr, (int)sizeof(nx_live_hdr), uio);
 	if (err == 0) {
 		err = uiomove((caddr_t)src, (int)sp->frame_bytes, uio);
@@ -8004,6 +8131,39 @@ nx_live_register(void)
 		return;
 	}
 	nx_live_mode = 1u;
+	/* Pre-reserve 2 independent contiguous DMA frame slots (fits 3840x2160 RAW10 = 9.89 MiB each)
+	 * while early boot RAM is unfragmented; zero camera hardware/MMIO touched (active=0 dma_held=0). */
+	vm_size_t pool_sz = round_page((vm_size_t)((nx_spec_ultra.frame_bytes + 4095u) & ~4095u));
+	bool pool_ok = true;
+	for (unsigned i = 0u; i < 2u; i++) {
+		if (kmem_alloc_contig(kernel_map, &nx_live_pool_va[i], pool_sz, PAGE_MASK, 0, 0,
+		    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+			pool_ok = false;
+			break;
+		}
+		nx_live_pool_pa[i] = kvtophys(nx_live_pool_va[i]);
+		if (nx_live_pool_pa[i] == 0 || (nx_live_pool_pa[i] & 0xffULL) != 0 ||
+		    (nx_live_pool_pa[i] >> 40) != 0) {
+			pool_ok = false;
+			break;
+		}
+	}
+	if (pool_ok) {
+		nx_live_pool_slot_bytes = pool_sz;
+		nx_live_pool_ready = true;
+		say("live: reserved dual contiguous DMA pool (2x%zu KiB, pa0=%#llx pa1=%#llx, active=0 dma_held=0)\n",
+		    (size_t)(pool_sz >> 10), (unsigned long long)nx_live_pool_pa[0],
+		    (unsigned long long)nx_live_pool_pa[1]);
+	} else {
+		for (unsigned i = 0u; i < 2u; i++) {
+			if (nx_live_pool_va[i] != 0) {
+				kmem_free(kernel_map, nx_live_pool_va[i], pool_sz);
+				nx_live_pool_va[i] = 0;
+				nx_live_pool_pa[i] = 0;
+			}
+		}
+		say("live: boot DMA pool reserve skipped (will allocate per-stream)\n");
+	}
 	const struct nx_live_sensor_spec *wsp = nx_live_spec_for(1u);
 	say("live: /dev/redwood-camera ready (major=%d, 3-sensor on-demand: s1=%s %ux%u+DW9784(af=%u) s2=OV16A1Q 2304x1728 s3=OV50D40 3840x2160, active=0 dma_held=0)\n",
 	    major, wsp->name, wsp->width, wsp->height, nx_live_af_enable ? 1u : 0u);

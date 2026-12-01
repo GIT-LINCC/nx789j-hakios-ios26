@@ -806,6 +806,74 @@ nv12_pair(const uint8_t *rgb0, const uint8_t *rgb1, uint32_t width, uint8_t *y0,
 	}
 }
 
+/* Render one output row with a 90° CW or 270° CW (90° CCW) quarter-turn from landscape RAW10. */
+static void
+render_line_rot90(const struct isp *isp, const struct redwood_camera_frame *f, const uint8_t *raw,
+    uint32_t width, uint32_t height, uint32_t row, uint8_t *rgb)
+{
+	uint32_t cells_w = f->width / 2, cells_h = f->height / 2;
+	uint32_t eff_w = cells_h, eff_h = cells_w;
+	float z = isp->zoom >= 1.0f ? isp->zoom : 1.0f;
+	uint32_t cw = eff_w, ch = eff_h;
+
+	if (cells_w < 2 || cells_h < 2) {
+		return;
+	}
+	if ((uint64_t)eff_w * height > (uint64_t)eff_h * width) {
+		cw = (uint32_t)((uint64_t)eff_h * width / height);
+	} else {
+		ch = (uint32_t)((uint64_t)eff_w * height / width);
+	}
+	cw = (uint32_t)(cw / z);
+	ch = (uint32_t)(ch / z);
+	if (cw < 2) {
+		cw = 2;
+	}
+	if (ch < 2) {
+		ch = 2;
+	}
+	if (cw > eff_w) {
+		cw = eff_w;
+	}
+	if (ch > eff_h) {
+		ch = eff_h;
+	}
+	uint32_t u0 = (eff_w - cw) / 2, v0 = (eff_h - ch) / 2;
+	uint32_t pv = v0 + (uint32_t)((uint64_t)row * ch / height);
+	if (pv >= eff_h) {
+		pv = eff_h - 1;
+	}
+	bool ccw = (isp->rotate_deg == 270);
+	uint32_t cx = ccw ? (cells_w - 1 - pv) : pv;
+	float u_pos = cells_w > 1 ? (float)cx / (cells_w - 1) : 0.0f;
+	int r, b;
+	struct pipe p;
+
+	cell_places(f->bayer, &r, &b);
+	pipe_init(isp, &p, f->black);
+	uint64_t step = ((uint64_t)cw << 16) / width, at = (uint64_t)u0 << 16;
+
+	for (uint32_t x = 0; x < width; x++, at += step) {
+		uint32_t pu = (uint32_t)(at >> 16);
+		if (pu >= eff_w) {
+			pu = eff_w - 1;
+		}
+		uint32_t cy = ccw ? pu : (cells_h - 1 - pu);
+		const uint8_t *top = raw + (size_t)cy * 2 * f->stride;
+		int v[4], g = 0;
+		float gains[3] = { 1, 1, 1 };
+
+		cell(top, f->stride, cx, f->black, v);
+		for (int j = 0; j < 4; j++) {
+			g += j != r && j != b ? v[j] : 0;
+		}
+		if (isp->lsc.on) {
+			lsc_at(isp, u_pos, cells_h > 1 ? (float)cy / (cells_h - 1) : 0.0f, gains);
+		}
+		pixel(isp, &p, v[r] * gains[0], g * 0.5f * gains[1], v[b] * gains[2], rgb + 3 * x);
+	}
+}
+
 void
 isp_render_nv12(const struct isp *isp, const struct redwood_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
     uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row, bool video_range)
@@ -813,6 +881,18 @@ isp_render_nv12(const struct isp *isp, const struct redwood_camera_frame *f, con
 	uint8_t line[2][3 * 8192];
 
 	if (width == 0 || width > 8192 || height == 0) {
+		return;
+	}
+	if (isp->rotate_deg == 90 || isp->rotate_deg == 270) {
+		for (uint32_t row = first_row & ~1u; row < end_row && row < height; row += 2) {
+			bool second = row + 1 < height;
+
+			render_line_rot90(isp, f, raw, width, height, row, line[0]);
+			render_line_rot90(isp, f, raw, width, height, second ? row + 1 : row, line[1]);
+			nv12_pair(line[0], line[1], width, y + (size_t)row * y_stride,
+			    second ? y + (size_t)(row + 1) * y_stride : NULL,
+			    uv + (size_t)(row / 2) * uv_stride, video_range);
+		}
 		return;
 	}
 	struct cell_lines lines = thread_cell_lines(isp, f, width, height);
@@ -964,6 +1044,10 @@ isp_render_still_nv12(const struct isp *isp, const struct redwood_camera_frame *
 		have_width = width;
 	}
 	if (lines[2] == NULL || rows[1] == NULL || out[1] == NULL) {
+		return;
+	}
+	if (isp->rotate_deg == 90 || isp->rotate_deg == 270) {
+		isp_render_nv12(isp, f, raw, y, y_stride, uv, uv_stride, width, height, first_row, end_row, video_range);
 		return;
 	}
 	crop(isp, f, width, height, &x0, &y0, &cw, &ch);

@@ -1387,14 +1387,15 @@ static bool clk_has_adrp_ldr_ref(const uint32_t *ins, size_t n, uintptr_t text_s
 static bool clk_is_umulh(uint32_t w) { return (w & 0xffe0fc00u) == 0x9bc07c00u; }
 static bool clk_is_mul(uint32_t w)   { return (w & 0xffe0fc00u) == 0x9b007c00u; }
 static bool clk_is_bl(uint32_t w)    { return (w & 0xfc000000u) == 0x94000000u; }
+static bool clk_is_udiv(uint32_t w)  { return (w & 0x7fe0fc00u) == 0x1ac00800u; }
 
 /*
  * Patch hardcoded Apple 24 MHz (125/3) audio & haptics timebase constants and inlined
  * HostTime <-> Nanos ARM64 instruction pairs across iOS 26 audio/haptics frameworks
  * (CoreAudio, AudioToolbox, AudioToolboxCore, CoreHaptics, AVFAudio, caulk, AudioDSPGraph,
- * AudioSession, libAudioToolboxUtility, VirtualAudio) so CoreHaptics / AVHapticServer /
- * AudioConvertNanosToHostTime / AVAudioTime all agree with SM8750's 19.2 MHz clock instead
- * of scheduling haptics +0.25 * uptime into the future.
+ * AudioSession, AudioSessionServer, libAudioToolboxUtility, VirtualAudio) so CoreHaptics /
+ * AVHapticServer / AudioSessionClock / AVAudioTime all agree with SM8750's 19.2 MHz clock
+ * instead of jumping -0.2x*uptime and stalling video recording.
  */
 static bool patch_audio_haptic_timebase(const char *phase)
 {
@@ -1407,6 +1408,7 @@ static bool patch_audio_haptic_timebase(const char *phase)
         "/System/Library/PrivateFrameworks/caulk.framework/caulk",
         "/usr/lib/libAudioToolboxUtility.dylib",
         "/System/Library/PrivateFrameworks/AudioSession.framework/AudioSession",
+        "/System/Library/PrivateFrameworks/AudioSessionServer.framework/AudioSessionServer",
         "/System/Library/PrivateFrameworks/AudioDSPGraph.framework/AudioDSPGraph",
         "/Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin/VirtualAudio",
     };
@@ -1531,22 +1533,24 @@ static bool patch_audio_haptic_timebase(const char *phase)
             if ((wa & 0xffffffe0u) == 0x52800fa0u) {
                 uint32_t r = wa & 31u;
                 int pos_b = -1;
-                bool has_umulh = false, has_mul = false, has_bl = false;
-                for (int d = 1; d <= 6; d++) {
+                bool has_umulh = false, has_mul = false, has_div = false;
+                for (int d = 1; d <= 6 && k + (size_t)d < n_ins; d++) {
                     uint32_t u = ins[k + (size_t)d];
-                    if (u == 0x52800062u && pos_b < 0) pos_b = d;
+                    if ((u & 0xffffffe0u) == 0x52800060u && pos_b < 0) pos_b = d;
                     if (clk_is_umulh(u) && ((((u >> 16) & 31u) == r) || (((u >> 5) & 31u) == r))) has_umulh = true;
                     if (clk_is_mul(u) && ((((u >> 16) & 31u) == r) || (((u >> 5) & 31u) == r))) has_mul = true;
                 }
                 if (pos_b > 0) {
-                    for (int d = pos_b + 1; d <= pos_b + 4 && k + (size_t)d < n_ins; d++) {
-                        if (clk_is_bl(ins[k + (size_t)d])) {
-                            has_bl = true;
-                            break;
+                    for (int d = pos_b + 1; d <= pos_b + 8 && k + (size_t)d < n_ins; d++) {
+                        uint32_t u = ins[k + (size_t)d];
+                        if (clk_is_umulh(u) && ((((u >> 16) & 31u) == r) || (((u >> 5) & 31u) == r))) has_umulh = true;
+                        if (clk_is_mul(u) && ((((u >> 16) & 31u) == r) || (((u >> 5) & 31u) == r))) has_mul = true;
+                        if (clk_is_bl(u) || clk_is_udiv(u)) {
+                            has_div = true;
                         }
                     }
                 }
-                if (pos_b > 0 && has_umulh && has_mul && has_bl) {
+                if (pos_b > 0 && has_umulh && has_mul && has_div) {
                     struct redwood_audio_clock_site req;
                     memset(&req, 0, sizeof(req));
                     req.addr_a = (uint64_t)(text_start + k * 4u);

@@ -75,6 +75,7 @@ struct isp {
 	float           bias;           /* AE's target times this: the exposure bias asked for (2^EV) */
 	float           zoom;           /* the picture is the middle 1/zoom of the sensor each way (1: the whole of it) */
 	bool            turned;         /* the picture turned half round (a sensor mounted the other way up) */
+	int             rotate_deg;     /* quarter-turn clockwise rotation in degrees (0, 90, 180, 270) */
 	float           ccm[3][3];      /* the colour matrix, camera RGB (white balanced) to linear sRGB; rows sum to 1 */
 	struct isp_lsc  lsc;
 	float           drc;            /* the tone curve's gain at black (isp_ae(): 1 to 2) */

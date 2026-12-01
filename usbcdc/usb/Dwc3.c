@@ -296,13 +296,21 @@ static int transfer(struct dwc3 *d, unsigned ep, uint32_t type, unsigned bytes)
 }
 static int setup_phase(struct dwc3 *d)
 {
+    if (d->active[0]) {
+        (void)end_transfer(d, 0);
+        d->active[0] = 0;
+    }
     d->control_state = CTRL_SETUP;
     return transfer(d, 0, DWC3_TRBCTL_CONTROL_SETUP, 8);
 }
 static int stall(struct dwc3 *d)
 {
     trace(d, DWC3_TRACE_UNSUPPORTED, buffer(d, 0)[0], buffer(d, 0)[1]);
-    if (ep_command(d, 0, DWC3_DEPCMD_SETSTALL, 0, 0, 0)) return -4;
+    if (d->active[1]) {
+        (void)end_transfer(d, 1);
+        d->active[1] = 0;
+    }
+    (void)ep_command(d, 0, DWC3_DEPCMD_SETSTALL, 0, 0, 0);
     return setup_phase(d);
 }
 
@@ -386,7 +394,13 @@ static int setup_request(struct dwc3 *d)
             trace(d, DWC3_TRACE_READY, d->configured, d->dtr);
         } else {
             if (d->data_dtr && !new_dtr) {
-                /* Host closed COM data port: discard stale queued TX/RX so next open starts clean. */
+                /* Host closed COM data port: end any in-flight Bulk-IN TRB BEFORE clearing
+                 * data_tx_used so a late XFERCOMPLETE cannot underflow data_tx_used to ~4 GiB. */
+                if (d->active[EP_DATA_IN]) {
+                    (void)end_transfer(d, EP_DATA_IN);
+                    d->active[EP_DATA_IN] = 0;
+                }
+                d->data_in_length = 0;
                 data_rings_reset(d);
             }
             d->data_dtr = new_dtr;
@@ -498,12 +512,19 @@ static int device_event(struct dwc3 *d, unsigned event)
     trace(d, DWC3_TRACE_DEVICE_EVENT, event, rd(d, DWC3_DSTS));
     if (event == DWC3_DEVT_USBRST || event == DWC3_DEVT_DISCONN) {
         d->configured = d->dtr = d->data_dtr = d->zlp_pending = d->data_zlp_pending = 0;
+        d->in_length = 0;
+        d->data_in_length = 0;
         rx_reset(d);
         data_rings_reset(d);
-        if (end_noncontrol(d)) return -4;
-        if (d->control_state == CTRL_IN_ACTIVE && end_transfer(d, 1)) return -4;
-        if (d->control_state == CTRL_OUT_ACTIVE && end_transfer(d, 0)) return -4;
-        for (i = 0; i < EP_COUNT; i++) d->active[i] = 0;
+        /* End ALL active endpoints (including EP0 CTRL_SETUP / CTRL_STATUS) best-effort without
+         * poisoning d->failed so USB hotplug replug and Windows xHCI bus resets re-enumerate cleanly. */
+        for (i = 0; i < EP_COUNT; i++) {
+            if (i == 2u || i == 6u) continue;
+            if (d->active[i]) {
+                (void)end_transfer(d, i);
+                d->active[i] = 0;
+            }
+        }
         wr(d, DWC3_DALEPENA, 3);
         wr(d, DWC3_DCFG, rd(d, DWC3_DCFG) & ~DWC3_DCFG_DEVADDR_MASK);
         d->control_state = CTRL_SETUP;
@@ -560,6 +581,7 @@ static int handle_event(struct dwc3 *d, uint32_t event)
         } else if (ep == EP_IN) {
             if (residual > d->in_length) return -8;
             uint32_t sent = d->in_length - residual;
+            if (sent > d->tx_used) sent = d->tx_used;
             d->tx_tail = (d->tx_tail + sent) % TX_BYTES;
             d->tx_used -= sent;
             d->zlp_pending = d->in_length != 0 && residual == 0 &&
@@ -576,6 +598,7 @@ static int handle_event(struct dwc3 *d, uint32_t event)
         } else if (ep == EP_DATA_IN) {
             if (residual > d->data_in_length) return -8;
             uint32_t sent = d->data_in_length - residual;
+            if (sent > d->data_tx_used) sent = d->data_tx_used;
             d->data_tx_tail = (d->data_tx_tail + sent) & DATA_TX_MASK;
             d->data_tx_used -= sent;
             d->data_zlp_pending = d->data_in_length != 0 && residual == 0 &&
@@ -751,7 +774,7 @@ size_t dwc3_data_write(struct dwc3 *d, const void *bytes, size_t count)
 {
     const uint8_t *p = bytes;
     size_t avail, n, first;
-    if (!d || !d->initialized || !bytes || !count) return 0;
+    if (!d || !d->initialized || !bytes || !count || d->data_tx_used >= DWC3_DATA_TX_BYTES) return 0;
     avail = DWC3_DATA_TX_BYTES - d->data_tx_used;
     n = count < avail ? count : avail;
     first = DWC3_DATA_TX_BYTES - d->data_tx_head;
