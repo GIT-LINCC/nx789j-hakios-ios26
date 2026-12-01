@@ -84,7 +84,8 @@ cell(const uint8_t *top, size_t stride, uint32_t cx, uint32_t black, int v[4])
 float
 isp_sharpness(const struct redwood_camera_frame *f, const uint8_t *raw, float x0, float y0, float x1, float y1, float *level)
 {
-	enum { BLOCK = 4, MAX_BLOCKS = 512 };
+	enum { MAX_BLOCKS = 512 };
+	uint32_t block = (f->gain_unity > 0 && f->gain >= 8u * f->gain_unity) ? 4u : 2u;
 	uint32_t cells_w = f->width / 2, cells_h = f->height / 2;
 	uint32_t cx0 = (uint32_t)(x0 * cells_w), cx1 = (uint32_t)(x1 * cells_w), cy0 = (uint32_t)(y0 * cells_h),
 	    cy1 = (uint32_t)(y1 * cells_h);
@@ -96,22 +97,23 @@ isp_sharpness(const struct redwood_camera_frame *f, const uint8_t *raw, float x0
 	cell_places(f->bayer, &r, &b);
 	cx1 = cx1 > cells_w ? cells_w : cx1;
 	cy1 = cy1 > cells_h ? cells_h : cy1;
-	blocks_w = cx1 > cx0 ? (cx1 - cx0) / BLOCK : 0;
+	blocks_w = cx1 > cx0 ? (cx1 - cx0) / block : 0;
 	blocks_w = blocks_w > MAX_BLOCKS ? MAX_BLOCKS : blocks_w;
+	/* On 12.5MP frames (cells_h=1536), stride block rows by 2x to keep AF metric < 1.5 ms/frame. */
+	uint32_t row_step = (cy1 > cy0 && (cy1 - cy0) > 400u) ? (block * 2u) : block;
+	float inv_g = 1.0f / (2.0f * (float)block * (float)block);
 	/*
-	 * Green's mean over blocks of 4x4 cells, and the squares of the steps between neighbouring
-	 * blocks: a cell's own noise is a quarter of itself in a block's mean, and the picture's edges are
-	 * not -- in the dark, at 32x and more, the steps from cell to cell were the noise's alone and the
-	 * focus went wherever it liked.
+	 * Green's mean over blocks of 2x2 cells (normal light: finer spatial frequency discrimination)
+	 * or 4x4 cells (gain >= 8x: suppresses high-ISO shot noise), and squared neighbor gradients.
 	 */
-	for (uint32_t by = cy0; by + BLOCK <= cy1; by += BLOCK, rows++) {
+	for (uint32_t by = cy0; by + block <= cy1; by += row_step, rows++) {
 		for (uint32_t bx = 0; bx < blocks_w; bx++) {
 			uint32_t g = 0;
 
-			for (uint32_t cy = by; cy < by + BLOCK; cy++) {
+			for (uint32_t cy = by; cy < by + block; cy++) {
 				const uint8_t *top = raw + (size_t)cy * 2 * f->stride;
 
-				for (uint32_t cx = cx0 + bx * BLOCK; cx < cx0 + bx * BLOCK + BLOCK; cx++) {
+				for (uint32_t cx = cx0 + bx * block; cx < cx0 + bx * block + block; cx++) {
 					int v[4];
 
 					cell(top, f->stride, cx, f->black, v);
@@ -120,7 +122,7 @@ isp_sharpness(const struct redwood_camera_frame *f, const uint8_t *raw, float x0
 					}
 				}
 			}
-			here[bx] = g / (2.0f * BLOCK * BLOCK);
+			here[bx] = (float)g * inv_g;
 			sum += here[bx];
 			n++;
 			if (bx > 0) {
@@ -150,13 +152,14 @@ isp_measure(const struct isp *isp, const struct redwood_camera_frame *f, const u
 	float gains[3] = { 1, 1, 1 };
 	int r, b;
 
+	uint32_t step = cells_w > 1024u ? 8u : 4u;
 	memset(s, 0, sizeof(*s));
 	cell_places(f->bayer, &r, &b);
-	for (uint32_t cy = 0; cy < cells_h; cy += 4) {
+	for (uint32_t cy = 0; cy < cells_h; cy += step) {
 		const uint8_t *top = raw + (size_t)cy * 2 * f->stride;
 		float v_pos = cells_h > 1 ? (float)cy / (cells_h - 1) : 0;
 
-		for (uint32_t cx = 0; cx < cells_w; cx += 4) {
+		for (uint32_t cx = 0; cx < cells_w; cx += step) {
 			int v[4], g = 0, top_v = 0;
 
 			cell(top, f->stride, cx, f->black, v);
@@ -651,7 +654,20 @@ render_line(const struct isp *isp, const struct redwood_camera_frame *f, const u
 	uint32_t cy = y0 + (uint32_t)((uint64_t)row * ch / height);
 	const uint8_t *top = raw + (size_t)cy * 2 * f->stride;
 	uint64_t step = ((uint64_t)cw << 16) / width, at = (uint64_t)x0 << 16;
-	float v_pos = cells_h > 1 ? (float)cy / (cells_h - 1) : 0, gains[3] = { 1, 1, 1 };
+	float row_lsc[3][LSC_W], gains[3] = { 1, 1, 1 };
+	float gx_scale = cells_w > 1 ? (float)(LSC_W - 1) / (float)(cells_w - 1) : 0.0f;
+
+	if (isp->lsc.on) {
+		float gy = cells_h > 1 ? (float)cy / (float)(cells_h - 1) * (LSC_H - 1) : 0.0f;
+		int ly = (int)gy > LSC_H - 2 ? LSC_H - 2 : (int)gy;
+		float fy = gy - (float)ly;
+		for (int c = 0; c < 3; c++) {
+			for (int lx = 0; lx < LSC_W; lx++) {
+				row_lsc[c][lx] = isp->lsc.gain[c][ly][lx] * (1.0f - fy) +
+				    isp->lsc.gain[c][ly + 1][lx] * fy;
+			}
+		}
+	}
 
 	for (uint32_t x = 0; x < width; x++, at += step) {
 		uint32_t cx = (uint32_t)(at >> 16);
@@ -662,7 +678,12 @@ render_line(const struct isp *isp, const struct redwood_camera_frame *f, const u
 			g += j != r && j != b ? v[j] : 0;
 		}
 		if (isp->lsc.on) {
-			lsc_at(isp, cells_w > 1 ? (float)cx / (cells_w - 1) : 0, v_pos, gains);
+			float gx = (float)cx * gx_scale;
+			int lx = (int)gx > LSC_W - 2 ? LSC_W - 2 : (int)gx;
+			float fx = gx - (float)lx;
+			for (int c = 0; c < 3; c++) {
+				gains[c] = row_lsc[c][lx] + (row_lsc[c][lx + 1] - row_lsc[c][lx]) * fx;
+			}
 		}
 		pixel(isp, &p, v[r] * gains[0], g * 0.5f * gains[1], v[b] * gains[2], rgb + 3 * (isp->turned ? width - 1 - x : x));
 	}
@@ -874,11 +895,43 @@ render_line_rot90(const struct isp *isp, const struct redwood_camera_frame *f, c
 	}
 }
 
+/* Lightweight thresholded 3-tap horizontal luma sharpening for crisp 30fps preview & video. */
+static void
+sharpen_y_row(uint8_t *y, uint32_t width, bool video_range)
+{
+	if (y == NULL || width < 3) {
+		return;
+	}
+	int ymin = video_range ? 16 : 0, ymax = video_range ? 235 : 255;
+	int prev = y[0], cur = y[1];
+
+	for (uint32_t x = 1; x + 1 < width; x++) {
+		int next = y[x + 1];
+		int diff = (2 * cur - prev - next); /* 4 * (cur - avg3) */
+		int adiff = diff < 0 ? -diff : diff;
+
+		if (adiff > 12) {
+			int excess = diff > 0 ? (diff - 12) : (diff + 12);
+			int delta = excess >> 3; /* ~0.5x on edge contrast above noise threshold */
+			if (delta > 12) {
+				delta = 12;
+			} else if (delta < -12) {
+				delta = -12;
+			}
+			int out = cur + delta;
+			y[x] = (uint8_t)(out < ymin ? ymin : out > ymax ? ymax : out);
+		}
+		prev = cur;
+		cur = next;
+	}
+}
+
 void
 isp_render_nv12(const struct isp *isp, const struct redwood_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
     uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row, bool video_range)
 {
 	uint8_t line[2][3 * 8192];
+	bool mild_sharp = (f->gain_unity == 0 || f->gain < 8u * f->gain_unity);
 
 	if (width == 0 || width > 8192 || height == 0) {
 		return;
@@ -886,23 +939,32 @@ isp_render_nv12(const struct isp *isp, const struct redwood_camera_frame *f, con
 	if (isp->rotate_deg == 90 || isp->rotate_deg == 270) {
 		for (uint32_t row = first_row & ~1u; row < end_row && row < height; row += 2) {
 			bool second = row + 1 < height;
+			uint8_t *y0 = y + (size_t)row * y_stride;
+			uint8_t *y1 = second ? y + (size_t)(row + 1) * y_stride : NULL;
 
 			render_line_rot90(isp, f, raw, width, height, row, line[0]);
 			render_line_rot90(isp, f, raw, width, height, second ? row + 1 : row, line[1]);
-			nv12_pair(line[0], line[1], width, y + (size_t)row * y_stride,
-			    second ? y + (size_t)(row + 1) * y_stride : NULL,
-			    uv + (size_t)(row / 2) * uv_stride, video_range);
+			nv12_pair(line[0], line[1], width, y0, y1, uv + (size_t)(row / 2) * uv_stride, video_range);
+			if (mild_sharp) {
+				sharpen_y_row(y0, width, video_range);
+				sharpen_y_row(y1, width, video_range);
+			}
 		}
 		return;
 	}
 	struct cell_lines lines = thread_cell_lines(isp, f, width, height);
 	for (uint32_t row = first_row & ~1u; row < end_row && row < height; row += 2) {
 		bool second = row + 1 < height;
+		uint8_t *y0 = y + (size_t)row * y_stride;
+		uint8_t *y1 = second ? y + (size_t)(row + 1) * y_stride : NULL;
 
 		render_line(isp, f, raw, width, height, row, line[0], &lines);
 		render_line(isp, f, raw, width, height, second ? row + 1 : row, line[1], &lines);
-		nv12_pair(line[0], line[1], width, y + (size_t)row * y_stride, second ? y + (size_t)(row + 1) * y_stride : NULL,
-		    uv + (size_t)(row / 2) * uv_stride, video_range);
+		nv12_pair(line[0], line[1], width, y0, y1, uv + (size_t)(row / 2) * uv_stride, video_range);
+		if (mild_sharp) {
+			sharpen_y_row(y0, width, video_range);
+			sharpen_y_row(y1, width, video_range);
+		}
 	}
 }
 
@@ -970,12 +1032,12 @@ isp_render_full_nv12(const struct isp *isp, const struct redwood_camera_frame *f
 	uint32_t width = f->width;
 	int colour[4];
 	struct pipe p;
-	static __thread int *lines[4];
+	static __thread int *lines[6];
 	static __thread uint8_t *rgb[2];
 	static __thread uint32_t have;
 
 	if (width > have) {
-		for (int i = 0; i < 4; i++) {
+		for (int i = 0; i < 6; i++) {
 			free(lines[i]);
 			lines[i] = malloc(sizeof(int) * width);
 		}
@@ -985,14 +1047,17 @@ isp_render_full_nv12(const struct isp *isp, const struct redwood_camera_frame *f
 		}
 		have = width;
 	}
+	if (lines[5] == NULL || rgb[1] == NULL) {
+		return;
+	}
 	cfa(f->bayer, colour);
 	pipe_init(isp, &p, f->black);
 	for (uint32_t row = first_row & ~1u; row < end_row && row < f->height; row += 2) {
-		for (int i = 0; i < 4; i++) {
-			unpack_line(f, raw, (int)row - 1 + i, lines[i]);
+		for (int i = 0; i < 6; i++) {
+			unpack_line(f, raw, (int)row - 2 + i, lines[i]);
 		}
-		const int *const above[3] = { lines[0], lines[1], lines[2] }, *const below[3] = { lines[1], lines[2], lines[3] };
-
+		const int *const above[5] = { lines[0], lines[1], lines[2], lines[3], lines[4] };
+		const int *const below[5] = { lines[1], lines[2], lines[3], lines[4], lines[5] };
 		bool second = row + 1 < f->height;
 
 		full_line(isp, f, above, row, colour, &p, rgb[0]);
@@ -1002,15 +1067,229 @@ isp_render_full_nv12(const struct isp *isp, const struct redwood_camera_frame *f
 	}
 }
 
-/* one line (y) of the sensor demosaiced, as 8-bit R, G, B (the unpacked lines around it in this thread's l) */
+/* One line (row) of the sensor demosaiced with 5x5 Malvar-He-Cutler into 8-bit R, G, B. */
 static void
 demosaic_row(const struct isp *isp, const struct redwood_camera_frame *f, const uint8_t *raw, uint32_t row, const int colour[4],
-    const struct pipe *p, int *const l[3], uint8_t *rgb)
+    const struct pipe *p, int *const l[5], uint8_t *rgb)
 {
-	for (int i = 0; i < 3; i++) {
-		unpack_line(f, raw, (int)row - 1 + i, l[i]);
+	for (int i = 0; i < 5; i++) {
+		unpack_line(f, raw, (int)row - 2 + i, l[i]);
 	}
 	full_line(isp, f, (const int *const *)l, row, colour, p, rgb);
+}
+
+static inline int
+raw10_px_clamped(const struct redwood_camera_frame *f, const uint8_t *raw, int x, int y)
+{
+	x = x < 0 ? 0 : x >= (int)f->width ? (int)f->width - 1 : x;
+	y = y < 0 ? 0 : y >= (int)f->height ? (int)f->height - 1 : y;
+	const uint8_t *g = raw + (size_t)y * f->stride + (size_t)(x >> 2) * 5;
+	unsigned o = (unsigned)(x & 3);
+	int v = ((int)g[o] << 2 | ((g[4] >> (o * 2)) & 3)) - (int)f->black;
+	return v < 0 ? 0 : v;
+}
+
+/*
+ * Demosaic one vertical column (sx) of the landscape RAW10 sensor using the same 5x5
+ * Malvar-He-Cutler kernel, emitting 3*fh RGB bytes (for full-resolution rotated selfies).
+ */
+static void
+demosaic_col(const struct isp *isp, const struct redwood_camera_frame *f, const uint8_t *raw, uint32_t sx,
+    const int colour[4], const struct pipe *p, uint8_t *col_rgb)
+{
+	int w = (int)f->width, h = (int)f->height, x = (int)sx;
+	float col_lsc[3][LSC_H];
+	float gains[3] = { 1, 1, 1 };
+	float gy_scale = h > 1 ? (float)(LSC_H - 1) / (float)(h - 1) : 0.0f;
+
+	if (isp->lsc.on) {
+		float gx = w > 1 ? (float)x / (float)(w - 1) * (LSC_W - 1) : 0.0f;
+		int lx = (int)gx > LSC_W - 2 ? LSC_W - 2 : (int)gx;
+		float fx = gx - (float)lx;
+		for (int c = 0; c < 3; c++) {
+			for (int ly = 0; ly < LSC_H; ly++) {
+				col_lsc[c][ly] = isp->lsc.gain[c][ly][lx] * (1.0f - fx) +
+				    isp->lsc.gain[c][ly][lx + 1] * fx;
+			}
+		}
+	}
+
+	int win[5][5]; /* win[slot][dx+2] for 5 consecutive sensor rows y-2..y+2 */
+	for (int dy = -2; dy <= 2; dy++) {
+		for (int dx = -2; dx <= 2; dx++) {
+			win[dy + 2][dx + 2] = raw10_px_clamped(f, raw, x + dx, dy);
+		}
+	}
+
+	for (int y = 0; y < h; y++) {
+		if (y > 0) {
+			/* Shift 5-row sliding window down by 1 row */
+			for (int k = 0; k < 4; k++) {
+				memcpy(win[k], win[k + 1], sizeof(win[0]));
+			}
+			for (int dx = -2; dx <= 2; dx++) {
+				win[4][dx + 2] = raw10_px_clamped(f, raw, x + dx, y + 2);
+			}
+		}
+		float v[3];
+		int site = (y & 1) * 2 + (x & 1);
+		int own = colour[site];
+
+		if (x < 2 || x >= w - 2 || y < 2 || y >= h - 2) {
+			float sum[3] = { 0, 0, 0 };
+			int n[3] = { 0, 0, 0 };
+			for (int dy = -1; dy <= 1; dy++) {
+				int yy = y + dy < 0 ? 0 : y + dy >= h ? h - 1 : y + dy;
+				for (int dx = -1; dx <= 1; dx++) {
+					int xx = x + dx < 0 ? 0 : x + dx >= w ? w - 1 : x + dx;
+					int cc = colour[(yy & 1) * 2 + (xx & 1)];
+					int val = win[dy + 2][dx + 2];
+					if (dx == 0 && dy == 0) {
+						sum[cc] = (float)val * 64.0f;
+						n[cc] = 64;
+					} else if (n[cc] < 64) {
+						sum[cc] += (float)val;
+						n[cc]++;
+					}
+				}
+			}
+			for (int c = 0; c < 3; c++) {
+				v[c] = n[c] ? sum[c] / (float)n[c] : 0.0f;
+			}
+		} else {
+			int c = win[2][2];
+			if (own == 1) {
+				int diag = win[1][1] + win[1][3] + win[3][1] + win[3][3];
+				int cross_h = win[2][0] + win[2][4];
+				int cross_v = win[0][2] + win[4][2];
+				float vh = (5.0f * c + 4.0f * (win[2][1] + win[2][3]) - (float)(cross_h + diag) +
+				    0.5f * (float)cross_v) * 0.125f;
+				float vv = (5.0f * c + 4.0f * (win[1][2] + win[3][2]) - (float)(cross_v + diag) +
+				    0.5f * (float)cross_h) * 0.125f;
+				v[1] = (float)c;
+				v[colour[site ^ 1]] = vh > 0.0f ? vh : 0.0f;
+				v[colour[site ^ 2]] = vv > 0.0f ? vv : 0.0f;
+			} else {
+				int cross = win[2][0] + win[2][4] + win[0][2] + win[4][2];
+				int adj = win[2][1] + win[2][3] + win[1][2] + win[3][2];
+				int diag = win[1][1] + win[1][3] + win[3][1] + win[3][3];
+				float g = (4.0f * c + 2.0f * adj - (float)cross) * 0.125f;
+				float opp = (6.0f * c + 2.0f * diag - 1.5f * (float)cross) * 0.125f;
+				v[own] = (float)c;
+				v[1] = g > 0.0f ? g : 0.0f;
+				v[2 - own] = opp > 0.0f ? opp : 0.0f;
+			}
+		}
+		if (isp->lsc.on) {
+			float gy = (float)y * gy_scale;
+			int ly = (int)gy > LSC_H - 2 ? LSC_H - 2 : (int)gy;
+			float fy = gy - (float)ly;
+			for (int c = 0; c < 3; c++) {
+				gains[c] = col_lsc[c][ly] + (col_lsc[c][ly + 1] - col_lsc[c][ly]) * fy;
+			}
+		}
+		pixel(isp, p, v[0] * gains[0], v[1] * gains[1], v[2] * gains[2], col_rgb + 3 * y);
+	}
+}
+
+static void
+render_still_rot90_nv12(const struct isp *isp, const struct redwood_camera_frame *f, const uint8_t *raw, uint8_t *y,
+    size_t y_stride, uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row,
+    bool video_range)
+{
+	uint32_t fw = f->width, fh = f->height;
+	uint32_t eff_w = fh, eff_h = fw;
+	float z = isp->zoom >= 1.0f ? isp->zoom : 1.0f;
+	uint32_t cw = eff_w, ch = eff_h;
+	int colour[4];
+	struct pipe p;
+	static __thread uint8_t *cols[2], *out[2];
+	static __thread uint32_t have_fh, have_width;
+	int32_t cached[2] = { -1, -1 };
+
+	if (fw < 4 || fh < 4 || width == 0 || height == 0) {
+		return;
+	}
+	if (fh > have_fh) {
+		for (int i = 0; i < 2; i++) {
+			free(cols[i]);
+			cols[i] = malloc(3 * (size_t)fh);
+		}
+		have_fh = fh;
+	}
+	if (width > have_width) {
+		for (int i = 0; i < 2; i++) {
+			free(out[i]);
+			out[i] = malloc(3 * (size_t)width);
+		}
+		have_width = width;
+	}
+	if (cols[1] == NULL || out[1] == NULL) {
+		return;
+	}
+	if ((uint64_t)eff_w * height > (uint64_t)eff_h * width) {
+		cw = (uint32_t)((uint64_t)eff_h * width / height);
+	} else {
+		ch = (uint32_t)((uint64_t)eff_w * height / width);
+	}
+	cw = (uint32_t)(cw / z);
+	ch = (uint32_t)(ch / z);
+	if (cw < 4) cw = 4;
+	if (ch < 4) ch = 4;
+	if (cw > eff_w) cw = eff_w;
+	if (ch > eff_h) ch = eff_h;
+	uint32_t u0 = (eff_w - cw) / 2, v0 = (eff_h - ch) / 2;
+	float su_step = (float)cw / (float)width, sv_step = (float)ch / (float)height;
+	bool ccw = (isp->rotate_deg == 270);
+
+	cfa(f->bayer, colour);
+	pipe_init(isp, &p, f->black);
+
+	for (uint32_t row = first_row & ~1u; row < end_row && row < height; row += 2) {
+		for (int k = 0; k < 2; k++) {
+			uint32_t r = row + k < height ? row + k : row;
+			float pv = (float)v0 + ((float)r + 0.5f) * sv_step - 0.5f;
+			float sx = ccw ? ((float)(fw - 1) - pv) : pv;
+			uint32_t sx0 = sx < 0.0f ? 0u : (uint32_t)sx;
+			if (sx0 > fw - 1) sx0 = fw - 1;
+			uint32_t sx1 = sx0 + 1 > fw - 1 ? fw - 1 : sx0 + 1;
+			float tx = sx < (float)sx0 ? 0.0f : (sx - (float)sx0);
+			uint32_t slot[2];
+
+			for (int n = 0; n < 2; n++) {
+				uint32_t want = n ? sx1 : sx0;
+				if (cached[0] == (int32_t)want || cached[1] == (int32_t)want) {
+					slot[n] = cached[0] == (int32_t)want ? 0u : 1u;
+					continue;
+				}
+				slot[n] = n == 1 ? (slot[0] ^ 1u) : (cached[0] == (int32_t)sx1 ? 1u : 0u);
+				demosaic_col(isp, f, raw, want, colour, &p, cols[slot[n]]);
+				cached[slot[n]] = (int32_t)want;
+			}
+			const uint8_t *a = cols[slot[0]], *b = cols[slot[1]];
+			uint8_t *o = out[k];
+
+			for (uint32_t x = 0; x < width; x++) {
+				float pu = (float)u0 + ((float)x + 0.5f) * su_step - 0.5f;
+				float sy = ccw ? pu : ((float)(fh - 1) - pu);
+				uint32_t sy0 = sy < 0.0f ? 0u : (uint32_t)sy;
+				if (sy0 > fh - 1) sy0 = fh - 1;
+				uint32_t sy1 = sy0 + 1 > fh - 1 ? fh - 1 : sy0 + 1;
+				float ty = sy < (float)sy0 ? 0.0f : (sy - (float)sy0);
+				uint8_t *px = o + 3 * x;
+
+				for (int c = 0; c < 3; c++) {
+					float c0 = a[3 * sy0 + c] + ty * (a[3 * sy1 + c] - a[3 * sy0 + c]);
+					float c1 = b[3 * sy0 + c] + ty * (b[3 * sy1 + c] - b[3 * sy0 + c]);
+					px[c] = (uint8_t)(c0 + tx * (c1 - c0) + 0.5f);
+				}
+			}
+		}
+		bool second = row + 1 < height;
+		nv12_pair(out[0], out[1], width, y + (size_t)row * y_stride,
+		    second ? y + (size_t)(row + 1) * y_stride : NULL,
+		    uv + (size_t)(row / 2) * uv_stride, video_range);
+	}
 }
 
 void
@@ -1020,13 +1299,17 @@ isp_render_still_nv12(const struct isp *isp, const struct redwood_camera_frame *
 	uint32_t x0, y0, cw, ch, fw = f->width;
 	int colour[4];
 	struct pipe p;
-	static __thread int *lines[3];
+	static __thread int *lines[5];
 	static __thread uint8_t *rows[2], *out[2];
 	static __thread uint32_t have_fw, have_width;
 	int32_t cached[2] = { -1, -1 };
 
+	if (isp->rotate_deg == 90 || isp->rotate_deg == 270) {
+		render_still_rot90_nv12(isp, f, raw, y, y_stride, uv, uv_stride, width, height, first_row, end_row, video_range);
+		return;
+	}
 	if (fw > have_fw) {
-		for (int i = 0; i < 3; i++) {
+		for (int i = 0; i < 5; i++) {
 			free(lines[i]);
 			lines[i] = malloc(sizeof(int) * fw);
 		}
@@ -1043,11 +1326,7 @@ isp_render_still_nv12(const struct isp *isp, const struct redwood_camera_frame *
 		}
 		have_width = width;
 	}
-	if (lines[2] == NULL || rows[1] == NULL || out[1] == NULL) {
-		return;
-	}
-	if (isp->rotate_deg == 90 || isp->rotate_deg == 270) {
-		isp_render_nv12(isp, f, raw, y, y_stride, uv, uv_stride, width, height, first_row, end_row, video_range);
+	if (lines[4] == NULL || rows[1] == NULL || out[1] == NULL) {
 		return;
 	}
 	crop(isp, f, width, height, &x0, &y0, &cw, &ch);
@@ -1102,6 +1381,124 @@ isp_render_still_nv12(const struct isp *isp, const struct redwood_camera_frame *
 		nv12_pair(out[0], out[1], width, y + (size_t)row * y_stride, second ? y + (size_t)(row + 1) * y_stride : NULL,
 		    uv + (size_t)(row / 2) * uv_stride, video_range);
 	}
+}
+
+/*
+ * Still post-processing directly in NV12 using tiny 3-row rolling buffers (zero full-frame copy):
+ *   1) ISO-adaptive edge-preserving 3x3 chroma denoise on CbCr (eliminates color blotches without bleed)
+ *   2) C0-continuous coring luma denoise + halo-clamped 3x3 Unsharp Mask (USM) on Y
+ */
+void
+isp_enhance_still_nv12(const struct isp *isp, const struct redwood_camera_frame *f, uint8_t *y, size_t y_stride,
+    uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, bool video_range)
+{
+	if (y == NULL || uv == NULL || width < 4 || height < 4) {
+		return;
+	}
+	float eff_gain = (f->gain_unity > 0 && f->gain > 0) ?
+	    ((float)f->gain / (float)f->gain_unity) * (isp != NULL && isp->digital > 0.0f ? isp->digital : 1.0f) : 1.0f;
+	if (eff_gain < 1.0f) eff_gain = 1.0f;
+	if (eff_gain > 32.0f) eff_gain = 32.0f;
+
+	/* 1) Edge-preserving 3x3 chroma denoise on interleaved CbCr plane */
+	uint32_t cw = width / 2, ch = height / 2;
+	size_t uv_row_bytes = (size_t)cw * 2;
+	int cth = (int)(8.0f + eff_gain * 2.5f);
+	if (cth < 10) cth = 10;
+	if (cth > 36) cth = 36;
+
+	if (cw >= 3 && ch >= 3) {
+		uint8_t *ubuf = malloc(uv_row_bytes * 3);
+		if (ubuf != NULL) {
+			uint8_t *u0 = ubuf, *u1 = ubuf + uv_row_bytes, *u2 = ubuf + 2 * uv_row_bytes;
+			memcpy(u0, uv, uv_row_bytes);
+			memcpy(u1, uv + uv_stride, uv_row_bytes);
+			for (uint32_t r = 1; r + 1 < ch; r++) {
+				memcpy(u2, uv + (size_t)(r + 1) * uv_stride, uv_row_bytes);
+				uint8_t *dst = uv + (size_t)r * uv_stride;
+				for (uint32_t x = 1; x + 1 < cw; x++) {
+					for (int chn = 0; chn < 2; chn++) {
+						size_t i = (size_t)x * 2 + (size_t)chn;
+						int c = u1[i];
+						int sum = c * 4, wsum = 4;
+						int n0 = u0[i], s0 = u2[i], w0 = u1[i - 2], e0 = u1[i + 2];
+						int nw = u0[i - 2], ne = u0[i + 2], sw = u2[i - 2], se = u2[i + 2];
+						if (abs(n0 - c) <= cth) { sum += n0 * 2; wsum += 2; }
+						if (abs(s0 - c) <= cth) { sum += s0 * 2; wsum += 2; }
+						if (abs(w0 - c) <= cth) { sum += w0 * 2; wsum += 2; }
+						if (abs(e0 - c) <= cth) { sum += e0 * 2; wsum += 2; }
+						if (abs(nw - c) <= cth) { sum += nw; wsum += 1; }
+						if (abs(ne - c) <= cth) { sum += ne; wsum += 1; }
+						if (abs(sw - c) <= cth) { sum += sw; wsum += 1; }
+						if (abs(se - c) <= cth) { sum += se; wsum += 1; }
+						dst[i] = (uint8_t)((sum + (wsum >> 1)) / wsum);
+					}
+				}
+				uint8_t *tmp = u0;
+				u0 = u1;
+				u1 = u2;
+				u2 = tmp;
+			}
+			free(ubuf);
+		}
+	}
+
+	/* 2) C0-continuous coring luma denoise + halo-clamped 3x3 USM sharpening on Y plane */
+	int ymin = video_range ? 16 : 0, ymax = video_range ? 235 : 255;
+	int coring = (int)(2.0f + eff_gain * 1.1f);
+	if (coring < 3) coring = 3;
+	if (coring > 14) coring = 14;
+	/* USM gain in 1/256 units: 160 (0.625x) at base ISO, tapering smoothly down to 64 (0.25x) at >=12x gain */
+	float t_usm = (eff_gain - 2.0f) / 10.0f;
+	if (t_usm < 0.0f) t_usm = 0.0f;
+	if (t_usm > 1.0f) t_usm = 1.0f;
+	int usm_q8 = (int)(160.0f - t_usm * 96.0f + 0.5f);
+	/* Coring smoothing weight in 1/256 units: 48 at base ISO -> 160 at >=8x gain */
+	float t_dn = (eff_gain - 1.5f) / 6.5f;
+	if (t_dn < 0.0f) t_dn = 0.0f;
+	if (t_dn > 1.0f) t_dn = 1.0f;
+	int dn_q8 = (int)(48.0f + t_dn * 112.0f + 0.5f);
+
+	uint8_t *ybuf = malloc((size_t)width * 3);
+	if (ybuf == NULL) {
+		return;
+	}
+	uint8_t *r0 = ybuf, *r1 = ybuf + width, *r2 = ybuf + (size_t)width * 2;
+	memcpy(r0, y, width);
+	memcpy(r1, y + y_stride, width);
+	for (uint32_t r = 1; r + 1 < height; r++) {
+		memcpy(r2, y + (size_t)(r + 1) * y_stride, width);
+		uint8_t *dst = y + (size_t)r * y_stride;
+		for (uint32_t x = 1; x + 1 < width; x++) {
+			int c = r1[x];
+			int blur = (4 * c + 2 * (r0[x] + r2[x] + r1[x - 1] + r1[x + 1]) +
+			    (r0[x - 1] + r0[x + 1] + r2[x - 1] + r2[x + 1]) + 8) >> 4;
+			int diff = c - blur;
+			int adiff = diff < 0 ? -diff : diff;
+			int delta;
+
+			if (adiff <= coring) {
+				/* C0-continuous tent: full coring near 0, tapers cleanly to 0 at |diff| == coring */
+				int w = (coring - adiff) * dn_q8 / coring;
+				delta = -(diff * w) >> 8;
+			} else {
+				int excess = diff > 0 ? (diff - coring) : (diff + coring);
+				delta = (excess * usm_q8) >> 8;
+				if (delta > 26) {
+					delta = 26;
+				} else if (delta < -26) {
+					delta = -26;
+				}
+			}
+			int out = c + delta;
+			dst[x] = (uint8_t)(out < ymin ? ymin : out > ymax ? ymax : out);
+		}
+		uint8_t *tmp = r0;
+		r0 = r1;
+		r1 = r2;
+		r2 = tmp;
+	}
+	free(ybuf);
 }
 
 /* ---- lens shading from a flat field --------------------------------------------------------------------- */

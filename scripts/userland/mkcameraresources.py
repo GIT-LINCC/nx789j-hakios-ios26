@@ -130,6 +130,20 @@ def apply_path_b1(value, path="", hits=None):
             elif k == "CameraSensorOrientationCompensation" and isinstance(v, int) and v != 0:
                 hits.append((f"{path}.{k}", v, 0))
                 value[k] = 0
+            elif (
+                k == "Photo"
+                and isinstance(v, dict)
+                and v.get("SensorWidth") == 4224
+                and v.get("SensorHeight") == 3024
+                and "FESCompanionFormats" in v
+            ):
+                # Without DeepFusion/ZSL (Path B1), V53 Photo.FESCompanionFormats (2464x1764)
+                # downscales StillImage to 4.15MP (2352x1764) before upscaling to 24MP HEIC.
+                # Removing Photo's FES companion keeps full 12.2MP (4032x3024) StillImage on
+                # both Rear Wide (OV50E40) and Rear Ultra-Wide (OV50D40) while preview stays 1620x1216.
+                hits.append((f"{path}.{k}.FESCompanionFormats", len(v["FESCompanionFormats"]), 0))
+                del v["FESCompanionFormats"]
+                apply_path_b1(v, f"{path}.{k}", hits)
             else:
                 apply_path_b1(v, f"{path}.{k}", hits)
     elif isinstance(value, list):

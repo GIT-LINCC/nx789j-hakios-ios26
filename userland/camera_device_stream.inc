@@ -286,10 +286,14 @@ render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t wi
 	    &job, render_piece);
 
 	if (job.still) {
-		const uint8_t *yp = CVPixelBufferGetBaseAddressOfPlane(pb, 0), *cp = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
-		size_t ys = CVPixelBufferGetBytesPerRowOfPlane(pb, 0), cs = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+		uint8_t *yp = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+		uint8_t *cp = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+		size_t ys = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+		size_t cs = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+		bool video_range = (pf == PF_420V || pf == PF_X420 || pf == PF_X422);
 		unsigned n = 0;
 
+		isp_enhance_still_nv12(isp, f, yp, ys, cp, cs, width, height, video_range);
 		for (uint32_t y = 0; y + 1 < height; y += 16) {
 			for (uint32_t x = 0; x + 1 < width; x += 16, n++) {
 				still_y += yp[(size_t)y * ys + x];
@@ -644,11 +648,12 @@ colour_temperature(const struct isp *isp)
 	return kelvin[2];
 }
 
-/* Contrast AF state machine (no-op when f->focus == REDWOOD_CAMERA_NO_FOCUS). */
-enum { AF_WATCH, AF_STEADY, AF_SEARCH, AF_SETTLE };
+/* Two-stage Coarse + Fine Contrast AF state machine (no-op when f->focus == REDWOOD_CAMERA_NO_FOCUS). */
+enum { AF_WATCH, AF_STEADY, AF_SEARCH, AF_FINE, AF_SETTLE };
 #define AF_NEAR         16
-#define AF_FAR          900
+#define AF_FAR          980
 #define AF_LONG_MOVE    100
+#define AF_FINE_SPAN    24
 
 struct af {
 	int             state;
@@ -656,7 +661,7 @@ struct af {
 	struct af_search search;
 	uint32_t        pos[AF_POSITIONS];
 	float           sharp[AF_POSITIONS];
-	unsigned        next, best, below;
+	unsigned        count, next, best, below;
 	float           sharpness, level;
 	float           last_sharpness, last_level;
 	unsigned        unlike, steady, steps;
@@ -691,6 +696,7 @@ af_search(int device, struct af *af)
 	    last = AF_NEAR + p->position[p->count - 1] * (AF_FAR - AF_NEAR) / 255;
 	bool backwards = (af->at > first ? af->at - first : first - af->at) > (af->at > last ? af->at - last : last - af->at);
 
+	af->count = p->count;
 	for (unsigned i = 0; i < p->count; i++) {
 		af->pos[i] = AF_NEAR + p->position[backwards ? p->count - 1 - i : i] * (AF_FAR - AF_NEAR) / 255;
 	}
@@ -715,12 +721,44 @@ af_peak(const struct af *af)
 	double a = (x2 * (y1 - y0) + x1 * (y0 - y2) + x0 * (y2 - y1)) / d;
 	double bb = (x2 * x2 * (y0 - y1) + x1 * x1 * (y2 - y0) + x0 * x0 * (y1 - y2)) / d;
 
-	if (a >= 0) {
+	if (a >= 0 || !isfinite(a) || !isfinite(bb)) {
 		return af->pos[b];
 	}
 	double peak = -bb / (2 * a), lo = x0 < x2 ? x0 : x2, hi = x0 < x2 ? x2 : x0;
 
 	return (uint32_t)(peak < lo ? lo : peak > hi ? hi : peak + 0.5);
+}
+
+static void
+af_start_fine(int device, struct af *af, uint32_t center)
+{
+	uint32_t lo = center > AF_NEAR + AF_FINE_SPAN ? center - AF_FINE_SPAN : AF_NEAR;
+	uint32_t hi = center + AF_FINE_SPAN < AF_FAR ? center + AF_FINE_SPAN : AF_FAR;
+	uint32_t pts[3];
+	unsigned n = 0;
+
+	pts[n++] = lo;
+	if (center > lo && center < hi) {
+		pts[n++] = center;
+	}
+	if (hi > pts[n - 1]) {
+		pts[n++] = hi;
+	}
+	if (n < 2) {
+		af->state = AF_SETTLE;
+		af_go(device, af, center);
+		return;
+	}
+	/* Sweep starting from the endpoint closest to current lens position to minimize VCM travel. */
+	bool rev = (af->at > pts[0] ? af->at - pts[0] : pts[0] - af->at) >
+	    (af->at > pts[n - 1] ? af->at - pts[n - 1] : pts[n - 1] - af->at);
+	af->count = n;
+	for (unsigned i = 0; i < n; i++) {
+		af->pos[i] = pts[rev ? (n - 1 - i) : i];
+	}
+	af->state = AF_FINE;
+	af->next = af->best = af->below = 0;
+	af_go(device, af, af->pos[0]);
 }
 
 static void
@@ -769,7 +807,8 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 		af->last_sharpness = sharpness;
 		af->last_level = level;
 		return;
-	case AF_STEADY:
+	case AF_STEADY: {
+		unsigned want_steady = af->sharpness == 0 ? 3u : 8u;
 		if (fabsf(sharpness - af->last_sharpness) < 0.15f * af->last_sharpness && fabsf(level - af->last_level) < 0.1f * af->last_level) {
 			af->steady++;
 		} else {
@@ -777,16 +816,17 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 		}
 		af->last_sharpness = sharpness;
 		af->last_level = level;
-		if (af->steady < 10 && !af->now) {
+		if (af->steady < want_steady && !af->now) {
 			return;
 		}
 		af->now = false;
 		af_search(device, af);
 		return;
+	}
 	case AF_SEARCH: {
 		const struct af_search *p = &af->search;
 
-		say("focus: searched %u: sharpness %.4f level %.1f frame %llu", af->at, sharpness, level,
+		say("focus: coarse %u: sharpness %.4f level %.1f frame %llu", af->at, sharpness, level,
 		    (unsigned long long)f->sequence);
 		af->sharp[af->next] = sharpness;
 		if (sharpness > af->sharp[af->best]) {
@@ -795,7 +835,21 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 		} else if (sharpness < af->sharp[af->best] * (1 - p->early_out_drop) && (af->best > 0 || p->early_out_at_start)) {
 			af->below++;
 		}
-		if (af->next + 1 < p->count && !(p->early_out && af->below >= p->early_out_count)) {
+		if (af->next + 1 < af->count && !(p->early_out && af->below >= p->early_out_count)) {
+			af_go(device, af, af->pos[++af->next]);
+			return;
+		}
+		af_start_fine(device, af, af_peak(af));
+		return;
+	}
+	case AF_FINE: {
+		say("focus: fine %u: sharpness %.4f level %.1f frame %llu", af->at, sharpness, level,
+		    (unsigned long long)f->sequence);
+		af->sharp[af->next] = sharpness;
+		if (sharpness > af->sharp[af->best]) {
+			af->best = af->next;
+		}
+		if (af->next + 1 < af->count) {
 			af_go(device, af, af->pos[++af->next]);
 			return;
 		}
@@ -880,6 +934,7 @@ worker(void *context)
 	int device = camera_native_open(s->camera->sensor, &profile);
 
 	pthread_setname_np("redwood-camera");
+	(void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 	if (device < 0) {
 		say("no %s (%s): no frames", REDWOOD_CAMERA_DEVICE, strerror(errno));
 		s->state = CAM_STREAM_FAULTED;
@@ -914,6 +969,9 @@ worker(void *context)
 			if (capture.state == REDWOOD_CAM_CAPTURE_FAILED && ++consecutive_failures <= 3) {
 				say("transient capture error (%u/3): state %u flags %#x error %u (%s)",
 				    consecutive_failures, capture.state, capture.flags, capture.error, strerror(errno));
+				af.at = 0;
+				af.state = AF_STEADY;
+				af.now = true;
 				continue;
 			}
 			say("capture failed: state %u flags %#x error %u (%s)", capture.state, capture.flags,
@@ -995,7 +1053,7 @@ worker(void *context)
 		bool af_now, af_locked;
 		float af_win[4];
 		pthread_mutex_lock(&s->lock);
-		if (af.state != AF_SEARCH && af.state != AF_SETTLE) {
+		if (af.state != AF_SEARCH && af.state != AF_FINE && af.state != AF_SETTLE) {
 			af.search = s->af_search;
 		}
 		s->last_lux = lux;
@@ -1017,7 +1075,7 @@ worker(void *context)
 		pthread_mutex_lock(&s->lock);
 		focus_cmdid = s->focus_cmdid;
 		pthread_mutex_unlock(&s->lock);
-		bool af_searching = af.state == AF_SEARCH || af.state == AF_SETTLE;
+		bool af_searching = af.state == AF_SEARCH || af.state == AF_FINE || af.state == AF_SETTLE;
 		int af_status = f->focus == REDWOOD_CAMERA_NO_FOCUS ? -1 : (af_searching ? 2 : 4);
 		bool af_stable = af.state == AF_WATCH && af.unlike == 0;
 		CFDictionaryRef metadata = frame_metadata(&isp, f, s->port, af_status, af_locked, af_stable, af.at, focus_cmdid);
@@ -1368,7 +1426,7 @@ stream_create(CFAllocatorRef allocator, const struct camera *camera, CFStringRef
 	s->torch = torch_fd;
 	s->zoom = 1;
 	s->exposure_bias = s->said_bias = 256;
-	s->af_search = (struct af_search){ 13, { 13, 31, 48, 66, 86, 107, 128, 149, 171, 192, 213, 234, 255 }, true, 2, 56 / 256.0f,
+	s->af_search = (struct af_search){ 9, { 13, 42, 72, 102, 132, 162, 193, 224, 255 }, true, 2, 48 / 256.0f,
 		true, true };
 	s->af_window[0] = s->af_window[1] = 0.3f;
 	s->af_window[2] = s->af_window[3] = 0.7f;

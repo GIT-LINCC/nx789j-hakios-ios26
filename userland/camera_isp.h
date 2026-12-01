@@ -129,6 +129,12 @@ void isp_render_bgra(const struct isp *isp, const struct redwood_camera_frame *f
 void isp_render_still_nv12(const struct isp *isp, const struct redwood_camera_frame *f, const uint8_t *raw, uint8_t *y,
     size_t y_stride, uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row,
     bool video_range);
+/*
+ * Post-demosaic still enhancement directly in NV12: ISO/gain-adaptive edge-preserving chroma
+ * denoise on CbCr, plus C0-continuous coring luma denoise and halo-clamped unsharp mask on Y.
+ */
+void isp_enhance_still_nv12(const struct isp *isp, const struct redwood_camera_frame *f, uint8_t *y, size_t y_stride,
+    uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, bool video_range);
 void isp_render_full_nv12(const struct isp *isp, const struct redwood_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
     uint8_t *uv, size_t uv_stride, uint32_t first_row, uint32_t end_row, bool video_range);
 /*

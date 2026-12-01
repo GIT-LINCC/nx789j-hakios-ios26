@@ -135,13 +135,17 @@ main(void)
 	assert((REDWOOD_CAM_INFO_FLAG_ULTRA_DETECTED) == (1u << 9));
 	assert((REDWOOD_CAM_INFO_FLAG_AF_VCM) == (1u << 10));
 
+	assert(sizeof(nx_ov50e40_mode1) / sizeof(nx_ov50e40_mode1[0]) == 352u);
 	assert(sizeof(nx_ov50e40_mode7) / sizeof(nx_ov50e40_mode7[0]) == 352u);
 	assert(sizeof(nx_ov16a1q_mode1) / sizeof(nx_ov16a1q_mode1[0]) == 650u);
 	assert(sizeof(nx_ov50d40_init) / sizeof(nx_ov50d40_init[0]) == 1649u);
+	assert(sizeof(nx_ov50d40_mode0) / sizeof(nx_ov50d40_mode0[0]) == 116u);
 	assert(sizeof(nx_ov50d40_mode1) / sizeof(nx_ov50d40_mode1[0]) == 116u);
 	assert(nx_ov16a1q_mode1[0].reg == 0x0103u && nx_ov16a1q_mode1[0].val == 0x01u);
 	assert(nx_ov50d40_init[0].reg == 0x0103u && nx_ov50d40_init[0].val == 0x01u);
 	assert(NX_DW9784_ADDR7 == 0x72u && NX_DW9784_INIT_CODE == 400u && NX_DW9784_SOFT_STEP == 32u);
+	assert(NX_DW9784_REG_OIS_GYRO_CFG == 0x71E4u && NX_DW9784_OIS_GYRO_VAL == 0x02EEu);
+	assert(NX_DW9784_OIS_ON == 0x0000u && NX_DW9784_OIS_CENTER_HOLD == 0x0001u);
 
 	/* 2. DW9784 soft-landing walk tests */
 	uint32_t pos = 0;
@@ -182,31 +186,33 @@ main(void)
 	}
 	assert(vbi_pos == 61u && vbi_frames == 3u);
 
-	/* 3. Per-sensor exposure clamping & OV50D40 << 1 encoding */
+	/* 3. Per-sensor exposure clamping & OV50D40 << 1 encoding (incl. 12.5MP modes) */
 	struct sensor_lim lims[3] = {
-		{ 1u, 10544u, 65534u, 16u, 256u, 16320u },
+		{ 1u, 6250u,  65534u, 16u, 256u, 16320u },
 		{ 2u, 3920u,  32766u,  8u, 256u,  3968u },
-		{ 3u, 5128u,  65534u, 16u, 256u,  3968u },
+		{ 3u, 3920u,  65534u, 16u, 256u,  3968u },
 	};
 	uint32_t vts, exp, gain;
 	clamp_exp(&lims[0], 0u, 10u, 0u, &vts, &exp, &gain);
-	assert(vts == 10544u && exp == 8u && gain == 256u);
+	assert(vts == 6250u && exp == 8u && gain == 256u);
 	clamp_exp(&lims[0], 99999u, 99999u, 99999u, &vts, &exp, &gain);
 	assert(vts == 65534u && exp == 65518u && gain == 16320u);
 
 	clamp_exp(&lims[1], 1959u, 513u, 0u, &vts, &exp, &gain);
 	assert(vts == 3920u && (exp & 1u) == 0u && exp == 1958u && gain == 513u);
 
+	clamp_exp(&lims[2], 1960u, 768u, 0u, &vts, &exp, &gain);
+	assert(vts == 3920u && (vts << 1) == 7840u); /* exact OV50D40 mode 0 VTS=0x1ea0 */
 	clamp_exp(&lims[2], 65530u, 4095u, 65535u, &vts, &exp, &gain);
 	assert(vts == 65534u && exp == 65518u && gain == 3968u);
 	uint32_t vts2 = vts << 1, exp2 = exp << 1;
 	assert(vts2 <= 0xffffffu && exp2 <= 0xffffffu && vts2 == 131068u && exp2 == 131036u);
 
-	/* 4. Real camera_isp.c test across all 3 sensor formats + sharpness + zoom + NV12/BGRA/still */
+	/* 4. Real camera_isp.c test across all 3 sensor formats (incl. 12.5MP 4096x3072) + MHC demosaic + enhance */
 	struct { uint32_t sensor, w, h, stride, bayer, line_ns, fll_min, fll_max, margin, gain_max; } cfgs[3] = {
-		{ 1u, 1920u, 1080u, 2400u, 0u, 3161u, 10544u, 65534u, 16u, 16320u },
+		{ 1u, 4096u, 3072u, 5120u, 0u, 5333u,  6250u, 65534u, 16u, 16320u },
 		{ 2u, 2304u, 1728u, 2880u, 3u, 8503u,  3920u, 32766u,  8u,  3968u },
-		{ 3u, 3840u, 2160u, 4800u, 0u, 6498u,  5128u, 65534u, 16u,  3968u },
+		{ 3u, 4096u, 3072u, 5120u, 0u, 8500u,  3920u, 65534u, 16u,  3968u },
 	};
 	for (int i = 0; i < 3; i++) {
 		uint8_t *raw_sharp = make_synthetic_raw10(cfgs[i].w, cfgs[i].h, cfgs[i].stride, true);
@@ -265,21 +271,86 @@ main(void)
 		isp_render_bgra(&isp, &f, raw_sharp, bgra, pw * 4u, pw, ph, 0u, ph);
 		assert(bgra[3] == 255u);
 
-		/* Still render at small crop for fast ASan check */
+		/* Still render (5x5 MHC demosaic) + enhance (chroma denoise + USM) for fast ASan check */
 		isp.zoom = 1.0f;
 		isp.turned = false;
-		isp_render_still_nv12(&isp, &f, raw_sharp, ybuf, 640u, uvbuf, 640u, 640u, 360u, 0u, 360u, false);
+		isp_render_still_nv12(&isp, &f, raw_sharp, ybuf, 640u, uvbuf, 640u, 640u, 480u, 0u, 480u, false);
+		isp_enhance_still_nv12(&isp, &f, ybuf, 640u, uvbuf, 640u, 640u, 480u, false);
+		/* 2x digital zoom lossless crop from 12.5MP */
+		isp.zoom = 2.0f;
+		isp_render_still_nv12(&isp, &f, raw_sharp, ybuf, 640u, uvbuf, 640u, 640u, 480u, 0u, 480u, true);
+		isp_enhance_still_nv12(&isp, &f, ybuf, 640u, uvbuf, 640u, 640u, 480u, true);
+		isp.zoom = 1.0f;
 
-		/* Quarter-turn ISP rotation (270 & 90 deg) for Front OV16A1Q square/portrait output */
+		/* Quarter-turn ISP rotation (270 & 90 deg) for Front OV16A1Q full-pixel rotated MHC still */
 		if (cfgs[i].sensor == 2u) {
 			isp.rotate_deg = 270;
 			isp_render_nv12(&isp, &f, raw_sharp, ybuf, 640u, uvbuf, 640u, 640u, 640u, 0u, 640u, false);
 			assert(ybuf[640u * 320u + 320u] > 10u);
 			isp_render_still_nv12(&isp, &f, raw_sharp, ybuf, 640u, uvbuf, 640u, 640u, 640u, 0u, 640u, true);
+			isp_enhance_still_nv12(&isp, &f, ybuf, 640u, uvbuf, 640u, 640u, 640u, true);
+			assert(ybuf[640u * 320u + 320u] >= 16u && ybuf[640u * 320u + 320u] <= 235u);
 			isp.rotate_deg = 90;
 			isp_render_nv12(&isp, &f, raw_sharp, ybuf, 640u, uvbuf, 640u, 640u, 640u, 0u, 640u, false);
+			isp_render_still_nv12(&isp, &f, raw_sharp, ybuf, 640u, uvbuf, 640u, 640u, 640u, 0u, 640u, false);
+			isp_enhance_still_nv12(&isp, &f, ybuf, 640u, uvbuf, 640u, 640u, 640u, false);
 			assert(ybuf[640u * 320u + 320u] > 10u);
 			isp.rotate_deg = 0;
+		}
+
+		/* High-ISO (10x) sharpness path (block=4) + enhance noise suppression check */
+		if (cfgs[i].sensor == 1u) {
+			f.gain = 2560u;
+			float sh_hi = isp_sharpness(&f, raw_sharp, 0.3f, 0.3f, 0.7f, 0.7f, NULL);
+			assert(sh_hi > 0.0f);
+			/* Synthetic noisy flat field: verify chroma & luma variance drop after enhance */
+			uint8_t ny[64 * 64], nuv[64 * 32];
+			for (int k = 0; k < 64 * 64; k++) {
+				ny[k] = (uint8_t)(120 + ((k * 13 + (k / 64) * 7) % 9) - 4);
+			}
+			for (int k = 0; k < 64 * 32; k++) {
+				nuv[k] = (uint8_t)(128 + ((k * 17) % 15) - 7);
+			}
+			double pre_y = 0, pre_uv = 0, post_y = 0, post_uv = 0;
+			for (int r = 4; r < 60; r++) {
+				for (int x = 4; x < 60; x++) {
+					double dy = (double)ny[r * 64 + x] - 120.0;
+					pre_y += dy * dy;
+				}
+			}
+			for (int r = 2; r < 30; r++) {
+				for (int x = 4; x < 60; x++) {
+					double du = (double)nuv[r * 64 + x] - 128.0;
+					pre_uv += du * du;
+				}
+			}
+			isp_enhance_still_nv12(&isp, &f, ny, 64u, nuv, 64u, 64u, 64u, false);
+			for (int r = 4; r < 60; r++) {
+				for (int x = 4; x < 60; x++) {
+					double dy = (double)ny[r * 64 + x] - 120.0;
+					post_y += dy * dy;
+				}
+			}
+			for (int r = 2; r < 30; r++) {
+				for (int x = 4; x < 60; x++) {
+					double du = (double)nuv[r * 64 + x] - 128.0;
+					post_uv += du * du;
+				}
+			}
+			assert(post_y < pre_y * 0.85 && post_uv < pre_uv * 0.5);
+			/* Base-ISO edge contrast boost check: step edge becomes crisper without clipping */
+			f.gain = 256u;
+			for (int r = 0; r < 64; r++) {
+				for (int x = 0; x < 64; x++) {
+					ny[r * 64 + x] = (x < 32) ? 80u : 170u;
+				}
+			}
+			memset(nuv, 128, sizeof(nuv));
+			isp_enhance_still_nv12(&isp, &f, ny, 64u, nuv, 64u, 64u, 64u, false);
+			assert(ny[32 * 64 + 31] < 80u && ny[32 * 64 + 32] > 170u);
+			assert(ny[32 * 64 + 31] >= 54u && ny[32 * 64 + 32] <= 196u); /* halo clamp <= 26 */
+			printf("  trial-133 enhance: high-ISO denoise (Y %.0f->%.0f, UV %.0f->%.0f) & base-ISO USM PASS\n",
+			    pre_y, post_y, pre_uv, post_uv);
 		}
 
 		free(ybuf);
@@ -297,13 +368,15 @@ main(void)
 			const char *name;
 			const struct nx_cam_reg16 *tbl;
 			unsigned n;
-		} tables[4] = {
+		} tables[6] = {
+			{ "OV50E40_mode1", nx_ov50e40_mode1, (unsigned)(sizeof(nx_ov50e40_mode1) / sizeof(nx_ov50e40_mode1[0])) },
 			{ "OV50E40_mode7", nx_ov50e40_mode7, (unsigned)(sizeof(nx_ov50e40_mode7) / sizeof(nx_ov50e40_mode7[0])) },
 			{ "OV16A1Q_mode1", nx_ov16a1q_mode1, (unsigned)(sizeof(nx_ov16a1q_mode1) / sizeof(nx_ov16a1q_mode1[0])) },
 			{ "OV50D40_init",  nx_ov50d40_init,  (unsigned)(sizeof(nx_ov50d40_init) / sizeof(nx_ov50d40_init[0])) },
+			{ "OV50D40_mode0", nx_ov50d40_mode0, (unsigned)(sizeof(nx_ov50d40_mode0) / sizeof(nx_ov50d40_mode0[0])) },
 			{ "OV50D40_mode1", nx_ov50d40_mode1, (unsigned)(sizeof(nx_ov50d40_mode1) / sizeof(nx_ov50d40_mode1[0])) },
 		};
-		for (unsigned t = 0; t < 4u; t++) {
+		for (unsigned t = 0; t < 6u; t++) {
 			int best = -1;
 			for (unsigned i = 1u; i < tables[t].n; i++) {
 				uint16_t r = tables[t].tbl[i].reg;
@@ -367,6 +440,34 @@ main(void)
 		assert(reuse == 1 && pool[1].cap == 4096u);
 		for (int k = 0; k < 3; k++) free(pool[k].buf);
 		printf("  3-slot still RAW ring pool lifecycle PASS\n");
+	}
+
+	/* 8. Step 44 (trial-133): Real RWCISP02 .isp tuning load + tune + CCT check (when ISP_FW_DIR is set) */
+	{
+		const char *fw_dir = getenv("ISP_FW_DIR");
+		if (fw_dir != NULL && fw_dir[0] != '\0') {
+			static const char *const names[3] = { "ov50e40", "ov16a1q", "ov50d40" };
+			for (int k = 0; k < 3; k++) {
+				char path[256];
+				snprintf(path, sizeof(path), "%s/camera-%s.isp", fw_dir, names[k]);
+				struct isp tisp;
+				isp_init(&tisp);
+				assert(isp_load_tuning(&tisp, path));
+				assert(tisp.tuning != NULL && tisp.tuning->ccm.lights >= 3u && tisp.tuning->lsc.lights >= 4u);
+				assert(tisp.tuning->refs == 10u);
+				isp_tune(&tisp, 260.0f, 5000.0f);
+				assert(tisp.lsc.on);
+				assert(tisp.lsc.gain[0][0][0] > 2.5f && tisp.lsc.gain[1][6][8] < 1.25f);
+				assert(fabsf((tisp.ccm[0][0] + tisp.ccm[0][1] + tisp.ccm[0][2]) - 1.0f) < 0.01f);
+				assert(isp_cct(&tisp) > 1500.0f && isp_cct(&tisp) < 8500.0f);
+				uint32_t nl_ccm = tisp.tuning->ccm.lights;
+				uint32_t nl_lsc = tisp.tuning->lsc.lights;
+				uint32_t nrefs = tisp.tuning->refs;
+				isp_destroy(&tisp);
+				printf("  trial-133 RWCISP02 tuning %s: CCM=%u LSC=%u refs=%u PASS\n",
+				    names[k], nl_ccm, nl_lsc, nrefs);
+			}
+		}
 	}
 
 	printf("TEST_CAM_T126_HOST_ALL_PASS\n");
@@ -513,6 +614,28 @@ def main():
         assert "end_transfer(d, EP_DATA_IN)" in dwc3_src
         assert "sent > d->data_tx_used" in dwc3_src
     print("  trial-132 source invariants PASS")
+
+    # 7. Step 44 (trial-133) 12.5MP + Active OIS + MHC Demosaic + Two-Stage AF invariants
+    for needle in (
+        "nx_spec_wide_12mp",
+        "nx_spec_ultra_12mp",
+        "nx_ov50e40_mode1",
+        "nx_ov50d40_mode0",
+        "NX_DW9784_REG_OIS_GYRO_CFG",
+        "NX_DW9784_OIS_ON",
+        "NX_DW9784_OIS_CENTER_HOLD",
+        "cam_wide_1080p",
+        "cam_uw_4k16x9",
+        "cam_ois",
+    ):
+        assert needle in cam_src, f"missing trial-133 invariant in hakios_dada_camera.c: {needle}"
+    stream_src = (userland / "camera_device_stream.inc").read_text(encoding="utf-8")
+    for needle in ("AF_FINE", "af_start_fine", "isp_enhance_still_nv12"):
+        assert needle in stream_src, f"missing trial-133 invariant in camera_device_stream.inc: {needle}"
+    isp_src = (userland / "camera_isp.c").read_text(encoding="utf-8")
+    for needle in ("isp_enhance_still_nv12", "demosaic_col", "render_still_rot90_nv12", "sharpen_y_row"):
+        assert needle in isp_src, f"missing trial-133 invariant in camera_isp.c: {needle}"
+    print("  trial-133 source invariants PASS")
 
 
 if __name__ == "__main__":
