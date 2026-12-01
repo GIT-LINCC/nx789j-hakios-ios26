@@ -61,12 +61,12 @@ camera_native_fill_profile(uint32_t sensor, const struct redwood_camera_info *in
 }
 
 static int
-camera_native_select_sensor(int fd, uint32_t sensor)
+camera_native_select_sensor_mode(int fd, uint32_t sensor, uint32_t mode)
 {
 	struct redwood_camera_command cmd = {
 		.command = REDWOOD_CAMERA_SENSOR,
 		.a = sensor,
-		.b = ~0u,
+		.b = mode,
 	};
 	ssize_t written = write(fd, &cmd, sizeof(cmd));
 
@@ -77,6 +77,12 @@ camera_native_select_sensor(int fd, uint32_t sensor)
 		return -1;
 	}
 	return 0;
+}
+
+static int
+camera_native_select_sensor(int fd, uint32_t sensor)
+{
+	return camera_native_select_sensor_mode(fd, sensor, ~0u);
 }
 
 static int
@@ -139,7 +145,7 @@ camera_native_probe(uint32_t sensor, struct redwood_camera_profile *profile)
  * Hardware powers up lazily on the first CAMIOC_CAPTURE.
  */
 static int
-camera_native_open(uint32_t sensor, struct redwood_camera_profile *profile)
+camera_native_open_mode(uint32_t sensor, uint32_t mode, struct redwood_camera_profile *profile)
 {
 	struct redwood_camera_info info;
 	int device = -1, err;
@@ -153,7 +159,7 @@ camera_native_open(uint32_t sensor, struct redwood_camera_profile *profile)
 	if (device < 0) {
 		return -1;
 	}
-	if (camera_native_select_sensor(device, sensor) != 0) {
+	if (camera_native_select_sensor_mode(device, sensor, mode) != 0) {
 		goto fail;
 	}
 	memset(&info, 0, sizeof(info));
@@ -173,6 +179,12 @@ fail:
 	}
 	errno = err;
 	return -1;
+}
+
+static int
+camera_native_open(uint32_t sensor, struct redwood_camera_profile *profile)
+{
+	return camera_native_open_mode(sensor, ~0u, profile);
 }
 
 static void

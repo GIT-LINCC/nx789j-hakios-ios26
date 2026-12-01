@@ -156,6 +156,10 @@ def main():
     assert (ov50e_m1["w"], ov50e_m1["h"], ov50e_m1["cfa"], ov50e_m1["lanes"], ov50e_m1["is3ph"]) == (4096, 3072, 4, 3, 1)
     assert len(ov50e_m1["regs"]) == 352
 
+    ov50e_m4 = m50e.mode_regs(4)
+    assert (ov50e_m4["w"], ov50e_m4["h"], ov50e_m4["cfa"], ov50e_m4["lanes"], ov50e_m4["is3ph"]) == (3840, 2160, 4, 3, 1)
+    assert len(ov50e_m4["regs"]) == 349
+
     ov50e_m7 = m50e.mode_regs(7)
     assert (ov50e_m7["w"], ov50e_m7["h"], ov50e_m7["cfa"], ov50e_m7["lanes"], ov50e_m7["is3ph"]) == (1920, 1080, 4, 3, 1)
     assert len(ov50e_m7["regs"]) == 352
@@ -240,7 +244,8 @@ struct nx_cam_reg16 {{
 #define NX_DW9784_STEP_US               500u    /* Settling interval between soft-landing steps */
 
 {fmt_reg16_table("nx_ov50e40_mode1", ov50e_m1["regs"], "OV50E40_ASTON mode 1: 4096x3072 RAW10 3-trio C-PHY (llp=400, fll=6250@30.00fps, 12.5MP 100% 4:3 FOV)")}
-{fmt_reg16_table("nx_ov50e40_mode7", ov50e_m7["regs"], "OV50E40_ASTON mode 7: 1920x1080 RAW10 3-trio C-PHY (llp=237, fll=1318@240fps -> VTS=10544@30fps, fallback)")}
+{fmt_reg16_table("nx_ov50e40_mode4", ov50e_m4["regs"], "OV50E40_ASTON mode 4: 3840x2160 RAW10 3-trio C-PHY (llp=237, fll=2636@120.05fps -> VTS=5274@60fps, 4K60/4K120)")}
+{fmt_reg16_table("nx_ov50e40_mode7", ov50e_m7["regs"], "OV50E40_ASTON mode 7: 1920x1080 RAW10 3-trio C-PHY (llp=237, fll=1318@240fps -> 60/120/240fps HFR & 30fps fallback)")}
 {fmt_reg16_table("nx_ov16a1q_mode1", ov16a_m1["regs"], "OV16A1Q_ASTON mode 1: 2304x1728 RAW10 GBRG 4-lane D-PHY (self-contained w/ 0x0103=1, llp=850, fll=3920@30fps)")}
 {fmt_reg16_table("nx_ov50d40_init", ov50d_init, "OV50D40_ASTON init: 1649 regs (starts w/ 0x0103=1)")}
 {fmt_reg16_table("nx_ov50d40_mode0", ov50d_m0["regs"], "OV50D40_ASTON mode 0: 4096x3072 RAW10 4-lane D-PHY deskew=1 (llp=850, fll=3920@30.01fps, 12.5MP 100% 4:3 FOV)")}
@@ -250,6 +255,7 @@ struct nx_cam_reg16 {{
     OUT_HDR.write_text(hdr, encoding="utf-8", newline="\n")
     print(f"GENERATED {OUT_HDR} ({len(hdr):,} B)")
     print(f"  ov50e40_mode1 : {len(ov50e_m1['regs'])} regs ({ov50e_m1['w']}x{ov50e_m1['h']} fps={ov50e_m1['fps']:.2f})")
+    print(f"  ov50e40_mode4 : {len(ov50e_m4['regs'])} regs ({ov50e_m4['w']}x{ov50e_m4['h']} fps={ov50e_m4['fps']:.2f})")
     print(f"  ov50e40_mode7 : {len(ov50e_m7['regs'])} regs ({ov50e_m7['w']}x{ov50e_m7['h']} fps={ov50e_m7['fps']:.2f})")
     print(f"  ov16a1q_mode1 : {len(ov16a_m1['regs'])} regs ({ov16a_m1['w']}x{ov16a_m1['h']} fps={ov16a_m1['fps']:.2f})")
     print(f"  ov50d40_init  : {len(ov50d_init)} regs")

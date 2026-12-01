@@ -931,7 +931,9 @@ isp_render_nv12(const struct isp *isp, const struct redwood_camera_frame *f, con
     uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row, bool video_range)
 {
 	uint8_t line[2][3 * 8192];
-	bool mild_sharp = (f->gain_unity == 0 || f->gain < 8u * f->gain_unity);
+	bool is_slomo_hfr = (f->frame_lines_min > 0 && f->line_ns > 0 &&
+	    (uint64_t)f->frame_lines_min * f->line_ns < 10000000ULL);
+	bool mild_sharp = !is_slomo_hfr && (f->gain_unity == 0 || f->gain < 8u * f->gain_unity);
 
 	if (width == 0 || width > 8192 || height == 0) {
 		return;

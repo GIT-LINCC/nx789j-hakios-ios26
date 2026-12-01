@@ -762,11 +762,22 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 	}
 	if (key_is(key, "MinimumFrameRate") || key_is(key, "MaximumFrameRate")) {
 		double fps = 0;
+		bool is_min = key_is(key, "MinimumFrameRate");
 
 		if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
 			CFNumberGetValue(value, kCFNumberDoubleType, &fps);
 		}
-		*(key_is(key, "MinimumFrameRate") ? &s->min_fps : &s->max_fps) = fps;
+		pthread_mutex_lock(&s->lock);
+		double prev = is_min ? s->min_fps : s->max_fps;
+		if (is_min) {
+			s->min_fps = fps;
+		} else {
+			s->max_fps = fps;
+		}
+		pthread_mutex_unlock(&s->lock);
+		if (!is_min && fabs(fps - prev) >= 1.0) {
+			say("stream: MaximumFrameRate %.1f -> %.1f", prev, fps);
+		}
 		say_once("stream: set", key, value);
 		return 0;
 	}
@@ -841,15 +852,20 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 			} else if (enabled) {
 				int64_t on = 1;
 
-				if (CFGetTypeID(values[i]) == CFBooleanGetTypeID()) {
+				if (values[i] == NULL || values[i] == kCFNull || CFGetTypeID(values[i]) == CFNullGetTypeID()) {
+					on = 0;
+				} else if (CFGetTypeID(values[i]) == CFBooleanGetTypeID()) {
 					on = CFBooleanGetValue(values[i]);
 				} else if (CFGetTypeID(values[i]) == CFNumberGetTypeID()) {
 					CFNumberGetValue(values[i], kCFNumberSInt64Type, &on);
 				}
 				out->enabled = on != 0;
 			} else {
-				CFTypeRef h = CFGetTypeID(values[i]) == CFDictionaryGetTypeID() ?
+				CFTypeRef h = values[i] != NULL && CFGetTypeID(values[i]) == CFDictionaryGetTypeID() ?
 				    CFDictionaryGetValue(values[i], CFSTR("PixelBufferHandler")) : NULL;
+				if (h != NULL && (h == kCFNull || CFGetTypeID(h) == CFNullGetTypeID())) {
+					h = NULL;
+				}
 
 				if (out->handler != NULL) {
 					CFRelease(out->handler);

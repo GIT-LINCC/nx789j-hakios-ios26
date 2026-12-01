@@ -73,7 +73,17 @@ redwood_media_log_line(const char *buf, size_t len)
 	}
 	if (g_log_file_fd == -2) {
 		struct stat st;
-		if (fstat(2, &st) == 0 && S_ISREG(st.st_mode)) {
+		const char *prog = getprogname();
+		if (prog != NULL && strcmp(prog, "Camera") == 0) {
+			const char *td = getenv("TMPDIR");
+			if (td != NULL && td[0] != '\0') {
+				char p[256];
+				snprintf(p, sizeof(p), "%s/redwood_camui.log", td);
+				g_log_file_fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+			} else {
+				g_log_file_fd = -1;
+			}
+		} else if (fstat(2, &st) == 0 && S_ISREG(st.st_mode)) {
 			/* launchd StandardErrorPath already points fd 2 at /tmp/cameracaptured.log */
 			g_log_file_fd = -1;
 		} else {
@@ -1341,6 +1351,262 @@ src_cfg_set_cs(id self, SEL selector, int cs)
 	((void (*)(id, SEL, int))original_src_cfg_set_cs)(self, selector, cs);
 }
 
+/*
+ * Stage B (trial-134): True 8-bit HEVC_Main fast recording inside cameracaptured.
+ * DYLD_INTERPOSE(VTSessionSetProperty) does not intercept direct calls inside the iOS 26
+ * dyld shared cache (CMCapture -> VideoToolbox). Sanitizing the ObjC videoSettings /
+ * compressionSettings dictionaries before VTCompressionSessionCreate forces VCPHEVC onto
+ * 8-bit HEVC_Main_AutoLevel + BT.709 SDR (profile_idc=1, bits=8), cutting encode time ~2.5x.
+ */
+static CFMutableDictionaryRef
+sanitize_hevc_dict(CFDictionaryRef src, bool *changed_out)
+{
+	if (src == NULL || CFGetTypeID(src) != CFDictionaryGetTypeID()) {
+		return NULL;
+	}
+	CFIndex n = CFDictionaryGetCount(src);
+	if (n <= 0) {
+		return NULL;
+	}
+	const void **keys = calloc((size_t)n, sizeof(void *));
+	const void **vals = calloc((size_t)n, sizeof(void *));
+	if (keys == NULL || vals == NULL) {
+		free(keys);
+		free(vals);
+		return NULL;
+	}
+	CFDictionaryGetKeysAndValues(src, keys, vals);
+	CFMutableDictionaryRef mut = NULL;
+	bool changed = false;
+
+	for (CFIndex i = 0; i < n; i++) {
+		CFTypeRef k = keys[i], v = vals[i];
+		if (k == NULL || CFGetTypeID(k) != CFStringGetTypeID()) {
+			continue;
+		}
+		CFStringRef ks = (CFStringRef)k;
+		if (v != NULL && CFGetTypeID(v) == CFDictionaryGetTypeID()) {
+			bool sub_changed = false;
+			CFMutableDictionaryRef sub = sanitize_hevc_dict((CFDictionaryRef)v, &sub_changed);
+			if (sub != NULL && sub_changed) {
+				if (mut == NULL) {
+					mut = CFDictionaryCreateMutableCopy(NULL, 0, src);
+				}
+				if (mut != NULL) {
+					CFDictionarySetValue(mut, ks, sub);
+					changed = true;
+				}
+				CFRelease(sub);
+			} else if (sub != NULL) {
+				CFRelease(sub);
+			}
+			continue;
+		}
+		if (CFEqual(ks, CFSTR("HDRMetadataInsertionMode")) ||
+		    CFEqual(ks, CFSTR("PreserveDynamicHDRMetadata"))) {
+			if (mut == NULL) {
+				mut = CFDictionaryCreateMutableCopy(NULL, 0, src);
+			}
+			if (mut != NULL) {
+				CFDictionaryRemoveValue(mut, ks);
+				changed = true;
+			}
+			continue;
+		}
+		if (v == NULL || CFGetTypeID(v) != CFStringGetTypeID()) {
+			continue;
+		}
+		CFStringRef vs = (CFStringRef)v;
+		CFStringRef repl = NULL;
+		if (CFEqual(ks, CFSTR("ProfileLevel")) && CFStringHasPrefix(vs, CFSTR("HEVC_Main10"))) {
+			repl = CFSTR("HEVC_Main_AutoLevel");
+		} else if ((CFEqual(ks, CFSTR("ColorPrimaries")) || CFEqual(ks, CFSTR("YCbCrMatrix"))) &&
+		    CFEqual(vs, CFSTR("ITU_R_2020"))) {
+			repl = CFSTR("ITU_R_709_2");
+		} else if (CFEqual(ks, CFSTR("TransferFunction")) &&
+		    (CFEqual(vs, CFSTR("ITU_R_2100_HLG")) || CFEqual(vs, CFSTR("SMPTE_ST_2084_PQ")))) {
+			repl = CFSTR("ITU_R_709_2");
+		}
+		if (repl != NULL) {
+			if (mut == NULL) {
+				mut = CFDictionaryCreateMutableCopy(NULL, 0, src);
+			}
+			if (mut != NULL) {
+				CFDictionarySetValue(mut, ks, repl);
+				changed = true;
+			}
+		}
+	}
+	free(keys);
+	free(vals);
+	if (changed_out != NULL) {
+		*changed_out = changed;
+	}
+	if (!changed && mut != NULL) {
+		CFRelease(mut);
+		return NULL;
+	}
+	return mut;
+}
+
+static IMP original_movie_set_vs;
+static IMP original_movie_get_vs;
+static IMP original_comp_prepare;
+
+static void
+movie_set_video_settings(id self, SEL selector, id vs)
+{
+	bool changed = false;
+	CFMutableDictionaryRef clean = sanitize_hevc_dict((CFDictionaryRef)vs, &changed);
+
+	if (clean != NULL && changed) {
+		static unsigned log_cnt;
+		if (log_cnt < 16) {
+			log_cnt++;
+			say("redwood: media: coerced MovieFileRecordingSettings setVideoSettings HEVC_Main10 -> HEVC_Main_AutoLevel (8-bit SDR)\n");
+		}
+		((void (*)(id, SEL, id))original_movie_set_vs)(self, selector, (id)clean);
+		CFRelease(clean);
+		return;
+	}
+	if (clean != NULL) {
+		CFRelease(clean);
+	}
+	((void (*)(id, SEL, id))original_movie_set_vs)(self, selector, vs);
+}
+
+static id
+movie_get_video_settings(id self, SEL selector)
+{
+	id vs = ((id (*)(id, SEL))original_movie_get_vs)(self, selector);
+	if (vs == nil) {
+		return nil;
+	}
+	bool changed = false;
+	CFMutableDictionaryRef clean = sanitize_hevc_dict((CFDictionaryRef)vs, &changed);
+	if (clean != NULL && changed) {
+		static unsigned get_log;
+		if (get_log < 16) {
+			get_log++;
+			say("redwood: media: coerced MovieFileRecordingSettings videoSettings HEVC_Main10 -> HEVC_Main_AutoLevel (8-bit SDR)\n");
+		}
+		if (original_movie_set_vs != NULL) {
+			((void (*)(id, SEL, id))original_movie_set_vs)(self, sel_registerName("setVideoSettings:"), (id)clean);
+		}
+		CFRelease(clean);
+		return ((id (*)(id, SEL))original_movie_get_vs)(self, selector);
+	}
+	if (clean != NULL) {
+		CFRelease(clean);
+	}
+	return vs;
+}
+
+static void
+comp_node_prepare(id self, SEL selector)
+{
+	Ivar iv = class_getInstanceVariable(object_getClass(self), "_compressionSettings");
+	if (iv != NULL) {
+		ptrdiff_t off = ivar_getOffset(iv);
+		id *slot = (id *)((char *)self + off);
+		id cur = *slot;
+		if (cur != nil && CFGetTypeID((CFTypeRef)cur) == CFDictionaryGetTypeID()) {
+			bool changed = false;
+			CFMutableDictionaryRef clean = sanitize_hevc_dict((CFDictionaryRef)cur, &changed);
+			if (clean != NULL && changed) {
+				static unsigned c_log;
+				if (c_log < 16) {
+					c_log++;
+					say("redwood: media: coerced BWVideoCompressorNode _compressionSettings HEVC_Main10 -> HEVC_Main_AutoLevel (8-bit SDR)\n");
+				}
+				CFDictionaryRef imm = CFDictionaryCreateCopy(NULL, clean);
+				CFRelease(clean);
+				if (imm != NULL) {
+					*slot = (id)imm;
+					CFRelease((CFTypeRef)cur);
+				}
+			} else if (clean != NULL) {
+				CFRelease(clean);
+			}
+		}
+	}
+	if (original_comp_prepare != NULL) {
+		((void (*)(id, SEL))original_comp_prepare)(self, selector);
+	}
+}
+
+/*
+ * Stage B (trial-134): Lightweight Camera.app (CameraUI) capability alignment.
+ * Only active when loaded into Camera.app (via /redwood/etc/inject.conf):
+ *   1. Keeps Back camera selected when switching into Cinematic mode (_backCinematicModeSupported=1)
+ *      so Rear -> Cinematic never forces a jump to the Front camera.
+ *   2. Advertises Back 4K60, 1080p120, 1080p240 & Slo-Mo backed by OV50E40 mode4/mode7.
+ *   Note: Leave _HDR10BitVideoSupported untouched in CameraUI so Camera.app selects native 16:9
+ *   1920x1080 single-scaler video formats (instead of falling back to the 12.2MP 4032x3024 unified
+ *   Photo/Video graph); cameracaptured coerces pixel format ('x420'->'420v') and encoder settings
+ *   (HEVC_Main10 -> HEVC_Main_AutoLevel 8-bit SDR) transparently.
+ */
+static IMP original_cam_caps;
+static bool cam_ui_caps_done;
+
+static void
+set_bool_ivar(id obj, const char *ivar_name, bool value)
+{
+	Ivar iv = class_getInstanceVariable(object_getClass(obj), ivar_name);
+	if (iv != NULL) {
+		*(uint8_t *)((char *)obj + ivar_getOffset(iv)) = value ? 1u : 0u;
+	}
+}
+
+static int
+get_bool_ivar(id obj, const char *ivar_name)
+{
+	Ivar iv = class_getInstanceVariable(object_getClass(obj), ivar_name);
+	return iv != NULL ? (int)(*(uint8_t *)((char *)obj + ivar_getOffset(iv))) : -1;
+}
+
+static id
+hook_cam_capabilities(id cls, SEL selector)
+{
+	id caps = ((id (*)(id, SEL))original_cam_caps)(cls, selector);
+	static bool patched;
+	if (caps != nil && !patched) {
+		patched = true;
+		int b_cin = get_bool_ivar(caps, "_backCinematicModeSupported");
+		int f_cin = get_bool_ivar(caps, "_frontCinematicModeSupported");
+		int b4k60 = get_bool_ivar(caps, "_back4k60VideoSupported");
+		int b120 = get_bool_ivar(caps, "_back1080p120Supported");
+		int b240 = get_bool_ivar(caps, "_back1080p240Supported");
+
+		set_bool_ivar(caps, "_backCinematicModeSupported", true);
+		set_bool_ivar(caps, "_back4k60VideoSupported", true);
+		set_bool_ivar(caps, "_back1080p120Supported", true);
+		set_bool_ivar(caps, "_back1080p240Supported", true);
+		set_bool_ivar(caps, "_backSlomoSupported", true);
+		say("redwood: camera-ui: CAMCaptureCapabilities patched (before: backCin=%d frontCin=%d 4k60=%d 120=%d 240=%d -> backCin=1 4k60/120/240=1)\n",
+		    b_cin, f_cin, b4k60, b120, b240);
+	}
+	return caps;
+}
+
+static void
+camera_ui_image_added(__unused const struct mach_header *header, __unused intptr_t slide)
+{
+	if (!cam_ui_caps_done) {
+		Class cls = objc_getClass("CAMCaptureCapabilities");
+		if (cls != NULL) {
+			SEL sel = sel_registerName("capabilities");
+			Method m = class_getClassMethod(cls, sel);
+			if (m != NULL) {
+				original_cam_caps = method_getImplementation(m);
+				method_setImplementation(m, (IMP)hook_cam_capabilities);
+				cam_ui_caps_done = true;
+				say("redwood: camera-ui: hooked +[CAMCaptureCapabilities capabilities]\n");
+			}
+		}
+	}
+}
+
 static struct replacement {
 	const char *class_name;
 	const char *selector;
@@ -1422,6 +1688,12 @@ static struct replacement {
 	  (IMP)src_cfg_set_req_fmt, &original_src_cfg_set_req_fmt, true, false },
 	{ "FigCaptureSourceConfiguration", "setColorSpace:",
 	  (IMP)src_cfg_set_cs, &original_src_cfg_set_cs, true, false },
+	{ "FigCaptureMovieFileRecordingSettings", "setVideoSettings:",
+	  (IMP)movie_set_video_settings, &original_movie_set_vs, true, false },
+	{ "FigCaptureMovieFileRecordingSettings", "videoSettings",
+	  (IMP)movie_get_video_settings, &original_movie_get_vs, true, false },
+	{ "BWVideoCompressorNode", "prepareForCurrentConfigurationToBecomeLive",
+	  (IMP)comp_node_prepare, &original_comp_prepare, true, false },
 	{ "BWMultiStreamCameraSourceNode", "start:",
 	  (IMP)ms_start, &original_ms_start, true, false },
 };
@@ -1476,7 +1748,7 @@ image_added(__unused const struct mach_header *header, __unused intptr_t image_s
 }
 
 #define REDWOOD_CAM_VOLATILE_STAMP_PATH "/private/var/mobile/Library/Preferences/.redwood_v53_cam_stamp"
-#define REDWOOD_CAM_VOLATILE_STAMP_VAL  "t132v2-v53-3cam-v2\n"
+#define REDWOOD_CAM_VOLATILE_STAMP_VAL  "t134v4-v53-3cam-v5\n"
 
 /*
  * Clear any stale com.apple.VideoProcessing short-string plist keys (VCPHEVC reads our static
@@ -1539,6 +1811,11 @@ redwood_torch26_init(void)
 {
 	const char *name = getprogname();
 
+	if (name != NULL && strcmp(name, "Camera") == 0) {
+		_dyld_register_func_for_add_image(camera_ui_image_added);
+		say("redwood: camera-ui: loaded in Camera (pid %d)\n", getpid());
+		return;
+	}
 	if (name == NULL || (strcmp(name, "cameracaptured") != 0 &&
 	    strcmp(name, "mediaserverd") != 0 &&
 	    strcmp(name, "deferredmediad") != 0)) {
@@ -1575,7 +1852,9 @@ redwood_torch26_init(void)
 		align_cmcapture_compression_caps();
 		front_cam_rotation_watch_start();
 	}
-	say("redwood: media: loaded in %s (pid %d, camera=%d, torch_fd=%d, mediamtl=%d, preload=%d)\n",
-	    name, getpid(), camera_present ? 1 : 0, torch_fd,
+	Dl_info dl_self = { 0 };
+	(void)dladdr((const void *)STRIP_FN(&redwood_torch26_init), &dl_self);
+	say("redwood: media: loaded in %s (pid %d, base=%p, camera=%d, torch_fd=%d, mediamtl=%d, preload=%d)\n",
+	    name, getpid(), dl_self.dli_fbase, camera_present ? 1 : 0, torch_fd,
 	    metal_left_alone ? 1 : 0, preload_shaders_allowed ? 1 : 0);
 }

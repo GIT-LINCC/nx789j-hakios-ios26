@@ -130,6 +130,12 @@ def apply_path_b1(value, path="", hits=None):
             elif k == "CameraSensorOrientationCompensation" and isinstance(v, int) and v != 0:
                 hits.append((f"{path}.{k}", v, 0))
                 value[k] = 0
+            elif k == "FastSwitchingMainCaptureStreamFormat":
+                # Without 10-bit HDR (SDR 8-bit video), V53's 1080p30/1080p60/720p30/720p60
+                # FastSwitchingMainCaptureStreamFormat='Photo' routes video onto 4:3 Photo
+                # (4032x3024@30fps dual-scaler) instead of native 16:9 1080p@30/60fps.
+                hits.append((f"{path}.{k}", v, None))
+                del value[k]
             elif (
                 k == "Photo"
                 and isinstance(v, dict)

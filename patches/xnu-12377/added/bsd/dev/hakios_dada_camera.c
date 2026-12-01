@@ -6095,6 +6095,8 @@ struct nx_live_sensor_spec {
 	uint8_t         addr7;
 	uint16_t        id_reg;
 	uint16_t        id_expected;
+	uint32_t        tbl_id;         /* sensor mode table selector (1/4/7/8 for OV50E40; 0/1 for OV50D40) */
+	uint32_t        vbi_vcm_steps;  /* max DW9784 soft-steps per VBI so slewing fits inside frame VBI */
 };
 
 static const struct nx_live_sensor_spec nx_spec_wide_12mp = {
@@ -6110,6 +6112,71 @@ static const struct nx_live_sensor_spec nx_spec_wide_12mp = {
 	.gpio_mclk = NX_S0_GPIO_MCLK, .gpio_rst = NX_S0_GPIO_RESET,
 	.bus_name = "CCI0-M1", .gpio_sda = NX_S0_GPIO_SDA, .gpio_scl = NX_S0_GPIO_SCL,
 	.addr7 = NX_S0_I2C_ADDR7, .id_reg = NX_S0_ID_REG, .id_expected = NX_S0_ID_EXPECTED,
+	.tbl_id = 1u, .vbi_vcm_steps = 8u,
+};
+
+static const struct nx_live_sensor_spec nx_spec_wide_4k60 = {
+	.sensor = 1u, .name = "OV50E40-4K60",
+	.width = 3840u, .height = 2160u, .stride = 4800u, .frame_bytes = 10368000u,
+	.bayer = 0u, .black = 64u, .line_ns = 3160u, /* stock mode 4: 3840x2160@60.00fps (120fps capable) RGGB */
+	.gain_unity = 256u, .gain_max = 16320u,
+	.fll_min = 5274u, .fll_max = 65534u, .margin = 16u, .fps_milli = 60000u,
+	.init_vts = 5274u, .init_exp = 2636u, .init_gain = 768u,
+	.phy_idx = 2u, .is_cphy = true, .lane_en = 0x2au, .enable_skew = false,
+	.settle_default = 28u, .rx_cfg0 = S3B2_CSID_RX_CFG0_CSIPHY2_3TRIO,
+	.mclk_idx = 2u, .mclk_rcg = S2_MCLK2_RCG, .mclk_cbcr = S2_MCLK2_CBCR,
+	.gpio_mclk = NX_S0_GPIO_MCLK, .gpio_rst = NX_S0_GPIO_RESET,
+	.bus_name = "CCI0-M1", .gpio_sda = NX_S0_GPIO_SDA, .gpio_scl = NX_S0_GPIO_SCL,
+	.addr7 = NX_S0_I2C_ADDR7, .id_reg = NX_S0_ID_REG, .id_expected = NX_S0_ID_EXPECTED,
+	.tbl_id = 4u, .vbi_vcm_steps = 4u,
+};
+
+static const struct nx_live_sensor_spec nx_spec_wide_1080p60 = {
+	.sensor = 1u, .name = "OV50E40-1080p60",
+	.width = 1920u, .height = 1080u, .stride = 2400u, .frame_bytes = 2592000u,
+	.bayer = 0u, .black = 64u, .line_ns = 3161u, /* stock mode 7 @ 60.00fps RGGB */
+	.gain_unity = 256u, .gain_max = 16320u,
+	.fll_min = 5272u, .fll_max = 65534u, .margin = 16u, .fps_milli = 60008u,
+	.init_vts = 5272u, .init_exp = 2636u, .init_gain = 768u,
+	.phy_idx = 2u, .is_cphy = true, .lane_en = 0x2au, .enable_skew = false,
+	.settle_default = 28u, .rx_cfg0 = S3B2_CSID_RX_CFG0_CSIPHY2_3TRIO,
+	.mclk_idx = 2u, .mclk_rcg = S2_MCLK2_RCG, .mclk_cbcr = S2_MCLK2_CBCR,
+	.gpio_mclk = NX_S0_GPIO_MCLK, .gpio_rst = NX_S0_GPIO_RESET,
+	.bus_name = "CCI0-M1", .gpio_sda = NX_S0_GPIO_SDA, .gpio_scl = NX_S0_GPIO_SCL,
+	.addr7 = NX_S0_I2C_ADDR7, .id_reg = NX_S0_ID_REG, .id_expected = NX_S0_ID_EXPECTED,
+	.tbl_id = 7u, .vbi_vcm_steps = 6u,
+};
+
+static const struct nx_live_sensor_spec nx_spec_wide_1080p120 = {
+	.sensor = 1u, .name = "OV50E40-1080p120",
+	.width = 1920u, .height = 1080u, .stride = 2400u, .frame_bytes = 2592000u,
+	.bayer = 0u, .black = 64u, .line_ns = 3161u, /* stock mode 7 @ 120.00fps Slo-Mo RGGB */
+	.gain_unity = 256u, .gain_max = 16320u,
+	.fll_min = 2636u, .fll_max = 65534u, .margin = 16u, .fps_milli = 120015u,
+	.init_vts = 2636u, .init_exp = 1318u, .init_gain = 768u,
+	.phy_idx = 2u, .is_cphy = true, .lane_en = 0x2au, .enable_skew = false,
+	.settle_default = 28u, .rx_cfg0 = S3B2_CSID_RX_CFG0_CSIPHY2_3TRIO,
+	.mclk_idx = 2u, .mclk_rcg = S2_MCLK2_RCG, .mclk_cbcr = S2_MCLK2_CBCR,
+	.gpio_mclk = NX_S0_GPIO_MCLK, .gpio_rst = NX_S0_GPIO_RESET,
+	.bus_name = "CCI0-M1", .gpio_sda = NX_S0_GPIO_SDA, .gpio_scl = NX_S0_GPIO_SCL,
+	.addr7 = NX_S0_I2C_ADDR7, .id_reg = NX_S0_ID_REG, .id_expected = NX_S0_ID_EXPECTED,
+	.tbl_id = 7u, .vbi_vcm_steps = 2u,
+};
+
+static const struct nx_live_sensor_spec nx_spec_wide_1080p240 = {
+	.sensor = 1u, .name = "OV50E40-1080p240",
+	.width = 1920u, .height = 1080u, .stride = 2400u, .frame_bytes = 2592000u,
+	.bayer = 0u, .black = 64u, .line_ns = 3161u, /* stock mode 7 @ 120.02fps sustained Slo-Mo RGGB (8.33ms > 5.8ms soft-ISP) */
+	.gain_unity = 256u, .gain_max = 16320u,
+	.fll_min = 2636u, .fll_max = 65534u, .margin = 16u, .fps_milli = 120015u,
+	.init_vts = 2636u, .init_exp = 1318u, .init_gain = 768u,
+	.phy_idx = 2u, .is_cphy = true, .lane_en = 0x2au, .enable_skew = false,
+	.settle_default = 28u, .rx_cfg0 = S3B2_CSID_RX_CFG0_CSIPHY2_3TRIO,
+	.mclk_idx = 2u, .mclk_rcg = S2_MCLK2_RCG, .mclk_cbcr = S2_MCLK2_CBCR,
+	.gpio_mclk = NX_S0_GPIO_MCLK, .gpio_rst = NX_S0_GPIO_RESET,
+	.bus_name = "CCI0-M1", .gpio_sda = NX_S0_GPIO_SDA, .gpio_scl = NX_S0_GPIO_SCL,
+	.addr7 = NX_S0_I2C_ADDR7, .id_reg = NX_S0_ID_REG, .id_expected = NX_S0_ID_EXPECTED,
+	.tbl_id = 7u, .vbi_vcm_steps = 2u,
 };
 
 static const struct nx_live_sensor_spec nx_spec_wide_1080p = {
@@ -6125,6 +6192,7 @@ static const struct nx_live_sensor_spec nx_spec_wide_1080p = {
 	.gpio_mclk = NX_S0_GPIO_MCLK, .gpio_rst = NX_S0_GPIO_RESET,
 	.bus_name = "CCI0-M1", .gpio_sda = NX_S0_GPIO_SDA, .gpio_scl = NX_S0_GPIO_SCL,
 	.addr7 = NX_S0_I2C_ADDR7, .id_reg = NX_S0_ID_REG, .id_expected = NX_S0_ID_EXPECTED,
+	.tbl_id = 7u, .vbi_vcm_steps = 8u,
 };
 
 static const struct nx_live_sensor_spec nx_spec_wide_720p = {
@@ -6141,6 +6209,7 @@ static const struct nx_live_sensor_spec nx_spec_wide_720p = {
 	.gpio_mclk = NX_S0_GPIO_MCLK, .gpio_rst = NX_S0_GPIO_RESET,
 	.bus_name = "CCI0-M1", .gpio_sda = NX_S0_GPIO_SDA, .gpio_scl = NX_S0_GPIO_SCL,
 	.addr7 = NX_S0_I2C_ADDR7, .id_reg = NX_S0_ID_REG, .id_expected = NX_S0_ID_EXPECTED,
+	.tbl_id = 8u, .vbi_vcm_steps = 8u,
 };
 
 static const struct nx_live_sensor_spec nx_spec_front = {
@@ -6156,6 +6225,7 @@ static const struct nx_live_sensor_spec nx_spec_front = {
 	.gpio_mclk = NX_S1_GPIO_MCLK, .gpio_rst = NX_S1_GPIO_RESET,
 	.bus_name = "CCI1-M0", .gpio_sda = NX_S1_GPIO_SDA, .gpio_scl = NX_S1_GPIO_SCL,
 	.addr7 = NX_S1_I2C_ADDR7, .id_reg = NX_S1_ID_REG, .id_expected = NX_S1_ID_EXPECTED,
+	.tbl_id = 1u, .vbi_vcm_steps = 0u,
 };
 
 static const struct nx_live_sensor_spec nx_spec_ultra_12mp = {
@@ -6171,6 +6241,23 @@ static const struct nx_live_sensor_spec nx_spec_ultra_12mp = {
 	.gpio_mclk = NX_S2_GPIO_MCLK, .gpio_rst = NX_S2_GPIO_RESET,
 	.bus_name = "CCI0-M0", .gpio_sda = NX_S2_GPIO_SDA, .gpio_scl = NX_S2_GPIO_SCL,
 	.addr7 = NX_S2_I2C_ADDR7, .id_reg = NX_S2_ID_REG, .id_expected = NX_S2_ID_EXPECTED,
+	.tbl_id = 0u, .vbi_vcm_steps = 0u,
+};
+
+static const struct nx_live_sensor_spec nx_spec_ultra_4k60 = {
+	.sensor = 3u, .name = "OV50D40-4K60",
+	.width = 3840u, .height = 2160u, .stride = 4800u, .frame_bytes = 10368000u,
+	.bayer = 0u, .black = 64u, .line_ns = 6498u, /* stock mode 1: 3840x2160@60.02fps RGGB */
+	.gain_unity = 256u, .gain_max = 3968u,
+	.fll_min = 2564u, .fll_max = 65534u, .margin = 16u, .fps_milli = 60024u,
+	.init_vts = 2564u, .init_exp = 1280u, .init_gain = 768u,
+	.phy_idx = 1u, .is_cphy = false, .lane_en = 0xd5u, .enable_skew = true,
+	.settle_default = 28u, .rx_cfg0 = S3B_CSID_RX_CFG0_CSIPHY1_4LN,
+	.mclk_idx = 1u, .mclk_rcg = S2_MCLK1_RCG, .mclk_cbcr = S2_MCLK1_CBCR,
+	.gpio_mclk = NX_S2_GPIO_MCLK, .gpio_rst = NX_S2_GPIO_RESET,
+	.bus_name = "CCI0-M0", .gpio_sda = NX_S2_GPIO_SDA, .gpio_scl = NX_S2_GPIO_SCL,
+	.addr7 = NX_S2_I2C_ADDR7, .id_reg = NX_S2_ID_REG, .id_expected = NX_S2_ID_EXPECTED,
+	.tbl_id = 1u, .vbi_vcm_steps = 0u,
 };
 
 static const struct nx_live_sensor_spec nx_spec_ultra = {
@@ -6186,6 +6273,7 @@ static const struct nx_live_sensor_spec nx_spec_ultra = {
 	.gpio_mclk = NX_S2_GPIO_MCLK, .gpio_rst = NX_S2_GPIO_RESET,
 	.bus_name = "CCI0-M0", .gpio_sda = NX_S2_GPIO_SDA, .gpio_scl = NX_S2_GPIO_SCL,
 	.addr7 = NX_S2_I2C_ADDR7, .id_reg = NX_S2_ID_REG, .id_expected = NX_S2_ID_EXPECTED,
+	.tbl_id = 1u, .vbi_vcm_steps = 0u,
 };
 
 static LCK_MTX_DECLARE(nx_live_lock, &nx_camdev_lck_grp);
@@ -6200,6 +6288,7 @@ static uint32_t nx_live_af_enable = 1u;
 static uint32_t nx_live_ois_enable = 1u;
 static uint32_t nx_live_skew_uw = 1u;
 static uint32_t nx_live_active_sensor = 1u;
+static uint32_t nx_live_active_mode;    /* 0=default 30fps, 60=1080p60/UW4K60, 4060=4K60, 120=1080p120, 240=1080p240 */
 static uint32_t nx_live_started_sensor;
 
 static volatile uint32_t nx_live_hw_active;
@@ -6292,15 +6381,58 @@ static bool nx_live_req_focus_pending;
 static struct redwood_camera_capture nx_live_cap;
 static struct redwood_camera_frame nx_live_hdr;
 
-static const struct nx_live_sensor_spec *
-nx_live_spec_for(uint32_t sensor)
+static uint32_t
+nx_live_norm_mode(uint32_t sensor, uint32_t raw_mode)
 {
+	if (raw_mode == ~0u || raw_mode == 0u || raw_mode == 30u) {
+		return 0u;
+	}
+	if (sensor == 1u) {
+		if (raw_mode == 240u) {
+			return 240u;
+		}
+		if (raw_mode == 120u) {
+			return 120u;
+		}
+		if (raw_mode == 4060u) {
+			return 4060u;
+		}
+		if (raw_mode == 60u) {
+			return 60u;
+		}
+		return 0u;
+	}
+	if (sensor == 3u) {
+		return (raw_mode == 60u || raw_mode == 4060u) ? 60u : 0u;
+	}
+	return 0u;
+}
+
+static const struct nx_live_sensor_spec *
+nx_live_spec_for_mode(uint32_t sensor, uint32_t mode)
+{
+	uint32_t m = nx_live_norm_mode(sensor, mode);
 	switch (sensor) {
 	case 2u:
 		return &nx_spec_front;
 	case 3u:
+		if (m == 60u) {
+			return &nx_spec_ultra_4k60;
+		}
 		return (nx_live_uw_4k16x9 != 0u) ? &nx_spec_ultra : &nx_spec_ultra_12mp;
 	default:
+		if (m == 240u) {
+			return &nx_spec_wide_1080p240;
+		}
+		if (m == 120u) {
+			return &nx_spec_wide_1080p120;
+		}
+		if (m == 4060u) {
+			return &nx_spec_wide_4k60;
+		}
+		if (m == 60u) {
+			return &nx_spec_wide_1080p60;
+		}
 		if (nx_live_wide_720p != 0u) {
 			return &nx_spec_wide_720p;
 		}
@@ -6309,6 +6441,13 @@ nx_live_spec_for(uint32_t sensor)
 		}
 		return &nx_spec_wide_12mp;
 	}
+}
+
+static const struct nx_live_sensor_spec *
+nx_live_spec_for(uint32_t sensor)
+{
+	uint32_t m = (sensor == nx_live_active_sensor) ? nx_live_active_mode : 0u;
+	return nx_live_spec_for_mode(sensor, m);
 }
 
 static void
@@ -7466,17 +7605,24 @@ nx_live_start_locked(void)
 			nx_live_err = 19u;
 			goto fail;
 		}
-		if (nx_live_wide_720p != 0u) {
+		if (sp->tbl_id == 8u) {
 			if (!nx_live_write_reg16_table(&nx_live_bus, sp->addr7,
 			    (const struct nx_cam_reg16 *)(const void *)s3b2_ov50e40_mode8,
 			    (unsigned)(sizeof(s3b2_ov50e40_mode8) / sizeof(s3b2_ov50e40_mode8[0])), "ov50e40_mode8")) {
 				nx_live_err = 20u;
 				goto fail;
 			}
-		} else if (nx_live_wide_1080p != 0u) {
+		} else if (sp->tbl_id == 7u) {
 			if (!nx_live_write_reg16_table(&nx_live_bus, sp->addr7,
 			    nx_ov50e40_mode7, (unsigned)(sizeof(nx_ov50e40_mode7) / sizeof(nx_ov50e40_mode7[0])),
 			    "ov50e40_mode7")) {
+				nx_live_err = 20u;
+				goto fail;
+			}
+		} else if (sp->tbl_id == 4u) {
+			if (!nx_live_write_reg16_table(&nx_live_bus, sp->addr7,
+			    nx_ov50e40_mode4, (unsigned)(sizeof(nx_ov50e40_mode4) / sizeof(nx_ov50e40_mode4[0])),
+			    "ov50e40_mode4")) {
 				nx_live_err = 20u;
 				goto fail;
 			}
@@ -7501,11 +7647,11 @@ nx_live_start_locked(void)
 			goto fail;
 		}
 	} else {
-		const struct nx_cam_reg16 *uw_tbl = (nx_live_uw_4k16x9 != 0u) ? nx_ov50d40_mode1 : nx_ov50d40_mode0;
-		unsigned uw_cnt = (nx_live_uw_4k16x9 != 0u) ?
+		const struct nx_cam_reg16 *uw_tbl = (sp->tbl_id == 1u) ? nx_ov50d40_mode1 : nx_ov50d40_mode0;
+		unsigned uw_cnt = (sp->tbl_id == 1u) ?
 		    (unsigned)(sizeof(nx_ov50d40_mode1) / sizeof(nx_ov50d40_mode1[0])) :
 		    (unsigned)(sizeof(nx_ov50d40_mode0) / sizeof(nx_ov50d40_mode0[0]));
-		const char *uw_tag = (nx_live_uw_4k16x9 != 0u) ? "ov50d40_mode1" : "ov50d40_mode0";
+		const char *uw_tag = (sp->tbl_id == 1u) ? "ov50d40_mode1" : "ov50d40_mode0";
 		if (!nx_live_write_reg16_table(&nx_live_bus, sp->addr7,
 		    nx_ov50d40_init, (unsigned)(sizeof(nx_ov50d40_init) / sizeof(nx_ov50d40_init[0])),
 		    "ov50d40_init") ||
@@ -7665,7 +7811,8 @@ nx_live_capture_one_locked(void)
 			nx_live_staged_valid = true;
 		}
 		if (have_focus && nx_live_vcm_ok && req_focus != nx_live_vcm_pos) {
-			if (nx_live_vcm_walk_budget_locked(req_focus, NX_DW9784_MAX_VBI_STEPS)) {
+			uint32_t vbi_budget = sp->vbi_vcm_steps ? sp->vbi_vcm_steps : NX_DW9784_MAX_VBI_STEPS;
+			if (nx_live_vcm_walk_budget_locked(req_focus, vbi_budget)) {
 				nx_live_staged_focus = nx_live_vcm_pos;
 				nx_live_staged_focus_valid = true;
 				if (nx_live_vcm_pos != req_focus) {
@@ -7898,7 +8045,7 @@ nx_live_capture_one_locked(void)
 				}
 			}
 		}
-		us(500);
+		us(sp->fps_milli >= 60000u ? 150u : 500u);
 	}
 
 	nx_live_cap.top_irq = acc_top;
@@ -7933,6 +8080,7 @@ nx_live_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unu
 	}
 	nx_live_opened = true;
 	nx_live_active_sensor = 1u;
+	nx_live_active_mode = 0u;
 	nx_live_reset_sensor_defaults_locked(nx_live_spec_for(1u));
 	__atomic_store_n(&nx_live_stop_req, 0u, __ATOMIC_RELEASE);
 	lck_mtx_unlock(&nx_live_lock);
@@ -8116,12 +8264,14 @@ nx_live_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		if (cmd.a < 1u || cmd.a > 3u) {
 			return ENOTSUP;
 		}
+		uint32_t want_mode = nx_live_norm_mode(cmd.a, cmd.b);
 		lck_mtx_lock(&nx_live_lock);
-		if (nx_live_active_sensor != cmd.a) {
+		if (nx_live_active_sensor != cmd.a || nx_live_active_mode != want_mode) {
 			if (nx_live_streaming) {
 				nx_live_stop_locked("sensor-switch");
 			}
 			nx_live_active_sensor = cmd.a;
+			nx_live_active_mode = want_mode;
 			nx_live_seq = 0u;
 			nx_live_frame_ready = false;
 			nx_live_reset_sensor_defaults_locked(nx_live_spec_for(cmd.a));

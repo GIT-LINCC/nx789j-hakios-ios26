@@ -136,6 +136,7 @@ main(void)
 	assert((REDWOOD_CAM_INFO_FLAG_AF_VCM) == (1u << 10));
 
 	assert(sizeof(nx_ov50e40_mode1) / sizeof(nx_ov50e40_mode1[0]) == 352u);
+	assert(sizeof(nx_ov50e40_mode4) / sizeof(nx_ov50e40_mode4[0]) == 349u);
 	assert(sizeof(nx_ov50e40_mode7) / sizeof(nx_ov50e40_mode7[0]) == 352u);
 	assert(sizeof(nx_ov16a1q_mode1) / sizeof(nx_ov16a1q_mode1[0]) == 650u);
 	assert(sizeof(nx_ov50d40_init) / sizeof(nx_ov50d40_init[0]) == 1649u);
@@ -636,6 +637,33 @@ def main():
     for needle in ("isp_enhance_still_nv12", "demosaic_col", "render_still_rot90_nv12", "sharpen_y_row"):
         assert needle in isp_src, f"missing trial-133 invariant in camera_isp.c: {needle}"
     print("  trial-133 source invariants PASS")
+
+    # 8. Step 44b (trial-134) HFR 60/120/240fps + 8-bit HEVC_Main + CameraUI Rear Cinematic invariants
+    for needle in (
+        "nx_spec_wide_4k60",
+        "nx_spec_wide_1080p60",
+        "nx_spec_wide_1080p120",
+        "nx_spec_wide_1080p240",
+        "nx_spec_ultra_4k60",
+        "nx_ov50e40_mode4",
+        "nx_live_spec_for_mode",
+        "vbi_vcm_steps",
+    ):
+        assert needle in cam_src, f"missing trial-134 invariant in hakios_dada_camera.c: {needle}"
+    for needle in ("stream_desired_hw_mode", "camera_native_open_mode", "hfr_div", "isp.max_frame_lines"):
+        assert needle in stream_src, f"missing trial-134 invariant in camera_device_stream.inc: {needle}"
+    assert "CFNullGetTypeID" in cam_dev_src, "missing kCFNull PixelBufferHandler PAC guard in camera_device.c"
+    for needle in (
+        "sanitize_hevc_dict",
+        "FigCaptureMovieFileRecordingSettings",
+        "movie_get_video_settings",
+        "BWVideoCompressorNode",
+        "hook_cam_capabilities",
+        "_backCinematicModeSupported",
+        "camera_ui_image_added",
+    ):
+        assert needle in inj_src, f"missing trial-134 invariant in inject_torch26.c: {needle}"
+    print("  trial-134 source invariants PASS")
 
 
 if __name__ == "__main__":

@@ -916,6 +916,43 @@ flash_wait_for_exposure(struct flash_meter *meter, const struct isp *isp, const 
 	    (f->exposure_lines != meter->lines || f->gain != meter->gain);
 }
 
+static uint32_t
+stream_desired_hw_mode(struct stream *s)
+{
+	uint32_t sensor = s->camera->sensor;
+	double max_fps = 30.0;
+	int32_t max_out_w = 0;
+
+	if (sensor == 2u) {
+		return 0u;
+	}
+	pthread_mutex_lock(&s->lock);
+	max_fps = s->max_fps;
+	for (int i = 0; i < 2; i++) {
+		CFDictionaryRef oc = s->out[i].config;
+		CFNumberRef cw = oc != NULL ? CFDictionaryGetValue(oc, CFSTR("Width")) : NULL;
+		int32_t w = 0;
+		if (cw != NULL && CFGetTypeID(cw) == CFNumberGetTypeID() &&
+		    CFNumberGetValue(cw, kCFNumberSInt32Type, &w) && w > max_out_w) {
+			max_out_w = w;
+		}
+	}
+	pthread_mutex_unlock(&s->lock);
+	if (sensor == 3u) {
+		return max_fps > 35.0 ? 60u : 0u;
+	}
+	if (max_fps > 130.0) {
+		return 240u;
+	}
+	if (max_fps > 65.0) {
+		return 120u;
+	}
+	if (max_fps > 35.0) {
+		return max_out_w >= 2560 ? 4060u : 60u;
+	}
+	return 0u;
+}
+
 static void *
 worker(void *context)
 {
@@ -925,13 +962,14 @@ worker(void *context)
 	struct redwood_camera_capture capture;
 	struct isp isp;
 	struct flash_meter flash = { 0 };
-	struct isp_stats st;
+	struct isp_stats st = { 0 };
 	uint8_t *buffer = NULL;
-	size_t bytes = 0;
+	size_t bytes = 0, bytes_cap = 0;
 	uint32_t tuned_for = ~0u;
 	float lux = -1, cct = -1;
 	struct af af = { 0 };
-	int device = camera_native_open(s->camera->sensor, &profile);
+	uint32_t active_mode = stream_desired_hw_mode(s);
+	int device = camera_native_open_mode(s->camera->sensor, active_mode, &profile);
 
 	pthread_setname_np("redwood-camera");
 	(void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
@@ -940,8 +978,10 @@ worker(void *context)
 		s->state = CAM_STREAM_FAULTED;
 		return NULL;
 	}
-	bytes = sizeof(struct redwood_camera_frame) + (size_t)profile.stride * profile.height;
-	buffer = malloc(bytes);
+	say("stream: live sensor %u mode %u (%ux%u @ %.2f fps)", s->camera->sensor, active_mode,
+	    profile.width, profile.height, profile.fps_milli / 1000.0);
+	bytes = bytes_cap = sizeof(struct redwood_camera_frame) + (size_t)profile.stride * profile.height;
+	buffer = malloc(bytes_cap);
 	if (buffer == NULL) {
 		camera_native_stop(device);
 		s->state = CAM_STREAM_FAULTED;
@@ -963,6 +1003,35 @@ worker(void *context)
 		say("stream: photographs ExifOrientation auto from DeviceOrientation");
 	}
 	while (s->state == CAM_STREAM_ACTIVE) {
+		uint32_t want_mode = stream_desired_hw_mode(s);
+		if (want_mode != active_mode) {
+			struct redwood_camera_profile next_prof;
+			camera_native_stop(device);
+			device = camera_native_open_mode(s->camera->sensor, want_mode, &next_prof);
+			if (device < 0) {
+				say("mode switch %u -> %u failed (%s)", active_mode, want_mode, strerror(errno));
+				break;
+			}
+			active_mode = want_mode;
+			profile = next_prof;
+			bytes = sizeof(struct redwood_camera_frame) + (size_t)profile.stride * profile.height;
+			if (bytes > bytes_cap) {
+				uint8_t *nb = realloc(buffer, bytes);
+				if (nb == NULL) {
+					break;
+				}
+				buffer = nb;
+				bytes_cap = bytes;
+			}
+			last_sequence = 0;
+			isp.ae_wait = 0;
+			af.at = 0;
+			af.state = AF_STEADY;
+			af.now = true;
+			say("stream: hot-switched sensor %u -> mode %u (%ux%u @ %.2f fps)",
+			    s->camera->sensor, active_mode, profile.width, profile.height,
+			    profile.fps_milli / 1000.0);
+		}
 		uint64_t asked = mach_absolute_time();
 
 		if (camera_native_frame(device, &profile, buffer, bytes, &capture) < 0) {
@@ -1003,21 +1072,28 @@ worker(void *context)
 		const uint8_t *raw = buffer + f->header_bytes;
 		struct redwood_camera_command c;
 		uint64_t mark[5];
+		uint32_t hfr_div = profile.fps_milli >= 200000u ? 8u :
+		    (profile.fps_milli >= 100000u ? 4u : (profile.fps_milli >= 55000u ? 2u : 1u));
+		bool run_3a = (s->frames == 0 || (s->frames % hfr_div) == 0 || f->sensor != tuned_for);
 
-		isp_measure(&isp, f, raw, &st);
-		isp_awb(&isp, &st);
+		if (run_3a) {
+			isp_measure(&isp, f, raw, &st);
+			isp_awb(&isp, &st);
+		}
 		mark[0] = mach_absolute_time();
 		if (f->sensor != tuned_for) {
 			tuned_for = f->sensor;
 			load_tuning(&isp, f->sensor);
 		}
-		float measured_lux = lux_index(&isp, f);
-		if (isfinite(measured_lux)) {
-			lux = lux < 0 ? measured_lux : lux * 0.9f + measured_lux * 0.1f;
-		}
-		cct = cct < 0 ? colour_temperature(&isp) : cct * 0.97f + colour_temperature(&isp) * 0.03f;
-		if (lux >= 0) {
-			isp_tune(&isp, lux, cct);
+		if (run_3a) {
+			float measured_lux = lux_index(&isp, f);
+			if (isfinite(measured_lux)) {
+				lux = lux < 0 ? measured_lux : lux * 0.9f + measured_lux * 0.1f;
+			}
+			cct = cct < 0 ? colour_temperature(&isp) : cct * 0.97f + colour_temperature(&isp) * 0.03f;
+			if (lux >= 0) {
+				isp_tune(&isp, lux, cct);
+			}
 		}
 		isp.zoom = s->zoom;
 		isp.turned = s->camera->turned;
@@ -1045,8 +1121,11 @@ worker(void *context)
 		pthread_mutex_lock(&s->lock);
 		isp.bias = s->exposure_bias / 256.0f;
 		pthread_mutex_unlock(&s->lock);
+		/* Lock VTS to frame_lines_min in 60/120/240fps HFR modes so indoor AE uses gain
+		 * instead of halving frame rate. */
+		isp.max_frame_lines = (profile.fps_milli >= 55000u) ? f->frame_lines_min : 0u;
 		mark[1] = mach_absolute_time();
-		if (isp_ae(&isp, f, &st, &c)) {
+		if (run_3a && isp_ae(&isp, f, &st, &c)) {
 			(void)write(device, &c, sizeof(c));
 		}
 		mark[2] = mach_absolute_time();
