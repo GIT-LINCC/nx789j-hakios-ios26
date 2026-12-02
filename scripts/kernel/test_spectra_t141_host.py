@@ -744,20 +744,22 @@ test_spg3_blob_validation(const char *spg3_path)
 	assert(spg3_parse_and_validate(buf, (size_t)sz, &p));
 	assert(p.hdr->num_stages == 2u);
 	assert(p.hdr->num_bufs == 34u);
-	assert(p.hdr->num_presets == 6u);
-	assert(p.hdr->num_dyn_patches == 26u);
-	uint32_t gamma_patches = 0u;
-	for (uint32_t dp = 0; dp < p.hdr->num_dyn_patches; dp++) {
-		if (p.dyn_patches[dp].kind == SPG3_DYN_IPE_GAMMA_256) {
-			gamma_patches++;
-		}
+	assert(p.hdr->num_presets == 10u); /* 6 bright-scene ISO (pad=0) + 4 genuine OFE ADRC (pad=1) */
+	assert(p.hdr->num_dyn_patches == 23u); /* WB + DG + CCM only; stock IPE Gamma stays untouched! */
+	uint32_t iso_presets = 0u, adrc_presets = 0u, gamma_patches = 0u;
+	for (uint32_t i = 0; i < p.hdr->num_presets; i++) {
+		if (p.presets[i].pad == SPG3_PRESET_KIND_ISO) iso_presets++;
+		else if (p.presets[i].pad == SPG3_PRESET_KIND_OFE_ADRC) adrc_presets++;
 	}
-	assert(gamma_patches == 3u);
+	for (uint32_t dp = 0; dp < p.hdr->num_dyn_patches; dp++) {
+		if (p.dyn_patches[dp].kind == SPG3_DYN_IPE_GAMMA_256) gamma_patches++;
+	}
+	assert(iso_presets == 6u && adrc_presets == 4u && gamma_patches == 0u);
 	assert(p.hdr->raw_format == SPG3_RAW_FMT_MIPI_RAW10);
 	assert(p.hdr->raw_width == 4096u && p.hdr->raw_height == 3072u && p.hdr->raw_stride == 5120u);
 	assert(p.hdr->nv12_stride == 4096u && p.hdr->nv12_uv_offset == 0x00c00000u);
 
-	/* ISO selection in log2 space: 100 / 200 / 400 / 800 / 1600 / 3200 */
+	/* ISO selection in log2 space (pad == SPG3_PRESET_KIND_ISO only): 100 / 200 / 400 / 800 / 1600 / 3200 */
 	assert(p.presets[spg3_select_iso_preset(&p, 50.0f)].iso == 100u);
 	assert(p.presets[spg3_select_iso_preset(&p, 140.0f)].iso == 100u);
 	assert(p.presets[spg3_select_iso_preset(&p, 150.0f)].iso == 200u);
@@ -771,6 +773,15 @@ test_spg3_blob_validation(const char *spg3_path)
 	assert(p.presets[spg3_select_iso_preset(&p, 2400.0f)].iso == 3200u);
 	assert(p.presets[spg3_select_iso_preset(&p, 6400.0f)].iso == 3200u);
 	assert(p.presets[spg3_select_iso_preset(&p, NAN)].iso == 100u);
+
+	/* Orthogonal hardware OFE ADRC preset selection (pad == SPG3_PRESET_KIND_OFE_ADRC): 1000 / 1250 / 1800 / 2400 */
+	bool has_adrc = false;
+	assert(p.presets[spg3_select_adrc_preset(&p, 1.00f, &has_adrc)].iso == 1000u && has_adrc);
+	assert(p.presets[spg3_select_adrc_preset(&p, 1.25f, &has_adrc)].iso == 1250u && has_adrc);
+	assert(p.presets[spg3_select_adrc_preset(&p, 1.80f, &has_adrc)].iso == 1800u && has_adrc);
+	assert(p.presets[spg3_select_adrc_preset(&p, 2.40f, &has_adrc)].iso == 2400u && has_adrc);
+	assert(p.presets[spg3_select_adrc_preset(&p, 3.00f, &has_adrc)].iso == 2400u && has_adrc);
+	assert(p.presets[spg3_select_adrc_preset(&p, NAN, &has_adrc)].iso == 1000u && has_adrc);
 
 	/* Truncated / corrupted magic must be rejected cleanly */
 	assert(!spg3_parse_and_validate(buf, (size_t)sz - 1u, &p));

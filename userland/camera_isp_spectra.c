@@ -218,12 +218,49 @@ spg3_select_iso_preset(const struct spg3_parsed *p, float iso)
 	uint32_t best = 0u;
 	float best_dist = 1e9f;
 	for (uint32_t i = 0; i < p->hdr->num_presets; i++) {
+		if (p->presets[i].pad != SPG3_PRESET_KIND_ISO) {
+			continue;
+		}
 		float piso = (float)(p->presets[i].iso > 0 ? p->presets[i].iso : 100u);
 		float d = fabsf(log_iso - log2f(piso));
 		if (d < best_dist) {
 			best_dist = d;
 			best = i;
 		}
+	}
+	return best;
+}
+
+uint32_t
+spg3_select_adrc_preset(const struct spg3_parsed *p, float drc, bool *found_out)
+{
+	if (found_out != NULL) {
+		*found_out = false;
+	}
+	if (p == NULL || p->hdr == NULL || p->hdr->num_presets == 0) {
+		return 0u;
+	}
+	if (!isfinite(drc) || drc < 1.0f) {
+		drc = 1.0f;
+	}
+	float log_drc = log2f(drc);
+	uint32_t best = 0u;
+	float best_dist = 1e9f;
+	bool found = false;
+	for (uint32_t i = 0; i < p->hdr->num_presets; i++) {
+		if (p->presets[i].pad != SPG3_PRESET_KIND_OFE_ADRC) {
+			continue;
+		}
+		float pdrc = (p->presets[i].iso >= 500u) ? ((float)p->presets[i].iso / 1000.0f) : 1.0f;
+		float d = fabsf(log_drc - log2f(pdrc));
+		if (!found || d < best_dist) {
+			best_dist = d;
+			best = i;
+			found = true;
+		}
+	}
+	if (found_out != NULL) {
+		*found_out = found;
 	}
 	return best;
 }
@@ -428,6 +465,7 @@ struct spectra_session {
 	uint32_t         kern_msize[SPG3_MAX_BUFS];
 	uint32_t         fw_handles[SPG3_MAX_STAGES];
 	uint32_t         active_preset;
+	uint32_t         active_adrc_preset;
 	uint64_t         frames_done;
 	uint8_t         *nv12_bounce;
 	size_t           nv12_bounce_sz;
@@ -732,6 +770,7 @@ sp_ensure_hw_ready_locked(void)
 	}
 	g_sp.nv12_bounce_sz = need_nv12;
 	g_sp.active_preset = 0u;
+	g_sp.active_adrc_preset = 0xffffffffu;
 	g_sp.frames_done = 0u;
 	g_sp.hw_ready = true;
 	redwood_camera_say("spectra: Titan 980 dual-ICP session READY (icp0=%#x icp1=%#x hdl_ofe=%#x hdl_ipe=%#x)",
@@ -904,7 +943,22 @@ isp_spectra_render_still_nv12(const struct isp *isp, const struct redwood_camera
 		g_sp.active_preset = want_preset;
 	}
 
-	/* 3. Apply live AWB, Digital Gain, and 3x3 CCM on top of the active stock ISO preset. */
+	/* 2b. Switch orthogonal Qualcomm hardware OFE ADRC (BGTM + LTM) preset when ADRC changes. */
+	float want_drc = (isp->drc >= 1.0f && isfinite(isp->drc)) ? isp->drc : 1.0f;
+	if (want_drc > 2.6f) want_drc = 2.6f;
+	bool has_adrc_preset = false;
+	uint32_t want_adrc = spg3_select_adrc_preset(p, want_drc, &has_adrc_preset);
+	if (has_adrc_preset && want_adrc != g_sp.active_adrc_preset) {
+		if (sp_apply_preset_deltas_locked(want_adrc) != 0) {
+			redwood_camera_say("spectra: apply OFE ADRC preset %u failed", want_adrc);
+			sp_teardown_hw_locked();
+			pthread_mutex_unlock(&g_sp.lock);
+			return false;
+		}
+		g_sp.active_adrc_preset = want_adrc;
+	}
+
+	/* 3. Apply live AWB, Digital Gain, and 3x3 CCM on top of the active stock ISO+ADRC presets. */
 	struct spg3_3a_params a3;
 	memset(&a3, 0, sizeof(a3));
 	float r_g = isp->wb[0] > 0.25f ? isp->wb[0] : 1.0f;
@@ -917,11 +971,9 @@ isp_spectra_render_still_nv12(const struct isp *isp, const struct redwood_camera
 	a3.b_gain = b_g / g_g;
 	a3.digital_gain = dig * g_g;
 	a3.iso = eff_iso;
-	/* Apply +15% smartphone midtone punch baseline on top of live AE ADRC (clamped [1.0..2.2]). */
-	float base_drc = (isp->drc >= 1.0f && isfinite(isp->drc)) ? isp->drc : 1.0f;
-	a3.drc = base_drc * 1.15f;
-	if (a3.drc > 2.2f) a3.drc = 2.2f;
-	a3.has_drc = true;
+	a3.drc = want_drc;
+	/* When native OFE ADRC presets are present, keep IPE680 RGB Gamma 100% stock fixed! */
+	a3.has_drc = !has_adrc_preset;
 	memcpy(a3.ccm, isp->ccm, sizeof(a3.ccm));
 	a3.has_ccm = true;
 	if (sp_apply_dyn_3a_locked(&a3) != 0) {
@@ -972,6 +1024,7 @@ isp_spectra_render_still_nv12(const struct isp *isp, const struct redwood_camera
 		return false;
 	}
 	uint32_t preset_iso = p->hdr->num_presets > want_preset ? p->presets[want_preset].iso : 100u;
+	uint32_t preset_adrc = (has_adrc_preset && p->hdr->num_presets > want_adrc) ? p->presets[want_adrc].iso : 0u;
 	uint64_t shot_no = g_sp.frames_done;
 	spg3_copy_nv21_to_nv12_crop(g_sp.nv12_bounce, p->hdr->raw_width, p->hdr->raw_height,
 	    p->hdr->nv12_stride, p->hdr->nv12_uv_offset,
@@ -982,10 +1035,10 @@ isp_spectra_render_still_nv12(const struct isp *isp, const struct redwood_camera
 	if (spectra_ms_out != NULL) {
 		*spectra_ms_out = total_ms;
 	}
-	redwood_camera_say("spectra: Titan 980 shot #%llu %ux%u OK in %.1f ms (OFE=%.1fms IPE=%.1fms, iso=%.0f->preset%u, wb=%.2f/%.2f dg=%.2f drc=%.2f)",
+	redwood_camera_say("spectra: Titan 980 shot #%llu %ux%u OK in %.1f ms (OFE=%.1fms IPE=%.1fms, iso=%.0f->p%u, wb=%.2f/%.2f dg=%.2f adrc=%.2f->%um)",
 	    (unsigned long long)shot_no, width, height, total_ms,
 	    (double)stage_us[0] / 1000.0, (double)stage_us[1] / 1000.0,
-	    eff_iso, preset_iso, a3.r_gain, a3.b_gain, a3.digital_gain, a3.drc);
+	    eff_iso, preset_iso, a3.r_gain, a3.b_gain, a3.digital_gain, a3.drc, preset_adrc);
 	return true;
 }
 

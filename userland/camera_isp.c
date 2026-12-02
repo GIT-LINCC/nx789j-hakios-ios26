@@ -308,10 +308,20 @@ isp_ae(struct isp *isp, const struct redwood_camera_frame *f, const struct isp_s
 		return false;
 	}
 	double now = (double)f->exposure_lines * f->gain / f->gain_unity * isp->digital, ratio, want;
-	/* Flagship smartphone AE target (ISO 12232 18% linear key + 99.5% highlight guard at 90% white):
-	 * pairs with live Titan 980 IPE680 hardware RGB Gamma ADRC so shadows stay rich & monitors unclipped. */
-	double white = WHITE - f->black, target = 0.180 * white * isp->bias, mean = s->key * isp->digital > 0.5 ? s->key * isp->digital : 0.5;
+	/*
+	 * S2 Qualcomm-matched DRC-underexposure AEC:
+	 *   - OV50E40 (sensor==1, Spectra Titan 980): OFE BGTM + multi-scale LTM already maps linear
+	 *     key 0.089 -> sRGB Y=120 at ADRC=1.25x and 0.050 -> Y=120 at ADRC=2.40x (verified on
+	 *     R0_1F_AUTO & STOCK_APP). Targeting 0.125*white (vs 0.180 for GPU-only sensors) with
+	 *     true highlight-guard underexposure down to target/max_drc eliminates +1.96 EV blowout
+	 *     and drops indoor ISO ~2.5x while hardware OFE ADRC lifts midtones cleanly!
+	 */
+	bool is_spectra_wide = (f->sensor == 1u);
+	double white = WHITE - f->black;
+	double target = (is_spectra_wide ? 0.125 : 0.180) * white * isp->bias;
+	double mean = s->key * isp->digital > 0.5 ? s->key * isp->digital : 0.5;
 	double bright = s->bright * isp->digital;
+	double hi_lim = is_spectra_wide ? 0.88 * white : 0.90 * white;
 	uint32_t def_longest = (f->frame_lines_min * 3u) / 2u; /* 20 fps low-light floor (avoids choppy 15fps blur) */
 	if (def_longest > f->frame_lines_max) {
 		def_longest = f->frame_lines_max;
@@ -321,13 +331,23 @@ isp_ae(struct isp *isp, const struct redwood_camera_frame *f, const struct isp_s
 	double digital = 1, drc;
 
 	/*
-	 * Dynamic ADRC headroom: allow 1.85x shadow recovery at clean low/mid ISO (<=4x) where
-	 * OV50E40 SNR is high, tapering smoothly to 1.50x at 16x and 1.30x at >=28x (plus dark-floor
-	 * guard below key=24) so high-ISO darks never turn into gray fog.
+	 * Dynamic ADRC headroom:
+	 *   - Spectra OV50E40: allow up to 2.40x hardware OFE BGTM+LTM recovery at low/mid ISO (<=8x)
+	 *     matching stock Android DRC underexposure, tapering to 1.75x at 16x and 1.40x at >=28x.
+	 *   - GPU-only sensors: preserve existing 1.85x -> 1.50x -> 1.30x taper.
 	 */
 	double cur_gain = (double)f->gain / (double)f->gain_unity * (isp->digital > 0.0f ? (double)isp->digital : 1.0);
-	double max_drc = 1.85;
-	if (cur_gain > 16.0) {
+	double max_drc = is_spectra_wide ? 2.40 : 1.85;
+	if (is_spectra_wide) {
+		if (cur_gain > 16.0) {
+			double tg = (cur_gain - 16.0) / 12.0;
+			if (tg > 1.0) tg = 1.0;
+			max_drc = 1.75 - tg * 0.35;
+		} else if (cur_gain > 8.0) {
+			double tg = (cur_gain - 8.0) / 8.0;
+			max_drc = 2.40 - tg * 0.65;
+		}
+	} else if (cur_gain > 16.0) {
 		double tg = (cur_gain - 16.0) / 12.0;
 		if (tg > 1.0) {
 			tg = 1.0;
@@ -337,8 +357,10 @@ isp_ae(struct isp *isp, const struct redwood_camera_frame *f, const struct isp_s
 		double tg = (cur_gain - 4.0) / 12.0;
 		max_drc = 1.85 - tg * 0.35;
 	}
-	if (s->key < 24.0) {
-		double td = (s->key - 10.0) / 14.0;
+	double dark_lo = is_spectra_wide ? 7.0 : 10.0;
+	double dark_hi = is_spectra_wide ? 18.0 : 24.0;
+	if (s->key < dark_hi) {
+		double td = (s->key - dark_lo) / (dark_hi - dark_lo);
 		if (td < 0.0) {
 			td = 0.0;
 		}
@@ -350,7 +372,7 @@ isp_ae(struct isp *isp, const struct redwood_camera_frame *f, const struct isp_s
 			max_drc = dark_cap;
 		}
 	}
-	drc = target / mean * (bright > 0.90 * white ? 1 : bright / (0.90 * white));
+	drc = target / mean * (bright > hi_lim ? 1 : bright / hi_lim);
 	drc = drc < 1 ? 1 : drc > max_drc ? max_drc : drc;
 	double next_drc = isp->drc > 0 ? isp->drc * 0.75 + drc * 0.25 : drc;
 	if (fabs(next_drc - isp->drc) > 0.01 * isp->drc) {
@@ -367,9 +389,10 @@ isp_ae(struct isp *isp, const struct redwood_camera_frame *f, const struct isp_s
 	}
 	/* (the measured levels are the sensor's: digital gain is applied to the picture only) */
 	ratio = target / mean;
-	if (bright * ratio > 0.90 * white && bright > 0) {
-		double hi_r = 0.90 * white / bright;
-		double min_r = target / mean * 0.52;
+	if (bright * ratio > hi_lim && bright > 0) {
+		double hi_r = hi_lim / bright;
+		double floor_frac = is_spectra_wide ? (1.0 / max_drc) : 0.52;
+		double min_r = target / mean * floor_frac;
 		ratio = hi_r > min_r ? hi_r : min_r;
 	}
 	bool cold_ae = isp->ae_steps < 4u;

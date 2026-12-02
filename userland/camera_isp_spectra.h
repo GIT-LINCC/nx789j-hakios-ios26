@@ -34,6 +34,10 @@
 #define SPG3_RAW_FMT_PLAIN16_14     0u
 #define SPG3_RAW_FMT_MIPI_RAW10     1u
 
+/* spg3_preset_desc.pad discriminator (zero ABI change to 16-byte spg3_preset_desc) */
+#define SPG3_PRESET_KIND_ISO        0u  /* iso = ISO tier (100..3200); orthogonal to ADRC */
+#define SPG3_PRESET_KIND_OFE_ADRC   1u  /* iso = drc_milli (1000..2400); genuine OFE BGTM+LTM */
+
 /* Dynamic 3A CDM register patch kinds (verified via Android 15 Camera2 differential probe) */
 #define SPG3_DYN_OFE_WB_G_Q10       1u  /* OFE 0x0d868: round(G * 1024) */
 #define SPG3_DYN_OFE_WB_B_Q10       2u  /* OFE 0x0d86c: round(B * 1024) */
@@ -164,6 +168,7 @@ struct spg3_3a_params {
 /* Pure math & SPG3 validation helpers (host-tested under ASan+UBSan). */
 bool spg3_parse_and_validate(const uint8_t *blob, size_t blob_size, struct spg3_parsed *out);
 uint32_t spg3_select_iso_preset(const struct spg3_parsed *p, float iso);
+uint32_t spg3_select_adrc_preset(const struct spg3_parsed *p, float drc, bool *found_out);
 uint32_t spg3_encode_wb_q10(float gain);
 uint32_t spg3_encode_wb_q12(float gain);
 uint32_t spg3_encode_inv_wb_q12(float gain);

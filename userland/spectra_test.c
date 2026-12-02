@@ -908,8 +908,8 @@ do_run_spg3(const char *spg3_path, const char *raw_src, const char *nv12_out_pat
 	} cases[4] = {
 		{ "ISO100_D55",    256u, 2.426f, 1.980f, 1.0f, 1.00f, false },
 		{ "ISO200_W28",    512u, 1.518f, 3.169f, 1.0f, 1.00f, true  },
-		{ "ISO400_DRC185",1024u, 2.426f, 1.980f, 1.0f, 1.85f, false },
-		{ "ISO1600_DG15", 4096u, 2.426f, 1.980f, 1.5f, 1.40f, false },
+		{ "ISO400_ADRC24",1024u, 2.426f, 1.980f, 1.0f, 2.40f, false },
+		{ "ISO1600_DG15", 4096u, 2.426f, 1.980f, 1.5f, 1.80f, false },
 	};
 
 	double y_first = 0.0, u_first = 0.0, v_first = 0.0, u_warm = 0.0, v_warm = 0.0, y_drc = 0.0;
@@ -974,10 +974,10 @@ do_run_spg3(const char *spg3_path, const char *raw_src, const char *nv12_out_pat
 	}
 	if (rc == 0 && repeats >= 3) {
 		double dy = y_drc - y_first;
-		printf("[SPG3_DRC_VERIFY] IPE680 HW Gamma DRC 1.85 vs 1.00: Y=%.2f -> %.2f (dY=%+.2f, expect >+6.0)\n",
+		printf("[SPG3_ADRC_VERIFY] OFE HW BGTM+LTM ADRC 2.40 vs 1.00: Y=%.2f -> %.2f (dY=%+.2f, expect >+6.0)\n",
 		    y_first, y_drc, dy);
 		if (dy <= 6.0) {
-			fprintf(stderr, "FAIL: live IPE680 hardware RGB Gamma LUT did not lift luma (dY=%+.2f)!\n", dy);
+			fprintf(stderr, "FAIL: live OFE hardware BGTM+LTM ADRC did not lift luma (dY=%+.2f)!\n", dy);
 			rc = 38;
 		}
 	}

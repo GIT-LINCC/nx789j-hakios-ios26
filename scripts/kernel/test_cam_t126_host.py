@@ -932,6 +932,7 @@ main(void)
 		/* Verify OIS knee=4.0 extends 30fps Photo shutter (1/30s -> 1/20s) to cut indoor ISO,
 		 * while 60fps HFR (max_frame_lines==frame_lines_min) stays locked at fast shutter! */
 		struct redwood_camera_frame f_ois = { 0 };
+		f_ois.sensor = 1u; /* Rear Wide OV50E40 (Spectra Titan 980) */
 		f_ois.exposure_lines = 6234u;
 		f_ois.line_ns = 5333u;
 		f_ois.gain = 2048u; /* 8x (ISO 800) */
@@ -942,28 +943,36 @@ main(void)
 		f_ois.margin = 16u;
 		f_ois.black = 64u;
 		struct isp_stats st_ois = { 0 };
-		st_ois.key = 135.0; /* slightly dim -> wants ~1.28x more exposure */
-		st_ois.bright = 600.0;
+		st_ois.key = 88.0; /* slightly dim vs Spectra target 120 -> wants ~1.36x more exposure */
+		st_ois.bright = 520.0;
 		struct redwood_camera_command c_ois;
 		assert(isp_ae(&p4_isp, &f_ois, &st_ois, &c_ois));
 		/* Photo mode (max_frame_lines==0): extends shutter to 9359 (1/20s) and drops gain below 7.5x! */
 		assert(c_ois.a > 7500u && c_ois.c == c_ois.a + f_ois.margin && c_ois.b < 2000u);
 
-		/* Low-ISO high-DR scene (gain=2.5x, bright monitor at 92% white) must reach strong ADRC > 1.60 */
+		/* S2 DRC-underexposure high-DR scene (gain=2.5x, key=52 underexposed for bright monitor 890)
+		 * must reach full Qualcomm hardware OFE ADRC headroom (>=2.15..2.40x) AND protect highlights! */
 		struct isp drc_isp;
 		isp_init(&drc_isp);
 		f_ois.gain = 640u; /* 2.5x (ISO 250) */
-		st_ois.key = 95.0;
+		st_ois.key = 52.0;
 		st_ois.bright = 890.0;
 		for (int k = 0; k < 16; k++) {
 			(void)isp_ae(&drc_isp, &f_ois, &st_ois, &c_ois);
 			drc_isp.ae_wait = 0;
 			drc_isp.ae_settle = 0;
 		}
-		assert(drc_isp.drc >= 1.60f && drc_isp.drc <= 1.86f);
+		assert(drc_isp.drc >= 2.15f && drc_isp.drc <= 2.41f);
+		/* Verify highlight guard actively underexposes when bright monitor is clipping (key=90, bright=950) */
+		st_ois.key = 90.0;
+		st_ois.bright = 950.0;
+		drc_isp.ae_wait = 0;
+		drc_isp.ae_settle = 0;
+		assert(isp_ae(&drc_isp, &f_ois, &st_ois, &c_ois));
+		assert(c_ois.b < f_ois.gain || c_ois.a < f_ois.exposure_lines);
 		isp_destroy(&p4_isp);
 		isp_destroy(&drc_isp);
-		printf("  trial-144 emissive-monitor AWB guard + OIS knee=4.0 + low-ISO ADRC headroom PASS\n");
+		printf("  trial-145 S2 DRC-underexposure AE + OIS knee=4.0 + 2.40x OFE ADRC headroom PASS\n");
 	}
 
 	printf("TEST_CAM_T126_HOST_ALL_PASS\n");
