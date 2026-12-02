@@ -40,9 +40,9 @@
 #define SPECTRA_HANDLE_OFE_SEMI_RT      0x103u  /* HFI_OFE_HANDLE_TYPE_OFE_SEMI_RT (3) */
 
 /* SMMU DMA buffer regions inside msm_cam_smmu_icp CB */
-#define SPECTRA_BUF_REGION_ICP0_SHARED  0u      /* [0x80e00000 .. 0xb9200000) */
-#define SPECTRA_BUF_REGION_ICP1_SHARED  1u      /* [0xb9200000 .. 0xf1600000) */
-#define SPECTRA_BUF_REGION_IO           2u      /* [0xf1600000 .. 0xff000000) */
+#define SPECTRA_BUF_REGION_ICP0_SHARED  0u      /* [0x80e00000 .. 0xa8000000) = 626 MiB */
+#define SPECTRA_BUF_REGION_ICP1_SHARED  1u      /* [0xa8000000 .. 0xc8000000) = 512 MiB */
+#define SPECTRA_BUF_REGION_IO           2u      /* [0xc8000000 .. 0xff000000) = 880 MiB */
 #define SPECTRA_BUF_REGION_COUNT        3u
 
 #define SPECTRA_BUF_FLAG_CACHED         (1u << 0)

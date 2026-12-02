@@ -251,16 +251,16 @@ typedef uintptr_t vm_offset_t;
 #define SPECTRA_ICP0_IOVA_FWUNCACHED    0x80500000u     /* after subtracting global_sync per cam_icp_hw_mgr.c */
 #define SPECTRA_ICP0_SIZE_FWUNCACHED    0x00400000u
 #define SPECTRA_ICP0_IOVA_SHARED        0x80e00000u
-#define SPECTRA_ICP0_SIZE_SHARED        0x38400000u
+#define SPECTRA_ICP0_SIZE_SHARED        0x27200000u     /* [0x80e00000 .. 0xa8000000) = 626 MiB */
 
 #define SPECTRA_ICP1_IOVA_GSYNC         0x80900000u
 #define SPECTRA_ICP1_IOVA_FWUNCACHED    0x80a00000u
 #define SPECTRA_ICP1_SIZE_FWUNCACHED    0x00400000u
-#define SPECTRA_ICP1_IOVA_SHARED        0xb9200000u
-#define SPECTRA_ICP1_SIZE_SHARED        0x38400000u
+#define SPECTRA_ICP1_IOVA_SHARED        0xa8000000u
+#define SPECTRA_ICP1_SIZE_SHARED        0x20000000u     /* [0xa8000000 .. 0xc8000000) = 512 MiB */
 
-#define SPECTRA_IOVA_IO_BASE            0xf1600000u
-#define SPECTRA_IOVA_IO_SIZE            0x0ea00000u     /* 234 MiB below 4 GiB */
+#define SPECTRA_IOVA_IO_BASE            0xc8000000u
+#define SPECTRA_IOVA_IO_SIZE            0x38000000u     /* 896 MiB below 4 GiB */
 
 /* Sub-layout inside each core's 2 MiB icp_hfi uncached allocation (total 0x170000 = 1.44 MiB) */
 #define SPECTRA_HFI_OFF_SEC_HEAP        0x000000u
@@ -532,12 +532,12 @@ struct spectra_mbn_image {
 	struct spectra_mbn_seg segs[SPECTRA_MBN_MAX_SEGS];
 };
 
-/* SMMU & DMA tracking */
-#define SPECTRA_MAX_PT_TABLES           320u
-#define SPECTRA_MAX_HANDLES             8u
-#define SPECTRA_MAX_USER_BUFS           48u
+/* SMMU & DMA tracking (sized for multi-frame MFNR: 9+ contexts, ~100 buffers, ~335 MiB) */
+#define SPECTRA_MAX_PT_TABLES           640u
+#define SPECTRA_MAX_HANDLES             16u
+#define SPECTRA_MAX_USER_BUFS           128u
 #define SPECTRA_USER_BUF_MAX_SIZE       (48u * 1024u * 1024u)
-#define SPECTRA_USER_BUF_TOTAL_LIMIT    (256u * 1024u * 1024u)
+#define SPECTRA_USER_BUF_TOTAL_LIMIT    (512u * 1024u * 1024u)
 #define SPECTRA_IOVA_ALIGN              0x10000u        /* 64 KiB (256B-aligned for >> 8) */
 
 /* Allocatable IOVA windows per region */
@@ -546,7 +546,7 @@ struct spectra_mbn_image {
 #define SPECTRA_REGION1_BASE            SPECTRA_ICP1_IOVA_SHARED
 #define SPECTRA_REGION1_SIZE            SPECTRA_ICP1_SIZE_SHARED
 #define SPECTRA_REGION2_BASE            SPECTRA_IOVA_IO_BASE
-#define SPECTRA_REGION2_SIZE            0x0da00000u     /* [0xf1600000 .. 0xff000000) = 218 MiB */
+#define SPECTRA_REGION2_SIZE            0x37000000u     /* [0xc8000000 .. 0xff000000) = 880 MiB */
 
 struct spectra_pt_entry {
 	uint32_t level;

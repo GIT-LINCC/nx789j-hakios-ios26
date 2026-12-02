@@ -532,10 +532,10 @@ test_ioctl_state_machine(void)
 	assert(g_mock_last_destroy_seq > 0 && g_mock_first_free_after_close_seq > g_mock_last_destroy_seq);
 	assert(g_spectra.user_buf_bytes == 0u);
 
-	/* Verify 256 MiB total memory cap across buffers */
-	uint32_t big_ids[8];
+	/* Verify 512 MiB total memory cap across buffers (sized for multi-frame MFNR) */
+	uint32_t big_ids[16];
 	uint32_t allocated = 0;
-	for (uint32_t i = 0; i < 8u; i++) {
+	for (uint32_t i = 0; i < 16u; i++) {
 		struct spectra_buf_alloc_req r = { .region = SPECTRA_BUF_REGION_ICP0_SHARED, .size = 40u * 1024u * 1024u };
 		int rc = spectra_dev_ioctl(0, SPECTRA_IOC_ALLOC_BUF, (caddr_t)&r, 0, &p2);
 		if (rc == 0) {
@@ -545,7 +545,7 @@ test_ioctl_state_machine(void)
 			break;
 		}
 	}
-	assert(allocated == 6u); /* 6 * 40 MiB = 240 MiB <= 256 MiB; 7th (280 MiB) rejected with ENOMEM */
+	assert(allocated == 12u); /* 12 * 40 MiB = 480 MiB <= 512 MiB; 13th (520 MiB) rejected with ENOMEM */
 	for (uint32_t i = 0; i < allocated; i++) {
 		assert(spectra_dev_ioctl(0, SPECTRA_IOC_FREE_BUF, (caddr_t)&big_ids[i], 0, &p2) == 0);
 	}

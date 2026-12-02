@@ -1000,6 +1000,349 @@ do_run_spg3(const char *spg3_path, const char *raw_src, const char *nv12_out_pat
 	return rc;
 }
 
+/* ---- Phase A Multi-Stage MFNR SPG4 Verbatim Replay Runner ---- */
+#define SPG4_MAGIC   0x34475053u /* "SPG4" */
+#define SPG4_VERSION 4u
+
+struct spg4_header {
+	uint32_t magic;
+	uint32_t version;
+	uint32_t num_ctxs;
+	uint32_t num_stages;
+	uint32_t num_bufs;
+	uint32_t num_chunks;
+	uint32_t num_relocs;
+	uint32_t num_raw_frames;
+	uint32_t raw_in_buf_id;
+	uint32_t nv12_out_buf_id;
+	uint32_t width, height;
+	uint32_t raw_stride;
+	uint32_t raw_fmt;
+	uint32_t reserved[2];
+};
+
+struct spg4_ctx_desc {
+	uint32_t core_id;
+	uint32_t handle_type;
+	uint32_t config_io_buf_id;
+	uint32_t config_io_size;
+};
+
+struct spg4_stage_desc {
+	uint32_t ctx_id;
+	uint32_t frame_cmd_buf_id;
+	uint32_t frame_cmd_offset;
+	int32_t  raw_frame_idx;
+	uint32_t first_chunk;
+	uint32_t num_chunks;
+	uint32_t first_reloc;
+	uint32_t num_relocs;
+};
+
+struct spg4_buf_desc {
+	uint32_t role;
+	uint32_t region;
+	uint32_t alloc_size;
+	uint32_t init_first_chunk;
+	uint32_t init_num_chunks;
+};
+
+struct spg4_chunk_desc {
+	uint32_t buf_id;
+	uint32_t dst_offset;
+	uint32_t file_offset;
+	uint32_t length;
+};
+
+struct spg4_reloc_desc {
+	uint32_t dst_buf_id;
+	uint32_t dst_offset;
+	uint32_t src_buf_id;
+	uint32_t src_offset;
+	uint8_t  shift8;
+	uint8_t  pad[3];
+};
+
+static int
+do_run_spg4(int fd, const char *spg4_path, const char *raw_prefix, const char *nv21_out_path)
+{
+	size_t blob_sz = 0;
+	uint8_t *blob = read_entire_file(spg4_path, &blob_sz);
+	if (!blob || blob_sz < sizeof(struct spg4_header)) {
+		fprintf(stderr, "FAIL: read %s (%zu B)\n", spg4_path, blob_sz);
+		free(blob);
+		return 10;
+	}
+	const struct spg4_header *hdr = (const struct spg4_header *)blob;
+	if (hdr->magic != SPG4_MAGIC || hdr->version != SPG4_VERSION ||
+	    hdr->num_ctxs == 0 || hdr->num_ctxs > 16u ||
+	    hdr->num_stages == 0 || hdr->num_stages > 64u ||
+	    hdr->num_bufs == 0 || hdr->num_bufs > 128u ||
+	    hdr->num_raw_frames == 0 || hdr->num_raw_frames > 16u ||
+	    hdr->raw_in_buf_id >= hdr->num_bufs || hdr->nv12_out_buf_id >= hdr->num_bufs) {
+		fprintf(stderr, "FAIL: bad SPG4 header magic=%#x ver=%u ctxs=%u st=%u bufs=%u raws=%u\n",
+		    hdr->magic, hdr->version, hdr->num_ctxs, hdr->num_stages, hdr->num_bufs, hdr->num_raw_frames);
+		free(blob);
+		return 11;
+	}
+
+	size_t off = sizeof(struct spg4_header);
+	const struct spg4_ctx_desc *ctxs = (const struct spg4_ctx_desc *)(blob + off);
+	off += (size_t)hdr->num_ctxs * sizeof(*ctxs);
+	const struct spg4_stage_desc *stages = (const struct spg4_stage_desc *)(blob + off);
+	off += (size_t)hdr->num_stages * sizeof(*stages);
+	const struct spg4_buf_desc *bufs = (const struct spg4_buf_desc *)(blob + off);
+	off += (size_t)hdr->num_bufs * sizeof(*bufs);
+	const struct spg4_chunk_desc *chunks = (const struct spg4_chunk_desc *)(blob + off);
+	off += (size_t)hdr->num_chunks * sizeof(*chunks);
+	const struct spg4_reloc_desc *relocs = (const struct spg4_reloc_desc *)(blob + off);
+	off += (size_t)hdr->num_relocs * sizeof(*relocs);
+	if (off > blob_sz) {
+		fprintf(stderr, "FAIL: truncated SPG4 tables\n");
+		free(blob);
+		return 12;
+	}
+
+	printf("[SPG4] %s (%zu B): ctxs=%u stages=%u bufs=%u chunks=%u relocs=%u raws=%u %ux%u\n",
+	    spg4_path, blob_sz, hdr->num_ctxs, hdr->num_stages, hdr->num_bufs,
+	    hdr->num_chunks, hdr->num_relocs, hdr->num_raw_frames, hdr->width, hdr->height);
+
+	/* Load all N RAW10 input frames into RAM first so hardware timing is pure! */
+	const uint32_t raw_bytes = hdr->raw_stride * hdr->height;
+	uint8_t *raw_frames[16];
+	memset(raw_frames, 0, sizeof(raw_frames));
+	for (uint32_t f = 0; f < hdr->num_raw_frames; f++) {
+		char rpath[512];
+		snprintf(rpath, sizeof(rpath), "%s_f%u_raw10.bin", raw_prefix, f);
+		size_t rsz = 0;
+		raw_frames[f] = read_entire_file(rpath, &rsz);
+		if (!raw_frames[f] || rsz < raw_bytes) {
+			fprintf(stderr, "FAIL: read RAW[%u] %s (got %zu, need %u)\n", f, rpath, rsz, raw_bytes);
+			for (uint32_t j = 0; j < 16u; j++) free(raw_frames[j]);
+			free(blob);
+			return 13;
+		}
+	}
+	printf("[SPG4] Loaded %u RAW10 frames (%u B each)\n", hdr->num_raw_frames, raw_bytes);
+
+	struct spectra_boot_req boot;
+	memset(&boot, 0, sizeof(boot));
+	boot.core_mask = SPECTRA_CORE_MASK_ALL;
+	if (ioctl(fd, SPECTRA_IOC_BOOT, &boot) != 0 || boot.booted_mask != SPECTRA_CORE_MASK_ALL) {
+		fprintf(stderr, "FAIL: BOOT errno=%d mask=%#x\n", errno, boot.booted_mask);
+		for (uint32_t j = 0; j < 16u; j++) free(raw_frames[j]);
+		free(blob);
+		return 14;
+	}
+
+	uint32_t kern_buf_id[128];
+	uint32_t kern_iova[128];
+	uint32_t fw_handles[16];
+	memset(kern_buf_id, 0, sizeof(kern_buf_id));
+	memset(kern_iova, 0, sizeof(kern_iova));
+	memset(fw_handles, 0, sizeof(fw_handles));
+
+	int rc = 0;
+	uint64_t total_alloc = 0;
+	for (uint32_t i = 0; i < hdr->num_bufs; i++) {
+		struct spectra_buf_alloc_req ba;
+		memset(&ba, 0, sizeof(ba));
+		ba.region = bufs[i].region;
+		ba.size = bufs[i].alloc_size;
+		if (ioctl(fd, SPECTRA_IOC_ALLOC_BUF, &ba) != 0) {
+			fprintf(stderr, "FAIL: ALLOC_BUF[%u] reg=%u sz=%u errno=%d\n",
+			    i, bufs[i].region, bufs[i].alloc_size, errno);
+			rc = 20;
+			goto cleanup;
+		}
+		kern_buf_id[i] = ba.buf_id;
+		kern_iova[i] = ba.iova;
+		total_alloc += ba.mapped_size;
+
+		for (uint32_t ci = 0; ci < bufs[i].init_num_chunks; ci++) {
+			uint32_t idx = bufs[i].init_first_chunk + ci;
+			if (idx >= hdr->num_chunks || chunks[idx].file_offset + chunks[idx].length > blob_sz) {
+				rc = 21;
+				goto cleanup;
+			}
+			if (spectra_buf_write_chunked(fd, kern_buf_id[chunks[idx].buf_id],
+			    chunks[idx].dst_offset, blob + chunks[idx].file_offset, chunks[idx].length) != 0) {
+				rc = 22;
+				goto cleanup;
+			}
+		}
+	}
+	printf("[SPG4] Allocated %u DMA bufs (%.1f MiB mapped)\n", hdr->num_bufs, (double)total_alloc / 1048576.0);
+
+	/* Create handles & run CONFIG_IO for all contexts */
+	for (uint32_t c = 0; c < hdr->num_ctxs; c++) {
+		struct spectra_handle_req h;
+		memset(&h, 0, sizeof(h));
+		h.core_id = ctxs[c].core_id;
+		h.handle_type = ctxs[c].handle_type;
+		if (ioctl(fd, SPECTRA_IOC_CREATE_HANDLE, &h) != 0 || h.fw_handle == 0) {
+			fprintf(stderr, "FAIL: CTX[%u] CREATE_HANDLE core=%u type=%#x errno=%d err=%u\n",
+			    c, ctxs[c].core_id, ctxs[c].handle_type, errno, h.err_type);
+			rc = 30;
+			goto cleanup;
+		}
+		fw_handles[c] = h.fw_handle;
+
+		struct spectra_config_io_req cio;
+		memset(&cio, 0, sizeof(cio));
+		cio.core_id = ctxs[c].core_id;
+		cio.fw_handle = h.fw_handle;
+		cio.config_iova = kern_iova[ctxs[c].config_io_buf_id];
+		cio.config_size = ctxs[c].config_io_size;
+		cio.flags = (ctxs[c].config_io_size > 0) ? SPECTRA_CFGIO_FLAG_WRAP_MEM_MAP : 0u;
+		cio.timeout_ms = 5000u;
+		if (ioctl(fd, SPECTRA_IOC_CONFIG_IO, &cio) != 0 || cio.err_type != 0) {
+			fprintf(stderr, "FAIL: CTX[%u] CONFIG_IO core=%u errno=%d err=%#x fsr=%#x\n",
+			    c, ctxs[c].core_id, errno, cio.err_type, cio.smmu_fsr);
+			rc = 31;
+			goto cleanup;
+		}
+		printf("  [CTX %u %s] hdl=%#x cfg_io OK scratch=%#x rtt=%u us fsr=%#x\n",
+		    c, ctxs[c].core_id == SPECTRA_CORE_ICP1 ? "OFE" : "IPE",
+		    h.fw_handle, cio.scratch_mem_size, cio.rtt_us, cio.smmu_fsr);
+	}
+
+	/* Execute all M stages sequentially */
+	double total_hw_ms = 0.0;
+	for (uint32_t s = 0; s < hdr->num_stages; s++) {
+		const struct spg4_stage_desc *st = &stages[s];
+		if (st->ctx_id >= hdr->num_ctxs || st->frame_cmd_buf_id >= hdr->num_bufs) {
+			rc = 40;
+			goto cleanup;
+		}
+		if (st->raw_frame_idx >= 0) {
+			if ((uint32_t)st->raw_frame_idx >= hdr->num_raw_frames) {
+				rc = 41;
+				goto cleanup;
+			}
+			if (spectra_buf_write_chunked(fd, kern_buf_id[hdr->raw_in_buf_id], 0u,
+			    raw_frames[st->raw_frame_idx], raw_bytes) != 0) {
+				rc = 42;
+				goto cleanup;
+			}
+		}
+		for (uint32_t ci = 0; ci < st->num_chunks; ci++) {
+			uint32_t idx = st->first_chunk + ci;
+			if (idx >= hdr->num_chunks || chunks[idx].buf_id >= hdr->num_bufs ||
+			    chunks[idx].file_offset + chunks[idx].length > blob_sz) {
+				rc = 43;
+				goto cleanup;
+			}
+			if (spectra_buf_write_chunked(fd, kern_buf_id[chunks[idx].buf_id],
+			    chunks[idx].dst_offset, blob + chunks[idx].file_offset, chunks[idx].length) != 0) {
+				rc = 44;
+				goto cleanup;
+			}
+		}
+		for (uint32_t ri = 0; ri < st->num_relocs; ri++) {
+			uint32_t idx = st->first_reloc + ri;
+			if (idx >= hdr->num_relocs) { rc = 45; goto cleanup; }
+			const struct spg4_reloc_desc *rl = &relocs[idx];
+			if (rl->dst_buf_id >= hdr->num_bufs || rl->src_buf_id >= hdr->num_bufs) {
+				rc = 46;
+				goto cleanup;
+			}
+			uint64_t addr = (uint64_t)kern_iova[rl->src_buf_id] + (uint64_t)rl->src_offset;
+			uint32_t val = rl->shift8 ? (uint32_t)(addr >> 8) : (uint32_t)addr;
+			struct spectra_buf_rw_req rw;
+			memset(&rw, 0, sizeof(rw));
+			rw.buf_id = kern_buf_id[rl->dst_buf_id];
+			rw.offset = rl->dst_offset;
+			rw.length = sizeof(val);
+			rw.user_ptr = (uint64_t)(uintptr_t)&val;
+			if (ioctl(fd, SPECTRA_IOC_BUF_WRITE, &rw) != 0) {
+				fprintf(stderr, "FAIL: ST[%u] reloc[%u] dst=%u+%#x errno=%d\n",
+				    s, ri, rl->dst_buf_id, rl->dst_offset, errno);
+				rc = 47;
+				goto cleanup;
+			}
+		}
+
+		const struct spg4_ctx_desc *cd = &ctxs[st->ctx_id];
+		struct spectra_frame_req fr;
+		memset(&fr, 0, sizeof(fr));
+		fr.core_id = cd->core_id;
+		fr.fw_handle = fw_handles[st->ctx_id];
+		fr.indirect_iova = kern_iova[st->frame_cmd_buf_id] + st->frame_cmd_offset;
+		fr.timeout_ms = 8000u;
+		fr.request_id = (uint64_t)(s + 1u);
+		if (ioctl(fd, SPECTRA_IOC_FRAME_PROCESS, &fr) != 0 || fr.err_type != 0) {
+			fprintf(stderr, "FAIL: ST[%u] CTX[%u] %s errno=%d err=%#x rtt=%u us fsr=%#x pf=%#x\n",
+			    s, st->ctx_id, cd->core_id == SPECTRA_CORE_ICP1 ? "OFE" : "IPE",
+			    errno, fr.err_type, fr.rtt_us, fr.smmu_fsr, fr.pfault_info);
+			rc = 50;
+			goto cleanup;
+		}
+		double ms = (double)fr.rtt_us / 1000.0;
+		total_hw_ms += ms;
+		printf("  [ST %2u/%u C%u %s] raw=%2d ch=%2u rl=%3u OK %.2f ms fsr=%#x pf=%#x\n",
+		    s, hdr->num_stages, st->ctx_id, cd->core_id == SPECTRA_CORE_ICP1 ? "OFE" : "IPE",
+		    st->raw_frame_idx, st->num_chunks, st->num_relocs, ms, fr.smmu_fsr, fr.pfault_info);
+		if ((fr.smmu_fsr & 0x400001feu) != 0) {
+			fprintf(stderr, "FAIL: ST[%u] SMMU fault fsr=%#x\n", s, fr.smmu_fsr);
+			rc = 55;
+			goto cleanup;
+		}
+	}
+
+	/* Read back exact 4096x3072 NV21 final output */
+	const uint32_t out_bytes = hdr->width * hdr->height * 3u / 2u;
+	uint8_t *out_buf = (uint8_t *)malloc(out_bytes);
+	if (!out_buf) { rc = 60; goto cleanup; }
+	if (spectra_buf_read_chunked(fd, kern_buf_id[hdr->nv12_out_buf_id], 0u, out_buf, out_bytes) != 0) {
+		free(out_buf);
+		rc = 61;
+		goto cleanup;
+	}
+	uint64_t y_sum = 0, y_nz = 0;
+	const uint32_t y_len = hdr->width * hdr->height;
+	for (uint32_t i = 0; i < y_len; i++) {
+		y_sum += out_buf[i];
+		if (out_buf[i]) y_nz++;
+	}
+	FILE *ofp = fopen(nv21_out_path, "wb");
+	if (!ofp || fwrite(out_buf, 1, out_bytes, ofp) != out_bytes) {
+		fprintf(stderr, "FAIL: write %s\n", nv21_out_path);
+		if (ofp) fclose(ofp);
+		free(out_buf);
+		rc = 62;
+		goto cleanup;
+	}
+	fclose(ofp);
+	free(out_buf);
+	printf("SPECTRA_SPG4_MFNR_PASS stages=%u total_hw_ms=%.2f meanY=%.2f nz=%.1f%% out=%s\n",
+	    hdr->num_stages, total_hw_ms, (double)y_sum / (double)y_len,
+	    100.0 * (double)y_nz / (double)y_len, nv21_out_path);
+
+cleanup:
+	for (uint32_t c = 0; c < hdr->num_ctxs; c++) {
+		if (fw_handles[c]) {
+			struct spectra_handle_req dh;
+			memset(&dh, 0, sizeof(dh));
+			dh.core_id = ctxs[c].core_id;
+			dh.handle_type = ctxs[c].handle_type;
+			dh.fw_handle = fw_handles[c];
+			(void)ioctl(fd, SPECTRA_IOC_DESTROY_HANDLE, &dh);
+		}
+	}
+	for (uint32_t i = 0; i < hdr->num_bufs; i++) {
+		if (kern_buf_id[i]) {
+			uint32_t bid = kern_buf_id[i];
+			(void)ioctl(fd, SPECTRA_IOC_FREE_BUF, &bid);
+		}
+	}
+	uint32_t smask = SPECTRA_CORE_MASK_ALL;
+	(void)ioctl(fd, SPECTRA_IOC_SHUTDOWN, &smask);
+	for (uint32_t j = 0; j < 16u; j++) free(raw_frames[j]);
+	free(blob);
+	return rc;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1017,6 +1360,8 @@ main(int argc, char **argv)
 	if (argc >= 5 && strcmp(argv[1], "--run-frame") == 0) {
 		const char *raw_save = (argc >= 6) ? argv[5] : NULL;
 		rc = do_run_frame(fd, argv[2], argv[3], argv[4], raw_save);
+	} else if (argc >= 5 && strcmp(argv[1], "--run-spg4") == 0) {
+		rc = do_run_spg4(fd, argv[2], argv[3], argv[4]);
 	} else if (argc >= 2 && strcmp(argv[1], "--info") == 0) {
 		struct spectra_device_info info;
 		memset(&info, 0, sizeof(info));
