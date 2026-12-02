@@ -262,11 +262,11 @@ static float
 gpu_tone_srgb_ref(float x, float drc)
 {
 	float v = x < 0.0f ? 0.0f : (x > 1.0f ? 1.0f : x);
-	const float toe = 0.0085f;
+	const float toe = 0.056f;
 	float vt = (v * v / (v + toe)) * (1.0f + toe);
 	float vd = (drc * vt) / (1.0f + (drc - 1.0f) * vt);
 	float s = vd <= 0.0031308f ? 12.92f * vd : 1.055f * powf(vd, 1.0f / 2.4f) - 0.055f;
-	s = s + 0.22f * s * (1.0f - s) * (2.0f * s - 1.0f);
+	s = s + 0.48f * (1.0f - s) * (1.0f - s) * s * (2.0f * s - 1.0f);
 	return s < 0.0f ? 0.0f : (s > 1.0f ? 1.0f : s);
 }
 
@@ -312,14 +312,19 @@ test_gpu_isp_params_and_math(void)
 		assert(isp_gpu_fill_params(&p, &isp, &f, 128, 96, 128, 128, true, false));
 		assert(p.rot_mode == (uint32_t)r);
 		assert(p.step_x > 0.0f && p.step_y > 0.0f);
+		/* trial-140: verify video (!still) NR params stay crisp & non-smearing */
+		assert(p.cth >= 24 && p.cth <= 72);
+		assert(p.m2[3] >= 8.0f && p.m2[3] <= 14.0f);
+		assert(p.dn_q8 >= 28 && p.dn_q8 <= 88);
+		assert(p.usm_q8 >= 100 && p.usm_q8 <= 156);
 		assert(isp_gpu_fill_params(&p, &isp, &f, 256, 192, 256, 256, false, true));
-		assert(p.cth >= 12 && p.cth <= 56);
+		assert(p.cth >= 14 && p.cth <= 64);
 		assert(p.coring >= 3 && p.coring <= 12);
-		assert(p.m2[3] >= 10.0f && p.m2[3] <= 46.0f);
+		assert(p.m2[3] >= 10.0f && p.m2[3] <= 38.0f);
 	}
 	isp.rotate_deg = 0;
 
-	/* Verify folded matrix + tone_srgb matches camera_isp.c gamma LUT within <= 1 LSB */
+	/* Verify folded matrix + tone_srgb + BT.709 video_range matches camera_isp.c within <= 1 LSB */
 	struct isp isp_tone;
 	isp_init(&isp_tone);
 	struct redwood_camera_frame tf = f;
@@ -335,15 +340,15 @@ test_gpu_isp_params_and_math(void)
 	uint8_t *uv_cpu = (uint8_t *)calloc(128u * 48u, 1);
 	isp_render_nv12(&isp_tone, &tf, raw, y_cpu, 128u, uv_cpu, 128u, 128u, 96u, 0, 96u, true);
 	assert(isp_gpu_fill_params(&p, &isp_tone, &tf, 128u, 96u, 128u, 128u, true, false));
-	/* Spot-check center pixel (64, 48) through GPU UBO equation */
+	/* Spot-check center pixel (64, 48) through GPU UBO equation (BT.709 TV-range!) */
 	uint32_t cx = (uint32_t)(p.crop_x0 + 64.0f * p.step_x);
 	uint32_t cy = (uint32_t)(p.crop_y0 + 48.0f * p.step_y);
 	uint32_t px = cx * 2u, py = cy * 2u;
 	uint16_t v = (uint16_t)(128u + ((px * 512u) / tf.width) + ((py * 192u) / tf.height)) - tf.black;
 	float r_s = gpu_tone_srgb_ref(p.m0[0] * (float)v, p.m0[3]) * 255.0f;
-	int y_ref = (16829 * (int)(r_s + 0.5f) + 33039 * (int)(r_s + 0.5f) + 6416 * (int)(r_s + 0.5f) + (16 << 16) + 32768) >> 16;
+	int y_ref = (11966 * (int)(r_s + 0.5f) + 40254 * (int)(r_s + 0.5f) + 4064 * (int)(r_s + 0.5f) + (16 << 16) + 32768) >> 16;
 	int diff = abs(y_ref - (int)y_cpu[48u * 128u + 64u]);
-	assert(diff <= 3);
+	assert(diff <= 1);
 	free(raw); free(y_cpu); free(uv_cpu);
 	printf("  [PASS] isp_gpu_fill_params std140 layout, 4-way rotations & CPU/GPU math parity (diff=%d LSB)\n", diff);
 }

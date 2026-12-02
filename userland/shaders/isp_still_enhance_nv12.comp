@@ -85,7 +85,7 @@ uint enhance_y_px(int x, int y, int ymin, int ymax) {
     if (abs(ne - c) <= yth) { sum += ne;     wsum += 1; }
     if (abs(sw - c) <= yth) { sum += sw;     wsum += 1; }
     if (abs(se - c) <= yth) { sum += se;     wsum += 1; }
-    if (P.m1.w >= 6.0) {
+    if (P.m1.w >= 2.5) {
         int n2 = load_y(x,     y - 2);
         int s2 = load_y(x,     y + 2);
         int w2 = load_y(x - 2, y);
@@ -105,24 +105,23 @@ uint enhance_y_px(int x, int y, int ymin, int ymax) {
     if (adet > P.coring) {
         int excess = (detail > 0) ? (detail - P.coring) : (detail + P.coring);
         int boost = clamp((excess * P.usm_q8) / 256, -22, 22);
+        if (boost > 0 && dn_y > 176) {
+            boost = min(boost, max((ymax - dn_y) >> 2, 0));
+        }
         out_y = dn_y + boost;
     }
     return uint(clamp(out_y, ymin, ymax));
 }
 
 int shadow_sat_q8(int yv, float eff_gain) {
-    if (eff_gain < 2.0) {
-        return 256;
-    }
-    int y_floor = (P.video_range != 0u) ? 18 : 2;
-    int knee_span = clamp(int(eff_gain * 1.6), 8, 46);
+    int y_floor = (P.video_range != 0u) ? 22 : 6;
+    int knee_span = clamp(int(28.0 + eff_gain * 1.8), 30, 58);
     int shadow_knee = y_floor + knee_span;
     if (yv >= shadow_knee) {
         return 256;
     }
     int num = max(yv - y_floor, 0);
-    int min_sat = (eff_gain >= 12.0) ? 24 : 48;
-    return min_sat + ((256 - min_sat) * num * num) / (knee_span * knee_span);
+    return (256 * num * num) / (knee_span * knee_span);
 }
 
 uint enhance_uv_px(int ux, int uy, int ch) {
@@ -145,7 +144,7 @@ uint enhance_uv_px(int ux, int uy, int ch) {
     if (abs(ne - c) <= P.cth) { sum += ne * 2; wsum += 2; }
     if (abs(sw - c) <= P.cth) { sum += sw * 2; wsum += 2; }
     if (abs(se - c) <= P.cth) { sum += se * 2; wsum += 2; }
-    if (P.m1.w >= 3.0) {
+    if (P.m1.w >= 2.0) {
         int n2 = load_uv_ch(ux,     uy - 2, ch);
         int s2 = load_uv_ch(ux,     uy + 2, ch);
         int w2 = load_uv_ch(ux - 2, uy,     ch);

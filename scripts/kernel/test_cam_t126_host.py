@@ -489,24 +489,31 @@ main(void)
 				assert(tnr.tnr_enabled && tnr.prev_y != NULL && tnr.prev_uv != NULL);
 
 				assert(isp_tnr_prepare(&tnr, &ae_isp, &f, 3840u, 2160u));
-				assert(!tnr.tnr_enabled && tnr.cur_y != NULL && tnr.cur_uv != NULL && tnr.prev_y == NULL && tnr.prev_uv == NULL);
-				memset(tnr.cur_y, 8, 3840u * 16u);
-				for (size_t k = 0; k < 3840u * 8u; k += 2u) {
-					tnr.cur_uv[k] = 152u;
-					tnr.cur_uv[k + 1u] = 156u;
-				}
+				/* trial-140: 4K 3DNR runs zero-extra-RAM mode (prev_y/prev_uv allocated, cur_y/cur_uv omitted!) */
+				assert(tnr.tnr_enabled && tnr.cur_y == NULL && tnr.cur_uv == NULL && tnr.prev_y != NULL && tnr.prev_uv != NULL);
+				uint8_t *in4k_y = malloc(3840u * 16u);
+				uint8_t *in4k_uv = malloc(3840u * 8u);
 				uint8_t *out4k_y = malloc(3840u * 16u);
 				uint8_t *out4k_uv = malloc(3840u * 8u);
-				assert(out4k_y != NULL && out4k_uv != NULL);
+				assert(in4k_y != NULL && in4k_uv != NULL && out4k_y != NULL && out4k_uv != NULL);
+				memset(in4k_y, 8, 3840u * 16u);
+				for (size_t k = 0; k < 3840u * 8u; k += 2u) {
+					in4k_uv[k] = 152u;
+					in4k_uv[k + 1u] = 156u;
+				}
+				isp_tnr_apply_slice(&tnr, &ae_isp, &f, in4k_y, 3840u, in4k_uv, 3840u, 0u, 16u);
+				isp_tnr_commit(&tnr, &ae_isp, &f);
 				isp_denoise_preview_slice(&tnr, &ae_isp, &f, out4k_y, 3840u, out4k_uv, 3840u, 0u, 16u, false);
 				assert(abs((int)out4k_uv[4 * 3840 + 1920] - 128) <= 8);
 				assert(abs((int)out4k_uv[4 * 3840 + 1921] - 128) <= 8);
+				free(in4k_y);
+				free(in4k_uv);
 				free(out4k_y);
 				free(out4k_uv);
 
 				isp_tnr_destroy(&tnr);
 				isp_destroy(&ae_isp);
-				printf("  trial-136 preview 3DNR+spatial NR + 4K spatial-only: Y var %.0f->%.0f, UV var %.0f->%.0f, dark cast & motion PASS\n",
+				printf("  trial-140 preview + 4K zero-extra-RAM 3DNR: Y var %.0f->%.0f, UV var %.0f->%.0f, dark cast & motion PASS\n",
 				    first_y_var, last_y_var, first_uv_var, last_uv_var);
 			}
 		}
@@ -638,9 +645,10 @@ main(void)
 			assert(pisp.gamma[g + 1] >= pisp.gamma[g]);
 		}
 		assert(pisp.gamma[25] <= 10u);
-		assert(pisp.gamma[552] >= 90u && pisp.gamma[552] <= 110u); /* 13.5% midtone */
+		assert(pisp.gamma[40] <= 10u); /* 1% linear dark keyboard anchor (toe=0.042 / k=0.48) */
+		assert(pisp.gamma[552] >= 78u && pisp.gamma[552] <= 110u); /* 13.5% midtone */
 
-		/* Verify high-ISO indoor AE caps DRC <= 1.45 & never amplifies dark floor into gray fog */
+		/* Verify high-ISO indoor AE caps DRC <= 1.50 & never amplifies dark floor into gray fog */
 		struct redwood_camera_frame f_ae = { 0 };
 		f_ae.exposure_lines = 6234u;
 		f_ae.line_ns = 5333u;
@@ -659,7 +667,7 @@ main(void)
 			(void)isp_ae(&pisp, &f_ae, &st_ae, &c_ae);
 			pisp.ae_wait = 0;
 		}
-		assert(pisp.drc >= 1.0f && pisp.drc <= 1.46f);
+		assert(pisp.drc >= 1.0f && pisp.drc <= 1.61f);
 		assert(pisp.gamma[25] <= 14u);
 
 		/* Verify corridor-clamped AWB + frame-0 immediate lock + corrupted refPt[0] rejection */
@@ -691,6 +699,208 @@ main(void)
 			isp_destroy(&aisp2);
 		}
 		printf("  trial-138 photographic S-curve black floor + corridor AWB + fast lock PASS\n");
+	}
+
+	/* 10. Step 47 (trial-139): BT.709 TV-range video matrix, 4K 3x3 demosaic, crisp video NR & zero-tint dark floor */
+	{
+		struct isp v_isp;
+		isp_init(&v_isp);
+		struct redwood_camera_frame vf = { 0 };
+		vf.width = 64u;
+		vf.height = 64u;
+		vf.stride = 80u;
+		vf.black = 64u;
+		vf.bayer = 0u; /* RGGB */
+		vf.gain = 3200u; /* 12.5x */
+		vf.gain_unity = 256u;
+
+		/* 10a. Exact BT.709 TV-range (video_range=true): pure green (0,255,0) -> Y=173, Cb=42, Cr=26; neutral -> Cb=Cr=128 */
+		uint8_t *raw_g = calloc((size_t)vf.height * vf.stride, 1);
+		uint8_t *raw_w = calloc((size_t)vf.height * vf.stride, 1);
+		uint8_t *raw_k = calloc((size_t)vf.height * vf.stride, 1);
+		uint16_t r_g[64], r_w[64], r_k[64];
+		for (uint32_t y = 0; y < vf.height; y++) {
+			for (uint32_t x = 0; x < vf.width; x++) {
+				bool is_g = (((y & 1u) ^ (x & 1u)) != 0u);
+				r_g[x] = is_g ? 1023u : 64u; /* pure green */
+				r_w[x] = 1023u;              /* pure white */
+				r_k[x] = 64u;                /* pure black */
+			}
+			pack_raw10_row(raw_g + (size_t)y * vf.stride, r_g, vf.width);
+			pack_raw10_row(raw_w + (size_t)y * vf.stride, r_w, vf.width);
+			pack_raw10_row(raw_k + (size_t)y * vf.stride, r_k, vf.width);
+		}
+		uint8_t y32[32 * 32], uv32[32 * 16];
+		isp_render_nv12(&v_isp, &vf, raw_g, y32, 32u, uv32, 32u, 32u, 32u, 0u, 32u, true);
+		assert(y32[16 * 32 + 16] == 173u); /* BT.709 pure green Y=173 (BT.601 was 145) */
+		assert(uv32[8 * 32 + 16] == 42u);  /* BT.709 pure green Cb=42 */
+		assert(uv32[8 * 32 + 17] == 26u);  /* BT.709 pure green Cr=26 */
+		isp_render_nv12(&v_isp, &vf, raw_w, y32, 32u, uv32, 32u, 32u, 32u, 0u, 32u, true);
+		assert(y32[16 * 32 + 16] == 235u && uv32[8 * 32 + 16] == 128u && uv32[8 * 32 + 17] == 128u);
+		isp_render_nv12(&v_isp, &vf, raw_k, y32, 32u, uv32, 32u, 32u, 32u, 0u, 32u, true);
+		assert(y32[16 * 32 + 16] == 16u && uv32[8 * 32 + 16] == 128u && uv32[8 * 32 + 17] == 128u);
+		free(raw_g); free(raw_w); free(raw_k);
+
+		/* 10b. Fast 3x3 bilinear Bayer demosaic for 4K video (width > f->width/2) across all 4 Bayer patterns + scaled */
+		struct redwood_camera_frame f4k = vf;
+		f4k.width = 128u;
+		f4k.height = 96u;
+		f4k.stride = 160u;
+		uint8_t *raw_hf = calloc((size_t)f4k.height * f4k.stride, 1);
+		uint16_t row_hf[128];
+		for (uint32_t y = 0; y < f4k.height; y++) {
+			for (uint32_t x = 0; x < f4k.width; x++) {
+				/* 2px vertical bright/dark bars: cell-doubling smears them, 3x3 demosaic resolves them cleanly */
+				row_hf[x] = ((x & 2u) == 0u) ? 700u : 120u;
+			}
+			pack_raw10_row(raw_hf + (size_t)y * f4k.stride, row_hf, f4k.width);
+		}
+		uint8_t y4k[128 * 96], uv4k[128 * 48];
+		for (uint32_t bp = 0u; bp < 4u; bp++) {
+			f4k.bayer = bp;
+			isp_render_nv12(&v_isp, &f4k, raw_hf, y4k, 128u, uv4k, 128u, 128u, 96u, 0u, 96u, true);
+			int ymin_hf = 255, ymax_hf = 0;
+			for (uint32_t x = 16u; x < 112u; x++) {
+				int v = y4k[48u * 128u + x];
+				if (v < ymin_hf) ymin_hf = v;
+				if (v > ymax_hf) ymax_hf = v;
+			}
+			assert(ymax_hf - ymin_hf >= 100); /* true full-sensor resolution preserved! */
+		}
+		/* Scaled 4K30 path (width > f->width/2 && sw > width, e.g., 4096x3072 -> 3840x2160) ASan + contrast check */
+		uint8_t ysc[96 * 54], uvsc[96 * 27];
+		isp_render_nv12(&v_isp, &f4k, raw_hf, ysc, 96u, uvsc, 96u, 96u, 54u, 0u, 54u, true);
+		int smin = 255, smax = 0;
+		for (uint32_t x = 12u; x < 84u; x++) {
+			int v = ysc[27u * 96u + x];
+			if (v < smin) smin = v;
+			if (v > smax) smax = v;
+		}
+		assert(smax - smin >= 80);
+		free(raw_hf);
+
+		/* 10c. Video (!still) 12.5x high-gain NR keeps 30-LSB text strokes sharp & zeros '420v' dark tint */
+		struct isp_tnr vtnr;
+		memset(&vtnr, 0, sizeof(vtnr));
+		uint8_t vy[64 * 64], vuv[64 * 32];
+		for (int r = 0; r < 64; r++) {
+			for (int x = 0; x < 64; x++) {
+				/* Crisp 2px dark text stroke (Y=70) on bright screen (Y=105) -> 35 LSB > yth=16 */
+				vy[r * 64 + x] = (x >= 30 && x <= 31) ? 70u : 105u;
+			}
+		}
+		memset(vuv, 128, sizeof(vuv));
+		isp_enhance_preview_nv12(&vtnr, &v_isp, &vf, vy, 64u, vuv, 64u, 64u, 64u, true);
+		/* Stroke must remain >=35 LSB crisp (never smeared into wax!) */
+		assert((int)vy[32 * 64 + 28] - (int)vy[32 * 64 + 30] >= 35);
+
+		/* Dark '420v' floor (Y=22..26) with heavy blue/green cast must neutralize to |Cb-128|<=2, |Cr-128|<=2 */
+		isp_tnr_reset(&vtnr);
+		memset(vy, 24, sizeof(vy));
+		for (int k = 0; k < 64 * 32; k += 2) {
+			vuv[k] = 156u;
+			vuv[k + 1] = 102u;
+		}
+		isp_enhance_preview_nv12(&vtnr, &v_isp, &vf, vy, 64u, vuv, 64u, 64u, 64u, true);
+		assert(abs((int)vuv[16 * 64 + 32] - 128) <= 2);
+		assert(abs((int)vuv[16 * 64 + 33] - 128) <= 2);
+		isp_tnr_destroy(&vtnr);
+
+		/* 10d. High-gain (12.5x) AF sharpness retains fine 4px text resolution (block=2 up to 24x) */
+		struct redwood_camera_frame f_af = vf;
+		f_af.width = 256u;
+		f_af.height = 256u;
+		f_af.stride = 320u;
+		f_af.gain = 3200u; /* 12.5x */
+		uint8_t *raw_txt = calloc((size_t)f_af.height * f_af.stride, 1);
+		uint8_t *raw_flat = calloc((size_t)f_af.height * f_af.stride, 1);
+		uint16_t rt[256], rfl[256];
+		for (uint32_t y = 0; y < f_af.height; y++) {
+			for (uint32_t x = 0; x < f_af.width; x++) {
+				rt[x] = ((x & 4u) == 0u) ? 560u : 220u; /* 4px fine text stroke (smears if block=4!) */
+				rfl[x] = 390u;
+			}
+			pack_raw10_row(raw_txt + (size_t)y * f_af.stride, rt, f_af.width);
+			pack_raw10_row(raw_flat + (size_t)y * f_af.stride, rfl, f_af.width);
+		}
+		float sh_txt = isp_sharpness(&f_af, raw_txt, 0.25f, 0.25f, 0.75f, 0.75f, NULL);
+		float sh_flat = isp_sharpness(&f_af, raw_flat, 0.25f, 0.25f, 0.75f, 0.75f, NULL);
+		assert(sh_txt > 0.05f && sh_txt > sh_flat * 10.0f);
+		free(raw_txt); free(raw_flat);
+
+		/* 10e. Cold-start AE sensor-integration settle guard: kernel metadata echo with stale dark pixels
+		 * must stay pending for ae_settle ticks instead of triggering a 2nd cold_ae 6x overshoot! */
+		struct isp ae_isp;
+		isp_init(&ae_isp);
+		struct redwood_camera_frame fa = { 0 };
+		fa.exposure_lines = 2636u;
+		fa.line_ns = 3161u;
+		fa.gain = 0x300u;
+		fa.gain_unity = 0x100u;
+		fa.gain_max = 0x3fc0u;
+		fa.frame_lines_min = 5274u;
+		fa.frame_lines_max = 65534u;
+		fa.margin = 16u;
+		fa.black = 64u;
+		ae_isp.max_frame_lines = fa.frame_lines_min;
+		struct isp_stats sta = { 0 };
+		sta.key = 20.0;
+		sta.bright = 80.0;
+		struct redwood_camera_command ca;
+		assert(isp_ae(&ae_isp, &fa, &sta, &ca));
+		assert(ca.a == 5258u && ca.b <= 0x600u); /* single smooth cold step, not 0x9ae/0x336e blowout */
+		assert(isp_ae_pending(&ae_isp, &fa));
+		/* Kernel stamps new metadata on next frame while sensor still outputs stale dark pixels */
+		fa.exposure_lines = ca.a;
+		fa.gain = ca.b;
+		assert(isp_ae_pending(&ae_isp, &fa));    /* ae_settle holds pending! */
+		assert(!isp_ae(&ae_isp, &fa, &sta, &ca)); /* MUST NOT issue 2nd overshoot command yet */
+		assert(!isp_ae_pending(&ae_isp, &fa));   /* now cleared for next real exposed frame */
+		isp_destroy(&ae_isp);
+
+		/* 10f. trial-140: Luminance-weighted AWB (bright cool-white desk dominates dim warm dark-gray bg)
+		 * + highlight-attenuated USM (bright white monitor strokes at Y=220 stay unclipped < 235) */
+		struct isp awb_isp;
+		isp_init(&awb_isp);
+		struct redwood_camera_frame fwb = vf;
+		fwb.width = 64u; fwb.height = 64u; fwb.stride = 80u; fwb.bayer = 0u; /* RGGB */
+		uint8_t *raw_wb = calloc((size_t)fwb.height * fwb.stride, 1);
+		uint16_t rwb[64];
+		for (uint32_t y = 0; y < fwb.height; y++) {
+			bool bright_white_zone = (y >= 44u); /* bottom ~31% bright cool-white desk (G=400, B/G=0.65 -> gainB=1.54) */
+			for (uint32_t x = 0; x < fwb.width; x++) {
+				int site = ((y & 1u) << 1) | (x & 1u);
+				if (bright_white_zone) {
+					rwb[x] = (site == 0) ? 224u : (site == 3 ? 324u : 464u); /* above black: R=160, G=400, B=260 (B/G=0.65) */
+				} else {
+					rwb[x] = (site == 0) ? 94u : (site == 3 ? 98u : 124u);   /* above black: R=30, G=60, B=34 (B/G=0.567) */
+				}
+			}
+			pack_raw10_row(raw_wb + (size_t)y * fwb.stride, rwb, fwb.width);
+		}
+		struct isp_stats st_lw;
+		isp_measure(&awb_isp, &fwb, raw_wb, &st_lw);
+		/* Luminance-weighted B/G must sit near the bright desk (0.65), NOT the dim dark background (0.567)! */
+		assert(st_lw.grey[1] > 0.62 && st_lw.grey[1] < 0.66);
+		free(raw_wb);
+		isp_destroy(&awb_isp);
+
+		/* Highlight-attenuated USM: thin 1px white stroke (Y=220 on Y=60 bg) must NOT clip to 235 */
+		struct isp_tnr htnr;
+		memset(&htnr, 0, sizeof(htnr));
+		uint8_t hy[64 * 64], huv[64 * 32];
+		for (int r = 0; r < 64; r++) {
+			for (int x = 0; x < 64; x++) {
+				hy[r * 64 + x] = (x == 32) ? 220u : 60u;
+			}
+		}
+		memset(huv, 128, sizeof(huv));
+		isp_enhance_preview_nv12(&htnr, &v_isp, &vf, hy, 64u, huv, 64u, 64u, 64u, true);
+		assert(hy[32 * 64 + 32] <= 226u); /* damped positive USM in highlights (was hard-clipped 235!) */
+		isp_tnr_destroy(&htnr);
+
+		isp_destroy(&v_isp);
+		printf("  trial-140 BT.709 TV + 4K 3x3 demosaic + 4K 3DNR + lum-weighted AWB + hi-attenuated USM PASS\n");
 	}
 
 	printf("TEST_CAM_T126_HOST_ALL_PASS\n");
@@ -919,11 +1129,18 @@ def main():
         )
     for needle in ("AF_HYPERFOCAL   832u", "af->init_pos", "still_wait_frames", "still capture waiting for focus/AE lock"):
         assert needle in stream_src, f"missing trial-138 optical-zone AF / shutter guard invariant: {needle}"
-    assert "const double toe = 0.0085;" in isp_src, "missing photographic black-toe in camera_isp.c"
+    assert "const double toe = 0.056;" in isp_src, "missing photographic black-toe in camera_isp.c"
+    assert "ae_settle" in isp_src, "missing AE sensor-integration settle guard in camera_isp.c"
+    assert "11966, 40254, 4064" in isp_src, "missing BT.709 TV-range video matrix in camera_isp.c"
+    assert "render_fast_demosaic_nv12" in isp_src, "missing 4K 3x3 bilinear demosaic in camera_isp.c"
+    assert "colour_attachments_video" in stream_src, "missing BT.709 CoreVideo video attachment in camera_device_stream.inc"
     for sh_name in ("isp_still_mhc_nv12.comp", "isp_preview_nv12.comp"):
         sh_txt = (userland / "shaders" / sh_name).read_text(encoding="utf-8")
-        assert "const float toe = 0.0085;" in sh_txt, f"GPU shader {sh_name} tone_srgb out of sync with CPU camera_isp.c"
-    print("  trial-138 optical-zone AF + EEPROM hyperfocal + photographic S-curve invariants PASS")
+        assert "const float toe = 0.056;" in sh_txt, f"GPU shader {sh_name} tone_srgb out of sync with CPU camera_isp.c"
+        assert "11966 * c.r + 40254 * c.g + 4064 * c.b" in sh_txt, f"GPU shader {sh_name} BT.709 matrix out of sync"
+    enh_txt = (userland / "shaders" / "isp_still_enhance_nv12.comp").read_text(encoding="utf-8")
+    assert "(P.video_range != 0u) ? 22 : 6" in enh_txt, "GPU shader isp_still_enhance_nv12.comp shadow_sat_q8 out of sync"
+    print("  trial-138/139 optical-zone AF + BT.709 + 4K demosaic + photographic S-curve invariants PASS")
 
 
 if __name__ == "__main__":

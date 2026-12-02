@@ -86,11 +86,11 @@ vec3 sample_lsc(float u, float v) {
 
 float tone_srgb(float x, float drc) {
     float v = clamp(x, 0.0, 1.0);
-    const float toe = 0.0085;
+    const float toe = 0.056;
     float vt = (v * v / (v + toe)) * (1.0 + toe);
     float vd = (drc * vt) / (1.0 + (drc - 1.0) * vt);
     float s = (vd <= 0.0031308) ? (12.92 * vd) : (1.055 * pow(vd, 1.0 / 2.4) - 0.055);
-    s = s + 0.22 * s * (1.0 - s) * (2.0 * s - 1.0);
+    s = s + 0.48 * (1.0 - s) * (1.0 - s) * s * (2.0 * s - 1.0);
     return clamp(s, 0.0, 1.0);
 }
 
@@ -200,7 +200,7 @@ ivec3 eval_still_pixel(uint ox, uint oy) {
 
 int rgb_to_y(ivec3 c, bool vr) {
     if (vr) {
-        return clamp((16829 * c.r + 33039 * c.g + 6416 * c.b + (16 << 16) + 32768) >> 16, 0, 255);
+        return clamp((11966 * c.r + 40254 * c.g + 4064 * c.b + (16 << 16) + 32768) >> 16, 0, 255);
     }
     return clamp((19595 * c.r + 38470 * c.g + 7471 * c.b + 32768) >> 16, 0, 255);
 }
@@ -208,8 +208,8 @@ int rgb_to_y(ivec3 c, bool vr) {
 ivec2 rgb4_to_uv(ivec3 s, bool vr) {
     int cb, cr;
     if (vr) {
-        cb = (-9714 * s.r - 19070 * s.g + 28784 * s.b + (128 << 18) + (1 << 17) - 1) >> 18;
-        cr = (28784 * s.r - 24103 * s.g - 4681 * s.b + (128 << 18) + (1 << 17) - 1) >> 18;
+        cb = (-6596 * s.r - 22188 * s.g + 28784 * s.b + (128 << 18) + (1 << 17) - 1) >> 18;
+        cr = (28784 * s.r - 26144 * s.g - 2640 * s.b + (128 << 18) + (1 << 17) - 1) >> 18;
     } else {
         cb = (-11058 * s.r - 21710 * s.g + 32768 * s.b + (128 << 18) + (1 << 17) - 1) >> 18;
         cr = (32768 * s.r - 27439 * s.g - 5329 * s.b + (128 << 18) + (1 << 17) - 1) >> 18;

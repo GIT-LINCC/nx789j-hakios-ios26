@@ -32,7 +32,7 @@
 static void
 tone(struct isp *isp, float drc)
 {
-	const double toe = 0.0085;
+	const double toe = 0.056;
 
 	for (int i = 0; i < 4096; i++) {
 		double v = i >= LUT_WHITE ? 1.0 : (double)i / LUT_WHITE;
@@ -40,7 +40,8 @@ tone(struct isp *isp, float drc)
 		double vd = drc * vt / (1.0 + (drc - 1.0) * vt);
 		double s = vd <= 0.0031308 ? 12.92 * vd : 1.055 * pow(vd, 1.0 / 2.4) - 0.055;
 
-		s = s + 0.22 * s * (1.0 - s) * (2.0 * s - 1.0);
+		/* Shadow-weighted monotonic S-curve: deepens true blacks without pushing highlights into clipping. */
+		s = s + 0.48 * (1.0 - s) * (1.0 - s) * s * (2.0 * s - 1.0);
 		if (s < 0.0) {
 			s = 0.0;
 		} else if (s > 1.0) {
@@ -95,7 +96,8 @@ float
 isp_sharpness(const struct redwood_camera_frame *f, const uint8_t *raw, float x0, float y0, float x1, float y1, float *level)
 {
 	enum { MAX_BLOCKS = 512 };
-	uint32_t block = (f->gain_unity > 0 && f->gain >= 8u * f->gain_unity) ? 4u : 2u;
+	/* Keep fine 2x2-cell (4x4 sensor px) resolution up to 24x gain so indoor 60/120fps AF resolves small text. */
+	uint32_t block = (f->gain_unity > 0 && f->gain >= 24u * f->gain_unity) ? 4u : 2u;
 	uint32_t cells_w = f->width / 2, cells_h = f->height / 2;
 	uint32_t cx0 = (uint32_t)(x0 * cells_w), cx1 = (uint32_t)(x1 * cells_w), cy0 = (uint32_t)(y0 * cells_h),
 	    cy1 = (uint32_t)(y1 * cells_h);
@@ -109,8 +111,8 @@ isp_sharpness(const struct redwood_camera_frame *f, const uint8_t *raw, float x0
 	cy1 = cy1 > cells_h ? cells_h : cy1;
 	blocks_w = cx1 > cx0 ? (cx1 - cx0) / block : 0;
 	blocks_w = blocks_w > MAX_BLOCKS ? MAX_BLOCKS : blocks_w;
-	/* On 12.5MP frames (cells_h=1536), stride block rows by 2x to keep AF metric < 1.5 ms/frame. */
-	uint32_t row_step = (cy1 > cy0 && (cy1 - cy0) > 400u) ? (block * 2u) : block;
+	/* Scan every block row on 4K Mode 4 (cells_h=1080, 40% ROI=432 <= 600); stride 2x only on 12.5MP stills. */
+	uint32_t row_step = (cy1 > cy0 && (cy1 - cy0) > 600u) ? (block * 2u) : block;
 	float inv_g = 1.0f / (2.0f * (float)block * (float)block);
 	float gain_x = (f->gain_unity > 0 && f->gain > 0) ? ((float)f->gain / (float)f->gain_unity) : 1.0f;
 	if (gain_x < 1.0f) gain_x = 1.0f;
@@ -171,6 +173,8 @@ isp_measure(const struct isp *isp, const struct redwood_camera_frame *f, const u
 {
 	uint32_t cells_w = f->width / 2, cells_h = f->height / 2;
 	double sum[3] = { 0, 0, 0 }, grey[2] = { 0, 0 }, neutral[2] = { 0, 0 }, logs = 0, log_w = 0;
+	double grey_w = 0, neutral_w = 0, dim_grey[2] = { 0, 0 }, dim_w = 0;
+	uint32_t dim_cells = 0;
 	float gains[3] = { 1, 1, 1 };
 	int r, b;
 
@@ -214,22 +218,34 @@ isp_measure(const struct isp *isp, const struct redwood_camera_frame *f, const u
 			/* the brightest colour, white balanced: a bluish screen reaches white in blue first */
 			float top = isp != NULL ? fmaxf(cg, fmaxf(cr * isp->wb[0], cb * isp->wb[2])) : fmaxf(cg, fmaxf(cr, cb));
 			/*
-			 * Sample AWB over the central 80% where LSC channel ratios are uniform (avoids corner
-			 * red-shading asymmetry biasing neutral grey warm), excluding clipped/dark cells.
+			 * Luminance-weighted central-80% AWB: include non-clipped bright diffuse whites (<90% full scale)
+			 * and weight by green luminance (capped at 512) so genuine illuminated white surfaces (desk, wall,
+			 * paper, keyboard) anchor room white balance instead of dim dark-gray shadows/monitors.
 			 */
 			bool in_awb_roi = !use_awb_roi || (u_pos >= 0.10f && u_pos <= 0.90f && v_pos >= 0.10f && v_pos <= 0.90f);
-			if (in_awb_roi && top_v < (int)(WHITE - f->black) * 9 / 10 && g >= 24) {
-				grey[0] += cr / cg;
-				grey[1] += cb / cg;
-				s->grey_cells++;
-				if (isp != NULL) {
-					float wr = cr * isp->wb[0] / cg, wb = cb * isp->wb[2] / cg;
+			if (in_awb_roi && top_v < (int)(WHITE - f->black) * 9 / 10 && g >= 16) {
+				double cgc = cg < 512.0f ? (double)cg : 512.0;
+				double gw = cgc * cgc;
+				if (g >= 48) {
+					grey[0] += gw * ((double)cr / (double)cg);
+					grey[1] += gw * ((double)cb / (double)cg);
+					grey_w += gw;
+					s->grey_cells++;
+					if (isp != NULL) {
+						float wr = cr * isp->wb[0] / cg, wb = cb * isp->wb[2] / cg;
 
-					if (wr > 0.75f && wr < 1.33f && wb > 0.75f && wb < 1.33f) {
-						neutral[0] += cr / cg;
-						neutral[1] += cb / cg;
-						s->neutral_cells++;
+						if (wr > 0.78f && wr < 1.28f && wb > 0.78f && wb < 1.28f) {
+							neutral[0] += gw * ((double)cr / (double)cg);
+							neutral[1] += gw * ((double)cb / (double)cg);
+							neutral_w += gw;
+							s->neutral_cells++;
+						}
 					}
+				} else {
+					dim_grey[0] += gw * ((double)cr / (double)cg);
+					dim_grey[1] += gw * ((double)cb / (double)cg);
+					dim_w += gw;
+					dim_cells++;
 				}
 			}
 			s->hist[top >= 1008 ? 63 : (int)top >> 4]++;
@@ -240,13 +256,20 @@ isp_measure(const struct isp *isp, const struct redwood_camera_frame *f, const u
 		s->mean[c] = s->cells ? sum[c] / s->cells : 0;
 	}
 	s->key = log_w > 0 ? exp(logs / log_w) : 0;
-	for (int c = 0; c < 2; c++) {
-		s->grey[c] = s->grey_cells ? grey[c] / s->grey_cells : 0;
-		s->neutral[c] = s->neutral_cells ? neutral[c] / s->neutral_cells : 0;
+	if (s->grey_cells * 16 < s->cells && dim_cells > 0) {
+		grey[0] += dim_grey[0];
+		grey[1] += dim_grey[1];
+		grey_w += dim_w;
+		s->grey_cells += dim_cells;
 	}
+	for (int c = 0; c < 2; c++) {
+		s->grey[c] = grey_w > 0 ? grey[c] / grey_w : 0;
+		s->neutral[c] = neutral_w > 0 ? neutral[c] / neutral_w : 0;
+	}
+	/* Track 99.5th percentile highlight so small white display text & speculars stay unclipped. */
 	for (int i = 63, above = 0; i >= 0; i--) {
 		above += s->hist[i];
-		if (above * 100 >= (int)s->cells) {
+		if (above * 200 >= (int)s->cells) {
 			s->bright = i * 16 + 8;
 			break;
 		}
@@ -271,9 +294,9 @@ isp_ae(struct isp *isp, const struct redwood_camera_frame *f, const struct isp_s
 		return false;
 	}
 	double now = (double)f->exposure_lines * f->gain / f->gain_unity * isp->digital, ratio, want;
-	/* Balanced smartphone AE target (13.5% linear key): matches stock Android indoor metering (~ISO 800
-	 * instead of overexposing mixed-light rooms by +1 EV into noisy ISO 1600 & blown monitor highlights). */
-	double white = WHITE - f->black, target = 0.135 * white * isp->bias, mean = s->key * isp->digital > 0.5 ? s->key * isp->digital : 0.5;
+	/* Flagship smartphone AE target (16.5% linear key + 99.5% highlight guard at 85% white):
+	 * keeps bright display text & white surfaces crisp/unclipped while holding rich indoor contrast. */
+	double white = WHITE - f->black, target = 0.165 * white * isp->bias, mean = s->key * isp->digital > 0.5 ? s->key * isp->digital : 0.5;
 	double bright = s->bright * isp->digital;
 	uint32_t def_longest = (f->frame_lines_min * 3u) / 2u; /* 20 fps low-light floor (avoids choppy 15fps blur) */
 	if (def_longest > f->frame_lines_max) {
@@ -284,20 +307,20 @@ isp_ae(struct isp *isp, const struct redwood_camera_frame *f, const struct isp_s
 	double digital = 1, drc;
 
 	/*
-	 * Moderated ADRC: preserve highlights without lifting dark indoor shadows into gray haze.
-	 * Cap max_drc at 1.45 in bright daylight and taper smoothly to 1.0 at high ISO (>6x) or dim scenes.
+	 * Tightly bounded ADRC: avoid lifting true blacks into gray haze (1.32 in bright light,
+	 * tapering smoothly to 1.05 at high ISO >6x, and 1.0 only in true dark).
 	 */
 	double cur_gain = (double)f->gain / (double)f->gain_unity * (isp->digital > 0.0f ? (double)isp->digital : 1.0);
-	double max_drc = 1.45;
+	double max_drc = 1.32;
 	if (cur_gain > 6.0) {
 		double tg = (cur_gain - 6.0) / 12.0;
 		if (tg > 1.0) {
 			tg = 1.0;
 		}
-		max_drc = 1.45 - tg * 0.45;
+		max_drc = 1.32 - tg * 0.27;
 	}
-	if (s->key < 32.0) {
-		double td = (s->key - 12.0) / 20.0;
+	if (s->key < 24.0) {
+		double td = (s->key - 10.0) / 14.0;
 		if (td < 0.0) {
 			td = 0.0;
 		}
@@ -315,26 +338,30 @@ isp_ae(struct isp *isp, const struct redwood_camera_frame *f, const struct isp_s
 	if (fabs(next_drc - isp->drc) > 0.01 * isp->drc) {
 		tone(isp, (float)next_drc);
 	}
-	if (isp_ae_pending(isp, f)) {
+	if (isp->ae_wait > 0 && (f->exposure_lines != isp->asked_lines || f->gain != isp->asked_gain)) {
 		isp->ae_wait--;
-		return false;                   /* (the last change not in the frames yet) */
+		return false;                   /* (the last change not echoed by kernel yet) */
 	}
 	isp->ae_wait = 0;
+	if (isp->ae_settle > 0) {
+		isp->ae_settle--;
+		return false;                   /* (waiting for rolling-shutter integration/readout of new exposure) */
+	}
 	/* (the measured levels are the sensor's: digital gain is applied to the picture only) */
 	ratio = target / mean;
 	if (bright * ratio > 0.85 * white && bright > 0) {
 		double hi_r = 0.85 * white / bright;
-		double min_r = target / mean * 0.38;
+		double min_r = target / mean * 0.44;
 		ratio = hi_r > min_r ? hi_r : min_r;
 	}
 	bool cold_ae = isp->ae_steps < 4u;
-	double r_min = cold_ae ? 0.125 : 0.25;
-	double r_max = cold_ae ? 8.0 : 4.0;
+	double r_min = cold_ae ? 0.16 : 0.25;
+	double r_max = cold_ae ? 4.5 : 4.0;
 	ratio = ratio < r_min ? r_min : ratio > r_max ? r_max : ratio;
 	if (ratio > 0.94 && ratio < 1.06) {
 		return false;
 	}
-	double damp = cold_ae ? 0.90 : ((ratio < 0.5 || ratio > 2.0) ? 0.85 : 0.7);
+	double damp = cold_ae ? 0.78 : ((ratio < 0.5 || ratio > 2.0) ? 0.82 : 0.7);
 	isp->ae_steps++;
 	double max_analog = (double)f->gain_max / (double)f->gain_unity;
 	/* Hold smooth 30 fps indoors up to 16x analog gain (~ISO 1600) before extending shutter to 1/20s,
@@ -372,6 +399,7 @@ isp_ae(struct isp *isp, const struct redwood_camera_frame *f, const struct isp_s
 	isp->asked_gain = gain;
 	isp->asked_frame_lines = frame_lines;
 	isp->ae_wait = ISP_AE_READBACK_FRAMES;
+	isp->ae_settle = 1u;
 	memset(c, 0, sizeof(*c));
 	c->command = REDWOOD_CAMERA_EXPOSURE;
 	c->a = lines;
@@ -470,13 +498,13 @@ isp_awb(struct isp *isp, const struct isp_stats *s)
 		float r_line = 1 / expf(logf(t->ref[i][0]) + u * (logf(t->ref[i + 1][0]) - logf(t->ref[i][0])));
 		float b_line = 1 / expf(logf(t->ref[i][1]) + u * (logf(t->ref[i + 1][1]) - logf(t->ref[i][1])));
 		float dist = sqrtf(dist_sq > 0.0f ? dist_sq : 0.0f);
-		float pull = 0.30f;
-		if (dist > 0.18f) {
-			float over = (dist - 0.18f) / 0.25f;
+		float pull = 0.12f;
+		if (dist > 0.22f) {
+			float over = (dist - 0.22f) / 0.25f;
 			if (over > 1.0f) {
 				over = 1.0f;
 			}
-			pull = 0.30f + over * 0.55f;
+			pull = 0.12f + over * 0.68f;
 		}
 		r = expf(logf(r) * (1.0f - pull) + logf(r_line) * pull);
 		b = expf(logf(b) * (1.0f - pull) + logf(b_line) * pull);
@@ -989,18 +1017,17 @@ thread_cell_lines(const struct isp *isp, const struct redwood_camera_frame *f, u
 }
 
 /*
- * Two lines of 8-bit R, G, B as NV12 (BT.601's matrix, which CoreVideo's 420f and 420v and
- * tools/camraw.py take): each pixel's Y (y1 NULL: the second line has none, the picture's last of an
- * odd height), each 2x2's Cb and Cr from the sum of its four. The coefficients in 1/65536ths, video
- * range's scaled to its 219 steps of luma (16 to 235) and 224 of chroma (16 to 240); every value
- * rounded to the nearest step, so that the primaries come back within one step of 0 and 255 (red's and
- * blue's cannot be exact: no 8-bit Y, Cb, Cr is both).
+ * Two lines of 8-bit R, G, B as NV12:
+ *   - video_range == false ('420f' stills): ITU-R BT.601 full-range (0..255 luma & chroma) matching JPEG/HEIC.
+ *   - video_range == true  ('420v' video/preview): ITU-R BT.709 TV-range (16..235 luma, 16..240 chroma)
+ *     matching CoreVideo ITU_R_709_2 attachments and VideoToolbox/AVAssetWriter BT.709 MOV tagging.
+ * Coefficients are in 1/65536ths, with exact zero-sum chroma rows so neutral greys map bit-exact to Cb=Cr=128.
  */
 static void
 nv12_pair(const uint8_t *rgb0, const uint8_t *rgb1, uint32_t width, uint8_t *y0, uint8_t *y1, uint8_t *uv, bool video_range)
 {
-	static const int32_t full[9] = { 19595, 38470, 7471, -11058, -21710, 32768, 32768, -27439, -5329 };
-	static const int32_t video[9] = { 16829, 33039, 6416, -9714, -19070, 28784, 28784, -24103, -4681 };
+	static const int32_t full[9]  = { 19595, 38470, 7471, -11058, -21710, 32768, 32768, -27439, -5329 };
+	static const int32_t video[9] = { 11966, 40254, 4064,  -6596, -22188, 28784, 28784, -26144, -2640 };
 	const int32_t *k = video_range ? video : full;
 	int32_t oy = (video_range ? 16 << 16 : 0) + (1 << 15);
 
@@ -1187,6 +1214,376 @@ sharpen_y_row(uint8_t *y, uint32_t width, bool video_range)
 	}
 }
 
+static void cfa(uint32_t bayer, int colour[4]);
+
+/* Unpack one RAW10 sensor row into padded uint16_t buf[0..f->width+7] with Bayer-phase-preserving mirror borders. */
+static void
+unpack_raw10_row_pad(const struct redwood_camera_frame *f, const uint8_t *raw, int sy, uint16_t *buf)
+{
+	int h = (int)f->height;
+	uint32_t w = f->width;
+	int blk = (int)f->black;
+
+	if (sy < 0) {
+		sy = h > 1 ? 1 : 0;
+	} else if (sy >= h) {
+		sy = h > 1 ? h - 2 : 0;
+	}
+	const uint8_t *line = raw + (size_t)sy * f->stride;
+	uint16_t *dst = buf + 2;
+	uint32_t x = 0;
+
+	for (; x + 4u <= w; x += 4u) {
+		const uint8_t *g = line + (size_t)(x >> 2) * 5u;
+		uint8_t lsb = g[4];
+		int v0 = (((int)g[0] << 2) | (lsb & 3)) - blk;
+		int v1 = (((int)g[1] << 2) | ((lsb >> 2) & 3)) - blk;
+		int v2 = (((int)g[2] << 2) | ((lsb >> 4) & 3)) - blk;
+		int v3 = (((int)g[3] << 2) | ((lsb >> 6) & 3)) - blk;
+
+		dst[x + 0u] = (uint16_t)(v0 > 0 ? v0 : 0);
+		dst[x + 1u] = (uint16_t)(v1 > 0 ? v1 : 0);
+		dst[x + 2u] = (uint16_t)(v2 > 0 ? v2 : 0);
+		dst[x + 3u] = (uint16_t)(v3 > 0 ? v3 : 0);
+	}
+	for (; x < w; x++) {
+		const uint8_t *g = line + (size_t)(x >> 2) * 5u;
+		unsigned lane = x & 3u;
+		int v = (((int)g[lane] << 2) | ((g[4] >> (lane * 2u)) & 3)) - blk;
+
+		dst[x] = (uint16_t)(v > 0 ? v : 0);
+	}
+	/* Mirror borders by 2 pixels so x=-1 has identical Bayer color phase to x=+1, and x=w matches x=w-2. */
+	buf[1] = w > 1u ? dst[1] : dst[0];
+	buf[0] = dst[0];
+	dst[w] = w > 1u ? dst[w - 2u] : dst[w - 1u];
+	dst[w + 1u] = dst[w - 1u];
+	dst[w + 2u] = dst[w];
+	dst[w + 3u] = dst[w + 1u];
+	dst[w + 4u] = dst[w];
+	dst[w + 5u] = dst[w + 1u];
+}
+
+/* Fast 3x3 bilinear Bayer demosaic + LSC + CCM + tone LUT for full-resolution 4K video rows. */
+static void
+demosaic3x3_row(const struct isp *isp, const struct redwood_camera_frame *f,
+    const uint16_t *r0, const uint16_t *r1, const uint16_t *r2,
+    uint32_t sy, uint32_t sx0, uint32_t sw, const int colour[4], const struct pipe *p, uint8_t *rgb)
+{
+	int c_even = colour[(sy & 1u) * 2u + 0u];
+	int c_odd = colour[(sy & 1u) * 2u + 1u];
+	bool even_is_g = (c_even == 1);
+	bool row_has_r = (c_even == 0 || c_odd == 0);
+	float row_lsc[3][LSC_W];
+	float gx_scale = f->width > 1u ? (float)(LSC_W - 1) / (float)(f->width - 1u) : 0.0f;
+
+	if (isp->lsc.on) {
+		float gy = f->height > 1u ? (float)sy / (float)(f->height - 1u) * (LSC_H - 1) : 0.0f;
+		int ly = (int)gy;
+		if (ly > LSC_H - 2) {
+			ly = LSC_H - 2;
+		}
+		float fy = gy - (float)ly;
+		for (int c = 0; c < 3; c++) {
+			for (int lx = 0; lx < LSC_W; lx++) {
+				row_lsc[c][lx] = isp->lsc.gain[c][ly][lx] * (1.0f - fy) +
+				    isp->lsc.gain[c][ly + 1][lx] * fy;
+			}
+		}
+	}
+
+	uint32_t x = 0;
+#if CAM_ISP_NEON
+	if ((sx0 & 1u) == 0u && sx0 + sw <= f->width) {
+		float32x4_t m00 = vdupq_n_f32(p->m[0][0]), m01 = vdupq_n_f32(p->m[0][1]), m02 = vdupq_n_f32(p->m[0][2]);
+		float32x4_t m10 = vdupq_n_f32(p->m[1][0]), m11 = vdupq_n_f32(p->m[1][1]), m12 = vdupq_n_f32(p->m[1][2]);
+		float32x4_t m20 = vdupq_n_f32(p->m[2][0]), m21 = vdupq_n_f32(p->m[2][1]), m22 = vdupq_n_f32(p->m[2][2]);
+		float32x4_t vhalf = vdupq_n_f32(0.5f);
+		int32x4_t vzero = vdupq_n_s32(0), vmax = vdupq_n_s32(4095);
+
+		for (; x + 8u <= sw; x += 8u) {
+			uint32_t sx = sx0 + x;
+			const uint16_t *p0 = r0 + sx;
+			const uint16_t *p1 = r1 + sx;
+			const uint16_t *p2 = r2 + sx;
+
+			uint16x4x2_t c1 = vld2_u16(p1);
+			uint16x4_t e_c = c1.val[0], o_c = c1.val[1];
+			uint16x4_t e_l = vld2_u16(p1 - 1).val[0];
+			uint16x4_t o_r = vld2_u16(p1 + 2).val[0];
+
+			uint16x4x2_t c0 = vld2_u16(p0);
+			uint16x4x2_t c2 = vld2_u16(p2);
+			uint16x4_t tb_e = vadd_u16(c0.val[0], c2.val[0]);
+			uint16x4_t tb_o = vadd_u16(c0.val[1], c2.val[1]);
+
+			uint16x4_t h_e, g_e, v_e, h_o, g_o, v_o;
+			if (!even_is_g) {
+				uint16x4_t tb_el = vadd_u16(vld2_u16(p0 - 1).val[0], vld2_u16(p2 - 1).val[0]);
+				h_e = e_c;
+				g_e = vrshr_n_u16(vadd_u16(vadd_u16(e_l, o_c), tb_e), 2);
+				v_e = vrshr_n_u16(vadd_u16(tb_el, tb_o), 2);
+				h_o = vrshr_n_u16(vadd_u16(e_c, o_r), 1);
+				g_o = o_c;
+				v_o = vrshr_n_u16(tb_o, 1);
+			} else {
+				uint16x4_t tb_or = vadd_u16(vld2_u16(p0 + 2).val[0], vld2_u16(p2 + 2).val[0]);
+				h_e = vrshr_n_u16(vadd_u16(e_l, o_c), 1);
+				g_e = e_c;
+				v_e = vrshr_n_u16(tb_e, 1);
+				h_o = o_c;
+				g_o = vrshr_n_u16(vadd_u16(vadd_u16(e_c, o_r), tb_o), 2);
+				v_o = vrshr_n_u16(vadd_u16(tb_e, tb_or), 2);
+			}
+
+			float32x4_t vr_e = vcvtq_f32_u32(vmovl_u16(row_has_r ? h_e : v_e));
+			float32x4_t vg_e = vcvtq_f32_u32(vmovl_u16(g_e));
+			float32x4_t vb_e = vcvtq_f32_u32(vmovl_u16(row_has_r ? v_e : h_e));
+			float32x4_t vr_o = vcvtq_f32_u32(vmovl_u16(row_has_r ? h_o : v_o));
+			float32x4_t vg_o = vcvtq_f32_u32(vmovl_u16(g_o));
+			float32x4_t vb_o = vcvtq_f32_u32(vmovl_u16(row_has_r ? v_o : h_o));
+
+			if (isp->lsc.on) {
+				float gx0 = (float)sx * gx_scale;
+				float gx7 = gx0 + 7.0f * gx_scale;
+				int lx0 = (int)gx0;
+				int lx7 = (int)gx7;
+				if (lx0 > LSC_W - 2) lx0 = LSC_W - 2;
+				if (lx7 > LSC_W - 2) lx7 = LSC_W - 2;
+				if (lx0 == lx7) {
+					/* Fast path (~96% of 4K iterations): all 8 pixels lie inside one linear LSC segment */
+					static const float k_e[4] = { 0.0f, 2.0f, 4.0f, 6.0f };
+					static const float k_o[4] = { 1.0f, 3.0f, 5.0f, 7.0f };
+					float32x4_t ve = vld1q_f32(k_e), vo = vld1q_f32(k_o);
+					float fx0 = gx0 - (float)lx0;
+					float dr = (row_lsc[0][lx0 + 1] - row_lsc[0][lx0]) * gx_scale;
+					float dg = (row_lsc[1][lx0 + 1] - row_lsc[1][lx0]) * gx_scale;
+					float db = (row_lsc[2][lx0 + 1] - row_lsc[2][lx0]) * gx_scale;
+					float r0g = row_lsc[0][lx0] + (row_lsc[0][lx0 + 1] - row_lsc[0][lx0]) * fx0;
+					float g0g = row_lsc[1][lx0] + (row_lsc[1][lx0 + 1] - row_lsc[1][lx0]) * fx0;
+					float b0g = row_lsc[2][lx0] + (row_lsc[2][lx0 + 1] - row_lsc[2][lx0]) * fx0;
+					vr_e = vmulq_f32(vr_e, vfmaq_n_f32(vdupq_n_f32(r0g), ve, dr));
+					vg_e = vmulq_f32(vg_e, vfmaq_n_f32(vdupq_n_f32(g0g), ve, dg));
+					vb_e = vmulq_f32(vb_e, vfmaq_n_f32(vdupq_n_f32(b0g), ve, db));
+					vr_o = vmulq_f32(vr_o, vfmaq_n_f32(vdupq_n_f32(r0g), vo, dr));
+					vg_o = vmulq_f32(vg_o, vfmaq_n_f32(vdupq_n_f32(g0g), vo, dg));
+					vb_o = vmulq_f32(vb_o, vfmaq_n_f32(vdupq_n_f32(b0g), vo, db));
+				} else {
+					float gr_e[4], gg_e[4], gb_e[4], gr_o[4], gg_o[4], gb_o[4];
+					for (int k = 0; k < 4; k++) {
+						float gxe = gx0 + (float)(k * 2) * gx_scale;
+						int lxe = (int)gxe;
+						if (lxe > LSC_W - 2) lxe = LSC_W - 2;
+						float fxe = gxe - (float)lxe;
+						gr_e[k] = row_lsc[0][lxe] + (row_lsc[0][lxe + 1] - row_lsc[0][lxe]) * fxe;
+						gg_e[k] = row_lsc[1][lxe] + (row_lsc[1][lxe + 1] - row_lsc[1][lxe]) * fxe;
+						gb_e[k] = row_lsc[2][lxe] + (row_lsc[2][lxe + 1] - row_lsc[2][lxe]) * fxe;
+
+						float gxo = gxe + gx_scale;
+						int lxo = (int)gxo;
+						if (lxo > LSC_W - 2) lxo = LSC_W - 2;
+						float fxo = gxo - (float)lxo;
+						gr_o[k] = row_lsc[0][lxo] + (row_lsc[0][lxo + 1] - row_lsc[0][lxo]) * fxo;
+						gg_o[k] = row_lsc[1][lxo] + (row_lsc[1][lxo + 1] - row_lsc[1][lxo]) * fxo;
+						gb_o[k] = row_lsc[2][lxo] + (row_lsc[2][lxo + 1] - row_lsc[2][lxo]) * fxo;
+					}
+					vr_e = vmulq_f32(vr_e, vld1q_f32(gr_e));
+					vg_e = vmulq_f32(vg_e, vld1q_f32(gg_e));
+					vb_e = vmulq_f32(vb_e, vld1q_f32(gb_e));
+					vr_o = vmulq_f32(vr_o, vld1q_f32(gr_o));
+					vg_o = vmulq_f32(vg_o, vld1q_f32(gg_o));
+					vb_o = vmulq_f32(vb_o, vld1q_f32(gb_o));
+				}
+			}
+
+			int32_t tr_e[4], tg_e[4], tb_e_i[4], tr_o[4], tg_o[4], tb_o_i[4];
+			vst1q_s32(tr_e,   vminq_s32(vmaxq_s32(vcvtq_s32_f32(vaddq_f32(vfmaq_f32(vfmaq_f32(vmulq_f32(vr_e, m00), vg_e, m01), vb_e, m02), vhalf)), vzero), vmax));
+			vst1q_s32(tg_e,   vminq_s32(vmaxq_s32(vcvtq_s32_f32(vaddq_f32(vfmaq_f32(vfmaq_f32(vmulq_f32(vr_e, m10), vg_e, m11), vb_e, m12), vhalf)), vzero), vmax));
+			vst1q_s32(tb_e_i, vminq_s32(vmaxq_s32(vcvtq_s32_f32(vaddq_f32(vfmaq_f32(vfmaq_f32(vmulq_f32(vr_e, m20), vg_e, m21), vb_e, m22), vhalf)), vzero), vmax));
+			vst1q_s32(tr_o,   vminq_s32(vmaxq_s32(vcvtq_s32_f32(vaddq_f32(vfmaq_f32(vfmaq_f32(vmulq_f32(vr_o, m00), vg_o, m01), vb_o, m02), vhalf)), vzero), vmax));
+			vst1q_s32(tg_o,   vminq_s32(vmaxq_s32(vcvtq_s32_f32(vaddq_f32(vfmaq_f32(vfmaq_f32(vmulq_f32(vr_o, m10), vg_o, m11), vb_o, m12), vhalf)), vzero), vmax));
+			vst1q_s32(tb_o_i, vminq_s32(vmaxq_s32(vcvtq_s32_f32(vaddq_f32(vfmaq_f32(vfmaq_f32(vmulq_f32(vr_o, m20), vg_o, m21), vb_o, m22), vhalf)), vzero), vmax));
+
+			for (int k = 0; k < 4; k++) {
+				uint8_t *d = rgb + 3u * (x + (uint32_t)(k * 2));
+				d[0] = isp->gamma[tr_e[k]]; d[1] = isp->gamma[tg_e[k]]; d[2] = isp->gamma[tb_e_i[k]];
+				d[3] = isp->gamma[tr_o[k]]; d[4] = isp->gamma[tg_o[k]]; d[5] = isp->gamma[tb_o_i[k]];
+			}
+		}
+	}
+#endif
+	for (; x < sw; x++) {
+		uint32_t sx = sx0 + x;
+		bool is_g = ((sx & 1u) == 0u) ? even_is_g : !even_is_g;
+		int hv, gv, vv;
+
+		if (!is_g) {
+			hv = (int)r1[sx];
+			gv = ((int)r1[(int)sx - 1] + (int)r1[sx + 1u] + (int)r0[sx] + (int)r2[sx] + 2) >> 2;
+			vv = ((int)r0[(int)sx - 1] + (int)r0[sx + 1u] + (int)r2[(int)sx - 1] + (int)r2[sx + 1u] + 2) >> 2;
+		} else {
+			hv = ((int)r1[(int)sx - 1] + (int)r1[sx + 1u] + 1) >> 1;
+			gv = (int)r1[sx];
+			vv = ((int)r0[sx] + (int)r2[sx] + 1) >> 1;
+		}
+		float rf = (float)(row_has_r ? hv : vv);
+		float gf = (float)gv;
+		float bf = (float)(row_has_r ? vv : hv);
+		if (isp->lsc.on) {
+			float gx = (float)sx * gx_scale;
+			int lx = (int)gx;
+			if (lx > LSC_W - 2) lx = LSC_W - 2;
+			float fx = gx - (float)lx;
+			rf *= row_lsc[0][lx] + (row_lsc[0][lx + 1] - row_lsc[0][lx]) * fx;
+			gf *= row_lsc[1][lx] + (row_lsc[1][lx + 1] - row_lsc[1][lx]) * fx;
+			bf *= row_lsc[2][lx] + (row_lsc[2][lx + 1] - row_lsc[2][lx]) * fx;
+		}
+		pixel(isp, p, rf, gf, bf, rgb + 3u * x);
+	}
+}
+
+/* Full-sensor-resolution 3x3 bilinear Bayer demosaic -> NV12 for 4K video (eliminates 2x2 cell doubling). */
+static bool
+render_fast_demosaic_nv12(const struct isp *isp, const struct redwood_camera_frame *f, const uint8_t *raw,
+    uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height,
+    uint32_t first_row, uint32_t end_row, bool video_range, uint8_t line[2][3 * 8192])
+{
+	uint32_t x0, y0, cw, ch;
+	crop(isp, f, width, height, &x0, &y0, &cw, &ch);
+	uint32_t sx0 = x0 * 2u, sy0 = y0 * 2u, sw = cw * 2u, sh = ch * 2u;
+
+	if (sw < width || sh < height || sx0 + sw > f->width || sy0 + sh > f->height) {
+		return false;
+	}
+	size_t raw_row_u16 = (size_t)f->width + 8u;
+	bool exact_1to1 = (sw == width && sh == height);
+	uint16_t *raw_mem = malloc(3u * raw_row_u16 * sizeof(uint16_t));
+	uint8_t *src_mem = exact_1to1 ? NULL : malloc(2u * 3u * (size_t)sw);
+	if (raw_mem == NULL || (!exact_1to1 && src_mem == NULL)) {
+		free(raw_mem);
+		free(src_mem);
+		return false;
+	}
+
+	uint16_t *raw_slot[3] = { raw_mem, raw_mem + raw_row_u16, raw_mem + 2u * raw_row_u16 };
+	int32_t raw_sy[3] = { -100, -100, -100 };
+	uint8_t *src_rgb[2] = { src_mem, src_mem != NULL ? src_mem + 3u * (size_t)sw : NULL };
+	int32_t src_sy[2] = { -1, -1 };
+	int colour[4];
+	struct pipe p;
+
+	cfa(f->bayer, colour);
+	pipe_init(isp, &p, f->black);
+
+	for (uint32_t row = first_row & ~1u; row < end_row && row < height; row += 2u) {
+		bool second = row + 1u < height;
+		uint8_t *y0p = y + (size_t)row * y_stride;
+		uint8_t *y1p = second ? y + (size_t)(row + 1u) * y_stride : NULL;
+
+		for (int l = 0; l < 2; l++) {
+			uint32_t r_idx = l ? (second ? row + 1u : row) : row;
+			if (exact_1to1) {
+				int target_sy = (int)(sy0 + r_idx);
+				const uint16_t *r3[3];
+				for (int dy = -1; dy <= 1; dy++) {
+					int want = target_sy + dy;
+					int found = -1;
+					for (int k = 0; k < 3; k++) {
+						if (raw_sy[k] == want) {
+							found = k;
+							break;
+						}
+					}
+					if (found < 0) {
+						found = 0;
+						for (int k = 0; k < 3; k++) {
+							if (raw_sy[k] < target_sy - 1 || raw_sy[k] > target_sy + 1) {
+								found = k;
+								break;
+							}
+						}
+						unpack_raw10_row_pad(f, raw, want, raw_slot[found]);
+						raw_sy[found] = want;
+					}
+					r3[dy + 1] = raw_slot[found] + 2;
+				}
+				demosaic3x3_row(isp, f, r3[0], r3[1], r3[2], (uint32_t)target_sy, sx0, sw, colour, &p, line[l]);
+			} else {
+				float fy = ((float)r_idx + 0.5f) * (float)sh / (float)height - 0.5f;
+				if (fy < 0.0f) fy = 0.0f;
+				if (fy > (float)(sh - 1u)) fy = (float)(sh - 1u);
+				uint32_t ry0 = (uint32_t)fy;
+				uint32_t ry1 = ry0 + 1u < sh ? ry0 + 1u : ry0;
+				int ty_q8 = (int)((fy - (float)ry0) * 256.0f + 0.5f);
+				const uint8_t *rows_rgb[2];
+
+				for (int m = 0; m < 2; m++) {
+					int target_sy = (int)(sy0 + (m ? ry1 : ry0));
+					int slot = -1;
+					for (int s_i = 0; s_i < 2; s_i++) {
+						if (src_sy[s_i] == target_sy) {
+							slot = s_i;
+							break;
+						}
+					}
+					if (slot < 0) {
+						slot = (src_sy[0] == (int)(sy0 + ry0)) ? 1 : 0;
+						const uint16_t *r3[3];
+						for (int dy = -1; dy <= 1; dy++) {
+							int want = target_sy + dy;
+							int found = -1;
+							for (int k = 0; k < 3; k++) {
+								if (raw_sy[k] == want) {
+									found = k;
+									break;
+								}
+							}
+							if (found < 0) {
+								found = 0;
+								for (int k = 0; k < 3; k++) {
+									if (raw_sy[k] < target_sy - 1 || raw_sy[k] > target_sy + 1) {
+										found = k;
+										break;
+									}
+								}
+								unpack_raw10_row_pad(f, raw, want, raw_slot[found]);
+								raw_sy[found] = want;
+							}
+							r3[dy + 1] = raw_slot[found] + 2;
+						}
+						demosaic3x3_row(isp, f, r3[0], r3[1], r3[2], (uint32_t)target_sy, sx0, sw, colour, &p, src_rgb[slot]);
+						src_sy[slot] = target_sy;
+					}
+					rows_rgb[m] = src_rgb[slot];
+				}
+				const uint8_t *a_row = rows_rgb[0], *b_row = rows_rgb[1];
+				int ity_q8 = 256 - ty_q8;
+				float x_step = (float)sw / (float)width;
+				for (uint32_t x = 0; x < width; x++) {
+					float fx = ((float)x + 0.5f) * x_step - 0.5f;
+					if (fx < 0.0f) fx = 0.0f;
+					if (fx > (float)(sw - 1u)) fx = (float)(sw - 1u);
+					uint32_t rx0 = (uint32_t)fx;
+					uint32_t rx1 = rx0 + 1u < sw ? rx0 + 1u : rx0;
+					int tx_q8 = (int)((fx - (float)rx0) * 256.0f + 0.5f);
+					int itx_q8 = 256 - tx_q8;
+					size_t o0 = (size_t)rx0 * 3u, o1 = (size_t)rx1 * 3u;
+					uint8_t *d = line[l] + (size_t)x * 3u;
+					for (int c = 0; c < 3; c++) {
+						int top_v = (a_row[o0 + c] * itx_q8 + a_row[o1 + c] * tx_q8 + 128) >> 8;
+						int bot_v = (b_row[o0 + c] * itx_q8 + b_row[o1 + c] * tx_q8 + 128) >> 8;
+						d[c] = (uint8_t)((top_v * ity_q8 + bot_v * ty_q8 + 128) >> 8);
+					}
+				}
+			}
+		}
+		nv12_pair(line[0], line[1], width, y0p, y1p, uv + (size_t)(row / 2u) * uv_stride, video_range);
+	}
+	free(src_mem);
+	free(raw_mem);
+	return true;
+}
+
 void
 isp_render_nv12(const struct isp *isp, const struct redwood_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
     uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row, bool video_range)
@@ -1215,6 +1612,16 @@ isp_render_nv12(const struct isp *isp, const struct redwood_camera_frame *f, con
 			}
 		}
 		return;
+	}
+	/* Real 4K optical resolution: when output is >= 3/4 of full sensor width (e.g. 3840x2160 video
+	 * from 3840x2160 or 4096x3072 RAW10), run fast 3x3 bilinear Bayer demosaic instead of cell doubling,
+	 * while keeping SecondaryScaler 2160x1216 viewfinder on fast cell bilinear (<3ms) so 4K60 hits full FPS! */
+	if (width >= (f->width * 3u) / 4u && !isp->turned && isp->rotate_deg == 0 &&
+	    f->width >= 4u && f->height >= 4u && f->width <= 8192u) {
+		if (render_fast_demosaic_nv12(isp, f, raw, y, y_stride, uv, uv_stride, width, height,
+		    first_row, end_row, video_range, line)) {
+			return;
+		}
 	}
 	struct cell_lines lines = thread_cell_lines(isp, f, width, height);
 	for (uint32_t row = first_row & ~1u; row < end_row && row < height; row += 2) {
@@ -1671,18 +2078,54 @@ static void
 isp_compute_nr_params(float eff_gain, bool still, int *cth_out, int *yth_out,
     int *dn_q8_out, int *coring_out, int *usm_q8_out)
 {
-	int cth = (int)(10.0f + eff_gain * 2.4f);
-	if (cth < 12) cth = 12;
-	if (cth > 56) cth = 56;
+	if (!still) {
+		/*
+		 * Video / Live Preview NR: 8-core NEON temporal 3DNR runs across ALL video resolutions
+		 * (including 4K60 & 0.5x UW 4K60!), so spatial luma NR stays tight & gentle (yth<=14,
+		 * dn_q8<=88, strictly 3x3) to eliminate waxy smear while 5x5 chroma NR crushes color blotches.
+		 */
+		int cth = (int)(22.0f + eff_gain * 3.0f);
+		if (cth < 24) cth = 24;
+		if (cth > 72) cth = 72;
 
-	int yth = (int)(8.0f + eff_gain * 1.6f);
+		int yth = (int)(7.0f + eff_gain * 0.45f);
+		if (yth < 8) yth = 8;
+		if (yth > 14) yth = 14;
+
+		float t_dn = (eff_gain - 1.5f) / 14.5f;
+		if (t_dn < 0.0f) t_dn = 0.0f;
+		if (t_dn > 1.0f) t_dn = 1.0f;
+		int dn_q8 = (int)(28.0f + t_dn * 60.0f + 0.5f);
+
+		int coring = (int)(2.0f + eff_gain * 0.22f);
+		if (coring < 2) coring = 2;
+		if (coring > 5) coring = 5;
+
+		float t_usm = (eff_gain - 2.0f) / 14.0f;
+		if (t_usm < 0.0f) t_usm = 0.0f;
+		if (t_usm > 1.0f) t_usm = 1.0f;
+		int usm_q8 = (int)(156.0f - t_usm * 56.0f + 0.5f);
+
+		*cth_out = cth;
+		*yth_out = yth;
+		*dn_q8_out = dn_q8;
+		*coring_out = coring;
+		*usm_q8_out = usm_q8;
+		return;
+	}
+
+	int cth = (int)(14.0f + eff_gain * 3.0f);
+	if (cth < 14) cth = 14;
+	if (cth > 64) cth = 64;
+
+	int yth = (int)(9.0f + eff_gain * 1.35f);
 	if (yth < 10) yth = 10;
-	if (yth > 46) yth = 46;
+	if (yth > 38) yth = 38;
 
 	float t_dn = (eff_gain - 1.5f) / 12.5f;
 	if (t_dn < 0.0f) t_dn = 0.0f;
 	if (t_dn > 1.0f) t_dn = 1.0f;
-	int dn_q8 = (int)(48.0f + t_dn * 194.0f + 0.5f);
+	int dn_q8 = (int)(72.0f + t_dn * 176.0f + 0.5f);
 
 	int coring = (int)(3.0f + eff_gain * 0.45f);
 	if (coring < 3) coring = 3;
@@ -1691,9 +2134,7 @@ isp_compute_nr_params(float eff_gain, bool still, int *cth_out, int *yth_out,
 	float t_usm = (eff_gain - 2.0f) / 14.0f;
 	if (t_usm < 0.0f) t_usm = 0.0f;
 	if (t_usm > 1.0f) t_usm = 1.0f;
-	int usm_q8 = still ?
-	    (int)(160.0f - t_usm * 112.0f + 0.5f) :
-	    (int)(148.0f - t_usm * 100.0f + 0.5f);
+	int usm_q8 = (int)(156.0f - t_usm * 104.0f + 0.5f);
 
 	*cth_out = cth;
 	*yth_out = yth;
@@ -1754,6 +2195,11 @@ isp_bilat_usm_y_scalar(const uint8_t *rm2, const uint8_t *rm1, const uint8_t *r0
 		int boost = (excess * usm_q8) / 256;
 		if (boost > 22) boost = 22;
 		else if (boost < -22) boost = -22;
+		if (boost > 0 && dn_y > 176) {
+			int hi_cap = (ymax - dn_y) >> 2;
+			if (hi_cap < 0) hi_cap = 0;
+			if (boost > hi_cap) boost = hi_cap;
+		}
 		out = dn_y + boost;
 	}
 	return (uint8_t)(out < ymin ? ymin : out > ymax ? ymax : out);
@@ -1839,6 +2285,10 @@ isp_usm_s16x8(int16x8_t vc, int16x8_t vep, int16x8_t vblur,
 	int16x8_t boost = vshrq_n_s16(vmulq_s16(ex, v_usm), 8);
 	boost = vmaxq_s16(vminq_s16(boost, vdupq_n_s16(22)), vdupq_n_s16(-22));
 	boost = vandq_s16(boost, vreinterpretq_s16_u16(gt));
+	/* Highlight-attenuated positive USM: prevents white monitor text strokes from blooming/clipping. */
+	uint16x8_t hi_pos = vandq_u16(vcgtq_s16(vdn, vdupq_n_s16(176)), vcgtq_s16(boost, vdupq_n_s16(0)));
+	int16x8_t hi_cap = vshrq_n_s16(vmaxq_s16(vsubq_s16(v_ymax, vdn), vdupq_n_s16(0)), 2);
+	boost = vbslq_s16(hi_pos, vminq_s16(boost, hi_cap), boost);
 
 	int16x8_t vout = vaddq_s16(vdn, boost);
 	return vmaxq_s16(vminq_s16(vout, v_ymax), v_ymin);
@@ -2003,13 +2453,14 @@ isp_enhance_uv_row(const uint8_t *um2, const uint8_t *um1, const uint8_t *u0,
 {
 	int cmin = video_range ? 16 : 0;
 	int cmax = video_range ? 240 : 255;
-	bool do_shadow = eff_gain >= 2.0f && y_row != NULL;
-	int y_floor = video_range ? 18 : 2;
-	int knee_span = (int)(eff_gain * 1.6f);
-	if (knee_span < 8) knee_span = 8;
-	if (knee_span > 46) knee_span = 46;
+	/* Unconditional quadratic shadow chroma neutralization anchors dark blacks to pure neutral (Cb=Cr=128). */
+	bool do_shadow = (y_row != NULL);
+	int y_floor = video_range ? 22 : 6;
+	int knee_span = (int)(28.0f + eff_gain * 1.8f);
+	if (knee_span < 30) knee_span = 30;
+	if (knee_span > 58) knee_span = 58;
 	int shadow_knee = y_floor + knee_span;
-	int min_sat = eff_gain >= 12.0f ? 24 : 48;
+	int min_sat = 0;
 	uint32_t inv_knee2_q16 = (uint32_t)(((256 - min_sat) * 65536 + (knee_span * knee_span) / 2) /
 	    (knee_span * knee_span));
 
@@ -2112,8 +2563,8 @@ isp_enhance_still_nv12(const struct isp *isp, const struct redwood_camera_frame 
 	float eff_gain = isp_eff_gain(isp, f);
 	int cth, yth, dn_q8, coring, usm_q8;
 	isp_compute_nr_params(eff_gain, true, &cth, &yth, &dn_q8, &coring, &usm_q8);
-	bool wide_uv = eff_gain >= 3.0f;
-	bool wide_y = eff_gain >= 6.0f;
+	bool wide_uv = eff_gain >= 2.0f;
+	bool wide_y = eff_gain >= 2.5f;
 
 	/* 1) Wide 5x5 edge-preserving chroma denoise + shadow chroma suppression (reads raw Y before Y pass) */
 	uint32_t cw = width / 2, ch = height / 2;
@@ -2179,10 +2630,11 @@ isp_enhance_still_nv12(const struct isp *isp, const struct redwood_camera_frame 
 
 /* ---- motion-adaptive temporal + spatial preview/video/Slo-Mo NV12 NR ----------------------------------- */
 
-/* Cap full temporal history buffers at 1440p (~3.68 MP: covers Photo viewfinder, 1080p30/60/120 Slo-Mo,
- * and 4K SecondaryScaler 2160x1216). 4K PrimaryScaler (3840x2160) runs spatial-only directly from cur_y/cur_uv
- * (~12.4 MB instead of 37.3 MB), eliminating cameracaptured Jetsam and keeping 4K60 fast. */
-#define ISP_TNR_MAX_PIXELS (2560u * 1440u)
+/* Enable full 8-core NEON temporal 3DNR up to 4K (4096x2160: covers 4K60 & 0.5x UW 4K60!).
+ * Above 1440p (ISP_TNR_CUR_MAX_PIXELS), omit the cur_y/cur_uv staging copy and read directly from
+ * the caller's rendered CVPixelBuffer into L2-cached prev_y/prev_uv: ZERO extra RAM (~12.4 MB total)! */
+#define ISP_TNR_MAX_PIXELS     (4096u * 2160u)
+#define ISP_TNR_CUR_MAX_PIXELS (2560u * 1440u)
 
 void
 isp_tnr_reset(struct isp_tnr *t)
@@ -2212,20 +2664,24 @@ isp_tnr_prepare(struct isp_tnr *t, const struct isp *isp, const struct redwood_c
 	if (t == NULL || f == NULL || width < 4u || height < 4u || (width & 1u) != 0u || (height & 1u) != 0u) {
 		return false;
 	}
-	bool want_tnr = ((uint64_t)width * (uint64_t)height) <= (uint64_t)ISP_TNR_MAX_PIXELS;
-	if (t->width != width || t->height != height || t->tnr_enabled != want_tnr ||
-	    t->cur_y == NULL || t->cur_uv == NULL ||
-	    (want_tnr && (t->prev_y == NULL || t->prev_uv == NULL))) {
+	uint64_t npix = (uint64_t)width * (uint64_t)height;
+	bool want_tnr = npix <= (uint64_t)ISP_TNR_MAX_PIXELS;
+	bool want_cur = !want_tnr || (npix <= (uint64_t)ISP_TNR_CUR_MAX_PIXELS);
+	bool cur_ok = want_cur ? (t->cur_y != NULL && t->cur_uv != NULL) : (t->cur_y == NULL && t->cur_uv == NULL);
+	bool prev_ok = want_tnr ? (t->prev_y != NULL && t->prev_uv != NULL) : (t->prev_y == NULL && t->prev_uv == NULL);
+	if (t->width != width || t->height != height || t->tnr_enabled != want_tnr || !cur_ok || !prev_ok) {
 		isp_tnr_destroy(t);
 		size_t y_sz = (size_t)width * (size_t)height;
 		size_t uv_sz = (size_t)width * (size_t)(height >> 1);
-		t->cur_y = malloc(y_sz);
-		t->cur_uv = malloc(uv_sz);
+		if (want_cur) {
+			t->cur_y = malloc(y_sz);
+			t->cur_uv = malloc(uv_sz);
+		}
 		if (want_tnr) {
 			t->prev_y = malloc(y_sz);
 			t->prev_uv = malloc(uv_sz);
 		}
-		if (t->cur_y == NULL || t->cur_uv == NULL ||
+		if ((want_cur && (t->cur_y == NULL || t->cur_uv == NULL)) ||
 		    (want_tnr && (t->prev_y == NULL || t->prev_uv == NULL))) {
 			isp_tnr_destroy(t);
 			return false;
@@ -2374,23 +2830,23 @@ isp_tnr_apply_slice(struct isp_tnr *t, const struct isp *isp, const struct redwo
 	float g_norm = (eff_gain - 1.25f) / 14.75f;
 	if (g_norm < 0.0f) g_norm = 0.0f;
 	if (g_norm > 1.0f) g_norm = 1.0f;
-	/* Cap max temporal history at ~59% (alpha_min >= 104) so moving objects decay cleanly with zero trails,
-	 * and ramp smoothly toward 256 (0% history) under global camera shake/pan via motion_boost_q8. */
-	int alpha_min = (int)(200.0f - g_norm * 96.0f + 0.5f);
-	if (alpha_min < 104) alpha_min = 104;
-	if (alpha_min > 212) alpha_min = 212;
+	/* Static temporal history up to ~70% at high ISO (alpha_min >= 76) crushes 4K60/UW4K60/Slo-Mo photon snow,
+	 * while immediately ramping to 256 (0% history) under motion via motion_boost_q8 & tight per-pixel gates. */
+	int alpha_min = (int)(192.0f - g_norm * 116.0f + 0.5f);
+	if (alpha_min < 76) alpha_min = 76;
+	if (alpha_min > 208) alpha_min = 208;
 	if (t->motion_boost_q8 > 0u) {
 		alpha_min += ((256 - alpha_min) * (int)t->motion_boost_q8) >> 8;
 		if (alpha_min > 256) alpha_min = 256;
 	}
 
-	/* Tighter noise-immune thresholds so even low-contrast moving hands/edges reject history immediately */
-	int lo_y = (int)(4.0f + eff_gain * 0.22f);
+	/* Tight noise-immune thresholds reject handheld micro-jitter & moving objects with zero smear/trails */
+	int lo_y = (int)(4.0f + eff_gain * 0.20f);
 	if (lo_y < 5) lo_y = 5;
-	if (lo_y > 10) lo_y = 10;
-	int thr_y = (int)(10.0f + eff_gain * 0.52f);
+	if (lo_y > 9) lo_y = 9;
+	int thr_y = (int)(10.0f + eff_gain * 0.45f);
 	if (thr_y < 12) thr_y = 12;
-	if (thr_y > 22) thr_y = 22;
+	if (thr_y > 20) thr_y = 20;
 	int span_y = thr_y - lo_y;
 	if (span_y < 1) span_y = 1;
 
@@ -2400,7 +2856,7 @@ isp_tnr_apply_slice(struct isp_tnr *t, const struct isp *isp, const struct redwo
 	int thr_uv = thr_y;
 	int span_uv = thr_uv - lo_uv;
 	if (span_uv < 1) span_uv = 1;
-	int alpha_uv_min = alpha_min > 104 ? alpha_min - 16 : 88;
+	int alpha_uv_min = alpha_min > 80 ? alpha_min - 16 : 64;
 	if (t->motion_boost_q8 > 0u) {
 		alpha_uv_min += ((256 - alpha_uv_min) * (int)t->motion_boost_q8) >> 8;
 		if (alpha_uv_min > 256) alpha_uv_min = 256;
@@ -2589,9 +3045,23 @@ isp_denoise_preview_slice(const struct isp_tnr *t, const struct isp *isp, const 
 	float eff_gain = isp_eff_gain(isp, f);
 	int cth, yth, dn_q8, coring, usm_q8;
 	isp_compute_nr_params(eff_gain, false, &cth, &yth, &dn_q8, &coring, &usm_q8);
-	bool wide_uv = eff_gain >= 3.0f;
-	/* Keep 4K PrimaryScaler on fast 9-tap 3x3 NEON bilateral Y (keeps 4K60 fast while <=1440p gets wide_y at >=8x) */
-	bool wide_y = (eff_gain >= 8.0f && w <= 2560u);
+	if (!t->tnr_enabled) {
+		/* 4K spatial-only path has no 3DNR history & single-pixel 3x3 demosaic: enable 5x5 edge-preserving
+		 * bilateral (2.5x2.5 physical footprint at 1080p eq.) & stronger chroma NR to crush 4K flat-patch
+		 * noise while keeping yth<=24 so high-contrast 4K text edges stay untouched & razor sharp. */
+		cth += 36;
+		if (cth > 112) cth = 112;
+		dn_q8 += 80;
+		if (dn_q8 > 212) dn_q8 = 212;
+		yth += 8;
+		if (yth > 24) yth = 24;
+		coring += 3;
+		if (coring > 9) coring = 9;
+	}
+	bool wide_uv = (!t->tnr_enabled) || (eff_gain >= 2.0f);
+	/* Keep 1080p/Slo-Mo on crisp 3x3 bilateral (3DNR handles temporal smoothing); use 5x5 bilateral
+	 * only for spatial-only 4K (>=3000px) where 5x5 matches 2.5x2.5 physical footprint at 1080p. */
+	bool wide_y = (!t->tnr_enabled && w >= 3000u);
 	int ymin = video_range ? 16 : 0, ymax = video_range ? 235 : 255;
 
 	/* Pass 2a: Edge-preserving bilateral luma denoise + halo-clamped USM */

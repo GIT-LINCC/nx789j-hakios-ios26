@@ -82,6 +82,7 @@ struct isp {
 	uint8_t         gamma[4096];    /* linear 0..4092 to 8 bits: the tone curve, then sRGB's curve */
 	uint32_t        asked_lines, asked_gain, asked_frame_lines;     /* what AE asked for last */
 	uint32_t        ae_wait;        /* frames left to wait for the sensor to apply asked_lines/asked_gain */
+	uint32_t        ae_settle;      /* run_3a ticks after metadata echo for sensor integration/readout */
 	uint32_t        ae_steps;       /* AE updates issued since stream start (for fast cold-start convergence) */
 	uint32_t        awb_frames;     /* AWB updates since stream start (fast cold-start lock on first frames) */
 	uint32_t        max_frame_lines;/* the longest frame AE may ask for (0: twice the shortest) */
@@ -104,7 +105,10 @@ void isp_measure(const struct isp *isp, const struct redwood_camera_frame *f, co
 static inline bool
 isp_ae_pending(const struct isp *isp, const struct redwood_camera_frame *f)
 {
-	return isp->ae_wait > 0 && (f->exposure_lines != isp->asked_lines || f->gain != isp->asked_gain);
+	if (isp->ae_wait > 0 && (f->exposure_lines != isp->asked_lines || f->gain != isp->asked_gain)) {
+		return true;
+	}
+	return isp->ae_settle > 0;
 }
 
 /* Exposure adjustment requires known timing/gain and valid frame limits; true fills the next command. */

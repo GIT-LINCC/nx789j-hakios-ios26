@@ -341,12 +341,14 @@ render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t wi
 		}
 		if (isp_tnr_prepare(&out->tnr, isp, f, width, height)) {
 			do_preview_nr = true;
-			/* Render directly into L2-cached heap buffers; CVPixelBuffer (IOSurface) is written ONCE
-			 * sequentially at the end of Pass 2 with zero uncached readbacks! */
-			job.dst_y = out->tnr.cur_y;
-			job.dst_y_stride = width;
-			job.dst_uv = out->tnr.cur_uv;
-			job.dst_uv_stride = width;
+			/* <=1440p renders into L2-cached heap cur_y/cur_uv; 4K zero-extra-RAM 3DNR renders
+			 * directly into pb, blends into L2-cached prev_y/prev_uv, and writes final output back. */
+			if (out->tnr.cur_y != NULL && out->tnr.cur_uv != NULL) {
+				job.dst_y = out->tnr.cur_y;
+				job.dst_y_stride = width;
+				job.dst_uv = out->tnr.cur_uv;
+				job.dst_uv_stride = width;
+			}
 		}
 	}
 
@@ -380,9 +382,13 @@ render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t wi
 		};
 		dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
 		if (out->tnr.tnr_enabled) {
-			isp_tnr_estimate_motion(&out->tnr, isp, f, out->tnr.cur_y, width);
+			uint8_t *in_y = out->tnr.cur_y != NULL ? out->tnr.cur_y : yp;
+			size_t in_ys = out->tnr.cur_y != NULL ? (size_t)width : ys;
+			uint8_t *in_uv = out->tnr.cur_uv != NULL ? out->tnr.cur_uv : cp;
+			size_t in_uvs = out->tnr.cur_uv != NULL ? (size_t)width : cs;
+			isp_tnr_estimate_motion(&out->tnr, isp, f, in_y, in_ys);
 			struct preview_nr_job nr_tnr = {
-				&out->tnr, isp, f, out->tnr.cur_y, width, out->tnr.cur_uv, width, width, height, 8u, video_range
+				&out->tnr, isp, f, in_y, in_ys, in_uv, in_uvs, width, height, 8u, video_range
 			};
 			dispatch_apply_f(nr_tnr.pieces, q, &nr_tnr, preview_tnr_piece);
 			isp_tnr_commit(&out->tnr, isp, f);
@@ -532,7 +538,8 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 	}
 	is_still = strncmp(out->name, "StillImage", 10) == 0;
 	render_picture(out, pb, pf, width, height, isp, f, raw, is_still);
-	CVBufferSetAttachments(pb, colour_attachments(), kCVAttachmentMode_ShouldPropagate);
+	bool vr = (pf == PF_420V || pf == PF_X420 || pf == PF_X422);
+	CVBufferSetAttachments(pb, vr ? colour_attachments_video() : colour_attachments(), kCVAttachmentMode_ShouldPropagate);
 	env = (struct shot_env){ s->last_lux, s->last_cct, s->still_redeye_wanted, s->flash_lit, s->torch >= 0,
 	    still_exif_orientation(s) };
 	attach_metadata(s, out, pb, metadata, isp, &env);
@@ -650,7 +657,8 @@ still_run(void *context)
 		    j->out->name, (unsigned long long)f->sequence,
 		    (double)(mach_absolute_time() - j->enqueued) * tb.numer / tb.denom / 1e6);
 		render_picture(j->out, j->pb, j->pf, j->width, j->height, &j->isp, f, raw, true);
-		CVBufferSetAttachments(j->pb, colour_attachments(), kCVAttachmentMode_ShouldPropagate);
+		bool vr = (j->pf == PF_420V || j->pf == PF_X420 || j->pf == PF_X422);
+		CVBufferSetAttachments(j->pb, vr ? colour_attachments_video() : colour_attachments(), kCVAttachmentMode_ShouldPropagate);
 		attach_metadata(s, j->out, j->pb, j->metadata, &j->isp, &j->env);
 	}
 	still_release_slot(s, &j->slot_idx);
@@ -805,8 +813,9 @@ struct af {
 	int             hill_dir;
 	unsigned        hill_phase; /* 0=init, 1=probed +dir, 2=climbing, 3=probed -dir */
 	uint32_t        hill_p0, hill_p1;
-	float           hill_s0, hill_s1;
+	float           hill_s0, hill_s1, hill_level0;
 	bool            settled;
+	bool            settle_retried;
 	bool            lock_after;
 	uint64_t        began;
 	uint64_t        settled_at;
@@ -831,10 +840,18 @@ af_go(int device, struct af *af, uint32_t target)
 	af->at = c.a = target < AF_NEAR ? AF_NEAR : target > AF_FAR ? AF_FAR : target;
 	af->steps++;
 	af->lag = 0;
-	/* At 30/60fps, frame period (16.7..33ms) already exceeds DW9784 closed-loop settling (<8ms).
-	 * Only skip 1 extra frame at >=100fps (8.3ms) after larger jumps (>80 DAC). */
+	/* Wait for DW9784 closed-loop mechanical settling (~12ms) + full rolling-shutter exposure
+	 * pipeline flush (previous frame's photons were already integrating before VBI I2C move!). */
 	uint32_t delta = from > af->at ? from - af->at : af->at - from;
-	af->skip = (af->fps_milli >= 100000u && delta > 80u) ? 1u : 0u;
+	if (delta == 0u) {
+		af->skip = 0u;
+	} else if (af->fps_milli >= 90000u) {
+		af->skip = 3u; /* ~25ms at 120fps */
+	} else if (af->fps_milli >= 45000u) {
+		af->skip = 2u; /* ~33ms at 60fps */
+	} else {
+		af->skip = 1u; /* ~33ms at 30fps */
+	}
 	(void)write(device, &c, sizeof(c));
 }
 
@@ -933,19 +950,23 @@ af_start_fine(int device, struct af *af, uint32_t center, uint32_t span)
 }
 
 static void
-af_start_hill(int device, struct af *af, float cur_sharp)
+af_start_hill(int device, struct af *af, float cur_sharp, float cur_level)
 {
 	uint32_t p0 = af->at < AF_NEAR ? AF_NEAR : (af->at > AF_FAR ? AF_FAR : af->at);
-	int dir = (p0 + AF_HILL_PROBE <= AF_FAR) ? 1 : -1;
+	/* Prefer probing mid-field/far (-dir) first when starting at/past hyperfocal so background subjects
+	 * are evaluated before close foreground obstructions (only probe +dir first from far side). */
+	int dir = (p0 >= AF_HYPERFOCAL) ? -1 : ((p0 + AF_HILL_PROBE <= AF_FAR) ? 1 : -1);
 	uint32_t p1 = (uint32_t)((int32_t)p0 + dir * (int32_t)AF_HILL_PROBE);
 
 	af->state = AF_HILL;
 	af->steps = 0;
+	af->settle_retried = false;
 	af->began = mach_absolute_time();
 	af->hill_dir = dir;
 	af->hill_phase = 1u;
 	af->hill_p0 = p0;
 	af->hill_s0 = cur_sharp;
+	af->hill_level0 = cur_level;
 	af->hill_p1 = p1;
 	af->hill_s1 = 0.0f;
 	af->pos[0] = p0;
@@ -983,11 +1004,10 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 		if (busy && !win_changed) {
 			/* Already converging on the same ROI; keep going without restarting */
 			af_now = false;
-		} else if (!win_changed && af->state == AF_WATCH && af->settled &&
-		    af_elapsed_ms(af->settled_at, now) < 1500.0) {
+		} else if (!win_changed && af->state == AF_WATCH && af->settled) {
 			sharpness = isp_sharpness(f, raw, window[0], window[1], window[2], window[3], &level);
-			bool dark_or_still_sharp = (af->sharpness < 0.002f && sharpness < 0.004f) ||
-			    (af->sharpness >= 0.002f && sharpness >= af->sharpness * 0.78f);
+			bool dark_or_still_sharp = (level < 12.0f && af->sharpness < 0.002f && sharpness < 0.004f) ||
+			    (af->sharpness >= 0.28f && sharpness >= af->sharpness * 0.80f);
 			if (dark_or_still_sharp &&
 			    level >= af->level * 0.72f && level <= af->level * 1.38f + 4.0f) {
 				af->settled_at = now;
@@ -996,16 +1016,17 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 				    af->at, sharpness, af->sharpness, (long long)focus_cmdid);
 				return;
 			}
-			af_start_hill(device, af, sharpness);
+			af_start_hill(device, af, sharpness, level);
 			return;
 		} else if (!af->settled && !win_changed) {
 			af->state = AF_WAIT_AE;
 			af->ae_wait_frames = 0;
+			af->steady = 0;
 			af->last_level = 0.0f;
 			return;
 		} else {
 			sharpness = isp_sharpness(f, raw, window[0], window[1], window[2], window[3], &level);
-			af_start_hill(device, af, sharpness);
+			af_start_hill(device, af, sharpness, level);
 			return;
 		}
 	}
@@ -1030,6 +1051,7 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 		if (!af->settled) {
 			af->state = AF_WAIT_AE;
 			af->ae_wait_frames = 0;
+			af->steady = 0;
 			af->last_level = level;
 			return;
 		}
@@ -1057,10 +1079,23 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 	case AF_WAIT_AE: {
 		af->ae_wait_frames++;
 		bool lv_ok = af->last_level > 0.0f &&
-		    fabsf(level - af->last_level) <= 0.15f * fmaxf(af->last_level, 8.0f);
+		    fabsf(level - af->last_level) <= 0.08f * fmaxf(af->last_level, 8.0f);
 		af->last_level = level;
-		if ((!ae_pending && lv_ok && af->ae_wait_frames >= 2u) || af->ae_wait_frames >= 5u) {
-			af_start_hill(device, af, sharpness);
+		if (!ae_pending && lv_ok) {
+			af->steady++;
+		} else {
+			af->steady = 0u;
+		}
+		/* Require (hfr_div + 2) consecutive stable !ae_pending frames so at 60/120fps we span at least
+		 * one full run_3a tick where isp_ae() explicitly confirmed convergence (no odd-frame gap leak!). */
+		unsigned div = hfr_div > 0u ? hfr_div : 1u;
+		unsigned need_steady = div + 2u;
+		unsigned max_wait = 24u * div;
+		if (max_wait > 72u) {
+			max_wait = 72u;
+		}
+		if (af->steady >= need_steady || af->ae_wait_frames >= max_wait) {
+			af_start_hill(device, af, sharpness, level);
 		}
 		return;
 	}
@@ -1077,15 +1112,30 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 		if (af->steady < want_steady) {
 			return;
 		}
-		af_start_hill(device, af, sharpness);
+		af_start_hill(device, af, sharpness, level);
 		return;
 	}
 	case AF_HILL: {
+		/* Abort & wait for AE if brightness jumped >25% mid-probe (prevents AE ramp from faking gradient) */
+		if (af->hill_phase == 1u && af->hill_level0 > 8.0f &&
+		    fabsf(level - af->hill_level0) > 0.25f * af->hill_level0) {
+			af->state = AF_WAIT_AE;
+			af->ae_wait_frames = 0;
+			af->steady = 0;
+			af->last_level = level;
+			af_go(device, af, af->hill_p0);
+			return;
+		}
 		if (af->hill_phase == 1u) {
-			/* Probed p1 = p0 + dir*48 */
+			/* Probed p1 = p0 + dir*40: unless p1 is already an overwhelming >35% jump, always bracket the
+			 * opposite side p2 = p0 - dir*40 first so small AE/noise drift never commits to the wrong direction! */
 			af->hill_s1 = sharpness;
-			if (sharpness > af->hill_s0 * 1.03f) {
-				/* Uphill confirmed in +dir! */
+			int32_t p2 = (int32_t)af->hill_p0 - af->hill_dir * (int32_t)AF_HILL_PROBE;
+			if (p2 < (int32_t)AF_NEAR) p2 = (int32_t)AF_NEAR;
+			if (p2 > (int32_t)AF_FAR) p2 = (int32_t)AF_FAR;
+			bool can_bracket = ((uint32_t)p2 != af->hill_p0 && (uint32_t)p2 != af->hill_p1);
+			if (sharpness > af->hill_s0 * 1.35f || (!can_bracket && sharpness > af->hill_s0 * 1.03f)) {
+				/* Unmistakable uphill confirmed in +dir (or at boundary) */
 				af->pos[1] = af->at;
 				af->sharp[1] = sharpness;
 				af->next = 1u;
@@ -1099,21 +1149,22 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 					af_go(device, af, (uint32_t)nxt);
 					return;
 				}
+				if (af->at >= 980u && sharpness < 0.25f) {
+					af_search_fast(device, af);
+					return;
+				}
 				af->state = AF_SETTLE;
 				af_go(device, af, af->at);
 				return;
 			}
-			/* Not better in +dir: try opposite direction p2 = p0 - dir*48 */
-			int32_t p2 = (int32_t)af->hill_p0 - af->hill_dir * (int32_t)AF_HILL_PROBE;
-			if (p2 < (int32_t)AF_NEAR) p2 = (int32_t)AF_NEAR;
-			if (p2 > (int32_t)AF_FAR) p2 = (int32_t)AF_FAR;
-			if ((uint32_t)p2 != af->hill_p0 && (uint32_t)p2 != af->hill_p1) {
+			if (can_bracket) {
 				af->hill_phase = 3u;
 				af_go(device, af, (uint32_t)p2);
 				return;
 			}
-			/* p0 is at boundary and better than p1 -> fall back if flat, else settle at p0 */
-			if (fabsf(af->hill_s1 - af->hill_s0) <= af->hill_s0 * 0.03f) {
+			/* p0 is at boundary and better than p1 -> fall back if flat or weak macro wall, else settle at p0 */
+			if (fabsf(af->hill_s1 - af->hill_s0) <= af->hill_s0 * 0.03f ||
+			    (af->hill_p0 >= 980u && af->hill_s0 < 0.25f)) {
 				af_search_fast(device, af);
 				return;
 			}
@@ -1122,11 +1173,31 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 			return;
 		}
 		if (af->hill_phase == 3u) {
-			/* Probed opposite p2 = p0 - dir*48 */
+			/* Bracketed all 3 symmetric points (p1, p0, p2): compare both sides cleanly! */
 			float s2 = sharpness;
 			uint32_t p2 = af->at;
-			if (s2 > af->hill_s0 * 1.03f) {
-				/* Uphill confirmed in -dir! Store monotonic (p1, p0, p2) */
+			if (af->hill_s1 > af->hill_s0 * 1.03f && af->hill_s1 >= s2) {
+				/* p1 (+dir) beats both p0 and p2 -> store monotonic (p2, p0, p1) and climb +dir */
+				af->pos[0] = p2;          af->sharp[0] = s2;
+				af->pos[1] = af->hill_p0; af->sharp[1] = af->hill_s0;
+				af->pos[2] = af->hill_p1; af->sharp[2] = af->hill_s1;
+				af->next = 2u;
+				af->best = 2u;
+				af->below = 0;
+				af->hill_phase = 2u;
+				int32_t nxt = (int32_t)af->hill_p1 + af->hill_dir * (int32_t)AF_HILL_STEP;
+				if (nxt < (int32_t)AF_NEAR) nxt = (int32_t)AF_NEAR;
+				if (nxt > (int32_t)AF_FAR) nxt = (int32_t)AF_FAR;
+				if ((uint32_t)nxt != af->hill_p1) {
+					af_go(device, af, (uint32_t)nxt);
+					return;
+				}
+				af->state = AF_SETTLE;
+				af_go(device, af, af->hill_p1);
+				return;
+			}
+			if (s2 > af->hill_s0 * 1.03f && s2 > af->hill_s1) {
+				/* p2 (-dir) beats both p0 and p1 -> store monotonic (p1, p0, p2) and climb -dir */
 				af->pos[0] = af->hill_p1; af->sharp[0] = af->hill_s1;
 				af->pos[1] = af->hill_p0; af->sharp[1] = af->hill_s0;
 				af->pos[2] = p2;          af->sharp[2] = s2;
@@ -1186,8 +1257,12 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 			af_go(device, af, (uint32_t)nxt);
 			return;
 		}
-		/* Reached boundary or flat top: quick fine trim around peak if at boundary, else parabolic settle */
+		/* Reached boundary or flat top: avoid locking onto macro wall with weak contrast */
 		uint32_t pk = af_peak(af);
+		if (pk >= 980u && af->sharp[af->best] < 0.25f) {
+			af_search_fast(device, af);
+			return;
+		}
 		if (af->best == af->next && af->next >= 2u) {
 			af_start_fine(device, af, pk, AF_FINE_SPAN);
 		} else {
@@ -1235,8 +1310,21 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 		return;
 	}
 	case AF_SETTLE: {
+		/* Self-verifying settle check: if real settled sharpness collapsed >30% below the best
+		 * searched peak, or a quick hill-climb settled weakly (<0.25) on a well-lit scene,
+		 * run one full 7-point optical sweep instead of locking on a false shoulder. */
+		bool peak_drop = (af->sharp[af->best] >= 0.15f && sharpness < af->sharp[af->best] * 0.78f);
+		bool weak_lit_hill = (level >= 20.0f && sharpness < 0.25f && af->steps <= 6u);
+		if (!af->settle_retried && (peak_drop || weak_lit_hill)) {
+			af->settle_retried = true;
+			say("focus: settle verify mismatch at %u (%.3f vs best %.3f at %u, lv=%.1f) — running optical sweep",
+			    af->at, sharpness, af->sharp[af->best], af->pos[af->best], level);
+			af_search_fast(device, af);
+			return;
+		}
 		af->state = AF_WATCH;
 		af->settled = true;
+		af->settle_retried = false;
 		af->sharpness = sharpness;
 		af->level = level;
 		af->unlike = 0;
@@ -1424,6 +1512,7 @@ worker(void *context)
 				af.sharpness = 0.0f;
 				af.state = AF_WAIT_AE;
 				af.ae_wait_frames = 0;
+				af.steady = 0;
 				continue;
 			}
 			say("capture failed: state %u flags %#x error %u (%s)", capture.state, capture.flags,
@@ -1758,6 +1847,13 @@ stream_stop(CMBaseObjectRef o)
 		isp_tnr_destroy(&s->out[i].tnr);
 	}
 	pthread_mutex_lock(&s->lock);
+	for (int i = 0; i < STILL_POOL_SLOTS; i++) {
+		if (!s->still_pool[i].busy && s->still_pool[i].buf != NULL) {
+			free(s->still_pool[i].buf);
+			s->still_pool[i].buf = NULL;
+			s->still_pool[i].cap = 0;
+		}
+	}
 	if (s->flash_lit && s->torch >= 0) {
 		uint32_t dark = 0;
 

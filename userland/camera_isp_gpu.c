@@ -125,25 +125,44 @@ isp_gpu_fill_params(struct isp_gpu_params *p, const struct isp *isp,
 	if (eff_gain > 64.0f) eff_gain = 64.0f;
 	p->m1[3] = eff_gain;
 
-	int cth = (int)(10.0f + eff_gain * 2.4f);
-	if (cth < 12) cth = 12;
-	if (cth > 56) cth = 56;
-	int yth = (int)(8.0f + eff_gain * 1.6f);
-	if (yth < 10) yth = 10;
-	if (yth > 46) yth = 46;
-	int coring = (int)(3.0f + eff_gain * 0.45f);
-	if (coring < 3) coring = 3;
-	if (coring > 12) coring = 12;
-	float t_usm = (eff_gain - 2.0f) / 14.0f;
-	if (t_usm < 0.0f) t_usm = 0.0f;
-	if (t_usm > 1.0f) t_usm = 1.0f;
-	int usm_q8 = still ?
-	    (int)(160.0f - t_usm * 112.0f + 0.5f) :
-	    (int)(148.0f - t_usm * 100.0f + 0.5f);
-	float t_dn = (eff_gain - 1.5f) / 12.5f;
-	if (t_dn < 0.0f) t_dn = 0.0f;
-	if (t_dn > 1.0f) t_dn = 1.0f;
-	int dn_q8 = (int)(48.0f + t_dn * 194.0f + 0.5f);
+	int cth, yth, coring, dn_q8, usm_q8;
+	if (!still) {
+		cth = (int)(22.0f + eff_gain * 3.0f);
+		if (cth < 24) cth = 24;
+		if (cth > 72) cth = 72;
+		yth = (int)(7.0f + eff_gain * 0.45f);
+		if (yth < 8) yth = 8;
+		if (yth > 14) yth = 14;
+		coring = (int)(2.0f + eff_gain * 0.22f);
+		if (coring < 2) coring = 2;
+		if (coring > 5) coring = 5;
+		float t_dn = (eff_gain - 1.5f) / 14.5f;
+		if (t_dn < 0.0f) t_dn = 0.0f;
+		if (t_dn > 1.0f) t_dn = 1.0f;
+		dn_q8 = (int)(28.0f + t_dn * 60.0f + 0.5f);
+		float t_usm = (eff_gain - 2.0f) / 14.0f;
+		if (t_usm < 0.0f) t_usm = 0.0f;
+		if (t_usm > 1.0f) t_usm = 1.0f;
+		usm_q8 = (int)(156.0f - t_usm * 56.0f + 0.5f);
+	} else {
+		cth = (int)(14.0f + eff_gain * 3.0f);
+		if (cth < 14) cth = 14;
+		if (cth > 64) cth = 64;
+		yth = (int)(9.0f + eff_gain * 1.35f);
+		if (yth < 10) yth = 10;
+		if (yth > 38) yth = 38;
+		coring = (int)(3.0f + eff_gain * 0.45f);
+		if (coring < 3) coring = 3;
+		if (coring > 12) coring = 12;
+		float t_usm = (eff_gain - 2.0f) / 14.0f;
+		if (t_usm < 0.0f) t_usm = 0.0f;
+		if (t_usm > 1.0f) t_usm = 1.0f;
+		usm_q8 = (int)(156.0f - t_usm * 104.0f + 0.5f);
+		float t_dn = (eff_gain - 1.5f) / 12.5f;
+		if (t_dn < 0.0f) t_dn = 0.0f;
+		if (t_dn > 1.0f) t_dn = 1.0f;
+		dn_q8 = (int)(72.0f + t_dn * 176.0f + 0.5f);
+	}
 
 	p->m2[3] = (float)yth;
 	p->cth = cth;

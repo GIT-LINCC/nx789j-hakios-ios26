@@ -373,7 +373,7 @@ static const char *const output_names[OUTPUTS] = {
 };
 #define PICTURE_OUTPUTS 4
 
-/* sRGB as CMCapture tags it (AVCaptureColorSpace_sRGB): BT.709 primaries and transfer, BT.601 matrix */
+/* sRGB full-range stills ('420f'): BT.709 primaries and transfer, BT.601 matrix (matches JPEG/HEIC) */
 static CFDictionaryRef
 colour_attachments(void)
 {
@@ -384,6 +384,25 @@ colour_attachments(void)
 		const void *keys[] = { kCVImageBufferColorPrimariesKey, kCVImageBufferYCbCrMatrixKey,
 		    kCVImageBufferTransferFunctionKey };
 		const void *values[] = { kCVImageBufferColorPrimaries_ITU_R_709_2, kCVImageBufferYCbCrMatrix_ITU_R_601_4,
+		    kCVImageBufferTransferFunction_ITU_R_709_2 };
+
+		attachments = CFDictionaryCreate(NULL, keys, values, 3, &kCFTypeDictionaryKeyCallBacks,
+		    &kCFTypeDictionaryValueCallBacks);
+	});
+	return attachments;
+}
+
+/* HD video & preview ('420v' TV-range): BT.709 primaries, matrix, and transfer (matches MOV encoder tags) */
+static CFDictionaryRef
+colour_attachments_video(void)
+{
+	static CFDictionaryRef attachments;
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		const void *keys[] = { kCVImageBufferColorPrimariesKey, kCVImageBufferYCbCrMatrixKey,
+		    kCVImageBufferTransferFunctionKey };
+		const void *values[] = { kCVImageBufferColorPrimaries_ITU_R_709_2, kCVImageBufferYCbCrMatrix_ITU_R_709_2,
 		    kCVImageBufferTransferFunction_ITU_R_709_2 };
 
 		attachments = CFDictionaryCreate(NULL, keys, values, 3, &kCFTypeDictionaryKeyCallBacks,
