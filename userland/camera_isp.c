@@ -25,18 +25,28 @@
 #define LUT_WHITE       (WHITE * 4)
 
 /*
- * The gamma table for a tone curve of gain drc at black: drc * v / (1 + (drc - 1) * v) on the linear
- * value (white staying white, what is near it compressed), then sRGB's curve.
+ * Photographic tone LUT: soft optical black-haze toe (anchors dark shadows to crisp true black
+ * instead of lifting sensor pedestal/flare into gray fog), moderated ADRC midtone lift with smooth
+ * highlight rolloff, sRGB OETF, and a subtle monotonic midtone S-curve (0->0, 0.5->0.5, 1->1).
  */
 static void
 tone(struct isp *isp, float drc)
 {
-	for (int i = 0; i < 4096; i++) {
-		double v = i >= LUT_WHITE ? 1 : (double)i / LUT_WHITE;
+	const double toe = 0.0085;
 
-		v = drc * v / (1 + (drc - 1) * v);
-		v = v <= 0.0031308 ? 12.92 * v : 1.055 * pow(v, 1 / 2.4) - 0.055;
-		isp->gamma[i] = (uint8_t)(v * 255 + 0.5);
+	for (int i = 0; i < 4096; i++) {
+		double v = i >= LUT_WHITE ? 1.0 : (double)i / LUT_WHITE;
+		double vt = (v * v / (v + toe)) * (1.0 + toe);
+		double vd = drc * vt / (1.0 + (drc - 1.0) * vt);
+		double s = vd <= 0.0031308 ? 12.92 * vd : 1.055 * pow(vd, 1.0 / 2.4) - 0.055;
+
+		s = s + 0.22 * s * (1.0 - s) * (2.0 * s - 1.0);
+		if (s < 0.0) {
+			s = 0.0;
+		} else if (s > 1.0) {
+			s = 1.0;
+		}
+		isp->gamma[i] = (uint8_t)(s * 255.0 + 0.5);
 	}
 	isp->drc = drc;
 }
@@ -160,11 +170,12 @@ void
 isp_measure(const struct isp *isp, const struct redwood_camera_frame *f, const uint8_t *raw, struct isp_stats *s)
 {
 	uint32_t cells_w = f->width / 2, cells_h = f->height / 2;
-	double sum[3] = { 0, 0, 0 }, grey[2] = { 0, 0 }, neutral[2] = { 0, 0 }, logs = 0;
+	double sum[3] = { 0, 0, 0 }, grey[2] = { 0, 0 }, neutral[2] = { 0, 0 }, logs = 0, log_w = 0;
 	float gains[3] = { 1, 1, 1 };
 	int r, b;
 
 	uint32_t step = cells_w > 1024u ? 8u : 4u;
+	bool use_awb_roi = cells_w >= 32u && cells_h >= 32u;
 	memset(s, 0, sizeof(*s));
 	cell_places(f->bayer, &r, &b);
 	for (uint32_t cy = 0; cy < cells_h; cy += step) {
@@ -173,6 +184,7 @@ isp_measure(const struct isp *isp, const struct redwood_camera_frame *f, const u
 
 		for (uint32_t cx = 0; cx < cells_w; cx += step) {
 			int v[4], g = 0, top_v = 0;
+			float u_pos = cells_w > 1 ? (float)cx / (cells_w - 1) : 0;
 
 			cell(top, f->stride, cx, f->black, v);
 			for (int i = 0; i < 4; i++) {
@@ -190,34 +202,26 @@ isp_measure(const struct isp *isp, const struct redwood_camera_frame *f, const u
 			float cr = (float)v[r], cg = (float)g, cb = (float)v[b];
 
 			if (isp != NULL && isp->lsc.on) {
-				lsc_at(isp, cells_w > 1 ? (float)cx / (cells_w - 1) : 0, v_pos, gains);
+				lsc_at(isp, u_pos, v_pos, gains);
 				cr *= gains[0];
 				cg *= gains[1];
 				cb *= gains[2];
 			}
-			/* (a cell near black counts as the near black below: there it is noise more than light) */
-			logs += logf(cg > 24 ? cg : 24);
+			/* Center-weighted log luminance prevents dark peripheral margins from over-exposing indoor subjects. */
+			double cw = (u_pos >= 0.20f && u_pos <= 0.80f && v_pos >= 0.20f && v_pos <= 0.80f) ? 2.0 : 1.0;
+			logs += cw * logf(cg > 20 ? cg : 20);
+			log_w += cw;
 			/* the brightest colour, white balanced: a bluish screen reaches white in blue first */
 			float top = isp != NULL ? fmaxf(cg, fmaxf(cr * isp->wb[0], cb * isp->wb[2])) : fmaxf(cg, fmaxf(cr, cb));
 			/*
-			 * The white balance leaves out a cell with a colour near white -- a lamp, a screen:
-			 * green, the most sensitive, stops there first and the cell would count as magenta --
-			 * and one near black, where noise cut off at the black level is all there is.
+			 * Sample AWB over the central 80% where LSC channel ratios are uniform (avoids corner
+			 * red-shading asymmetry biasing neutral grey warm), excluding clipped/dark cells.
 			 */
-			if (top_v < (int)(WHITE - f->black) * 9 / 10 && g >= 24) {
-				/*
-				 * Each cell's colour, not its light: summed, a lamp or a screen in the picture -- tens of
-				 * times brighter than the room it is in -- would have the white balance to itself, and
-				 * the room would be left the colour of its light.
-				 */
+			bool in_awb_roi = !use_awb_roi || (u_pos >= 0.10f && u_pos <= 0.90f && v_pos >= 0.10f && v_pos <= 0.90f);
+			if (in_awb_roi && top_v < (int)(WHITE - f->black) * 9 / 10 && g >= 24) {
 				grey[0] += cr / cg;
 				grey[1] += cb / cg;
 				s->grey_cells++;
-				/*
-				 * Grey, or within a third of it in red and blue, with the white balance as it is: what
-				 * the white balance should make grey, without the coloured things around it (the
-				 * colour matrix makes any mistake in it twice as plain).
-				 */
 				if (isp != NULL) {
 					float wr = cr * isp->wb[0] / cg, wb = cb * isp->wb[2] / cg;
 
@@ -235,7 +239,7 @@ isp_measure(const struct isp *isp, const struct redwood_camera_frame *f, const u
 	for (int c = 0; c < 3; c++) {
 		s->mean[c] = s->cells ? sum[c] / s->cells : 0;
 	}
-	s->key = s->cells ? exp(logs / s->cells) : 0;
+	s->key = log_w > 0 ? exp(logs / log_w) : 0;
 	for (int c = 0; c < 2; c++) {
 		s->grey[c] = s->grey_cells ? grey[c] / s->grey_cells : 0;
 		s->neutral[c] = s->neutral_cells ? neutral[c] / s->neutral_cells : 0;
@@ -267,7 +271,9 @@ isp_ae(struct isp *isp, const struct redwood_camera_frame *f, const struct isp_s
 		return false;
 	}
 	double now = (double)f->exposure_lines * f->gain / f->gain_unity * isp->digital, ratio, want;
-	double white = WHITE - f->black, target = 0.18 * white * isp->bias, mean = s->key * isp->digital > 0.5 ? s->key * isp->digital : 0.5;
+	/* Balanced smartphone AE target (13.5% linear key): matches stock Android indoor metering (~ISO 800
+	 * instead of overexposing mixed-light rooms by +1 EV into noisy ISO 1600 & blown monitor highlights). */
+	double white = WHITE - f->black, target = 0.135 * white * isp->bias, mean = s->key * isp->digital > 0.5 ? s->key * isp->digital : 0.5;
 	double bright = s->bright * isp->digital;
 	uint32_t def_longest = (f->frame_lines_min * 3u) / 2u; /* 20 fps low-light floor (avoids choppy 15fps blur) */
 	if (def_longest > f->frame_lines_max) {
@@ -278,23 +284,20 @@ isp_ae(struct isp *isp, const struct redwood_camera_frame *f, const struct isp_s
 	double digital = 1, drc;
 
 	/*
-	 * As Qualcomm's ADRC does, on this frame's picture: where the highlights keep the exposure short of
-	 * what the key wants (to half of it at most, below), the tone curve raises the rest by what is
-	 * missing and compresses the highlights under white instead of cutting them.
-	 * At high ISO or in near-dark scenes, smoothly taper max DRC down toward 1.0..1.15 so pure
-	 * sensor read noise in dark shadows is not amplified 2x into bright purple/green grain.
+	 * Moderated ADRC: preserve highlights without lifting dark indoor shadows into gray haze.
+	 * Cap max_drc at 1.45 in bright daylight and taper smoothly to 1.0 at high ISO (>6x) or dim scenes.
 	 */
 	double cur_gain = (double)f->gain / (double)f->gain_unity * (isp->digital > 0.0f ? (double)isp->digital : 1.0);
-	double max_drc = 1.85;
+	double max_drc = 1.45;
 	if (cur_gain > 6.0) {
-		double tg = (cur_gain - 6.0) / 20.0;
+		double tg = (cur_gain - 6.0) / 12.0;
 		if (tg > 1.0) {
 			tg = 1.0;
 		}
-		max_drc = 1.85 - tg * 0.70;
+		max_drc = 1.45 - tg * 0.45;
 	}
-	if (s->key < 26.0) {
-		double td = (s->key - 10.0) / 16.0;
+	if (s->key < 32.0) {
+		double td = (s->key - 12.0) / 20.0;
 		if (td < 0.0) {
 			td = 0.0;
 		}
@@ -306,7 +309,7 @@ isp_ae(struct isp *isp, const struct redwood_camera_frame *f, const struct isp_s
 			max_drc = dark_cap;
 		}
 	}
-	drc = target / mean * (bright > 0.9 * white ? 1 : bright / (0.9 * white));
+	drc = target / mean * (bright > 0.85 * white ? 1 : bright / (0.85 * white));
 	drc = drc < 1 ? 1 : drc > max_drc ? max_drc : drc;
 	double next_drc = isp->drc > 0 ? isp->drc * 0.75 + drc * 0.25 : drc;
 	if (fabs(next_drc - isp->drc) > 0.01 * isp->drc) {
@@ -319,14 +322,20 @@ isp_ae(struct isp *isp, const struct redwood_camera_frame *f, const struct isp_s
 	isp->ae_wait = 0;
 	/* (the measured levels are the sensor's: digital gain is applied to the picture only) */
 	ratio = target / mean;
-	if (bright * ratio > 0.9 * white && bright > 0) {
-		ratio = 0.9 * white / bright > target / mean * 0.5 ? 0.9 * white / bright : target / mean * 0.5;
+	if (bright * ratio > 0.85 * white && bright > 0) {
+		double hi_r = 0.85 * white / bright;
+		double min_r = target / mean * 0.38;
+		ratio = hi_r > min_r ? hi_r : min_r;
 	}
-	ratio = ratio < 0.25 ? 0.25 : ratio > 4 ? 4 : ratio;
+	bool cold_ae = isp->ae_steps < 4u;
+	double r_min = cold_ae ? 0.125 : 0.25;
+	double r_max = cold_ae ? 8.0 : 4.0;
+	ratio = ratio < r_min ? r_min : ratio > r_max ? r_max : ratio;
 	if (ratio > 0.94 && ratio < 1.06) {
 		return false;
 	}
-	double damp = (ratio < 0.5 || ratio > 2.0) ? 0.85 : 0.7;
+	double damp = cold_ae ? 0.90 : ((ratio < 0.5 || ratio > 2.0) ? 0.85 : 0.7);
+	isp->ae_steps++;
 	double max_analog = (double)f->gain_max / (double)f->gain_unity;
 	/* Hold smooth 30 fps indoors up to 16x analog gain (~ISO 1600) before extending shutter to 1/20s,
 	 * matching Android viewfinder smoothness, halving motion blur, and doubling AF convergence speed. */
@@ -376,24 +385,37 @@ isp_ae(struct isp *isp, const struct redwood_camera_frame *f, const struct isp_s
  * green bg, on their logarithms: where along it (segment i and how far into it, 0 to 1).
  */
 static void
-on_reference_line(const struct isp_tuning *t, float rg, float bg, uint32_t *segment, float *along)
+on_reference_line(const struct isp_tuning *t, float rg, float bg, uint32_t *segment, float *along, float *dist_sq_out)
 {
 	float x = logf(rg), y = logf(bg), best = INFINITY;
 
 	*segment = 0;
 	*along = 0;
-	for (uint32_t i = 0; i + 1 < t->refs; i++) {
-		float x0 = logf(t->ref[i][0]), y0 = logf(t->ref[i][1]), dx = logf(t->ref[i + 1][0]) - x0,
-		    dy = logf(t->ref[i + 1][1]) - y0, length = dx * dx + dy * dy;
-		float u = length > 0 ? ((x - x0) * dx + (y - y0) * dy) / length : 0, d;
+	for (int pass = 0; pass < 2; pass++) {
+		for (uint32_t i = 0; i + 1 < t->refs; i++) {
+			/* Pass 0 skips outlier tuning anchors (e.g., OV50E40 D75 R/G=0.0965 -> 10.4x red gain) */
+			if (pass == 0 && (t->ref[i][0] < 0.25f || t->ref[i][1] < 0.15f ||
+			    t->ref[i + 1][0] < 0.25f || t->ref[i + 1][1] < 0.15f)) {
+				continue;
+			}
+			float x0 = logf(t->ref[i][0]), y0 = logf(t->ref[i][1]), dx = logf(t->ref[i + 1][0]) - x0,
+			    dy = logf(t->ref[i + 1][1]) - y0, length = dx * dx + dy * dy;
+			float u = length > 0 ? ((x - x0) * dx + (y - y0) * dy) / length : 0, d;
 
-		u = u < 0 ? 0 : u > 1 ? 1 : u;
-		d = (x0 + u * dx - x) * (x0 + u * dx - x) + (y0 + u * dy - y) * (y0 + u * dy - y);
-		if (d < best) {
-			best = d;
-			*segment = i;
-			*along = u;
+			u = u < 0 ? 0 : u > 1 ? 1 : u;
+			d = (x0 + u * dx - x) * (x0 + u * dx - x) + (y0 + u * dy - y) * (y0 + u * dy - y);
+			if (d < best) {
+				best = d;
+				*segment = i;
+				*along = u;
+			}
 		}
+		if (isfinite(best)) {
+			break;
+		}
+	}
+	if (dist_sq_out != NULL) {
+		*dist_sq_out = isfinite(best) ? best : 0.0f;
 	}
 }
 
@@ -407,7 +429,7 @@ isp_cct(const struct isp *isp)
 	if (t == NULL || t->refs < 2 || isp->wb[0] <= 0 || isp->wb[2] <= 0) {
 		return 0;
 	}
-	on_reference_line(t, 1 / isp->wb[0], 1 / isp->wb[2], &i, &u);
+	on_reference_line(t, 1 / isp->wb[0], 1 / isp->wb[2], &i, &u, NULL);
 	return t->ref[i][2] + u * (t->ref[i + 1][2] - t->ref[i][2]);
 }
 
@@ -434,25 +456,38 @@ isp_awb(struct isp *isp, const struct isp_stats *s)
 	}
 
 	/*
-	 * Onto the line of the reference lights: a scene's own colours pull grey world off it -- a pink
-	 * screen, a green wall -- and off it is what shows as green or magenta, while along it is a
-	 * warmer or colder white. (The wide camera under a warm white LED: grey world of the room with a
-	 * screen in it 15 % short in both red and blue, the light measured on a white sheet; kept to the
-	 * line, 2 % off.)
+	 * Corridor-clamped Planckian projection: preserve per-unit neutral balance within natural
+	 * +-0.18 log-space tolerance around the valid Chromatix reference locus (avoiding forced
+	 * warm/yellow shifts from golden-unit offset or blue monitors), while pulling strongly tinted
+	 * single-color scenes firmly back toward the illuminant curve.
 	 */
 	if (isp->tuning != NULL && isp->tuning->refs >= 2) {
 		const struct isp_tuning *t = isp->tuning;
 		uint32_t i;
-		float u;
+		float u, dist_sq = 0.0f;
 
-		on_reference_line(t, 1 / r, 1 / b, &i, &u);
-		r = 1 / expf(logf(t->ref[i][0]) + u * (logf(t->ref[i + 1][0]) - logf(t->ref[i][0])));
-		b = 1 / expf(logf(t->ref[i][1]) + u * (logf(t->ref[i + 1][1]) - logf(t->ref[i][1])));
+		on_reference_line(t, 1 / r, 1 / b, &i, &u, &dist_sq);
+		float r_line = 1 / expf(logf(t->ref[i][0]) + u * (logf(t->ref[i + 1][0]) - logf(t->ref[i][0])));
+		float b_line = 1 / expf(logf(t->ref[i][1]) + u * (logf(t->ref[i + 1][1]) - logf(t->ref[i][1])));
+		float dist = sqrtf(dist_sq > 0.0f ? dist_sq : 0.0f);
+		float pull = 0.30f;
+		if (dist > 0.18f) {
+			float over = (dist - 0.18f) / 0.25f;
+			if (over > 1.0f) {
+				over = 1.0f;
+			}
+			pull = 0.30f + over * 0.55f;
+		}
+		r = expf(logf(r) * (1.0f - pull) + logf(r_line) * pull);
+		b = expf(logf(b) * (1.0f - pull) + logf(b_line) * pull);
 	}
 	r = r < 0.5f ? 0.5f : r > 4 ? 4 : r;
 	b = b < 0.5f ? 0.5f : b > 4 ? 4 : b;
-	isp->wb[0] = isp->wb[0] * 0.9f + r * 0.1f;
-	isp->wb[2] = isp->wb[2] * 0.9f + b * 0.1f;
+	/* Fast cold-start AWB lock (immediate on frame 0, rapid settle frames 1..4, smooth afterwards) */
+	float alpha = (isp->awb_frames == 0u) ? 1.0f : (isp->awb_frames < 5u ? 0.55f : 0.12f);
+	isp->wb[0] = isp->wb[0] * (1.0f - alpha) + r * alpha;
+	isp->wb[2] = isp->wb[2] * (1.0f - alpha) + b * alpha;
+	isp->awb_frames++;
 }
 
 /* the part of the sensor's cells the picture shows: its middle, in the picture's proportions, 1/zoom of it each way */

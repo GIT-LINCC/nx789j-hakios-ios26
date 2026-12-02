@@ -6357,6 +6357,10 @@ static bool nx_live_sensor_streaming;
 static bool nx_live_vcm_ok;
 static uint32_t nx_live_vcm_pos = NX_DW9784_INIT_CODE;
 static uint32_t nx_live_vcm_steps;
+static bool nx_live_eeprom_probed;
+static uint32_t nx_live_af_inf;
+static uint32_t nx_live_af_macro;
+static uint32_t nx_live_af_init = NX_DW9784_HYPERFOCAL_CODE;
 static uint32_t nx_live_active_focus = REDWOOD_CAMERA_NO_FOCUS;
 static uint32_t nx_live_staged_focus = REDWOOD_CAMERA_NO_FOCUS;
 static bool nx_live_staged_focus_valid;
@@ -6778,6 +6782,28 @@ nx_live_vcm_walk_locked(uint32_t target)
 	return nx_live_vcm_walk_budget_locked(target, 0u);
 }
 
+static bool
+nx_live_eeprom_read_le16_locked(uint16_t reg, uint16_t *out_le, uint16_t *out_be)
+{
+	uint16_t raw_be = 0u;
+	bool ok = s2_i2c_read_once(&nx_live_bus, NX_OV50E40_EEPROM_ADDR7, reg, 2u, &raw_be, 2u, false, NULL);
+
+	if (!ok) {
+		half_bit();
+		ok = s2_i2c_read_once(&nx_live_bus, NX_OV50E40_EEPROM_ADDR7, reg, 2u, &raw_be, 2u, true, NULL);
+	}
+	if (!ok) {
+		return false;
+	}
+	if (out_be != NULL) {
+		*out_be = raw_be;
+	}
+	if (out_le != NULL) {
+		*out_le = (uint16_t)(((raw_be & 0xffu) << 8) | (raw_be >> 8));
+	}
+	return true;
+}
+
 static void
 nx_live_vcm_init_locked(void)
 {
@@ -6841,11 +6867,38 @@ nx_live_vcm_init_locked(void)
 	}
 	nx_live_vcm_ok = true;
 	nx_live_vcm_pos = NX_DW9784_INIT_CODE;
-	nx_live_active_focus = NX_DW9784_INIT_CODE;
-	nx_live_staged_focus = NX_DW9784_INIT_CODE;
+	/*
+	 * One-shot read-only module EEPROM probe (0x50, regs 0x001A/0x001C LE16 per EEPROMDriverData)
+	 * to discover factory infinity/macro DACs. Mechanical park code 400 sits far past infinity on
+	 * OV50E40+DW9784 (real sharp optical band ~720..1016), so smoothly pre-position to hyperfocal
+	 * before Frame 1 so cold-open instant shots start in sharp focus.
+	 */
+	if (!nx_live_eeprom_probed) {
+		uint16_t a_le = 0u, a_be = 0u, b_le = 0u, b_be = 0u;
+		bool ok_a = nx_live_eeprom_read_le16_locked(NX_OV50E40_EEPROM_AF_A_REG, &a_le, &a_be);
+		bool ok_b = ok_a && nx_live_eeprom_read_le16_locked(NX_OV50E40_EEPROM_AF_B_REG, &b_le, &b_be);
+		nx_live_eeprom_probed = true;
+		if (ok_b) {
+			uint32_t lo = (a_le < b_le) ? a_le : b_le;
+			uint32_t hi = (a_le < b_le) ? b_le : a_le;
+			if (lo >= 500u && hi <= 1020u && (hi - lo) >= 60u) {
+				nx_live_af_inf = lo;
+				nx_live_af_macro = hi;
+				nx_live_af_init = lo + (hi - lo) / 4u;
+			}
+			say("live: OV50E40 EEPROM (0x50) AF raw 0x1A=%#06x(le=%u) 0x1C=%#06x(le=%u) -> cal=%u/%u init=%u\n",
+			    a_be, a_le, b_be, b_le, nx_live_af_inf, nx_live_af_macro, nx_live_af_init);
+		} else {
+			say("live: OV50E40 EEPROM (0x50) AF read NACK; using empirical hyperfocal init=%u\n",
+			    nx_live_af_init);
+		}
+	}
+	(void)nx_live_vcm_walk_locked(nx_live_af_init);
+	nx_live_active_focus = nx_live_vcm_pos;
+	nx_live_staged_focus = nx_live_vcm_pos;
 	nx_live_staged_focus_valid = false;
-	say("live: DW9784 VCM+OIS ready (0x72, dac=%u rb=%#06x, ois=%s, soft-step<=%u)\n",
-	    nx_live_vcm_pos, rb, (ois_ctrl == NX_DW9784_OIS_ON) ? "active" : "center", NX_DW9784_SOFT_STEP);
+	say("live: DW9784 VCM+OIS ready (0x72, park_rb=%#06x, hyperfocal_dac=%u, ois=%s, soft-step<=%u)\n",
+	    rb, nx_live_vcm_pos, (ois_ctrl == NX_DW9784_OIS_ON) ? "active" : "center", NX_DW9784_SOFT_STEP);
 }
 
 /* ---- Unified SM8750 CSIPHY1 / CSIPHY2 / CSIPHY3 Bring-Up & Teardown ---- */
@@ -7392,7 +7445,7 @@ nx_live_start_locked(void)
 	uint32_t init_exp = sp->init_exp;
 	uint32_t init_gain = sp->init_gain;
 	bool want_focus = false;
-	uint32_t init_focus = NX_DW9784_INIT_CODE;
+	uint32_t init_focus = nx_live_af_init;
 	int err = EIO;
 
 	if (nx_live_streaming) {
@@ -8628,7 +8681,7 @@ sysctl_nx789j_cam_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	    "s3a_fnv=0x%08x s3a_sf=0x%x s3a_ok=%u s3a_err=%u "
 	    "s3b_ok=%u s3b_pat_frames=%u s3b_scene_frames=%u s3b_fnv=0x%08x s3b_err=%u "
 	    "live=%u live_on=%u live_sensor=%u live_frames=%llu s1=%llu s2=%llu s3=%llu "
-	    "vcm_ok=%u vcm_pos=%u vcm_steps=%u live_err=%u live_rearm=%u live_ovf=%u live_wdog=%u dma_held=%u "
+	    "vcm_ok=%u vcm_pos=%u vcm_steps=%u af_cal=%u/%u/%u live_err=%u live_rearm=%u live_ovf=%u live_wdog=%u dma_held=%u "
 	    "active=%u q=%u",
 	    dev != NULL ? dev : "unknown", cam_probe_mode, st,
 	    s1_cmddb_found, s1_pm8010m_cnt,
@@ -8645,6 +8698,7 @@ sysctl_nx789j_cam_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	    (unsigned long long)nx_live_sensor_frames[2],
 	    (unsigned long long)nx_live_sensor_frames[3],
 	    nx_live_vcm_ok ? 1u : 0u, nx_live_vcm_pos, nx_live_vcm_steps,
+	    nx_live_af_inf, nx_live_af_macro, nx_live_af_init,
 	    nx_live_err, nx_live_rearms, nx_live_ovf_rec, nx_live_wdog_trips, __atomic_load_n(&nx_live_dma_held, __ATOMIC_ACQUIRE),
 	    (__atomic_load_n(&s2_hw_active, __ATOMIC_ACQUIRE) |
 	     __atomic_load_n(&s3_hw_active, __ATOMIC_ACQUIRE) |

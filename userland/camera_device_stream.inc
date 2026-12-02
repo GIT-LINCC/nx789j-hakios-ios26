@@ -782,14 +782,15 @@ colour_temperature(const struct isp *isp)
 enum { AF_WATCH, AF_WAIT_AE, AF_STEADY, AF_HILL, AF_SEARCH, AF_FINE, AF_SETTLE };
 #define AF_NEAR         32u
 #define AF_FAR          1016u
-#define AF_HYPERFOCAL   400u
-#define AF_HILL_PROBE   48u
-#define AF_HILL_STEP    64u
+#define AF_HYPERFOCAL   832u
+#define AF_HILL_PROBE   40u
+#define AF_HILL_STEP    56u
 #define AF_FINE_SPAN    24u
 
 struct af {
 	int             state;
 	uint32_t        at;
+	uint32_t        init_pos;       /* Kernel hyperfocal/EEPROM-calibrated optical anchor */
 	struct af_search search;
 	uint32_t        pos[AF_POSITIONS];
 	float           sharp[AF_POSITIONS];
@@ -840,7 +841,28 @@ af_go(int device, struct af *af, uint32_t target)
 static void
 af_search_fast(int device, struct af *af)
 {
-	static const uint32_t coarse_pts[7] = { 64u, 224u, 384u, 544u, 704u, 864u, 1008u };
+	/*
+	 * Concentrate 7 coarse stops across the real optical active band (infinity..macro) anchored
+	 * at the module's hyperfocal/EEPROM position (~68-code spacing vs 160-code dead-zone waste).
+	 */
+	uint32_t center = (af->init_pos >= 500u && af->init_pos <= 940u) ? af->init_pos : AF_HYPERFOCAL;
+	uint32_t coarse_pts[7] = {
+		center > 312u ? center - 312u : 64u,
+		center > 152u ? center - 152u : 224u,
+		center > 72u  ? center - 72u  : 384u,
+		center,
+		center + 68u < AF_FAR - 24u ? center + 68u : AF_FAR - 48u,
+		center + 132u < AF_FAR - 8u ? center + 132u : AF_FAR - 20u,
+		AF_FAR - 4u,
+	};
+	for (unsigned i = 1u; i < 7u; i++) {
+		if (coarse_pts[i] <= coarse_pts[i - 1u]) {
+			coarse_pts[i] = coarse_pts[i - 1u] + 8u;
+		}
+		if (coarse_pts[i] > AF_FAR) {
+			coarse_pts[i] = AF_FAR;
+		}
+	}
 	uint32_t first = coarse_pts[0], last = coarse_pts[6];
 	bool backwards = (af->at > first ? af->at - first : first - af->at) >
 	    (af->at > last ? af->at - last : last - af->at);
@@ -948,6 +970,9 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 	if (af->at == 0) {
 		af->at = f->focus;
 	}
+	if (af->init_pos == 0) {
+		af->init_pos = (f->focus >= 500u && f->focus <= AF_FAR) ? f->focus : AF_HYPERFOCAL;
+	}
 	uint64_t now = mach_absolute_time();
 
 	/* Handle explicit FocusNow / Tap-to-Focus requests cleanly without double-hunting */
@@ -1034,7 +1059,7 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 		bool lv_ok = af->last_level > 0.0f &&
 		    fabsf(level - af->last_level) <= 0.15f * fmaxf(af->last_level, 8.0f);
 		af->last_level = level;
-		if ((!ae_pending && lv_ok && af->ae_wait_frames >= 2u) || af->ae_wait_frames >= 7u) {
+		if ((!ae_pending && lv_ok && af->ae_wait_frames >= 2u) || af->ae_wait_frames >= 5u) {
 			af_start_hill(device, af, sharpness);
 		}
 		return;
@@ -1121,8 +1146,9 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 				af_go(device, af, p2);
 				return;
 			}
-			if (af->hill_s0 > af->hill_s1 * 1.03f || af->hill_s0 > s2 * 1.03f) {
-				/* p0 is ALREADY a bracketed local peak -> direct parabolic peak settle! */
+			float peak_req = af->settled ? 1.04f : 1.06f;
+			if (af->hill_s0 > af->hill_s1 * peak_req && af->hill_s0 > s2 * peak_req) {
+				/* p0 strictly beats BOTH neighbors -> true bracketed local peak; parabolic settle! */
 				af->pos[0] = af->hill_p1; af->sharp[0] = af->hill_s1;
 				af->pos[1] = af->hill_p0; af->sharp[1] = af->hill_s0;
 				af->pos[2] = p2;          af->sharp[2] = s2;
@@ -1132,7 +1158,7 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 				af_go(device, af, af_peak(af));
 				return;
 			}
-			/* Completely flat plateau (lens far out of focus) -> fast 7-point full sweep */
+			/* Flat/ambiguous plateau (lens out of focus) -> fast optical-zone 7-point sweep */
 			af_search_fast(device, af);
 			return;
 		}
@@ -1184,10 +1210,10 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 			af_go(device, af, af->pos[++af->next]);
 			return;
 		}
-		/* Featureless / pitch-dark scene across all 7 coarse stops: park cleanly at hyperfocal (400) */
+		/* Featureless / pitch-dark scene across all 7 coarse stops: park cleanly at optical hyperfocal */
 		if (af->sharp[af->best] < 0.002f) {
 			af->state = AF_SETTLE;
-			af_go(device, af, AF_HYPERFOCAL);
+			af_go(device, af, af->init_pos ? af->init_pos : AF_HYPERFOCAL);
 			return;
 		}
 		af_start_fine(device, af, af_peak(af), 36u);
@@ -1373,7 +1399,10 @@ worker(void *context)
 			}
 			last_sequence = 0;
 			isp.ae_wait = 0;
+			isp.ae_steps = 0;
+			isp.awb_frames = 0;
 			af.at = 0;
+			af.init_pos = 0;
 			af.settled = false;
 			af.lock_after = false;
 			af.sharpness = 0.0f;
@@ -1430,15 +1459,15 @@ worker(void *context)
 		    (profile.fps_milli >= 100000u ? 4u : (profile.fps_milli >= 55000u ? 2u : 1u));
 		bool run_3a = (s->frames == 0 || (s->frames % hfr_div) == 0 || f->sensor != tuned_for);
 
+		if (f->sensor != tuned_for) {
+			tuned_for = f->sensor;
+			load_tuning(&isp, f->sensor);
+		}
 		if (run_3a) {
 			isp_measure(&isp, f, raw, &st);
 			isp_awb(&isp, &st);
 		}
 		mark[0] = mach_absolute_time();
-		if (f->sensor != tuned_for) {
-			tuned_for = f->sensor;
-			load_tuning(&isp, f->sensor);
-		}
 		if (run_3a) {
 			float measured_lux = lux_index(&isp, f);
 			if (isfinite(measured_lux)) {
@@ -1541,6 +1570,28 @@ worker(void *context)
 			} else {
 				hold_still = flash_wait_for_exposure(&flash, &isp, f);
 			}
+		} else if (s->stills_wanted > 0) {
+			/*
+			 * Cold-open instant-shutter guard: if the user taps shutter immediately on launch
+			 * while AE is warming up or AF is actively locking focus, hold briefly (<=12 frames,
+			 * ~360 ms max at 30fps) so the photograph lands sharp and white-balanced like Android.
+			 */
+			bool wait_af = (f->focus != REDWOOD_CAMERA_NO_FOCUS && !af_locked && (!af.settled || af_searching));
+			bool wait_ae = (s->frames < 4u);
+			if ((wait_af || wait_ae) && s->still_wait_frames < 12u) {
+				if (s->still_wait_frames == 0u) {
+					say("still capture waiting for focus/AE lock (frame=%llu focus=%u settled=%u searching=%u)",
+					    (unsigned long long)s->frames, af.at, af.settled ? 1u : 0u, af_searching ? 1u : 0u);
+				}
+				s->still_wait_frames++;
+				hold_still = true;
+			} else if (s->still_wait_frames > 0u) {
+				say("still capture releasing after %u wait frames (focus=%u settled=%u searching=%u)",
+				    s->still_wait_frames, af.at, af.settled ? 1u : 0u, af_searching ? 1u : 0u);
+				s->still_wait_frames = 0u;
+			}
+		} else {
+			s->still_wait_frames = 0u;
 		}
 		bool gave_still = false;
 		struct still_job *pending_stills[OUTPUTS];
@@ -1676,6 +1727,7 @@ stream_start(CMBaseObjectRef o)
 	}
 	s->state = CAM_STREAM_ACTIVE;
 	s->frames = 0;
+	s->still_wait_frames = 0;
 	say("stream: the graph starts the stream (format %d)", s->format_index);
 	if (pthread_create(&s->worker, NULL, worker, o) != 0) {
 		s->state = CAM_STREAM_STOPPED;
@@ -1715,6 +1767,7 @@ stream_stop(CMBaseObjectRef o)
 	s->still_flash_wanted = false;
 	s->still_redeye_wanted = false;
 	s->stills_wanted = 0;
+	s->still_wait_frames = 0;
 	pthread_mutex_unlock(&s->lock);
 	return 0;
 }

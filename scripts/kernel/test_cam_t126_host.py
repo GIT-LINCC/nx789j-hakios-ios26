@@ -628,6 +628,71 @@ main(void)
 		}
 	}
 
+	/* 9. Step 46 (trial-138): Photographic S-curve black floor, balanced AE, non-yellowing fast AWB */
+	{
+		struct isp pisp;
+		isp_init(&pisp);
+		/* Strict monotonicity & crisp black floor (dark v=0.006 -> i=25 must stay <=10, no gray fog) */
+		assert(pisp.gamma[0] == 0u && pisp.gamma[4095] == 255u);
+		for (int g = 0; g < 4095; g++) {
+			assert(pisp.gamma[g + 1] >= pisp.gamma[g]);
+		}
+		assert(pisp.gamma[25] <= 10u);
+		assert(pisp.gamma[552] >= 90u && pisp.gamma[552] <= 110u); /* 13.5% midtone */
+
+		/* Verify high-ISO indoor AE caps DRC <= 1.45 & never amplifies dark floor into gray fog */
+		struct redwood_camera_frame f_ae = { 0 };
+		f_ae.exposure_lines = 6234u;
+		f_ae.line_ns = 5333u;
+		f_ae.gain = 0x1000u; /* 16x */
+		f_ae.gain_unity = 0x100u;
+		f_ae.gain_max = 0x3fc0u;
+		f_ae.frame_lines_min = 6250u;
+		f_ae.frame_lines_max = 12500u;
+		f_ae.margin = 16u;
+		f_ae.black = 64u;
+		struct isp_stats st_ae = { 0 };
+		st_ae.key = 135.0;
+		st_ae.bright = 820.0;
+		struct redwood_camera_command c_ae;
+		for (int k = 0; k < 12; k++) {
+			(void)isp_ae(&pisp, &f_ae, &st_ae, &c_ae);
+			pisp.ae_wait = 0;
+		}
+		assert(pisp.drc >= 1.0f && pisp.drc <= 1.46f);
+		assert(pisp.gamma[25] <= 14u);
+
+		/* Verify corridor-clamped AWB + frame-0 immediate lock + corrupted refPt[0] rejection */
+		const char *fw_dir = getenv("ISP_FW_DIR");
+		if (fw_dir != NULL && fw_dir[0] != '\0') {
+			char path[256];
+			snprintf(path, sizeof(path), "%s/camera-ov50e40.isp", fw_dir);
+			struct isp aisp;
+			isp_init(&aisp);
+			assert(isp_load_tuning(&aisp, path));
+			struct isp_stats st_wb = { 0 };
+			st_wb.cells = 1000u;
+			st_wb.grey_cells = 500u;
+			st_wb.grey[0] = 0.455; /* unit neutral gainR=2.20 */
+			st_wb.grey[1] = 0.545; /* unit neutral gainB=1.83 */
+			isp_awb(&aisp, &st_wb);
+			/* Frame-0 immediate cold-start lock (no 10-frame green warmup) & no forced +10% warm shift */
+			assert(aisp.wb[0] > 2.05f && aisp.wb[0] < 2.32f);
+			assert(aisp.wb[2] > 1.75f && aisp.wb[2] < 1.93f);
+			/* Extreme cool scene must skip outlier refPt[0] (R/G=0.0965 -> 10.4x) */
+			struct isp aisp2;
+			isp_init(&aisp2);
+			assert(isp_load_tuning(&aisp2, path));
+			st_wb.grey[0] = 0.14;
+			st_wb.grey[1] = 0.85;
+			isp_awb(&aisp2, &st_wb);
+			assert(aisp2.wb[0] <= 4.0f && isp_cct(&aisp2) <= 6600.0f);
+			isp_destroy(&aisp);
+			isp_destroy(&aisp2);
+		}
+		printf("  trial-138 photographic S-curve black floor + corridor AWB + fast lock PASS\n");
+	}
+
 	printf("TEST_CAM_T126_HOST_ALL_PASS\n");
 	return 0;
 }
@@ -846,6 +911,19 @@ def main():
     for needle in ("isp_shadow_sat_q8", "isp_tnr_estimate_motion", "isp_enhance_preview_nv12", "isp_bilat_usm_y_scalar"):
         assert needle in isp_src, f"missing trial-136/137 ISP NR invariant in camera_isp.c: {needle}"
     print("  trial-136 Android-parity Portrait + Mode4 Slo-Mo + 3DNR invariants PASS")
+
+    # 10. Step 46 (trial-138) Optical-zone AF, EEPROM hyperfocal init, photographic S-curve & cold-start shutter guard
+    for needle in ("NX_DW9784_HYPERFOCAL_CODE", "NX_OV50E40_EEPROM_ADDR7", "nx_live_eeprom_read_le16_locked", "af_cal="):
+        assert needle in cam_src or needle in (dev_inc / "nx789j_cam_tables.h").read_text(encoding="utf-8"), (
+            f"missing trial-138 EEPROM/hyperfocal invariant: {needle}"
+        )
+    for needle in ("AF_HYPERFOCAL   832u", "af->init_pos", "still_wait_frames", "still capture waiting for focus/AE lock"):
+        assert needle in stream_src, f"missing trial-138 optical-zone AF / shutter guard invariant: {needle}"
+    assert "const double toe = 0.0085;" in isp_src, "missing photographic black-toe in camera_isp.c"
+    for sh_name in ("isp_still_mhc_nv12.comp", "isp_preview_nv12.comp"):
+        sh_txt = (userland / "shaders" / sh_name).read_text(encoding="utf-8")
+        assert "const float toe = 0.0085;" in sh_txt, f"GPU shader {sh_name} tone_srgb out of sync with CPU camera_isp.c"
+    print("  trial-138 optical-zone AF + EEPROM hyperfocal + photographic S-curve invariants PASS")
 
 
 if __name__ == "__main__":

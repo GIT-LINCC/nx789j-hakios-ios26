@@ -440,6 +440,7 @@ struct stream {
 	CFDictionaryRef metadata;
 	pthread_mutex_t metadata_lock;
 	unsigned        stills_wanted;
+	unsigned        still_wait_frames;
 	int             format_index;
 	double          min_fps, max_fps;
 	float           zoom;

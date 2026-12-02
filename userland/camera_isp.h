@@ -82,6 +82,8 @@ struct isp {
 	uint8_t         gamma[4096];    /* linear 0..4092 to 8 bits: the tone curve, then sRGB's curve */
 	uint32_t        asked_lines, asked_gain, asked_frame_lines;     /* what AE asked for last */
 	uint32_t        ae_wait;        /* frames left to wait for the sensor to apply asked_lines/asked_gain */
+	uint32_t        ae_steps;       /* AE updates issued since stream start (for fast cold-start convergence) */
+	uint32_t        awb_frames;     /* AWB updates since stream start (fast cold-start lock on first frames) */
 	uint32_t        max_frame_lines;/* the longest frame AE may ask for (0: twice the shortest) */
 	struct isp_tuning *tuning;      /* isp_load_tuning()'s, or none */
 };

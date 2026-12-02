@@ -262,8 +262,12 @@ static float
 gpu_tone_srgb_ref(float x, float drc)
 {
 	float v = x < 0.0f ? 0.0f : (x > 1.0f ? 1.0f : x);
-	v = (drc * v) / (1.0f + (drc - 1.0f) * v);
-	return v <= 0.0031308f ? 12.92f * v : 1.055f * powf(v, 1.0f / 2.4f) - 0.055f;
+	const float toe = 0.0085f;
+	float vt = (v * v / (v + toe)) * (1.0f + toe);
+	float vd = (drc * vt) / (1.0f + (drc - 1.0f) * vt);
+	float s = vd <= 0.0031308f ? 12.92f * vd : 1.055f * powf(vd, 1.0f / 2.4f) - 0.055f;
+	s = s + 0.22f * s * (1.0f - s) * (2.0f * s - 1.0f);
+	return s < 0.0f ? 0.0f : (s > 1.0f ? 1.0f : s);
 }
 
 static void

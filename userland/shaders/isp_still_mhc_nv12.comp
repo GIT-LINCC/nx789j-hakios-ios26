@@ -86,9 +86,12 @@ vec3 sample_lsc(float u, float v) {
 
 float tone_srgb(float x, float drc) {
     float v = clamp(x, 0.0, 1.0);
-    v = (drc * v) / (1.0 + (drc - 1.0) * v);
-    if (v <= 0.0031308) return 12.92 * v;
-    return 1.055 * pow(v, 1.0 / 2.4) - 0.055;
+    const float toe = 0.0085;
+    float vt = (v * v / (v + toe)) * (1.0 + toe);
+    float vd = (drc * vt) / (1.0 + (drc - 1.0) * vt);
+    float s = (vd <= 0.0031308) ? (12.92 * vd) : (1.055 * pow(vd, 1.0 / 2.4) - 0.055);
+    s = s + 0.22 * s * (1.0 - s) * (2.0 * s - 1.0);
+    return clamp(s, 0.0, 1.0);
 }
 
 /* 5x5 Malvar-He-Cutler demosaic at integer sensor coordinates (sx, sy) -> sRGB [0..255] float */
