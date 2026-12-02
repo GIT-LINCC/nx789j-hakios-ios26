@@ -670,6 +670,30 @@ test_3a_encoders_bit_exact(void)
 	assert(spg3_encode_wb_q10(100.0f) == 8192u);
 	assert(spg3_encode_dg_q10(-5.0f) == 0x0444u);
 
+	/* 4b) Phase 4 IPE680 hardware RGB Gamma LUT (256 x u32, (delta_10b<<10)|base_10b) */
+	uint32_t g10[256], g18[256], gnan[256];
+	spg3_encode_gamma_lut(1.0f, g10);
+	spg3_encode_gamma_lut(1.8f, g18);
+	spg3_encode_gamma_lut(NAN, gnan);
+	assert(memcmp(g10, gnan, sizeof(g10)) == 0);
+	for (int k = 0; k < 2; k++) {
+		const uint32_t *gl = (k == 0) ? g10 : g18;
+		assert((gl[0] & 0x3ffu) == 0u);
+		assert((gl[255] & 0x3ffu) == 1023u);
+		assert((gl[255] >> 10) == 0u);
+		for (uint32_t i = 0; i < 255u; i++) {
+			uint32_t b0 = gl[i] & 0x3ffu;
+			uint32_t d0 = gl[i] >> 10;
+			uint32_t b1 = gl[i + 1u] & 0x3ffu;
+			assert((gl[i] >> 20) == 0u);
+			assert(b1 >= b0 && b0 + d0 == b1);
+		}
+	}
+	/* Verify crisp black anchor (idx=1 <= 20/1023) & strong shadow/midtone ADRC lift (g18 > g10) */
+	assert((g10[1] & 0x3ffu) <= 16u && (g18[1] & 0x3ffu) <= 20u);
+	assert((g18[8] & 0x3ffu) >= (g10[8] & 0x3ffu) + 45u);
+	assert((g18[46] & 0x3ffu) >= (g10[46] & 0x3ffu) + 95u);
+
 	/* 5) Verify NV21 (VU) -> NV12 (UV) center-crop + 420f/420v conversion */
 	uint8_t src_nv21[8 * 4 + 8 * 2];
 	memset(src_nv21, 0, sizeof(src_nv21));
@@ -720,16 +744,25 @@ test_spg3_blob_validation(const char *spg3_path)
 	assert(spg3_parse_and_validate(buf, (size_t)sz, &p));
 	assert(p.hdr->num_stages == 2u);
 	assert(p.hdr->num_bufs == 34u);
-	assert(p.hdr->num_presets == 5u);
-	assert(p.hdr->num_dyn_patches == 23u);
+	assert(p.hdr->num_presets == 6u);
+	assert(p.hdr->num_dyn_patches == 26u);
+	uint32_t gamma_patches = 0u;
+	for (uint32_t dp = 0; dp < p.hdr->num_dyn_patches; dp++) {
+		if (p.dyn_patches[dp].kind == SPG3_DYN_IPE_GAMMA_256) {
+			gamma_patches++;
+		}
+	}
+	assert(gamma_patches == 3u);
 	assert(p.hdr->raw_format == SPG3_RAW_FMT_MIPI_RAW10);
 	assert(p.hdr->raw_width == 4096u && p.hdr->raw_height == 3072u && p.hdr->raw_stride == 5120u);
 	assert(p.hdr->nv12_stride == 4096u && p.hdr->nv12_uv_offset == 0x00c00000u);
 
-	/* ISO selection in log2 space: 100 / 400 / 800 / 1600 / 3200 */
+	/* ISO selection in log2 space: 100 / 200 / 400 / 800 / 1600 / 3200 */
 	assert(p.presets[spg3_select_iso_preset(&p, 50.0f)].iso == 100u);
-	assert(p.presets[spg3_select_iso_preset(&p, 190.0f)].iso == 100u);
-	assert(p.presets[spg3_select_iso_preset(&p, 210.0f)].iso == 400u);
+	assert(p.presets[spg3_select_iso_preset(&p, 140.0f)].iso == 100u);
+	assert(p.presets[spg3_select_iso_preset(&p, 150.0f)].iso == 200u);
+	assert(p.presets[spg3_select_iso_preset(&p, 280.0f)].iso == 200u);
+	assert(p.presets[spg3_select_iso_preset(&p, 290.0f)].iso == 400u);
 	assert(p.presets[spg3_select_iso_preset(&p, 560.0f)].iso == 400u);
 	assert(p.presets[spg3_select_iso_preset(&p, 570.0f)].iso == 800u);
 	assert(p.presets[spg3_select_iso_preset(&p, 1100.0f)].iso == 800u);

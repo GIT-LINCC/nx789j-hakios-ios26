@@ -903,16 +903,16 @@ do_run_spg3(const char *spg3_path, const char *raw_src, const char *nv12_out_pat
 	static const struct {
 		const char *tag;
 		uint32_t gain;
-		float wb_r, wb_b, dg;
+		float wb_r, wb_b, dg, drc;
 		bool warm;
 	} cases[4] = {
-		{ "ISO100_D55",   256u, 2.426f, 1.980f, 1.0f, false },
-		{ "ISO400_W28",  1024u, 1.518f, 3.169f, 1.0f, true  },
-		{ "ISO1600_DG15",4096u, 2.426f, 1.980f, 1.5f, false },
-		{ "ISO100_D55_R", 256u, 2.426f, 1.980f, 1.0f, false },
+		{ "ISO100_D55",    256u, 2.426f, 1.980f, 1.0f, 1.00f, false },
+		{ "ISO200_W28",    512u, 1.518f, 3.169f, 1.0f, 1.00f, true  },
+		{ "ISO400_DRC185",1024u, 2.426f, 1.980f, 1.0f, 1.85f, false },
+		{ "ISO1600_DG15", 4096u, 2.426f, 1.980f, 1.5f, 1.40f, false },
 	};
 
-	double u_first = 0.0, v_first = 0.0, u_warm = 0.0, v_warm = 0.0;
+	double y_first = 0.0, u_first = 0.0, v_first = 0.0, u_warm = 0.0, v_warm = 0.0, y_drc = 0.0;
 	int rc = 0;
 	for (int r = 0; r < repeats; r++) {
 		int ci = r % 4;
@@ -922,6 +922,7 @@ do_run_spg3(const char *spg3_path, const char *raw_src, const char *nv12_out_pat
 		isp.wb[1] = 1.0f;
 		isp.wb[2] = cases[ci].wb_b;
 		isp.digital = cases[ci].dg;
+		isp.drc = cases[ci].drc;
 		isp.zoom = 1.0f;
 		memcpy(isp.ccm, cases[ci].warm ? ccm_w28 : ccm_d55, sizeof(isp.ccm));
 
@@ -950,15 +951,16 @@ do_run_spg3(const char *spg3_path, const char *raw_src, const char *nv12_out_pat
 		double ym = (double)y_sum / (double)(y_len / 4u);
 		double um = (double)u_sum / (double)(uv_len / 8u);
 		double vm = (double)v_sum / (double)(uv_len / 8u);
-		printf("[SPG3_RUN #%d %-12s] %ux%u %.1f ms | Y=%.2f U=%.2f V=%.2f nz=%llu\n",
+		printf("[SPG3_RUN #%d %-13s] %ux%u %.1f ms | Y=%.2f U=%.2f V=%.2f nz=%llu\n",
 		    r, cases[ci].tag, out_w, out_h, ms, ym, um, vm, (unsigned long long)y_nz);
 		if (y_nz == 0) {
 			fprintf(stderr, "FAIL: shot %d output all zeros!\n", r);
 			rc = 30 + r;
 			break;
 		}
-		if (r == 0) { u_first = um; v_first = vm; }
+		if (r == 0) { y_first = ym; u_first = um; v_first = vm; }
 		if (r == 1) { u_warm = um; v_warm = vm; }
+		if (r == 2) { y_drc = ym; }
 	}
 
 	if (rc == 0 && repeats >= 2) {
@@ -968,6 +970,15 @@ do_run_spg3(const char *spg3_path, const char *raw_src, const char *nv12_out_pat
 		if (du <= 0.5 || dv <= 0.5) {
 			fprintf(stderr, "FAIL: chroma polarity inverted or WB not applied (dU=%+.2f dV=%+.2f)!\n", du, dv);
 			rc = 39;
+		}
+	}
+	if (rc == 0 && repeats >= 3) {
+		double dy = y_drc - y_first;
+		printf("[SPG3_DRC_VERIFY] IPE680 HW Gamma DRC 1.85 vs 1.00: Y=%.2f -> %.2f (dY=%+.2f, expect >+6.0)\n",
+		    y_first, y_drc, dy);
+		if (dy <= 6.0) {
+			fprintf(stderr, "FAIL: live IPE680 hardware RGB Gamma LUT did not lift luma (dY=%+.2f)!\n", dy);
+			rc = 38;
 		}
 	}
 

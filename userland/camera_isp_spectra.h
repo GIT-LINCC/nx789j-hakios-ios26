@@ -46,6 +46,7 @@
 #define SPG3_DYN_OFE_WB_INV_B_Q12   9u  /* OFE 0x0ce84: round(4096 / B) */
 #define SPG3_DYN_OFE_DG_Q10         10u /* OFE 0x0d270/0x0d274: (dg_q10 << 16) | dg_q10 */
 #define SPG3_DYN_IPE_CCM_6REGS      11u /* IPE 0x15768..0x1577c: 6 u32s, 12-bit signed Q7 */
+#define SPG3_DYN_IPE_GAMMA_256      12u /* IPE 0x01/02/03_014e08: 256 u32s, (delta_10b<<10)|base_10b */
 
 struct spg3_header {
 	uint32_t magic;
@@ -154,8 +155,10 @@ struct spg3_3a_params {
 	float    b_gain;
 	float    digital_gain;
 	float    iso;
+	float    drc;
 	float    ccm[3][3];
 	bool     has_ccm;
+	bool     has_drc;
 };
 
 /* Pure math & SPG3 validation helpers (host-tested under ASan+UBSan). */
@@ -166,6 +169,7 @@ uint32_t spg3_encode_wb_q12(float gain);
 uint32_t spg3_encode_inv_wb_q12(float gain);
 uint32_t spg3_encode_dg_q10(float digital_gain);
 void spg3_encode_ccm_q7(const float ccm[3][3], uint32_t out_regs[6]);
+void spg3_encode_gamma_lut(float drc, uint32_t out_lut[256]);
 void spg3_copy_nv21_to_nv12_crop(const uint8_t *src_nv21, uint32_t src_w, uint32_t src_h,
     uint32_t src_stride, uint32_t src_uv_off,
     uint8_t *dst_y, size_t dst_y_stride, uint8_t *dst_uv, size_t dst_uv_stride,

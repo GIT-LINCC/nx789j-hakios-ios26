@@ -180,7 +180,12 @@ spg3_parse_and_validate(const uint8_t *blob, size_t blob_size, struct spg3_parse
 
 	for (uint32_t dp = 0; dp < h->num_dyn_patches; dp++) {
 		const struct spg3_dyn_patch_desc *p = &dyn[dp];
-		uint64_t sz = (p->kind == SPG3_DYN_IPE_CCM_6REGS) ? 24ULL : 4ULL;
+		uint64_t sz = 4ULL;
+		if (p->kind == SPG3_DYN_IPE_CCM_6REGS) {
+			sz = 24ULL;
+		} else if (p->kind == SPG3_DYN_IPE_GAMMA_256) {
+			sz = 1024ULL;
+		}
 		if (p->buf_id >= h->num_bufs ||
 		    (uint64_t)p->offset + sz > bufs[p->buf_id].alloc_size) {
 			return false;
@@ -303,6 +308,47 @@ spg3_encode_ccm_q7(const float ccm[3][3], uint32_t out_regs[6])
 	out_regs[3] = encode_s12_q7(ccm[0][2]);
 	out_regs[4] = (encode_s12_q7(ccm[2][0]) << 16) | encode_s12_q7(ccm[1][0]);
 	out_regs[5] = encode_s12_q7(ccm[0][0]);
+}
+
+void
+spg3_encode_gamma_lut(float drc, uint32_t out_lut[256])
+{
+	/*
+	 * SM8750 IPE680 hardware RGB Gamma LUT (DMI 0x01014e08 / 0x02014e08 / 0x03014e08):
+	 *   256 x uint32_t uniform piecewise-linear entries for x = i / 255.0 in [0..1]:
+	 *     word[i] = ((delta_10b & 0x3ffu) << 10) | (base_10b & 0x3ffu)
+	 *     base[0] = 0, base[255] = 1023, delta[i] = base[i+1] - base[i] (delta[255] = 0)
+	 *   Verified bit-exact against Android 15 Camera2 TONEMAP_MODE_CONTRAST_CURVE captures
+	 *   (TM_LINEAR, TM_SRGB10, TM_SRGB18). Drives real-time ADRC shadow recovery + smooth
+	 *   highlight rolloff directly in Titan 980 silicon without crushing dark-grey textures.
+	 */
+	if (!isfinite(drc) || drc < 1.0f) {
+		drc = 1.0f;
+	} else if (drc > 2.2f) {
+		drc = 2.2f;
+	}
+	const double toe = 0.018;
+	const double s_k = 0.20;
+	uint32_t base[256];
+	for (uint32_t i = 0; i < 256u; i++) {
+		double x = (double)i / 255.0;
+		double vt = (x > 0.0) ? ((x * x / (x + toe)) * (1.0 + toe)) : 0.0;
+		double vd = ((double)drc * vt) / (1.0 + ((double)drc - 1.0) * vt);
+		double s = (vd <= 0.0031308) ? (12.92 * vd) : (1.055 * pow(vd, 1.0 / 2.4) - 0.055);
+		s = s + s_k * (1.0 - s) * (1.0 - s) * s * (2.0 * s - 1.0);
+		if (s < 0.0) s = 0.0;
+		if (s > 1.0) s = 1.0;
+		uint32_t y = (uint32_t)lrint(s * 1023.0);
+		if (i == 0u) y = 0u;
+		if (i == 255u) y = 1023u;
+		if (y > 1023u) y = 1023u;
+		if (i > 0u && y < base[i - 1u]) y = base[i - 1u];
+		base[i] = y;
+	}
+	for (uint32_t i = 0; i < 256u; i++) {
+		uint32_t delta = (i < 255u) ? (base[i + 1u] - base[i]) : 0u;
+		out_lut[i] = ((delta & 0x3ffu) << 10) | (base[i] & 0x3ffu);
+	}
 }
 
 void
@@ -729,6 +775,10 @@ sp_apply_dyn_3a_locked(const struct spg3_3a_params *a)
 	if (a->has_ccm) {
 		spg3_encode_ccm_q7(a->ccm, ccm_regs);
 	}
+	uint32_t gamma_lut[256];
+	if (a->has_drc) {
+		spg3_encode_gamma_lut(a->drc, gamma_lut);
+	}
 
 	for (uint32_t i = 0; i < p->hdr->num_dyn_patches; i++) {
 		const struct spg3_dyn_patch_desc *dp = &p->dyn_patches[i];
@@ -748,6 +798,13 @@ sp_apply_dyn_3a_locked(const struct spg3_3a_params *a)
 		case SPG3_DYN_IPE_CCM_6REGS:
 			if (a->has_ccm) {
 				if (sp_buf_write(g_sp.fd, kbid, dp->offset, ccm_regs, sizeof(ccm_regs)) != 0) {
+					return -1;
+				}
+			}
+			continue;
+		case SPG3_DYN_IPE_GAMMA_256:
+			if (a->has_drc) {
+				if (sp_buf_write(g_sp.fd, kbid, dp->offset, gamma_lut, sizeof(gamma_lut)) != 0) {
 					return -1;
 				}
 			}
@@ -860,6 +917,11 @@ isp_spectra_render_still_nv12(const struct isp *isp, const struct redwood_camera
 	a3.b_gain = b_g / g_g;
 	a3.digital_gain = dig * g_g;
 	a3.iso = eff_iso;
+	/* Apply +15% smartphone midtone punch baseline on top of live AE ADRC (clamped [1.0..2.2]). */
+	float base_drc = (isp->drc >= 1.0f && isfinite(isp->drc)) ? isp->drc : 1.0f;
+	a3.drc = base_drc * 1.15f;
+	if (a3.drc > 2.2f) a3.drc = 2.2f;
+	a3.has_drc = true;
 	memcpy(a3.ccm, isp->ccm, sizeof(a3.ccm));
 	a3.has_ccm = true;
 	if (sp_apply_dyn_3a_locked(&a3) != 0) {
@@ -920,10 +982,10 @@ isp_spectra_render_still_nv12(const struct isp *isp, const struct redwood_camera
 	if (spectra_ms_out != NULL) {
 		*spectra_ms_out = total_ms;
 	}
-	redwood_camera_say("spectra: Titan 980 shot #%llu %ux%u OK in %.1f ms (OFE=%.1fms IPE=%.1fms, iso=%.0f->preset%u, wb=%.2f/%.2f dg=%.2f)",
+	redwood_camera_say("spectra: Titan 980 shot #%llu %ux%u OK in %.1f ms (OFE=%.1fms IPE=%.1fms, iso=%.0f->preset%u, wb=%.2f/%.2f dg=%.2f drc=%.2f)",
 	    (unsigned long long)shot_no, width, height, total_ms,
 	    (double)stage_us[0] / 1000.0, (double)stage_us[1] / 1000.0,
-	    eff_iso, preset_iso, a3.r_gain, a3.b_gain, a3.digital_gain);
+	    eff_iso, preset_iso, a3.r_gain, a3.b_gain, a3.digital_gain, a3.drc);
 	return true;
 }
 

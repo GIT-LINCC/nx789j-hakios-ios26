@@ -173,8 +173,10 @@ isp_measure(const struct isp *isp, const struct redwood_camera_frame *f, const u
 {
 	uint32_t cells_w = f->width / 2, cells_h = f->height / 2;
 	double sum[3] = { 0, 0, 0 }, grey[2] = { 0, 0 }, neutral[2] = { 0, 0 }, logs = 0, log_w = 0;
-	double grey_w = 0, neutral_w = 0, dim_grey[2] = { 0, 0 }, dim_w = 0;
-	uint32_t dim_cells = 0;
+	double grey_w = 0, neutral_w = 0, dim_grey[2] = { 0, 0 }, dim_w = 0, hi_grey[2] = { 0, 0 }, hi_w = 0;
+	uint32_t dim_cells = 0, hi_cells = 0;
+	int hi_cut = (int)(WHITE - f->black) * 3 / 4;
+	int clip_cut = (int)(WHITE - f->black) * 9 / 10;
 	float gains[3] = { 1, 1, 1 };
 	int r, b;
 
@@ -218,15 +220,21 @@ isp_measure(const struct isp *isp, const struct redwood_camera_frame *f, const u
 			/* the brightest colour, white balanced: a bluish screen reaches white in blue first */
 			float top = isp != NULL ? fmaxf(cg, fmaxf(cr * isp->wb[0], cb * isp->wb[2])) : fmaxf(cg, fmaxf(cr, cb));
 			/*
-			 * Luminance-weighted central-80% AWB: include non-clipped bright diffuse whites (<90% full scale)
-			 * and weight by green luminance (capped at 512) so genuine illuminated white surfaces (desk, wall,
-			 * paper, keyboard) anchor room white balance instead of dim dark-gray shadows/monitors.
+			 * Luminance-weighted central-80% AWB (emissive-highlight guarded):
+			 * exclude self-luminous displays/lamps (>=75% full scale, kept in fallback for all-bright
+			 * snow/whiteboard scenes) and weight diffuse ambient whites by cg^1.5 capped at 360 so
+			 * illuminated desk/wall surfaces anchor room WB without cool-blue monitors yellowing the room.
 			 */
 			bool in_awb_roi = !use_awb_roi || (u_pos >= 0.10f && u_pos <= 0.90f && v_pos >= 0.10f && v_pos <= 0.90f);
-			if (in_awb_roi && top_v < (int)(WHITE - f->black) * 9 / 10 && g >= 16) {
-				double cgc = cg < 512.0f ? (double)cg : 512.0;
-				double gw = cgc * cgc;
-				if (g >= 48) {
+			if (in_awb_roi && top_v < clip_cut && g >= 16) {
+				double cgc = cg < 360.0f ? (double)cg : 360.0;
+				double gw = cgc * sqrt(cgc);
+				if (top_v >= hi_cut) {
+					hi_grey[0] += gw * ((double)cr / (double)cg);
+					hi_grey[1] += gw * ((double)cb / (double)cg);
+					hi_w += gw;
+					hi_cells++;
+				} else if (g >= 48) {
 					grey[0] += gw * ((double)cr / (double)cg);
 					grey[1] += gw * ((double)cb / (double)cg);
 					grey_w += gw;
@@ -256,6 +264,12 @@ isp_measure(const struct isp *isp, const struct redwood_camera_frame *f, const u
 		s->mean[c] = s->cells ? sum[c] / s->cells : 0;
 	}
 	s->key = log_w > 0 ? exp(logs / log_w) : 0;
+	if (s->grey_cells * 16 < s->cells && hi_cells > 0) {
+		grey[0] += hi_grey[0];
+		grey[1] += hi_grey[1];
+		grey_w += hi_w;
+		s->grey_cells += hi_cells;
+	}
 	if (s->grey_cells * 16 < s->cells && dim_cells > 0) {
 		grey[0] += dim_grey[0];
 		grey[1] += dim_grey[1];
@@ -294,9 +308,9 @@ isp_ae(struct isp *isp, const struct redwood_camera_frame *f, const struct isp_s
 		return false;
 	}
 	double now = (double)f->exposure_lines * f->gain / f->gain_unity * isp->digital, ratio, want;
-	/* Flagship smartphone AE target (16.5% linear key + 99.5% highlight guard at 85% white):
-	 * keeps bright display text & white surfaces crisp/unclipped while holding rich indoor contrast. */
-	double white = WHITE - f->black, target = 0.165 * white * isp->bias, mean = s->key * isp->digital > 0.5 ? s->key * isp->digital : 0.5;
+	/* Flagship smartphone AE target (ISO 12232 18% linear key + 99.5% highlight guard at 90% white):
+	 * pairs with live Titan 980 IPE680 hardware RGB Gamma ADRC so shadows stay rich & monitors unclipped. */
+	double white = WHITE - f->black, target = 0.180 * white * isp->bias, mean = s->key * isp->digital > 0.5 ? s->key * isp->digital : 0.5;
 	double bright = s->bright * isp->digital;
 	uint32_t def_longest = (f->frame_lines_min * 3u) / 2u; /* 20 fps low-light floor (avoids choppy 15fps blur) */
 	if (def_longest > f->frame_lines_max) {
@@ -307,17 +321,21 @@ isp_ae(struct isp *isp, const struct redwood_camera_frame *f, const struct isp_s
 	double digital = 1, drc;
 
 	/*
-	 * Tightly bounded ADRC: avoid lifting true blacks into gray haze (1.32 in bright light,
-	 * tapering smoothly to 1.05 at high ISO >6x, and 1.0 only in true dark).
+	 * Dynamic ADRC headroom: allow 1.85x shadow recovery at clean low/mid ISO (<=4x) where
+	 * OV50E40 SNR is high, tapering smoothly to 1.50x at 16x and 1.30x at >=28x (plus dark-floor
+	 * guard below key=24) so high-ISO darks never turn into gray fog.
 	 */
 	double cur_gain = (double)f->gain / (double)f->gain_unity * (isp->digital > 0.0f ? (double)isp->digital : 1.0);
-	double max_drc = 1.32;
-	if (cur_gain > 6.0) {
-		double tg = (cur_gain - 6.0) / 12.0;
+	double max_drc = 1.85;
+	if (cur_gain > 16.0) {
+		double tg = (cur_gain - 16.0) / 12.0;
 		if (tg > 1.0) {
 			tg = 1.0;
 		}
-		max_drc = 1.32 - tg * 0.27;
+		max_drc = 1.50 - tg * 0.20;
+	} else if (cur_gain > 4.0) {
+		double tg = (cur_gain - 4.0) / 12.0;
+		max_drc = 1.85 - tg * 0.35;
 	}
 	if (s->key < 24.0) {
 		double td = (s->key - 10.0) / 14.0;
@@ -332,7 +350,7 @@ isp_ae(struct isp *isp, const struct redwood_camera_frame *f, const struct isp_s
 			max_drc = dark_cap;
 		}
 	}
-	drc = target / mean * (bright > 0.85 * white ? 1 : bright / (0.85 * white));
+	drc = target / mean * (bright > 0.90 * white ? 1 : bright / (0.90 * white));
 	drc = drc < 1 ? 1 : drc > max_drc ? max_drc : drc;
 	double next_drc = isp->drc > 0 ? isp->drc * 0.75 + drc * 0.25 : drc;
 	if (fabs(next_drc - isp->drc) > 0.01 * isp->drc) {
@@ -349,9 +367,9 @@ isp_ae(struct isp *isp, const struct redwood_camera_frame *f, const struct isp_s
 	}
 	/* (the measured levels are the sensor's: digital gain is applied to the picture only) */
 	ratio = target / mean;
-	if (bright * ratio > 0.85 * white && bright > 0) {
-		double hi_r = 0.85 * white / bright;
-		double min_r = target / mean * 0.44;
+	if (bright * ratio > 0.90 * white && bright > 0) {
+		double hi_r = 0.90 * white / bright;
+		double min_r = target / mean * 0.52;
 		ratio = hi_r > min_r ? hi_r : min_r;
 	}
 	bool cold_ae = isp->ae_steps < 4u;
@@ -364,9 +382,10 @@ isp_ae(struct isp *isp, const struct redwood_camera_frame *f, const struct isp_s
 	double damp = cold_ae ? 0.78 : ((ratio < 0.5 || ratio > 2.0) ? 0.82 : 0.7);
 	isp->ae_steps++;
 	double max_analog = (double)f->gain_max / (double)f->gain_unity;
-	/* Hold smooth 30 fps indoors up to 16x analog gain (~ISO 1600) before extending shutter to 1/20s,
-	 * matching Android viewfinder smoothness, halving motion blur, and doubling AF convergence speed. */
-	double knee = 16.0;
+	/* In 30fps Photo/Video mode (max_frame_lines==0, hardware DW9784 OIS active), extend shutter
+	 * 1/30s -> 1/20s starting at 4x gain (~ISO 400) to capture +50% real photons and cut indoor ISO
+	 * by ~33-50% (matching stock Android 1/25s); 60/120/240fps HFR modes stay locked at frame_lines_min. */
+	double knee = (isp->max_frame_lines == 0u) ? 4.0 : 16.0;
 	if (knee > max_analog) {
 		knee = max_analog;
 	}

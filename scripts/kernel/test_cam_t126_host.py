@@ -903,6 +903,69 @@ main(void)
 		printf("  trial-140 BT.709 TV + 4K 3x3 demosaic + 4K 3DNR + lum-weighted AWB + hi-attenuated USM PASS\n");
 	}
 
+	/* 11. Step 52 (trial-144): Emissive-monitor AWB exclusion + OIS knee=4.0 shutter extension + low-ISO ADRC headroom */
+	{
+		struct isp p4_isp;
+		isp_init(&p4_isp);
+		struct redwood_camera_frame fm = { 0 };
+		fm.width = 64u; fm.height = 64u; fm.stride = 80u; fm.black = 64u; fm.bayer = 0u;
+		uint8_t *raw_mon = calloc((size_t)fm.height * fm.stride, 1);
+		uint16_t rmon[64];
+		for (uint32_t y = 0; y < fm.height; y++) {
+			bool emissive_monitor = (y < 24u); /* top 37%: bright cool-blue screen (B=820 above black >= 75%) */
+			for (uint32_t x = 0; x < fm.width; x++) {
+				int site = ((y & 1u) << 1) | (x & 1u);
+				if (emissive_monitor) {
+					rmon[x] = (site == 0) ? 464u : (site == 3 ? 884u : 664u); /* R=400, G=600, B=820 (B/G=1.37!) */
+				} else {
+					rmon[x] = (site == 0) ? 204u : (site == 3 ? 224u : 344u); /* ambient white desk: R=140, G=280, B=160 (B/G=0.571) */
+				}
+			}
+			pack_raw10_row(raw_mon + (size_t)y * fm.stride, rmon, fm.width);
+		}
+		struct isp_stats st_mon;
+		isp_measure(&p4_isp, &fm, raw_mon, &st_mon);
+		/* Emissive monitor (>=75% full scale) must be excluded so ambient desk anchors room AWB (B/G~0.571)! */
+		assert(st_mon.grey[1] > 0.55 && st_mon.grey[1] < 0.60);
+		free(raw_mon);
+
+		/* Verify OIS knee=4.0 extends 30fps Photo shutter (1/30s -> 1/20s) to cut indoor ISO,
+		 * while 60fps HFR (max_frame_lines==frame_lines_min) stays locked at fast shutter! */
+		struct redwood_camera_frame f_ois = { 0 };
+		f_ois.exposure_lines = 6234u;
+		f_ois.line_ns = 5333u;
+		f_ois.gain = 2048u; /* 8x (ISO 800) */
+		f_ois.gain_unity = 256u;
+		f_ois.gain_max = 16320u;
+		f_ois.frame_lines_min = 6250u;
+		f_ois.frame_lines_max = 12500u;
+		f_ois.margin = 16u;
+		f_ois.black = 64u;
+		struct isp_stats st_ois = { 0 };
+		st_ois.key = 135.0; /* slightly dim -> wants ~1.28x more exposure */
+		st_ois.bright = 600.0;
+		struct redwood_camera_command c_ois;
+		assert(isp_ae(&p4_isp, &f_ois, &st_ois, &c_ois));
+		/* Photo mode (max_frame_lines==0): extends shutter to 9359 (1/20s) and drops gain below 7.5x! */
+		assert(c_ois.a > 7500u && c_ois.c == c_ois.a + f_ois.margin && c_ois.b < 2000u);
+
+		/* Low-ISO high-DR scene (gain=2.5x, bright monitor at 92% white) must reach strong ADRC > 1.60 */
+		struct isp drc_isp;
+		isp_init(&drc_isp);
+		f_ois.gain = 640u; /* 2.5x (ISO 250) */
+		st_ois.key = 95.0;
+		st_ois.bright = 890.0;
+		for (int k = 0; k < 16; k++) {
+			(void)isp_ae(&drc_isp, &f_ois, &st_ois, &c_ois);
+			drc_isp.ae_wait = 0;
+			drc_isp.ae_settle = 0;
+		}
+		assert(drc_isp.drc >= 1.60f && drc_isp.drc <= 1.86f);
+		isp_destroy(&p4_isp);
+		isp_destroy(&drc_isp);
+		printf("  trial-144 emissive-monitor AWB guard + OIS knee=4.0 + low-ISO ADRC headroom PASS\n");
+	}
+
 	printf("TEST_CAM_T126_HOST_ALL_PASS\n");
 	return 0;
 }
