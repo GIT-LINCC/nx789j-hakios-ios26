@@ -78,13 +78,45 @@ spectra_reap_handles(int target_pid)
 	}
 }
 
+static void
+spectra_release_buf_slot(struct spectra_user_buf *b)
+{
+	if (b == NULL || !b->active) {
+		return;
+	}
+	uint32_t sz = b->size;
+	spectra_hw_free_user_buf(b);
+	if (g_spectra.user_buf_bytes >= sz) {
+		g_spectra.user_buf_bytes -= sz;
+	} else {
+		g_spectra.user_buf_bytes = 0;
+	}
+	memset(b, 0, sizeof(*b));
+}
+
+static void
+spectra_reap_bufs(int target_pid)
+{
+	for (uint32_t i = 0; i < SPECTRA_MAX_USER_BUFS; i++) {
+		struct spectra_user_buf *b = &g_spectra.user_bufs[i];
+		if (!b->active) {
+			continue;
+		}
+		if (target_pid == 0 || b->owner_pid == target_pid || !spectra_pid_alive(b->owner_pid)) {
+			spectra_release_buf_slot(b);
+		}
+	}
+}
+
 static int
 spectra_dev_close(dev_t dev __unused, int flags __unused, int devtype __unused, struct proc *p)
 {
 	int pid = spectra_caller_pid(p);
 
 	spectra_lock_acquire();
+	/* Destroy ICP handles BEFORE freeing SMMU DMA buffers so HW cannot DMA into freed pages. */
 	spectra_reap_handles(pid);
+	spectra_reap_bufs(pid);
 	spectra_lock_release();
 	return 0;
 }
@@ -212,6 +244,129 @@ spectra_ioctl_destroy_handle(struct spectra_handle_req *req, int pid)
 	return rc;
 }
 
+static struct spectra_handle_slot *
+spectra_find_handle(uint32_t core_id, uint32_t fw_handle, int pid)
+{
+	if (core_id >= SPECTRA_CORE_COUNT || fw_handle == 0) {
+		return NULL;
+	}
+	for (uint32_t i = 0; i < SPECTRA_MAX_HANDLES; i++) {
+		struct spectra_handle_slot *s = &g_spectra.handles[i];
+		if (s->active && s->core_id == core_id && s->fw_handle == fw_handle &&
+		    (pid == 0 || s->owner_pid == 0 || s->owner_pid == pid)) {
+			return s;
+		}
+	}
+	return NULL;
+}
+
+static struct spectra_user_buf *
+spectra_find_buf(uint32_t buf_id, int pid)
+{
+	if (buf_id == 0 || buf_id > SPECTRA_MAX_USER_BUFS) {
+		return NULL;
+	}
+	struct spectra_user_buf *b = &g_spectra.user_bufs[buf_id - 1u];
+	if (!b->active || (pid != 0 && b->owner_pid != 0 && b->owner_pid != pid)) {
+		return NULL;
+	}
+	return b;
+}
+
+static int
+spectra_ioctl_alloc_buf(struct spectra_buf_alloc_req *req, int pid)
+{
+	if (req->region >= SPECTRA_BUF_REGION_COUNT || req->size == 0 ||
+	    req->size > SPECTRA_USER_BUF_MAX_SIZE || (req->flags & ~SPECTRA_BUF_FLAG_CACHED) != 0) {
+		return EINVAL;
+	}
+	spectra_reap_bufs(-1);
+
+	int free_idx = -1;
+	for (uint32_t i = 0; i < SPECTRA_MAX_USER_BUFS; i++) {
+		if (!g_spectra.user_bufs[i].active) {
+			free_idx = (int)i;
+			break;
+		}
+	}
+	if (free_idx < 0) {
+		return EBUSY;
+	}
+
+	struct spectra_user_buf *b = &g_spectra.user_bufs[free_idx];
+	memset(b, 0, sizeof(*b));
+	int rc = spectra_hw_alloc_user_buf(b, req->region, req->size, req->flags);
+	if (rc != 0) {
+		memset(b, 0, sizeof(*b));
+		return rc;
+	}
+	b->active = true;
+	b->owner_pid = pid;
+	g_spectra.user_buf_bytes += b->size;
+	req->buf_id = (uint32_t)free_idx + 1u;
+	req->iova = b->iova;
+	req->mapped_size = b->size;
+	return 0;
+}
+
+static int
+spectra_ioctl_free_buf(uint32_t buf_id, int pid)
+{
+	struct spectra_user_buf *b = spectra_find_buf(buf_id, pid);
+	if (b == NULL) {
+		return ENOENT;
+	}
+	spectra_release_buf_slot(b);
+	return 0;
+}
+
+static int
+spectra_ioctl_buf_rw(const struct spectra_buf_rw_req *req, int pid, bool is_write)
+{
+	if (req->flags != 0 || req->length == 0 || req->user_ptr == 0) {
+		return EINVAL;
+	}
+	struct spectra_user_buf *b = spectra_find_buf(req->buf_id, pid);
+	if (b == NULL) {
+		return ENOENT;
+	}
+	if (req->offset > b->size || req->length > b->size - req->offset) {
+		return EINVAL;
+	}
+	return is_write ?
+	    spectra_hw_buf_write(b, req->offset, req->length, req->user_ptr) :
+	    spectra_hw_buf_read(b, req->offset, req->length, req->user_ptr);
+}
+
+static int
+spectra_ioctl_config_io(struct spectra_config_io_req *req, int pid)
+{
+	if (req->core_id >= SPECTRA_CORE_COUNT || req->fw_handle == 0 || req->config_iova == 0 ||
+	    (req->flags & ~SPECTRA_CFGIO_FLAG_WRAP_MEM_MAP) != 0) {
+		return EINVAL;
+	}
+	if (spectra_find_handle(req->core_id, req->fw_handle, pid) == NULL) {
+		return ENOENT;
+	}
+	return spectra_hw_config_io(req->core_id, req->fw_handle, req->config_iova,
+	    req->config_size, req->flags, req->timeout_ms,
+	    &req->err_type, &req->scratch_mem_size, &req->rtt_us, &req->smmu_fsr);
+}
+
+static int
+spectra_ioctl_frame_process(struct spectra_frame_req *req, int pid)
+{
+	if (req->core_id >= SPECTRA_CORE_COUNT || req->fw_handle == 0 || req->indirect_iova == 0) {
+		return EINVAL;
+	}
+	if (spectra_find_handle(req->core_id, req->fw_handle, pid) == NULL) {
+		return ENOENT;
+	}
+	return spectra_hw_frame_process(req->core_id, req->fw_handle, req->indirect_iova,
+	    req->request_id, req->timeout_ms,
+	    &req->err_type, &req->rtt_us, &req->smmu_fsr, &req->pfault_info);
+}
+
 static int
 spectra_ioctl_shutdown(uint32_t mask)
 {
@@ -246,6 +401,12 @@ spectra_dev_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int flags __unus
 		case SPECTRA_IOC_CREATE_HANDLE:
 		case SPECTRA_IOC_DESTROY_HANDLE:
 		case SPECTRA_IOC_SHUTDOWN:
+		case SPECTRA_IOC_ALLOC_BUF:
+		case SPECTRA_IOC_FREE_BUF:
+		case SPECTRA_IOC_BUF_WRITE:
+		case SPECTRA_IOC_BUF_READ:
+		case SPECTRA_IOC_CONFIG_IO:
+		case SPECTRA_IOC_FRAME_PROCESS:
 			return EINVAL;
 		default:
 			return ENOTTY;
@@ -275,6 +436,24 @@ spectra_dev_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int flags __unus
 		break;
 	case SPECTRA_IOC_SHUTDOWN:
 		err = spectra_ioctl_shutdown(*(const uint32_t *)data);
+		break;
+	case SPECTRA_IOC_ALLOC_BUF:
+		err = spectra_ioctl_alloc_buf((struct spectra_buf_alloc_req *)data, pid);
+		break;
+	case SPECTRA_IOC_FREE_BUF:
+		err = spectra_ioctl_free_buf(*(const uint32_t *)data, pid);
+		break;
+	case SPECTRA_IOC_BUF_WRITE:
+		err = spectra_ioctl_buf_rw((const struct spectra_buf_rw_req *)data, pid, true);
+		break;
+	case SPECTRA_IOC_BUF_READ:
+		err = spectra_ioctl_buf_rw((const struct spectra_buf_rw_req *)data, pid, false);
+		break;
+	case SPECTRA_IOC_CONFIG_IO:
+		err = spectra_ioctl_config_io((struct spectra_config_io_req *)data, pid);
+		break;
+	case SPECTRA_IOC_FRAME_PROCESS:
+		err = spectra_ioctl_frame_process((struct spectra_frame_req *)data, pid);
 		break;
 	default:
 		err = ENOTTY;
@@ -306,8 +485,14 @@ sysctl_nx789j_spectra_diag(__unused struct sysctl_oid *oidp, __unused void *arg1
 			}
 		}
 	}
+	uint32_t ubufs = 0;
+	for (uint32_t i = 0; i < SPECTRA_MAX_USER_BUFS; i++) {
+		if (g_spectra.user_bufs[i].active) {
+			ubufs++;
+		}
+	}
 	snprintf(buf, sizeof(buf),
-	    "fw0=%u fw1=%u icp0=%u icp1=%u ver0=%#x ver1=%#x api0=%#x api1=%#x ping0=%u ping1=%u hdl=%u/%u dbg=%u/%u cb=%d fsr=%#x err=%d",
+	    "fw0=%u fw1=%u icp0=%u icp1=%u ver0=%#x ver1=%#x api0=%#x api1=%#x ping0=%u ping1=%u frm=%u/%u hdl=%u/%u bufs=%u(%uK) dbg=%u/%u cb=%d fsr=%#x err=%d",
 	    g_spectra.cores[0].fw_present ? 1u : 0u,
 	    g_spectra.cores[1].fw_present ? 1u : 0u,
 	    g_spectra.cores[0].hfi_ready ? 1u : 0u,
@@ -318,7 +503,9 @@ sysctl_nx789j_spectra_diag(__unused struct sysctl_oid *oidp, __unused void *arg1
 	    g_spectra.cores[1].api_version,
 	    g_spectra.cores[0].ping_ok,
 	    g_spectra.cores[1].ping_ok,
-	    h0, h1,
+	    g_spectra.frames_ok[0],
+	    g_spectra.frames_ok[1],
+	    h0, h1, ubufs, g_spectra.user_buf_bytes >> 10,
 	    g_spectra.cores[0].dbg_msgs,
 	    g_spectra.cores[1].dbg_msgs,
 	    g_spectra.smmu_ready ? (int)g_spectra.smmu_cb : -1,

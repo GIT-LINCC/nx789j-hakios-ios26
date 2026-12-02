@@ -15,7 +15,7 @@
 #endif
 
 #define SPECTRA_DEVICE_PATH             "/dev/redwood-spectra"
-#define SPECTRA_ABI_VERSION             1u
+#define SPECTRA_ABI_VERSION             2u
 
 #define SPECTRA_CORE_ICP0               0u      /* CAMERA_ICP.mbn   -> IPE680 */
 #define SPECTRA_CORE_ICP1               1u      /* CAMERA_ICP_1.mbn -> OFE */
@@ -38,6 +38,15 @@
 #define SPECTRA_HANDLE_OFE_RT           0x101u  /* HFI_OFE_HANDLE_TYPE_OFE_RT (1) */
 #define SPECTRA_HANDLE_OFE_NON_RT       0x102u  /* HFI_OFE_HANDLE_TYPE_OFE_NON_RT (2) */
 #define SPECTRA_HANDLE_OFE_SEMI_RT      0x103u  /* HFI_OFE_HANDLE_TYPE_OFE_SEMI_RT (3) */
+
+/* SMMU DMA buffer regions inside msm_cam_smmu_icp CB */
+#define SPECTRA_BUF_REGION_ICP0_SHARED  0u      /* [0x80e00000 .. 0xb9200000) */
+#define SPECTRA_BUF_REGION_ICP1_SHARED  1u      /* [0xb9200000 .. 0xf1600000) */
+#define SPECTRA_BUF_REGION_IO           2u      /* [0xf1600000 .. 0xff000000) */
+#define SPECTRA_BUF_REGION_COUNT        3u
+
+#define SPECTRA_BUF_FLAG_CACHED         (1u << 0)
+#define SPECTRA_CFGIO_FLAG_WRAP_MEM_MAP (1u << 0)
 
 struct spectra_device_info {
 	uint32_t version;
@@ -77,12 +86,60 @@ struct spectra_handle_req {
 	uint32_t err_type;              /* out: firmware HFI err_type */
 };
 
+struct spectra_buf_alloc_req {
+	uint32_t region;                /* SPECTRA_BUF_REGION_* */
+	uint32_t size;                  /* requested size in bytes (<= 48 MiB) */
+	uint32_t flags;                 /* 0 or SPECTRA_BUF_FLAG_CACHED */
+	uint32_t buf_id;                /* out: buffer handle (1..SPECTRA_MAX_USER_BUFS) */
+	uint32_t iova;                  /* out: 64 KiB-aligned 32-bit IOVA in Apps SMMU CB */
+	uint32_t mapped_size;           /* out: page-aligned mapped bytes */
+};
+
+struct spectra_buf_rw_req {
+	uint32_t buf_id;                /* buffer handle from SPECTRA_IOC_ALLOC_BUF */
+	uint32_t offset;                /* byte offset inside buffer */
+	uint32_t length;                /* byte count to transfer */
+	uint32_t flags;                 /* reserved (0) */
+	uint64_t user_ptr;              /* userspace source/destination pointer */
+};
+
+struct spectra_config_io_req {
+	uint32_t core_id;               /* SPECTRA_CORE_ICP0 or SPECTRA_CORE_ICP1 */
+	uint32_t fw_handle;             /* firmware handle from SPECTRA_IOC_CREATE_HANDLE */
+	uint32_t config_iova;           /* 32-bit IOVA of CONFIG_IO payload in core SHARED_MEM */
+	uint32_t config_size;           /* byte size for MEM_MAP when WRAP_MEM_MAP is set */
+	uint32_t flags;                 /* SPECTRA_CFGIO_FLAG_* */
+	uint32_t timeout_ms;            /* 0 -> default 3000 ms */
+	uint32_t err_type;              /* out: firmware HFI err_type */
+	uint32_t scratch_mem_size;      /* out: scratch memory size reported by FW */
+	uint32_t rtt_us;                /* out: round-trip latency in us */
+	uint32_t smmu_fsr;              /* out: SMMU CB FSR */
+};
+
+struct spectra_frame_req {
+	uint32_t core_id;               /* SPECTRA_CORE_ICP0 (IPE) or SPECTRA_CORE_ICP1 (OFE) */
+	uint32_t fw_handle;             /* firmware handle from SPECTRA_IOC_CREATE_HANDLE */
+	uint32_t indirect_iova;         /* 32-bit IOVA of indirect CMD[0] in core SHARED_MEM */
+	uint32_t timeout_ms;            /* 0 -> default 5000 ms */
+	uint64_t request_id;            /* caller sequence tag (echoed in user_data2) */
+	uint32_t err_type;              /* out: firmware HFI err_type */
+	uint32_t rtt_us;                /* out: hardware execution latency in us */
+	uint32_t smmu_fsr;              /* out: SMMU CB FSR */
+	uint32_t pfault_info;           /* out: ICP PFAULT_INFO register */
+};
+
 #define SPECTRA_IOC_GET_INFO            _IOR('S', 1, struct spectra_device_info)
 #define SPECTRA_IOC_BOOT                _IOWR('S', 2, struct spectra_boot_req)
 #define SPECTRA_IOC_PING                _IOWR('S', 3, struct spectra_ping_req)
 #define SPECTRA_IOC_CREATE_HANDLE       _IOWR('S', 4, struct spectra_handle_req)
 #define SPECTRA_IOC_DESTROY_HANDLE      _IOWR('S', 5, struct spectra_handle_req)
 #define SPECTRA_IOC_SHUTDOWN            _IOW('S', 6, uint32_t)
+#define SPECTRA_IOC_ALLOC_BUF           _IOWR('S', 7, struct spectra_buf_alloc_req)
+#define SPECTRA_IOC_FREE_BUF            _IOW('S', 8, uint32_t)
+#define SPECTRA_IOC_BUF_WRITE           _IOW('S', 9, struct spectra_buf_rw_req)
+#define SPECTRA_IOC_BUF_READ            _IOW('S', 10, struct spectra_buf_rw_req)
+#define SPECTRA_IOC_CONFIG_IO           _IOWR('S', 11, struct spectra_config_io_req)
+#define SPECTRA_IOC_FRAME_PROCESS       _IOWR('S', 12, struct spectra_frame_req)
 
 #ifdef KERNEL
 void nx789j_spectra_init(void);

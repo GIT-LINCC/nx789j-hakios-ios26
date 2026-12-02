@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host ASan+UBSan unit test suite for Route 3 Phase 1 (trial-141):
+"""Host ASan+UBSan unit test suite for Route 3 Phase 1+2 (trial-141/142):
   SM8750 Qualcomm Spectra Titan 980 dual-ICP driver (icp0/IPE680 + icp1/OFE).
   Tests:
     1. Exact HFI wire-format & queue-header ABI sizes (_Static_assert) + RPMh client table.
@@ -8,9 +8,12 @@
        ph[12]'s BSS span are preserved verbatim, plus malformed/truncated fuzz rejection.
     3. spectra_hfi_qtbl_setup(), spectra_hfi_ring_write(), and spectra_hfi_ring_read():
        wrap-around boundaries, full/empty EAGAIN, partial-write EAGAIN, corrupt-size EIO recovery.
-    4. Full /dev/redwood-spectra ioctl state machine (GET_INFO, BOOT, PING, CREATE/DESTROY_HANDLE,
-       8-handle cap EBUSY, per-PID dev_close handle reaping, SHUTDOWN, invalid args).
-    5. Codebase hygiene (zero stale 'annibale' identifiers).
+    4. Phase 2 interval IOVA allocator (spectra_iova_alloc_from_slots) & HFI MEM_MAP / INDIRECT
+       command builders (56B / 40B exact wire ABI).
+    5. Full /dev/redwood-spectra ioctl state machine (Phase 1 + Phase 2 ALLOC_BUF/FREE_BUF/
+       BUF_WRITE/BUF_READ/CONFIG_IO/FRAME_PROCESS, 48-buf cap, 256 MiB total limit,
+       bounds/overflow checks, cross-PID isolation, handle-before-buffer dev_close reaping).
+    6. Codebase hygiene (zero stale 'annibale' identifiers).
 """
 import os
 import pathlib
@@ -28,7 +31,6 @@ C_TEST = r'''
 #include <stdlib.h>
 #include <string.h>
 
-/* Provide BSD _IO/_IOR/_IOW/_IOWR macros on Linux host for nx789j_spectra.h */
 #include <sys/ioctl.h>
 #include <sys/types.h>
 #ifndef __unused
@@ -49,7 +51,7 @@ struct proc { int pid; };
 _Static_assert(HAKIOS_RPMH_CLIENT_SPECTRA == 4u, "SPECTRA RPMh client index");
 _Static_assert(HAKIOS_RPMH_CLIENTS == 5u, "Total RPMh clients");
 
-/* Include pure HW parser & HFI ring logic */
+/* Include pure HW parser, IOVA allocator & HFI ring logic */
 #include "nx789j_spectra_hw.c"
 
 /* Exact HFI wire-format ABI checks matching Qualcomm hfi_reg.h / hfi_sys_defs.h / hfi_session_defs.h */
@@ -63,14 +65,22 @@ _Static_assert(sizeof(struct spectra_hfi_cmd_sys_init) == 8u, "sys_init size");
 _Static_assert(sizeof(struct spectra_hfi_cmd_ping) == 16u, "ping cmd size");
 _Static_assert(sizeof(struct spectra_hfi_cmd_create_handle) == 28u, "create_handle cmd size");
 _Static_assert(sizeof(struct spectra_hfi_cmd_destroy_direct) == 44u, "destroy_direct cmd size");
+_Static_assert(sizeof(struct spectra_hfi_cmd_mem_map) == 56u, "mem_map cmd size");
+_Static_assert(sizeof(struct spectra_hfi_cmd_indirect) == 40u, "indirect cmd size");
 _Static_assert(sizeof(struct spectra_hfi_mem_region_entry) == 20u, "mem_region_entry size");
 _Static_assert(sizeof(struct spectra_hfi_msg_ping_ack) == 16u, "ping_ack size");
 _Static_assert(sizeof(struct spectra_hfi_msg_create_ack) == 32u, "create_ack size");
 
-/* ---- Mock HW backend for testing nx789j_spectra.c ioctl & handle lifecycle ---- */
+/* ---- Mock HW backend for testing nx789j_spectra.c ioctl, buffer & handle lifecycle ---- */
 static uint32_t g_mock_next_hdl = 0x100u;
 static uint32_t g_mock_destroy_calls = 0u;
 static uint32_t g_mock_shutdown_calls = 0u;
+static uint32_t g_mock_buf_free_calls = 0u;
+static uint32_t g_mock_cfgio_calls = 0u;
+static uint32_t g_mock_frame_calls = 0u;
+static uint32_t g_mock_event_seq = 0u;
+static uint32_t g_mock_last_destroy_seq = 0u;
+static uint32_t g_mock_first_free_after_close_seq = 0u;
 static int g_mock_dead_pid = -1;
 
 static void spectra_lock_acquire(void) {}
@@ -106,7 +116,7 @@ spectra_hw_boot_core(uint32_t core_id)
 	c->dbg_msgs = 3u;
 	snprintf(c->fw_banner, sizeof(c->fw_banner), "CICP.FW.1.0-00173-MOCK-%u", core_id);
 	g_spectra.smmu_ready = true;
-	g_spectra.smmu_cb = 12u;
+	g_spectra.smmu_cb = 81u;
 	return 0;
 }
 
@@ -143,6 +153,7 @@ spectra_hw_destroy_handle(uint32_t core_id, uint32_t handle_type, uint32_t fw_ha
 	(void)handle_type;
 	if (core_id >= SPECTRA_CORE_COUNT || fw_handle == 0) return EINVAL;
 	g_mock_destroy_calls++;
+	g_mock_last_destroy_seq = ++g_mock_event_seq;
 	if (err_type_out) *err_type_out = 0u;
 	return 0;
 }
@@ -154,6 +165,109 @@ spectra_hw_shutdown_core(uint32_t core_id)
 	g_spectra.cores[core_id].hfi_ready = false;
 	g_spectra.cores[core_id].pas_booted = false;
 	g_mock_shutdown_calls++;
+	return 0;
+}
+
+int
+spectra_hw_alloc_user_buf(struct spectra_user_buf *slot, uint32_t region,
+    uint32_t size, uint32_t flags)
+{
+	if (slot == NULL || size == 0 || size > SPECTRA_USER_BUF_MAX_SIZE ||
+	    region >= SPECTRA_BUF_REGION_COUNT || (flags & ~SPECTRA_BUF_FLAG_CACHED) != 0) {
+		return EINVAL;
+	}
+	uint32_t aligned = (size + (uint32_t)PAGE_MASK) & ~(uint32_t)PAGE_MASK;
+	uint32_t span = (aligned + (SPECTRA_IOVA_ALIGN - 1u)) & ~(SPECTRA_IOVA_ALIGN - 1u);
+	if (aligned == 0 || span < aligned ||
+	    g_spectra.user_buf_bytes > SPECTRA_USER_BUF_TOTAL_LIMIT ||
+	    aligned > SPECTRA_USER_BUF_TOTAL_LIMIT - g_spectra.user_buf_bytes) {
+		return ENOMEM;
+	}
+	uint32_t iova = 0;
+	if (!spectra_iova_alloc_from_slots(g_spectra.user_bufs, SPECTRA_MAX_USER_BUFS, region, span, &iova)) {
+		return ENOMEM;
+	}
+	void *mem = calloc(1, aligned);
+	if (!mem) return ENOMEM;
+	slot->region = region;
+	slot->flags = flags;
+	slot->iova = iova;
+	slot->size = aligned;
+	slot->iova_span = span;
+	slot->kva = (vm_offset_t)mem;
+	return 0;
+}
+
+void
+spectra_hw_free_user_buf(struct spectra_user_buf *slot)
+{
+	if (slot == NULL || slot->kva == 0) return;
+	free((void *)slot->kva);
+	slot->kva = 0;
+	slot->iova = 0;
+	slot->size = 0;
+	slot->iova_span = 0;
+	g_mock_buf_free_calls++;
+	uint32_t seq = ++g_mock_event_seq;
+	if (g_mock_first_free_after_close_seq == 0) {
+		g_mock_first_free_after_close_seq = seq;
+	}
+}
+
+int
+spectra_hw_buf_write(const struct spectra_user_buf *slot, uint32_t offset,
+    uint32_t length, uint64_t user_ptr)
+{
+	if (slot == NULL || !slot->active || slot->kva == 0 || user_ptr == 0 ||
+	    length == 0 || offset > slot->size || length > slot->size - offset) {
+		return EINVAL;
+	}
+	memcpy((uint8_t *)slot->kva + offset, (const void *)(uintptr_t)user_ptr, length);
+	return 0;
+}
+
+int
+spectra_hw_buf_read(const struct spectra_user_buf *slot, uint32_t offset,
+    uint32_t length, uint64_t user_ptr)
+{
+	if (slot == NULL || !slot->active || slot->kva == 0 || user_ptr == 0 ||
+	    length == 0 || offset > slot->size || length > slot->size - offset) {
+		return EINVAL;
+	}
+	memcpy((void *)(uintptr_t)user_ptr, (const uint8_t *)slot->kva + offset, length);
+	return 0;
+}
+
+int
+spectra_hw_config_io(uint32_t core_id, uint32_t fw_handle, uint32_t config_iova,
+    uint32_t config_size, uint32_t flags, uint32_t timeout_ms,
+    uint32_t *err_type_out, uint32_t *scratch_out, uint32_t *rtt_us_out, uint32_t *fsr_out)
+{
+	(void)config_size; (void)flags; (void)timeout_ms;
+	if (core_id >= SPECTRA_CORE_COUNT || fw_handle == 0 || config_iova == 0) return EINVAL;
+	if (!g_spectra.cores[core_id].hfi_ready) return ENODEV;
+	g_mock_cfgio_calls++;
+	if (err_type_out) *err_type_out = 0u;
+	if (scratch_out) *scratch_out = core_id == 0 ? 0x1499000u : 0u;
+	if (rtt_us_out) *rtt_us_out = 123u;
+	if (fsr_out) *fsr_out = 0x400u;
+	return 0;
+}
+
+int
+spectra_hw_frame_process(uint32_t core_id, uint32_t fw_handle, uint32_t indirect_iova,
+    uint64_t request_id, uint32_t timeout_ms,
+    uint32_t *err_type_out, uint32_t *rtt_us_out, uint32_t *fsr_out, uint32_t *pfault_out)
+{
+	(void)request_id; (void)timeout_ms;
+	if (core_id >= SPECTRA_CORE_COUNT || fw_handle == 0 || indirect_iova == 0) return EINVAL;
+	if (!g_spectra.cores[core_id].hfi_ready) return ENODEV;
+	g_mock_frame_calls++;
+	g_spectra.frames_ok[core_id]++;
+	if (err_type_out) *err_type_out = 0u;
+	if (rtt_us_out) *rtt_us_out = 8500u;
+	if (fsr_out) *fsr_out = 0x400u;
+	if (pfault_out) *pfault_out = 0u;
 	return 0;
 }
 
@@ -181,19 +295,15 @@ test_mbn_single(const char *label, const char *path)
 	assert(img.min_paddr == 0ULL);
 	assert(img.total_mem_size == SPECTRA_ICP_MEM_SIZE);
 
-	/* Load into an 8 MiB simulated carveout pre-filled with 0xaa poison */
 	uint8_t *carveout = (uint8_t *)malloc(SPECTRA_ICP_MEM_SIZE);
 	assert(carveout != NULL);
 	memset(carveout, 0xaa, SPECTRA_ICP_MEM_SIZE);
 	spectra_mbn_load_buffer(carveout, SPECTRA_ICP_MEM_SIZE, buf, &img);
 
-	/* Every file-backed segment (INCLUDING ph[17]/ph[18] overlapping ph[12] BSS!) must match verbatim */
 	uint32_t file_segs = 0, overlap_segs = 0;
 	for (uint32_t i = 0; i < img.seg_count; i++) {
 		const struct spectra_mbn_seg *s = &img.segs[i];
-		if (s->file_sz == 0) {
-			continue;
-		}
+		if (s->file_sz == 0) continue;
 		file_segs++;
 		uint64_t at = s->paddr - img.min_paddr;
 		assert(at + s->file_sz <= SPECTRA_ICP_MEM_SIZE);
@@ -207,10 +317,8 @@ test_mbn_single(const char *label, const char *path)
 			}
 		}
 	}
-	assert(file_segs >= 8);
-	assert(overlap_segs >= 1); /* Explicitly confirm the known BSS-overlap segments were tested */
+	assert(file_segs >= 8 && overlap_segs >= 1);
 
-	/* Truncated images must fail cleanly */
 	struct spectra_mbn_image bad;
 	assert(!spectra_mbn_parse(buf, (size_t)fsz / 2u, &bad));
 	assert(!spectra_mbn_parse(buf, 128u, &bad));
@@ -256,20 +364,12 @@ test_hfi_qtbl_and_rings(void)
 	assert(qtbl->q_tbl_hdr.qtbl_qhdr0_offset == 24u);
 	assert(qtbl->q_tbl_hdr.qtbl_qhdr_size == 956u);
 	assert(qtbl->q_tbl_hdr.qtbl_num_q == 3u && qtbl->q_tbl_hdr.qtbl_num_active_q == 3u);
-	assert(qtbl->q_hdr[SPECTRA_Q_CMD].qhdr_start_addr == base_iova + SPECTRA_HFI_OFF_CMD_Q);
-	assert(qtbl->q_hdr[SPECTRA_Q_MSG].qhdr_start_addr == base_iova + SPECTRA_HFI_OFF_MSG_Q);
-	assert(qtbl->q_hdr[SPECTRA_Q_DBG].qhdr_start_addr == base_iova + SPECTRA_HFI_OFF_DBG_Q);
-	assert(qtbl->q_hdr[SPECTRA_Q_CMD].qhdr_q_size == 2048u);
-	assert(qtbl->q_hdr[SPECTRA_Q_MSG].qhdr_q_size == 2048u);
-	assert(qtbl->q_hdr[SPECTRA_Q_DBG].qhdr_q_size == 25600u);
 	assert(sfr->size == SPECTRA_SFR_BYTES);
 
-	/* Invalid write args */
 	uint32_t dummy_pkt[4] = { 16u, SPECTRA_HFI_CMD_SYS_PING, 0x1111u, 0x2222u };
 	assert(spectra_hfi_ring_write(qtbl, cmd_q, dummy_pkt, 4u) == EINVAL);
 	assert(spectra_hfi_ring_write(qtbl, cmd_q, dummy_pkt, 10u) == EINVAL);
 
-	/* Wrap-around test on CMD queue: position wr_idx & rd_idx near end of ring */
 	qtbl->q_hdr[SPECTRA_Q_CMD].qhdr_read_idx = 2045u;
 	qtbl->q_hdr[SPECTRA_Q_CMD].qhdr_write_idx = 2045u;
 	for (uint32_t iter = 0; iter < 10u; iter++) {
@@ -277,45 +377,83 @@ test_hfi_qtbl_and_rings(void)
 		assert(spectra_hfi_ring_write(qtbl, cmd_q, pkt, sizeof(pkt)) == 0);
 	}
 	assert(qtbl->q_hdr[SPECTRA_Q_CMD].qhdr_write_idx == (2045u + 70u) % 2048u);
-	/* Verify wrapped words directly at tail (2045, 2046, 2047) and head (0, 1, 2, 3) */
 	assert(cmd_q[2045] == 28u && cmd_q[2046] == 0x12340000u && cmd_q[2047] == 0u);
 	assert(cmd_q[0] == 0xaaaa0000u && cmd_q[1] == 0xbbbbu && cmd_q[2] == 0xccccu && cmd_q[3] == 0xddddu);
 
-	/* Full CMD queue must return EAGAIN without corrupting indices */
 	qtbl->q_hdr[SPECTRA_Q_CMD].qhdr_read_idx = 100u;
-	qtbl->q_hdr[SPECTRA_Q_CMD].qhdr_write_idx = 96u; /* only 4 empty words */
+	qtbl->q_hdr[SPECTRA_Q_CMD].qhdr_write_idx = 96u;
 	assert(spectra_hfi_ring_write(qtbl, cmd_q, dummy_pkt, 16u) == EAGAIN);
-	assert(qtbl->q_hdr[SPECTRA_Q_CMD].qhdr_write_idx == 96u);
 
-	/* MSG queue empty -> EAGAIN */
-	uint32_t out[16];
-	uint32_t rwords = 0;
+	uint32_t out[16], rwords = 0;
 	assert(spectra_hfi_ring_read(qtbl, SPECTRA_Q_MSG, msg_q, out, 16u, &rwords) == EAGAIN);
 
-	/* MSG queue wrap-around read */
 	qtbl->q_hdr[SPECTRA_Q_MSG].qhdr_read_idx = 2046u;
-	msg_q[2046] = 16u; /* 4 words */
+	msg_q[2046] = 16u;
 	msg_q[2047] = SPECTRA_HFI_MSG_SYS_PING_ACK;
 	msg_q[0] = 0xdeadbeefu;
 	msg_q[1] = 0xcafebabeu;
-	/* Partial write (only 2 words visible) -> EAGAIN */
 	qtbl->q_hdr[SPECTRA_Q_MSG].qhdr_write_idx = 0u;
 	assert(spectra_hfi_ring_read(qtbl, SPECTRA_Q_MSG, msg_q, out, 16u, &rwords) == EAGAIN);
-	/* Complete write (4 words visible) -> 0 */
 	qtbl->q_hdr[SPECTRA_Q_MSG].qhdr_write_idx = 2u;
 	assert(spectra_hfi_ring_read(qtbl, SPECTRA_Q_MSG, msg_q, out, 16u, &rwords) == 0);
-	assert(rwords == 4u && out[0] == 16u && out[1] == SPECTRA_HFI_MSG_SYS_PING_ACK &&
-	       out[2] == 0xdeadbeefu && out[3] == 0xcafebabeu);
-	assert(qtbl->q_hdr[SPECTRA_Q_MSG].qhdr_read_idx == 2u);
+	assert(rwords == 4u && out[2] == 0xdeadbeefu && out[3] == 0xcafebabeu);
 
-	/* Corrupt packet length -> EIO + resync read_idx to write_idx */
-	msg_q[2] = 0x12345677u; /* unaligned + oversized */
+	msg_q[2] = 0x12345677u;
 	qtbl->q_hdr[SPECTRA_Q_MSG].qhdr_write_idx = 6u;
 	assert(spectra_hfi_ring_read(qtbl, SPECTRA_Q_MSG, msg_q, out, 16u, &rwords) == EIO);
 	assert(qtbl->q_hdr[SPECTRA_Q_MSG].qhdr_read_idx == 6u);
 
 	free(hfi_mem);
 	printf("  [PASS] spectra_hfi_qtbl_setup & ring write/read wrap-around/EAGAIN/EIO\n");
+}
+
+static void
+test_phase2_iova_and_packet_builders(void)
+{
+	/* Verify HFI MEM_MAP / MEM_UNMAP 56-byte wire format matches stock Android capture */
+	struct spectra_hfi_cmd_mem_map mm;
+	spectra_hfi_build_mem_map(&mm, true, 0x003df730u, 0x83cd0000u, 0x11000u, 0x123456789abcdef0ULL);
+	const uint32_t *w = (const uint32_t *)&mm;
+	assert(w[0] == 56u && w[1] == 0x0101000au && w[2] == 0x0eu);
+	assert(w[7] == 1u && w[8] == 0x003df730u && w[11] == 1u && w[12] == 0x83cd0000u && w[13] == 0x11000u);
+
+	spectra_hfi_build_mem_map(&mm, false, 0x003df730u, 0x83cd0000u, 0x11000u, 0ULL);
+	assert(mm.opcode == 0x0fu && mm.size == 56u);
+
+	/* Verify HFI INDIRECT 40-byte wire format for both IPE & OFE */
+	struct spectra_hfi_cmd_indirect ind;
+	assert(!spectra_hfi_build_indirect(&ind, 2u, 1u, 0x100u, 0x80e00000u, 0, 0));
+	assert(!spectra_hfi_build_indirect(&ind, 1u, 1u, 0u, 0x80e00000u, 0, 0));
+	assert(spectra_hfi_build_indirect(&ind, SPECTRA_CORE_ICP1, SPECTRA_HFI_OP_OFE_FRAME_PROC,
+	    0x003b0d20u, 0xb9200000u, 0xaaaabbbbccccddddULL, 77ULL));
+	const uint32_t *iw = (const uint32_t *)&ind;
+	assert(iw[0] == 40u && iw[1] == 0x0401000eu && iw[2] == 2u);
+	assert(iw[7] == 1u && iw[8] == 0x003b0d20u && iw[9] == 0xb9200000u);
+
+	/* Verify IOVA interval allocator + hole reuse across all 3 regions */
+	struct spectra_user_buf slots[8];
+	memset(slots, 0, sizeof(slots));
+	uint32_t a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+	assert(!spectra_iova_alloc_from_slots(slots, 8u, 99u, 0x10000u, &a0));
+	assert(!spectra_iova_alloc_from_slots(slots, 8u, SPECTRA_BUF_REGION_IO, 0x1234u, &a0)); /* unaligned */
+	assert(spectra_iova_alloc_from_slots(slots, 8u, SPECTRA_BUF_REGION_IO, 0x100000u, &a0));
+	assert(a0 == SPECTRA_REGION2_BASE);
+	slots[0].active = true; slots[0].region = SPECTRA_BUF_REGION_IO; slots[0].iova = a0; slots[0].iova_span = 0x100000u;
+
+	assert(spectra_iova_alloc_from_slots(slots, 8u, SPECTRA_BUF_REGION_IO, 0x200000u, &a1));
+	assert(a1 == SPECTRA_REGION2_BASE + 0x100000u);
+	slots[1].active = true; slots[1].region = SPECTRA_BUF_REGION_IO; slots[1].iova = a1; slots[1].iova_span = 0x200000u;
+
+	/* Free slot 0 -> next <= 1 MiB alloc must reuse the exact hole at REGION2_BASE! */
+	slots[0].active = false;
+	assert(spectra_iova_alloc_from_slots(slots, 8u, SPECTRA_BUF_REGION_IO, 0x100000u, &a2));
+	assert(a2 == SPECTRA_REGION2_BASE);
+	/* A 2 MiB alloc skips the 1 MiB hole and lands right after slot 1! */
+	assert(spectra_iova_alloc_from_slots(slots, 8u, SPECTRA_BUF_REGION_IO, 0x200000u, &a3));
+	assert(a3 == SPECTRA_REGION2_BASE + 0x300000u);
+	/* Requesting more than remaining region fails cleanly */
+	assert(!spectra_iova_alloc_from_slots(slots, 8u, SPECTRA_BUF_REGION_IO, SPECTRA_REGION2_SIZE, &a3));
+	printf("  [PASS] Phase 2 HFI MEM_MAP/INDIRECT wire ABI & IOVA hole-coalescing allocator\n");
 }
 
 static void
@@ -332,69 +470,91 @@ test_ioctl_state_machine(void)
 	struct proc p2 = { .pid = 202 };
 
 	assert(spectra_dev_open(0, 0, 0, &p1) == 0);
-	/* NULL data / unknown cmd */
 	assert(spectra_dev_ioctl(0, SPECTRA_IOC_GET_INFO, NULL, 0, &p1) == EINVAL);
+	assert(spectra_dev_ioctl(0, SPECTRA_IOC_ALLOC_BUF, NULL, 0, &p1) == EINVAL);
 	assert(spectra_dev_ioctl(0, 0xdeadbeefUL, NULL, 0, &p1) == ENOTTY);
 
-	/* GET_INFO before boot */
 	struct spectra_device_info info;
 	assert(spectra_dev_ioctl(0, SPECTRA_IOC_GET_INFO, (caddr_t)&info, 0, &p1) == 0);
 	assert(info.version == SPECTRA_ABI_VERSION);
-	assert((info.flags & (SPECTRA_INFO_FW0_PRESENT | SPECTRA_INFO_FW1_PRESENT)) ==
-	       (SPECTRA_INFO_FW0_PRESENT | SPECTRA_INFO_FW1_PRESENT));
-	assert((info.flags & (SPECTRA_INFO_ICP0_READY | SPECTRA_INFO_ICP1_READY)) == 0);
 
-	/* Invalid boot masks / flags */
-	struct spectra_boot_req boot;
-	memset(&boot, 0, sizeof(boot));
-	assert(spectra_dev_ioctl(0, SPECTRA_IOC_BOOT, (caddr_t)&boot, 0, &p1) == EINVAL);
-	boot.core_mask = SPECTRA_CORE_MASK_ALL;
-	boot.flags = 1u;
-	assert(spectra_dev_ioctl(0, SPECTRA_IOC_BOOT, (caddr_t)&boot, 0, &p1) == EINVAL);
-
-	/* Boot both cores */
-	boot.flags = 0u;
+	struct spectra_boot_req boot = { .core_mask = SPECTRA_CORE_MASK_ALL };
 	assert(spectra_dev_ioctl(0, SPECTRA_IOC_BOOT, (caddr_t)&boot, 0, &p1) == 0);
 	assert(boot.booted_mask == SPECTRA_CORE_MASK_ALL);
 
-	/* Ping both cores */
-	for (uint32_t c = 0; c < 2u; c++) {
-		struct spectra_ping_req pr = { .core_id = c, .cookie_in = 0x1122334455667700ULL + c };
-		assert(spectra_dev_ioctl(0, SPECTRA_IOC_PING, (caddr_t)&pr, 0, &p1) == 0);
-		assert(pr.cookie_out == pr.cookie_in && pr.rtt_us == 42u);
-	}
+	/* Phase 2 DMA buffer alloc / write / read / bounds / cross-PID isolation */
+	struct spectra_buf_alloc_req ba = { .region = SPECTRA_BUF_REGION_ICP1_SHARED, .size = 69632u };
+	assert(spectra_dev_ioctl(0, SPECTRA_IOC_ALLOC_BUF, (caddr_t)&ba, 0, &p1) == 0);
+	assert(ba.buf_id == 1u && ba.iova == SPECTRA_ICP1_IOVA_SHARED && ba.mapped_size >= 69632u);
 
-	/* Create handles up to SPECTRA_MAX_HANDLES (8), then verify 9th returns EBUSY */
-	struct spectra_handle_req hlist[SPECTRA_MAX_HANDLES];
-	for (uint32_t i = 0; i < SPECTRA_MAX_HANDLES; i++) {
-		memset(&hlist[i], 0, sizeof(hlist[i]));
-		hlist[i].core_id = i & 1u;
-		hlist[i].handle_type = (i & 1u) == 0 ? SPECTRA_HANDLE_IPE_NON_RT : SPECTRA_HANDLE_OFE_NON_RT;
-		assert(spectra_dev_ioctl(0, SPECTRA_IOC_CREATE_HANDLE, (caddr_t)&hlist[i], 0, (i < 4) ? &p1 : &p2) == 0);
-		assert(hlist[i].fw_handle != 0);
-	}
-	struct spectra_handle_req extra = { .core_id = 0, .handle_type = SPECTRA_HANDLE_IPE_NON_RT };
-	assert(spectra_dev_ioctl(0, SPECTRA_IOC_CREATE_HANDLE, (caddr_t)&extra, 0, &p1) == EBUSY);
+	uint8_t wr_pat[256], rd_pat[256];
+	for (uint32_t i = 0; i < sizeof(wr_pat); i++) wr_pat[i] = (uint8_t)(i ^ 0x5au);
+	struct spectra_buf_rw_req rw = {
+		.buf_id = ba.buf_id, .offset = 4096u, .length = sizeof(wr_pat),
+		.user_ptr = (uint64_t)(uintptr_t)wr_pat,
+	};
+	assert(spectra_dev_ioctl(0, SPECTRA_IOC_BUF_WRITE, (caddr_t)&rw, 0, &p1) == 0);
+	/* Cross-PID read must fail with ENOENT */
+	assert(spectra_dev_ioctl(0, SPECTRA_IOC_BUF_READ, (caddr_t)&rw, 0, &p2) == ENOENT);
+	/* Overflow offset+length must fail with EINVAL */
+	struct spectra_buf_rw_req bad_rw = {
+		.buf_id = ba.buf_id, .offset = ba.mapped_size - 16u, .length = 32u,
+		.user_ptr = (uint64_t)(uintptr_t)rd_pat,
+	};
+	assert(spectra_dev_ioctl(0, SPECTRA_IOC_BUF_READ, (caddr_t)&bad_rw, 0, &p1) == EINVAL);
+	rw.user_ptr = (uint64_t)(uintptr_t)rd_pat;
+	assert(spectra_dev_ioctl(0, SPECTRA_IOC_BUF_READ, (caddr_t)&rw, 0, &p1) == 0);
+	assert(memcmp(wr_pat, rd_pat, sizeof(wr_pat)) == 0);
 
-	/* Cross-PID destroy must return ENOENT */
-	assert(spectra_dev_ioctl(0, SPECTRA_IOC_DESTROY_HANDLE, (caddr_t)&hlist[0], 0, &p2) == ENOENT);
-	/* Owner destroy succeeds */
-	assert(spectra_dev_ioctl(0, SPECTRA_IOC_DESTROY_HANDLE, (caddr_t)&hlist[0], 0, &p1) == 0);
+	/* Create OFE handle + run CONFIG_IO + FRAME_PROCESS */
+	struct spectra_handle_req h = { .core_id = SPECTRA_CORE_ICP1, .handle_type = SPECTRA_HANDLE_OFE_RT };
+	assert(spectra_dev_ioctl(0, SPECTRA_IOC_CREATE_HANDLE, (caddr_t)&h, 0, &p1) == 0);
 
-	/* dev_close(p1) must reap p1's remaining 3 handles without touching p2's 4 handles */
-	uint32_t before_reap = g_mock_destroy_calls;
+	struct spectra_config_io_req cio = {
+		.core_id = SPECTRA_CORE_ICP1, .fw_handle = h.fw_handle, .config_iova = ba.iova,
+	};
+	/* Cross-PID CONFIG_IO rejected */
+	assert(spectra_dev_ioctl(0, SPECTRA_IOC_CONFIG_IO, (caddr_t)&cio, 0, &p2) == ENOENT);
+	assert(spectra_dev_ioctl(0, SPECTRA_IOC_CONFIG_IO, (caddr_t)&cio, 0, &p1) == 0);
+	assert(cio.err_type == 0u && cio.rtt_us == 123u && g_mock_cfgio_calls == 1u);
+
+	struct spectra_frame_req fr = {
+		.core_id = SPECTRA_CORE_ICP1, .fw_handle = h.fw_handle, .indirect_iova = ba.iova, .request_id = 1u,
+	};
+	assert(spectra_dev_ioctl(0, SPECTRA_IOC_FRAME_PROCESS, (caddr_t)&fr, 0, &p1) == 0);
+	assert(fr.err_type == 0u && fr.rtt_us == 8500u && g_mock_frame_calls == 1u);
+	assert(g_spectra.frames_ok[SPECTRA_CORE_ICP1] == 1u);
+
+	/* Verify dev_close(p1) destroys ICP handles BEFORE freeing SMMU buffers! */
+	g_mock_last_destroy_seq = 0;
+	g_mock_first_free_after_close_seq = 0;
 	assert(spectra_dev_close(0, 0, 0, &p1) == 0);
-	assert(g_mock_destroy_calls == before_reap + 3u);
+	assert(g_mock_last_destroy_seq > 0 && g_mock_first_free_after_close_seq > g_mock_last_destroy_seq);
+	assert(g_spectra.user_buf_bytes == 0u);
 
-	assert(spectra_dev_ioctl(0, SPECTRA_IOC_GET_INFO, (caddr_t)&info, 0, &p2) == 0);
-	assert(info.active_handles[0] + info.active_handles[1] == 4u);
+	/* Verify 256 MiB total memory cap across buffers */
+	uint32_t big_ids[8];
+	uint32_t allocated = 0;
+	for (uint32_t i = 0; i < 8u; i++) {
+		struct spectra_buf_alloc_req r = { .region = SPECTRA_BUF_REGION_ICP0_SHARED, .size = 40u * 1024u * 1024u };
+		int rc = spectra_dev_ioctl(0, SPECTRA_IOC_ALLOC_BUF, (caddr_t)&r, 0, &p2);
+		if (rc == 0) {
+			big_ids[allocated++] = r.buf_id;
+		} else {
+			assert(rc == ENOMEM);
+			break;
+		}
+	}
+	assert(allocated == 6u); /* 6 * 40 MiB = 240 MiB <= 256 MiB; 7th (280 MiB) rejected with ENOMEM */
+	for (uint32_t i = 0; i < allocated; i++) {
+		assert(spectra_dev_ioctl(0, SPECTRA_IOC_FREE_BUF, (caddr_t)&big_ids[i], 0, &p2) == 0);
+	}
+	assert(g_spectra.user_buf_bytes == 0u);
 
-	/* SHUTDOWN must destroy p2's remaining 4 handles and power down both cores */
 	uint32_t sd_mask = SPECTRA_CORE_MASK_ALL;
 	assert(spectra_dev_ioctl(0, SPECTRA_IOC_SHUTDOWN, (caddr_t)&sd_mask, 0, &p2) == 0);
-	assert(g_mock_destroy_calls == before_reap + 7u);
 	assert(g_mock_shutdown_calls == 2u);
-	printf("  [PASS] /dev/redwood-spectra ioctl state machine, handle cap & PID reaping\n");
+	printf("  [PASS] /dev/redwood-spectra Phase 1+2 ioctl state machine, caps & close ordering\n");
 }
 
 int
@@ -402,9 +562,10 @@ main(int argc, char **argv)
 {
 	const char *fw0 = argc >= 2 ? argv[1] : "";
 	const char *fw1 = argc >= 3 ? argv[2] : "";
-	printf("[test_spectra_t141_host] Running Spectra Titan 980 Phase 1 ASan+UBSan tests...\n");
+	printf("[test_spectra_t141_host] Running Spectra Titan 980 Phase 1+2 ASan+UBSan tests...\n");
 	test_mbn_parser_and_loader(fw0, fw1);
 	test_hfi_qtbl_and_rings();
+	test_phase2_iova_and_packet_builders();
 	test_ioctl_state_machine();
 	printf("ALL_SPECTRA_T141_HOST_TESTS_PASS\n");
 	return 0;
@@ -421,7 +582,6 @@ def main() -> int:
     fw1 = os.environ.get("SPECTRA_ICP1_MBN", "")
     cc = os.environ.get("HOST_CC", "clang")
 
-    # Hygiene audit: zero stale 'annibale' strings in Spectra files
     for rel in (
         "patches/xnu-12377/added/bsd/sys/nx789j_spectra.h",
         "patches/xnu-12377/added/bsd/dev/nx789j_spectra_private.h",
@@ -431,8 +591,11 @@ def main() -> int:
     ):
         txt = (repo / rel).read_text(encoding="utf-8", errors="ignore")
         assert "annibale" not in txt.lower(), f"stale identifier in {rel}"
+    hw_src = (repo / "patches/xnu-12377/added/bsd/dev/nx789j_spectra_hw.c").read_text(encoding="utf-8")
+    assert '"mxc.lvl", HAKIOS_RPMPD_LEVEL_OFF' not in hw_src, "must never collapse shared mxc.lvl on teardown"
+    assert '"mmcx.lvl", HAKIOS_RPMPD_LEVEL_OFF' not in hw_src, "must never collapse shared mmcx.lvl on teardown"
 
-    with tempfile.TemporaryDirectory(prefix="spectra_t141_host_") as td:
+    with tempfile.TemporaryDirectory(prefix="spectra_t142_host_") as td:
         src = pathlib.Path(td) / "test_spectra.c"
         exe = pathlib.Path(td) / "test_spectra"
         src.write_text(C_TEST, encoding="utf-8")

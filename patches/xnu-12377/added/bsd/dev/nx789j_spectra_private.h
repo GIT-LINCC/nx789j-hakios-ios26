@@ -329,6 +329,8 @@ typedef uintptr_t vm_offset_t;
 #define SPECTRA_HFI_OP_IPE_FRAME_PROC   0x6u
 #define SPECTRA_HFI_OP_IPE_ABORT        0x7u
 #define SPECTRA_HFI_OP_IPE_DESTROY      0x8u
+#define SPECTRA_HFI_OP_IPE_MEM_MAP      0xeu
+#define SPECTRA_HFI_OP_IPE_MEM_UNMAP    0xfu
 #define SPECTRA_HFI_OP_OFE_CONFIG_IO    0x1u
 #define SPECTRA_HFI_OP_OFE_FRAME_PROC   0x2u
 #define SPECTRA_HFI_OP_OFE_ABORT        0x3u
@@ -434,6 +436,31 @@ struct spectra_hfi_cmd_destroy_direct {
 	uint64_t destroy_user_data;
 } __attribute__((packed));
 
+struct spectra_hfi_cmd_mem_map {
+	uint32_t size;
+	uint32_t pkt_type;
+	uint32_t opcode;
+	uint64_t user_data1;
+	uint64_t user_data2;
+	uint32_t num_fw_handles;
+	uint32_t fw_handle;
+	uint64_t map_user_data;
+	uint32_t num_regions;
+	uint32_t region_iova;
+	uint32_t region_size;
+} __attribute__((packed));
+
+struct spectra_hfi_cmd_indirect {
+	uint32_t size;
+	uint32_t pkt_type;
+	uint32_t opcode;
+	uint64_t user_data1;
+	uint64_t user_data2;
+	uint32_t num_fw_handles;
+	uint32_t fw_handle;
+	uint32_t indirect_iova;
+} __attribute__((packed));
+
 struct spectra_hfi_mem_region_entry {
 	uint32_t region_id;
 	uint32_t region_type;
@@ -506,8 +533,20 @@ struct spectra_mbn_image {
 };
 
 /* SMMU & DMA tracking */
-#define SPECTRA_MAX_PT_TABLES           96u
+#define SPECTRA_MAX_PT_TABLES           320u
 #define SPECTRA_MAX_HANDLES             8u
+#define SPECTRA_MAX_USER_BUFS           48u
+#define SPECTRA_USER_BUF_MAX_SIZE       (48u * 1024u * 1024u)
+#define SPECTRA_USER_BUF_TOTAL_LIMIT    (256u * 1024u * 1024u)
+#define SPECTRA_IOVA_ALIGN              0x10000u        /* 64 KiB (256B-aligned for >> 8) */
+
+/* Allocatable IOVA windows per region */
+#define SPECTRA_REGION0_BASE            SPECTRA_ICP0_IOVA_SHARED
+#define SPECTRA_REGION0_SIZE            SPECTRA_ICP0_SIZE_SHARED
+#define SPECTRA_REGION1_BASE            SPECTRA_ICP1_IOVA_SHARED
+#define SPECTRA_REGION1_SIZE            SPECTRA_ICP1_SIZE_SHARED
+#define SPECTRA_REGION2_BASE            SPECTRA_IOVA_IO_BASE
+#define SPECTRA_REGION2_SIZE            0x0da00000u     /* [0xf1600000 .. 0xff000000) = 218 MiB */
 
 struct spectra_pt_entry {
 	uint32_t level;
@@ -520,6 +559,17 @@ struct spectra_dma_buf {
 	vm_offset_t kva;
 	uint32_t    iova;
 	uint32_t    size;
+};
+
+struct spectra_user_buf {
+	bool        active;
+	int         owner_pid;
+	uint32_t    region;
+	uint32_t    flags;
+	uint32_t    iova;
+	uint32_t    size;               /* page-aligned allocated size */
+	uint32_t    iova_span;          /* 64 KiB-aligned IOVA span */
+	vm_offset_t kva;
 };
 
 struct spectra_handle_slot {
@@ -590,6 +640,9 @@ struct spectra_controller {
 
 	struct spectra_icp_core cores[SPECTRA_CORE_COUNT];
 	struct spectra_handle_slot handles[SPECTRA_MAX_HANDLES];
+	struct spectra_user_buf user_bufs[SPECTRA_MAX_USER_BUFS];
+	uint32_t    user_buf_bytes;
+	uint32_t    frames_ok[SPECTRA_CORE_COUNT];
 	int32_t     last_error;
 };
 
@@ -604,6 +657,14 @@ int  spectra_hfi_ring_write(struct spectra_hfi_qtbl *qtbl, uint32_t *cmd_q,
     const void *pkt, uint32_t pkt_bytes);
 int  spectra_hfi_ring_read(struct spectra_hfi_qtbl *qtbl, uint32_t q_id,
     const uint32_t *ring_q, uint32_t *out_words, uint32_t max_words, uint32_t *words_read);
+bool spectra_iova_region_bounds(uint32_t region, uint32_t *base_out, uint32_t *size_out);
+bool spectra_iova_alloc_from_slots(const struct spectra_user_buf *bufs, uint32_t count,
+    uint32_t region, uint32_t span, uint32_t *iova_out);
+void spectra_hfi_build_mem_map(struct spectra_hfi_cmd_mem_map *cmd, bool is_map,
+    uint32_t fw_handle, uint32_t iova, uint32_t size, uint64_t user_data1);
+bool spectra_hfi_build_indirect(struct spectra_hfi_cmd_indirect *cmd, uint32_t core_id,
+    uint32_t opcode, uint32_t fw_handle, uint32_t indirect_iova,
+    uint64_t user_data1, uint64_t user_data2);
 
 /* Hardware control entry points */
 void spectra_hw_init_static(void);
@@ -613,6 +674,19 @@ int  spectra_hw_ping_core(uint32_t core_id, uint64_t cookie, uint64_t *echo_out,
 int  spectra_hw_create_handle(uint32_t core_id, uint32_t handle_type, uint32_t *fw_handle_out, uint32_t *err_type_out);
 int  spectra_hw_destroy_handle(uint32_t core_id, uint32_t handle_type, uint32_t fw_handle, uint32_t *err_type_out);
 int  spectra_hw_shutdown_core(uint32_t core_id);
+int  spectra_hw_alloc_user_buf(struct spectra_user_buf *slot, uint32_t region,
+    uint32_t size, uint32_t flags);
+void spectra_hw_free_user_buf(struct spectra_user_buf *slot);
+int  spectra_hw_buf_write(const struct spectra_user_buf *slot, uint32_t offset,
+    uint32_t length, uint64_t user_ptr);
+int  spectra_hw_buf_read(const struct spectra_user_buf *slot, uint32_t offset,
+    uint32_t length, uint64_t user_ptr);
+int  spectra_hw_config_io(uint32_t core_id, uint32_t fw_handle, uint32_t config_iova,
+    uint32_t config_size, uint32_t flags, uint32_t timeout_ms,
+    uint32_t *err_type_out, uint32_t *scratch_out, uint32_t *rtt_us_out, uint32_t *fsr_out);
+int  spectra_hw_frame_process(uint32_t core_id, uint32_t fw_handle, uint32_t indirect_iova,
+    uint64_t request_id, uint32_t timeout_ms,
+    uint32_t *err_type_out, uint32_t *rtt_us_out, uint32_t *fsr_out, uint32_t *pfault_out);
 uint32_t spectra_hw_read_smmu_fsr(void);
 
 #endif /* _BSD_DEV_NX789J_SPECTRA_PRIVATE_H_ */

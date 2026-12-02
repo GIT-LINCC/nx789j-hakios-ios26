@@ -335,6 +335,117 @@ spectra_hw_init_static(void)
 	c1->size_shared = SPECTRA_ICP1_SIZE_SHARED;
 }
 
+bool
+spectra_iova_region_bounds(uint32_t region, uint32_t *base_out, uint32_t *size_out)
+{
+	uint32_t base = 0, size = 0;
+
+	if (region == SPECTRA_BUF_REGION_ICP0_SHARED) {
+		base = SPECTRA_REGION0_BASE;
+		size = SPECTRA_REGION0_SIZE;
+	} else if (region == SPECTRA_BUF_REGION_ICP1_SHARED) {
+		base = SPECTRA_REGION1_BASE;
+		size = SPECTRA_REGION1_SIZE;
+	} else if (region == SPECTRA_BUF_REGION_IO) {
+		base = SPECTRA_REGION2_BASE;
+		size = SPECTRA_REGION2_SIZE;
+	} else {
+		return false;
+	}
+	if (base_out != NULL) {
+		*base_out = base;
+	}
+	if (size_out != NULL) {
+		*size_out = size;
+	}
+	return true;
+}
+
+bool
+spectra_iova_alloc_from_slots(const struct spectra_user_buf *bufs, uint32_t count,
+    uint32_t region, uint32_t span, uint32_t *iova_out)
+{
+	uint32_t base = 0, total = 0;
+
+	if (bufs == NULL || iova_out == NULL || span == 0 ||
+	    (span & (SPECTRA_IOVA_ALIGN - 1u)) != 0 ||
+	    !spectra_iova_region_bounds(region, &base, &total) || span > total) {
+		return false;
+	}
+
+	uint64_t end_lim = (uint64_t)base + (uint64_t)total;
+	uint64_t cand = (uint64_t)base;
+
+	for (uint32_t iter = 0; iter <= count; iter++) {
+		bool conflict = false;
+		if (cand + (uint64_t)span > end_lim) {
+			return false;
+		}
+		for (uint32_t i = 0; i < count; i++) {
+			const struct spectra_user_buf *b = &bufs[i];
+			if (!b->active || b->region != region || b->iova_span == 0) {
+				continue;
+			}
+			uint64_t b0 = (uint64_t)b->iova;
+			uint64_t b1 = b0 + (uint64_t)b->iova_span;
+			if (cand < b1 && cand + (uint64_t)span > b0) {
+				uint64_t next = (b1 + (SPECTRA_IOVA_ALIGN - 1ULL)) &
+				    ~((uint64_t)SPECTRA_IOVA_ALIGN - 1ULL);
+				if (next <= cand || next > end_lim) {
+					return false;
+				}
+				cand = next;
+				conflict = true;
+				break;
+			}
+		}
+		if (!conflict) {
+			*iova_out = (uint32_t)cand;
+			return true;
+		}
+	}
+	return false;
+}
+
+void
+spectra_hfi_build_mem_map(struct spectra_hfi_cmd_mem_map *cmd, bool is_map,
+    uint32_t fw_handle, uint32_t iova, uint32_t size, uint64_t user_data1)
+{
+	_Static_assert(sizeof(struct spectra_hfi_cmd_mem_map) == 56u, "HFI MEM_MAP must be 56B");
+	memset(cmd, 0, sizeof(*cmd));
+	cmd->size = (uint32_t)sizeof(*cmd);
+	cmd->pkt_type = SPECTRA_HFI_CMD_IPE_DIRECT;
+	cmd->opcode = is_map ? SPECTRA_HFI_OP_IPE_MEM_MAP : SPECTRA_HFI_OP_IPE_MEM_UNMAP;
+	cmd->user_data1 = user_data1;
+	cmd->num_fw_handles = 1u;
+	cmd->fw_handle = fw_handle;
+	cmd->num_regions = 1u;
+	cmd->region_iova = iova;
+	cmd->region_size = size;
+}
+
+bool
+spectra_hfi_build_indirect(struct spectra_hfi_cmd_indirect *cmd, uint32_t core_id,
+    uint32_t opcode, uint32_t fw_handle, uint32_t indirect_iova,
+    uint64_t user_data1, uint64_t user_data2)
+{
+	_Static_assert(sizeof(struct spectra_hfi_cmd_indirect) == 40u, "HFI INDIRECT must be 40B");
+	if (cmd == NULL || core_id >= SPECTRA_CORE_COUNT || fw_handle == 0 || indirect_iova == 0) {
+		return false;
+	}
+	memset(cmd, 0, sizeof(*cmd));
+	cmd->size = (uint32_t)sizeof(*cmd);
+	cmd->pkt_type = (core_id == SPECTRA_CORE_ICP0) ?
+	    SPECTRA_HFI_CMD_IPE_INDIRECT : SPECTRA_HFI_CMD_OFE_INDIRECT;
+	cmd->opcode = opcode;
+	cmd->user_data1 = user_data1;
+	cmd->user_data2 = user_data2;
+	cmd->num_fw_handles = 1u;
+	cmd->fw_handle = fw_handle;
+	cmd->indirect_iova = indirect_iova;
+	return true;
+}
+
 #ifndef NX789J_SPECTRA_HOST_TEST
 
 /* ---- Kernel MMIO, cache, timer, SMC PAS helpers --------------------------------------------- */
@@ -629,6 +740,37 @@ sp_smmu_map_page(uint32_t iova, uint64_t pa, uint64_t attrs)
 	p3[idx3] = (pa & SPECTRA_PTE_ADDR_MASK) | attrs;
 	sp_cache_civac(&p3[idx3], sizeof(uint64_t));
 	return true;
+}
+
+static void
+sp_smmu_unmap_page(uint32_t iova)
+{
+	uint32_t idx1 = (iova >> 30) & 0x1ffu;
+	uint32_t idx2 = (iova >> 21) & 0x1ffu;
+	uint32_t idx3 = (iova >> 12) & 0x1ffu;
+	uint32_t key2 = (idx1 << 9) | idx2;
+
+	for (uint32_t i = 0; i < g_spectra.table_count; i++) {
+		if (g_spectra.tables[i].level == 2u && g_spectra.tables[i].key == key2) {
+			uint64_t *p3 = (uint64_t *)g_spectra.tables[i].kva;
+			if (p3[idx3] != 0) {
+				p3[idx3] = 0ULL;
+				sp_cache_civac(&p3[idx3], sizeof(uint64_t));
+			}
+			return;
+		}
+	}
+}
+
+static void
+sp_smmu_unmap_range(uint32_t iova, uint32_t size)
+{
+	for (uint32_t off = 0; off < size; off += 4096u) {
+		sp_smmu_unmap_page(iova + off);
+	}
+	if (g_spectra.smmu_ready) {
+		(void)sp_smmu_tlb_sync();
+	}
 }
 
 static bool
@@ -969,6 +1111,41 @@ sp_enable_gdsc(vm_offset_t base, uint32_t off, const char *name, bool *we_starte
 }
 
 static void
+sp_gdsc_set_hw_ctrl(vm_offset_t base, uint32_t off, const char *name)
+{
+	if (base == 0) {
+		return;
+	}
+	uint32_t v = sp_r32(base, off);
+	if (v != UINT32_MAX) {
+		/* Hand GDSC to CPAS HW control (REGULATOR_MODE_FAST: bit 1 = HW_CONTROL, bit 0 = 0). */
+		sp_w32(base, off, (v & ~1u) | 2u);
+		sp_sleep_us(5);
+		spectra_say("GDSC %s (+%#x) -> HW_CONTROL (%#x -> %#x, cfg=%#x)\n",
+		    name, off, v, sp_r32(base, off), sp_r32(base, off + 4u));
+	}
+}
+
+static void
+sp_gdsc_clear_hw_ctrl(vm_offset_t base, uint32_t off)
+{
+	if (base == 0) {
+		return;
+	}
+	uint32_t v = sp_r32(base, off);
+	if (v != UINT32_MAX && (v & 2u) != 0) {
+		/* Return GDSC to SW control (REGULATOR_MODE_NORMAL: clear HW_CONTROL bit 1, keep ON). */
+		sp_w32(base, off, v & ~3u);
+		for (uint32_t i = 0; i < 300u; i++) {
+			if ((sp_r32(base, off + 4u) & (1u << 16)) != 0) {
+				break;
+			}
+			sp_sleep_us(10);
+		}
+	}
+}
+
+static void
 sp_collapse_gdsc(vm_offset_t base, uint32_t off)
 {
 	if (base == 0) {
@@ -1059,19 +1236,21 @@ sp_base_power_and_clocks_up(void)
 	if (!g_spectra.rpmh_voted) {
 		bool mmcx_ok = hakios_rpmh_arc_request(HAKIOS_RPMH_CLIENT_SPECTRA, "mmcx.lvl", HAKIOS_RPMPD_LEVEL_NOM);
 		bool mxc_ok = hakios_rpmh_arc_request(HAKIOS_RPMH_CLIENT_SPECTRA, "mxc.lvl", HAKIOS_RPMPD_LEVEL_NOM);
-		uint32_t mm1_v = hakios_rpmh_bcm_kbps("MM1", 1600000ULL, 1u);
 		uint32_t mm0_v = hakios_rpmh_bcm_kbps("MM0", 1600000ULL, 1u);
 		uint32_t mc0_v = hakios_rpmh_bcm_kbps("MC0", 1600000ULL, 1u);
+		bool mm0_ok = mm0_v != 0 ? hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_SPECTRA, "MM0", mm0_v, mm0_v, false) : false;
+		bool mc0_ok = mc0_v != 0 ? hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_SPECTRA, "MC0", mc0_v, mc0_v, false) : false;
+		g_spectra.rpmh_voted = mmcx_ok || mxc_ok || mm0_ok || mc0_ok;
+		spectra_say("RPMh shared votes mmcx=%u mxc=%u mm0=%u(%u) mc0=%u(%u)\n",
+		    (unsigned)mmcx_ok, (unsigned)mxc_ok,
+		    (unsigned)mm0_ok, mm0_v, (unsigned)mc0_ok, mc0_v);
+	}
+	{
+		uint32_t mm1_v = hakios_rpmh_bcm_kbps("MM1", 1600000ULL, 1u);
 		if (mm1_v == 0) {
 			mm1_v = 1u;
 		}
-		bool mm1_ok = hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_SPECTRA, "MM1", mm1_v, mm1_v, false);
-		bool mm0_ok = mm0_v != 0 ? hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_SPECTRA, "MM0", mm0_v, mm0_v, false) : false;
-		bool mc0_ok = mc0_v != 0 ? hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_SPECTRA, "MC0", mc0_v, mc0_v, false) : false;
-		g_spectra.rpmh_voted = mmcx_ok || mxc_ok || mm1_ok || mm0_ok || mc0_ok;
-		spectra_say("RPMh votes mmcx=%u mxc=%u mm1=%u(%u) mm0=%u(%u) mc0=%u(%u)\n",
-		    (unsigned)mmcx_ok, (unsigned)mxc_ok, (unsigned)mm1_ok, mm1_v,
-		    (unsigned)mm0_ok, mm0_v, (unsigned)mc0_ok, mc0_v);
+		(void)hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_SPECTRA, "MM1", mm1_v, mm1_v, false);
 	}
 
 	if (g_spectra.gcc == 0) {
@@ -1169,6 +1348,10 @@ sp_core_clocks_up(uint32_t core_id)
 		    !sp_enable_cbcr(g_spectra.camcc, SPECTRA_CBCR_CAMNOC_NRT_IPE, false, true, "camnoc_ipe")) {
 			return false;
 		}
+		sp_gdsc_set_hw_ctrl(g_spectra.camcc, SPECTRA_CAMCC_IPE0_GDSCR, "ipe0");
+		spectra_say("CPAS ipe0 pwr_ctrl=%#x pwr_status=%#x\n",
+		    sp_r32(g_spectra.cpas_top, SPECTRA_CPAS_IPE0_PWR_CTRL),
+		    sp_r32(g_spectra.cpas_top, SPECTRA_CPAS_IPE0_PWR_STATUS));
 		return true;
 	}
 
@@ -1201,6 +1384,10 @@ sp_core_clocks_up(uint32_t core_id)
 	    !sp_enable_cbcr(g_spectra.camcc, SPECTRA_CBCR_CAMNOC_NRT_OFE_H, false, true, "camnoc_ofe_h")) {
 		return false;
 	}
+	sp_gdsc_set_hw_ctrl(g_spectra.camcc, SPECTRA_CAMCC_OFE_GDSCR, "ofe");
+	spectra_say("CPAS ofe pwr_ctrl=%#x pwr_status=%#x\n",
+	    sp_r32(g_spectra.cpas_top, SPECTRA_CPAS_OFE_PWR_CTRL),
+	    sp_r32(g_spectra.cpas_top, SPECTRA_CPAS_OFE_PWR_STATUS));
 	return true;
 }
 
@@ -1211,6 +1398,9 @@ sp_core_clocks_down(uint32_t core_id)
 		return;
 	}
 	if (core_id == SPECTRA_CORE_ICP0) {
+		if (g_spectra.ipe_gdsc_on) {
+			sp_gdsc_clear_hw_ctrl(g_spectra.camcc, SPECTRA_CAMCC_IPE0_GDSCR);
+		}
 		sp_disable_cbcr(g_spectra.camcc, SPECTRA_CBCR_CAMNOC_NRT_IPE);
 		sp_disable_cbcr(g_spectra.camcc, SPECTRA_CBCR_IPE_PPS);
 		sp_disable_cbcr(g_spectra.camcc, SPECTRA_CBCR_IPE_NPS);
@@ -1224,6 +1414,9 @@ sp_core_clocks_down(uint32_t core_id)
 		sp_disable_cbcr(g_spectra.camcc, SPECTRA_CBCR_ICP0);
 		sp_disable_cbcr(g_spectra.camcc, SPECTRA_CBCR_ICP0_AHB);
 	} else {
+		if (g_spectra.ofe_gdsc_on) {
+			sp_gdsc_clear_hw_ctrl(g_spectra.camcc, SPECTRA_CAMCC_OFE_GDSCR);
+		}
 		sp_disable_cbcr(g_spectra.camcc, SPECTRA_CBCR_CAMNOC_NRT_OFE_H);
 		sp_disable_cbcr(g_spectra.camcc, SPECTRA_CBCR_CAMNOC_NRT_OFE_A);
 		sp_disable_cbcr(g_spectra.camcc, SPECTRA_CBCR_CAMNOC_NRT_OFE_M);
@@ -1242,14 +1435,14 @@ sp_core_clocks_down(uint32_t core_id)
 		sp_disable_cbcr(g_spectra.camcc, SPECTRA_CBCR_ICP1_AHB);
 	}
 
-	/* Only release our private RPMh slot when both ICP cores are powered down. */
-	if (!g_spectra.cores[0].pas_booted && !g_spectra.cores[1].pas_booted && g_spectra.rpmh_voted) {
+	/*
+	 * Release only our private MM1 camera-NOC BCM vote when both ICP cores are off.
+	 * NEVER zero shared SoC rails (mmcx.lvl / mxc.lvl / MM0 / MC0) on teardown:
+	 * MDSS/DPU/DSI0 and /dev/redwood-camera rely on UEFI/shared MXC+MMCX staying powered
+	 * (same rule as nx789j_iris_hw.c and hakios_dada_camera.c).
+	 */
+	if (!g_spectra.cores[0].pas_booted && !g_spectra.cores[1].pas_booted) {
 		(void)hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_SPECTRA, "MM1", 0, 0, false);
-		(void)hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_SPECTRA, "MM0", 0, 0, false);
-		(void)hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_SPECTRA, "MC0", 0, 0, false);
-		(void)hakios_rpmh_arc_request(HAKIOS_RPMH_CLIENT_SPECTRA, "mmcx.lvl", HAKIOS_RPMPD_LEVEL_OFF);
-		(void)hakios_rpmh_arc_request(HAKIOS_RPMH_CLIENT_SPECTRA, "mxc.lvl", HAKIOS_RPMPD_LEVEL_OFF);
-		g_spectra.rpmh_voted = false;
 		g_spectra.clocks_on = false;
 	}
 }
@@ -1442,7 +1635,7 @@ sp_send_cmd(struct spectra_icp_core *c, const void *pkt, uint32_t pkt_bytes)
 }
 
 static int
-sp_wait_msg(struct spectra_icp_core *c, uint32_t want_pkt_type,
+sp_wait_msg_op(struct spectra_icp_core *c, uint32_t want_pkt_type, uint32_t want_opcode,
     uint32_t *out_words, uint32_t max_words, uint32_t *words_out, uint32_t timeout_ms)
 {
 	uint8_t *base = (uint8_t *)c->hfi_mem.kva;
@@ -1461,7 +1654,8 @@ sp_wait_msg(struct spectra_icp_core *c, uint32_t want_pkt_type,
 		if (rc == 0) {
 			sp_cache_civac(&qtbl->q_hdr[SPECTRA_Q_MSG].qhdr_read_idx, sizeof(uint32_t));
 			uint32_t ptype = words >= 2u ? out_words[1] : 0u;
-			if (ptype == want_pkt_type) {
+			uint32_t op = words >= 3u ? out_words[2] : 0u;
+			if (ptype == want_pkt_type && (want_opcode == 0 || op == want_opcode)) {
 				if (words_out != NULL) {
 					*words_out = words;
 				}
@@ -1471,19 +1665,26 @@ sp_wait_msg(struct spectra_icp_core *c, uint32_t want_pkt_type,
 				spectra_say("[%s] HFI EVENT_NOTIFY hdl=%#x ev=%#x d1=%#x d2=%#x\n",
 				    c->name, out_words[2], out_words[3], out_words[4], out_words[5]);
 			} else if (ptype != SPECTRA_HFI_MSG_SYS_IDLE) {
-				spectra_say("[%s] HFI msg type=%#x len=%u (waiting for %#x)\n",
-				    c->name, ptype, words * 4u, want_pkt_type);
+				spectra_say("[%s] HFI msg type=%#x op=%#x len=%u (waiting %#x/%#x)\n",
+				    c->name, ptype, op, words * 4u, want_pkt_type, want_opcode);
 			}
 		}
-		sp_sleep_us(500);
+		sp_sleep_us(200);
 	}
 
 	sp_drain_dbg_q(c);
 	uint32_t pf = sp_r32(c->csr_va, SPECTRA_ICP_PFAULT_INFO);
 	uint32_t fsr = spectra_hw_read_smmu_fsr();
-	spectra_say("[%s] timeout waiting for HFI msg %#x (pfault=%#x smmu_fsr=%#x)\n",
-	    c->name, want_pkt_type, pf, fsr);
+	spectra_say("[%s] timeout waiting for HFI msg %#x/%#x (pfault=%#x smmu_fsr=%#x)\n",
+	    c->name, want_pkt_type, want_opcode, pf, fsr);
 	return ETIMEDOUT;
+}
+
+static int
+sp_wait_msg(struct spectra_icp_core *c, uint32_t want_pkt_type,
+    uint32_t *out_words, uint32_t max_words, uint32_t *words_out, uint32_t timeout_ms)
+{
+	return sp_wait_msg_op(c, want_pkt_type, 0u, out_words, max_words, words_out, timeout_ms);
 }
 
 static void
@@ -1839,6 +2040,311 @@ spectra_hw_destroy_handle(uint32_t core_id, uint32_t handle_type, uint32_t fw_ha
 	spectra_say("[%s] DESTROY_HANDLE fw_handle=%#x -> op=%u err=%u\n",
 	    c->name, fw_handle, ack->opcode, ack->err_type);
 	return ack->err_type == 0 ? 0 : EIO;
+}
+
+int
+spectra_hw_alloc_user_buf(struct spectra_user_buf *slot, uint32_t region,
+    uint32_t size, uint32_t flags)
+{
+	if (slot == NULL || size == 0 || size > SPECTRA_USER_BUF_MAX_SIZE ||
+	    region >= SPECTRA_BUF_REGION_COUNT || (flags & ~SPECTRA_BUF_FLAG_CACHED) != 0) {
+		return EINVAL;
+	}
+	if (!sp_smmu_setup()) {
+		return EIO;
+	}
+
+	uint32_t aligned = (size + (uint32_t)PAGE_MASK) & ~(uint32_t)PAGE_MASK;
+	uint32_t span = (aligned + (SPECTRA_IOVA_ALIGN - 1u)) & ~(SPECTRA_IOVA_ALIGN - 1u);
+	if (aligned == 0 || span < aligned ||
+	    g_spectra.user_buf_bytes > SPECTRA_USER_BUF_TOTAL_LIMIT ||
+	    aligned > SPECTRA_USER_BUF_TOTAL_LIMIT - g_spectra.user_buf_bytes) {
+		return ENOMEM;
+	}
+
+	uint32_t iova = 0;
+	if (!spectra_iova_alloc_from_slots(g_spectra.user_bufs, SPECTRA_MAX_USER_BUFS,
+	    region, span, &iova)) {
+		spectra_say("IOVA alloc failed region=%u span=%#x\n", region, span);
+		return ENOMEM;
+	}
+
+	vm_offset_t kva = 0;
+	if (kmem_alloc(kernel_map, &kva, aligned, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+	    VM_KERN_MEMORY_BSD) != KERN_SUCCESS || kva == 0) {
+		spectra_say("kmem_alloc failed region=%u size=%#x\n", region, aligned);
+		return ENOMEM;
+	}
+	sp_cache_civac((const void *)kva, aligned);
+
+	uint64_t attrs = (flags & SPECTRA_BUF_FLAG_CACHED) != 0 ?
+	    SPECTRA_PTE_NORMAL_WB : SPECTRA_PTE_NORMAL_NC;
+	for (uint32_t off = 0; off < aligned; off += 4096u) {
+		uint64_t pa = kvtophys(kva + off);
+		if (!sp_smmu_map_page(iova + off, pa, attrs)) {
+			if (off > 0) {
+				sp_smmu_unmap_range(iova, off);
+			}
+			kmem_free(kernel_map, kva, aligned);
+			spectra_say("SMMU map failed region=%u iova=%#x off=%#x\n", region, iova, off);
+			return ENOMEM;
+		}
+	}
+	if (!sp_smmu_tlb_sync()) {
+		sp_smmu_unmap_range(iova, aligned);
+		kmem_free(kernel_map, kva, aligned);
+		return EIO;
+	}
+
+	slot->region = region;
+	slot->flags = flags;
+	slot->iova = iova;
+	slot->size = aligned;
+	slot->iova_span = span;
+	slot->kva = kva;
+	return 0;
+}
+
+void
+spectra_hw_free_user_buf(struct spectra_user_buf *slot)
+{
+	if (slot == NULL || slot->kva == 0 || slot->size == 0) {
+		return;
+	}
+	sp_smmu_unmap_range(slot->iova, slot->size);
+	kmem_free(kernel_map, slot->kva, slot->size);
+	slot->kva = 0;
+	slot->iova = 0;
+	slot->size = 0;
+	slot->iova_span = 0;
+}
+
+int
+spectra_hw_buf_write(const struct spectra_user_buf *slot, uint32_t offset,
+    uint32_t length, uint64_t user_ptr)
+{
+	if (slot == NULL || !slot->active || slot->kva == 0 || user_ptr == 0 ||
+	    length == 0 || offset > slot->size || length > slot->size - offset) {
+		return EINVAL;
+	}
+	int rc = copyin((user_addr_t)user_ptr, (void *)(slot->kva + offset), (size_t)length);
+	if (rc != 0) {
+		return rc;
+	}
+	sp_cache_civac((const void *)(slot->kva + offset), (size_t)length);
+	return 0;
+}
+
+int
+spectra_hw_buf_read(const struct spectra_user_buf *slot, uint32_t offset,
+    uint32_t length, uint64_t user_ptr)
+{
+	if (slot == NULL || !slot->active || slot->kva == 0 || user_ptr == 0 ||
+	    length == 0 || offset > slot->size || length > slot->size - offset) {
+		return EINVAL;
+	}
+	sp_cache_civac((const void *)(slot->kva + offset), (size_t)length);
+	return copyout((const void *)(slot->kva + offset), (user_addr_t)user_ptr, (size_t)length);
+}
+
+static int
+sp_send_ipe_mem_map(struct spectra_icp_core *c, bool is_map, uint32_t fw_handle,
+    uint32_t iova, uint32_t size, uint32_t timeout_ms, uint32_t *err_out)
+{
+	struct spectra_hfi_cmd_mem_map cmd;
+	uint64_t tag = (is_map ? 0x4d41500000000000ULL : 0x554e4d0000000000ULL) | fw_handle;
+
+	spectra_hfi_build_mem_map(&cmd, is_map, fw_handle, iova, size, tag);
+	int rc = sp_send_cmd(c, &cmd, (uint32_t)sizeof(cmd));
+	if (rc != 0) {
+		return rc;
+	}
+	uint32_t msg[SPECTRA_MAX_MSG_WORDS];
+	uint32_t words = 0;
+	rc = sp_wait_msg_op(c, SPECTRA_HFI_MSG_IPE_DIRECT_ACK, cmd.opcode,
+	    msg, SPECTRA_MAX_MSG_WORDS, &words, timeout_ms);
+	if (rc != 0) {
+		return rc;
+	}
+	if (words * 4u < offsetof(struct spectra_hfi_msg_async_ack, msg_data)) {
+		return EIO;
+	}
+	const struct spectra_hfi_msg_async_ack *ack = (const struct spectra_hfi_msg_async_ack *)msg;
+	if (err_out != NULL) {
+		*err_out = ack->err_type;
+	}
+	spectra_say("[%s] MEM_%s hdl=%#x iova=%#x sz=%#x -> err=%u\n",
+	    c->name, is_map ? "MAP" : "UNMAP", fw_handle, iova, size, ack->err_type);
+	return ack->err_type == 0 ? 0 : EIO;
+}
+
+int
+spectra_hw_config_io(uint32_t core_id, uint32_t fw_handle, uint32_t config_iova,
+    uint32_t config_size, uint32_t flags, uint32_t timeout_ms,
+    uint32_t *err_type_out, uint32_t *scratch_out, uint32_t *rtt_us_out, uint32_t *fsr_out)
+{
+	if (core_id >= SPECTRA_CORE_COUNT || fw_handle == 0 || config_iova == 0) {
+		return EINVAL;
+	}
+	struct spectra_icp_core *c = &g_spectra.cores[core_id];
+	if (!c->hfi_ready) {
+		return ENODEV;
+	}
+	uint32_t tmo = timeout_ms > 0 ? timeout_ms : 3000u;
+	if (tmo > 15000u) {
+		tmo = 15000u;
+	}
+
+	uint64_t t0 = sp_now_us();
+	bool mapped = false;
+	if (core_id == SPECTRA_CORE_ICP0 && (flags & SPECTRA_CFGIO_FLAG_WRAP_MEM_MAP) != 0 && config_size > 0) {
+		uint32_t map_err = 0;
+		int mrc = sp_send_ipe_mem_map(c, true, fw_handle, config_iova, config_size, tmo, &map_err);
+		if (mrc != 0) {
+			if (err_type_out != NULL) {
+				*err_type_out = map_err;
+			}
+			if (fsr_out != NULL) {
+				*fsr_out = spectra_hw_read_smmu_fsr();
+			}
+			return mrc;
+		}
+		mapped = true;
+	}
+
+	uint32_t op = (core_id == SPECTRA_CORE_ICP0) ?
+	    SPECTRA_HFI_OP_IPE_CONFIG_IO : SPECTRA_HFI_OP_OFE_CONFIG_IO;
+	uint32_t want_ack = (core_id == SPECTRA_CORE_ICP0) ?
+	    SPECTRA_HFI_MSG_IPE_INDIR_ACK : SPECTRA_HFI_MSG_OFE_INDIR_ACK;
+
+	struct spectra_hfi_cmd_indirect cmd;
+	if (!spectra_hfi_build_indirect(&cmd, core_id, op, fw_handle, config_iova,
+	    0x4346470000000000ULL | fw_handle, 0ULL)) {
+		if (mapped) {
+			(void)sp_send_ipe_mem_map(c, false, fw_handle, config_iova, config_size, tmo, NULL);
+		}
+		return EINVAL;
+	}
+
+	int rc = sp_send_cmd(c, &cmd, (uint32_t)sizeof(cmd));
+	uint32_t fw_err = 0;
+	uint32_t scratch_sz = 0;
+	if (rc == 0) {
+		uint32_t msg[SPECTRA_MAX_MSG_WORDS];
+		uint32_t words = 0;
+		rc = sp_wait_msg_op(c, want_ack, op, msg, SPECTRA_MAX_MSG_WORDS, &words, tmo);
+		if (rc == 0) {
+			if (words * 4u < offsetof(struct spectra_hfi_msg_async_ack, msg_data)) {
+				rc = EIO;
+			} else {
+				const struct spectra_hfi_msg_async_ack *ack =
+				    (const struct spectra_hfi_msg_async_ack *)msg;
+				fw_err = ack->err_type;
+				if (words * 4u >= offsetof(struct spectra_hfi_msg_async_ack, msg_data) + 4u) {
+					scratch_sz = ack->msg_data[0];
+				}
+				if (fw_err != 0) {
+					rc = EIO;
+				}
+			}
+		}
+	}
+
+	if (mapped) {
+		(void)sp_send_ipe_mem_map(c, false, fw_handle, config_iova, config_size, tmo, NULL);
+	}
+	sp_drain_dbg_q(c);
+	uint64_t dt = sp_now_us() - t0;
+	uint32_t fsr = spectra_hw_read_smmu_fsr();
+	if (err_type_out != NULL) {
+		*err_type_out = fw_err;
+	}
+	if (scratch_out != NULL) {
+		*scratch_out = scratch_sz;
+	}
+	if (rtt_us_out != NULL) {
+		*rtt_us_out = (uint32_t)(dt > UINT32_MAX ? UINT32_MAX : dt);
+	}
+	if (fsr_out != NULL) {
+		*fsr_out = fsr;
+	}
+	spectra_say("[%s] CONFIG_IO hdl=%#x iova=%#x -> rc=%d err=%#x scratch=%#x rtt=%u us fsr=%#x\n",
+	    c->name, fw_handle, config_iova, rc, fw_err, scratch_sz,
+	    (uint32_t)(dt > UINT32_MAX ? UINT32_MAX : dt), fsr);
+	return rc;
+}
+
+int
+spectra_hw_frame_process(uint32_t core_id, uint32_t fw_handle, uint32_t indirect_iova,
+    uint64_t request_id, uint32_t timeout_ms,
+    uint32_t *err_type_out, uint32_t *rtt_us_out, uint32_t *fsr_out, uint32_t *pfault_out)
+{
+	if (core_id >= SPECTRA_CORE_COUNT || fw_handle == 0 || indirect_iova == 0) {
+		return EINVAL;
+	}
+	struct spectra_icp_core *c = &g_spectra.cores[core_id];
+	if (!c->hfi_ready) {
+		return ENODEV;
+	}
+	uint32_t tmo = timeout_ms > 0 ? timeout_ms : 5000u;
+	if (tmo > 20000u) {
+		tmo = 20000u;
+	}
+
+	uint32_t op = (core_id == SPECTRA_CORE_ICP0) ?
+	    SPECTRA_HFI_OP_IPE_FRAME_PROC : SPECTRA_HFI_OP_OFE_FRAME_PROC;
+	uint32_t want_ack = (core_id == SPECTRA_CORE_ICP0) ?
+	    SPECTRA_HFI_MSG_IPE_INDIR_ACK : SPECTRA_HFI_MSG_OFE_INDIR_ACK;
+
+	struct spectra_hfi_cmd_indirect cmd;
+	if (!spectra_hfi_build_indirect(&cmd, core_id, op, fw_handle, indirect_iova,
+	    0x46524d0000000000ULL | fw_handle, request_id)) {
+		return EINVAL;
+	}
+
+	uint64_t t0 = sp_now_us();
+	int rc = sp_send_cmd(c, &cmd, (uint32_t)sizeof(cmd));
+	uint32_t fw_err = 0;
+	if (rc == 0) {
+		uint32_t msg[SPECTRA_MAX_MSG_WORDS];
+		uint32_t words = 0;
+		rc = sp_wait_msg_op(c, want_ack, op, msg, SPECTRA_MAX_MSG_WORDS, &words, tmo);
+		if (rc == 0) {
+			if (words * 4u < offsetof(struct spectra_hfi_msg_async_ack, msg_data)) {
+				rc = EIO;
+			} else {
+				const struct spectra_hfi_msg_async_ack *ack =
+				    (const struct spectra_hfi_msg_async_ack *)msg;
+				fw_err = ack->err_type;
+				if (fw_err != 0) {
+					rc = EIO;
+				}
+			}
+		}
+	}
+	sp_drain_dbg_q(c);
+	uint64_t dt = sp_now_us() - t0;
+	uint32_t fsr = spectra_hw_read_smmu_fsr();
+	uint32_t pf = c->csr_va != 0 ? sp_r32(c->csr_va, SPECTRA_ICP_PFAULT_INFO) : 0u;
+	if (err_type_out != NULL) {
+		*err_type_out = fw_err;
+	}
+	if (rtt_us_out != NULL) {
+		*rtt_us_out = (uint32_t)(dt > UINT32_MAX ? UINT32_MAX : dt);
+	}
+	if (fsr_out != NULL) {
+		*fsr_out = fsr;
+	}
+	if (pfault_out != NULL) {
+		*pfault_out = pf;
+	}
+	if (rc == 0 && fw_err == 0) {
+		g_spectra.frames_ok[core_id]++;
+	}
+	spectra_say("[%s] FRAME_PROCESS hdl=%#x req=%llu iova=%#x -> rc=%d err=%#x rtt=%u us fsr=%#x pf=%#x\n",
+	    c->name, fw_handle, (unsigned long long)request_id, indirect_iova, rc, fw_err,
+	    (uint32_t)(dt > UINT32_MAX ? UINT32_MAX : dt), fsr, pf);
+	return rc;
 }
 
 int
