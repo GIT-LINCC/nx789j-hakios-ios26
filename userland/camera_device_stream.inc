@@ -352,6 +352,7 @@ render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t wi
 		}
 	}
 
+	bool used_spectra = false;
 	bool used_gpu = false;
 	double gpu_ms = 0.0;
 	if (pf != PF_BGRA && !do_preview_nr) {
@@ -360,10 +361,16 @@ render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t wi
 		size_t ys = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
 		size_t cs = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
 		bool video_range = (pf == PF_420V || pf == PF_X420 || pf == PF_X422);
-		used_gpu = isp_gpu_render_nv12(isp, f, raw, yp, ys, cp, cs, width, height,
-		    video_range, job.still, &gpu_ms);
+		if (job.still) {
+			used_spectra = isp_spectra_render_still_nv12(isp, f, raw, yp, ys, cp, cs,
+			    width, height, video_range, &gpu_ms);
+		}
+		if (!used_spectra) {
+			used_gpu = isp_gpu_render_nv12(isp, f, raw, yp, ys, cp, cs, width, height,
+			    video_range, job.still, &gpu_ms);
+		}
 	}
-	if (!used_gpu) {
+	if (!used_spectra && !used_gpu) {
 		dispatch_apply_f(job.pieces,
 		    dispatch_get_global_queue(governed ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INTERACTIVE, 0),
 		    &job, render_piece);
@@ -419,7 +426,7 @@ render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t wi
 		bool video_range = (pf == PF_420V || pf == PF_X420 || pf == PF_X422);
 		unsigned n = 0;
 
-		if (!used_gpu) {
+		if (!used_spectra && !used_gpu) {
 			isp_enhance_still_nv12(isp, f, yp, ys, cp, cs, width, height, video_range);
 		}
 		for (uint32_t y = 0; y + 1 < height; y += 16) {
@@ -478,7 +485,8 @@ render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t wi
 		say("%s: %ux%u %c%c%c%c made of every pixel in %.0f ms (%s); Y %.0f Cb %.0f Cr %.0f; exposure %u lines gain %.2fx, AE's tone curve %.2f",
 		    out->name, width, height, pf >> 24, pf >> 16 & 255, pf >> 8 & 255, pf & 255,
 		    (double)(mach_absolute_time() - began) * tb.numer / tb.denom / 1e6,
-		    used_gpu ? "Adreno830 GPU Vulkan" : (governed ? "CPU QOS_CLASS_UTILITY" : "CPU QOS_CLASS_USER_INTERACTIVE"),
+		    used_spectra ? "Spectra Titan 980 HW ISP" :
+		    (used_gpu ? "Adreno830 GPU Vulkan" : (governed ? "CPU QOS_CLASS_UTILITY" : "CPU QOS_CLASS_USER_INTERACTIVE")),
 		    still_y, still_cb, still_cr,
 		    f->exposure_lines, f->gain_unity ? (double)f->gain / f->gain_unity : 0, isp->drc);
 	}
@@ -1468,6 +1476,10 @@ worker(void *context)
 		uint32_t want_mode = stream_desired_hw_mode(s);
 		if (want_mode != active_mode) {
 			struct redwood_camera_profile next_prof;
+			if (s->still_queue != NULL) {
+				dispatch_sync(s->still_queue, ^{});
+			}
+			isp_spectra_shutdown();
 			camera_native_stop(device);
 			device = camera_native_open_mode(s->camera->sensor, want_mode, &next_prof);
 			if (device < 0) {
@@ -1768,6 +1780,7 @@ worker(void *context)
 	}
 	free(buffer);
 	isp_destroy(&isp);
+	isp_spectra_shutdown();
 	camera_native_stop(device);
 	pthread_mutex_lock(&s->lock);
 	if (s->flash_lit && s->torch >= 0) {

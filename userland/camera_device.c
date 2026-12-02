@@ -41,6 +41,7 @@
 #define CM_PTRAUTH_FUNC(disc)
 #endif
 #include "camera_isp.h"
+#include "camera_isp_spectra.h"
 #include "camera_device_native.inc"
 
 extern void redwood_media_log_line(const char *buf, size_t len);

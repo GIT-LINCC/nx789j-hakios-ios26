@@ -1213,10 +1213,17 @@ sp_taycan_pll_up(vm_offset_t cc, uint32_t base, uint32_t l_val, uint32_t alpha_v
 static bool
 sp_rcg_set(vm_offset_t cc, uint32_t cmd_off, uint32_t cfg_val, const char *name)
 {
+	uint32_t cmd = sp_r32(cc, cmd_off);
 	uint32_t orig = sp_r32(cc, cmd_off + 4u);
 	uint32_t next = (orig & ~0x371fu) | cfg_val;
 
-	sp_w32(cc, cmd_off, sp_r32(cc, cmd_off) | 2u); /* ROOT_EN */
+	/* Avoid glitching a shared running RCG (e.g. slow_ahb/fast_ahb/camnoc_axi while
+	 * /dev/redwood-camera is actively streaming) when it already holds the exact config. */
+	if ((orig & 0x371fu) == cfg_val && (cmd & (1u << 31)) == 0) {
+		return true;
+	}
+
+	sp_w32(cc, cmd_off, cmd | 2u); /* ROOT_EN */
 	sp_w32(cc, cmd_off + 4u, next);
 	sp_w32(cc, cmd_off, sp_r32(cc, cmd_off) | 1u); /* UPDATE */
 	for (uint32_t i = 0; i < 200u; i++) {
@@ -1606,9 +1613,17 @@ sp_drain_dbg_q(struct spectra_icp_core *c)
 			}
 			c->dbg_msgs++;
 			if (clen > 0) {
-				spectra_say("[%s] FW_DBG: %s\n", c->name, text);
 				if (strnstr(text, "CICP.FW", clen) != NULL || c->fw_banner[0] == '\0') {
 					strlcpy(c->fw_banner, text, sizeof(c->fw_banner));
+				}
+				/* Log firmware errors, version banners, and HFI completion responses without
+				 * flooding the serial console with hundreds of per-frame CICP_FW_L/M traces. */
+				if (strnstr(text, "CICP_FW_E", clen) != NULL ||
+				    strnstr(text, "CICP.FW", clen) != NULL ||
+				    strnstr(text, "Responding opcode", clen) != NULL ||
+				    strnstr(text, "ERROR", clen) != NULL ||
+				    strnstr(text, "FAIL", clen) != NULL) {
+					spectra_say("[%s] FW_DBG: %s\n", c->name, text);
 				}
 			}
 		}

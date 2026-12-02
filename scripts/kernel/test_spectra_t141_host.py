@@ -588,12 +588,175 @@ def main() -> int:
         "patches/xnu-12377/added/bsd/dev/nx789j_spectra_hw.c",
         "patches/xnu-12377/added/bsd/dev/nx789j_spectra.c",
         "userland/spectra_test.c",
+        "userland/camera_isp_spectra.h",
+        "userland/camera_isp_spectra.c",
     ):
         txt = (repo / rel).read_text(encoding="utf-8", errors="ignore")
         assert "annibale" not in txt.lower(), f"stale identifier in {rel}"
     hw_src = (repo / "patches/xnu-12377/added/bsd/dev/nx789j_spectra_hw.c").read_text(encoding="utf-8")
     assert '"mxc.lvl", HAKIOS_RPMPD_LEVEL_OFF' not in hw_src, "must never collapse shared mxc.lvl on teardown"
     assert '"mmcx.lvl", HAKIOS_RPMPD_LEVEL_OFF' not in hw_src, "must never collapse shared mmcx.lvl on teardown"
+
+    spg3_path = os.environ.get("SPECTRA_SPG3_BIN", "")
+    userland_dir = repo / "userland"
+
+    spg3_test_c = r'''
+#define CAMERA_ISP_SPECTRA_HOST_TEST 1
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "camera_isp_spectra.c"
+
+static void
+test_3a_encoders_bit_exact(void)
+{
+	/* Verify exact match against Android 15 Camera2 differential probe ground truth: */
+	/* 1) STOCK_ISO100_D55: exact Q12 R=9935/4096 (2.42554), B=8111/4096 (1.98022) */
+	const float d55_r = 9935.0f / 4096.0f;
+	const float d55_b = 8111.0f / 4096.0f;
+	assert(spg3_encode_wb_q10(1.0f) == 0x400u);
+	assert(spg3_encode_wb_q10(d55_b) == 0x7ecu);
+	assert(spg3_encode_wb_q10(d55_r) == 0x9b4u);
+	assert(spg3_encode_wb_q12(1.0f) == 0x1000u);
+	assert(spg3_encode_wb_q12(d55_b) == 0x1fafu);
+	assert(spg3_encode_wb_q12(d55_r) == 0x26cfu);
+	assert(spg3_encode_inv_wb_q12(d55_r) == 0x699u);
+	assert(spg3_encode_inv_wb_q12(d55_b) == 0x814u || spg3_encode_inv_wb_q12(d55_b) == 0x815u);
+
+	/* 2) STOCK_ISO100_W28: exact Q12 R=6216/4096 (1.51758), B=12979/4096 (3.16870) */
+	const float w28_r = 6216.0f / 4096.0f;
+	const float w28_b = 12979.0f / 4096.0f;
+	assert(spg3_encode_wb_q10(w28_r) == 0x612u);
+	assert(spg3_encode_wb_q10(w28_b) == 0xcadu);
+	assert(spg3_encode_inv_wb_q12(w28_r) == 0xa8bu);
+	assert(spg3_encode_inv_wb_q12(w28_b) == 0x50cu || spg3_encode_inv_wb_q12(w28_b) == 0x50du);
+
+	/* 3) MANUAL_DG2: digital_gain 1.0 -> 0x444 (1092), 2.0 -> 0x889 (2185) */
+	assert(spg3_encode_dg_q10(1.0f) == 0x0444u);
+	assert(spg3_encode_dg_q10(2.0f) == 0x0889u);
+
+	/* 4) IPE680 CC13 CCM: STOCK_ISO100_D55 & STOCK_ISO100_W28 exact 6-register match */
+	const float ccm_d55[3][3] = {
+		{  2.039f, -1.078f,  0.039f },
+		{ -0.016f,  1.133f, -0.109f },
+		{  0.148f, -0.836f,  1.688f },
+	};
+	uint32_t regs[6] = { 0 };
+	spg3_encode_ccm_q7(ccm_d55, regs);
+	assert(regs[0] == 0x0f950091u);
+	assert(regs[1] == 0x00000f76u);
+	assert(regs[2] == 0x00d80ff2u);
+	assert(regs[3] == 0x00000005u);
+	assert(regs[4] == 0x00130ffeu);
+	assert(regs[5] == 0x00000105u);
+
+	const float ccm_w28[3][3] = {
+		{  2.094f, -1.031f, -0.070f },
+		{ -0.063f,  1.008f,  0.063f },
+		{  0.078f, -0.977f,  1.898f },
+	};
+	spg3_encode_ccm_q7(ccm_w28, regs);
+	assert(regs[0] == 0x0f830081u);
+	assert(regs[1] == 0x00000f7cu);
+	assert(regs[2] == 0x00f30008u);
+	assert(regs[3] == 0x00000ff7u);
+	assert(regs[4] == 0x000a0ff8u);
+	assert(regs[5] == 0x0000010cu);
+
+	/* NaN/Inf/extreme input clamping */
+	assert(spg3_encode_wb_q10(NAN) == 0x400u);
+	assert(spg3_encode_wb_q10(100.0f) == 8192u);
+	assert(spg3_encode_dg_q10(-5.0f) == 0x0444u);
+
+	/* 5) Verify NV21 (VU) -> NV12 (UV) center-crop + 420f/420v conversion */
+	uint8_t src_nv21[8 * 4 + 8 * 2];
+	memset(src_nv21, 0, sizeof(src_nv21));
+	for (uint32_t y = 0; y < 4u; y++) {
+		for (uint32_t x = 0; x < 8u; x++) {
+			src_nv21[y * 8u + x] = (uint8_t)(y * 16u + x);
+		}
+	}
+	/* Center-crop 8x4 -> 4x2 starts at x0=2, y0=0? Wait: y0 = ((4-2)/2)&~1 = 0! Put V=0x20, U=0xe0 at x=2..5 */
+	uint8_t *su = src_nv21 + 32u;
+	for (uint32_t x = 0; x < 8u; x += 2u) {
+		su[x + 0u] = 0x20u; /* V (Cr) in NV21 */
+		su[x + 1u] = 0xe0u; /* U (Cb) in NV21 */
+	}
+	uint8_t dst_y[4 * 2] = { 0 }, dst_uv[4 * 1] = { 0 };
+	spg3_copy_nv21_to_nv12_crop(src_nv21, 8u, 4u, 8u, 32u, dst_y, 4u, dst_uv, 4u, 4u, 2u, false);
+	assert(dst_y[0] == 2u && dst_y[3] == 5u && dst_y[4] == 18u);
+	assert(dst_uv[0] == 0xe0u && dst_uv[1] == 0x20u && dst_uv[2] == 0xe0u && dst_uv[3] == 0x20u);
+	/* Video-range 420v check (0->16, 255->235 Y; UV 0xe0->213, 0x20->44) */
+	spg3_copy_nv21_to_nv12_crop(src_nv21, 8u, 4u, 8u, 32u, dst_y, 4u, dst_uv, 4u, 4u, 2u, true);
+	assert(dst_uv[0] > dst_uv[1] && dst_uv[0] >= 200u && dst_uv[1] <= 55u);
+	printf("  [PASS] SPG3 3A fixed-point encoders + NV21->NV12 chroma swap crop\n");
+}
+
+static void
+test_spg3_blob_validation(const char *spg3_path)
+{
+	struct spg3_parsed p;
+	uint8_t tiny[32] = { 0 };
+	assert(!spg3_parse_and_validate(NULL, 100, &p));
+	assert(!spg3_parse_and_validate(tiny, sizeof(tiny), &p));
+
+	if (spg3_path == NULL || spg3_path[0] == '\0') {
+		printf("  [SKIP] real SPG3 blob validation (no SPECTRA_SPG3_BIN)\n");
+		return;
+	}
+	FILE *fp = fopen(spg3_path, "rb");
+	assert(fp != NULL);
+	assert(fseek(fp, 0, SEEK_END) == 0);
+	long sz = ftell(fp);
+	assert(sz > 200000 && sz < 8 * 1024 * 1024);
+	rewind(fp);
+	uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+	assert(buf != NULL);
+	assert(fread(buf, 1, (size_t)sz, fp) == (size_t)sz);
+	fclose(fp);
+
+	assert(spg3_parse_and_validate(buf, (size_t)sz, &p));
+	assert(p.hdr->num_stages == 2u);
+	assert(p.hdr->num_bufs == 34u);
+	assert(p.hdr->num_presets == 5u);
+	assert(p.hdr->num_dyn_patches == 23u);
+	assert(p.hdr->raw_format == SPG3_RAW_FMT_MIPI_RAW10);
+	assert(p.hdr->raw_width == 4096u && p.hdr->raw_height == 3072u && p.hdr->raw_stride == 5120u);
+	assert(p.hdr->nv12_stride == 4096u && p.hdr->nv12_uv_offset == 0x00c00000u);
+
+	/* ISO selection in log2 space: 100 / 400 / 800 / 1600 / 3200 */
+	assert(p.presets[spg3_select_iso_preset(&p, 50.0f)].iso == 100u);
+	assert(p.presets[spg3_select_iso_preset(&p, 190.0f)].iso == 100u);
+	assert(p.presets[spg3_select_iso_preset(&p, 210.0f)].iso == 400u);
+	assert(p.presets[spg3_select_iso_preset(&p, 560.0f)].iso == 400u);
+	assert(p.presets[spg3_select_iso_preset(&p, 570.0f)].iso == 800u);
+	assert(p.presets[spg3_select_iso_preset(&p, 1100.0f)].iso == 800u);
+	assert(p.presets[spg3_select_iso_preset(&p, 1200.0f)].iso == 1600u);
+	assert(p.presets[spg3_select_iso_preset(&p, 2200.0f)].iso == 1600u);
+	assert(p.presets[spg3_select_iso_preset(&p, 2400.0f)].iso == 3200u);
+	assert(p.presets[spg3_select_iso_preset(&p, 6400.0f)].iso == 3200u);
+	assert(p.presets[spg3_select_iso_preset(&p, NAN)].iso == 100u);
+
+	/* Truncated / corrupted magic must be rejected cleanly */
+	assert(!spg3_parse_and_validate(buf, (size_t)sz - 1u, &p));
+	buf[0] ^= 0xffu;
+	assert(!spg3_parse_and_validate(buf, (size_t)sz, &p));
+	free(buf);
+	printf("  [PASS] Real SPG3 Golden Blob validation + ISO preset selection (%ld B)\n", sz);
+}
+
+int
+main(int argc, char **argv)
+{
+	printf("[test_spectra_spg3_host] Running SPG3 ASan+UBSan tests...\n");
+	test_3a_encoders_bit_exact();
+	test_spg3_blob_validation(argc >= 2 ? argv[1] : "");
+	printf("ALL_SPECTRA_SPG3_HOST_TESTS_PASS\n");
+	return 0;
+}
+'''
 
     with tempfile.TemporaryDirectory(prefix="spectra_t142_host_") as td:
         src = pathlib.Path(td) / "test_spectra.c"
@@ -622,6 +785,19 @@ def main() -> int:
             if fw1:
                 run_cmd.append(fw1)
         subprocess.run(run_cmd, check=True)
+
+        spg3_src = pathlib.Path(td) / "test_spg3.c"
+        spg3_exe = pathlib.Path(td) / "test_spg3"
+        spg3_src.write_text(spg3_test_c, encoding="utf-8")
+        subprocess.run([
+            cc, "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            f"-I{userland_dir}", "-lm", "-o", str(spg3_exe), str(spg3_src),
+        ], check=True)
+        spg3_run = [str(spg3_exe)]
+        if spg3_path:
+            spg3_run.append(spg3_path)
+        subprocess.run(spg3_run, check=True)
     return 0
 
 
