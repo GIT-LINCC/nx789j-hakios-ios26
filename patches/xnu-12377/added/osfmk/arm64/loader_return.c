@@ -66,6 +66,7 @@ extern void hakios_dada_audio_quiesce(void);
 extern void hakios_dada_camera_quiesce(void);
 extern void hakios_nx789j_modem_quiesce(void);
 extern void nx789j_iris_quiesce(void);
+extern void nx789j_spectra_quiesce(void);
 extern void redwood_ufs_quiesce(void);
 extern void redwood_ufs_close(void);
 extern void redwood_var_save_on_return(void);   /* bsd/dev/redwood_ufs.c: the data volume into the flash */
@@ -554,6 +555,7 @@ loader_return(void)
 	hakios_dada_camera_quiesce();   /* SM8750 camera sensors/clocks/LDOs quiesce if cam_probe=2 was active */
 	hakios_nx789j_modem_quiesce();  /* SM8750 MPSS PAS shutdown if mpss_probe=2/3 was active */
 	nx789j_iris_quiesce();          /* SM8750 Iris VPU v3.5 PAS 9 + GDSC + SMMU quiesce if active */
+	nx789j_spectra_quiesce();       /* SM8750 Spectra Titan 980 dual-ICP PAS 0x21/0x32 + SMMU quiesce if active */
 	/*
 	 * A panic's text is first collected in the panic buffer and only later
 	 * flushed to the console; if the console itself is what failed, that
@@ -639,6 +641,7 @@ loader_return_for(bool poweroff)
 		hakios_dada_camera_quiesce();
 		hakios_nx789j_modem_quiesce();
 		nx789j_iris_quiesce();
+		nx789j_spectra_quiesce();
 		(void)psci_smp_system_off();
 		loader_log_puts("hakios: direct PSCI_SYSTEM_OFF returned, falling back to loader poweroff intent\n");
 	}

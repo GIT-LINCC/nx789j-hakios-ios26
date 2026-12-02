@@ -293,4 +293,9 @@ redwood_input_init(void)
 
 		nx789j_iris_init();            /* Step 41h: SM8750 Iris VPU v3.5 (/dev/redwood-iris, lazy HW bring-up) */
 	}
+	{
+		extern void nx789j_spectra_init(void);
+
+		nx789j_spectra_init();         /* Route 3 Phase 1: SM8750 Spectra Titan 980 dual-ICP (/dev/redwood-spectra, lazy) */
+	}
 }

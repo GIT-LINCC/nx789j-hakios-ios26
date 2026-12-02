@@ -24,7 +24,8 @@
 #define HAKIOS_RPMH_CLIENT_MODEM        1u
 #define HAKIOS_RPMH_CLIENT_UFS          2u
 #define HAKIOS_RPMH_CLIENT_IRIS         3u
-#define HAKIOS_RPMH_CLIENTS             4u
+#define HAKIOS_RPMH_CLIENT_SPECTRA      4u
+#define HAKIOS_RPMH_CLIENTS             5u
 
 bool hakios_rpmh_regulator(const char *name, uint32_t mv, bool enable, uint32_t mode);
 bool hakios_rpmh_write(const char *name, uint32_t value);

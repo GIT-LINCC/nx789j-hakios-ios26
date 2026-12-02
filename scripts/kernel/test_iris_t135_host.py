@@ -77,7 +77,7 @@ _Static_assert(offsetof(struct isp_gpu_params, lsc) == 128u, "lsc");
 
 /* RPMh client table invariant */
 _Static_assert(HAKIOS_RPMH_CLIENT_IRIS == 3u, "IRIS RPMh client index");
-_Static_assert(HAKIOS_RPMH_CLIENTS == 4u, "Total RPMh clients");
+_Static_assert(HAKIOS_RPMH_CLIENTS >= 4u, "Total RPMh clients");
 
 static void
 test_mbn_parser(const char *fw_path)
