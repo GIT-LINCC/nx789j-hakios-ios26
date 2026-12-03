@@ -121,7 +121,12 @@ static bool isForegroundGameApp(uid_t uid, const char *progname, const char *exe
     if (strstr(execPath, "/redwood-hot/") != nullptr)
         return true;
 
-    // User-installed / bundled apps (uid 501 mobile) under standard iOS app roots.
+    // User-installed / bundled / rootless-jb apps under standard iOS app roots
+    // (uicache-registered games in /var/jb/Applications/ run as uid 501 mobile).
+    if (!strncmp(execPath, "/var/jb/Applications/", 21) ||
+        !strncmp(execPath, "/private/var/jb/Applications/", 29))
+        return true;
+
     if (uid == 501) {
         if (!strncmp(execPath, "/var/containers/Bundle/Application/", 35) ||
             !strncmp(execPath, "/private/var/containers/Bundle/Application/", 43) ||

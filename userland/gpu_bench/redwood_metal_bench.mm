@@ -422,6 +422,7 @@ static int cmpDouble(const void *a, const void *b) {
 @property(nonatomic, assign) uint32_t particleCount;
 @property(nonatomic, assign) double compileMs;
 - (BOOL)setupWithWidth:(uint32_t)w height:(uint32_t)h seg:(uint32_t)seg instances:(uint32_t)inst complexity:(uint32_t)comp;
+- (BOOL)recreateHdrTargetsWidth:(uint32_t)w height:(uint32_t)h;
 - (id<MTLCommandBuffer>)encodeFrameIndex:(uint32_t)frameIdx time:(float)t outputTexture:(id<MTLTexture>)outTex drawable:(id<CAMetalDrawable>)drawable;
 @end
 
@@ -546,6 +547,24 @@ static int cmpDouble(const void *a, const void *b) {
     return YES;
 }
 
+- (BOOL)recreateHdrTargetsWidth:(uint32_t)w height:(uint32_t)h {
+    MTLTextureDescriptor *hcDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:w height:h mipmapped:NO];
+    hcDesc.storageMode = MTLStorageModePrivate;
+    hcDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    id<MTLTexture> hc = [self.device newTextureWithDescriptor:hcDesc];
+
+    MTLTextureDescriptor *hdDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:w height:h mipmapped:NO];
+    hdDesc.storageMode = MTLStorageModePrivate;
+    hdDesc.usage = MTLTextureUsageRenderTarget;
+    id<MTLTexture> hd = [self.device newTextureWithDescriptor:hdDesc];
+    if (!hc || !hd) return NO;
+    self.hdrColorTex = hc;
+    self.hdrDepthTex = hd;
+    self.width = w;
+    self.height = h;
+    return YES;
+}
+
 - (id<MTLCommandBuffer>)encodeFrameIndex:(uint32_t)frameIdx time:(float)t outputTexture:(id<MTLTexture>)outTex drawable:(id<CAMetalDrawable>)drawable {
     uint32_t slot = frameIdx & 1u;
     FrameUniforms *u = (FrameUniforms *)_uniformBuf[slot].contents;
@@ -632,7 +651,7 @@ static int cmpDouble(const void *a, const void *b) {
 @end
 
 /* --- Headless CLI Benchmark Mode --- */
-static int runHeadless(uint32_t w, uint32_t h, uint32_t frames, uint32_t seg, uint32_t instances, uint32_t complexity, bool jsonOut) {
+static int runHeadless(uint32_t w, uint32_t h, uint32_t frames, uint32_t seg, uint32_t instances, uint32_t complexity, bool dynamicRt, bool jsonOut) {
     char gpuBefore[256], fanBefore[256], gpuAfter[256], fanAfter[256];
     readSysctl("hw.nx789j_gpu_stats", gpuBefore, sizeof(gpuBefore));
     readSysctl("hw.nx789j_fan_stats", fanBefore, sizeof(fanBefore));
@@ -656,6 +675,7 @@ static int runHeadless(uint32_t w, uint32_t h, uint32_t frames, uint32_t seg, ui
     double *ms = (double *)calloc(frames, sizeof(double));
     id<MTLCommandBuffer> inflight[2] = { nil, nil };
     uint64_t benchStart = 0;
+    const uint32_t drsScales[3] = { 100u, 85u, 70u };
 
     for (uint32_t f = 0; f < total; f++) {
         @autoreleasepool {
@@ -665,6 +685,18 @@ static int runHeadless(uint32_t w, uint32_t h, uint32_t frames, uint32_t seg, ui
             if (inflight[slot]) {
                 [inflight[slot] waitUntilCompleted];
                 inflight[slot] = nil;
+            }
+            if (dynamicRt && (f % 3u == 0u)) {
+                /* Simulate dynamic resolution scaling (DRS) transient >8 MiB RT reallocation
+                 * to exercise M3 16 MiB pooled device-local blocks vs legacy 4 MiB slabs. */
+                uint32_t sc = drsScales[(f / 3u) % 3u];
+                uint32_t dw = ((w * sc / 100u) + 15u) & ~15u;
+                uint32_t dh = ((h * sc / 100u) + 15u) & ~15u;
+                if (![eng recreateHdrTargetsWidth:dw height:dh]) {
+                    fprintf(stderr, "[metal_bench] dynamic-rt recreate failed %ux%u\n", dw, dh);
+                    free(ms);
+                    return 1;
+                }
             }
             inflight[slot] = [eng encodeFrameIndex:f time:(float)f * 0.01667f outputTexture:outTex drawable:nil];
             uint64_t t1 = nowNs();
@@ -696,13 +728,14 @@ static int runHeadless(uint32_t w, uint32_t h, uint32_t frames, uint32_t seg, ui
     double p50 = ms[(uint32_t)((double)(frames - 1) * 0.50)];
     double p95 = ms[(uint32_t)((double)(frames - 1) * 0.95)];
     double p99 = ms[(uint32_t)((double)(frames - 1) * 0.99)];
+    const char *suiteName = dynamicRt ? "metal_4pass_dynamic_rt" : "metal_4pass_pbr";
 
-    printf("[metal_bench:4pass_pbr] %ux%u tris/f=%llu comp=%u compile=%.1fms | FPS=%.2f (%.2f MTri/s) | frame avg=%.2f p50=%.2f p95=%.2f p99=%.2f max=%.2f ms | center_lit_px=%u/1024\n",
-           w, h, (unsigned long long)trisPerFrame, complexity, eng.compileMs,
+    printf("[metal_bench:%s] %ux%u tris/f=%llu comp=%u compile=%.1fms | FPS=%.2f (%.2f MTri/s) | frame avg=%.2f p50=%.2f p95=%.2f p99=%.2f max=%.2f ms | center_lit_px=%u/1024\n",
+           suiteName, w, h, (unsigned long long)trisPerFrame, complexity, eng.compileMs,
            fps, mtriS, avg, p50, p95, p99, ms[frames - 1], litPx);
     if (jsonOut) {
-        printf("JSON_RESULT:{\"suite\":\"metal_4pass_pbr\",\"w\":%u,\"h\":%u,\"tris_per_frame\":%llu,\"compile_ms\":%.2f,\"fps\":%.3f,\"avg_ms\":%.3f,\"p50_ms\":%.3f,\"p95_ms\":%.3f,\"p99_ms\":%.3f,\"lit_px\":%u}\n",
-               w, h, (unsigned long long)trisPerFrame, eng.compileMs, fps, avg, p50, p95, p99, litPx);
+        printf("JSON_RESULT:{\"suite\":\"%s\",\"w\":%u,\"h\":%u,\"tris_per_frame\":%llu,\"compile_ms\":%.2f,\"fps\":%.3f,\"avg_ms\":%.3f,\"p50_ms\":%.3f,\"p95_ms\":%.3f,\"p99_ms\":%.3f,\"max_ms\":%.3f,\"lit_px\":%u}\n",
+               suiteName, w, h, (unsigned long long)trisPerFrame, eng.compileMs, fps, avg, p50, p95, p99, ms[frames - 1], litPx);
     }
 
     readSysctl("hw.nx789j_gpu_stats", gpuAfter, sizeof(gpuAfter));
@@ -798,10 +831,11 @@ static int runHeadless(uint32_t w, uint32_t h, uint32_t frames, uint32_t seg, ui
 @end
 
 int main(int argc, char *argv[]) {
-    bool headless = false, jsonOut = false;
+    bool headless = false, dynamicRt = false, jsonOut = false;
     uint32_t w = 1216, h = 2688, frames = 60, seg = 48, instances = 16, complexity = 4;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--headless")) headless = true;
+        else if (!strcmp(argv[i], "--dynamic-rt")) dynamicRt = true;
         else if (!strcmp(argv[i], "--json")) jsonOut = true;
         else if (!strcmp(argv[i], "--width") && i + 1 < argc) w = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--height") && i + 1 < argc) h = (uint32_t)atoi(argv[++i]);
@@ -812,7 +846,7 @@ int main(int argc, char *argv[]) {
     }
     @autoreleasepool {
         if (headless) {
-            return runHeadless(w, h, frames, seg, instances, complexity, jsonOut);
+            return runHeadless(w, h, frames, seg, instances, complexity, dynamicRt, jsonOut);
         }
         return UIApplicationMain(argc, argv, nil, NSStringFromClass([RedwoodBenchAppDelegate class]));
     }

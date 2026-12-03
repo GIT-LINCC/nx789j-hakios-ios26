@@ -415,10 +415,75 @@ static void test_dual_ring_fence_cache(void)
    printf("PASS: test_dual_ring_fence_cache (isolation + wraparound + MT stress)\n");
 }
 
+/* T6a (Mesa 791d6d0f QCTDD10982019): Adreno 830 per-wave pvtmem doubling */
+static uint32_t
+calc_pvtmem_per_sp(uint32_t per_fiber_size, uint32_t fibers_per_sp, bool per_wave, bool qctdd10982019)
+{
+   uint32_t sz = ((per_fiber_size * fibers_per_sp) + 4095u) & ~4095u;
+   if (per_wave && qctdd10982019)
+      sz *= 2u;
+   return sz;
+}
+
+/* T6b (Mesa 8d91b023): A830 per-stage L1 descriptor prefetch caps + UBO->sampler bucket */
+enum desc_kind { DESC_TEX = 0, DESC_UBO = 1, DESC_SAMPLER = 2 };
+struct t6_prefetch_budget {
+   unsigned tex_cnt;
+   unsigned sampler_cnt;
+   unsigned cap;
+};
+
+static unsigned
+stage_prefetch_cap(bool is_binning_vs, bool is_fs)
+{
+   if (is_binning_vs) return 32u;
+   if (is_fs) return 16u;
+   return 16u;
+}
+
+static bool
+t6_try_prefetch(struct t6_prefetch_budget *b, enum desc_kind kind)
+{
+   unsigned *slot = (kind == DESC_TEX) ? &b->tex_cnt : &b->sampler_cnt;
+   if (*slot >= b->cap)
+      return false;
+   (*slot)++;
+   return true;
+}
+
+static void test_t6_a830_upstream_fixes(void)
+{
+   /* A830: fibers_per_sp=4096, per_fiber=512 => base 2 MiB; per-wave with QCTDD10982019 => 4 MiB */
+   assert(calc_pvtmem_per_sp(512u, 4096u, false, true) == (2u << 20));
+   assert(calc_pvtmem_per_sp(512u, 4096u, true, false) == (2u << 20));
+   assert(calc_pvtmem_per_sp(512u, 4096u, true, true) == (4u << 20));
+
+   /* Per-stage caps: FS=16, VS/CS=16, Binning VS=32; UBO shares sampler cache bucket */
+   assert(stage_prefetch_cap(false, true) == 16u);
+   assert(stage_prefetch_cap(false, false) == 16u);
+   assert(stage_prefetch_cap(true, false) == 32u);
+
+   struct t6_prefetch_budget fs = {0, 0, stage_prefetch_cap(false, true)};
+   for (int i = 0; i < 16; i++) assert(t6_try_prefetch(&fs, DESC_TEX));
+   assert(!t6_try_prefetch(&fs, DESC_TEX));
+   /* Even when tex bucket is full, UBO uses sampler bucket! */
+   for (int i = 0; i < 8; i++) assert(t6_try_prefetch(&fs, DESC_UBO));
+   for (int i = 0; i < 8; i++) assert(t6_try_prefetch(&fs, DESC_SAMPLER));
+   assert(!t6_try_prefetch(&fs, DESC_UBO));
+   assert(!t6_try_prefetch(&fs, DESC_SAMPLER));
+
+   struct t6_prefetch_budget bvs = {0, 0, stage_prefetch_cap(true, false)};
+   for (int i = 0; i < 32; i++) assert(t6_try_prefetch(&bvs, DESC_UBO));
+   assert(!t6_try_prefetch(&bvs, DESC_UBO));
+
+   printf("PASS: test_t6_a830_upstream_fixes (QCTDD10982019 + ir3 per-stage desc prefetch)\n");
+}
+
 int main(void)
 {
    test_submit_dedup_equivalence();
    test_dual_ring_fence_cache();
+   test_t6_a830_upstream_fixes();
    printf("TEST_TURNIP_REDWOOD_G1_HOST_ALL_PASS\n");
    return 0;
 }
