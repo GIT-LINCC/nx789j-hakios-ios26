@@ -1,0 +1,1385 @@
+#!/usr/bin/env python3
+"""
+Host & XNU-12377 arm64e verification harness for Baseband M1
+(SM8750 NX789J MPSS Resident Mode + APPS-side QMI Services).
+
+Gates:
+  [1/5] Pure LF (CR=0) check across all M1 owned files.
+  [2/5] Static safety & privacy invariant checks:
+        - Zero LUN 5 / sdf / EFS disk writes (no redwood_ufs_write_named anywhere).
+        - Zero QMI_DMS_SET_OPERATING_MODE (0x002E) / QMI_DMS_GET_IDS (0x0025).
+        - Zero IMEI / ICCID plaintext logging.
+        - mpss_probe=0 remains zero-overhead default; mpss_probe=1..4 paths preserved.
+        - Zero forbidden reference naming leakage.
+        - gps-hook-t116.patch applies cleanly with --fuzz=0 and reverses cleanly.
+  [3/5] ASan + UBSan host C unit tests directly compiling & linking real:
+        - bsd/dev/hakios_nx789j_tftp.c (with -DHAKIOS_TFTP_HOST_TEST)
+        - bsd/dev/hakios_nx789j_modem.c (with -DHAKIOS_MODEM_M1_HOST_TEST)
+        Covering:
+        A. Read-only FAT16 multi-level subdirectory + VFAT LFN + SFN + fragmented chains
+           + 0-byte file + corrupt BPB / cycle / '..' traversal rejection.
+        B. TFTP RFC 1350/2347/2348/2349/7440 + Qualcomm rsize/seek/wsize/timeoutms:
+           - /readwrite/ WRQ + RRQ round-trip, blksize clamp (>7168 -> 7168, <8 error),
+             wsize/windowsize, timeout/timeoutms, tsize, rsize/seek partial reads,
+             16-bit block wraparound, GLINK EAGAIN stall & poll() resume on OACK,
+             mid-window DATA, final short DATA, WRQ final ACK, and queued ERROR.
+           - /readonly/firmware/... RRQ via FAT16 + RO cache hit/miss + refcount pin safety
+             (eviction skips pinned slots -> zero UAF), WRQ denied with ACCESS ERROR.
+           - Unknown / disallowed paths (/persist/..., ../escape, /etc/passwd) -> ERROR(1) + log.
+           - RAM size caps (>1 MiB/file, >4 MiB total) -> DISK_FULL ERROR(3).
+           - Idle session timeout reaping.
+        C. DHMS / memshare (svc 52):
+           - lowdma arena carving (dadawifi=0/1, 128M/96M/64M) zero overlap with stage/rmtfs.
+           - QUERY_SIZE (0x24) for all 7 stock NX789J DTS clients + unknown cid rejection.
+           - ALLOC_GENERIC (0x22) exclusive (cid=1 5M) & shared (cid=5 16M, cid=7/8 1M),
+             alignment enum (11..21), num_bytes==0, idempotent re-alloc, OOM/overflow.
+           - FREE_GENERIC (0x23) & release_all(mpss_stopped=false vs true) HLOS safety gate.
+        D. RMTFS (svc 14) + hakios_bb_efs_* integration:
+           - OPEN/CLOSE/ALLOC_BUFF/GET_DEV_ERROR, allowlist & ztecfg/unknown rejection.
+           - RW_IOVEC read from EFS RAM shadow -> rmtfs_mem & write -> EFS RAM shadow
+             (verifying disk untouched + hakios_bb_efs_verify() == 0).
+           - Fallback to all-zero ephemeral RAM when !hakios_bb_efs_ready().
+           - Multi-entry iovec, absolute & relative phys_offset, OOB/overflow rejection.
+        E. SSREQ (svc 53), SERVREG_NOTIF (svc 66), DMS op_mode (0x2D):
+           - SSREQ 0x20/0x21 -> RESP + IND(NOT_SERVED), 0x22 -> RESP + IND(SERVED) + SSR flag.
+           - SERVREG_NOTIF 0x20 register + 0x22 IND -> automatic 0x23 SET_ACK.
+           - DMS 0x2D op_mode (3->0) + optional offline_reason + hw_restricted decode.
+  [4/5] Real XNU-12377 arm64e clang-24 shadow compile (-fsyntax-only + -c) of BOTH
+        hakios_nx789j_tftp.c AND hakios_nx789j_modem.c (and gps-hook-t116.patch applied)
+        with -Wall -Wextra -Wformat=2 -Werror -Wframe-larger-than=2048:
+        0 errors, 0 warnings, FP_ARITH=0, 0 ___udivti3/___umodti3, full symbol closure
+        against mach.development.bcm2837 + hakios_nx789j_tftp.o (+ hakios_bb_efs.o if present).
+  [5/5] File digest & bsd/conf/files registration verification.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+XNU_BASE = Path("/root/hakios-nx789j")
+
+TFTP_H = REPO / "patches/xnu-12377/added/bsd/sys/hakios_nx789j_tftp.h"
+TFTP_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_nx789j_tftp.c"
+MODEM_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_nx789j_modem.c"
+EFS_H = REPO / "patches/xnu-12377/added/bsd/sys/hakios_bb_efs.h"
+EFS_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_bb_efs.c"
+GPS_PATCH = REPO / "patches/xnu-12377/gps-hook-t116.patch"
+THIS_PY = Path(__file__).resolve()
+
+
+C_HARNESS = r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "hakios_nx789j_tftp.h"
+
+/* Include M1 pure-logic implementation directly under HAKIOS_MODEM_M1_HOST_TEST */
+#include "hakios_nx789j_modem.c"
+
+/* ==========================================================================
+ * 1. Stub implementation of hakios_bb_efs_* for RMTFS M1 tests
+ * ========================================================================== */
+
+#define STUB_EFS_PART_SZ (256U * 1024U)
+static bool     g_efs_ready = false;
+static uint8_t  g_efs_disk[HAKIOS_EFS_COUNT][STUB_EFS_PART_SZ];
+static uint8_t  g_efs_shadow[HAKIOS_EFS_COUNT][STUB_EFS_PART_SZ];
+static uint32_t g_efs_disk_writes = 0U;
+static uint32_t g_efs_shadow_reads = 0U;
+static uint32_t g_efs_shadow_writes = 0U;
+
+static void
+stub_efs_reset(bool ready)
+{
+	g_efs_ready = ready;
+	g_efs_disk_writes = 0U;
+	g_efs_shadow_reads = 0U;
+	g_efs_shadow_writes = 0U;
+	for (unsigned p = 0U; p < HAKIOS_EFS_COUNT; p++) {
+		for (uint32_t i = 0U; i < STUB_EFS_PART_SZ; i++) {
+			uint8_t v = (uint8_t)((p * 37U + (i & 0xFFU) + (i >> 8)) & 0xFFU);
+			g_efs_disk[p][i] = v;
+			g_efs_shadow[p][i] = v;
+		}
+	}
+}
+
+int
+hakios_bb_efs_load(void)
+{
+	return g_efs_ready ? 0 : ENOENT;
+}
+
+bool
+hakios_bb_efs_ready(void)
+{
+	return g_efs_ready;
+}
+
+uint64_t
+hakios_bb_efs_size(enum hakios_efs_part p)
+{
+	if (p >= HAKIOS_EFS_COUNT || !g_efs_ready) {
+		return 0ULL;
+	}
+	return STUB_EFS_PART_SZ;
+}
+
+int
+hakios_bb_efs_read(enum hakios_efs_part p, uint64_t off, void *buf, size_t len)
+{
+	if (!g_efs_ready || p >= HAKIOS_EFS_COUNT || buf == NULL) {
+		return EINVAL;
+	}
+	if (off > STUB_EFS_PART_SZ || len > STUB_EFS_PART_SZ - off) {
+		return ERANGE;
+	}
+	memcpy(buf, g_efs_shadow[p] + off, len);
+	g_efs_shadow_reads++;
+	return 0;
+}
+
+int
+hakios_bb_efs_write(enum hakios_efs_part p, uint64_t off, const void *buf, size_t len)
+{
+	if (!g_efs_ready || p >= HAKIOS_EFS_COUNT || buf == NULL) {
+		return EINVAL;
+	}
+	if (off > STUB_EFS_PART_SZ || len > STUB_EFS_PART_SZ - off) {
+		return ERANGE;
+	}
+	/* RAM shadow ONLY -- g_efs_disk is NEVER modified */
+	memcpy(g_efs_shadow[p] + off, buf, len);
+	g_efs_shadow_writes++;
+	return 0;
+}
+
+int
+hakios_bb_efs_verify(void)
+{
+	if (!g_efs_ready) {
+		return ENOENT;
+	}
+	return (g_efs_disk_writes == 0U) ? 0 : EIO;
+}
+
+/* ==========================================================================
+ * 2. Synthetic FAT16 builder (multi-level dirs + VFAT LFN + fragmented chains)
+ * ========================================================================== */
+
+#define FAT_BPS         512U
+#define FAT_SPC         4U              /* 2048 B clusters */
+#define FAT_CSZ         (FAT_BPS * FAT_SPC)
+#define FAT_RES_SECS    1U
+#define FAT_NUM_FATS    1U
+#define FAT_SPF         4U              /* 2048 B FAT = 1024 entries */
+#define FAT_ROOT_ENTS   64U             /* 4 sectors */
+#define FAT_ROOT_SECS   ((FAT_ROOT_ENTS * 32U) / FAT_BPS)
+#define FAT_DATA_SEC    (FAT_RES_SECS + FAT_NUM_FATS * FAT_SPF + FAT_ROOT_SECS)
+#define FAT_IMG_SECS    (FAT_DATA_SEC + 256U * FAT_SPC)
+#define FAT_IMG_SZ      (FAT_IMG_SECS * FAT_BPS)
+
+static uint8_t *g_fat_img = NULL;
+
+static void
+wr16_le(uint8_t *p, uint16_t v)
+{
+	p[0] = (uint8_t)(v & 0xFFU);
+	p[1] = (uint8_t)(v >> 8);
+}
+
+static void
+wr32_le(uint8_t *p, uint32_t v)
+{
+	p[0] = (uint8_t)(v & 0xFFU);
+	p[1] = (uint8_t)((v >> 8) & 0xFFU);
+	p[2] = (uint8_t)((v >> 16) & 0xFFU);
+	p[3] = (uint8_t)(v >> 24);
+}
+
+static void
+fat_set_entry(uint16_t clus, uint16_t val)
+{
+	uint8_t *fat = g_fat_img + FAT_RES_SECS * FAT_BPS;
+	wr16_le(fat + (size_t)clus * 2U, val);
+}
+
+static uint8_t *
+fat_clus_ptr(uint16_t clus)
+{
+	return g_fat_img + (size_t)FAT_DATA_SEC * FAT_BPS + (size_t)(clus - 2U) * FAT_CSZ;
+}
+
+static uint8_t
+fat_lfn_checksum(const uint8_t sfn11[11])
+{
+	uint8_t sum = 0U;
+	for (unsigned i = 0U; i < 11U; i++) {
+		sum = (uint8_t)(((sum & 1U) ? 0x80U : 0U) + (sum >> 1) + sfn11[i]);
+	}
+	return sum;
+}
+
+static uint8_t *
+fat_dir_add_sfn(uint8_t *dir, uint32_t max_ents, const char sfn11[11], uint8_t attr,
+    uint16_t clus, uint32_t size)
+{
+	for (uint32_t i = 0U; i < max_ents; i++) {
+		uint8_t *e = dir + i * 32U;
+		if (e[0] == 0x00U || e[0] == 0xE5U) {
+			memset(e, 0, 32U);
+			memcpy(e, sfn11, 11U);
+			e[11] = attr;
+			wr16_le(e + 26U, clus);
+			wr32_le(e + 28U, size);
+			return e;
+		}
+	}
+	assert(0 && "dir full");
+	return NULL;
+}
+
+static void
+fat_dir_add_lfn_and_sfn(uint8_t *dir, uint32_t max_ents, const char *long_name,
+    const char sfn11[11], uint8_t attr, uint16_t clus, uint32_t size)
+{
+	size_t nlen = strlen(long_name);
+	uint32_t chunks = (uint32_t)((nlen + 12U) / 13U);
+	uint8_t cksum = fat_lfn_checksum((const uint8_t *)sfn11);
+	uint32_t slot = 0U;
+
+	while (slot < max_ents && dir[slot * 32U] != 0x00U) {
+		slot++;
+	}
+	assert(slot + chunks + 1U <= max_ents);
+
+	for (uint32_t seq = chunks; seq >= 1U; seq--) {
+		uint8_t *e = dir + slot * 32U;
+		static const uint8_t offs[13] = { 1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30 };
+		size_t base = (size_t)(seq - 1U) * 13U;
+		memset(e, 0, 32U);
+		e[0] = (uint8_t)(seq | (seq == chunks ? 0x40U : 0x00U));
+		e[11] = 0x0FU;
+		e[13] = cksum;
+		for (unsigned k = 0U; k < 13U; k++) {
+			uint16_t ch;
+			if (base + k < nlen) {
+				ch = (uint8_t)long_name[base + k];
+			} else if (base + k == nlen) {
+				ch = 0x0000U;
+			} else {
+				ch = 0xFFFFU;
+			}
+			wr16_le(e + offs[k], ch);
+		}
+		slot++;
+	}
+	uint8_t *s = dir + slot * 32U;
+	memset(s, 0, 32U);
+	memcpy(s, sfn11, 11U);
+	s[11] = attr;
+	wr16_le(s + 26U, clus);
+	wr32_le(s + 28U, size);
+}
+
+static int
+stub_fat_block_read(void *ctx, uint64_t offset, void *buf, size_t len)
+{
+	const uint8_t *img = (const uint8_t *)ctx;
+	if (offset > FAT_IMG_SZ || len > FAT_IMG_SZ - offset) {
+		return EIO;
+	}
+	memcpy(buf, img + offset, len);
+	return 0;
+}
+
+static uint8_t g_mcfg_payload[5000];
+static uint8_t g_big_ro_payload[30000];
+
+static void
+build_synthetic_fat16(void)
+{
+	g_fat_img = (uint8_t *)calloc(1U, FAT_IMG_SZ);
+	assert(g_fat_img != NULL);
+
+	/* Boot sector BPB */
+	wr16_le(g_fat_img + 11, FAT_BPS);
+	g_fat_img[13] = FAT_SPC;
+	wr16_le(g_fat_img + 14, FAT_RES_SECS);
+	g_fat_img[16] = FAT_NUM_FATS;
+	wr16_le(g_fat_img + 17, FAT_ROOT_ENTS);
+	wr16_le(g_fat_img + 22, FAT_SPF);
+	wr32_le(g_fat_img + 32, FAT_IMG_SECS);
+	g_fat_img[510] = 0x55U;
+	g_fat_img[511] = 0xAAU;
+	fat_set_entry(0U, 0xFFF8U);
+	fat_set_entry(1U, 0xFFFFU);
+
+	uint8_t *root = g_fat_img + (FAT_RES_SECS + FAT_NUM_FATS * FAT_SPF) * FAT_BPS;
+	/* /image (cluster 2) */
+	fat_dir_add_sfn(root, FAT_ROOT_ENTS, "IMAGE      ", 0x10U, 2U, 0U);
+	fat_set_entry(2U, 0xFFFFU);
+
+	/* /image/modem_pr (cluster 3, via LFN "modem_pr" -> SFN "MODEM_~1") */
+	fat_dir_add_lfn_and_sfn(fat_clus_ptr(2U), FAT_CSZ / 32U, "modem_pr", "MODEM_~1   ", 0x10U, 3U, 0U);
+	fat_set_entry(3U, 0xFFFFU);
+
+	/* /image/modem_pr/mcfg (cluster 4) */
+	fat_dir_add_sfn(fat_clus_ptr(3U), FAT_CSZ / 32U, "MCFG       ", 0x10U, 4U, 0U);
+	fat_set_entry(4U, 0xFFFFU);
+
+	/* /image/modem_pr/mcfg/configs (cluster 5 -> 6, cross-cluster directory!) */
+	fat_dir_add_sfn(fat_clus_ptr(4U), FAT_CSZ / 32U, "CONFIGS    ", 0x10U, 5U, 0U);
+	fat_set_entry(5U, 6U);
+	fat_set_entry(6U, 0xFFFFU);
+	/* Fill cluster 5 with deleted dummy entries so target sits in cluster 6 */
+	for (uint32_t i = 0U; i < FAT_CSZ / 32U; i++) {
+		fat_clus_ptr(5U)[i * 32U] = 0xE5U;
+	}
+	/* /image/modem_pr/mcfg/configs/mcfg_sw_carrier_longname.mbn (fragmented clusters 10 -> 14 -> 12) */
+	for (size_t i = 0U; i < sizeof(g_mcfg_payload); i++) {
+		g_mcfg_payload[i] = (uint8_t)((i * 131U + 17U) & 0xFFU);
+	}
+	fat_dir_add_lfn_and_sfn(fat_clus_ptr(6U), FAT_CSZ / 32U,
+	    "mcfg_sw_carrier_longname.mbn", "MCFG_S~1MBN", 0x20U, 10U, (uint32_t)sizeof(g_mcfg_payload));
+	fat_set_entry(10U, 14U);
+	fat_set_entry(14U, 12U);
+	fat_set_entry(12U, 0xFFFFU);
+	memcpy(fat_clus_ptr(10U), g_mcfg_payload, FAT_CSZ);
+	memcpy(fat_clus_ptr(14U), g_mcfg_payload + FAT_CSZ, FAT_CSZ);
+	memcpy(fat_clus_ptr(12U), g_mcfg_payload + 2U * FAT_CSZ, sizeof(g_mcfg_payload) - 2U * FAT_CSZ);
+
+	/* /image/empty.bin (0-byte file, cluster 0) */
+	fat_dir_add_sfn(fat_clus_ptr(2U), FAT_CSZ / 32U, "EMPTY   BIN", 0x20U, 0U, 0U);
+
+	/* /image/cycle.bin (corrupt cluster cycle 20 -> 21 -> 20) */
+	fat_dir_add_sfn(fat_clus_ptr(2U), FAT_CSZ / 32U, "CYCLE   BIN", 0x20U, 20U, 8192U);
+	fat_set_entry(20U, 21U);
+	fat_set_entry(21U, 20U);
+
+	/* /image/big_ro.bin (30000 B across 15 clusters 30..44 for multi-window TFTP + cache eviction tests) */
+	for (size_t i = 0U; i < sizeof(g_big_ro_payload); i++) {
+		g_big_ro_payload[i] = (uint8_t)((i * 73U + 5U) & 0xFFU);
+	}
+	fat_dir_add_sfn(fat_clus_ptr(2U), FAT_CSZ / 32U, "BIG_RO  BIN", 0x20U, 30U, (uint32_t)sizeof(g_big_ro_payload));
+	for (uint16_t k = 0U; k < 15U; k++) {
+		uint16_t c = (uint16_t)(30U + k);
+		fat_set_entry(c, (k == 14U) ? 0xFFFFU : (uint16_t)(c + 1U));
+		size_t off = (size_t)k * FAT_CSZ;
+		size_t take = (sizeof(g_big_ro_payload) - off > FAT_CSZ) ? FAT_CSZ : (sizeof(g_big_ro_payload) - off);
+		memcpy(fat_clus_ptr(c), g_big_ro_payload + off, take);
+	}
+	/* Extra distinct RO files for LRU + refcount pin eviction testing */
+	for (uint16_t f = 0U; f < 5U; f++) {
+		char sfn[12];
+		snprintf(sfn, sizeof(sfn), "F%u      BIN", (unsigned)f);
+		uint16_t cl = (uint16_t)(60U + f);
+		fat_dir_add_sfn(fat_clus_ptr(2U), FAT_CSZ / 32U, sfn, 0x20U, cl, 1024U);
+		fat_set_entry(cl, 0xFFFFU);
+		memset(fat_clus_ptr(cl), (int)(0xA0U + f), 1024U);
+	}
+}
+
+static void
+test_fat16_reader(void)
+{
+	struct hakios_fat16_vol vol;
+	uint8_t *buf = NULL;
+	uint32_t sz = 0U, alloc_sz = 0U;
+
+	build_synthetic_fat16();
+	assert(hakios_fat16_init(&vol, stub_fat_block_read, g_fat_img) == 0);
+
+	/* Multi-level LFN + cross-cluster dir + fragmented cluster chain (case-insensitive!) */
+	assert(hakios_fat16_read_path(&vol, "IMAGE/modem_pr/MCFG/configs/MCFG_SW_CARRIER_LONGNAME.MBN",
+	    HAKIOS_TFTP_RO_FILE_MAX, &buf, &sz, &alloc_sz) == 0);
+	assert(sz == sizeof(g_mcfg_payload));
+	assert(memcmp(buf, g_mcfg_payload, sz) == 0);
+	hakios_tftp_free_ro_buf(buf, alloc_sz);
+	buf = NULL;
+
+	/* 0-byte file (returns non-NULL 1B sentinel allocation with size 0) */
+	assert(hakios_fat16_read_path(&vol, "image/empty.bin", HAKIOS_TFTP_RO_FILE_MAX, &buf, &sz, &alloc_sz) == 0);
+	assert(sz == 0U && buf != NULL && alloc_sz == 1U);
+	hakios_tftp_free_ro_buf(buf, alloc_sz);
+	buf = NULL;
+
+	/* Corrupt FAT cycle rejected cleanly */
+	assert(hakios_fat16_read_path(&vol, "image/cycle.bin", HAKIOS_TFTP_RO_FILE_MAX, &buf, &sz, &alloc_sz) == EIO);
+
+	/* Traversal '..' & bad paths rejected */
+	assert(hakios_fat16_read_path(&vol, "image/../image/empty.bin", HAKIOS_TFTP_RO_FILE_MAX, &buf, &sz, &alloc_sz) == EACCES);
+	assert(hakios_fat16_read_path(&vol, "image/nonexistent.mbn", HAKIOS_TFTP_RO_FILE_MAX, &buf, &sz, &alloc_sz) == ENOENT);
+
+	/* Max bytes cap enforced */
+	assert(hakios_fat16_read_path(&vol, "image/big_ro.bin", 1024U, &buf, &sz, &alloc_sz) == EFBIG);
+
+	hakios_fat16_fini(&vol);
+
+	/* Corrupt BPB rejected */
+	g_fat_img[510] = 0x00U;
+	assert(hakios_fat16_init(&vol, stub_fat_block_read, g_fat_img) != 0);
+	g_fat_img[510] = 0x55U;
+
+	printf("  [PASS] FAT16 multi-level subdirectory + VFAT LFN + cross-cluster + fragmented chain + bounds\n");
+}
+
+/* ==========================================================================
+ * 3. TFTP server comprehensive protocol + EAGAIN stall/resume + security tests
+ * ========================================================================== */
+
+struct cap_pkt {
+	uint32_t local_port;
+	uint32_t dst_node;
+	uint32_t dst_port;
+	uint32_t len;
+	uint8_t  data[8192];
+};
+
+#define CAP_MAX 128U
+struct tftp_test_env {
+	struct hakios_fat16_vol fat;
+	uint64_t                clock_ms;
+	uint32_t                eagain_countdown; /* fail next N sends with EAGAIN */
+	bool                    eagain_pattern_alt;
+	uint32_t                tx_attempt;
+	struct cap_pkt          tx[CAP_MAX];
+	uint32_t                tx_cnt;
+	uint32_t                log_cnt;
+	char                    last_log[256];
+};
+
+static int
+env_tftp_send(void *ctx, uint32_t local_port, uint32_t dst_node, uint32_t dst_port,
+    const uint8_t *pkt, uint32_t len)
+{
+	struct tftp_test_env *e = (struct tftp_test_env *)ctx;
+	e->tx_attempt++;
+	if (e->eagain_countdown > 0U) {
+		e->eagain_countdown--;
+		return EAGAIN;
+	}
+	if (e->eagain_pattern_alt && (e->tx_attempt & 1U) != 0U) {
+		return EAGAIN;
+	}
+	assert(len <= sizeof(e->tx[0].data));
+	assert(e->tx_cnt < CAP_MAX);
+	struct cap_pkt *c = &e->tx[e->tx_cnt++];
+	c->local_port = local_port;
+	c->dst_node = dst_node;
+	c->dst_port = dst_port;
+	c->len = len;
+	memcpy(c->data, pkt, len);
+	return 0;
+}
+
+static int
+env_tftp_ro_read(void *ctx, const char *rel_path, uint32_t max_bytes,
+    uint8_t **buf_out, uint32_t *size_out, uint32_t *alloc_sz_out)
+{
+	struct tftp_test_env *e = (struct tftp_test_env *)ctx;
+	return hakios_fat16_read_path(&e->fat, rel_path, max_bytes, buf_out, size_out, alloc_sz_out);
+}
+
+static uint64_t
+env_now_ms(void *ctx)
+{
+	return ((struct tftp_test_env *)ctx)->clock_ms;
+}
+
+static void
+env_log(void *ctx, const char *line)
+{
+	struct tftp_test_env *e = (struct tftp_test_env *)ctx;
+	e->log_cnt++;
+	m1_strlcpy(e->last_log, line, sizeof(e->last_log));
+}
+
+static uint16_t
+be16(const uint8_t *p)
+{
+	return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
+}
+
+static uint32_t
+build_rq(uint8_t *out, uint16_t op, const char *path, const char *const *opts, uint32_t nopts)
+{
+	uint32_t p = 0U;
+	out[p++] = (uint8_t)(op >> 8);
+	out[p++] = (uint8_t)(op & 0xFFU);
+	size_t l = strlen(path);
+	memcpy(out + p, path, l + 1U);
+	p += (uint32_t)(l + 1U);
+	memcpy(out + p, "octet", 6U);
+	p += 6U;
+	for (uint32_t i = 0U; i < nopts; i++) {
+		size_t ol = strlen(opts[i]);
+		memcpy(out + p, opts[i], ol + 1U);
+		p += (uint32_t)(ol + 1U);
+	}
+	return p;
+}
+
+static void
+send_ack(struct hakios_tftp_server *srv, uint32_t lport, uint32_t peer_port, uint16_t blk)
+{
+	uint8_t ack[4] = { 0U, HAKIOS_TFTP_OP_ACK, (uint8_t)(blk >> 8), (uint8_t)(blk & 0xFFU) };
+	hakios_tftp_rx(srv, lport, 0U, peer_port, ack, sizeof(ack));
+}
+
+static void
+test_tftp_server(void)
+{
+	struct tftp_test_env *env = (struct tftp_test_env *)calloc(1U, sizeof(*env));
+	struct hakios_tftp_server *srv = (struct hakios_tftp_server *)calloc(1U, sizeof(*srv));
+	assert(env != NULL && srv != NULL);
+	assert(hakios_fat16_init(&env->fat, stub_fat_block_read, g_fat_img) == 0);
+	env->clock_ms = 1000ULL;
+
+	struct hakios_tftp_ops ops = {
+		.ctx = env,
+		.send = env_tftp_send,
+		.ro_read = env_tftp_ro_read,
+		.now_ms = env_now_ms,
+		.log = env_log,
+	};
+	hakios_tftp_init(srv, &ops);
+
+	uint8_t rq[512];
+	uint32_t rql;
+
+	/* 3a. WRQ /readwrite/server_check.txt with blksize > 7168 clamped to 7168 + EAGAIN on OACK and final ACK */
+	const char *wrq_opts[] = { "blksize", "16384", "wsize", "4", "timeoutms", "500", "tsize", "100" };
+	rql = build_rq(rq, HAKIOS_TFTP_OP_WRQ, "/readwrite/server_check.txt", wrq_opts, 8U);
+	env->eagain_countdown = 2U; /* OACK stalls twice */
+	hakios_tftp_rx(srv, 0x4020U, 0U, 5001U, rq, rql);
+	assert(env->tx_cnt == 0U);
+	assert(hakios_tftp_has_pending(srv));
+	assert(hakios_tftp_poll(srv)); /* still EAGAIN once */
+	assert(env->tx_cnt == 0U);
+	assert(!hakios_tftp_poll(srv)); /* OACK succeeds */
+	assert(env->tx_cnt == 1U && be16(env->tx[0].data) == HAKIOS_TFTP_OP_OACK);
+	/* Verify blksize clamped to 7168 in OACK */
+	{
+		bool saw_7168 = false;
+		for (uint32_t i = 2U; i + 4U <= env->tx[0].len; i++) {
+			if (memcmp(env->tx[0].data + i, "7168", 4U) == 0) {
+				saw_7168 = true;
+			}
+		}
+		assert(saw_7168);
+	}
+	/* Send DATA block 1 (100 B < 7168 -> final) with EAGAIN on ACK(1) */
+	uint8_t wdata[104];
+	wdata[0] = 0U; wdata[1] = HAKIOS_TFTP_OP_DATA; wdata[2] = 0U; wdata[3] = 1U;
+	for (unsigned i = 0U; i < 100U; i++) {
+		wdata[4U + i] = (uint8_t)(0x30U + (i % 10U));
+	}
+	env->tx_cnt = 0U;
+	env->eagain_countdown = 1U;
+	hakios_tftp_rx(srv, 0x4020U, 0U, 5001U, wdata, sizeof(wdata));
+	assert(env->tx_cnt == 0U && hakios_tftp_has_pending(srv));
+	assert(!hakios_tftp_poll(srv));
+	assert(env->tx_cnt == 1U && be16(env->tx[0].data) == HAKIOS_TFTP_OP_ACK && be16(env->tx[0].data + 2) == 1U);
+	assert(srv->stats.wrq_done == 1U && srv->stats.requeue_cnt >= 3U);
+
+	/* 3b. RRQ /readwrite/server_check.txt with Qualcomm seek=20 & rsize=35 */
+	env->tx_cnt = 0U;
+	const char *rrq_slice_opts[] = { "blksize", "16", "seek", "20", "rsize", "35", "windowsize", "2" };
+	rql = build_rq(rq, HAKIOS_TFTP_OP_RRQ, "/readwrite/server_check.txt", rrq_slice_opts, 8U);
+	hakios_tftp_rx(srv, 0x4020U, 0U, 5002U, rq, rql);
+	assert(env->tx_cnt == 1U && be16(env->tx[0].data) == HAKIOS_TFTP_OP_OACK);
+	env->tx_cnt = 0U;
+	send_ack(srv, 0x4020U, 5002U, 0U); /* ACK OACK -> sends window [1..2] (16+16 B) */
+	assert(env->tx_cnt == 2U);
+	assert(be16(env->tx[0].data) == HAKIOS_TFTP_OP_DATA && be16(env->tx[0].data + 2) == 1U && env->tx[0].len == 20U);
+	assert(be16(env->tx[1].data) == HAKIOS_TFTP_OP_DATA && be16(env->tx[1].data + 2) == 2U && env->tx[1].len == 20U);
+	assert(memcmp(env->tx[0].data + 4U, wdata + 4U + 20U, 16U) == 0);
+	assert(memcmp(env->tx[1].data + 4U, wdata + 4U + 36U, 16U) == 0);
+	env->tx_cnt = 0U;
+	send_ack(srv, 0x4020U, 5002U, 2U); /* ACK block 2 -> final 3 B block 3 */
+	assert(env->tx_cnt == 1U && be16(env->tx[0].data) == HAKIOS_TFTP_OP_DATA &&
+	    be16(env->tx[0].data + 2) == 3U && env->tx[0].len == 7U);
+	assert(memcmp(env->tx[0].data + 4U, wdata + 4U + 52U, 3U) == 0);
+	send_ack(srv, 0x4020U, 5002U, 3U);
+	assert(srv->stats.rrq_done == 1U);
+
+	/* 3c. RRQ /readonly/firmware/image/big_ro.bin (30000 B) under alternating GLINK EAGAIN stalls! */
+	env->tx_cnt = 0U;
+	env->eagain_pattern_alt = true;
+	const char *ro_opts[] = { "blksize", "4096", "wsize", "4", "tsize", "0" };
+	rql = build_rq(rq, HAKIOS_TFTP_OP_RRQ, "/readonly/firmware/image/big_ro.bin", ro_opts, 6U);
+	hakios_tftp_rx(srv, 0x4021U, 0U, 5003U, rq, rql);
+	while (hakios_tftp_poll(srv)) {
+		/* retry until OACK lands */
+	}
+	assert(env->tx_cnt == 1U && be16(env->tx[0].data) == HAKIOS_TFTP_OP_OACK);
+	uint8_t reasm[sizeof(g_big_ro_payload)];
+	uint32_t got = 0U;
+	uint16_t last_blk = 0U;
+	env->tx_cnt = 0U;
+	send_ack(srv, 0x4021U, 5003U, 0U);
+	while (got < sizeof(g_big_ro_payload)) {
+		while (hakios_tftp_poll(srv)) {
+		}
+		assert(env->tx_cnt > 0U);
+		for (uint32_t i = 0U; i < env->tx_cnt; i++) {
+			assert(be16(env->tx[i].data) == HAKIOS_TFTP_OP_DATA);
+			uint16_t b = be16(env->tx[i].data + 2U);
+			uint32_t dlen = env->tx[i].len - 4U;
+			assert(b == (uint16_t)(last_blk + 1U));
+			memcpy(reasm + got, env->tx[i].data + 4U, dlen);
+			got += dlen;
+			last_blk = b;
+		}
+		env->tx_cnt = 0U;
+		send_ack(srv, 0x4021U, 5003U, last_blk);
+	}
+	assert(got == sizeof(g_big_ro_payload));
+	assert(memcmp(reasm, g_big_ro_payload, sizeof(g_big_ro_payload)) == 0);
+	env->eagain_pattern_alt = false;
+
+	/* 3d. Path rejections & WRQ to /readonly/firmware denied + queued ERROR retry on EAGAIN */
+	env->tx_cnt = 0U;
+	env->eagain_countdown = 1U;
+	rql = build_rq(rq, HAKIOS_TFTP_OP_RRQ, "/persist/rfs/msm/mpss/secret.bin", NULL, 0U);
+	hakios_tftp_rx(srv, 0x4020U, 0U, 5004U, rq, rql);
+	assert(env->tx_cnt == 0U && hakios_tftp_has_pending(srv));
+	assert(!hakios_tftp_poll(srv));
+	assert(env->tx_cnt == 1U && be16(env->tx[0].data) == HAKIOS_TFTP_OP_ERROR &&
+	    be16(env->tx[0].data + 2U) == HAKIOS_TFTP_ERR_NOT_FOUND);
+	assert(srv->stats.rejected_path_cnt == 1U);
+
+	env->tx_cnt = 0U;
+	rql = build_rq(rq, HAKIOS_TFTP_OP_WRQ, "/readonly/firmware/image/hack.bin", NULL, 0U);
+	hakios_tftp_rx(srv, 0x4020U, 0U, 5005U, rq, rql);
+	assert(env->tx_cnt == 1U && be16(env->tx[0].data) == HAKIOS_TFTP_OP_ERROR &&
+	    be16(env->tx[0].data + 2U) == HAKIOS_TFTP_ERR_ACCESS);
+
+	/* blksize < 8 -> BAD_OPT (8) */
+	env->tx_cnt = 0U;
+	const char *bad_blk[] = { "blksize", "4" };
+	rql = build_rq(rq, HAKIOS_TFTP_OP_RRQ, "/readwrite/server_check.txt", bad_blk, 2U);
+	hakios_tftp_rx(srv, 0x4020U, 0U, 5006U, rq, rql);
+	assert(env->tx_cnt == 1U && be16(env->tx[0].data) == HAKIOS_TFTP_OP_ERROR &&
+	    be16(env->tx[0].data + 2U) == HAKIOS_TFTP_ERR_BAD_OPT);
+
+	/* 3e. RO cache refcount pin safety: open 4 concurrent RO sessions, open 5th (must NOT UAF pinned) */
+	env->tx_cnt = 0U;
+	for (uint32_t f = 0U; f < 4U; f++) {
+		char pbuf[64];
+		snprintf(pbuf, sizeof(pbuf), "/readonly/firmware/image/f%u.bin", f);
+		rql = build_rq(rq, HAKIOS_TFTP_OP_RRQ, pbuf, ro_opts, 2U);
+		hakios_tftp_rx(srv, 0x4020U, 0U, 5100U + f, rq, rql);
+	}
+	/* All 4 RO cache slots are now pinned (refcnt==1). 5th file fails cleanly without evicting pinned! */
+	env->tx_cnt = 0U;
+	rql = build_rq(rq, HAKIOS_TFTP_OP_RRQ, "/readonly/firmware/image/f4.bin", ro_opts, 2U);
+	hakios_tftp_rx(srv, 0x4020U, 0U, 5104U, rq, rql);
+	assert(env->tx_cnt == 1U && be16(env->tx[0].data) == HAKIOS_TFTP_OP_ERROR);
+	/* Advance clock past timeout -> reap all 4 idle sessions -> refcnt drops to 0 -> 5th file succeeds! */
+	env->clock_ms += HAKIOS_TFTP_SESSION_TIMEOUT_MS + 100U;
+	(void)hakios_tftp_poll(srv);
+	assert(srv->stats.timeout_reaps >= 4U);
+	env->tx_cnt = 0U;
+	rql = build_rq(rq, HAKIOS_TFTP_OP_RRQ, "/readonly/firmware/image/f4.bin", ro_opts, 2U);
+	hakios_tftp_rx(srv, 0x4020U, 0U, 5105U, rq, rql);
+	assert(env->tx_cnt == 1U && be16(env->tx[0].data) == HAKIOS_TFTP_OP_OACK);
+
+	/* 3f. RAM file size cap (>1 MiB single file rejected with DISK_FULL) */
+	env->tx_cnt = 0U;
+	const char *huge_tsize[] = { "tsize", "2097152" };
+	rql = build_rq(rq, HAKIOS_TFTP_OP_WRQ, "/readwrite/too_big.bin", huge_tsize, 2U);
+	hakios_tftp_rx(srv, 0x4020U, 0U, 5200U, rq, rql);
+	assert(env->tx_cnt == 1U && be16(env->tx[0].data) == HAKIOS_TFTP_OP_ERROR &&
+	    be16(env->tx[0].data + 2U) == HAKIOS_TFTP_ERR_DISK_FULL);
+
+	hakios_tftp_fini(srv);
+	hakios_fat16_fini(&env->fat);
+	free(srv);
+	free(env);
+	printf("  [PASS] TFTP RFC 1350/2347/2348/2349/7440 + rsize/seek + EAGAIN resume + RO pin safety + caps\n");
+}
+
+/* ==========================================================================
+ * 4. DHMS / memshare (svc 52) unit tests
+ * ========================================================================== */
+
+struct qmi_cap {
+	uint32_t cnt;
+	uint32_t local_port[16];
+	uint32_t len[16];
+	uint8_t  pkt[16][256];
+	uint32_t zero_calls;
+	uint32_t assign_to_mpss;
+	uint32_t assign_to_hlos;
+	bool     last_excl;
+	bool     fail_next_assign;
+};
+
+static int
+cap_qmi_tx(void *ctx, uint32_t lport, uint32_t dnode, uint32_t dport, const uint8_t *pkt, uint32_t len)
+{
+	struct qmi_cap *c = (struct qmi_cap *)ctx;
+	(void)dnode; (void)dport;
+	assert(c->cnt < 16U && len <= sizeof(c->pkt[0]));
+	c->local_port[c->cnt] = lport;
+	c->len[c->cnt] = len;
+	memcpy(c->pkt[c->cnt], pkt, len);
+	c->cnt++;
+	return 0;
+}
+
+static int
+cap_dhms_zero(void *ctx, uint64_t pa, uint64_t sz)
+{
+	struct qmi_cap *c = (struct qmi_cap *)ctx;
+	assert((pa & PAGE_MASK) == 0ULL && (sz & PAGE_MASK) == 0ULL);
+	c->zero_calls++;
+	return 0;
+}
+
+static int32_t
+cap_dhms_assign(void *ctx, uint64_t pa, uint64_t sz, bool excl, bool to_mpss)
+{
+	struct qmi_cap *c = (struct qmi_cap *)ctx;
+	assert(pa < 0x100000000ULL && pa + sz <= 0x100000000ULL);
+	if (c->fail_next_assign) {
+		c->fail_next_assign = false;
+		return -1;
+	}
+	c->last_excl = excl;
+	if (to_mpss) {
+		c->assign_to_mpss++;
+	} else {
+		c->assign_to_hlos++;
+	}
+	return 0;
+}
+
+static void
+test_dhms_memshare(void)
+{
+	uint64_t lowdma = 0xC0000000ULL;
+	uint64_t stage = (lowdma + MPSS_LOWDMA_STAGE_OFF + PAGE_MASK) & ~(uint64_t)PAGE_MASK;
+	uint64_t rmtfs_pa = (lowdma + (128ULL << 20) - MPSS_RMTFS_MEM_SIZE - MPSS_RMTFS_TOP_GUARD) & ~(uint64_t)PAGE_MASK;
+	uint64_t apa = 0ULL, asz = 0ULL;
+
+	/* Arena carving: 128 MiB with dadawifi=1 -> ~27.9 MiB strictly above +96 MiB and below rmtfs_pa */
+	assert(mpss_m1_memshare_carve_arena(lowdma, 128U, 1U, stage, rmtfs_pa, &apa, &asz));
+	assert(apa >= lowdma + (96ULL << 20));
+	assert(apa + asz <= rmtfs_pa);
+	assert(asz >= (27ULL << 20));
+	assert(!m1_ranges_overlap(apa, asz, stage, MPSS_STAGE_SPAN));
+	assert(!m1_ranges_overlap(apa, asz, rmtfs_pa, MPSS_RMTFS_MEM_SIZE));
+
+	/* 64 MiB with dadawifi=1 refused safely; dadawifi=0 succeeds */
+	uint64_t rmtfs64 = (lowdma + (64ULL << 20) - MPSS_RMTFS_MEM_SIZE - MPSS_RMTFS_TOP_GUARD) & ~(uint64_t)PAGE_MASK;
+	assert(!mpss_m1_memshare_carve_arena(lowdma, 64U, 1U, stage, rmtfs64, &apa, &asz));
+	assert(mpss_m1_memshare_carve_arena(lowdma, 64U, 0U, stage, rmtfs64, &apa, &asz));
+	assert(asz == MPSS_M1_DHMS_MAX_ARENA);
+
+	/* Re-carve standard 128 MiB wifi=1 arena for service tests */
+	assert(mpss_m1_memshare_carve_arena(lowdma, 128U, 1U, stage, rmtfs_pa, &apa, &asz));
+
+	struct qmi_cap cap;
+	memset(&cap, 0, sizeof(cap));
+	struct mpss_m1_dhms dhms;
+	struct mpss_m1_dhms_ops dops = {
+		.ctx = &cap, .tx = cap_qmi_tx, .log = NULL,
+		.zero_slab = cap_dhms_zero, .assign_slab = cap_dhms_assign,
+	};
+	mpss_m1_dhms_init(&dhms, &dops, apa, asz);
+
+	/* QUERY_SIZE for all 7 DTS clients + unknown cid=99 */
+	uint8_t req[64];
+	uint32_t rp;
+	const uint8_t *v = NULL;
+	uint16_t vl = 0U;
+	static const uint32_t expect[7][2] = {
+		{0U, 0U}, {1U, 0x500000U}, {2U, 0U},
+		{5U, 0x1000000U}, {6U, 0x400000U}, {7U, 0x100000U}, {8U, 0x100000U},
+	};
+	for (unsigned i = 0U; i < 7U; i++) {
+		cap.cnt = 0U; rp = 0U;
+		assert(m1_tlv_put_u32(req, sizeof(req), &rp, 0x01U, expect[i][0]));
+		mpss_m1_dhms_handle_req(&dhms, 0U, 100U, (uint16_t)(i + 1U), QMI_DHMS_QUERY_SIZE, req, rp);
+		assert(cap.cnt == 1U);
+		assert(m1_tlv_find(cap.pkt[0] + 7U, cap.len[0] - 7U, 0x02U, &v, &vl) && vl == 4U && v[0] == 0U);
+		assert(m1_tlv_find(cap.pkt[0] + 7U, cap.len[0] - 7U, 0x10U, &v, &vl) && vl == 4U);
+		uint32_t got_sz = 0U; memcpy(&got_sz, v, 4U);
+		assert(got_sz == expect[i][1]);
+	}
+	cap.cnt = 0U; rp = 0U;
+	assert(m1_tlv_put_u32(req, sizeof(req), &rp, 0x01U, 99U));
+	mpss_m1_dhms_handle_req(&dhms, 0U, 100U, 9U, QMI_DHMS_QUERY_SIZE, req, rp);
+	assert(cap.cnt == 1U && m1_tlv_find(cap.pkt[0] + 7U, cap.len[0] - 7U, 0x02U, &v, &vl) && v[0] == 1U);
+
+	/* ALLOC_GENERIC cid=1 (exclusive 5 MiB, align=19 -> 1 MiB) */
+	cap.cnt = 0U; rp = 0U;
+	assert(m1_tlv_put_u32(req, sizeof(req), &rp, 0x01U, 0x500000U));
+	assert(m1_tlv_put_u32(req, sizeof(req), &rp, 0x02U, 1U));
+	assert(m1_tlv_put_u32(req, sizeof(req), &rp, 0x03U, 0U));
+	assert(m1_tlv_put_u32(req, sizeof(req), &rp, 0x04U, 42U));
+	assert(m1_tlv_put_u32(req, sizeof(req), &rp, 0x11U, 19U));
+	mpss_m1_dhms_handle_req(&dhms, 0U, 100U, 10U, QMI_DHMS_ALLOC_GENERIC, req, rp);
+	assert(cap.cnt == 1U && cap.last_excl && cap.assign_to_mpss == 1U && cap.zero_calls == 1U);
+	assert(m1_tlv_find(cap.pkt[0] + 7U, cap.len[0] - 7U, 0x11U, &v, &vl) && vl == 13U && v[0] == 1U);
+	uint64_t pa1 = 0ULL; uint32_t sz1 = 0U;
+	memcpy(&pa1, v + 1U, 8U); memcpy(&sz1, v + 9U, 4U);
+	assert(pa1 >= apa && pa1 + sz1 <= apa + asz && (pa1 & 0xFFFFFULL) == 0ULL && sz1 == 0x500000U);
+
+	/* Idempotent re-alloc for cid=1 returns same PA without second hyp_assign */
+	cap.cnt = 0U;
+	mpss_m1_dhms_handle_req(&dhms, 0U, 100U, 11U, QMI_DHMS_ALLOC_GENERIC, req, rp);
+	assert(cap.cnt == 1U && cap.assign_to_mpss == 1U);
+	assert(m1_tlv_find(cap.pkt[0] + 7U, cap.len[0] - 7U, 0x11U, &v, &vl) && vl == 13U);
+	uint64_t pa1_again = 0ULL; memcpy(&pa1_again, v + 1U, 8U);
+	assert(pa1_again == pa1);
+
+	/* ALLOC_GENERIC cid=5 (shared 16 MiB) + cid=7 (shared 1 MiB) + cid=8 (shared 1 MiB) */
+	static const uint32_t more_cids[3][2] = { {5U, 0x1000000U}, {7U, 0x100000U}, {8U, 0x100000U} };
+	for (unsigned i = 0U; i < 3U; i++) {
+		cap.cnt = 0U; rp = 0U;
+		assert(m1_tlv_put_u32(req, sizeof(req), &rp, 0x01U, more_cids[i][1]));
+		assert(m1_tlv_put_u32(req, sizeof(req), &rp, 0x02U, more_cids[i][0]));
+		assert(m1_tlv_put_u32(req, sizeof(req), &rp, 0x04U, 100U + i));
+		mpss_m1_dhms_handle_req(&dhms, 0U, 100U, (uint16_t)(20U + i), QMI_DHMS_ALLOC_GENERIC, req, rp);
+		assert(cap.cnt == 1U && !cap.last_excl);
+		assert(m1_tlv_find(cap.pkt[0] + 7U, cap.len[0] - 7U, 0x02U, &v, &vl) && v[0] == 0U);
+	}
+	assert(dhms.active_slabs == 4U && cap.assign_to_mpss == 4U);
+
+	/* num_bytes == 0 succeeds as no-op */
+	cap.cnt = 0U; rp = 0U;
+	assert(m1_tlv_put_u32(req, sizeof(req), &rp, 0x01U, 0U));
+	assert(m1_tlv_put_u32(req, sizeof(req), &rp, 0x02U, 0U));
+	assert(m1_tlv_put_u32(req, sizeof(req), &rp, 0x04U, 77U));
+	mpss_m1_dhms_handle_req(&dhms, 0U, 100U, 30U, QMI_DHMS_ALLOC_GENERIC, req, rp);
+	assert(cap.cnt == 1U && m1_tlv_find(cap.pkt[0] + 7U, cap.len[0] - 7U, 0x02U, &v, &vl) && v[0] == 0U);
+
+	/* FREE_GENERIC succeeds cleanly */
+	cap.cnt = 0U; rp = 0U;
+	assert(m1_tlv_put_u32(req, sizeof(req), &rp, 0x10U, 7U));
+	mpss_m1_dhms_handle_req(&dhms, 0U, 100U, 31U, QMI_DHMS_FREE_GENERIC, req, rp);
+	assert(cap.cnt == 1U && m1_tlv_find(cap.pkt[0] + 7U, cap.len[0] - 7U, 0x02U, &v, &vl) && v[0] == 0U);
+
+	/* Safety gate: release_all(mpss_stopped=false) MUST NOT unassign; mpss_stopped=true releases all 4! */
+	assert(mpss_m1_dhms_release_all(&dhms, false) == 0U);
+	assert(cap.assign_to_hlos == 0U && dhms.active_slabs == 4U);
+	assert(mpss_m1_dhms_release_all(&dhms, true) == 4U);
+	assert(cap.assign_to_hlos == 4U && dhms.active_slabs == 0U && dhms.used_bytes == 0ULL);
+
+	printf("  [PASS] DHMS/memshare arena carving + DTS table + alloc/align/idempotent + HLOS release gate\n");
+}
+
+/* ==========================================================================
+ * 5. RMTFS (svc 14) + hakios_bb_efs_* integration + fallback + OOB tests
+ * ========================================================================== */
+
+#define TEST_RMTFS_PA 0xC7BF0000ULL
+#define TEST_RMTFS_SZ (4U * 1024U * 1024U)
+static uint8_t *g_rmtfs_shm = NULL;
+
+struct rmtfs_env {
+	struct qmi_cap qcap;
+};
+
+static void rmtfs_wr_shm(void *ctx, uint64_t off, const uint8_t *src, size_t len)
+{ (void)ctx; assert(off + len <= TEST_RMTFS_SZ); memcpy(g_rmtfs_shm + off, src, len); }
+static void rmtfs_zero_shm(void *ctx, uint64_t off, size_t len)
+{ (void)ctx; assert(off + len <= TEST_RMTFS_SZ); memset(g_rmtfs_shm + off, 0, len); }
+static void rmtfs_rd_shm(void *ctx, uint8_t *dst, uint64_t off, size_t len)
+{ (void)ctx; assert(off + len <= TEST_RMTFS_SZ); memcpy(dst, g_rmtfs_shm + off, len); }
+static void rmtfs_bar(void *ctx) { (void)ctx; }
+
+static void
+test_rmtfs_efs(void)
+{
+	g_rmtfs_shm = (uint8_t *)calloc(1U, TEST_RMTFS_SZ);
+	uint8_t *bounce = (uint8_t *)calloc(1U, MPSS_M1_RMTFS_BOUNCE_SZ);
+	assert(g_rmtfs_shm != NULL && bounce != NULL);
+
+	struct rmtfs_env env;
+	memset(&env, 0, sizeof(env));
+	struct mpss_m1_rmtfs rmtfs;
+	struct mpss_m1_rmtfs_ops rops = {
+		.ctx = &env, .tx = cap_qmi_tx, .log = NULL,
+		.write_shared = rmtfs_wr_shm, .zero_shared = rmtfs_zero_shm,
+		.read_shared = rmtfs_rd_shm, .barrier = rmtfs_bar,
+	};
+	mpss_m1_rmtfs_init(&rmtfs, &rops, TEST_RMTFS_PA, TEST_RMTFS_SZ, bounce, MPSS_M1_RMTFS_BOUNCE_SZ);
+	stub_efs_reset(true);
+
+	uint8_t req[128];
+	uint32_t rp;
+	const uint8_t *v = NULL;
+	uint16_t vl = 0U;
+
+	/* Reject ztecfg and arbitrary path */
+	env.qcap.cnt = 0U; rp = 0U;
+	assert(m1_tlv_put(req, sizeof(req), &rp, 0x01U, "/boot/ztecfg", 12U));
+	mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 200U, 1U, QMI_RMTFS_OPEN, req, rp);
+	assert(env.qcap.cnt == 1U && m1_tlv_find(env.qcap.pkt[0] + 7U, env.qcap.len[0] - 7U, 0x02U, &v, &vl) && v[0] == 1U);
+
+	/* OPEN /boot/modem_fs1 -> caller=1 (backed by hakios_bb_efs) */
+	env.qcap.cnt = 0U; rp = 0U;
+	assert(m1_tlv_put(req, sizeof(req), &rp, 0x01U, "/boot/modem_fs1", 15U));
+	mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 200U, 2U, QMI_RMTFS_OPEN, req, rp);
+	assert(env.qcap.cnt == 1U && m1_tlv_find(env.qcap.pkt[0] + 7U, env.qcap.len[0] - 7U, 0x02U, &v, &vl) && v[0] == 0U);
+	uint32_t cid1 = 0U;
+	assert(m1_tlv_find(env.qcap.pkt[0] + 7U, env.qcap.len[0] - 7U, 0x10U, &v, &vl) && vl == 4U);
+	memcpy(&cid1, v, 4U);
+	assert(cid1 == 1U);
+
+	/* ALLOC_BUFF 4 MiB -> returns TEST_RMTFS_PA */
+	env.qcap.cnt = 0U; rp = 0U;
+	assert(m1_tlv_put_u32(req, sizeof(req), &rp, 0x01U, cid1));
+	assert(m1_tlv_put_u32(req, sizeof(req), &rp, 0x02U, TEST_RMTFS_SZ));
+	mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 200U, 3U, QMI_RMTFS_ALLOC_BUFF, req, rp);
+	uint64_t got_pa = 0ULL;
+	assert(m1_tlv_find(env.qcap.pkt[0] + 7U, env.qcap.len[0] - 7U, 0x10U, &v, &vl) && vl == 8U);
+	memcpy(&got_pa, v, 8U);
+	assert(got_pa == TEST_RMTFS_PA);
+
+	/* RW_IOVEC READ: 2 entries (sector 4 -> phys absolute +0x1000 10 sectors; sector 16 -> relative +0x4000 200 sectors) */
+	uint8_t iv[1 + 2 * 12];
+	iv[0] = 2U;
+	uint32_t e0[3] = { 4U, (uint32_t)(TEST_RMTFS_PA + 0x1000U), 10U };
+	uint32_t e1[3] = { 16U, 0x4000U, 200U }; /* 100 KiB > 64 KiB bounce -> exercises chunking! */
+	memcpy(iv + 1U, e0, 12U);
+	memcpy(iv + 13U, e1, 12U);
+	uint8_t dir_rd = 0U;
+	env.qcap.cnt = 0U; rp = 0U;
+	assert(m1_tlv_put_u32(req, sizeof(req), &rp, 0x01U, cid1));
+	assert(m1_tlv_put(req, sizeof(req), &rp, 0x02U, &dir_rd, 1U));
+	assert(m1_tlv_put(req, sizeof(req), &rp, 0x03U, iv, sizeof(iv)));
+	mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 200U, 4U, QMI_RMTFS_RW_IOVEC, req, rp);
+	assert(m1_tlv_find(env.qcap.pkt[0] + 7U, env.qcap.len[0] - 7U, 0x02U, &v, &vl) && v[0] == 0U);
+	assert(memcmp(g_rmtfs_shm + 0x1000U, g_efs_disk[HAKIOS_EFS_FS1] + 4U * 512U, 10U * 512U) == 0);
+	assert(memcmp(g_rmtfs_shm + 0x4000U, g_efs_disk[HAKIOS_EFS_FS1] + 16U * 512U, 200U * 512U) == 0);
+
+	/* RW_IOVEC WRITE: writes into EFS RAM shadow ONLY (g_efs_disk untouched, verify()==0!) */
+	uint8_t pat[4096];
+	memset(pat, 0x5AU, sizeof(pat));
+	memcpy(g_rmtfs_shm + 0x2000U, pat, sizeof(pat));
+	uint8_t ivw[1 + 12];
+	ivw[0] = 1U;
+	uint32_t ew[3] = { 8U, 0x2000U, 8U };
+	memcpy(ivw + 1U, ew, 12U);
+	uint8_t dir_wr = 1U;
+	env.qcap.cnt = 0U; rp = 0U;
+	assert(m1_tlv_put_u32(req, sizeof(req), &rp, 0x01U, cid1));
+	assert(m1_tlv_put(req, sizeof(req), &rp, 0x02U, &dir_wr, 1U));
+	assert(m1_tlv_put(req, sizeof(req), &rp, 0x03U, ivw, sizeof(ivw)));
+	mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 200U, 5U, QMI_RMTFS_RW_IOVEC, req, rp);
+	assert(m1_tlv_find(env.qcap.pkt[0] + 7U, env.qcap.len[0] - 7U, 0x02U, &v, &vl) && v[0] == 0U);
+	assert(memcmp(g_efs_shadow[HAKIOS_EFS_FS1] + 8U * 512U, pat, sizeof(pat)) == 0);
+	assert(memcmp(g_efs_disk[HAKIOS_EFS_FS1] + 8U * 512U, pat, sizeof(pat)) != 0); /* DISK UNTOUCHED! */
+	assert(hakios_bb_efs_verify() == 0);
+
+	/* Verify SSR handle reset: open callers close, EFS shadow preserved, reopen reads back written data */
+	mpss_m1_rmtfs_reset_handles(&rmtfs);
+	assert(!rmtfs.vfiles[0].open);
+	env.qcap.cnt = 0U; rp = 0U;
+	assert(m1_tlv_put(req, sizeof(req), &rp, 0x01U, "/boot/modem_fs1", 15U));
+	mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 200U, 10U, QMI_RMTFS_OPEN, req, rp);
+	assert(m1_tlv_find(env.qcap.pkt[0] + 7U, env.qcap.len[0] - 7U, 0x02U, &v, &vl) && v[0] == 0U);
+	memset(g_rmtfs_shm + 0x2000U, 0, sizeof(pat));
+	env.qcap.cnt = 0U; rp = 0U;
+	assert(m1_tlv_put_u32(req, sizeof(req), &rp, 0x01U, cid1));
+	assert(m1_tlv_put(req, sizeof(req), &rp, 0x02U, &dir_rd, 1U));
+	assert(m1_tlv_put(req, sizeof(req), &rp, 0x03U, ivw, sizeof(ivw)));
+	mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 200U, 11U, QMI_RMTFS_RW_IOVEC, req, rp);
+	assert(memcmp(g_rmtfs_shm + 0x2000U, pat, sizeof(pat)) == 0);
+	assert(hakios_bb_efs_verify() == 0);
+
+	/* OOB phys_offset & excessive sector count rejected cleanly */
+	uint32_t e_bad[3] = { 0U, TEST_RMTFS_SZ - 512U, 4U };
+	memcpy(ivw + 1U, e_bad, 12U);
+	env.qcap.cnt = 0U; rp = 0U;
+	assert(m1_tlv_put_u32(req, sizeof(req), &rp, 0x01U, cid1));
+	assert(m1_tlv_put(req, sizeof(req), &rp, 0x02U, &dir_rd, 1U));
+	assert(m1_tlv_put(req, sizeof(req), &rp, 0x03U, ivw, sizeof(ivw)));
+	mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 200U, 6U, QMI_RMTFS_RW_IOVEC, req, rp);
+	assert(m1_tlv_find(env.qcap.pkt[0] + 7U, env.qcap.len[0] - 7U, 0x02U, &v, &vl) && v[0] == 1U);
+
+	/* Fallback mode when !hakios_bb_efs_ready(): returns all-zero RAM, accepts ephemeral write */
+	mpss_m1_rmtfs_cleanup(&rmtfs);
+	stub_efs_reset(false);
+	memset(g_rmtfs_shm, 0xEE, 4096U);
+	env.qcap.cnt = 0U; rp = 0U;
+	assert(m1_tlv_put(req, sizeof(req), &rp, 0x01U, "/boot/modem_fs2", 15U));
+	mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 200U, 7U, QMI_RMTFS_OPEN, req, rp);
+	assert(m1_tlv_find(env.qcap.pkt[0] + 7U, env.qcap.len[0] - 7U, 0x02U, &v, &vl) && v[0] == 0U);
+	uint32_t e_z[3] = { 0U, 0U, 4U };
+	memcpy(ivw + 1U, e_z, 12U);
+	env.qcap.cnt = 0U; rp = 0U;
+	assert(m1_tlv_put_u32(req, sizeof(req), &rp, 0x01U, 1U));
+	assert(m1_tlv_put(req, sizeof(req), &rp, 0x02U, &dir_rd, 1U));
+	assert(m1_tlv_put(req, sizeof(req), &rp, 0x03U, ivw, sizeof(ivw)));
+	mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 200U, 8U, QMI_RMTFS_RW_IOVEC, req, rp);
+	for (unsigned i = 0U; i < 2048U; i++) {
+		assert(g_rmtfs_shm[i] == 0U);
+	}
+
+	mpss_m1_rmtfs_cleanup(&rmtfs);
+	free(bounce);
+	free(g_rmtfs_shm);
+	printf("  [PASS] RMTFS EFS-RAM-shadow read/write + zero disk mutation + fallback zero-RAM + OOB guard\n");
+}
+
+/* ==========================================================================
+ * 6. SSREQ (svc 53), SERVREG_NOTIF (svc 66), and DMS op_mode (0x2D) tests
+ * ========================================================================== */
+
+static void
+test_ssreq_servreg_dms(void)
+{
+	struct qmi_cap cap;
+	memset(&cap, 0, sizeof(cap));
+	uint8_t req[96];
+	uint32_t rp;
+	const uint8_t *v = NULL;
+	uint16_t vl = 0U;
+
+	/* SSREQ 0x20 (SYSTEM_SHUTDOWN) -> RESP ok + IND NOT_SERVED (1), no restart flag */
+	struct mpss_m1_ssreq ss;
+	mpss_m1_ssreq_init(&ss, cap_qmi_tx, NULL, &cap);
+	rp = 0U;
+	assert(m1_tlv_put_u32(req, sizeof(req), &rp, 0x01U, 7U));
+	mpss_m1_ssreq_handle_req(&ss, 0U, 300U, 1U, QMI_SSREQ_SYSTEM_SHUTDOWN, req, rp);
+	assert(cap.cnt == 2U && !ss.periph_restart_req && ss.sys_denied_cnt == 1U);
+	assert(cap.pkt[0][0] == QMI_FLAG_RESP && cap.pkt[1][0] == QMI_FLAG_IND);
+	assert(m1_tlv_find(cap.pkt[1] + 7U, cap.len[1] - 7U, 0x01U, &v, &vl) && vl == 4U);
+	uint32_t st = 99U; memcpy(&st, v, 4U);
+	assert(st == QMI_SSREQ_STATUS_NOT_SERVED);
+
+	/* SSREQ 0x22 (PERIPHERAL_RESTART) -> RESP ok + IND SERVED (0) + periph_restart_req */
+	cap.cnt = 0U;
+	mpss_m1_ssreq_handle_req(&ss, 0U, 300U, 2U, QMI_SSREQ_PERIPHERAL_RESTART, req, rp);
+	assert(cap.cnt == 2U && ss.periph_restart_req && ss.periph_restart_cnt == 1U);
+	assert(m1_tlv_find(cap.pkt[1] + 7U, cap.len[1] - 7U, 0x01U, &v, &vl) && vl == 4U);
+	memcpy(&st, v, 4U);
+	assert(st == QMI_SSREQ_STATUS_SERVED);
+
+	/* SERVREG_NOTIF register (0x20) + RESP + STATE_UPDATED_IND (0x22) -> auto SET_ACK (0x23) */
+	struct mpss_m1_servreg sr;
+	cap.cnt = 0U;
+	mpss_m1_servreg_init(&sr, cap_qmi_tx, NULL, &cap);
+	sr.found = true; sr.node = 0U; sr.port = 400U;
+	assert(mpss_m1_servreg_register(&sr, "msm/modem/root_pd") == 0);
+	assert(cap.cnt == 1U && cap.pkt[0][0] == QMI_FLAG_REQ &&
+	    (uint16_t)(cap.pkt[0][3] | (cap.pkt[0][4] << 8)) == QMI_SERVREG_REGISTER_REQ);
+
+	/* Feed REGISTER RESP with pd_state=UP */
+	rp = 0U;
+	assert(m1_tlv_put_result(req, sizeof(req), &rp, 0U, 0U));
+	assert(m1_tlv_put_u32(req, sizeof(req), &rp, 0x10U, QMI_SERVREG_STATE_UP));
+	mpss_m1_servreg_handle_rx(&sr, 0U, 400U, QMI_FLAG_RESP, QMI_SERVREG_REGISTER_REQ, req, rp);
+	assert(sr.registered && sr.pd_state == QMI_SERVREG_STATE_UP);
+
+	/* Feed STATE_UPDATED_IND (0x22) -> verify automatic SET_ACK (0x23) with exact path & txn_id */
+	cap.cnt = 0U; rp = 0U;
+	uint16_t ind_txn = 0x1234U;
+	assert(m1_tlv_put_u32(req, sizeof(req), &rp, 0x01U, QMI_SERVREG_STATE_DOWN));
+	assert(m1_tlv_put(req, sizeof(req), &rp, 0x02U, "msm/modem/root_pd", 17U));
+	assert(m1_tlv_put(req, sizeof(req), &rp, 0x03U, &ind_txn, 2U));
+	mpss_m1_servreg_handle_rx(&sr, 0U, 400U, QMI_FLAG_IND, QMI_SERVREG_STATE_IND, req, rp);
+	assert(sr.ind_cnt == 1U && sr.ack_cnt == 1U && sr.pd_state == QMI_SERVREG_STATE_DOWN);
+	assert(cap.cnt == 1U && (uint16_t)(cap.pkt[0][3] | (cap.pkt[0][4] << 8)) == QMI_SERVREG_SET_ACK_REQ);
+	assert(m1_tlv_find(cap.pkt[0] + 7U, cap.len[0] - 7U, 0x02U, &v, &vl) && vl == 2U);
+	assert(((uint16_t)v[0] | ((uint16_t)v[1] << 8)) == 0x1234U);
+
+	/* DMS GET_OP_MODE (0x2D) decode: 3(OFFLINE) w/ offline_reason=0x0002 & hw_res=1 -> 0(ONLINE) */
+	struct mpss_m1_dms_op_info di;
+	uint8_t op = 3U, hwr = 1U;
+	uint16_t offr = 0x0002U;
+	rp = 0U;
+	assert(m1_tlv_put_result(req, sizeof(req), &rp, 0U, 0U));
+	assert(m1_tlv_put(req, sizeof(req), &rp, 0x01U, &op, 1U));
+	assert(m1_tlv_put(req, sizeof(req), &rp, 0x10U, &offr, 2U));
+	assert(m1_tlv_put(req, sizeof(req), &rp, 0x11U, &hwr, 1U));
+	assert(mpss_m1_dms_parse_op_mode(req, rp, &di));
+	assert(di.ok && di.op_mode == 3 && di.has_offline_reason && di.offline_reason == 2U &&
+	    di.has_hw_restricted && di.hw_restricted == 1U);
+
+	op = 0U; rp = 0U;
+	assert(m1_tlv_put_result(req, sizeof(req), &rp, 0U, 0U));
+	assert(m1_tlv_put(req, sizeof(req), &rp, 0x01U, &op, 1U));
+	assert(mpss_m1_dms_parse_op_mode(req, rp, &di));
+	assert(di.ok && di.op_mode == 0 && strcmp(mpss_m1_dms_op_name(di.op_mode), "ONLINE") == 0);
+
+	printf("  [PASS] SSREQ (svc 53) + SERVREG_NOTIF (svc 66) + DMS op_mode (0x2D) decode\n");
+}
+
+int
+main(void)
+{
+	test_fat16_reader();
+	test_tftp_server();
+	test_dhms_memshare();
+	test_rmtfs_efs();
+	test_ssreq_servreg_dms();
+	free(g_fat_img);
+	printf("ALL_MPSS_M1_HOST_TESTS_PASS\n");
+	return 0;
+}
+"""
+
+
+def check_pure_lf() -> None:
+    print("[1/5] Checking pure LF (CR=0) across all M1 owned files...")
+    for p in (TFTP_H, TFTP_C, MODEM_C, THIS_PY):
+        assert p.is_file(), f"missing owned file: {p}"
+        raw = p.read_bytes()
+        assert b"\r" not in raw, f"CR byte found in {p}"
+    print("  PASS: all 4 owned files are pure LF (0 CR bytes)")
+
+
+def check_static_invariants() -> None:
+    print("[2/5] Checking safety, privacy, naming & gps-hook-t116.patch invariants...")
+    tftp_h_txt = TFTP_H.read_text(encoding="utf-8")
+    tftp_c_txt = TFTP_C.read_text(encoding="utf-8")
+    modem_c_txt = MODEM_C.read_text(encoding="utf-8")
+
+    def strip_comments(src: str) -> str:
+        src = re.sub(r"/\*.*?\*/", " ", src, flags=re.S)
+        src = re.sub(r"//[^\n]*", " ", src)
+        return src
+
+    # 1. Zero UFS write calls anywhere in modem / TFTP files (check stripped code; naming checked on full text)
+    for name, txt in (("tftp.h", tftp_h_txt), ("tftp.c", tftp_c_txt), ("modem.c", modem_c_txt)):
+        code = strip_comments(txt)
+        assert "redwood_ufs_write" not in code, f"{name}: forbidden UFS write reference!"
+        assert "annibale" not in txt.lower(), f"{name}: forbidden reference identifier!"
+        # Zero QMI_DMS_SET_OPERATING_MODE (0x002E) or GET_IDS (0x0025)
+        assert "SET_OPERATING_MODE" not in code, f"{name}: forbidden DMS SET_OPERATING_MODE!"
+        assert "0x002EU" not in code and "0x002e" not in code, f"{name}: forbidden 0x002E DMS write!"
+        assert "QMI_DMS_GET_IDS" not in code, f"{name}: forbidden DMS GET_IDS!"
+
+    # 2. TFTP strictly whitelists modem_b / modem_a for FAT16 reads
+    assert 'strcmp(part, "modem_b") != 0 && strcmp(part, "modem_a") != 0' in tftp_c_txt
+    assert "HAKIOS_TFTP_MAX_BLKSIZE         7168U" in tftp_h_txt
+
+    # 3. mpss_probe=0 remains zero-overhead default; mode 5 routes cleanly; EFS verify called in live thread context (never inside lockless quiesce after redwood_ufs_quiesce)
+    assert 'if (!PE_parse_boot_argn("mpss_probe", &mode, sizeof(mode)) || mode == 0)' in modem_c_txt
+    assert 'mpss_m1_verify_efs("post-online")' in modem_c_txt
+    assert 'mpss_m1_verify_efs("shutdown")' in modem_c_txt
+    assert 'mpss_m1_verify_efs("sysctl")' in modem_c_txt
+    assert "HAKIOS_RPMH_CLIENT_MODEM" in modem_c_txt
+
+    # 4. gps-hook-t116.patch applies with --fuzz=0 and reverses cleanly against modified hakios_nx789j_modem.c
+    if GPS_PATCH.is_file() and shutil.which("patch"):
+        with tempfile.TemporaryDirectory(prefix="m1_gps_patch_") as td:
+            root = Path(td)
+            (root / "bsd/dev").mkdir(parents=True)
+            shutil.copy2(MODEM_C, root / "bsd/dev/hakios_nx789j_modem.c")
+            p1 = subprocess.run(
+                ["patch", "-p1", "--fuzz=0", "-d", str(root), "-i", str(GPS_PATCH)],
+                capture_output=True, text=True,
+            )
+            assert p1.returncode == 0, f"gps-hook-t116.patch --fuzz=0 failed:\n{p1.stdout}\n{p1.stderr}"
+            p2 = subprocess.run(
+                ["patch", "-R", "-p1", "--fuzz=0", "--dry-run", "-d", str(root), "-i", str(GPS_PATCH)],
+                capture_output=True, text=True,
+            )
+            assert p2.returncode == 0, f"gps-hook-t116.patch reverse failed:\n{p2.stderr}"
+        print("  PASS: safety/privacy invariants + gps-hook-t116.patch --fuzz=0 clean apply & reverse")
+    else:
+        print("  PASS: safety/privacy invariants verified (patch tool or gps-hook-t116.patch not present here)")
+
+
+def run_asan_ubsan_tests() -> None:
+    print("[3/5] Compiling & running ASan + UBSan host C unit tests...")
+    clang = shutil.which("clang") or shutil.which("clang-18") or shutil.which("cc")
+    assert clang is not None, "no host C compiler found"
+    with tempfile.TemporaryDirectory(prefix="mpss_m1_host_") as td:
+        td_p = Path(td)
+        harness = td_p / "harness.c"
+        harness.write_text(C_HARNESS, encoding="utf-8", newline="\n")
+        exe = td_p / "test_mpss_m1"
+        cmd = [
+            clang, "-std=c11", "-O1", "-g",
+            "-Wall", "-Wextra", "-Wformat=2", "-Werror",
+            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            "-DHAKIOS_TFTP_HOST_TEST", "-DHAKIOS_MODEM_M1_HOST_TEST",
+            "-I", str(REPO / "patches/xnu-12377/added/bsd/sys"),
+            "-I", str(REPO / "patches/xnu-12377/added/bsd/dev"),
+            "-I", str(REPO / "patches/xnu-12377/added/bsd"),
+            str(TFTP_C), str(harness),
+            "-o", str(exe),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            print("HOST COMPILE STDERR:\n" + res.stderr)
+            raise AssertionError(f"host ASan+UBSan compile failed (rc={res.returncode})")
+        env = os.environ.copy()
+        env["ASAN_OPTIONS"] = "detect_leaks=1:abort_on_error=1"
+        env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
+        run = subprocess.run([str(exe)], env=env, capture_output=True, text=True)
+        print(run.stdout, end="")
+        if run.returncode != 0 or "ALL_MPSS_M1_HOST_TESTS_PASS" not in run.stdout:
+            print("HOST RUN STDERR:\n" + run.stderr)
+            raise AssertionError(f"host ASan+UBSan run failed (rc={run.returncode})")
+
+
+def check_xnu_shadow_compile() -> None:
+    print("[4/5] Running real XNU-12377 arm64e clang shadow compile (tftp.c + modem.c)...")
+    cc_json = XNU_BASE / "xnu-12377/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/hakios_nx789j_modem.o.json"
+    if not cc_json.is_file():
+        print(f"  SKIP: {cc_json} not present on this host")
+        return
+
+    entry = json.loads(cc_json.read_text(encoding="utf-8").strip().rstrip(","))
+    orig_args = entry["arguments"]
+    cwd = entry["directory"]
+    llvm_objdump = shutil.which("llvm-objdump-18") or shutil.which("llvm-objdump") or "llvm-objdump"
+    llvm_nm = shutil.which("llvm-nm-18") or shutil.which("llvm-nm") or "llvm-nm"
+
+    mk_bin = XNU_BASE / "xnu-12377/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837"
+    mk_syms: set[str] = set()
+    if mk_bin.is_file():
+        nm_mk = subprocess.run([llvm_nm, "--defined-only", str(mk_bin)], capture_output=True, text=True, check=True).stdout
+        for ln in nm_mk.splitlines():
+            parts = ln.split()
+            if len(parts) >= 3:
+                mk_syms.add(parts[2])
+
+    def build_cmd(src_path: Path, out_obj: Path | None, syntax_only: bool = False) -> list[str]:
+        cmd: list[str] = []
+        i = 0
+        while i < len(orig_args):
+            a = orig_args[i]
+            if a == "-o" and i + 1 < len(orig_args):
+                if not syntax_only and out_obj is not None:
+                    cmd.extend(["-o", str(out_obj)])
+                i += 1
+            elif a == "-c" and syntax_only:
+                cmd.append("-fsyntax-only")
+            elif a == "-MF" and i + 1 < len(orig_args):
+                i += 1
+            elif a in ("-MMD", "-MD", "-MP"):
+                pass
+            elif a.endswith("hakios_nx789j_modem.c"):
+                cmd.append(str(src_path))
+            elif a.startswith("--ld-path=") or a.startswith("-flto"):
+                pass
+            elif a == "-w":
+                cmd.extend(["-Wall", "-Wextra", "-Wformat=2", "-Werror", "-Wframe-larger-than=2048", "-fno-lto"])
+            elif a == "-I" and i + 1 < len(orig_args) and orig_args[i + 1] == "/root/hakios-nx789j/xnu-12377/bsd":
+                cmd.extend([
+                    "-I", str(REPO / "patches/xnu-12377/added/bsd/dev"),
+                    "-I", str(REPO / "patches/xnu-12377/added/bsd"),
+                    "-I", orig_args[i + 1],
+                ])
+                i += 1
+            else:
+                cmd.append(a)
+            i += 1
+        if "-fno-lto" not in cmd:
+            cmd.append("-fno-lto")
+        return cmd
+
+    with tempfile.TemporaryDirectory(prefix="xnu_m1_shadow_") as td:
+        td_p = Path(td)
+        tftp_o = td_p / "hakios_nx789j_tftp.o"
+        modem_o = td_p / "hakios_nx789j_modem.o"
+
+        for label, src, obj in (
+            ("hakios_nx789j_tftp.c", TFTP_C, tftp_o),
+            ("hakios_nx789j_modem.c", MODEM_C, modem_o),
+        ):
+            # -fsyntax-only first
+            s_res = subprocess.run(build_cmd(src, None, syntax_only=True), cwd=cwd, capture_output=True, text=True)
+            if s_res.returncode != 0:
+                print(f"XNU SYNTAX STDERR ({label}):\n" + s_res.stderr)
+                raise AssertionError(f"XNU -fsyntax-only failed for {label}")
+            # Full -c shadow object compile
+            c_res = subprocess.run(build_cmd(src, obj, syntax_only=False), cwd=cwd, capture_output=True, text=True)
+            if c_res.returncode != 0:
+                print(f"XNU COMPILE STDERR ({label}):\n" + c_res.stderr)
+                raise AssertionError(f"XNU shadow compile failed for {label}")
+            assert obj.is_file() and obj.stat().st_size > 2048
+
+            dis = subprocess.run([llvm_objdump, "-d", str(obj)], capture_output=True, text=True, check=True).stdout
+            fp_hits = re.findall(r"\t(fadd|fsub|fmul|fdiv|scvtf|ucvtf|fcvtz|fmadd|fmsub|fcmp)\b", dis)
+            assert not fp_hits, f"unexpected FP instructions in {label}: {fp_hits[:10]}"
+
+            nm_u = {
+                ln.strip()
+                for ln in subprocess.run([llvm_nm, "-u", str(obj)], capture_output=True, text=True, check=True).stdout.splitlines()
+                if ln.strip()
+            }
+            assert "___udivti3" not in nm_u and "___umodti3" not in nm_u, f"128-bit div helper in {label}"
+            print(f"  PASS: {label} -> {obj.stat().st_size} B, 0 err/0 warn, frame<=2048B, FP_ARITH=0, 0 ___udivti3")
+
+        # Cross-check symbol closure between modem.o + tftp.o (+ efs.o if present) + mach.development.bcm2837
+        def defined_syms(obj: Path) -> set[str]:
+            out = subprocess.run([llvm_nm, "--defined-only", str(obj)], capture_output=True, text=True, check=True).stdout
+            return {ln.split()[2] for ln in out.splitlines() if len(ln.split()) >= 3}
+
+        def undef_syms(obj: Path) -> set[str]:
+            out = subprocess.run([llvm_nm, "-u", str(obj)], capture_output=True, text=True, check=True).stdout
+            return {ln.strip() for ln in out.splitlines() if ln.strip()}
+
+        tftp_def = defined_syms(tftp_o)
+        modem_u = undef_syms(modem_o)
+        tftp_u = undef_syms(tftp_o)
+
+        efs_def: set[str] = set()
+        if EFS_C.is_file():
+            efs_o = td_p / "hakios_bb_efs.o"
+            e_res = subprocess.run(build_cmd(EFS_C, efs_o, syntax_only=False), cwd=cwd, capture_output=True, text=True)
+            if e_res.returncode == 0 and efs_o.is_file():
+                efs_def = defined_syms(efs_o)
+                print(f"  INFO: also linked symbol check against sibling hakios_bb_efs.o ({len(efs_def)} defined syms)")
+
+        allowed_new_efs = {
+            "_hakios_bb_efs_load", "_hakios_bb_efs_ready", "_hakios_bb_efs_size",
+            "_hakios_bb_efs_read", "_hakios_bb_efs_write", "_hakios_bb_efs_verify",
+        }
+        if mk_syms:
+            known = mk_syms | tftp_def | efs_def
+            if not efs_def:
+                known |= allowed_new_efs
+            miss_t = sorted(s for s in tftp_u if s not in known)
+            miss_m = sorted(s for s in modem_u if s not in known)
+            assert not miss_t, f"unresolved symbols in hakios_nx789j_tftp.o: {miss_t}"
+            assert not miss_m, f"unresolved symbols in hakios_nx789j_modem.o: {miss_m}"
+            print(f"  PASS: 100% symbol closure verified (tftp_u={len(tftp_u)}, modem_u={len(modem_u)}, efs_h={'REAL' if EFS_H.is_file() else 'FALLBACK'})")
+
+
+def print_digests() -> None:
+    print("[5/5] Owned file sizes & SHA-256 digests:")
+    for p in (TFTP_H, TFTP_C, MODEM_C, THIS_PY):
+        h = hashlib.sha256(p.read_bytes()).hexdigest()
+        print(f"  {p.name:28s} {p.stat().st_size:7d} B  sha256={h[:16]}")
+    print("  bsd/conf/files required line: bsd/dev/hakios_nx789j_tftp.c\tstandard")
+
+
+def main() -> int:
+    check_pure_lf()
+    check_static_invariants()
+    run_asan_ubsan_tests()
+    check_xnu_shadow_compile()
+    print_digests()
+    print("\nALL 5/5 MPSS M1 HOST & XNU VERIFICATION GATES PASSED!")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

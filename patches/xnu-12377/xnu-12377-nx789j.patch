@@ -98,7 +98,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
 index 60d8aa6..fa7c4d8 100644
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -108,6 +108,54 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
+@@ -108,6 +108,56 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
  bsd/dev/unix_startup.c			standard
  
  bsd/dev/monotonic.c         optional config_cpu_counters
@@ -142,6 +142,8 @@ index 60d8aa6..fa7c4d8 100644
 +bsd/dev/redwood_adsp.c	standard
 +bsd/dev/redwood_image.c	standard
 +bsd/dev/hakios_nx789j_modem.c	standard
++bsd/dev/hakios_nx789j_tftp.c	standard
++bsd/dev/hakios_bb_efs.c	standard
 +bsd/dev/redwood_virtio_blk.c	standard
 +bsd/dev/redwood_sparse.c	standard
 +bsd/dev/redwood_sound.c	standard

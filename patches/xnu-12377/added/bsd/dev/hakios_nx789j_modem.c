@@ -47,6 +47,8 @@
  *   - NEVER unvotes rails shared with Wi-Fi / ADSP / GPU on shutdown.
  */
 
+#ifndef HAKIOS_MODEM_M1_HOST_TEST
+
 #include <kern/clock.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
@@ -87,6 +89,31 @@ extern void redwood_modem_fat_close(void *handle);
 
 void hakios_nx789j_modem_init(void);
 void hakios_nx789j_modem_quiesce(void);
+
+#include <sys/hakios_rpmh.h>
+#include <sys/hakios_nx789j_tftp.h>
+
+#if defined(__has_include) && __has_include(<sys/hakios_bb_efs.h>)
+#include <sys/hakios_bb_efs.h>
+#else
+/* Contract matching bsd/sys/hakios_bb_efs.h (M0 EFS hardware safety gate) */
+enum hakios_efs_part {
+	HAKIOS_EFS_FS1,
+	HAKIOS_EFS_FS2,
+	HAKIOS_EFS_FSG,
+	HAKIOS_EFS_FSC,
+	HAKIOS_EFS_COUNT
+};
+extern int      hakios_bb_efs_load(void);
+extern bool     hakios_bb_efs_ready(void);
+extern uint64_t hakios_bb_efs_size(enum hakios_efs_part p);
+extern int      hakios_bb_efs_read(enum hakios_efs_part p, uint64_t off, void *buf, size_t len);
+extern int      hakios_bb_efs_write(enum hakios_efs_part p, uint64_t off, const void *buf, size_t len);
+extern int      hakios_bb_efs_verify(void);
+#endif
+
+static volatile uint32_t mpss_m1_stop_req;
+static int32_t mpss_m1_verify_efs(const char *when);
 
 /* ---- Verified NX789J (SM8750) hardware constants (nx789j-stock.dts & modem_dtb.b01) ---- */
 
@@ -1699,6 +1726,10 @@ hakios_nx789j_modem_quiesce(void)
 	if ((active & MPSS_PAS_ACTIVE_DTB) != 0U) {
 		(void)scm_raw(SCM_PAS_SHUTDOWN, SCM_ONE_VALUE, MPSS_PAS_DTB, 0, 0, 0, &ans);
 	}
+	if (mpss_probe_mode == 5U) {
+		/* Strictly lockless/UFS-free here: loader_return() calls us after redwood_ufs_quiesce(). */
+		__atomic_store_n(&mpss_m1_stop_req, 1U, __ATOMIC_RELEASE);
+	}
 }
 
 /* ---- L2/L3a memory VMID assignment (<4 GiB WCOMB staging page) ---- */
@@ -2255,6 +2286,8 @@ struct mpss_gl_ctx {
 	uint32_t our_intent_cnt;
 	struct mpss_gl_pkt *rx_head, *rx_tail;
 	uint32_t tx_cnt, rx_cnt;
+	uint64_t last_intent_req_ms;
+	uint32_t last_intent_req_sz;
 };
 
 struct mpss_qrtr_hdr {
@@ -4224,6 +4257,3098 @@ shutdown_out:
 	    ssctl_acked ? 1U : 0U, shut_retries);
 }
 
+#endif /* !HAKIOS_MODEM_M1_HOST_TEST */
+
+/* ==========================================================================================
+ * M1 RESIDENT MODE (mpss_probe=5): PURE-LOGIC QMI SERVICES (KERNEL + HOST ASan/UBSan TEST)
+ *
+ * Services implemented here (clean-room, zero LUN 5 writes, zero IMEI/ICCID plaintext logs):
+ *   1. DHMS / memshare  (QRTR svc 52, v1 inst 1, wire 0x00000101):
+ *        MEM_ALLOC_GENERIC (0x22) / FREE_GENERIC (0x23) / QUERY_SIZE (0x24),
+ *        bounded <4 GiB lowdma arena + stock NX789J DTS client table + TZ hyp_assign.
+ *   2. RMTFS (QRTR svc 14, v1 inst 0, wire 0x00000001) M1 EFS-shadow adapter:
+ *        routes /boot/modem_{fs1,fs2,fsg,fsc} through hakios_bb_efs_{ready,size,read,write}
+ *        (RAM shadow only, zero LUN 5 writes), falling back to ephemeral zero RAM if not ready.
+ *   3. SSREQ (QRTR svc 53, v1 inst 16, wire 0x00001001):
+ *        minimal non-blocking handler; 0x20/0x21 -> NOT_SERVED (no phone reboot);
+ *        0x22 (PERIPHERAL_RESTART) -> SERVED + triggers bounded SSR.
+ *   4. SERVREG_NOTIF client (QRTR svc 66, v1 inst 180):
+ *        registers listener for "msm/modem/root_pd" (0x20) and ACKs STATE_UPDATED_IND (0x22->0x23).
+ *   5. DMS read-only OP_MODE decoder (0x002D):
+ *        decodes op_mode + optional offline_reason / hw_restricted; NEVER sends SET_OPERATING_MODE.
+ * ========================================================================================== */
+
+#ifdef HAKIOS_MODEM_M1_HOST_TEST
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifndef PAGE_SIZE
+#define PAGE_SIZE                   16384U
+#endif
+#ifndef PAGE_MASK
+#define PAGE_MASK                   (PAGE_SIZE - 1U)
+#endif
+
+#define MPSS_LOWDMA_STAGE_OFF       0x200000ULL
+#define MPSS_STAGE_SPAN             0xC000ULL
+#define MPSS_RMTFS_MEM_SIZE         0x400000ULL
+#define MPSS_RMTFS_TOP_GUARD        0x10000ULL
+#define MPSS_RMTFS_SECTOR_SIZE      512U
+#define MPSS_RMTFS_MAX_SECTORS      (MPSS_RMTFS_MEM_SIZE / MPSS_RMTFS_SECTOR_SIZE)
+#define MPSS_RMTFS_MAX_VFILES       8U
+#define MPSS_RMTFS_MAX_SHADOW_FILES 2U
+
+#define QMI_FLAG_REQ                0x00U
+#define QMI_FLAG_RESP               0x02U
+#define QMI_FLAG_IND                0x04U
+
+#define QMI_SVC_RMTFS               14U
+#define QMI_SVC_DHMS                52U
+#define QMI_SVC_SERVREG             66U
+
+#define QMI_RMTFS_OPEN              0x0001U
+#define QMI_RMTFS_CLOSE             0x0002U
+#define QMI_RMTFS_RW_IOVEC          0x0003U
+#define QMI_RMTFS_ALLOC_BUFF        0x0004U
+#define QMI_RMTFS_GET_DEV_ERROR     0x0005U
+
+#define QRTR_LOCAL_PORT_RMTFS       0x4011U
+
+#if defined(__has_include) && __has_include(<sys/hakios_bb_efs.h>)
+#include <sys/hakios_bb_efs.h>
+#else
+enum hakios_efs_part {
+	HAKIOS_EFS_FS1,
+	HAKIOS_EFS_FS2,
+	HAKIOS_EFS_FSG,
+	HAKIOS_EFS_FSC,
+	HAKIOS_EFS_COUNT
+};
+extern int      hakios_bb_efs_load(void);
+extern bool     hakios_bb_efs_ready(void);
+extern uint64_t hakios_bb_efs_size(enum hakios_efs_part p);
+extern int      hakios_bb_efs_read(enum hakios_efs_part p, uint64_t off, void *buf, size_t len);
+extern int      hakios_bb_efs_write(enum hakios_efs_part p, uint64_t off, const void *buf, size_t len);
+extern int      hakios_bb_efs_verify(void);
+#endif
+#endif /* HAKIOS_MODEM_M1_HOST_TEST */
+
+/* M1 QRTR service IDs, wire instance words, local ports & QMI message IDs */
+#define QMI_SVC_SSREQ               53U
+#define QMI_SVC_TFTP                4096U
+
+#define QMI_DHMS_INST_WORD          0x00000101U /* v1, inst=1 (memshare) */
+#define QMI_SSREQ_INST_WORD         0x00001001U /* v1, inst=16 (SSREQ) */
+#define QMI_SERVREG_MPSS_INST       180U        /* v1.180 (MPSS servreg_notif) */
+
+#define QRTR_LOCAL_PORT_DHMS        0x4012U
+#define QRTR_LOCAL_PORT_SSREQ       0x4013U
+#define QRTR_LOCAL_PORT_SERVREG     0x4014U
+#define QRTR_LOCAL_PORT_TFTP_BASE   0x4020U     /* 16 ports: 0x4020..0x402F (raw inst 1..16) */
+#define QRTR_LOCAL_PORT_TFTP_COUNT  16U
+
+#define QMI_DHMS_ALLOC_GENERIC      0x0022U
+#define QMI_DHMS_FREE_GENERIC       0x0023U
+#define QMI_DHMS_QUERY_SIZE         0x0024U
+
+#define QMI_SSREQ_SYSTEM_SHUTDOWN   0x0020U
+#define QMI_SSREQ_SYSTEM_RESTART    0x0021U
+#define QMI_SSREQ_PERIPHERAL_RESTART 0x0022U
+#define QMI_SSREQ_STATUS_SERVED     0U
+#define QMI_SSREQ_STATUS_NOT_SERVED 1U
+
+#define QMI_SERVREG_REGISTER_REQ    0x0020U
+#define QMI_SERVREG_STATE_IND       0x0022U
+#define QMI_SERVREG_SET_ACK_REQ     0x0023U
+#define QMI_SERVREG_STATE_DOWN      0x0FFFFFFFU
+#define QMI_SERVREG_STATE_UP        0x1FFFFFFFU
+#define QMI_SERVREG_STATE_UNINIT    0x7FFFFFFFU
+
+#define MPSS_M1_DHMS_MAX_SLABS      12U
+#define MPSS_M1_DHMS_MAX_ARENA      (28ULL << 20)
+#define MPSS_M1_DHMS_MAX_ALIGN      (4U << 20)
+#define MPSS_M1_RMTFS_BOUNCE_SZ     (64U << 10)
+#define MPSS_M1_DEFAULT_KEEP        1U
+#define MPSS_M1_DEFAULT_TIMEOUT_S   60U
+#define MPSS_M1_MIN_TIMEOUT_S       5U
+#define MPSS_M1_MAX_TIMEOUT_S       3600U
+#define MPSS_M1_DEFAULT_SSR_MAX     3U
+#define MPSS_M1_DEFAULT_DMS_POLL_S  5U
+#define NX_TCSR_LOCK_OWNER_MPSS     2U          /* SMEM_HOST_MPSS (1) + 1 */
+
+static inline uint32_t
+m1_min_u32(uint32_t a, uint32_t b)
+{
+	return a < b ? a : b;
+}
+
+static inline uint64_t
+m1_min_u64(uint64_t a, uint64_t b)
+{
+	return a < b ? a : b;
+}
+
+static void *
+m1_alloc_zero(size_t sz)
+{
+	if (sz == 0U) {
+		return NULL;
+	}
+#ifdef HAKIOS_MODEM_M1_HOST_TEST
+	return calloc(1U, sz);
+#else
+	return kalloc_data((vm_size_t)sz, Z_WAITOK | Z_ZERO);
+#endif
+}
+
+static void
+m1_free(void *ptr, size_t sz)
+{
+	if (ptr == NULL) {
+		return;
+	}
+#ifdef HAKIOS_MODEM_M1_HOST_TEST
+	(void)sz;
+	free(ptr);
+#else
+	kfree_data(ptr, (vm_size_t)sz);
+#endif
+}
+
+static void
+m1_strlcpy(char *dst, const char *src, size_t cap)
+{
+	if (dst == NULL || cap == 0U) {
+		return;
+	}
+	if (src == NULL) {
+		dst[0] = '\0';
+		return;
+	}
+#ifdef HAKIOS_MODEM_M1_HOST_TEST
+	size_t n = strlen(src);
+	if (n >= cap) {
+		n = cap - 1U;
+	}
+	memcpy(dst, src, n);
+	dst[n] = '\0';
+#else
+	strlcpy(dst, src, cap);
+#endif
+}
+
+static void
+m1_sanitize_str(char *dst, size_t cap, const uint8_t *src, size_t len)
+{
+	if (dst == NULL || cap == 0U) {
+		return;
+	}
+	size_t n = len < (cap - 1U) ? len : (cap - 1U);
+	for (size_t i = 0; i < n; i++) {
+		uint8_t c = src[i];
+		dst[i] = (c >= 0x20U && c < 0x7FU && c != ' ') ? (char)c : ((c == ' ') ? '_' : '.');
+	}
+	dst[n] = '\0';
+}
+
+static bool
+m1_tlv_find(const uint8_t *tlvs, uint32_t tlv_len, uint8_t want, const uint8_t **val_out, uint16_t *len_out)
+{
+	uint32_t off = 0U;
+
+	while (off + 3U <= tlv_len) {
+		uint8_t t = tlvs[off];
+		uint16_t l = (uint16_t)tlvs[off + 1U] | ((uint16_t)tlvs[off + 2U] << 8);
+		if (off + 3U + (uint32_t)l > tlv_len) {
+			break;
+		}
+		if (t == want) {
+			*val_out = tlvs + off + 3U;
+			*len_out = l;
+			return true;
+		}
+		off += 3U + (uint32_t)l;
+	}
+	return false;
+}
+
+static bool
+m1_tlv_put(uint8_t *buf, uint32_t cap, uint32_t *pos, uint8_t type, const void *val, uint16_t len)
+{
+	if (*pos > cap || (uint32_t)len + 3U > cap - *pos) {
+		return false;
+	}
+	buf[*pos + 0U] = type;
+	buf[*pos + 1U] = (uint8_t)(len & 0xFFU);
+	buf[*pos + 2U] = (uint8_t)(len >> 8);
+	if (len > 0U && val != NULL) {
+		memcpy(buf + *pos + 3U, val, len);
+	}
+	*pos += 3U + (uint32_t)len;
+	return true;
+}
+
+static bool
+m1_tlv_put_result(uint8_t *buf, uint32_t cap, uint32_t *pos, uint16_t result, uint16_t error)
+{
+	uint8_t v[4] = {
+		(uint8_t)(result & 0xFFU), (uint8_t)(result >> 8),
+		(uint8_t)(error & 0xFFU),  (uint8_t)(error >> 8),
+	};
+	return m1_tlv_put(buf, cap, pos, 0x02U, v, sizeof(v));
+}
+
+static bool
+m1_tlv_put_u32(uint8_t *buf, uint32_t cap, uint32_t *pos, uint8_t type, uint32_t val)
+{
+	uint8_t v[4] = {
+		(uint8_t)(val & 0xFFU),
+		(uint8_t)((val >> 8) & 0xFFU),
+		(uint8_t)((val >> 16) & 0xFFU),
+		(uint8_t)(val >> 24),
+	};
+	return m1_tlv_put(buf, cap, pos, type, v, sizeof(v));
+}
+
+typedef int (*mpss_m1_qmi_tx_fn)(void *ctx, uint32_t local_port, uint32_t dst_node,
+    uint32_t dst_port, const uint8_t *pkt, uint32_t len);
+typedef void (*mpss_m1_log_fn)(void *ctx, const char *line);
+
+static int
+m1_send_qmi(mpss_m1_qmi_tx_fn tx_fn, void *tx_ctx, uint32_t local_port, uint32_t dst_node,
+    uint32_t dst_port, uint8_t flags, uint16_t txn, uint16_t msg_id, uint8_t *pkt, uint32_t total_len)
+{
+	uint16_t body_len;
+
+	if (tx_fn == NULL || pkt == NULL || total_len < 7U || total_len > 0xFFFFU + 7U) {
+		return EINVAL;
+	}
+	body_len = (uint16_t)(total_len - 7U);
+	pkt[0] = flags;
+	pkt[1] = (uint8_t)(txn & 0xFFU);
+	pkt[2] = (uint8_t)(txn >> 8);
+	pkt[3] = (uint8_t)(msg_id & 0xFFU);
+	pkt[4] = (uint8_t)(msg_id >> 8);
+	pkt[5] = (uint8_t)(body_len & 0xFFU);
+	pkt[6] = (uint8_t)(body_len >> 8);
+	return tx_fn(tx_ctx, local_port, dst_node, dst_port, pkt, total_len);
+}
+
+static void
+m1_log_line(mpss_m1_log_fn log_fn, void *log_ctx, const char *line)
+{
+	if (log_fn != NULL && line != NULL) {
+		log_fn(log_ctx, line);
+	}
+}
+
+static bool
+m1_ranges_overlap(uint64_t a_base, uint64_t a_len, uint64_t b_base, uint64_t b_len)
+{
+	if (a_len == 0ULL || b_len == 0ULL) {
+		return false;
+	}
+	if (a_base > UINT64_MAX - a_len || b_base > UINT64_MAX - b_len) {
+		return true;
+	}
+	return a_base < (b_base + b_len) && b_base < (a_base + a_len);
+}
+
+/* ---- 1. M1 DHMS / memshare (QRTR svc 52, v1 inst 1) ---- */
+
+struct mpss_m1_dhms_client_cfg {
+	uint32_t cid;
+	uint32_t dts_size;
+	bool     exclusive; /* true = MSS_MSA only; false = HLOS + MSS_MSA shared */
+};
+
+/* Stock NX789J DTS qcom,memshare client table (nx789j-stock.dts L7545-7600) */
+static const struct mpss_m1_dhms_client_cfg nx789j_dhms_clients[] = {
+	{ .cid = 0U, .dts_size = 0x00000000U, .exclusive = true  },
+	{ .cid = 1U, .dts_size = 0x00500000U, .exclusive = true  }, /* 5 MiB exclusive */
+	{ .cid = 2U, .dts_size = 0x00000000U, .exclusive = true  },
+	{ .cid = 5U, .dts_size = 0x01000000U, .exclusive = false }, /* 16 MiB shared */
+	{ .cid = 6U, .dts_size = 0x00400000U, .exclusive = false }, /* 4 MiB shared */
+	{ .cid = 7U, .dts_size = 0x00100000U, .exclusive = false }, /* 1 MiB shared */
+	{ .cid = 8U, .dts_size = 0x00100000U, .exclusive = false }, /* 1 MiB shared */
+};
+
+struct mpss_m1_dhms_ops {
+	void             *ctx;
+	mpss_m1_qmi_tx_fn tx;
+	mpss_m1_log_fn    log;
+	int               (*zero_slab)(void *ctx, uint64_t pa, uint64_t size);
+	int32_t           (*assign_slab)(void *ctx, uint64_t pa, uint64_t size, bool exclusive, bool to_mpss);
+};
+
+struct mpss_m1_dhms_slab {
+	bool     active;
+	uint32_t cid;
+	uint32_t proc_id;
+	uint32_t seq_id;
+	bool     exclusive;
+	uint64_t pa;
+	uint32_t size;
+};
+
+struct mpss_m1_dhms {
+	struct mpss_m1_dhms_ops  ops;
+	uint64_t                 arena_pa;
+	uint64_t                 arena_sz;
+	struct mpss_m1_dhms_slab slabs[MPSS_M1_DHMS_MAX_SLABS];
+	uint32_t                 active_slabs;
+	uint64_t                 used_bytes;
+	uint32_t                 query_cnt;
+	uint32_t                 alloc_cnt;
+	uint32_t                 free_cnt;
+	uint32_t                 err_cnt;
+	uint32_t                 unassign_ok;
+	uint32_t                 unassign_fail;
+};
+
+/*
+ * Carve a safe <4 GiB memshare arena strictly below rmtfs_pa and strictly above
+ * Wi-Fi / ADSP / Camera / Staging allocations inside [lowdma, lowdma + lowdma_mb MiB).
+ */
+static bool
+mpss_m1_memshare_carve_arena(uint64_t lowdma, uint32_t lowdma_mb, uint32_t dadawifi,
+    uint64_t stage_base, uint64_t rmtfs_pa, uint64_t *arena_pa_out, uint64_t *arena_sz_out)
+{
+	uint64_t lowdma_end, safe_floor, top, avail, size, base;
+
+	if (arena_pa_out == NULL || arena_sz_out == NULL) {
+		return false;
+	}
+	*arena_pa_out = 0ULL;
+	*arena_sz_out = 0ULL;
+
+	if (lowdma == 0ULL || lowdma_mb < 16U || lowdma_mb > 1024U) {
+		return false;
+	}
+	lowdma_end = lowdma + ((uint64_t)lowdma_mb << 20);
+	if (lowdma_end <= lowdma || lowdma_end > 0x100000000ULL) {
+		return false;
+	}
+	if (rmtfs_pa < lowdma || rmtfs_pa + MPSS_RMTFS_MEM_SIZE > lowdma_end) {
+		return false;
+	}
+	if (dadawifi != 0U) {
+		/* Leave Wi-Fi ath12k 92 MiB ([+4..+96 MiB)) when lowdma >= 120 MiB, else [+4..+80 MiB). */
+		if (lowdma_mb >= 120U) {
+			safe_floor = lowdma + (96ULL << 20);
+		} else if (lowdma_mb >= 96U) {
+			safe_floor = lowdma + (80ULL << 20);
+		} else {
+			return false;
+		}
+	} else {
+		safe_floor = lowdma + (4ULL << 20);
+	}
+	safe_floor = (safe_floor + (uint64_t)PAGE_MASK) & ~(uint64_t)PAGE_MASK;
+	top = rmtfs_pa & ~(uint64_t)PAGE_MASK;
+	if (top <= safe_floor) {
+		return false;
+	}
+	avail = top - safe_floor;
+	size = m1_min_u64(avail, MPSS_M1_DHMS_MAX_ARENA) & ~(uint64_t)PAGE_MASK;
+	if (size < (1ULL << 20)) {
+		return false;
+	}
+	base = (top - size) & ~(uint64_t)PAGE_MASK;
+	if (base < safe_floor || base + size > top || base + size > 0x100000000ULL) {
+		return false;
+	}
+	if (m1_ranges_overlap(base, size, stage_base, MPSS_STAGE_SPAN) ||
+	    m1_ranges_overlap(base, size, rmtfs_pa, MPSS_RMTFS_MEM_SIZE)) {
+		return false;
+	}
+	*arena_pa_out = base;
+	*arena_sz_out = size;
+	return true;
+}
+
+static const struct mpss_m1_dhms_client_cfg *
+mpss_m1_dhms_lookup_client(uint32_t cid)
+{
+	for (unsigned i = 0U; i < sizeof(nx789j_dhms_clients) / sizeof(nx789j_dhms_clients[0]); i++) {
+		if (nx789j_dhms_clients[i].cid == cid) {
+			return &nx789j_dhms_clients[i];
+		}
+	}
+	return NULL;
+}
+
+static void
+mpss_m1_dhms_init(struct mpss_m1_dhms *d, const struct mpss_m1_dhms_ops *ops,
+    uint64_t arena_pa, uint64_t arena_sz)
+{
+	memset(d, 0, sizeof(*d));
+	if (ops != NULL) {
+		d->ops = *ops;
+	}
+	d->arena_pa = arena_pa;
+	d->arena_sz = arena_sz;
+}
+
+static uint32_t
+mpss_m1_dhms_decode_align(uint32_t al_enum)
+{
+	uint32_t align = PAGE_SIZE;
+
+	/* Qualcomm dhms_mem_block_align_enum_v01: 0=2B, ..., 11=4KiB, 13=16KiB, ..., 21=4MiB */
+	if (al_enum <= 21U) {
+		uint64_t a = 1ULL << (al_enum + 1U);
+		if (a > (uint64_t)align) {
+			align = (uint32_t)a;
+		}
+	} else if (al_enum >= PAGE_SIZE && al_enum <= MPSS_M1_DHMS_MAX_ALIGN &&
+	    (al_enum & (al_enum - 1U)) == 0U) {
+		align = al_enum;
+	}
+	if (align < PAGE_SIZE) {
+		align = PAGE_SIZE;
+	}
+	if (align > MPSS_M1_DHMS_MAX_ALIGN) {
+		align = MPSS_M1_DHMS_MAX_ALIGN;
+	}
+	return align;
+}
+
+static bool
+mpss_m1_dhms_find_space(const struct mpss_m1_dhms *d, uint32_t sz, uint32_t align, uint64_t *pa_out)
+{
+	uint64_t end;
+
+	if (d->arena_pa == 0ULL || d->arena_sz == 0ULL || sz == 0U || (uint64_t)sz > d->arena_sz) {
+		return false;
+	}
+	end = d->arena_pa + d->arena_sz;
+
+	for (unsigned pass = 0U; pass < 2U; pass++) {
+		uint64_t a = (pass == 0U) ? (uint64_t)align : (uint64_t)PAGE_SIZE;
+		uint64_t cand = (d->arena_pa + a - 1ULL) & ~(a - 1ULL);
+
+		if (pass == 1U && align == PAGE_SIZE) {
+			break;
+		}
+		for (unsigned iter = 0U; iter <= MPSS_M1_DHMS_MAX_SLABS; iter++) {
+			bool hit = false;
+			uint64_t next_cand = cand;
+
+			if (cand < d->arena_pa || cand > end || (uint64_t)sz > end - cand) {
+				break;
+			}
+			for (unsigned i = 0U; i < MPSS_M1_DHMS_MAX_SLABS; i++) {
+				const struct mpss_m1_dhms_slab *s = &d->slabs[i];
+				if (!s->active) {
+					continue;
+				}
+				if (m1_ranges_overlap(cand, (uint64_t)sz, s->pa, (uint64_t)s->size)) {
+					uint64_t after = (s->pa + (uint64_t)s->size + a - 1ULL) & ~(a - 1ULL);
+					if (after <= cand) {
+						return false;
+					}
+					if (!hit || after > next_cand) {
+						next_cand = after;
+					}
+					hit = true;
+				}
+			}
+			if (!hit) {
+				*pa_out = cand;
+				return true;
+			}
+			cand = next_cand;
+		}
+	}
+	return false;
+}
+
+static void
+mpss_m1_dhms_handle_req(struct mpss_m1_dhms *d, uint32_t src_node, uint32_t src_port,
+    uint16_t txn, uint16_t msg_id, const uint8_t *tlvs, uint32_t tlv_len)
+{
+	uint8_t out[128];
+	uint32_t pos = 7U;
+	const uint8_t *v = NULL;
+	uint16_t vl = 0U;
+	char lbuf[160];
+
+	if (msg_id == QMI_DHMS_QUERY_SIZE) {
+		uint32_t cid = 0U;
+		const struct mpss_m1_dhms_client_cfg *cfg;
+
+		d->query_cnt++;
+		if (!m1_tlv_find(tlvs, tlv_len, 0x01U, &v, &vl) || vl < 4U) {
+			d->err_cnt++;
+			(void)m1_tlv_put_result(out, sizeof(out), &pos, 1U, 2U);
+			(void)m1_send_qmi(d->ops.tx, d->ops.ctx, QRTR_LOCAL_PORT_DHMS, src_node, src_port,
+			    QMI_FLAG_RESP, txn, msg_id, out, pos);
+			return;
+		}
+		memcpy(&cid, v, 4U);
+		cfg = mpss_m1_dhms_lookup_client(cid);
+		if (cfg == NULL) {
+			d->err_cnt++;
+			snprintf(lbuf, sizeof(lbuf), "mpss-m1:   dhms QUERY_SIZE unknown cid=%u -> err\n", cid);
+			m1_log_line(d->ops.log, d->ops.ctx, lbuf);
+			(void)m1_tlv_put_result(out, sizeof(out), &pos, 1U, 3U);
+		} else {
+			uint32_t qsz = cfg->dts_size;
+			if ((uint64_t)qsz > d->arena_sz) {
+				qsz = (uint32_t)(d->arena_sz & ~(uint64_t)PAGE_MASK);
+			}
+			snprintf(lbuf, sizeof(lbuf), "mpss-m1:   dhms QUERY_SIZE cid=%u -> 0x%x (dts=0x%x, %s)\n",
+			    cid, qsz, cfg->dts_size, cfg->exclusive ? "exclusive" : "shared");
+			m1_log_line(d->ops.log, d->ops.ctx, lbuf);
+			(void)m1_tlv_put_result(out, sizeof(out), &pos, 0U, 0U);
+			(void)m1_tlv_put_u32(out, sizeof(out), &pos, 0x10U, qsz);
+		}
+		(void)m1_send_qmi(d->ops.tx, d->ops.ctx, QRTR_LOCAL_PORT_DHMS, src_node, src_port,
+		    QMI_FLAG_RESP, txn, msg_id, out, pos);
+		return;
+	}
+
+	if (msg_id == QMI_DHMS_ALLOC_GENERIC) {
+		const uint8_t *v1 = NULL, *v2 = NULL, *v3 = NULL, *v4 = NULL, *v11 = NULL;
+		uint16_t l1 = 0U, l2 = 0U, l3 = 0U, l4 = 0U, l11 = 0U;
+		uint32_t num_bytes = 0U, cid = 0U, proc_id = 0U, seq_id = 0U, align = PAGE_SIZE;
+		const struct mpss_m1_dhms_client_cfg *cfg;
+		struct mpss_m1_dhms_slab *existing = NULL;
+		struct mpss_m1_dhms_slab *slot = NULL;
+
+		if (!m1_tlv_find(tlvs, tlv_len, 0x01U, &v1, &l1) || l1 < 4U ||
+		    !m1_tlv_find(tlvs, tlv_len, 0x02U, &v2, &l2) || l2 < 4U ||
+		    !m1_tlv_find(tlvs, tlv_len, 0x04U, &v4, &l4) || l4 < 4U) {
+			d->err_cnt++;
+			(void)m1_tlv_put_result(out, sizeof(out), &pos, 1U, 2U);
+			(void)m1_send_qmi(d->ops.tx, d->ops.ctx, QRTR_LOCAL_PORT_DHMS, src_node, src_port,
+			    QMI_FLAG_RESP, txn, msg_id, out, pos);
+			return;
+		}
+		memcpy(&num_bytes, v1, 4U);
+		memcpy(&cid, v2, 4U);
+		memcpy(&seq_id, v4, 4U);
+		if (m1_tlv_find(tlvs, tlv_len, 0x03U, &v3, &l3) && l3 >= 4U) {
+			memcpy(&proc_id, v3, 4U);
+		}
+		if (m1_tlv_find(tlvs, tlv_len, 0x11U, &v11, &l11) && l11 >= 4U) {
+			uint32_t al = 0U;
+			memcpy(&al, v11, 4U);
+			align = mpss_m1_dhms_decode_align(al);
+		}
+		cfg = mpss_m1_dhms_lookup_client(cid);
+		if (cfg == NULL) {
+			d->err_cnt++;
+			snprintf(lbuf, sizeof(lbuf), "mpss-m1:   dhms ALLOC rejected unknown cid=%u bytes=0x%x\n",
+			    cid, num_bytes);
+			m1_log_line(d->ops.log, d->ops.ctx, lbuf);
+			(void)m1_tlv_put_result(out, sizeof(out), &pos, 1U, 3U);
+			(void)m1_send_qmi(d->ops.tx, d->ops.ctx, QRTR_LOCAL_PORT_DHMS, src_node, src_port,
+			    QMI_FLAG_RESP, txn, msg_id, out, pos);
+			return;
+		}
+		if (num_bytes == 0U) {
+			(void)m1_tlv_put_result(out, sizeof(out), &pos, 0U, 0U);
+			(void)m1_tlv_put_u32(out, sizeof(out), &pos, 0x10U, seq_id);
+			(void)m1_send_qmi(d->ops.tx, d->ops.ctx, QRTR_LOCAL_PORT_DHMS, src_node, src_port,
+			    QMI_FLAG_RESP, txn, msg_id, out, pos);
+			return;
+		}
+		if ((uint64_t)num_bytes > MPSS_M1_DHMS_MAX_ARENA) {
+			d->err_cnt++;
+			(void)m1_tlv_put_result(out, sizeof(out), &pos, 1U, 3U);
+			(void)m1_send_qmi(d->ops.tx, d->ops.ctx, QRTR_LOCAL_PORT_DHMS, src_node, src_port,
+			    QMI_FLAG_RESP, txn, msg_id, out, pos);
+			return;
+		}
+
+		/* Idempotent reuse if this (cid, proc_id) already holds an assigned slab */
+		for (unsigned i = 0U; i < MPSS_M1_DHMS_MAX_SLABS; i++) {
+			if (d->slabs[i].active && d->slabs[i].cid == cid && d->slabs[i].proc_id == proc_id) {
+				existing = &d->slabs[i];
+				break;
+			}
+		}
+		if (existing != NULL) {
+			if (num_bytes > existing->size) {
+				d->err_cnt++;
+				(void)m1_tlv_put_result(out, sizeof(out), &pos, 1U, 3U);
+				(void)m1_send_qmi(d->ops.tx, d->ops.ctx, QRTR_LOCAL_PORT_DHMS, src_node, src_port,
+				    QMI_FLAG_RESP, txn, msg_id, out, pos);
+				return;
+			}
+			slot = existing;
+		} else {
+			uint64_t want = (uint64_t)num_bytes;
+			uint64_t pa = 0ULL;
+			uint32_t alloc_sz;
+
+			if ((uint64_t)cfg->dts_size > want && (uint64_t)cfg->dts_size <= d->arena_sz) {
+				want = (uint64_t)cfg->dts_size;
+			}
+			if (want > UINT32_MAX - (uint64_t)PAGE_MASK) {
+				d->err_cnt++;
+				(void)m1_tlv_put_result(out, sizeof(out), &pos, 1U, 3U);
+				(void)m1_send_qmi(d->ops.tx, d->ops.ctx, QRTR_LOCAL_PORT_DHMS, src_node, src_port,
+				    QMI_FLAG_RESP, txn, msg_id, out, pos);
+				return;
+			}
+			alloc_sz = (uint32_t)((want + (uint64_t)PAGE_MASK) & ~(uint64_t)PAGE_MASK);
+
+			for (unsigned i = 0U; i < MPSS_M1_DHMS_MAX_SLABS; i++) {
+				if (!d->slabs[i].active) {
+					slot = &d->slabs[i];
+					break;
+				}
+			}
+			if (slot == NULL || !mpss_m1_dhms_find_space(d, alloc_sz, align, &pa)) {
+				d->err_cnt++;
+				snprintf(lbuf, sizeof(lbuf),
+				    "mpss-m1:   dhms ALLOC OOM cid=%u req=0x%x alloc=0x%x align=0x%x (used=0x%llx/0x%llx)\n",
+				    cid, num_bytes, alloc_sz, align,
+				    (unsigned long long)d->used_bytes, (unsigned long long)d->arena_sz);
+				m1_log_line(d->ops.log, d->ops.ctx, lbuf);
+				(void)m1_tlv_put_result(out, sizeof(out), &pos, 1U, 3U);
+				(void)m1_send_qmi(d->ops.tx, d->ops.ctx, QRTR_LOCAL_PORT_DHMS, src_node, src_port,
+				    QMI_FLAG_RESP, txn, msg_id, out, pos);
+				return;
+			}
+			if (d->ops.zero_slab != NULL && d->ops.zero_slab(d->ops.ctx, pa, (uint64_t)alloc_sz) != 0) {
+				d->err_cnt++;
+				(void)m1_tlv_put_result(out, sizeof(out), &pos, 1U, 1U);
+				(void)m1_send_qmi(d->ops.tx, d->ops.ctx, QRTR_LOCAL_PORT_DHMS, src_node, src_port,
+				    QMI_FLAG_RESP, txn, msg_id, out, pos);
+				return;
+			}
+			if (d->ops.assign_slab != NULL) {
+				int32_t arc = d->ops.assign_slab(d->ops.ctx, pa, (uint64_t)alloc_sz,
+				    cfg->exclusive, true);
+				if (arc != 0) {
+					d->err_cnt++;
+					snprintf(lbuf, sizeof(lbuf),
+					    "mpss-m1:   dhms ALLOC hyp_assign failed cid=%u pa=0x%llx sz=0x%x rc=%d\n",
+					    cid, (unsigned long long)pa, alloc_sz, arc);
+					m1_log_line(d->ops.log, d->ops.ctx, lbuf);
+					(void)m1_tlv_put_result(out, sizeof(out), &pos, 1U, 1U);
+					(void)m1_send_qmi(d->ops.tx, d->ops.ctx, QRTR_LOCAL_PORT_DHMS, src_node, src_port,
+					    QMI_FLAG_RESP, txn, msg_id, out, pos);
+					return;
+				}
+			}
+			slot->active = true;
+			slot->cid = cid;
+			slot->proc_id = proc_id;
+			slot->seq_id = seq_id;
+			slot->exclusive = cfg->exclusive;
+			slot->pa = pa;
+			slot->size = alloc_sz;
+			d->active_slabs++;
+			d->used_bytes += (uint64_t)alloc_sz;
+			d->alloc_cnt++;
+			snprintf(lbuf, sizeof(lbuf),
+			    "mpss-m1:   dhms ALLOC cid=%u proc=%u seq=%u -> pa=0x%llx sz=0x%x (%s, used=%llu/%llu KiB)\n",
+			    cid, proc_id, seq_id, (unsigned long long)pa, alloc_sz,
+			    cfg->exclusive ? "exclusive" : "shared",
+			    (unsigned long long)(d->used_bytes >> 10), (unsigned long long)(d->arena_sz >> 10));
+			m1_log_line(d->ops.log, d->ops.ctx, lbuf);
+		}
+
+		{
+			uint8_t info[13];
+			info[0] = 1U; /* dhms_mem_alloc_addr_info_len = 1 */
+			memcpy(info + 1U, &slot->pa, 8U);
+			memcpy(info + 9U, &slot->size, 4U);
+			(void)m1_tlv_put_result(out, sizeof(out), &pos, 0U, 0U);
+			(void)m1_tlv_put_u32(out, sizeof(out), &pos, 0x10U, seq_id);
+			(void)m1_tlv_put(out, sizeof(out), &pos, 0x11U, info, sizeof(info));
+			(void)m1_send_qmi(d->ops.tx, d->ops.ctx, QRTR_LOCAL_PORT_DHMS, src_node, src_port,
+			    QMI_FLAG_RESP, txn, msg_id, out, pos);
+		}
+		return;
+	}
+
+	if (msg_id == QMI_DHMS_FREE_GENERIC) {
+		uint32_t cid = 0U, proc_id = 0U;
+		const uint8_t *v1 = NULL;
+		uint16_t l1 = 0U;
+
+		d->free_cnt++;
+		if (m1_tlv_find(tlvs, tlv_len, 0x10U, &v, &vl) && vl >= 4U) {
+			memcpy(&cid, v, 4U);
+		}
+		if (m1_tlv_find(tlvs, tlv_len, 0x11U, &v, &vl) && vl >= 4U) {
+			memcpy(&proc_id, v, 4U);
+		}
+		/*
+		 * While MPSS is running, keep the slab's TrustZone VMID intact for idempotent
+		 * re-allocation by the same client_id; all slabs are cleanly returned to HLOS
+		 * via mpss_m1_dhms_release_all() once MPSS is stopped/restarted.
+		 */
+		if (m1_tlv_find(tlvs, tlv_len, 0x01U, &v1, &l1) && l1 >= 13U && v1[0] >= 1U) {
+			uint64_t fpa = 0ULL;
+			uint32_t fsz = 0U;
+			memcpy(&fpa, v1 + 1U, 8U);
+			memcpy(&fsz, v1 + 9U, 4U);
+			snprintf(lbuf, sizeof(lbuf),
+			    "mpss-m1:   dhms FREE cid=%u proc=%u pa=0x%llx sz=0x%x (retained until stop/SSR)\n",
+			    cid, proc_id, (unsigned long long)fpa, fsz);
+		} else {
+			snprintf(lbuf, sizeof(lbuf),
+			    "mpss-m1:   dhms FREE cid=%u proc=%u (retained until stop/SSR)\n",
+			    cid, proc_id);
+		}
+		m1_log_line(d->ops.log, d->ops.ctx, lbuf);
+		(void)m1_tlv_put_result(out, sizeof(out), &pos, 0U, 0U);
+		(void)m1_send_qmi(d->ops.tx, d->ops.ctx, QRTR_LOCAL_PORT_DHMS, src_node, src_port,
+		    QMI_FLAG_RESP, txn, msg_id, out, pos);
+		return;
+	}
+
+	d->err_cnt++;
+	(void)m1_tlv_put_result(out, sizeof(out), &pos, 1U, 1U);
+	(void)m1_send_qmi(d->ops.tx, d->ops.ctx, QRTR_LOCAL_PORT_DHMS, src_node, src_port,
+	    QMI_FLAG_RESP, txn, msg_id, out, pos);
+}
+
+/*
+ * Return all allocated DHMS slabs back to HLOS-only ownership.
+ * Safety gate: refuses to call hyp_assign back to HLOS while MPSS is still running!
+ */
+static uint32_t
+mpss_m1_dhms_release_all(struct mpss_m1_dhms *d, bool mpss_stopped)
+{
+	uint32_t released = 0U;
+	char lbuf[160];
+
+	if (!mpss_stopped) {
+		if (d->active_slabs > 0U) {
+			snprintf(lbuf, sizeof(lbuf),
+			    "mpss-m1:   dhms release skipped (%u slabs): MPSS not stopped\n",
+			    d->active_slabs);
+			m1_log_line(d->ops.log, d->ops.ctx, lbuf);
+		}
+		return 0U;
+	}
+	for (unsigned i = 0U; i < MPSS_M1_DHMS_MAX_SLABS; i++) {
+		struct mpss_m1_dhms_slab *s = &d->slabs[i];
+		int32_t rc = 0;
+
+		if (!s->active) {
+			continue;
+		}
+		if (d->ops.assign_slab != NULL) {
+			rc = d->ops.assign_slab(d->ops.ctx, s->pa, (uint64_t)s->size, s->exclusive, false);
+		}
+		if (rc == 0) {
+			if (d->ops.zero_slab != NULL) {
+				(void)d->ops.zero_slab(d->ops.ctx, s->pa, (uint64_t)s->size);
+			}
+			d->unassign_ok++;
+			released++;
+		} else {
+			d->unassign_fail++;
+			snprintf(lbuf, sizeof(lbuf),
+			    "mpss-m1:   dhms release->hlos FAILED cid=%u pa=0x%llx sz=0x%x rc=%d\n",
+			    s->cid, (unsigned long long)s->pa, s->size, rc);
+			m1_log_line(d->ops.log, d->ops.ctx, lbuf);
+		}
+		if (d->used_bytes >= (uint64_t)s->size) {
+			d->used_bytes -= (uint64_t)s->size;
+		} else {
+			d->used_bytes = 0ULL;
+		}
+		if (d->active_slabs > 0U) {
+			d->active_slabs--;
+		}
+		memset(s, 0, sizeof(*s));
+	}
+	return released;
+}
+
+/* ---- 2. M1 RMTFS (QRTR svc 14) with hakios_bb_efs RAM-shadow integration ---- */
+
+struct mpss_m1_rmtfs_ops {
+	void             *ctx;
+	mpss_m1_qmi_tx_fn tx;
+	mpss_m1_log_fn    log;
+	/* Copy bytes between host RAM and shared rmtfs_mem (offset relative to rmtfs_pa) */
+	void              (*write_shared)(void *ctx, uint64_t off, const uint8_t *src, size_t len);
+	void              (*zero_shared)(void *ctx, uint64_t off, size_t len);
+	void              (*read_shared)(void *ctx, uint8_t *dst, uint64_t off, size_t len);
+	void              (*barrier)(void *ctx);
+};
+
+struct mpss_m1_rmtfs_vfile {
+	bool                 open;
+	bool                 use_efs;
+	enum hakios_efs_part efs_part;
+	char                 path[40];
+	uint8_t             *ram;       /* fallback ephemeral RAM if !hakios_bb_efs_ready() or aux path */
+	uint32_t             ram_sz;
+};
+
+struct mpss_m1_rmtfs {
+	struct mpss_m1_rmtfs_ops   ops;
+	uint64_t                   rmtfs_pa;
+	uint32_t                   rmtfs_sz;
+	uint8_t                   *bounce;
+	uint32_t                   bounce_sz;
+	struct mpss_m1_rmtfs_vfile vfiles[MPSS_RMTFS_MAX_VFILES];
+	uint32_t                   shadow_cnt;
+	uint32_t                   opens;
+	uint32_t                   closes;
+	uint32_t                   allocs;
+	uint32_t                   rd_ops;
+	uint32_t                   wr_ops;
+	uint32_t                   errs;
+	uint64_t                   rd_bytes;
+	uint64_t                   wr_bytes;
+	uint32_t                   iovec_logged;
+};
+
+static bool
+m1_rmtfs_resolve_phys(uint64_t rmtfs_pa, uint32_t rmtfs_sz, uint32_t phys_off, uint64_t bytes, uint64_t *off_out)
+{
+	uint64_t off;
+
+	if (rmtfs_sz == 0U || bytes == 0ULL || bytes > (uint64_t)rmtfs_sz) {
+		return false;
+	}
+	if ((uint64_t)phys_off >= rmtfs_pa && (uint64_t)phys_off < rmtfs_pa + (uint64_t)rmtfs_sz) {
+		off = (uint64_t)phys_off - rmtfs_pa;
+	} else if ((uint64_t)phys_off < (uint64_t)rmtfs_sz) {
+		off = (uint64_t)phys_off;
+	} else {
+		return false;
+	}
+	if (off > (uint64_t)rmtfs_sz - bytes) {
+		return false;
+	}
+	*off_out = off;
+	return true;
+}
+
+static bool
+m1_rmtfs_match_path(const char *path, bool *is_efs_out, enum hakios_efs_part *part_out)
+{
+	static const struct {
+		const char          *req_path;
+		const char          *short_name;
+		const char          *ufs_name;
+		enum hakios_efs_part part;
+	} efs_map[4] = {
+		{ "/boot/modem_fs1", "modem_fs1", "modemst1", HAKIOS_EFS_FS1 },
+		{ "/boot/modem_fs2", "modem_fs2", "modemst2", HAKIOS_EFS_FS2 },
+		{ "/boot/modem_fsg", "modem_fsg", "fsg",      HAKIOS_EFS_FSG },
+		{ "/boot/modem_fsc", "modem_fsc", "fsc",      HAKIOS_EFS_FSC },
+	};
+	static const char *const aux_ephemeral[] = {
+		"/boot/modem_study",
+		"/boot/modem_tunning",
+		"/boot/modem_tng",
+	};
+
+	if (path == NULL) {
+		return false;
+	}
+	for (unsigned i = 0U; i < 4U; i++) {
+		if (strcmp(path, efs_map[i].req_path) == 0 ||
+		    strcmp(path, efs_map[i].short_name) == 0 ||
+		    strcmp(path, efs_map[i].ufs_name) == 0) {
+			*is_efs_out = true;
+			*part_out = efs_map[i].part;
+			return true;
+		}
+	}
+	for (unsigned i = 0U; i < sizeof(aux_ephemeral) / sizeof(aux_ephemeral[0]); i++) {
+		if (strcmp(path, aux_ephemeral[i]) == 0) {
+			*is_efs_out = false;
+			*part_out = HAKIOS_EFS_COUNT;
+			return true;
+		}
+	}
+	return false;
+}
+
+static void
+mpss_m1_rmtfs_init(struct mpss_m1_rmtfs *r, const struct mpss_m1_rmtfs_ops *ops,
+    uint64_t rmtfs_pa, uint32_t rmtfs_sz, uint8_t *bounce, uint32_t bounce_sz)
+{
+	memset(r, 0, sizeof(*r));
+	if (ops != NULL) {
+		r->ops = *ops;
+	}
+	r->rmtfs_pa = rmtfs_pa;
+	r->rmtfs_sz = rmtfs_sz;
+	r->bounce = bounce;
+	r->bounce_sz = bounce_sz;
+}
+
+/* Reset open caller handles on SSR while preserving ephemeral fallback or EFS shadow */
+static void
+mpss_m1_rmtfs_reset_handles(struct mpss_m1_rmtfs *r)
+{
+	for (unsigned i = 0U; i < MPSS_RMTFS_MAX_VFILES; i++) {
+		r->vfiles[i].open = false;
+	}
+}
+
+static void
+mpss_m1_rmtfs_cleanup(struct mpss_m1_rmtfs *r)
+{
+	for (unsigned i = 0U; i < MPSS_RMTFS_MAX_VFILES; i++) {
+		if (r->vfiles[i].ram != NULL) {
+			m1_free(r->vfiles[i].ram, r->vfiles[i].ram_sz);
+			r->vfiles[i].ram = NULL;
+			r->vfiles[i].ram_sz = 0U;
+		}
+		r->vfiles[i].open = false;
+		r->vfiles[i].use_efs = false;
+		r->vfiles[i].path[0] = '\0';
+	}
+	r->shadow_cnt = 0U;
+}
+
+static void
+mpss_m1_rmtfs_handle_req(struct mpss_m1_rmtfs *r, uint32_t src_node, uint32_t src_port,
+    uint16_t txn, uint16_t msg_id, const uint8_t *tlvs, uint32_t tlv_len)
+{
+	uint8_t out[64];
+	uint32_t pos = 7U;
+	uint16_t res[2] = { 0U, 0U };
+	const uint8_t *v = NULL;
+	uint16_t vl = 0U;
+	char lbuf[176];
+
+	if (msg_id == QMI_RMTFS_OPEN) {
+		char path[40];
+		int slot = -1;
+		bool is_efs = false;
+		enum hakios_efs_part efs_part = HAKIOS_EFS_COUNT;
+
+		if (!m1_tlv_find(tlvs, tlv_len, 0x01U, &v, &vl) || vl == 0U || vl >= sizeof(path)) {
+			res[0] = 1U;
+			res[1] = 2U;
+			r->errs++;
+		} else {
+			memcpy(path, v, vl);
+			path[vl] = '\0';
+			if (!m1_rmtfs_match_path(path, &is_efs, &efs_part)) {
+				char clean[40];
+				m1_sanitize_str(clean, sizeof(clean), (const uint8_t *)path, vl);
+				snprintf(lbuf, sizeof(lbuf),
+				    "mpss-m1:   rmtfs OPEN rejected unknown/blocked path \"%s\"\n", clean);
+				m1_log_line(r->ops.log, r->ops.ctx, lbuf);
+				res[0] = 1U;
+				res[1] = 1U;
+				r->errs++;
+			} else {
+				/* Reuse existing slot with matching path (keeps fallback RAM across SSR) */
+				for (unsigned i = 0U; i < MPSS_RMTFS_MAX_VFILES; i++) {
+					if (r->vfiles[i].path[0] != '\0' && strcmp(r->vfiles[i].path, path) == 0) {
+						slot = (int)i;
+						break;
+					}
+				}
+				if (slot < 0) {
+					for (unsigned i = 0U; i < MPSS_RMTFS_MAX_VFILES; i++) {
+						if (!r->vfiles[i].open && r->vfiles[i].path[0] == '\0') {
+							slot = (int)i;
+							break;
+						}
+					}
+				}
+				if (slot < 0) {
+					for (unsigned i = 0U; i < MPSS_RMTFS_MAX_VFILES; i++) {
+						if (!r->vfiles[i].open) {
+							if (r->vfiles[i].ram != NULL) {
+								m1_free(r->vfiles[i].ram, r->vfiles[i].ram_sz);
+								r->vfiles[i].ram = NULL;
+								r->vfiles[i].ram_sz = 0U;
+								if (r->shadow_cnt > 0U) {
+									r->shadow_cnt--;
+								}
+							}
+							slot = (int)i;
+							break;
+						}
+					}
+				}
+				if (slot < 0) {
+					res[0] = 1U;
+					res[1] = 1U;
+					r->errs++;
+				} else {
+					bool use_efs = is_efs && hakios_bb_efs_ready();
+					r->vfiles[slot].open = true;
+					r->vfiles[slot].use_efs = use_efs;
+					r->vfiles[slot].efs_part = efs_part;
+					m1_strlcpy(r->vfiles[slot].path, path, sizeof(r->vfiles[slot].path));
+					r->opens++;
+					snprintf(lbuf, sizeof(lbuf),
+					    "mpss-m1:   rmtfs OPEN \"%s\" -> caller=%d (%s, sz=%llu B, zero LUN5 writes)\n",
+					    path, slot + 1, use_efs ? "EFS-RAM-shadow" : "ephemeral-zero-RAM",
+					    (unsigned long long)(use_efs ? hakios_bb_efs_size(efs_part) : 0ULL));
+					m1_log_line(r->ops.log, r->ops.ctx, lbuf);
+				}
+			}
+		}
+		(void)m1_tlv_put_result(out, sizeof(out), &pos, res[0], res[1]);
+		if (res[0] == 0U && slot >= 0) {
+			(void)m1_tlv_put_u32(out, sizeof(out), &pos, 0x10U, (uint32_t)(slot + 1));
+		}
+		(void)m1_send_qmi(r->ops.tx, r->ops.ctx, QRTR_LOCAL_PORT_RMTFS, src_node, src_port,
+		    QMI_FLAG_RESP, txn, msg_id, out, pos);
+		return;
+	}
+
+	if (msg_id == QMI_RMTFS_CLOSE) {
+		uint32_t cid = 0U;
+		if (m1_tlv_find(tlvs, tlv_len, 0x01U, &v, &vl) && vl >= 4U) {
+			memcpy(&cid, v, 4U);
+		}
+		if (cid >= 1U && cid <= MPSS_RMTFS_MAX_VFILES && r->vfiles[cid - 1U].open) {
+			struct mpss_m1_rmtfs_vfile *vf = &r->vfiles[cid - 1U];
+			r->closes++;
+			vf->open = false;
+			snprintf(lbuf, sizeof(lbuf), "mpss-m1:   rmtfs CLOSE caller=%u (\"%s\")\n", cid, vf->path);
+			m1_log_line(r->ops.log, r->ops.ctx, lbuf);
+		} else {
+			res[0] = 1U;
+			res[1] = 1U;
+			r->errs++;
+		}
+		(void)m1_tlv_put_result(out, sizeof(out), &pos, res[0], res[1]);
+		(void)m1_send_qmi(r->ops.tx, r->ops.ctx, QRTR_LOCAL_PORT_RMTFS, src_node, src_port,
+		    QMI_FLAG_RESP, txn, msg_id, out, pos);
+		return;
+	}
+
+	if (msg_id == QMI_RMTFS_ALLOC_BUFF) {
+		uint32_t cid = 0U, bsz = 0U;
+		if (m1_tlv_find(tlvs, tlv_len, 0x01U, &v, &vl) && vl >= 4U) {
+			memcpy(&cid, v, 4U);
+		}
+		if (!m1_tlv_find(tlvs, tlv_len, 0x02U, &v, &vl) || vl < 4U) {
+			res[0] = 1U;
+			res[1] = 2U;
+			r->errs++;
+		} else {
+			memcpy(&bsz, v, 4U);
+			if (r->rmtfs_pa == 0ULL || bsz == 0U || bsz > r->rmtfs_sz) {
+				snprintf(lbuf, sizeof(lbuf),
+				    "mpss-m1:   rmtfs ALLOC_BUFF refused caller=%u sz=%u cap=%u\n",
+				    cid, bsz, r->rmtfs_sz);
+				m1_log_line(r->ops.log, r->ops.ctx, lbuf);
+				res[0] = 1U;
+				res[1] = 1U;
+				r->errs++;
+			} else {
+				r->allocs++;
+				snprintf(lbuf, sizeof(lbuf),
+				    "mpss-m1:   rmtfs ALLOC_BUFF caller=%u sz=%u -> pa=0x%llx\n",
+				    cid, bsz, (unsigned long long)r->rmtfs_pa);
+				m1_log_line(r->ops.log, r->ops.ctx, lbuf);
+			}
+		}
+		(void)m1_tlv_put_result(out, sizeof(out), &pos, res[0], res[1]);
+		if (res[0] == 0U) {
+			uint64_t pa = r->rmtfs_pa;
+			(void)m1_tlv_put(out, sizeof(out), &pos, 0x10U, &pa, sizeof(pa));
+		}
+		(void)m1_send_qmi(r->ops.tx, r->ops.ctx, QRTR_LOCAL_PORT_RMTFS, src_node, src_port,
+		    QMI_FLAG_RESP, txn, msg_id, out, pos);
+		return;
+	}
+
+	if (msg_id == QMI_RMTFS_RW_IOVEC) {
+		uint32_t cid = 0U;
+		uint8_t direction = 0U;
+		const uint8_t *iv = NULL;
+		uint16_t ivl = 0U;
+		struct mpss_m1_rmtfs_vfile *vf;
+
+		if (m1_tlv_find(tlvs, tlv_len, 0x01U, &v, &vl) && vl >= 4U) {
+			memcpy(&cid, v, 4U);
+		}
+		if (m1_tlv_find(tlvs, tlv_len, 0x02U, &v, &vl) && vl >= 1U) {
+			direction = v[0];
+		}
+		vf = (cid >= 1U && cid <= MPSS_RMTFS_MAX_VFILES && r->vfiles[cid - 1U].open)
+		    ? &r->vfiles[cid - 1U] : NULL;
+		if (vf == NULL || r->bounce == NULL || r->bounce_sz == 0U ||
+		    r->ops.write_shared == NULL || r->ops.zero_shared == NULL || r->ops.read_shared == NULL ||
+		    !m1_tlv_find(tlvs, tlv_len, 0x03U, &iv, &ivl) || ivl < 1U ||
+		    1U + (uint32_t)iv[0] * 12U > (uint32_t)ivl) {
+			res[0] = 1U;
+			res[1] = 2U;
+			r->errs++;
+		} else {
+			uint8_t count = iv[0];
+			uint32_t first_sec = 0U, first_phys = 0U;
+			uint64_t total_bytes = 0ULL;
+
+			for (uint8_t e = 0U; e < count && res[0] == 0U; e++) {
+				uint32_t ent[3];
+				uint64_t bytes, buf_off = 0ULL, file_off;
+
+				memcpy(ent, iv + 1U + 12U * (uint32_t)e, 12U);
+				if (e == 0U) {
+					first_sec = ent[0];
+					first_phys = ent[1];
+				}
+				if (ent[2] == 0U) {
+					continue;
+				}
+				if (ent[2] > MPSS_RMTFS_MAX_SECTORS) {
+					res[0] = 1U;
+					res[1] = 1U;
+					r->errs++;
+					break;
+				}
+				bytes = (uint64_t)ent[2] * MPSS_RMTFS_SECTOR_SIZE;
+				if (!m1_rmtfs_resolve_phys(r->rmtfs_pa, r->rmtfs_sz, ent[1], bytes, &buf_off)) {
+					snprintf(lbuf, sizeof(lbuf),
+					    "mpss-m1:   rmtfs iovec OOB phys=0x%x bytes=%llu (base=0x%llx sz=%u)\n",
+					    ent[1], (unsigned long long)bytes,
+					    (unsigned long long)r->rmtfs_pa, r->rmtfs_sz);
+					m1_log_line(r->ops.log, r->ops.ctx, lbuf);
+					res[0] = 1U;
+					res[1] = 1U;
+					r->errs++;
+					break;
+				}
+				file_off = (uint64_t)ent[0] * MPSS_RMTFS_SECTOR_SIZE;
+				if (file_off > UINT64_MAX - bytes) {
+					res[0] = 1U;
+					res[1] = 1U;
+					r->errs++;
+					break;
+				}
+
+				if (vf->use_efs && hakios_bb_efs_ready()) {
+					uint64_t psz = hakios_bb_efs_size(vf->efs_part);
+					uint64_t done = 0ULL;
+
+					if (direction == 0U) {
+						/* READ: hakios_bb_efs RAM shadow -> shared rmtfs_mem */
+						while (done < bytes) {
+							uint64_t cur_off = file_off + done;
+							uint64_t rem = bytes - done;
+							if (cur_off >= psz) {
+								r->ops.zero_shared(r->ops.ctx, buf_off + done, (size_t)rem);
+								done += rem;
+								break;
+							}
+							uint64_t take = m1_min_u64(rem, psz - cur_off);
+							take = m1_min_u64(take, (uint64_t)r->bounce_sz);
+							if (hakios_bb_efs_read(vf->efs_part, cur_off, r->bounce, (size_t)take) != 0) {
+								res[0] = 1U;
+								res[1] = 1U;
+								r->errs++;
+								break;
+							}
+							r->ops.write_shared(r->ops.ctx, buf_off + done, r->bounce, (size_t)take);
+							done += take;
+						}
+						if (res[0] == 0U) {
+							r->rd_bytes += bytes;
+						}
+					} else {
+						/* WRITE: shared rmtfs_mem -> hakios_bb_efs RAM shadow ONLY (ZERO disk writes) */
+						if (file_off + bytes > psz) {
+							snprintf(lbuf, sizeof(lbuf),
+							    "mpss-m1:   rmtfs EFS write OOB \"%s\" off=0x%llx len=%llu > psz=0x%llx\n",
+							    vf->path, (unsigned long long)file_off,
+							    (unsigned long long)bytes, (unsigned long long)psz);
+							m1_log_line(r->ops.log, r->ops.ctx, lbuf);
+							res[0] = 1U;
+							res[1] = 1U;
+							r->errs++;
+							break;
+						}
+						while (done < bytes) {
+							uint64_t take = m1_min_u64(bytes - done, (uint64_t)r->bounce_sz);
+							r->ops.read_shared(r->ops.ctx, r->bounce, buf_off + done, (size_t)take);
+							if (hakios_bb_efs_write(vf->efs_part, file_off + done, r->bounce, (size_t)take) != 0) {
+								res[0] = 1U;
+								res[1] = 1U;
+								r->errs++;
+								break;
+							}
+							done += take;
+						}
+						if (res[0] == 0U) {
+							r->wr_bytes += bytes;
+						}
+					}
+				} else {
+					/* Fallback: ephemeral zero-initialized RAM only (zero UFS access) */
+					if (direction == 0U) {
+						if (vf->ram != NULL && file_off < (uint64_t)vf->ram_sz) {
+							uint64_t avail = m1_min_u64(bytes, (uint64_t)vf->ram_sz - file_off);
+							r->ops.write_shared(r->ops.ctx, buf_off, vf->ram + file_off, (size_t)avail);
+							if (avail < bytes) {
+								r->ops.zero_shared(r->ops.ctx, buf_off + avail, (size_t)(bytes - avail));
+							}
+						} else {
+							r->ops.zero_shared(r->ops.ctx, buf_off, (size_t)bytes);
+						}
+						r->rd_bytes += bytes;
+					} else {
+						if (vf->ram == NULL && r->shadow_cnt < MPSS_RMTFS_MAX_SHADOW_FILES) {
+							vf->ram = m1_alloc_zero((size_t)MPSS_RMTFS_MEM_SIZE);
+							if (vf->ram != NULL) {
+								vf->ram_sz = (uint32_t)MPSS_RMTFS_MEM_SIZE;
+								r->shadow_cnt++;
+							}
+						}
+						if (vf->ram != NULL && file_off < (uint64_t)vf->ram_sz) {
+							uint64_t take = m1_min_u64(bytes, (uint64_t)vf->ram_sz - file_off);
+							r->ops.read_shared(r->ops.ctx, vf->ram + file_off, buf_off, (size_t)take);
+						}
+						r->wr_bytes += bytes;
+					}
+				}
+				total_bytes += bytes;
+			}
+			if (r->ops.barrier != NULL) {
+				r->ops.barrier(r->ops.ctx);
+			}
+			if (res[0] == 0U) {
+				if (direction == 0U) {
+					r->rd_ops++;
+				} else {
+					r->wr_ops++;
+				}
+			}
+			if (r->iovec_logged < 24U) {
+				r->iovec_logged++;
+				snprintf(lbuf, sizeof(lbuf),
+				    "mpss-m1:   rmtfs[%s]: %s \"%s\" (ents=%u sec=%u phys=0x%x bytes=%llu rc=%u)\n",
+				    vf->use_efs ? "EFS-RAM" : "ZERO-RAM",
+				    direction == 0U ? "READ" : "WRITE(RAM-only)",
+				    vf->path, count, first_sec, first_phys,
+				    (unsigned long long)total_bytes, res[0]);
+				m1_log_line(r->ops.log, r->ops.ctx, lbuf);
+			}
+		}
+		(void)m1_tlv_put_result(out, sizeof(out), &pos, res[0], res[1]);
+		(void)m1_send_qmi(r->ops.tx, r->ops.ctx, QRTR_LOCAL_PORT_RMTFS, src_node, src_port,
+		    QMI_FLAG_RESP, txn, msg_id, out, pos);
+		return;
+	}
+
+	if (msg_id == QMI_RMTFS_GET_DEV_ERROR) {
+		uint8_t status = 0U;
+		(void)m1_tlv_put_result(out, sizeof(out), &pos, 0U, 0U);
+		(void)m1_tlv_put(out, sizeof(out), &pos, 0x10U, &status, sizeof(status));
+		(void)m1_send_qmi(r->ops.tx, r->ops.ctx, QRTR_LOCAL_PORT_RMTFS, src_node, src_port,
+		    QMI_FLAG_RESP, txn, msg_id, out, pos);
+		return;
+	}
+
+	r->errs++;
+	(void)m1_tlv_put_result(out, sizeof(out), &pos, 1U, 1U);
+	(void)m1_send_qmi(r->ops.tx, r->ops.ctx, QRTR_LOCAL_PORT_RMTFS, src_node, src_port,
+	    QMI_FLAG_RESP, txn, msg_id, out, pos);
+}
+
+/* ---- 3. M1 SSREQ server (QRTR svc 53, v1 inst 16) ---- */
+
+struct mpss_m1_ssreq {
+	mpss_m1_qmi_tx_fn tx;
+	mpss_m1_log_fn    log;
+	void             *ctx;
+	uint32_t          rx_cnt;
+	uint32_t          sys_denied_cnt;
+	uint32_t          periph_restart_cnt;
+	bool              periph_restart_req;
+	uint32_t          last_client_id;
+	uint32_t          last_reason;
+	uint16_t          ind_txn;
+};
+
+static void
+mpss_m1_ssreq_init(struct mpss_m1_ssreq *s, mpss_m1_qmi_tx_fn tx, mpss_m1_log_fn log, void *ctx)
+{
+	memset(s, 0, sizeof(*s));
+	s->tx = tx;
+	s->log = log;
+	s->ctx = ctx;
+}
+
+static void
+mpss_m1_ssreq_handle_req(struct mpss_m1_ssreq *s, uint32_t src_node, uint32_t src_port,
+    uint16_t txn, uint16_t msg_id, const uint8_t *tlvs, uint32_t tlv_len)
+{
+	uint8_t out[64];
+	uint32_t pos = 7U;
+	const uint8_t *v = NULL;
+	uint16_t vl = 0U;
+	uint32_t ss_cid = 0U, res_code = 0U;
+	uint32_t ind_status = QMI_SSREQ_STATUS_NOT_SERVED;
+	char lbuf[160];
+
+	s->rx_cnt++;
+	if (m1_tlv_find(tlvs, tlv_len, 0x01U, &v, &vl) && vl >= 4U) {
+		memcpy(&ss_cid, v, 4U);
+	}
+	if (m1_tlv_find(tlvs, tlv_len, 0x10U, &v, &vl) && vl >= 4U) {
+		memcpy(&res_code, v, 4U);
+	}
+	s->last_client_id = ss_cid;
+	s->last_reason = res_code;
+
+	if (msg_id == QMI_SSREQ_SYSTEM_SHUTDOWN || msg_id == QMI_SSREQ_SYSTEM_RESTART) {
+		s->sys_denied_cnt++;
+		ind_status = QMI_SSREQ_STATUS_NOT_SERVED;
+		snprintf(lbuf, sizeof(lbuf),
+		    "mpss-m1:   ssreq %s (cid=%u reason=0x%x) -> NOT_SERVED (host reboot refused)\n",
+		    msg_id == QMI_SSREQ_SYSTEM_SHUTDOWN ? "SYSTEM_SHUTDOWN" : "SYSTEM_RESTART",
+		    ss_cid, res_code);
+		m1_log_line(s->log, s->ctx, lbuf);
+	} else if (msg_id == QMI_SSREQ_PERIPHERAL_RESTART) {
+		s->periph_restart_cnt++;
+		s->periph_restart_req = true;
+		ind_status = QMI_SSREQ_STATUS_SERVED;
+		snprintf(lbuf, sizeof(lbuf),
+		    "mpss-m1:   ssreq PERIPHERAL_RESTART (cid=%u reason=0x%x) -> SERVED (queuing bounded SSR)\n",
+		    ss_cid, res_code);
+		m1_log_line(s->log, s->ctx, lbuf);
+	} else {
+		(void)m1_tlv_put_result(out, sizeof(out), &pos, 1U, 1U);
+		(void)m1_send_qmi(s->tx, s->ctx, QRTR_LOCAL_PORT_SSREQ, src_node, src_port,
+		    QMI_FLAG_RESP, txn, msg_id, out, pos);
+		return;
+	}
+
+	/* 1. Immediate RESP acknowledging receipt */
+	(void)m1_tlv_put_result(out, sizeof(out), &pos, 0U, 0U);
+	(void)m1_send_qmi(s->tx, s->ctx, QRTR_LOCAL_PORT_SSREQ, src_node, src_port,
+	    QMI_FLAG_RESP, txn, msg_id, out, pos);
+
+	/* 2. Immediate IND carrying SERVED / NOT_SERVED status so MPSS never blocks */
+	pos = 7U;
+	(void)m1_tlv_put_u32(out, sizeof(out), &pos, 0x01U, ind_status);
+	(void)m1_send_qmi(s->tx, s->ctx, QRTR_LOCAL_PORT_SSREQ, src_node, src_port,
+	    QMI_FLAG_IND, ++s->ind_txn, msg_id, out, pos);
+}
+
+/* ---- 4. M1 SERVREG_NOTIF client (QRTR svc 66, v1 inst 180) ---- */
+
+struct mpss_m1_servreg {
+	mpss_m1_qmi_tx_fn tx;
+	mpss_m1_log_fn    log;
+	void             *ctx;
+	bool              found;
+	bool              reg_sent;
+	bool              registered;
+	uint32_t          node;
+	uint32_t          port;
+	uint16_t          txn;
+	uint32_t          pd_state;
+	uint32_t          ind_cnt;
+	uint32_t          ack_cnt;
+};
+
+static void
+mpss_m1_servreg_init(struct mpss_m1_servreg *sr, mpss_m1_qmi_tx_fn tx, mpss_m1_log_fn log, void *ctx)
+{
+	memset(sr, 0, sizeof(*sr));
+	sr->tx = tx;
+	sr->log = log;
+	sr->ctx = ctx;
+	sr->pd_state = QMI_SERVREG_STATE_UNINIT;
+}
+
+static int
+mpss_m1_servreg_register(struct mpss_m1_servreg *sr, const char *service_path)
+{
+	uint8_t out[96];
+	uint32_t pos = 7U;
+	uint8_t enable = 1U;
+	size_t plen;
+
+	if (!sr->found || service_path == NULL) {
+		return ENOENT;
+	}
+	plen = strlen(service_path);
+	if (plen == 0U || plen > 64U) {
+		return EINVAL;
+	}
+	if (!m1_tlv_put(out, sizeof(out), &pos, 0x01U, &enable, 1U) ||
+	    !m1_tlv_put(out, sizeof(out), &pos, 0x02U, service_path, (uint16_t)plen)) {
+		return ENOBUFS;
+	}
+	sr->reg_sent = true;
+	return m1_send_qmi(sr->tx, sr->ctx, QRTR_LOCAL_PORT_SERVREG, sr->node, sr->port,
+	    QMI_FLAG_REQ, ++sr->txn, QMI_SERVREG_REGISTER_REQ, out, pos);
+}
+
+static void
+mpss_m1_servreg_handle_rx(struct mpss_m1_servreg *sr, uint32_t src_node, uint32_t src_port,
+    uint8_t flags, uint16_t msg_id, const uint8_t *tlvs, uint32_t tlv_len)
+{
+	const uint8_t *v = NULL;
+	uint16_t vl = 0U;
+	char lbuf[160];
+
+	if (flags == QMI_FLAG_RESP && msg_id == QMI_SERVREG_REGISTER_REQ) {
+		uint16_t res = 0U, err = 0U;
+		if (m1_tlv_find(tlvs, tlv_len, 0x02U, &v, &vl) && vl >= 4U) {
+			res = (uint16_t)v[0] | ((uint16_t)v[1] << 8);
+			err = (uint16_t)v[2] | ((uint16_t)v[3] << 8);
+		}
+		if (res == 0U) {
+			sr->registered = true;
+			if (m1_tlv_find(tlvs, tlv_len, 0x10U, &v, &vl) && vl >= 4U) {
+				memcpy(&sr->pd_state, v, 4U);
+			}
+			snprintf(lbuf, sizeof(lbuf),
+			    "mpss-m1:   servreg_notif registered (pd_state=0x%x)\n", sr->pd_state);
+		} else {
+			snprintf(lbuf, sizeof(lbuf),
+			    "mpss-m1:   servreg_notif REGISTER error res=%u err=%u\n", res, err);
+		}
+		m1_log_line(sr->log, sr->ctx, lbuf);
+		return;
+	}
+
+	if (flags == QMI_FLAG_IND && msg_id == QMI_SERVREG_STATE_IND) {
+		uint32_t st = QMI_SERVREG_STATE_UNINIT;
+		const uint8_t *path_v = NULL;
+		uint16_t path_l = 0U;
+		uint16_t ind_txn = 0U;
+		char clean[65] = { 0 };
+		uint8_t ack[96];
+		uint32_t pos = 7U;
+
+		sr->ind_cnt++;
+		if (m1_tlv_find(tlvs, tlv_len, 0x01U, &v, &vl) && vl >= 4U) {
+			memcpy(&st, v, 4U);
+			sr->pd_state = st;
+		}
+		if (m1_tlv_find(tlvs, tlv_len, 0x02U, &path_v, &path_l) && path_l > 0U) {
+			m1_sanitize_str(clean, sizeof(clean), path_v, path_l);
+		}
+		if (m1_tlv_find(tlvs, tlv_len, 0x03U, &v, &vl) && vl >= 2U) {
+			ind_txn = (uint16_t)v[0] | ((uint16_t)v[1] << 8);
+		}
+		/* Immediately ACK STATE_UPDATED_IND so MPSS PD notification never stalls */
+		if (path_v != NULL && path_l > 0U && path_l <= 64U) {
+			uint8_t txn_le[2] = { (uint8_t)(ind_txn & 0xFFU), (uint8_t)(ind_txn >> 8) };
+			if (m1_tlv_put(ack, sizeof(ack), &pos, 0x01U, path_v, path_l) &&
+			    m1_tlv_put(ack, sizeof(ack), &pos, 0x02U, txn_le, sizeof(txn_le))) {
+				if (m1_send_qmi(sr->tx, sr->ctx, QRTR_LOCAL_PORT_SERVREG, src_node, src_port,
+				    QMI_FLAG_REQ, ++sr->txn, QMI_SERVREG_SET_ACK_REQ, ack, pos) == 0) {
+					sr->ack_cnt++;
+				}
+			}
+		}
+		snprintf(lbuf, sizeof(lbuf),
+		    "mpss-m1:   servreg_notif IND path=\"%s\" state=0x%x txn=%u -> ACK#%u\n",
+		    clean[0] ? clean : "?", st, ind_txn, sr->ack_cnt);
+		m1_log_line(sr->log, sr->ctx, lbuf);
+	}
+}
+
+/* ---- 5. DMS read-only OP_MODE decoder (0x002D; zero IMEI/ICCID, zero SET_OPERATING_MODE) ---- */
+
+struct mpss_m1_dms_op_info {
+	bool     ok;
+	uint16_t qmi_res;
+	uint16_t qmi_err;
+	int32_t  op_mode;
+	bool     has_offline_reason;
+	uint16_t offline_reason;
+	bool     has_hw_restricted;
+	uint8_t  hw_restricted;
+};
+
+static const char *
+mpss_m1_dms_op_name(int32_t op)
+{
+	switch (op) {
+	case 0: return "ONLINE";
+	case 1: return "LOW_POWER";
+	case 2: return "FTM";
+	case 3: return "OFFLINE";
+	case 4: return "RESETTING";
+	case 5: return "SHUTTING_DOWN";
+	case 6: return "PERSISTENT_LPM";
+	case 7: return "MODE_ONLY_LPM";
+	default: return "UNKNOWN";
+	}
+}
+
+static bool
+mpss_m1_dms_parse_op_mode(const uint8_t *tlvs, uint32_t tlv_len, struct mpss_m1_dms_op_info *out)
+{
+	const uint8_t *v = NULL;
+	uint16_t vl = 0U;
+
+	memset(out, 0, sizeof(*out));
+	out->op_mode = -1;
+	if (m1_tlv_find(tlvs, tlv_len, 0x02U, &v, &vl) && vl >= 4U) {
+		out->qmi_res = (uint16_t)v[0] | ((uint16_t)v[1] << 8);
+		out->qmi_err = (uint16_t)v[2] | ((uint16_t)v[3] << 8);
+	}
+	if (out->qmi_res != 0U) {
+		return false;
+	}
+	if (!m1_tlv_find(tlvs, tlv_len, 0x01U, &v, &vl) || vl < 1U) {
+		return false;
+	}
+	out->op_mode = (int32_t)v[0];
+	out->ok = true;
+	if (m1_tlv_find(tlvs, tlv_len, 0x10U, &v, &vl) && vl >= 2U) {
+		out->has_offline_reason = true;
+		out->offline_reason = (uint16_t)v[0] | ((uint16_t)v[1] << 8);
+	}
+	if (m1_tlv_find(tlvs, tlv_len, 0x11U, &v, &vl) && vl >= 1U) {
+		out->has_hw_restricted = true;
+		out->hw_restricted = v[0];
+	}
+	return true;
+}
+
+/* ==========================================================================================
+ * M1 KERNEL-ONLY RESIDENT ORCHESTRATOR (mpss_probe=5)
+ * ========================================================================================== */
+
+#ifndef HAKIOS_MODEM_M1_HOST_TEST
+
+struct mpss_m1_summary {
+	char     state[24];
+	uint32_t keep;
+	uint32_t ssr_max;
+	uint32_t ssr_crashes;
+	uint32_t ssr_restarts;
+	uint64_t boot_ms;
+	uint64_t up_ms;
+	bool     efs_ready;
+	int32_t  efs_verify_rc;
+	uint32_t proxy_held_mask;
+	bool     handover_seen;
+	int32_t  dms_op_mode;
+	uint32_t dms_transitions;
+	uint32_t dms_polls;
+	uint16_t dms_offline_reason;
+	uint8_t  dms_hw_restricted;
+	struct hakios_tftp_stats tftp;
+	uint64_t dhms_arena_sz;
+	uint64_t dhms_used;
+	uint32_t dhms_slabs;
+	uint32_t dhms_queries;
+	uint32_t dhms_allocs;
+	uint32_t dhms_frees;
+	uint32_t rmtfs_opens;
+	uint32_t rmtfs_allocs;
+	uint32_t rmtfs_rd_ops;
+	uint32_t rmtfs_wr_ops;
+	uint32_t rmtfs_errs;
+	uint64_t rmtfs_rd_bytes;
+	uint64_t rmtfs_wr_bytes;
+	uint32_t ssreq_rx;
+	uint32_t ssreq_periph;
+	bool     servreg_reg;
+	uint32_t servreg_ind;
+	uint32_t servreg_ack;
+	uint32_t servreg_state;
+	char     crash_reason[96];
+};
+
+static struct mpss_m1_summary m1_stats = {
+	.state = "idle",
+	.efs_verify_rc = -1,
+	.dms_op_mode = -1,
+	.servreg_state = QMI_SERVREG_STATE_UNINIT,
+};
+
+static int32_t
+mpss_m1_verify_efs(const char *when)
+{
+	int32_t rc = 0;
+
+	if (!hakios_bb_efs_ready()) {
+		say("mpss-m1:   EFS LUN5 verify (%s): skipped (EFS shadow not loaded)\n",
+		    when != NULL ? when : "check");
+		lck_mtx_lock(&modem_l1_lock);
+		m1_stats.efs_verify_rc = -ENOENT;
+		lck_mtx_unlock(&modem_l1_lock);
+		return -ENOENT;
+	}
+	rc = (int32_t)hakios_bb_efs_verify();
+	lck_mtx_lock(&modem_l1_lock);
+	m1_stats.efs_verify_rc = rc;
+	lck_mtx_unlock(&modem_l1_lock);
+	say("mpss-m1:   EFS LUN5 verify (%s): %s (rc=%d)\n",
+	    when != NULL ? when : "check", rc == 0 ? "CLEAN (0 disk bytes modified)" : "MISMATCH!", rc);
+	return rc;
+}
+
+static int
+sysctl_nx789j_mpss_m1(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	char buf[896];
+	struct mpss_m1_summary s;
+	uint64_t up_s = 0ULL;
+
+	lck_mtx_lock(&modem_l1_lock);
+	s = m1_stats;
+	lck_mtx_unlock(&modem_l1_lock);
+
+	if (s.boot_ms != 0ULL) {
+		uint64_t end_ms = (s.up_ms != 0ULL) ? s.up_ms : now_ms();
+		if (end_ms >= s.boot_ms) {
+			up_s = (end_ms - s.boot_ms) / 1000ULL;
+		}
+	}
+	snprintf(buf, sizeof(buf),
+	    "state=%s keep=%u up_s=%llu ssr(c=%u,r=%u/%u) efs(rdy=%u,vrc=%d) proxy(held=0x%x,ho=%u) "
+	    "dms(op=%d/%s,tr=%u,p=%u,off=0x%x,hwr=%u) "
+	    "tftp(rrq=%u/%u,wrq=%u/%u,err=%u,rej=%u,req=%u,tx=%lluB,rx=%lluB) "
+	    "dhms(u=%llu/%lluK,s=%u,q=%u,a=%u,f=%u) "
+	    "rmtfs(o=%u,a=%u,r=%u/%lluB,w=%u/%lluB,e=%u) "
+	    "ssreq(rx=%u,pr=%u) servreg(reg=%u,i=%u,a=%u,st=0x%x) crash=%s",
+	    s.state, s.keep, (unsigned long long)up_s,
+	    s.ssr_crashes, s.ssr_restarts, s.ssr_max,
+	    s.efs_ready ? 1U : 0U, s.efs_verify_rc,
+	    s.proxy_held_mask, s.handover_seen ? 1U : 0U,
+	    s.dms_op_mode, mpss_m1_dms_op_name(s.dms_op_mode), s.dms_transitions, s.dms_polls,
+	    s.dms_offline_reason, s.dms_hw_restricted,
+	    s.tftp.rrq_cnt, s.tftp.rrq_done, s.tftp.wrq_cnt, s.tftp.wrq_done,
+	    s.tftp.err_tx_cnt, s.tftp.rejected_path_cnt, s.tftp.requeue_cnt,
+	    (unsigned long long)s.tftp.data_tx_bytes, (unsigned long long)s.tftp.data_rx_bytes,
+	    (unsigned long long)(s.dhms_used >> 10), (unsigned long long)(s.dhms_arena_sz >> 10),
+	    s.dhms_slabs, s.dhms_queries, s.dhms_allocs, s.dhms_frees,
+	    s.rmtfs_opens, s.rmtfs_allocs,
+	    s.rmtfs_rd_ops, (unsigned long long)s.rmtfs_rd_bytes,
+	    s.rmtfs_wr_ops, (unsigned long long)s.rmtfs_wr_bytes, s.rmtfs_errs,
+	    s.ssreq_rx, s.ssreq_periph,
+	    s.servreg_reg ? 1U : 0U, s.servreg_ind, s.servreg_ack, s.servreg_state,
+	    s.crash_reason[0] ? s.crash_reason : "clean");
+	return sysctl_io_string(req, buf, sizeof(buf), 0, NULL);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_mpss_m1, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_nx789j_mpss_m1, "A", "NX789J SM8750 MPSS M1 resident mode status summary");
+
+static int
+sysctl_nx789j_mpss_stop(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	int val = (int)__atomic_load_n(&mpss_m1_stop_req, __ATOMIC_ACQUIRE);
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+
+	if (err == 0 && req->newptr != USER_ADDR_NULL && val != 0) {
+		__atomic_store_n(&mpss_m1_stop_req, 1U, __ATOMIC_RELEASE);
+		say("mpss-m1:   orderly shutdown requested via sysctl hw.nx789j_mpss_stop=1\n");
+	}
+	return err;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_mpss_stop, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_nx789j_mpss_stop, "I", "Request orderly shutdown of NX789J MPSS M1 resident mode");
+
+static int
+sysctl_nx789j_mpss_verify_efs(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	int rc = (int)mpss_m1_verify_efs("sysctl");
+	return sysctl_handle_int(oidp, &rc, 0, req);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_mpss_verify_efs, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_nx789j_mpss_verify_efs, "I", "Verify LUN 5 EFS SHA-256 unchanged (0=CLEAN)");
+
+/* Heap-allocated M1 runtime state (keeps every kernel stack frame well under 2 KiB) */
+struct mpss_m1_ctx {
+	struct mpss_gl_ctx       gl;
+	struct mpss_qmi_sess     qmi;
+	struct hakios_fat16_vol  fat;
+	struct hakios_tftp_server tftp;
+	struct mpss_m1_dhms      dhms;
+	struct mpss_m1_rmtfs     rmtfs;
+	struct mpss_m1_ssreq     ssreq;
+	struct mpss_m1_servreg   servreg;
+	uint64_t                 stage_base;
+	vm_offset_t              rmtfs_va;
+	uint32_t                 rmtfs_sz;
+	uint16_t                 dms_poll_txn;
+	uint64_t                 dms_last_poll_ms;
+	uint32_t                 dms_transitions;
+	uint32_t                 dms_polls;
+	uint16_t                 dms_offline_reason;
+	uint8_t                  dms_hw_restricted;
+	bool                     uim_post_online_sent;
+	uint8_t                  qrtr_tx_buf[8256];
+	uint8_t                  rmtfs_bounce[MPSS_M1_RMTFS_BOUNCE_SZ];
+};
+
+/* Non-blocking GLINK TX for M1: returns EAGAIN when remote intents or TX FIFO are busy */
+static int
+gl_send_data_try(struct mpss_gl_ctx *g, const void *data, uint32_t len, uint64_t now)
+{
+	struct {
+		struct mpss_gl_msg m;
+		uint32_t size, left;
+	} hdr = { { GL_CMD_DATA, (uint16_t)g->our_cid, 0U }, len, 0U };
+	uint32_t padded;
+	int best = -1;
+	bool fits = false;
+
+	if (!g->up || !g->open || g->broken) {
+		return ENOTCONN;
+	}
+	if (len + (uint32_t)sizeof(hdr) + 8U > g->tx_sz - GLINK_FIFO_RESERVE) {
+		return EMSGSIZE;
+	}
+	padded = (len + (uint32_t)sizeof(hdr) + 7U) & ~7U;
+	if (gl_tx_room(g) < padded) {
+		return EAGAIN;
+	}
+	for (unsigned n = 0U; n < 64U; n++) {
+		if (!g->their_intents[n].there || g->their_intents[n].size < len) {
+			continue;
+		}
+		fits = true;
+		if (!g->their_intents[n].in_use &&
+		    (best < 0 || g->their_intents[n].size < g->their_intents[best].size)) {
+			best = (int)n;
+		}
+	}
+	if (best >= 0) {
+		g->their_intents[best].in_use = true;
+		hdr.m.p2 = g->their_intents[best].id;
+		if (!gl_tx_put(g, &hdr, (uint32_t)sizeof(hdr), data, len)) {
+			g->their_intents[best].in_use = false;
+			return EAGAIN;
+		}
+		return 0;
+	}
+	/* Request an intent from MPSS (rate-limited so we never flood the TX FIFO) */
+	uint64_t min_gap = fits ? 50ULL : 20ULL;
+	if (now - g->last_intent_req_ms >= min_gap || (!fits && len > g->last_intent_req_sz)) {
+		g->req_answered = false;
+		gl_say(g, GL_CMD_INTENT_REQ, (uint16_t)g->our_cid, len, NULL, 0U);
+		g->last_intent_req_ms = now;
+		g->last_intent_req_sz = len;
+	}
+	return EAGAIN;
+}
+
+static int
+qrtr_send_try(struct mpss_m1_ctx *ctx, uint32_t type, uint32_t src_port,
+    uint32_t dst_node, uint32_t dst_port, const void *payload, uint32_t len)
+{
+	uint32_t padded = (len + 3U) & ~3U;
+	struct mpss_qrtr_hdr h;
+
+	if (sizeof(h) + padded > sizeof(ctx->qrtr_tx_buf)) {
+		return EMSGSIZE;
+	}
+	memset(&h, 0, sizeof(h));
+	h.version = 1U;
+	h.type = type;
+	h.src_node = QRTR_NODE_APPS;
+	h.src_port = src_port;
+	h.size = len;
+	h.dst_node = dst_node;
+	h.dst_port = dst_port;
+	memcpy(ctx->qrtr_tx_buf, &h, sizeof(h));
+	if (len > 0U && payload != NULL) {
+		memcpy(ctx->qrtr_tx_buf + sizeof(h), payload, len);
+	}
+	if (padded > len) {
+		memset(ctx->qrtr_tx_buf + sizeof(h) + len, 0, padded - len);
+	}
+	return gl_send_data_try(&ctx->gl, ctx->qrtr_tx_buf, (uint32_t)sizeof(h) + padded, now_ms());
+}
+
+/* Callbacks bridging M1 pure-logic services to kernel GLINK / WCOMB / TZ */
+
+static int
+m1_cb_qmi_tx(void *arg, uint32_t local_port, uint32_t dst_node, uint32_t dst_port,
+    const uint8_t *pkt, uint32_t len)
+{
+	struct mpss_m1_ctx *ctx = (struct mpss_m1_ctx *)arg;
+	int err = qrtr_send_try(ctx, QRTR_PKT_DATA, local_port, dst_node, dst_port, pkt, len);
+
+	if (err == EAGAIN) {
+		/* QMI control replies are small; fall back to bounded blocking send so control RPCs aren't dropped */
+		err = qrtr_send(&ctx->gl, QRTR_PKT_DATA, local_port, dst_node, dst_port, pkt, len);
+	}
+	return err;
+}
+
+static int
+m1_cb_tftp_tx(void *arg, uint32_t local_port, uint32_t dst_node, uint32_t dst_port,
+    const uint8_t *pkt, uint32_t len)
+{
+	struct mpss_m1_ctx *ctx = (struct mpss_m1_ctx *)arg;
+	/* Strictly non-blocking: EAGAIN triggers hakios_tftp_poll() queue & retry without stalling GLINK */
+	return qrtr_send_try(ctx, QRTR_PKT_DATA, local_port, dst_node, dst_port, pkt, len);
+}
+
+static uint64_t
+m1_cb_now_ms(__unused void *arg)
+{
+	return now_ms();
+}
+
+static void
+m1_cb_log(__unused void *arg, const char *line)
+{
+	if (line != NULL) {
+		say("%s", line);
+	}
+}
+
+static int
+m1_cb_tftp_ro_read(void *arg, const char *rel_path, uint32_t max_bytes,
+    uint8_t **buf_out, uint32_t *size_out, uint32_t *alloc_sz_out)
+{
+	struct mpss_m1_ctx *ctx = (struct mpss_m1_ctx *)arg;
+	return hakios_tftp_modem_fat_ro_read(&ctx->fat, rel_path, max_bytes, buf_out, size_out, alloc_sz_out);
+}
+
+static int
+m1_cb_dhms_zero(void *arg, uint64_t pa, uint64_t size)
+{
+	struct mpss_iomap map = { 0 };
+	(void)arg;
+	if (!mpss_iomap_open(&map, pa, (vm_size_t)size, VM_WIMG_WCOMB)) {
+		return ENOMEM;
+	}
+	io_zero_wcomb(map.va, (size_t)size);
+	dsb_sy();
+	mpss_iomap_close(&map);
+	return 0;
+}
+
+static int32_t
+m1_cb_dhms_assign(void *arg, uint64_t pa, uint64_t size, bool exclusive, bool to_mpss)
+{
+	struct mpss_m1_ctx *ctx = (struct mpss_m1_ctx *)arg;
+	static const uint32_t vm_hlos[1] = { MPSS_VMID_HLOS };
+	static const uint32_t vm_mss[1] = { MPSS_VMID_MSS_MSA };
+	static const uint32_t vm_shared[2] = { MPSS_VMID_HLOS, MPSS_VMID_MSS_MSA };
+	static const uint32_t perm1[1] = { MPSS_PERM_RW };
+	static const uint32_t perm2[2] = { MPSS_PERM_RW, MPSS_PERM_RW };
+
+	if (to_mpss) {
+		if (exclusive) {
+			return mpss_assign_mem_ex(ctx->stage_base, pa, size,
+			    vm_hlos, 1U, vm_mss, perm1, 1U, "dhms->mss");
+		}
+		return mpss_assign_mem_ex(ctx->stage_base, pa, size,
+		    vm_hlos, 1U, vm_shared, perm2, 2U, "dhms->hlos+mss");
+	}
+	if (exclusive) {
+		return mpss_assign_mem_ex(ctx->stage_base, pa, size,
+		    vm_mss, 1U, vm_hlos, perm1, 1U, "dhms-excl->hlos");
+	}
+	return mpss_assign_mem_ex(ctx->stage_base, pa, size,
+	    vm_shared, 2U, vm_hlos, perm1, 1U, "dhms-shr->hlos");
+}
+
+static void
+m1_cb_rmtfs_wr_shared(void *arg, uint64_t off, const uint8_t *src, size_t len)
+{
+	struct mpss_m1_ctx *ctx = (struct mpss_m1_ctx *)arg;
+	io_copy_wcomb(ctx->rmtfs_va + (vm_offset_t)off, src, len);
+}
+
+static void
+m1_cb_rmtfs_zero_shared(void *arg, uint64_t off, size_t len)
+{
+	struct mpss_m1_ctx *ctx = (struct mpss_m1_ctx *)arg;
+	io_zero_wcomb(ctx->rmtfs_va + (vm_offset_t)off, len);
+}
+
+static void
+m1_cb_rmtfs_rd_shared(void *arg, uint8_t *dst, uint64_t off, size_t len)
+{
+	struct mpss_m1_ctx *ctx = (struct mpss_m1_ctx *)arg;
+	io_read_wcomb(dst, ctx->rmtfs_va + (vm_offset_t)off, len);
+}
+
+static void
+m1_cb_rmtfs_barrier(__unused void *arg)
+{
+	dsb_sy();
+}
+
+/* Per-client RPMh proxy vote helpers (drops ONLY HAKIOS_RPMH_CLIENT_MODEM; shared rails untouched) */
+#define MPSS_PROXY_CX   (1U << 0)
+#define MPSS_PROXY_MSS  (1U << 1)
+#define MPSS_PROXY_MC0  (1U << 2)
+#define MPSS_PROXY_SH0  (1U << 3)
+#define MPSS_PROXY_CE0  (1U << 4)
+
+static uint32_t
+mpss_m1_vote_proxy(void)
+{
+	uint32_t held = 0U;
+
+	if (hakios_rpmh_arc_request(HAKIOS_RPMH_CLIENT_MODEM, "cx.lvl", HAKIOS_RPMPD_LEVEL_TURBO)) {
+		held |= MPSS_PROXY_CX;
+	}
+	if (hakios_rpmh_arc_request(HAKIOS_RPMH_CLIENT_MODEM, "mss.lvl", HAKIOS_RPMPD_LEVEL_NOM_L1)) {
+		held |= MPSS_PROXY_MSS;
+	}
+	if (hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_MODEM, "MC0", 0x1000U, 0x1000U, true)) {
+		held |= MPSS_PROXY_MC0;
+	}
+	if (hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_MODEM, "SH0", 0x1000U, 0x1000U, true)) {
+		held |= MPSS_PROXY_SH0;
+	}
+	if (hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_MODEM, "CE0", 0x1000U, 0x1000U, false)) {
+		held |= MPSS_PROXY_CE0;
+	}
+	say("mpss-m1:   per-client RPMh proxy voted (MODEM slot): held=0x%x (cx=%u mss=%u MC0=%u SH0=%u CE0=%u)\n",
+	    held, (held & MPSS_PROXY_CX) ? 1U : 0U, (held & MPSS_PROXY_MSS) ? 1U : 0U,
+	    (held & MPSS_PROXY_MC0) ? 1U : 0U, (held & MPSS_PROXY_SH0) ? 1U : 0U,
+	    (held & MPSS_PROXY_CE0) ? 1U : 0U);
+	return held;
+}
+
+static void
+mpss_m1_drop_proxy(uint32_t *held_mask, const char *reason)
+{
+	uint32_t mask = *held_mask;
+
+	if (mask == 0U) {
+		return;
+	}
+	if ((mask & MPSS_PROXY_CE0) != 0U) {
+		(void)hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_MODEM, "CE0", 0U, 0U, false);
+	}
+	if ((mask & MPSS_PROXY_SH0) != 0U) {
+		(void)hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_MODEM, "SH0", 0U, 0U, false);
+	}
+	if ((mask & MPSS_PROXY_MC0) != 0U) {
+		(void)hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_MODEM, "MC0", 0U, 0U, false);
+	}
+	if ((mask & MPSS_PROXY_MSS) != 0U) {
+		(void)hakios_rpmh_arc_request(HAKIOS_RPMH_CLIENT_MODEM, "mss.lvl", HAKIOS_RPMPD_LEVEL_OFF);
+	}
+	if ((mask & MPSS_PROXY_CX) != 0U) {
+		(void)hakios_rpmh_arc_request(HAKIOS_RPMH_CLIENT_MODEM, "cx.lvl", HAKIOS_RPMPD_LEVEL_OFF);
+	}
+	*held_mask = 0U;
+	say("mpss-m1:   per-client RPMh proxy dropped (%s, prev=0x%x; shared Wi-Fi/ADSP/GPU rails preserved)\n",
+	    reason != NULL ? reason : "stop", mask);
+}
+
+/* Announce all M1 APPS-side QRTR servers: pd-mapper(64), rmtfs(14), dhms(52), ssreq(53), tftp(4096 x 16) */
+static void
+mpss_m1_announce_servers(struct mpss_m1_ctx *ctx, uint32_t dst_node, bool force)
+{
+	struct mpss_gl_ctx *g = &ctx->gl;
+	struct mpss_qmi_sess *q = &ctx->qmi;
+	static const struct {
+		uint32_t svc;
+		uint32_t inst_word;
+		uint32_t port;
+	} core_svcs[4] = {
+		{ QMI_SVC_PD_MAPPER, QMI_PDMAP_INST_WORD, QRTR_LOCAL_PORT_PDMAP },
+		{ QMI_SVC_RMTFS,     QMI_RMTFS_INST_WORD, QRTR_LOCAL_PORT_RMTFS },
+		{ QMI_SVC_DHMS,      QMI_DHMS_INST_WORD,  QRTR_LOCAL_PORT_DHMS  },
+		{ QMI_SVC_SSREQ,     QMI_SSREQ_INST_WORD, QRTR_LOCAL_PORT_SSREQ },
+	};
+	uint32_t core_ok = 0U, tftp_ok = 0U;
+
+	if (!force && q->servers_announced) {
+		return;
+	}
+	for (unsigned i = 0U; i < 4U; i++) {
+		struct mpss_qrtr_ctrl ns = {
+			.cmd = QRTR_PKT_NEW_SERVER,
+			.w = { core_svcs[i].svc, core_svcs[i].inst_word, QRTR_NODE_APPS, core_svcs[i].port },
+		};
+		if (qrtr_send(g, QRTR_PKT_NEW_SERVER, QRTR_PORT_CTRL, dst_node, QRTR_PORT_CTRL,
+		    &ns, (uint32_t)sizeof(ns)) == 0) {
+			core_ok++;
+		}
+	}
+	/* Stock NX789J qrtr_lookup.txt publishes TFTP svc=4096 with raw ctrl.w[1] = 1..16 */
+	for (uint32_t idx = 0U; idx < QRTR_LOCAL_PORT_TFTP_COUNT; idx++) {
+		struct mpss_qrtr_ctrl ns = {
+			.cmd = QRTR_PKT_NEW_SERVER,
+			.w = { QMI_SVC_TFTP, idx + 1U, QRTR_NODE_APPS, QRTR_LOCAL_PORT_TFTP_BASE + idx },
+		};
+		if (qrtr_send(g, QRTR_PKT_NEW_SERVER, QRTR_PORT_CTRL, dst_node, QRTR_PORT_CTRL,
+		    &ns, (uint32_t)sizeof(ns)) == 0) {
+			tftp_ok++;
+		}
+	}
+	if (core_ok == 4U && tftp_ok == QRTR_LOCAL_PORT_TFTP_COUNT) {
+		q->servers_announced = true;
+	}
+	say("mpss-m1:   QRTR NEW_SERVER -> node %u: core=%u/4 (pd64/rmtfs14/dhms52/ssreq53), tftp4096=%u/16 (raw_inst 1..16)\n",
+	    dst_node, core_ok, tftp_ok);
+}
+
+static void
+mpss_m1_handle_dms_resp(struct mpss_m1_ctx *ctx, uint16_t msg_id, const uint8_t *tlvs,
+    uint32_t tlv_len, uint64_t t_boot)
+{
+	struct mpss_qmi_sess *q = &ctx->qmi;
+
+	if (msg_id == QMI_DMS_GET_OP_MODE) {
+		struct mpss_m1_dms_op_info info;
+		if (!mpss_m1_dms_parse_op_mode(tlvs, tlv_len, &info)) {
+			say("mpss-m1:   QMI DMS OP_MODE error: res=%u err=%u\n", info.qmi_res, info.qmi_err);
+			return;
+		}
+		int32_t prev = q->dms_op_mode;
+		q->dms_op_mode = info.op_mode;
+		q->dms_ok_mask |= (1U << 3);
+		ctx->dms_polls++;
+		if (info.has_offline_reason) {
+			ctx->dms_offline_reason = info.offline_reason;
+		}
+		if (info.has_hw_restricted) {
+			ctx->dms_hw_restricted = info.hw_restricted;
+		}
+		if (prev != info.op_mode) {
+			ctx->dms_transitions++;
+			say("mpss-m1:   DMS op_mode transition %d(%s) -> %d(%s) (+%llu ms, off_rsn=0x%x, hw_res=%u)\n",
+			    prev, mpss_m1_dms_op_name(prev),
+			    info.op_mode, mpss_m1_dms_op_name(info.op_mode),
+			    (unsigned long long)(now_ms() - t_boot),
+			    ctx->dms_offline_reason, ctx->dms_hw_restricted);
+		}
+		return;
+	}
+	/* Reuse existing strictly read-only MFR/MODEL/REV parser (0x21/22/23) */
+	qmi_handle_dms_resp(q, msg_id, tlvs, tlv_len);
+}
+
+static void
+mpss_m1_qrtr_handle(struct mpss_m1_ctx *ctx, const uint8_t *data, uint32_t len, uint64_t t_boot)
+{
+	struct mpss_gl_ctx *g = &ctx->gl;
+	struct mpss_qmi_sess *q = &ctx->qmi;
+	struct mpss_qrtr_hdr h;
+
+	if (len < (uint32_t)sizeof(h)) {
+		return;
+	}
+	memcpy(&h, data, sizeof(h));
+	if (h.version != 1U || h.size > len - (uint32_t)sizeof(h)) {
+		return;
+	}
+	if (h.type == QRTR_PKT_RESUME_TX) {
+		return;
+	}
+	if (h.confirm != 0U) {
+		uint32_t local_node = (h.dst_node == QRTR_NODE_BCAST) ? QRTR_NODE_APPS : h.dst_node;
+		struct mpss_qrtr_ctrl res = { .cmd = QRTR_PKT_RESUME_TX, .w = { local_node, h.dst_port, 0U, 0U } };
+		(void)qrtr_send_try(ctx, QRTR_PKT_RESUME_TX, h.dst_port, h.src_node, h.src_port,
+		    &res, (uint32_t)sizeof(res));
+	}
+
+	const uint8_t *body = data + sizeof(h);
+	if (h.type == QRTR_PKT_DATA && h.dst_port != QRTR_PORT_CTRL) {
+		/* TFTP svc 4096 uses raw RFC 1350 datagrams (NOT QMI 7-byte framing!) */
+		if (h.dst_port >= QRTR_LOCAL_PORT_TFTP_BASE &&
+		    h.dst_port < QRTR_LOCAL_PORT_TFTP_BASE + QRTR_LOCAL_PORT_TFTP_COUNT) {
+			hakios_tftp_rx(&ctx->tftp, h.dst_port, h.src_node, h.src_port, body, h.size);
+			return;
+		}
+		if (h.size < 7U) {
+			return;
+		}
+		uint8_t flags = body[0];
+		uint16_t txn = (uint16_t)body[1] | ((uint16_t)body[2] << 8);
+		uint16_t msg_id = (uint16_t)body[3] | ((uint16_t)body[4] << 8);
+		uint16_t tlv_len = (uint16_t)body[5] | ((uint16_t)body[6] << 8);
+		if ((uint32_t)tlv_len > h.size - 7U) {
+			return;
+		}
+		const uint8_t *tlvs = body + 7U;
+		if (h.dst_port == QRTR_LOCAL_PORT_DMS && flags == QMI_FLAG_RESP) {
+			mpss_m1_handle_dms_resp(ctx, msg_id, tlvs, tlv_len, t_boot);
+		} else if (h.dst_port == QRTR_LOCAL_PORT_UIM && flags == QMI_FLAG_RESP) {
+			qmi_handle_uim_resp(q, msg_id, tlvs, tlv_len);
+		} else if (h.dst_port == QRTR_LOCAL_PORT_SSCTL && msg_id == QMI_SSCTL_SHUTDOWN_REQ) {
+			if (flags == QMI_FLAG_RESP) {
+				q->ssctl_resp_rx = true;
+			} else if (flags == QMI_FLAG_IND) {
+				q->ssctl_ind_rx = true;
+			}
+		} else if (h.dst_port == QRTR_LOCAL_PORT_PDMAP && flags == QMI_FLAG_REQ) {
+			qmi_handle_pdmap_req(g, q, h.src_node, h.src_port, txn, msg_id, tlvs, tlv_len);
+		} else if (h.dst_port == QRTR_LOCAL_PORT_RMTFS && flags == QMI_FLAG_REQ) {
+			mpss_m1_rmtfs_handle_req(&ctx->rmtfs, h.src_node, h.src_port, txn, msg_id, tlvs, tlv_len);
+		} else if (h.dst_port == QRTR_LOCAL_PORT_DHMS && flags == QMI_FLAG_REQ) {
+			mpss_m1_dhms_handle_req(&ctx->dhms, h.src_node, h.src_port, txn, msg_id, tlvs, tlv_len);
+		} else if (h.dst_port == QRTR_LOCAL_PORT_SSREQ && flags == QMI_FLAG_REQ) {
+			mpss_m1_ssreq_handle_req(&ctx->ssreq, h.src_node, h.src_port, txn, msg_id, tlvs, tlv_len);
+		} else if (h.dst_port == QRTR_LOCAL_PORT_SERVREG) {
+			mpss_m1_servreg_handle_rx(&ctx->servreg, h.src_node, h.src_port, flags, msg_id, tlvs, tlv_len);
+		}
+		return;
+	}
+
+	struct mpss_qrtr_ctrl ctrl;
+	memset(&ctrl, 0, sizeof(ctrl));
+	memcpy(&ctrl, body, m1_min_u32(h.size, (uint32_t)sizeof(ctrl)));
+	switch (ctrl.cmd) {
+	case QRTR_PKT_HELLO:
+		say("mpss-m1:   QRTR HELLO from node %u\n", h.src_node);
+		if (q->hellos++ == 0U) {
+			struct mpss_qrtr_ctrl hi = { .cmd = QRTR_PKT_HELLO };
+			if (qrtr_send(g, QRTR_PKT_HELLO, QRTR_PORT_CTRL, h.src_node, QRTR_PORT_CTRL,
+			    &hi, (uint32_t)sizeof(hi)) == 0) {
+				q->hello_sent = true;
+			}
+		}
+		mpss_m1_announce_servers(ctx, h.src_node, true);
+		break;
+	case QRTR_PKT_NEW_SERVER: {
+		uint32_t svc = ctrl.w[0], inst = ctrl.w[1], node = ctrl.w[2], port = ctrl.w[3];
+		uint32_t ver = inst & 0xFFU, idx = inst >> 8;
+		q->svcs++;
+		if (q->svcs <= 28U || svc == QMI_SVC_DMS || svc == QMI_SVC_UIM || svc == QMI_SVC_NAS ||
+		    svc == QMI_SVC_EFS || svc == QMI_SVC_IPA || svc == QMI_SVC_SERVREG || svc == QMI_SVC_SSCTL) {
+			say("mpss-m1:   QRTR NEW_SERVER svc=%u v%u.%u @ node %u port %u\n",
+			    svc, ver, idx, node, port);
+		}
+		if (svc == QMI_SVC_DMS && !q->dms_found) {
+			q->dms_found = true;
+			q->dms_node = node;
+			q->dms_port = port;
+		} else if (svc == QMI_SVC_UIM && !q->uim_found) {
+			q->uim_found = true;
+			q->uim_node = node;
+			q->uim_port = port;
+		} else if (svc == QMI_SVC_SSCTL && !q->ssctl_found &&
+		    ((ver == 2U && idx == QMI_SSCTL_MPSS_INST) || (ver == 1U && idx == 0U))) {
+			q->ssctl_found = true;
+			q->ssctl_node = node;
+			q->ssctl_port = port;
+		} else if (svc == QMI_SVC_SERVREG && !ctx->servreg.found &&
+		    (idx == QMI_SERVREG_MPSS_INST || idx == 0U)) {
+			ctx->servreg.found = true;
+			ctx->servreg.node = node;
+			ctx->servreg.port = port;
+		} else if (svc == QMI_SVC_NAS) {
+			q->nas_found = true;
+		}
+		break;
+	}
+	case QRTR_PKT_NEW_LOOKUP: {
+		uint32_t svc = ctrl.w[0], inst = ctrl.w[1];
+		q->lookups++;
+		if (svc == QMI_SVC_RMTFS) {
+			q->rmtfs_looked = true;
+		} else if (svc == QMI_SVC_PD_MAPPER) {
+			q->pdmapper_looked = true;
+		} else if (svc == QMI_SVC_DHMS) {
+			q->dhms_looked = true;
+		}
+		if (q->lookups <= 24U || svc == QMI_SVC_RMTFS || svc == QMI_SVC_PD_MAPPER ||
+		    svc == QMI_SVC_DHMS || svc == QMI_SVC_SSREQ || svc == QMI_SVC_TFTP) {
+			say("mpss-m1:   QRTR NEW_LOOKUP svc=%u inst=0x%x\n", svc, inst);
+		}
+		break;
+	}
+	case QRTR_PKT_BYE:
+		say("mpss-m1:   QRTR BYE from node %u\n", h.src_node);
+		break;
+	default:
+		break;
+	}
+}
+
+static void
+mpss_m1_sync_stats(const struct mpss_m1_ctx *ctx, const char *state, uint32_t keep, uint32_t ssr_max,
+    uint32_t ssr_crashes, uint32_t ssr_restarts, uint64_t boot_ms, uint64_t up_ms,
+    bool efs_ready, uint32_t proxy_held, bool handover_seen, int32_t ready_ms, bool fatal,
+    const char *crash_buf)
+{
+	lck_mtx_lock(&modem_l1_lock);
+	strlcpy(m1_stats.state, state, sizeof(m1_stats.state));
+	m1_stats.keep = keep;
+	m1_stats.ssr_max = ssr_max;
+	m1_stats.ssr_crashes = ssr_crashes;
+	m1_stats.ssr_restarts = ssr_restarts;
+	m1_stats.boot_ms = boot_ms;
+	m1_stats.up_ms = up_ms;
+	m1_stats.efs_ready = efs_ready;
+	m1_stats.proxy_held_mask = proxy_held;
+	m1_stats.handover_seen = handover_seen;
+	if (ctx != NULL) {
+		m1_stats.dms_op_mode = ctx->qmi.dms_op_mode;
+		m1_stats.dms_transitions = ctx->dms_transitions;
+		m1_stats.dms_polls = ctx->dms_polls;
+		m1_stats.dms_offline_reason = ctx->dms_offline_reason;
+		m1_stats.dms_hw_restricted = ctx->dms_hw_restricted;
+		m1_stats.tftp = ctx->tftp.stats;
+		m1_stats.dhms_arena_sz = ctx->dhms.arena_sz;
+		m1_stats.dhms_used = ctx->dhms.used_bytes;
+		m1_stats.dhms_slabs = ctx->dhms.active_slabs;
+		m1_stats.dhms_queries = ctx->dhms.query_cnt;
+		m1_stats.dhms_allocs = ctx->dhms.alloc_cnt;
+		m1_stats.dhms_frees = ctx->dhms.free_cnt;
+		m1_stats.rmtfs_opens = ctx->rmtfs.opens;
+		m1_stats.rmtfs_allocs = ctx->rmtfs.allocs;
+		m1_stats.rmtfs_rd_ops = ctx->rmtfs.rd_ops;
+		m1_stats.rmtfs_wr_ops = ctx->rmtfs.wr_ops;
+		m1_stats.rmtfs_errs = ctx->rmtfs.errs;
+		m1_stats.rmtfs_rd_bytes = ctx->rmtfs.rd_bytes;
+		m1_stats.rmtfs_wr_bytes = ctx->rmtfs.wr_bytes;
+		m1_stats.ssreq_rx = ctx->ssreq.rx_cnt;
+		m1_stats.ssreq_periph = ctx->ssreq.periph_restart_cnt;
+		m1_stats.servreg_reg = ctx->servreg.registered;
+		m1_stats.servreg_ind = ctx->servreg.ind_cnt;
+		m1_stats.servreg_ack = ctx->servreg.ack_cnt;
+		m1_stats.servreg_state = ctx->servreg.pd_state;
+
+		/* Mirror key counters into hw.nx789j_mpss_stats as well */
+		l2_stats.mode = 5U;
+		strlcpy(l2_stats.state, state, sizeof(l2_stats.state));
+		l2_stats.ready_ms = ready_ms;
+		l2_stats.smp2p_fatal = fatal;
+		l2_stats.glink_open = ctx->gl.open;
+		l2_stats.qrtr_hellos = ctx->qmi.hellos;
+		l2_stats.qrtr_svcs = ctx->qmi.svcs;
+		l2_stats.qrtr_lookups = ctx->qmi.lookups;
+		l2_stats.pd_reqs = ctx->qmi.pd_reqs;
+		l2_stats.pd_hits = ctx->qmi.pd_hits;
+		l2_stats.rmtfs_opens = ctx->rmtfs.opens;
+		l2_stats.rmtfs_allocs = ctx->rmtfs.allocs;
+		l2_stats.rmtfs_rd_ops = ctx->rmtfs.rd_ops;
+		l2_stats.rmtfs_wr_ops = ctx->rmtfs.wr_ops;
+		l2_stats.rmtfs_rd_bytes = ctx->rmtfs.rd_bytes;
+		l2_stats.rmtfs_wr_bytes = ctx->rmtfs.wr_bytes;
+		l2_stats.dms_found = ctx->qmi.dms_found;
+		l2_stats.uim_found = ctx->qmi.uim_found;
+		l2_stats.nas_found = ctx->qmi.nas_found;
+		l2_stats.dms_ok_mask = ctx->qmi.dms_ok_mask;
+		l2_stats.dms_op_mode = ctx->qmi.dms_op_mode;
+		strlcpy(l2_stats.dms_mfr, ctx->qmi.dms_mfr, sizeof(l2_stats.dms_mfr));
+		strlcpy(l2_stats.dms_model, ctx->qmi.dms_model, sizeof(l2_stats.dms_model));
+		strlcpy(l2_stats.dms_rev, ctx->qmi.dms_rev, sizeof(l2_stats.dms_rev));
+		l2_stats.uim_ok_mask = ctx->qmi.uim_ok_mask;
+		strlcpy(l2_stats.uim_slots, ctx->qmi.uim_slots, sizeof(l2_stats.uim_slots));
+		strlcpy(l2_stats.uim_cards, ctx->qmi.uim_cards, sizeof(l2_stats.uim_cards));
+	}
+	if (crash_buf != NULL) {
+		strlcpy(m1_stats.crash_reason, crash_buf, sizeof(m1_stats.crash_reason));
+		strlcpy(l2_stats.crash_reason, crash_buf, sizeof(l2_stats.crash_reason));
+	}
+	lck_mtx_unlock(&modem_l1_lock);
+}
+
+static __attribute__((noinline)) void
+mpss_m1_run(const struct hakios_soc_facts *soc)
+{
+	uint64_t lowdma = 0ULL, stage_base = 0ULL, rmtfs_pa = 0ULL;
+	uint64_t memshare_pa = 0ULL, memshare_sz = 0ULL;
+	uint32_t lowdma_mb = 128U;
+	uint32_t keep = MPSS_M1_DEFAULT_KEEP;
+	uint32_t timeout_s = MPSS_M1_DEFAULT_TIMEOUT_S;
+	uint32_t ssr_max = MPSS_M1_DEFAULT_SSR_MAX;
+	uint32_t dms_poll_s = MPSS_M1_DEFAULT_DMS_POLL_S;
+	uint32_t assign_en = 1U, rails_en = 1U, allow_again = 0U, dadawifi = 0U, dadampss = 0U;
+	uint32_t smem_sz = (soc != NULL && soc->smem_size != 0) ? (uint32_t)soc->smem_size : 0x200000U;
+	uint64_t smem_pa = (soc != NULL && soc->smem_phys != 0) ? soc->smem_phys : 0x81D00000ULL;
+	uint64_t ipcc_pa = (soc != NULL && soc->ipcc_phys != 0) ? soc->ipcc_phys : NX_IPCC_DEFAULT_PHYS;
+	struct mpss_iomap smem_map = { 0 }, tcsr_map = { 0 }, ipcc_map = { 0 }, rmtfs_map = { 0 };
+	vm_offset_t smem_va = 0, tcsr_va = 0, ipcc_va = 0;
+	struct mpss_m1_ctx *ctx = NULL;
+	char part[16] = { 0 };
+	char crash_buf[96] = { 0 };
+	bool efs_ready = false, rmtfs_assigned = false, rails_voted = false, dsm_assigned = false;
+	uint32_t smp2p_out_off = 0U;
+	bool smp2p_agreed = false, smp2p_racks = false, smp2p_acked = false;
+	uint32_t ssr_crashes = 0U, ssr_restarts = 0U;
+	uint32_t proxy_held = 0U;
+	bool handover_seen = false;
+	uint64_t t_m1_start = now_ms();
+	int32_t last_ready_ms = -1;
+	bool last_fatal = false;
+
+	__atomic_store_n(&mpss_m1_stop_req, 0U, __ATOMIC_RELEASE);
+
+	(void)PE_parse_boot_argn("mpss_keep", &keep, sizeof(keep));
+	(void)PE_parse_boot_argn("mpss_probe_timeout", &timeout_s, sizeof(timeout_s));
+	if (timeout_s < MPSS_M1_MIN_TIMEOUT_S) {
+		timeout_s = MPSS_M1_MIN_TIMEOUT_S;
+	}
+	if (timeout_s > MPSS_M1_MAX_TIMEOUT_S) {
+		timeout_s = MPSS_M1_MAX_TIMEOUT_S;
+	}
+	(void)PE_parse_boot_argn("mpss_ssr_max", &ssr_max, sizeof(ssr_max));
+	if (ssr_max > 10U) {
+		ssr_max = 10U;
+	}
+	(void)PE_parse_boot_argn("mpss_dms_poll_s", &dms_poll_s, sizeof(dms_poll_s));
+	if (dms_poll_s < 1U) {
+		dms_poll_s = 1U;
+	}
+	if (dms_poll_s > 60U) {
+		dms_poll_s = 60U;
+	}
+	(void)PE_parse_boot_argn("mpss_assign", &assign_en, sizeof(assign_en));
+	(void)PE_parse_boot_argn("mpss_rails", &rails_en, sizeof(rails_en));
+	(void)PE_parse_boot_argn("mpss_probe_again", &allow_again, sizeof(allow_again));
+	(void)PE_parse_boot_argn("dadawifi", &dadawifi, sizeof(dadawifi));
+
+	say("mpss-m1: === START M1 RESIDENT MPSS MODE (mode=5, keep=%u, timeout=%us, ssr_max=%u, dms_poll=%us, ZERO LUN5 writes) ===\n",
+	    keep, keep ? 0U : timeout_s, ssr_max, dms_poll_s);
+
+	if (PE_parse_boot_argn("dadampss", &dadampss, sizeof(dadampss)) && dadampss != 0U) {
+		say("mpss-m1: ABORT: conflicting dadampss=%u is active\n", dadampss);
+		mpss_m1_sync_stats(NULL, "dadampss_conflict", keep, ssr_max, 0U, 0U, t_m1_start, now_ms(), false, 0U, false, -1, false, "");
+		return;
+	}
+
+	step1_check_memory_layout(soc);
+	if (l1_stats.mem_conflicts != 0U) {
+		say("mpss-m1: ABORT: memory layout conflicts (%u)\n", l1_stats.mem_conflicts);
+		mpss_m1_sync_stats(NULL, "mem_conflict", keep, ssr_max, 0U, 0U, t_m1_start, now_ms(), false, 0U, false, -1, false, "");
+		return;
+	}
+
+	if (!PE_parse_boot_argn("lowdma", &lowdma, sizeof(lowdma)) || lowdma == 0ULL || lowdma >= 0x100000000ULL) {
+		say("mpss-m1: ABORT: invalid/missing <4 GiB lowdma=0x%llx\n", (unsigned long long)lowdma);
+		mpss_m1_sync_stats(NULL, "no_lowdma", keep, ssr_max, 0U, 0U, t_m1_start, now_ms(), false, 0U, false, -1, false, "");
+		return;
+	}
+	(void)PE_parse_boot_argn("lowdma_mb", &lowdma_mb, sizeof(lowdma_mb));
+	{
+		uint32_t min_mb = (dadawifi != 0U) ? 96U : 32U;
+		if (lowdma_mb < min_mb || lowdma_mb > 1024U) {
+			say("mpss-m1: ABORT: lowdma_mb=%u insufficient for M1 (dadawifi=%u, need >=%u MiB)\n",
+			    lowdma_mb, dadawifi, min_mb);
+			mpss_m1_sync_stats(NULL, "lowdma_small", keep, ssr_max, 0U, 0U, t_m1_start, now_ms(), false, 0U, false, -1, false, "");
+			return;
+		}
+	}
+	stage_base = (lowdma + MPSS_LOWDMA_STAGE_OFF + (uint64_t)PAGE_MASK) & ~(uint64_t)PAGE_MASK;
+	{
+		uint64_t lowdma_end = lowdma + ((uint64_t)lowdma_mb << 20);
+		if (lowdma_end > 0x100000000ULL ||
+		    stage_base + MPSS_STAGE_SPAN > lowdma_end ||
+		    lowdma_end <= lowdma + (4ULL << 20) + MPSS_RMTFS_MEM_SIZE + MPSS_RMTFS_TOP_GUARD) {
+			say("mpss-m1: ABORT: cannot carve rmtfs_mem from lowdma=0x%llx (%u MiB)\n",
+			    (unsigned long long)lowdma, lowdma_mb);
+			mpss_m1_sync_stats(NULL, "rmtfs_mem_oob", keep, ssr_max, 0U, 0U, t_m1_start, now_ms(), false, 0U, false, -1, false, "");
+			return;
+		}
+		rmtfs_pa = (lowdma_end - MPSS_RMTFS_MEM_SIZE - MPSS_RMTFS_TOP_GUARD) & ~(uint64_t)PAGE_MASK;
+		if (rmtfs_pa < lowdma + (4ULL << 20) ||
+		    m1_ranges_overlap(stage_base, MPSS_STAGE_SPAN, rmtfs_pa, MPSS_RMTFS_MEM_SIZE) ||
+		    rmtfs_pa + MPSS_RMTFS_MEM_SIZE >= 0x100000000ULL) {
+			say("mpss-m1: ABORT: rmtfs_pa=0x%llx invalid or overlaps staging\n", (unsigned long long)rmtfs_pa);
+			mpss_m1_sync_stats(NULL, "rmtfs_mem_oob", keep, ssr_max, 0U, 0U, t_m1_start, now_ms(), false, 0U, false, -1, false, "");
+			return;
+		}
+	}
+	if (!mpss_m1_memshare_carve_arena(lowdma, lowdma_mb, dadawifi, stage_base, rmtfs_pa,
+	    &memshare_pa, &memshare_sz)) {
+		say("mpss-m1: ABORT: cannot carve memshare arena (lowdma=0x%llx %u MiB dadawifi=%u rmtfs=0x%llx)\n",
+		    (unsigned long long)lowdma, lowdma_mb, dadawifi, (unsigned long long)rmtfs_pa);
+		mpss_m1_sync_stats(NULL, "memshare_oob", keep, ssr_max, 0U, 0U, t_m1_start, now_ms(), false, 0U, false, -1, false, "");
+		return;
+	}
+
+	ctx = kalloc_data(sizeof(*ctx), Z_WAITOK | Z_ZERO);
+	if (ctx == NULL) {
+		say("mpss-m1: ABORT: failed to allocate M1 context (%zu B)\n", sizeof(*ctx));
+		mpss_m1_sync_stats(NULL, "oom", keep, ssr_max, 0U, 0U, t_m1_start, now_ms(), false, 0U, false, -1, false, "");
+		return;
+	}
+	ctx->stage_base = stage_base;
+	ctx->qmi.dms_op_mode = -1;
+
+	/* Initialize LUN 4 modem_b/modem_a read-only FAT16 reader (subdirectories + VFAT LFN) */
+	if (hakios_tftp_modem_fat_init(&ctx->fat, part, sizeof(part)) != 0 ||
+	    (strcmp(part, "modem_b") != 0 && strcmp(part, "modem_a") != 0)) {
+		say("mpss-m1: ABORT: LUN 4 modem_b/modem_a FAT16 unavailable (part=\"%s\")\n", part);
+		mpss_m1_sync_stats(ctx, "no_fat16", keep, ssr_max, 0U, 0U, t_m1_start, now_ms(), false, 0U, false, -1, false, "");
+		kfree_data(ctx, sizeof(*ctx));
+		return;
+	}
+
+	/* Load M0 EFS read-only RAM shadow (if available; gracefully falls back to all-zero ephemeral RAM) */
+	{
+		int efs_rc = hakios_bb_efs_load();
+		efs_ready = hakios_bb_efs_ready();
+		say("mpss-m1:   EFS gate load rc=%d ready=%u (fs1=%llu fs2=%llu fsg=%llu fsc=%llu; ZERO LUN5 writes)\n",
+		    efs_rc, efs_ready ? 1U : 0U,
+		    (unsigned long long)(efs_ready ? hakios_bb_efs_size(HAKIOS_EFS_FS1) : 0ULL),
+		    (unsigned long long)(efs_ready ? hakios_bb_efs_size(HAKIOS_EFS_FS2) : 0ULL),
+		    (unsigned long long)(efs_ready ? hakios_bb_efs_size(HAKIOS_EFS_FSG) : 0ULL),
+		    (unsigned long long)(efs_ready ? hakios_bb_efs_size(HAKIOS_EFS_FSC) : 0ULL));
+	}
+
+	say("mpss-m1:   prechecks OK: lowdma=0x%llx(%uM,wifi=%u) stage=0x%llx memshare=0x%llx(%lluM) rmtfs=0x%llx(4M) fw=/dev/rufs_%s(ro)\n",
+	    (unsigned long long)lowdma, lowdma_mb, dadawifi, (unsigned long long)stage_base,
+	    (unsigned long long)memshare_pa, (unsigned long long)(memshare_sz >> 20),
+	    (unsigned long long)rmtfs_pa, part);
+
+	if (!mpss_iomap_open(&smem_map, smem_pa, smem_sz, VM_WIMG_WCOMB) ||
+	    !mpss_iomap_open(&tcsr_map, NX_TCSR_SMEM_LOCK_PHYS, NX_TCSR_LOCK_SIZE, VM_WIMG_IO) ||
+	    !mpss_iomap_open(&ipcc_map, ipcc_pa, NX_IPCC_SIZE, VM_WIMG_IO)) {
+		say("mpss-m1: ABORT: failed to map SMEM/TCSR/IPCC\n");
+		goto final_cleanup;
+	}
+	smem_va = smem_map.va;
+	tcsr_va = tcsr_map.va;
+	ipcc_va = ipcc_map.va;
+
+	/* Initial cold-boot guard: do not clobber a previously running MPSS unless mpss_probe_again=1 */
+	{
+		uint32_t prev_sz = 0U;
+		uint32_t prev_in = mpss_smem_find_item((const volatile uint8_t *)smem_va, smem_sz,
+		    ITEM_SMP2P_MPSS_IN, &prev_sz);
+		if (prev_in != 0U && allow_again == 0U) {
+			say("mpss-m1: ABORT: SMP2P item 435 already exists (+0x%x); set mpss_probe_again=1 to override\n",
+			    prev_in);
+			mpss_m1_sync_stats(ctx, "already_ran", keep, ssr_max, 0U, 0U, t_m1_start, now_ms(), efs_ready, 0U, false, -1, false, "");
+			goto final_cleanup;
+		}
+	}
+
+	/* Map & share 4 MiB rmtfs_mem (HLOS + MSS_MSA RW) once across the M1 lifecycle */
+	if (!mpss_iomap_open(&rmtfs_map, rmtfs_pa, (vm_size_t)MPSS_RMTFS_MEM_SIZE, VM_WIMG_WCOMB)) {
+		say("mpss-m1: ABORT: failed to map 4 MiB rmtfs_mem @ 0x%llx\n", (unsigned long long)rmtfs_pa);
+		goto final_cleanup;
+	}
+	io_zero_wcomb(rmtfs_map.va, (size_t)MPSS_RMTFS_MEM_SIZE);
+	dsb_sy();
+	{
+		static const uint32_t src_hlos[1] = { MPSS_VMID_HLOS };
+		static const uint32_t dst_shared[2] = { MPSS_VMID_HLOS, MPSS_VMID_MSS_MSA };
+		static const uint32_t perm_rw[2] = { MPSS_PERM_RW, MPSS_PERM_RW };
+		int32_t rrc = mpss_assign_mem_ex(stage_base, rmtfs_pa, MPSS_RMTFS_MEM_SIZE,
+		    src_hlos, 1U, dst_shared, perm_rw, 2U, "m1-rmtfs->hlos+mss");
+		if (rrc != 0) {
+			say("mpss-m1: ABORT: rmtfs_mem assign_mem failed (rc=%d)\n", rrc);
+			goto final_cleanup;
+		}
+		rmtfs_assigned = true;
+		ctx->rmtfs_va = rmtfs_map.va;
+		ctx->rmtfs_sz = (uint32_t)MPSS_RMTFS_MEM_SIZE;
+	}
+
+	/* Initialize all M1 APPS-side services */
+	{
+		struct hakios_tftp_ops tops = {
+			.ctx = ctx,
+			.send = m1_cb_tftp_tx,
+			.ro_read = m1_cb_tftp_ro_read,
+			.now_ms = m1_cb_now_ms,
+			.log = m1_cb_log,
+		};
+		struct mpss_m1_dhms_ops dops = {
+			.ctx = ctx,
+			.tx = m1_cb_qmi_tx,
+			.log = m1_cb_log,
+			.zero_slab = m1_cb_dhms_zero,
+			.assign_slab = m1_cb_dhms_assign,
+		};
+		struct mpss_m1_rmtfs_ops rops = {
+			.ctx = ctx,
+			.tx = m1_cb_qmi_tx,
+			.log = m1_cb_log,
+			.write_shared = m1_cb_rmtfs_wr_shared,
+			.zero_shared = m1_cb_rmtfs_zero_shared,
+			.read_shared = m1_cb_rmtfs_rd_shared,
+			.barrier = m1_cb_rmtfs_barrier,
+		};
+		hakios_tftp_init(&ctx->tftp, &tops);
+		mpss_m1_dhms_init(&ctx->dhms, &dops, memshare_pa, memshare_sz);
+		mpss_m1_rmtfs_init(&ctx->rmtfs, &rops, rmtfs_pa, (uint32_t)MPSS_RMTFS_MEM_SIZE,
+		    ctx->rmtfs_bounce, (uint32_t)sizeof(ctx->rmtfs_bounce));
+		mpss_m1_ssreq_init(&ctx->ssreq, m1_cb_qmi_tx, m1_cb_log, ctx);
+		mpss_m1_servreg_init(&ctx->servreg, m1_cb_qmi_tx, m1_cb_log, ctx);
+	}
+
+	/* Assign DSM1/DSM2 once and vote shared RF/clock rails once (shared rails NEVER unvoted) */
+	if (assign_en != 0U && !dsm_assigned) {
+		(void)mpss_assign_mem(stage_base, MPSS_DSM1_BASE, MPSS_DSM1_SIZE);
+		(void)mpss_assign_mem(stage_base, MPSS_DSM2_BASE, MPSS_DSM2_SIZE);
+		dsm_assigned = true;
+	}
+	if (!rails_voted) {
+		uint32_t acv_on = (1U << 30) | (1U << 29) | (1U << 14) | 1U;
+		(void)hakios_rpmh_write("ACV", acv_on);
+		if (rails_en != 0U) {
+			static const struct { const char *name; uint32_t mv, mode; } rf_rails[] = {
+				{ "ldof3", 1800, 7 }, { "ldof2", 1200, 7 }, { "smpd4", 876, 0 },
+				{ "smpf5", 876, 0 },  { "smpg3", 1860, 0 }, { "smpi7", 1312, 0 },
+				{ "clka1", 0, 0 },    { "clka3", 0, 0 },
+			};
+			uint32_t ok_rails = 0U;
+			for (unsigned i = 0U; i < sizeof(rf_rails) / sizeof(rf_rails[0]); i++) {
+				if (hakios_rpmh_regulator(rf_rails[i].name, rf_rails[i].mv, true, rf_rails[i].mode)) {
+					ok_rails++;
+				}
+			}
+			say("mpss-m1:   shared RF/clock rails voted: %u/%lu (kept across lifecycle)\n",
+			    ok_rails, (unsigned long)(sizeof(rf_rails) / sizeof(rf_rails[0])));
+		}
+		rails_voted = true;
+	}
+
+	/* ---- Bounded SSR boot / resident / recovery loop ---- */
+	for (uint32_t attempt = 0U; ; attempt++) {
+		uint8_t *bounce = NULL;
+		int32_t dtb_init = -1, dtb_setup = -1, dtb_auth = 0;
+		int32_t mod_init = -1, mod_setup = -1, mod_auth = 0;
+		int32_t shut_core = 0, shut_dtb = 0, ready_ms = -1;
+		uint32_t shut_retries = 0U, smp2p_in_off = 0U, smp2p_in_sz = 0U;
+		bool dtb_loaded = false, mod_loaded = false, aop_on = false;
+		bool fatal = false, crashed = false, ssctl_acked = false;
+		bool wait_restart_toggle = false, prev_rdone = false;
+		uint64_t t_boot = 0ULL;
+
+		if (__atomic_load_n(&mpss_m1_stop_req, __ATOMIC_ACQUIRE) != 0U) {
+			break;
+		}
+		crash_buf[0] = '\0';
+		handover_seen = false;
+		io_zero_wcomb(rmtfs_map.va, (size_t)MPSS_RMTFS_MEM_SIZE);
+		dsb_sy();
+
+		/* Reset per-boot QRTR/QMI/TFTP/RMTFS/SSREQ/Servreg sessions */
+		memset(&ctx->gl, 0, sizeof(ctx->gl));
+		memset(&ctx->qmi, 0, sizeof(ctx->qmi));
+		ctx->qmi.dms_op_mode = -1;
+		ctx->dms_last_poll_ms = 0ULL;
+		ctx->uim_post_online_sent = false;
+		ctx->ssreq.periph_restart_req = false;
+		mpss_m1_servreg_init(&ctx->servreg, m1_cb_qmi_tx, m1_cb_log, ctx);
+		mpss_m1_rmtfs_reset_handles(&ctx->rmtfs);
+		hakios_tftp_reset_sessions(&ctx->tftp);
+
+		/* Record previous SMP2P RESTART_DONE polarity before restart so stale FATAL/READY bits are ignored */
+		if (attempt > 0U) {
+			struct mpss_smp2p_item prev_w;
+			smp2p_in_off = mpss_smem_find_item((const volatile uint8_t *)smem_va, smem_sz,
+			    ITEM_SMP2P_MPSS_IN, &smp2p_in_sz);
+			if (smp2p_in_off != 0U && smp2p_in_sz >= sizeof(prev_w) &&
+			    smem_peek_ro((const volatile uint8_t *)smem_va, smem_sz, smp2p_in_off, &prev_w, sizeof(prev_w)) &&
+			    prev_w.magic == SMP2P_MAGIC) {
+				prev_rdone = (prev_w.flags & SMP2P_FLAG_RESTART_DONE) != 0U;
+				wait_restart_toggle = true;
+			}
+		}
+
+		/* Vote MPSS's own per-client RPMh proxy votes + AOP load_state=on */
+		proxy_held = mpss_m1_vote_proxy();
+		aop_on = hakios_aop_send("{class: image, res: load_state, name: modem, val: on}");
+		say("mpss-m1:   boot #%u: AOP load_state=on=%s\n", attempt, aop_on ? "OK" : "FAIL");
+
+		/* Prepare SMP2P out(428) on cold boot; re-enable IPCC client 2 on every boot */
+		hakios_mpss_state = 0;
+		if (smp2p_out_off == 0U) {
+			smp2p_out_off = mpss_smp2p_setup_out((volatile uint8_t *)smem_va, smem_sz, tcsr_va, ipcc_va);
+			if (smp2p_out_off == 0U) {
+				goto attempt_teardown;
+			}
+		} else {
+			wr32(ipcc_va + IPCC_REG_ENABLE, (IPCC_CLIENT_MPSS << 16) | IPCC_SIG_SMP2P);
+			wr32(ipcc_va + IPCC_REG_ENABLE, (IPCC_CLIENT_MPSS << 16) | IPCC_SIG_GLINK);
+			wr32(ipcc_va + IPCC_REG_SEND, (IPCC_CLIENT_MPSS << 16) | IPCC_SIG_SMP2P);
+		}
+
+		/* Stream & authenticate modem_dtb (PAS 0x26) then modem (PAS 4) */
+		bounce = kalloc_data(MPSS_L1_STREAM_CHUNK, Z_WAITOK);
+		if (bounce == NULL) {
+			goto attempt_teardown;
+		}
+		dtb_loaded = mpss_pas_load_stream("modem_dtb", MPSS_PAS_DTB, MPSS_PAS_ACTIVE_DTB,
+		    MPSS_DTB_BASE, MPSS_DTB_SIZE, stage_base + MPSS_STAGE_DTB_MDT_OFF, bounce, true,
+		    &dtb_init, &dtb_setup, &dtb_auth);
+		if (dtb_loaded) {
+			mod_loaded = mpss_pas_load_stream("modem", MPSS_PAS_CORE, MPSS_PAS_ACTIVE_CORE,
+			    MPSS_REGION_BASE, MPSS_REGION_SIZE, stage_base + MPSS_STAGE_MDT_OFF, bounce, true,
+			    &mod_init, &mod_setup, &mod_auth);
+		}
+		kfree_data(bounce, MPSS_L1_STREAM_CHUNK);
+		bounce = NULL;
+
+		if (!dtb_loaded || !mod_loaded) {
+			say("mpss-m1:   boot #%u PAS load/auth failed (dtb=%u/%d modem=%u/%d)\n",
+			    attempt, dtb_loaded ? 1U : 0U, dtb_auth, mod_loaded ? 1U : 0U, mod_auth);
+			goto attempt_teardown;
+		}
+
+		/* Wait for SMP2P READY (ignoring stale bits until RESTART_DONE toggles on SSR restarts) */
+		t_boot = now_ms();
+		uint32_t last_state = ~0U;
+		while (now_ms() - t_boot < MPSS_L2_READY_WAIT_MS &&
+		    __atomic_load_n(&mpss_m1_stop_req, __ATOMIC_ACQUIRE) == 0U) {
+			struct mpss_smp2p_item in_w;
+			uint32_t cur_state = 0U;
+
+			if (smp2p_in_off == 0U) {
+				smp2p_in_off = mpss_smem_find_item((const volatile uint8_t *)smem_va, smem_sz,
+				    ITEM_SMP2P_MPSS_IN, &smp2p_in_sz);
+			}
+			if (smp2p_in_off != 0U && smp2p_in_sz >= sizeof(in_w) &&
+			    smem_peek_ro((const volatile uint8_t *)smem_va, smem_sz, smp2p_in_off, &in_w, sizeof(in_w)) &&
+			    in_w.magic == SMP2P_MAGIC) {
+				bool cur_rdone = (in_w.flags & SMP2P_FLAG_RESTART_DONE) != 0U;
+				mpss_smp2p_handle_ack((volatile uint8_t *)smem_va, smem_sz, ipcc_va, smp2p_out_off,
+				    &in_w, &smp2p_agreed, &smp2p_racks, &smp2p_acked);
+				if (wait_restart_toggle) {
+					if (cur_rdone == prev_rdone) {
+						sleep_ms(10);
+						continue;
+					}
+					wait_restart_toggle = false;
+				}
+				int e = smp2p_find_entry(&in_w, "slave-kernel");
+				cur_state = (e >= 0) ? in_w.entry[e].value : 0U;
+			}
+			if (cur_state != last_state) {
+				say("mpss-m1:   +%llu ms SMP2P slave-kernel=0x%x%s%s%s\n",
+				    (unsigned long long)(now_ms() - t_boot), cur_state,
+				    (cur_state & SMP2P_BIT_READY) ? " READY" : "",
+				    (cur_state & SMP2P_BIT_HANDOVER) ? " HANDOVER" : "",
+				    (cur_state & SMP2P_BIT_FATAL) ? " FATAL" : "");
+				last_state = cur_state;
+			}
+			if ((cur_state & SMP2P_BIT_FATAL) != 0U) {
+				fatal = true;
+				mpss_read_crash_reason((const volatile uint8_t *)smem_va, smem_sz, crash_buf, sizeof(crash_buf));
+				say("mpss-m1:   MPSS FATAL during boot #%u: \"%s\"\n",
+				    attempt, crash_buf[0] ? crash_buf : "(empty)");
+				goto attempt_teardown;
+			}
+			if ((cur_state & SMP2P_BIT_READY) != 0U) {
+				ready_ms = (int32_t)(now_ms() - t_boot);
+				last_ready_ms = ready_ms;
+				/* Immediately hand IPCC client 2 draining to redwood_adsp.c doorbells() */
+				hakios_mpss_state = 1;
+				say("mpss-m1:   boot #%u MPSS READY in %d ms (hakios_mpss_state=1)\n", attempt, ready_ms);
+				if ((cur_state & SMP2P_BIT_HANDOVER) != 0U && proxy_held != 0U) {
+					handover_seen = true;
+					mpss_m1_drop_proxy(&proxy_held, "handover");
+				}
+				break;
+			}
+			sleep_ms(10);
+		}
+		if (ready_ms < 0) {
+			mpss_read_crash_reason((const volatile uint8_t *)smem_va, smem_sz, crash_buf, sizeof(crash_buf));
+			say("mpss-m1:   boot #%u MPSS READY timeout (crash=\"%s\")\n",
+			    attempt, crash_buf[0] ? crash_buf : "(none)");
+			goto attempt_teardown;
+		}
+
+		/* Establish GLINK ("IPCRTR") channel */
+		{
+			uint32_t cl = 0U, psz = 0U, desc_sz = 0U, tx_sz = 0U, rx_sz = 0U;
+			uint32_t part_off = smem_find_partition_ro((const volatile uint8_t *)smem_va, smem_sz,
+			    SMEM_HOST_APPS, SMEM_HOST_MPSS, &cl, &psz);
+			uint32_t desc = mpss_smem_find_item((const volatile uint8_t *)smem_va, smem_sz, ITEM_GLINK_DESC, &desc_sz);
+			uint32_t tx = mpss_smem_find_item((const volatile uint8_t *)smem_va, smem_sz, ITEM_GLINK_TX, &tx_sz);
+			uint32_t rx = 0U;
+
+			if (desc == 0U && part_off != 0U &&
+			    mpss_smem_alloc_item((volatile uint8_t *)smem_va, smem_sz, tcsr_va, part_off, ITEM_GLINK_DESC, 32U)) {
+				desc = mpss_smem_find_item((const volatile uint8_t *)smem_va, smem_sz, ITEM_GLINK_DESC, &desc_sz);
+				if (desc != 0U) {
+					for (uint32_t a = 0U; a < 32U; a += 4U) {
+						smem_wr32((volatile uint8_t *)smem_va, smem_sz, desc + a, 0U);
+					}
+				}
+			}
+			if (tx == 0U && part_off != 0U &&
+			    mpss_smem_alloc_item((volatile uint8_t *)smem_va, smem_sz, tcsr_va, part_off, ITEM_GLINK_TX, GLINK_FIFO_DEFAULT_SIZE)) {
+				tx = mpss_smem_find_item((const volatile uint8_t *)smem_va, smem_sz, ITEM_GLINK_TX, &tx_sz);
+			}
+			uint64_t t_rx0 = now_ms();
+			while (now_ms() - t_rx0 < 5000ULL && __atomic_load_n(&mpss_m1_stop_req, __ATOMIC_ACQUIRE) == 0U) {
+				rx = mpss_smem_find_item((const volatile uint8_t *)smem_va, smem_sz, ITEM_GLINK_RX, &rx_sz);
+				if (rx != 0U && rx_sz >= 1024U) {
+					break;
+				}
+				sleep_ms(10);
+			}
+			if (desc == 0U || desc_sz != 32U || tx == 0U || tx_sz < 1024U || rx == 0U || rx_sz < 1024U) {
+				say("mpss-m1:   GLINK items incomplete (desc=%u/%u tx=%u/%u rx=%u/%u)\n",
+				    desc, desc_sz, tx, tx_sz, rx, rx_sz);
+				crashed = true;
+				goto attempt_teardown;
+			}
+			smem_wr32((volatile uint8_t *)smem_va, smem_sz, desc + GLINK_OFF_OUR_HEAD, 0U);
+			smem_wr32((volatile uint8_t *)smem_va, smem_sz, desc + GLINK_OFF_THEIR_TAIL, 0U);
+			dsb_sy();
+
+			struct mpss_gl_ctx *glp = &ctx->gl;
+			struct mpss_qmi_sess *qmip = &ctx->qmi;
+			glp->smem = (volatile uint8_t *)smem_va;
+			glp->smem_sz = smem_sz;
+			glp->ipcc = ipcc_va;
+			glp->desc = desc;
+			glp->tx_off = tx;
+			glp->tx_sz = tx_sz;
+			glp->rx_off = rx;
+			glp->rx_sz = rx_sz;
+			glp->features = GLINK_FEAT_INTENT_REUSE;
+			glp->our_cid = 1U;
+			glp->up = true;
+			gl_say(glp, GL_CMD_VERSION, GLINK_VER_1, glp->features, NULL, 0U);
+
+			/* ---- Resident service event loop (no 15/20 s hard timeout when mpss_keep=1) ---- */
+			uint64_t t_sess = now_ms(), t_open = 0ULL;
+			uint64_t t_last_smp2p = t_sess, t_last_hb = t_sess, t_last_sync = t_sess;
+			uint64_t bounded_deadline = (keep == 0U) ? (t_sess + (uint64_t)timeout_s * 1000ULL) : 0ULL;
+
+			mpss_m1_sync_stats(ctx, "running", keep, ssr_max, ssr_crashes, ssr_restarts,
+			    t_m1_start, 0ULL, efs_ready, proxy_held, handover_seen, ready_ms, false, "");
+
+			while (__atomic_load_n(&mpss_m1_stop_req, __ATOMIC_ACQUIRE) == 0U && !glp->broken) {
+				uint64_t now = now_ms();
+				bool did_work = false;
+
+				if (keep == 0U && now >= bounded_deadline) {
+					say("mpss-m1:   bounded run complete (%u s, mpss_keep=0) -> orderly shutdown\n", timeout_s);
+					break;
+				}
+				gl_pump(glp);
+				if (glp->agreed && !glp->asked && glp->their_cid == 0U && now - t_sess > 2000ULL) {
+					char ch[8] = "IPCRTR";
+					gl_say(glp, GL_CMD_OPEN, (uint16_t)glp->our_cid, 7U, ch, sizeof(ch));
+					glp->asked = true;
+				}
+				if (glp->open && t_open == 0ULL) {
+					t_open = now;
+				}
+				while (glp->rx_head != NULL) {
+					struct mpss_gl_pkt *pkt = glp->rx_head;
+					glp->rx_head = pkt->next;
+					if (glp->rx_head == NULL) {
+						glp->rx_tail = NULL;
+					}
+					mpss_m1_qrtr_handle(ctx, pkt->data, pkt->len, t_boot);
+					kfree_data(pkt, sizeof(*pkt) + pkt->len);
+					did_work = true;
+				}
+				if (t_open != 0ULL && !qmip->hello_sent && qmip->hellos == 0U && now - t_open > 1000ULL) {
+					struct mpss_qrtr_ctrl hi = { .cmd = QRTR_PKT_HELLO };
+					if (qrtr_send(glp, QRTR_PKT_HELLO, QRTR_PORT_CTRL, QRTR_NODE_BCAST, QRTR_PORT_CTRL,
+					    &hi, (uint32_t)sizeof(hi)) == 0) {
+						qmip->hello_sent = true;
+						say("mpss-m1:   QRTR broadcast HELLO sent\n");
+					}
+					mpss_m1_announce_servers(ctx, QRTR_NODE_BCAST, false);
+				}
+
+				/* Retry any TFTP OACK/DATA/ACK/ERROR queued on GLINK EAGAIN */
+				bool tftp_pending = hakios_tftp_poll(&ctx->tftp);
+
+				/* Register SERVREG_NOTIF listener once MPSS svc=66 is discovered */
+				if (ctx->servreg.found && !ctx->servreg.reg_sent) {
+					(void)mpss_m1_servreg_register(&ctx->servreg, "msm/modem/root_pd");
+				}
+
+				/* Read-only DMS queries (initial MFR/MODEL/REV/OP_MODE + periodic OP_MODE poll ONLY) */
+				if (qmip->dms_found && !qmip->dms_sent) {
+					qmip->dms_sent = true;
+					qmip->dms_sent_ms = now;
+					ctx->dms_last_poll_ms = now;
+					say("mpss-m1:   sending read-only QMI DMS queries (0x21/22/23/2D) -> %u:%u\n",
+					    qmip->dms_node, qmip->dms_port);
+					qmi_send_empty_req(glp, QRTR_LOCAL_PORT_DMS, qmip->dms_node, qmip->dms_port, 1U, QMI_DMS_GET_MFR);
+					qmi_send_empty_req(glp, QRTR_LOCAL_PORT_DMS, qmip->dms_node, qmip->dms_port, 2U, QMI_DMS_GET_MODEL);
+					qmi_send_empty_req(glp, QRTR_LOCAL_PORT_DMS, qmip->dms_node, qmip->dms_port, 3U, QMI_DMS_GET_REV);
+					qmi_send_empty_req(glp, QRTR_LOCAL_PORT_DMS, qmip->dms_node, qmip->dms_port, 4U, QMI_DMS_GET_OP_MODE);
+				} else if (qmip->dms_found && qmip->dms_sent &&
+				    now - ctx->dms_last_poll_ms >= (uint64_t)dms_poll_s * 1000ULL) {
+					ctx->dms_last_poll_ms = now;
+					uint16_t ptxn = (uint16_t)(100U + (++ctx->dms_poll_txn & 0x0FFFU));
+					qmi_send_empty_req(glp, QRTR_LOCAL_PORT_DMS, qmip->dms_node, qmip->dms_port,
+					    ptxn, QMI_DMS_GET_OP_MODE);
+				}
+
+				/* Read-only UIM queries on discovery, plus one refresh after DMS reaches ONLINE (0) */
+				if (qmip->uim_found && !qmip->uim_sent) {
+					qmip->uim_sent = true;
+					qmip->uim_sent_ms = now;
+					qmi_send_empty_req(glp, QRTR_LOCAL_PORT_UIM, qmip->uim_node, qmip->uim_port, 10U, QMI_UIM_GET_SLOTS_STATUS);
+					qmi_send_empty_req(glp, QRTR_LOCAL_PORT_UIM, qmip->uim_node, qmip->uim_port, 11U, QMI_UIM_GET_CARD_STATUS);
+				} else if (qmip->uim_found && qmip->dms_op_mode == 0 && !ctx->uim_post_online_sent) {
+					ctx->uim_post_online_sent = true;
+					qmi_send_empty_req(glp, QRTR_LOCAL_PORT_UIM, qmip->uim_node, qmip->uim_port, 14U, QMI_UIM_GET_SLOTS_STATUS);
+					qmi_send_empty_req(glp, QRTR_LOCAL_PORT_UIM, qmip->uim_node, qmip->uim_port, 15U, QMI_UIM_GET_CARD_STATUS);
+					if (efs_ready) {
+						(void)mpss_m1_verify_efs("post-online");
+					}
+				}
+
+				/* SSREQ peripheral restart request -> break into SSR recovery */
+				if (ctx->ssreq.periph_restart_req) {
+					say("mpss-m1:   honoring SSREQ PERIPHERAL_RESTART -> entering SSR teardown\n");
+					crashed = true;
+					break;
+				}
+
+				/* Poll SMP2P every 100 ms for HANDOVER (drop proxy votes) and FATAL (SSR) */
+				if (now - t_last_smp2p >= 100ULL) {
+					struct mpss_smp2p_item in_w;
+					t_last_smp2p = now;
+					if (smp2p_in_off != 0U &&
+					    smem_peek_ro((const volatile uint8_t *)smem_va, smem_sz, smp2p_in_off, &in_w, sizeof(in_w)) &&
+					    in_w.magic == SMP2P_MAGIC) {
+						mpss_smp2p_handle_ack((volatile uint8_t *)smem_va, smem_sz, ipcc_va,
+						    smp2p_out_off, &in_w, &smp2p_agreed, &smp2p_racks, &smp2p_acked);
+						int e = smp2p_find_entry(&in_w, "slave-kernel");
+						if (e >= 0) {
+							uint32_t sv = in_w.entry[e].value;
+							if ((sv & SMP2P_BIT_FATAL) != 0U) {
+								fatal = true;
+								crashed = true;
+								mpss_read_crash_reason((const volatile uint8_t *)smem_va, smem_sz,
+								    crash_buf, sizeof(crash_buf));
+								say("mpss-m1:   MPSS FATAL during resident run (+%llu ms): \"%s\"\n",
+								    (unsigned long long)(now - t_sess),
+								    crash_buf[0] ? crash_buf : "(empty)");
+								break;
+							}
+							if ((sv & SMP2P_BIT_HANDOVER) != 0U && proxy_held != 0U) {
+								handover_seen = true;
+								mpss_m1_drop_proxy(&proxy_held, "handover");
+							}
+						}
+					}
+				}
+
+				/* Sync live sysctl every 1 s; print concise heartbeat every 30 s */
+				if (now - t_last_sync >= 1000ULL) {
+					t_last_sync = now;
+					mpss_m1_sync_stats(ctx, "running", keep, ssr_max, ssr_crashes, ssr_restarts,
+					    t_m1_start, 0ULL, efs_ready, proxy_held, handover_seen, ready_ms, fatal, crash_buf);
+				}
+				if (now - t_last_hb >= 30000ULL) {
+					t_last_hb = now;
+					say("mpss-m1:   heartbeat +%llus: op_mode=%d(%s) tftp(rrq=%u/%u wrq=%u/%u req=%u) dhms(slabs=%u used=%lluK) rmtfs(r=%u w=%u) servreg(st=0x%x ack=%u)\n",
+					    (unsigned long long)((now - t_m1_start) / 1000ULL),
+					    qmip->dms_op_mode, mpss_m1_dms_op_name(qmip->dms_op_mode),
+					    ctx->tftp.stats.rrq_cnt, ctx->tftp.stats.rrq_done,
+					    ctx->tftp.stats.wrq_cnt, ctx->tftp.stats.wrq_done,
+					    ctx->tftp.stats.requeue_cnt,
+					    ctx->dhms.active_slabs, (unsigned long long)(ctx->dhms.used_bytes >> 10),
+					    ctx->rmtfs.rd_ops, ctx->rmtfs.wr_ops,
+					    ctx->servreg.pd_state, ctx->servreg.ack_cnt);
+				}
+
+				if (did_work || tftp_pending || gl_rx_waiting(glp) >= sizeof(struct mpss_gl_msg)) {
+					sleep_ms(1);
+				} else {
+					sleep_ms(5);
+				}
+			}
+
+			if (glp->broken && !crashed) {
+				crashed = true;
+				mpss_read_crash_reason((const volatile uint8_t *)smem_va, smem_sz, crash_buf, sizeof(crash_buf));
+				say("mpss-m1:   GLINK broken -> triggering SSR teardown (crash=\"%s\")\n",
+				    crash_buf[0] ? crash_buf : "(none)");
+			}
+
+			/* Graceful SSCTL shutdown when stopping cleanly (skip on crash!) */
+			if (ready_ms >= 0 && !fatal && !crashed && glp->open && !glp->broken && qmip->ssctl_found) {
+				uint64_t t_ss = now_ms();
+				bool got_shut_ack = false;
+
+				qmip->ssctl_resp_rx = false;
+				qmip->ssctl_ind_rx = false;
+				qmi_send_empty_req(glp, QRTR_LOCAL_PORT_SSCTL, qmip->ssctl_node, qmip->ssctl_port,
+				    20U, QMI_SSCTL_SHUTDOWN_REQ);
+				while (now_ms() - t_ss < MPSS_SSCTL_WAIT_MS && !glp->broken) {
+					struct mpss_smp2p_item in_w;
+					gl_pump(glp);
+					while (glp->rx_head != NULL) {
+						struct mpss_gl_pkt *pkt = glp->rx_head;
+						glp->rx_head = pkt->next;
+						if (glp->rx_head == NULL) {
+							glp->rx_tail = NULL;
+						}
+						mpss_m1_qrtr_handle(ctx, pkt->data, pkt->len, t_boot);
+						kfree_data(pkt, sizeof(*pkt) + pkt->len);
+					}
+					if (smp2p_in_off != 0U &&
+					    smem_peek_ro((const volatile uint8_t *)smem_va, smem_sz, smp2p_in_off, &in_w, sizeof(in_w)) &&
+					    in_w.magic == SMP2P_MAGIC) {
+						int e = smp2p_find_entry(&in_w, "slave-kernel");
+						if (e >= 0) {
+							uint32_t sv = in_w.entry[e].value;
+							if ((sv & SMP2P_BIT_SHUTDOWN_ACK) != 0U) {
+								got_shut_ack = true;
+								break;
+							}
+							if ((sv & SMP2P_BIT_FATAL) != 0U) {
+								fatal = true;
+								break;
+							}
+						}
+					}
+					if (qmip->ssctl_ind_rx) {
+						break;
+					}
+					sleep_ms(5);
+				}
+				ssctl_acked = got_shut_ack || qmip->ssctl_ind_rx;
+				say("mpss-m1:   SSCTL graceful shutdown: %s (resp=%u ind=%u shut_ack=%u)\n",
+				    ssctl_acked ? "ACK" : "timeout",
+				    qmip->ssctl_resp_rx ? 1U : 0U, qmip->ssctl_ind_rx ? 1U : 0U,
+				    got_shut_ack ? 1U : 0U);
+				if (ssctl_acked) {
+					sleep_ms(50);
+				}
+			}
+			gl_cleanup(glp);
+		}
+
+		/* Fallback SMP2P stop when orderly shutdown did not receive SSCTL ACK */
+		if (ready_ms >= 0 && !fatal && !crashed && !ssctl_acked && smp2p_out_off != 0U) {
+			uint32_t val_off = smp2p_out_off + SMP2P_OFF_VALUE(0);
+			uint32_t prev_v = smem_rd32((const volatile uint8_t *)smem_va, smem_sz, val_off);
+			smem_wr32((volatile uint8_t *)smem_va, smem_sz, val_off, prev_v | SMP2P_BIT_STOP_REQ);
+			dsb_sy();
+			wr32(ipcc_va + IPCC_REG_SEND, (IPCC_CLIENT_MPSS << 16) | IPCC_SIG_SMP2P);
+			uint64_t t_stop = now_ms();
+			while (now_ms() - t_stop < 1500ULL) {
+				struct mpss_smp2p_item in_w;
+				if (smp2p_in_off != 0U &&
+				    smem_peek_ro((const volatile uint8_t *)smem_va, smem_sz, smp2p_in_off, &in_w, sizeof(in_w)) &&
+				    in_w.magic == SMP2P_MAGIC) {
+					int e = smp2p_find_entry(&in_w, "slave-kernel");
+					if (e >= 0 && (in_w.entry[e].value & (SMP2P_BIT_STOP_ACK | SMP2P_BIT_SHUTDOWN_ACK)) != 0U) {
+						break;
+					}
+				}
+				sleep_ms(10);
+			}
+			smem_wr32((volatile uint8_t *)smem_va, smem_sz, val_off, prev_v & ~SMP2P_BIT_STOP_REQ);
+			dsb_sy();
+			wr32(ipcc_va + IPCC_REG_SEND, (IPCC_CLIENT_MPSS << 16) | IPCC_SIG_SMP2P);
+		}
+
+attempt_teardown:
+		last_fatal = fatal;
+		gl_cleanup(&ctx->gl);
+		hakios_tftp_reset_sessions(&ctx->tftp);
+		mpss_m1_rmtfs_reset_handles(&ctx->rmtfs);
+
+		if ((__atomic_load_n(&mpss_pas_active_mask, __ATOMIC_ACQUIRE) & MPSS_PAS_ACTIVE_CORE) != 0U) {
+			shut_core = mpss_pas_shutdown_one("modem", MPSS_PAS_CORE, MPSS_PAS_ACTIVE_CORE,
+			    mod_loaded, &shut_retries);
+		}
+		if ((__atomic_load_n(&mpss_pas_active_mask, __ATOMIC_ACQUIRE) & MPSS_PAS_ACTIVE_DTB) != 0U) {
+			shut_dtb = mpss_pas_shutdown_one("modem_dtb", MPSS_PAS_DTB, MPSS_PAS_ACTIVE_DTB,
+			    false, NULL);
+		}
+		if (aop_on) {
+			(void)hakios_aop_send("{class: image, res: load_state, name: modem, val: off}");
+		}
+		mpss_m1_drop_proxy(&proxy_held, crashed ? "crash-teardown" : "shutdown");
+
+		/* Disable IPCC client 2 signals and let redwood_adsp.c drain any final doorbell */
+		wr32(ipcc_va + IPCC_REG_DISABLE, (IPCC_CLIENT_MPSS << 16) | IPCC_SIG_SMP2P);
+		wr32(ipcc_va + IPCC_REG_DISABLE, (IPCC_CLIENT_MPSS << 16) | IPCC_SIG_GLINK);
+		hakios_mpss_state = 1;
+		sleep_ms(30);
+		hakios_mpss_state = -1;
+
+		/* Bust TCSR SMEM hwspinlock #3 ONLY after MPSS is stopped if crashed MPSS still held it */
+		if (shut_core == 0 && tcsr_va != 0) {
+			lck_mtx_lock(&redwood_smem_alloc_lock);
+			uint32_t owner = rd32(tcsr_va);
+			if (owner == NX_TCSR_LOCK_OWNER_MPSS) {
+				wr32(tcsr_va, 0U);
+				dsb_sy();
+				say("mpss-m1:   busted stuck TCSR SMEM hwlock held by MPSS (owner=%u -> 0)\n", owner);
+			}
+			lck_mtx_unlock(&redwood_smem_alloc_lock);
+		}
+
+		/* Return all DHMS memshare slabs to HLOS once MPSS is cleanly stopped */
+		if (shut_core == 0 || !mod_loaded) {
+			uint32_t rel = mpss_m1_dhms_release_all(&ctx->dhms, true);
+			if (rel > 0U) {
+				say("mpss-m1:   dhms returned %u slab(s) to HLOS\n", rel);
+			}
+		}
+
+		if (crashed || fatal) {
+			ssr_crashes++;
+			bool can_restart = (ready_ms >= 0) && (shut_core == 0) && (shut_dtb == 0) &&
+			    (__atomic_load_n(&mpss_m1_stop_req, __ATOMIC_ACQUIRE) == 0U) &&
+			    (ssr_restarts < ssr_max);
+			say("mpss-m1:   SSR crash #%u handled (ready_ms=%d shut=%d/%d restarts=%u/%u -> %s)\n",
+			    ssr_crashes, ready_ms, shut_core, shut_dtb, ssr_restarts, ssr_max,
+			    can_restart ? "restarting" : "halted");
+			if (can_restart) {
+				ssr_restarts++;
+				mpss_m1_sync_stats(ctx, "ssr_restarting", keep, ssr_max, ssr_crashes, ssr_restarts,
+				    t_m1_start, 0ULL, efs_ready, 0U, false, ready_ms, fatal, crash_buf);
+				sleep_ms(500);
+				continue;
+			}
+		}
+		break;
+	}
+
+final_cleanup:
+	if (ctx != NULL) {
+		hakios_tftp_fini(&ctx->tftp);
+		hakios_fat16_fini(&ctx->fat);
+		mpss_m1_rmtfs_cleanup(&ctx->rmtfs);
+	}
+	if (rmtfs_map.raw_va != 0) {
+		if ((__atomic_load_n(&mpss_pas_active_mask, __ATOMIC_ACQUIRE) & MPSS_PAS_ACTIVE_CORE) == 0U) {
+			io_zero_wcomb(rmtfs_map.va, (size_t)MPSS_RMTFS_MEM_SIZE);
+			dsb_sy();
+		}
+		mpss_iomap_close(&rmtfs_map);
+	}
+	if (rmtfs_assigned &&
+	    (__atomic_load_n(&mpss_pas_active_mask, __ATOMIC_ACQUIRE) & MPSS_PAS_ACTIVE_CORE) == 0U) {
+		static const uint32_t src_shared[2] = { MPSS_VMID_HLOS, MPSS_VMID_MSS_MSA };
+		static const uint32_t dst_hlos[1] = { MPSS_VMID_HLOS };
+		static const uint32_t perm_rw[1] = { MPSS_PERM_RW };
+		(void)mpss_assign_mem_ex(stage_base, rmtfs_pa, MPSS_RMTFS_MEM_SIZE,
+		    src_shared, 2U, dst_hlos, perm_rw, 1U, "m1-rmtfs->hlos");
+	}
+	mpss_iomap_close(&ipcc_map);
+	mpss_iomap_close(&tcsr_map);
+	mpss_iomap_close(&smem_map);
+
+	(void)mpss_m1_verify_efs("shutdown");
+	const char *final_st = (last_fatal && ssr_restarts >= ssr_max) ? "ssr_exhausted" :
+	    ((ctx != NULL && ctx->qmi.dms_op_mode == 0) ? "m1_online_stopped" : "m1_stopped");
+	mpss_m1_sync_stats(ctx, final_st, keep, ssr_max, ssr_crashes, ssr_restarts,
+	    t_m1_start, now_ms(), efs_ready, proxy_held, handover_seen, last_ready_ms, last_fatal, crash_buf);
+
+	if (ctx != NULL) {
+		kfree_data(ctx, sizeof(*ctx));
+	}
+	say("mpss-m1: === END M1 RESIDENT MPSS MODE (state=%s, efs_verify_rc=%d, shared rails untouched) ===\n",
+	    final_st, m1_stats.efs_verify_rc);
+}
+
 /* ---- Background survey / probe thread ---- */
 
 static void
@@ -4242,11 +7367,15 @@ mpss_l1_thread(__unused void *param, __unused wait_result_t w)
 	strlcpy(l1_stats.state, "waiting", sizeof(l1_stats.state));
 	l2_stats.mode = mode;
 	strlcpy(l2_stats.state, "waiting", sizeof(l2_stats.state));
+	if (mode == 5U) {
+		strlcpy(m1_stats.state, "waiting", sizeof(m1_stats.state));
+	}
 	lck_mtx_unlock(&modem_l1_lock);
 
-	say("mpss-l1: scheduled MPSS probe mode=%u for %s in %u s (zero LUN5/EFS access%s)\n",
+	say("mpss-l1: scheduled MPSS probe mode=%u for %s in %u s (%s)\n",
 	    mode, dev != NULL ? dev : "sm8750", delay_s,
-	    mode == 1U ? ", 100% zero hw writes" : "");
+	    mode == 1U ? "zero LUN5/EFS access, 100% zero hw writes" :
+	    (mode == 5U ? "M1 resident, zero LUN5 writes" : "zero LUN5/EFS access"));
 	if (delay_s > 0) {
 		delay_for_interval(delay_s * 1000U, NSEC_PER_MSEC);
 	}
@@ -4271,6 +7400,12 @@ mpss_l1_thread(__unused void *param, __unused wait_result_t w)
 		lck_mtx_unlock(&modem_l1_lock);
 
 		say("mpss-l1: === END L1 READ-ONLY MPSS SURVEY (state=%s) ===\n", final_state);
+	} else if (mode == 5U) {
+		lck_mtx_lock(&modem_l1_lock);
+		strlcpy(l2_stats.state, "m1_running", sizeof(l2_stats.state));
+		strlcpy(m1_stats.state, "starting", sizeof(m1_stats.state));
+		lck_mtx_unlock(&modem_l1_lock);
+		mpss_m1_run(soc);
 	} else {
 		lck_mtx_lock(&modem_l1_lock);
 		strlcpy(l2_stats.state, "running", sizeof(l2_stats.state));
@@ -4289,8 +7424,8 @@ hakios_nx789j_modem_init(void)
 	if (!PE_parse_boot_argn("mpss_probe", &mode, sizeof(mode)) || mode == 0) {
 		return;
 	}
-	if (mode > 4U) {
-		say("mpss-l1: refusing mpss_probe=%u (allowed: 1=L1 ro, 2=L2-A PAS preflight, 3=L2-B boot+QMI, 4=L3a pd-mapper+RAM-rmtfs+DMS/UIM)\n", mode);
+	if (mode > 5U) {
+		say("mpss-l1: refusing mpss_probe=%u (allowed: 1=L1 ro, 2=L2-A PAS preflight, 3=L2-B boot+QMI, 4=L3a pd-mapper+RAM-rmtfs+DMS/UIM, 5=M1 resident+TFTP+DHMS+EFS-RAM+SSR)\n", mode);
 		return;
 	}
 	if (!hakios_soc_is_sm8750()) {
@@ -4305,3 +7440,5 @@ hakios_nx789j_modem_init(void)
 	}
 	thread_deallocate(thread);
 }
+
+#endif /* !HAKIOS_MODEM_M1_HOST_TEST */
