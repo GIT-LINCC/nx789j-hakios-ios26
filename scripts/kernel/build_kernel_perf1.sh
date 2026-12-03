@@ -590,7 +590,7 @@ PY
 
 TEST_FAIL=0
 if [ "$SKIP_TESTS" -eq 0 ]; then
-  echo "=== [6/7] Running ALL 9 Host ASan+UBSan Suites (7 Kernel + 2 GPU T6/M3+) ==="
+  echo "=== [6/7] Running ALL 10 Host ASan+UBSan Suites (7 Kernel + 3 GPU T6/M3+/G4) ==="
   HOST_TEST_PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
   for suite_rel in \
     scripts/kernel/test_sysopt_host.py \
@@ -601,7 +601,8 @@ if [ "$SKIP_TESTS" -eq 0 ]; then
     scripts/kernel/test_fb_m2_t132v5_host.py \
     scripts/kernel/test_fan_t129_host.py \
     scripts/gpu2/test_turnip_redwood_g1_host.py \
-    scripts/gpu2/test_metal_plugin_g1_host.py; do
+    scripts/gpu2/test_metal_plugin_g1_host.py \
+    scripts/gpu2/test_gpu_g4_host.py; do
     suite="$(basename "$suite_rel")"
     echo "--- Running $suite ---"
     if ! env -u HOST_CC -u CC PATH="$HOST_TEST_PATH" python3 "$SYNC/$suite_rel"; then

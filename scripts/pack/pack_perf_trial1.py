@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline full-stack packager for NX789J perf-trial1 (Wave-1 + Wave-2 + GPU Phase G1/G2-Deep).
+"""Offline full-stack packager for NX789J perf-trial1 rev3 (Wave-1 + Wave-2 + Wave-3 + GPU Phase G1/G2/G4 gpu3).
 
 Runs from Windows host, driving isolated xiaoxin:/root/hakios-nx789j-sysopt/pack_perf1 over
 UTF-8 LF stdin pipe (NEVER writes to /root/hakios-nx789j, -bb, or -gpu; NEVER touches COM7/ADB/device).
@@ -8,7 +8,7 @@ Inputs (all read-only):
   - xiaoxin:/root/hakios-nx789j-sysopt/build/out/mach.development.bcm2837
   - xiaoxin:/root/hakios-nx789j/out/loader-nx789j.efi (t153 verified loader)
   - xiaoxin:/root/hakios-nx789j/tmp_test/stage2_trial153_root (t153 rootfs base)
-  - xiaoxin:/root/hakios-nx789j-gpu/out/{libvulkan_freedreno_gpu2.dylib, RedwoodMetal_gpu2}
+  - xiaoxin:/root/hakios-nx789j-gpu/out/{libvulkan_freedreno_gpu3.dylib, RedwoodMetal_gpu3}
   - Windows M:\\unixnu-artifacts\\nx789j-21H461\\phase5-trials\\device-backup-20261116\\vendor_boot_a.img
   - Windows L:\\hakios-artifacts\\nx789j\\stage2\\trial-153-input\\boot.img (golden boot.img)
 
@@ -36,8 +36,8 @@ DEFAULT_OUT_DIR = Path(r"L:\hakios-artifacts\nx789j\perf\perf-trial1")
 STOCK_VENDOR_BOOT = Path(r"M:\unixnu-artifacts\nx789j-21H461\phase5-trials\device-backup-20261116\vendor_boot_a.img")
 GOLDEN_BOOT_IMG = Path(r"L:\hakios-artifacts\nx789j\stage2\trial-153-input\boot.img")
 GOLDEN_BOOT_SHA = "8cef96720c98a24ca4793a82536fd818033ebb7799c5707269b3fbbfb3bf2038"
-EXPECTED_TURNIP_GPU2_SHA = "b46f8c2e43e4558935adb70153f8cdd2e24965afa9210d609ae5a71bc7216911"
-EXPECTED_METAL_GPU2_SHA = "a8debbb9aa4100a957844a48bb78cac64fc3f226c424f82797e43e8845e343d2"
+EXPECTED_TURNIP_GPU3_SHA = "1dcf11225ba7bce4f6cb272dc7405519de7ed13235a146db68259c8bcf349f71"
+EXPECTED_METAL_GPU3_SHA = "7c7042e258347ad2cc85d95685d44caeaa99e9b773f012faf2621bd25bc19514"
 VENDOR_BOOT_BYTES = 100_663_296
 LOADER_CMDLINE_MARGIN = 84
 BOOT_LINE_MAX_EFFECTIVE = 1023
@@ -101,8 +101,8 @@ for req in \
   "$RO_BASE/out/loader-nx789j.efi" \
   "$RO_BASE/tmp_test/stage2_trial153_root" \
   "$RO_BASE/tmp_test/trial-153-out/cmdline.txt" \
-  "$RO_GPU_OUT/libvulkan_freedreno_gpu2.dylib" \
-  "$RO_GPU_OUT/RedwoodMetal_gpu2" \
+  "$RO_GPU_OUT/libvulkan_freedreno_gpu3.dylib" \
+  "$RO_GPU_OUT/RedwoodMetal_gpu3" \
   "$SYNC/userland/init.c" \
   "$SYNC/scripts/pack/sysopt_rootfs_patch.py"; do
   test -e "$req" || {{ echo "MISSING: $req" >&2; exit 1; }}
@@ -124,13 +124,13 @@ $INIT_CC -I"$LIBMINI" -Werror -Wno-unused-function -Wno-unused-parameter $INIT_L
 "$RO_BASE/host-bin/codesign" -dv "$PACK/init_perf1" 2>&1
 file "$PACK/init_perf1" | grep -q "arm64e (caps: PAC00)"
 
-echo "=== [3/6] Staging stage2_trial153_root (RO copy) + Wave-1 init + Wave-2 plist opt + GPU G2-Deep (gpu2) PAC00 ==="
+echo "=== [3/6] Staging stage2_trial153_root (RO copy) + Wave-1 init + Wave-2/3 plist opt + GPU Phase G4 (gpu3) PAC00 ==="
 cp -a "$RO_BASE/tmp_test/stage2_trial153_root" "$STAGE"
 
 # 3a. Wave-1 init
 install -m 0755 "$PACK/init_perf1" "$STAGE/sbin/init"
 
-# 3b. Wave-2 LaunchDaemons (bluetoothd on-demand + 8GB Jetsam V53)
+# 3b. Wave-2/3 LaunchDaemons (bluetoothd on-demand + 8GB Jetsam V53 incl. MapKit Daemon)
 python3 "$SYNC/scripts/pack/sysopt_rootfs_patch.py" \
   --launch-daemons-dir "$STAGE/LaunchDaemons" \
   --bt-mode on-demand > "$PACK/sysopt_rootfs_patch_report.json"
@@ -138,11 +138,11 @@ python3 "$SYNC/scripts/pack/sysopt_rootfs_patch.py" \
   --launch-daemons-dir "$STAGE/LaunchDaemons" \
   --verify-only > /dev/null
 
-# 3c. GPU Phase G2-Deep (T6a/T6b + M3+) PAC00 artifacts (read-only copy from /root/hakios-nx789j-gpu/out)
-TURNIP_SRC="$RO_GPU_OUT/libvulkan_freedreno_gpu2.dylib"
-METAL_SRC="$RO_GPU_OUT/RedwoodMetal_gpu2"
-test "$(sha256sum "$TURNIP_SRC" | awk '{{print $1}}')" = "{EXPECTED_TURNIP_GPU2_SHA}"
-test "$(sha256sum "$METAL_SRC" | awk '{{print $1}}')" = "{EXPECTED_METAL_GPU2_SHA}"
+# 3c. GPU Phase G4 (T7a/T7c-T7g + M4a/M4b) PAC00 artifacts (read-only copy from /root/hakios-nx789j-gpu/out)
+TURNIP_SRC="$RO_GPU_OUT/libvulkan_freedreno_gpu3.dylib"
+METAL_SRC="$RO_GPU_OUT/RedwoodMetal_gpu3"
+test "$(sha256sum "$TURNIP_SRC" | awk '{{print $1}}')" = "{EXPECTED_TURNIP_GPU3_SHA}"
+test "$(sha256sum "$METAL_SRC" | awk '{{print $1}}')" = "{EXPECTED_METAL_GPU3_SHA}"
 file "$TURNIP_SRC" | grep -q "arm64e (caps: PAC00)"
 file "$METAL_SRC" | grep -q "arm64e (caps: PAC00)"
 "$RO_BASE/host-bin/codesign" -dv "$TURNIP_SRC" 2>&1
@@ -150,7 +150,7 @@ file "$METAL_SRC" | grep -q "arm64e (caps: PAC00)"
 install -m 0755 "$TURNIP_SRC" "$STAGE/lib/RedwoodMetal.bundle/libvulkan_freedreno.dylib"
 install -m 0755 "$METAL_SRC" "$STAGE/lib/RedwoodMetal.bundle/RedwoodMetal"
 test -L "$STAGE/share/gpu2/libvulkan_freedreno.dylib"
-echo "  Overlay complete (init + bluetoothd/Jetsam V53 + Turnip T6a/T6b & RedwoodMetal M3+ gpu2 PAC00)"
+echo "  Overlay complete (init + bluetoothd/Jetsam V53 W3-7 + Turnip T7a/c-g & RedwoodMetal M4a/b gpu3 PAC00)"
 
 echo "=== [4/6] Packing root-perf1.apfs + apfsck -cw + isolated apfs-tool census (built from OUR Wave-2 apfs_lib.c!) ==="
 APFS_TOOLS_RO="$RO_BASE/repo/userland/tools/apfs"
@@ -284,10 +284,10 @@ meta = {{
     "loader_bytes": loader.stat().st_size,
     "init_sha": sha(pack / "init_perf1"),
     "init_bytes": (pack / "init_perf1").stat().st_size,
-    "turnip_gpu2_sha": sha(gpu_out / "libvulkan_freedreno_gpu2.dylib"),
-    "turnip_gpu2_bytes": (gpu_out / "libvulkan_freedreno_gpu2.dylib").stat().st_size,
-    "metal_gpu2_sha": sha(gpu_out / "RedwoodMetal_gpu2"),
-    "metal_gpu2_bytes": (gpu_out / "RedwoodMetal_gpu2").stat().st_size,
+    "turnip_gpu3_sha": sha(gpu_out / "libvulkan_freedreno_gpu3.dylib"),
+    "turnip_gpu3_bytes": (gpu_out / "libvulkan_freedreno_gpu3.dylib").stat().st_size,
+    "metal_gpu3_sha": sha(gpu_out / "RedwoodMetal_gpu3"),
+    "metal_gpu3_bytes": (gpu_out / "RedwoodMetal_gpu3").stat().st_size,
     "ramdisk_sha": sha(pack / "root-perf1.apfs"),
     "ramdisk_bytes": (pack / "root-perf1.apfs").stat().st_size,
     "payload_sha": sha(pack / "nx789j-stage2-dsu-payload.bin"),
@@ -387,12 +387,17 @@ def main(argv: list[str] | None = None) -> int:
     git_rev = subprocess.check_output(["git", "-C", str(REPO), "rev-parse", "HEAD"], text=True).strip()
     manifest = {
         "trial": "perf-trial1",
+        "revision": "rev3",
         "purpose": (
-            "Full-stack NX789J iOS 26.6.2 performance image (rev2): sys-optimizer Wave-1 (PSCI C4 idle, "
+            "Full-stack NX789J iOS 26.6.2 performance image (rev3): sys-optimizer Wave-1 (PSCI C4 idle, "
             "Oryon CPU profiles, TSENS fan coupling, NT scanout+RT prio, quiet Wi-Fi/touch, fast init) + "
             "Wave-2 (bluetoothd on-demand zero-respawn, 8GB Jetsam V53 4.5GB game + cam3ad 256MB, "
             "RO APFS 0-udiv Fletcher-64 / 4096 cache / 256KB UFS / 6-thread pool) + "
-            "gpu-tuner Phase G1+G2/G3 (K1-K6 kernel + Turnip T6a/T6b gpu2 + AdrenoMetal M3+ gpu2 PAC00)."
+            "Wave-3 (Oryon 6+2 single-pset Prime-aware scheduler + hw.nx789j_prime_bias, RedMagic fan "
+            "init/quiesce wiring, governor dark-compute snap + boost floor + telemetry fix, 120Hz adaptive "
+            "fb stale-wait, dark Wi-Fi 60s scan coalesce / 32ms idle / touch 12-200ms / buttons 100ms, "
+            "VM 64KiB APFS-aligned preheat, MapKit Daemon Jetsam) + "
+            "gpu-tuner Phase G1-G4 (K1-K6 kernel + Turnip T7a/T7c-T7g gpu3 + AdrenoMetal M4a/M4b gpu3 PAC00)."
         ),
         "git_branch": "opt/perf-trial1",
         "git_commit": git_rev,
@@ -405,10 +410,10 @@ def main(argv: list[str] | None = None) -> int:
         "loader_bytes": rmeta["loader_bytes"],
         "init_sha": rmeta["init_sha"],
         "init_bytes": rmeta["init_bytes"],
-        "turnip_gpu2_sha": rmeta["turnip_gpu2_sha"],
-        "turnip_gpu2_bytes": rmeta["turnip_gpu2_bytes"],
-        "metal_gpu2_sha": rmeta["metal_gpu2_sha"],
-        "metal_gpu2_bytes": rmeta["metal_gpu2_bytes"],
+        "turnip_gpu3_sha": rmeta["turnip_gpu3_sha"],
+        "turnip_gpu3_bytes": rmeta["turnip_gpu3_bytes"],
+        "metal_gpu3_sha": rmeta["metal_gpu3_sha"],
+        "metal_gpu3_bytes": rmeta["metal_gpu3_bytes"],
         "ramdisk_sha": rmeta["ramdisk_sha"],
         "ramdisk_bytes": rmeta["ramdisk_bytes"],
         "payload_sha": rmeta["payload_sha"],
