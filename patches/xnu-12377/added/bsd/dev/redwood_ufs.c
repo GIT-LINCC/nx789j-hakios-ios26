@@ -51,6 +51,7 @@
 #include <sys/sysctl.h>
 #include <sys/uio.h>
 #include <sys/redwood_input.h>
+#include <sys/hakios_bb_efs.h>
 #include <libkern/crc.h>
 #include <vm/memory_types.h>
 #include "redwood_ufshc.h"
@@ -66,8 +67,12 @@ extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);   /* osfmk/arm
 #define BLOCK_MAX_PARTS    160
 #define BLOCK_MAX_UNITS    16
 #define BLOCK_PART_UNIT    1u                          /* a whole logical unit, not a partition */
-#define BLOCK_OP_READ      0u
-#define BLOCK_OP_WRITE     1u
+#define BLOCK_OP_READ          0u
+#define BLOCK_OP_WRITE         1u
+#define BLOCK_OP_UNMAP         2u
+#define BLOCK_OP_FORMAT        3u
+#define BLOCK_OP_WRITE_BUFFER  4u
+#define BLOCK_OP_FLUSH         5u
 
 /*
  * Where a write may go, and nowhere else: darwin, the port's own 20 GiB at the end of logical
@@ -366,6 +371,44 @@ SYSCTL_PROC(_kern_redwood, OID_AUTO, var_busy, CTLTYPE_INT | CTLFLAG_RW | CTLFLA
     ufs_sysctl_var_busy, "I", "the claim a writer of /dev/rufs_darwin must hold: 1 takes it, 0 gives it back");
 
 /*
+ * Unified baseband EFS / Slot B hardware safety gate (always armed, independent of bb_efs boot-arg).
+ * Copies volatile shared-page metadata onto the stack before evaluation to avoid TOCTOU.
+ */
+static int
+ufs_efs_gate_part(uint32_t part, enum hakios_bb_efs_op op, uint64_t lba, uint64_t count, const char *caller)
+{
+	struct hakios_efs_gate_target t;
+	volatile struct loader_block_part *p;
+	char pname[36];
+	uint8_t lun;
+
+	if (op == HAKIOS_UFS_OP_READ) {
+		return 0;
+	}
+	if (ufs_page == NULL || part >= ufs_parts) {
+		return hakios_bb_efs_gate_check(NULL, op, caller);
+	}
+	p = &ufs_page->part[part];
+	for (unsigned k = 0; k < sizeof(pname) - 1u; k++) {
+		pname[k] = p->name[k];
+		if (pname[k] == '\0') {
+			break;
+		}
+	}
+	pname[sizeof(pname) - 1u] = '\0';
+	lun = (p->lun != 0xffu) ? p->lun : ufs_lun[part];
+	t.lun = lun;
+	t.unit = p->unit;
+	t.name = pname;
+	t.type_guid = NULL;
+	t.unique_guid = NULL;
+	t.start_lba = p->start_lba;
+	t.lba = lba;
+	t.count = count;
+	return hakios_bb_efs_gate_check(&t, op, caller);
+}
+
+/*
  * Native blocks [lba, lba + count) of partition part, one request of at most the buffer's size:
  * read into dst, or, with src, written from there. Called with ufs_lock held.
  */
@@ -376,6 +419,17 @@ ufs_request(uint32_t op, uint32_t part, uint64_t lba, uint64_t count, uint8_t *d
 	uint32_t seq = ++ufs_seq;
 	int64_t status;
 
+	if (op != BLOCK_OP_READ) {
+		int gate_err = ufs_efs_gate_part(part, (enum hakios_bb_efs_op)op, lba, count, "ufs_request");
+		if (gate_err != 0) {
+			ufs_write_refused++;
+			return gate_err;
+		}
+		if (op != BLOCK_OP_WRITE) {
+			ufs_write_refused++;
+			return EPERM;
+		}
+	}
 	if (ufs_dead || ufs_closing) {
 		return EIO;
 	}
@@ -647,6 +701,14 @@ ufs_write(uint32_t part, uint64_t offset, const uint8_t *src, uint64_t len)
 	uint64_t nbs, per, part_bytes, lba, blk_count;
 	int error = 0;
 
+	if (ufs_ready && part < ufs_parts) {
+		int gate_err = ufs_efs_gate_part(part, HAKIOS_UFS_OP_WRITE,
+		    offset / 4096ULL, len / 4096ULL, "ufs_write");
+		if (gate_err != 0) {
+			ufs_write_refused++;
+			return gate_err;
+		}
+	}
 	if (!ufs_ready || ufs_write_part < 0 || part != (uint32_t)ufs_write_part ||
 	    ufs_write_first_lba >= ufs_write_end_lba) {
 		ufs_write_refused++;
@@ -781,6 +843,11 @@ ufs_var_write_mailbox(uint64_t offset, const uint8_t *src, uint64_t len)
 	if (!ufs_ready || !ufs_var_ready || ufs_write_part < 0) {
 		return ENXIO;
 	}
+	if (ufs_efs_gate_part((uint32_t)ufs_write_part, HAKIOS_UFS_OP_WRITE,
+	    UFS_NX_VAR_FIRST + (offset / nbs), len / nbs, "ufs_var_write_mailbox") != 0) {
+		os_atomic_inc(&ufs_write_refused, relaxed);
+		return EPERM;
+	}
 	if (!ufs_var_write_span_ok(offset, len)) {
 		os_atomic_inc(&ufs_write_refused, relaxed);
 		return (offset >= UFS_NX_VAR_BYTES || len > UFS_NX_VAR_BYTES - offset) ? EROFS : EINVAL;
@@ -840,6 +907,11 @@ ufs_var_write(uint64_t offset, const uint8_t *src, uint64_t len)
 	if (!ufs_ready || !ufs_var_ready || ufs_write_part < 0) {
 		return ENXIO;
 	}
+	if (ufs_efs_gate_part((uint32_t)ufs_write_part, HAKIOS_UFS_OP_WRITE,
+	    UFS_NX_VAR_FIRST + (offset / 4096ULL), len / 4096ULL, "ufs_var_write") != 0) {
+		os_atomic_inc(&ufs_write_refused, relaxed);
+		return EPERM;
+	}
 	if (len == 0 || (offset % 4096ULL) != 0 || (len % 4096ULL) != 0) {
 		return EINVAL;
 	}
@@ -879,6 +951,11 @@ ufs_var_sync(void)
 	if (!ufs_ready || !ufs_var_ready || ufs_write_part < 0) {
 		return ENXIO;
 	}
+	if (ufs_efs_gate_part((uint32_t)ufs_write_part, HAKIOS_UFS_OP_FLUSH,
+	    UFS_NX_VAR_FIRST, 0, "ufs_var_sync") != 0) {
+		os_atomic_inc(&ufs_write_refused, relaxed);
+		return EPERM;
+	}
 	if (ufs_native_on && ufshc_write_armed()) {
 		error = ufshc_sync(0);
 		if (error == ENXIO && ufs_write_busy) {
@@ -910,9 +987,19 @@ ufs_open(dev_t dev, int flags, __unused int devtype, __unused proc_t p)
 		return 0;               /* /dev/ufs_var: bounded [14, 19.5 GiB) allows read & write */
 	}
 	if (part >= ufs_parts || (ufs_page->part[part].flags & BLOCK_PART_UNIT)) {
+		if (part < ufs_parts && (flags & FWRITE)) {
+			int gate_err = ufs_efs_gate_part(part, HAKIOS_UFS_OP_WRITE, 0, 0, "ufs_open");
+			if (gate_err != 0) {
+				return gate_err;
+			}
+		}
 		return ENXIO;
 	}
 	if (flags & FWRITE) {
+		int gate_err = ufs_efs_gate_part(part, HAKIOS_UFS_OP_WRITE, 0, 0, "ufs_open");
+		if (gate_err != 0) {
+			return gate_err;
+		}
 		return EROFS;           /* all GPT block devices (/dev/ufs_unixnu, ...) remain permanently EROFS */
 	}
 	return 0;
@@ -926,6 +1013,12 @@ ufs_copen(dev_t dev, int flags, int devtype, proc_t p)
 
 	if (part == UFS_VAR_MINOR) {
 		return ufs_open(dev, flags, devtype, p);
+	}
+	if ((flags & FWRITE) && part < ufs_parts) {
+		int gate_err = ufs_efs_gate_part(part, HAKIOS_UFS_OP_WRITE, 0, 0, "ufs_copen");
+		if (gate_err != 0) {
+			return gate_err;
+		}
 	}
 	if ((flags & FWRITE) && ufs_write_part >= 0 && part == (uint32_t)ufs_write_part) {
 		flags &= ~FWRITE;
@@ -1048,7 +1141,10 @@ ufs_strategy(buf_t bp)
 		return;
 	}
 	if (!(buf_flags(bp) & B_READ)) {
-		buf_seterror(bp, EROFS);         /* /dev/ufs_unixnu and all GPT block devices NEVER write */
+		int gate_err = ufs_efs_gate_part(part, HAKIOS_UFS_OP_WRITE,
+		    buf_blkno(bp) >= 0 ? (uint64_t)buf_blkno(bp) : 0ULL,
+		    (uint64_t)buf_count(bp) / 4096ULL, "ufs_strategy");
+		buf_seterror(bp, gate_err != 0 ? gate_err : EROFS); /* /dev/ufs_unixnu and all GPT block devices NEVER write */
 		buf_biodone(bp);
 		return;
 	}
@@ -1124,6 +1220,16 @@ ufs_ioctl(dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __unused proc
 		case DKIOCSYNCHRONIZECACHE:
 		case DKIOCSYNCHRONIZE:
 			return ufs_var_sync();
+		case DKIOCUNMAP: {
+			int gate_err = ufs_efs_gate_part((uint32_t)ufs_write_part, HAKIOS_UFS_OP_UNMAP,
+			    0, 0, "ufs_ioctl_var");
+			return gate_err != 0 ? gate_err : ENOTTY;
+		}
+		case DKIOCFORMAT: {
+			int gate_err = ufs_efs_gate_part((uint32_t)ufs_write_part, HAKIOS_UFS_OP_FORMAT,
+			    0, 0, "ufs_ioctl_var");
+			return gate_err != 0 ? gate_err : ENOTTY;
+		}
 		default:
 			return ENOTTY;
 		}
@@ -1163,6 +1269,19 @@ ufs_ioctl(dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __unused proc
 	case DKIOCGETMAXBLOCKCOUNTREAD:
 		*(uint64_t *)data = ufs_buffer_size / ufs_bsize[part];
 		return 0;
+	case DKIOCUNMAP: {
+		int gate_err = ufs_efs_gate_part(part, HAKIOS_UFS_OP_UNMAP, 0, 0, "ufs_ioctl");
+		return gate_err != 0 ? gate_err : ENOTTY;
+	}
+	case DKIOCFORMAT: {
+		int gate_err = ufs_efs_gate_part(part, HAKIOS_UFS_OP_FORMAT, 0, 0, "ufs_ioctl");
+		return gate_err != 0 ? gate_err : ENOTTY;
+	}
+	case DKIOCSYNCHRONIZECACHE:
+	case DKIOCSYNCHRONIZE: {
+		int gate_err = ufs_efs_gate_part(part, HAKIOS_UFS_OP_FLUSH, 0, 0, "ufs_ioctl");
+		return gate_err != 0 ? gate_err : ENOTTY;
+	}
 	default:
 		return ENOTTY;
 	}
@@ -1280,6 +1399,15 @@ ufs_cwrite(dev_t dev, struct uio *uio, __unused int ioflag)
 		}
 		kfree_data(bounce, ufs_buffer_size);
 		return error;
+	}
+	if (part < ufs_parts) {
+		uint64_t glba = uio_offset(uio) >= 0 ? (uint64_t)uio_offset(uio) / 4096ULL : 0ULL;
+		uint64_t gcnt = uio_resid(uio) > 0 ? (uint64_t)uio_resid(uio) / 4096ULL : 0ULL;
+		int gate_err = ufs_efs_gate_part(part, HAKIOS_UFS_OP_WRITE, glba, gcnt, "ufs_cwrite");
+		if (gate_err != 0) {
+			ufs_write_refused++;
+			return gate_err;
+		}
 	}
 	if (part >= ufs_parts || ufs_write_part < 0 || part != (uint32_t)ufs_write_part) {
 		return EROFS;
@@ -2012,6 +2140,8 @@ redwood_ufs_init(void)
 			}
 			if (ufs_page->part[i].flags & BLOCK_PART_UNIT) {
 				why = "it is a whole logical unit, not the partition";
+			} else if (ufs_efs_gate_part(i, HAKIOS_UFS_OP_WRITE, 0, 0, "redwood_ufs_init") != 0) {
+				why = "refused by baseband EFS hardware safety gate";
 			} else if (is_unixnu && unixnu_count != 1) {
 				why = "duplicate unixnu partition";
 			} else if (is_darwin && darwin_count != 1) {
@@ -2148,6 +2278,9 @@ redwood_ufs_init(void)
 		}
 	}
 
+	/* Baseband EFS RO snapshot (boot-arg bb_efs=0/1, default 0 -> zero overhead) */
+	hakios_bb_efs_init();
+
 	if (PE_parse_boot_argn("ufs_bench", &check, sizeof(check)) && check != 0) {
 		/* right here, in bsd_init's thread, and then back to the loader: nothing else is wanted */
 		ufs_bench(NULL, THREAD_AWAKENED);
@@ -2214,6 +2347,42 @@ redwood_ufs_read_named(const char *name, uint64_t offset, void *buf, uint64_t le
 			}
 			return ufs_read(i, offset, (uint8_t *)buf, len);
 		}
+	}
+	return ENOENT;
+}
+
+/*
+ * Strictly read-only raw LUN reader for kernel subsystems (e.g., hakios_bb_efs.c reading
+ * LUN 5 GPT and EFS partitions without exposing LUN 5 /dev/ufs_* nodes to userland).
+ */
+int
+redwood_ufs_read_lun(uint8_t lun, uint64_t offset, void *buf, uint64_t len)
+{
+	if (!ufs_ready || ufs_page == NULL || lun >= 8u || buf == NULL) {
+		return ENXIO;
+	}
+	if (len == 0ULL) {
+		return 0;
+	}
+	for (uint32_t i = 0; i < ufs_parts; i++) {
+		volatile struct loader_block_part *p = &ufs_page->part[i];
+		bool match;
+		uint64_t size;
+
+		if ((p->flags & BLOCK_PART_UNIT) == 0u) {
+			continue;
+		}
+		match = (p->lun == lun) ||
+		    (p->lun == 0xffu && p->unit == (uint16_t)lun) ||
+		    (ufs_lun[i] == lun);
+		if (!match) {
+			continue;
+		}
+		size = ufs_part_bytes(i);
+		if (offset > size || len > size - offset) {
+			return EINVAL;
+		}
+		return ufs_read(i, offset, (uint8_t *)buf, len);
 	}
 	return ENOENT;
 }

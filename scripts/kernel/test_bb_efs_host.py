@@ -1,0 +1,1024 @@
+#!/usr/bin/env python3
+"""Host ASan+UBSan, XNU-12377 arm64e clang-24 (-fsyntax-only + -Werror obj + FP_ARITH=0 + symbols),
+and UEFI loader clang-18 (-Wall -Wextra -Werror) verification suite for Baseband M0 EFS Hardware Safety Gate:
+  - patches/xnu-12377/added/bsd/sys/hakios_bb_efs.h
+  - patches/xnu-12377/added/bsd/dev/hakios_bb_efs.c
+  - patches/xnu-12377/added/bsd/dev/redwood_ufs.c
+  - loader/loader.c
+
+Runs offline on Linux (xiaoxin) using only temporary directories under /tmp or the script workspace.
+NEVER writes to /root/hakios-nx789j and NEVER touches COM6/COM7/ADB/physical UFS.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+EFS_H = REPO / "patches/xnu-12377/added/bsd/sys/hakios_bb_efs.h"
+EFS_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_bb_efs.c"
+UFS_C = REPO / "patches/xnu-12377/added/bsd/dev/redwood_ufs.c"
+LOADER_C = REPO / "loader/loader.c"
+THIS_PY = Path(__file__).resolve()
+
+XNU_BASE = Path("/root/hakios-nx789j")
+XNU_OBJ = XNU_BASE / "xnu-12377/BUILD/obj/DEVELOPMENT_ARM64_BCM2837"
+IS_LINUX_XNU = XNU_OBJ.is_dir()
+
+OWNED_FILES = (EFS_H, EFS_C, UFS_C, LOADER_C, THIS_PY)
+
+
+def strip_c_comments(src: str) -> str:
+    src = re.sub(r"/\*.*?\*/", " ", src, flags=re.S)
+    src = re.sub(r"//[^\n]*", " ", src)
+    return src
+
+
+def pick_tool(*candidates: str) -> str | None:
+    for cand in candidates:
+        if os.path.isabs(cand):
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                return cand
+        else:
+            found = shutil.which(cand)
+            if found:
+                return found
+    return None
+
+
+def extract_between(src: str, start_marker: str, end_marker: str) -> str:
+    i = src.index(start_marker)
+    j = src.index(end_marker, i)
+    return src[i:j]
+
+
+def gate1_lf_and_static_invariants() -> None:
+    print("[1/5] Checking pure LF (CR=0), API signatures & static safety invariants...")
+    for p in OWNED_FILES:
+        assert p.is_file(), f"Missing file: {p}"
+        raw = p.read_bytes()
+        assert b"\r" not in raw, f"CR byte found in {p}"
+
+    efs_h = EFS_H.read_text(encoding="utf-8")
+    efs_c = EFS_C.read_text(encoding="utf-8")
+    ufs_c = UFS_C.read_text(encoding="utf-8")
+    loader_c = LOADER_C.read_text(encoding="utf-8")
+
+    # 1. Exact required C interface in hakios_bb_efs.h
+    for token in (
+        "enum hakios_efs_part",
+        "HAKIOS_EFS_FS1",
+        "HAKIOS_EFS_FS2",
+        "HAKIOS_EFS_FSG",
+        "HAKIOS_EFS_FSC",
+        "HAKIOS_EFS_COUNT",
+        "hakios_bb_efs_load(void);",
+        "hakios_bb_efs_ready(void);",
+        "hakios_bb_efs_size(enum hakios_efs_part p);",
+        "hakios_bb_efs_read(enum hakios_efs_part p, uint64_t off, void *buf, size_t len);",
+        "hakios_bb_efs_write(enum hakios_efs_part p, uint64_t off, const void *buf, size_t len);",
+        "hakios_bb_efs_verify(void);",
+    ):
+        assert token in efs_h, f"Missing required interface token {token!r} in hakios_bb_efs.h"
+
+    # 2. Sysctl & boot-arg bb_efs (default 0) in hakios_bb_efs.c
+    assert "SYSCTL_NODE(_kern, OID_AUTO, hakios_bb_efs" in efs_c
+    assert "SYSCTL_QUAD(_kern_hakios_bb_efs, OID_AUTO, denied" in efs_c
+    assert 'PE_parse_boot_argn("bb_efs"' in efs_c
+
+    # 3. Zero ml_io_unmap anywhere in owned C files
+    for p, txt in ((EFS_H, efs_h), (EFS_C, efs_c), (UFS_C, ufs_c), (LOADER_C, loader_c)):
+        assert "ml_io_unmap(" not in strip_c_comments(txt), f"Forbidden ml_io_unmap() in {p.name}"
+
+    # 4. Preserve existing redwood_ufs.c & loader.c regression redlines
+    for bad in ("/dev/block/sdf", "modemst1", "modemst2", "fsg"):
+        assert bad not in strip_c_comments(ufs_c), f"Unexpected token {bad!r} in redwood_ufs.c"
+    for bad in ("/dev/block/sdf", "modemst1", "modemst2"):
+        assert bad not in loader_c, f"Unexpected token {bad!r} in loader.c"
+    assert "hakios_bb_efs_gate_check" in ufs_c
+    assert "hakios_bb_efs_init();" in ufs_c
+    assert "redwood_ufs_read_lun(" in ufs_c
+    assert "BB_EFS_LOADER_GATE_START" in loader_c and "BB_EFS_LOADER_GATE_END" in loader_c
+    assert "bb_efs_gate_check(" in loader_c and "bb_efs_scsi_gate_eval(" in loader_c
+
+    # 5. ufs_ioctl regression guard: gate-allowed UNMAP/FORMAT/SYNCHRONIZE must return legacy ENOTTY (never 0 or EROFS)
+    ioctl_src = extract_between(ufs_c, "static int\nufs_ioctl(", "static int\nufs_psize(")
+    for op_tok in ("HAKIOS_UFS_OP_UNMAP", "HAKIOS_UFS_OP_FORMAT", "HAKIOS_UFS_OP_FLUSH"):
+        assert op_tok in ioctl_src, f"Missing {op_tok} in ufs_ioctl()"
+    assert "return gate_err != 0 ? gate_err : ENOTTY;" in ioctl_src
+    assert "return gate_err != 0 ? gate_err : EROFS;" not in ioctl_src
+
+    print("  PASS: 5/5 files pure LF (CR=0), exact API/sysctl/boot-arg, ioctl ENOTTY parity & static redlines OK")
+
+
+def gate2_asan_ubsan_host_tests() -> None:
+    print("[2/5] Compiling & running ASan+UBSan host test suite (hakios_bb_efs.c + loader.c gate)...")
+    cc = pick_tool("/usr/bin/clang", "/usr/bin/gcc", "clang", "gcc", "cc")
+    assert cc, "No host C compiler found"
+
+    loader_txt = LOADER_C.read_text(encoding="utf-8")
+    loader_gate_src = extract_between(
+        loader_txt,
+        "/* BB_EFS_LOADER_GATE_START */",
+        "/* BB_EFS_LOADER_GATE_END */",
+    )
+
+    harness = f"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "hakios_bb_efs.h"
+
+#define BLOCK_OP_READ          0u
+#define BLOCK_OP_WRITE         1u
+#define BLOCK_OP_UNMAP         2u
+#define BLOCK_OP_FORMAT        3u
+#define BLOCK_OP_WRITE_BUFFER  4u
+#define BLOCK_OP_FLUSH         5u
+
+/* Verbatim loader.c core0 gate logic extracted directly from loader/loader.c */
+{loader_gate_src}
+
+static unsigned g_checks = 0;
+
+/* ---- Helper: IEEE 802.3 CRC32 for building authentic NX789J LUN5 GPT image ---- */
+static uint32_t
+test_crc32(const uint8_t *data, size_t len, bool zero_hdr_crc)
+{{
+    uint32_t crc = 0xffffffffu;
+    for (size_t i = 0; i < len; i++) {{
+        uint8_t b = (zero_hdr_crc && i >= 16u && i < 20u) ? 0u : data[i];
+        crc ^= b;
+        for (unsigned bit = 0; bit < 8u; bit++) {{
+            crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
+        }}
+    }}
+    return ~crc;
+}}
+
+static void
+put_le32(uint8_t *p, uint32_t v)
+{{
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)((v >> 8) & 0xffu);
+    p[2] = (uint8_t)((v >> 16) & 0xffu);
+    p[3] = (uint8_t)((v >> 24) & 0xffu);
+}}
+
+static void
+put_le64(uint8_t *p, uint64_t v)
+{{
+    put_le32(p, (uint32_t)(v & 0xffffffffu));
+    put_le32(p + 4, (uint32_t)(v >> 32));
+}}
+
+static void
+put_utf16_ascii(uint8_t *dst, const char *s)
+{{
+    memset(dst, 0, 72);
+    for (size_t i = 0; i < 36u && s[i] != '\\0'; i++) {{
+        dst[2u * i] = (uint8_t)s[i];
+        dst[2u * i + 1u] = 0u;
+    }}
+}}
+
+/* ---- Suite 1: Standard NIST FIPS 180-4 SHA-256 test vectors ---- */
+static void
+sha256_hex(const uint8_t digest[32], char out[65])
+{{
+    static const char hex[] = "0123456789abcdef";
+    for (unsigned i = 0; i < 32u; i++) {{
+        out[2u * i] = hex[digest[i] >> 4];
+        out[2u * i + 1u] = hex[digest[i] & 0xfu];
+    }}
+    out[64] = '\\0';
+}}
+
+static void
+check_sha256_vec(const char *msg, const char *want_hex, const char *label)
+{{
+    struct hakios_sha256_ctx ctx;
+    uint8_t out[32];
+    char got[65];
+
+    hakios_sha256_init(&ctx);
+    hakios_sha256_update(&ctx, (const uint8_t *)msg, strlen(msg));
+    hakios_sha256_final(&ctx, out);
+    sha256_hex(out, got);
+    if (strcmp(got, want_hex) != 0) {{
+        fprintf(stderr, "SHA256 FAIL (%s): got=%s want=%s\\n", label, got, want_hex);
+        abort();
+    }}
+    g_checks++;
+}}
+
+static void
+suite1_sha256_vectors(void)
+{{
+    check_sha256_vec("",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "empty");
+    check_sha256_vec("abc",
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "abc");
+    check_sha256_vec("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1", "56B_boundary");
+    check_sha256_vec(
+        "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmno"
+        "ijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu",
+        "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1", "112B_two_block");
+
+    /* 55-byte boundary & 64-byte single block */
+    char a55[56], a64[65];
+    memset(a55, 'a', 55); a55[55] = '\\0';
+    memset(a64, 'a', 64); a64[64] = '\\0';
+    check_sha256_vec(a55,
+        "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318", "55B_a");
+    check_sha256_vec(a64,
+        "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb", "64B_a");
+
+    /* 1,000,000 'a's streamed with irregular chunk sizes */
+    {{
+        struct hakios_sha256_ctx ctx;
+        uint8_t chunk[4096], out[32];
+        char got[65];
+        size_t rem = 1000000u;
+        const size_t steps[] = {{ 1, 7, 55, 63, 64, 65, 127, 513, 4096 }};
+        unsigned sidx = 0;
+
+        memset(chunk, 'a', sizeof(chunk));
+        hakios_sha256_init(&ctx);
+        while (rem > 0u) {{
+            size_t take = steps[sidx++ % (sizeof(steps) / sizeof(steps[0]))];
+            if (take > rem) take = rem;
+            hakios_sha256_update(&ctx, chunk, take);
+            rem -= take;
+        }}
+        hakios_sha256_final(&ctx, out);
+        sha256_hex(out, got);
+        assert(strcmp(got, "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0") == 0);
+        g_checks++;
+    }}
+}}
+
+/* ---- Suite 2: Dual-layer write gate equivalence (kernel hakios_bb_efs.c == loader.c) ---- */
+static void
+expect_gate_both(bool want_allow, uint8_t lun, uint16_t unit, const char *name,
+    const uint8_t *tguid, uint64_t start_lba, uint64_t lba, uint64_t count,
+    enum hakios_bb_efs_op op, const char *label)
+{{
+    struct hakios_efs_gate_target t = {{
+        .lun = lun,
+        .unit = unit,
+        .name = name,
+        .type_guid = tguid,
+        .unique_guid = NULL,
+        .start_lba = start_lba,
+        .lba = lba,
+        .count = count,
+    }};
+    enum hakios_efs_deny_reason kr = hakios_bb_efs_gate_eval(&t, op);
+    int lr = bb_efs_gate_eval(lun, unit, name, tguid, start_lba, lba, count, (uint32_t)op);
+    uint64_t before = hakios_bb_efs_denied_count();
+    int rc = hakios_bb_efs_gate_check(&t, op, label);
+    uint64_t after = hakios_bb_efs_denied_count();
+
+    if ((int)kr != lr || strcmp(hakios_bb_efs_deny_str(kr), bb_efs_reason_str(lr)) != 0) {{
+        fprintf(stderr, "GATE DIVERGENCE [%s]: kernel=%d(%s) loader=%d(%s)\\n",
+            label, (int)kr, hakios_bb_efs_deny_str(kr), lr, bb_efs_reason_str(lr));
+        abort();
+    }}
+    if (want_allow) {{
+        if (kr != HAKIOS_EFS_ALLOW || rc != 0 || after != before) {{
+            fprintf(stderr, "GATE FALSE-DENY [%s]: kr=%d rc=%d\\n", label, (int)kr, rc);
+            abort();
+        }}
+    }} else {{
+        if (kr == HAKIOS_EFS_ALLOW || rc != EPERM || after != before + 1ULL) {{
+            fprintf(stderr, "GATE MISSED-DENY [%s]: kr=%d rc=%d delta=%llu\\n",
+                label, (int)kr, rc, (unsigned long long)(after - before));
+            abort();
+        }}
+    }}
+    g_checks++;
+}}
+
+static void
+expect_scsi_both(bool want_allow, uint8_t lun, uint32_t dir, const uint8_t *cdb, unsigned len, const char *label)
+{{
+    enum hakios_efs_deny_reason kr = hakios_bb_efs_scsi_gate_eval(lun, dir, cdb, len);
+    int lr = bb_efs_scsi_gate_eval(lun, dir, cdb, len);
+    if ((int)kr != lr) {{
+        fprintf(stderr, "SCSI GATE DIVERGENCE [%s]: kernel=%d loader=%d\\n", label, (int)kr, lr);
+        abort();
+    }}
+    if (want_allow != (kr == HAKIOS_EFS_ALLOW)) {{
+        fprintf(stderr, "SCSI GATE FAIL [%s]: want_allow=%d got_reason=%d\\n", label, (int)want_allow, (int)kr);
+        abort();
+    }}
+    g_checks++;
+}}
+
+static void
+suite2_dual_write_gate(void)
+{{
+    /* Real GUIDs from NX789J gpt_sdf.bin, gpt_sde.bin, gpt_head.bin, and darwin/unixnu */
+    static const uint8_t guid_darwin[16]  = BB_GUID_BYTES(0x7c3457efu, 0x0000u, 0x11aau, 0xaau, 0x11u, 0x00u, 0x30u, 0x65u, 0x43u, 0xecu, 0xacu);
+    static const uint8_t guid_unixnu[16]  = BB_GUID_BYTES(0x0fc63dafu, 0x8483u, 0x4772u, 0x8eu, 0x79u, 0x3du, 0x69u, 0xd8u, 0x47u, 0x7du, 0xe4u);
+    static const uint8_t guid_fs1[16]     = BB_GUID_BYTES(0xebbeadafu, 0x22c9u, 0xe33bu, 0x8fu, 0x5du, 0x0eu, 0x81u, 0x68u, 0x6au, 0x68u, 0xcbu);
+    static const uint8_t guid_fs2[16]     = BB_GUID_BYTES(0x0a288b1fu, 0x22c9u, 0xe33bu, 0x8fu, 0x5du, 0x0eu, 0x81u, 0x68u, 0x6au, 0x68u, 0xcbu);
+    static const uint8_t guid_fsg[16]     = BB_GUID_BYTES(0x638ff8e2u, 0x22c9u, 0xe33bu, 0x8fu, 0x5du, 0x0eu, 0x81u, 0x68u, 0x6au, 0x68u, 0xcbu);
+    static const uint8_t guid_fsc[16]     = BB_GUID_BYTES(0x57b90a16u, 0x22c9u, 0xe33bu, 0x8fu, 0x5du, 0x0eu, 0x81u, 0x68u, 0x6au, 0x68u, 0xcbu);
+    static const uint8_t guid_ztecfg[16]  = BB_GUID_BYTES(0xd0271ee3u, 0x60f5u, 0x571fu, 0xb9u, 0x2au, 0x9du, 0x9cu, 0x6bu, 0x00u, 0x90u, 0x7cu);
+    static const uint8_t guid_modema[16]  = BB_GUID_BYTES(0x77036cd4u, 0x03d5u, 0x42bbu, 0x8eu, 0xd1u, 0x37u, 0xe5u, 0xa8u, 0x8bu, 0xaau, 0x34u);
+    static const uint8_t guid_modemb[16]  = BB_GUID_BYTES(0xebd0a0a2u, 0xb9e5u, 0x4433u, 0x87u, 0xc0u, 0x68u, 0xb6u, 0xb7u, 0x26u, 0x99u, 0xc7u);
+    static const uint8_t guid_bootb[16]   = BB_GUID_BYTES(0x20117f86u, 0xe985u, 0x4357u, 0xb9u, 0xeeu, 0x37u, 0x4bu, 0xc1u, 0xd8u, 0x48u, 0x7du);
+    static const uint8_t guid_vbootb[16]  = BB_GUID_BYTES(0x6d286a7fu, 0x9f1eu, 0x46b3u, 0xacu, 0xf4u, 0x96u, 0xa0u, 0x59u, 0x1fu, 0xe6u, 0x6fu);
+    static const uint8_t guid_vbsysb[16]  = BB_GUID_BYTES(0x1344859du, 0x3a6au, 0x4c14u, 0xa3u, 0x16u, 0x9eu, 0x69u, 0x6bu, 0x3au, 0x54u, 0x00u);
+
+    hakios_bb_efs_test_reset(NULL, NULL, false);
+
+    /* 2A. LUN 5: ALL write-class ops denied by LUN, unit, name, and GUID */
+    const enum hakios_bb_efs_op wops[] = {{
+        HAKIOS_UFS_OP_WRITE, HAKIOS_UFS_OP_UNMAP, HAKIOS_UFS_OP_FORMAT,
+        HAKIOS_UFS_OP_WRITE_BUFFER, HAKIOS_UFS_OP_FLUSH, (enum hakios_bb_efs_op)99
+    }};
+    for (unsigned i = 0; i < sizeof(wops) / sizeof(wops[0]); i++) {{
+        expect_gate_both(false, 5, 5, "unit5", NULL, 0, 32, 1, wops[i], "lun5_unit5");
+        expect_gate_both(false, 5, 0xffff, "anything", NULL, 0, 0, 1, wops[i], "lun5_by_lun");
+        expect_gate_both(false, 0xff, 5, "anything", NULL, 0, 0, 1, wops[i], "lun5_by_unit");
+        expect_gate_both(false, 0xff, 0xffff, "sdf", NULL, 0, 0, 1, wops[i], "lun5_by_sdf");
+        expect_gate_both(false, 0xff, 0xffff, "modemst1", NULL, 32, 0, 1, wops[i], "efs_modemst1");
+        expect_gate_both(false, 0xff, 0xffff, "modemst2", NULL, 1056, 0, 1, wops[i], "efs_modemst2");
+        expect_gate_both(false, 0xff, 0xffff, "MODEMST1", NULL, 32, 0, 1, wops[i], "efs_MODEMST1_ci");
+        expect_gate_both(false, 0xff, 0xffff, "fsg", NULL, 2080, 0, 1, wops[i], "efs_fsg");
+        expect_gate_both(false, 0xff, 0xffff, "fsc", NULL, 3104, 0, 1, wops[i], "efs_fsc");
+        expect_gate_both(false, 0xff, 0xffff, "ztecfg", NULL, 3136, 0, 1, wops[i], "efs_ztecfg");
+        expect_gate_both(false, 0xff, 0xffff, "ALIGN_TO_128K_2", NULL, 6, 0, 1, wops[i], "efs_align");
+    }}
+    /* Disguised as "darwin" on LUN 0, caught by LUN 5 EFS Type GUIDs */
+    expect_gate_both(false, 0, 0, "darwin", guid_fs1, 0, 0, 1, HAKIOS_UFS_OP_WRITE, "disguised_fs1_guid");
+    expect_gate_both(false, 0, 0, "darwin", guid_fs2, 0, 0, 1, HAKIOS_UFS_OP_WRITE, "disguised_fs2_guid");
+    expect_gate_both(false, 0, 0, "darwin", guid_fsg, 0, 0, 1, HAKIOS_UFS_OP_WRITE, "disguised_fsg_guid");
+    expect_gate_both(false, 0, 0, "darwin", guid_fsc, 0, 0, 1, HAKIOS_UFS_OP_WRITE, "disguised_fsc_guid");
+    expect_gate_both(false, 0, 0, "darwin", guid_ztecfg, 0, 0, 1, HAKIOS_UFS_OP_WRITE, "disguised_ztecfg_guid");
+
+    /* 2B. LUN 4 modem_a / modem_b & Slot B (_b) partitions denied */
+    expect_gate_both(false, 4, 4, "modem_a", guid_modema, 4870, 0, 1, HAKIOS_UFS_OP_WRITE, "modem_a");
+    expect_gate_both(false, 4, 4, "modem_b", guid_modemb, 357184, 0, 1, HAKIOS_UFS_OP_WRITE, "modem_b");
+    expect_gate_both(false, 0xff, 0xffff, "MODEM_A", NULL, 0, 0, 1, HAKIOS_UFS_OP_WRITE, "modem_a_no_lun");
+    expect_gate_both(false, 0xff, 0xffff, "Modem_B", NULL, 0, 0, 1, HAKIOS_UFS_OP_WRITE, "modem_b_no_lun");
+    expect_gate_both(false, 0, 0, "darwin", guid_modema, 0, 0, 1, HAKIOS_UFS_OP_WRITE, "disguised_modema_guid");
+    expect_gate_both(false, 0, 0, "darwin", guid_modemb, 0, 0, 1, HAKIOS_UFS_OP_WRITE, "disguised_modemb_guid");
+    expect_gate_both(false, 4, 4, "unit4", NULL, 0, 4870, 1, HAKIOS_UFS_OP_WRITE, "lun4_raw_modema");
+    expect_gate_both(false, 4, 4, "unit4", NULL, 0, 357184, 1, HAKIOS_UFS_OP_WRITE, "lun4_raw_modemb");
+    expect_gate_both(false, 4, 4, "unit4", NULL, 0, UINT64_MAX, 2, HAKIOS_UFS_OP_WRITE, "lun4_raw_overflow");
+    /* Slot B across LUN 0, LUN 2, LUN 4 */
+    expect_gate_both(false, 0, 0, "vbmeta_system_b", guid_vbsysb, 4203288, 0, 1, HAKIOS_UFS_OP_WRITE, "lun0_vbmeta_b");
+    expect_gate_both(false, 0, 0, "darwin", guid_vbsysb, 0, 0, 1, HAKIOS_UFS_OP_WRITE, "disguised_vbsysb_guid");
+    expect_gate_both(false, 4, 4, "boot_b", guid_bootb, 465632, 0, 1, HAKIOS_UFS_OP_WRITE, "boot_b");
+    expect_gate_both(false, 4, 4, "vendor_boot_b", guid_vbootb, 635296, 0, 1, HAKIOS_UFS_OP_WRITE, "vendor_boot_b");
+    expect_gate_both(false, 0xff, 0xffff, "uefi_b", NULL, 0, 0, 1, HAKIOS_UFS_OP_WRITE, "uefi_b_nolun");
+    expect_gate_both(false, 0xff, 0xffff, "dsp_b", NULL, 0, 0, 1, HAKIOS_UFS_OP_WRITE, "dsp_b_nolun");
+    expect_gate_both(false, 0xff, 0xffff, "XBL_B", NULL, 0, 0, 1, HAKIOS_UFS_OP_WRITE, "xbl_b_ci");
+    expect_gate_both(false, 0xff, 0xffff, "apdpb", NULL, 0, 0, 1, HAKIOS_UFS_OP_WRITE, "apdpb");
+    expect_gate_both(false, 2, 2, "unit2", NULL, 0, 6, 1, HAKIOS_UFS_OP_WRITE, "lun2_sdc");
+    expect_gate_both(false, 0, 0, "darwin", guid_bootb, 0, 0, 1, HAKIOS_UFS_OP_WRITE, "disguised_bootb_guid");
+    expect_gate_both(false, 0, 0, "darwin", guid_vbootb, 0, 0, 1, HAKIOS_UFS_OP_WRITE, "disguised_vbootb_guid");
+    expect_gate_both(false, 4, 4, "unit4", NULL, 0, 465632, 1, HAKIOS_UFS_OP_WRITE, "lun4_raw_slotb");
+    /* Non-LUN0 writes */
+    expect_gate_both(false, 1, 1, "xbl_a", NULL, 6, 0, 1, HAKIOS_UFS_OP_WRITE, "lun1_xbl_a");
+    expect_gate_both(false, 3, 3, "cdt", NULL, 32, 0, 1, HAKIOS_UFS_OP_WRITE, "lun3_cdt");
+    expect_gate_both(false, 0xc4, 0xffff, "rpmb", NULL, 0, 0, 1, HAKIOS_UFS_OP_WRITE, "wlun_rpmb");
+
+    /* 2C. Destructive ops (UNMAP, FORMAT, WRITE_BUFFER) denied EVEN on darwin / unixnu */
+    expect_gate_both(false, 0, 0, "darwin", guid_darwin, 25374720, 2042368, 1, HAKIOS_UFS_OP_UNMAP, "darwin_unmap");
+    expect_gate_both(false, 0, 0, "darwin", guid_darwin, 25374720, 2042368, 1, HAKIOS_UFS_OP_FORMAT, "darwin_format");
+    expect_gate_both(false, 0, 0, "darwin", guid_darwin, 25374720, 2042368, 1, HAKIOS_UFS_OP_WRITE_BUFFER, "darwin_wbuf");
+    expect_gate_both(false, 0, 0xffff, "unixnu", guid_unixnu, 115482368, 3670016, 1, HAKIOS_UFS_OP_UNMAP, "unixnu_unmap");
+    expect_gate_both(false, 0, 0xffff, "unixnu", guid_unixnu, 115482368, 3670016, 1, HAKIOS_UFS_OP_FORMAT, "unixnu_format");
+    expect_gate_both(false, 0, 0xffff, "unixnu", guid_unixnu, 115482368, 3670016, 1, HAKIOS_UFS_OP_WRITE_BUFFER, "unixnu_wbuf");
+
+    /* 2D. Legitimate darwin & unixnu writes PASS through EFS gate (handled by existing whitelists) */
+    expect_gate_both(true, 0, 0, "darwin", guid_darwin, 25374720, 2042368, 16, HAKIOS_UFS_OP_WRITE, "darwin_write_ok");
+    expect_gate_both(true, 0xff, 0, "darwin", guid_darwin, 25374720, 2042368, 16, HAKIOS_UFS_OP_WRITE, "darwin_write_nolun_ok");
+    expect_gate_both(true, 0, 0, "darwin", guid_darwin, 25374720, 2042368, 0, HAKIOS_UFS_OP_FLUSH, "darwin_flush_ok");
+    expect_gate_both(true, 0, 0xffff, "unixnu", guid_unixnu, 115482368, 3670016, 16, HAKIOS_UFS_OP_WRITE, "unixnu_write_ok");
+    expect_gate_both(true, 0, 0xffff, "unixnu", guid_unixnu, 115482368, 3670016, 0, HAKIOS_UFS_OP_FLUSH, "unixnu_flush_ok");
+
+    /* 2E. Pure reads ALWAYS allowed by write gate (even on LUN 5 / modem_b / boot_b) */
+    expect_gate_both(true, 5, 5, "unit5", NULL, 0, 1, 1, HAKIOS_UFS_OP_READ, "lun5_read_ok");
+    expect_gate_both(true, 5, 5, "modemst1", guid_fs1, 32, 0, 16, HAKIOS_UFS_OP_READ, "modemst1_read_ok");
+    expect_gate_both(true, 4, 4, "modem_b", guid_modemb, 357184, 0, 16, HAKIOS_UFS_OP_READ, "modem_b_read_ok");
+    expect_gate_both(true, 4, 4, "boot_b", guid_bootb, 465632, 0, 16, HAKIOS_UFS_OP_READ, "boot_b_read_ok");
+
+    /* 2F. Raw SCSI CDB gate equivalence (loader nx_ufshc_scsi_ex + kernel mirror) */
+    const uint8_t cdb_read10[10]  = {{ 0x28, 0, 0, 0, 0, 32, 0, 0, 1, 0 }};
+    const uint8_t cdb_write10[10] = {{ 0x2a, 0, 0, 0, 0, 32, 0, 0, 1, 0 }};
+    const uint8_t cdb_write16[16] = {{ 0x8a, 0, 0, 0, 0, 0, 0, 0, 0, 32, 0, 0, 0, 1, 0, 0 }};
+    const uint8_t cdb_unmap[10]   = {{ 0x42, 0, 0, 0, 0, 0, 0, 0, 24, 0 }};
+    const uint8_t cdb_format[6]   = {{ 0x04, 0, 0, 0, 0, 0 }};
+    const uint8_t cdb_wbuf[10]    = {{ 0x3b, 0, 0, 0, 0, 0, 0, 0x10, 0, 0 }};
+    const uint8_t cdb_sync[10]    = {{ 0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0 }};
+    const uint8_t cdb_ssu[6]      = {{ 0x1b, 0, 0, 0, 0x10, 0 }};
+    const uint8_t cdb_tur[6]      = {{ 0x00, 0, 0, 0, 0, 0 }};
+    const uint8_t cdb_m_a[10]     = {{ 0x2a, 0, 0, 0, 0x13, 0x06, 0, 0, 1, 0 }}; /* LBA 4870 */
+
+    expect_scsi_both(true,  5, 2, cdb_read10, 10, "scsi_lun5_read10_ok");
+    expect_scsi_both(true,  5, 0, cdb_tur, 6, "scsi_lun5_tur_ok");
+    expect_scsi_both(true,  0xd0, 0, cdb_ssu, 6, "scsi_wlun_d0_ssu_ok");
+    expect_scsi_both(false, 5, 0, cdb_ssu, 6, "scsi_lun5_ssu_deny");
+    expect_scsi_both(false, 5, 1, cdb_write10, 10, "scsi_lun5_write10_deny");
+    expect_scsi_both(false, 5, 1, cdb_write16, 16, "scsi_lun5_write16_deny");
+    expect_scsi_both(false, 5, 1, cdb_unmap, 10, "scsi_lun5_unmap_dir1_deny");
+    expect_scsi_both(false, 5, 0, cdb_unmap, 10, "scsi_lun5_unmap_dir0_deny");
+    expect_scsi_both(false, 5, 0, cdb_format, 6, "scsi_lun5_format_deny");
+    expect_scsi_both(false, 5, 1, cdb_wbuf, 10, "scsi_lun5_wbuf_deny");
+    expect_scsi_both(false, 5, 0, cdb_sync, 10, "scsi_lun5_sync_deny");
+    expect_scsi_both(false, 4, 1, cdb_m_a, 10, "scsi_lun4_modema_write10_deny");
+    expect_scsi_both(false, 2, 1, cdb_write10, 10, "scsi_lun2_slotb_write10_deny");
+    expect_scsi_both(false, 0, 1, cdb_unmap, 10, "scsi_lun0_unmap_deny");
+    expect_scsi_both(false, 0, 0, cdb_format, 6, "scsi_lun0_format_deny");
+    expect_scsi_both(false, 0, 1, cdb_wbuf, 10, "scsi_lun0_wbuf_deny");
+    expect_scsi_both(false, 0, 1, cdb_write16, 16, "scsi_lun0_write16_deny");
+    expect_scsi_both(true,  0, 1, cdb_write10, 10, "scsi_lun0_write10_pass_to_window");
+    expect_scsi_both(true,  0, 0, cdb_sync, 10, "scsi_lun0_sync_pass_to_window");
+
+    /* 2G. loader.c core0 pre/post behavioral equivalence (DSU, fastboot oem dsu, logdump) */
+    {{
+        static const uint8_t guid_logdump[16] = BB_GUID_BYTES(0x5af80809u, 0xaabbu, 0x4943u,
+            0x91u, 0x68u, 0xcdu, 0xfcu, 0x38u, 0x74u, 0x25u, 0x98u);
+        static const uint8_t guid_userdata[16] = BB_GUID_BYTES(0x1b81e7e6u, 0xf50du, 0x419bu,
+            0xa7u, 0x39u, 0x2au, 0xeeu, 0xf8u, 0xdau, 0x33u, 0x35u);
+
+        /* DSU partition read allowed; write passes EFS gate then hits block_dsu_part RO check */
+        expect_gate_both(true, 0xff, 0xffff, "dsu", NULL, 0, 0, 16, HAKIOS_UFS_OP_READ, "dsu_read_ok");
+        expect_gate_both(true, 0xff, 0xffff, "dsu", NULL, 0, 0, 16, HAKIOS_UFS_OP_WRITE, "dsu_write_to_ro_check");
+        /* fastboot oem dsu patch (dsu_write on userdata) passes EFS gate (blocked only by dsu_is_unixnu on NX789J) */
+        expect_gate_both(true, 0xff, 0xffff, "userdata", guid_userdata, 4350760, 0, 16, HAKIOS_UFS_OP_WRITE, "oem_dsu_userdata_ok");
+        /* Non-NX789J logdump write (find_log_partition) passes EFS gate unchanged */
+        expect_gate_both(true, 0xff, 0xffff, "logdump", guid_logdump, 699259, 0, 16, HAKIOS_UFS_OP_WRITE, "logdump_ok");
+    }}
+
+    /* 2H. redwood_ufs.c ufs_ioctl return code parity (legacy ENOTTY on allow, EPERM on deny, NEVER 0) */
+    {{
+        struct hakios_efs_gate_target t_unixnu = {{ 0, 0xffff, "unixnu", guid_unixnu, NULL, 115482368, 0, 0 }};
+        struct hakios_efs_gate_target t_darwin = {{ 0, 0, "darwin", guid_darwin, NULL, 25374720, 0, 0 }};
+        struct hakios_efs_gate_target t_lun5   = {{ 5, 5, "modemst1", guid_fs1, NULL, 32, 0, 0 }};
+        struct hakios_efs_gate_target t_modemb = {{ 4, 4, "modem_b", guid_modemb, NULL, 357184, 0, 0 }};
+        struct hakios_efs_gate_target t_bootb  = {{ 4, 4, "boot_b", guid_bootb, NULL, 465632, 0, 0 }};
+        int g, ret;
+
+        /* RO APFS/HFS on /dev/ufs_unixnu or /dev/ufs_darwin issuing DKIOCSYNCHRONIZE* -> ENOTTY (legacy parity!) */
+        g = hakios_bb_efs_gate_check(&t_unixnu, HAKIOS_UFS_OP_FLUSH, "ioctl_sync_unixnu");
+        ret = (g != 0) ? g : ENOTTY;
+        assert(g == 0 && ret == ENOTTY); g_checks++;
+
+        g = hakios_bb_efs_gate_check(&t_darwin, HAKIOS_UFS_OP_FLUSH, "ioctl_sync_darwin");
+        ret = (g != 0) ? g : ENOTTY;
+        assert(g == 0 && ret == ENOTTY); g_checks++;
+
+        /* Protected targets issuing DKIOCSYNCHRONIZE* -> EPERM */
+        g = hakios_bb_efs_gate_check(&t_lun5, HAKIOS_UFS_OP_FLUSH, "ioctl_sync_lun5");
+        ret = (g != 0) ? g : ENOTTY;
+        assert(ret == EPERM); g_checks++;
+
+        g = hakios_bb_efs_gate_check(&t_modemb, HAKIOS_UFS_OP_FLUSH, "ioctl_sync_modemb");
+        ret = (g != 0) ? g : ENOTTY;
+        assert(ret == EPERM); g_checks++;
+
+        g = hakios_bb_efs_gate_check(&t_bootb, HAKIOS_UFS_OP_FLUSH, "ioctl_sync_bootb");
+        ret = (g != 0) ? g : ENOTTY;
+        assert(ret == EPERM); g_checks++;
+
+        /* DKIOCUNMAP & DKIOCFORMAT -> EPERM (never 0, fallback ENOTTY) */
+        const enum hakios_bb_efs_op dops[2] = {{ HAKIOS_UFS_OP_UNMAP, HAKIOS_UFS_OP_FORMAT }};
+        const struct hakios_efs_gate_target *ts[3] = {{ &t_unixnu, &t_darwin, &t_lun5 }};
+        for (unsigned oi = 0; oi < 2u; oi++) {{
+            for (unsigned ti = 0; ti < 3u; ti++) {{
+                g = hakios_bb_efs_gate_check(ts[ti], dops[oi], "ioctl_destructive");
+                ret = (g != 0) ? g : ENOTTY;
+                assert(ret == EPERM && ret != 0);
+                g_checks++;
+            }}
+        }}
+    }}
+}}
+
+/* ---- Synthetic Authentic NX789J LUN 5 Mock Backing Store (with ztecfg trap!) ---- */
+#define MOCK_LUN5_SECTORS 8192ULL
+#define MOCK_LUN5_BYTES   (MOCK_LUN5_SECTORS * 4096ULL)
+#define ZTECFG_FIRST_LBA  3136ULL
+#define ZTECFG_LAST_LBA   3263ULL
+
+struct mock_lun5 {{
+    uint8_t *img;
+    uint64_t read_calls;
+    uint64_t read_bytes;
+    uint64_t ztecfg_touches;
+    bool     trap_ztecfg;
+    bool     fail_reads;
+}};
+
+static int
+mock_lun5_reader(uint8_t lun, uint64_t offset, void *buf, uint64_t len, void *ctx)
+{{
+    struct mock_lun5 *m = (struct mock_lun5 *)ctx;
+    uint64_t z0 = ZTECFG_FIRST_LBA * 4096ULL;
+    uint64_t z1 = (ZTECFG_LAST_LBA + 1ULL) * 4096ULL;
+
+    assert(lun == 5u);
+    if (m->fail_reads) {{
+        return EIO;
+    }}
+    if (offset > MOCK_LUN5_BYTES || len > MOCK_LUN5_BYTES - offset) {{
+        return EINVAL;
+    }}
+    if (len > 0ULL && offset < z1 && (offset + len) > z0) {{
+        m->ztecfg_touches++;
+        if (m->trap_ztecfg) {{
+            fprintf(stderr, "FATAL: ztecfg LBA range was READ (off=%llu len=%llu)!\\n",
+                (unsigned long long)offset, (unsigned long long)len);
+            abort();
+        }}
+    }}
+    if (len > 0ULL) {{
+        memcpy(buf, m->img + offset, (size_t)len);
+    }}
+    m->read_calls++;
+    m->read_bytes += len;
+    return 0;
+}}
+
+static void
+build_nx789j_lun5_image(uint8_t *img)
+{{
+    static const struct {{
+        const char *name;
+        uint64_t first_lba, last_lba;
+        uint8_t tguid[16];
+    }} parts[] = {{
+        {{ "ALIGN_TO_128K_2", 6, 31,
+           BB_GUID_BYTES(0x6891a3b7u, 0x0cccu, 0x4705u, 0xbbu, 0x53u, 0x26u, 0x73u, 0xcau, 0xc1u, 0x93u, 0xbdu) }},
+        {{ "modemst1", 32, 1055,
+           BB_GUID_BYTES(0xebbeadafu, 0x22c9u, 0xe33bu, 0x8fu, 0x5du, 0x0eu, 0x81u, 0x68u, 0x6au, 0x68u, 0xcbu) }},
+        {{ "modemst2", 1056, 2079,
+           BB_GUID_BYTES(0x0a288b1fu, 0x22c9u, 0xe33bu, 0x8fu, 0x5du, 0x0eu, 0x81u, 0x68u, 0x6au, 0x68u, 0xcbu) }},
+        {{ "fsg", 2080, 3103,
+           BB_GUID_BYTES(0x638ff8e2u, 0x22c9u, 0xe33bu, 0x8fu, 0x5du, 0x0eu, 0x81u, 0x68u, 0x6au, 0x68u, 0xcbu) }},
+        {{ "fsc", 3104, 3135,
+           BB_GUID_BYTES(0x57b90a16u, 0x22c9u, 0xe33bu, 0x8fu, 0x5du, 0x0eu, 0x81u, 0x68u, 0x6au, 0x68u, 0xcbu) }},
+        {{ "ztecfg", 3136, 3263,
+           BB_GUID_BYTES(0xd0271ee3u, 0x60f5u, 0x571fu, 0xb9u, 0x2au, 0x9du, 0x9cu, 0x6bu, 0x00u, 0x90u, 0x7cu) }},
+    }};
+    uint8_t *hdr = img + 4096;
+    uint8_t *ents = img + 2 * 4096;
+
+    memset(img, 0, MOCK_LUN5_BYTES);
+
+    /* Fill deterministic synthetic EFS payloads + canary in ztecfg */
+    for (unsigned p = 1; p <= 4; p++) {{
+        uint64_t off = parts[p].first_lba * 4096ULL;
+        uint64_t sz = (parts[p].last_lba - parts[p].first_lba + 1ULL) * 4096ULL;
+        for (uint64_t i = 0; i < sz; i++) {{
+            img[off + i] = (uint8_t)((i * 31u + p * 17u) ^ (i >> 8));
+        }}
+    }}
+    memset(img + ZTECFG_FIRST_LBA * 4096ULL, 0xDE, (ZTECFG_LAST_LBA - ZTECFG_FIRST_LBA + 1ULL) * 4096ULL);
+
+    /* Populate 32 GPT entries at LBA 2 */
+    for (unsigned i = 0; i < sizeof(parts) / sizeof(parts[0]); i++) {{
+        uint8_t *e = ents + i * 128u;
+        memcpy(e + 0, parts[i].tguid, 16);
+        put_le32(e + 16, i + 1u);
+        put_le64(e + 32, parts[i].first_lba);
+        put_le64(e + 40, parts[i].last_lba);
+        put_utf16_ascii(e + 56, parts[i].name);
+    }}
+
+    /* Populate GPT header at LBA 1 (matches partition-table.md LUN5 header exactly) */
+    memcpy(hdr + 0, "EFI PART", 8);
+    put_le32(hdr + 8, 0x00010000u);
+    put_le32(hdr + 12, 92u);
+    put_le64(hdr + 24, 1ULL);
+    put_le64(hdr + 32, 8191ULL);
+    put_le64(hdr + 40, 6ULL);
+    put_le64(hdr + 48, 8186ULL);
+    put_le64(hdr + 72, 2ULL);
+    put_le32(hdr + 80, 32u);
+    put_le32(hdr + 84, 128u);
+    put_le32(hdr + 88, test_crc32(ents, 32u * 128u, false));
+    put_le32(hdr + 16, test_crc32(hdr, 92u, true));
+}}
+
+static void
+suite3_4_5_6_snapshot_shadow_verify(void)
+{{
+    struct mock_lun5 m = {{ 0 }};
+    uint8_t buf[256], wbuf[256];
+
+    m.img = (uint8_t *)malloc(MOCK_LUN5_BYTES);
+    assert(m.img != NULL);
+    build_nx789j_lun5_image(m.img);
+    m.trap_ztecfg = true;
+
+    /* === Suite 3: bb_efs=0 default -> zero LUN5 reads, zero overhead === */
+    hakios_bb_efs_test_reset(mock_lun5_reader, &m, false);
+    hakios_bb_efs_init();
+    assert(!hakios_bb_efs_ready());
+    assert(m.read_calls == 0ULL);
+    assert(hakios_bb_efs_load() == ENODEV);
+    assert(m.read_calls == 0ULL);
+    assert(hakios_bb_efs_size(HAKIOS_EFS_FS1) == 0ULL);
+    assert(hakios_bb_efs_read(HAKIOS_EFS_FS1, 0, buf, 16) == ENXIO);
+    assert(hakios_bb_efs_write(HAKIOS_EFS_FS1, 0, buf, 16) == ENXIO);
+    assert(hakios_bb_efs_verify() == -1);
+    g_checks += 8;
+
+    /* === Suite 4: Negative GPT checks (bad CRC, shifted geometry, bad GUID) === */
+    hakios_bb_efs_test_reset(mock_lun5_reader, &m, true);
+    /* Corrupt GPT header CRC */
+    m.img[4096 + 16] ^= 0x01u;
+    assert(hakios_bb_efs_load() == EINVAL);
+    assert(!hakios_bb_efs_ready());
+    m.img[4096 + 16] ^= 0x01u;
+    g_checks++;
+
+    /* Shift fsc LBA by +1 into ztecfg and re-sign GPT CRCs -> MUST be rejected */
+    put_le64(m.img + 2 * 4096 + 4 * 128 + 32, 3105ULL);
+    put_le64(m.img + 2 * 4096 + 4 * 128 + 40, 3136ULL);
+    put_le32(m.img + 4096 + 88, test_crc32(m.img + 2 * 4096, 32u * 128u, false));
+    put_le32(m.img + 4096 + 16, test_crc32(m.img + 4096, 92u, true));
+    assert(hakios_bb_efs_load() == EINVAL);
+    assert(!hakios_bb_efs_ready());
+    assert(m.ztecfg_touches == 0ULL);
+    g_checks++;
+
+    /* Restore authentic NX789J LUN5 GPT image */
+    build_nx789j_lun5_image(m.img);
+    m.read_calls = 0ULL;
+
+    /* === Suite 5: Authentic load, idempotency, bounds, integer overflow, zero-length === */
+    assert(hakios_bb_efs_load() == 0);
+    assert(hakios_bb_efs_ready());
+    assert(m.ztecfg_touches == 0ULL);
+    assert(hakios_bb_efs_size(HAKIOS_EFS_FS1) == 4194304ULL);
+    assert(hakios_bb_efs_size(HAKIOS_EFS_FS2) == 4194304ULL);
+    assert(hakios_bb_efs_size(HAKIOS_EFS_FSG) == 4194304ULL);
+    assert(hakios_bb_efs_size(HAKIOS_EFS_FSC) == 131072ULL);
+    assert(hakios_bb_efs_size(HAKIOS_EFS_COUNT) == 0ULL);
+    assert(hakios_bb_efs_size((enum hakios_efs_part)-1) == 0ULL);
+    g_checks += 8;
+
+    /* Idempotency: second load performs ZERO additional LUN5 reads */
+    uint64_t reads_after_first = m.read_calls;
+    assert(hakios_bb_efs_load() == 0);
+    assert(m.read_calls == reads_after_first);
+    g_checks += 2;
+
+    /* Boundary, integer overflow, NULL, and zero-length tests */
+    const uint64_t fsc_sz = hakios_bb_efs_size(HAKIOS_EFS_FSC);
+    assert(hakios_bb_efs_read(HAKIOS_EFS_COUNT, 0, buf, 1) == EINVAL);
+    assert(hakios_bb_efs_write(HAKIOS_EFS_COUNT, 0, buf, 1) == EINVAL);
+    assert(hakios_bb_efs_read((enum hakios_efs_part)-1, 0, buf, 1) == EINVAL);
+    assert(hakios_bb_efs_write((enum hakios_efs_part)99, 0, buf, 1) == EINVAL);
+    assert(hakios_bb_efs_read(HAKIOS_EFS_FSC, UINT64_MAX, buf, 1) == EINVAL);
+    assert(hakios_bb_efs_write(HAKIOS_EFS_FSC, UINT64_MAX, buf, 1) == EINVAL);
+    assert(hakios_bb_efs_read(HAKIOS_EFS_FSC, UINT64_MAX - 8ULL, buf, 16) == EINVAL);
+    assert(hakios_bb_efs_write(HAKIOS_EFS_FSC, UINT64_MAX - 8ULL, buf, 16) == EINVAL);
+    assert(hakios_bb_efs_read(HAKIOS_EFS_FSC, 1ULL, buf, SIZE_MAX) == EINVAL);
+    assert(hakios_bb_efs_write(HAKIOS_EFS_FSC, 1ULL, buf, SIZE_MAX) == EINVAL);
+    assert(hakios_bb_efs_read(HAKIOS_EFS_FSC, fsc_sz, buf, 1) == EINVAL);
+    assert(hakios_bb_efs_write(HAKIOS_EFS_FSC, fsc_sz, buf, 1) == EINVAL);
+    assert(hakios_bb_efs_read(HAKIOS_EFS_FSC, fsc_sz - 1ULL, buf, 2) == EINVAL);
+    assert(hakios_bb_efs_write(HAKIOS_EFS_FSC, fsc_sz - 1ULL, buf, 2) == EINVAL);
+    assert(hakios_bb_efs_read(HAKIOS_EFS_FSC, fsc_sz + 1ULL, buf, 0) == EINVAL);
+    assert(hakios_bb_efs_write(HAKIOS_EFS_FSC, fsc_sz + 1ULL, buf, 0) == EINVAL);
+    assert(hakios_bb_efs_read(HAKIOS_EFS_FSC, 0, NULL, 1) == EINVAL);
+    assert(hakios_bb_efs_write(HAKIOS_EFS_FSC, 0, NULL, 1) == EINVAL);
+    /* Zero-length within [0, size] succeeds safely */
+    assert(hakios_bb_efs_read(HAKIOS_EFS_FSC, 0, NULL, 0) == 0);
+    assert(hakios_bb_efs_write(HAKIOS_EFS_FSC, 0, NULL, 0) == 0);
+    assert(hakios_bb_efs_read(HAKIOS_EFS_FSC, fsc_sz, NULL, 0) == 0);
+    assert(hakios_bb_efs_write(HAKIOS_EFS_FSC, fsc_sz, NULL, 0) == 0);
+    g_checks += 22;
+
+    /* === Suite 6: RAM shadow isolation + verify() == 0 + tamper verify() == -1 === */
+    /* Initial read matches LUN 5 source */
+    assert(hakios_bb_efs_read(HAKIOS_EFS_FS1, 0, buf, sizeof(buf)) == 0);
+    assert(memcmp(buf, m.img + 32ULL * 4096ULL, sizeof(buf)) == 0);
+    assert(hakios_bb_efs_verify() == 0);
+    assert(m.ztecfg_touches == 0ULL);
+    g_checks += 3;
+
+    /* Mutate ALL 4 RAM shadows heavily, including exact last byte of each partition */
+    memset(wbuf, 0x5A, sizeof(wbuf));
+    assert(hakios_bb_efs_write(HAKIOS_EFS_FS1, 0, wbuf, sizeof(wbuf)) == 0);
+    assert(hakios_bb_efs_write(HAKIOS_EFS_FS1, 4194304ULL - 1ULL, wbuf, 1) == 0);
+    assert(hakios_bb_efs_write(HAKIOS_EFS_FS2, 12345ULL, wbuf, 64) == 0);
+    assert(hakios_bb_efs_write(HAKIOS_EFS_FSG, 4194304ULL - sizeof(wbuf), wbuf, sizeof(wbuf)) == 0);
+    assert(hakios_bb_efs_write(HAKIOS_EFS_FSC, 0, wbuf, sizeof(wbuf)) == 0);
+    assert(hakios_bb_efs_write(HAKIOS_EFS_FSC, fsc_sz - 1ULL, wbuf, 1) == 0);
+
+    /* Shadow reads reflect writes; LUN 5 image untouched; verify() MUST still be 0! */
+    assert(hakios_bb_efs_read(HAKIOS_EFS_FS1, 0, buf, sizeof(buf)) == 0);
+    assert(memcmp(buf, wbuf, sizeof(buf)) == 0);
+    assert(memcmp(m.img + 32ULL * 4096ULL, wbuf, sizeof(buf)) != 0);
+    assert(hakios_bb_efs_verify() == 0);
+    assert(m.ztecfg_touches == 0ULL);
+
+    /* Re-calling load() keeps shadow edits intact (idempotent!) */
+    assert(hakios_bb_efs_load() == 0);
+    assert(hakios_bb_efs_read(HAKIOS_EFS_FS1, 0, buf, sizeof(buf)) == 0);
+    assert(memcmp(buf, wbuf, sizeof(buf)) == 0);
+    g_checks += 12;
+
+    /* Tamper simulation: flip 1 bit in underlying LUN 5 source of EACH partition -> verify() == -1 */
+    const uint64_t tamper_offs[4] = {{
+        32ULL * 4096ULL + 777ULL,                  /* modemst1 */
+        1056ULL * 4096ULL + 4194303ULL,            /* modemst2 last byte */
+        2080ULL * 4096ULL + 0ULL,                  /* fsg first byte */
+        3104ULL * 4096ULL + 131071ULL,             /* fsc last byte */
+    }};
+    for (unsigned p = 0; p < 4u; p++) {{
+        m.img[tamper_offs[p]] ^= 0x01u;
+        assert(hakios_bb_efs_verify() == -1);
+        m.img[tamper_offs[p]] ^= 0x01u;
+        assert(hakios_bb_efs_verify() == 0);
+        g_checks += 2;
+    }}
+
+    /* Tamper simulation: corrupt LUN 5 GPT header -> verify() == -1 */
+    m.img[4096 + 16] ^= 0x80u;
+    assert(hakios_bb_efs_verify() == -1);
+    m.img[4096 + 16] ^= 0x80u;
+    assert(hakios_bb_efs_verify() == 0);
+
+    /* I/O read failure during verify() -> returns -1 */
+    m.fail_reads = true;
+    assert(hakios_bb_efs_verify() == -1);
+    m.fail_reads = false;
+    assert(hakios_bb_efs_verify() == 0);
+    assert(m.ztecfg_touches == 0ULL);
+    g_checks += 5;
+
+    /* Clean teardown so ASan LeakSanitizer verifies 0 leaks */
+    hakios_bb_efs_test_reset(NULL, NULL, false);
+    free(m.img);
+}}
+
+int
+main(void)
+{{
+    suite1_sha256_vectors();
+    suite2_dual_write_gate();
+    suite3_4_5_6_snapshot_shadow_verify();
+    assert(g_checks >= 160u);
+    printf("BB_EFS_HOST_ASAN_UBSAN_PASS checks=%u\\n", g_checks);
+    return 0;
+}}
+"""
+
+    with tempfile.TemporaryDirectory(prefix="bb_efs_host_asan_") as td:
+        td_p = Path(td)
+        harness_c = td_p / "bb_efs_harness.c"
+        exe = td_p / "bb_efs_harness"
+        harness_c.write_text(harness, encoding="utf-8")
+
+        cmd = [
+            cc, "-std=c11", "-O2", "-g",
+            "-Wall", "-Wextra", "-Werror",
+            "-DHAKIOS_BB_EFS_HOST_TEST=1",
+            "-I", str(EFS_H.parent),
+            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            str(EFS_C), str(harness_c), "-o", str(exe),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            print("HOST COMPILE STDERR:\n" + res.stderr)
+            raise AssertionError(f"Host ASan+UBSan compile failed (rc={res.returncode})")
+        env = dict(os.environ, ASAN_OPTIONS="detect_leaks=1:abort_on_error=1",
+                   UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1")
+        run = subprocess.run([str(exe)], capture_output=True, text=True, env=env)
+        if run.returncode != 0 or "BB_EFS_HOST_ASAN_UBSAN_PASS" not in run.stdout:
+            print("HOST RUN STDOUT:\n" + run.stdout)
+            print("HOST RUN STDERR:\n" + run.stderr)
+            raise AssertionError(f"Host ASan+UBSan run failed (rc={run.returncode})")
+        print("  PASS: " + run.stdout.strip() + " (ASan+LSan+UBSan 0 errors / 0 leaks)")
+
+
+def _build_xnu_cmd(jpath: Path, src: Path, out_o: Path | None, syntax_only: bool, frame_lim: int) -> tuple[list[str], str]:
+    ent = json.loads(jpath.read_text(encoding="utf-8").strip().rstrip(","))
+    args = list(ent["arguments"])
+    cmd: list[str] = [args[0]]
+    i = 1
+    while i < len(args):
+        a = args[i]
+        if a == "-o" and i + 1 < len(args):
+            if not syntax_only and out_o is not None:
+                cmd.extend(["-o", str(out_o)])
+            i += 2
+            continue
+        if a == ent["file"]:
+            cmd.append(str(src))
+            i += 1
+            continue
+        if a.startswith("--ld-path=") or a.startswith("-flto"):
+            i += 1
+            continue
+        if a == "-c" and syntax_only:
+            cmd.append("-fsyntax-only")
+            i += 1
+            continue
+        if a == "-w":
+            cmd.extend(["-Wall", "-Wextra", "-Werror", f"-Wframe-larger-than={frame_lim}", "-fno-lto"])
+            i += 1
+            continue
+        if a in ("-Wno-frame-larger-than", "-Wframe-larger-than=0"):
+            i += 1
+            continue
+        cmd.append(a)
+        i += 1
+    # Inject our repo's bsd/ and bsd/dev/ include dirs ahead of XNU tree so new <sys/hakios_bb_efs.h> resolves
+    first_inc = next((idx for idx, x in enumerate(cmd) if x == "-I"), len(cmd))
+    extra_inc = [
+        "-I", str(REPO / "patches/xnu-12377/added/bsd"),
+        "-I", str(REPO / "patches/xnu-12377/added/bsd/dev"),
+    ]
+    cmd[first_inc:first_inc] = extra_inc
+    if "-fno-lto" not in cmd:
+        cmd.append("-fno-lto")
+    return cmd, ent["directory"]
+
+
+def gate3_xnu_syntax_and_shadow_compile() -> None:
+    print("[3/5] Running XNU-12377 arm64e clang-24 -fsyntax-only + -Werror shadow compile + FP_ARITH=0 + symbol check...")
+    if not IS_LINUX_XNU:
+        print("  SKIP (XNU-12377 build tree not present on this host)")
+        return
+
+    jpath = XNU_OBJ / "bsd/DEVELOPMENT/redwood_ufs.o.json"
+    mk = XNU_OBJ / "mach.development.bcm2837"
+    assert jpath.is_file(), f"Missing compile JSON: {jpath}"
+    assert mk.is_file(), f"Missing XNU kernel binary for symbol pool: {mk}"
+
+    llvm_nm = pick_tool("/opt/unixnu-linux/llvm/bin/llvm-nm", "llvm-nm-18", "llvm-nm",
+                        "/opt/unixnu-linux/CommandLineTools/usr/bin/nm")
+    llvm_objdump = pick_tool("/opt/unixnu-linux/llvm/bin/llvm-objdump", "llvm-objdump-18", "llvm-objdump")
+    assert llvm_nm and llvm_objdump, f"Missing llvm-nm ({llvm_nm}) or llvm-objdump ({llvm_objdump})"
+
+    mk_syms = {
+        ln.split()[2]
+        for ln in subprocess.run([llvm_nm, "--defined-only", str(mk)],
+                                 capture_output=True, text=True, check=True).stdout.splitlines()
+        if len(ln.split()) >= 3
+    }
+
+    targets = [
+        ("hakios_bb_efs.c", EFS_C, 1024),
+        ("redwood_ufs.c", UFS_C, 6656),
+    ]
+
+    with tempfile.TemporaryDirectory(prefix="xnu_bb_efs_shadow_") as td:
+        td_p = Path(td)
+        objs: dict[str, Path] = {}
+        defs_all: set[str] = set()
+
+        for name, src, frame_lim in targets:
+            # 3a. -fsyntax-only check
+            syn_cmd, cwd = _build_xnu_cmd(jpath, src, None, syntax_only=True, frame_lim=frame_lim)
+            r_syn = subprocess.run(syn_cmd, cwd=cwd, capture_output=True, text=True)
+            if r_syn.returncode != 0:
+                print(f"SYNTAX ERROR ({name}):\n{r_syn.stderr}")
+                raise AssertionError(f"XNU -fsyntax-only failed for {name}")
+
+            # 3b. Full arm64e object compilation (-Wall -Wextra -Werror)
+            out_o = td_p / f"{Path(name).stem}.o"
+            obj_cmd, cwd = _build_xnu_cmd(jpath, src, out_o, syntax_only=False, frame_lim=frame_lim)
+            r_obj = subprocess.run(obj_cmd, cwd=cwd, capture_output=True, text=True)
+            if r_obj.returncode != 0:
+                print(f"COMPILE ERROR ({name}):\n{r_obj.stderr}")
+                raise AssertionError(f"XNU shadow compile failed for {name}")
+            assert out_o.is_file() and out_o.stat().st_size > 2048
+            objs[name] = out_o
+
+            d = {
+                ln.split()[2]
+                for ln in subprocess.run([llvm_nm, "--defined-only", str(out_o)],
+                                         capture_output=True, text=True, check=True).stdout.splitlines()
+                if len(ln.split()) >= 3
+            }
+            defs_all |= d
+            print(f"  PASS: {name:16s} -fsyntax-only + arm64e .o ({out_o.stat().st_size:6d} B, 0 warn / 0 err)")
+
+        # 3c. Full symbol resolution against mach.development.bcm2837 + new TUs
+        pool = mk_syms | defs_all
+        for name, out_o in objs.items():
+            undef = {
+                ln.strip()
+                for ln in subprocess.run([llvm_nm, "-u", str(out_o)],
+                                         capture_output=True, text=True, check=True).stdout.splitlines()
+                if ln.strip()
+            }
+            missing = sorted(s for s in undef if s not in pool)
+            assert not missing, f"Unresolved symbols in {name}: {missing}"
+            print(f"  PASS: {name:16s} {len(undef)}/{len(undef)} undefined symbols resolved")
+
+        required_exports = (
+            "_hakios_bb_efs_init",
+            "_hakios_bb_efs_load",
+            "_hakios_bb_efs_ready",
+            "_hakios_bb_efs_size",
+            "_hakios_bb_efs_read",
+            "_hakios_bb_efs_write",
+            "_hakios_bb_efs_verify",
+            "_hakios_bb_efs_gate_eval",
+            "_hakios_bb_efs_gate_check",
+            "_hakios_bb_efs_scsi_gate_eval",
+            "_hakios_bb_efs_denied_count",
+            "_redwood_ufs_read_lun",
+            "_sysctl__kern_hakios_bb_efs",
+            "_sysctl__kern_hakios_bb_efs_denied",
+        )
+        missing_exp = [s for s in required_exports if s not in defs_all]
+        assert not missing_exp, f"Missing required exports: {missing_exp}"
+        print(f"  PASS: {len(required_exports)}/{len(required_exports)} required kernel/sysctl exports verified")
+
+        # 3d. FP_ARITH=0 check on arm64e disassembly
+        fp_re = re.compile(r"\t(fadd|fsub|fmul|fdiv|scvtf|ucvtf|fcvtz|fmadd|fmsub|fcmp)\b")
+        for name, out_o in objs.items():
+            dis = subprocess.run([llvm_objdump, "-d", str(out_o)],
+                                 capture_output=True, text=True, check=True).stdout
+            hits = fp_re.findall(dis)
+            assert not hits, f"Unexpected FP instructions in {name}: {hits[:10]}"
+            print(f"  PASS: {name:16s} FP_ARITH=0")
+
+
+def gate4_uefi_loader_compile() -> None:
+    print("[4/5] Compiling UEFI loader/loader.c (aarch64-unknown-windows -Wall -Wextra -Werror)...")
+    clang18 = pick_tool("/usr/bin/clang-18", "clang-18")
+    lld = pick_tool("/usr/bin/lld-link-18", "/root/hakios-nx789j/clang-bin/lld-link", "/usr/local/bin/lld-link", "lld-link")
+    readobj = pick_tool("/usr/bin/llvm-readobj-18", "llvm-readobj-18", "llvm-readobj")
+    if not clang18 or not lld:
+        print(f"  SKIP (clang-18={clang18}, lld-link={lld} not present)")
+        return
+
+    with tempfile.TemporaryDirectory(prefix="bb_efs_loader_") as td:
+        td_p = Path(td)
+        for fn in ("loader.c", "efi.h", "identity.h"):
+            shutil.copy2(REPO / "loader" / fn, td_p / fn)
+        out_obj = td_p / "loader.obj"
+        out_efi = td_p / "loader-nx789j-bb-efs.efi"
+        r1 = subprocess.run([
+            clang18, "--target=aarch64-unknown-windows", "-ffreestanding", "-fno-builtin",
+            "-fno-stack-protector", "-fshort-wchar", "-mgeneral-regs-only", "-O1",
+            "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
+            "-DPAYLOAD_BASE=0xA8000000ULL", "-DPAYLOAD_MAX_SIZE=0x10000000ULL",
+            "-c", "loader.c", "-o", str(out_obj),
+        ], cwd=td_p, capture_output=True, text=True)
+        if r1.returncode != 0:
+            print("LOADER COMPILE STDERR:\n" + r1.stderr)
+            raise AssertionError(f"loader.c UEFI compile failed (rc={r1.returncode})")
+        r2 = subprocess.run([
+            lld, "/subsystem:efi_application", "/entry:efi_main",
+            "/nodefaultlib", "/base:0xA1000000", f"/out:{out_efi}", str(out_obj),
+        ], capture_output=True, text=True)
+        if r2.returncode != 0:
+            print("LOADER LINK STDERR:\n" + r2.stderr)
+            raise AssertionError(f"loader.c UEFI link failed (rc={r2.returncode})")
+        if readobj:
+            hdr = subprocess.run([readobj, "--file-headers", str(out_efi)], capture_output=True, text=True, check=True).stdout
+            assert "IMAGE_FILE_MACHINE_ARM64" in hdr and "IMAGE_SUBSYSTEM_EFI_APPLICATION" in hdr
+        print(f"  PASS: loader.c -> {out_efi.stat().st_size} B PE/COFF ARM64 EFI (0 warn / 0 err)")
+
+
+def gate5_digests() -> None:
+    print("[5/5] Verifying final byte sizes, CR=0 & SHA-256 digests...")
+    for p in OWNED_FILES:
+        data = p.read_bytes()
+        assert b"\r" not in data, f"CR found in {p}"
+        h = hashlib.sha256(data).hexdigest()
+        print(f"  {p.name:24s} {len(data):7d} B  CR=0  sha256={h}")
+
+
+def main() -> int:
+    gate1_lf_and_static_invariants()
+    gate2_asan_ubsan_host_tests()
+    gate3_xnu_syntax_and_shadow_compile()
+    gate4_uefi_loader_compile()
+    gate5_digests()
+    print("ALL_BB_EFS_HOST_TESTS_PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
