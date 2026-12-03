@@ -739,6 +739,8 @@ typedef void (*hakios_bb_pdp_cb_fn)(void *ctx, uint8_t mux_id, uint8_t ip_ver, b
 void hakios_bb_qmux_set_pdp_cb(struct hakios_bb_qmux *q, hakios_bb_pdp_cb_fn cb, void *ctx);
 void hakios_bb_qmux_set_default_pdp_cb(hakios_bb_pdp_cb_fn cb, void *ctx);
 void hakios_bb_qmux_set_pdp_block_mask(struct hakios_bb_qmux *q, uint32_t blocked_mask);
+void hakios_bb_qmux_set_voice_dial_tlv_strip(struct hakios_bb_qmux *q, bool enable);
+bool hakios_bb_qmux_get_voice_dial_tlv_strip(const struct hakios_bb_qmux *q);
 
 struct qmux_wds_client_track {
 	uint8_t  mux_id;
@@ -764,6 +766,7 @@ struct qmux_wds_state {
 	hakios_bb_pdp_cb_fn          pdp_cb;
 	void                        *pdp_ctx;
 	uint32_t                     pdp_block_mask;
+	uint8_t                      voice_dial_strip_disable; /* 0 = strip VOICE 0x0020 TLVs 0x60/0x61 (default ON) */
 	uint8_t                      notified_v4;
 	uint8_t                      notified_v6;
 	uint32_t                     notified_mtu[QMUX_WDS_PDP_MAX];
@@ -919,6 +922,22 @@ hakios_bb_qmux_set_pdp_block_mask(struct hakios_bb_qmux *q, uint32_t blocked_mas
 	}
 	st->pdp_block_mask = blocked_mask & ((1U << QMUX_WDS_PDP_MAX) - 1U);
 	qmux_wds_reconcile(q, st);
+}
+
+void
+hakios_bb_qmux_set_voice_dial_tlv_strip(struct hakios_bb_qmux *q, bool enable)
+{
+	struct qmux_wds_state *st = qmux_wds_state_of(q, !enable, false);
+	if (st != NULL) {
+		st->voice_dial_strip_disable = enable ? 0U : 1U;
+	}
+}
+
+bool
+hakios_bb_qmux_get_voice_dial_tlv_strip(const struct hakios_bb_qmux *q)
+{
+	const struct qmux_wds_state *st = qmux_wds_state_of(q, false, false);
+	return (st == NULL || st->voice_dial_strip_disable == 0U);
 }
 
 static void
@@ -1689,7 +1708,8 @@ classify_std_msg(uint8_t service, uint16_t msg_id)
 		return APPLE_MSG_PASSTHROUGH;
 
 	case HAKIOS_BB_SVC_NAS:
-		if (msg_id == 0x00E6U || msg_id == 0x010BU || msg_id == 0x555BU ||
+		if (msg_id == 0x00A1U || msg_id == 0x00E2U || msg_id == 0x00E6U ||
+		    msg_id == 0x010BU || msg_id == 0x555BU || msg_id == 0x5562U ||
 		    msg_id == 0x556AU || msg_id == 0x5576U || msg_id == 0x5577U ||
 		    msg_id == 0x5578U) {
 			return APPLE_MSG_REPLY_OK;
@@ -1746,11 +1766,16 @@ classify_std_msg(uint8_t service, uint16_t msg_id)
 	}
 }
 
-/* ---- Outbound Apple >= 0x80 TLV whitelist stripping (Q4.2) ---- */
+/* ---- Outbound Apple >= 0x80 TLV whitelist & VOICE 0x0020 0x60/0x61 stripping (Q4.2 / M6) ---- */
 
 static bool
-should_strip_outbound_tlv(uint8_t service, uint8_t tlv_type)
+should_strip_outbound_tlv(const struct hakios_bb_qmux *q, uint8_t service, uint16_t msg_id, uint8_t tlv_type)
 {
+	/* M6 P0: VOICE_DIAL_CALL (0x0020) carries high-numbered optional TLVs 0x60/0x61 (< 0x80). */
+	if (service == HAKIOS_BB_SVC_VOICE && msg_id == 0x0020U &&
+	    (tlv_type == 0x60U || tlv_type == 0x61U)) {
+		return hakios_bb_qmux_get_voice_dial_tlv_strip(q);
+	}
 	if (tlv_type < 0x80U) {
 		return false;
 	}
@@ -1857,7 +1882,7 @@ qmux_clean_outbound_sdu(struct hakios_bb_qmux *q, uint8_t service,
 		const uint8_t *v = in_tlvs + pos + 3U;
 		pos += 3U + (uint32_t)l;
 
-		if (should_strip_outbound_tlv(service, t)) {
+		if (should_strip_outbound_tlv(q, service, msg_id, t)) {
 			q->tlvs_stripped++;
 			continue;
 		}

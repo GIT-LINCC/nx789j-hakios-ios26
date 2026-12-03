@@ -63,6 +63,8 @@ typedef void (*hakios_bb_pdp_cb_fn)(void *ctx, uint8_t mux_id, uint8_t ip_ver, b
 extern void hakios_bb_qmux_set_pdp_cb(struct hakios_bb_qmux *q, hakios_bb_pdp_cb_fn cb, void *ctx);
 extern void hakios_bb_qmux_set_default_pdp_cb(hakios_bb_pdp_cb_fn cb, void *ctx);
 extern void hakios_bb_qmux_set_pdp_block_mask(struct hakios_bb_qmux *q, uint32_t blocked_mask);
+extern void hakios_bb_qmux_set_voice_dial_tlv_strip(struct hakios_bb_qmux *q, bool enable);
+extern bool hakios_bb_qmux_get_voice_dial_tlv_strip(const struct hakios_bb_qmux *q);
 
 static uint16_t
 rd16(const uint8_t *p)
@@ -977,6 +979,109 @@ test_wds_ipa_pdp_linkage(void)
 	printf("  [PASS] Suite G: WDS 0x00a2/0x004d/0x0020/0x0021/0x0022/0x002d <-> IPA PDP + blockPDPTraffic + SSR\n");
 }
 
+static void
+test_m6_voice_and_nas_call_signaling(void)
+{
+	struct hakios_bb_qmux q;
+	hakios_bb_qmux_init(&q);
+	hakios_bb_qmux_server_new(&q, HAKIOS_BB_SVC_NAS, 1, 0, 103);
+	hakios_bb_qmux_server_new(&q, HAKIOS_BB_SVC_VOICE, 1, 0, 109);
+
+	uint8_t nas_cid = alloc_cid(&q, 0, HAKIOS_BB_SVC_NAS);
+	uint8_t voice_cid = alloc_cid(&q, 0, HAKIOS_BB_SVC_VOICE);
+	uint8_t pkt[256], h0[256], h1[256], m[256], tlv[128];
+
+	/* 1. NAS 0x00A1 (sendImsCallStatusToBaseband), 0x00E2 (selectCallRat), 0x5562 (updateWifiCallStatus) -> OK */
+	static const uint16_t k_nas_ok[] = { 0x00A1U, 0x00E2U, 0x5562U };
+	for (size_t i = 0; i < sizeof(k_nas_ok) / sizeof(k_nas_ok[0]); i++) {
+		uint8_t b = 1U;
+		uint32_t tl = put_tlv(tlv, 0x01, &b, 1);
+		uint32_t fl = mk_qmi_frame(pkt, HAKIOS_BB_SVC_NAS, nas_cid, (uint16_t)(10U + i),
+		    k_nas_ok[i], tlv, (uint16_t)tl);
+		struct hakios_bb_qmux_result r = hakios_bb_qmux_from_host(&q, 0, pkt, fl,
+		    h0, h1, sizeof(h0), m, sizeof(m));
+		assert(r.action == HAKIOS_BB_ACT_TO_HOST && r.host_count == 1U);
+		assert(rd16(h0 + 9U) == k_nas_ok[i]);
+		assert(resp_qmi_err(h0, r.host_len[0], false) == HAKIOS_BB_QMI_ERR_NONE);
+	}
+	/* Neighboring Apple NAS 0x5563 must still reply NOT_SUPPORTED */
+	{
+		uint32_t fl = mk_qmi_frame(pkt, HAKIOS_BB_SVC_NAS, nas_cid, 20U, 0x5563U, NULL, 0);
+		struct hakios_bb_qmux_result r = hakios_bb_qmux_from_host(&q, 0, pkt, fl,
+		    h0, h1, sizeof(h0), m, sizeof(m));
+		assert(r.action == HAKIOS_BB_ACT_TO_HOST && r.host_count == 1U);
+		assert(resp_qmi_err(h0, r.host_len[0], false) == HAKIOS_BB_QMI_ERR_NOT_SUPPORTED);
+	}
+	/* VOICE 0x5562 fallback still replies OK */
+	{
+		uint32_t fl = mk_qmi_frame(pkt, HAKIOS_BB_SVC_VOICE, voice_cid, 21U, 0x5562U, NULL, 0);
+		struct hakios_bb_qmux_result r = hakios_bb_qmux_from_host(&q, 0, pkt, fl,
+		    h0, h1, sizeof(h0), m, sizeof(m));
+		assert(r.action == HAKIOS_BB_ACT_TO_HOST && r.host_count == 1U);
+		assert(resp_qmi_err(h0, r.host_len[0], false) == HAKIOS_BB_QMI_ERR_NONE);
+	}
+
+	/* 2. VOICE 0x0020 (VOICE_DIAL_CALL): default ON strips TLVs 0x60 & 0x61, keeps 0x01/0x10/0x11/0x14 */
+	assert(hakios_bb_qmux_get_voice_dial_tlv_strip(&q) == true);
+	const char num[] = "10086";
+	uint8_t call_type = 0x00U, clir = 0x01U, emerg_cat = 0x00U, tty = 0x03U, norm_emerg = 0x00U;
+	uint32_t tl = 0U;
+	tl += put_tlv(tlv + tl, 0x01, num, 5);
+	tl += put_tlv(tlv + tl, 0x10, &call_type, 1);
+	tl += put_tlv(tlv + tl, 0x11, &clir, 1);
+	tl += put_tlv(tlv + tl, 0x14, &emerg_cat, 1);
+	tl += put_tlv(tlv + tl, 0x60, &tty, 1);
+	tl += put_tlv(tlv + tl, 0x61, &norm_emerg, 1);
+	uint32_t fl = mk_qmi_frame(pkt, HAKIOS_BB_SVC_VOICE, voice_cid, 30U, 0x0020U, tlv, (uint16_t)tl);
+	uint32_t stripped_before = q.tlvs_stripped;
+	struct hakios_bb_qmux_result r = hakios_bb_qmux_from_host(&q, 0, pkt, fl,
+	    h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_MODEM);
+	assert(rd16(m + 3U) == 0x0020U);
+	uint16_t out_tlv_len = rd16(m + 5U);
+	assert(r.modem_len == 7U + out_tlv_len);
+	/* Expected remaining TLVs: 0x01(3+5) + 0x10(4) + 0x11(4) + 0x14(4) = 20 bytes */
+	assert(out_tlv_len == 20U);
+	assert(q.tlvs_stripped == stripped_before + 2U);
+	uint16_t vlen = 0U;
+	const uint8_t *v01 = find_tlv(m + 7U, out_tlv_len, 0x01, &vlen);
+	assert(v01 != NULL && vlen == 5U && memcmp(v01, num, 5U) == 0);
+	assert(find_tlv(m + 7U, out_tlv_len, 0x10, NULL) != NULL);
+	assert(find_tlv(m + 7U, out_tlv_len, 0x11, NULL) != NULL);
+	assert(find_tlv(m + 7U, out_tlv_len, 0x14, NULL) != NULL);
+	assert(find_tlv(m + 7U, out_tlv_len, 0x60, NULL) == NULL);
+	assert(find_tlv(m + 7U, out_tlv_len, 0x61, NULL) == NULL);
+
+	/* 3. Disable VOICE 0x0020 TLV strip via config flag -> 0x60 & 0x61 pass through untouched */
+	hakios_bb_qmux_set_voice_dial_tlv_strip(&q, false);
+	assert(hakios_bb_qmux_get_voice_dial_tlv_strip(&q) == false);
+	stripped_before = q.tlvs_stripped;
+	r = hakios_bb_qmux_from_host(&q, 0, pkt, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_MODEM);
+	out_tlv_len = rd16(m + 5U);
+	assert(out_tlv_len == (uint16_t)tl);
+	assert(r.modem_len == 7U + tl);
+	assert(q.tlvs_stripped == stripped_before);
+	assert(find_tlv(m + 7U, out_tlv_len, 0x60, NULL) != NULL);
+	assert(find_tlv(m + 7U, out_tlv_len, 0x61, NULL) != NULL);
+
+	/* 4. Re-enable strip, and verify non-0x0020 VOICE messages keep TLV 0x60 intact */
+	hakios_bb_qmux_set_voice_dial_tlv_strip(&q, true);
+	assert(hakios_bb_qmux_get_voice_dial_tlv_strip(&q) == true);
+	uint8_t call_id = 1U;
+	uint32_t tl2 = put_tlv(tlv, 0x01, &call_id, 1);
+	tl2 += put_tlv(tlv + tl2, 0x60, &tty, 1);
+	uint32_t fl2 = mk_qmi_frame(pkt, HAKIOS_BB_SVC_VOICE, voice_cid, 31U, 0x0021U, tlv, (uint16_t)tl2);
+	stripped_before = q.tlvs_stripped;
+	r = hakios_bb_qmux_from_host(&q, 0, pkt, fl2, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_MODEM);
+	assert(rd16(m + 5U) == (uint16_t)tl2);
+	assert(q.tlvs_stripped == stripped_before);
+	assert(find_tlv(m + 7U, rd16(m + 5U), 0x60, NULL) != NULL);
+
+	printf("  [PASS] Suite H: M6 P0 NAS 0x00a1/0x00e2/0x5562 OK + VOICE 0x0020 TLV 0x60/0x61 strip & toggle\n");
+}
+
 int
 main(void)
 {
@@ -987,6 +1092,7 @@ main(void)
 	test_std_filtering_and_rewrites();
 	test_fuzz_and_bounds();
 	test_wds_ipa_pdp_linkage();
+	test_m6_voice_and_nas_call_signaling();
 	printf("ALL_BB_M3_HOST_TESTS_PASS\n");
 	return 0;
 }
