@@ -1,0 +1,603 @@
+#!/usr/bin/env python3
+"""Build, audit, and payload-budget root-bbm3.apfs for NX789J Baseband M3 (native CommCenter).
+
+Supports two CommCenter placement strategies and exact side-by-side payload budgeting
+without rebuilding the 7.72 GiB read-only system-full-t119.apfs:
+
+  1. inline (default):
+       Stages patched 23G90 CommCenter directly inside root-bbm3.apfs at /redwood/bin/CommCenter
+       (stored with APFS transparent zlib decmpfs compression via mkapfs.py -z --plain fw),
+       sets com.apple.CommCenter.plist ProgramArguments=["/redwood/bin/CommCenter"].
+       Single-image, zero /var pre-staging dependency!
+  2. var (--commcenter-on-var / --mode var):
+       Omits CommCenter from root-bbm3.apfs (keeping libredwood26_bb.dylib, both LaunchDaemon
+       plists, and inject.conf inside root-bbm3.apfs), sets ProgramArguments=
+       ["/private/var/redwood/bin/CommCenter"], and emits commcenter_var_stage.json.
+
+Strict isolation & verification invariants:
+  - Runs 100% offline on xiaoxin (either directly with --local or dispatched from Windows host).
+  - NEVER writes a single byte to /root/hakios-nx789j (uses PYTHONDONTWRITEBYTECODE=1 and checks
+    RO sentinels before & after). All outputs go to /root/hakios-nx789j-bb/userland-bb/m3-root/.
+  - NEVER touches COM6/COM7/ADB/fastboot/device and NEVER commits any Apple binary into git.
+  - Hard-asserts:
+      * apfsck -cw clean (exit 0)
+      * apfs-tool census + fnvsum 100% bidirectional parity with staging tree
+      * /hal contains ZERO BasebandVoice.driver (preserving BTAudioHALPlugin + RedwoodAudio)
+      * com.apple.CommCenter.plist retains _LimitLoadToDeviceTree=baseband, UserName=_wireless,
+        KeepAlive=True, all 16 MachServices, and zero MachServices collision with other plists
+      * com.apple.abm-helper.plist present and valid
+      * etc/inject.conf < 2048 B and contains /redwood/lib/libredwood26_bb.dylib CommCenter abm-helper
+      * Real XNUP payload budget measured with mkpayload.py against PAYLOAD_MAX_BYTES (95,900,000 B).
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import plistlib
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+REMOTE_HOST_DEFAULT = "xiaoxin"
+REMOTE_SELF_DIR = "/root/hakios-nx789j-bb/userland-bb/src/scripts/host"
+
+# Read-only reference paths on xiaoxin (NEVER written!)
+RO_STAGE_T153 = Path("/root/hakios-nx789j/tmp_test/stage2_trial153_root")
+RO_ABM_HELPER_PLIST = Path("/root/hakios-nx789j/tmp_test/stage2_trial71_root/LaunchDaemons/com.apple.abm-helper.plist")
+RO_STOCK_CC_PLIST = Path("/root/hakios-nx789j-bb/re/extracted/com.apple.CommCenter.plist")
+RO_MKAPFS = Path("/root/hakios-nx789j/repo/userland/tools/apfs/mkapfs.py")
+RO_APFSCK = Path("/root/hakios-nx789j/repo/userland/xnu-deps/build/apfsprogs/apfsck/apfsck")
+RO_APFS_TOOL = Path("/root/hakios-nx789j/repo/userland/apfs-work/apfs-tool")
+RO_FNVSUM = Path("/root/hakios-nx789j/repo/userland/apfs-work/fnvsum")
+RO_MKPAYLOAD = Path("/root/hakios-nx789j/repo/base/xnuloader/mkpayload.py")
+RO_HOST_BIN = Path("/root/hakios-nx789j/host-bin")
+RO_SENTINEL_INJECT = RO_STAGE_T153 / "etc/inject.conf"
+RO_SENTINEL_KERNEL = Path("/root/hakios-nx789j/xnu-12377/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837")
+
+# Isolated writable baseband userland paths on xiaoxin
+BB_USERLAND_OUT = Path("/root/hakios-nx789j-bb/userland-bb/out")
+BB_M3_ROOT_WORK = Path("/root/hakios-nx789j-bb/userland-bb/m3-root")
+BB_M1_KERNEL_REF = Path("/root/hakios-nx789j-bb/build/out/mach.development.bcm2837")
+BB_M1_LOADER_REF = Path("/root/hakios-nx789j-bb/build/loader/loader-nx789j-bb-m1.efi")
+
+INJECT_CONF_MAX_BYTES = 2048
+INJECT_BB_ENTRY = "/redwood/lib/libredwood26_bb.dylib CommCenter abm-helper"
+PAYLOAD_MAX_BYTES = 95_900_000
+EXPECTED_CC_MACH_SERVICE_COUNT = 16
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def fnv1a_64(data: bytes) -> int:
+    h = 0xCBF29CE484222325
+    for b in data:
+        h = ((h ^ b) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def assert_writable_isolated(path: Path) -> None:
+    s = str(path.resolve())
+    if s == "/root/hakios-nx789j" or s.startswith("/root/hakios-nx789j/"):
+        raise SystemExit(f"FATAL: Refusing to write inside read-only /root/hakios-nx789j: {s}")
+
+
+def ro_sentinel_snapshot() -> dict[str, str]:
+    snap: dict[str, str] = {}
+    for label, p in (("inject_conf", RO_SENTINEL_INJECT), ("ro_kernel", RO_SENTINEL_KERNEL)):
+        if p.exists():
+            st = p.stat()
+            snap[label] = f"{st.st_mtime_ns}:{st.st_size}"
+        else:
+            snap[label] = "ABSENT"
+    return snap
+
+
+def update_inject_conf_text(orig_text: str) -> str:
+    base = orig_text.strip()
+    if not base:
+        raise ValueError("Original etc/inject.conf is empty")
+    if INJECT_BB_ENTRY in base:
+        updated = base + "\n"
+    else:
+        sep = " ; " if not base.endswith(";") else " "
+        updated = base + sep + INJECT_BB_ENTRY + "\n"
+
+    raw = updated.encode("utf-8")
+    if b"\x00" in raw:
+        raise ValueError("NUL byte found in inject.conf")
+    if len(raw) >= INJECT_CONF_MAX_BYTES:
+        raise ValueError(
+            f"Updated etc/inject.conf length {len(raw)} B >= kernel exec_inject_conf[{INJECT_CONF_MAX_BYTES}]!"
+        )
+    if INJECT_BB_ENTRY not in updated:
+        raise ValueError("Missing INJECT_BB_ENTRY after update")
+    return updated
+
+
+def build_commcenter_plist(stock_plist_path: Path, program_path: str) -> bytes:
+    obj = plistlib.loads(stock_plist_path.read_bytes())
+    if not isinstance(obj, dict):
+        raise ValueError(f"{stock_plist_path} did not parse as dict")
+    obj["ProgramArguments"] = [program_path]
+    obj.pop("Program", None)
+    return plistlib.dumps(obj, fmt=plistlib.FMT_XML, sort_keys=True)
+
+
+def audit_staging_tree(stage_dir: Path, mode: str, expected_prog: str, host_bin: Path, cc_manifest: dict[str, Any]) -> dict[str, Any]:
+    """Enforce all M3 security, HAL isolation, LaunchDaemon, inject.conf, and signing assertions."""
+    # 1. HAL isolation: BasebandVoice.driver MUST NOT exist
+    hal_dir = stage_dir / "hal"
+    if not hal_dir.is_dir():
+        raise AssertionError(f"Missing /hal directory in {stage_dir}")
+    hal_entries = sorted(p.name for p in hal_dir.iterdir())
+    for p in stage_dir.rglob("*"):
+        if "basebandvoice" in p.name.lower():
+            raise AssertionError(f"FORBIDDEN BasebandVoice artifact found in staging tree: {p}")
+    for req_hal in ("BTAudioHALPlugin.driver", "RedwoodAudio.driver"):
+        if req_hal not in hal_entries:
+            raise AssertionError(f"Missing required HAL entry {req_hal!r} in {hal_entries}")
+
+    # 2. LaunchDaemons/com.apple.CommCenter.plist
+    ld_dir = stage_dir / "LaunchDaemons"
+    la_dir = stage_dir / "LaunchAngels"
+    cc_plist_path = ld_dir / "com.apple.CommCenter.plist"
+    abm_plist_path = ld_dir / "com.apple.abm-helper.plist"
+    if not cc_plist_path.is_file():
+        raise AssertionError("Missing LaunchDaemons/com.apple.CommCenter.plist")
+    if not abm_plist_path.is_file():
+        raise AssertionError("Missing LaunchDaemons/com.apple.abm-helper.plist")
+
+    cc_pl = plistlib.loads(cc_plist_path.read_bytes())
+    assert cc_pl.get("Label") == "com.apple.CommCenter", f"Bad CommCenter Label: {cc_pl.get('Label')}"
+    assert cc_pl.get("_LimitLoadToDeviceTree") == "baseband", (
+        f"Bad _LimitLoadToDeviceTree: {cc_pl.get('_LimitLoadToDeviceTree')}"
+    )
+    assert cc_pl.get("UserName") == "_wireless", f"Bad CommCenter UserName: {cc_pl.get('UserName')}"
+    assert cc_pl.get("KeepAlive") is True, f"Bad CommCenter KeepAlive: {cc_pl.get('KeepAlive')}"
+    assert cc_pl.get("ProgramArguments") == [expected_prog], (
+        f"Unexpected ProgramArguments: {cc_pl.get('ProgramArguments')} != {[expected_prog]}"
+    )
+    cc_ms = cc_pl.get("MachServices")
+    assert isinstance(cc_ms, dict) and len(cc_ms) == EXPECTED_CC_MACH_SERVICE_COUNT, (
+        f"Expected {EXPECTED_CC_MACH_SERVICE_COUNT} CommCenter MachServices, got {len(cc_ms) if isinstance(cc_ms, dict) else type(cc_ms)}"
+    )
+
+    abm_pl = plistlib.loads(abm_plist_path.read_bytes())
+    assert abm_pl.get("Label") == "com.apple.abm-helper", f"Bad abm-helper Label: {abm_pl.get('Label')}"
+    assert abm_pl.get("UserName") == "_wireless", f"Bad abm-helper UserName: {abm_pl.get('UserName')}"
+    assert abm_pl.get("Program") == "/System/Library/PrivateFrameworks/ABMHelper.framework/Support/abm-helper"
+    abm_ms = abm_pl.get("MachServices")
+    assert isinstance(abm_ms, dict) and "com.apple.abm.helper.wireless" in abm_ms
+
+    # Check MachServices collisions across all active LaunchDaemons & LaunchAngels
+    new_services = set(cc_ms.keys()) | set(abm_ms.keys())
+    for check_dir in (ld_dir, la_dir):
+        if not check_dir.is_dir():
+            continue
+        for other in sorted(check_dir.glob("*.plist")):
+            if other.name in ("com.apple.CommCenter.plist", "com.apple.abm-helper.plist"):
+                continue
+            od = plistlib.loads(other.read_bytes())
+            if od.get("Disabled") is True:
+                continue
+            oms = od.get("MachServices")
+            if isinstance(oms, dict):
+                overlap = new_services & set(oms.keys())
+                if overlap:
+                    raise AssertionError(f"MachService collision with {check_dir.name}/{other.name}: {sorted(overlap)}")
+
+    # 3. etc/inject.conf
+    inject_path = stage_dir / "etc/inject.conf"
+    inject_raw = inject_path.read_bytes()
+    inject_txt = inject_raw.decode("utf-8")
+    assert len(inject_raw) < INJECT_CONF_MAX_BYTES, f"inject.conf too long: {len(inject_raw)} >= {INJECT_CONF_MAX_BYTES}"
+    assert INJECT_BB_ENTRY in inject_txt, "inject.conf missing libredwood26_bb.dylib CommCenter abm-helper"
+
+    # 4. libredwood26_bb.dylib & CommCenter signing/mode checks
+    bb_dylib = stage_dir / "lib/libredwood26_bb.dylib"
+    assert bb_dylib.is_file(), "Missing lib/libredwood26_bb.dylib"
+    assert (bb_dylib.stat().st_mode & 0o755) == 0o755, f"Bad mode on {bb_dylib}"
+    subprocess.run([str(host_bin / "codesign"), "-v", str(bb_dylib)], check=True)
+
+    cc_staged = stage_dir / "bin/CommCenter"
+    if mode == "inline":
+        assert cc_staged.is_file(), "Missing bin/CommCenter in inline mode"
+        assert (cc_staged.stat().st_mode & 0o755) == 0o755, f"Bad mode on {cc_staged}"
+        assert sha256_file(cc_staged) == cc_manifest["output"]["sha256"], "Staged CommCenter SHA mismatch"
+        subprocess.run([str(host_bin / "codesign"), "-v", str(cc_staged)], check=True)
+    else:
+        assert not cc_staged.exists(), "bin/CommCenter must NOT be inside root-bbm3.apfs in var mode"
+
+    return {
+        "hal_entries": hal_entries,
+        "baseband_voice_present": False,
+        "commcenter_mach_services": len(cc_ms),
+        "abm_helper_present": True,
+        "inject_conf_bytes": len(inject_raw),
+        "inject_conf_headroom_bytes": (INJECT_CONF_MAX_BYTES - 1) - len(inject_raw),
+        "commcenter_in_apfs": mode == "inline",
+        "commcenter_program": expected_prog,
+    }
+
+
+def verify_apfs_readback(image: Path, stage_dir: Path, mode: str) -> dict[str, Any]:
+    """Run read-only apfsck -cw AND bidirectional apfs-tool census + fnvsum verification."""
+    # 1. apfsck -cw (must exit 0 with clean container)
+    r_ck = subprocess.run([str(RO_APFSCK), "-cw", str(image)], capture_output=True, text=True)
+    if r_ck.returncode != 0:
+        raise RuntimeError(f"apfsck -cw FAILED (rc={r_ck.returncode}): {r_ck.stdout}\n{r_ck.stderr}")
+
+    # 2. Expected census from staging directory (mirrors check-image.py without writing to /root/hakios-nx789j)
+    want: dict[str, str] = {}
+    reg_files: list[tuple[str, str, list[Any]]] = []
+
+    def walk_fs(cur_dir: Path, rel_prefix: str) -> None:
+        for entry in sorted(cur_dir.iterdir(), key=lambda p: p.name):
+            rel = f"{rel_prefix}/{entry.name}"
+            st = os.lstat(entry)
+            mode_bits = st.st_mode
+            if stat.S_ISDIR(mode_bits):
+                want[rel] = f"{rel}\t4\t{mode_bits:06o}\t0\t0\t0\t{0:016x}"
+                walk_fs(entry, rel)
+            elif stat.S_ISLNK(mode_bits):
+                target = os.readlink(entry).encode("utf-8")
+                want[rel] = f"{rel}\t10\t{mode_bits:06o}\t0\t0\t{len(target)}\t{fnv1a_64(target):016x}"
+            elif stat.S_ISREG(mode_bits):
+                reg_files.append((rel, str(entry), [8, mode_bits, 0, 0, st.st_size]))
+            else:
+                raise ValueError(f"Unsupported file type at {entry}: mode={oct(mode_bits)}")
+
+    walk_fs(stage_dir, "")
+    if reg_files:
+        fnv_in = "\n".join(src for _, src, _ in reg_files) + "\n"
+        r_fnv = subprocess.run([str(RO_FNVSUM)], input=fnv_in, capture_output=True, text=True, check=True)
+        fnv_lines = r_fnv.stdout.splitlines()
+        if len(fnv_lines) != len(reg_files):
+            raise RuntimeError(f"fnvsum output count mismatch: {len(fnv_lines)} != {len(reg_files)}")
+        for (rel, _, fields), fline in zip(reg_files, fnv_lines):
+            hval = int(fline.split("\t")[0], 16)
+            want[rel] = f"{rel}\t{fields[0]}\t{fields[1]:06o}\t{fields[2]}\t{fields[3]}\t{fields[4]}\t{hval:016x}"
+
+    env = dict(os.environ, APFS_TOOL_VOLUME="0")
+    r_tool = subprocess.run([str(RO_APFS_TOOL), "census", str(image)], capture_output=True, text=True, env=env)
+    if r_tool.returncode != 0:
+        raise RuntimeError(f"apfs-tool census failed (rc={r_tool.returncode}): {r_tool.stderr}")
+
+    got = {line.split("\t")[0]: line for line in r_tool.stdout.splitlines() if line}
+    missing = sorted(set(want) - set(got))
+    extra = sorted(set(got) - set(want))
+    differ = sorted(p for p in (set(want) & set(got)) if want[p] != got[p])
+    if missing or extra or differ:
+        raise RuntimeError(
+            f"apfs-tool census mismatch: missing={missing[:5]} extra={extra[:5]} differ={differ[:5]}"
+        )
+
+    # Confirm key readback paths directly inside the verified APFS volume
+    assert "/LaunchDaemons/com.apple.CommCenter.plist" in got
+    assert "/LaunchDaemons/com.apple.abm-helper.plist" in got
+    assert "/lib/libredwood26_bb.dylib" in got
+    assert "/etc/inject.conf" in got
+    assert not any("basebandvoice" in p.lower() for p in got), "BasebandVoice detected in APFS census!"
+    if mode == "inline":
+        assert "/bin/CommCenter" in got
+    else:
+        assert "/bin/CommCenter" not in got
+
+    return {
+        "apfsck_cw": "clean",
+        "census_entries": len(got),
+        "census_bidirectional_match": True,
+    }
+
+
+def measure_xnup_payload(
+    apfs_path: Path,
+    work_dir: Path,
+    tag: str,
+    kernel_ref: Path,
+    loader_ref: Path,
+) -> dict[str, Any]:
+    """Pack a real test XNUP payload with mkpayload.py to measure exact PAYLOAD_BYTES and headroom."""
+    if not kernel_ref.is_file() or not loader_ref.is_file():
+        return {"measured": False, "reason": f"Missing kernel/loader ref ({kernel_ref}, {loader_ref})"}
+
+    test_payload = work_dir / f".budget-payload-{tag}.bin"
+    if test_payload.exists():
+        test_payload.unlink()
+
+    sample_cmdline = (
+        "rd=md0 ufs=2 dsu_unixnu=1 ufs_write=1 var_store=1 var_fs=hfs adsp=1 dadawifi=4 cam=5 "
+        "nxlog-id=bbm3 bb_efs=1 mpss_probe=6 bb=1 mpss_keep=1"
+    )
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+    subprocess.run(
+        [
+            sys.executable,
+            str(RO_MKPAYLOAD),
+            "-o",
+            str(test_payload),
+            f"loader.efi={loader_ref}",
+            f"kernel={kernel_ref}",
+            f"ramdisk={apfs_path}",
+            "--cmdline",
+            sample_cmdline,
+        ],
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    psz = test_payload.stat().st_size
+    test_payload.unlink()
+    headroom = PAYLOAD_MAX_BYTES - psz
+    return {
+        "measured": True,
+        "kernel_bytes": kernel_ref.stat().st_size,
+        "loader_bytes": loader_ref.stat().st_size,
+        "ramdisk_apfs_bytes": apfs_path.stat().st_size,
+        "payload_bytes": psz,
+        "payload_mib": round(psz / (1024 * 1024), 2),
+        "payload_limit_bytes": PAYLOAD_MAX_BYTES,
+        "payload_limit_mib": round(PAYLOAD_MAX_BYTES / (1024 * 1024), 2),
+        "headroom_bytes": headroom,
+        "headroom_mib": round(headroom / (1024 * 1024), 2),
+        "fits_within_limit": psz <= PAYLOAD_MAX_BYTES,
+    }
+
+
+def build_one_variant(
+    mode: str,
+    work_dir: Path,
+    *,
+    stage_t153: Path = RO_STAGE_T153,
+    userland_out: Path = BB_USERLAND_OUT,
+    host_bin: Path = RO_HOST_BIN,
+    kernel_ref: Path = BB_M1_KERNEL_REF,
+    loader_ref: Path = BB_M1_LOADER_REF,
+) -> dict[str, Any]:
+    """Stage, audit, pack with mkapfs.py, verify with apfsck -cw + apfs-tool, and budget payload."""
+    assert_writable_isolated(work_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    tag = mode
+    stage_dir = work_dir / f"stage-{tag}"
+    out_apfs = work_dir / f"root-bbm3-{tag}.apfs"
+
+    cc_bin = userland_out / "CommCenter"
+    cc_manifest_path = userland_out / "commcenter_bb_manifest.json"
+    bb_dylib = userland_out / "libredwood26_bb.dylib"
+    for req in (stage_t153, RO_STOCK_CC_PLIST, RO_ABM_HELPER_PLIST, cc_bin, cc_manifest_path, bb_dylib):
+        if not req.exists():
+            raise FileNotFoundError(f"Missing required input: {req}")
+
+    cc_manifest = json.loads(cc_manifest_path.read_text(encoding="utf-8"))
+
+    if stage_dir.exists():
+        shutil.rmtree(stage_dir)
+    shutil.copytree(stage_t153, stage_dir, symlinks=True)
+
+    # 1. Stage libredwood26_bb.dylib
+    dst_dylib = stage_dir / "lib/libredwood26_bb.dylib"
+    shutil.copy2(bb_dylib, dst_dylib)
+    os.chmod(dst_dylib, 0o755)
+
+    # 2. Stage CommCenter (inline) or point to /private/var/redwood/bin/CommCenter (var)
+    if mode == "inline":
+        expected_prog = "/redwood/bin/CommCenter"
+        dst_cc = stage_dir / "bin/CommCenter"
+        shutil.copy2(cc_bin, dst_cc)
+        os.chmod(dst_cc, 0o755)
+    elif mode == "var":
+        expected_prog = "/private/var/redwood/bin/CommCenter"
+        var_stage_meta = {
+            "schema": "hakios.bb.m3.var_stage.v1",
+            "source_on_xiaoxin": str(cc_bin),
+            "device_target_path": expected_prog,
+            "mode": "0755",
+            "sha256": cc_manifest["output"]["sha256"],
+            "cdhash": cc_manifest["output"]["cdhash"],
+            "size": cc_bin.stat().st_size,
+        }
+        (work_dir / "commcenter_var_stage.json").write_text(
+            json.dumps(var_stage_meta, indent=2) + "\n", encoding="utf-8", newline="\n"
+        )
+    else:
+        raise ValueError(f"Unsupported mode: {mode!r}")
+
+    # 3. Restore LaunchDaemons/com.apple.CommCenter.plist & com.apple.abm-helper.plist
+    cc_plist_bytes = build_commcenter_plist(RO_STOCK_CC_PLIST, expected_prog)
+    (stage_dir / "LaunchDaemons/com.apple.CommCenter.plist").write_bytes(cc_plist_bytes)
+    os.chmod(stage_dir / "LaunchDaemons/com.apple.CommCenter.plist", 0o644)
+
+    dst_abm = stage_dir / "LaunchDaemons/com.apple.abm-helper.plist"
+    shutil.copy2(RO_ABM_HELPER_PLIST, dst_abm)
+    os.chmod(dst_abm, 0o644)
+
+    # 4. Update etc/inject.conf
+    inject_path = stage_dir / "etc/inject.conf"
+    updated_inject = update_inject_conf_text(inject_path.read_text(encoding="utf-8"))
+    inject_path.write_text(updated_inject, encoding="utf-8", newline="\n")
+
+    # 5. Audit staging tree BEFORE packing
+    stage_audit = audit_staging_tree(stage_dir, mode, expected_prog, host_bin, cc_manifest)
+
+    # 6. Pack APFS via read-only mkapfs.py (PYTHONDONTWRITEBYTECODE=1 -> ZERO writes to /root/hakios-nx789j)
+    if out_apfs.exists():
+        out_apfs.unlink()
+    mkapfs_cmd = [sys.executable, str(RO_MKAPFS), "-z", "--plain", "fw", "-o", str(out_apfs), f"redwood={stage_dir}"]
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+    subprocess.run(mkapfs_cmd, env=env, check=True)
+
+    # 7. Verify APFS readback via apfsck -cw + apfs-tool census
+    apfs_verify = verify_apfs_readback(out_apfs, stage_dir, mode)
+
+    apfs_size = out_apfs.stat().st_size
+    apfs_sha = sha256_file(out_apfs)
+    (work_dir / f"root-bbm3-{tag}.apfs.sha256").write_text(
+        f"{apfs_sha}  {out_apfs.name}\n", encoding="utf-8", newline="\n"
+    )
+
+    # 8. Measure exact XNUP payload budget
+    budget = measure_xnup_payload(out_apfs, work_dir, tag, kernel_ref, loader_ref)
+
+    return {
+        "variant": tag,
+        "mode": mode,
+        "apfs_path": str(out_apfs),
+        "apfs_bytes": apfs_size,
+        "apfs_mib": round(apfs_size / (1024 * 1024), 2),
+        "apfs_sha256": apfs_sha,
+        "stage_audit": stage_audit,
+        "apfs_verify": apfs_verify,
+        "xnup_budget": budget,
+    }
+
+
+def run_local(args: argparse.Namespace) -> int:
+    work_dir: Path = args.work_dir
+    assert_writable_isolated(work_dir)
+    sentinel_before = ro_sentinel_snapshot()
+
+    mode = "var" if args.commcenter_on_var else args.mode
+    if args.dry_run:
+        # Read-only validation of all inputs + inject.conf length math without writing APFS
+        for req in (
+            RO_STAGE_T153, RO_STOCK_CC_PLIST, RO_ABM_HELPER_PLIST, RO_MKAPFS, RO_APFSCK,
+            RO_APFS_TOOL, RO_FNVSUM, RO_MKPAYLOAD, BB_USERLAND_OUT / "CommCenter",
+            BB_USERLAND_OUT / "libredwood26_bb.dylib", BB_USERLAND_OUT / "commcenter_bb_manifest.json",
+        ):
+            if not req.exists():
+                raise FileNotFoundError(f"Missing required input: {req}")
+        upd = update_inject_conf_text((RO_STAGE_T153 / "etc/inject.conf").read_text(encoding="utf-8"))
+        cc_pl = plistlib.loads(RO_STOCK_CC_PLIST.read_bytes())
+        abm_pl = plistlib.loads(RO_ABM_HELPER_PLIST.read_bytes())
+        hal_names = sorted(p.name for p in (RO_STAGE_T153 / "hal").iterdir())
+        assert not any("basebandvoice" in n.lower() for n in hal_names)
+        assert cc_pl.get("_LimitLoadToDeviceTree") == "baseband"
+        assert cc_pl.get("UserName") == "_wireless"
+        assert len(cc_pl.get("MachServices", {})) == EXPECTED_CC_MACH_SERVICE_COUNT
+        assert abm_pl.get("Label") == "com.apple.abm-helper"
+        print(
+            f"=== [pack_bb_m3_root] DRY-RUN OK (mode={mode}) ===\n"
+            f"  inject.conf : {len(upd.encode('utf-8'))} / {INJECT_CONF_MAX_BYTES - 1} B\n"
+            f"  /hal        : {hal_names} (BasebandVoice absent)\n"
+            f"  CommCenter  : {len(cc_pl['MachServices'])} MachServices, _LimitLoadToDeviceTree=baseband, UserName=_wireless\n"
+            f"  abm-helper  : present ({abm_pl['Program']})\n"
+            f"PACK_BB_M3_ROOT_DRY_RUN_OK"
+        )
+        return 0
+
+    results: list[dict[str, Any]] = []
+    if args.compare_both:
+        results.append(build_one_variant("inline", work_dir))
+        results.append(build_one_variant("var", work_dir))
+        chosen = results[0] if mode == "inline" else results[1]
+    else:
+        chosen = build_one_variant(mode, work_dir)
+        results.append(chosen)
+
+    # Point canonical root-bbm3.apfs + .sha256 at the selected mode
+    canonical = work_dir / "root-bbm3.apfs"
+    shutil.copy2(Path(chosen["apfs_path"]), canonical)
+    (work_dir / "root-bbm3.apfs.sha256").write_text(
+        f"{chosen['apfs_sha256']}  root-bbm3.apfs\n", encoding="utf-8", newline="\n"
+    )
+
+    sentinel_after = ro_sentinel_snapshot()
+    if sentinel_before != sentinel_after:
+        raise RuntimeError(f"FATAL: Read-only sentinel under /root/hakios-nx789j changed: {sentinel_before} -> {sentinel_after}")
+
+    report = {
+        "schema": "hakios.bb.m3.root_apfs.v1",
+        "selected_mode": mode,
+        "canonical_apfs": str(canonical),
+        "canonical_sha256": chosen["apfs_sha256"],
+        "ro_sentinel_unchanged": True,
+        "variants": results,
+    }
+    report_path = work_dir / "root_bbm3_report.json"
+    report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8", newline="\n")
+
+    print("=== [pack_bb_m3_root] M3 ROOT APFS BUILD & AUDIT SUMMARY ===")
+    for v in results:
+        b = v["xnup_budget"]
+        b_str = (
+            f"payload={b['payload_bytes']} B ({b['payload_mib']} MiB / {b['payload_limit_mib']} MiB), "
+            f"headroom={b['headroom_bytes']} B ({b['headroom_mib']} MiB), fits={b['fits_within_limit']}"
+            if b.get("measured")
+            else f"budget=unmeasured ({b.get('reason')})"
+        )
+        print(
+            f"  [{v['variant']:14s}] apfs={v['apfs_bytes']:10d} B ({v['apfs_mib']:5.2f} MiB) "
+            f"apfsck={v['apfs_verify']['apfsck_cw']} census={v['apfs_verify']['census_entries']} | {b_str}"
+        )
+    print(
+        f"  Selected canonical: {canonical} ({chosen['apfs_bytes']} B, sha256={chosen['apfs_sha256'][:16]}...)\n"
+        f"  inject.conf       : {chosen['stage_audit']['inject_conf_bytes']} / {INJECT_CONF_MAX_BYTES - 1} B "
+        f"(headroom={chosen['stage_audit']['inject_conf_headroom_bytes']} B)\n"
+        f"  HAL isolation     : {chosen['stage_audit']['hal_entries']} (BasebandVoice.driver absent)\n"
+        f"  Report JSON       : {report_path}\n"
+        f"PACK_BB_M3_ROOT_OK"
+    )
+    return 0
+
+
+def dispatch_to_xiaoxin(argv: list[str], host: str) -> int:
+    """Sync this script via pure-LF stdin to xiaoxin and invoke it with --local."""
+    raw = Path(__file__).read_bytes().replace(b"\r\n", b"\n")
+    if b"\r" in raw:
+        raise ValueError("CR byte remained in pack_bb_m3_root.py")
+
+    remote_script = f"{REMOTE_SELF_DIR}/pack_bb_m3_root.py"
+    subprocess.run(
+        ["ssh", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes", host, f"wsl -d Ubuntu-24.04 -u root -- mkdir -p {REMOTE_SELF_DIR}"],
+        check=True,
+    )
+    subprocess.run(
+        ["ssh", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes", host, f"wsl -d Ubuntu-24.04 -u root -- tee {remote_script}"],
+        input=raw,
+        stdout=subprocess.DEVNULL,
+        check=True,
+    )
+
+    fwd_args = [a for a in argv if a != "--local"]
+    cmd_line = " ".join(["PYTHONDONTWRITEBYTECODE=1", "python3", shlex.quote(remote_script), "--local"] + [shlex.quote(a) for a in fwd_args])
+    bash_payload = f"set -euo pipefail\n{cmd_line}\n".encode("utf-8")
+    proc = subprocess.run(
+        ["ssh", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes", host, "wsl -d Ubuntu-24.04 -u root -- bash -s"],
+        input=bash_payload,
+    )
+    return proc.returncode
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    ap = argparse.ArgumentParser(description="Build & audit root-bbm3.apfs (inline CommCenter vs /var CommCenter).")
+    ap.add_argument("--host", default=REMOTE_HOST_DEFAULT, help="Remote Linux builder SSH alias (default: xiaoxin)")
+    ap.add_argument("--local", action="store_true", help="Execute directly on local Linux host (xiaoxin)")
+    ap.add_argument("--mode", choices=("inline", "var"), default="inline", help="CommCenter placement strategy (default: inline)")
+    ap.add_argument("--commcenter-on-var", action="store_true", help="Alias for --mode var (/private/var/redwood/bin/CommCenter)")
+    ap.add_argument("--compare-both", action="store_true", help="Build & benchmark inline (-z) and var strategies side-by-side")
+    ap.add_argument("--work-dir", type=Path, default=BB_M3_ROOT_WORK, help="Isolated writable output directory on xiaoxin")
+    ap.add_argument("--dry-run", action="store_true", help="Validate inputs, HAL isolation, plists & inject.conf bounds without packing")
+    args = ap.parse_args(raw_argv)
+
+    if not args.local and os.name == "nt":
+        return dispatch_to_xiaoxin(raw_argv, args.host)
+    return run_local(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
