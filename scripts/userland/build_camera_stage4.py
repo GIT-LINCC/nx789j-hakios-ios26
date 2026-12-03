@@ -135,6 +135,7 @@ def build_torch26_dylib():
         USERLAND / "camera_device.c",
         USERLAND / "camera_isp.c",
         USERLAND / "camera_pdaf.c",
+        USERLAND / "cam3ad_client.c",
     ]
     for s in sources:
         assert s.is_file(), f"Missing {s}"

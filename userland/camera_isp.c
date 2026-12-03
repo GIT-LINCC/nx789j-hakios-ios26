@@ -53,6 +53,20 @@ tone(struct isp *isp, float drc)
 }
 
 void
+isp_set_drc(struct isp *isp, float drc)
+{
+	if (isp == NULL || !isfinite(drc)) {
+		return;
+	}
+	if (drc < 1.0f) drc = 1.0f;
+	if (drc > 2.5f) drc = 2.5f;
+	float next = (isp->drc > 0.0f) ? (isp->drc * 0.75f + drc * 0.25f) : drc;
+	if (fabsf(next - isp->drc) > 0.01f * (isp->drc > 0.0f ? isp->drc : 1.0f)) {
+		tone(isp, next);
+	}
+}
+
+void
 isp_init(struct isp *isp)
 {
 	memset(isp, 0, sizeof(*isp));

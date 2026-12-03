@@ -6,6 +6,7 @@
 #include <sys/sysctl.h>
 #include "camera_isp_gpu.h"
 #include "camera_pdaf.h"
+#include "cam3ad_client.h"
 
 /*
  * ModuleInfo follows V53/CameraSetup.plist's ModuleIDSchemeVersion 1 and BWFigVideoCaptureDevice:
@@ -874,6 +875,10 @@ struct af {
 	float           pdaf_prev_abs_pd;
 	unsigned        fine_ext;
 	uint32_t        fine_span;
+	/* Stock Qualcomm cam3ad client (shared by worker 3A & PDLib) */
+	struct cam3ad_client *cam3ad;
+	float           cur_gain;
+	float           cur_exp_sec;
 };
 
 static double
@@ -1051,6 +1056,25 @@ af_pdaf_measure(int device, struct af *af, const float window[4], struct pdaf_re
 		return false;
 	}
 	float sgn = (af->pd_sign < 0.0f) ? -1.0f : 1.0f;
+	if (af->cam3ad != NULL && af->cam3ad->session_ready && af->cam3ad->pdlib_ready) {
+		cam3ad_step_pd_resp_t rpd;
+		if (cam3ad_client_step_pd(af->cam3ad, req.sequence, af->pd_buf,
+		    req.width, req.height, req.stride, req.copied_bytes,
+		    window, af->cur_gain > 0.0f ? af->cur_gain : 1.0f, 1.0f,
+		    af->cur_exp_sec > 0.0f ? af->cur_exp_sec : 0.016f,
+		    (int32_t)req.focus, &rpd)) {
+			memset(out, 0, sizeof(*out));
+			out->phase_px = rpd.phase_diff;
+			out->defocus_dac = rpd.defocus_dac * sgn;
+			out->confidence = (rpd.proc_result == 1 && rpd.confidence > 0) ? (uint32_t)rpd.confidence : 0u;
+			out->dcc_slope = (fabsf(rpd.phase_diff) > 0.05f) ? fabsf(rpd.defocus_dac / rpd.phase_diff) : 35.5f;
+			out->valid = (rpd.proc_result == 1 && out->confidence > 0u);
+			say("focus: cam3ad-pdlib seq=%llu(r0=%llu) at=%u defocus=%dum(%+.1fdac) pd=%+.2f conf=%u res=%d (%uus)",
+			    (unsigned long long)req.sequence, (unsigned long long)req.rdi0_sequence, req.focus,
+			    rpd.defocus_um, out->defocus_dac, out->phase_px, out->confidence, rpd.proc_result, rpd.proc_us);
+			return out->valid;
+		}
+	}
 	pdaf_compute_2pd(af->pd_buf, req.width, req.height, req.stride, 64u,
 	    af->eep_loaded ? &af->eep : NULL,
 	    window[0], window[1], window[2], window[3], sgn, out);
@@ -1622,13 +1646,21 @@ worker(void *context)
 	uint32_t tuned_for = ~0u;
 	float lux = -1, cct = -1;
 	struct af af = { 0 };
+	struct cam3ad_client cam3ad;
+	cam3ad_bg_cell_t *bg_grid = malloc(sizeof(cam3ad_bg_cell_t) * CAM3AD_BG_CELLS);
 	uint32_t active_mode = stream_desired_hw_mode(s);
 	int device = camera_native_open_mode(s->camera->sensor, active_mode, &profile);
 
+	cam3ad_client_init(&cam3ad);
+	af.cam3ad = &cam3ad;
+	af.cur_gain = 1.0f;
+	af.cur_exp_sec = 0.016f;
 	pthread_setname_np("redwood-camera");
 	(void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 	if (device < 0) {
 		say("no %s (%s): no frames", REDWOOD_CAMERA_DEVICE, strerror(errno));
+		free(bg_grid);
+		cam3ad_client_close(&cam3ad);
 		s->state = CAM_STREAM_FAULTED;
 		return NULL;
 	}
@@ -1648,6 +1680,8 @@ worker(void *context)
 	bytes = bytes_cap = sizeof(struct redwood_camera_frame) + (size_t)profile.stride * profile.height;
 	buffer = malloc(bytes_cap);
 	if (buffer == NULL) {
+		free(bg_grid);
+		cam3ad_client_close(&cam3ad);
 		camera_native_stop(device);
 		s->state = CAM_STREAM_FAULTED;
 		return NULL;
@@ -1716,6 +1750,7 @@ worker(void *context)
 			af.ae_wait_frames = 0;
 			af.pd_enabled = (profile.info_flags & REDWOOD_CAM_INFO_FLAG_PDAF_2PD) != 0u;
 			af.eep_loaded = false;
+			cam3ad.session_ready = false;
 			say("stream: hot-switched sensor %u -> mode %u (%ux%u @ %.2f fps, pdaf=%u)",
 			    s->camera->sensor, active_mode, profile.width, profile.height,
 			    profile.fps_milli / 1000.0, af.pd_enabled ? 1u : 0u);
@@ -1773,17 +1808,125 @@ worker(void *context)
 			tuned_for = f->sensor;
 			load_tuning(&isp, f->sensor);
 		}
+		pthread_mutex_lock(&s->lock);
+		isp.bias = s->exposure_bias / 256.0f;
+		pthread_mutex_unlock(&s->lock);
+		/* Lock VTS to frame_lines_min in 60/120/240fps HFR modes so indoor AE uses gain
+		 * instead of halving frame rate. */
+		isp.max_frame_lines = (profile.fps_milli >= 55000u) ? f->frame_lines_min : 0u;
+		af.cur_gain = (f->gain_unity > 0u && f->gain > 0u) ? ((float)f->gain / (float)f->gain_unity) : 1.0f;
+		af.cur_exp_sec = (float)((uint64_t)f->exposure_lines * (uint64_t)f->line_ns) * 1e-9f;
+
 		if (run_3a) {
 			isp_measure(&isp, f, raw, &st);
-			isp_awb(&isp, &st);
 		}
 		mark[0] = mach_absolute_time();
-		if (run_3a) {
-			float measured_lux = lux_index(&isp, f);
-			if (isfinite(measured_lux)) {
-				lux = lux < 0 ? measured_lux : lux * 0.9f + measured_lux * 0.1f;
+
+		bool used_stock_awb = false;
+		bool used_stock_aec = false;
+		if (run_3a && f->sensor == 1u && bg_grid != NULL && !cam3ad_client_is_disabled(&cam3ad)) {
+			if (!af.eep_loaded) {
+				memset(&af.eep, 0, sizeof(af.eep));
+				if (ioctl(device, CAMIOC_G_EEPROM, &af.eep) == 0 && af.eep.probed != 0u) {
+					af.eep_loaded = true;
+					say("focus: EEPROM loaded valid=%#x csum=%#x af=%u/%u awb=%u/%u gm=%ux%u dcc=%ux%u(q=%u)",
+					    af.eep.valid_mask, af.eep.csum_mask, af.eep.af_inf, af.eep.af_macro,
+					    af.eep.awb_rg, af.eep.awb_bg,
+					    af.eep.pd_gm_w, af.eep.pd_gm_h, af.eep.pd_dcc_w, af.eep.pd_dcc_h, af.eep.pd_dcc_q);
+				}
 			}
-			cct = cct < 0 ? colour_temperature(&isp) : cct * 0.97f + colour_temperature(&isp) * 0.03f;
+			if (!cam3ad.session_ready) {
+				float fps_max = profile.fps_milli > 0u ? ((float)profile.fps_milli / 1000.0f) : 30.0f;
+				float fps_min = (profile.fps_milli >= 55000u) ? fps_max : 20.0f;
+				cam3ad_reset_resp_t rr;
+				if (cam3ad_client_reset(&cam3ad, f, &af.eep, af.eep_loaded,
+				    fps_min, fps_max, &rr)) {
+					say("cam3ad: session active (%ux%u fps=%.1f..%.1f awb=%u aec=%u pd=%u otp=%.4f/%.4f)",
+					    f->width, f->height, fps_min, fps_max,
+					    rr.awb_ready, rr.aec_ready, rr.pdlib_ready, rr.otp_rg, rr.otp_bg);
+				}
+			}
+			if (cam3ad.session_ready) {
+				uint32_t saved_wait = isp.ae_wait;
+				uint32_t saved_settle = isp.ae_settle;
+				bool ae_pend = false;
+				if (isp.ae_wait > 0u && (f->exposure_lines != isp.asked_lines || f->gain != isp.asked_gain)) {
+					isp.ae_wait--;
+					ae_pend = true;
+				} else {
+					isp.ae_wait = 0u;
+					if (isp.ae_settle > 0u) {
+						isp.ae_settle--;
+						ae_pend = true;
+					}
+				}
+				cam3ad_extract_awbbg_raw10(raw, f->width, f->height, f->stride, f->bayer, f->black, bg_grid);
+				uint32_t sflags = CAM3AD_F_RUN_AWB | (ae_pend ? 0u : CAM3AD_F_RUN_AEC);
+				uint64_t cur_exp_ns = (uint64_t)f->exposure_lines * (uint64_t)f->line_ns;
+				cam3ad_step_3a_resp_t r3a;
+				if (cam3ad_client_step_3a(&cam3ad, f->sequence, cur_exp_ns, af.cur_gain,
+				    isp.bias, sflags, bg_grid, &r3a)) {
+					if (r3a.awb_valid) {
+						isp.wb[0] = r3a.wb_r;
+						isp.wb[1] = 1.0f;
+						isp.wb[2] = r3a.wb_b;
+						isp.awb_frames++;
+						cct = (float)r3a.cct;
+						used_stock_awb = true;
+					}
+					if (ae_pend) {
+						used_stock_aec = true;
+					} else if (r3a.aec_valid) {
+						lux = r3a.lux_index;
+						isp_set_drc(&isp, r3a.adrc_gain);
+						uint32_t q_lines = 0u, q_gain = 0u, q_vts = 0u;
+						float q_dg = 1.0f;
+						if (cam3ad_quantize_exposure(r3a.next_exp_ns, r3a.next_gain, r3a.digital_gain,
+						    f, isp.max_frame_lines, &q_lines, &q_gain, &q_vts, &q_dg)) {
+							isp.digital = q_dg;
+							isp.asked_lines = q_lines;
+							isp.asked_gain = q_gain;
+							isp.asked_frame_lines = q_vts;
+							isp.ae_wait = ISP_AE_READBACK_FRAMES;
+							isp.ae_settle = 1u;
+							isp.ae_steps++;
+							memset(&c, 0, sizeof(c));
+							c.command = REDWOOD_CAMERA_EXPOSURE;
+							c.a = q_lines;
+							c.b = q_gain;
+							c.c = q_vts;
+							(void)write(device, &c, sizeof(c));
+						} else {
+							isp.digital = q_dg;
+						}
+						used_stock_aec = true;
+					}
+					if (s->frames == 0 || s->frames == 5 || s->frames == 15 ||
+					    s->frames == 30 || s->frames == 60 || (s->frames % 300) == 0) {
+						say("cam3ad: f=%llu (%uus) aec=%u(Lux=%.1f ISO=%u ET=%.2fms G=%.2fx ADRC=%.2f st=%u) awb=%u(R=%.3f B=%.3f CCT=%uK st=%u)",
+						    (unsigned long long)f->sequence, r3a.proc_us,
+						    r3a.aec_valid, r3a.lux_index, r3a.iso,
+						    (double)r3a.next_exp_ns * 1e-6, r3a.next_gain, r3a.adrc_gain, r3a.aec_settled,
+						    r3a.awb_valid, r3a.wb_r, r3a.wb_b, r3a.cct, r3a.awb_state);
+					}
+				} else {
+					isp.ae_wait = saved_wait;
+					isp.ae_settle = saved_settle;
+				}
+			}
+		}
+
+		if (run_3a) {
+			if (!used_stock_awb) {
+				isp_awb(&isp, &st);
+				cct = cct < 0 ? colour_temperature(&isp) : cct * 0.97f + colour_temperature(&isp) * 0.03f;
+			}
+			if (!used_stock_aec) {
+				float measured_lux = lux_index(&isp, f);
+				if (isfinite(measured_lux)) {
+					lux = lux < 0 ? measured_lux : lux * 0.9f + measured_lux * 0.1f;
+				}
+			}
 			if (lux >= 0) {
 				isp_tune(&isp, lux, cct);
 			}
@@ -1811,14 +1954,8 @@ worker(void *context)
 				isp.rotate_deg = rdeg;
 			}
 		}
-		pthread_mutex_lock(&s->lock);
-		isp.bias = s->exposure_bias / 256.0f;
-		pthread_mutex_unlock(&s->lock);
-		/* Lock VTS to frame_lines_min in 60/120/240fps HFR modes so indoor AE uses gain
-		 * instead of halving frame rate. */
-		isp.max_frame_lines = (profile.fps_milli >= 55000u) ? f->frame_lines_min : 0u;
 		mark[1] = mach_absolute_time();
-		if (run_3a && isp_ae(&isp, f, &st, &c)) {
+		if (run_3a && !used_stock_aec && isp_ae(&isp, f, &st, &c)) {
 			(void)write(device, &c, sizeof(c));
 		}
 		mark[2] = mach_absolute_time();
@@ -2056,6 +2193,8 @@ worker(void *context)
 		dispatch_sync(s->still_deliver_queue, ^{});
 	}
 	free(af.pd_buf);
+	free(bg_grid);
+	cam3ad_client_close(&cam3ad);
 	free(buffer);
 	isp_destroy(&isp);
 	isp_spectra_shutdown();
