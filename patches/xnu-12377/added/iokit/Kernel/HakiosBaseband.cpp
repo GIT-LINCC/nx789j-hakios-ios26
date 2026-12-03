@@ -1,0 +1,1885 @@
+/*
+ * HakiosBaseband.cpp — iOS 26.6.2 (23G90) CommCenter / Mav25 virtual baseband IOKit bridge
+ *
+ * Strictly gated by boot-arg bb=1 (default bb=0: zero services, zero DT nodes, zero allocations).
+ * Optional boot-arg bb_fake_boot=1 starts directly at bootstage=2 (AMSS) for Route A (Fake Boot);
+ * default bb_fake_boot=0 supports Route B (PBL BHI + Sahara mode=0 -> bootstage 0 -> 1 -> 2).
+ *
+ * Published IOKit hierarchy (when bb=1, started before PID 1):
+ *   - IODeviceTree:/baseband                (clean V53AP/Mav25 properties, zero real HW IDs)
+ *   - AppleBaseband                         (+ AppleBasebandUserClient, selectors 0..50)
+ *   - AppleBasebandPCI
+ *     |- AppleBasebandPCIControl            (SInt32 "bootstage", 0xe3ff8100 interest, 4 selectors)
+ *     |- AppleBasebandPCIInterface x 18     (ABPInterfaceProtocol matching, 1024-frame queues,
+ *     |                                      0xe3ff8101 interest, 13-selector UserClient incl.
+ *     |                                      sel 7 sendAsyncResult64(ref, OK, NULL, 0))
+ *     `- AppleBasebandPCIMAVPDPManager      (inherits AppleBasebandPCIPDPManager -> Base;
+ *                                            selects ApplePDPHelper variant=0, bypassing Skywalk)
+ *   - AppleIPAppender                       (+ AppleIPAppenderUserClient, all 21 selectors 0..20)
+ *
+ * Locking & XNU arm64e invariants:
+ *   - Never hold bb_lock across IOMemoryDescriptor prepare/copy/complete, sendAsyncResult64,
+ *     messageClients, or QRTR transport callbacks.
+ *   - Zero floating-point arithmetic (FP_ARITH=0), stack frames <= 2048 B, no static C++ dtors.
+ *   - Never log IMEI / ICCID / IMSI / factory serial plaintext.
+ */
+
+extern "C" {
+#include <pexpert/pexpert.h>
+#include <sys/hakios_bb_bridge.h>
+}
+
+#include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/IOKitKeys.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOService.h>
+#include <IOKit/IOUserClient.h>
+#include <kern/clock.h>
+#include <kern/thread_call.h>
+#include <libkern/c++/OSData.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSString.h>
+
+#define HAKIOS_BB_CH_QUEUE_CAP          1024U
+#define HAKIOS_BB_CH_READS_CAP          8U
+#define HAKIOS_BB_TX_QUEUE_CAP          64U
+#define HAKIOS_BB_IO_FRAME_MAX          (64U * 1024U)
+#define HAKIOS_BB_SYNC_READ_SECS        30U
+#define HAKIOS_BB_MAX_FLOWS             16U
+#define HAKIOS_BB_MAX_PDP_UNITS         8U
+
+/* Forward declarations */
+class AppleBaseband;
+class AppleBasebandPCI;
+class AppleBasebandPCIControl;
+class AppleBasebandPCIInterface;
+class AppleBasebandPCIMAVPDPManager;
+class AppleIPAppender;
+
+namespace {
+
+struct bb_frame {
+	uint32_t len;
+	uint8_t *data;
+};
+
+struct bb_pending_read {
+	OSAsyncReference64  ref;
+	IOMemoryDescriptor *mem;
+	uint32_t            max_len;
+	void               *owner;
+};
+
+struct bb_channel_queue {
+	bb_frame        frames[HAKIOS_BB_CH_QUEUE_CAP];
+	uint32_t        head;
+	uint32_t        count;
+	bb_pending_read reads[HAKIOS_BB_CH_READS_CAP];
+	uint32_t        reads_waiting;
+	void           *owner;
+	uint32_t        opens;
+	uint32_t        frames_in;
+	uint32_t        frames_out;
+	uint32_t        frames_dropped;
+};
+
+struct bb_tx_item {
+	uint32_t local_port;
+	uint32_t dst_node;
+	uint32_t dst_port;
+	uint32_t len;
+	uint8_t *data;
+};
+
+struct bb_appender_state {
+	bool               enabled;
+	bool               lp_throttle_en;
+	bool               lp_throttle_act;
+	int32_t            link_quality;
+	uint32_t           dormancy_interval;
+	uint32_t           dormancy_param;
+	uint32_t           flow_ids[HAKIOS_BB_MAX_FLOWS];
+	uint32_t           pdp_blocked_mask;
+	bool               filter_cb_set;
+	OSAsyncReference64 filter_cb_ref;
+};
+
+/* Heap-allocated runtime context: zero footprint when bb=0, tiny kernel stack frames. */
+struct hakios_bb_runtime {
+	IOLock                       *lock;
+	thread_call_t                 complete_call;
+	struct hakios_bb_qmux         qmux;
+	struct hakios_bb_sahara_state sahara;
+	struct hakios_bb_ctrl_state   ctrl;
+	bb_channel_queue              ch[HAKIOS_BB_CH_COUNT];
+	bb_tx_item                    txq[HAKIOS_BB_TX_QUEUE_CAP];
+	uint32_t                      tx_head;
+	uint32_t                      tx_count;
+	uint32_t                      tx_dropped;
+	bb_appender_state             appender;
+
+	hakios_bb_qrtr_tx_fn          tx_fn;
+	hakios_bb_qrtr_del_fn         del_fn;
+	void                         *transport_ctx;
+	hakios_bb_uim_prov_cb_fn      uim_prov_cb;
+	void                         *uim_prov_ctx;
+
+	bool                          fake_boot;
+	bool                          pbl_image_sent;
+	int32_t                       bootstage;
+	bool                          published;
+
+	/* Owned service pointers (retained on publish) */
+	AppleBaseband                *svc_bb;
+	AppleBasebandPCI             *svc_pci;
+	AppleBasebandPCIControl      *svc_ctrl;
+	AppleBasebandPCIInterface    *svc_ifaces[HAKIOS_BB_CH_COUNT];
+	AppleBasebandPCIMAVPDPManager *svc_pdp_mgr;
+	AppleIPAppender              *svc_appender;
+
+	/* Lock-protected protocol scratch buffers (keeps all stack frames <= 512 B) */
+	uint8_t                       host_scratch[2][HAKIOS_BB_FRAME_MAX];
+	uint8_t                       modem_scratch[HAKIOS_BB_FRAME_MAX];
+	uint8_t                       revoke_bufs[16][64];
+	uint32_t                      revoke_lens[16];
+	uint8_t                       revoke_chs[16];
+	struct hakios_bb_sahara_out   sahara_out;
+};
+
+/* Pure POD globals (zero static C++ constructors/destructors). */
+static hakios_bb_runtime *g_bb = nullptr;
+static int g_bb_enabled_cached = -1;
+
+/* Forward-only subclass exposing protected static IOUserClient::sendAsyncResult64. */
+class HakiosBBAsyncHelper : public IOUserClient
+{
+public:
+	static IOReturn
+	deliver(OSAsyncReference64 ref, IOReturn res, io_user_reference_t *args, UInt32 count)
+	{
+		return sendAsyncResult64(ref, res, args, count);
+	}
+};
+
+static bool
+bb_is_async(const IOExternalMethodArguments *args)
+{
+	return args != nullptr && args->asyncWakePort != MACH_PORT_NULL && args->asyncReference != nullptr;
+}
+
+static void
+bb_copy_async_ref(OSAsyncReference64 dst, const IOExternalMethodArguments *args)
+{
+	memset(dst, 0, sizeof(OSAsyncReference64));
+	if (args == nullptr || args->asyncReference == nullptr) {
+		return;
+	}
+	uint32_t n = args->asyncReferenceCount;
+	if (n > kOSAsyncRef64Count) {
+		n = kOSAsyncRef64Count;
+	}
+	memcpy(dst, args->asyncReference, sizeof(io_user_reference_t) * n);
+}
+
+static void
+bb_reply_async(const IOExternalMethodArguments *args, IOReturn res,
+    uint32_t count, uint64_t a0 = 0ULL, uint64_t a1 = 0ULL)
+{
+	OSAsyncReference64 ref;
+	bb_copy_async_ref(ref, args);
+	if (count == 0U) {
+		(void)HakiosBBAsyncHelper::deliver(ref, res, nullptr, 0U);
+		return;
+	}
+	io_user_reference_t vals[2] = { a0, a1 };
+	if (count > 2U) {
+		count = 2U;
+	}
+	(void)HakiosBBAsyncHelper::deliver(ref, res, vals, count);
+}
+
+/* ---- Channel ring buffer helpers (caller holds g_bb->lock) ---- */
+
+static void
+bb_ch_push_locked(uint32_t ch_idx, const uint8_t *data, uint32_t len)
+{
+	if (g_bb == nullptr || ch_idx >= (uint32_t)HAKIOS_BB_CH_COUNT || data == nullptr || len == 0U ||
+	    len > HAKIOS_BB_IO_FRAME_MAX) {
+		return;
+	}
+	bb_channel_queue *ch = &g_bb->ch[ch_idx];
+	if (ch->count >= HAKIOS_BB_CH_QUEUE_CAP) {
+		ch->frames_dropped++;
+		return;
+	}
+	uint8_t *copy = static_cast<uint8_t *>(IOMallocData(len));
+	if (copy == nullptr) {
+		ch->frames_dropped++;
+		return;
+	}
+	memcpy(copy, data, len);
+	uint32_t tail = (ch->head + ch->count) % HAKIOS_BB_CH_QUEUE_CAP;
+	ch->frames[tail].len = len;
+	ch->frames[tail].data = copy;
+	ch->count++;
+	ch->frames_out++;
+
+	IOLockWakeup(g_bb->lock, ch, false);
+	if (ch->reads_waiting > 0U && g_bb->complete_call != nullptr) {
+		thread_call_enter(g_bb->complete_call);
+	}
+}
+
+static bb_frame
+bb_ch_pop_locked(uint32_t ch_idx)
+{
+	bb_frame f = { 0U, nullptr };
+	if (g_bb == nullptr || ch_idx >= (uint32_t)HAKIOS_BB_CH_COUNT) {
+		return f;
+	}
+	bb_channel_queue *ch = &g_bb->ch[ch_idx];
+	if (ch->count == 0U) {
+		return f;
+	}
+	f = ch->frames[ch->head];
+	ch->frames[ch->head].data = nullptr;
+	ch->frames[ch->head].len = 0U;
+	ch->head = (ch->head + 1U) % HAKIOS_BB_CH_QUEUE_CAP;
+	ch->count--;
+	return f;
+}
+
+static void
+bb_ch_flush_locked(uint32_t ch_idx)
+{
+	if (g_bb == nullptr || ch_idx >= (uint32_t)HAKIOS_BB_CH_COUNT) {
+		return;
+	}
+	bb_channel_queue *ch = &g_bb->ch[ch_idx];
+	while (ch->count > 0U) {
+		bb_frame f = bb_ch_pop_locked(ch_idx);
+		if (f.data != nullptr) {
+			IOFreeData(f.data, f.len);
+		}
+	}
+}
+
+static void
+bb_queue_tx_locked(uint32_t local_port, uint32_t dst_node, uint32_t dst_port,
+    const uint8_t *sdu, uint32_t len)
+{
+	if (g_bb == nullptr || sdu == nullptr || len == 0U || len > HAKIOS_BB_IO_FRAME_MAX) {
+		return;
+	}
+	if (g_bb->tx_count >= HAKIOS_BB_TX_QUEUE_CAP) {
+		g_bb->tx_dropped++;
+		return;
+	}
+	uint8_t *copy = static_cast<uint8_t *>(IOMallocData(len));
+	if (copy == nullptr) {
+		g_bb->tx_dropped++;
+		return;
+	}
+	memcpy(copy, sdu, len);
+	uint32_t tail = (g_bb->tx_head + g_bb->tx_count) % HAKIOS_BB_TX_QUEUE_CAP;
+	g_bb->txq[tail].local_port = local_port;
+	g_bb->txq[tail].dst_node = dst_node;
+	g_bb->txq[tail].dst_port = dst_port;
+	g_bb->txq[tail].len = len;
+	g_bb->txq[tail].data = copy;
+	g_bb->tx_count++;
+}
+
+static uint32_t
+bb_qmux_to_ch(uint8_t qmux_ch)
+{
+	return (qmux_ch == 1U) ? (uint32_t)HAKIOS_BB_CH_QMUX2 : (uint32_t)HAKIOS_BB_CH_QMUX1;
+}
+
+/* ---- Asynchronous read completion (runs outside g_bb->lock) ---- */
+
+static void
+bb_finish_read(bb_pending_read *rd, IOReturn res, const uint8_t *data, uint32_t len)
+{
+	io_user_reference_t args[1] = { 0ULL };
+	if (data != nullptr && rd->mem != nullptr) {
+		uint32_t n = (len < rd->max_len) ? len : rd->max_len;
+		args[0] = (io_user_reference_t)rd->mem->writeBytes(0, data, n);
+		if (len > rd->max_len) {
+			res = kIOReturnOverrun;
+		}
+	}
+	if (rd->mem != nullptr) {
+		rd->mem->complete();
+		rd->mem->release();
+		rd->mem = nullptr;
+	}
+	(void)HakiosBBAsyncHelper::deliver(rd->ref, res, args, 1U);
+}
+
+static void
+bb_complete_reads_call(thread_call_param_t /*p0*/, thread_call_param_t /*p1*/)
+{
+	if (g_bb == nullptr || g_bb->lock == nullptr) {
+		return;
+	}
+	for (;;) {
+		bb_pending_read rd;
+		bb_frame frame = { 0U, nullptr };
+		bool found = false;
+
+		IOLockLock(g_bb->lock);
+		for (uint32_t c = 0U; c < (uint32_t)HAKIOS_BB_CH_COUNT && !found; c++) {
+			bb_channel_queue *ch = &g_bb->ch[c];
+			if (ch->reads_waiting == 0U || ch->count == 0U) {
+				continue;
+			}
+			rd = ch->reads[0];
+			ch->reads_waiting--;
+			if (ch->reads_waiting > 0U) {
+				memmove(&ch->reads[0], &ch->reads[1],
+				    ch->reads_waiting * sizeof(ch->reads[0]));
+			}
+			frame = bb_ch_pop_locked(c);
+			found = true;
+		}
+		IOLockUnlock(g_bb->lock);
+
+		if (!found) {
+			return;
+		}
+		bb_finish_read(&rd, kIOReturnSuccess, frame.data, frame.len);
+		if (frame.data != nullptr) {
+			IOFreeData(frame.data, frame.len);
+		}
+	}
+}
+
+static void
+bb_abort_channel_reads(uint32_t ch_idx, void *owner, IOReturn res)
+{
+	if (g_bb == nullptr || g_bb->lock == nullptr || ch_idx >= (uint32_t)HAKIOS_BB_CH_COUNT) {
+		return;
+	}
+	bb_pending_read ended[HAKIOS_BB_CH_READS_CAP];
+	uint32_t n = 0U;
+
+	IOLockLock(g_bb->lock);
+	bb_channel_queue *ch = &g_bb->ch[ch_idx];
+	for (uint32_t i = 0U; i < ch->reads_waiting;) {
+		if (owner == nullptr || ch->reads[i].owner == owner) {
+			ended[n++] = ch->reads[i];
+			ch->reads_waiting--;
+			if (i < ch->reads_waiting) {
+				memmove(&ch->reads[i], &ch->reads[i + 1U],
+				    (ch->reads_waiting - i) * sizeof(ch->reads[0]));
+			}
+		} else {
+			i++;
+		}
+	}
+	IOLockWakeup(g_bb->lock, ch, false);
+	IOLockUnlock(g_bb->lock);
+
+	for (uint32_t i = 0U; i < n; i++) {
+		bb_finish_read(&ended[i], res, nullptr, 0U);
+	}
+}
+
+/* ---- User memory copy helper (runs outside g_bb->lock) ---- */
+
+static uint8_t *
+bb_copy_from_user(task_t task, mach_vm_address_t addr, uint32_t len)
+{
+	if (len == 0U || len > HAKIOS_BB_IO_FRAME_MAX) {
+		return nullptr;
+	}
+	IOMemoryDescriptor *mem = IOMemoryDescriptor::withAddressRange(addr, len, kIODirectionOut, task);
+	uint8_t *buf = static_cast<uint8_t *>(IOMallocData(len));
+	bool ok = (mem != nullptr && buf != nullptr && mem->prepare() == kIOReturnSuccess);
+	if (ok) {
+		ok = (mem->readBytes(0, buf, len) == len);
+		mem->complete();
+	}
+	OSSafeReleaseNULL(mem);
+	if (!ok && buf != nullptr) {
+		IOFreeData(buf, len);
+		buf = nullptr;
+	}
+	return buf;
+}
+
+static IOReturn
+bb_zero_struct_out(IOExternalMethodArguments *args)
+{
+	if (args->structureOutput != nullptr && args->structureOutputSize > 0U) {
+		bzero(args->structureOutput, args->structureOutputSize);
+	}
+	if (args->structureOutputDescriptor != nullptr) {
+		IOMemoryDescriptor *mem = args->structureOutputDescriptor;
+		uint32_t len = (uint32_t)mem->getLength();
+		if (len > 0U && len <= HAKIOS_BB_FRAME_MAX) {
+			uint8_t *z = static_cast<uint8_t *>(IOMallocData(len));
+			if (z == nullptr) {
+				return kIOReturnNoMemory;
+			}
+			bzero(z, len);
+			IOReturn ret = mem->prepare();
+			if (ret == kIOReturnSuccess) {
+				mem->writeBytes(0, z, len);
+				mem->complete();
+				args->structureOutputDescriptorSize = len;
+			}
+			IOFreeData(z, len);
+			return ret;
+		}
+		args->structureOutputDescriptorSize = 0U;
+	}
+	return kIOReturnSuccess;
+}
+
+template <class Client>
+static IOReturn
+bb_open_client(IOService *service, task_t task, void *security, UInt32 type,
+    OSDictionary *props, IOUserClient **out)
+{
+	if (out == nullptr) {
+		return kIOReturnBadArgument;
+	}
+	*out = nullptr;
+	Client *client = OSTypeAlloc(Client);
+	if (client == nullptr) {
+		return kIOReturnNoMemory;
+	}
+	if (!client->initWithTask(task, security, type, props) || !client->attach(service)) {
+		client->release();
+		return kIOReturnError;
+	}
+	if (!client->start(service)) {
+		client->detach(service);
+		client->release();
+		return kIOReturnError;
+	}
+	*out = client;
+	return kIOReturnSuccess;
+}
+
+/* Declared here; defined after AppleBasebandPCIControl. */
+static void bb_publish_bootstage(int32_t stage, bool notify);
+
+struct bb_write_outcome {
+	int32_t                  new_stage;
+	hakios_bb_uim_prov_cb_fn uim_cb;
+	void                    *uim_ctx;
+	uint8_t                  uim_slot;
+	uint8_t                  uim_session;
+};
+
+/* ---- Host channel write dispatcher (returns post-unlock actions) ---- */
+
+static bb_write_outcome
+bb_host_write_locked(uint32_t ch_idx, const uint8_t *data, uint32_t len)
+{
+	bb_write_outcome out = { HAKIOS_BB_EXEC_INVALID, nullptr, nullptr, 0U, 0U };
+	g_bb->ch[ch_idx].frames_in++;
+
+	if (ch_idx == (uint32_t)HAKIOS_BB_CH_QMUX1 || ch_idx == (uint32_t)HAKIOS_BB_CH_QMUX2) {
+		uint32_t qch = (ch_idx == (uint32_t)HAKIOS_BB_CH_QMUX2) ? 1U : 0U;
+		struct hakios_bb_qmux_result r = hakios_bb_qmux_from_host(&g_bb->qmux, qch,
+		    data, len,
+		    g_bb->host_scratch[0], g_bb->host_scratch[1], HAKIOS_BB_FRAME_MAX,
+		    g_bb->modem_scratch, HAKIOS_BB_FRAME_MAX);
+		if (r.action == HAKIOS_BB_ACT_TO_HOST) {
+			for (uint32_t i = 0U; i < r.host_count && i < 2U; i++) {
+				if (r.host_len[i] > 0U) {
+					bb_ch_push_locked(bb_qmux_to_ch(r.host_ch[i]),
+					    g_bb->host_scratch[i], r.host_len[i]);
+				}
+			}
+		} else if (r.action == HAKIOS_BB_ACT_TO_MODEM && r.modem_len > 0U) {
+			bb_queue_tx_locked(r.local_port, r.node, r.port,
+			    g_bb->modem_scratch, r.modem_len);
+		}
+		if (r.uim_prov_fired != 0U && g_bb->uim_prov_cb != nullptr) {
+			out.uim_cb = g_bb->uim_prov_cb;
+			out.uim_ctx = g_bb->uim_prov_ctx;
+			out.uim_slot = r.uim_prov_slot;
+			out.uim_session = r.uim_prov_session;
+		}
+		return out;
+	}
+
+	if (ch_idx == (uint32_t)HAKIOS_BB_CH_SAHARA) {
+		int32_t prev_stage = g_bb->sahara.bootstage;
+		(void)hakios_bb_sahara_rx(&g_bb->sahara, data, len, &g_bb->sahara_out);
+		for (uint32_t i = 0U; i < g_bb->sahara_out.count; i++) {
+			if (g_bb->sahara_out.len[i] > 0U) {
+				bb_ch_push_locked(HAKIOS_BB_CH_SAHARA,
+				    g_bb->sahara_out.pkt[i], g_bb->sahara_out.len[i]);
+			}
+		}
+		if (!g_bb->fake_boot && g_bb->sahara.bootstage != prev_stage) {
+			g_bb->bootstage = g_bb->sahara.bootstage;
+			out.new_stage = g_bb->bootstage;
+		}
+		return out;
+	}
+
+	return out;
+}
+
+} /* anonymous namespace */
+
+/* =========================================================================
+ * IOKit Class 1: AppleBaseband + AppleBasebandUserClient (selectors 0..50)
+ * ========================================================================= */
+
+class AppleBasebandUserClient : public IOUserClient
+{
+	OSDeclareDefaultStructors(AppleBasebandUserClient);
+
+public:
+	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+	    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
+};
+
+OSDefineMetaClassAndStructors(AppleBasebandUserClient, IOUserClient);
+
+IOReturn
+AppleBasebandUserClient::clientClose(void)
+{
+	if (!isInactive()) {
+		terminate();
+	}
+	return kIOReturnSuccess;
+}
+
+IOReturn
+AppleBasebandUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+    IOExternalMethodDispatch * /*dispatch*/, OSObject * /*target*/, void * /*reference*/)
+{
+	if (args == nullptr || g_bb == nullptr || g_bb->lock == nullptr) {
+		return kIOReturnBadArgument;
+	}
+	uint64_t out[4] = { 0ULL, 0ULL, 0ULL, 0ULL };
+	uint32_t nout = args->scalarOutputCount;
+	if (nout > 4U) {
+		nout = 4U;
+	}
+	bool stage_changed = false;
+	int32_t next_stage = HAKIOS_BB_EXEC_INVALID;
+
+	IOLockLock(g_bb->lock);
+	int rc = hakios_bb_ctrl_call(&g_bb->ctrl, selector,
+	    args->scalarInput, args->scalarInputCount, out, &nout);
+	if (rc == HAKIOS_BB_CTRL_OK && !g_bb->fake_boot &&
+	    (selector == HAKIOS_BB_SEL_RESET_MODEM || selector == HAKIOS_BB_SEL_POWERCYCLE ||
+	     (selector == HAKIOS_BB_SEL_POWER && args->scalarInputCount > 0U && args->scalarInput[0] != 0ULL))) {
+		g_bb->pbl_image_sent = false;
+		hakios_bb_sahara_init(&g_bb->sahara, 0x15U);
+		bb_ch_flush_locked(HAKIOS_BB_CH_SAHARA);
+		if (g_bb->bootstage != HAKIOS_BB_EXEC_PBL) {
+			g_bb->bootstage = HAKIOS_BB_EXEC_PBL;
+			next_stage = HAKIOS_BB_EXEC_PBL;
+			stage_changed = true;
+		}
+	}
+	IOLockUnlock(g_bb->lock);
+
+	if (stage_changed) {
+		bb_publish_bootstage(next_stage, true);
+	}
+	for (uint32_t i = 0U; i < nout; i++) {
+		args->scalarOutput[i] = out[i];
+	}
+	args->scalarOutputCount = nout;
+	return (IOReturn)rc;
+}
+
+class AppleBaseband : public IOService
+{
+	OSDeclareDefaultStructors(AppleBaseband);
+
+public:
+	virtual IOReturn newUserClient(task_t task, void *security, UInt32 type,
+	    OSDictionary *props, IOUserClient **out) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn newUserClient(task_t task, void *security, UInt32 type,
+	    IOUserClient **out) APPLE_KEXT_OVERRIDE;
+};
+
+OSDefineMetaClassAndStructors(AppleBaseband, IOService);
+
+IOReturn
+AppleBaseband::newUserClient(task_t task, void *security, UInt32 type,
+    OSDictionary *props, IOUserClient **out)
+{
+	return bb_open_client<AppleBasebandUserClient>(this, task, security, type, props, out);
+}
+
+IOReturn
+AppleBaseband::newUserClient(task_t task, void *security, UInt32 type, IOUserClient **out)
+{
+	return newUserClient(task, security, type, nullptr, out);
+}
+
+/* =========================================================================
+ * IOKit Class 2: AppleBasebandPCI + AppleBasebandPCIControl (4 selectors)
+ * ========================================================================= */
+
+class AppleBasebandPCI : public IOService
+{
+	OSDeclareDefaultStructors(AppleBasebandPCI);
+};
+
+OSDefineMetaClassAndStructors(AppleBasebandPCI, IOService);
+
+class AppleBasebandPCIControlUserClient : public IOUserClient
+{
+	OSDeclareDefaultStructors(AppleBasebandPCIControlUserClient);
+
+	OSAsyncReference64 fLogsRef;
+	bool               fLogsPending;
+
+	void abortLogs(void);
+
+public:
+	virtual bool initWithTask(task_t task, void *security, UInt32 type,
+	    OSDictionary *props) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+	    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
+};
+
+OSDefineMetaClassAndStructors(AppleBasebandPCIControlUserClient, IOUserClient);
+
+bool
+AppleBasebandPCIControlUserClient::initWithTask(task_t task, void *security, UInt32 type,
+    OSDictionary *props)
+{
+	fLogsPending = false;
+	memset(fLogsRef, 0, sizeof(fLogsRef));
+	return IOUserClient::initWithTask(task, security, type, props);
+}
+
+void
+AppleBasebandPCIControlUserClient::abortLogs(void)
+{
+	if (!fLogsPending) {
+		return;
+	}
+	fLogsPending = false;
+	io_user_reference_t zero[1] = { 0ULL };
+	(void)HakiosBBAsyncHelper::deliver(fLogsRef, kIOReturnAborted, zero, 1U);
+}
+
+IOReturn
+AppleBasebandPCIControlUserClient::clientClose(void)
+{
+	abortLogs();
+	if (!isInactive()) {
+		terminate();
+	}
+	return kIOReturnSuccess;
+}
+
+IOReturn
+AppleBasebandPCIControlUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+    IOExternalMethodDispatch * /*dispatch*/, OSObject * /*target*/, void * /*reference*/)
+{
+	if (args == nullptr) {
+		return kIOReturnBadArgument;
+	}
+	switch (selector) {
+	case 0U: /* open */
+	case 3U: /* loggerTune */
+		return kIOReturnSuccess;
+
+	case 1U: /* close */
+		abortLogs();
+		return kIOReturnSuccess;
+
+	case 2U: /* readLogs (async): holds until close/abort */
+		if (!bb_is_async(args) || fLogsPending) {
+			return kIOReturnBadArgument;
+		}
+		bb_copy_async_ref(fLogsRef, args);
+		fLogsPending = true;
+		return kIOReturnSuccess;
+
+	default:
+		return kIOReturnUnsupported;
+	}
+}
+
+class AppleBasebandPCIControl : public IOService
+{
+	OSDeclareDefaultStructors(AppleBasebandPCIControl);
+
+public:
+	void setBootstageProperty(int32_t stage, bool notify);
+	virtual IOReturn newUserClient(task_t task, void *security, UInt32 type,
+	    OSDictionary *props, IOUserClient **out) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn newUserClient(task_t task, void *security, UInt32 type,
+	    IOUserClient **out) APPLE_KEXT_OVERRIDE;
+};
+
+OSDefineMetaClassAndStructors(AppleBasebandPCIControl, IOService);
+
+void
+AppleBasebandPCIControl::setBootstageProperty(int32_t stage, bool notify)
+{
+	OSNumber *num = OSNumber::withNumber((unsigned long long)(uint32_t)stage, 32);
+	if (num != nullptr) {
+		setProperty("bootstage", num);
+		num->release();
+	}
+	if (notify) {
+		struct hakios_bb_abp_event ev;
+		ev.error_type = 0U;
+		ev.pad = 0U;
+		ev.arg1 = (uint64_t)(uint32_t)stage;
+		ev.arg2 = 0ULL;
+		(void)messageClients(HAKIOS_BB_MSG_CTRL_EVENT, &ev, sizeof(ev));
+	}
+}
+
+IOReturn
+AppleBasebandPCIControl::newUserClient(task_t task, void *security, UInt32 type,
+    OSDictionary *props, IOUserClient **out)
+{
+	return bb_open_client<AppleBasebandPCIControlUserClient>(this, task, security, type, props, out);
+}
+
+IOReturn
+AppleBasebandPCIControl::newUserClient(task_t task, void *security, UInt32 type, IOUserClient **out)
+{
+	return newUserClient(task, security, type, nullptr, out);
+}
+
+namespace {
+
+static void
+bb_publish_bootstage(int32_t stage, bool notify)
+{
+	if (g_bb != nullptr && g_bb->svc_ctrl != nullptr) {
+		g_bb->svc_ctrl->setBootstageProperty(stage, notify);
+	}
+}
+
+} /* anonymous namespace */
+
+/* =========================================================================
+ * IOKit Class 3: AppleBasebandPCIInterface x 18 + AppleBasebandPCIUserClient
+ * ========================================================================= */
+
+class AppleBasebandPCIUserClient : public IOUserClient
+{
+	OSDeclareDefaultStructors(AppleBasebandPCIUserClient);
+
+	task_t   fTask;
+	uint32_t fChannel;
+
+	void     closeChannel(void);
+	IOReturn handleWrite(IOExternalMethodArguments *args);
+	IOReturn handleRead(IOExternalMethodArguments *args);
+	IOReturn handleReadRegister(IOExternalMethodArguments *args);
+
+public:
+	void setChannel(uint32_t ch) { fChannel = ch; }
+	virtual bool initWithTask(task_t task, void *security, UInt32 type,
+	    OSDictionary *props) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+	    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
+};
+
+OSDefineMetaClassAndStructors(AppleBasebandPCIUserClient, IOUserClient);
+
+bool
+AppleBasebandPCIUserClient::initWithTask(task_t task, void *security, UInt32 type,
+    OSDictionary *props)
+{
+	fTask = task;
+	return IOUserClient::initWithTask(task, security, type, props);
+}
+
+void
+AppleBasebandPCIUserClient::closeChannel(void)
+{
+	if (g_bb == nullptr || g_bb->lock == nullptr || fChannel >= (uint32_t)HAKIOS_BB_CH_COUNT) {
+		return;
+	}
+	bb_abort_channel_reads(fChannel, this, kIOReturnAborted);
+	IOLockLock(g_bb->lock);
+	if (g_bb->ch[fChannel].owner == this) {
+		g_bb->ch[fChannel].owner = nullptr;
+	}
+	IOLockUnlock(g_bb->lock);
+}
+
+IOReturn
+AppleBasebandPCIUserClient::clientClose(void)
+{
+	closeChannel();
+	if (!isInactive()) {
+		terminate();
+	}
+	return kIOReturnSuccess;
+}
+
+IOReturn
+AppleBasebandPCIUserClient::handleWrite(IOExternalMethodArguments *args)
+{
+	uint8_t *copy = nullptr;
+	uint32_t len = 0U;
+
+	if (bb_is_async(args)) {
+		if (args->scalarInputCount < 2U) {
+			return kIOReturnBadArgument;
+		}
+		len = (uint32_t)args->scalarInput[1];
+		copy = bb_copy_from_user(fTask, args->scalarInput[0], len);
+	} else if (args->structureInputDescriptor != nullptr) {
+		IOMemoryDescriptor *mem = args->structureInputDescriptor;
+		len = (uint32_t)mem->getLength();
+		if (len > 0U && len <= HAKIOS_BB_IO_FRAME_MAX) {
+			copy = static_cast<uint8_t *>(IOMallocData(len));
+			bool ok = (copy != nullptr && mem->prepare() == kIOReturnSuccess);
+			if (ok) {
+				ok = (mem->readBytes(0, copy, len) == len);
+				mem->complete();
+			}
+			if (!ok && copy != nullptr) {
+				IOFreeData(copy, len);
+				copy = nullptr;
+			}
+		}
+	} else if (args->structureInput != nullptr && args->structureInputSize > 0U) {
+		len = args->structureInputSize;
+		if (len <= HAKIOS_BB_IO_FRAME_MAX) {
+			copy = static_cast<uint8_t *>(IOMallocData(len));
+			if (copy != nullptr) {
+				memcpy(copy, args->structureInput, len);
+			}
+		}
+	}
+
+	if (copy == nullptr) {
+		return kIOReturnBadArgument;
+	}
+
+	IOLockLock(g_bb->lock);
+	bb_write_outcome out = bb_host_write_locked(fChannel, copy, len);
+	IOLockUnlock(g_bb->lock);
+
+	IOFreeData(copy, len);
+	if (out.new_stage >= HAKIOS_BB_EXEC_PBL) {
+		bb_publish_bootstage(out.new_stage, true);
+	}
+	if (out.uim_cb != nullptr) {
+		out.uim_cb(out.uim_ctx, out.uim_slot, out.uim_session);
+	}
+	if (bb_is_async(args)) {
+		bb_reply_async(args, kIOReturnSuccess, 1U, (uint64_t)len);
+	}
+	return kIOReturnSuccess;
+}
+
+IOReturn
+AppleBasebandPCIUserClient::handleRead(IOExternalMethodArguments *args)
+{
+	if (bb_is_async(args)) {
+		if (args->scalarInputCount < 2U || args->scalarInput[1] == 0ULL) {
+			return kIOReturnBadArgument;
+		}
+		bb_pending_read rd;
+		memset(&rd, 0, sizeof(rd));
+		bb_copy_async_ref(rd.ref, args);
+		rd.max_len = (uint32_t)args->scalarInput[1];
+		rd.owner = this;
+		rd.mem = IOMemoryDescriptor::withAddressRange(args->scalarInput[0],
+		    rd.max_len, kIODirectionIn, fTask);
+		if (rd.mem == nullptr || rd.mem->prepare() != kIOReturnSuccess) {
+			OSSafeReleaseNULL(rd.mem);
+			return kIOReturnVMError;
+		}
+
+		IOLockLock(g_bb->lock);
+		bb_channel_queue *ch = &g_bb->ch[fChannel];
+		bool queued = (ch->reads_waiting < HAKIOS_BB_CH_READS_CAP);
+		if (queued) {
+			ch->reads[ch->reads_waiting++] = rd;
+			if (ch->count > 0U && g_bb->complete_call != nullptr) {
+				thread_call_enter(g_bb->complete_call);
+			}
+		}
+		IOLockUnlock(g_bb->lock);
+
+		if (!queued) {
+			rd.mem->complete();
+			rd.mem->release();
+			return kIOReturnNoResources;
+		}
+		return kIOReturnSuccess;
+	}
+
+	/* Synchronous read: wait up to HAKIOS_BB_SYNC_READ_SECS for next frame */
+	uint64_t deadline = 0ULL;
+	clock_interval_to_deadline(HAKIOS_BB_SYNC_READ_SECS, kSecondScale, &deadline);
+
+	IOLockLock(g_bb->lock);
+	bb_channel_queue *ch = &g_bb->ch[fChannel];
+	int waited = THREAD_AWAKENED;
+	while (ch->count == 0U && ch->owner == this && waited == THREAD_AWAKENED) {
+		waited = IOLockSleepDeadline(g_bb->lock, ch, deadline, THREAD_INTERRUPTIBLE);
+	}
+	bb_frame frame = bb_ch_pop_locked(fChannel);
+	IOLockUnlock(g_bb->lock);
+
+	if (frame.data == nullptr) {
+		return (waited == THREAD_TIMED_OUT) ? kIOReturnTimeout : kIOReturnAborted;
+	}
+
+	IOReturn res = kIOReturnSuccess;
+	if (args->structureOutputDescriptor != nullptr) {
+		IOMemoryDescriptor *mem = args->structureOutputDescriptor;
+		uint32_t room = (uint32_t)mem->getLength();
+		uint32_t n = (frame.len < room) ? frame.len : room;
+		if (mem->prepare() == kIOReturnSuccess) {
+			mem->writeBytes(0, frame.data, n);
+			mem->complete();
+			args->structureOutputDescriptorSize = n;
+		} else {
+			res = kIOReturnVMError;
+		}
+		if (frame.len > room) {
+			res = kIOReturnOverrun;
+		}
+	} else if (args->structureOutput != nullptr) {
+		uint32_t n = (frame.len < args->structureOutputSize) ? frame.len : args->structureOutputSize;
+		memcpy(args->structureOutput, frame.data, n);
+		if (frame.len > args->structureOutputSize) {
+			res = kIOReturnOverrun;
+		}
+		args->structureOutputSize = n;
+	} else {
+		res = kIOReturnBadArgument;
+	}
+
+	IOFreeData(frame.data, frame.len);
+	return res;
+}
+
+IOReturn
+AppleBasebandPCIUserClient::handleReadRegister(IOExternalMethodArguments *args)
+{
+	if (args->scalarInputCount < 1U) {
+		return kIOReturnBadArgument;
+	}
+	uint32_t reg = (uint32_t)args->scalarInput[0];
+	if (args->structureOutput != nullptr && args->structureOutputSize > 0U) {
+		hakios_bb_bhi_read_reg(reg, static_cast<uint8_t *>(args->structureOutput),
+		    args->structureOutputSize);
+		return kIOReturnSuccess;
+	}
+	if (args->structureOutputDescriptor != nullptr) {
+		IOMemoryDescriptor *mem = args->structureOutputDescriptor;
+		uint32_t sz = (uint32_t)mem->getLength();
+		if (sz == 0U || sz > HAKIOS_BB_IO_FRAME_MAX) {
+			return kIOReturnBadArgument;
+		}
+		uint8_t *buf = static_cast<uint8_t *>(IOMallocData(sz));
+		if (buf == nullptr) {
+			return kIOReturnNoMemory;
+		}
+		hakios_bb_bhi_read_reg(reg, buf, sz);
+		IOReturn ret = mem->prepare();
+		if (ret == kIOReturnSuccess) {
+			mem->writeBytes(0, buf, sz);
+			mem->complete();
+			args->structureOutputDescriptorSize = sz;
+		}
+		IOFreeData(buf, sz);
+		return ret;
+	}
+	return kIOReturnBadArgument;
+}
+
+IOReturn
+AppleBasebandPCIUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+    IOExternalMethodDispatch * /*dispatch*/, OSObject * /*target*/, void * /*reference*/)
+{
+	if (args == nullptr || g_bb == nullptr || g_bb->lock == nullptr ||
+	    fChannel >= (uint32_t)HAKIOS_BB_CH_COUNT) {
+		return kIOReturnBadArgument;
+	}
+
+	switch (selector) {
+	case 0U: { /* open(flags) */
+		bool ok = false;
+		int32_t new_stage = HAKIOS_BB_EXEC_INVALID;
+
+		IOLockLock(g_bb->lock);
+		bb_channel_queue *ch = &g_bb->ch[fChannel];
+		if (ch->owner == nullptr || ch->owner == this) {
+			ch->owner = this;
+			ch->opens++;
+			ok = true;
+			if (fChannel == (uint32_t)HAKIOS_BB_CH_SAHARA && !g_bb->fake_boot &&
+			    (g_bb->pbl_image_sent || g_bb->sahara.phase == HAKIOS_BB_SAHARA_IDLE)) {
+				g_bb->pbl_image_sent = false;
+				bb_ch_flush_locked(HAKIOS_BB_CH_SAHARA);
+				hakios_bb_sahara_start(&g_bb->sahara, &g_bb->sahara_out);
+				for (uint32_t i = 0U; i < g_bb->sahara_out.count; i++) {
+					if (g_bb->sahara_out.len[i] > 0U) {
+						bb_ch_push_locked(HAKIOS_BB_CH_SAHARA,
+						    g_bb->sahara_out.pkt[i], g_bb->sahara_out.len[i]);
+					}
+				}
+				if (g_bb->bootstage != g_bb->sahara.bootstage) {
+					g_bb->bootstage = g_bb->sahara.bootstage;
+					new_stage = g_bb->bootstage;
+				}
+			}
+		}
+		IOLockUnlock(g_bb->lock);
+
+		if (new_stage >= HAKIOS_BB_EXEC_PBL) {
+			bb_publish_bootstage(new_stage, true);
+		}
+		return ok ? kIOReturnSuccess : kIOReturnExclusiveAccess;
+	}
+
+	case 1U: /* close() */
+		closeChannel();
+		return kIOReturnSuccess;
+
+	case 2U: /* write */
+		return handleWrite(args);
+
+	case 3U: /* read */
+		return handleRead(args);
+
+	case 4U: { /* sendImage (PBL BHI): consume image bytes cleanly */
+		uint64_t img_len = (args->scalarInputCount > 1U) ? args->scalarInput[1] : 0ULL;
+		int32_t new_stage = HAKIOS_BB_EXEC_INVALID;
+		IOLockLock(g_bb->lock);
+		if (fChannel == (uint32_t)HAKIOS_BB_CH_PBL) {
+			g_bb->pbl_image_sent = true;
+			if (!g_bb->fake_boot && g_bb->bootstage < HAKIOS_BB_EXEC_SBL) {
+				g_bb->bootstage = HAKIOS_BB_EXEC_SBL;
+				new_stage = HAKIOS_BB_EXEC_SBL;
+			}
+		}
+		IOLockUnlock(g_bb->lock);
+		if (new_stage >= HAKIOS_BB_EXEC_PBL) {
+			bb_publish_bootstage(new_stage, true);
+		}
+		if (bb_is_async(args)) {
+			bb_reply_async(args, kIOReturnSuccess, 2U, img_len, 0ULL);
+		}
+		if (args->scalarOutputCount >= 2U) {
+			args->scalarOutput[0] = img_len;
+			args->scalarOutput[1] = 0ULL;
+			args->scalarOutputCount = 2U;
+		}
+		return kIOReturnSuccess;
+	}
+
+	case 5U: /* readRegister */
+		return handleReadRegister(args);
+
+	case 6U: /* abortChannelAsync(dir) */
+		bb_abort_channel_reads(fChannel, this, kIOReturnAborted);
+		if (bb_is_async(args)) {
+			bb_reply_async(args, kIOReturnSuccess, 0U);
+		}
+		return kIOReturnSuccess;
+
+	case 7U:  /* startChannelAsync(dir): MUST send 0-arg async completion (prevents th::init 5s timeout!) */
+	case 8U:  /* mapMemory */
+	case 9U:  /* mapMemoryWithClientData */
+	case 10U: /* unmapMemory */
+	case 12U: /* deregisterTimeEvent */
+		if (bb_is_async(args)) {
+			bb_reply_async(args, kIOReturnSuccess, 0U);
+		}
+		return kIOReturnSuccess;
+
+	case 11U: /* registerTimeEvent */
+		return kIOReturnSuccess;
+
+	default:
+		return kIOReturnUnsupported;
+	}
+}
+
+class AppleBasebandPCIInterface : public IOService
+{
+	OSDeclareDefaultStructors(AppleBasebandPCIInterface);
+
+	uint32_t fChannel;
+
+	bool matchProtocol(OSDictionary *table) const;
+
+public:
+	bool setupChannel(uint32_t ch_idx);
+	void postEvent(uint32_t error_type, uint64_t arg1, uint64_t arg2);
+	virtual bool matchPropertyTable(OSDictionary *table, SInt32 *score) APPLE_KEXT_OVERRIDE;
+	virtual bool matchPropertyTable(OSDictionary *table) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn newUserClient(task_t task, void *security, UInt32 type,
+	    OSDictionary *props, IOUserClient **out) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn newUserClient(task_t task, void *security, UInt32 type,
+	    IOUserClient **out) APPLE_KEXT_OVERRIDE;
+};
+
+OSDefineMetaClassAndStructors(AppleBasebandPCIInterface, IOService);
+
+bool
+AppleBasebandPCIInterface::setupChannel(uint32_t ch_idx)
+{
+	const struct hakios_bb_channel_desc *d = hakios_bb_channel_info(ch_idx);
+	if (d == nullptr) {
+		return false;
+	}
+	fChannel = ch_idx;
+	bool ok = setProperty("ABPInterfaceProtocol", d->protocol);
+	OSNumber *unit = OSNumber::withNumber((unsigned long long)d->wire_id, 32);
+	if (unit != nullptr) {
+		ok = ok && setProperty("ABPInterfaceUnit", unit);
+		unit->release();
+	}
+	return ok;
+}
+
+void
+AppleBasebandPCIInterface::postEvent(uint32_t error_type, uint64_t arg1, uint64_t arg2)
+{
+	struct hakios_bb_abp_event ev;
+	ev.error_type = error_type;
+	ev.pad = 0U;
+	ev.arg1 = arg1;
+	ev.arg2 = arg2;
+	(void)messageClients(HAKIOS_BB_MSG_IFACE_EVENT, &ev, sizeof(ev));
+}
+
+bool
+AppleBasebandPCIInterface::matchProtocol(OSDictionary *table) const
+{
+	if (table == nullptr) {
+		return true;
+	}
+	const struct hakios_bb_channel_desc *d = hakios_bb_channel_info(fChannel);
+	if (d == nullptr) {
+		return false;
+	}
+	OSString *wanted = OSDynamicCast(OSString, table->getObject("ABPInterfaceProtocol"));
+	return (wanted == nullptr) || wanted->isEqualTo(d->protocol);
+}
+
+bool
+AppleBasebandPCIInterface::matchPropertyTable(OSDictionary *table, SInt32 *score)
+{
+	return IOService::matchPropertyTable(table, score) && matchProtocol(table);
+}
+
+bool
+AppleBasebandPCIInterface::matchPropertyTable(OSDictionary *table)
+{
+	return IOService::matchPropertyTable(table) && matchProtocol(table);
+}
+
+IOReturn
+AppleBasebandPCIInterface::newUserClient(task_t task, void *security, UInt32 type,
+    OSDictionary *props, IOUserClient **out)
+{
+	if (out == nullptr) {
+		return kIOReturnBadArgument;
+	}
+	*out = nullptr;
+	AppleBasebandPCIUserClient *client = OSTypeAlloc(AppleBasebandPCIUserClient);
+	if (client == nullptr) {
+		return kIOReturnNoMemory;
+	}
+	client->setChannel(fChannel);
+	if (!client->initWithTask(task, security, type, props) || !client->attach(this)) {
+		client->release();
+		return kIOReturnError;
+	}
+	if (!client->start(this)) {
+		client->detach(this);
+		client->release();
+		return kIOReturnError;
+	}
+	*out = client;
+	return kIOReturnSuccess;
+}
+
+IOReturn
+AppleBasebandPCIInterface::newUserClient(task_t task, void *security, UInt32 type,
+    IOUserClient **out)
+{
+	return newUserClient(task, security, type, nullptr, out);
+}
+
+/* =========================================================================
+ * IOKit Class 4: AppleBasebandPCIMAVPDPManager (selects probeVariant -> 0)
+ * ========================================================================= */
+
+class AppleBasebandPCIPDPManagerBase : public IOService
+{
+	OSDeclareDefaultStructors(AppleBasebandPCIPDPManagerBase);
+};
+OSDefineMetaClassAndStructors(AppleBasebandPCIPDPManagerBase, IOService);
+
+class AppleBasebandPCIPDPManager : public AppleBasebandPCIPDPManagerBase
+{
+	OSDeclareDefaultStructors(AppleBasebandPCIPDPManager);
+};
+OSDefineMetaClassAndStructors(AppleBasebandPCIPDPManager, AppleBasebandPCIPDPManagerBase);
+
+class AppleBasebandPCIMAVPDPManager : public AppleBasebandPCIPDPManager
+{
+	OSDeclareDefaultStructors(AppleBasebandPCIMAVPDPManager);
+};
+OSDefineMetaClassAndStructors(AppleBasebandPCIMAVPDPManager, AppleBasebandPCIPDPManager);
+
+/* =========================================================================
+ * IOKit Class 5: AppleIPAppender + AppleIPAppenderUserClient (21 selectors)
+ * ========================================================================= */
+
+class AppleIPAppenderUserClient : public IOUserClient
+{
+	OSDeclareDefaultStructors(AppleIPAppenderUserClient);
+
+public:
+	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+	    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
+};
+
+OSDefineMetaClassAndStructors(AppleIPAppenderUserClient, IOUserClient);
+
+IOReturn
+AppleIPAppenderUserClient::clientClose(void)
+{
+	if (!isInactive()) {
+		terminate();
+	}
+	return kIOReturnSuccess;
+}
+
+IOReturn
+AppleIPAppenderUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+    IOExternalMethodDispatch * /*dispatch*/, OSObject * /*target*/, void * /*reference*/)
+{
+	if (args == nullptr || g_bb == nullptr || g_bb->lock == nullptr) {
+		return kIOReturnBadArgument;
+	}
+
+	switch (selector) {
+	case 0U: { /* addFlow(trafficClass, flowId) - struct input */
+		uint32_t tc = 0U, fid = 0U;
+		if (args->structureInput != nullptr && args->structureInputSize >= 8U) {
+			const uint32_t *p = static_cast<const uint32_t *>(args->structureInput);
+			tc = p[0];
+			fid = p[1];
+		} else if (args->scalarInputCount >= 2U) {
+			tc = (uint32_t)args->scalarInput[0];
+			fid = (uint32_t)args->scalarInput[1];
+		}
+		IOLockLock(g_bb->lock);
+		if (tc < HAKIOS_BB_MAX_FLOWS) {
+			g_bb->appender.flow_ids[tc] = fid;
+		}
+		IOLockUnlock(g_bb->lock);
+		return kIOReturnSuccess;
+	}
+
+	case 1U: { /* removeFlow(trafficClass) - scalar */
+		uint32_t tc = (args->scalarInputCount >= 1U) ? (uint32_t)args->scalarInput[0] : 0U;
+		IOLockLock(g_bb->lock);
+		if (tc < HAKIOS_BB_MAX_FLOWS) {
+			g_bb->appender.flow_ids[tc] = 0U;
+		}
+		IOLockUnlock(g_bb->lock);
+		return kIOReturnSuccess;
+	}
+
+	case 2U: { /* getFlow(trafficClass, uint32_t *outFlowId) - scalar */
+		uint32_t tc = (args->scalarInputCount >= 1U) ? (uint32_t)args->scalarInput[0] : 0U;
+		uint32_t fid = 0U;
+		IOLockLock(g_bb->lock);
+		if (tc < HAKIOS_BB_MAX_FLOWS) {
+			fid = g_bb->appender.flow_ids[tc];
+		}
+		IOLockUnlock(g_bb->lock);
+		if (args->scalarOutputCount >= 1U) {
+			args->scalarOutput[0] = (uint64_t)fid;
+			args->scalarOutputCount = 1U;
+		}
+		return kIOReturnSuccess;
+	}
+
+	case 3U: { /* enable(bool enable, bool *outEnabled) - scalar */
+		bool en = (args->scalarInputCount >= 1U && args->scalarInput[0] != 0ULL);
+		IOLockLock(g_bb->lock);
+		g_bb->appender.enabled = en;
+		IOLockUnlock(g_bb->lock);
+		if (args->scalarOutputCount >= 1U) {
+			args->scalarOutput[0] = en ? 1ULL : 0ULL;
+			args->scalarOutputCount = 1U;
+		}
+		return kIOReturnSuccess;
+	}
+
+	case 4U: { /* setDormancyInterval(interval, param) - struct */
+		uint32_t iv = 0U, pm = 0U;
+		if (args->structureInput != nullptr && args->structureInputSize >= 8U) {
+			const uint32_t *p = static_cast<const uint32_t *>(args->structureInput);
+			iv = p[0];
+			pm = p[1];
+		}
+		IOLockLock(g_bb->lock);
+		g_bb->appender.dormancy_interval = iv;
+		g_bb->appender.dormancy_param = pm;
+		IOLockUnlock(g_bb->lock);
+		return kIOReturnSuccess;
+	}
+
+	case 5U: /* getDormancyTime(uint32_t *out) - scalar */
+		if (args->scalarOutputCount >= 1U) {
+			args->scalarOutput[0] = 0ULL;
+			args->scalarOutputCount = 1U;
+		}
+		return kIOReturnSuccess;
+
+	case 6U: /* getTimeAdjustment(mach_timespec *) - struct out {0, 0} */
+		return bb_zero_struct_out(args);
+
+	case 7U: { /* getStatus(AppleIPAppenderStatus_t *) - struct out */
+		IOReturn ret = bb_zero_struct_out(args);
+		if (ret != kIOReturnSuccess) {
+			return ret;
+		}
+		bool en;
+		IOLockLock(g_bb->lock);
+		en = g_bb->appender.enabled;
+		IOLockUnlock(g_bb->lock);
+		if (args->structureOutput != nullptr && args->structureOutputSize >= 1U) {
+			static_cast<uint8_t *>(args->structureOutput)[0] = en ? 1U : 0U;
+		}
+		return kIOReturnSuccess;
+	}
+
+	case 8U: /* setLinkQualityMetric(int lqm) - scalar */
+		if (args->scalarInputCount >= 1U) {
+			IOLockLock(g_bb->lock);
+			g_bb->appender.link_quality = (int32_t)args->scalarInput[0];
+			IOLockUnlock(g_bb->lock);
+		}
+		return kIOReturnSuccess;
+
+	case 9U:  /* restartDormancyCheck() */
+	case 11U: /* reportLinkThroughput(AppleIPAppenderThroughput_t *) */
+		return kIOReturnSuccess;
+
+	case 10U: /* copyWakeBuffer(buf, cap, *outLen, *outTs) - mixed: 0 bytes */
+	case 12U: /* getOpenPortsExt(..., *outCount) - mixed: 0 ports */
+	case 18U: /* getKeepaliveOffloadFrames(..., *outCount) - mixed: 0 frames */
+		for (uint32_t i = 0U; i < args->scalarOutputCount; i++) {
+			args->scalarOutput[i] = 0ULL;
+		}
+		if (args->structureOutput != nullptr && args->structureOutputSize > 0U) {
+			bzero(args->structureOutput, args->structureOutputSize);
+			args->structureOutputSize = 0U;
+		}
+		if (args->structureOutputDescriptor != nullptr) {
+			args->structureOutputDescriptorSize = 0U;
+		}
+		return kIOReturnSuccess;
+
+	case 13U: /* enableLowPowerPDPThrottle(bool) */
+		IOLockLock(g_bb->lock);
+		g_bb->appender.lp_throttle_en = (args->scalarInputCount >= 1U && args->scalarInput[0] != 0ULL);
+		IOLockUnlock(g_bb->lock);
+		return kIOReturnSuccess;
+
+	case 14U: /* activateLowPowerPDPThrottle(bool) */
+		IOLockLock(g_bb->lock);
+		g_bb->appender.lp_throttle_act = (args->scalarInputCount >= 1U && args->scalarInput[0] != 0ULL);
+		IOLockUnlock(g_bb->lock);
+		return kIOReturnSuccess;
+
+	case 15U: /* getNumLowPowerPDPThrottleStats(struct *) - zeroed */
+	case 19U: /* notifyDedicatedBearer(in *, out *) - zeroed out */
+		return bb_zero_struct_out(args);
+
+	case 16U: { /* blockPDPTraffic(uint32_t pdpIdx, bool block) */
+		if (args->scalarInputCount < 2U) {
+			return kIOReturnBadArgument;
+		}
+		uint32_t idx = (uint32_t)args->scalarInput[0];
+		bool block = (args->scalarInput[1] != 0ULL);
+		if (idx >= HAKIOS_BB_MAX_PDP_UNITS) {
+			return kIOReturnBadArgument;
+		}
+		IOLockLock(g_bb->lock);
+		if (block) {
+			g_bb->appender.pdp_blocked_mask |= (1U << idx);
+		} else {
+			g_bb->appender.pdp_blocked_mask &= ~(1U << idx);
+		}
+		IOLockUnlock(g_bb->lock);
+		return kIOReturnSuccess;
+	}
+
+	case 17U: /* enableMetadataTrailer(bool, bool *outEnabled) -> always false (0) */
+		if (args->scalarOutputCount >= 1U) {
+			args->scalarOutput[0] = 0ULL;
+			args->scalarOutputCount = 1U;
+		}
+		return kIOReturnSuccess;
+
+	case 20U: /* registerFilterRuleCallBack(...) - async scalar */
+		if (bb_is_async(args)) {
+			IOLockLock(g_bb->lock);
+			bb_copy_async_ref(g_bb->appender.filter_cb_ref, args);
+			g_bb->appender.filter_cb_set = true;
+			IOLockUnlock(g_bb->lock);
+		}
+		return kIOReturnSuccess;
+
+	default:
+		return kIOReturnUnsupported;
+	}
+}
+
+class AppleIPAppender : public IOService
+{
+	OSDeclareDefaultStructors(AppleIPAppender);
+
+public:
+	virtual IOReturn newUserClient(task_t task, void *security, UInt32 type,
+	    OSDictionary *props, IOUserClient **out) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn newUserClient(task_t task, void *security, UInt32 type,
+	    IOUserClient **out) APPLE_KEXT_OVERRIDE;
+};
+
+OSDefineMetaClassAndStructors(AppleIPAppender, IOService);
+
+IOReturn
+AppleIPAppender::newUserClient(task_t task, void *security, UInt32 type,
+    OSDictionary *props, IOUserClient **out)
+{
+	return bb_open_client<AppleIPAppenderUserClient>(this, task, security, type, props, out);
+}
+
+IOReturn
+AppleIPAppender::newUserClient(task_t task, void *security, UInt32 type, IOUserClient **out)
+{
+	return newUserClient(task, security, type, nullptr, out);
+}
+
+/* =========================================================================
+ * DeviceTree /baseband node publisher & service publication
+ * ========================================================================= */
+
+namespace {
+
+static void
+bb_dt_set_str(OSDictionary *props, const char *key, const char *val)
+{
+	OSData *d = OSData::withBytes(val, (unsigned int)strlen(val) + 1U);
+	if (d != nullptr) {
+		props->setObject(key, d);
+		d->release();
+	}
+}
+
+static void
+bb_dt_set_u32(OSDictionary *props, const char *key, uint32_t val)
+{
+	uint8_t le[4] = {
+		(uint8_t)(val & 0xFFU),
+		(uint8_t)((val >> 8) & 0xFFU),
+		(uint8_t)((val >> 16) & 0xFFU),
+		(uint8_t)((val >> 24) & 0xFFU),
+	};
+	OSData *d = OSData::withBytes(le, sizeof(le));
+	if (d != nullptr) {
+		props->setObject(key, d);
+		d->release();
+	}
+}
+
+/*
+ * Publish clean V53AP/Mav25 /baseband node under IODeviceTree root (before PID 1).
+ * Contains zero real hardware IDs (no IMEI / ICCID / IMSI / factory serial).
+ */
+static void
+bb_publish_dt_node(void)
+{
+	IORegistryEntry *existing = IORegistryEntry::fromPath("/baseband", gIODTPlane);
+	if (existing != nullptr) {
+		existing->release();
+		return;
+	}
+	IORegistryEntry *root = IORegistryEntry::fromPath("/", gIODTPlane);
+	if (root == nullptr) {
+		IOLog("HakiosBaseband: / not found in IODeviceTree\n");
+		return;
+	}
+	IORegistryEntry *node = OSTypeAlloc(IORegistryEntry);
+	OSDictionary *props = OSDictionary::withCapacity(10);
+	if (node != nullptr && props != nullptr) {
+		bb_dt_set_str(props, "name", "baseband");
+		bb_dt_set_str(props, "device_type", "baseband");
+		bb_dt_set_str(props, "compatible", "baseband,mav25");
+		bb_dt_set_str(props, "baseband-chipset", "Mav25");
+		bb_dt_set_str(props, "model", "Mav25");
+		bb_dt_set_str(props, "transport-type", "pcie");
+		bb_dt_set_u32(props, "chip-id", HAKIOS_BB_MAV25_CHIP_ID);
+		bb_dt_set_u32(props, "chip-rev", HAKIOS_BB_MAV25_CHIP_REV);
+		if (node->init(props)) {
+			node->setName("baseband");
+			node->attachToParent(root, gIODTPlane);
+		}
+	}
+	OSSafeReleaseNULL(props);
+	OSSafeReleaseNULL(node);
+	root->release();
+}
+
+template <class Service>
+static Service *
+bb_publish_svc(IOService *provider, uint32_t ch_idx = ~0U)
+{
+	Service *svc = OSTypeAlloc(Service);
+	bool ok = (svc != nullptr && svc->init());
+	if (ok && ch_idx != ~0U) {
+		AppleBasebandPCIInterface *iface = OSDynamicCast(AppleBasebandPCIInterface, svc);
+		ok = (iface != nullptr && iface->setupChannel(ch_idx));
+	}
+	ok = ok && svc->attach(provider);
+	if (ok && !svc->start(provider)) {
+		svc->detach(provider);
+		ok = false;
+	}
+	if (!ok) {
+		OSSafeReleaseNULL(svc);
+		return nullptr;
+	}
+	svc->registerService();
+	return svc;
+}
+
+} /* anonymous namespace */
+
+/* =========================================================================
+ * Exported C kernel entry points
+ * ========================================================================= */
+
+extern "C" bool
+hakios_bb_bridge_enabled(void)
+{
+	if (g_bb_enabled_cached < 0) {
+		uint32_t en = 0U;
+		g_bb_enabled_cached = (PE_parse_boot_argn("bb", &en, sizeof(en)) && en != 0U) ? 1 : 0;
+	}
+	return g_bb_enabled_cached != 0;
+}
+
+extern "C" bool
+hakios_bb_bridge_start(void)
+{
+	if (!hakios_bb_bridge_enabled()) {
+		return false;
+	}
+	if (g_bb != nullptr && g_bb->published) {
+		return true;
+	}
+	IOService *res = IOService::getResourceService();
+	if (res == nullptr) {
+		return false;
+	}
+
+	hakios_bb_runtime *rt = static_cast<hakios_bb_runtime *>(IOMallocData(sizeof(*rt)));
+	if (rt == nullptr) {
+		return false;
+	}
+	memset(rt, 0, sizeof(*rt));
+	rt->lock = IOLockAlloc();
+	rt->complete_call = thread_call_allocate(bb_complete_reads_call, nullptr);
+	if (rt->lock == nullptr || rt->complete_call == nullptr) {
+		if (rt->complete_call != nullptr) {
+			thread_call_free(rt->complete_call);
+		}
+		if (rt->lock != nullptr) {
+			IOLockFree(rt->lock);
+		}
+		IOFreeData(rt, sizeof(*rt));
+		return false;
+	}
+
+	uint32_t fake_boot = 0U;
+	(void)PE_parse_boot_argn("bb_fake_boot", &fake_boot, sizeof(fake_boot));
+	rt->fake_boot = (fake_boot != 0U);
+	rt->bootstage = rt->fake_boot ? HAKIOS_BB_EXEC_AMSS : HAKIOS_BB_EXEC_PBL;
+
+	hakios_bb_qmux_init(&rt->qmux);
+	hakios_bb_sahara_init(&rt->sahara, 0x15U);
+	hakios_bb_ctrl_init(&rt->ctrl);
+
+	uint32_t ep_type = HAKIOS_BB_IPA_EP_EMBEDDED;
+	uint32_t ep_iface = HAKIOS_BB_IPA_IFACE_DEFAULT;
+	(void)PE_parse_boot_argn("bb_ipa_ep", &ep_type, sizeof(ep_type));
+	(void)PE_parse_boot_argn("bb_ipa_iface", &ep_iface, sizeof(ep_iface));
+	hakios_bb_qmux_set_ipa_ep(&rt->qmux, ep_type, ep_iface);
+
+	g_bb = rt;
+
+	/* 1. Publish /baseband DT node before PID 1 */
+	bb_publish_dt_node();
+
+	/* 2. Publish AppleBaseband, AppleBasebandPCI, Control, 18 Interfaces, PDP Manager, IPAppender */
+	uint32_t made = 0U;
+	rt->svc_bb = bb_publish_svc<AppleBaseband>(res);
+	if (rt->svc_bb != nullptr) {
+		made++;
+	}
+	rt->svc_pci = bb_publish_svc<AppleBasebandPCI>(res);
+	IOService *pci_parent = (rt->svc_pci != nullptr) ? static_cast<IOService *>(rt->svc_pci) : res;
+	if (rt->svc_pci != nullptr) {
+		made++;
+	}
+	rt->svc_ctrl = bb_publish_svc<AppleBasebandPCIControl>(pci_parent);
+	if (rt->svc_ctrl != nullptr) {
+		rt->svc_ctrl->setBootstageProperty(rt->bootstage, rt->fake_boot);
+		made++;
+	}
+	for (uint32_t c = 0U; c < (uint32_t)HAKIOS_BB_CH_COUNT; c++) {
+		rt->svc_ifaces[c] = bb_publish_svc<AppleBasebandPCIInterface>(pci_parent, c);
+		if (rt->svc_ifaces[c] != nullptr) {
+			made++;
+		}
+	}
+	rt->svc_pdp_mgr = bb_publish_svc<AppleBasebandPCIMAVPDPManager>(pci_parent);
+	if (rt->svc_pdp_mgr != nullptr) {
+		made++;
+	}
+	rt->svc_appender = bb_publish_svc<AppleIPAppender>(res);
+	if (rt->svc_appender != nullptr) {
+		made++;
+	}
+
+	rt->published = true;
+	IOLog("HakiosBaseband: published %u/%u services (fake_boot=%u bootstage=%d ipa_ep=%u/%u)\n",
+	    made, 5U + (uint32_t)HAKIOS_BB_CH_COUNT, rt->fake_boot ? 1U : 0U,
+	    rt->bootstage, ep_type, ep_iface);
+	return true;
+}
+
+extern "C" void
+hakios_bb_bridge_bind_transport(hakios_bb_qrtr_tx_fn tx_fn, hakios_bb_qrtr_del_fn del_fn, void *ctx)
+{
+	if (g_bb == nullptr || g_bb->lock == nullptr) {
+		return;
+	}
+	IOLockLock(g_bb->lock);
+	g_bb->tx_fn = tx_fn;
+	g_bb->del_fn = del_fn;
+	g_bb->transport_ctx = ctx;
+	IOLockUnlock(g_bb->lock);
+}
+
+extern "C" void
+hakios_bb_bridge_server_new(uint32_t service, uint32_t ver_inst, uint32_t node, uint32_t port)
+{
+	if (g_bb == nullptr || g_bb->lock == nullptr) {
+		return;
+	}
+	IOLockLock(g_bb->lock);
+	(void)hakios_bb_qmux_server_new(&g_bb->qmux, service, ver_inst, node, port);
+	IOLockUnlock(g_bb->lock);
+}
+
+extern "C" void
+hakios_bb_bridge_server_del(uint32_t service, uint32_t node, uint32_t port)
+{
+	if (g_bb == nullptr || g_bb->lock == nullptr) {
+		return;
+	}
+	IOLockLock(g_bb->lock);
+	uint32_t n = hakios_bb_qmux_server_del(&g_bb->qmux, service, node, port,
+	    g_bb->revoke_bufs, g_bb->revoke_lens, g_bb->revoke_chs, 16U);
+	for (uint32_t i = 0U; i < n; i++) {
+		bb_ch_push_locked(bb_qmux_to_ch(g_bb->revoke_chs[i]),
+		    g_bb->revoke_bufs[i], g_bb->revoke_lens[i]);
+	}
+	IOLockUnlock(g_bb->lock);
+}
+
+extern "C" int
+hakios_bb_bridge_qrtr_rx(uint32_t dst_port, uint32_t src_node, uint32_t /*src_port*/,
+    const void *sdu, uint32_t len)
+{
+	if (dst_port < HAKIOS_BB_QRTR_PORT_BASE ||
+	    dst_port >= HAKIOS_BB_QRTR_PORT_BASE + HAKIOS_BB_MAX_CLIENTS) {
+		return 0;
+	}
+	if (g_bb == nullptr || g_bb->lock == nullptr || sdu == nullptr) {
+		return 1;
+	}
+	IOLockLock(g_bb->lock);
+	struct hakios_bb_qmux_result r = hakios_bb_qmux_from_modem(&g_bb->qmux,
+	    dst_port, src_node, static_cast<const uint8_t *>(sdu), len,
+	    g_bb->host_scratch[0], g_bb->host_scratch[1], HAKIOS_BB_FRAME_MAX);
+	if (r.action == HAKIOS_BB_ACT_TO_HOST) {
+		for (uint32_t i = 0U; i < r.host_count && i < 2U; i++) {
+			if (r.host_len[i] > 0U && r.host_ch[i] < HAKIOS_BB_QMUX_CHANNELS) {
+				bb_ch_push_locked(bb_qmux_to_ch(r.host_ch[i]),
+				    g_bb->host_scratch[i], r.host_len[i]);
+			}
+		}
+	}
+	IOLockUnlock(g_bb->lock);
+	return 1;
+}
+
+extern "C" void
+hakios_bb_bridge_poll(void)
+{
+	if (g_bb == nullptr || g_bb->lock == nullptr) {
+		return;
+	}
+	bb_tx_item batch[16];
+	uint32_t ntx = 0U;
+	uint32_t rel_ports[16];
+	uint32_t nrel = 0U;
+	hakios_bb_qrtr_tx_fn tx_fn = nullptr;
+	hakios_bb_qrtr_del_fn del_fn = nullptr;
+	void *tctx = nullptr;
+
+	IOLockLock(g_bb->lock);
+	tx_fn = g_bb->tx_fn;
+	del_fn = g_bb->del_fn;
+	tctx = g_bb->transport_ctx;
+	while (g_bb->tx_count > 0U && ntx < 16U) {
+		batch[ntx++] = g_bb->txq[g_bb->tx_head];
+		g_bb->txq[g_bb->tx_head].data = nullptr;
+		g_bb->txq[g_bb->tx_head].len = 0U;
+		g_bb->tx_head = (g_bb->tx_head + 1U) % HAKIOS_BB_TX_QUEUE_CAP;
+		g_bb->tx_count--;
+	}
+	while (nrel < 16U) {
+		uint32_t p = hakios_bb_qmux_next_release(&g_bb->qmux);
+		if (p == 0U) {
+			break;
+		}
+		rel_ports[nrel++] = p;
+	}
+	IOLockUnlock(g_bb->lock);
+
+	for (uint32_t i = 0U; i < ntx; i++) {
+		if (tx_fn != nullptr && batch[i].data != nullptr) {
+			(void)tx_fn(tctx, batch[i].local_port, batch[i].dst_node,
+			    batch[i].dst_port, batch[i].data, batch[i].len);
+		}
+		if (batch[i].data != nullptr) {
+			IOFreeData(batch[i].data, batch[i].len);
+		}
+	}
+	for (uint32_t i = 0U; i < nrel; i++) {
+		if (del_fn != nullptr) {
+			del_fn(tctx, rel_ports[i]);
+		}
+	}
+}
+
+extern "C" void
+hakios_bb_bridge_ssr_notify(void)
+{
+	if (g_bb == nullptr || g_bb->lock == nullptr) {
+		return;
+	}
+	uint8_t sync_bufs[HAKIOS_BB_QMUX_CHANNELS][32];
+	uint32_t sync_lens[HAKIOS_BB_QMUX_CHANNELS] = { 0U, 0U };
+
+	IOLockLock(g_bb->lock);
+	(void)hakios_bb_qmux_ssr_reset(&g_bb->qmux, sync_bufs, sync_lens);
+	for (uint32_t ch = 0U; ch < HAKIOS_BB_QMUX_CHANNELS; ch++) {
+		if (sync_lens[ch] > 0U) {
+			bb_ch_push_locked(bb_qmux_to_ch((uint8_t)ch), sync_bufs[ch], sync_lens[ch]);
+		}
+	}
+	IOLockUnlock(g_bb->lock);
+
+	for (uint32_t ch = 0U; ch < HAKIOS_BB_QMUX_CHANNELS; ch++) {
+		uint32_t idx = bb_qmux_to_ch((uint8_t)ch);
+		if (g_bb->svc_ifaces[idx] != nullptr) {
+			g_bb->svc_ifaces[idx]->postEvent(1U, 0ULL, 0ULL);
+		}
+	}
+}
+
+extern "C" void
+hakios_bb_bridge_set_bootstage(int32_t stage)
+{
+	if (g_bb == nullptr || g_bb->lock == nullptr) {
+		return;
+	}
+	IOLockLock(g_bb->lock);
+	g_bb->bootstage = stage;
+	IOLockUnlock(g_bb->lock);
+	bb_publish_bootstage(stage, true);
+}
+
+extern "C" void
+hakios_bb_bridge_set_sim_identity(const uint8_t *iccid_bcd10, const uint8_t *imsi_bcd8)
+{
+	if (g_bb == nullptr || g_bb->lock == nullptr) {
+		return;
+	}
+	IOLockLock(g_bb->lock);
+	hakios_bb_qmux_set_sim_identity(&g_bb->qmux, iccid_bcd10, imsi_bcd8);
+	if (g_bb->qmux.act_registered != 0U) {
+		uint32_t l = hakios_bb_qmux_build_activation_ind(&g_bb->qmux,
+		    g_bb->host_scratch[0], HAKIOS_BB_FRAME_MAX);
+		if (l > 0U) {
+			bb_ch_push_locked(bb_qmux_to_ch(g_bb->qmux.act_channel),
+			    g_bb->host_scratch[0], l);
+		}
+	}
+	IOLockUnlock(g_bb->lock);
+}
+
+extern "C" void
+hakios_bb_bridge_set_uim_prov_cb(hakios_bb_uim_prov_cb_fn cb, void *ctx)
+{
+	if (g_bb == nullptr || g_bb->lock == nullptr) {
+		return;
+	}
+	IOLockLock(g_bb->lock);
+	/* Stored on runtime and invoked strictly outside g_bb->lock */
+	g_bb->uim_prov_cb = cb;
+	g_bb->uim_prov_ctx = ctx;
+	IOLockUnlock(g_bb->lock);
+}
+
+extern "C" bool
+hakios_bb_bridge_pdp_is_blocked(uint32_t pdp_idx)
+{
+	if (g_bb == nullptr || g_bb->lock == nullptr || pdp_idx >= HAKIOS_BB_MAX_PDP_UNITS) {
+		return false;
+	}
+	bool blocked;
+	IOLockLock(g_bb->lock);
+	blocked = ((g_bb->appender.pdp_blocked_mask & (1U << pdp_idx)) != 0U);
+	IOLockUnlock(g_bb->lock);
+	return blocked;
+}

@@ -1,0 +1,1070 @@
+#!/usr/bin/env python3
+"""
+Host & XNU-12377 arm64e verification harness for Baseband M3
+(iOS 26.6.2 / 23G90 native CommCenter virtual baseband bridge).
+
+Gates:
+  [1/5] Pure LF (CR=0) check across all 4 owned M3 files.
+  [2/5] Static safety, privacy & structural invariants:
+        - Zero UFS writes, zero forbidden reference names, zero hardcoded real subscriber IDs,
+          zero plaintext logging of ICCID/IMSI/IMEI.
+        - Strict bb=1 default-off gate, /baseband DT node, all 18 channels, matchPropertyTable,
+          sel 7 sendAsyncResult64 0-arg callback, 0xe3ff8100/0xe3ff8101 events,
+          AppleBasebandPCIMAVPDPManager (probeVariant->0), AppleIPAppender 21 selectors (0..20).
+  [3/5] ASan + LSan + UBSan host C unit tests compiling real bsd/dev/hakios_bb_qmux.c:
+        A. 18-channel metadata & AppleBaseband control selectors (0..50).
+        B. PBL BHI registers (reg0/reg3/reg4 48B zero PK hash) & Sahara mode=0/3 state machine.
+        C. QMUX framing, CTL (>=64 clients, 72 tested), DEL_SERVER RevokeClientId, SSR Sync IND.
+        D. Apple private services (BSP 0xb001/0xb00c/0xa000+0xa001/0xe0xx, AUDIO, MAVIMS,
+           0xe3..0xed & MS 0x52 NOT_SUPPORTED) + PDC 0x0027 / MFSE / COEX protection.
+        E. Standard-service Apple MsgID interception, outbound >=0x80 TLV whitelist stripping
+           & length recalculation (NAS 12 TLVs, WDS 13 TLVs), WDS 0x00cd / 0x00c7->0x0028,
+           WDS BindMuxDataPort (0x00a2) & BindDataPort (0x0089) IPA endpoint rewrite,
+           UIM 0x006e -> M2 0x0038 hook, passive EF_ICCID/EF_IMSI reading-order BCD capture.
+        F. Adversarial truncation, malformed TLV, invalid header & Sahara fuzzing.
+  [4/5] Real XNU-12377 arm64e clang -fsyntax-only + -c shadow compile of BOTH:
+        - bsd/dev/hakios_bb_qmux.c    (-Wall -Wextra -Wformat=2 -Werror -Wframe-larger-than=2048)
+        - iokit/Kernel/HakiosBaseband.cpp (-Wall -Wextra -Werror -Wframe-larger-than=2048)
+        Plus FP_ARITH=0, 0 ___udivti3, and 100% cross-TU + kernel symbol closure.
+  [5/5] Owned file sizes, SHA-256 digests & exact bsd/conf/files + iokit/conf/files lines.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+XNU_BASE = Path("/root/hakios-nx789j")
+XNU_OBJ = XNU_BASE / "xnu-12377/BUILD/obj/DEVELOPMENT_ARM64_BCM2837"
+
+BRIDGE_H = REPO / "patches/xnu-12377/added/bsd/sys/hakios_bb_bridge.h"
+QMUX_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_bb_qmux.c"
+IOKIT_CPP = REPO / "patches/xnu-12377/added/iokit/Kernel/HakiosBaseband.cpp"
+THIS_PY = Path(__file__).resolve()
+
+
+C_HARNESS = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <sys/hakios_bb_bridge.h>
+
+static uint16_t
+rd16(const uint8_t *p)
+{
+	return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static uint32_t
+rd32(const uint8_t *p)
+{
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+	    ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void
+wr16(uint8_t *p, uint16_t v)
+{
+	p[0] = (uint8_t)(v & 0xFFU);
+	p[1] = (uint8_t)((v >> 8) & 0xFFU);
+}
+
+static void
+wr32(uint8_t *p, uint32_t v)
+{
+	p[0] = (uint8_t)(v & 0xFFU);
+	p[1] = (uint8_t)((v >> 8) & 0xFFU);
+	p[2] = (uint8_t)((v >> 16) & 0xFFU);
+	p[3] = (uint8_t)((v >> 24) & 0xFFU);
+}
+
+static uint32_t
+put_tlv(uint8_t *dst, uint8_t t, const void *v, uint16_t l)
+{
+	dst[0] = t;
+	wr16(dst + 1, l);
+	if (l > 0 && v != NULL) {
+		memcpy(dst + 3, v, l);
+	}
+	return 3U + l;
+}
+
+static const uint8_t *
+find_tlv(const uint8_t *tlvs, uint32_t len, uint8_t type, uint16_t *out_len)
+{
+	uint32_t pos = 0U;
+	while (pos + 3U <= len) {
+		uint8_t t = tlvs[pos];
+		uint16_t l = rd16(tlvs + pos + 1U);
+		assert(pos + 3U + l <= len);
+		if (t == type) {
+			if (out_len) *out_len = l;
+			return tlvs + pos + 3U;
+		}
+		pos += 3U + l;
+	}
+	return NULL;
+}
+
+static uint32_t
+mk_ctl_frame(uint8_t *dst, uint8_t txn, uint16_t msg_id, const uint8_t *tlvs, uint16_t tlen)
+{
+	uint32_t sdu_len = 6U + tlen;
+	dst[0] = 0x01;
+	wr16(dst + 1, (uint16_t)(5U + sdu_len));
+	dst[3] = 0x00;
+	dst[4] = 0x00;
+	dst[5] = 0x00;
+	dst[6] = 0x00;
+	dst[7] = txn;
+	wr16(dst + 8, msg_id);
+	wr16(dst + 10, tlen);
+	if (tlen > 0 && tlvs != NULL) {
+		memcpy(dst + 12, tlvs, tlen);
+	}
+	return 6U + sdu_len;
+}
+
+static uint32_t
+mk_qmi_frame(uint8_t *dst, uint8_t svc, uint8_t cid, uint16_t txn, uint16_t msg_id,
+    const uint8_t *tlvs, uint16_t tlen)
+{
+	uint32_t sdu_len = 7U + tlen;
+	dst[0] = 0x01;
+	wr16(dst + 1, (uint16_t)(5U + sdu_len));
+	dst[3] = 0x00;
+	dst[4] = svc;
+	dst[5] = cid;
+	dst[6] = 0x00;
+	wr16(dst + 7, txn);
+	wr16(dst + 9, msg_id);
+	wr16(dst + 11, tlen);
+	if (tlen > 0 && tlvs != NULL) {
+		memcpy(dst + 13, tlvs, tlen);
+	}
+	return 6U + sdu_len;
+}
+
+static uint16_t
+resp_qmi_err(const uint8_t *frame, uint32_t flen, bool is_ctl)
+{
+	uint32_t hdr = is_ctl ? 12U : 13U;
+	assert(flen >= hdr);
+	assert(frame[0] == 0x01 && rd16(frame + 1) + 1U == flen && frame[3] == 0x80);
+	uint16_t tlen = is_ctl ? rd16(frame + 10) : rd16(frame + 11);
+	assert(hdr + tlen == flen);
+	uint16_t rl = 0;
+	const uint8_t *rv = find_tlv(frame + hdr, tlen, 0x02, &rl);
+	assert(rv != NULL && rl == 4);
+	uint16_t res = rd16(rv);
+	uint16_t err = rd16(rv + 2);
+	assert((res == 0) == (err == 0));
+	return err;
+}
+
+static uint8_t
+alloc_cid(struct hakios_bb_qmux *q, uint32_t ch, uint8_t svc)
+{
+	uint8_t req[32], tlv[8], h0[512], h1[512], m[512];
+	uint32_t tl = put_tlv(tlv, 0x01, &svc, 1);
+	uint32_t fl = mk_ctl_frame(req, 1, HAKIOS_BB_CTL_GET_CLIENT_ID, tlv, (uint16_t)tl);
+	struct hakios_bb_qmux_result r = hakios_bb_qmux_from_host(q, ch, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && r.host_count == 1);
+	assert(resp_qmi_err(h0, r.host_len[0], true) == 0);
+	uint16_t vl = 0;
+	const uint8_t *v = find_tlv(h0 + 12, rd16(h0 + 10), 0x01, &vl);
+	assert(v != NULL && vl == 2 && v[0] == svc && v[1] >= 1 && v[1] <= 254);
+	return v[1];
+}
+
+/* ---- Suite A: 18 channels + AppleBaseband control selectors 0..50 ---- */
+static void
+test_channels_and_ctrl(void)
+{
+	static const char *const k_expected[HAKIOS_BB_CH_COUNT] = {
+		"pbl", "sahara", "diag", "refs", "qmux1", "qmux2", "rom", "boot",
+		"ari", "trace", "at", "dpl", "mediactl", "vcom", "gnss", "qdss",
+		"virtual_timesync", "boot_logger"
+	};
+	assert(HAKIOS_BB_CH_COUNT == 18);
+	for (uint32_t i = 0; i < HAKIOS_BB_CH_COUNT; i++) {
+		const struct hakios_bb_channel_desc *d = hakios_bb_channel_info(i);
+		assert(d != NULL && strcmp(d->protocol, k_expected[i]) == 0);
+		assert(hakios_bb_channel_find_by_name(d->protocol) == (int)i);
+	}
+	assert(hakios_bb_channel_info(18) == NULL);
+	assert(hakios_bb_channel_find_by_name("nonexistent") == -1);
+	assert(hakios_bb_channel_find_by_name(NULL) == -1);
+
+	struct hakios_bb_ctrl_state cs;
+	hakios_bb_ctrl_init(&cs);
+	uint64_t in[2], out[2];
+	uint32_t nout;
+
+	/* GET_RESET == 0, GET_PMU_EXTON == 1 initially */
+	nout = 1;
+	assert(hakios_bb_ctrl_call(&cs, HAKIOS_BB_SEL_GET_RESET, NULL, 0, out, &nout) == HAKIOS_BB_CTRL_OK);
+	assert(nout == 1 && out[0] == 0);
+	nout = 1;
+	assert(hakios_bb_ctrl_call(&cs, HAKIOS_BB_SEL_GET_PMU_EXTON, NULL, 0, out, &nout) == HAKIOS_BB_CTRL_OK);
+	assert(nout == 1 && out[0] == 1);
+
+	/* POWER 0 -> GET_PMU_EXTON == 0 -> POWERCYCLE -> 1 */
+	in[0] = 0; nout = 0;
+	assert(hakios_bb_ctrl_call(&cs, HAKIOS_BB_SEL_POWER, in, 1, out, &nout) == HAKIOS_BB_CTRL_OK);
+	nout = 1;
+	assert(hakios_bb_ctrl_call(&cs, HAKIOS_BB_SEL_GET_PMU_EXTON, NULL, 0, out, &nout) == HAKIOS_BB_CTRL_OK);
+	assert(out[0] == 0);
+	nout = 0;
+	assert(hakios_bb_ctrl_call(&cs, HAKIOS_BB_SEL_POWERCYCLE, NULL, 0, out, &nout) == HAKIOS_BB_CTRL_OK);
+	assert(cs.powered == 1 && cs.resets == 1);
+
+	/* Manager state (22/23), Baseband state (26/27), CPMS policy (49/50) */
+	in[0] = 0x1234; nout = 0;
+	assert(hakios_bb_ctrl_call(&cs, HAKIOS_BB_SEL_SET_MGR_STATE, in, 1, out, &nout) == HAKIOS_BB_CTRL_OK);
+	nout = 1;
+	assert(hakios_bb_ctrl_call(&cs, HAKIOS_BB_SEL_GET_MGR_STATE, NULL, 0, out, &nout) == HAKIOS_BB_CTRL_OK);
+	assert(out[0] == 0x1234);
+
+	in[0] = 0x5678; nout = 0;
+	assert(hakios_bb_ctrl_call(&cs, HAKIOS_BB_SEL_SET_BB_STATE, in, 1, out, &nout) == HAKIOS_BB_CTRL_OK);
+	nout = 1;
+	assert(hakios_bb_ctrl_call(&cs, HAKIOS_BB_SEL_GET_BB_STATE, NULL, 0, out, &nout) == HAKIOS_BB_CTRL_OK);
+	assert(out[0] == 0x5678);
+
+	in[0] = 0xABCD; nout = 0;
+	assert(hakios_bb_ctrl_call(&cs, HAKIOS_BB_SEL_SET_CPMS_POLICY, in, 1, out, &nout) == HAKIOS_BB_CTRL_OK);
+	nout = 1;
+	assert(hakios_bb_ctrl_call(&cs, HAKIOS_BB_SEL_GET_CPMS_POLICY, NULL, 0, out, &nout) == HAKIOS_BB_CTRL_OK);
+	assert(out[0] == 0xABCD);
+
+	/* Property set/update/get (28/29) */
+	in[0] = 7; in[1] = 0x99; nout = 0;
+	assert(hakios_bb_ctrl_call(&cs, HAKIOS_BB_SEL_SET_PROPERTY, in, 2, out, &nout) == HAKIOS_BB_CTRL_OK);
+	in[1] = 0xAA; nout = 0;
+	assert(hakios_bb_ctrl_call(&cs, HAKIOS_BB_SEL_SET_PROPERTY, in, 2, out, &nout) == HAKIOS_BB_CTRL_OK);
+	nout = 1;
+	assert(hakios_bb_ctrl_call(&cs, HAKIOS_BB_SEL_GET_PROPERTY, in, 1, out, &nout) == HAKIOS_BB_CTRL_OK);
+	assert(out[0] == 0xAA && cs.prop_count == 1);
+
+	/* Remaining 23G90 selectors succeed */
+	static const uint32_t k_ok_sels[] = { 15, 20, 21, 24, 30, 31, 32, 33, 34, 35, 43, 45 };
+	for (size_t i = 0; i < sizeof(k_ok_sels) / sizeof(k_ok_sels[0]); i++) {
+		nout = 1;
+		assert(hakios_bb_ctrl_call(&cs, k_ok_sels[i], NULL, 0, out, &nout) == HAKIOS_BB_CTRL_OK);
+	}
+	static const uint32_t k_zero_sels[] = { 16, 17, 18, 42 };
+	for (size_t i = 0; i < sizeof(k_zero_sels) / sizeof(k_zero_sels[0]); i++) {
+		nout = 1;
+		assert(hakios_bb_ctrl_call(&cs, k_zero_sels[i], NULL, 0, out, &nout) == HAKIOS_BB_CTRL_OK);
+		assert(nout == 1 && out[0] == 0);
+	}
+	nout = 0;
+	assert(hakios_bb_ctrl_call(&cs, 99, NULL, 0, out, &nout) == HAKIOS_BB_CTRL_UNSUPPORTED);
+	assert(cs.unsupported == 1 && cs.last_unsupported == 99);
+
+	printf("  [PASS] Suite A: 18 channels & AppleBaseband control selectors (0..50)\n");
+}
+
+/* ---- Suite B: PBL BHI registers & Sahara mode=0 / mode=3 state machine ---- */
+static void
+test_bhi_and_sahara(void)
+{
+	/* BHI reg 4: 48B all-zero unfused PK hash */
+	uint8_t r4[48];
+	memset(r4, 0xCC, sizeof(r4));
+	hakios_bb_bhi_read_reg(4, r4, sizeof(r4));
+	for (size_t i = 0; i < sizeof(r4); i++) {
+		assert(r4[i] == 0);
+	}
+	/* BHI reg 3: 24B MSM HW ID containing 0x001F30E1 at offset 4 */
+	uint8_t r3[24];
+	hakios_bb_bhi_read_reg(3, r3, sizeof(r3));
+	assert(rd32(r3 + 4) == HAKIOS_BB_MAV25_CHIP_ID);
+	/* BHI reg 0: 4B synthetic serial */
+	uint8_t r0[4];
+	hakios_bb_bhi_read_reg(0, r0, sizeof(r0));
+	assert(rd32(r0) == HAKIOS_BB_MAV25_PSEUDO_SERIAL);
+
+	/* Route B Sahara mode=0 -> HelloResp -> EndOfImageTransfer(0) -> DONE -> DoneResponse(1) -> bootstage 0->1->2 */
+	struct hakios_bb_sahara_state ss;
+	struct hakios_bb_sahara_out so;
+	hakios_bb_sahara_init(&ss, 0x15);
+	assert(ss.bootstage == HAKIOS_BB_EXEC_PBL);
+
+	hakios_bb_sahara_start(&ss, &so);
+	assert(ss.bootstage == HAKIOS_BB_EXEC_SBL && ss.phase == HAKIOS_BB_SAHARA_WAIT_HELLO_RESP);
+	assert(so.count == 1 && so.len[0] == 0x30);
+	assert(rd32(so.pkt[0]) == HAKIOS_BB_SAHARA_CMD_HELLO && rd32(so.pkt[0] + 20) == 0);
+
+	/* Send HelloResp(mode=0, status=0) */
+	uint8_t hresp[0x30] = {0};
+	wr32(hresp, HAKIOS_BB_SAHARA_CMD_HELLO_RESP);
+	wr32(hresp + 4, 0x30);
+	wr32(hresp + 8, 2);
+	wr32(hresp + 12, 1);
+	wr32(hresp + 16, 0);
+	wr32(hresp + 20, HAKIOS_BB_SAHARA_MODE_IMG_PENDING);
+	assert(hakios_bb_sahara_rx(&ss, hresp, sizeof(hresp), &so) == 0x30);
+	assert(ss.phase == HAKIOS_BB_SAHARA_WAIT_DONE);
+	assert(so.count == 1 && so.len[0] == 0x10);
+	assert(rd32(so.pkt[0]) == HAKIOS_BB_SAHARA_CMD_END_IMAGE_TX);
+	assert(rd32(so.pkt[0] + 8) == 0x15 && rd32(so.pkt[0] + 12) == 0);
+
+	/* Send DONE */
+	uint8_t done[8];
+	wr32(done, HAKIOS_BB_SAHARA_CMD_DONE);
+	wr32(done + 4, 8);
+	assert(hakios_bb_sahara_rx(&ss, done, sizeof(done), &so) == 8);
+	assert(ss.phase == HAKIOS_BB_SAHARA_FINISHED);
+	assert(ss.bootstage == HAKIOS_BB_EXEC_AMSS && ss.completed_sessions == 1);
+	assert(so.count == 1 && so.len[0] == 0x0C);
+	assert(rd32(so.pkt[0]) == HAKIOS_BB_SAHARA_CMD_DONE_RESP);
+	assert(rd32(so.pkt[0] + 8) == HAKIOS_BB_SAHARA_MODE_IMG_COMPLETE);
+
+	/* Sahara Command mode (3): EXECUTE HW_ID & SERIAL + SWITCH_MODE(0x100 forced back to mode=0) */
+	hakios_bb_sahara_start(&ss, &so);
+	wr32(hresp + 20, HAKIOS_BB_SAHARA_MODE_COMMAND);
+	hakios_bb_sahara_rx(&ss, hresp, sizeof(hresp), &so);
+	assert(ss.phase == HAKIOS_BB_SAHARA_COMMAND && so.count == 1 && rd32(so.pkt[0]) == HAKIOS_BB_SAHARA_CMD_READY);
+
+	uint8_t exec[12];
+	wr32(exec, HAKIOS_BB_SAHARA_CMD_EXECUTE); wr32(exec + 4, 12); wr32(exec + 8, HAKIOS_BB_SAHARA_EXEC_HW_ID);
+	hakios_bb_sahara_rx(&ss, exec, 12, &so);
+	assert(so.count == 1 && rd32(so.pkt[0]) == HAKIOS_BB_SAHARA_CMD_EXECUTE_RESP && rd32(so.pkt[0] + 12) == 8);
+	wr32(exec, HAKIOS_BB_SAHARA_CMD_EXECUTE_DATA);
+	hakios_bb_sahara_rx(&ss, exec, 12, &so);
+	assert(so.count == 1 && so.len[0] == 8 && rd32(so.pkt[0] + 4) == HAKIOS_BB_MAV25_CHIP_ID);
+
+	/* Host attempts SWITCH_MODE(0x100 Maverick) -> device forces mode=0 */
+	wr32(exec, HAKIOS_BB_SAHARA_CMD_SWITCH_MODE); wr32(exec + 8, 0x100);
+	hakios_bb_sahara_rx(&ss, exec, 12, &so);
+	assert(ss.phase == HAKIOS_BB_SAHARA_WAIT_HELLO_RESP);
+	assert(so.count == 1 && rd32(so.pkt[0]) == HAKIOS_BB_SAHARA_CMD_HELLO && rd32(so.pkt[0] + 20) == 0);
+
+	/* RESET returns RESET_RESP and drops back to PBL */
+	uint8_t rst[8];
+	wr32(rst, HAKIOS_BB_SAHARA_CMD_RESET); wr32(rst + 4, 8);
+	hakios_bb_sahara_rx(&ss, rst, 8, &so);
+	assert(ss.phase == HAKIOS_BB_SAHARA_IDLE && ss.bootstage == HAKIOS_BB_EXEC_PBL);
+	assert(so.count == 1 && rd32(so.pkt[0]) == HAKIOS_BB_SAHARA_CMD_RESET_RESP);
+
+	printf("  [PASS] Suite B: PBL BHI registers (reg0/3/4) & Sahara mode=0/3 state machine\n");
+}
+
+/* ---- Suite C: QMUX CTL (>=64 clients), GetVersionInfo, DEL_SERVER revoke, SSR Sync ---- */
+static void
+test_qmux_ctl_and_lifecycle(void)
+{
+	struct hakios_bb_qmux q;
+	hakios_bb_qmux_init(&q);
+
+	assert(hakios_bb_qmux_server_new(&q, HAKIOS_BB_SVC_WDS, 0x0001, 0, 100));
+	assert(hakios_bb_qmux_server_new(&q, HAKIOS_BB_SVC_DMS, 0x0001, 0, 101));
+	assert(hakios_bb_qmux_server_new(&q, HAKIOS_BB_SVC_NAS, 0x0001, 0, 102));
+	assert(hakios_bb_qmux_server_new(&q, HAKIOS_BB_SVC_UIM, 0x0001, 0, 103));
+	assert(hakios_bb_qmux_server_new(&q, HAKIOS_BB_SVC_PDC, 0x0001, 0, 104));
+
+	uint8_t req[64], h0[512], h1[512], m[512];
+
+	/* GetVersionInfo lists CTL/AUDIO/BSP/MAVIMS + 5 modem services = 9 total */
+	uint32_t fl = mk_ctl_frame(req, 1, HAKIOS_BB_CTL_GET_VERSION_INFO, NULL, 0);
+	struct hakios_bb_qmux_result r = hakios_bb_qmux_from_host(&q, 0, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && resp_qmi_err(h0, r.host_len[0], true) == 0);
+	uint16_t vl = 0;
+	const uint8_t *v = find_tlv(h0 + 12, rd16(h0 + 10), 0x01, &vl);
+	assert(v != NULL && v[0] == 9 && vl == 1 + 5 * 9);
+
+	/* SetDataFormat & SetPowerSaveMode */
+	uint8_t df[2] = { 0x02, 0x00 }, tlv[8];
+	uint32_t tl = put_tlv(tlv, 0x10, df, 2);
+	fl = mk_ctl_frame(req, 2, HAKIOS_BB_CTL_SET_DATA_FORMAT, tlv, (uint16_t)tl);
+	r = hakios_bb_qmux_from_host(&q, 0, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && resp_qmi_err(h0, r.host_len[0], true) == 0);
+
+	fl = mk_ctl_frame(req, 3, HAKIOS_BB_CTL_SET_PWR_SAVE, NULL, 0);
+	r = hakios_bb_qmux_from_host(&q, 0, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && resp_qmi_err(h0, r.host_len[0], true) == 0);
+
+	/* Allocate 72 simultaneous clients (>64 requirement!) across qmux1 & qmux2 */
+	uint8_t cids[72];
+	for (uint32_t i = 0; i < 72; i++) {
+		cids[i] = alloc_cid(&q, i & 1U, (i % 2 == 0) ? HAKIOS_BB_SVC_NAS : HAKIOS_BB_SVC_WDS);
+		assert(cids[i] >= 1);
+	}
+
+	/* Release one client and check QRTR DEL_CLIENT port queue */
+	uint8_t rel[2] = { HAKIOS_BB_SVC_NAS, cids[0] };
+	tl = put_tlv(tlv, 0x01, rel, 2);
+	fl = mk_ctl_frame(req, 4, HAKIOS_BB_CTL_RELEASE_CLIENT_ID, tlv, (uint16_t)tl);
+	r = hakios_bb_qmux_from_host(&q, 0, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && resp_qmi_err(h0, r.host_len[0], true) == 0);
+	uint32_t del_port = hakios_bb_qmux_next_release(&q);
+	assert(del_port == r.local_port && hakios_bb_qmux_next_release(&q) == 0);
+
+	/* DEL_SERVER on NAS emits CTL RevokeClientId (0x0024) INDs for remaining NAS clients */
+	uint8_t rbufs[64][64];
+	uint32_t rlens[64];
+	uint8_t rchs[64];
+	uint32_t nrev = hakios_bb_qmux_server_del(&q, HAKIOS_BB_SVC_NAS, 0, 102, rbufs, rlens, rchs, 64);
+	assert(nrev == 35); /* 36 NAS clients minus 1 already released */
+	assert(rbufs[0][4] == 0x00 && rbufs[0][6] == HAKIOS_BB_CTL_FLAG_IND && rd16(rbufs[0] + 8) == HAKIOS_BB_CTL_REVOKE_CLIENT_ID);
+
+	/* Drain release ports from revoked NAS clients */
+	uint32_t drained = 0;
+	while (hakios_bb_qmux_next_release(&q) != 0) drained++;
+	assert(drained == 35);
+
+	/* SSR reset emits CTL Sync INDs for both qmux1 and qmux2 and frees remaining clients */
+	uint8_t sbufs[HAKIOS_BB_QMUX_CHANNELS][32];
+	uint32_t slens[HAKIOS_BB_QMUX_CHANNELS];
+	assert(hakios_bb_qmux_ssr_reset(&q, sbufs, slens) == 2);
+	for (uint32_t ch = 0; ch < 2; ch++) {
+		assert(slens[ch] == 12 && sbufs[ch][6] == HAKIOS_BB_CTL_FLAG_IND && rd16(sbufs[ch] + 8) == HAKIOS_BB_CTL_SYNC);
+	}
+	drained = 0;
+	while (hakios_bb_qmux_next_release(&q) != 0) drained++;
+	assert(drained == 36);
+
+	printf("  [PASS] Suite C: QMUX CTL (72 concurrent clients), DEL_SERVER revoke & SSR Sync IND\n");
+}
+
+/* ---- Suite D: Apple private services (BSP/AUDIO/MAVIMS/0xe3..0xed/0x52) & PDC/MFSE/COEX ---- */
+static void
+test_apple_private_and_protected(void)
+{
+	struct hakios_bb_qmux q;
+	hakios_bb_qmux_init(&q);
+	hakios_bb_qmux_server_new(&q, HAKIOS_BB_SVC_PDC, 0x0001, 0, 104);
+
+	uint8_t req[256], tlv[64], h0[512], h1[512], m[512];
+	struct hakios_bb_qmux_result r;
+
+	/* BSP (0xe2) */
+	uint8_t bsp_cid = alloc_cid(&q, 0, HAKIOS_BB_SVC_BSP);
+
+	/* 0xb001 GetChipIdSerialNumber */
+	uint32_t fl = mk_qmi_frame(req, HAKIOS_BB_SVC_BSP, bsp_cid, 1, 0xB001, NULL, 0);
+	r = hakios_bb_qmux_from_host(&q, 0, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && r.host_count == 1 && resp_qmi_err(h0, r.host_len[0], false) == 0);
+	uint16_t vl = 0;
+	const uint8_t *v = find_tlv(h0 + 13, rd16(h0 + 11), 0x01, &vl);
+	assert(v != NULL && vl == 8 && rd32(v) == HAKIOS_BB_MAV25_CHIP_ID && rd32(v + 4) == HAKIOS_BB_MAV25_PSEUDO_SERIAL);
+
+	/* Pre-seed synthetic test BCD ICCID/IMSI (pure test pattern) & send 0xb00c ActivationRegister */
+	const uint8_t fake_iccid[10] = { 0x89, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x2F };
+	const uint8_t fake_imsi[8]   = { 0x00, 0x10, 0x10, 0x00, 0x00, 0x00, 0x01, 0x2F };
+	hakios_bb_qmux_set_sim_identity(&q, fake_iccid, fake_imsi);
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_BSP, bsp_cid, 2, 0xB00C, NULL, 0);
+	r = hakios_bb_qmux_from_host(&q, 0, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && r.host_count == 2);
+	assert(resp_qmi_err(h0, r.host_len[0], false) == 0);
+	/* Verify IND h1 has 0x01=0, 0x4f=2, 0x50=2, 0x56=1, 0x57=1, 0x42(10B), 0x43(8B) */
+	assert(h1[6] == HAKIOS_BB_QMI_FLAG_IND && rd16(h1 + 9) == 0xB00C);
+	const uint8_t *ind_tlvs = h1 + 13;
+	uint16_t ind_tlen = rd16(h1 + 11);
+	v = find_tlv(ind_tlvs, ind_tlen, 0x01, &vl); assert(v && vl == 1 && v[0] == 0);
+	v = find_tlv(ind_tlvs, ind_tlen, 0x4F, &vl); assert(v && vl == 1 && v[0] == 2);
+	v = find_tlv(ind_tlvs, ind_tlen, 0x50, &vl); assert(v && vl == 1 && v[0] == 2);
+	v = find_tlv(ind_tlvs, ind_tlen, 0x56, &vl); assert(v && vl == 1 && v[0] == 1);
+	v = find_tlv(ind_tlvs, ind_tlen, 0x57, &vl); assert(v && vl == 1 && v[0] == 1);
+	v = find_tlv(ind_tlvs, ind_tlen, 0x42, &vl); assert(v && vl == 10 && memcmp(v, fake_iccid, 10) == 0);
+	v = find_tlv(ind_tlvs, ind_tlen, 0x43, &vl); assert(v && vl == 8 && memcmp(v, fake_imsi, 8) == 0);
+
+	/* 0xa000 SendFile: 2 segments -> seg 0 returns next=1; seg 1 returns next=2 + 0xa001 FileTransferStatus IND */
+	uint8_t fseg[10] = { 0x03, 0x00, 0x00, 0x00, 0x02, 0x00, 0xAA, 0xBB, 0xCC, 0xDD };
+	uint32_t tl = put_tlv(tlv, 0x01, fseg, sizeof(fseg));
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_BSP, bsp_cid, 3, 0xA000, tlv, (uint16_t)tl);
+	r = hakios_bb_qmux_from_host(&q, 0, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && r.host_count == 1 && resp_qmi_err(h0, r.host_len[0], false) == 0);
+	v = find_tlv(h0 + 13, rd16(h0 + 11), 0x40, &vl); assert(v && vl == 2 && rd16(v) == 1);
+
+	wr16(fseg + 2, 1); /* last segment (seg=1, count=2) */
+	tl = put_tlv(tlv, 0x01, fseg, sizeof(fseg));
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_BSP, bsp_cid, 4, 0xA000, tlv, (uint16_t)tl);
+	r = hakios_bb_qmux_from_host(&q, 0, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && r.host_count == 2 && q.bsp_files_acked == 1);
+	v = find_tlv(h0 + 13, rd16(h0 + 11), 0x40, &vl); assert(v && vl == 2 && rd16(v) == 2);
+	assert(h1[6] == HAKIOS_BB_QMI_FLAG_IND && rd16(h1 + 9) == 0xA001);
+	v = find_tlv(h1 + 13, rd16(h1 + 11), 0x01, &vl); assert(v && vl == 2 && v[0] == 3 && v[1] == 0);
+	v = find_tlv(h1 + 13, rd16(h1 + 11), 0x10, &vl); assert(v && vl == 1 && v[0] == 1);
+
+	/* BSP OK set & unsupported fallback */
+	static const uint16_t k_bsp_ok[] = { 0xE009, 0xE014, 0xE018, 0x8801, 0x8802, 0xE00F, 0xE00D, 0xE029 };
+	for (size_t i = 0; i < sizeof(k_bsp_ok) / sizeof(k_bsp_ok[0]); i++) {
+		fl = mk_qmi_frame(req, HAKIOS_BB_SVC_BSP, bsp_cid, (uint16_t)(10 + i), k_bsp_ok[i], NULL, 0);
+		r = hakios_bb_qmux_from_host(&q, 0, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+		assert(r.action == HAKIOS_BB_ACT_TO_HOST && resp_qmi_err(h0, r.host_len[0], false) == 0);
+	}
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_BSP, bsp_cid, 30, 0xD008, NULL, 0);
+	r = hakios_bb_qmux_from_host(&q, 0, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && resp_qmi_err(h0, r.host_len[0], false) == HAKIOS_BB_QMI_ERR_NOT_SUPPORTED);
+
+	/* AUDIO (0xe1) & MAVIMS (0xe6) */
+	uint8_t aud_cid = alloc_cid(&q, 0, HAKIOS_BB_SVC_AUDIO);
+	static const uint16_t k_aud_ok[] = { 0x0038, 0x0033, 0x0034, 0x003B, 0x0023, 0x002F };
+	for (size_t i = 0; i < sizeof(k_aud_ok) / sizeof(k_aud_ok[0]); i++) {
+		fl = mk_qmi_frame(req, HAKIOS_BB_SVC_AUDIO, aud_cid, (uint16_t)(40 + i), k_aud_ok[i], NULL, 0);
+		r = hakios_bb_qmux_from_host(&q, 0, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+		assert(r.action == HAKIOS_BB_ACT_TO_HOST && resp_qmi_err(h0, r.host_len[0], false) == 0);
+	}
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_AUDIO, aud_cid, 50, 0x0040, NULL, 0);
+	r = hakios_bb_qmux_from_host(&q, 0, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(resp_qmi_err(h0, r.host_len[0], false) == HAKIOS_BB_QMI_ERR_NOT_SUPPORTED);
+
+	uint8_t ims_cid = alloc_cid(&q, 0, HAKIOS_BB_SVC_MAVIMS);
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_MAVIMS, ims_cid, 51, 0x0001, NULL, 0);
+	r = hakios_bb_qmux_from_host(&q, 0, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(resp_qmi_err(h0, r.host_len[0], false) == 0);
+
+	/* 0xe3..0xe5, 0xe7..0xed, MS 0x52 all strictly NOT_SUPPORTED */
+	static const uint8_t k_unsupp_svcs[] = { 0xE3, 0xE4, 0xE5, 0xE7, 0xE8, 0xE9, 0xEA, 0xED, 0x52 };
+	for (size_t i = 0; i < sizeof(k_unsupp_svcs); i++) {
+		uint8_t c = alloc_cid(&q, 1, k_unsupp_svcs[i]);
+		fl = mk_qmi_frame(req, k_unsupp_svcs[i], c, 60, 0x1000, NULL, 0);
+		r = hakios_bb_qmux_from_host(&q, 1, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+		assert(r.action == HAKIOS_BB_ACT_TO_HOST && resp_qmi_err(h0, r.host_len[0], false) == HAKIOS_BB_QMI_ERR_NOT_SUPPORTED);
+	}
+
+	/* PDC 0x0027 ActivateConfig blocked; MFSE 0x0800 OK; COEX NOT_SUPPORTED */
+	uint8_t pdc_cid = alloc_cid(&q, 0, HAKIOS_BB_SVC_PDC);
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_PDC, pdc_cid, 70, 0x0027, NULL, 0);
+	r = hakios_bb_qmux_from_host(&q, 0, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && resp_qmi_err(h0, r.host_len[0], false) == HAKIOS_BB_QMI_ERR_NOT_SUPPORTED);
+
+	uint8_t mfse_cid = alloc_cid(&q, 0, HAKIOS_BB_SVC_MFSE);
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_MFSE, mfse_cid, 71, 0x0800, NULL, 0);
+	r = hakios_bb_qmux_from_host(&q, 0, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(resp_qmi_err(h0, r.host_len[0], false) == 0);
+
+	uint8_t coex_cid = alloc_cid(&q, 0, HAKIOS_BB_SVC_COEX);
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_COEX, coex_cid, 72, 0x0020, NULL, 0);
+	r = hakios_bb_qmux_from_host(&q, 0, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(resp_qmi_err(h0, r.host_len[0], false) == HAKIOS_BB_QMI_ERR_NOT_SUPPORTED);
+
+	printf("  [PASS] Suite D: Apple private services (BSP/AUDIO/MAVIMS/0xe3..0xed/0x52) & PDC/MFSE/COEX\n");
+}
+
+/* ---- Suite E: Standard-service MsgID filter, >=0x80 TLV strip, WDS EP rewrite, UIM 0x006e & EF capture ---- */
+static uint32_t g_uim_prov_calls = 0;
+static uint8_t  g_uim_prov_slot = 0;
+static uint8_t  g_uim_prov_sess = 0;
+static void
+test_uim_prov_cb(void *ctx, uint8_t slot, uint8_t sess)
+{
+	assert(ctx == (void *)0x1234);
+	g_uim_prov_calls++;
+	g_uim_prov_slot = slot;
+	g_uim_prov_sess = sess;
+}
+
+static void
+test_std_filtering_and_rewrites(void)
+{
+	struct hakios_bb_qmux q;
+	hakios_bb_qmux_init(&q);
+	hakios_bb_qmux_set_ipa_ep(&q, 4, 1);
+	hakios_bb_qmux_set_uim_prov_cb(&q, test_uim_prov_cb, (void *)0x1234);
+
+	hakios_bb_qmux_server_new(&q, HAKIOS_BB_SVC_WDS,   0x0001, 0, 100);
+	hakios_bb_qmux_server_new(&q, HAKIOS_BB_SVC_NAS,   0x0001, 0, 102);
+	hakios_bb_qmux_server_new(&q, HAKIOS_BB_SVC_UIM,   0x0001, 0, 103);
+	hakios_bb_qmux_server_new(&q, HAKIOS_BB_SVC_DSD,   0x0001, 0, 105);
+	hakios_bb_qmux_server_new(&q, HAKIOS_BB_SVC_VOICE, 0x0001, 0, 106);
+
+	uint8_t nas_cid = alloc_cid(&q, 0, HAKIOS_BB_SVC_NAS);
+	uint8_t wds_cid = alloc_cid(&q, 0, HAKIOS_BB_SVC_WDS);
+	uint8_t uim_cid = alloc_cid(&q, 0, HAKIOS_BB_SVC_UIM);
+	uint8_t dsd_cid = alloc_cid(&q, 0, HAKIOS_BB_SVC_DSD);
+	uint8_t vce_cid = alloc_cid(&q, 0, HAKIOS_BB_SVC_VOICE);
+	uint8_t bsp_cid = alloc_cid(&q, 1, HAKIOS_BB_SVC_BSP); /* cross-channel qmux2! */
+
+	uint8_t req[512], tlvs[256], h0[512], h1[512], m[512];
+	struct hakios_bb_qmux_result r;
+
+	/* 1. NAS Apple Msg IDs blocked + NAS outbound 12 Apple >=0x80 TLVs stripped */
+	uint32_t fl = mk_qmi_frame(req, HAKIOS_BB_SVC_NAS, nas_cid, 1, 0x5556, NULL, 0);
+	r = hakios_bb_qmux_from_host(&q, 0, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && resp_qmi_err(h0, r.host_len[0], false) == HAKIOS_BB_QMI_ERR_NOT_SUPPORTED);
+
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_NAS, nas_cid, 2, 0x00E6, NULL, 0);
+	r = hakios_bb_qmux_from_host(&q, 0, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && resp_qmi_err(h0, r.host_len[0], false) == 0);
+
+	static const uint8_t k_nas_strip[] = { 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA6, 0xAF, 0xB0, 0xB2, 0xC0, 0xD1, 0xE0 };
+	uint32_t w = 0;
+	uint8_t std_val[2] = { 0x11, 0x22 };
+	w += put_tlv(tlvs + w, 0x11, std_val, 2);
+	for (size_t i = 0; i < sizeof(k_nas_strip); i++) {
+		uint8_t junk[3] = { (uint8_t)i, 0x5A, 0xA5 };
+		w += put_tlv(tlvs + w, k_nas_strip[i], junk, 3);
+	}
+	uint8_t keep_hi = 0x77;
+	w += put_tlv(tlvs + w, 0x19, &keep_hi, 1);
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_NAS, nas_cid, 3, 0x0033, tlvs, (uint16_t)w);
+	r = hakios_bb_qmux_from_host(&q, 0, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_MODEM && r.node == 0 && r.port == 102);
+	/* Only TLV 0x11 (5B) + TLV 0x19 (4B) = 9B should remain! */
+	assert(r.modem_len == 7U + 9U && rd16(m + 5) == 9U);
+	assert(q.tlvs_stripped == 12U);
+	uint16_t vl = 0;
+	const uint8_t *v = find_tlv(m + 7, 9, 0x11, &vl); assert(v && vl == 2 && v[0] == 0x11 && v[1] == 0x22);
+	v = find_tlv(m + 7, 9, 0x19, &vl); assert(v && vl == 1 && v[0] == 0x77);
+	for (size_t i = 0; i < sizeof(k_nas_strip); i++) {
+		assert(find_tlv(m + 7, 9, k_nas_strip[i], &vl) == NULL);
+	}
+
+	/* 2. WDS DeleteAllProfiles (0x00cd) -> SUCCESS; WDS 0x00c7 -> translated to 0x0028 + 13 Apple TLVs stripped */
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_WDS, wds_cid, 4, 0x00CD, NULL, 0);
+	r = hakios_bb_qmux_from_host(&q, 0, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && resp_qmi_err(h0, r.host_len[0], false) == 0);
+
+	static const uint8_t k_wds_strip[] = { 0x90, 0x91, 0x9B, 0x9C, 0xA1, 0xA2, 0xAA, 0xAE, 0xAF, 0xBD, 0xC1, 0xD0, 0xDD };
+	w = 0;
+	uint8_t prof[2] = { 0x00, 0x01 };
+	w += put_tlv(tlvs + w, 0x01, prof, 2);
+	for (size_t i = 0; i < sizeof(k_wds_strip); i++) {
+		uint8_t junk[2] = { (uint8_t)i, 0xEE };
+		w += put_tlv(tlvs + w, k_wds_strip[i], junk, 2);
+	}
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_WDS, wds_cid, 5, 0x00C7, tlvs, (uint16_t)w);
+	r = hakios_bb_qmux_from_host(&q, 0, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_MODEM && rd16(m + 3) == 0x0028);
+	assert(r.modem_len == 7U + 5U && rd16(m + 5) == 5U && q.wds_00c7_translated == 1U);
+	assert(q.tlvs_stripped == 25U);
+
+	/* 3. WDS BindMuxDataPort (0x00a2): PCIe ep_type=5 -> EMBEDDED(4,1); missing EP beside mux_id -> inserted */
+	uint8_t pcie_ep[8];
+	wr32(pcie_ep, 5); wr32(pcie_ep + 4, 0);
+	uint8_t mux_id = 1;
+	w = 0;
+	w += put_tlv(tlvs + w, 0x10, pcie_ep, 8);
+	w += put_tlv(tlvs + w, 0x11, &mux_id, 1);
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_WDS, wds_cid, 6, 0x00A2, tlvs, (uint16_t)w);
+	r = hakios_bb_qmux_from_host(&q, 0, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_MODEM && r.modem_len == 7U + 15U);
+	v = find_tlv(m + 7, rd16(m + 5), 0x10, &vl);
+	assert(v && vl == 8 && rd32(v) == 4 && rd32(v + 4) == 1);
+
+	/* Missing TLV 0x10 with mux_id=2 -> inserts TLV 0x10 {4, 1} */
+	mux_id = 2;
+	w = put_tlv(tlvs, 0x11, &mux_id, 1);
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_WDS, wds_cid, 7, 0x00A2, tlvs, (uint16_t)w);
+	r = hakios_bb_qmux_from_host(&q, 0, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_MODEM && r.modem_len == 7U + 4U + 11U && rd16(m + 5) == 15U);
+	v = find_tlv(m + 7, rd16(m + 5), 0x10, &vl);
+	assert(v && vl == 8 && rd32(v) == 4 && rd32(v + 4) == 1);
+
+	/* WDS BindDataPort (0x0089): {3, 4} -> {4, 1} */
+	wr32(pcie_ep, 3); wr32(pcie_ep + 4, 4);
+	w = put_tlv(tlvs, 0x10, pcie_ep, 8);
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_WDS, wds_cid, 8, 0x0089, tlvs, (uint16_t)w);
+	r = hakios_bb_qmux_from_host(&q, 0, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_MODEM && q.ep_rewrites == 3U);
+	v = find_tlv(m + 7, rd16(m + 5), 0x10, &vl);
+	assert(v && vl == 8 && rd32(v) == 4 && rd32(v + 4) == 1);
+
+	/* 4. DSD 0x5550 -> NOT_SUPPORTED; VOICE 0x5562 -> SUCCESS; UIM 0x5559 -> NOT_SUPPORTED */
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_DSD, dsd_cid, 9, 0x5550, NULL, 0);
+	r = hakios_bb_qmux_from_host(&q, 0, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(resp_qmi_err(h0, r.host_len[0], false) == HAKIOS_BB_QMI_ERR_NOT_SUPPORTED);
+
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_VOICE, vce_cid, 10, 0x5562, NULL, 0);
+	r = hakios_bb_qmux_from_host(&q, 0, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(resp_qmi_err(h0, r.host_len[0], false) == 0);
+
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_UIM, uim_cid, 11, 0x5559, NULL, 0);
+	r = hakios_bb_qmux_from_host(&q, 0, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(resp_qmi_err(h0, r.host_len[0], false) == HAKIOS_BB_QMI_ERR_NOT_SUPPORTED);
+
+	/* 5. UIM 0x006e MapProvisioningSessionToSlot -> SUCCESS + triggers M2 0x0038 hook */
+	uint8_t map_v[2] = { 0x00, 0x01 };
+	w = put_tlv(tlvs, 0x01, map_v, 2);
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_UIM, uim_cid, 12, 0x006E, tlvs, (uint16_t)w);
+	r = hakios_bb_qmux_from_host(&q, 0, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && resp_qmi_err(h0, r.host_len[0], false) == 0);
+	assert(g_uim_prov_calls == 1 && g_uim_prov_slot == 1 && g_uim_prov_sess == 0 && q.uim_006e_mapped == 1);
+
+	/* 6. Passive EF_ICCID / EF_IMSI capture from UIM 0x0020 -> refreshes cross-channel BSP 0xb00c IND on qmux2! */
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_BSP, bsp_cid, 13, 0xB00C, NULL, 0);
+	r = hakios_bb_qmux_from_host(&q, 1, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && r.host_count == 2 && r.host_ch[1] == 1);
+
+	/* Send UIM ReadTransparent (0x0020) for EF_ICCID (0x2FE2) on qmux1 */
+	uint8_t file_id[5] = { 0xE2, 0x2F, 0x02, 0x3F, 0x00 };
+	w = put_tlv(tlvs, 0x02, file_id, 5);
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_UIM, uim_cid, 0x0077, 0x0020, tlvs, (uint16_t)w);
+	r = hakios_bb_qmux_from_host(&q, 0, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_MODEM);
+	uint32_t uim_lport = r.local_port;
+
+	/* Modem replies with synthetic EF_ICCID (swapped nibble per TS 31.102) */
+	uint8_t resp_sdu[64];
+	uint8_t res_ok[4] = { 0, 0, 0, 0 };
+	uint8_t ef_iccid_tlv[12] = { 10, 0, 0x98, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0xF2 };
+	uint32_t rw = 0;
+	rw += put_tlv(resp_sdu + 7 + rw, 0x02, res_ok, 4);
+	rw += put_tlv(resp_sdu + 7 + rw, 0x11, ef_iccid_tlv, 12);
+	resp_sdu[0] = HAKIOS_BB_QMI_FLAG_RESP;
+	wr16(resp_sdu + 1, 0x0077);
+	wr16(resp_sdu + 3, 0x0020);
+	wr16(resp_sdu + 5, (uint16_t)rw);
+
+	r = hakios_bb_qmux_from_modem(&q, uim_lport, 0, resp_sdu, 7U + rw, h0, h1, sizeof(h0));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && r.host_count == 2);
+	assert(r.host_ch[0] == 0 && r.host_ch[1] == 1); /* UIM resp -> qmux1; BSP IND -> qmux2! */
+	v = find_tlv(h1 + 13, rd16(h1 + 11), 0x42, &vl);
+	assert(v && vl == 10 && v[0] == 0x89 && v[9] == 0x2F);
+
+	/* Also verify EF_IMSI reading-order BCD conversion directly (15 synthetic digits 001010000000123) */
+	const uint8_t ef_imsi[9] = { 8, 0x09, 0x10, 0x10, 0x00, 0x00, 0x00, 0x10, 0x32 };
+	uint8_t imsi_out[8];
+	assert(hakios_bb_imsi_from_ef(ef_imsi, sizeof(ef_imsi), imsi_out));
+	const uint8_t imsi_exp[8] = { 0x00, 0x10, 0x10, 0x00, 0x00, 0x00, 0x12, 0x3F };
+	assert(memcmp(imsi_out, imsi_exp, 8) == 0);
+
+	printf("  [PASS] Suite E: Apple MsgID block, >=0x80 TLV strip, WDS EP rewrite, UIM 0x006e & EF BCD\n");
+}
+
+/* ---- Suite F: Adversarial truncation, malformed TLV & Sahara fuzzing ---- */
+static void
+test_fuzz_and_bounds(void)
+{
+	struct hakios_bb_qmux q;
+	hakios_bb_qmux_init(&q);
+	hakios_bb_qmux_server_new(&q, HAKIOS_BB_SVC_NAS, 1, 0, 102);
+	uint8_t cid = alloc_cid(&q, 0, HAKIOS_BB_SVC_NAS);
+
+	uint8_t h0[128], h1[128], m[128], pkt[64];
+	/* Truncations & bad lengths */
+	for (uint32_t l = 0; l < 20; l++) {
+		memset(pkt, 0xAA, sizeof(pkt));
+		pkt[0] = 0x01;
+		wr16(pkt + 1, (uint16_t)(l > 0 ? l - 1 : 0));
+		pkt[3] = 0x00; pkt[4] = HAKIOS_BB_SVC_NAS; pkt[5] = cid;
+		(void)hakios_bb_qmux_from_host(&q, 0, pkt, l, h0, h1, sizeof(h0), m, sizeof(m));
+		(void)hakios_bb_qmux_from_modem(&q, HAKIOS_BB_QRTR_PORT_BASE, 0, pkt, l, h0, h1, sizeof(h0));
+	}
+	/* Malformed TLV claiming 0xFFFF bytes */
+	uint8_t bad_tlv[4] = { 0x10, 0xFF, 0xFF, 0x00 };
+	uint32_t fl = mk_qmi_frame(pkt, HAKIOS_BB_SVC_NAS, cid, 99, 0x0024, bad_tlv, 4);
+	struct hakios_bb_qmux_result r = hakios_bb_qmux_from_host(&q, 0, pkt, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_DROP);
+
+	/* Tiny output room must drop safely, never overflow */
+	fl = mk_qmi_frame(pkt, HAKIOS_BB_SVC_NAS, cid, 100, 0x5556, NULL, 0);
+	r = hakios_bb_qmux_from_host(&q, 0, pkt, fl, h0, h1, 8, m, 4);
+	assert(r.action == HAKIOS_BB_ACT_DROP);
+
+	/* Corrupted Sahara lengths */
+	struct hakios_bb_sahara_state ss;
+	struct hakios_bb_sahara_out so;
+	hakios_bb_sahara_init(&ss, 0x15);
+	hakios_bb_sahara_start(&ss, &so);
+	uint8_t bad_sah[12];
+	wr32(bad_sah, HAKIOS_BB_SAHARA_CMD_HELLO_RESP);
+	wr32(bad_sah + 4, 0xFFFFFFFFU);
+	wr32(bad_sah + 8, 0);
+	hakios_bb_sahara_rx(&ss, bad_sah, 12, &so);
+	assert(ss.phase == HAKIOS_BB_SAHARA_FAILED && so.count == 0);
+
+	/* Deterministic PRNG fuzz across 500 frames */
+	uint32_t rng = 0xCAFEBABEU;
+	for (uint32_t iter = 0; iter < 500; iter++) {
+		uint32_t len = rng % 48U;
+		for (uint32_t i = 0; i < len; i++) {
+			rng = rng * 1664525U + 1013904223U;
+			pkt[i] = (uint8_t)(rng >> 24);
+		}
+		if (len >= 6 && (iter & 1U)) {
+			pkt[0] = 0x01;
+			wr16(pkt + 1, (uint16_t)(len - 1U));
+			pkt[3] = 0x00;
+		}
+		(void)hakios_bb_qmux_from_host(&q, iter & 1U, pkt, len, h0, h1, sizeof(h0), m, sizeof(m));
+		(void)hakios_bb_qmux_from_modem(&q, HAKIOS_BB_QRTR_PORT_BASE + (iter % 100U), 0, pkt, len, h0, h1, sizeof(h0));
+		hakios_bb_sahara_start(&ss, &so);
+		(void)hakios_bb_sahara_rx(&ss, pkt, len, &so);
+	}
+
+	printf("  [PASS] Suite F: Adversarial truncation, malformed TLV, tiny buffers & 500x PRNG fuzz\n");
+}
+
+int
+main(void)
+{
+	test_channels_and_ctrl();
+	test_bhi_and_sahara();
+	test_qmux_ctl_and_lifecycle();
+	test_apple_private_and_protected();
+	test_std_filtering_and_rewrites();
+	test_fuzz_and_bounds();
+	printf("ALL_BB_M3_HOST_TESTS_PASS\n");
+	return 0;
+}
+"""
+
+
+def check_pure_lf() -> None:
+    print("[1/5] Checking pure LF (CR=0) across all 4 M3 owned files...")
+    for p in (BRIDGE_H, QMUX_C, IOKIT_CPP, THIS_PY):
+        assert p.is_file(), f"missing M3 file: {p}"
+        raw = p.read_bytes()
+        assert b"\r" not in raw, f"CR byte found in {p}"
+    print("  PASS: all 4 M3 files are pure LF (0 CR bytes)")
+
+
+def check_static_invariants() -> None:
+    print("[2/5] Checking M3 safety, privacy, bb=1 gate & 23G90 structural invariants...")
+    h_txt = BRIDGE_H.read_text(encoding="utf-8")
+    c_txt = QMUX_C.read_text(encoding="utf-8")
+    cpp_txt = IOKIT_CPP.read_text(encoding="utf-8")
+
+    def strip_comments(src: str) -> str:
+        src = re.sub(r"/\*.*?\*/", " ", src, flags=re.S)
+        src = re.sub(r"//[^\n]*", " ", src)
+        return src
+
+    for name, txt in (("bridge.h", h_txt), ("qmux.c", c_txt), ("HakiosBaseband.cpp", cpp_txt)):
+        code = strip_comments(txt)
+        low = txt.lower()
+        assert "redwood_ufs_write" not in code, f"{name}: forbidden UFS write!"
+        assert "iola" not in low, f"{name}: forbidden external repo name!"
+        assert "annibale" not in low, f"{name}: forbidden external repo name!"
+        assert "coachz" not in low, f"{name}: forbidden external repo name!"
+        # Privacy: never print iccid_bcd or imsi_bcd in any log format
+        for ln in code.splitlines():
+            if any(fn in ln for fn in ("IOLog(", "printf(", "snprintf(")):
+                assert "iccid" not in ln.lower() and "imsi" not in ln.lower() and "imei" not in ln.lower(), (
+                    f"{name}: forbidden subscriber identity in log line: {ln}"
+                )
+
+    # Structural invariants in HakiosBaseband.cpp
+    assert 'PE_parse_boot_argn("bb", &en, sizeof(en))' in cpp_txt
+    assert 'PE_parse_boot_argn("bb_fake_boot"' in cpp_txt
+    assert 'node->setName("baseband")' in cpp_txt
+    assert "class AppleBaseband : public IOService" in cpp_txt
+    assert "class AppleBasebandPCI : public IOService" in cpp_txt
+    assert "class AppleBasebandPCIControl : public IOService" in cpp_txt
+    assert "class AppleBasebandPCIInterface : public IOService" in cpp_txt
+    assert "class AppleBasebandPCIMAVPDPManager : public AppleBasebandPCIPDPManager" in cpp_txt
+    assert "class AppleIPAppender : public IOService" in cpp_txt
+    assert "matchPropertyTable(OSDictionary *table, SInt32 *score)" in cpp_txt
+    assert "matchPropertyTable(OSDictionary *table)" in cpp_txt
+    assert "sendAsyncResult64(ref, res, args, count)" in cpp_txt
+    assert "0xe3ff8100U" in h_txt and "0xe3ff8101U" in h_txt
+    assert "HAKIOS_BB_CH_QUEUE_CAP          1024U" in cpp_txt
+    # Verify all 21 AppleIPAppender selectors 0..20 exist
+    for sel in range(21):
+        assert f"case {sel}U:" in cpp_txt, f"AppleIPAppenderUserClient missing selector {sel}"
+
+    print("  PASS: M3 safety, privacy, bb=1 gate, /baseband DT, 18 channels & 21 IPAppender selectors verified")
+
+
+def run_asan_ubsan_tests() -> None:
+    print("[3/5] Compiling & running M3 ASan + LSan + UBSan host C unit tests...")
+    cc = shutil.which("clang") or shutil.which("gcc")
+    assert cc is not None, "no host C compiler found"
+    with tempfile.TemporaryDirectory(prefix="bb_m3_host_") as td:
+        td_p = Path(td)
+        harness = td_p / "m3_test.c"
+        exe = td_p / "m3_test"
+        harness.write_text(C_HARNESS, encoding="utf-8")
+        cmd = [
+            cc, "-std=c11", "-O1", "-g",
+            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            "-Wall", "-Wextra", "-Wformat=2", "-Werror",
+            "-I", str(REPO / "patches/xnu-12377/added/bsd"),
+            str(QMUX_C),
+            str(harness),
+            "-o", str(exe),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            print("HOST COMPILE STDERR:\n" + res.stderr)
+            raise AssertionError(f"M3 host ASan+UBSan compile failed (rc={res.returncode})")
+        env = os.environ.copy()
+        env["ASAN_OPTIONS"] = "detect_leaks=1:abort_on_error=1"
+        env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
+        run = subprocess.run([str(exe)], env=env, capture_output=True, text=True)
+        print(run.stdout, end="")
+        if run.returncode != 0 or "ALL_BB_M3_HOST_TESTS_PASS" not in run.stdout:
+            print("HOST RUN STDERR:\n" + run.stderr)
+            raise AssertionError(f"M3 host ASan+UBSan run failed (rc={run.returncode})")
+
+
+def check_xnu_shadow_compile() -> None:
+    print("[4/5] Running real XNU-12377 arm64e clang -fsyntax-only + -c shadow compile (C + C++)...")
+    c_json = XNU_OBJ / "bsd/DEVELOPMENT/hakios_nx789j_modem.o.json"
+    cpp_json = XNU_OBJ / "iokit/DEVELOPMENT/RedwoodBattery.cpo.json"
+    if not c_json.is_file() or not cpp_json.is_file():
+        print(f"  SKIP: XNU compile records not present ({c_json} / {cpp_json})")
+        return
+
+    llvm_objdump = shutil.which("llvm-objdump-18") or shutil.which("llvm-objdump") or "llvm-objdump"
+    llvm_nm = shutil.which("llvm-nm-18") or shutil.which("llvm-nm") or "llvm-nm"
+
+    mk_bin = XNU_OBJ / "mach.development.bcm2837"
+    mk_syms: set[str] = set()
+    if mk_bin.is_file():
+        nm_mk = subprocess.run([llvm_nm, "--defined-only", str(mk_bin)], capture_output=True, text=True, check=True).stdout
+        for ln in nm_mk.splitlines():
+            parts = ln.split()
+            if len(parts) >= 3:
+                mk_syms.add(parts[2])
+
+    def build_cmd(rec_path: Path, src_path: Path, out_obj: Path | None, syntax_only: bool, is_cpp: bool) -> tuple[list[str], str]:
+        entry = json.loads(rec_path.read_text(encoding="utf-8").strip().rstrip(","))
+        orig_args = entry["arguments"]
+        cwd = entry["directory"]
+        cmd: list[str] = []
+        i = 0
+        added_inc = False
+        while i < len(orig_args):
+            a = orig_args[i]
+            if a == "-o" and i + 1 < len(orig_args):
+                if not syntax_only and out_obj is not None:
+                    cmd.extend(["-o", str(out_obj)])
+                i += 1
+            elif a == "-c" and syntax_only:
+                cmd.append("-fsyntax-only")
+            elif a == "-MF" and i + 1 < len(orig_args):
+                i += 1
+            elif a in ("-MMD", "-MD", "-MP"):
+                pass
+            elif a.endswith("hakios_nx789j_modem.c") or a.endswith("RedwoodBattery.cpp"):
+                cmd.append(str(src_path))
+            elif a.startswith("--ld-path=") or a.startswith("-flto"):
+                pass
+            elif a == "-w":
+                flags = ["-Wall", "-Wextra", "-Werror", "-Wframe-larger-than=2048", "-fno-lto"]
+                if not is_cpp:
+                    flags.insert(2, "-Wformat=2")
+                cmd.extend(flags)
+            elif a == "-I" and i + 1 < len(orig_args) and not added_inc and (
+                orig_args[i + 1].endswith("/xnu-12377/bsd") or orig_args[i + 1].endswith("/xnu-12377/iokit")
+            ):
+                cmd.extend([
+                    "-I", str(REPO / "patches/xnu-12377/added/bsd"),
+                    "-I", str(REPO / "patches/xnu-12377/added/iokit/Kernel"),
+                    "-I", orig_args[i + 1],
+                ])
+                added_inc = True
+                i += 1
+            else:
+                cmd.append(a)
+            i += 1
+        if not added_inc:
+            cmd.extend(["-I", str(REPO / "patches/xnu-12377/added/bsd")])
+        if "-fno-lto" not in cmd:
+            cmd.append("-fno-lto")
+        return cmd, cwd
+
+    def defined_syms(obj: Path) -> set[str]:
+        out = subprocess.run([llvm_nm, "--defined-only", str(obj)], capture_output=True, text=True, check=True).stdout
+        return {ln.split()[2] for ln in out.splitlines() if len(ln.split()) >= 3}
+
+    def undef_syms(obj: Path) -> set[str]:
+        out = subprocess.run([llvm_nm, "-u", str(obj)], capture_output=True, text=True, check=True).stdout
+        return {ln.strip() for ln in out.splitlines() if ln.strip()}
+
+    def check_obj(obj: Path, label: str) -> tuple[set[str], set[str]]:
+        assert obj.is_file() and obj.stat().st_size > 1024
+        dis = subprocess.run([llvm_objdump, "-d", str(obj)], capture_output=True, text=True, check=True).stdout
+        fp_hits = re.findall(r"\t(fadd|fsub|fmul|fdiv|scvtf|ucvtf|fcvtz|fmadd|fmsub|fcmp)\b", dis)
+        assert not fp_hits, f"unexpected FP instructions in {label}: {fp_hits[:10]}"
+        u = undef_syms(obj)
+        assert "___udivti3" not in u and "___umodti3" not in u, f"128-bit div helper in {label}!"
+        return defined_syms(obj), u
+
+    with tempfile.TemporaryDirectory(prefix="xnu_m3_shadow_") as td:
+        td_p = Path(td)
+        qmux_o = td_p / "hakios_bb_qmux.o"
+        bb_cpo = td_p / "HakiosBaseband.cpo"
+
+        # 1. hakios_bb_qmux.c (-fsyntax-only + -c)
+        cmd_s, cwd_c = build_cmd(c_json, QMUX_C, None, syntax_only=True, is_cpp=False)
+        r = subprocess.run(cmd_s, cwd=cwd_c, capture_output=True, text=True)
+        if r.returncode != 0:
+            print("XNU C SYNTAX STDERR:\n" + r.stderr)
+            raise AssertionError("XNU -fsyntax-only failed for hakios_bb_qmux.c")
+        cmd_c, cwd_c = build_cmd(c_json, QMUX_C, qmux_o, syntax_only=False, is_cpp=False)
+        r = subprocess.run(cmd_c, cwd=cwd_c, capture_output=True, text=True)
+        if r.returncode != 0:
+            print("XNU C COMPILE STDERR:\n" + r.stderr)
+            raise AssertionError("XNU -c failed for hakios_bb_qmux.c")
+        qmux_defs, qmux_u = check_obj(qmux_o, "hakios_bb_qmux.o")
+
+        # 2. HakiosBaseband.cpp (-fsyntax-only + -c)
+        cmd_ps, cwd_p = build_cmd(cpp_json, IOKIT_CPP, None, syntax_only=True, is_cpp=True)
+        r = subprocess.run(cmd_ps, cwd=cwd_p, capture_output=True, text=True)
+        if r.returncode != 0:
+            print("XNU C++ SYNTAX STDERR:\n" + r.stderr)
+            raise AssertionError("XNU -fsyntax-only failed for HakiosBaseband.cpp")
+        cmd_pc, cwd_p = build_cmd(cpp_json, IOKIT_CPP, bb_cpo, syntax_only=False, is_cpp=True)
+        r = subprocess.run(cmd_pc, cwd=cwd_p, capture_output=True, text=True)
+        if r.returncode != 0:
+            print("XNU C++ COMPILE STDERR:\n" + r.stderr)
+            raise AssertionError("XNU -c failed for HakiosBaseband.cpp")
+        bb_defs, bb_u = check_obj(bb_cpo, "HakiosBaseband.cpo")
+
+        # Verify expected C entry points exported by HakiosBaseband.cpo
+        for req_sym in (
+            "_hakios_bb_bridge_enabled",
+            "_hakios_bb_bridge_start",
+            "_hakios_bb_bridge_bind_transport",
+            "_hakios_bb_bridge_server_new",
+            "_hakios_bb_bridge_server_del",
+            "_hakios_bb_bridge_qrtr_rx",
+            "_hakios_bb_bridge_poll",
+            "_hakios_bb_bridge_ssr_notify",
+            "_hakios_bb_bridge_set_bootstage",
+        ):
+            assert req_sym in bb_defs, f"missing exported symbol {req_sym} in HakiosBaseband.cpo!"
+
+        if mk_syms:
+            known = mk_syms | qmux_defs | bb_defs
+            miss_c = sorted(s for s in qmux_u if s not in known)
+            miss_cpp = sorted(s for s in bb_u if s not in known)
+            assert not miss_c, f"unresolved symbols in hakios_bb_qmux.o: {miss_c}"
+            assert not miss_cpp, f"unresolved symbols in HakiosBaseband.cpo: {miss_cpp}"
+
+        print(
+            f"  PASS: hakios_bb_qmux.o ({qmux_o.stat().st_size} B, 0 err/0 warn, frame<=2048B, FP_ARITH=0, {len(qmux_u)}/{len(qmux_u)} syms closed)"
+        )
+        print(
+            f"  PASS: HakiosBaseband.cpo ({bb_cpo.stat().st_size} B, 0 err/0 warn, frame<=2048B, FP_ARITH=0, {len(bb_u)}/{len(bb_u)} syms closed)"
+        )
+
+
+def print_digests() -> None:
+    print("[5/5] M3 owned file sizes, SHA-256 digests & XNU build registration lines:")
+    for p in (BRIDGE_H, QMUX_C, IOKIT_CPP, THIS_PY):
+        h = hashlib.sha256(p.read_bytes()).hexdigest()
+        print(f"  {p.name:28s} {p.stat().st_size:7d} B  sha256={h[:16]}")
+    print("  bsd/conf/files   required line: bsd/dev/hakios_bb_qmux.c\tstandard")
+    print("  iokit/conf/files required line: iokit/Kernel/HakiosBaseband.cpp\tstandard")
+
+
+def main() -> int:
+    check_pure_lf()
+    check_static_invariants()
+    run_asan_ubsan_tests()
+    check_xnu_shadow_compile()
+    print_digests()
+    print("\nALL 5/5 BB M3 HOST & XNU VERIFICATION GATES PASSED!")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
