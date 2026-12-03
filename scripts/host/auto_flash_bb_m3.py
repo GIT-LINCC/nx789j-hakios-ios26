@@ -157,6 +157,49 @@ def parse_commcenter_ps(ps_out: str) -> dict[str, Any]:
     return {"found": False, "user": None, "pid": None, "line": ""}
 
 
+def parse_d4_1_observability(
+    bb26_log: str,
+    overlay_plist_out: str,
+    cc_oslog_out: str,
+) -> dict[str, Any]:
+    """Parse non-invasive D4-1 AP Media Stack runtime observability anchors (non-blocking if SIM-less)."""
+    ims_patch_counts = [int(m.group(1)) for m in re.finditer(r"patched IMSConfig plist\b[^\n]*\bcount=(\d+)", bb26_log)]
+    ims_patch_lines = len(re.findall(r"patched IMSConfig plist\b", bb26_log))
+    ims_patched_count = max(ims_patch_counts) if ims_patch_counts else ims_patch_lines
+    should_ap_hits = len(re.findall(r"hakios-bb:\s+shouldUseAPMediaStack\(", bb26_log))
+
+    overlay_files = len(re.findall(r"^===\s+.*\.plist\s+===$", overlay_plist_out, re.MULTILINE))
+    overlay_enable_ap_true = len(
+        re.findall(r'"?EnableAPOnlyMode"?\s*(?:=>|=)\s*(?:1|true|YES)\b|<key>EnableAPOnlyMode</key>\s*<true\s*/>', overlay_plist_out, re.IGNORECASE)
+    )
+    overlay_enable_ap_false = len(
+        re.findall(r'"?EnableAPOnlyMode"?\s*(?:=>|=)\s*(?:0|false|NO)\b|<key>EnableAPOnlyMode</key>\s*<false\s*/>', overlay_plist_out, re.IGNORECASE)
+    )
+    overlay_use_ap_true = len(
+        re.findall(r'"?UseAPMediaStack"?\s*(?:=>|=)\s*(?:1|true|YES)\b|<key>UseAPMediaStack</key>\s*<true\s*/>', overlay_plist_out, re.IGNORECASE)
+    )
+
+    using_bb_0 = len(re.findall(r"Updating usingBaseband to\s+(?:0|false|NO)\b", cc_oslog_out, re.IGNORECASE))
+    using_bb_1 = len(re.findall(r"Updating usingBaseband to\s+(?:1|true|YES)\b", cc_oslog_out, re.IGNORECASE))
+    rtp_avc = len(re.findall(r"\bkRTPStackTypeAVC\b", cc_oslog_out))
+    rtp_baseband = len(re.findall(r"\bkRTPStackTypeBaseband\b", cc_oslog_out))
+    cb_sig_fail = len(re.findall(r"VerifyCarrierBundleSignature[^\n]*(?:fail|error|invalid)", cc_oslog_out, re.IGNORECASE))
+
+    return {
+        "ims_config_patched_count": ims_patched_count,
+        "should_use_ap_media_hits": should_ap_hits,
+        "overlay_plist_files_sampled": overlay_files,
+        "overlay_enable_ap_only_true": overlay_enable_ap_true,
+        "overlay_enable_ap_only_false": overlay_enable_ap_false,
+        "overlay_use_ap_media_true": overlay_use_ap_true,
+        "commcenter_using_baseband_0": using_bb_0,
+        "commcenter_using_baseband_1": using_bb_1,
+        "iptelephony_rtp_avc": rtp_avc,
+        "iptelephony_rtp_baseband": rtp_baseband,
+        "carrier_bundle_sig_failures": cb_sig_fail,
+    }
+
+
 def evaluate_m3_acceptance(
     *,
     bootargs: str,
@@ -171,6 +214,8 @@ def evaluate_m3_acceptance(
     cc_crash_files: list[str],
     m2_poll_history: list[str],
     bb_bridge_stats_str: str = "",
+    overlay_plist_out: str = "",
+    cc_oslog_out: str = "",
 ) -> dict[str, Any]:
     """Pure offline-testable evaluator for all 4 M3 native CommCenter acceptance suites."""
     bb_ipa = parse_bootarg_int(bootargs, "bb_ipa", 0)
@@ -227,10 +272,13 @@ def evaluate_m3_acceptance(
     inj_ap_media_ok = (
         True if bb_ap_media == 0 else (
             bool(re.search(r"hakios-bb:\s+init proc=CommCenter[^\n]*\bap_media=1\b", inj_all))
+            or ("patched IMSConfig plist" in inj_all)
+            or ("hakios-bb: shouldUseAPMediaStack(" in inj_all)
             or ("forced UseAPMediaStack=true" in inj_all)
         )
     )
     inj_ok = inj_init_ok and inj_fake_boot_ok and inj_ap_media_ok
+    d4_1_obs = parse_d4_1_observability(bb26_log, overlay_plist_out, cc_oslog_out)
 
     # Suite 3: Virtual bridge & QMUX health
     bridge_all = ioreg_bb_out + "\n" + bb_bridge_stats_str + "\n" + combined_log
@@ -274,6 +322,7 @@ def evaluate_m3_acceptance(
         "m3_bridge_qmux_ok": bridge_ok,
         "m3_pdp_ip0_ok": pdp0_ok,
         "m3_privacy_clean": privacy_clean,
+        "d4_1_observability": d4_1_obs,
         "details": {
             "published_services": f"{pub_count[0]}/{pub_count[1]}",
             "published_before_pid1": before_pid1_ok,
@@ -303,7 +352,18 @@ def run_offline_self_test() -> None:
     bb26_ok = (
         "hakios-bb: init proc=CommCenter pid=42 fake_boot=1 ap_media=1 block_resets=0 no_reset_panic=1\n"
         "hakios-bb: capabilities::abs::shouldBoot 1 -> 0 (flag=0x1ed0aa4ca guard=0x1ed0aa560)\n"
-        "hakios-bb: forced UseAPMediaStack=true on CFDictionarySetValue\n"
+        "hakios-bb: patched IMSConfig plist (src=dictAfterMergingPlistsAtPath count=1 EnableAPOnlyMode=true UseAPMediaStack=true)\n"
+        "hakios-bb: patched IMSConfig plist (src=CFPropertyListCreateWithData count=2 EnableAPOnlyMode=true UseAPMediaStack=true)\n"
+        "hakios-bb: shouldUseAPMediaStack(wifi=0 apOnly=0 cs=0) -> 1 (count=1)\n"
+    )
+    overlay_ok = (
+        "=== /private/var/wireless/Library/Carrier Bundles/Overlay/Unicom_cn+65.0.plist ===\n"
+        '  "EnableAPOnlyMode" => 1\n'
+        '  "UseAPMediaStack" => 1\n'
+    )
+    cc_oslog_ok = (
+        "CommCenter: #I Updating usingBaseband to 0\n"
+        "CommCenter: starting RTPManager with stack: kRTPStackTypeAVC\n"
     )
     ps_ok = (
         "USER   PID  %CPU %MEM COMMAND\n"
@@ -332,6 +392,8 @@ def run_offline_self_test() -> None:
         cc_crash_files=[],
         m2_poll_history=["active=1 prov_en=0 uim(ok=1) nas(ok=1,reg=1/HOME,rat=NR5G-SA,plmn=460-00)"],
         bb_bridge_stats_str="clients=5 bsp_0xb001=1 bsp_0xb00c=1",
+        overlay_plist_out=overlay_ok,
+        cc_oslog_out=cc_oslog_ok,
     )
     assert ev["m3_early_boot_services"] is True
     assert ev["m3_ipa_boot_ok"] is True
@@ -340,6 +402,33 @@ def run_offline_self_test() -> None:
     assert ev["m3_bridge_qmux_ok"] is True
     assert ev["m3_pdp_ip0_ok"] is True
     assert ev["m3_privacy_clean"] is True
+    d4 = ev["d4_1_observability"]
+    assert d4["ims_config_patched_count"] == 2
+    assert d4["should_use_ap_media_hits"] == 1
+    assert d4["overlay_plist_files_sampled"] == 1
+    assert d4["overlay_enable_ap_only_true"] == 1
+    assert d4["overlay_use_ap_media_true"] == 1
+    assert d4["commcenter_using_baseband_0"] == 1
+    assert d4["commcenter_using_baseband_1"] == 0
+    assert d4["iptelephony_rtp_avc"] == 1
+    assert d4["iptelephony_rtp_baseband"] == 0
+
+    # Non-blocking SIM-less check: empty overlay & oslog must NOT fail m3_inject_bb26_ok
+    ev_simless = evaluate_m3_acceptance(
+        bootargs=ba, combined_log=com6_ok,
+        bb26_log=(
+            "hakios-bb: init proc=CommCenter pid=42 fake_boot=1 ap_media=1 block_resets=0 no_reset_panic=1\n"
+            "hakios-bb: capabilities::abs::shouldBoot 1 -> 0 (flag=0x1ed0aa4ca guard=0x1ed0aa560)\n"
+        ),
+        ps_sample1=ps_ok, ps_sample2=ps_ok,
+        ioreg_dt_out=ioreg_dt, ioreg_bb_out=ioreg_bb,
+        ipa_stats_str=ipa_s, ifconfig_pdp0_out=pdp0_s,
+        cc_crash_files=[], m2_poll_history=[],
+        bb_bridge_stats_str="clients=5 bsp_0xb001=1 bsp_0xb00c=1",
+        overlay_plist_out="", cc_oslog_out="",
+    )
+    assert ev_simless["m3_inject_bb26_ok"] is True
+    assert ev_simless["d4_1_observability"]["ims_config_patched_count"] == 0
 
     # Negative 1: CommCenter respawn (PID 42 -> 99) MUST fail stability check
     ps_respawn = "_wireless 99 0.2 1.1 /redwood/bin/CommCenter\n"
@@ -594,7 +683,8 @@ def main() -> int:
         print("  [4/5] Continuous COM6 QUD logger + COM7 hotd boot check (nxlog-id=bbm3 bb=1 bb_ipa=1 bb_fake_boot=1)")
         print(f"  [5/5] Run M3 native CommCenter + M2/M1 baseline acceptance (window={int(args.cc_window_s)}s, wait<={int(args.mpss_wait_s)}s):")
         print("        - M3-1: HakiosBaseband published services + IODeviceTree:/baseband before PID 1 + pdp_ip0..3 (bb_ipa=1)")
-        print("        - M3-2: /redwood/bin/CommCenter alive as _wireless with stable PID (no crash-loop) + libredwood26_bb.dylib (Fake Boot + UseAPMediaStack)")
+        print("        - M3-2: /redwood/bin/CommCenter alive as _wireless with stable PID (no crash-loop) + libredwood26_bb.dylib (Fake Boot + D4-1 IMSConfig/APMediaStack)")
+        print("        - M3-2b (non-blocking D4-1 observability): /tmp/hakios_bb26.log IMSConfig patched count, /private/var/wireless/Library/Carrier Bundles/Overlay/*.plist, CommCenter Updating usingBaseband & kRTPStackTypeAVC")
         print("        - M3-3: AppleBaseband / AppleBasebandPCIControl (bootstage=2) / qmux1..2 opened, QMUX clients > 0, BSP 0xb001/0xb00c OK, zero ResetModem")
         print("        - M3-4: ifconfig pdp_ip0 present + privacy-scrubbed telemetry (ZERO plaintext IMEI/ICCID/IMSI/AID)")
         print("        - Baseline: /var RW, denied==0, EFS-RAM, TFTP 4096, EFS LUN5 verify (shutdown): CLEAN, ADSP/Wi-Fi/Camera OK, cleanup /private/var/tmp/bbm3*")
@@ -747,6 +837,25 @@ def main() -> int:
             _, ps_sample2 = hot_run(c, "ps aux 2>/dev/null | grep -E 'CommCenter|abm-helper' | grep -v grep || true", timeout_s=15.0)
 
             _, bb26_log_raw = hot_run(c, "cat /tmp/hakios_bb26.log 2>/dev/null || true", timeout_s=10.0)
+            _, overlay_plist_raw = hot_run(
+                c,
+                'OV="/private/var/wireless/Library/Carrier Bundles/Overlay"; '
+                'if [ -d "$OV" ]; then '
+                '  for f in "$OV"/*.plist; do '
+                '    [ -f "$f" ] || continue; '
+                '    echo "=== $f ==="; '
+                '    (plutil -p "$f" 2>/dev/null || cat "$f" 2>/dev/null || true) '
+                '      | grep -E "EnableAPOnlyMode|UseAPMediaStack|VoiceOnAP|Internal" | head -n 20; '
+                '  done; '
+                'fi',
+                timeout_s=15.0,
+            )
+            _, cc_oslog_raw = hot_run(
+                c,
+                "log show --style compact --last 5m --predicate 'process == \"CommCenter\"' 2>/dev/null "
+                "| grep -E 'Updating usingBaseband|kRTPStackType|VerifyCarrierBundleSignature' | tail -n 60 || true",
+                timeout_s=25.0,
+            )
             _, ioreg_dt_out = hot_run(c, "ioreg -p IODeviceTree -n baseband 2>/dev/null || true", timeout_s=15.0)
             _, ioreg_bb_out = hot_run(c, "ioreg -l -w 0 -c AppleBasebandPCI 2>/dev/null || ioreg -l -w 0 -n AppleBaseband 2>/dev/null || true", timeout_s=20.0)
             _, ifconfig_pdp0_out = hot_run(c, "ifconfig pdp_ip0 2>&1 || true", timeout_s=10.0)
@@ -766,8 +875,12 @@ def main() -> int:
 
             # Scrub any potential PII before saving diagnostic logs to disk!
             bb26_log_safe = redact_cellular_pii(bb26_log_raw)
+            overlay_plist_safe = redact_cellular_pii(overlay_plist_raw)
+            cc_oslog_safe = redact_cellular_pii(cc_oslog_raw)
             ioreg_bb_safe = redact_cellular_pii(ioreg_bb_out)
             (run_dir / "hakios_bb26.log").write_text(bb26_log_safe, encoding="utf-8")
+            (run_dir / "carrier_overlay_d4_1.log").write_text(overlay_plist_safe, encoding="utf-8")
+            (run_dir / "commcenter_d4_1_oslog.log").write_text(cc_oslog_safe, encoding="utf-8")
             (run_dir / "commcenter_ps.log").write_text(
                 f"--- sample 1 ---\n{ps_sample1}\n--- sample 2 (+{int(args.cc_window_s)}s) ---\n{ps_sample2}\n",
                 encoding="utf-8",
@@ -853,6 +966,8 @@ def main() -> int:
         cc_crash_files=cc_crash_files,
         m2_poll_history=m2_raw_history,
         bb_bridge_stats_str=bb_bridge_stats_str,
+        overlay_plist_out=overlay_plist_safe,
+        cc_oslog_out=cc_oslog_safe,
     )
 
     efs_denied_ok = (efs_pre.get("kern.hakios_bb_efs.denied") == 0 and efs_post.get("kern.hakios_bb_efs.denied") == 0)
@@ -871,6 +986,7 @@ def main() -> int:
     cam_ok = (rc_cp == 0 and "CAM3AD_PING_OK" in out_cp and rc_sp == 0 and "SPECTRA_PHASE1_SELFTEST_PASS" in out_sp)
 
     summary["m3_evaluation"] = m3_eval
+    summary["d4_1_observability"] = m3_eval["d4_1_observability"]
     summary["mpss_m1_final"] = last_m1
     summary["mpss_m2_final"] = last_m2
     summary["ipa_stats"] = ipa_stats_str
@@ -902,6 +1018,18 @@ def main() -> int:
     for k, v in summary["checks"].items():
         status = v["pass"] if isinstance(v, dict) else v
         print(f"  {k:30s}: {'PASS' if status else 'FAIL'}", flush=True)
+    d4 = m3_eval["d4_1_observability"]
+    print(
+        f"  [D4-1 AP Media Observability] ims_patched={d4['ims_config_patched_count']} "
+        f"should_ap_hits={d4['should_use_ap_media_hits']} "
+        f"overlay_files={d4['overlay_plist_files_sampled']} "
+        f"(EnableAPOnlyMode_T={d4['overlay_enable_ap_only_true']}/F={d4['overlay_enable_ap_only_false']}, "
+        f"UseAPMediaStack_T={d4['overlay_use_ap_media_true']}) "
+        f"usingBaseband(0={d4['commcenter_using_baseband_0']},1={d4['commcenter_using_baseband_1']}) "
+        f"rtp(AVC={d4['iptelephony_rtp_avc']},BB={d4['iptelephony_rtp_baseband']}) "
+        f"cb_sig_fail={d4['carrier_bundle_sig_failures']}",
+        flush=True,
+    )
 
     failed = [k for k, v in summary["checks"].items() if not (v["pass"] if isinstance(v, dict) else v)]
     if failed:

@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import os
 import plistlib
@@ -49,11 +50,13 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 from typing import Any
 
 REMOTE_HOST_DEFAULT = "xiaoxin"
-REMOTE_SELF_DIR = "/root/hakios-nx789j-bb/userland-bb/src/scripts/host"
+REMOTE_SRC_ROOT = "/root/hakios-nx789j-bb/userland-bb/src"
+REMOTE_SELF_DIR = f"{REMOTE_SRC_ROOT}/scripts/host"
 
 # Read-only reference paths on xiaoxin (NEVER written!)
 RO_STAGE_T153 = Path("/root/hakios-nx789j/tmp_test/stage2_trial153_root")
@@ -67,6 +70,7 @@ RO_APFS_TOOL = Path("/root/hakios-nx789j/repo/userland/apfs-work/apfs-tool")
 RO_FNVSUM = Path("/root/hakios-nx789j/repo/userland/apfs-work/fnvsum")
 RO_MKPAYLOAD = Path("/root/hakios-nx789j/repo/base/xnuloader/mkpayload.py")
 RO_HOST_BIN = Path("/root/hakios-nx789j/host-bin")
+RO_IOS_SDK = Path("/root/hakios-nx789j/sdk/iPhoneOS.sdk")
 RO_SENTINEL_INJECT = RO_STAGE_T153 / "etc/inject.conf"
 RO_SENTINEL_KERNEL = Path("/root/hakios-nx789j/xnu-12377/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837")
 
@@ -548,6 +552,79 @@ def measure_xnup_payload(
     }
 
 
+def find_llvm_nm() -> str:
+    for cand in ("llvm-nm-18", "llvm-nm", "/opt/unixnu-linux/CommandLineTools/usr/bin/nm", "nm"):
+        p = shutil.which(cand) if "/" not in cand else (cand if os.path.isfile(cand) else None)
+        if p:
+            return p
+    raise FileNotFoundError("llvm-nm-18 / llvm-nm not found for RedwoodAudio export audit")
+
+
+def build_m7_redwood_audio_bundle(
+    src_root: Path,
+    work_dir: Path,
+    *,
+    host_bin: Path = RO_HOST_BIN,
+    ios_sdk: Path = RO_IOS_SDK,
+) -> dict[str, Any]:
+    """Compile, ad-hoc sign, and export-audit the M7 RedwoodAudio arm64e HAL bundle."""
+    plugin_c = src_root / "userland/audio_plugin.c"
+    added_sys = src_root / "patches/xnu-12377/added/bsd/sys"
+    xnu_clang = host_bin / "xnu-clang"
+    codesign_bin = host_bin / "codesign"
+    for req in (plugin_c, added_sys / "redwood_audio.h", xnu_clang, codesign_bin):
+        if not req.is_file():
+            raise FileNotFoundError(f"Missing M7 RedwoodAudio build input/tool: {req}")
+    if not ios_sdk.is_dir():
+        raise FileNotFoundError(f"Missing iOS SDK directory: {ios_sdk}")
+
+    build_dir = work_dir / "redwood-audio-build"
+    assert_writable_isolated(build_dir)
+    build_dir.mkdir(parents=True, exist_ok=True)
+    out_bundle = build_dir / "RedwoodAudio"
+    tmp_bundle = build_dir / f".RedwoodAudio.tmp.{os.getpid()}"
+
+    ios_env = dict(os.environ)
+    ios_env["PATH"] = f"{host_bin}:/opt/unixnu-linux/CommandLineTools/usr/bin:/usr/bin:/bin"
+
+    subprocess.run(
+        [
+            str(xnu_clang),
+            "-arch", "arm64e",
+            "-isysroot", str(ios_sdk),
+            "-O1",
+            "-bundle",
+            "-Wall", "-Wextra", "-Werror", "-Wno-four-char-constants",
+            f"-I{added_sys}",
+            "-framework", "CoreFoundation",
+            "-o", str(tmp_bundle),
+            str(plugin_c),
+        ],
+        env=ios_env,
+        check=True,
+    )
+    os.chmod(tmp_bundle, 0o755)
+    subprocess.run(
+        [str(codesign_bin), "-f", "-s", "-", "-i", "RedwoodAudio", "--pagesize", "4096", str(tmp_bundle)],
+        env=ios_env,
+        check=True,
+    )
+    subprocess.run([str(codesign_bin), "-v", str(tmp_bundle)], env=ios_env, check=True)
+
+    nm_bin = find_llvm_nm()
+    nsym = subprocess.run([nm_bin, "-gU", str(tmp_bundle)], capture_output=True, text=True, check=True)
+    if "_RedwoodAudio_Create" not in nsym.stdout:
+        raise RuntimeError(f"M7 RedwoodAudio bundle missing _RedwoodAudio_Create export:\n{nsym.stdout}")
+
+    os.replace(tmp_bundle, out_bundle)
+    return {
+        "path": str(out_bundle),
+        "size": out_bundle.stat().st_size,
+        "sha256": sha256_file(out_bundle),
+        "source": "m7_audio_plugin_c",
+    }
+
+
 def build_one_variant(
     mode: str,
     work_dir: Path,
@@ -560,6 +637,7 @@ def build_one_variant(
     include_m5_m6_daemons: bool = True,
     stock_rootfs_dmg: Path = RO_STOCK_23G90_ROOTFS_DMG,
     redwood_audio_bin: Path | None = None,
+    redwood_audio_source: str = "stock_t153",
 ) -> dict[str, Any]:
     """Stage, audit, pack with mkapfs.py, verify with apfsck -cw + apfs-tool, and budget payload."""
     assert_writable_isolated(work_dir)
@@ -650,6 +728,16 @@ def build_one_variant(
         cc_manifest,
         include_m5_m6_daemons=include_m5_m6_daemons,
     )
+    stage_audit["redwood_audio_driver"]["source"] = redwood_audio_source
+    nm_bin = find_llvm_nm()
+    rwa_syms = subprocess.run(
+        [nm_bin, "-gU", str(stage_dir / "lib/RedwoodAudio.driver/RedwoodAudio")],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert "_RedwoodAudio_Create" in rwa_syms, "Staged RedwoodAudio missing _RedwoodAudio_Create export!"
+    stage_audit["redwood_audio_driver"]["exports_create"] = True
     for rec in stage_audit["m5_m6_daemons"]:
         rec["source"] = m5_m6_sources.get(rec["filename"], "")
 
@@ -698,6 +786,10 @@ def run_local(args: argparse.Namespace) -> int:
 
     mode = "var" if args.commcenter_on_var else args.mode
     include_m5_m6 = not args.minimal_daemons
+    src_root = Path(__file__).resolve().parents[2]
+
+    if args.redwood_audio_bin is not None and args.stock_redwood_audio:
+        raise ValueError("Cannot specify both --redwood-audio-bin and --stock-redwood-audio")
 
     if args.dry_run:
         # Read-only validation of all inputs, M5/M6 daemon extraction + MachServices collision check, HAL & inject.conf
@@ -708,6 +800,17 @@ def run_local(args: argparse.Namespace) -> int:
         ):
             if not req.exists():
                 raise FileNotFoundError(f"Missing required input: {req}")
+        if args.redwood_audio_bin is not None:
+            if not args.redwood_audio_bin.is_file():
+                raise FileNotFoundError(f"Missing --redwood-audio-bin: {args.redwood_audio_bin}")
+            rwa_plan = f"custom ({args.redwood_audio_bin})"
+        elif args.stock_redwood_audio:
+            rwa_plan = "stock_t153 (via --stock-redwood-audio)"
+        else:
+            for req_m7 in (src_root / "userland/audio_plugin.c", src_root / "patches/xnu-12377/added/bsd/sys/redwood_audio.h"):
+                if not req_m7.is_file():
+                    raise FileNotFoundError(f"Missing M7 RedwoodAudio source: {req_m7}")
+            rwa_plan = f"auto-build M7 arm64e bundle from {src_root / 'userland/audio_plugin.c'}"
         upd = update_inject_conf_text((RO_STAGE_T153 / "etc/inject.conf").read_text(encoding="utf-8"))
         cc_pl = plistlib.loads(RO_STOCK_CC_PLIST.read_bytes())
         abm_pl = plistlib.loads(RO_ABM_HELPER_PLIST.read_bytes())
@@ -771,7 +874,8 @@ def run_local(args: argparse.Namespace) -> int:
         print(
             f"=== [pack_bb_m3_root] DRY-RUN OK (mode={mode}, m5_m6_daemons={include_m5_m6}) ===\n"
             f"  inject.conf : {len(upd.encode('utf-8'))} / {INJECT_CONF_MAX_BYTES - 1} B\n"
-            f"  /hal        : {hal_names} (BasebandVoice absent; RedwoodAudio.driver -> {rw_target}, bin={rw_bin.stat().st_size} B)\n"
+            f"  /hal        : {hal_names} (BasebandVoice absent; RedwoodAudio.driver -> {rw_target}, stock_bin={rw_bin.stat().st_size} B)\n"
+            f"  RedwoodAudio: {rwa_plan}\n"
             f"  CommCenter  : {len(cc_pl['MachServices'])} MachServices, _LimitLoadToDeviceTree=baseband, UserName=_wireless\n"
             f"  abm-helper  : present ({abm_pl['Program']})\n"
             f"  M5/M6 plists: {len(extra_summary)}/4 ({'enabled' if include_m5_m6 else 'skipped via --minimal-daemons'}), "
@@ -782,6 +886,16 @@ def run_local(args: argparse.Namespace) -> int:
         print("PACK_BB_M3_ROOT_DRY_RUN_OK")
         return 0
 
+    resolved_rwa_bin: Path | None = args.redwood_audio_bin
+    resolved_rwa_src = "custom_bin"
+    if resolved_rwa_bin is None:
+        if args.stock_redwood_audio:
+            resolved_rwa_src = "stock_t153"
+        else:
+            built_rwa = build_m7_redwood_audio_bundle(src_root, work_dir)
+            resolved_rwa_bin = Path(built_rwa["path"])
+            resolved_rwa_src = built_rwa["source"]
+
     results: list[dict[str, Any]] = []
     if args.compare_both:
         results.append(
@@ -790,7 +904,8 @@ def run_local(args: argparse.Namespace) -> int:
                 work_dir,
                 include_m5_m6_daemons=include_m5_m6,
                 stock_rootfs_dmg=args.stock_rootfs_dmg,
-                redwood_audio_bin=args.redwood_audio_bin,
+                redwood_audio_bin=resolved_rwa_bin,
+                redwood_audio_source=resolved_rwa_src,
             )
         )
         results.append(
@@ -799,7 +914,8 @@ def run_local(args: argparse.Namespace) -> int:
                 work_dir,
                 include_m5_m6_daemons=include_m5_m6,
                 stock_rootfs_dmg=args.stock_rootfs_dmg,
-                redwood_audio_bin=args.redwood_audio_bin,
+                redwood_audio_bin=resolved_rwa_bin,
+                redwood_audio_source=resolved_rwa_src,
             )
         )
         chosen = results[0] if mode == "inline" else results[1]
@@ -809,7 +925,8 @@ def run_local(args: argparse.Namespace) -> int:
             work_dir,
             include_m5_m6_daemons=include_m5_m6,
             stock_rootfs_dmg=args.stock_rootfs_dmg,
-            redwood_audio_bin=args.redwood_audio_bin,
+            redwood_audio_bin=resolved_rwa_bin,
+            redwood_audio_source=resolved_rwa_src,
         )
         results.append(chosen)
 
@@ -828,6 +945,7 @@ def run_local(args: argparse.Namespace) -> int:
         "schema": "hakios.bb.m3.root_apfs.v1",
         "selected_mode": mode,
         "include_m5_m6_daemons": include_m5_m6,
+        "redwood_audio_source": resolved_rwa_src,
         "canonical_apfs": str(canonical),
         "canonical_sha256": chosen["apfs_sha256"],
         "ro_sentinel_unchanged": True,
@@ -860,7 +978,7 @@ def run_local(args: argparse.Namespace) -> int:
         f"added_mach_svcs={sa['total_added_mach_services']} collisions={sa['mach_service_collisions']}\n"
         f"  HAL isolation     : {sa['hal_entries']} (BasebandVoice.driver absent)\n"
         f"  RedwoodAudio path : {rwa['hal_symlink']} -> {rwa['hal_symlink_target']} "
-        f"(bin={rwa['bundle_binary']}, {rwa['binary_bytes']} B, sha256={rwa['binary_sha256'][:16]}...)\n"
+        f"(src={rwa['source']}, bin={rwa['bundle_binary']}, {rwa['binary_bytes']} B, sha256={rwa['binary_sha256'][:16]}...)\n"
         f"  Report JSON       : {report_path}\n"
         f"PACK_BB_M3_ROOT_OK"
     )
@@ -868,20 +986,37 @@ def run_local(args: argparse.Namespace) -> int:
 
 
 def dispatch_to_xiaoxin(argv: list[str], host: str) -> int:
-    """Sync this script via pure-LF stdin to xiaoxin and invoke it with --local."""
-    raw = Path(__file__).read_bytes().replace(b"\r\n", b"\n")
-    if b"\r" in raw:
-        raise ValueError("CR byte remained in pack_bb_m3_root.py")
+    """Sync this script + M7 audio_plugin.c sources via pure-LF tar to xiaoxin and invoke with --local."""
+    repo_root = Path(__file__).resolve().parents[2]
+    sync_rel_paths = [
+        "scripts/host/pack_bb_m3_root.py",
+        "userland/audio_plugin.c",
+        "patches/xnu-12377/added/bsd/sys/redwood_audio.h",
+    ]
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for rel in sync_rel_paths:
+            src_file = repo_root / rel
+            if not src_file.is_file():
+                raise FileNotFoundError(f"Missing required local source for xiaoxin sync: {src_file}")
+            raw = src_file.read_bytes().replace(b"\r\n", b"\n")
+            if b"\r" in raw:
+                raise ValueError(f"CR byte remained in {rel}")
+            ti = tarfile.TarInfo(name=rel)
+            ti.size = len(raw)
+            ti.mode = 0o755 if rel.endswith(".py") else 0o644
+            tf.addfile(ti, io.BytesIO(raw))
 
     remote_script = f"{REMOTE_SELF_DIR}/pack_bb_m3_root.py"
     subprocess.run(
-        ["ssh", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes", host, f"wsl -d Ubuntu-24.04 -u root -- mkdir -p {REMOTE_SELF_DIR}"],
+        ["ssh", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes", host,
+         f"wsl -d Ubuntu-24.04 -u root -- mkdir -p {REMOTE_SRC_ROOT}"],
         check=True,
     )
     subprocess.run(
-        ["ssh", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes", host, f"wsl -d Ubuntu-24.04 -u root -- tee {remote_script}"],
-        input=raw,
-        stdout=subprocess.DEVNULL,
+        ["ssh", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes", host,
+         f"wsl -d Ubuntu-24.04 -u root -- tar -xzf - -C {REMOTE_SRC_ROOT}"],
+        input=buf.getvalue(),
         check=True,
     )
 
@@ -909,7 +1044,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--stock-rootfs-dmg", type=Path, default=RO_STOCK_23G90_ROOTFS_DMG,
                     help="Read-only stock 23G90 rootfs APFS DMG for extracting M5/M6 LaunchDaemon plists")
     ap.add_argument("--redwood-audio-bin", type=Path, default=None,
-                    help="Optional custom M7 RedwoodAudio arm64e Mach-O bundle binary for /lib/RedwoodAudio.driver/RedwoodAudio")
+                    help="Optional prebuilt RedwoodAudio arm64e Mach-O bundle binary override for /lib/RedwoodAudio.driver/RedwoodAudio")
+    ap.add_argument("--stock-redwood-audio", action="store_true",
+                    help="Keep stock t153 RedwoodAudio binary instead of auto-building M7 userland/audio_plugin.c")
     ap.add_argument("--dry-run", action="store_true", help="Validate inputs, HAL isolation, plists & inject.conf bounds without packing")
     args = ap.parse_args(raw_argv)
 

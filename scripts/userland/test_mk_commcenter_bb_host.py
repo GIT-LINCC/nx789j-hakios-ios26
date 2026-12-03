@@ -52,6 +52,7 @@ def check_hygiene(repo_root: Path) -> None:
     files = [
         repo_root / "scripts/userland/mk_commcenter_bb.py",
         repo_root / "userland/inject_bb26.c",
+        repo_root / "userland/inject_bb26_cxx.cpp",
         repo_root / "scripts/userland/test_mk_commcenter_bb_host.py",
     ]
     for f in files:
@@ -67,7 +68,28 @@ def check_hygiene(repo_root: Path) -> None:
         if p.is_file() and p.read_bytes()[:4] in (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf"):
             raise AssertionError(f"Apple Mach-O binary found in git directory: {p}")
 
-    print("[PASS] 1. Hygiene checks (pure LF CR=0, zero Mach-O in git)")
+    # Static D4-1 & D4-2 hardening assertions
+    c_txt = (repo_root / "userland/inject_bb26.c").read_text(encoding="utf-8")
+    cxx_txt = (repo_root / "userland/inject_bb26_cxx.cpp").read_text(encoding="utf-8")
+    assert "O_NOFOLLOW" in c_txt and "O_CLOEXEC" in c_txt and "0644" in c_txt, (
+        "D4-2 violation: /tmp/hakios_bb26.log must use O_NOFOLLOW | O_CLOEXEC, 0644"
+    )
+    assert "0666" not in c_txt, "D4-2 violation: world-writable 0666 found in inject_bb26.c"
+    for removed_hook in (
+        "DYLD_INTERPOSE(rw_CFStringCreateWithCString",
+        "DYLD_INTERPOSE(rw_CFStringCreateWithBytesNoCopy",
+        "DYLD_INTERPOSE(rw_CFDictionarySetValue",
+        "DYLD_INTERPOSE(rw_CFDictionaryGetValue",
+    ):
+        assert removed_hook not in c_txt, f"D4-1 violation: stale DSC-bypassed hook still present: {removed_hook}"
+    assert "DYLD_INTERPOSE(rw_CFPropertyListCreateWithData, CFPropertyListCreateWithData)" in c_txt
+    assert "DYLD_INTERPOSE(rw_CFPropertyListCreateWithStream, CFPropertyListCreateWithStream)" in c_txt
+    assert "DYLD_INTERPOSE(rw_shouldUseAPMediaStack, orig_shouldUseAPMediaStack)" in c_txt
+    assert "~rw_cf_shared_dict()" in cxx_txt, "D4-1 ABI violation: inject_bb26_cxx.cpp missing non-trivial destructor"
+    assert mcc.CARRIER_BUNDLE_UTILS_MERGE_SYM in cxx_txt
+    assert mcc.COMMCENTER_BASE_SHOULD_AP_SYM in c_txt
+
+    print("[PASS] 1. Hygiene & D4-1/D4-2 static checks (pure LF CR=0, O_NOFOLLOW|O_CLOEXEC|0644, 4 cold hooks)")
 
 
 def test_real_commcenter_e2e(re_dir: Path, work_dir: Path, host_bin: Path) -> dict:
@@ -147,6 +169,11 @@ def test_real_commcenter_e2e(re_dir: Path, work_dir: Path, host_bin: Path) -> di
 
     assert mav25["zero_system_rebuild"] is True
     assert mav25["baseband_voice_hal_isolation"]["forbidden_hal"] == "BasebandVoice.driver"
+    overlay_links = [item["link"] for item in mav25["optional_mav25_preboot_symlinks"]]
+    assert "/private/var/wireless/Library/Carrier Bundles/Overlay" in overlay_links, (
+        f"Missing corrected _wireless Carrier Bundles Overlay path in mav25 manifest: {overlay_links}"
+    )
+    assert "/private/var/mobile/Library/Carrier Bundles/Overlay" not in overlay_links
 
     # 2b. Verify --signer ldid path also succeeds in scratch dir
     with tempfile.TemporaryDirectory(prefix="cc_ldid_", dir=str(work_dir)) as td:
@@ -313,13 +340,17 @@ def test_libtelephony_cap_prologues_match_real_binary(re_dir: Path) -> None:
     print("[PASS] 4. Real 23G90 libTelephonyCapabilities prologues match inject_bb26.c (3/3)")
 
 
-def test_inject_bb26_host_and_arm64e(repo_root: Path, work_dir: Path, host_bin: Path, ios_sdk: Path) -> dict:
+def test_inject_bb26_host_and_arm64e(
+    repo_root: Path, work_dir: Path, host_bin: Path, ios_sdk: Path, re_dir: Path = DEFAULT_RE_DIR
+) -> dict:
     src = repo_root / "userland/inject_bb26.c"
+    src_cxx = repo_root / "userland/inject_bb26_cxx.cpp"
     assert src.is_file(), f"Missing {src}"
+    assert src_cxx.is_file(), f"Missing {src_cxx}"
     out_dir = work_dir / "out"
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # 5a. Host Linux ASan + UBSan unit test (use clean native /usr/bin PATH, avoiding host-bin/clang shim!)
+    # 5a. Host Linux ASan + LSan + UBSan unit test (6 suites: policy, prologues, D4-1 IMSConfig & shouldUseAPMediaStack)
     native_clang = shutil.which("clang-18", path="/usr/bin:/bin") or shutil.which("clang", path="/usr/bin:/bin")
     assert native_clang is not None, "Native host clang not found in /usr/bin"
     host_env = dict(os.environ)
@@ -348,69 +379,38 @@ def test_inject_bb26_host_and_arm64e(repo_root: Path, work_dir: Path, host_bin: 
             env=host_env,
         )
         res = run_cmd([str(host_bin_exe)], env=host_env)
-        assert "[PASS] inject_bb26 host unit tests" in res.stdout, res.stdout
+        assert "[PASS] inject_bb26 host unit tests (all 6 suites" in res.stdout, res.stdout
 
-    # 5b. Real arm64e iOS 26 dylib compile (-Wall -Wextra -Wformat=2 -Werror) + codesign -v + Mach-O audit
-    out_dylib = out_dir / "libredwood26_bb.dylib"
-    ios_env = dict(os.environ)
-    ios_env["PATH"] = f"{host_bin}:/opt/unixnu-linux/CommandLineTools/usr/bin:/usr/bin:/bin"
+    # 5b. Authoritative arm64e dylib build + tapi-tbd v4 stubs + x8 sret disasm + chained-fixups + codesign audit
+    dylib_info = mcc.build_inject_bb26(repo_root, out_dir, host_bin=host_bin, ios_sdk=ios_sdk)
+    assert dylib_info["x8_sret_verified"] is True
+    assert dylib_info["codesign_valid"] is True
+    assert dylib_info["interpose_entries"] == 4
+    assert dylib_info["interpose_bytes"] == 64
+    assert mcc.CARRIER_BUNDLE_UTILS_INSTALL_NAME in dylib_info["linked_dylibs"]
+    assert mcc.COMMCENTER_BASE_INSTALL_NAME in dylib_info["linked_dylibs"]
 
+    # 5c. Confirm mk_commcenter_bb.py CLI --build-inject-dylib path works end-to-end
     run_cmd(
         [
-            str(host_bin / "xnu-clang"),
-            "-arch",
-            "arm64e",
-            "-isysroot",
-            str(ios_sdk),
-            "-miphoneos-version-min=17.0",
-            "-Os",
-            "-dynamiclib",
-            "-Wall",
-            "-Wextra",
-            "-Wformat=2",
-            "-Werror",
-            "-install_name",
-            "/redwood/lib/libredwood26_bb.dylib",
-            "-framework",
-            "CoreFoundation",
-            "-o",
-            str(out_dylib),
-            str(src),
-        ],
-        env=ios_env,
+            sys.executable,
+            str(SCRIPT_DIR / "mk_commcenter_bb.py"),
+            "--input", str(re_dir / "CommCenter"),
+            "--out-dir", str(out_dir),
+            "--host-bin", str(host_bin),
+            "--ios-sdk", str(ios_sdk),
+            "--repo-root", str(repo_root),
+            "--emit-mav25-manifest",
+            "--build-inject-dylib",
+        ]
     )
-    os.chmod(out_dylib, 0o755)
+    assert mcc.sha256_bytes((out_dir / "libredwood26_bb.dylib").read_bytes()) == dylib_info["sha256"]
 
-    run_cmd([str(host_bin / "codesign"), "-f", "-s", "-", "-i", "com.hakios.bb26", str(out_dylib)], env=ios_env)
-    run_cmd([str(host_bin / "codesign"), "-v", str(out_dylib)], env=ios_env)
-    dvv = run_cmd([str(host_bin / "codesign"), "-dvv", str(out_dylib)], env=ios_env).stdout
-    assert "identifier=com.hakios.bb26" in dvv, dvv
-
-    objdump = mcc.find_objdump()
-    assert objdump is not None
-    dylibs = run_cmd([objdump, "--macho", "--dylibs-used", str(out_dylib)]).stdout
-    assert "/redwood/lib/libredwood26_bb.dylib" in dylibs, dylibs
-    assert "CoreFoundation.framework/CoreFoundation" in dylibs, dylibs
-    assert "libSystem.B.dylib" in dylibs, dylibs
-    # Ensure ZERO private framework link dependencies
-    for line in dylibs.splitlines()[1:]:
-        s = line.strip()
-        if not s or s.startswith("/redwood/lib/libredwood26_bb.dylib"):
-            continue
-        assert s.startswith("/System/Library/Frameworks/CoreFoundation.framework/") or s.startswith(
-            "/usr/lib/libSystem.B.dylib"
-        ), f"Unexpected private dependency linked into libredwood26_bb.dylib: {s}"
-
-    hdrs = run_cmd([objdump, "--macho", "--private-headers", str(out_dylib)]).stdout
-    assert "sectname __interpose" in hdrs, "Missing __DATA,__interpose section in libredwood26_bb.dylib"
-
-    dylib_bytes = out_dylib.read_bytes()
-    dylib_sha = mcc.sha256_bytes(dylib_bytes)
     print(
-        f"[PASS] 5. inject_bb26.c host ASan+LSan+UBSan PASS + arm64e dylib compiled/signed OK "
-        f"({len(dylib_bytes)} B, sha256={dylib_sha[:16]}...)"
+        f"[PASS] 5. inject_bb26 host ASan+LSan+UBSan (6/6) + arm64e dylib build/sign/audit OK "
+        f"({dylib_info['size']} B, 4 interpose / 64 B, x8 sret verified, sha256={dylib_info['sha256'][:16]}...)"
     )
-    return {"path": str(out_dylib), "size": len(dylib_bytes), "sha256": dylib_sha}
+    return dylib_info
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -426,7 +426,7 @@ def main(argv: list[str] | None = None) -> int:
     cc_manifest = test_real_commcenter_e2e(args.re_dir, args.work_dir, args.host_bin)
     test_negative_fail_closed(args.re_dir, args.work_dir, args.host_bin)
     test_libtelephony_cap_prologues_match_real_binary(args.re_dir)
-    dylib_info = test_inject_bb26_host_and_arm64e(args.repo_root, args.work_dir, args.host_bin, args.ios_sdk)
+    dylib_info = test_inject_bb26_host_and_arm64e(args.repo_root, args.work_dir, args.host_bin, args.ios_sdk, args.re_dir)
 
     print(
         "\n=== ALL 5 M3-USERLAND HOST SUITES PASSED ===\n"

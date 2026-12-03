@@ -33,6 +33,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -79,6 +80,19 @@ CS_CDHASH_LEN = 20
 DEFAULT_INPUT = Path("/root/hakios-nx789j-bb/re/extracted/CommCenter")
 DEFAULT_OUT_DIR = Path("/root/hakios-nx789j-bb/userland-bb/out")
 DEFAULT_HOST_BIN = Path("/root/hakios-nx789j/host-bin")
+DEFAULT_IOS_SDK = Path("/root/hakios-nx789j/sdk/iPhoneOS.sdk")
+DEFAULT_REPO_ROOT = Path(__file__).resolve().parents[2]
+
+# Exact 23G90 CommCenter __DATA_CONST,__auth_got chained-fixup bindings for D4-1 AP media stack interpose
+CARRIER_BUNDLE_UTILS_INSTALL_NAME = "/usr/lib/CarrierBundleUtilities.dylib"
+CARRIER_BUNDLE_UTILS_MERGE_SYM = (
+    "__Z28dictAfterMergingPlistsAtPathRKNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEERKNS_6vectorIS5_NS3_IS5_EEEE"
+)
+COMMCENTER_BASE_INSTALL_NAME = "/System/Library/Frameworks/CoreTelephony.framework/Support/libCommCenterBase.dylib"
+COMMCENTER_BASE_SHOULD_AP_SYM = "__ZN2sd28IMSSubscriberConfigInterface21shouldUseAPMediaStackEbbb"
+INJECT_BB26_INSTALL_NAME = "/redwood/lib/libredwood26_bb.dylib"
+INJECT_BB26_EXPECTED_INTERPOSE_ENTRIES = 4
+INJECT_BB26_EXPECTED_INTERPOSE_BYTES = INJECT_BB26_EXPECTED_INTERPOSE_ENTRIES * 16
 
 
 @dataclass(frozen=True)
@@ -580,8 +594,8 @@ def build_mav25_staging_manifest(
                 "purpose": "Writable cellular preferences store under /private/var (RW)",
             },
             {
-                "link": "/private/var/mobile/Library/Carrier Bundles/Overlay",
-                "purpose": "Optional per-carrier IMSConfig/Internal/UseAPMediaStack=true plist overlay",
+                "link": "/private/var/wireless/Library/Carrier Bundles/Overlay",
+                "purpose": "Writable _wireless CarrierBundleOverlay cache (populated & verified with EnableAPOnlyMode=true / UseAPMediaStack=true via libredwood26_bb.dylib)",
             },
             {
                 "link": "/private/preboot/bb-mav25-fw",
@@ -783,6 +797,302 @@ def patch_commcenter(
     return manifest
 
 
+def _render_tapi_tbd_v4(install_name: str, symbols: list[str]) -> str:
+    sym_list = ", ".join(symbols)
+    return (
+        "--- !tapi-tbd\n"
+        "tbd-version:     4\n"
+        "targets:         [ arm64-ios, arm64e-ios ]\n"
+        f"install-name:    '{install_name}'\n"
+        "current-version: 1.0.0\n"
+        "exports:\n"
+        "  - targets:         [ arm64-ios, arm64e-ios ]\n"
+        f"    symbols:         [ {sym_list} ]\n"
+        "...\n"
+    )
+
+
+def verify_x8_sret_disassembly(cxx_obj_path: Path, objdump_bin: str) -> list[str]:
+    """Verify rw_dictAfterMergingPlistsAtPath uses ARM64e x8 indirect sret ABI (NOT x0 return)."""
+    proc = subprocess.run(
+        [objdump_bin, "-d", "-r", str(cxx_obj_path)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    disasm = proc.stdout
+    fn_lines = [ln.strip() for ln in disasm.splitlines() if ln.strip()]
+    body = "\n".join(fn_lines)
+
+    # ARM64e sret ABI: function saves incoming x8 (e.g. `mov x19, x8`) and loads/stores
+    # the CFDictionaryRef through that saved sret slot (never returning CFDictionaryRef in x0).
+    uses_x8 = bool(re.search(r"\b(?:mov|str)\s+x\d+,\s*x8\b|\bmov\s+x8,\s*x\d+\b|\b(?:ldr|str)\s+x\d+,\s*\[x8\b", body))
+    stores_back = bool(re.search(r"\bstr\s+x0,\s*\[x(?:8|19|20|21|22|23|24|25|26|27|28)\b", body))
+    calls_patcher = "_rw_bb26_patch_ims_config_plist" in body
+    calls_orig = CARRIER_BUNDLE_UTILS_MERGE_SYM in body
+    if not (uses_x8 and stores_back):
+        raise RuntimeError(
+            f"x8 sret ABI check FAILED for rw_dictAfterMergingPlistsAtPath "
+            f"(uses_x8={uses_x8}, stores_back={stores_back}):\n{body}"
+        )
+    if not (calls_patcher and calls_orig):
+        raise RuntimeError(
+            f"rw_dictAfterMergingPlistsAtPath missing expected relocations "
+            f"(orig={calls_orig} patcher={calls_patcher}):\n{body}"
+        )
+    return fn_lines
+
+
+def _build_link_stub_dylib(
+    tdir: Path,
+    stub_name: str,
+    install_name: str,
+    symbols: list[str],
+    *,
+    host_bin: Path,
+    ios_sdk: Path,
+    ios_env: dict[str, str],
+) -> Path:
+    """Emit a tapi-tbd v4 spec and compile a tiny arm64e stub dylib (works on ld64 without libtapi)."""
+    tbd_path = tdir / f"{stub_name}.tbd"
+    tbd_path.write_text(_render_tapi_tbd_v4(install_name, symbols), encoding="utf-8", newline="\n")
+
+    src_lines = []
+    for idx, sym in enumerate(symbols):
+        src_lines.append(f'void _rw_stub_{idx}(void) __asm__("{sym}");')
+        src_lines.append(f"void _rw_stub_{idx}(void) {{}}")
+    stub_c = tdir / f"{stub_name}_stub.c"
+    stub_c.write_text("\n".join(src_lines) + "\n", encoding="utf-8", newline="\n")
+
+    stub_dylib = tdir / f"{stub_name}.dylib"
+    subprocess.run(
+        [
+            str(host_bin / "xnu-clang"),
+            "-arch", "arm64e",
+            "-isysroot", str(ios_sdk),
+            "-miphoneos-version-min=17.0",
+            "-dynamiclib",
+            "-install_name", install_name,
+            "-compatibility_version", "1.0.0",
+            "-current_version", "1.0.0",
+            str(stub_c),
+            "-o", str(stub_dylib),
+        ],
+        env=ios_env,
+        check=True,
+    )
+    return stub_dylib
+
+
+def build_inject_bb26(
+    repo_root: Path,
+    out_dir: Path,
+    *,
+    host_bin: Path = DEFAULT_HOST_BIN,
+    ios_sdk: Path = DEFAULT_IOS_SDK,
+    objdump_bin: str | None = None,
+) -> dict[str, Any]:
+    """Compile, link against exact install-name private stubs, sign, and audit libredwood26_bb.dylib."""
+    src_c = repo_root / "userland/inject_bb26.c"
+    src_cxx = repo_root / "userland/inject_bb26_cxx.cpp"
+    for req in (src_c, src_cxx, host_bin / "xnu-clang", host_bin / "xnu-clang++", host_bin / "codesign"):
+        if not req.is_file():
+            raise FileNotFoundError(f"Missing required build input/tool: {req}")
+    if not ios_sdk.is_dir():
+        raise FileNotFoundError(f"Missing iOS SDK directory: {ios_sdk}")
+
+    resolved_objdump = find_objdump(objdump_bin)
+    if resolved_objdump is None:
+        raise FileNotFoundError("llvm-objdump-18 / objdump not found for libredwood26_bb.dylib audit")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dylib = out_dir / "libredwood26_bb.dylib"
+
+    ios_env = dict(os.environ)
+    ios_env["PATH"] = f"{host_bin}:/opt/unixnu-linux/CommandLineTools/usr/bin:/usr/bin:/bin"
+
+    with tempfile.TemporaryDirectory(prefix="bb26_build_", dir=str(out_dir)) as td:
+        tdir = Path(td)
+        stub_cbu = _build_link_stub_dylib(
+            tdir,
+            "CarrierBundleUtilities",
+            CARRIER_BUNDLE_UTILS_INSTALL_NAME,
+            [CARRIER_BUNDLE_UTILS_MERGE_SYM],
+            host_bin=host_bin,
+            ios_sdk=ios_sdk,
+            ios_env=ios_env,
+        )
+        stub_ccb = _build_link_stub_dylib(
+            tdir,
+            "libCommCenterBase",
+            COMMCENTER_BASE_INSTALL_NAME,
+            [COMMCENTER_BASE_SHOULD_AP_SYM],
+            host_bin=host_bin,
+            ios_sdk=ios_sdk,
+            ios_env=ios_env,
+        )
+
+        obj_c = tdir / "inject_bb26.o"
+        obj_cxx = tdir / "inject_bb26_cxx.o"
+
+        # Compile C unit
+        subprocess.run(
+            [
+                str(host_bin / "xnu-clang"),
+                "-arch", "arm64e",
+                "-isysroot", str(ios_sdk),
+                "-miphoneos-version-min=17.0",
+                "-Os",
+                "-Wall", "-Wextra", "-Wformat=2", "-Werror",
+                "-c", str(src_c),
+                "-o", str(obj_c),
+            ],
+            env=ios_env,
+            check=True,
+        )
+
+        # Compile C++ x8-sret unit (-fno-exceptions -fno-rtti -> ZERO libc++/libc++abi dependency)
+        subprocess.run(
+            [
+                str(host_bin / "xnu-clang++"),
+                "-arch", "arm64e",
+                "-isysroot", str(ios_sdk),
+                "-miphoneos-version-min=17.0",
+                "-std=c++17",
+                "-Os",
+                "-fno-exceptions",
+                "-fno-rtti",
+                "-Wall", "-Wextra", "-Wformat=2", "-Werror",
+                "-c", str(src_cxx),
+                "-o", str(obj_cxx),
+            ],
+            env=ios_env,
+            check=True,
+        )
+
+        # Hard-verify x8 indirect sret ABI in compiled C++ object before linking
+        x8_disasm = verify_x8_sret_disassembly(obj_cxx, resolved_objdump)
+
+        # Link arm64e dylib with exact install-name stubs
+        tmp_dylib = tdir / "libredwood26_bb.dylib"
+        subprocess.run(
+            [
+                str(host_bin / "xnu-clang"),
+                "-arch", "arm64e",
+                "-isysroot", str(ios_sdk),
+                "-miphoneos-version-min=17.0",
+                "-Os",
+                "-dynamiclib",
+                "-install_name", INJECT_BB26_INSTALL_NAME,
+                "-framework", "CoreFoundation",
+                str(obj_c),
+                str(obj_cxx),
+                str(stub_cbu),
+                str(stub_ccb),
+                "-o", str(tmp_dylib),
+            ],
+            env=ios_env,
+            check=True,
+        )
+        os.chmod(tmp_dylib, 0o755)
+        os.replace(tmp_dylib, out_dylib)
+
+    # Ad-hoc sign & verify
+    subprocess.run(
+        [str(host_bin / "codesign"), "-f", "-s", "-", "-i", "com.hakios.bb26", str(out_dylib)],
+        env=ios_env,
+        check=True,
+    )
+    subprocess.run([str(host_bin / "codesign"), "-v", str(out_dylib)], env=ios_env, check=True)
+    dvv = subprocess.run(
+        [str(host_bin / "codesign"), "-dvv", str(out_dylib)],
+        env=ios_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    if "identifier=com.hakios.bb26" not in dvv:
+        raise RuntimeError(f"Unexpected codesign -dvv on libredwood26_bb.dylib:\n{dvv}")
+
+    # Audit 1: Exact --dylibs-used install_name whitelist
+    dylibs_out = subprocess.run(
+        [resolved_objdump, "--macho", "--dylibs-used", str(out_dylib)],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    allowed_dylibs = {
+        INJECT_BB26_INSTALL_NAME,
+        "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
+        "/usr/lib/libSystem.B.dylib",
+        CARRIER_BUNDLE_UTILS_INSTALL_NAME,
+        COMMCENTER_BASE_INSTALL_NAME,
+    }
+    found_dylibs: set[str] = set()
+    for ln in dylibs_out.splitlines()[1:]:
+        s = ln.strip()
+        if not s:
+            continue
+        dep = s.split(" (", 1)[0].strip()
+        found_dylibs.add(dep)
+        if dep not in allowed_dylibs:
+            raise RuntimeError(f"Unexpected dependency linked into libredwood26_bb.dylib: {dep!r}\n{dylibs_out}")
+    missing_deps = allowed_dylibs - found_dylibs
+    if missing_deps:
+        raise RuntimeError(f"Missing required dylib install_name(s) in libredwood26_bb.dylib: {sorted(missing_deps)}\n{dylibs_out}")
+
+    # Audit 2: Exact --chained-fixups / --bind symbols
+    fixups_out = subprocess.run(
+        [resolved_objdump, "--macho", "--chained-fixups", "--bind", str(out_dylib)],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    required_syms = (
+        CARRIER_BUNDLE_UTILS_MERGE_SYM,
+        COMMCENTER_BASE_SHOULD_AP_SYM,
+        "_CFPropertyListCreateWithData",
+        "_CFPropertyListCreateWithStream",
+    )
+    for sym in required_syms:
+        if sym not in fixups_out:
+            raise RuntimeError(f"Missing required chained-fixup/bind symbol {sym!r} in libredwood26_bb.dylib:\n{fixups_out}")
+
+    # Audit 3: __DATA,__interpose section present with exact 4 entries (64 B on arm64e)
+    hdrs_out = subprocess.run(
+        [resolved_objdump, "--macho", "--private-headers", str(out_dylib)],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    m_ip = re.search(
+        r"sectname\s+__interpose\s*\n\s*segname\s+__DATA\s*\n\s*addr\s+0x[0-9a-fA-F]+\s*\n\s*size\s+(0x[0-9a-fA-F]+)",
+        hdrs_out,
+    )
+    if not m_ip:
+        raise RuntimeError(f"Missing __DATA,__interpose section in libredwood26_bb.dylib:\n{hdrs_out}")
+    interpose_bytes = int(m_ip.group(1), 16)
+    if interpose_bytes != INJECT_BB26_EXPECTED_INTERPOSE_BYTES:
+        raise RuntimeError(
+            f"Unexpected __DATA,__interpose size: {interpose_bytes} B "
+            f"(expected {INJECT_BB26_EXPECTED_INTERPOSE_BYTES} B for {INJECT_BB26_EXPECTED_INTERPOSE_ENTRIES} entries)"
+        )
+
+    dylib_bytes = out_dylib.read_bytes()
+    return {
+        "path": str(out_dylib),
+        "size": len(dylib_bytes),
+        "sha256": sha256_bytes(dylib_bytes),
+        "install_name": INJECT_BB26_INSTALL_NAME,
+        "linked_dylibs": sorted(found_dylibs),
+        "interpose_entries": INJECT_BB26_EXPECTED_INTERPOSE_ENTRIES,
+        "interpose_bytes": interpose_bytes,
+        "x8_sret_verified": True,
+        "x8_sret_disasm_lines": len(x8_disasm),
+        "codesign_valid": True,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="Patch 23G90 CommCenter postponement guards, preserve entitlements, re-sign, and emit TrustCache v1."
@@ -790,11 +1100,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--input", type=Path, default=DEFAULT_INPUT, help="Read-only 23G90 CommCenter binary path")
     ap.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR, help="Output directory (MUST be outside git)")
     ap.add_argument("--host-bin", type=Path, default=DEFAULT_HOST_BIN, help="Path to host-bin containing codesign/ldid")
+    ap.add_argument("--ios-sdk", type=Path, default=DEFAULT_IOS_SDK, help="Path to iPhoneOS.sdk for building libredwood26_bb.dylib")
+    ap.add_argument("--repo-root", type=Path, default=DEFAULT_REPO_ROOT, help="Repository root holding userland/inject_bb26*")
     ap.add_argument("--signer", choices=("codesign", "ldid"), default="codesign", help="Mach-O ad-hoc signer to invoke")
     ap.add_argument("--expected-sha256", default=EXPECTED_COMMCENTER_SHA256, help="Expected input SHA-256")
     ap.add_argument("--expected-uuid", default=EXPECTED_COMMCENTER_UUID, help="Expected input LC_UUID")
     ap.add_argument("--objdump", default=None, help="Explicit path to llvm-objdump-18 / objdump")
     ap.add_argument("--emit-mav25-manifest", action="store_true", help="Also write mav25_staging_manifest.json")
+    ap.add_argument("--build-inject-dylib", action="store_true", help="Also compile, sign, and audit libredwood26_bb.dylib")
     args = ap.parse_args(argv)
 
     manifest = patch_commcenter(
@@ -817,6 +1130,20 @@ def main(argv: list[str] | None = None) -> int:
         f"{[hex(s['patch_offset']) for s in manifest['patches']]}\n"
         f"     trustcache_v1={manifest['trustcache_v1']['path']} ({manifest['trustcache_v1']['size']} B)"
     )
+    if args.build_inject_dylib:
+        inj = build_inject_bb26(
+            args.repo_root,
+            args.out_dir,
+            host_bin=args.host_bin,
+            ios_sdk=args.ios_sdk,
+            objdump_bin=args.objdump,
+        )
+        print(
+            f"[OK] Built libredwood26_bb.dylib -> {inj['path']}\n"
+            f"     size={inj['size']} B sha256={inj['sha256']}\n"
+            f"     interpose={inj['interpose_entries']} entries ({inj['interpose_bytes']} B) "
+            f"x8_sret={inj['x8_sret_verified']} dylibs={len(inj['linked_dylibs'])}"
+        )
     return 0
 
 
