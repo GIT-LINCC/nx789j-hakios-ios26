@@ -1,35 +1,31 @@
 #!/usr/bin/env python3
-"""Phase G2 live A/B GPU benchmark runner for NX789J (SM8750 / Adreno 830 / iOS 26).
+"""Phase G2/G3 live A/B GPU benchmark runner for NX789J (SM8750 / Adreno 830 / iOS 26).
 
 SAFETY:
   - Must ONLY be invoked AFTER obtaining the COM7 device lock from @coordinator.
   - Strictly uses COM7 hotd (/private/var/redwood-hot/gpu-g2/) — NEVER touches
     Slot B, LUN 5 (sdf), or system rootfs files permanently.
-  - Supports zero-reboot A/B testing of:
-      1. Baseline vs G1 Turnip (libvulkan_freedreno.dylib vs libvulkan_freedreno_gpu1.dylib)
-         via `redwood_vk_bench --turnip <path> --json`.
-      2. Metal 4-Pass PBR (Shadow + RGBA16F HDR + 65K Particles + Bloom/ACES) with
-         M3 game-tier OFF (REDWOOD_GAME_MODE=0, 4 MiB blocks) vs ON (REDWOOD_GAME_MODE=1, 16 MiB blocks).
-      3. Staging & launching Redwood3DBench.app / vkQuake.app (+ LibreQuake pak0.pak).
 """
 from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
 import subprocess
 import sys
 from pathlib import Path
 
-HOT_PY = Path(r"H:\nx789j-hakios-ios26\scripts\hot\hot.py")
+HOT_PY = Path(r"H:\nx789j-hakios-ios26\scripts\host\hot.py")
+ENV_BIN = "/var/jb/usr/bin/env"
 XIAOXIN_OUT = "/root/hakios-nx789j-gpu/out"
-XIAOXIN_GAMES = "/root/hakios-nx789j-gpu/games/staged"
 DEVICE_DIR = "/private/var/redwood-hot/gpu-g2"
 
 
-def hot(port: str, *args: str, timeout: int = 180) -> str:
-    cmd = [sys.executable, str(HOT_PY), "--port", port, *args]
+def hot(port: str | None, *args: str, timeout: int = 120) -> str:
+    cmd = [sys.executable, str(HOT_PY)]
+    if port:
+        cmd += ["--port", port]
+    cmd += [*args]
     print(f"[HOT] {' '.join(cmd)}", flush=True)
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     if r.returncode != 0:
@@ -58,73 +54,87 @@ def parse_json_results(output: str) -> list[dict]:
     return results
 
 
-def stage_binaries_on_device(port: str, cache_dir: Path) -> None:
-    hot(port, "exec", f"mkdir -p {DEVICE_DIR}/Redwood3DBench.app")
+def stage_binaries_on_device(port: str | None, cache_dir: Path) -> None:
+    hot(port, "run", "/bin/mkdir", "-p", f"{DEVICE_DIR}/Redwood3DBench.app")
     files = [
-        (f"{XIAOXIN_OUT}/redwood_vk_bench", cache_dir / "redwood_vk_bench", f"{DEVICE_DIR}/redwood_vk_bench", True),
-        (f"{XIAOXIN_OUT}/libvulkan_freedreno_gpu1.dylib", cache_dir / "libvulkan_freedreno_gpu1.dylib", f"{DEVICE_DIR}/libvulkan_freedreno_gpu1.dylib", True),
-        (f"{XIAOXIN_OUT}/Redwood3DBench.app/Redwood3DBench", cache_dir / "Redwood3DBench", f"{DEVICE_DIR}/Redwood3DBench.app/Redwood3DBench", True),
-        (f"{XIAOXIN_OUT}/Redwood3DBench.app/Info.plist", cache_dir / "Info.plist", f"{DEVICE_DIR}/Redwood3DBench.app/Info.plist", False),
+        (f"{XIAOXIN_OUT}/redwood_vk_bench", cache_dir / "redwood_vk_bench", f"{DEVICE_DIR}/redwood_vk_bench", "0755"),
+        (f"{XIAOXIN_OUT}/libvulkan_freedreno_gpu1.dylib", cache_dir / "libvulkan_freedreno_gpu1.dylib", f"{DEVICE_DIR}/libvulkan_freedreno_gpu1.dylib", "0755"),
+        (f"{XIAOXIN_OUT}/Redwood3DBench.app/Redwood3DBench", cache_dir / "Redwood3DBench", f"{DEVICE_DIR}/Redwood3DBench.app/Redwood3DBench", "0755"),
+        (f"{XIAOXIN_OUT}/Redwood3DBench.app/Info.plist", cache_dir / "Info.plist", f"{DEVICE_DIR}/Redwood3DBench.app/Info.plist", "0644"),
     ]
-    for remote_src, local_tmp, dev_dst, make_exec in files:
-        pull_from_xiaoxin(remote_src, local_tmp)
-        hot(port, "put", str(local_tmp), dev_dst, timeout=300)
-        if make_exec:
-            hot(port, "exec", f"chmod 755 {dev_dst}")
+    for remote_src, local_tmp, dev_dst, mode in files:
+        if not local_tmp.exists():
+            pull_from_xiaoxin(remote_src, local_tmp)
+        hot(port, "push", str(local_tmp), dev_dst, "--mode", mode, timeout=180)
 
 
-def run_ab_turnip(port: str, frames: int) -> dict:
+def run_ab_turnip(port: str | None, frames: int) -> dict:
     report: dict = {}
+    bench = f"{DEVICE_DIR}/redwood_vk_bench"
     for tag, icd in [
         ("baseline_turnip", "/redwood/lib/RedwoodMetal.bundle/libvulkan_freedreno.dylib"),
         ("g1_turnip_opt", f"{DEVICE_DIR}/libvulkan_freedreno_gpu1.dylib"),
     ]:
-        out = hot(
-            port,
-            "exec",
-            f"{DEVICE_DIR}/redwood_vk_bench --turnip {icd} --suite all --frames {frames} --json",
-            timeout=240,
-        )
-        print(out)
-        report[tag] = parse_json_results(out)
+        items = []
+        for suite, extra in [
+            ("pbr", ["--frames", str(frames)]),
+            ("compute", ["--compute-frames", "60"]),
+            ("submit", ["--storm-iters", "20"]),
+            ("fence", ["--fence-iters", "300"]),
+        ]:
+            out = hot(port, "run", bench, "--turnip", icd, "--suite", suite, *extra, "--json")
+            print(out)
+            items.extend(parse_json_results(out))
+        report[tag] = items
     return report
 
 
-def run_ab_metal(port: str, frames: int) -> dict:
+def run_ab_metal(port: str | None, frames: int) -> dict:
     report: dict = {}
-    for tag, env_prefix in [
-        ("metal_4mb_legacy", "REDWOOD_GAME_MODE=0 M2V_BLOCK_MB=4 METAL2VULKAN_RESERVE_IDLE_MS=5000 METAL2VULKAN_RESERVE_LOW_WATER_MB=1"),
-        ("metal_16mb_g1_m3", "REDWOOD_GAME_MODE=1 M2V_BLOCK_MB=16 METAL2VULKAN_RESERVE_IDLE_MS=15000 METAL2VULKAN_RESERVE_LOW_WATER_MB=8"),
+    app = f"{DEVICE_DIR}/Redwood3DBench.app/Redwood3DBench"
+    for tag, seg, comp, env_kv in [
+        ("metal_t1_147k_c4_4mb",  "48", "4", ["REDWOOD_GAME_MODE=0", "M2V_BLOCK_MB=4"]),
+        ("metal_t1_147k_c4_16mb", "48", "4", ["REDWOOD_GAME_MODE=1", "M2V_BLOCK_MB=16"]),
+        ("metal_t2_262k_c6_16mb", "64", "6", ["REDWOOD_GAME_MODE=1", "M2V_BLOCK_MB=16"]),
+        ("metal_t3_409k_c8_16mb", "80", "8", ["REDWOOD_GAME_MODE=1", "M2V_BLOCK_MB=16"]),
     ]:
-        out = hot(
-            port,
-            "exec",
-            f"{env_prefix} {DEVICE_DIR}/Redwood3DBench.app/Redwood3DBench --headless --frames {frames} --json",
-            timeout=240,
-        )
+        out = hot(port, "run", ENV_BIN, *env_kv, app, "--headless", "--seg", seg, "--complexity", comp, "--frames", str(frames), "--json")
         print(out)
         report[tag] = parse_json_results(out)
     return report
+
+
+def cleanup_device(port: str | None) -> None:
+    hot(port, "run", "/bin/rm", "-rf", DEVICE_DIR)
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Phase G2 NX789J live GPU A/B benchmark runner")
-    ap.add_argument("--port", default="COM7", help="hotd serial port (default COM7)")
-    ap.add_argument("--mode", choices=["stage", "ab-turnip", "ab-metal", "all"], default="all")
-    ap.add_argument("--frames", type=int, default=60)
+    ap = argparse.ArgumentParser(description="Phase G2/G3 NX789J live GPU A/B benchmark runner")
+    ap.add_argument("--port", default=None, help="Explicit COM port (auto-detects hotd by default)")
+    ap.add_argument("--mode", choices=["stage", "ab-turnip", "ab-metal", "all", "cleanup"], default="all")
+    ap.add_argument("--frames", type=int, default=30)
     ap.add_argument("--cache-dir", default=r"L:\hakios-artifacts\nx789j\gpu-g2-cache")
     ap.add_argument("--out-json", default="")
+    ap.add_argument("--keep", action="store_true", help="Do not clean /private/var/redwood-hot/gpu-g2 on exit")
     args = ap.parse_args()
+
+    if args.mode == "cleanup":
+        cleanup_device(args.port)
+        return 0
 
     cache_dir = Path(args.cache_dir)
     if args.mode in ("stage", "all"):
         stage_binaries_on_device(args.port, cache_dir)
 
     combined: dict = {}
-    if args.mode in ("ab-turnip", "all"):
-        combined["turnip_ab"] = run_ab_turnip(args.port, args.frames)
-    if args.mode in ("ab-metal", "all"):
-        combined["metal_ab"] = run_ab_metal(args.port, args.frames)
+    try:
+        if args.mode in ("ab-turnip", "all"):
+            combined["turnip_ab"] = run_ab_turnip(args.port, args.frames)
+        if args.mode in ("ab-metal", "all"):
+            combined["metal_ab"] = run_ab_metal(args.port, args.frames)
+    finally:
+        if not args.keep and args.mode != "stage":
+            cleanup_device(args.port)
 
     if args.out_json:
         Path(args.out_json).write_text(json.dumps(combined, indent=2), encoding="utf-8")
