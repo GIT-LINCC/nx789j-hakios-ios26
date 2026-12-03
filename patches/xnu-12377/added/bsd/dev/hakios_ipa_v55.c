@@ -46,7 +46,6 @@
 #include <vm/vm_kern_xnu.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
-extern void ml_io_unmap(vm_offset_t addr, vm_size_t sz);
 extern uint64_t kvtophys(vm_offset_t va);
 extern void redwood_tl(const char *format, ...) __printflike(1, 2);
 extern lck_mtx_t redwood_smmu_lock;
@@ -217,11 +216,11 @@ static const struct ipa_sram_region k_sram_regions[SRAM_REGION_COUNT] = {
 	[SRAM_STATS_TETHERING]    = { 0x2910u, 0x03C0u, 0u },
 	[SRAM_AP_V4_FILTER]       = { 0x29B8u, 0x0188u, 2u },
 	[SRAM_AP_V6_FILTER]       = { 0x2B40u, 0x0228u, 0u },
-	[SRAM_STATS_FILTER_ROUTE] = { 0x2CD0u, 0x0BA0u, 2u },
-	[SRAM_STATS_DROP]         = { 0x3870u, 0x0020u, 0u },
-	[SRAM_MODEM]              = { 0x3898u, 0x0D48u, 2u },
-	[SRAM_NAT_TABLE]          = { 0x45E0u, 0x0900u, 0u },
-	[SRAM_PDN_CONFIG]         = { 0x4EE8u, 0x0100u, 2u },
+	[SRAM_STATS_FILTER_ROUTE] = { 0x2CD0u, 0x0C40u, 2u },
+	[SRAM_STATS_DROP]         = { 0x3910u, 0x0020u, 0u },
+	[SRAM_MODEM]              = { 0x3938u, 0x0D48u, 2u },
+	[SRAM_NAT_TABLE]          = { 0x4680u, 0x0900u, 0u },
+	[SRAM_PDN_CONFIG]         = { 0x4F88u, 0x0050u, 2u },
 };
 
 /* ---- Runtime Driver Context ----------------------------------------------------------------- */
@@ -663,27 +662,6 @@ xnu_map_mmio(void)
 	    g_ipa.mmio_sram != 0 && g_ipa.mmio_smmu != 0;
 }
 
-static void
-xnu_unmap_mmio(void)
-{
-	if (g_ipa.mmio_gsi != 0) {
-		ml_io_unmap(g_ipa.mmio_gsi, HAKIOS_IPA_GSI_SIZE);
-		g_ipa.mmio_gsi = 0;
-	}
-	if (g_ipa.mmio_reg != 0) {
-		ml_io_unmap(g_ipa.mmio_reg, HAKIOS_IPA_REG_SIZE);
-		g_ipa.mmio_reg = 0;
-	}
-	if (g_ipa.mmio_sram != 0) {
-		ml_io_unmap(g_ipa.mmio_sram, HAKIOS_IPA_SRAM_SIZE);
-		g_ipa.mmio_sram = 0;
-	}
-	if (g_ipa.mmio_smmu != 0) {
-		ml_io_unmap(g_ipa.mmio_smmu, HAKIOS_IPA_SMMU_SIZE);
-		g_ipa.mmio_smmu = 0;
-	}
-}
-
 #endif /* !HAKIOS_IPA_HOST_TEST */
 
 /* ---- SM8750 Apps SMMU Stage-1 CB & 3-Level Page Table Manager ------------------------------- */
@@ -697,7 +675,7 @@ ipa_smmu_tlb_sync(void)
 	uint32_t cb_off = (g_ipa.smmu_pages + g_ipa.smmu_cb) * g_ipa.smmu_page;
 
 	ipa_wr32(HAKIOS_IPA_SPACE_SMMU, cb_off + IPA_SMMU_CB_TLBIASID, g_ipa.smmu_cb);
-	ipa_wr32(HAKIOS_IPA_SPACE_SMMU, cb_off + IPA_SMMU_CB_TLBSYNC, 0u);
+	ipa_wr32(HAKIOS_IPA_SPACE_SMMU, cb_off + IPA_SMMU_CB_TLBSYNC, 1u);
 	for (uint32_t i = 0; i < 2000u; i++) {
 		if ((ipa_rd32(HAKIOS_IPA_SPACE_SMMU, cb_off + IPA_SMMU_CB_TLBSTATUS) & 1u) == 0u) {
 			return true;
@@ -932,6 +910,10 @@ ipa_dma_free_mapped(struct ipa_dma_mem *m)
 static int
 ipa_smmu_setup(void)
 {
+	static const uint32_t k_target_sids[IPA_SMMU_NUM_SIDS] = {
+		HAKIOS_IPA_SID_AP,
+		HAKIOS_IPA_SID_UC,
+	};
 	static const uint32_t k_smr_targets[IPA_SMMU_NUM_SIDS] = {
 		(1u << 31) | HAKIOS_IPA_SID_AP,
 		(1u << 31) | HAKIOS_IPA_SID_UC,
@@ -988,11 +970,17 @@ ipa_smmu_setup(void)
 		uint32_t smr = ipa_rd32(HAKIOS_IPA_SPACE_SMMU, IPA_SMMU_SMR(i));
 		uint32_t s2cr = ipa_rd32(HAKIOS_IPA_SPACE_SMMU, IPA_SMMU_S2CR(i));
 		if ((smr & (1u << 31)) != 0u) {
+			uint32_t mask = (smr >> 16) & 0x7FFFu;
+			uint32_t smr_id = smr & 0x7FFFu;
 			bool matched = false;
 			for (uint32_t k = 0; k < IPA_SMMU_NUM_SIDS; k++) {
 				if (smr == k_smr_targets[k]) {
 					slots[k] = (int)i;
 					matched = true;
+				} else if ((smr_id & ~mask) == (k_target_sids[k] & ~mask)) {
+					/* Existing masked SMR overlaps our SID; abort safely */
+					rc = EBUSY;
+					goto out_unlock;
 				}
 			}
 			if (!matched) {
@@ -1042,9 +1030,14 @@ ipa_smmu_setup(void)
 		if ((old_cbar & 0x30000u) == 0x30000u) {
 			continue;
 		}
+		uint32_t old_cba2r = ipa_rd32(HAKIOS_IPA_SPACE_SMMU, gr1_off + IPA_SMMU_GR1_CBA2R(cb));
+		/* Program CBA2R (AArch64) BEFORE CBAR on SMMU v500; restore both on probe miss */
+		ipa_wr32(HAKIOS_IPA_SPACE_SMMU, gr1_off + IPA_SMMU_GR1_CBA2R(cb), 1u);
 		ipa_wr32(HAKIOS_IPA_SPACE_SMMU, gr1_off + IPA_SMMU_GR1_CBAR(cb), cbar_s1);
 		uint32_t rb_cbar = ipa_rd32(HAKIOS_IPA_SPACE_SMMU, gr1_off + IPA_SMMU_GR1_CBAR(cb));
 		if ((rb_cbar & 0x30000u) != 0x10000u) {
+			ipa_wr32(HAKIOS_IPA_SPACE_SMMU, gr1_off + IPA_SMMU_GR1_CBAR(cb), old_cbar);
+			ipa_wr32(HAKIOS_IPA_SPACE_SMMU, gr1_off + IPA_SMMU_GR1_CBA2R(cb), old_cba2r);
 			continue;
 		}
 		uint32_t cb_off = (pages + cb) * page;
@@ -1053,6 +1046,8 @@ ipa_smmu_setup(void)
 			chosen_cb = (int)cb;
 			break;
 		}
+		ipa_wr32(HAKIOS_IPA_SPACE_SMMU, gr1_off + IPA_SMMU_GR1_CBAR(cb), old_cbar);
+		ipa_wr32(HAKIOS_IPA_SPACE_SMMU, gr1_off + IPA_SMMU_GR1_CBA2R(cb), old_cba2r);
 	}
 	if (chosen_cb < 0) {
 		rc = ENOSPC;
@@ -1061,7 +1056,6 @@ ipa_smmu_setup(void)
 
 	uint32_t cb = (uint32_t)chosen_cb;
 	uint32_t cb_off = (pages + cb) * page;
-	uint32_t s2cr_fault = (2u << 16) | (3u << 8);
 
 	g_ipa.smmu_cb = cb;
 	for (uint32_t k = 0; k < IPA_SMMU_NUM_SIDS; k++) {
@@ -1069,17 +1063,7 @@ ipa_smmu_setup(void)
 	}
 	g_ipa.smmu_owned = true;
 
-	/* Arm SMRs under fault S2CR first, verify readback */
-	for (uint32_t k = 0; k < IPA_SMMU_NUM_SIDS; k++) {
-		ipa_wr32(HAKIOS_IPA_SPACE_SMMU, IPA_SMMU_S2CR((uint32_t)slots[k]), s2cr_fault);
-		ipa_wr32(HAKIOS_IPA_SPACE_SMMU, IPA_SMMU_SMR((uint32_t)slots[k]), k_smr_targets[k]);
-		if (ipa_rd32(HAKIOS_IPA_SPACE_SMMU, IPA_SMMU_SMR((uint32_t)slots[k])) != k_smr_targets[k]) {
-			rc = EIO;
-			goto out_unlock;
-		}
-	}
-
-	/* Program 3-level 36-bit AArch64 Stage-1 context bank */
+	/* Program 3-level 36-bit AArch64 Stage-1 context bank before arming SMRs */
 	ipa_wr32(HAKIOS_IPA_SPACE_SMMU, cb_off + IPA_SMMU_CB_SCTLR, 0u);
 	ipa_wr32(HAKIOS_IPA_SPACE_SMMU, gr1_off + IPA_SMMU_GR1_CBA2R(cb), 1u);
 	ipa_wr32(HAKIOS_IPA_SPACE_SMMU, gr1_off + IPA_SMMU_GR1_CBAR(cb), cbar_s1);
@@ -1094,7 +1078,7 @@ ipa_smmu_setup(void)
 	ipa_wr32(HAKIOS_IPA_SPACE_SMMU, cb_off + IPA_SMMU_CB_MAIR1, 0u);
 	ipa_wr32(HAKIOS_IPA_SPACE_SMMU, cb_off + IPA_SMMU_CB_FSR, 0xC00001FEu);
 	ipa_wr32(HAKIOS_IPA_SPACE_SMMU, cb_off + IPA_SMMU_CB_TLBIASID, cb);
-	ipa_wr32(HAKIOS_IPA_SPACE_SMMU, cb_off + IPA_SMMU_CB_TLBSYNC, 0u);
+	ipa_wr32(HAKIOS_IPA_SPACE_SMMU, cb_off + IPA_SMMU_CB_TLBSYNC, 1u);
 	bool synced = false;
 	for (uint32_t i = 0; i < 2000u; i++) {
 		if ((ipa_rd32(HAKIOS_IPA_SPACE_SMMU, cb_off + IPA_SMMU_CB_TLBSTATUS) & 1u) == 0u) {
@@ -1107,12 +1091,26 @@ ipa_smmu_setup(void)
 		rc = ETIMEDOUT;
 		goto out_unlock;
 	}
-	ipa_wr32(HAKIOS_IPA_SPACE_SMMU, cb_off + IPA_SMMU_CB_SCTLR, 0x27u);
+	/* BIT12 = S1_ASIDPNE | M | TRE | AFE | CFIE | CFRE */
+	ipa_wr32(HAKIOS_IPA_SPACE_SMMU, cb_off + IPA_SMMU_CB_SCTLR, 0x1027u);
 
-	/* Switch S2CRs to translate via CB */
-	uint32_t s2cr_xlate = (3u << 8) | cb;
+	/*
+	 * Arm S2CR = cb (SHCFG=0 incoming, matching dma-coherent IPA SMMU) while SMR.VALID == 0,
+	 * verify readback, then enable SMR = (1u << 31) | sid and verify readback.
+	 */
 	for (uint32_t k = 0; k < IPA_SMMU_NUM_SIDS; k++) {
-		ipa_wr32(HAKIOS_IPA_SPACE_SMMU, IPA_SMMU_S2CR((uint32_t)slots[k]), s2cr_xlate);
+		uint32_t slot = (uint32_t)slots[k];
+		ipa_wr32(HAKIOS_IPA_SPACE_SMMU, IPA_SMMU_SMR(slot), 0u);
+		ipa_wr32(HAKIOS_IPA_SPACE_SMMU, IPA_SMMU_S2CR(slot), cb);
+		if (ipa_rd32(HAKIOS_IPA_SPACE_SMMU, IPA_SMMU_S2CR(slot)) != cb) {
+			rc = EIO;
+			goto out_unlock;
+		}
+		ipa_wr32(HAKIOS_IPA_SPACE_SMMU, IPA_SMMU_SMR(slot), k_smr_targets[k]);
+		if (ipa_rd32(HAKIOS_IPA_SPACE_SMMU, IPA_SMMU_SMR(slot)) != k_smr_targets[k]) {
+			rc = EIO;
+			goto out_unlock;
+		}
 	}
 	g_ipa.smmu_ready = true;
 	if (!ipa_smmu_tlb_sync()) {
@@ -1145,7 +1143,7 @@ ipa_smmu_teardown(void)
 			uint32_t cb_off = (g_ipa.smmu_pages + g_ipa.smmu_cb) * g_ipa.smmu_page;
 			ipa_wr32(HAKIOS_IPA_SPACE_SMMU, cb_off + IPA_SMMU_CB_SCTLR, 0u);
 			ipa_wr32(HAKIOS_IPA_SPACE_SMMU, cb_off + IPA_SMMU_CB_TLBIASID, g_ipa.smmu_cb);
-			ipa_wr32(HAKIOS_IPA_SPACE_SMMU, cb_off + IPA_SMMU_CB_TLBSYNC, 0u);
+			ipa_wr32(HAKIOS_IPA_SPACE_SMMU, cb_off + IPA_SMMU_CB_TLBSYNC, 1u);
 		}
 		g_ipa.smmu_ready = false;
 		g_ipa.smmu_owned = false;
@@ -1232,10 +1230,11 @@ gsi_generic_modem_cmd(uint8_t opcode, uint8_t modem_ch_id)
 static void
 gsi_ring_ev_db(struct ipa_gsi_chan *c)
 {
-	/* Advertise hardware write ceiling 1 element behind current consumer read index */
+	/* Advertise hardware write ceiling 1 element behind current consumer read index (MSB first) */
 	uint16_t lim_idx = (c->ev_rp == 0u) ? (uint16_t)(c->ev_count - 1u) : (uint16_t)(c->ev_rp - 1u);
 	uint32_t db = c->ev_ring.iova + (uint32_t)lim_idx * HAKIOS_GSI_RING_ELEM_SIZE;
 
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_EV_DOORBELL_1(c->ev_id), 0u);
 	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_EV_DOORBELL_0(c->ev_id), db);
 }
 
@@ -1244,6 +1243,7 @@ gsi_ring_ch_db(struct ipa_gsi_chan *c)
 {
 	uint32_t db = c->tre_ring.iova + (uint32_t)c->tre_wp * HAKIOS_GSI_RING_ELEM_SIZE;
 
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CH_DOORBELL_1(c->ch_id), 0u);
 	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CH_DOORBELL_0(c->ch_id), db);
 }
 
@@ -1295,7 +1295,7 @@ gsi_alloc_channel(enum ipa_ap_chan_idx idx)
 	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_EV_CNTXT_1(c->ev_id), ev_bytes & 0x00FFFFFFu);
 	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_EV_CNTXT_2(c->ev_id), c->ev_ring.iova);
 	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_EV_CNTXT_3(c->ev_id), 0u);
-	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_EV_CNTXT_4(c->ev_id), 0u);
+	/* Never write EV_CNTXT_4 (HW read-only cursor register on GSI v5.5; writing 0 corrupts RP/WP) */
 	/* Moderation: 1 ms (32 ticks @ 32 kHz) for data rings, 0 for command ring */
 	uint32_t modt = (idx == IPA_CHAN_CMD_TX) ? 0u : 32u;
 	uint32_t modc = (idx == IPA_CHAN_CMD_TX) ? 1u : 16u;
@@ -1321,6 +1321,8 @@ gsi_alloc_channel(enum ipa_ap_chan_idx idx)
 	 * IPA v5.0 / v5.5 critical layout:
 	 *   CH_CNTXT_0: CHTYPE_PROTOCOL[6:0], CHTYPE_DIR[7], CH_EE[11:8], CHID[19:12], ELEMENT_SIZE[31:24]
 	 *   CH_CNTXT_1: CH_R_LENGTH[23:0], CH_ERINDEX[31:24] (moved from CNTXT_0 in GSI v5.0+!)
+	 *   CH_C_QOS:   WRR_WEIGHT=15(CMD)/1(DATA), USE_DB_ENG=0 (direct mode), PREFETCH_MODE=BIT10,
+	 *               DB_IN_BYTES=BIT24 (mandatory on GSI >= v4.9).
 	 */
 	uint32_t ch_c0 = (HAKIOS_GSI_PROTO_GPI & 0x7Fu) |
 	    (c->toward_ipa ? (1u << 7) : 0u) |
@@ -1328,9 +1330,10 @@ gsi_alloc_channel(enum ipa_ap_chan_idx idx)
 	    ((uint32_t)c->ch_id << 12) |
 	    ((uint32_t)HAKIOS_GSI_RING_ELEM_SIZE << 24);
 	uint32_t ch_c1 = (tre_bytes & 0x00FFFFFFu) | ((uint32_t)c->ev_id << 24);
-	uint32_t qos = 1u | /* WRR_WEIGHT=1 */
-	    (1u << 9) |     /* USE_DB_ENG=1 */
-	    (1u << 10);     /* PREFETCH_MODE=ESCAPE_BUF_ONLY */
+	uint32_t wrr = (idx == IPA_CHAN_CMD_TX) ? 15u : 1u;
+	uint32_t qos = wrr |
+	    (1u << 10) |    /* PREFETCH_MODE=ESCAPE_BUF_ONLY (USE_DB_ENG=0 direct mode) */
+	    (1u << 24);     /* DB_IN_BYTES=1 (required on GSI >= v4.9) */
 	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CH_CNTXT_0(c->ch_id), ch_c0);
 	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CH_CNTXT_1(c->ch_id), ch_c1);
 	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CH_CNTXT_2(c->ch_id), c->tre_ring.iova);
@@ -1339,7 +1342,8 @@ gsi_alloc_channel(enum ipa_ap_chan_idx idx)
 	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CH_SCRATCH_0(c->ch_id), 0u);
 	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CH_SCRATCH_1(c->ch_id), 0u);
 	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CH_SCRATCH_2(c->ch_id), 0u);
-	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CH_SCRATCH_3(c->ch_id), 0u);
+	uint32_t scr3 = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CH_SCRATCH_3(c->ch_id));
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CH_SCRATCH_3(c->ch_id), scr3 & 0xFFFFu);
 
 	/* Enable IEOB interrupt for this event ring */
 	uint32_t ieob_msk = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_SRC_IEOB_IRQ_MSK);
@@ -1475,15 +1479,21 @@ gsi_pop_event(struct ipa_gsi_chan *c, struct hakios_gsi_event *out)
 	if (!c->allocated || c->ev_ring.va == NULL || out == NULL) {
 		return false;
 	}
+	/* Poll HW write cursor EV_CNTXT_4 with strict range/alignment guard (no CPU write to ev_ring) */
+	uint32_t wp_iova = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_EV_CNTXT_4(c->ev_id));
+	if (wp_iova < c->ev_ring.iova ||
+	    wp_iova >= c->ev_ring.iova + c->ev_ring.size ||
+	    ((wp_iova - c->ev_ring.iova) % HAKIOS_GSI_RING_ELEM_SIZE) != 0u) {
+		return false;
+	}
+	uint16_t hw_wp_idx = (uint16_t)((wp_iova - c->ev_ring.iova) / HAKIOS_GSI_RING_ELEM_SIZE);
+	if (c->ev_rp == hw_wp_idx) {
+		return false;
+	}
 	struct hakios_gsi_event *ev_ring = (struct hakios_gsi_event *)c->ev_ring.va;
 	struct hakios_gsi_event *ev = &ev_ring[c->ev_rp];
 	ipa_dma_sync(ev, sizeof(*ev), false);
-	if (ev->code == 0u && ev->xfer_ptr == 0ULL) {
-		return false;
-	}
 	*out = *ev;
-	memset(ev, 0, sizeof(*ev));
-	ipa_dma_sync(ev, sizeof(*ev), true);
 
 	c->ev_rp = (uint16_t)((c->ev_rp + 1u) & (c->ev_count - 1u));
 	/* Only advance tre_rp for valid, aligned TRE completions while a TRE is in flight */
@@ -1574,11 +1584,18 @@ ipa_init_sram_and_canaries(void)
 	if (hw_size == 0u || hw_size > HAKIOS_IPA_SRAM_SIZE) {
 		hw_size = HAKIOS_IPA_SRAM_SIZE;
 	}
+	if (hw_baddr >= HAKIOS_IPA_SRAM_SIZE) {
+		hw_baddr = 0u;
+	}
+	uint32_t sram_end = hw_baddr + hw_size;
+	if (sram_end > HAKIOS_IPA_SRAM_SIZE) {
+		sram_end = HAKIOS_IPA_SRAM_SIZE;
+	}
 	g_ipa.sram_size = hw_size;
 	g_ipa.sram_baddr = hw_baddr;
 
-	/* Zero non-uC SRAM (starting at 0x1280) before writing canaries so overlaps never clobber canaries */
-	for (uint32_t off = 0x1280u; off + 4u <= hw_size; off += 4u) {
+	/* Zero non-uC SRAM (starting at sram_baddr + 0x1280) before writing canaries */
+	for (uint32_t off = hw_baddr + 0x1280u; off + 4u <= sram_end; off += 4u) {
 		ipa_wr32(HAKIOS_IPA_SPACE_SRAM, off, 0u);
 	}
 	for (uint32_t i = 0; i < SRAM_REGION_COUNT; i++) {
@@ -1586,9 +1603,13 @@ ipa_init_sram_and_canaries(void)
 		if ((uint32_t)r->offset + (uint32_t)r->size > hw_size) {
 			continue;
 		}
-		if (r->canaries == 2u && r->offset >= 8u) {
-			ipa_wr32(HAKIOS_IPA_SPACE_SRAM, (uint32_t)r->offset - 8u, IPA_CANARY_MAGIC);
-			ipa_wr32(HAKIOS_IPA_SPACE_SRAM, (uint32_t)r->offset - 4u, IPA_CANARY_MAGIC);
+		uint32_t abs_off = hw_baddr + (uint32_t)r->offset;
+		if (abs_off + (uint32_t)r->size > sram_end) {
+			continue;
+		}
+		if (r->canaries == 2u && r->offset >= 8u && abs_off >= 8u) {
+			ipa_wr32(HAKIOS_IPA_SPACE_SRAM, abs_off - 8u, IPA_CANARY_MAGIC);
+			ipa_wr32(HAKIOS_IPA_SPACE_SRAM, abs_off - 4u, IPA_CANARY_MAGIC);
 		}
 	}
 
@@ -1671,11 +1692,15 @@ ipa_init_tables_and_hdr(void)
 		}
 	}
 
-	/* 3. Disable per-endpoint filter/router caches (v5.0+ separate registers) and flush unified cache */
+	/* 3. Disable per-endpoint filter caches (PROD filtered EPs < 16 only) & router caches (route 0..18) */
 	for (uint32_t i = 0; i < 7u; i++) {
 		uint32_t ep = k_ipa_ep_specs[i].ep_id;
-		ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_FILTER_CACHE(ep), 0u);
-		ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_ROUTER_CACHE(ep), 0u);
+		if (k_ipa_ep_specs[i].filter_support != 0u && ep < 16u) {
+			ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_FILTER_CACHE(ep), 0u);
+		}
+	}
+	for (uint32_t r = 0; r < HAKIOS_IPA_TOTAL_ROUTE_COUNT; r++) {
+		ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_ROUTER_CACHE(r), 0u);
 	}
 	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_FILT_ROUT_CACHE_FLUSH, (1u << 0) | (1u << 4));
 	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_FILT_ROUT_CACHE_FLUSH, 0u);
@@ -1685,20 +1710,25 @@ ipa_init_tables_and_hdr(void)
 static void
 ipa_configure_global_regs(void)
 {
-	/* Disable all IPA interrupts and clear stale status */
+	/* Disable all IPA interrupts and clear stale status (IRQ_SUSPEND has 2 banks: n=0..1) */
 	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_IRQ_EN, 0u);
 	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_IRQ_CLR, 0xFFFFFFFFu);
-	for (uint32_t n = 0; n < 8u; n++) {
+	for (uint32_t n = 0; n < 2u; n++) {
 		ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_IRQ_SUSPEND_EN(n), 0u);
 		ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_IRQ_SUSPEND_CLR(n), 0xFFFFFFFFu);
 	}
 
-	/* Dynamic clock gating, QSB limits (DDR reads=12, PCIe reads=8, writes unlimited) */
-	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_CLKON_CFG, 0u);
-	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_QSB_MAX_WRITES, 0x00000000u);
-	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_QSB_MAX_READS, 0x0000008Cu);
+	/* COMP_CFG (0x0048): set GSI_MULTI_INORDER_RD/WR_DIS (BIT7|BIT8); skip CLKON_CFG on IPA >= v4.5 */
+	uint32_t comp_cfg = ipa_rd32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_COMP_CFG);
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_COMP_CFG, comp_cfg | 0x180u);
 
-	/* Default exception/fragment route -> AP_LAN_RX (EP 16) */
+	/* SM8750 QSB limits (RMW preserving [31:16]): WRITES[7:0]=0x8C, READS[7:0]=0x00 */
+	uint32_t qsb_w = ipa_rd32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_QSB_MAX_WRITES);
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_QSB_MAX_WRITES, (qsb_w & ~0xFFu) | 0x8Cu);
+	uint32_t qsb_r = ipa_rd32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_QSB_MAX_READS);
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_QSB_MAX_READS, qsb_r & ~0xFFu);
+
+	/* Default exception/fragment route -> AP_LAN_RX (EP 17 on SM8750) */
 	uint32_t route = (uint32_t)HAKIOS_IPA_EP_AP_LAN_RX |
 	    ((uint32_t)HAKIOS_IPA_EP_AP_LAN_RX << 8);
 	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ROUTE, route);
@@ -1716,7 +1746,7 @@ ipa_configure_global_regs(void)
 	/* 19.2 MHz XO / 192 -> 100 kHz base pulse (DIV_VALUE = 191, DIV_ENABLE = bit 31) */
 	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_TIMERS_XO_CLK_DIV_CFG,
 	    191u | (1u << 31));
-	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_IDLE_INDICATION_CFG, 5u);
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_IDLE_INDICATION_CFG, 256u);
 
 	/* Program all 5 source resource types x 8 groups */
 	for (uint32_t t = 0; t < 5u; t++) {
@@ -1754,7 +1784,7 @@ ipa_configure_global_regs(void)
 static void
 ipa_configure_cmd_and_lan_endpoints(void)
 {
-	/* AP_COMMAND_TX (EP 14): DMA mode targeting AP_LAN_RX (EP 16) */
+	/* AP_COMMAND_TX (EP 14): DMA mode targeting AP_LAN_RX (EP 17 on SM8750) */
 	uint32_t ep_cmd = HAKIOS_IPA_EP_AP_CMD_TX;
 	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_CFG(ep_cmd), 0u);
 	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_NAT(ep_cmd), 0u);
@@ -1767,7 +1797,7 @@ ipa_configure_cmd_and_lan_endpoints(void)
 	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_SEQ(ep_cmd), 0x00u);
 	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_STATUS(ep_cmd), 0u);
 
-	/* AP_LAN_RX (EP 16): exception/status pipe, 4B pad align, 500 us aggr */
+	/* AP_LAN_RX (EP 17 on SM8750): exception/status pipe, 4B pad align, 500 us aggr */
 	uint32_t ep_lan = HAKIOS_IPA_EP_AP_LAN_RX;
 	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_CFG(ep_lan), 0u);
 	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_HDR(ep_lan), 0u);
@@ -1787,7 +1817,7 @@ ipa_configure_wan_endpoints(void)
 	    (g_ipa.qmap_mode == HAKIOS_QMAP_MODE_V4 && g_ipa.ul_csum)) ? 8u : 4u;
 	uint32_t dl_hdr_len = (g_ipa.qmap_mode == HAKIOS_QMAP_MODE_V5) ? 8u : 4u;
 
-	/* AP_MODEM_TX (EP 2): WAN uplink */
+	/* AP_MODEM_TX (EP 2): WAN uplink (HDR_TOTAL_LEN_OR_PAD=0 for QMAP pad field) */
 	uint32_t ep_tx = HAKIOS_IPA_EP_AP_MODEM_TX;
 	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_CFG(ep_tx),
 	    g_ipa.ul_csum ? (1u << 1) : 0u);
@@ -1795,7 +1825,7 @@ ipa_configure_wan_endpoints(void)
 	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_HDR(ep_tx),
 	    (ul_hdr_len & 0x3Fu) | (1u << 6) | (1u << 19) | (2u << 20));
 	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_HDR_EXT(ep_tx),
-	    (1u << 0) | (1u << 1) | (1u << 2) | (1u << 3));
+	    (1u << 0) | (1u << 1) | (1u << 3));
 	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_HDR_META(ep_tx), 0x00FF0000u);
 	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_MODE(ep_tx), 0u);
 	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_AGGR(ep_tx), 0u);
@@ -1804,14 +1834,15 @@ ipa_configure_wan_endpoints(void)
 	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_STATUS(ep_tx),
 	    1u | ((uint32_t)HAKIOS_IPA_EP_MODEM_AP_RX << 1));
 
-	/* AP_MODEM_RX (EP 23): WAN downlink with QCMAP 6 KiB soft aggr + 500 us timer */
+	/* AP_MODEM_RX (EP 24 on SM8750): WAN downlink, INLINE CS_OFFLOAD=1, QMAP metadata + INC_PADDING */
 	uint32_t ep_rx = HAKIOS_IPA_EP_AP_MODEM_RX;
 	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_CFG(ep_rx),
-	    g_ipa.dl_csum ? (2u << 1) : 0u);
+	    g_ipa.dl_csum ? (1u << 1) : 0u);
 	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_HDR(ep_rx),
-	    (dl_hdr_len & 0x3Fu) | (1u << 19) | (2u << 20));
+	    (dl_hdr_len & 0x3Fu) | (1u << 6) | (1u << 7) | (1u << 19) | (2u << 20));
 	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_HDR_EXT(ep_rx),
-	    (1u << 0) | (1u << 1) | (1u << 2) | (2u << 10));
+	    (1u << 0) | (1u << 1) | (1u << 3) | (2u << 10));
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_HDR_META(ep_rx), 0x00FF0000u);
 	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_AGGR(ep_rx),
 	    1u | (6u << 2) | (6u << 5) | (5u << 12) | (1u << 23));
 	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_HOLB_EN(ep_rx), 1u);
@@ -2915,6 +2946,35 @@ hakios_ipa_init(const struct hakios_ipa_ops *ops, void *ops_ctx)
 	return 0;
 }
 
+static void
+ipa_log_hw_fail(const char *stage, int rc)
+{
+	uint32_t gsi_st = 0u, hw2 = 0u, hw4 = 0u, err_log = 0u;
+	uint32_t c0_12 = 0u, c0_14 = 0u, shm_sz = 0u, cb_fsr = 0xFFFFFFFFu;
+
+	if (g_ipa.rpmh_active || g_ipa.ops.rpmh_vote == NULL) {
+		gsi_st = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_STATUS);
+		hw2 = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_HW_PARAM_2);
+		hw4 = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_HW_PARAM_4);
+		err_log = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_ERROR_LOG);
+		c0_12 = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CH_CNTXT_0(HAKIOS_IPA_CH_AP_CMD_TX));
+		c0_14 = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CH_CNTXT_0(HAKIOS_IPA_CH_AP_LAN_RX));
+		shm_sz = ipa_rd32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_SHARED_MEM_SIZE);
+	}
+	if (g_ipa.smmu_owned && g_ipa.smmu_page > 0u &&
+	    (uint64_t)(g_ipa.smmu_pages + g_ipa.smmu_cb + 1u) * (uint64_t)g_ipa.smmu_page <=
+	    (uint64_t)HAKIOS_IPA_SMMU_SIZE) {
+		uint32_t cb_off = (g_ipa.smmu_pages + g_ipa.smmu_cb) * g_ipa.smmu_page;
+		cb_fsr = ipa_rd32(HAKIOS_IPA_SPACE_SMMU, cb_off + IPA_SMMU_CB_FSR);
+	}
+	char lbuf[256];
+	(void)snprintf(lbuf, sizeof(lbuf),
+	    "hw_start FAIL stage=%s rc=%d gsi_st=0x%x hw2=0x%x hw4=0x%x err=0x%x "
+	    "ch12=0x%x ch14=0x%x shm=0x%x cb_fsr=0x%x",
+	    stage, rc, gsi_st, hw2, hw4, err_log, c0_12, c0_14, shm_sz, cb_fsr);
+	ipa_log(lbuf);
+}
+
 int
 hakios_ipa_hw_start(void)
 {
@@ -2926,28 +2986,40 @@ hakios_ipa_hw_start(void)
 	}
 
 	int rc = 0;
+	const char *stage = "0.0_mmio";
+	char pbuf[128];
 #ifndef HAKIOS_IPA_HOST_TEST
 	if (g_ipa.ops.mmio_rd32 == xnu_mmio_rd32 && !xnu_map_mmio()) {
+		ipa_log("hw_start FAIL stage=0.0_mmio rc=12");
 		return ENOMEM;
 	}
 #endif
 
-	/* Phase 0.1: RPMh core clock ("IP0") and interconnect ("CN0"/"SH0"/"MC0") vote */
+	/* Phase 0.1: RPMh core clock ("IP0") and interconnect ("CN0"/"SN0"/"SH0"/"MC0") vote */
+	stage = "0.1_rpmh";
 	if (g_ipa.ops.rpmh_vote != NULL) {
 		rc = g_ipa.ops.rpmh_vote(g_ipa.ops_ctx, true);
 		if (rc != 0) {
+			ipa_log_hw_fail(stage, rc);
 			return rc;
 		}
 		g_ipa.rpmh_active = true;
 	}
+	ipa_log("hw_start phase 0.1 rpmh OK");
 
 	/* Phase 0.2: Apps SMMU Stage-1 CB for SID 0x4a0 (AP) and 0x4a2 (uC) + IMEM 0x14683000 */
+	stage = "0.2_smmu";
 	rc = ipa_smmu_setup();
 	if (rc != 0) {
 		goto err_fail;
 	}
+	(void)snprintf(pbuf, sizeof(pbuf),
+	    "hw_start phase 0.2 smmu OK (cb=%u smr=%u,%u)",
+	    g_ipa.smmu_cb, g_ipa.smmu_smr[0], g_ipa.smmu_smr[1]);
+	ipa_log(pbuf);
 
 	/* Phase 0.3: PAS 15 firmware load & auth (0x9B090000, <= 0xA000) */
+	stage = "0.3_pas15";
 	if (g_ipa.ops.pas_load_ipa_fws != NULL) {
 		uint32_t loaded_sz = 0u;
 		rc = g_ipa.ops.pas_load_ipa_fws(g_ipa.ops_ctx, HAKIOS_IPA_GSI_REGION_PHYS,
@@ -2957,9 +3029,13 @@ hakios_ipa_hw_start(void)
 			goto err_fail;
 		}
 		g_ipa.pas_loaded = true;
+		(void)snprintf(pbuf, sizeof(pbuf),
+		    "hw_start phase 0.3 pas15 OK (loaded=%u)", loaded_sz);
+		ipa_log(pbuf);
 	}
 
 	/* Phase 0.4: Poll GSI_STATUS.ENABLED == 1 and read HW_PARAM_2 / HW_PARAM_4 */
+	stage = "0.4_gsi_en";
 	bool gsi_en = false;
 	for (uint32_t i = 0; i < 500u; i++) {
 		if ((ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_STATUS) & 1u) != 0u) {
@@ -2976,12 +3052,17 @@ hakios_ipa_hw_start(void)
 	uint32_t hw4 = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_HW_PARAM_4);
 	g_ipa.gsi_num_ch = hw2 & 0xFFu;
 	g_ipa.gsi_num_ev = hw4 & 0xFFu;
-	if (g_ipa.gsi_num_ch < 14u || g_ipa.gsi_num_ev < 4u) {
+	if (g_ipa.gsi_num_ch < 15u || g_ipa.gsi_num_ev < 4u) {
 		rc = ENXIO;
 		goto err_fail;
 	}
+	(void)snprintf(pbuf, sizeof(pbuf),
+	    "hw_start phase 0.4 gsi_en OK (ch=%u ev=%u)",
+	    g_ipa.gsi_num_ch, g_ipa.gsi_num_ev);
+	ipa_log(pbuf);
 
 	/* Phase 1: IPA global configuration + GSI interrupt setup */
+	stage = "1_global";
 	ipa_configure_global_regs();
 	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CNTXT_TYPE_IRQ_MSK, 0u);
 	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_SRC_CH_IRQ_CLR, 0xFFFFFFFFu);
@@ -2996,8 +3077,10 @@ hakios_ipa_hw_start(void)
 	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_SRC_CH_IRQ_MSK, 0xFFFFFFFFu);
 	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_SRC_EV_IRQ_MSK, 0xFFFFFFFFu);
 	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CNTXT_TYPE_IRQ_MSK, 0x4Fu);
+	ipa_log("hw_start phase 1 global/irq OK");
 
-	/* Phase 2: Allocate command/table DMA buffers + AP_COMMAND_TX (Ch12) & AP_LAN_RX (Ch13) */
+	/* Phase 2: Allocate command/table DMA buffers + AP_COMMAND_TX (Ch12) & AP_LAN_RX (Ch14) */
+	stage = "2_dma_alloc";
 	if ((rc = ipa_dma_alloc_mapped(&g_ipa.zero_page, 4096u, 4096u)) != 0 ||
 	    (rc = ipa_dma_alloc_mapped(&g_ipa.cmd_buf, 4096u, 4096u)) != 0 ||
 	    (rc = ipa_dma_alloc_mapped(&g_ipa.flt_tbl_buf, 4096u, 4096u)) != 0 ||
@@ -3006,22 +3089,33 @@ hakios_ipa_hw_start(void)
 	        IPA_LAN_RX_SLOTS * HAKIOS_IPA_RX_BUF_SIZE, 4096u)) != 0) {
 		goto err_fail;
 	}
+	stage = "2_ch_alloc";
 	if ((rc = gsi_alloc_channel(IPA_CHAN_CMD_TX)) != 0 ||
 	    (rc = gsi_alloc_channel(IPA_CHAN_LAN_RX)) != 0) {
 		goto err_fail;
 	}
 	ipa_configure_cmd_and_lan_endpoints();
+	stage = "2_ch_start";
 	if ((rc = gsi_start_channel(IPA_CHAN_LAN_RX)) != 0 ||
 	    (rc = ipa_post_rx_pool(IPA_CHAN_LAN_RX, &g_ipa.lan_rx_pool, IPA_LAN_RX_SLOTS)) != 0 ||
 	    (rc = gsi_start_channel(IPA_CHAN_CMD_TX)) != 0) {
 		goto err_fail;
 	}
+	ipa_log("hw_start phase 2 cmd/lan chans OK");
 
 	/* Phase 3: SRAM zeroing, canaries, filter/route/header init via immediate commands */
-	if ((rc = ipa_init_sram_and_canaries()) != 0 ||
-	    (rc = ipa_init_tables_and_hdr()) != 0) {
+	stage = "3_sram";
+	if ((rc = ipa_init_sram_and_canaries()) != 0) {
 		goto err_fail;
 	}
+	stage = "3_tables";
+	if ((rc = ipa_init_tables_and_hdr()) != 0) {
+		goto err_fail;
+	}
+	(void)snprintf(pbuf, sizeof(pbuf),
+	    "hw_start phase 3 sram/tables OK (baddr=0x%x sz=0x%x)",
+	    g_ipa.sram_baddr, g_ipa.sram_size);
+	ipa_log(pbuf);
 
 	/* Phase 4a: Enable uC & TX_SUSPEND IRQs, check uC ready, advertise SMP2P clock-enabled */
 	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_IRQ_EN,
@@ -3041,6 +3135,7 @@ hakios_ipa_hw_start(void)
 	return 0;
 
 err_fail:
+	ipa_log_hw_fail(stage, rc);
 	(void)hakios_ipa_quiesce(true);
 	return rc;
 }
@@ -3223,7 +3318,7 @@ hakios_ipa_handle_ipa_irq(void)
 		ipa_check_uc_shared();
 	}
 	if ((st & HAKIOS_IPA_IRQ_BIT_TX_SUSPEND) != 0u) {
-		for (uint32_t n = 0; n < 8u; n++) {
+		for (uint32_t n = 0; n < 2u; n++) {
 			uint32_t susp = ipa_rd32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_IRQ_SUSPEND_INFO(n));
 			if (susp != 0u) {
 				ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_IRQ_SUSPEND_CLR(n), susp);
@@ -3354,9 +3449,7 @@ hakios_ipa_quiesce(bool full_shutdown)
 		g_ipa.rpmh_active = false;
 	}
 	ipa_smmu_teardown();
-#ifndef HAKIOS_IPA_HOST_TEST
-	xnu_unmap_mmio();
-#endif
+	/* Keep the 4 ml_io_map() MMIO apertures permanently cached across quiesce/restart cycles */
 	ipa_rx_lock();
 	ipa_tx_lock();
 	g_ipa.uc_ready = false;

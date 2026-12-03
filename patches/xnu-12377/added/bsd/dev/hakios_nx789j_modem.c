@@ -7788,6 +7788,7 @@ m1_ipa_rpmh_vote(__unused void *opaque, bool enable)
 		/* Drop ONLY HAKIOS_RPMH_CLIENT_IPA (5u); Wi-Fi/ADSP/GPU/Modem slots untouched */
 		(void)hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IPA, "MC0", 0U, 0U, false);
 		(void)hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IPA, "SH0", 0U, 0U, false);
+		(void)hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IPA, "SN0", 0U, 0U, false);
 		(void)hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IPA, "CN0", 0U, 0U, false);
 		(void)hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IPA, "IP0", 0U, 0U, false);
 		say("mpss-ipa:  RPMh BCM dropped (IPA client slot %u; other clients preserved)\n",
@@ -7797,12 +7798,16 @@ m1_ipa_rpmh_vote(__unused void *opaque, bool enable)
 
 	uint32_t ip0 = hakios_rpmh_bcm_kbps("IP0", HAKIOS_IPA_CORE_CLK_HZ / 1000ULL, 0U);
 	uint32_t cn0 = hakios_rpmh_bcm_kbps("CN0", HAKIOS_IPA_BW_CFG_PEAK_KBPS, 0U);
+	uint32_t sn_x = hakios_rpmh_bcm_kbps("SN0", HAKIOS_IPA_BW_MEM_AVG_KBPS, 0U);
+	uint32_t sn_y = hakios_rpmh_bcm_kbps("SN0", HAKIOS_IPA_BW_MEM_PEAK_KBPS, 0U);
 	uint32_t sh_x = hakios_rpmh_bcm_kbps("SH0", HAKIOS_IPA_BW_MEM_AVG_KBPS, 0U);
 	uint32_t sh_y = hakios_rpmh_bcm_kbps("SH0", HAKIOS_IPA_BW_MEM_PEAK_KBPS, 0U);
 	uint32_t mc_x = hakios_rpmh_bcm_kbps("MC0", HAKIOS_IPA_BW_MEM_AVG_KBPS, 0U);
 	uint32_t mc_y = hakios_rpmh_bcm_kbps("MC0", HAKIOS_IPA_BW_MEM_PEAK_KBPS, 0U);
 	if (ip0 == 0U) ip0 = 120U;
 	if (cn0 == 0U) cn0 = 0x100U;
+	if (sn_x == 0U) sn_x = 0x200U;
+	if (sn_y == 0U) sn_y = 0x400U;
 	if (sh_x == 0U) sh_x = 0x200U;
 	if (sh_y == 0U) sh_y = 0x400U;
 	if (mc_x == 0U) mc_x = 0x200U;
@@ -7810,15 +7815,18 @@ m1_ipa_rpmh_vote(__unused void *opaque, bool enable)
 
 	bool ok_ip0 = hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IPA, "IP0", ip0, ip0, false);
 	bool ok_cn0 = hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IPA, "CN0", cn0, cn0, false);
+	bool ok_sn0 = hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IPA, "SN0", sn_x, sn_y, false);
 	bool ok_sh0 = hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IPA, "SH0", sh_x, sh_y, false);
 	bool ok_mc0 = hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IPA, "MC0", mc_x, mc_y, false);
-	say("mpss-ipa:  RPMh BCM voted (slot=%u): IP0=%u(%u) CN0=%u(%u) SH0=%u(%u/%u) MC0=%u(%u/%u)\n",
+	say("mpss-ipa:  RPMh BCM voted (slot=%u): IP0=%u(%u) CN0=%u(%u) SN0=%u(%u/%u) SH0=%u(%u/%u) MC0=%u(%u/%u)\n",
 	    HAKIOS_RPMH_CLIENT_IPA,
 	    ok_ip0 ? 1U : 0U, ip0, ok_cn0 ? 1U : 0U, cn0,
-	    ok_sh0 ? 1U : 0U, sh_x, sh_y, ok_mc0 ? 1U : 0U, mc_x, mc_y);
+	    ok_sn0 ? 1U : 0U, sn_x, sn_y, ok_sh0 ? 1U : 0U, sh_x, sh_y,
+	    ok_mc0 ? 1U : 0U, mc_x, mc_y);
 	if (!ok_ip0 || !ok_cn0) {
 		(void)hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IPA, "MC0", 0U, 0U, false);
 		(void)hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IPA, "SH0", 0U, 0U, false);
+		(void)hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IPA, "SN0", 0U, 0U, false);
 		(void)hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IPA, "CN0", 0U, 0U, false);
 		(void)hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IPA, "IP0", 0U, 0U, false);
 		return EIO;

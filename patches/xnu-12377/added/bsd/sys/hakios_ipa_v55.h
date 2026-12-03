@@ -21,7 +21,7 @@ extern "C" {
 
 #define HAKIOS_IPA_HW_VER_5_5           0x18u
 #define HAKIOS_IPA_EE_AP                0u
-#define HAKIOS_IPA_EE_MODEM             3u
+#define HAKIOS_IPA_EE_MODEM             1u
 
 /* Physical MMIO apertures */
 #define HAKIOS_IPA_GSI_PHYS             0x03E04000ULL
@@ -162,7 +162,9 @@ extern "C" {
 #define HAKIOS_GSI_REG_EV_SCRATCH_1(e)          (0x1C04Cu + 0x80u * (e))
 
 #define HAKIOS_GSI_REG_CH_DOORBELL_0(c)         (0x24000u + 0x08u * (c))
+#define HAKIOS_GSI_REG_CH_DOORBELL_1(c)         (0x24004u + 0x08u * (c))
 #define HAKIOS_GSI_REG_EV_DOORBELL_0(e)         (0x24800u + 0x08u * (e))
+#define HAKIOS_GSI_REG_EV_DOORBELL_1(e)         (0x24804u + 0x08u * (e))
 
 #define HAKIOS_GSI_REG_STATUS                   0x25000u
 #define HAKIOS_GSI_REG_CH_CMD                   0x25008u
@@ -228,18 +230,18 @@ extern "C" {
 #define HAKIOS_GSI_EVT_CODE_OVERFLOW            0x2u
 #define HAKIOS_GSI_EVT_CODE_EOB                 0x4u
 
-/* IPA v5.5 cellular endpoint & GSI channel assignments */
+/* IPA v5.5 SM8750 cellular endpoint & GSI channel assignments */
 #define HAKIOS_IPA_EP_AP_CMD_TX                 14u
 #define HAKIOS_IPA_CH_AP_CMD_TX                 12u
-#define HAKIOS_IPA_EP_AP_LAN_RX                 16u
-#define HAKIOS_IPA_CH_AP_LAN_RX                 13u
+#define HAKIOS_IPA_EP_AP_LAN_RX                 17u
+#define HAKIOS_IPA_CH_AP_LAN_RX                 14u
 #define HAKIOS_IPA_EP_AP_MODEM_TX               2u
 #define HAKIOS_IPA_CH_AP_MODEM_TX               11u
-#define HAKIOS_IPA_EP_AP_MODEM_RX               23u
+#define HAKIOS_IPA_EP_AP_MODEM_RX               24u
 #define HAKIOS_IPA_CH_AP_MODEM_RX               1u
 #define HAKIOS_IPA_EP_MODEM_AP_TX               12u
 #define HAKIOS_IPA_CH_MODEM_AP_TX               0u
-#define HAKIOS_IPA_EP_MODEM_AP_RX               21u
+#define HAKIOS_IPA_EP_MODEM_AP_RX               22u
 #define HAKIOS_IPA_CH_MODEM_AP_RX               7u
 #define HAKIOS_IPA_EP_MODEM_DL_NLO_TX           15u
 #define HAKIOS_IPA_CH_MODEM_DL_NLO_TX           2u
