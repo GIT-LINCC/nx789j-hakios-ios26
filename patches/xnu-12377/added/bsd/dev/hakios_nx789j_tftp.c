@@ -734,9 +734,10 @@ tftp_flush_pending_ctrl(struct hakios_tftp_server *srv, struct hakios_tftp_sessi
 		s->last_activity_ms = tftp_now(srv);
 		if (s->writing && s->wrq_finishing) {
 			srv->stats.wrq_done++;
-			tftp_logf(srv, "mpss-tftp: WRQ done \"%s\" (%u B)\n",
-			    s->file != NULL ? s->file->name : "?",
-			    s->file != NULL ? s->file->size : 0U);
+			if (s->file != NULL) {
+				tftp_logf(srv, "mpss-tftp: WRQ done \"%s\" (%u B)\n",
+				    s->file->name, s->file->size);
+			}
 			tftp_session_release(s);
 		}
 		return true;
@@ -871,6 +872,7 @@ struct tftp_parsed_opts {
 	bool     wsize_is_rfc7440;
 	bool     has_rsize;
 	bool     has_seek;
+	bool     has_unlink;
 	uint32_t blksize;
 	uint32_t timeout;
 	uint32_t timeoutms;
@@ -878,6 +880,7 @@ struct tftp_parsed_opts {
 	uint32_t wsize;
 	uint32_t rsize;
 	uint32_t seek;
+	uint32_t unlink_val;
 };
 
 static bool
@@ -974,6 +977,18 @@ tftp_parse_options(const uint8_t *at, const uint8_t *end, struct tftp_parsed_opt
 			o->has_seek = true;
 			o->seek = num;
 			o->any_known = true;
+		} else if (tftp_str_eq_ci(opt_name, "unlink")) {
+			/*
+			 * Qualcomm RFS rfs_unlink() sends WRQ with option "unlink" (value "0"
+			 * on SM8450/SM8750 MPSS; option presence itself requests file deletion
+			 * and completes on OACK with no DATA phase — matches tqftpserv #15).
+			 */
+			if (!tftp_parse_u32(opt_val, &num)) {
+				return false;
+			}
+			o->has_unlink = true;
+			o->unlink_val = num;
+			o->any_known = true;
 		}
 		/* Unknown options are ignored per RFC 2347 */
 	}
@@ -1021,6 +1036,23 @@ tftp_ram_lookup(struct hakios_tftp_server *srv, const char *name, bool create)
 	free_slot->readonly = false;
 	tftp_strlcpy(free_slot->name, name, sizeof(free_slot->name));
 	return free_slot;
+}
+
+static void
+tftp_ram_unlink(struct hakios_tftp_server *srv, struct hakios_tftp_file *f)
+{
+	if (f == NULL || !f->used || f->readonly) {
+		return;
+	}
+	if (f->data != NULL && f->cap > 0U) {
+		if (srv->ram_total_cap >= f->cap) {
+			srv->ram_total_cap -= f->cap;
+		} else {
+			srv->ram_total_cap = 0U;
+		}
+		tftp_free(f->data, f->cap);
+	}
+	memset(f, 0, sizeof(*f));
 }
 
 static bool
@@ -1245,6 +1277,72 @@ tftp_handle_rq(struct hakios_tftp_server *srv, uint16_t opcode, uint32_t local_p
 	bool is_rw = (strncmp(name, "/readwrite/", 11) == 0 && name[11] != '\0');
 	bool is_ro = (strncmp(name, "/readonly/firmware/", 19) == 0 && name[19] != '\0');
 	struct hakios_tftp_file *file = NULL;
+
+	/* Qualcomm RFS rfs_unlink(): WRQ with "unlink" option deletes RAM file & finishes on OACK */
+	if (o.has_unlink) {
+		if (opcode != HAKIOS_TFTP_OP_WRQ) {
+			tftp_queue_error(srv, local_port, node, port, HAKIOS_TFTP_ERR_BAD_OPT, "unlink on rrq");
+			return;
+		}
+		if (!is_rw) {
+			srv->stats.rejected_path_cnt++;
+			tftp_logf(srv, "mpss-tftp: UNLINK rejected non-rw path \"%s\"\n", clean_name);
+			tftp_queue_error(srv, local_port, node, port, HAKIOS_TFTP_ERR_ACCESS, "read-only path");
+			return;
+		}
+		file = tftp_ram_lookup(srv, name, false);
+		if (file == NULL) {
+			tftp_logf(srv, "mpss-tftp: UNLINK \"%s\" -> not found (ram)\n", clean_name);
+			tftp_queue_error(srv, local_port, node, port, HAKIOS_TFTP_ERR_NOT_FOUND, "file not found");
+			return;
+		}
+		if (file->refcnt > 0U) {
+			tftp_queue_error(srv, local_port, node, port, HAKIOS_TFTP_ERR_ACCESS, "file busy");
+			return;
+		}
+		uint32_t prev_sz = file->size;
+		tftp_ram_unlink(srv, file);
+		tftp_logf(srv, "mpss-tftp: UNLINK \"%s\" (ram, %u B) p=0x%x<-%u:%u -> OK\n",
+		    clean_name, prev_sz, local_port, node, port);
+
+		struct hakios_tftp_session *us = tftp_alloc_session(srv, local_port, node, port);
+		us->writing = true;
+		us->wrq_finishing = true;
+		us->file = NULL;
+		uint32_t upos = 2U;
+		us->pending_ctrl[0] = 0U;
+		us->pending_ctrl[1] = HAKIOS_TFTP_OP_OACK;
+		bool uok = true;
+		if (uok && o.has_blksize) {
+			uint32_t b = o.blksize > HAKIOS_TFTP_MAX_BLKSIZE ? HAKIOS_TFTP_MAX_BLKSIZE : o.blksize;
+			uok = tftp_oack_append(us->pending_ctrl, sizeof(us->pending_ctrl), &upos, "blksize", b);
+		}
+		if (uok && o.has_timeout) {
+			uint32_t tv = o.timeout < 1U ? 1U : (o.timeout > 255U ? 255U : o.timeout);
+			uok = tftp_oack_append(us->pending_ctrl, sizeof(us->pending_ctrl), &upos, "timeout", tv);
+		}
+		if (uok && o.has_timeoutms) {
+			uint32_t tv = o.timeoutms < 1U ? 1U : (o.timeoutms > 60000U ? 60000U : o.timeoutms);
+			uok = tftp_oack_append(us->pending_ctrl, sizeof(us->pending_ctrl), &upos, "timeoutms", tv);
+		}
+		if (uok && o.has_wsize) {
+			uint32_t ws = o.wsize > HAKIOS_TFTP_MAX_WSIZE ? HAKIOS_TFTP_MAX_WSIZE : o.wsize;
+			uok = tftp_oack_append(us->pending_ctrl, sizeof(us->pending_ctrl), &upos,
+			    o.wsize_is_rfc7440 ? "windowsize" : "wsize", ws);
+		}
+		if (uok) {
+			uok = tftp_oack_append(us->pending_ctrl, sizeof(us->pending_ctrl), &upos, "unlink", o.unlink_val);
+		}
+		if (!uok) {
+			tftp_session_release(us);
+			tftp_queue_error(srv, local_port, node, port, HAKIOS_TFTP_ERR_BAD_OPT, "oack overflow");
+			return;
+		}
+		us->pending_ctrl_len = upos;
+		us->ctrl_pending = true;
+		(void)tftp_flush_pending_ctrl(srv, us);
+		return;
+	}
 
 	if (is_rw) {
 		if (opcode == HAKIOS_TFTP_OP_WRQ) {

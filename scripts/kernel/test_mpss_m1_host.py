@@ -64,13 +64,15 @@ import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-XNU_BASE = Path("/root/hakios-nx789j")
+XNU_BASE = Path(os.environ.get("HAKIOS_XNU_BASE", "/root/hakios-nx789j"))
 
 TFTP_H = REPO / "patches/xnu-12377/added/bsd/sys/hakios_nx789j_tftp.h"
 TFTP_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_nx789j_tftp.c"
 MODEM_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_nx789j_modem.c"
 EFS_H = REPO / "patches/xnu-12377/added/bsd/sys/hakios_bb_efs.h"
 EFS_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_bb_efs.c"
+QMUX_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_bb_qmux.c"
+BB_CPP = REPO / "patches/xnu-12377/added/iokit/Kernel/HakiosBaseband.cpp"
 GPS_PATCH = REPO / "patches/xnu-12377/gps-hook-t116.patch"
 THIS_PY = Path(__file__).resolve()
 
@@ -707,11 +709,143 @@ test_tftp_server(void)
 	assert(env->tx_cnt == 1U && be16(env->tx[0].data) == HAKIOS_TFTP_OP_ERROR &&
 	    be16(env->tx[0].data + 2U) == HAKIOS_TFTP_ERR_DISK_FULL);
 
+	/* 3g. Real-silicon mcfg.tmp 5-step RFS sequence + overwrite + Qualcomm WRQ "unlink"="0" */
+	{
+		/* Start with clean session table so idle reap assertions strictly measure 3g/3h */
+		hakios_tftp_reset_sessions(srv);
+		/* Step 1: RRQ stat on absent file -> NOT_FOUND */
+		const char *rfs_opts[] = { "blksize", "512", "timeoutms", "1000", "wsize", "4", "tsize", "0" };
+		env->tx_cnt = 0U;
+		rql = build_rq(rq, HAKIOS_TFTP_OP_RRQ, "/readwrite/mcfg.tmp", rfs_opts, 8U);
+		hakios_tftp_rx(srv, 0x4020U, 0U, 5300U, rq, rql);
+		assert(env->tx_cnt == 1U && be16(env->tx[0].data) == HAKIOS_TFTP_OP_ERROR &&
+		    be16(env->tx[0].data + 2U) == HAKIOS_TFTP_ERR_NOT_FOUND);
+
+		/* Step 2: WRQ 0B (create empty mcfg.tmp) */
+		uint32_t wrq_done_base = srv->stats.wrq_done;
+		const char *rfs_wopts[] = { "blksize", "512", "timeoutms", "1000", "wsize", "4" };
+		env->tx_cnt = 0U;
+		rql = build_rq(rq, HAKIOS_TFTP_OP_WRQ, "/readwrite/mcfg.tmp", rfs_wopts, 6U);
+		hakios_tftp_rx(srv, 0x4020U, 0U, 5301U, rq, rql);
+		assert(env->tx_cnt == 1U && be16(env->tx[0].data) == HAKIOS_TFTP_OP_OACK);
+		uint8_t d0[4] = { 0U, HAKIOS_TFTP_OP_DATA, 0U, 1U };
+		env->tx_cnt = 0U;
+		hakios_tftp_rx(srv, 0x4020U, 0U, 5301U, d0, sizeof(d0));
+		assert(env->tx_cnt == 1U && be16(env->tx[0].data) == HAKIOS_TFTP_OP_ACK &&
+		    srv->stats.wrq_done == wrq_done_base + 1U);
+
+		/* Step 3a: WRQ overwrite existing 0B -> 5B, then overwrite existing 5B -> 1B (truncation check) */
+		env->tx_cnt = 0U;
+		rql = build_rq(rq, HAKIOS_TFTP_OP_WRQ, "/readwrite/mcfg.tmp", rfs_wopts, 6U);
+		hakios_tftp_rx(srv, 0x4020U, 0U, 5302U, rq, rql);
+		assert(env->tx_cnt == 1U && be16(env->tx[0].data) == HAKIOS_TFTP_OP_OACK);
+		uint8_t d5[9] = { 0U, HAKIOS_TFTP_OP_DATA, 0U, 1U, 'H', 'E', 'L', 'L', 'O' };
+		env->tx_cnt = 0U;
+		hakios_tftp_rx(srv, 0x4020U, 0U, 5302U, d5, sizeof(d5));
+		assert(env->tx_cnt == 1U && be16(env->tx[0].data) == HAKIOS_TFTP_OP_ACK);
+
+		env->tx_cnt = 0U;
+		rql = build_rq(rq, HAKIOS_TFTP_OP_WRQ, "/readwrite/mcfg.tmp", rfs_wopts, 6U);
+		hakios_tftp_rx(srv, 0x4020U, 0U, 5303U, rq, rql);
+		assert(env->tx_cnt == 1U && be16(env->tx[0].data) == HAKIOS_TFTP_OP_OACK);
+		uint8_t d1[5] = { 0U, HAKIOS_TFTP_OP_DATA, 0U, 1U, 0x42U };
+		env->tx_cnt = 0U;
+		hakios_tftp_rx(srv, 0x4020U, 0U, 5303U, d1, sizeof(d1));
+		assert(env->tx_cnt == 1U && be16(env->tx[0].data) == HAKIOS_TFTP_OP_ACK);
+
+		/* Step 4: RRQ stat (tsize=0) -> OACK reports tsize=1 -> peer cancels with ERROR 9 */
+		env->tx_cnt = 0U;
+		rql = build_rq(rq, HAKIOS_TFTP_OP_RRQ, "/readwrite/mcfg.tmp", rfs_opts, 8U);
+		hakios_tftp_rx(srv, 0x4020U, 0U, 5304U, rq, rql);
+		assert(env->tx_cnt == 1U && be16(env->tx[0].data) == HAKIOS_TFTP_OP_OACK);
+		{
+			bool saw_ts1 = false;
+			for (uint32_t i = 2U; i + 7U <= env->tx[0].len; i++) {
+				if (memcmp(env->tx[0].data + i, "tsize\0" "1", 7U) == 0) {
+					saw_ts1 = true;
+				}
+			}
+			assert(saw_ts1);
+		}
+		uint8_t err9[5] = { 0U, HAKIOS_TFTP_OP_ERROR, 0U, 9U, 0U };
+		hakios_tftp_rx(srv, 0x4020U, 0U, 5304U, err9, sizeof(err9));
+
+		/* Step 5: Qualcomm rfs_unlink(): WRQ with option "unlink"="0" -> OACK + immediate close + RAM freed */
+		uint32_t cap_before = srv->ram_total_cap;
+		uint32_t reaps_before = srv->stats.timeout_reaps;
+		uint32_t done_before = srv->stats.wrq_done;
+		const char *unlink_opts[] = { "blksize", "512", "timeoutms", "1000", "wsize", "4", "unlink", "0" };
+		env->tx_cnt = 0U;
+		rql = build_rq(rq, HAKIOS_TFTP_OP_WRQ, "/readwrite/mcfg.tmp", unlink_opts, 8U);
+		hakios_tftp_rx(srv, 0x4020U, 0U, 5305U, rq, rql);
+		assert(env->tx_cnt == 1U && be16(env->tx[0].data) == HAKIOS_TFTP_OP_OACK);
+		{
+			bool saw_unlink = false;
+			for (uint32_t i = 2U; i + 8U <= env->tx[0].len; i++) {
+				if (memcmp(env->tx[0].data + i, "unlink\0" "0", 8U) == 0) {
+					saw_unlink = true;
+				}
+			}
+			assert(saw_unlink);
+		}
+		assert(srv->stats.wrq_done == done_before + 1U);
+		assert(srv->ram_total_cap < cap_before);
+		for (unsigned si = 0U; si < HAKIOS_TFTP_MAX_SESSIONS; si++) {
+			assert(!srv->sessions[si].active);
+		}
+		/* Ensure ZERO dangling sessions: advance clock 30s and verify 0 new timeout reaps! */
+		env->clock_ms += 2ULL * HAKIOS_TFTP_SESSION_TIMEOUT_MS;
+		assert(!hakios_tftp_poll(srv));
+		assert(srv->stats.timeout_reaps == reaps_before);
+		/* Subsequent RRQ and second UNLINK both return NOT_FOUND */
+		env->tx_cnt = 0U;
+		rql = build_rq(rq, HAKIOS_TFTP_OP_RRQ, "/readwrite/mcfg.tmp", rfs_opts, 8U);
+		hakios_tftp_rx(srv, 0x4020U, 0U, 5306U, rq, rql);
+		assert(env->tx_cnt == 1U && be16(env->tx[0].data) == HAKIOS_TFTP_OP_ERROR &&
+		    be16(env->tx[0].data + 2U) == HAKIOS_TFTP_ERR_NOT_FOUND);
+		env->tx_cnt = 0U;
+		rql = build_rq(rq, HAKIOS_TFTP_OP_WRQ, "/readwrite/mcfg.tmp", unlink_opts, 8U);
+		hakios_tftp_rx(srv, 0x4020U, 0U, 5307U, rq, rql);
+		assert(env->tx_cnt == 1U && be16(env->tx[0].data) == HAKIOS_TFTP_OP_ERROR &&
+		    be16(env->tx[0].data + 2U) == HAKIOS_TFTP_ERR_NOT_FOUND);
+
+		/* 3h. Unlink edge cases: EAGAIN retry on OACK + unlink on RRQ/RO rejected */
+		const char *unlink_v1[] = { "unlink", "1" };
+		env->tx_cnt = 0U;
+		rql = build_rq(rq, HAKIOS_TFTP_OP_WRQ, "/readwrite/mcfg2.tmp", rfs_wopts, 6U);
+		hakios_tftp_rx(srv, 0x4020U, 0U, 5308U, rq, rql);
+		hakios_tftp_rx(srv, 0x4020U, 0U, 5308U, d5, sizeof(d5));
+		env->tx_cnt = 0U;
+		env->eagain_countdown = 2U;
+		rql = build_rq(rq, HAKIOS_TFTP_OP_WRQ, "/readwrite/mcfg2.tmp", unlink_v1, 2U);
+		hakios_tftp_rx(srv, 0x4020U, 0U, 5309U, rq, rql);
+		assert(env->tx_cnt == 0U && hakios_tftp_has_pending(srv));
+		assert(hakios_tftp_poll(srv));
+		assert(!hakios_tftp_poll(srv));
+		assert(env->tx_cnt == 1U && be16(env->tx[0].data) == HAKIOS_TFTP_OP_OACK);
+		reaps_before = srv->stats.timeout_reaps;
+		env->clock_ms += 2ULL * HAKIOS_TFTP_SESSION_TIMEOUT_MS;
+		assert(!hakios_tftp_poll(srv));
+		assert(srv->stats.timeout_reaps == reaps_before);
+
+		env->tx_cnt = 0U;
+		rql = build_rq(rq, HAKIOS_TFTP_OP_RRQ, "/readwrite/server_check.txt", unlink_opts, 8U);
+		hakios_tftp_rx(srv, 0x4020U, 0U, 5310U, rq, rql);
+		assert(env->tx_cnt == 1U && be16(env->tx[0].data) == HAKIOS_TFTP_OP_ERROR &&
+		    be16(env->tx[0].data + 2U) == HAKIOS_TFTP_ERR_BAD_OPT);
+
+		env->tx_cnt = 0U;
+		rql = build_rq(rq, HAKIOS_TFTP_OP_WRQ, "/readonly/firmware/image/empty.bin", unlink_opts, 8U);
+		hakios_tftp_rx(srv, 0x4020U, 0U, 5311U, rq, rql);
+		assert(env->tx_cnt == 1U && be16(env->tx[0].data) == HAKIOS_TFTP_OP_ERROR &&
+		    be16(env->tx[0].data + 2U) == HAKIOS_TFTP_ERR_ACCESS);
+	}
+
 	hakios_tftp_fini(srv);
 	hakios_fat16_fini(&env->fat);
 	free(srv);
 	free(env);
-	printf("  [PASS] TFTP RFC 1350/2347/2348/2349/7440 + rsize/seek + EAGAIN resume + RO pin safety + caps\n");
+	printf("  [PASS] TFTP RFC 1350/2347/2348/2349/7440 + rsize/seek + unlink + EAGAIN resume + RO pin safety + caps\n");
 }
 
 /* ==========================================================================
@@ -1166,10 +1300,17 @@ def check_static_invariants() -> None:
         code = strip_comments(txt)
         assert "redwood_ufs_write" not in code, f"{name}: forbidden UFS write reference!"
         assert "annibale" not in txt.lower(), f"{name}: forbidden reference identifier!"
-        # Zero QMI_DMS_SET_OPERATING_MODE (0x002E) or GET_IDS (0x0025)
-        assert "SET_OPERATING_MODE" not in code, f"{name}: forbidden DMS SET_OPERATING_MODE!"
-        assert "0x002EU" not in code and "0x002e" not in code, f"{name}: forbidden 0x002E DMS write!"
         assert "QMI_DMS_GET_IDS" not in code, f"{name}: forbidden DMS GET_IDS!"
+        if name != "modem.c":
+            assert "SET_OPERATING_MODE" not in code, f"{name}: forbidden DMS SET_OPERATING_MODE!"
+            assert "0x002EU" not in code and "0x002e" not in code, f"{name}: forbidden 0x002E!"
+
+    # 1b. In modem.c, QMI_DMS_SET_OP_MODE is strictly gated on mode==6 && !bb_bridge && bb_dms_online==1 && hakios_bb_efs_ready()
+    modem_code = strip_comments(modem_c_txt)
+    assert "uint32_t dms_online = 0U;" in modem_code, "bb_dms_online must default to 0!"
+    assert "mpss_m2_dms_online_eval(" in modem_code, "QMI_DMS_SET_OP_MODE must go through mpss_m2_dms_online_eval!"
+    assert "ctx->efs_ready && hakios_bb_efs_ready()" in modem_code, "bb_dms_online must require live EFS RAM shadow!"
+    assert "hakios_bb_bridge_start()" in modem_code, "hakios_nx789j_modem_init must start M3 bridge before launchd!"
 
     # 2. TFTP strictly whitelists modem_b / modem_a for FAT16 reads
     assert 'strcmp(part, "modem_b") != 0 && strcmp(part, "modem_a") != 0' in tftp_c_txt
@@ -1280,7 +1421,7 @@ def check_xnu_shadow_compile() -> None:
                 pass
             elif a == "-w":
                 cmd.extend(["-Wall", "-Wextra", "-Wformat=2", "-Werror", "-Wframe-larger-than=2048", "-fno-lto"])
-            elif a == "-I" and i + 1 < len(orig_args) and orig_args[i + 1] == "/root/hakios-nx789j/xnu-12377/bsd":
+            elif a == "-I" and i + 1 < len(orig_args) and orig_args[i + 1].endswith("/xnu-12377/bsd"):
                 cmd.extend([
                     "-I", str(REPO / "patches/xnu-12377/added/bsd/dev"),
                     "-I", str(REPO / "patches/xnu-12377/added/bsd"),
@@ -1348,19 +1489,77 @@ def check_xnu_shadow_compile() -> None:
                 efs_def = defined_syms(efs_o)
                 print(f"  INFO: also linked symbol check against sibling hakios_bb_efs.o ({len(efs_def)} defined syms)")
 
+        m3_def: set[str] = set()
+        m3_u: set[str] = set()
+        if QMUX_C.is_file():
+            qmux_o = td_p / "hakios_bb_qmux.o"
+            q_res = subprocess.run(build_cmd(QMUX_C, qmux_o, syntax_only=False), cwd=cwd, capture_output=True, text=True)
+            assert q_res.returncode == 0 and qmux_o.is_file(), f"sibling hakios_bb_qmux.c failed:\n{q_res.stderr}"
+            m3_def |= defined_syms(qmux_o)
+            m3_u |= undef_syms(qmux_o)
+        cpp_json = XNU_BASE / "xnu-12377/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/RedwoodBattery.cpo.json"
+        if BB_CPP.is_file() and cpp_json.is_file():
+            c_ent = json.loads(cpp_json.read_text(encoding="utf-8").strip().rstrip(","))
+            c_args = c_ent["arguments"]
+            c_cwd = c_ent["directory"]
+            bb_cpo = td_p / "HakiosBaseband.cpo"
+            pcmd: list[str] = []
+            j = 0
+            added_inc = False
+            while j < len(c_args):
+                a = c_args[j]
+                if a == "-o" and j + 1 < len(c_args):
+                    pcmd.extend(["-o", str(bb_cpo)])
+                    j += 1
+                elif a == "-MF" and j + 1 < len(c_args):
+                    j += 1
+                elif a in ("-MMD", "-MD", "-MP") or a.startswith("--ld-path=") or a.startswith("-flto"):
+                    pass
+                elif a.endswith("RedwoodBattery.cpp"):
+                    pcmd.append(str(BB_CPP))
+                elif a == "-w":
+                    pcmd.extend(["-Wall", "-Wextra", "-Werror", "-Wframe-larger-than=2048", "-fno-lto"])
+                elif a == "-I" and j + 1 < len(c_args) and not added_inc and (
+                    c_args[j + 1].endswith("/xnu-12377/bsd") or c_args[j + 1].endswith("/xnu-12377/iokit")
+                ):
+                    pcmd.extend([
+                        "-I", str(REPO / "patches/xnu-12377/added/bsd"),
+                        "-I", str(REPO / "patches/xnu-12377/added/iokit/Kernel"),
+                        "-I", c_args[j + 1],
+                    ])
+                    added_inc = True
+                    j += 1
+                else:
+                    pcmd.append(a)
+                j += 1
+            if not added_inc:
+                pcmd.extend(["-I", str(REPO / "patches/xnu-12377/added/bsd")])
+            if "-fno-lto" not in pcmd:
+                pcmd.append("-fno-lto")
+            b_res = subprocess.run(pcmd, cwd=c_cwd, capture_output=True, text=True)
+            assert b_res.returncode == 0 and bb_cpo.is_file(), f"sibling HakiosBaseband.cpp failed:\n{b_res.stderr}"
+            m3_def |= defined_syms(bb_cpo)
+            m3_u |= undef_syms(bb_cpo)
+            print(f"  INFO: 4-object joint check includes hakios_bb_qmux.o + HakiosBaseband.cpo ({len(m3_def)} defined syms)")
+
         allowed_new_efs = {
             "_hakios_bb_efs_load", "_hakios_bb_efs_ready", "_hakios_bb_efs_size",
             "_hakios_bb_efs_read", "_hakios_bb_efs_write", "_hakios_bb_efs_verify",
         }
         if mk_syms:
-            known = mk_syms | tftp_def | efs_def
+            known = mk_syms | tftp_def | defined_syms(modem_o) | efs_def | m3_def
             if not efs_def:
                 known |= allowed_new_efs
             miss_t = sorted(s for s in tftp_u if s not in known)
             miss_m = sorted(s for s in modem_u if s not in known)
+            miss_3 = sorted(s for s in m3_u if s not in known)
             assert not miss_t, f"unresolved symbols in hakios_nx789j_tftp.o: {miss_t}"
             assert not miss_m, f"unresolved symbols in hakios_nx789j_modem.o: {miss_m}"
-            print(f"  PASS: 100% symbol closure verified (tftp_u={len(tftp_u)}, modem_u={len(modem_u)}, efs_h={'REAL' if EFS_H.is_file() else 'FALLBACK'})")
+            assert not miss_3, f"unresolved symbols in M3 bridge objects: {miss_3}"
+            print(
+                f"  PASS: 100% 4-object joint symbol closure verified "
+                f"(tftp_u={len(tftp_u)}, modem_u={len(modem_u)}, m3_u={len(m3_u)}, efs_h={'REAL' if EFS_H.is_file() else 'FALLBACK'})"
+            )
 
 
 def print_digests() -> None:

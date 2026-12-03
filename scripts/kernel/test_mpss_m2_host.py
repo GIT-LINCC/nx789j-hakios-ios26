@@ -47,12 +47,14 @@ import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-XNU_BASE = Path("/root/hakios-nx789j")
+XNU_BASE = Path(os.environ.get("HAKIOS_XNU_BASE", "/root/hakios-nx789j"))
 XNU_OBJ = XNU_BASE / "xnu-12377/BUILD/obj/DEVELOPMENT_ARM64_BCM2837"
 
 MODEM_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_nx789j_modem.c"
 TFTP_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_nx789j_tftp.c"
 EFS_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_bb_efs.c"
+QMUX_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_bb_qmux.c"
+BB_CPP = REPO / "patches/xnu-12377/added/iokit/Kernel/HakiosBaseband.cpp"
 GPS_PATCH = REPO / "patches/xnu-12377/gps-hook-t116.patch"
 THIS_PY = Path(__file__).resolve()
 
@@ -607,6 +609,10 @@ test_m2_summary_privacy_and_format(void)
 	struct mpss_m2_state m2;
 	memset(&m2, 0, sizeof(m2));
 	m2.active = true;
+	m2.bb_bridge_active = false;
+	m2.dms_online_enabled = false;
+	m2.dms_online_attempted = false;
+	m2.dms_online_rc = -1;
 	make_prov_allow_state(&m2.uim);
 	m2.uim.last_prov_decision = M2_PROV_DENY_DISABLED;
 	m2.uim.prov_enabled = false;
@@ -637,7 +643,7 @@ test_m2_summary_privacy_and_format(void)
 
 	char buf[640];
 	mpss_m2_format_summary(&m2, buf, sizeof(buf));
-	assert(strstr(buf, "active=1 prov_en=0") != NULL);
+	assert(strstr(buf, "active=1 prov_en=0 dms_on=0/0/-1 bb=0") != NULL);
 	assert(strstr(buf, "rat=NR5G-NSA") != NULL);
 	assert(strstr(buf, "plmn=460-00") != NULL);
 	assert(strstr(buf, "lte=-93/-9/-0.5") != NULL);
@@ -645,7 +651,82 @@ test_m2_summary_privacy_and_format(void)
 	/* Privacy invariant: AID hex must NEVER appear in formatted output */
 	assert(strstr(buf, "a0000000") == NULL && strstr(buf, "A0000000") == NULL);
 
-	printf("  [PASS] hw.nx789j_mpss_m2 pure-integer formatting & privacy hygiene (%zu B)\n", strlen(buf));
+	/* Verify dms_on=1/1/0 and bb=1 formatting */
+	m2.dms_online_enabled = true;
+	m2.dms_online_attempted = true;
+	m2.dms_online_rc = 0;
+	m2.bb_bridge_active = true;
+	mpss_m2_format_summary(&m2, buf, sizeof(buf));
+	assert(strstr(buf, "dms_on=1/1/0 bb=1") != NULL);
+
+	printf("  [PASS] hw.nx789j_mpss_m2 pure-integer formatting (incl. dms_on/bb) & privacy hygiene (%zu B)\n", strlen(buf));
+}
+
+/* ==========================================================================
+ * Suite E: bb_dms_online=0|1 7-Branch Safety Matrix + Wire + M3 Bridge Routing
+ * ========================================================================== */
+static void
+test_dms_online_and_bridge_gates(void)
+{
+	/* E1. Mode guard: mpss_probe=1..5 and 7 MUST NEVER send DMS SET_OPERATING_MODE */
+	uint32_t bad_modes[] = { 0U, 1U, 2U, 3U, 4U, 5U, 7U };
+	for (unsigned i = 0U; i < sizeof(bad_modes) / sizeof(bad_modes[0]); i++) {
+		assert(mpss_m2_dms_online_eval(bad_modes[i], false, true, true, false, 5) ==
+		    M2_DMS_ON_DENY_WRONG_MODE);
+	}
+
+	/* E2. M3 bridge guard: when bb=1, CommCenter owns DMS -> kernel MUST yield */
+	assert(mpss_m2_dms_online_eval(6U, true, true, true, false, 5) == M2_DMS_ON_DENY_BB_BRIDGE);
+	assert(mpss_m2_dms_online_eval(6U, true, true, true, false, 1) == M2_DMS_ON_DENY_BB_BRIDGE);
+
+	/* E3. Boot-arg default OFF: bb_dms_online=0 -> DENY_DISABLED */
+	assert(mpss_m2_dms_online_eval(6U, false, false, true, false, 5) == M2_DMS_ON_DENY_DISABLED);
+
+	/* E4. Hard EFS RAM shadow precondition: !efs_ready -> DENY_NO_EFS (NEVER risk LUN 5!) */
+	assert(mpss_m2_dms_online_eval(6U, false, true, false, false, 5) == M2_DMS_ON_DENY_NO_EFS);
+	assert(mpss_m2_dms_online_eval(6U, false, true, false, false, 1) == M2_DMS_ON_DENY_NO_EFS);
+
+	/* E5. One-shot across SSR: already_attempted -> DENY_ALREADY_ATTEMPTED (zero retries!) */
+	assert(mpss_m2_dms_online_eval(6U, false, true, true, true, 5) == M2_DMS_ON_DENY_ALREADY_ATTEMPTED);
+
+	/* E6. Current op_mode filter: only 5 (PERSIST_LPM) or 1 (LPM) allowed */
+	int32_t bad_ops[] = { -1, 0, 2, 3, 4, 6, 7 };
+	for (unsigned i = 0U; i < sizeof(bad_ops) / sizeof(bad_ops[0]); i++) {
+		assert(mpss_m2_dms_online_eval(6U, false, true, true, false, bad_ops[i]) ==
+		    M2_DMS_ON_DENY_WRONG_OP_MODE);
+	}
+
+	/* E7. ALLOW branches: mode=6 && !bb && bb_dms_online=1 && efs_ready && !attempted && op in {5, 1} */
+	assert(mpss_m2_dms_online_eval(6U, false, true, true, false, QMI_DMS_OP_PERSIST_LPM) == M2_DMS_ON_ALLOW);
+	assert(mpss_m2_dms_online_eval(6U, false, true, true, false, QMI_DMS_OP_LPM) == M2_DMS_ON_ALLOW);
+
+	/* Decision name strings */
+	for (int d = 0; d <= (int)M2_DMS_ON_DENY_WRONG_OP_MODE + 1; d++) {
+		const char *nm = mpss_m2_dms_online_dec_name((enum mpss_m2_dms_online_decision)d);
+		assert(nm != NULL && nm[0] != '\0');
+	}
+
+	/* E8. Golden wire vectors for QMI_DMS_SET_OP_MODE (0x002E / 46U): TLV 0x01 len=1 val=0|1 */
+	uint8_t buf[16];
+	uint32_t blen = 0U;
+	assert(mpss_m2_dms_encode_set_op_mode(QMI_DMS_OP_ONLINE, buf, sizeof(buf), &blen));
+	assert(blen == 4U && buf[0] == 0x01U && buf[1] == 0x01U && buf[2] == 0x00U && buf[3] == 0x00U);
+	assert(mpss_m2_dms_encode_set_op_mode(QMI_DMS_OP_LPM, buf, sizeof(buf), &blen));
+	assert(blen == 4U && buf[0] == 0x01U && buf[1] == 0x01U && buf[2] == 0x00U && buf[3] == 0x01U);
+	assert(!mpss_m2_dms_encode_set_op_mode(QMI_DMS_OP_ONLINE, buf, 3U, &blen));
+	assert(!mpss_m2_dms_encode_set_op_mode(QMI_DMS_OP_ONLINE, NULL, sizeof(buf), &blen));
+	assert(!mpss_m2_dms_encode_set_op_mode(QMI_DMS_OP_ONLINE, buf, sizeof(buf), NULL));
+
+	/* E9. M3 virtual baseband bridge QMI yield & node-0 server forwarding filter */
+	assert(!mpss_m2_bb_should_yield_qmi(false));
+	assert(mpss_m2_bb_should_yield_qmi(true));
+	assert(!mpss_m2_bb_should_forward_server(false, 0U));
+	assert(mpss_m2_bb_should_forward_server(true, 0U));   /* MPSS node 0 -> FORWARD */
+	assert(!mpss_m2_bb_should_forward_server(true, 5U));  /* ADSP node 5 SSCTL -> BLOCK */
+	assert(!mpss_m2_bb_should_forward_server(true, 1U));
+	assert(!mpss_m2_bb_should_forward_server(true, 0xFFFFFFFFU));
+
+	printf("  [PASS] bb_dms_online 7-branch gate matrix + 0x002E wire + M3 bb=1 yield & node-0 filter\n");
 }
 
 int
@@ -656,6 +737,7 @@ main(void)
 	test_uim_provisioning_decision_table();
 	test_nas_parsers_and_rat_offbyone();
 	test_m2_summary_privacy_and_format();
+	test_dms_online_and_bridge_gates();
 	printf("ALL_MPSS_M2_HOST_TESTS_PASS\n");
 	return 0;
 }
@@ -678,15 +760,21 @@ def check_static_invariants() -> None:
 
     assert "redwood_ufs_write" not in code, "forbidden UFS write reference!"
     assert "annibale" not in txt.lower(), "forbidden reference identifier!"
-    assert "SET_OPERATING_MODE" not in code, "forbidden DMS SET_OPERATING_MODE!"
     assert "0x002EU" not in code or "QMI_UIM_EVENT_REG" in code
-    # Ensure 0x002E is ONLY QMI_UIM_EVENT_REG (never DMS SET_OPERATING_MODE)
-    assert "QMI_DMS_SET_OPERATING_MODE" not in code
+    # QMI_DMS_SET_OP_MODE is strictly gated by bb_dms_online=0 default, mpss_m2_dms_online_eval & live hakios_bb_efs_ready()
+    assert "uint32_t dms_online = 0U;" in code, "bb_dms_online must default to 0!"
+    assert "mpss_m2_dms_online_eval(" in code, "missing mpss_m2_dms_online_eval gate!"
+    assert "ctx->efs_ready && hakios_bb_efs_ready()" in code, "bb_dms_online must require live EFS RAM shadow!"
     assert "QMI_DMS_GET_IDS" not in code
     assert "QMI_UIM_VERIFY_PIN" not in code and "0x0026U" not in code, "forbidden UIM VERIFY_PIN!"
     assert "SYSCTL_PROC(_hw, OID_AUTO, nx789j_mpss_m2, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED" in code
     assert 'uint32_t uim_prov = 0U;' in code, "bb_uim_prov must default to 0!"
     assert 'if (!PE_parse_boot_argn("mpss_probe", &mode, sizeof(mode)) || mode == 0)' in code
+    # M3 virtual baseband bridge must start synchronously in hakios_nx789j_modem_init BEFORE kernel_thread_start
+    init_idx = code.index("hakios_nx789j_modem_init(void)")
+    init_body = code[init_idx:]
+    assert "hakios_bb_bridge_start()" in init_body
+    assert init_body.index("hakios_bb_bridge_start()") < init_body.index("kernel_thread_start(")
 
     if GPS_PATCH.is_file() and shutil.which("patch"):
         with tempfile.TemporaryDirectory(prefix="m2_gps_patch_") as td:
@@ -832,18 +920,65 @@ def check_xnu_shadow_compile() -> None:
         assert "___udivti3" not in modem_u and "___umodti3" not in modem_u, "128-bit div helper in modem.o!"
 
         extra_defs: set[str] = set()
-        for sib_c, sib_name in ((TFTP_C, "tftp.o"), (EFS_C, "efs.o")):
+        extra_u: set[str] = set()
+        for sib_c, sib_name, check_u in ((TFTP_C, "tftp.o", True), (EFS_C, "efs.o", False), (QMUX_C, "qmux.o", True)):
             if sib_c.is_file():
                 sib_o = td_p / sib_name
                 r = subprocess.run(build_cmd(sib_c, sib_o, syntax_only=False), cwd=cwd, capture_output=True, text=True)
-                if r.returncode == 0 and sib_o.is_file():
-                    extra_defs |= defined_syms(sib_o)
+                assert r.returncode == 0 and sib_o.is_file(), f"sibling {sib_name} failed:\n{r.stderr}"
+                extra_defs |= defined_syms(sib_o)
+                if check_u:
+                    extra_u |= undef_syms(sib_o)
+
+        cpp_json = XNU_OBJ / "iokit/DEVELOPMENT/RedwoodBattery.cpo.json"
+        if BB_CPP.is_file() and cpp_json.is_file():
+            c_ent = json.loads(cpp_json.read_text(encoding="utf-8").strip().rstrip(","))
+            c_args = c_ent["arguments"]
+            c_cwd = c_ent["directory"]
+            bb_cpo = td_p / "HakiosBaseband.cpo"
+            pcmd: list[str] = []
+            j = 0
+            added_inc = False
+            while j < len(c_args):
+                a = c_args[j]
+                if a == "-o" and j + 1 < len(c_args):
+                    pcmd.extend(["-o", str(bb_cpo)])
+                    j += 1
+                elif a == "-MF" and j + 1 < len(c_args):
+                    j += 1
+                elif a in ("-MMD", "-MD", "-MP") or a.startswith("--ld-path=") or a.startswith("-flto"):
+                    pass
+                elif a.endswith("RedwoodBattery.cpp"):
+                    pcmd.append(str(BB_CPP))
+                elif a == "-w":
+                    pcmd.extend(["-Wall", "-Wextra", "-Werror", "-Wframe-larger-than=2048", "-fno-lto"])
+                elif a == "-I" and j + 1 < len(c_args) and not added_inc and (
+                    c_args[j + 1].endswith("/xnu-12377/bsd") or c_args[j + 1].endswith("/xnu-12377/iokit")
+                ):
+                    pcmd.extend([
+                        "-I", str(REPO / "patches/xnu-12377/added/bsd"),
+                        "-I", str(REPO / "patches/xnu-12377/added/iokit/Kernel"),
+                        "-I", c_args[j + 1],
+                    ])
+                    added_inc = True
+                    j += 1
+                else:
+                    pcmd.append(a)
+                j += 1
+            if not added_inc:
+                pcmd.extend(["-I", str(REPO / "patches/xnu-12377/added/bsd")])
+            if "-fno-lto" not in pcmd:
+                pcmd.append("-fno-lto")
+            b_res = subprocess.run(pcmd, cwd=c_cwd, capture_output=True, text=True)
+            assert b_res.returncode == 0 and bb_cpo.is_file(), f"sibling HakiosBaseband.cpp failed:\n{b_res.stderr}"
+            extra_defs |= defined_syms(bb_cpo)
+            extra_u |= undef_syms(bb_cpo)
 
         if mk_syms:
-            known = mk_syms | extra_defs
-            missing = sorted(s for s in modem_u if s not in known)
-            assert not missing, f"unresolved symbols in hakios_nx789j_modem.o: {missing}"
-        print(f"  PASS: hakios_nx789j_modem.o ({modem_o.stat().st_size} B, 0 err/0 warn, frame<=2048B, FP_ARITH=0, 0 ___udivti3, {len(modem_u)}/{len(modem_u)} syms closed)")
+            known = mk_syms | modem_defs | extra_defs
+            missing = sorted(s for s in (modem_u | extra_u) if s not in known)
+            assert not missing, f"unresolved symbols in 4-object joint closure: {missing}"
+        print(f"  PASS: hakios_nx789j_modem.o ({modem_o.stat().st_size} B, 0 err/0 warn, frame<=2048B, FP_ARITH=0, 0 ___udivti3, 4-obj joint syms closed: modem_u={len(modem_u)})")
 
 
 def print_digests() -> None:

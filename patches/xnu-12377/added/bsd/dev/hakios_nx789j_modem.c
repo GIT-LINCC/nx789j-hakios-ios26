@@ -92,6 +92,7 @@ void hakios_nx789j_modem_quiesce(void);
 
 #include <sys/hakios_rpmh.h>
 #include <sys/hakios_nx789j_tftp.h>
+#include <sys/hakios_bb_bridge.h>
 
 #if defined(__has_include) && __has_include(<sys/hakios_bb_efs.h>)
 #include <sys/hakios_bb_efs.h>
@@ -5893,6 +5894,22 @@ mpss_m1_dms_parse_op_mode(const uint8_t *tlvs, uint32_t tlv_len, struct mpss_m1_
 #define MPSS_M2_DEFAULT_NAS_POLL_S      5U
 #define MPSS_M2_SIG_UNAVAIL             ((int16_t)-32768)
 
+/* Strictly gated DMS operating-mode control (mode==6 && !bb_bridge && bb_dms_online==1 && efs_ready ONLY) */
+#define QMI_DMS_SET_OP_MODE             46U /* 0x002E: QMI_DMS_SET_OPERATING_MODE */
+#define QMI_DMS_OP_ONLINE               0U
+#define QMI_DMS_OP_LPM                  1U
+#define QMI_DMS_OP_PERSIST_LPM          5U
+
+enum mpss_m2_dms_online_decision {
+	M2_DMS_ON_ALLOW = 0,
+	M2_DMS_ON_DENY_DISABLED,
+	M2_DMS_ON_DENY_WRONG_MODE,
+	M2_DMS_ON_DENY_BB_BRIDGE,
+	M2_DMS_ON_DENY_NO_EFS,
+	M2_DMS_ON_DENY_ALREADY_ATTEMPTED,
+	M2_DMS_ON_DENY_WRONG_OP_MODE,
+};
+
 enum mpss_m2_prov_decision {
 	M2_PROV_ALLOW = 0,
 	M2_PROV_DENY_DISABLED,
@@ -6011,10 +6028,86 @@ struct mpss_m2_nas_state {
 };
 
 struct mpss_m2_state {
-	bool                     active;
-	struct mpss_m2_uim_state uim;
-	struct mpss_m2_nas_state nas;
+	bool                             active;
+	bool                             bb_bridge_active;
+	bool                             dms_online_enabled;
+	bool                             dms_online_attempted;
+	bool                             dms_online_resp_rx;
+	bool                             dms_lpm_sent;
+	int32_t                          dms_online_rc;
+	enum mpss_m2_dms_online_decision dms_online_dec;
+	struct mpss_m2_uim_state         uim;
+	struct mpss_m2_nas_state         nas;
 };
+
+static const char *
+mpss_m2_dms_online_dec_name(enum mpss_m2_dms_online_decision d)
+{
+	switch (d) {
+	case M2_DMS_ON_ALLOW:                  return "allow";
+	case M2_DMS_ON_DENY_DISABLED:          return "disabled";
+	case M2_DMS_ON_DENY_WRONG_MODE:        return "wrong_mode";
+	case M2_DMS_ON_DENY_BB_BRIDGE:         return "bb_bridge";
+	case M2_DMS_ON_DENY_NO_EFS:            return "no_efs";
+	case M2_DMS_ON_DENY_ALREADY_ATTEMPTED: return "attempted";
+	case M2_DMS_ON_DENY_WRONG_OP_MODE:     return "wrong_op";
+	default:                               return "unknown";
+	}
+}
+
+static enum mpss_m2_dms_online_decision
+mpss_m2_dms_online_eval(uint32_t probe_mode, bool bb_bridge_active, bool dms_online_en,
+    bool efs_ready, bool already_attempted, int32_t cur_op_mode)
+{
+	if (probe_mode != 6U) {
+		return M2_DMS_ON_DENY_WRONG_MODE;
+	}
+	if (bb_bridge_active) {
+		return M2_DMS_ON_DENY_BB_BRIDGE;
+	}
+	if (!dms_online_en) {
+		return M2_DMS_ON_DENY_DISABLED;
+	}
+	if (!efs_ready) {
+		return M2_DMS_ON_DENY_NO_EFS;
+	}
+	if (already_attempted) {
+		return M2_DMS_ON_DENY_ALREADY_ATTEMPTED;
+	}
+	if (cur_op_mode != (int32_t)QMI_DMS_OP_PERSIST_LPM &&
+	    cur_op_mode != (int32_t)QMI_DMS_OP_LPM) {
+		return M2_DMS_ON_DENY_WRONG_OP_MODE;
+	}
+	return M2_DMS_ON_ALLOW;
+}
+
+static bool
+mpss_m2_dms_encode_set_op_mode(uint8_t op_mode, uint8_t *out, uint32_t cap, uint32_t *out_len)
+{
+	uint32_t pos = 0U;
+
+	if (out == NULL || out_len == NULL || cap < 4U) {
+		return false;
+	}
+	if (!m1_tlv_put(out, cap, &pos, 0x01U, &op_mode, 1U)) {
+		return false;
+	}
+	*out_len = pos;
+	return true;
+}
+
+static bool
+mpss_m2_bb_should_yield_qmi(bool bb_bridge_active)
+{
+	return bb_bridge_active;
+}
+
+static bool
+mpss_m2_bb_should_forward_server(bool bb_bridge_active, uint32_t node)
+{
+	/* Forward ONLY MPSS node 0 services to QMUX bridge (never ADSP node 5 SSCTL!) */
+	return bb_bridge_active && (node == 0U);
+}
 
 static const char *
 mpss_m2_pin_name(uint8_t pin)
@@ -6877,10 +6970,12 @@ mpss_m2_format_summary(const struct mpss_m2_state *m2, char *buf, size_t cap)
 	}
 
 	snprintf(buf, cap,
-	    "active=%u prov_en=%u "
+	    "active=%u prov_en=%u dms_on=%u/%u/%d bb=%u "
 	    "uim(ok=%u,fmt=%s,cards=%u,st=%u,err=%u,val=%d,busy=%d,gw=0x%04x/0x%04x,usim=%u,app_st=%u,pin=%s,prov=%s,att=%u,rc=%d/%d,ind=%u) "
 	    "nas(ok=%u,reg=%u/%s,cs=%u,ps=%u,rat=%s,plmn=%s,oper=%s,srv=g%u/w%u/l%u/n%u,dom=%u,endc=%u/%u,lte=%s,nr=%s,rx=%u/%u/%u)",
 	    m2->active ? 1U : 0U, u->prov_enabled ? 1U : 0U,
+	    m2->dms_online_enabled ? 1U : 0U, m2->dms_online_attempted ? 1U : 0U, m2->dms_online_rc,
+	    m2->bb_bridge_active ? 1U : 0U,
 	    c->valid ? 1U : 0U, c->valid ? (c->is_extended ? "ext" : "leg") : "none",
 	    c->num_cards, c->slot0_card_state, c->slot0_err_code,
 	    (int)c->slot0_validity, (int)c->slot0_busy,
@@ -7087,8 +7182,14 @@ struct mpss_m1_ctx {
 	struct mpss_m1_ssreq     ssreq;
 	struct mpss_m1_servreg   servreg;
 	struct mpss_m2_state     m2;
+	uint32_t                 probe_mode;
 	bool                     m2_enabled;
+	bool                     efs_ready;
+	bool                     bb_bridge_active;
 	bool                     m2_prov_attempted_ever;
+	bool                     m2_dms_online_attempted_ever;
+	bool                     m2_dms_online_sent_this_boot;
+	bool                     m2_dms_lpm_resp_rx;
 	bool                     uim_ready_nas_refreshed;
 	uint64_t                 nas_last_poll_ms;
 	uint64_t                 stage_base;
@@ -7410,12 +7511,118 @@ mpss_m1_announce_servers(struct mpss_m1_ctx *ctx, uint32_t dst_node, bool force)
 	    dst_node, core_ok, tftp_ok);
 }
 
+static void mpss_m2_nas_send_queries(struct mpss_m1_ctx *ctx);
+
+static int
+m1_bb_qrtr_tx(void *opaque, uint32_t local_port, uint32_t dst_node, uint32_t dst_port,
+    const void *sdu, uint32_t len)
+{
+	struct mpss_m1_ctx *ctx = (struct mpss_m1_ctx *)opaque;
+	if (ctx == NULL || !ctx->gl.open || ctx->gl.broken) {
+		return EIO;
+	}
+	return qrtr_send_try(ctx, QRTR_PKT_DATA, local_port, dst_node, dst_port, sdu, len);
+}
+
 static void
-mpss_m1_handle_dms_resp(struct mpss_m1_ctx *ctx, uint16_t msg_id, const uint8_t *tlvs,
-    uint32_t tlv_len, uint64_t t_boot)
+m1_bb_qrtr_del_client(void *opaque, uint32_t local_port)
+{
+	struct mpss_m1_ctx *ctx = (struct mpss_m1_ctx *)opaque;
+	if (ctx == NULL || !ctx->gl.open || ctx->gl.broken) {
+		return;
+	}
+	struct mpss_qrtr_ctrl dc = {
+		.cmd = QRTR_PKT_DEL_CLIENT,
+		.w = { QRTR_NODE_APPS, local_port, 0U, 0U },
+	};
+	(void)qrtr_send_try(ctx, QRTR_PKT_DEL_CLIENT, QRTR_PORT_CTRL, 0U, QRTR_PORT_CTRL,
+	    &dc, (uint32_t)sizeof(dc));
+}
+
+/*
+ * Static BSS atomic (never heap ctx) so cross-thread UIM 0x006e callback from
+ * AppleBasebandPCIUserClient::handleWrite is 100% immune to UAF during teardown.
+ */
+static volatile uint32_t mpss_bb_uim_prov_req = 0U;
+
+static void
+m1_bb_uim_prov_cb(__unused void *opaque, __unused uint8_t slot, __unused uint8_t session_type)
+{
+	__atomic_store_n(&mpss_bb_uim_prov_req, 1U, __ATOMIC_RELEASE);
+}
+
+static void
+mpss_m2_dms_maybe_online(struct mpss_m1_ctx *ctx)
+{
+	struct mpss_qmi_sess *q = &ctx->qmi;
+	struct mpss_m2_state *m2 = &ctx->m2;
+	enum mpss_m2_dms_online_decision dec;
+	uint8_t pkt[16];
+	uint32_t plen = 0U;
+
+	if (!q->dms_found) {
+		return;
+	}
+	dec = mpss_m2_dms_online_eval(ctx->probe_mode, ctx->bb_bridge_active,
+	    m2->dms_online_enabled, ctx->efs_ready && hakios_bb_efs_ready(),
+	    m2->dms_online_attempted, q->dms_op_mode);
+	if (dec != m2->dms_online_dec) {
+		m2->dms_online_dec = dec;
+		if (m2->dms_online_enabled && dec != M2_DMS_ON_ALLOW) {
+			say("mpss-m2:   DMS online gate=%s (op_mode=%d efs=%u)\n",
+			    mpss_m2_dms_online_dec_name(dec), q->dms_op_mode,
+			    (ctx->efs_ready && hakios_bb_efs_ready()) ? 1U : 0U);
+		}
+	}
+	if (dec != M2_DMS_ON_ALLOW) {
+		return;
+	}
+	if (!mpss_m2_dms_encode_set_op_mode(QMI_DMS_OP_ONLINE, pkt, (uint32_t)sizeof(pkt), &plen)) {
+		return;
+	}
+	/* One-shot (persisted across SSR): NEVER retry on failure! */
+	m2->dms_online_attempted = true;
+	ctx->m2_dms_online_attempted_ever = true;
+	ctx->m2_dms_online_sent_this_boot = true;
+	int err = m1_send_qmi(m1_cb_qmi_tx, ctx, QRTR_LOCAL_PORT_DMS, q->dms_node, q->dms_port,
+	    QMI_FLAG_REQ, 0x2200U, QMI_DMS_SET_OP_MODE, pkt, plen);
+	if (err != 0) {
+		m2->dms_online_rc = -err;
+	}
+	say("mpss-m2:   DMS SET_OPERATING_MODE(ONLINE) sent (prev_op=%d, efs_ram=1, one-shot) tx_rc=%d\n",
+	    q->dms_op_mode, err);
+}
+
+static void
+mpss_m1_handle_dms_resp(struct mpss_m1_ctx *ctx, uint16_t txn, uint16_t msg_id,
+    const uint8_t *tlvs, uint32_t tlv_len, uint64_t t_boot)
 {
 	struct mpss_qmi_sess *q = &ctx->qmi;
 
+	if (msg_id == QMI_DMS_SET_OP_MODE) {
+		uint16_t res = 0U, err = 0U;
+		(void)m2_validate_tlv_stream(tlvs, tlv_len, true, &res, &err);
+		if (txn == 0x2200U) {
+			ctx->m2.dms_online_resp_rx = true;
+			ctx->m2.dms_online_rc = (res == 0U) ? 0 : (int32_t)(err != 0U ? err : res);
+			say("mpss-m2:   DMS SET_OPERATING_MODE(ONLINE) resp: res=%u err=%u%s\n",
+			    res, err, res != 0U ? " (failed, NOT retrying)" : " (OK -> refreshing DMS/UIM/NAS)");
+			qmi_send_empty_req(&ctx->gl, QRTR_LOCAL_PORT_DMS, q->dms_node, q->dms_port,
+			    0x2202U, QMI_DMS_GET_OP_MODE);
+			if (q->uim_found) {
+				qmi_send_empty_req(&ctx->gl, QRTR_LOCAL_PORT_UIM, q->uim_node, q->uim_port,
+				    0x2203U, QMI_UIM_GET_CARD_STATUS);
+			}
+			if (ctx->m2_enabled && ctx->m2.nas.found) {
+				mpss_m2_nas_send_queries(ctx);
+			}
+		} else if (txn == 0x2201U) {
+			ctx->m2_dms_lpm_resp_rx = true;
+			say("mpss-m2:   DMS SET_OPERATING_MODE(LPM pre-shutdown) resp: res=%u err=%u\n",
+			    res, err);
+		}
+		return;
+	}
 	if (msg_id == QMI_DMS_GET_OP_MODE) {
 		struct mpss_m1_dms_op_info info;
 		if (!mpss_m1_dms_parse_op_mode(tlvs, tlv_len, &info)) {
@@ -7440,6 +7647,7 @@ mpss_m1_handle_dms_resp(struct mpss_m1_ctx *ctx, uint16_t msg_id, const uint8_t 
 			    (unsigned long long)(now_ms() - t_boot),
 			    ctx->dms_offline_reason, ctx->dms_hw_restricted);
 		}
+		mpss_m2_dms_maybe_online(ctx);
 		return;
 	}
 	/* Reuse existing strictly read-only MFR/MODEL/REV parser (0x21/22/23) */
@@ -7455,7 +7663,7 @@ mpss_m2_uim_maybe_provision(struct mpss_m1_ctx *ctx)
 	uint8_t pkt[64];
 	uint32_t plen = 0U;
 
-	if (!ctx->m2_enabled || !q->uim_found) {
+	if ((!ctx->m2_enabled && !ctx->bb_bridge_active) || !q->uim_found) {
 		return;
 	}
 	dec = mpss_m2_uim_eval_prov(u);
@@ -7701,6 +7909,13 @@ mpss_m1_qrtr_handle(struct mpss_m1_ctx *ctx, const uint8_t *data, uint32_t len, 
 
 	const uint8_t *body = data + sizeof(h);
 	if (h.type == QRTR_PKT_DATA && h.dst_port != QRTR_PORT_CTRL) {
+		/* M3 virtual baseband bridge QMUX client ports [0x4100, 0x4100 + MAX_CLIENTS) */
+		if (ctx->bb_bridge_active &&
+		    h.dst_port >= HAKIOS_BB_QRTR_PORT_BASE &&
+		    h.dst_port < HAKIOS_BB_QRTR_PORT_BASE + HAKIOS_BB_MAX_CLIENTS) {
+			(void)hakios_bb_bridge_qrtr_rx(h.dst_port, h.src_node, h.src_port, body, h.size);
+			return;
+		}
 		/* TFTP svc 4096 uses raw RFC 1350 datagrams (NOT QMI 7-byte framing!) */
 		if (h.dst_port >= QRTR_LOCAL_PORT_TFTP_BASE &&
 		    h.dst_port < QRTR_LOCAL_PORT_TFTP_BASE + QRTR_LOCAL_PORT_TFTP_COUNT) {
@@ -7719,9 +7934,9 @@ mpss_m1_qrtr_handle(struct mpss_m1_ctx *ctx, const uint8_t *data, uint32_t len, 
 		}
 		const uint8_t *tlvs = body + 7U;
 		if (h.dst_port == QRTR_LOCAL_PORT_DMS && flags == QMI_FLAG_RESP) {
-			mpss_m1_handle_dms_resp(ctx, msg_id, tlvs, tlv_len, t_boot);
+			mpss_m1_handle_dms_resp(ctx, txn, msg_id, tlvs, tlv_len, t_boot);
 		} else if (h.dst_port == QRTR_LOCAL_PORT_UIM) {
-			if (ctx->m2_enabled) {
+			if (ctx->m2_enabled || ctx->bb_bridge_active) {
 				mpss_m2_uim_handle_rx(ctx, h.src_node, h.src_port, flags, txn, msg_id, tlvs, tlv_len);
 			} else if (flags == QMI_FLAG_RESP) {
 				qmi_handle_uim_resp(q, msg_id, tlvs, tlv_len);
@@ -7798,6 +8013,16 @@ mpss_m1_qrtr_handle(struct mpss_m1_ctx *ctx, const uint8_t *data, uint32_t len, 
 				ctx->m2.nas.port = port;
 			}
 		}
+		if (mpss_m2_bb_should_forward_server(ctx->bb_bridge_active, node)) {
+			hakios_bb_bridge_server_new(svc, inst, node, port);
+		}
+		break;
+	}
+	case QRTR_PKT_DEL_SERVER: {
+		uint32_t svc = ctrl.w[0], node = ctrl.w[2], port = ctrl.w[3];
+		if (mpss_m2_bb_should_forward_server(ctx->bb_bridge_active, node)) {
+			hakios_bb_bridge_server_del(svc, node, port);
+		}
 		break;
 	}
 	case QRTR_PKT_NEW_LOOKUP: {
@@ -7870,7 +8095,7 @@ mpss_m1_sync_stats(const struct mpss_m1_ctx *ctx, const char *state, uint32_t ke
 
 		/* Mirror key counters into hw.nx789j_mpss_stats and hw.nx789j_mpss_m2 */
 		l2_stats.mode = ctx->m2_enabled ? 6U : 5U;
-		if (ctx->m2_enabled) {
+		if (ctx->m2_enabled || ctx->bb_bridge_active) {
 			m2_stats = ctx->m2;
 			memset(m2_stats.uim.card.gw_pri_app.aid, 0, sizeof(m2_stats.uim.card.gw_pri_app.aid));
 			memset(m2_stats.uim.card.slot0_first_usim.aid, 0, sizeof(m2_stats.uim.card.slot0_first_usim.aid));
@@ -7921,8 +8146,10 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 	uint32_t dms_poll_s = MPSS_M1_DEFAULT_DMS_POLL_S;
 	uint32_t nas_poll_s = MPSS_M2_DEFAULT_NAS_POLL_S;
 	uint32_t uim_prov = 0U;
+	uint32_t dms_online = 0U;
 	uint32_t assign_en = 1U, rails_en = 1U, allow_again = 0U, dadawifi = 0U, dadampss = 0U;
 	bool m2_en = (mode == 6U);
+	bool bb_bridge = hakios_bb_bridge_enabled();
 	uint32_t smem_sz = (soc != NULL && soc->smem_size != 0) ? (uint32_t)soc->smem_size : 0x200000U;
 	uint64_t smem_pa = (soc != NULL && soc->smem_phys != 0) ? soc->smem_phys : 0x81D00000ULL;
 	uint64_t ipcc_pa = (soc != NULL && soc->ipcc_phys != 0) ? soc->ipcc_phys : NX_IPCC_DEFAULT_PHYS;
@@ -7967,7 +8194,7 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 	(void)PE_parse_boot_argn("mpss_probe_again", &allow_again, sizeof(allow_again));
 	(void)PE_parse_boot_argn("dadawifi", &dadawifi, sizeof(dadawifi));
 	if (m2_en) {
-		(void)PE_parse_boot_argn("bb_uim_prov", &uim_prov, sizeof(uim_prov));
+		(void)PE_parse_boot_argn("bb_dms_online", &dms_online, sizeof(dms_online));
 		(void)PE_parse_boot_argn("mpss_nas_poll_s", &nas_poll_s, sizeof(nas_poll_s));
 		if (nas_poll_s < 2U) {
 			nas_poll_s = 2U;
@@ -7976,10 +8203,16 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 			nas_poll_s = 60U;
 		}
 	}
+	if (m2_en || bb_bridge) {
+		(void)PE_parse_boot_argn("bb_uim_prov", &uim_prov, sizeof(uim_prov));
+	}
 
-	say("mpss-m1: === START %s MPSS MODE (mode=%u, keep=%u, timeout=%us, ssr_max=%u, dms_poll=%us, bb_uim_prov=%u, ZERO LUN5 writes) ===\n",
+	say("mpss-m1: === START %s MPSS MODE (mode=%u, keep=%u, timeout=%us, ssr_max=%u, dms_poll=%us, bb_uim_prov=%u, bb_dms_online=%u, bb=%u, ZERO LUN5 writes) ===\n",
 	    m2_en ? "M1+M2 RESIDENT+UIM/NAS" : "M1 RESIDENT",
-	    mode, keep, keep ? 0U : timeout_s, ssr_max, dms_poll_s, m2_en ? (uim_prov ? 1U : 0U) : 0U);
+	    mode, keep, keep ? 0U : timeout_s, ssr_max, dms_poll_s,
+	    (m2_en || bb_bridge) ? (uim_prov ? 1U : 0U) : 0U,
+	    (m2_en && !bb_bridge) ? (dms_online ? 1U : 0U) : 0U,
+	    bb_bridge ? 1U : 0U);
 
 	if (PE_parse_boot_argn("dadampss", &dadampss, sizeof(dadampss)) && dadampss != 0U) {
 		say("mpss-m1: ABORT: conflicting dadampss=%u is active\n", dadampss);
@@ -8045,7 +8278,9 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 	}
 	ctx->stage_base = stage_base;
 	ctx->qmi.dms_op_mode = -1;
+	ctx->probe_mode = mode;
 	ctx->m2_enabled = m2_en;
+	ctx->bb_bridge_active = bb_bridge;
 
 	/* Initialize LUN 4 modem_b/modem_a read-only FAT16 reader (subdirectories + VFAT LFN) */
 	if (hakios_tftp_modem_fat_init(&ctx->fat, part, sizeof(part)) != 0 ||
@@ -8060,6 +8295,7 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 	{
 		int efs_rc = hakios_bb_efs_load();
 		efs_ready = hakios_bb_efs_ready();
+		ctx->efs_ready = efs_ready;
 		say("mpss-m1:   EFS gate load rc=%d ready=%u (fs1=%llu fs2=%llu fsg=%llu fsc=%llu; ZERO LUN5 writes)\n",
 		    efs_rc, efs_ready ? 1U : 0U,
 		    (unsigned long long)(efs_ready ? hakios_bb_efs_size(HAKIOS_EFS_FS1) : 0ULL),
@@ -8150,6 +8386,12 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 		mpss_m1_ssreq_init(&ctx->ssreq, m1_cb_qmi_tx, m1_cb_log, ctx);
 		mpss_m1_servreg_init(&ctx->servreg, m1_cb_qmi_tx, m1_cb_log, ctx);
 	}
+	if (bb_bridge) {
+		(void)hakios_bb_bridge_start();
+		hakios_bb_bridge_bind_transport(m1_bb_qrtr_tx, m1_bb_qrtr_del_client, ctx);
+		hakios_bb_bridge_set_uim_prov_cb(m1_bb_uim_prov_cb, NULL);
+		say("mpss-m1:   M3 virtual baseband bridge bound (bb=1; yielding DMS/NAS/WDS to CommCenter)\n");
+	}
 
 	/* Assign DSM1/DSM2 once and vote shared RF/clock rails once (shared rails NEVER unvoted) */
 	if (assign_en != 0U && !dsm_assigned) {
@@ -8208,8 +8450,20 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 		ctx->nas_last_poll_ms = 0ULL;
 		memset(&ctx->m2, 0, sizeof(ctx->m2));
 		ctx->m2.active = m2_en;
-		ctx->m2.uim.active = m2_en;
-		ctx->m2.uim.prov_enabled = (m2_en && uim_prov != 0U);
+		ctx->m2.bb_bridge_active = bb_bridge;
+		ctx->m2.dms_online_enabled = (m2_en && !bb_bridge && dms_online != 0U);
+		ctx->m2.dms_online_attempted = ctx->m2_dms_online_attempted_ever;
+		ctx->m2.dms_online_resp_rx = false;
+		ctx->m2.dms_lpm_sent = false;
+		ctx->m2.dms_online_rc = -1;
+		ctx->m2.dms_online_dec = ctx->m2.dms_online_enabled ?
+		    (ctx->m2.dms_online_attempted ? M2_DMS_ON_DENY_ALREADY_ATTEMPTED : M2_DMS_ON_DENY_WRONG_OP_MODE) :
+		    (bb_bridge ? M2_DMS_ON_DENY_BB_BRIDGE : M2_DMS_ON_DENY_DISABLED);
+		ctx->m2_dms_online_sent_this_boot = false;
+		ctx->m2_dms_lpm_resp_rx = false;
+		__atomic_store_n(&mpss_bb_uim_prov_req, 0U, __ATOMIC_RELEASE);
+		ctx->m2.uim.active = (m2_en || bb_bridge);
+		ctx->m2.uim.prov_enabled = ((m2_en || bb_bridge) && uim_prov != 0U);
 		ctx->m2.uim.prov_attempted = ctx->m2_prov_attempted_ever;
 		ctx->m2.uim.prov_res = -1;
 		ctx->m2.uim.prov_err = -1;
@@ -8451,87 +8705,105 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 				/* Retry any TFTP OACK/DATA/ACK/ERROR queued on GLINK EAGAIN */
 				bool tftp_pending = hakios_tftp_poll(&ctx->tftp);
 
+				/* M3 virtual baseband bridge TX drain + UIM 0x006e -> safe M2 0x0038 hook */
+				if (ctx->bb_bridge_active && glp->open && !glp->broken) {
+					hakios_bb_bridge_poll();
+					if (__atomic_exchange_n(&mpss_bb_uim_prov_req, 0U, __ATOMIC_ACQ_REL) != 0U &&
+					    ctx->m2.uim.prov_enabled && !ctx->m2.uim.prov_attempted) {
+						if (ctx->m2.uim.card.valid) {
+							mpss_m2_uim_maybe_provision(ctx);
+						} else if (qmip->uim_found) {
+							qmi_send_empty_req(glp, QRTR_LOCAL_PORT_UIM,
+							    qmip->uim_node, qmip->uim_port,
+							    0x2102U, QMI_UIM_GET_CARD_STATUS);
+						}
+					}
+				}
+
 				/* Register SERVREG_NOTIF listener once MPSS svc=66 is discovered */
 				if (ctx->servreg.found && !ctx->servreg.reg_sent) {
 					(void)mpss_m1_servreg_register(&ctx->servreg, "msm/modem/root_pd");
 				}
 
-				/* Read-only DMS queries (initial MFR/MODEL/REV/OP_MODE + periodic OP_MODE poll ONLY) */
-				if (qmip->dms_found && !qmip->dms_sent) {
-					qmip->dms_sent = true;
-					qmip->dms_sent_ms = now;
-					ctx->dms_last_poll_ms = now;
-					say("mpss-m1:   sending read-only QMI DMS queries (0x21/22/23/2D) -> %u:%u\n",
-					    qmip->dms_node, qmip->dms_port);
-					qmi_send_empty_req(glp, QRTR_LOCAL_PORT_DMS, qmip->dms_node, qmip->dms_port, 1U, QMI_DMS_GET_MFR);
-					qmi_send_empty_req(glp, QRTR_LOCAL_PORT_DMS, qmip->dms_node, qmip->dms_port, 2U, QMI_DMS_GET_MODEL);
-					qmi_send_empty_req(glp, QRTR_LOCAL_PORT_DMS, qmip->dms_node, qmip->dms_port, 3U, QMI_DMS_GET_REV);
-					qmi_send_empty_req(glp, QRTR_LOCAL_PORT_DMS, qmip->dms_node, qmip->dms_port, 4U, QMI_DMS_GET_OP_MODE);
-				} else if (qmip->dms_found && qmip->dms_sent &&
-				    now - ctx->dms_last_poll_ms >= (uint64_t)dms_poll_s * 1000ULL) {
-					ctx->dms_last_poll_ms = now;
-					uint16_t ptxn = (uint16_t)(100U + (++ctx->dms_poll_txn & 0x0FFFU));
-					qmi_send_empty_req(glp, QRTR_LOCAL_PORT_DMS, qmip->dms_node, qmip->dms_port,
-					    ptxn, QMI_DMS_GET_OP_MODE);
-				}
+				/* When bb=1, yield DMS/UIM/NAS polling to CommCenter while keeping APPS services online */
+				if (!mpss_m2_bb_should_yield_qmi(ctx->bb_bridge_active)) {
+					/* Read-only DMS queries (initial MFR/MODEL/REV/OP_MODE + periodic OP_MODE poll) */
+					if (qmip->dms_found && !qmip->dms_sent) {
+						qmip->dms_sent = true;
+						qmip->dms_sent_ms = now;
+						ctx->dms_last_poll_ms = now;
+						say("mpss-m1:   sending read-only QMI DMS queries (0x21/22/23/2D) -> %u:%u\n",
+						    qmip->dms_node, qmip->dms_port);
+						qmi_send_empty_req(glp, QRTR_LOCAL_PORT_DMS, qmip->dms_node, qmip->dms_port, 1U, QMI_DMS_GET_MFR);
+						qmi_send_empty_req(glp, QRTR_LOCAL_PORT_DMS, qmip->dms_node, qmip->dms_port, 2U, QMI_DMS_GET_MODEL);
+						qmi_send_empty_req(glp, QRTR_LOCAL_PORT_DMS, qmip->dms_node, qmip->dms_port, 3U, QMI_DMS_GET_REV);
+						qmi_send_empty_req(glp, QRTR_LOCAL_PORT_DMS, qmip->dms_node, qmip->dms_port, 4U, QMI_DMS_GET_OP_MODE);
+					} else if (qmip->dms_found && qmip->dms_sent &&
+					    now - ctx->dms_last_poll_ms >= (uint64_t)dms_poll_s * 1000ULL) {
+						ctx->dms_last_poll_ms = now;
+						uint16_t ptxn = (uint16_t)(100U + (++ctx->dms_poll_txn & 0x0FFFU));
+						qmi_send_empty_req(glp, QRTR_LOCAL_PORT_DMS, qmip->dms_node, qmip->dms_port,
+						    ptxn, QMI_DMS_GET_OP_MODE);
+					}
 
-				/* Read-only UIM queries on discovery, plus M2 EVENT_REG & post-ONLINE refresh */
-				if (qmip->uim_found && !qmip->uim_sent) {
-					qmip->uim_sent = true;
-					qmip->uim_sent_ms = now;
-					if (ctx->m2_enabled && !ctx->m2.uim.event_reg_sent) {
-						uint8_t epkt[32];
-						uint32_t elen = 0U;
-						ctx->m2.uim.event_reg_sent = true;
-						if (mpss_m2_uim_encode_event_reg(QMI_UIM_EVENT_MASK_M2,
-						    epkt, (uint32_t)sizeof(epkt), &elen)) {
-							(void)m1_send_qmi(m1_cb_qmi_tx, ctx, QRTR_LOCAL_PORT_UIM,
-							    qmip->uim_node, qmip->uim_port, QMI_FLAG_REQ,
-							    0x2001U, QMI_UIM_EVENT_REG, epkt, elen);
+					/* Read-only UIM queries on discovery, plus M2 EVENT_REG & post-ONLINE refresh */
+					if (qmip->uim_found && !qmip->uim_sent) {
+						qmip->uim_sent = true;
+						qmip->uim_sent_ms = now;
+						if (ctx->m2_enabled && !ctx->m2.uim.event_reg_sent) {
+							uint8_t epkt[32];
+							uint32_t elen = 0U;
+							ctx->m2.uim.event_reg_sent = true;
+							if (mpss_m2_uim_encode_event_reg(QMI_UIM_EVENT_MASK_M2,
+							    epkt, (uint32_t)sizeof(epkt), &elen)) {
+								(void)m1_send_qmi(m1_cb_qmi_tx, ctx, QRTR_LOCAL_PORT_UIM,
+								    qmip->uim_node, qmip->uim_port, QMI_FLAG_REQ,
+								    0x2001U, QMI_UIM_EVENT_REG, epkt, elen);
+							}
+						}
+						qmi_send_empty_req(glp, QRTR_LOCAL_PORT_UIM, qmip->uim_node, qmip->uim_port, 10U, QMI_UIM_GET_SLOTS_STATUS);
+						qmi_send_empty_req(glp, QRTR_LOCAL_PORT_UIM, qmip->uim_node, qmip->uim_port, 11U, QMI_UIM_GET_CARD_STATUS);
+					} else if (qmip->uim_found && qmip->dms_op_mode == 0 && !ctx->uim_post_online_sent) {
+						ctx->uim_post_online_sent = true;
+						qmi_send_empty_req(glp, QRTR_LOCAL_PORT_UIM, qmip->uim_node, qmip->uim_port, 14U, QMI_UIM_GET_SLOTS_STATUS);
+						qmi_send_empty_req(glp, QRTR_LOCAL_PORT_UIM, qmip->uim_node, qmip->uim_port, 15U, QMI_UIM_GET_CARD_STATUS);
+						if (efs_ready) {
+							(void)mpss_m1_verify_efs("post-online");
+						}
+						if (ctx->m2_enabled && ctx->m2.nas.found) {
+							ctx->nas_last_poll_ms = now;
+							mpss_m2_nas_send_queries(ctx);
 						}
 					}
-					qmi_send_empty_req(glp, QRTR_LOCAL_PORT_UIM, qmip->uim_node, qmip->uim_port, 10U, QMI_UIM_GET_SLOTS_STATUS);
-					qmi_send_empty_req(glp, QRTR_LOCAL_PORT_UIM, qmip->uim_node, qmip->uim_port, 11U, QMI_UIM_GET_CARD_STATUS);
-				} else if (qmip->uim_found && qmip->dms_op_mode == 0 && !ctx->uim_post_online_sent) {
-					ctx->uim_post_online_sent = true;
-					qmi_send_empty_req(glp, QRTR_LOCAL_PORT_UIM, qmip->uim_node, qmip->uim_port, 14U, QMI_UIM_GET_SLOTS_STATUS);
-					qmi_send_empty_req(glp, QRTR_LOCAL_PORT_UIM, qmip->uim_node, qmip->uim_port, 15U, QMI_UIM_GET_CARD_STATUS);
-					if (efs_ready) {
-						(void)mpss_m1_verify_efs("post-online");
-					}
+
+					/* M2 read-only NAS indication registration & periodic diagnostic queries (mode=6 only) */
 					if (ctx->m2_enabled && ctx->m2.nas.found) {
-						ctx->nas_last_poll_ms = now;
-						mpss_m2_nas_send_queries(ctx);
-					}
-				}
-
-				/* M2 read-only NAS indication registration & periodic diagnostic queries (mode=6 only) */
-				if (ctx->m2_enabled && ctx->m2.nas.found) {
-					if (!ctx->m2.nas.ind_reg_sent) {
-						uint8_t npkt[32];
-						uint32_t nlen = 0U;
-						ctx->m2.nas.ind_reg_sent = true;
-						ctx->nas_last_poll_ms = now;
-						if (mpss_m2_nas_encode_ind_reg(npkt, (uint32_t)sizeof(npkt), &nlen)) {
-							(void)m1_send_qmi(m1_cb_qmi_tx, ctx, QRTR_LOCAL_PORT_NAS,
-							    ctx->m2.nas.node, ctx->m2.nas.port, QMI_FLAG_REQ,
-							    0x3000U, QMI_NAS_IND_REGISTER, npkt, nlen);
-						}
-						mpss_m2_nas_send_queries(ctx);
-					} else {
-						bool uim_ready = ctx->m2.uim.card.valid &&
-						    ((ctx->m2.uim.card.gw_pri_app.present &&
-						      ctx->m2.uim.card.gw_pri_app.app_state == QMI_UIM_APP_ST_READY) ||
-						     (ctx->m2.uim.card.slot0_first_usim.present &&
-						      ctx->m2.uim.card.slot0_first_usim.app_state == QMI_UIM_APP_ST_READY));
-						if (uim_ready && !ctx->uim_ready_nas_refreshed) {
-							ctx->uim_ready_nas_refreshed = true;
+						if (!ctx->m2.nas.ind_reg_sent) {
+							uint8_t npkt[32];
+							uint32_t nlen = 0U;
+							ctx->m2.nas.ind_reg_sent = true;
 							ctx->nas_last_poll_ms = now;
-							say("mpss-m2:   UIM app READY -> refreshing NAS serving/sys/sig\n");
+							if (mpss_m2_nas_encode_ind_reg(npkt, (uint32_t)sizeof(npkt), &nlen)) {
+								(void)m1_send_qmi(m1_cb_qmi_tx, ctx, QRTR_LOCAL_PORT_NAS,
+								    ctx->m2.nas.node, ctx->m2.nas.port, QMI_FLAG_REQ,
+								    0x3000U, QMI_NAS_IND_REGISTER, npkt, nlen);
+							}
 							mpss_m2_nas_send_queries(ctx);
-						} else if (now - ctx->nas_last_poll_ms >= (uint64_t)nas_poll_s * 1000ULL) {
-							ctx->nas_last_poll_ms = now;
-							mpss_m2_nas_send_queries(ctx);
+						} else {
+							bool uim_ready = ctx->m2.uim.card.valid &&
+							    ((ctx->m2.uim.card.gw_pri_app.present &&
+							      ctx->m2.uim.card.gw_pri_app.app_state == QMI_UIM_APP_ST_READY) ||
+							     (ctx->m2.uim.card.slot0_first_usim.present &&
+							      ctx->m2.uim.card.slot0_first_usim.app_state == QMI_UIM_APP_ST_READY));
+							if (uim_ready && !ctx->uim_ready_nas_refreshed) {
+								ctx->uim_ready_nas_refreshed = true;
+								ctx->nas_last_poll_ms = now;
+								say("mpss-m2:   UIM app READY -> refreshing NAS serving/sys/sig\n");
+								mpss_m2_nas_send_queries(ctx);
+							} else if (now - ctx->nas_last_poll_ms >= (uint64_t)nas_poll_s * 1000ULL) {
+								ctx->nas_last_poll_ms = now;
+								mpss_m2_nas_send_queries(ctx);
+							}
 						}
 					}
 				}
@@ -8604,6 +8876,37 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 				mpss_read_crash_reason((const volatile uint8_t *)smem_va, smem_sz, crash_buf, sizeof(crash_buf));
 				say("mpss-m1:   GLINK broken -> triggering SSR teardown (crash=\"%s\")\n",
 				    crash_buf[0] ? crash_buf : "(none)");
+			}
+
+			/* Best-effort LPM (<=1 s) before SSCTL when ONLINE was triggered this boot */
+			if (ready_ms >= 0 && !fatal && !crashed && glp->open && !glp->broken &&
+			    ctx->m2_dms_online_sent_this_boot && !ctx->bb_bridge_active && qmip->dms_found) {
+				uint8_t lpm_pkt[16];
+				uint32_t lpm_len = 0U;
+				if (mpss_m2_dms_encode_set_op_mode(QMI_DMS_OP_LPM, lpm_pkt, (uint32_t)sizeof(lpm_pkt), &lpm_len)) {
+					uint64_t t_lpm = now_ms();
+					ctx->m2_dms_lpm_resp_rx = false;
+					ctx->m2.dms_lpm_sent = true;
+					(void)m1_send_qmi(m1_cb_qmi_tx, ctx, QRTR_LOCAL_PORT_DMS, qmip->dms_node, qmip->dms_port,
+					    QMI_FLAG_REQ, 0x2201U, QMI_DMS_SET_OP_MODE, lpm_pkt, lpm_len);
+					say("mpss-m2:   DMS SET_OPERATING_MODE(LPM) pre-shutdown sent (wait <=1000ms)\n");
+					while (now_ms() - t_lpm < 1000ULL && !glp->broken && !ctx->m2_dms_lpm_resp_rx) {
+						gl_pump(glp);
+						while (glp->rx_head != NULL) {
+							struct mpss_gl_pkt *pkt = glp->rx_head;
+							glp->rx_head = pkt->next;
+							if (glp->rx_head == NULL) {
+								glp->rx_tail = NULL;
+							}
+							mpss_m1_qrtr_handle(ctx, pkt->data, pkt->len, t_boot);
+							kfree_data(pkt, sizeof(*pkt) + pkt->len);
+						}
+						sleep_ms(5);
+					}
+					say("mpss-m2:   DMS pre-shutdown LPM: %s (+%llu ms)\n",
+					    ctx->m2_dms_lpm_resp_rx ? "ACK" : "timeout",
+					    (unsigned long long)(now_ms() - t_lpm));
+				}
 			}
 
 			/* Graceful SSCTL shutdown when stopping cleanly (skip on crash!) */
@@ -8732,6 +9035,9 @@ attempt_teardown:
 		}
 
 		if (crashed || fatal) {
+			if (ctx->bb_bridge_active) {
+				hakios_bb_bridge_ssr_notify();
+			}
 			ssr_crashes++;
 			bool can_restart = (ready_ms >= 0) && (shut_core == 0) && (shut_dtb == 0) &&
 			    (__atomic_load_n(&mpss_m1_stop_req, __ATOMIC_ACQUIRE) == 0U) &&
@@ -8751,6 +9057,10 @@ attempt_teardown:
 	}
 
 final_cleanup:
+	if (ctx != NULL && ctx->bb_bridge_active) {
+		hakios_bb_bridge_bind_transport(NULL, NULL, NULL);
+		hakios_bb_bridge_set_uim_prov_cb(NULL, NULL);
+	}
 	if (ctx != NULL) {
 		hakios_tftp_fini(&ctx->tftp);
 		hakios_fat16_fini(&ctx->fat);
@@ -8858,6 +9168,9 @@ mpss_l1_thread(__unused void *param, __unused wait_result_t w)
 void
 hakios_nx789j_modem_init(void)
 {
+	/* Publish M3 virtual baseband services & /baseband DT node synchronously BEFORE PID 1 (launchd) */
+	__unused bool bb_started = (hakios_soc_is_sm8750() && hakios_bb_bridge_enabled()) ?
+	    hakios_bb_bridge_start() : false;
 	uint32_t mode = 0;
 	thread_t thread = THREAD_NULL;
 
