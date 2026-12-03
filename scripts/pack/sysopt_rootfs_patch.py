@@ -378,13 +378,26 @@ def audit_launch_daemons_dir(ld_dir: Path) -> dict[str, Any]:
             for svc in ms.keys():
                 mach_owners.setdefault(svc, []).append(label)
 
-    collisions = {svc: owners for svc, owners in mach_owners.items() if len(owners) > 1}
+    all_overlaps = {svc: owners for svc, owners in mach_owners.items() if len(owners) > 1}
+    # Stock iOS plists legitimately share system-app MachServices across boot shells
+    # (SpringBoard / ClarityBoard / checkerboard / devicerecoveryassistant).
+    # Strictly forbid ANY collision involving com.apple.bluetoothd or com.redwood.* (incl. xpc-sink)!
+    def _is_guarded_owner(label: str) -> bool:
+        return label == "com.apple.bluetoothd" or label.startswith("com.redwood.")
+
+    collisions = {
+        svc: owners
+        for svc, owners in all_overlaps.items()
+        if any(_is_guarded_owner(o) for o in owners)
+    }
+    stock_overlaps_count = len(all_overlaps) - len(collisions)
     return {
         "plist_count": plist_count,
         "run_at_load_count": len(run_at_load_daemons),
         "keepalive_count": len(keepalive_daemons),
         "mach_services_total": len(mach_owners),
         "mach_collisions": collisions,
+        "stock_session_overlaps": stock_overlaps_count,
         "respawn_risks": respawn_risks,
     }
 
