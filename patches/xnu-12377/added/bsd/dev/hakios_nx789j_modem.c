@@ -1726,7 +1726,7 @@ hakios_nx789j_modem_quiesce(void)
 	if ((active & MPSS_PAS_ACTIVE_DTB) != 0U) {
 		(void)scm_raw(SCM_PAS_SHUTDOWN, SCM_ONE_VALUE, MPSS_PAS_DTB, 0, 0, 0, &ans);
 	}
-	if (mpss_probe_mode == 5U) {
+	if (mpss_probe_mode >= 5U) {
 		/* Strictly lockless/UFS-free here: loader_return() calls us after redwood_ufs_quiesce(). */
 		__atomic_store_n(&mpss_m1_stop_req, 1U, __ATOMIC_RELEASE);
 	}
@@ -5820,7 +5820,1090 @@ mpss_m1_dms_parse_op_mode(const uint8_t *tlvs, uint32_t tlv_len, struct mpss_m1_
 }
 
 /* ==========================================================================================
- * M1 KERNEL-ONLY RESIDENT ORCHESTRATOR (mpss_probe=5)
+ * M2 SIM/UIM READINESS + NAS NETWORK DIAGNOSTICS (mpss_probe=6, PURE-LOGIC KERNEL + HOST TEST)
+ *
+ * Strictly read-only by default (bb_uim_prov=0):
+ *   - UIM: decodes BOTH legacy (TLV 0x10) and extended (TLV 0x13/0x12) GET_CARD_STATUS /
+ *          STATUS_CHANGE_IND, slot validity & sim_busy, GW provisioning indices, effective PIN1.
+ *   - Provisioning gate: ONLY sends ONE UIM_CHANGE_PROVISIONING_SESSION (0x0038) when
+ *          bb_uim_prov=1 AND slot 1 has PRESENT USIM in DETECTED state with unassigned GW primary
+ *          index (0xFFFF) and PIN1 not ENABLED_NOT_VERIFIED / BLOCKED / PERM_BLOCKED. Never
+ *          retries on failure; never sends PIN verification requests.
+ *   - NAS: registers SERVING_SYSTEM / SYS_INFO / SIG_INFO indications (0x0003), parses reg/CS/PS/
+ *          RAT (NR5G-SA / NR5G-NSA / LTE / UMTS / GSM) / PLMN (MCC-MNC) / LTE RSRP+RSRQ+SNR &
+ *          NR5G SS-RSRP+RSRQ+SNR in pure integer arithmetic (FP_ARITH=0).
+ *   - Privacy: NEVER logs AID, IMSI, ICCID, or subscriber MSISDN; NEVER sends SET_OPERATING_MODE.
+ * ========================================================================================== */
+
+#if !defined(HAKIOS_MODEM_M1_HOST_TEST) || defined(HAKIOS_MODEM_M2_HOST_TEST)
+
+#define QRTR_LOCAL_PORT_NAS             0x4015U
+
+/* QMI UIM (svc 11) M2 message & enum constants (libqmi qmi-service-uim.json) */
+#define QMI_UIM_EVENT_REG               46U /* 0x002E: QMI_UIM_EVENT_REGISTRATION (UIM svc 11) */
+#define QMI_UIM_STATUS_CHANGE_IND       0x0032U
+#define QMI_UIM_CHANGE_PROV_SESS        0x0038U
+#define QMI_UIM_EVENT_MASK_M2           0x00000011U /* bit0=CARD_STATUS | bit4=SLOT_STATUS */
+#define QMI_UIM_SESS_TYPE_GW_PRI        0x00U
+
+#define QMI_UIM_CARD_ABSENT             0U
+#define QMI_UIM_CARD_PRESENT            1U
+#define QMI_UIM_CARD_ERROR              2U
+
+#define QMI_UIM_APP_UNKNOWN             0U
+#define QMI_UIM_APP_SIM                 1U
+#define QMI_UIM_APP_USIM                2U
+
+#define QMI_UIM_APP_ST_UNKNOWN          0U
+#define QMI_UIM_APP_ST_DETECTED         1U
+#define QMI_UIM_APP_ST_PIN1_REQ         2U
+#define QMI_UIM_APP_ST_PUK1_REQ         3U
+#define QMI_UIM_APP_ST_PERSO            4U
+#define QMI_UIM_APP_ST_BLOCKED          5U
+#define QMI_UIM_APP_ST_ILLEGAL          6U
+#define QMI_UIM_APP_ST_READY            7U
+
+#define QMI_UIM_PIN_UNKNOWN             0U
+#define QMI_UIM_PIN_NOT_VERIFIED        1U
+#define QMI_UIM_PIN_VERIFIED            2U
+#define QMI_UIM_PIN_DISABLED            3U
+#define QMI_UIM_PIN_BLOCKED             4U
+#define QMI_UIM_PIN_PERM_BLOCKED        5U
+
+/* QMI NAS (svc 3) M2 message & enum constants (libqmi qmi-service-nas.json) */
+#define QMI_NAS_IND_REGISTER            0x0003U
+#define QMI_NAS_GET_SERVING_SYSTEM      0x0024U
+#define QMI_NAS_SERVING_SYSTEM_IND      0x0024U
+#define QMI_NAS_GET_SYS_INFO            0x004DU
+#define QMI_NAS_SYS_INFO_IND            0x004EU
+#define QMI_NAS_GET_SIG_INFO            0x004FU
+#define QMI_NAS_SIG_INFO_IND            0x0051U
+
+#define QMI_NAS_RAT_NONE                0x00U
+#define QMI_NAS_RAT_GSM                 0x04U
+#define QMI_NAS_RAT_UMTS                0x05U
+#define QMI_NAS_RAT_LTE                 0x08U
+#define QMI_NAS_RAT_TDSCDMA             0x0BU
+#define QMI_NAS_RAT_NR5G                0x0CU
+
+#define QMI_NAS_SRV_NO_SVC              0U
+#define QMI_NAS_SRV_LIMITED             1U
+#define QMI_NAS_SRV_AVAILABLE           2U
+
+#define MPSS_M2_DEFAULT_NAS_POLL_S      5U
+#define MPSS_M2_SIG_UNAVAIL             ((int16_t)-32768)
+
+enum mpss_m2_prov_decision {
+	M2_PROV_ALLOW = 0,
+	M2_PROV_DENY_DISABLED,
+	M2_PROV_DENY_ALREADY_ATTEMPTED,
+	M2_PROV_DENY_NO_STATUS,
+	M2_PROV_DENY_SLOT_INVALID,
+	M2_PROV_DENY_SLOT_BUSY,
+	M2_PROV_DENY_NO_CARD,
+	M2_PROV_DENY_ALREADY_ASSIGNED,
+	M2_PROV_DENY_NO_USIM,
+	M2_PROV_DENY_NOT_DETECTED,
+	M2_PROV_DENY_PIN_REQUIRED,
+	M2_PROV_DENY_PIN_BLOCKED,
+	M2_PROV_DENY_BAD_AID,
+};
+
+struct mpss_m2_uim_app_info {
+	bool    present;
+	uint8_t slot_idx;       /* 0-based */
+	uint8_t app_idx;        /* 0-based */
+	uint8_t app_type;
+	uint8_t app_state;
+	uint8_t perso_state;
+	uint8_t pin1_state;
+	uint8_t upin_state;
+	uint8_t upin_replaces;
+	uint8_t effective_pin;
+	uint8_t aid_len;
+	uint8_t aid[32];        /* internal only for 0x0038 REQ; NEVER logged */
+};
+
+struct mpss_m2_uim_card_status {
+	bool     valid;
+	bool     is_extended;
+	uint8_t  num_cards;
+	uint8_t  n_gw_roles;
+	uint8_t  n_1x_roles;
+	uint16_t idx_gw_pri;    /* 0xFFFF = unassigned; else (slot<<8)|app */
+	uint16_t idx_gw_sec;
+	uint16_t idx_1x_pri;
+	uint16_t idx_1x_sec;
+	int8_t   slot0_validity; /* -1=absent, 0=unknown, 1=valid, -2=malformed */
+	int8_t   slot0_busy;     /* -1=absent, 0=not-busy, 1=busy, -2=malformed */
+	uint8_t  slot0_card_state;
+	uint8_t  slot0_upin_state;
+	uint8_t  slot0_err_code;
+	uint8_t  slot0_num_apps;
+	struct mpss_m2_uim_app_info gw_pri_app;
+	struct mpss_m2_uim_app_info slot0_first_usim;
+	bool     pin_stop_flag;
+};
+
+struct mpss_m2_uim_state {
+	bool     active;
+	bool     prov_enabled;          /* true ONLY when boot-arg bb_uim_prov=1 */
+	bool     event_reg_sent;
+	bool     event_reg_ok;
+	bool     prov_attempted;        /* one-shot per MPSS session; NEVER retried */
+	bool     prov_resp_rx;
+	int32_t  prov_res;
+	int32_t  prov_err;
+	uint16_t prov_txn;
+	enum mpss_m2_prov_decision last_prov_decision;
+	uint32_t status_rx_cnt;
+	uint32_t ind_rx_cnt;
+	struct mpss_m2_uim_card_status card;
+};
+
+struct mpss_m2_nas_state {
+	bool     active;
+	bool     found;
+	uint32_t node;
+	uint32_t port;
+	bool     ind_reg_sent;
+	bool     ind_reg_ok;
+	uint16_t next_txn;
+	uint16_t serving_txn;
+	uint16_t sys_info_txn;
+	uint16_t sig_info_txn;
+	/* Serving system (0x0024) */
+	bool     serving_ok;
+	uint8_t  reg_state;             /* 0=not_reg, 1=reg, 2=searching, 3=denied, 4=unknown */
+	uint8_t  cs_attach;             /* 0=unknown, 1=attached, 2=detached */
+	uint8_t  ps_attach;             /* 0=unknown, 1=attached, 2=detached */
+	uint8_t  sel_net;
+	uint8_t  serving_rat;           /* QMI_NAS_RAT_* */
+	uint16_t mcc;
+	uint16_t mnc;
+	bool     plmn_valid;
+	bool     mnc_pcs_3digit;
+	char     plmn_str[12];          /* e.g. "460-00" or "310-410" */
+	char     oper_name[32];         /* sanitized network name (never IMSI/MSISDN) */
+	/* System Info (0x004D / 0x004E) */
+	bool     sys_info_ok;
+	uint8_t  gsm_srv;
+	uint8_t  wcdma_srv;
+	uint8_t  lte_srv;
+	uint8_t  nr5g_srv;
+	uint8_t  sys_domain;            /* 0=none, 1=CS, 2=PS, 3=CS_PS, 4=camped */
+	bool     eutra_nr5g_avail;      /* ENDC / 5G-NSA available on LTE anchor */
+	bool     dcnr_restricted;
+	/* Signal Info (0x004F / 0x0051) — pure integer dBm / dB / 0.1 dB */
+	bool     sig_info_ok;
+	bool     lte_sig_valid;
+	int8_t   lte_rssi;
+	int8_t   lte_rsrq;
+	int16_t  lte_rsrp;
+	int16_t  lte_snr_deci;          /* 0.1 dB units */
+	bool     nr_sig_valid;
+	int16_t  nr_ss_rsrp;
+	int16_t  nr_ss_rsrq;
+	int16_t  nr_ss_snr_deci;        /* 0.1 dB units */
+	uint32_t serving_rx_cnt;
+	uint32_t sys_info_rx_cnt;
+	uint32_t sig_info_rx_cnt;
+};
+
+struct mpss_m2_state {
+	bool                     active;
+	struct mpss_m2_uim_state uim;
+	struct mpss_m2_nas_state nas;
+};
+
+static const char *
+mpss_m2_pin_name(uint8_t pin)
+{
+	switch (pin) {
+	case QMI_UIM_PIN_NOT_VERIFIED: return "unverified";
+	case QMI_UIM_PIN_VERIFIED:     return "verified";
+	case QMI_UIM_PIN_DISABLED:     return "disabled";
+	case QMI_UIM_PIN_BLOCKED:      return "blocked";
+	case QMI_UIM_PIN_PERM_BLOCKED: return "perm_blocked";
+	default:                       return "unknown";
+	}
+}
+
+static const char *
+mpss_m2_prov_decision_name(enum mpss_m2_prov_decision d)
+{
+	switch (d) {
+	case M2_PROV_ALLOW:                  return "allow";
+	case M2_PROV_DENY_DISABLED:          return "disabled";
+	case M2_PROV_DENY_ALREADY_ATTEMPTED: return "attempted";
+	case M2_PROV_DENY_NO_STATUS:         return "no_status";
+	case M2_PROV_DENY_SLOT_INVALID:      return "slot_invalid";
+	case M2_PROV_DENY_SLOT_BUSY:         return "slot_busy";
+	case M2_PROV_DENY_NO_CARD:           return "no_card";
+	case M2_PROV_DENY_ALREADY_ASSIGNED:  return "assigned";
+	case M2_PROV_DENY_NO_USIM:           return "no_usim";
+	case M2_PROV_DENY_NOT_DETECTED:      return "not_detected";
+	case M2_PROV_DENY_PIN_REQUIRED:      return "pin_req_stop";
+	case M2_PROV_DENY_PIN_BLOCKED:       return "pin_blk_stop";
+	case M2_PROV_DENY_BAD_AID:           return "bad_aid";
+	default:                             return "unknown";
+	}
+}
+
+static const char *
+mpss_m2_reg_name(uint8_t reg)
+{
+	switch (reg) {
+	case 0U: return "not_reg";
+	case 1U: return "registered";
+	case 2U: return "searching";
+	case 3U: return "denied";
+	default: return "unknown";
+	}
+}
+
+static const char *
+mpss_m2_nas_rat_str(const struct mpss_m2_nas_state *n)
+{
+	if (n == NULL) {
+		return "NONE";
+	}
+	if ((n->sys_info_ok && n->nr5g_srv == QMI_NAS_SRV_AVAILABLE) ||
+	    (n->serving_ok && n->serving_rat == QMI_NAS_RAT_NR5G)) {
+		return "NR5G-SA";
+	}
+	bool on_lte = (n->sys_info_ok && n->lte_srv == QMI_NAS_SRV_AVAILABLE) ||
+	    (n->serving_ok && n->serving_rat == QMI_NAS_RAT_LTE);
+	if (on_lte) {
+		if ((n->sys_info_ok && n->eutra_nr5g_avail && !n->dcnr_restricted) ||
+		    (n->sig_info_ok && n->nr_sig_valid)) {
+			return "NR5G-NSA";
+		}
+		return "LTE";
+	}
+	if (n->serving_ok) {
+		if (n->serving_rat == QMI_NAS_RAT_UMTS || n->serving_rat == QMI_NAS_RAT_TDSCDMA) {
+			return "UMTS";
+		}
+		if (n->serving_rat == QMI_NAS_RAT_GSM) {
+			return "GSM";
+		}
+	}
+	if (n->sys_info_ok) {
+		if (n->wcdma_srv == QMI_NAS_SRV_AVAILABLE) {
+			return "UMTS";
+		}
+		if (n->gsm_srv == QMI_NAS_SRV_AVAILABLE) {
+			return "GSM";
+		}
+	}
+	return "NONE";
+}
+
+/* Validate strict TLV stream framing and optionally check QMI Result TLV 0x02 == {0,0} */
+static bool
+m2_validate_tlv_stream(const uint8_t *tlvs, uint32_t tlv_len, bool require_ok_res,
+    uint16_t *res_out, uint16_t *err_out)
+{
+	uint32_t off = 0U;
+	bool saw_res = false;
+	uint16_t res = 0U, err = 0U;
+
+	if (res_out != NULL) {
+		*res_out = 0U;
+	}
+	if (err_out != NULL) {
+		*err_out = 0U;
+	}
+	if (tlvs == NULL && tlv_len > 0U) {
+		return false;
+	}
+	while (off + 3U <= tlv_len) {
+		uint8_t t = tlvs[off];
+		uint16_t l = (uint16_t)tlvs[off + 1U] | ((uint16_t)tlvs[off + 2U] << 8);
+		if ((uint32_t)l > tlv_len - off - 3U) {
+			return false;
+		}
+		if (t == 0x02U && require_ok_res) {
+			if (saw_res || l != 4U) {
+				return false;
+			}
+			saw_res = true;
+			res = (uint16_t)tlvs[off + 3U] | ((uint16_t)tlvs[off + 4U] << 8);
+			err = (uint16_t)tlvs[off + 5U] | ((uint16_t)tlvs[off + 6U] << 8);
+		}
+		off += 3U + (uint32_t)l;
+	}
+	if (off != tlv_len) {
+		return false;
+	}
+	if (res_out != NULL) {
+		*res_out = res;
+	}
+	if (err_out != NULL) {
+		*err_out = err;
+	}
+	if (require_ok_res && (!saw_res || res != 0U)) {
+		return false;
+	}
+	return true;
+}
+
+static uint16_t
+m2_le16(const uint8_t *p)
+{
+	return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+/* ---- M2-1. QMI UIM legacy & extended GET_CARD_STATUS / STATUS_CHANGE_IND parser ---- */
+
+struct m2_uim_layout {
+	const uint8_t *cards;
+	uint16_t       cards_len;
+	uint8_t        num_cards;
+	uint8_t        n_gw;
+	uint8_t        n_1x;
+	uint16_t       gw_pri;
+	uint16_t       gw_sec;
+	uint16_t       x1_pri;
+	uint16_t       x1_sec;
+};
+
+static bool
+m2_uim_parse_layout(const uint8_t *v, uint16_t len, bool extended, struct m2_uim_layout *out)
+{
+	uint32_t off = 0U;
+	struct m2_uim_layout l;
+
+	memset(&l, 0, sizeof(l));
+	l.gw_pri = 0xFFFFU;
+	l.gw_sec = 0xFFFFU;
+	l.x1_pri = 0xFFFFU;
+	l.x1_sec = 0xFFFFU;
+
+	if (v == NULL || len < (extended ? 3U : 9U)) {
+		return false;
+	}
+	if (extended) {
+		l.n_gw = v[off++];
+		if (l.n_gw > 5U || 2U * (uint32_t)l.n_gw >= (uint32_t)len - off) {
+			return false;
+		}
+		if (l.n_gw >= 1U) {
+			l.gw_pri = m2_le16(v + off);
+		}
+		if (l.n_gw >= 2U) {
+			l.gw_sec = m2_le16(v + off + 2U);
+		}
+		off += 2U * (uint32_t)l.n_gw;
+
+		l.n_1x = v[off++];
+		if (l.n_1x > 5U || 2U * (uint32_t)l.n_1x >= (uint32_t)len - off) {
+			return false;
+		}
+		if (l.n_1x >= 1U) {
+			l.x1_pri = m2_le16(v + off);
+		}
+		if (l.n_1x >= 2U) {
+			l.x1_sec = m2_le16(v + off + 2U);
+		}
+		off += 2U * (uint32_t)l.n_1x;
+	} else {
+		l.n_gw = 2U;
+		l.n_1x = 2U;
+		l.gw_pri = m2_le16(v + 0U);
+		l.x1_pri = m2_le16(v + 2U);
+		l.gw_sec = m2_le16(v + 4U);
+		l.x1_sec = m2_le16(v + 6U);
+		off = 8U;
+	}
+
+	l.num_cards = v[off++];
+	if (l.num_cards > (extended ? 5U : 2U)) {
+		return false;
+	}
+	l.cards = v + off;
+	l.cards_len = (uint16_t)(len - off);
+
+	/* Strict walk over every card and application record to verify exact length */
+	for (uint8_t s = 0U; s < l.num_cards; s++) {
+		if ((uint32_t)len - off < 6U) {
+			return false;
+		}
+		uint8_t apps = v[off + 5U];
+		if (apps > (extended ? 20U : 8U)) {
+			return false;
+		}
+		off += 6U;
+		for (uint8_t a = 0U; a < apps; a++) {
+			if ((uint32_t)len - off < 14U) {
+				return false;
+			}
+			uint8_t aid_len = v[off + 6U];
+			if (aid_len > 32U || (uint32_t)len - off < 14U + (uint32_t)aid_len) {
+				return false;
+			}
+			off += 14U + (uint32_t)aid_len;
+		}
+	}
+	if (off != (uint32_t)len) {
+		return false;
+	}
+	*out = l;
+	return true;
+}
+
+static int8_t
+m2_uim_parse_slot0_flag(const uint8_t *v, uint16_t len, uint8_t max_slots)
+{
+	if (v == NULL) {
+		return -1; /* TLV absent */
+	}
+	if (len < 1U || v[0] > max_slots || (uint32_t)len != 1U + (uint32_t)v[0]) {
+		return -2; /* malformed */
+	}
+	if (v[0] == 0U) {
+		return -1; /* empty array */
+	}
+	if (v[1] > 1U) {
+		return -2; /* out-of-range flag */
+	}
+	return (int8_t)v[1];
+}
+
+static uint8_t
+m2_uim_effective_pin(uint8_t pin1, uint8_t upin, uint8_t upin_replaces)
+{
+	if (upin_replaces == 0U) {
+		return pin1;
+	}
+	if (upin_replaces == 1U) {
+		return upin;
+	}
+	return QMI_UIM_PIN_UNKNOWN;
+}
+
+static bool
+mpss_m2_uim_parse_card_status(const uint8_t *tlvs, uint32_t tlv_len, bool is_ind,
+    struct mpss_m2_uim_card_status *out)
+{
+	const uint8_t *leg_v = NULL, *ext_v = NULL, *val_v = NULL, *busy_v = NULL;
+	uint16_t leg_l = 0U, ext_l = 0U, val_l = 0U, busy_l = 0U;
+	struct m2_uim_layout leg, ext;
+	const struct m2_uim_layout *use;
+	bool leg_ok = false, ext_ok = false;
+
+	memset(out, 0, sizeof(*out));
+	out->idx_gw_pri = 0xFFFFU;
+	out->idx_gw_sec = 0xFFFFU;
+	out->idx_1x_pri = 0xFFFFU;
+	out->idx_1x_sec = 0xFFFFU;
+	out->slot0_validity = -1;
+	out->slot0_busy = -1;
+
+	if (!m2_validate_tlv_stream(tlvs, tlv_len, !is_ind, NULL, NULL)) {
+		return false;
+	}
+
+	/* Check duplicate card status / aux TLVs in known range */
+	{
+		uint32_t off = 0U;
+		uint8_t seen = 0U;
+		while (off + 3U <= tlv_len) {
+			uint8_t t = tlvs[off];
+			uint16_t l = m2_le16(tlvs + off + 1U);
+			if (t >= 0x10U && t <= 0x15U) {
+				uint8_t bit = (uint8_t)(1U << (t - 0x10U));
+				if ((seen & bit) != 0U) {
+					return false;
+				}
+				seen |= bit;
+			}
+			off += 3U + (uint32_t)l;
+		}
+	}
+
+	(void)m1_tlv_find(tlvs, tlv_len, 0x10U, &leg_v, &leg_l);
+	/* Legacy Qualcomm UIM IDL shifts optional TLV IDs by 1 between RESP (0x2F) and IND (0x32) */
+	(void)m1_tlv_find(tlvs, tlv_len, is_ind ? 0x12U : 0x13U, &ext_v, &ext_l);
+	(void)m1_tlv_find(tlvs, tlv_len, is_ind ? 0x11U : 0x12U, &val_v, &val_l);
+	if (!is_ind) {
+		(void)m1_tlv_find(tlvs, tlv_len, 0x15U, &busy_v, &busy_l);
+	}
+
+	if (leg_v != NULL) {
+		leg_ok = m2_uim_parse_layout(leg_v, leg_l, false, &leg);
+		if (!leg_ok) {
+			return false;
+		}
+	}
+	if (ext_v != NULL) {
+		ext_ok = m2_uim_parse_layout(ext_v, ext_l, true, &ext);
+		if (!ext_ok) {
+			return false;
+		}
+	}
+	if (!leg_ok && !ext_ok) {
+		return false;
+	}
+	/* If both legacy and extended TLVs are present, verify exact agreement */
+	if (leg_ok && ext_ok) {
+		if (leg.gw_pri != ext.gw_pri || leg.gw_sec != ext.gw_sec ||
+		    leg.x1_pri != ext.x1_pri || leg.x1_sec != ext.x1_sec ||
+		    leg.num_cards > ext.num_cards || leg.cards_len > ext.cards_len ||
+		    memcmp(leg.cards, ext.cards, leg.cards_len) != 0) {
+			return false;
+		}
+	}
+
+	use = ext_ok ? &ext : &leg;
+	out->valid = true;
+	out->is_extended = ext_ok;
+	out->num_cards = use->num_cards;
+	out->n_gw_roles = use->n_gw;
+	out->n_1x_roles = use->n_1x;
+	out->idx_gw_pri = use->gw_pri;
+	out->idx_gw_sec = use->gw_sec;
+	out->idx_1x_pri = use->x1_pri;
+	out->idx_1x_sec = use->x1_sec;
+	out->slot0_validity = m2_uim_parse_slot0_flag(val_v, val_l, ext_ok ? 5U : 5U);
+	out->slot0_busy = m2_uim_parse_slot0_flag(busy_v, busy_l, 5U);
+
+	/* Extract slot 0 summary, GW primary app, and first USIM candidate on slot 0 */
+	uint32_t off = 0U;
+	for (uint8_t s = 0U; s < use->num_cards; s++) {
+		uint8_t c_state = use->cards[off + 0U];
+		uint8_t upin = use->cards[off + 1U];
+		uint8_t c_err = use->cards[off + 4U];
+		uint8_t n_apps = use->cards[off + 5U];
+		off += 6U;
+
+		if (s == 0U) {
+			out->slot0_card_state = c_state;
+			out->slot0_upin_state = upin;
+			out->slot0_err_code = c_err;
+			out->slot0_num_apps = n_apps;
+		}
+		for (uint8_t a = 0U; a < n_apps; a++) {
+			uint8_t a_type = use->cards[off + 0U];
+			uint8_t a_state = use->cards[off + 1U];
+			uint8_t perso = use->cards[off + 2U];
+			uint8_t aid_len = use->cards[off + 6U];
+			uint8_t upin_rep = use->cards[off + 7U + aid_len];
+			uint8_t pin1 = use->cards[off + 8U + aid_len];
+			uint8_t eff_pin = m2_uim_effective_pin(pin1, upin, upin_rep);
+			uint16_t idx = (uint16_t)(((uint16_t)s << 8) | a);
+
+			struct mpss_m2_uim_app_info ai;
+			memset(&ai, 0, sizeof(ai));
+			ai.present = true;
+			ai.slot_idx = s;
+			ai.app_idx = a;
+			ai.app_type = a_type;
+			ai.app_state = a_state;
+			ai.perso_state = perso;
+			ai.pin1_state = pin1;
+			ai.upin_state = upin;
+			ai.upin_replaces = upin_rep;
+			ai.effective_pin = eff_pin;
+			ai.aid_len = aid_len;
+			if (aid_len > 0U && aid_len <= sizeof(ai.aid)) {
+				memcpy(ai.aid, use->cards + off + 7U, aid_len);
+			}
+
+			if (idx == use->gw_pri) {
+				out->gw_pri_app = ai;
+			}
+			if (s == 0U && a_type == QMI_UIM_APP_USIM && !out->slot0_first_usim.present) {
+				out->slot0_first_usim = ai;
+			}
+			if (s == 0U && (a_type == QMI_UIM_APP_USIM || idx == use->gw_pri)) {
+				if (eff_pin == QMI_UIM_PIN_NOT_VERIFIED ||
+				    eff_pin == QMI_UIM_PIN_BLOCKED ||
+				    eff_pin == QMI_UIM_PIN_PERM_BLOCKED ||
+				    a_state == QMI_UIM_APP_ST_PIN1_REQ ||
+				    a_state == QMI_UIM_APP_ST_PUK1_REQ ||
+				    a_state == QMI_UIM_APP_ST_BLOCKED) {
+					out->pin_stop_flag = true;
+				}
+			}
+			off += 14U + (uint32_t)aid_len;
+		}
+	}
+	return true;
+}
+
+/*
+ * Strict provisioning policy gate for UIM_CHANGE_PROVISIONING_SESSION (0x0038).
+ * ONLY returns M2_PROV_ALLOW when EVERY safety prerequisite holds; never retries, never sends PIN.
+ */
+static enum mpss_m2_prov_decision
+mpss_m2_uim_eval_prov(const struct mpss_m2_uim_state *u)
+{
+	const struct mpss_m2_uim_card_status *c = &u->card;
+	const struct mpss_m2_uim_app_info *usim = &c->slot0_first_usim;
+
+	if (!u->prov_enabled) {
+		return M2_PROV_DENY_DISABLED;
+	}
+	if (u->prov_attempted) {
+		return M2_PROV_DENY_ALREADY_ATTEMPTED;
+	}
+	if (!c->valid || c->num_cards == 0U) {
+		return M2_PROV_DENY_NO_STATUS;
+	}
+	if (c->slot0_validity == 0 || c->slot0_validity < -1) {
+		return M2_PROV_DENY_SLOT_INVALID;
+	}
+	if (c->slot0_busy == 1 || c->slot0_busy < -1) {
+		return M2_PROV_DENY_SLOT_BUSY;
+	}
+	if (c->slot0_card_state != QMI_UIM_CARD_PRESENT || c->slot0_err_code != 0U) {
+		return M2_PROV_DENY_NO_CARD;
+	}
+	if (c->idx_gw_pri != 0xFFFFU) {
+		return M2_PROV_DENY_ALREADY_ASSIGNED;
+	}
+	if (!usim->present || usim->app_type != QMI_UIM_APP_USIM) {
+		return M2_PROV_DENY_NO_USIM;
+	}
+	/* PIN stop checks take priority even if app_state reflects PIN1_REQ/PUK1_REQ/BLOCKED */
+	if (usim->effective_pin == QMI_UIM_PIN_NOT_VERIFIED ||
+	    usim->app_state == QMI_UIM_APP_ST_PIN1_REQ) {
+		return M2_PROV_DENY_PIN_REQUIRED;
+	}
+	if (usim->effective_pin == QMI_UIM_PIN_BLOCKED ||
+	    usim->effective_pin == QMI_UIM_PIN_PERM_BLOCKED ||
+	    usim->app_state == QMI_UIM_APP_ST_PUK1_REQ ||
+	    usim->app_state == QMI_UIM_APP_ST_BLOCKED) {
+		return M2_PROV_DENY_PIN_BLOCKED;
+	}
+	if (usim->app_state != QMI_UIM_APP_ST_DETECTED) {
+		return M2_PROV_DENY_NOT_DETECTED;
+	}
+	if (usim->aid_len == 0U || usim->aid_len > sizeof(usim->aid)) {
+		return M2_PROV_DENY_BAD_AID;
+	}
+	return M2_PROV_ALLOW;
+}
+
+static bool
+mpss_m2_uim_encode_event_reg(uint32_t mask, uint8_t *out, uint32_t cap, uint32_t *len_out)
+{
+	uint32_t pos = 7U;
+
+	if (out == NULL || len_out == NULL || cap < 16U) {
+		return false;
+	}
+	if (!m1_tlv_put_u32(out, cap, &pos, 0x01U, mask)) {
+		return false;
+	}
+	*len_out = pos;
+	return true;
+}
+
+/*
+ * Encode QMI_UIM_CHANGE_PROVISIONING_SESSION (0x0038) REQ:
+ *   TLV 0x01: Session Change { u8 session_type = 0x00 (GW Primary), u8 activate = 1 }
+ *   TLV 0x10: Application Information { u8 slot (1-based = 1), u8 aid_len, u8 aid[aid_len] }
+ */
+static bool
+mpss_m2_uim_encode_change_prov(uint8_t slot_1based, const uint8_t *aid, uint8_t aid_len,
+    uint8_t *out, uint32_t cap, uint32_t *len_out)
+{
+	uint32_t pos = 7U;
+	uint8_t sess[2] = { QMI_UIM_SESS_TYPE_GW_PRI, 1U };
+	uint8_t app_info[34];
+
+	if (out == NULL || len_out == NULL || aid == NULL || slot_1based == 0U ||
+	    aid_len == 0U || aid_len > 32U || cap < 48U) {
+		return false;
+	}
+	app_info[0] = slot_1based;
+	app_info[1] = aid_len;
+	memcpy(app_info + 2U, aid, aid_len);
+	if (!m1_tlv_put(out, cap, &pos, 0x01U, sess, (uint16_t)sizeof(sess)) ||
+	    !m1_tlv_put(out, cap, &pos, 0x10U, app_info, (uint16_t)(2U + aid_len))) {
+		return false;
+	}
+	*len_out = pos;
+	return true;
+}
+
+/* ---- M2-2. QMI NAS indication registration & TLV parsers ---- */
+
+static bool
+mpss_m2_nas_encode_ind_reg(uint8_t *out, uint32_t cap, uint32_t *len_out)
+{
+	uint32_t pos = 7U;
+	uint8_t on = 1U;
+
+	if (out == NULL || len_out == NULL || cap < 24U) {
+		return false;
+	}
+	/* Official libqmi qmi-service-nas.json 0x0003: 0x13=Serving System, 0x18=Sys Info, 0x19=Sig Info */
+	if (!m1_tlv_put(out, cap, &pos, 0x13U, &on, 1U) ||
+	    !m1_tlv_put(out, cap, &pos, 0x18U, &on, 1U) ||
+	    !m1_tlv_put(out, cap, &pos, 0x19U, &on, 1U)) {
+		return false;
+	}
+	*len_out = pos;
+	return true;
+}
+
+static uint8_t
+m2_nas_rat_rank(uint8_t rat)
+{
+	switch (rat) {
+	case QMI_NAS_RAT_NR5G:    return 5U;
+	case QMI_NAS_RAT_LTE:     return 4U;
+	case QMI_NAS_RAT_UMTS:    return 3U;
+	case QMI_NAS_RAT_TDSCDMA: return 2U;
+	case QMI_NAS_RAT_GSM:     return 1U;
+	default:                  return 0U;
+	}
+}
+
+static void
+m2_nas_format_plmn(char *dst, size_t cap, uint16_t mcc, uint16_t mnc, bool pcs_3digit)
+{
+	if (mcc == 0U || mcc > 999U || mnc > 999U) {
+		m1_strlcpy(dst, "none", cap);
+		return;
+	}
+	if (pcs_3digit || mnc >= 100U) {
+		snprintf(dst, cap, "%03u-%03u", (unsigned)mcc, (unsigned)mnc);
+	} else {
+		snprintf(dst, cap, "%03u-%02u", (unsigned)mcc, (unsigned)mnc);
+	}
+}
+
+/*
+ * Parse QMI_NAS_GET_SERVING_SYSTEM RESP & SERVING_SYSTEM_IND (0x0024):
+ *   TLV 0x01: [0]=reg_state, [1]=cs_attach, [2]=ps_attach, [3]=sel_net,
+ *             [4]=radio_if_count, [5..5+count-1]=radio_if[] (EXACT offset, no off-by-one!)
+ *   TLV 0x12: [0..1]=mcc, [2..3]=mnc, [4]=desc_len, [5..]=description
+ *   TLV 0x27: [0..1]=mcc, [2..3]=mnc, [4]=includes_pcs_digit
+ */
+static bool
+mpss_m2_nas_parse_serving(const uint8_t *tlvs, uint32_t tlv_len, bool is_ind,
+    struct mpss_m2_nas_state *st)
+{
+	const uint8_t *v = NULL;
+	uint16_t vl = 0U;
+	uint8_t best_rat = QMI_NAS_RAT_NONE;
+	uint8_t best_rank = 0U;
+
+	if (st == NULL || !m2_validate_tlv_stream(tlvs, tlv_len, !is_ind, NULL, NULL)) {
+		return false;
+	}
+	/* Reject duplicate TLV 0x01 */
+	{
+		uint32_t off = 0U;
+		uint32_t cnt01 = 0U;
+		while (off + 3U <= tlv_len) {
+			uint8_t t = tlvs[off];
+			uint16_t l = m2_le16(tlvs + off + 1U);
+			if (t == 0x01U) {
+				cnt01++;
+			}
+			off += 3U + (uint32_t)l;
+		}
+		if (cnt01 != 1U) {
+			return false;
+		}
+	}
+
+	if (!m1_tlv_find(tlvs, tlv_len, 0x01U, &v, &vl)) {
+		return false;
+	}
+	/* Exact length check: 4 scalar bytes + 1 count byte + count RAT bytes */
+	if (vl < 5U || (uint32_t)vl != 5U + (uint32_t)v[4]) {
+		return false;
+	}
+	st->reg_state = v[0];
+	st->cs_attach = v[1];
+	st->ps_attach = v[2];
+	st->sel_net = v[3];
+	for (uint8_t i = 0U; i < v[4]; i++) {
+		uint8_t r = v[5U + i];
+		uint8_t rk = m2_nas_rat_rank(r);
+		if (rk > best_rank) {
+			best_rank = rk;
+			best_rat = r;
+		}
+	}
+	st->serving_rat = best_rat;
+	st->serving_ok = true;
+	st->serving_rx_cnt++;
+
+	if (m1_tlv_find(tlvs, tlv_len, 0x27U, &v, &vl) && vl >= 5U) {
+		st->mnc_pcs_3digit = (v[4] != 0U);
+	}
+	if (m1_tlv_find(tlvs, tlv_len, 0x12U, &v, &vl) && vl >= 5U) {
+		uint16_t mcc = m2_le16(v + 0U);
+		uint16_t mnc = m2_le16(v + 2U);
+		uint8_t dlen = v[4];
+		if (mcc > 0U && mcc <= 999U && mnc <= 999U) {
+			st->mcc = mcc;
+			st->mnc = mnc;
+			st->plmn_valid = true;
+			m2_nas_format_plmn(st->plmn_str, sizeof(st->plmn_str), mcc, mnc, st->mnc_pcs_3digit);
+		}
+		if (dlen > 0U && 5U + (uint32_t)dlen <= (uint32_t)vl) {
+			m1_sanitize_str(st->oper_name, sizeof(st->oper_name), v + 5U, dlen);
+		}
+	}
+	return true;
+}
+
+static bool
+m2_parse_ascii_mcc_mnc(const uint8_t mcc_b[3], const uint8_t mnc_b[3],
+    uint16_t *mcc_out, uint16_t *mnc_out, bool *pcs3_out)
+{
+	uint16_t mcc = 0U, mnc = 0U;
+	bool pcs3 = false;
+
+	for (unsigned i = 0U; i < 3U; i++) {
+		if (mcc_b[i] < '0' || mcc_b[i] > '9') {
+			return false;
+		}
+		mcc = (uint16_t)(mcc * 10U + (uint16_t)(mcc_b[i] - '0'));
+	}
+	for (unsigned i = 0U; i < 2U; i++) {
+		if (mnc_b[i] < '0' || mnc_b[i] > '9') {
+			return false;
+		}
+		mnc = (uint16_t)(mnc * 10U + (uint16_t)(mnc_b[i] - '0'));
+	}
+	if (mnc_b[2] >= '0' && mnc_b[2] <= '9') {
+		mnc = (uint16_t)(mnc * 10U + (uint16_t)(mnc_b[2] - '0'));
+		pcs3 = true;
+	} else if (mnc_b[2] != 0xFFU && mnc_b[2] != 0U && mnc_b[2] != ' ') {
+		return false;
+	}
+	*mcc_out = mcc;
+	*mnc_out = mnc;
+	*pcs3_out = pcs3;
+	return mcc > 0U;
+}
+
+/* Parse common 3GPP System Info v2 prefix (GSM 0x17, WCDMA 0x18, LTE 0x19, NR5G 0x4B/0x4D) */
+static void
+m2_nas_apply_sysinfo_block(const uint8_t *v, uint16_t vl, bool prefer_plmn, struct mpss_m2_nas_state *st)
+{
+	if (v == NULL || vl < 2U) {
+		return;
+	}
+	if (v[0] != 0U) {
+		st->sys_domain = v[1];
+	}
+	/* [19]=net_id_valid, [20..22]=MCC ASCII[3], [23..25]=MNC ASCII[3] */
+	if (vl >= 26U && v[19] != 0U && (prefer_plmn || !st->plmn_valid)) {
+		uint16_t mcc = 0U, mnc = 0U;
+		bool pcs3 = false;
+		if (m2_parse_ascii_mcc_mnc(v + 20U, v + 23U, &mcc, &mnc, &pcs3)) {
+			st->mcc = mcc;
+			st->mnc = mnc;
+			st->mnc_pcs_3digit = pcs3;
+			st->plmn_valid = true;
+			m2_nas_format_plmn(st->plmn_str, sizeof(st->plmn_str), mcc, mnc, pcs3);
+		}
+	}
+}
+
+static bool
+mpss_m2_nas_parse_sys_info(const uint8_t *tlvs, uint32_t tlv_len, bool is_ind,
+    struct mpss_m2_nas_state *st)
+{
+	const uint8_t *v = NULL;
+	uint16_t vl = 0U;
+	bool saw_any = false;
+	uint8_t nr_srv_tlv = is_ind ? 0x4CU : 0x4AU;
+	uint8_t nr_sys_tlv = is_ind ? 0x4DU : 0x4BU;
+	uint8_t endc_tlv   = is_ind ? 0x50U : 0x4EU;
+	uint8_t dcnr_tlv   = is_ind ? 0x51U : 0x4FU;
+
+	if (st == NULL || !m2_validate_tlv_stream(tlvs, tlv_len, !is_ind, NULL, NULL)) {
+		return false;
+	}
+	if (m1_tlv_find(tlvs, tlv_len, 0x12U, &v, &vl) && vl >= 1U) {
+		st->gsm_srv = v[0];
+		saw_any = true;
+	}
+	if (m1_tlv_find(tlvs, tlv_len, 0x13U, &v, &vl) && vl >= 1U) {
+		st->wcdma_srv = v[0];
+		saw_any = true;
+	}
+	if (m1_tlv_find(tlvs, tlv_len, 0x14U, &v, &vl) && vl >= 1U) {
+		st->lte_srv = v[0];
+		saw_any = true;
+	}
+	if (m1_tlv_find(tlvs, tlv_len, nr_srv_tlv, &v, &vl) && vl >= 1U) {
+		st->nr5g_srv = v[0];
+		saw_any = true;
+	}
+	if (m1_tlv_find(tlvs, tlv_len, 0x17U, &v, &vl) && vl >= 2U) {
+		m2_nas_apply_sysinfo_block(v, vl, false, st);
+		saw_any = true;
+	}
+	if (m1_tlv_find(tlvs, tlv_len, 0x18U, &v, &vl) && vl >= 2U) {
+		m2_nas_apply_sysinfo_block(v, vl, false, st);
+		saw_any = true;
+	}
+	if (m1_tlv_find(tlvs, tlv_len, 0x19U, &v, &vl) && vl >= 2U) {
+		m2_nas_apply_sysinfo_block(v, vl, st->lte_srv == QMI_NAS_SRV_AVAILABLE, st);
+		saw_any = true;
+	}
+	if (m1_tlv_find(tlvs, tlv_len, nr_sys_tlv, &v, &vl) && vl >= 2U) {
+		m2_nas_apply_sysinfo_block(v, vl, st->nr5g_srv == QMI_NAS_SRV_AVAILABLE, st);
+		saw_any = true;
+	}
+	if (m1_tlv_find(tlvs, tlv_len, endc_tlv, &v, &vl) && vl >= 1U) {
+		st->eutra_nr5g_avail = (v[0] != 0U);
+		saw_any = true;
+	}
+	if (m1_tlv_find(tlvs, tlv_len, dcnr_tlv, &v, &vl) && vl >= 1U) {
+		st->dcnr_restricted = (v[0] != 0U);
+		saw_any = true;
+	}
+	if (!saw_any) {
+		return false;
+	}
+	st->sys_info_ok = true;
+	st->sys_info_rx_cnt++;
+	return true;
+}
+
+/*
+ * Parse QMI_NAS_GET_SIG_INFO (0x004F) / SIG_INFO_IND (0x0051) in pure integers (FP_ARITH=0):
+ *   TLV 0x14 (LTE, 6 B): int8 rssi, int8 rsrq, int16 rsrp (dBm), int16 snr (0.1 dB)
+ *   TLV 0x17 (5G NR, 4..6 B): int16 ss_rsrp (dBm), int16 ss_snr (0.1 dB), [optional int16 ss_rsrq]
+ *   TLV 0x18 (5G NR Extended, 2 B): int16 ss_rsrq (dB)
+ */
+static bool
+mpss_m2_nas_parse_sig_info(const uint8_t *tlvs, uint32_t tlv_len, bool is_ind,
+    struct mpss_m2_nas_state *st)
+{
+	const uint8_t *v = NULL;
+	uint16_t vl = 0U;
+	bool saw_any = false;
+
+	if (st == NULL || !m2_validate_tlv_stream(tlvs, tlv_len, !is_ind, NULL, NULL)) {
+		return false;
+	}
+	/* LTE TLV 0x14 */
+	if (m1_tlv_find(tlvs, tlv_len, 0x14U, &v, &vl) && vl >= 6U) {
+		int8_t rssi = (int8_t)v[0];
+		int8_t rsrq = (int8_t)v[1];
+		int16_t rsrp = (int16_t)m2_le16(v + 2U);
+		int16_t snr = (int16_t)m2_le16(v + 4U);
+		if (rsrp >= -140 && rsrp <= -40) {
+			st->lte_sig_valid = true;
+			st->lte_rssi = rssi;
+			st->lte_rsrq = rsrq;
+			st->lte_rsrp = rsrp;
+			st->lte_snr_deci = (snr >= -200 && snr <= 400) ? snr : MPSS_M2_SIG_UNAVAIL;
+			saw_any = true;
+		}
+	}
+	/* 5G NR TLV 0x17 (+ optional TLV 0x18 for SS-RSRQ) */
+	if (m1_tlv_find(tlvs, tlv_len, 0x17U, &v, &vl) && vl >= 4U) {
+		int16_t rsrp = (int16_t)m2_le16(v + 0U);
+		int16_t snr = (int16_t)m2_le16(v + 2U);
+		int16_t rsrq = MPSS_M2_SIG_UNAVAIL;
+		if (vl >= 6U) {
+			rsrq = (int16_t)m2_le16(v + 4U);
+		}
+		const uint8_t *v18 = NULL;
+		uint16_t l18 = 0U;
+		if (m1_tlv_find(tlvs, tlv_len, 0x18U, &v18, &l18) && l18 >= 2U) {
+			rsrq = (int16_t)m2_le16(v18);
+		}
+		if (rsrp >= -156 && rsrp <= -31) {
+			st->nr_sig_valid = true;
+			st->nr_ss_rsrp = rsrp;
+			st->nr_ss_snr_deci = (snr >= -230 && snr <= 400) ? snr : MPSS_M2_SIG_UNAVAIL;
+			st->nr_ss_rsrq = (rsrq >= -43 && rsrq <= 20) ? rsrq : MPSS_M2_SIG_UNAVAIL;
+			saw_any = true;
+		}
+	}
+	if (!saw_any) {
+		return false;
+	}
+	st->sig_info_ok = true;
+	st->sig_info_rx_cnt++;
+	return true;
+}
+
+static void
+m2_fmt_deci_db(char *dst, size_t cap, int16_t deci)
+{
+	if (deci == MPSS_M2_SIG_UNAVAIL) {
+		m1_strlcpy(dst, "na", cap);
+		return;
+	}
+	int32_t v = (int32_t)deci;
+	bool neg = v < 0;
+	uint32_t mag = (uint32_t)(neg ? -v : v);
+	snprintf(dst, cap, "%s%u.%u", neg ? "-" : "", mag / 10U, mag % 10U);
+}
+
+/* Format privacy-safe, pure-integer sysctl hw.nx789j_mpss_m2 summary (ZERO IMSI/ICCID/AID/FP) */
+static void
+mpss_m2_format_summary(const struct mpss_m2_state *m2, char *buf, size_t cap)
+{
+	const struct mpss_m2_uim_state *u = &m2->uim;
+	const struct mpss_m2_uim_card_status *c = &u->card;
+	const struct mpss_m2_nas_state *n = &m2->nas;
+	const struct mpss_m2_uim_app_info *rep_app = c->gw_pri_app.present ? &c->gw_pri_app : &c->slot0_first_usim;
+	char lte_snr[16], nr_snr[16], lte_s[40], nr_s[40];
+
+	if (n->lte_sig_valid) {
+		m2_fmt_deci_db(lte_snr, sizeof(lte_snr), n->lte_snr_deci);
+		snprintf(lte_s, sizeof(lte_s), "%d/%d/%s", (int)n->lte_rsrp, (int)n->lte_rsrq, lte_snr);
+	} else {
+		m1_strlcpy(lte_s, "na", sizeof(lte_s));
+	}
+	if (n->nr_sig_valid) {
+		m2_fmt_deci_db(nr_snr, sizeof(nr_snr), n->nr_ss_snr_deci);
+		if (n->nr_ss_rsrq != MPSS_M2_SIG_UNAVAIL) {
+			snprintf(nr_s, sizeof(nr_s), "%d/%d/%s", (int)n->nr_ss_rsrp, (int)n->nr_ss_rsrq, nr_snr);
+		} else {
+			snprintf(nr_s, sizeof(nr_s), "%d/na/%s", (int)n->nr_ss_rsrp, nr_snr);
+		}
+	} else {
+		m1_strlcpy(nr_s, "na", sizeof(nr_s));
+	}
+
+	snprintf(buf, cap,
+	    "active=%u prov_en=%u "
+	    "uim(ok=%u,fmt=%s,cards=%u,st=%u,err=%u,val=%d,busy=%d,gw=0x%04x/0x%04x,usim=%u,app_st=%u,pin=%s,prov=%s,att=%u,rc=%d/%d,ind=%u) "
+	    "nas(ok=%u,reg=%u/%s,cs=%u,ps=%u,rat=%s,plmn=%s,oper=%s,srv=g%u/w%u/l%u/n%u,dom=%u,endc=%u/%u,lte=%s,nr=%s,rx=%u/%u/%u)",
+	    m2->active ? 1U : 0U, u->prov_enabled ? 1U : 0U,
+	    c->valid ? 1U : 0U, c->valid ? (c->is_extended ? "ext" : "leg") : "none",
+	    c->num_cards, c->slot0_card_state, c->slot0_err_code,
+	    (int)c->slot0_validity, (int)c->slot0_busy,
+	    c->idx_gw_pri, c->idx_gw_sec,
+	    c->slot0_first_usim.present ? 1U : 0U,
+	    rep_app->present ? rep_app->app_state : 0U,
+	    rep_app->present ? mpss_m2_pin_name(rep_app->effective_pin) : "none",
+	    mpss_m2_prov_decision_name(u->last_prov_decision),
+	    u->prov_attempted ? 1U : 0U, u->prov_res, u->prov_err, u->ind_rx_cnt,
+	    (n->serving_ok || n->sys_info_ok || n->sig_info_ok) ? 1U : 0U,
+	    n->reg_state, n->serving_ok ? mpss_m2_reg_name(n->reg_state) : "none",
+	    n->cs_attach, n->ps_attach, mpss_m2_nas_rat_str(n),
+	    n->plmn_valid ? n->plmn_str : "none",
+	    n->oper_name[0] ? n->oper_name : "none",
+	    n->gsm_srv, n->wcdma_srv, n->lte_srv, n->nr5g_srv, n->sys_domain,
+	    n->eutra_nr5g_avail ? 1U : 0U, n->dcnr_restricted ? 1U : 0U,
+	    lte_s, nr_s, n->serving_rx_cnt, n->sys_info_rx_cnt, n->sig_info_rx_cnt);
+}
+
+#endif /* !HAKIOS_MODEM_M1_HOST_TEST || HAKIOS_MODEM_M2_HOST_TEST */
+
+/* ==========================================================================================
+ * M1/M2 KERNEL-ONLY RESIDENT ORCHESTRATOR (mpss_probe=5 / mpss_probe=6)
  * ========================================================================================== */
 
 #ifndef HAKIOS_MODEM_M1_HOST_TEST
@@ -5970,7 +7053,30 @@ sysctl_nx789j_mpss_verify_efs(__unused struct sysctl_oid *oidp, __unused void *a
 SYSCTL_PROC(_hw, OID_AUTO, nx789j_mpss_verify_efs, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, sysctl_nx789j_mpss_verify_efs, "I", "Verify LUN 5 EFS SHA-256 unchanged (0=CLEAN)");
 
-/* Heap-allocated M1 runtime state (keeps every kernel stack frame well under 2 KiB) */
+static struct mpss_m2_state m2_stats;
+
+static int
+sysctl_nx789j_mpss_m2(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	char buf[640];
+	struct mpss_m2_state s;
+
+	lck_mtx_lock(&modem_l1_lock);
+	s = m2_stats;
+	lck_mtx_unlock(&modem_l1_lock);
+
+	/* Privacy hygiene: zero internal AID bytes on stack copy before formatting */
+	memset(s.uim.card.gw_pri_app.aid, 0, sizeof(s.uim.card.gw_pri_app.aid));
+	memset(s.uim.card.slot0_first_usim.aid, 0, sizeof(s.uim.card.slot0_first_usim.aid));
+	mpss_m2_format_summary(&s, buf, sizeof(buf));
+	return sysctl_io_string(req, buf, sizeof(buf), 0, NULL);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_mpss_m2, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_nx789j_mpss_m2, "A", "NX789J SM8750 MPSS M2 SIM/UIM & NAS read-only diagnostics");
+
+/* Heap-allocated M1/M2 runtime state (keeps every kernel stack frame well under 2 KiB) */
 struct mpss_m1_ctx {
 	struct mpss_gl_ctx       gl;
 	struct mpss_qmi_sess     qmi;
@@ -5980,6 +7086,11 @@ struct mpss_m1_ctx {
 	struct mpss_m1_rmtfs     rmtfs;
 	struct mpss_m1_ssreq     ssreq;
 	struct mpss_m1_servreg   servreg;
+	struct mpss_m2_state     m2;
+	bool                     m2_enabled;
+	bool                     m2_prov_attempted_ever;
+	bool                     uim_ready_nas_refreshed;
+	uint64_t                 nas_last_poll_ms;
 	uint64_t                 stage_base;
 	vm_offset_t              rmtfs_va;
 	uint32_t                 rmtfs_sz;
@@ -6336,6 +7447,235 @@ mpss_m1_handle_dms_resp(struct mpss_m1_ctx *ctx, uint16_t msg_id, const uint8_t 
 }
 
 static void
+mpss_m2_uim_maybe_provision(struct mpss_m1_ctx *ctx)
+{
+	struct mpss_m2_uim_state *u = &ctx->m2.uim;
+	struct mpss_qmi_sess *q = &ctx->qmi;
+	enum mpss_m2_prov_decision dec;
+	uint8_t pkt[64];
+	uint32_t plen = 0U;
+
+	if (!ctx->m2_enabled || !q->uim_found) {
+		return;
+	}
+	dec = mpss_m2_uim_eval_prov(u);
+	if (dec != u->last_prov_decision) {
+		u->last_prov_decision = dec;
+		if (dec == M2_PROV_DENY_PIN_REQUIRED || dec == M2_PROV_DENY_PIN_BLOCKED) {
+			say("mpss-m2:   UIM provisioning STOPPED (%s; NEVER sending PIN)\n",
+			    mpss_m2_prov_decision_name(dec));
+		} else if (u->prov_enabled && dec != M2_PROV_ALLOW) {
+			say("mpss-m2:   UIM provisioning gate=%s\n", mpss_m2_prov_decision_name(dec));
+		}
+	}
+	if (dec != M2_PROV_ALLOW) {
+		return;
+	}
+	const struct mpss_m2_uim_app_info *usim = &u->card.slot0_first_usim;
+	if (!mpss_m2_uim_encode_change_prov(1U, usim->aid, usim->aid_len, pkt, (uint32_t)sizeof(pkt), &plen)) {
+		u->last_prov_decision = M2_PROV_DENY_BAD_AID;
+		return;
+	}
+	/* One-shot: mark attempted BEFORE sending (and persist across SSR) so failure is NEVER retried */
+	u->prov_attempted = true;
+	ctx->m2_prov_attempted_ever = true;
+	u->prov_txn = 0x2100U;
+	int err = m1_send_qmi(m1_cb_qmi_tx, ctx, QRTR_LOCAL_PORT_UIM, q->uim_node, q->uim_port,
+	    QMI_FLAG_REQ, u->prov_txn, QMI_UIM_CHANGE_PROV_SESS, pkt, plen);
+	say("mpss-m2:   UIM CHANGE_PROVISIONING_SESSION (GW primary -> slot=1 app=%u, aid_len=%u) sent rc=%d (one-shot)\n",
+	    usim->app_idx, usim->aid_len, err);
+}
+
+static void
+mpss_m2_uim_handle_rx(struct mpss_m1_ctx *ctx, uint32_t src_node, uint32_t src_port,
+    uint8_t flags, uint16_t txn, uint16_t msg_id, const uint8_t *tlvs, uint32_t tlv_len)
+{
+	struct mpss_qmi_sess *q = &ctx->qmi;
+	struct mpss_m2_uim_state *u = &ctx->m2.uim;
+
+	if (!q->uim_found || src_node != q->uim_node || src_port != q->uim_port) {
+		return;
+	}
+	if (msg_id == QMI_UIM_EVENT_REG && flags == QMI_FLAG_RESP) {
+		uint16_t res = 0U, err = 0U;
+		bool ok = m2_validate_tlv_stream(tlvs, tlv_len, true, &res, &err);
+		u->event_reg_ok = ok;
+		say("mpss-m2:   UIM EVENT_REG (mask=0x%x): %s (res=%u err=%u)\n",
+		    QMI_UIM_EVENT_MASK_M2, ok ? "OK" : "ERR", res, err);
+		return;
+	}
+	if (msg_id == QMI_UIM_CHANGE_PROV_SESS && flags == QMI_FLAG_RESP) {
+		uint16_t res = 0U, err = 0U;
+		if (txn != u->prov_txn) {
+			return;
+		}
+		(void)m2_validate_tlv_stream(tlvs, tlv_len, true, &res, &err);
+		u->prov_resp_rx = true;
+		u->prov_res = (int32_t)res;
+		u->prov_err = (int32_t)err;
+		say("mpss-m2:   UIM CHANGE_PROVISIONING_SESSION resp: res=%u err=%u%s\n",
+		    res, err, res != 0U ? " (failed, NOT retrying)" : " (OK -> refreshing card status)");
+		if (res == 0U) {
+			qmi_send_empty_req(&ctx->gl, QRTR_LOCAL_PORT_UIM, q->uim_node, q->uim_port,
+			    0x2101U, QMI_UIM_GET_CARD_STATUS);
+		}
+		return;
+	}
+	if (msg_id == QMI_UIM_GET_CARD_STATUS || msg_id == QMI_UIM_STATUS_CHANGE_IND) {
+		bool is_ind = (msg_id == QMI_UIM_STATUS_CHANGE_IND);
+		if (flags != (is_ind ? QMI_FLAG_IND : QMI_FLAG_RESP)) {
+			return;
+		}
+		if (!is_ind) {
+			qmi_handle_uim_resp(q, msg_id, tlvs, tlv_len);
+		}
+		struct mpss_m2_uim_card_status parsed;
+		if (!mpss_m2_uim_parse_card_status(tlvs, tlv_len, is_ind, &parsed)) {
+			say("mpss-m2:   UIM %s (0x%04x) malformed/error (len=%u)\n",
+			    is_ind ? "STATUS_CHANGE_IND" : "GET_CARD_STATUS", msg_id, tlv_len);
+			return;
+		}
+		u->card = parsed;
+		u->status_rx_cnt++;
+		if (is_ind) {
+			u->ind_rx_cnt++;
+		}
+		const struct mpss_m2_uim_app_info *ra = parsed.gw_pri_app.present ?
+		    &parsed.gw_pri_app : &parsed.slot0_first_usim;
+		say("mpss-m2:   UIM %s fmt=%s cards=%u s0(card=%u err=%u val=%d busy=%d apps=%u) gw=0x%04x/0x%04x app(usim=%u st=%u pin=%s)\n",
+		    is_ind ? "IND" : "CARD", parsed.is_extended ? "ext" : "leg",
+		    parsed.num_cards, parsed.slot0_card_state, parsed.slot0_err_code,
+		    (int)parsed.slot0_validity, (int)parsed.slot0_busy, parsed.slot0_num_apps,
+		    parsed.idx_gw_pri, parsed.idx_gw_sec,
+		    parsed.slot0_first_usim.present ? 1U : 0U,
+		    ra->present ? ra->app_state : 0U,
+		    ra->present ? mpss_m2_pin_name(ra->effective_pin) : "none");
+		mpss_m2_uim_maybe_provision(ctx);
+		return;
+	}
+	if (flags == QMI_FLAG_RESP) {
+		qmi_handle_uim_resp(q, msg_id, tlvs, tlv_len);
+	}
+}
+
+static void
+mpss_m2_nas_send_queries(struct mpss_m1_ctx *ctx)
+{
+	struct mpss_m2_nas_state *n = &ctx->m2.nas;
+
+	if (!ctx->m2_enabled || !n->found) {
+		return;
+	}
+	n->serving_txn = (uint16_t)(0x3000U + (++n->next_txn & 0x0FFFU));
+	qmi_send_empty_req(&ctx->gl, QRTR_LOCAL_PORT_NAS, n->node, n->port,
+	    n->serving_txn, QMI_NAS_GET_SERVING_SYSTEM);
+	n->sys_info_txn = (uint16_t)(0x3000U + (++n->next_txn & 0x0FFFU));
+	qmi_send_empty_req(&ctx->gl, QRTR_LOCAL_PORT_NAS, n->node, n->port,
+	    n->sys_info_txn, QMI_NAS_GET_SYS_INFO);
+	n->sig_info_txn = (uint16_t)(0x3000U + (++n->next_txn & 0x0FFFU));
+	qmi_send_empty_req(&ctx->gl, QRTR_LOCAL_PORT_NAS, n->node, n->port,
+	    n->sig_info_txn, QMI_NAS_GET_SIG_INFO);
+}
+
+static void
+mpss_m2_nas_handle_rx(struct mpss_m1_ctx *ctx, uint32_t src_node, uint32_t src_port,
+    uint8_t flags, uint16_t txn, uint16_t msg_id, const uint8_t *tlvs, uint32_t tlv_len)
+{
+	struct mpss_m2_nas_state *n = &ctx->m2.nas;
+
+	if (!ctx->m2_enabled || !n->found || src_node != n->node || src_port != n->port) {
+		return;
+	}
+	if (msg_id == QMI_NAS_IND_REGISTER && flags == QMI_FLAG_RESP) {
+		uint16_t res = 0U, err = 0U;
+		n->ind_reg_ok = m2_validate_tlv_stream(tlvs, tlv_len, true, &res, &err);
+		say("mpss-m2:   NAS IND_REGISTER (serving/sys/sig): %s (res=%u err=%u)\n",
+		    n->ind_reg_ok ? "OK" : "ERR", res, err);
+		return;
+	}
+	if (msg_id == QMI_NAS_GET_SERVING_SYSTEM) {
+		bool is_ind = (flags == QMI_FLAG_IND);
+		if (!is_ind) {
+			if (flags != QMI_FLAG_RESP || n->serving_txn == 0U || txn != n->serving_txn) {
+				return;
+			}
+			n->serving_txn = 0U;
+		}
+		uint8_t prev_reg = n->reg_state, prev_rat = n->serving_rat;
+		uint8_t prev_cs = n->cs_attach, prev_ps = n->ps_attach;
+		bool prev_ok = n->serving_ok;
+		if (!mpss_m2_nas_parse_serving(tlvs, tlv_len, is_ind, n)) {
+			return;
+		}
+		if (is_ind) {
+			n->serving_txn = 0U; /* valid IND supersedes older query */
+		}
+		if (!prev_ok || prev_reg != n->reg_state || prev_rat != n->serving_rat ||
+		    prev_cs != n->cs_attach || prev_ps != n->ps_attach) {
+			say("mpss-m2:   NAS SERVING(%s): reg=%u(%s) cs=%u ps=%u rat=%s plmn=%s oper=%s\n",
+			    is_ind ? "IND" : "RESP", n->reg_state, mpss_m2_reg_name(n->reg_state),
+			    n->cs_attach, n->ps_attach, mpss_m2_nas_rat_str(n),
+			    n->plmn_valid ? n->plmn_str : "none",
+			    n->oper_name[0] ? n->oper_name : "none");
+		}
+		return;
+	}
+	if (msg_id == QMI_NAS_GET_SYS_INFO || msg_id == QMI_NAS_SYS_INFO_IND) {
+		bool is_ind = (msg_id == QMI_NAS_SYS_INFO_IND);
+		if (flags != (is_ind ? QMI_FLAG_IND : QMI_FLAG_RESP)) {
+			return;
+		}
+		if (!is_ind) {
+			if (n->sys_info_txn == 0U || txn != n->sys_info_txn) {
+				return;
+			}
+			n->sys_info_txn = 0U;
+		}
+		uint8_t pl = n->lte_srv, pn = n->nr5g_srv;
+		bool pe = n->eutra_nr5g_avail, pok = n->sys_info_ok;
+		if (!mpss_m2_nas_parse_sys_info(tlvs, tlv_len, is_ind, n)) {
+			return;
+		}
+		if (is_ind) {
+			n->sys_info_txn = 0U;
+		}
+		if (!pok || pl != n->lte_srv || pn != n->nr5g_srv || pe != n->eutra_nr5g_avail) {
+			say("mpss-m2:   NAS SYS_INFO(%s): rat=%s srv(g=%u w=%u lte=%u nr=%u) dom=%u endc=%u/%u plmn=%s\n",
+			    is_ind ? "IND" : "RESP", mpss_m2_nas_rat_str(n),
+			    n->gsm_srv, n->wcdma_srv, n->lte_srv, n->nr5g_srv, n->sys_domain,
+			    n->eutra_nr5g_avail ? 1U : 0U, n->dcnr_restricted ? 1U : 0U,
+			    n->plmn_valid ? n->plmn_str : "none");
+		}
+		return;
+	}
+	if (msg_id == QMI_NAS_GET_SIG_INFO || msg_id == QMI_NAS_SIG_INFO_IND) {
+		bool is_ind = (msg_id == QMI_NAS_SIG_INFO_IND);
+		if (flags != (is_ind ? QMI_FLAG_IND : QMI_FLAG_RESP)) {
+			return;
+		}
+		if (!is_ind) {
+			if (n->sig_info_txn == 0U || txn != n->sig_info_txn) {
+				return;
+			}
+			n->sig_info_txn = 0U;
+		}
+		bool had = n->sig_info_ok;
+		if (!mpss_m2_nas_parse_sig_info(tlvs, tlv_len, is_ind, n)) {
+			return;
+		}
+		if (!had || n->sig_info_rx_cnt <= 3U || (n->sig_info_rx_cnt % 6U) == 0U) {
+			char lsnr[16], nsnr[16];
+			m2_fmt_deci_db(lsnr, sizeof(lsnr), n->lte_sig_valid ? n->lte_snr_deci : MPSS_M2_SIG_UNAVAIL);
+			m2_fmt_deci_db(nsnr, sizeof(nsnr), n->nr_sig_valid ? n->nr_ss_snr_deci : MPSS_M2_SIG_UNAVAIL);
+			say("mpss-m2:   NAS SIG_INFO(%s): lte(v=%u rsrp=%d rsrq=%d snr=%sdB) nr(v=%u ss_rsrp=%d snr=%sdB)\n",
+			    is_ind ? "IND" : "RESP",
+			    n->lte_sig_valid ? 1U : 0U, (int)n->lte_rsrp, (int)n->lte_rsrq, lsnr,
+			    n->nr_sig_valid ? 1U : 0U, (int)n->nr_ss_rsrp, nsnr);
+		}
+	}
+}
+
+static void
 mpss_m1_qrtr_handle(struct mpss_m1_ctx *ctx, const uint8_t *data, uint32_t len, uint64_t t_boot)
 {
 	struct mpss_gl_ctx *g = &ctx->gl;
@@ -6380,8 +7720,14 @@ mpss_m1_qrtr_handle(struct mpss_m1_ctx *ctx, const uint8_t *data, uint32_t len, 
 		const uint8_t *tlvs = body + 7U;
 		if (h.dst_port == QRTR_LOCAL_PORT_DMS && flags == QMI_FLAG_RESP) {
 			mpss_m1_handle_dms_resp(ctx, msg_id, tlvs, tlv_len, t_boot);
-		} else if (h.dst_port == QRTR_LOCAL_PORT_UIM && flags == QMI_FLAG_RESP) {
-			qmi_handle_uim_resp(q, msg_id, tlvs, tlv_len);
+		} else if (h.dst_port == QRTR_LOCAL_PORT_UIM) {
+			if (ctx->m2_enabled) {
+				mpss_m2_uim_handle_rx(ctx, h.src_node, h.src_port, flags, txn, msg_id, tlvs, tlv_len);
+			} else if (flags == QMI_FLAG_RESP) {
+				qmi_handle_uim_resp(q, msg_id, tlvs, tlv_len);
+			}
+		} else if (h.dst_port == QRTR_LOCAL_PORT_NAS && ctx->m2_enabled) {
+			mpss_m2_nas_handle_rx(ctx, h.src_node, h.src_port, flags, txn, msg_id, tlvs, tlv_len);
 		} else if (h.dst_port == QRTR_LOCAL_PORT_SSCTL && msg_id == QMI_SSCTL_SHUTDOWN_REQ) {
 			if (flags == QMI_FLAG_RESP) {
 				q->ssctl_resp_rx = true;
@@ -6446,6 +7792,11 @@ mpss_m1_qrtr_handle(struct mpss_m1_ctx *ctx, const uint8_t *data, uint32_t len, 
 			ctx->servreg.port = port;
 		} else if (svc == QMI_SVC_NAS) {
 			q->nas_found = true;
+			if (!ctx->m2.nas.found || (node == 0U && ctx->m2.nas.node != 0U)) {
+				ctx->m2.nas.found = true;
+				ctx->m2.nas.node = node;
+				ctx->m2.nas.port = port;
+			}
 		}
 		break;
 	}
@@ -6517,8 +7868,13 @@ mpss_m1_sync_stats(const struct mpss_m1_ctx *ctx, const char *state, uint32_t ke
 		m1_stats.servreg_ack = ctx->servreg.ack_cnt;
 		m1_stats.servreg_state = ctx->servreg.pd_state;
 
-		/* Mirror key counters into hw.nx789j_mpss_stats as well */
-		l2_stats.mode = 5U;
+		/* Mirror key counters into hw.nx789j_mpss_stats and hw.nx789j_mpss_m2 */
+		l2_stats.mode = ctx->m2_enabled ? 6U : 5U;
+		if (ctx->m2_enabled) {
+			m2_stats = ctx->m2;
+			memset(m2_stats.uim.card.gw_pri_app.aid, 0, sizeof(m2_stats.uim.card.gw_pri_app.aid));
+			memset(m2_stats.uim.card.slot0_first_usim.aid, 0, sizeof(m2_stats.uim.card.slot0_first_usim.aid));
+		}
 		strlcpy(l2_stats.state, state, sizeof(l2_stats.state));
 		l2_stats.ready_ms = ready_ms;
 		l2_stats.smp2p_fatal = fatal;
@@ -6554,7 +7910,7 @@ mpss_m1_sync_stats(const struct mpss_m1_ctx *ctx, const char *state, uint32_t ke
 }
 
 static __attribute__((noinline)) void
-mpss_m1_run(const struct hakios_soc_facts *soc)
+mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 {
 	uint64_t lowdma = 0ULL, stage_base = 0ULL, rmtfs_pa = 0ULL;
 	uint64_t memshare_pa = 0ULL, memshare_sz = 0ULL;
@@ -6563,7 +7919,10 @@ mpss_m1_run(const struct hakios_soc_facts *soc)
 	uint32_t timeout_s = MPSS_M1_DEFAULT_TIMEOUT_S;
 	uint32_t ssr_max = MPSS_M1_DEFAULT_SSR_MAX;
 	uint32_t dms_poll_s = MPSS_M1_DEFAULT_DMS_POLL_S;
+	uint32_t nas_poll_s = MPSS_M2_DEFAULT_NAS_POLL_S;
+	uint32_t uim_prov = 0U;
 	uint32_t assign_en = 1U, rails_en = 1U, allow_again = 0U, dadawifi = 0U, dadampss = 0U;
+	bool m2_en = (mode == 6U);
 	uint32_t smem_sz = (soc != NULL && soc->smem_size != 0) ? (uint32_t)soc->smem_size : 0x200000U;
 	uint64_t smem_pa = (soc != NULL && soc->smem_phys != 0) ? soc->smem_phys : 0x81D00000ULL;
 	uint64_t ipcc_pa = (soc != NULL && soc->ipcc_phys != 0) ? soc->ipcc_phys : NX_IPCC_DEFAULT_PHYS;
@@ -6607,9 +7966,20 @@ mpss_m1_run(const struct hakios_soc_facts *soc)
 	(void)PE_parse_boot_argn("mpss_rails", &rails_en, sizeof(rails_en));
 	(void)PE_parse_boot_argn("mpss_probe_again", &allow_again, sizeof(allow_again));
 	(void)PE_parse_boot_argn("dadawifi", &dadawifi, sizeof(dadawifi));
+	if (m2_en) {
+		(void)PE_parse_boot_argn("bb_uim_prov", &uim_prov, sizeof(uim_prov));
+		(void)PE_parse_boot_argn("mpss_nas_poll_s", &nas_poll_s, sizeof(nas_poll_s));
+		if (nas_poll_s < 2U) {
+			nas_poll_s = 2U;
+		}
+		if (nas_poll_s > 60U) {
+			nas_poll_s = 60U;
+		}
+	}
 
-	say("mpss-m1: === START M1 RESIDENT MPSS MODE (mode=5, keep=%u, timeout=%us, ssr_max=%u, dms_poll=%us, ZERO LUN5 writes) ===\n",
-	    keep, keep ? 0U : timeout_s, ssr_max, dms_poll_s);
+	say("mpss-m1: === START %s MPSS MODE (mode=%u, keep=%u, timeout=%us, ssr_max=%u, dms_poll=%us, bb_uim_prov=%u, ZERO LUN5 writes) ===\n",
+	    m2_en ? "M1+M2 RESIDENT+UIM/NAS" : "M1 RESIDENT",
+	    mode, keep, keep ? 0U : timeout_s, ssr_max, dms_poll_s, m2_en ? (uim_prov ? 1U : 0U) : 0U);
 
 	if (PE_parse_boot_argn("dadampss", &dadampss, sizeof(dadampss)) && dadampss != 0U) {
 		say("mpss-m1: ABORT: conflicting dadampss=%u is active\n", dadampss);
@@ -6675,6 +8045,7 @@ mpss_m1_run(const struct hakios_soc_facts *soc)
 	}
 	ctx->stage_base = stage_base;
 	ctx->qmi.dms_op_mode = -1;
+	ctx->m2_enabled = m2_en;
 
 	/* Initialize LUN 4 modem_b/modem_a read-only FAT16 reader (subdirectories + VFAT LFN) */
 	if (hakios_tftp_modem_fat_init(&ctx->fat, part, sizeof(part)) != 0 ||
@@ -6827,12 +8198,34 @@ mpss_m1_run(const struct hakios_soc_facts *soc)
 		io_zero_wcomb(rmtfs_map.va, (size_t)MPSS_RMTFS_MEM_SIZE);
 		dsb_sy();
 
-		/* Reset per-boot QRTR/QMI/TFTP/RMTFS/SSREQ/Servreg sessions */
+		/* Reset per-boot QRTR/QMI/TFTP/RMTFS/SSREQ/Servreg/M2 sessions */
 		memset(&ctx->gl, 0, sizeof(ctx->gl));
 		memset(&ctx->qmi, 0, sizeof(ctx->qmi));
 		ctx->qmi.dms_op_mode = -1;
 		ctx->dms_last_poll_ms = 0ULL;
 		ctx->uim_post_online_sent = false;
+		ctx->uim_ready_nas_refreshed = false;
+		ctx->nas_last_poll_ms = 0ULL;
+		memset(&ctx->m2, 0, sizeof(ctx->m2));
+		ctx->m2.active = m2_en;
+		ctx->m2.uim.active = m2_en;
+		ctx->m2.uim.prov_enabled = (m2_en && uim_prov != 0U);
+		ctx->m2.uim.prov_attempted = ctx->m2_prov_attempted_ever;
+		ctx->m2.uim.prov_res = -1;
+		ctx->m2.uim.prov_err = -1;
+		ctx->m2.uim.last_prov_decision = ctx->m2.uim.prov_enabled ? M2_PROV_DENY_NO_STATUS : M2_PROV_DENY_DISABLED;
+		ctx->m2.uim.card.idx_gw_pri = 0xFFFFU;
+		ctx->m2.uim.card.idx_gw_sec = 0xFFFFU;
+		ctx->m2.uim.card.idx_1x_pri = 0xFFFFU;
+		ctx->m2.uim.card.idx_1x_sec = 0xFFFFU;
+		ctx->m2.uim.card.slot0_validity = -1;
+		ctx->m2.uim.card.slot0_busy = -1;
+		ctx->m2.nas.active = m2_en;
+		ctx->m2.nas.lte_rsrp = MPSS_M2_SIG_UNAVAIL;
+		ctx->m2.nas.lte_snr_deci = MPSS_M2_SIG_UNAVAIL;
+		ctx->m2.nas.nr_ss_rsrp = MPSS_M2_SIG_UNAVAIL;
+		ctx->m2.nas.nr_ss_rsrq = MPSS_M2_SIG_UNAVAIL;
+		ctx->m2.nas.nr_ss_snr_deci = MPSS_M2_SIG_UNAVAIL;
 		ctx->ssreq.periph_restart_req = false;
 		mpss_m1_servreg_init(&ctx->servreg, m1_cb_qmi_tx, m1_cb_log, ctx);
 		mpss_m1_rmtfs_reset_handles(&ctx->rmtfs);
@@ -7082,10 +8475,21 @@ mpss_m1_run(const struct hakios_soc_facts *soc)
 					    ptxn, QMI_DMS_GET_OP_MODE);
 				}
 
-				/* Read-only UIM queries on discovery, plus one refresh after DMS reaches ONLINE (0) */
+				/* Read-only UIM queries on discovery, plus M2 EVENT_REG & post-ONLINE refresh */
 				if (qmip->uim_found && !qmip->uim_sent) {
 					qmip->uim_sent = true;
 					qmip->uim_sent_ms = now;
+					if (ctx->m2_enabled && !ctx->m2.uim.event_reg_sent) {
+						uint8_t epkt[32];
+						uint32_t elen = 0U;
+						ctx->m2.uim.event_reg_sent = true;
+						if (mpss_m2_uim_encode_event_reg(QMI_UIM_EVENT_MASK_M2,
+						    epkt, (uint32_t)sizeof(epkt), &elen)) {
+							(void)m1_send_qmi(m1_cb_qmi_tx, ctx, QRTR_LOCAL_PORT_UIM,
+							    qmip->uim_node, qmip->uim_port, QMI_FLAG_REQ,
+							    0x2001U, QMI_UIM_EVENT_REG, epkt, elen);
+						}
+					}
 					qmi_send_empty_req(glp, QRTR_LOCAL_PORT_UIM, qmip->uim_node, qmip->uim_port, 10U, QMI_UIM_GET_SLOTS_STATUS);
 					qmi_send_empty_req(glp, QRTR_LOCAL_PORT_UIM, qmip->uim_node, qmip->uim_port, 11U, QMI_UIM_GET_CARD_STATUS);
 				} else if (qmip->uim_found && qmip->dms_op_mode == 0 && !ctx->uim_post_online_sent) {
@@ -7094,6 +8498,41 @@ mpss_m1_run(const struct hakios_soc_facts *soc)
 					qmi_send_empty_req(glp, QRTR_LOCAL_PORT_UIM, qmip->uim_node, qmip->uim_port, 15U, QMI_UIM_GET_CARD_STATUS);
 					if (efs_ready) {
 						(void)mpss_m1_verify_efs("post-online");
+					}
+					if (ctx->m2_enabled && ctx->m2.nas.found) {
+						ctx->nas_last_poll_ms = now;
+						mpss_m2_nas_send_queries(ctx);
+					}
+				}
+
+				/* M2 read-only NAS indication registration & periodic diagnostic queries (mode=6 only) */
+				if (ctx->m2_enabled && ctx->m2.nas.found) {
+					if (!ctx->m2.nas.ind_reg_sent) {
+						uint8_t npkt[32];
+						uint32_t nlen = 0U;
+						ctx->m2.nas.ind_reg_sent = true;
+						ctx->nas_last_poll_ms = now;
+						if (mpss_m2_nas_encode_ind_reg(npkt, (uint32_t)sizeof(npkt), &nlen)) {
+							(void)m1_send_qmi(m1_cb_qmi_tx, ctx, QRTR_LOCAL_PORT_NAS,
+							    ctx->m2.nas.node, ctx->m2.nas.port, QMI_FLAG_REQ,
+							    0x3000U, QMI_NAS_IND_REGISTER, npkt, nlen);
+						}
+						mpss_m2_nas_send_queries(ctx);
+					} else {
+						bool uim_ready = ctx->m2.uim.card.valid &&
+						    ((ctx->m2.uim.card.gw_pri_app.present &&
+						      ctx->m2.uim.card.gw_pri_app.app_state == QMI_UIM_APP_ST_READY) ||
+						     (ctx->m2.uim.card.slot0_first_usim.present &&
+						      ctx->m2.uim.card.slot0_first_usim.app_state == QMI_UIM_APP_ST_READY));
+						if (uim_ready && !ctx->uim_ready_nas_refreshed) {
+							ctx->uim_ready_nas_refreshed = true;
+							ctx->nas_last_poll_ms = now;
+							say("mpss-m2:   UIM app READY -> refreshing NAS serving/sys/sig\n");
+							mpss_m2_nas_send_queries(ctx);
+						} else if (now - ctx->nas_last_poll_ms >= (uint64_t)nas_poll_s * 1000ULL) {
+							ctx->nas_last_poll_ms = now;
+							mpss_m2_nas_send_queries(ctx);
+						}
 					}
 				}
 
@@ -7367,7 +8806,7 @@ mpss_l1_thread(__unused void *param, __unused wait_result_t w)
 	strlcpy(l1_stats.state, "waiting", sizeof(l1_stats.state));
 	l2_stats.mode = mode;
 	strlcpy(l2_stats.state, "waiting", sizeof(l2_stats.state));
-	if (mode == 5U) {
+	if (mode == 5U || mode == 6U) {
 		strlcpy(m1_stats.state, "waiting", sizeof(m1_stats.state));
 	}
 	lck_mtx_unlock(&modem_l1_lock);
@@ -7375,7 +8814,8 @@ mpss_l1_thread(__unused void *param, __unused wait_result_t w)
 	say("mpss-l1: scheduled MPSS probe mode=%u for %s in %u s (%s)\n",
 	    mode, dev != NULL ? dev : "sm8750", delay_s,
 	    mode == 1U ? "zero LUN5/EFS access, 100% zero hw writes" :
-	    (mode == 5U ? "M1 resident, zero LUN5 writes" : "zero LUN5/EFS access"));
+	    (mode == 6U ? "M1+M2 resident+UIM/NAS diag, zero LUN5 writes" :
+	    (mode == 5U ? "M1 resident, zero LUN5 writes" : "zero LUN5/EFS access")));
 	if (delay_s > 0) {
 		delay_for_interval(delay_s * 1000U, NSEC_PER_MSEC);
 	}
@@ -7400,12 +8840,12 @@ mpss_l1_thread(__unused void *param, __unused wait_result_t w)
 		lck_mtx_unlock(&modem_l1_lock);
 
 		say("mpss-l1: === END L1 READ-ONLY MPSS SURVEY (state=%s) ===\n", final_state);
-	} else if (mode == 5U) {
+	} else if (mode == 5U || mode == 6U) {
 		lck_mtx_lock(&modem_l1_lock);
-		strlcpy(l2_stats.state, "m1_running", sizeof(l2_stats.state));
+		strlcpy(l2_stats.state, mode == 6U ? "m2_running" : "m1_running", sizeof(l2_stats.state));
 		strlcpy(m1_stats.state, "starting", sizeof(m1_stats.state));
 		lck_mtx_unlock(&modem_l1_lock);
-		mpss_m1_run(soc);
+		mpss_m1_run(soc, mode);
 	} else {
 		lck_mtx_lock(&modem_l1_lock);
 		strlcpy(l2_stats.state, "running", sizeof(l2_stats.state));
@@ -7424,8 +8864,8 @@ hakios_nx789j_modem_init(void)
 	if (!PE_parse_boot_argn("mpss_probe", &mode, sizeof(mode)) || mode == 0) {
 		return;
 	}
-	if (mode > 5U) {
-		say("mpss-l1: refusing mpss_probe=%u (allowed: 1=L1 ro, 2=L2-A PAS preflight, 3=L2-B boot+QMI, 4=L3a pd-mapper+RAM-rmtfs+DMS/UIM, 5=M1 resident+TFTP+DHMS+EFS-RAM+SSR)\n", mode);
+	if (mode > 6U) {
+		say("mpss-l1: refusing mpss_probe=%u (allowed: 1=L1 ro, 2=L2-A PAS preflight, 3=L2-B boot+QMI, 4=L3a pd-mapper+RAM-rmtfs+DMS/UIM, 5=M1 resident+TFTP+DHMS+EFS-RAM+SSR, 6=M1+M2 UIM/NAS diag)\n", mode);
 		return;
 	}
 	if (!hakios_soc_is_sm8750()) {
