@@ -1,0 +1,150 @@
+diff --git a/src/freedreno/common/freedreno_dev_info.h b/src/freedreno/common/freedreno_dev_info.h
+index 4302b8a..cc03fc7 100644
+--- a/src/freedreno/common/freedreno_dev_info.h
++++ b/src/freedreno/common/freedreno_dev_info.h
+@@ -474,6 +474,13 @@ struct fd_dev_info {
+        * expected:
+        */
+       bool has_salu_int_narrowing_quirk;
++      /* QCTDD10982019 (Mesa 791d6d0f): first a8xx gen (a830) calculates pvtmem address
++       * using wave128, so driver must double per_sp_size in per-wave layout. */
++      bool has_double_pvtmem_size_quirk;
++      /* Mesa 8d91b023: per-stage L1 descriptor prefetch caps (measured on a740/a750/a830). */
++      uint32_t max_desc_prefetches_fs;
++      uint32_t max_desc_prefetches_non_fs;
++      uint32_t max_desc_prefetches_binning_vs;
+ 
+       /* Whether the device supports the image processing opcode */
+       bool has_image_processing;
+diff --git a/src/freedreno/common/freedreno_devices.py b/src/freedreno/common/freedreno_devices.py
+index f74587c..4a6c8f6 100644
+--- a/src/freedreno/common/freedreno_devices.py
++++ b/src/freedreno/common/freedreno_devices.py
+@@ -132,6 +132,10 @@ a6xx_base = GPUProps(
+         has_gmem_fast_clear = True,
+         has_hw_multiview = True,
+         has_fs_tex_prefetch = True,
++        # Mesa 8d91b023: measured on a740, a750 and a830 to avoid L1 desc cache thrashing
++        max_desc_prefetches_fs = 16,
++        max_desc_prefetches_non_fs = 16,
++        max_desc_prefetches_binning_vs = 32,
+         has_sampler_minmax = True,
+         has_astc_hdr = True,
+ 
+@@ -1300,7 +1304,8 @@ a8xx_gen1 = GPUProps(
+         gmem_ccu_depth_cache_fraction = CCUColorCacheFraction.FULL.value,
+         gmem_per_ccu_depth_cache_size = 256 * 1024,
+ 
+-        has_salu_int_narrowing_quirk = True
++        has_salu_int_narrowing_quirk = True,
++        has_double_pvtmem_size_quirk = True,
+ )
+ 
+ a8xx_gen2 = GPUProps(
+diff --git a/src/freedreno/ir3/ir3_nir_opt_preamble.c b/src/freedreno/ir3/ir3_nir_opt_preamble.c
+index 3fe3d4d..cf5bd8b 100644
+--- a/src/freedreno/ir3/ir3_nir_opt_preamble.c
++++ b/src/freedreno/ir3/ir3_nir_opt_preamble.c
+@@ -623,6 +623,7 @@ add_prefetch(struct prefetches *prefetches, nir_def *def)
+ 
+ struct prefetch_state {
+    struct prefetches tex, sampler;
++   unsigned max_prefetches;
+ };
+ 
+ static bool
+@@ -659,7 +660,7 @@ emit_descriptor_prefetch(nir_builder *b, nir_instr *instr, nir_def **descs,
+       bool tex_already_prefetched = is_already_prefetched(&state->tex, descs[0]);
+ 
+       if (!tex_already_prefetched &&
+-          state->tex.num_prefetches == MAX_PREFETCHES)
++          state->tex.num_prefetches == state->max_prefetches)
+          return false;
+ 
+       assert(texture_index >= 0);
+@@ -668,7 +669,7 @@ emit_descriptor_prefetch(nir_builder *b, nir_instr *instr, nir_def **descs,
+             is_already_prefetched(&state->sampler, descs[1]);
+ 
+          if (!sampler_already_prefetched &&
+-             state->sampler.num_prefetches == MAX_PREFETCHES)
++             state->sampler.num_prefetches == state->max_prefetches)
+             return false;
+ 
+          if (tex_already_prefetched && sampler_already_prefetched)
+@@ -690,15 +691,20 @@ emit_descriptor_prefetch(nir_builder *b, nir_instr *instr, nir_def **descs,
+    } else {
+       assert(instr->type == nir_instr_type_intrinsic);
+ 
+-      if (state->tex.num_prefetches == MAX_PREFETCHES)
++      nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
++      /* Mesa 8d91b023: UBO descriptors share L1 cache with sampler descriptors. */
++      struct prefetches *prefetches =
++         intrin->intrinsic == nir_intrinsic_load_ubo ? &state->sampler
++                                                     : &state->tex;
++
++      if (prefetches->num_prefetches == state->max_prefetches)
+          return false;
+ 
+-      if (is_already_prefetched(&state->tex, descs[0]))
++      if (is_already_prefetched(prefetches, descs[0]))
+          return false;
+ 
+-      add_prefetch(&state->tex, descs[0]);
++      add_prefetch(prefetches, descs[0]);
+ 
+-      nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+       if (intrin->intrinsic == nir_intrinsic_load_ubo)
+          nir_prefetch_ubo_ir3(b, descs[0]);
+       else
+@@ -729,6 +735,18 @@ bool
+ ir3_nir_opt_prefetch_descriptors(nir_shader *nir, struct ir3_shader_variant *v)
+ {
+    const struct ir3_const_state *const_state = ir3_const_state(v);
++   const struct fd_dev_info *info = v->compiler->info;
++   unsigned max_prefetches;
++   if (v->binning_pass)
++      max_prefetches = info->props.max_desc_prefetches_binning_vs;
++   else if (v->type == MESA_SHADER_FRAGMENT)
++      max_prefetches = info->props.max_desc_prefetches_fs;
++   else
++      max_prefetches = info->props.max_desc_prefetches_non_fs;
++   if (max_prefetches > MAX_PREFETCHES)
++      max_prefetches = MAX_PREFETCHES;
++   if (max_prefetches == 0)
++      return false;
+ 
+    nir_function_impl *main = nir_shader_get_entrypoint(nir);
+    struct set instr_set;
+@@ -737,7 +755,7 @@ ir3_nir_opt_prefetch_descriptors(nir_shader *nir, struct ir3_shader_variant *v)
+    nir_function_impl *preamble = main->preamble ? main->preamble->impl : NULL;
+    nir_builder b;
+    bool progress = false;
+-   struct prefetch_state state = {};
++   struct prefetch_state state = { .max_prefetches = max_prefetches };
+ 
+    nir_def **preamble_defs =
+       calloc(const_state->allocs.consts[IR3_CONST_ALLOC_PREAMBLE].size_vec4 * 4,
+@@ -851,8 +869,8 @@ ir3_nir_opt_prefetch_descriptors(nir_shader *nir, struct ir3_shader_variant *v)
+ 
+          progress |= emit_descriptor_prefetch(&b, instr, preamble_descs, &state);
+ 
+-         if (state.sampler.num_prefetches == MAX_PREFETCHES &&
+-             state.tex.num_prefetches == MAX_PREFETCHES)
++         if (state.sampler.num_prefetches == state.max_prefetches &&
++             state.tex.num_prefetches == state.max_prefetches)
+             goto finished;
+       }
+    }
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+index d99d55c..01de7ee 100644
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -2878,6 +2878,8 @@ tu_setup_pvtmem(struct tu_device *dev,
+          align(pvtmem_bo->per_fiber_size *
+                   dev->physical_device->info->fibers_per_sp,
+                1 << 12);
++      if (per_wave && dev->physical_device->info->props.has_double_pvtmem_size_quirk)
++         pvtmem_bo->per_sp_size *= 2;
+       uint32_t total_size =
+          dev->physical_device->info->num_sp_cores * pvtmem_bo->per_sp_size;
+ 

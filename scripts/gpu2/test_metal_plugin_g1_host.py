@@ -34,6 +34,10 @@ static bool isForegroundGameApp(uid_t uid, const char *progname, const char *exe
     if (strstr(execPath, "/redwood-hot/") != nullptr)
         return true;
 
+    if (!strncmp(execPath, "/var/jb/Applications/", 21) ||
+        !strncmp(execPath, "/private/var/jb/Applications/", 29))
+        return true;
+
     if (uid == 501) {
         if (!strncmp(execPath, "/var/containers/Bundle/Application/", 35) ||
             !strncmp(execPath, "/private/var/containers/Bundle/Application/", 43) ||
@@ -56,6 +60,8 @@ int main() {
 
     /* Genuine foreground 3D games / user apps (uid 501) */
     assert(isForegroundGameApp(501, "vkQuake", "/var/containers/Bundle/Application/1234/vkQuake.app/vkQuake", nullptr));
+    assert(isForegroundGameApp(501, "vkQuake", "/var/jb/Applications/vkQuake.app/vkQuake", nullptr));
+    assert(isForegroundGameApp(501, "Redwood3DBench", "/private/var/jb/Applications/Redwood3DBench.app/Redwood3DBench", nullptr));
     assert(isForegroundGameApp(501, "Quake3e", "/private/var/containers/Bundle/Application/5678/Quake3e.app/Quake3e", nullptr));
     assert(isForegroundGameApp(501, "Redwood3DBench", "/Applications/Redwood3DBench.app/Redwood3DBench", nullptr));
 

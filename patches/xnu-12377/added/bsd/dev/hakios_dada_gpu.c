@@ -3753,12 +3753,10 @@ hakios_dada_gpu_set_idle_bw(bool idle)
 		}
 		return false;
 	}
-	uint32_t sp = gpu_cur_speed >= 1 && gpu_cur_speed < GPU_SPEEDS ? gpu_cur_speed : 1;
-	if (gpu_send_vote(sp, gpu_bus_index(sp))) {
-		gpu_idle_bw = false;
-		return true;
-	}
-	return false;
+	uint32_t req = (gpu_last_requested_speed >= 1 && gpu_last_requested_speed < GPU_SPEEDS)
+	    ? gpu_last_requested_speed
+	    : (gpu_cur_speed >= 1 && gpu_cur_speed < GPU_SPEEDS ? gpu_cur_speed : 1);
+	return gpu_apply_effective_speed(req);
 }
 
 /* Screen-off IFPC GX power collapse (opt-in dadagpu_ifpc=1): release OOB_GPU when panel off & idle; re-acquire on wake/submit */

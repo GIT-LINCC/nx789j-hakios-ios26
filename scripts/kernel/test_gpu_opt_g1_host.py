@@ -171,6 +171,9 @@ def static_source_checks(gpu_c: str, rw_cpp: str) -> None:
     # Verify submit_rings and dada_gpu_submit no longer flush entire 32 KiB ring
     assert "to_memory(ring_blocks[r]->memory, ring_blocks[r]->size)" not in gpu_c
     assert "to_memory(core_ring.memory, core_ring.size)" not in gpu_c or gpu_c.count("to_memory(core_ring.memory, core_ring.size)") == 1  # boot ring_run only
+    # K6: waking from idle_bw must honor runtime min/max/lock bounds via gpu_apply_effective_speed()
+    idle_bw_fn = gpu_c[gpu_c.index("hakios_dada_gpu_set_idle_bw(bool idle)"):gpu_c.index("hakios_dada_gpu_set_slumber(")]
+    assert "return gpu_apply_effective_speed(req);" in idle_bw_fn, "K6 missing: idle_bw wake must call gpu_apply_effective_speed()"
 
 
 def main() -> int:
