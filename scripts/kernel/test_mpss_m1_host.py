@@ -73,6 +73,7 @@ EFS_H = REPO / "patches/xnu-12377/added/bsd/sys/hakios_bb_efs.h"
 EFS_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_bb_efs.c"
 QMUX_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_bb_qmux.c"
 BB_CPP = REPO / "patches/xnu-12377/added/iokit/Kernel/HakiosBaseband.cpp"
+IPA_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_ipa_v55.c"
 GPS_PATCH = REPO / "patches/xnu-12377/gps-hook-t116.patch"
 THIS_PY = Path(__file__).resolve()
 
@@ -1497,6 +1498,12 @@ def check_xnu_shadow_compile() -> None:
             assert q_res.returncode == 0 and qmux_o.is_file(), f"sibling hakios_bb_qmux.c failed:\n{q_res.stderr}"
             m3_def |= defined_syms(qmux_o)
             m3_u |= undef_syms(qmux_o)
+        if IPA_C.is_file():
+            ipa_o = td_p / "hakios_ipa_v55.o"
+            i_res = subprocess.run(build_cmd(IPA_C, ipa_o, syntax_only=False), cwd=cwd, capture_output=True, text=True)
+            assert i_res.returncode == 0 and ipa_o.is_file(), f"sibling hakios_ipa_v55.c failed:\n{i_res.stderr}"
+            m3_def |= defined_syms(ipa_o)
+            m3_u |= undef_syms(ipa_o)
         cpp_json = XNU_BASE / "xnu-12377/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/RedwoodBattery.cpo.json"
         if BB_CPP.is_file() and cpp_json.is_file():
             c_ent = json.loads(cpp_json.read_text(encoding="utf-8").strip().rstrip(","))

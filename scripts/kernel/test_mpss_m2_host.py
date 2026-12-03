@@ -55,6 +55,7 @@ TFTP_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_nx789j_tftp.c"
 EFS_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_bb_efs.c"
 QMUX_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_bb_qmux.c"
 BB_CPP = REPO / "patches/xnu-12377/added/iokit/Kernel/HakiosBaseband.cpp"
+IPA_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_ipa_v55.c"
 GPS_PATCH = REPO / "patches/xnu-12377/gps-hook-t116.patch"
 THIS_PY = Path(__file__).resolve()
 
@@ -729,6 +730,49 @@ test_dms_online_and_bridge_gates(void)
 	printf("  [PASS] bb_dms_online 7-branch gate matrix + 0x002E wire + M3 bb=1 yield & node-0 filter\n");
 }
 
+/* ==========================================================================
+ * Suite F: M4 IPA v5.5 Integration Guards (QRTR svc=49, PAS 15, SMP2P, PDP)
+ * ========================================================================== */
+static void
+test_m4_ipa_integration_guards(void)
+{
+	/* F1. MPSS QMI IPA server filter: strictly bb_ipa=1 && svc=49 && node=0 && inst=2 */
+	assert(!mpss_m4_ipa_is_mpss_qmi_server(false, 49U, 0x0201U, 0U));
+	assert(mpss_m4_ipa_is_mpss_qmi_server(true, 49U, 0x0201U, 0U));
+	assert(!mpss_m4_ipa_is_mpss_qmi_server(true, 49U, 0x0101U, 0U)); /* AP server inst=1 */
+	assert(!mpss_m4_ipa_is_mpss_qmi_server(true, 49U, 0x0201U, 5U)); /* non-MPSS node 5 */
+	assert(!mpss_m4_ipa_is_mpss_qmi_server(true, 2U, 0x0201U, 0U));  /* DMS, not IPA */
+
+	/* F2. PAS 15 IPA GSI carveout bounds (0x9B090000, <= 0xA000) */
+	assert(mpss_m4_ipa_pas_region_valid(0x9B090000ULL, 0xA000U));
+	assert(mpss_m4_ipa_pas_region_valid(0x9B090000ULL, 0x9000U));
+	assert(!mpss_m4_ipa_pas_region_valid(0x9B090000ULL, 0xA001U));
+	assert(!mpss_m4_ipa_pas_region_valid(0x9B090000ULL, 0x0800U));
+	assert(!mpss_m4_ipa_pas_region_valid(0x9B080000ULL, 0xA000U));
+
+	/* F3. Inbound SMP2P "ipa" bit 0 (clock-query edge) & bit 1 (setup-ready one-shot) */
+	bool fclk = false, assert_clk = false, frdy = false;
+	mpss_m4_ipa_smp2p_eval(false, 0U, 0U, false, &fclk, &assert_clk, &frdy);
+	assert(!fclk && !assert_clk && !frdy);
+	mpss_m4_ipa_smp2p_eval(false, 0U, 1U, false, &fclk, &assert_clk, &frdy);
+	assert(fclk && assert_clk && !frdy);
+	mpss_m4_ipa_smp2p_eval(true, 1U, 1U, false, &fclk, &assert_clk, &frdy);
+	assert(!fclk && assert_clk && !frdy);
+	mpss_m4_ipa_smp2p_eval(true, 1U, 2U, false, &fclk, &assert_clk, &frdy);
+	assert(fclk && !assert_clk && frdy);
+	mpss_m4_ipa_smp2p_eval(true, 2U, 3U, true, &fclk, &assert_clk, &frdy);
+	assert(fclk && assert_clk && !frdy); /* ready already fired -> no duplicate */
+
+	/* F4. PDP effective state with AppleIPAppender blockPDPTraffic bitmask */
+	assert(mpss_m4_ipa_pdp_effective_up(0x03U, 0x00U, 0U));
+	assert(mpss_m4_ipa_pdp_effective_up(0x03U, 0x00U, 1U));
+	assert(!mpss_m4_ipa_pdp_effective_up(0x03U, 0x01U, 0U)); /* pdp_ip0 blocked! */
+	assert(mpss_m4_ipa_pdp_effective_up(0x03U, 0x01U, 1U));  /* pdp_ip1 unaffected */
+	assert(!mpss_m4_ipa_pdp_effective_up(0x0FU, 0x00U, 4U)); /* OOB */
+
+	printf("  [PASS] M4 IPA v5.5 integration guards (QRTR svc=49, PAS 15 bounds, SMP2P edges, PDP block)\n");
+}
+
 int
 main(void)
 {
@@ -738,6 +782,7 @@ main(void)
 	test_nas_parsers_and_rat_offbyone();
 	test_m2_summary_privacy_and_format();
 	test_dms_online_and_bridge_gates();
+	test_m4_ipa_integration_guards();
 	printf("ALL_MPSS_M2_HOST_TESTS_PASS\n");
 	return 0;
 }
@@ -775,6 +820,13 @@ def check_static_invariants() -> None:
     init_body = code[init_idx:]
     assert "hakios_bb_bridge_start()" in init_body
     assert init_body.index("hakios_bb_bridge_start()") < init_body.index("kernel_thread_start(")
+    # M4 IPA v5.5 integration: bb_ipa defaults to 0, BEFORE_POWERUP before modem PAS, isolated RPMh client slot
+    assert "uint32_t bb_ipa_arg = 0U;" in code, "bb_ipa must default to 0!"
+    assert "HAKIOS_RPMH_CLIENT_IPA" in code
+    assert "hakios_ipa_hw_start()" in code and "hakios_ipa_poll()" in code and "hakios_ipa_quiesce(true)" in code
+    m1_idx = code.index("mpss_m1_run(")
+    m1_body = code[m1_idx:]
+    assert m1_body.index("hakios_ipa_hw_start()") < m1_body.index('mpss_pas_load_stream("modem"')
 
     if GPS_PATCH.is_file() and shutil.which("patch"):
         with tempfile.TemporaryDirectory(prefix="m2_gps_patch_") as td:
@@ -921,11 +973,20 @@ def check_xnu_shadow_compile() -> None:
 
         extra_defs: set[str] = set()
         extra_u: set[str] = set()
-        for sib_c, sib_name, check_u in ((TFTP_C, "tftp.o", True), (EFS_C, "efs.o", False), (QMUX_C, "qmux.o", True)):
+        for sib_c, sib_name, check_u in (
+            (TFTP_C, "tftp.o", True),
+            (EFS_C, "efs.o", False),
+            (QMUX_C, "qmux.o", True),
+            (IPA_C, "ipa_v55.o", True),
+        ):
             if sib_c.is_file():
                 sib_o = td_p / sib_name
                 r = subprocess.run(build_cmd(sib_c, sib_o, syntax_only=False), cwd=cwd, capture_output=True, text=True)
                 assert r.returncode == 0 and sib_o.is_file(), f"sibling {sib_name} failed:\n{r.stderr}"
+                if check_u:
+                    sdis = subprocess.run([llvm_objdump, "-d", str(sib_o)], capture_output=True, text=True, check=True).stdout
+                    sfp = re.findall(r"\t(fadd|fsub|fmul|fdiv|scvtf|ucvtf|fcvtz|fmadd|fmsub|fcmp)\b", sdis)
+                    assert not sfp, f"unexpected FP instructions in {sib_name}: {sfp[:10]}"
                 extra_defs |= defined_syms(sib_o)
                 if check_u:
                     extra_u |= undef_syms(sib_o)
@@ -977,8 +1038,8 @@ def check_xnu_shadow_compile() -> None:
         if mk_syms:
             known = mk_syms | modem_defs | extra_defs
             missing = sorted(s for s in (modem_u | extra_u) if s not in known)
-            assert not missing, f"unresolved symbols in 4-object joint closure: {missing}"
-        print(f"  PASS: hakios_nx789j_modem.o ({modem_o.stat().st_size} B, 0 err/0 warn, frame<=2048B, FP_ARITH=0, 0 ___udivti3, 4-obj joint syms closed: modem_u={len(modem_u)})")
+            assert not missing, f"unresolved symbols in 5-object joint closure: {missing}"
+        print(f"  PASS: hakios_nx789j_modem.o ({modem_o.stat().st_size} B, 0 err/0 warn, frame<=2048B, FP_ARITH=0, 0 ___udivti3, 5-obj joint syms closed: modem_u={len(modem_u)})")
 
 
 def print_digests() -> None:

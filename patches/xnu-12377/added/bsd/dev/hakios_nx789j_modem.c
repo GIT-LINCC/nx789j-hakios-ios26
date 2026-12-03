@@ -93,6 +93,10 @@ void hakios_nx789j_modem_quiesce(void);
 #include <sys/hakios_rpmh.h>
 #include <sys/hakios_nx789j_tftp.h>
 #include <sys/hakios_bb_bridge.h>
+#include <sys/hakios_ipa_v55.h>
+
+typedef void (*hakios_bb_pdp_cb_fn)(void *ctx, uint8_t mux_id, uint8_t ip_ver, bool up, uint32_t mtu);
+extern void hakios_bb_qmux_set_default_pdp_cb(hakios_bb_pdp_cb_fn cb, void *ctx);
 
 #if defined(__has_include) && __has_include(<sys/hakios_bb_efs.h>)
 #include <sys/hakios_bb_efs.h>
@@ -1331,9 +1335,11 @@ step5_check_apps_smmu(const struct hakios_soc_facts *soc)
  * ========================================================================================== */
 
 #define MPSS_PAS_CORE               4U
+#define MPSS_PAS_IPA                15U
 #define MPSS_PAS_DTB                0x26U
 #define MPSS_PAS_ACTIVE_CORE        (1U << 0)
 #define MPSS_PAS_ACTIVE_DTB         (1U << 1)
+#define MPSS_PAS_ACTIVE_IPA         (1U << 2)
 
 /* TrustZone SCM calling convention (verified against redwood_adsp.c:1445-1498 & 4277) */
 #define SCM_64                      (1ULL << 30)
@@ -1355,7 +1361,8 @@ step5_check_apps_smmu(const struct hakios_soc_facts *soc)
 #define MPSS_STAGE_MDT_OFF          0x0000ULL
 #define MPSS_STAGE_DTB_MDT_OFF      0x4000ULL
 #define MPSS_STAGE_ASSIGN_OFF       0x8000ULL
-#define MPSS_STAGE_SPAN             0xC000ULL
+#define MPSS_STAGE_IPA_MDT_OFF      0xC000ULL
+#define MPSS_STAGE_SPAN             0x10000ULL
 #define MPSS_LOWDMA_MIN_MB          4U
 #define MPSS_L3A_LOWDMA_MIN_MB      16U
 
@@ -1444,6 +1451,7 @@ enum {
 #define QRTR_LOCAL_PORT_SSCTL       0x4003U
 #define QRTR_LOCAL_PORT_PDMAP       0x4010U
 #define QRTR_LOCAL_PORT_RMTFS       0x4011U
+#define QRTR_LOCAL_PORT_IPA         0x4016U
 
 enum {
 	QRTR_PKT_DATA             = 1,
@@ -1471,6 +1479,7 @@ enum {
 
 #define QMI_PDMAP_INST_WORD         0x00000101U /* version=1, instance=1 (qrtr_lookup.txt:113 & pd-mapper) */
 #define QMI_RMTFS_INST_WORD         0x00000001U /* version=1, instance=0 (qrtr_lookup.txt:114 & rmtfs) */
+#define QMI_IPA_AP_INST_WORD        0x00000101U /* version=1, instance=1 (AP IPA QMI server, svc=49) */
 #define QMI_SSCTL_MPSS_INST         0x12U       /* sm8750_mpss_resource.ssctl_id = 18 */
 
 #define QMI_FLAG_REQ                0x00U
@@ -1727,6 +1736,9 @@ hakios_nx789j_modem_quiesce(void)
 	if ((active & MPSS_PAS_ACTIVE_DTB) != 0U) {
 		(void)scm_raw(SCM_PAS_SHUTDOWN, SCM_ONE_VALUE, MPSS_PAS_DTB, 0, 0, 0, &ans);
 	}
+	if ((active & MPSS_PAS_ACTIVE_IPA) != 0U) {
+		(void)scm_raw(SCM_PAS_SHUTDOWN, SCM_ONE_VALUE, MPSS_PAS_IPA, 0, 0, 0, &ans);
+	}
 	if (mpss_probe_mode >= 5U) {
 		/* Strictly lockless/UFS-free here: loader_return() calls us after redwood_ufs_quiesce(). */
 		__atomic_store_n(&mpss_m1_stop_req, 1U, __ATOMIC_RELEASE);
@@ -1799,9 +1811,10 @@ mpss_assign_mem(uint64_t stage_base, uint64_t phys_addr, uint64_t size)
 /* ---- L2 256 KiB streaming PAS loader (modem_dtb PAS 0x26 & modem PAS 4) ---- */
 
 static bool
-mpss_pas_load_stream(const char *base_name, uint32_t pas_id, uint32_t active_bit,
+mpss_pas_load_stream_ex(const char *base_name, uint32_t pas_id, uint32_t active_bit,
     uint64_t region_base, uint64_t region_size, uint64_t hdr_phys, uint8_t *bounce,
-    bool do_auth, int32_t *init_rc_out, int32_t *setup_rc_out, int32_t *auth_rc_out)
+    bool do_auth, int32_t *init_rc_out, int32_t *setup_rc_out, int32_t *auth_rc_out,
+    uint64_t *setup_sz_out)
 {
 	char fname[48];
 	void *hdl = NULL;
@@ -1971,6 +1984,9 @@ mpss_pas_load_stream(const char *base_name, uint32_t pas_id, uint32_t active_bit
 	say("mpss-l2:   %s (PAS 0x%x): streamed %u segments (%llu B into 0x%llx, span=0x%llx, heap retained=0 B)\n",
 	    base_name, pas_id, segs_written, (unsigned long long)bytes_written,
 	    (unsigned long long)region_base, (unsigned long long)setup);
+	if (setup_sz_out != NULL) {
+		*setup_sz_out = setup;
+	}
 
 	if (!do_auth) {
 		return true;
@@ -1982,6 +1998,15 @@ mpss_pas_load_stream(const char *base_name, uint32_t pas_id, uint32_t active_bit
 	say("mpss-l2:   %s (PAS 0x%x): PAS_AUTH_AND_RESET rc=%d ans=0x%llx\n",
 	    base_name, pas_id, rc, (unsigned long long)ans);
 	return rc == 0 && ans == 0;
+}
+
+static bool
+mpss_pas_load_stream(const char *base_name, uint32_t pas_id, uint32_t active_bit,
+    uint64_t region_base, uint64_t region_size, uint64_t hdr_phys, uint8_t *bounce,
+    bool do_auth, int32_t *init_rc_out, int32_t *setup_rc_out, int32_t *auth_rc_out)
+{
+	return mpss_pas_load_stream_ex(base_name, pas_id, active_bit, region_base, region_size,
+	    hdr_phys, bounce, do_auth, init_rc_out, setup_rc_out, auth_rc_out, NULL);
 }
 
 /*
@@ -2142,7 +2167,8 @@ out:
 }
 
 static uint32_t
-mpss_smp2p_setup_out(volatile uint8_t *smem_va, uint32_t smem_sz, vm_offset_t tcsr_va, vm_offset_t ipcc_va)
+mpss_smp2p_setup_out_ex(volatile uint8_t *smem_va, uint32_t smem_sz, vm_offset_t tcsr_va,
+    vm_offset_t ipcc_va, bool with_ipa)
 {
 	uint32_t cl = 0, psz = 0, sz = 0;
 	uint32_t part = smem_find_partition_ro(smem_va, smem_sz, SMEM_HOST_APPS, SMEM_HOST_MPSS, &cl, &psz);
@@ -2175,7 +2201,14 @@ mpss_smp2p_setup_out(volatile uint8_t *smem_va, uint32_t smem_sz, vm_offset_t tc
 	for (uint32_t w = 0; w < 4U; w++) {
 		smem_wr32(smem_va, smem_sz, off + SMP2P_OFF_NAME(0) + 4U * w, name[w]);
 	}
-	smem_wr32(smem_va, smem_sz, off + SMP2P_OFF_COUNTS, 16U | (1U << 16));
+	if (with_ipa) {
+		uint32_t ipa_name[4] = { 0 };
+		strlcpy((char *)ipa_name, "ipa", sizeof(ipa_name));
+		for (uint32_t w = 0; w < 4U; w++) {
+			smem_wr32(smem_va, smem_sz, off + SMP2P_OFF_NAME(1) + 4U * w, ipa_name[w]);
+		}
+	}
+	smem_wr32(smem_va, smem_sz, off + SMP2P_OFF_COUNTS, 16U | ((with_ipa ? 2U : 1U) << 16));
 	smem_wr32(smem_va, smem_sz, off + SMP2P_OFF_VERSION, SMP2P_FEAT_RESTART_ACKS << 8);
 	dsb_sy();
 	smem_wr32(smem_va, smem_sz, off + SMP2P_OFF_VERSION, (SMP2P_FEAT_RESTART_ACKS << 8) | SMP2P_VER_1);
@@ -2185,8 +2218,15 @@ mpss_smp2p_setup_out(volatile uint8_t *smem_va, uint32_t smem_sz, vm_offset_t tc
 	wr32(ipcc_va + IPCC_REG_ENABLE, (IPCC_CLIENT_MPSS << 16) | IPCC_SIG_SMP2P);
 	wr32(ipcc_va + IPCC_REG_ENABLE, (IPCC_CLIENT_MPSS << 16) | IPCC_SIG_GLINK);
 	wr32(ipcc_va + IPCC_REG_SEND, (IPCC_CLIENT_MPSS << 16) | IPCC_SIG_SMP2P);
-	say("mpss-l2:   SMP2P out(428) ready @ +0x%x; IPCC client 2 (SMP2P/GLINK) enabled\n", off);
+	say("mpss-l2:   SMP2P out(428) ready @ +0x%x (valid=%u%s); IPCC client 2 (SMP2P/GLINK) enabled\n",
+	    off, with_ipa ? 2U : 1U, with_ipa ? ", +ipa" : "");
 	return off;
+}
+
+static uint32_t
+mpss_smp2p_setup_out(volatile uint8_t *smem_va, uint32_t smem_sz, vm_offset_t tcsr_va, vm_offset_t ipcc_va)
+{
+	return mpss_smp2p_setup_out_ex(smem_va, smem_sz, tcsr_va, ipcc_va, false);
 }
 
 static int
@@ -6109,6 +6149,47 @@ mpss_m2_bb_should_forward_server(bool bb_bridge_active, uint32_t node)
 	return bb_bridge_active && (node == 0U);
 }
 
+/* Pure-logic M4 IPA v5.5 integration guards (tested under ASan+UBSan in test_mpss_m2_host.py) */
+static bool
+mpss_m4_ipa_is_mpss_qmi_server(bool ipa_en, uint32_t svc, uint32_t inst, uint32_t node)
+{
+	return ipa_en && svc == 49U && node == 0U && ((inst >> 8) == 2U);
+}
+
+static bool
+mpss_m4_ipa_pas_region_valid(uint64_t region_pa, uint32_t max_size)
+{
+	return region_pa == 0x9B090000ULL && max_size >= 0x1000U && max_size <= 0xA000U;
+}
+
+static void
+mpss_m4_ipa_smp2p_eval(bool seen, uint32_t prev_val, uint32_t cur_val, bool ready_fired,
+    bool *fire_clk_qry, bool *clk_asserted, bool *fire_ready)
+{
+	*fire_clk_qry = false;
+	*clk_asserted = (cur_val & (1U << 0)) != 0U;
+	*fire_ready = false;
+	if (!seen) {
+		if ((cur_val & (1U << 0)) != 0U) {
+			*fire_clk_qry = true;
+		}
+	} else if (((cur_val ^ prev_val) & (1U << 0)) != 0U) {
+		*fire_clk_qry = true;
+	}
+	if ((cur_val & (1U << 1)) != 0U && !ready_fired) {
+		*fire_ready = true;
+	}
+}
+
+static bool
+mpss_m4_ipa_pdp_effective_up(uint32_t desired_mask, uint32_t blocked_mask, uint32_t pdp_idx)
+{
+	if (pdp_idx >= 4U) {
+		return false;
+	}
+	return (((desired_mask & ~blocked_mask) & (1U << pdp_idx)) != 0U);
+}
+
 static const char *
 mpss_m2_pin_name(uint8_t pin)
 {
@@ -7186,6 +7267,21 @@ struct mpss_m1_ctx {
 	bool                     m2_enabled;
 	bool                     efs_ready;
 	bool                     bb_bridge_active;
+	bool                     ipa_enabled;
+	bool                     ipa_hw_started;
+	bool                     ipa_mpss_found;
+	uint32_t                 ipa_mpss_node;
+	uint32_t                 ipa_mpss_port;
+	bool                     ipa_smp2p_in_seen;
+	uint32_t                 ipa_smp2p_in_val;
+	bool                     ipa_smp2p_ready_fired;
+	vm_offset_t              smem_va;
+	uint32_t                 smem_sz;
+	vm_offset_t              ipcc_va;
+	uint32_t                 smp2p_out_off;
+	uint32_t                 ipa_applied_v4;
+	uint32_t                 ipa_applied_v6;
+	uint32_t                 ipa_applied_mtu[HAKIOS_IPA_PDP_MAX];
 	bool                     m2_prov_attempted_ever;
 	bool                     m2_dms_online_attempted_ever;
 	bool                     m2_dms_online_sent_this_boot;
@@ -7478,7 +7574,7 @@ mpss_m1_announce_servers(struct mpss_m1_ctx *ctx, uint32_t dst_node, bool force)
 		{ QMI_SVC_DHMS,      QMI_DHMS_INST_WORD,  QRTR_LOCAL_PORT_DHMS  },
 		{ QMI_SVC_SSREQ,     QMI_SSREQ_INST_WORD, QRTR_LOCAL_PORT_SSREQ },
 	};
-	uint32_t core_ok = 0U, tftp_ok = 0U;
+	uint32_t core_ok = 0U, tftp_ok = 0U, ipa_ok = 0U;
 
 	if (!force && q->servers_announced) {
 		return;
@@ -7504,11 +7600,23 @@ mpss_m1_announce_servers(struct mpss_m1_ctx *ctx, uint32_t dst_node, bool force)
 			tftp_ok++;
 		}
 	}
-	if (core_ok == 4U && tftp_ok == QRTR_LOCAL_PORT_TFTP_COUNT) {
+	/* When bb_ipa=1, also advertise AP IPA QMI server (svc=49, ver=1, inst=1) @ local port 0x4016 */
+	if (ctx->ipa_enabled) {
+		struct mpss_qrtr_ctrl ns = {
+			.cmd = QRTR_PKT_NEW_SERVER,
+			.w = { QMI_SVC_IPA, QMI_IPA_AP_INST_WORD, QRTR_NODE_APPS, QRTR_LOCAL_PORT_IPA },
+		};
+		if (qrtr_send(g, QRTR_PKT_NEW_SERVER, QRTR_PORT_CTRL, dst_node, QRTR_PORT_CTRL,
+		    &ns, (uint32_t)sizeof(ns)) == 0) {
+			ipa_ok = 1U;
+		}
+	}
+	if (core_ok == 4U && tftp_ok == QRTR_LOCAL_PORT_TFTP_COUNT && (!ctx->ipa_enabled || ipa_ok == 1U)) {
 		q->servers_announced = true;
 	}
-	say("mpss-m1:   QRTR NEW_SERVER -> node %u: core=%u/4 (pd64/rmtfs14/dhms52/ssreq53), tftp4096=%u/16 (raw_inst 1..16)\n",
-	    dst_node, core_ok, tftp_ok);
+	say("mpss-m1:   QRTR NEW_SERVER -> node %u: core=%u/4 (pd64/rmtfs14/dhms52/ssreq53), tftp4096=%u/16%s\n",
+	    dst_node, core_ok, tftp_ok,
+	    ctx->ipa_enabled ? (ipa_ok ? ", ipa49=1/1" : ", ipa49=0/1") : "");
 }
 
 static void mpss_m2_nas_send_queries(struct mpss_m1_ctx *ctx);
@@ -7549,6 +7657,281 @@ static void
 m1_bb_uim_prov_cb(__unused void *opaque, __unused uint8_t slot, __unused uint8_t session_type)
 {
 	__atomic_store_n(&mpss_bb_uim_prov_req, 1U, __ATOMIC_RELEASE);
+}
+
+/* ---- M4 IPA v5.5 platform ops & WDS <-> pdp_ip0..3 lockless bridge (bb_ipa=1 only) ---- */
+
+static volatile uint32_t mpss_ipa_pdp_want_v4 = 0U;
+static volatile uint32_t mpss_ipa_pdp_want_v6 = 0U;
+static volatile uint32_t mpss_ipa_pdp_want_mtu[HAKIOS_IPA_PDP_MAX];
+
+static void
+m1_ipa_pdp_cb(__unused void *opaque, uint8_t mux_id, uint8_t ip_ver, bool up, uint32_t mtu)
+{
+	if (mux_id < HAKIOS_IPA_MUX_MIN || mux_id > HAKIOS_IPA_MUX_MAX) {
+		return;
+	}
+	uint32_t idx = (uint32_t)(mux_id - 1U);
+	uint32_t bit = 1U << idx;
+	if (ip_ver == 4U) {
+		if (up) {
+			__atomic_or_fetch(&mpss_ipa_pdp_want_v4, bit, __ATOMIC_RELEASE);
+		} else {
+			__atomic_and_fetch(&mpss_ipa_pdp_want_v4, ~bit, __ATOMIC_RELEASE);
+		}
+	} else if (ip_ver == 6U) {
+		if (up) {
+			__atomic_or_fetch(&mpss_ipa_pdp_want_v6, bit, __ATOMIC_RELEASE);
+		} else {
+			__atomic_and_fetch(&mpss_ipa_pdp_want_v6, ~bit, __ATOMIC_RELEASE);
+		}
+	}
+	if (up && mtu >= HAKIOS_IPA_MIN_MTU && mtu <= HAKIOS_IPA_MAX_MTU) {
+		__atomic_store_n(&mpss_ipa_pdp_want_mtu[idx], mtu, __ATOMIC_RELEASE);
+	} else if (!up) {
+		uint32_t v4 = __atomic_load_n(&mpss_ipa_pdp_want_v4, __ATOMIC_ACQUIRE);
+		uint32_t v6 = __atomic_load_n(&mpss_ipa_pdp_want_v6, __ATOMIC_ACQUIRE);
+		if (((v4 | v6) & bit) == 0U) {
+			__atomic_store_n(&mpss_ipa_pdp_want_mtu[idx], 0U, __ATOMIC_RELEASE);
+		}
+	}
+}
+
+static void
+m1_ipa_sync_pdp_state(struct mpss_m1_ctx *ctx)
+{
+	uint32_t blocked = 0U;
+	if (ctx->bb_bridge_active) {
+		for (uint32_t i = 0U; i < HAKIOS_IPA_PDP_MAX; i++) {
+			if (hakios_bb_bridge_pdp_is_blocked(i)) {
+				blocked |= (1U << i);
+			}
+		}
+	}
+	uint32_t want_v4 = __atomic_load_n(&mpss_ipa_pdp_want_v4, __ATOMIC_ACQUIRE);
+	uint32_t want_v6 = __atomic_load_n(&mpss_ipa_pdp_want_v6, __ATOMIC_ACQUIRE);
+
+	for (uint32_t i = 0U; i < HAKIOS_IPA_PDP_MAX; i++) {
+		uint8_t mux_id = (uint8_t)(i + 1U);
+		uint32_t bit = 1U << i;
+		uint32_t want_mtu = __atomic_load_n(&mpss_ipa_pdp_want_mtu[i], __ATOMIC_ACQUIRE);
+		bool eff_v4 = mpss_m4_ipa_pdp_effective_up(want_v4, blocked, i);
+		bool eff_v6 = mpss_m4_ipa_pdp_effective_up(want_v6, blocked, i);
+		bool cur_v4 = (ctx->ipa_applied_v4 & bit) != 0U;
+		bool cur_v6 = (ctx->ipa_applied_v6 & bit) != 0U;
+		bool mtu_chg = (want_mtu >= HAKIOS_IPA_MIN_MTU && want_mtu <= HAKIOS_IPA_MAX_MTU &&
+		    want_mtu != ctx->ipa_applied_mtu[i]);
+
+		if (eff_v4 != cur_v4 || (eff_v4 && mtu_chg)) {
+			uint32_t apply_mtu = eff_v4 ? want_mtu : 0U;
+			if (hakios_ipa_set_pdp_family_state(mux_id, 4U, eff_v4, apply_mtu) == 0) {
+				if (eff_v4) {
+					ctx->ipa_applied_v4 |= bit;
+					if (apply_mtu != 0U) {
+						ctx->ipa_applied_mtu[i] = apply_mtu;
+					}
+				} else {
+					ctx->ipa_applied_v4 &= ~bit;
+					if (!eff_v6) {
+						ctx->ipa_applied_mtu[i] = 0U;
+					}
+				}
+				say("mpss-ipa:  pdp_ip%u (mux=%u) IPv4 -> %s (mtu=%u blk=%u)\n",
+				    i, mux_id, eff_v4 ? "UP" : "DOWN", apply_mtu, (blocked & bit) ? 1U : 0U);
+			}
+		}
+		if (eff_v6 != cur_v6 || (eff_v6 && mtu_chg && ctx->ipa_applied_mtu[i] != want_mtu)) {
+			uint32_t apply_mtu = eff_v6 ? want_mtu : 0U;
+			if (hakios_ipa_set_pdp_family_state(mux_id, 6U, eff_v6, apply_mtu) == 0) {
+				if (eff_v6) {
+					ctx->ipa_applied_v6 |= bit;
+					if (apply_mtu != 0U) {
+						ctx->ipa_applied_mtu[i] = apply_mtu;
+					}
+				} else {
+					ctx->ipa_applied_v6 &= ~bit;
+					if (!eff_v4) {
+						ctx->ipa_applied_mtu[i] = 0U;
+					}
+				}
+				say("mpss-ipa:  pdp_ip%u (mux=%u) IPv6 -> %s (mtu=%u blk=%u)\n",
+				    i, mux_id, eff_v6 ? "UP" : "DOWN", apply_mtu, (blocked & bit) ? 1U : 0U);
+			}
+		}
+	}
+}
+
+static void
+m1_ipa_clear_pdp_state(struct mpss_m1_ctx *ctx)
+{
+	__atomic_store_n(&mpss_ipa_pdp_want_v4, 0U, __ATOMIC_RELEASE);
+	__atomic_store_n(&mpss_ipa_pdp_want_v6, 0U, __ATOMIC_RELEASE);
+	for (uint32_t i = 0U; i < HAKIOS_IPA_PDP_MAX; i++) {
+		__atomic_store_n(&mpss_ipa_pdp_want_mtu[i], 0U, __ATOMIC_RELEASE);
+		uint32_t bit = 1U << i;
+		if ((ctx->ipa_applied_v4 & bit) != 0U) {
+			(void)hakios_ipa_set_pdp_family_state((uint8_t)(i + 1U), 4U, false, 0U);
+			ctx->ipa_applied_v4 &= ~bit;
+		}
+		if ((ctx->ipa_applied_v6 & bit) != 0U) {
+			(void)hakios_ipa_set_pdp_family_state((uint8_t)(i + 1U), 6U, false, 0U);
+			ctx->ipa_applied_v6 &= ~bit;
+		}
+		ctx->ipa_applied_mtu[i] = 0U;
+	}
+}
+
+static int
+m1_ipa_rpmh_vote(__unused void *opaque, bool enable)
+{
+	if (!enable) {
+		/* Drop ONLY HAKIOS_RPMH_CLIENT_IPA (5u); Wi-Fi/ADSP/GPU/Modem slots untouched */
+		(void)hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IPA, "MC0", 0U, 0U, false);
+		(void)hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IPA, "SH0", 0U, 0U, false);
+		(void)hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IPA, "CN0", 0U, 0U, false);
+		(void)hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IPA, "IP0", 0U, 0U, false);
+		say("mpss-ipa:  RPMh BCM dropped (IPA client slot %u; other clients preserved)\n",
+		    HAKIOS_RPMH_CLIENT_IPA);
+		return 0;
+	}
+
+	uint32_t ip0 = hakios_rpmh_bcm_kbps("IP0", HAKIOS_IPA_CORE_CLK_HZ / 1000ULL, 0U);
+	uint32_t cn0 = hakios_rpmh_bcm_kbps("CN0", HAKIOS_IPA_BW_CFG_PEAK_KBPS, 0U);
+	uint32_t sh_x = hakios_rpmh_bcm_kbps("SH0", HAKIOS_IPA_BW_MEM_AVG_KBPS, 0U);
+	uint32_t sh_y = hakios_rpmh_bcm_kbps("SH0", HAKIOS_IPA_BW_MEM_PEAK_KBPS, 0U);
+	uint32_t mc_x = hakios_rpmh_bcm_kbps("MC0", HAKIOS_IPA_BW_MEM_AVG_KBPS, 0U);
+	uint32_t mc_y = hakios_rpmh_bcm_kbps("MC0", HAKIOS_IPA_BW_MEM_PEAK_KBPS, 0U);
+	if (ip0 == 0U) ip0 = 120U;
+	if (cn0 == 0U) cn0 = 0x100U;
+	if (sh_x == 0U) sh_x = 0x200U;
+	if (sh_y == 0U) sh_y = 0x400U;
+	if (mc_x == 0U) mc_x = 0x200U;
+	if (mc_y == 0U) mc_y = 0x400U;
+
+	bool ok_ip0 = hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IPA, "IP0", ip0, ip0, false);
+	bool ok_cn0 = hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IPA, "CN0", cn0, cn0, false);
+	bool ok_sh0 = hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IPA, "SH0", sh_x, sh_y, false);
+	bool ok_mc0 = hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IPA, "MC0", mc_x, mc_y, false);
+	say("mpss-ipa:  RPMh BCM voted (slot=%u): IP0=%u(%u) CN0=%u(%u) SH0=%u(%u/%u) MC0=%u(%u/%u)\n",
+	    HAKIOS_RPMH_CLIENT_IPA,
+	    ok_ip0 ? 1U : 0U, ip0, ok_cn0 ? 1U : 0U, cn0,
+	    ok_sh0 ? 1U : 0U, sh_x, sh_y, ok_mc0 ? 1U : 0U, mc_x, mc_y);
+	if (!ok_ip0 || !ok_cn0) {
+		(void)hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IPA, "MC0", 0U, 0U, false);
+		(void)hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IPA, "SH0", 0U, 0U, false);
+		(void)hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IPA, "CN0", 0U, 0U, false);
+		(void)hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IPA, "IP0", 0U, 0U, false);
+		return EIO;
+	}
+	return 0;
+}
+
+static int
+m1_ipa_pas_load(void *opaque, uint64_t region_pa, uint32_t max_size, uint32_t *loaded_size)
+{
+	struct mpss_m1_ctx *ctx = (struct mpss_m1_ctx *)opaque;
+	if (ctx == NULL || loaded_size == NULL || !mpss_m4_ipa_pas_region_valid(region_pa, max_size)) {
+		return EINVAL;
+	}
+	*loaded_size = 0U;
+	uint8_t *bounce = kalloc_data(MPSS_L1_STREAM_CHUNK, Z_WAITOK);
+	if (bounce == NULL) {
+		return ENOMEM;
+	}
+	int32_t init_rc = -1, setup_rc = -1, auth_rc = -1;
+	uint64_t setup_sz = 0ULL;
+	bool ok = mpss_pas_load_stream_ex("ipa_fws", MPSS_PAS_IPA, MPSS_PAS_ACTIVE_IPA,
+	    region_pa, (uint64_t)max_size, ctx->stage_base + MPSS_STAGE_IPA_MDT_OFF,
+	    bounce, true, &init_rc, &setup_rc, &auth_rc, &setup_sz);
+	kfree_data(bounce, MPSS_L1_STREAM_CHUNK);
+	if (!ok || setup_sz == 0ULL || setup_sz > (uint64_t)max_size) {
+		if ((__atomic_load_n(&mpss_pas_active_mask, __ATOMIC_ACQUIRE) & MPSS_PAS_ACTIVE_IPA) != 0U) {
+			(void)mpss_pas_shutdown_one("ipa_fws", MPSS_PAS_IPA, MPSS_PAS_ACTIVE_IPA, false, NULL);
+		}
+		return EIO;
+	}
+	*loaded_size = (uint32_t)setup_sz;
+	return 0;
+}
+
+static int
+m1_ipa_pas_shutdown(__unused void *opaque)
+{
+	int32_t rc = mpss_pas_shutdown_one("ipa_fws", MPSS_PAS_IPA, MPSS_PAS_ACTIVE_IPA, false, NULL);
+	return (rc == 0) ? 0 : EIO;
+}
+
+static void
+m1_ipa_smp2p_set_clk(void *opaque, bool valid, bool enabled)
+{
+	struct mpss_m1_ctx *ctx = (struct mpss_m1_ctx *)opaque;
+	if (ctx == NULL || ctx->smem_va == 0 || ctx->ipcc_va == 0 || ctx->smp2p_out_off == 0U) {
+		return;
+	}
+	uint32_t val = (valid ? (1U << 0) : 0U) | (enabled ? (1U << 1) : 0U);
+	smem_wr32((volatile uint8_t *)ctx->smem_va, ctx->smem_sz,
+	    ctx->smp2p_out_off + SMP2P_OFF_VALUE(1), val);
+	dsb_sy();
+	wr32(ctx->ipcc_va + IPCC_REG_SEND, (IPCC_CLIENT_MPSS << 16) | IPCC_SIG_SMP2P);
+}
+
+static int
+m1_ipa_qmi_send(void *opaque, uint32_t dst_node, uint32_t dst_port,
+    uint8_t ctrl_flag, uint16_t txn_id, uint16_t msg_id,
+    const uint8_t *tlv_payload, size_t tlv_len)
+{
+	struct mpss_m1_ctx *ctx = (struct mpss_m1_ctx *)opaque;
+	uint8_t pkt[512];
+
+	if (ctx == NULL || !ctx->gl.open || ctx->gl.broken) {
+		return EIO;
+	}
+	if (tlv_len > sizeof(pkt) - 7U || (tlv_len > 0U && tlv_payload == NULL)) {
+		return EMSGSIZE;
+	}
+	if (tlv_len > 0U) {
+		memcpy(pkt + 7U, tlv_payload, tlv_len);
+	}
+	return m1_send_qmi(m1_cb_qmi_tx, ctx, QRTR_LOCAL_PORT_IPA, dst_node, dst_port,
+	    ctrl_flag, txn_id, msg_id, pkt, (uint32_t)(7U + tlv_len));
+}
+
+static void
+m1_ipa_log(__unused void *opaque, const char *msg)
+{
+	if (msg != NULL) {
+		say("mpss-ipa:  %s\n", msg);
+	}
+}
+
+static void
+mpss_m1_ipa_check_smp2p_in(struct mpss_m1_ctx *ctx, const struct mpss_smp2p_item *in_w)
+{
+	if (!ctx->ipa_hw_started) {
+		return;
+	}
+	int ie = smp2p_find_entry(in_w, "ipa");
+	if (ie < 0) {
+		return;
+	}
+	uint32_t cur = in_w->entry[ie].value;
+	if (ctx->ipa_smp2p_in_seen && cur == ctx->ipa_smp2p_in_val) {
+		return;
+	}
+	bool fire_clk = false, clk_asserted = false, fire_ready = false;
+	mpss_m4_ipa_smp2p_eval(ctx->ipa_smp2p_in_seen, ctx->ipa_smp2p_in_val, cur,
+	    ctx->ipa_smp2p_ready_fired, &fire_clk, &clk_asserted, &fire_ready);
+	ctx->ipa_smp2p_in_seen = true;
+	ctx->ipa_smp2p_in_val = cur;
+	say("mpss-ipa:  SMP2P ipa in=0x%x (clk_qry=%u ready=%u)\n",
+	    cur, clk_asserted ? 1U : 0U, (cur & (1U << 1)) ? 1U : 0U);
+	if (fire_clk) {
+		hakios_ipa_on_smp2p_clock_query(clk_asserted);
+	}
+	if (fire_ready) {
+		ctx->ipa_smp2p_ready_fired = true;
+		hakios_ipa_on_smp2p_ready();
+	}
 }
 
 static void
@@ -7959,6 +8342,8 @@ mpss_m1_qrtr_handle(struct mpss_m1_ctx *ctx, const uint8_t *data, uint32_t len, 
 			mpss_m1_ssreq_handle_req(&ctx->ssreq, h.src_node, h.src_port, txn, msg_id, tlvs, tlv_len);
 		} else if (h.dst_port == QRTR_LOCAL_PORT_SERVREG) {
 			mpss_m1_servreg_handle_rx(&ctx->servreg, h.src_node, h.src_port, flags, msg_id, tlvs, tlv_len);
+		} else if (h.dst_port == QRTR_LOCAL_PORT_IPA && ctx->ipa_hw_started) {
+			(void)hakios_ipa_on_qmi_msg(h.src_node, h.src_port, body, h.size);
 		}
 		return;
 	}
@@ -8013,6 +8398,13 @@ mpss_m1_qrtr_handle(struct mpss_m1_ctx *ctx, const uint8_t *data, uint32_t len, 
 				ctx->m2.nas.port = port;
 			}
 		}
+		if (mpss_m4_ipa_is_mpss_qmi_server(ctx->ipa_hw_started, svc, inst, node)) {
+			ctx->ipa_mpss_found = true;
+			ctx->ipa_mpss_node = node;
+			ctx->ipa_mpss_port = port;
+			say("mpss-ipa:  MPSS QMI IPA server online (svc=49 v%u.%u @ %u:%u)\n", ver, idx, node, port);
+			hakios_ipa_on_mpss_qmi_server(node, port, true);
+		}
 		if (mpss_m2_bb_should_forward_server(ctx->bb_bridge_active, node)) {
 			hakios_bb_bridge_server_new(svc, inst, node, port);
 		}
@@ -8020,6 +8412,12 @@ mpss_m1_qrtr_handle(struct mpss_m1_ctx *ctx, const uint8_t *data, uint32_t len, 
 	}
 	case QRTR_PKT_DEL_SERVER: {
 		uint32_t svc = ctrl.w[0], node = ctrl.w[2], port = ctrl.w[3];
+		if (ctx->ipa_hw_started && svc == QMI_SVC_IPA && ctx->ipa_mpss_found &&
+		    node == ctx->ipa_mpss_node && port == ctx->ipa_mpss_port) {
+			ctx->ipa_mpss_found = false;
+			say("mpss-ipa:  MPSS QMI IPA server offline (%u:%u)\n", node, port);
+			hakios_ipa_on_mpss_qmi_server(node, port, false);
+		}
 		if (mpss_m2_bb_should_forward_server(ctx->bb_bridge_active, node)) {
 			hakios_bb_bridge_server_del(svc, node, port);
 		}
@@ -8147,9 +8545,11 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 	uint32_t nas_poll_s = MPSS_M2_DEFAULT_NAS_POLL_S;
 	uint32_t uim_prov = 0U;
 	uint32_t dms_online = 0U;
+	uint32_t bb_ipa_arg = 0U;
 	uint32_t assign_en = 1U, rails_en = 1U, allow_again = 0U, dadawifi = 0U, dadampss = 0U;
 	bool m2_en = (mode == 6U);
 	bool bb_bridge = hakios_bb_bridge_enabled();
+	bool ipa_en = false;
 	uint32_t smem_sz = (soc != NULL && soc->smem_size != 0) ? (uint32_t)soc->smem_size : 0x200000U;
 	uint64_t smem_pa = (soc != NULL && soc->smem_phys != 0) ? soc->smem_phys : 0x81D00000ULL;
 	uint64_t ipcc_pa = (soc != NULL && soc->ipcc_phys != 0) ? soc->ipcc_phys : NX_IPCC_DEFAULT_PHYS;
@@ -8206,13 +8606,15 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 	if (m2_en || bb_bridge) {
 		(void)PE_parse_boot_argn("bb_uim_prov", &uim_prov, sizeof(uim_prov));
 	}
+	(void)PE_parse_boot_argn("bb_ipa", &bb_ipa_arg, sizeof(bb_ipa_arg));
+	ipa_en = (bb_ipa_arg != 0U);
 
-	say("mpss-m1: === START %s MPSS MODE (mode=%u, keep=%u, timeout=%us, ssr_max=%u, dms_poll=%us, bb_uim_prov=%u, bb_dms_online=%u, bb=%u, ZERO LUN5 writes) ===\n",
+	say("mpss-m1: === START %s MPSS MODE (mode=%u, keep=%u, timeout=%us, ssr_max=%u, dms_poll=%us, bb_uim_prov=%u, bb_dms_online=%u, bb=%u, bb_ipa=%u, ZERO LUN5 writes) ===\n",
 	    m2_en ? "M1+M2 RESIDENT+UIM/NAS" : "M1 RESIDENT",
 	    mode, keep, keep ? 0U : timeout_s, ssr_max, dms_poll_s,
 	    (m2_en || bb_bridge) ? (uim_prov ? 1U : 0U) : 0U,
 	    (m2_en && !bb_bridge) ? (dms_online ? 1U : 0U) : 0U,
-	    bb_bridge ? 1U : 0U);
+	    bb_bridge ? 1U : 0U, ipa_en ? 1U : 0U);
 
 	if (PE_parse_boot_argn("dadampss", &dadampss, sizeof(dadampss)) && dadampss != 0U) {
 		say("mpss-m1: ABORT: conflicting dadampss=%u is active\n", dadampss);
@@ -8281,6 +8683,7 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 	ctx->probe_mode = mode;
 	ctx->m2_enabled = m2_en;
 	ctx->bb_bridge_active = bb_bridge;
+	ctx->ipa_enabled = ipa_en;
 
 	/* Initialize LUN 4 modem_b/modem_a read-only FAT16 reader (subdirectories + VFAT LFN) */
 	if (hakios_tftp_modem_fat_init(&ctx->fat, part, sizeof(part)) != 0 ||
@@ -8318,6 +8721,9 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 	smem_va = smem_map.va;
 	tcsr_va = tcsr_map.va;
 	ipcc_va = ipcc_map.va;
+	ctx->smem_va = smem_va;
+	ctx->smem_sz = smem_sz;
+	ctx->ipcc_va = ipcc_va;
 
 	/* Initial cold-boot guard: do not clobber a previously running MPSS unless mpss_probe_again=1 */
 	{
@@ -8390,7 +8796,11 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 		(void)hakios_bb_bridge_start();
 		hakios_bb_bridge_bind_transport(m1_bb_qrtr_tx, m1_bb_qrtr_del_client, ctx);
 		hakios_bb_bridge_set_uim_prov_cb(m1_bb_uim_prov_cb, NULL);
-		say("mpss-m1:   M3 virtual baseband bridge bound (bb=1; yielding DMS/NAS/WDS to CommCenter)\n");
+		if (ipa_en) {
+			hakios_bb_qmux_set_default_pdp_cb(m1_ipa_pdp_cb, NULL);
+		}
+		say("mpss-m1:   M3 virtual baseband bridge bound (bb=1, bb_ipa=%u; yielding DMS/NAS/WDS to CommCenter)\n",
+		    ipa_en ? 1U : 0U);
 	}
 
 	/* Assign DSM1/DSM2 once and vote shared RF/clock rails once (shared rails NEVER unvoted) */
@@ -8481,6 +8891,10 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 		ctx->m2.nas.nr_ss_rsrq = MPSS_M2_SIG_UNAVAIL;
 		ctx->m2.nas.nr_ss_snr_deci = MPSS_M2_SIG_UNAVAIL;
 		ctx->ssreq.periph_restart_req = false;
+		ctx->ipa_mpss_found = false;
+		ctx->ipa_smp2p_in_seen = false;
+		ctx->ipa_smp2p_in_val = 0U;
+		ctx->ipa_smp2p_ready_fired = false;
 		mpss_m1_servreg_init(&ctx->servreg, m1_cb_qmi_tx, m1_cb_log, ctx);
 		mpss_m1_rmtfs_reset_handles(&ctx->rmtfs);
 		hakios_tftp_reset_sessions(&ctx->tftp);
@@ -8506,14 +8920,44 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 		/* Prepare SMP2P out(428) on cold boot; re-enable IPCC client 2 on every boot */
 		hakios_mpss_state = 0;
 		if (smp2p_out_off == 0U) {
-			smp2p_out_off = mpss_smp2p_setup_out((volatile uint8_t *)smem_va, smem_sz, tcsr_va, ipcc_va);
+			smp2p_out_off = mpss_smp2p_setup_out_ex((volatile uint8_t *)smem_va, smem_sz,
+			    tcsr_va, ipcc_va, ipa_en);
 			if (smp2p_out_off == 0U) {
 				goto attempt_teardown;
 			}
+			ctx->smp2p_out_off = smp2p_out_off;
 		} else {
 			wr32(ipcc_va + IPCC_REG_ENABLE, (IPCC_CLIENT_MPSS << 16) | IPCC_SIG_SMP2P);
 			wr32(ipcc_va + IPCC_REG_ENABLE, (IPCC_CLIENT_MPSS << 16) | IPCC_SIG_GLINK);
 			wr32(ipcc_va + IPCC_REG_SEND, (IPCC_CLIENT_MPSS << 16) | IPCC_SIG_SMP2P);
+		}
+
+		/*
+		 * IPA BEFORE_POWERUP (strictly gated on bb_ipa=1):
+		 * Bring up IPA v5.5 / GSI v5.5 / SMMU / PAS 15 and advertise SMP2P "ipa"
+		 * clock-valid+enabled BEFORE PAS_AUTH_AND_RESET(modem).
+		 */
+		if (ipa_en && !ctx->ipa_hw_started) {
+			struct hakios_ipa_ops ipa_ops;
+			memset(&ipa_ops, 0, sizeof(ipa_ops));
+			ipa_ops.rpmh_vote = m1_ipa_rpmh_vote;
+			ipa_ops.pas_load_ipa_fws = m1_ipa_pas_load;
+			ipa_ops.pas_shutdown_ipa_fws = m1_ipa_pas_shutdown;
+			ipa_ops.smp2p_set_clk = m1_ipa_smp2p_set_clk;
+			ipa_ops.qmi_send = m1_ipa_qmi_send;
+			ipa_ops.log_fn = m1_ipa_log;
+			int irc = hakios_ipa_init(&ipa_ops, ctx);
+			if (irc == 0) {
+				irc = hakios_ipa_hw_start();
+			}
+			if (irc == 0) {
+				ctx->ipa_hw_started = true;
+				say("mpss-ipa:  IPA v5.5 BEFORE_POWERUP ready (PAS 15 + SMMU + GSI + SMP2P clk=1)\n");
+			} else {
+				say("mpss-ipa:  IPA v5.5 HW start failed rc=%d (continuing MPSS boot without IPA)\n", irc);
+			}
+		} else if (ipa_en && ctx->ipa_hw_started && attempt > 0U) {
+			m1_ipa_smp2p_set_clk(ctx, true, true);
 		}
 
 		/* Stream & authenticate modem_dtb (PAS 0x26) then modem (PAS 4) */
@@ -8565,6 +9009,7 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 				}
 				int e = smp2p_find_entry(&in_w, "slave-kernel");
 				cur_state = (e >= 0) ? in_w.entry[e].value : 0U;
+				mpss_m1_ipa_check_smp2p_in(ctx, &in_w);
 			}
 			if (cur_state != last_state) {
 				say("mpss-m1:   +%llu ms SMP2P slave-kernel=0x%x%s%s%s\n",
@@ -8720,6 +9165,14 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 					}
 				}
 
+				/* M4 IPA v5.5 data plane poll + WDS/AppleIPAppender pdp_ip0..3 sync (bb_ipa=1 only) */
+				if (ctx->ipa_hw_started) {
+					if (hakios_ipa_poll() > 0U) {
+						did_work = true;
+					}
+					m1_ipa_sync_pdp_state(ctx);
+				}
+
 				/* Register SERVREG_NOTIF listener once MPSS svc=66 is discovered */
 				if (ctx->servreg.found && !ctx->servreg.reg_sent) {
 					(void)mpss_m1_servreg_register(&ctx->servreg, "msm/modem/root_pd");
@@ -8815,8 +9268,8 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 					break;
 				}
 
-				/* Poll SMP2P every 100 ms for HANDOVER (drop proxy votes) and FATAL (SSR) */
-				if (now - t_last_smp2p >= 100ULL) {
+				/* Poll SMP2P (every 10 ms with IPA for fast clock-query response, else 100 ms) */
+				if (now - t_last_smp2p >= (ctx->ipa_hw_started ? 10ULL : 100ULL)) {
 					struct mpss_smp2p_item in_w;
 					t_last_smp2p = now;
 					if (smp2p_in_off != 0U &&
@@ -8824,6 +9277,7 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 					    in_w.magic == SMP2P_MAGIC) {
 						mpss_smp2p_handle_ack((volatile uint8_t *)smem_va, smem_sz, ipcc_va,
 						    smp2p_out_off, &in_w, &smp2p_agreed, &smp2p_racks, &smp2p_acked);
+						mpss_m1_ipa_check_smp2p_in(ctx, &in_w);
 						int e = smp2p_find_entry(&in_w, "slave-kernel");
 						if (e >= 0) {
 							uint32_t sv = in_w.entry[e].value;
@@ -8990,6 +9444,12 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 
 attempt_teardown:
 		last_fatal = fatal;
+		if (ctx->ipa_hw_started) {
+			m1_ipa_clear_pdp_state(ctx);
+			ctx->ipa_mpss_found = false;
+			/* SSR-safe partial quiesce: halts WAN channels & resets IPA QMI handshake */
+			hakios_ipa_on_mpss_qmi_server(0U, 0U, false);
+		}
 		gl_cleanup(&ctx->gl);
 		hakios_tftp_reset_sessions(&ctx->tftp);
 		mpss_m1_rmtfs_reset_handles(&ctx->rmtfs);
@@ -9060,6 +9520,17 @@ final_cleanup:
 	if (ctx != NULL && ctx->bb_bridge_active) {
 		hakios_bb_bridge_bind_transport(NULL, NULL, NULL);
 		hakios_bb_bridge_set_uim_prov_cb(NULL, NULL);
+		if (ctx->ipa_enabled) {
+			hakios_bb_qmux_set_default_pdp_cb(NULL, NULL);
+		}
+	}
+	if (ctx != NULL && ctx->ipa_hw_started) {
+		m1_ipa_clear_pdp_state(ctx);
+		(void)hakios_ipa_quiesce(true);
+		ctx->ipa_hw_started = false;
+	}
+	if ((__atomic_load_n(&mpss_pas_active_mask, __ATOMIC_ACQUIRE) & MPSS_PAS_ACTIVE_IPA) != 0U) {
+		(void)mpss_pas_shutdown_one("ipa_fws", MPSS_PAS_IPA, MPSS_PAS_ACTIVE_IPA, false, NULL);
 	}
 	if (ctx != NULL) {
 		hakios_tftp_fini(&ctx->tftp);

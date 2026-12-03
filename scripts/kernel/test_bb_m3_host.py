@@ -40,7 +40,7 @@ import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-XNU_BASE = Path("/root/hakios-nx789j")
+XNU_BASE = Path(os.environ.get("HAKIOS_XNU_BASE", "/root/hakios-nx789j"))
 XNU_OBJ = XNU_BASE / "xnu-12377/BUILD/obj/DEVELOPMENT_ARM64_BCM2837"
 
 BRIDGE_H = REPO / "patches/xnu-12377/added/bsd/sys/hakios_bb_bridge.h"
@@ -58,6 +58,11 @@ C_HARNESS = r"""
 #include <string.h>
 
 #include <sys/hakios_bb_bridge.h>
+
+typedef void (*hakios_bb_pdp_cb_fn)(void *ctx, uint8_t mux_id, uint8_t ip_ver, bool up, uint32_t mtu);
+extern void hakios_bb_qmux_set_pdp_cb(struct hakios_bb_qmux *q, hakios_bb_pdp_cb_fn cb, void *ctx);
+extern void hakios_bb_qmux_set_default_pdp_cb(hakios_bb_pdp_cb_fn cb, void *ctx);
+extern void hakios_bb_qmux_set_pdp_block_mask(struct hakios_bb_qmux *q, uint32_t blocked_mask);
 
 static uint16_t
 rd16(const uint8_t *p)
@@ -800,6 +805,178 @@ test_fuzz_and_bounds(void)
 	printf("  [PASS] Suite F: Adversarial truncation, malformed TLV, tiny buffers & 500x PRNG fuzz\n");
 }
 
+/* ---- Suite G: WDS <-> IPA PDP State Linkage + blockPDPTraffic + Dual-Stack + SSR ---- */
+struct pdp_event_log {
+	uint32_t cnt;
+	uint8_t  mux[32];
+	uint8_t  ver[32];
+	uint8_t  up[32];
+	uint32_t mtu[32];
+};
+
+static void
+pdp_cb_record(void *ctx, uint8_t mux_id, uint8_t ip_ver, bool up, uint32_t mtu)
+{
+	struct pdp_event_log *ev = (struct pdp_event_log *)ctx;
+	assert(ev != NULL && ev->cnt < 32U);
+	ev->mux[ev->cnt] = mux_id;
+	ev->ver[ev->cnt] = ip_ver;
+	ev->up[ev->cnt] = up ? 1U : 0U;
+	ev->mtu[ev->cnt] = mtu;
+	ev->cnt++;
+}
+
+static uint32_t
+mk_modem_sdu(uint8_t *dst, uint8_t flags, uint16_t txn, uint16_t msg_id, const uint8_t *tlvs, uint16_t tlen)
+{
+	dst[0] = flags;
+	wr16(dst + 1, txn);
+	wr16(dst + 3, msg_id);
+	wr16(dst + 5, tlen);
+	if (tlen > 0 && tlvs != NULL) {
+		memcpy(dst + 7, tlvs, tlen);
+	}
+	return 7U + tlen;
+}
+
+static void
+test_wds_ipa_pdp_linkage(void)
+{
+	struct hakios_bb_qmux q;
+	struct pdp_event_log ev;
+	memset(&ev, 0, sizeof(ev));
+	hakios_bb_qmux_init(&q);
+	hakios_bb_qmux_set_pdp_cb(&q, pdp_cb_record, &ev);
+	hakios_bb_qmux_server_new(&q, HAKIOS_BB_SVC_WDS, 1, 0, 200);
+
+	uint8_t cid_v4 = alloc_cid(&q, 0, HAKIOS_BB_SVC_WDS);
+	uint8_t cid_v6 = alloc_cid(&q, 0, HAKIOS_BB_SVC_WDS);
+	uint8_t cid_ims = alloc_cid(&q, 1, HAKIOS_BB_SVC_WDS);
+	uint8_t pkt[256], h0[256], h1[256], m[256], tlv[64], sdu[128];
+	uint8_t res_ok[4] = { 0, 0, 0, 0 };
+	uint32_t fl, sl, tl;
+	struct hakios_bb_qmux_result r;
+
+	/* 1. Client v4: BindMuxDataPort(0x00A2 mux=1) + SetClientIpFamilyPref(0x004D IPv4) + Start(0x0020) */
+	uint8_t mux1 = 1U, fam4 = 4U, fam6 = 6U, mux2 = 2U;
+	tl = put_tlv(tlv, 0x11, &mux1, 1);
+	fl = mk_qmi_frame(pkt, HAKIOS_BB_SVC_WDS, cid_v4, 1, 0x00A2, tlv, (uint16_t)tl);
+	r = hakios_bb_qmux_from_host(&q, 0, pkt, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_MODEM);
+	uint32_t port_v4 = r.local_port;
+	tl = put_tlv(tlv, 0x02, res_ok, 4);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 1, 0x00A2, tlv, (uint16_t)tl);
+	r = hakios_bb_qmux_from_modem(&q, port_v4, 0, sdu, sl, h0, h1, sizeof(h0));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST);
+
+	tl = put_tlv(tlv, 0x01, &fam4, 1);
+	fl = mk_qmi_frame(pkt, HAKIOS_BB_SVC_WDS, cid_v4, 2, 0x004D, tlv, (uint16_t)tl);
+	r = hakios_bb_qmux_from_host(&q, 0, pkt, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_MODEM);
+	tl = put_tlv(tlv, 0x02, res_ok, 4);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 2, 0x004D, tlv, (uint16_t)tl);
+	(void)hakios_bb_qmux_from_modem(&q, port_v4, 0, sdu, sl, h0, h1, sizeof(h0));
+
+	fl = mk_qmi_frame(pkt, HAKIOS_BB_SVC_WDS, cid_v4, 3, 0x0020, NULL, 0);
+	r = hakios_bb_qmux_from_host(&q, 0, pkt, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_MODEM && ev.cnt == 0U);
+	tl = put_tlv(tlv, 0x02, res_ok, 4);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 3, 0x0020, tlv, (uint16_t)tl);
+	(void)hakios_bb_qmux_from_modem(&q, port_v4, 0, sdu, sl, h0, h1, sizeof(h0));
+	assert(ev.cnt == 1U && ev.mux[0] == 1U && ev.ver[0] == 4U && ev.up[0] == 1U && ev.mtu[0] == 0U);
+
+	/* 2. Client v6 on same mux=1 (dual-stack pdp_ip0) + GetCurrentSettings(0x002D) MTU=1420 */
+	tl = put_tlv(tlv, 0x11, &mux1, 1);
+	fl = mk_qmi_frame(pkt, HAKIOS_BB_SVC_WDS, cid_v6, 10, 0x00A2, tlv, (uint16_t)tl);
+	r = hakios_bb_qmux_from_host(&q, 0, pkt, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	uint32_t port_v6 = r.local_port;
+	tl = put_tlv(tlv, 0x01, &fam6, 1);
+	fl = mk_qmi_frame(pkt, HAKIOS_BB_SVC_WDS, cid_v6, 11, 0x004D, tlv, (uint16_t)tl);
+	(void)hakios_bb_qmux_from_host(&q, 0, pkt, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	fl = mk_qmi_frame(pkt, HAKIOS_BB_SVC_WDS, cid_v6, 12, 0x0020, NULL, 0);
+	(void)hakios_bb_qmux_from_host(&q, 0, pkt, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	tl = put_tlv(tlv, 0x02, res_ok, 4);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 12, 0x0020, tlv, (uint16_t)tl);
+	(void)hakios_bb_qmux_from_modem(&q, port_v6, 0, sdu, sl, h0, h1, sizeof(h0));
+	assert(ev.cnt == 2U && ev.mux[1] == 1U && ev.ver[1] == 6U && ev.up[1] == 1U);
+
+	uint8_t mtu_le[4];
+	wr32(mtu_le, 1420U);
+	tl = put_tlv(tlv, 0x02, res_ok, 4);
+	tl += put_tlv(tlv + tl, 0x29, mtu_le, 4);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 13, 0x002D, tlv, (uint16_t)tl);
+	(void)hakios_bb_qmux_from_modem(&q, port_v4, 0, sdu, sl, h0, h1, sizeof(h0));
+	assert(ev.cnt == 3U && ev.mux[2] == 1U && ev.up[2] == 1U && ev.mtu[2] == 1420U);
+
+	/* 3. Client IMS on mux=2: IPv6-only via PACKET_SERVICE_STATUS_IND(0x0022 CONNECTED + TLV 0x12=6) */
+	tl = put_tlv(tlv, 0x11, &mux2, 1);
+	fl = mk_qmi_frame(pkt, HAKIOS_BB_SVC_WDS, cid_ims, 20, 0x00A2, tlv, (uint16_t)tl);
+	r = hakios_bb_qmux_from_host(&q, 1, pkt, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	uint32_t port_ims = r.local_port;
+	uint8_t pst_conn[2] = { 2U, 0U };
+	tl = put_tlv(tlv, 0x01, pst_conn, 2);
+	tl += put_tlv(tlv + tl, 0x12, &fam6, 1);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_IND, 0, 0x0022, tlv, (uint16_t)tl);
+	(void)hakios_bb_qmux_from_modem(&q, port_ims, 0, sdu, sl, h0, h1, sizeof(h0));
+	assert(ev.cnt == 4U && ev.mux[3] == 2U && ev.ver[3] == 6U && ev.up[3] == 1U);
+
+	/* 4. AppleIPAppender blockPDPTraffic on pdp_ip0 (bit 0) -> stops BOTH v4 & v6 on mux=1, mux=2 untouched */
+	ev.cnt = 0U;
+	hakios_bb_qmux_set_pdp_block_mask(&q, 1U << 0);
+	assert(ev.cnt == 2U);
+	assert(ev.mux[0] == 1U && ev.ver[0] == 4U && ev.up[0] == 0U);
+	assert(ev.mux[1] == 1U && ev.ver[1] == 6U && ev.up[1] == 0U);
+
+	/* 5. Unblock pdp_ip0 -> restores v4 & v6 on mux=1 with cached MTU=1420 */
+	ev.cnt = 0U;
+	hakios_bb_qmux_set_pdp_block_mask(&q, 0U);
+	assert(ev.cnt == 2U);
+	assert(ev.mux[0] == 1U && ev.ver[0] == 4U && ev.up[0] == 1U && ev.mtu[0] == 1420U);
+	assert(ev.mux[1] == 1U && ev.ver[1] == 6U && ev.up[1] == 1U && ev.mtu[1] == 1420U);
+
+	/* 6. WDS_STOP_NETWORK_INTERFACE(0x0021) on v4 + DISCONNECTED IND on IMS + SSR reset drops remaining v6 */
+	ev.cnt = 0U;
+	fl = mk_qmi_frame(pkt, HAKIOS_BB_SVC_WDS, cid_v4, 4, 0x0021, NULL, 0);
+	(void)hakios_bb_qmux_from_host(&q, 0, pkt, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	tl = put_tlv(tlv, 0x02, res_ok, 4);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 4, 0x0021, tlv, (uint16_t)tl);
+	(void)hakios_bb_qmux_from_modem(&q, port_v4, 0, sdu, sl, h0, h1, sizeof(h0));
+	assert(ev.cnt == 1U && ev.mux[0] == 1U && ev.ver[0] == 4U && ev.up[0] == 0U);
+
+	uint8_t pst_disc[2] = { 1U, 0U };
+	tl = put_tlv(tlv, 0x01, pst_disc, 2);
+	tl += put_tlv(tlv + tl, 0x12, &fam6, 1);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_IND, 0, 0x0022, tlv, (uint16_t)tl);
+	(void)hakios_bb_qmux_from_modem(&q, port_ims, 0, sdu, sl, h0, h1, sizeof(h0));
+	assert(ev.cnt == 2U && ev.mux[1] == 2U && ev.ver[1] == 6U && ev.up[1] == 0U);
+
+	uint8_t syncs[2][32];
+	uint32_t slens[2] = { 0, 0 };
+	(void)hakios_bb_qmux_ssr_reset(&q, syncs, slens);
+	assert(ev.cnt == 3U && ev.mux[2] == 1U && ev.ver[2] == 6U && ev.up[2] == 0U);
+
+	/* 7. Default PDP callback fallback (used by kernel modem.c without touching HakiosBaseband.cpp) */
+	struct hakios_bb_qmux q2;
+	memset(&ev, 0, sizeof(ev));
+	hakios_bb_qmux_init(&q2);
+	hakios_bb_qmux_set_default_pdp_cb(pdp_cb_record, &ev);
+	hakios_bb_qmux_server_new(&q2, HAKIOS_BB_SVC_WDS, 1, 0, 200);
+	uint8_t c2 = alloc_cid(&q2, 0, HAKIOS_BB_SVC_WDS);
+	tl = put_tlv(tlv, 0x11, &mux1, 1);
+	fl = mk_qmi_frame(pkt, HAKIOS_BB_SVC_WDS, c2, 1, 0x00A2, tlv, (uint16_t)tl);
+	r = hakios_bb_qmux_from_host(&q2, 0, pkt, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	uint32_t p2 = r.local_port;
+	fl = mk_qmi_frame(pkt, HAKIOS_BB_SVC_WDS, c2, 2, 0x0020, NULL, 0);
+	(void)hakios_bb_qmux_from_host(&q2, 0, pkt, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	tl = put_tlv(tlv, 0x02, res_ok, 4);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 2, 0x0020, tlv, (uint16_t)tl);
+	(void)hakios_bb_qmux_from_modem(&q2, p2, 0, sdu, sl, h0, h1, sizeof(h0));
+	assert(ev.cnt == 1U && ev.mux[0] == 1U && ev.ver[0] == 4U && ev.up[0] == 1U);
+	hakios_bb_qmux_set_default_pdp_cb(NULL, NULL);
+
+	printf("  [PASS] Suite G: WDS 0x00a2/0x004d/0x0020/0x0021/0x0022/0x002d <-> IPA PDP + blockPDPTraffic + SSR\n");
+}
+
 int
 main(void)
 {
@@ -809,6 +986,7 @@ main(void)
 	test_apple_private_and_protected();
 	test_std_filtering_and_rewrites();
 	test_fuzz_and_bounds();
+	test_wds_ipa_pdp_linkage();
 	printf("ALL_BB_M3_HOST_TESTS_PASS\n");
 	return 0;
 }
@@ -1017,6 +1195,13 @@ def check_xnu_shadow_compile() -> None:
             print("XNU C++ COMPILE STDERR:\n" + r.stderr)
             raise AssertionError("XNU -c failed for HakiosBaseband.cpp")
         bb_defs, bb_u = check_obj(bb_cpo, "HakiosBaseband.cpo")
+
+        for req_qsym in (
+            "_hakios_bb_qmux_set_pdp_cb",
+            "_hakios_bb_qmux_set_default_pdp_cb",
+            "_hakios_bb_qmux_set_pdp_block_mask",
+        ):
+            assert req_qsym in qmux_defs, f"missing exported symbol {req_qsym} in hakios_bb_qmux.o!"
 
         # Verify expected C entry points exported by HakiosBaseband.cpo
         for req_sym in (
