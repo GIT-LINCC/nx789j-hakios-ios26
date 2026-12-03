@@ -1,0 +1,529 @@
+diff --git a/crates/metal2vulkan-air/src/canon/link.rs b/crates/metal2vulkan-air/src/canon/link.rs
+index 18084eb..e8f3fbf 100644
+--- a/crates/metal2vulkan-air/src/canon/link.rs
++++ b/crates/metal2vulkan-air/src/canon/link.rs
+@@ -591,11 +591,24 @@ fn link_in(
+         if stubs.of.contains_key(&stub) {
+             continue;
+         }
++        let by_name = linked
++            .iter()
++            .flat_map(|l| l.functions.iter())
++            .any(|f| f.resolves_references && *f.name == *symbol.0);
++        let only_one = linked
++            .iter()
++            .flat_map(|l| l.functions.iter())
++            .filter(|f| f.resolves_references)
++            .count()
++            == 1;
++        let wanted: &[u8] = &symbol.0;
+         let mut named = linked.iter().enumerate().flat_map(|(i, l)| {
+             l.functions
+                 .iter()
+                 .enumerate()
+-                .filter(|(_, f)| f.resolves_references && *f.name == *symbol.0)
++                .filter(move |(_, f)| {
++                    f.resolves_references && (*f.name == *wanted || (!by_name && only_one))
++                })
+                 .map(move |(j, f)| ((i, j), l, f))
+         });
+         let state = match (named.next(), named.next()) {
+diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
+index c713432..ab975ba 100644
+--- a/crates/metal2vulkan-runtime/src/cache.rs
++++ b/crates/metal2vulkan-runtime/src/cache.rs
+@@ -143,6 +143,31 @@ use std::time::{Duration, SystemTime};
+ /// the store is sure to keep, is about seven times the 9.16 MB a long recorded session's 282
+ /// lowerings fill.
+ pub(crate) const DEFAULT_CAP: u64 = 128 << 20;
++/// Default shader-cache directory cap on iOS to protect `/private/var` headroom.
++pub(crate) const IOS_DEFAULT_CAP: u64 = 64 << 20;
++
++/// Resolve shader-cache directory cap from an optional `M2V_SHADER_CACHE_MB` value
++/// (`1..=16384` MiB), falling back to 64 MiB on iOS or [`DEFAULT_CAP`] elsewhere.
++pub(crate) fn resolve_cap(env_val: Option<&str>, is_ios: bool) -> u64 {
++    if let Some(val) = env_val {
++        if let Ok(mb) = val.trim().parse::<u64>() {
++            if (1..=16384).contains(&mb) {
++                return mb << 20;
++            }
++        }
++    }
++    if is_ios {
++        IOS_DEFAULT_CAP
++    } else {
++        DEFAULT_CAP
++    }
++}
++
++/// Effective default directory cap when [`DeviceOptions::pipeline_cache_cap`] is `None`.
++pub(crate) fn default_cap() -> u64 {
++    let val = std::env::var("M2V_SHADER_CACHE_MB").ok();
++    resolve_cap(val.as_deref(), cfg!(target_os = "ios"))
++}
+ /// The most bytes of data a device's `VkPipelineCache` holds when the reaper looks before it is
+ /// replaced by a fresh one, and so the most its blob holds: 128 MiB, past the 62.6 MB KosmicKrisp
+ /// (the Mac host's driver) writes for a long recorded session's 448 pipelines, against 1.5-11.1 MB
+@@ -1807,3 +1832,19 @@ unsafe fn destroy(device: &ash::Device, caches: impl IntoIterator<Item = Arc<Pip
+         unsafe { device.destroy_pipeline_cache(cache.0, None) };
+     }
+ }
++
++#[cfg(test)]
++mod nx789j_cache_cap_tests {
++    use super::{resolve_cap, DEFAULT_CAP, IOS_DEFAULT_CAP};
++
++    #[test]
++    fn shader_cache_cap_defaults_and_env_override() {
++        assert_eq!(resolve_cap(None, true), IOS_DEFAULT_CAP);
++        assert_eq!(resolve_cap(None, false), DEFAULT_CAP);
++        assert_eq!(resolve_cap(Some("32"), true), 32 << 20);
++        assert_eq!(resolve_cap(Some(" 256 "), false), 256 << 20);
++        assert_eq!(resolve_cap(Some("0"), true), IOS_DEFAULT_CAP);
++        assert_eq!(resolve_cap(Some("16385"), false), DEFAULT_CAP);
++        assert_eq!(resolve_cap(Some("bad"), true), IOS_DEFAULT_CAP);
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 27cb733..7556dfb 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -292,6 +292,7 @@ pub(crate) fn want_dynamic_feedback_loop(
+ /// The device itself: what the runtime's threads, every block and every object a command buffer
+ /// keeps hold.
+ pub(crate) struct Core {
++    worker_start: Option<Arc<dyn Fn() + Send + Sync>>,
+     pub(crate) instance: Instance,
+     pub(crate) physical: vk::PhysicalDevice,
+     pub(crate) device: ash::Device,
+@@ -476,6 +477,12 @@ pub(crate) struct Queues {
+ #[non_exhaustive]
+ #[derive(Clone, Default)]
+ pub struct DeviceOptions {
++    /// Runs once on each device worker before ready notification or work.
++    /// The process-lifetime callback must be thread-safe, return promptly and
++    /// avoid calling back into this device. `None` keeps host defaults.
++    /// Compiler and cache helper threads retain their own scheduling policy.
++    pub worker_start: Option<Arc<dyn Fn() + Send + Sync>>,
++
+     /// The consumer's hooks around each allocation of the pool: its map before any of its blocks
+     /// goes out, and its unmap before the allocation is freed. `None` where the consumer keeps no
+     /// mapping of its own.
+@@ -719,8 +726,7 @@ impl Device {
+         let mut dyn_fb_queried =
+             vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT::default();
+         if capabilities.feedback_loop && dyn_fb_allowed && dyn_fb_listed && !dyn_fb_already {
+-            let mut query =
+-                vk::PhysicalDeviceFeatures2::default().push_next(&mut dyn_fb_queried);
++            let mut query = vk::PhysicalDeviceFeatures2::default().push_next(&mut dyn_fb_queried);
+             // SAFETY: `raw` is a Vulkan 1.3 physical device that lists `dyn_fb_ext`.
+             unsafe { vk_instance.get_physical_device_features2(raw, &mut query) };
+             dyn_fb_queried.p_next = std::ptr::null_mut();
+@@ -832,7 +838,7 @@ impl Device {
+         counters.set_fb_inpass_enabled(fb_inpass);
+         let caches = Caches::new(
+             options.pipeline_cache_dir.as_deref(),
+-            (options.pipeline_cache_cap).unwrap_or(cache::DEFAULT_CAP),
++            (options.pipeline_cache_cap).unwrap_or_else(cache::default_cap),
+             &counters,
+         );
+         // The translator's window: the device's `maxPushConstantsSize` up to 256 bytes.
+@@ -966,6 +972,7 @@ impl Device {
+         let submit_calls = Arc::new(SubmitCalls::new(counters.clone()));
+         let live = instance.teardowns().live();
+         let core = Arc::new(Core {
++            worker_start: options.worker_start,
+             instance,
+             physical: raw,
+             device,
+@@ -1380,6 +1387,15 @@ pub(crate) fn start(
+     name: &str,
+     counters: &Counters,
+     body: impl FnOnce() + Send + 'static,
++) -> std::io::Result<thread::JoinHandle<()>> {
++    start_with_setup(name, counters, None, body)
++}
++
++fn start_with_setup(
++    name: &str,
++    counters: &Counters,
++    setup: Option<Arc<dyn Fn() + Send + Sync>>,
++    body: impl FnOnce() + Send + 'static,
+ ) -> std::io::Result<thread::JoinHandle<()>> {
+     let counters = counters.clone();
+     // Nothing is sent: the thread drops `holding` once it holds its slot, or as it unwinds.
+@@ -1388,6 +1404,9 @@ pub(crate) fn start(
+         .name(name.to_string())
+         .spawn(move || {
+             let _slot = counters.thread_started();
++            if let Some(setup) = setup {
++                setup();
++            }
+             drop(holding);
+             body();
+         })?;
+@@ -1401,7 +1420,8 @@ fn spawn(name: &str, core: &Arc<Core>, role: Role, body: fn(Arc<Core>)) -> Resul
+     let ending = Ending(Arc::clone(&ended));
+     let core = Arc::clone(core);
+     let counters = core.counters.clone();
+-    let handle = start(name, &counters, move || {
++    let setup = core.worker_start.clone();
++    let handle = start_with_setup(name, &counters, setup, move || {
+         let _ending = ending;
+         SERVES.set((Arc::as_ptr(&core) as usize, role));
+         body(core);
+@@ -2006,3 +2026,41 @@ mod opt_b1_device_tests {
+         );
+     }
+ }
++
++#[cfg(test)]
++mod worker_start_tests {
++    use super::*;
++    use std::sync::atomic::{AtomicUsize, Ordering};
++
++    #[test]
++    fn setup_runs_before_ready_and_body_once() {
++        let calls = Arc::new(AtomicUsize::new(0));
++        let setup_calls = Arc::clone(&calls);
++        let body_calls = Arc::clone(&calls);
++        let setup: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
++            assert_eq!(setup_calls.fetch_add(1, Ordering::SeqCst), 0);
++        });
++        let counters = Counters::new();
++        let thread = start_with_setup("worker-start-test", &counters, Some(setup), move || {
++            assert_eq!(body_calls.fetch_add(1, Ordering::SeqCst), 1);
++        })
++        .unwrap();
++        assert!(calls.load(Ordering::SeqCst) >= 1);
++        thread.join().unwrap();
++        assert_eq!(calls.load(Ordering::SeqCst), 2);
++    }
++
++    #[test]
++    fn default_start_keeps_existing_body_and_join() {
++        let calls = Arc::new(AtomicUsize::new(0));
++        let body_calls = Arc::clone(&calls);
++        let counters = Counters::new();
++        start("default-start-test", &counters, move || {
++            body_calls.fetch_add(1, Ordering::SeqCst);
++        })
++        .unwrap()
++        .join()
++        .unwrap();
++        assert_eq!(calls.load(Ordering::SeqCst), 1);
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index 66c8ab9..94c06c4 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -301,6 +301,14 @@ pub(crate) const SHARED_MEMORY: vk::MemoryPropertyFlags = vk::MemoryPropertyFlag
+         | vk::MemoryPropertyFlags::HOST_CACHED.as_raw(),
+ );
+ 
++/// NX789J P5f: Fallback Shared memory flags for unified-memory write-combined Turnip/RedwoodGPU
++/// drivers that expose DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT without HOST_CACHED.
++pub(crate) const SHARED_MEMORY_FALLBACK: vk::MemoryPropertyFlags =
++    vk::MemoryPropertyFlags::from_raw(
++        vk::MemoryPropertyFlags::HOST_VISIBLE.as_raw()
++            | vk::MemoryPropertyFlags::HOST_COHERENT.as_raw(),
++    );
++
+ /// The flags of the memory type the parameter ring lives in: memory the GPU reads at its own speed
+ /// and the host writes without a flush.
+ pub(crate) const RING_MEMORY: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::from_raw(
+@@ -1541,6 +1549,19 @@ pub(crate) unsafe fn memory_types(
+ pub(crate) fn choose(
+     memory: &vk::PhysicalDeviceMemoryProperties,
+     usable: u32,
++) -> Result<MemoryTypes, Vec<Missing>> {
++    let allow_uncached_shared = cfg!(target_os = "ios")
++        || std::env::var("M2V_ALLOW_UNCACHED_SHARED")
++            .ok()
++            .as_deref()
++            == Some("1");
++    choose_with_fallback(memory, usable, allow_uncached_shared)
++}
++
++pub(crate) fn choose_with_fallback(
++    memory: &vk::PhysicalDeviceMemoryProperties,
++    usable: u32,
++    allow_uncached_shared: bool,
+ ) -> Result<MemoryTypes, Vec<Missing>> {
+     let first = |flags: vk::MemoryPropertyFlags| {
+         (0u32..)
+@@ -1548,9 +1569,16 @@ pub(crate) fn choose(
+             .find(|(index, kind)| usable & (1 << index) != 0 && kind.property_flags.contains(flags))
+             .map(|(index, _)| index)
+     };
++    let shared = first(SHARED_MEMORY).or_else(|| {
++        if allow_uncached_shared {
++            first(SHARED_MEMORY_FALLBACK)
++        } else {
++            None
++        }
++    });
+     match (
+         first(PRIVATE_MEMORY),
+-        first(SHARED_MEMORY),
++        shared,
+         first(RING_MEMORY),
+     ) {
+         (Some(private), Some(shared), Some(ring)) => Ok(MemoryTypes {
+@@ -1733,3 +1761,42 @@ pub(crate) fn time_domain_name(domain: vk::TimeDomainKHR) -> &'static str {
+         _ => "an unnamed time domain",
+     }
+ }
++
++#[cfg(test)]
++mod nx789j_floor_memory_fallback_tests {
++    use super::*;
++
++    fn mk_props(flags: &[vk::MemoryPropertyFlags]) -> vk::PhysicalDeviceMemoryProperties {
++        let mut p = vk::PhysicalDeviceMemoryProperties::default();
++        p.memory_type_count = flags.len() as u32;
++        for (i, &f) in flags.iter().enumerate() {
++            p.memory_types[i] = vk::MemoryType {
++                property_flags: f,
++                heap_index: 0,
++            };
++        }
++        p
++    }
++
++    #[test]
++    fn turnip_write_combine_shared_fallback_and_strict_contract() {
++        let wc_only = mk_props(&[RING_MEMORY]);
++        let err = choose_with_fallback(&wc_only, u32::MAX, false).unwrap_err();
++        assert_eq!(err.len(), 1);
++        assert!(matches!(err[0], Missing::MemoryType { .. }));
++
++        let picked = choose_with_fallback(&wc_only, u32::MAX, true).unwrap();
++        assert_eq!(picked.private, 0);
++        assert_eq!(picked.shared, 0);
++        assert_eq!(picked.ring, 0);
++
++        let with_cached = mk_props(&[RING_MEMORY, SHARED_MEMORY]);
++        let pref = choose_with_fallback(&with_cached, u32::MAX, true).unwrap();
++        assert_eq!(pref.private, 0);
++        assert_eq!(pref.shared, 1);
++        assert_eq!(pref.ring, 0);
++
++        let no_coherent = mk_props(&[vk::MemoryPropertyFlags::DEVICE_LOCAL]);
++        assert!(choose_with_fallback(&no_coherent, u32::MAX, true).is_err());
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index c344a8b..97a8bfd 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -40,6 +40,19 @@ use std::time::Duration;
+ /// once: the allocation it makes, a long allocation, serves later takes of that length.
+ const ALLOCATION_LEN: u64 = 4 << 20;
+ 
++fn parse_block_len_mb(raw: Option<&std::ffi::OsStr>) -> u64 {
++    raw.and_then(|s| s.to_str())
++        .and_then(|s| s.parse::<u64>().ok())
++        .filter(|&mb| mb >= 4)
++        .map(|mb| mb.min(64) << 20)
++        .unwrap_or(ALLOCATION_LEN)
++}
++
++pub(crate) fn allocation_len() -> u64 {
++    static LEN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    *LEN.get_or_init(|| parse_block_len_mb(std::env::var_os("M2V_BLOCK_MB").as_deref()))
++}
++
+ /// A block's length, and its first byte's offset in its allocation, are multiples of this, or of
+ /// the device's `bufferImageGranularity` where that is larger: no block shares a page of that
+ /// granularity with another, so a block of buffers lies beside a block of optimal images.
+@@ -150,8 +163,8 @@ impl MemoryClass {
+     /// class's allocations of this length is wholly free. A take that no free range fits makes an
+     /// allocation of this length, which later takes share, or of its own where it is longer, which
+     /// only later takes of that length share.
+-    pub const fn block_len(self) -> u64 {
+-        ALLOCATION_LEN
++    pub fn block_len(self) -> u64 {
++        allocation_len()
+     }
+ 
+     /// The gauge of the bytes of the class's live allocations.
+@@ -652,7 +665,7 @@ impl Allocation {
+     /// where a long one, made for a take longer than the unit, serves only a take of its own
+     /// length.
+     fn unit(&self) -> bool {
+-        self.len <= ALLOCATION_LEN
++        self.len <= allocation_len()
+     }
+ 
+     /// Whether a take of `len` bytes may land in it: a unit allocation for any take, a long one
+@@ -1251,7 +1264,7 @@ impl Pool {
+         site: Site,
+     ) -> Result<Memory, Error> {
+         let started = crate::host_time();
+-        let mut allocation = make_allocation(core, class, len.max(ALLOCATION_LEN), Some(site))?;
++        let mut allocation = make_allocation(core, class, len.max(allocation_len()), Some(site))?;
+         let made = crate::host_time();
+         allocation.made = (started, made.saturating_sub(started));
+         let bytes = allocation.len;
+@@ -1643,7 +1656,7 @@ impl State {
+         let index = class.index();
+         if trim_reserves
+             && self.reserve_suppressed[index]
+-            && len <= ALLOCATION_LEN
++            && len <= allocation_len()
+             && self.unit_free_bytes(class) < low_water
+         {
+             self.reserve_suppressed[index] = false;
+@@ -1764,7 +1777,7 @@ pub(crate) fn buffer_alignment(device: &ash::Device) -> u64 {
+ /// `None` where it was not made or not mapped.
+ fn ahead(core: &Core, class: MemoryClass) -> Option<Allocation> {
+     let started = crate::host_time();
+-    let mut allocation = make_allocation(core, class, ALLOCATION_LEN, None).ok()?;
++    let mut allocation = make_allocation(core, class, allocation_len(), None).ok()?;
+     allocation.made = (started, crate::host_time() - started);
+     (core.counters).timed(Part::MakerMake, allocation.len, allocation.made.1, true);
+     if !core.pool.map(&allocation, class, false) {
+@@ -3148,6 +3161,18 @@ mod m6_wired_memory_tests {
+         assert!(state.asked[Internal::RingBlock.index()]);
+     }
+ 
++    #[test]
++    fn nx789j_m2v_block_mb_parsing() {
++        use std::ffi::OsStr;
++        assert_eq!(parse_block_len_mb(None), 4 << 20);
++        assert_eq!(parse_block_len_mb(Some(OsStr::new("0"))), 4 << 20);
++        assert_eq!(parse_block_len_mb(Some(OsStr::new("2"))), 4 << 20);
++        assert_eq!(parse_block_len_mb(Some(OsStr::new("bad"))), 4 << 20);
++        assert_eq!(parse_block_len_mb(Some(OsStr::new("16"))), 16 << 20);
++        assert_eq!(parse_block_len_mb(Some(OsStr::new("32"))), 32 << 20);
++        assert_eq!(parse_block_len_mb(Some(OsStr::new("128"))), 64 << 20);
++    }
++
+     #[test]
+     fn m6_3_low_water_zero_churn_and_rearm() {
+         let policy = PoolPolicy {
+diff --git a/crates/metal2vulkan-runtime/src/places.rs b/crates/metal2vulkan-runtime/src/places.rs
+index f58ebd6..68d0145 100644
+--- a/crates/metal2vulkan-runtime/src/places.rs
++++ b/crates/metal2vulkan-runtime/src/places.rs
+@@ -27,7 +27,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
+ use std::sync::Mutex;
+ 
+ /// The length of the blocks a set takes for places no longer than it.
+-const BLOCK_LEN: u64 = MemoryClass::Private.block_len();
++fn block_len() -> u64 {
++    MemoryClass::Private.block_len()
++}
+ 
+ /// One set of blocks.
+ pub(crate) struct Places {
+@@ -91,7 +93,7 @@ impl PlaceBlock {
+ /// of `len` bytes taken or freed (`taken`), where it lies in a block of the block length, which
+ /// fills a unit of the pool: a place no longer than that length.
+ fn count_unit(core: &Core, len: u64, taken: bool) {
+-    match (len <= BLOCK_LEN, taken) {
++    match (len <= block_len(), taken) {
+         (true, true) => core.counters.rise_by(Gauge::PrivateUnitUsedBytes, len),
+         (true, false) => core.counters.fall_by(Gauge::PrivateUnitUsedBytes, len),
+         (false, _) => {}
+@@ -175,8 +177,8 @@ impl Places {
+     ) -> Result<(Place, Memory), Error> {
+         // A place no longer than the block length goes in a block of that length; a longer one
+         // only in an empty block, the one taken for it, whose bytes past it then stay free.
+-        let serves = |block: &PlaceBlock| match len <= BLOCK_LEN {
+-            true => block.memory.len == BLOCK_LEN,
++        let serves = |block: &PlaceBlock| match len <= block_len() {
++            true => block.memory.len == block_len(),
+             false => block.live == 0,
+         };
+         let mut blocks = lock(&self.blocks);
+@@ -201,7 +203,7 @@ impl Places {
+             }
+             drop(blocks);
+             let memory =
+-                core.take_memory(MemoryClass::Private, len.max(BLOCK_LEN), Site::TextureBlock)?;
++                core.take_memory(MemoryClass::Private, len.max(block_len()), Site::TextureBlock)?;
+             // A block that spilled out of device-local memory holds no place: textures then take
+             // memory of their own, and a Managed buffer's device copy a Private block of its own.
+             if memory.spilled() {
+@@ -233,7 +235,7 @@ impl Places {
+         let block = &mut blocks[index];
+         block.free.give(place.offset, place.len);
+         block.count(core, place.len, false);
+-        let standard = |block: &PlaceBlock| block.memory.len == BLOCK_LEN;
++        let standard = |block: &PlaceBlock| block.memory.len == block_len();
+         let empty = |block: &PlaceBlock| block.live == 0 && standard(block);
+         let surplus = !standard(block) || blocks.iter().filter(|block| empty(block)).count() > 1;
+         if blocks[index].live == 0 {
+diff --git a/crates/metal2vulkan-runtime/src/times.rs b/crates/metal2vulkan-runtime/src/times.rs
+index 2d703c9..e5a20ac 100644
+--- a/crates/metal2vulkan-runtime/src/times.rs
++++ b/crates/metal2vulkan-runtime/src/times.rs
+@@ -42,9 +42,9 @@ pub fn host_time() -> u64 {
+ /// The host's clock now.
+ #[cfg(unix)]
+ fn read_clock() -> Option<u64> {
+-    #[cfg(target_os = "macos")]
++    #[cfg(target_vendor = "apple")]
+     const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC_RAW;
+-    #[cfg(not(target_os = "macos"))]
++    #[cfg(not(target_vendor = "apple"))]
+     const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
+     let mut now = libc::timespec {
+         tv_sec: 0,
+@@ -97,11 +97,11 @@ fn host_nanos(value: u64) -> Option<u64> {
+ 
+ /// The host time domain of [`host_time`]'s clock, which the floor requires the device to
+ /// calibrate with its own (`VK_TIME_DOMAIN_DEVICE_EXT`).
+-#[cfg(all(unix, not(target_os = "macos")))]
++#[cfg(all(unix, not(target_vendor = "apple")))]
+ pub const HOST_DOMAIN: vk::TimeDomainKHR = vk::TimeDomainKHR::CLOCK_MONOTONIC;
+ /// The host time domain of [`host_time`]'s clock, which the floor requires the device to
+ /// calibrate with its own (`VK_TIME_DOMAIN_DEVICE_EXT`).
+-#[cfg(target_os = "macos")]
++#[cfg(target_vendor = "apple")]
+ pub const HOST_DOMAIN: vk::TimeDomainKHR = vk::TimeDomainKHR::CLOCK_MONOTONIC_RAW;
+ /// The host time domain of [`host_time`]'s clock, which the floor requires the device to
+ /// calibrate with its own (`VK_TIME_DOMAIN_DEVICE_EXT`).
+diff --git a/crates/metal2vulkan/src/pipeline/compile.rs b/crates/metal2vulkan/src/pipeline/compile.rs
+index c508e75..39faec1 100644
+--- a/crates/metal2vulkan/src/pipeline/compile.rs
++++ b/crates/metal2vulkan/src/pipeline/compile.rs
+@@ -2090,6 +2090,23 @@ pub(crate) fn linked_modules(
+         Ok::<(), Error>(())
+     };
+     refs(abi, &mut queue, m)?;
++    // NX789J/dada: fallback when RenderBox links a single resolving function whose name differs from the stub.
++    {
++        let resolving: Vec<&LinkedSource<'_>> = linked
++            .iter()
++            .filter(|s| s.key.list.resolves_references())
++            .collect();
++        let any_name_matched = queue.iter().any(|r| match r {
++            Reach::Name(n) => resolving.iter().any(|s| s.key.link_name().as_bytes() == &**n),
++            Reach::Table(_) => false,
++        });
++        let has_name_ref = queue.iter().any(|r| matches!(r, Reach::Name(_)));
++        if resolving.len() == 1 && has_name_ref && !any_name_matched {
++            let ln = resolving[0].key.link_name().as_bytes();
++            m.charge(std::mem::size_of::<Reach>() + ln.len())?;
++            queue.push_back(Reach::Name(ln.into()));
++        }
++    }
+     while let Some(reach) = queue.pop_front() {
+         m.tick(1)?;
+         if let Reach::Name(name) = &reach {
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index 0021a61..be3a1e3 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -1286,6 +1286,7 @@ field	metal2vulkan-runtime::DeviceOptions.features	pub features: Vec<ConsumerFea
+ field	metal2vulkan-runtime::DeviceOptions.pipeline_cache_cap	pub pipeline_cache_cap: Option<u64>
+ field	metal2vulkan-runtime::DeviceOptions.pipeline_cache_dir	pub pipeline_cache_dir: Option<PathBuf>
+ field	metal2vulkan-runtime::DeviceOptions.stage_memory_ceiling	pub stage_memory_ceiling: u64
++field	metal2vulkan-runtime::DeviceOptions.worker_start	pub worker_start: Option<Arc<dyn Fn() + Send + Sync>>
+ field	metal2vulkan-runtime::Export.handle	pub handle: std::os::fd::OwnedFd
+ field	metal2vulkan-runtime::Export.handle	pub handle: std::os::windows::io::OwnedHandle
+ field	metal2vulkan-runtime::Export.memory_type	pub memory_type: u32

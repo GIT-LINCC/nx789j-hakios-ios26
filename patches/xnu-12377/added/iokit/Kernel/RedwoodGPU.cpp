@@ -247,7 +247,56 @@ extern "C" void hakios_cputop_start(void);
 static uint64_t gGPUFairWaits, gGPUFairWaited;  /* submissions that waited so, and for how long together (absolute time) */
 static uint64_t gGPURingSyncWaits, gGPURingSyncWaited;
 static TUNABLE(uint32_t, gGPUClientSnapshot, "gpu_client_snapshot", 1);
+static TUNABLE(uint32_t, gGPUWaitSpinUs, "gpu_wait_spin_us", 40);
 static bool gGPUSaidSetIova;                    /* MSM_INFO_SET_IOVA has been refused out loud once */
+
+/* Progressive sleep interval (us) after bounded lock-free spin in gpuWait(): 50 -> 50 -> 100 -> 100 -> 200 us. */
+static uint32_t
+redwood_gpu_wait_sleep_us(uint32_t attempt)
+{
+	if (attempt < 2u) {
+		return 50u;
+	}
+	if (attempt < 4u) {
+		return 100u;
+	}
+	return GPU_ASK_AGAIN_US;
+}
+
+/* Lock-free CAS slot allocator for per-client preallocated submit() scratch buffers (avoids IONew/IODelete churn). */
+static int
+redwood_submit_pool_try_acquire(uint32_t * mask, uint32_t slots)
+{
+	if (mask == NULL || slots == 0 || slots > 31u) {
+		return -1;
+	}
+	uint32_t cur = __atomic_load_n(mask, __ATOMIC_RELAXED);
+	for (;;) {
+		int free_slot = -1;
+		for (uint32_t s = 0; s < slots; s++) {
+			if ((cur & (1u << s)) == 0) {
+				free_slot = (int) s;
+				break;
+			}
+		}
+		if (free_slot < 0) {
+			return -1;
+		}
+		uint32_t next = cur | (1u << (uint32_t) free_slot);
+		if (__atomic_compare_exchange_n(mask, &cur, next, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+			return free_slot;
+		}
+	}
+}
+
+static void
+redwood_submit_pool_release(uint32_t * mask, int slot)
+{
+	if (mask == NULL || slot < 0 || slot >= 31) {
+		return;
+	}
+	__atomic_fetch_and(mask, ~(1u << (uint32_t) slot), __ATOMIC_RELEASE);
+}
 
 /* What the last seconds' submissions were and cost here, for the log. */
 static struct {
@@ -265,23 +314,54 @@ static struct {
 static bool
 gpuWait(uint32_t fence, uint64_t milliseconds)
 {
-	uint64_t began = mach_absolute_time(), patience;
+	if (redwood_gpu_done(fence)) {
+		return true;
+	}
+	if (milliseconds == 0 || __atomic_load_n(&gGPUReported, __ATOMIC_ACQUIRE)) {
+		return false;
+	}
+	uint64_t began = mach_absolute_time(), patience, spin_limit = 0;
+	bool done = false;
 
 	nanoseconds_to_absolutetime(milliseconds * NSEC_PER_MSEC, &patience);
-	for (bool waited = false;; waited = true) {
-		if (redwood_gpu_done(fence)) {
-			if (waited) {
-				gGPUStat.waits++;
-				gGPUStat.waiting += mach_absolute_time() - began;
-			}
-			return true;
+	uint32_t spin_us = MIN(gGPUWaitSpinUs, 200u);
+	if (spin_us != 0) {
+		nanoseconds_to_absolutetime((uint64_t) spin_us * NSEC_PER_USEC, &spin_limit);
+		if (spin_limit > patience) {
+			spin_limit = patience;
 		}
-		if (mach_absolute_time() - began >= patience || gGPUReported) {
+	}
+
+	/* Drop gGPULock once for the entire wait: redwood_gpu_done() reads the lock-free NC scratch fence. */
+	IOLockUnlock(gGPULock);
+	if (spin_limit != 0) {
+		while (!__atomic_load_n(&gGPUReported, __ATOMIC_ACQUIRE) && redwood_gpu_ready()) {
+			if (redwood_gpu_done(fence)) {
+				done = true;
+				break;
+			}
+			if (mach_absolute_time() - began >= spin_limit) {
+				break;
+			}
+			__asm__ volatile ("yield" ::: "memory");
+		}
+	}
+	for (uint32_t attempt = 0; !done && !__atomic_load_n(&gGPUReported, __ATOMIC_ACQUIRE) && redwood_gpu_ready(); attempt++) {
+		if (mach_absolute_time() - began >= patience) {
 			break;                  /* (a GPU that has stopped answering is not waited for again) */
 		}
-		IOLockUnlock(gGPULock);
-		delay_for_interval(GPU_ASK_AGAIN_US, NSEC_PER_USEC);
-		IOLockLock(gGPULock);
+		delay_for_interval(redwood_gpu_wait_sleep_us(attempt), NSEC_PER_USEC);
+		if (redwood_gpu_done(fence)) {
+			done = true;
+			break;
+		}
+	}
+	IOLockLock(gGPULock);
+
+	if (done || redwood_gpu_done(fence)) {
+		gGPUStat.waits++;
+		gGPUStat.waiting += mach_absolute_time() - began;
+		return true;
 	}
 	/*
 	 * A wait of a second or more that came to nothing: the core has stopped answering. What it
@@ -291,9 +371,10 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 	 * this run: a GPU that may yet write memory of ours is given nothing more. Either way this
 	 * wait has failed, and says so: the submission did not finish.
 	 */
-	if (milliseconds >= 1000 && !gGPUReported) {
+	if (milliseconds >= 1000 && !__atomic_load_n(&gGPUReported, __ATOMIC_ACQUIRE)) {
 		redwood_gpu_report("no answer");
-		gGPUReported = !redwood_gpu_recover();
+		bool still_dead = !redwood_gpu_recover();
+		__atomic_store_n(&gGPUReported, still_dead, __ATOMIC_RELEASE);
 	}
 	return false;
 }
@@ -617,6 +698,9 @@ struct gpu_kept {
 #define GPU_KEEP_FROM           (16u << 10)     /* reuse >= 16 KiB BOs to cut wired alloc + SMMU map churn */
 #define GPU_CLIENTS             64              /* live clients tracked for cross-client VA & wired memory reclaim */
 #define GPU_RECLAIM_WAIT_MS     50              /* max wait for in-flight retired buffers during VA reclaim */
+#define GPU_SUBMIT_POOL_SLOTS   2               /* per-client lock-free submit() scratch slots (zero IONew churn) */
+#define GPU_SUBMIT_POOL_BOS     128
+#define GPU_SUBMIT_POOL_CMDS    32
 static TUNABLE(uint32_t, gGPUKeep, "gpu_keep", 1);      /* boot-arg gpu_keep=0 (a test): none kept; gpu_keep=2: kept ones cleared when given again */
 
 class RedwoodGPUUserClient;
@@ -642,6 +726,9 @@ class RedwoodGPUUserClient : public IOUserClient
 	uint32_t                fLeftCount;
 	struct gpu_kept         fKept[GPU_KEPT];
 	uint64_t                fKeptBytes;
+	struct msm_gem_submit_bo *  fSubmitBosPool[GPU_SUBMIT_POOL_SLOTS];
+	struct msm_gem_submit_cmd * fSubmitCmdsPool[GPU_SUBMIT_POOL_SLOTS];
+	uint32_t                fSubmitPoolMask;
 
 	struct gpu_buffer * buffer(uint32_t handle);
 	void enlist(bool in);
@@ -692,6 +779,21 @@ RedwoodGPUUserClient::start(IOService * provider)
 	fBuffers = IONewZero(struct gpu_buffer, GPU_BUFFERS);
 	if (fBuffers == NULL) {
 		return false;
+	}
+	fSubmitPoolMask = 0;
+	for (uint32_t s = 0; s < GPU_SUBMIT_POOL_SLOTS; s++) {
+		fSubmitBosPool[s] = IONew(struct msm_gem_submit_bo, GPU_SUBMIT_POOL_BOS);
+		fSubmitCmdsPool[s] = IONew(struct msm_gem_submit_cmd, GPU_SUBMIT_POOL_CMDS);
+		if (fSubmitBosPool[s] == NULL || fSubmitCmdsPool[s] == NULL) {
+			if (fSubmitBosPool[s] != NULL) {
+				IODelete(fSubmitBosPool[s], struct msm_gem_submit_bo, GPU_SUBMIT_POOL_BOS);
+				fSubmitBosPool[s] = NULL;
+			}
+			if (fSubmitCmdsPool[s] != NULL) {
+				IODelete(fSubmitCmdsPool[s], struct msm_gem_submit_cmd, GPU_SUBMIT_POOL_CMDS);
+				fSubmitCmdsPool[s] = NULL;
+			}
+		}
 	}
 	{
 		char name[32] = "";
@@ -839,6 +941,16 @@ RedwoodGPUUserClient::free(void)
 	if (fBuffers != NULL) {
 		IODelete(fBuffers, struct gpu_buffer, GPU_BUFFERS);
 		fBuffers = NULL;
+	}
+	for (uint32_t s = 0; s < GPU_SUBMIT_POOL_SLOTS; s++) {
+		if (fSubmitBosPool[s] != NULL) {
+			IODelete(fSubmitBosPool[s], struct msm_gem_submit_bo, GPU_SUBMIT_POOL_BOS);
+			fSubmitBosPool[s] = NULL;
+		}
+		if (fSubmitCmdsPool[s] != NULL) {
+			IODelete(fSubmitCmdsPool[s], struct msm_gem_submit_cmd, GPU_SUBMIT_POOL_CMDS);
+			fSubmitCmdsPool[s] = NULL;
+		}
 	}
 	IOUserClient::free();
 }
@@ -1585,6 +1697,7 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
 {
 	struct msm_gem_submit_bo * bos = NULL;
 	struct msm_gem_submit_cmd * cmds = NULL;
+	int pool_slot = -1;
 	uint64_t addresses[GPU_SUBMIT_CMDS];
 	uint32_t words[GPU_SUBMIT_CMDS], count = 0;
 	uint64_t began, nanos, again;
@@ -1594,8 +1707,22 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
 		IOLog("RedwoodGPU: a submission of %u command buffers in %u buffers: not taken\n", request->nr_cmds, request->nr_bos);
 		return kIOReturnBadArgument;
 	}
-	bos = IONew(struct msm_gem_submit_bo, request->nr_bos);
-	cmds = IONew(struct msm_gem_submit_cmd, request->nr_cmds);
+	if (request->nr_bos <= GPU_SUBMIT_POOL_BOS && request->nr_cmds <= GPU_SUBMIT_POOL_CMDS) {
+		int s = redwood_submit_pool_try_acquire(&fSubmitPoolMask, GPU_SUBMIT_POOL_SLOTS);
+		if (s >= 0) {
+			if (fSubmitBosPool[s] != NULL && fSubmitCmdsPool[s] != NULL) {
+				pool_slot = s;
+				bos = fSubmitBosPool[s];
+				cmds = fSubmitCmdsPool[s];
+			} else {
+				redwood_submit_pool_release(&fSubmitPoolMask, s);
+			}
+		}
+	}
+	if (pool_slot < 0) {
+		bos = IONew(struct msm_gem_submit_bo, request->nr_bos);
+		cmds = IONew(struct msm_gem_submit_cmd, request->nr_cmds);
+	}
 	if (bos == NULL || cmds == NULL) {
 		ret = kIOReturnNoMemory;
 		goto out;
@@ -1883,11 +2010,15 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
 	IOLockUnlock(gGPULock);
 	ret = request->fence != 0 ? kIOReturnSuccess : kIOReturnTimeout;
 out:
-	if (bos != NULL) {
-		IODelete(bos, struct msm_gem_submit_bo, request->nr_bos);
-	}
-	if (cmds != NULL) {
-		IODelete(cmds, struct msm_gem_submit_cmd, request->nr_cmds);
+	if (pool_slot >= 0) {
+		redwood_submit_pool_release(&fSubmitPoolMask, pool_slot);
+	} else {
+		if (bos != NULL) {
+			IODelete(bos, struct msm_gem_submit_bo, request->nr_bos);
+		}
+		if (cmds != NULL) {
+			IODelete(cmds, struct msm_gem_submit_cmd, request->nr_cmds);
+		}
 	}
 	return ret;
 }
