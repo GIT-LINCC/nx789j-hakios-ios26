@@ -26,7 +26,11 @@
 
 extern "C" {
 #include <pexpert/pexpert.h>
+#if __has_include(<sys/hakios_bb_bridge.h>)
 #include <sys/hakios_bb_bridge.h>
+#else
+#include "../../bsd/sys/hakios_bb_bridge.h"
+#endif
 }
 
 #include <IOKit/IODeviceTreeSupport.h>
