@@ -130,6 +130,7 @@ TRACKED_PATCHES=(
   jb-t114.patch
   hfs-t117.patch
   bcopy-phys-copyin-preempt-t124.patch
+  ipsec-esp-null-guard-bb.patch
   hid-resource-t117.patch
 )
 
@@ -176,7 +177,8 @@ if [ "$NEED_BASE" -eq 1 ]; then
     shutdown-fast-t112.patch \
     jb-t114.patch \
     hfs-t117.patch \
-    bcopy-phys-copyin-preempt-t124.patch; do
+    bcopy-phys-copyin-preempt-t124.patch \
+    ipsec-esp-null-guard-bb.patch; do
     echo "  Applying $pf (--fuzz=0)"
     patch -p1 --fuzz=0 -s -d "$XNU" -i "$SRC/$pf"
   done
@@ -508,6 +510,8 @@ mandatory = [
     obj_root / "iokit/DEVELOPMENT/HakiosBaseband.cpo",
     obj_root / "bsd/DEVELOPMENT/redwood_ufs.o",
     obj_root / "bsd/DEVELOPMENT/redwood_ufshc.o",
+    obj_root / "osfmk/DEVELOPMENT/mc_provider.o",
+    obj_root / "bsd/DEVELOPMENT/esp_core.o",
 ]
 
 check_set: list[Path] = []
@@ -709,7 +713,8 @@ PY
     test_mpss_m1_host.py \
     test_mpss_m2_host.py \
     test_bb_m3_host.py \
-    test_ipa_v55_host.py; do
+    test_ipa_v55_host.py \
+    test_ipsec_3des_host.py; do
     if [ -f "$SYNC/scripts/kernel/$opt_suite" ]; then
       run_isolated_suite "$SYNC/scripts/kernel/$opt_suite"
     else
