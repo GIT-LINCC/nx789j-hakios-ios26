@@ -137,6 +137,7 @@ def build_metal_bench_app() -> Path:
             "-x", "objective-c++",
             str(SRC_DIR / "redwood_metal_bench.mm"),
             "-framework", "Foundation",
+            "-framework", "CoreGraphics",
             "-framework", "Metal",
             "-framework", "QuartzCore",
             "-framework", "UIKit",
@@ -152,10 +153,42 @@ def build_metal_bench_app() -> Path:
     return app_dir
 
 
+def build_sky3d_app() -> Path:
+    app_dir = OUT_DIR / "RedwoodSky3D.app"
+    app_dir.mkdir(parents=True, exist_ok=True)
+    out = app_dir / "RedwoodSky3D"
+    run(
+        [
+            CLANGXX,
+            "-target", "arm64e-apple-ios26.0",
+            "-isysroot", RO_SDK,
+            f"--ld-path={LD64}",
+            "-std=c++17", "-O2", "-fobjc-arc", "-fstack-protector-strong",
+            "-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-deprecated-declarations",
+            "-x", "objective-c++",
+            str(SRC_DIR / "redwood_sky3d.mm"),
+            "-framework", "Foundation",
+            "-framework", "CoreGraphics",
+            "-framework", "Metal",
+            "-framework", "QuartzCore",
+            "-framework", "UIKit",
+            "-lobjc", "-lm",
+            "-o", str(out),
+        ],
+        "build-RedwoodSky3D",
+    )
+    run([STRIP, "-x", str(out)], "strip-RedwoodSky3D")
+    shutil.copy2(SRC_DIR / "Info_sky3d.plist", app_dir / "Info.plist")
+    run([CODESIGN, "-s", "-", "-f", "--identifier", "com.redwood.RedwoodSky3D", str(out)], "codesign-RedwoodSky3D")
+    verify_ios_bin(out)
+    return app_dir
+
+
 def main() -> int:
     compile_shaders()
     build_vk_bench()
     build_metal_bench_app()
+    build_sky3d_app()
     print("GPU_BENCH_BUILD_ALL_OK")
     return 0
 

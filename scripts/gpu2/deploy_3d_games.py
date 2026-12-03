@@ -90,10 +90,13 @@ def assert_safe_device_path(path: str) -> None:
 def build_deploy_manifest(cache_dir: Path, include_q3: bool = False) -> list[tuple[Path, str, str]]:
     """Return list of (local_file, remote_device_path, chmod_mode) entries."""
     items: list[tuple[Path, str, str]] = [
-        # 1. Native Metal 4-Pass 3D Benchmark App (UIKit 120Hz CAMetalLayer + CLI headless)
+        # 1. Native Metal 4-Pass 3D PBR + 16K HDR Particle Benchmark & Interactive App (120Hz/144Hz touch)
         (cache_dir / "Redwood3DBench", f"{JB_APPS_ROOT}/Redwood3DBench.app/Redwood3DBench", "0755"),
         (cache_dir / "Info.plist", f"{JB_APPS_ROOT}/Redwood3DBench.app/Info.plist", "0644"),
-        # 2. Open-source vkQuake (GPL-2.0) + LibreQuake v0.09 (BSD-3-Clause 42 MB pak0.pak)
+        # 2. Native Metal Volumetric 3D Clouds + Alpine Archipelago + Ocean Interactive Flight App
+        (cache_dir / "RedwoodSky3D.app" / "RedwoodSky3D", f"{JB_APPS_ROOT}/RedwoodSky3D.app/RedwoodSky3D", "0755"),
+        (cache_dir / "RedwoodSky3D.app" / "Info.plist", f"{JB_APPS_ROOT}/RedwoodSky3D.app/Info.plist", "0644"),
+        # 3. Open-source vkQuake (GPL-2.0) + LibreQuake v0.09 (BSD-3-Clause 42 MB pak0.pak + high-load autoexec.cfg)
         (cache_dir / "vkQuake.app" / "vkQuake", f"{JB_APPS_ROOT}/vkQuake.app/vkQuake", "0755"),
         (cache_dir / "vkQuake.app" / "Info.plist", f"{JB_APPS_ROOT}/vkQuake.app/Info.plist", "0644"),
         (cache_dir / "vkQuake.app" / "PkgInfo", f"{JB_APPS_ROOT}/vkQuake.app/PkgInfo", "0644"),
@@ -102,6 +105,7 @@ def build_deploy_manifest(cache_dir: Path, include_q3: bool = False) -> list[tup
         (cache_dir / "vkQuake.app" / "AppIcon76x76@2x~ipad.png", f"{JB_APPS_ROOT}/vkQuake.app/AppIcon76x76@2x~ipad.png", "0644"),
         (cache_dir / "vkQuake.app" / "mod-sources.json", f"{JB_APPS_ROOT}/vkQuake.app/mod-sources.json", "0644"),
         (cache_dir / "vkQuake.app" / "id1" / "pak0.pak", f"{JB_APPS_ROOT}/vkQuake.app/id1/pak0.pak", "0644"),
+        (cache_dir / "vkQuake.app" / "id1" / "autoexec.cfg", f"{JB_APPS_ROOT}/vkQuake.app/id1/autoexec.cfg", "0644"),
         (cache_dir / "vkQuake.app" / "id1" / "bench_gpu.cfg", f"{JB_APPS_ROOT}/vkQuake.app/id1/bench_gpu.cfg", "0644"),
     ]
     if include_q3:
@@ -154,11 +158,13 @@ def deploy_apps(port: str | None, cache_dir: Path, include_q3: bool, launch_bund
     assert_safe_device_path(f"{MOBILE_DOCS_ID1}/pak0.pak")
     hot(port, "run", "/bin/mkdir", "-p", MOBILE_DOCS_ID1, dry_run=dry_run)
     hot(port, "run", CP_BIN, "-f", f"{JB_APPS_ROOT}/vkQuake.app/id1/pak0.pak", f"{MOBILE_DOCS_ID1}/pak0.pak", dry_run=dry_run)
+    hot(port, "run", CP_BIN, "-f", f"{JB_APPS_ROOT}/vkQuake.app/id1/autoexec.cfg", f"{MOBILE_DOCS_ID1}/autoexec.cfg", dry_run=dry_run)
     hot(port, "run", CP_BIN, "-f", f"{JB_APPS_ROOT}/vkQuake.app/id1/bench_gpu.cfg", f"{MOBILE_DOCS_ID1}/bench_gpu.cfg", dry_run=dry_run)
     hot(port, "run", CHOWN_BIN, "-R", "501:501", MOBILE_DOCS_ID1, dry_run=dry_run)
 
     # Register SpringBoard icons via rootless uicache (zero system-partition writes)
     hot(port, "run", UICACHE_BIN, "-p", f"{JB_APPS_ROOT}/Redwood3DBench.app", dry_run=dry_run)
+    hot(port, "run", UICACHE_BIN, "-p", f"{JB_APPS_ROOT}/RedwoodSky3D.app", dry_run=dry_run)
     hot(port, "run", UICACHE_BIN, "-p", f"{JB_APPS_ROOT}/vkQuake.app", dry_run=dry_run)
     if include_q3:
         hot(port, "run", UICACHE_BIN, "-p", f"{JB_APPS_ROOT}/Quake3e.app", dry_run=dry_run)

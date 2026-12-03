@@ -338,6 +338,12 @@ static void configureM50RuntimeEnv(bool isRenderServer, bool isGameApp) {
 
     if (bootArgValue("m2v-shader-cache-mb=", val, sizeof val)) setenv("M2V_SHADER_CACHE_MB", val, 1);
     else if (isGameApp) setenv("M2V_SHADER_CACHE_MB", "128", 0);
+
+    // G4/M4a: Elevate metal2vulkan submit/completion/allocator workers to QOS_CLASS_USER_INTERACTIVE
+    // for foreground 3D games as well as backboardd so heavy CPU physics/audio threads never preempt
+    // GPU frame submission or completion handlers on 120Hz/144Hz displays (kill-switch: m2v-game-qos=0).
+    if (bootArgSet("m2v-game-qos=0")) setenv("REDWOOD_INTERACTIVE_WORKERS", "0", 1);
+    else if (isGameApp) setenv("REDWOOD_INTERACTIVE_WORKERS", "1", 0);
 }
 
 static id clientDevice(unsigned port) {
@@ -423,7 +429,8 @@ static id clientDevice(unsigned port) {
             std::string mesa = std::string(candidates[i]) + "/mesa";
             mkdir(mesa.c_str(), 0700);
             setenv("MESA_SHADER_CACHE_DIR", mesa.c_str(), 1);
-            setenv("MESA_SHADER_CACHE_MAX_SIZE", "256M", 0);
+            // G4/M4b: Foreground 3D games get 512 MiB persistent Turnip shader cache (256 MiB for daemons).
+            setenv("MESA_SHADER_CACHE_MAX_SIZE", isGameApp ? "512M" : "256M", 0);
         }
         bool importNow = big;
         if (i == 0) {
@@ -478,12 +485,15 @@ static id clientDevice(unsigned port) {
         consoleLog("gpu2-metal[%s %d]: problem: %s\n", me, getpid(), problem);
 
     if (isGameApp) {
-        consoleLog("redwood-metal[%s %d]: game-tier active (BLOCK_MB=%s IDLE_MS=%s LOW_MB=%s SHADER_MB=%s AUTOTUNE=%s)\n",
+        consoleLog("redwood-metal[%s %d]: game-tier active (BLOCK_MB=%s IDLE_MS=%s LOW_MB=%s SHADER_MB=%s MESA_MAX=%s QOS=%s AUTOTUNE=%s CACHE=%s)\n",
                    me, getpid(), getenv("M2V_BLOCK_MB") ?: "4",
                    getenv("METAL2VULKAN_RESERVE_IDLE_MS") ?: "5000",
                    getenv("METAL2VULKAN_RESERVE_LOW_WATER_MB") ?: "1",
                    getenv("M2V_SHADER_CACHE_MB") ?: "64",
-                   getenv("TU_AUTOTUNE_ALGO") ?: "bw");
+                   getenv("MESA_SHADER_CACHE_MAX_SIZE") ?: "256M",
+                   getenv("REDWOOD_INTERACTIVE_WORKERS") ?: "0",
+                   getenv("TU_AUTOTUNE_ALGO") ?: "bw",
+                   getenv("MESA_SHADER_CACHE_DIR") ?: "");
     }
 
     if (isRenderServer) {
