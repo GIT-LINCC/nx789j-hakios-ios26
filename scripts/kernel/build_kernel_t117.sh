@@ -225,11 +225,16 @@ if [ "$SKIP_KERNEL" -eq 0 ]; then
   cp -f "$SRC/added/bsd/dev/redwood_gps.c" "$XNU/bsd/dev/redwood_gps.c"
   cp -f "$SRC/added/bsd/dev/redwood_ufshc.h" "$XNU/bsd/dev/redwood_ufshc.h"
   cp -f "$SRC/added/bsd/dev/redwood_ufshc.c" "$XNU/bsd/dev/redwood_ufshc.c"
-  # Baseband M0/M1: EFS write gate + RAM shadow, MPSS TFTP server
+  # Baseband M0/M1/M3/M4: EFS write gate + RAM shadow, MPSS TFTP, M3 bridge, IPA v5.5
   cp -f "$SRC/added/bsd/sys/hakios_bb_efs.h" "$XNU/bsd/sys/hakios_bb_efs.h"
   cp -f "$SRC/added/bsd/dev/hakios_bb_efs.c" "$XNU/bsd/dev/hakios_bb_efs.c"
   cp -f "$SRC/added/bsd/sys/hakios_nx789j_tftp.h" "$XNU/bsd/sys/hakios_nx789j_tftp.h"
   cp -f "$SRC/added/bsd/dev/hakios_nx789j_tftp.c" "$XNU/bsd/dev/hakios_nx789j_tftp.c"
+  cp -f "$SRC/added/bsd/sys/hakios_bb_bridge.h" "$XNU/bsd/sys/hakios_bb_bridge.h"
+  cp -f "$SRC/added/bsd/dev/hakios_bb_qmux.c" "$XNU/bsd/dev/hakios_bb_qmux.c"
+  cp -f "$SRC/added/iokit/Kernel/HakiosBaseband.cpp" "$XNU/iokit/Kernel/HakiosBaseband.cpp"
+  cp -f "$SRC/added/bsd/sys/hakios_ipa_v55.h" "$XNU/bsd/sys/hakios_ipa_v55.h"
+  cp -f "$SRC/added/bsd/dev/hakios_ipa_v55.c" "$XNU/bsd/dev/hakios_ipa_v55.c"
   cp -f "$SRC/added/iokit/Kernel/RedwoodGPU.cpp" "$XNU/iokit/Kernel/RedwoodGPU.cpp"
   # Trial-117 Track 1 (MiniIOHIDResource) + Track 3 (Apple hfs-715.120.4 builtin HFSX+Journal)
   cp -f "$SRC/added/iokit/Kernel/MiniIOHIDResource.h" "$XNU/iokit/Kernel/MiniIOHIDResource.h"

@@ -279,9 +279,11 @@ redwood_input_init(void)
 	redwood_wifi_init();
 	redwood_adsp_init();
 	{
+		extern void hakios_ipa_boot_init(void);
 		extern void hakios_nx789j_modem_init(void);
 
-		hakios_nx789j_modem_init();    /* boot-arg mpss_probe=1: SM8750 MPSS L1 read-only survey */
+		hakios_ipa_boot_init();        /* boot-arg bb_ipa=1: SM8750 IPA v5.5 pdp_ip0..3 early attach (default 0: no-op) */
+		hakios_nx789j_modem_init();    /* boot-arg mpss_probe=1..6 / bb=1: SM8750 MPSS & baseband bridge */
 	}
 	{
 		extern void redwood_rtc_init(void);

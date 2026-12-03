@@ -239,7 +239,9 @@ ordered_bsd = [
     ("bsd/dev/redwood_image.c\tstandard\n", "bsd/dev/hakios_nx789j_modem.c\tstandard\n"),
     ("bsd/dev/hakios_nx789j_modem.c\tstandard\n", "bsd/dev/hakios_nx789j_tftp.c\tstandard\n"),
     ("bsd/dev/hakios_nx789j_tftp.c\tstandard\n", "bsd/dev/hakios_bb_efs.c\tstandard\n"),
-    ("bsd/dev/hakios_bb_efs.c\tstandard\n", "bsd/dev/redwood_rtc.c\tstandard\n"),
+    ("bsd/dev/hakios_bb_efs.c\tstandard\n", "bsd/dev/hakios_bb_qmux.c\tstandard\n"),
+    ("bsd/dev/hakios_bb_qmux.c\tstandard\n", "bsd/dev/hakios_ipa_v55.c\tstandard\n"),
+    ("bsd/dev/hakios_ipa_v55.c\tstandard\n", "bsd/dev/redwood_rtc.c\tstandard\n"),
     ("bsd/dev/redwood_rtc.c\tstandard\n", "bsd/dev/redwood_rm_fan.c\tstandard\n"),
     ("bsd/dev/redwood_rm_fan.c\tstandard\n", "bsd/dev/redwood_bt.c\tstandard\n"),
     ("bsd/dev/redwood_bt.c\tstandard\n", "bsd/dev/redwood_sensors.c\tstandard\n"),
@@ -251,13 +253,21 @@ for anchor, entry in ordered_bsd:
         txt = txt.replace(anchor, anchor + entry, 1)
 bsd_files.write_text(txt, encoding="utf-8")
 
-# Ensure MiniM2Scaler.cpp is present in iokit/conf/files
+# Ensure MiniM2Scaler.cpp and HakiosBaseband.cpp are present in iokit/conf/files
 iokit_files = xnu / "iokit/conf/files"
 itxt = iokit_files.read_text(encoding="utf-8")
+changed_iokit = False
 if "iokit/Kernel/MiniM2Scaler.cpp" not in itxt:
     needle = "iokit/Kernel/MiniIOSurface.cpp\t\t\toptional iokitcpp\n"
     assert needle in itxt, "MiniIOSurface.cpp anchor not found in iokit/conf/files"
     itxt = itxt.replace(needle, needle + "iokit/Kernel/MiniM2Scaler.cpp\t\t\toptional iokitcpp\n", 1)
+    changed_iokit = True
+if "iokit/Kernel/HakiosBaseband.cpp" not in itxt:
+    needle = "iokit/Kernel/GenericARMPE.cpp\t\t\toptional iokitcpp\n"
+    assert needle in itxt, "GenericARMPE.cpp anchor not found in iokit/conf/files"
+    itxt = itxt.replace(needle, needle + "iokit/Kernel/HakiosBaseband.cpp\t\t\toptional iokitcpp\n", 1)
+    changed_iokit = True
+if changed_iokit:
     iokit_files.write_text(itxt, encoding="utf-8")
 PY
 
@@ -489,6 +499,9 @@ mandatory = [
     obj_root / "bsd/DEVELOPMENT/hakios_bb_efs.o",
     obj_root / "bsd/DEVELOPMENT/hakios_nx789j_tftp.o",
     obj_root / "bsd/DEVELOPMENT/hakios_nx789j_modem.o",
+    obj_root / "bsd/DEVELOPMENT/hakios_bb_qmux.o",
+    obj_root / "bsd/DEVELOPMENT/hakios_ipa_v55.o",
+    obj_root / "iokit/DEVELOPMENT/HakiosBaseband.cpo",
     obj_root / "bsd/DEVELOPMENT/redwood_ufs.o",
     obj_root / "bsd/DEVELOPMENT/redwood_ufshc.o",
 ]
@@ -587,6 +600,26 @@ groups = {
         "_hakios_nx789j_modem_init",
         "_hakios_nx789j_modem_quiesce",
     ],
+    "hakios_bb_m3_bridge": [
+        "_hakios_bb_qmux_init",
+        "_hakios_bb_bridge_enabled",
+        "_hakios_bb_bridge_start",
+        "_hakios_bb_bridge_bind_transport",
+        "_hakios_bb_bridge_qrtr_rx",
+        "_hakios_bb_bridge_poll",
+        "_hakios_bb_bridge_ssr_notify",
+        "_hakios_bb_bridge_pdp_is_blocked",
+    ],
+    "hakios_ipa_v55": [
+        "_hakios_ipa_boot_init",
+        "_hakios_ipa_init",
+        "_hakios_ipa_hw_start",
+        "_hakios_ipa_on_smp2p_ready",
+        "_hakios_ipa_on_qmi_msg",
+        "_hakios_ipa_data_send",
+        "_hakios_ipa_poll",
+        "_sysctl__hw_nx789j_ipa_stats",
+    ],
     "core_baseline": [
         "_redwood_ufs_init",
         "_ufshc_write",
@@ -668,11 +701,17 @@ PY
 
   run_isolated_suite "$SYNC/scripts/kernel/test_bb_efs_host.py"
 
-  if [ -f "$SYNC/scripts/kernel/test_mpss_m1_host.py" ]; then
-    run_isolated_suite "$SYNC/scripts/kernel/test_mpss_m1_host.py"
-  else
-    echo "--- Skipping test_mpss_m1_host.py (not present in worktree) ---"
-  fi
+  for opt_suite in \
+    test_mpss_m1_host.py \
+    test_mpss_m2_host.py \
+    test_bb_m3_host.py \
+    test_ipa_v55_host.py; do
+    if [ -f "$SYNC/scripts/kernel/$opt_suite" ]; then
+      run_isolated_suite "$SYNC/scripts/kernel/$opt_suite"
+    else
+      echo "--- Skipping $opt_suite (not present in worktree) ---"
+    fi
+  done
 
   run_isolated_suite "$SYNC/scripts/kernel/test_ufs_var_host.py"
 else

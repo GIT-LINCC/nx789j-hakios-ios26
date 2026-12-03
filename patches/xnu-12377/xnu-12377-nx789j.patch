@@ -98,7 +98,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
 index 60d8aa6..fa7c4d8 100644
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -108,6 +108,56 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
+@@ -108,6 +108,58 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
  bsd/dev/unix_startup.c			standard
  
  bsd/dev/monotonic.c         optional config_cpu_counters
@@ -144,6 +144,8 @@ index 60d8aa6..fa7c4d8 100644
 +bsd/dev/hakios_nx789j_modem.c	standard
 +bsd/dev/hakios_nx789j_tftp.c	standard
 +bsd/dev/hakios_bb_efs.c	standard
++bsd/dev/hakios_bb_qmux.c	standard
++bsd/dev/hakios_ipa_v55.c	standard
 +bsd/dev/redwood_virtio_blk.c	standard
 +bsd/dev/redwood_sparse.c	standard
 +bsd/dev/redwood_sound.c	standard
@@ -2069,11 +2071,12 @@ diff --git a/iokit/conf/files b/iokit/conf/files
 index c72c690..197834c 100644
 --- a/iokit/conf/files
 +++ b/iokit/conf/files
-@@ -80,6 +80,16 @@ iokit/Kernel/IOSubMemoryDescriptor.cpp			optional iokitcpp
+@@ -80,6 +80,17 @@ iokit/Kernel/IOSubMemoryDescriptor.cpp			optional iokitcpp
  iokit/Kernel/IOGuardPageMemoryDescriptor.cpp		optional iokitcpp
  
  iokit/Kernel/IOPlatformExpert.cpp			optional iokitcpp
 +iokit/Kernel/GenericARMPE.cpp			optional iokitcpp
++iokit/Kernel/HakiosBaseband.cpp			optional iokitcpp
 +iokit/Kernel/MiniIOSurface.cpp			optional iokitcpp
 +iokit/Kernel/MiniM2Scaler.cpp				optional iokitcpp
 +iokit/Kernel/MiniIOMobileFramebuffer.cpp		optional iokitcpp
