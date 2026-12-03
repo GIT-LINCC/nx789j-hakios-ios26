@@ -74,6 +74,7 @@ struct redwood_camera_command {
 #define REDWOOD_CAM_INFO_FLAG_BUILTIN_WIDE      (1u << 8) /* Built-in OV50E40 mode 7 (1920x1080); no .tab upload */
 #define REDWOOD_CAM_INFO_FLAG_ULTRA_DETECTED    (1u << 9) /* Built-in OV50D40 Rear Ultra-Wide (3840x2160) */
 #define REDWOOD_CAM_INFO_FLAG_AF_VCM            (1u << 10) /* DW9784 VCM autofocus active on Rear Wide */
+#define REDWOOD_CAM_INFO_FLAG_PDAF_2PD          (1u << 11) /* Hardware CSID RDI1 + VFE WM1 2PD stream active */
 
 struct redwood_camera_info {
 	uint32_t        flags;          /* REDWOOD_CAM_INFO_FLAG_* */
@@ -133,11 +134,80 @@ struct redwood_camera_capture {
 #define CAMIOC_CAPTURE                  _IOR('C', 2, struct redwood_camera_capture)
 #define CAMIOC_STOP                     _IO('C', 3)
 
+#define REDWOOD_CAM_EEP_MODULE          (1u << 0)
+#define REDWOOD_CAM_EEP_AWB             (1u << 1)
+#define REDWOOD_CAM_EEP_AF              (1u << 2)
+#define REDWOOD_CAM_EEP_PDAF_GM         (1u << 3)
+#define REDWOOD_CAM_EEP_PDAF_DCC        (1u << 4)
+#define REDWOOD_CAM_EEP_OIS             (1u << 5)
+
+#define REDWOOD_CAM_PD_GM_W             17u
+#define REDWOOD_CAM_PD_GM_H             13u
+#define REDWOOD_CAM_PD_GM_N             (REDWOOD_CAM_PD_GM_W * REDWOOD_CAM_PD_GM_H)
+#define REDWOOD_CAM_PD_DCC_W            8u
+#define REDWOOD_CAM_PD_DCC_H            6u
+#define REDWOOD_CAM_PD_DCC_N            (REDWOOD_CAM_PD_DCC_W * REDWOOD_CAM_PD_DCC_H)
+
+struct redwood_camera_eeprom {
+	uint32_t        probed;         /* 1 once OV50E40 EEPROM (0x50) has been read */
+	uint32_t        valid_mask;     /* REDWOOD_CAM_EEP_* flag/range validity */
+	uint32_t        csum_mask;      /* REDWOOD_CAM_EEP_* checksum pass bits */
+	uint16_t        af_inf;         /* Factory infinity DAC (0x001A/0x001C) */
+	uint16_t        af_macro;       /* Factory macro DAC (0x001A/0x001C) */
+	uint16_t        af_mid;         /* Factory mid/hyperfocal DAC (or 0) */
+	uint16_t        af_raw[4];      /* Raw 16-bit LE words from 0x001A..0x0021 */
+	uint16_t        awb_rg;         /* Unit R/G (0x000C) */
+	uint16_t        awb_bg;         /* Unit B/G (0x000E) */
+	uint16_t        awb_gbgr;       /* Unit Gb/Gr (0x0010) */
+	uint16_t        awb_gold_rg;    /* Golden R/G (0x0012) */
+	uint16_t        awb_gold_bg;    /* Golden B/G (0x0014) */
+	uint16_t        awb_gold_gbgr;  /* Golden Gb/Gr (0x0016) */
+	uint16_t        pd_version;     /* 0x070F */
+	uint16_t        pd_gm_w;        /* 0x0711 (expected 17) */
+	uint16_t        pd_gm_h;        /* 0x0713 (expected 13) */
+	uint16_t        pd_dcc_q;       /* 0x0A89 (Q-format / knotX) */
+	uint16_t        pd_dcc_w;       /* 0x0A8B (expected 8) */
+	uint16_t        pd_dcc_h;       /* 0x0A8D (expected 6) */
+	uint16_t        pd_gm_left[REDWOOD_CAM_PD_GM_N];   /* 0x0715..0x08CE (17x13) */
+	uint16_t        pd_gm_right[REDWOOD_CAM_PD_GM_N];  /* 0x08CF..0x0A88 (17x13) */
+	int16_t         pd_dcc[REDWOOD_CAM_PD_DCC_N];      /* 0x0A8F..0x0AEE (8x6) */
+	uint8_t         raw_head[40];   /* Verbatim 0x0000..0x0027 */
+	uint8_t         raw_pd_hdr[16]; /* Verbatim 0x070E..0x071D */
+	uint8_t         raw_dcc_hdr[16];/* Verbatim 0x0A88..0x0A97 */
+	uint16_t        pad0;
+	uint32_t        reserved[4];
+};
+
+#define CAMIOC_G_EEPROM                 _IOR('C', 4, struct redwood_camera_eeprom)
+
+#define REDWOOD_CAM_PD_FLAG_VALID       (1u << 0)
+#define REDWOOD_CAM_PD_FLAG_ADDR_MATCH  (1u << 1)
+#define REDWOOD_CAM_PD_FLAG_SYNCED      (1u << 2) /* RDI1 frame matches latest RDI0 frame */
+
+struct redwood_camera_pd_frame {
+	uint64_t        user_buf;       /* in: user buffer pointer (0 = metadata-only query) */
+	uint32_t        buf_bytes;      /* in: user buffer capacity in bytes */
+	uint32_t        copied_bytes;   /* out: bytes copied to user_buf */
+	uint32_t        width;          /* out: 2PD width in pixels (4096) */
+	uint32_t        height;         /* out: 2PD height in rows (768) */
+	uint32_t        stride;         /* out: bytes per row (5120) */
+	uint32_t        format;         /* out: 1 (MIPI RAW10 2PD) */
+	uint64_t        sequence;       /* out: RDI1 completed frame counter */
+	uint64_t        time;           /* out: mach_absolute_time() on RDI1 BUF_DONE */
+	uint32_t        focus;          /* out: VCM DAC active during this 2PD frame */
+	uint32_t        flags;          /* out: REDWOOD_CAM_PD_FLAG_* */
+	uint64_t        rdi0_sequence;  /* out: paired RDI0 frame sequence */
+};
+
+#define CAMIOC_G_PD_FRAME               _IOWR('C', 5, struct redwood_camera_pd_frame)
+
 #if !defined(__cplusplus) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(struct redwood_camera_frame) == 120u, "redwood_camera_frame ABI must be 120 bytes");
 _Static_assert(sizeof(struct redwood_camera_command) == 24u, "redwood_camera_command ABI must be 24 bytes");
 _Static_assert(sizeof(struct redwood_camera_info) == 44u, "redwood_camera_info ABI must be 44 bytes");
 _Static_assert(sizeof(struct redwood_camera_capture) == 88u, "redwood_camera_capture ABI must be 88 bytes");
+_Static_assert(sizeof(struct redwood_camera_eeprom) == 1120u, "redwood_camera_eeprom ABI must be 1120 bytes");
+_Static_assert(sizeof(struct redwood_camera_pd_frame) == 64u, "redwood_camera_pd_frame ABI must be 64 bytes");
 #endif
 
 #endif /* _SYS_REDWOOD_CAMERA_H_ */

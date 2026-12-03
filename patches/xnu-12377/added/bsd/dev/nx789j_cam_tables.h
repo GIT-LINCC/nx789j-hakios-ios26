@@ -30,9 +30,14 @@ struct nx_cam_reg16 {
 #define NX_DW9784_REG_VCM_DAC           0xD013u /* 10-bit VCM DAC code 0..1023 */
 #define NX_DW9784_INIT_CODE             400u    /* Factory actuatorDriver mechanical park code = 400 (0x0190) */
 #define NX_DW9784_HYPERFOCAL_CODE       832u    /* Empirical OV50E40+DW9784 sharp optical hyperfocal fallback (~720..1016 active band) */
-#define NX_OV50E40_EEPROM_ADDR7         0x50u   /* Module EEPROM (8-bit 0xA0, 16-bit reg addr, LE16 data) */
-#define NX_OV50E40_EEPROM_AF_A_REG      0x070Fu /* EEPROMDriverData (sid=22445) AF calibration code #1 */
-#define NX_OV50E40_EEPROM_AF_B_REG      0x0711u /* EEPROMDriverData (sid=22445) AF calibration code #2 */
+#define NX_OV50E40_EEPROM_ADDR7         0x50u   /* Module EEPROM (8-bit 0xA0, 16-bit reg addr) */
+#define NX_OV50E40_EEPROM_AWB_FLAG      0x000Bu /* com.zte.eeprom.ov50e40_aston.so: AWB flag + 0x000C..0x0017 + csum 0x0018 */
+#define NX_OV50E40_EEPROM_AF_FLAG       0x0019u /* com.zte.eeprom.ov50e40_aston.so: AF flag + 0x001A..0x0022 + csum 0x0023 */
+#define NX_OV50E40_EEPROM_AF_A_REG      0x001Au /* EEPROMDriverData + com.zte.eeprom.ov50e40_aston.so AF code #1 */
+#define NX_OV50E40_EEPROM_AF_B_REG      0x001Cu /* EEPROMDriverData + com.zte.eeprom.ov50e40_aston.so AF code #2 */
+#define NX_OV50E40_EEPROM_PD_BASE       0x070Eu /* PDAF2D: 0x070F ver, 0x0711 w(17), 0x0713 h(13), 0x0715 L, 0x08CF R */
+#define NX_OV50E40_EEPROM_DCC_BASE      0x0A89u /* PDAF2D DCC: 0x0A89 Q, 0x0A8B w(8), 0x0A8D h(6), 0x0A8F..0x0AEE 8x6 */
+#define NX_OV50E40_EEPROM_OIS_FLAG      0x105Du /* OIS info: 0x105E..0x1101 (164 B) + csum 0x1102 */
 #define NX_DW9784_MAX_CODE              1023u
 #define NX_DW9784_SOFT_STEP             64u     /* Max DAC delta per closed-loop DSP soft-landing step */
 #define NX_DW9784_STEP_US               300u    /* Settling interval between soft-landing steps */

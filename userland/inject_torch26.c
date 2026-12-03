@@ -1918,7 +1918,7 @@ image_added(__unused const struct mach_header *header, __unused intptr_t image_s
 }
 
 #define REDWOOD_CAM_VOLATILE_STAMP_PATH "/private/var/mobile/Library/Preferences/.redwood_v53_cam_stamp"
-#define REDWOOD_CAM_VOLATILE_STAMP_VAL  "t149-v53-12mp-v7\n"
+#define REDWOOD_CAM_VOLATILE_STAMP_VAL  "t150-v53-12mp-pdaf-v1\n"
 
 /*
  * Clear any stale com.apple.VideoProcessing short-string plist keys (VCPHEVC reads our static

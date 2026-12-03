@@ -25,6 +25,7 @@ C_TEST = r'''
 #include "redwood_camera.h"
 #include "nx789j_cam_tables.h"
 #include "camera_isp.h"
+#include "camera_pdaf.h"
 
 /* Mirror kernel DW9784 soft-landing step logic (max_steps == 0 means full walk) */
 static unsigned
@@ -145,7 +146,8 @@ main(void)
 	assert(nx_ov16a1q_mode1[0].reg == 0x0103u && nx_ov16a1q_mode1[0].val == 0x01u);
 	assert(nx_ov50d40_init[0].reg == 0x0103u && nx_ov50d40_init[0].val == 0x01u);
 	assert(NX_DW9784_ADDR7 == 0x72u && NX_DW9784_INIT_CODE == 400u && NX_DW9784_SOFT_STEP == 64u);
-	assert(NX_OV50E40_EEPROM_AF_A_REG == 0x070Fu && NX_OV50E40_EEPROM_AF_B_REG == 0x0711u);
+	assert(NX_OV50E40_EEPROM_AF_A_REG == 0x001Au && NX_OV50E40_EEPROM_AF_B_REG == 0x001Cu);
+	assert(NX_OV50E40_EEPROM_PD_BASE == 0x070Eu && NX_OV50E40_EEPROM_DCC_BASE == 0x0A89u);
 	assert(NX_DW9784_REG_OIS_GYRO_CFG == 0x71E4u && NX_DW9784_OIS_GYRO_VAL == 0x02EEu);
 	assert(NX_DW9784_OIS_ON == 0x0000u && NX_DW9784_OIS_CENTER_HOLD == 0x0001u);
 
@@ -1155,6 +1157,87 @@ main(void)
 		printf("  trial-149 block=1 AF sharpness + split Spectra AEC + strict dual-illuminant AWB gate PASS\n");
 	}
 
+	/* 15. trial-150 (Phase 1): Hardware 2PD PDAF solver (4096x768 RAW10, GainMap 17x13, DCC 8x6, sub-pixel shift) */
+	{
+		assert(sizeof(struct redwood_camera_eeprom) == 1120u);
+		assert(sizeof(struct redwood_camera_pd_frame) == 64u);
+
+		const uint32_t pw = 4096u, ph = 768u, pstride = 5120u;
+		uint8_t *pd_raw = calloc((size_t)ph * pstride, 1);
+		uint16_t *prow = malloc((size_t)pw * sizeof(uint16_t));
+		assert(pd_raw != NULL && prow != NULL);
+
+		struct redwood_camera_eeprom eep;
+		memset(&eep, 0, sizeof(eep));
+		eep.probed = 1u;
+		eep.valid_mask = REDWOOD_CAM_EEP_AF | REDWOOD_CAM_EEP_PDAF_GM | REDWOOD_CAM_EEP_PDAF_DCC;
+		eep.pd_gm_w = REDWOOD_CAM_PD_GM_W;
+		eep.pd_gm_h = REDWOOD_CAM_PD_GM_H;
+		for (unsigned i = 0; i < REDWOOD_CAM_PD_GM_N; i++) {
+			eep.pd_gm_left[i] = 1024u;
+			eep.pd_gm_right[i] = 1180u; /* ~15% L/R shading imbalance */
+		}
+		eep.pd_dcc_q = 16u;
+		eep.pd_dcc_w = REDWOOD_CAM_PD_DCC_W;
+		eep.pd_dcc_h = REDWOOD_CAM_PD_DCC_H;
+		for (unsigned i = 0; i < REDWOOD_CAM_PD_DCC_N; i++) {
+			eep.pd_dcc[i] = 568; /* 568 / 16 = 35.5 DAC/px */
+		}
+
+		const float shifts[3] = { 4.25f, -5.50f, 0.0f };
+		for (int sc = 0; sc < 3; sc++) {
+			float sh = shifts[sc];
+			for (uint32_t y = 0; y < ph; y++) {
+				for (uint32_t x = 0; x < pw / 2u; x++) {
+					/* Multi-frequency band-limited optical test pattern (L at x, R shifted by -sh so R[x+sh] == L[x]) */
+					float xl = (float)x;
+					float xr = (float)x - sh;
+					float sl = 220.0f + 130.0f * sinf(xl * 0.095f) + 80.0f * cosf(xl * 0.23f) +
+					    90.0f * tanhf(sinf(xl * 0.112f) * 2.5f);
+					float sr = 220.0f + 130.0f * sinf(xr * 0.095f) + 80.0f * cosf(xr * 0.23f) +
+					    90.0f * tanhf(sinf(xr * 0.112f) * 2.5f);
+					/* Apply inverse of L/R shading gain imbalance to raw photodiode output */
+					float vl = 64.0f + sl;
+					float vr = 64.0f + sr * (1024.0f / 1180.0f);
+					if (vl < 64.0f) vl = 64.0f;
+					if (vl > 1023.0f) vl = 1023.0f;
+					if (vr < 64.0f) vr = 64.0f;
+					if (vr > 1023.0f) vr = 1023.0f;
+					prow[2u * x]      = (uint16_t)(vl + 0.5f);
+					prow[2u * x + 1u] = (uint16_t)(vr + 0.5f);
+				}
+				pack_raw10_row(pd_raw + (size_t)y * pstride, prow, pw);
+			}
+			struct pdaf_result res;
+			pdaf_compute_2pd(pd_raw, pw, ph, pstride, 64u, &eep, 0.30f, 0.30f, 0.70f, 0.70f, 1.0f, &res);
+			assert(res.valid);
+			assert(res.confidence >= 400u);
+			assert(fabsf(res.phase_px - sh) < 0.25f);
+			assert(fabsf(res.dcc_slope - 35.5f) < 0.05f);
+			assert(fabsf(res.defocus_dac - sh * 35.5f) < 9.0f);
+			if (sc == 0) {
+				struct pdaf_result res_neg;
+				pdaf_compute_2pd(pd_raw, pw, ph, pstride, 64u, &eep, 0.30f, 0.30f, 0.70f, 0.70f, -1.0f, &res_neg);
+				assert(res_neg.valid && fabsf(res_neg.defocus_dac + res.defocus_dac) < 0.1f);
+			}
+		}
+
+		/* Featureless flat wall must NOT report high confidence */
+		for (uint32_t x = 0; x < pw; x++) {
+			prow[x] = 280u;
+		}
+		for (uint32_t y = 0; y < ph; y++) {
+			pack_raw10_row(pd_raw + (size_t)y * pstride, prow, pw);
+		}
+		struct pdaf_result res_flat;
+		pdaf_compute_2pd(pd_raw, pw, ph, pstride, 64u, &eep, 0.30f, 0.30f, 0.70f, 0.70f, 1.0f, &res_flat);
+		assert(!res_flat.valid || res_flat.confidence < 100u);
+
+		free(prow);
+		free(pd_raw);
+		printf("  trial-150 hardware 2PD PDAF solver (sub-pixel +4.25/-5.50/0.00 + GainMap + DCC + flat guard) PASS\n");
+	}
+
 	printf("TEST_CAM_T126_HOST_ALL_PASS\n");
 	return 0;
 }
@@ -1181,7 +1264,7 @@ def main():
             "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
             "-Wall", "-Wextra", "-Werror",
             f"-I{tdp}", f"-I{sys_inc}", f"-I{dev_inc}", f"-I{userland}",
-            str(src), str(userland / "camera_isp.c"),
+            str(src), str(userland / "camera_isp.c"), str(userland / "camera_pdaf.c"),
             "-lm", "-o", str(exe),
         ]
         print("$", " ".join(cmd))
@@ -1380,13 +1463,25 @@ def main():
         assert needle in isp_src, f"missing trial-136/137 ISP NR invariant in camera_isp.c: {needle}"
     print("  trial-136 Android-parity Portrait + Mode4 Slo-Mo + 3DNR invariants PASS")
 
-    # 10. Step 46 (trial-138) Optical-zone AF, EEPROM hyperfocal init, photographic S-curve & cold-start shutter guard
-    for needle in ("NX_DW9784_HYPERFOCAL_CODE", "NX_OV50E40_EEPROM_ADDR7", "nx_live_eeprom_read_le16_locked", "af_cal="):
+    # 10. Step 46 (trial-138) + trial-150 Optical-zone AF, full EEPROM, hardware RDI1 2PD PDAF, BT.709 & 4K demosaic
+    for needle in (
+        "NX_DW9784_HYPERFOCAL_CODE",
+        "NX_OV50E40_EEPROM_ADDR7",
+        "nx_live_eeprom_probe_locked",
+        "af_cal=",
+        "S3_CSID_RDI1_CFG0",
+        "S3_VFE_BUS_WM1_CFG",
+        "S3_CSID_BUF_DONE_RDI1",
+        "CAMIOC_G_EEPROM",
+        "CAMIOC_G_PD_FRAME",
+        "nx_live_pd_service_locked",
+        "cam_pdaf",
+    ):
         assert needle in cam_src or needle in (dev_inc / "nx789j_cam_tables.h").read_text(encoding="utf-8"), (
-            f"missing trial-138 EEPROM/hyperfocal invariant: {needle}"
+            f"missing trial-138/150 EEPROM/RDI1 PDAF invariant: {needle}"
         )
-    for needle in ("AF_HYPERFOCAL   832u", "af->init_pos", "still_wait_frames", "still capture waiting for focus/AE lock"):
-        assert needle in stream_src, f"missing trial-138 optical-zone AF / shutter guard invariant: {needle}"
+    for needle in ("AF_HYPERFOCAL   832u", "af->init_pos", "still_wait_frames", "still capture waiting for focus/AE lock", "AF_PDAF", "af_pdaf_measure", "fine_ext"):
+        assert needle in stream_src, f"missing trial-138/150 optical-zone AF / PDAF invariant: {needle}"
     assert "const double toe = 0.056;" in isp_src, "missing photographic black-toe in camera_isp.c"
     assert "ae_settle" in isp_src, "missing AE sensor-integration settle guard in camera_isp.c"
     assert "11966, 40254, 4064" in isp_src, "missing BT.709 TV-range video matrix in camera_isp.c"

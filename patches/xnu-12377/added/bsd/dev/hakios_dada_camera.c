@@ -1499,6 +1499,63 @@ s2_i2c_read(const struct s2_bus *b, uint8_t addr7, uint16_t reg, unsigned addr_b
 	return false;
 }
 
+/* Sequential multi-byte I2C read (16-bit BE start address, chunked <=64B, for OV50E40 EEPROM 0x50) */
+static bool
+s2_i2c_read_buf_once(const struct s2_bus *b, uint8_t addr7, uint16_t reg, uint8_t *out,
+    uint32_t len, bool stop_between)
+{
+	const char *failed = NULL;
+
+	s2_bus_start(b);
+	if (!s2_bus_write_byte(b, (uint8_t)(addr7 << 1))) {
+		failed = "addr-wr";
+	} else if (!s2_bus_write_byte(b, (uint8_t)(reg >> 8))) {
+		failed = "reg-hi";
+	} else if (!s2_bus_write_byte(b, (uint8_t)(reg & 0xffu))) {
+		failed = "reg-lo";
+	}
+	if (failed == NULL) {
+		if (stop_between) {
+			s2_bus_stop(b);
+			half_bit();
+		}
+		s2_bus_start(b);
+		if (!s2_bus_write_byte(b, (uint8_t)((addr7 << 1) | 1u))) {
+			failed = "addr-rd";
+		}
+	}
+	if (failed != NULL) {
+		s2_bus_stop(b);
+		return false;
+	}
+	for (uint32_t i = 0u; i < len; i++) {
+		out[i] = s2_bus_read_byte(b, (i + 1u) < len);
+	}
+	s2_bus_stop(b);
+	return true;
+}
+
+static bool
+s2_i2c_read_buf(const struct s2_bus *b, uint8_t addr7, uint16_t start_reg, uint8_t *out, uint32_t len)
+{
+	uint32_t off = 0u;
+
+	while (off < len) {
+		uint32_t chunk = (len - off) > 64u ? 64u : (len - off);
+		uint16_t reg = (uint16_t)(start_reg + off);
+		bool ok = s2_i2c_read_buf_once(b, addr7, reg, out + off, chunk, false);
+		if (!ok) {
+			half_bit();
+			ok = s2_i2c_read_buf_once(b, addr7, reg, out + off, chunk, true);
+		}
+		if (!ok) {
+			return false;
+		}
+		off += chunk;
+	}
+	return true;
+}
+
 /* Sensor I2C register write (1B or 2B register address, 1B data, adaptive backoff on NACK) */
 static bool
 s2_i2c_write_once(const struct s2_bus *b, uint8_t addr7, uint16_t reg, unsigned addr_bytes,
@@ -2310,6 +2367,9 @@ nx789j_probe_stage2_thread(void *arg __unused, wait_result_t w __unused)
 #define S3_CSID_RDI0_IRQ_STATUS         0x0ecu
 #define S3_CSID_RDI0_IRQ_MASK           0x0f0u
 #define S3_CSID_RDI0_IRQ_CLEAR          0x0f4u
+#define S3_CSID_RDI1_IRQ_STATUS         0x0fcu
+#define S3_CSID_RDI1_IRQ_MASK           0x100u
+#define S3_CSID_RDI1_IRQ_CLEAR          0x104u
 #define S3_CSID_CSI2_RX_CFG0            0x200u
 #define S3_CSID_CSI2_RX_CFG1            0x204u
 #define S3_CSID_CSI2_RX_SHORT_PKT0      0x218u
@@ -2329,14 +2389,26 @@ nx789j_probe_stage2_thread(void *arg __unused, wait_result_t w __unused)
 #define S3_CSID_RDI0_BYTES_PONG         0x524u
 #define S3_CSID_RDI0_DEBUG_CAMIF1       0x538u
 #define S3_CSID_RDI0_DEBUG_CAMIF0       0x53cu
+#define S3_CSID_RDI1_CFG0               0x600u
+#define S3_CSID_RDI1_CTRL               0x604u
+#define S3_CSID_RDI1_CFG1               0x610u
+#define S3_CSID_RDI1_ERR_RECOVERY_CFG0  0x614u
+#define S3_CSID_RDI1_BYTES_PING         0x620u
+#define S3_CSID_RDI1_BYTES_PONG         0x624u
+#define S3_CSID_RDI1_DEBUG_CAMIF1       0x638u
+#define S3_CSID_RDI1_DEBUG_CAMIF0       0x63cu
 
 #define S3_CSID_TOP_RST_DONE            (1u << 0)
 #define S3_CSID_TOP_RX_IRQ              (1u << 2)
 #define S3_CSID_TOP_RDI0_IRQ            (1u << 8)
+#define S3_CSID_TOP_RDI1_IRQ            (1u << 9)
 #define S3_CSID_TOP_BUF_DONE            (1u << 13)
 #define S3_CSID_BUF_DONE_RDI0           (1u << 1)
+#define S3_CSID_BUF_DONE_RDI1           (1u << 2)
 #define S3_CSID_LITE_RUP_RDI0           (1u << 4)
+#define S3_CSID_LITE_RUP_RDI1           (1u << 5)
 #define S3_CSID_LITE_AUP_RDI0           (1u << 20)
+#define S3_CSID_LITE_AUP_RDI1           (1u << 21)
 #define S3_CSID_RDI0_IRQ_EOF            (1u << 3)
 #define S3_CSID_RDI0_IRQ_SOF            (1u << 4)
 #define S3_CSID_RDI0_IRQ_OVERFLOW_REC   (1u << 19) /* cam_ife_csid_lite880.h: back-pressure/output FIFO overflow */
@@ -2385,6 +2457,18 @@ nx789j_probe_stage2_thread(void *arg __unused, wait_result_t w __unused)
 #define S3_VFE_BUS_WM0_MMU_PREF_MAX     0x764u
 #define S3_VFE_BUS_WM0_CONSUMED_ADDR    0x790u
 #define S3_VFE_BUS_WM0_FIFO_COUNT       0x798u
+#define S3_VFE_BUS_WM1_CFG              0x800u
+#define S3_VFE_BUS_WM1_IMAGE_ADDR       0x804u
+#define S3_VFE_BUS_WM1_FRAME_INCR       0x808u
+#define S3_VFE_BUS_WM1_IMAGE_CFG_0      0x80cu
+#define S3_VFE_BUS_WM1_IMAGE_CFG_2      0x814u
+#define S3_VFE_BUS_WM1_PACKER_CFG       0x818u
+#define S3_VFE_BUS_WM1_IRQ_SUB_PERIOD   0x830u
+#define S3_VFE_BUS_WM1_IRQ_SUB_PATTERN  0x834u
+#define S3_VFE_BUS_WM1_MMU_PREF_CFG     0x860u
+#define S3_VFE_BUS_WM1_MMU_PREF_MAX     0x864u
+#define S3_VFE_BUS_WM1_CONSUMED_ADDR    0x890u
+#define S3_VFE_BUS_WM1_FIFO_COUNT       0x898u
 #define S3_VFE_WM_CFG_EN                (1u << 0)
 #define S3_VFE_WM_CFG_FRAME_MODE        (1u << 16)
 
@@ -2991,19 +3075,23 @@ s3_pipeline_stop(void)
 		wr(s3_tpg_va + S3_TPG_IRQ_CMD, 1u);
 		wr(s3_tpg_va + S3_TPG_CTRL_CMD, S3_TPG_CMD_HW_RESET);
 	}
-	/* 2) Stop CSID-Lite 0 RDI0 & RX */
+	/* 2) Stop CSID-Lite 0 RDI0/RDI1 & RX */
 	if (s3_csid_va != 0) {
 		wr(s3_csid_va + S3_CSID_RDI0_CTRL, 0u);
 		wr(s3_csid_va + S3_CSID_RDI0_CFG0, rd(s3_csid_va + S3_CSID_RDI0_CFG0) & ~(1u << 31));
+		wr(s3_csid_va + S3_CSID_RDI1_CTRL, 0u);
+		wr(s3_csid_va + S3_CSID_RDI1_CFG0, rd(s3_csid_va + S3_CSID_RDI1_CFG0) & ~(1u << 31));
 		wr(s3_csid_va + S3_CSID_CSI2_RX_CFG0, 0u);
 		wr(s3_csid_va + S3_CSID_TOP_IRQ_MASK, 0u);
 		wr(s3_csid_va + S3_CSID_BUF_DONE_IRQ_MASK, 0u);
 		wr(s3_csid_va + S3_CSID_CSI2_RX_IRQ_MASK, 0u);
 		wr(s3_csid_va + S3_CSID_RDI0_IRQ_MASK, 0u);
+		wr(s3_csid_va + S3_CSID_RDI1_IRQ_MASK, 0u);
 	}
-	/* 3) Stop IFE-Lite 0 WM0 (vfe_wm_stop) */
+	/* 3) Stop IFE-Lite 0 WM0/WM1 (vfe_wm_stop) */
 	if (s3_vfe_va != 0) {
 		wr(s3_vfe_va + S3_VFE_BUS_WM0_CFG, 0u);
+		wr(s3_vfe_va + S3_VFE_BUS_WM1_CFG, 0u);
 	}
 	__atomic_store_n(&s3_streaming, 0u, __ATOMIC_RELEASE);
 	/* Allow any in-flight AXI write burst to drain cleanly before tearing down SMMU/clocks */
@@ -6097,6 +6185,10 @@ struct nx_live_sensor_spec {
 	uint16_t        id_expected;
 	uint32_t        tbl_id;         /* sensor mode table selector (1/4/7/8 for OV50E40; 0/1 for OV50D40) */
 	uint32_t        vbi_vcm_steps;  /* max DW9784 soft-steps per VBI so slewing fits inside frame VBI */
+	uint32_t        pd_width;       /* optional CSID RDI1 2PD stream width (0 = no hardware PDAF) */
+	uint32_t        pd_height;
+	uint32_t        pd_stride;
+	uint32_t        pd_bytes;
 };
 
 static const struct nx_live_sensor_spec nx_spec_wide_12mp = {
@@ -6113,6 +6205,7 @@ static const struct nx_live_sensor_spec nx_spec_wide_12mp = {
 	.bus_name = "CCI0-M1", .gpio_sda = NX_S0_GPIO_SDA, .gpio_scl = NX_S0_GPIO_SCL,
 	.addr7 = NX_S0_I2C_ADDR7, .id_reg = NX_S0_ID_REG, .id_expected = NX_S0_ID_EXPECTED,
 	.tbl_id = 1u, .vbi_vcm_steps = 8u,
+	.pd_width = 4096u, .pd_height = 768u, .pd_stride = 5120u, .pd_bytes = 3932160u,
 };
 
 static const struct nx_live_sensor_spec nx_spec_wide_4k60 = {
@@ -6320,6 +6413,7 @@ static uint32_t nx_live_hfr_sub;
 static uint32_t nx_live_uw_4k16x9;
 static uint32_t nx_live_af_enable = 1u;
 static uint32_t nx_live_ois_enable = 1u;
+static uint32_t nx_live_pdaf_enable = 1u;
 static uint32_t nx_live_skew_uw = 1u;
 static uint32_t nx_live_active_sensor = 1u;
 static uint32_t nx_live_active_mode;    /* 0=default 30fps, 60=1080p60/UW4K60, 4060=4K60, 120=1080p120, 240=1080p240 */
@@ -6418,6 +6512,35 @@ static bool nx_live_req_focus_pending;
 
 static struct redwood_camera_capture nx_live_cap;
 static struct redwood_camera_frame nx_live_hdr;
+static struct redwood_camera_eeprom nx_live_eeprom;
+static uint8_t nx_live_eep_tmp[1024];
+
+/* Parallel CSID-Lite 0 RDI1 (VC=1, DT=0x2B) + VFE-Lite 0 WM1 hardware 2PD PDAF ring */
+static vm_offset_t nx_live_pd_pool_va[2];
+static vm_size_t nx_live_pd_pool_slot_bytes;
+static uint64_t nx_live_pd_pool_pa[2];
+static bool nx_live_pd_pool_ready;
+
+static vm_offset_t nx_live_pd_slot_va[2];
+static vm_size_t nx_live_pd_slot_alloc_bytes;
+static uint32_t nx_live_pd_slot_stride;
+static uint64_t nx_live_pd_pa[2];
+static bool nx_live_pd_active;
+static bool nx_live_pd_frame_ready;
+static bool nx_live_pd_need_civac;
+static uint32_t nx_live_pd_writing_slot;
+static uint32_t nx_live_pd_ready_slot;
+static uint64_t nx_live_pd_seq;
+static uint64_t nx_live_pd_total_frames;
+static uint64_t nx_live_pd_session_frames;
+static uint64_t nx_live_pd_done_time;
+static uint64_t nx_live_pd_rdi0_seq;
+static uint32_t nx_live_pd_focus = REDWOOD_CAMERA_NO_FOCUS;
+static uint32_t nx_live_pd_flags;
+static uint32_t nx_live_pd_err;
+static uint32_t nx_live_pd_sof;
+static uint32_t nx_live_pd_last_rearm_sof;
+static uint32_t nx_live_pd_rearms;
 
 static uint32_t
 nx_live_norm_mode(uint32_t sensor, uint32_t raw_mode)
@@ -6795,26 +6918,183 @@ nx_live_vcm_walk_locked(uint32_t target)
 	return nx_live_vcm_walk_budget_locked(target, 0u);
 }
 
-static bool
-nx_live_eeprom_read_le16_locked(uint16_t reg, uint16_t *out_le, uint16_t *out_be)
+static inline uint16_t
+nx_eep_u16_le(const uint8_t *p)
 {
-	uint16_t raw_be = 0u;
-	bool ok = s2_i2c_read_once(&nx_live_bus, NX_OV50E40_EEPROM_ADDR7, reg, 2u, &raw_be, 2u, false, NULL);
+	return (uint16_t)(((uint16_t)p[1] << 8) | p[0]);
+}
 
-	if (!ok) {
-		half_bit();
-		ok = s2_i2c_read_once(&nx_live_bus, NX_OV50E40_EEPROM_ADDR7, reg, 2u, &raw_be, 2u, true, NULL);
+static inline uint16_t
+nx_eep_u16_be(const uint8_t *p)
+{
+	return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
+}
+
+static bool
+nx_eep_csum_match(const uint8_t *data, uint32_t len, uint8_t expected)
+{
+	uint32_t sum = 0u;
+
+	for (uint32_t i = 0u; i < len; i++) {
+		sum += data[i];
 	}
-	if (!ok) {
-		return false;
+	return ((sum & 0xffu) == expected) || (((sum % 255u) + 1u) == expected);
+}
+
+static void
+nx_live_eeprom_probe_locked(void)
+{
+	if (nx_live_eeprom_probed) {
+		return;
 	}
-	if (out_be != NULL) {
-		*out_be = raw_be;
+	nx_live_eeprom_probed = true;
+	memset(&nx_live_eeprom, 0, sizeof(nx_live_eeprom));
+
+	/* 1) Module (0x0000..0x000A), AWB (0x000B..0x0018), AF (0x0019..0x0023) per com.zte.eeprom.ov50e40_aston.so */
+	uint8_t *head = nx_live_eeprom.raw_head;
+	if (!s2_i2c_read_buf(&nx_live_bus, NX_OV50E40_EEPROM_ADDR7, 0x0000u, head, 40u)) {
+		say("live: OV50E40 EEPROM (0x50) head read NACK; using empirical hyperfocal init=%u\n",
+		    nx_live_af_init);
+		return;
 	}
-	if (out_le != NULL) {
-		*out_le = (uint16_t)(((raw_be & 0xffu) << 8) | (raw_be >> 8));
+	nx_live_eeprom.probed = 1u;
+
+	if (head[0x00] == 0x01u) {
+		nx_live_eeprom.valid_mask |= REDWOOD_CAM_EEP_MODULE;
+		if (nx_eep_csum_match(&head[0x01], 9u, head[0x0a])) {
+			nx_live_eeprom.csum_mask |= REDWOOD_CAM_EEP_MODULE;
+		}
 	}
-	return true;
+	if (head[0x0b] == 0x01u) {
+		nx_live_eeprom.valid_mask |= REDWOOD_CAM_EEP_AWB;
+		if (nx_eep_csum_match(&head[0x0c], 12u, head[0x18])) {
+			nx_live_eeprom.csum_mask |= REDWOOD_CAM_EEP_AWB;
+		}
+		/* Auto-pick endianness: typical OV50E40 10-bit normalized R/G & B/G ratios sit in 200..2048 */
+		uint16_t rg_le = nx_eep_u16_le(&head[0x0c]), bg_le = nx_eep_u16_le(&head[0x0e]);
+		uint16_t rg_be = nx_eep_u16_be(&head[0x0c]), bg_be = nx_eep_u16_be(&head[0x0e]);
+		bool awb_be = !(rg_le >= 100u && rg_le <= 4096u && bg_le >= 100u && bg_le <= 4096u) &&
+		    (rg_be >= 100u && rg_be <= 4096u && bg_be >= 100u && bg_be <= 4096u);
+		nx_live_eeprom.awb_rg        = awb_be ? rg_be : rg_le;
+		nx_live_eeprom.awb_bg        = awb_be ? bg_be : bg_le;
+		nx_live_eeprom.awb_gbgr      = awb_be ? nx_eep_u16_be(&head[0x10]) : nx_eep_u16_le(&head[0x10]);
+		nx_live_eeprom.awb_gold_rg   = awb_be ? nx_eep_u16_be(&head[0x12]) : nx_eep_u16_le(&head[0x12]);
+		nx_live_eeprom.awb_gold_bg   = awb_be ? nx_eep_u16_be(&head[0x14]) : nx_eep_u16_le(&head[0x14]);
+		nx_live_eeprom.awb_gold_gbgr = awb_be ? nx_eep_u16_be(&head[0x16]) : nx_eep_u16_le(&head[0x16]);
+	}
+
+	for (unsigned k = 0u; k < 4u; k++) {
+		nx_live_eeprom.af_raw[k] = nx_eep_u16_le(&head[0x1au + k * 2u]);
+	}
+	if (head[0x19] == 0x01u) {
+		nx_live_eeprom.valid_mask |= REDWOOD_CAM_EEP_AF;
+		if (nx_eep_csum_match(&head[0x1a], 9u, head[0x23])) {
+			nx_live_eeprom.csum_mask |= REDWOOD_CAM_EEP_AF;
+		}
+	}
+	/* Extract factory Infinity / Macro DAC from 0x001A and 0x001C (auto-detect LE vs BE) */
+	uint16_t a_le = nx_eep_u16_le(&head[0x1a]), b_le = nx_eep_u16_le(&head[0x1c]);
+	uint16_t a_be = nx_eep_u16_be(&head[0x1a]), b_be = nx_eep_u16_be(&head[0x1c]);
+	uint32_t lo = (a_le < b_le) ? a_le : b_le;
+	uint32_t hi = (a_le < b_le) ? b_le : a_le;
+	bool af_be = false;
+	if (!(lo >= 200u && hi <= 1020u && (hi - lo) >= 60u)) {
+		uint32_t lo_be = (a_be < b_be) ? a_be : b_be;
+		uint32_t hi_be = (a_be < b_be) ? b_be : a_be;
+		if (lo_be >= 200u && hi_be <= 1020u && (hi_be - lo_be) >= 60u) {
+			lo = lo_be;
+			hi = hi_be;
+			af_be = true;
+		}
+	}
+	if (lo >= 200u && hi <= 1020u && (hi - lo) >= 60u) {
+		nx_live_af_inf = lo;
+		nx_live_af_macro = hi;
+		nx_live_eeprom.af_inf = (uint16_t)lo;
+		nx_live_eeprom.af_macro = (uint16_t)hi;
+		uint16_t mid = af_be ? nx_eep_u16_be(&head[0x1e]) : nx_eep_u16_le(&head[0x1e]);
+		if (mid >= lo && mid <= hi) {
+			nx_live_eeprom.af_mid = mid;
+		}
+		if (lo >= 480u && hi <= 1020u) {
+			nx_live_af_init = lo + (hi - lo) / 3u;
+		}
+	}
+
+	/* 2) PDAF 2D GainMap (17x13 L+R @ 0x0715/0x08CF) + DCC (8x6 @ 0x0A8F) */
+	if (s2_i2c_read_buf(&nx_live_bus, NX_OV50E40_EEPROM_ADDR7, NX_OV50E40_EEPROM_PD_BASE,
+	    nx_live_eep_tmp, 994u)) {
+		memcpy(nx_live_eeprom.raw_pd_hdr, &nx_live_eep_tmp[0], 16u);
+		memcpy(nx_live_eeprom.raw_dcc_hdr, &nx_live_eep_tmp[0x0a88u - NX_OV50E40_EEPROM_PD_BASE], 16u);
+
+		/* Offsets relative to 0x070E: 0x070F=+1, 0x0711=+3, 0x0713=+5, 0x0715=+7, 0x08CF=+0x1C1 */
+		uint16_t w_le = nx_eep_u16_le(&nx_live_eep_tmp[3]), h_le = nx_eep_u16_le(&nx_live_eep_tmp[5]);
+		uint16_t w_be = nx_eep_u16_be(&nx_live_eep_tmp[3]), h_be = nx_eep_u16_be(&nx_live_eep_tmp[5]);
+		bool pd_be = !(w_le == REDWOOD_CAM_PD_GM_W && h_le == REDWOOD_CAM_PD_GM_H) &&
+		    (w_be == REDWOOD_CAM_PD_GM_W && h_be == REDWOOD_CAM_PD_GM_H);
+		nx_live_eeprom.pd_version = pd_be ? nx_eep_u16_be(&nx_live_eep_tmp[1]) : nx_eep_u16_le(&nx_live_eep_tmp[1]);
+		nx_live_eeprom.pd_gm_w    = pd_be ? w_be : w_le;
+		nx_live_eeprom.pd_gm_h    = pd_be ? h_be : h_le;
+		if (nx_live_eeprom.pd_gm_w == REDWOOD_CAM_PD_GM_W &&
+		    nx_live_eeprom.pd_gm_h == REDWOOD_CAM_PD_GM_H) {
+			nx_live_eeprom.valid_mask |= REDWOOD_CAM_EEP_PDAF_GM;
+			const uint8_t *lp = &nx_live_eep_tmp[0x0715u - NX_OV50E40_EEPROM_PD_BASE];
+			const uint8_t *rp = &nx_live_eep_tmp[0x08cfu - NX_OV50E40_EEPROM_PD_BASE];
+			for (unsigned i = 0u; i < REDWOOD_CAM_PD_GM_N; i++) {
+				nx_live_eeprom.pd_gm_left[i]  = pd_be ? nx_eep_u16_be(&lp[i * 2u]) : nx_eep_u16_le(&lp[i * 2u]);
+				nx_live_eeprom.pd_gm_right[i] = pd_be ? nx_eep_u16_be(&rp[i * 2u]) : nx_eep_u16_le(&rp[i * 2u]);
+			}
+		}
+
+		/* DCC relative to 0x070E: 0x0A89=+0x37B, 0x0A8B=+0x37D, 0x0A8D=+0x37F, 0x0A8F=+0x381 */
+		uint32_t dbase = NX_OV50E40_EEPROM_DCC_BASE - NX_OV50E40_EEPROM_PD_BASE;
+		uint16_t dw_le = nx_eep_u16_le(&nx_live_eep_tmp[dbase + 2u]);
+		uint16_t dh_le = nx_eep_u16_le(&nx_live_eep_tmp[dbase + 4u]);
+		uint16_t dw_be = nx_eep_u16_be(&nx_live_eep_tmp[dbase + 2u]);
+		uint16_t dh_be = nx_eep_u16_be(&nx_live_eep_tmp[dbase + 4u]);
+		bool dcc_be = !(dw_le == REDWOOD_CAM_PD_DCC_W && dh_le == REDWOOD_CAM_PD_DCC_H) &&
+		    (dw_be == REDWOOD_CAM_PD_DCC_W && dh_be == REDWOOD_CAM_PD_DCC_H);
+		nx_live_eeprom.pd_dcc_q = dcc_be ? nx_eep_u16_be(&nx_live_eep_tmp[dbase + 0u]) :
+		    nx_eep_u16_le(&nx_live_eep_tmp[dbase + 0u]);
+		nx_live_eeprom.pd_dcc_w = dcc_be ? dw_be : dw_le;
+		nx_live_eeprom.pd_dcc_h = dcc_be ? dh_be : dh_le;
+		const uint8_t *dp = &nx_live_eep_tmp[dbase + 6u];
+		bool dcc_nz = false;
+		for (unsigned i = 0u; i < REDWOOD_CAM_PD_DCC_N; i++) {
+			uint16_t v = dcc_be ? nx_eep_u16_be(&dp[i * 2u]) : nx_eep_u16_le(&dp[i * 2u]);
+			nx_live_eeprom.pd_dcc[i] = (int16_t)v;
+			if (v != 0u && v != 0xffffu) {
+				dcc_nz = true;
+			}
+		}
+		if (dcc_nz && ((nx_live_eeprom.pd_dcc_w == REDWOOD_CAM_PD_DCC_W &&
+		    nx_live_eeprom.pd_dcc_h == REDWOOD_CAM_PD_DCC_H) ||
+		    nx_live_eeprom.pd_dcc_q == REDWOOD_CAM_PD_DCC_W)) {
+			nx_live_eeprom.valid_mask |= REDWOOD_CAM_EEP_PDAF_DCC;
+		}
+	}
+
+	/* 3) OIS calibration flag & checksum (0x105D..0x1102) */
+	if (s2_i2c_read_buf(&nx_live_bus, NX_OV50E40_EEPROM_ADDR7, NX_OV50E40_EEPROM_OIS_FLAG,
+	    nx_live_eep_tmp, 166u)) {
+		if (nx_live_eep_tmp[0] == 0x01u) {
+			nx_live_eeprom.valid_mask |= REDWOOD_CAM_EEP_OIS;
+			if (nx_eep_csum_match(&nx_live_eep_tmp[1], 164u, nx_live_eep_tmp[165])) {
+				nx_live_eeprom.csum_mask |= REDWOOD_CAM_EEP_OIS;
+			}
+		}
+	}
+
+	say("live: OV50E40 EEPROM (0x50) valid=%#x csum=%#x af=%u/%u(init=%u,raw=%04x/%04x/%04x) "
+	    "awb=%u/%u(g=%u/%u) gm=%ux%u dcc=%ux%u(q=%u,c=%d/%d)\n",
+	    nx_live_eeprom.valid_mask, nx_live_eeprom.csum_mask,
+	    nx_live_af_inf, nx_live_af_macro, nx_live_af_init,
+	    nx_live_eeprom.af_raw[0], nx_live_eeprom.af_raw[1], nx_live_eeprom.af_raw[2],
+	    nx_live_eeprom.awb_rg, nx_live_eeprom.awb_bg,
+	    nx_live_eeprom.awb_gold_rg, nx_live_eeprom.awb_gold_bg,
+	    nx_live_eeprom.pd_gm_w, nx_live_eeprom.pd_gm_h,
+	    nx_live_eeprom.pd_dcc_w, nx_live_eeprom.pd_dcc_h, nx_live_eeprom.pd_dcc_q,
+	    (int)nx_live_eeprom.pd_dcc[20], (int)nx_live_eeprom.pd_dcc[27]);
 }
 
 static void
@@ -6881,42 +7161,10 @@ nx_live_vcm_init_locked(void)
 	nx_live_vcm_ok = true;
 	nx_live_vcm_pos = NX_DW9784_INIT_CODE;
 	/*
-	 * One-shot read-only module EEPROM probe (0x50, regs 0x070F/0x0711 per EEPROMDriverData sid=22445)
-	 * to discover factory infinity/macro DACs. Mechanical park code 400 sits far past infinity on
-	 * OV50E40+DW9784 (real sharp optical band ~720..1016), so smoothly pre-position to hyperfocal
-	 * before Frame 1 so cold-open instant shots start in sharp focus.
+	 * One-shot read-only full OV50E40 EEPROM probe (0x50: Module/AWB/AF 0x0000..0x0027,
+	 * PDAF2D GainMap 17x13 + DCC 8x6 0x070E..0x0AEF, OIS 0x105D..0x1102).
 	 */
-	if (!nx_live_eeprom_probed) {
-		uint16_t a_le = 0u, a_be = 0u, b_le = 0u, b_be = 0u;
-		bool ok_a = nx_live_eeprom_read_le16_locked(NX_OV50E40_EEPROM_AF_A_REG, &a_le, &a_be);
-		bool ok_b = ok_a && nx_live_eeprom_read_le16_locked(NX_OV50E40_EEPROM_AF_B_REG, &b_le, &b_be);
-		nx_live_eeprom_probed = true;
-		if (ok_b) {
-			uint32_t lo = (a_le < b_le) ? a_le : b_le;
-			uint32_t hi = (a_le < b_le) ? b_le : a_le;
-			if (!(lo >= 200u && hi <= 1020u && (hi - lo) >= 60u)) {
-				uint32_t lo_be = (a_be < b_be) ? a_be : b_be;
-				uint32_t hi_be = (a_be < b_be) ? b_be : a_be;
-				if (lo_be >= 200u && hi_be <= 1020u && (hi_be - lo_be) >= 60u) {
-					lo = lo_be;
-					hi = hi_be;
-				}
-			}
-			if (lo >= 200u && hi <= 1020u && (hi - lo) >= 60u) {
-				nx_live_af_inf = lo;
-				nx_live_af_macro = hi;
-				if (lo >= 500u) {
-					nx_live_af_init = lo + (hi - lo) / 4u;
-				}
-			}
-			say("live: OV50E40 EEPROM (0x50) AF raw %#06x=%#06x(le=%u) %#06x=%#06x(le=%u) -> cal=%u/%u init=%u\n",
-			    NX_OV50E40_EEPROM_AF_A_REG, a_be, a_le, NX_OV50E40_EEPROM_AF_B_REG, b_be, b_le,
-			    nx_live_af_inf, nx_live_af_macro, nx_live_af_init);
-		} else {
-			say("live: OV50E40 EEPROM (0x50) AF read NACK; using empirical hyperfocal init=%u\n",
-			    nx_live_af_init);
-		}
-	}
+	nx_live_eeprom_probe_locked();
 	(void)nx_live_vcm_walk_locked(nx_live_af_init);
 	nx_live_active_focus = nx_live_vcm_pos;
 	nx_live_staged_focus = nx_live_vcm_pos;
@@ -7129,6 +7377,95 @@ nx_live_arm_slot(uint64_t pa)
 	ml_set_interrupts_enabled(istate);
 }
 
+static inline void
+nx_live_arm_pd_slot(uint64_t pa)
+{
+	boolean_t istate = ml_set_interrupts_enabled(FALSE);
+	wr(s3_vfe_va + S3_VFE_BUS_WM1_IMAGE_ADDR, (uint32_t)(pa >> 8));
+	wr(s3_csid_va + S3_CSID_LITE_RUP_AUP_CMD,
+	    S3_CSID_LITE_RUP_RDI1 | S3_CSID_LITE_AUP_RDI1);
+	ml_set_interrupts_enabled(istate);
+}
+
+static void
+nx_live_pd_service_locked(const struct nx_live_sensor_spec *sp, uint32_t buf_irq, uint32_t rdi1_irq,
+    uint64_t paired_rdi0_seq)
+{
+	if (!nx_live_pd_active || sp->pd_bytes == 0u) {
+		return;
+	}
+	if ((rdi1_irq & S3_CSID_RDI0_IRQ_SOF) != 0u) {
+		nx_live_pd_sof++;
+	}
+	if ((buf_irq & S3_CSID_BUF_DONE_RDI1) != 0u) {
+		uint64_t done_time = mach_absolute_time();
+		uint32_t consumed = rd(s3_vfe_va + S3_VFE_BUS_WM1_CONSUMED_ADDR);
+		uint32_t fifo = rd(s3_vfe_va + S3_VFE_BUS_WM1_FIFO_COUNT);
+
+		wr(s3_csid_va + S3_CSID_BUF_DONE_IRQ_CLEAR, S3_CSID_BUF_DONE_RDI1);
+		if (rdi1_irq != 0u) {
+			wr(s3_csid_va + S3_CSID_RDI1_IRQ_CLEAR, rdi1_irq);
+		}
+		wr(s3_csid_va + S3_CSID_IRQ_CMD, 1u);
+
+		uint32_t fin = nx_live_pd_writing_slot;
+		uint32_t expect = (uint32_t)(nx_live_pd_pa[fin] >> 8);
+		if (consumed == expect && fifo == 0u) {
+			uint32_t next = fin ^ 1u;
+			nx_live_arm_pd_slot(nx_live_pd_pa[next]);
+			nx_live_pd_writing_slot = next;
+			nx_live_pd_ready_slot = fin;
+			nx_live_pd_frame_ready = true;
+			nx_live_pd_need_civac = true;
+			nx_live_pd_seq++;
+			nx_live_pd_total_frames++;
+			nx_live_pd_session_frames++;
+			nx_live_pd_done_time = done_time;
+			nx_live_pd_rdi0_seq = paired_rdi0_seq;
+			nx_live_pd_focus = nx_live_vcm_ok ? nx_live_active_focus : REDWOOD_CAMERA_NO_FOCUS;
+			nx_live_pd_flags = REDWOOD_CAM_PD_FLAG_VALID | REDWOOD_CAM_PD_FLAG_ADDR_MATCH |
+			    REDWOOD_CAM_PD_FLAG_SYNCED;
+			nx_live_pd_last_rearm_sof = nx_live_pd_sof;
+			if (nx_live_pd_session_frames == 1u) {
+				uint32_t bp = rd(s3_csid_va + S3_CSID_RDI1_BYTES_PING);
+				uint32_t bg = rd(s3_csid_va + S3_CSID_RDI1_BYTES_PONG);
+				say("live: %s RDI1 2PD first frame ready (seq=%llu %ux%u pa=%#llx consumed=%#x fifo=%u bping=%u bpong=%u)\n",
+				    sp->name, (unsigned long long)nx_live_pd_seq, sp->pd_width, sp->pd_height,
+				    (unsigned long long)nx_live_pd_pa[fin], consumed, fifo, bp, bg);
+			}
+		} else {
+			nx_live_pd_err++;
+			if (nx_live_pd_err <= 8u || (nx_live_pd_err % 50u) == 0u) {
+				say("live: %s RDI1 2PD err #%u (consumed=%#x exp=%#x fifo=%u rdi1=%#x)\n",
+				    sp->name, nx_live_pd_err, consumed, expect, fifo, rdi1_irq);
+			}
+			if (fifo == 0u) {
+				nx_live_arm_pd_slot(nx_live_pd_pa[fin]);
+			}
+		}
+		return;
+	}
+	if (rdi1_irq != 0u) {
+		wr(s3_csid_va + S3_CSID_RDI1_IRQ_CLEAR, rdi1_irq);
+		wr(s3_csid_va + S3_CSID_IRQ_CMD, 1u);
+		if ((rdi1_irq & S3_CSID_RDI0_IRQ_EOF) != 0u &&
+		    nx_live_pd_sof >= 2u && (nx_live_pd_sof - nx_live_pd_last_rearm_sof) >= 2u) {
+			uint32_t fifo_now = rd(s3_vfe_va + S3_VFE_BUS_WM1_FIFO_COUNT);
+			if ((rd(s3_csid_va + S3_CSID_BUF_DONE_IRQ_STATUS) & S3_CSID_BUF_DONE_RDI1) == 0u &&
+			    (rd(s3_csid_va + S3_CSID_RDI1_IRQ_STATUS) & S3_CSID_RDI0_IRQ_SOF) == 0u) {
+				if (fifo_now == 0u) {
+					nx_live_arm_pd_slot(nx_live_pd_pa[nx_live_pd_writing_slot]);
+				} else {
+					wr(s3_csid_va + S3_CSID_LITE_RUP_AUP_CMD,
+					    S3_CSID_LITE_RUP_RDI1 | S3_CSID_LITE_AUP_RDI1);
+				}
+				nx_live_pd_last_rearm_sof = nx_live_pd_sof;
+				nx_live_pd_rearms++;
+			}
+		}
+	}
+}
+
 static void
 nx_live_stop_locked(const char *reason)
 {
@@ -7147,6 +7484,9 @@ nx_live_stop_locked(const char *reason)
 		(void)thread_call_cancel(nx_live_wdog);
 	}
 	nx_live_frame_ready = false;
+	nx_live_pd_frame_ready = false;
+	nx_live_pd_active = false;
+	nx_live_pd_need_civac = false;
 	nx_live_streaming = false;
 	if (!had_hw) {
 		return;
@@ -7318,6 +7658,18 @@ nx_live_stop_locked(const char *reason)
 	nx_live_slot_alloc_bytes = 0;
 	nx_live_pa[0] = 0;
 	nx_live_pa[1] = 0;
+	if (nx_live_pd_slot_alloc_bytes != 0) {
+		for (unsigned i = 0u; i < 2u; i++) {
+			if (nx_live_pd_slot_va[i] != 0) {
+				kmem_free(kernel_map, nx_live_pd_slot_va[i], nx_live_pd_slot_alloc_bytes);
+			}
+		}
+	}
+	nx_live_pd_slot_va[0] = 0;
+	nx_live_pd_slot_va[1] = 0;
+	nx_live_pd_slot_alloc_bytes = 0;
+	nx_live_pd_pa[0] = 0;
+	nx_live_pd_pa[1] = 0;
 	__atomic_store_n(&nx_live_dma_held, 0u, __ATOMIC_RELEASE);
 	say("live: %s powered down (%s, session_frames=%llu, active=0 dma_held=0)\n",
 	    sp->name, reason != NULL ? reason : "stop", (unsigned long long)nx_live_session_frames);
@@ -7365,10 +7717,13 @@ nx_live_isp_arm_locked(const struct nx_live_sensor_spec *sp, uint64_t slot_pa, u
 	wr(s3_csid_va + S3_CSID_BUF_DONE_IRQ_CLEAR, 0xffffffffu);
 	wr(s3_csid_va + S3_CSID_CSI2_RX_IRQ_CLEAR, 0xffffffffu);
 	wr(s3_csid_va + S3_CSID_RDI0_IRQ_CLEAR, 0xffffffffu);
+	wr(s3_csid_va + S3_CSID_RDI1_IRQ_CLEAR, 0xffffffffu);
 	wr(s3_csid_va + S3_CSID_IRQ_CMD, 1u);
 	wr(s3_csid_va + S3_CSID_TOP_IRQ_MASK,
-	    S3_CSID_TOP_RST_DONE | S3_CSID_TOP_BUF_DONE | S3_CSID_TOP_RDI0_IRQ | S3_CSID_TOP_RX_IRQ);
-	wr(s3_csid_va + S3_CSID_BUF_DONE_IRQ_MASK, S3_CSID_BUF_DONE_RDI0);
+	    S3_CSID_TOP_RST_DONE | S3_CSID_TOP_BUF_DONE | S3_CSID_TOP_RDI0_IRQ | S3_CSID_TOP_RX_IRQ |
+	    (nx_live_pd_active ? S3_CSID_TOP_RDI1_IRQ : 0u));
+	wr(s3_csid_va + S3_CSID_BUF_DONE_IRQ_MASK,
+	    S3_CSID_BUF_DONE_RDI0 | (nx_live_pd_active ? S3_CSID_BUF_DONE_RDI1 : 0u));
 	wr(s3_csid_va + S3_CSID_RST_CFG, (1u << 4) | 1u);
 	wr(s3_csid_va + S3_CSID_RST_CMD, (1u << 0) | (1u << 2));
 	bool rst_ok = false;
@@ -7387,7 +7742,7 @@ nx_live_isp_arm_locked(const struct nx_live_sensor_spec *sp, uint64_t slot_pa, u
 	wr(s3_csid_va + S3_CSID_TOP_IRQ_CLEAR, S3_CSID_TOP_RST_DONE);
 	wr(s3_csid_va + S3_CSID_IRQ_CMD, 1u);
 
-	/* Arm VFE-Lite 0 WM0 + CSID-Lite 0 external CSIPHY */
+	/* Arm VFE-Lite 0 WM0 (+ WM1 for parallel 2PD RDI1) + CSID-Lite 0 external CSIPHY */
 	wr(s3_vfe_va + S3_VFE_BUS_WM_CGC_OVERRIDE, 0x07ffffffu);
 	wr(s3_vfe_va + S3_VFE_BUS_WM_TEST_BUS_CTRL, 0u);
 	wr(s3_vfe_va + S3_VFE_BUS_WM0_FRAME_INCR, sp->frame_bytes >> 8);
@@ -7400,6 +7755,18 @@ nx_live_isp_arm_locked(const struct nx_live_sensor_spec *sp, uint64_t slot_pa, u
 	wr(s3_vfe_va + S3_VFE_BUS_WM0_MMU_PREF_MAX, 0xffffffffu);
 	wr(s3_vfe_va + S3_VFE_BUS_WM0_CFG, S3_VFE_WM_CFG_EN | S3_VFE_WM_CFG_FRAME_MODE);
 
+	if (nx_live_pd_active && sp->pd_bytes != 0u) {
+		wr(s3_vfe_va + S3_VFE_BUS_WM1_FRAME_INCR, sp->pd_bytes >> 8);
+		wr(s3_vfe_va + S3_VFE_BUS_WM1_IMAGE_CFG_0, 0xffffu);
+		wr(s3_vfe_va + S3_VFE_BUS_WM1_IMAGE_CFG_2, 0xffffu);
+		wr(s3_vfe_va + S3_VFE_BUS_WM1_PACKER_CFG, 0u);
+		wr(s3_vfe_va + S3_VFE_BUS_WM1_IRQ_SUB_PERIOD, 0u);
+		wr(s3_vfe_va + S3_VFE_BUS_WM1_IRQ_SUB_PATTERN, 1u);
+		wr(s3_vfe_va + S3_VFE_BUS_WM1_MMU_PREF_CFG, 1u);
+		wr(s3_vfe_va + S3_VFE_BUS_WM1_MMU_PREF_MAX, 0xffffffffu);
+		wr(s3_vfe_va + S3_VFE_BUS_WM1_CFG, S3_VFE_WM_CFG_EN | S3_VFE_WM_CFG_FRAME_MODE);
+	}
+
 	wr(s3_csid_va + S3_CSID_CSI2_RX_CFG0, sp->rx_cfg0);
 	wr(s3_csid_va + S3_CSID_CSI2_RX_CFG1, 1u | (1u << 6)); /* ECC_CORRECTION_EN | MISR_EN */
 
@@ -7411,23 +7778,52 @@ nx_live_isp_arm_locked(const struct nx_live_sensor_spec *sp, uint64_t slot_pa, u
 	wr(s3_csid_va + S3_CSID_RDI0_CTRL, 0u);
 	wr(s3_csid_va + S3_CSID_RDI0_CFG0, rdi0_cfg0 | (1u << 31));
 
+	if (nx_live_pd_active && sp->pd_bytes != 0u) {
+		/* Stock OV50E40 Mode 1 Stream 1: VC=1, DT=0x2B (RAW10 4096x768 2PD), DT_ID=1, payload-only */
+		uint32_t rdi1_cfg0 = (1u << 5) | (1u << 6) | (1u << 8) |
+		    (0xfu << 12) | (0x2bu << 16) | (1u << 22) | (1u << 27);
+		wr(s3_csid_va + S3_CSID_RDI1_CFG0, rdi1_cfg0);
+		wr(s3_csid_va + S3_CSID_RDI1_CFG1, 1u << 15);
+		wr(s3_csid_va + S3_CSID_RDI1_ERR_RECOVERY_CFG0, 9u);
+		wr(s3_csid_va + S3_CSID_RDI1_CTRL, 0u);
+		wr(s3_csid_va + S3_CSID_RDI1_CFG0, rdi1_cfg0 | (1u << 31));
+	}
+
 	wr(s3_csid_va + S3_CSID_TOP_IRQ_MASK,
-	    S3_CSID_TOP_RST_DONE | S3_CSID_TOP_BUF_DONE | S3_CSID_TOP_RDI0_IRQ | S3_CSID_TOP_RX_IRQ);
-	wr(s3_csid_va + S3_CSID_BUF_DONE_IRQ_MASK, S3_CSID_BUF_DONE_RDI0);
+	    S3_CSID_TOP_RST_DONE | S3_CSID_TOP_BUF_DONE | S3_CSID_TOP_RDI0_IRQ | S3_CSID_TOP_RX_IRQ |
+	    (nx_live_pd_active ? S3_CSID_TOP_RDI1_IRQ : 0u));
+	wr(s3_csid_va + S3_CSID_BUF_DONE_IRQ_MASK,
+	    S3_CSID_BUF_DONE_RDI0 | (nx_live_pd_active ? S3_CSID_BUF_DONE_RDI1 : 0u));
 	wr(s3_csid_va + S3_CSID_CSI2_RX_IRQ_MASK, 0x0fffffffu);
 	wr(s3_csid_va + S3_CSID_RDI0_IRQ_MASK, 0x3fffffffu);
+	wr(s3_csid_va + S3_CSID_RDI1_IRQ_MASK, nx_live_pd_active ? 0x3fffffffu : 0u);
 	wr(s3_csid_va + S3_CSID_BUF_DONE_IRQ_CLEAR, 0xffffffffu);
 	wr(s3_csid_va + S3_CSID_RDI0_IRQ_CLEAR, 0xffffffffu);
+	wr(s3_csid_va + S3_CSID_RDI1_IRQ_CLEAR, 0xffffffffu);
 	wr(s3_csid_va + S3_CSID_CSI2_RX_IRQ_CLEAR, 0xffffffffu);
 	wr(s3_csid_va + S3_CSID_TOP_IRQ_CLEAR, 0xffffffffu);
 	wr(s3_csid_va + S3_CSID_IRQ_CMD, 1u);
 
-	nx_live_arm_slot(slot_pa);
+	if (nx_live_pd_active && sp->pd_bytes != 0u) {
+		uint64_t pd_pa = nx_live_pd_pa[nx_live_pd_writing_slot];
+		boolean_t istate = ml_set_interrupts_enabled(FALSE);
+		wr(s3_vfe_va + S3_VFE_BUS_WM0_IMAGE_ADDR, (uint32_t)(slot_pa >> 8));
+		wr(s3_vfe_va + S3_VFE_BUS_WM1_IMAGE_ADDR, (uint32_t)(pd_pa >> 8));
+		wr(s3_csid_va + S3_CSID_LITE_RUP_AUP_CMD,
+		    S3_CSID_LITE_RUP_RDI0 | S3_CSID_LITE_AUP_RDI0 |
+		    S3_CSID_LITE_RUP_RDI1 | S3_CSID_LITE_AUP_RDI1);
+		ml_set_interrupts_enabled(istate);
+	} else {
+		nx_live_arm_slot(slot_pa);
+	}
 	uint32_t fifo = rd(s3_vfe_va + S3_VFE_BUS_WM0_FIFO_COUNT);
 	if (init_fifo_out != NULL) {
 		*init_fifo_out = fifo;
 	}
 	wr(s3_csid_va + S3_CSID_RDI0_CTRL, 1u);
+	if (nx_live_pd_active && sp->pd_bytes != 0u) {
+		wr(s3_csid_va + S3_CSID_RDI1_CTRL, 1u);
+	}
 	__atomic_store_n(&s3_streaming, 1u, __ATOMIC_RELEASE);
 	return true;
 }
@@ -7444,6 +7840,8 @@ nx_live_soft_recover_locked(const struct nx_live_sensor_spec *sp, uint32_t reado
 	nx_live_sensor_streaming = false;
 	us(readout_us + 4000u);
 	s3_pipeline_stop();
+	nx_live_pd_sof = 0u;
+	nx_live_pd_last_rearm_sof = 0u;
 	uint32_t fifo = 0u;
 	if (!nx_live_isp_arm_locked(sp, nx_live_pa[nx_live_writing_slot], &fifo)) {
 		return false;
@@ -7540,6 +7938,64 @@ nx_live_start_locked(void)
 	}
 	s3_cache_civac(nx_live_slot_va[0], nx_live_slot_stride);
 	s3_cache_civac(nx_live_slot_va[1], nx_live_slot_stride);
+
+	/* 1b) Optional parallel RDI1 2PD DMA ping-pong ring (4096x768 RAW10 = 3.75 MiB x 2) */
+	nx_live_pd_active = false;
+	nx_live_pd_frame_ready = false;
+	nx_live_pd_need_civac = false;
+	nx_live_pd_writing_slot = 0u;
+	nx_live_pd_ready_slot = 0u;
+	nx_live_pd_session_frames = 0u;
+	nx_live_pd_sof = 0u;
+	nx_live_pd_last_rearm_sof = 0u;
+	nx_live_pd_flags = 0u;
+	if (nx_live_pdaf_enable != 0u && sp->pd_bytes != 0u) {
+		nx_live_pd_slot_stride = (sp->pd_bytes + 4095u) & ~4095u;
+		vm_size_t pd_alloc = round_page((vm_size_t)nx_live_pd_slot_stride);
+		bool pd_ok = false;
+		if (nx_live_pd_pool_ready && pd_alloc <= nx_live_pd_pool_slot_bytes) {
+			nx_live_pd_slot_va[0] = nx_live_pd_pool_va[0];
+			nx_live_pd_slot_va[1] = nx_live_pd_pool_va[1];
+			nx_live_pd_pa[0] = nx_live_pd_pool_pa[0];
+			nx_live_pd_pa[1] = nx_live_pd_pool_pa[1];
+			nx_live_pd_slot_alloc_bytes = 0;
+			bzero((void *)nx_live_pd_slot_va[0], nx_live_pd_slot_stride);
+			bzero((void *)nx_live_pd_slot_va[1], nx_live_pd_slot_stride);
+			pd_ok = true;
+		} else {
+			nx_live_pd_slot_va[0] = 0;
+			nx_live_pd_slot_va[1] = 0;
+			nx_live_pd_slot_alloc_bytes = pd_alloc;
+			pd_ok = true;
+			for (unsigned i = 0u; i < 2u; i++) {
+				if (kmem_alloc_contig(kernel_map, &nx_live_pd_slot_va[i], pd_alloc, PAGE_MASK, 0, 0,
+				    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+					pd_ok = false;
+					break;
+				}
+				nx_live_pd_pa[i] = kvtophys(nx_live_pd_slot_va[i]);
+			}
+			if (!pd_ok) {
+				for (unsigned i = 0u; i < 2u; i++) {
+					if (nx_live_pd_slot_va[i] != 0) {
+						kmem_free(kernel_map, nx_live_pd_slot_va[i], pd_alloc);
+						nx_live_pd_slot_va[i] = 0;
+						nx_live_pd_pa[i] = 0;
+					}
+				}
+				nx_live_pd_slot_alloc_bytes = 0;
+			}
+		}
+		if (pd_ok && nx_live_pd_pa[0] != 0 && nx_live_pd_pa[1] != 0 &&
+		    (nx_live_pd_pa[0] & 0xffULL) == 0 && (nx_live_pd_pa[1] & 0xffULL) == 0 &&
+		    (nx_live_pd_pa[0] >> 40) == 0 && (nx_live_pd_pa[1] >> 40) == 0) {
+			s3_cache_civac(nx_live_pd_slot_va[0], nx_live_pd_slot_stride);
+			s3_cache_civac(nx_live_pd_slot_va[1], nx_live_pd_slot_stride);
+			nx_live_pd_active = true;
+		} else {
+			say("live: %s RDI1 2PD DMA unavailable; continuing RDI0-only\n", sp->name);
+		}
+	}
 
 	/* 2) Clocks & power domains for active CSIPHY + CSID-Lite 0 + VFE-Lite 0 */
 	__atomic_store_n(&nx_live_hw_active, 1u, __ATOMIC_RELEASE);
@@ -7842,9 +8298,9 @@ nx_live_start_locked(void)
 	nx_live_frame_ready = false;
 	nx_live_streaming = true;
 	nx_live_arm_watchdog_locked();
-	say("live: %s (sensor=%u) started (%ux%u bayer=%u phy=%u settle=%u vts=%u exp=%u gain=%#x af=%u init_fifo=%u pa=%#llx/%#llx)\n",
+	say("live: %s (sensor=%u) started (%ux%u bayer=%u phy=%u settle=%u vts=%u exp=%u gain=%#x af=%u pd=%u init_fifo=%u pa=%#llx/%#llx)\n",
 	    sp->name, sp->sensor, sp->width, sp->height, sp->bayer, sp->phy_idx, settle_cnt,
-	    init_vts, init_exp, init_gain, nx_live_vcm_ok ? 1u : 0u, init_fifo,
+	    init_vts, init_exp, init_gain, nx_live_vcm_ok ? 1u : 0u, nx_live_pd_active ? 1u : 0u, init_fifo,
 	    (unsigned long long)nx_live_pa[0], (unsigned long long)nx_live_pa[1]);
 	return 0;
 
@@ -7974,6 +8430,7 @@ nx_live_capture_one_locked(void)
 		uint32_t buf_irq = rd(s3_csid_va + S3_CSID_BUF_DONE_IRQ_STATUS);
 		uint32_t top_irq = rd(s3_csid_va + S3_CSID_TOP_IRQ_STATUS);
 		uint32_t rdi_irq = rd(s3_csid_va + S3_CSID_RDI0_IRQ_STATUS);
+		uint32_t rdi1_irq = nx_live_pd_active ? rd(s3_csid_va + S3_CSID_RDI1_IRQ_STATUS) : 0u;
 		uint32_t rx_irq = rd(s3_csid_va + S3_CSID_CSI2_RX_IRQ_STATUS);
 
 		if (buf_irq == UINT32_MAX || top_irq == UINT32_MAX) {
@@ -7995,7 +8452,8 @@ nx_live_capture_one_locked(void)
 			uint32_t fifo = rd(s3_vfe_va + S3_VFE_BUS_WM0_FIFO_COUNT);
 			uint32_t wm_cfg = rd(s3_vfe_va + S3_VFE_BUS_WM0_CFG);
 
-			wr(s3_csid_va + S3_CSID_BUF_DONE_IRQ_CLEAR, buf_irq);
+			/* Clear ONLY RDI0 BUF_DONE bit so any concurrent RDI1 2PD completion is preserved */
+			wr(s3_csid_va + S3_CSID_BUF_DONE_IRQ_CLEAR, S3_CSID_BUF_DONE_RDI0);
 			if (top_irq != 0u) {
 				wr(s3_csid_va + S3_CSID_TOP_IRQ_CLEAR, top_irq);
 			}
@@ -8051,6 +8509,12 @@ nx_live_capture_one_locked(void)
 			if (sp->sensor < 4u) {
 				nx_live_sensor_frames[sp->sensor]++;
 			}
+			/* Service concurrent or freshly-finished RDI1 2PD frame paired with this RDI0 seq */
+			if (nx_live_pd_active) {
+				uint32_t buf_pd = buf_irq | rd(s3_csid_va + S3_CSID_BUF_DONE_IRQ_STATUS);
+				uint32_t r1_pd = rdi1_irq | rd(s3_csid_va + S3_CSID_RDI1_IRQ_STATUS);
+				nx_live_pd_service_locked(sp, buf_pd, r1_pd, nx_live_seq);
+			}
 			nx_live_cap.state = REDWOOD_CAM_CAPTURE_STREAMING;
 			nx_live_cap.error = 0u;
 			nx_live_cap.sequence = nx_live_seq;
@@ -8082,7 +8546,11 @@ nx_live_capture_one_locked(void)
 				    nx_live_hdr.focus);
 			}
 			return;
-		} else if (rdi_irq != 0u || rx_irq != 0u || top_irq != 0u) {
+		}
+		if (nx_live_pd_active && ((buf_irq & S3_CSID_BUF_DONE_RDI1) != 0u || rdi1_irq != 0u)) {
+			nx_live_pd_service_locked(sp, buf_irq, rdi1_irq, prev_seq + 1u);
+		}
+		if (rdi_irq != 0u || rx_irq != 0u || top_irq != 0u) {
 			if (top_irq != 0u) {
 				wr(s3_csid_va + S3_CSID_TOP_IRQ_CLEAR, top_irq);
 			}
@@ -8260,7 +8728,8 @@ nx_live_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fflag, 
 		    REDWOOD_CAM_INFO_FLAG_NATIVE_PROFILE |
 		    REDWOOD_CAM_INFO_FLAG_BUILTIN_WIDE |
 		    REDWOOD_CAM_INFO_FLAG_ULTRA_DETECTED |
-		    (nx_live_af_enable != 0u ? REDWOOD_CAM_INFO_FLAG_AF_VCM : 0u);
+		    (nx_live_af_enable != 0u ? REDWOOD_CAM_INFO_FLAG_AF_VCM : 0u) |
+		    ((nx_live_pdaf_enable != 0u && sp->pd_bytes != 0u) ? REDWOOD_CAM_INFO_FLAG_PDAF_2PD : 0u);
 		info->wide_chip_id = NX_S0_ID_EXPECTED;
 		info->front_chip_id = NX_S1_ID_EXPECTED;
 		info->wide_slave = NX_S0_I2C_ADDR7;
@@ -8295,6 +8764,56 @@ nx_live_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fflag, 
 		__atomic_store_n(&nx_live_stop_req, 0u, __ATOMIC_RELEASE);
 		lck_mtx_unlock(&nx_live_lock);
 		return 0;
+	case CAMIOC_G_EEPROM:
+		if (data == NULL) {
+			return EINVAL;
+		}
+		lck_mtx_lock(&nx_live_lock);
+		memcpy(data, &nx_live_eeprom, sizeof(nx_live_eeprom));
+		lck_mtx_unlock(&nx_live_lock);
+		return 0;
+	case CAMIOC_G_PD_FRAME: {
+		struct redwood_camera_pd_frame *req = (struct redwood_camera_pd_frame *)data;
+		if (req == NULL) {
+			return EINVAL;
+		}
+		uint64_t ubuf = req->user_buf;
+		uint32_t cap_bytes = req->buf_bytes;
+		int err = 0;
+
+		lck_mtx_lock(&nx_live_lock);
+		const struct nx_live_sensor_spec *sp = nx_live_spec_for(nx_live_active_sensor);
+		req->copied_bytes = 0u;
+		req->width = sp->pd_width;
+		req->height = sp->pd_height;
+		req->stride = sp->pd_stride;
+		req->format = sp->pd_bytes != 0u ? 1u : 0u;
+		req->sequence = nx_live_pd_seq;
+		req->time = nx_live_pd_done_time;
+		req->focus = nx_live_pd_focus;
+		req->flags = nx_live_pd_frame_ready ? nx_live_pd_flags : 0u;
+		req->rdi0_sequence = nx_live_pd_rdi0_seq;
+		if (ubuf != 0ULL) {
+			if (!nx_live_pd_active || !nx_live_pd_frame_ready || sp->pd_bytes == 0u ||
+			    nx_live_pd_ready_slot >= 2u || nx_live_pd_slot_va[nx_live_pd_ready_slot] == 0) {
+				err = EAGAIN;
+			} else if (cap_bytes < sp->pd_bytes) {
+				err = EINVAL;
+			} else {
+				vm_offset_t pd_va = nx_live_pd_slot_va[nx_live_pd_ready_slot];
+				if (nx_live_pd_need_civac) {
+					s3_cache_civac(pd_va, sp->pd_bytes);
+					nx_live_pd_need_civac = false;
+				}
+				err = copyout((const void *)pd_va, (user_addr_t)ubuf, (size_t)sp->pd_bytes);
+				if (err == 0) {
+					req->copied_bytes = sp->pd_bytes;
+				}
+			}
+		}
+		lck_mtx_unlock(&nx_live_lock);
+		return err;
+	}
 	default:
 		return ENOTTY;
 	}
@@ -8475,6 +8994,7 @@ nx_live_register(void)
 	(void)PE_parse_boot_argn("cam_uw_4k16x9", &nx_live_uw_4k16x9, sizeof(nx_live_uw_4k16x9));
 	(void)PE_parse_boot_argn("cam_af", &nx_live_af_enable, sizeof(nx_live_af_enable));
 	(void)PE_parse_boot_argn("cam_ois", &nx_live_ois_enable, sizeof(nx_live_ois_enable));
+	(void)PE_parse_boot_argn("cam_pdaf", &nx_live_pdaf_enable, sizeof(nx_live_pdaf_enable));
 	(void)PE_parse_boot_argn("cam_skew_uw", &nx_live_skew_uw, sizeof(nx_live_skew_uw));
 	nx_live_reset_sensor_defaults_locked(nx_live_spec_for(1u));
 	nx_live_wdog = thread_call_allocate(nx_live_watchdog_cb, NULL);
@@ -8522,6 +9042,39 @@ nx_live_register(void)
 			}
 		}
 		say("live: boot DMA pool reserve skipped (will allocate per-stream)\n");
+	}
+	if (nx_live_pdaf_enable != 0u && nx_spec_wide_12mp.pd_bytes != 0u) {
+		vm_size_t pd_pool_sz = round_page((vm_size_t)((nx_spec_wide_12mp.pd_bytes + 4095u) & ~4095u));
+		bool pd_pool_ok = true;
+		for (unsigned i = 0u; i < 2u; i++) {
+			if (kmem_alloc_contig(kernel_map, &nx_live_pd_pool_va[i], pd_pool_sz, PAGE_MASK, 0, 0,
+			    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+				pd_pool_ok = false;
+				break;
+			}
+			nx_live_pd_pool_pa[i] = kvtophys(nx_live_pd_pool_va[i]);
+			if (nx_live_pd_pool_pa[i] == 0 || (nx_live_pd_pool_pa[i] & 0xffULL) != 0 ||
+			    (nx_live_pd_pool_pa[i] >> 40) != 0) {
+				pd_pool_ok = false;
+				break;
+			}
+		}
+		if (pd_pool_ok) {
+			nx_live_pd_pool_slot_bytes = pd_pool_sz;
+			nx_live_pd_pool_ready = true;
+			say("live: reserved dual RDI1 2PD DMA pool (2x%zu KiB, pa0=%#llx pa1=%#llx)\n",
+			    (size_t)(pd_pool_sz >> 10), (unsigned long long)nx_live_pd_pool_pa[0],
+			    (unsigned long long)nx_live_pd_pool_pa[1]);
+		} else {
+			for (unsigned i = 0u; i < 2u; i++) {
+				if (nx_live_pd_pool_va[i] != 0) {
+					kmem_free(kernel_map, nx_live_pd_pool_va[i], pd_pool_sz);
+					nx_live_pd_pool_va[i] = 0;
+					nx_live_pd_pool_pa[i] = 0;
+				}
+			}
+			say("live: boot RDI1 2PD DMA pool reserve skipped (will allocate per-stream)\n");
+		}
 	}
 	const struct nx_live_sensor_spec *wsp = nx_live_spec_for(1u);
 	const struct nx_live_sensor_spec *usp = nx_live_spec_for(3u);
@@ -8623,10 +9176,13 @@ hakios_dada_camera_quiesce(void)
 			if (s3_csid_va != 0 && (rd(s2_camcc_va + 0x11194u) & (1u << 31)) == 0) {
 				wr(s3_csid_va + S3_CSID_RDI0_CTRL, 0u);
 				wr(s3_csid_va + S3_CSID_RDI0_CFG0, rd(s3_csid_va + S3_CSID_RDI0_CFG0) & ~(1u << 31));
+				wr(s3_csid_va + S3_CSID_RDI1_CTRL, 0u);
+				wr(s3_csid_va + S3_CSID_RDI1_CFG0, rd(s3_csid_va + S3_CSID_RDI1_CFG0) & ~(1u << 31));
 				wr(s3_csid_va + S3_CSID_CSI2_RX_CFG0, 0u);
 			}
 			if (s3_vfe_va != 0 && (rd(s2_camcc_va + 0x11168u) & (1u << 31)) == 0) {
 				wr(s3_vfe_va + S3_VFE_BUS_WM0_CFG, 0u);
+				wr(s3_vfe_va + S3_VFE_BUS_WM1_CFG, 0u);
 			}
 			__atomic_store_n(&s3_streaming, 0u, __ATOMIC_RELEASE);
 			s3_spin_us(100);
@@ -8690,7 +9246,7 @@ sysctl_nx789j_cam_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
     struct sysctl_req *req)
 {
 	static const char *const state_names[] = { "idle", "running", "done", "refused", "aborted" };
-	char buf[896];
+	char buf[1024];
 	const char *dev = hakios_soc_device();
 	uint32_t sc = __atomic_load_n(&cam_state_code, __ATOMIC_ACQUIRE);
 	const char *st = sc < (sizeof(state_names) / sizeof(state_names[0])) ? state_names[sc] : "unknown";
@@ -8705,7 +9261,8 @@ sysctl_nx789j_cam_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	    "s3a_fnv=0x%08x s3a_sf=0x%x s3a_ok=%u s3a_err=%u "
 	    "s3b_ok=%u s3b_pat_frames=%u s3b_scene_frames=%u s3b_fnv=0x%08x s3b_err=%u "
 	    "live=%u live_on=%u live_sensor=%u live_frames=%llu s1=%llu s2=%llu s3=%llu "
-	    "vcm_ok=%u vcm_pos=%u vcm_steps=%u af_cal=%u/%u/%u live_err=%u live_rearm=%u live_ovf=%u live_wdog=%u dma_held=%u "
+	    "vcm_ok=%u vcm_pos=%u vcm_steps=%u af_cal=%u/%u/%u pd_en=%u pd_frames=%llu pd_err=%u eep=0x%x/0x%x "
+	    "live_err=%u live_rearm=%u live_ovf=%u live_wdog=%u dma_held=%u "
 	    "active=%u q=%u",
 	    dev != NULL ? dev : "unknown", cam_probe_mode, st,
 	    s1_cmddb_found, s1_pm8010m_cnt,
@@ -8723,6 +9280,8 @@ sysctl_nx789j_cam_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	    (unsigned long long)nx_live_sensor_frames[3],
 	    nx_live_vcm_ok ? 1u : 0u, nx_live_vcm_pos, nx_live_vcm_steps,
 	    nx_live_af_inf, nx_live_af_macro, nx_live_af_init,
+	    nx_live_pdaf_enable ? 1u : 0u, (unsigned long long)nx_live_pd_total_frames, nx_live_pd_err,
+	    nx_live_eeprom.valid_mask, nx_live_eeprom.csum_mask,
 	    nx_live_err, nx_live_rearms, nx_live_ovf_rec, nx_live_wdog_trips, __atomic_load_n(&nx_live_dma_held, __ATOMIC_ACQUIRE),
 	    (__atomic_load_n(&s2_hw_active, __ATOMIC_ACQUIRE) |
 	     __atomic_load_n(&s3_hw_active, __ATOMIC_ACQUIRE) |

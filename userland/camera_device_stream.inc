@@ -5,6 +5,7 @@
  */
 #include <sys/sysctl.h>
 #include "camera_isp_gpu.h"
+#include "camera_pdaf.h"
 
 /*
  * ModuleInfo follows V53/CameraSetup.plist's ModuleIDSchemeVersion 1 and BWFigVideoCaptureDevice:
@@ -829,7 +830,7 @@ colour_temperature(const struct isp *isp)
  *     so the lens moves directly toward focus without violently blurring to extreme endpoints.
  *   - Falls back to a fast 7-point full-range coarse sweep (AF_SEARCH) only when local gradient is flat.
  */
-enum { AF_WATCH, AF_WAIT_AE, AF_STEADY, AF_HILL, AF_SEARCH, AF_FINE, AF_SETTLE };
+enum { AF_WATCH, AF_WAIT_AE, AF_STEADY, AF_PDAF, AF_HILL, AF_SEARCH, AF_FINE, AF_SETTLE };
 #define AF_NEAR         32u
 #define AF_FAR          1016u
 #define AF_HYPERFOCAL   832u
@@ -862,6 +863,17 @@ struct af {
 	bool            lock_after;
 	uint64_t        began;
 	uint64_t        settled_at;
+	/* Hardware 2PD PDAF (CSID-Lite0 RDI1 + VFE-Lite0 WM1) + Factory OV50E40 EEPROM */
+	struct redwood_camera_eeprom eep;
+	bool            eep_loaded;
+	bool            pd_enabled;
+	uint8_t         *pd_buf;
+	size_t          pd_buf_cap;
+	float           pd_sign;
+	unsigned        pdaf_iter;
+	float           pdaf_prev_abs_pd;
+	unsigned        fine_ext;
+	uint32_t        fine_span;
 };
 
 static double
@@ -992,7 +1004,92 @@ af_start_fine(int device, struct af *af, uint32_t center, uint32_t span)
 	}
 	af->state = AF_FINE;
 	af->next = af->best = af->below = 0;
+	af->fine_ext = 0;
+	af->fine_span = span;
 	af_go(device, af, af->pos[0]);
+}
+
+static bool
+af_pdaf_measure(int device, struct af *af, const float window[4], struct pdaf_result *out)
+{
+	if (!af->eep_loaded) {
+		memset(&af->eep, 0, sizeof(af->eep));
+		if (ioctl(device, CAMIOC_G_EEPROM, &af->eep) == 0 && af->eep.probed != 0u) {
+			af->eep_loaded = true;
+			if (af->eep.af_inf >= 480u && af->eep.af_macro <= 1020u &&
+			    af->eep.af_macro > af->eep.af_inf + 60u) {
+				af->init_pos = (uint32_t)af->eep.af_inf +
+				    ((uint32_t)af->eep.af_macro - (uint32_t)af->eep.af_inf) / 3u;
+			}
+			say("focus: EEPROM loaded valid=%#x csum=%#x af=%u/%u gm=%ux%u dcc=%ux%u(q=%u)",
+			    af->eep.valid_mask, af->eep.csum_mask, af->eep.af_inf, af->eep.af_macro,
+			    af->eep.pd_gm_w, af->eep.pd_gm_h, af->eep.pd_dcc_w, af->eep.pd_dcc_h, af->eep.pd_dcc_q);
+		}
+	}
+	if (!af->pd_enabled || rigging_switch_on("REDWOOD_PDAF_OFF", "/private/var/tmp/redwood_pdaf_off")) {
+		return false;
+	}
+	const size_t need = 4096u * 768u * 5u / 4u;
+	if (af->pd_buf == NULL || af->pd_buf_cap < need) {
+		uint8_t *nb = realloc(af->pd_buf, need);
+		if (nb == NULL) {
+			return false;
+		}
+		af->pd_buf = nb;
+		af->pd_buf_cap = need;
+	}
+	struct redwood_camera_pd_frame req;
+	memset(&req, 0, sizeof(req));
+	req.user_buf = (uint64_t)(uintptr_t)af->pd_buf;
+	req.buf_bytes = (uint32_t)af->pd_buf_cap;
+	if (ioctl(device, CAMIOC_G_PD_FRAME, &req) != 0) {
+		return false;
+	}
+	if ((req.flags & REDWOOD_CAM_PD_FLAG_VALID) == 0u ||
+	    req.width == 0u || req.height == 0u ||
+	    req.copied_bytes < req.stride * req.height) {
+		return false;
+	}
+	float sgn = (af->pd_sign < 0.0f) ? -1.0f : 1.0f;
+	pdaf_compute_2pd(af->pd_buf, req.width, req.height, req.stride, 64u,
+	    af->eep_loaded ? &af->eep : NULL,
+	    window[0], window[1], window[2], window[3], sgn, out);
+	say("focus: pdaf seq=%llu(r0=%llu) at=%u pd=%+.2fpx conf=%u dcc=%.2f defocus=%+.0f (L=%.0f R=%.0f)",
+	    (unsigned long long)req.sequence, (unsigned long long)req.rdi0_sequence, req.focus,
+	    out->phase_px, out->confidence, out->dcc_slope, out->defocus_dac, out->mean_l, out->mean_r);
+	return out->valid;
+}
+
+static void
+af_start_hill(int device, struct af *af, float cur_sharp, float cur_level);
+
+static void
+af_start_focus(int device, struct af *af, const float window[4], float cur_sharp, float cur_level)
+{
+	struct pdaf_result pd;
+
+	if (af_pdaf_measure(device, af, window, &pd) && pd.confidence >= 200u) {
+		af->steps = 0;
+		af->settle_retried = false;
+		af->began = mach_absolute_time();
+		if (fabsf(pd.defocus_dac) <= 10.0f) {
+			af_start_fine(device, af, af->at, 14u);
+			return;
+		}
+		int32_t target = (int32_t)af->at + (int32_t)lroundf(pd.defocus_dac);
+		if (target < (int32_t)AF_NEAR) target = (int32_t)AF_NEAR;
+		if (target > (int32_t)AF_FAR) target = (int32_t)AF_FAR;
+		if ((uint32_t)target != af->at) {
+			af->state = AF_PDAF;
+			af->pdaf_iter = 1u;
+			af->pdaf_prev_abs_pd = fabsf(pd.phase_px);
+			af_go(device, af, (uint32_t)target);
+			return;
+		}
+		af_start_fine(device, af, af->at, 14u);
+		return;
+	}
+	af_start_hill(device, af, cur_sharp, cur_level);
 }
 
 static void
@@ -1048,7 +1145,7 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 	 * explicit user tap-to-focus (lock_after or win_changed or >=800ms) ALWAYS re-sweeps! */
 	if (af_now) {
 		af->lock_after = lock_after;
-		bool busy = (af->state == AF_WAIT_AE || af->state == AF_HILL ||
+		bool busy = (af->state == AF_WAIT_AE || af->state == AF_PDAF || af->state == AF_HILL ||
 		    af->state == AF_SEARCH || af->state == AF_FINE || af->state == AF_SETTLE);
 		if (busy && !win_changed && !lock_after) {
 			/* Already converging on the same auto ROI; keep going without restarting */
@@ -1066,7 +1163,7 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 				    af->at, sharpness, af->sharpness, (long long)focus_cmdid);
 				return;
 			}
-			af_start_hill(device, af, sharpness, level);
+			af_start_focus(device, af, window, sharpness, level);
 			return;
 		} else if (!af->settled && !win_changed && !lock_after) {
 			af->state = AF_WAIT_AE;
@@ -1076,7 +1173,7 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 			return;
 		} else {
 			sharpness = isp_sharpness(f, raw, window[0], window[1], window[2], window[3], &level);
-			af_start_hill(device, af, sharpness, level);
+			af_start_focus(device, af, window, sharpness, level);
 			return;
 		}
 	}
@@ -1145,7 +1242,7 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 			max_wait = 72u;
 		}
 		if (af->steady >= need_steady || af->ae_wait_frames >= max_wait) {
-			af_start_hill(device, af, sharpness, level);
+			af_start_focus(device, af, window, sharpness, level);
 		}
 		return;
 	}
@@ -1161,6 +1258,33 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 		af->last_level = level;
 		if (af->steady < want_steady) {
 			return;
+		}
+		af_start_focus(device, af, window, sharpness, level);
+		return;
+	}
+	case AF_PDAF: {
+		struct pdaf_result pd;
+		if (af_pdaf_measure(device, af, window, &pd) && pd.confidence >= 160u) {
+			float abs_pd = fabsf(pd.phase_px);
+			if (abs_pd < af->pdaf_prev_abs_pd * 0.72f || fabsf(pd.defocus_dac) <= 14.0f) {
+				if (fabsf(pd.defocus_dac) <= 14.0f || af->pdaf_iter >= 2u) {
+					af_start_fine(device, af, af->at, 14u);
+					return;
+				}
+				int32_t target = (int32_t)af->at + (int32_t)lroundf(pd.defocus_dac);
+				if (target < (int32_t)AF_NEAR) target = (int32_t)AF_NEAR;
+				if (target > (int32_t)AF_FAR) target = (int32_t)AF_FAR;
+				if ((uint32_t)target != af->at) {
+					af->pdaf_iter++;
+					af->pdaf_prev_abs_pd = abs_pd;
+					af_go(device, af, (uint32_t)target);
+					return;
+				}
+				af_start_fine(device, af, af->at, 14u);
+				return;
+			}
+			say("focus: pdaf handoff -> hill (pd=%+.2f prev=%.2f conf=%u)",
+			    pd.phase_px, af->pdaf_prev_abs_pd, pd.confidence);
 		}
 		af_start_hill(device, af, sharpness, level);
 		return;
@@ -1350,6 +1474,29 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 			af_go(device, af, af->pos[++af->next]);
 			return;
 		}
+		/* If an endpoint of the 3-point fine bracket strictly won, slide one notch past it (up to 2x)
+		 * so shallow f/1.88 DOF never stops on an ascending shoulder (fixes IMG_0217 endpoint miss). */
+		if (af->count == 3u && (af->best == 0u || af->best == 2u) && af->fine_ext < 2u &&
+		    af->sharp[af->best] > af->sharp[1] * 1.03f) {
+			int32_t dir = (af->pos[af->best] > af->pos[1]) ? 1 : -1;
+			uint32_t step = (af->fine_span > 14u) ? 14u : af->fine_span;
+			if (step < 10u) step = 10u;
+			int32_t nxt = (int32_t)af->pos[af->best] + dir * (int32_t)step;
+			if (nxt < (int32_t)AF_NEAR) nxt = (int32_t)AF_NEAR;
+			if (nxt > (int32_t)AF_FAR) nxt = (int32_t)AF_FAR;
+			if ((uint32_t)nxt != af->pos[af->best]) {
+				uint32_t p_mid = af->pos[1], p_best = af->pos[af->best];
+				float s_mid = af->sharp[1], s_best = af->sharp[af->best];
+				af->pos[0] = p_mid;   af->sharp[0] = s_mid;
+				af->pos[1] = p_best;  af->sharp[1] = s_best;
+				af->pos[2] = (uint32_t)nxt;
+				af->best = 1u;
+				af->next = 2u;
+				af->fine_ext++;
+				af_go(device, af, (uint32_t)nxt);
+				return;
+			}
+		}
 		af->state = AF_SETTLE;
 		af_go(device, af, af_peak(af));
 		return;
@@ -1485,8 +1632,19 @@ worker(void *context)
 		s->state = CAM_STREAM_FAULTED;
 		return NULL;
 	}
-	say("stream: live sensor %u mode %u (%ux%u @ %.2f fps)", s->camera->sensor, active_mode,
-	    profile.width, profile.height, profile.fps_milli / 1000.0);
+	say("stream: live sensor %u mode %u (%ux%u @ %.2f fps, pdaf=%u)", s->camera->sensor, active_mode,
+	    profile.width, profile.height, profile.fps_milli / 1000.0,
+	    (profile.info_flags & REDWOOD_CAM_INFO_FLAG_PDAF_2PD) != 0u ? 1u : 0u);
+	af.pd_enabled = (profile.info_flags & REDWOOD_CAM_INFO_FLAG_PDAF_2PD) != 0u;
+	af.pd_sign = 1.0f;
+	{
+		char sbuf[16];
+		const char *sv = rigging_switch_value("REDWOOD_PDAF_SIGN",
+		    "/private/var/tmp/redwood_pdaf_sign", sbuf, sizeof(sbuf));
+		if (sv != NULL && atoi(sv) < 0) {
+			af.pd_sign = -1.0f;
+		}
+	}
 	bytes = bytes_cap = sizeof(struct redwood_camera_frame) + (size_t)profile.stride * profile.height;
 	buffer = malloc(bytes_cap);
 	if (buffer == NULL) {
@@ -1556,9 +1714,11 @@ worker(void *context)
 			af.sharpness = 0.0f;
 			af.state = AF_WAIT_AE;
 			af.ae_wait_frames = 0;
-			say("stream: hot-switched sensor %u -> mode %u (%ux%u @ %.2f fps)",
+			af.pd_enabled = (profile.info_flags & REDWOOD_CAM_INFO_FLAG_PDAF_2PD) != 0u;
+			af.eep_loaded = false;
+			say("stream: hot-switched sensor %u -> mode %u (%ux%u @ %.2f fps, pdaf=%u)",
 			    s->camera->sensor, active_mode, profile.width, profile.height,
-			    profile.fps_milli / 1000.0);
+			    profile.fps_milli / 1000.0, af.pd_enabled ? 1u : 0u);
 		}
 		uint64_t asked = mach_absolute_time();
 
@@ -1666,7 +1826,8 @@ worker(void *context)
 		float af_win[4];
 		int64_t focus_cmdid;
 		pthread_mutex_lock(&s->lock);
-		if (af.state != AF_HILL && af.state != AF_SEARCH && af.state != AF_FINE && af.state != AF_SETTLE) {
+		if (af.state != AF_PDAF && af.state != AF_HILL && af.state != AF_SEARCH &&
+		    af.state != AF_FINE && af.state != AF_SETTLE) {
 			af.search = s->af_search;
 		}
 		s->last_lux = lux;
@@ -1690,7 +1851,7 @@ worker(void *context)
 		mark[3] = mach_absolute_time();
 		s->frames++;
 
-		bool af_searching = af.state == AF_HILL || af.state == AF_SEARCH ||
+		bool af_searching = af.state == AF_PDAF || af.state == AF_HILL || af.state == AF_SEARCH ||
 		    af.state == AF_FINE || af.state == AF_SETTLE;
 		int af_status = f->focus == REDWOOD_CAMERA_NO_FOCUS ? -1 : (af_searching ? 2 : 4);
 		bool af_stable = af.state == AF_WATCH && af.unlike == 0;
@@ -1894,6 +2055,7 @@ worker(void *context)
 	if (s->still_deliver_queue != NULL) {
 		dispatch_sync(s->still_deliver_queue, ^{});
 	}
+	free(af.pd_buf);
 	free(buffer);
 	isp_destroy(&isp);
 	isp_spectra_shutdown();
