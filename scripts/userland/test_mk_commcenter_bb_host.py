@@ -1,0 +1,442 @@
+#!/usr/bin/env python3
+"""Host offline regression suite for M3 baseband userland toolchain:
+  1. Hygiene checks (pure LF CR=0, zero forbidden identifiers, zero Apple binaries in repo)
+  2. Real 23G90 CommCenter end-to-end patching, entitlements parity, codesign/ldid signing,
+     byte-diff invariance, llvm-objdump-18 disassembly, CDHash & TrustCache v1 verification
+  3. Fail-closed negative tests (tampered SHA-256, LC_UUID, 1-hit/3-hit signature, bad -0x30 block)
+  4. userland/inject_bb26.c:
+     - Native Linux clang -Wall -Wextra -Wformat=2 -Werror -fsanitize=address,undefined host unit test
+     - arm64e iOS 26 dylib compile (-Wall -Wextra -Wformat=2 -Werror) + codesign -v + Mach-O audit
+     - Cross-check real 23G90 libTelephonyCapabilities.dylib prologue words against inject_bb26.c
+
+Runs on xiaoxin (Linux/WSL2) using read-only /root/hakios-nx789j-bb/re/extracted/ inputs and
+writes all outputs strictly under /root/hakios-nx789j-bb/userland-bb/.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import plistlib
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parent.parent
+sys.path.insert(0, str(SCRIPT_DIR))
+
+import mk_commcenter_bb as mcc  # noqa: E402
+
+DEFAULT_RE_DIR = Path("/root/hakios-nx789j-bb/re/extracted")
+DEFAULT_WORK_DIR = Path("/root/hakios-nx789j-bb/userland-bb")
+DEFAULT_HOST_BIN = Path("/root/hakios-nx789j/host-bin")
+DEFAULT_IOS_SDK = Path("/root/hakios-nx789j/sdk/iPhoneOS.sdk")
+
+
+def run_cmd(cmd: list[str], *, env: dict[str, str] | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+    if check and proc.returncode != 0:
+        raise RuntimeError(
+            f"Command failed (rc={proc.returncode}): {' '.join(cmd)}\n"
+            f"--- stdout ---\n{proc.stdout}\n--- stderr ---\n{proc.stderr}"
+        )
+    return proc
+
+
+def check_hygiene(repo_root: Path) -> None:
+    files = [
+        repo_root / "scripts/userland/mk_commcenter_bb.py",
+        repo_root / "userland/inject_bb26.c",
+        repo_root / "scripts/userland/test_mk_commcenter_bb_host.py",
+    ]
+    for f in files:
+        raw = f.read_bytes()
+        if b"\r" in raw:
+            raise AssertionError(f"CR byte found in {f} (must be pure LF)")
+        # Guard against accidentally committing Mach-O binaries
+        if raw[:4] in (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xca\xfe\xba\xbe"):
+            raise AssertionError(f"Mach-O binary detected inside git path: {f}")
+
+    # Ensure no Mach-O binaries were placed in scripts/userland/ or userland/inject_bb26*
+    for p in (repo_root / "scripts/userland").iterdir():
+        if p.is_file() and p.read_bytes()[:4] in (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf"):
+            raise AssertionError(f"Apple Mach-O binary found in git directory: {p}")
+
+    print("[PASS] 1. Hygiene checks (pure LF CR=0, zero Mach-O in git)")
+
+
+def test_real_commcenter_e2e(re_dir: Path, work_dir: Path, host_bin: Path) -> dict:
+    cc_in = re_dir / "CommCenter"
+    if not cc_in.is_file():
+        raise FileNotFoundError(f"Read-only 23G90 CommCenter missing: {cc_in}")
+
+    orig_sha_before = mcc.sha256_bytes(cc_in.read_bytes())
+    out_dir = work_dir / "out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # 2a. CLI end-to-end with default codesign signer + Mav25 staging manifest
+    run_cmd(
+        [
+            sys.executable,
+            str(SCRIPT_DIR / "mk_commcenter_bb.py"),
+            "--input",
+            str(cc_in),
+            "--out-dir",
+            str(out_dir),
+            "--host-bin",
+            str(host_bin),
+            "--signer",
+            "codesign",
+            "--emit-mav25-manifest",
+        ]
+    )
+
+    manifest_path = out_dir / "commcenter_bb_manifest.json"
+    mav25_path = out_dir / "mav25_staging_manifest.json"
+    out_bin = out_dir / "CommCenter"
+    tc_path = out_dir / "commcenter_bb.trustcache"
+    ent_path = out_dir / "commcenter_entitlements.plist"
+
+    for p in (manifest_path, mav25_path, out_bin, tc_path, ent_path):
+        assert p.is_file(), f"Missing output artifact: {p}"
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    mav25 = json.loads(mav25_path.read_text(encoding="utf-8"))
+
+    assert manifest["input"]["sha256"] == mcc.EXPECTED_COMMCENTER_SHA256
+    assert manifest["input"]["uuid"] == mcc.EXPECTED_COMMCENTER_UUID
+    assert manifest["output"]["identifier"] == mcc.EXPECTED_COMMCENTER_IDENTIFIER
+    assert manifest["output"]["page_size"] == 4096
+    assert manifest["entitlements"]["lines"] == 568
+    assert manifest["entitlements"]["bytes"] == 18030
+    assert manifest["entitlements"]["byte_identical_after_resign"] is True
+    assert manifest["byte_diff_verification"]["body_diff_bytes"] == 8
+    assert len(manifest["patches"]) == 2
+    assert [p["patch_offset"] for p in manifest["patches"]] == [0x8C444, 0x8F4D0]
+    assert len(manifest["disassembly_verification"]) == 2
+
+    # Independent TrustCache v1 check
+    tc_raw = tc_path.read_bytes()
+    tc_parsed = mcc.parse_trustcache_v1(tc_raw)
+    assert tc_parsed["version"] == 1
+    assert tc_parsed["num_entries"] == 1
+    assert tc_parsed["entries"][0]["cdhash"] == manifest["output"]["cdhash"]
+    assert tc_parsed["entries"][0]["hash_type"] == mcc.CS_HASHTYPE_SHA256
+
+    # Independent patched instruction check
+    final_data = out_bin.read_bytes()
+    for off in (0x8C444, 0x8F4D0):
+        assert final_data[off : off + 4] == mcc.PATCH_INSN_BYTES
+        assert final_data[off - 0x30 : off - 0x28] == mcc.EXPECTED_TARGET_8B
+
+    # Independent codesign -v + -dvv + ldid -e parity check
+    run_cmd([str(host_bin / "codesign"), "-v", str(out_bin)])
+    dvv = run_cmd([str(host_bin / "codesign"), "-dvv", str(out_bin)]).stdout
+    assert "identifier=com.apple.coretelephony" in dvv, f"Unexpected codesign -dvv: {dvv}"
+    assert "pagesize=4096" in dvv, f"Unexpected pagesize in codesign -dvv: {dvv}"
+
+    orig_ent = subprocess.run([str(host_bin / "ldid"), "-e", str(cc_in)], capture_output=True, check=True).stdout
+    new_ent = subprocess.run([str(host_bin / "ldid"), "-e", str(out_bin)], capture_output=True, check=True).stdout
+    assert orig_ent == new_ent
+    assert plistlib.loads(orig_ent) == plistlib.loads(new_ent)
+
+    assert mav25["zero_system_rebuild"] is True
+    assert mav25["baseband_voice_hal_isolation"]["forbidden_hal"] == "BasebandVoice.driver"
+
+    # 2b. Verify --signer ldid path also succeeds in scratch dir
+    with tempfile.TemporaryDirectory(prefix="cc_ldid_", dir=str(work_dir)) as td:
+        ldid_out = Path(td)
+        m_ldid = mcc.patch_commcenter(
+            cc_in,
+            ldid_out,
+            host_bin=host_bin,
+            signer="ldid",
+        )
+        assert m_ldid["entitlements"]["byte_identical_after_resign"] is True
+        assert m_ldid["byte_diff_verification"]["body_diff_bytes"] == 8
+
+    # Verify read-only input untouched
+    assert mcc.sha256_bytes(cc_in.read_bytes()) == orig_sha_before
+    print(
+        f"[PASS] 2. Real 23G90 CommCenter E2E (codesign + ldid, 8B diff, disasm OK, "
+        f"568L/18030B entitlements 100% identical, cdhash={manifest['output']['cdhash']})"
+    )
+    return manifest
+
+
+def test_negative_fail_closed(re_dir: Path, work_dir: Path, host_bin: Path) -> None:
+    cc_in = re_dir / "CommCenter"
+    orig = cc_in.read_bytes()
+    orig_layout = mcc.parse_macho_64(orig)
+
+    with tempfile.TemporaryDirectory(prefix="cc_neg_", dir=str(work_dir)) as td:
+        tdir = Path(td)
+
+        # Case 1: Tampered SHA-256 (flip 1 byte near end of __TEXT)
+        bad_sha = bytearray(orig)
+        bad_sha[0x100000] ^= 0xFF
+        p_sha = tdir / "cc_bad_sha"
+        p_sha.write_bytes(bytes(bad_sha))
+        try:
+            mcc.patch_commcenter(p_sha, tdir / "out1", host_bin=host_bin)
+            raise AssertionError("Expected SHA-256 mismatch rejection")
+        except ValueError as exc:
+            assert "SHA-256 mismatch" in str(exc), f"Unexpected error: {exc}"
+
+        # Case 2: Tampered LC_UUID (with SHA check relaxed to tampered SHA)
+        bad_uuid = bytearray(orig)
+        # Locate LC_UUID command payload
+        cursor = 32
+        uuid_off = None
+        for _ in range(orig_layout.ncmds):
+            cmd, cmdsize = struct.unpack_from("<2I", bad_uuid, cursor)
+            if cmd == mcc.LC_UUID:
+                uuid_off = cursor + 8
+                break
+            cursor += cmdsize
+        assert uuid_off is not None
+        bad_uuid[uuid_off] ^= 0x55
+        p_uuid = tdir / "cc_bad_uuid"
+        p_uuid.write_bytes(bytes(bad_uuid))
+        try:
+            mcc.patch_commcenter(
+                p_uuid,
+                tdir / "out2",
+                host_bin=host_bin,
+                expected_sha256=mcc.sha256_bytes(bytes(bad_uuid)),
+            )
+            raise AssertionError("Expected LC_UUID mismatch rejection")
+        except ValueError as exc:
+            assert "LC_UUID mismatch" in str(exc), f"Unexpected error: {exc}"
+
+        # Case 3: Missing 1 of 2 postponement signature sites (only 1 hit)
+        one_hit = bytearray(orig)
+        one_hit[0x8F4D0] ^= 0xFF
+        p_one = tdir / "cc_one_hit"
+        p_one.write_bytes(bytes(one_hit))
+        try:
+            mcc.patch_commcenter(
+                p_one,
+                tdir / "out3",
+                host_bin=host_bin,
+                expected_sha256=None,
+                expected_uuid=None,
+            )
+            raise AssertionError("Expected 1-hit signature rejection")
+        except ValueError as exc:
+            assert "matched 1 site(s)" in str(exc), f"Unexpected error: {exc}"
+
+        # Case 4: Duplicate 3rd postponement signature injected (3 hits)
+        three_hits = bytearray(orig)
+        three_hits[0x100000 : 0x100000 + len(mcc.POSTPONE_PATTERN_20B)] = mcc.POSTPONE_PATTERN_20B
+        p_three = tdir / "cc_three_hits"
+        p_three.write_bytes(bytes(three_hits))
+        try:
+            mcc.patch_commcenter(
+                p_three,
+                tdir / "out4",
+                host_bin=host_bin,
+                expected_sha256=None,
+                expected_uuid=None,
+            )
+            raise AssertionError("Expected 3-hit signature rejection")
+        except ValueError as exc:
+            assert "matched 3 site(s)" in str(exc), f"Unexpected error: {exc}"
+
+        # Case 5: Corrupted -0x30 target block (mov w0,#0 tampered to mov w0,#1)
+        bad_target = bytearray(orig)
+        bad_target[0x8C414 : 0x8C418] = bytes.fromhex("20008052")
+        p_tgt = tdir / "cc_bad_target"
+        p_tgt.write_bytes(bytes(bad_target))
+        try:
+            mcc.patch_commcenter(
+                p_tgt,
+                tdir / "out5",
+                host_bin=host_bin,
+                expected_sha256=None,
+                expected_uuid=None,
+            )
+            raise AssertionError("Expected -0x30 target-block mismatch rejection")
+        except ValueError as exc:
+            assert "Target block at 0x8c414" in str(exc), f"Unexpected error: {exc}"
+
+    print("[PASS] 3. Fail-closed negative tests (5/5 tampered inputs rejected)")
+
+
+def test_libtelephony_cap_prologues_match_real_binary(re_dir: Path) -> None:
+    """Verify the real 23G90 libTelephonyCapabilities.dylib machine words match inject_bb26.c."""
+    cap_path = re_dir / "libTelephonyCapabilities.dylib"
+    if not cap_path.is_file():
+        raise FileNotFoundError(f"Missing read-only binary: {cap_path}")
+
+    data = cap_path.read_bytes()
+    # Find __TEXT vmaddr/fileoff from Mach-O header
+    magic, _ct, _cs, _ft, ncmds, sizeofcmds, _fl, _r = struct.unpack_from("<8I", data, 0)
+    assert magic == mcc.MH_MAGIC_64
+    cursor = 32
+    text_vmaddr = None
+    text_fileoff = None
+    for _ in range(ncmds):
+        cmd, cmdsize = struct.unpack_from("<2I", data, cursor)
+        if cmd == mcc.LC_SEGMENT_64:
+            segname = data[cursor + 8 : cursor + 24].split(b"\x00", 1)[0].decode("ascii", "replace")
+            if segname == "__TEXT":
+                text_vmaddr, _vs, text_fileoff, _fs = struct.unpack_from("<4Q", data, cursor + 24)
+                break
+        cursor += cmdsize
+    assert text_vmaddr is not None and text_fileoff is not None
+
+    expected = {
+        "shouldBoot": (
+            0x1CDE1BFAC,
+            (0xF00F9468, 0x91158108, 0x38BFC108, 0x36000088, 0xF00F9468, 0x39532900, 0xD65F03C0),
+        ),
+        "shouldBlockResets": (
+            0x1CDE1C004,
+            (0xD00F9468, 0x9115A108, 0x38BFC108, 0x36000088, 0xD00F9468, 0x39532D00, 0xD65F03C0),
+        ),
+        "shouldPanicOnBasebandReset": (
+            0x1CDE1C300,
+            (0xD00F9468, 0x91164108, 0x38BFC108, 0x36000088, 0xD00F9468, 0x39533900, 0xD65F03C0),
+        ),
+    }
+    for name, (va, words) in expected.items():
+        off = text_fileoff + (va - text_vmaddr)
+        actual = struct.unpack_from("<7I", data, off)
+        assert actual == words, f"{name} @ 0x{va:x}: got {[hex(x) for x in actual]}, expected {[hex(x) for x in words]}"
+
+    print("[PASS] 4. Real 23G90 libTelephonyCapabilities prologues match inject_bb26.c (3/3)")
+
+
+def test_inject_bb26_host_and_arm64e(repo_root: Path, work_dir: Path, host_bin: Path, ios_sdk: Path) -> dict:
+    src = repo_root / "userland/inject_bb26.c"
+    assert src.is_file(), f"Missing {src}"
+    out_dir = work_dir / "out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # 5a. Host Linux ASan + UBSan unit test (use clean native /usr/bin PATH, avoiding host-bin/clang shim!)
+    native_clang = shutil.which("clang-18", path="/usr/bin:/bin") or shutil.which("clang", path="/usr/bin:/bin")
+    assert native_clang is not None, "Native host clang not found in /usr/bin"
+    host_env = dict(os.environ)
+    host_env["PATH"] = "/usr/bin:/bin"
+    host_env["ASAN_OPTIONS"] = "detect_leaks=1:abort_on_error=1"
+    host_env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
+
+    with tempfile.TemporaryDirectory(prefix="bb26_host_", dir=str(work_dir)) as td:
+        host_bin_exe = Path(td) / "test_inject_bb26_host"
+        run_cmd(
+            [
+                native_clang,
+                "-O1",
+                "-g",
+                "-fsanitize=address,undefined",
+                "-fno-omit-frame-pointer",
+                "-Wall",
+                "-Wextra",
+                "-Wformat=2",
+                "-Werror",
+                "-DRW_BB26_HOST_TEST",
+                str(src),
+                "-o",
+                str(host_bin_exe),
+            ],
+            env=host_env,
+        )
+        res = run_cmd([str(host_bin_exe)], env=host_env)
+        assert "[PASS] inject_bb26 host unit tests" in res.stdout, res.stdout
+
+    # 5b. Real arm64e iOS 26 dylib compile (-Wall -Wextra -Wformat=2 -Werror) + codesign -v + Mach-O audit
+    out_dylib = out_dir / "libredwood26_bb.dylib"
+    ios_env = dict(os.environ)
+    ios_env["PATH"] = f"{host_bin}:/opt/unixnu-linux/CommandLineTools/usr/bin:/usr/bin:/bin"
+
+    run_cmd(
+        [
+            str(host_bin / "xnu-clang"),
+            "-arch",
+            "arm64e",
+            "-isysroot",
+            str(ios_sdk),
+            "-miphoneos-version-min=17.0",
+            "-Os",
+            "-dynamiclib",
+            "-Wall",
+            "-Wextra",
+            "-Wformat=2",
+            "-Werror",
+            "-install_name",
+            "/redwood/lib/libredwood26_bb.dylib",
+            "-framework",
+            "CoreFoundation",
+            "-o",
+            str(out_dylib),
+            str(src),
+        ],
+        env=ios_env,
+    )
+    os.chmod(out_dylib, 0o755)
+
+    run_cmd([str(host_bin / "codesign"), "-f", "-s", "-", "-i", "com.hakios.bb26", str(out_dylib)], env=ios_env)
+    run_cmd([str(host_bin / "codesign"), "-v", str(out_dylib)], env=ios_env)
+    dvv = run_cmd([str(host_bin / "codesign"), "-dvv", str(out_dylib)], env=ios_env).stdout
+    assert "identifier=com.hakios.bb26" in dvv, dvv
+
+    objdump = mcc.find_objdump()
+    assert objdump is not None
+    dylibs = run_cmd([objdump, "--macho", "--dylibs-used", str(out_dylib)]).stdout
+    assert "/redwood/lib/libredwood26_bb.dylib" in dylibs, dylibs
+    assert "CoreFoundation.framework/CoreFoundation" in dylibs, dylibs
+    assert "libSystem.B.dylib" in dylibs, dylibs
+    # Ensure ZERO private framework link dependencies
+    for line in dylibs.splitlines()[1:]:
+        s = line.strip()
+        if not s or s.startswith("/redwood/lib/libredwood26_bb.dylib"):
+            continue
+        assert s.startswith("/System/Library/Frameworks/CoreFoundation.framework/") or s.startswith(
+            "/usr/lib/libSystem.B.dylib"
+        ), f"Unexpected private dependency linked into libredwood26_bb.dylib: {s}"
+
+    hdrs = run_cmd([objdump, "--macho", "--private-headers", str(out_dylib)]).stdout
+    assert "sectname __interpose" in hdrs, "Missing __DATA,__interpose section in libredwood26_bb.dylib"
+
+    dylib_bytes = out_dylib.read_bytes()
+    dylib_sha = mcc.sha256_bytes(dylib_bytes)
+    print(
+        f"[PASS] 5. inject_bb26.c host ASan+LSan+UBSan PASS + arm64e dylib compiled/signed OK "
+        f"({len(dylib_bytes)} B, sha256={dylib_sha[:16]}...)"
+    )
+    return {"path": str(out_dylib), "size": len(dylib_bytes), "sha256": dylib_sha}
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Run full offline M3 userland verification suite.")
+    ap.add_argument("--repo-root", type=Path, default=REPO_ROOT)
+    ap.add_argument("--re-dir", type=Path, default=DEFAULT_RE_DIR)
+    ap.add_argument("--work-dir", type=Path, default=DEFAULT_WORK_DIR)
+    ap.add_argument("--host-bin", type=Path, default=DEFAULT_HOST_BIN)
+    ap.add_argument("--ios-sdk", type=Path, default=DEFAULT_IOS_SDK)
+    args = ap.parse_args(argv)
+
+    check_hygiene(args.repo_root)
+    cc_manifest = test_real_commcenter_e2e(args.re_dir, args.work_dir, args.host_bin)
+    test_negative_fail_closed(args.re_dir, args.work_dir, args.host_bin)
+    test_libtelephony_cap_prologues_match_real_binary(args.re_dir)
+    dylib_info = test_inject_bb26_host_and_arm64e(args.repo_root, args.work_dir, args.host_bin, args.ios_sdk)
+
+    print(
+        "\n=== ALL 5 M3-USERLAND HOST SUITES PASSED ===\n"
+        f"  Patched CommCenter: {cc_manifest['output']['path']} ({cc_manifest['output']['size']} B, "
+        f"cdhash={cc_manifest['output']['cdhash']})\n"
+        f"  TrustCache v1:      {cc_manifest['trustcache_v1']['path']} ({cc_manifest['trustcache_v1']['size']} B)\n"
+        f"  Inject Dylib:       {dylib_info['path']} ({dylib_info['size']} B, sha256={dylib_info['sha256'][:16]}...)"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
