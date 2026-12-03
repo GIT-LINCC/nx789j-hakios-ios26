@@ -1410,7 +1410,7 @@ goodix_poll(void)
  * the line low until read; polling only gpio_get(PIN_INT) misses most pulses between sleeps
  * and leaves fast taps/swipes waiting on fallback reads. Enable SM8750 TLMM raw status latching
  * (bit 4=raw_status, bits 3:2=2 neg edge, bit 1=1 polarity, bit 0=0 GIC IRQ off — matching
- * Linux pinctrl-sm8750.c and upstream iola1999 annibale_goodix.c) so every edge is captured in
+ * Linux pinctrl-sm8750.c and upstream Goodix Berlin-D reference) so every edge is captured in
  * GPIO_INTR_STATUS(PIN_INT) bit 0.
  */
 static bool int_latched;
@@ -1595,6 +1595,14 @@ micros_now(void)
 	return ns / 1000;
 }
 
+/* Pure idle fallback cadence: 100 ms when TLMM edge-latch is armed (6.25x fewer idle bitbang SPI reads,
+ * 0 ms added touch latency since first touch latches GPIO_INTR_STATUS immediately); 16 ms if unlatched. */
+static inline uint32_t
+nx789j_touch_idle_fallback_us(bool latched)
+{
+	return latched ? 100000u : 16000u;
+}
+
 static void
 nx789j_touch_thread(__unused void *parameter, __unused wait_result_t result)
 {
@@ -1645,8 +1653,9 @@ nx789j_touch_thread(__unused void *parameter, __unused wait_result_t result)
 
 		report_rate = ack ? "480 (ack)" : "240 (480 nack)";
 	}
-	say("ready (%ux%u -> fb %ux%u); poll %u us, fb 16/8 ms, latch=%u, rate %s Hz, sw %u\n",
-	    max_x, max_y, fb_w, fb_h, poll_us, int_latched ? 1U : 0U, report_rate, sram_table_switched ? 1U : 0U);
+	say("ready (%ux%u -> fb %ux%u); poll %u us, fb %u/8 ms, latch=%u, rate %s Hz, sw %u\n",
+	    max_x, max_y, fb_w, fb_h, poll_us, nx789j_touch_idle_fallback_us(int_latched) / 1000u,
+	    int_latched ? 1U : 0U, report_rate, sram_table_switched ? 1U : 0U);
 	last_stat_us = micros_now();
 
 	for (;;) {
@@ -1659,8 +1668,9 @@ nx789j_touch_thread(__unused void *parameter, __unused wait_result_t result)
 			sleep_us(50000u);
 			continue;
 		}
-		/* Wall-clock fallback: 16 ms when idle, 8 ms when touching (never stretched by sleep backoff). */
-		nx789j_touch_poll_tick(16000u, 8000u, &last_poll_us, &before, &reading, &reads, latency);
+		/* Wall-clock fallback: 100 ms idle when edge-latched (16 ms unlatched), 8 ms while touching. */
+		nx789j_touch_poll_tick(nx789j_touch_idle_fallback_us(int_latched), 8000u,
+		    &last_poll_us, &before, &reading, &reads, latency);
 		now_us = micros_now();
 		if (now_us >= last_stat_us + 30000000ULL) {
 			last_stat_us = now_us;

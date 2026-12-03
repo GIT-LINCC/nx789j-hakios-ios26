@@ -1388,9 +1388,17 @@ redwood_apple80211_ioctl(u_long command, void *data)
 		}
 		nxio_said++;
 	}
-	/* (a request that is repeated for ever is said a few hundred times; scan and join requests are always logged) */
-	if (said < 800 || important) {
-		if (said < 800) {
+	/* Suppress per-BSS SCAN_RESULT (11) console spam (~560 lines/boot; still counted in note()). */
+	if (!is_set && request->req_type == 11) {
+		static unsigned scanres_said;
+		if (scanres_said >= 10) {
+			return error;
+		}
+		scanres_said++;
+	}
+	/* (a request that is repeated for ever is capped at 120 lines; scan and join requests are always logged) */
+	if (said < 120 || important) {
+		if (said < 120) {
 			said++;
 		}
 		printf("apple80211: %s %s %d (%s), value %d, %u bytes%s: %s", who, is_set ? "sets" : "gets", request->req_type,

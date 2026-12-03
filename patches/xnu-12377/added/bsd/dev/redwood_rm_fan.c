@@ -44,6 +44,7 @@ extern void loader_log_putc(char c);
 extern bool hakios_soc_is_sm8750(void);
 extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
 extern int redwood_battery_temperature(void) __attribute__((weak));
+extern int hakios_dada_cpu_soc_temp_dc(void) __attribute__((weak));
 
 void redwood_rm_fan_init(void);
 void redwood_rm_fan_quiesce(void);
@@ -175,8 +176,9 @@ hw_dsb(void)
 #define FAN_PWM_PERIOD_NS       40000ULL        /* nx789j-stock.dts: pwms = <0x873 3 0x9c40> (25 kHz) */
 #define FAN_PWR_STABILIZE_MS    100u            /* stock soc_fan.ko fan_level_set: msleep(100) after en-gpio=1 */
 #define FAN_TACH_PULSES_PER_REV 3u              /* stock soc_fan.ko fan_speed_show: count * 40 / 500ms -> 3 ppr */
-#define FAN_TACH_WINDOW_MS      100u
+#define FAN_TACH_WINDOW_MS      40u             /* 40 ms window (~250 RPM step, 2.5x shorter than 100 ms) */
 #define FAN_TACH_SAMPLE_US      100u            /* 4.35x Nyquist oversampling at 23,000 RPM (1,150 Hz) */
+#define FAN_TACH_PERIOD_TICKS   10u             /* sample tach every 10 s while running (~0.4% vs 10% CPU) */
 
 /* ---- Pure LPG frequency & duty calculation (verbatim mainline leds-qcom-lpg.c) ------------------ */
 
@@ -385,6 +387,67 @@ fan_thermal_curve_duty(int mode, int temp_dc, int prev_duty)
 	return 0;
 }
 
+/*
+ * SoC TSENS junction thermal curve (pure integer, deci-Celsius, 4.0 C hysteresis):
+ * Reacts immediately to CPU/GPU load spikes minutes before battery temperature rises.
+ *   mode 1 (quiet): 68.0 C -> 40%, 76.0 C -> 70%, 82.0 C -> 100% (stop <= 64.0 C)
+ *   mode 2 (perf):  58.0 C -> 50%, 66.0 C -> 80%, 74.0 C -> 100% (stop <= 54.0 C)
+ * Invalid/unavailable readings (<= -20.0 C or > 130.0 C) fail safe to 0%.
+ */
+static inline int __attribute__((unused))
+fan_soc_thermal_curve_duty(int mode, int soc_dc, int prev_duty)
+{
+	int t_low, t_mid, t_high, d_low, d_mid, d_high;
+
+	if (mode != 1 && mode != 2) {
+		return 0;
+	}
+	if (soc_dc <= -200 || soc_dc > 1300) {
+		return 0;
+	}
+	if (mode == 1) {
+		t_low = 680; t_mid = 760; t_high = 820;
+		d_low = 40;  d_mid = 70;  d_high = 100;
+	} else {
+		t_low = 580; t_mid = 660; t_high = 740;
+		d_low = 50;  d_mid = 80;  d_high = 100;
+	}
+	if (soc_dc >= t_high) {
+		return d_high;
+	}
+	if (prev_duty >= d_high && soc_dc >= t_high - 40) {
+		return d_high;
+	}
+	if (soc_dc >= t_mid) {
+		return d_mid;
+	}
+	if (prev_duty >= d_mid && soc_dc >= t_mid - 40) {
+		return d_mid;
+	}
+	if (soc_dc >= t_low) {
+		return d_low;
+	}
+	if (prev_duty > 0 && soc_dc > t_low - 40) {
+		return d_low;
+	}
+	return 0;
+}
+
+static inline int __attribute__((unused))
+fan_dual_thermal_curve_duty(int mode, int batt_dc, int soc_dc, int *batt_duty_io, int *soc_duty_io)
+{
+	int bd = fan_thermal_curve_duty(mode, batt_dc, batt_duty_io != NULL ? *batt_duty_io : 0);
+	int sd = fan_soc_thermal_curve_duty(mode, soc_dc, soc_duty_io != NULL ? *soc_duty_io : 0);
+
+	if (batt_duty_io != NULL) {
+		*batt_duty_io = bd;
+	}
+	if (soc_duty_io != NULL) {
+		*soc_duty_io = sd;
+	}
+	return (sd > bd) ? sd : bd;
+}
+
 /* ---- Driver state & SPMI safety helpers ---------------------------------------------------------- */
 
 struct fan_periph {
@@ -426,16 +489,22 @@ static volatile bool     g_cfg_dirty;
 static volatile int      g_target_duty;         /* user requested 0..100, DEFAULT 0 (OFF) */
 static volatile int      g_auto_mode;           /* 0=manual/off (DEFAULT), 1=quiet curve, 2=perf curve */
 static volatile int      g_auto_duty;           /* last computed thermal-curve duty 0..100 */
+static volatile int      g_auto_batt_duty;      /* independent battery hysteresis state */
+static volatile int      g_auto_soc_duty;       /* independent SoC TSENS hysteresis state */
 static volatile int      g_last_batt_dc = -2730;
+static volatile int      g_last_soc_dc = -2730;
 static volatile int      g_active_duty;         /* currently applied 0..100 */
 static volatile int      g_max_duty = 100;
 static volatile int      g_pwm_invert = 1;      /* stock DTS fan_pwm output-high -> 0x190:0x44=0x82 active-low! */
 static volatile uint16_t g_last_pwm_val;
 static volatile uint32_t g_rpm;
 static volatile uint32_t g_last_pulses;
+static volatile uint64_t g_last_tach_ns;
 static volatile uint32_t g_starts;
 static volatile uint32_t g_stops;
 static volatile uint32_t g_spmi_errors;
+static int               fan_wake_chan;
+static volatile bool     g_wake_pending;
 
 static inline void
 spmi_lock_if_live(void)
@@ -473,6 +542,36 @@ wait_ms(uint32_t ms)
 	} else {
 		delay_for_interval(ms, NSEC_PER_MSEC);
 	}
+}
+
+static void
+fan_signal_worker(void)
+{
+	if (g_leaving) {
+		return;
+	}
+	lck_mtx_lock(&fan_lock);
+	g_wake_pending = true;
+	wakeup(&fan_wake_chan);
+	lck_mtx_unlock(&fan_lock);
+}
+
+static void
+fan_wait_interruptible(uint32_t ms)
+{
+	struct timespec ts;
+
+	if (g_leaving) {
+		return;
+	}
+	ts.tv_sec = (time_t)(ms / 1000u);
+	ts.tv_nsec = (long)((ms % 1000u) * NSEC_PER_MSEC);
+	lck_mtx_lock(&fan_lock);
+	if (!g_wake_pending && !g_leaving) {
+		(void)msleep(&fan_wake_chan, &fan_lock, PZERO, "rm-fan-wait", &ts);
+	}
+	g_wake_pending = false;
+	lck_mtx_unlock(&fan_lock);
 }
 
 static bool
@@ -870,6 +969,11 @@ fan_sample_tach_rpm(uint32_t *pulses_out)
 	if (pulses_out != NULL) {
 		*pulses_out = edges;
 	}
+	{
+		uint64_t now_ns = 0;
+		absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
+		g_last_tach_ns = now_ns;
+	}
 	return fan_tach_calc_rpm(edges, FAN_TACH_WINDOW_MS);
 }
 
@@ -989,6 +1093,9 @@ fan_thread(__unused void *param, __unused wait_result_t result)
 		}
 		if (auto_mode > 0) {
 			int temp_dc = -2730;
+			int soc_dc = (hakios_dada_cpu_soc_temp_dc != NULL) ? hakios_dada_cpu_soc_temp_dc() : -2730;
+			int bd = g_auto_batt_duty;
+			int sd = g_auto_soc_duty;
 			struct hakios_battmgr_telem telem;
 
 			hakios_battmgr_telemetry(&telem);
@@ -1001,7 +1108,13 @@ fan_thread(__unused void *param, __unused wait_result_t result)
 				}
 			}
 			g_last_batt_dc = temp_dc;
-			auto_duty = fan_thermal_curve_duty(auto_mode, temp_dc, g_auto_duty);
+			g_last_soc_dc = soc_dc;
+			auto_duty = fan_dual_thermal_curve_duty(auto_mode, temp_dc, soc_dc, &bd, &sd);
+			g_auto_batt_duty = bd;
+			g_auto_soc_duty = sd;
+		} else {
+			g_auto_batt_duty = 0;
+			g_auto_soc_duty = 0;
 		}
 		g_auto_duty = auto_duty;
 		want = (auto_duty > manual) ? auto_duty : manual;
@@ -1022,16 +1135,18 @@ fan_thread(__unused void *param, __unused wait_result_t result)
 		lck_mtx_unlock(&fan_lock);
 
 		if (g_running && !g_leaving) {
-			if ((tach_div % 4u) == 0) {
+			/* Sample once after spin-up (tick 2), then every 10 s (~0.4% CPU vs 10% prior). */
+			if (tach_div == 2u || (tach_div >= FAN_TACH_PERIOD_TICKS && (tach_div % FAN_TACH_PERIOD_TICKS) == 0u)) {
 				uint32_t pulses = 0;
 				g_rpm = fan_sample_tach_rpm(&pulses);
 				g_last_pulses = pulses;
 			}
 			tach_div++;
-			wait_ms(250u);
+			fan_wait_interruptible(1000u);
 		} else {
 			tach_div = 0;
-			wait_ms(250u);
+			/* Idle OFF & auto==0: 10s deep sleep (0.1 Hz vs 4 Hz; instant wake on sysctl). */
+			fan_wait_interruptible((auto_mode > 0 || manual > 0) ? 1000u : 10000u);
 		}
 	}
 	thread_terminate(current_thread());
@@ -1059,6 +1174,7 @@ sysctl_nx789j_fan_duty(__unused struct sysctl_oid *oidp, __unused void *arg1, __
 		return EIO;
 	}
 	g_target_duty = val;
+	fan_signal_worker();
 	return 0;
 }
 
@@ -1087,7 +1203,10 @@ sysctl_nx789j_fan_auto(__unused struct sysctl_oid *oidp, __unused void *arg1, __
 	g_auto_mode = val;
 	if (val == 0) {
 		g_auto_duty = 0;
+		g_auto_batt_duty = 0;
+		g_auto_soc_duty = 0;
 	}
+	fan_signal_worker();
 	return 0;
 }
 
@@ -1110,6 +1229,7 @@ sysctl_nx789j_fan_invert(__unused struct sysctl_oid *oidp, __unused void *arg1, 
 	if (val != g_pwm_invert) {
 		g_pwm_invert = val;
 		g_cfg_dirty = true;
+		fan_signal_worker();
 	}
 	return 0;
 }
@@ -1121,13 +1241,27 @@ static int
 sysctl_nx789j_fan_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
     struct sysctl_req *req)
 {
-	char buf[384];
+	char buf[448];
 	uint32_t cfg210 = g_tlmm ? mmio_rd(g_tlmm + TLMM_CFG(TLMM_GPIO_FAN_PWR)) : 0u;
 	uint32_t io210 = g_tlmm ? mmio_rd(g_tlmm + TLMM_IO(TLMM_GPIO_FAN_PWR)) : 0u;
 	uint32_t cfg183 = g_tlmm ? mmio_rd(g_tlmm + TLMM_CFG(TLMM_GPIO_FAN_HALL)) : 0u;
 	uint32_t io183 = g_tlmm ? mmio_rd(g_tlmm + TLMM_IO(TLMM_GPIO_FAN_HALL)) : 0u;
 	int batt_c = (redwood_battery_temperature != NULL) ? redwood_battery_temperature() : -1;
 	int batt_dc = g_last_batt_dc;
+	int soc_dc = (hakios_dada_cpu_soc_temp_dc != NULL) ? hakios_dada_cpu_soc_temp_dc() : g_last_soc_dc;
+	if (g_running && !g_leaving) {
+		uint64_t now_ns = 0;
+		absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
+		if (now_ns < g_last_tach_ns || now_ns - g_last_tach_ns >= NSEC_PER_SEC) {
+			lck_mtx_lock(&fan_lock);
+			if (g_running && !g_leaving) {
+				uint32_t pulses = 0;
+				g_rpm = fan_sample_tach_rpm(&pulses);
+				g_last_pulses = pulses;
+			}
+			lck_mtx_unlock(&fan_lock);
+		}
+	}
 	if (batt_dc <= -2000) {
 		struct hakios_battmgr_telem telem;
 		hakios_battmgr_telemetry(&telem);
@@ -1140,7 +1274,7 @@ sysctl_nx789j_fan_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	int len = snprintf(buf, sizeof(buf),
 	    "ready=%u broken=%u duty=%d target=%d auto=%d auto_duty=%d running=%u dark_pause=%u rpm=%u pulses=%u "
 	    "starts=%u stops=%u c210=%#x g210=%u/%u c183=%#x g183=%u inv=%d pwm190=a%u/o%u/t%02x/s%02x "
-	    "lpg1eb=a%u/o%u/t%02x/s%02x/val%u/%u batt_c=%d batt_dc=%d err=%u",
+	    "lpg1eb=a%u/o%u/t%02x/s%02x/val%u/%u batt_c=%d batt_dc=%d soc_dc=%d err=%u",
 	    g_ready ? 1u : 0u, g_broken ? 1u : 0u, g_active_duty, g_target_duty,
 	    g_auto_mode, g_auto_duty,
 	    g_running ? 1u : 0u, g_paused_dark ? 1u : 0u, g_rpm, g_last_pulses,
@@ -1150,7 +1284,7 @@ sysctl_nx789j_fan_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	    (unsigned)g_lpg.apid, (unsigned)g_lpg.owner,
 	    (unsigned)g_lpg.type, (unsigned)g_lpg.subtype,
 	    (unsigned)g_last_pwm_val, (unsigned)g_lpg_cfg.pwm_max,
-	    batt_c, batt_dc, g_spmi_errors);
+	    batt_c, batt_dc, soc_dc, g_spmi_errors);
 
 	if (len < 0) {
 		return EINVAL;
@@ -1186,9 +1320,12 @@ void
 redwood_rm_fan_quiesce(void)
 {
 	g_leaving = true;
+	g_wake_pending = true;
 	g_target_duty = 0;
 	g_auto_mode = 0;
 	g_auto_duty = 0;
+	g_auto_batt_duty = 0;
+	g_auto_soc_duty = 0;
 	if (g_running || g_active_duty > 0) {
 		(void)fan_apply_lpg(false, 0u);
 		(void)fan_apply_gpio9(false, false);

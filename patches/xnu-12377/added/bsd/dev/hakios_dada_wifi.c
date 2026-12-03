@@ -3029,30 +3029,65 @@ ol_cpr(const char *line)
 	}
 }
 
+/* ---- Pure Wi-Fi log noise filter (host-testable) ---- */
+static inline bool
+wifi_log_is_chatter(const char *line, bool verbose)
+{
+	/* the lines that come by the dozen and say nothing a run needs: past ~1.4 MB the loader's live log no longer
+	 * comes back at all (runs wifi15, wifi18: only the loader's own 32 KB) */
+	static const char *const always_chatter[] = {
+		"target_reg ", "bdf download req fixed addr", "bdf download request remaining",
+		"qrtr: data from", "ext irq:", "rx ce pipe ", "WMI chan scan list chan[", "mac channel [",
+		"event mgmt rx", "mgmt rx event status"
+	};
+	/* High-frequency scan/WMI chatter (~2,500+ lines / 4 min in bb-m1); re-enable with dadawifi_verbose=1. */
+	static const char *const quiet_chatter[] = {
+		"scan event foreign channel", "chan info vdev_id", "WMI set sta ps",
+		"WMI vdev id", "Assign MSI to user:", "dp_htt tcl bank_id",
+		"mac init link arvif", "mac link ID", "mac vdev create", "WMI vdev create",
+		"WMI vdev set psmode", "mac scan started", "mac start 11d scan",
+		"send 11d scan start", "mac scan completed"
+	};
+
+	for (size_t k = 0; k < sizeof(always_chatter) / sizeof(always_chatter[0]); k++) {
+		if (has(line, always_chatter[k])) {
+			return true;
+		}
+	}
+	if (!verbose) {
+		for (size_t k = 0; k < sizeof(quiet_chatter) / sizeof(quiet_chatter[0]); k++) {
+			if (has(line, quiet_chatter[k])) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+/* ---- End Wi-Fi log noise filter ---- */
+
 static void
 plat_log(int level __unused, const char *line)
 {
 	static int32_t trace = -1;
+	static int32_t verbose = -1;
 
-	/* the lines that come by the dozen and say nothing a run needs: past ~1.4 MB the loader's live log no longer
-	 * comes back at all (runs wifi15, wifi18: only the loader's own 32 KB) */
-	static const char *const chatter[] = { "target_reg ", "bdf download req fixed addr", "bdf download request remaining",
-		"qrtr: data from", "ext irq:", "rx ce pipe ", "WMI chan scan list chan[", "mac channel [",
-		"event mgmt rx", "mgmt rx event status" };
-
-	for (size_t k = 0; k < sizeof(chatter) / sizeof(chatter[0]); k++) {
-		if (has(line, chatter[k])) {
-			return;
+	if (verbose < 0 && !PE_parse_boot_argn("dadawifi_verbose", &verbose, sizeof(verbose))) {
+		verbose = 0;
+	}
+	if (trace < 0 && !PE_parse_boot_argn("dadawifi_link", &trace, sizeof(trace))) {
+		trace = 0;
+	}
+	if (wifi_log_is_chatter(line, verbose > 0)) {
+		if (trace > 0) {
+			link_state(line);
 		}
+		return;
 	}
 	redwood_tl("dwifi/ath12k: %s\n", line);
 	trail_keep(line);
 	ol_cpr(line);
 	if (rddm_at == 0 && has(line, "MHI_CB_EE_RDDM")) {
 		rddm_at = now_ms();
-	}
-	if (trace < 0 && !PE_parse_boot_argn("dadawifi_link", &trace, sizeof(trace))) {
-		trace = 0;
 	}
 	if (trace > 0) {
 		link_state(line);

@@ -58,6 +58,7 @@ void hakios_dada_panel_register_fb(uint8_t * fb, uint32_t row_bytes);
 void hakios_dada_panel_shutdown_blank(uint8_t * fb, uint32_t row_bytes, bool allow_sleep);
 void hakios_dada_panel_poweroff(uint8_t * fb, uint32_t row_bytes);
 uint64_t kvtophys(vm_offset_t va);
+kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void * parameter, integer_t priority, thread_t * new_thread);
 }
 /* hakios: once user space owns the console the kernel's IOLog reaches no log we can read: say it in the loader's */
 #define IOLog(...) redwood_tl(__VA_ARGS__)
@@ -595,7 +596,8 @@ IOMobileFramebuffer::start(IOService * provider)
 	}
 	fLock = IOLockAlloc();
 	fSwapLock = IOLockAlloc();
-	if (kernel_thread_start(&IOMobileFramebuffer::presenterMain, this, &thread) != KERN_SUCCESS) {
+	/* Elevate scanout presenter & helpers above normal kernel(81)/user(31..63), strictly below touch(92). */
+	if (kernel_thread_start_priority(&IOMobileFramebuffer::presenterMain, this, 85, &thread) != KERN_SUCCESS) {
 		IOLog("MiniIOMobileFramebuffer: no thread to put frames on the panel with\n");
 		return false;
 	}
@@ -604,7 +606,7 @@ IOMobileFramebuffer::start(IOService * provider)
 	fThreads = gThreads >= 1 && gThreads <= 8 ? gThreads : 1;
 	fHelperLock = IOLockAlloc();
 	for (unsigned i = 0; i + 1 < fThreads; i++) {
-		if (kernel_thread_start(&IOMobileFramebuffer::helperMain, this, &thread) != KERN_SUCCESS) {
+		if (kernel_thread_start_priority(&IOMobileFramebuffer::helperMain, this, 85, &thread) != KERN_SUCCESS) {
 			fThreads = i + 1;
 			break;
 		}
@@ -889,6 +891,47 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 	}
 }
 
+/* ---- Pure non-temporal scanout streaming copy (FP_ARITH=0, zero L1/L2 cache pollution) ---- */
+static inline void
+scanoutStreamCopy(uint8_t * dst, const uint8_t * src, size_t len)
+{
+#if defined(__aarch64__)
+	if (len >= 64u && ((((uintptr_t) dst) | ((uintptr_t) src)) & 15u) == 0u) {
+		size_t n = len & ~(size_t) 63u;
+		const uint8_t * s = src;
+		uint8_t * d = dst;
+
+		while (n != 0u) {
+			uint64_t r0, r1, r2, r3, r4, r5, r6, r7;
+			__asm__ volatile (
+				"ldnp %0, %1, [%8]\n\t"
+				"ldnp %2, %3, [%8, #16]\n\t"
+				"ldnp %4, %5, [%8, #32]\n\t"
+				"ldnp %6, %7, [%8, #48]\n\t"
+				"stnp %0, %1, [%9]\n\t"
+				"stnp %2, %3, [%9, #16]\n\t"
+				"stnp %4, %5, [%9, #32]\n\t"
+				"stnp %6, %7, [%9, #48]"
+				: "=&r" (r0), "=&r" (r1), "=&r" (r2), "=&r" (r3),
+				  "=&r" (r4), "=&r" (r5), "=&r" (r6), "=&r" (r7)
+				: "r" (s), "r" (d)
+				: "memory"
+			);
+			s += 64;
+			d += 64;
+			n -= 64;
+		}
+		size_t rem = len & 63u;
+		if (rem != 0u) {
+			memcpy(d, s, rem);
+		}
+		return;
+	}
+#endif
+	memcpy(dst, src, len);
+}
+/* ---- End scanoutStreamCopy ---- */
+
 static void
 scanoutSlice(const uint8_t * src, uint8_t * dst, uint32_t totalBytes, unsigned share, unsigned threads)
 {
@@ -908,7 +951,7 @@ scanoutSlice(const uint8_t * src, uint8_t * dst, uint32_t totalBytes, unsigned s
 		__asm__ volatile ("dc civac, %0" : : "r" (line) : "memory");
 	}
 	__asm__ volatile ("dsb sy" ::: "memory");
-	memcpy(dst + off0, s0, len);
+	scanoutStreamCopy(dst + off0, s0, len);
 }
 
 /* A helper of the scaling (fb_threads): waits for rows to do, does them, says so. */

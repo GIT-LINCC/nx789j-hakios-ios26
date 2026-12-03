@@ -1,0 +1,21 @@
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -615,6 +615,18 @@
+ 		__builtin_arm_dsb(DSB_SY);
+ #if HAS_RETENTION_STATE
+ 		arm64_retention_wfi();
++#elif defined(GENERIC_PSCI_SMP)
++		{
++			extern bool psci_smp_idle(uint64_t rem_ns);
++			uint64_t now_t = mach_absolute_time();
++			uint64_t rem_ns = 0;
++			if (cpu_data_ptr->rtcPop > now_t) {
++				absolutetime_to_nanoseconds(cpu_data_ptr->rtcPop - now_t, &rem_ns);
++			}
++			if (!psci_smp_idle(rem_ns)) {
++				__builtin_arm_wfi();
++			}
++		}
+ #else
+ 		__builtin_arm_wfi();
+ #endif

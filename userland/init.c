@@ -2345,6 +2345,12 @@ configure_vnodes(void)
 	}
 }
 
+static int
+init_selftest_enabled(const char *arg)
+{
+	return arg != NULL && strcmp(arg, "1") == 0;
+}
+
 int
 main(int argc, char **argv, char **envp)
 {
@@ -2395,17 +2401,21 @@ main(int argc, char **argv, char **envp)
 	mount_writable();
 	restore_var();
 	sync_gpu_build_icon_cache();
-	test_files();
-	test_writable();
-	if (var_hfs_active) {
-		rw_rm_rf("/tmp/t", 0);
-		mini_sync();
+	if (init_selftest_enabled(boot_arg("init_selftest"))) {
+		test_files();
+		test_writable();
+		if (var_hfs_active) {
+			rw_rm_rf("/tmp/t", 0);
+			mini_sync();
+		}
+		test_memory();
+		test_processes();
+		test_dynamic();
+		test_devices();
+		test_time();
+	} else {
+		printf("init: fast boot (skipping bring-up self-tests; pass init_selftest=1 to run)\n");
 	}
-	test_memory();
-	test_processes();
-	test_dynamic();
-	test_devices();
-	test_time();
 	{
 		static const struct {
 			const char *rel;

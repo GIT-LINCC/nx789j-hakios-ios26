@@ -76,6 +76,7 @@ psci_smp_boot_cpu(void)
 
 static uint32_t psci_idle_mode;
 static bool     psci_idle_supported;
+static bool     psci_smp_init_done;
 static volatile uint32_t psci_c4_disabled, psci_cl5_disabled;
 static volatile uint64_t psci_c4_ok, psci_cl5_ok, psci_idle_errs;
 static volatile int64_t  psci_idle_last_err;
@@ -153,6 +154,11 @@ psci_smp_init(void)
 	void const *prop;
 	unsigned int size;
 
+	if (psci_smp_init_done) {
+		return;
+	}
+	psci_smp_init_done = true;
+
 	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) == kSuccess &&
 	    SecureDTGetProperty(chosen, "psci-method", &prop, &size) == kSuccess &&
 	    size >= 3 && strncmp((const char *)prop, "hvc", 3) == 0) {
@@ -170,17 +176,23 @@ psci_smp_init(void)
 		snprintf(line, sizeof(line), "hakios: psci_smp_init: secondary-entry %s, size %u, 0x%llx\n",
 		    found ? "found" : "not found", found ? size : 0, psci_smp_loader_entry);
 		loader_log_line(line);
-		static bool psci_osi_tried;
 		(void)PE_parse_boot_argn("psci_idle", &psci_idle_mode, sizeof(psci_idle_mode));
 		int64_t feat = psci_call(PSCI_FEATURES, PSCI_CPU_SUSPEND, 0, 0);
 		psci_idle_supported = (feat >= 0);
 		int64_t osi_rc = -1;
-		if (!psci_osi_tried && psci_smp_started == 0 && psci_idle_mode >= 2u && feat >= 0 && (feat & 1)) {
-			psci_osi_tried = true;
+		if (psci_smp_started == 0 && psci_idle_mode >= 2u && feat >= 0 && (feat & 1)) {
 			osi_rc = psci_call(PSCI_SET_SUSPEND_MODE, 1, 0, 0);
 		}
-		snprintf(line, sizeof(line), "hakios: psci_smp_init: CPU_SUSPEND feat=%lld (%#llx) psci_idle=%u osi=%lld\n",
-		    feat, (unsigned long long)feat, psci_idle_mode, osi_rc);
+		/*
+		 * SM8750 denies OS-initiated mode (-3) while physical core 0 stays ON for loader return;
+		 * pre-disable cluster CL5 up front so psci_smp_idle() never wastes a doomed SMC trap.
+		 */
+		if (psci_idle_mode >= 2u && osi_rc != 0) {
+			os_atomic_store(&psci_cl5_disabled, 1u, release);
+		}
+		snprintf(line, sizeof(line), "hakios: psci_smp_init: CPU_SUSPEND feat=%lld (%#llx) psci_idle=%u osi=%lld cl5=%u\n",
+		    feat, (unsigned long long)feat, psci_idle_mode, osi_rc,
+		    os_atomic_load(&psci_cl5_disabled, relaxed) ? 0u : 1u);
 		loader_log_line(line);
 	}
 }
@@ -266,11 +278,9 @@ psci_smp_start_cpu(int cpu)
 	uint64_t entry = ml_static_vtop((vm_offset_t)&LowResetVectorBase);
 	uint64_t now, deadline;
 	int64_t status;
-	static bool psci_smp_init_done;
 
-	/* (psci_smp_init() is not on every way here: read /chosen once, whoever starts the first core) */
+	/* (psci_smp_init() is guarded globally so /chosen and PSCI features are probed exactly once) */
 	if (!psci_smp_init_done) {
-		psci_smp_init_done = true;
 		psci_smp_init();
 	}
 

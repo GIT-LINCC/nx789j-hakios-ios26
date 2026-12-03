@@ -21,6 +21,8 @@
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
+#include <sys/errno.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 
 #define say(...) redwood_tl("dcpu: " __VA_ARGS__)
@@ -68,6 +70,7 @@ scmi(uint32_t proto, uint32_t msg, const uint32_t *in, uint32_t nin, uint32_t *o
 		if (mach_absolute_time() > deadline) {
 			return -1;
 		}
+		__builtin_arm_yield();
 	}
 	t = (++token) & 0x3ff;
 	wr(shmem + 4, 0);
@@ -93,6 +96,7 @@ scmi(uint32_t proto, uint32_t msg, const uint32_t *in, uint32_t nin, uint32_t *o
 		if (mach_absolute_time() > deadline) {
 			return -2;
 		}
+		__builtin_arm_yield();
 	}
 	len = rd(shmem + 0x14);
 	words = len >= 4 ? (len - 4) / 4 : 0;
@@ -465,10 +469,100 @@ clock_on(int cpu)
 }
 
 static struct {
-	uint32_t levels, sustained_khz, top_sustained, now;
+	uint32_t levels, sustained_khz, hw_sustained, top_sustained, now;
 	uint32_t khz[64];
 } dom[4];
 static uint32_t domains;
+
+/* Runtime CPU performance profile & telemetry (0 B cmdline growth; default profile 0 = balanced). */
+static volatile int      g_cpu_profile;            /* 0=balanced(2.4G), 1=perf(3.07/3.53G), 2=gaming(3.53/4.09G) */
+static volatile uint32_t g_cpu_max_khz_override;   /* 0=profile default, else explicit Perf cap in kHz */
+static volatile uint32_t g_prime_max_khz_override; /* 0=profile default, else explicit Prime cap in kHz */
+static volatile uint32_t g_cpu_cfg_gen;
+static volatile int32_t  g_soc_temp_dc = -2730;    /* hottest SoC TSENS in deci-C, -2730 until ready */
+static volatile int32_t  g_gpu_temp_dc = -2730;
+static volatile uint32_t g_stat_perf_khz, g_stat_perf_cap_khz, g_stat_perf_busy;
+static volatile uint32_t g_stat_prime_khz, g_stat_prime_cap_khz, g_stat_prime_busy;
+static volatile uint32_t g_stat_gpu_mhz, g_stat_gpu_cap_mhz, g_stat_gpu_busy;
+static volatile uint32_t g_stat_ddr_ib;
+static volatile bool     g_gov_running;
+
+int hakios_dada_cpu_soc_temp_dc(void);
+
+int
+hakios_dada_cpu_soc_temp_dc(void)
+{
+	return (int)g_soc_temp_dc;
+}
+
+/* ---- Pure CPU profile & ceiling calculation (host-testable, FP_ARITH=0) ------------------------- */
+
+struct dada_cpu_profile_cfg {
+	uint32_t perf_max_khz;
+	uint32_t prime_max_khz;
+	int32_t  cpu_hot_dc;
+	int32_t  cpu_cool_dc;
+	int32_t  cpu_too_hot_dc;
+};
+
+static void
+dada_cpu_profile_params(int profile, uint32_t boot_max_khz, uint32_t override_perf_khz,
+    uint32_t override_prime_khz, int32_t base_hot_dc, int32_t base_cool_dc,
+    int32_t base_too_hot_dc, bool split_therm, struct dada_cpu_profile_cfg *out)
+{
+	int32_t def_hot = split_therm ? (base_hot_dc + 100) : base_hot_dc;
+	int32_t def_cool = split_therm ? (base_cool_dc + 100) : base_cool_dc;
+	int32_t def_too = split_therm ? (base_too_hot_dc + 100) : base_too_hot_dc;
+
+	if (profile == 2) {
+		/* Gaming / active-cooled sustained ceiling (pairs with RedMagic fan; 18 C under SM8750 DT 120 C) */
+		out->perf_max_khz = 3532800u;
+		out->prime_max_khz = 4089600u;
+		out->cpu_hot_dc = MAX(def_hot, 950);
+		out->cpu_cool_dc = MAX(def_cool, 870);
+		out->cpu_too_hot_dc = MAX(def_too, 1020);
+	} else if (profile == 1) {
+		/* Performance ceiling (snappy UI / heavy apps) */
+		out->perf_max_khz = 3072000u;
+		out->prime_max_khz = 3532800u;
+		out->cpu_hot_dc = MAX(def_hot, 900);
+		out->cpu_cool_dc = MAX(def_cool, 830);
+		out->cpu_too_hot_dc = MAX(def_too, 980);
+	} else {
+		/* Balanced (default): 100% preserves existing boot_max_khz & thermal envelope */
+		out->perf_max_khz = boot_max_khz;
+		out->prime_max_khz = boot_max_khz;
+		out->cpu_hot_dc = def_hot;
+		out->cpu_cool_dc = def_cool;
+		out->cpu_too_hot_dc = def_too;
+	}
+	if (override_perf_khz != 0u) {
+		out->perf_max_khz = override_perf_khz;
+	}
+	if (override_prime_khz != 0u) {
+		out->prime_max_khz = override_prime_khz;
+	}
+}
+
+static uint32_t
+dada_cpu_level_for_max_khz(const uint32_t *khz, uint32_t levels, uint32_t hw_sustained, uint32_t max_khz)
+{
+	uint32_t top;
+
+	if (levels == 0u) {
+		return 0u;
+	}
+	top = hw_sustained < levels ? hw_sustained : (levels - 1u);
+	if (max_khz == 0u) {
+		return top;
+	}
+	while (top > 0u && khz[top] > max_khz) {
+		top--;
+	}
+	return top;
+}
+
+/* ---- End pure CPU profile calculation ----------------------------------------------------------- */
 
 static void
 clocks(const char *when)
@@ -483,22 +577,33 @@ clocks(const char *when)
 	say("%s: MHz (dependent adds, about the clock):%s\n", when, line);
 }
 
+extern uint32_t hakios_dada_gpu_speeds(uint32_t *mhz, uint32_t max);
 static void governor_thread(void *arg, wait_result_t w);
 
 static void
 cpu_thread(void *arg, wait_result_t w __unused)
 {
 	uint32_t stage = (uint32_t)(uintptr_t)arg, out[64], n = 0, in[3], version;
+	uint32_t boot_delay_ms = 3000u, boot_log = 0u;
 	int r;
 
-	delay_for_interval(15000, NSEC_PER_MSEC);
+	(void)PE_parse_boot_argn("dadacpu_delay", &boot_delay_ms, sizeof(boot_delay_ms));
+	if (boot_delay_ms > 30000u) {
+		boot_delay_ms = 30000u;
+	}
+	(void)PE_parse_boot_argn("dadacpu_log", &boot_log, sizeof(boot_log));
+	if (boot_delay_ms > 0u) {
+		delay_for_interval(boot_delay_ms, NSEC_PER_MSEC);
+	}
 	mbox = ml_io_map(CPUCP_TX_PHYS, 0x1000);
 	shmem = ml_io_map(SCMI_SHMEM_PHYS, 0x1000);
 	if (stage == 0) {
 		memlat_start();                                 /* (dadamemlat=1 alone: memlat and nothing else) */
 		return;
 	}
-	clocks("as the boot left them");
+	if (stage == 1 || boot_log != 0u) {
+		clocks("as the boot left them");
+	}
 	r = scmi(SCMI_PERF, 0, NULL, 0, out, 64, &n);
 	if (r || n < 2) {
 		say("SCMI performance protocol: no answer (%d, %u words; channel status %#x)\n", r, n, rd(shmem + 4));
@@ -544,6 +649,7 @@ cpu_thread(void *arg, wait_result_t w __unused)
 				dom[d].top_sustained = l;
 			}
 		}
+		dom[d].hw_sustained = dom[d].top_sustained;
 		in[0] = d;
 		r = scmi(SCMI_PERF, 8, in, 1, out, 64, &n);
 		dom[d].now = (!r && n > 1) ? out[1] : ~0u;
@@ -576,8 +682,10 @@ cpu_thread(void *arg, wait_result_t w __unused)
 		say("domain %u asked for level %u (%u kHz): %d/%d, level now %d\n", d, dom[d].top_sustained,
 		    dom[d].khz[dom[d].top_sustained], r, (int)out[0], (int)out[5]);
 	}
-	delay_for_interval(50, NSEC_PER_MSEC);
-	clocks("at the sustained levels");
+	if (stage == 1 || boot_log != 0u) {
+		delay_for_interval(50, NSEC_PER_MSEC);
+		clocks("at the sustained levels");
+	}
 	/*
 	 * The memory's bandwidth: nobody votes for it while this kernel runs (the GPU's own bus table has a single
 	 * "off" level), so DDR stays at its floor and every full-screen pass of the compositor is held up by it --
@@ -603,6 +711,11 @@ cpu_thread(void *arg, wait_result_t w __unused)
 		}
 	}
 	if (stage >= 3) {
+		/* Ensure GPU speed table is published before entering governor (when waking early at 3s). */
+		uint32_t probe_mhz[16];
+		for (unsigned wait_i = 0; wait_i < 60u && hakios_dada_gpu_speeds(probe_mhz, 16) == 0u; wait_i++) {
+			delay_for_interval(200, NSEC_PER_MSEC);
+		}
 		governor_thread(NULL, THREAD_AWAKENED);         /* (this thread becomes the governor) */
 	}
 }
@@ -820,15 +933,20 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 		idle_was[c] = hakios_cpu_idle_mach((int)c);
 	}
 	/* frequency ceilings, for heat: every CPU domain at most dadacpu_khz (0: none), the GPU at most dadagpu_mhz */
+	uint32_t boot_max_khz = 2400000;
+	struct dada_cpu_profile_cfg pcfg;
+	uint32_t cfg_gen_seen = g_cpu_cfg_gen;
 	{
-		uint32_t max_khz = 2400000, max_mhz = 660;
+		uint32_t max_mhz = 660;
 
-		PE_parse_boot_argn("dadacpu_khz", &max_khz, sizeof(max_khz));
+		PE_parse_boot_argn("dadacpu_khz", &boot_max_khz, sizeof(boot_max_khz));
 		PE_parse_boot_argn("dadagpu_mhz", &max_mhz, sizeof(max_mhz));
-		for (uint32_t d = 0; max_khz != 0 && d < domains; d++) {
-			while (dom[d].top_sustained > 0 && dom[d].khz[dom[d].top_sustained] > max_khz) {
-				dom[d].top_sustained--;
-			}
+		dada_cpu_profile_params(g_cpu_profile, boot_max_khz, g_cpu_max_khz_override,
+		    g_prime_max_khz_override, hot, cool, too_hot, therm_split != 0, &pcfg);
+		for (uint32_t d = 0; d < domains; d++) {
+			uint32_t lim = (d == 1) ? pcfg.prime_max_khz : pcfg.perf_max_khz;
+			dom[d].top_sustained = dada_cpu_level_for_max_khz(dom[d].khz, dom[d].levels,
+			    dom[d].hw_sustained, lim);
 		}
 		while (max_mhz != 0 && gpu_high > GPU_LOW && gpu_mhz[gpu_high] > max_mhz) {
 			gpu_high--;
@@ -836,13 +954,15 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 		gpu_cap = MIN(gpu_cap, gpu_high);
 		gpu = MIN(gpu, gpu_cap);
 		(void)hakios_dada_gpu_set_speed(gpu);  /* (a dadagpu_speed= start may be above the ceiling) */
-		say("the governor: ceilings: CPU %u kHz, GPU %u MHz (low %u MHz, boost %u ms/%u kHz, dadacpu_khz, dadagpu_mhz)\n",
-		    max_khz, gpu_mhz[gpu_high], gpu_mhz[gpu_low], touch_boost_ms, boost_khz);
+		say("the governor: ceilings: CPU %u/%u kHz (profile %d), GPU %u MHz (low %u MHz, boost %u ms/%u kHz, dadacpu_khz, dadagpu_mhz)\n",
+		    pcfg.perf_max_khz, pcfg.prime_max_khz, g_cpu_profile, gpu_mhz[gpu_high], gpu_mhz[gpu_low], touch_boost_ms, boost_khz);
 	}
 	for (uint32_t d = 0; d < domains; d++) {
 		level[d] = dom[d].top_sustained;
 		cap[d] = dom[d].top_sustained;
 	}
+	g_gov_running = true;
+	g_stat_ddr_ib = cur_ddr_ib;
 	at_was = mach_absolute_time();
 	gpu_was = hakios_dada_gpu_busy_us();
 	say("the governor: heat caps over %d, back under %d, halved over %d (tenths of a degree)\n", hot, cool, too_hot);
@@ -886,14 +1006,45 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 		gpu_was = gpu_now;
 		at_was = now;
 
+		/* Live CPU profile / frequency ceiling update via sysctl hw.nx789j_cpu_* (0 B cmdline) */
+		{
+			uint32_t gen = g_cpu_cfg_gen;
+			if (gen != cfg_gen_seen) {
+				cfg_gen_seen = gen;
+				dada_cpu_profile_params(g_cpu_profile, boot_max_khz, g_cpu_max_khz_override,
+				    g_prime_max_khz_override, hot, cool, too_hot, therm_split != 0, &pcfg);
+				for (uint32_t d = 0; d < domains; d++) {
+					uint32_t lim = (d == 1) ? pcfg.prime_max_khz : pcfg.perf_max_khz;
+					uint32_t new_top = dada_cpu_level_for_max_khz(dom[d].khz, dom[d].levels,
+					    dom[d].hw_sustained, lim);
+					dom[d].top_sustained = new_top;
+					if (cap[d] > new_top) {
+						cap[d] = new_top;
+					} else if (temp <= pcfg.cpu_hot_dc && !(therm_split && temp > ANY_TOO_HOT)) {
+						cap[d] = new_top;
+					}
+				}
+				say("the governor: profile=%d applied -> perf<=%u kHz (L%u) prime<=%u kHz (L%u) therm=%d/%d/%d\n",
+				    g_cpu_profile,
+				    domains > 0 ? dom[0].khz[dom[0].top_sustained] : 0u,
+				    domains > 0 ? dom[0].top_sustained : 0u,
+				    domains > 1 ? dom[1].khz[dom[1].top_sustained] : 0u,
+				    domains > 1 ? dom[1].top_sustained : 0u,
+				    pcfg.cpu_hot_dc, pcfg.cpu_cool_dc, pcfg.cpu_too_hot_dc);
+			}
+		}
+
 		/* heat, every fifth window */
 		if (ticks % 5 == 0) {
 			temp = hottest();
+			if (temp > -2000 && temp < 1500) {
+				g_soc_temp_dc = temp;
+			}
 			for (uint32_t d = 0; d < domains; d++) {
 				/* (split: the six by tsens0 1-14, the two by tsens1 1-6; more domains go by everything) */
 				int32_t t = !therm_split ? temp : d == 0 ? hottest_of(0, 1, 14) : d == 1 ? hottest_of(1, 1, 6) : temp;
-				int32_t h = therm_split ? hot + 100 : hot, k = therm_split ? cool + 100 : cool;
-				int32_t th = therm_split ? too_hot + 100 : too_hot;
+				int32_t h = pcfg.cpu_hot_dc, k = pcfg.cpu_cool_dc;
+				int32_t th = pcfg.cpu_too_hot_dc;
 
 				if (t > th || (therm_split && temp > ANY_TOO_HOT)) {
 					cap[d] = MIN(cap[d], dom[d].top_sustained / 2);
@@ -904,6 +1055,9 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 				}
 			}
 			gpu_temp = therm_split ? hottest_of(2, 1, 8) : temp;
+			if (gpu_temp > -2000 && gpu_temp < 1500) {
+				g_gpu_temp_dc = gpu_temp;
+			}
 			if (gpu_temp > too_hot || (therm_split && temp > ANY_TOO_HOT)) {
 				gpu_cap = GPU_LOW;
 			} else if (gpu_temp > hot && gpu_cap > GPU_LOW) {
@@ -1038,8 +1192,28 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			}
 		}
 
+		/* Update lightweight live sysctl telemetry snapshot */
+		if (domains > 0) {
+			g_stat_perf_khz = dom[0].khz[level[0]];
+			g_stat_perf_cap_khz = dom[0].khz[cap[0]];
+			g_stat_perf_busy = busy[0] / 10u;
+		}
+		if (domains > 1) {
+			g_stat_prime_khz = dom[1].khz[level[1]];
+			g_stat_prime_cap_khz = dom[1].khz[cap[1]];
+			g_stat_prime_busy = busy[1] / 10u;
+		}
+		g_stat_gpu_mhz = gpu_mhz[gpu];
+		g_stat_gpu_cap_mhz = gpu_mhz[gpu_cap];
+		g_stat_gpu_busy = gpu_busy / 10u;
+		g_stat_ddr_ib = cur_ddr_ib;
+
 		uint32_t log_every = gov_log ? (2000 / WINDOW_MS) : (panel_dark ? 150u : (10000 / WINDOW_MS));
 		if (++ticks % log_every == 0) {
+			uint32_t span_s = (log_every * WINDOW_MS) / 1000u;
+			if (span_s == 0u) {
+				span_s = 1u;
+			}
 			say("governor: cpu %u kHz (level %u/%u, busiest %u%%) prime %u kHz (level %u/%u, busiest %u%%); GPU %u MHz "
 			    "(cap %u MHz, busiest %u%%); hottest %d.%d C (sensor %u), the GPU's %d C\n", dom[0].khz[level[0]], level[0], cap[0],
 			    busy_shown[0] / 10, domains > 1 ? dom[1].khz[level[1]] : 0, domains > 1 ? level[1] : 0,
@@ -1053,14 +1227,14 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 					at += snprintf(each + at, sizeof(each) - (size_t)at, " %u", cpu_busy_sum[c] / log_every / 10);
 					cpu_busy_sum[c] = 0;
 				}
-					extern void psci_smp_idle_stats(uint64_t *c4, uint64_t *cl5, uint64_t *err, int64_t *last_err) __attribute__((weak));
+				extern void psci_smp_idle_stats(uint64_t *c4, uint64_t *cl5, uint64_t *err, int64_t *last_err) __attribute__((weak));
 				if (psci_smp_idle_stats != NULL) {
 					uint64_t c4 = 0, cl5 = 0, perr = 0; int64_t lerr = 0;
 					psci_smp_idle_stats(&c4, &cl5, &perr, &lerr);
-					say("governor: each CPU busy %% over 2 s:%s | psci c4=%llu cl5=%llu err=%llu(%lld) acv=%d\n",
-					    each, c4, cl5, perr, lerr, acv_dropped ? 0 : 1);
+					say("governor: each CPU busy %% over %u s:%s | psci c4=%llu cl5=%llu err=%llu(%lld) acv=%d\n",
+					    span_s, each, c4, cl5, perr, lerr, acv_dropped ? 0 : 1);
 				} else {
-					say("governor: each CPU busy %% over 2 s:%s\n", each);
+					say("governor: each CPU busy %% over %u s:%s\n", span_s, each);
 				}
 			}
 			if (memlat_running && memlat_readback) {
@@ -1071,6 +1245,112 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 		}
 	}
 }
+
+static int
+sysctl_nx789j_cpu_profile(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	int val = g_cpu_profile;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+
+	if (err != 0 || req->newptr == USER_ADDR_NULL) {
+		return err;
+	}
+	if (val < 0 || val > 2) {
+		return EINVAL;
+	}
+	if (val != g_cpu_profile) {
+		g_cpu_profile = val;
+		g_cpu_cfg_gen++;
+	}
+	return 0;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_cpu_profile, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_cpu_profile, "I",
+    "NX789J Oryon CPU DVFS profile (0=balanced 2.4G, 1=perf 3.07/3.53G, 2=gaming 3.53/4.09G)");
+
+static int
+sysctl_nx789j_cpu_max_khz(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	int val = (int)g_cpu_max_khz_override;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+
+	if (err != 0 || req->newptr == USER_ADDR_NULL) {
+		return err;
+	}
+	if (val != 0 && (val < 384000 || val > 4320000)) {
+		return EINVAL;
+	}
+	if ((uint32_t)val != g_cpu_max_khz_override) {
+		g_cpu_max_khz_override = (uint32_t)val;
+		g_cpu_cfg_gen++;
+	}
+	return 0;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_cpu_max_khz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_cpu_max_khz, "I",
+    "NX789J Perf cluster frequency cap in kHz (0=follow profile, else 384000..4320000)");
+
+static int
+sysctl_nx789j_prime_max_khz(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	int val = (int)g_prime_max_khz_override;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+
+	if (err != 0 || req->newptr == USER_ADDR_NULL) {
+		return err;
+	}
+	if (val != 0 && (val < 384000 || val > 4320000)) {
+		return EINVAL;
+	}
+	if ((uint32_t)val != g_prime_max_khz_override) {
+		g_prime_max_khz_override = (uint32_t)val;
+		g_cpu_cfg_gen++;
+	}
+	return 0;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_prime_max_khz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_prime_max_khz, "I",
+    "NX789J Prime cluster frequency cap in kHz (0=follow profile, else 384000..4320000)");
+
+static int
+sysctl_nx789j_cpu_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	extern void psci_smp_idle_stats(uint64_t *c4, uint64_t *cl5, uint64_t *err, int64_t *last_err) __attribute__((weak));
+	char buf[384];
+	uint64_t c4 = 0, cl5 = 0, perr = 0;
+	int64_t lerr = 0;
+
+	if (psci_smp_idle_stats != NULL) {
+		psci_smp_idle_stats(&c4, &cl5, &perr, &lerr);
+	}
+	int len = snprintf(buf, sizeof(buf),
+	    "gov=%u profile=%d perf_khz=%u/%u busy0=%u%% prime_khz=%u/%u busy1=%u%% "
+	    "gpu_mhz=%u/%u gbusy=%u%% soc_dc=%d gpu_dc=%d hot_s=%u ddr_ib=%#x "
+	    "psci_c4=%llu cl5=%llu perr=%llu(%lld)",
+	    g_gov_running ? 1u : 0u, g_cpu_profile,
+	    g_stat_perf_khz, g_stat_perf_cap_khz, g_stat_perf_busy,
+	    g_stat_prime_khz, g_stat_prime_cap_khz, g_stat_prime_busy,
+	    g_stat_gpu_mhz, g_stat_gpu_cap_mhz, g_stat_gpu_busy,
+	    (int)g_soc_temp_dc, (int)g_gpu_temp_dc, hot_where, g_stat_ddr_ib,
+	    c4, cl5, perr, lerr);
+	if (len < 0) {
+		return EINVAL;
+	}
+	if ((size_t)len >= sizeof(buf)) {
+		len = (int)sizeof(buf) - 1;
+	}
+	return SYSCTL_OUT(req, buf, (size_t)len + 1u);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_cpu_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_cpu_stats, "A", "NX789J CPU/GPU DVFS, TSENS and PSCI idle telemetry");
 
 void hakios_dada_cpu_init(void);
 
