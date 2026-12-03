@@ -41,7 +41,7 @@ from typing import Any
 
 RE_PSCI_INIT = re.compile(r"psci_smp_init:.*psci_idle=(\d+)")
 RE_PSCI_LINE = re.compile(
-    r"each CPU busy % over 2 s:\s*([0-9 ]+)\|\s*psci c4=(\d+)\s+cl5=(\d+)\s+err=(\d+)\((\d+)\)\s+acv=(\d+)"
+    r"each CPU busy % over \d+ s:\s*([0-9 ]+)\|\s*psci c4=(\d+)\s+cl5=(\d+)\s+err=(\d+)\((\d+)\)\s+acv=(\d+)"
 )
 RE_GOV_LINE = re.compile(
     r"dcpu: governor: cpu (\d+) kHz \(level (\d+)/(\d+), busiest (\d+)%\) "
@@ -455,7 +455,13 @@ def render_comparison_markdown(comp: dict[str, Any]) -> str:
 # ---------------------------------------------------------------------------
 
 def _hot_sysctl(client: Any, op_sysctl: int, key: str, value: str | None = None) -> str:
-    payload = f"{key}={value}".encode("utf-8") if value is not None else key.encode("utf-8")
+    # Use Darwin sysctl(8) via OP_RUN when writing values so CTLTYPE_INT (4-byte) and
+    # CTLTYPE_STRING sysctls are both encoded cleanly (hotd OP_SYSCTL passes raw ASCII bytes).
+    if value is not None:
+        import hot as _hot  # noqa: PLC0415
+
+        return _hot_run(client, _hot.OP_RUN, f"sysctl -w {key}={value}", timeout_s=15.0)
+    payload = key.encode("utf-8")
     st, data = client.call(op_sysctl, payload, timeout_s=15.0)
     txt = data.decode("utf-8", errors="replace").rstrip("\x00").strip()
     if st != 0:
@@ -565,9 +571,12 @@ def run_live_benchmark(port: str | None, com6_log: Path | None) -> dict[str, Any
         # 3. Reversible RedMagic fan TSENS auto-curve sweep (0=off, 1=balanced, 2=gaming -> restore 0)
         try:
             for mode in (0, 1, 2):
-                _hot_sysctl(client, hot.OP_SYSCTL, "hw.nx789j_fan_auto", str(mode))
-                time.sleep(0.5)
-                live["fan_curve_sweep"][str(mode)] = _hot_sysctl(client, hot.OP_SYSCTL, "hw.nx789j_fan_stats")
+                try:
+                    _hot_sysctl(client, hot.OP_SYSCTL, "hw.nx789j_fan_auto", str(mode))
+                    time.sleep(0.5)
+                    live["fan_curve_sweep"][str(mode)] = _hot_sysctl(client, hot.OP_SYSCTL, "hw.nx789j_fan_stats")
+                except Exception as exc:
+                    live["fan_curve_sweep"][str(mode)] = f"ERR: {exc} | stats={_hot_sysctl(client, hot.OP_SYSCTL, 'hw.nx789j_fan_stats')}"
         finally:
             try:
                 _hot_sysctl(client, hot.OP_SYSCTL, "hw.nx789j_fan_auto", "0")
