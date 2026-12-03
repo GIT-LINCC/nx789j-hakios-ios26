@@ -37,10 +37,12 @@ import argparse
 from datetime import datetime
 import hashlib
 import json
+import os
 import re
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -125,6 +127,32 @@ def redact_cellular_pii(text: str) -> str:
     out = re.sub(r"\b(?:35|86)\d{13}\b", "<REDACTED_IMEI>", out)
     out = re.sub(r"\ba000000087[0-9a-fA-F]{8,}\b", "<REDACTED_AID>", out, flags=re.IGNORECASE)
     return out
+
+
+def flush_text(path: Path, text: str, *, redact: bool = False) -> str:
+    """Immediately persist text (optionally PII-redacted) to disk with flush + fsync."""
+    safe = redact_cellular_pii(text) if redact else text
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(safe)
+        fh.flush()
+        os.fsync(fh.fileno())
+    return safe
+
+
+def flush_json(path: Path, obj: Any) -> None:
+    """Immediately persist JSON object to disk with flush + fsync."""
+    flush_text(path, json.dumps(obj, indent=2) + "\n", redact=False)
+
+
+def append_line_flushed(path: Path, line: str, *, redact: bool = False) -> None:
+    """Immediately append one line (optionally PII-redacted) to disk with flush + fsync."""
+    safe = redact_cellular_pii(line) if redact else line
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8", newline="\n") as fh:
+        fh.write(safe + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
 
 
 def check_m3_privacy_clean(texts: list[str]) -> tuple[bool, list[str]]:
@@ -459,7 +487,20 @@ def run_offline_self_test() -> None:
     clean_after, viol_after = check_m3_privacy_clean([scrubbed])
     assert clean_after and viol_after == [], f"Redaction incomplete: {scrubbed} -> {viol_after}"
 
-    print("[PASS] auto_flash_bb_m3 offline logic self-test (all 4 M3 suites + crash-loop + ResetModem + PII redaction)")
+    # Immediate-flush + redaction persistence test (survives abrupt COM7 disconnect)
+    with tempfile.TemporaryDirectory(prefix="bbm3_flush_") as td:
+        p_txt = Path(td) / "hakios_bb26.log"
+        saved = flush_text(p_txt, dirty + "\nhakios-bb: patched IMSConfig plist (count=1)\n", redact=True)
+        disk_txt = p_txt.read_text(encoding="utf-8")
+        assert disk_txt == saved
+        ok_disk, viol_disk = check_m3_privacy_clean([disk_txt])
+        assert ok_disk and viol_disk == [], f"Flushed file leaked PII: {viol_disk}"
+        p_poll = Path(td) / "mpss_m1_poll.log"
+        append_line_flushed(p_poll, "[+  0s] M1: state=running")
+        append_line_flushed(p_poll, "[+  5s] M1: state=m1_online_stopped")
+        assert len(p_poll.read_text(encoding="utf-8").splitlines()) == 2
+
+    print("[PASS] auto_flash_bb_m3 offline logic self-test (all 4 M3 suites + D4-1 + crash-loop + ResetModem + PII flush)")
 
 
 def verify_trial_artifacts(trial_dir: Path) -> dict[str, Any]:
@@ -791,6 +832,7 @@ def main() -> int:
         return 2
 
     print(f"[ONLINE] {hp} (COM6={com6.port_name}) (+{time.monotonic() - t_boot:.1f}s) bootargs tail: {bootargs[-160:]}", flush=True)
+    flush_text(run_dir / "bootargs.txt", bootargs + "\n")
     for req_arg in ("nxlog-id=bbm3", "bb_efs=1", "mpss_probe=6", "bb=1"):
         if req_arg not in bootargs:
             com6.stop_and_get_text()
@@ -806,10 +848,116 @@ def main() -> int:
         "ramdisk_sha": info["ramdisk_sha"],
         "checks": {},
     }
+    flush_json(run_dir / "acceptance_summary.partial.json", summary)
+
+    # Pre-initialize all collected fields so partial disconnect preserves every completed capture
+    efs_pre: dict[str, int | None] = {}
+    efs_post: dict[str, int | None] = {}
+    ps_sample1 = ""
+    ps_sample2 = ""
+    bb26_log_safe = ""
+    overlay_plist_safe = ""
+    cc_oslog_safe = ""
+    ioreg_dt_out = ""
+    ioreg_bb_safe = ""
+    ifconfig_pdp0_out = ""
+    cc_crash_files: list[str] = []
+    ipa_stats_str = ""
+    bb_bridge_stats_str = ""
+    m1_poll_lines: list[str] = []
+    m2_poll_lines: list[str] = []
+    m2_raw_history: list[str] = []
+    last_m1 = ""
+    last_m2 = ""
+    m1_state = ""
+    st_ve = -1
+    verify_efs_rc: int | None = None
+    dmesg_txt = ""
+    rc_aud = -1
+    out_aud = ""
+    st_sp2 = -1
+    rc_wf = -1
+    out_wf = ""
+    rc_cp = -1
+    out_cp = ""
+    rc_sp = -1
+    out_sp = ""
+    disconnect_exc: Exception | None = None
+
+    overlay_cmd = (
+        'OV="/private/var/wireless/Library/Carrier Bundles/Overlay"; '
+        'if [ -d "$OV" ]; then '
+        '  for f in "$OV"/*.plist; do '
+        '    [ -f "$f" ] || continue; '
+        '    echo "=== $f ==="; '
+        '    (plutil -p "$f" 2>/dev/null || cat "$f" 2>/dev/null || true) '
+        '      | grep -E "EnableAPOnlyMode|UseAPMediaStack|VoiceOnAP|Internal" | head -n 20; '
+        '  done; '
+        'fi'
+    )
+    oslog_cmd = (
+        "log show --style compact --last 5m --predicate 'process == \"CommCenter\"' 2>/dev/null "
+        "| grep -E 'Updating usingBaseband|kRTPStackType|VerifyCarrierBundleSignature' | tail -n 60 || true"
+    )
+
+    def collect_and_flush_m3_probes(client: HotClient, phase_label: str) -> None:
+        nonlocal bb26_log_safe, overlay_plist_safe, cc_oslog_safe, ioreg_dt_out, ioreg_bb_safe
+        nonlocal ifconfig_pdp0_out, cc_crash_files, ipa_stats_str, bb_bridge_stats_str
+
+        _, raw_bb26 = hot_run(client, "cat /tmp/hakios_bb26.log 2>/dev/null || true", timeout_s=10.0)
+        if raw_bb26 or not bb26_log_safe:
+            bb26_log_safe = flush_text(run_dir / "hakios_bb26.log", raw_bb26, redact=True)
+
+        _, raw_ov = hot_run(client, overlay_cmd, timeout_s=15.0)
+        if raw_ov or not overlay_plist_safe:
+            overlay_plist_safe = flush_text(run_dir / "carrier_overlay_d4_1.log", raw_ov, redact=True)
+
+        _, raw_dt = hot_run(client, "ioreg -p IODeviceTree -n baseband 2>/dev/null || true", timeout_s=15.0)
+        if raw_dt or not ioreg_dt_out:
+            ioreg_dt_out = flush_text(run_dir / "ioreg_dt_baseband.log", raw_dt)
+
+        _, raw_bb = hot_run(
+            client,
+            "ioreg -l -w 0 -c AppleBasebandPCI 2>/dev/null || ioreg -l -w 0 -n AppleBaseband 2>/dev/null || true",
+            timeout_s=20.0,
+        )
+        if raw_bb or not ioreg_bb_safe:
+            ioreg_bb_safe = redact_cellular_pii(raw_bb)
+            flush_text(
+                run_dir / "ioreg_baseband.log",
+                f"--- DT baseband ({phase_label}) ---\n{ioreg_dt_out}\n--- AppleBaseband ({phase_label}) ---\n{ioreg_bb_safe}\n",
+            )
+
+        st_ipa, s_ipa = hot_sysctl_str(client, "hw.nx789j_ipa_stats", timeout_s=10.0)
+        if st_ipa == 0 and s_ipa:
+            ipa_stats_str = s_ipa
+        st_br, s_br = hot_sysctl_str(client, "hw.nx789j_bb_bridge", timeout_s=10.0)
+        if st_br == 0 and s_br:
+            bb_bridge_stats_str = s_br
+        flush_json(
+            run_dir / "ipa_bridge_stats.json",
+            {"phase": phase_label, "ipa_stats": ipa_stats_str, "bb_bridge_stats": bb_bridge_stats_str},
+        )
+
+        _, raw_pdp0 = hot_run(client, "ifconfig pdp_ip0 2>&1 || true", timeout_s=10.0)
+        if raw_pdp0 or not ifconfig_pdp0_out:
+            ifconfig_pdp0_out = flush_text(run_dir / "pdp_ip0.log", raw_pdp0)
+
+        _, raw_crash = hot_run(
+            client,
+            "ls /Library/Logs/CrashReporter/CommCenter* /var/mobile/Library/Logs/CrashReporter/CommCenter* 2>/dev/null || true",
+            timeout_s=10.0,
+        )
+        cc_crash_files = [ln.strip() for ln in raw_crash.splitlines() if ln.strip()]
+        flush_text(run_dir / "commcenter_crashes.log", "\n".join(cc_crash_files) + ("\n" if cc_crash_files else ""))
+
+        _, raw_oslog = hot_run(client, oslog_cmd, timeout_s=25.0)
+        if raw_oslog or not cc_oslog_safe:
+            cc_oslog_safe = flush_text(run_dir / "commcenter_d4_1_oslog.log", raw_oslog, redact=True)
 
     try:
         with HotClient(hp) as c:
-            # (a) /var RW smoke & EFS pre-check
+            # (a) /var RW smoke & EFS pre-check (each flushed immediately!)
             print("[5a] /var RW smoke & EFS gate pre-check...", flush=True)
             var_cmd = (
                 "F=/private/var/tmp/bbm3_var_smoke.bin; rm -f \"$F\" \"${F}.2\"; "
@@ -824,83 +972,31 @@ def main() -> int:
                 ufs_var_sysctls[sk] = val_s if st_s == 0 else None
             var_ok = (rc_var == 0 and "VAR_WRITE_OK sz=65536" in out_var and (ufs_var_sysctls.get("kern.redwood.ufs_var_errors") in (0, None)))
             summary["checks"]["var_write_regression"] = {"pass": var_ok, "out": out_var.strip(), "sysctls": ufs_var_sysctls}
+            flush_json(run_dir / "var_smoke.json", summary["checks"]["var_write_regression"])
 
-            efs_pre = {}
             for sk in ("kern.hakios_bb_efs.denied", "kern.hakios_bb_efs.verify_ok", "kern.hakios_bb_efs.verify_fail"):
                 st_s, val_s = hot_sysctl_int(c, sk)
                 efs_pre[sk] = val_s if st_s == 0 else None
+            flush_json(run_dir / "efs_pre.json", efs_pre)
 
-            # (b/c/d/e) Live M3 CommCenter + inject_bb26 + virtual bridge + pdp_ip0 probes
-            print(f"[5b] Probing CommCenter stability (window={int(args.cc_window_s)}s), inject_bb26, IORegistry & pdp_ip0...", flush=True)
+            # (b/c/d/e) Live M3 CommCenter + inject_bb26 + D4-1 + virtual bridge + pdp_ip0 probes
+            # Capture & flush pre-window snapshot FIRST so even a panic during the 20s sleep preserves all evidence!
+            print(f"[5b] Capturing pre-window M3/D4-1 snapshot & probing CommCenter stability (window={int(args.cc_window_s)}s)...", flush=True)
             _, ps_sample1 = hot_run(c, "ps aux 2>/dev/null | grep -E 'CommCenter|abm-helper' | grep -v grep || true", timeout_s=15.0)
+            flush_text(run_dir / "commcenter_ps.log", f"--- sample 1 ---\n{ps_sample1}\n")
+            collect_and_flush_m3_probes(c, "pre_window")
+
             time.sleep(max(5.0, args.cc_window_s))
             _, ps_sample2 = hot_run(c, "ps aux 2>/dev/null | grep -E 'CommCenter|abm-helper' | grep -v grep || true", timeout_s=15.0)
-
-            _, bb26_log_raw = hot_run(c, "cat /tmp/hakios_bb26.log 2>/dev/null || true", timeout_s=10.0)
-            _, overlay_plist_raw = hot_run(
-                c,
-                'OV="/private/var/wireless/Library/Carrier Bundles/Overlay"; '
-                'if [ -d "$OV" ]; then '
-                '  for f in "$OV"/*.plist; do '
-                '    [ -f "$f" ] || continue; '
-                '    echo "=== $f ==="; '
-                '    (plutil -p "$f" 2>/dev/null || cat "$f" 2>/dev/null || true) '
-                '      | grep -E "EnableAPOnlyMode|UseAPMediaStack|VoiceOnAP|Internal" | head -n 20; '
-                '  done; '
-                'fi',
-                timeout_s=15.0,
-            )
-            _, cc_oslog_raw = hot_run(
-                c,
-                "log show --style compact --last 5m --predicate 'process == \"CommCenter\"' 2>/dev/null "
-                "| grep -E 'Updating usingBaseband|kRTPStackType|VerifyCarrierBundleSignature' | tail -n 60 || true",
-                timeout_s=25.0,
-            )
-            _, ioreg_dt_out = hot_run(c, "ioreg -p IODeviceTree -n baseband 2>/dev/null || true", timeout_s=15.0)
-            _, ioreg_bb_out = hot_run(c, "ioreg -l -w 0 -c AppleBasebandPCI 2>/dev/null || ioreg -l -w 0 -n AppleBaseband 2>/dev/null || true", timeout_s=20.0)
-            _, ifconfig_pdp0_out = hot_run(c, "ifconfig pdp_ip0 2>&1 || true", timeout_s=10.0)
-            _, crash_out = hot_run(
-                c,
-                "ls /Library/Logs/CrashReporter/CommCenter* /var/mobile/Library/Logs/CrashReporter/CommCenter* 2>/dev/null || true",
-                timeout_s=10.0,
-            )
-            cc_crash_files = [ln.strip() for ln in crash_out.splitlines() if ln.strip()]
-
-            st_ipa, ipa_stats_str = hot_sysctl_str(c, "hw.nx789j_ipa_stats", timeout_s=10.0)
-            if st_ipa != 0:
-                ipa_stats_str = ""
-            st_br, bb_bridge_stats_str = hot_sysctl_str(c, "hw.nx789j_bb_bridge", timeout_s=10.0)
-            if st_br != 0:
-                bb_bridge_stats_str = ""
-
-            # Scrub any potential PII before saving diagnostic logs to disk!
-            bb26_log_safe = redact_cellular_pii(bb26_log_raw)
-            overlay_plist_safe = redact_cellular_pii(overlay_plist_raw)
-            cc_oslog_safe = redact_cellular_pii(cc_oslog_raw)
-            ioreg_bb_safe = redact_cellular_pii(ioreg_bb_out)
-            (run_dir / "hakios_bb26.log").write_text(bb26_log_safe, encoding="utf-8")
-            (run_dir / "carrier_overlay_d4_1.log").write_text(overlay_plist_safe, encoding="utf-8")
-            (run_dir / "commcenter_d4_1_oslog.log").write_text(cc_oslog_safe, encoding="utf-8")
-            (run_dir / "commcenter_ps.log").write_text(
+            flush_text(
+                run_dir / "commcenter_ps.log",
                 f"--- sample 1 ---\n{ps_sample1}\n--- sample 2 (+{int(args.cc_window_s)}s) ---\n{ps_sample2}\n",
-                encoding="utf-8",
             )
-            (run_dir / "ioreg_baseband.log").write_text(
-                f"--- DT baseband ---\n{ioreg_dt_out}\n--- AppleBaseband ---\n{ioreg_bb_safe}\n",
-                encoding="utf-8",
-            )
-            (run_dir / "pdp_ip0.log").write_text(ifconfig_pdp0_out, encoding="utf-8")
+            collect_and_flush_m3_probes(c, "post_window")
 
-            # (f) Poll hw.nx789j_mpss_m1 & hw.nx789j_mpss_m2 until orderly shutdown
+            # (f) Poll hw.nx789j_mpss_m1 & hw.nx789j_mpss_m2 until orderly shutdown (each line flushed immediately!)
             print(f"[5c] Polling hw.nx789j_mpss_m1 & hw.nx789j_mpss_m2 (timeout={int(args.mpss_wait_s)}s)...", flush=True)
-            m1_poll_lines: list[str] = []
-            m2_poll_lines: list[str] = []
-            m2_raw_history: list[str] = []
             t_poll = time.monotonic()
-            last_m1 = ""
-            last_m2 = ""
-            m1_state = ""
-
             while time.monotonic() - t_poll < args.mpss_wait_s:
                 elapsed_s = int(time.monotonic() - t_poll)
                 st_m1, m1_str = hot_sysctl_str(c, "hw.nx789j_mpss_m1", timeout_s=10.0)
@@ -909,6 +1005,7 @@ def main() -> int:
                     line = f"[+{elapsed_s:3d}s] M1: {m1_str}"
                     print(f"  {line}", flush=True)
                     m1_poll_lines.append(line)
+                    append_line_flushed(run_dir / "mpss_m1_poll.log", line)
                     last_m1 = m1_str
                     m_st = re.search(r"\bstate=(\S+)", m1_str)
                     m1_state = m_st.group(1) if m_st else ""
@@ -917,22 +1014,20 @@ def main() -> int:
                     print(f"  {line2}", flush=True)
                     m2_poll_lines.append(line2)
                     m2_raw_history.append(m2_str)
+                    append_line_flushed(run_dir / "mpss_m2_poll.log", line2, redact=True)
                     last_m2 = m2_str
                 if m1_state in TERMINAL_M1_STATES:
                     break
                 time.sleep(5.0)
 
-            (run_dir / "mpss_m1_poll.log").write_text("\n".join(m1_poll_lines) + "\n", encoding="utf-8")
-            (run_dir / "mpss_m2_poll.log").write_text("\n".join(m2_poll_lines) + "\n", encoding="utf-8")
-
             st_ve, verify_efs_rc = hot_sysctl_int(c, "hw.nx789j_mpss_verify_efs", timeout_s=30.0)
-            efs_post = {}
             for sk in ("kern.hakios_bb_efs.denied", "kern.hakios_bb_efs.verify_ok", "kern.hakios_bb_efs.verify_fail"):
                 st_s, val_s = hot_sysctl_int(c, sk)
                 efs_post[sk] = val_s if st_s == 0 else None
+            flush_json(run_dir / "efs_post.json", {"verify_efs_st": st_ve, "verify_efs_rc": verify_efs_rc, "efs_post": efs_post})
 
             _, dmesg_txt = hot_run(c, "dmesg 2>/dev/null || true", timeout_s=20.0)
-            (run_dir / "dmesg_bbm3.log").write_text(redact_cellular_pii(dmesg_txt), encoding="utf-8")
+            flush_text(run_dir / "dmesg_bbm3.log", dmesg_txt, redact=True)
 
             # Non-regression smoke tests: ADSP, Wi-Fi, Camera
             print("[5d] Running non-regression smoke tests (ADSP, Wi-Fi, Camera)...", flush=True)
@@ -949,8 +1044,29 @@ def main() -> int:
             # Cleanup temporary files on device
             hot_run(c, "rm -rf /private/var/tmp/bbm3* 2>/dev/null || true", timeout_s=10.0)
             time.sleep(1.0)
+    except Exception as exc:
+        disconnect_exc = exc
+        print(f"WARN: COM7 session interrupted ({exc}); preserving all flushed logs & COM6 capture...", file=sys.stderr, flush=True)
     finally:
         com6_txt = com6.stop_and_get_text()
+
+    if disconnect_exc is not None:
+        partial_d4 = parse_d4_1_observability(bb26_log_safe, overlay_plist_safe, cc_oslog_safe)
+        summary["disconnected_error"] = repr(disconnect_exc)
+        summary["d4_1_observability"] = partial_d4
+        summary["efs_pre"] = efs_pre
+        summary["mpss_m1_last"] = last_m1
+        summary["mpss_m2_last"] = last_m2
+        summary["ipa_stats"] = ipa_stats_str
+        summary["bb_bridge_stats"] = bb_bridge_stats_str
+        flush_json(run_dir / "disconnected_partial_summary.json", summary)
+        print(
+            f"BB_M3_COM7_INTERRUPTED err={disconnect_exc!r} logs={run_dir} "
+            f"d4_1_ims_patched={partial_d4['ims_config_patched_count']}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 4
 
     combined_log = com6_txt + "\n" + dmesg_txt
     m3_eval = evaluate_m3_acceptance(
