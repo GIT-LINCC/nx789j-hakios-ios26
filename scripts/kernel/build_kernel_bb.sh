@@ -390,7 +390,11 @@ mkdir -p "$XNU/BUILD/obj/EXPORT_HDRS/libsa"
 # Seed prebuilt x86_64 host SETUP tools (read-only copy from $RO_BASE) when libbsd-dev headers
 # are absent on the remote Linux builder, preserving strict mtime ordering (gen -> .o -> bin).
 RO_SETUP="$RO_BASE/xnu-12377/BUILD/obj/SETUP"
-if [ -d "$RO_SETUP" ] && [ ! -x "$XNU/BUILD/obj/SETUP/config/config" ]; then
+if [ -d "$RO_SETUP" ] && {
+  [ ! -x "$XNU/BUILD/obj/SETUP/config/config" ] ||
+  [ "$NEED_RECONF" -eq 1 ] ||
+  [ "$XNU/SETUP/kextsymboltool/kextsymboltool.c" -nt "$XNU/BUILD/obj/SETUP/kextsymboltool/kextsymboltool" ]
+}; then
   echo "  Seeding read-only prebuilt host SETUP tools into $XNU/BUILD/obj/SETUP..."
   rm -rf "$XNU/BUILD/obj/SETUP"
   cp -a "$RO_SETUP" "$XNU/BUILD/obj/SETUP"
