@@ -26,7 +26,9 @@
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
+#include <sys/errno.h>
 #include <sys/redwood_input.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <vm/vm_kern.h>
 #include <vm/vm_kern_xnu.h>
@@ -378,6 +380,51 @@ to_memory(vm_offset_t start, vm_size_t size)
 		__asm__ volatile ("dc civac, %0" : : "r" (line));
 	}
 	__asm__ volatile ("dsb sy");
+}
+
+/* Clean-only cache push for CPU->GPU write-only buffers (ringbuffers): keeps CPU L1 lines hot. */
+static void
+to_memory_clean(vm_offset_t start, vm_size_t size)
+{
+	if (size == 0) {
+		return;
+	}
+	for (vm_offset_t line = start & ~(vm_offset_t)63; line < start + size; line += 64) {
+		__asm__ volatile ("dc cvac, %0" : : "r" (line));
+	}
+	__asm__ volatile ("dsb sy");
+}
+
+/* Compute up to 2 circular byte spans [out_off[i], out_len[i]] for ringbuffer words [start_word, end_word). */
+static uint32_t
+dada_ring_flush_spans(uint32_t start_word, uint32_t end_word, uint32_t ring_words,
+    uint32_t out_off[2], uint32_t out_len[2])
+{
+	if (ring_words == 0) {
+		return 0;
+	}
+	start_word %= ring_words;
+	end_word %= ring_words;
+	if (start_word == end_word) {
+		out_off[0] = 0;
+		out_len[0] = ring_words * 4u;
+		return 1;
+	}
+	if (end_word > start_word) {
+		out_off[0] = start_word * 4u;
+		out_len[0] = (end_word - start_word) * 4u;
+		return 1;
+	}
+	uint32_t spans = 0;
+	out_off[spans] = start_word * 4u;
+	out_len[spans] = (ring_words - start_word) * 4u;
+	spans++;
+	if (end_word > 0) {
+		out_off[spans] = 0;
+		out_len[spans] = end_word * 4u;
+		spans++;
+	}
+	return spans;
 }
 
 /*
@@ -980,6 +1027,8 @@ static TUNABLE(uint32_t, gpu_hwcg_on, "dadagpu_hwcg", 1);
 static TUNABLE(uint32_t, gpu_ifpc_on, "dadagpu_ifpc", 1);
 static bool gpu_ifpc_ready, gpu_slumbering, gpu_idle_bw;
 static uint32_t gpu_cur_speed = 1;
+static uint32_t gpu_min_idx, gpu_max_idx, gpu_lock_idx;
+static uint32_t gpu_last_requested_speed = 9;
 static lck_grp_t *gpu_speed_grp;
 static lck_mtx_t *gpu_speed_lock;
 
@@ -1509,6 +1558,8 @@ phase_core_power(void)
 	if (!hfi_send("the speed wanted", HFI_MSG_GX_BW_PERF_VOTE, vote, 4)) {
 		return false;
 	}
+	gpu_cur_speed = vote[2];
+	gpu_last_requested_speed = vote[2];
 
 	say("4: asking the GMU for the 3D core (OOB GPU set)\n");
 	hold();
@@ -1575,6 +1626,8 @@ static void gpu_block_stop(void);
 
 static struct gpu_space core_space = { .name = "the 3D core", .context = 0, .control = 1u << 8 /* serve after fault */ };
 static struct gpu_block core_ring, core_sqe, core_aqe, core_scratch, core_pwrup;
+static vm_offset_t core_scratch_nc;             /* Normal-NC alias for zero-dc-civac fence/rptr/timestamp reads */
+static uint64_t ring_partial_flushes;           /* telemetry: partial ringbuffer flushes */
 static bool core_space_on, core_runs, zap_loaded;
 static uint32_t ring_at;
 /*
@@ -1722,6 +1775,7 @@ phase_core_start(void)
 	    !block_new(&core_space, &core_pwrup, CORE_PWRUP_ADDRESS, CORE_PWRUP_SIZE, PTE_CORE)) {
 		return false;
 	}
+	core_scratch_nc = block_uncached(&core_scratch);
 	memcpy((void *)core_sqe.memory, sqe + 4, sqe_size - 4);         /* adreno_fw_create_bo: past the first word */
 	memcpy((void *)core_aqe.memory, aqe + 4, aqe_size - 4);
 	to_memory(core_sqe.memory, core_sqe.size);
@@ -2229,20 +2283,31 @@ dada_gpu_to_memory(void *start, uint64_t size)
 	to_memory((vm_offset_t)start, size);
 }
 
+static inline uint32_t
+scratch_read32(uint32_t at)
+{
+	if (core_scratch_nc != 0) {
+		__asm__ volatile ("dmb ld" ::: "memory");
+		return *(volatile uint32_t *)(core_scratch_nc + at);
+	}
+	volatile uint32_t *word = (volatile uint32_t *)(core_scratch.memory + at);
+	to_memory((vm_offset_t)word, 4);
+	return *word;
+}
+
 bool
 dada_gpu_done(uint32_t which)
 {
-	volatile uint32_t *word = (volatile uint32_t *)(core_scratch.memory + FENCE_AT);
+	uint32_t at = FENCE_AT;
 
 	if (preempt_on) {
 		/* the ticket's own ring's fence (its lowest bit); 0 names no submission and is done */
 		if (which == 0) {
 			return true;
 		}
-		word = (volatile uint32_t *)(core_scratch.memory + RING_FENCE_AT(which & 1));
+		at = RING_FENCE_AT(which & 1);
 	}
-	to_memory((vm_offset_t)word, 4);
-	return (int32_t)(*word - which) >= 0;
+	return (int32_t)(scratch_read32(at) - which) >= 0;
 }
 
 uint32_t
@@ -2370,10 +2435,16 @@ time_taken(uint64_t ticks, uint32_t which, int32_t pid)
 static void
 times_add_rings(void)
 {
-	to_memory(core_scratch.memory, 4096);
+	vm_offset_t base = core_scratch_nc != 0 ? core_scratch_nc : core_scratch.memory;
+
+	if (core_scratch_nc != 0) {
+		__asm__ volatile ("dmb ld" ::: "memory");
+	} else {
+		to_memory(core_scratch.memory, 4096);
+	}
 	for (uint32_t r = 0; r < RINGS; r++) {
-		volatile uint64_t *times = (volatile uint64_t *)(core_scratch.memory + RING_TIMES_AT(r));
-		uint32_t done = *(volatile uint32_t *)(core_scratch.memory + RING_FENCE_AT(r));
+		volatile uint64_t *times = (volatile uint64_t *)(base + RING_TIMES_AT(r));
+		uint32_t done = *(volatile uint32_t *)(base + RING_FENCE_AT(r));
 
 		if (ring_count[r] - ring_timed[r] > TIMES) {
 			ring_timed[r] = ring_count[r] - TIMES;
@@ -2395,15 +2466,20 @@ times_add_rings(void)
 static void
 times_add(void)
 {
-	volatile uint64_t *times = (volatile uint64_t *)(core_scratch.memory + TIMES_AT);
+	vm_offset_t base = core_scratch_nc != 0 ? core_scratch_nc : core_scratch.memory;
+	volatile uint64_t *times = (volatile uint64_t *)(base + TIMES_AT);
 	uint32_t done;
 
 	if (preempt_on) {
 		times_add_rings();
 		return;
 	}
-	to_memory(core_scratch.memory, 4096);
-	done = *(volatile uint32_t *)(core_scratch.memory + FENCE_AT);
+	if (core_scratch_nc != 0) {
+		__asm__ volatile ("dmb ld" ::: "memory");
+	} else {
+		to_memory(core_scratch.memory, 4096);
+	}
+	done = *(volatile uint32_t *)(base + FENCE_AT);
 	if (done - timed > TIMES) {
 		timed = done - TIMES;
 	}
@@ -2509,6 +2585,7 @@ static struct {
 	uint64_t since, switching, longest;     /* absolute time */
 	uint32_t triggered, completed, faulted, submitted[RINGS], full[RINGS];
 } preempt_stat;
+static uint64_t gpu_total_submits[RINGS], gpu_total_preempts;
 
 static void
 ring_select(uint32_t r)
@@ -2520,10 +2597,7 @@ ring_select(uint32_t r)
 static uint32_t
 scratch_word(uint32_t at)
 {
-	volatile uint32_t *word = (volatile uint32_t *)(core_scratch.memory + at);
-
-	to_memory((vm_offset_t)word, 4);
-	return *word;
+	return scratch_read32(at);
 }
 
 static bool
@@ -2691,6 +2765,7 @@ preempt_poll(void)
 		preempt_state = PREEMPT_NONE;
 		preempt_keepalive(false);
 		preempt_stat.completed++;
+		gpu_total_preempts++;
 		preempt_stat.switching += now - preempt_began;
 		if (now - preempt_began > preempt_stat.longest) {
 			preempt_stat.longest = now - preempt_began;
@@ -2793,11 +2868,24 @@ ring_yield(uint32_t data)
 	ring(0);
 }
 
+/* Flush only the ringbuffer range [start_word, end_word) written for this submission (supports wrap-around). */
+static void
+ring_flush_block_range(const struct gpu_block *blk, uint32_t start_word, uint32_t end_word)
+{
+	uint32_t off[2], len[2];
+	uint32_t spans = dada_ring_flush_spans(start_word, end_word, RING_WORDS, off, len);
+
+	for (uint32_t i = 0; i < spans; i++) {
+		to_memory_clean(blk->memory + off[i], len[i]);
+	}
+	ring_partial_flushes++;
+}
+
 /* the ring's new wptr to the core if it is the current ring and no switch is in flight (a6xx_flush), else for later */
 static void
-ring_flush(uint32_t r)
+ring_flush(uint32_t r, uint32_t start_word)
 {
-	to_memory(ring_blocks[r]->memory, ring_blocks[r]->size);
+	ring_flush_block_range(ring_blocks[r], start_word, *ring_ats[r]);
 	if (!preempt_in_flight() && cur_ring == r) {
 		Gw(G8_CP_RB_WPTR, *ring_ats[r]);
 	} else {
@@ -3081,7 +3169,9 @@ submit_rings(const uint64_t *addresses, const uint32_t *words, uint32_t count)
 	slot_ticket[r][slot] = ticket;
 	slot_pid[r][slot] = proc_selfpid();
 	preempt_stat.submitted[r]++;
+	gpu_total_submits[r]++;
 
+	uint32_t start_pos = *ring_ats[r];
 	ring_select(r);
 	ring_thread(SYNC_THREADS | THREAD_BR);
 	ring_pseudo_regs(r);
@@ -3138,7 +3228,7 @@ submit_rings(const uint64_t *addresses, const uint32_t *words, uint32_t count)
 	ring(MARKER_IFPC_ON);
 	ring_yield(1);
 	ring_select(0);
-	ring_flush(r);
+	ring_flush(r, start_pos);
 	preempt_trigger();
 	lck_mtx_unlock(preempt_lock);
 	thread_wakeup((event_t)&preempt_poller);
@@ -3168,6 +3258,8 @@ dada_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count
 	if (++fence == 0) {
 		fence = 1;
 	}
+	gpu_total_submits[0]++;
+	uint32_t start_pos = ring_at;
 	ring_thread(SYNC_THREADS | THREAD_BR);
 	times_pid[fence % TIMES] = proc_selfpid();
 	ring_time(fence, 0);
@@ -3207,7 +3299,7 @@ dada_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count
 	ring_thread(THREAD_BOTH);
 	ring_command(CP_SET_MARKER, 1);
 	ring(0x100);                            /* IFPC on (the GMU has it off anyway) */
-	to_memory(core_ring.memory, core_ring.size);
+	ring_flush_block_range(&core_ring, start_pos, ring_at);
 	Gw(G8_CP_RB_WPTR, ring_at);
 	return fence;
 }
@@ -3496,6 +3588,68 @@ gpu_send_vote(uint32_t freq_idx, uint32_t bw_idx)
 	return ok;
 }
 
+/* Pure-integer helper: convert requested MHz (0 = disabled) to highest OPP index <= mhz (min 1). */
+static uint32_t
+dada_gpu_mhz_to_index(uint32_t mhz, const uint32_t *table_hz, uint32_t count)
+{
+	if (mhz == 0 || count <= 1 || table_hz == NULL) {
+		return 0;
+	}
+	uint32_t best = 1;
+	for (uint32_t i = 1; i < count; i++) {
+		if (table_hz[i] / 1000000u <= mhz) {
+			best = i;
+		}
+	}
+	return best;
+}
+
+/* Pure-integer helper: clamp requested GPU OPP index against optional runtime min/max/lock bounds. */
+static uint32_t
+dada_gpu_clamp_speed_index(uint32_t requested, uint32_t min_idx, uint32_t max_idx,
+    uint32_t lock_idx, uint32_t speed_count)
+{
+	if (speed_count <= 1) {
+		return 0;
+	}
+	uint32_t top = speed_count - 1;
+	if (lock_idx >= 1 && lock_idx <= top) {
+		return lock_idx;
+	}
+	uint32_t eff = requested < 1 ? 1 : (requested > top ? top : requested);
+	uint32_t lo = (min_idx >= 1 && min_idx <= top) ? min_idx : 1;
+	uint32_t hi = (max_idx >= 1 && max_idx <= top) ? max_idx : top;
+	if (hi < lo) {
+		hi = lo;
+	}
+	if (eff < lo) {
+		eff = lo;
+	}
+	if (eff > hi) {
+		eff = hi;
+	}
+	return eff;
+}
+
+static bool
+gpu_apply_effective_speed(uint32_t requested)
+{
+	uint32_t eff = dada_gpu_clamp_speed_index(requested, gpu_min_idx, gpu_max_idx, gpu_lock_idx, GPU_SPEEDS);
+
+	if (eff == 0) {
+		return false;
+	}
+	if (eff == gpu_cur_speed && !gpu_idle_bw) {
+		return true;
+	}
+	if (!gpu_send_vote(eff, gpu_bus_index(eff))) {
+		return false;
+	}
+	gpu_cur_speed = eff;
+	gpu_idle_bw = false;
+	return true;
+}
+
 bool hakios_dada_gpu_set_speed(uint32_t index);
 bool
 hakios_dada_gpu_set_speed(uint32_t index)
@@ -3503,10 +3657,83 @@ hakios_dada_gpu_set_speed(uint32_t index)
 	if (index < 1 || index >= GPU_SPEEDS) {
 		return false;
 	}
-	gpu_cur_speed = index;
-	gpu_idle_bw = false;
-	return gpu_send_vote(index, gpu_bus_index(index));
+	gpu_last_requested_speed = index;
+	return gpu_apply_effective_speed(index);
 }
+
+static uint32_t
+gpu_speed_mhz_at(uint32_t idx)
+{
+	return (idx >= 1 && idx < GPU_SPEEDS) ? (gpu_speeds[idx].hz / 1000000u) : 0u;
+}
+
+static int
+sysctl_nx789j_gpu_bound(__unused struct sysctl_oid *oidp, void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	uint32_t *slot = (uint32_t *)arg1;
+	int val = (int)gpu_speed_mhz_at(*slot);
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+
+	if (err != 0 || req->newptr == USER_ADDR_NULL) {
+		return err;
+	}
+	if (val < 0 || val > 2000) {
+		return EINVAL;
+	}
+	gpu_speeds_choose();
+	uint32_t hz_tbl[GPU_SPEEDS_MAX];
+	for (uint32_t i = 0; i < GPU_SPEEDS && i < GPU_SPEEDS_MAX; i++) {
+		hz_tbl[i] = gpu_speeds[i].hz;
+	}
+	*slot = dada_gpu_mhz_to_index((uint32_t)val, hz_tbl, GPU_SPEEDS);
+	if (kept && core_powered && gmu_runs && !gpu_slumbering && !gpu_idle_bw) {
+		(void)gpu_apply_effective_speed(gpu_last_requested_speed);
+	}
+	return 0;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_gpu_min_mhz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    &gpu_min_idx, 0, sysctl_nx789j_gpu_bound, "I", "NX789J Adreno 830 runtime min GPU frequency MHz (0=governor)");
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_gpu_max_mhz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    &gpu_max_idx, 0, sysctl_nx789j_gpu_bound, "I", "NX789J Adreno 830 runtime max GPU frequency MHz (0=governor)");
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_gpu_lock_mhz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    &gpu_lock_idx, 0, sysctl_nx789j_gpu_bound, "I", "NX789J Adreno 830 runtime locked GPU frequency MHz (0=unlocked)");
+
+static int
+sysctl_nx789j_gpu_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	char buf[384];
+	uint32_t idx = gpu_cur_speed < GPU_SPEEDS ? gpu_cur_speed : 0;
+	uint32_t bus = gpu_bus_index(idx);
+	uint32_t bus_kbps = bus < (sizeof(ddr_kbps) / sizeof(ddr_kbps[0])) ? ddr_kbps[bus] : 0;
+	int len = snprintf(buf, sizeof(buf),
+	    "ready=%u cur_mhz=%u idx=%u/%u max_mhz=%u bus=%u bus_kbps=%u busy_us=%llu "
+	    "submits_r0=%llu submits_r1=%llu preempts=%llu scratch_nc=%u ring_flushes=%llu "
+	    "min_mhz=%u max_cap_mhz=%u lock_mhz=%u slumber=%u idle_bw=%u",
+	    kept ? 1u : 0u, gpu_speed_mhz_at(idx), idx, GPU_SPEEDS > 0 ? GPU_SPEEDS - 1u : 0u,
+	    GPU_SPEEDS > 1 ? gpu_speeds[GPU_SPEEDS - 1u].hz / 1000000u : 0u,
+	    bus, bus_kbps, (unsigned long long)hakios_dada_gpu_busy_us(),
+	    (unsigned long long)gpu_total_submits[0], (unsigned long long)gpu_total_submits[1],
+	    (unsigned long long)gpu_total_preempts, core_scratch_nc != 0 ? 1u : 0u,
+	    (unsigned long long)ring_partial_flushes,
+	    gpu_speed_mhz_at(gpu_min_idx), gpu_speed_mhz_at(gpu_max_idx), gpu_speed_mhz_at(gpu_lock_idx),
+	    gpu_slumbering ? 1u : 0u, gpu_idle_bw ? 1u : 0u);
+
+	if (len < 0) {
+		return EINVAL;
+	}
+	if ((size_t)len >= sizeof(buf)) {
+		len = (int)sizeof(buf) - 1;
+	}
+	return SYSCTL_OUT(req, buf, (size_t)len + 1u);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_gpu_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_gpu_stats, "A", "NX789J Adreno 830 live clock, bus, submission and tuning telemetry");
 
 /* Drop/restore GMU RPMh DDR/LLCC/ACV bandwidth vote (bw=0 = 0 KB/s, releases SH0/MC0/ACV during screen-off idle) */
 bool hakios_dada_gpu_set_idle_bw(bool idle);
