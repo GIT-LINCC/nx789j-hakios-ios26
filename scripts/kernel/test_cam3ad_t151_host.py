@@ -16,6 +16,7 @@ TEST_C = r'''
 #include <string.h>
 
 #include "cam3ad_client.h"
+#include "cam3ad/cam3ad_ccm.h"
 
 static void
 pack_raw10_row(uint8_t *dst, const uint16_t *px, uint32_t w)
@@ -156,14 +157,87 @@ test_exposure_quantization(void)
 	printf("  [PASS] cam3ad_quantize_exposure (30fps/20fps/HFR-lock/hysteresis/digital-cap)\n");
 }
 
-int
-main(void)
+static uint32_t
+enc_s12_q7_test(float v)
 {
-	printf("=== Host ASan+UBSan Suite: cam3ad IPC & 3A Client (t151) ===\n");
+	long q = lrintf(v * 128.0f);
+	if (q < -2048L) q = -2048L;
+	if (q > 2047L) q = 2047L;
+	return (uint32_t)(q & 0xFFFL);
+}
+
+static void
+test_cc14_tuned_parser_and_eval(const char *tuned_path)
+{
+	cam3ad_cc14_table_t tbl;
+	uint8_t junk[300] = { 0 };
+	assert(!cam3ad_cc14_parse_blob(NULL, 0, &tbl));
+	assert(!cam3ad_cc14_parse_blob(junk, sizeof(junk), &tbl));
+
+	if (tuned_path == NULL || tuned_path[0] == '\0') {
+		printf("  [SKIP] cam3ad_cc14_load_file (no CAM3AD_TUNED_BIN)\n");
+		return;
+	}
+	assert(cam3ad_cc14_load_file(tuned_path, &tbl));
+	assert(tbl.loaded && tbl.num_lights == 3u && tbl.total_mats == 12u && tbl.has_flash);
+
+	/* 1. Verify exact 0-LSB hardware Q7 match vs Stock RedMagic App seq=769 at (Lux=347.1, CCT=5000K) */
+	float ccm[9] = { 0 };
+	assert(cam3ad_cc14_eval(&tbl, 347.1f, 5000.0f, false, ccm));
+	uint32_t r15768 = (enc_s12_q7_test(ccm[7]) << 16) | enc_s12_q7_test(ccm[4]);
+	uint32_t r1576c = enc_s12_q7_test(ccm[1]);
+	uint32_t r15770 = (enc_s12_q7_test(ccm[8]) << 16) | enc_s12_q7_test(ccm[5]);
+	uint32_t r15774 = enc_s12_q7_test(ccm[2]);
+	uint32_t r15778 = (enc_s12_q7_test(ccm[6]) << 16) | enc_s12_q7_test(ccm[3]);
+	uint32_t r1577c = enc_s12_q7_test(ccm[0]);
+	assert(r15768 == 0x0f84009bu && r1576c == 0x00000f64u);
+	assert(r15770 == 0x00f40ff1u && r15774 == 0x0000000cu);
+	assert(r15778 == 0x00070ff5u && r1577c == 0x00000110u);
+
+	/* 2. Verify all 5 indoor CCT nodes (including 4000K) + Lux midpoint blend + Flash branch + row-sum == 1.0 */
+	float c4k[9] = { 0 }, cfl[9] = { 0 };
+	assert(cam3ad_cc14_eval(&tbl, 300.0f, 4000.0f, false, c4k));
+	assert(fabsf(c4k[0] - 1.975f) < 0.01f && fabsf(c4k[2] - 0.248f) < 0.01f);
+	assert(cam3ad_cc14_eval(&tbl, 300.0f, 5000.0f, true, cfl));
+	assert(fabsf(cfl[0] - 1.983f) < 0.01f && fabsf(cfl[8] - 1.650f) < 0.01f);
+
+	static const float lux_pts[5] = { 50.0f, 200.0f, 300.0f, 400.0f, 700.0f };
+	static const float cct_pts[6] = { 2200.0f, 3000.0f, 4000.0f, 5000.0f, 6500.0f, 9000.0f };
+	for (int li = 0; li < 5; li++) {
+		for (int ci = 0; ci < 6; ci++) {
+			float m[9];
+			assert(cam3ad_cc14_eval(&tbl, lux_pts[li], cct_pts[ci], false, m));
+			for (int r = 0; r < 3; r++) {
+				float s = m[r * 3 + 0] + m[r * 3 + 1] + m[r * 3 + 2];
+				assert(fabsf(s - 1.0f) < 1e-4f);
+			}
+			assert(m[0] > 1.5f && m[4] > 0.85f && m[8] > 1.4f);
+		}
+	}
+	float mnan[9];
+	assert(cam3ad_cc14_eval(&tbl, NAN, NAN, false, mnan));
+
+	/* 3. Verify truncated tuned blob is rejected cleanly under ASan */
+	FILE *fp = fopen(tuned_path, "rb");
+	assert(fp != NULL);
+	uint8_t partial[4096];
+	size_t nr = fread(partial, 1, sizeof(partial), fp);
+	fclose(fp);
+	assert(nr == sizeof(partial));
+	assert(!cam3ad_cc14_parse_blob(partial, nr, &tbl));
+
+	printf("  [PASS] cam3ad_cc14 (real V5073 tuned bin, 3 lux x 12 mats, 0-LSB seq=769 match, 2D sweep)\n");
+}
+
+int
+main(int argc, char **argv)
+{
+	printf("=== Host ASan+UBSan Suite: cam3ad IPC, 3A Client & Stock 2D cc14 CCM (t152) ===\n");
 	assert(sizeof(cam3ad_bg_cell_t) == 20u);
 	assert(sizeof(cam3ad_msg_hdr_t) == 16u);
 	test_awbbg_rggb_and_saturation();
 	test_exposure_quantization();
+	test_cc14_tuned_parser_and_eval(argc >= 2 ? argv[1] : "");
 	printf("TEST_CAM3AD_T151_HOST_PASS\n");
 	return 0;
 }
@@ -194,11 +268,16 @@ def main() -> int:
             f"-I{repo / 'userland'}",
             str(src),
             str(repo / "userland/cam3ad_client.c"),
+            str(repo / "userland/cam3ad/cam3ad_ccm.c"),
             "-lm",
             "-o", str(exe),
         ]
         subprocess.run(cmd, check=True)
-        subprocess.run([str(exe)], check=True)
+        run_args = [str(exe)]
+        tuned_bin = os.environ.get("CAM3AD_TUNED_BIN", "")
+        if tuned_bin:
+            run_args.append(tuned_bin)
+        subprocess.run(run_args, check=True)
     return 0
 
 

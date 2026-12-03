@@ -1040,12 +1040,42 @@ test_spg4_ica1_and_homography(const char *spg4_path)
 		else if (p4.dyn_patches[d].kind == SPG3_DYN_IPE_CCM_6REGS) ccm_cnt++;
 	}
 	assert(ica_cnt == 4u && ccm_cnt == 2u);
+	if (p4.hdr->version == SPG4_VERSION_PRESETS) {
+		uint32_t iso_p = 0u, adrc_p = 0u;
+		for (uint32_t pi = 0u; pi < p4.num_presets; pi++) {
+			if (p4.presets[pi].pad == SPG3_PRESET_KIND_ISO) iso_p++;
+			else if (p4.presets[pi].pad == SPG3_PRESET_KIND_OFE_ADRC) adrc_p++;
+		}
+		assert(iso_p == 6u && adrc_p == 4u && p4.num_deltas >= 1000u);
+		bool ok_iso = false, ok_adrc = false;
+		assert(p4.presets[spg4_select_iso_preset(&p4, 100.0f, &ok_iso)].iso == 200u && ok_iso);
+		assert(p4.presets[spg4_select_iso_preset(&p4, 400.0f, &ok_iso)].iso == 400u && ok_iso);
+		assert(p4.presets[spg4_select_iso_preset(&p4, 800.0f, &ok_iso)].iso == 800u && ok_iso);
+		assert(p4.presets[spg4_select_iso_preset(&p4, 1600.0f, &ok_iso)].iso == 1600u && ok_iso);
+		assert(p4.presets[spg4_select_iso_preset(&p4, 3200.0f, &ok_iso)].iso == 3200u && ok_iso);
+		assert(p4.presets[spg4_select_iso_preset(&p4, 6400.0f, &ok_iso)].iso == 6400u && ok_iso);
+		assert(p4.presets[spg4_select_iso_preset(&p4, NAN, &ok_iso)].iso == 200u && ok_iso);
+		assert(p4.presets[spg4_select_adrc_preset(&p4, 1.00f, &ok_adrc)].iso == 1000u && ok_adrc);
+		assert(p4.presets[spg4_select_adrc_preset(&p4, 1.25f, &ok_adrc)].iso == 1250u && ok_adrc);
+		assert(p4.presets[spg4_select_adrc_preset(&p4, 1.80f, &ok_adrc)].iso == 1800u && ok_adrc);
+		assert(p4.presets[spg4_select_adrc_preset(&p4, 2.40f, &ok_adrc)].iso == 2400u && ok_adrc);
+		assert(p4.presets[spg4_select_adrc_preset(&p4, 3.00f, &ok_adrc)].iso == 2400u && ok_adrc);
+		assert(p4.presets[spg4_select_adrc_preset(&p4, NAN, &ok_adrc)].iso == 1000u && ok_adrc);
+		/* Corrupted SP4P footer magic must be rejected */
+		buf[(size_t)sz - sizeof(struct spg4_preset_footer)] ^= 0xffu;
+		assert(!spg4_parse_and_validate(buf, (size_t)sz, &p4));
+		buf[(size_t)sz - sizeof(struct spg4_preset_footer)] ^= 0xffu;
+		assert(spg4_parse_and_validate(buf, (size_t)sz, &p4));
+	}
+	uint32_t ver = p4.hdr->version;
+	uint32_t npre = p4.num_presets;
 	/* Reject truncated and magic-corrupted blobs cleanly */
 	assert(!spg4_parse_and_validate(buf, (size_t)sz - 64u, &p4));
 	buf[0] ^= 0xffu;
 	assert(!spg4_parse_and_validate(buf, (size_t)sz, &p4));
 	free(buf);
-	printf("  [PASS] Real Bright 5F-MFNR SPG4 atlas validation (ctxs=7 stages=13 bufs=92 dyn=314, %ld B)\n", sz);
+	printf("  [PASS] Real Bright 5F-MFNR SPG4 v%u atlas validation (ctxs=7 stages=13 bufs=92 dyn=314 presets=%u, %ld B)\n",
+	    ver, npre, sz);
 }
 
 int

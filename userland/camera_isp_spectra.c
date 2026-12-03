@@ -53,6 +53,8 @@ _Static_assert(sizeof(struct spg4_buf_desc) == 20u, "spg4_buf_desc ABI mismatch"
 _Static_assert(sizeof(struct spg4_chunk_desc) == 16u, "spg4_chunk_desc ABI mismatch");
 _Static_assert(sizeof(struct spg4_reloc_desc) == 20u, "spg4_reloc_desc ABI mismatch");
 _Static_assert(sizeof(struct spg4_dyn_patch_desc) == 20u, "spg4_dyn_patch_desc ABI mismatch");
+_Static_assert(sizeof(struct spg4_preset_delta_desc) == 20u, "spg4_preset_delta_desc ABI mismatch");
+_Static_assert(sizeof(struct spg4_preset_footer) == 24u, "spg4_preset_footer ABI mismatch");
 
 /* ---- Pure SPG3 Parser & Fixed-Point 3A Encoders (host-testable under ASan+UBSan) ------------ */
 
@@ -463,7 +465,7 @@ spg4_parse_and_validate(const uint8_t *blob, size_t blob_size, struct spg4_parse
 	memset(out, 0, sizeof(*out));
 
 	const struct spg4_header *h = (const struct spg4_header *)blob;
-	if (h->magic != SPG4_MAGIC || h->version != SPG4_VERSION) {
+	if (h->magic != SPG4_MAGIC || (h->version != SPG4_VERSION && h->version != SPG4_VERSION_PRESETS)) {
 		return false;
 	}
 	if (h->num_ctxs == 0u || h->num_ctxs > SPG4_MAX_CTXS ||
@@ -575,6 +577,43 @@ spg4_parse_and_validate(const uint8_t *blob, size_t blob_size, struct spg4_parse
 		}
 	}
 
+	uint32_t num_presets = 0u, num_deltas = 0u;
+	const struct spg3_preset_desc *presets = NULL;
+	const struct spg4_preset_delta_desc *deltas = NULL;
+	if (h->version == SPG4_VERSION_PRESETS) {
+		if (blob_size < sizeof(struct spg4_header) + sizeof(struct spg4_preset_footer)) {
+			return false;
+		}
+		size_t body_end = blob_size - sizeof(struct spg4_preset_footer);
+		struct spg4_preset_footer ftr;
+		memcpy(&ftr, blob + body_end, sizeof(ftr));
+		if (ftr.magic != SPG4_PRESET_MAGIC || ftr.num_presets > SPG4_MAX_PRESETS) {
+			return false;
+		}
+		if ((ftr.presets_off & 3u) != 0u || (ftr.deltas_off & 3u) != 0u ||
+		    !range_ok(body_end, ftr.presets_off, ftr.num_presets, sizeof(struct spg3_preset_desc)) ||
+		    !range_ok(body_end, ftr.deltas_off, ftr.num_deltas, sizeof(struct spg4_preset_delta_desc))) {
+			return false;
+		}
+		presets = (ftr.num_presets > 0u) ? (const struct spg3_preset_desc *)(blob + ftr.presets_off) : NULL;
+		deltas  = (ftr.num_deltas > 0u)  ? (const struct spg4_preset_delta_desc *)(blob + ftr.deltas_off) : NULL;
+		for (uint32_t pi = 0u; pi < ftr.num_presets; pi++) {
+			if ((uint64_t)presets[pi].first_delta + (uint64_t)presets[pi].num_deltas > ftr.num_deltas) {
+				return false;
+			}
+		}
+		for (uint32_t di = 0u; di < ftr.num_deltas; di++) {
+			const struct spg4_preset_delta_desc *dl = &deltas[di];
+			if (dl->stage_idx >= h->num_stages || dl->buf_id >= h->num_bufs || dl->length == 0u ||
+			    (uint64_t)dl->dst_offset + (uint64_t)dl->length > (uint64_t)bufs[dl->buf_id].alloc_size ||
+			    (uint64_t)dl->file_offset + (uint64_t)dl->length > (uint64_t)body_end) {
+				return false;
+			}
+		}
+		num_presets = ftr.num_presets;
+		num_deltas = ftr.num_deltas;
+	}
+
 	out->hdr = h;
 	out->ctxs = ctxs;
 	out->stages = stages;
@@ -582,9 +621,81 @@ spg4_parse_and_validate(const uint8_t *blob, size_t blob_size, struct spg4_parse
 	out->chunks = chunks;
 	out->relocs = relocs;
 	out->dyn_patches = dyn;
+	out->num_presets = num_presets;
+	out->num_deltas = num_deltas;
+	out->presets = presets;
+	out->deltas = deltas;
 	out->blob = blob;
 	out->blob_size = blob_size;
 	return true;
+}
+
+uint32_t
+spg4_select_iso_preset(const struct spg4_parsed *p, float iso, bool *found_out)
+{
+	if (found_out != NULL) {
+		*found_out = false;
+	}
+	if (p == NULL || p->presets == NULL || p->num_presets == 0u) {
+		return 0u;
+	}
+	if (!isfinite(iso) || iso < 50.0f) {
+		iso = 100.0f;
+	}
+	float log_iso = log2f(iso);
+	uint32_t best = 0u;
+	float best_dist = 1e9f;
+	bool found = false;
+	for (uint32_t i = 0u; i < p->num_presets; i++) {
+		if (p->presets[i].pad != SPG3_PRESET_KIND_ISO) {
+			continue;
+		}
+		float piso = (float)(p->presets[i].iso > 0u ? p->presets[i].iso : 100u);
+		float d = fabsf(log_iso - log2f(piso));
+		if (!found || d < best_dist) {
+			best_dist = d;
+			best = i;
+			found = true;
+		}
+	}
+	if (found_out != NULL) {
+		*found_out = found;
+	}
+	return best;
+}
+
+uint32_t
+spg4_select_adrc_preset(const struct spg4_parsed *p, float drc, bool *found_out)
+{
+	if (found_out != NULL) {
+		*found_out = false;
+	}
+	if (p == NULL || p->presets == NULL || p->num_presets == 0u) {
+		return 0u;
+	}
+	if (!isfinite(drc) || drc < 1.0f) {
+		drc = 1.0f;
+	}
+	float log_drc = log2f(drc);
+	uint32_t best = 0u;
+	float best_dist = 1e9f;
+	bool found = false;
+	for (uint32_t i = 0u; i < p->num_presets; i++) {
+		if (p->presets[i].pad != SPG3_PRESET_KIND_OFE_ADRC) {
+			continue;
+		}
+		float pdrc = (p->presets[i].iso >= 500u) ? ((float)p->presets[i].iso / 1000.0f) : 1.0f;
+		float d = fabsf(log_drc - log2f(pdrc));
+		if (!found || d < best_dist) {
+			best_dist = d;
+			best = i;
+			found = true;
+		}
+	}
+	if (found_out != NULL) {
+		*found_out = found;
+	}
+	return best;
 }
 
 uint32_t
@@ -1715,9 +1826,10 @@ sp_load_spg4_locked(void)
 	g_sp.spg4_mem = mem;
 	g_sp.spg4_size = mem_sz;
 	g_sp.spg4_loaded = true;
-	redwood_camera_say("spectra-mfnr: loaded %s (%ld B -> %zu B, ctxs=%u stages=%u bufs=%u raw_frames=%u dyn=%u)",
-	    path, sz, mem_sz, g_sp.spg4.hdr->num_ctxs, g_sp.spg4.hdr->num_stages,
-	    g_sp.spg4.hdr->num_bufs, g_sp.spg4.hdr->num_raw_frames, g_sp.spg4.hdr->num_dyn_patches);
+	redwood_camera_say("spectra-mfnr: loaded %s (%ld B -> %zu B, v%u ctxs=%u stages=%u bufs=%u raw_frames=%u dyn=%u presets=%u deltas=%u)",
+	    path, sz, mem_sz, g_sp.spg4.hdr->version, g_sp.spg4.hdr->num_ctxs, g_sp.spg4.hdr->num_stages,
+	    g_sp.spg4.hdr->num_bufs, g_sp.spg4.hdr->num_raw_frames, g_sp.spg4.hdr->num_dyn_patches,
+	    g_sp.spg4.num_presets, g_sp.spg4.num_deltas);
 	return true;
 }
 
@@ -1822,6 +1934,27 @@ sp_ensure_spg4_ready_locked(void)
 	redwood_camera_say("spectra-mfnr: Titan 980 5F-MFNR dual-ICP session READY (icp0=%#x icp1=%#x ctxs=%u bufs=%u)",
 	    boot.fw_version[0], boot.fw_version[1], p->hdr->num_ctxs, p->hdr->num_bufs);
 	return true;
+}
+
+static int
+sp_apply_spg4_stage_preset_locked(uint32_t st_i, uint32_t preset_idx)
+{
+	const struct spg4_parsed *p = &g_sp.spg4;
+	if (p->presets == NULL || p->deltas == NULL || preset_idx >= p->num_presets) {
+		return 0;
+	}
+	const struct spg3_preset_desc *pr = &p->presets[preset_idx];
+	for (uint32_t i = 0u; i < pr->num_deltas; i++) {
+		const struct spg4_preset_delta_desc *dl = &p->deltas[pr->first_delta + i];
+		if (dl->stage_idx != st_i) {
+			continue;
+		}
+		if (sp_buf_write(g_sp.fd, g_sp.kern_buf_id[dl->buf_id], dl->dst_offset,
+		    p->blob + dl->file_offset, dl->length) != 0) {
+			return -1;
+		}
+	}
+	return 0;
 }
 
 static int
@@ -2255,7 +2388,14 @@ isp_spectra_render_still_mfnr_nv12(const struct isp *isp, const struct redwood_c
 	memcpy(a3.ccm, isp->ccm, sizeof(a3.ccm));
 	a3.has_ccm = true;
 
-	/* 3. Execute all 13 hardware MFNR stages (Anchor OFE -> Prefilter -> 4x Non-Anchor OFE -> 4x Blend -> 3x PostFilter)! */
+	/* 3. Select live per-shot orthogonal Stock OFE ADRC (1.00..2.40x) & IPE ISO (100..6400) presets,
+	 *    then execute all 13 hardware MFNR stages (Anchor OFE -> Prefilter -> 4x Non-Anchor OFE -> 4x Blend -> 3x PostFilter)! */
+	bool has_iso_pi = false, has_adrc_pi = false;
+	uint32_t iso_pi = spg4_select_iso_preset(p, eff_iso, &has_iso_pi);
+	uint32_t adrc_pi = spg4_select_adrc_preset(p, want_drc, &has_adrc_pi);
+	uint32_t applied_iso_tier = has_iso_pi ? p->presets[iso_pi].iso : 0u;
+	float applied_adrc_tier = has_adrc_pi ? ((float)p->presets[adrc_pi].iso / 1000.0f) : 0.0f;
+
 	uint32_t raw_bytes = f->stride * f->height;
 	uint64_t total_hw_us = 0u;
 	uint64_t req_base = g_sp.frames_done * 32ULL + 1ULL;
@@ -2291,6 +2431,18 @@ isp_spectra_render_still_mfnr_nv12(const struct isp *isp, const struct redwood_c
 				pthread_mutex_unlock(&g_sp.lock);
 				return false;
 			}
+		}
+		if (has_adrc_pi && sp_apply_spg4_stage_preset_locked(s, adrc_pi) != 0) {
+			redwood_camera_say("spectra-mfnr: stage %u ADRC preset write failed", s);
+			sp_teardown_hw_locked();
+			pthread_mutex_unlock(&g_sp.lock);
+			return false;
+		}
+		if (has_iso_pi && sp_apply_spg4_stage_preset_locked(s, iso_pi) != 0) {
+			redwood_camera_say("spectra-mfnr: stage %u ISO preset write failed", s);
+			sp_teardown_hw_locked();
+			pthread_mutex_unlock(&g_sp.lock);
+			return false;
 		}
 		if (sp_apply_spg4_stage_dyn_locked(s, &a3, ica_mats) != 0) {
 			redwood_camera_say("spectra-mfnr: stage %u dyn 3A/ICA1 write failed", s);
@@ -2338,10 +2490,11 @@ isp_spectra_render_still_mfnr_nv12(const struct isp *isp, const struct redwood_c
 	if (spectra_ms_out != NULL) {
 		*spectra_ms_out = total_ms;
 	}
-	redwood_camera_say("spectra-mfnr: Titan 980 5F-MFNR shot #%llu %ux%u OK in %.1f ms (align=%.1fms hw=%.1fms, anchor=%u bdrop=%u shift<=%.1fpx fail=%u, iso=%.0f wb=%.2f/%.2f dg=%.2f drc=%.2f)",
+	redwood_camera_say("spectra-mfnr: Titan 980 5F-MFNR shot #%llu %ux%u OK in %.1f ms (align=%.1fms hw=%.1fms, anchor=%u bdrop=%u shift<=%.1fpx fail=%u, iso=%.0f->T%u wb=%.2f/%.2f dg=%.2f drc=%.2f->T%.2f ccm=%.2f/%.2f/%.2f)",
 	    (unsigned long long)shot_no, width, height, total_ms, align_ms,
 	    (double)total_hw_us / 1000.0, anchor_idx, blur_dropped, max_shift_px, align_failed,
-	    eff_iso, a3.r_gain, a3.b_gain, a3.digital_gain, want_drc);
+	    eff_iso, applied_iso_tier, a3.r_gain, a3.b_gain, a3.digital_gain, want_drc, applied_adrc_tier,
+	    a3.ccm[0][0], a3.ccm[1][1], a3.ccm[2][2]);
 	return true;
 }
 

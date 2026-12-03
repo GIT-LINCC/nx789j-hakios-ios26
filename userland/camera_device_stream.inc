@@ -1824,6 +1824,7 @@ worker(void *context)
 
 		bool used_stock_awb = false;
 		bool used_stock_aec = false;
+		bool used_stock_ccm = false;
 		if (run_3a && f->sensor == 1u && bg_grid != NULL && !cam3ad_client_is_disabled(&cam3ad)) {
 			if (!af.eep_loaded) {
 				memset(&af.eep, 0, sizeof(af.eep));
@@ -1901,13 +1902,19 @@ worker(void *context)
 						}
 						used_stock_aec = true;
 					}
+					if (r3a.has_ccm && isfinite(r3a.ccm[0]) && isfinite(r3a.ccm[4]) && isfinite(r3a.ccm[8]) &&
+					    r3a.ccm[0] > 0.5f && r3a.ccm[4] > 0.5f && r3a.ccm[8] > 0.5f) {
+						isp_set_ccm(&isp, r3a.ccm);
+						used_stock_ccm = true;
+					}
 					if (s->frames == 0 || s->frames == 5 || s->frames == 15 ||
 					    s->frames == 30 || s->frames == 60 || (s->frames % 300) == 0) {
-						say("cam3ad: f=%llu (%uus) aec=%u(Lux=%.1f ISO=%u ET=%.2fms G=%.2fx ADRC=%.2f st=%u) awb=%u(R=%.3f B=%.3f CCT=%uK st=%u)",
+						say("cam3ad: f=%llu (%uus) aec=%u(Lux=%.1f ISO=%u ET=%.2fms G=%.2fx ADRC=%.2f st=%u) awb=%u(R=%.3f B=%.3f CCT=%uK st=%u) ccm=%u(%.2f,%.2f,%.2f)",
 						    (unsigned long long)f->sequence, r3a.proc_us,
 						    r3a.aec_valid, r3a.lux_index, r3a.iso,
 						    (double)r3a.next_exp_ns * 1e-6, r3a.next_gain, r3a.adrc_gain, r3a.aec_settled,
-						    r3a.awb_valid, r3a.wb_r, r3a.wb_b, r3a.cct, r3a.awb_state);
+						    r3a.awb_valid, r3a.wb_r, r3a.wb_b, r3a.cct, r3a.awb_state,
+						    r3a.has_ccm, isp.ccm[0][0], isp.ccm[1][1], isp.ccm[2][2]);
 					}
 				} else {
 					isp.ae_wait = saved_wait;
@@ -1928,7 +1935,14 @@ worker(void *context)
 				}
 			}
 			if (lux >= 0) {
+				float saved_ccm[3][3];
+				if (used_stock_ccm) {
+					memcpy(saved_ccm, isp.ccm, sizeof(saved_ccm));
+				}
 				isp_tune(&isp, lux, cct);
+				if (used_stock_ccm) {
+					memcpy(isp.ccm, saved_ccm, sizeof(isp.ccm));
+				}
 			}
 		}
 		isp.zoom = s->zoom;

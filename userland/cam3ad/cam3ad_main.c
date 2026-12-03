@@ -14,6 +14,7 @@
  */
 #include "bionic_elf.h"
 #include "bionic_shims.h"
+#include "cam3ad_ccm.h"
 #include "cam3ad_ipc.h"
 
 #include <errno.h>
@@ -269,8 +270,11 @@ typedef struct {
 	uint64_t             last_aec_exp_ns;
 	float                last_aec_gain;
 	float                last_lux;
+	float                last_cct;
+	float                last_adrc;
 	double               start_ev;
 	double               aec_hist_ev[16];
+	cam3ad_cc14_table_t  cc14;
 	bool                 verbose;
 } cam3ad_state_t;
 
@@ -395,6 +399,13 @@ cam3ad_load_libs(cam3ad_state_t *st, const char *lib_dir)
 	    !st->pd_plain16 || !st->pd_out || !st->pd_cal || !st->pd_init_p) {
 		fprintf(stderr, "cam3ad: OOM allocating scratch buffers\n");
 		return -6;
+	}
+
+	if (cam3ad_cc14_load_file(tuned_path, &st->cc14)) {
+		fprintf(stderr, "cam3ad: loaded stock cc14_ipe_v2 2D CCM (%u lux bands, %u matrices, flash=%d)\n",
+		    st->cc14.num_lights, st->cc14.total_mats, st->cc14.has_flash ? 1 : 0);
+	} else {
+		fprintf(stderr, "cam3ad: WARNING: cc14_ipe_v2 parse failed for %s\n", tuned_path);
 	}
 
 	st->libs_loaded = true;
@@ -575,6 +586,8 @@ cam3ad_handle_reset(cam3ad_state_t *st, const cam3ad_reset_req_t *req, cam3ad_re
 	st->last_aec_exp_ns = req->init_exp_ns > 0u ? req->init_exp_ns : 16665625ULL;
 	st->last_aec_gain = req->init_gain >= 1.0f ? req->init_gain : 3.0f;
 	st->last_lux = 250.0f;
+	st->last_cct = 5000.0f;
+	st->last_adrc = 1.0f;
 
 	/* ---- 1. Create & configure Stock AWB with live OV50E40 OTP calibration ---- */
 	awb_otp_cal_t otp;
@@ -899,6 +912,7 @@ cam3ad_handle_step_3a(cam3ad_state_t *st, const cam3ad_step_3a_req_t *req, cam3a
 			resp->next_exp_ns = exp_items[0].exposureTimeNs;
 			resp->next_gain = exp_items[0].linearGain;
 			resp->adrc_gain = adrc;
+			st->last_adrc = adrc;
 			resp->digital_gain = dg;
 			resp->lux_index = st->last_lux;
 			resp->avg_luma = isfinite(avg_luma) ? avg_luma : 0.0f;
@@ -950,11 +964,20 @@ cam3ad_handle_step_3a(cam3ad_state_t *st, const cam3ad_step_3a_req_t *req, cam3a
 				resp->wb_g = 1.0f;
 				resp->wb_b = wb;
 				resp->cct = (cct >= 1500u && cct <= 15000u) ? cct : 5000u;
+				st->last_cct = (float)resp->cct;
 				resp->awb_decision = dec;
 				resp->awb_state = state;
 			}
 		}
 	}
+
+	/* ---- 3. Live Stock 2D (LuxIndex x CCT) cc14_ipe_v2 3x3 CCM + LTM ADRC gain ---- */
+	if (st->cc14.loaded) {
+		if (cam3ad_cc14_eval(&st->cc14, st->last_lux, st->last_cct, false, resp->ccm)) {
+			resp->has_ccm = 1u;
+		}
+	}
+	resp->ltm_gain = st->last_adrc;
 
 	st->frames_3a++;
 	resp->proc_us = (uint32_t)(mono_us() - t0);
@@ -1245,12 +1268,13 @@ run_selftest(cam3ad_state_t *st)
 		cam3ad_handle_step_3a(st, s3a, &resp3a);
 	}
 	free(s3a);
-	printf("CAM3AD_SELFTEST_PASS aec(ok=%u lux=%.1f iso=%u et=%.2fms g=%.2fx adrc=%.2f) awb(ok=%u wb=%.3f/%.3f/%.3f cct=%uK st=%u) pd_ready=%u us=%u\n",
+	printf("CAM3AD_SELFTEST_PASS aec(ok=%u lux=%.1f iso=%u et=%.2fms g=%.2fx adrc=%.2f) awb(ok=%u wb=%.3f/%.3f/%.3f cct=%uK st=%u) ccm(ok=%u diag=%.3f/%.3f/%.3f) pd_ready=%u us=%u\n",
 	    resp3a.aec_valid, resp3a.lux_index, resp3a.iso,
 	    (double)resp3a.next_exp_ns * 1e-6, resp3a.next_gain, resp3a.adrc_gain,
 	    resp3a.awb_valid, resp3a.wb_r, resp3a.wb_g, resp3a.wb_b, resp3a.cct, resp3a.awb_state,
+	    resp3a.has_ccm, resp3a.ccm[0], resp3a.ccm[4], resp3a.ccm[8],
 	    rresp.pdlib_ready, resp3a.proc_us);
-	return (resp3a.aec_valid && resp3a.awb_valid && rresp.pdlib_ready) ? 0 : 2;
+	return (resp3a.aec_valid && resp3a.awb_valid && resp3a.has_ccm && rresp.pdlib_ready) ? 0 : 2;
 }
 
 static const char *

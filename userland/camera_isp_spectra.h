@@ -57,10 +57,13 @@
 #define SPG4_MAGIC                  0x34475053u /* "SPG4" */
 #define SP4Z_MAGIC                  0x5a345053u /* "SP4Z" zlib-compressed SPG4 */
 #define SPG4_VERSION                4u
+#define SPG4_VERSION_PRESETS        5u          /* SPG4 v5: appends SP4P multi-ISO & multi-ADRC presets */
+#define SPG4_PRESET_MAGIC           0x50345053u /* "SP4P" */
 #define SPG4_MAX_CTXS               16u
 #define SPG4_MAX_STAGES             32u
 #define SPG4_MAX_BUFS               128u
 #define SPG4_MAX_RAW_FRAMES         8u
+#define SPG4_MAX_PRESETS            32u
 #define SPG4_DS16_W                 256u
 #define SPG4_DS16_H                 192u
 
@@ -246,21 +249,44 @@ struct spg4_dyn_patch_desc {
 	uint32_t aux;
 };
 
+struct spg4_preset_delta_desc {
+	uint32_t stage_idx;
+	uint32_t buf_id;
+	uint32_t dst_offset;
+	uint32_t length;
+	uint32_t file_offset;
+};
+
+struct spg4_preset_footer {
+	uint32_t magic;
+	uint32_t presets_off;
+	uint32_t num_presets;
+	uint32_t deltas_off;
+	uint32_t num_deltas;
+	uint32_t reserved;
+};
+
 struct spg4_parsed {
-	const struct spg4_header         *hdr;
-	const struct spg4_ctx_desc       *ctxs;
-	const struct spg4_stage_desc     *stages;
-	const struct spg4_buf_desc       *bufs;
-	const struct spg4_chunk_desc     *chunks;
-	const struct spg4_reloc_desc     *relocs;
-	const struct spg4_dyn_patch_desc *dyn_patches;
-	const uint8_t                    *blob;
-	size_t                            blob_size;
+	const struct spg4_header             *hdr;
+	const struct spg4_ctx_desc           *ctxs;
+	const struct spg4_stage_desc         *stages;
+	const struct spg4_buf_desc           *bufs;
+	const struct spg4_chunk_desc         *chunks;
+	const struct spg4_reloc_desc         *relocs;
+	const struct spg4_dyn_patch_desc     *dyn_patches;
+	uint32_t                              num_presets;
+	uint32_t                              num_deltas;
+	const struct spg3_preset_desc        *presets;
+	const struct spg4_preset_delta_desc  *deltas;
+	const uint8_t                        *blob;
+	size_t                                blob_size;
 };
 
 /* Pure math & SPG3/SPG4 validation + DS16/DS2 alignment helpers (host-tested under ASan+UBSan). */
 bool spg3_parse_and_validate(const uint8_t *blob, size_t blob_size, struct spg3_parsed *out);
 bool spg4_parse_and_validate(const uint8_t *blob, size_t blob_size, struct spg4_parsed *out);
+uint32_t spg4_select_iso_preset(const struct spg4_parsed *p, float iso, bool *found_out);
+uint32_t spg4_select_adrc_preset(const struct spg4_parsed *p, float drc, bool *found_out);
 uint32_t spg4_encode_ica1_f24(double val);
 double spg4_decode_ica1_f24(uint32_t word);
 void spg4_encode_ica1_matrix_hw(const double h9_fullres[9], uint32_t out_hw[9]);

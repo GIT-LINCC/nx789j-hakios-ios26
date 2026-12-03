@@ -1003,7 +1003,8 @@ do_run_spg3(const char *spg3_path, const char *raw_src, const char *nv12_out_pat
 /* ---- Phase A Multi-Stage MFNR SPG4 Verbatim Replay Runner (uses camera_isp_spectra.h structs) ---- */
 
 static int
-do_run_spg4(int fd, const char *spg4_path, const char *raw_prefix, const char *nv21_out_path)
+do_run_spg4(int fd, const char *spg4_path, const char *raw_prefix, const char *nv21_out_path,
+    float opt_iso, float opt_drc)
 {
 	size_t blob_sz = 0;
 	uint8_t *blob = read_entire_file(spg4_path, &blob_sz);
@@ -1012,39 +1013,33 @@ do_run_spg4(int fd, const char *spg4_path, const char *raw_prefix, const char *n
 		free(blob);
 		return 10;
 	}
-	const struct spg4_header *hdr = (const struct spg4_header *)blob;
-	if (hdr->magic != SPG4_MAGIC || hdr->version != SPG4_VERSION ||
-	    hdr->num_ctxs == 0 || hdr->num_ctxs > 16u ||
-	    hdr->num_stages == 0 || hdr->num_stages > 64u ||
-	    hdr->num_bufs == 0 || hdr->num_bufs > 128u ||
-	    hdr->num_raw_frames == 0 || hdr->num_raw_frames > 16u ||
-	    hdr->raw_in_buf >= hdr->num_bufs || hdr->nv12_out_buf >= hdr->num_bufs) {
-		fprintf(stderr, "FAIL: bad SPG4 header magic=%#x ver=%u ctxs=%u st=%u bufs=%u raws=%u\n",
-		    hdr->magic, hdr->version, hdr->num_ctxs, hdr->num_stages, hdr->num_bufs, hdr->num_raw_frames);
+	struct spg4_parsed p4;
+	if (!spg4_parse_and_validate(blob, blob_sz, &p4)) {
+		fprintf(stderr, "FAIL: bad SPG4 blob %s (%zu B)\n", spg4_path, blob_sz);
 		free(blob);
 		return 11;
 	}
+	const struct spg4_header *hdr = p4.hdr;
+	const struct spg4_ctx_desc *ctxs = p4.ctxs;
+	const struct spg4_stage_desc *stages = p4.stages;
+	const struct spg4_buf_desc *bufs = p4.bufs;
+	const struct spg4_chunk_desc *chunks = p4.chunks;
+	const struct spg4_reloc_desc *relocs = p4.relocs;
 
-	size_t off = sizeof(struct spg4_header);
-	const struct spg4_ctx_desc *ctxs = (const struct spg4_ctx_desc *)(blob + off);
-	off += (size_t)hdr->num_ctxs * sizeof(*ctxs);
-	const struct spg4_stage_desc *stages = (const struct spg4_stage_desc *)(blob + off);
-	off += (size_t)hdr->num_stages * sizeof(*stages);
-	const struct spg4_buf_desc *bufs = (const struct spg4_buf_desc *)(blob + off);
-	off += (size_t)hdr->num_bufs * sizeof(*bufs);
-	const struct spg4_chunk_desc *chunks = (const struct spg4_chunk_desc *)(blob + off);
-	off += (size_t)hdr->num_chunks * sizeof(*chunks);
-	const struct spg4_reloc_desc *relocs = (const struct spg4_reloc_desc *)(blob + off);
-	off += (size_t)hdr->num_relocs * sizeof(*relocs);
-	if (off > blob_sz) {
-		fprintf(stderr, "FAIL: truncated SPG4 tables\n");
-		free(blob);
-		return 12;
+	bool use_iso_p = false, use_adrc_p = false;
+	uint32_t iso_pi = 0u, adrc_pi = 0u;
+	if (opt_iso > 0.0f) {
+		iso_pi = spg4_select_iso_preset(&p4, opt_iso, &use_iso_p);
+	}
+	if (opt_drc > 0.0f) {
+		adrc_pi = spg4_select_adrc_preset(&p4, opt_drc, &use_adrc_p);
 	}
 
-	printf("[SPG4] %s (%zu B): ctxs=%u stages=%u bufs=%u chunks=%u relocs=%u raws=%u %ux%u\n",
-	    spg4_path, blob_sz, hdr->num_ctxs, hdr->num_stages, hdr->num_bufs,
-	    hdr->num_chunks, hdr->num_relocs, hdr->num_raw_frames, hdr->raw_width, hdr->raw_height);
+	printf("[SPG4] %s (%zu B, v%u): ctxs=%u stages=%u bufs=%u chunks=%u relocs=%u presets=%u raws=%u %ux%u (iso_p=%u/%u adrc_p=%u/%u)\n",
+	    spg4_path, blob_sz, hdr->version, hdr->num_ctxs, hdr->num_stages, hdr->num_bufs,
+	    hdr->num_chunks, hdr->num_relocs, p4.num_presets, hdr->num_raw_frames, hdr->raw_width, hdr->raw_height,
+	    use_iso_p ? p4.presets[iso_pi].iso : 0u, use_iso_p ? 1u : 0u,
+	    use_adrc_p ? p4.presets[adrc_pi].iso : 0u, use_adrc_p ? 1u : 0u);
 
 	/* Load all N RAW10 input frames into RAM first so hardware timing is pure! */
 	const uint32_t raw_bytes = hdr->raw_stride * hdr->raw_height;
@@ -1201,6 +1196,30 @@ do_run_spg4(int fd, const char *spg4_path, const char *raw_prefix, const char *n
 				goto cleanup;
 			}
 		}
+		if (use_adrc_p) {
+			const struct spg3_preset_desc *pr = &p4.presets[adrc_pi];
+			for (uint32_t di = 0; di < pr->num_deltas; di++) {
+				const struct spg4_preset_delta_desc *dl = &p4.deltas[pr->first_delta + di];
+				if (dl->stage_idx != s) continue;
+				if (spectra_buf_write_chunked(fd, kern_buf_id[dl->buf_id], dl->dst_offset,
+				    blob + dl->file_offset, dl->length) != 0) {
+					rc = 48;
+					goto cleanup;
+				}
+			}
+		}
+		if (use_iso_p) {
+			const struct spg3_preset_desc *pr = &p4.presets[iso_pi];
+			for (uint32_t di = 0; di < pr->num_deltas; di++) {
+				const struct spg4_preset_delta_desc *dl = &p4.deltas[pr->first_delta + di];
+				if (dl->stage_idx != s) continue;
+				if (spectra_buf_write_chunked(fd, kern_buf_id[dl->buf_id], dl->dst_offset,
+				    blob + dl->file_offset, dl->length) != 0) {
+					rc = 49;
+					goto cleanup;
+				}
+			}
+		}
 
 		const struct spg4_ctx_desc *cd = &ctxs[st->ctx_id];
 		struct spectra_frame_req fr;
@@ -1300,7 +1319,9 @@ main(int argc, char **argv)
 		const char *raw_save = (argc >= 6) ? argv[5] : NULL;
 		rc = do_run_frame(fd, argv[2], argv[3], argv[4], raw_save);
 	} else if (argc >= 5 && strcmp(argv[1], "--run-spg4") == 0) {
-		rc = do_run_spg4(fd, argv[2], argv[3], argv[4]);
+		float opt_iso = (argc >= 6) ? (float)atof(argv[5]) : 0.0f;
+		float opt_drc = (argc >= 7) ? (float)atof(argv[6]) : 0.0f;
+		rc = do_run_spg4(fd, argv[2], argv[3], argv[4], opt_iso, opt_drc);
 	} else if (argc >= 2 && strcmp(argv[1], "--info") == 0) {
 		struct spectra_device_info info;
 		memset(&info, 0, sizeof(info));
