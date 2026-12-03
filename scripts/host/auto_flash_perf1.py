@@ -265,26 +265,46 @@ def main(argv: list[str] | None = None) -> int:
     import hot  # noqa: PLC0415
     from usb_cdc_terminal_v2 import list_serial_ports, open_port  # noqa: PLC0415
 
+    def hot_run(client: Any, cmd_str: str, timeout_s: float = 35.0) -> tuple[int, str]:
+        full = "export PATH=/var/jb/usr/sbin:/var/jb/usr/bin:/var/jb/bin:/usr/sbin:/sbin:/usr/bin:/bin; " + cmd_str
+        st, data = client.call(hot.OP_RUN, b"/var/jb/usr/bin/sh\x00-c\x00" + full.encode("utf-8") + b"\x00", timeout_s=timeout_s)
+        if st != 0:
+            return st, data.decode("utf-8", errors="replace")
+        if len(data) < 4:
+            return 0, ""
+        rc = struct.unpack_from("<i", data, 0)[0]
+        return rc, data[4:].decode("utf-8", errors="replace").strip()
+
     # 1. If device is currently on iOS (COM7 hotd), trigger clean reboot into Android Slot B
     if not wait_adb(timeout_s=4.0):
         try:
             port = hot.find_hotd_port(None)
-            print(f"[auto_flash_perf1] Rebooting iOS ({port}) -> Android Slot B ...")
+            print(f"[auto_flash_perf1] Rebooting iOS ({port}) -> Android Slot B ...", flush=True)
             with hot.HotClient(port) as c:
-                c.call(hot.OP_RUN, b"/sbin/reboot", timeout_s=10.0)
+                try:
+                    st, rb_out = c.call(
+                        hot.OP_RUN,
+                        b"/var/jb/usr/bin/sh\x00-c\x00export PATH=/var/jb/usr/sbin:/var/jb/sbin:/var/jb/usr/bin:/sbin:/usr/sbin:/bin:/usr/bin; sync; launchctl reboot || reboot\x00",
+                        timeout_s=8.0,
+                    )
+                    print(f"  reboot cmd st={st}", flush=True)
+                except Exception as exc:
+                    print(f"  reboot sent ({exc})", flush=True)
+            time.sleep(12.0)
         except Exception as exc:
-            print(f"[auto_flash_perf1] Reboot trigger note: {exc} (continuing to wait for ADB)")
+            print(f"[auto_flash_perf1] Reboot trigger note: {exc} (continuing to wait for ADB)", flush=True)
         if not wait_adb(timeout_s=150.0):
             raise RuntimeError("Timed out waiting for Android Slot B ADB after reboot")
 
-    # 2. Flash Slot A single-trial (retry=1) with strict Slot B SHA guard
+    # 2. Flash Slot A single-trial (retry=1) with strict Slot B SHA guard (NEVER re-flash on panic!)
+    print("[auto_flash_perf1] Running run_stage1_trial.py (Slot A retry=1 ONLY; Slot B & LUN 5 untouched)...", flush=True)
+    subprocess.run(flash_cmd, check=True)
+
+    # 3. Start COM6 continuous logger immediately after flash reboot and wait for booted iOS 26.6.2 COM7 hotd
     com6_path = run_dir / "com6_live.log"
     com6 = Com6ContinuousLogger(com6_path, list_serial_ports, open_port)
     com6.start()
     try:
-        subprocess.run(flash_cmd, check=True)
-
-        # 3. Wait for booted iOS 26.6.2 COM7 hotd
         t0 = time.monotonic()
         hot_port = None
         while time.monotonic() - t0 < args.boot_timeout_s:
@@ -299,33 +319,50 @@ def main(argv: list[str] | None = None) -> int:
             time.sleep(2.0)
         if not hot_port:
             raise RuntimeError(f"Timed out waiting for iOS COM7 hotd after {args.boot_timeout_s}s")
-        print(f"[auto_flash_perf1] iOS 26.6.2 COM7 online ({hot_port}) after {time.monotonic() - t0:.1f}s; settling {args.settle_s}s ...")
+        print(f"[auto_flash_perf1] iOS 26.6.2 COM7 online ({hot_port}) after {time.monotonic() - t0:.1f}s; settling {args.settle_s}s ...", flush=True)
         time.sleep(args.settle_s)
 
-        # 4. Non-regression smoke checks (Wi-Fi en0, /var RW, cam3ad, cleanup)
+        # 4. Non-regression smoke checks (Wi-Fi en0, /var RW, ADSP, Camera cam3ad + spectra_test, GPU G1 binaries, ps, cleanup)
+        #    NEVER run full GPU-ISP iris_enc_test early after cold boot!
         smoke: dict[str, str] = {}
         with hot.HotClient(hot_port) as c:
             for name, cmd in (
                 ("bootargs", "sysctl -n kern.bootargs"),
-                ("var_rw", "sh -c 'echo ok > /private/var/tmp/perf1_rw_chk && cat /private/var/tmp/perf1_rw_chk && rm -f /private/var/tmp/perf1_rw_chk'"),
-                ("wifi_en0", "ifconfig en0 | head -n 5"),
+                ("var_rw", "echo perf1_ok > /private/var/tmp/perf1_rw_chk && sync && cat /private/var/tmp/perf1_rw_chk && rm -f /private/var/tmp/perf1_rw_chk"),
+                ("wifi_en0", "ifconfig en0 | head -n 8"),
+                ("gpu_g1_bins", "ls -la /redwood/lib/RedwoodMetal.bundle/libvulkan_freedreno.dylib /redwood/lib/RedwoodMetal.bundle/RedwoodMetal /redwood/sbin/init; sha256sum /redwood/lib/RedwoodMetal.bundle/libvulkan_freedreno.dylib /redwood/lib/RedwoodMetal.bundle/RedwoodMetal 2>/dev/null || shasum -a 256 /redwood/lib/RedwoodMetal.bundle/libvulkan_freedreno.dylib /redwood/lib/RedwoodMetal.bundle/RedwoodMetal 2>/dev/null || true"),
+                ("gpu_sysctls", "for k in hw.nx789j_gpu_stats hw.nx789j_gpu_min_mhz hw.nx789j_gpu_max_mhz hw.nx789j_gpu_lock_mhz; do echo \"[$k]=$(sysctl -n $k 2>&1)\"; done"),
+                ("adsp_audio", "ps aux 2>/dev/null | grep -E 'audiomxd|SpringBoard|backboardd|cam3ad|bluetoothd|hotd' | grep -v grep || true"),
                 ("cam3ad_ping", "/redwood/bin/cam3ad --ping 2>&1 || true"),
-                ("gpu_stats", "sysctl -n hw.nx789j_gpu_stats 2>&1 || true"),
+                ("spectra_selftest", "/redwood/bin/spectra_test --selftest 2>&1 | tail -n 25 || true"),
+                ("cleanup", "rm -rf /private/var/tmp/perf1* && echo CLEAN_OK"),
             ):
-                st, data = c.call(hot.OP_RUN, cmd.encode("utf-8"), timeout_s=20.0)
-                smoke[name] = f"rc={st}: {data.decode('utf-8', errors='replace').strip()}"
+                rc, out = hot_run(c, cmd, timeout_s=35.0)
+                smoke[name] = f"rc={rc}: {out}"
+                print(f"  [smoke:{name}] rc={rc}", flush=True)
         (run_dir / "smoke_checks.json").write_text(json.dumps(smoke, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+        # 5. Run live reversible benchmark while COM6 keeps capturing governor/PSCI/fan telemetry!
+        after_json = run_dir / "perf1_after.json"
+        subprocess.run([
+            sys.executable, str(BENCH_SYSOPT_LIVE),
+            "--live",
+            "--port", hot_port,
+            "--out", str(after_json),
+        ], check=True)
+        # Wait 10s so COM6 flushes post-bench PSCI/governor telemetry lines before closing
+        time.sleep(10.0)
     finally:
         com6.stop()
 
-    # 5. Run live reversible benchmark + A/B comparison report
-    after_json = run_dir / "perf1_after.json"
-    subprocess.run([
+    # Merge full COM6 log metrics into perf1_after.json and run A/B comparison
+    after_data = json.loads((run_dir / "perf1_after.json").read_text(encoding="utf-8"))
+    com6_parsed = json.loads(subprocess.check_output([
         sys.executable, str(BENCH_SYSOPT_LIVE),
-        "--live",
-        "--log", str(com6_path),
-        "--out", str(after_json),
-    ], check=True)
+        "--parse-log", str(com6_path),
+    ], text=True, encoding="utf-8"))
+    com6_parsed["live_bench"] = after_data.get("live_bench")
+    (run_dir / "perf1_after.json").write_text(json.dumps(com6_parsed, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     if args.baseline_log.is_file():
         before_json = run_dir / "baseline_before.json"
@@ -337,12 +374,12 @@ def main(argv: list[str] | None = None) -> int:
         ], check=True)
         subprocess.run([
             sys.executable, str(BENCH_SYSOPT_LIVE),
-            "--compare", str(before_json), str(after_json),
+            "--compare", str(before_json), str(run_dir / "perf1_after.json"),
             "--markdown", str(report_md),
         ], check=False)
-        print(f"[auto_flash_perf1] A/B report written to {report_md}")
+        print(f"[auto_flash_perf1] A/B report written to {report_md}", flush=True)
 
-    print(f"[auto_flash_perf1] COMPLETE -> artifacts in {run_dir}")
+    print(f"[auto_flash_perf1] COMPLETE -> artifacts in {run_dir}", flush=True)
     return 0
 
 

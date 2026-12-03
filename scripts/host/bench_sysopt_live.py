@@ -457,18 +457,27 @@ def render_comparison_markdown(comp: dict[str, Any]) -> str:
 def _hot_sysctl(client: Any, op_sysctl: int, key: str, value: str | None = None) -> str:
     payload = f"{key}={value}".encode("utf-8") if value is not None else key.encode("utf-8")
     st, data = client.call(op_sysctl, payload, timeout_s=15.0)
-    txt = data.decode("utf-8", errors="replace").strip()
+    txt = data.decode("utf-8", errors="replace").rstrip("\x00").strip()
     if st != 0:
         raise RuntimeError(f"sysctl {key} failed (st={st}): {txt}")
     return txt
 
 
-def _hot_run(client: Any, op_run: int, cmd: str, timeout_s: float = 30.0) -> str:
-    st, data = client.call(op_run, cmd.encode("utf-8"), timeout_s=timeout_s)
-    txt = data.decode("utf-8", errors="replace").strip()
+def _hot_run(client: Any, op_run: int, cmd: str, timeout_s: float = 35.0) -> str:
+    import struct as _struct  # noqa: PLC0415
+
+    full = "export PATH=/var/jb/usr/sbin:/var/jb/usr/bin:/var/jb/bin:/usr/sbin:/sbin:/usr/bin:/bin; " + cmd
+    payload = b"/var/jb/usr/bin/sh\x00-c\x00" + full.encode("utf-8") + b"\x00"
+    st, data = client.call(op_run, payload, timeout_s=timeout_s)
     if st != 0:
-        raise RuntimeError(f"run '{cmd}' failed (st={st}): {txt}")
-    return txt
+        raise RuntimeError(f"run '{cmd}' failed (st={st}): {data.decode('utf-8', errors='replace')}")
+    if len(data) < 4:
+        return ""
+    rc = _struct.unpack_from("<i", data, 0)[0]
+    out = data[4:].decode("utf-8", errors="replace").strip()
+    if rc != 0:
+        raise RuntimeError(f"run '{cmd}' exited rc={rc}: {out}")
+    return out
 
 
 def run_live_benchmark(port: str | None, com6_log: Path | None) -> dict[str, Any]:
@@ -507,7 +516,12 @@ def run_live_benchmark(port: str | None, com6_log: Path | None) -> dict[str, Any
         for key, out_key in (
             ("kern.redwood_memory", "redwood_memory"),
             ("hw.nx789j_cpu_stats", "cpu_stats_initial"),
+            ("hw.nx789j_cpu_max_khz", "cpu_max_khz_initial"),
             ("hw.nx789j_fan_stats", "fan_stats_initial"),
+            ("hw.nx789j_gpu_stats", "gpu_stats_initial"),
+            ("hw.nx789j_gpu_min_mhz", "gpu_min_mhz"),
+            ("hw.nx789j_gpu_max_mhz", "gpu_max_mhz"),
+            ("hw.nx789j_gpu_lock_mhz", "gpu_lock_mhz"),
             ("kern.apfs_stats", "apfs_stats_initial"),
         ):
             try:
@@ -518,21 +532,29 @@ def run_live_benchmark(port: str | None, com6_log: Path | None) -> dict[str, Any
         if isinstance(live.get("apfs_stats_initial"), str) and not live["apfs_stats_initial"].startswith("ERR:"):
             live["apfs_stats_parsed"] = parse_apfs_stats_text(live["apfs_stats_initial"])
 
-        # 2. Reversible Oryon CPU profile sweep (0=balanced, 1=gaming, 2=sustained-max -> restore 0)
+        # 2. Reversible Oryon CPU profile sweep (0=balanced, 1=performance, 2=gaming -> restore 0)
         try:
             for prof in (0, 1, 2):
                 _hot_sysctl(client, hot.OP_SYSCTL, "hw.nx789j_cpu_profile", str(prof))
-                time.sleep(0.35)
+                time.sleep(0.45)
                 stats_str = _hot_sysctl(client, hot.OP_SYSCTL, "hw.nx789j_cpu_stats")
+                try:
+                    max_khz_str = _hot_sysctl(client, hot.OP_SYSCTL, "hw.nx789j_cpu_max_khz")
+                except Exception as exc:
+                    max_khz_str = f"ERR: {exc}"
                 # Pure userland integer arithmetic microbench (zero disk I/O)
+                t_b0 = time.monotonic()
                 bench_out = _hot_run(
                     client,
                     hot.OP_RUN,
-                    "sh -c 't0=$(date +%s); i=0; s=0; while [ $i -lt 40000 ]; do s=$(( (s + i*3) & 65535 )); i=$((i+1)); done; t1=$(date +%s); echo $s $((t1-t0))'",
+                    "i=0; s=0; while [ $i -lt 50000 ]; do s=$(( (s + i*3) & 65535 )); i=$((i+1)); done; echo $s",
                 )
+                t_b_ms = round((time.monotonic() - t_b0) * 1000.0, 2)
                 live["cpu_profile_bench"][str(prof)] = {
                     "cpu_stats": stats_str,
+                    "cpu_max_khz": max_khz_str,
                     "shell_loop_out": bench_out,
+                    "shell_loop_ms": t_b_ms,
                 }
         finally:
             try:
@@ -544,7 +566,7 @@ def run_live_benchmark(port: str | None, com6_log: Path | None) -> dict[str, Any
         try:
             for mode in (0, 1, 2):
                 _hot_sysctl(client, hot.OP_SYSCTL, "hw.nx789j_fan_auto", str(mode))
-                time.sleep(0.4)
+                time.sleep(0.5)
                 live["fan_curve_sweep"][str(mode)] = _hot_sysctl(client, hot.OP_SYSCTL, "hw.nx789j_fan_stats")
         finally:
             try:
@@ -559,8 +581,8 @@ def run_live_benchmark(port: str | None, com6_log: Path | None) -> dict[str, Any
             dd_out = _hot_run(
                 client,
                 hot.OP_RUN,
-                "sh -c 'f=$(ls /System/Library/Caches/com.apple.dyld/dyld_shared_cache_* 2>/dev/null | head -n 1); "
-                "[ -n \"$f\" ] && dd if=\"$f\" of=/dev/null bs=262144 count=128 2>&1 || echo NO_CACHE_FILE'",
+                "f=$(ls /System/Library/Caches/com.apple.dyld/dyld_shared_cache_* /System/Cryptexes/OS/System/Library/dyld/dyld_shared_cache_* 2>/dev/null | head -n 1); "
+                "[ -n \"$f\" ] && dd if=\"$f\" of=/dev/null bs=262144 count=128 2>&1 || echo NO_CACHE_FILE",
                 timeout_s=30.0,
             )
             dt = max(time.monotonic() - t0, 1e-6)
@@ -569,6 +591,7 @@ def run_live_benchmark(port: str | None, com6_log: Path | None) -> dict[str, Any
                 live["apfs_seq_read_mb_s"] = round(32.0 / dt, 2)
             apfs_after = _hot_sysctl(client, hot.OP_SYSCTL, "kern.apfs_stats")
             live["apfs_stats_after_seq_read"] = parse_apfs_stats_text(apfs_after)
+            live["apfs_stats_after_raw"] = apfs_after[:1500]
         except Exception as exc:
             live["apfs_seq_read_error"] = str(exc)
 
