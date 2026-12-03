@@ -26,6 +26,14 @@ Strict isolation & verification invariants:
       * com.apple.CommCenter.plist retains _LimitLoadToDeviceTree=baseband, UserName=_wireless,
         KeepAlive=True, all 16 MachServices, and zero MachServices collision with other plists
       * com.apple.abm-helper.plist present and valid
+      * M5/M6 stock 23G90 LaunchDaemon plists (default ON, skip with --minimal-daemons):
+          - com.apple.telephonyutilities.callservicesd.plist (M6 P0, 34 MachServices)
+          - com.apple.identityservicesd.plist (M5/M6 P1, 8 MachServices)
+          - com.apple.CommCenterMobileHelper.plist (M5/M6 P1, 4 MachServices)
+          - com.apple.CommCenterRootHelper.plist (M5/M6 P1, 4 MachServices)
+        extracted read-only from stock 23G90 rootfs APFS DMG with zero MachServices collisions
+      * /hal/RedwoodAudio.driver -> /redwood/lib/RedwoodAudio.driver and signed RedwoodAudio Mach-O
+        bundle audited (optional --redwood-audio-bin override for M7 audio_plugin.c)
       * etc/inject.conf < 2048 B and contains /redwood/lib/libredwood26_bb.dylib CommCenter abm-helper
       * Real XNUP payload budget measured with mkpayload.py against PAYLOAD_MAX_BYTES (95,900,000 B).
 """
@@ -51,6 +59,8 @@ REMOTE_SELF_DIR = "/root/hakios-nx789j-bb/userland-bb/src/scripts/host"
 RO_STAGE_T153 = Path("/root/hakios-nx789j/tmp_test/stage2_trial153_root")
 RO_ABM_HELPER_PLIST = Path("/root/hakios-nx789j/tmp_test/stage2_trial71_root/LaunchDaemons/com.apple.abm-helper.plist")
 RO_STOCK_CC_PLIST = Path("/root/hakios-nx789j-bb/re/extracted/com.apple.CommCenter.plist")
+RO_STOCK_23G90_ROOTFS_DMG = Path("/root/hakios-nx789j-bb/re/dmg/rootfs_out/094-95416-090.dmg")
+RO_STOCK_EXTRACTED_DIR = Path("/root/hakios-nx789j-bb/re/extracted")
 RO_MKAPFS = Path("/root/hakios-nx789j/repo/userland/tools/apfs/mkapfs.py")
 RO_APFSCK = Path("/root/hakios-nx789j/repo/userland/xnu-deps/build/apfsprogs/apfsck/apfsck")
 RO_APFS_TOOL = Path("/root/hakios-nx789j/repo/userland/apfs-work/apfs-tool")
@@ -70,6 +80,42 @@ INJECT_CONF_MAX_BYTES = 2048
 INJECT_BB_ENTRY = "/redwood/lib/libredwood26_bb.dylib CommCenter abm-helper"
 PAYLOAD_MAX_BYTES = 95_900_000
 EXPECTED_CC_MACH_SERVICE_COUNT = 16
+
+# M5/M6 stock 23G90 LaunchDaemons omitted by stage2_trial153_root (binaries already exist in system-full-t119.apfs)
+M5_M6_EXTRA_DAEMONS: tuple[dict[str, Any], ...] = (
+    {
+        "filename": "com.apple.telephonyutilities.callservicesd.plist",
+        "label": "com.apple.telephonyutilities.callservicesd",
+        "username": "mobile",
+        "program": "/System/Library/PrivateFrameworks/TelephonyUtilities.framework/callservicesd",
+        "expected_mach_services": 34,
+        "milestone": "M6-P0",
+    },
+    {
+        "filename": "com.apple.identityservicesd.plist",
+        "label": "com.apple.identityservicesd",
+        "username": "mobile",
+        "program": "/System/Library/PrivateFrameworks/IDS.framework/identityservicesd.app/identityservicesd",
+        "expected_mach_services": 8,
+        "milestone": "M5/M6-P1",
+    },
+    {
+        "filename": "com.apple.CommCenterMobileHelper.plist",
+        "label": "com.apple.CommCenterMobileHelper",
+        "username": "mobile",
+        "program": "/System/Library/Frameworks/CoreTelephony.framework/Support/CommCenterMobileHelper",
+        "expected_mach_services": 4,
+        "milestone": "M5/M6-P1",
+    },
+    {
+        "filename": "com.apple.CommCenterRootHelper.plist",
+        "label": "com.apple.CommCenterRootHelper",
+        "username": None,  # runs as root
+        "program": "/System/Library/Frameworks/CoreTelephony.framework/Support/CommCenterRootHelper",
+        "expected_mach_services": 4,
+        "milestone": "M5/M6-P1",
+    },
+)
 
 
 def sha256_file(path: Path) -> str:
@@ -135,9 +181,75 @@ def build_commcenter_plist(stock_plist_path: Path, program_path: str) -> bytes:
     return plistlib.dumps(obj, fmt=plistlib.FMT_XML, sort_keys=True)
 
 
-def audit_staging_tree(stage_dir: Path, mode: str, expected_prog: str, host_bin: Path, cc_manifest: dict[str, Any]) -> dict[str, Any]:
-    """Enforce all M3 security, HAL isolation, LaunchDaemon, inject.conf, and signing assertions."""
-    # 1. HAL isolation: BasebandVoice.driver MUST NOT exist
+def extract_stock_daemon_plist(filename: str, *, rootfs_dmg: Path = RO_STOCK_23G90_ROOTFS_DMG) -> tuple[bytes, str]:
+    """Read a stock 23G90 LaunchDaemon plist read-only (extracted cache or directly from 094-95416-090.dmg via apfs-tool)."""
+    cached = RO_STOCK_EXTRACTED_DIR / filename
+    if cached.is_file():
+        raw = cached.read_bytes()
+        src = str(cached)
+    else:
+        if not rootfs_dmg.is_file():
+            raise FileNotFoundError(f"Missing stock 23G90 rootfs APFS DMG for {filename}: {rootfs_dmg}")
+        dmg_path = f"/System/Library/LaunchDaemons/{filename}"
+        env = dict(os.environ, APFS_TOOL_VOLUME="0")
+        r = subprocess.run([str(RO_APFS_TOOL), "cat", str(rootfs_dmg), dmg_path], capture_output=True, env=env)
+        if r.returncode != 0 or not r.stdout:
+            raise RuntimeError(
+                f"Failed to read {dmg_path} from {rootfs_dmg} via apfs-tool (rc={r.returncode}): "
+                f"{r.stderr.decode('utf-8', errors='replace')}"
+            )
+        raw = r.stdout
+        src = f"{rootfs_dmg}:{dmg_path}"
+
+    # Verify it parses cleanly as a plist dict before returning raw stock bytes verbatim
+    obj = plistlib.loads(raw)
+    if not isinstance(obj, dict):
+        raise ValueError(f"Extracted plist {filename} from {src} did not parse as dict")
+    return raw, src
+
+
+def validate_m5_m6_plist_obj(spec: dict[str, Any], obj: dict[str, Any]) -> dict[str, Any]:
+    """Validate one M5/M6 LaunchDaemon plist against audited 23G90 expectations."""
+    fname = spec["filename"]
+    assert obj.get("Label") == spec["label"], f"{fname}: Label {obj.get('Label')!r} != {spec['label']!r}"
+    assert obj.get("Disabled") is not True, f"{fname}: unexpectedly Disabled=True"
+    expected_user = spec["username"]
+    if expected_user is None:
+        assert obj.get("UserName") in (None, "root"), f"{fname}: expected root UserName, got {obj.get('UserName')!r}"
+    else:
+        assert obj.get("UserName") == expected_user, f"{fname}: UserName {obj.get('UserName')!r} != {expected_user!r}"
+
+    prog_args = obj.get("ProgramArguments")
+    prog = obj.get("Program")
+    actual_prog = prog_args[0] if isinstance(prog_args, list) and prog_args else prog
+    assert actual_prog == spec["program"], f"{fname}: program {actual_prog!r} != {spec['program']!r}"
+
+    ms = obj.get("MachServices")
+    assert isinstance(ms, dict), f"{fname}: missing MachServices dict"
+    assert len(ms) == spec["expected_mach_services"], (
+        f"{fname}: expected {spec['expected_mach_services']} MachServices, got {len(ms)}"
+    )
+    return {
+        "filename": fname,
+        "label": spec["label"],
+        "milestone": spec["milestone"],
+        "username": obj.get("UserName") or "root",
+        "program": actual_prog,
+        "mach_services": len(ms),
+    }
+
+
+def audit_staging_tree(
+    stage_dir: Path,
+    mode: str,
+    expected_prog: str,
+    host_bin: Path,
+    cc_manifest: dict[str, Any],
+    *,
+    include_m5_m6_daemons: bool = True,
+) -> dict[str, Any]:
+    """Enforce all M3/M5/M6 security, HAL isolation, LaunchDaemon, inject.conf, and signing assertions."""
+    # 1. HAL isolation: BasebandVoice.driver MUST NOT exist; audit RedwoodAudio.driver placement path
     hal_dir = stage_dir / "hal"
     if not hal_dir.is_dir():
         raise AssertionError(f"Missing /hal directory in {stage_dir}")
@@ -149,7 +261,30 @@ def audit_staging_tree(stage_dir: Path, mode: str, expected_prog: str, host_bin:
         if req_hal not in hal_entries:
             raise AssertionError(f"Missing required HAL entry {req_hal!r} in {hal_entries}")
 
-    # 2. LaunchDaemons/com.apple.CommCenter.plist
+    rw_audio_link = hal_dir / "RedwoodAudio.driver"
+    assert rw_audio_link.is_symlink(), f"Expected symlink at {rw_audio_link}"
+    rw_audio_target = os.readlink(rw_audio_link)
+    assert rw_audio_target == "/redwood/lib/RedwoodAudio.driver", (
+        f"Unexpected /hal/RedwoodAudio.driver target: {rw_audio_target!r}"
+    )
+    rw_audio_bin = stage_dir / "lib/RedwoodAudio.driver/RedwoodAudio"
+    rw_audio_plist = stage_dir / "lib/RedwoodAudio.driver/Info.plist"
+    assert rw_audio_bin.is_file(), f"Missing {rw_audio_bin}"
+    assert rw_audio_plist.is_file(), f"Missing {rw_audio_plist}"
+    assert (rw_audio_bin.stat().st_mode & 0o755) == 0o755, f"Bad mode on {rw_audio_bin}"
+    subprocess.run([str(host_bin / "codesign"), "-v", str(rw_audio_bin)], check=True)
+    rw_audio_audit = {
+        "hal_symlink": "/hal/RedwoodAudio.driver",
+        "hal_symlink_target": rw_audio_target,
+        "runtime_mount": "/System/Library/Audio/Plug-Ins/HAL/RedwoodAudio.driver",
+        "bundle_binary": "/lib/RedwoodAudio.driver/RedwoodAudio",
+        "bundle_info_plist": "/lib/RedwoodAudio.driver/Info.plist",
+        "binary_bytes": rw_audio_bin.stat().st_size,
+        "binary_sha256": sha256_file(rw_audio_bin),
+        "codesign_valid": True,
+    }
+
+    # 2. LaunchDaemons: CommCenter + abm-helper + (optional) 4 M5/M6 stock daemons
     ld_dir = stage_dir / "LaunchDaemons"
     la_dir = stage_dir / "LaunchAngels"
     cc_plist_path = ld_dir / "com.apple.CommCenter.plist"
@@ -181,13 +316,49 @@ def audit_staging_tree(stage_dir: Path, mode: str, expected_prog: str, host_bin:
     abm_ms = abm_pl.get("MachServices")
     assert isinstance(abm_ms, dict) and "com.apple.abm.helper.wireless" in abm_ms
 
+    # Track all added LaunchDaemon plists & detect both mutual and cross-daemon MachServices collisions
+    added_plist_names = {"com.apple.CommCenter.plist", "com.apple.abm-helper.plist"}
+    added_service_owner: dict[str, str] = {}
+    for src_name, ms_dict in (
+        ("com.apple.CommCenter.plist", cc_ms),
+        ("com.apple.abm-helper.plist", abm_ms),
+    ):
+        for svc in ms_dict.keys():
+            if svc in added_service_owner:
+                raise AssertionError(
+                    f"Mutual MachService collision between {added_service_owner[svc]} and {src_name}: {svc}"
+                )
+            added_service_owner[svc] = src_name
+
+    m5_m6_audit: list[dict[str, Any]] = []
+    for spec in M5_M6_EXTRA_DAEMONS:
+        fname = spec["filename"]
+        p_extra = ld_dir / fname
+        if include_m5_m6_daemons:
+            if not p_extra.is_file():
+                raise AssertionError(f"Missing M5/M6 LaunchDaemon plist: LaunchDaemons/{fname}")
+            obj = plistlib.loads(p_extra.read_bytes())
+            rec = validate_m5_m6_plist_obj(spec, obj)
+            rec["bytes"] = p_extra.stat().st_size
+            rec["sha256"] = sha256_file(p_extra)
+            m5_m6_audit.append(rec)
+            added_plist_names.add(fname)
+            for svc in obj["MachServices"].keys():
+                if svc in added_service_owner:
+                    raise AssertionError(
+                        f"Mutual MachService collision between {added_service_owner[svc]} and {fname}: {svc}"
+                    )
+                added_service_owner[svc] = fname
+        else:
+            assert not p_extra.exists(), f"--minimal-daemons set, but LaunchDaemons/{fname} is present!"
+
     # Check MachServices collisions across all active LaunchDaemons & LaunchAngels
-    new_services = set(cc_ms.keys()) | set(abm_ms.keys())
+    new_services = set(added_service_owner.keys())
     for check_dir in (ld_dir, la_dir):
         if not check_dir.is_dir():
             continue
         for other in sorted(check_dir.glob("*.plist")):
-            if other.name in ("com.apple.CommCenter.plist", "com.apple.abm-helper.plist"):
+            if other.name in added_plist_names:
                 continue
             od = plistlib.loads(other.read_bytes())
             if od.get("Disabled") is True:
@@ -223,8 +394,13 @@ def audit_staging_tree(stage_dir: Path, mode: str, expected_prog: str, host_bin:
     return {
         "hal_entries": hal_entries,
         "baseband_voice_present": False,
+        "redwood_audio_driver": rw_audio_audit,
         "commcenter_mach_services": len(cc_ms),
         "abm_helper_present": True,
+        "include_m5_m6_daemons": include_m5_m6_daemons,
+        "m5_m6_daemons": m5_m6_audit,
+        "total_added_mach_services": len(new_services),
+        "mach_service_collisions": 0,
         "inject_conf_bytes": len(inject_raw),
         "inject_conf_headroom_bytes": (INJECT_CONF_MAX_BYTES - 1) - len(inject_raw),
         "commcenter_in_apfs": mode == "inline",
@@ -232,7 +408,13 @@ def audit_staging_tree(stage_dir: Path, mode: str, expected_prog: str, host_bin:
     }
 
 
-def verify_apfs_readback(image: Path, stage_dir: Path, mode: str) -> dict[str, Any]:
+def verify_apfs_readback(
+    image: Path,
+    stage_dir: Path,
+    mode: str,
+    *,
+    include_m5_m6_daemons: bool = True,
+) -> dict[str, Any]:
     """Run read-only apfsck -cw AND bidirectional apfs-tool census + fnvsum verification."""
     # 1. apfsck -cw (must exit 0 with clean container)
     r_ck = subprocess.run([str(RO_APFSCK), "-cw", str(image)], capture_output=True, text=True)
@@ -289,7 +471,16 @@ def verify_apfs_readback(image: Path, stage_dir: Path, mode: str) -> dict[str, A
     assert "/LaunchDaemons/com.apple.abm-helper.plist" in got
     assert "/lib/libredwood26_bb.dylib" in got
     assert "/etc/inject.conf" in got
+    assert "/hal/RedwoodAudio.driver" in got
+    assert "/lib/RedwoodAudio.driver/RedwoodAudio" in got
+    assert "/lib/RedwoodAudio.driver/Info.plist" in got
     assert not any("basebandvoice" in p.lower() for p in got), "BasebandVoice detected in APFS census!"
+    for spec in M5_M6_EXTRA_DAEMONS:
+        ld_entry = f"/LaunchDaemons/{spec['filename']}"
+        if include_m5_m6_daemons:
+            assert ld_entry in got, f"Missing {ld_entry} in APFS census!"
+        else:
+            assert ld_entry not in got, f"Unexpected {ld_entry} in minimal-daemons APFS census!"
     if mode == "inline":
         assert "/bin/CommCenter" in got
     else:
@@ -366,6 +557,9 @@ def build_one_variant(
     host_bin: Path = RO_HOST_BIN,
     kernel_ref: Path = BB_M1_KERNEL_REF,
     loader_ref: Path = BB_M1_LOADER_REF,
+    include_m5_m6_daemons: bool = True,
+    stock_rootfs_dmg: Path = RO_STOCK_23G90_ROOTFS_DMG,
+    redwood_audio_bin: Path | None = None,
 ) -> dict[str, Any]:
     """Stage, audit, pack with mkapfs.py, verify with apfsck -cw + apfs-tool, and budget payload."""
     assert_writable_isolated(work_dir)
@@ -381,6 +575,8 @@ def build_one_variant(
     for req in (stage_t153, RO_STOCK_CC_PLIST, RO_ABM_HELPER_PLIST, cc_bin, cc_manifest_path, bb_dylib):
         if not req.exists():
             raise FileNotFoundError(f"Missing required input: {req}")
+    if redwood_audio_bin is not None and not redwood_audio_bin.is_file():
+        raise FileNotFoundError(f"Missing --redwood-audio-bin input: {redwood_audio_bin}")
 
     cc_manifest = json.loads(cc_manifest_path.read_text(encoding="utf-8"))
 
@@ -388,10 +584,14 @@ def build_one_variant(
         shutil.rmtree(stage_dir)
     shutil.copytree(stage_t153, stage_dir, symlinks=True)
 
-    # 1. Stage libredwood26_bb.dylib
+    # 1. Stage libredwood26_bb.dylib (and optional custom M7 RedwoodAudio bundle binary)
     dst_dylib = stage_dir / "lib/libredwood26_bb.dylib"
     shutil.copy2(bb_dylib, dst_dylib)
     os.chmod(dst_dylib, 0o755)
+    if redwood_audio_bin is not None:
+        dst_rwa = stage_dir / "lib/RedwoodAudio.driver/RedwoodAudio"
+        shutil.copy2(redwood_audio_bin, dst_rwa)
+        os.chmod(dst_rwa, 0o755)
 
     # 2. Stage CommCenter (inline) or point to /private/var/redwood/bin/CommCenter (var)
     if mode == "inline":
@@ -425,13 +625,33 @@ def build_one_variant(
     shutil.copy2(RO_ABM_HELPER_PLIST, dst_abm)
     os.chmod(dst_abm, 0o644)
 
+    # 3b. Restore M5/M6 stock 23G90 LaunchDaemon plists (default ON; skip with --minimal-daemons)
+    m5_m6_sources: dict[str, str] = {}
+    if include_m5_m6_daemons:
+        for spec in M5_M6_EXTRA_DAEMONS:
+            fname = spec["filename"]
+            raw_pl, src_desc = extract_stock_daemon_plist(fname, rootfs_dmg=stock_rootfs_dmg)
+            dst_pl = stage_dir / "LaunchDaemons" / fname
+            dst_pl.write_bytes(raw_pl)
+            os.chmod(dst_pl, 0o644)
+            m5_m6_sources[fname] = src_desc
+
     # 4. Update etc/inject.conf
     inject_path = stage_dir / "etc/inject.conf"
     updated_inject = update_inject_conf_text(inject_path.read_text(encoding="utf-8"))
     inject_path.write_text(updated_inject, encoding="utf-8", newline="\n")
 
     # 5. Audit staging tree BEFORE packing
-    stage_audit = audit_staging_tree(stage_dir, mode, expected_prog, host_bin, cc_manifest)
+    stage_audit = audit_staging_tree(
+        stage_dir,
+        mode,
+        expected_prog,
+        host_bin,
+        cc_manifest,
+        include_m5_m6_daemons=include_m5_m6_daemons,
+    )
+    for rec in stage_audit["m5_m6_daemons"]:
+        rec["source"] = m5_m6_sources.get(rec["filename"], "")
 
     # 6. Pack APFS via read-only mkapfs.py (PYTHONDONTWRITEBYTECODE=1 -> ZERO writes to /root/hakios-nx789j)
     if out_apfs.exists():
@@ -441,7 +661,12 @@ def build_one_variant(
     subprocess.run(mkapfs_cmd, env=env, check=True)
 
     # 7. Verify APFS readback via apfsck -cw + apfs-tool census
-    apfs_verify = verify_apfs_readback(out_apfs, stage_dir, mode)
+    apfs_verify = verify_apfs_readback(
+        out_apfs,
+        stage_dir,
+        mode,
+        include_m5_m6_daemons=include_m5_m6_daemons,
+    )
 
     apfs_size = out_apfs.stat().st_size
     apfs_sha = sha256_file(out_apfs)
@@ -455,6 +680,7 @@ def build_one_variant(
     return {
         "variant": tag,
         "mode": mode,
+        "include_m5_m6_daemons": include_m5_m6_daemons,
         "apfs_path": str(out_apfs),
         "apfs_bytes": apfs_size,
         "apfs_mib": round(apfs_size / (1024 * 1024), 2),
@@ -471,8 +697,10 @@ def run_local(args: argparse.Namespace) -> int:
     sentinel_before = ro_sentinel_snapshot()
 
     mode = "var" if args.commcenter_on_var else args.mode
+    include_m5_m6 = not args.minimal_daemons
+
     if args.dry_run:
-        # Read-only validation of all inputs + inject.conf length math without writing APFS
+        # Read-only validation of all inputs, M5/M6 daemon extraction + MachServices collision check, HAL & inject.conf
         for req in (
             RO_STAGE_T153, RO_STOCK_CC_PLIST, RO_ABM_HELPER_PLIST, RO_MKAPFS, RO_APFSCK,
             RO_APFS_TOOL, RO_FNVSUM, RO_MKPAYLOAD, BB_USERLAND_OUT / "CommCenter",
@@ -485,27 +713,104 @@ def run_local(args: argparse.Namespace) -> int:
         abm_pl = plistlib.loads(RO_ABM_HELPER_PLIST.read_bytes())
         hal_names = sorted(p.name for p in (RO_STAGE_T153 / "hal").iterdir())
         assert not any("basebandvoice" in n.lower() for n in hal_names)
+        rw_target = os.readlink(RO_STAGE_T153 / "hal/RedwoodAudio.driver")
+        assert rw_target == "/redwood/lib/RedwoodAudio.driver", f"Unexpected RedwoodAudio link: {rw_target!r}"
+        rw_bin = RO_STAGE_T153 / "lib/RedwoodAudio.driver/RedwoodAudio"
+        assert rw_bin.is_file(), f"Missing {rw_bin}"
         assert cc_pl.get("_LimitLoadToDeviceTree") == "baseband"
         assert cc_pl.get("UserName") == "_wireless"
         assert len(cc_pl.get("MachServices", {})) == EXPECTED_CC_MACH_SERVICE_COUNT
         assert abm_pl.get("Label") == "com.apple.abm-helper"
+
+        added_owner: dict[str, str] = {}
+        for src_name, ms_dict in (
+            ("com.apple.CommCenter.plist", cc_pl["MachServices"]),
+            ("com.apple.abm-helper.plist", abm_pl["MachServices"]),
+        ):
+            for svc in ms_dict.keys():
+                assert svc not in added_owner, f"Mutual MachService collision: {svc}"
+                added_owner[svc] = src_name
+
+        extra_summary: list[str] = []
+        if include_m5_m6:
+            for spec in M5_M6_EXTRA_DAEMONS:
+                raw_pl, src_desc = extract_stock_daemon_plist(spec["filename"], rootfs_dmg=args.stock_rootfs_dmg)
+                obj = plistlib.loads(raw_pl)
+                rec = validate_m5_m6_plist_obj(spec, obj)
+                for svc in obj["MachServices"].keys():
+                    assert svc not in added_owner, (
+                        f"Mutual MachService collision between {added_owner[svc]} and {spec['filename']}: {svc}"
+                    )
+                    added_owner[svc] = spec["filename"]
+                extra_summary.append(
+                    f"    - {rec['filename']} ({rec['milestone']}, {len(raw_pl)} B, user={rec['username']}, "
+                    f"{rec['mach_services']} MachServices <- {src_desc})"
+                )
+
+        # Check zero MachServices collisions against all existing active t153 LaunchDaemons & LaunchAngels
+        new_svcs = set(added_owner.keys())
+        for check_dir in (RO_STAGE_T153 / "LaunchDaemons", RO_STAGE_T153 / "LaunchAngels"):
+            if not check_dir.is_dir():
+                continue
+            for other in sorted(check_dir.glob("*.plist")):
+                od = plistlib.loads(other.read_bytes())
+                if od.get("Disabled") is True:
+                    continue
+                oms = od.get("MachServices")
+                if isinstance(oms, dict):
+                    overlap = new_svcs & set(oms.keys())
+                    if overlap:
+                        raise AssertionError(
+                            f"MachService collision with {check_dir.name}/{other.name}: {sorted(overlap)}"
+                        )
+
+        sentinel_after = ro_sentinel_snapshot()
+        if sentinel_before != sentinel_after:
+            raise RuntimeError(f"FATAL: Read-only sentinel changed during dry-run: {sentinel_before} -> {sentinel_after}")
+
         print(
-            f"=== [pack_bb_m3_root] DRY-RUN OK (mode={mode}) ===\n"
+            f"=== [pack_bb_m3_root] DRY-RUN OK (mode={mode}, m5_m6_daemons={include_m5_m6}) ===\n"
             f"  inject.conf : {len(upd.encode('utf-8'))} / {INJECT_CONF_MAX_BYTES - 1} B\n"
-            f"  /hal        : {hal_names} (BasebandVoice absent)\n"
+            f"  /hal        : {hal_names} (BasebandVoice absent; RedwoodAudio.driver -> {rw_target}, bin={rw_bin.stat().st_size} B)\n"
             f"  CommCenter  : {len(cc_pl['MachServices'])} MachServices, _LimitLoadToDeviceTree=baseband, UserName=_wireless\n"
             f"  abm-helper  : present ({abm_pl['Program']})\n"
-            f"PACK_BB_M3_ROOT_DRY_RUN_OK"
+            f"  M5/M6 plists: {len(extra_summary)}/4 ({'enabled' if include_m5_m6 else 'skipped via --minimal-daemons'}), "
+            f"total added MachServices={len(new_svcs)}, collisions=0"
         )
+        for ln in extra_summary:
+            print(ln)
+        print("PACK_BB_M3_ROOT_DRY_RUN_OK")
         return 0
 
     results: list[dict[str, Any]] = []
     if args.compare_both:
-        results.append(build_one_variant("inline", work_dir))
-        results.append(build_one_variant("var", work_dir))
+        results.append(
+            build_one_variant(
+                "inline",
+                work_dir,
+                include_m5_m6_daemons=include_m5_m6,
+                stock_rootfs_dmg=args.stock_rootfs_dmg,
+                redwood_audio_bin=args.redwood_audio_bin,
+            )
+        )
+        results.append(
+            build_one_variant(
+                "var",
+                work_dir,
+                include_m5_m6_daemons=include_m5_m6,
+                stock_rootfs_dmg=args.stock_rootfs_dmg,
+                redwood_audio_bin=args.redwood_audio_bin,
+            )
+        )
         chosen = results[0] if mode == "inline" else results[1]
     else:
-        chosen = build_one_variant(mode, work_dir)
+        chosen = build_one_variant(
+            mode,
+            work_dir,
+            include_m5_m6_daemons=include_m5_m6,
+            stock_rootfs_dmg=args.stock_rootfs_dmg,
+            redwood_audio_bin=args.redwood_audio_bin,
+        )
         results.append(chosen)
 
     # Point canonical root-bbm3.apfs + .sha256 at the selected mode
@@ -522,6 +827,7 @@ def run_local(args: argparse.Namespace) -> int:
     report = {
         "schema": "hakios.bb.m3.root_apfs.v1",
         "selected_mode": mode,
+        "include_m5_m6_daemons": include_m5_m6,
         "canonical_apfs": str(canonical),
         "canonical_sha256": chosen["apfs_sha256"],
         "ro_sentinel_unchanged": True,
@@ -543,11 +849,18 @@ def run_local(args: argparse.Namespace) -> int:
             f"  [{v['variant']:14s}] apfs={v['apfs_bytes']:10d} B ({v['apfs_mib']:5.2f} MiB) "
             f"apfsck={v['apfs_verify']['apfsck_cw']} census={v['apfs_verify']['census_entries']} | {b_str}"
         )
+    sa = chosen["stage_audit"]
+    rwa = sa["redwood_audio_driver"]
+    m5m6_names = [d["filename"] for d in sa["m5_m6_daemons"]]
     print(
         f"  Selected canonical: {canonical} ({chosen['apfs_bytes']} B, sha256={chosen['apfs_sha256'][:16]}...)\n"
-        f"  inject.conf       : {chosen['stage_audit']['inject_conf_bytes']} / {INJECT_CONF_MAX_BYTES - 1} B "
-        f"(headroom={chosen['stage_audit']['inject_conf_headroom_bytes']} B)\n"
-        f"  HAL isolation     : {chosen['stage_audit']['hal_entries']} (BasebandVoice.driver absent)\n"
+        f"  inject.conf       : {sa['inject_conf_bytes']} / {INJECT_CONF_MAX_BYTES - 1} B "
+        f"(headroom={sa['inject_conf_headroom_bytes']} B)\n"
+        f"  M5/M6 daemons     : {len(m5m6_names)}/4 ({'enabled' if include_m5_m6 else 'minimal-daemons'}) "
+        f"added_mach_svcs={sa['total_added_mach_services']} collisions={sa['mach_service_collisions']}\n"
+        f"  HAL isolation     : {sa['hal_entries']} (BasebandVoice.driver absent)\n"
+        f"  RedwoodAudio path : {rwa['hal_symlink']} -> {rwa['hal_symlink_target']} "
+        f"(bin={rwa['bundle_binary']}, {rwa['binary_bytes']} B, sha256={rwa['binary_sha256'][:16]}...)\n"
         f"  Report JSON       : {report_path}\n"
         f"PACK_BB_M3_ROOT_OK"
     )
@@ -591,6 +904,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--commcenter-on-var", action="store_true", help="Alias for --mode var (/private/var/redwood/bin/CommCenter)")
     ap.add_argument("--compare-both", action="store_true", help="Build & benchmark inline (-z) and var strategies side-by-side")
     ap.add_argument("--work-dir", type=Path, default=BB_M3_ROOT_WORK, help="Isolated writable output directory on xiaoxin")
+    ap.add_argument("--minimal-daemons", action="store_true",
+                    help="Skip injecting the 4 M5/M6 stock LaunchDaemon plists (CommCenter + abm-helper only)")
+    ap.add_argument("--stock-rootfs-dmg", type=Path, default=RO_STOCK_23G90_ROOTFS_DMG,
+                    help="Read-only stock 23G90 rootfs APFS DMG for extracting M5/M6 LaunchDaemon plists")
+    ap.add_argument("--redwood-audio-bin", type=Path, default=None,
+                    help="Optional custom M7 RedwoodAudio arm64e Mach-O bundle binary for /lib/RedwoodAudio.driver/RedwoodAudio")
     ap.add_argument("--dry-run", action="store_true", help="Validate inputs, HAL isolation, plists & inject.conf bounds without packing")
     args = ap.parse_args(raw_argv)
 
