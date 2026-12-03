@@ -51,6 +51,18 @@
 #define SPG3_DYN_OFE_DG_Q10         10u /* OFE 0x0d270/0x0d274: (dg_q10 << 16) | dg_q10 */
 #define SPG3_DYN_IPE_CCM_6REGS      11u /* IPE 0x15768..0x1577c: 6 u32s, 12-bit signed Q7 */
 #define SPG3_DYN_IPE_GAMMA_256      12u /* IPE 0x01/02/03_014e08: 256 u32s, (delta_10b<<10)|base_10b */
+#define SPG4_DYN_ICA1_MAT9          13u /* IPE MfsrBlend0_IPE1 ICA1 0x01004008: 9 u32s, float24 */
+
+/* ---- Phase A Multi-Frame Hardware MFNR (SPG4 / SP4Z) --------------------------------------- */
+#define SPG4_MAGIC                  0x34475053u /* "SPG4" */
+#define SP4Z_MAGIC                  0x5a345053u /* "SP4Z" zlib-compressed SPG4 */
+#define SPG4_VERSION                4u
+#define SPG4_MAX_CTXS               16u
+#define SPG4_MAX_STAGES             32u
+#define SPG4_MAX_BUFS               128u
+#define SPG4_MAX_RAW_FRAMES         8u
+#define SPG4_DS16_W                 256u
+#define SPG4_DS16_H                 192u
 
 struct spg3_header {
 	uint32_t magic;
@@ -165,8 +177,101 @@ struct spg3_3a_params {
 	bool     has_drc;
 };
 
-/* Pure math & SPG3 validation helpers (host-tested under ASan+UBSan). */
+struct spg4_header {
+	uint32_t magic;
+	uint32_t version;
+	uint32_t num_ctxs;
+	uint32_t num_stages;
+	uint32_t num_bufs;
+	uint32_t num_chunks;
+	uint32_t num_relocs;
+	uint32_t num_raw_frames;
+	uint32_t raw_in_buf;
+	uint32_t nv12_out_buf;
+	uint32_t raw_width;
+	uint32_t raw_height;
+	uint32_t raw_stride;
+	uint32_t raw_format;
+	uint32_t num_dyn_patches;
+	uint32_t dyn_patches_off;
+};
+
+struct spg4_ctx_desc {
+	uint32_t core_id;
+	uint32_t handle_type;
+	uint32_t config_io_buf_id;
+	uint32_t config_io_size;
+};
+
+struct spg4_stage_desc {
+	uint32_t ctx_id;
+	uint32_t frame_cmd_buf_id;
+	uint32_t frame_cmd_offset;
+	int32_t  raw_frame_idx;
+	uint32_t first_chunk;
+	uint32_t num_chunks;
+	uint32_t first_reloc;
+	uint32_t num_relocs;
+};
+
+struct spg4_buf_desc {
+	uint32_t role;
+	uint32_t region;
+	uint32_t alloc_size;
+	uint32_t init_first_chunk;
+	uint32_t init_num_chunks;
+};
+
+struct spg4_chunk_desc {
+	uint32_t buf_id;
+	uint32_t dst_offset;
+	uint32_t file_offset;
+	uint32_t length;
+};
+
+struct spg4_reloc_desc {
+	uint32_t dst_buf_id;
+	uint32_t dst_offset;
+	uint32_t src_buf_id;
+	uint32_t src_offset;
+	uint8_t  shift8;
+	uint8_t  pad[3];
+};
+
+struct spg4_dyn_patch_desc {
+	uint32_t stage_idx;
+	uint32_t kind;
+	uint32_t buf_id;
+	uint32_t offset;
+	uint32_t aux;
+};
+
+struct spg4_parsed {
+	const struct spg4_header         *hdr;
+	const struct spg4_ctx_desc       *ctxs;
+	const struct spg4_stage_desc     *stages;
+	const struct spg4_buf_desc       *bufs;
+	const struct spg4_chunk_desc     *chunks;
+	const struct spg4_reloc_desc     *relocs;
+	const struct spg4_dyn_patch_desc *dyn_patches;
+	const uint8_t                    *blob;
+	size_t                            blob_size;
+};
+
+/* Pure math & SPG3/SPG4 validation + DS16/DS2 alignment helpers (host-tested under ASan+UBSan). */
 bool spg3_parse_and_validate(const uint8_t *blob, size_t blob_size, struct spg3_parsed *out);
+bool spg4_parse_and_validate(const uint8_t *blob, size_t blob_size, struct spg4_parsed *out);
+uint32_t spg4_encode_ica1_f24(double val);
+double spg4_decode_ica1_f24(uint32_t word);
+void spg4_encode_ica1_matrix_hw(const double h9_fullres[9], uint32_t out_hw[9]);
+void spg4_raw10_to_ds16_luma(const uint8_t *raw10, uint32_t width, uint32_t height,
+    uint32_t stride, uint8_t *out_ds16);
+uint32_t spg4_select_sharpest_anchor(const uint8_t *ds16_pool, uint32_t ds_w, uint32_t ds_h,
+    uint32_t num_frames, float *scores_out);
+bool spg4_estimate_centered_homography(const uint8_t *ref_raw10, const uint8_t *mov_raw10,
+    const uint8_t *ref_ds16, const uint8_t *mov_ds16,
+    uint32_t raw_w, uint32_t raw_h, uint32_t raw_stride,
+    double out_h9[9], float *mean_shift_px_out, float *inlier_ratio_out);
 uint32_t spg3_select_iso_preset(const struct spg3_parsed *p, float iso);
 uint32_t spg3_select_adrc_preset(const struct spg3_parsed *p, float drc, bool *found_out);
 uint32_t spg3_encode_wb_q10(float gain);
@@ -182,7 +287,22 @@ void spg3_copy_nv21_to_nv12_crop(const uint8_t *src_nv21, uint32_t src_w, uint32
 
 #ifndef CAMERA_ISP_SPECTRA_HOST_TEST
 /*
- * Attempt hardware Titan 980 (OFE -> IPE680) still-image render directly from OV50E40
+ * Return true if 5-frame hardware MFNR SPG4 atlas is present and enabled (kill-switch off).
+ */
+bool isp_spectra_mfnr_available(void);
+
+/*
+ * Attempt multi-frame hardware Titan 980 MFNR (Anchor OFE -> Prefilter -> 4x Non-Anchor OFE ->
+ * 4x MfsrBlend0_IPE1 with live DS16/DS2 homography in ICA1 -> 3-pass MfsrPostFilter -> NV12).
+ * Falls back cleanly (returns false) on extreme whip-pan motion, missing atlas, or HW error.
+ */
+bool isp_spectra_render_still_mfnr_nv12(const struct isp *isp, const struct redwood_camera_frame *f,
+    const uint8_t *const *raw_frames, uint32_t num_frames,
+    uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride,
+    uint32_t width, uint32_t height, bool video_range, double *spectra_ms_out);
+
+/*
+ * Attempt hardware Titan 980 (OFE -> IPE680) single-frame still-image render directly from OV50E40
  * 4096x3072 MIPI_RAW10 into NV12 destination planes (full-range 420f or video-range 420v).
  * Lazily boots /dev/redwood-spectra and keeps the dual-ICP session warm across back-to-back
  * shots until isp_spectra_shutdown() is called.

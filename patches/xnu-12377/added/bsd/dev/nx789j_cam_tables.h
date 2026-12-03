@@ -31,8 +31,8 @@ struct nx_cam_reg16 {
 #define NX_DW9784_INIT_CODE             400u    /* Factory actuatorDriver mechanical park code = 400 (0x0190) */
 #define NX_DW9784_HYPERFOCAL_CODE       832u    /* Empirical OV50E40+DW9784 sharp optical hyperfocal fallback (~720..1016 active band) */
 #define NX_OV50E40_EEPROM_ADDR7         0x50u   /* Module EEPROM (8-bit 0xA0, 16-bit reg addr, LE16 data) */
-#define NX_OV50E40_EEPROM_AF_A_REG      0x001Au /* EEPROMDriverData AF calibration code #1 (LE16) */
-#define NX_OV50E40_EEPROM_AF_B_REG      0x001Cu /* EEPROMDriverData AF calibration code #2 (LE16) */
+#define NX_OV50E40_EEPROM_AF_A_REG      0x070Fu /* EEPROMDriverData (sid=22445) AF calibration code #1 */
+#define NX_OV50E40_EEPROM_AF_B_REG      0x0711u /* EEPROMDriverData (sid=22445) AF calibration code #2 */
 #define NX_DW9784_MAX_CODE              1023u
 #define NX_DW9784_SOFT_STEP             64u     /* Max DAC delta per closed-loop DSP soft-landing step */
 #define NX_DW9784_STEP_US               300u    /* Settling interval between soft-landing steps */

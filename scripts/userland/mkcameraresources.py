@@ -136,6 +136,24 @@ def apply_path_b1(value, path="", hits=None):
                 # (4032x3024@30fps dual-scaler) instead of native 16:9 1080p@30/60fps.
                 hits.append((f"{path}.{k}", v, None))
                 del value[k]
+            elif k == "HighResStillImageDimensions" and isinstance(v, list):
+                # Under Path B1 (no Apple DeepFusion/Quadra remosaic), drop non-native 24MP
+                # (5712x4284, Flavor=1) and 48MP (8064x6048, Flavor=2) upscale entries when a
+                # native 12MP (4032x3024) entry is present. Keeps BWStillImageScalerNode at
+                # 1:1 native 4032x3024, halving VCPHEVC encode time and doubling bits-per-pixel.
+                has_native_12mp = any(
+                    isinstance(d, dict) and d.get("Width") == 4032 and d.get("Height") == 3024 and "Flavor" not in d
+                    for d in v
+                )
+                if has_native_12mp:
+                    filtered = [
+                        d for d in v
+                        if not (isinstance(d, dict) and (d.get("Width", 0) > 4032 or d.get("Flavor", 0) in (1, 2)))
+                    ]
+                    if filtered and len(filtered) < len(v):
+                        hits.append((f"{path}.{k}", len(v), len(filtered)))
+                        value[k] = filtered
+                apply_path_b1(value[k], f"{path}.{k}", hits)
             elif (
                 k == "Photo"
                 and isinstance(v, dict)

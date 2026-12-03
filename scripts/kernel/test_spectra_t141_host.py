@@ -791,17 +791,276 @@ test_spg3_blob_validation(const char *spg3_path)
 	printf("  [PASS] Real SPG3 Golden Blob validation + ISO preset selection (%ld B)\n", sz);
 }
 
+static void
+pack_raw10_row_test(uint8_t *dst, const uint16_t *px, uint32_t width)
+{
+	for (uint32_t x = 0; x < width; x += 4u) {
+		uint16_t p0 = px[x + 0u] & 0x3ffu;
+		uint16_t p1 = px[x + 1u] & 0x3ffu;
+		uint16_t p2 = px[x + 2u] & 0x3ffu;
+		uint16_t p3 = px[x + 3u] & 0x3ffu;
+		uint8_t *g = dst + (x / 4u) * 5u;
+		g[0] = (uint8_t)(p0 >> 2);
+		g[1] = (uint8_t)(p1 >> 2);
+		g[2] = (uint8_t)(p2 >> 2);
+		g[3] = (uint8_t)(p3 >> 2);
+		g[4] = (uint8_t)((p0 & 3u) | ((p1 & 3u) << 2) | ((p2 & 3u) << 4) | ((p3 & 3u) << 6));
+	}
+}
+
+static uint16_t
+synth_scene_val(double x, double y)
+{
+	/* Spatially unique (non-periodic) 2D textured scene: chirp + Gaussian landmarks + detail */
+	double v = 420.0
+	    + 120.0 * sin(x * 0.029 + 0.000031 * x * x + 0.4) * cos(y * 0.033 + 0.000027 * y * y - 0.2)
+	    + 85.0 * sin((x + 0.7 * y) * 0.053 + 0.000019 * x * y)
+	    + 70.0 * cos((x - 1.3 * y) * 0.071 - 0.000023 * x * x)
+	    + 90.0 * exp(-((x - 310.0) * (x - 310.0) + (y - 260.0) * (y - 260.0)) / 4500.0)
+	    - 95.0 * exp(-((x - 720.0) * (x - 720.0) + (y - 510.0) * (y - 510.0)) / 5200.0);
+	if (v < 80.0) v = 80.0;
+	if (v > 940.0) v = 940.0;
+	return (uint16_t)lrint(v);
+}
+
+static void
+test_spg4_ica1_and_homography(const char *spg4_path)
+{
+	/* 1) Verify 36/36 bit-exact Qualcomm ICA1 float24 round-trip on 4 REAL CamX bright MFNR matrices! */
+	static const uint32_t real_camx_mats[4][9] = {
+		{ 0x050016u, 0xda6a9cu, 0x020cd1u, 0xd9bb7cu, 0x050014u, 0x0e8ac7u, 0xa5c4e4u, 0x962346u, 0x000000u },
+		{ 0x050012u, 0xd95ce0u, 0x065d9eu, 0xda47b3u, 0x05000bu, 0x09d8ecu, 0xa140e0u, 0xaab852u, 0x000000u },
+		{ 0x05002bu, 0xd949ceu, 0x0a7f5bu, 0xda7e11u, 0x050008u, 0x05dad7u, 0xad0030u, 0xae21b8u, 0x000000u },
+		{ 0x050014u, 0xd5dde3u, 0x063302u, 0xd2771du, 0x050008u, 0x05ad77u, 0xa27790u, 0xaef328u, 0x000000u },
+	};
+	assert(spg4_encode_ica1_f24(1.0) == 0x050000u);
+	assert(spg4_encode_ica1_f24(0.0) == 0x000000u);
+	assert(spg4_encode_ica1_f24(NAN) == 0x000000u);
+	assert(fabs(spg4_decode_ica1_f24(0x050000u) - 1.0) < 1e-12);
+	for (int m = 0; m < 4; m++) {
+		for (int k = 0; k < 9; k++) {
+			double v = spg4_decode_ica1_f24(real_camx_mats[m][k]);
+			uint32_t re = spg4_encode_ica1_f24(v);
+			assert(re == real_camx_mats[m][k]);
+		}
+	}
+	printf("  [PASS] SPG4 Qualcomm ICA1 float24 36/36 bit-exact round-trip\n");
+
+	/* 2) Verify DS16 + DS2-LK + RANSAC + IRLS centered homography recovery on synthetic 1024x768 MIPI_RAW10
+	 *    with translation (-5.5, +7.25) + rotation (+0.006 rad) + moving-object outlier block! */
+	const uint32_t rw = 1024u, rh = 768u, rstride = (rw * 5u) / 4u;
+	uint8_t *raw_ref = (uint8_t *)calloc((size_t)rh * rstride, 1);
+	uint8_t *raw_mov = (uint8_t *)calloc((size_t)rh * rstride, 1);
+	uint8_t *raw_whip = (uint8_t *)calloc((size_t)rh * rstride, 1);
+	uint16_t *row_buf = (uint16_t *)malloc((size_t)rw * sizeof(uint16_t));
+	assert(raw_ref && raw_mov && raw_whip && row_buf);
+
+	/* Ground-truth pull warp H: mov(x_m, y_m) = ref(x_a, y_a) where
+	 *   x_m - cx = c*xc - s*yc + tx,  y_m - cy = s*xc + c*yc + ty  (pull H maps anchor -> mov!)
+	 * So to synthesize mov at (x_m, y_m), invert H: xc = c*(xm-cx-tx) + s*(ym-cy-ty), yc = -s*(xm-cx-tx) + c*(ym-cy-ty) */
+	const double cx = 0.5 * rw, cy = 0.5 * rh;
+	const double theta = 0.006;
+	const double c = cos(theta), s = sin(theta);
+	const double tx = -5.5, ty = 7.25;
+
+	for (uint32_t y = 0; y < rh; y++) {
+		for (uint32_t x = 0; x < rw; x++) {
+			row_buf[x] = synth_scene_val((double)x, (double)y);
+		}
+		pack_raw10_row_test(raw_ref + (size_t)y * rstride, row_buf, rw);
+
+		for (uint32_t x = 0; x < rw; x++) {
+			/* Inject a moving foreground outlier block in top-left quadrant */
+			if (x >= 120u && x < 280u && y >= 100u && y < 240u) {
+				row_buf[x] = synth_scene_val((double)x + 37.0, (double)y - 29.0);
+			} else {
+				double xm = (double)x - cx - tx;
+				double ym = (double)y - cy - ty;
+				double xa = c * xm + s * ym + cx;
+				double ya = -s * xm + c * ym + cy;
+				row_buf[x] = synth_scene_val(xa, ya);
+			}
+		}
+		pack_raw10_row_test(raw_mov + (size_t)y * rstride, row_buf, rw);
+
+		for (uint32_t x = 0; x < rw; x++) {
+			/* Extreme whip-pan (+150 px) must be cleanly rejected! */
+			row_buf[x] = synth_scene_val((double)x - 150.0, (double)y + 95.0);
+		}
+		pack_raw10_row_test(raw_whip + (size_t)y * rstride, row_buf, rw);
+	}
+
+	uint8_t ds_ref[(1024 / 16) * (768 / 16)];
+	uint8_t ds_mov[(1024 / 16) * (768 / 16)];
+	uint8_t ds_whip[(1024 / 16) * (768 / 16)];
+	spg4_raw10_to_ds16_luma(raw_ref, rw, rh, rstride, ds_ref);
+	spg4_raw10_to_ds16_luma(raw_mov, rw, rh, rstride, ds_mov);
+	spg4_raw10_to_ds16_luma(raw_whip, rw, rh, rstride, ds_whip);
+
+	double h9[9] = { 0 };
+	float shift_px = 0.0f, inlier_r = 0.0f;
+	bool ok = spg4_estimate_centered_homography(raw_ref, raw_mov, ds_ref, ds_mov,
+	    rw, rh, rstride, h9, &shift_px, &inlier_r);
+	assert(ok);
+	assert(fabs(h9[2] - tx) < 0.35);
+	assert(fabs(h9[5] - ty) < 0.35);
+	assert(fabs(h9[0] - c) < 0.002);
+	assert(fabs(h9[1] - (-s)) < 0.002);
+	assert(fabs(h9[3] - s) < 0.002);
+	assert(fabs(h9[4] - c) < 0.002);
+	assert(h9[8] == 0.0);
+	assert(inlier_r >= 0.70f);
+
+	double hw9[9] = { 0 };
+	bool whip_ok = spg4_estimate_centered_homography(raw_ref, raw_whip, ds_ref, ds_whip,
+	    rw, rh, rstride, hw9, &shift_px, &inlier_r);
+	assert(!whip_ok);
+
+	/* 2b) trial-147: verify ICA1 2.0x half-pixel hardware scaling & sharpest-anchor selection */
+	{
+		double h_in[9] = { 0.9995, -0.0012, 12.0, 0.0012, 0.9995, 16.0, 4.0e-6, -6.0e-6, 0.0 };
+		uint32_t hw_words[9] = { 0 };
+		spg4_encode_ica1_matrix_hw(h_in, hw_words);
+		assert(fabs(spg4_decode_ica1_f24(hw_words[0]) - 0.9995) < 1e-4);
+		assert(fabs(spg4_decode_ica1_f24(hw_words[2]) - 24.0) < 1e-3);  /* 2.0x tx */
+		assert(fabs(spg4_decode_ica1_f24(hw_words[5]) - 32.0) < 1e-3);  /* 2.0x ty */
+		assert(fabs(spg4_decode_ica1_f24(hw_words[6]) - 2.0e-6) < 1e-7); /* 0.5x h20 */
+		assert(fabs(spg4_decode_ica1_f24(hw_words[7]) - (-3.0e-6)) < 1e-7); /* 0.5x h21 */
+		assert(hw_words[8] == 0u);
+
+		const uint32_t dw = rw / 16u, dh = rh / 16u;
+		const size_t dsz = (size_t)dw * (size_t)dh;
+		uint8_t *pool = (uint8_t *)malloc(dsz * 5u);
+		assert(pool != NULL);
+		/* Put blurred frames in slots 0,1,3,4 and crisp ds_ref in slot 2 */
+		for (uint32_t fi = 0; fi < 5u; fi++) {
+			uint8_t *dst = pool + (size_t)fi * dsz;
+			if (fi == 2u) {
+				memcpy(dst, ds_ref, dsz);
+			} else {
+				/* 5-tap horizontal box blur simulates shutter-tap motion blur */
+				for (uint32_t y = 0; y < dh; y++) {
+					for (uint32_t x = 0; x < dw; x++) {
+						uint32_t s = 0u, n = 0u;
+						for (int dx = -2; dx <= 2; dx++) {
+							int xx = (int)x + dx;
+							if (xx >= 0 && xx < (int)dw) {
+								s += ds_ref[y * dw + (uint32_t)xx];
+								n++;
+							}
+						}
+						dst[y * dw + x] = (uint8_t)(s / n);
+					}
+				}
+			}
+		}
+		float sc[5] = { 0 };
+		uint32_t best_a = spg4_select_sharpest_anchor(pool, dw, dh, 5u, sc);
+		assert(best_a == 2u && sc[2] > sc[0] * 1.3f);
+		free(pool);
+		printf("  [PASS] SPG4 ICA1 2.0x half-pixel HW encoder + lucky-imaging anchor selector (best=%u, %.1f vs %.1f)\n",
+		    best_a, sc[2], sc[0]);
+	}
+
+	/* 2c) trial-148: dim indoor close-range perspective homography (8x6 tiles, adaptive dark floor, 4.5px prefilter) */
+	{
+		uint8_t *dim_ref = (uint8_t *)calloc((size_t)rh * rstride, 1);
+		uint8_t *dim_mov = (uint8_t *)calloc((size_t)rh * rstride, 1);
+		assert(dim_ref && dim_mov);
+		/* Realistic handheld pitch/yaw perspective (~2.5-3.5 px corner shear on 1024x768) */
+		const double p_tx = -8.5, p_ty = 11.25, p_h20 = 6.0e-6, p_h21 = -7.0e-6;
+		/* Exact inverse of H = [[1,0,tx],[0,1,ty],[h20,h21,1]] via adjugate */
+		const double i00 = 1.0 - p_h21 * p_ty, i01 = p_h21 * p_tx, i02 = -p_tx;
+		const double i10 = p_h20 * p_ty, i11 = 1.0 - p_h20 * p_tx, i12 = -p_ty;
+		const double i20 = -p_h20, i21 = -p_h21, i22 = 1.0 - p_h20 * p_tx - p_h21 * p_ty;
+		for (uint32_t y = 0; y < rh; y++) {
+			for (uint32_t x = 0; x < rw; x++) {
+				/* Dim indoor brightness ~140-340 RAW10 (~35-50 8-bit above black 64, matching p153) */
+				double v = 64.0 + (double)(synth_scene_val((double)x, (double)y) - 64u) * 0.35;
+				row_buf[x] = (uint16_t)lrint(v);
+			}
+			pack_raw10_row_test(dim_ref + (size_t)y * rstride, row_buf, rw);
+			for (uint32_t x = 0; x < rw; x++) {
+				double xm = (double)x - cx, ym = (double)y - cy;
+				double den = i20 * xm + i21 * ym + i22;
+				double xa = (i00 * xm + i01 * ym + i02) / den + cx;
+				double ya = (i10 * xm + i11 * ym + i12) / den + cy;
+				double v = 64.0 + (double)(synth_scene_val(xa, ya) - 64u) * 0.35;
+				row_buf[x] = (uint16_t)lrint(v);
+			}
+			pack_raw10_row_test(dim_mov + (size_t)y * rstride, row_buf, rw);
+		}
+		uint8_t dds_ref[(1024 / 16) * (768 / 16)], dds_mov[(1024 / 16) * (768 / 16)];
+		spg4_raw10_to_ds16_luma(dim_ref, rw, rh, rstride, dds_ref);
+		spg4_raw10_to_ds16_luma(dim_mov, rw, rh, rstride, dds_mov);
+		double hp[9] = { 0 };
+		float psh = 0.0f, pir = 0.0f;
+		assert(spg4_estimate_centered_homography(dim_ref, dim_mov, dds_ref, dds_mov, rw, rh, rstride, hp, &psh, &pir));
+		assert(fabs(hp[2] - p_tx) < 0.6 && fabs(hp[5] - p_ty) < 0.6);
+		assert(hp[6] > 2.0e-6 && hp[7] < -2.0e-6); /* 8-DOF perspective solver engaged cleanly! */
+		free(dim_ref);
+		free(dim_mov);
+		printf("  [PASS] SPG4 trial-148 dim-indoor 8x6 perspective homography (tx=%.2f ty=%.2f h20=%.1e h21=%.1e)\n",
+		    hp[2], hp[5], hp[6], hp[7]);
+	}
+	free(raw_ref);
+	free(raw_mov);
+	free(raw_whip);
+	free(row_buf);
+	printf("  [PASS] SPG4 DS16+DS2-LK+RANSAC centered homography recovery (tx=%.2f/%.2f ty=%.2f/%.2f) + whip-pan reject\n",
+	    h9[2], tx, h9[5], ty);
+
+	/* 3) Validate real bright-scene 5-frame SPG4 atlas + truncation/corruption rejection */
+	struct spg4_parsed p4;
+	uint8_t tiny[32] = { 0 };
+	assert(!spg4_parse_and_validate(NULL, 100, &p4));
+	assert(!spg4_parse_and_validate(tiny, sizeof(tiny), &p4));
+	if (spg4_path == NULL || spg4_path[0] == '\0') {
+		printf("  [SKIP] real SPG4 atlas validation (no SPECTRA_SPG4_BIN)\n");
+		return;
+	}
+	FILE *fp = fopen(spg4_path, "rb");
+	assert(fp != NULL);
+	assert(fseek(fp, 0, SEEK_END) == 0);
+	long sz = ftell(fp);
+	assert(sz > 1000000 && sz < 32 * 1024 * 1024);
+	rewind(fp);
+	uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+	assert(buf != NULL);
+	assert(fread(buf, 1, (size_t)sz, fp) == (size_t)sz);
+	fclose(fp);
+
+	assert(spg4_parse_and_validate(buf, (size_t)sz, &p4));
+	assert(p4.hdr->num_ctxs == 7u && p4.hdr->num_stages == 13u && p4.hdr->num_raw_frames == 5u);
+	assert(p4.hdr->num_bufs == 92u && p4.hdr->num_dyn_patches == 314u);
+	assert(p4.hdr->raw_width == 4096u && p4.hdr->raw_height == 3072u && p4.hdr->raw_stride == 5120u);
+	uint32_t ica_cnt = 0u, ccm_cnt = 0u;
+	for (uint32_t d = 0; d < p4.hdr->num_dyn_patches; d++) {
+		if (p4.dyn_patches[d].kind == SPG4_DYN_ICA1_MAT9) ica_cnt++;
+		else if (p4.dyn_patches[d].kind == SPG3_DYN_IPE_CCM_6REGS) ccm_cnt++;
+	}
+	assert(ica_cnt == 4u && ccm_cnt == 2u);
+	/* Reject truncated and magic-corrupted blobs cleanly */
+	assert(!spg4_parse_and_validate(buf, (size_t)sz - 64u, &p4));
+	buf[0] ^= 0xffu;
+	assert(!spg4_parse_and_validate(buf, (size_t)sz, &p4));
+	free(buf);
+	printf("  [PASS] Real Bright 5F-MFNR SPG4 atlas validation (ctxs=7 stages=13 bufs=92 dyn=314, %ld B)\n", sz);
+}
+
 int
 main(int argc, char **argv)
 {
-	printf("[test_spectra_spg3_host] Running SPG3 ASan+UBSan tests...\n");
+	printf("[test_spectra_spg3_host] Running SPG3 + SPG4 MFNR ASan+UBSan tests...\n");
 	test_3a_encoders_bit_exact();
 	test_spg3_blob_validation(argc >= 2 ? argv[1] : "");
+	test_spg4_ica1_and_homography(argc >= 3 ? argv[2] : "");
 	printf("ALL_SPECTRA_SPG3_HOST_TESTS_PASS\n");
 	return 0;
 }
 '''
 
+    spg4_path = os.environ.get("SPECTRA_SPG4_BIN", "")
     with tempfile.TemporaryDirectory(prefix="spectra_t142_host_") as td:
         src = pathlib.Path(td) / "test_spectra.c"
         exe = pathlib.Path(td) / "test_spectra"
@@ -838,9 +1097,9 @@ main(int argc, char **argv)
             "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
             f"-I{userland_dir}", "-lm", "-o", str(spg3_exe), str(spg3_src),
         ], check=True)
-        spg3_run = [str(spg3_exe)]
-        if spg3_path:
-            spg3_run.append(spg3_path)
+        spg3_run = [str(spg3_exe), spg3_path or ""]
+        if spg4_path:
+            spg3_run.append(spg4_path)
         subprocess.run(spg3_run, check=True)
     return 0
 

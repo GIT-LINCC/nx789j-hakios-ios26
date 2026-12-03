@@ -321,7 +321,8 @@ preview_spatial_piece(void *context, size_t i)
 
 static void
 render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t width, uint32_t height,
-    const struct isp *isp, const struct redwood_camera_frame *f, const uint8_t *raw, bool still)
+    const struct isp *isp, const struct redwood_camera_frame *f, const uint8_t *raw, bool still,
+    const uint8_t *const *burst_raws, uint32_t burst_count)
 {
 	struct render_job job = { isp, f, raw, pb, pf, width, height, 8, still && pf != PF_BGRA, NULL, 0, NULL, 0 };
 	bool governed = still && !rigging_switch_on("REDWOOD_STILL_SWARM", "/private/var/tmp/redwood_still_swarm");
@@ -352,6 +353,7 @@ render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t wi
 		}
 	}
 
+	bool used_mfnr = false;
 	bool used_spectra = false;
 	bool used_gpu = false;
 	double gpu_ms = 0.0;
@@ -362,8 +364,15 @@ render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t wi
 		size_t cs = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
 		bool video_range = (pf == PF_420V || pf == PF_X420 || pf == PF_X422);
 		if (job.still) {
-			used_spectra = isp_spectra_render_still_nv12(isp, f, raw, yp, ys, cp, cs,
-			    width, height, video_range, &gpu_ms);
+			if (burst_raws != NULL && burst_count >= 5u) {
+				used_mfnr = isp_spectra_render_still_mfnr_nv12(isp, f, burst_raws, burst_count,
+				    yp, ys, cp, cs, width, height, video_range, &gpu_ms);
+				used_spectra = used_mfnr;
+			}
+			if (!used_spectra) {
+				used_spectra = isp_spectra_render_still_nv12(isp, f, raw, yp, ys, cp, cs,
+				    width, height, video_range, &gpu_ms);
+			}
 		}
 		if (!used_spectra) {
 			used_gpu = isp_gpu_render_nv12(isp, f, raw, yp, ys, cp, cs, width, height,
@@ -485,8 +494,9 @@ render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t wi
 		say("%s: %ux%u %c%c%c%c made of every pixel in %.0f ms (%s); Y %.0f Cb %.0f Cr %.0f; exposure %u lines gain %.2fx, AE's tone curve %.2f",
 		    out->name, width, height, pf >> 24, pf >> 16 & 255, pf >> 8 & 255, pf & 255,
 		    (double)(mach_absolute_time() - began) * tb.numer / tb.denom / 1e6,
-		    used_spectra ? "Spectra Titan 980 HW ISP" :
-		    (used_gpu ? "Adreno830 GPU Vulkan" : (governed ? "CPU QOS_CLASS_UTILITY" : "CPU QOS_CLASS_USER_INTERACTIVE")),
+		    used_mfnr ? "Spectra Titan 980 5F-MFNR HW ISP" :
+		    (used_spectra ? "Spectra Titan 980 1F HW ISP" :
+		    (used_gpu ? "Adreno830 GPU Vulkan" : (governed ? "CPU QOS_CLASS_UTILITY" : "CPU QOS_CLASS_USER_INTERACTIVE"))),
 		    still_y, still_cb, still_cr,
 		    f->exposure_lines, f->gain_unity ? (double)f->gain / f->gain_unity : 0, isp->drc);
 	}
@@ -545,7 +555,7 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		return;
 	}
 	is_still = strncmp(out->name, "StillImage", 10) == 0;
-	render_picture(out, pb, pf, width, height, isp, f, raw, is_still);
+	render_picture(out, pb, pf, width, height, isp, f, raw, is_still, NULL, 0u);
 	bool vr = (pf == PF_420V || pf == PF_X420 || pf == PF_X422);
 	CVBufferSetAttachments(pb, vr ? colour_attachments_video() : colour_attachments(), kCVAttachmentMode_ShouldPropagate);
 	env = (struct shot_env){ s->last_lux, s->last_cct, s->still_redeye_wanted, s->flash_lit, s->torch >= 0,
@@ -583,6 +593,9 @@ struct still_job {
 	int             slot_idx;
 	CMTime          pts;
 	uint64_t        enqueued;
+	uint8_t        *burst_buf;       /* extra (burst_count-1) RAW10 frames for MFNR; NULL for 1F */
+	uint32_t        burst_raw_bytes; /* bytes per RAW10 frame */
+	uint32_t        burst_count;     /* 5 for MFNR, 1 for 1F */
 };
 
 static void
@@ -599,6 +612,8 @@ still_release_slot(struct stream *s, int *slot_idx)
 static void
 still_free(struct still_job *j)
 {
+	free(j->burst_buf);
+	j->burst_buf = NULL;
 	still_release_slot(j->s, &j->slot_idx);
 	CVPixelBufferRelease(j->pb);
 	if (j->handler != NULL) {
@@ -661,13 +676,30 @@ still_run(void *context)
 	pthread_mutex_unlock(&s->lock);
 	if (live) {
 		j->pts = CMClockMakeHostTimeFromSystemUnits(f->time);
-		say("the %s's photograph of frame %llu begins rendering after %.0f ms in queue",
+		say("the %s's photograph of frame %llu begins rendering after %.0f ms in queue (frames=%u)",
 		    j->out->name, (unsigned long long)f->sequence,
-		    (double)(mach_absolute_time() - j->enqueued) * tb.numer / tb.denom / 1e6);
-		render_picture(j->out, j->pb, j->pf, j->width, j->height, &j->isp, f, raw, true);
+		    (double)(mach_absolute_time() - j->enqueued) * tb.numer / tb.denom / 1e6,
+		    j->burst_count > 1u ? j->burst_count : 1u);
+		const uint8_t *burst_ptrs[5] = { raw, NULL, NULL, NULL, NULL };
+		uint32_t bcnt = 0u;
+		if (j->burst_count == 5u && j->burst_buf != NULL && j->burst_raw_bytes > 0u) {
+			for (uint32_t bi = 1u; bi < 5u; bi++) {
+				burst_ptrs[bi] = j->burst_buf + (size_t)(bi - 1u) * j->burst_raw_bytes;
+			}
+			bcnt = 5u;
+		}
+		render_picture(j->out, j->pb, j->pf, j->width, j->height, &j->isp, f, raw, true,
+		    bcnt == 5u ? burst_ptrs : NULL, bcnt);
+		free(j->burst_buf);
+		j->burst_buf = NULL;
+		j->burst_count = 0u;
 		bool vr = (j->pf == PF_420V || j->pf == PF_X420 || j->pf == PF_X422);
 		CVBufferSetAttachments(j->pb, vr ? colour_attachments_video() : colour_attachments(), kCVAttachmentMode_ShouldPropagate);
 		attach_metadata(s, j->out, j->pb, j->metadata, &j->isp, &j->env);
+	} else {
+		free(j->burst_buf);
+		j->burst_buf = NULL;
+		j->burst_count = 0u;
 	}
 	still_release_slot(s, &j->slot_idx);
 	if (live) {
@@ -743,7 +775,9 @@ still_prepare(struct stream *s, struct output *out, const struct isp *isp, uint3
 static void
 still_dispatch(struct stream *s, struct still_job *j, const uint8_t *frame)
 {
-	memcpy(s->still_pool[j->slot_idx].buf, frame, j->frame_bytes);
+	if (frame != NULL) {
+		memcpy(s->still_pool[j->slot_idx].buf, frame, j->frame_bytes);
+	}
 	j->enqueued = mach_absolute_time();
 	if (s->still_queue != NULL) {
 		dispatch_async_f(s->still_queue, j, still_run);
@@ -799,9 +833,9 @@ enum { AF_WATCH, AF_WAIT_AE, AF_STEADY, AF_HILL, AF_SEARCH, AF_FINE, AF_SETTLE }
 #define AF_NEAR         32u
 #define AF_FAR          1016u
 #define AF_HYPERFOCAL   832u
-#define AF_HILL_PROBE   40u
-#define AF_HILL_STEP    56u
-#define AF_FINE_SPAN    24u
+#define AF_HILL_PROBE   32u
+#define AF_HILL_STEP    44u
+#define AF_FINE_SPAN    18u
 
 struct af {
 	int             state;
@@ -818,6 +852,7 @@ struct af {
 	unsigned        lag;
 	unsigned        skip;
 	uint32_t        fps_milli;
+	bool            exp_long;       /* true when exposure > 50% of frame period (tiny VBI -> skip 2 frames) */
 	int             hill_dir;
 	unsigned        hill_phase; /* 0=init, 1=probed +dir, 2=climbing, 3=probed -dir */
 	uint32_t        hill_p0, hill_p1;
@@ -848,8 +883,9 @@ af_go(int device, struct af *af, uint32_t target)
 	af->at = c.a = target < AF_NEAR ? AF_NEAR : target > AF_FAR ? AF_FAR : target;
 	af->steps++;
 	af->lag = 0;
-	/* Wait for DW9784 closed-loop mechanical settling (~12ms) + full rolling-shutter exposure
-	 * pipeline flush (previous frame's photons were already integrating before VBI I2C move!). */
+	/* Wait for DW9784 closed-loop mechanical settling (~12-16ms) + full rolling-shutter exposure
+	 * pipeline flush. When exposure > 50% of frame period (tiny VBI at 33-40ms indoor shutter) or
+	 * lens jump >= 80 DAC codes, skip 2 frames at 30fps so we NEVER sample mid-transit blur! */
 	uint32_t delta = from > af->at ? from - af->at : af->at - from;
 	if (delta == 0u) {
 		af->skip = 0u;
@@ -857,8 +893,10 @@ af_go(int device, struct af *af, uint32_t target)
 		af->skip = 3u; /* ~25ms at 120fps */
 	} else if (af->fps_milli >= 45000u) {
 		af->skip = 2u; /* ~33ms at 60fps */
+	} else if (af->exp_long || delta >= 80u) {
+		af->skip = 2u; /* ~66ms: guarantees settled photons under long indoor exposure / big coarse jumps */
 	} else {
-		af->skip = 1u; /* ~33ms at 30fps */
+		af->skip = 1u; /* ~33ms: fast daylight fine steps */
 	}
 	(void)write(device, &c, sizeof(c));
 }
@@ -996,6 +1034,7 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 		return;
 	}
 	af->fps_milli = fps_milli;
+	af->exp_long = (f->frame_lines > 0u && f->exposure_lines * 2u > f->frame_lines);
 	if (af->at == 0) {
 		af->at = f->focus;
 	}
@@ -1004,15 +1043,18 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 	}
 	uint64_t now = mach_absolute_time();
 
-	/* Handle explicit FocusNow / Tap-to-Focus requests cleanly without double-hunting */
+	/* Handle explicit FocusNow / Tap-to-Focus requests cleanly without double-hunting:
+	 * only skip genuinely redundant back-to-back auto FocusNow (non-lock, <800ms since settle);
+	 * explicit user tap-to-focus (lock_after or win_changed or >=800ms) ALWAYS re-sweeps! */
 	if (af_now) {
 		af->lock_after = lock_after;
 		bool busy = (af->state == AF_WAIT_AE || af->state == AF_HILL ||
 		    af->state == AF_SEARCH || af->state == AF_FINE || af->state == AF_SETTLE);
-		if (busy && !win_changed) {
-			/* Already converging on the same ROI; keep going without restarting */
+		if (busy && !win_changed && !lock_after) {
+			/* Already converging on the same auto ROI; keep going without restarting */
 			af_now = false;
-		} else if (!win_changed && af->state == AF_WATCH && af->settled) {
+		} else if (!win_changed && !lock_after && af->state == AF_WATCH && af->settled &&
+		    af_elapsed_ms(af->settled_at, now) < 800.0) {
 			sharpness = isp_sharpness(f, raw, window[0], window[1], window[2], window[3], &level);
 			bool dark_or_still_sharp = (level < 12.0f && af->sharpness < 0.002f && sharpness < 0.004f) ||
 			    (af->sharpness >= 0.28f && sharpness >= af->sharpness * 0.80f);
@@ -1026,7 +1068,7 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 			}
 			af_start_hill(device, af, sharpness, level);
 			return;
-		} else if (!af->settled && !win_changed) {
+		} else if (!af->settled && !win_changed && !lock_after) {
 			af->state = AF_WAIT_AE;
 			af->ae_wait_frames = 0;
 			af->steady = 0;
@@ -1069,12 +1111,12 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 				af->unlike = 0;
 				return;
 			}
-		} else if (sharpness > af->sharpness * 0.75f &&
-		    level > af->level * 0.75f && level < af->level * 1.35f + 4.0f) {
+		} else if (sharpness > af->sharpness * 0.82f &&
+		    level > af->level * 0.78f && level < af->level * 1.32f + 4.0f) {
 			af->unlike = 0;
 			return;
 		}
-		unsigned trig = 6u * (hfr_div > 0u ? hfr_div : 1u);
+		unsigned trig = 4u * (hfr_div > 0u ? hfr_div : 1u);
 		if (++af->unlike < trig) {
 			return;
 		}
@@ -1227,14 +1269,13 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 			}
 			float peak_req = af->settled ? 1.04f : 1.06f;
 			if (af->hill_s0 > af->hill_s1 * peak_req && af->hill_s0 > s2 * peak_req) {
-				/* p0 strictly beats BOTH neighbors -> true bracketed local peak; parabolic settle! */
+				/* p0 strictly beats BOTH neighbors -> true bracketed peak; ALWAYS polish via +/-18 DAC fine pass! */
 				af->pos[0] = af->hill_p1; af->sharp[0] = af->hill_s1;
 				af->pos[1] = af->hill_p0; af->sharp[1] = af->hill_s0;
 				af->pos[2] = p2;          af->sharp[2] = s2;
 				af->next = 2u;
 				af->best = 1u;
-				af->state = AF_SETTLE;
-				af_go(device, af, af_peak(af));
+				af_start_fine(device, af, af_peak(af), AF_FINE_SPAN);
 				return;
 			}
 			/* Flat/ambiguous plateau (lens out of focus) -> fast optical-zone 7-point sweep */
@@ -1251,9 +1292,8 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 			af->best = af->next;
 			af->below = 0;
 		} else if (sharpness < af->sharp[af->best] * 0.94f) {
-			/* Clear drop past peak -> parabolic fit & settle immediately! */
-			af->state = AF_SETTLE;
-			af_go(device, af, af_peak(af));
+			/* Clear drop past peak -> ALWAYS run +/-18 DAC 3-point fine polish for f/1.88 shallow DOF! */
+			af_start_fine(device, af, af_peak(af), AF_FINE_SPAN);
 			return;
 		} else {
 			af->below++;
@@ -1271,12 +1311,7 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 			af_search_fast(device, af);
 			return;
 		}
-		if (af->best == af->next && af->next >= 2u) {
-			af_start_fine(device, af, pk, AF_FINE_SPAN);
-		} else {
-			af->state = AF_SETTLE;
-			af_go(device, af, pk);
-		}
+		af_start_fine(device, af, pk, AF_FINE_SPAN);
 		return;
 	}
 	case AF_SEARCH: {
@@ -1286,7 +1321,9 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 		if (sharpness > af->sharp[af->best]) {
 			af->best = af->next;
 			af->below = 0;
-		} else if (sharpness < af->sharp[af->best] * 0.88f) {
+		} else if (af->best >= 1u && sharpness < af->sharp[af->best] * 0.80f) {
+			/* Only count fall-off after a true interior peak (best >= 1); never early-abort
+			 * on a boundary endpoint (next == 0) that could reflect post-jump transient blur. */
 			af->below++;
 		}
 		if (af->next + 1u < af->count && af->below < 2u) {
@@ -1461,6 +1498,12 @@ worker(void *context)
 	mach_timebase_info_data_t tb;
 	uint64_t got = 0, pace_from = 0, longest = 0, work = 0, rendering = 0;
 	uint32_t pace_frames = 0, skipped = 0, last_sequence = 0;
+	/* Zero-idle-RAM 5-frame burst RAW10 collection state for Titan 980 hardware MFNR */
+	struct still_job *burst_jobs[OUTPUTS];
+	unsigned burst_job_count = 0u;
+	unsigned burst_have = 0u;
+	const unsigned burst_target = 5u;
+	uint32_t burst_raw_bytes = 0u;
 
 	mach_timebase_info(&tb);
 	isp_init(&isp);
@@ -1476,6 +1519,11 @@ worker(void *context)
 		uint32_t want_mode = stream_desired_hw_mode(s);
 		if (want_mode != active_mode) {
 			struct redwood_camera_profile next_prof;
+			for (unsigned bk = 0u; bk < burst_job_count; bk++) {
+				still_free(burst_jobs[bk]);
+			}
+			burst_job_count = 0u;
+			burst_have = 0u;
 			if (s->still_queue != NULL) {
 				dispatch_sync(s->still_queue, ^{});
 			}
@@ -1558,7 +1606,8 @@ worker(void *context)
 		uint64_t mark[5];
 		uint32_t hfr_div = profile.fps_milli >= 200000u ? 8u :
 		    (profile.fps_milli >= 100000u ? 4u : (profile.fps_milli >= 55000u ? 2u : 1u));
-		bool run_3a = (s->frames == 0 || (s->frames % hfr_div) == 0 || f->sensor != tuned_for);
+		bool in_mfnr_burst = (burst_have > 0u);
+		bool run_3a = !in_mfnr_burst && (s->frames == 0 || (s->frames % hfr_div) == 0 || f->sensor != tuned_for);
 
 		if (f->sensor != tuned_for) {
 			tuned_for = f->sensor;
@@ -1634,8 +1683,10 @@ worker(void *context)
 		focus_cmdid = s->focus_cmdid;
 		memcpy(af_win, s->af_window, sizeof(af_win));
 		pthread_mutex_unlock(&s->lock);
-		af_frame(device, &af, f, raw, af_win, af_locked, af_now, af_win_changed, af_lock_after,
-		    isp_ae_pending(&isp, f), profile.fps_milli, hfr_div, focus_cmdid);
+		if (!in_mfnr_burst) {
+			af_frame(device, &af, f, raw, af_win, af_locked, af_now, af_win_changed, af_lock_after,
+			    isp_ae_pending(&isp, f), profile.fps_milli, hfr_div, focus_cmdid);
+		}
 		mark[3] = mach_absolute_time();
 		s->frames++;
 
@@ -1655,7 +1706,9 @@ worker(void *context)
 		}
 		pthread_mutex_lock(&s->lock);
 		bool hold_still = false;
-		if (s->stills_wanted > 0 && !s->still_redeye_wanted && s->still_flash_wanted && s->torch >= 0) {
+		if (in_mfnr_burst) {
+			hold_still = true;
+		} else if (s->stills_wanted > 0 && !s->still_redeye_wanted && s->still_flash_wanted && s->torch >= 0) {
 			if (!s->flash_lit) {
 				uint32_t full = 1000;
 
@@ -1679,7 +1732,7 @@ worker(void *context)
 			 */
 			bool wait_af = (f->focus != REDWOOD_CAMERA_NO_FOCUS && !af_locked && (!af.settled || af_searching));
 			bool wait_ae = (s->frames < 4u);
-			if ((wait_af || wait_ae) && s->still_wait_frames < 12u) {
+			if ((wait_af || wait_ae) && s->still_wait_frames < 20u) {
 				if (s->still_wait_frames == 0u) {
 					say("still capture waiting for focus/AE lock (frame=%llu focus=%u settled=%u searching=%u)",
 					    (unsigned long long)s->frames, af.at, af.settled ? 1u : 0u, af_searching ? 1u : 0u);
@@ -1694,9 +1747,16 @@ worker(void *context)
 		} else {
 			s->still_wait_frames = 0u;
 		}
+		bool want_mfnr_burst = !in_mfnr_burst && s->stills_wanted > 0 && !hold_still &&
+		    !s->still_redeye_wanted && !s->flash_lit &&
+		    f->sensor == 1u && f->width == 4096u && f->height == 3072u && f->stride == 5120u &&
+		    (f->bayer & 3u) == 0u && !isp.turned && isp.rotate_deg == 0 && isp.zoom <= 1.02f &&
+		    isp_spectra_mfnr_available();
 		bool gave_still = false;
 		struct still_job *pending_stills[OUTPUTS];
 		unsigned pending_still_count = 0;
+		struct still_job *ready_bursts[OUTPUTS];
+		unsigned ready_burst_count = 0;
 		uint64_t render_from = mach_absolute_time();
 
 		for (int i = 0; s->state == CAM_STREAM_ACTIVE && i < OUTPUTS; i++) {
@@ -1716,12 +1776,60 @@ worker(void *context)
 			if (still) {
 				struct still_job *j = still_prepare(s, out, &isp, (uint32_t)bytes, metadata);
 				if (j != NULL) {
-					pending_stills[pending_still_count++] = j;
-					gave_still = true;
+					uint32_t rbytes = f->stride * f->height;
+					uint8_t *bbuf = NULL;
+					if (want_mfnr_burst && (size_t)f->header_bytes + rbytes <= bytes) {
+						bbuf = (uint8_t *)malloc((size_t)(burst_target - 1u) * (size_t)rbytes);
+					}
+					if (bbuf != NULL) {
+						j->burst_buf = bbuf;
+						j->burst_raw_bytes = rbytes;
+						j->burst_count = burst_target;
+						memcpy(s->still_pool[j->slot_idx].buf, buffer, j->frame_bytes);
+						burst_jobs[burst_job_count++] = j;
+						burst_raw_bytes = rbytes;
+					} else {
+						j->burst_count = 1u;
+						pending_stills[pending_still_count++] = j;
+						gave_still = true;
+					}
 				}
 			} else {
 				out->tnr.af_moving = af_searching;
 				deliver(s, out, &isp, f, raw, metadata);
+			}
+		}
+		if (!in_mfnr_burst && burst_job_count > 0u) {
+			burst_have = 1u;
+			say("still MFNR burst started: frame 1/%u (seq=%llu, 3A/AF locked)",
+			    burst_target, (unsigned long long)f->sequence);
+		} else if (in_mfnr_burst && burst_job_count > 0u) {
+			bool frame_ok = (f->sensor == 1u && f->width == 4096u && f->height == 3072u &&
+			    f->stride == 5120u && (size_t)f->header_bytes + burst_raw_bytes <= bytes);
+			if (frame_ok && burst_have < burst_target) {
+				size_t dst_off = (size_t)(burst_have - 1u) * (size_t)burst_raw_bytes;
+				for (unsigned bk = 0u; bk < burst_job_count; bk++) {
+					memcpy(burst_jobs[bk]->burst_buf + dst_off, raw, burst_raw_bytes);
+				}
+				burst_have++;
+			} else {
+				/* Geometry changed mid-burst: drop extra frames cleanly and dispatch anchor as 1F */
+				for (unsigned bk = 0u; bk < burst_job_count; bk++) {
+					free(burst_jobs[bk]->burst_buf);
+					burst_jobs[bk]->burst_buf = NULL;
+					burst_jobs[bk]->burst_count = 1u;
+				}
+				burst_have = burst_target;
+			}
+			if (burst_have >= burst_target) {
+				for (unsigned bk = 0u; bk < burst_job_count; bk++) {
+					ready_bursts[ready_burst_count++] = burst_jobs[bk];
+				}
+				burst_job_count = 0u;
+				burst_have = 0u;
+				gave_still = true;
+				say("still MFNR burst complete: %u frames captured (last seq=%llu); dispatching",
+				    burst_target, (unsigned long long)f->sequence);
 			}
 		}
 		mark[4] = mach_absolute_time();
@@ -1743,6 +1851,9 @@ worker(void *context)
 		pthread_mutex_unlock(&s->lock);
 		for (unsigned k = 0; k < pending_still_count; k++) {
 			still_dispatch(s, pending_stills[k], buffer);
+		}
+		for (unsigned k = 0; k < ready_burst_count; k++) {
+			still_dispatch(s, ready_bursts[k], NULL);
 		}
 		if (metadata != NULL) {
 			CFRelease(metadata);
@@ -1772,6 +1883,11 @@ worker(void *context)
 			    f->exposure_lines, f->gain, f->frame_lines, f->focus, isp.digital);
 		}
 	}
+	for (unsigned bk = 0u; bk < burst_job_count; bk++) {
+		still_free(burst_jobs[bk]);
+	}
+	burst_job_count = 0u;
+	burst_have = 0u;
 	if (s->still_queue != NULL) {
 		dispatch_sync(s->still_queue, ^{});
 	}

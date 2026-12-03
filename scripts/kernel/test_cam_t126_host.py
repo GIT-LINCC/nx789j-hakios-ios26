@@ -145,6 +145,7 @@ main(void)
 	assert(nx_ov16a1q_mode1[0].reg == 0x0103u && nx_ov16a1q_mode1[0].val == 0x01u);
 	assert(nx_ov50d40_init[0].reg == 0x0103u && nx_ov50d40_init[0].val == 0x01u);
 	assert(NX_DW9784_ADDR7 == 0x72u && NX_DW9784_INIT_CODE == 400u && NX_DW9784_SOFT_STEP == 64u);
+	assert(NX_OV50E40_EEPROM_AF_A_REG == 0x070Fu && NX_OV50E40_EEPROM_AF_B_REG == 0x0711u);
 	assert(NX_DW9784_REG_OIS_GYRO_CFG == 0x71E4u && NX_DW9784_OIS_GYRO_VAL == 0x02EEu);
 	assert(NX_DW9784_OIS_ON == 0x0000u && NX_DW9784_OIS_CENTER_HOLD == 0x0001u);
 
@@ -943,8 +944,8 @@ main(void)
 		f_ois.margin = 16u;
 		f_ois.black = 64u;
 		struct isp_stats st_ois = { 0 };
-		st_ois.key = 88.0; /* slightly dim vs Spectra target 120 -> wants ~1.36x more exposure */
-		st_ois.bright = 520.0;
+		st_ois.key = 54.0; /* slightly dim vs t149 Spectra target 74.8 -> wants ~1.38x more exposure */
+		st_ois.bright = 360.0;
 		struct redwood_camera_command c_ois;
 		assert(isp_ae(&p4_isp, &f_ois, &st_ois, &c_ois));
 		/* Photo mode (max_frame_lines==0): extends shutter to 9359 (1/20s) and drops gain below 7.5x! */
@@ -973,6 +974,185 @@ main(void)
 		isp_destroy(&p4_isp);
 		isp_destroy(&drc_isp);
 		printf("  trial-145 S2 DRC-underexposure AE + OIS knee=4.0 + 2.40x OFE ADRC headroom PASS\n");
+	}
+
+	/* 12. trial-146: S2-underexposed emissive monitor exclusion + OV50E40 fluorescent notch Planckian spine */
+	{
+		struct isp a46;
+		isp_init(&a46);
+		struct redwood_camera_frame f46 = { 0 };
+		f46.width = 64u; f46.height = 64u; f46.stride = 80u; f46.black = 64u; f46.bayer = 0u;
+		uint8_t *raw46 = calloc((size_t)f46.height * f46.stride, 1);
+		uint16_t r46[64];
+		for (uint32_t y = 0; y < f46.height; y++) {
+			/* Top 25%: cool-blue monitor at G=200, B=300 (well BELOW old 75% hi_cut=719,
+			 * but > 3.2 * scene_key ~ 150 under S2 underexposure!). Bottom 75%: dim indoor desk (G=40). */
+			bool mon = (y < 16u);
+			for (uint32_t x = 0; x < f46.width; x++) {
+				int site = ((y & 1u) << 1) | (x & 1u);
+				if (mon) {
+					r46[x] = (site == 0) ? 134u : (site == 3 ? 364u : 264u); /* R=70, G=200, B=300 (B/G=1.50!) */
+				} else {
+					r46[x] = (site == 0) ? 81u : (site == 3 ? 85u : 104u);   /* R=17, G=40, B=21 (R/G=0.425, B/G=0.525) */
+				}
+			}
+			pack_raw10_row(raw46 + (size_t)y * f46.stride, r46, f46.width);
+		}
+		struct isp_stats st46;
+		isp_measure(&a46, &f46, raw46, &st46);
+		/* 4-bucket adaptive emissive cut (3.2*key) must exclude G=200 monitor so room desk B/G~0.525 wins! */
+		assert(st46.grey[1] > 0.48 && st46.grey[1] < 0.58);
+		free(raw46);
+
+		/* Verify real camera-ov50e40.isp fluorescent notch (ref[4..6] 42% B/G cliff) is bypassed cleanly */
+		const char *fw_dir = getenv("ISP_FW_DIR");
+		if (fw_dir != NULL && fw_dir[0] != '\0') {
+			char ipath[512];
+			snprintf(ipath, sizeof(ipath), "%s/camera-ov50e40.isp", fw_dir);
+			assert(isp_load_tuning(&a46, ipath));
+			struct isp_stats st_led = { 0 };
+			st_led.cells = 1000u;
+			st_led.grey_cells = 800u;
+			st_led.grey[0] = 1.0 / 2.13; /* neutral indoor LED R/G=0.4695 */
+			st_led.grey[1] = 1.0 / 2.11; /* neutral indoor LED B/G=0.4739 (was 42% away from broken ref[4]!) */
+			a46.awb_frames = 0u;
+			isp_awb(&a46, &st_led);
+			/* Cleaned Planckian spine (ref[3] 4150K -> ref[7] 2856K) must NOT yank wbB toward 2.75! */
+			assert(a46.wb[0] > 2.05f && a46.wb[0] < 2.22f);
+			assert(a46.wb[2] > 2.05f && a46.wb[2] < 2.22f);
+			float cct_led = isp_cct(&a46);
+			assert(cct_led >= 3600.0f && cct_led <= 4100.0f);
+			/* trial-147: isp_tune() at indoor 4000K must skip the TL84 fluorescent trap (m[2]=+0.248, m[7]=-1.294) */
+			isp_tune(&a46, 306.0f, 4000.0f);
+			assert(a46.ccm[0][2] < 0.12f);   /* no +0.248 blue->red purple shadow bleed */
+			assert(a46.ccm[2][1] > -1.10f);  /* no -1.294 green->blue yellow-green olive wall cast */
+			assert(a46.ccm[1][1] > 1.15f);   /* rich broadband green saturation preserved */
+		}
+		isp_destroy(&a46);
+		printf("  trial-146/147 S2 emissive-monitor AWB + OV50E40 Planckian spine + TL84 CCM bypass PASS\n");
+	}
+
+	/* 13. trial-148: 32x24 spatial-grid dark-mode monitor separation + 99.9% highlight guard + no neutral cold-lock */
+	{
+		struct isp a48;
+		isp_init(&a48);
+		struct redwood_camera_frame f48 = { 0 };
+		f48.width = 512u; f48.height = 384u; f48.stride = 640u; f48.black = 64u; f48.bayer = 0u; /* RGGB */
+		uint8_t *raw48 = calloc((size_t)f48.height * f48.stride, 1);
+		uint16_t r48[512];
+		for (uint32_t y = 0; y < f48.height; y++) {
+			for (uint32_t x = 0; x < f48.width; x++) {
+				int site = ((y & 1u) << 1) | (x & 1u);
+				/* 0.25% tiny clipped white monitor text strip (4 rows x 128 px) -> must trip 99.9% s->bright! */
+				if (y >= 40u && y < 44u && x >= 192u && x < 320u) {
+					r48[x] = 1000u; /* 936 above black */
+				} else if (y < 210u) {
+					/* Top 55%: dark-mode 6500K IDE monitor (G=72, R=27, B=47 -> R/G=0.375, B/G=0.653, well below 4.8*key!) */
+					r48[x] = (site == 0) ? 91u : (site == 3 ? 111u : 136u);
+				} else if (y < 300u) {
+					/* Mid-bottom 23%: bright 4000K white keyboard (G=280, R=123, B=143 -> R/G=0.439, B/G=0.511) */
+					r48[x] = (site == 0) ? 187u : (site == 3 ? 207u : 344u);
+				} else {
+					/* Bottom 22%: dark 4000K desk mat (G=32, R=14, B=16) */
+					r48[x] = (site == 0) ? 78u : (site == 3 ? 80u : 96u);
+				}
+			}
+			pack_raw10_row(raw48 + (size_t)y * f48.stride, r48, f48.width);
+		}
+		struct isp_stats st48;
+		isp_measure(&a48, &f48, raw48, &st48);
+		/* 99.9% highlight tracker catches 0.25% bright white text (99.5% missed it completely!) */
+		assert(st48.bright >= 880.0);
+		/* 32x24 spatial grid separates dark-mode 6500K monitor from 4000K white keyboard -> R/G~0.439, B/G~0.511! */
+		assert(st48.grey[0] > 0.415 && st48.grey[0] < 0.460);
+		assert(st48.grey[1] > 0.495 && st48.grey[1] < 0.545);
+		/* Cold-start AWB must NEVER self-lock onto a polluted neutral_cells bucket */
+		st48.neutral_cells = st48.cells;
+		st48.neutral[0] = 0.36;
+		st48.neutral[1] = 0.65;
+		a48.awb_frames = 0u;
+		isp_awb(&a48, &st48);
+		assert(a48.wb[0] < 2.45f && a48.wb[2] > 1.82f);
+		free(raw48);
+		isp_destroy(&a48);
+		printf("  trial-148 32x24 dual-illuminant AWB + 99.9%% highlight guard + no neutral cold-lock PASS\n");
+	}
+
+	/* 14. trial-149: block=1 highlight-guarded AF sharpness + split Spectra AEC (0.078 vs 0.132 preview) + strict dual-illuminant AWB gate */
+	{
+		/* 14a. 2px ultra-fine monitor text outscores thick blurred edge, and clipped blooming halos are ignored */
+		struct redwood_camera_frame f49 = { 0 };
+		f49.width = 256u; f49.height = 256u; f49.stride = 320u; f49.black = 64u; f49.bayer = 0u;
+		f49.gain = 768u; f49.gain_unity = 256u; /* 3x indoor gain -> block=1 (2x2 sensor px) */
+		uint8_t *raw_fine = calloc((size_t)f49.height * f49.stride, 1);
+		uint8_t *raw_bloom = calloc((size_t)f49.height * f49.stride, 1);
+		uint16_t rf[256], rb[256];
+		for (uint32_t y = 0; y < f49.height; y++) {
+			for (uint32_t x = 0; x < f49.width; x++) {
+				/* 2px alternating fine text strokes (unclipped 480 vs 160) */
+				rf[x] = ((x & 2u) == 0u) ? 480u : 160u;
+				/* Clipped blooming monitor halo (960 >= 78% full scale vs 160) */
+				rb[x] = ((x & 8u) == 0u) ? 960u : 160u;
+			}
+			pack_raw10_row(raw_fine + (size_t)y * f49.stride, rf, f49.width);
+			pack_raw10_row(raw_bloom + (size_t)y * f49.stride, rb, f49.width);
+		}
+		float sh_fine = isp_sharpness(&f49, raw_fine, 0.25f, 0.25f, 0.75f, 0.75f, NULL);
+		float sh_bloom = isp_sharpness(&f49, raw_bloom, 0.25f, 0.25f, 0.75f, 0.75f, NULL);
+		assert(sh_fine > 0.15f && sh_fine > sh_bloom * 5.0f);
+		free(raw_fine); free(raw_bloom);
+
+		/* 14b. Split Spectra Wide AEC: sensor targets 0.078*white (~74.8) & hi_lim=0.56 (~537), while preview DRC stays bright (~1.6x)! */
+		struct isp ae49;
+		isp_init(&ae49);
+		struct redwood_camera_frame fa49 = { 0 };
+		fa49.sensor = 1u; fa49.black = 64u;
+		fa49.exposure_lines = 6234u; fa49.line_ns = 5333u;
+		fa49.gain = 768u; fa49.gain_unity = 256u; fa49.gain_max = 16320u;
+		fa49.frame_lines_min = 6250u; fa49.frame_lines_max = 12500u; fa49.margin = 16u;
+		struct isp_stats s49 = { 0 };
+		s49.key = 75.0; s49.bright = 520.0;
+		struct redwood_camera_command c49;
+		/* At key=75.0, sensor AE is already settled (no command), while preview DRC lifts toward preview_target/75 ~ 1.65! */
+		for (int k = 0; k < 20; k++) {
+			(void)isp_ae(&ae49, &fa49, &s49, &c49);
+			ae49.ae_wait = 0; ae49.ae_settle = 0;
+		}
+		assert(!isp_ae(&ae49, &fa49, &s49, &c49));
+		assert(ae49.drc >= 1.50f && ae49.drc <= 1.80f);
+		/* At bright=750 (> hi_lim=537), sensor actively drops exposure even when key=75! */
+		s49.bright = 750.0;
+		assert(isp_ae(&ae49, &fa49, &s49, &c49));
+		assert(c49.b < fa49.gain || c49.a < fa49.exposure_lines);
+		isp_destroy(&ae49);
+
+		/* 14c. Neutral 5000K room + eye-care warm monitor (4300K) must NOT trigger cool-room suppression (no blue cast!) */
+		struct isp aw49;
+		isp_init(&aw49);
+		struct redwood_camera_frame fw49 = { 0 };
+		fw49.width = 512u; fw49.height = 384u; fw49.stride = 640u; fw49.black = 64u; fw49.bayer = 0u;
+		uint8_t *raw_w49 = calloc((size_t)fw49.height * fw49.stride, 1);
+		uint16_t rw49[512];
+		for (uint32_t y = 0; y < fw49.height; y++) {
+			bool warm_mon = (y < 140u); /* 36% warm 4300K monitor (R/G=0.42, B/G=0.51) */
+			for (uint32_t x = 0; x < fw49.width; x++) {
+				int site = ((y & 1u) << 1) | (x & 1u);
+				if (warm_mon) {
+					rw49[x] = (site == 0) ? 148u : (site == 3 ? 166u : 264u); /* G=200, R=84, B=102 */
+				} else {
+					/* 64% neutral 5000K room desk (R/G=0.35, B/G=0.57) */
+					rw49[x] = (site == 0) ? 134u : (site == 3 ? 178u : 264u); /* G=200, R=70, B=114 */
+				}
+			}
+			pack_raw10_row(raw_w49 + (size_t)y * fw49.stride, rw49, fw49.width);
+		}
+		struct isp_stats stw49;
+		isp_measure(&aw49, &fw49, raw_w49, &stw49);
+		/* Neutral 5000K room (64%) MUST NOT be crushed to 0.18x: B/G stays >= 0.54 (no icy-blue room cast)! */
+		assert(stw49.grey[1] >= 0.54 && stw49.grey[0] <= 0.39);
+		free(raw_w49);
+		isp_destroy(&aw49);
+		printf("  trial-149 block=1 AF sharpness + split Spectra AEC + strict dual-illuminant AWB gate PASS\n");
 	}
 
 	printf("TEST_CAM_T126_HOST_ALL_PASS\n");
@@ -1077,6 +1257,11 @@ def main():
             "DynamicAspectRatioSupported": True,
             "CameraSensorOrientationCompensation": 270,
             "stillImageNoiseReductionAndFusionScheme": 5,
+            "HighResStillImageDimensions": [
+                {"Width": 4032, "Height": 3024},
+                {"Width": 5712, "Height": 4284, "Flavor": 1},
+                {"Width": 8064, "Height": 6048, "Flavor": 2},
+            ],
             "nested": {"SmartFramingSupported": True, "keepTrue": True},
         }
         cleaned = mod.without_isp_features(sample)
@@ -1088,9 +1273,10 @@ def main():
         assert cleaned["DynamicAspectRatioSupported"] is False
         assert cleaned["CameraSensorOrientationCompensation"] == 0
         assert cleaned["stillImageNoiseReductionAndFusionScheme"] == 1
+        assert cleaned["HighResStillImageDimensions"] == [{"Width": 4032, "Height": 3024}]
         assert cleaned["nested"]["SmartFramingSupported"] is False
         assert cleaned["nested"]["keepTrue"] is True
-        print("  trial-131/132 invariants + mkcameraresources strip PASS")
+        print("  trial-131/132/148 invariants + mkcameraresources native-12MP strip PASS")
 
     # 6. Step 43 (trial-132) audio clock + camera source invariants
     aud_src = (dev_inc / "redwood_audio.c").read_text(encoding="utf-8")

@@ -6748,7 +6748,24 @@ nx_live_vcm_walk_budget_locked(uint32_t target, uint32_t max_steps)
 	if (cur == target) {
 		return true;
 	}
-	uint32_t moved = 0u;
+	if (__atomic_load_n(&cam_quiescing, __ATOMIC_ACQUIRE) != 0u) {
+		return false;
+	}
+	/*
+	 * Live VBI focus moves (max_steps != 0): DW9784 runs in closed-loop DSP active mode
+	 * (zte_ov50e40_aston.bin actuatorDriver), which servos smooth mechanical slewing internally
+	 * on a single 0xD013 write (~100 us). One-shot VBI write eliminates multi-step/multi-frame
+	 * transit lag that caused coarse AF sweeps to sample half-settled frames.
+	 * Power-up init & teardown park (max_steps == 0) retain gentle soft-step ramping.
+	 */
+	if (max_steps != 0u) {
+		if (!s2_i2c_write16(&nx_live_bus, NX_DW9784_ADDR7, NX_DW9784_REG_VCM_DAC, (uint16_t)target)) {
+			return false;
+		}
+		nx_live_vcm_pos = target;
+		nx_live_vcm_steps++;
+		return true;
+	}
 	while (cur != target) {
 		if (__atomic_load_n(&cam_quiescing, __ATOMIC_ACQUIRE) != 0u) {
 			return false;
@@ -6765,10 +6782,6 @@ nx_live_vcm_walk_budget_locked(uint32_t target, uint32_t max_steps)
 		}
 		nx_live_vcm_pos = cur;
 		nx_live_vcm_steps++;
-		moved++;
-		if (max_steps != 0u && moved >= max_steps) {
-			break;
-		}
 		if (cur != target) {
 			us(NX_DW9784_STEP_US);
 		}
@@ -6868,7 +6881,7 @@ nx_live_vcm_init_locked(void)
 	nx_live_vcm_ok = true;
 	nx_live_vcm_pos = NX_DW9784_INIT_CODE;
 	/*
-	 * One-shot read-only module EEPROM probe (0x50, regs 0x001A/0x001C LE16 per EEPROMDriverData)
+	 * One-shot read-only module EEPROM probe (0x50, regs 0x070F/0x0711 per EEPROMDriverData sid=22445)
 	 * to discover factory infinity/macro DACs. Mechanical park code 400 sits far past infinity on
 	 * OV50E40+DW9784 (real sharp optical band ~720..1016), so smoothly pre-position to hyperfocal
 	 * before Frame 1 so cold-open instant shots start in sharp focus.
@@ -6881,13 +6894,24 @@ nx_live_vcm_init_locked(void)
 		if (ok_b) {
 			uint32_t lo = (a_le < b_le) ? a_le : b_le;
 			uint32_t hi = (a_le < b_le) ? b_le : a_le;
-			if (lo >= 500u && hi <= 1020u && (hi - lo) >= 60u) {
+			if (!(lo >= 200u && hi <= 1020u && (hi - lo) >= 60u)) {
+				uint32_t lo_be = (a_be < b_be) ? a_be : b_be;
+				uint32_t hi_be = (a_be < b_be) ? b_be : a_be;
+				if (lo_be >= 200u && hi_be <= 1020u && (hi_be - lo_be) >= 60u) {
+					lo = lo_be;
+					hi = hi_be;
+				}
+			}
+			if (lo >= 200u && hi <= 1020u && (hi - lo) >= 60u) {
 				nx_live_af_inf = lo;
 				nx_live_af_macro = hi;
-				nx_live_af_init = lo + (hi - lo) / 4u;
+				if (lo >= 500u) {
+					nx_live_af_init = lo + (hi - lo) / 4u;
+				}
 			}
-			say("live: OV50E40 EEPROM (0x50) AF raw 0x1A=%#06x(le=%u) 0x1C=%#06x(le=%u) -> cal=%u/%u init=%u\n",
-			    a_be, a_le, b_be, b_le, nx_live_af_inf, nx_live_af_macro, nx_live_af_init);
+			say("live: OV50E40 EEPROM (0x50) AF raw %#06x=%#06x(le=%u) %#06x=%#06x(le=%u) -> cal=%u/%u init=%u\n",
+			    NX_OV50E40_EEPROM_AF_A_REG, a_be, a_le, NX_OV50E40_EEPROM_AF_B_REG, b_be, b_le,
+			    nx_live_af_inf, nx_live_af_macro, nx_live_af_init);
 		} else {
 			say("live: OV50E40 EEPROM (0x50) AF read NACK; using empirical hyperfocal init=%u\n",
 			    nx_live_af_init);

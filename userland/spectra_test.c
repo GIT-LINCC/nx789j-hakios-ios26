@@ -1000,68 +1000,7 @@ do_run_spg3(const char *spg3_path, const char *raw_src, const char *nv12_out_pat
 	return rc;
 }
 
-/* ---- Phase A Multi-Stage MFNR SPG4 Verbatim Replay Runner ---- */
-#define SPG4_MAGIC   0x34475053u /* "SPG4" */
-#define SPG4_VERSION 4u
-
-struct spg4_header {
-	uint32_t magic;
-	uint32_t version;
-	uint32_t num_ctxs;
-	uint32_t num_stages;
-	uint32_t num_bufs;
-	uint32_t num_chunks;
-	uint32_t num_relocs;
-	uint32_t num_raw_frames;
-	uint32_t raw_in_buf_id;
-	uint32_t nv12_out_buf_id;
-	uint32_t width, height;
-	uint32_t raw_stride;
-	uint32_t raw_fmt;
-	uint32_t reserved[2];
-};
-
-struct spg4_ctx_desc {
-	uint32_t core_id;
-	uint32_t handle_type;
-	uint32_t config_io_buf_id;
-	uint32_t config_io_size;
-};
-
-struct spg4_stage_desc {
-	uint32_t ctx_id;
-	uint32_t frame_cmd_buf_id;
-	uint32_t frame_cmd_offset;
-	int32_t  raw_frame_idx;
-	uint32_t first_chunk;
-	uint32_t num_chunks;
-	uint32_t first_reloc;
-	uint32_t num_relocs;
-};
-
-struct spg4_buf_desc {
-	uint32_t role;
-	uint32_t region;
-	uint32_t alloc_size;
-	uint32_t init_first_chunk;
-	uint32_t init_num_chunks;
-};
-
-struct spg4_chunk_desc {
-	uint32_t buf_id;
-	uint32_t dst_offset;
-	uint32_t file_offset;
-	uint32_t length;
-};
-
-struct spg4_reloc_desc {
-	uint32_t dst_buf_id;
-	uint32_t dst_offset;
-	uint32_t src_buf_id;
-	uint32_t src_offset;
-	uint8_t  shift8;
-	uint8_t  pad[3];
-};
+/* ---- Phase A Multi-Stage MFNR SPG4 Verbatim Replay Runner (uses camera_isp_spectra.h structs) ---- */
 
 static int
 do_run_spg4(int fd, const char *spg4_path, const char *raw_prefix, const char *nv21_out_path)
@@ -1079,7 +1018,7 @@ do_run_spg4(int fd, const char *spg4_path, const char *raw_prefix, const char *n
 	    hdr->num_stages == 0 || hdr->num_stages > 64u ||
 	    hdr->num_bufs == 0 || hdr->num_bufs > 128u ||
 	    hdr->num_raw_frames == 0 || hdr->num_raw_frames > 16u ||
-	    hdr->raw_in_buf_id >= hdr->num_bufs || hdr->nv12_out_buf_id >= hdr->num_bufs) {
+	    hdr->raw_in_buf >= hdr->num_bufs || hdr->nv12_out_buf >= hdr->num_bufs) {
 		fprintf(stderr, "FAIL: bad SPG4 header magic=%#x ver=%u ctxs=%u st=%u bufs=%u raws=%u\n",
 		    hdr->magic, hdr->version, hdr->num_ctxs, hdr->num_stages, hdr->num_bufs, hdr->num_raw_frames);
 		free(blob);
@@ -1105,10 +1044,10 @@ do_run_spg4(int fd, const char *spg4_path, const char *raw_prefix, const char *n
 
 	printf("[SPG4] %s (%zu B): ctxs=%u stages=%u bufs=%u chunks=%u relocs=%u raws=%u %ux%u\n",
 	    spg4_path, blob_sz, hdr->num_ctxs, hdr->num_stages, hdr->num_bufs,
-	    hdr->num_chunks, hdr->num_relocs, hdr->num_raw_frames, hdr->width, hdr->height);
+	    hdr->num_chunks, hdr->num_relocs, hdr->num_raw_frames, hdr->raw_width, hdr->raw_height);
 
 	/* Load all N RAW10 input frames into RAM first so hardware timing is pure! */
-	const uint32_t raw_bytes = hdr->raw_stride * hdr->height;
+	const uint32_t raw_bytes = hdr->raw_stride * hdr->raw_height;
 	uint8_t *raw_frames[16];
 	memset(raw_frames, 0, sizeof(raw_frames));
 	for (uint32_t f = 0; f < hdr->num_raw_frames; f++) {
@@ -1220,7 +1159,7 @@ do_run_spg4(int fd, const char *spg4_path, const char *raw_prefix, const char *n
 				rc = 41;
 				goto cleanup;
 			}
-			if (spectra_buf_write_chunked(fd, kern_buf_id[hdr->raw_in_buf_id], 0u,
+			if (spectra_buf_write_chunked(fd, kern_buf_id[hdr->raw_in_buf], 0u,
 			    raw_frames[st->raw_frame_idx], raw_bytes) != 0) {
 				rc = 42;
 				goto cleanup;
@@ -1291,16 +1230,16 @@ do_run_spg4(int fd, const char *spg4_path, const char *raw_prefix, const char *n
 	}
 
 	/* Read back exact 4096x3072 NV21 final output */
-	const uint32_t out_bytes = hdr->width * hdr->height * 3u / 2u;
+	const uint32_t out_bytes = hdr->raw_width * hdr->raw_height * 3u / 2u;
 	uint8_t *out_buf = (uint8_t *)malloc(out_bytes);
 	if (!out_buf) { rc = 60; goto cleanup; }
-	if (spectra_buf_read_chunked(fd, kern_buf_id[hdr->nv12_out_buf_id], 0u, out_buf, out_bytes) != 0) {
+	if (spectra_buf_read_chunked(fd, kern_buf_id[hdr->nv12_out_buf], 0u, out_buf, out_bytes) != 0) {
 		free(out_buf);
 		rc = 61;
 		goto cleanup;
 	}
 	uint64_t y_sum = 0, y_nz = 0;
-	const uint32_t y_len = hdr->width * hdr->height;
+	const uint32_t y_len = hdr->raw_width * hdr->raw_height;
 	for (uint32_t i = 0; i < y_len; i++) {
 		y_sum += out_buf[i];
 		if (out_buf[i]) y_nz++;

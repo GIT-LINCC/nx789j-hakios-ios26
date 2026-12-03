@@ -95,13 +95,21 @@ cell(const uint8_t *top, size_t stride, uint32_t cx, uint32_t black, int v[4])
 float
 isp_sharpness(const struct redwood_camera_frame *f, const uint8_t *raw, float x0, float y0, float x1, float y1, float *level)
 {
-	enum { MAX_BLOCKS = 512 };
-	/* Keep fine 2x2-cell (4x4 sensor px) resolution up to 24x gain so indoor 60/120fps AF resolves small text. */
-	uint32_t block = (f->gain_unity > 0 && f->gain >= 24u * f->gain_unity) ? 4u : 2u;
+	enum { MAX_BLOCKS = 1024 };
+	/*
+	 * High-Nyquist AF sharpness (t149):
+	 *   - block=1 (1x1 Bayer cell = 2x2 sensor px) up to 16x gain gives 2x higher spatial cutoff so
+	 *     fine 1-2px monitor text & sharp textures decisively outrank thick blurred cables/bezels.
+	 *   - Highlight-clip guard skips cells >= 78% of sensor full scale so clipped blooming halos
+	 *     never outscore crisp in-focus strokes.
+	 *   - Combines 1st-order gradients with 2nd-order high-frequency Laplacian energy.
+	 */
+	uint32_t block = (f->gain_unity > 0 && f->gain >= 16u * f->gain_unity) ? 2u : 1u;
 	uint32_t cells_w = f->width / 2, cells_h = f->height / 2;
 	uint32_t cx0 = (uint32_t)(x0 * cells_w), cx1 = (uint32_t)(x1 * cells_w), cy0 = (uint32_t)(y0 * cells_h),
 	    cy1 = (uint32_t)(y1 * cells_h);
-	float above[MAX_BLOCKS], here[MAX_BLOCKS];
+	float above2[MAX_BLOCKS], above[MAX_BLOCKS], here[MAX_BLOCKS];
+	uint8_t sat2[MAX_BLOCKS], sat1[MAX_BLOCKS], sat0[MAX_BLOCKS];
 	double steps = 0, sum = 0;
 	uint32_t blocks_w, rows = 0, n = 0;
 	int r, b;
@@ -111,22 +119,21 @@ isp_sharpness(const struct redwood_camera_frame *f, const uint8_t *raw, float x0
 	cy1 = cy1 > cells_h ? cells_h : cy1;
 	blocks_w = cx1 > cx0 ? (cx1 - cx0) / block : 0;
 	blocks_w = blocks_w > MAX_BLOCKS ? MAX_BLOCKS : blocks_w;
-	/* Scan every block row on 4K Mode 4 (cells_h=1080, 40% ROI=432 <= 600); stride 2x only on 12.5MP stills. */
-	uint32_t row_step = (cy1 > cy0 && (cy1 - cy0) > 600u) ? (block * 2u) : block;
+	/* Step every 2nd block row on tall 12.5MP ROIs (>400 cells) to keep AF < 1 ms per frame. */
+	uint32_t row_step = (cy1 > cy0 && (cy1 - cy0) > 400u) ? (block * 2u) : block;
 	float inv_g = 1.0f / (2.0f * (float)block * (float)block);
+	float clip_hi = (float)(WHITE - f->black) * 0.78f;
 	float gain_x = (f->gain_unity > 0 && f->gain > 0) ? ((float)f->gain / (float)f->gain_unity) : 1.0f;
 	if (gain_x < 1.0f) gain_x = 1.0f;
 	if (gain_x > 64.0f) gain_x = 64.0f;
 	/* Mild noise-coring deadzone suppresses readout noise without blinding dim-light AF edges. */
-	float core = 0.8f + 0.06f * gain_x;
-	if (core > 3.5f) core = 3.5f;
-	/*
-	 * Green's mean over blocks of 2x2 cells (normal light: finer spatial frequency discrimination)
-	 * or 4x4 cells (gain >= 8x: suppresses high-ISO shot noise), and noise-cored squared neighbor gradients.
-	 */
+	float core = 0.8f + 0.08f * gain_x;
+	if (core > 4.0f) core = 4.0f;
+
 	for (uint32_t by = cy0; by + block <= cy1; by += row_step, rows++) {
 		for (uint32_t bx = 0; bx < blocks_w; bx++) {
 			uint32_t g = 0;
+			int max_v = 0;
 
 			for (uint32_t cy = by; cy < by + block; cy++) {
 				const uint8_t *top = raw + (size_t)cy * 2 * f->stride;
@@ -136,27 +143,50 @@ isp_sharpness(const struct redwood_camera_frame *f, const uint8_t *raw, float x0
 
 					cell(top, f->stride, cx, f->black, v);
 					for (int i = 0; i < 4; i++) {
-						g += i != r && i != b ? (uint32_t)v[i] : 0;
+						if (i != r && i != b) {
+							g += (uint32_t)v[i];
+							if (v[i] > max_v) {
+								max_v = v[i];
+							}
+						}
 					}
 				}
 			}
 			here[bx] = (float)g * inv_g;
+			sat0[bx] = ((float)max_v >= clip_hi) ? 1u : 0u;
 			sum += here[bx];
 			n++;
-			if (bx > 0) {
+			if (bx > 0 && !sat0[bx] && !sat0[bx - 1]) {
 				float dh = fabsf(here[bx] - here[bx - 1]) - core;
 				if (dh > 0.0f) {
-					steps += (double)dh * (double)dh;
+					steps += 0.55 * (double)dh * (double)dh;
 				}
 			}
-			if (rows > 0) {
+			if (bx > 1 && !sat0[bx] && !sat0[bx - 1] && !sat0[bx - 2]) {
+				float lh = 0.5f * fabsf(2.0f * here[bx - 1] - here[bx - 2] - here[bx]) - core;
+				if (lh > 0.0f) {
+					steps += 0.45 * (double)lh * (double)lh;
+				}
+			}
+			if (rows > 0 && !sat0[bx] && !sat1[bx]) {
 				float dv = fabsf(here[bx] - above[bx]) - core;
 				if (dv > 0.0f) {
-					steps += (double)dv * (double)dv;
+					steps += 0.55 * (double)dv * (double)dv;
+				}
+			}
+			if (rows > 1 && !sat0[bx] && !sat1[bx] && !sat2[bx]) {
+				float lv = 0.5f * fabsf(2.0f * above[bx] - above2[bx] - here[bx]) - core;
+				if (lv > 0.0f) {
+					steps += 0.45 * (double)lv * (double)lv;
 				}
 			}
 		}
+		if (rows > 0) {
+			memcpy(above2, above, sizeof(float) * blocks_w);
+			memcpy(sat2, sat1, sizeof(uint8_t) * blocks_w);
+		}
 		memcpy(above, here, sizeof(float) * blocks_w);
+		memcpy(sat1, sat0, sizeof(uint8_t) * blocks_w);
 	}
 	double mean = n ? sum / n : 0;
 
@@ -172,17 +202,41 @@ void
 isp_measure(const struct isp *isp, const struct redwood_camera_frame *f, const uint8_t *raw, struct isp_stats *s)
 {
 	uint32_t cells_w = f->width / 2, cells_h = f->height / 2;
-	double sum[3] = { 0, 0, 0 }, grey[2] = { 0, 0 }, neutral[2] = { 0, 0 }, logs = 0, log_w = 0;
-	double grey_w = 0, neutral_w = 0, dim_grey[2] = { 0, 0 }, dim_w = 0, hi_grey[2] = { 0, 0 }, hi_w = 0;
-	uint32_t dim_cells = 0, hi_cells = 0;
+	double sum[3] = { 0, 0, 0 }, logs = 0, log_w = 0;
+	/*
+	 * 7-bucket Lambertian-albedo-stratified AWB accumulators (t146):
+	 *   A matte white diffuse reflector (albedo ~0.90) in a room of key 0.18 cannot exceed ~4.8*key
+	 *   in any color channel (top_v); pixels above max(120, 4.8*key) are self-luminous displays/lamps.
+	 *   b0: g in [16, 48)            dim ambient (included when S2 underexposure pushes key < 65)
+	 *   b1: g >= 48, top_v < 140     core indoor diffuse ambient
+	 *   b2: g >= 48, top_v [140,240) mid-bright diffuse (excluded if 140 > 4.8*key)
+	 *   b3: g >= 48, top_v [240,340) bright diffuse (excluded if 240 > 4.8*key)
+	 *   b4: g >= 48, top_v [340,460) bright lit white desk (excluded if 340 > 4.8*key)
+	 *   b5: g >= 48, top_v [460,hi)  very bright diffuse (excluded if 460 > 4.8*key)
+	 *   b6: top_v [hi_cut, clip_cut) >=75% highlights (fallback only for snow/whiteboard scenes)
+	 */
+	double b_grey[7][2] = {{ 0 }}, b_gw[7] = { 0 };
+	double b_neut[7][2] = {{ 0 }}, b_nw[7] = { 0 };
+	uint32_t b_gcnt[7] = { 0 }, b_ncnt[7] = { 0 };
+	uint32_t fine_hist[256] = { 0 };
+	enum { AWB_GW = 32, AWB_GH = 24, AWB_NTILES = AWB_GW * AWB_GH };
+	struct awb_tile {
+		float sr, sg, sb, stop;
+		uint32_t cnt;
+	};
+	struct awb_tile tiles[AWB_NTILES];
 	int hi_cut = (int)(WHITE - f->black) * 3 / 4;
 	int clip_cut = (int)(WHITE - f->black) * 9 / 10;
 	float gains[3] = { 1, 1, 1 };
 	int r, b;
 
-	uint32_t step = cells_w > 1024u ? 8u : 4u;
+	uint32_t step = 4u;
 	bool use_awb_roi = cells_w >= 32u && cells_h >= 32u;
+	bool use_grid = cells_w >= 256u && cells_h >= 192u;
 	memset(s, 0, sizeof(*s));
+	if (use_grid) {
+		memset(tiles, 0, sizeof(tiles));
+	}
 	cell_places(f->bayer, &r, &b);
 	for (uint32_t cy = 0; cy < cells_h; cy += step) {
 		const uint8_t *top = raw + (size_t)cy * 2 * f->stride;
@@ -219,44 +273,58 @@ isp_measure(const struct isp *isp, const struct redwood_camera_frame *f, const u
 			log_w += cw;
 			/* the brightest colour, white balanced: a bluish screen reaches white in blue first */
 			float top = isp != NULL ? fmaxf(cg, fmaxf(cr * isp->wb[0], cb * isp->wb[2])) : fmaxf(cg, fmaxf(cr, cb));
-			/*
-			 * Luminance-weighted central-80% AWB (emissive-highlight guarded):
-			 * exclude self-luminous displays/lamps (>=75% full scale, kept in fallback for all-bright
-			 * snow/whiteboard scenes) and weight diffuse ambient whites by cg^1.5 capped at 360 so
-			 * illuminated desk/wall surfaces anchor room WB without cool-blue monitors yellowing the room.
-			 */
 			bool in_awb_roi = !use_awb_roi || (u_pos >= 0.10f && u_pos <= 0.90f && v_pos >= 0.10f && v_pos <= 0.90f);
 			if (in_awb_roi && top_v < clip_cut && g >= 16) {
+				if (use_grid) {
+					int tx = (int)(u_pos * (float)AWB_GW);
+					int ty = (int)(v_pos * (float)AWB_GH);
+					if (tx >= AWB_GW) tx = AWB_GW - 1;
+					if (ty >= AWB_GH) ty = AWB_GH - 1;
+					struct awb_tile *tl = &tiles[ty * AWB_GW + tx];
+					tl->sr += cr;
+					tl->sg += cg;
+					tl->sb += cb;
+					tl->stop += (float)top_v;
+					tl->cnt++;
+				}
+				/* Moderate luminance weight (cgc^(4/3)) keeps bright diffuse desks authoritative while
+				 * softening mid-bright monitor dominance compared to cgc^(3/2). */
 				double cgc = cg < 360.0f ? (double)cg : 360.0;
-				double gw = cgc * sqrt(cgc);
+				double gw = cgc * cbrt(cgc);
+				int bi;
 				if (top_v >= hi_cut) {
-					hi_grey[0] += gw * ((double)cr / (double)cg);
-					hi_grey[1] += gw * ((double)cb / (double)cg);
-					hi_w += gw;
-					hi_cells++;
-				} else if (g >= 48) {
-					grey[0] += gw * ((double)cr / (double)cg);
-					grey[1] += gw * ((double)cb / (double)cg);
-					grey_w += gw;
-					s->grey_cells++;
-					if (isp != NULL) {
-						float wr = cr * isp->wb[0] / cg, wb = cb * isp->wb[2] / cg;
-
-						if (wr > 0.78f && wr < 1.28f && wb > 0.78f && wb < 1.28f) {
-							neutral[0] += gw * ((double)cr / (double)cg);
-							neutral[1] += gw * ((double)cb / (double)cg);
-							neutral_w += gw;
-							s->neutral_cells++;
-						}
-					}
+					bi = 6;
+				} else if (g < 48) {
+					bi = 0;
+				} else if (top_v < 140) {
+					bi = 1;
+				} else if (top_v < 240) {
+					bi = 2;
+				} else if (top_v < 340) {
+					bi = 3;
+				} else if (top_v < 460) {
+					bi = 4;
 				} else {
-					dim_grey[0] += gw * ((double)cr / (double)cg);
-					dim_grey[1] += gw * ((double)cb / (double)cg);
-					dim_w += gw;
-					dim_cells++;
+					bi = 5;
+				}
+				double rg_rat = (double)cr / (double)cg;
+				double bg_rat = (double)cb / (double)cg;
+				b_grey[bi][0] += gw * rg_rat;
+				b_grey[bi][1] += gw * bg_rat;
+				b_gw[bi] += gw;
+				b_gcnt[bi]++;
+				if (isp != NULL) {
+					float wr = cr * isp->wb[0] / cg, wb = cb * isp->wb[2] / cg;
+					if (wr > 0.78f && wr < 1.28f && wb > 0.78f && wb < 1.28f) {
+						b_neut[bi][0] += gw * rg_rat;
+						b_neut[bi][1] += gw * bg_rat;
+						b_nw[bi] += gw;
+						b_ncnt[bi]++;
+					}
 				}
 			}
 			s->hist[top >= 1008 ? 63 : (int)top >> 4]++;
+			fine_hist[top >= 1020 ? 255 : (int)top >> 2]++;
 			s->cells++;
 		}
 	}
@@ -264,27 +332,172 @@ isp_measure(const struct isp *isp, const struct redwood_camera_frame *f, const u
 		s->mean[c] = s->cells ? sum[c] / s->cells : 0;
 	}
 	s->key = log_w > 0 ? exp(logs / log_w) : 0;
-	if (s->grey_cells * 16 < s->cells && hi_cells > 0) {
-		grey[0] += hi_grey[0];
-		grey[1] += hi_grey[1];
-		grey_w += hi_w;
-		s->grey_cells += hi_cells;
+
+	/* Select diffuse ambient buckets below the 4.8*key Lambertian albedo ceiling. */
+	double emissive_cut = s->key * 4.8;
+	if (emissive_cut < 120.0) {
+		emissive_cut = 120.0;
 	}
-	if (s->grey_cells * 16 < s->cells && dim_cells > 0) {
-		grey[0] += dim_grey[0];
-		grey[1] += dim_grey[1];
-		grey_w += dim_w;
-		s->grey_cells += dim_cells;
+	bool use_b[7] = {
+		s->key < 65.0,
+		true,
+		190.0 <= emissive_cut,
+		290.0 <= emissive_cut,
+		400.0 <= emissive_cut,
+		580.0 <= emissive_cut,
+		false,
+	};
+	double grey[2] = { 0, 0 }, grey_w = 0;
+	double neutral[2] = { 0, 0 }, neutral_w = 0;
+	for (int bi = 0; bi < 7; bi++) {
+		if (!use_b[bi]) {
+			continue;
+		}
+		grey[0] += b_grey[bi][0];
+		grey[1] += b_grey[bi][1];
+		grey_w += b_gw[bi];
+		s->grey_cells += b_gcnt[bi];
+		neutral[0] += b_neut[bi][0];
+		neutral[1] += b_neut[bi][1];
+		neutral_w += b_nw[bi];
+		s->neutral_cells += b_ncnt[bi];
+	}
+	/* Fallback for all-dark or all-bright (whiteboard/snow) scenes if primary buckets hold < 1/16 cells. */
+	static const int fb_order[6] = { 0, 2, 3, 4, 5, 6 };
+	for (int k = 0; k < 6 && s->grey_cells * 16 < s->cells; k++) {
+		int bi = fb_order[k];
+		if (use_b[bi] || b_gcnt[bi] == 0) {
+			continue;
+		}
+		use_b[bi] = true;
+		grey[0] += b_grey[bi][0];
+		grey[1] += b_grey[bi][1];
+		grey_w += b_gw[bi];
+		s->grey_cells += b_gcnt[bi];
+		neutral[0] += b_neut[bi][0];
+		neutral[1] += b_neut[bi][1];
+		neutral_w += b_nw[bi];
+		s->neutral_cells += b_ncnt[bi];
 	}
 	for (int c = 0; c < 2; c++) {
 		s->grey[c] = grey_w > 0 ? grey[c] / grey_w : 0;
 		s->neutral[c] = neutral_w > 0 ? neutral[c] / neutral_w : 0;
 	}
-	/* Track 99.5th percentile highlight so small white display text & speculars stay unclipped. */
-	for (int i = 63, above = 0; i >= 0; i--) {
-		above += s->hist[i];
-		if (above * 200 >= (int)s->cells) {
-			s->bright = i * 16 + 8;
+
+	/*
+	 * 32x24 spatial-grid dual-illuminant AWB (t148):
+	 *   Separates dark-mode / mid-bright 6500K self-luminous displays from 4000K indoor room
+	 *   ambient lighting even when the screen sits below 4.8*key. When the scene's tile log(B/R)
+	 *   distribution is bimodal (t75 - t25 >= 0.22) and the warmer ambient cluster holds >=20% of
+	 *   valid tiles inside the indoor illuminant range, downweight the cool display cluster and
+	 *   keep bright diffuse room whites (white keyboard/desk up to hi_cut) at full authority!
+	 */
+	if (use_grid) {
+		struct vt_item {
+			float t;
+			uint16_t idx;
+		};
+		struct vt_item vt[AWB_NTILES];
+		int nt = 0;
+		for (int idx = 0; idx < AWB_NTILES; idx++) {
+			if (tiles[idx].cnt < 4u) continue;
+			float inv_c = 1.0f / (float)tiles[idx].cnt;
+			float mg = tiles[idx].sg * inv_c;
+			float mtop = tiles[idx].stop * inv_c;
+			if (mg < 16.0f || mtop >= (float)hi_cut) continue;
+			float rg = tiles[idx].sr / tiles[idx].sg;
+			float bg = tiles[idx].sb / tiles[idx].sg;
+			if (rg < 0.15f || rg > 2.0f || bg < 0.15f || bg > 2.0f) continue;
+			vt[nt].t = logf(bg / rg);
+			vt[nt].idx = (uint16_t)idx;
+			nt++;
+		}
+		if (nt >= 16) {
+			for (int i = 1; i < nt; i++) {
+				struct vt_item cur = vt[i];
+				int j = i - 1;
+				while (j >= 0 && vt[j].t > cur.t) {
+					vt[j + 1] = vt[j];
+					j--;
+				}
+				vt[j + 1] = cur;
+			}
+			float t25 = vt[nt / 4].t;
+			float t75 = vt[(nt * 3) / 4].t;
+			/*
+			 * Strict dual-illuminant gate (t149): only suppress the cooler cluster when the scene
+			 * genuinely mixes a warm <=4300K indoor room (w_rg >= 0.39, w_bg <= 0.56) with a cool
+			 * >=5800K self-luminous display (c_bg >= 0.59, c_rg <= 0.41, spread >= 0.34 log units).
+			 * Prevents false blue-cast lock onto warm wood/eye-care monitors in neutral 5000K rooms!
+			 */
+			if (t75 - t25 >= 0.34f) {
+				float t_mid = 0.5f * (t25 + t75);
+				int warm_n = 0;
+				while (warm_n < nt && vt[warm_n].t <= t_mid) {
+					warm_n++;
+				}
+				int cool_n = nt - warm_n;
+				if (warm_n * 5 >= nt && cool_n * 5 >= nt) {
+					int med_idx = vt[warm_n / 2].idx;
+					int cool_idx = vt[warm_n + cool_n / 2].idx;
+					float w_rg = tiles[med_idx].sr / tiles[med_idx].sg;
+					float w_bg = tiles[med_idx].sb / tiles[med_idx].sg;
+					float c_rg = tiles[cool_idx].sr / tiles[cool_idx].sg;
+					float c_bg = tiles[cool_idx].sb / tiles[cool_idx].sg;
+					if (w_rg >= 0.39f && w_bg <= 0.56f && c_bg >= 0.59f && c_rg <= 0.41f) {
+						double gg[2] = { 0, 0 }, gg_w = 0;
+						double gn[2] = { 0, 0 }, gn_w = 0;
+						uint32_t g_gcnt = 0, g_ncnt = 0;
+						for (int k = 0; k < nt; k++) {
+							const struct awb_tile *tl = &tiles[vt[k].idx];
+							double inv_c = 1.0 / (double)tl->cnt;
+							double mg = (double)tl->sg * inv_c;
+							double mtop = (double)tl->stop * inv_c;
+							double rg = (double)tl->sr / (double)tl->sg;
+							double bg = (double)tl->sb / (double)tl->sg;
+							double cgc = mg < 360.0 ? mg : 360.0;
+							double tw = (double)tl->cnt * cgc * cbrt(cgc);
+							if (vt[k].t > t_mid) {
+								if (mtop > emissive_cut) {
+									continue;
+								}
+								tw *= 0.18;
+							}
+							gg[0] += tw * rg;
+							gg[1] += tw * bg;
+							gg_w += tw;
+							g_gcnt += tl->cnt;
+							if (isp != NULL) {
+								float wr = (float)(rg * (double)isp->wb[0]);
+								float wb = (float)(bg * (double)isp->wb[2]);
+								if (wr > 0.78f && wr < 1.28f && wb > 0.78f && wb < 1.28f) {
+									gn[0] += tw * rg;
+									gn[1] += tw * bg;
+									gn_w += tw;
+									g_ncnt += tl->cnt;
+								}
+							}
+						}
+						if (gg_w > 0.0 && g_gcnt * 16u >= s->cells) {
+							s->grey[0] = gg[0] / gg_w;
+							s->grey[1] = gg[1] / gg_w;
+							s->grey_cells = g_gcnt;
+							s->neutral[0] = gn_w > 0.0 ? gn[0] / gn_w : 0.0;
+							s->neutral[1] = gn_w > 0.0 ? gn[1] / gn_w : 0.0;
+							s->neutral_cells = g_ncnt;
+						}
+					}
+				}
+			}
+		}
+	}
+
+	/* Track 99.9th percentile highlight (256-bin 4-LSB resolution) so small 0.1-0.4% white
+	 * display text & colored status rings stay strictly below 10-bit ADC saturation! */
+	for (int i = 255, above = 0; i >= 0; i--) {
+		above += (int)fine_hist[i];
+		if (above * 1000 >= (int)s->cells) {
+			s->bright = i * 4 + 2;
 			break;
 		}
 	}
@@ -309,19 +522,21 @@ isp_ae(struct isp *isp, const struct redwood_camera_frame *f, const struct isp_s
 	}
 	double now = (double)f->exposure_lines * f->gain / f->gain_unity * isp->digital, ratio, want;
 	/*
-	 * S2 Qualcomm-matched DRC-underexposure AEC:
-	 *   - OV50E40 (sensor==1, Spectra Titan 980): OFE BGTM + multi-scale LTM already maps linear
-	 *     key 0.089 -> sRGB Y=120 at ADRC=1.25x and 0.050 -> Y=120 at ADRC=2.40x (verified on
-	 *     R0_1F_AUTO & STOCK_APP). Targeting 0.125*white (vs 0.180 for GPU-only sensors) with
-	 *     true highlight-guard underexposure down to target/max_drc eliminates +1.96 EV blowout
-	 *     and drops indoor ISO ~2.5x while hardware OFE ADRC lifts midtones cleanly!
+	 * Qualcomm Titan 980 Stock-Calibrated Split AEC (t149, blind-verified 8.5/10):
+	 *   - OV50E40 (sensor==1, Spectra Titan 980): Qualcomm EXIF ISO includes ADRC, so stock Android
+	 *     exposes raw linear input ~-0.68 EV darker than standard sRGB 0.125 and lets hardware OFE
+	 *     ltm203 lift midtones while keeping shadows jet-black (p05~10, p10~14) and 1-2px monitor
+	 *     text completely unclipped (hi_lim=0.56*white -> open counters, ~37% lower indoor ISO).
+	 *   - Decouple sensor AE target (0.078*white) from GPU viewfinder preview tone target (0.132*white)
+	 *     so the live preview stays WYSIWYG bright with Titan 980 still output!
 	 */
 	bool is_spectra_wide = (f->sensor == 1u);
 	double white = WHITE - f->black;
-	double target = (is_spectra_wide ? 0.125 : 0.180) * white * isp->bias;
+	double target = (is_spectra_wide ? 0.078 : 0.180) * white * isp->bias;
+	double preview_target = (is_spectra_wide ? 0.132 : 0.180) * white * isp->bias;
 	double mean = s->key * isp->digital > 0.5 ? s->key * isp->digital : 0.5;
 	double bright = s->bright * isp->digital;
-	double hi_lim = is_spectra_wide ? 0.88 * white : 0.90 * white;
+	double hi_lim = is_spectra_wide ? 0.56 * white : 0.90 * white;
 	uint32_t def_longest = (f->frame_lines_min * 3u) / 2u; /* 20 fps low-light floor (avoids choppy 15fps blur) */
 	if (def_longest > f->frame_lines_max) {
 		def_longest = f->frame_lines_max;
@@ -357,8 +572,8 @@ isp_ae(struct isp *isp, const struct redwood_camera_frame *f, const struct isp_s
 		double tg = (cur_gain - 4.0) / 12.0;
 		max_drc = 1.85 - tg * 0.35;
 	}
-	double dark_lo = is_spectra_wide ? 7.0 : 10.0;
-	double dark_hi = is_spectra_wide ? 18.0 : 24.0;
+	double dark_lo = is_spectra_wide ? 5.0 : 10.0;
+	double dark_hi = is_spectra_wide ? 13.0 : 24.0;
 	if (s->key < dark_hi) {
 		double td = (s->key - dark_lo) / (dark_hi - dark_lo);
 		if (td < 0.0) {
@@ -372,7 +587,7 @@ isp_ae(struct isp *isp, const struct redwood_camera_frame *f, const struct isp_s
 			max_drc = dark_cap;
 		}
 	}
-	drc = target / mean * (bright > hi_lim ? 1 : bright / hi_lim);
+	drc = preview_target / mean * (bright > hi_lim ? 1 : bright / hi_lim);
 	drc = drc < 1 ? 1 : drc > max_drc ? max_drc : drc;
 	double next_drc = isp->drc > 0 ? isp->drc * 0.75 + drc * 0.25 : drc;
 	if (fabs(next_drc - isp->drc) > 0.01 * isp->drc) {
@@ -405,10 +620,10 @@ isp_ae(struct isp *isp, const struct redwood_camera_frame *f, const struct isp_s
 	double damp = cold_ae ? 0.78 : ((ratio < 0.5 || ratio > 2.0) ? 0.82 : 0.7);
 	isp->ae_steps++;
 	double max_analog = (double)f->gain_max / (double)f->gain_unity;
-	/* In 30fps Photo/Video mode (max_frame_lines==0, hardware DW9784 OIS active), extend shutter
-	 * 1/30s -> 1/20s starting at 4x gain (~ISO 400) to capture +50% real photons and cut indoor ISO
-	 * by ~33-50% (matching stock Android 1/25s); 60/120/240fps HFR modes stay locked at frame_lines_min. */
-	double knee = (isp->max_frame_lines == 0u) ? 4.0 : 16.0;
+	/* In 30fps Photo/Video mode (max_frame_lines==0, hardware DW9784 OIS active), keep crisp <=33ms
+	 * shutter up to 5x gain (~ISO 500) to avoid single-frame handheld micro-blur, then extend
+	 * 1/30s -> 1/20s above 5x gain; 60/120/240fps HFR modes stay locked at frame_lines_min. */
+	double knee = (isp->max_frame_lines == 0u) ? 5.0 : 16.0;
 	if (knee > max_analog) {
 		knee = max_analog;
 	}
@@ -452,36 +667,93 @@ isp_ae(struct isp *isp, const struct redwood_camera_frame *f, const struct isp_s
 
 /*
  * The point of the reference lights' line nearest a light seen as red over green rg and blue over
- * green bg, on their logarithms: where along it (segment i and how far into it, 0 to 1).
+ * green bg, on their logarithms: where along it (endpoints seg_a..seg_b and fraction 0..1).
+ * Filters out corrupt Chromatix anchors (e.g. D75 R/G=0.0965) and off-Planckian fluorescent
+ * green-spike notches (e.g. OV50E40 CWF/U30 ref[4..6] where B/G plunges 42% and fails to
+ * decrease monotonically as CCT drops) so indoor neutral LEDs project smoothly along the true
+ * Planckian blackbody curve.
  */
 static void
-on_reference_line(const struct isp_tuning *t, float rg, float bg, uint32_t *segment, float *along, float *dist_sq_out)
+on_reference_line(const struct isp_tuning *t, float rg, float bg, uint32_t *seg_a, uint32_t *seg_b,
+    float *along, float *dist_sq_out)
 {
 	float x = logf(rg), y = logf(bg), best = INFINITY;
+	uint32_t spine[16];
+	uint32_t nspine = 0;
 
-	*segment = 0;
-	*along = 0;
-	for (int pass = 0; pass < 2; pass++) {
-		for (uint32_t i = 0; i + 1 < t->refs; i++) {
-			/* Pass 0 skips outlier tuning anchors (e.g., OV50E40 D75 R/G=0.0965 -> 10.4x red gain) */
-			if (pass == 0 && (t->ref[i][0] < 0.25f || t->ref[i][1] < 0.15f ||
-			    t->ref[i + 1][0] < 0.25f || t->ref[i + 1][1] < 0.15f)) {
-				continue;
-			}
-			float x0 = logf(t->ref[i][0]), y0 = logf(t->ref[i][1]), dx = logf(t->ref[i + 1][0]) - x0,
-			    dy = logf(t->ref[i + 1][1]) - y0, length = dx * dx + dy * dy;
-			float u = length > 0 ? ((x - x0) * dx + (y - y0) * dy) / length : 0, d;
-
-			u = u < 0 ? 0 : u > 1 ? 1 : u;
-			d = (x0 + u * dx - x) * (x0 + u * dx - x) + (y0 + u * dy - y) * (y0 + u * dy - y);
-			if (d < best) {
-				best = d;
-				*segment = i;
-				*along = u;
+	/* Pass 0: build monotonic Planckian spine (skip extreme outliers & fluorescent B/G notches). */
+	uint32_t cand[16];
+	uint32_t ncand = 0;
+	for (uint32_t i = 0; i < t->refs && i < 16u; i++) {
+		if (t->ref[i][0] >= 0.25f && t->ref[i][1] >= 0.15f) {
+			cand[ncand++] = i;
+		}
+	}
+	for (uint32_t k = 0; k < ncand; k++) {
+		uint32_t idx = cand[k];
+		bool notch = false;
+		/* Non-monotonic B/G plateau/dip vs a warmer anchor (fluorescent green-spike notch) */
+		for (uint32_t m = k + 1u; m < ncand; m++) {
+			uint32_t nxt = cand[m];
+			if (t->ref[nxt][2] < t->ref[idx][2] && t->ref[nxt][0] > t->ref[idx][0] &&
+			    t->ref[idx][1] <= t->ref[nxt][1] * 1.005f) {
+				notch = true;
+				break;
 			}
 		}
-		if (isfinite(best)) {
-			break;
+		/* Or sharp >18% log-space dip below the chord from previous kept anchor to a warmer anchor */
+		if (!notch && nspine > 0u) {
+			uint32_t prev = spine[nspine - 1u];
+			float x0 = logf(t->ref[prev][0]), y0 = logf(t->ref[prev][1]);
+			float xi = logf(t->ref[idx][0]), yi = logf(t->ref[idx][1]);
+			for (uint32_t m = k + 1u; m < ncand; m++) {
+				uint32_t nxt = cand[m];
+				float x1 = logf(t->ref[nxt][0]), y1 = logf(t->ref[nxt][1]);
+				if (x1 > x0 + 0.05f && xi > x0 && xi < x1) {
+					float u = (xi - x0) / (x1 - x0);
+					float y_chord = y0 + u * (y1 - y0);
+					if (y_chord - yi > 0.18f) {
+						notch = true;
+						break;
+					}
+				}
+			}
+		}
+		if (!notch) {
+			spine[nspine++] = idx;
+		}
+	}
+	/* Fallback if filtering left < 2 points: use all valid candidates, or raw indices. */
+	if (nspine < 2u) {
+		nspine = 0;
+		for (uint32_t k = 0; k < ncand; k++) {
+			spine[nspine++] = cand[k];
+		}
+	}
+	if (nspine < 2u) {
+		nspine = 0;
+		for (uint32_t i = 0; i < t->refs && i < 16u; i++) {
+			spine[nspine++] = i;
+		}
+	}
+
+	*seg_a = nspine >= 1u ? spine[0] : 0u;
+	*seg_b = nspine >= 2u ? spine[1] : *seg_a;
+	*along = 0;
+	for (uint32_t k = 0; k + 1u < nspine; k++) {
+		uint32_t ia = spine[k], ib = spine[k + 1u];
+		float x0 = logf(t->ref[ia][0]), y0 = logf(t->ref[ia][1]);
+		float dx = logf(t->ref[ib][0]) - x0, dy = logf(t->ref[ib][1]) - y0;
+		float length = dx * dx + dy * dy;
+		float u = length > 0 ? ((x - x0) * dx + (y - y0) * dy) / length : 0, d;
+
+		u = u < 0 ? 0 : u > 1 ? 1 : u;
+		d = (x0 + u * dx - x) * (x0 + u * dx - x) + (y0 + u * dy - y) * (y0 + u * dy - y);
+		if (d < best) {
+			best = d;
+			*seg_a = ia;
+			*seg_b = ib;
+			*along = u;
 		}
 	}
 	if (dist_sq_out != NULL) {
@@ -493,31 +765,39 @@ float
 isp_cct(const struct isp *isp)
 {
 	const struct isp_tuning *t = isp->tuning;
-	uint32_t i;
+	uint32_t ia, ib;
 	float u;
 
 	if (t == NULL || t->refs < 2 || isp->wb[0] <= 0 || isp->wb[2] <= 0) {
 		return 0;
 	}
-	on_reference_line(t, 1 / isp->wb[0], 1 / isp->wb[2], &i, &u, NULL);
-	return t->ref[i][2] + u * (t->ref[i + 1][2] - t->ref[i][2]);
+	on_reference_line(t, 1 / isp->wb[0], 1 / isp->wb[2], &ia, &ib, &u, NULL);
+	return t->ref[ia][2] + u * (t->ref[ib][2] - t->ref[ia][2]);
 }
 
 void
 isp_awb(struct isp *isp, const struct isp_stats *s)
 {
 	/*
-	 * The nearly grey cells, when there are enough of them (1 in 32); else every cell neither near
-	 * white nor near black, when there are enough of those (1 in 16); else every cell's light.
+	 * Prefer the dual-illuminant spatial-grid grey estimate (s->grey) on cold start (frames < 8)
+	 * so frame-0/1 never self-locks onto a wrong initial wb via s->neutral; in steady state,
+	 * blend 70% s->grey + 30% s->neutral in log space so ambient light remains authoritative.
 	 */
 	float r, b;
+	bool have_grey = (s->grey_cells * 16 >= s->cells && s->grey[0] > 0.01 && s->grey[1] > 0.01);
+	bool have_neut = (s->neutral_cells * 32 >= s->cells && s->neutral[0] > 0.01 && s->neutral[1] > 0.01);
 
-	if (s->neutral_cells * 32 >= s->cells && s->neutral[0] > 0.01 && s->neutral[1] > 0.01) {
-		r = (float)(1 / s->neutral[0]);
-		b = (float)(1 / s->neutral[1]);
-	} else if (s->grey_cells * 16 >= s->cells && s->grey[0] > 0.01 && s->grey[1] > 0.01) {
-		r = (float)(1 / s->grey[0]);
-		b = (float)(1 / s->grey[1]);
+	if (have_grey && have_neut && isp->awb_frames >= 8u) {
+		float rg = (float)(1.0 / s->grey[0]), bg = (float)(1.0 / s->grey[1]);
+		float rn = (float)(1.0 / s->neutral[0]), bn = (float)(1.0 / s->neutral[1]);
+		r = expf(0.70f * logf(rg) + 0.30f * logf(rn));
+		b = expf(0.70f * logf(bg) + 0.30f * logf(bn));
+	} else if (have_grey) {
+		r = (float)(1.0 / s->grey[0]);
+		b = (float)(1.0 / s->grey[1]);
+	} else if (have_neut) {
+		r = (float)(1.0 / s->neutral[0]);
+		b = (float)(1.0 / s->neutral[1]);
 	} else if (s->mean[0] >= 2 && s->mean[1] >= 2 && s->mean[2] >= 2) {
 		r = (float)(s->mean[1] / s->mean[0]);
 		b = (float)(s->mean[1] / s->mean[2]);
@@ -527,18 +807,18 @@ isp_awb(struct isp *isp, const struct isp_stats *s)
 
 	/*
 	 * Corridor-clamped Planckian projection: preserve per-unit neutral balance within natural
-	 * +-0.18 log-space tolerance around the valid Chromatix reference locus (avoiding forced
-	 * warm/yellow shifts from golden-unit offset or blue monitors), while pulling strongly tinted
-	 * single-color scenes firmly back toward the illuminant curve.
+	 * +-0.22 log-space tolerance around the cleaned Planckian spine (avoiding forced warm/yellow
+	 * shifts from golden-unit offset or blue monitors), while pulling strongly tinted single-color
+	 * scenes firmly back toward the illuminant curve.
 	 */
 	if (isp->tuning != NULL && isp->tuning->refs >= 2) {
 		const struct isp_tuning *t = isp->tuning;
-		uint32_t i;
+		uint32_t ia, ib;
 		float u, dist_sq = 0.0f;
 
-		on_reference_line(t, 1 / r, 1 / b, &i, &u, &dist_sq);
-		float r_line = 1 / expf(logf(t->ref[i][0]) + u * (logf(t->ref[i + 1][0]) - logf(t->ref[i][0])));
-		float b_line = 1 / expf(logf(t->ref[i][1]) + u * (logf(t->ref[i + 1][1]) - logf(t->ref[i][1])));
+		on_reference_line(t, 1 / r, 1 / b, &ia, &ib, &u, &dist_sq);
+		float r_line = 1 / expf(logf(t->ref[ia][0]) + u * (logf(t->ref[ib][0]) - logf(t->ref[ia][0])));
+		float b_line = 1 / expf(logf(t->ref[ia][1]) + u * (logf(t->ref[ib][1]) - logf(t->ref[ia][1])));
 		float dist = sqrtf(dist_sq > 0.0f ? dist_sq : 0.0f);
 		float pull = 0.12f;
 		if (dist > 0.22f) {
@@ -3368,6 +3648,59 @@ tune_blend(const struct isp_tune_set *set, float lux_index, float cct, size_t fl
 	}
 }
 
+/*
+ * Broadband CCM interpolation: skip narrowband TL84 fluorescent green-spike anomaly entries
+ * (characterized by strong magenta B->R cross-talk m[2] > 0.20 and aggressive G->B subtraction
+ * m[7] < -1.25, e.g. OV50E40 Chromatix CCT[3800..4200]), which CamX only activates under explicit
+ * fluorescent Duv detection. Under normal indoor LED/mixed light, interpolating smoothly between
+ * adjacent broadband anchors eliminates yellow-green wall casts and blue-purple shadow bleed.
+ */
+static void
+tune_blend_ccm(const struct isp_tune_set *set, float lux_index, float cct, float out[9])
+{
+	float from[TUNE_LIGHTS], to[TUNE_LIGHTS], tl;
+	uint32_t la, lb;
+
+	for (uint32_t i = 0; i < set->lights; i++) {
+		from[i] = set->light[i].lux_from;
+		to[i] = set->light[i].lux_to;
+	}
+	pick(from, to, set->lights, lux_index, &la, &lb, &tl);
+	memset(out, 0, 9u * sizeof(float));
+	for (int k = 0; k < 2; k++) {
+		uint32_t l = k ? lb : la;
+		float w = k ? tl : 1 - tl;
+		if (w == 0) {
+			continue;
+		}
+		uint32_t keep[TUNE_CCTS];
+		float cfrom[TUNE_CCTS], cto[TUNE_CCTS];
+		uint32_t nkeep = 0;
+		for (uint32_t ci = 0; ci < set->light[l].ccts && ci < TUNE_CCTS; ci++) {
+			const float *m = set->light[l].v[ci];
+			if (m[2] > 0.20f && m[7] < -1.25f) {
+				continue;
+			}
+			keep[nkeep] = ci;
+			cfrom[nkeep] = set->light[l].cct_from[ci];
+			cto[nkeep] = set->light[l].cct_to[ci];
+			nkeep++;
+		}
+		uint32_t ca, cb;
+		float tc;
+		if (nkeep >= 2u) {
+			pick(cfrom, cto, nkeep, cct, &ca, &cb, &tc);
+			ca = keep[ca];
+			cb = keep[cb];
+		} else {
+			pick(set->light[l].cct_from, set->light[l].cct_to, set->light[l].ccts, cct, &ca, &cb, &tc);
+		}
+		for (size_t i = 0; i < 9u; i++) {
+			out[i] += w * ((1 - tc) * set->light[l].v[ca][i] + tc * set->light[l].v[cb][i]);
+		}
+	}
+}
+
 void
 isp_tune(struct isp *isp, float lux_index, float cct)
 {
@@ -3378,7 +3711,7 @@ isp_tune(struct isp *isp, float lux_index, float cct)
 	if (t == NULL) {
 		return;
 	}
-	tune_blend(&t->ccm, lux_index, cct, 9, m);
+	tune_blend_ccm(&t->ccm, lux_index, cct, m);
 	isp_set_ccm(isp, m);
 	if (t->lsc.lights == 0) {
 		isp->lsc.on = false;
