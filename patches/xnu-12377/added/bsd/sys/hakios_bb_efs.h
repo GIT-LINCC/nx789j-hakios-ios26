@@ -54,6 +54,7 @@ enum hakios_efs_deny_reason {
 	HAKIOS_EFS_DENY_SLOT_B         = 5,
 	HAKIOS_EFS_DENY_DESTRUCTIVE_OP = 6,
 	HAKIOS_EFS_DENY_NON_LUN0       = 7,
+	HAKIOS_EFS_DENY_UNKNOWN_TARGET = 8,
 };
 
 struct hakios_efs_gate_target {

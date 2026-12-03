@@ -114,7 +114,22 @@ def gate1_lf_and_static_invariants() -> None:
     assert "return gate_err != 0 ? gate_err : ENOTTY;" in ioctl_src
     assert "return gate_err != 0 ? gate_err : EROFS;" not in ioctl_src
 
-    print("  PASS: 5/5 files pure LF (CR=0), exact API/sysctl/boot-arg, ioctl ENOTTY parity & static redlines OK")
+    # 6. D1-1 + D1-2 defense-in-depth static invariants
+    assert "HAKIOS_EFS_DENY_UNKNOWN_TARGET = 8" in efs_h
+    assert "case HAKIOS_EFS_DENY_UNKNOWN_TARGET:" in efs_c
+    assert "BB_EFS_DENY_UNKNOWN_TARGET 8" in loader_c
+    assert "case BB_EFS_DENY_UNKNOWN_TARGET:" in loader_c
+    assert "BB_EFS_UFS_BLOCKS_START" in ufs_c and "BB_EFS_UFS_BLOCKS_END" in ufs_c
+    ufs_write_src = extract_between(ufs_c, "static int\nufs_write(", "static int\nufs_var_write(")
+    assert "ufs_efs_gate_blocks(len)" in ufs_write_src, "ufs_write must use ceiling ufs_efs_gate_blocks(len)"
+    assert 'offset / 4096ULL, len / 4096ULL, "ufs_write"' not in ufs_write_src
+    assert "BB_EFS_LOADER_SCSI_EX_GUARD_START" in loader_c and "BB_EFS_LOADER_SCSI_EX_GUARD_END" in loader_c
+    scsi_guard_src = extract_between(loader_c, "/* BB_EFS_LOADER_SCSI_EX_GUARD_START */", "/* BB_EFS_LOADER_SCSI_EX_GUARD_END */")
+    assert "if (direction == 1U || cdb[0] == 0x35U)" in scsi_guard_src
+    scsi_ex_src = extract_between(loader_c, "static int\nnx_ufshc_scsi_ex(", "static int\nnx_ufshc_scsi(")
+    assert "nx_ufshc_scsi_write_guard(" in scsi_ex_src and "block_write_requested && nx_unixnu_bio != NULL" in scsi_ex_src
+
+    print("  PASS: 5/5 files pure LF (CR=0), exact API/sysctl/boot-arg, ioctl ENOTTY parity & D1-1/D1-2 static redlines OK")
 
 
 def gate2_asan_ubsan_host_tests() -> None:
@@ -123,10 +138,26 @@ def gate2_asan_ubsan_host_tests() -> None:
     assert cc, "No host C compiler found"
 
     loader_txt = LOADER_C.read_text(encoding="utf-8")
+    ufs_txt = UFS_C.read_text(encoding="utf-8")
     loader_gate_src = extract_between(
         loader_txt,
         "/* BB_EFS_LOADER_GATE_START */",
         "/* BB_EFS_LOADER_GATE_END */",
+    )
+    ufs_blocks_src = extract_between(
+        ufs_txt,
+        "/* BB_EFS_UFS_BLOCKS_START */",
+        "/* BB_EFS_UFS_BLOCKS_END */",
+    )
+    loader_range_src = extract_between(
+        loader_txt,
+        "static int\nnx_write_range_ok(",
+        "\n}\n",
+    ) + "\n}\n"
+    loader_scsi_guard_src = extract_between(
+        loader_txt,
+        "/* BB_EFS_LOADER_SCSI_EX_GUARD_START */",
+        "/* BB_EFS_LOADER_SCSI_EX_GUARD_END */",
     )
 
     harness = f"""
@@ -147,8 +178,21 @@ def gate2_asan_ubsan_host_tests() -> None:
 #define BLOCK_OP_WRITE_BUFFER  4u
 #define BLOCK_OP_FLUSH         5u
 
+#define BLOCK_NX_UNIXNU_FIRST     115482368ULL
+#define BLOCK_NX_WRITE_FIRST      3670016ULL
+#define BLOCK_NX_WRITE_END        5111808ULL
+#define BLOCK_NX_ABS_WRITE_FIRST  (BLOCK_NX_UNIXNU_FIRST + BLOCK_NX_WRITE_FIRST)
+#define BLOCK_NX_ABS_WRITE_END    (BLOCK_NX_UNIXNU_FIRST + BLOCK_NX_WRITE_END)
+
 /* Verbatim loader.c core0 gate logic extracted directly from loader/loader.c */
 {loader_gate_src}
+
+/* Verbatim redwood_ufs.c D1-2a ceiling block helper extracted directly from redwood_ufs.c */
+{ufs_blocks_src}
+
+/* Verbatim loader.c D1-2b range & SCSI write/sync guard extracted directly from loader/loader.c */
+{loader_range_src}
+{loader_scsi_guard_src}
 
 static unsigned g_checks = 0;
 
@@ -313,6 +357,46 @@ expect_gate_both(bool want_allow, uint8_t lun, uint16_t unit, const char *name,
 }}
 
 static void
+expect_gate_reason_both(enum hakios_efs_deny_reason want_reason, uint8_t lun, uint16_t unit,
+    const char *name, const uint8_t *tguid, uint64_t start_lba, uint64_t lba, uint64_t count,
+    enum hakios_bb_efs_op op, const char *label)
+{{
+    struct hakios_efs_gate_target t = {{
+        .lun = lun,
+        .unit = unit,
+        .name = name,
+        .type_guid = tguid,
+        .unique_guid = NULL,
+        .start_lba = start_lba,
+        .lba = lba,
+        .count = count,
+    }};
+    enum hakios_efs_deny_reason kr = hakios_bb_efs_gate_eval(&t, op);
+    int lr = bb_efs_gate_eval(lun, unit, name, tguid, start_lba, lba, count, (uint32_t)op);
+    uint64_t before = hakios_bb_efs_denied_count();
+    int rc = hakios_bb_efs_gate_check(&t, op, label);
+    uint64_t after = hakios_bb_efs_denied_count();
+
+    if ((int)kr != lr || strcmp(hakios_bb_efs_deny_str(kr), bb_efs_reason_str(lr)) != 0) {{
+        fprintf(stderr, "GATE DIVERGENCE [%s]: kernel=%d(%s) loader=%d(%s)\\n",
+            label, (int)kr, hakios_bb_efs_deny_str(kr), lr, bb_efs_reason_str(lr));
+        abort();
+    }}
+    if (kr != want_reason) {{
+        fprintf(stderr, "GATE REASON MISMATCH [%s]: got=%d(%s) want=%d(%s)\\n",
+            label, (int)kr, hakios_bb_efs_deny_str(kr),
+            (int)want_reason, hakios_bb_efs_deny_str(want_reason));
+        abort();
+    }}
+    if (want_reason == HAKIOS_EFS_ALLOW) {{
+        assert(rc == 0 && after == before);
+    }} else {{
+        assert(rc == EPERM && after == before + 1ULL);
+    }}
+    g_checks++;
+}}
+
+static void
 expect_scsi_both(bool want_allow, uint8_t lun, uint32_t dir, const uint8_t *cdb, unsigned len, const char *label)
 {{
     enum hakios_efs_deny_reason kr = hakios_bb_efs_scsi_gate_eval(lun, dir, cdb, len);
@@ -453,20 +537,139 @@ suite2_dual_write_gate(void)
     expect_scsi_both(true,  0, 1, cdb_write10, 10, "scsi_lun0_write10_pass_to_window");
     expect_scsi_both(true,  0, 0, cdb_sync, 10, "scsi_lun0_sync_pass_to_window");
 
-    /* 2G. loader.c core0 pre/post behavioral equivalence (DSU, fastboot oem dsu, logdump) */
+    /* 2G. loader.c core0 behavioral equivalence + D1-1 fail-closed unknown target guard */
     {{
         static const uint8_t guid_logdump[16] = BB_GUID_BYTES(0x5af80809u, 0xaabbu, 0x4943u,
             0x91u, 0x68u, 0xcdu, 0xfcu, 0x38u, 0x74u, 0x25u, 0x98u);
         static const uint8_t guid_userdata[16] = BB_GUID_BYTES(0x1b81e7e6u, 0xf50du, 0x419bu,
             0xa7u, 0x39u, 0x2au, 0xeeu, 0xf8u, 0xdau, 0x33u, 0x35u);
 
-        /* DSU partition read allowed; write passes EFS gate then hits block_dsu_part RO check */
-        expect_gate_both(true, 0xff, 0xffff, "dsu", NULL, 0, 0, 16, HAKIOS_UFS_OP_READ, "dsu_read_ok");
-        expect_gate_both(true, 0xff, 0xffff, "dsu", NULL, 0, 0, 16, HAKIOS_UFS_OP_WRITE, "dsu_write_to_ro_check");
-        /* fastboot oem dsu patch (dsu_write on userdata) passes EFS gate (blocked only by dsu_is_unixnu on NX789J) */
-        expect_gate_both(true, 0xff, 0xffff, "userdata", guid_userdata, 4350760, 0, 16, HAKIOS_UFS_OP_WRITE, "oem_dsu_userdata_ok");
-        /* Non-NX789J logdump write (find_log_partition) passes EFS gate unchanged */
-        expect_gate_both(true, 0xff, 0xffff, "logdump", guid_logdump, 699259, 0, 16, HAKIOS_UFS_OP_WRITE, "logdump_ok");
+        assert((int)HAKIOS_EFS_DENY_UNKNOWN_TARGET == 8 && BB_EFS_DENY_UNKNOWN_TARGET == 8);
+        assert(strcmp(hakios_bb_efs_deny_str(HAKIOS_EFS_DENY_UNKNOWN_TARGET), "UNKNOWN_TARGET_FORBIDDEN") == 0);
+        assert(strcmp(bb_efs_reason_str(BB_EFS_DENY_UNKNOWN_TARGET), "UNKNOWN_TARGET_FORBIDDEN") == 0);
+        g_checks += 3;
+
+        /* DSU partition read allowed; write now fails closed at EFS gate (D1-1) before block_dsu_part RO check */
+        expect_gate_reason_both(HAKIOS_EFS_ALLOW, 0xff, 0xffff, "dsu", NULL, 0, 0, 16, HAKIOS_UFS_OP_READ, "dsu_read_ok");
+        expect_gate_reason_both(HAKIOS_EFS_DENY_UNKNOWN_TARGET, 0xff, 0xffff, "dsu", NULL, 0, 0, 16, HAKIOS_UFS_OP_WRITE, "dsu_write_deny_unknown");
+        /* fastboot oem dsu patch (dsu_write on userdata) & var explicitly whitelisted under D1-1 */
+        expect_gate_reason_both(HAKIOS_EFS_ALLOW, 0xff, 0xffff, "userdata", guid_userdata, 4350760, 0, 16, HAKIOS_UFS_OP_WRITE, "oem_dsu_userdata_ok");
+        expect_gate_reason_both(HAKIOS_EFS_ALLOW, 0xff, 0xffff, "USERDATA", guid_userdata, 4350760, 0, 16, HAKIOS_UFS_OP_FLUSH, "userdata_ci_flush_ok");
+        expect_gate_reason_both(HAKIOS_EFS_ALLOW, 0xff, 0xffff, "var", NULL, 0, 0, 16, HAKIOS_UFS_OP_WRITE, "var_whitelist_write_ok");
+        expect_gate_reason_both(HAKIOS_EFS_ALLOW, 0xff, 0xffff, "VAR", NULL, 0, 0, 0, HAKIOS_UFS_OP_FLUSH, "var_ci_whitelist_flush_ok");
+        /* Unknown LUN/unit (0xff/0xffff) with non-whitelisted or NULL/empty names MUST fail closed */
+        expect_gate_reason_both(HAKIOS_EFS_DENY_UNKNOWN_TARGET, 0xff, 0xffff, "custom_part", NULL, 0, 0, 16, HAKIOS_UFS_OP_WRITE, "d1_1_custom_part_write_deny");
+        expect_gate_reason_both(HAKIOS_EFS_DENY_UNKNOWN_TARGET, 0xff, 0xffff, "custom_part", NULL, 0, 0, 0, HAKIOS_UFS_OP_FLUSH, "d1_1_custom_part_flush_deny");
+        expect_gate_reason_both(HAKIOS_EFS_DENY_UNKNOWN_TARGET, 0xff, 0xffff, NULL, NULL, 0, 0, 16, HAKIOS_UFS_OP_WRITE, "d1_1_null_name_deny");
+        expect_gate_reason_both(HAKIOS_EFS_DENY_UNKNOWN_TARGET, 0xff, 0xffff, "", NULL, 0, 0, 16, HAKIOS_UFS_OP_WRITE, "d1_1_empty_name_deny");
+        expect_gate_reason_both(HAKIOS_EFS_DENY_UNKNOWN_TARGET, 0xff, 0xffff, "logdump", guid_logdump, 699259, 0, 16, HAKIOS_UFS_OP_WRITE, "d1_1_logdump_unknown_lun_deny");
+        expect_gate_reason_both(HAKIOS_EFS_DENY_UNKNOWN_TARGET, 0xff, 0xffff, "darwin", guid_darwin, 25374720, 2042368, 16, HAKIOS_UFS_OP_WRITE, "d1_1_darwin_unknown_lun_deny");
+        expect_gate_reason_both(HAKIOS_EFS_DENY_UNKNOWN_TARGET, 0xff, 0xffff, "unixnu", guid_unixnu, 115482368, 3670016, 16, HAKIOS_UFS_OP_WRITE, "d1_1_unixnu_unknown_lun_deny");
+        expect_gate_reason_both(HAKIOS_EFS_DENY_UNKNOWN_TARGET, 0xff, 0xffff, "userdata2", NULL, 0, 0, 16, HAKIOS_UFS_OP_WRITE, "d1_1_userdata_suffix_deny");
+        expect_gate_reason_both(HAKIOS_EFS_DENY_UNKNOWN_TARGET, 0xff, 0xffff, "var2", NULL, 0, 0, 16, HAKIOS_UFS_OP_WRITE, "d1_1_var_suffix_deny");
+        /* Pure reads on unknown target remain allowed; resolved LUN 0 non-whitelisted still passes to downstream whitelists */
+        expect_gate_reason_both(HAKIOS_EFS_ALLOW, 0xff, 0xffff, "custom_part", NULL, 0, 0, 16, HAKIOS_UFS_OP_READ, "d1_1_custom_part_read_ok");
+        expect_gate_reason_both(HAKIOS_EFS_ALLOW, 0xff, 0xffff, NULL, NULL, 0, 0, 16, HAKIOS_UFS_OP_READ, "d1_1_null_name_read_ok");
+        expect_gate_reason_both(HAKIOS_EFS_ALLOW, 0, 0xffff, "logdump", guid_logdump, 699259, 0, 16, HAKIOS_UFS_OP_WRITE, "logdump_lun0_ok");
+        /* Whitelist names MUST NOT bypass destructive-op, EFS/modem/Slot-B GUID, or non-LUN0 rules */
+        expect_gate_reason_both(HAKIOS_EFS_DENY_DESTRUCTIVE_OP, 0xff, 0xffff, "userdata", guid_userdata, 0, 0, 16, HAKIOS_UFS_OP_UNMAP, "d1_1_userdata_unmap_deny");
+        expect_gate_reason_both(HAKIOS_EFS_DENY_DESTRUCTIVE_OP, 0xff, 0xffff, "var", NULL, 0, 0, 16, HAKIOS_UFS_OP_FORMAT, "d1_1_var_format_deny");
+        expect_gate_reason_both(HAKIOS_EFS_DENY_DESTRUCTIVE_OP, 0xff, 0xffff, "var", NULL, 0, 0, 16, HAKIOS_UFS_OP_WRITE_BUFFER, "d1_1_var_wbuf_deny");
+        expect_gate_reason_both(HAKIOS_EFS_DENY_EFS_GUID, 0xff, 0xffff, "userdata", guid_fs1, 0, 0, 16, HAKIOS_UFS_OP_WRITE, "d1_1_userdata_fs1_guid_deny");
+        expect_gate_reason_both(HAKIOS_EFS_DENY_MODEM, 0xff, 0xffff, "var", guid_modema, 0, 0, 16, HAKIOS_UFS_OP_WRITE, "d1_1_var_modema_guid_deny");
+        expect_gate_reason_both(HAKIOS_EFS_DENY_SLOT_B, 0xff, 0xffff, "var", guid_bootb, 0, 0, 16, HAKIOS_UFS_OP_WRITE, "d1_1_var_slotb_guid_deny");
+        expect_gate_reason_both(HAKIOS_EFS_DENY_LUN5, 5, 0xffff, "var", NULL, 0, 0, 16, HAKIOS_UFS_OP_WRITE, "d1_1_var_lun5_deny");
+        expect_gate_reason_both(HAKIOS_EFS_DENY_NON_LUN0, 4, 0xffff, "var", NULL, 0, 0, 16, HAKIOS_UFS_OP_WRITE, "d1_1_var_lun4_deny");
+        expect_gate_reason_both(HAKIOS_EFS_DENY_NON_LUN0, 0xff, 3, "userdata", NULL, 0, 0, 16, HAKIOS_UFS_OP_WRITE, "d1_1_userdata_unit3_deny");
+    }}
+
+    /* 2I. D1-2a ceiling block count helper (redwood_ufs.c ufs_efs_gate_blocks == loader.c bb_efs_gate_blocks) */
+    {{
+        static const struct {{ uint64_t len; uint64_t want; }} cases[] = {{
+            {{ 0ULL, 0ULL }},
+            {{ 1ULL, 1ULL }},
+            {{ 7ULL, 1ULL }},
+            {{ 512ULL, 1ULL }},
+            {{ 4095ULL, 1ULL }},
+            {{ 4096ULL, 1ULL }},
+            {{ 4097ULL, 2ULL }},
+            {{ 8191ULL, 2ULL }},
+            {{ 8192ULL, 2ULL }},
+            {{ 8193ULL, 3ULL }},
+            {{ UINT64_MAX - 4095ULL, 0x000fffffffffffffULL }},
+            {{ UINT64_MAX - 4094ULL, 0x0010000000000000ULL }},
+            {{ UINT64_MAX,           0x0010000000000000ULL }},
+        }};
+        for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {{
+            uint64_t kb = ufs_efs_gate_blocks(cases[i].len);
+            uint64_t lb = bb_efs_gate_blocks(cases[i].len);
+            assert(kb == cases[i].want && lb == cases[i].want);
+            if (cases[i].len > 0ULL) {{
+                assert(kb >= 1ULL && lb >= 1ULL);
+            }}
+            g_checks++;
+        }}
+        /* Small-length (512 B) LUN 4 write passes count=1 (never 0) and hits modem_a LBA overlap */
+        expect_gate_reason_both(HAKIOS_EFS_DENY_MODEM, 4, 4, "unit4", NULL, 0, 4870,
+            ufs_efs_gate_blocks(512ULL), HAKIOS_UFS_OP_WRITE, "d1_2a_small_len_512_modem_overlap");
+    }}
+
+    /* 2J. D1-2b loader.c nx_ufshc_scsi_write_guard: 0x35 SYNC CACHE & 0x2A WRITE(10) armed/LUN0/window checks */
+    {{
+        const uint64_t F = BLOCK_NX_ABS_WRITE_FIRST;
+        const uint64_t E = BLOCK_NX_ABS_WRITE_END;
+        uint8_t cdb_w_ok[10] = {{
+            0x2a, 0,
+            (uint8_t)(F >> 24), (uint8_t)(F >> 16), (uint8_t)(F >> 8), (uint8_t)F,
+            0, 0, 1, 0
+        }};
+        uint8_t cdb_w_oob[10] = {{
+            0x2a, 0,
+            (uint8_t)((F - 1ULL) >> 24), (uint8_t)((F - 1ULL) >> 16),
+            (uint8_t)((F - 1ULL) >> 8), (uint8_t)(F - 1ULL),
+            0, 0, 1, 0
+        }};
+        uint8_t cdb_sync_full[10] = {{ 0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0 }};
+        uint8_t cdb_sync_win[10] = {{
+            0x35, 0,
+            (uint8_t)(F >> 24), (uint8_t)(F >> 16), (uint8_t)(F >> 8), (uint8_t)F,
+            0, 0, 16, 0
+        }};
+        uint8_t cdb_sync_oob[10] = {{
+            0x35, 0,
+            (uint8_t)((E - 1ULL) >> 24), (uint8_t)((E - 1ULL) >> 16),
+            (uint8_t)((E - 1ULL) >> 8), (uint8_t)(E - 1ULL),
+            0, 0, 2, 0
+        }};
+        uint8_t cdb_sync_immed[10] = {{ 0x35, 0x02, 0, 0, 0, 0, 0, 0, 0, 0 }};
+
+        /* 0x35 SYNCHRONIZE CACHE(10) MUST be blocked when disarmed */
+        assert(nx_ufshc_scsi_write_guard(0, 0, cdb_sync_full, 10, 0, 0) == -1);
+        assert(nx_ufshc_scsi_write_guard(0, 0, cdb_sync_win, 10, 0, 0) == -1);
+        /* 0x35 MUST be blocked on any non-LUN 0 even when armed */
+        for (uint8_t lun = 1; lun <= 5; lun++) {{
+            assert(nx_ufshc_scsi_write_guard(lun, 0, cdb_sync_full, 10, 0, 1) == -1);
+            g_checks++;
+        }}
+        /* 0x35 armed on LUN 0: valid full-LUN0 & in-window allowed; bad dir/data/len/flags/OOB denied */
+        assert(nx_ufshc_scsi_write_guard(0, 0, cdb_sync_full, 10, 0, 1) == 0);
+        assert(nx_ufshc_scsi_write_guard(0, 0, cdb_sync_win, 10, 0, 1) == 0);
+        assert(nx_ufshc_scsi_write_guard(0, 1, cdb_sync_full, 10, 0, 1) == -1);
+        assert(nx_ufshc_scsi_write_guard(0, 2, cdb_sync_full, 10, 0, 1) == -1);
+        assert(nx_ufshc_scsi_write_guard(0, 0, cdb_sync_full, 10, 4096, 1) == -1);
+        assert(nx_ufshc_scsi_write_guard(0, 0, cdb_sync_full, 6, 0, 1) == -1);
+        assert(nx_ufshc_scsi_write_guard(0, 0, cdb_sync_immed, 10, 0, 1) == -1);
+        assert(nx_ufshc_scsi_write_guard(0, 0, cdb_sync_oob, 10, 0, 1) == -1);
+        /* 0x2A WRITE(10) armed/unarmed/LUN/window/size checks preserved */
+        assert(nx_ufshc_scsi_write_guard(0, 1, cdb_w_ok, 10, 4096, 0) == -1);
+        assert(nx_ufshc_scsi_write_guard(0, 1, cdb_w_ok, 10, 4096, 1) == 0);
+        assert(nx_ufshc_scsi_write_guard(5, 1, cdb_w_ok, 10, 4096, 1) == -1);
+        assert(nx_ufshc_scsi_write_guard(0, 1, cdb_w_oob, 10, 4096, 1) == -1);
+        assert(nx_ufshc_scsi_write_guard(0, 1, cdb_w_ok, 10, 8192, 1) == -1);
+        /* Read-only commands remain unaffected when disarmed */
+        assert(nx_ufshc_scsi_write_guard(5, 2, cdb_read10, 10, 4096, 0) == 0);
+        assert(nx_ufshc_scsi_write_guard(5, 0, cdb_tur, 6, 0, 0) == 0);
+        g_checks += 17;
     }}
 
     /* 2H. redwood_ufs.c ufs_ioctl return code parity (legacy ENOTTY on allow, EPERM on deny, NEVER 0) */

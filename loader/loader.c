@@ -2042,6 +2042,7 @@ ufs_survey(void)
 #define BB_EFS_DENY_SLOT_B         5
 #define BB_EFS_DENY_DESTRUCTIVE_OP 6
 #define BB_EFS_DENY_NON_LUN0       7
+#define BB_EFS_DENY_UNKNOWN_TARGET 8
 
 #define BB_NX_LUN4_MODEM_A_FIRST   4870ULL
 #define BB_NX_LUN4_MODEM_A_LAST    94469ULL
@@ -2198,6 +2199,7 @@ bb_efs_reason_str(int reason)
 	case BB_EFS_DENY_SLOT_B:         return "SLOT_B_PROTECTED";
 	case BB_EFS_DENY_DESTRUCTIVE_OP: return "DESTRUCTIVE_OP_FORBIDDEN";
 	case BB_EFS_DENY_NON_LUN0:       return "NON_LUN0_WRITE_FORBIDDEN";
+	case BB_EFS_DENY_UNKNOWN_TARGET: return "UNKNOWN_TARGET_FORBIDDEN";
 	default:                         return "UNKNOWN_DENY";
 	}
 }
@@ -2318,10 +2320,27 @@ bb_efs_gate_eval(uint8_t lun, uint16_t unit, const char *name, const uint8_t *ty
 	if (op != BLOCK_OP_WRITE && op != BLOCK_OP_FLUSH) {
 		return BB_EFS_DENY_DESTRUCTIVE_OP;
 	}
+	if (lun == 0xffu && unit == 0xffffu &&
+	    !(name != NULL &&
+	      (bb_efs_streq_ci(name, "userdata") || bb_efs_streq_ci(name, "var")))) {
+		return BB_EFS_DENY_UNKNOWN_TARGET;
+	}
 	if ((lun != 0xffu && lun != 0u) || (unit != 0xffffu && unit != 0u)) {
 		return BB_EFS_DENY_NON_LUN0;
 	}
 	return BB_EFS_ALLOW;
+}
+
+static inline uint64_t
+bb_efs_gate_blocks(uint64_t len)
+{
+	if (len == 0ULL) {
+		return 0ULL;
+	}
+	if (len <= ~0ULL - 4095ULL) {
+		return (len + 4095ULL) / 4096ULL;
+	}
+	return (len - 1ULL) / 4096ULL + 1ULL;
 }
 /* BB_EFS_LOADER_GATE_END */
 
@@ -3407,6 +3426,51 @@ nx_ufshc_query_read(uint8_t opcode, uint8_t idn, uint32_t *val_out)
 	return 0;
 }
 
+/*
+ * D1-2b armed write/flush guard for bare-metal UFSHCI SCSI commands:
+ * both WRITE(10) (direction=1) and SYNCHRONIZE CACHE(10) (cdb[0]=0x35, direction=0)
+ * require an armed write window on LUN 0 and strict CDB/window validation.
+ */
+/* BB_EFS_LOADER_SCSI_EX_GUARD_START */
+static int
+nx_ufshc_scsi_write_guard(uint8_t lun, uint32_t direction, const uint8_t *cdb,
+    unsigned cdb_len, uint32_t data_bytes, int armed)
+{
+	if (cdb == NULL || cdb_len == 0U || cdb_len > 16U) {
+		return -1;
+	}
+	if (direction == 1U || cdb[0] == 0x35U) {
+		uint64_t cdb_lba, cdb_blks;
+
+		if (!armed || lun != 0U || cdb_len < 10U) {
+			return -1;
+		}
+		cdb_lba = ((uint64_t)cdb[2] << 24) | ((uint64_t)cdb[3] << 16) |
+		    ((uint64_t)cdb[4] << 8) | (uint64_t)cdb[5];
+		cdb_blks = ((uint64_t)cdb[7] << 8) | (uint64_t)cdb[8];
+		if (cdb[0] == 0x35U) {
+			if (direction != 0U || data_bytes != 0U ||
+			    cdb[1] != 0U || cdb[6] != 0U || cdb[9] != 0U) {
+				return -1;
+			}
+			if ((cdb_lba != 0ULL || cdb_blks != 0ULL) &&
+			    !nx_write_range_ok(cdb_lba, cdb_blks, BLOCK_NX_ABS_WRITE_FIRST, BLOCK_NX_ABS_WRITE_END)) {
+				return -1;
+			}
+		} else {
+			if (cdb[0] != 0x2aU) {
+				return -1;
+			}
+			if (!nx_write_range_ok(cdb_lba, cdb_blks, BLOCK_NX_ABS_WRITE_FIRST, BLOCK_NX_ABS_WRITE_END) ||
+			    data_bytes != cdb_blks * 4096ULL) {
+				return -1;
+			}
+		}
+	}
+	return 0;
+}
+/* BB_EFS_LOADER_SCSI_EX_GUARD_END */
+
 /* SCSI command over UTP: direction 0 (no data), 2 (device -> host read), or 1 (host -> device write). */
 static int
 nx_ufshc_scsi_ex(uint8_t lun, uint32_t direction, const uint8_t *cdb, unsigned cdb_len, uint32_t data_bytes,
@@ -3433,20 +3497,9 @@ nx_ufshc_scsi_ex(uint8_t lun, uint32_t direction, const uint8_t *cdb, unsigned c
 			return -1;
 		}
 	}
-	if (direction == 1U) {
-		uint64_t cdb_lba, cdb_blks;
-
-		if (!block_write_requested || nx_unixnu_bio == NULL || lun != 0U ||
-		    cdb_len < 10U || cdb[0] != 0x2aU) {
-			return -1;
-		}
-		cdb_lba = ((uint64_t)cdb[2] << 24) | ((uint64_t)cdb[3] << 16) |
-		    ((uint64_t)cdb[4] << 8) | (uint64_t)cdb[5];
-		cdb_blks = ((uint64_t)cdb[7] << 8) | (uint64_t)cdb[8];
-		if (!nx_write_range_ok(cdb_lba, cdb_blks, BLOCK_NX_ABS_WRITE_FIRST, BLOCK_NX_ABS_WRITE_END) ||
-		    data_bytes != cdb_blks * 4096ULL) {
-			return -1;
-		}
+	if (nx_ufshc_scsi_write_guard(lun, direction, cdb, cdb_len, data_bytes,
+	    block_write_requested && nx_unixnu_bio != NULL) != 0) {
+		return -1;
 	}
 	if (!nx_ufshc_clear_ucd()) {
 		return -2;
@@ -7126,7 +7179,7 @@ dsu_write(efi_block_io *data, uint64_t offset, const uint8_t *src, uint64_t n)
 		print("dsu: refusing write to read-only nx789j partition\n");
 		return 0;
 	}
-	if (bb_efs_gate_check(0xffu, 0xffffu, "userdata", NULL, 0, offset / 4096ULL, n / 4096ULL,
+	if (bb_efs_gate_check(0xffu, 0xffffu, "userdata", NULL, 0, offset / 4096ULL, bb_efs_gate_blocks(n),
 	    BLOCK_OP_WRITE, "dsu_write") != 0) {
 		return 0;
 	}

@@ -605,6 +605,7 @@ hakios_bb_efs_deny_str(enum hakios_efs_deny_reason reason)
 	case HAKIOS_EFS_DENY_SLOT_B:         return "SLOT_B_PROTECTED";
 	case HAKIOS_EFS_DENY_DESTRUCTIVE_OP: return "DESTRUCTIVE_OP_FORBIDDEN";
 	case HAKIOS_EFS_DENY_NON_LUN0:       return "NON_LUN0_WRITE_FORBIDDEN";
+	case HAKIOS_EFS_DENY_UNKNOWN_TARGET: return "UNKNOWN_TARGET_FORBIDDEN";
 	default:                             return "UNKNOWN_DENY";
 	}
 }
@@ -778,6 +779,13 @@ hakios_bb_efs_gate_eval(const struct hakios_efs_gate_target *target, enum hakios
 	/* Rule 6: Destructive / non-block-write operations are forbidden globally. */
 	if (op != HAKIOS_UFS_OP_WRITE && op != HAKIOS_UFS_OP_FLUSH) {
 		return HAKIOS_EFS_DENY_DESTRUCTIVE_OP;
+	}
+
+	/* Rule 6b (D1-1): Fail-closed on unknown LUN/unit unless partition name is explicitly whitelisted. */
+	if (target->lun == 0xffu && target->unit == 0xffffu &&
+	    !(name != NULL &&
+	      (efs_strcasecmp_eq(name, "userdata") || efs_strcasecmp_eq(name, "var")))) {
+		return HAKIOS_EFS_DENY_UNKNOWN_TARGET;
 	}
 
 	/* Rule 7: Non-LUN0 writes (LUN 1 xbl_a, LUN 3 cdt/ddr, LUN 4 firmware, well-known LUNs). */

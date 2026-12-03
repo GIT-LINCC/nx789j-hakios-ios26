@@ -371,6 +371,24 @@ SYSCTL_PROC(_kern_redwood, OID_AUTO, var_busy, CTLTYPE_INT | CTLFLAG_RW | CTLFLA
     ufs_sysctl_var_busy, "I", "the claim a writer of /dev/rufs_darwin must hold: 1 takes it, 0 gives it back");
 
 /*
+ * Ceiling conversion from byte length to 4 KiB blocks for EFS gate evaluation (D1-2a).
+ * Ensures 0 < len < 4096 reports count=1 instead of truncating to 0, without uint64 overflow.
+ */
+/* BB_EFS_UFS_BLOCKS_START */
+static inline uint64_t
+ufs_efs_gate_blocks(uint64_t len)
+{
+	if (len == 0ULL) {
+		return 0ULL;
+	}
+	if (len <= ~0ULL - 4095ULL) {
+		return (len + 4095ULL) / 4096ULL;
+	}
+	return (len - 1ULL) / 4096ULL + 1ULL;
+}
+/* BB_EFS_UFS_BLOCKS_END */
+
+/*
  * Unified baseband EFS / Slot B hardware safety gate (always armed, independent of bb_efs boot-arg).
  * Copies volatile shared-page metadata onto the stack before evaluation to avoid TOCTOU.
  */
@@ -703,7 +721,7 @@ ufs_write(uint32_t part, uint64_t offset, const uint8_t *src, uint64_t len)
 
 	if (ufs_ready && part < ufs_parts) {
 		int gate_err = ufs_efs_gate_part(part, HAKIOS_UFS_OP_WRITE,
-		    offset / 4096ULL, len / 4096ULL, "ufs_write");
+		    offset / 4096ULL, ufs_efs_gate_blocks(len), "ufs_write");
 		if (gate_err != 0) {
 			ufs_write_refused++;
 			return gate_err;
@@ -1402,7 +1420,7 @@ ufs_cwrite(dev_t dev, struct uio *uio, __unused int ioflag)
 	}
 	if (part < ufs_parts) {
 		uint64_t glba = uio_offset(uio) >= 0 ? (uint64_t)uio_offset(uio) / 4096ULL : 0ULL;
-		uint64_t gcnt = uio_resid(uio) > 0 ? (uint64_t)uio_resid(uio) / 4096ULL : 0ULL;
+		uint64_t gcnt = uio_resid(uio) > 0 ? ufs_efs_gate_blocks((uint64_t)uio_resid(uio)) : 0ULL;
 		int gate_err = ufs_efs_gate_part(part, HAKIOS_UFS_OP_WRITE, glba, gcnt, "ufs_cwrite");
 		if (gate_err != 0) {
 			ufs_write_refused++;
