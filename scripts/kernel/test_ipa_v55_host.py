@@ -58,11 +58,13 @@ C_HARNESS = r"""
 #define _POSIX_C_SOURCE 200809L
 #include <assert.h>
 #include <errno.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "hakios_ipa_v55.c"
 
@@ -143,6 +145,12 @@ struct hw_emu {
 	/* Delivered RX packets */
 	struct emu_rx_pkt rx_pkts[64];
 	uint32_t rx_cnt;
+	uint32_t rx_total_cnt;
+
+	/* Thread-safety for multi-threaded concurrency stress tests */
+	pthread_mutex_t emu_lock;
+	bool            stress_verify_wire;
+	uint32_t        stress_wire_bad;
 };
 
 static struct hw_emu *g_emu_ptr;
@@ -232,6 +240,23 @@ emu_process_ch_doorbell(struct hw_emu *e, uint8_t ch_id, uint32_t db_iova)
 			assert(pkt != NULL);
 			size_t plen = tre->len_opcode;
 			assert(plen <= sizeof(e->last_tx_wire));
+			if (e->stress_verify_wire) {
+				if (plen < 4u) {
+					e->stress_wire_bad++;
+				} else if ((pkt[0] & HAKIOS_QMAP_FLAG_CMD) != 0u) {
+					/* Must be intact QMAP control ACK with exact wire length */
+					uint16_t clen = rd_be16(pkt + 2u);
+					if (plen != (size_t)clen + 4u || clen < 8u || (pkt[5] & 3u) != HAKIOS_QMAP_CMD_TYPE_ACK) {
+						e->stress_wire_bad++;
+					}
+				} else {
+					/* Must be intact QMAPv5 IPv4 data frame */
+					uint16_t dlen = rd_be16(pkt + 2u);
+					if (plen < 8u + 20u || (size_t)dlen + 8u != plen || (pkt[8] >> 4) != 4u) {
+						e->stress_wire_bad++;
+					}
+				}
+			}
 			memcpy(e->last_tx_wire, pkt, plen);
 			e->last_tx_wire_len = plen;
 			e->tx_wire_count++;
@@ -247,50 +272,93 @@ emu_process_ch_doorbell(struct hw_emu *e, uint8_t ch_id, uint32_t db_iova)
 }
 
 /* Inject a downlink QMAP buffer into the next posted AP_MODEM_RX TRE */
-static void
-emu_inject_modem_rx(struct hw_emu *e, const uint8_t *qmap_buf, size_t len)
+static bool
+emu_try_inject_modem_rx(struct hw_emu *e, const uint8_t *qmap_buf, size_t len)
 {
+	pthread_mutex_lock(&e->emu_lock);
 	uint8_t ch_id = HAKIOS_IPA_CH_AP_MODEM_RX;
+	if (e->gsi_ch_state[ch_id] != HAKIOS_GSI_CH_STATE_STARTED) {
+		pthread_mutex_unlock(&e->emu_lock);
+		return false;
+	}
 	uint32_t ring_base = e->gsi_regs[HAKIOS_GSI_REG_CH_CNTXT_2(ch_id) >> 2];
 	uint32_t ring_bytes = e->gsi_regs[HAKIOS_GSI_REG_CH_CNTXT_1(ch_id) >> 2] & 0x00FFFFFFu;
 	uint16_t tre_count = (uint16_t)(ring_bytes / 16u);
+	if (tre_count == 0u) {
+		pthread_mutex_unlock(&e->emu_lock);
+		return false;
+	}
 	struct hakios_gsi_tre *ring = (struct hakios_gsi_tre *)emu_iova_to_va(e, ring_base);
-	assert(ring != NULL);
-
+	if (ring == NULL) {
+		pthread_mutex_unlock(&e->emu_lock);
+		return false;
+	}
+	uint32_t db_iova = e->gsi_regs[HAKIOS_GSI_REG_CH_DOORBELL_0(ch_id) >> 2];
 	uint16_t idx = e->gsi_ch_hw_rp[ch_id];
+	if (db_iova < ring_base || db_iova >= ring_base + ring_bytes) {
+		pthread_mutex_unlock(&e->emu_lock);
+		return false;
+	}
+	uint16_t wp = (uint16_t)((db_iova - ring_base) / 16u);
+	if (idx == wp) {
+		pthread_mutex_unlock(&e->emu_lock);
+		return false;
+	}
 	struct hakios_gsi_tre *tre = &ring[idx];
-	assert(tre->addr != 0ULL && len <= tre->len_opcode);
+	if (tre->addr == 0ULL || len > tre->len_opcode) {
+		pthread_mutex_unlock(&e->emu_lock);
+		return false;
+	}
 	uint8_t *dst = (uint8_t *)emu_iova_to_va(e, tre->addr);
-	assert(dst != NULL);
+	if (dst == NULL) {
+		pthread_mutex_unlock(&e->emu_lock);
+		return false;
+	}
 	memcpy(dst, qmap_buf, len);
 
 	uint64_t tre_iova = (uint64_t)ring_base + (uint64_t)idx * 16ULL;
 	e->gsi_ch_hw_rp[ch_id] = (uint16_t)((idx + 1u) % tre_count);
 	emu_push_gsi_event(e, ch_id, tre_iova, (uint16_t)len, HAKIOS_GSI_EVT_CODE_EOT);
+	pthread_mutex_unlock(&e->emu_lock);
+	return true;
+}
+
+static void
+emu_inject_modem_rx(struct hw_emu *e, const uint8_t *qmap_buf, size_t len)
+{
+	assert(emu_try_inject_modem_rx(e, qmap_buf, len));
 }
 
 static uint32_t
 emu_mmio_rd32(void *ctx, enum hakios_ipa_mmio_space sp, uint32_t off)
 {
 	struct hw_emu *e = (struct hw_emu *)ctx;
+	uint32_t val = 0xFFFFFFFFu;
 	assert((off & 3u) == 0u);
+	pthread_mutex_lock(&e->emu_lock);
 	switch (sp) {
 	case HAKIOS_IPA_SPACE_SMMU:
 		assert(off < sizeof(e->smmu_regs));
-		return e->smmu_regs[off >> 2];
+		val = e->smmu_regs[off >> 2];
+		break;
 	case HAKIOS_IPA_SPACE_REG:
 		assert(off < sizeof(e->ipa_regs));
-		return e->ipa_regs[off >> 2];
+		val = e->ipa_regs[off >> 2];
+		break;
 	case HAKIOS_IPA_SPACE_SRAM:
 		assert(off < sizeof(e->ipa_sram));
-		return e->ipa_sram[off >> 2];
+		val = e->ipa_sram[off >> 2];
+		break;
 	case HAKIOS_IPA_SPACE_GSI:
 		assert(off < sizeof(e->gsi_regs));
-		return e->gsi_regs[off >> 2];
+		val = e->gsi_regs[off >> 2];
+		break;
 	default:
 		assert(0);
-		return 0xFFFFFFFFu;
+		break;
 	}
+	pthread_mutex_unlock(&e->emu_lock);
+	return val;
 }
 
 static void
@@ -298,15 +366,18 @@ emu_mmio_wr32(void *ctx, enum hakios_ipa_mmio_space sp, uint32_t off, uint32_t v
 {
 	struct hw_emu *e = (struct hw_emu *)ctx;
 	assert((off & 3u) == 0u);
+	pthread_mutex_lock(&e->emu_lock);
 
 	if (sp == HAKIOS_IPA_SPACE_SMMU) {
 		assert(off < sizeof(e->smmu_regs));
 		e->smmu_regs[off >> 2] = val;
+		pthread_mutex_unlock(&e->emu_lock);
 		return;
 	}
 	if (sp == HAKIOS_IPA_SPACE_SRAM) {
 		assert(off < sizeof(e->ipa_sram));
 		e->ipa_sram[off >> 2] = val;
+		pthread_mutex_unlock(&e->emu_lock);
 		return;
 	}
 	if (sp == HAKIOS_IPA_SPACE_REG) {
@@ -317,19 +388,23 @@ emu_mmio_wr32(void *ctx, enum hakios_ipa_mmio_space sp, uint32_t off, uint32_t v
 		}
 		if (off == HAKIOS_IPA_REG_IRQ_CLR) {
 			e->ipa_regs[HAKIOS_IPA_REG_IRQ_STTS >> 2] &= ~val;
+			pthread_mutex_unlock(&e->emu_lock);
 			return;
 		}
 		if (off >= HAKIOS_IPA_REG_IRQ_SUSPEND_CLR(0) && off <= HAKIOS_IPA_REG_IRQ_SUSPEND_CLR(7)) {
 			uint32_t n = (off - HAKIOS_IPA_REG_IRQ_SUSPEND_CLR(0)) / 4u;
 			e->ipa_regs[HAKIOS_IPA_REG_IRQ_SUSPEND_INFO(n) >> 2] &= ~val;
+			pthread_mutex_unlock(&e->emu_lock);
 			return;
 		}
 		if (off >= HAKIOS_IPA_REG_AGGR_FORCE_CLOSE(0) && off <= HAKIOS_IPA_REG_AGGR_FORCE_CLOSE(7)) {
 			uint32_t n = (off - HAKIOS_IPA_REG_AGGR_FORCE_CLOSE(0)) / 4u;
 			e->ipa_regs[HAKIOS_IPA_REG_STATE_AGGR_ACTIVE(n) >> 2] &= ~val;
+			pthread_mutex_unlock(&e->emu_lock);
 			return;
 		}
 		e->ipa_regs[off >> 2] = val;
+		pthread_mutex_unlock(&e->emu_lock);
 		return;
 	}
 
@@ -345,6 +420,7 @@ emu_mmio_wr32(void *ctx, enum hakios_ipa_mmio_space sp, uint32_t off, uint32_t v
 			e->gsi_ev_state[ev_id] = 0u;
 		}
 		e->gsi_regs[HAKIOS_GSI_REG_SRC_EV_IRQ >> 2] |= (1u << ev_id);
+		pthread_mutex_unlock(&e->emu_lock);
 		return;
 	}
 	if (off == HAKIOS_GSI_REG_CH_CMD) {
@@ -371,6 +447,7 @@ emu_mmio_wr32(void *ctx, enum hakios_ipa_mmio_space sp, uint32_t off, uint32_t v
 		uint32_t c0 = e->gsi_regs[HAKIOS_GSI_REG_CH_CNTXT_0(ch_id) >> 2];
 		e->gsi_regs[HAKIOS_GSI_REG_CH_CNTXT_0(ch_id) >> 2] = (c0 & ~(0xFu << 20)) | (st << 20);
 		e->gsi_regs[HAKIOS_GSI_REG_SRC_CH_IRQ >> 2] |= (1u << ch_id);
+		pthread_mutex_unlock(&e->emu_lock);
 		return;
 	}
 	if (off == HAKIOS_GSI_REG_GENERIC_CMD) {
@@ -382,14 +459,17 @@ emu_mmio_wr32(void *ctx, enum hakios_ipa_mmio_space sp, uint32_t off, uint32_t v
 		}
 		e->gsi_regs[HAKIOS_GSI_REG_CNTXT_SCRATCH_0 >> 2] = (1u << 5); /* GENERIC_EE_RESULT = 1 */
 		e->gsi_regs[HAKIOS_GSI_REG_GLOB_IRQ_STTS >> 2] |= (1u << 1);  /* GP_INT1 */
+		pthread_mutex_unlock(&e->emu_lock);
 		return;
 	}
 	if (off == HAKIOS_GSI_REG_SRC_CH_IRQ_CLR) {
 		e->gsi_regs[HAKIOS_GSI_REG_SRC_CH_IRQ >> 2] &= ~val;
+		pthread_mutex_unlock(&e->emu_lock);
 		return;
 	}
 	if (off == HAKIOS_GSI_REG_SRC_EV_IRQ_CLR) {
 		e->gsi_regs[HAKIOS_GSI_REG_SRC_EV_IRQ >> 2] &= ~val;
+		pthread_mutex_unlock(&e->emu_lock);
 		return;
 	}
 	if (off == HAKIOS_GSI_REG_SRC_IEOB_IRQ_CLR) {
@@ -397,6 +477,7 @@ emu_mmio_wr32(void *ctx, enum hakios_ipa_mmio_space sp, uint32_t off, uint32_t v
 		if (e->gsi_regs[HAKIOS_GSI_REG_SRC_IEOB_IRQ >> 2] == 0u) {
 			e->gsi_regs[HAKIOS_GSI_REG_CNTXT_TYPE_IRQ >> 2] &= ~(1u << 3);
 		}
+		pthread_mutex_unlock(&e->emu_lock);
 		return;
 	}
 	if (off == HAKIOS_GSI_REG_GLOB_IRQ_CLR) {
@@ -404,14 +485,17 @@ emu_mmio_wr32(void *ctx, enum hakios_ipa_mmio_space sp, uint32_t off, uint32_t v
 		if (e->gsi_regs[HAKIOS_GSI_REG_GLOB_IRQ_STTS >> 2] == 0u) {
 			e->gsi_regs[HAKIOS_GSI_REG_CNTXT_TYPE_IRQ >> 2] &= ~(1u << 2);
 		}
+		pthread_mutex_unlock(&e->emu_lock);
 		return;
 	}
 	if (off == HAKIOS_GSI_REG_GSI_IRQ_CLR) {
 		e->gsi_regs[HAKIOS_GSI_REG_GSI_IRQ_STTS >> 2] &= ~val;
+		pthread_mutex_unlock(&e->emu_lock);
 		return;
 	}
 	if (off == HAKIOS_GSI_REG_ERROR_LOG_CLR) {
 		e->gsi_regs[HAKIOS_GSI_REG_ERROR_LOG >> 2] = 0u;
+		pthread_mutex_unlock(&e->emu_lock);
 		return;
 	}
 	/* Preserve read-only CHSTATE bits [23:20] when CH_CNTXT_0 is written */
@@ -419,6 +503,7 @@ emu_mmio_wr32(void *ctx, enum hakios_ipa_mmio_space sp, uint32_t off, uint32_t v
 	    ((off - HAKIOS_GSI_REG_CH_CNTXT_0(0)) % 0x80u) == 0u) {
 		uint8_t ch_id = (uint8_t)((off - HAKIOS_GSI_REG_CH_CNTXT_0(0)) / 0x80u);
 		e->gsi_regs[off >> 2] = (val & ~(0xFu << 20)) | (e->gsi_ch_state[ch_id] << 20);
+		pthread_mutex_unlock(&e->emu_lock);
 		return;
 	}
 	e->gsi_regs[off >> 2] = val;
@@ -429,6 +514,7 @@ emu_mmio_wr32(void *ctx, enum hakios_ipa_mmio_space sp, uint32_t off, uint32_t v
 		uint8_t ch_id = (uint8_t)((off - HAKIOS_GSI_REG_CH_DOORBELL_0(0)) / 8u);
 		emu_process_ch_doorbell(e, ch_id, val);
 	}
+	pthread_mutex_unlock(&e->emu_lock);
 }
 
 static void
@@ -459,6 +545,7 @@ emu_dma_alloc(void *ctx, size_t size, size_t align, void **va_out, uint64_t *pa_
 		return ENOMEM;
 	}
 	memset(p, 0, sz);
+	pthread_mutex_lock(&e->emu_lock);
 	uint64_t pa = (e->next_pa + a - 1ULL) & ~(uint64_t)(a - 1u);
 	e->next_pa = pa + sz;
 	for (uint32_t i = 0; i < 256u; i++) {
@@ -470,9 +557,11 @@ emu_dma_alloc(void *ctx, size_t size, size_t align, void **va_out, uint64_t *pa_
 			e->dma_allocs++;
 			*va_out = p;
 			*pa_out = pa;
+			pthread_mutex_unlock(&e->emu_lock);
 			return 0;
 		}
 	}
+	pthread_mutex_unlock(&e->emu_lock);
 	free(p);
 	return ENOMEM;
 }
@@ -482,14 +571,17 @@ emu_dma_free(void *ctx, void *va, uint64_t pa, size_t size)
 {
 	struct hw_emu *e = (struct hw_emu *)ctx;
 	(void)size;
+	pthread_mutex_lock(&e->emu_lock);
 	for (uint32_t i = 0; i < 256u; i++) {
 		if (e->dmas[i].live && e->dmas[i].va == va && e->dmas[i].pa == pa) {
 			free(va);
 			e->dmas[i].live = false;
 			e->dma_frees++;
+			pthread_mutex_unlock(&e->emu_lock);
 			return;
 		}
 	}
+	pthread_mutex_unlock(&e->emu_lock);
 	assert(0 && "double or unknown dma_free");
 }
 
@@ -563,19 +655,23 @@ static void
 emu_rx_cb(void *ctx, uint8_t mux_id, uint8_t ip_ver, const uint8_t *pkt, size_t len, bool csum_valid)
 {
 	struct hw_emu *e = (struct hw_emu *)ctx;
-	assert(e->rx_cnt < 64u && len <= sizeof(e->rx_pkts[0].data));
-	struct emu_rx_pkt *r = &e->rx_pkts[e->rx_cnt++];
-	r->mux_id = mux_id;
-	r->ip_ver = ip_ver;
-	r->csum_valid = csum_valid;
-	r->len = len;
-	memcpy(r->data, pkt, len);
+	assert(len <= sizeof(e->rx_pkts[0].data));
+	e->rx_total_cnt++;
+	if (e->rx_cnt < 64u) {
+		struct emu_rx_pkt *r = &e->rx_pkts[e->rx_cnt++];
+		r->mux_id = mux_id;
+		r->ip_ver = ip_ver;
+		r->csum_valid = csum_valid;
+		r->len = len;
+		memcpy(r->data, pkt, len);
+	}
 }
 
 static void
 emu_init(struct hw_emu *e, uint16_t sram_baddr_words)
 {
 	memset(e, 0, sizeof(*e));
+	pthread_mutex_init(&e->emu_lock, NULL);
 	e->next_pa = 0x80000000ULL;
 	e->auto_complete_tx = true;
 
@@ -1059,6 +1155,287 @@ test_full_lifecycle_and_data_plane(void)
 	printf("  [PASS] Suite H: MPSS SSR recovery, pending=0 handshake & full teardown (allocs==frees==%u)\n", e->dma_allocs);
 }
 
+static void
+bring_up_data_ready(struct hw_emu *e, struct hakios_ipa_ops *ops)
+{
+	emu_init(e, 0x0u);
+	build_ops(ops);
+	hakios_ipa_reset_for_test();
+	assert(hakios_ipa_init(ops, e) == 0);
+	assert(hakios_ipa_set_qmap_mode(HAKIOS_QMAP_MODE_V5, true, true) == 0);
+	hakios_ipa_set_rx_cb(emu_rx_cb, e);
+	assert(hakios_ipa_hw_start() == 0);
+
+	uint8_t qbuf[64];
+	uint8_t ind_reg_tlvs[4] = { 0x10u, 0x01u, 0x00u, 0x01u };
+	size_t qlen = build_qmi_msg(qbuf, HAKIOS_QMI_CTRL_REQ, 1u, HAKIOS_QMI_IPA_MSG_IND_REG, ind_reg_tlvs, 4u);
+	assert(hakios_ipa_on_qmi_msg(0u, 99u, qbuf, qlen) == 0);
+	hakios_ipa_on_smp2p_ready();
+	hakios_ipa_on_mpss_qmi_server(0u, 37u, true);
+	uint8_t rsp21_now[11] = { 0x02u, 0x04u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x12u, 0x01u, 0x00u, 0x00u };
+	qlen = build_qmi_msg(qbuf, HAKIOS_QMI_CTRL_RSP, e->qmi_tx[1].txn_id, HAKIOS_QMI_IPA_MSG_INIT_MODEM_DRV, rsp21_now, sizeof(rsp21_now));
+	assert(hakios_ipa_on_qmi_msg(0u, 37u, qbuf, qlen) == 0);
+	assert(hakios_ipa_set_pdp_family_state(1u, 4u, true, 1500u) == 0);
+}
+
+static void
+rehandshake_after_ssr(struct hw_emu *e)
+{
+	e->qmi_tx_cnt = 0u;
+	uint8_t qbuf[64];
+	uint8_t ind_reg_tlvs[4] = { 0x10u, 0x01u, 0x00u, 0x01u };
+	size_t qlen = build_qmi_msg(qbuf, HAKIOS_QMI_CTRL_REQ, 50u, HAKIOS_QMI_IPA_MSG_IND_REG, ind_reg_tlvs, 4u);
+	assert(hakios_ipa_on_qmi_msg(0u, 99u, qbuf, qlen) == 0);
+	hakios_ipa_on_smp2p_ready();
+	hakios_ipa_on_mpss_qmi_server(0u, 37u, true);
+	assert(e->qmi_tx_cnt >= 2u);
+	uint8_t rsp21_now[11] = { 0x02u, 0x04u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x12u, 0x01u, 0x00u, 0x00u };
+	qlen = build_qmi_msg(qbuf, HAKIOS_QMI_CTRL_RSP, e->qmi_tx[1].txn_id, HAKIOS_QMI_IPA_MSG_INIT_MODEM_DRV, rsp21_now, sizeof(rsp21_now));
+	assert(hakios_ipa_on_qmi_msg(0u, 37u, qbuf, qlen) == 0);
+}
+
+/* ---- Suite I: D3-2 OOB/unaligned GSI xfer_ptr + D3-3 QMAPv5 ctrl malformed + D3-4 RX 1x ---- */
+
+static void
+test_malformed_gsi_and_qmap_ctrl_and_rx_stats(void)
+{
+	struct hw_emu *e = g_emu_ptr;
+	struct hakios_ipa_ops ops;
+	bring_up_data_ready(e, &ops);
+
+	uint8_t pkt4[64];
+	make_ipv4_udp(pkt4, sizeof(pkt4), 0x77u);
+	uint8_t valid_qmap[128];
+	size_t vlen = 0u;
+	assert(hakios_qmap_encap(HAKIOS_QMAP_MODE_V5, true, 1u, pkt4, sizeof(pkt4), valid_qmap, sizeof(valid_qmap), &vlen) == 0);
+
+	/* Seed RX slot 0 with a valid QMAP frame so any bogus fallback to tre_idx=0 would deliver a ghost packet */
+	memcpy(g_ipa.modem_rx_pool.va, valid_qmap, vlen);
+
+	struct hakios_ipa_stats st0, st1;
+	hakios_ipa_get_stats(&st0);
+	e->rx_cnt = 0u;
+	e->rx_total_cnt = 0u;
+
+	/* 1. D3-2: OOB and unaligned GSI xfer_ptr on MODEM_RX, LAN_RX, and MODEM_TX */
+	uint32_t rx_ring_base = e->gsi_regs[HAKIOS_GSI_REG_CH_CNTXT_2(HAKIOS_IPA_CH_AP_MODEM_RX) >> 2];
+	pthread_mutex_lock(&e->emu_lock);
+	emu_push_gsi_event(e, HAKIOS_IPA_CH_AP_MODEM_RX, 0xDEADBEEFULL, (uint16_t)vlen, HAKIOS_GSI_EVT_CODE_EOT);
+	emu_push_gsi_event(e, HAKIOS_IPA_CH_AP_MODEM_RX, (uint64_t)rx_ring_base + 5ULL, (uint16_t)vlen, HAKIOS_GSI_EVT_CODE_EOT);
+	emu_push_gsi_event(e, HAKIOS_IPA_CH_AP_LAN_RX, 0xBAD00000ULL, 64u, HAKIOS_GSI_EVT_CODE_EOT);
+	pthread_mutex_unlock(&e->emu_lock);
+
+	/* Mark TX slot 0 busy without auto-complete, inject OOB TX completion -> slot 0 must stay busy */
+	e->auto_complete_tx = false;
+	assert(hakios_ipa_data_send(1u, pkt4, sizeof(pkt4)) == 0);
+	assert(g_ipa.tx_slot_busy[0] == 1u);
+	pthread_mutex_lock(&e->emu_lock);
+	emu_push_gsi_event(e, HAKIOS_IPA_CH_AP_MODEM_TX, 0xCAFEBABEULL, 72u, HAKIOS_GSI_EVT_CODE_EOT);
+	pthread_mutex_unlock(&e->emu_lock);
+
+	assert(hakios_ipa_poll() == 4u);
+	hakios_ipa_get_stats(&st1);
+	assert(e->rx_total_cnt == 0u);                 /* Slot 0 MUST NOT be falsely consumed! */
+	assert(st1.rx_pkts == st0.rx_pkts);
+	assert(st1.rx_drops == st0.rx_drops + 3u);     /* 2 MODEM_RX + 1 LAN_RX malformed xfer_ptr dropped */
+	assert(st1.tx_drops == st0.tx_drops + 1u);     /* 1 MODEM_TX malformed xfer_ptr dropped */
+	assert(g_ipa.tx_slot_busy[0] == 1u);           /* Slot 0 MUST NOT be spuriously freed! */
+
+	/* Reclaim real TX slot 0 properly */
+	uint32_t tx_ring_base = e->gsi_regs[HAKIOS_GSI_REG_CH_CNTXT_2(HAKIOS_IPA_CH_AP_MODEM_TX) >> 2];
+	pthread_mutex_lock(&e->emu_lock);
+	emu_push_gsi_event(e, HAKIOS_IPA_CH_AP_MODEM_TX, (uint64_t)tx_ring_base, 72u, HAKIOS_GSI_EVT_CODE_EOT);
+	pthread_mutex_unlock(&e->emu_lock);
+	assert(hakios_ipa_poll() == 1u);
+	assert(g_ipa.tx_slot_busy[0] == 0u);
+	e->auto_complete_tx = true;
+
+	/* 2. D3-3: Malformed QMAPv5 control frames (infinite NEXT_HDR chain + truncated ext chain) */
+	uint8_t inf_ctrl[64];
+	memset(inf_ctrl, 0, sizeof(inf_ctrl));
+	inf_ctrl[0] = HAKIOS_QMAP_FLAG_CMD | HAKIOS_QMAP_FLAG_NEXT_HDR;
+	inf_ctrl[1] = 1u;
+	wr_be16(inf_ctrl + 2u, 8u);
+	for (size_t i = 4u; i < 44u; i += 4u) {
+		inf_ctrl[i] = HAKIOS_QMAP_V5_HDR_NEXT;
+	}
+	inf_ctrl[44] = HAKIOS_QMAP_CMD_FLOW_ENABLE;
+	inf_ctrl[45] = HAKIOS_QMAP_CMD_TYPE_REQ;
+
+	uint8_t trunc_ctrl[12];
+	memset(trunc_ctrl, 0, sizeof(trunc_ctrl));
+	trunc_ctrl[0] = HAKIOS_QMAP_FLAG_CMD | HAKIOS_QMAP_FLAG_NEXT_HDR;
+	trunc_ctrl[1] = 1u;
+	wr_be16(trunc_ctrl + 2u, 8u);
+	trunc_ctrl[4] = HAKIOS_QMAP_V5_HDR_NEXT;
+	trunc_ctrl[8] = HAKIOS_QMAP_V5_HDR_NEXT; /* Truncated at EOF with NEXT still set */
+
+	uint32_t ack_before = st1.qmap_ctrl_ack_tx;
+	ipa_rx_lock();
+	ipa_handle_qmap_ctrl_replies(inf_ctrl, sizeof(inf_ctrl));
+	ipa_handle_qmap_ctrl_replies(trunc_ctrl, sizeof(trunc_ctrl));
+	ipa_rx_unlock();
+	hakios_ipa_get_stats(&st1);
+	assert(st1.qmap_ctrl_ack_tx == ack_before);
+
+	/* Valid QMAP ctrl frame followed by malformed infinite ext chain -> exactly 1 ACK, no OOB */
+	uint8_t mixed_ctrl[80];
+	memset(mixed_ctrl, 0, sizeof(mixed_ctrl));
+	mixed_ctrl[0] = HAKIOS_QMAP_FLAG_CMD;
+	mixed_ctrl[1] = 1u;
+	wr_be16(mixed_ctrl + 2u, 12u);
+	mixed_ctrl[4] = HAKIOS_QMAP_CMD_FLOW_DISABLE;
+	mixed_ctrl[5] = HAKIOS_QMAP_CMD_TYPE_REQ;
+	memcpy(mixed_ctrl + 16u, inf_ctrl, sizeof(inf_ctrl));
+	emu_inject_modem_rx(e, mixed_ctrl, sizeof(mixed_ctrl));
+	assert(hakios_ipa_poll() >= 1u);
+	hakios_ipa_get_stats(&st1);
+	assert(st1.qmap_ctrl_ack_tx == ack_before + 1u);
+
+	/* 3. D3-4: Exact 1x RX packet & byte accounting (never 2x) */
+	uint32_t rx_p0 = st1.rx_pkts, rx_b0 = st1.rx_bytes;
+	emu_inject_modem_rx(e, valid_qmap, vlen);
+	assert(hakios_ipa_poll() >= 1u);
+	hakios_ipa_get_stats(&st1);
+	assert(st1.rx_pkts == rx_p0 + 1u);
+	assert(st1.rx_bytes == rx_b0 + (uint32_t)sizeof(pkt4));
+
+	assert(hakios_ipa_quiesce(true) == 0);
+	assert(e->dma_allocs == e->dma_frees);
+	printf("  [PASS] Suite I: OOB/unaligned GSI xfer_ptr drop, QMAPv5 ctrl ext_guard & exact 1x RX stats\n");
+}
+
+/* ---- Suite J: D2-1 Multi-threaded TX + QMAP Ctrl + Poll + Mid-Flight SSR/Shutdown Stress ---- */
+
+struct stress_ctx {
+	struct hw_emu *emu;
+	volatile int   stop;
+	uint32_t       tx_ok[2];
+	uint32_t       tx_err[2];
+	uint32_t       poll_iters;
+};
+
+static void *
+stress_tx_worker(void *arg)
+{
+	struct stress_ctx *sc = (struct stress_ctx *)arg;
+	uint8_t pkt[64];
+	make_ipv4_udp(pkt, sizeof(pkt), 0x5Au);
+	uint32_t ok = 0u, err = 0u;
+	uint32_t iter = 0u;
+
+	while (__atomic_load_n(&sc->stop, __ATOMIC_ACQUIRE) == 0) {
+		int rc;
+		if ((iter & 1u) == 0u) {
+			/* Simulate BSD ipa_pdp_output() using g_ipa.tx_scratch under ipa_tx_lock */
+			ipa_tx_lock();
+			memcpy(g_ipa.tx_scratch, pkt, sizeof(pkt));
+			rc = ipa_data_send_locked(1u, g_ipa.tx_scratch, sizeof(pkt));
+			ipa_tx_unlock();
+		} else {
+			/* Direct hakios_ipa_data_send() API */
+			rc = hakios_ipa_data_send(1u, pkt, sizeof(pkt));
+		}
+		if (rc == 0) {
+			ok++;
+		} else {
+			err++;
+		}
+		iter++;
+		if ((iter & 7u) == 0u) {
+			struct timespec ts = { 0, 50000L }; /* 50 us */
+			nanosleep(&ts, NULL);
+		}
+	}
+	__atomic_fetch_add(&sc->tx_ok[0], ok, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&sc->tx_err[0], err, __ATOMIC_RELAXED);
+	return NULL;
+}
+
+static void *
+stress_rx_poll_worker(void *arg)
+{
+	struct stress_ctx *sc = (struct stress_ctx *)arg;
+	uint8_t pkt4[64];
+	make_ipv4_udp(pkt4, sizeof(pkt4), 0x3Cu);
+	uint8_t dl_buf[256];
+	size_t doff = 0u, fl = 0u;
+	assert(hakios_qmap_encap(HAKIOS_QMAP_MODE_V5, true, 1u, pkt4, sizeof(pkt4), dl_buf, sizeof(dl_buf), &fl) == 0);
+	doff += fl;
+	dl_buf[doff + 0u] = HAKIOS_QMAP_FLAG_CMD;
+	dl_buf[doff + 1u] = 1u;
+	wr_be16(dl_buf + doff + 2u, 12u);
+	memset(dl_buf + doff + 4u, 0, 12u);
+	dl_buf[doff + 4u] = HAKIOS_QMAP_CMD_FLOW_ENABLE;
+	dl_buf[doff + 5u] = HAKIOS_QMAP_CMD_TYPE_REQ;
+	doff += 16u;
+
+	uint32_t iters = 0u;
+	while (__atomic_load_n(&sc->stop, __ATOMIC_ACQUIRE) == 0) {
+		(void)emu_try_inject_modem_rx(sc->emu, dl_buf, doff);
+		(void)hakios_ipa_poll();
+		iters++;
+		struct timespec ts = { 0, 100000L }; /* 100 us */
+		nanosleep(&ts, NULL);
+	}
+	__atomic_store_n(&sc->poll_iters, iters, __ATOMIC_RELEASE);
+	return NULL;
+}
+
+static void
+test_concurrent_tx_ctrl_quiesce_stress(void)
+{
+	struct hw_emu *e = g_emu_ptr;
+	struct hakios_ipa_ops ops;
+	bring_up_data_ready(e, &ops);
+	e->stress_verify_wire = true;
+	e->stress_wire_bad = 0u;
+
+	struct stress_ctx sc;
+	memset(&sc, 0, sizeof(sc));
+	sc.emu = e;
+
+	pthread_t t_tx0, t_tx1, t_rx;
+	assert(pthread_create(&t_tx0, NULL, stress_tx_worker, &sc) == 0);
+	assert(pthread_create(&t_tx1, NULL, stress_tx_worker, &sc) == 0);
+	assert(pthread_create(&t_rx, NULL, stress_rx_poll_worker, &sc) == 0);
+
+	/* Phase 1: sustained concurrent TX + ipa_pdp_output(tx_scratch) + QMAP ctrl ACK + poll */
+	struct timespec phase_ts = { 0, 20000000L }; /* 20 ms */
+	nanosleep(&phase_ts, NULL);
+
+	/* Phase 2: 3 mid-flight MPSS SSR quiesce(false) + re-handshake cycles under live TX/poll load */
+	for (uint32_t cycle = 0; cycle < 3u; cycle++) {
+		assert(hakios_ipa_quiesce(false) == 0);
+		struct timespec gap = { 0, 5000000L }; /* 5 ms while quiesced (TX must cleanly ENETDOWN) */
+		nanosleep(&gap, NULL);
+		rehandshake_after_ssr(e);
+		struct timespec run = { 0, 10000000L }; /* 10 ms live traffic */
+		nanosleep(&run, NULL);
+	}
+
+	/* Phase 3: Full shutdown hakios_ipa_quiesce(true) while TX & poll threads still hammering */
+	assert(hakios_ipa_quiesce(true) == 0);
+	struct timespec post_ts = { 0, 10000000L }; /* 10 ms post-quiesce safety window */
+	nanosleep(&post_ts, NULL);
+
+	__atomic_store_n(&sc.stop, 1, __ATOMIC_RELEASE);
+	assert(pthread_join(t_tx0, NULL) == 0);
+	assert(pthread_join(t_tx1, NULL) == 0);
+	assert(pthread_join(t_rx, NULL) == 0);
+
+	struct hakios_ipa_stats st;
+	hakios_ipa_get_stats(&st);
+	assert(e->stress_wire_bad == 0u);
+	assert(sc.tx_ok[0] > 0u && st.tx_pkts > 0u && st.qmap_ctrl_ack_tx > 0u);
+	assert(st.state == HAKIOS_IPA_STATE_QUIESCED);
+	assert(e->dma_allocs > 0u && e->dma_allocs == e->dma_frees);
+	assert(e->smmu_lock_depth == 0);
+	printf("  [PASS] Suite J: 3-thread TX/QMAP-ctrl/poll + 3x SSR + full quiesce stress "
+	    "(tx_ok=%u ctrl_ack=%u rx_tot=%u wire_bad=0 allocs==frees==%u)\n",
+	    sc.tx_ok[0], st.qmap_ctrl_ack_tx, e->rx_total_cnt, e->dma_allocs);
+}
+
 int
 main(void)
 {
@@ -1069,6 +1446,8 @@ main(void)
 	test_status_v55_golden();
 	test_qmap_protocol_and_fuzz();
 	test_full_lifecycle_and_data_plane();
+	test_malformed_gsi_and_qmap_ctrl_and_rx_stats();
+	test_concurrent_tx_ctrl_quiesce_stress();
 
 	free(emu);
 	printf("ALL_IPA_V55_HOST_TESTS_PASS\n");
@@ -1127,7 +1506,9 @@ def check_static_invariants() -> None:
     assert "SYSCTL_PROC(_hw, OID_AUTO, nx789j_ipa_stats,\n    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED" in src
     assert 'uint32_t bb_ipa = 0u;' in src
     assert 'if (!PE_parse_boot_argn("bb_ipa", &bb_ipa, sizeof(bb_ipa)) || bb_ipa == 0u)' in src
-    print("  PASS: clean-room, zero LUN5/UFS, read-only sysctl, bb_ipa=0 default & NX789J constants verified")
+    # D3-4 invariant: ipa_pdp_proto_input must NOT double-increment packets_in/bytes_in
+    assert "ifnet_stat_increment_in(interface, 1," not in src, "duplicate RX stats increment in ipa_pdp_proto_input"
+    print("  PASS: clean-room, zero LUN5/UFS, read-only sysctl, bb_ipa=0 default, 1x RX stats & NX789J constants verified")
 
 
 def run_asan_ubsan_tests() -> None:
@@ -1140,7 +1521,7 @@ def run_asan_ubsan_tests() -> None:
         harness.write_text(C_HARNESS, encoding="utf-8", newline="\n")
         exe = td_p / "test_ipa_v55"
         cmd = [
-            clang, "-std=c11", "-O1", "-g",
+            clang, "-std=c11", "-O1", "-g", "-pthread",
             "-Wall", "-Wextra", "-Wformat=2", "-Werror", "-Wframe-larger-than=2048",
             "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
             "-DHAKIOS_IPA_HOST_TEST",
