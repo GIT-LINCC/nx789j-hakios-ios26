@@ -431,15 +431,14 @@ def main() -> int:
             print("[5a] Running /var write/read/fsync/delete regression check...", flush=True)
             var_cmd = (
                 "F=/private/var/tmp/bbm1_var_smoke.bin; "
-                "rm -f \"$F\"; "
+                "rm -f \"$F\" \"${F}.2\"; "
                 "dd if=/dev/urandom of=\"$F\" bs=4096 count=16 2>/dev/null && "
                 "sync && "
-                "SZ=$(wc -c < \"$F\" | tr -d ' ') && "
-                "H1=$(cksum \"$F\" | awk '{print $1\":\"$2}') && "
                 "cp \"$F\" \"${F}.2\" && sync && "
-                "H2=$(cksum \"${F}.2\" | awk '{print $1\":\"$2}') && "
+                "cmp -s \"$F\" \"${F}.2\" && "
+                "SZ=$(wc -c < \"$F\" | tr -d ' ') && "
                 "rm -f \"$F\" \"${F}.2\" && "
-                "echo \"VAR_WRITE_OK sz=$SZ h1=$H1 h2=$H2\""
+                "echo \"VAR_WRITE_OK sz=$SZ\""
             )
             rc_var, out_var = hot_run(c, var_cmd, timeout_s=20.0)
             print(f"  [/var smoke rc={rc_var}] {out_var.strip()}", flush=True)
