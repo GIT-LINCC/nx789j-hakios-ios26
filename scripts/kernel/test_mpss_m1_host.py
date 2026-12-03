@@ -89,6 +89,8 @@ C_HARNESS = r"""
 
 #include "hakios_nx789j_tftp.h"
 
+extern uint32_t hakios_tftp_err_drop_cnt(void);
+
 /* Include M1 pure-logic implementation directly under HAKIOS_MODEM_M1_HOST_TEST */
 #include "hakios_nx789j_modem.c"
 
@@ -458,6 +460,7 @@ struct tftp_test_env {
 	uint64_t                clock_ms;
 	uint32_t                eagain_countdown; /* fail next N sends with EAGAIN */
 	bool                    eagain_pattern_alt;
+	int                     permanent_send_err; /* non-zero -> return permanent errno */
 	uint32_t                tx_attempt;
 	struct cap_pkt          tx[CAP_MAX];
 	uint32_t                tx_cnt;
@@ -471,6 +474,9 @@ env_tftp_send(void *ctx, uint32_t local_port, uint32_t dst_node, uint32_t dst_po
 {
 	struct tftp_test_env *e = (struct tftp_test_env *)ctx;
 	e->tx_attempt++;
+	if (e->permanent_send_err != 0) {
+		return e->permanent_send_err;
+	}
 	if (e->eagain_countdown > 0U) {
 		e->eagain_countdown--;
 		return EAGAIN;
@@ -840,6 +846,53 @@ test_tftp_server(void)
 		hakios_tftp_rx(srv, 0x4020U, 0U, 5311U, rq, rql);
 		assert(env->tx_cnt == 1U && be16(env->tx[0].data) == HAKIOS_TFTP_OP_ERROR &&
 		    be16(env->tx[0].data + 2U) == HAKIOS_TFTP_ERR_ACCESS);
+	}
+
+	/* 3i. Audit P2 D3-6: >8 concurrent TFTP ERROR under EAGAIN -> err_tx_cnt not inflated, err_drop_cnt exact */
+	{
+		hakios_tftp_reset_sessions(srv);
+		uint32_t err_tx_base = srv->stats.err_tx_cnt;
+		uint32_t err_drop_base = hakios_tftp_err_drop_cnt();
+
+		env->tx_cnt = 0U;
+		env->eagain_countdown = 12U;
+		for (uint32_t k = 0U; k < 12U; k++) {
+			char bad_path[64];
+			snprintf(bad_path, sizeof(bad_path), "/persist/d36_overflow_%u.bin", k);
+			rql = build_rq(rq, HAKIOS_TFTP_OP_RRQ, bad_path, NULL, 0U);
+			hakios_tftp_rx(srv, 0x4020U, 0U, 5400U + k, rq, rql);
+		}
+		/* Exact 8 queued in pending_errs[8], 4 dropped -> err_tx_cnt += 8 (NOT 12!), err_drop_cnt += 4 */
+		assert(env->tx_cnt == 0U);
+		assert(hakios_tftp_has_pending(srv));
+		assert(srv->stats.err_tx_cnt == err_tx_base + HAKIOS_TFTP_PENDING_ERRS);
+		assert(hakios_tftp_err_drop_cnt() == err_drop_base + 4U);
+
+		/* Drain all 8 queued ERROR packets -> delivered without double-counting err_tx_cnt */
+		assert(!hakios_tftp_poll(srv));
+		assert(env->tx_cnt == HAKIOS_TFTP_PENDING_ERRS);
+		for (uint32_t k = 0U; k < HAKIOS_TFTP_PENDING_ERRS; k++) {
+			assert(be16(env->tx[k].data) == HAKIOS_TFTP_OP_ERROR &&
+			    be16(env->tx[k].data + 2U) == HAKIOS_TFTP_ERR_NOT_FOUND);
+		}
+		assert(srv->stats.err_tx_cnt == err_tx_base + HAKIOS_TFTP_PENDING_ERRS);
+		assert(hakios_tftp_err_drop_cnt() == err_drop_base + 4U);
+
+		/* Permanent transport error (EIO) increments err_drop_cnt without inflating err_tx_cnt */
+		env->permanent_send_err = EIO;
+		rql = build_rq(rq, HAKIOS_TFTP_OP_RRQ, "/persist/d36_perm_err.bin", NULL, 0U);
+		hakios_tftp_rx(srv, 0x4020U, 0U, 5499U, rq, rql);
+		env->permanent_send_err = 0;
+		assert(env->tx_cnt == HAKIOS_TFTP_PENDING_ERRS);
+		assert(srv->stats.err_tx_cnt == err_tx_base + HAKIOS_TFTP_PENDING_ERRS);
+		assert(hakios_tftp_err_drop_cnt() == err_drop_base + 5U);
+
+		/* Normal immediate send (rc==0) increments err_tx_cnt by 1 and leaves err_drop_cnt unchanged */
+		rql = build_rq(rq, HAKIOS_TFTP_OP_RRQ, "/persist/d36_ok_err.bin", NULL, 0U);
+		hakios_tftp_rx(srv, 0x4020U, 0U, 5500U, rq, rql);
+		assert(env->tx_cnt == HAKIOS_TFTP_PENDING_ERRS + 1U);
+		assert(srv->stats.err_tx_cnt == err_tx_base + HAKIOS_TFTP_PENDING_ERRS + 1U);
+		assert(hakios_tftp_err_drop_cnt() == err_drop_base + 5U);
 	}
 
 	hakios_tftp_fini(srv);
@@ -1313,9 +1366,10 @@ def check_static_invariants() -> None:
     assert "ctx->efs_ready && hakios_bb_efs_ready()" in modem_code, "bb_dms_online must require live EFS RAM shadow!"
     assert "hakios_bb_bridge_start()" in modem_code, "hakios_nx789j_modem_init must start M3 bridge before launchd!"
 
-    # 2. TFTP strictly whitelists modem_b / modem_a for FAT16 reads
+    # 2. TFTP strictly whitelists modem_b / modem_a for FAT16 reads & D3-6 error-drop accounting
     assert 'strcmp(part, "modem_b") != 0 && strcmp(part, "modem_a") != 0' in tftp_c_txt
     assert "HAKIOS_TFTP_MAX_BLKSIZE         7168U" in tftp_h_txt
+    assert "hakios_tftp_err_drop_cnt" in tftp_c_txt and "g_tftp_err_drop_cnt++" in tftp_c_txt
 
     # 3. mpss_probe=0 remains zero-overhead default; mode 5 routes cleanly; EFS verify called in live thread context (never inside lockless quiesce after redwood_ufs_quiesce)
     assert 'if (!PE_parse_boot_argn("mpss_probe", &mode, sizeof(mode)) || mode == 0)' in modem_c_txt

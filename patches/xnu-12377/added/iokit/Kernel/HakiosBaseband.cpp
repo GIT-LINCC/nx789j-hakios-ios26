@@ -238,14 +238,16 @@ struct hakios_bb_runtime {
 	AppleBasebandPCIInterface    *svc_ifaces[HAKIOS_BB_CH_COUNT];
 	AppleBasebandPCIMAVPDPManager *svc_pdp_mgr;
 	AppleIPAppender              *svc_appender;
+};
 
-	/* Lock-protected protocol scratch buffers (keeps all stack frames <= 512 B) */
-	uint8_t                       host_scratch[2][HAKIOS_BB_FRAME_MAX];
-	uint8_t                       modem_scratch[HAKIOS_BB_FRAME_MAX];
-	uint8_t                       revoke_bufs[16][64];
-	uint32_t                      revoke_lens[16];
-	uint8_t                       revoke_chs[16];
-	struct hakios_bb_sahara_out   sahara_out;
+/* Caller-owned transient staging buffers allocated strictly outside g_bb->lock (D2-5). */
+struct bb_qmux_host_stage {
+	uint8_t host[2][HAKIOS_BB_FRAME_MAX];
+	uint8_t modem[HAKIOS_BB_FRAME_MAX];
+};
+
+struct bb_qmux_rx_stage {
+	uint8_t host[2][HAKIOS_BB_FRAME_MAX];
 };
 
 /* Pure POD globals (zero static C++ constructors/destructors). */
@@ -300,35 +302,55 @@ bb_reply_async(const IOExternalMethodArguments *args, IOReturn res,
 	(void)HakiosBBAsyncHelper::deliver(ref, res, vals, count);
 }
 
-/* ---- Channel ring buffer helpers (caller holds g_bb->lock) ---- */
+/* ---- Channel ring buffer helpers (D2-5: ZERO IOMallocData while holding g_bb->lock) ---- */
 
-static void
-bb_ch_push_locked(uint32_t ch_idx, const uint8_t *data, uint32_t len)
+static bool
+bb_ch_push_owned_locked(uint32_t ch_idx, uint8_t *buf, uint32_t len)
 {
-	if (g_bb == nullptr || ch_idx >= (uint32_t)HAKIOS_BB_CH_COUNT || data == nullptr || len == 0U ||
+	if (g_bb == nullptr || ch_idx >= (uint32_t)HAKIOS_BB_CH_COUNT || buf == nullptr || len == 0U ||
 	    len > HAKIOS_BB_IO_FRAME_MAX) {
-		return;
+		return false;
 	}
 	bb_channel_queue *ch = &g_bb->ch[ch_idx];
 	if (ch->count >= HAKIOS_BB_CH_QUEUE_CAP) {
 		ch->frames_dropped++;
-		return;
+		return false;
 	}
-	uint8_t *copy = static_cast<uint8_t *>(IOMallocData(len));
-	if (copy == nullptr) {
-		ch->frames_dropped++;
-		return;
-	}
-	memcpy(copy, data, len);
 	uint32_t tail = (ch->head + ch->count) % HAKIOS_BB_CH_QUEUE_CAP;
 	ch->frames[tail].len = len;
-	ch->frames[tail].data = copy;
+	ch->frames[tail].data = buf;
 	ch->count++;
 	ch->frames_out++;
 
 	IOLockWakeup(g_bb->lock, ch, false);
 	if (ch->reads_waiting > 0U && g_bb->complete_call != nullptr) {
 		thread_call_enter(g_bb->complete_call);
+	}
+	return true;
+}
+
+static void
+bb_ch_push_unlocked(uint32_t ch_idx, const uint8_t *data, uint32_t len)
+{
+	if (g_bb == nullptr || g_bb->lock == nullptr || ch_idx >= (uint32_t)HAKIOS_BB_CH_COUNT ||
+	    data == nullptr || len == 0U || len > HAKIOS_BB_IO_FRAME_MAX) {
+		return;
+	}
+	uint8_t *copy = static_cast<uint8_t *>(IOMallocData(len));
+	if (copy == nullptr) {
+		IOLockLock(g_bb->lock);
+		g_bb->ch[ch_idx].frames_dropped++;
+		IOLockUnlock(g_bb->lock);
+		return;
+	}
+	memcpy(copy, data, len);
+
+	IOLockLock(g_bb->lock);
+	bool pushed = bb_ch_push_owned_locked(ch_idx, copy, len);
+	IOLockUnlock(g_bb->lock);
+
+	if (!pushed) {
+		IOFreeData(copy, len);
 	}
 }
 
@@ -366,23 +388,17 @@ bb_ch_flush_locked(uint32_t ch_idx)
 	}
 }
 
-static void
-bb_queue_tx_locked(uint32_t local_port, uint32_t dst_node, uint32_t dst_port,
-    const uint8_t *sdu, uint32_t len)
+static bool
+bb_queue_tx_owned_locked(uint32_t local_port, uint32_t dst_node, uint32_t dst_port,
+    uint8_t *buf, uint32_t len)
 {
-	if (g_bb == nullptr || sdu == nullptr || len == 0U || len > HAKIOS_BB_IO_FRAME_MAX) {
-		return;
+	if (g_bb == nullptr || buf == nullptr || len == 0U || len > HAKIOS_BB_IO_FRAME_MAX) {
+		return false;
 	}
 	if (g_bb->tx_count >= HAKIOS_BB_TX_QUEUE_CAP) {
 		g_bb->tx_dropped++;
-		return;
+		return false;
 	}
-	uint8_t *copy = static_cast<uint8_t *>(IOMallocData(len));
-	if (copy == nullptr) {
-		g_bb->tx_dropped++;
-		return;
-	}
-	memcpy(copy, sdu, len);
 	uint32_t tail = (g_bb->tx_head + g_bb->tx_count) % HAKIOS_BB_TX_QUEUE_CAP;
 	g_bb->txq[tail].local_port = local_port;
 	g_bb->txq[tail].dst_node = dst_node;
@@ -390,8 +406,9 @@ bb_queue_tx_locked(uint32_t local_port, uint32_t dst_node, uint32_t dst_port,
 	g_bb->txq[tail].len = len;
 	g_bb->txq[tail].retries = 0U;
 	g_bb->txq[tail].deadline_abstime = 0ULL;
-	g_bb->txq[tail].data = copy;
+	g_bb->txq[tail].data = buf;
 	g_bb->tx_count++;
+	return true;
 }
 
 static uint32_t
@@ -583,57 +600,125 @@ struct bb_write_outcome {
 	uint8_t                  uim_session;
 };
 
-/* ---- Host channel write dispatcher (returns post-unlock actions) ---- */
+/* ---- Host channel write dispatcher (D2-5: runs unlocked; all IOMallocData outside g_bb->lock) ---- */
 
-static bb_write_outcome
-bb_host_write_locked(uint32_t ch_idx, const uint8_t *data, uint32_t len)
+static IOReturn
+bb_host_write_dispatch(uint32_t ch_idx, const uint8_t *data, uint32_t len, bb_write_outcome *out)
 {
-	bb_write_outcome out = { HAKIOS_BB_EXEC_INVALID, nullptr, nullptr, 0U, 0U };
-	g_bb->ch[ch_idx].frames_in++;
+	*out = { HAKIOS_BB_EXEC_INVALID, nullptr, nullptr, 0U, 0U };
 
 	if (ch_idx == (uint32_t)HAKIOS_BB_CH_QMUX1 || ch_idx == (uint32_t)HAKIOS_BB_CH_QMUX2) {
+		bb_qmux_host_stage *stage = static_cast<bb_qmux_host_stage *>(IOMallocData(sizeof(*stage)));
+		if (stage == nullptr) {
+			return kIOReturnNoMemory;
+		}
 		uint32_t qch = (ch_idx == (uint32_t)HAKIOS_BB_CH_QMUX2) ? 1U : 0U;
+
+		IOLockLock(g_bb->lock);
+		g_bb->ch[ch_idx].frames_in++;
 		struct hakios_bb_qmux_result r = hakios_bb_qmux_from_host(&g_bb->qmux, qch,
 		    data, len,
-		    g_bb->host_scratch[0], g_bb->host_scratch[1], HAKIOS_BB_FRAME_MAX,
-		    g_bb->modem_scratch, HAKIOS_BB_FRAME_MAX);
+		    stage->host[0], stage->host[1], HAKIOS_BB_FRAME_MAX,
+		    stage->modem, HAKIOS_BB_FRAME_MAX);
+		if (r.uim_prov_fired != 0U && g_bb->uim_prov_cb != nullptr) {
+			out->uim_cb = g_bb->uim_prov_cb;
+			out->uim_ctx = g_bb->uim_prov_ctx;
+			out->uim_slot = r.uim_prov_slot;
+			out->uim_session = r.uim_prov_session;
+		}
+		IOLockUnlock(g_bb->lock);
+
+		uint8_t *hbufs[2] = { nullptr, nullptr };
+		uint32_t hlens[2] = { 0U, 0U };
+		uint32_t hchs[2] = { 0U, 0U };
+		uint32_t nhost = 0U;
+		uint8_t *mbuf = nullptr;
+		bool want_modem = false;
+
 		if (r.action == HAKIOS_BB_ACT_TO_HOST) {
 			for (uint32_t i = 0U; i < r.host_count && i < 2U; i++) {
-				if (r.host_len[i] > 0U) {
-					bb_ch_push_locked(bb_qmux_to_ch(r.host_ch[i]),
-					    g_bb->host_scratch[i], r.host_len[i]);
+				if (r.host_len[i] > 0U && r.host_len[i] <= HAKIOS_BB_FRAME_MAX) {
+					hchs[nhost] = bb_qmux_to_ch(r.host_ch[i]);
+					hlens[nhost] = r.host_len[i];
+					hbufs[nhost] = static_cast<uint8_t *>(IOMallocData(hlens[nhost]));
+					if (hbufs[nhost] != nullptr) {
+						memcpy(hbufs[nhost], stage->host[i], hlens[nhost]);
+					}
+					nhost++;
 				}
 			}
-		} else if (r.action == HAKIOS_BB_ACT_TO_MODEM && r.modem_len > 0U) {
-			bb_queue_tx_locked(r.local_port, r.node, r.port,
-			    g_bb->modem_scratch, r.modem_len);
+		} else if (r.action == HAKIOS_BB_ACT_TO_MODEM &&
+		    r.modem_len > 0U && r.modem_len <= HAKIOS_BB_FRAME_MAX) {
+			want_modem = true;
+			mbuf = static_cast<uint8_t *>(IOMallocData(r.modem_len));
+			if (mbuf != nullptr) {
+				memcpy(mbuf, stage->modem, r.modem_len);
+			}
 		}
-		if (r.uim_prov_fired != 0U && g_bb->uim_prov_cb != nullptr) {
-			out.uim_cb = g_bb->uim_prov_cb;
-			out.uim_ctx = g_bb->uim_prov_ctx;
-			out.uim_slot = r.uim_prov_slot;
-			out.uim_session = r.uim_prov_session;
+		IOFreeData(stage, sizeof(*stage));
+
+		if (nhost > 0U || want_modem) {
+			IOLockLock(g_bb->lock);
+			for (uint32_t i = 0U; i < nhost; i++) {
+				if (hbufs[i] == nullptr) {
+					if (hchs[i] < (uint32_t)HAKIOS_BB_CH_COUNT) {
+						g_bb->ch[hchs[i]].frames_dropped++;
+					}
+					continue;
+				}
+				if (bb_ch_push_owned_locked(hchs[i], hbufs[i], hlens[i])) {
+					hbufs[i] = nullptr;
+				}
+			}
+			if (want_modem) {
+				if (mbuf == nullptr) {
+					g_bb->tx_dropped++;
+				} else if (bb_queue_tx_owned_locked(r.local_port, r.node, r.port,
+				    mbuf, r.modem_len)) {
+					mbuf = nullptr;
+				}
+			}
+			IOLockUnlock(g_bb->lock);
+
+			for (uint32_t i = 0U; i < nhost; i++) {
+				if (hbufs[i] != nullptr) {
+					IOFreeData(hbufs[i], hlens[i]);
+				}
+			}
+			if (mbuf != nullptr) {
+				IOFreeData(mbuf, r.modem_len);
+			}
 		}
-		return out;
+		return kIOReturnSuccess;
 	}
 
 	if (ch_idx == (uint32_t)HAKIOS_BB_CH_SAHARA) {
+		struct hakios_bb_sahara_out sahara_out;
+		memset(&sahara_out, 0, sizeof(sahara_out));
+
+		IOLockLock(g_bb->lock);
+		g_bb->ch[ch_idx].frames_in++;
 		int32_t prev_stage = g_bb->sahara.bootstage;
-		(void)hakios_bb_sahara_rx(&g_bb->sahara, data, len, &g_bb->sahara_out);
-		for (uint32_t i = 0U; i < g_bb->sahara_out.count; i++) {
-			if (g_bb->sahara_out.len[i] > 0U) {
-				bb_ch_push_locked(HAKIOS_BB_CH_SAHARA,
-				    g_bb->sahara_out.pkt[i], g_bb->sahara_out.len[i]);
-			}
-		}
+		(void)hakios_bb_sahara_rx(&g_bb->sahara, data, len, &sahara_out);
 		if (!g_bb->fake_boot && g_bb->sahara.bootstage != prev_stage) {
 			g_bb->bootstage = g_bb->sahara.bootstage;
-			out.new_stage = g_bb->bootstage;
+			out->new_stage = g_bb->bootstage;
 		}
-		return out;
+		IOLockUnlock(g_bb->lock);
+
+		for (uint32_t i = 0U; i < sahara_out.count && i < HAKIOS_BB_SAHARA_MAX_OUT; i++) {
+			if (sahara_out.len[i] > 0U) {
+				bb_ch_push_unlocked(HAKIOS_BB_CH_SAHARA,
+				    sahara_out.pkt[i], sahara_out.len[i]);
+			}
+		}
+		return kIOReturnSuccess;
 	}
 
-	return out;
+	IOLockLock(g_bb->lock);
+	g_bb->ch[ch_idx].frames_in++;
+	IOLockUnlock(g_bb->lock);
+	return kIOReturnSuccess;
 }
 
 } /* anonymous namespace */
@@ -1017,11 +1102,13 @@ AppleBasebandPCIUserClient::handleWrite(IOExternalMethodArguments *args)
 		return kIOReturnBadArgument;
 	}
 
-	IOLockLock(g_bb->lock);
-	bb_write_outcome out = bb_host_write_locked(fChannel, copy, len);
-	IOLockUnlock(g_bb->lock);
+	bb_write_outcome out;
+	IOReturn wr_rc = bb_host_write_dispatch(fChannel, copy, len, &out);
 
 	IOFreeData(copy, len);
+	if (wr_rc != kIOReturnSuccess) {
+		return wr_rc;
+	}
 	if (out.new_stage >= HAKIOS_BB_EXEC_PBL) {
 		bb_publish_bootstage(out.new_stage, true);
 	}
@@ -1176,6 +1263,8 @@ AppleBasebandPCIUserClient::externalMethod(uint32_t selector, IOExternalMethodAr
 	case 0U: { /* open(flags) */
 		bool ok = false;
 		int32_t new_stage = HAKIOS_BB_EXEC_INVALID;
+		struct hakios_bb_sahara_out sahara_out;
+		memset(&sahara_out, 0, sizeof(sahara_out));
 
 		IOLockLock(g_bb->lock);
 		bb_channel_queue *ch = &g_bb->ch[fChannel];
@@ -1187,13 +1276,7 @@ AppleBasebandPCIUserClient::externalMethod(uint32_t selector, IOExternalMethodAr
 			    (g_bb->pbl_image_sent || g_bb->sahara.phase == HAKIOS_BB_SAHARA_IDLE)) {
 				g_bb->pbl_image_sent = false;
 				bb_ch_flush_locked(HAKIOS_BB_CH_SAHARA);
-				hakios_bb_sahara_start(&g_bb->sahara, &g_bb->sahara_out);
-				for (uint32_t i = 0U; i < g_bb->sahara_out.count; i++) {
-					if (g_bb->sahara_out.len[i] > 0U) {
-						bb_ch_push_locked(HAKIOS_BB_CH_SAHARA,
-						    g_bb->sahara_out.pkt[i], g_bb->sahara_out.len[i]);
-					}
-				}
+				hakios_bb_sahara_start(&g_bb->sahara, &sahara_out);
 				if (g_bb->bootstage != g_bb->sahara.bootstage) {
 					g_bb->bootstage = g_bb->sahara.bootstage;
 					new_stage = g_bb->bootstage;
@@ -1202,6 +1285,12 @@ AppleBasebandPCIUserClient::externalMethod(uint32_t selector, IOExternalMethodAr
 		}
 		IOLockUnlock(g_bb->lock);
 
+		for (uint32_t i = 0U; i < sahara_out.count && i < HAKIOS_BB_SAHARA_MAX_OUT; i++) {
+			if (sahara_out.len[i] > 0U) {
+				bb_ch_push_unlocked(HAKIOS_BB_CH_SAHARA,
+				    sahara_out.pkt[i], sahara_out.len[i]);
+			}
+		}
 		if (new_stage >= HAKIOS_BB_EXEC_PBL) {
 			bb_publish_bootstage(new_stage, true);
 		}
@@ -1866,14 +1955,57 @@ hakios_bb_bridge_server_del(uint32_t service, uint32_t node, uint32_t port)
 	if (g_bb == nullptr || g_bb->lock == nullptr) {
 		return;
 	}
-	IOLockLock(g_bb->lock);
-	uint32_t n = hakios_bb_qmux_server_del(&g_bb->qmux, service, node, port,
-	    g_bb->revoke_bufs, g_bb->revoke_lens, g_bb->revoke_chs, 16U);
-	for (uint32_t i = 0U; i < n; i++) {
-		bb_ch_push_locked(bb_qmux_to_ch(g_bb->revoke_chs[i]),
-		    g_bb->revoke_bufs[i], g_bb->revoke_lens[i]);
+	uint8_t revoke_bufs[16][64];
+	uint32_t revoke_lens[16];
+	uint8_t revoke_chs[16];
+	uint8_t *ptrs[16];
+
+	/* D3-5 + D2-5: drain ALL matching clients in 16-entry batches, allocating outside g_bb->lock. */
+	const uint32_t max_rounds = (HAKIOS_BB_MAX_CLIENTS + 15U) / 16U + 1U;
+	for (uint32_t round = 0U; round < max_rounds; round++) {
+		IOLockLock(g_bb->lock);
+		uint32_t n = hakios_bb_qmux_server_del(&g_bb->qmux, service, node, port,
+		    revoke_bufs, revoke_lens, revoke_chs, 16U);
+		IOLockUnlock(g_bb->lock);
+
+		if (n == 0U) {
+			break;
+		}
+		for (uint32_t i = 0U; i < n; i++) {
+			ptrs[i] = nullptr;
+			if (revoke_lens[i] > 0U && revoke_lens[i] <= 64U) {
+				ptrs[i] = static_cast<uint8_t *>(IOMallocData(revoke_lens[i]));
+				if (ptrs[i] != nullptr) {
+					memcpy(ptrs[i], revoke_bufs[i], revoke_lens[i]);
+				}
+			}
+		}
+
+		IOLockLock(g_bb->lock);
+		for (uint32_t i = 0U; i < n; i++) {
+			uint32_t ch_idx = bb_qmux_to_ch(revoke_chs[i]);
+			if (ptrs[i] == nullptr) {
+				if (ch_idx < (uint32_t)HAKIOS_BB_CH_COUNT) {
+					g_bb->ch[ch_idx].frames_dropped++;
+				}
+				continue;
+			}
+			if (bb_ch_push_owned_locked(ch_idx, ptrs[i], revoke_lens[i])) {
+				ptrs[i] = nullptr;
+			}
+		}
+		IOLockUnlock(g_bb->lock);
+
+		for (uint32_t i = 0U; i < n; i++) {
+			if (ptrs[i] != nullptr) {
+				IOFreeData(ptrs[i], revoke_lens[i]);
+				ptrs[i] = nullptr;
+			}
+		}
+		if (n < 16U) {
+			break;
+		}
 	}
-	IOLockUnlock(g_bb->lock);
 }
 
 extern "C" int
@@ -1887,19 +2019,62 @@ hakios_bb_bridge_qrtr_rx(uint32_t dst_port, uint32_t src_node, uint32_t /*src_po
 	if (g_bb == nullptr || g_bb->lock == nullptr || sdu == nullptr) {
 		return 1;
 	}
+	bb_qmux_rx_stage *stage = static_cast<bb_qmux_rx_stage *>(IOMallocData(sizeof(*stage)));
+	if (stage == nullptr) {
+		IOLockLock(g_bb->lock);
+		g_bb->ch[HAKIOS_BB_CH_QMUX1].frames_dropped++;
+		IOLockUnlock(g_bb->lock);
+		return 1;
+	}
+
 	IOLockLock(g_bb->lock);
 	struct hakios_bb_qmux_result r = hakios_bb_qmux_from_modem(&g_bb->qmux,
 	    dst_port, src_node, static_cast<const uint8_t *>(sdu), len,
-	    g_bb->host_scratch[0], g_bb->host_scratch[1], HAKIOS_BB_FRAME_MAX);
+	    stage->host[0], stage->host[1], HAKIOS_BB_FRAME_MAX);
+	IOLockUnlock(g_bb->lock);
+
+	uint8_t *hbufs[2] = { nullptr, nullptr };
+	uint32_t hlens[2] = { 0U, 0U };
+	uint32_t hchs[2] = { 0U, 0U };
+	uint32_t nhost = 0U;
+
 	if (r.action == HAKIOS_BB_ACT_TO_HOST) {
 		for (uint32_t i = 0U; i < r.host_count && i < 2U; i++) {
-			if (r.host_len[i] > 0U && r.host_ch[i] < HAKIOS_BB_QMUX_CHANNELS) {
-				bb_ch_push_locked(bb_qmux_to_ch(r.host_ch[i]),
-				    g_bb->host_scratch[i], r.host_len[i]);
+			if (r.host_len[i] > 0U && r.host_len[i] <= HAKIOS_BB_FRAME_MAX &&
+			    r.host_ch[i] < HAKIOS_BB_QMUX_CHANNELS) {
+				hchs[nhost] = bb_qmux_to_ch(r.host_ch[i]);
+				hlens[nhost] = r.host_len[i];
+				hbufs[nhost] = static_cast<uint8_t *>(IOMallocData(hlens[nhost]));
+				if (hbufs[nhost] != nullptr) {
+					memcpy(hbufs[nhost], stage->host[i], hlens[nhost]);
+				}
+				nhost++;
 			}
 		}
 	}
-	IOLockUnlock(g_bb->lock);
+	IOFreeData(stage, sizeof(*stage));
+
+	if (nhost > 0U) {
+		IOLockLock(g_bb->lock);
+		for (uint32_t i = 0U; i < nhost; i++) {
+			if (hbufs[i] == nullptr) {
+				if (hchs[i] < (uint32_t)HAKIOS_BB_CH_COUNT) {
+					g_bb->ch[hchs[i]].frames_dropped++;
+				}
+				continue;
+			}
+			if (bb_ch_push_owned_locked(hchs[i], hbufs[i], hlens[i])) {
+				hbufs[i] = nullptr;
+			}
+		}
+		IOLockUnlock(g_bb->lock);
+
+		for (uint32_t i = 0U; i < nhost; i++) {
+			if (hbufs[i] != nullptr) {
+				IOFreeData(hbufs[i], hlens[i]);
+			}
+		}
+	}
 	return 1;
 }
 
@@ -2018,12 +2193,13 @@ hakios_bb_bridge_ssr_notify(void)
 
 	IOLockLock(g_bb->lock);
 	(void)hakios_bb_qmux_ssr_reset(&g_bb->qmux, sync_bufs, sync_lens);
+	IOLockUnlock(g_bb->lock);
+
 	for (uint32_t ch = 0U; ch < HAKIOS_BB_QMUX_CHANNELS; ch++) {
 		if (sync_lens[ch] > 0U) {
-			bb_ch_push_locked(bb_qmux_to_ch((uint8_t)ch), sync_bufs[ch], sync_lens[ch]);
+			bb_ch_push_unlocked(bb_qmux_to_ch((uint8_t)ch), sync_bufs[ch], sync_lens[ch]);
 		}
 	}
-	IOLockUnlock(g_bb->lock);
 
 	for (uint32_t ch = 0U; ch < HAKIOS_BB_QMUX_CHANNELS; ch++) {
 		uint32_t idx = bb_qmux_to_ch((uint8_t)ch);
@@ -2051,17 +2227,22 @@ hakios_bb_bridge_set_sim_identity(const uint8_t *iccid_bcd10, const uint8_t *ims
 	if (g_bb == nullptr || g_bb->lock == nullptr) {
 		return;
 	}
+	uint8_t act_buf[128];
+	uint32_t act_len = 0U;
+	uint8_t act_ch = 0U;
+
 	IOLockLock(g_bb->lock);
 	hakios_bb_qmux_set_sim_identity(&g_bb->qmux, iccid_bcd10, imsi_bcd8);
 	if (g_bb->qmux.act_registered != 0U) {
-		uint32_t l = hakios_bb_qmux_build_activation_ind(&g_bb->qmux,
-		    g_bb->host_scratch[0], HAKIOS_BB_FRAME_MAX);
-		if (l > 0U) {
-			bb_ch_push_locked(bb_qmux_to_ch(g_bb->qmux.act_channel),
-			    g_bb->host_scratch[0], l);
-		}
+		act_len = hakios_bb_qmux_build_activation_ind(&g_bb->qmux,
+		    act_buf, (uint32_t)sizeof(act_buf));
+		act_ch = g_bb->qmux.act_channel;
 	}
 	IOLockUnlock(g_bb->lock);
+
+	if (act_len > 0U) {
+		bb_ch_push_unlocked(bb_qmux_to_ch(act_ch), act_buf, act_len);
+	}
 }
 
 extern "C" void

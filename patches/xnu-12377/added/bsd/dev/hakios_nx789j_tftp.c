@@ -672,6 +672,16 @@ tftp_session_release(struct hakios_tftp_session *s)
 	memset(s, 0, sizeof(*s));
 }
 
+/* D3-6: Count ERROR packets dropped when pending_errs[8] is full or send fails permanently. */
+static uint32_t g_tftp_err_drop_cnt = 0U;
+
+uint32_t hakios_tftp_err_drop_cnt(void);
+uint32_t
+hakios_tftp_err_drop_cnt(void)
+{
+	return g_tftp_err_drop_cnt;
+}
+
 static void
 tftp_queue_error(struct hakios_tftp_server *srv, uint32_t local_port,
     uint32_t node, uint32_t port, uint16_t code, const char *msg)
@@ -692,12 +702,17 @@ tftp_queue_error(struct hakios_tftp_server *srv, uint32_t local_port,
 	pkt[4U + mlen] = '\0';
 	plen = (uint32_t)(5U + mlen);
 
-	srv->stats.err_tx_cnt++;
 	if (srv->ops.send == NULL) {
+		g_tftp_err_drop_cnt++;
 		return;
 	}
 	rc = srv->ops.send(srv->ops.ctx, local_port, node, port, pkt, plen);
+	if (rc == 0) {
+		srv->stats.err_tx_cnt++;
+		return;
+	}
 	if (rc != EAGAIN) {
+		g_tftp_err_drop_cnt++;
 		return;
 	}
 	srv->stats.requeue_cnt++;
@@ -709,9 +724,13 @@ tftp_queue_error(struct hakios_tftp_server *srv, uint32_t local_port,
 			srv->pending_errs[i].port = port;
 			srv->pending_errs[i].len = plen;
 			memcpy(srv->pending_errs[i].pkt, pkt, plen);
+			srv->stats.err_tx_cnt++;
 			return;
 		}
 	}
+	g_tftp_err_drop_cnt++;
+	tftp_logf(srv, "mpss-tftp: pending_errs full -> dropped ERROR(%u) (err_drop_cnt=%u)\n",
+	    (unsigned)code, g_tftp_err_drop_cnt);
 }
 
 static bool
@@ -1507,6 +1526,7 @@ hakios_tftp_init(struct hakios_tftp_server *srv, const struct hakios_tftp_ops *o
 		return;
 	}
 	memset(srv, 0, sizeof(*srv));
+	g_tftp_err_drop_cnt = 0U;
 	if (ops != NULL) {
 		srv->ops = *ops;
 	}
@@ -1735,6 +1755,7 @@ hakios_tftp_poll(struct hakios_tftp_server *srv)
 			break;
 		} else {
 			pe->used = false;
+			g_tftp_err_drop_cnt++;
 		}
 	}
 

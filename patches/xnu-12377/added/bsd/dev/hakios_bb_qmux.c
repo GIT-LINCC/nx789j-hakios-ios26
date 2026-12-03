@@ -1367,15 +1367,21 @@ hakios_bb_qmux_server_del(struct hakios_bb_qmux *q, uint32_t service,
 	if (qmux_server_find(q, service) != NULL) {
 		return 0U;
 	}
-	/* No server remains for this non-local service: revoke active host clients. */
+	/* No server remains for this non-local service: revoke active host clients.
+	 * D3-5: When a bounded revoke buffer is supplied, only free clients whose
+	 * CTL_REVOKE_CLIENT_ID IND fits in this batch so repeated calls drain 100%
+	 * of active clients (up to HAKIOS_BB_MAX_CLIENTS) without silent truncation. */
+	bool want_revokes = (revoke_bufs != NULL && revoke_lens != NULL &&
+	    revoke_chs != NULL && max_revokes > 0U);
 	for (uint32_t i = 0U; i < HAKIOS_BB_MAX_CLIENTS; i++) {
 		struct hakios_bb_qmi_client *c = &q->clients[i];
 		if (c->used != 0U && c->local_only == 0U && c->service == service) {
 			uint8_t ch = c->channel;
 			uint8_t cid = c->cid;
-			qmux_client_free(q, i);
-			if (ch < HAKIOS_BB_QMUX_CHANNELS && revoke_bufs != NULL &&
-			    revoke_lens != NULL && revoke_chs != NULL && emitted < max_revokes) {
+			if (want_revokes && ch < HAKIOS_BB_QMUX_CHANNELS) {
+				if (emitted >= max_revokes) {
+					break;
+				}
 				uint32_t rlen = hakios_bb_qmux_build_ctl_revoke_ind(
 				    (uint8_t)service, cid, revoke_bufs[emitted], 64U);
 				if (rlen > 0U) {
@@ -1384,6 +1390,7 @@ hakios_bb_qmux_server_del(struct hakios_bb_qmux *q, uint32_t service,
 					emitted++;
 				}
 			}
+			qmux_client_free(q, i);
 		}
 	}
 	return emitted;

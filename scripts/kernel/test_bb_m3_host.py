@@ -1260,6 +1260,120 @@ test_audit_p1_regressions(void)
 	printf("  [PASS] Suite I: Audit P1 D3-1 (WDS 0x00c7<->0x0028 + SSR) + D2-3 (64-bit len) + D2-2 (EAGAIN FIFO+cap)\n");
 }
 
+static void
+test_audit_p2_d3_5_batched_revoke(void)
+{
+	struct hakios_bb_qmux q;
+	hakios_bb_qmux_init(&q);
+	assert(hakios_bb_qmux_server_new(&q, HAKIOS_BB_SVC_WDS, 0x00010001U, 0U, 201U));
+	assert(hakios_bb_qmux_server_new(&q, HAKIOS_BB_SVC_DMS, 0x00010001U, 0U, 202U));
+	assert(hakios_bb_qmux_server_new(&q, HAKIOS_BB_SVC_NAS, 0x00010001U, 0U, 203U));
+
+	/* 1. Allocate 40 WDS clients across BOTH QMUX channels (20 on ch0 + 20 on ch1) + 5 DMS control clients */
+	uint8_t h0[256], h1[256], m0[256], req[64], tlv[8];
+	uint8_t wds_cids[2][20];
+	uint32_t wds_cnt[2] = { 0U, 0U };
+	for (uint32_t i = 0U; i < 40U; i++) {
+		uint32_t ch = i & 1U;
+		uint8_t svc = HAKIOS_BB_SVC_WDS;
+		uint32_t tl = put_tlv(tlv, 0x01U, &svc, 1U);
+		uint32_t rl = mk_ctl_frame(req, (uint8_t)(1U + i), HAKIOS_BB_CTL_GET_CLIENT_ID, tlv, (uint16_t)tl);
+		struct hakios_bb_qmux_result r = hakios_bb_qmux_from_host(&q, ch, req, rl, h0, h1, sizeof(h0), m0, sizeof(m0));
+		assert(r.action == HAKIOS_BB_ACT_TO_HOST && r.host_count == 1U);
+		assert(r.service == HAKIOS_BB_SVC_WDS && r.cid != 0U);
+		wds_cids[ch][wds_cnt[ch]++] = r.cid;
+	}
+	assert(wds_cnt[0] == 20U && wds_cnt[1] == 20U);
+
+	for (uint32_t i = 0U; i < 5U; i++) {
+		uint8_t svc = HAKIOS_BB_SVC_DMS;
+		uint32_t tl = put_tlv(tlv, 0x01U, &svc, 1U);
+		uint32_t rl = mk_ctl_frame(req, (uint8_t)(60U + i), HAKIOS_BB_CTL_GET_CLIENT_ID, tlv, (uint16_t)tl);
+		struct hakios_bb_qmux_result r = hakios_bb_qmux_from_host(&q, 0U, req, rl, h0, h1, sizeof(h0), m0, sizeof(m0));
+		assert(r.action == HAKIOS_BB_ACT_TO_HOST && r.service == HAKIOS_BB_SVC_DMS && r.cid != 0U);
+	}
+
+	/* Drain WDS offline in exact 16-slot batches (same pattern as hakios_bb_bridge_server_del): 16 + 16 + 8 + 0 = 40 */
+	uint8_t rbufs[16][64];
+	uint32_t rlens[16];
+	uint8_t rchs[16];
+	bool seen[2][256];
+	memset(seen, 0, sizeof(seen));
+	uint32_t total = 0U;
+	uint32_t batches[4] = { 0U, 0U, 0U, 0U };
+	for (uint32_t round = 0U; round < 4U; round++) {
+		uint32_t n = hakios_bb_qmux_server_del(&q, HAKIOS_BB_SVC_WDS, 0U, 201U, rbufs, rlens, rchs, 16U);
+		batches[round] = n;
+		for (uint32_t i = 0U; i < n; i++) {
+			assert(rlens[i] >= 17U && rchs[i] < 2U);
+			assert(rbufs[i][4] == 0x00U && rbufs[i][6] == HAKIOS_BB_CTL_FLAG_IND);
+			assert(rd16(rbufs[i] + 8U) == HAKIOS_BB_CTL_REVOKE_CLIENT_ID);
+			/* TLV 0x01 payload: [service, cid] at offset 12 + 3 = 15 */
+			uint8_t rsvc = rbufs[i][15];
+			uint8_t rcid = rbufs[i][16];
+			assert(rsvc == HAKIOS_BB_SVC_WDS);
+			assert(!seen[rchs[i]][rcid]); /* zero duplicates */
+			seen[rchs[i]][rcid] = true;
+			total++;
+		}
+	}
+	assert(batches[0] == 16U && batches[1] == 16U && batches[2] == 8U && batches[3] == 0U);
+	assert(total == 40U);
+	for (uint32_t ch = 0U; ch < 2U; ch++) {
+		for (uint32_t k = 0U; k < 20U; k++) {
+			assert(seen[ch][wds_cids[ch][k]]); /* zero missed CIDs */
+		}
+	}
+	uint32_t drained = 0U;
+	while (hakios_bb_qmux_next_release(&q) != 0U) {
+		drained++;
+	}
+	assert(drained == 40U);
+
+	/* Verify all 5 DMS control clients remain untouched */
+	uint32_t dms_alive = 0U;
+	for (uint32_t i = 0U; i < HAKIOS_BB_MAX_CLIENTS; i++) {
+		if (q.clients[i].used != 0U) {
+			assert(q.clients[i].service == HAKIOS_BB_SVC_DMS);
+			dms_alive++;
+		}
+	}
+	assert(dms_alive == 5U);
+
+	/* 2. Exact multiple-of-16 case: 64 NAS clients -> 16 + 16 + 16 + 16 + 0 = 64 revokes */
+	for (uint32_t i = 0U; i < 64U; i++) {
+		uint8_t svc = HAKIOS_BB_SVC_NAS;
+		uint32_t tl = put_tlv(tlv, 0x01U, &svc, 1U);
+		uint32_t rl = mk_ctl_frame(req, (uint8_t)(100U + i), HAKIOS_BB_CTL_GET_CLIENT_ID, tlv, (uint16_t)tl);
+		struct hakios_bb_qmux_result r = hakios_bb_qmux_from_host(&q, i & 1U, req, rl, h0, h1, sizeof(h0), m0, sizeof(m0));
+		assert(r.action == HAKIOS_BB_ACT_TO_HOST && r.service == HAKIOS_BB_SVC_NAS && r.cid != 0U);
+	}
+	uint32_t nas_total = 0U;
+	for (uint32_t round = 0U; round < 5U; round++) {
+		uint32_t n = hakios_bb_qmux_server_del(&q, HAKIOS_BB_SVC_NAS, 0U, 203U, rbufs, rlens, rchs, 16U);
+		if (round < 4U) {
+			assert(n == 16U);
+		} else {
+			assert(n == 0U);
+		}
+		nas_total += n;
+	}
+	assert(nas_total == 64U);
+	drained = 0U;
+	while (hakios_bb_qmux_next_release(&q) != 0U) {
+		drained++;
+	}
+	assert(drained == 64U);
+
+	/* 3. NULL revoke buffer (silent cleanup) still frees all remaining DMS clients in one pass */
+	assert(hakios_bb_qmux_server_del(&q, HAKIOS_BB_SVC_DMS, 0U, 202U, NULL, NULL, NULL, 0U) == 0U);
+	for (uint32_t i = 0U; i < HAKIOS_BB_MAX_CLIENTS; i++) {
+		assert(q.clients[i].used == 0U);
+	}
+
+	printf("  [PASS] Suite J: Audit P2 D3-5 batched server_del revoke (40=16+16+8+0, 64=4x16+0, zero drop/dup)\n");
+}
+
 int
 main(void)
 {
@@ -1272,6 +1386,7 @@ main(void)
 	test_wds_ipa_pdp_linkage();
 	test_m6_voice_and_nas_call_signaling();
 	test_audit_p1_regressions();
+	test_audit_p2_d3_5_batched_revoke();
 	printf("ALL_BB_M3_HOST_TESTS_PASS\n");
 	return 0;
 }
@@ -1364,7 +1479,35 @@ def check_static_invariants() -> None:
         "D2-4 violation: sendAsyncResult64 deliver() must occur strictly outside fLock!"
     )
 
-    print("  PASS: M3 safety, privacy, bb=1 gate, /baseband DT, 18 channels, 21 IPAppender selectors & D2-2/2-3/2-4 verified")
+    # Audit P2 invariants in HakiosBaseband.cpp:
+    # D2-5: ZERO IOMallocData() calls while holding g_bb->lock anywhere in HakiosBaseband.cpp
+    cpp_code = strip_comments(cpp_txt)
+    assert "bb_ch_push_locked(" not in cpp_code, "D2-5: legacy lock-allocating bb_ch_push_locked must be removed"
+    assert "bb_queue_tx_locked(" not in cpp_code, "D2-5: legacy lock-allocating bb_queue_tx_locked must be removed"
+    assert "bb_ch_push_owned_locked(" in cpp_code and "bb_queue_tx_owned_locked(" in cpp_code
+    assert "bb_ch_push_unlocked(" in cpp_code
+    lock_held = False
+    for lineno, ln in enumerate(cpp_code.splitlines(), 1):
+        if "IOLockLock(g_bb->lock)" in ln:
+            lock_held = True
+        if lock_held and "IOMallocData(" in ln:
+            raise AssertionError(f"D2-5 violation: IOMallocData() called while holding g_bb->lock at line {lineno}: {ln.strip()}")
+        if "IOLockUnlock(g_bb->lock)" in ln:
+            lock_held = False
+    assert not lock_held, "D2-5 parser sanity: unmatched IOLockLock(g_bb->lock)"
+    # D3-5: hakios_bb_bridge_server_del must loop in batches draining all clients
+    sdel_m = re.search(
+        r"hakios_bb_bridge_server_del\(.*?\n(.*?)^extern \"C\" int\nhakios_bb_bridge_qrtr_rx",
+        cpp_code,
+        flags=re.S | re.M,
+    )
+    assert sdel_m is not None, "hakios_bb_bridge_server_del body not found"
+    sdel_body = sdel_m.group(1)
+    assert "for (" in sdel_body and "hakios_bb_qmux_server_del(" in sdel_body and "if (n == 0U)" in sdel_body, (
+        "D3-5 violation: hakios_bb_bridge_server_del must loop calling hakios_bb_qmux_server_del until drained!"
+    )
+
+    print("  PASS: M3 safety, privacy, bb=1 gate, /baseband DT, 18 channels, 21 IPAppender selectors & D2-2/2-3/2-4/2-5/3-5 verified")
 
 
 def run_asan_ubsan_tests() -> None:
