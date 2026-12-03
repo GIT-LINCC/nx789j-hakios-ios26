@@ -288,6 +288,7 @@ redwood_input_init(void)
 
 		redwood_rtc_init();            /* Step 24/22/27 read-only Stage 1 hardware probe (periph_probe=0 to disable) */
 	}
+	redwood_rm_fan_init();                 /* Step 27B: NX789J active cooling fan (default OFF at boot, 0 hw writes) */
 	{
 		extern void nx789j_iris_init(void);
 

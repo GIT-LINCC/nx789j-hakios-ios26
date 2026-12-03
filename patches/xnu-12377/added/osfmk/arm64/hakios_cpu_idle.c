@@ -2,10 +2,237 @@
  * For the dada CPU governor (bsd/dev/hakios_dada_cpu.c), which cannot see a processor from BSD: how long each CPU
  * has been idle, from the scheduler's own bookkeeping (recount: every idle entry and exit is stamped), and which
  * cluster a CPU is in (MPIDR Aff2: dada's two prime cores are cluster 1, the rest cluster 0).
+ *
+ * Wave-3: single-pset Oryon 6+2 heterogeneous Prime-aware idle CPU selection (zero multi-pset lock risk;
+ * runtime-toggleable via sysctl hw.nx789j_prime_bias: 0=off, 1=smart balanced, 2=gaming).
  */
 #include <kern/processor.h>
 #include <kern/recount.h>
 #include <machine/machine_routines.h>
+#include <os/atomic_private.h>
+
+/* ---- Pure Oryon Prime-aware idle CPU selection (host-testable, lock-free, FP_ARITH=0) ---------- */
+
+static inline int
+hakios_lsb_first64(uint64_t mask)
+{
+	return mask != 0ULL ? __builtin_ctzll(mask) : -1;
+}
+
+static inline int
+hakios_lsb_next64(uint64_t mask, int prev)
+{
+	if (mask == 0ULL) {
+		return -1;
+	}
+	if (prev >= 0 && prev < 63) {
+		uint64_t above = mask & (~0ULL << (unsigned)(prev + 1));
+		if (above != 0ULL) {
+			return __builtin_ctzll(above);
+		}
+	}
+	return __builtin_ctzll(mask);
+}
+
+/*
+ * Classify a non-RT thread priority into a target Oryon cluster preference:
+ *   +1 = prefer Prime cluster (Aff2 != 0, 4.09 GHz)
+ *   -1 = prefer Perf cluster  (Aff2 == 0, 384 MHz..3.53 GHz; keeps Prime in deep PSCI C4)
+ *    0 = neutral (stock lsb_first)
+ *
+ * Priority bands on XNU iOS 26:
+ *   BG=4, UT=20, DEFAULT=31, USER_INITIATED=37, USER_INTERACTIVE=46/47,
+ *   KERNEL=81..95 (periodic housekeeping timers), RT>=97.
+ */
+static inline int
+hakios_prime_tier_for_pri(int pri, int mode)
+{
+	if (mode == 1) {
+		if (pri >= 37 && pri < 80) {
+			return 1;
+		}
+		if (pri <= 31 || (pri >= 80 && pri < 97)) {
+			return -1;
+		}
+		return 0;
+	}
+	if (mode == 2) {
+		if (pri >= 31 && pri < 80) {
+			return 1;
+		}
+		if (pri <= 20 || (pri >= 80 && pri < 97)) {
+			return -1;
+		}
+		return 0;
+	}
+	return 0;
+}
+
+/*
+ * Decide whether to override an idle last_processor hint to avoid pinning foreground/game
+ * threads on Perf cores when Prime is idle, or waking Prime for background/kernel timers
+ * when Perf is idle. Never overrides if hint is already in the desired tier (preserves L1/L2).
+ */
+static inline bool
+hakios_should_override_idle_hint_pure(int hint_cpu, uint64_t idle_map, uint64_t prime_mask,
+    int pri, int mode)
+{
+	int tier;
+	bool hint_is_prime;
+
+	if (mode == 0 || prime_mask == 0ULL || idle_map == 0ULL || hint_cpu < 0 || hint_cpu >= 64) {
+		return false;
+	}
+	tier = hakios_prime_tier_for_pri(pri, mode);
+	if (tier == 0) {
+		return false;
+	}
+	hint_is_prime = ((prime_mask >> (unsigned)hint_cpu) & 1ULL) != 0ULL;
+	if (tier > 0 && !hint_is_prime && (idle_map & prime_mask) != 0ULL) {
+		return true;
+	}
+	if (tier < 0 && hint_is_prime && (idle_map & ~prime_mask) != 0ULL) {
+		return true;
+	}
+	return false;
+}
+
+/*
+ * Pick an idle CPU from idle_map (which is already masked by pset->recommended_bitmask).
+ * High-QoS threads round-robin across idle Prime cores via *rr_cursor; low/housekeeping threads
+ * pack onto lowest Perf CPUs; both seamlessly spill to any idle CPU when their preferred tier is busy.
+ */
+static inline int
+hakios_pick_idle_cpu_pure(uint64_t idle_map, uint64_t prime_mask, int pri, int mode, int *rr_cursor)
+{
+	int tier, chosen;
+
+	if (idle_map == 0ULL) {
+		return -1;
+	}
+	if (mode != 0 && prime_mask != 0ULL) {
+		tier = hakios_prime_tier_for_pri(pri, mode);
+		if (tier > 0) {
+			uint64_t prime_idle = idle_map & prime_mask;
+			if (prime_idle != 0ULL) {
+				int prev = rr_cursor != NULL ? *rr_cursor : -1;
+				chosen = hakios_lsb_next64(prime_idle, prev);
+				if (rr_cursor != NULL && chosen >= 0) {
+					*rr_cursor = chosen;
+				}
+				return chosen;
+			}
+		} else if (tier < 0) {
+			uint64_t perf_idle = idle_map & ~prime_mask;
+			if (perf_idle != 0ULL) {
+				return hakios_lsb_first64(perf_idle);
+			}
+		}
+	}
+	return hakios_lsb_first64(idle_map);
+}
+
+/* ---- End pure Oryon Prime-aware idle CPU selection --------------------------------------------- */
+
+static uint32_t hakios_prime_mask_inited;
+static uint64_t hakios_prime_mask_cached;
+static int      hakios_prime_bias_mode = 1;     /* 0=off, 1=smart balanced (default), 2=gaming */
+static uint64_t hakios_sched_to_prime;
+static uint64_t hakios_sched_to_perf;
+static uint64_t hakios_sched_hint_migr;
+
+uint64_t hakios_prime_cpu_mask(void);
+uint64_t
+hakios_prime_cpu_mask(void)
+{
+	if (os_atomic_load(&hakios_prime_mask_inited, acquire) != 0u) {
+		return hakios_prime_mask_cached;
+	}
+	const ml_topology_info_t *topology = ml_get_topology_info();
+	if (topology == NULL || topology->num_cpus == 0u) {
+		return 0ULL;
+	}
+	uint64_t pmask = 0ULL, emask = 0ULL;
+	unsigned n = topology->num_cpus < 64u ? topology->num_cpus : 64u;
+	for (unsigned i = 0; i < n; i++) {
+		if (((topology->cpus[i].phys_id >> 16) & 0xffu) != 0u) {
+			pmask |= 1ULL << i;
+		} else {
+			emask |= 1ULL << i;
+		}
+	}
+	/* Only enable heterogeneous biasing when BOTH Perf (Aff2==0) and Prime (Aff2!=0) clusters exist. */
+	if (emask == 0ULL) {
+		pmask = 0ULL;
+	}
+	hakios_prime_mask_cached = pmask;
+	os_atomic_store(&hakios_prime_mask_inited, 1u, release);
+	return pmask;
+}
+
+int hakios_prime_bias_get(void);
+int
+hakios_prime_bias_get(void)
+{
+	return os_atomic_load(&hakios_prime_bias_mode, relaxed);
+}
+
+void hakios_prime_bias_set(int mode);
+void
+hakios_prime_bias_set(int mode)
+{
+	if (mode < 0 || mode > 2) {
+		return;
+	}
+	os_atomic_store(&hakios_prime_bias_mode, mode, release);
+}
+
+void hakios_prime_sched_stats(uint64_t *to_prime, uint64_t *to_perf, uint64_t *hint_migr);
+void
+hakios_prime_sched_stats(uint64_t *to_prime, uint64_t *to_perf, uint64_t *hint_migr)
+{
+	if (to_prime != NULL) {
+		*to_prime = os_atomic_load(&hakios_sched_to_prime, relaxed);
+	}
+	if (to_perf != NULL) {
+		*to_perf = os_atomic_load(&hakios_sched_to_perf, relaxed);
+	}
+	if (hint_migr != NULL) {
+		*hint_migr = os_atomic_load(&hakios_sched_hint_migr, relaxed);
+	}
+}
+
+bool hakios_should_override_idle_hint(int hint_cpu, uint64_t idle_map, int pri);
+bool
+hakios_should_override_idle_hint(int hint_cpu, uint64_t idle_map, int pri)
+{
+	int mode = os_atomic_load(&hakios_prime_bias_mode, relaxed);
+	uint64_t pmask = hakios_prime_cpu_mask();
+	bool ov = hakios_should_override_idle_hint_pure(hint_cpu, idle_map, pmask, pri, mode);
+
+	if (ov) {
+		os_atomic_inc(&hakios_sched_hint_migr, relaxed);
+	}
+	return ov;
+}
+
+int hakios_pick_idle_cpu(uint64_t idle_map, int pri, int *rr_cursor);
+int
+hakios_pick_idle_cpu(uint64_t idle_map, int pri, int *rr_cursor)
+{
+	int mode = os_atomic_load(&hakios_prime_bias_mode, relaxed);
+	uint64_t pmask = hakios_prime_cpu_mask();
+	int chosen = hakios_pick_idle_cpu_pure(idle_map, pmask, pri, mode, rr_cursor);
+
+	if (chosen >= 0 && mode != 0 && pmask != 0ULL) {
+		if (((pmask >> (unsigned)chosen) & 1ULL) != 0ULL) {
+			os_atomic_inc(&hakios_sched_to_prime, relaxed);
+		} else {
+			os_atomic_inc(&hakios_sched_to_perf, relaxed);
+		}
+	}
+	return chosen;
+}
 
 uint64_t hakios_cpu_idle_mach(int cpu);
 uint64_t

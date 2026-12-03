@@ -60,6 +60,7 @@ extern void redwood_adsp_quiesce(void);
 extern void redwood_ddr_quiesce(void);
 extern void redwood_haptic_quiesce(void);
 extern void redwood_torch_quiesce(void);
+extern void redwood_rm_fan_quiesce(void);
 extern void redwood_camera_quiesce(void);
 extern void redwood_mic_quiesce(void);
 extern void hakios_dada_audio_quiesce(void);
@@ -549,6 +550,7 @@ loader_return(void)
 	redwood_ddr_quiesce();          /* and the vote for the memory's bandwidth taken away */
 	redwood_haptic_quiesce();       /* the vibration motor's chip back into reset, if it was let out */
 	redwood_torch_quiesce();        /* the flashlight off, if it was lit */
+	redwood_rm_fan_quiesce();       /* the cooling fan off, if it was spinning */
 	redwood_camera_quiesce();       /* the camera powered down, if it was powered up */
 	redwood_mic_quiesce();          /* (what the microphones' path did, said again: it happens in the log's middle) */
 	hakios_dada_audio_quiesce();    /* WCD9395 micbias/TX quiesce if dadamic=2/3 was active */
@@ -607,6 +609,7 @@ loader_return_for(bool poweroff)
 		redwood_wifi_stop();
 		redwood_adsp_stop();
 		redwood_torch_quiesce();
+		redwood_rm_fan_quiesce();
 		if (poweroff) {
 			/* Blank boot fb & put OLED in 0x28+0x10 before redwood_adreno_stop_for() stops GPU without re-lighting panel. */
 			MiniIOMobileFramebufferPowerOff();
@@ -635,6 +638,7 @@ loader_return_for(bool poweroff)
 		redwood_ddr_quiesce();
 		redwood_haptic_quiesce();
 		redwood_torch_quiesce();
+		redwood_rm_fan_quiesce();
 		redwood_camera_quiesce();
 		redwood_mic_quiesce();
 		hakios_dada_audio_quiesce();

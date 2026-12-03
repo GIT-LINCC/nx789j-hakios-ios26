@@ -1,0 +1,49 @@
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -5182,7 +5182,16 @@
+ 					 * that needn't be avoided, don't continue running on the same core.
+ 					 */
+ 					if (!(bit_test(processor->processor_set->perfcontrol_cpu_migration_bitmask, processor->cpu_id) && non_avoided_idle_map != 0)) {
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++						extern bool hakios_should_override_idle_hint(int hint_cpu, uint64_t idle_map, int pri);
++						if (!(thread->sched_pri < BASEPRI_RTQUEUES &&
++						    hakios_should_override_idle_hint(processor->cpu_id,
++						    non_avoided_idle_map != 0 ? non_avoided_idle_map : idle_map, thread->sched_pri))) {
++							return processor;
++						}
++#else
+ 						return processor;
++#endif
+ 					}
+ 				}
+ 				processor = PROCESSOR_NULL;
+@@ -5286,7 +5295,12 @@
+ 		/*
+ 		 * Fall back to any remaining idle cores if none of the preferred ones and non-avoided ones are available.
+ 		 */
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++		extern int hakios_pick_idle_cpu(uint64_t idle_map, int pri, int *rr_cursor);
++		cpuid = hakios_pick_idle_cpu(idle_map, thread->sched_pri, &pset->cpu_preferred_last_chosen);
++#else
+ 		cpuid = lsb_first(idle_map);
++#endif
+ 		if (cpuid >= 0) {
+ 			processor = processor_array[cpuid];
+ 			return processor;
+diff --git a/osfmk/vm/vm_object.c b/osfmk/vm/vm_object.c
+--- a/osfmk/vm/vm_object.c
++++ b/osfmk/vm/vm_object.c
+@@ -6928,7 +6928,12 @@
+ #else /* !XNU_TARGET_OS_OSX */
+ unsigned int preheat_max_bytes = MAX_UPL_TRANSFER_BYTES;
+ #endif /* !XNU_TARGET_OS_OSX */
++#if !XNU_TARGET_OS_OSX && defined(ARM64_BOARD_CONFIG_BCM2837)
++/* Align initial 16 KiB-page fault preheat with APFS 64 KiB compressed chunks (halves cold pagein round-trips). */
++unsigned int preheat_min_bytes = (1024 * 64);
++#else
+ unsigned int preheat_min_bytes = (1024 * 32);
++#endif
+ 
+ 
+ __private_extern__ void

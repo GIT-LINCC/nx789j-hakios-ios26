@@ -478,6 +478,7 @@ static uint32_t domains;
 static volatile int      g_cpu_profile;            /* 0=balanced(2.4G), 1=perf(3.07/3.53G), 2=gaming(3.53/4.09G) */
 static volatile uint32_t g_cpu_max_khz_override;   /* 0=profile default, else explicit Perf cap in kHz */
 static volatile uint32_t g_prime_max_khz_override; /* 0=profile default, else explicit Prime cap in kHz */
+static volatile bool     g_prime_bias_explicit;    /* false=auto-couple with profile, true=explicit sysctl */
 static volatile uint32_t g_cpu_cfg_gen;
 static volatile int32_t  g_soc_temp_dc = -2730;    /* hottest SoC TSENS in deci-C, -2730 until ready */
 static volatile int32_t  g_gpu_temp_dc = -2730;
@@ -560,6 +561,46 @@ dada_cpu_level_for_max_khz(const uint32_t *khz, uint32_t levels, uint32_t hw_sus
 		top--;
 	}
 	return top;
+}
+
+/*
+ * Wave-3 adaptive governor sleep cadence: stay at 160 ms (6.25 Hz) while screen is off AND
+ * the system is genuinely idle (<25% busiest CPU and <10% GPU), but snap immediately back to
+ * 20 ms when background compute/compile/download/benchmark traffic arrives so dark-screen
+ * workloads never suffer 160 ms DVFS ramp lag.
+ */
+static inline uint32_t
+dada_gov_sleep_ms(bool dark_sleep, uint32_t dark_ticks, uint32_t max_cpu_busy, uint32_t gpu_busy)
+{
+	if (!dark_sleep || dark_ticks < 10u) {
+		return 20u;
+	}
+	if (max_cpu_busy >= 250u || gpu_busy >= 100u) {
+		return 20u;
+	}
+	return 160u;
+}
+
+/*
+ * Wave-3 profile-aware touch/foreground boost floor: profile 0 keeps exact legacy base_boost_khz
+ * (2.22 GHz), while Perf (1) and Gaming (2) raise the Prime cluster boost floor so Oryon Prime
+ * cores jump into their high-IPC band without thermal-cap violation (caller still clamps to cap[d]).
+ */
+static inline uint32_t
+dada_cpu_effective_boost_khz(int profile, uint32_t base_boost_khz, uint32_t domain)
+{
+	if (base_boost_khz == 0u) {
+		return 0u;
+	}
+	if (profile == 2) {
+		uint32_t target = (domain == 1u) ? 3513600u : 3072000u;
+		return MAX(base_boost_khz, target);
+	}
+	if (profile == 1) {
+		uint32_t target = (domain == 1u) ? 2841600u : 2572800u;
+		return MAX(base_boost_khz, target);
+	}
+	return base_boost_khz;
 }
 
 /* ---- End pure CPU profile calculation ----------------------------------------------------------- */
@@ -879,7 +920,9 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 	uint64_t idle_was[MAX_CPUS] = { 0 }, at_was, gpu_was, window;
 	uint32_t level[4], cap[4], down[4] = { 0 }, cpus = MIN(ml_get_cpu_count(), (unsigned)MAX_CPUS);
 	uint32_t gpu_mhz[16] = { 0 }, gpu_speeds = hakios_dada_gpu_speeds(gpu_mhz, 16), gpu = 9, gpu_cap = GPU_HIGH;
-	uint32_t gpu_down = 0, ticks = 0, busy_shown[4] = { 0 }, gpu_busy_shown = 0, cpu_busy_sum[MAX_CPUS] = { 0 };
+	uint32_t gpu_down = 0, ticks = 0, stat_samples = 0, busy_shown[4] = { 0 }, gpu_busy_shown = 0, cpu_busy_sum[MAX_CPUS] = { 0 };
+	uint32_t last_max_cpu_busy = 0, last_gpu_busy = 0;
+	uint64_t stat_t0 = 0;
 	int cluster[MAX_CPUS];
 	int32_t temp = INT32_MIN, gpu_temp = INT32_MIN;
 	uint32_t gpu_high = GPU_HIGH, gpu_low = GPU_LOW, boost_khz = 2227200;
@@ -964,17 +1007,19 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 	g_gov_running = true;
 	g_stat_ddr_ib = cur_ddr_ib;
 	at_was = mach_absolute_time();
+	stat_t0 = at_was;
 	gpu_was = hakios_dada_gpu_busy_us();
 	say("the governor: heat caps over %d, back under %d, halved over %d (tenths of a degree)\n", hot, cool, too_hot);
 	say("the governor: %u CPUs (clusters %d %d %d %d %d %d %d %d), %u domains, GPU %u speeds\n", cpus, cluster[0],
 	    cluster[1], cluster[2], cluster[3], cluster[4], cluster[5], cluster[6], cluster[7], domains, gpu_speeds);
 	for (;;) {
 		uint64_t now, elapsed, gpu_now;
-		uint32_t busy[4] = { 0 }, busy_sum[4] = { 0 }, gpu_busy;
+		uint32_t busy[4] = { 0 }, busy_sum[4] = { 0 }, gpu_busy, max_cpu_busy = 0;
 		extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
 		bool dark_sleep = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
+		uint32_t sleep_ms = dada_gov_sleep_ms(dark_sleep, dark_ticks, last_max_cpu_busy, last_gpu_busy);
 
-		delay_for_interval(dark_sleep && dark_ticks >= 10 ? 160u : WINDOW_MS, NSEC_PER_MSEC);
+		delay_for_interval(sleep_ms, NSEC_PER_MSEC);
 		now = mach_absolute_time();
 		elapsed = now - at_was;
 		if (elapsed < window / 2) {
@@ -987,6 +1032,9 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 
 			idle_was[c] = idle;
 			cpu_busy_sum[c] += b;
+			if (b > max_cpu_busy) {
+				max_cpu_busy = b;
+			}
 			if (cluster[c] >= 0 && (uint32_t)cluster[c] < domains) {
 				uint32_t d = (uint32_t)cluster[c];
 
@@ -996,6 +1044,7 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 				busy_sum[d] += b;
 			}
 		}
+		stat_samples++;
 		gpu_now = hakios_dada_gpu_busy_us();
 		{
 			uint64_t ns;
@@ -1003,6 +1052,8 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			absolutetime_to_nanoseconds(elapsed, &ns);
 			gpu_busy = ns ? (uint32_t)MIN((gpu_now - gpu_was) * 1000000 / ns, 1000ull) : 0;
 		}
+		last_max_cpu_busy = max_cpu_busy;
+		last_gpu_busy = gpu_busy;
 		gpu_was = gpu_now;
 		at_was = now;
 
@@ -1104,9 +1155,10 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 				want++;
 			}
 			if (boosted && boost_khz != 0) {
+				uint32_t eff_boost = dada_cpu_effective_boost_khz(g_cpu_profile, boost_khz, d);
 				uint32_t bwant = 0;
 
-				while (bwant < dom[d].top_sustained && dom[d].khz[bwant] < boost_khz) {
+				while (bwant < dom[d].top_sustained && dom[d].khz[bwant] < eff_boost) {
 					bwant++;
 				}
 				want = MAX(want, bwant);
@@ -1208,40 +1260,52 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 		g_stat_gpu_busy = gpu_busy / 10u;
 		g_stat_ddr_ib = cur_ddr_ib;
 
-		uint32_t log_every = gov_log ? (2000 / WINDOW_MS) : (panel_dark ? 150u : (10000 / WINDOW_MS));
-		if (++ticks % log_every == 0) {
-			uint32_t span_s = (log_every * WINDOW_MS) / 1000u;
-			if (span_s == 0u) {
-				span_s = 1u;
-			}
-			say("governor: cpu %u kHz (level %u/%u, busiest %u%%) prime %u kHz (level %u/%u, busiest %u%%); GPU %u MHz "
-			    "(cap %u MHz, busiest %u%%); hottest %d.%d C (sensor %u), the GPU's %d C\n", dom[0].khz[level[0]], level[0], cap[0],
-			    busy_shown[0] / 10, domains > 1 ? dom[1].khz[level[1]] : 0, domains > 1 ? level[1] : 0,
-			    domains > 1 ? cap[1] : 0, busy_shown[1] / 10, gpu_mhz[gpu], gpu_mhz[gpu_cap], gpu_busy_shown / 10,
-			    temp / 10, (temp < 0 ? -temp : temp) % 10, hot_where, gpu_temp / 10);
-			{
-				char each[96];
-				int at = 0;
+		ticks++;
+		{
+			uint64_t stat_ns = 0;
+			uint64_t log_span_ns = (uint64_t)(gov_log ? 2000u : (panel_dark ? 24000u : 10000u)) * NSEC_PER_MSEC;
 
-				for (uint32_t c = 0; c < cpus; c++) {
-					at += snprintf(each + at, sizeof(each) - (size_t)at, " %u", cpu_busy_sum[c] / log_every / 10);
-					cpu_busy_sum[c] = 0;
+			absolutetime_to_nanoseconds(now - stat_t0, &stat_ns);
+			if (stat_ns >= log_span_ns && stat_samples > 0u) {
+				uint32_t span_s = (uint32_t)((stat_ns + (NSEC_PER_SEC / 2u)) / NSEC_PER_SEC);
+				if (span_s == 0u) {
+					span_s = 1u;
 				}
-				extern void psci_smp_idle_stats(uint64_t *c4, uint64_t *cl5, uint64_t *err, int64_t *last_err) __attribute__((weak));
-				if (psci_smp_idle_stats != NULL) {
-					uint64_t c4 = 0, cl5 = 0, perr = 0; int64_t lerr = 0;
-					psci_smp_idle_stats(&c4, &cl5, &perr, &lerr);
-					say("governor: each CPU busy %% over %u s:%s | psci c4=%llu cl5=%llu err=%llu(%lld) acv=%d\n",
-					    span_s, each, c4, cl5, perr, lerr, acv_dropped ? 0 : 1);
-				} else {
-					say("governor: each CPU busy %% over %u s:%s\n", span_s, each);
+				say("governor: cpu %u kHz (level %u/%u, busiest %u%%) prime %u kHz (level %u/%u, busiest %u%%); GPU %u MHz "
+				    "(cap %u MHz, busiest %u%%); hottest %d.%d C (sensor %u), the GPU's %d C\n", dom[0].khz[level[0]], level[0], cap[0],
+				    busy_shown[0] / 10, domains > 1 ? dom[1].khz[level[1]] : 0, domains > 1 ? level[1] : 0,
+				    domains > 1 ? cap[1] : 0, busy_shown[1] / 10, gpu_mhz[gpu], gpu_mhz[gpu_cap], gpu_busy_shown / 10,
+				    temp / 10, (temp < 0 ? -temp : temp) % 10, hot_where, gpu_temp / 10);
+				{
+					char each[96];
+					int at = 0;
+
+					for (uint32_t c = 0; c < cpus; c++) {
+						uint32_t pct = cpu_busy_sum[c] / stat_samples / 10u;
+						if (pct > 100u) {
+							pct = 100u;
+						}
+						at += snprintf(each + at, sizeof(each) - (size_t)at, " %u", pct);
+						cpu_busy_sum[c] = 0;
+					}
+					extern void psci_smp_idle_stats(uint64_t *c4, uint64_t *cl5, uint64_t *err, int64_t *last_err) __attribute__((weak));
+					if (psci_smp_idle_stats != NULL) {
+						uint64_t c4 = 0, cl5 = 0, perr = 0; int64_t lerr = 0;
+						psci_smp_idle_stats(&c4, &cl5, &perr, &lerr);
+						say("governor: each CPU busy %% over %u s:%s | psci c4=%llu cl5=%llu err=%llu(%lld) acv=%d\n",
+						    span_s, each, c4, cl5, perr, lerr, acv_dropped ? 0 : 1);
+					} else {
+						say("governor: each CPU busy %% over %u s:%s\n", span_s, each);
+					}
 				}
+				if (memlat_running && memlat_readback) {
+					memlat_votes("now");
+				}
+				busy_shown[0] = busy_shown[1] = busy_shown[2] = busy_shown[3] = 0;
+				gpu_busy_shown = 0;
+				stat_samples = 0;
+				stat_t0 = now;
 			}
-			if (memlat_running && memlat_readback) {
-				memlat_votes("now");
-			}
-			busy_shown[0] = busy_shown[1] = busy_shown[2] = busy_shown[3] = 0;
-			gpu_busy_shown = 0;
 		}
 	}
 }
@@ -1260,7 +1324,11 @@ sysctl_nx789j_cpu_profile(__unused struct sysctl_oid *oidp, __unused void *arg1,
 		return EINVAL;
 	}
 	if (val != g_cpu_profile) {
+		extern void hakios_prime_bias_set(int mode) __attribute__((weak));
 		g_cpu_profile = val;
+		if (!g_prime_bias_explicit && hakios_prime_bias_set != NULL) {
+			hakios_prime_bias_set(val == 2 ? 2 : 1);
+		}
 		g_cpu_cfg_gen++;
 	}
 	return 0;
@@ -1269,6 +1337,33 @@ sysctl_nx789j_cpu_profile(__unused struct sysctl_oid *oidp, __unused void *arg1,
 SYSCTL_PROC(_hw, OID_AUTO, nx789j_cpu_profile, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     0, 0, sysctl_nx789j_cpu_profile, "I",
     "NX789J Oryon CPU DVFS profile (0=balanced 2.4G, 1=perf 3.07/3.53G, 2=gaming 3.53/4.09G)");
+
+static int
+sysctl_nx789j_prime_bias(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	extern int hakios_prime_bias_get(void) __attribute__((weak));
+	extern void hakios_prime_bias_set(int mode) __attribute__((weak));
+	int val = hakios_prime_bias_get != NULL ? hakios_prime_bias_get() : 0;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+
+	if (err != 0 || req->newptr == USER_ADDR_NULL) {
+		return err;
+	}
+	if (val < 0 || val > 2) {
+		return EINVAL;
+	}
+	if (hakios_prime_bias_set == NULL) {
+		return ENXIO;
+	}
+	g_prime_bias_explicit = true;
+	hakios_prime_bias_set(val);
+	return 0;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_prime_bias, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_prime_bias, "I",
+    "NX789J Oryon Prime-core scheduling bias (0=off, 1=smart balanced, 2=gaming)");
 
 static int
 sysctl_nx789j_cpu_max_khz(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
@@ -1323,23 +1418,33 @@ sysctl_nx789j_cpu_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
     struct sysctl_req *req)
 {
 	extern void psci_smp_idle_stats(uint64_t *c4, uint64_t *cl5, uint64_t *err, int64_t *last_err) __attribute__((weak));
-	char buf[384];
+	extern int hakios_prime_bias_get(void) __attribute__((weak));
+	extern uint64_t hakios_prime_cpu_mask(void) __attribute__((weak));
+	extern void hakios_prime_sched_stats(uint64_t *to_prime, uint64_t *to_perf, uint64_t *hint_migr) __attribute__((weak));
+	char buf[448];
 	uint64_t c4 = 0, cl5 = 0, perr = 0;
 	int64_t lerr = 0;
+	int pbias = hakios_prime_bias_get != NULL ? hakios_prime_bias_get() : 0;
+	uint64_t pmask = hakios_prime_cpu_mask != NULL ? hakios_prime_cpu_mask() : 0ULL;
+	uint64_t p2p = 0, p2e = 0, pmig = 0;
 
 	if (psci_smp_idle_stats != NULL) {
 		psci_smp_idle_stats(&c4, &cl5, &perr, &lerr);
 	}
+	if (hakios_prime_sched_stats != NULL) {
+		hakios_prime_sched_stats(&p2p, &p2e, &pmig);
+	}
 	int len = snprintf(buf, sizeof(buf),
 	    "gov=%u profile=%d perf_khz=%u/%u busy0=%u%% prime_khz=%u/%u busy1=%u%% "
 	    "gpu_mhz=%u/%u gbusy=%u%% soc_dc=%d gpu_dc=%d hot_s=%u ddr_ib=%#x "
-	    "psci_c4=%llu cl5=%llu perr=%llu(%lld)",
+	    "psci_c4=%llu cl5=%llu perr=%llu(%lld) pbias=%d pmask=%#llx p2p=%llu p2e=%llu pmig=%llu",
 	    g_gov_running ? 1u : 0u, g_cpu_profile,
 	    g_stat_perf_khz, g_stat_perf_cap_khz, g_stat_perf_busy,
 	    g_stat_prime_khz, g_stat_prime_cap_khz, g_stat_prime_busy,
 	    g_stat_gpu_mhz, g_stat_gpu_cap_mhz, g_stat_gpu_busy,
 	    (int)g_soc_temp_dc, (int)g_gpu_temp_dc, hot_where, g_stat_ddr_ib,
-	    c4, cl5, perr, lerr);
+	    c4, cl5, perr, lerr, pbias, (unsigned long long)pmask,
+	    (unsigned long long)p2p, (unsigned long long)p2e, (unsigned long long)pmig);
 	if (len < 0) {
 		return EINVAL;
 	}

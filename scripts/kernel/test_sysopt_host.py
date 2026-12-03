@@ -300,7 +300,7 @@ int main(void) {{
         cmd = [
             cc, "-std=gnu11", "-O2", "-g",
             "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
-            "-fno-omit-frame-pointer", "-Wall", "-Wextra", "-Werror",
+            "-fno-omit-frame-pointer", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
             str(src), "-o", str(exe),
         ]
         print("[3/4] Compiling ASan+UBSan harness:", " ".join(cmd), flush=True)

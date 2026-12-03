@@ -3979,6 +3979,25 @@ hakios_dada_wifi_note(const char *what)
 	say("note: %s\n", what);
 }
 
+/* ---- Pure Wi-Fi driver idle poll cadence (host-testable, FP_ARITH=0) ---------------------------- */
+static inline uint32_t
+wifi_idle_sleep_us(bool poll_custom, uint32_t poll_us, uint32_t stage, bool dark, uint32_t quiet)
+{
+	if (poll_custom || stage < 6u || quiet < 12u) {
+		return poll_us;
+	}
+	if (dark) {
+		if (quiet >= 60u) {
+			return 32000u;  /* deep dark idle (~31 Hz): 4x fewer wakeups than bright quiet */
+		}
+		if (quiet >= 18u) {
+			return 16000u;
+		}
+	}
+	return 8000u;
+}
+/* ---- End Wi-Fi driver idle poll cadence --------------------------------------------------------- */
+
 static void
 driver(void)
 {
@@ -4101,7 +4120,7 @@ driver(void)
 			}
 			extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
 			bool dark = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
-			sleep_us_now = (!poll_custom && nw_wifi_stats.stage >= 6 && quiet >= 12) ? (dark && quiet >= 18 ? 16000u : 8000u) : poll_us;
+			sleep_us_now = wifi_idle_sleep_us(poll_custom, poll_us, nw_wifi_stats.stage, dark, quiet);
 			if (sleep_us_now >= 1000) {
 				ms(sleep_us_now / 1000);
 			} else {

@@ -29,6 +29,7 @@
 #include <sys/kpi_mbuf.h>
 #include <sys/redwood_net.h>
 #include <sys/redwood_sta.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 
 #define say(...) redwood_tl("dwlan: " __VA_ARGS__)
@@ -318,6 +319,50 @@ sta_power(bool on)
 	return 0;
 }
 
+/* ---- Pure Wi-Fi scan coalescing window (host-testable, FP_ARITH=0) ------------------------------ */
+static inline uint32_t
+wlan_unjoined_scan_coalesce_ms(bool dark, uint32_t dark_override_ms)
+{
+	if (!dark) {
+		return 4500u;           /* bright screen: exact legacy 4.5 s full-scan coalescing */
+	}
+	if (dark_override_ms == 0u) {
+		return 4500u;           /* sysctl=0 restores legacy 4.5 s behavior even when dark */
+	}
+	if (dark_override_ms > 300000u) {
+		return 300000u;
+	}
+	return dark_override_ms;
+}
+/* ---- End pure Wi-Fi scan coalescing window ------------------------------------------------------ */
+
+static volatile uint32_t wlan_dark_scan_ms = 60000u;
+
+static int
+sysctl_nx789j_wifi_dark_scan_ms(__unused struct sysctl_oid *oidp, __unused void *arg1,
+    __unused int arg2, struct sysctl_req *req)
+{
+	int cur = (int)wlan_dark_scan_ms;
+	int val = cur;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+
+	if (err != 0 || req->newptr == USER_ADDR_NULL) {
+		return err;
+	}
+	if (val < 0 || val > 300000) {
+		return EINVAL;
+	}
+	wlan_dark_scan_ms = (uint32_t)val;
+	if (val != cur) {
+		say("wifi_dark_scan_ms: %d -> %d ms (0=legacy 4.5s)\n", cur, val);
+	}
+	return 0;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_wifi_dark_scan_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_wifi_dark_scan_ms, "I",
+    "NX789J screen-off unjoined Wi-Fi wildcard scan coalesce window in ms (0..300000)");
+
 static int
 sta_scan(const struct redwood_sta_scan *what)
 {
@@ -361,10 +406,20 @@ sta_scan(const struct redwood_sta_scan *what)
 			ms(80);
 			return 0;
 		}
-		/* Unjoined: coalesce rapid back-to-back channel-loop scans within 4.5 s of a full 41-channel scan. */
-		if (s.state < NW_STA_AUTH && !named && last_air_scan_ms != 0 && now - last_air_scan_ms < 4500) {
-			ms(40);
-			return 0;
+		/*
+		 * Unjoined wildcard scan coalescing: 4.5 s while screen is on (instant Wi-Fi picker updates),
+		 * relaxing to wlan_dark_scan_ms (default 60 s) when the panel is off so wifid stops firing
+		 * 38-channel active scans every ~8 s during dark idle. Named SSID probes always run immediately.
+		 */
+		if (s.state < NW_STA_AUTH && !named && last_air_scan_ms != 0) {
+			extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
+			bool dark = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
+			uint32_t win_ms = wlan_unjoined_scan_coalesce_ms(dark, wlan_dark_scan_ms);
+
+			if (now - last_air_scan_ms < win_ms) {
+				ms(40);
+				return 0;
+			}
 		}
 	}
 	ev_scan_done = 0;

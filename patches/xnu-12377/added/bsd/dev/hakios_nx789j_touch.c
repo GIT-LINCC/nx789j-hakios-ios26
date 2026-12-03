@@ -1603,6 +1603,34 @@ nx789j_touch_idle_fallback_us(bool latched)
 	return latched ? 100000u : 16000u;
 }
 
+/*
+ * Pure adaptive touch loop sleep cadence (us):
+ *   - Panel dark & no finger down: 200 ms (5 Hz) — cuts dark-screen wakeups 4x vs 50 ms.
+ *   - Active finger down or within 2 s of touch (typing/scrolling/gaming): exact poll_us (default 2 ms / 500 Hz).
+ *   - Bright idle 2..15 s (or unlatched): 6 ms (<1 frame at 120 Hz).
+ *   - Bright deep idle >15 s with TLMM edge-latch armed: 12 ms (halves bright idle polling while
+ *     hardware edge-latch still captures the first touch interrupt immediately without loss).
+ */
+static inline uint32_t
+nx789j_touch_sleep_us(uint32_t poll_us, bool panel_dark, bool contact_down,
+    bool int_latched, bool have_last_touch, uint64_t since_touch_ms)
+{
+	if (panel_dark && !contact_down) {
+		return 200000u;
+	}
+	if (contact_down) {
+		return poll_us;
+	}
+	if (!have_last_touch || since_touch_ms > 15000ULL) {
+		uint32_t target = int_latched ? 12000u : 6000u;
+		return poll_us < target ? target : poll_us;
+	}
+	if (since_touch_ms > 2000ULL) {
+		return poll_us < 6000u ? 6000u : poll_us;
+	}
+	return poll_us;
+}
+
 static void
 nx789j_touch_thread(__unused void *parameter, __unused wait_result_t result)
 {
@@ -1661,11 +1689,12 @@ nx789j_touch_thread(__unused void *parameter, __unused wait_result_t result)
 	for (;;) {
 		extern uint64_t redwood_touch_last;
 		extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
-		uint32_t sleep_now = poll_us;
+		bool panel_dark = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
+		uint32_t sleep_now;
 		uint64_t now_us;
 
-		if (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off() && !any_contact_down()) {
-			sleep_us(50000u);
+		if (panel_dark && !any_contact_down()) {
+			sleep_us(nx789j_touch_sleep_us(poll_us, true, false, int_latched, false, 0ULL));
 			continue;
 		}
 		/* Wall-clock fallback: 100 ms idle when edge-latched (16 ms unlatched), 8 ms while touching. */
@@ -1679,16 +1708,18 @@ nx789j_touch_thread(__unused void *parameter, __unused wait_result_t result)
 			    seen.bad, seen.healed_ups, seen.touches, seen.last_x, seen.last_y,
 			    gpio_get(PIN_INT) ? "hi" : "lo", reads ? reading / reads : 0);
 		}
-		if (!any_contact_down() && poll_us < 6000u) {
-			uint64_t since_ns = 0;
+		{
+			bool down = any_contact_down();
+			uint64_t since_ms = 0;
 
-			if (redwood_touch_last != 0) {
+			if (!down && redwood_touch_last != 0) {
+				uint64_t since_ns = 0;
+
 				absolutetime_to_nanoseconds(mach_absolute_time() - redwood_touch_last, &since_ns);
+				since_ms = since_ns / NSEC_PER_MSEC;
 			}
-			/* Keep 2 ms responsiveness for 2 s after any touch (typing/scrolling); 6 ms idle (<1 frame, edge-latched). */
-			if (redwood_touch_last == 0 || since_ns > 2000ULL * NSEC_PER_MSEC) {
-				sleep_now = 6000u;
-			}
+			sleep_now = nx789j_touch_sleep_us(poll_us, false, down, int_latched,
+			    redwood_touch_last != 0, since_ms);
 		}
 		sleep_us(sleep_now);
 	}

@@ -7,7 +7,10 @@
 #     MiniIOMobileFramebuffer NT scanout + RT priority, quiet Wi-Fi/touch, fast init)
 #   - sys-optimizer Wave-2 (RO APFS 0-udiv Fletcher-64, 4096 cache/omap, 256 KiB UFS data_max,
 #     6-thread Oryon decompression pool)
-#   - gpu-tuner Phase G1 kernel K1-K5 (hakios_dada_gpu.c, RedwoodGPU.cpp)
+#   - sys-optimizer Wave-3 (Oryon 6+2 single-pset Prime-aware scheduler, RedMagic fan init/quiesce,
+#     governor dark-compute snap + boost floor + telemetry fix, 120 Hz adaptive fb stale-wait,
+#     dark Wi-Fi 60s scan coalesce / 32ms idle / touch 12ms-200ms / buttons 100ms, VM 64 KiB preheat)
+#   - gpu-tuner Phase G1 kernel K1-K6 (hakios_dada_gpu.c, RedwoodGPU.cpp)
 #
 # Hard isolation invariants:
 #   - Runs strictly under /root/hakios-nx789j-sysopt/build (NEVER writes to /root/hakios-nx789j,
@@ -73,6 +76,7 @@ for req in \
   "$USBCDC_LIB" \
   "$SRC/xnu-12377-nx789j.patch" \
   "$SRC/psci-idle-cpu-sysopt.patch" \
+  "$SRC/sysopt-wave3-sched-vm.patch" \
   "$SRC/added"; do
   if [ ! -e "$req" ]; then
     echo "ERROR: Missing required input: $req" >&2
@@ -114,6 +118,7 @@ TRACKED_PATCHES=(
   bcopy-phys-copyin-preempt-t124.patch
   hid-resource-t117.patch
   psci-idle-cpu-sysopt.patch
+  sysopt-wave3-sched-vm.patch
 )
 
 PATCH_FP="$(
@@ -159,7 +164,8 @@ if [ "$NEED_BASE" -eq 1 ]; then
     jb-t114.patch \
     hfs-t117.patch \
     bcopy-phys-copyin-preempt-t124.patch \
-    psci-idle-cpu-sysopt.patch; do
+    psci-idle-cpu-sysopt.patch \
+    sysopt-wave3-sched-vm.patch; do
     echo "  Applying $pf (--fuzz=0)"
     patch -p1 --fuzz=0 -s -d "$XNU" -i "$SRC/$pf"
   done
@@ -434,7 +440,7 @@ grep -q 'CONFIG_TASK_MAX="1024"' "$OBJ/osfmk/DEVELOPMENT/Makefile"
 grep -q 'CONFIG_THREAD_MAX="3072"' "$OBJ/osfmk/DEVELOPMENT/Makefile"
 echo "  CONFIG_TASK_MAX=1024 / CONFIG_THREAD_MAX=3072 verified"
 
-echo "=== [4/7] Verifying non-vacuous FP_ARITH=0 across ALL 12 modified TUs + udiv=0 in _apfs_fletcher64 ==="
+echo "=== [4/7] Verifying non-vacuous FP_ARITH=0 across ALL 18 modified TUs + udiv=0 in _apfs_fletcher64 + fan call-sites ==="
 python3 - "$OBJ" <<'PY'
 import re
 import shutil
@@ -454,10 +460,16 @@ assert llvm_objdump, "llvm-objdump not found"
 mandatory = [
     obj_root / "osfmk/DEVELOPMENT/cpu.o",
     obj_root / "osfmk/DEVELOPMENT/psci_smp.o",
+    obj_root / "osfmk/DEVELOPMENT/hakios_cpu_idle.o",
+    obj_root / "osfmk/DEVELOPMENT/sched_prim.o",
+    obj_root / "osfmk/DEVELOPMENT/loader_return.o",
     obj_root / "bsd/DEVELOPMENT/hakios_dada_cpu.o",
     obj_root / "bsd/DEVELOPMENT/redwood_rm_fan.o",
+    obj_root / "bsd/DEVELOPMENT/redwood_input.o",
+    obj_root / "bsd/DEVELOPMENT/redwood_buttons.o",
     obj_root / "iokit/DEVELOPMENT/MiniIOMobileFramebuffer.cpo",
     obj_root / "bsd/DEVELOPMENT/hakios_dada_wifi.o",
+    obj_root / "bsd/DEVELOPMENT/hakios_dada_wlan.o",
     obj_root / "bsd/DEVELOPMENT/redwood_apple80211.o",
     obj_root / "bsd/DEVELOPMENT/hakios_nx789j_touch.o",
     obj_root / "bsd/DEVELOPMENT/apfs_lib.o",
@@ -471,7 +483,7 @@ fp_re = re.compile(r"\t(fadd|fsub|fmul|fdiv|fmadd|fmsub|fnmadd|fnmsub|fsqrt|fcmp
 
 for obj in mandatory:
     assert obj.is_file(), f"Missing mandatory built object: {obj}"
-    dis = subprocess.run([llvm_objdump, "-d", str(obj)], capture_output=True, text=True, check=True).stdout
+    dis = subprocess.run([llvm_objdump, "-d", "-r", str(obj)], capture_output=True, text=True, check=True).stdout
     insns = [ln for ln in dis.splitlines() if insn_re.match(ln)]
     assert len(insns) >= 50, f"Vacuous disassembly for {obj}: {len(insns)} insns"
     hits = [ln for ln in insns if fp_re.search(ln)]
@@ -489,10 +501,21 @@ for obj in mandatory:
         divs = [ln for ln in finsns if re.search(r"\t(?:udiv|sdiv)\b", ln)]
         assert not divs, f"Division found in _apfs_fletcher64: {divs}"
         extra = f", _apfs_fletcher64={len(finsns)} insns udiv=0"
+    elif obj.name == "redwood_input.o":
+        assert "_redwood_rm_fan_init" in dis, "redwood_input.o missing call to _redwood_rm_fan_init"
+        extra = ", calls _redwood_rm_fan_init=OK"
+    elif obj.name == "loader_return.o":
+        cnt = dis.count("_redwood_rm_fan_quiesce")
+        assert cnt >= 3, f"loader_return.o expected >=3 _redwood_rm_fan_quiesce refs, got {cnt}"
+        extra = f", _redwood_rm_fan_quiesce refs={cnt}"
+    elif obj.name == "sched_prim.o":
+        assert "_hakios_pick_idle_cpu" in dis and "_hakios_should_override_idle_hint" in dis, \
+            "sched_prim.o missing Wave-3 Oryon Prime hooks"
+        extra = ", Wave-3 Oryon hooks=OK"
     print(f"  FP_ARITH=0 OK: {obj.relative_to(obj_root)} ({obj.stat().st_size} B, insns={len(insns)}{extra})")
 PY
 
-echo "=== [5/7] Verifying linked Wave-1 + Wave-2 + GPU-G1 symbols in mach.development.bcm2837 ==="
+echo "=== [5/7] Verifying linked Wave-1 + Wave-2 + Wave-3 + GPU-G1 symbols in mach.development.bcm2837 ==="
 NM_BIN="/opt/unixnu-linux/CommandLineTools/usr/bin/nm"
 python3 - "$NM_BIN" "$K_BUILD" <<'PY'
 import subprocess
@@ -521,6 +544,18 @@ groups = {
         "_apfs_fletcher64",
         "_apfs_checksum_ok",
         "_sysctl__kern_apfs_stats",
+    ],
+    "sysopt_wave3": [
+        "_hakios_prime_cpu_mask",
+        "_hakios_prime_bias_get",
+        "_hakios_prime_bias_set",
+        "_hakios_prime_sched_stats",
+        "_hakios_should_override_idle_hint",
+        "_hakios_pick_idle_cpu",
+        "_sysctl__hw_nx789j_prime_bias",
+        "_sysctl__hw_nx789j_wifi_dark_scan_ms",
+        "_redwood_rm_fan_quiesce",
+        "_preheat_min_bytes",
     ],
     "gpu_g1": [
         "_hakios_dada_gpu_init",
@@ -555,11 +590,12 @@ PY
 
 TEST_FAIL=0
 if [ "$SKIP_TESTS" -eq 0 ]; then
-  echo "=== [6/7] Running ALL 8 Host ASan+UBSan Suites (6 Kernel + 2 GPU T6/M3+) ==="
+  echo "=== [6/7] Running ALL 9 Host ASan+UBSan Suites (7 Kernel + 2 GPU T6/M3+) ==="
   HOST_TEST_PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
   for suite_rel in \
     scripts/kernel/test_sysopt_host.py \
     scripts/kernel/test_sysopt_wave2_host.py \
+    scripts/kernel/test_sysopt_wave3_host.py \
     scripts/kernel/test_gpu_opt_g1_host.py \
     scripts/kernel/test_gpu_boost_t130_host.py \
     scripts/kernel/test_fb_m2_t132v5_host.py \

@@ -837,7 +837,7 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 		}
 		{
 			extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
-			uint32_t pause_ms = (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off()) ? 60u : 25u;
+			uint32_t pause_ms = (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off()) ? 100u : 25u;
 			delay_for_interval(pause_ms, NSEC_PER_MSEC);
 		}
 	}

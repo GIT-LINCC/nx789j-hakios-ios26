@@ -302,6 +302,7 @@ public:
 	uint64_t        fStatWaiting;           /* how long frames waited for the GPU here */
 	struct {
 		uint32_t sid, drawn;
+		uint8_t  staleStreak;
 	}               fShown[SHOWN_SLOTS];    /* show(): the GPU submission each surface was last shown after */
 	unsigned        fShownNext;
 	uint32_t        fStatStale, fStatStaleShown; /* swaps of a surface not drawn again since shown; still not after SWAP_NEW_MS */
@@ -1288,6 +1289,29 @@ IOMobileFramebuffer::scanout(MiniIOSurface * s, const int32_t * src, const int32
 
 #include "MiniFramebufferYuv.inc"
 
+/* ---- Pure adaptive stale-surface wait budget (host-testable, FP_ARITH=0) ----------------------- */
+static inline uint32_t
+fb_stale_wait_budget_ms(uint32_t hz, uint32_t stale_streak)
+{
+	uint32_t base_ms;
+
+	if (hz >= 110u) {
+		base_ms = 12u;          /* ~1.4 frames at 120/144 Hz: catches async GPU submit without 4-frame stall */
+	} else if (hz >= 55u) {
+		base_ms = 24u;          /* ~1.4 frames at 60/90 Hz */
+	} else {
+		base_ms = 33u;          /* <=30 Hz legacy SWAP_NEW_MS */
+	}
+	if (stale_streak >= 2u) {
+		return 2u;              /* repeatedly unchanged retained layer (static wallpaper/HUD): short confirm only */
+	}
+	if (stale_streak == 1u) {
+		return base_ms / 2u;    /* second consecutive stale swap: halve wait */
+	}
+	return base_ms;
+}
+/* ---- End adaptive stale-surface wait budget ---------------------------------------------------- */
+
 /* A swap's surfaces onto the panel, once the GPU is done with them. */
 void
 IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
@@ -1303,34 +1327,51 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	 * command buffer is scheduled, and the runtime or Turnip may hand it over later): the surface's last submission is then the one
 	 * of its frame two or three swaps ago, long done, and that old picture went on the panel -- the flicker of everything that moves
 	 * (still frames are the same picture). A surface whose last submission has not changed since it was last shown is waited for, up
-	 * to SWAP_NEW_MS, to be named by a newer one; then for the GPU, as before.
+	 * to an adaptive refresh-scaled budget (fb_stale_wait_budget_ms), to be named by a newer one; then for the GPU, as before.
 	 */
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 		MiniIOSurface * s = surfaces[layer];
 		unsigned slot;
+		uint32_t curDrawn;
 
 		if (s == NULL) {
 			continue;
 		}
 		for (slot = 0; slot < SHOWN_SLOTS && fShown[slot].sid != s->sid; slot++) {
 		}
-		if (slot < SHOWN_SLOTS && fShown[slot].drawn == s->drawn && s->drawn != 0) {
-			uint64_t waited = 0;
+		curDrawn = __atomic_load_n(&s->drawn, __ATOMIC_ACQUIRE);
+		if (slot < SHOWN_SLOTS && fShown[slot].drawn == curDrawn && curDrawn != 0) {
+			uint32_t budgetMs = fb_stale_wait_budget_ms(refreshHz(), fShown[slot].staleStreak);
+			uint32_t fineSteps = budgetMs < 2u ? budgetMs * 4u : 8u;
+			uint64_t fineStepAbs = 0;
 
-			while (s->drawn == fShown[slot].drawn && waited < SWAP_NEW_MS) {
+			nanoseconds_to_absolutetime(250u * NSEC_PER_USEC, &fineStepAbs);
+			for (uint32_t step = 0; step < fineSteps && curDrawn == fShown[slot].drawn; step++) {
+				clock_delay_until(mach_absolute_time() + fineStepAbs);
+				curDrawn = __atomic_load_n(&s->drawn, __ATOMIC_ACQUIRE);
+			}
+			for (uint32_t waited = fineSteps / 4u; waited < budgetMs && curDrawn == fShown[slot].drawn; waited++) {
 				IOSleep(1);
-				waited++;
+				curDrawn = __atomic_load_n(&s->drawn, __ATOMIC_ACQUIRE);
 			}
 			fStatStale++;
-			if (s->drawn == fShown[slot].drawn) {
+			if (curDrawn == fShown[slot].drawn) {
 				fStatStaleShown++;
+				if (fShown[slot].staleStreak < 255u) {
+					fShown[slot].staleStreak++;
+				}
+			} else {
+				fShown[slot].staleStreak = 0;
 			}
+		} else if (slot < SHOWN_SLOTS) {
+			fShown[slot].staleStreak = 0;
 		}
 		if (slot == SHOWN_SLOTS) {
 			slot = fShownNext++ % SHOWN_SLOTS;
 			fShown[slot].sid = s->sid;
+			fShown[slot].staleStreak = 0;
 		}
-		fShown[slot].drawn = s->drawn;
+		fShown[slot].drawn = curDrawn;
 	}
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 		if (surfaces[layer] != NULL && !MiniIOSurfaceDrawn(surfaces[layer], SWAP_GPU_MS)) {
