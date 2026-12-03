@@ -25,11 +25,21 @@ struct nx_cam_reg16 {
 #define NX_DW9784_OIS_GYRO_VAL          0x02EEu
 #define NX_DW9784_REG_OIS_MODE          0x7012u /* 0x0001 (+1 ms) */
 #define NX_DW9784_REG_OIS_CENTER        0x7011u /* 0x0000=OIS active, 0x0001=hold lens centered (+1 ms) */
+#define NX_DW9784_REG_OIS_SUBMODE       0x7013u /* 0x8000=Still, 0x8001=Movie (+1 ms) */
+#define NX_DW9784_REG_OIS_COMMIT        0x7014u /* 0x8000=commit submode (+1 ms) */
 #define NX_DW9784_OIS_ON                0x0000u /* Factory OISDriver enableOIS */
-#define NX_DW9784_OIS_CENTER_HOLD       0x0001u /* Factory OISDriver centering hold */
-#define NX_DW9784_REG_VCM_DAC           0xD013u /* 10-bit VCM DAC code 0..1023 */
-#define NX_DW9784_INIT_CODE             400u    /* Factory actuatorDriver mechanical park code = 400 (0x0190) */
-#define NX_DW9784_HYPERFOCAL_CODE       832u    /* Empirical OV50E40+DW9784 sharp optical hyperfocal fallback (~720..1016 active band) */
+#define NX_DW9784_OIS_CENTER_HOLD       0x0001u /* Factory OISDriver centeringOn / disableOIS */
+#define NX_DW9784_OIS_STILL             0x8000u /* Factory OISDriver Still mode */
+#define NX_DW9784_OIS_MOVIE             0x8001u /* Factory OISDriver Movie mode */
+#define NX_DW9784_OIS_CAL_REG0          0x108Au /* Factory EEPROMDriverData SID 0x57ac OIS OTP cal regs */
+#define NX_DW9784_OIS_CAL_REG1          0x108Cu
+#define NX_DW9784_OIS_CAL_REG2          0x108Eu
+#define NX_DW9784_OIS_CAL_REG3          0x1090u
+#define NX_DW9784_REG_VCM_DAC           0xD013u /* 11-bit hardware AF register: logical 10-bit DAC << 1 */
+#define NX_DW9784_DATA_SHIFT            1u      /* Factory actuatorDriver SID 0x5760 dataShift = 1 */
+#define NX_DW9784_INIT_CODE             200u    /* Logical 10-bit DAC init code = 200 (0xD013 = 400 / 0x0190) */
+#define NX_DW9784_PARK_CODE             133u    /* Stock ParkLens final resting DAC = 133 (0xD013 = 266) */
+#define NX_DW9784_HYPERFOCAL_CODE       416u    /* Logical 10-bit DAC hyperfocal (~0.8m; 0xD013 = 832) */
 #define NX_OV50E40_EEPROM_ADDR7         0x50u   /* Module EEPROM (8-bit 0xA0, 16-bit reg addr) */
 #define NX_OV50E40_EEPROM_AWB_FLAG      0x000Bu /* com.zte.eeprom.ov50e40_aston.so: AWB flag + 0x000C..0x0017 + csum 0x0018 */
 #define NX_OV50E40_EEPROM_AF_FLAG       0x0019u /* com.zte.eeprom.ov50e40_aston.so: AF flag + 0x001A..0x0022 + csum 0x0023 */
@@ -37,9 +47,10 @@ struct nx_cam_reg16 {
 #define NX_OV50E40_EEPROM_AF_B_REG      0x001Cu /* EEPROMDriverData + com.zte.eeprom.ov50e40_aston.so AF code #2 */
 #define NX_OV50E40_EEPROM_PD_BASE       0x070Eu /* PDAF2D: 0x070F ver, 0x0711 w(17), 0x0713 h(13), 0x0715 L, 0x08CF R */
 #define NX_OV50E40_EEPROM_DCC_BASE      0x0A89u /* PDAF2D DCC: 0x0A89 Q, 0x0A8B w(8), 0x0A8D h(6), 0x0A8F..0x0AEE 8x6 */
-#define NX_OV50E40_EEPROM_OIS_FLAG      0x105Du /* OIS info: 0x105E..0x1101 (164 B) + csum 0x1102 */
-#define NX_DW9784_MAX_CODE              1023u
-#define NX_DW9784_SOFT_STEP             64u     /* Max DAC delta per closed-loop DSP soft-landing step */
+#define NX_OV50E40_EEPROM_OIS_FLAG      0x105Du /* OIS info: 0x105E..0x1101 (164 B; first 8 B = 4xBE16 cal) + csum 0x1102 */
+#define NX_OV50E40_EEPROM_OIS_CAL       0x105Eu /* 4xBE16 OTP words -> DW9784 0x108A/8C/8E/90 */
+#define NX_DW9784_MAX_CODE              1023u   /* Max 10-bit logical DAC (0xD013 = 2046) */
+#define NX_DW9784_SOFT_STEP             32u     /* Max logical DAC delta per soft-landing step (64 hw codes) */
 #define NX_DW9784_STEP_US               300u    /* Settling interval between soft-landing steps */
 
 /* OV50E40_ASTON mode 1: 4096x3072 RAW10 3-trio C-PHY (llp=400, fll=6250@30.00fps, 12.5MP 100% 4:3 FOV) */

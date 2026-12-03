@@ -315,7 +315,8 @@ pdaf_compute_2pd(const uint8_t *raw_pd, uint32_t width, uint32_t height, uint32_
 	float cy = 0.5f * (y0 + y1);
 	float dcc = pdaf_lookup_dcc(eep, cx, cy);
 	float sgn = (sign_scale < 0.0f) ? -1.0f : 1.0f;
-	float defocus = (float)phase * dcc * sgn;
+	/* Match stock Qualcomm PDLib polarity: negative phase = lens too far, needs +DAC toward macro. */
+	float defocus = -(float)phase * dcc * sgn;
 	if (defocus < -420.0f) defocus = -420.0f;
 	if (defocus > 420.0f) defocus = 420.0f;
 

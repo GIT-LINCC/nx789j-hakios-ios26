@@ -36,17 +36,37 @@ client_now_ns(void)
 }
 
 /*
- * Fast MIPI RAW10 -> Spectra 880 64x48 14-bit AWBBG stats extractor.
+ * Single-pass MIPI RAW10 -> Spectra 880 64x48 14-bit AWBBG + 1024-bin uniform BhistY extractor.
  * Hardware AWBBG runs post-black-level subtraction (bl=64) in 14-bit (10-bit << 4)
  * and excludes saturated Bayer quads (any channel >= 1018) into sat_cnt.
+ * Hardware IFE BHIST bins EVERY sampled quad (including >= 1018 saturated pixels!) using Stock
+ * Titan 980 YStatsWeights = (0.3125, 0.5625, 0.1250) = (5R + 9G + 2B + 8) >> 4 on black-level-
+ * normalized [0..1023] so AECXCore ShortSatPrevHighPCTLLuma/LongDarkPrevLowPCTLLuma drive ADRC.
  */
 void
-cam3ad_extract_awbbg_raw10(const uint8_t *raw, uint32_t width, uint32_t height, uint32_t stride,
-    uint32_t bayer, uint32_t black, cam3ad_bg_cell_t out_grid[CAM3AD_BG_CELLS])
+cam3ad_extract_awbbg_bhist_raw10(const uint8_t *raw, uint32_t width, uint32_t height, uint32_t stride,
+    uint32_t bayer, uint32_t black, cam3ad_bg_cell_t out_grid[CAM3AD_BG_CELLS], uint32_t *out_bhist_y)
 {
-	memset(out_grid, 0, sizeof(cam3ad_bg_cell_t) * CAM3AD_BG_CELLS);
-	if (raw == NULL || width < 128u || height < 96u || stride < (width * 5u) / 4u) {
+	if (out_grid != NULL) {
+		memset(out_grid, 0, sizeof(cam3ad_bg_cell_t) * CAM3AD_BG_CELLS);
+	}
+	if (out_bhist_y != NULL) {
+		memset(out_bhist_y, 0, sizeof(uint32_t) * CAM3AD_BHIST_BINS);
+	}
+	if (raw == NULL || (out_grid == NULL && out_bhist_y == NULL) ||
+	    width < 128u || height < 96u || stride < (width * 5u) / 4u) {
 		return;
+	}
+
+	uint16_t norm10[1024];
+	if (out_bhist_y != NULL) {
+		const uint32_t bl = (black < 1023u) ? black : 1022u;
+		const uint32_t denom = 1023u - bl;
+		const uint32_t half = denom >> 1;
+		for (uint32_t v = 0u; v < 1024u; v++) {
+			uint32_t n = (v > bl) ? (((v - bl) * 1023u + half) / denom) : 0u;
+			norm10[v] = (uint16_t)(n > 1023u ? 1023u : n);
+		}
 	}
 
 	const uint32_t rgn_w = width / CAM3AD_BG_W;
@@ -102,33 +122,54 @@ cam3ad_extract_awbbg_raw10(const uint8_t *raw, uint32_t width, uint32_t height, 
 						break;
 					}
 
-					if (r10 >= sat_thr || gr10 >= sat_thr || gb10 >= sat_thr || b10 >= sat_thr) {
-						scnt++;
-					} else {
-						uint32_t r  = (r10  > black) ? ((r10  - black) << 4) : 0u;
-						uint32_t gr = (gr10 > black) ? ((gr10 - black) << 4) : 0u;
-						uint32_t gb = (gb10 > black) ? ((gb10 - black) << 4) : 0u;
-						uint32_t b  = (b10  > black) ? ((b10  - black) << 4) : 0u;
-						rs  += r;
-						grs += gr;
-						gbs += gb;
-						bs  += b;
-						vcnt++;
+					if (out_bhist_y != NULL) {
+						uint32_t rn = norm10[r10 & 1023u];
+						uint32_t gn = ((uint32_t)norm10[gr10 & 1023u] +
+						    (uint32_t)norm10[gb10 & 1023u] + 1u) >> 1;
+						uint32_t bn = norm10[b10 & 1023u];
+						uint32_t y10 = (5u * rn + 9u * gn + 2u * bn + 8u) >> 4;
+						if (y10 > 1023u) y10 = 1023u;
+						out_bhist_y[y10] += scale;
+					}
+
+					if (out_grid != NULL) {
+						if (r10 >= sat_thr || gr10 >= sat_thr || gb10 >= sat_thr || b10 >= sat_thr) {
+							scnt++;
+						} else {
+							uint32_t r  = (r10  > black) ? ((r10  - black) << 4) : 0u;
+							uint32_t gr = (gr10 > black) ? ((gr10 - black) << 4) : 0u;
+							uint32_t gb = (gb10 > black) ? ((gb10 - black) << 4) : 0u;
+							uint32_t b  = (b10  > black) ? ((b10  - black) << 4) : 0u;
+							rs  += r;
+							grs += gr;
+							gbs += gb;
+							bs  += b;
+							vcnt++;
+						}
 					}
 				}
 			}
 
-			cam3ad_bg_cell_t *dst = &out_grid[cy * CAM3AD_BG_W + cx];
-			dst->r_sum  = rs  * scale;
-			dst->b_sum  = bs  * scale;
-			dst->gr_sum = grs * scale;
-			dst->gb_sum = gbs * scale;
-			uint32_t vc = vcnt * scale;
-			uint32_t sc = scnt * scale;
-			dst->valid_cnt = (uint16_t)(vc > 65535u ? 65535u : vc);
-			dst->sat_cnt   = (uint16_t)(sc > 65535u ? 65535u : sc);
+			if (out_grid != NULL) {
+				cam3ad_bg_cell_t *dst = &out_grid[cy * CAM3AD_BG_W + cx];
+				dst->r_sum  = rs  * scale;
+				dst->b_sum  = bs  * scale;
+				dst->gr_sum = grs * scale;
+				dst->gb_sum = gbs * scale;
+				uint32_t vc = vcnt * scale;
+				uint32_t sc = scnt * scale;
+				dst->valid_cnt = (uint16_t)(vc > 65535u ? 65535u : vc);
+				dst->sat_cnt   = (uint16_t)(sc > 65535u ? 65535u : sc);
+			}
 		}
 	}
+}
+
+void
+cam3ad_extract_awbbg_raw10(const uint8_t *raw, uint32_t width, uint32_t height, uint32_t stride,
+    uint32_t bayer, uint32_t black, cam3ad_bg_cell_t out_grid[CAM3AD_BG_CELLS])
+{
+	cam3ad_extract_awbbg_bhist_raw10(raw, width, height, stride, bayer, black, out_grid, NULL);
 }
 
 bool
@@ -321,8 +362,11 @@ cam3ad_client_connect(struct cam3ad_client *c)
 	}
 	struct timeval rtv = { .tv_sec = 0, .tv_usec = 80000 }; /* 80 ms read timeout */
 	struct timeval stv = { .tv_sec = 0, .tv_usec = 50000 }; /* 50 ms write timeout */
+	int sock_buf = 131072; /* >= sizeof(cam3ad_step_3a_req_t) (~65.6 KiB) for single-shot send */
 	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
 	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
+	(void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sock_buf, sizeof(sock_buf));
+	(void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sock_buf, sizeof(sock_buf));
 #ifdef SO_NOSIGPIPE
 	int one = 1;
 	(void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
@@ -444,9 +488,10 @@ cam3ad_client_reset(struct cam3ad_client *c,
 }
 
 bool
-cam3ad_client_step_3a(struct cam3ad_client *c, uint64_t frame_id, uint64_t cur_exp_ns,
+cam3ad_client_step_3a_bhist(struct cam3ad_client *c, uint64_t frame_id, uint64_t cur_exp_ns,
     float cur_gain, float exposure_bias, uint32_t flags,
-    const cam3ad_bg_cell_t grid[CAM3AD_BG_CELLS], cam3ad_step_3a_resp_t *resp_out)
+    const cam3ad_bg_cell_t grid[CAM3AD_BG_CELLS], const uint32_t *bhist_y,
+    cam3ad_step_3a_resp_t *resp_out)
 {
 	if (c == NULL || !c->session_ready || grid == NULL || resp_out == NULL ||
 	    cam3ad_client_is_disabled(c)) {
@@ -461,9 +506,15 @@ cam3ad_client_step_3a(struct cam3ad_client *c, uint64_t frame_id, uint64_t cur_e
 	req->cur_exp_ns = cur_exp_ns;
 	req->cur_gain = cur_gain;
 	req->exposure_bias = exposure_bias;
-	req->flags = flags;
 	req->pad0 = 0u;
 	memcpy(req->grid, grid, sizeof(req->grid));
+	if (bhist_y != NULL) {
+		req->flags = flags | CAM3AD_F_HAS_BHIST;
+		memcpy(req->bhist_y, bhist_y, sizeof(req->bhist_y));
+	} else {
+		req->flags = flags & ~CAM3AD_F_HAS_BHIST;
+		memset(req->bhist_y, 0, sizeof(req->bhist_y));
+	}
 
 	bool ok = cam3ad_rpc(c, CAM3AD_OP_STEP_3A, req, sizeof(*req), resp_out, sizeof(*resp_out));
 	if (ok && resp_out->status == 0) {
@@ -471,6 +522,15 @@ cam3ad_client_step_3a(struct cam3ad_client *c, uint64_t frame_id, uint64_t cur_e
 		return true;
 	}
 	return false;
+}
+
+bool
+cam3ad_client_step_3a(struct cam3ad_client *c, uint64_t frame_id, uint64_t cur_exp_ns,
+    float cur_gain, float exposure_bias, uint32_t flags,
+    const cam3ad_bg_cell_t grid[CAM3AD_BG_CELLS], cam3ad_step_3a_resp_t *resp_out)
+{
+	return cam3ad_client_step_3a_bhist(c, frame_id, cur_exp_ns, cur_gain, exposure_bias, flags,
+	    grid, NULL, resp_out);
 }
 
 bool

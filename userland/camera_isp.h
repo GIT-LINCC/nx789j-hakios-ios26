@@ -94,6 +94,8 @@ void isp_init(struct isp *isp);
 void isp_destroy(struct isp *isp);
 /* Updates the preview/still tone curve DRC gain smoothly when driven by external stock AECXCore ADRC. */
 void isp_set_drc(struct isp *isp, float drc);
+/* Applies already-smoothed stock AECXCore ADRC directly (clamp [1.0, 3.0], deadband 0.002, no extra EMA). */
+void isp_set_drc_direct(struct isp *isp, float drc);
 /*
  * How sharp the picture is in a part of the frame (fractions of it, x0 < x1, y0 < y1): the squares of
  * green's steps between neighbouring blocks of 4x4 cells, over green's level squared -- higher is sharper,

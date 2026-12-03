@@ -46,20 +46,41 @@ typedef struct {
 	uint64_t version;
 	void    *GetCapabilities, *reserved18;
 	int    (*Create)(const void *create_info, void **out_handle);
-	int    (*Destroy)(void *handle);
+	int    (*RegisterCallbacks)(const void *callbacks);
 } chi_algo_entry_t;
 
 typedef struct {
-	int (*Process)(void *h, const void *in, void *out);
-	int (*SetParam)(void *h, const void *p);
-	int (*GetParam)(void *h, void *p);
+	int  (*Process)(void *h, const void *in, void *out);
+	int  (*SetParam)(void *h, const void *p);
+	int  (*GetParam)(void *h, void *p);
+	void  *reserved18;
+	void (*Destroy)(void *h, const void *pDestroyInfo);
 } awb_handle_t;
 
 typedef struct {
-	int (*Process)(void *h, const void *in, void *out);
-	int (*GetParam)(void *h, void *p);
-	int (*SetParam)(void *h, const void *p);
+	int  (*Process)(void *h, const void *in, void *out);
+	int  (*GetParam)(void *h, void *p);
+	int  (*SetParam)(void *h, const void *p);
+	void  *reserved18;
+	void (*Destroy)(void *h, const void *pDestroyInfo);
 } aec_handle_t;
+
+_Static_assert(offsetof(awb_handle_t, Destroy) == 0x20, "awb_handle_t::Destroy must be at +0x20");
+_Static_assert(offsetof(aec_handle_t, Destroy) == 0x20, "aec_handle_t::Destroy must be at +0x20");
+
+typedef struct {
+	uint32_t type, pad0;
+	void    *pData;
+	uint32_t size, pad1;
+} algo_destroy_entry_t;
+
+typedef struct {
+	algo_destroy_entry_t *entries;
+	uint32_t              count, pad;
+} algo_destroy_list_t;
+
+_Static_assert(sizeof(algo_destroy_entry_t) == 24, "algo_destroy_entry_t must be 24 bytes");
+_Static_assert(offsetof(algo_destroy_entry_t, pData) == 0x08, "algo_destroy_entry_t::pData at +0x08");
 
 typedef struct {
 	uint32_t size, pad0;
@@ -163,6 +184,9 @@ typedef struct {
 
 _Static_assert(sizeof(aec_exposure_item_t) == 0x28, "aec_exposure_item_t must be 40 bytes");
 
+typedef cam3ad_aec_bhist_slot_t aec_bhist_slot_t;
+_Static_assert(sizeof(aec_bhist_slot_t) == 112, "aec_bhist_slot_t must be 112 bytes");
+
 typedef struct {
 	float    luxIndex;
 	uint32_t settled;
@@ -248,6 +272,7 @@ typedef struct {
 	/* Pre-allocated steady-state working buffers */
 	awb_bg_grid_56_t    *awb_grid;
 	awb_bg_grid_56_t    *aec_grid;
+	uint32_t             aec_bhist[CAM3AD_BHIST_BINS];
 	uint8_t             *aec_out0;
 	uint8_t             *aec_out1;
 	uint8_t              aec_out2[64];
@@ -272,6 +297,7 @@ typedef struct {
 	float                last_lux;
 	float                last_cct;
 	float                last_adrc;
+	float                last_dark_boost;
 	double               start_ev;
 	double               aec_hist_ev[16];
 	cam3ad_cc14_table_t  cc14;
@@ -551,6 +577,34 @@ cam3ad_init_pdlib(cam3ad_state_t *st, const struct redwood_camera_eeprom *eep, b
 }
 
 static void
+destroy_awb_handle(awb_handle_t *awb)
+{
+	if (awb == NULL || awb->Destroy == NULL) return;
+	uint32_t destroy_mask = 1u; /* bit cameraId=0 */
+	uint32_t cam_info[8] = { 0 };
+	algo_destroy_entry_t entries[2] = {
+		{ 0u, 0u, &destroy_mask, (uint32_t)sizeof(destroy_mask), 0u },
+		{ 1u, 0u, cam_info,      (uint32_t)sizeof(cam_info),     0u },
+	};
+	algo_destroy_list_t dlist = { entries, 2u, 0u };
+	awb->Destroy(awb, &dlist);
+}
+
+static void
+destroy_aec_handle(aec_handle_t *aec)
+{
+	if (aec == NULL || aec->Destroy == NULL) return;
+	uint32_t destroy_mask = 1u; /* bit cameraId=0 */
+	uint32_t cam_info[8] = { 0 };
+	algo_destroy_entry_t entries[2] = {
+		{ 0u, 0u, &destroy_mask, (uint32_t)sizeof(destroy_mask), 0u },
+		{ 1u, 0u, cam_info,      (uint32_t)sizeof(cam_info),     0u },
+	};
+	algo_destroy_list_t dlist = { entries, 2u, 0u };
+	aec->Destroy(aec, &dlist);
+}
+
+static void
 cam3ad_handle_reset(cam3ad_state_t *st, const cam3ad_reset_req_t *req, cam3ad_reset_resp_t *resp)
 {
 	memset(resp, 0, sizeof(*resp));
@@ -559,12 +613,12 @@ cam3ad_handle_reset(cam3ad_state_t *st, const cam3ad_reset_req_t *req, cam3ad_re
 		return;
 	}
 
-	if (st->awb != NULL && st->awb_entry.Destroy != NULL) {
-		st->awb_entry.Destroy(st->awb);
+	if (st->awb != NULL) {
+		destroy_awb_handle(st->awb);
 		st->awb = NULL;
 	}
-	if (st->aec != NULL && st->aec_entry.Destroy != NULL) {
-		st->aec_entry.Destroy(st->aec);
+	if (st->aec != NULL) {
+		destroy_aec_handle(st->aec);
 		st->aec = NULL;
 	}
 
@@ -588,6 +642,7 @@ cam3ad_handle_reset(cam3ad_state_t *st, const cam3ad_reset_req_t *req, cam3ad_re
 	st->last_lux = 250.0f;
 	st->last_cct = 5000.0f;
 	st->last_adrc = 1.0f;
+	st->last_dark_boost = 1.0f;
 
 	/* ---- 1. Create & configure Stock AWB with live OV50E40 OTP calibration ---- */
 	awb_otp_cal_t otp;
@@ -676,15 +731,19 @@ cam3ad_handle_reset(cam3ad_state_t *st, const cam3ad_reset_req_t *req, cam3ad_re
 		wr_u64(sinfo, 0x50, min_exp_ns);
 		memcpy(sinfo + 0x88, &iso100, sizeof(iso100));
 
-		qti_tlv_in_t sp_e[6] = {
+		uint32_t pipe_delay = 2u; /* matches hdr[2] = fid + 2u */
+		uint32_t multi_exp[4] = { 0u, 1u, 0u, 0u }; /* hdrMode=0, numOfExposures=1, pad=0, DCGMode=0 */
+		qti_tlv_in_t sp_e[8] = {
 			{ &op_mode,      sizeof(op_mode),      1u },
 			{ &st->ch_param, sizeof(st->ch_param), 2u },
 			{ fps,           sizeof(fps),          8u },
 			{ sinfo,         sizeof(sinfo),        19u },
 			{ cam_role,      sizeof(cam_role),     20u },
 			{ crop_win,      sizeof(crop_win),     25u },
+			{ &pipe_delay,   sizeof(pipe_delay),   26u },
+			{ multi_exp,     sizeof(multi_exp),    29u },
 		};
-		qti_tlv_in_list_t sp_l = { sp_e, 6u, 0u };
+		qti_tlv_in_list_t sp_l = { sp_e, 8u, 0u };
 		(void)aec->SetParam(aec, &sp_l);
 
 		/* Query StartExposure via exact 40B struct to seed AECXCore history */
@@ -728,7 +787,7 @@ cam3ad_handle_reset(cam3ad_state_t *st, const cam3ad_reset_req_t *req, cam3ad_re
 			}
 		} else {
 			fprintf(stderr, "cam3ad: AEC StartExposure failed rc=%d\n", rc_gp);
-			if (st->aec_entry.Destroy != NULL) st->aec_entry.Destroy(aec);
+			destroy_aec_handle(aec);
 		}
 	} else {
 		fprintf(stderr, "cam3ad: AEC Create failed rc=%d\n", rc_aec);
@@ -804,6 +863,25 @@ fill_bg_slots(awb_bg_stats_slot_t slots[4], awb_bg_grid_56_t *grid, uint32_t sw,
 }
 
 static void
+fill_bhist_slots(aec_bhist_slot_t slots[4], uint32_t *bhist_buf)
+{
+	memset(slots, 0, sizeof(aec_bhist_slot_t) * 4u);
+	for (int i = 0; i < 4; i++) {
+		slots[i].exposureType = -1;
+		for (int c = 0; c < 7; c++) {
+			slots[i].channelColor[c] = -1;
+		}
+	}
+	slots[0].channelCount = 1u;
+	slots[0].pChannelData[0] = bhist_buf;
+	slots[0].channelColor[0] = 5; /* Y (Luma) channel matching BhistY */
+	slots[0].binCount = CAM3AD_BHIST_BINS;
+	slots[0].isSkipStats = 0u;
+	slots[0].isEven = 1u;
+	slots[0].exposureType = 0;
+}
+
+static void
 cam3ad_handle_step_3a(cam3ad_state_t *st, const cam3ad_step_3a_req_t *req, cam3ad_step_3a_resp_t *resp)
 {
 	uint64_t t0 = mono_us();
@@ -811,6 +889,8 @@ cam3ad_handle_step_3a(cam3ad_state_t *st, const cam3ad_step_3a_req_t *req, cam3a
 	resp->wb_r = 1.0f; resp->wb_g = 1.0f; resp->wb_b = 1.0f;
 	resp->adrc_gain = 1.0f;
 	resp->digital_gain = 1.0f;
+	resp->ltm_gain = 1.0f;
+	resp->ltm_dark_boost = 1.0f;
 
 	if (!st->libs_loaded || (st->awb == NULL && st->aec == NULL)) {
 		resp->status = -1;
@@ -844,16 +924,33 @@ cam3ad_handle_step_3a(cam3ad_state_t *st, const cam3ad_step_3a_req_t *req, cam3a
 		}
 		fill_bg_slots(slots, aec_buf, st->sensor_w, st->sensor_h);
 
+		bool has_bhist = ((req->flags & CAM3AD_F_HAS_BHIST) != 0u);
+		if (has_bhist) {
+			uint64_t bh_sum = 0ULL;
+			for (uint32_t bi = 0u; bi < CAM3AD_BHIST_BINS; bi++) {
+				bh_sum += req->bhist_y[bi];
+			}
+			if (bh_sum == 0ULL) {
+				has_bhist = false;
+			}
+		}
+		aec_bhist_slot_t bhist_slots[4];
+		if (has_bhist) {
+			cam3ad_remap_bhist_y(req->bhist_y, st->aec_bhist, total_scale);
+			fill_bhist_slots(bhist_slots, st->aec_bhist);
+		}
+
 		qti_tlv_in_t fid_e = { &fid, sizeof(fid), 41u };
 		qti_tlv_in_list_t fid_l = { &fid_e, 1u, 0u };
 		(void)st->aec->SetParam(st->aec, &fid_l);
 
 		uint64_t hdr[3] = { fid, fid, fid + 2u };
-		qti_tlv_in_t aec_in_e[2] = {
-			{ hdr,   sizeof(hdr),   0u },
-			{ slots, sizeof(slots), 1u },
+		qti_tlv_in_t aec_in_e[3] = {
+			{ hdr,         sizeof(hdr),         0u },
+			{ slots,       sizeof(slots),       1u },
+			{ bhist_slots, sizeof(bhist_slots), 2u },
 		};
-		qti_tlv_in_list_t aec_in = { aec_in_e, 2u, 0u };
+		qti_tlv_in_list_t aec_in = { aec_in_e, has_bhist ? 3u : 2u, 0u };
 
 		aec_exposure_item_t exp_items[4];
 		memset(exp_items, 0, sizeof(exp_items));
@@ -875,20 +972,21 @@ cam3ad_handle_step_3a(cam3ad_state_t *st, const cam3ad_step_3a_req_t *req, cam3a
 		resp->aec_rc = rc_aec;
 		if (rc_aec == 0 && exp_items[0].exposureTimeNs >= 10000ULL &&
 		    isfinite(exp_items[0].linearGain) && exp_items[0].linearGain >= 0.99f) {
-			float lux = 0.0f, avg_luma = 0.0f;
+			float lux = 0.0f, avg_luma = 0.0f, adrc_raw = 1.0f, dark_boost_raw = 1.0f;
 			uint32_t iso = 0u;
-			memcpy(&lux, st->aec_out1 + 16, 4);
-			memcpy(&iso, st->aec_out1 + 20, 4);
-			memcpy(&avg_luma, st->aec_out0 + 28, 4);
+			/* AECAlgoFrameControl (outputType=1, 184B): +0x10 luxIndex, +0x14 SafeISO,
+			 * +0x34 drcGain/ADRCGain, +0x78 darkBoostGain (verified in CopyFrameControl). */
+			memcpy(&lux,            st->aec_out1 + 0x10, 4);
+			memcpy(&iso,            st->aec_out1 + 0x14, 4);
+			memcpy(&adrc_raw,       st->aec_out1 + 0x34, 4);
+			memcpy(&dark_boost_raw, st->aec_out1 + 0x78, 4);
+			memcpy(&avg_luma,       st->aec_out0 + 0x1c, 4);
 
-			float adrc = (isfinite(exp_items[0].ispGain) && exp_items[0].ispGain >= 1.0f && exp_items[0].ispGain <= 3.5f)
-			    ? exp_items[0].ispGain : 1.0f;
-			if (isfinite(exp_items[1].sensitivity) && isfinite(exp_items[0].sensitivity) &&
-			    exp_items[0].sensitivity > 1.0f && exp_items[1].sensitivity > exp_items[0].sensitivity * 1.02f) {
-				float r = exp_items[1].sensitivity / exp_items[0].sensitivity;
-				if (r > adrc) adrc = r;
-			}
+			float adrc = (isfinite(adrc_raw) && adrc_raw >= 1.0f) ? adrc_raw : 1.0f;
 			if (adrc > 3.0f) adrc = 3.0f;
+			float dark_boost = (isfinite(dark_boost_raw) && dark_boost_raw >= 1.0f)
+			    ? dark_boost_raw : 1.0f;
+			if (dark_boost > 3.0f) dark_boost = 3.0f;
 
 			float dg = (isfinite(exp_items[0].digitalGain) && exp_items[0].digitalGain >= 1.0f && exp_items[0].digitalGain <= 4.0f)
 			    ? exp_items[0].digitalGain : 1.0f;
@@ -913,6 +1011,7 @@ cam3ad_handle_step_3a(cam3ad_state_t *st, const cam3ad_step_3a_req_t *req, cam3a
 			resp->next_gain = exp_items[0].linearGain;
 			resp->adrc_gain = adrc;
 			st->last_adrc = adrc;
+			st->last_dark_boost = dark_boost;
 			resp->digital_gain = dg;
 			resp->lux_index = st->last_lux;
 			resp->avg_luma = isfinite(avg_luma) ? avg_luma : 0.0f;
@@ -978,6 +1077,7 @@ cam3ad_handle_step_3a(cam3ad_state_t *st, const cam3ad_step_3a_req_t *req, cam3a
 		}
 	}
 	resp->ltm_gain = st->last_adrc;
+	resp->ltm_dark_boost = st->last_dark_boost;
 
 	st->frames_3a++;
 	resp->proc_us = (uint32_t)(mono_us() - t0);
@@ -1179,8 +1279,13 @@ serve_one_rpc(cam3ad_state_t *st, int cfd, void *req_storage)
 		if (write_all(cfd, &rh, sizeof(rh)) != 0 || write_all(cfd, &resp, sizeof(resp)) != 0) return -1;
 		return 0;
 	}
-	if (hdr.op == CAM3AD_OP_STEP_3A && hdr.payload_bytes == sizeof(cam3ad_step_3a_req_t)) {
-		if (read_all(cfd, &req_buf->s3a, sizeof(req_buf->s3a)) != 0) return -1;
+	if (hdr.op == CAM3AD_OP_STEP_3A &&
+	    (hdr.payload_bytes == sizeof(cam3ad_step_3a_req_t) || hdr.payload_bytes == CAM3AD_STEP_3A_REQ_V1_BYTES)) {
+		if (read_all(cfd, &req_buf->s3a, hdr.payload_bytes) != 0) return -1;
+		if (hdr.payload_bytes == CAM3AD_STEP_3A_REQ_V1_BYTES) {
+			req_buf->s3a.flags &= ~CAM3AD_F_HAS_BHIST;
+			memset(req_buf->s3a.bhist_y, 0, sizeof(req_buf->s3a.bhist_y));
+		}
 		cam3ad_step_3a_resp_t resp;
 		cam3ad_handle_step_3a(st, &req_buf->s3a, &resp);
 		cam3ad_msg_hdr_t rh = { CAM3AD_MAGIC, CAM3AD_VERSION, CAM3AD_OP_STEP_3A, sizeof(resp) };
@@ -1251,9 +1356,10 @@ run_selftest(cam3ad_state_t *st)
 	}
 
 	cam3ad_step_3a_req_t *s3a = calloc(1, sizeof(*s3a));
+	if (s3a == NULL) return 2;
 	cam3ad_step_3a_resp_t resp3a;
 	s3a->cur_exp_ns = 20000000ULL; s3a->cur_gain = 4.0f; s3a->exposure_bias = 1.0f;
-	s3a->flags = CAM3AD_F_RUN_AEC | CAM3AD_F_RUN_AWB;
+	s3a->flags = CAM3AD_F_RUN_AEC | CAM3AD_F_RUN_AWB | CAM3AD_F_HAS_BHIST;
 	for (uint32_t i = 0; i < CAM3AD_BG_CELLS; i++) {
 		/* Synthetic D65 indoor neutral grey (14-bit G~3200, R/G=0.45, B/G=0.49) */
 		s3a->grid[i].gr_sum = 3200u * 1024u;
@@ -1263,18 +1369,65 @@ run_selftest(cam3ad_state_t *st)
 		s3a->grid[i].valid_cnt = 1024u;
 		s3a->grid[i].sat_cnt = 0u;
 	}
+	/* Synced BhistY for neutral grey: R10=90, G10=200, B10=98 -> Y10=(5*90+9*200+2*98+8)>>4 = 153 */
+	s3a->bhist_y[153] = CAM3AD_BG_CELLS * 1024u;
 	for (int k = 0; k < 5; k++) {
 		s3a->frame_id = (uint64_t)(k + 1);
 		cam3ad_handle_step_3a(st, s3a, &resp3a);
 	}
+
+	/* High-DR backlit synthetic scene: 90% dark interior (y10~38) + 10% bright window (y10=980..1023)
+	 * with synced AWBBG + BhistY. Proves AECXCore ShortSatPrevSA triggers ADRC >= 1.20x! */
+	cam3ad_handle_reset(st, &rr, &rresp);
+	memset(s3a, 0, sizeof(*s3a));
+	s3a->cur_exp_ns = 20000000ULL; s3a->cur_gain = 4.0f; s3a->exposure_bias = 1.0f;
+	s3a->flags = CAM3AD_F_RUN_AEC | CAM3AD_F_RUN_AWB | CAM3AD_F_HAS_BHIST;
+	const uint32_t dark_cells = (CAM3AD_BG_CELLS * 9u) / 10u; /* 2764 cells (90%) */
+	const uint32_t hi_valid_end = dark_cells + (CAM3AD_BG_CELLS - dark_cells) / 2u; /* 5% bright valid, 5% sat */
+	for (uint32_t i = 0; i < CAM3AD_BG_CELLS; i++) {
+		if (i < dark_cells) {
+			/* Dark interior: R10=32, G10=42, B10=34 -> Y10=(5*32+9*42+2*34+8)>>4 = 38 */
+			s3a->grid[i].r_sum  = (32u << 4) * 1024u;
+			s3a->grid[i].gr_sum = (42u << 4) * 1024u;
+			s3a->grid[i].gb_sum = (42u << 4) * 1024u;
+			s3a->grid[i].b_sum  = (34u << 4) * 1024u;
+			s3a->grid[i].valid_cnt = 1024u;
+			s3a->grid[i].sat_cnt = 0u;
+			s3a->bhist_y[38] += 1024u;
+		} else if (i < hi_valid_end) {
+			/* Bright window near clip: Y10=980 */
+			s3a->grid[i].r_sum  = (980u << 4) * 1024u;
+			s3a->grid[i].gr_sum = (980u << 4) * 1024u;
+			s3a->grid[i].gb_sum = (980u << 4) * 1024u;
+			s3a->grid[i].b_sum  = (980u << 4) * 1024u;
+			s3a->grid[i].valid_cnt = 1024u;
+			s3a->grid[i].sat_cnt = 0u;
+			s3a->bhist_y[980] += 1024u;
+		} else {
+			/* Saturated highlight: AWBBG excludes into sat_cnt, BhistY counts into bin 1023 */
+			s3a->grid[i].valid_cnt = 0u;
+			s3a->grid[i].sat_cnt = 1024u;
+			s3a->bhist_y[1023] += 1024u;
+		}
+	}
+	cam3ad_step_3a_resp_t resp_hdr;
+	memset(&resp_hdr, 0, sizeof(resp_hdr));
+	for (int k = 0; k < 20; k++) {
+		s3a->frame_id = (uint64_t)(k + 1);
+		cam3ad_handle_step_3a(st, s3a, &resp_hdr);
+	}
 	free(s3a);
-	printf("CAM3AD_SELFTEST_PASS aec(ok=%u lux=%.1f iso=%u et=%.2fms g=%.2fx adrc=%.2f) awb(ok=%u wb=%.3f/%.3f/%.3f cct=%uK st=%u) ccm(ok=%u diag=%.3f/%.3f/%.3f) pd_ready=%u us=%u\n",
+	bool hdr_ok = (resp_hdr.aec_valid != 0u && resp_hdr.adrc_gain >= 1.20f);
+	printf("%s aec(ok=%u lux=%.1f iso=%u et=%.2fms g=%.2fx adrc=%.2f) hdr(ok=%u lux=%.1f iso=%u adrc=%.2f db=%.2f) awb(ok=%u wb=%.3f/%.3f/%.3f cct=%uK st=%u) ccm(ok=%u diag=%.3f/%.3f/%.3f) pd_ready=%u us=%u\n",
+	    (resp3a.aec_valid && resp3a.awb_valid && resp3a.has_ccm && rresp.pdlib_ready && hdr_ok)
+	        ? "CAM3AD_SELFTEST_PASS" : "CAM3AD_SELFTEST_FAIL",
 	    resp3a.aec_valid, resp3a.lux_index, resp3a.iso,
 	    (double)resp3a.next_exp_ns * 1e-6, resp3a.next_gain, resp3a.adrc_gain,
+	    resp_hdr.aec_valid, resp_hdr.lux_index, resp_hdr.iso, resp_hdr.adrc_gain, resp_hdr.ltm_dark_boost,
 	    resp3a.awb_valid, resp3a.wb_r, resp3a.wb_g, resp3a.wb_b, resp3a.cct, resp3a.awb_state,
 	    resp3a.has_ccm, resp3a.ccm[0], resp3a.ccm[4], resp3a.ccm[8],
 	    rresp.pdlib_ready, resp3a.proc_us);
-	return (resp3a.aec_valid && resp3a.awb_valid && resp3a.has_ccm && rresp.pdlib_ready) ? 0 : 2;
+	return (resp3a.aec_valid && resp3a.awb_valid && resp3a.has_ccm && rresp.pdlib_ready && hdr_ok) ? 0 : 2;
 }
 
 static const char *
@@ -1381,8 +1534,11 @@ main(int argc, char **argv)
 			int cfd = accept(lfd, NULL, NULL);
 			if (cfd >= 0) {
 				struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
+				int sock_buf = 131072;
 				(void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 				(void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+				(void)setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &sock_buf, sizeof(sock_buf));
+				(void)setsockopt(cfd, SOL_SOCKET, SO_RCVBUF, &sock_buf, sizeof(sock_buf));
 #ifdef SO_NOSIGPIPE
 				int one = 1;
 				(void)setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));

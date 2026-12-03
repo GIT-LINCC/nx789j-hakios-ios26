@@ -38,6 +38,14 @@ void cam3ad_extract_awbbg_raw10(const uint8_t *raw, uint32_t width, uint32_t hei
     uint32_t bayer, uint32_t black, cam3ad_bg_cell_t out_grid[CAM3AD_BG_CELLS]);
 
 /*
+ * Single-pass MIPI RAW10 -> 64x48 14-bit AWBBG + 1024-bin uniform BhistY extractor.
+ * When out_bhist_y != NULL, accumulates every sampled quad (including >=1018 saturated pixels!)
+ * using Stock Titan 980 IFE BHIST YStatsWeights=(5R+9G+2B)/16 on black-level-normalized [0..1023].
+ */
+void cam3ad_extract_awbbg_bhist_raw10(const uint8_t *raw, uint32_t width, uint32_t height, uint32_t stride,
+    uint32_t bayer, uint32_t black, cam3ad_bg_cell_t out_grid[CAM3AD_BG_CELLS], uint32_t *out_bhist_y);
+
+/*
  * Quantize stock AEC (next_exp_ns, next_gain, digital_gain) to OV50E40 hardware register units
  * (lines, gain, frame_lines), respecting HFR max_frame_lines lock and minimum change hysteresis.
  * Returns true if a new REDWOOD_CAMERA_EXPOSURE command should be issued.
@@ -57,6 +65,11 @@ bool cam3ad_client_reset(struct cam3ad_client *c,
 bool cam3ad_client_step_3a(struct cam3ad_client *c, uint64_t frame_id, uint64_t cur_exp_ns,
     float cur_gain, float exposure_bias, uint32_t flags,
     const cam3ad_bg_cell_t grid[CAM3AD_BG_CELLS], cam3ad_step_3a_resp_t *resp_out);
+
+bool cam3ad_client_step_3a_bhist(struct cam3ad_client *c, uint64_t frame_id, uint64_t cur_exp_ns,
+    float cur_gain, float exposure_bias, uint32_t flags,
+    const cam3ad_bg_cell_t grid[CAM3AD_BG_CELLS], const uint32_t *bhist_y,
+    cam3ad_step_3a_resp_t *resp_out);
 
 bool cam3ad_client_step_pd(struct cam3ad_client *c, uint64_t frame_id,
     const uint8_t *pd_raw, uint32_t pd_w, uint32_t pd_h, uint32_t pd_stride, uint32_t pd_bytes,

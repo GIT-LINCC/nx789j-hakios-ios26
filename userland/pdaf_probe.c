@@ -1,6 +1,6 @@
 /*
  * Standalone NX789J hardware 2PD PDAF (RDI1/WM1) & full OV50E40 EEPROM live silicon verification probe.
- * Usage: pdaf_probe [--dump <path>] [--pos1 760] [--pos2 900]
+ * Usage: pdaf_probe [--dump <path>] [--pos1 380] [--pos2 512]
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -50,7 +50,7 @@ int
 main(int argc, char **argv)
 {
 	const char *dump_path = NULL;
-	uint32_t pos1 = 760u, pos2 = 900u;
+	uint32_t pos1 = 380u, pos2 = 512u;
 
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--dump") == 0 && i + 1 < argc) {

@@ -67,6 +67,19 @@ isp_set_drc(struct isp *isp, float drc)
 }
 
 void
+isp_set_drc_direct(struct isp *isp, float drc)
+{
+	if (isp == NULL || !isfinite(drc)) {
+		return;
+	}
+	if (drc < 1.0f) drc = 1.0f;
+	if (drc > 3.0f) drc = 3.0f;
+	if (!(isp->drc > 0.0f) || fabsf(drc - isp->drc) > 0.002f) {
+		tone(isp, drc);
+	}
+}
+
+void
 isp_init(struct isp *isp)
 {
 	memset(isp, 0, sizeof(*isp));

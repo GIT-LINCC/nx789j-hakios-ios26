@@ -145,24 +145,26 @@ main(void)
 	assert(sizeof(nx_ov50d40_mode1) / sizeof(nx_ov50d40_mode1[0]) == 116u);
 	assert(nx_ov16a1q_mode1[0].reg == 0x0103u && nx_ov16a1q_mode1[0].val == 0x01u);
 	assert(nx_ov50d40_init[0].reg == 0x0103u && nx_ov50d40_init[0].val == 0x01u);
-	assert(NX_DW9784_ADDR7 == 0x72u && NX_DW9784_INIT_CODE == 400u && NX_DW9784_SOFT_STEP == 64u);
+	assert(NX_DW9784_ADDR7 == 0x72u && NX_DW9784_DATA_SHIFT == 1u &&
+	    NX_DW9784_INIT_CODE == 200u && NX_DW9784_PARK_CODE == 133u &&
+	    NX_DW9784_HYPERFOCAL_CODE == 416u && NX_DW9784_SOFT_STEP == 32u);
 	assert(NX_OV50E40_EEPROM_AF_A_REG == 0x001Au && NX_OV50E40_EEPROM_AF_B_REG == 0x001Cu);
 	assert(NX_OV50E40_EEPROM_PD_BASE == 0x070Eu && NX_OV50E40_EEPROM_DCC_BASE == 0x0A89u);
 	assert(NX_DW9784_REG_OIS_GYRO_CFG == 0x71E4u && NX_DW9784_OIS_GYRO_VAL == 0x02EEu);
 	assert(NX_DW9784_OIS_ON == 0x0000u && NX_DW9784_OIS_CENTER_HOLD == 0x0001u);
 
-	/* 2. DW9784 soft-landing walk tests (SOFT_STEP=64) */
+	/* 2. DW9784 soft-landing walk tests (10-bit logical DAC, SOFT_STEP=32 = 64 hw codes) */
 	uint32_t pos = 0;
 	unsigned s1 = simulate_vcm_walk(400u, 16u, &pos);
-	assert(pos == 16u && s1 == 6u);
+	assert(pos == 16u && s1 == 12u);
 	unsigned s2 = simulate_vcm_walk(16u, 900u, &pos);
-	assert(pos == 900u && s2 == 14u);
+	assert(pos == 900u && s2 == 28u);
 	unsigned s3 = simulate_vcm_walk(900u, 400u, &pos);
-	assert(pos == 400u && s3 == 8u);
+	assert(pos == 400u && s3 == 16u);
 	unsigned s4 = simulate_vcm_walk(400u, 5000u, &pos);
-	assert(pos == 1023u && s4 == 10u);
+	assert(pos == 1023u && s4 == 20u);
 	unsigned s5 = simulate_vcm_walk(1023u, 0u, &pos);
-	assert(pos == 0u && s5 == 16u);
+	assert(pos == 0u && s5 == 32u);
 
 	/* 2b. Step 42 (trial-131): bounded live VBI VCM walk (<= 10 steps/frame = <= 320 codes/frame) */
 	uint32_t vbi_pos = 61u;
@@ -176,8 +178,8 @@ main(void)
 		vbi_frames++;
 		assert(vbi_frames <= 4u);
 	}
-	assert(vbi_pos == 900u && vbi_frames == 2u);
-	/* Reverse large jump 900 -> 61 also converges in 2 bounded frames */
+	assert(vbi_pos == 900u && vbi_frames == 3u);
+	/* Reverse large jump 900 -> 61 also converges in 3 bounded frames */
 	vbi_frames = 0;
 	while (vbi_pos != 61u) {
 		uint32_t next_pos = vbi_pos;
@@ -188,7 +190,7 @@ main(void)
 		vbi_frames++;
 		assert(vbi_frames <= 4u);
 	}
-	assert(vbi_pos == 61u && vbi_frames == 2u);
+	assert(vbi_pos == 61u && vbi_frames == 3u);
 
 	/* 3. Per-sensor exposure clamping & OV50D40 << 1 encoding (incl. 12.5MP modes) */
 	struct sensor_lim lims[3] = {
@@ -1214,7 +1216,8 @@ main(void)
 			assert(res.confidence >= 400u);
 			assert(fabsf(res.phase_px - sh) < 0.25f);
 			assert(fabsf(res.dcc_slope - 35.5f) < 0.05f);
-			assert(fabsf(res.defocus_dac - sh * 35.5f) < 9.0f);
+			/* t153: matches stock Qualcomm PDLib polarity (defocus_dac = -phase * dcc) */
+			assert(fabsf(res.defocus_dac + sh * 35.5f) < 9.0f);
 			if (sc == 0) {
 				struct pdaf_result res_neg;
 				pdaf_compute_2pd(pd_raw, pw, ph, pstride, 64u, &eep, 0.30f, 0.30f, 0.70f, 0.70f, -1.0f, &res_neg);
@@ -1480,7 +1483,7 @@ def main():
         assert needle in cam_src or needle in (dev_inc / "nx789j_cam_tables.h").read_text(encoding="utf-8"), (
             f"missing trial-138/150 EEPROM/RDI1 PDAF invariant: {needle}"
         )
-    for needle in ("AF_HYPERFOCAL   832u", "af->init_pos", "still_wait_frames", "still capture waiting for focus/AE lock", "AF_PDAF", "af_pdaf_measure", "fine_ext"):
+    for needle in ("AF_HYPERFOCAL       416u", "af->init_pos", "still_wait_frames", "still capture waiting for focus/AE lock", "AF_PDAF", "af_pdaf_measure", "fine_ext"):
         assert needle in stream_src, f"missing trial-138/150 optical-zone AF / PDAF invariant: {needle}"
     assert "const double toe = 0.056;" in isp_src, "missing photographic black-toe in camera_isp.c"
     assert "ae_settle" in isp_src, "missing AE sensor-integration settle guard in camera_isp.c"

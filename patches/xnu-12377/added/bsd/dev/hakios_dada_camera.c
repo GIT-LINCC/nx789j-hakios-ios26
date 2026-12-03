@@ -6455,6 +6455,8 @@ static bool nx_live_eeprom_probed;
 static uint32_t nx_live_af_inf;
 static uint32_t nx_live_af_macro;
 static uint32_t nx_live_af_init = NX_DW9784_HYPERFOCAL_CODE;
+static uint16_t nx_live_ois_cal[4];
+static bool nx_live_ois_cal_valid;
 static uint32_t nx_live_active_focus = REDWOOD_CAMERA_NO_FOCUS;
 static uint32_t nx_live_staged_focus = REDWOOD_CAMERA_NO_FOCUS;
 static bool nx_live_staged_focus_valid;
@@ -6858,6 +6860,26 @@ nx_live_write_reg16_table(const struct s2_bus *bus, uint8_t addr7,
 
 #define NX_DW9784_MAX_VBI_STEPS         8u      /* Keep live VBI focus slew <= ~8.5 ms (< 16.95 ms 12.5MP VBI) */
 
+/*
+ * DW9784 hardware AF register 0xD013 is 11-bit (0..2047) while stock actuatorDriver
+ * (SID 0x5760, dataShift=1) and OV50E40 OTP / PDLib use 10-bit logical DAC (0..1023).
+ * Keep all kernel state & userland ABI in 10-bit logical DAC and shift exclusively at 0xD013 I/O.
+ */
+static inline uint16_t
+nx_dw9784_dac_to_reg(uint32_t dac)
+{
+	if (dac > NX_DW9784_MAX_CODE) {
+		dac = NX_DW9784_MAX_CODE;
+	}
+	return (uint16_t)(dac << NX_DW9784_DATA_SHIFT);
+}
+
+static inline uint32_t
+nx_dw9784_reg_to_dac(uint16_t reg)
+{
+	return ((uint32_t)reg >> NX_DW9784_DATA_SHIFT) & NX_DW9784_MAX_CODE;
+}
+
 static bool
 nx_live_vcm_walk_budget_locked(uint32_t target, uint32_t max_steps)
 {
@@ -6882,7 +6904,8 @@ nx_live_vcm_walk_budget_locked(uint32_t target, uint32_t max_steps)
 	 * Power-up init & teardown park (max_steps == 0) retain gentle soft-step ramping.
 	 */
 	if (max_steps != 0u) {
-		if (!s2_i2c_write16(&nx_live_bus, NX_DW9784_ADDR7, NX_DW9784_REG_VCM_DAC, (uint16_t)target)) {
+		if (!s2_i2c_write16(&nx_live_bus, NX_DW9784_ADDR7, NX_DW9784_REG_VCM_DAC,
+		    nx_dw9784_dac_to_reg(target))) {
 			return false;
 		}
 		nx_live_vcm_pos = target;
@@ -6900,7 +6923,8 @@ nx_live_vcm_walk_budget_locked(uint32_t target, uint32_t max_steps)
 			uint32_t diff = cur - target;
 			cur -= (diff > NX_DW9784_SOFT_STEP) ? NX_DW9784_SOFT_STEP : diff;
 		}
-		if (!s2_i2c_write16(&nx_live_bus, NX_DW9784_ADDR7, NX_DW9784_REG_VCM_DAC, (uint16_t)cur)) {
+		if (!s2_i2c_write16(&nx_live_bus, NX_DW9784_ADDR7, NX_DW9784_REG_VCM_DAC,
+		    nx_dw9784_dac_to_reg(cur))) {
 			return false;
 		}
 		nx_live_vcm_pos = cur;
@@ -6949,6 +6973,8 @@ nx_live_eeprom_probe_locked(void)
 	}
 	nx_live_eeprom_probed = true;
 	memset(&nx_live_eeprom, 0, sizeof(nx_live_eeprom));
+	memset(nx_live_ois_cal, 0, sizeof(nx_live_ois_cal));
+	nx_live_ois_cal_valid = false;
 
 	/* 1) Module (0x0000..0x000A), AWB (0x000B..0x0018), AF (0x0019..0x0023) per com.zte.eeprom.ov50e40_aston.so */
 	uint8_t *head = nx_live_eeprom.raw_head;
@@ -6992,22 +7018,22 @@ nx_live_eeprom_probe_locked(void)
 			nx_live_eeprom.csum_mask |= REDWOOD_CAM_EEP_AF;
 		}
 	}
-	/* Extract factory Infinity / Macro DAC from 0x001A and 0x001C (auto-detect LE vs BE) */
+	/* Extract factory Infinity / Macro 10-bit logical DAC from 0x001A and 0x001C (auto-detect LE vs BE) */
 	uint16_t a_le = nx_eep_u16_le(&head[0x1a]), b_le = nx_eep_u16_le(&head[0x1c]);
 	uint16_t a_be = nx_eep_u16_be(&head[0x1a]), b_be = nx_eep_u16_be(&head[0x1c]);
 	uint32_t lo = (a_le < b_le) ? a_le : b_le;
 	uint32_t hi = (a_le < b_le) ? b_le : a_le;
 	bool af_be = false;
-	if (!(lo >= 200u && hi <= 1020u && (hi - lo) >= 60u)) {
+	if (!(lo >= 150u && hi <= 950u && (hi - lo) >= 80u)) {
 		uint32_t lo_be = (a_be < b_be) ? a_be : b_be;
 		uint32_t hi_be = (a_be < b_be) ? b_be : a_be;
-		if (lo_be >= 200u && hi_be <= 1020u && (hi_be - lo_be) >= 60u) {
+		if (lo_be >= 150u && hi_be <= 950u && (hi_be - lo_be) >= 80u) {
 			lo = lo_be;
 			hi = hi_be;
 			af_be = true;
 		}
 	}
-	if (lo >= 200u && hi <= 1020u && (hi - lo) >= 60u) {
+	if (lo >= 150u && hi <= 950u && (hi - lo) >= 80u) {
 		nx_live_af_inf = lo;
 		nx_live_af_macro = hi;
 		nx_live_eeprom.af_inf = (uint16_t)lo;
@@ -7016,9 +7042,8 @@ nx_live_eeprom_probe_locked(void)
 		if (mid >= lo && mid <= hi) {
 			nx_live_eeprom.af_mid = mid;
 		}
-		if (lo >= 480u && hi <= 1020u) {
-			nx_live_af_init = lo + (hi - lo) / 3u;
-		}
+		/* Hyperfocal start: ~1/6 travel from infinity toward macro (e.g. 369/649 -> 415) */
+		nx_live_af_init = lo + (hi - lo) / 6u;
 	}
 
 	/* 2) PDAF 2D GainMap (17x13 L+R @ 0x0715/0x08CF) + DCC (8x6 @ 0x0A8F) */
@@ -7074,7 +7099,7 @@ nx_live_eeprom_probe_locked(void)
 		}
 	}
 
-	/* 3) OIS calibration flag & checksum (0x105D..0x1102) */
+	/* 3) OIS calibration flag, 4xBE16 OTP words (0x105E..0x1065) & checksum (0x105D..0x1102) */
 	if (s2_i2c_read_buf(&nx_live_bus, NX_OV50E40_EEPROM_ADDR7, NX_OV50E40_EEPROM_OIS_FLAG,
 	    nx_live_eep_tmp, 166u)) {
 		if (nx_live_eep_tmp[0] == 0x01u) {
@@ -7082,11 +7107,28 @@ nx_live_eeprom_probe_locked(void)
 			if (nx_eep_csum_match(&nx_live_eep_tmp[1], 164u, nx_live_eep_tmp[165])) {
 				nx_live_eeprom.csum_mask |= REDWOOD_CAM_EEP_OIS;
 			}
+			/*
+			 * Factory EEPROMDriverData (SID 0x57ac) & FormatOISData (dataFormat=0):
+			 * 0x105E..0x1065 = 4xBE16 OIS OTP calibration words -> DW9784 0x108A/8C/8E/90.
+			 */
+			bool all_zero = true;
+			bool all_ffff = true;
+			for (unsigned k = 0u; k < 4u; k++) {
+				uint16_t w = nx_eep_u16_be(&nx_live_eep_tmp[1u + k * 2u]);
+				nx_live_ois_cal[k] = w;
+				if (w != 0x0000u) {
+					all_zero = false;
+				}
+				if (w != 0xffffu) {
+					all_ffff = false;
+				}
+			}
+			nx_live_ois_cal_valid = (!all_zero && !all_ffff);
 		}
 	}
 
 	say("live: OV50E40 EEPROM (0x50) valid=%#x csum=%#x af=%u/%u(init=%u,raw=%04x/%04x/%04x) "
-	    "awb=%u/%u(g=%u/%u) gm=%ux%u dcc=%ux%u(q=%u,c=%d/%d)\n",
+	    "awb=%u/%u(g=%u/%u) gm=%ux%u dcc=%ux%u(q=%u,c=%d/%d) ois_cal=%u(%04x/%04x/%04x/%04x)\n",
 	    nx_live_eeprom.valid_mask, nx_live_eeprom.csum_mask,
 	    nx_live_af_inf, nx_live_af_macro, nx_live_af_init,
 	    nx_live_eeprom.af_raw[0], nx_live_eeprom.af_raw[1], nx_live_eeprom.af_raw[2],
@@ -7094,13 +7136,16 @@ nx_live_eeprom_probe_locked(void)
 	    nx_live_eeprom.awb_gold_rg, nx_live_eeprom.awb_gold_bg,
 	    nx_live_eeprom.pd_gm_w, nx_live_eeprom.pd_gm_h,
 	    nx_live_eeprom.pd_dcc_w, nx_live_eeprom.pd_dcc_h, nx_live_eeprom.pd_dcc_q,
-	    (int)nx_live_eeprom.pd_dcc[20], (int)nx_live_eeprom.pd_dcc[27]);
+	    (int)nx_live_eeprom.pd_dcc[20], (int)nx_live_eeprom.pd_dcc[27],
+	    nx_live_ois_cal_valid ? 1u : 0u,
+	    nx_live_ois_cal[0], nx_live_ois_cal[1], nx_live_ois_cal[2], nx_live_ois_cal[3]);
 }
 
 static void
 nx_live_vcm_init_locked(void)
 {
 	uint16_t rb = 0u;
+	bool ois_cal_ok = false;
 
 	nx_live_vcm_ok = false;
 	nx_live_active_focus = REDWOOD_CAMERA_NO_FOCUS;
@@ -7109,8 +7154,15 @@ nx_live_vcm_init_locked(void)
 	if (nx_live_af_enable == 0u || !nx_live_vaf_on || !nx_live_oisvdd_on || !nx_live_bus.taken) {
 		return;
 	}
-	/* Factory zte_ov50e40_aston.bin actuatorDriver + OISDriver init & active OIS / centering sequence */
-	uint16_t ois_ctrl = (nx_live_ois_enable != 0u) ? NX_DW9784_OIS_ON : NX_DW9784_OIS_CENTER_HOLD;
+	/*
+	 * Factory zte_ov50e40_aston.bin actuatorDriver (SID 0x5760) + OISDriver (SID 0x5761) +
+	 * EEPROMDriverData (SID 0x57ac) exact bring-up sequence:
+	 *   1) DSP wake + unlock + gyro cfg (0xD002 -> 0xD001 -> 0xEBF1 -> 0x71E4)
+	 *   2) One-shot OV50E40 EEPROM probe -> load OIS OTP calibration (0x105E -> 0x108A..0x1090)
+	 *   3) CenteringOn (0x7012=1, 0x7011=1)
+	 *   4) If OIS enabled: EnableOIS (0x7012=1, 0x7011=0) + Still mode (0x7013=0x8000, 0x7014=0x8000)
+	 *   5) VCM DAC init (0xD013 = logical_dac << 1) + readback + soft-walk to OTP hyperfocal
+	 */
 	bool ok = s2_i2c_write16(&nx_live_bus, NX_DW9784_ADDR7, NX_DW9784_REG_PWR_DN, 0x0001u);
 	if (ok) {
 		us(4000);
@@ -7127,16 +7179,62 @@ nx_live_vcm_init_locked(void)
 	}
 	if (ok) {
 		us(1000);
+		/* Probe EEPROM once before OIS calibration/enable so OTP AF + OIS cal words are ready */
+		nx_live_eeprom_probe_locked();
+		if (nx_live_ois_cal_valid) {
+			static const uint16_t cal_regs[4] = {
+				NX_DW9784_OIS_CAL_REG0,
+				NX_DW9784_OIS_CAL_REG1,
+				NX_DW9784_OIS_CAL_REG2,
+				NX_DW9784_OIS_CAL_REG3,
+			};
+			bool cal_wr = true;
+			for (unsigned k = 0u; k < 4u; k++) {
+				if (!s2_i2c_write16(&nx_live_bus, NX_DW9784_ADDR7,
+				    cal_regs[k], nx_live_ois_cal[k])) {
+					cal_wr = false;
+					break;
+				}
+			}
+			if (cal_wr) {
+				ois_cal_ok = true;
+				us(1000);
+			} else {
+				say("live: DW9784 OIS OTP cal write (0x108A..0x1090) NACK; continuing\n");
+			}
+		}
+		/* Step 3: CenteringOn (0x7012=1, 0x7011=1) */
 		ok = s2_i2c_write16(&nx_live_bus, NX_DW9784_ADDR7, NX_DW9784_REG_OIS_MODE, 0x0001u);
 	}
 	if (ok) {
 		us(1000);
-		ok = s2_i2c_write16(&nx_live_bus, NX_DW9784_ADDR7, NX_DW9784_REG_OIS_CENTER, ois_ctrl);
+		ok = s2_i2c_write16(&nx_live_bus, NX_DW9784_ADDR7, NX_DW9784_REG_OIS_CENTER,
+		    NX_DW9784_OIS_CENTER_HOLD);
+	}
+	if (ok && nx_live_ois_enable != 0u) {
+		/* Step 4: EnableOIS (0x7012=1, 0x7011=0) + Still submode (0x7013=0x8000, 0x7014=0x8000) */
+		us(1000);
+		ok = s2_i2c_write16(&nx_live_bus, NX_DW9784_ADDR7, NX_DW9784_REG_OIS_MODE, 0x0001u);
+		if (ok) {
+			us(1000);
+			ok = s2_i2c_write16(&nx_live_bus, NX_DW9784_ADDR7, NX_DW9784_REG_OIS_CENTER,
+			    NX_DW9784_OIS_ON);
+		}
+		if (ok) {
+			us(1000);
+			ok = s2_i2c_write16(&nx_live_bus, NX_DW9784_ADDR7, NX_DW9784_REG_OIS_SUBMODE,
+			    NX_DW9784_OIS_STILL);
+		}
+		if (ok) {
+			us(1000);
+			ok = s2_i2c_write16(&nx_live_bus, NX_DW9784_ADDR7, NX_DW9784_REG_OIS_COMMIT,
+			    NX_DW9784_OIS_STILL);
+		}
 	}
 	if (ok) {
 		us(1000);
 		ok = s2_i2c_write16(&nx_live_bus, NX_DW9784_ADDR7, NX_DW9784_REG_VCM_DAC,
-		    (uint16_t)NX_DW9784_INIT_CODE);
+		    nx_dw9784_dac_to_reg(NX_DW9784_INIT_CODE));
 	}
 	if (ok) {
 		us(1000);
@@ -7160,17 +7258,14 @@ nx_live_vcm_init_locked(void)
 	}
 	nx_live_vcm_ok = true;
 	nx_live_vcm_pos = NX_DW9784_INIT_CODE;
-	/*
-	 * One-shot read-only full OV50E40 EEPROM probe (0x50: Module/AWB/AF 0x0000..0x0027,
-	 * PDAF2D GainMap 17x13 + DCC 8x6 0x070E..0x0AEF, OIS 0x105D..0x1102).
-	 */
-	nx_live_eeprom_probe_locked();
 	(void)nx_live_vcm_walk_locked(nx_live_af_init);
 	nx_live_active_focus = nx_live_vcm_pos;
 	nx_live_staged_focus = nx_live_vcm_pos;
 	nx_live_staged_focus_valid = false;
-	say("live: DW9784 VCM+OIS ready (0x72, park_rb=%#06x, hyperfocal_dac=%u, ois=%s, soft-step<=%u)\n",
-	    rb, nx_live_vcm_pos, (ois_ctrl == NX_DW9784_OIS_ON) ? "active" : "center", NX_DW9784_SOFT_STEP);
+	say("live: DW9784 VCM+OIS ready (0x72, park_rb=%#06x(dac=%u), hyperfocal_dac=%u, ois=%s, ois_cal=%u, soft-step<=%u)\n",
+	    rb, nx_dw9784_reg_to_dac(rb), nx_live_vcm_pos,
+	    (nx_live_ois_enable != 0u) ? "still" : "center",
+	    ois_cal_ok ? 1u : 0u, NX_DW9784_SOFT_STEP);
 }
 
 /* ---- Unified SM8750 CSIPHY1 / CSIPHY2 / CSIPHY3 Bring-Up & Teardown ---- */
@@ -7505,12 +7600,14 @@ nx_live_stop_locked(const char *reason)
 		}
 		us(drain_us);
 	}
-	/* 2) Center DW9784 OIS & soft-park VCM back to rest code 400 BEFORE cutting ldom7 */
+	/* 2) DisableOIS (0x7012=1 -> 0x7011=1) & soft-park VCM to stock rest DAC 133 BEFORE cutting ldom7 */
 	if (nx_live_vcm_ok && nx_live_bus.taken) {
+		(void)s2_i2c_write16(&nx_live_bus, NX_DW9784_ADDR7, NX_DW9784_REG_OIS_MODE, 0x0001u);
+		us(1000);
 		(void)s2_i2c_write16(&nx_live_bus, NX_DW9784_ADDR7, NX_DW9784_REG_OIS_CENTER,
 		    NX_DW9784_OIS_CENTER_HOLD);
 		us(1000);
-		(void)nx_live_vcm_walk_locked(NX_DW9784_INIT_CODE);
+		(void)nx_live_vcm_walk_locked(NX_DW9784_PARK_CODE);
 		us(2000);
 	}
 	nx_live_vcm_ok = false;

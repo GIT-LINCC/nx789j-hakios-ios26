@@ -17,6 +17,7 @@ TEST_C = r'''
 
 #include "cam3ad_client.h"
 #include "cam3ad/cam3ad_ccm.h"
+#include "camera_isp.h"
 
 static void
 pack_raw10_row(uint8_t *dst, const uint16_t *px, uint32_t w)
@@ -93,6 +94,154 @@ test_awbbg_rggb_and_saturation(void)
 	free(line0);
 	free(raw);
 	printf("  [PASS] cam3ad_extract_awbbg_raw10 (RGGB/BGGR/14-bit/sat/black-clamp/1024-quads)\n");
+}
+
+static void
+test_bhist_extraction_and_remap(void)
+{
+	const uint32_t W = 4096u, H = 3072u, STRIDE = 5120u, BL = 64u;
+	uint8_t *raw = calloc((size_t)H * STRIDE, 1);
+	uint16_t *line0 = malloc(W * sizeof(uint16_t));
+	uint16_t *line1 = malloc(W * sizeof(uint16_t));
+	assert(raw && line0 && line1);
+
+	/* Left half: clean RGGB (R=264, G=464, B=314); Right half: saturated R=1020, G=500, B=500.
+	 * AWBBG excludes right half into sat_cnt, whereas BhistY MUST bin BOTH halves! */
+	for (uint32_t x = 0; x < W; x += 2u) {
+		if (x < W / 2u) {
+			line0[x + 0u] = 264u; line0[x + 1u] = 464u;
+			line1[x + 0u] = 464u; line1[x + 1u] = 314u;
+		} else {
+			line0[x + 0u] = 1020u; line0[x + 1u] = 500u;
+			line1[x + 0u] = 500u;  line1[x + 1u] = 500u;
+		}
+	}
+	for (uint32_t y = 0; y < H; y += 2u) {
+		pack_raw10_row(raw + (size_t)y * STRIDE, line0, W);
+		pack_raw10_row(raw + (size_t)(y + 1u) * STRIDE, line1, W);
+	}
+
+	cam3ad_bg_cell_t grid_a[CAM3AD_BG_CELLS], grid_b[CAM3AD_BG_CELLS];
+	uint32_t bhist[CAM3AD_BHIST_BINS];
+	cam3ad_extract_awbbg_raw10(raw, W, H, STRIDE, 0u, BL, grid_a);
+	cam3ad_extract_awbbg_bhist_raw10(raw, W, H, STRIDE, 0u, BL, grid_b, bhist);
+	assert(memcmp(grid_a, grid_b, sizeof(grid_a)) == 0);
+
+	/* Left: rn=213, gn=427, bn=267 -> (5*213+9*427+2*267+8)>>4 = 340
+	 * Right (saturated R=1020!): rn=1020, gn=465, bn=465 -> (5*1020+9*465+2*465+8)>>4 = 638 */
+	const uint32_t half_quads = (CAM3AD_BG_CELLS / 2u) * 1024u;
+	assert(bhist[340] == half_quads);
+	assert(bhist[638] == half_quads);
+	uint64_t total = 0ULL;
+	for (uint32_t i = 0; i < CAM3AD_BHIST_BINS; i++) total += bhist[i];
+	assert(total == (uint64_t)CAM3AD_BG_CELLS * 1024ULL);
+
+	/* Full-white saturation (1023 across all channels) MUST land in top bin 1023! */
+	for (uint32_t x = 0; x < W; x++) { line0[x] = 1023u; line1[x] = 1023u; }
+	for (uint32_t y = 0; y < H; y += 2u) {
+		pack_raw10_row(raw + (size_t)y * STRIDE, line0, W);
+		pack_raw10_row(raw + (size_t)(y + 1u) * STRIDE, line1, W);
+	}
+	cam3ad_extract_awbbg_bhist_raw10(raw, W, H, STRIDE, 0u, BL, grid_b, bhist);
+	assert(grid_b[0].valid_cnt == 0u && grid_b[0].sat_cnt == 1024u);
+	assert(bhist[1023] == CAM3AD_BG_CELLS * 1024u);
+
+	/* All-black (<= BL) MUST clamp cleanly to bin 0 without underflow */
+	memset(raw, 0, (size_t)H * STRIDE);
+	cam3ad_extract_awbbg_bhist_raw10(raw, W, H, STRIDE, 0u, BL, NULL, bhist);
+	assert(bhist[0] == CAM3AD_BG_CELLS * 1024u);
+
+	/* Test total_scale photometric remapping (brighten + clip, darken, identity, in-place, NaN/neg) */
+	uint32_t src_h[CAM3AD_BHIST_BINS] = { 0 };
+	uint32_t dst_h[CAM3AD_BHIST_BINS] = { 0 };
+	src_h[0] = 100u;
+	src_h[40] = 500u;
+	src_h[600] = 300u;
+	src_h[1023] = 200u;
+
+	cam3ad_remap_bhist_y(src_h, dst_h, 2.0f);
+	assert(dst_h[0] == 100u);
+	assert(dst_h[80] == 500u);
+	assert(dst_h[1023] == 500u); /* 600*2->1023 merged with 1023*2->1023 */
+	uint64_t rsum = 0ULL;
+	for (uint32_t i = 0; i < CAM3AD_BHIST_BINS; i++) rsum += dst_h[i];
+	assert(rsum == 1100ULL);
+
+	cam3ad_remap_bhist_y(src_h, dst_h, 0.5f);
+	assert(dst_h[0] == 100u);
+	assert(dst_h[20] == 500u);
+	assert(dst_h[300] == 300u);
+	assert(dst_h[512] == 200u);
+
+	/* In-place + identity + adversarial scales (NaN, <=0, huge) */
+	memcpy(dst_h, src_h, sizeof(src_h));
+	cam3ad_remap_bhist_y(dst_h, dst_h, 1.005f);
+	assert(memcmp(dst_h, src_h, sizeof(src_h)) == 0);
+	cam3ad_remap_bhist_y(src_h, dst_h, NAN);
+	assert(memcmp(dst_h, src_h, sizeof(src_h)) == 0);
+	cam3ad_remap_bhist_y(src_h, dst_h, -2.0f);
+	assert(memcmp(dst_h, src_h, sizeof(src_h)) == 0);
+	cam3ad_remap_bhist_y(src_h, dst_h, 0.0f);
+	assert(memcmp(dst_h, src_h, sizeof(src_h)) == 0);
+
+	free(line1);
+	free(line0);
+	free(raw);
+	printf("  [PASS] cam3ad_extract_awbbg_bhist_raw10 + cam3ad_remap_bhist_y (sat-bins/Y-weights/total_scale)\n");
+}
+
+static void
+test_bhist_slot_abi_and_drc_direct(void)
+{
+	/* Verify Stock Qualcomm AECAlgoInputBayerHist 112-byte (0x70) slot layout & IPC compatibility */
+	assert(sizeof(cam3ad_aec_bhist_slot_t) == 112u);
+	assert(sizeof(cam3ad_aec_bhist_slot_t[4]) == 0x1c0u);
+	assert(offsetof(cam3ad_aec_bhist_slot_t, channelCount) == 0x00u);
+	assert(offsetof(cam3ad_aec_bhist_slot_t, pChannelData) == 0x08u);
+	assert(offsetof(cam3ad_aec_bhist_slot_t, channelColor) == 0x40u);
+	assert(offsetof(cam3ad_aec_bhist_slot_t, binCount)     == 0x5cu);
+	assert(offsetof(cam3ad_aec_bhist_slot_t, isSkipStats)  == 0x60u);
+	assert(offsetof(cam3ad_aec_bhist_slot_t, isEven)       == 0x64u);
+	assert(offsetof(cam3ad_aec_bhist_slot_t, exposureType) == 0x68u);
+	assert(CAM3AD_STEP_3A_REQ_V1_BYTES == 61472u);
+	assert(sizeof(cam3ad_step_3a_req_t) == 65568u);
+	assert(CAM3AD_F_HAS_BHIST == (1u << 3));
+
+	/* Verify isp_set_drc_direct: zero EMA lag, [1.0, 3.0] clamp, 0.002f deadband, NaN/NULL guard */
+	struct isp isp;
+	isp_init(&isp);
+	assert(fabsf(isp.drc - 1.0f) < 1e-6f);
+	uint8_t mid_1x = isp.gamma[512];
+
+	/* Direct jump to 1.80x in a single step (unlike isp_set_drc which lags at 1.20x) */
+	isp_set_drc_direct(&isp, 1.80f);
+	assert(fabsf(isp.drc - 1.80f) < 1e-6f);
+	assert(isp.gamma[512] > mid_1x);
+
+	/* Deadband <= 0.002f ignores micro-jitter; > 0.002f updates immediately */
+	isp_set_drc_direct(&isp, 1.8015f);
+	assert(fabsf(isp.drc - 1.80f) < 1e-6f);
+	isp_set_drc_direct(&isp, 1.803f);
+	assert(fabsf(isp.drc - 1.803f) < 1e-6f);
+
+	/* Clamp [1.0f, 3.0f] and NaN/Inf/NULL safety */
+	isp_set_drc_direct(&isp, 4.2f);
+	assert(fabsf(isp.drc - 3.0f) < 1e-6f);
+	isp_set_drc_direct(&isp, 0.5f);
+	assert(fabsf(isp.drc - 1.0f) < 1e-6f);
+	isp_set_drc_direct(&isp, 2.40f);
+	assert(fabsf(isp.drc - 2.40f) < 1e-6f);
+	isp_set_drc_direct(&isp, NAN);
+	isp_set_drc_direct(&isp, INFINITY);
+	isp_set_drc_direct(NULL, 1.5f);
+	assert(fabsf(isp.drc - 2.40f) < 1e-6f);
+
+	/* Confirm legacy isp_set_drc still preserves EMA behavior & 2.5f ceiling */
+	isp_init(&isp);
+	isp_set_drc(&isp, 1.80f);
+	assert(fabsf(isp.drc - 1.20f) < 1e-4f);
+
+	printf("  [PASS] aec_bhist_slot_t (112B ABI) + isp_set_drc_direct (no-EMA/0.002-deadband/clamp-3.0)\n");
 }
 
 static void
@@ -236,6 +385,8 @@ main(int argc, char **argv)
 	assert(sizeof(cam3ad_bg_cell_t) == 20u);
 	assert(sizeof(cam3ad_msg_hdr_t) == 16u);
 	test_awbbg_rggb_and_saturation();
+	test_bhist_extraction_and_remap();
+	test_bhist_slot_abi_and_drc_direct();
 	test_exposure_quantization();
 	test_cc14_tuned_parser_and_eval(argc >= 2 ? argv[1] : "");
 	printf("TEST_CAM3AD_T151_HOST_PASS\n");
@@ -269,6 +420,7 @@ def main() -> int:
             str(src),
             str(repo / "userland/cam3ad_client.c"),
             str(repo / "userland/cam3ad/cam3ad_ccm.c"),
+            str(repo / "userland/camera_isp.c"),
             "-lm",
             "-o", str(exe),
         ]
