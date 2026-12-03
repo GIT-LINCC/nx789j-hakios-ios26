@@ -70,14 +70,13 @@ apfs_ticks(void)
 #endif
 
 /*
- * How many blocks of metadata to keep (8 MB at 4096 bytes a block).  64 was plenty from a
- * disk in memory; from the phone's flash a block not kept is a random 4 KB read of 113 us.
- * A walk of the whole root volume read 123940 blocks with 64 kept, 83841 with 512, 63789
- * with 2048 and 61831 with 8192.  Found through a hash of the address, the one to give up
+ * How many blocks of metadata to keep (16 MB at 4096 bytes a block on 8 GiB NX789J).
+ * 64 was plenty from a disk in memory; from the phone's flash a block not kept is a
+ * random 4 KB read of ~100 us.  Found through a hash of the address, the one to give up
  * picked by a clock hand (a block used since the hand last passed gets another round).
  */
-#define APFS_CACHE_BLOCKS 2048
-#define APFS_CACHE_HASH   4096          /* a power of two */
+#define APFS_CACHE_BLOCKS 4096
+#define APFS_CACHE_HASH   8192          /* a power of two */
 
 /* Room for a symbolic link's target (Darwin's own limit is 1024 bytes; it is kept in an xattr) */
 #define APFS_LINK_MAX 4096
@@ -166,7 +165,7 @@ struct apfs_omap {
  * The mount is read-only at one checkpoint, so an answer never goes stale.  One cache
  * for the container's map and its volumes', direct-mapped, made at apfs_nx_open.
  */
-#define APFS_OMAP_CACHE 2048            /* a power of two */
+#define APFS_OMAP_CACHE 4096            /* a power of two (12-bit index, 128 KiB) */
 
 struct apfs_omap_hit {
 	uint64_t map;                   /* which object map: the root of its tree */

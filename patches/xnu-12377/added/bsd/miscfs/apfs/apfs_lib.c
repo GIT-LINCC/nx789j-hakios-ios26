@@ -70,23 +70,57 @@ be32(const uint8_t *p)
 }
 
 /*
+ * Exact modulo (2^32 - 1) reduction without 64-bit hardware division (udiv).
+ * For any uint64_t x:
+ *   step 1: (x & 0xFFFFFFFF) + (x >> 32) <= 2*(2^32 - 1) = 0x1FFFFFFFE
+ *   step 2: (x & 0xFFFFFFFF) + (x >> 32) <= 0xFFFFFFFF + 1 = 0x100000000
+ *   step 3: subtract 0xFFFFFFFF if >= 0xFFFFFFFF -> exact result in [0, 0xFFFFFFFE].
+ */
+static inline uint64_t
+apfs_fletcher_fold(uint64_t x)
+{
+	x = (x & 0xFFFFFFFFULL) + (x >> 32);
+	x = (x & 0xFFFFFFFFULL) + (x >> 32);
+	if (x >= 0xFFFFFFFFULL) {
+		x -= 0xFFFFFFFFULL;
+	}
+	return x;
+}
+
+/*
  * Fletcher-64 as APFS uses it: over the block with its own checksum field included, the
  * result is zero; over the block after the field, the result is what the field holds.
+ *
+ * Deferred reduction every 512 32-bit words (2048 B) is bit-exact identical to reducing
+ * mod 0xFFFFFFFF every word while eliminating ~2,040 64-bit udiv instructions per 4 KiB
+ * metadata block (zero overflow proof: after 512 words, sum1 < 513 * 2^32 < 2^42 and
+ * sum2 < (513 + 512*513/2) * 2^32 < 2^50 << 2^64).
  */
 uint64_t
 apfs_fletcher64(const uint8_t *data, size_t len)
 {
 	const uint64_t mod = 0xFFFFFFFFULL;
 	uint64_t sum1 = 0, sum2 = 0;
-	size_t i;
+	size_t nwords = len >> 2;
+	size_t idx = 0;
 
-	for (i = 0; i + 4 <= len; i += 4) {
-		sum1 = (sum1 + le32(data + i)) % mod;
-		sum2 = (sum2 + sum1) % mod;
+	while (idx < nwords) {
+		size_t chunk = nwords - idx;
+		size_t j;
+
+		if (chunk > 512u) {
+			chunk = 512u;
+		}
+		for (j = 0; j < chunk; j++, idx++) {
+			sum1 += le32(data + (idx << 2));
+			sum2 += sum1;
+		}
+		sum1 = apfs_fletcher_fold(sum1);
+		sum2 = apfs_fletcher_fold(sum2);
 	}
 	{
-		uint64_t c1 = mod - ((sum1 + sum2) % mod);
-		uint64_t c2 = mod - ((sum1 + c1) % mod);
+		uint64_t c1 = mod - apfs_fletcher_fold(sum1 + sum2);
+		uint64_t c2 = mod - apfs_fletcher_fold(sum1 + c1);
 		return (c2 << 32) | c1;
 	}
 }
@@ -896,7 +930,9 @@ omap_find(struct apfs_omap *omap, uint64_t oid, apfs_xid_t want_xid, uint64_t *a
 	if (tree->nx->omap_cache != NULL) {
 		uint64_t h = (oid ^ (tree->root * 0xff51afd7ed558ccdULL)) * 0x9E3779B97F4A7C15ULL;
 
-		hit = &tree->nx->omap_cache[h >> 53 & (APFS_OMAP_CACHE - 1)];
+		_Static_assert(APFS_OMAP_CACHE == 4096u, "omap hash shift 52 expects 4096 entries");
+		_Static_assert((APFS_CACHE_HASH & (APFS_CACHE_HASH - 1)) == 0, "APFS_CACHE_HASH must be power of two");
+		hit = &tree->nx->omap_cache[(h >> 52) & (APFS_OMAP_CACHE - 1)];
 		if (hit->oid == oid && oid != 0 && hit->xid == want_xid &&
 		    hit->map == tree->root) {
 			tree->nx->omap_hits++;

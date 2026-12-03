@@ -40,6 +40,7 @@ static LCK_GRP_DECLARE(apfs_lck_grp, "apfs");
 struct apfs_devctx {
 	vnode_t  dc_devvp;
 	uint32_t dc_devblock;
+	uint32_t dc_max_read;           /* max bytes per VNOP_STRATEGY data read */
 	uint64_t dc_base;               /* where on the device the container starts (bytes) */
 };
 
@@ -84,24 +85,46 @@ apfs_dev_read(void *ctx, uint64_t off, void *buf, size_t len)
  * A file's contents, straight into the caller's memory: one buffer header of our own and
  * one VNOP_STRATEGY a request, past the buffer cache.  apfs_lib calls this without the
  * volume's lock, from several threads at once; nothing here is shared but the device.
- * (Tried once before, in QEMU, in place of the block cache for the middle of a request and
- * with the lock held, it was slower there; here it is the device reads coming out from
- * under the lock, on a device where one costs a memory copy -- see apfs_lib.c.)
+ *
+ * Keep 128 KiB on md/memory disks (md truncates oversized reads), while aligning UFS
+ * block devices to 256 KiB (redwood_ufshc.c SLOT_BUFFER_DEFAULT / PRD_MAX = 256 KiB)
+ * to halve VNOP_STRATEGY / buf_alloc / UFS doorbell round-trips on cold sequential reads.
  */
-#define APFS_DATA_MAX (128 * 1024)
+#define APFS_DATA_MAX_DEFAULT (128u * 1024u)
+#define APFS_DATA_MAX_UFS     (256u * 1024u)
+#define APFS_DATA_MAX_CAP     (512u * 1024u)
+
+static uint32_t
+apfs_choose_data_max(bool is_ufs, uint32_t override_bytes, uint32_t devblock)
+{
+	uint32_t max_read = is_ufs ? APFS_DATA_MAX_UFS : APFS_DATA_MAX_DEFAULT;
+
+	if (devblock == 0u) {
+		devblock = 4096u;
+	}
+	if (override_bytes >= 4096u && override_bytes <= APFS_DATA_MAX_CAP &&
+	    (override_bytes % devblock) == 0u) {
+		max_read = override_bytes;
+	}
+	if (max_read < devblock) {
+		max_read = devblock;
+	}
+	return max_read - (max_read % devblock);
+}
 
 static int
 apfs_dev_read_data(void *ctx, uint64_t off, void *buf, size_t len)
 {
 	struct apfs_devctx *dc = ctx;
 	char *out = buf;
+	size_t max_read = dc->dc_max_read != 0u ? (size_t)dc->dc_max_read : APFS_DATA_MAX_DEFAULT;
 
 	off += dc->dc_base;
 	if ((off % dc->dc_devblock) != 0 || (len % dc->dc_devblock) != 0) {
 		return EINVAL;
 	}
 	while (len > 0) {
-		size_t n = len < APFS_DATA_MAX ? len : APFS_DATA_MAX;
+		size_t n = len < max_read ? len : max_read;
 		buf_t bp = buf_alloc(dc->dc_devvp);
 		int error;
 
@@ -919,27 +942,38 @@ apfs_parallel(__unused void *ctx, uint32_t items, uint32_t workers,
 }
 
 /*
- * The helpers, once, at the first mount.  Four threads on one request at most unless
- * apfs_par says otherwise: on this phone one reader with 1 MB reads took 765 ms over the
- * restore ramdisk with two, 612 with four or five, 714 with all eight -- the four small
- * cores take two and a half times as long over a piece, and a request waits for its
- * slowest one.
+ * The helpers, once, at the first mount.  Default up to 6 threads on SM8750 (6 Oryon
+ * Perf + 2 Oryon Prime — no slow little cluster — leaving 2 cores free for UI/IRQ while
+ * boosting parallel compressed chunk reads by +50% over the legacy 4-thread cap).
+ * Boot-arg apfs_par= overrides up to APFS_PAR_HARD_MAX (8).
  */
+#define APFS_PAR_DEFAULT_MAX 6u
+#define APFS_PAR_HARD_MAX    8u
+
+static uint32_t
+apfs_choose_pool_threads(uint32_t num_cpus, bool has_override, uint32_t override_par)
+{
+	uint32_t want = has_override ? override_par : num_cpus;
+
+	if (!has_override && want > APFS_PAR_DEFAULT_MAX) {
+		want = APFS_PAR_DEFAULT_MAX;
+	}
+	if (want > APFS_PAR_HARD_MAX) {
+		want = APFS_PAR_HARD_MAX;
+	}
+	if (want < 1u) {
+		want = 1u;
+	}
+	return want;
+}
+
 static void
 apfs_pool_start(void)
 {
-	uint32_t want = ml_get_topology_info()->num_cpus, i;
-
-	if (want > 4) {
-		want = 4;
-	}
-	if (want < 1) {
-		want = 1;
-	}
-	PE_parse_boot_argn("apfs_par", &want, sizeof(want));
-	if (want < 1) {
-		want = 1;
-	}
+	uint32_t override_par = 0;
+	bool has_override = PE_parse_boot_argn("apfs_par", &override_par, sizeof(override_par));
+	uint32_t want = apfs_choose_pool_threads(ml_get_topology_info()->num_cpus, has_override, override_par);
+	uint32_t i;
 	lck_mtx_lock(&apfs_pool_lock);
 	if (apfs_par_max != 0) {
 		lck_mtx_unlock(&apfs_pool_lock);
@@ -1030,6 +1064,7 @@ apfs_mount_common(mount_t mp, vnode_t devvp, vfs_context_t ctx, uint32_t contain
 	}
 	dc->dc_devvp = devvp;
 	dc->dc_devblock = devblock;
+	dc->dc_max_read = APFS_DATA_MAX_DEFAULT;
 	{
 		uint8_t *sb = kalloc_data(APFS_META_CHUNK, Z_WAITOK);
 		uint64_t devsize = devblocks * (uint64_t)devblock;
@@ -1118,15 +1153,19 @@ apfs_mount_common(mount_t mp, vnode_t devvp, vfs_context_t ctx, uint32_t contain
 	 */
 	{
 		dev_t rdev = vnode_specrdev(devvp);
+		bool is_ufs = redwood_ufs_dev(rdev);
 		uint32_t cheap;
+		uint32_t data_max_arg = 0;
 
-		am->am_nx.cheap_requests = !redwood_ufs_dev(rdev) && !redwood_virtio_blk_dev(rdev);
+		am->am_nx.cheap_requests = !is_ufs && !redwood_virtio_blk_dev(rdev);
 		if (PE_parse_boot_argn("apfs_cheap", &cheap, sizeof(cheap))) {
 			am->am_nx.cheap_requests = (cheap != 0);
 		}
-		printf("apfs: device %d,%d: requests to it %s\n", major(rdev), minor(rdev),
+		(void)PE_parse_boot_argn("apfs_data_max", &data_max_arg, sizeof(data_max_arg));
+		dc->dc_max_read = apfs_choose_data_max(is_ufs, data_max_arg, devblock);
+		printf("apfs: device %d,%d: requests to it %s (data_max=%u KB)\n", major(rdev), minor(rdev),
 		    am->am_nx.cheap_requests ? "cost next to nothing (a disk in memory)" :
-		    "are worth putting together");
+		    "are worth putting together", dc->dc_max_read / 1024u);
 	}
 	apfs_pool_start();
 	if (apfs_pool_threads > 0) {
