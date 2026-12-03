@@ -6124,9 +6124,9 @@ mpss_m2_dms_online_eval(uint32_t probe_mode, bool bb_bridge_active, bool dms_onl
 static bool
 mpss_m2_dms_encode_set_op_mode(uint8_t op_mode, uint8_t *out, uint32_t cap, uint32_t *out_len)
 {
-	uint32_t pos = 0U;
+	uint32_t pos = 7U;
 
-	if (out == NULL || out_len == NULL || cap < 4U) {
+	if (out == NULL || out_len == NULL || cap < 11U) {
 		return false;
 	}
 	if (!m1_tlv_put(out, cap, &pos, 0x01U, &op_mode, 1U)) {

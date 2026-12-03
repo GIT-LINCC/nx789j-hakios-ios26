@@ -707,14 +707,20 @@ test_dms_online_and_bridge_gates(void)
 		assert(nm != NULL && nm[0] != '\0');
 	}
 
-	/* E8. Golden wire vectors for QMI_DMS_SET_OP_MODE (0x002E / 46U): TLV 0x01 len=1 val=0|1 */
+	/* E8. Golden wire vectors for QMI_DMS_SET_OP_MODE (0x002E / 46U): 7B QMI hdr slot + 4B TLV 0x01 */
 	uint8_t buf[16];
 	uint32_t blen = 0U;
+	const uint8_t *tv = NULL;
+	uint16_t tl = 0U;
 	assert(mpss_m2_dms_encode_set_op_mode(QMI_DMS_OP_ONLINE, buf, sizeof(buf), &blen));
-	assert(blen == 4U && buf[0] == 0x01U && buf[1] == 0x01U && buf[2] == 0x00U && buf[3] == 0x00U);
+	assert(blen == 11U && blen >= 7U);
+	assert(buf[7] == 0x01U && buf[8] == 0x01U && buf[9] == 0x00U && buf[10] == 0x00U);
+	assert(m1_tlv_find(buf + 7U, blen - 7U, 0x01U, &tv, &tl) && tl == 1U && tv[0] == 0x00U);
 	assert(mpss_m2_dms_encode_set_op_mode(QMI_DMS_OP_LPM, buf, sizeof(buf), &blen));
-	assert(blen == 4U && buf[0] == 0x01U && buf[1] == 0x01U && buf[2] == 0x00U && buf[3] == 0x01U);
-	assert(!mpss_m2_dms_encode_set_op_mode(QMI_DMS_OP_ONLINE, buf, 3U, &blen));
+	assert(blen == 11U && blen >= 7U);
+	assert(buf[7] == 0x01U && buf[8] == 0x01U && buf[9] == 0x00U && buf[10] == 0x01U);
+	assert(m1_tlv_find(buf + 7U, blen - 7U, 0x01U, &tv, &tl) && tl == 1U && tv[0] == 0x01U);
+	assert(!mpss_m2_dms_encode_set_op_mode(QMI_DMS_OP_ONLINE, buf, 10U, &blen));
 	assert(!mpss_m2_dms_encode_set_op_mode(QMI_DMS_OP_ONLINE, NULL, sizeof(buf), &blen));
 	assert(!mpss_m2_dms_encode_set_op_mode(QMI_DMS_OP_ONLINE, buf, sizeof(buf), NULL));
 
