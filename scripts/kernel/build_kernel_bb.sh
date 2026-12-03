@@ -500,7 +500,7 @@ llvm_objdump = (
 )
 assert llvm_objdump, "llvm-objdump not found in PATH"
 
-# Mandatory baseband/UFS objects that MUST exist and have FP_ARITH=0
+# Mandatory baseband/UFS/voice/coex objects that MUST exist and have FP_ARITH=0
 mandatory = [
     obj_root / "bsd/DEVELOPMENT/hakios_bb_efs.o",
     obj_root / "bsd/DEVELOPMENT/hakios_nx789j_tftp.o",
@@ -512,6 +512,10 @@ mandatory = [
     obj_root / "bsd/DEVELOPMENT/redwood_ufshc.o",
     obj_root / "osfmk/DEVELOPMENT/mc_provider.o",
     obj_root / "bsd/DEVELOPMENT/esp_core.o",
+    obj_root / "bsd/DEVELOPMENT/redwood_speaker.o",
+    obj_root / "bsd/DEVELOPMENT/hakios_dada_audio.o",
+    obj_root / "bsd/DEVELOPMENT/hakios_dada_wifi.o",
+    obj_root / "bsd/DEVELOPMENT/redwood_adsp.o",
 ]
 
 check_set: list[Path] = []
@@ -628,6 +632,15 @@ groups = {
         "_hakios_ipa_poll",
         "_sysctl__hw_nx789j_ipa_stats",
     ],
+    "m7_voice_audio": [
+        "_redwood_speaker_set_route",
+        "_redwood_speaker_get_route",
+        "_redwood_speaker_has_receiver_profile",
+        "_hakios_dada_audio_set_voice_mode",
+        "_hakios_dada_audio_get_voice_mode",
+        "_sysctl__hw_nx789j_voice_mode",
+        "_sysctl__hw_nx789j_voice_audio_stats",
+    ],
     "core_baseline": [
         "_redwood_ufs_init",
         "_ufshc_write",
@@ -714,7 +727,8 @@ PY
     test_mpss_m2_host.py \
     test_bb_m3_host.py \
     test_ipa_v55_host.py \
-    test_ipsec_3des_host.py; do
+    test_ipsec_3des_host.py \
+    test_voice_audio_m7_host.py; do
     if [ -f "$SYNC/scripts/kernel/$opt_suite" ]; then
       run_isolated_suite "$SYNC/scripts/kernel/$opt_suite"
     else

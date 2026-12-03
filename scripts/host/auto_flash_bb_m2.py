@@ -223,7 +223,7 @@ def evaluate_m2_telemetry(
 
         n = p["nas"]
         if n:
-            if n.get("reg") == "1/HOME":
+            if n.get("reg") in ("1/HOME", "1/registered"):
                 nas_reg_home = True
             rat = n.get("rat", "none")
             if rat and rat not in ("none", "NO_SRV", "unknown"):
@@ -246,7 +246,7 @@ def evaluate_m2_telemetry(
     if re.search(r"mpss-m2:\s+UIM provisioning STOPPED \(pin_(?:req|blk)_stop; NEVER sending PIN\)", combined_log):
         if uim_prov_attempted == 0:
             uim_pin_stopped = True
-    if re.search(r"mpss-m2:\s+NAS SERVING\([^)]*\):\s+reg=1\(HOME\)", combined_log):
+    if re.search(r"mpss-m2:\s+NAS SERVING\([^)]*\):\s+reg=1\((?:HOME|registered)\)", combined_log):
         nas_reg_home = True
 
     # Strictly forbid retrying UIM 0x0038 (> 1 attempt) or sending PIN when PIN-locked

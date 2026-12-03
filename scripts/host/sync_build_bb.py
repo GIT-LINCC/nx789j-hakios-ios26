@@ -42,6 +42,9 @@ SYNC_SUBDIRS = (
     "loader",
     "scripts/kernel",
 )
+SYNC_EXTRA_FILES = (
+    "userland/audio_plugin.c",
+)
 
 TEXT_SUFFIXES = {
     ".c", ".cc", ".cpp", ".h", ".hpp", ".inc", ".s", ".S",
@@ -119,8 +122,16 @@ def collect_changed_sources() -> list[str]:
         "bsd/dev/hakios_bb_efs.c",
         "bsd/dev/hakios_nx789j_tftp.c",
         "bsd/dev/hakios_nx789j_modem.c",
+        "bsd/dev/hakios_bb_qmux.c",
+        "bsd/dev/hakios_ipa_v55.c",
         "bsd/dev/redwood_ufs.c",
         "bsd/dev/redwood_ufshc.c",
+        "bsd/dev/redwood_speaker.c",
+        "bsd/dev/hakios_dada_audio.c",
+        "bsd/dev/hakios_dada_wifi.c",
+        "bsd/dev/redwood_adsp.c",
+        "iokit/Kernel/HakiosBaseband.cpp",
+        "osfmk/minicrypto/mc_provider.c",
     }
     try:
         res = subprocess.run(
@@ -167,6 +178,20 @@ def build_sync_tarball() -> tuple[bytes, int, list[str]]:
                 ti.mtime = int(p.stat().st_mtime)
                 tf.addfile(ti, io.BytesIO(data))
                 count += 1
+
+        for extra_rel in SYNC_EXTRA_FILES:
+            ep = REPO / extra_rel
+            if not ep.is_file():
+                continue
+            data = ep.read_bytes()
+            if is_text_file(ep, data):
+                data = data.replace(b"\r\n", b"\n")
+            ti = tarfile.TarInfo(name=extra_rel)
+            ti.size = len(data)
+            ti.mode = 0o755 if ep.suffix in EXEC_SUFFIXES else 0o644
+            ti.mtime = int(ep.stat().st_mtime)
+            tf.addfile(ti, io.BytesIO(data))
+            count += 1
 
         manifest_bytes = ("\n".join(changed_sources) + "\n").encode("utf-8")
         mi = tarfile.TarInfo(name=".bb_changed_sources.txt")
