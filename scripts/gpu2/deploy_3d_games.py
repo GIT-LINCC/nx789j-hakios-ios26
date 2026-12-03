@@ -21,6 +21,9 @@ from pathlib import Path
 
 HOT_PY = Path(r"H:\nx789j-hakios-ios26\scripts\host\hot.py")
 ENV_BIN = "/var/jb/usr/bin/env"
+SYSCTL_BIN = "/var/jb/usr/sbin/sysctl"
+CP_BIN = "/var/jb/usr/bin/cp"
+CHOWN_BIN = "/var/jb/usr/bin/chown"
 UICACHE_BIN = "/var/jb/usr/bin/uicache"
 UIOPEN_BIN = "/var/jb/usr/bin/uiopen"
 JB_APPS_ROOT = "/var/jb/Applications"
@@ -95,11 +98,11 @@ def build_deploy_manifest(cache_dir: Path, include_q3: bool = False) -> list[tup
         (cache_dir / "vkQuake.app" / "Info.plist", f"{JB_APPS_ROOT}/vkQuake.app/Info.plist", "0644"),
         (cache_dir / "vkQuake.app" / "PkgInfo", f"{JB_APPS_ROOT}/vkQuake.app/PkgInfo", "0644"),
         (cache_dir / "vkQuake.app" / "Assets.car", f"{JB_APPS_ROOT}/vkQuake.app/Assets.car", "0644"),
+        (cache_dir / "vkQuake.app" / "AppIcon60x60@2x.png", f"{JB_APPS_ROOT}/vkQuake.app/AppIcon60x60@2x.png", "0644"),
+        (cache_dir / "vkQuake.app" / "AppIcon76x76@2x~ipad.png", f"{JB_APPS_ROOT}/vkQuake.app/AppIcon76x76@2x~ipad.png", "0644"),
+        (cache_dir / "vkQuake.app" / "mod-sources.json", f"{JB_APPS_ROOT}/vkQuake.app/mod-sources.json", "0644"),
         (cache_dir / "vkQuake.app" / "id1" / "pak0.pak", f"{JB_APPS_ROOT}/vkQuake.app/id1/pak0.pak", "0644"),
         (cache_dir / "vkQuake.app" / "id1" / "bench_gpu.cfg", f"{JB_APPS_ROOT}/vkQuake.app/id1/bench_gpu.cfg", "0644"),
-        # Mirror LibreQuake id1/ into mobile Documents for UIKit launcher discovery
-        (cache_dir / "vkQuake.app" / "id1" / "pak0.pak", f"{MOBILE_DOCS_ID1}/pak0.pak", "0644"),
-        (cache_dir / "vkQuake.app" / "id1" / "bench_gpu.cfg", f"{MOBILE_DOCS_ID1}/bench_gpu.cfg", "0644"),
     ]
     if include_q3:
         items.extend([
@@ -147,6 +150,13 @@ def deploy_apps(port: str | None, cache_dir: Path, include_q3: bool, launch_bund
             raise FileNotFoundError(f"Missing staged artifact: {local_p}")
         hot(port, "push", str(local_p), remote_p, "--mode", mode, dry_run=dry_run, timeout=300)
 
+    # Mirror LibreQuake id1/ into mobile Documents locally (fast APFS copy, mobile:mobile uid 501)
+    assert_safe_device_path(f"{MOBILE_DOCS_ID1}/pak0.pak")
+    hot(port, "run", "/bin/mkdir", "-p", MOBILE_DOCS_ID1, dry_run=dry_run)
+    hot(port, "run", CP_BIN, "-f", f"{JB_APPS_ROOT}/vkQuake.app/id1/pak0.pak", f"{MOBILE_DOCS_ID1}/pak0.pak", dry_run=dry_run)
+    hot(port, "run", CP_BIN, "-f", f"{JB_APPS_ROOT}/vkQuake.app/id1/bench_gpu.cfg", f"{MOBILE_DOCS_ID1}/bench_gpu.cfg", dry_run=dry_run)
+    hot(port, "run", CHOWN_BIN, "-R", "501:501", MOBILE_DOCS_ID1, dry_run=dry_run)
+
     # Register SpringBoard icons via rootless uicache (zero system-partition writes)
     hot(port, "run", UICACHE_BIN, "-p", f"{JB_APPS_ROOT}/Redwood3DBench.app", dry_run=dry_run)
     hot(port, "run", UICACHE_BIN, "-p", f"{JB_APPS_ROOT}/vkQuake.app", dry_run=dry_run)
@@ -155,7 +165,7 @@ def deploy_apps(port: str | None, cache_dir: Path, include_q3: bool, launch_bund
     hot(port, "run", UICACHE_BIN, "-l", dry_run=dry_run)
 
     if launch_bundle:
-        hot(port, "run", UIOPEN_BIN, "-b", launch_bundle, dry_run=dry_run)
+        hot(port, "run", UIOPEN_BIN, "--bundleid", launch_bundle, dry_run=dry_run)
 
 
 def render_comparison_markdown(before: dict, after: dict) -> str:
@@ -207,11 +217,11 @@ def run_perf1_ab(port: str | None, cache_dir: Path, profile_cpu: int | None, fan
 
     try:
         if profile_cpu is not None:
-            hot(port, "sysctl", "hw.nx789j_cpu_profile", str(profile_cpu), dry_run=dry_run)
+            hot(port, "run", SYSCTL_BIN, "-w", f"hw.nx789j_cpu_profile={profile_cpu}", dry_run=dry_run)
         if fan_auto is not None:
-            hot(port, "sysctl", "hw.nx789j_fan_auto", str(fan_auto), dry_run=dry_run)
+            hot(port, "run", SYSCTL_BIN, "-w", f"hw.nx789j_fan_auto={fan_auto}", dry_run=dry_run)
         if lock_gpu_mhz is not None:
-            hot(port, "sysctl", "hw.nx789j_gpu_lock_mhz", str(lock_gpu_mhz), dry_run=dry_run)
+            hot(port, "run", SYSCTL_BIN, "-w", f"hw.nx789j_gpu_lock_mhz={lock_gpu_mhz}", dry_run=dry_run)
 
         gpu_pre = hot(port, "sysctl", "hw.nx789j_gpu_stats", dry_run=dry_run)
         res = {"meta": {"label": f"perf-trial1 (cpu={profile_cpu}, fan={fan_auto}, gpu_lock={lock_gpu_mhz})", "gpu_pre": gpu_pre.strip()}, "vk": {}, "metal": {}}
@@ -258,9 +268,9 @@ def run_perf1_ab(port: str | None, cache_dir: Path, profile_cpu: int | None, fan
         return res
     finally:
         if lock_gpu_mhz is not None:
-            hot(port, "sysctl", "hw.nx789j_gpu_lock_mhz", "0", dry_run=dry_run)
+            hot(port, "run", SYSCTL_BIN, "-w", "hw.nx789j_gpu_lock_mhz=0", dry_run=dry_run)
         if profile_cpu is not None:
-            hot(port, "sysctl", "hw.nx789j_cpu_profile", "1", dry_run=dry_run)
+            hot(port, "run", SYSCTL_BIN, "-w", "hw.nx789j_cpu_profile=0", dry_run=dry_run)
         hot(port, "run", "/bin/rm", "-rf", TMP_BENCH_DIR, dry_run=dry_run)
 
 
