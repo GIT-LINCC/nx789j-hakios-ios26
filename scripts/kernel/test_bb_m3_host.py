@@ -51,6 +51,7 @@ THIS_PY = Path(__file__).resolve()
 
 C_HARNESS = r"""
 #include <assert.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -65,6 +66,20 @@ extern void hakios_bb_qmux_set_default_pdp_cb(hakios_bb_pdp_cb_fn cb, void *ctx)
 extern void hakios_bb_qmux_set_pdp_block_mask(struct hakios_bb_qmux *q, uint32_t blocked_mask);
 extern void hakios_bb_qmux_set_voice_dial_tlv_strip(struct hakios_bb_qmux *q, bool enable);
 extern bool hakios_bb_qmux_get_voice_dial_tlv_strip(const struct hakios_bb_qmux *q);
+
+struct bb_tx_item {
+	uint32_t local_port;
+	uint32_t dst_node;
+	uint32_t dst_port;
+	uint32_t len;
+	uint32_t retries;
+	uint64_t deadline_abstime;
+	uint8_t *data;
+};
+extern bool hakios_bb_test_valid_io_len(uint64_t raw_len, uint32_t max_len, uint32_t *out_len);
+extern bool hakios_bb_test_tx_should_requeue(int rc, struct bb_tx_item *item, uint64_t now, uint64_t new_deadline);
+extern uint32_t hakios_bb_test_txq_requeue_front(struct bb_tx_item *txq, uint32_t *head, uint32_t *count,
+    struct bb_tx_item *batch, uint32_t start, uint32_t ntx);
 
 static uint16_t
 rd16(const uint8_t *p)
@@ -1082,6 +1097,169 @@ test_m6_voice_and_nas_call_signaling(void)
 	printf("  [PASS] Suite H: M6 P0 NAS 0x00a1/0x00e2/0x5562 OK + VOICE 0x0020 TLV 0x60/0x61 strip & toggle\n");
 }
 
+static void
+test_audit_p1_regressions(void)
+{
+	/* --- [P1] D3-1: WDS 0x00C7 -> 0x0028 outbound + (slot, cid, txn) inbound 0x0028 -> 0x00C7 restore --- */
+	struct hakios_bb_qmux q;
+	hakios_bb_qmux_init(&q);
+	hakios_bb_qmux_server_new(&q, HAKIOS_BB_SVC_WDS, 1, 0, 201);
+
+	uint8_t c0 = alloc_cid(&q, 0, HAKIOS_BB_SVC_WDS);
+	uint8_t c1 = alloc_cid(&q, 1, HAKIOS_BB_SVC_WDS); /* independent channel 1 */
+	uint8_t pkt[256], h0[256], h1[256], m[256], sdu[256], tlv[128];
+	uint8_t res_ok[4] = { 0, 0, 0, 0 };
+	uint8_t prof[2] = { 0x00, 0x01 };
+
+	/* 1. Outbound WDS 0x00C7 (txn=0x1234) -> 0x0028, plus genuine WDS 0x0028 (txn=0x1235) */
+	uint32_t tl = put_tlv(tlv, 0x01, prof, 2);
+	uint32_t fl = mk_qmi_frame(pkt, HAKIOS_BB_SVC_WDS, c0, 0x1234U, 0x00C7U, tlv, (uint16_t)tl);
+	struct hakios_bb_qmux_result r = hakios_bb_qmux_from_host(&q, 0, pkt, fl,
+	    h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_MODEM);
+	assert(rd16(m + 3U) == 0x0028U && rd16(m + 1U) == 0x1234U);
+	uint32_t port0 = r.local_port;
+
+	fl = mk_qmi_frame(pkt, HAKIOS_BB_SVC_WDS, c0, 0x1235U, 0x0028U, tlv, (uint16_t)tl);
+	r = hakios_bb_qmux_from_host(&q, 0, pkt, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_MODEM && rd16(m + 3U) == 0x0028U);
+
+	/* 2. Inbound WDS 0x0028 IND with txn=0x1234 MUST NOT restore or consume mapping */
+	tl = put_tlv(tlv, 0x02, res_ok, 4);
+	uint32_t sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_IND, 0x1234U, 0x0028U, tlv, (uint16_t)tl);
+	r = hakios_bb_qmux_from_modem(&q, port0, 0, sdu, sl, h0, h1, sizeof(h0));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && rd16(h0 + 9U) == 0x0028U);
+
+	/* 3. Genuine 0x0028 RESP (txn=0x1235) stays 0x0028 */
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 0x1235U, 0x0028U, tlv, (uint16_t)tl);
+	r = hakios_bb_qmux_from_modem(&q, port0, 0, sdu, sl, h0, h1, sizeof(h0));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && rd16(h0 + 9U) == 0x0028U);
+
+	/* 4. Translated 0x00C7 RESP (txn=0x1234, modem says 0x0028) -> restored to 0x00C7! */
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 0x1234U, 0x0028U, tlv, (uint16_t)tl);
+	r = hakios_bb_qmux_from_modem(&q, port0, 0, sdu, sl, h0, h1, sizeof(h0));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST);
+	assert(rd16(h0 + 7U) == 0x1234U && rd16(h0 + 9U) == 0x00C7U);
+	assert(resp_qmi_err(h0, r.host_len[0], false) == HAKIOS_BB_QMI_ERR_NONE);
+
+	/* 5. One-shot: duplicate 0x0028 RESP for txn=0x1234 is NOT restored again */
+	r = hakios_bb_qmux_from_modem(&q, port0, 0, sdu, sl, h0, h1, sizeof(h0));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && rd16(h0 + 9U) == 0x0028U);
+
+	/* 6. Cross-channel isolation (ch=0 c0 vs ch=1 c1 with identical txn=0x2222) */
+	fl = mk_qmi_frame(pkt, HAKIOS_BB_SVC_WDS, c0, 0x2222U, 0x00C7U, NULL, 0);
+	r = hakios_bb_qmux_from_host(&q, 0, pkt, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_MODEM && rd16(m + 3U) == 0x0028U);
+	fl = mk_qmi_frame(pkt, HAKIOS_BB_SVC_WDS, c1, 0x2222U, 0x0028U, NULL, 0);
+	r = hakios_bb_qmux_from_host(&q, 1, pkt, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_MODEM);
+	uint32_t port1 = r.local_port;
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 0x2222U, 0x0028U, tlv, (uint16_t)tl);
+	r = hakios_bb_qmux_from_modem(&q, port1, 0, sdu, sl, h0, h1, sizeof(h0));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && rd16(h0 + 9U) == 0x0028U); /* ch=1 unaffected */
+	r = hakios_bb_qmux_from_modem(&q, port0, 0, sdu, sl, h0, h1, sizeof(h0));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && rd16(h0 + 9U) == 0x00C7U); /* ch=0 restored */
+
+	/* 7. >16 concurrent 0x00C7 requests evict oldest cleanly (0 OOB), latest 16 restore */
+	for (uint16_t t = 1U; t <= 20U; t++) {
+		fl = mk_qmi_frame(pkt, HAKIOS_BB_SVC_WDS, c0, (uint16_t)(0x3000U + t), 0x00C7U, NULL, 0);
+		r = hakios_bb_qmux_from_host(&q, 0, pkt, fl, h0, h1, sizeof(h0), m, sizeof(m));
+		assert(r.action == HAKIOS_BB_ACT_TO_MODEM && rd16(m + 3U) == 0x0028U);
+	}
+	for (uint16_t t = 5U; t <= 20U; t++) {
+		sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, (uint16_t)(0x3000U + t), 0x0028U, tlv, (uint16_t)tl);
+		r = hakios_bb_qmux_from_modem(&q, port0, 0, sdu, sl, h0, h1, sizeof(h0));
+		assert(r.action == HAKIOS_BB_ACT_TO_HOST && rd16(h0 + 9U) == 0x00C7U);
+	}
+
+	/* 8. SSR reset clears pending 0x00C7 mappings so post-SSR 0x0028 RESP is never mis-restored */
+	fl = mk_qmi_frame(pkt, HAKIOS_BB_SVC_WDS, c0, 0x4444U, 0x00C7U, NULL, 0);
+	r = hakios_bb_qmux_from_host(&q, 0, pkt, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_MODEM);
+	uint8_t syncs[2][32];
+	uint32_t slens[2] = { 0, 0 };
+	(void)hakios_bb_qmux_ssr_reset(&q, syncs, slens);
+	while (hakios_bb_qmux_next_release(&q) != 0U) { }
+	hakios_bb_qmux_server_new(&q, HAKIOS_BB_SVC_WDS, 1, 0, 201);
+	uint8_t c_post = alloc_cid(&q, 0, HAKIOS_BB_SVC_WDS);
+	fl = mk_qmi_frame(pkt, HAKIOS_BB_SVC_WDS, c_post, 0x4444U, 0x0028U, NULL, 0);
+	r = hakios_bb_qmux_from_host(&q, 0, pkt, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_MODEM);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 0x4444U, 0x0028U, tlv, (uint16_t)tl);
+	r = hakios_bb_qmux_from_modem(&q, r.local_port, 0, sdu, sl, h0, h1, sizeof(h0));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && rd16(h0 + 9U) == 0x0028U);
+
+	/* --- [P1] D2-3: 64-bit length validation rejects truncation & arbitrary large buffers --- */
+	uint32_t out_len = 0xDEADBEEFU;
+	assert(!hakios_bb_test_valid_io_len(0ULL, 65536U, &out_len));
+	assert(hakios_bb_test_valid_io_len(1ULL, 65536U, &out_len) && out_len == 1U);
+	assert(hakios_bb_test_valid_io_len(65536ULL, 65536U, &out_len) && out_len == 65536U);
+	assert(!hakios_bb_test_valid_io_len(65537ULL, 65536U, &out_len));
+	assert(!hakios_bb_test_valid_io_len(0x100000004ULL, 65536U, &out_len));      /* 32-bit trunc -> 4 */
+	assert(!hakios_bb_test_valid_io_len(0x100000000ULL, 65536U, &out_len));      /* 32-bit trunc -> 0 */
+	assert(!hakios_bb_test_valid_io_len(0xFFFFFFFF00000010ULL, 65536U, &out_len));
+	assert(!hakios_bb_test_valid_io_len(UINT64_MAX, 65536U, &out_len));
+
+	/* --- [P1] D2-2: EAGAIN requeue-to-front FIFO preservation + 40-retry/timeout drop --- */
+	struct bb_tx_item txq[64];
+	memset(txq, 0, sizeof(txq));
+	uint32_t head = 62U; /* wrap-around boundary test! */
+	uint32_t count = 0U;
+	uint8_t *pA = (uint8_t *)malloc(4); pA[0] = 'A';
+	uint8_t *pB = (uint8_t *)malloc(4); pB[0] = 'B';
+	uint8_t *pC = (uint8_t *)malloc(4); pC[0] = 'C';
+	uint8_t *pD = (uint8_t *)malloc(4); pD[0] = 'D';
+	uint8_t *pE = (uint8_t *)malloc(4); pE[0] = 'E';
+
+	/* Existing tail items D, E in ring; popped batch [A, B, C] where A succeeded & B hit EAGAIN */
+	txq[62] = (struct bb_tx_item){ 1, 0, 1, 4, 0, 0, pD };
+	txq[63] = (struct bb_tx_item){ 1, 0, 1, 4, 0, 0, pE };
+	count = 2U;
+	struct bb_tx_item batch[3] = {
+		{ 1, 0, 1, 4, 0, 0, pA },
+		{ 1, 0, 1, 4, 0, 0, pB },
+		{ 1, 0, 1, 4, 0, 0, pC },
+	};
+	free(batch[0].data); batch[0].data = NULL; /* A sent ok */
+	assert(hakios_bb_test_tx_should_requeue(EAGAIN, &batch[1], 1000ULL, 3000ULL));
+	assert(batch[1].retries == 1U && batch[1].deadline_abstime == 3000ULL);
+	uint32_t ovf = hakios_bb_test_txq_requeue_front(txq, &head, &count, batch, 1U, 3U);
+	assert(ovf == 0U && count == 4U && batch[1].data == NULL && batch[2].data == NULL);
+	/* Verify strict FIFO order from head: [B, C, D, E] across ring wrap! */
+	const char expect[4] = { 'B', 'C', 'D', 'E' };
+	for (uint32_t i = 0U; i < 4U; i++) {
+		uint32_t idx = (head + i) % 64U;
+		assert(txq[idx].data != NULL && txq[idx].data[0] == (uint8_t)expect[i]);
+	}
+	/* Verify retry cap (40 retries pass, 41st drops), timeout drop, and permanent EIO drop */
+	struct bb_tx_item probe = { 1, 0, 1, 4, 0, 0, NULL };
+	for (uint32_t rtry = 1U; rtry <= 40U; rtry++) {
+		int err = (rtry & 1U) ? EAGAIN : -EAGAIN;
+		assert(hakios_bb_test_tx_should_requeue(err, &probe, 1000ULL + rtry, 5000ULL));
+		assert(probe.retries == rtry);
+	}
+	assert(!hakios_bb_test_tx_should_requeue(EAGAIN, &probe, 1050ULL, 5000ULL)); /* 41st -> drop! */
+	struct bb_tx_item tmo = { 1, 0, 1, 4, 0, 0, NULL };
+	assert(hakios_bb_test_tx_should_requeue(EAGAIN, &tmo, 1000ULL, 3000ULL));
+	assert(!hakios_bb_test_tx_should_requeue(EAGAIN, &tmo, 3000ULL, 9999ULL));   /* expired -> drop! */
+	struct bb_tx_item perm = { 1, 0, 1, 4, 0, 0, NULL };
+	assert(!hakios_bb_test_tx_should_requeue(EIO, &perm, 1000ULL, 3000ULL));     /* EIO -> drop! */
+
+	/* Ring-full overflow leaves overflow buffer intact for caller to free (zero leak under LSan) */
+	for (uint32_t i = 0U; i < 4U; i++) {
+		free(txq[(head + i) % 64U].data);
+		txq[(head + i) % 64U].data = NULL;
+	}
+	count = 64U;
+	uint8_t *pX = (uint8_t *)malloc(4);
+	struct bb_tx_item full_b[1] = { { 1, 0, 1, 4, 1, 3000ULL, pX } };
+	ovf = hakios_bb_test_txq_requeue_front(txq, &head, &count, full_b, 0U, 1U);
+	assert(ovf == 1U && full_b[0].data == pX);
+	free(full_b[0].data);
+
+	printf("  [PASS] Suite I: Audit P1 D3-1 (WDS 0x00c7<->0x0028 + SSR) + D2-3 (64-bit len) + D2-2 (EAGAIN FIFO+cap)\n");
+}
+
 int
 main(void)
 {
@@ -1093,6 +1271,7 @@ main(void)
 	test_fuzz_and_bounds();
 	test_wds_ipa_pdp_linkage();
 	test_m6_voice_and_nas_call_signaling();
+	test_audit_p1_regressions();
 	printf("ALL_BB_M3_HOST_TESTS_PASS\n");
 	return 0;
 }
@@ -1152,18 +1331,65 @@ def check_static_invariants() -> None:
     for sel in range(21):
         assert f"case {sel}U:" in cpp_txt, f"AppleIPAppenderUserClient missing selector {sel}"
 
-    print("  PASS: M3 safety, privacy, bb=1 gate, /baseband DT, 18 channels & 21 IPAppender selectors verified")
+    # Audit P1 invariants in HakiosBaseband.cpp:
+    # D2-2: EAGAIN requeue-to-front with retry & timeout cap
+    assert "HAKIOS_BB_TX_EAGAIN_MAX_RETRIES" in cpp_txt
+    assert "HAKIOS_BB_TX_EAGAIN_TIMEOUT_MS" in cpp_txt
+    assert "bb_tx_should_requeue(" in cpp_txt and "bb_txq_requeue_front(" in cpp_txt
+    # D2-3: 64-bit length check before 32-bit cast or IOMemoryDescriptor::prepare()
+    assert "bb_valid_io_len(" in cpp_txt
+    assert "(uint32_t)mem->getLength()" not in cpp_txt
+    pci_uc_m = re.search(
+        r"AppleBasebandPCIUserClient::handleWrite.*?AppleBasebandPCIUserClient::externalMethod",
+        cpp_txt,
+        flags=re.S,
+    )
+    assert pci_uc_m is not None
+    assert "(uint32_t)args->scalarInput[1]" not in pci_uc_m.group(0)
+    # D2-4: AppleBasebandPCIControlUserClient fLock protects fLogsPending/fLogsRef & unlocks before deliver()
+    ctrl_uc_m = re.search(
+        r"class AppleBasebandPCIControlUserClient.*?^class AppleBasebandPCIControl",
+        cpp_txt,
+        flags=re.S | re.M,
+    )
+    assert ctrl_uc_m is not None, "AppleBasebandPCIControlUserClient block not found"
+    ctrl_uc = ctrl_uc_m.group(0)
+    assert "IOLock            *fLock;" in ctrl_uc
+    assert "IOLockAlloc()" in ctrl_uc and "IOLockFree(fLock)" in ctrl_uc
+    assert "IOLockLock(fLock)" in ctrl_uc and "IOLockUnlock(fLock)" in ctrl_uc
+    abort_m = re.search(r"AppleBasebandPCIControlUserClient::abortLogs\(void\)(.*?)^IOReturn", ctrl_uc, flags=re.S | re.M)
+    assert abort_m is not None
+    abort_body = abort_m.group(1)
+    assert abort_body.index("IOLockUnlock(fLock)") < abort_body.index("HakiosBBAsyncHelper::deliver(local_ref"), (
+        "D2-4 violation: sendAsyncResult64 deliver() must occur strictly outside fLock!"
+    )
+
+    print("  PASS: M3 safety, privacy, bb=1 gate, /baseband DT, 18 channels, 21 IPAppender selectors & D2-2/2-3/2-4 verified")
 
 
 def run_asan_ubsan_tests() -> None:
-    print("[3/5] Compiling & running M3 ASan + LSan + UBSan host C unit tests...")
+    print("[3/5] Compiling & running M3 ASan + LSan + UBSan host C/C++ unit tests...")
     cc = shutil.which("clang") or shutil.which("gcc")
-    assert cc is not None, "no host C compiler found"
+    cxx = shutil.which("clang++") or shutil.which("g++")
+    assert cc is not None and cxx is not None, "no host C/C++ compiler found"
     with tempfile.TemporaryDirectory(prefix="bb_m3_host_") as td:
         td_p = Path(td)
         harness = td_p / "m3_test.c"
+        bb_obj = td_p / "bb_logic.o"
         exe = td_p / "m3_test"
         harness.write_text(C_HARNESS, encoding="utf-8")
+        cpp_cmd = [
+            cxx, "-std=c++17", "-O1", "-g",
+            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            "-Wall", "-Wextra", "-Werror",
+            "-DHAKIOS_BB_HOST_LOGIC_ONLY=1",
+            "-c", str(IOKIT_CPP),
+            "-o", str(bb_obj),
+        ]
+        res_cpp = subprocess.run(cpp_cmd, capture_output=True, text=True)
+        if res_cpp.returncode != 0:
+            print("HOST CPP COMPILE STDERR:\n" + res_cpp.stderr)
+            raise AssertionError(f"M3 host C++ logic compile failed (rc={res_cpp.returncode})")
         cmd = [
             cc, "-std=c11", "-O1", "-g",
             "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
@@ -1171,6 +1397,7 @@ def run_asan_ubsan_tests() -> None:
             "-I", str(REPO / "patches/xnu-12377/added/bsd"),
             str(QMUX_C),
             str(harness),
+            str(bb_obj),
             "-o", str(exe),
         ]
         res = subprocess.run(cmd, capture_output=True, text=True)
