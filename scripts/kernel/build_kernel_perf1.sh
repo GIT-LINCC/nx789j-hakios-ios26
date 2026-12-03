@@ -555,17 +555,20 @@ PY
 
 TEST_FAIL=0
 if [ "$SKIP_TESTS" -eq 0 ]; then
-  echo "=== [6/7] Running ALL 6 Host ASan+UBSan Suites ==="
+  echo "=== [6/7] Running ALL 8 Host ASan+UBSan Suites (6 Kernel + 2 GPU T6/M3+) ==="
   HOST_TEST_PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-  for suite in \
-    test_sysopt_host.py \
-    test_sysopt_wave2_host.py \
-    test_gpu_opt_g1_host.py \
-    test_gpu_boost_t130_host.py \
-    test_fb_m2_t132v5_host.py \
-    test_fan_t129_host.py; do
+  for suite_rel in \
+    scripts/kernel/test_sysopt_host.py \
+    scripts/kernel/test_sysopt_wave2_host.py \
+    scripts/kernel/test_gpu_opt_g1_host.py \
+    scripts/kernel/test_gpu_boost_t130_host.py \
+    scripts/kernel/test_fb_m2_t132v5_host.py \
+    scripts/kernel/test_fan_t129_host.py \
+    scripts/gpu2/test_turnip_redwood_g1_host.py \
+    scripts/gpu2/test_metal_plugin_g1_host.py; do
+    suite="$(basename "$suite_rel")"
     echo "--- Running $suite ---"
-    if ! env -u HOST_CC -u CC PATH="$HOST_TEST_PATH" python3 "$SYNC/scripts/kernel/$suite"; then
+    if ! env -u HOST_CC -u CC PATH="$HOST_TEST_PATH" python3 "$SYNC/$suite_rel"; then
       echo "ERROR: Host suite FAILED: $suite" >&2
       TEST_FAIL=1
     else
