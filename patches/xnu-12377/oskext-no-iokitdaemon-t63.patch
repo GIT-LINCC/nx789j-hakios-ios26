@@ -22,3 +22,55 @@
  }
  
  /*********************************************************************
+@@ -15715,19 +15714,21 @@
+ 		IOLockLock(sKextSummariesLock);
+ 	}
+ 
+-	for (uint32_t i = 0; i < gLoadedKextSummaries->numSummaries; ++i) {
+-		OSKextLoadedKextSummary * summary;
++	if (gLoadedKextSummaries != NULL) {
++		for (uint32_t i = 0; i < gLoadedKextSummaries->numSummaries; ++i) {
++			OSKextLoadedKextSummary * summary;
+ 
+-		summary = gLoadedKextSummaries->summaries + i;
+-		if (!summary->address) {
+-			continue;
+-		}
++			summary = gLoadedKextSummaries->summaries + i;
++			if (!summary->address) {
++				continue;
++			}
+ 
+-		if (!summaryIsInBacktrace(summary, addr, cnt)) {
+-			continue;
+-		}
++			if (!summaryIsInBacktrace(summary, addr, cnt)) {
++				continue;
++			}
+ 
+-		handler(summary, n++);
++			handler(summary, n++);
++		}
+ 	}
+ 
+ 	if (kPrintKextsLock & flags) {
+@@ -15771,6 +15772,9 @@
+ #if  __has_feature(ptrauth_calls)
+ 	addr = (uintptr_t)VM_KERNEL_STRIP_PTR(addr);
+ #endif /*  __has_feature(ptrauth_calls) */
++	if (gLoadedKextSummaries == NULL) {
++		return NULL;
++	}
+ 	for (unsigned i = 0; i < gLoadedKextSummaries->numSummaries; ++i) {
+ 		OSKextLoadedKextSummary *summary = &gLoadedKextSummaries->summaries[i];
+ 		if (!summary->address) {
+@@ -15902,6 +15906,9 @@
+ findSummary(uint32_t tagID)
+ {
+ 	OSKextLoadedKextSummary * summary;
++	if (gLoadedKextSummaries == NULL) {
++		return NULL;
++	}
+ 	for (size_t i = 0; i < gLoadedKextSummaries->numSummaries; ++i) {
+ 		summary = gLoadedKextSummaries->summaries + i;
+ 		if (summary->loadTag == tagID) {
