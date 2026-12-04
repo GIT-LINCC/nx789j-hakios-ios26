@@ -2397,18 +2397,26 @@ stream_lsc_float_to_q10(float g)
 }
 
 static void
-stream_update_fe_lsc(const struct isp *isp, float lux, float cct,
-    bool *probed_eeprom, bool *from_eeprom, float *last_lux, float *last_cct,
+stream_update_fe_lsc(const struct isp *isp, uint32_t sensor_id, float lux, float cct,
+    bool *probed_static, const char **lsc_src, float *last_lux, float *last_cct,
     cam3ad_lsc_table_t *lsc_out)
 {
-	if (!*probed_eeprom) {
-		*probed_eeprom = true;
+	if (!*probed_static) {
+		*probed_static = true;
 		if (stream_load_eeprom_lsc_file(lsc_out)) {
-			*from_eeprom = true;
+			*lsc_src = "eeprom";
+			return;
+		}
+		if (sensor_id == 1u) {
+			/* Align FrontEndLSC 100% with Titan 980 SPG4 Stage 0 OFE_LSC (R/G=1.0462, B/G=0.9802),
+			 * eliminating the -3.3% B/G mismatch from uncalibrated lsc502_tfe_v2 tuning! */
+			cam3ad_lsc_init_ov50e40_ofe_hw(lsc_out);
+			*lsc_src = "ofe_hw";
 			return;
 		}
 	}
-	if (*from_eeprom && lsc_out->valid) {
+	if (*lsc_src != NULL && lsc_out->valid &&
+	    (strcmp(*lsc_src, "eeprom") == 0 || strcmp(*lsc_src, "ofe_hw") == 0)) {
 		return;
 	}
 	float use_lux = (lux >= 0.0f && isfinite(lux)) ? lux : 250.0f;
@@ -2449,6 +2457,7 @@ stream_update_fe_lsc(const struct isp *isp, float lux, float cct,
 			if (cam3ad_lsc_set_q10(lsc_out, q10)) {
 				*last_lux = use_lux;
 				*last_cct = use_cct;
+				*lsc_src = "tuning";
 				return;
 			}
 		}
@@ -2466,6 +2475,7 @@ stream_update_fe_lsc(const struct isp *isp, float lux, float cct,
 		if (cam3ad_lsc_set_q10(lsc_out, q10)) {
 			*last_lux = use_lux;
 			*last_cct = use_cct;
+			*lsc_src = "tuning";
 		}
 	}
 }
@@ -2610,11 +2620,12 @@ worker(void *context)
 	struct af af = { 0 };
 	struct cam3ad_client cam3ad;
 	cam3ad_lsc_table_t fe_lsc;
-	bool fe_lsc_probed_eeprom = false;
-	bool fe_lsc_from_eeprom = false;
+	bool fe_lsc_probed_static = false;
+	const char *fe_lsc_src = NULL;
 	float fe_lsc_last_lux = -1000.0f;
 	float fe_lsc_last_cct = -1000.0f;
 	cam3ad_bg_cell_t *bg_grid = malloc(sizeof(cam3ad_bg_cell_t) * CAM3AD_BG_CELLS);
+	cam3ad_bg_cell_t *aec_bg_grid = malloc(sizeof(cam3ad_bg_cell_t) * CAM3AD_BG_CELLS);
 	uint32_t active_mode = stream_desired_hw_mode(s);
 	int device = camera_native_open_mode(s->camera->sensor, active_mode, &profile);
 
@@ -2629,6 +2640,7 @@ worker(void *context)
 	(void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 	if (device < 0) {
 		say("no %s (%s): no frames", REDWOOD_CAMERA_DEVICE, strerror(errno));
+		free(aec_bg_grid);
 		free(bg_grid);
 		cam3ad_client_close(&cam3ad);
 		s->state = CAM_STREAM_FAULTED;
@@ -2650,6 +2662,7 @@ worker(void *context)
 	bytes = bytes_cap = sizeof(struct redwood_camera_frame) + (size_t)profile.stride * profile.height;
 	buffer = malloc(bytes_cap);
 	if (buffer == NULL) {
+		free(aec_bg_grid);
 		free(bg_grid);
 		cam3ad_client_close(&cam3ad);
 		camera_native_stop(device);
@@ -2801,8 +2814,8 @@ worker(void *context)
 			tuned_for = f->sensor;
 			load_tuning(&isp, f->sensor);
 			memset(&fe_lsc, 0, sizeof(fe_lsc));
-			fe_lsc_probed_eeprom = false;
-			fe_lsc_from_eeprom = false;
+			fe_lsc_probed_static = false;
+			fe_lsc_src = NULL;
 			fe_lsc_last_lux = -1000.0f;
 			fe_lsc_last_cct = -1000.0f;
 			cam3ad.session_ready = false;
@@ -2919,16 +2932,14 @@ worker(void *context)
 				float fps_max = profile.fps_milli > 0u ? ((float)profile.fps_milli / 1000.0f) : 30.0f;
 				float fps_min = photo_60fps_dyn ? 30.0f : ((profile.fps_milli >= 55000u) ? fps_max : 10.0f);
 				cam3ad_reset_resp_t rr;
-				if (f->sensor == 1u) {
-					stream_update_fe_lsc(&isp, lux, cct, &fe_lsc_probed_eeprom, &fe_lsc_from_eeprom,
-					    &fe_lsc_last_lux, &fe_lsc_last_cct, &fe_lsc);
-				}
+				stream_update_fe_lsc(&isp, f->sensor, lux, cct, &fe_lsc_probed_static, &fe_lsc_src,
+				    &fe_lsc_last_lux, &fe_lsc_last_cct, &fe_lsc);
 				if (cam3ad_client_reset(&cam3ad, f, &af.eep, af.eep_loaded,
 				    fps_min, fps_max, &rr)) {
 					say("cam3ad: s%u session active (%ux%u fps=%.1f..%.1f awb=%u aec=%u pd=%u lsc=%s otp=%.4f/%.4f)",
 					    f->sensor, f->width, f->height, fps_min, fps_max,
 					    rr.awb_ready, rr.aec_ready, rr.pdlib_ready,
-					    fe_lsc.valid ? (fe_lsc_from_eeprom ? "eeprom" : "tuning") : "off",
+					    (fe_lsc.valid && fe_lsc_src != NULL) ? fe_lsc_src : "off",
 					    rr.otp_rg, rr.otp_bg);
 				} else if (f->sensor != 1u) {
 					cam3ad_failed_sensor = f->sensor;
@@ -2949,14 +2960,14 @@ worker(void *context)
 						ae_pend = true;
 					}
 				}
-				if (f->sensor == 1u) {
-					stream_update_fe_lsc(&isp, lux, cct, &fe_lsc_probed_eeprom, &fe_lsc_from_eeprom,
-					    &fe_lsc_last_lux, &fe_lsc_last_cct, &fe_lsc);
-				}
+				stream_update_fe_lsc(&isp, f->sensor, lux, cct, &fe_lsc_probed_static, &fe_lsc_src,
+				    &fe_lsc_last_lux, &fe_lsc_last_cct, &fe_lsc);
 				uint32_t bhist_y[CAM3AD_BHIST_BINS];
-				if (f->sensor == 1u && fe_lsc.valid) {
+				const cam3ad_bg_cell_t *send_aec_grid = NULL;
+				if (fe_lsc.valid) {
 					cam3ad_extract_awbbg_bhist_lsc_raw10(raw, f->width, f->height, f->stride, f->bayer, f->black,
-					    &fe_lsc, bg_grid, NULL, bhist_y);
+					    &fe_lsc, bg_grid, aec_bg_grid, bhist_y);
+					send_aec_grid = aec_bg_grid;
 				} else {
 					cam3ad_extract_awbbg_bhist_raw10(raw, f->width, f->height, f->stride, f->bayer, f->black,
 					    bg_grid, bhist_y);
@@ -2973,8 +2984,11 @@ worker(void *context)
 				if ((sflags & (CAM3AD_F_RUN_AWB | CAM3AD_F_RUN_AEC)) == 0u) {
 					used_stock_awb = true;
 					used_stock_aec = true;
-				} else if (cam3ad_client_step_3a_bhist(&cam3ad, f->sequence, cur_exp_ns, af.cur_gain,
-				    isp.bias, sflags, bg_grid, bhist_y, &r3a)) {
+				} else if ((send_aec_grid != NULL)
+				    ? cam3ad_client_step_3a_full(&cam3ad, f->sequence, cur_exp_ns, af.cur_gain,
+				          isp.bias, sflags, bg_grid, send_aec_grid, bhist_y, &r3a)
+				    : cam3ad_client_step_3a_bhist(&cam3ad, f->sequence, cur_exp_ns, af.cur_gain,
+				          isp.bias, sflags, bg_grid, bhist_y, &r3a)) {
 					if (r3a.awb_valid && !eff_awb_lock) {
 						isp.wb[0] = r3a.wb_r;
 						isp.wb[1] = 1.0f;
@@ -3666,6 +3680,7 @@ worker(void *context)
 	}
 	stream_gyro_release(&gyro_fd, &gyro_acquired);
 	free(af.pd_buf);
+	free(aec_bg_grid);
 	free(bg_grid);
 	cam3ad_client_close(&cam3ad);
 	free(buffer);

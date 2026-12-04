@@ -63,6 +63,13 @@ struct cam3ad_client {
 /* Initialize a unity (1.0x = 1024 Q10) 4x17x13 FrontEndLSC table. */
 void cam3ad_lsc_init_unity(cam3ad_lsc_table_t *out);
 
+/*
+ * Initialize the silicon-exact OV50E40 Rear Wide 4x17x13 FrontEndLSC table extracted verbatim
+ * from Titan 980 SPG4 Stage 0 OFE_LSC (DMI 0x0100d408 / 0x0200d408, R/G=1.0462, B/G=0.9802),
+ * eliminating the -3.3% B/G mismatch between uncalibrated lsc502_tfe_v2 tuning and OFE silicon.
+ */
+void cam3ad_lsc_init_ov50e40_ofe_hw(cam3ad_lsc_table_t *out);
+
 /* Populate a 4x17x13 FrontEndLSC table from explicit UQ6.10 gains (clamped to [0.5x..8.0x]). */
 bool cam3ad_lsc_set_q10(cam3ad_lsc_table_t *out,
     const uint16_t gain_q10[CAM3AD_LSC_CHANNELS][CAM3AD_LSC_GRID_H][CAM3AD_LSC_GRID_W]);
@@ -76,9 +83,10 @@ bool cam3ad_lsc_parse_ov50e40_eeprom(const uint8_t *eep_raw, size_t eep_len, cam
 /*
  * Stock Titan 980 / mc_tfe980 bit-exact MIPI RAW10 -> 64x48 14-bit AWB_BG + AEC_BG + 1024-bin BhistY.
  *   - Subtracts black level and shifts << 4 to 14-bit (NO 1023/959 stretch).
- *   - Applies bilinear 4x17x13 FrontEndLSC when lsc != NULL && lsc->valid.
- *   - BhistY uses Stock Y=(5R+9G+2B+8)>>4 on 14-bit post-BLC+LSC, binned uniformly via >> 4
- *     (matching IFE BHIST BaseConfig 2048..16383 SlopeConfig=4).
+ *   - BhistY uses Stock Y=(5R+9G+2B+8)>>4 on pre-LSC 14-bit post-BLC values (preventing 3.3x corner
+ *     LSC from falsely clipping highlights into top bins) with Stock camx_r1_filtered.log:1238-1249
+ *     4-level concentric spatial ROI weights (0.2 / 0.4 / 0.8 / 1.0 -> exact integer 1 / 2 / 4 / 5).
+ *   - Applies bilinear 4x17x13 FrontEndLSC when lsc != NULL && lsc->valid for AWB_BG and AEC_BG.
  *   - Strictly separates saturation thresholds:
  *       * out_awb_grid: excludes quads >= CAM3AD_AWBBG_SAT_THR_14B (15423) when LSC is active,
  *         or raw10 >= 1018 when lsc == NULL (preventing clipped white from skewing AWB).
@@ -127,6 +135,12 @@ bool cam3ad_client_step_3a(struct cam3ad_client *c, uint64_t frame_id, uint64_t 
 bool cam3ad_client_step_3a_bhist(struct cam3ad_client *c, uint64_t frame_id, uint64_t cur_exp_ns,
     float cur_gain, float exposure_bias, uint32_t flags,
     const cam3ad_bg_cell_t grid[CAM3AD_BG_CELLS], const uint32_t *bhist_y,
+    cam3ad_step_3a_resp_t *resp_out);
+
+bool cam3ad_client_step_3a_full(struct cam3ad_client *c, uint64_t frame_id, uint64_t cur_exp_ns,
+    float cur_gain, float exposure_bias, uint32_t flags,
+    const cam3ad_bg_cell_t awb_grid[CAM3AD_BG_CELLS],
+    const cam3ad_bg_cell_t *aec_grid, const uint32_t *bhist_y,
     cam3ad_step_3a_resp_t *resp_out);
 
 bool cam3ad_client_step_pd(struct cam3ad_client *c, uint64_t frame_id,

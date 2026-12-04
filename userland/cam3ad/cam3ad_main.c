@@ -981,13 +981,23 @@ cam3ad_handle_reset(cam3ad_state_t *st, const cam3ad_reset_req_t *req, cam3ad_re
 		wr_u32(awb_sinfo, 0x8c, sensor_bin);
 		uint32_t awb_role[8] = { 0 };
 		uint32_t awb_win[8] = { 0, 0, sw, sh, 0, 0, 0, 0 };
-		qti_tlv_in_t awb_sp_e[4] = {
-			{ awb_sinfo,     sizeof(awb_sinfo),    2u },
-			{ &st->ch_param, sizeof(st->ch_param), 4u },
-			{ awb_role,      sizeof(awb_role),     16u },
-			{ awb_win,       sizeof(awb_win),      3u },
+		/* Binary-verified in com.qti.stats.awb.so (AWBSetParameter table @0x58e44/0x5b0f0):
+		 *   type 17 (0x11) = AWBSetParamTypeOperationMode (u32=1)
+		 *   type 25 (0x19) = AWBSetParamTypeOverrideSettings (16B zero, matching camx_r1_filtered.log:883)
+		 *   type 29 (0x1d) = AWBSetParamTypePipelineDelay (u32=1 -> [ctx+0x65c] @0x133460) */
+		uint32_t awb_op_mode = 1u;
+		uint32_t awb_pipe_delay = 1u;
+		uint32_t awb_override[4] = { 0u, 0u, 0u, 0u };
+		qti_tlv_in_t awb_sp_e[7] = {
+			{ awb_override,   sizeof(awb_override),   25u },
+			{ &awb_pipe_delay, sizeof(awb_pipe_delay), 29u },
+			{ awb_sinfo,      sizeof(awb_sinfo),      2u },
+			{ &st->ch_param,  sizeof(st->ch_param),   4u },
+			{ &awb_op_mode,   sizeof(awb_op_mode),    17u },
+			{ awb_role,       sizeof(awb_role),       16u },
+			{ awb_win,        sizeof(awb_win),        3u },
 		};
-		qti_tlv_in_list_t awb_sp_l = { awb_sp_e, 4u, 0u };
+		qti_tlv_in_list_t awb_sp_l = { awb_sp_e, 7u, 0u };
 		(void)awb->SetParam(awb, &awb_sp_l);
 		st->awb = awb;
 		resp->awb_ready = 1u;
@@ -1125,10 +1135,9 @@ cam3ad_handle_reset(cam3ad_state_t *st, const cam3ad_reset_req_t *req, cam3ad_re
  */
 static void
 expand_bg_grid(const cam3ad_bg_cell_t in[CAM3AD_BG_CELLS], awb_bg_grid_56_t out[CAM3AD_BG_CELLS],
-    float scale, bool include_sat_for_aec)
+    float scale, bool include_sat_for_aec, uint64_t aec_sat_pix_14b)
 {
 	const bool do_scale = (fabsf(scale - 1.0f) > 0.005f);
-	const uint64_t aec_sat_pix_14b = 15344ULL; /* (1023 - 64) << 4, strictly < Stock CGTh 15999 */
 	const uint64_t max_pix_14b = include_sat_for_aec ? 15999ULL : 16383ULL;
 
 	for (uint32_t i = 0; i < CAM3AD_BG_CELLS; i++) {
@@ -1233,7 +1242,7 @@ cam3ad_handle_step_3a(cam3ad_state_t *st, const cam3ad_step_3a_req_t *req, cam3a
 	 * separate AEC_BG (CGTh=15999, restores bright sat_cnt) + EV-bias scaling for AEC */
 	float bias = (isfinite(req->exposure_bias) && req->exposure_bias >= 0.125f && req->exposure_bias <= 8.0f)
 	    ? req->exposure_bias : 1.0f;
-	expand_bg_grid(req->grid, st->awb_grid, 1.0f, false);
+	expand_bg_grid(req->grid, st->awb_grid, 1.0f, false, 15344ULL);
 
 	awb_bg_stats_slot_t slots[4];
 	/* ---- 1. Stock AEC + AECXCore ---- */
@@ -1250,7 +1259,9 @@ cam3ad_handle_step_3a(cam3ad_state_t *st, const cam3ad_step_3a_req_t *req, cam3a
 		if (ev_scale > 256.0f) ev_scale = 256.0f;
 		float total_scale = ev_scale / bias;
 
-		expand_bg_grid(req->grid, st->aec_grid, total_scale, true);
+		const bool has_aec_grid = ((req->flags & CAM3AD_F_HAS_AEC_GRID) != 0u);
+		expand_bg_grid(has_aec_grid ? req->aec_grid : req->grid, st->aec_grid, total_scale, true,
+		    has_aec_grid ? 15999ULL : 15344ULL);
 		fill_bg_slots(slots, st->aec_grid, st->sensor_w, st->sensor_h);
 
 		bool has_bhist = ((req->flags & CAM3AD_F_HAS_BHIST) != 0u);
@@ -1723,10 +1734,12 @@ nisp_validate_ltm203_luts(const uint8_t mc256[256], const uint8_t ms512[512],
 	/* Genuine Stock OFE Master Curve ends in [1579..3314] (reject flat-zero <512 and IPE 4032 washout). */
 	if ((mc0 & 0xFFFu) > 256u || (mc63 & 0xFFFu) < 512u || (mc63 & 0xFFFu) > 3700u) return false;
 
-	/* Strictly require non-zero Shift Curve / Shift Scale (0x06004508/0x07004508, Stock OFE 0x1e..0x55):
-	 * prevents all-zero lut[5..6] from passing 0-(0-0)==0 PWL check and wiping OFE silicon curves! */
+	/* Require genuine non-zero Shift Curve / Shift Scale (0x06004508/0x07004508):
+	 * Stock Titan 980 OFE SCURVE/SSCALE is a symmetric trapezoid/bell curve ([31,31,31,46,62,77,85,...,85,77,62,46],
+	 * deltas[12..15]=[-8,-15,-16,-15], NOT monotonic!), so rely on the +/-1 LSB PWL continuity check above plus
+	 * non-zero count >= 4 and peak base in [16..512] to reject all-zero IPE lut[5..6] without false-killing OFE! */
 	uint32_t sc_nz = 0u, ss_nz = 0u;
-	uint32_t sc_prev = 0u, ss_prev = 0u;
+	uint32_t sc_max = 0u, ss_max = 0u;
 	for (uint32_t i = 0u; i < 16u; i++) {
 		uint32_t sw = 0u, ssw = 0u;
 		memcpy(&sw,  sc64 + (size_t)i * 4u, 4);
@@ -1734,11 +1747,12 @@ nisp_validate_ltm203_luts(const uint8_t mc256[256], const uint8_t ms512[512],
 		uint32_t sb = sw & 0xFFFu, ssb = ssw & 0xFFFu;
 		if (sw  != 0u) sc_nz++;
 		if (ssw != 0u) ss_nz++;
-		if (i > 0u && (sb + 2u < sc_prev || ssb + 2u < ss_prev)) return false;
-		sc_prev = sb;
-		ss_prev = ssb;
+		if (sb  > sc_max) sc_max = sb;
+		if (ssb > ss_max) ss_max = ssb;
 	}
-	if (sc_nz == 0u || ss_nz == 0u || sc_prev < 16u || ss_prev < 16u) return false;
+	if (sc_nz < 4u || ss_nz < 4u ||
+	    sc_max < 16u || sc_max > 512u ||
+	    ss_max < 16u || ss_max > 512u) return false;
 
 	/* Validate 17-bit Master Scale LUT (0x04004508, 64 x u64, verified @0x24de38) */
 	int32_t b17[64], d17[64];
@@ -1936,11 +1950,17 @@ serve_one_rpc(cam3ad_state_t *st, int cfd, void *req_storage)
 		return 0;
 	}
 	if (hdr.op == CAM3AD_OP_STEP_3A &&
-	    (hdr.payload_bytes == sizeof(cam3ad_step_3a_req_t) || hdr.payload_bytes == CAM3AD_STEP_3A_REQ_V1_BYTES)) {
+	    (hdr.payload_bytes == sizeof(cam3ad_step_3a_req_t) ||
+	     hdr.payload_bytes == CAM3AD_STEP_3A_REQ_V2_BYTES ||
+	     hdr.payload_bytes == CAM3AD_STEP_3A_REQ_V1_BYTES)) {
 		if (read_all(cfd, &req_buf->s3a, hdr.payload_bytes) != 0) return -1;
 		if (hdr.payload_bytes == CAM3AD_STEP_3A_REQ_V1_BYTES) {
-			req_buf->s3a.flags &= ~CAM3AD_F_HAS_BHIST;
+			req_buf->s3a.flags &= ~(CAM3AD_F_HAS_BHIST | CAM3AD_F_HAS_AEC_GRID);
 			memset(req_buf->s3a.bhist_y, 0, sizeof(req_buf->s3a.bhist_y));
+			memset(req_buf->s3a.aec_grid, 0, sizeof(req_buf->s3a.aec_grid));
+		} else if (hdr.payload_bytes == CAM3AD_STEP_3A_REQ_V2_BYTES) {
+			req_buf->s3a.flags &= ~CAM3AD_F_HAS_AEC_GRID;
+			memset(req_buf->s3a.aec_grid, 0, sizeof(req_buf->s3a.aec_grid));
 		}
 		cam3ad_step_3a_resp_t resp;
 		cam3ad_handle_step_3a(st, &req_buf->s3a, &resp);
@@ -2946,7 +2966,7 @@ main(int argc, char **argv)
 			int cfd = accept(lfd, NULL, NULL);
 			if (cfd >= 0) {
 				struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
-				int sock_buf = 131072;
+				int sock_buf = 262144;
 				(void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 				(void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 				(void)setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &sock_buf, sizeof(sock_buf));

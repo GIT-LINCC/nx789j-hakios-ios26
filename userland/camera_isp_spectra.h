@@ -344,6 +344,8 @@ bool spg3_parse_and_validate(const uint8_t *blob, size_t blob_size, struct spg3_
 bool spg4_parse_and_validate(const uint8_t *blob, size_t blob_size, struct spg4_parsed *out);
 /* Stock AECXCore noise-equivalent ISO = 100 * sensor_gain * digital_gain * drc_gain (clamped [50, 12800]). */
 float spg4_effective_noise_iso(float sensor_gain, float digital_gain, float drc_gain);
+/* 5F-MFNR noise-tier ISO = 100 * sensor_gain * digital_gain * sqrt(drc_gain) (keeps indoor shots sharp in T400). */
+float spg4_mfnr_noise_iso(float sensor_gain, float digital_gain, float drc_gain);
 uint32_t spg4_select_iso_preset(const struct spg4_parsed *p, float iso, bool *found_out);
 uint32_t spg4_select_adrc_preset(const struct spg4_parsed *p, float drc, bool *found_out);
 uint32_t spg4_encode_ica1_f24(double val);

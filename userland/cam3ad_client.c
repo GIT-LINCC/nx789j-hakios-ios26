@@ -61,6 +61,74 @@ cam3ad_lsc_init_unity(cam3ad_lsc_table_t *out)
 	out->valid = true;
 }
 
+/*
+ * Silicon-exact OV50E40 Rear Wide 4x17x13 UQ6.10 LSC table extracted verbatim from Titan 980
+ * SPG4 Stage 0 OFE_LSC (DMI 0x0100d408 = {R,Gr}, 0x0200d408 = {B,Gb}; Gr==Gb across all 221 knots;
+ * mean R/G=1.0462, B/G=0.9802 vs uncalibrated lsc502_tfe_v2 tuning B/G=1.0142).
+ */
+static const uint16_t k_ov50e40_ofe_hw_lsc_rgb_q10[3][CAM3AD_LSC_GRID_H][CAM3AD_LSC_GRID_W] = {
+	{ /* R (DMI 0x0100d408 lo14) */
+		{ 3108u, 2634u, 2337u, 2066u, 1911u, 1787u, 1738u, 1648u, 1638u, 1727u, 1821u, 1871u, 2019u, 2178u, 2401u, 2728u, 3283u },
+		{ 2859u, 2468u, 2159u, 1962u, 1809u, 1685u, 1622u, 1569u, 1543u, 1579u, 1637u, 1744u, 1862u, 1988u, 2222u, 2598u, 2851u },
+		{ 2476u, 2331u, 2031u, 1832u, 1672u, 1537u, 1453u, 1382u, 1349u, 1374u, 1466u, 1557u, 1703u, 1840u, 2015u, 2270u, 2576u },
+		{ 2312u, 2065u, 1910u, 1714u, 1537u, 1424u, 1312u, 1233u, 1191u, 1217u, 1306u, 1449u, 1571u, 1713u, 1887u, 2103u, 2378u },
+		{ 2192u, 2011u, 1807u, 1647u, 1463u, 1308u, 1216u, 1141u, 1106u, 1124u, 1192u, 1331u, 1496u, 1599u, 1813u, 1995u, 2239u },
+		{ 2234u, 1931u, 1788u, 1584u, 1399u, 1238u, 1139u, 1086u, 1084u, 1074u, 1118u, 1251u, 1389u, 1536u, 1723u, 1942u, 2161u },
+		{ 2191u, 1935u, 1753u, 1587u, 1385u, 1214u, 1111u, 1067u, 1062u, 1054u, 1100u, 1221u, 1358u, 1523u, 1724u, 1880u, 2141u },
+		{ 2230u, 1974u, 1817u, 1602u, 1406u, 1234u, 1130u, 1082u, 1085u, 1085u, 1145u, 1253u, 1402u, 1538u, 1731u, 1942u, 2170u },
+		{ 2310u, 2018u, 1860u, 1656u, 1459u, 1319u, 1210u, 1151u, 1126u, 1139u, 1196u, 1322u, 1472u, 1601u, 1731u, 1984u, 2258u },
+		{ 2411u, 2187u, 1903u, 1760u, 1561u, 1422u, 1327u, 1259u, 1228u, 1224u, 1299u, 1434u, 1559u, 1715u, 1875u, 2074u, 2382u },
+		{ 2598u, 2296u, 2040u, 1862u, 1702u, 1553u, 1450u, 1387u, 1368u, 1365u, 1444u, 1554u, 1698u, 1833u, 1976u, 2151u, 2455u },
+		{ 2821u, 2461u, 2209u, 1993u, 1788u, 1662u, 1614u, 1541u, 1530u, 1548u, 1625u, 1712u, 1860u, 1963u, 2116u, 2415u, 2781u },
+		{ 2860u, 2665u, 2430u, 2187u, 1986u, 1796u, 1755u, 1719u, 1671u, 1731u, 1836u, 1900u, 2054u, 2113u, 2340u, 2673u, 3133u },
+	},
+	{ /* G (Gr==Gb, DMI 0x01/02_00d408 hi14) */
+		{ 2909u, 2532u, 2267u, 2026u, 1886u, 1777u, 1733u, 1685u, 1678u, 1690u, 1734u, 1780u, 1913u, 2087u, 2319u, 2635u, 2988u },
+		{ 2649u, 2327u, 2085u, 1889u, 1766u, 1655u, 1567u, 1524u, 1513u, 1510u, 1568u, 1649u, 1766u, 1903u, 2110u, 2374u, 2751u },
+		{ 2430u, 2161u, 1920u, 1768u, 1611u, 1503u, 1399u, 1341u, 1325u, 1343u, 1401u, 1479u, 1607u, 1765u, 1928u, 2179u, 2449u },
+		{ 2277u, 2027u, 1821u, 1661u, 1495u, 1362u, 1259u, 1202u, 1183u, 1200u, 1261u, 1357u, 1477u, 1652u, 1808u, 2031u, 2298u },
+		{ 2165u, 1929u, 1748u, 1568u, 1393u, 1255u, 1158u, 1101u, 1085u, 1104u, 1157u, 1255u, 1391u, 1561u, 1743u, 1934u, 2184u },
+		{ 2125u, 1874u, 1717u, 1512u, 1344u, 1203u, 1098u, 1060u, 1045u, 1055u, 1096u, 1190u, 1327u, 1490u, 1684u, 1860u, 2132u },
+		{ 2109u, 1871u, 1682u, 1499u, 1314u, 1171u, 1080u, 1043u, 1036u, 1044u, 1083u, 1173u, 1301u, 1470u, 1657u, 1847u, 2056u },
+		{ 2131u, 1866u, 1711u, 1508u, 1341u, 1191u, 1102u, 1052u, 1043u, 1055u, 1090u, 1195u, 1322u, 1485u, 1671u, 1855u, 2074u },
+		{ 2188u, 1908u, 1750u, 1570u, 1393u, 1249u, 1151u, 1095u, 1082u, 1098u, 1146u, 1242u, 1373u, 1534u, 1711u, 1898u, 2130u },
+		{ 2272u, 2003u, 1816u, 1651u, 1479u, 1344u, 1249u, 1190u, 1164u, 1193u, 1247u, 1338u, 1458u, 1611u, 1788u, 1948u, 2235u },
+		{ 2402u, 2118u, 1919u, 1773u, 1598u, 1474u, 1368u, 1325u, 1296u, 1318u, 1371u, 1465u, 1572u, 1730u, 1866u, 2106u, 2296u },
+		{ 2563u, 2289u, 2075u, 1883u, 1747u, 1626u, 1543u, 1475u, 1460u, 1480u, 1544u, 1615u, 1727u, 1853u, 1995u, 2274u, 2529u },
+		{ 2736u, 2517u, 2294u, 2060u, 1912u, 1807u, 1727u, 1660u, 1667u, 1675u, 1705u, 1815u, 1915u, 2005u, 2251u, 2495u, 2807u },
+	},
+	{ /* B (DMI 0x0200d408 lo14) */
+		{ 2994u, 2445u, 2249u, 2031u, 1889u, 1779u, 1735u, 1651u, 1621u, 1669u, 1706u, 1767u, 1876u, 2051u, 2230u, 2483u, 2831u },
+		{ 2546u, 2267u, 2045u, 1870u, 1765u, 1631u, 1560u, 1538u, 1496u, 1503u, 1536u, 1625u, 1734u, 1866u, 2043u, 2301u, 2611u },
+		{ 2350u, 2090u, 1904u, 1754u, 1595u, 1443u, 1381u, 1321u, 1311u, 1306u, 1374u, 1442u, 1580u, 1727u, 1874u, 2106u, 2381u },
+		{ 2310u, 2019u, 1792u, 1611u, 1468u, 1329u, 1226u, 1183u, 1160u, 1183u, 1214u, 1308u, 1447u, 1615u, 1757u, 1969u, 2258u },
+		{ 2171u, 1909u, 1708u, 1525u, 1370u, 1224u, 1136u, 1072u, 1054u, 1081u, 1129u, 1206u, 1354u, 1537u, 1706u, 1890u, 2125u },
+		{ 2026u, 1851u, 1663u, 1493u, 1291u, 1162u, 1080u, 1038u, 1028u, 1055u, 1089u, 1169u, 1303u, 1462u, 1662u, 1833u, 1972u },
+		{ 2079u, 1837u, 1642u, 1471u, 1288u, 1142u, 1067u, 1027u, 1026u, 1039u, 1072u, 1153u, 1281u, 1456u, 1629u, 1807u, 2038u },
+		{ 2082u, 1837u, 1654u, 1483u, 1288u, 1166u, 1087u, 1042u, 1025u, 1043u, 1086u, 1177u, 1297u, 1444u, 1649u, 1825u, 1956u },
+		{ 2148u, 1878u, 1680u, 1505u, 1360u, 1222u, 1145u, 1083u, 1060u, 1087u, 1130u, 1233u, 1340u, 1510u, 1686u, 1856u, 2109u },
+		{ 2250u, 1939u, 1790u, 1582u, 1453u, 1320u, 1223u, 1161u, 1138u, 1177u, 1236u, 1313u, 1429u, 1591u, 1763u, 1891u, 2239u },
+		{ 2386u, 2052u, 1847u, 1741u, 1585u, 1460u, 1366u, 1282u, 1271u, 1288u, 1368u, 1441u, 1530u, 1678u, 1811u, 2093u, 2349u },
+		{ 2403u, 2245u, 2018u, 1834u, 1738u, 1586u, 1518u, 1473u, 1443u, 1447u, 1505u, 1603u, 1671u, 1790u, 1980u, 2152u, 2387u },
+		{ 2834u, 2505u, 2229u, 2037u, 1860u, 1771u, 1719u, 1647u, 1623u, 1639u, 1681u, 1798u, 1880u, 1927u, 2120u, 2486u, 2811u },
+	},
+};
+
+void
+cam3ad_lsc_init_ov50e40_ofe_hw(cam3ad_lsc_table_t *out)
+{
+	if (out == NULL) return;
+	for (uint32_t y = 0u; y < CAM3AD_LSC_GRID_H; y++) {
+		for (uint32_t x = 0u; x < CAM3AD_LSC_GRID_W; x++) {
+			out->gain[0][y][x] = k_ov50e40_ofe_hw_lsc_rgb_q10[0][y][x];
+			out->gain[1][y][x] = k_ov50e40_ofe_hw_lsc_rgb_q10[1][y][x];
+			out->gain[2][y][x] = k_ov50e40_ofe_hw_lsc_rgb_q10[1][y][x];
+			out->gain[3][y][x] = k_ov50e40_ofe_hw_lsc_rgb_q10[2][y][x];
+		}
+	}
+	out->valid = true;
+}
+
 bool
 cam3ad_lsc_set_q10(cam3ad_lsc_table_t *out,
     const uint16_t gain_q10[CAM3AD_LSC_CHANNELS][CAM3AD_LSC_GRID_H][CAM3AD_LSC_GRID_W])
@@ -234,6 +302,27 @@ bayer_map_quad(uint32_t bayer, uint16_t a00, uint16_t a01, uint16_t a10, uint16_
 }
 
 static inline uint32_t
+bhist_spatial_roi_weight(uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+{
+	/* Stock Titan 980 IFE Spatial BHIST 4 concentric ROIs (camx_r1_filtered.log:1238-1249):
+	 *   ROI3 [30%..70%]: weight 1.00 (5) | ROI2 [20%..80%]: weight 0.80 (4)
+	 *   ROI1 [10%..90%]: weight 0.40 (2) | ROI0 [ 0%..100%]: weight 0.20 (1) */
+	if (x * 10u >= w * 3u && x * 10u < w * 7u &&
+	    y * 10u >= h * 3u && y * 10u < h * 7u) {
+		return 5u;
+	}
+	if (x * 10u >= w * 2u && x * 10u < w * 8u &&
+	    y * 10u >= h * 2u && y * 10u < h * 8u) {
+		return 4u;
+	}
+	if (x * 10u >= w * 1u && x * 10u < w * 9u &&
+	    y * 10u >= h * 1u && y * 10u < h * 9u) {
+		return 2u;
+	}
+	return 1u;
+}
+
+static inline uint32_t
 apply_blc_lsc_14b(uint16_t px10, uint32_t black, uint16_t g_q12)
 {
 	uint32_t c14 = (px10 > black) ? (((uint32_t)px10 - black) << 4) : 0u;
@@ -349,9 +438,11 @@ cam3ad_extract_awbbg_bhist_lsc_raw10(const uint8_t *raw, uint32_t width, uint32_
 					CAM3AD_LSC_UNITY_Q10 << 2, CAM3AD_LSC_UNITY_Q10 << 2,
 					CAM3AD_LSC_UNITY_Q10 << 2, CAM3AD_LSC_UNITY_Q10 << 2,
 				};
+				uint32_t x_mid = x0 + ((x1 - x0) >> 1);
+				if (x_mid > 0u) x_mid -= 1u;
+				const uint32_t bh_inc = (out_bhist_y != NULL)
+				    ? (scale * bhist_spatial_roi_weight(x_mid, y, width, height)) : 0u;
 				if (use_lsc) {
-					uint32_t x_mid = x0 + ((x1 - x0) >> 1);
-					if (x_mid > 0u) x_mid -= 1u;
 					uint64_t ux_mid = (((uint64_t)x_mid * (uint64_t)(CAM3AD_LSC_GRID_W - 1u)) << 20) /
 					    (uint64_t)(width - 1u);
 					lsc_eval_quad_q12(row_knot, ux_mid, cell_lsc_q12);
@@ -416,21 +507,8 @@ cam3ad_extract_awbbg_bhist_lsc_raw10(const uint8_t *raw, uint32_t width, uint32_
 					uint16x8_t vgb14 = vshlq_n_u16(vqsubq_u16(vgb10, v_bl), 4);
 					uint16x8_t vb14  = vshlq_n_u16(vqsubq_u16(vb10, v_bl), 4);
 
-					if (use_lsc) {
-						vr14 = vminq_u16(vcombine_u16(
-						    vrshrn_n_u32(vmull_u16(vget_low_u16(vr14), vget_low_u16(m_r)), 12),
-						    vrshrn_n_u32(vmull_high_u16(vr14, m_r), 12)), v_max14);
-						vgr14 = vminq_u16(vcombine_u16(
-						    vrshrn_n_u32(vmull_u16(vget_low_u16(vgr14), vget_low_u16(m_gr)), 12),
-						    vrshrn_n_u32(vmull_high_u16(vgr14, m_gr), 12)), v_max14);
-						vgb14 = vminq_u16(vcombine_u16(
-						    vrshrn_n_u32(vmull_u16(vget_low_u16(vgb14), vget_low_u16(m_gb)), 12),
-						    vrshrn_n_u32(vmull_high_u16(vgb14, m_gb), 12)), v_max14);
-						vb14 = vminq_u16(vcombine_u16(
-						    vrshrn_n_u32(vmull_u16(vget_low_u16(vb14), vget_low_u16(m_b)), 12),
-						    vrshrn_n_u32(vmull_high_u16(vb14, m_b), 12)), v_max14);
-					}
-
+					/* Compute Spatial BHIST BEFORE FrontEndLSC so 3.3x corner LSC never inflates
+					 * top-bin highlight saturation (ShortSatPrevSA -> false ADRC runaway). */
 					if (out_bhist_y != NULL) {
 						uint16x8_t vg14 = vrhaddq_u16(vgr14, vgb14);
 						uint32x4_t ylo = vmull_u16(vget_low_u16(vr14), v_w5);
@@ -446,8 +524,23 @@ cam3ad_extract_awbbg_bhist_lsc_raw10(const uint8_t *raw, uint32_t width, uint32_
 						for (uint32_t q = 0u; q < 8u; q++) {
 							uint32_t b = bins[q];
 							if (b >= CAM3AD_BHIST_BINS) b = CAM3AD_BHIST_BINS - 1u;
-							out_bhist_y[b] += scale;
+							out_bhist_y[b] += bh_inc;
 						}
+					}
+
+					if (use_lsc) {
+						vr14 = vminq_u16(vcombine_u16(
+						    vrshrn_n_u32(vmull_u16(vget_low_u16(vr14), vget_low_u16(m_r)), 12),
+						    vrshrn_n_u32(vmull_high_u16(vr14, m_r), 12)), v_max14);
+						vgr14 = vminq_u16(vcombine_u16(
+						    vrshrn_n_u32(vmull_u16(vget_low_u16(vgr14), vget_low_u16(m_gr)), 12),
+						    vrshrn_n_u32(vmull_high_u16(vgr14, m_gr), 12)), v_max14);
+						vgb14 = vminq_u16(vcombine_u16(
+						    vrshrn_n_u32(vmull_u16(vget_low_u16(vgb14), vget_low_u16(m_gb)), 12),
+						    vrshrn_n_u32(vmull_high_u16(vgb14, m_gb), 12)), v_max14);
+						vb14 = vminq_u16(vcombine_u16(
+						    vrshrn_n_u32(vmull_u16(vget_low_u16(vb14), vget_low_u16(m_b)), 12),
+						    vrshrn_n_u32(vmull_high_u16(vb14, m_b), 12)), v_max14);
 					}
 
 					if (out_awb_grid != NULL) {
@@ -511,18 +604,22 @@ cam3ad_extract_awbbg_bhist_lsc_raw10(const uint8_t *raw, uint32_t width, uint32_
 						bayer_map_quad(bayer, qpx[qi][0], qpx[qi][1], qpx[qi][2], qpx[qi][3],
 						    &r10, &gr10, &gb10, &b10);
 
+						if (out_bhist_y != NULL) {
+							uint32_t r14_raw  = (r10  > black) ? (((uint32_t)r10  - black) << 4) : 0u;
+							uint32_t gr14_raw = (gr10 > black) ? (((uint32_t)gr10 - black) << 4) : 0u;
+							uint32_t gb14_raw = (gb10 > black) ? (((uint32_t)gb10 - black) << 4) : 0u;
+							uint32_t b14_raw  = (b10  > black) ? (((uint32_t)b10  - black) << 4) : 0u;
+							uint32_t g14_raw  = (gr14_raw + gb14_raw + 1u) >> 1;
+							uint32_t y14 = (5u * r14_raw + 9u * g14_raw + 2u * b14_raw + 8u) >> 4;
+							uint32_t bin = y14 >> 4;
+							if (bin >= CAM3AD_BHIST_BINS) bin = CAM3AD_BHIST_BINS - 1u;
+							out_bhist_y[bin] += bh_inc;
+						}
+
 						uint32_t r14  = apply_blc_lsc_14b(r10,  black, cell_lsc_q12[0]);
 						uint32_t gr14 = apply_blc_lsc_14b(gr10, black, cell_lsc_q12[1]);
 						uint32_t gb14 = apply_blc_lsc_14b(gb10, black, cell_lsc_q12[2]);
 						uint32_t b14  = apply_blc_lsc_14b(b10,  black, cell_lsc_q12[3]);
-
-						if (out_bhist_y != NULL) {
-							uint32_t g14 = (gr14 + gb14 + 1u) >> 1;
-							uint32_t y14 = (5u * r14 + 9u * g14 + 2u * b14 + 8u) >> 4;
-							uint32_t bin = y14 >> 4;
-							if (bin >= CAM3AD_BHIST_BINS) bin = CAM3AD_BHIST_BINS - 1u;
-							out_bhist_y[bin] += scale;
-						}
 
 						if (out_awb_grid != NULL) {
 							bool awb_sat = use_lsc
@@ -840,7 +937,7 @@ cam3ad_client_connect(struct cam3ad_client *c)
 	}
 	struct timeval rtv = { .tv_sec = 0, .tv_usec = 80000 }; /* 80 ms read timeout */
 	struct timeval stv = { .tv_sec = 0, .tv_usec = 50000 }; /* 50 ms write timeout */
-	int sock_buf = 131072; /* >= sizeof(cam3ad_step_3a_req_t) (~65.6 KiB) for single-shot send */
+	int sock_buf = 262144; /* >= sizeof(cam3ad_step_3a_req_t) (~127 KiB V3) for single-shot send */
 	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
 	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
 	(void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sock_buf, sizeof(sock_buf));
@@ -967,12 +1064,13 @@ cam3ad_client_reset(struct cam3ad_client *c,
 }
 
 bool
-cam3ad_client_step_3a_bhist(struct cam3ad_client *c, uint64_t frame_id, uint64_t cur_exp_ns,
+cam3ad_client_step_3a_full(struct cam3ad_client *c, uint64_t frame_id, uint64_t cur_exp_ns,
     float cur_gain, float exposure_bias, uint32_t flags,
-    const cam3ad_bg_cell_t grid[CAM3AD_BG_CELLS], const uint32_t *bhist_y,
+    const cam3ad_bg_cell_t awb_grid[CAM3AD_BG_CELLS],
+    const cam3ad_bg_cell_t *aec_grid, const uint32_t *bhist_y,
     cam3ad_step_3a_resp_t *resp_out)
 {
-	if (c == NULL || !c->session_ready || grid == NULL || resp_out == NULL ||
+	if (c == NULL || !c->session_ready || awb_grid == NULL || resp_out == NULL ||
 	    cam3ad_client_is_disabled(c)) {
 		return false;
 	}
@@ -986,21 +1084,38 @@ cam3ad_client_step_3a_bhist(struct cam3ad_client *c, uint64_t frame_id, uint64_t
 	req->cur_gain = cur_gain;
 	req->exposure_bias = exposure_bias;
 	req->pad0 = 0u;
-	memcpy(req->grid, grid, sizeof(req->grid));
+	memcpy(req->grid, awb_grid, sizeof(req->grid));
+	uint32_t f_out = flags & ~(CAM3AD_F_HAS_BHIST | CAM3AD_F_HAS_AEC_GRID);
 	if (bhist_y != NULL) {
-		req->flags = flags | CAM3AD_F_HAS_BHIST;
+		f_out |= CAM3AD_F_HAS_BHIST;
 		memcpy(req->bhist_y, bhist_y, sizeof(req->bhist_y));
 	} else {
-		req->flags = flags & ~CAM3AD_F_HAS_BHIST;
 		memset(req->bhist_y, 0, sizeof(req->bhist_y));
 	}
+	uint32_t send_len = CAM3AD_STEP_3A_REQ_V2_BYTES;
+	if (aec_grid != NULL) {
+		f_out |= CAM3AD_F_HAS_AEC_GRID;
+		memcpy(req->aec_grid, aec_grid, sizeof(req->aec_grid));
+		send_len = (uint32_t)sizeof(*req);
+	}
+	req->flags = f_out;
 
-	bool ok = cam3ad_rpc(c, CAM3AD_OP_STEP_3A, req, sizeof(*req), resp_out, sizeof(*resp_out));
+	bool ok = cam3ad_rpc(c, CAM3AD_OP_STEP_3A, req, send_len, resp_out, sizeof(*resp_out));
 	if (ok && resp_out->status == 0) {
 		c->ok_3a++;
 		return true;
 	}
 	return false;
+}
+
+bool
+cam3ad_client_step_3a_bhist(struct cam3ad_client *c, uint64_t frame_id, uint64_t cur_exp_ns,
+    float cur_gain, float exposure_bias, uint32_t flags,
+    const cam3ad_bg_cell_t grid[CAM3AD_BG_CELLS], const uint32_t *bhist_y,
+    cam3ad_step_3a_resp_t *resp_out)
+{
+	return cam3ad_client_step_3a_full(c, frame_id, cur_exp_ns, cur_gain, exposure_bias, flags,
+	    grid, NULL, bhist_y, resp_out);
 }
 
 bool

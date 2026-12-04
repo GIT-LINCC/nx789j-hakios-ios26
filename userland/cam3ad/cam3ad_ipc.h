@@ -46,7 +46,8 @@
 #define CAM3AD_F_RUN_AWB        (1u << 1)
 #define CAM3AD_F_AE_APPLIED     (1u << 2)
 #define CAM3AD_F_HAS_BHIST      (1u << 3)
-#define CAM3AD_F_FLASH_ON       (1u << 4)
+#define CAM3AD_F_HAS_AEC_GRID   (1u << 4)
+#define CAM3AD_F_FLASH_ON       (1u << 5)
 
 /* Stock OV50E40 + DW9784 actuator sensitivity (um/DAC) from stock ov50e40_pdaf */
 #define CAM3AD_ACTUATOR_SENS_UM_PER_DAC 1.023018f
@@ -121,11 +122,13 @@ typedef struct {
 	float            exposure_bias; /* linear 2^EV (1.0 = 0 EV) */
 	uint32_t         flags;
 	uint32_t         pad0;
-	cam3ad_bg_cell_t grid[CAM3AD_BG_CELLS];
+	cam3ad_bg_cell_t grid[CAM3AD_BG_CELLS];      /* AWB_BG (CH_GainThr=15423) */
 	uint32_t         bhist_y[CAM3AD_BHIST_BINS]; /* 10-bit uniform Y histogram (valid when CAM3AD_F_HAS_BHIST) */
+	cam3ad_bg_cell_t aec_grid[CAM3AD_BG_CELLS];  /* AEC_BG (CGTh=15999, valid when CAM3AD_F_HAS_AEC_GRID) */
 } cam3ad_step_3a_req_t;
 
 #define CAM3AD_STEP_3A_REQ_V1_BYTES ((uint32_t)offsetof(cam3ad_step_3a_req_t, bhist_y))
+#define CAM3AD_STEP_3A_REQ_V2_BYTES ((uint32_t)offsetof(cam3ad_step_3a_req_t, aec_grid))
 
 /*
  * Stock Qualcomm AECAlgoInputBayerHist slot layout (112 bytes = 0x70, 4 slots = 0x1c0 for inputType=2).

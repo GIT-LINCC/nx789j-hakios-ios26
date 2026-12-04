@@ -195,10 +195,12 @@ spg3_validate_live_ltm203_bundle(const uint8_t lut_mc_256[256], const uint8_t lu
 		}
 		prev_mc = cur;
 	}
-	/* Strictly require non-zero Shift Curve / Shift Scale (0x06004508/0x07004508, Stock OFE 0x1e..0x55):
-	 * prevents all-zero lut[5..6] from passing 0-(0-0)==0 PWL check and wiping OFE silicon curves! */
+	/* Require genuine non-zero Shift Curve / Shift Scale (0x06004508/0x07004508):
+	 * Stock Titan 980 OFE SCURVE/SSCALE is a symmetric trapezoid/bell curve ([31,31,31,46,62,77,85,...,85,77,62,46],
+	 * deltas[12..15]=[-8,-15,-16,-15], NOT monotonic!), so rely on the +/-1 LSB PWL continuity check above plus
+	 * non-zero count >= 4 and peak base in [16..512] to reject all-zero IPE lut[5..6] without false-killing OFE! */
 	uint32_t sc_nz = 0u, ss_nz = 0u;
-	uint32_t prev_sc = 0u, prev_ss = 0u;
+	uint32_t sc_max = 0u, ss_max = 0u;
 	for (uint32_t i = 0u; i < 16u; i++) {
 		uint32_t sw  = rd_u32_le(lut_sc_64 + (size_t)i * 4u);
 		uint32_t ssw = rd_u32_le(lut_ss_64 + (size_t)i * 4u);
@@ -206,13 +208,12 @@ spg3_validate_live_ltm203_bundle(const uint8_t lut_mc_256[256], const uint8_t lu
 		uint32_t ssb = ssw & 0xFFFu;
 		if (sw  != 0u) sc_nz++;
 		if (ssw != 0u) ss_nz++;
-		if (i > 0u && (sb + 2u < prev_sc || ssb + 2u < prev_ss)) {
-			return false;
-		}
-		prev_sc = sb;
-		prev_ss = ssb;
+		if (sb  > sc_max) sc_max = sb;
+		if (ssb > ss_max) ss_max = ssb;
 	}
-	if (sc_nz == 0u || ss_nz == 0u || prev_sc < 16u || prev_ss < 16u) {
+	if (sc_nz < 4u || ss_nz < 4u ||
+	    sc_max < 16u || sc_max > 512u ||
+	    ss_max < 16u || ss_max > 512u) {
 		return false;
 	}
 	int32_t ms0 = sign_ext_17((uint32_t)(rd_u64_le(lut_ms_512) & 0x1FFFFULL));
@@ -1410,6 +1411,19 @@ spg4_effective_noise_iso(float sensor_gain, float digital_gain, float drc_gain)
 		return 12800.0f;
 	}
 	return iso;
+}
+
+float
+spg4_mfnr_noise_iso(float sensor_gain, float digital_gain, float drc_gain)
+{
+	/*
+	 * 5F-MFNR noise-tier ISO: temporal 5-frame fusion already delivers ~sqrt(5) SNR gain and
+	 * OFE ADRC boosts midtone texture by ~sqrt(ADRC) (full ADRC applies only to deep shadow toe).
+	 * Scaling by sqrt(ADRC) keeps indoor G=2.8..3.3x shots in sharp T400 instead of over-smoothed
+	 * T800 while preserving full T1600..T6400 denoising in true low light.
+	 */
+	float dr = (isfinite(drc_gain) && drc_gain >= 1.0f) ? drc_gain : 1.0f;
+	return spg4_effective_noise_iso(sensor_gain, digital_gain, sqrtf(dr));
 }
 
 uint32_t
@@ -4028,10 +4042,11 @@ sp_apply_live_ltm203_targets_locked(const struct spg_ltm_target *targets, uint32
 		return 0;
 	}
 	/* Preserve 3-stage OFE tone-curve coupling (BGTM 0x01004008 + GTM133 0x0100d008 + LTM203):
-	 * only overlay live LTM203 when its DRC matches the coupled baked BGTM/GTM133 preset tier within 15%. */
+	 * allow continuous live LTM203 across the {1.00,1.25,1.80,2.40} geometric midpoints (max 20%)
+	 * while rejecting gross decoupling (>22%, e.g. 3.00 vs 1.80 = 67%). */
 	if (coupled_adrc_tier >= 1.0f &&
 	    (!isfinite(nresp->used_drc_gain) || nresp->used_drc_gain < 1.0f ||
-	     fabsf(nresp->used_drc_gain - coupled_adrc_tier) > 0.15f * coupled_adrc_tier)) {
+	     fabsf(nresp->used_drc_gain - coupled_adrc_tier) > 0.22f * coupled_adrc_tier)) {
 		return 0;
 	}
 	uint32_t written = 0u;
@@ -4259,10 +4274,18 @@ isp_spectra_render_still_mfnr_nv12(const struct isp *isp, const struct redwood_c
 	float r_g = isp->wb[0] > 0.25f ? isp->wb[0] : 1.0f;
 	float g_g = isp->wb[1] > 0.25f ? isp->wb[1] : 1.0f;
 	float b_g = isp->wb[2] > 0.25f ? isp->wb[2] : 1.0f;
-	float want_drc = (isp->drc >= 1.0f && isfinite(isp->drc)) ? isp->drc : 1.0f;
-	/* Cap 5F-MFNR ADRC at 1.80x (matching 1F SPG3) so indoor scenes never slip into T2.40's 3.4x shadow haze. */
-	if (want_drc > 1.80f) want_drc = 1.80f;
-	float eff_iso = spg4_effective_noise_iso(sensor_gain, dig, want_drc);
+	float raw_drc = (isp->drc >= 1.0f && isfinite(isp->drc)) ? isp->drc : 1.0f;
+	/* Match Stock SPG4 OFE ADRC ceiling 2.40x (only 2400m carries true lifting BGTM 0x15d83; 1800m shares
+	 * 1250m's BGTM 0x12594!). Coupled with genuine live ltm203_ofe_v2 (Fix 1), this lifts midtones cleanly
+	 * without v6's ltm203_ipe_v2 washout. If AECXCore requested >2.40x, recover residual midtone exposure
+	 * gently via OFE digital_gain <= 1.30x (sqrt ratio) so highlights stay protected. */
+	float want_drc = (raw_drc > 2.40f) ? 2.40f : raw_drc;
+	float drc_comp = 1.0f;
+	if (raw_drc > want_drc) {
+		drc_comp = sqrtf(raw_drc / want_drc);
+		if (drc_comp > 1.30f) drc_comp = 1.30f;
+	}
+	float eff_iso = spg4_mfnr_noise_iso(sensor_gain, dig, want_drc);
 
 	cam3ad_eval_isp_resp_t nisp;
 	memset(&nisp, 0, sizeof(nisp));
@@ -4282,15 +4305,14 @@ isp_spectra_render_still_mfnr_nv12(const struct isp *isp, const struct redwood_c
 		return false;
 	}
 
-	/* Lock OFE digital gain to true 1.00x (dig * g_g), matching Stock Qualcomm Titan 980.
-	 * Tone & dynamic range are handled by Stock OFE ltm203 (0x03/04/06/07_004508) — live from
-	 * libhwliqinterface2.so when validated, or N3a-2 repaired Stock presets baked into SPG4. */
+	/* Apply OFE WB + gentle residual ADRC digital gain compensation (1.00x when raw_drc <= 2.40x,
+	 * <=1.30x sqrt ratio when raw_drc > 2.40x) alongside genuine live ltm203_ofe_v2 + SPG4 BGTM/GTM133. */
 	struct spg3_3a_params a3;
 	memset(&a3, 0, sizeof(a3));
 	a3.r_gain = r_g / g_g;
 	a3.g_gain = 1.0f;
 	a3.b_gain = b_g / g_g;
-	a3.digital_gain = dig * g_g;
+	a3.digital_gain = dig * g_g * drc_comp;
 	a3.iso = eff_iso;
 	a3.drc = want_drc;
 	memcpy(a3.ccm, isp->ccm, sizeof(a3.ccm));

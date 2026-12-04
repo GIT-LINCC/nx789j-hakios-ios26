@@ -783,9 +783,30 @@ test_spg3_blob_validation(const char *spg3_path)
 	assert(p.presets[spg3_select_adrc_preset(&p, 3.00f, &has_adrc)].iso == 2400u && has_adrc);
 	assert(p.presets[spg3_select_adrc_preset(&p, NAN, &has_adrc)].iso == 1000u && has_adrc);
 
-	/* N3a-2 hard gate: real SPG3 captures 16 OFE LTM203 targets (4 LUTs x 4 stripes) and
-	 * rejects any corrupted 17-bit Master Scale PWL slope (prevents RGB(0,0,0) black halo!). */
+	/* N3a-2 hard gate: real SPG3 captures 16 OFE LTM203 targets (4 LUTs x 4 stripes),
+	 * Fix 1 verifies EVERY real Stock OFE ADRC preset's trapezoid SCURVE/SSCALE passes spg3_validate_live_ltm203_bundle(),
+	 * and rejects any corrupted 17-bit Master Scale PWL slope (prevents RGB(0,0,0) black halo!). */
 	assert(p.num_ltm_targets == 16u);
+	uint32_t real_adrc_bundles_ok = 0u;
+	for (uint32_t pi = 0u; pi < p.hdr->num_presets; pi++) {
+		if (p.presets[pi].pad != SPG3_PRESET_KIND_OFE_ADRC) continue;
+		const uint8_t *rmc = NULL, *rms = NULL, *rsc = NULL, *rss = NULL;
+		for (uint32_t di = 0u; di < p.presets[pi].num_deltas; di++) {
+			const struct spg3_delta_desc *dl = &p.deltas[p.presets[pi].first_delta + di];
+			uint32_t daddr = 0u, dlen = 0u;
+			if (!spg3_lookup_reloc_dmi(buf, p.bufs, p.chunks, p.relocs, p.hdr->num_relocs,
+			    dl->buf_id, dl->dst_offset, &daddr, &dlen)) continue;
+			if (daddr == SPG3_OFE_DMI_LTM_MCURVE && dl->length == 256u) rmc = buf + dl->file_offset;
+			else if (daddr == SPG3_OFE_DMI_LTM_MSCALE && dl->length == 512u) rms = buf + dl->file_offset;
+			else if (daddr == SPG3_OFE_DMI_LTM_SCURVE && dl->length == 64u) rsc = buf + dl->file_offset;
+			else if (daddr == SPG3_OFE_DMI_LTM_SSCALE && dl->length == 64u) rss = buf + dl->file_offset;
+		}
+		if (rmc && rms && rsc && rss) {
+			assert(spg3_validate_live_ltm203_bundle(rmc, rms, rsc, rss));
+			real_adrc_bundles_ok++;
+		}
+	}
+	assert(real_adrc_bundles_ok == 4u);
 	uint32_t tested_ms_corrupt = 0u;
 	for (uint32_t pi = 0u; pi < p.hdr->num_presets && tested_ms_corrupt == 0u; pi++) {
 		if (p.presets[pi].pad != SPG3_PRESET_KIND_OFE_ADRC || p.presets[pi].iso != 1800u) {
@@ -854,7 +875,8 @@ test_ltm203_pwl_validators(void)
 	memcpy(ms_bad + 5u * 8u, &bad_hi, 8);
 	assert(!spg3_validate_ltm203_master_scale_512b(ms_bad, &bad_idx) && bad_idx == 5u);
 
-	/* 5) Valid 12-bit PWL LUTs (mc=64xu32, sc/ss=16xu32) + live bundle validator */
+	/* 5) Valid 12-bit PWL LUTs: genuine Stock Titan 980 OFE symmetric trapezoid SCURVE/SSCALE
+	 *    ([31,31,31,46,62,77,85,...,85,77,62,46], deltas[12..15]=[-8,-15,-16,-15], NOT monotonic!) */
 	uint8_t mc[256], sc[64], ss[64];
 	for (uint32_t i = 0u; i < 64u; i++) {
 		uint32_t b = i * 48u;
@@ -862,10 +884,10 @@ test_ltm203_pwl_validators(void)
 		uint32_t w = ((d & 0xFFFu) << 12) | (b & 0xFFFu);
 		memcpy(mc + (size_t)i * 4u, &w, 4);
 	}
+	const uint32_t sc_bases[16] = { 31u, 31u, 31u, 46u, 62u, 77u, 85u, 85u, 85u, 85u, 85u, 85u, 85u, 77u, 62u, 46u };
+	const int32_t sc_deltas[16] = { 0, 0, 15, 16, 15, 8, 0, 0, 0, 0, 0, 0, -8, -15, -16, -15 };
 	for (uint32_t i = 0u; i < 16u; i++) {
-		uint32_t b = i * 32u;
-		uint32_t d = (i + 1u < 16u) ? 32u : 0u;
-		uint32_t w = ((d & 0xFFFu) << 12) | (b & 0xFFFu);
+		uint32_t w = (((uint32_t)sc_deltas[i] & 0xFFFu) << 12) | (sc_bases[i] & 0xFFFu);
 		memcpy(sc + (size_t)i * 4u, &w, 4);
 		memcpy(ss + (size_t)i * 4u, &w, 4);
 	}
@@ -881,6 +903,15 @@ test_ltm203_pwl_validators(void)
 	assert(!spg3_validate_live_ltm203_bundle(mc, ms, z512, ss));
 	assert(!spg3_validate_live_ltm203_bundle(mc, ms, sc, z512));
 	assert(!spg3_validate_live_ltm203_bundle(mc, ms, z512, z512));
+	/* Reject excessive SCURVE peak (>512) */
+	uint8_t sc_hi[64];
+	for (uint32_t i = 0u; i < 16u; i++) {
+		uint32_t b = 520u + i * 16u;
+		uint32_t d = (i + 1u < 16u) ? 16u : 0u;
+		uint32_t w = ((d & 0xFFFu) << 12) | (b & 0xFFFu);
+		memcpy(sc_hi + (size_t)i * 4u, &w, 4);
+	}
+	assert(!spg3_validate_live_ltm203_bundle(mc, ms, sc_hi, ss));
 	/* P0-2 trap: IPE full-scale Master Curve (mc[63]=4032 > 3700) MUST be rejected for OFE! */
 	uint8_t mc_ipe[256];
 	for (uint32_t i = 0u; i < 64u; i++) {
@@ -1403,8 +1434,16 @@ test_spg4_effective_noise_iso(void)
 	assert(fabsf(spg4_effective_noise_iso(0.2f, 1.0f, 1.0f) - 50.0f) < 1e-3f);
 	assert(fabsf(spg4_effective_noise_iso(100.0f, 2.0f, 3.0f) - 12800.0f) < 1e-2f);
 	assert(fabsf(spg4_effective_noise_iso(NAN, INFINITY, -2.0f) - 100.0f) < 1e-3f);
-	printf("  [PASS] SPG4 N3b noise-equivalent ISO (G=2.58, dig=1.03, ADRC=2.94 -> %.1f -> T800)\n",
-	    iso_img223);
+	/* Fix 2: 5F-MFNR noise-tier ISO uses sqrt(ADRC) so indoor G=2.86..3.31x @ ADRC=2.40 stays in sharp T400! */
+	float mfnr_n4 = spg4_mfnr_noise_iso(2.86f, 1.0f, 2.40f);
+	float mfnr_n2 = spg4_mfnr_noise_iso(3.31f, 1.0f, 2.40f);
+	float mfnr_lo = spg4_mfnr_noise_iso(8.0f,  1.0f, 2.00f);
+	assert(mfnr_n4 > 435.0f && mfnr_n4 < 455.0f);
+	assert(mfnr_n2 > 505.0f && mfnr_n2 < 525.0f); /* log2 closer to 400 than 800 (sqrt(400*800)=565.7) */
+	assert(mfnr_lo > 1120.0f && mfnr_lo < 1145.0f);
+	assert(fabsf(spg4_mfnr_noise_iso(NAN, 1.0f, -1.0f) - 100.0f) < 1e-3f);
+	printf("  [PASS] SPG4 N3b + Fix-2 MFNR noise ISO (EXIF=%.1f, MFNR N4=%.1f/N2=%.1f -> T400)\n",
+	    iso_img223, mfnr_n4, mfnr_n2);
 }
 
 int

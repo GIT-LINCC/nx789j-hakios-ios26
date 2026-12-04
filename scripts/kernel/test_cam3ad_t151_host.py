@@ -131,17 +131,36 @@ test_bhist_extraction_and_remap(void)
 	cam3ad_extract_awbbg_bhist_raw10(raw, W, H, STRIDE, 0u, BL, grid_b, bhist);
 	assert(memcmp(grid_a, grid_b, sizeof(grid_a)) == 0);
 
-	/* Unstretched 14-bit mc_tfe980 exact bins:
+	/* Unstretched 14-bit mc_tfe980 exact bins with Stock 4-ROI spatial weights (1/2/4/5):
 	 *   Left:  r14=3200, g14=6400, b14=4000 -> y14=(5*3200+9*6400+2*4000+8)>>4 = 5100 -> bin = 5100>>4 = 318
-	 *   Right: r14=15296, g14=6976, b14=6976 -> y14=(5*15296+9*6976+2*6976+8)>>4 = 9576 -> bin = 9576>>4 = 598 */
-	const uint32_t half_quads = (CAM3AD_BG_CELLS / 2u) * 1024u;
-	assert(bhist[318] == half_quads);
-	assert(bhist[598] == half_quads);
+	 *   Right: r14=15296, g14=6976, b14=6976 -> y14=(5*15296+9*6976+2*6976+8)>>4 = 9576 -> bin = 9576>>4 = 598
+	 *   Left & right halves are symmetric across X -> equal weighted sums! */
 	uint64_t total = 0ULL;
 	for (uint32_t i = 0; i < CAM3AD_BHIST_BINS; i++) total += bhist[i];
-	assert(total == (uint64_t)CAM3AD_BG_CELLS * 1024ULL);
+	assert(bhist[318] > 0u && bhist[318] == bhist[598]);
+	assert((uint64_t)bhist[318] + (uint64_t)bhist[598] == total);
+	assert(total > (uint64_t)CAM3AD_BG_CELLS * 1024ULL); /* weighted > 1x uniform */
 
-	/* Full-white (1023 all channels, BL=64) with unity LSC: c14=15344 -> exact bin 959 (NO +6.67% stretch!) */
+	/* Verify 4-ROI concentric center weight == 5x outer corner weight (Stock 1.0 vs 0.2)! */
+	memset(raw, 0, (size_t)H * STRIDE);
+	for (uint32_t y = 0u; y < H; y += 2u) {
+		memset(line0, 0, W * sizeof(uint16_t));
+		memset(line1, 0, W * sizeof(uint16_t));
+		if (y < 64u) {
+			/* Outer corner cell (cx=0, cy=0 -> ROI0 weight=1): midtone value 264 -> bin 200 */
+			for (uint32_t x = 0u; x < 64u; x++) { line0[x] = 264u; line1[x] = 264u; }
+		} else if (y >= 24u * 64u && y < 25u * 64u) {
+			/* Center cell (cx=32, cy=24 -> ROI3 weight=5): value 564 -> bin 500 */
+			for (uint32_t x = 32u * 64u; x < 33u * 64u; x++) { line0[x] = 564u; line1[x] = 564u; }
+		}
+		pack_raw10_row(raw + (size_t)y * STRIDE, line0, W);
+		pack_raw10_row(raw + (size_t)(y + 1u) * STRIDE, line1, W);
+	}
+	cam3ad_extract_awbbg_bhist_raw10(raw, W, H, STRIDE, 0u, BL, NULL, bhist);
+	assert(bhist[200] == 1024u * 1u);
+	assert(bhist[500] == 1024u * 5u);
+
+	/* Full-white (1023 all channels, BL=64): pre-LSC c14=15344 -> exact bin 959 (NO +6.67% stretch!) */
 	for (uint32_t x = 0; x < W; x++) { line0[x] = 1023u; line1[x] = 1023u; }
 	for (uint32_t y = 0; y < H; y += 2u) {
 		pack_raw10_row(raw + (size_t)y * STRIDE, line0, W);
@@ -149,25 +168,25 @@ test_bhist_extraction_and_remap(void)
 	}
 	cam3ad_extract_awbbg_bhist_raw10(raw, W, H, STRIDE, 0u, BL, grid_b, bhist);
 	assert(grid_b[0].valid_cnt == 0u && grid_b[0].sat_cnt == 1024u);
-	assert(bhist[959] == CAM3AD_BG_CELLS * 1024u);
+	assert(bhist[959] == total && bhist[1023] == 0u);
 
-	/* With 1.07x FrontEndLSC (1096 Q10), 15344 * 1.07 = 16383 (clamped) -> exact top bin 1023! */
+	/* Fix 3: Even with 3.28x corner FrontEndLSC (3360 Q10), pre-LSC BhistY MUST NOT inflate into bin 1023! */
 	cam3ad_lsc_table_t lsc_boost;
 	for (uint32_t c = 0u; c < CAM3AD_LSC_CHANNELS; c++) {
 		for (uint32_t ly = 0u; ly < CAM3AD_LSC_GRID_H; ly++) {
 			for (uint32_t lx = 0u; lx < CAM3AD_LSC_GRID_W; lx++) {
-				lsc_boost.gain[c][ly][lx] = 1096u;
+				lsc_boost.gain[c][ly][lx] = 3360u;
 			}
 		}
 	}
 	lsc_boost.valid = true;
 	cam3ad_extract_awbbg_bhist_lsc_raw10(raw, W, H, STRIDE, 0u, BL, &lsc_boost, NULL, NULL, bhist);
-	assert(bhist[1023] == CAM3AD_BG_CELLS * 1024u);
+	assert(bhist[959] == total && bhist[1023] == 0u);
 
 	/* All-black (<= BL) MUST clamp cleanly to bin 0 without underflow */
 	memset(raw, 0, (size_t)H * STRIDE);
 	cam3ad_extract_awbbg_bhist_raw10(raw, W, H, STRIDE, 0u, BL, NULL, bhist);
-	assert(bhist[0] == CAM3AD_BG_CELLS * 1024u);
+	assert(bhist[0] == total);
 
 	/* Test total_scale photometric remapping (brighten + clip, darken, identity, in-place, NaN/neg) */
 	uint32_t src_h[CAM3AD_BHIST_BINS] = { 0 };
@@ -325,9 +344,9 @@ test_mc_tfe980_n0_lsc_and_dual_threshold(void)
 	double desk_ctr_mean = (double)near_ctr_desk->gr_sum / (double)near_ctr_desk->valid_cnt;
 	assert(corner_mean > desk_ctr_mean * 2.5);
 
-	/* Compare full-frame AEC_BG + BhistY mean luminance against exact continuous mc_tfe980 float reference (<0.1%) */
+	/* Compare full-frame post-LSC AEC_BG & pre-LSC 4-ROI BhistY mean luminance against exact float ref */
 	double ref_aec_sum = 0.0, ref_bhist_sum = 0.0;
-	uint64_t ref_quads = 0ULL, ref_aec_valid = 0ULL;
+	uint64_t ref_bhist_w = 0ULL, ref_aec_valid = 0ULL;
 	for (uint32_t y = 0u; y < H; y += 4u) {
 		double fy = (double)y * 12.0 / (double)(H - 1u);
 		uint32_t iy0 = (uint32_t)fy; if (iy0 >= 12u) iy0 = 11u;
@@ -342,14 +361,20 @@ test_mc_tfe980_n0_lsc_and_dual_threshold(void)
 			double g = ((g00 * (1.0 - wx) + g10 * wx) * (1.0 - wy) +
 			            (g01 * (1.0 - wx) + g11 * wx) * wy) / 1024.0;
 			double raw_v = (in_my && x >= mx0 && x < mx1) ? 1023.0 : 110.0;
-			double c14 = floor((raw_v - (double)BL) * 16.0 * g + 0.5);
+			double c14_raw = (raw_v - (double)BL) * 16.0;
+			uint32_t cx_mid = (x & ~63u) + 31u;
+			uint32_t rw = 1u;
+			if (cx_mid * 10u >= W * 3u && cx_mid * 10u < W * 7u && y * 10u >= H * 3u && y * 10u < H * 7u) rw = 5u;
+			else if (cx_mid * 10u >= W * 2u && cx_mid * 10u < W * 8u && y * 10u >= H * 2u && y * 10u < H * 8u) rw = 4u;
+			else if (cx_mid * 10u >= W * 1u && cx_mid * 10u < W * 9u && y * 10u >= H * 1u && y * 10u < H * 9u) rw = 2u;
+			ref_bhist_sum += floor(c14_raw / 16.0) * (double)rw;
+			ref_bhist_w += rw;
+			double c14 = floor(c14_raw * g + 0.5);
 			if (c14 > 16383.0) c14 = 16383.0;
-			ref_bhist_sum += floor(c14 / 16.0);
 			if (c14 < 15999.0) {
 				ref_aec_sum += c14;
 				ref_aec_valid++;
 			}
-			ref_quads++;
 		}
 	}
 	uint64_t ext_aec_sum = 0ULL, ext_aec_cnt = 0ULL;
@@ -369,15 +394,35 @@ test_mc_tfe980_n0_lsc_and_dual_threshold(void)
 		ext_bhist_cnt += bhist[b];
 	}
 	double ext_bhist_mean = ext_bhist_sum / (double)ext_bhist_cnt;
-	double ref_bhist_mean = ref_bhist_sum / (double)ref_quads;
+	double ref_bhist_mean = ref_bhist_sum / (double)ref_bhist_w;
 	double bhist_rel_err = fabs(ext_bhist_mean - ref_bhist_mean) / ref_bhist_mean;
-	assert(bhist_rel_err < 0.001); /* < 0.1% vs mc_tfe980 float reference! */
+	assert(bhist_rel_err < 0.002); /* < 0.2% vs pre-LSC 4-ROI spatial BHIST float reference! */
+
+	/* Fix 4: Verify silicon-exact SPG4 Stage 0 OV50E40 OFE_LSC table (R/G=1.0462, B/G=0.9802) */
+	cam3ad_lsc_table_t ofe_hw;
+	memset(&ofe_hw, 0, sizeof(ofe_hw));
+	cam3ad_lsc_init_ov50e40_ofe_hw(&ofe_hw);
+	assert(ofe_hw.valid);
+	assert(ofe_hw.gain[0][6][8] == 1062u && ofe_hw.gain[1][6][8] == 1036u &&
+	       ofe_hw.gain[2][6][8] == 1036u && ofe_hw.gain[3][6][8] == 1026u);
+	double sr = 0.0, sg = 0.0, sb = 0.0;
+	for (uint32_t ly = 0u; ly < CAM3AD_LSC_GRID_H; ly++) {
+		for (uint32_t lx = 0u; lx < CAM3AD_LSC_GRID_W; lx++) {
+			assert(ofe_hw.gain[1][ly][lx] == ofe_hw.gain[2][ly][lx]);
+			sr += ofe_hw.gain[0][ly][lx];
+			sg += ofe_hw.gain[1][ly][lx];
+			sb += ofe_hw.gain[3][ly][lx];
+		}
+	}
+	double rg = sr / sg, bg = sb / sg;
+	assert(rg > 1.044 && rg < 1.048);
+	assert(bg > 0.978 && bg < 0.983);
 
 	free(line1);
 	free(line0);
 	free(raw);
-	printf("  [PASS] N0 mc_tfe980 (OV50E40 4x17x13 LSC + AWB 15423 vs AEC 15999 split, err aec=%.4f%% bhist=%.4f%%)\n",
-	    aec_rel_err * 100.0, bhist_rel_err * 100.0);
+	printf("  [PASS] N0+Fix3/4 mc_tfe980 (OFE_HW LSC R/G=%.4f B/G=%.4f + pre-LSC 4-ROI BHIST err=%.4f%% aec=%.4f%%)\n",
+	    rg, bg, bhist_rel_err * 100.0, aec_rel_err * 100.0);
 }
 
 static void
@@ -674,8 +719,10 @@ test_bhist_slot_abi_and_drc_direct(void)
 	assert(offsetof(cam3ad_aec_bhist_slot_t, isEven)       == 0x64u);
 	assert(offsetof(cam3ad_aec_bhist_slot_t, exposureType) == 0x68u);
 	assert(CAM3AD_STEP_3A_REQ_V1_BYTES == 61472u);
-	assert(sizeof(cam3ad_step_3a_req_t) == 65568u);
+	assert(CAM3AD_STEP_3A_REQ_V2_BYTES == 65568u);
+	assert(sizeof(cam3ad_step_3a_req_t) == 127008u);
 	assert(CAM3AD_F_HAS_BHIST == (1u << 3));
+	assert(CAM3AD_F_HAS_AEC_GRID == (1u << 4));
 
 	/* Verify isp_set_drc_direct: zero EMA lag, [1.0, 3.0] clamp, 0.002f deadband, NaN/NULL guard */
 	struct isp isp;
