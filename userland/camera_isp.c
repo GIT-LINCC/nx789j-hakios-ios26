@@ -884,8 +884,24 @@ crop(const struct isp *isp, const struct redwood_camera_frame *f, uint32_t width
 	}
 	*cw = (uint32_t)(*cw / zoom) < 2 ? 2 : (uint32_t)(*cw / zoom);
 	*ch = (uint32_t)(*ch / zoom) < 2 ? 2 : (uint32_t)(*ch / zoom);
-	*x0 = (w - *cw) / 2;
-	*y0 = (h - *ch) / 2;
+	uint32_t mx = (w - *cw) / 2;
+	uint32_t my = (h - *ch) / 2;
+	if (isp->eis_dx != 0.0f && isfinite(isp->eis_dx) && w > *cw) {
+		int32_t ox = (int32_t)mx + (int32_t)lroundf(isp->eis_dx);
+		int32_t hi = (int32_t)(w - *cw);
+		if (ox < 0) ox = 0;
+		if (ox > hi) ox = hi;
+		mx = (uint32_t)ox;
+	}
+	if (isp->eis_dy != 0.0f && isfinite(isp->eis_dy) && h > *ch) {
+		int32_t oy = (int32_t)my + (int32_t)lroundf(isp->eis_dy);
+		int32_t hi = (int32_t)(h - *ch);
+		if (oy < 0) oy = 0;
+		if (oy > hi) oy = hi;
+		my = (uint32_t)oy;
+	}
+	*x0 = mx;
+	*y0 = my;
 }
 
 void
@@ -3755,4 +3771,314 @@ isp_tune(struct isp *isp, float lux_index, float cct)
 		}
 	}
 	isp->lsc.on = true;
+}
+
+/* ---- lightweight software video EIS & dual-output NV12 downscaler ------------------------------------ */
+
+void
+isp_eis_reset(struct isp_eis *e)
+{
+	if (e != NULL) {
+		memset(e, 0, sizeof(*e));
+	}
+}
+
+static float
+eis_match_1d(const float *prev, const float *cur, uint32_t n, int max_lag, float *conf_out)
+{
+	const uint32_t margin = (uint32_t)max_lag;
+	if (n <= margin * 2u + 4u) {
+		if (conf_out != NULL) *conf_out = 0.0f;
+		return 0.0f;
+	}
+	/* Subtract mean to become invariant to AE brightness shifts */
+	float pm = 0.0f, cm = 0.0f;
+	for (uint32_t i = 0; i < n; i++) {
+		pm += prev[i];
+		cm += cur[i];
+	}
+	pm /= (float)n;
+	cm /= (float)n;
+
+	float pn[ISP_EIS_W], cn[ISP_EIS_W];
+	float energy = 0.0f;
+	for (uint32_t i = 0; i < n; i++) {
+		pn[i] = prev[i] - pm;
+		cn[i] = cur[i] - cm;
+		energy += fabsf(cn[i]);
+	}
+	float mean_abs = energy / (float)n;
+	if (mean_abs < 3.0f) {
+		/* Low-contrast / flat / dark frame: do not guess translation */
+		if (conf_out != NULL) *conf_out = 0.0f;
+		return 0.0f;
+	}
+
+	float costs[2 * 10 + 1];
+	int best_d = 0;
+	float best_c = 1e30f;
+	float second_c = 1e30f;
+	uint32_t span = n - 2u * margin;
+	for (int d = -max_lag; d <= max_lag; d++) {
+		float sad = 0.0f;
+		for (uint32_t i = margin; i < n - margin; i++) {
+			sad += fabsf(cn[i] - pn[(int)i - d]);
+		}
+		sad /= (float)span;
+		costs[d + max_lag] = sad;
+		if (sad < best_c) {
+			second_c = best_c;
+			best_c = sad;
+			best_d = d;
+		} else if (sad < second_c) {
+			second_c = sad;
+		}
+	}
+
+	/* Parabolic sub-bin refinement */
+	float shift = (float)best_d;
+	if (best_d > -max_lag && best_d < max_lag) {
+		float cl = costs[best_d + max_lag - 1];
+		float c0 = costs[best_d + max_lag];
+		float cr = costs[best_d + max_lag + 1];
+		float denom = cl - 2.0f * c0 + cr;
+		if (denom > 1e-4f) {
+			float frac = 0.5f * (cl - cr) / denom;
+			if (frac > -0.5f && frac < 0.5f) {
+				shift += frac;
+			}
+		}
+	}
+	float conf = 1.0f - (best_c / (mean_abs + 1.0f));
+	if (conf < 0.0f) conf = 0.0f;
+	if (conf > 1.0f) conf = 1.0f;
+	if (conf_out != NULL) {
+		*conf_out = conf;
+	}
+	return shift;
+}
+
+bool
+isp_eis_update(struct isp_eis *e, const struct redwood_camera_frame *f, const uint8_t *raw,
+    float zoom, float max_shift_x, float max_shift_y, float *out_dx, float *out_dy)
+{
+	if (out_dx != NULL) *out_dx = 0.0f;
+	if (out_dy != NULL) *out_dy = 0.0f;
+	if (e == NULL || f == NULL || raw == NULL || f->width < 64u || f->height < 64u ||
+	    f->stride < (f->width * 5u) / 4u) {
+		return false;
+	}
+	if (max_shift_x < 0.0f) max_shift_x = 0.0f;
+	if (max_shift_y < 0.0f) max_shift_y = 0.0f;
+	if (max_shift_x < 1.0f && max_shift_y < 1.0f) {
+		e->filt_x *= 0.85f;
+		e->filt_y *= 0.85f;
+		return false;
+	}
+
+	uint32_t cw = f->width / 2u, ch = f->height / 2u;
+	int r_idx, b_idx;
+	cell_places(f->bayer, &r_idx, &b_idx);
+	int g_idx = (r_idx == 0 || b_idx == 0) ? 1 : 0;
+
+	/* Sample central 80% region into 64x48 green-channel 1D projections (<0.15ms) */
+	uint32_t x_lo = cw / 10u, y_lo = ch / 10u;
+	uint32_t x_span = (cw * 8u) / 10u, y_span = (ch * 8u) / 10u;
+	if (x_span < ISP_EIS_W || y_span < ISP_EIS_H) {
+		return false;
+	}
+
+	float cur_x[ISP_EIS_W];
+	float cur_y[ISP_EIS_H];
+	memset(cur_x, 0, sizeof(cur_x));
+	memset(cur_y, 0, sizeof(cur_y));
+
+	for (uint32_t gy = 0; gy < ISP_EIS_H; gy++) {
+		uint32_t cy = y_lo + (gy * y_span) / ISP_EIS_H;
+		const uint8_t *row_ptr = raw + (size_t)(cy * 2u) * f->stride;
+		float ysum = 0.0f;
+		for (uint32_t gx = 0; gx < ISP_EIS_W; gx++) {
+			uint32_t cx = x_lo + (gx * x_span) / ISP_EIS_W;
+			int v[4];
+			cell(row_ptr, f->stride, cx, f->black, v);
+			float gval = (float)v[g_idx];
+			cur_x[gx] += gval;
+			ysum += gval;
+		}
+		cur_y[gy] = ysum / (float)ISP_EIS_W;
+	}
+	for (uint32_t gx = 0; gx < ISP_EIS_W; gx++) {
+		cur_x[gx] /= (float)ISP_EIS_H;
+	}
+
+	float z = zoom >= 1.0f ? zoom : 1.0f;
+	if (!e->valid || e->width != f->width || e->height != f->height ||
+	    e->sensor != f->sensor || fabsf(z - e->prev_zoom) > 0.04f) {
+		memcpy(e->prev_x, cur_x, sizeof(cur_x));
+		memcpy(e->prev_y, cur_y, sizeof(cur_y));
+		e->width = f->width;
+		e->height = f->height;
+		e->sensor = f->sensor;
+		e->prev_zoom = z;
+		e->filt_x = 0.0f;
+		e->filt_y = 0.0f;
+		e->valid = true;
+		return true;
+	}
+
+	float conf_x = 0.0f, conf_y = 0.0f;
+	float bin_dx = eis_match_1d(e->prev_x, cur_x, ISP_EIS_W, 8, &conf_x);
+	float bin_dy = eis_match_1d(e->prev_y, cur_y, ISP_EIS_H, 6, &conf_y);
+	memcpy(e->prev_x, cur_x, sizeof(cur_x));
+	memcpy(e->prev_y, cur_y, sizeof(cur_y));
+	e->prev_zoom = z;
+
+	float cells_per_bin_x = (float)x_span / (float)ISP_EIS_W;
+	float cells_per_bin_y = (float)y_span / (float)ISP_EIS_H;
+	/* Scene shifted by (+dx, +dy) -> shift crop window by (+dx, +dy) to lock scene steady */
+	float step_x = (conf_x >= 0.35f) ? (bin_dx * cells_per_bin_x) : 0.0f;
+	float step_y = (conf_y >= 0.35f) ? (bin_dy * cells_per_bin_y) : 0.0f;
+	/* Reject wild single-frame scene-cut outliers (> 1.5x margin) */
+	if (fabsf(step_x) > max_shift_x * 1.5f + 8.0f) step_x = 0.0f;
+	if (fabsf(step_y) > max_shift_y * 1.5f + 8.0f) step_y = 0.0f;
+
+	/* High-pass damped integrator: cancels fast handheld shake while relaxing cleanly on pans */
+	const float decay = 0.84f;
+	e->filt_x = e->filt_x * decay + step_x * 0.75f;
+	e->filt_y = e->filt_y * decay + step_y * 0.75f;
+
+	/* Soft clamp inside overscan margin */
+	if (e->filt_x > max_shift_x) e->filt_x = max_shift_x;
+	if (e->filt_x < -max_shift_x) e->filt_x = -max_shift_x;
+	if (e->filt_y > max_shift_y) e->filt_y = max_shift_y;
+	if (e->filt_y < -max_shift_y) e->filt_y = -max_shift_y;
+
+	if (out_dx != NULL) *out_dx = e->filt_x;
+	if (out_dy != NULL) *out_dy = e->filt_y;
+	return true;
+}
+
+void
+isp_downscale_nv12_slice(const uint8_t *src_y, size_t src_y_stride,
+    const uint8_t *src_uv, size_t src_uv_stride, uint32_t src_w, uint32_t src_h,
+    uint8_t *dst_y, size_t dst_y_stride, uint8_t *dst_uv, size_t dst_uv_stride,
+    uint32_t dst_w, uint32_t dst_h, uint32_t first_row, uint32_t end_row)
+{
+	if (src_y == NULL || src_uv == NULL || dst_y == NULL || dst_uv == NULL ||
+	    src_w < 2u || src_h < 2u || dst_w < 2u || dst_h < 2u ||
+	    src_y_stride < src_w || src_uv_stride < src_w ||
+	    dst_y_stride < dst_w || dst_uv_stride < dst_w) {
+		return;
+	}
+	uint32_t r0 = first_row & ~1u;
+	uint32_t r1 = end_row > dst_h ? dst_h : end_row;
+	if (r0 >= r1) {
+		return;
+	}
+
+	/* Exact center-crop of source to match destination aspect ratio */
+	uint32_t cw = src_w, ch = src_h;
+	if ((uint64_t)dst_w * src_h > (uint64_t)dst_h * src_w) {
+		ch = (uint32_t)(((uint64_t)src_w * dst_h / dst_w) & ~1ULL);
+	} else if ((uint64_t)dst_w * src_h < (uint64_t)dst_h * src_w) {
+		cw = (uint32_t)(((uint64_t)src_h * dst_w / dst_h) & ~1ULL);
+	}
+	if (cw < 2u) cw = 2u;
+	if (ch < 2u) ch = 2u;
+	uint32_t sx0 = ((src_w - cw) / 2u) & ~1u;
+	uint32_t sy0 = ((src_h - ch) / 2u) & ~1u;
+
+	/* Fast exact 2:1 box-filter path (e.g. 3840x2160 -> 1920x1080 video preview) */
+	if (cw == dst_w * 2u && ch == dst_h * 2u) {
+		for (uint32_t r = r0; r < r1; r++) {
+			const uint8_t *s0 = src_y + (size_t)(sy0 + r * 2u) * src_y_stride + sx0;
+			const uint8_t *s1 = s0 + src_y_stride;
+			uint8_t *d = dst_y + (size_t)r * dst_y_stride;
+			uint32_t x = 0;
+#if CAM_ISP_NEON
+			for (; x + 16u <= dst_w; x += 16u) {
+				uint8x16x2_t a = vld2q_u8(s0 + x * 2u);
+				uint8x16x2_t b = vld2q_u8(s1 + x * 2u);
+				uint8x16_t h0 = vrhaddq_u8(a.val[0], a.val[1]);
+				uint8x16_t h1 = vrhaddq_u8(b.val[0], b.val[1]);
+				vst1q_u8(d + x, vrhaddq_u8(h0, h1));
+			}
+#endif
+			for (; x < dst_w; x++) {
+				uint32_t sx = x * 2u;
+				d[x] = (uint8_t)(((uint32_t)s0[sx] + s0[sx + 1u] + s1[sx] + s1[sx + 1u] + 2u) >> 2);
+			}
+		}
+		uint32_t ur0 = r0 >> 1, ur1 = (r1 + 1u) >> 1;
+		uint32_t dst_ch = dst_h >> 1, dst_cw = dst_w >> 1;
+		if (ur1 > dst_ch) ur1 = dst_ch;
+		for (uint32_t ur = ur0; ur < ur1; ur++) {
+			const uint8_t *u0 = src_uv + (size_t)((sy0 >> 1) + ur * 2u) * src_uv_stride + sx0;
+			const uint8_t *u1 = u0 + src_uv_stride;
+			uint8_t *du = dst_uv + (size_t)ur * dst_uv_stride;
+			for (uint32_t ux = 0; ux < dst_cw; ux++) {
+				size_t s = (size_t)ux * 4u;
+				du[ux * 2u + 0u] = (uint8_t)(((uint32_t)u0[s] + u0[s + 2u] + u1[s] + u1[s + 2u] + 2u) >> 2);
+				du[ux * 2u + 1u] = (uint8_t)(((uint32_t)u0[s + 1u] + u0[s + 3u] + u1[s + 1u] + u1[s + 3u] + 2u) >> 2);
+			}
+		}
+		return;
+	}
+
+	/* General fixed-point Q16 bilinear downscaler for any resolution pair (e.g. 4K/1080p -> 720p) */
+	uint32_t x_step = (uint32_t)(((uint64_t)cw << 16) / dst_w);
+	uint32_t y_step = (uint32_t)(((uint64_t)ch << 16) / dst_h);
+	for (uint32_t r = r0; r < r1; r++) {
+		uint32_t fy = (r * y_step) + (y_step >> 1);
+		uint32_t ry0 = fy >> 16;
+		if (ry0 >= ch) ry0 = ch - 1u;
+		uint32_t ry1 = (ry0 + 1u < ch) ? (ry0 + 1u) : ry0;
+		uint32_t wy = (fy >> 8) & 0xffu;
+		uint32_t iwy = 256u - wy;
+		const uint8_t *s0 = src_y + (size_t)(sy0 + ry0) * src_y_stride + sx0;
+		const uint8_t *s1 = src_y + (size_t)(sy0 + ry1) * src_y_stride + sx0;
+		uint8_t *d = dst_y + (size_t)r * dst_y_stride;
+		uint32_t fx = x_step >> 1;
+		for (uint32_t x = 0; x < dst_w; x++, fx += x_step) {
+			uint32_t rx0 = fx >> 16;
+			if (rx0 >= cw) rx0 = cw - 1u;
+			uint32_t rx1 = (rx0 + 1u < cw) ? (rx0 + 1u) : rx0;
+			uint32_t wx = (fx >> 8) & 0xffu;
+			uint32_t iwx = 256u - wx;
+			uint32_t top = (s0[rx0] * iwx + s0[rx1] * wx + 128u) >> 8;
+			uint32_t bot = (s1[rx0] * iwx + s1[rx1] * wx + 128u) >> 8;
+			d[x] = (uint8_t)((top * iwy + bot * wy + 128u) >> 8);
+		}
+	}
+
+	uint32_t dst_cw = dst_w >> 1, dst_ch = dst_h >> 1;
+	uint32_t src_cw = cw >> 1, src_ch = ch >> 1;
+	uint32_t ur0 = r0 >> 1, ur1 = (r1 + 1u) >> 1;
+	if (ur1 > dst_ch) ur1 = dst_ch;
+	uint32_t ux_step = (uint32_t)(((uint64_t)src_cw << 16) / (dst_cw ? dst_cw : 1u));
+	uint32_t uy_step = (uint32_t)(((uint64_t)src_ch << 16) / (dst_ch ? dst_ch : 1u));
+	for (uint32_t ur = ur0; ur < ur1; ur++) {
+		uint32_t fuy = (ur * uy_step) + (uy_step >> 1);
+		uint32_t uy0 = fuy >> 16;
+		if (uy0 >= src_ch) uy0 = src_ch - 1u;
+		uint32_t uy1 = (uy0 + 1u < src_ch) ? (uy0 + 1u) : uy0;
+		uint32_t wy = (fuy >> 8) & 0xffu;
+		uint32_t iwy = 256u - wy;
+		const uint8_t *u0 = src_uv + (size_t)((sy0 >> 1) + uy0) * src_uv_stride + sx0;
+		const uint8_t *u1 = src_uv + (size_t)((sy0 >> 1) + uy1) * src_uv_stride + sx0;
+		uint8_t *du = dst_uv + (size_t)ur * dst_uv_stride;
+		uint32_t fux = ux_step >> 1;
+		for (uint32_t ux = 0; ux < dst_cw; ux++, fux += ux_step) {
+			uint32_t ux0 = fux >> 16;
+			if (ux0 >= src_cw) ux0 = src_cw - 1u;
+			uint32_t ux1 = (ux0 + 1u < src_cw) ? (ux0 + 1u) : ux0;
+			uint32_t wx = (fux >> 8) & 0xffu;
+			uint32_t iwx = 256u - wx;
+			for (uint32_t c = 0; c < 2u; c++) {
+				uint32_t top = (u0[ux0 * 2u + c] * iwx + u0[ux1 * 2u + c] * wx + 128u) >> 8;
+				uint32_t bot = (u1[ux0 * 2u + c] * iwx + u1[ux1 * 2u + c] * wx + 128u) >> 8;
+				du[ux * 2u + c] = (uint8_t)((top * iwy + bot * wy + 128u) >> 8);
+			}
+		}
+	}
 }

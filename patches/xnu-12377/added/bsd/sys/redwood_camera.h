@@ -55,7 +55,14 @@ enum {
 	REDWOOD_CAMERA_SENSOR = 3,      /* a: sensor id (1 = rear wide OV50E40), b: mode (~0 = default) */
 	REDWOOD_CAMERA_FOCUS = 4,       /* a: lens position 0..1023 (ENOTSUP when NO_FOCUS) */
 	REDWOOD_CAMERA_PROFILE = 5,     /* optional profile upload (unused when BUILTIN_WIDE is set) */
+	REDWOOD_CAMERA_OIS_MODE = 6,    /* a: DW9784 OIS mode (REDWOOD_CAM_OIS_*) */
 };
+
+/* DW9784 OIS operating mode selectors for REDWOOD_CAMERA_OIS_MODE (verified from stock OISDriver) */
+#define REDWOOD_CAM_OIS_STILL   0u      /* 0x7013=0x8000, 0x7014=0x8000 (photo OIS) */
+#define REDWOOD_CAM_OIS_MOVIE   1u      /* 0x7013=0x8001, 0x7014=0x8000 (video panning OIS) */
+#define REDWOOD_CAM_OIS_CENTER  2u      /* 0x7012=0x0001, 0x7011=0x0001 (center servo hold) */
+#define REDWOOD_CAM_OIS_ON      3u      /* 0x7012=0x0001, 0x7011=0x0000 (active OIS enable) */
 
 struct redwood_camera_command {
 	uint32_t        command;

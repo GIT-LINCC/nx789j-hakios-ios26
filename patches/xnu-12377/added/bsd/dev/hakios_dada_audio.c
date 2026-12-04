@@ -1973,7 +1973,11 @@ mic_dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	}
 	if (avail < want) {
 		mring_dry++;
-		mring_primed = false;
+		/* Keep delivering partial samples without stalling 40 ms on minor jitter;
+		 * only re-prime if the ring completely drains to 0 samples. */
+		if (avail == 0) {
+			mring_primed = false;
+		}
 	}
 	while (want > 0 && avail > 0 && error == 0) {
 		uint64_t at = mring_read % MRING_FRAMES, n = want < avail ? want : avail;
@@ -2141,9 +2145,10 @@ mic_ios_thread(void *arg __unused, wait_result_t wr_ __unused)
 		say("mic: iOS stopped (%u) after %llu ms: %llu ms heard, peak %u nz %llu; skip %llu dry %llu short %u bad %u\n",
 		    mic_recordings, ns / NSEC_PER_MSEC, frames * 1000 / RATE, peak, nonzero, mring_skipped, mring_dry,
 		    mic_short_periods, mic_bad_periods);
-		/* Return hardware to zero-power standby after 300 ms idle grace (unless dadamic_keep=1) */
+		/* Return hardware to zero-power standby after 2000 ms idle grace (unless dadamic_keep=1)
+		 * so back-to-back video takes avoid 280 ms WCD9395 cold-start silence at clip start. */
 		if (!keep_warm && up && !mic_quiescing) {
-			for (unsigned w = 0; w < 30 && !__atomic_load_n(&mic_ios_wants, __ATOMIC_ACQUIRE) && !mic_quiescing; w++) {
+			for (unsigned w = 0; w < 200 && !__atomic_load_n(&mic_ios_wants, __ATOMIC_ACQUIRE) && !mic_quiescing; w++) {
 				delay_for_interval(10, NSEC_PER_MSEC);
 			}
 			if (!__atomic_load_n(&mic_ios_wants, __ATOMIC_ACQUIRE) && !mic_quiescing) {

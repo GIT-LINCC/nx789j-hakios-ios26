@@ -339,18 +339,29 @@ render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t wi
 
 	bool do_preview_nr = false;
 	if (!job.still && pf != PF_BGRA && out != NULL && width >= 640u && height >= 360u) {
-		if (__atomic_exchange_n(&out->tnr_reset, false, __ATOMIC_ACQ_REL)) {
+		/* HFR real-time frame-budget guard:
+		 *   - 240fps Slo-Mo (frame <= 5.5 ms): direct fast NEON render only (no CPU 3DNR/bilateral stall)
+		 *   - 120fps Slo-Mo (frame <= 9.5 ms): skip heavy CPU NR at low/mid ISO (< 3.5x gain) */
+		uint64_t f_min_ns = (f->frame_lines_min > 0u && f->line_ns > 0u) ?
+		    ((uint64_t)f->frame_lines_min * (uint64_t)f->line_ns) : 33333333ULL;
+		float gain_x = (f->gain_unity > 0u && f->gain > 0u) ? ((float)f->gain / (float)f->gain_unity) : 1.0f;
+		bool hfr_skip_nr = (f_min_ns <= 5500000ULL) || (f_min_ns <= 9500000ULL && gain_x < 3.5f);
+		if (hfr_skip_nr) {
 			isp_tnr_reset(&out->tnr);
-		}
-		if (isp_tnr_prepare(&out->tnr, isp, f, width, height)) {
-			do_preview_nr = true;
-			/* <=1440p renders into L2-cached heap cur_y/cur_uv; 4K zero-extra-RAM 3DNR renders
-			 * directly into pb, blends into L2-cached prev_y/prev_uv, and writes final output back. */
-			if (out->tnr.cur_y != NULL && out->tnr.cur_uv != NULL) {
-				job.dst_y = out->tnr.cur_y;
-				job.dst_y_stride = width;
-				job.dst_uv = out->tnr.cur_uv;
-				job.dst_uv_stride = width;
+		} else {
+			if (__atomic_exchange_n(&out->tnr_reset, false, __ATOMIC_ACQ_REL)) {
+				isp_tnr_reset(&out->tnr);
+			}
+			if (isp_tnr_prepare(&out->tnr, isp, f, width, height)) {
+				do_preview_nr = true;
+				/* <=1440p renders into L2-cached heap cur_y/cur_uv; 4K zero-extra-RAM 3DNR renders
+				 * directly into pb, blends into L2-cached prev_y/prev_uv, and writes final output back. */
+				if (out->tnr.cur_y != NULL && out->tnr.cur_uv != NULL) {
+					job.dst_y = out->tnr.cur_y;
+					job.dst_y_stride = width;
+					job.dst_uv = out->tnr.cur_uv;
+					job.dst_uv_stride = width;
+				}
 			}
 		}
 	}
@@ -544,9 +555,38 @@ attach_metadata(struct stream *s, struct output *out, CVPixelBufferRef pb, CFDic
 	CFRelease(m);
 }
 
+struct rendered_nv12_ref {
+	CVPixelBufferRef pb;
+	uint32_t        pf, width, height;
+	bool            video_range;
+};
+
+struct downscale_job {
+	const uint8_t  *src_y, *src_uv;
+	size_t          src_ys, src_uvs;
+	uint32_t        src_w, src_h;
+	uint8_t        *dst_y, *dst_uv;
+	size_t          dst_ys, dst_uvs;
+	uint32_t        dst_w, dst_h;
+	uint32_t        pieces;
+};
+
 static void
-deliver(struct stream *s, struct output *out, const struct isp *isp, const struct redwood_camera_frame *f, const uint8_t *raw,
-    CFDictionaryRef metadata)
+downscale_nv12_piece(void *context, size_t i)
+{
+	struct downscale_job *j = context;
+	uint32_t rows = (j->dst_h + j->pieces - 1u) / j->pieces;
+	uint32_t first = ((uint32_t)i * rows) & ~1u;
+	uint32_t end = (i + 1u == j->pieces) ? j->dst_h : (((uint32_t)(i + 1u) * rows) & ~1u);
+
+	isp_downscale_nv12_slice(j->src_y, j->src_ys, j->src_uv, j->src_uvs, j->src_w, j->src_h,
+	    j->dst_y, j->dst_ys, j->dst_uv, j->dst_uvs, j->dst_w, j->dst_h, first, end);
+}
+
+static void
+deliver_ex(struct stream *s, struct output *out, const struct isp *isp, const struct redwood_camera_frame *f,
+    const uint8_t *raw, CFDictionaryRef metadata, uint64_t pts_ticks,
+    const struct rendered_nv12_ref *reuse_src, struct rendered_nv12_ref *save_out)
 {
 	uint32_t pf, width, height;
 	CVPixelBufferRef pb = picture_buffer(out, &pf, &width, &height);
@@ -557,14 +597,65 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		return;
 	}
 	is_still = strncmp(out->name, "StillImage", 10) == 0;
-	render_picture(out, pb, pf, width, height, isp, f, raw, is_still, NULL, 0u);
+	bool is_nv12_8 = (pf == PF_420F || pf == PF_420V);
 	bool vr = (pf == PF_420V || pf == PF_X420 || pf == PF_X422);
+
+	bool reused = false;
+	bool aspect_ok = false;
+	if (reuse_src != NULL && reuse_src->pb != NULL && reuse_src->width > 0u && reuse_src->height > 0u) {
+		uint64_t a = (uint64_t)reuse_src->width * (uint64_t)height;
+		uint64_t b = (uint64_t)width * (uint64_t)reuse_src->height;
+		uint64_t diff = a > b ? (a - b) : (b - a);
+		uint64_t hi = a > b ? a : b;
+		aspect_ok = (hi > 0u && diff * 16u <= hi);
+	}
+	if (!is_still && is_nv12_8 && aspect_ok &&
+	    reuse_src->video_range == vr &&
+	    width <= reuse_src->width && height <= reuse_src->height) {
+		if (CVPixelBufferLockBaseAddress(reuse_src->pb, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess) {
+			if (CVPixelBufferLockBaseAddress(pb, 0) == kCVReturnSuccess) {
+				struct downscale_job dj = {
+					.src_y   = CVPixelBufferGetBaseAddressOfPlane(reuse_src->pb, 0),
+					.src_uv  = CVPixelBufferGetBaseAddressOfPlane(reuse_src->pb, 1),
+					.src_ys  = CVPixelBufferGetBytesPerRowOfPlane(reuse_src->pb, 0),
+					.src_uvs = CVPixelBufferGetBytesPerRowOfPlane(reuse_src->pb, 1),
+					.src_w   = reuse_src->width,
+					.src_h   = reuse_src->height,
+					.dst_y   = CVPixelBufferGetBaseAddressOfPlane(pb, 0),
+					.dst_uv  = CVPixelBufferGetBaseAddressOfPlane(pb, 1),
+					.dst_ys  = CVPixelBufferGetBytesPerRowOfPlane(pb, 0),
+					.dst_uvs = CVPixelBufferGetBytesPerRowOfPlane(pb, 1),
+					.dst_w   = width,
+					.dst_h   = height,
+					.pieces  = height >= 720u ? 4u : 2u,
+				};
+				if (dj.src_y != NULL && dj.src_uv != NULL && dj.dst_y != NULL && dj.dst_uv != NULL) {
+					dispatch_apply_f(dj.pieces,
+					    dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0),
+					    &dj, downscale_nv12_piece);
+					reused = true;
+				}
+				CVPixelBufferUnlockBaseAddress(pb, 0);
+			}
+			CVPixelBufferUnlockBaseAddress(reuse_src->pb, kCVPixelBufferLock_ReadOnly);
+		}
+	}
+	if (!reused) {
+		render_picture(out, pb, pf, width, height, isp, f, raw, is_still, NULL, 0u);
+	}
+	if (!is_still && is_nv12_8 && save_out != NULL && save_out->pb == NULL) {
+		save_out->pb = CVPixelBufferRetain(pb);
+		save_out->pf = pf;
+		save_out->width = width;
+		save_out->height = height;
+		save_out->video_range = vr;
+	}
 	CVBufferSetAttachments(pb, vr ? colour_attachments_video() : colour_attachments(), kCVAttachmentMode_ShouldPropagate);
 	env = (struct shot_env){ s->last_lux, s->last_cct, s->still_redeye_wanted, s->flash_lit, s->torch >= 0,
 	    still_exif_orientation(s) };
 	attach_metadata(s, out, pb, metadata, isp, &env);
 
-	CMTime pts = CMClockMakeHostTimeFromSystemUnits(f->time);
+	CMTime pts = CMClockMakeHostTimeFromSystemUnits(pts_ticks != 0 ? pts_ticks : f->time);
 
 	((pixel_buffer_handler)out->handler)(pb, pts);
 	if (!is_still) {
@@ -577,8 +668,8 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		CVPixelBufferRelease(pb);
 	}
 	if (out->delivered++ == 0) {
-		say("%s: the first picture given (%ux%u %c%c%c%c)", out->name, width, height, pf >> 24, pf >> 16 & 255,
-		    pf >> 8 & 255, pf & 255);
+		say("%s: the first picture given (%ux%u %c%c%c%c%s)", out->name, width, height, pf >> 24, pf >> 16 & 255,
+		    pf >> 8 & 255, pf & 255, reused ? " reuse" : "");
 	}
 }
 
@@ -868,6 +959,8 @@ struct af {
 	bool            settle_retried;
 	bool            lock_after;
 	bool            used_pdaf;      /* true while current lock path is driven by closed-loop 2PD PDAF */
+	bool            video_recording;/* true during active movie recording -> smooth damped Video CAF */
+	bool            user_triggered; /* true when initiated by explicit tap-to-focus (allows full sweep) */
 	uint64_t        began;
 	uint64_t        settled_at;
 	/* Hardware 2PD PDAF (CSID-Lite0 RDI1 + VFE-Lite0 WM1) + Factory OV50E40 EEPROM */
@@ -968,6 +1061,8 @@ af_go(int device, struct af *af, uint32_t target)
 	uint32_t delta = from > af->at ? from - af->at : af->at - from;
 	if (delta == 0u) {
 		af->skip = 0u;
+	} else if (af->fps_milli >= 180000u) {
+		af->skip = 5u; /* ~21ms at 240fps */
 	} else if (af->fps_milli >= 90000u) {
 		af->skip = 3u; /* ~25ms at 120fps */
 	} else if (af->fps_milli >= 45000u) {
@@ -1175,7 +1270,13 @@ af_start_focus(int device, struct af *af, const float window[4], float cur_sharp
 			af_go(device, af, af->at);
 			return;
 		}
-		uint32_t target = af_clamp(af, (int32_t)base + (int32_t)lroundf(pd.defocus_dac));
+		int32_t step_dac = (int32_t)lroundf(pd.defocus_dac);
+		if (af->video_recording && !af->user_triggered) {
+			/* Smooth cinematic video focus pull (<=48 DAC/step) without jarring focus snap */
+			if (step_dac > 48) step_dac = 48;
+			if (step_dac < -48) step_dac = -48;
+		}
+		uint32_t target = af_clamp(af, (int32_t)base + step_dac);
 		if (fabsf(pd.defocus_dac) <= 8.0f) {
 			af_start_fine(device, af, target, 8u);
 			return;
@@ -1251,6 +1352,9 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 	 * explicit user tap-to-focus (lock_after or win_changed or >=800ms) ALWAYS re-sweeps! */
 	if (af_now) {
 		af->lock_after = lock_after;
+		if (win_changed || lock_after) {
+			af->user_triggered = true;
+		}
 		bool busy = (af->state == AF_WAIT_AE || af->state == AF_PDAF || af->state == AF_HILL ||
 		    af->state == AF_SEARCH || af->state == AF_FINE || af->state == AF_SETTLE);
 		if (busy && !win_changed && !lock_after) {
@@ -1324,15 +1428,16 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 				af->unlike = 0;
 				return;
 			}
-		} else if (sharpness > af->sharpness * 0.82f &&
+		} else if (sharpness > af->sharpness * (af->video_recording ? 0.76f : 0.82f) &&
 		    level > af->level * 0.78f && level < af->level * 1.32f + 4.0f) {
 			af->unlike = 0;
 			return;
 		}
-		unsigned trig = 4u * (hfr_div > 0u ? hfr_div : 1u);
+		unsigned trig = (af->video_recording ? 6u : 4u) * (hfr_div > 0u ? hfr_div : 1u);
 		if (++af->unlike < trig) {
 			return;
 		}
+		af->user_triggered = false;
 		af->state = AF_STEADY;
 		af->steady = 0;
 		af->last_sharpness = sharpness;
@@ -1396,15 +1501,22 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 					af_go(device, af, af->at);
 					return;
 				}
-				uint32_t target = af_clamp(af, (int32_t)af->at + (int32_t)lroundf(pd.defocus_dac));
+				int32_t step_dac = (int32_t)lroundf(pd.defocus_dac);
+				bool video_smooth = (af->video_recording && !af->user_triggered);
+				if (video_smooth) {
+					if (step_dac > 48) step_dac = 48;
+					if (step_dac < -48) step_dac = -48;
+				}
+				uint32_t target = af_clamp(af, (int32_t)af->at + step_dac);
 				if (abs_def <= 8.0f) {
 					af_start_fine(device, af, target, 8u);
 					return;
 				}
 				bool zero_cross = (pd.phase_px * af->pdaf_prev_pd < 0.0f && abs_def < 25.0f);
-				bool converging = (abs_pd < af->pdaf_prev_abs_pd * 0.78f) || zero_cross;
+				bool converging = (abs_pd < af->pdaf_prev_abs_pd * (video_smooth ? 0.92f : 0.78f)) || zero_cross;
+				unsigned max_pdaf_iter = video_smooth ? 10u : 4u;
 				if (converging) {
-					if (af->pdaf_iter >= 4u) {
+					if (af->pdaf_iter >= max_pdaf_iter) {
 						af_start_fine(device, af, target, 8u);
 						return;
 					}
@@ -1537,7 +1649,13 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 				af_start_fine(device, af, af_peak(af), AF_FINE_SPAN);
 				return;
 			}
-			/* Flat/ambiguous plateau (lens out of focus) -> fast optical-zone 7-point sweep */
+			/* Flat/ambiguous plateau (lens out of focus) -> fast optical-zone 7-point sweep,
+			 * except during continuous video recording without explicit tap (never hunt/breathe!) */
+			if (af->video_recording && !af->user_triggered) {
+				af->state = AF_SETTLE;
+				af_go(device, af, af->hill_p0);
+				return;
+			}
 			af_search_fast(device, af);
 			return;
 		}
@@ -1640,7 +1758,8 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 		 * one 7-point optical sweep. Skip for closed-loop 2PD PDAF locks (sharp[] isn't a CDAF curve). */
 		bool peak_drop = !af->used_pdaf && (af->sharp[af->best] >= 0.15f && sharpness < af->sharp[af->best] * 0.78f);
 		bool weak_lit_hill = !af->used_pdaf && (level >= 20.0f && sharpness < 0.25f && af->steps <= 6u);
-		if (!af->settle_retried && (peak_drop || weak_lit_hill)) {
+		bool allow_resweep = !(af->video_recording && !af->user_triggered);
+		if (allow_resweep && !af->settle_retried && (peak_drop || weak_lit_hill)) {
 			af->settle_retried = true;
 			say("focus: settle verify mismatch at %u (%.3f vs best %.3f at %u, lv=%.1f) — running optical sweep",
 			    af->at, sharpness, af->sharp[af->best], af->pos[af->best], level);
@@ -1707,7 +1826,7 @@ static uint32_t
 stream_desired_hw_mode(struct stream *s)
 {
 	uint32_t sensor = s->camera->sensor;
-	double max_fps = 30.0;
+	double max_fps = 30.0, max_allowed = 0.0, eff_fps;
 	int32_t max_out_w = 0;
 
 	if (sensor == 2u) {
@@ -1715,6 +1834,7 @@ stream_desired_hw_mode(struct stream *s)
 	}
 	pthread_mutex_lock(&s->lock);
 	max_fps = s->max_fps;
+	max_allowed = s->max_allowed_fps;
 	for (int i = 0; i < 2; i++) {
 		CFDictionaryRef oc = s->out[i].config;
 		CFNumberRef cw = oc != NULL ? CFDictionaryGetValue(oc, CFSTR("Width")) : NULL;
@@ -1725,16 +1845,17 @@ stream_desired_hw_mode(struct stream *s)
 		}
 	}
 	pthread_mutex_unlock(&s->lock);
+	eff_fps = (max_allowed > 0.0 && max_allowed < max_fps) ? max_allowed : max_fps;
 	if (sensor == 3u) {
-		return max_fps > 35.0 ? 60u : 0u;
+		return eff_fps > 35.0 ? 60u : 0u;
 	}
-	if (max_fps > 130.0) {
-		return 240u;
+	if (eff_fps > 130.0) {
+		return (max_out_w > 0 && max_out_w <= 1280) ? 720240u : 240u;
 	}
-	if (max_fps > 65.0) {
+	if (eff_fps > 65.0) {
 		return 120u;
 	}
-	if (max_fps > 35.0) {
+	if (eff_fps > 35.0) {
 		return max_out_w >= 2560 ? 4060u : 60u;
 	}
 	return 0u;
@@ -1861,11 +1982,24 @@ worker(void *context)
 	struct redwood_camera_profile profile;
 	struct redwood_camera_capture capture;
 	struct isp isp;
+	struct isp_eis eis = { 0 };
 	struct flash_meter flash = { 0 };
 	struct isp_stats st = { 0 };
 	uint8_t *buffer = NULL;
 	size_t bytes = 0, bytes_cap = 0;
 	uint32_t tuned_for = ~0u;
+	int applied_ois_mode = -1;
+	uint64_t last_pts_ticks = 0;
+	bool ois_movie_off = rigging_switch_on("REDWOOD_OIS_MOVIE_OFF", "/private/var/tmp/redwood_ois_movie_off");
+	bool video_eis_off = rigging_switch_on("REDWOOD_VIDEO_EIS_OFF", "/private/var/tmp/redwood_video_eis_off");
+	{
+		char ebuf[16];
+		const char *ev = rigging_switch_value("REDWOOD_VIDEO_EIS",
+		    "/private/var/tmp/redwood_video_eis", ebuf, sizeof(ebuf));
+		if (ev != NULL && atoi(ev) == 0) {
+			video_eis_off = true;
+		}
+	}
 	float lux = -1, cct = -1;
 	struct af af = { 0 };
 	struct cam3ad_client cam3ad;
@@ -1986,6 +2120,8 @@ worker(void *context)
 			af.pd_enabled = (profile.info_flags & REDWOOD_CAM_INFO_FLAG_PDAF_2PD) != 0u;
 			af.eep_loaded = false;
 			cam3ad.session_ready = false;
+			applied_ois_mode = -1;
+			isp_eis_reset(&eis);
 			say("stream: hot-switched sensor %u -> mode %u (%ux%u @ %.2f fps, pdaf=%u)",
 			    s->camera->sensor, active_mode, profile.width, profile.height,
 			    profile.fps_milli / 1000.0, af.pd_enabled ? 1u : 0u);
@@ -2232,7 +2368,7 @@ worker(void *context)
 			(void)write(device, &c, sizeof(c));
 		}
 		mark[2] = mach_absolute_time();
-		bool af_now, af_win_changed = false, af_lock_after = false, af_locked;
+		bool af_now, af_win_changed = false, af_lock_after = false, af_locked, video_rec;
 		float af_win[4];
 		int64_t focus_cmdid;
 		pthread_mutex_lock(&s->lock);
@@ -2251,15 +2387,69 @@ worker(void *context)
 			af_lock_after = s->af_lock_after;
 		}
 		af_locked = s->af_locked;
+		video_rec = s->video_recording;
 		focus_cmdid = s->focus_cmdid;
 		memcpy(af_win, s->af_window, sizeof(af_win));
 		pthread_mutex_unlock(&s->lock);
+		af.video_recording = video_rec;
+		/* Switch DW9784 hardware OIS servo between Stock Still (0x8000) and Movie (0x8001) modes */
+		if (f->sensor == 1u) {
+			int want_ois = (video_rec && !ois_movie_off) ?
+			    (int)REDWOOD_CAM_OIS_MOVIE : (int)REDWOOD_CAM_OIS_STILL;
+			if (want_ois != applied_ois_mode) {
+				struct redwood_camera_command oc;
+				memset(&oc, 0, sizeof(oc));
+				oc.command = REDWOOD_CAMERA_OIS_MODE;
+				oc.a = (uint32_t)want_ois;
+				if (write(device, &oc, sizeof(oc)) == (ssize_t)sizeof(oc)) {
+					applied_ois_mode = want_ois;
+					say("stream: DW9784 OIS mode -> %s (video_rec=%u)",
+					    want_ois == (int)REDWOOD_CAM_OIS_MOVIE ? "MOVIE" : "STILL",
+					    video_rec ? 1u : 0u);
+				}
+			}
+		}
+		/* Lightweight software Video EIS (complements DW9784 HW Movie OIS on 30/60fps wide video).
+		 * At 1.0x zoom on 4096x3072, 1.066389x crop yields exact 1920x1080 cells = 3840x2160 1:1
+		 * sensor pixels (zero upscaling, enables exact_1to1 4K fast path, +64/+228 cells margin). */
+		if (video_rec && !video_eis_off && f->sensor == 1u &&
+		    profile.fps_milli < 100000u && !isp.turned && isp.rotate_deg == 0 &&
+		    f->width >= 3840u && f->height >= 2160u) {
+			if (isp.zoom < 1.066389f) {
+				isp.zoom = 1.066389f;
+			}
+			float cells_w = (float)(f->width / 2u);
+			float cells_h = (float)(f->height / 2u);
+			float eff_w = cells_w / isp.zoom;
+			float eff_h = cells_h / isp.zoom;
+			float max_sx = (cells_w - eff_w) * 0.5f;
+			float max_sy = (cells_h - eff_h) * 0.5f;
+			if (max_sx > 48.0f) max_sx = 48.0f;
+			if (max_sy > 48.0f) max_sy = 48.0f;
+			if (!isp_eis_update(&eis, f, raw, isp.zoom, max_sx, max_sy, &isp.eis_dx, &isp.eis_dy)) {
+				isp.eis_dx = 0.0f;
+				isp.eis_dy = 0.0f;
+			}
+		} else {
+			isp.eis_dx = 0.0f;
+			isp.eis_dy = 0.0f;
+			if (eis.valid) {
+				isp_eis_reset(&eis);
+			}
+		}
 		if (!in_mfnr_burst) {
 			af_frame(device, &af, f, raw, af_win, af_locked, af_now, af_win_changed, af_lock_after,
 			    isp_ae_pending(&isp, f), profile.fps_milli, hfr_div, focus_cmdid);
 		}
 		mark[3] = mach_absolute_time();
 		s->frames++;
+
+		/* Strictly monotonic hardware timestamp for AVAssetWriter / CoreAudio A/V PTS lock */
+		uint64_t pts_ticks = f->time != 0 ? f->time : now;
+		if (last_pts_ticks != 0 && pts_ticks <= last_pts_ticks) {
+			pts_ticks = last_pts_ticks + 1u;
+		}
+		last_pts_ticks = pts_ticks;
 
 		bool af_searching = af.state == AF_WAIT_AE || af.state == AF_STEADY ||
 		    af.state == AF_PDAF || af.state == AF_HILL || af.state == AF_SEARCH ||
@@ -2331,6 +2521,10 @@ worker(void *context)
 		unsigned ready_burst_count = 0;
 		uint64_t render_from = mach_absolute_time();
 
+		int vid_idx[OUTPUTS];
+		uint64_t vid_area[OUTPUTS];
+		int vid_count = 0;
+
 		for (int i = 0; s->state == CAM_STREAM_ACTIVE && i < OUTPUTS; i++) {
 			struct output *out = &s->out[i];
 
@@ -2367,9 +2561,46 @@ worker(void *context)
 					}
 				}
 			} else {
-				out->tnr.af_moving = af_searching;
-				deliver(s, out, &isp, f, raw, metadata);
+				int32_t ow = 0, oh = 0;
+				CFNumberRef cw = CFDictionaryGetValue(out->config, CFSTR("Width"));
+				CFNumberRef ch = CFDictionaryGetValue(out->config, CFSTR("Height"));
+				if (cw != NULL && CFGetTypeID(cw) == CFNumberGetTypeID()) {
+					(void)CFNumberGetValue(cw, kCFNumberSInt32Type, &ow);
+				}
+				if (ch != NULL && CFGetTypeID(ch) == CFNumberGetTypeID()) {
+					(void)CFNumberGetValue(ch, kCFNumberSInt32Type, &oh);
+				}
+				vid_idx[vid_count] = i;
+				vid_area[vid_count] = (ow > 0 && oh > 0) ? ((uint64_t)ow * (uint64_t)oh) : 0ULL;
+				vid_count++;
 			}
+		}
+		/* Render largest active video output first (e.g. 4K PrimaryScaler) so smaller compatible
+		 * NV12 outputs (e.g. 1080p/720p SecondaryScaler preview) reuse it via NEON downscale. */
+		for (int a = 0; a < vid_count; a++) {
+			for (int b = a + 1; b < vid_count; b++) {
+				if (vid_area[b] > vid_area[a]) {
+					int ti = vid_idx[a];
+					uint64_t ta = vid_area[a];
+					vid_idx[a] = vid_idx[b];
+					vid_area[a] = vid_area[b];
+					vid_idx[b] = ti;
+					vid_area[b] = ta;
+				}
+			}
+		}
+		struct rendered_nv12_ref primary_ref = { 0 };
+		for (int v = 0; s->state == CAM_STREAM_ACTIVE && v < vid_count; v++) {
+			struct output *out = &s->out[vid_idx[v]];
+			out->tnr.af_moving = af_searching;
+			if (primary_ref.pb == NULL) {
+				deliver_ex(s, out, &isp, f, raw, metadata, pts_ticks, NULL, &primary_ref);
+			} else {
+				deliver_ex(s, out, &isp, f, raw, metadata, pts_ticks, &primary_ref, NULL);
+			}
+		}
+		if (primary_ref.pb != NULL) {
+			CVPixelBufferRelease(primary_ref.pb);
 		}
 		if (!in_mfnr_burst && burst_job_count > 0u) {
 			burst_have = 1u;

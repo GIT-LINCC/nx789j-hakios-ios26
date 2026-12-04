@@ -31,7 +31,7 @@
  *                    ASCII "0".."1000"/"0.5"/"on"/"off"), driven by iOS Control Center /
  *                    AVFlashlight via cameracaptured (libredwood-torch26.dylib) or mediaserverd.
  *   torch_ma=M       Max current in mA (default 125, clamped 1..500; DTS torch_0 max is 500 mA).
- *   torch_max_s=S    Max continuous on-time in seconds (default 30, clamped 1..120).
+ *   torch_max_s=S    Max continuous on-time in seconds (default 300, clamped 1..600).
  *   torch_mask=X     4-bit LED channel bitmask (default 0x1 = ch0/torch_0; clamped 0x1..0xf;
  *                    multi-channel splits torch_ma evenly so total current never exceeds torch_ma).
  */
@@ -572,7 +572,7 @@ dark(void)
 
 static volatile uint32_t wanted;
 static volatile uint32_t asked;
-static uint32_t max_secs = 30;
+static uint32_t max_secs = 300;
 static uint32_t shown;
 
 static uint32_t
@@ -837,7 +837,7 @@ torch_thread(__unused void *parameter, __unused wait_result_t result)
 		goto out;
 	}
 	PE_parse_boot_argn("torch_max_s", &max_secs, sizeof(max_secs));
-	max_secs = max_secs < 1 ? 1 : max_secs > 120 ? 120 : max_secs;
+	max_secs = max_secs < 1 ? 1 : max_secs > 600 ? 600 : max_secs;
 	if (level == 2) {
 		uint32_t secs = 2;
 		uint64_t until;
