@@ -299,6 +299,9 @@ def test_suite_protocol_and_policy():
         extract_func(BT_C, "static void\nredwood_bt_build_peri_baud_cmd("),
         extract_func(BT_C, "static bool\nredwood_bt_parse_peri_event("),
         extract_func(BT_C, "static bool\nredwood_bt_h4_tx_step("),
+        extract_func(BT_C, "static bool\nredwood_bt_inspect_acl_audio("),
+        extract_func(BT_C, "static uint8_t\nredwood_bt_compute_hfp_codec("),
+        extract_func(BT_C, "static uint8_t\nredwood_bt_compute_route_hint("),
         extract_func(BT_C, "static void\nredwood_bt_parse_ad_summary("),
         extract_func(BT_C, "static void\nbt_handle_list_add("),
         extract_func(BT_C, "static bool\nbt_handle_list_remove("),
@@ -872,7 +875,136 @@ int main(void) {
         assert(lflt.acl_handle_cnt == 0u && lflt.sco_handle_cnt == 0u && lflt.iso_handle_cnt == 0u);
     }
 
-    printf("[PASS] Suite 1 QCA protocol, baudrate, TLV/ELF/NVM, RF-NVM, ACL/SCO/ISO tracker & Stage 3 VSC/BlueTool (ASan+UBSan clean)\n");
+    /* 14. Wave-2: A2DP SBC/AAC ACL inspector, HFP CVSD/mSBC codec, & BlueTool glitch-free route FSM */
+    {
+        uint8_t codec = 0xffu;
+        /* Valid A2DP SBC media packet: ACL(5) + L2CAP(4, cid=0x0044) + RTPv2(12, pt=96) + AVDTP_SBC(0x03, 0x9c...) */
+        uint8_t acl_sbc[32];
+        memset(acl_sbc, 0, sizeof(acl_sbc));
+        acl_sbc[0] = QCA_HCI_PKT_ACL;
+        acl_sbc[1] = 0x0b; acl_sbc[2] = 0x20; /* handle=0x000b, PB=2 (First) */
+        put_le16(acl_sbc + 3, 27u);
+        put_le16(acl_sbc + 5, 23u);
+        put_le16(acl_sbc + 7, 0x0044u); /* dynamic L2CAP CID */
+        acl_sbc[9] = 0x80; acl_sbc[10] = 96u; /* RTP v2, PT=96 */
+        acl_sbc[21] = 0x03; acl_sbc[22] = 0x9c; /* 3 SBC frames + syncword 0x9c */
+        assert(redwood_bt_inspect_acl_audio(acl_sbc, sizeof(acl_sbc), &codec));
+        assert(codec == REDWOOD_BT_A2DP_CODEC_SBC);
+
+        /* Valid A2DP AAC LATM media packet (RFC 3016 0x47 header) */
+        uint8_t acl_aac[48];
+        memset(acl_aac, 0, sizeof(acl_aac));
+        acl_aac[0] = QCA_HCI_PKT_ACL;
+        acl_aac[1] = 0x0b; acl_aac[2] = 0x20;
+        put_le16(acl_aac + 3, 43u);
+        put_le16(acl_aac + 5, 39u);
+        put_le16(acl_aac + 7, 0x0045u);
+        acl_aac[9] = 0x80; acl_aac[10] = 96u;
+        acl_aac[21] = 0x47; acl_aac[22] = 0xfc;
+        assert(redwood_bt_inspect_acl_audio(acl_aac, sizeof(acl_aac), &codec));
+        assert(codec == REDWOOD_BT_A2DP_CODEC_AAC);
+
+        /* Valid A2DP AAC ADTS framing (0xff 0xf1) */
+        acl_aac[21] = 0xff; acl_aac[22] = 0xf1;
+        assert(redwood_bt_inspect_acl_audio(acl_aac, sizeof(acl_aac), &codec));
+        assert(codec == REDWOOD_BT_A2DP_CODEC_AAC);
+
+        /* Negative tests: fixed signaling CID (0x0001 / 0x0004), continuation PB=1, static PT must be rejected */
+        uint8_t bad_sig[32];
+        memcpy(bad_sig, acl_sbc, sizeof(bad_sig));
+        put_le16(bad_sig + 7, 0x0001u); /* L2CAP Signaling */
+        assert(!redwood_bt_inspect_acl_audio(bad_sig, sizeof(bad_sig), &codec));
+        put_le16(bad_sig + 7, 0x0004u); /* GATT/ATT */
+        assert(!redwood_bt_inspect_acl_audio(bad_sig, sizeof(bad_sig), &codec));
+        memcpy(bad_sig, acl_sbc, sizeof(bad_sig));
+        bad_sig[2] = 0x10; /* PB=1 continuation fragment */
+        assert(!redwood_bt_inspect_acl_audio(bad_sig, sizeof(bad_sig), &codec));
+        memcpy(bad_sig, acl_sbc, sizeof(bad_sig));
+        bad_sig[10] = 0x00; /* non-dynamic RTP PT */
+        assert(!redwood_bt_inspect_acl_audio(bad_sig, sizeof(bad_sig), &codec));
+
+        /* HFP codec & route hint helpers */
+        assert(redwood_bt_compute_hfp_codec(0u, 3u) == REDWOOD_BT_HFP_CODEC_NONE);
+        assert(redwood_bt_compute_hfp_codec(1u, 2u) == REDWOOD_BT_HFP_CODEC_CVSD);
+        assert(redwood_bt_compute_hfp_codec(1u, 3u) == REDWOOD_BT_HFP_CODEC_MSBC);
+        assert(redwood_bt_compute_route_hint(0u, 1u, 1u) == REDWOOD_BT_ROUTE_HINT_LOCAL);
+        assert(redwood_bt_compute_route_hint(1u, 1u, 1u) == REDWOOD_BT_ROUTE_HINT_HFP);
+        assert(redwood_bt_compute_route_hint(1u, 0u, 1u) == REDWOOD_BT_ROUTE_HINT_A2DP);
+        assert(redwood_bt_compute_route_hint(1u, 0u, 0u) == REDWOOD_BT_ROUTE_HINT_LOCAL);
+
+        /* BlueTool sysctl parser + glitch-free route FSM */
+        struct bt_audio_link_state lnk;
+        assert(bluetool_parse_bt_audio_link(
+            "srv=1 acl=2 sco=1 iso=0 a2dp=1 a2dp_codec=2 hfp_codec=2 hint=3 acl_tx=99 sco_tx=42 a2dp_tx=77",
+            &lnk));
+        assert(lnk.serving == 1u && lnk.acl == 2u && lnk.sco == 1u && lnk.a2dp == 1u &&
+               lnk.a2dp_codec == 2u && lnk.hfp_codec == 2u && lnk.hint == 3u && lnk.a2dp_tx == 77u);
+        assert(!bluetool_parse_bt_audio_link("", &lnk));
+
+        struct bt_route_fsm fsm;
+        memset(&fsm, 0, sizeof(fsm));
+        bool apply = false;
+        uint32_t target = 0;
+        uint32_t cur_route = BT_AUDIO_ROUTE_RECEIVER;
+
+        /* Idle BT on RECEIVER -> remembers RECEIVER, no switch */
+        struct bt_audio_link_state s_idle = { .serving = 1u, .acl = 1u };
+        bluetool_bt_audio_route_step(&fsm, &s_idle, cur_route, &apply, &target);
+        assert(!apply && fsm.saved_local_route == BT_AUDIO_ROUTE_RECEIVER);
+
+        /* A2DP starts -> immediate (0-tick) switch to BT_A2DP */
+        struct bt_audio_link_state s_a2dp = { .serving = 1u, .acl = 1u, .a2dp = 1u, .a2dp_codec = 1u, .hint = 2u };
+        bluetool_bt_audio_route_step(&fsm, &s_a2dp, cur_route, &apply, &target);
+        assert(apply && target == BT_AUDIO_ROUTE_BT_A2DP);
+        cur_route = target;
+
+        /* Incoming HFP call -> immediate (0-tick) upgrade to BT_HFP */
+        struct bt_audio_link_state s_hfp = { .serving = 1u, .acl = 1u, .sco = 1u, .a2dp = 1u, .hfp_codec = 2u, .hint = 3u };
+        bluetool_bt_audio_route_step(&fsm, &s_hfp, cur_route, &apply, &target);
+        assert(apply && target == BT_AUDIO_ROUTE_BT_HFP);
+        cur_route = target;
+
+        /* Brief 2-tick HFP glitch followed by HFP resume -> debounced, ZERO premature pop to A2DP! */
+        bluetool_bt_audio_route_step(&fsm, &s_a2dp, cur_route, &apply, &target);
+        assert(!apply);
+        bluetool_bt_audio_route_step(&fsm, &s_a2dp, cur_route, &apply, &target);
+        assert(!apply);
+        bluetool_bt_audio_route_step(&fsm, &s_hfp, cur_route, &apply, &target);
+        assert(!apply && fsm.exit_debounce == 0u);
+
+        /* Clean call end -> 3-tick (750 ms) debounce drops smoothly to BT_A2DP */
+        bluetool_bt_audio_route_step(&fsm, &s_a2dp, cur_route, &apply, &target);
+        assert(!apply);
+        bluetool_bt_audio_route_step(&fsm, &s_a2dp, cur_route, &apply, &target);
+        assert(!apply);
+        bluetool_bt_audio_route_step(&fsm, &s_a2dp, cur_route, &apply, &target);
+        assert(apply && target == BT_AUDIO_ROUTE_BT_A2DP);
+        cur_route = target;
+
+        /* A2DP stops -> 3-tick debounce restores previously remembered RECEIVER */
+        bluetool_bt_audio_route_step(&fsm, &s_idle, cur_route, &apply, &target);
+        assert(!apply);
+        bluetool_bt_audio_route_step(&fsm, &s_idle, cur_route, &apply, &target);
+        assert(!apply);
+        bluetool_bt_audio_route_step(&fsm, &s_idle, cur_route, &apply, &target);
+        assert(apply && target == BT_AUDIO_ROUTE_RECEIVER);
+        cur_route = target;
+
+        /* USB-C audio active: A2DP MUST NOT steal from USB-C, while HFP call still takes top priority */
+        cur_route = BT_AUDIO_ROUTE_USBC;
+        bluetool_bt_audio_route_step(&fsm, &s_a2dp, cur_route, &apply, &target);
+        assert(!apply);
+        bluetool_bt_audio_route_step(&fsm, &s_hfp, cur_route, &apply, &target);
+        assert(apply && target == BT_AUDIO_ROUTE_BT_HFP);
+        cur_route = target;
+
+        /* Controller power-down (serving=0) restores local route immediately without debounce delay */
+        struct bt_audio_link_state s_down = { .serving = 0u };
+        bluetool_bt_audio_route_step(&fsm, &s_down, cur_route, &apply, &target);
+        assert(apply && target == BT_AUDIO_ROUTE_RECEIVER);
+    }
+
+    printf("[PASS] Suite 1 QCA protocol, baudrate, TLV/ELF/NVM, RF-NVM, A2DP/HFP router & Stage 3 VSC/BlueTool (ASan+UBSan clean)\n");
     return 0;
 }
 '''
@@ -1795,8 +1927,24 @@ int main(void) {
         assert(alink.serving == 1u && alink.acl_active_cnt == 1u &&
                alink.sco_active_cnt == 1u && alink.iso_active_cnt == 1u);
         assert(alink.sco_handle == 0x0041u && alink.sco_link_type == 0x02u && alink.sco_air_mode == 0x03u);
+        assert(alink.hfp_codec == REDWOOD_BT_HFP_CODEC_MSBC && alink.route_hint == REDWOOD_BT_ROUTE_HINT_HFP);
 
-        /* Disconnect SCO -> SCO cleared cleanly while ACL & LE Audio ISO remain active */
+        /* Stream an A2DP SBC media ACL frame while SCO is still up -> detected without mutating ACL payload */
+        uint8_t tx_a2dp_sbc[32];
+        memset(tx_a2dp_sbc, 0, sizeof(tx_a2dp_sbc));
+        tx_a2dp_sbc[0] = QCA_HCI_PKT_ACL;
+        tx_a2dp_sbc[1] = 0x0b; tx_a2dp_sbc[2] = 0x20;
+        tx_a2dp_sbc[3] = 27u; tx_a2dp_sbc[4] = 0u;
+        tx_a2dp_sbc[5] = 23u; tx_a2dp_sbc[6] = 0u;
+        tx_a2dp_sbc[7] = 0x44; tx_a2dp_sbc[8] = 0x00;
+        tx_a2dp_sbc[9] = 0x80; tx_a2dp_sbc[10] = 96u;
+        tx_a2dp_sbc[21] = 0x02; tx_a2dp_sbc[22] = 0x9c;
+        redwood_bt_sk_put(tx_a2dp_sbc, sizeof(tx_a2dp_sbc));
+        redwood_bt_get_audio_link(&alink);
+        assert(alink.a2dp_active == 1u && alink.a2dp_codec == REDWOOD_BT_A2DP_CODEC_SBC && alink.a2dp_tx_pkts >= 1u);
+        assert(alink.route_hint == REDWOOD_BT_ROUTE_HINT_HFP); /* HFP still takes priority over A2DP */
+
+        /* Disconnect SCO -> route_hint transitions seamlessly from HFP to A2DP (SBC) */
         uint8_t ev_dsco[7] = { 0x04, 0x05, 0x04, 0x00, 0x41, 0x00, 0x13 };
         q_push(ev_dsco, sizeof(ev_dsco));
         assert(bt_se14_pull() == sizeof(ev_dsco));
@@ -1804,8 +1952,25 @@ int main(void) {
         redwood_bt_get_audio_link(&alink);
         assert(alink.sco_active_cnt == 0u && alink.sco_handle == REDWOOD_BT_HANDLE_NONE &&
                alink.acl_active_cnt == 1u && alink.iso_active_cnt == 1u);
+        assert(alink.hfp_codec == REDWOOD_BT_HFP_CODEC_NONE &&
+               alink.a2dp_active == 1u && alink.route_hint == REDWOOD_BT_ROUTE_HINT_A2DP);
 
-        /* Host HCI_Reset (0x0c03) clears all stale ACL/SCO/ISO handles immediately */
+        /* Switch A2DP stream to AAC (RFC 3016 LATM 0x47) -> codec updates live */
+        uint8_t tx_a2dp_aac[48];
+        memset(tx_a2dp_aac, 0, sizeof(tx_a2dp_aac));
+        tx_a2dp_aac[0] = QCA_HCI_PKT_ACL;
+        tx_a2dp_aac[1] = 0x0b; tx_a2dp_aac[2] = 0x20;
+        tx_a2dp_aac[3] = 43u; tx_a2dp_aac[4] = 0u;
+        tx_a2dp_aac[5] = 39u; tx_a2dp_aac[6] = 0u;
+        tx_a2dp_aac[7] = 0x45; tx_a2dp_aac[8] = 0x00;
+        tx_a2dp_aac[9] = 0x80; tx_a2dp_aac[10] = 96u;
+        tx_a2dp_aac[21] = 0x47; tx_a2dp_aac[22] = 0xfc;
+        redwood_bt_sk_put(tx_a2dp_aac, sizeof(tx_a2dp_aac));
+        redwood_bt_get_audio_link(&alink);
+        assert(alink.a2dp_active == 1u && alink.a2dp_codec == REDWOOD_BT_A2DP_CODEC_AAC &&
+               alink.route_hint == REDWOOD_BT_ROUTE_HINT_A2DP);
+
+        /* Host HCI_Reset (0x0c03) clears all stale ACL/SCO/ISO handles & A2DP active state immediately */
         uint8_t hci_rst_cmd[4] = { 0x01, 0x03, 0x0c, 0x00 };
         uint32_t rst_before = g_bt.s3_hci_resets;
         redwood_bt_sk_put(hci_rst_cmd, sizeof(hci_rst_cmd));
@@ -1814,6 +1979,9 @@ int main(void) {
         assert(redwood_bt_sk_take(drain_b2, sizeof(drain_b2)) == 7u);
         redwood_bt_get_audio_link(&alink);
         assert(alink.acl_active_cnt == 0u && alink.sco_active_cnt == 0u && alink.iso_active_cnt == 0u);
+        assert(alink.a2dp_active == 0u && alink.a2dp_codec == REDWOOD_BT_A2DP_CODEC_NONE &&
+               alink.hfp_codec == REDWOOD_BT_HFP_CODEC_NONE &&
+               alink.route_hint == REDWOOD_BT_ROUTE_HINT_LOCAL);
     }
 
     /* Case 4: Clean power-down clears g_bt_serving, lowers ONLY BT_EN, preserves 0x41 */

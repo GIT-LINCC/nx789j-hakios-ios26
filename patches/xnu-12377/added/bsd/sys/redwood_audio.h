@@ -163,6 +163,30 @@ struct redwood_aec_config {
 #define REDWOOD_AUDIO_SET_AEC_CONFIG    _IOW('r', 12, struct redwood_aec_config)
 #define REDWOOD_AUDIO_GET_AEC_CONFIG    _IOR('r', 13, struct redwood_aec_config)
 
+/*
+ * P1 #5 Wave-2 dual AW88261 fixed-point speaker DSP (5-band Q30 biquad EQ +
+ * asymmetric stereo field balance + stereo-linked soft-knee DRC & zero-clip limiter).
+ */
+#ifndef REDWOOD_SPEAKER_DSP_CONFIG_DEFINED
+#define REDWOOD_SPEAKER_DSP_CONFIG_DEFINED
+struct redwood_speaker_dsp_config {
+	uint32_t preset;        /* 0=BYPASS, 1=MUSIC, 2=VOICE, 3=GAME */
+	uint32_t eq_enable;     /* 0/1 */
+	uint32_t drc_enable;    /* 0/1 */
+	uint32_t stereo_enable; /* 0/1 */
+	uint32_t trim_l_q15;    /* 16384..46341 (-6..+3 dB; 0=preset default) */
+	uint32_t trim_r_q15;    /* 16384..46341 (-6..+3 dB; 0=preset default) */
+	uint32_t width_q15;     /* 16384..49152 (0.5x..1.5x; 0=preset default) */
+	uint32_t drc_thresh;    /* 2048..28000 (0=default 8231 = -12 dBFS) */
+	uint32_t drc_ceiling;   /* 8192..32000 (0=default 30920 = -0.5 dBFS) */
+	uint8_t  delay_l;       /* 0..8 samples @ 48 kHz */
+	uint8_t  delay_r;       /* 0..8 samples @ 48 kHz */
+	uint16_t reserved;
+};
+#endif
+#define REDWOOD_AUDIO_SET_DSP_CONFIG    _IOW('r', 14, struct redwood_speaker_dsp_config)
+#define REDWOOD_AUDIO_GET_DSP_CONFIG    _IOR('r', 15, struct redwood_speaker_dsp_config)
+
 #ifdef KERNEL
 #include <stdbool.h>
 
@@ -212,6 +236,8 @@ void     hakios_dada_audio_get_mic_config(struct redwood_mic_config *out);
 int      hakios_dada_audio_read_ref(struct redwood_audio_ref_chunk *chunk);
 int      hakios_dada_audio_set_aec_config(const struct redwood_aec_config *cfg);
 void     hakios_dada_audio_get_aec_config(struct redwood_aec_config *out);
+int      hakios_dada_audio_set_dsp_config(const struct redwood_speaker_dsp_config *cfg);
+void     hakios_dada_audio_get_dsp_config(struct redwood_speaker_dsp_config *out);
 
 /*
  * The speakers' guard (bsd/dev/redwood_guard.c): what the samples go through in the feeder on their

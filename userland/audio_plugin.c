@@ -330,6 +330,32 @@ static uint32_t voice_mode = REDWOOD_AUDIO_VOICE_NORMAL;
 static uint32_t kernel_voice_mode = REDWOOD_AUDIO_VOICE_NORMAL;
 static uint32_t kernel_audio_route = REDWOOD_AUDIO_ROUTE_SPEAKER;
 
+/* Live Bluetooth A2DP/HFP transport state polled via hw.nx789j_bt_audio_link (throttled <= 10 Hz) */
+static bool bt_hfp_active_cached;
+static bool bt_a2dp_active_cached;
+static uint32_t bt_a2dp_codec_cached;
+static uint32_t bt_hfp_codec_cached;
+static UInt64 bt_poll_last_ticks;
+
+/*
+ * Lock-free user-space de-pop crossfade ramp (480 samples = 10 ms @ 48 kHz) for OBJECT_SPEAKER_OUTPUT:
+ *   - Control thread updates spk_ramp_want_open / spk_ramp_reset_in atomically.
+ *   - RT I/O thread exclusively mutates spk_ramp_mode / spk_ramp_gain_q15 with ZERO lock contention.
+ *   - Steady-state OPEN path performs zero-copy direct write() to /dev/redwood-audio.
+ */
+#define PLUGIN_DEPOP_FRAMES             480u
+#define PLUGIN_DEPOP_Q15_ONE            32768u
+#define PLUGIN_DEPOP_STEP_Q15           ((PLUGIN_DEPOP_Q15_ONE + PLUGIN_DEPOP_FRAMES - 1u) / PLUGIN_DEPOP_FRAMES)
+#define PLUGIN_DEPOP_SILENT             0u
+#define PLUGIN_DEPOP_FADING_IN          1u
+#define PLUGIN_DEPOP_OPEN               2u
+#define PLUGIN_DEPOP_FADING_OUT         3u
+
+static volatile uint32_t spk_ramp_want_open = 1u;
+static volatile uint32_t spk_ramp_reset_in = 0u;
+static uint32_t spk_ramp_mode = PLUGIN_DEPOP_OPEN;
+static volatile uint32_t spk_ramp_gain_q15 = PLUGIN_DEPOP_Q15_ONE;
+
 /* Microphone fd lifetime protection (eliminates stop_io() / RT codec_read() lockless race) */
 static pthread_mutex_t mic_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t mic_drain_cond = PTHREAD_COND_INITIALIZER;
@@ -380,6 +406,64 @@ static bool
 usbc_audio_present(void)
 {
 	return access("/dev/redwood-usbaudio", F_OK) == 0;
+}
+
+static uint32_t
+parse_kv_u32_local(const char *s, const char *key)
+{
+	size_t klen;
+	const char *p;
+
+	if (s == NULL || key == NULL) {
+		return 0u;
+	}
+	klen = strlen(key);
+	p = s;
+	while ((p = strstr(p, key)) != NULL) {
+		if (p == s || p[-1] == ' ' || p[-1] == '\t') {
+			const char *q = p + klen;
+			uint32_t v = 0u;
+
+			while (*q >= '0' && *q <= '9') {
+				v = v * 10u + (uint32_t)(*q - '0');
+				q++;
+			}
+			return v;
+		}
+		p += klen;
+	}
+	return 0u;
+}
+
+/* Throttled non-blocking poll of kernel BT A2DP/HFP link state (called with lock held). */
+static void
+poll_bt_audio_link_locked(bool force)
+{
+	char buf[256];
+	size_t len = sizeof(buf) - 1u;
+	UInt64 now = mach_absolute_time();
+	UInt64 min_interval = (ticks_per_frame > 0.0) ? (UInt64)(ticks_per_frame * 4800.0) : 0ULL;
+
+	if (!force && bt_poll_last_ticks != 0 && now >= bt_poll_last_ticks &&
+	    (now - bt_poll_last_ticks) < min_interval) {
+		return;
+	}
+	bt_poll_last_ticks = now;
+	if (sysctlbyname("hw.nx789j_bt_audio_link", buf, &len, NULL, 0) != 0) {
+		bt_hfp_active_cached = false;
+		bt_a2dp_active_cached = false;
+		bt_a2dp_codec_cached = 0u;
+		bt_hfp_codec_cached = 0u;
+		return;
+	}
+	buf[len < sizeof(buf) ? len : sizeof(buf) - 1u] = '\0';
+	uint32_t srv = parse_kv_u32_local(buf, "srv=");
+	uint32_t sco = parse_kv_u32_local(buf, "sco=");
+	uint32_t a2dp = parse_kv_u32_local(buf, "a2dp=");
+	bt_hfp_active_cached = (srv != 0u && sco > 0u);
+	bt_a2dp_active_cached = (srv != 0u && a2dp != 0u);
+	bt_a2dp_codec_cached = bt_a2dp_active_cached ? parse_kv_u32_local(buf, "a2dp_codec=") : 0u;
+	bt_hfp_codec_cached = bt_hfp_active_cached ? parse_kv_u32_local(buf, "hfp_codec=") : 0u;
 }
 
 /* The volume control's scale: a straight line of decibels over VOLUME_RANGE_DB. */
@@ -525,14 +609,23 @@ mic_config_to_kernel_locked(void)
 	(void)mic_fd_ioctl(REDWOOD_AUDIO_SET_MIC_CONFIG, &mc);
 }
 
-/* Recompute effective voice_mode & local/USB-C route with lock held; returns true if latency/voice mode changed. */
+/* Recompute effective voice_mode & 5-way BT/USB-C/local route with lock held; returns true if latency/voice mode changed. */
 static bool
 sync_voice_mode_locked(void)
 {
-	uint32_t next = compute_voice_mode_locked();
-	uint32_t next_route = redwood_audio_resolve_route(false, false, usbc_audio_present(),
-	    __atomic_load_n(&speaker_source, __ATOMIC_ACQUIRE));
-	bool changed = (next != __atomic_load_n(&voice_mode, __ATOMIC_RELAXED));
+	uint32_t next;
+	uint32_t next_route;
+	uint32_t prev_route = kernel_audio_route;
+	bool changed;
+	bool local_audible;
+
+	poll_bt_audio_link_locked(false);
+	next = compute_voice_mode_locked();
+	next_route = redwood_audio_resolve_route(bt_hfp_active_cached, bt_a2dp_active_cached,
+	    usbc_audio_present(), __atomic_load_n(&speaker_source, __ATOMIC_ACQUIRE));
+	changed = (next != __atomic_load_n(&voice_mode, __ATOMIC_RELAXED));
+	local_audible = (next_route == REDWOOD_AUDIO_ROUTE_SPEAKER ||
+	    next_route == REDWOOD_AUDIO_ROUTE_RECEIVER);
 
 	__atomic_store_n(&voice_mode, next, __ATOMIC_RELEASE);
 	if (next != kernel_voice_mode) {
@@ -540,9 +633,18 @@ sync_voice_mode_locked(void)
 		voice_mode_to_kernel(next);
 		mic_config_to_kernel_locked();
 	}
-	if (next_route != kernel_audio_route) {
+	if (next_route != prev_route) {
 		kernel_audio_route = next_route;
 		audio_route_to_kernel(next_route);
+		__atomic_store_n(&spk_ramp_want_open, local_audible ? 1u : 0u, __ATOMIC_RELEASE);
+		if (local_audible) {
+			__atomic_store_n(&spk_ramp_reset_in, 1u, __ATOMIC_RELEASE);
+		}
+		say("redwood: audio: hot-switch route %u -> %u (bt_a2dp=%u/%u bt_hfp=%u/%u local=%u)\n",
+		    prev_route, next_route, bt_a2dp_active_cached ? 1u : 0u, bt_a2dp_codec_cached,
+		    bt_hfp_active_cached ? 1u : 0u, bt_hfp_codec_cached, local_audible ? 1u : 0u);
+	} else {
+		__atomic_store_n(&spk_ramp_want_open, local_audible ? 1u : 0u, __ATOMIC_RELEASE);
 	}
 	return changed;
 }
@@ -1619,6 +1721,7 @@ start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unu
 		d->seed++;
 		if (d->object == OBJECT_SPEAKER) {
 			written = refused = 0;
+			__atomic_store_n(&spk_ramp_reset_in, 1u, __ATOMIC_RELEASE);
 			say("redwood: audio: playing\n");
 		}
 		if (d->object == OBJECT_CODEC) {
@@ -1688,7 +1791,14 @@ get_zero_time_stamp(__unused AudioServerPlugInDriverRef driver, AudioObjectID ob
 	*sample_time = (Float64)d->periods * TIMESTAMP_PERIOD;
 	*host_time = d->anchor + (UInt64)((Float64)d->periods * ticks_per_period);
 	*seed = d->seed ? d->seed : 1;
+	bool mode_changed = false;
+	if (d->object == OBJECT_SPEAKER || d->object == OBJECT_CODEC) {
+		mode_changed = sync_voice_mode_locked();
+	}
 	pthread_mutex_unlock(&lock);
+	if (mode_changed) {
+		notify_voice_latency_changed();
+	}
 	return 0;
 }
 
@@ -1741,6 +1851,87 @@ actuator_write(const int16_t *samples, UInt32 frames)
 	}
 }
 
+static void
+speaker_write_with_depop(const int16_t *src, UInt32 frames)
+{
+	uint32_t want_open = __atomic_load_n(&spk_ramp_want_open, __ATOMIC_ACQUIRE);
+	uint32_t do_reset = __atomic_exchange_n(&spk_ramp_reset_in, 0u, __ATOMIC_ACQ_REL);
+	uint32_t g = __atomic_load_n(&spk_ramp_gain_q15, __ATOMIC_RELAXED);
+
+	if (do_reset != 0u && want_open != 0u) {
+		g = 0u;
+		spk_ramp_mode = PLUGIN_DEPOP_FADING_IN;
+	} else if (want_open != 0u && (spk_ramp_mode == PLUGIN_DEPOP_SILENT || spk_ramp_mode == PLUGIN_DEPOP_FADING_OUT)) {
+		spk_ramp_mode = PLUGIN_DEPOP_FADING_IN;
+	} else if (want_open == 0u && (spk_ramp_mode == PLUGIN_DEPOP_OPEN || spk_ramp_mode == PLUGIN_DEPOP_FADING_IN)) {
+		spk_ramp_mode = PLUGIN_DEPOP_FADING_OUT;
+	}
+
+	/* Steady-state OPEN fast path: zero-copy direct write to /dev/redwood-audio */
+	if (spk_ramp_mode == PLUGIN_DEPOP_OPEN && want_open != 0u) {
+		if (sink < 0 || write(sink, src, (size_t)frames * REDWOOD_AUDIO_FRAME) < 0) {
+			refused += frames;
+		}
+		written += frames;
+		return;
+	}
+
+	/* Ramp or external-route silent path: bounded 1 KiB stack chunk, never mutates CoreAudio buffer */
+	UInt32 done = 0;
+	while (done < frames) {
+		int16_t chunk_pcm[512]; /* 256 stereo frames = 1024 B */
+		UInt32 n = frames - done;
+
+		if (n > 256u) {
+			n = 256u;
+		}
+		if (spk_ramp_mode == PLUGIN_DEPOP_SILENT && want_open == 0u) {
+			memset(chunk_pcm, 0, (size_t)n * REDWOOD_AUDIO_FRAME);
+		} else {
+			for (UInt32 i = 0; i < n; i++) {
+				int32_t l = (int32_t)src[(size_t)(done + i) * 2u];
+				int32_t r = (int32_t)src[(size_t)(done + i) * 2u + 1u];
+
+				if (g == 0u) {
+					chunk_pcm[2u * i] = 0;
+					chunk_pcm[2u * i + 1u] = 0;
+				} else if (g >= PLUGIN_DEPOP_Q15_ONE) {
+					chunk_pcm[2u * i] = (int16_t)l;
+					chunk_pcm[2u * i + 1u] = (int16_t)r;
+				} else {
+					int64_t sl = (int64_t)l * (int64_t)g;
+					int64_t sr = (int64_t)r * (int64_t)g;
+
+					chunk_pcm[2u * i] = (int16_t)(sl >= 0 ? ((sl + 16384LL) >> 15) : -(((-sl) + 16384LL) >> 15));
+					chunk_pcm[2u * i + 1u] = (int16_t)(sr >= 0 ? ((sr + 16384LL) >> 15) : -(((-sr) + 16384LL) >> 15));
+				}
+
+				if (spk_ramp_mode == PLUGIN_DEPOP_FADING_OUT) {
+					if (g > PLUGIN_DEPOP_STEP_Q15) {
+						g -= PLUGIN_DEPOP_STEP_Q15;
+					} else {
+						g = 0u;
+						spk_ramp_mode = PLUGIN_DEPOP_SILENT;
+					}
+				} else if (spk_ramp_mode == PLUGIN_DEPOP_FADING_IN) {
+					if (g + PLUGIN_DEPOP_STEP_Q15 < PLUGIN_DEPOP_Q15_ONE) {
+						g += PLUGIN_DEPOP_STEP_Q15;
+					} else {
+						g = PLUGIN_DEPOP_Q15_ONE;
+						spk_ramp_mode = PLUGIN_DEPOP_OPEN;
+					}
+				}
+			}
+		}
+		if (sink < 0 || write(sink, chunk_pcm, (size_t)n * REDWOOD_AUDIO_FRAME) < 0) {
+			refused += n;
+		}
+		written += n;
+		done += n;
+	}
+	__atomic_store_n(&spk_ramp_gain_q15, g, __ATOMIC_RELEASE);
+}
+
 static OSStatus
 do_io_operation(__unused AudioServerPlugInDriverRef driver, __unused AudioObjectID object, AudioObjectID stream,
     __unused UInt32 client, UInt32 operation, UInt32 frames, __unused const AudioServerPlugInIOCycleInfo *cycle, void *buffer,
@@ -1762,10 +1953,7 @@ do_io_operation(__unused AudioServerPlugInDriverRef driver, __unused AudioObject
 		actuator_write(buffer, frames);
 	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == d->output) {
 		/* the kernel takes it all or leaves it: this thread must not wait */
-		if (sink < 0 || write(sink, buffer, (size_t)frames * REDWOOD_AUDIO_FRAME) < 0) {
-			refused += frames;
-		}
-		written += frames;
+		speaker_write_with_depop((const int16_t *)buffer, frames);
 	}
 	return 0;
 }
@@ -1788,11 +1976,45 @@ RedwoodAudio_Create(__unused CFAllocatorRef allocator, CFUUIDRef type)
 #ifdef HAKIOS_AUDIO_PLUGIN_HOST_TEST
 AudioServerPlugInDriverRef redwood_audio_test_driver(void);
 void redwood_audio_test_reset(void);
+void redwood_audio_test_poll_bt(void);
+uint32_t redwood_audio_test_get_route(void);
+uint32_t redwood_audio_test_ramp_gain(void);
 
 AudioServerPlugInDriverRef
 redwood_audio_test_driver(void)
 {
 	return &driver;
+}
+
+void
+redwood_audio_test_poll_bt(void)
+{
+	bool mode_changed;
+
+	pthread_mutex_lock(&lock);
+	poll_bt_audio_link_locked(true);
+	mode_changed = sync_voice_mode_locked();
+	pthread_mutex_unlock(&lock);
+	if (mode_changed) {
+		notify_voice_latency_changed();
+	}
+}
+
+uint32_t
+redwood_audio_test_get_route(void)
+{
+	uint32_t r;
+
+	pthread_mutex_lock(&lock);
+	r = kernel_audio_route;
+	pthread_mutex_unlock(&lock);
+	return r;
+}
+
+uint32_t
+redwood_audio_test_ramp_gain(void)
+{
+	return __atomic_load_n(&spk_ramp_gain_q15, __ATOMIC_ACQUIRE);
 }
 
 void
@@ -1815,6 +2037,15 @@ redwood_audio_test_reset(void)
 	__atomic_store_n(&voice_mode, REDWOOD_AUDIO_VOICE_NORMAL, __ATOMIC_RELEASE);
 	kernel_voice_mode = REDWOOD_AUDIO_VOICE_NORMAL;
 	kernel_audio_route = REDWOOD_AUDIO_ROUTE_SPEAKER;
+	bt_hfp_active_cached = false;
+	bt_a2dp_active_cached = false;
+	bt_a2dp_codec_cached = 0u;
+	bt_hfp_codec_cached = 0u;
+	bt_poll_last_ticks = 0;
+	__atomic_store_n(&spk_ramp_want_open, 1u, __ATOMIC_RELEASE);
+	__atomic_store_n(&spk_ramp_reset_in, 0u, __ATOMIC_RELEASE);
+	spk_ramp_mode = PLUGIN_DEPOP_OPEN;
+	__atomic_store_n(&spk_ramp_gain_q15, PLUGIN_DEPOP_Q15_ONE, __ATOMIC_RELEASE);
 	volume = 1.0f;
 	written = refused = 0;
 	unknown_count = 0;

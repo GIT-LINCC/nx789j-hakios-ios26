@@ -46,6 +46,7 @@
 #include <stdint.h>
 #include <string.h>
 #endif
+#include "redwood_speaker_dsp.h"
 
 /*
  * M7 VoLTE/VoNR + P1 #5 Audio Advanced (Multi-Mic Stereo, Fixed-Point AEC, 5-Way Dynamic Routing).
@@ -708,6 +709,13 @@ static struct redwood_aec_config aec_cfg = {
 static struct hakios_dada_aec_state aec_state;
 static int16_t aec_ref_tmp[PERIOD_FRAMES];
 static int16_t aec_near_tmp[PERIOD_FRAMES];
+static struct redwood_speaker_dsp_config spk_dsp_cfg;
+static bool spk_dsp_cfg_inited;
+static volatile uint32_t spk_dsp_cfg_gen;
+static uint32_t spk_dsp_applied_gen;
+static struct redwood_speaker_dsp_state spk_dsp;
+static struct redwood_depop_ramp spk_depop;
+static volatile uint32_t spk_depop_silent;
 
 static void
 ref_ring_push_stereo(const int16_t *stereo_pcm, uint32_t frames, bool active_sound)
@@ -1398,13 +1406,42 @@ fill_period(uint32_t slot)
 	if (take > 0 && take < PERIOD_FRAMES && loud) {
 		ring_underruns++;
 	}
-	if (!rp.local_amp_allowed) {
-		/* External BT A2DP/HFP or USB-C route owns playback: emit silence to local I2S */
-		memset(period_pcm, 0, sizeof(period_pcm));
-		loud = false;
-	} else if (rp.earpiece_mono_mix) {
-		hakios_dada_earpiece_mono_mix(period_pcm, PERIOD_FRAMES);
-		voice_earpiece_periods++;
+	/* Apply any pending speaker DSP preset/config update on the audio feeder thread */
+	{
+		uint32_t dgen = __atomic_load_n(&spk_dsp_cfg_gen, __ATOMIC_ACQUIRE);
+
+		if (dgen != spk_dsp_applied_gen) {
+			struct redwood_speaker_dsp_config dcfg;
+
+			hakios_dada_audio_get_dsp_config(&dcfg);
+			redwood_speaker_dsp_set_config(&spk_dsp, &dcfg);
+			spk_dsp_applied_gen = dgen;
+		}
+	}
+	/* De-pop 10 ms crossfade state machine: fade out old route to 0 before switching */
+	{
+		struct hakios_dada_route_plan active_rp;
+
+		redwood_depop_request_route(&spk_depop, rp.route, rp.local_amp_allowed);
+		hakios_dada_audio_plan_route(spk_depop.active_route, vmode, &active_rp);
+		if (!active_rp.local_amp_allowed && redwood_depop_is_silent(&spk_depop)) {
+			/* External BT A2DP/HFP or USB-C route owns playback: emit silence to local I2S */
+			memset(period_pcm, 0, sizeof(period_pcm));
+			loud = false;
+		} else if (active_rp.earpiece_mono_mix) {
+			hakios_dada_earpiece_mono_mix(period_pcm, PERIOD_FRAMES);
+			voice_earpiece_periods++;
+		} else if (nx_aw88261) {
+			/* Dual AW88261 fixed-point 5-Band EQ + stereo field balance + soft-knee DRC limiter */
+			redwood_speaker_dsp_process(&spk_dsp, period_pcm, PERIOD_FRAMES);
+		}
+		(void)redwood_depop_apply(&spk_depop, period_pcm, PERIOD_FRAMES, rp.local_amp_allowed);
+		if (redwood_depop_is_silent(&spk_depop)) {
+			__atomic_store_n(&spk_depop_silent, 1u, __ATOMIC_RELEASE);
+			loud = false;
+		} else {
+			__atomic_store_n(&spk_depop_silent, 0u, __ATOMIC_RELEASE);
+		}
 	}
 	if (nx_aw88261) {
 		/* Always run redwood_guard (200 Hz HPF + 0.2s/3s/60s RMS + peak + monitor limiters) */
@@ -1454,7 +1491,7 @@ static void
 nx_amp_watcher_thread(void *arg __unused, wait_result_t wr_ __unused)
 {
 	bool amps_on = false, given_up = false, muted = false, dtx_hold_counted = false;
-	uint32_t extra = 0, vol_gen = 0, monitor = 0, mon_looks = 0;
+	uint32_t extra = 0, vol_gen = 0, monitor = 0, mon_looks = 0, depop_wait_ticks = 0;
 	uint32_t cur_route = VOICE_SPK_ROUTE_SPEAKER, failed_route_key = 0xffffffffu;
 	uint64_t last_health = 0, last_mon = 0;
 	uint64_t start_window, quiet_window, health_int, mon_int;
@@ -1479,6 +1516,14 @@ nx_amp_watcher_thread(void *arg __unused, wait_result_t wr_ __unused)
 		hakios_dada_voice_params_for(vmode, &vp);
 		hakios_dada_audio_plan_route(rmode, vmode, &rp);
 		if (route_key != failed_route_key && rp.speaker_hw_route != cur_route && !given_up) {
+			/* Wait up to 25 ms for fill_period() 10 ms de-pop fade-out to reach zero before switching amps */
+			if (amps_on && __atomic_load_n(&feeder_running, __ATOMIC_ACQUIRE) &&
+			    !__atomic_load_n(&spk_depop_silent, __ATOMIC_ACQUIRE) && depop_wait_ticks < 5u) {
+				depop_wait_ticks++;
+				delay_for_interval(5, NSEC_PER_MSEC);
+				continue;
+			}
+			depop_wait_ticks = 0;
 			if (redwood_speaker_set_route(rp.speaker_hw_route)) {
 				cur_route = rp.speaker_hw_route;
 				failed_route_key = 0xffffffffu;
@@ -2884,6 +2929,41 @@ hakios_dada_audio_get_aec_config(struct redwood_aec_config *out)
 	lck_spin_unlock(&cfg_lock);
 }
 
+int
+hakios_dada_audio_set_dsp_config(const struct redwood_speaker_dsp_config *cfg)
+{
+	struct redwood_speaker_dsp_config clean;
+
+	if (cfg == NULL || cfg->preset > REDWOOD_DSP_PRESET_MAX) {
+		return EINVAL;
+	}
+	redwood_speaker_dsp_sanitize_config(cfg, &clean);
+	lck_spin_lock(&cfg_lock);
+	spk_dsp_cfg = clean;
+	spk_dsp_cfg_inited = true;
+	lck_spin_unlock(&cfg_lock);
+	__atomic_add_fetch(&spk_dsp_cfg_gen, 1u, __ATOMIC_RELEASE);
+	say("sound: speaker DSP updated: preset=%u eq=%u drc=%u stereo=%u trim=%u/%u width=%u delay=%u/%u\n",
+	    clean.preset, clean.eq_enable, clean.drc_enable, clean.stereo_enable,
+	    clean.trim_l_q15, clean.trim_r_q15, clean.width_q15, clean.delay_l, clean.delay_r);
+	return 0;
+}
+
+void
+hakios_dada_audio_get_dsp_config(struct redwood_speaker_dsp_config *out)
+{
+	if (out == NULL) {
+		return;
+	}
+	lck_spin_lock(&cfg_lock);
+	if (!spk_dsp_cfg_inited) {
+		redwood_speaker_dsp_default_config(REDWOOD_DSP_PRESET_MUSIC, &spk_dsp_cfg);
+		spk_dsp_cfg_inited = true;
+	}
+	*out = spk_dsp_cfg;
+	lck_spin_unlock(&cfg_lock);
+}
+
 static int
 mic_dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 {
@@ -2966,6 +3046,11 @@ mic_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fflag, 
 		return hakios_dada_audio_set_aec_config((const struct redwood_aec_config *)data);
 	case REDWOOD_AUDIO_GET_AEC_CONFIG:
 		hakios_dada_audio_get_aec_config((struct redwood_aec_config *)data);
+		return 0;
+	case REDWOOD_AUDIO_SET_DSP_CONFIG:
+		return hakios_dada_audio_set_dsp_config((const struct redwood_speaker_dsp_config *)data);
+	case REDWOOD_AUDIO_GET_DSP_CONFIG:
+		hakios_dada_audio_get_dsp_config((struct redwood_speaker_dsp_config *)data);
 		return 0;
 	default:
 		return ENOTTY;
@@ -3789,6 +3874,60 @@ SYSCTL_PROC(_hw, OID_AUTO, nx789j_audio_adv_stats,
     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, sysctl_nx789j_audio_adv_stats, "A", "NX789J P1 #5 multi-mic, AEC, 5-way route & BT audio link stats");
 
+static int
+sysctl_nx789j_audio_dsp(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	struct redwood_speaker_dsp_config cfg;
+	uint32_t val;
+	int error;
+
+	hakios_dada_audio_get_dsp_config(&cfg);
+	val = cfg.preset;
+	error = sysctl_io_number(req, val, sizeof(val), &val, NULL);
+	if (error == 0 && req->newptr != USER_ADDR_NULL) {
+		if (val > REDWOOD_DSP_PRESET_MAX) {
+			return EINVAL;
+		}
+		redwood_speaker_dsp_default_config(val, &cfg);
+		error = hakios_dada_audio_set_dsp_config(&cfg);
+	}
+	return error;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_audio_dsp,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_nx789j_audio_dsp, "IU", "NX789J dual AW88261 DSP preset (0=bypass, 1=music, 2=voice, 3=game)");
+
+static int
+sysctl_nx789j_audio_dsp_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	char buf[384];
+	struct redwood_speaker_dsp_config cfg;
+	int n;
+	size_t len;
+
+	hakios_dada_audio_get_dsp_config(&cfg);
+	n = snprintf(buf, sizeof(buf),
+	    "preset=%u eq=%u drc=%u stereo=%u trim=%u/%u width=%u delay=%u/%u "
+	    "frames=%llu drc_f=%llu lim=%llu clip=%llu min_g=%u pin=%u pout=%u "
+	    "depop_mode=%u depop_tr=%u depop_sil=%u",
+	    cfg.preset, cfg.eq_enable, cfg.drc_enable, cfg.stereo_enable,
+	    cfg.trim_l_q15, cfg.trim_r_q15, cfg.width_q15, cfg.delay_l, cfg.delay_r,
+	    (unsigned long long)spk_dsp.stats.frames,
+	    (unsigned long long)spk_dsp.stats.drc_active_frames,
+	    (unsigned long long)spk_dsp.stats.limiter_hits,
+	    (unsigned long long)spk_dsp.stats.clipped_samples,
+	    spk_dsp.stats.min_gain_q15, spk_dsp.stats.peak_in, spk_dsp.stats.peak_out,
+	    spk_depop.mode, spk_depop.transitions,
+	    __atomic_load_n(&spk_depop_silent, __ATOMIC_ACQUIRE));
+	len = (n < 0) ? 0 : ((size_t)n >= sizeof(buf) ? sizeof(buf) - 1 : (size_t)n);
+	return SYSCTL_OUT(req, buf, len + 1);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_audio_dsp_stats,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_nx789j_audio_dsp_stats, "A", "NX789J dual AW88261 fixed-point EQ/DRC/stereo & de-pop telemetry");
+
 static void
 audio_thread(void *arg __unused, wait_result_t wr_ __unused)
 {
@@ -3927,6 +4066,16 @@ audio_thread(void *arg __unused, wait_result_t wr_ __unused)
 	nanoseconds_to_absolutetime(40ull * NSEC_PER_MSEC, &prefill_flush_ticks);
 	nanoseconds_to_absolutetime(10ull * NSEC_PER_MSEC, &voice_prefill_flush_ticks);
 	hakios_dada_aec_reset(&aec_state);
+	{
+		struct redwood_speaker_dsp_config init_dsp;
+
+		hakios_dada_audio_get_dsp_config(&init_dsp);
+		redwood_speaker_dsp_reset(&spk_dsp, init_dsp.preset);
+		redwood_speaker_dsp_set_config(&spk_dsp, &init_dsp);
+		spk_dsp_applied_gen = __atomic_load_n(&spk_dsp_cfg_gen, __ATOMIC_ACQUIRE);
+		redwood_depop_init(&spk_depop, __atomic_load_n(&audio_route, __ATOMIC_ACQUIRE), true);
+		__atomic_store_n(&spk_depop_silent, 0u, __ATOMIC_RELEASE);
+	}
 	redwood_audio_set_sink(nx_aw88261 ? "the speakers (SM8750 AudioReach + dual AW88261)" : "the speakers (the audio DSP, dada)", sink);
 	if (nx_aw88261) {
 		thread_t wthread;

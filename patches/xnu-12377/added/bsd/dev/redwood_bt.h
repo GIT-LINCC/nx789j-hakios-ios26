@@ -317,8 +317,10 @@ struct redwood_bt_h4_rx_asm {
 struct redwood_bt_h4_tx_state {
 	uint32_t rem_bytes;     /* remaining continuation bytes of active split frame */
 	uint8_t  rem_type;      /* active continuation H4 packet type */
+	uint8_t  a2dp_codec;    /* REDWOOD_BT_A2DP_CODEC_* last detected on TX ACL */
 	uint32_t acl_pkts;      /* TX ACL packets (A2DP/HID/L2CAP/SDP) */
 	uint32_t acl_bytes;     /* TX ACL bytes */
+	uint32_t a2dp_pkts;     /* TX ACL packets carrying A2DP RTP media (SBC/AAC) */
 	uint32_t sco_pkts;      /* TX SCO/eSCO packets (HFP voice) */
 	uint32_t sco_bytes;     /* TX SCO/eSCO bytes */
 	uint32_t iso_pkts;      /* TX ISO packets (LE Audio) */
@@ -329,6 +331,20 @@ struct redwood_bt_h4_tx_state {
 #define REDWOOD_BT_MAX_ISO_HANDLES      2u
 #define REDWOOD_BT_HANDLE_NONE          0xffffu
 
+#define REDWOOD_BT_A2DP_CODEC_NONE      0u
+#define REDWOOD_BT_A2DP_CODEC_SBC       1u
+#define REDWOOD_BT_A2DP_CODEC_AAC       2u
+#define REDWOOD_BT_A2DP_CODEC_OTHER     3u
+
+#define REDWOOD_BT_HFP_CODEC_NONE       0u
+#define REDWOOD_BT_HFP_CODEC_CVSD       1u
+#define REDWOOD_BT_HFP_CODEC_MSBC       2u
+
+/* Matches REDWOOD_AUDIO_ROUTE_* values without creating a cross-header dependency. */
+#define REDWOOD_BT_ROUTE_HINT_LOCAL     0u
+#define REDWOOD_BT_ROUTE_HINT_A2DP      2u
+#define REDWOOD_BT_ROUTE_HINT_HFP       3u
+
 /* Snapshot of live Bluetooth A2DP/HFP/LE-Audio transport links for audio routing coordination. */
 struct redwood_bt_audio_link {
 	uint8_t  serving;       /* 1 when QCC2072 is ready & serving bluetoothd */
@@ -338,8 +354,13 @@ struct redwood_bt_audio_link {
 	uint16_t sco_handle;    /* primary active SCO/eSCO handle (REDWOOD_BT_HANDLE_NONE if none) */
 	uint8_t  sco_air_mode;  /* 0=u-law, 1=A-law, 2=CVSD, 3=transparent/mSBC */
 	uint8_t  sco_link_type; /* 0=SCO, 2=eSCO */
+	uint8_t  a2dp_active;   /* 1 when A2DP SBC/AAC media stream is actively flowing */
+	uint8_t  a2dp_codec;    /* REDWOOD_BT_A2DP_CODEC_* */
+	uint8_t  hfp_codec;     /* REDWOOD_BT_HFP_CODEC_* */
+	uint8_t  route_hint;    /* REDWOOD_BT_ROUTE_HINT_* (0=local, 2=A2DP, 3=HFP) */
 	uint32_t acl_tx_pkts;
 	uint32_t acl_rx_pkts;
+	uint32_t a2dp_tx_pkts;
 	uint32_t sco_tx_pkts;
 	uint32_t sco_rx_pkts;
 	uint32_t iso_tx_pkts;

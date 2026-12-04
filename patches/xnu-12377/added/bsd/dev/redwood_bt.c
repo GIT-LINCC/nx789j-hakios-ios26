@@ -1202,6 +1202,114 @@ redwood_bt_h4_tx_step(struct redwood_bt_h4_tx_state *st, const uint8_t *buf, uin
 }
 
 /*
+ * Non-mutating A2DP media frame detector over H4 HCI ACL TX packets:
+ *   HCI ACL (5 B) -> L2CAP header (4 B, dynamic CID >= 0x0040) -> RTP v2 (>= 12 B,
+ *   dynamic PT 96..127) -> AVDTP SBC (syncword 0x9c) or AAC (LATM/ADTS).
+ * Strictly ignores L2CAP signaling/ATT/SMP fixed CIDs (< 0x0040) and ACL
+ * continuation fragments (PB == 0x01) so HID/GATT/SDP never trigger false positives.
+ */
+static bool
+redwood_bt_inspect_acl_audio(const uint8_t *acl, uint32_t len, uint8_t *codec_out)
+{
+	if (codec_out != NULL) {
+		*codec_out = REDWOOD_BT_A2DP_CODEC_NONE;
+	}
+	if (acl == NULL || len < 23u || acl[0] != QCA_HCI_PKT_ACL) {
+		return false;
+	}
+	uint8_t pb_flag = (uint8_t)((acl[2] >> 4) & 0x03u);
+	if (pb_flag != 0x00u && pb_flag != 0x02u) {
+		return false; /* continuation fragment */
+	}
+	uint16_t hci_len = bt_le16(acl + 3u);
+	uint16_t l2cap_len = bt_le16(acl + 5u);
+	uint16_t l2cap_cid = bt_le16(acl + 7u);
+	if (l2cap_cid < 0x0040u || hci_len < 18u || l2cap_len < 14u) {
+		return false;
+	}
+
+	const uint8_t *rtp = acl + 9u;
+	if ((rtp[0] & 0xc0u) != 0x80u) {
+		return false; /* not RTP v2 */
+	}
+	uint8_t pt = (uint8_t)(rtp[1] & 0x7fu);
+	if (pt < 96u) {
+		return false; /* A2DP AVDTP always uses dynamic RTP payload types 96..127 */
+	}
+	uint32_t csrc_cnt = (uint32_t)(rtp[0] & 0x0fu);
+	uint32_t rtp_hdr = 12u + csrc_cnt * 4u;
+	if (9u + rtp_hdr > len) {
+		return false;
+	}
+	if ((rtp[0] & 0x10u) != 0) {
+		if (9u + rtp_hdr + 4u > len) {
+			return false;
+		}
+		uint32_t ext_words = (uint32_t)(((uint32_t)acl[9u + rtp_hdr + 2u] << 8) |
+		    (uint32_t)acl[9u + rtp_hdr + 3u]);
+		if (ext_words > 64u) {
+			return false;
+		}
+		rtp_hdr += 4u + ext_words * 4u;
+	}
+	uint32_t pay_off = 9u + rtp_hdr;
+	if (pay_off + 2u > len) {
+		return false;
+	}
+	uint32_t pay_len = len - pay_off;
+	uint8_t b0 = acl[pay_off];
+	uint8_t b1 = acl[pay_off + 1u];
+
+	/* SBC: 1-byte AVDTP fragmentation/count header + SBC frame syncword 0x9c */
+	if ((b0 & 0x10u) == 0 && ((b0 & 0x0fu) >= 1u || (b0 & 0x80u) != 0) && b1 == 0x9cu) {
+		if (codec_out != NULL) {
+			*codec_out = REDWOOD_BT_A2DP_CODEC_SBC;
+		}
+		return true;
+	}
+	/* AAC: RFC 3016 LATM AudioMuxElement (0x47 / 0x20 common iOS/BT header) or ADTS (0xfffx) */
+	if (pay_len >= 12u &&
+	    (b0 == 0x47u || (b0 == 0xffu && (b1 & 0xf0u) == 0xf0u) || (b0 == 0x20u && pay_len >= 16u))) {
+		if (codec_out != NULL) {
+			*codec_out = REDWOOD_BT_A2DP_CODEC_AAC;
+		}
+		return true;
+	}
+	/* Other dynamic-PT AVDTP media codecs (e.g. vendor AAC framing / LDAC) with large media payload */
+	if (l2cap_len >= 80u && pay_len >= 48u) {
+		if (codec_out != NULL) {
+			*codec_out = REDWOOD_BT_A2DP_CODEC_OTHER;
+		}
+		return true;
+	}
+	return false;
+}
+
+static uint8_t
+redwood_bt_compute_hfp_codec(uint8_t sco_cnt, uint8_t air_mode)
+{
+	if (sco_cnt == 0) {
+		return REDWOOD_BT_HFP_CODEC_NONE;
+	}
+	return (air_mode == 3u) ? REDWOOD_BT_HFP_CODEC_MSBC : REDWOOD_BT_HFP_CODEC_CVSD;
+}
+
+static uint8_t
+redwood_bt_compute_route_hint(uint8_t serving, uint8_t sco_cnt, uint8_t a2dp_active)
+{
+	if (!serving) {
+		return REDWOOD_BT_ROUTE_HINT_LOCAL;
+	}
+	if (sco_cnt > 0) {
+		return REDWOOD_BT_ROUTE_HINT_HFP;
+	}
+	if (a2dp_active != 0) {
+		return REDWOOD_BT_ROUTE_HINT_A2DP;
+	}
+	return REDWOOD_BT_ROUTE_HINT_LOCAL;
+}
+
+/*
  * Non-mutating AD / EIR parser for bounded Stage 3 discovery diagnostics:
  * Extracts sanitized Shortened/Complete Local Name (AD types 0x08/0x09) and
  * first 16-bit Service UUID (AD types 0x02/0x03) or Company ID (AD type 0xff).
@@ -2078,6 +2186,7 @@ static volatile uint32_t g_bt_serving;
 static volatile uint32_t g_bt_kctl_up;
 static volatile uint32_t g_bt_s3_owned;
 static volatile uint64_t g_bt_last_io_at;
+static volatile uint64_t g_bt_a2dp_last_at;
 
 #define BT_H4_RING_CAP          (32u << 10)
 static uint8_t  g_h4_ring[BT_H4_RING_CAP];
@@ -3513,6 +3622,7 @@ bt_h4_ring_reset(void)
 	memset(&g_h4_rx_asm, 0, sizeof(g_h4_rx_asm));
 	memset(&g_h4_tx_state, 0, sizeof(g_h4_tx_state));
 	lck_mtx_unlock(&g_h4_lock);
+	__atomic_store_n(&g_bt_a2dp_last_at, 0ULL, __ATOMIC_RELEASE);
 }
 
 static void
@@ -3630,7 +3740,9 @@ bt_h4_observe_tx_cmd(const uint8_t *cmd, uint32_t len)
 		g_bt.s3_hci_resets++;
 		lck_mtx_lock(&g_h4_lock);
 		redwood_bt_rx_filter_clear_links(&g_h4_rx_filter);
+		g_h4_tx_state.a2dp_codec = REDWOOD_BT_A2DP_CODEC_NONE;
 		lck_mtx_unlock(&g_h4_lock);
+		__atomic_store_n(&g_bt_a2dp_last_at, 0ULL, __ATOMIC_RELEASE);
 		if (g_bt.s3_hci_resets <= 8u) {
 			say("bt: s3 host HCI_Reset (0x0c03) #%u (cleared active ACL/SCO/ISO handles)\n",
 			    g_bt.s3_hci_resets);
@@ -3710,8 +3822,10 @@ bt_h4_dispatch_tx(const uint8_t *p, uint32_t n)
 		uint32_t rem = n - off;
 		uint32_t span = 0;
 		bool is_cmd = false;
+		bool was_cont = false;
 
 		lck_mtx_lock(&g_h4_lock);
+		was_cont = (g_h4_tx_state.rem_bytes > 0);
 		bool stepped = redwood_bt_h4_tx_step(&g_h4_tx_state, cur, rem, &span, &is_cmd);
 		lck_mtx_unlock(&g_h4_lock);
 		if (!stepped || span == 0) {
@@ -3725,6 +3839,15 @@ bt_h4_dispatch_tx(const uint8_t *p, uint32_t n)
 				}
 			}
 		} else {
+			uint8_t a2dp_codec = REDWOOD_BT_A2DP_CODEC_NONE;
+			if (!was_cont && cur[0] == QCA_HCI_PKT_ACL &&
+			    redwood_bt_inspect_acl_audio(cur, span, &a2dp_codec)) {
+				lck_mtx_lock(&g_h4_lock);
+				g_h4_tx_state.a2dp_pkts++;
+				g_h4_tx_state.a2dp_codec = a2dp_codec;
+				lck_mtx_unlock(&g_h4_lock);
+				__atomic_store_n(&g_bt_a2dp_last_at, mach_absolute_time(), __ATOMIC_RELEASE);
+			}
 			if (!bt_h4_send_chip(cur, span)) {
 				all_ok = false;
 			}
@@ -3768,8 +3891,14 @@ redwood_bt_sk_take(uint8_t *p, uint32_t most)
 		p[taken++] = g_h4_ring[g_h4_out++ & (BT_H4_RING_CAP - 1u)];
 	}
 	ref_before = g_h4_rx_filter.refused_cnt;
+	bool clear_a2dp = false;
 	if (taken != 0) {
 		redwood_bt_filter_rx_stream(&g_h4_rx_filter, p, taken);
+		if (g_h4_rx_filter.acl_handle_cnt == 0 &&
+		    g_h4_tx_state.a2dp_codec != REDWOOD_BT_A2DP_CODEC_NONE) {
+			g_h4_tx_state.a2dp_codec = REDWOOD_BT_A2DP_CODEC_NONE;
+			clear_a2dp = true;
+		}
 	}
 	ref_after = g_h4_rx_filter.refused_cnt;
 	if (ref_after != ref_before) {
@@ -3777,6 +3906,9 @@ redwood_bt_sk_take(uint8_t *p, uint32_t most)
 		ref_st = g_h4_rx_filter.last_refused_st;
 	}
 	lck_mtx_unlock(&g_h4_lock);
+	if (clear_a2dp) {
+		__atomic_store_n(&g_bt_a2dp_last_at, 0ULL, __ATOMIC_RELEASE);
+	}
 
 	if (taken != 0) {
 		g_bt.s3_sk_rx_bytes += taken;
@@ -4904,6 +5036,35 @@ sysctl_nx789j_bt_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
 SYSCTL_PROC(_hw, OID_AUTO, nx789j_bt_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     0, 0, sysctl_nx789j_bt_stats, "A", "NX789J QCC2072 BT Stage 2/3 status & telemetry");
 
+static int
+sysctl_nx789j_bt_audio_link SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	struct redwood_bt_audio_link lnk;
+	char buf[224];
+	int len;
+
+	redwood_bt_get_audio_link(&lnk);
+	len = snprintf(buf, sizeof(buf),
+	    "srv=%u acl=%u sco=%u iso=%u a2dp=%u a2dp_codec=%u hfp_codec=%u hint=%u "
+	    "acl_tx=%u sco_tx=%u a2dp_tx=%u",
+	    (unsigned)lnk.serving, (unsigned)lnk.acl_active_cnt,
+	    (unsigned)lnk.sco_active_cnt, (unsigned)lnk.iso_active_cnt,
+	    (unsigned)lnk.a2dp_active, (unsigned)lnk.a2dp_codec,
+	    (unsigned)lnk.hfp_codec, (unsigned)lnk.route_hint,
+	    lnk.acl_tx_pkts, lnk.sco_tx_pkts, lnk.a2dp_tx_pkts);
+	if (len < 0) {
+		len = 0;
+	}
+	if ((size_t)len >= sizeof(buf)) {
+		len = (int)(sizeof(buf) - 1u);
+	}
+	return SYSCTL_OUT(req, buf, (size_t)len + 1u);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_bt_audio_link, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_bt_audio_link, "A", "NX789J BT A2DP/HFP live audio transport snapshot");
+
 /* ========================================================================== */
 /* Lifecycle hooks & Stage 3 transport exports                                */
 /* ========================================================================== */
@@ -4988,12 +5149,21 @@ redwood_bt_sk_is_serving(void)
 void
 redwood_bt_get_audio_link(struct redwood_bt_audio_link *out)
 {
+	uint64_t a2dp_win_ticks = 0;
+	uint64_t last_a2dp;
+	uint64_t now;
+	bool a2dp_live;
+
 	if (out == NULL) {
 		return;
 	}
 	memset(out, 0, sizeof(*out));
 	out->serving = __atomic_load_n(&g_bt_serving, __ATOMIC_ACQUIRE) ? 1u : 0u;
 	out->sco_handle = REDWOOD_BT_HANDLE_NONE;
+	nanoseconds_to_absolutetime(2000000000ULL, &a2dp_win_ticks);
+	last_a2dp = __atomic_load_n(&g_bt_a2dp_last_at, __ATOMIC_ACQUIRE);
+	now = mach_absolute_time();
+
 	lck_mtx_lock(&g_h4_lock);
 	out->acl_active_cnt = g_h4_rx_filter.acl_handle_cnt;
 	out->sco_active_cnt = g_h4_rx_filter.sco_handle_cnt;
@@ -5003,8 +5173,16 @@ redwood_bt_get_audio_link(struct redwood_bt_audio_link *out)
 		out->sco_air_mode = g_h4_rx_filter.sco_air_mode;
 		out->sco_link_type = g_h4_rx_filter.sco_link_type;
 	}
+	a2dp_live = (out->serving != 0 && out->acl_active_cnt > 0 && last_a2dp != 0 &&
+	    now >= last_a2dp && (now - last_a2dp) <= a2dp_win_ticks);
+	out->a2dp_active = a2dp_live ? 1u : 0u;
+	out->a2dp_codec = a2dp_live ? g_h4_tx_state.a2dp_codec : REDWOOD_BT_A2DP_CODEC_NONE;
+	out->hfp_codec = redwood_bt_compute_hfp_codec(out->sco_active_cnt, out->sco_air_mode);
+	out->route_hint = redwood_bt_compute_route_hint(out->serving, out->sco_active_cnt,
+	    out->a2dp_active);
 	out->acl_tx_pkts = g_h4_tx_state.acl_pkts;
 	out->acl_rx_pkts = g_h4_rx_filter.acl_rx_pkts;
+	out->a2dp_tx_pkts = g_h4_tx_state.a2dp_pkts;
 	out->sco_tx_pkts = g_h4_tx_state.sco_pkts;
 	out->sco_rx_pkts = g_h4_rx_filter.sco_rx_pkts;
 	out->iso_tx_pkts = g_h4_tx_state.iso_pkts;
