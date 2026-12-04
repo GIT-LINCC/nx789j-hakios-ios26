@@ -1,0 +1,12 @@
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -114,6 +114,9 @@ bsd/dev/nx789j_spectra_hw.c	standard
+ bsd/dev/nx789j_iris_hw.c	standard
+ bsd/dev/nx789j_iris.c	standard
+ bsd/dev/redwood_usb_data.c	standard
++bsd/dev/redwood_usb_drd.c	standard
++bsd/dev/redwood_xhci.c	standard
++bsd/dev/redwood_nfc.c	standard
+ bsd/dev/redwood_virtio_input.c	standard
+ bsd/dev/redwood_goodix.c	standard
+ bsd/dev/hakios_dada_touch.c	standard

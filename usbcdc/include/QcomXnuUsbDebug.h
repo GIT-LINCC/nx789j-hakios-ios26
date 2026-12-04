@@ -148,6 +148,12 @@ int qcom_usb_data_ready(void);
 uint32_t qcom_usb_data_generation(void);
 void qcom_usb_data_flush_rx(void);
 
+/* Phase U1 DRD coordination: cleanly pause DWC3 device mode while retaining the
+ * qualified SMMU SID 0x40 bypass lease for xHCI host mode, then resume COM6/COM7. */
+int qcom_usb_debug_suspend_for_host(void);
+int qcom_usb_debug_resume_device(void);
+int qcom_usb_debug_is_suspended(void);
+
 #ifdef __cplusplus
 }
 #endif

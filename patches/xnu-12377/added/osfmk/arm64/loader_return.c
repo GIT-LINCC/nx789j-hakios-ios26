@@ -68,6 +68,8 @@ extern void hakios_dada_camera_quiesce(void);
 extern void hakios_nx789j_modem_quiesce(void);
 extern void nx789j_iris_quiesce(void);
 extern void nx789j_spectra_quiesce(void);
+extern void redwood_usb_drd_quiesce(void) __attribute__((weak));
+extern void redwood_nfc_quiesce(void) __attribute__((weak));
 extern void redwood_ufs_quiesce(void);
 extern void redwood_ufs_close(void);
 extern void redwood_var_save_on_return(void);   /* bsd/dev/redwood_ufs.c: the data volume into the flash */
@@ -558,6 +560,12 @@ loader_return(void)
 	hakios_nx789j_modem_quiesce();  /* SM8750 MPSS PAS shutdown if mpss_probe=2/3 was active */
 	nx789j_iris_quiesce();          /* SM8750 Iris VPU v3.5 PAS 9 + GDSC + SMMU quiesce if active */
 	nx789j_spectra_quiesce();       /* SM8750 Spectra Titan 980 dual-ICP PAS 0x21/0x32 + SMMU quiesce if active */
+	if (redwood_usb_drd_quiesce != NULL) {
+		redwood_usb_drd_quiesce();
+	}
+	if (redwood_nfc_quiesce != NULL) {
+		redwood_nfc_quiesce();
+	}
 	/*
 	 * A panic's text is first collected in the panic buffer and only later
 	 * flushed to the console; if the console itself is what failed, that
@@ -610,6 +618,12 @@ loader_return_for(bool poweroff)
 		redwood_adsp_stop();
 		redwood_torch_quiesce();
 		redwood_rm_fan_quiesce();
+		if (redwood_usb_drd_quiesce != NULL) {
+			redwood_usb_drd_quiesce();
+		}
+		if (redwood_nfc_quiesce != NULL) {
+			redwood_nfc_quiesce();
+		}
 		if (poweroff) {
 			/* Blank boot fb & put OLED in 0x28+0x10 before redwood_adreno_stop_for() stops GPU without re-lighting panel. */
 			MiniIOMobileFramebufferPowerOff();

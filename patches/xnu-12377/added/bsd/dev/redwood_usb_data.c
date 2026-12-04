@@ -28,6 +28,8 @@ struct rwusb_status {
 };
 
 extern void qcom_usb_wake_worker(void);
+extern void redwood_usb_drd_init(void) __attribute__((weak));
+extern void redwood_nfc_init(void) __attribute__((weak));
 
 static LCK_GRP_DECLARE(rwusb_lck_grp, "redwood-usb");
 static LCK_MTX_DECLARE(rwusb_lock, &rwusb_lck_grp);
@@ -245,4 +247,10 @@ redwood_usb_data_init(void)
 	}
 	qcom_usb_data_set_callbacks(rwusb_on_io_wakeup, qcom_usb_wake_worker);
 	printf("redwood-usb: /dev/redwood-usb ready (high-speed Port 1 data pipe)\n");
+	if (redwood_usb_drd_init != NULL) {
+		redwood_usb_drd_init();
+	}
+	if (redwood_nfc_init != NULL) {
+		redwood_nfc_init();
+	}
 }
