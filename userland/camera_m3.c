@@ -264,11 +264,19 @@ cam_zsl_ring_push(struct cam_zsl_ring *ring, const struct cam_zsl_meta *meta,
 		sl->uv_cap = uv_need;
 	}
 
-	for (uint32_t r = 0u; r < meta->height; r++) {
-		memcpy(sl->y + (size_t)r * meta->width, y + (size_t)r * y_stride, meta->width);
+	if (y_stride == meta->width) {
+		memcpy(sl->y, y, y_need);
+	} else {
+		for (uint32_t r = 0u; r < meta->height; r++) {
+			memcpy(sl->y + (size_t)r * meta->width, y + (size_t)r * y_stride, meta->width);
+		}
 	}
-	for (uint32_t r = 0u; r < meta->height / 2u; r++) {
-		memcpy(sl->uv + (size_t)r * meta->width, uv + (size_t)r * uv_stride, meta->width);
+	if (uv_stride == meta->width) {
+		memcpy(sl->uv, uv, uv_need);
+	} else {
+		for (uint32_t r = 0u; r < meta->height / 2u; r++) {
+			memcpy(sl->uv + (size_t)r * meta->width, uv + (size_t)r * uv_stride, meta->width);
+		}
 	}
 	sl->meta = *meta;
 	sl->valid = true;
@@ -1633,4 +1641,105 @@ cam_pano_export_nv12(const struct cam_pano_ctx *ctx,
 	*out_w = w;
 	*out_h = h;
 	return true;
+}
+
+/* ============================================================================
+ * 5. Calibrated PM8550 Dual-LED Flash Exposure & White-Balance Solver
+ * ============================================================================ */
+
+void
+cam_flash_solve_main_exposure(double amb_key, double pre_key, float pre_ma, float main_ma,
+    const struct redwood_camera_frame *f, uint32_t cur_lines, uint32_t cur_gain,
+    uint32_t *out_lines, uint32_t *out_gain, uint32_t *out_vts, float *out_led_sens)
+{
+	double white = (f != NULL && f->black < 900u) ? (double)(1023u - f->black) : 959.0;
+	/* Spectra Titan 980 (OV50E40 sensor==1) applies OFE BGTM/LTM tone lift on raw linear input
+	 * targeting 0.078*white (matching isp_ae()); non-Spectra sensors target 0.135*white. */
+	double target_key = ((f != NULL && f->sensor == 1u) ? 0.078 : 0.135) * white;
+	double amb = (isfinite(amb_key) && amb_key > 0.0) ? amb_key : 0.0;
+	double pre = (isfinite(pre_key) && pre_key > 0.0) ? pre_key : 0.0;
+	double delta = (pre > amb) ? (pre - amb) : 0.0;
+	double ma_ratio = (pre_ma > 1.0f && main_ma >= pre_ma) ? ((double)main_ma / (double)pre_ma) : 1.0;
+	double main_led_luma = delta * ma_ratio;
+	double pred_main = amb + main_led_luma;
+	if (pred_main < 1.0) pred_main = 1.0;
+
+	/* True Main-Flash LED light contribution fraction in the main exposure */
+	float led_sens = (float)(main_led_luma / pred_main);
+	led_sens = m3_clampf(led_sens, 0.05f, 1.00f);
+
+	/* Firing a 600 mA Main Flash must never increase exposure/gain above ambient (<= 1.00) */
+	double ev_scale = target_key / pred_main;
+	if (!isfinite(ev_scale) || ev_scale < 0.06) ev_scale = 0.06;
+	if (ev_scale > 1.00) ev_scale = 1.00;
+
+	uint32_t unity = (f != NULL && f->gain_unity > 0u) ? f->gain_unity : 256u;
+	uint32_t gmax = (f != NULL && f->gain_max >= unity) ? f->gain_max : (unity * 16u);
+	uint32_t margin = (f != NULL && f->margin > 0u) ? f->margin : 16u;
+	uint32_t vts_min = (f != NULL && f->frame_lines_min > margin + 8u) ? f->frame_lines_min : 3200u;
+	uint32_t vts_max = (f != NULL && f->frame_lines_max >= vts_min) ? f->frame_lines_max : 65534u;
+	uint32_t max_lines = vts_min > margin ? (vts_min - margin) : 4u;
+
+	double g = (double)(cur_gain >= unity ? cur_gain : unity);
+	double l = (double)(cur_lines >= 4u ? cur_lines : 4u);
+	double total_ev = l * (g / (double)unity) * ev_scale;
+
+	/* Prefer dropping analog gain toward 1.0x first (cleanest SNR), then shortening shutter */
+	double new_l = l;
+	if (new_l > (double)max_lines) new_l = (double)max_lines;
+	double new_g = (total_ev / (new_l > 4.0 ? new_l : 4.0)) * (double)unity;
+	if (new_g < (double)unity) {
+		new_g = (double)unity;
+		new_l = total_ev;
+	} else if (new_g > (double)gmax) {
+		new_g = (double)gmax;
+		new_l = total_ev / ((double)gmax / (double)unity);
+	}
+	if (new_l < 4.0) new_l = 4.0;
+	if (new_l > (double)(vts_max - margin)) new_l = (double)(vts_max - margin);
+
+	uint32_t ql = (uint32_t)(new_l + 0.5);
+	uint32_t qg = (uint32_t)(new_g + 0.5);
+	if (ql < 4u) ql = 4u;
+	if (qg < unity) qg = unity;
+	if (qg > gmax) qg = gmax;
+	uint32_t qv = (ql + margin > vts_min) ? (ql + margin) : vts_min;
+	if (qv > vts_max) qv = vts_max;
+
+	if (out_lines != NULL) *out_lines = ql;
+	if (out_gain != NULL) *out_gain = qg;
+	if (out_vts != NULL) *out_vts = qv;
+	if (out_led_sens != NULL) *out_led_sens = led_sens;
+}
+
+void
+cam_flash_blend_wb(uint32_t sensor, const float amb_wb[3], float led_sens,
+    bool eep_valid, uint32_t eep_awb_rg, uint32_t eep_awb_bg, float out_wb[3])
+{
+	if (out_wb == NULL) return;
+	float ar = (amb_wb != NULL && isfinite(amb_wb[0]) && amb_wb[0] > 0.5f) ? amb_wb[0] : 2.38f;
+	float ab = (amb_wb != NULL && isfinite(amb_wb[2]) && amb_wb[2] > 0.5f) ? amb_wb[2] : 1.80f;
+
+	/* Physical 5000K PM8550 dual-LED flash neutral point for NX789J sensors */
+	float anc_r = ar;
+	float anc_b = ab;
+	if (eep_valid && eep_awb_rg >= 150u && eep_awb_rg <= 950u &&
+	    eep_awb_bg >= 150u && eep_awb_bg <= 950u) {
+		/* Factory 5100K EEPROM OTP: rg/1023, bg/1023; slight 0.94 B-scale matches 5000K dual-LED */
+		anc_r = m3_clampf(1023.0f / (float)eep_awb_rg, 1.50f, 3.00f);
+		anc_b = m3_clampf((1023.0f / (float)eep_awb_bg) * 0.94f, 1.40f, 2.80f);
+	} else if (sensor == 1u) {
+		/* Calibrated OV50E40 5000K anchor (prevents yellow-green cast from low RGB gains) */
+		anc_r = 2.38f;
+		anc_b = 1.95f;
+	} else if (sensor == 3u) {
+		/* Calibrated OV50D40 5000K anchor */
+		anc_r = 2.15f;
+		anc_b = 1.85f;
+	}
+
+	float w = m3_clampf(led_sens * 0.45f, 0.0f, 0.45f);
+	out_wb[0] = ar * (1.0f - w) + anc_r * w;
+	out_wb[1] = 1.0f;
+	out_wb[2] = ab * (1.0f - w) + anc_b * w;
 }

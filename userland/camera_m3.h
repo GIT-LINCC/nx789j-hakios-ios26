@@ -316,6 +316,30 @@ void cam_pano_abort(struct cam_pano_ctx *ctx);
 bool cam_pano_export_nv12(const struct cam_pano_ctx *ctx,
     uint8_t **out_y, uint8_t **out_uv, uint32_t *out_w, uint32_t *out_h);
 
+/* ============================================================================
+ * 5. Calibrated PM8550 Dual-LED Flash Exposure & White-Balance Solver
+ * ============================================================================ */
+
+/*
+ * Photometric Pre-Flash -> Main-Flash exposure solver calibrated to NX789J sensors:
+ *   - Spectra Titan 980 OV50E40 (sensor==1) targets 0.078*white (matching OFE LTM headroom);
+ *     non-Spectra sensors target 0.135*white.
+ *   - Main-Flash ev_scale is strictly capped <= 1.00 (firing a 600 mA flash never raises
+ *     sensor exposure/gain above ambient).
+ *   - Reports true Main-Flash light contribution ratio led_sens = (delta * ma_ratio) / pred_main.
+ */
+void cam_flash_solve_main_exposure(double amb_key, double pre_key, float pre_ma, float main_ma,
+    const struct redwood_camera_frame *f, uint32_t cur_lines, uint32_t cur_gain,
+    uint32_t *out_lines, uint32_t *out_gain, uint32_t *out_vts, float *out_led_sens);
+
+/*
+ * Blend ambient WB toward the sensor's physical 5000K PM8550 dual-LED flash neutral point
+ * (derived from factory EEPROM OTP 1023/awb_rg & 1023/awb_bg when valid, or calibrated
+ * per-sensor anchors: OV50E40 2.38/1.95, OV50D40 2.15/1.85), preventing green/yellow cast.
+ */
+void cam_flash_blend_wb(uint32_t sensor, const float amb_wb[3], float led_sens,
+    bool eep_valid, uint32_t eep_awb_rg, uint32_t eep_awb_bg, float out_wb[3]);
+
 #ifdef __cplusplus
 }
 #endif

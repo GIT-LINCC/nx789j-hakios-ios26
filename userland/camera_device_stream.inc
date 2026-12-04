@@ -797,7 +797,8 @@ deliver_ex(struct stream *s, struct output *out, const struct isp *isp, const st
 		    rigging_switch_on("REDWOOD_ZSL_RING", "/private/var/tmp/redwood_zsl_ring");
 		bool want_pano = s->pano_active ||
 		    rigging_switch_on("REDWOOD_PANO_ACTIVE", "/private/var/tmp/redwood_pano_active");
-		if ((want_zsl || want_pano) && pf != PF_BGRA && out == &s->out[0]) {
+		if ((want_zsl || want_pano) && pf != PF_BGRA && out == &s->out[0] &&
+		    (!want_zsl || (width <= 2560u && height <= 1920u))) {
 			static mach_timebase_info_data_t m3_tb;
 			if (m3_tb.denom == 0) mach_timebase_info(&m3_tb);
 			uint64_t pts_ns = (uint64_t)((double)f->time * (double)m3_tb.numer / (double)m3_tb.denom);
@@ -2194,6 +2195,7 @@ struct flash_meter {
 	double   amb_key;
 	float    amb_wb[3];
 	float    amb_digital;
+	float    amb_drc;
 	uint32_t amb_lines, amb_gain, amb_vts;
 	float    led_sens;
 	uint32_t target_lines, target_gain, target_vts;
@@ -2248,69 +2250,7 @@ flash_strobe_fire(int torch_fd, uint32_t mode, uint32_t ma, uint32_t ms, bool *u
 	return false;
 }
 
-/*
- * Photometric Pre-Flash -> Main-Flash exposure solver:
- *   pred_main_key = amb_key + max(pre_key - amb_key, 0) * (main_ma / pre_ma)
- * Reduces analog gain first (lowest noise), then exposure lines, keeping sensor within valid bounds.
- */
-static void
-flash_compute_main_params(double amb_key, double pre_key, float pre_ma, float main_ma,
-    const struct redwood_camera_frame *f, uint32_t cur_lines, uint32_t cur_gain,
-    uint32_t *out_lines, uint32_t *out_gain, uint32_t *out_vts, float *out_led_sens)
-{
-	double white = (f != NULL && f->black < 900u) ? (double)(1023u - f->black) : 959.0;
-	double target_key = 0.14 * white;
-	double delta = (pre_key > amb_key) ? (pre_key - amb_key) : 0.0;
-	double denom = pre_key > 1.0 ? pre_key : 1.0;
-	float led_sens = (float)(delta / denom);
-	if (led_sens < 0.05f) led_sens = 0.05f;
-	if (led_sens > 1.00f) led_sens = 1.00f;
-
-	double ma_ratio = (pre_ma > 1.0f && main_ma >= pre_ma) ? ((double)main_ma / (double)pre_ma) : 1.0;
-	double pred_main = amb_key + delta * ma_ratio;
-	if (pred_main < 1.0) pred_main = 1.0;
-	double ev_scale = target_key / pred_main;
-	if (ev_scale < 0.06) ev_scale = 0.06;
-	if (ev_scale > 1.50) ev_scale = 1.50;
-
-	uint32_t unity = (f != NULL && f->gain_unity > 0u) ? f->gain_unity : 256u;
-	uint32_t gmax = (f != NULL && f->gain_max >= unity) ? f->gain_max : (unity * 16u);
-	uint32_t margin = (f != NULL && f->margin > 0u) ? f->margin : 16u;
-	uint32_t vts_min = (f != NULL && f->frame_lines_min > margin + 8u) ? f->frame_lines_min : 3200u;
-	uint32_t vts_max = (f != NULL && f->frame_lines_max >= vts_min) ? f->frame_lines_max : 65534u;
-	uint32_t max_lines = vts_min > margin ? (vts_min - margin) : 4u;
-
-	double g = (double)(cur_gain >= unity ? cur_gain : unity);
-	double l = (double)(cur_lines >= 4u ? cur_lines : 4u);
-	double total_ev = l * (g / (double)unity) * ev_scale;
-
-	/* Prefer dropping gain toward 1.0x first (cleanest SNR), then adjusting integration lines */
-	double new_l = l;
-	if (new_l > (double)max_lines) new_l = (double)max_lines;
-	double new_g = (total_ev / (new_l > 4.0 ? new_l : 4.0)) * (double)unity;
-	if (new_g < (double)unity) {
-		new_g = (double)unity;
-		new_l = total_ev;
-	} else if (new_g > (double)gmax) {
-		new_g = (double)gmax;
-		new_l = total_ev / ((double)gmax / (double)unity);
-	}
-	if (new_l < 4.0) new_l = 4.0;
-	if (new_l > (double)(vts_max - margin)) new_l = (double)(vts_max - margin);
-
-	uint32_t ql = (uint32_t)(new_l + 0.5);
-	uint32_t qg = (uint32_t)(new_g + 0.5);
-	if (ql < 4u) ql = 4u;
-	if (qg < unity) qg = unity;
-	if (qg > gmax) qg = gmax;
-	uint32_t qv = (ql + margin > vts_min) ? (ql + margin) : vts_min;
-	if (qv > vts_max) qv = vts_max;
-
-	if (out_lines != NULL) *out_lines = ql;
-	if (out_gain != NULL) *out_gain = qg;
-	if (out_vts != NULL) *out_vts = qv;
-	if (out_led_sens != NULL) *out_led_sens = led_sens;
-}
+/* Main-flash photometric exposure & EEPROM-anchored WB math live in camera_m3.{h,c}. */
 
 static bool
 flash_wait_for_exposure(struct flash_meter *meter, const struct isp *isp, const struct redwood_camera_frame *f)
@@ -3334,6 +3274,7 @@ worker(void *context)
 					flash.amb_key = st.key;
 					memcpy(flash.amb_wb, isp.wb, sizeof(flash.amb_wb));
 					flash.amb_digital = isp.digital;
+					flash.amb_drc = isp.drc;
 					flash.amb_lines = f->exposure_lines;
 					flash.amb_gain = f->gain;
 					flash.amb_vts = f->frame_lines;
@@ -3351,7 +3292,7 @@ worker(void *context)
 				if (++flash.frames <= 2u) {
 					hold_still = true;
 				} else {
-					flash_compute_main_params(flash.amb_key, st.key, 200.0f, 600.0f, f,
+					cam_flash_solve_main_exposure(flash.amb_key, st.key, 200.0f, 600.0f, f,
 					    f->exposure_lines, f->gain,
 					    &flash.target_lines, &flash.target_gain, &flash.target_vts,
 					    &flash.led_sens);
@@ -3362,11 +3303,12 @@ worker(void *context)
 					c.b = flash.target_gain;
 					c.c = flash.target_vts;
 					(void)write(device, &c, sizeof(c));
-					float w_blend = flash.led_sens * 0.55f;
-					isp.wb[0] = isp.wb[0] * (1.0f - w_blend) + 1.65f * w_blend;
-					isp.wb[1] = 1.0f;
-					isp.wb[2] = isp.wb[2] * (1.0f - w_blend) + 1.55f * w_blend;
+					cam_flash_blend_wb(f->sensor, flash.amb_wb, flash.led_sens,
+					    af.eep_loaded, af.eep.awb_rg, af.eep.awb_bg, isp.wb);
 					isp.digital = 1.0f;
+					if (isp.drc > 1.25f) {
+						isp_set_drc_direct(&isp, 1.25f);
+					}
 					isp.flash_on = true;
 					isp.led_sensitivity = flash.led_sens;
 					/* Cool LED during sensor exposure pipeline settle before Main Flash */
@@ -3613,6 +3555,9 @@ worker(void *context)
 						(void)write(device, &c, sizeof(c));
 						memcpy(isp.wb, flash.amb_wb, sizeof(isp.wb));
 						isp.digital = flash.amb_digital;
+						if (flash.amb_drc >= 1.0f) {
+							isp_set_drc_direct(&isp, flash.amb_drc);
+						}
 					}
 				}
 				flash.state = FLASH_ST_IDLE;

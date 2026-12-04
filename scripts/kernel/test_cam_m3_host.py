@@ -505,6 +505,56 @@ test_panorama_fsm(void)
 	printf("[PASS] Suite 6: Gyro-Guided Panorama FSM (L->R, R->L, feather seam<=4, backtrack/fast/tilt/max-pan)\n");
 }
 
+static void
+test_flash_exposure_and_wb(void)
+{
+	/* Case A: Exact IMG_0225 live silicon replay (OV50E40 s1, amb=46.4, pre=60.0, gain=0x378) */
+	struct redwood_camera_frame f;
+	memset(&f, 0, sizeof(f));
+	f.sensor = 1u;
+	f.black = 64u;
+	f.gain_unity = 256u;
+	f.gain_max = 16320u;
+	f.margin = 16u;
+	f.frame_lines_min = 6250u;
+	f.frame_lines_max = 65534u;
+
+	uint32_t ml = 0u, mg = 0u, mv = 0u;
+	float ls = 0.0f;
+	cam_flash_solve_main_exposure(46.4, 60.0, 200.0f, 600.0f, &f, 6234u, 0x378u, &ml, &mg, &mv, &ls);
+	/* Must reduce gain below ambient 0x378 (never boost +50% to 0x534!) */
+	assert(mg < 0x378u && mg >= 0x260u);
+	assert(ml == 6234u && mv == 6250u);
+	/* True main-flash contribution ratio: 40.8 / 87.2 ~= 0.468 */
+	assert(ls > 0.42f && ls < 0.52f);
+
+	/* WB blend with real NX789J OV50E40 EEPROM OTP (425/483 -> 2.407/1.991): zero green/yellow slash */
+	float amb_wb[3] = { 2.38f, 1.0f, 1.69f };
+	float out_wb[3] = { 0 };
+	cam_flash_blend_wb(1u, amb_wb, ls, true, 425u, 483u, out_wb);
+	assert(out_wb[0] >= 2.37f && out_wb[0] <= 2.42f);
+	assert(fabsf(out_wb[1] - 1.0f) < 1e-5f);
+	assert(out_wb[2] >= 1.72f && out_wb[2] <= 1.85f);
+
+	/* Case B: Close-up strong flash (amb=20, pre=300) -> aggressive gain reduction to unity */
+	cam_flash_solve_main_exposure(20.0, 300.0, 200.0f, 600.0f, &f, 6234u, 1024u, &ml, &mg, &mv, &ls);
+	assert(mg == 256u && ml < 6234u && ls > 0.95f);
+
+	/* Case C: Far subject weak flash (amb=40, pre=42) -> ev_scale capped <= 1.00 (never boosts!) */
+	cam_flash_solve_main_exposure(40.0, 42.0, 200.0f, 600.0f, &f, 6234u, 0x300u, &ml, &mg, &mv, &ls);
+	assert(mg <= 0x300u && ml <= 6234u && ls >= 0.05f && ls < 0.25f);
+
+	/* Case D: Non-Spectra UW (sensor=3) fallback WB without EEPROM */
+	f.sensor = 3u;
+	cam_flash_solve_main_exposure(30.0, 120.0, 200.0f, 600.0f, &f, 3900u, 1024u, &ml, &mg, &mv, &ls);
+	assert(mg < 1024u && ls > 0.85f);
+	float uw_amb[3] = { 2.05f, 1.0f, 1.70f };
+	cam_flash_blend_wb(3u, uw_amb, ls, false, 0u, 0u, out_wb);
+	assert(out_wb[0] > 2.05f && out_wb[0] <= 2.15f && out_wb[2] > 1.70f && out_wb[2] <= 1.85f);
+
+	printf("[PASS] Suite 7: Calibrated PM8550 Flash Exposure & EEPROM-Anchored WB Solver (IMG_0225 replay clean)\n");
+}
+
 int main(int argc, char **argv)
 {
 	const char *tmp_dir = (argc > 1) ? argv[1] : "/tmp";
@@ -513,7 +563,8 @@ int main(int argc, char **argv)
 	test_seamless_zoom_controller();
 	test_dng_14_all_sensors(tmp_dir);
 	test_panorama_fsm();
-	printf("[ALL PASS] NX789J Camera Phase M3 Host ASan+LSan+UBSan Suite (6/6 suites clean)\n");
+	test_flash_exposure_and_wb();
+	printf("[ALL PASS] NX789J Camera Phase M3 Host ASan+LSan+UBSan Suite (7/7 suites clean)\n");
 	return 0;
 }
 '''
