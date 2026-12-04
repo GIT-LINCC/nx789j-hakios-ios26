@@ -644,6 +644,119 @@ main(void)
 }
 '''
 
+C_SUITE_5_HEAD = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "nx789j_cam_tables.h"
+
+#define NX_DW9784_MAX_VBI_STEPS 8u
+'''
+
+C_SUITE_5_TAIL = r'''
+int
+main(void)
+{
+	printf("=== NX789J OV50E40 mode=4060 (60fps+2PD) Short-VBI & Dynamic-VTS Guard (Suite 5, ASan+UBSan) ===\n");
+
+	/* 5A. OV50E40 mode 2 @ 60.00 fps (cur_vts=3128, height=3072, line_ns=5328 => vbi=298us) */
+	uint32_t vbi_us = 0u, eof_w = 0u, eof_s = 0u, ro_us = 0u, poll_us = 0u, vcm_b = 0u;
+	nx_live_compute_vbi_timing(3128u, 3072u, 5328u, 60000u, 4u,
+	    &vbi_us, &eof_w, &eof_s, &ro_us, &poll_us, &vcm_b);
+	assert(vbi_us == 298u);
+	assert(eof_w == 149u && eof_w < vbi_us);
+	assert(eof_s == 25u && (eof_w / eof_s) >= 5u);
+	assert(ro_us == 16466u && ro_us > 16367u && ro_us < 16666u);
+	assert(poll_us == 50u);
+	assert(vcm_b == 1u);
+	printf("  [PASS] 5A: mode 2 60fps short-VBI (vbi=%uus eof_wait=%uus/%uus ro=%uus poll=%uus vcm=%u)\n",
+	    vbi_us, eof_w, eof_s, ro_us, poll_us, vcm_b);
+
+	/* 5B. OV50E40 mode 2 dynamically stretched to 30.00 fps in dim light (cur_vts=6250) */
+	nx_live_compute_vbi_timing(6250u, 3072u, 5328u, 60000u, 4u,
+	    &vbi_us, &eof_w, &eof_s, &ro_us, &poll_us, &vcm_b);
+	assert(vbi_us == 16932u);
+	assert(eof_w == 3000u && eof_s == 100u);
+	assert(ro_us == 17367u);
+	assert(poll_us == 150u);
+	assert(vcm_b == 4u);
+	printf("  [PASS] 5B: mode 2 dim-light 30fps dynamic VTS (vbi=%uus vcm=%u)\n", vbi_us, vcm_b);
+
+	/* 5C. OV50E40 mode 4 (120fps) & mode 7 (240fps) VBI safety */
+	nx_live_compute_vbi_timing(2636u, 2160u, 3160u, 120050u, 2u,
+	    &vbi_us, &eof_w, &eof_s, &ro_us, &poll_us, &vcm_b);
+	assert(vbi_us == 1504u && eof_w == 752u && eof_w < vbi_us && eof_s == 100u && poll_us == 80u && vcm_b == 2u);
+	assert(ro_us < 8329u);
+	nx_live_compute_vbi_timing(1318u, 1080u, 3161u, 240000u, 1u,
+	    &vbi_us, &eof_w, &eof_s, &ro_us, &poll_us, &vcm_b);
+	assert(vbi_us == 752u && eof_w == 376u && eof_w < vbi_us && eof_s == 25u && poll_us == 50u && vcm_b == 1u);
+	assert(ro_us < 4166u);
+	printf("  [PASS] 5C: mode 4 (120fps) & mode 7 (240fps) VBI timing bounds verified\n");
+
+	/* 5D. Tear-free OV50E40 dynamic 30fps -> 60fps -> 30fps VTS transition state machine */
+	uint32_t rv = 3128u, re = 1565u, defer = 99u;
+	nx_live_guard_ov50e40_exp_vts(6234u, 65534u, &rv, &re, &defer);
+	assert(re == 1564u && (re & 1u) == 0u);
+	assert(rv == 6238u && rv >= 6234u + 4u && (rv & 1u) == 0u);
+	assert(defer == 3128u);
+	/* Next frame: written_exp is now 1564u, deferred target 3128u lands cleanly in 1 frame */
+	uint32_t rv2 = defer, re2 = re, defer2 = 99u;
+	nx_live_guard_ov50e40_exp_vts(re, 65534u, &rv2, &re2, &defer2);
+	assert(rv2 == 3128u && re2 == 1564u && defer2 == 0u);
+	/* Reverse 60fps -> 30fps: immediate single-frame stretch */
+	uint32_t rv3 = 6250u, re3 = 6234u, defer3 = 99u;
+	nx_live_guard_ov50e40_exp_vts(1564u, 65534u, &rv3, &re3, &defer3);
+	assert(rv3 == 6250u && re3 == 6234u && defer3 == 0u);
+	/* Near-boundary guard: written_exp=3126 -> req_vts=3128 clamped to 3130 + defer 3128 */
+	uint32_t rv4 = 3128u, re4 = 1500u, defer4 = 99u;
+	nx_live_guard_ov50e40_exp_vts(3126u, 65534u, &rv4, &re4, &defer4);
+	assert(rv4 == 3130u && defer4 == 3128u);
+	printf("  [PASS] 5D: OV50E40 30fps<->60fps dynamic VTS tear-free 2-frame step-down verified\n");
+
+	/* 5E. Stock nx_ov50e40_mode2[350] vs mode1[352] C-PHY/PLL/2PD parity & verify probe */
+	uint16_t probe_reg = 0u;
+	uint8_t probe_val = 0u;
+	assert(nx_reg16_pick_verify_probe(nx_ov50e40_mode2,
+	    (unsigned)(sizeof(nx_ov50e40_mode2) / sizeof(nx_ov50e40_mode2[0])),
+	    &probe_reg, &probe_val));
+	assert(probe_reg == 0x380fu && probe_val == 0x38u);
+	/* Verify all differing register addresses between mode1 and mode2 are strictly within the 7 stock timing/standby regs */
+	uint8_t m1_map[65536];
+	uint8_t m2_map[65536];
+	uint8_t m1_has[65536];
+	uint8_t m2_has[65536];
+	memset(m1_has, 0, sizeof(m1_has));
+	memset(m2_has, 0, sizeof(m2_has));
+	for (size_t i = 0; i < sizeof(nx_ov50e40_mode1) / sizeof(nx_ov50e40_mode1[0]); i++) {
+		m1_map[nx_ov50e40_mode1[i].reg] = nx_ov50e40_mode1[i].val;
+		m1_has[nx_ov50e40_mode1[i].reg] = 1u;
+	}
+	for (size_t i = 0; i < sizeof(nx_ov50e40_mode2) / sizeof(nx_ov50e40_mode2[0]); i++) {
+		m2_map[nx_ov50e40_mode2[i].reg] = nx_ov50e40_mode2[i].val;
+		m2_has[nx_ov50e40_mode2[i].reg] = 1u;
+	}
+	unsigned diff_cnt = 0u;
+	for (uint32_t r = 0u; r < 65536u; r++) {
+		if (m1_has[r] != m2_has[r] || (m1_has[r] && m1_map[r] != m2_map[r])) {
+			bool allowed = (r == 0x0100u || r == 0x376cu || r == 0x383fu ||
+			    r == 0x380eu || r == 0x380fu || r == 0x3501u || r == 0x3502u);
+			assert(allowed);
+			diff_cnt++;
+		}
+	}
+	assert(diff_cnt == 7u);
+	printf("  [PASS] 5E: nx_ov50e40_mode2 probe=0x%04x:0x%02x, exact 7-reg delta vs mode1 (100%% C-PHY/PLL/2PD parity)\n",
+	    probe_reg, probe_val);
+
+	printf("CAM_VIDEO_SLOMO_SUITE_5_PASS\n");
+	return 0;
+}
+'''
+
 
 def check_static_hygiene(repo: Path) -> None:
     print("=== Static & Hygiene Audit (Phase V1 + V2) ===")
@@ -685,10 +798,11 @@ def check_static_hygiene(repo: Path) -> None:
         hits = re.findall(r"\b(?:float|double)\b", no_str)
         assert not hits, f"Kernel FP keyword in {rel}: {hits}"
 
-    # Verify P0 #1 titan_top_gdsc coordinator untouched
+    # Verify P0 #1 titan_top_gdsc coordinator untouched & mode=4060 short-VBI/VTS guards present
     cam_c = (repo / "patches/xnu-12377/added/bsd/dev/hakios_dada_camera.c").read_text(encoding="utf-8")
     for sym in ("hakios_camcc_top_get", "hakios_camcc_top_put", "hakios_camcc_quiesce_release_lockless",
-                "nx_spec_wide_720p240", "nx_live_vcm_apply_ois_mode_locked", "REDWOOD_CAMERA_OIS_MODE"):
+                "nx_spec_wide_720p240", "nx_spec_wide_4k60", "nx_live_vcm_apply_ois_mode_locked",
+                "REDWOOD_CAMERA_OIS_MODE", "nx_live_compute_vbi_timing", "nx_live_guard_ov50e40_exp_vts"):
         assert sym in cam_c, f"Missing symbol {sym} in hakios_dada_camera.c"
 
     # Verify Audio A/V latency constants
@@ -768,6 +882,28 @@ def main() -> int:
         ]
         subprocess.run(cmd4, check=True)
         subprocess.run([str(s4_bin)], check=True)
+
+        # Extract real kernel VBI timing, OV50E40 VTS guard, and reg16 probe helpers from hakios_dada_camera.c (Suite 5)
+        cam_txt = (bsd_dev / "hakios_dada_camera.c").read_text(encoding="utf-8")
+        p0 = cam_txt.index("static bool\nnx_reg16_pick_verify_probe(")
+        p1 = cam_txt.index("\nstatic bool\nnx_live_write_reg16_table(", p0)
+        probe_slice = cam_txt[p0:p1]
+        v0 = cam_txt.index("static void\nnx_live_compute_vbi_timing(")
+        v1 = cam_txt.index("\nstatic void\nnx_live_capture_one_locked(", v0)
+        vbi_slice = cam_txt[v0:v1]
+
+        s5_c = td_path / "suite_5.c"
+        s5_bin = td_path / "suite_5"
+        s5_c.write_text(C_SUITE_5_HEAD + "\n" + probe_slice + "\n" + vbi_slice + "\n" + C_SUITE_5_TAIL, encoding="utf-8")
+        cmd5 = [
+            cc, "-std=c11", "-O2", "-g",
+            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+            f"-I{td_path}", f"-I{bsd_root}", f"-I{bsd_dev}", f"-I{bsd_sys}",
+            str(s5_c), "-o", str(s5_bin),
+        ]
+        subprocess.run(cmd5, check=True)
+        subprocess.run([str(s5_bin)], check=True)
 
     print("ALL_CAM_VIDEO_SLOMO_HOST_TESTS_PASS")
     return 0

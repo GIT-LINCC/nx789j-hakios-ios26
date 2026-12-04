@@ -9122,6 +9122,89 @@ fail:
 	return err;
 }
 
+/*
+ * Pure-integer VBI timing solver for all sensor modes (incl. OV50E40 mode 2 4096x3072@60.00fps + 2PD
+ * where active readout is 16.367 ms and VBI is only 298 us = 56 lines * 5.328 us).
+ * Guarantees EOF drain wait & SOF-fallback readout padding NEVER cross the next frame's SOF
+ * (preventing cross-SOF FIFO double-push -> fifo=1 EIO) and caps synchronous VCM I2C steps during
+ * short VBI (<1 ms) so 60fps streaming never misses BUF_DONE.
+ */
+static void
+nx_live_compute_vbi_timing(uint32_t cur_vts, uint32_t height, uint32_t line_ns, uint32_t fps_milli,
+    uint32_t sp_vbi_vcm_steps, uint32_t *vbi_us_out, uint32_t *eof_wait_us_out, uint32_t *eof_step_us_out,
+    uint32_t *readout_us_out, uint32_t *poll_us_out, uint32_t *vcm_budget_out)
+{
+	uint32_t vbi_lines = (cur_vts > height) ? (cur_vts - height) : 0u;
+	uint32_t vbi_us = (uint32_t)(((uint64_t)vbi_lines * (uint64_t)line_ns) / 1000ULL);
+	uint32_t eof_wait_us = vbi_us / 2u;
+	if (eof_wait_us < 50u) {
+		eof_wait_us = 50u;
+	}
+	if (eof_wait_us > 3000u) {
+		eof_wait_us = 3000u;
+	}
+	uint32_t eof_step_us = (eof_wait_us < 400u) ? 25u : 100u;
+	uint32_t readout_pad_us = vbi_us / 3u;
+	if (readout_pad_us < 40u) {
+		readout_pad_us = 40u;
+	}
+	if (readout_pad_us > 1000u) {
+		readout_pad_us = 1000u;
+	}
+	uint32_t readout_us = (uint32_t)(((uint64_t)height * (uint64_t)line_ns) / 1000ULL) + readout_pad_us;
+	if (readout_us < 2500u) {
+		readout_us = 2500u;
+	}
+	if (readout_us > 25000u) {
+		readout_us = 25000u;
+	}
+	uint32_t poll_us = (vbi_us < 800u || fps_milli >= 200000u) ? 50u :
+	    (fps_milli >= 100000u ? 80u : (fps_milli >= 60000u ? 150u : 500u));
+	uint32_t vcm_budget = (vbi_us < 1000u) ? 1u :
+	    (sp_vbi_vcm_steps ? sp_vbi_vcm_steps : NX_DW9784_MAX_VBI_STEPS);
+
+	if (vbi_us_out != NULL) *vbi_us_out = vbi_us;
+	if (eof_wait_us_out != NULL) *eof_wait_us_out = eof_wait_us;
+	if (eof_step_us_out != NULL) *eof_step_us_out = eof_step_us;
+	if (readout_us_out != NULL) *readout_us_out = readout_us;
+	if (poll_us_out != NULL) *poll_us_out = poll_us;
+	if (vcm_budget_out != NULL) *vcm_budget_out = vcm_budget;
+}
+
+/*
+ * Stock com.zte.sensor.ov50e40_aston.so FLL anti-tearing & even-line exposure guard for dynamic
+ * 60fps (vts=3128) <-> 30fps (vts=6250) transitions:
+ *   - Even-aligns exposure >= 4 lines.
+ *   - Ensures programmed VTS stays >= max(written_exp, req_exp) + 4 lines so dropping VTS from
+ *     30fps back to 60fps never truncates the still-integrating previous frame; returns the target
+ *     VTS in *defer_vts_out so the caller automatically finishes stepping down on the very next frame.
+ */
+static void
+nx_live_guard_ov50e40_exp_vts(uint32_t written_exp, uint32_t fll_max,
+    uint32_t *req_vts_io, uint32_t *req_exp_io, uint32_t *defer_vts_out)
+{
+	uint32_t exp = (*req_exp_io) & ~1u;
+	if (exp < 4u) {
+		exp = 4u;
+	}
+	uint32_t vts = (*req_vts_io) & ~1u;
+	uint32_t max_exp = (written_exp > exp) ? written_exp : exp;
+	uint32_t min_vts = (max_exp + 5u) & ~1u;
+	if (min_vts > fll_max) {
+		min_vts = fll_max & ~1u;
+	}
+	uint32_t defer = 0u;
+	if (vts < min_vts) {
+		defer = vts;
+		vts = min_vts;
+	}
+	*req_exp_io = exp;
+	*req_vts_io = vts;
+	if (defer_vts_out != NULL) {
+		*defer_vts_out = defer;
+	}
+}
+
 static void
 nx_live_capture_one_locked(void)
 {
@@ -9192,16 +9275,10 @@ nx_live_capture_one_locked(void)
 		if (have_req &&
 		    (req_vts != nx_live_written_vts || req_exp != nx_live_written_exp ||
 		     req_gain != nx_live_written_gain)) {
+			uint32_t defer_vts = 0u;
 			if (sp->sensor == 1u) {
-				/* Phase N4: stock com.zte.sensor.ov50e40_aston.so@0x6850..0x68c4 FLL anti-tearing
-				 * guard & even-line exposure alignment (prevents internal timing drop/tear). */
-				req_exp &= ~1u;
-				if (req_exp < 4u) {
-					req_exp = 4u;
-				}
-				if (req_vts >= nx_live_written_exp && (req_vts - nx_live_written_exp) < 4u) {
-					req_vts = nx_live_written_exp + 4u;
-				}
+				nx_live_guard_ov50e40_exp_vts(nx_live_written_exp, sp->fll_max,
+				    &req_vts, &req_exp, &defer_vts);
 			}
 			if (!nx_live_sensor_apply_exp(sp, &nx_live_bus, req_vts, req_exp, req_gain, true)) {
 				say("live: %s group-hold exposure I2C FAILED (vts=%u exp=%u gain=%#x)\n",
@@ -9219,12 +9296,25 @@ nx_live_capture_one_locked(void)
 			nx_live_staged_exp = req_exp;
 			nx_live_staged_gain = req_gain;
 			nx_live_staged_valid = true;
+			if (defer_vts != 0u && defer_vts != req_vts) {
+				lck_mtx_lock(&nx_live_exp_lock);
+				if (!nx_live_req_pending) {
+					nx_live_req_vts = defer_vts;
+					nx_live_req_exp = req_exp;
+					nx_live_req_gain = req_gain;
+					nx_live_req_pending = true;
+				}
+				lck_mtx_unlock(&nx_live_exp_lock);
+			}
 		}
 		if (have_ois) {
 			(void)nx_live_vcm_apply_ois_mode_locked(req_ois);
 		}
 		if (have_focus && nx_live_vcm_ok && req_focus != nx_live_vcm_pos) {
+			uint32_t cur_vts_vcm = nx_live_active_vts ? nx_live_active_vts : sp->init_vts;
 			uint32_t vbi_budget = sp->vbi_vcm_steps ? sp->vbi_vcm_steps : NX_DW9784_MAX_VBI_STEPS;
+			nx_live_compute_vbi_timing(cur_vts_vcm, sp->height, sp->line_ns, sp->fps_milli,
+			    sp->vbi_vcm_steps, NULL, NULL, NULL, NULL, NULL, &vbi_budget);
 			if (nx_live_vcm_walk_budget_locked(req_focus, vbi_budget)) {
 				nx_live_staged_focus = nx_live_vcm_pos;
 				nx_live_staged_focus_valid = true;
@@ -9246,23 +9336,9 @@ nx_live_capture_one_locked(void)
 	uint32_t acc_top = 0u, acc_rx = 0u, acc_rdi = 0u;
 	uint32_t soft_rec_cnt = 0u;
 	uint32_t cur_vts = nx_live_active_vts ? nx_live_active_vts : sp->init_vts;
-	uint32_t vbi_lines = (cur_vts > sp->height) ? (cur_vts - sp->height) : 0u;
-	uint32_t vbi_us = (uint32_t)(((uint64_t)vbi_lines * sp->line_ns) / 1000ULL);
-	uint32_t eof_wait_us = (vbi_us >= 800u) ? (vbi_us / 2u) : 400u;
-	if (eof_wait_us > 3000u) {
-		eof_wait_us = 3000u;
-	}
-	uint32_t readout_pad_us = (vbi_us >= 900u) ? (vbi_us / 3u) : 300u;
-	if (readout_pad_us > 1000u) {
-		readout_pad_us = 1000u;
-	}
-	uint32_t readout_us = (uint32_t)(((uint64_t)sp->height * sp->line_ns) / 1000ULL) + readout_pad_us;
-	if (readout_us < 2500u) {
-		readout_us = 2500u;
-	}
-	if (readout_us > 25000u) {
-		readout_us = 25000u;
-	}
+	uint32_t eof_wait_us = 0u, eof_step_us = 100u, readout_us = 0u, poll_us = 500u;
+	nx_live_compute_vbi_timing(cur_vts, sp->height, sp->line_ns, sp->fps_milli, sp->vbi_vcm_steps,
+	    NULL, &eof_wait_us, &eof_step_us, &readout_us, &poll_us, NULL);
 	uint64_t deadline = 0;
 	int err = ETIMEDOUT;
 	uint32_t frame_ms = (uint32_t)(((uint64_t)cur_vts * (uint64_t)sp->line_ns) / 1000000ULL);
@@ -9436,13 +9512,13 @@ nx_live_capture_one_locked(void)
 			if (rearm_cnt < 4u && sof >= 1u && (sof - last_rearm_sof) >= 2u &&
 			    (rdi_irq & S3_CSID_RDI0_IRQ_EOF) != 0u) {
 				/* Wait up to min(3 ms, VBI/2) for AXI writeback drain without ever crossing
-				 * the next frame's SOF (at 120fps VBI is only 1.5ms: crossing SOF pops our
-				 * FIFO entry into active DMA so re-arming would double-push -> fifo=1 EIO). */
+				 * the next frame's SOF (at 60fps mode 2 VBI is only 298 us: crossing SOF pops
+				 * our FIFO entry into active DMA so re-arming would double-push -> fifo=1 EIO). */
 				bool buf_done_late = false;
 				bool sof_crossed = false;
-				unsigned wait_steps = eof_wait_us / 100u;
+				unsigned wait_steps = eof_wait_us / eof_step_us;
 				for (unsigned w = 0u; w < wait_steps; w++) {
-					s3_spin_us(100u);
+					s3_spin_us(eof_step_us);
 					if ((rd(s3_csid_va + S3_CSID_BUF_DONE_IRQ_STATUS) &
 					    S3_CSID_BUF_DONE_RDI0) != 0u) {
 						buf_done_late = true;
@@ -9504,7 +9580,7 @@ nx_live_capture_one_locked(void)
 				}
 			}
 		}
-		us(sp->fps_milli >= 200000u ? 50u : (sp->fps_milli >= 100000u ? 80u : (sp->fps_milli >= 60000u ? 150u : 500u)));
+		us(poll_us);
 	}
 
 	nx_live_cap.top_irq = acc_top;
