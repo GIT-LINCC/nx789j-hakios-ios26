@@ -52,7 +52,9 @@ extern "C" {
 #define HAKIOS_IPA_IMEM_PHYS            0x14683000ULL
 #define HAKIOS_IPA_IMEM_IOVA            0x14683000u
 #define HAKIOS_IPA_IMEM_SIZE            0x00002000u
+#define HAKIOS_IPA_Q6_SMEM_ITEM         497u
 #define HAKIOS_IPA_Q6_SMEM_SIZE         0x0000D800u
+#define HAKIOS_IPA_Q6_PERIPH_STATS_SIZE 0x00000800u
 #define HAKIOS_IPA_Q6_FNR_START_IDX     128u
 #define HAKIOS_IPA_Q6_FNR_IDX_CNT       68u
 #define HAKIOS_IPA_Q6_FNR_END_IDX       (HAKIOS_IPA_Q6_FNR_START_IDX + HAKIOS_IPA_Q6_FNR_IDX_CNT - 1u)
@@ -104,6 +106,18 @@ extern "C" {
 #define HAKIOS_IPA_REG_DST_RSRC_GRP_67(t)       (0x060Cu + 0x20u * (t))
 #define HAKIOS_IPA_REG_AGGR_FORCE_CLOSE(n)      (0x06B0u + 0x04u * (n))
 
+/* IPA v5.5 hardware statistics base & mask registers (global FNR bases + per-EE masks) */
+#define HAKIOS_IPA_REG_STAT_QUOTA_BASE(n)       (0x06D0u + 0x04u * (n))
+#define HAKIOS_IPA_REG_STAT_TETHERING_BASE(n)   (0x06E0u + 0x04u * (n))
+#define HAKIOS_IPA_REG_STAT_DROP_CNT_BASE(n)    (0x06F0u + 0x04u * (n))
+#define HAKIOS_IPA_REG_STAT_FILTER_IPV4_BASE    0x0700u
+#define HAKIOS_IPA_REG_STAT_FILTER_IPV6_BASE    0x0704u
+#define HAKIOS_IPA_REG_STAT_ROUTER_IPV4_BASE    0x0708u
+#define HAKIOS_IPA_REG_STAT_ROUTER_IPV6_BASE    0x070Cu
+#define HAKIOS_IPA_REG_STAT_QUOTA_MASK_EE(e, k)     (0x0710u + 0x08u * (e) + 0x04u * (k))
+#define HAKIOS_IPA_REG_STAT_TETHERING_MASK_EE(e, k) (0x0750u + 0x08u * (e) + 0x04u * (k))
+#define HAKIOS_IPA_REG_STAT_DROP_CNT_MASK_EE(e, k)  (0x0790u + 0x08u * (e) + 0x04u * (k))
+
 #define HAKIOS_IPA_REG_ENDP_INIT_CFG(ep)        (0x1008u + 0x80u * (ep))
 #define HAKIOS_IPA_REG_ENDP_INIT_NAT(ep)        (0x100Cu + 0x80u * (ep))
 #define HAKIOS_IPA_REG_ENDP_INIT_HDR(ep)        (0x1010u + 0x80u * (ep))
@@ -136,7 +150,9 @@ extern "C" {
 #define HAKIOS_GSI_QOS_EMPTY_LVL_THR(n)         (((uint32_t)(n) & 0xFFu) << 16)
 #define HAKIOS_GSI_QOS_DB_IN_BYTES              (1u << 24)
 
-/* AP EE = 0 interrupt registers (0xC000 + 0x1000 * EE) */
+/* Per-EE interrupt registers (0xC000 + 0x1000 * EE; AP EE = 0, Modem EE = 1) */
+#define HAKIOS_IPA_REG_IRQ_STTS_EE(ee)          (0xC008u + 0x1000u * (ee))
+#define HAKIOS_IPA_REG_IRQ_EN_EE(ee)            (0xC00Cu + 0x1000u * (ee))
 #define HAKIOS_IPA_REG_IRQ_STTS                 0xC008u
 #define HAKIOS_IPA_REG_IRQ_EN                   0xC00Cu
 #define HAKIOS_IPA_REG_IRQ_CLR                  0xC010u
@@ -153,13 +169,19 @@ extern "C" {
 #define HAKIOS_IPA_IRQ_BIT_TX_ERR               (1u << 11)
 #define HAKIOS_IPA_IRQ_BIT_PROC_ERR             (1u << 13)
 #define HAKIOS_IPA_IRQ_BIT_TX_SUSPEND           (1u << 14)
+#define HAKIOS_IPA_IRQ_BIT_TX_HOLB_DROP         (1u << 15)
 #define HAKIOS_IPA_IRQ_BIT_GSI_EE               (1u << 23)
+#define HAKIOS_IPA_IRQ_BIT_ERR_NON_FATAL        (1u << 30)
+#define HAKIOS_IPA_IRQ_BIT_ERR_FATAL            (1u << 31)
+/* Exclude benign poll-mode GSI_EE (BIT 23); monitor true HW error & fatal bits */
 #define HAKIOS_IPA_IRQ_ERR_MASK                 (HAKIOS_IPA_IRQ_BIT_BAD_SNOC | \
                                                  HAKIOS_IPA_IRQ_BIT_RX_ERR | \
                                                  HAKIOS_IPA_IRQ_BIT_DEAGGR_ERR | \
                                                  HAKIOS_IPA_IRQ_BIT_TX_ERR | \
                                                  HAKIOS_IPA_IRQ_BIT_PROC_ERR | \
-                                                 HAKIOS_IPA_IRQ_BIT_GSI_EE)
+                                                 HAKIOS_IPA_IRQ_BIT_TX_HOLB_DROP | \
+                                                 HAKIOS_IPA_IRQ_BIT_ERR_NON_FATAL | \
+                                                 HAKIOS_IPA_IRQ_BIT_ERR_FATAL)
 
 /* ---- GSI v5.0 / v5.5 Register Offsets (relative to gsi 0x03E04000, EE stride 0x12000) ------- */
 
@@ -167,7 +189,9 @@ extern "C" {
 #define HAKIOS_GSI_EE_OFF(ee)                   ((ee) * HAKIOS_GSI_EE_STRIDE)
 
 #define HAKIOS_GSI_REG_INTER_EE_CH_IRQ_MSK      0x0C01Cu
+#define HAKIOS_GSI_REG_INTER_EE_CH_IRQ_CLR      0x0C020u
 #define HAKIOS_GSI_REG_INTER_EE_EV_IRQ_MSK      0x0C028u
+#define HAKIOS_GSI_REG_INTER_EE_EV_IRQ_CLR      0x0C02Cu
 
 #define HAKIOS_GSI_REG_CH_CNTXT_0(c)            (0x14000u + 0x80u * (c))
 #define HAKIOS_GSI_REG_CH_CNTXT_1(c)            (0x14004u + 0x80u * (c))
@@ -308,6 +332,7 @@ extern "C" {
 #define HAKIOS_QMI_IPA_MSG_INSTALL_FLTR         0x0023u
 #define HAKIOS_QMI_IPA_MSG_FLTR_INSTALLED       0x0024u
 #define HAKIOS_QMI_IPA_MSG_CONFIG               0x0027u
+#define HAKIOS_QMI_IPA_MSG_INSTALL_FLTR_EX      0x002Cu
 #define HAKIOS_QMI_IPA_MSG_DRV_INIT_COMPLETE    0x0035u
 #define HAKIOS_QMI_IPA_PLATFORM_ANDROID         3u
 
@@ -431,6 +456,9 @@ struct hakios_ipa_stats {
 	uint32_t qmi_init_rsp_rx;
 	uint32_t qmi_drv_done_rx;
 	uint32_t qmi_init_ind_tx;
+	uint32_t qmi_fltr_req_rx;
+	uint32_t ul_flt_v4_cnt;
+	uint32_t ul_flt_v6_cnt;
 	uint32_t imm_cmds_ok;
 	uint32_t imm_cmds_err;
 	uint32_t gsi_irqs;
@@ -453,7 +481,9 @@ struct hakios_ipa_stats {
 
 int      hakios_ipa_init(const struct hakios_ipa_ops *ops, void *ops_ctx);
 void     hakios_ipa_reset_for_test(void);
+int      hakios_ipa_set_q6_smem(void *va, uint64_t pa, uint32_t size);
 int      hakios_ipa_hw_start(void);
+void     hakios_ipa_dump_fault_regs(const char *tag);
 void     hakios_ipa_on_smp2p_clock_query(bool asserted);
 void     hakios_ipa_on_smp2p_ready(void);
 void     hakios_ipa_on_mpss_qmi_server(uint32_t node, uint32_t port, bool online);

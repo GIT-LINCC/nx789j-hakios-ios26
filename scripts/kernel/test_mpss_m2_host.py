@@ -844,6 +844,8 @@ test_m4_ipa_integration_guards(void)
 	assert(gfmt.dl_max_dgram == 32U && gfmt.dl_max_size == 8192U && gfmt.ul_max_dgram == 16U &&
 	    gfmt.ul_max_size == 4096U && gfmt.dl_min_pad == 4U && gfmt.flow_ctrl == 1U);
 	assert(mpss_m4_wda_fmt_usable(&gfmt, 8192U, &qv) && qv == 1U);
+	gfmt.dl_max_size = 63U;
+	assert(!mpss_m4_wda_fmt_usable(&gfmt, 8192U, &qv)); /* below MTU (e.g. MPSS 1/63) -> must send WDA_SET */
 	gfmt.dl_max_size = 16384U;
 	assert(!mpss_m4_wda_fmt_usable(&gfmt, 8192U, &qv)); /* exceeds RX buf -> must send WDA_SET */
 	gfmt.dl_max_size = 8192U; gfmt.ul_agg = 9U; gfmt.dl_agg = 9U;

@@ -1569,7 +1569,7 @@ struct mpss_l2_summary {
 	uint32_t shutdown_retries;
 	int32_t  shutdown_core_rc;
 	int32_t  shutdown_dtb_rc;
-	char     crash_reason[96];
+	char     crash_reason[256];
 };
 
 static struct mpss_l2_summary l2_stats = {
@@ -1581,7 +1581,7 @@ static struct mpss_l2_summary l2_stats = {
 static int
 sysctl_nx789j_mpss_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
 {
-	char buf[768];
+	char buf[1024];
 	struct mpss_l2_summary s;
 
 	lck_mtx_lock(&modem_l1_lock);
@@ -3603,7 +3603,8 @@ mpss_l2_run(const struct hakios_soc_facts *soc, uint32_t mode)
 	struct mpss_probe_ctx *ctx = NULL;
 	int32_t ready_ms = -1;
 	bool fatal = false;
-	char crash_buf[96] = { 0 };
+	static char crash_buf[256];
+	crash_buf[0] = '\0';
 
 	(void)PE_parse_boot_argn("mpss_probe_timeout", &timeout_s, sizeof(timeout_s));
 	if (timeout_s < MPSS_L2_MIN_TIMEOUT_S) {
@@ -7492,7 +7493,8 @@ mpss_m4_wda_fmt_usable(const struct mpss_m4_wda_fmt *f, uint32_t max_rx_buf,
 	if (f == NULL || !f->valid || f->llp != QMI_WDA_LINK_RAW_IP) {
 		return false;
 	}
-	if (f->ul_agg != f->dl_agg || f->dl_max_size == 0U || f->dl_max_size > max_rx_buf) {
+	if (f->ul_agg != f->dl_agg ||
+	    f->dl_max_size < 1500U || f->dl_max_size > max_rx_buf) {
 		return false;
 	}
 	if (!mpss_m4_wda_agg_to_qmap(f->ul_agg, f->dl_agg, &qv)) {
@@ -7856,7 +7858,7 @@ struct mpss_m1_summary {
 	uint32_t servreg_ind;
 	uint32_t servreg_ack;
 	uint32_t servreg_state;
-	char     crash_reason[96];
+	char     crash_reason[256];
 };
 
 static struct mpss_m1_summary m1_stats = {
@@ -7892,7 +7894,7 @@ static int
 sysctl_nx789j_mpss_m1(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
     struct sysctl_req *req)
 {
-	char buf[896];
+	char buf[1024];
 	struct mpss_m1_summary s;
 	uint64_t up_s = 0ULL;
 
@@ -10134,7 +10136,8 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 	vm_offset_t smem_va = 0, tcsr_va = 0, ipcc_va = 0;
 	struct mpss_m1_ctx *ctx = NULL;
 	char part[16] = { 0 };
-	char crash_buf[96] = { 0 };
+	static char crash_buf[256];
+	crash_buf[0] = '\0';
 	bool efs_ready = false, rmtfs_assigned = false, rails_voted = false, dsm_assigned = false;
 	bool adsp_ssctl_used = false;
 	uint32_t smp2p_out_off = 0U;
@@ -10536,6 +10539,40 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 			ipa_ops.log_fn = m1_ipa_log;
 			int irc = hakios_ipa_init(&ipa_ops, ctx);
 			if (irc == 0) {
+				uint32_t q6_smem_sz = 0U;
+				uint32_t q6_smem_off = mpss_smem_find_item((const volatile uint8_t *)smem_va, smem_sz,
+				    HAKIOS_IPA_Q6_SMEM_ITEM, &q6_smem_sz);
+				if (q6_smem_off == 0U) {
+					uint32_t cl = 0U, psz = 0U;
+					uint32_t part_off = smem_find_partition_ro((const volatile uint8_t *)smem_va,
+					    smem_sz, SMEM_HOST_APPS, SMEM_HOST_MPSS, &cl, &psz);
+					if (part_off != 0U && mpss_smem_alloc_item((volatile uint8_t *)smem_va,
+					    smem_sz, tcsr_va, part_off, HAKIOS_IPA_Q6_SMEM_ITEM,
+					    HAKIOS_IPA_Q6_SMEM_SIZE)) {
+						q6_smem_off = mpss_smem_find_item((const volatile uint8_t *)smem_va,
+						    smem_sz, HAKIOS_IPA_Q6_SMEM_ITEM, &q6_smem_sz);
+						if (q6_smem_off != 0U && q6_smem_off + q6_smem_sz <= smem_sz) {
+							for (uint32_t a = 0U; a + 4U <= q6_smem_sz; a += 4U) {
+								smem_wr32((volatile uint8_t *)smem_va, smem_sz,
+								    q6_smem_off + a, 0U);
+							}
+							dsb_sy();
+						}
+					}
+				}
+				if (q6_smem_off != 0U && q6_smem_sz >= HAKIOS_IPA_Q6_PERIPH_STATS_SIZE &&
+				    q6_smem_off + q6_smem_sz <= smem_sz) {
+					int src = hakios_ipa_set_q6_smem(
+					    (void *)((uintptr_t)smem_va + (uintptr_t)q6_smem_off),
+					    smem_pa + (uint64_t)q6_smem_off, q6_smem_sz);
+					say("mpss-ipa:  Q6 SMEM item %u ready (off=0x%x pa=0x%llx sz=0x%x rc=%d)\n",
+					    HAKIOS_IPA_Q6_SMEM_ITEM, q6_smem_off,
+					    (unsigned long long)(smem_pa + (uint64_t)q6_smem_off),
+					    q6_smem_sz, src);
+				} else {
+					say("mpss-ipa:  Q6 SMEM item %u alloc/lookup unavailable (off=0x%x sz=0x%x)\n",
+					    HAKIOS_IPA_Q6_SMEM_ITEM, q6_smem_off, q6_smem_sz);
+				}
 				irc = hakios_ipa_hw_start();
 			}
 			if (irc == 0) {
@@ -10615,6 +10652,9 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 				mpss_read_crash_reason((const volatile uint8_t *)smem_va, smem_sz, crash_buf, sizeof(crash_buf));
 				say("mpss-m1:   MPSS FATAL during boot #%u: \"%s\"\n",
 				    attempt, crash_buf[0] ? crash_buf : "(empty)");
+				if (ctx->ipa_hw_started) {
+					hakios_ipa_dump_fault_regs("boot_fatal");
+				}
 				goto attempt_teardown;
 			}
 			if ((cur_state & SMP2P_BIT_READY) != 0U) {
@@ -10636,6 +10676,9 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 			mpss_read_crash_reason((const volatile uint8_t *)smem_va, smem_sz, crash_buf, sizeof(crash_buf));
 			say("mpss-m1:   boot #%u MPSS READY timeout (crash=\"%s\")\n",
 			    attempt, crash_buf[0] ? crash_buf : "(none)");
+			if (ctx->ipa_hw_started) {
+				hakios_ipa_dump_fault_regs("ready_timeout");
+			}
 			goto attempt_teardown;
 		}
 
@@ -10915,6 +10958,9 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 								say("mpss-m1:   MPSS FATAL during resident run (+%llu ms): \"%s\"\n",
 								    (unsigned long long)(now - t_sess),
 								    crash_buf[0] ? crash_buf : "(empty)");
+								if (ctx->ipa_hw_started) {
+									hakios_ipa_dump_fault_regs("resident_fatal");
+								}
 								break;
 							}
 							if ((sv & SMP2P_BIT_HANDOVER) != 0U && proxy_held != 0U) {
@@ -10956,6 +11002,9 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 				mpss_read_crash_reason((const volatile uint8_t *)smem_va, smem_sz, crash_buf, sizeof(crash_buf));
 				say("mpss-m1:   GLINK broken -> triggering SSR teardown (crash=\"%s\")\n",
 				    crash_buf[0] ? crash_buf : "(none)");
+				if (ctx->ipa_hw_started) {
+					hakios_ipa_dump_fault_regs("glink_broken");
+				}
 			}
 
 			/* Cleanly stop active standalone IPA smoke PDN & close DPM port before closing GLINK */
