@@ -271,7 +271,10 @@ for sym in \
   _isp_apply_night_enhance_nv12 \
   _isp_apply_portrait_bokeh_nv12 \
   _spg4_effective_noise_iso \
+  _spg4_mfnr_noise_iso \
   _spg4_verify_ds4_warp_residual \
+  _cam3ad_client_step_3a_full \
+  _cam3ad_lsc_init_ov50e40_ofe_hw \
   _cam_dng_validate_buffer \
   _cam_flash_solve_main_exposure \
   _cam_flash_blend_wb \
@@ -288,8 +291,9 @@ for sym in \
 done
 strings "$BIN_OUT/libredwood-torch26.dylib" | grep -q "t156-v53-front-fov1x-v2"
 strings "$BIN_OUT/libredwood-torch26.dylib" | grep -q "pend=%u"
+strings "$BIN_OUT/libredwood-torch26.dylib" | grep -q "ofe_hw"
 ! strings "$BIN_OUT/libredwood-torch26.dylib" | grep -qi "annibale"
-echo "  [3/12] libredwood-torch26.dylib (9-TU arm64e M3+V3+N4+t156 21/21 syms) OK ($(stat -c%s "$BIN_OUT/libredwood-torch26.dylib") B)"
+echo "  [3/12] libredwood-torch26.dylib (9-TU arm64e M3+V3+N4+v11 24/24 syms) OK ($(stat -c%s "$BIN_OUT/libredwood-torch26.dylib") B)"
 
 # 2.4 4-TU arm64e iris_enc_test (Iris HFR L5.2)
 xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=17.0 \
