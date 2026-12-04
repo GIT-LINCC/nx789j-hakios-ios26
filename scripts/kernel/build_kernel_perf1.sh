@@ -426,9 +426,29 @@ if [ -f "$SYNC/scripts/kernel/build_ath12k_nx789j.sh" ]; then
   ATH12K_FP="$(sha256sum "$SYNC/scripts/kernel/build_ath12k_nx789j.sh" | awk '{print $1}')"
   ATH12K_STAMP="$PERF_ATH12K_DIR/.ath12k.sha256"
   if [ "$CLEAN" -eq 1 ] || [ ! -s "$PERF_ATH12K_OBJ" ] || [ "$(cat "$ATH12K_STAMP" 2>/dev/null || true)" != "$ATH12K_FP" ]; then
-    echo "=== [1c/7] Building isolated ath12k.o in $PERF_ATH12K_DIR ==="
-    ATH12K_WORK="$PERF_ATH12K_DIR" bash "$SYNC/scripts/kernel/build_ath12k_nx789j.sh"
-    printf '%s\n' "$ATH12K_FP" > "$ATH12K_STAMP"
+    ATH12K_ORIG_FOUND=""
+    for cand in \
+      "${ATH12K_ORIG:-}" \
+      "$RO_BASE/repo/base/xnu-deps/build/ath12k" \
+      "/root/hakios-nx789j-wifi-v16/base/xnu-deps/build/ath12k"; do
+      if [ -n "$cand" ] && [ -d "$cand/obj" ]; then
+        ATH12K_ORIG_FOUND="$cand"
+        break
+      fi
+    done
+    if [ -n "$ATH12K_ORIG_FOUND" ]; then
+      echo "=== [1c/7] Building isolated ath12k.o in $PERF_ATH12K_DIR (orig=$ATH12K_ORIG_FOUND) ==="
+      ATH12K_ORIG="$ATH12K_ORIG_FOUND" ATH12K_WORK="$PERF_ATH12K_DIR" bash "$SYNC/scripts/kernel/build_ath12k_nx789j.sh"
+      printf '%s\n' "$ATH12K_FP" > "$ATH12K_STAMP"
+    elif [ -s "/root/hakios-nx789j-wifi-v16/work/out/ath12k.o" ]; then
+      echo "=== [1c/7] Copying verified RO v16 ath12k.o into $PERF_ATH12K_OBJ ==="
+      mkdir -p "$PERF_ATH12K_DIR/out"
+      cp -f "/root/hakios-nx789j-wifi-v16/work/out/ath12k.o" "$PERF_ATH12K_OBJ"
+      printf '%s\n' "$ATH12K_FP" > "$ATH12K_STAMP"
+    else
+      echo "ERROR: Cannot find ATH12K_ORIG or prebuilt v16 ath12k.o" >&2
+      exit 1
+    fi
   else
     echo "=== [1c/7] Reusing isolated $PERF_ATH12K_OBJ (fingerprint matches) ==="
   fi
