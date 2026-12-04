@@ -365,6 +365,7 @@ struct ipa_driver_ctx {
 	bool     modem_init_sent;
 	bool     modem_init_acked;
 	bool     modem_init_pending;
+	bool     modem_init_skip_uc;
 	bool     modem_drv_complete;
 	bool     init_complete_ind_sent;
 	uint16_t qmi_txn_seq;
@@ -2555,7 +2556,13 @@ ipa_try_finish_handshake(void)
 	if (!g_ipa.modem_init_acked) {
 		return;
 	}
-	if (g_ipa.modem_init_pending && !g_ipa.modem_drv_complete) {
+	/*
+	 * Stock SM8750 ipam.ko (ipa3_q6_clnt_svc_arrive @ 0x910e8..0x912ac):
+	 * On SSR bootup (TLV 0x18 is_ssr_bootup / skip_uc=1), uC is already resident so MPSS
+	 * skips uC reload and never sends 0x0035 DRV_INIT_COMPLETE even though 0x0021 RSP
+	 * still carries pending=1. Only wait for 0x0035 on cold boot (skip_uc=0).
+	 */
+	if (g_ipa.modem_init_pending && !g_ipa.modem_drv_complete && !g_ipa.modem_init_skip_uc) {
 		return;
 	}
 	if (!g_ipa.wan_chans_up) {
@@ -2669,6 +2676,7 @@ ipa_try_send_init_modem_driver(void)
 	    HAKIOS_QMI_CTRL_REQ, txn, HAKIOS_QMI_IPA_MSG_INIT_MODEM_DRV, body, pos);
 	if (qrc == 0) {
 		g_ipa.modem_init_sent = true;
+		g_ipa.modem_init_skip_uc = (skip_uc != 0u);
 		g_ipa.stats.qmi_init_req_tx++;
 		g_ipa.state = HAKIOS_IPA_STATE_HANDSHAKE_SENT;
 	}
@@ -4620,6 +4628,7 @@ hakios_ipa_quiesce(bool full_shutdown)
 	g_ipa.modem_init_sent = false;
 	g_ipa.modem_init_acked = false;
 	g_ipa.modem_init_pending = false;
+	g_ipa.modem_init_skip_uc = false;
 	g_ipa.modem_drv_complete = false;
 	g_ipa.init_complete_ind_sent = false;
 	g_ipa.smp2p_ready = false;

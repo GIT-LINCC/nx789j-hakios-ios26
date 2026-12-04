@@ -1681,7 +1681,12 @@ test_full_lifecycle_and_data_plane(void)
 	hakios_ipa_on_smp2p_clock_query(true);
 	assert(e->smp2p_clk_valid && e->smp2p_clk_en);
 
-	/* Re-handshake with pending=0 (no smp2p_ready needed; TLV 0x18 skip_uc_load MUST be 1 after SSR!) */
+	/*
+	 * Re-handshake after SSR matching real SM8750 MPSS live silicon:
+	 * TLV 0x18 (is_ssr_bootup / skip_uc=1) MUST be sent, MPSS replies 0x0021 RSP with
+	 * pending=1 and NEVER sends 0x0035 DRV_INIT_COMPLETE -> AP MUST immediately start
+	 * WAN channels, send 0x0022 INIT_COMPLETE_IND, and reach DATA_READY!
+	 */
 	e->qmi_tx_cnt = 0u;
 	qlen = build_qmi_msg(qbuf, HAKIOS_QMI_CTRL_REQ, 33u, HAKIOS_QMI_IPA_MSG_IND_REG, ind_reg_tlvs, 4u);
 	assert(hakios_ipa_on_qmi_msg(0u, 99u, qbuf, qlen) == 0);
@@ -1701,14 +1706,23 @@ test_full_lifecycle_and_data_plane(void)
 		}
 		assert(found_skip_uc);
 	}
-	uint8_t rsp21_now[11] = {
+	uint8_t rsp21_ssr_pending[11] = {
 		0x02u, 0x04u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
-		0x12u, 0x01u, 0x00u, 0x00u
+		0x12u, 0x01u, 0x00u, 0x01u
 	};
-	qlen = build_qmi_msg(qbuf, HAKIOS_QMI_CTRL_RSP, e->qmi_tx[1].txn_id, HAKIOS_QMI_IPA_MSG_INIT_MODEM_DRV, rsp21_now, sizeof(rsp21_now));
+	qlen = build_qmi_msg(qbuf, HAKIOS_QMI_CTRL_RSP, e->qmi_tx[1].txn_id,
+	    HAKIOS_QMI_IPA_MSG_INIT_MODEM_DRV, rsp21_ssr_pending, sizeof(rsp21_ssr_pending));
 	assert(hakios_ipa_on_qmi_msg(0u, 37u, qbuf, qlen) == 0);
+	/* Must have started WAN, sent 0x0022 INIT_COMPLETE_IND, and entered DATA_READY without 0x0035! */
+	assert(e->qmi_tx_cnt == 3u && e->qmi_tx[2].msg_id == HAKIOS_QMI_IPA_MSG_INIT_COMPLETE_IND);
 	hakios_ipa_get_stats(&st);
 	assert(st.state == HAKIOS_IPA_STATE_DATA_READY);
+	/* If a late 0x0035 ever arrives after SSR, ACK cleanly without duplicating 0x0022 */
+	uint8_t drv_done_late[4] = { 0x01u, 0x01u, 0x00u, 0x01u };
+	qlen = build_qmi_msg(qbuf, HAKIOS_QMI_CTRL_REQ, 44u,
+	    HAKIOS_QMI_IPA_MSG_DRV_INIT_COMPLETE, drv_done_late, sizeof(drv_done_late));
+	assert(hakios_ipa_on_qmi_msg(0u, 99u, qbuf, qlen) == 0);
+	assert(e->qmi_tx_cnt == 4u && e->qmi_tx[3].msg_id == HAKIOS_QMI_IPA_MSG_DRV_INIT_COMPLETE);
 	assert(hakios_ipa_data_send(1u, pkt4, sizeof(pkt4)) == 0);
 	hakios_ipa_handle_gsi_irq();
 
@@ -1721,7 +1735,7 @@ test_full_lifecycle_and_data_plane(void)
 	assert(e->smmu_regs[IPA_SMMU_SMR(0) >> 2] == ((1u << 31) | 0x1400u)); /* other device untouched */
 	assert(e->dma_allocs > 0u && e->dma_allocs == e->dma_frees);
 	assert(e->smmu_lock_depth == 0);
-	printf("  [PASS] Suite H: MPSS SSR recovery, pending=0 handshake & full teardown (allocs==frees==%u)\n", e->dma_allocs);
+	printf("  [PASS] Suite H: MPSS SSR recovery, skip_uc=1+pending=1 handshake & full teardown (allocs==frees==%u)\n", e->dma_allocs);
 }
 
 static void
