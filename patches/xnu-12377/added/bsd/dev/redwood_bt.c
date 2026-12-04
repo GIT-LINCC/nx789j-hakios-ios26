@@ -861,6 +861,20 @@ redwood_bt_derive_fallback_bdaddr(const struct redwood_bt_edl_version *ver, uint
 }
 
 /*
+ * Deterministic early MAC for Stage 1 RedwoodBTStart() before Wi-Fi stage 6 +
+ * QCC2072 power-on completes (~15-25 s). Matches redwood_bt_derive_fallback_bdaddr()
+ * on Peach 2.0 (02:78:9e:f2:ab:69) so iOS 26 bluetoothd passes FindLocalMacAddress
+ * on its very first boot launch (0 exit(0) / 0 launchd 60 s throttle). If QCC2072
+ * later reports a non-placeholder factory OTP BD_ADDR, bt_stage3_on_ready() updates
+ * the IOKit property via RedwoodBTSetAddress().
+ */
+static void
+redwood_bt_early_bdaddr(uint8_t out_disp[6])
+{
+	redwood_bt_derive_fallback_bdaddr(NULL, out_disp);
+}
+
+/*
  * Stage 3 Broadcom/Apple VSC & iOS 26 bluetoothd HCI compatibility shim:
  *   - Intercepts all Broadcom/Apple OGF 0x3f vendor commands (0xFC00..0xFFFF)
  *     so they are NEVER mis-interpreted as Qualcomm QCA vendor commands.
@@ -1236,6 +1250,58 @@ redwood_bt_parse_ad_summary(const uint8_t *ad, uint32_t ad_len,
 	}
 }
 
+static void
+bt_handle_list_add(uint16_t *list, uint8_t *cnt, uint8_t cap, uint16_t handle)
+{
+	if (list == NULL || cnt == NULL) {
+		return;
+	}
+	for (uint8_t i = 0; i < *cnt && i < cap; i++) {
+		if (list[i] == handle) {
+			return;
+		}
+	}
+	if (*cnt < cap) {
+		list[(*cnt)++] = handle;
+	}
+}
+
+static bool
+bt_handle_list_remove(uint16_t *list, uint8_t *cnt, uint8_t cap, uint16_t handle)
+{
+	if (list == NULL || cnt == NULL) {
+		return false;
+	}
+	uint8_t n = *cnt < cap ? *cnt : cap;
+	for (uint8_t i = 0; i < n; i++) {
+		if (list[i] == handle) {
+			for (uint8_t j = i; j + 1u < n; j++) {
+				list[j] = list[j + 1u];
+			}
+			*cnt = (uint8_t)(n - 1u);
+			list[*cnt] = 0;
+			return true;
+		}
+	}
+	return false;
+}
+
+static void
+redwood_bt_rx_filter_clear_links(struct redwood_bt_rx_filter_state *st)
+{
+	if (st == NULL) {
+		return;
+	}
+	memset(st->acl_handles, 0, sizeof(st->acl_handles));
+	st->acl_handle_cnt = 0;
+	memset(st->sco_handles, 0, sizeof(st->sco_handles));
+	st->sco_handle_cnt = 0;
+	st->sco_air_mode = 0;
+	st->sco_link_type = 0;
+	memset(st->iso_handles, 0, sizeof(st->iso_handles));
+	st->iso_handle_cnt = 0;
+}
+
 /*
  * Stateful H4-frame-aware RX stream filter (safe across arbitrary chunk splits):
  *   1. Patches Read Local Supported Commands (0x1002) Command Complete payload
@@ -1244,7 +1310,8 @@ redwood_bt_parse_ad_summary(const uint8_t *ad, uint32_t ad_len,
  *   2. Tracks exact H4 frame boundaries (EVT 0x04, ACL 0x02, SCO 0x03, ISO 0x05)
  *      so payload bytes in ACL/SCO/ISO frames never desync event telemetry, and
  *      observes refused HCI commands, LE Advertising Reports (0x3e/0x02,0x0d),
- *      and Classic Inquiry Results (0x02/0x22/0x2f) with ZERO payload mutation.
+ *      Classic Inquiry Results (0x02/0x22/0x2f), and live ACL/SCO/ISO link handles
+ *      (0x03/0x05/0x2c/0x3e:0x01,0x0a,0x19) with ZERO payload mutation.
  */
 static void
 redwood_bt_filter_rx_stream(struct redwood_bt_rx_filter_state *st, uint8_t *buf, uint32_t len)
@@ -1360,20 +1427,68 @@ redwood_bt_filter_rx_stream(struct redwood_bt_rx_filter_state *st, uint8_t *buf,
 					st->last_refused_op = (uint16_t)((uint16_t)st->evt_hdr[2] |
 					    ((uint16_t)st->evt_hdr[3] << 8));
 					st->last_refused_st = st->evt_hdr[0];
-				} else if (st->evt_code == QCA_HCI_EVT_LE_META && st->evt_plen >= 1u &&
-				    (st->evt_hdr[0] == QCA_HCI_LE_SUB_ADV_REPORT ||
-				     st->evt_hdr[0] == QCA_HCI_LE_SUB_EXT_ADV_REPORT)) {
-					st->le_adv_evts++;
-					if (st->evt_hdr[0] == QCA_HCI_LE_SUB_ADV_REPORT && st->evt_plen >= 12u) {
-						int8_t rssi = (int8_t)st->evt_last;
-						if (rssi >= -127 && rssi <= 20) {
-							st->last_adv_rssi = rssi;
-							if (!st->has_adv_rssi || rssi > st->best_adv_rssi) {
-								st->best_adv_rssi = rssi;
-								st->has_adv_rssi = true;
+				} else if (st->evt_code == QCA_HCI_EVT_LE_META && st->evt_plen >= 1u) {
+					uint8_t sub = st->evt_hdr[0];
+					if (sub == QCA_HCI_LE_SUB_ADV_REPORT || sub == QCA_HCI_LE_SUB_EXT_ADV_REPORT) {
+						st->le_adv_evts++;
+						if (sub == QCA_HCI_LE_SUB_ADV_REPORT && st->evt_plen >= 12u) {
+							int8_t rssi = (int8_t)st->evt_last;
+							if (rssi >= -127 && rssi <= 20) {
+								st->last_adv_rssi = rssi;
+								if (!st->has_adv_rssi || rssi > st->best_adv_rssi) {
+									st->best_adv_rssi = rssi;
+									st->has_adv_rssi = true;
+								}
 							}
 						}
+					} else if ((sub == QCA_HCI_LE_SUB_CONN_COMPLETE ||
+					    sub == QCA_HCI_LE_SUB_ENH_CONN_COMP) &&
+					    st->evt_plen >= 4u && st->evt_hdr[1] == 0x00u) {
+						uint16_t h = (uint16_t)(bt_le16(st->evt_hdr + 2u) & 0x0fffu);
+						bt_handle_list_add(st->acl_handles, &st->acl_handle_cnt,
+						    REDWOOD_BT_MAX_ACL_HANDLES, h);
+						st->conn_comp_evts++;
+					} else if (sub == QCA_HCI_LE_SUB_CIS_ESTABLISHED &&
+					    st->evt_plen >= 4u && st->evt_hdr[1] == 0x00u) {
+						uint16_t h = (uint16_t)(bt_le16(st->evt_hdr + 2u) & 0x0fffu);
+						bt_handle_list_add(st->iso_handles, &st->iso_handle_cnt,
+						    REDWOOD_BT_MAX_ISO_HANDLES, h);
 					}
+				} else if (st->evt_code == QCA_HCI_EVT_CONN_COMPLETE &&
+				    st->evt_plen >= 11u && st->evt_hdr[0] == 0x00u) {
+					uint16_t h = (uint16_t)(bt_le16(st->evt_hdr + 1u) & 0x0fffu);
+					uint8_t ltype = st->evt_hdr[9];
+					if (ltype == 0x00u) {
+						bt_handle_list_add(st->sco_handles, &st->sco_handle_cnt,
+						    REDWOOD_BT_MAX_SCO_HANDLES, h);
+						st->sco_link_type = 0u;
+						st->sync_conn_evts++;
+					} else {
+						bt_handle_list_add(st->acl_handles, &st->acl_handle_cnt,
+						    REDWOOD_BT_MAX_ACL_HANDLES, h);
+						st->conn_comp_evts++;
+					}
+				} else if (st->evt_code == QCA_HCI_EVT_SYNC_CONN_COMPLETE &&
+				    st->evt_plen >= 17u && st->evt_hdr[0] == 0x00u) {
+					uint16_t h = (uint16_t)(bt_le16(st->evt_hdr + 1u) & 0x0fffu);
+					bt_handle_list_add(st->sco_handles, &st->sco_handle_cnt,
+					    REDWOOD_BT_MAX_SCO_HANDLES, h);
+					st->sco_link_type = st->evt_hdr[9];
+					st->sco_air_mode = st->evt_hdr[16];
+					st->sync_conn_evts++;
+				} else if (st->evt_code == QCA_HCI_EVT_DISCONN_COMPLETE &&
+				    st->evt_plen >= 4u && st->evt_hdr[0] == 0x00u) {
+					uint16_t h = (uint16_t)(bt_le16(st->evt_hdr + 1u) & 0x0fffu);
+					(void)bt_handle_list_remove(st->acl_handles, &st->acl_handle_cnt,
+					    REDWOOD_BT_MAX_ACL_HANDLES, h);
+					if (bt_handle_list_remove(st->sco_handles, &st->sco_handle_cnt,
+					    REDWOOD_BT_MAX_SCO_HANDLES, h) && st->sco_handle_cnt == 0) {
+						st->sco_air_mode = 0;
+						st->sco_link_type = 0;
+					}
+					(void)bt_handle_list_remove(st->iso_handles, &st->iso_handle_cnt,
+					    REDWOOD_BT_MAX_ISO_HANDLES, h);
+					st->disconn_evts++;
 				} else if (st->evt_code == QCA_HCI_EVT_INQ_RESULT ||
 				    st->evt_code == QCA_HCI_EVT_INQ_RSSI ||
 				    st->evt_code == QCA_HCI_EVT_EXT_INQ_RESULT) {
@@ -2059,6 +2174,11 @@ static struct {
 	uint32_t                       s3_inq_cmds;
 	uint8_t                        s3_scan_en_mode;
 	uint32_t                       s3_h4_dropped;
+	uint32_t                       s3_hci_resets;
+	uint32_t                       s3_hid_policy_cmds;
+	uint32_t                       s3_audio_cmds;
+	uint32_t                       s3_tx_not_ready;
+	uint32_t                       s3_kctl_waits;
 } g_bt;
 
 static uint8_t  g_rx_buf[BT_RX_BUF_CAP];
@@ -3506,12 +3626,32 @@ bt_h4_observe_tx_cmd(const uint8_t *cmd, uint32_t len)
 		nm[n] = '\0';
 		name_logged++;
 		say("bt: s3 Write_Local_Name (0x0c13): \"%s\"\n", nm);
-	} else if ((op == QCA_HCI_OP_CREATE_CONN || op == QCA_HCI_OP_DISCONNECT ||
-	    op == QCA_HCI_OP_SETUP_SYNC_CONN || op == QCA_HCI_OP_ENH_SETUP_SYNC ||
+	} else if (op == QCA_HCI_OP_RESET) {
+		g_bt.s3_hci_resets++;
+		lck_mtx_lock(&g_h4_lock);
+		redwood_bt_rx_filter_clear_links(&g_h4_rx_filter);
+		lck_mtx_unlock(&g_h4_lock);
+		if (g_bt.s3_hci_resets <= 8u) {
+			say("bt: s3 host HCI_Reset (0x0c03) #%u (cleared active ACL/SCO/ISO handles)\n",
+			    g_bt.s3_hci_resets);
+		}
+	} else if (op == QCA_HCI_OP_SNIFF_MODE || op == QCA_HCI_OP_WR_LINK_POLICY ||
+	    op == QCA_HCI_OP_WR_DEF_LINK_POLICY) {
+		g_bt.s3_hid_policy_cmds++;
+	} else if (op == QCA_HCI_OP_CREATE_CONN || op == QCA_HCI_OP_DISCONNECT ||
+	    op == QCA_HCI_OP_SETUP_SYNC_CONN || op == QCA_HCI_OP_ACCEPT_SYNC_CONN ||
+	    op == QCA_HCI_OP_ENH_SETUP_SYNC || op == QCA_HCI_OP_ENH_ACCEPT_SYNC ||
 	    op == QCA_HCI_OP_WR_SCO_FLOW_CTL || op == QCA_HCI_OP_LE_CREATE_CONN ||
-	    op == QCA_HCI_OP_LE_EXT_CREATE_CONN) && conn_logged < 16u) {
-		conn_logged++;
-		say("bt: s3 conn/audio HCI cmd %#06x (plen=%u)\n", (unsigned)op, (unsigned)plen);
+	    op == QCA_HCI_OP_LE_EXT_CREATE_CONN || op == QCA_HCI_OP_LE_CREATE_CIS) {
+		if (op == QCA_HCI_OP_SETUP_SYNC_CONN || op == QCA_HCI_OP_ACCEPT_SYNC_CONN ||
+		    op == QCA_HCI_OP_ENH_SETUP_SYNC || op == QCA_HCI_OP_ENH_ACCEPT_SYNC ||
+		    op == QCA_HCI_OP_WR_SCO_FLOW_CTL || op == QCA_HCI_OP_LE_CREATE_CIS) {
+			g_bt.s3_audio_cmds++;
+		}
+		if (conn_logged < 16u) {
+			conn_logged++;
+			say("bt: s3 conn/audio HCI cmd %#06x (plen=%u)\n", (unsigned)op, (unsigned)plen);
+		}
 	}
 }
 
@@ -3521,7 +3661,11 @@ bt_h4_send_chip(const uint8_t *p, uint32_t n)
 	bool ok = false;
 	bool rx_pulled = false;
 
-	if (p == NULL || n == 0 || !__atomic_load_n(&g_bt_serving, __ATOMIC_ACQUIRE)) {
+	if (p == NULL || n == 0) {
+		return false;
+	}
+	if (!__atomic_load_n(&g_bt_serving, __ATOMIC_ACQUIRE)) {
+		g_bt.s3_tx_not_ready++;
 		return false;
 	}
 	lck_mtx_lock(&g_bt_lock);
@@ -4198,6 +4342,26 @@ bt_pump_thread(__unused void *arg, __unused wait_result_t wres)
 static errno_t
 bt_kctl_connect(__unused kern_ctl_ref ref, struct sockaddr_ctl *sac, void **unitinfo)
 {
+	/*
+	 * Ensure QCC2072 bring-up has completed before admitting bluetoothd onto
+	 * com.apple.uart.sk.bluetooth so its initial HCI_Reset (0x0c03) is never
+	 * dropped during the post-Wi-Fi bring-up window.
+	 */
+	if (!__atomic_load_n(&g_bt_serving, __ATOMIC_ACQUIRE)) {
+		g_bt.s3_kctl_waits++;
+		say("bt: s3 kctl connect waiting for QCC2072 ready (state=%u)\n", (unsigned)g_bt.state);
+		for (uint32_t waited = 0; !__atomic_load_n(&g_bt_serving, __ATOMIC_ACQUIRE) && waited < 35000u; waited += 50u) {
+			if (__atomic_load_n(&g_bt_leaving, __ATOMIC_ACQUIRE) ||
+			    g_bt.state == REDWOOD_BT_STATE_ERROR) {
+				return ENXIO;
+			}
+			bt_sleep_ms(50u);
+		}
+		if (!__atomic_load_n(&g_bt_serving, __ATOMIC_ACQUIRE)) {
+			say("bt: s3 kctl connect timed out waiting for QCC2072 (state=%u)\n", (unsigned)g_bt.state);
+			return ENXIO;
+		}
+	}
 	g_bt_kctl_unit = sac->sc_unit;
 	*unitinfo = NULL;
 	bt_h4_ring_reset();
@@ -4210,11 +4374,13 @@ bt_kctl_connect(__unused kern_ctl_ref ref, struct sockaddr_ctl *sac, void **unit
 }
 
 static errno_t
-bt_kctl_disconnect(__unused kern_ctl_ref ref, __unused u_int32_t unit, __unused void *unitinfo)
+bt_kctl_disconnect(__unused kern_ctl_ref ref, u_int32_t unit, __unused void *unitinfo)
 {
-	__atomic_store_n(&g_bt_kctl_up, 0u, __ATOMIC_RELEASE);
-	bt_h4_ring_reset();
-	say("bt: s3 bluetoothd disconnected from com.apple.uart.sk.bluetooth\n");
+	if (unit == g_bt_kctl_unit) {
+		__atomic_store_n(&g_bt_kctl_up, 0u, __ATOMIC_RELEASE);
+		bt_h4_ring_reset();
+	}
+	say("bt: s3 bluetoothd disconnected from com.apple.uart.sk.bluetooth (unit %u)\n", unit);
 	return 0;
 }
 
@@ -4415,10 +4581,18 @@ bt_stage3_setup_plumbing(void)
 	if (!g_bt.s3_node_made) {
 		int major = cdevsw_add(-1, &g_bt_cdevsw);
 		if (major >= 0) {
+			uint8_t early_mac[6];
+
 			(void)devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "cu.bluetooth");
 			(void)devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "uart.bluetooth");
 			g_bt.s3_node_made = true;
-			RedwoodBTStart("uart.bluetooth", NULL);
+			/*
+			 * Publish deterministic unicast MAC immediately at boot so RunAtLoad
+			 * bluetoothd passes FindLocalMacAddress on launch #1 (zero 60s throttle),
+			 * then waits cleanly in BlueTool/kctl until QCC2072 finishes bring-up.
+			 */
+			redwood_bt_early_bdaddr(early_mac);
+			RedwoodBTStart("uart.bluetooth", early_mac);
 		}
 	}
 	if (!g_bt.s3_kctl_reg) {
@@ -4628,7 +4802,8 @@ sysctl_nx789j_bt_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
 	size_t pos = 0;
 	uint32_t supp_p = 0, ref_cnt = 0, adv_cnt = 0, inq_cnt = 0, inq_comp = 0;
 	uint32_t h4_ok = 0, h4_resync = 0;
-	uint32_t acl_tx = 0, acl_rx = 0, sco_tx = 0, sco_rx = 0, hwe_cnt = 0;
+	uint32_t acl_tx = 0, acl_rx = 0, sco_tx = 0, sco_rx = 0, iso_tx = 0, iso_rx = 0, hwe_cnt = 0;
+	uint8_t acl_cnt = 0, sco_cnt = 0, iso_cnt = 0, sco_am = 0;
 	uint16_t ref_op = 0;
 	uint8_t ref_st = 0;
 	int adv_best = -127, adv_last = -127, inq_best = -127, inq_last = -127;
@@ -4644,6 +4819,11 @@ sysctl_nx789j_bt_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
 	inq_comp = g_h4_rx_filter.inq_comp_evts;
 	acl_rx = g_h4_rx_filter.acl_rx_pkts;
 	sco_rx = g_h4_rx_filter.sco_rx_pkts;
+	iso_rx = g_h4_rx_filter.iso_rx_pkts;
+	acl_cnt = g_h4_rx_filter.acl_handle_cnt;
+	sco_cnt = g_h4_rx_filter.sco_handle_cnt;
+	iso_cnt = g_h4_rx_filter.iso_handle_cnt;
+	sco_am = g_h4_rx_filter.sco_air_mode;
 	hwe_cnt = g_h4_rx_filter.hw_err_evts;
 	if (g_h4_rx_filter.has_adv_rssi) {
 		adv_best = (int)g_h4_rx_filter.best_adv_rssi;
@@ -4657,6 +4837,7 @@ sysctl_nx789j_bt_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
 	h4_resync = g_h4_rx_asm.resync_drops;
 	acl_tx = g_h4_tx_state.acl_pkts;
 	sco_tx = g_h4_tx_state.sco_pkts;
+	iso_tx = g_h4_tx_state.iso_pkts;
 	lck_mtx_unlock(&g_h4_lock);
 
 	const char *st_s = (g_bt.state <= REDWOOD_BT_STATE_ERROR) ? state_names[g_bt.state] : "unk";
@@ -4670,7 +4851,8 @@ sysctl_nx789j_bt_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
 	    "bdaddr=%02x:%02x:%02x:%02x:%02x:%02x(ok=%u,def=%u,drv=%u) "
 	    "rx(tot=%u,lost=%u,ibs=%u) le(rep=%u,dev=%u) "
 	    "rssi(adv=%d/%d,inq=%d/%d) "
-	    "s3(en=%u,srv=%u,kctl=%u/%u,tx=%u/%uB,rx=%uB,vsc=%u,lp=%u,sc=%u/%u,iq=%u/%u,se=%u,adv=%u,inq=%u,h4=%u/%u,acl=%u/%u,sco=%u/%u,hwe=%u,p18=%u,ref=%u/%#x:%#x) "
+	    "s3(en=%u,srv=%u,kctl=%u/%u,tx=%u/%uB,rx=%uB,vsc=%u,lp=%u,sc=%u/%u,iq=%u/%u,se=%u,adv=%u,inq=%u,h4=%u/%u,acl=%u/%u,sco=%u/%u,iso=%u/%u,hwe=%u,p18=%u,ref=%u/%#x:%#x) "
+	    "aud(acl=%u,sco=%u,iso=%u,am=%u,cmd=%u,rst=%u,hid=%u,nrdy=%u,kw=%u) "
 	    "shared_rails_touched=%u",
 	    st_s, g_bt.last_mode, g_bt.last_err, g_bt.phase[0] ? g_bt.phase : "idle",
 	    g_bt.bten_found ? 1u : 0u, (unsigned)g_bt.bten_apid, (unsigned)g_bt.bten_owner,
@@ -4706,8 +4888,11 @@ sysctl_nx789j_bt_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
 	    g_bt.s3_vsc_answered, g_bt.s3_lpcore_vsc, g_bt.s3_scan_cmds,
 	    (unsigned)g_bt.s3_scan_enabled, g_bt.s3_inq_cmds, inq_comp,
 	    (unsigned)g_bt.s3_scan_en_mode, adv_cnt, inq_cnt, h4_ok, h4_resync,
-	    acl_tx, acl_rx, sco_tx, sco_rx, hwe_cnt,
+	    acl_tx, acl_rx, sco_tx, sco_rx, iso_tx, iso_rx, hwe_cnt,
 	    supp_p, ref_cnt, (unsigned)ref_op, (unsigned)ref_st,
+	    (unsigned)acl_cnt, (unsigned)sco_cnt, (unsigned)iso_cnt, (unsigned)sco_am,
+	    g_bt.s3_audio_cmds, g_bt.s3_hci_resets, g_bt.s3_hid_policy_cmds,
+	    g_bt.s3_tx_not_ready, g_bt.s3_kctl_waits,
 	    g_bt.shared_rails_touched);
 	if (g_bt.build_info[0] != '\0') {
 		pos = buf_append(buf, sizeof(buf), pos, " build=\"%s\"", g_bt.build_info);
@@ -4792,6 +4977,39 @@ redwood_bt_quiesce(void)
 	}
 	bt_pins_park();
 	g_bt.state = REDWOOD_BT_STATE_OFF;
+}
+
+bool
+redwood_bt_sk_is_serving(void)
+{
+	return __atomic_load_n(&g_bt_serving, __ATOMIC_ACQUIRE) != 0;
+}
+
+void
+redwood_bt_get_audio_link(struct redwood_bt_audio_link *out)
+{
+	if (out == NULL) {
+		return;
+	}
+	memset(out, 0, sizeof(*out));
+	out->serving = __atomic_load_n(&g_bt_serving, __ATOMIC_ACQUIRE) ? 1u : 0u;
+	out->sco_handle = REDWOOD_BT_HANDLE_NONE;
+	lck_mtx_lock(&g_h4_lock);
+	out->acl_active_cnt = g_h4_rx_filter.acl_handle_cnt;
+	out->sco_active_cnt = g_h4_rx_filter.sco_handle_cnt;
+	out->iso_active_cnt = g_h4_rx_filter.iso_handle_cnt;
+	if (g_h4_rx_filter.sco_handle_cnt > 0) {
+		out->sco_handle = g_h4_rx_filter.sco_handles[0];
+		out->sco_air_mode = g_h4_rx_filter.sco_air_mode;
+		out->sco_link_type = g_h4_rx_filter.sco_link_type;
+	}
+	out->acl_tx_pkts = g_h4_tx_state.acl_pkts;
+	out->acl_rx_pkts = g_h4_rx_filter.acl_rx_pkts;
+	out->sco_tx_pkts = g_h4_tx_state.sco_pkts;
+	out->sco_rx_pkts = g_h4_rx_filter.sco_rx_pkts;
+	out->iso_tx_pkts = g_h4_tx_state.iso_pkts;
+	out->iso_rx_pkts = g_h4_rx_filter.iso_rx_pkts;
+	lck_mtx_unlock(&g_h4_lock);
 }
 
 bool

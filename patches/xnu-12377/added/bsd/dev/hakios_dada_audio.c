@@ -23,6 +23,7 @@
  * (1 kHz, -40 dBFS, half a second) to see the DSP take periods and the amplifiers' PLLs lock, then what iOS plays.
  * Needs adsp=1 dadaadsp=1 (the DSP up) and the loader's lowdma=.
  */
+#ifndef HAKIOS_DAUDIO_HOST_TEST
 #include <kern/clock.h>
 #include <kern/locks.h>
 #include <kern/thread.h>
@@ -31,6 +32,7 @@
 #include <pexpert/pexpert.h>
 #include <miscfs/devfs/devfs.h>
 #include <sys/conf.h>
+#include <sys/errno.h>
 #include <sys/redwood_audio.h>
 #include <sys/uio.h>
 #include <sys/param.h>
@@ -38,6 +40,571 @@
 #include <sys/systm.h>
 #include <sys/kernel.h>
 #include "hakios_soc.h"
+#include "redwood_bt.h"
+#else
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+#endif
+
+/*
+ * M7 VoLTE/VoNR + P1 #5 Audio Advanced (Multi-Mic Stereo, Fixed-Point AEC, 5-Way Dynamic Routing).
+ * Zero-regression invariant: when voice_mode == 0, route == SPEAKER, mic.mode == MONO (defaults),
+ * playback/capture buffers, speaker routing, loudness, and power-saving timeouts match stock 100%.
+ */
+#define RATE                    48000
+#define CHANNELS                2
+#define PERIOD_FRAMES           960             /* 20 ms */
+#define PERIOD_BYTES            (PERIOD_FRAMES * CHANNELS * 2)
+#define SLOTS                   8
+#define BUFFER_BYTES            0x10000
+#define MIC_OFFSET              0x8000          /* capture periods: 1ch 0x8000..0x9dff, 2ch 0x8000..0xbbff (< CMD_OFFSET) */
+#define MIC_PERIOD              (PERIOD_FRAMES * 2)     /* mono, 16-bit (1920 B) */
+#define MIC_STEREO_PERIOD       (PERIOD_FRAMES * 4)     /* stereo 2ch, 16-bit (3840 B) */
+#define MIC_SLOTS               4
+#define CMD_OFFSET              0xc000          /* out-of-band command payloads (after the periods) */
+#define IN_FLIGHT               4               /* 80 ms ahead of the DSP (normal media mode) */
+#define RING_FRAMES             (RATE / 2)      /* what iOS has written and the DSP not yet taken: half a second */
+#define RING_PREFILL            (2 * PERIOD_FRAMES) /* 40 ms jitter buffer before draining to DSP (normal media mode) */
+#define QUIET_PERIODS           (5 * RATE / PERIOD_FRAMES)      /* the amplifiers off after 5 s of silence */
+
+#define MRING_FRAMES            16384           /* 341 ms; a power of two */
+#define MRING_KEEP              1920            /* 40 ms behind the DSP (normal recording mode) */
+#define MRING_MOST              4800            /* more than 100 ms waiting: the oldest is skipped */
+#define REF_RING_FRAMES         8192u           /* 170.6 ms aligned speaker reference ring (power of two) */
+
+#ifndef REDWOOD_AUDIO_VOICE_NORMAL
+#define REDWOOD_AUDIO_VOICE_NORMAL      0u
+#define REDWOOD_AUDIO_VOICE_SPEAKER     1u
+#define REDWOOD_AUDIO_VOICE_EARPIECE    2u
+#endif
+#ifndef REDWOOD_AUDIO_ROUTE_SPEAKER
+#define REDWOOD_AUDIO_ROUTE_SPEAKER     0u
+#define REDWOOD_AUDIO_ROUTE_RECEIVER    1u
+#define REDWOOD_AUDIO_ROUTE_BT_A2DP     2u
+#define REDWOOD_AUDIO_ROUTE_BT_HFP      3u
+#define REDWOOD_AUDIO_ROUTE_USBC        4u
+#define REDWOOD_AUDIO_ROUTE_MAX         REDWOOD_AUDIO_ROUTE_USBC
+#endif
+#ifndef REDWOOD_MIC_MODE_MONO
+#define REDWOOD_MIC_MODE_MONO           0u
+#define REDWOOD_MIC_MODE_STEREO         1u
+#define REDWOOD_MIC_MODE_DUAL_BEAM      2u
+struct redwood_mic_config {
+	uint32_t mode;
+	uint32_t channels;
+	uint32_t primary_amic;
+	uint32_t secondary_amic;
+	uint32_t aec_enable;
+	uint32_t reserved;
+};
+#define REDWOOD_AUDIO_REF_MAX_FRAMES    480u
+struct redwood_audio_ref_chunk {
+	uint32_t frames_req;
+	uint32_t frames_got;
+	uint32_t route;
+	uint32_t active;
+	int16_t  samples[REDWOOD_AUDIO_REF_MAX_FRAMES];
+};
+struct redwood_aec_config {
+	uint32_t enable;
+	uint32_t hpf_enable;
+	uint32_t step_shift;
+	uint32_t dtd_thresh_q8;
+};
+#endif
+
+/* Voice-mode low-latency parameters: 10 ms prefill + 2*20 ms DSP in-flight + 10 ms mic keep = 60 ms max loopback */
+#define VOICE_IN_FLIGHT         2u              /* 40 ms max (20 ms steady queued) DSP pipeline */
+#define VOICE_RING_PREFILL      480u            /* 10 ms prefill before draining to DSP */
+#define VOICE_RING_MOST         1440u           /* 30 ms cap when entering/running voice mode */
+#define VOICE_MRING_KEEP        480u            /* 10 ms behind capture DSP */
+#define VOICE_MRING_MOST        1440u           /* 30 ms max capture backlog before skip */
+#define VOICE_SPK_ROUTE_SPEAKER  0u
+#define VOICE_SPK_ROUTE_RECEIVER 1u
+#define VOICE_SPK_ROUTE_EXTERNAL 2u
+
+struct hakios_dada_voice_params {
+	uint32_t play_prefill_frames;
+	uint32_t play_in_flight;
+	uint32_t play_ring_trim_max;
+	uint32_t play_prefill_flush_ms;
+	uint32_t mic_keep_frames;
+	uint32_t mic_most_frames;
+	uint32_t speaker_route;
+	uint32_t loopback_budget_ms;
+	bool hold_amps_on_dtx;
+	bool hold_mic_warm_dtx;
+	bool earpiece_mono_mix;
+};
+
+struct hakios_dada_route_plan {
+	uint32_t route;
+	uint32_t speaker_hw_route;      /* 0=dual speaker, 1=top earpiece profile=10, 2=external (amps OFF) */
+	bool     local_amp_allowed;     /* false for BT_A2DP / BT_HFP / USBC */
+	bool     local_mic_allowed;     /* false for BT_HFP (BT headset owns voice mic) */
+	bool     earpiece_mono_mix;     /* true when routing to top earpiece 0x34 slot 1 */
+	bool     aec_recommended;       /* true for local full-duplex voice (SPEAKER/RECEIVER) */
+};
+
+struct hakios_dada_mic_hw_plan {
+	uint32_t channels;              /* 1 or 2 */
+	uint32_t period_bytes;          /* 1920 (1ch) or 3840 (2ch) */
+	uint32_t dma_end_offset;        /* MIC_OFFSET + MIC_SLOTS * period_bytes (strictly < CMD_OFFSET) */
+	uint8_t  primary_amic;          /* 1..5 */
+	uint8_t  secondary_amic;        /* 1..5 */
+	uint8_t  wcd_ch12_mux;          /* WCD_TX_NEW_CH12_MUX (0x3127): [2:0]=ADC1, [5:3]=ADC2 */
+	uint8_t  wcd_hpf_mask;          /* WCD_ANA_TX_CH2 (0x300f): 0x40 (1ch) or 0x60 (2ch) */
+	uint8_t  wcd_ana_mode_val;      /* WCD_CDC_TX_ANA_MODE_0_1 (0x3410): [3:0]=TXD0, [7:4]=TXD1 */
+	uint8_t  wcd_dig_clk_mask;      /* WCD_CDC_DIG_CLK_CTL (0x3409): 0x10 (1ch) or 0x30 (2ch) */
+	uint8_t  swr_dp1_ch_en;         /* SWRS_DP1_CH_EN / SWRM_DP_CTRL: 0x01 (1ch) or 0x03 (2ch) */
+	uint32_t txm_dec1_enable;       /* 0 or 1 (LPASS TX Macro DEC1 @ 0x0108/0x0480) */
+	uint32_t ar_ch_mask;            /* AudioReach CODEC_DMA_SOURCE mask: 0x1 (1ch) or 0x3 (2ch) */
+};
+
+#define HAKIOS_AEC_TAPS         64u
+#define HAKIOS_AEC_DTD_HOLD     480u    /* 10 ms @ 48 kHz double-talk freeze hold */
+
+struct hakios_dada_aec_state {
+	int32_t  w[HAKIOS_AEC_TAPS];    /* Q15 adaptive FIR weights (clamped [-65536, 65536]) */
+	int16_t  x[HAKIOS_AEC_TAPS];    /* far-end reference delay line (circular via x_pos) */
+	uint32_t x_pos;
+	int32_t  hpf_x1;                /* 150 Hz first-order DC/rumble HPF state */
+	int32_t  hpf_y1;
+	uint32_t dtd_hold;              /* remaining frames with weight updates frozen */
+	uint32_t dtd_triggers;
+	uint64_t frames_processed;
+	uint64_t near_energy_acc;       /* sum of |near| for integer ERLE telemetry */
+	uint64_t err_energy_acc;        /* sum of |err|  for integer ERLE telemetry */
+};
+
+void hakios_dada_voice_params_for(uint32_t mode, struct hakios_dada_voice_params *out);
+void hakios_dada_earpiece_mono_mix(int16_t *pcm, uint32_t frames);
+bool hakios_dada_amp_should_power_on(uint32_t mode, bool amps_on, bool given_up, bool muted,
+    uint64_t now_ticks, uint64_t sounded_ticks, uint64_t start_window_ticks);
+bool hakios_dada_amp_should_power_off(uint32_t mode, bool amps_on,
+    uint64_t now_ticks, uint64_t sounded_ticks, uint64_t quiet_window_ticks);
+bool hakios_dada_mic_should_teardown(uint32_t mode, bool keep_warm, bool up, uint32_t wants, bool quiescing);
+uint64_t hakios_dada_mring_adjust_read(uint32_t mode, uint64_t written, uint64_t *read_pos,
+    bool *primed, uint64_t *skipped, uint64_t *dry, uint64_t want);
+void hakios_dada_audio_plan_route(uint32_t route, uint32_t vmode, struct hakios_dada_route_plan *out);
+void hakios_dada_mic_plan_hw(const struct redwood_mic_config *cfg, uint32_t adc_mode,
+    struct hakios_dada_mic_hw_plan *out);
+void hakios_dada_aec_reset(struct hakios_dada_aec_state *st);
+void hakios_dada_aec_process(struct hakios_dada_aec_state *st, const struct redwood_aec_config *cfg,
+    const int16_t *far_ref, int16_t *near_inout, uint32_t frames);
+uint32_t hakios_dada_aec_erle_x10(const struct hakios_dada_aec_state *st);
+void hakios_dada_mic_dual_beam_mix(const int16_t *stereo_in, int16_t *mono_out, uint32_t frames);
+
+void
+hakios_dada_voice_params_for(uint32_t mode, struct hakios_dada_voice_params *out)
+{
+	if (out == NULL) {
+		return;
+	}
+	if (mode == REDWOOD_AUDIO_VOICE_SPEAKER || mode == REDWOOD_AUDIO_VOICE_EARPIECE) {
+		out->play_prefill_frames = VOICE_RING_PREFILL;
+		out->play_in_flight = VOICE_IN_FLIGHT;
+		out->play_ring_trim_max = VOICE_RING_MOST;
+		out->play_prefill_flush_ms = 10u;
+		out->mic_keep_frames = VOICE_MRING_KEEP;
+		out->mic_most_frames = VOICE_MRING_MOST;
+		out->speaker_route = (mode == REDWOOD_AUDIO_VOICE_EARPIECE) ?
+		    VOICE_SPK_ROUTE_RECEIVER : VOICE_SPK_ROUTE_SPEAKER;
+		out->loopback_budget_ms =
+		    ((out->play_prefill_frames + out->play_in_flight * PERIOD_FRAMES + out->mic_keep_frames) * 1000u) / RATE;
+		out->hold_amps_on_dtx = true;
+		out->hold_mic_warm_dtx = true;
+		out->earpiece_mono_mix = (mode == REDWOOD_AUDIO_VOICE_EARPIECE);
+	} else {
+		out->play_prefill_frames = RING_PREFILL;
+		out->play_in_flight = IN_FLIGHT;
+		out->play_ring_trim_max = 0u;
+		out->play_prefill_flush_ms = 40u;
+		out->mic_keep_frames = MRING_KEEP;
+		out->mic_most_frames = MRING_MOST;
+		out->speaker_route = VOICE_SPK_ROUTE_SPEAKER;
+		out->loopback_budget_ms =
+		    ((out->play_prefill_frames + out->play_in_flight * PERIOD_FRAMES + out->mic_keep_frames) * 1000u) / RATE;
+		out->hold_amps_on_dtx = false;
+		out->hold_mic_warm_dtx = false;
+		out->earpiece_mono_mix = false;
+	}
+}
+
+/* Downmix stereo PCM into slot 1 (top earpiece amp 0x34) and mute slot 0 (bottom amp 0x35). */
+void
+hakios_dada_earpiece_mono_mix(int16_t *pcm, uint32_t frames)
+{
+	if (pcm == NULL) {
+		return;
+	}
+	for (uint32_t i = 0; i < frames; i++) {
+		int32_t mix = ((int32_t)pcm[2 * i] + (int32_t)pcm[2 * i + 1]) / 2;
+
+		pcm[2 * i] = 0;
+		pcm[2 * i + 1] = (int16_t)mix;
+	}
+}
+
+bool
+hakios_dada_amp_should_power_on(uint32_t mode, bool amps_on, bool given_up, bool muted,
+    uint64_t now_ticks, uint64_t sounded_ticks, uint64_t start_window_ticks)
+{
+	struct hakios_dada_voice_params vp;
+
+	if (amps_on || given_up || muted) {
+		return false;
+	}
+	hakios_dada_voice_params_for(mode, &vp);
+	if (vp.hold_amps_on_dtx) {
+		return true;    /* keep amps hot immediately in voice mode to prevent first-syllable clipping */
+	}
+	return sounded_ticks != 0 && now_ticks >= sounded_ticks && (now_ticks - sounded_ticks) < start_window_ticks;
+}
+
+bool
+hakios_dada_amp_should_power_off(uint32_t mode, bool amps_on,
+    uint64_t now_ticks, uint64_t sounded_ticks, uint64_t quiet_window_ticks)
+{
+	struct hakios_dada_voice_params vp;
+
+	if (!amps_on) {
+		return false;
+	}
+	hakios_dada_voice_params_for(mode, &vp);
+	if (vp.hold_amps_on_dtx) {
+		return false;   /* disable 3 s silence power-off during VoLTE DTX pauses */
+	}
+	return sounded_ticks == 0 || (now_ticks >= sounded_ticks && (now_ticks - sounded_ticks) >= quiet_window_ticks);
+}
+
+bool
+hakios_dada_mic_should_teardown(uint32_t mode, bool keep_warm, bool up, uint32_t wants, bool quiescing)
+{
+	struct hakios_dada_voice_params vp;
+
+	if (keep_warm || !up || wants != 0u || quiescing) {
+		return false;
+	}
+	hakios_dada_voice_params_for(mode, &vp);
+	return !vp.hold_mic_warm_dtx;
+}
+
+uint64_t
+hakios_dada_mring_adjust_read(uint32_t mode, uint64_t written, uint64_t *read_pos,
+    bool *primed, uint64_t *skipped, uint64_t *dry, uint64_t want)
+{
+	struct hakios_dada_voice_params vp;
+	uint64_t avail;
+
+	hakios_dada_voice_params_for(mode, &vp);
+	avail = written - *read_pos;
+	if (avail > vp.mic_most_frames) {
+		*skipped += avail - vp.mic_keep_frames;
+		*read_pos = written - vp.mic_keep_frames;
+		avail = vp.mic_keep_frames;
+	}
+	if (!*primed) {
+		if (avail < vp.mic_keep_frames) {
+			return 0;
+		}
+		*primed = true;
+	}
+	if (avail < want) {
+		(*dry)++;
+		*primed = false;
+	}
+	return avail;
+}
+
+/* Unified 5-way dynamic audio route arbitration (backward-compatible with M7 voice_mode). */
+void
+hakios_dada_audio_plan_route(uint32_t route, uint32_t vmode, struct hakios_dada_route_plan *out)
+{
+	if (out == NULL) {
+		return;
+	}
+	if (route > REDWOOD_AUDIO_ROUTE_MAX) {
+		route = REDWOOD_AUDIO_ROUTE_SPEAKER;
+	}
+	/* Preserve M7 voice_mode==EARPIECE behavior whenever route has not explicitly selected external BT/USB-C */
+	if (route == REDWOOD_AUDIO_ROUTE_SPEAKER && vmode == REDWOOD_AUDIO_VOICE_EARPIECE) {
+		route = REDWOOD_AUDIO_ROUTE_RECEIVER;
+	}
+	out->route = route;
+	switch (route) {
+	case REDWOOD_AUDIO_ROUTE_RECEIVER:
+		out->speaker_hw_route = VOICE_SPK_ROUTE_RECEIVER;
+		out->local_amp_allowed = true;
+		out->local_mic_allowed = true;
+		out->earpiece_mono_mix = true;
+		out->aec_recommended = (vmode != REDWOOD_AUDIO_VOICE_NORMAL);
+		break;
+	case REDWOOD_AUDIO_ROUTE_BT_A2DP:
+		out->speaker_hw_route = VOICE_SPK_ROUTE_EXTERNAL;
+		out->local_amp_allowed = false;
+		out->local_mic_allowed = true;
+		out->earpiece_mono_mix = false;
+		out->aec_recommended = false;
+		break;
+	case REDWOOD_AUDIO_ROUTE_BT_HFP:
+		out->speaker_hw_route = VOICE_SPK_ROUTE_EXTERNAL;
+		out->local_amp_allowed = false;
+		out->local_mic_allowed = false;
+		out->earpiece_mono_mix = false;
+		out->aec_recommended = false;
+		break;
+	case REDWOOD_AUDIO_ROUTE_USBC:
+		out->speaker_hw_route = VOICE_SPK_ROUTE_EXTERNAL;
+		out->local_amp_allowed = false;
+		out->local_mic_allowed = true;
+		out->earpiece_mono_mix = false;
+		out->aec_recommended = false;
+		break;
+	case REDWOOD_AUDIO_ROUTE_SPEAKER:
+	default:
+		out->speaker_hw_route = VOICE_SPK_ROUTE_SPEAKER;
+		out->local_amp_allowed = true;
+		out->local_mic_allowed = true;
+		out->earpiece_mono_mix = false;
+		out->aec_recommended = (vmode == REDWOOD_AUDIO_VOICE_SPEAKER);
+		break;
+	}
+}
+
+/* Compute exact WCD9395 + SoundWire DP1 + LPASS TX Macro + AudioReach 1ch/2ch hardware plan. */
+void
+hakios_dada_mic_plan_hw(const struct redwood_mic_config *cfg, uint32_t adc_mode,
+    struct hakios_dada_mic_hw_plan *out)
+{
+	uint32_t ch = 1u;
+	uint32_t pri = 1u, sec = 3u;
+	uint32_t am = adc_mode & 0x0fu;
+
+	if (out == NULL) {
+		return;
+	}
+	if (cfg != NULL) {
+		if (cfg->mode == REDWOOD_MIC_MODE_STEREO || cfg->mode == REDWOOD_MIC_MODE_DUAL_BEAM ||
+		    cfg->channels >= 2u) {
+			ch = 2u;
+		}
+		if (cfg->primary_amic >= 1u && cfg->primary_amic <= 5u) {
+			pri = cfg->primary_amic;
+		}
+		if (cfg->secondary_amic >= 1u && cfg->secondary_amic <= 5u) {
+			sec = cfg->secondary_amic;
+		}
+	}
+	if (ch == 2u && sec == pri) {
+		sec = (pri == 1u) ? 3u : 1u;
+	}
+	out->channels = ch;
+	out->period_bytes = (ch == 2u) ? MIC_STEREO_PERIOD : MIC_PERIOD;
+	out->dma_end_offset = MIC_OFFSET + MIC_SLOTS * out->period_bytes;
+	out->primary_amic = (uint8_t)pri;
+	out->secondary_amic = (uint8_t)sec;
+	out->wcd_ch12_mux = (uint8_t)((pri & 0x07u) | ((ch == 2u) ? ((sec & 0x07u) << 3) : 0u));
+	out->wcd_hpf_mask = (ch == 2u) ? 0x60u : 0x40u;                 /* HPF1_INIT | (HPF2_INIT) */
+	out->wcd_ana_mode_val = (uint8_t)(am | ((ch == 2u) ? (am << 4) : 0u));
+	out->wcd_dig_clk_mask = (ch == 2u) ? 0x30u : 0x10u;             /* TXD0_CLK_EN | (TXD1_CLK_EN) */
+	out->swr_dp1_ch_en = (ch == 2u) ? 0x03u : 0x01u;                /* DP1 ch1 (+ ch2) */
+	out->txm_dec1_enable = (ch == 2u) ? 1u : 0u;
+	out->ar_ch_mask = (ch == 2u) ? 0x03u : 0x01u;
+}
+
+static inline int16_t
+sat_i16(int32_t v)
+{
+	if (v > 32767) {
+		return 32767;
+	}
+	if (v < -32768) {
+		return -32768;
+	}
+	return (int16_t)v;
+}
+
+void
+hakios_dada_aec_reset(struct hakios_dada_aec_state *st)
+{
+	if (st == NULL) {
+		return;
+	}
+	memset(st, 0, sizeof(*st));
+}
+
+/*
+ * Pure fixed-point (FP_ARITH=0) 48 kHz 64-tap Q15 NLMS echo canceller + 150 Hz DC/rumble HPF +
+ * Geigel double-talk detector (DTD). Operates in-place on near-end mono PCM using aligned far-end
+ * speaker reference samples. Single 64-bit integer divide per sample (zero 128-bit helpers).
+ */
+void
+hakios_dada_aec_process(struct hakios_dada_aec_state *st, const struct redwood_aec_config *cfg,
+    const int16_t *far_ref, int16_t *near_inout, uint32_t frames)
+{
+	uint32_t step_shift = 3u;
+	uint32_t dtd_q8 = 218u; /* ~0.85 (avoids false freeze on loud speakerphone echo) */
+	bool do_hpf = true;
+
+	if (st == NULL || near_inout == NULL || frames == 0u) {
+		return;
+	}
+	if (cfg != NULL) {
+		if (!cfg->enable) {
+			return;
+		}
+		do_hpf = (cfg->hpf_enable != 0u);
+		step_shift = cfg->step_shift;
+		if (step_shift < 1u) {
+			step_shift = 1u;
+		} else if (step_shift > 6u) {
+			step_shift = 6u;
+		}
+		if (cfg->dtd_thresh_q8 >= 32u && cfg->dtd_thresh_q8 <= 512u) {
+			dtd_q8 = cfg->dtd_thresh_q8;
+		}
+	}
+
+	for (uint32_t n = 0; n < frames; n++) {
+		int32_t near_in = (int32_t)near_inout[n];
+		int32_t d;
+
+		/* 1. Optional 150 Hz first-order high-pass filter (alpha = 32113/32768 = 0.9800) */
+		if (do_hpf) {
+			int32_t y = near_in - st->hpf_x1 + (int32_t)(((int64_t)32113 * (int64_t)st->hpf_y1) >> 15);
+			if (y > 65536) {
+				y = 65536;
+			} else if (y < -65536) {
+				y = -65536;
+			}
+			st->hpf_x1 = near_in;
+			st->hpf_y1 = y;
+			d = sat_i16(y);
+		} else {
+			d = near_in;
+		}
+
+		int16_t far_s = (far_ref != NULL) ? far_ref[n] : 0;
+		st->x_pos = (st->x_pos == 0u) ? (HAKIOS_AEC_TAPS - 1u) : (st->x_pos - 1u);
+		st->x[st->x_pos] = far_s;
+
+		/* 2. Compute FIR echo estimate y_hat, far-end energy, and Geigel peak */
+		int64_t acc = 0;
+		int64_t energy = 0;
+		int32_t far_peak = 0;
+		uint32_t idx = st->x_pos;
+
+		for (uint32_t k = 0; k < HAKIOS_AEC_TAPS; k++) {
+			int32_t xk = (int32_t)st->x[idx];
+			int32_t ax = xk < 0 ? -xk : xk;
+
+			if (ax > far_peak) {
+				far_peak = ax;
+			}
+			acc += (int64_t)st->w[k] * (int64_t)xk;
+			energy += (int64_t)xk * (int64_t)xk;
+			idx++;
+			if (idx == HAKIOS_AEC_TAPS) {
+				idx = 0;
+			}
+		}
+
+		int32_t y_hat = (int32_t)(acc >> 15);
+		int32_t err = d - y_hat;
+		int16_t err16 = sat_i16(err);
+		near_inout[n] = err16;
+
+		int32_t near_abs = d < 0 ? -d : d;
+		int32_t err_abs = err16 < 0 ? -(int32_t)err16 : (int32_t)err16;
+		st->near_energy_acc += (uint64_t)near_abs;
+		st->err_energy_acc += (uint64_t)err_abs;
+		st->frames_processed++;
+
+		/* 3. Geigel double-talk detector: freeze adaptation while near-end speech dominates */
+		if (far_peak > 64) {
+			int32_t dtd_lim = (int32_t)(((int64_t)far_peak * (int64_t)dtd_q8) >> 8) + 256;
+			if (near_abs > dtd_lim) {
+				if (st->dtd_hold == 0u) {
+					st->dtd_triggers++;
+				}
+				st->dtd_hold = HAKIOS_AEC_DTD_HOLD;
+			} else if (st->dtd_hold > 0u) {
+				st->dtd_hold--;
+			}
+		} else {
+			continue; /* far-end silent: skip adaptation to preserve converged weights */
+		}
+
+		/* 4. Normalized LMS adaptation (Q15 weights with tiny leak, single 64-bit sdiv) */
+		if (st->dtd_hold == 0u) {
+			int64_t denom_s7 = (energy + (1LL << 22)) >> 7; /* >= 32768, guaranteed non-zero */
+			int64_t scale = 1LL << (24u - step_shift);
+			int64_t step_q24 = ((int64_t)err16 * scale) / denom_s7;
+
+			idx = st->x_pos;
+			for (uint32_t k = 0; k < HAKIOS_AEC_TAPS; k++) {
+				int32_t xk = (int32_t)st->x[idx];
+				int32_t dw = (int32_t)((step_q24 * (int64_t)xk) >> 16);
+				int32_t wk = st->w[k] + dw;
+
+				if (wk > 65536) {
+					wk = 65536;
+				} else if (wk < -65536) {
+					wk = -65536;
+				}
+				st->w[k] = wk;
+				idx++;
+				if (idx == HAKIOS_AEC_TAPS) {
+					idx = 0;
+				}
+			}
+		}
+	}
+}
+
+/* Integer ERLE estimate in tenths of dB (20 * log10(near_abs / err_abs), FP_ARITH=0). */
+uint32_t
+hakios_dada_aec_erle_x10(const struct hakios_dada_aec_state *st)
+{
+	if (st == NULL || st->err_energy_acc == 0u || st->near_energy_acc <= st->err_energy_acc) {
+		return 0u;
+	}
+	/* Coarse integer 20*log10(ratio) via bit-length + linear mantissa interpolation (0.5 dB precision) */
+	uint64_t num = st->near_energy_acc;
+	uint64_t den = st->err_energy_acc;
+	uint32_t db10 = 0u;
+
+	while (num >= den * 2u && db10 < 480u) {
+		den *= 2u;
+		db10 += 60u; /* +6.0 dB per factor of 2 in amplitude */
+	}
+	/* Fine interpolation inside [1.0, 2.0) -> +0..6.0 dB */
+	if (den > 0u && num > den) {
+		uint64_t rem_q8 = ((num - den) * 256u) / den;
+		db10 += (uint32_t)((rem_q8 * 60u) / 256u);
+	}
+	return db10;
+}
+
+/* Dual-mic primary-focused voice beamformer: 0.75 * Bottom(L) + 0.25 * Top(R) with soft saturation. */
+void
+hakios_dada_mic_dual_beam_mix(const int16_t *stereo_in, int16_t *mono_out, uint32_t frames)
+{
+	if (stereo_in == NULL || mono_out == NULL) {
+		return;
+	}
+	for (uint32_t i = 0; i < frames; i++) {
+		int32_t l = (int32_t)stereo_in[2u * i];
+		int32_t r = (int32_t)stereo_in[2u * i + 1u];
+		int32_t v = (3 * l + r) / 4;
+
+		mono_out[i] = sat_i16(v);
+	}
+}
+
+#ifndef HAKIOS_DAUDIO_HOST_TEST
 
 extern bool hakios_rpmh_regulator(const char *name, uint32_t mv, bool enable, uint32_t mode);
 #define say(...) redwood_tl("daudio: " __VA_ARGS__)
@@ -99,21 +666,6 @@ extern void redwood_speaker_audio_stats_set(uint32_t periods, uint32_t refused, 
 #define IID_PLAY_CNV            0x6003
 #define IID_SPEAKER_I2S         0x6051
 
-#define RATE                    48000
-#define CHANNELS                2
-#define PERIOD_FRAMES           960             /* 20 ms */
-#define PERIOD_BYTES            (PERIOD_FRAMES * CHANNELS * 2)
-#define SLOTS                   8
-#define BUFFER_BYTES            0x10000
-#define MIC_OFFSET              0x8000          /* capture periods: 0x8000..0x9dff (disjoint from playback & OOB cmd) */
-#define MIC_PERIOD              (PERIOD_FRAMES * 2)     /* mono, 16-bit */
-#define MIC_SLOTS               4
-#define CMD_OFFSET              0xc000          /* out-of-band command payloads (after the periods) */
-#define IN_FLIGHT               4               /* 80 ms ahead of the DSP */
-#define RING_FRAMES             (RATE / 2)      /* what iOS has written and the DSP not yet taken: half a second */
-#define RING_PREFILL            (2 * PERIOD_FRAMES) /* 40 ms jitter buffer before draining to DSP */
-#define QUIET_PERIODS           (5 * RATE / PERIOD_FRAMES)      /* the amplifiers off after 5 s of silence */
-
 static vm_offset_t smmu;
 static uint64_t buffer_pa, dsp_address;
 static volatile uint8_t *buffer;
@@ -125,8 +677,78 @@ static uint32_t nx_gain = 0;            /* optional pre-guard gain in eighths of
 static int16_t period_pcm[PERIOD_FRAMES * CHANNELS];
 static volatile uint32_t feeder_running;
 static volatile bool mic_quiescing;
+static volatile uint32_t voice_mode;    /* 0=normal (default), 1=speakerphone voice, 2=earpiece voice */
+static volatile uint32_t audio_route;   /* REDWOOD_AUDIO_ROUTE_*: 0=SPEAKER,1=RECEIVER,2=BT_A2DP,3=BT_HFP,4=USBC */
+static volatile uint32_t voice_mode_changes, route_changes, voice_ring_trims, voice_earpiece_periods;
+static volatile uint32_t voice_dtx_amp_holds, voice_dtx_mic_holds;
+static uint64_t voice_prefill_flush_ticks;
 static LCK_GRP_DECLARE(daudio_group, "dada audio");
 static LCK_MTX_DECLARE(cmd_lock, &daudio_group);
+static LCK_SPIN_DECLARE(ref_lock, &daudio_group);
+static int16_t ref_ring[REF_RING_FRAMES];
+static uint64_t ref_written;
+static uint64_t ref_hal_read;           /* independent cursor for CoreAudio VPIO OBJECT_SPEAKER_INPUT */
+static uint64_t ref_aec_read;           /* independent cursor for kernel fixed-point AEC */
+static volatile uint32_t ref_active;
+static struct redwood_mic_config mic_cfg = {
+	.mode = REDWOOD_MIC_MODE_MONO,
+	.channels = 1u,
+	.primary_amic = 1u,
+	.secondary_amic = 3u,
+	.aec_enable = 0u,
+	.reserved = 0u,
+};
+static volatile uint32_t mic_cfg_gen;
+static struct redwood_aec_config aec_cfg = {
+	.enable = 0u,
+	.hpf_enable = 1u,
+	.step_shift = 3u,
+	.dtd_thresh_q8 = 218u,
+};
+static struct hakios_dada_aec_state aec_state;
+static int16_t aec_ref_tmp[PERIOD_FRAMES];
+static int16_t aec_near_tmp[PERIOD_FRAMES];
+
+static void
+ref_ring_push_stereo(const int16_t *stereo_pcm, uint32_t frames, bool active_sound)
+{
+	lck_spin_lock(&ref_lock);
+	for (uint32_t i = 0; i < frames; i++) {
+		int32_t mix = ((int32_t)stereo_pcm[2u * i] + (int32_t)stereo_pcm[2u * i + 1u]) / 2;
+
+		ref_ring[ref_written & (REF_RING_FRAMES - 1u)] = (int16_t)mix;
+		ref_written++;
+	}
+	lck_spin_unlock(&ref_lock);
+	__atomic_store_n(&ref_active, active_sound ? 1u : 0u, __ATOMIC_RELEASE);
+}
+
+static uint32_t
+ref_ring_pull_mono(int16_t *dst, uint32_t want, uint64_t *cursor)
+{
+	uint32_t got = 0;
+
+	if (dst == NULL || want == 0u || cursor == NULL) {
+		return 0u;
+	}
+	lck_spin_lock(&ref_lock);
+	uint64_t w = ref_written;
+	uint64_t avail = w - *cursor;
+	if (avail > REF_RING_FRAMES - PERIOD_FRAMES) {
+		*cursor = w - want;
+		avail = want;
+	}
+	if (avail > want) {
+		avail = want;
+	}
+	for (uint32_t i = 0; i < (uint32_t)avail; i++) {
+		dst[i] = ref_ring[(*cursor + i) & (REF_RING_FRAMES - 1u)];
+	}
+	*cursor += avail;
+	got = (uint32_t)avail;
+	lck_spin_unlock(&ref_lock);
+	return got;
+}
 
 static bool
 is_nx789j(void)
@@ -426,7 +1048,7 @@ pcm_output_bits(struct pkt *p, uint32_t iid, uint32_t interleaving, uint16_t bit
 	param_end(p, at);
 }
 
-static void
+static void __unused
 pcm_output(struct pkt *p, uint32_t iid, uint32_t interleaving)
 {
 	pcm_output_bits(p, iid, interleaving, 16);
@@ -614,8 +1236,8 @@ gpr_event(uint32_t opcode, uint32_t tok, const uint32_t *words, uint32_t length)
 			uint64_t addr = (uint64_t)words[1] | ((uint64_t)words[2] << 32);
 			uint64_t base = dsp_address + MIC_OFFSET;
 
-			if (addr >= base && addr < base + (uint64_t)MIC_SLOTS * MIC_PERIOD) {
-				slot = (uint32_t)((addr - base) / MIC_PERIOD) % MIC_SLOTS;
+			if (addr >= base && addr < base + (uint64_t)MIC_SLOTS * MIC_STEREO_PERIOD) {
+				slot = (uint32_t)((addr - base) / MIC_STEREO_PERIOD) % MIC_SLOTS;
 			}
 		}
 		mic_slot_status[slot] = st;
@@ -710,15 +1332,33 @@ fill_period(uint32_t slot)
 	uint32_t take = 0;
 	bool loud = false;
 	uint64_t now = mach_absolute_time();
+	uint32_t vmode = __atomic_load_n(&voice_mode, __ATOMIC_ACQUIRE);
+	uint32_t rmode = __atomic_load_n(&audio_route, __ATOMIC_ACQUIRE);
+	struct hakios_dada_voice_params vp;
+	struct hakios_dada_route_plan rp;
+	uint64_t flush_ticks;
+
+	hakios_dada_voice_params_for(vmode, &vp);
+	hakios_dada_audio_plan_route(rmode, vmode, &rp);
+	flush_ticks = (vmode != REDWOOD_AUDIO_VOICE_NORMAL && voice_prefill_flush_ticks != 0) ?
+	    voice_prefill_flush_ticks : prefill_flush_ticks;
 
 	lck_spin_lock(&ring_lock);
 	{
 		uint32_t avail = ring_head - ring_tail;
 
+		/* In voice mode, collapse stale backlog immediately to keep loopback <= 60 ms */
+		if (vp.play_ring_trim_max != 0u && avail > vp.play_ring_trim_max) {
+			uint32_t drop = avail - vp.play_prefill_frames;
+
+			ring_tail += drop;
+			avail = vp.play_prefill_frames;
+			voice_ring_trims++;
+		}
 		if (!ring_primed) {
-			if (avail >= RING_PREFILL ||
-			    (avail > 0 && prefill_flush_ticks != 0 && now >= ring_last_write &&
-			    now - ring_last_write >= prefill_flush_ticks)) {
+			if (avail >= vp.play_prefill_frames ||
+			    (avail > 0 && flush_ticks != 0 && now >= ring_last_write &&
+			    now - ring_last_write >= flush_ticks)) {
 				ring_primed = true;
 				ring_empty_periods = 0;
 			}
@@ -758,6 +1398,14 @@ fill_period(uint32_t slot)
 	if (take > 0 && take < PERIOD_FRAMES && loud) {
 		ring_underruns++;
 	}
+	if (!rp.local_amp_allowed) {
+		/* External BT A2DP/HFP or USB-C route owns playback: emit silence to local I2S */
+		memset(period_pcm, 0, sizeof(period_pcm));
+		loud = false;
+	} else if (rp.earpiece_mono_mix) {
+		hakios_dada_earpiece_mono_mix(period_pcm, PERIOD_FRAMES);
+		voice_earpiece_periods++;
+	}
 	if (nx_aw88261) {
 		/* Always run redwood_guard (200 Hz HPF + 0.2s/3s/60s RMS + peak + monitor limiters) */
 		redwood_guard_process(period_pcm, PERIOD_FRAMES);
@@ -765,6 +1413,8 @@ fill_period(uint32_t slot)
 			redwood_audio_record_fed(period_pcm, PERIOD_FRAMES);
 		}
 	}
+	/* Capture aligned post-guard speaker reference for kernel AEC & CoreAudio VPIO OBJECT_SPEAKER_INPUT */
+	ref_ring_push_stereo(period_pcm, PERIOD_FRAMES, loud);
 	for (uint32_t i = 0; i < PERIOD_FRAMES * CHANNELS; i++) {
 		out[i] = period_pcm[i];
 	}
@@ -803,8 +1453,9 @@ wait_done(uint32_t ms)
 static void
 nx_amp_watcher_thread(void *arg __unused, wait_result_t wr_ __unused)
 {
-	bool amps_on = false, given_up = false, muted = false;
+	bool amps_on = false, given_up = false, muted = false, dtx_hold_counted = false;
 	uint32_t extra = 0, vol_gen = 0, monitor = 0, mon_looks = 0;
+	uint32_t cur_route = VOICE_SPK_ROUTE_SPEAKER, failed_route_key = 0xffffffffu;
 	uint64_t last_health = 0, last_mon = 0;
 	uint64_t start_window, quiet_window, health_int, mon_int;
 
@@ -819,6 +1470,34 @@ nx_amp_watcher_thread(void *arg __unused, wait_result_t wr_ __unused)
 		bool mut_now = false;
 		uint64_t now = mach_absolute_time();
 		uint64_t sounded = last_sound_time;
+		uint32_t vmode = __atomic_load_n(&voice_mode, __ATOMIC_ACQUIRE);
+		uint32_t rmode = __atomic_load_n(&audio_route, __ATOMIC_ACQUIRE);
+		struct hakios_dada_voice_params vp;
+		struct hakios_dada_route_plan rp;
+		uint32_t route_key = (rmode << 4) | vmode;
+
+		hakios_dada_voice_params_for(vmode, &vp);
+		hakios_dada_audio_plan_route(rmode, vmode, &rp);
+		if (route_key != failed_route_key && rp.speaker_hw_route != cur_route && !given_up) {
+			if (redwood_speaker_set_route(rp.speaker_hw_route)) {
+				cur_route = rp.speaker_hw_route;
+				failed_route_key = 0xffffffffu;
+				if (!rp.local_amp_allowed) {
+					amps_on = false;
+					dtx_hold_counted = false;
+					redwood_guard_attenuation(REDWOOD_GUARD_SILENT);
+				} else if (amps_on) {
+					redwood_guard_attenuation(nx_below + extra);
+				}
+			} else if (!redwood_speaker_healthy()) {
+				redwood_guard_attenuation(REDWOOD_GUARD_SILENT);
+				amps_on = false;
+				given_up = true;
+			} else {
+				/* Receiver profile unavailable in ACF: keep current route without spinning */
+				failed_route_key = route_key;
+			}
+		}
 
 		if (redwood_audio_volume(&ex_now, &mut_now, &gen_now) && gen_now != vol_gen) {
 			vol_gen = gen_now;
@@ -827,7 +1506,7 @@ nx_amp_watcher_thread(void *arg __unused, wait_result_t wr_ __unused)
 			say("sound: iOS volume update: %s%u.%03u dB below cap (%u.%03u dB under Android)\n",
 			    muted ? "muted; " : "", extra / 8, extra % 8 * 125, (nx_below + extra) / 8,
 			    (nx_below + extra) % 8 * 125);
-			if (muted) {
+			if (muted || !rp.local_amp_allowed) {
 				redwood_guard_attenuation(REDWOOD_GUARD_SILENT);
 				if (amps_on) {
 					redwood_speaker_stop();
@@ -845,7 +1524,15 @@ nx_amp_watcher_thread(void *arg __unused, wait_result_t wr_ __unused)
 				redwood_guard_attenuation(nx_below + extra);
 			}
 		}
-		if (!amps_on && !given_up && !muted && sounded != 0 && now >= sounded && now - sounded < start_window) {
+		if (!rp.local_amp_allowed) {
+			if (amps_on) {
+				redwood_guard_attenuation(REDWOOD_GUARD_SILENT);
+				redwood_speaker_stop();
+				amps_on = false;
+				dtx_hold_counted = false;
+				say("sound: external audio route=%u active: dual AW88261 OFF\n", rmode);
+			}
+		} else if (hakios_dada_amp_should_power_on(vmode, amps_on, given_up, muted, now, sounded, start_window)) {
 			if (!redwood_speaker_start() || !redwood_speaker_volume(nx_below + extra, 1)) {
 				say("sound: AW88261 amplifiers failed to start; continuing silently\n");
 				redwood_guard_attenuation(REDWOOD_GUARD_SILENT);
@@ -855,18 +1542,33 @@ nx_amp_watcher_thread(void *arg __unused, wait_result_t wr_ __unused)
 
 				redwood_guard_attenuation(nx_below + extra);
 				amps_on = true;
+				dtx_hold_counted = false;
 				last_health = mach_absolute_time();
 				last_mon = 0;
 				mon_looks = 0;
-				absolutetime_to_nanoseconds(last_health - sounded, &wake_ns);
-				say("sound: dual AW88261 amplifiers ON in %llu ms (below=%u.%03u dB)\n",
-				    wake_ns / NSEC_PER_MSEC, (nx_below + extra) / 8, (nx_below + extra) % 8 * 125);
+				if (sounded != 0 && last_health >= sounded) {
+					absolutetime_to_nanoseconds(last_health - sounded, &wake_ns);
+				}
+				say("sound: AW88261 amplifiers ON (route=%u vmode=%u) in %llu ms (below=%u.%03u dB)\n",
+				    cur_route, vmode, wake_ns / NSEC_PER_MSEC, (nx_below + extra) / 8,
+				    (nx_below + extra) % 8 * 125);
 			}
-		} else if (amps_on && (sounded == 0 || (now >= sounded && now - sounded >= quiet_window))) {
+		} else if (hakios_dada_amp_should_power_off(vmode, amps_on, now, sounded, quiet_window)) {
 			redwood_speaker_stop();
 			amps_on = false;
+			dtx_hold_counted = false;
 			say("silence: dual AW88261 amplifiers OFF\n");
 		} else if (amps_on && now - last_health >= health_int) {
+			if (vp.hold_amps_on_dtx) {
+				if (sounded == 0 || (now >= sounded && now - sounded >= quiet_window)) {
+					if (!dtx_hold_counted) {
+						voice_dtx_amp_holds++;
+						dtx_hold_counted = true;
+					}
+				} else {
+					dtx_hold_counted = false;
+				}
+			}
 			last_health = now;
 			if (!redwood_speaker_healthy()) {
 				redwood_guard_attenuation(REDWOOD_GUARD_SILENT);
@@ -904,12 +1606,16 @@ feeder(void)
 	nanoseconds_to_absolutetime(10ull * NSEC_PER_SEC, &interval);
 	__atomic_store_n(&feeder_running, 1u, __ATOMIC_RELEASE);
 	for (;;) {
-		while (sent_count - done_count < IN_FLIGHT) {
+		uint32_t vmode = __atomic_load_n(&voice_mode, __ATOMIC_ACQUIRE);
+		struct hakios_dada_voice_params vp;
+
+		hakios_dada_voice_params_for(vmode, &vp);
+		while (sent_count - done_count < vp.play_in_flight) {
 			bool loud = fill_period(next % SLOTS);
 
 			if (!nx_aw88261) {
-				quiet = loud ? 0 : quiet + 1;
-				if (loud && !amps_on) {
+				quiet = (loud || vp.hold_amps_on_dtx) ? 0 : quiet + 1;
+				if ((loud || vp.hold_amps_on_dtx) && !amps_on) {
 					hakios_dada_amp_power(true);
 					amps_on = true;
 					say("sound: the amplifiers on\n");
@@ -924,7 +1630,7 @@ feeder(void)
 			}
 			next++;
 		}
-		if (!nx_aw88261 && amps_on && quiet >= QUIET_PERIODS) {
+		if (!nx_aw88261 && !vp.hold_amps_on_dtx && amps_on && quiet >= QUIET_PERIODS) {
 			hakios_dada_amp_power(false);
 			say("silence: the amplifiers off\n");
 			amps_on = false;
@@ -1105,13 +1811,13 @@ mic_prm_release_mask(uint32_t mask)
 }
 
 static bool
-mic_read(uint32_t slot)
+mic_read(uint32_t slot, uint32_t period_bytes)
 {
 	struct pkt p;
-	uint64_t address = dsp_address + MIC_OFFSET + (uint64_t)slot * MIC_PERIOD;
+	uint64_t address = dsp_address + MIC_OFFSET + (uint64_t)slot * MIC_STEREO_PERIOD;
 
 	begin(&p, OUR_PORT, IID_CAP_SHMEM, 0x0400100b);
-	put32(&p, (uint32_t)address); put32(&p, (uint32_t)(address >> 32)); put32(&p, map_handle); put32(&p, MIC_PERIOD);
+	put32(&p, (uint32_t)address); put32(&p, (uint32_t)(address >> 32)); put32(&p, map_handle); put32(&p, period_bytes);
 	put32(&p, 0); put32(&p, 0); put32(&p, 0); put32(&p, 0);
 	finish(&p);
 	return hakios_adsp_gpr_raw(p.b, p.n, 0, NULL, NULL, 0);
@@ -1129,6 +1835,18 @@ pcm_output_mono(struct pkt *p, uint32_t iid)
 	param_end(p, at);
 }
 
+static void
+pcm_output_stereo(struct pkt *p, uint32_t iid)
+{
+	uint32_t at = param_begin(p, iid, 0x08001008);
+
+	put32(p, 1); put32(p, 0x09001000); put32(p, (16u + 2u + 3u) & ~3u);
+	put16(p, 16); put16(p, 1); put16(p, 16); put16(p, 15); put16(p, 1); put16(p, 1); put16(p, 0);
+	put16(p, 2);
+	put8(p, 1); put8(p, 2);
+	param_end(p, at);
+}
+
 /* the capture graphs on a codec DMA interface (lpaif type, index), then each of `count' inputs (select(k)) listened to */
 static vm_offset_t mic_va;
 
@@ -1143,11 +1861,12 @@ static uint32_t mic_short_periods, mic_bad_periods;
 static uint32_t mic_cap_periods, mic_cap_peak;
 static uint64_t mic_cap_nonzero;
 static volatile uint32_t mic_opens, mic_closes;
+static volatile uint32_t mic_hw_channels;
 
 static void mic_graphs_stop(void);
 
 static bool
-mic_graphs_start(uint32_t type, uint32_t index)
+mic_graphs_start(uint32_t type, uint32_t index, uint32_t channels)
 {
 	static const struct module dev[] = { { 0x07001024, IID_MIC_DMA, 0, 1 } };
 	static const struct module cap[] = { { MOD_PCM_CNV, IID_CAP_CNV, 1, 1 }, { 0x07001004, IID_CAP_ENC, 1, 1 },
@@ -1155,6 +1874,8 @@ mic_graphs_start(uint32_t type, uint32_t index)
 	static const struct link links[] = { { IID_MIC_DMA, IID_CAP_CNV }, { IID_CAP_CNV, IID_CAP_ENC }, { IID_CAP_ENC, IID_CAP_SHMEM } };
 	struct pkt p;
 	uint32_t cmd, at;
+	uint32_t ch = (channels >= 2u) ? 2u : 1u;
+	uint32_t ch_mask = (ch == 2u) ? 0x03u : 0x01u;
 
 	mic_sg_open = false;
 	cap_sg_open = false;
@@ -1172,13 +1893,13 @@ mic_graphs_start(uint32_t type, uint32_t index)
 	begin(&p, OUR_PORT, APM_IID, OP_SET_CFG);
 	cmd = cmd_begin(&p);
 	at = param_begin(&p, IID_MIC_DMA, 0x08001017);           /* hardware endpoint media format */
-	put32(&p, RATE); put16(&p, 16); put16(&p, 1); put32(&p, 1);
+	put32(&p, RATE); put16(&p, 16); put16(&p, ch); put32(&p, 1);
 	param_end(&p, at);
 	at = param_begin(&p, IID_MIC_DMA, 0x08001018);           /* frame size factor */
 	put32(&p, 1);
 	param_end(&p, at);
-	at = param_begin(&p, IID_MIC_DMA, 0x08001063);           /* codec DMA: the interface, channel 0 */
-	put32(&p, type); put32(&p, index); put32(&p, 1);
+	at = param_begin(&p, IID_MIC_DMA, 0x08001063);           /* codec DMA: the interface, active channel mask */
+	put32(&p, type); put32(&p, index); put32(&p, ch_mask);
 	param_end(&p, at);
 	at = param_begin(&p, IID_MIC_DMA, 0x08001176);           /* power mode */
 	put32(&p, 0);
@@ -1191,8 +1912,13 @@ mic_graphs_start(uint32_t type, uint32_t index)
 	}
 	begin(&p, OUR_PORT, APM_IID, OP_SET_CFG);
 	cmd = cmd_begin(&p);
-	pcm_output_mono(&p, IID_CAP_CNV);
-	pcm_output_mono(&p, IID_CAP_ENC);
+	if (ch == 2u) {
+		pcm_output_stereo(&p, IID_CAP_CNV);
+		pcm_output_stereo(&p, IID_CAP_ENC);
+	} else {
+		pcm_output_mono(&p, IID_CAP_CNV);
+		pcm_output_mono(&p, IID_CAP_ENC);
+	}
 	cmd_end(&p, cmd);
 	finish(&p);
 	if (!command(&p, "mic: the capture graph's configuration") ||
@@ -1232,7 +1958,7 @@ mic_capture_range(uint32_t type, uint32_t index, void (*select)(unsigned), unsig
 	uint32_t ms = 500;
 
 	(void)PE_parse_boot_argn("dadamic_ms", &ms, sizeof(ms));
-	if (!mic_graphs_start(type, index)) {
+	if (!mic_graphs_start(type, index, 1u)) {
 		return;
 	}
 	for (unsigned idx = 0; idx < count && !mic_quiescing; idx++) {
@@ -1249,7 +1975,7 @@ mic_capture_range(uint32_t type, uint32_t index, void (*select)(unsigned), unsig
 		__atomic_store_n(&mic_done, 0u, __ATOMIC_RELEASE);
 		start = mach_absolute_time();
 		while (asked < MIC_SLOTS && asked < want) {
-			(void)mic_read(asked % MIC_SLOTS);
+			(void)mic_read(asked % MIC_SLOTS, MIC_PERIOD);
 			asked++;
 		}
 		while (seen < want && ns < (uint64_t)ms * 4 * NSEC_PER_MSEC && !mic_quiescing) {
@@ -1278,7 +2004,7 @@ mic_capture_range(uint32_t type, uint32_t index, void (*select)(unsigned), unsig
 				}
 				if (nframes > 0) {
 					const volatile int16_t *x =
-					    (const volatile int16_t *)(buffer + MIC_OFFSET + slot * MIC_PERIOD + off);
+					    (const volatile int16_t *)(buffer + MIC_OFFSET + slot * MIC_STEREO_PERIOD + off);
 
 					__builtin_arm_dsb(0xf);
 					for (uint32_t i = 0; i < nframes; i++) {
@@ -1295,7 +2021,7 @@ mic_capture_range(uint32_t type, uint32_t index, void (*select)(unsigned), unsig
 				mic_cap_periods++;
 				seen++;
 				if (asked < want && !mic_quiescing) {
-					(void)mic_read(asked % MIC_SLOTS);
+					(void)mic_read(asked % MIC_SLOTS, MIC_PERIOD);
 					asked++;
 				}
 			}
@@ -1469,10 +2195,12 @@ wcd_bits(uint16_t reg, uint8_t mask, uint8_t value)
 
 static uint32_t mic_mport = 2, mic_si = 1, mic_lane = 2, mic_div2;
 
-/* the codec's DP1 and the master's port in bank b (channel 1 on, or off) */
+/* the codec's DP1 and the master's port in bank b (ch_en: 0x01 mono ADC1, 0x03 stereo ADC1+ADC2) */
 static void
-swr_ports(uint8_t b, bool on)
+swr_ports(uint8_t b, bool on, uint8_t ch_en)
 {
+	uint8_t active = on ? ch_en : 0u;
+
 	if (mic_div2) {
 		swr_write(0xf, SWRS_SCP_DIV2(b), 1);
 	}
@@ -1481,8 +2209,8 @@ swr_ports(uint8_t b, bool on)
 	swr_write(wcd_dev, SWRS_DP1_OFFSET1(b), 0);
 	swr_write(wcd_dev, SWRS_DP1_OFFSET2(b), 0);
 	swr_write(wcd_dev, SWRS_DP1_LANE(b), (uint8_t)mic_lane);
-	swr_write(wcd_dev, SWRS_DP1_CH_EN(b), on ? 1 : 0);
-	wr(swrm + SWRM_DP_CTRL(mic_mport, b), (on ? 1u : 0u) << 24 | (mic_si & 0xff));
+	swr_write(wcd_dev, SWRS_DP1_CH_EN(b), active);
+	wr(swrm + SWRM_DP_CTRL(mic_mport, b), (uint32_t)active << 24 | (mic_si & 0xff));
 	wr(swrm + SWRM_DP_CTRL2(mic_mport, b), mic_lane);
 	wr(swrm + SWRM_DP_HCTRL(mic_mport, b), 0xf0);
 }
@@ -1492,6 +2220,16 @@ mic_select_amic(unsigned k)
 {
 	/* ADC1's input: AMIC k+1 (TX_NEW_CH12_MUX bits 2:0) */
 	(void)wcd_bits(WCD_TX_NEW_CH12_MUX, 0x07, (uint8_t)(k + 1));
+	delay_for_interval(150, NSEC_PER_MSEC);
+}
+
+static void
+mic_select_amic_pair(uint8_t primary_amic, uint8_t secondary_amic, uint32_t channels)
+{
+	uint8_t mask = (channels >= 2u) ? 0x3fu : 0x07u;
+	uint8_t val = (uint8_t)((primary_amic & 0x07u) | ((channels >= 2u) ? ((secondary_amic & 0x07u) << 3) : 0u));
+
+	(void)wcd_bits(WCD_TX_NEW_CH12_MUX, mask, val);
 	delay_for_interval(150, NSEC_PER_MSEC);
 }
 
@@ -1509,9 +2247,10 @@ mic_swr_down(void)
 		(void)wcd_bits(WCD_ANA_BIAS, 0xc0, 0x00);
 		us_wait(1000);
 	}
-	/* 2. Mute/disable TX decimator 0 & SoundWire master, and restore LPI pins before releasing PRM */
+	/* 2. Mute/disable TX decimators 0 & 1, SoundWire master, and restore LPI pins before releasing PRM */
 	if (lpass_clocked && txm != 0) {
 		wr(txm + 0x0400, (rd(txm + 0x0400) | 0x10u) & ~0x20u);
+		wr(txm + 0x0480, (rd(txm + 0x0480) | 0x10u) & ~0x20u);
 	}
 	if (lpass_clocked && swrm != 0) {
 		wr(swrm + SWRM_COMP_CFG, 0);
@@ -1547,15 +2286,18 @@ mic_swr_down(void)
 	}
 	wcd_dev = 0;
 	mic_hw_active = false;
+	__atomic_store_n(&mic_hw_channels, 0u, __ATOMIC_RELEASE);
 }
 
 static bool
-mic_swr_up(void)
+mic_swr_up(const struct hakios_dada_mic_hw_plan *plan)
 {
 	vm_offset_t lpi, tlmm, va;
 	uint32_t gain = 10, mode = 3, rate = 0, vol = 20, smic = 1, hw, cfg, chen = 0, prm_mask;
 	uint8_t id[4] = { 0 }, b, scp = 0, cur_bank = 0xff;
 	bool linked = false, nx = is_nx789j(), v_l15, v_l2i, v_bob1, chip_ok = true;
+	struct hakios_dada_mic_hw_plan local_plan;
+	const struct hakios_dada_mic_hw_plan *p;
 
 	(void)PE_parse_boot_argn("dadamic_lane", &mic_lane, sizeof(mic_lane));
 	(void)PE_parse_boot_argn("dadamic_si", &mic_si, sizeof(mic_si));
@@ -1569,6 +2311,12 @@ mic_swr_up(void)
 	(void)PE_parse_boot_argn("dadamic_chen", &chen, sizeof(chen));
 	if (mic_mport == 0 || mic_mport > 5) {
 		mic_mport = 2;
+	}
+	if (plan != NULL) {
+		p = plan;
+	} else {
+		hakios_dada_mic_plan_hw(NULL, mode, &local_plan);
+		p = &local_plan;
 	}
 
 	wcd_dev = 0;
@@ -1718,7 +2466,7 @@ mic_swr_up(void)
 				wcd_dev_id_lo = lo;
 				wcd_dev_id_hi = rd(swrm + SWRM_DEV_ID_2(d));
 				say("mic: WCD9395 TX dev=%u (ID %#x%08x, status %u) after %d ms\n", d,
-				    wcd_dev_id_hi, lo, st, waited);
+				    wcd_dev_id_hi, wcd_dev_id_lo, st, waited);
 			}
 		}
 		if (wcd_dev == 0) {
@@ -1798,18 +2546,22 @@ mic_swr_up(void)
 		(void)wcd_bits(WCD_ANA_MICB(n), 0xc0, 0x40);
 	}
 	delay_for_interval(1, NSEC_PER_MSEC);
-	/* ADC1 (wcd939x_codec_enable_adc(), its gain, wcd939x_tx_swr_ctrl()'s TX clock rate in both banks) */
+	/* ADC1 (+ ADC2 for dual-mic stereo/beamforming): gain, clocks, TX clock rate in both banks */
 	(void)wcd_bits(WCD_ANA_TX_CH1, 0x1f, (uint8_t)gain);
+	if (p->channels >= 2u) {
+		(void)wcd_bits(WCD_ANA_TX_CH2, 0x1f, (uint8_t)gain);
+	}
 	(void)wcd_bits(WCD_CDC_ANA_CLK_CTL, 0x08, 0x08);
 	(void)wcd_bits(WCD_CDC_ANA_CLK_CTL, 0x10, 0x10);
 	(void)wcd_bits(WCD_SWR_TX_CLK_RATE, 0xff, (uint8_t)(rate | rate << 4));
-	/* ADC1's request (wcd939x_adc_enable_req()) */
+	/* ADC1 (+ ADC2) enable request (wcd939x_adc_enable_req()) */
 	(void)wcd_bits(WCD_CDC_REQ_CTL, 0x02, 0x02);
 	(void)wcd_bits(WCD_CDC_REQ_CTL, 0x01, 0x00);
-	(void)wcd_bits(WCD_ANA_TX_CH2, 0x40, 0x40);
-	(void)wcd_bits(WCD_CDC_TX_ANA_MODE_0_1, 0x0f, (uint8_t)mode);
-	(void)wcd_bits(WCD_CDC_DIG_CLK_CTL, 0x10, 0x10);
-	(void)wcd_bits(WCD_ANA_TX_CH2, 0x40, 0x00);
+	(void)wcd_bits(WCD_ANA_TX_CH2, p->wcd_hpf_mask, p->wcd_hpf_mask);
+	(void)wcd_bits(WCD_CDC_TX_ANA_MODE_0_1, (p->channels >= 2u) ? 0xffu : 0x0fu, p->wcd_ana_mode_val);
+	(void)wcd_bits(WCD_CDC_DIG_CLK_CTL, p->wcd_dig_clk_mask, p->wcd_dig_clk_mask);
+	(void)wcd_bits(WCD_ANA_TX_CH2, p->wcd_hpf_mask, 0x00);
+	(void)wcd_bits(WCD_TX_NEW_CH12_MUX, (p->channels >= 2u) ? 0x3fu : 0x07u, p->wcd_ch12_mux);
 	if (chen) {                                             /* (a test: the TX channels' enable bits by hand) */
 		(void)wcd_bits(WCD_ANA_TX_CH2, 0x80, 0x80);
 		(void)wcd_bits(0x3011, 0x80, 0x80);
@@ -1822,7 +2574,7 @@ mic_swr_up(void)
 	b = (rd(swrm + SWRM_MCP_STATUS) & 1) ? 0 : 1;
 	swr_write(wcd_dev, SWRS_DP1_BLOCK_CTRL1, 0);            /* word length 1 */
 	wr(swrm + SWRM_DP_BLOCK_CTRL1(mic_mport), 0);
-	swr_ports(b, true);
+	swr_ports(b, true, p->swr_dp1_ch_en);
 	wr(swrm + SWRM_FRAME_CTRL(b), (rd(swrm + SWRM_FRAME_CTRL(b)) & ~0xffu) | 1u << 3 | 7u);
 	swr_write(0xf, SWRS_SCP_FRAME_CTRL(b), 1u << 3 | 7u);
 	for (unsigned i = 0; i < 10; i++) {
@@ -1838,7 +2590,7 @@ mic_swr_up(void)
 		mic_swr_down();
 		return false;
 	}
-	swr_ports(b ? 0 : 1, true);
+	swr_ports(b ? 0 : 1, true, p->swr_dp1_ch_en);
 	wr(swrm + SWRM_FRAME_CTRL(b ? 0 : 1), (rd(swrm + SWRM_FRAME_CTRL(b ? 0 : 1)) & ~0xffu) | 1u << 3 | 7u);
 	(void)swr_read(wcd_dev, SWRS_SCP_CONTROL, &scp);
 	{
@@ -1851,7 +2603,7 @@ mic_swr_up(void)
 		    b, ch, si, lane, scp, mic_mport, rd(swrm + SWRM_DP_CTRL(mic_mport, b)),
 		    rd(swrm + SWRM_DP_CTRL2(mic_mport, b)), rd(swrm + SWRM_INT_STATUS));
 	}
-	/* the TX macro's decimator 0 from SMIC MUX0 (default 1 = SWR_MIC0; override dadamic_smic=), 48 kHz; HPF 150 Hz */
+	/* TX macro decimator 0 (SWR_MIC0 <- ADC1) + optional decimator 1 (SWR_MIC1 <- ADC2), 48 kHz, HPF 150 Hz */
 	wr(txm + 0x0404, rd(txm + 0x0404) & ~0x87u);            /* not DMIC, mode 0 */
 	wr(txm + 0x0100, (rd(txm + 0x0100) & ~0x0fu) | (smic & 0x0fu));
 	wr(txm + 0x0104, (rd(txm + 0x0104) & ~0x03u) | 1);      /* DEC0 MUX: SWR_MIC */
@@ -1861,12 +2613,36 @@ mic_swr_up(void)
 	wr(txm + 0x0404, (rd(txm + 0x0404) & ~0x60u) | 2u << 5);
 	wr(txm + 0x0418, (rd(txm + 0x0418) & ~3u) | 2);
 	wr(txm + 0x0418, (rd(txm + 0x0418) & ~3u) | 1);
+	if (p->txm_dec1_enable != 0u) {
+		uint32_t smic1 = ((smic + 1u) & 0x0fu);         /* 2 = SWR_MIC1 (ADC2 -> DP1 ch2) */
+
+		wr(txm + 0x0484, rd(txm + 0x0484) & ~0x87u);
+		wr(txm + 0x0108, (rd(txm + 0x0108) & ~0x0fu) | smic1);
+		wr(txm + 0x010c, (rd(txm + 0x010c) & ~0x03u) | 1); /* DEC1 MUX: SWR_MIC */
+		wr(txm + 0x0480, (rd(txm + 0x0480) & ~0x0fu) | 4);
+		wr(txm + 0x0480, rd(txm + 0x0480) | 0x10);
+		wr(txm + 0x0480, rd(txm + 0x0480) | 0x20);
+		wr(txm + 0x0484, (rd(txm + 0x0484) & ~0x60u) | 2u << 5);
+		wr(txm + 0x0498, (rd(txm + 0x0498) & ~3u) | 2);
+		wr(txm + 0x0498, (rd(txm + 0x0498) & ~3u) | 1);
+	}
 	delay_for_interval(6, NSEC_PER_MSEC);
 	wr(txm + 0x040c, vol);
+	if (p->txm_dec1_enable != 0u) {
+		wr(txm + 0x048c, vol);
+	}
 	delay_for_interval(100, NSEC_PER_MSEC);
 	wr(txm + 0x0400, rd(txm + 0x0400) & ~0x10u);
-	say("mic: TX decimator 0: mux %#x/%#x ctl %#x cfg0 %#x sec2 %#x vol %#x\n", rd(txm + 0x100), rd(txm + 0x104), rd(txm + 0x400),
-	    rd(txm + 0x404), rd(txm + 0x418), rd(txm + 0x40c));
+	if (p->txm_dec1_enable != 0u) {
+		wr(txm + 0x0480, rd(txm + 0x0480) & ~0x10u);
+	}
+	say("mic: TX dec0: mux %#x/%#x ctl %#x cfg0 %#x sec2 %#x vol %#x (ch=%u amic=%u/%u)\n",
+	    rd(txm + 0x100), rd(txm + 0x104), rd(txm + 0x400), rd(txm + 0x404), rd(txm + 0x418), rd(txm + 0x40c),
+	    p->channels, p->primary_amic, p->secondary_amic);
+	if (p->txm_dec1_enable != 0u) {
+		say("mic: TX dec1: mux %#x/%#x ctl %#x cfg0 %#x sec2 %#x vol %#x\n",
+		    rd(txm + 0x108), rd(txm + 0x10c), rd(txm + 0x480), rd(txm + 0x484), rd(txm + 0x498), rd(txm + 0x48c));
+	}
 	{
 		static const uint16_t regs[] = { 0x3001, 0x300e, 0x300f, 0x3010, 0x3011, 0x3012, 0x3013, 0x3022, 0x3023, 0x3025, 0x3026,
 			                         0x3127, 0x3128, 0x3405, 0x3406, 0x3408, 0x3409, 0x3410, 0x3417, 0x3457, 0x345a, 0x34d0 };
@@ -1892,6 +2668,7 @@ mic_swr_up(void)
 		return false;
 	}
 	mic_hw_active = true;
+	__atomic_store_n(&mic_hw_channels, p->channels, __ATOMIC_RELEASE);
 	return true;
 }
 
@@ -1901,7 +2678,7 @@ mic_swr(void)
 	uint32_t amic = 0;
 
 	(void)PE_parse_boot_argn("dadamic_amic", &amic, sizeof(amic));
-	if (mic_swr_up()) {
+	if (mic_swr_up(NULL)) {
 		if (amic >= 1 && amic <= 5) {
 			mic_capture_range(1, 4, mic_select_amic, amic - 1, 1, "AMIC");
 		} else {
@@ -1931,55 +2708,234 @@ mic_swr_thread(void *arg __unused, wait_result_t wr_ __unused)
 
 /*
  * dadamic=3: the microphone for iOS. /dev/redwood-mic gives RedwoodAudio.driver's input device "Codec"
- * (userland/src/audio_plugin.c) what the microphone hears: 16-bit samples, one channel, 48 kHz, as redwood_mic.c gave it on
- * redwood. The path (mic_swr_up(): the codec, SoundWire, the TX macro) comes up the first time iOS opens the device and stays
- * up; the DSP's graphs run only while the device is open, so the microphone is listened to only while iOS records. A read
- * never waits: it gives what has come, keeping the reader about 40 ms behind the DSP; the plug-in makes up the rest with silence.
- * Boot-arg dadamic_amic=N: which of the codec's analog inputs (1..5) is iOS's microphone (1).
+ * (userland/audio_plugin.c) what the microphone hears: 16-bit samples at 48 kHz (1ch mono by default
+ * for 100% legacy compatibility, or 2ch Bottom+Top interleaved stereo / dual-mic beam via
+ * REDWOOD_AUDIO_SET_MIC_CONFIG). The path (mic_swr_up(): WCD9395, SoundWire DP1, TX macro) comes up
+ * on first open and returns to standby after 300 ms idle (held warm during VoLTE/VoNR DTX).
+ * Boot-arg dadamic_amic=N: default primary analog input (1..5, default 1 = Bottom AMIC1).
  */
-#define MRING_FRAMES            16384           /* 341 ms; a power of two */
-#define MRING_KEEP              1920            /* 40 ms behind the DSP */
-#define MRING_MOST              4800            /* more than 100 ms waiting: the oldest is skipped */
 #define MIC_WANT_DEV            1u              /* /dev/redwood-mic open (cleared on VFS last close) */
 #define MIC_WANT_SELFTEST       2u              /* dadamic_selftest active (disjoint from userland open) */
 
-static int16_t *mring;
+static int16_t *mring;                          /* stereo interleaved [MRING_FRAMES * 2] (L=primary, R=secondary) */
 static volatile uint64_t mring_written;
 static uint64_t mring_read, mring_skipped, mring_dry;
 static bool mring_primed;
 static volatile uint32_t mic_ios_wants;
+static LCK_SPIN_DECLARE(cfg_lock, &daudio_group);
+
+int
+hakios_dada_audio_set_voice_mode(uint32_t mode)
+{
+	uint32_t prev, cur_route;
+
+	if (mode > REDWOOD_AUDIO_VOICE_EARPIECE) {
+		return EINVAL;
+	}
+	prev = __atomic_exchange_n(&voice_mode, mode, __ATOMIC_ACQ_REL);
+	if (prev != mode) {
+		__atomic_add_fetch(&voice_mode_changes, 1u, __ATOMIC_RELAXED);
+		/* Keep unified route synced when switching between normal and local earpiece voice modes */
+		cur_route = __atomic_load_n(&audio_route, __ATOMIC_ACQUIRE);
+		if (mode == REDWOOD_AUDIO_VOICE_EARPIECE && cur_route == REDWOOD_AUDIO_ROUTE_SPEAKER) {
+			__atomic_store_n(&audio_route, REDWOOD_AUDIO_ROUTE_RECEIVER, __ATOMIC_RELEASE);
+			__atomic_add_fetch(&route_changes, 1u, __ATOMIC_RELAXED);
+		} else if (mode != REDWOOD_AUDIO_VOICE_EARPIECE && cur_route == REDWOOD_AUDIO_ROUTE_RECEIVER) {
+			__atomic_store_n(&audio_route, REDWOOD_AUDIO_ROUTE_SPEAKER, __ATOMIC_RELEASE);
+			__atomic_add_fetch(&route_changes, 1u, __ATOMIC_RELAXED);
+		}
+		say("voice_mode %u -> %u (route=%u, changes=%u)\n", prev, mode,
+		    __atomic_load_n(&audio_route, __ATOMIC_ACQUIRE),
+		    __atomic_load_n(&voice_mode_changes, __ATOMIC_RELAXED));
+		wakeup(&mic_event);
+	}
+	return 0;
+}
+
+uint32_t
+hakios_dada_audio_get_voice_mode(void)
+{
+	return __atomic_load_n(&voice_mode, __ATOMIC_ACQUIRE);
+}
+
+int
+hakios_dada_audio_set_route(uint32_t route)
+{
+	uint32_t prev;
+
+	if (route > REDWOOD_AUDIO_ROUTE_MAX) {
+		return EINVAL;
+	}
+	prev = __atomic_exchange_n(&audio_route, route, __ATOMIC_ACQ_REL);
+	if (prev != route) {
+		__atomic_add_fetch(&route_changes, 1u, __ATOMIC_RELAXED);
+		say("audio_route %u -> %u (vmode=%u, changes=%u)\n", prev, route,
+		    __atomic_load_n(&voice_mode, __ATOMIC_ACQUIRE),
+		    __atomic_load_n(&route_changes, __ATOMIC_RELAXED));
+		wakeup(&mic_event);
+	}
+	return 0;
+}
+
+uint32_t
+hakios_dada_audio_get_route(void)
+{
+	return __atomic_load_n(&audio_route, __ATOMIC_ACQUIRE);
+}
+
+int
+hakios_dada_audio_set_mic_config(const struct redwood_mic_config *cfg)
+{
+	struct redwood_mic_config next;
+
+	if (cfg == NULL || cfg->mode > REDWOOD_MIC_MODE_DUAL_BEAM || cfg->channels > 2u ||
+	    cfg->primary_amic > 5u || cfg->secondary_amic > 5u) {
+		return EINVAL;
+	}
+	next = *cfg;
+	if (next.primary_amic == 0u) {
+		next.primary_amic = 1u;
+	}
+	if (next.secondary_amic == 0u) {
+		next.secondary_amic = 3u;
+	}
+	if (next.mode == REDWOOD_MIC_MODE_STEREO) {
+		next.channels = 2u;
+	} else if (next.mode == REDWOOD_MIC_MODE_DUAL_BEAM) {
+		next.channels = 1u;
+	} else if (next.channels == 0u) {
+		next.channels = 1u;
+	}
+	next.aec_enable = next.aec_enable ? 1u : 0u;
+	next.reserved = 0u;
+
+	lck_spin_lock(&cfg_lock);
+	mic_cfg = next;
+	lck_spin_unlock(&cfg_lock);
+	__atomic_add_fetch(&mic_cfg_gen, 1u, __ATOMIC_RELEASE);
+	wakeup(&mic_event);
+	say("mic: config updated: mode=%u ch=%u amic=%u/%u aec=%u\n",
+	    next.mode, next.channels, next.primary_amic, next.secondary_amic, next.aec_enable);
+	return 0;
+}
+
+void
+hakios_dada_audio_get_mic_config(struct redwood_mic_config *out)
+{
+	if (out == NULL) {
+		return;
+	}
+	lck_spin_lock(&cfg_lock);
+	*out = mic_cfg;
+	lck_spin_unlock(&cfg_lock);
+}
+
+int
+hakios_dada_audio_read_ref(struct redwood_audio_ref_chunk *chunk)
+{
+	uint32_t req, got;
+
+	if (chunk == NULL) {
+		return EINVAL;
+	}
+	req = chunk->frames_req;
+	if (req > REDWOOD_AUDIO_REF_MAX_FRAMES) {
+		req = REDWOOD_AUDIO_REF_MAX_FRAMES;
+	}
+	got = ref_ring_pull_mono(chunk->samples, req, &ref_hal_read);
+	if (got < req) {
+		memset(&chunk->samples[got], 0, (size_t)(req - got) * sizeof(int16_t));
+	}
+	chunk->frames_got = got;
+	chunk->route = __atomic_load_n(&audio_route, __ATOMIC_ACQUIRE);
+	chunk->active = __atomic_load_n(&ref_active, __ATOMIC_ACQUIRE);
+	return 0;
+}
+
+int
+hakios_dada_audio_set_aec_config(const struct redwood_aec_config *cfg)
+{
+	struct redwood_aec_config next;
+
+	if (cfg == NULL) {
+		return EINVAL;
+	}
+	next.enable = cfg->enable ? 1u : 0u;
+	next.hpf_enable = cfg->hpf_enable ? 1u : 0u;
+	next.step_shift = (cfg->step_shift >= 1u && cfg->step_shift <= 6u) ? cfg->step_shift : 3u;
+	next.dtd_thresh_q8 = (cfg->dtd_thresh_q8 >= 32u && cfg->dtd_thresh_q8 <= 512u) ? cfg->dtd_thresh_q8 : 154u;
+
+	lck_spin_lock(&cfg_lock);
+	aec_cfg = next;
+	lck_spin_unlock(&cfg_lock);
+	say("mic: aec config: en=%u hpf=%u shift=%u dtd_q8=%u\n",
+	    next.enable, next.hpf_enable, next.step_shift, next.dtd_thresh_q8);
+	return 0;
+}
+
+void
+hakios_dada_audio_get_aec_config(struct redwood_aec_config *out)
+{
+	if (out == NULL) {
+		return;
+	}
+	lck_spin_lock(&cfg_lock);
+	*out = aec_cfg;
+	lck_spin_unlock(&cfg_lock);
+}
 
 static int
 mic_dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 {
 	uint64_t written = __atomic_load_n(&mring_written, __ATOMIC_ACQUIRE), avail, want;
+	uint32_t vmode = __atomic_load_n(&voice_mode, __ATOMIC_ACQUIRE);
+	uint32_t rmode = __atomic_load_n(&audio_route, __ATOMIC_ACQUIRE);
+	struct hakios_dada_route_plan rp;
+	struct redwood_mic_config cfg;
+	uint32_t out_ch, frame_bytes;
 	int error = 0;
 
-	if (mring == NULL || uio_resid(uio) < 2) {
+	hakios_dada_audio_plan_route(rmode, vmode, &rp);
+	if (!rp.local_mic_allowed) {
+		/* BT HFP call owns capture; yield zero bytes so CoreAudio HAL emits clean silence */
 		return 0;
 	}
-	want = (uint64_t)uio_resid(uio) / 2;
-	avail = written - mring_read;
-	if (avail > MRING_MOST) {
-		mring_skipped += avail - MRING_KEEP;
-		mring_read = written - MRING_KEEP;
-		avail = MRING_KEEP;
-	}
-	if (!mring_primed) {
-		if (avail < MRING_KEEP) {
-			return 0;
-		}
-		mring_primed = true;
-	}
-	if (avail < want) {
-		mring_dry++;
-		mring_primed = false;
-	}
-	while (want > 0 && avail > 0 && error == 0) {
-		uint64_t at = mring_read % MRING_FRAMES, n = want < avail ? want : avail;
+	hakios_dada_audio_get_mic_config(&cfg);
+	out_ch = (cfg.mode == REDWOOD_MIC_MODE_STEREO ||
+	    (cfg.mode == REDWOOD_MIC_MODE_MONO && cfg.channels >= 2u)) ? 2u : 1u;
+	frame_bytes = out_ch * 2u;
 
-		n = n < MRING_FRAMES - at ? n : MRING_FRAMES - at;
-		error = uiomove((caddr_t)&mring[at], (int)(n * 2), uio);
+	if (mring == NULL || uio_resid(uio) < (user_ssize_t)frame_bytes) {
+		return 0;
+	}
+	want = (uint64_t)uio_resid(uio) / frame_bytes;
+	avail = hakios_dada_mring_adjust_read(vmode, written, &mring_read, &mring_primed,
+	    &mring_skipped, &mring_dry, want);
+	if (avail == 0u) {
+		return 0;
+	}
+	while (want > 0u && avail > 0u && error == 0) {
+		uint64_t at = mring_read % MRING_FRAMES;
+		uint64_t n = want < avail ? want : avail;
+
+		n = n < (MRING_FRAMES - at) ? n : (MRING_FRAMES - at);
+		if (out_ch == 2u) {
+			error = uiomove((caddr_t)&mring[at * 2u], (int)(n * 4u), uio);
+		} else {
+			int16_t tmp[128];
+
+			if (n > 128u) {
+				n = 128u;
+			}
+			if (cfg.mode == REDWOOD_MIC_MODE_DUAL_BEAM) {
+				hakios_dada_mic_dual_beam_mix(&mring[at * 2u], tmp, (uint32_t)n);
+			} else {
+				for (uint64_t i = 0; i < n; i++) {
+					tmp[i] = mring[(at + i) * 2u];
+				}
+			}
+			error = uiomove((caddr_t)tmp, (int)(n * 2u), uio);
+		}
 		mring_read += n;
 		want -= n;
 		avail -= n;
@@ -1988,11 +2944,40 @@ mic_dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 }
 
 static int
+mic_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __unused struct proc *p)
+{
+	switch (cmd) {
+	case REDWOOD_AUDIO_SET_VOICE_MODE:
+		return hakios_dada_audio_set_voice_mode(*(const uint32_t *)data);
+	case REDWOOD_AUDIO_GET_VOICE_MODE:
+		*(uint32_t *)data = hakios_dada_audio_get_voice_mode();
+		return 0;
+	case REDWOOD_AUDIO_SET_ROUTE:
+		return hakios_dada_audio_set_route(*(const uint32_t *)data);
+	case REDWOOD_AUDIO_GET_ROUTE:
+		*(uint32_t *)data = hakios_dada_audio_get_route();
+		return 0;
+	case REDWOOD_AUDIO_SET_MIC_CONFIG:
+		return hakios_dada_audio_set_mic_config((const struct redwood_mic_config *)data);
+	case REDWOOD_AUDIO_GET_MIC_CONFIG:
+		hakios_dada_audio_get_mic_config((struct redwood_mic_config *)data);
+		return 0;
+	case REDWOOD_AUDIO_SET_AEC_CONFIG:
+		return hakios_dada_audio_set_aec_config((const struct redwood_aec_config *)data);
+	case REDWOOD_AUDIO_GET_AEC_CONFIG:
+		hakios_dada_audio_get_aec_config((struct redwood_aec_config *)data);
+		return 0;
+	default:
+		return ENOTTY;
+	}
+}
+
+static int
 mic_dev_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
 {
 	__atomic_add_fetch(&mic_opens, 1u, __ATOMIC_RELAXED);
 	__atomic_or_fetch(&mic_ios_wants, MIC_WANT_DEV, __ATOMIC_ACQ_REL);
-	wakeup(&mic_ios_wants);
+	wakeup((void *)(uintptr_t)&mic_ios_wants);
 	return 0;
 }
 
@@ -2008,34 +2993,56 @@ mic_dev_close(__unused dev_t dev, __unused int flags, __unused int type, __unuse
 
 static const struct cdevsw mic_cdevsw = {
 	.d_open = mic_dev_open, .d_close = mic_dev_close, .d_read = mic_dev_read, .d_write = eno_rdwrt,
-	.d_ioctl = eno_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select,
+	.d_ioctl = mic_dev_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select,
 	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
 };
 
 static void
 mic_ios_thread(void *arg __unused, wait_result_t wr_ __unused)
 {
-	uint32_t amic = 1, keep_warm = 0;
+	uint32_t amic = 1, keep_warm = 0, adc_mode = 3;
+	uint32_t up_hw_ch = 0, applied_gen = 0;
+	uint8_t applied_pri = 0, applied_sec = 0;
 	bool up = false;
 
 	(void)PE_parse_boot_argn("dadamic_amic", &amic, sizeof(amic));
 	(void)PE_parse_boot_argn("dadamic_keep", &keep_warm, sizeof(keep_warm));
+	(void)PE_parse_boot_argn("dadamic_mode", &adc_mode, sizeof(adc_mode));
 	if (amic < 1 || amic > 5) {
 		amic = 1;
 	}
+	lck_spin_lock(&cfg_lock);
+	mic_cfg.primary_amic = amic;
+	lck_spin_unlock(&cfg_lock);
+
 	while (!mic_quiescing) {
 		uint32_t asked = 0, seen = 0, peak = 0;
 		uint64_t began, ns, frames = 0, nonzero = 0;
+		struct redwood_mic_config cfg;
+		struct hakios_dada_mic_hw_plan plan;
+		uint32_t period_bytes, sample_align;
 
 		while (!__atomic_load_n(&mic_ios_wants, __ATOMIC_ACQUIRE) && !mic_quiescing) {
-			(void)tsleep(&mic_ios_wants, PZERO, "micwait", MAX(1, (int)(200 * hz / 1000)));
+			(void)tsleep((void *)(uintptr_t)&mic_ios_wants, PZERO, "micwait", MAX(1, (int)(200 * hz / 1000)));
 		}
 		if (mic_quiescing) {
 			break;
 		}
+		applied_gen = __atomic_load_n(&mic_cfg_gen, __ATOMIC_ACQUIRE);
+		hakios_dada_audio_get_mic_config(&cfg);
+		hakios_dada_mic_plan_hw(&cfg, adc_mode, &plan);
+		period_bytes = plan.period_bytes;
+		sample_align = plan.channels * 2u;
+
 		mic_recordings++;
+		if (up && up_hw_ch != plan.channels) {
+			say("mic: switching WCD9395 capture channels %u -> %u\n", up_hw_ch, plan.channels);
+			mic_swr_down();
+			up = false;
+			up_hw_ch = 0;
+		}
 		if (!up) {
-			up = mic_swr_up();
+			up = mic_swr_up(&plan);
 			if (!up) {
 				mic_up_fails++;
 				say("mic: the microphone's path did not come up (attempt %u/3): iOS hears silence\n", mic_up_fails);
@@ -2048,23 +3055,40 @@ mic_ios_thread(void *arg __unused, wait_result_t wr_ __unused)
 				continue;
 			}
 			mic_up_fails = 0;
-			/* Explicitly mux ADC1 -> AMIC<amic> (even for AMIC1) instead of assuming POR default */
-			mic_select_amic(amic - 1);
+			up_hw_ch = plan.channels;
+			applied_pri = plan.primary_amic;
+			applied_sec = plan.secondary_amic;
+			mic_select_amic_pair(plan.primary_amic, plan.secondary_amic, plan.channels);
 			if (swr_broken) {
-				say("mic: AMIC%u select failed: rolling back\n", amic);
+				say("mic: AMIC%u/%u select failed: rolling back\n", plan.primary_amic, plan.secondary_amic);
 				mic_swr_down();
 				up = false;
+				up_hw_ch = 0;
 				continue;
 			}
-			say("mic: the path is up (AMIC%u is iOS's microphone)\n", amic);
-		}
-		began = mach_absolute_time();
-		if (!mic_graphs_start(1, 4)) {
-			say("mic: iOS records (%u), but the DSP's graphs did not start\n", mic_recordings);
-			delay_for_interval(1000, NSEC_PER_MSEC);
-			if (!keep_warm && !__atomic_load_n(&mic_ios_wants, __ATOMIC_ACQUIRE) && up) {
+			say("mic: the path is up (ch=%u, AMIC%u%s%u)\n", plan.channels, plan.primary_amic,
+			    plan.channels >= 2u ? "+AMIC" : " secondary=", plan.secondary_amic);
+		} else if (applied_pri != plan.primary_amic || applied_sec != plan.secondary_amic) {
+			mic_select_amic_pair(plan.primary_amic, plan.secondary_amic, plan.channels);
+			applied_pri = plan.primary_amic;
+			applied_sec = plan.secondary_amic;
+			if (swr_broken) {
 				mic_swr_down();
 				up = false;
+				up_hw_ch = 0;
+				continue;
+			}
+		}
+		began = mach_absolute_time();
+		if (!mic_graphs_start(1, 4, plan.channels)) {
+			say("mic: iOS records (%u, ch=%u), but the DSP's graphs did not start\n",
+			    mic_recordings, plan.channels);
+			delay_for_interval(1000, NSEC_PER_MSEC);
+			if (hakios_dada_mic_should_teardown(__atomic_load_n(&voice_mode, __ATOMIC_ACQUIRE),
+			    keep_warm != 0, up, __atomic_load_n(&mic_ios_wants, __ATOMIC_ACQUIRE), mic_quiescing)) {
+				mic_swr_down();
+				up = false;
+				up_hw_ch = 0;
 			}
 			continue;
 		}
@@ -2072,15 +3096,17 @@ mic_ios_thread(void *arg __unused, wait_result_t wr_ __unused)
 		mring_skipped = mring_dry = 0;
 		mring_read = __atomic_load_n(&mring_written, __ATOMIC_ACQUIRE);
 		__atomic_store_n(&mic_done, 0u, __ATOMIC_RELEASE);
+		hakios_dada_aec_reset(&aec_state);
 		absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
-		say("mic: iOS records (%u): the graphs started in %llu ms\n", mic_recordings, ns / NSEC_PER_MSEC);
+		say("mic: iOS records (%u, ch=%u): the graphs started in %llu ms\n",
+		    mic_recordings, plan.channels, ns / NSEC_PER_MSEC);
 		began = mach_absolute_time();
 		while (asked < MIC_SLOTS) {
-			(void)mic_read(asked % MIC_SLOTS);
+			(void)mic_read(asked % MIC_SLOTS, period_bytes);
 			asked++;
 		}
 		while (__atomic_load_n(&mic_ios_wants, __ATOMIC_ACQUIRE) && !mic_quiescing) {
-			uint32_t done;
+			uint32_t done, cur_gen;
 
 			(void)tsleep(&mic_event, PZERO, "micios", MAX(1, (int)(100 * hz / 1000)));
 			done = __atomic_load_n(&mic_done, __ATOMIC_ACQUIRE);
@@ -2094,39 +3120,112 @@ mic_ios_thread(void *arg __unused, wait_result_t wr_ __unused)
 				if (st != 0) {
 					mic_bad_periods++;
 				} else {
-					off = (off < MIC_PERIOD) ? (off & ~1u) : 0;
-					if (bytes > MIC_PERIOD - off) {
-						bytes = MIC_PERIOD - off;
+					off = (off < period_bytes) ? (off & ~(sample_align - 1u)) : 0u;
+					if (bytes > period_bytes - off) {
+						bytes = period_bytes - off;
 					}
-					nframes = bytes / 2;
+					nframes = bytes / sample_align;
+					if (nframes > PERIOD_FRAMES) {
+						nframes = PERIOD_FRAMES;
+					}
 					if (nframes < PERIOD_FRAMES) {
 						mic_short_periods++;
 					}
 				}
-				if (nframes > 0) {
+				if (nframes > 0u) {
 					const volatile int16_t *x =
-					    (const volatile int16_t *)(buffer + MIC_OFFSET + slot * MIC_PERIOD + off);
+					    (const volatile int16_t *)(buffer + MIC_OFFSET + slot * MIC_STEREO_PERIOD + off);
 					uint64_t at = mring_written;
+					struct redwood_aec_config aec_now;
+					struct hakios_dada_route_plan rp;
+					bool run_aec;
 
 					__builtin_arm_dsb(0xf);
-					for (uint32_t i = 0; i < nframes; i++) {
-						int32_t a = x[i] < 0 ? -x[i] : x[i];
+					hakios_dada_audio_get_aec_config(&aec_now);
+					hakios_dada_audio_plan_route(
+					    __atomic_load_n(&audio_route, __ATOMIC_ACQUIRE),
+					    __atomic_load_n(&voice_mode, __ATOMIC_ACQUIRE), &rp);
+					run_aec = (aec_now.enable != 0u || cfg.aec_enable != 0u) && rp.local_amp_allowed;
+					if (run_aec) {
+						uint32_t got_ref = ref_ring_pull_mono(aec_ref_tmp, nframes, &ref_aec_read);
 
-						peak = MAX(peak, (uint32_t)a);
-						if (a != 0) {
-							nonzero++;
+						if (got_ref < nframes) {
+							memset(&aec_ref_tmp[got_ref], 0,
+							    (size_t)(nframes - got_ref) * sizeof(int16_t));
 						}
-						mring[(at + i) % MRING_FRAMES] = x[i];
+						aec_now.enable = 1u;
+					}
+					if (plan.channels >= 2u) {
+						if (run_aec) {
+							for (uint32_t i = 0; i < nframes; i++) {
+								aec_near_tmp[i] = x[2u * i];
+							}
+							hakios_dada_aec_process(&aec_state, &aec_now,
+							    aec_ref_tmp, aec_near_tmp, nframes);
+						}
+						for (uint32_t i = 0; i < nframes; i++) {
+							int16_t l = run_aec ? aec_near_tmp[i] : x[2u * i];
+							int16_t r = x[2u * i + 1u];
+							int32_t al = l < 0 ? -(int32_t)l : (int32_t)l;
+							int32_t ar = r < 0 ? -(int32_t)r : (int32_t)r;
+							uint64_t idx = (at + i) % MRING_FRAMES;
+
+							peak = MAX(peak, (uint32_t)MAX(al, ar));
+							if (al != 0 || ar != 0) {
+								nonzero++;
+							}
+							mring[idx * 2u] = l;
+							mring[idx * 2u + 1u] = r;
+						}
+					} else {
+						for (uint32_t i = 0; i < nframes; i++) {
+							aec_near_tmp[i] = x[i];
+						}
+						if (run_aec) {
+							hakios_dada_aec_process(&aec_state, &aec_now,
+							    aec_ref_tmp, aec_near_tmp, nframes);
+						}
+						for (uint32_t i = 0; i < nframes; i++) {
+							int16_t s = aec_near_tmp[i];
+							int32_t a = s < 0 ? -(int32_t)s : (int32_t)s;
+							uint64_t idx = (at + i) % MRING_FRAMES;
+
+							peak = MAX(peak, (uint32_t)a);
+							if (a != 0) {
+								nonzero++;
+							}
+							mring[idx * 2u] = s;
+							mring[idx * 2u + 1u] = s;
+						}
 					}
 					__atomic_store_n(&mring_written, at + nframes, __ATOMIC_RELEASE);
 					frames += nframes;
 				}
 				mic_cap_periods++;
 				if (__atomic_load_n(&mic_ios_wants, __ATOMIC_ACQUIRE) && !mic_quiescing) {
-					(void)mic_read(slot);
+					(void)mic_read(slot, period_bytes);
 					asked++;
 				}
 				seen++;
+			}
+			cur_gen = __atomic_load_n(&mic_cfg_gen, __ATOMIC_ACQUIRE);
+			if (cur_gen != applied_gen) {
+				struct redwood_mic_config next_cfg;
+				struct hakios_dada_mic_hw_plan next_plan;
+
+				hakios_dada_audio_get_mic_config(&next_cfg);
+				hakios_dada_mic_plan_hw(&next_cfg, adc_mode, &next_plan);
+				applied_gen = cur_gen;
+				cfg = next_cfg;
+				if (next_plan.channels != plan.channels) {
+					/* Channel count changed (1ch <-> 2ch): cleanly restart DSP graph & WCD DP1 */
+					break;
+				}
+				if (next_plan.primary_amic != applied_pri || next_plan.secondary_amic != applied_sec) {
+					mic_select_amic_pair(next_plan.primary_amic, next_plan.secondary_amic, plan.channels);
+					applied_pri = next_plan.primary_amic;
+					applied_sec = next_plan.secondary_amic;
+				}
 			}
 		}
 		for (unsigned i = 0; i < 6 && __atomic_load_n(&mic_done, __ATOMIC_ACQUIRE) < asked && !mic_quiescing; i++) {
@@ -2138,18 +3237,28 @@ mic_ios_thread(void *arg __unused, wait_result_t wr_ __unused)
 		}
 		mic_cap_nonzero += nonzero;
 		absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
-		say("mic: iOS stopped (%u) after %llu ms: %llu ms heard, peak %u nz %llu; skip %llu dry %llu short %u bad %u\n",
-		    mic_recordings, ns / NSEC_PER_MSEC, frames * 1000 / RATE, peak, nonzero, mring_skipped, mring_dry,
-		    mic_short_periods, mic_bad_periods);
-		/* Return hardware to zero-power standby after 300 ms idle grace (unless dadamic_keep=1) */
+		say("mic: iOS stopped (%u, ch=%u) after %llu ms: %llu ms heard, peak %u nz %llu; skip %llu dry %llu short %u bad %u\n",
+		    mic_recordings, plan.channels, ns / NSEC_PER_MSEC, frames * 1000 / RATE, peak, nonzero,
+		    mring_skipped, mring_dry, mic_short_periods, mic_bad_periods);
+		/* Return hardware to zero-power standby after 300 ms idle grace (unless dadamic_keep=1 or voice DTX) */
 		if (!keep_warm && up && !mic_quiescing) {
+			uint32_t vmode_now = __atomic_load_n(&voice_mode, __ATOMIC_ACQUIRE);
+
 			for (unsigned w = 0; w < 30 && !__atomic_load_n(&mic_ios_wants, __ATOMIC_ACQUIRE) && !mic_quiescing; w++) {
 				delay_for_interval(10, NSEC_PER_MSEC);
 			}
-			if (!__atomic_load_n(&mic_ios_wants, __ATOMIC_ACQUIRE) && !mic_quiescing) {
+			vmode_now = __atomic_load_n(&voice_mode, __ATOMIC_ACQUIRE);
+			if (hakios_dada_mic_should_teardown(vmode_now, keep_warm != 0, up,
+			    __atomic_load_n(&mic_ios_wants, __ATOMIC_ACQUIRE), mic_quiescing)) {
 				mic_swr_down();
 				up = false;
+				up_hw_ch = 0;
 				say("mic: idle standby (WCD9395 reset, bobb1 off, PRM released)\n");
+			} else if (!__atomic_load_n(&mic_ios_wants, __ATOMIC_ACQUIRE) && !mic_quiescing &&
+			    vmode_now != REDWOOD_AUDIO_VOICE_NORMAL) {
+				__atomic_add_fetch(&voice_dtx_mic_holds, 1u, __ATOMIC_RELAXED);
+				say("mic: voice DTX hold (keeping WCD9395 warm, holds=%u)\n",
+				    __atomic_load_n(&voice_dtx_mic_holds, __ATOMIC_RELAXED));
 			}
 		}
 	}
@@ -2180,7 +3289,7 @@ mic_selftest_thread(void *arg __unused, wait_result_t wr_ __unused)
 		start = mach_absolute_time();
 		__atomic_add_fetch(&mic_opens, 1u, __ATOMIC_RELAXED);
 		__atomic_or_fetch(&mic_ios_wants, MIC_WANT_SELFTEST, __ATOMIC_ACQ_REL);
-		wakeup(&mic_ios_wants);
+		wakeup((void *)(uintptr_t)&mic_ios_wants);
 		while (ns < (uint64_t)secs * NSEC_PER_SEC && !mic_quiescing) {
 			uio_t uio;
 
@@ -2212,7 +3321,7 @@ mic_for_ios(void)
 	int major = cdevsw_add(-1, &mic_cdevsw);
 	thread_t thread;
 
-	mring = kalloc_data(MRING_FRAMES * sizeof(int16_t), Z_WAITOK | Z_ZERO);
+	mring = kalloc_data(MRING_FRAMES * 2u * sizeof(int16_t), Z_WAITOK | Z_ZERO);
 	if (mring == NULL || major < 0 ||
 	    devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "redwood-mic") == NULL) {
 		say("mic: /dev/redwood-mic cannot be made\n");
@@ -2583,6 +3692,103 @@ SYSCTL_PROC(_hw, OID_AUTO, nx789j_mic_stats,
     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, sysctl_nx789j_mic_stats, "A", "NX789J WCD9395 microphone probe and capture stats");
 
+static int
+sysctl_nx789j_voice_mode(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	uint32_t val = hakios_dada_audio_get_voice_mode();
+	int error = sysctl_io_number(req, val, sizeof(val), &val, NULL);
+
+	if (error == 0 && req->newptr != USER_ADDR_NULL) {
+		error = hakios_dada_audio_set_voice_mode(val);
+	}
+	return error;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_voice_mode,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_nx789j_voice_mode, "IU", "NX789J VoLTE/VoNR voice audio mode (0=normal, 1=speaker, 2=earpiece)");
+
+static int
+sysctl_nx789j_voice_audio_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	char buf[320];
+	struct hakios_dada_voice_params vp;
+	uint32_t vmode = hakios_dada_audio_get_voice_mode();
+	int n;
+	size_t len;
+
+	hakios_dada_voice_params_for(vmode, &vp);
+	n = snprintf(buf, sizeof(buf),
+	    "vmode=%u changes=%u spk_route=%u trims=%u earp_periods=%u dtx_amp=%u dtx_mic=%u "
+	    "play_inflight=%u play_prefill=%u mic_keep=%u",
+	    vmode,
+	    __atomic_load_n(&voice_mode_changes, __ATOMIC_RELAXED),
+	    nx_aw88261 ? redwood_speaker_get_route() : 0u,
+	    __atomic_load_n(&voice_ring_trims, __ATOMIC_RELAXED),
+	    __atomic_load_n(&voice_earpiece_periods, __ATOMIC_RELAXED),
+	    __atomic_load_n(&voice_dtx_amp_holds, __ATOMIC_RELAXED),
+	    __atomic_load_n(&voice_dtx_mic_holds, __ATOMIC_RELAXED),
+	    vp.play_in_flight, vp.play_prefill_frames, vp.mic_keep_frames);
+	len = (n < 0) ? 0 : ((size_t)n >= sizeof(buf) ? sizeof(buf) - 1 : (size_t)n);
+	return SYSCTL_OUT(req, buf, len + 1);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_voice_audio_stats,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_nx789j_voice_audio_stats, "A", "NX789J VoLTE/VoNR full-duplex voice audio stats");
+
+static int
+sysctl_nx789j_audio_route(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	uint32_t val = hakios_dada_audio_get_route();
+	int error = sysctl_io_number(req, val, sizeof(val), &val, NULL);
+
+	if (error == 0 && req->newptr != USER_ADDR_NULL) {
+		error = hakios_dada_audio_set_route(val);
+	}
+	return error;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_audio_route,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_nx789j_audio_route, "IU", "NX789J dynamic audio route (0=spk, 1=rcv, 2=bt_a2dp, 3=bt_hfp, 4=usbc)");
+
+static int
+sysctl_nx789j_audio_adv_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	char buf[448];
+	struct redwood_mic_config mc;
+	struct redwood_aec_config ac;
+	struct redwood_bt_audio_link bt;
+	int n;
+	size_t len;
+
+	hakios_dada_audio_get_mic_config(&mc);
+	hakios_dada_audio_get_aec_config(&ac);
+	redwood_bt_get_audio_link(&bt);
+	n = snprintf(buf, sizeof(buf),
+	    "route=%u rchg=%u spk_route=%u mic_mode=%u mic_ch=%u mic_hw_ch=%u amic=%u/%u "
+	    "aec=%u/%u aec_f=%llu aec_dtd=%u aec_erle_x10=%u ref_act=%u "
+	    "bt_srv=%u bt_acl=%u bt_sco=%u bt_iso=%u bt_air=%u",
+	    hakios_dada_audio_get_route(),
+	    __atomic_load_n(&route_changes, __ATOMIC_RELAXED),
+	    nx_aw88261 ? redwood_speaker_get_route() : 0u,
+	    mc.mode, mc.channels, __atomic_load_n(&mic_hw_channels, __ATOMIC_ACQUIRE),
+	    mc.primary_amic, mc.secondary_amic,
+	    ac.enable, mc.aec_enable,
+	    (unsigned long long)aec_state.frames_processed,
+	    aec_state.dtd_triggers,
+	    hakios_dada_aec_erle_x10(&aec_state),
+	    __atomic_load_n(&ref_active, __ATOMIC_ACQUIRE),
+	    bt.serving, bt.acl_active_cnt, bt.sco_active_cnt, bt.iso_active_cnt, bt.sco_air_mode);
+	len = (n < 0) ? 0 : ((size_t)n >= sizeof(buf) ? sizeof(buf) - 1 : (size_t)n);
+	return SYSCTL_OUT(req, buf, len + 1);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_audio_adv_stats,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_nx789j_audio_adv_stats, "A", "NX789J P1 #5 multi-mic, AEC, 5-way route & BT audio link stats");
+
 static void
 audio_thread(void *arg __unused, wait_result_t wr_ __unused)
 {
@@ -2719,6 +3925,8 @@ audio_thread(void *arg __unused, wait_result_t wr_ __unused)
 		return;
 	}
 	nanoseconds_to_absolutetime(40ull * NSEC_PER_MSEC, &prefill_flush_ticks);
+	nanoseconds_to_absolutetime(10ull * NSEC_PER_MSEC, &voice_prefill_flush_ticks);
+	hakios_dada_aec_reset(&aec_state);
 	redwood_audio_set_sink(nx_aw88261 ? "the speakers (SM8750 AudioReach + dual AW88261)" : "the speakers (the audio DSP, dada)", sink);
 	if (nx_aw88261) {
 		thread_t wthread;
@@ -2782,3 +3990,5 @@ hakios_dada_audio_init(void)
 		thread_deallocate(thread);
 	}
 }
+
+#endif /* !HAKIOS_DAUDIO_HOST_TEST */

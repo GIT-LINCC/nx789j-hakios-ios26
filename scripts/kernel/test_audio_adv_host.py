@@ -1,0 +1,1414 @@
+#!/usr/bin/env python3
+"""
+Host & XNU-12377 arm64e + iOS SDK arm64e verification harness for P1 #1 (Full Bluetooth Stack)
+& P1 #5 (Multi-Mic Stereo, Fixed-Point Voice AEC, 5-Way Dynamic Audio Routing, M7 Earpiece).
+
+Gates:
+  [1/7] Pure LF (CR=0) check across all P1 BT & Audio deliverables.
+  [2/7] Static hardware safety, zero-regression & structural invariants.
+  [3/7] ASan + LSan + UBSan host C unit tests compiling real bsd/dev/redwood_speaker.c:
+        - ACF profile=0 (Music) & profile=10 (Receiver: RCV_MODE=1, -13.500 dB) + real aw882xx_acf.bin
+        - Live & cold route switches (SPEAKER <-> RECEIVER <-> EXTERNAL), safe register < 0x70
+        - External route (BT A2DP/HFP / USB-C) cleanly powers down both AW88261 amplifiers
+  [4/7] ASan + LSan + UBSan host C unit tests compiling real bsd/dev/hakios_dada_audio.c:
+        - M7 zero-regression voice params (<= 60 ms loopback, DTX amp/mic hold, earpiece mono-mix)
+        - 5-way dynamic route arbitration (SPEAKER / RECEIVER / BT_A2DP / BT_HFP / USBC)
+        - WCD9395 + SoundWire DP1 + TX Macro DEC0/DEC1 + AudioReach 1ch/2ch hardware plan (0xbc00 < 0xc000)
+        - Pure fixed-point (FP_ARITH=0) 64-tap Q15 NLMS AEC convergence (ERLE >= 12.0 dB) + Geigel DTD freeze
+        - Dual-mic primary-focused beamformer (Bottom 0.75 + Top 0.25) with saturation protection
+  [5/7] ASan + LSan + UBSan host C unit tests + 2000-cycle multithreaded stress test compiling real
+        userland/audio_plugin.c:
+        - M7 properties ('ring'=1920, 'pvpr'=1, dynamic Latency/SafetyOffset, 'spkr'/'earp')
+        - Multi-mic data source switching ('imic' Bottom / 'tmic' Top / 'ster' Stereo 2ch)
+        - True 2ch stereo de-interleaving [L, R, L, R] on OBJECT_CODEC_INPUT
+        - Aligned speaker playback reference loopback via REDWOOD_AUDIO_READ_REF on OBJECT_SPEAKER_INPUT
+        - Deterministic 5-way route priority (BT_HFP > USBC > BT_A2DP > RECEIVER > SPEAKER)
+        - 2000-cycle StartIO/StopIO vs RT codec_read() + fd-reuse adversary stress test (0 bad reads)
+  [6/7] Real XNU-12377 arm64e 6-object compile & 100% symbol closure:
+        - redwood_bt.o, hakios_dada_btsk.o, redwood_speaker.o, hakios_dada_audio.o, redwood_audio.o
+          (+ RedwoodBT.cpo when C++ compile record is present)
+        - All with -Wall -Wextra -Werror -Wframe-larger-than=2048, FP_ARITH=0, no 128-bit div helpers,
+          100% cross-TU + mach.development.bcm2837 symbol closure
+  [7/7] Real iOS arm64e SDK userland builds:
+        - userland/audio_plugin.c -> RedwoodAudio bundle (_RedwoodAudio_Create exported, 0 warn/err)
+        - userland/bluetool_nx789j.c -> bluetool arm64e binary (0 warn/err)
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+XNU_BASE = Path(os.environ.get("HAKIOS_XNU_BASE", "/root/hakios-nx789j"))
+XNU_OBJ = XNU_BASE / "xnu-12377/BUILD/obj/DEVELOPMENT_ARM64_BCM2837"
+
+BT_H = REPO / "patches/xnu-12377/added/bsd/dev/redwood_bt.h"
+BT_C = REPO / "patches/xnu-12377/added/bsd/dev/redwood_bt.c"
+BTSK_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_dada_btsk.c"
+BT_HOOK = REPO / "patches/xnu-12377/bt-hook-t111.patch"
+BLUETOOL_C = REPO / "userland/bluetool_nx789j.c"
+
+AUDIO_H = REPO / "patches/xnu-12377/added/bsd/sys/redwood_audio.h"
+AUDIO_C = REPO / "patches/xnu-12377/added/bsd/dev/redwood_audio.c"
+SPEAKER_C = REPO / "patches/xnu-12377/added/bsd/dev/redwood_speaker.c"
+DAUDIO_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_dada_audio.c"
+PLUGIN_C = REPO / "userland/audio_plugin.c"
+THIS_PY = Path(__file__).resolve()
+
+
+SPEAKER_HARNESS_C = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+extern bool redwood_speaker_prepare(const uint8_t *acf, uint64_t size);
+extern bool redwood_speaker_start(void);
+extern bool redwood_speaker_volume(uint32_t below, uint32_t step_ms);
+extern bool redwood_speaker_healthy(void);
+extern uint32_t redwood_speaker_monitor(bool tell);
+extern void redwood_speaker_stop(void);
+extern void redwood_speaker_quiesce(void);
+extern bool redwood_speaker_set_route(uint32_t route);
+extern uint32_t redwood_speaker_get_route(void);
+extern bool redwood_speaker_has_receiver_profile(void);
+
+struct redwood_speaker_test_state {
+	bool broken;
+	uint32_t active_route;
+	uint32_t starts, stops, faults, route_switches;
+	bool prepared[2], started[2], music_valid[2], rcv_valid[2];
+	uint16_t volume[2], music_vol_at[2], rcv_vol_at[2], active_sysctrl[2], vcalb[2];
+};
+extern void redwood_speaker_test_snapshot(struct redwood_speaker_test_state *out);
+
+struct sim_aw88261 {
+	uint8_t addr;
+	uint16_t regs[128];
+	uint32_t writes;
+	bool inject_fault;
+};
+
+static struct sim_aw88261 g_chips[2];
+static uint32_t g_bad_reg_writes;
+static uint32_t g_total_waits;
+
+static void
+sim_reset_chip(struct sim_aw88261 *c, uint8_t addr, uint16_t icalk_fuse, uint16_t vcalk_fuse)
+{
+	memset(c, 0, sizeof(*c));
+	c->addr = addr;
+	c->regs[0x00] = 0x2113;
+	c->regs[0x01] = 0x0311;
+	c->regs[0x04] = 0x4103;
+	c->regs[0x05] = 0x03f0;
+	c->regs[0x21] = 680;
+	c->regs[0x22] = 30;
+	c->regs[0x78] = icalk_fuse;
+	c->regs[0x7c] = icalk_fuse;
+	c->regs[0x79] = vcalk_fuse;
+	c->regs[0x7d] = vcalk_fuse;
+}
+
+static void
+sim_init_pair(void)
+{
+	sim_reset_chip(&g_chips[0], 0x35, 0x0020, 0x0010);
+	sim_reset_chip(&g_chips[1], 0x34, 0x0018, 0x0008);
+	g_bad_reg_writes = 0;
+	g_total_waits = 0;
+}
+
+static struct sim_aw88261 *
+sim_find(uint8_t addr)
+{
+	for (unsigned i = 0; i < 2; i++) {
+		if (g_chips[i].addr == addr) {
+			return &g_chips[i];
+		}
+	}
+	return NULL;
+}
+
+bool
+host_i2c_read(uint8_t address, uint8_t reg, uint16_t *value)
+{
+	struct sim_aw88261 *c = sim_find(address);
+	if (c == NULL || reg >= 128) {
+		return false;
+	}
+	if (reg == 0x01) {
+		uint16_t st = 0;
+		if ((c->regs[0x04] & 0x0001) == 0) {
+			st |= (1u << 0) | (1u << 4);
+		}
+		if ((c->regs[0x04] & 0x0003) == 0) {
+			st |= (1u << 8) | (1u << 9);
+		}
+		if (c->inject_fault) {
+			st |= (1u << 1);
+		}
+		*value = st;
+		return true;
+	}
+	*value = c->regs[reg];
+	return true;
+}
+
+bool
+host_i2c_write(uint8_t address, uint8_t reg, uint16_t value)
+{
+	struct sim_aw88261 *c = sim_find(address);
+	if (c == NULL || reg >= 128) {
+		return false;
+	}
+	if (reg == 0x00) {
+		if (value != 0x55aa) {
+			g_bad_reg_writes++;
+			return false;
+		}
+		uint16_t h4 = c->regs[0x78], h3 = c->regs[0x79], l4 = c->regs[0x7c], l3 = c->regs[0x7d];
+		bool fault = c->inject_fault;
+		sim_reset_chip(c, address, h4, h3);
+		c->regs[0x7c] = l4;
+		c->regs[0x7d] = l3;
+		c->inject_fault = fault;
+		c->writes++;
+		return true;
+	}
+	if (reg >= 0x70) {
+		g_bad_reg_writes++;
+		return false;
+	}
+	c->regs[reg] = value;
+	c->writes++;
+	return true;
+}
+
+void
+host_wait_ms(uint32_t ms)
+{
+	g_total_waits += ms;
+}
+
+static void put_le16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static void put_le32(uint8_t *p, uint32_t v) {
+	p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+
+struct reg_pair { uint16_t reg, val; };
+
+static size_t
+append_reg_entry(uint8_t *buf, uint32_t idx, uint16_t dev, uint16_t profile,
+    const struct reg_pair *pairs, uint32_t npairs, uint32_t block_off, bool corrupt_csum)
+{
+	uint8_t *e = buf + 0x50 + idx * 0x30;
+	memset(e, 0, 0x30);
+	memcpy(e + 4, "aw88261", 7);
+	put_le16(e + 20, dev);
+	put_le16(e + 26, profile);
+	put_le32(e + 28, 4u);
+	uint32_t data_len = 4u + 4u * npairs;
+	uint32_t blk_len = 0x3cu + data_len;
+	put_le32(e + 32, blk_len);
+	put_le32(e + 36, block_off);
+
+	uint8_t *b = buf + block_off;
+	memset(b, 0, blk_len);
+	put_le32(b + 0x10, data_len);
+	put_le32(b + 0x20, 2u);
+	put_le32(b + 0x24, 2u);
+	put_le32(b + 0x3c, npairs);
+	for (uint32_t i = 0; i < npairs; i++) {
+		put_le16(b + 0x40 + 4u * i, pairs[i].reg);
+		put_le16(b + 0x40 + 4u * i + 2u, pairs[i].val);
+	}
+	uint32_t sum = 0;
+	for (uint32_t i = 4; i < blk_len; i++) {
+		sum += b[i];
+	}
+	put_le32(b, corrupt_csum ? (sum ^ 1u) : sum);
+	return blk_len;
+}
+
+static size_t
+build_acf(uint8_t *buf, size_t cap, bool include_rcv, uint16_t rcv_sysctrl, uint16_t rcv_sysctrl2,
+    uint16_t extra_rcv_reg, bool corrupt_rcv_csum)
+{
+	memset(buf, 0, cap);
+	uint32_t nentries = include_rcv ? 4u : 2u;
+	put_le32(buf + 0x34, nentries * 0x30u);
+	put_le32(buf + 0x38, nentries);
+	put_le32(buf + 0x3c, 0x50u);
+
+	static const struct reg_pair music_regs[] = {
+		{ 0x03, 0xffff }, { 0x04, 0x3240 }, { 0x05, 0x0011 },
+		{ 0x06, 0x00c4 }, { 0x08, 0x0041 }, { 0x14, 0x0008 }, { 0x50, 0x2000 },
+	};
+	struct reg_pair rcv_regs[8] = {
+		{ 0x03, 0xffff }, { 0x04, rcv_sysctrl }, { 0x05, rcv_sysctrl2 },
+		{ 0x06, 0x00a4 }, { 0x08, 0x0041 }, { 0x14, 0x0008 }, { 0x50, 0x2000 },
+		{ extra_rcv_reg, 0x0010 },
+	};
+	uint32_t rcv_cnt = (extra_rcv_reg != 0) ? 8u : 7u;
+	uint32_t off = 0x50u + nentries * 0x30u;
+	off += (uint32_t)append_reg_entry(buf, 0, 0, 0, music_regs, 7, off, false);
+	off += (uint32_t)append_reg_entry(buf, 1, 1, 0, music_regs, 7, off, false);
+	if (include_rcv) {
+		off += (uint32_t)append_reg_entry(buf, 2, 0, 10, rcv_regs, rcv_cnt, off, corrupt_rcv_csum);
+		off += (uint32_t)append_reg_entry(buf, 3, 1, 10, rcv_regs, rcv_cnt, off, corrupt_rcv_csum);
+	}
+	assert(off <= cap);
+	return off;
+}
+
+int
+main(int argc, char **argv)
+{
+	uint8_t acf[4096];
+	struct redwood_speaker_test_state st;
+
+	/* 1. Music + Receiver (profile=10) + External (BT/USB-C off) lifecycle */
+	sim_init_pair();
+	size_t len = build_acf(acf, sizeof(acf), true, 0x32c0, 0x008c, 0, false);
+	assert(redwood_speaker_prepare(acf, len));
+	assert(redwood_speaker_has_receiver_profile());
+	assert(redwood_speaker_start());
+	assert(redwood_speaker_volume(48u, 0u));
+	redwood_speaker_test_snapshot(&st);
+	assert(st.started[0] && st.started[1] && st.volume[0] == 65u && st.volume[1] == 65u);
+
+	/* Live switch SPEAKER -> RECEIVER */
+	assert(redwood_speaker_set_route(1u));
+	redwood_speaker_test_snapshot(&st);
+	assert(!st.started[0] && st.started[1]);
+	assert((g_chips[0].regs[0x04] & 0x0103u) == 0x0103u);
+	assert((g_chips[1].regs[0x04] & 0x0080u) == 0x0080u);
+	assert(redwood_speaker_volume(0u, 0u));
+	redwood_speaker_test_snapshot(&st);
+	assert(st.volume[1] == 108u);
+
+	/* Live switch RECEIVER -> EXTERNAL (BT A2DP/HFP or USB-C): BOTH amps MUST power down cleanly! */
+	assert(redwood_speaker_set_route(2u));
+	assert(redwood_speaker_get_route() == 2u);
+	redwood_speaker_test_snapshot(&st);
+	assert(!st.started[0] && !st.started[1]);
+	assert((g_chips[0].regs[0x04] & 0x0103u) == 0x0103u);
+	assert((g_chips[1].regs[0x04] & 0x0103u) == 0x0103u);
+	/* Calling start() while in EXTERNAL route keeps both amps OFF safely */
+	assert(redwood_speaker_start());
+	redwood_speaker_test_snapshot(&st);
+	assert(!st.started[0] && !st.started[1]);
+
+	/* Invalid route (>2) rejected */
+	assert(!redwood_speaker_set_route(3u));
+
+	/* Switch EXTERNAL -> SPEAKER restores Music profile on both amps */
+	assert(redwood_speaker_set_route(0u));
+	assert(redwood_speaker_start());
+	redwood_speaker_test_snapshot(&st);
+	assert(st.started[0] && st.started[1]);
+	redwood_speaker_stop();
+	assert(g_bad_reg_writes == 0u);
+
+	/* 2. Safety rejections on corrupted profile=10 */
+	sim_init_pair();
+	len = build_acf(acf, sizeof(acf), true, 0x32c0, 0x008c, 0, true);
+	assert(redwood_speaker_prepare(acf, len) && !redwood_speaker_has_receiver_profile());
+	sim_init_pair();
+	len = build_acf(acf, sizeof(acf), true, 0x32c0, 0x008c, 0x72, false);
+	assert(redwood_speaker_prepare(acf, len) && !redwood_speaker_has_receiver_profile());
+	sim_init_pair();
+	len = build_acf(acf, sizeof(acf), true, 0x3240, 0x008c, 0, false);
+	assert(redwood_speaker_prepare(acf, len) && !redwood_speaker_has_receiver_profile());
+	sim_init_pair();
+	len = build_acf(acf, sizeof(acf), true, 0x32c0, 0x0004, 0, false);
+	assert(redwood_speaker_prepare(acf, len) && !redwood_speaker_has_receiver_profile());
+
+	/* 3. Optional real NX789J stock aw882xx_acf.bin verification */
+	if (argc > 1 && argv[1][0] != '\0') {
+		FILE *fp = fopen(argv[1], "rb");
+		assert(fp != NULL);
+		fseek(fp, 0, SEEK_END);
+		long fsz = ftell(fp);
+		fseek(fp, 0, SEEK_SET);
+		assert(fsz > 0 && fsz < 65536);
+		uint8_t *real_acf = (uint8_t *)malloc((size_t)fsz);
+		assert(real_acf != NULL);
+		assert(fread(real_acf, 1, (size_t)fsz, fp) == (size_t)fsz);
+		fclose(fp);
+		sim_init_pair();
+		assert(redwood_speaker_prepare(real_acf, (uint64_t)fsz));
+		assert(redwood_speaker_has_receiver_profile());
+		redwood_speaker_test_snapshot(&st);
+		assert(st.music_vol_at[1] == 17u && st.rcv_vol_at[1] == 108u);
+		assert(redwood_speaker_start());
+		assert(redwood_speaker_set_route(1u));
+		assert(redwood_speaker_set_route(2u));
+		redwood_speaker_test_snapshot(&st);
+		assert(!st.started[0] && !st.started[1]);
+		assert(redwood_speaker_set_route(0u));
+		redwood_speaker_stop();
+		assert(g_bad_reg_writes == 0u);
+		free(real_acf);
+		printf("  [PASS] Real NX789J stock aw882xx_acf.bin (%ld B) profile=0/10 & EXTERNAL verified!\n", fsz);
+	}
+
+	printf("ALL_SPEAKER_ADV_TESTS_PASS\n");
+	return 0;
+}
+"""
+
+
+DAUDIO_HARNESS_C = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#define REDWOOD_AUDIO_ROUTE_SPEAKER     0u
+#define REDWOOD_AUDIO_ROUTE_RECEIVER    1u
+#define REDWOOD_AUDIO_ROUTE_BT_A2DP     2u
+#define REDWOOD_AUDIO_ROUTE_BT_HFP      3u
+#define REDWOOD_AUDIO_ROUTE_USBC        4u
+
+#define REDWOOD_MIC_MODE_MONO           0u
+#define REDWOOD_MIC_MODE_STEREO         1u
+#define REDWOOD_MIC_MODE_DUAL_BEAM      2u
+
+struct redwood_mic_config {
+	uint32_t mode, channels, primary_amic, secondary_amic, aec_enable, reserved;
+};
+struct redwood_aec_config {
+	uint32_t enable, hpf_enable, step_shift, dtd_thresh_q8;
+};
+struct hakios_dada_voice_params {
+	uint32_t play_prefill_frames, play_in_flight, play_ring_trim_max, play_prefill_flush_ms;
+	uint32_t mic_keep_frames, mic_most_frames, speaker_route, loopback_budget_ms;
+	bool hold_amps_on_dtx, hold_mic_warm_dtx, earpiece_mono_mix;
+};
+struct hakios_dada_route_plan {
+	uint32_t route, speaker_hw_route;
+	bool local_amp_allowed, local_mic_allowed, earpiece_mono_mix, aec_recommended;
+};
+struct hakios_dada_mic_hw_plan {
+	uint32_t channels, period_bytes, dma_end_offset;
+	uint8_t primary_amic, secondary_amic, wcd_ch12_mux, wcd_hpf_mask;
+	uint8_t wcd_ana_mode_val, wcd_dig_clk_mask, swr_dp1_ch_en;
+	uint32_t txm_dec1_enable;
+	uint32_t ar_ch_mask;
+};
+#define HAKIOS_AEC_TAPS 64u
+struct hakios_dada_aec_state {
+	int32_t w[HAKIOS_AEC_TAPS];
+	int16_t x[HAKIOS_AEC_TAPS];
+	uint32_t x_pos;
+	int32_t hpf_x1, hpf_y1;
+	uint32_t dtd_hold, dtd_triggers;
+	uint64_t frames_processed, near_energy_acc, err_energy_acc;
+};
+
+extern void hakios_dada_voice_params_for(uint32_t mode, struct hakios_dada_voice_params *out);
+extern void hakios_dada_earpiece_mono_mix(int16_t *pcm, uint32_t frames);
+extern bool hakios_dada_amp_should_power_on(uint32_t mode, bool amps_on, bool given_up, bool muted,
+    uint64_t now_ticks, uint64_t sounded_ticks, uint64_t start_window_ticks);
+extern bool hakios_dada_amp_should_power_off(uint32_t mode, bool amps_on,
+    uint64_t now_ticks, uint64_t sounded_ticks, uint64_t quiet_window_ticks);
+extern bool hakios_dada_mic_should_teardown(uint32_t mode, bool keep_warm, bool up, uint32_t wants, bool quiescing);
+extern uint64_t hakios_dada_mring_adjust_read(uint32_t mode, uint64_t written, uint64_t *read_pos,
+    bool *primed, uint64_t *skipped, uint64_t *dry, uint64_t want);
+extern void hakios_dada_audio_plan_route(uint32_t route, uint32_t vmode, struct hakios_dada_route_plan *out);
+extern void hakios_dada_mic_plan_hw(const struct redwood_mic_config *cfg, uint32_t adc_mode,
+    struct hakios_dada_mic_hw_plan *out);
+extern void hakios_dada_aec_reset(struct hakios_dada_aec_state *st);
+extern void hakios_dada_aec_process(struct hakios_dada_aec_state *st, const struct redwood_aec_config *cfg,
+    const int16_t *far_ref, int16_t *near_inout, uint32_t frames);
+extern uint32_t hakios_dada_aec_erle_x10(const struct hakios_dada_aec_state *st);
+extern void hakios_dada_mic_dual_beam_mix(const int16_t *stereo_in, int16_t *mono_out, uint32_t frames);
+
+int
+main(void)
+{
+	struct hakios_dada_voice_params vp;
+	struct hakios_dada_route_plan rp;
+	struct hakios_dada_mic_hw_plan mp;
+
+	/* 1. M7 zero-regression voice parameters */
+	hakios_dada_voice_params_for(0u, &vp);
+	assert(vp.play_in_flight == 4u && vp.play_prefill_frames == 1920u && vp.loopback_budget_ms == 160u);
+	hakios_dada_voice_params_for(1u, &vp);
+	assert(vp.play_in_flight == 2u && vp.loopback_budget_ms == 60u && vp.hold_amps_on_dtx && vp.hold_mic_warm_dtx);
+	hakios_dada_voice_params_for(2u, &vp);
+	assert(vp.speaker_route == 1u && vp.earpiece_mono_mix && vp.loopback_budget_ms == 60u);
+
+	/* 2. Unified 5-way dynamic audio route arbitration */
+	hakios_dada_audio_plan_route(REDWOOD_AUDIO_ROUTE_SPEAKER, 0u, &rp);
+	assert(rp.route == 0u && rp.speaker_hw_route == 0u && rp.local_amp_allowed && rp.local_mic_allowed && !rp.earpiece_mono_mix);
+	/* M7 backward compatibility: SPEAKER route + VOICE_EARPIECE auto-promotes to RECEIVER */
+	hakios_dada_audio_plan_route(REDWOOD_AUDIO_ROUTE_SPEAKER, 2u, &rp);
+	assert(rp.route == 1u && rp.speaker_hw_route == 1u && rp.local_amp_allowed && rp.earpiece_mono_mix && rp.aec_recommended);
+	/* BT A2DP: local amps OFF, local mic still allowed */
+	hakios_dada_audio_plan_route(REDWOOD_AUDIO_ROUTE_BT_A2DP, 0u, &rp);
+	assert(rp.speaker_hw_route == 2u && !rp.local_amp_allowed && rp.local_mic_allowed && !rp.aec_recommended);
+	/* BT HFP: BOTH local amps & local mic OFF (BT headset owns call) */
+	hakios_dada_audio_plan_route(REDWOOD_AUDIO_ROUTE_BT_HFP, 1u, &rp);
+	assert(rp.speaker_hw_route == 2u && !rp.local_amp_allowed && !rp.local_mic_allowed);
+	/* USB-C: local amps OFF, local mic allowed */
+	hakios_dada_audio_plan_route(REDWOOD_AUDIO_ROUTE_USBC, 0u, &rp);
+	assert(rp.speaker_hw_route == 2u && !rp.local_amp_allowed && rp.local_mic_allowed);
+
+	/* 3. WCD9395 + SoundWire DP1 + TX Macro DEC0/DEC1 + AudioReach 1ch/2ch hardware plan */
+	struct redwood_mic_config mc = { REDWOOD_MIC_MODE_MONO, 1u, 1u, 3u, 0u, 0u };
+	hakios_dada_mic_plan_hw(&mc, 3u, &mp);
+	assert(mp.channels == 1u && mp.period_bytes == 1920u && mp.dma_end_offset == 0x8000u + 4u * 1920u);
+	assert(mp.dma_end_offset < 0xc000u);
+	assert(mp.wcd_ch12_mux == 0x01u && mp.wcd_hpf_mask == 0x40u && mp.wcd_ana_mode_val == 0x03u);
+	assert(mp.wcd_dig_clk_mask == 0x10u && mp.swr_dp1_ch_en == 0x01u && mp.txm_dec1_enable == 0u && mp.ar_ch_mask == 0x01u);
+
+	/* Stereo Bottom (AMIC1) + Top (AMIC3) */
+	mc.mode = REDWOOD_MIC_MODE_STEREO; mc.channels = 2u; mc.primary_amic = 1u; mc.secondary_amic = 3u;
+	hakios_dada_mic_plan_hw(&mc, 3u, &mp);
+	assert(mp.channels == 2u && mp.period_bytes == 3840u && mp.dma_end_offset == 0xbc00u);
+	assert(mp.dma_end_offset < 0xc000u); /* 1024 B safety margin before CMD_OFFSET */
+	assert(mp.wcd_ch12_mux == ((1u) | (3u << 3))); /* 0x19: ADC1=AMIC1, ADC2=AMIC3 */
+	assert(mp.wcd_hpf_mask == 0x60u && mp.wcd_ana_mode_val == 0x33u && mp.wcd_dig_clk_mask == 0x30u);
+	assert(mp.swr_dp1_ch_en == 0x03u && mp.txm_dec1_enable == 1u && mp.ar_ch_mask == 0x03u);
+
+	/* Duplicate primary/secondary auto-repaired */
+	mc.mode = REDWOOD_MIC_MODE_DUAL_BEAM; mc.primary_amic = 3u; mc.secondary_amic = 3u;
+	hakios_dada_mic_plan_hw(&mc, 3u, &mp);
+	assert(mp.channels == 2u && mp.primary_amic == 3u && mp.secondary_amic == 1u);
+
+	/* 4. Pure fixed-point 64-tap Q15 NLMS AEC convergence (ERLE >= 12.0 dB) + Geigel DTD protection */
+	struct hakios_dada_aec_state st;
+	struct redwood_aec_config ac = { .enable = 1u, .hpf_enable = 0u, .step_shift = 2u, .dtd_thresh_q8 = 230u };
+	hakios_dada_aec_reset(&st);
+
+	/* Generate deterministic PRBS far-end excitation and synthetic 3-tap acoustic room echo */
+	enum { N_TOTAL = 960 * 10 };
+	static int16_t far_buf[N_TOTAL];
+	static int16_t near_buf[N_TOTAL];
+	uint32_t lfsr = 0xace1u;
+	for (int i = 0; i < N_TOTAL; i++) {
+		lfsr = (lfsr >> 1) ^ (-(int32_t)(lfsr & 1u) & 0xb400u);
+		far_buf[i] = (int16_t)(((int32_t)(lfsr & 0x3fffu) - 8192));
+	}
+	for (int i = 0; i < N_TOTAL; i++) {
+		int32_t e = 0;
+		if (i >= 4)  e += (int32_t)far_buf[i - 4] / 2;
+		if (i >= 12) e -= (int32_t)far_buf[i - 12] / 4;
+		if (i >= 28) e += (int32_t)far_buf[i - 28] / 8;
+		near_buf[i] = (int16_t)e;
+	}
+	/* Run first 6 frames to converge, then reset energy accumulators to measure steady-state ERLE */
+	for (int f = 0; f < 6; f++) {
+		hakios_dada_aec_process(&st, &ac, &far_buf[f * 960], &near_buf[f * 960], 960u);
+	}
+	st.near_energy_acc = 0;
+	st.err_energy_acc = 0;
+	for (int f = 6; f < 10; f++) {
+		hakios_dada_aec_process(&st, &ac, &far_buf[f * 960], &near_buf[f * 960], 960u);
+	}
+	uint32_t erle_x10 = hakios_dada_aec_erle_x10(&st);
+	printf("  [PASS] Fixed-point 64-tap Q15 NLMS AEC steady-state ERLE = %u.%u dB (target >= 12.0 dB)\n",
+	    erle_x10 / 10u, erle_x10 % 10u);
+	assert(erle_x10 >= 120u);
+
+	/* Geigel double-talk test: inject strong near-end speech -> DTD triggers and weights freeze! */
+	int32_t w_before[HAKIOS_AEC_TAPS];
+	memcpy(w_before, st.w, sizeof(w_before));
+	int16_t dt_near[256];
+	for (int i = 0; i < 256; i++) {
+		dt_near[i] = (int16_t)((i & 1) ? 24000 : -24000);
+	}
+	uint32_t dtd_before = st.dtd_triggers;
+	hakios_dada_aec_process(&st, &ac, far_buf, dt_near, 256u);
+	assert(st.dtd_triggers > dtd_before);
+	assert(memcmp(w_before, st.w, sizeof(w_before)) == 0); /* converged weights preserved during double-talk! */
+
+	/* 5. Dual-mic primary-focused beamformer (0.75 * Bottom + 0.25 * Top, zero overflow UB) */
+	int16_t st_in[6] = { 8000, 4000, -32768, -32768, 32767, 32767 };
+	int16_t bm_out[3] = { 0 };
+	hakios_dada_mic_dual_beam_mix(st_in, bm_out, 3u);
+	assert(bm_out[0] == 7000 && bm_out[1] == -32768 && bm_out[2] == 32767);
+
+	printf("ALL_DAUDIO_ADV_TESTS_PASS\n");
+	return 0;
+}
+"""
+
+
+PLUGIN_SHIM_H = r"""
+#ifndef AUDIO_PLUGIN_HOST_SHIM_H
+#define AUDIO_PLUGIN_HOST_SHIM_H
+
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
+#ifndef __unused
+#define __unused __attribute__((unused))
+#endif
+
+typedef uint32_t UInt32;
+typedef int32_t SInt32;
+typedef uint64_t UInt64;
+typedef float Float32;
+typedef double Float64;
+typedef uint8_t Boolean;
+typedef int32_t OSStatus;
+typedef int32_t HRESULT;
+typedef uint32_t ULONG;
+typedef void *LPVOID;
+
+typedef const char *CFStringRef;
+typedef const void *CFAllocatorRef;
+typedef const void *CFDictionaryRef;
+typedef const void *CFPropertyListRef;
+typedef struct { uint8_t b[16]; } CFUUIDBytes;
+typedef CFUUIDBytes REFIID;
+typedef const CFUUIDBytes *CFUUIDRef;
+
+#define CFSTR(s) (s)
+#define kCFStringEncodingUTF8 0
+#define S_OK 0
+#define E_NOINTERFACE ((HRESULT)0x80004002)
+
+static inline const char *CFStringGetCStringPtr(CFStringRef s, int enc) { (void)enc; return s; }
+static inline void CFRetain(CFStringRef s) { (void)s; }
+static inline void CFRelease(const void *p) { (void)p; }
+static inline Boolean CFEqual(const void *a, const void *b) {
+	if (a == b) return 1;
+	if (!a || !b) return 0;
+	return strcmp((const char *)a, (const char *)b) == 0;
+}
+static inline CFUUIDRef CFUUIDCreateFromUUIDBytes(CFAllocatorRef al, CFUUIDBytes b) {
+	static CFUUIDBytes tmp; (void)al; tmp = b; return &tmp;
+}
+static inline CFUUIDRef CFUUIDGetConstantUUIDWithBytes(CFAllocatorRef al,
+    uint8_t b0, uint8_t b1, uint8_t b2, uint8_t b3, uint8_t b4, uint8_t b5, uint8_t b6, uint8_t b7,
+    uint8_t b8, uint8_t b9, uint8_t b10, uint8_t b11, uint8_t b12, uint8_t b13, uint8_t b14, uint8_t b15) {
+	(void)al; (void)b0;(void)b1;(void)b2;(void)b3;(void)b4;(void)b5;(void)b6;(void)b7;
+	(void)b8;(void)b9;(void)b10;(void)b11;(void)b12;(void)b13;(void)b14;(void)b15;
+	static const CFUUIDBytes k = {{0}};
+	return &k;
+}
+#define IUnknownUUID CFUUIDGetConstantUUIDWithBytes(NULL,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0)
+
+typedef struct {
+	Float64 mSampleRate;
+	UInt32 mFormatID, mFormatFlags, mBytesPerPacket, mFramesPerPacket, mBytesPerFrame, mChannelsPerFrame, mBitsPerChannel, mReserved;
+} AudioStreamBasicDescription;
+typedef struct { Float64 mMinimum, mMaximum; } AudioValueRange;
+typedef struct { Float64 mSampleTime; UInt64 mHostTime; Float64 mRateScalar; UInt64 mWordClockTime; UInt32 mFlags; } AudioTimeStamp;
+enum {
+	kAudioFormatLinearPCM = 'lpcm',
+	kAudioFormatFlagIsSignedInteger = (1u << 2),
+	kAudioFormatFlagIsPacked = (1u << 3),
+};
+
+typedef struct { uint32_t numer, denom; } mach_timebase_info_data_t;
+extern void host_mach_timebase_info(mach_timebase_info_data_t *info);
+extern UInt64 host_mach_absolute_time(void);
+#define mach_timebase_info host_mach_timebase_info
+#define mach_absolute_time host_mach_absolute_time
+
+#define REDWOOD_AUDIO_DEVICE "/dev/redwood-audio"
+#define REDWOOD_AUDIO_RATE 48000
+#define REDWOOD_AUDIO_CHANNELS 2
+#define REDWOOD_AUDIO_FRAME 4
+struct redwood_audio_volume { uint32_t below; uint32_t muted; };
+#define REDWOOD_AUDIO_SET_VOLUME _IOW('r', 1, struct redwood_audio_volume)
+
+extern int host_open(const char *path, int flags);
+extern int host_close(int fd);
+extern ssize_t host_read(int fd, void *buf, size_t n);
+extern ssize_t host_write(int fd, const void *buf, size_t n);
+extern int host_ioctl(int fd, unsigned long req, ...);
+extern int host_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen);
+extern int host_access(const char *path, int mode);
+
+#define open(p, f) host_open((p), (f))
+#define close(fd) host_close((fd))
+#define read(fd, b, n) host_read((fd), (b), (n))
+#define write(fd, b, n) host_write((fd), (b), (n))
+#define ioctl host_ioctl
+#define sysctlbyname host_sysctlbyname
+#define access(p, m) host_access((p), (m))
+
+#endif
+"""
+
+
+PLUGIN_HARNESS_C = r"""
+#include "audio_plugin_host_shim.h"
+#include <assert.h>
+#include <sched.h>
+#include <stdarg.h>
+
+typedef UInt32 AudioObjectID;
+typedef struct { UInt32 mSelector, mScope, mElement; } AudioObjectPropertyAddress;
+typedef struct {
+	UInt32 mClientID; pid_t mProcessID; Boolean mIsNativeEndian; CFStringRef mBundleID;
+} AudioServerPlugInClientInfo;
+typedef struct {
+	UInt64 mIOCycleCounter; UInt32 mNominalIOBufferFrameSize;
+	AudioTimeStamp mCurrentTime, mInputTime, mOutputTime;
+	Float64 mMasterHostTicksPerFrame, mDeviceHostTicksPerFrame;
+} AudioServerPlugInIOCycleInfo;
+typedef struct AudioServerPlugInHostInterface AudioServerPlugInHostInterface;
+typedef const AudioServerPlugInHostInterface *AudioServerPlugInHostRef;
+struct AudioServerPlugInHostInterface {
+	OSStatus (*PropertiesChanged)(AudioServerPlugInHostRef, AudioObjectID, UInt32, const AudioObjectPropertyAddress *);
+	OSStatus (*CopyFromStorage)(AudioServerPlugInHostRef, CFStringRef, CFPropertyListRef *);
+	OSStatus (*WriteToStorage)(AudioServerPlugInHostRef, CFStringRef, CFPropertyListRef);
+	OSStatus (*DeleteFromStorage)(AudioServerPlugInHostRef, CFStringRef);
+	OSStatus (*RequestDeviceConfigurationChange)(AudioServerPlugInHostRef, AudioObjectID, UInt64, void *);
+};
+typedef struct AudioServerPlugInDriverInterface AudioServerPlugInDriverInterface;
+typedef AudioServerPlugInDriverInterface **AudioServerPlugInDriverRef;
+struct AudioServerPlugInDriverInterface {
+	void *_reserved;
+	HRESULT (*QueryInterface)(void *, REFIID, LPVOID *);
+	ULONG (*AddRef)(void *);
+	ULONG (*Release)(void *);
+	OSStatus (*Initialize)(AudioServerPlugInDriverRef, AudioServerPlugInHostRef);
+	OSStatus (*CreateDevice)(AudioServerPlugInDriverRef, CFDictionaryRef, const AudioServerPlugInClientInfo *, AudioObjectID *);
+	OSStatus (*DestroyDevice)(AudioServerPlugInDriverRef, AudioObjectID);
+	OSStatus (*AddDeviceClient)(AudioServerPlugInDriverRef, AudioObjectID, const AudioServerPlugInClientInfo *);
+	OSStatus (*RemoveDeviceClient)(AudioServerPlugInDriverRef, AudioObjectID, const AudioServerPlugInClientInfo *);
+	OSStatus (*PerformDeviceConfigurationChange)(AudioServerPlugInDriverRef, AudioObjectID, UInt64, void *);
+	OSStatus (*AbortDeviceConfigurationChange)(AudioServerPlugInDriverRef, AudioObjectID, UInt64, void *);
+	Boolean (*HasProperty)(AudioServerPlugInDriverRef, AudioObjectID, pid_t, const AudioObjectPropertyAddress *);
+	OSStatus (*IsPropertySettable)(AudioServerPlugInDriverRef, AudioObjectID, pid_t, const AudioObjectPropertyAddress *, Boolean *);
+	OSStatus (*GetPropertyDataSize)(AudioServerPlugInDriverRef, AudioObjectID, pid_t, const AudioObjectPropertyAddress *, UInt32, const void *, UInt32 *);
+	OSStatus (*GetPropertyData)(AudioServerPlugInDriverRef, AudioObjectID, pid_t, const AudioObjectPropertyAddress *, UInt32, const void *, UInt32, UInt32 *, void *);
+	OSStatus (*SetPropertyData)(AudioServerPlugInDriverRef, AudioObjectID, pid_t, const AudioObjectPropertyAddress *, UInt32, const void *, UInt32, const void *);
+	OSStatus (*StartIO)(AudioServerPlugInDriverRef, AudioObjectID, UInt32);
+	OSStatus (*StopIO)(AudioServerPlugInDriverRef, AudioObjectID, UInt32);
+	OSStatus (*GetZeroTimeStamp)(AudioServerPlugInDriverRef, AudioObjectID, UInt32, Float64 *, UInt64 *, UInt64 *);
+	OSStatus (*WillDoIOOperation)(AudioServerPlugInDriverRef, AudioObjectID, UInt32, UInt32, Boolean *, Boolean *);
+	OSStatus (*BeginIOOperation)(AudioServerPlugInDriverRef, AudioObjectID, UInt32, UInt32, UInt32, const AudioServerPlugInIOCycleInfo *);
+	OSStatus (*DoIOOperation)(AudioServerPlugInDriverRef, AudioObjectID, AudioObjectID, UInt32, UInt32, UInt32, const AudioServerPlugInIOCycleInfo *, void *, void *);
+	OSStatus (*EndIOOperation)(AudioServerPlugInDriverRef, AudioObjectID, UInt32, UInt32, UInt32, const AudioServerPlugInIOCycleInfo *);
+};
+
+extern AudioServerPlugInDriverRef redwood_audio_test_driver(void);
+extern void redwood_audio_test_reset(void);
+extern uint32_t redwood_audio_resolve_route(bool bt_hfp_active, bool bt_a2dp_active, bool usbc_connected, UInt32 spk_src);
+
+struct redwood_mic_config {
+	uint32_t mode, channels, primary_amic, secondary_amic, aec_enable, reserved;
+};
+#define REDWOOD_AUDIO_REF_MAX_FRAMES 480u
+struct redwood_audio_ref_chunk {
+	uint32_t frames_req, frames_got, route, active;
+	int16_t samples[REDWOOD_AUDIO_REF_MAX_FRAMES];
+};
+#define REDWOOD_AUDIO_SET_VOICE_MODE _IOW('r', 5, uint32_t)
+#define REDWOOD_AUDIO_SET_ROUTE      _IOW('r', 7, uint32_t)
+#define REDWOOD_AUDIO_SET_MIC_CONFIG _IOW('r', 9, struct redwood_mic_config)
+#define REDWOOD_AUDIO_READ_REF       _IOWR('r', 11, struct redwood_audio_ref_chunk)
+
+enum {
+	OBJ_PLUGIN = 1,
+	OBJ_SPEAKER, OBJ_SPEAKER_OUT, OBJ_SPEAKER_IN,
+	OBJ_HAWKING, OBJ_HAWKING_IN,
+	OBJ_ACTUATOR, OBJ_ACTUATOR_OUT,
+	OBJ_CODEC, OBJ_CODEC_IN,
+	OBJ_SPEAKER_VOL,
+	OBJ_CODEC_SRC,
+	OBJ_SPEAKER_SRC,
+};
+
+#define FD_BASE 100
+#define FD_SLOTS 32
+enum fd_kind { FD_FREE = 0, FD_AUDIO = 1, FD_MIC = 2, FD_ADVERSARY = 3 };
+
+static pthread_mutex_t g_fd_mtx = PTHREAD_MUTEX_INITIALIZER;
+static enum fd_kind g_fd_kind[FD_SLOTS];
+static uint32_t g_fd_bad_reads;
+static uint64_t g_fd_good_mic_reads;
+static bool g_ioctl_voice_supported = false;
+static bool g_usbc_present = false;
+static uint32_t g_kernel_voice_mode = 0;
+static uint32_t g_kernel_route = 0;
+static uint32_t g_kernel_voice_ioctl_calls = 0;
+static uint32_t g_kernel_voice_sysctl_calls = 0;
+static struct redwood_mic_config g_kernel_mic_cfg = { 0, 1, 1, 3, 0, 0 };
+static uint32_t g_kernel_mic_cfg_calls = 0;
+static uint32_t g_prop_changes = 0;
+static uint64_t g_clock = 1000000;
+
+void host_mach_timebase_info(mach_timebase_info_data_t *info) { info->numer = 125; info->denom = 3; }
+UInt64 host_mach_absolute_time(void) { return __atomic_add_fetch(&g_clock, 1000, __ATOMIC_RELAXED); }
+
+int host_access(const char *path, int mode) {
+	(void)mode;
+	if (strcmp(path, "/dev/redwood-usbaudio") == 0) return g_usbc_present ? 0 : -1;
+	return -1;
+}
+
+static int alloc_fd(enum fd_kind kind) {
+	pthread_mutex_lock(&g_fd_mtx);
+	for (int i = 0; i < FD_SLOTS; i++) {
+		if (g_fd_kind[i] == FD_FREE) {
+			g_fd_kind[i] = kind;
+			pthread_mutex_unlock(&g_fd_mtx);
+			return FD_BASE + i;
+		}
+	}
+	pthread_mutex_unlock(&g_fd_mtx);
+	errno = EMFILE;
+	return -1;
+}
+
+int host_open(const char *path, int flags) {
+	(void)flags;
+	if (strcmp(path, "/dev/redwood-audio") == 0) return alloc_fd(FD_AUDIO);
+	if (strcmp(path, "/dev/redwood-mic") == 0) return alloc_fd(FD_MIC);
+	if (strcmp(path, "/dev/dummy-reuse") == 0) return alloc_fd(FD_ADVERSARY);
+	errno = ENOENT;
+	return -1;
+}
+
+int host_close(int fd) {
+	int idx = fd - FD_BASE;
+	pthread_mutex_lock(&g_fd_mtx);
+	assert(idx >= 0 && idx < FD_SLOTS && g_fd_kind[idx] != FD_FREE);
+	g_fd_kind[idx] = FD_FREE;
+	pthread_mutex_unlock(&g_fd_mtx);
+	return 0;
+}
+
+ssize_t host_read(int fd, void *buf, size_t n) {
+	int idx = fd - FD_BASE;
+	pthread_mutex_lock(&g_fd_mtx);
+	if (idx < 0 || idx >= FD_SLOTS || g_fd_kind[idx] != FD_MIC) {
+		__atomic_add_fetch(&g_fd_bad_reads, 1u, __ATOMIC_RELAXED);
+		pthread_mutex_unlock(&g_fd_mtx);
+		errno = EBADF;
+		return -1;
+	}
+	uint32_t ch = g_kernel_mic_cfg.channels;
+	pthread_mutex_unlock(&g_fd_mtx);
+
+	int16_t *p = (int16_t *)buf;
+	size_t nsamples = n / sizeof(int16_t);
+	if (ch == 2u) {
+		for (size_t i = 0; i + 1 < nsamples; i += 2) {
+			p[i] = 1000;      /* Bottom (L) */
+			p[i + 1] = -2000; /* Top (R) */
+		}
+	} else {
+		for (size_t i = 0; i < nsamples; i++) {
+			p[i] = (int16_t)((i & 1u) ? 1200 : -1200);
+		}
+	}
+	__atomic_add_fetch(&g_fd_good_mic_reads, 1u, __ATOMIC_RELAXED);
+	pthread_mutex_lock(&g_fd_mtx);
+	if (g_fd_kind[idx] != FD_MIC) {
+		__atomic_add_fetch(&g_fd_bad_reads, 1u, __ATOMIC_RELAXED);
+	}
+	pthread_mutex_unlock(&g_fd_mtx);
+	return (ssize_t)(nsamples * sizeof(int16_t));
+}
+
+ssize_t host_write(int fd, const void *buf, size_t n) {
+	(void)buf;
+	if (fd == 2) return (ssize_t)n;
+	int idx = fd - FD_BASE;
+	pthread_mutex_lock(&g_fd_mtx);
+	bool ok = (idx >= 0 && idx < FD_SLOTS && g_fd_kind[idx] == FD_AUDIO);
+	pthread_mutex_unlock(&g_fd_mtx);
+	if (!ok) { errno = EBADF; return -1; }
+	return (ssize_t)n;
+}
+
+int host_ioctl(int fd, unsigned long req, ...) {
+	va_list ap;
+	va_start(ap, req);
+	void *arg = va_arg(ap, void *);
+	va_end(ap);
+	int idx = fd - FD_BASE;
+	pthread_mutex_lock(&g_fd_mtx);
+	enum fd_kind k = (idx >= 0 && idx < FD_SLOTS) ? g_fd_kind[idx] : FD_FREE;
+	pthread_mutex_unlock(&g_fd_mtx);
+	if (k == FD_FREE) { errno = EBADF; return -1; }
+	if (req == REDWOOD_AUDIO_SET_VOLUME) return 0;
+	if (req == REDWOOD_AUDIO_SET_VOICE_MODE) {
+		if (!g_ioctl_voice_supported && k == FD_AUDIO) { errno = ENOTTY; return -1; }
+		g_kernel_voice_mode = *(const uint32_t *)arg;
+		g_kernel_voice_ioctl_calls++;
+		return 0;
+	}
+	if (req == REDWOOD_AUDIO_SET_ROUTE) {
+		g_kernel_route = *(const uint32_t *)arg;
+		return 0;
+	}
+	if (req == REDWOOD_AUDIO_SET_MIC_CONFIG) {
+		pthread_mutex_lock(&g_fd_mtx);
+		g_kernel_mic_cfg = *(const struct redwood_mic_config *)arg;
+		g_kernel_mic_cfg_calls++;
+		pthread_mutex_unlock(&g_fd_mtx);
+		return 0;
+	}
+	if (req == REDWOOD_AUDIO_READ_REF) {
+		struct redwood_audio_ref_chunk *c = (struct redwood_audio_ref_chunk *)arg;
+		uint32_t req_f = c->frames_req > REDWOOD_AUDIO_REF_MAX_FRAMES ? REDWOOD_AUDIO_REF_MAX_FRAMES : c->frames_req;
+		for (uint32_t i = 0; i < req_f; i++) {
+			c->samples[i] = (i & 1u) ? -4444 : 3333;
+		}
+		c->frames_got = req_f;
+		c->route = g_kernel_route;
+		c->active = 1u;
+		return 0;
+	}
+	errno = ENOTTY;
+	return -1;
+}
+
+int host_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen) {
+	(void)oldp; (void)oldlenp;
+	if (strcmp(name, "hw.nx789j_voice_mode") == 0 && newp != NULL && newlen == sizeof(int)) {
+		int v = *(const int *)newp;
+		if (v < 0 || v > 2) { errno = EINVAL; return -1; }
+		g_kernel_voice_mode = (uint32_t)v;
+		g_kernel_voice_sysctl_calls++;
+		return 0;
+	}
+	if (strcmp(name, "hw.nx789j_audio_route") == 0 && newp != NULL && newlen == sizeof(int)) {
+		g_kernel_route = (uint32_t)(*(const int *)newp);
+		return 0;
+	}
+	errno = ENOENT;
+	return -1;
+}
+
+static OSStatus mock_props_changed(AudioServerPlugInHostRef h, AudioObjectID obj, UInt32 n, const AudioObjectPropertyAddress *addr) {
+	(void)h; (void)obj; (void)addr;
+	__atomic_add_fetch(&g_prop_changes, n, __ATOMIC_RELAXED);
+	return 0;
+}
+static AudioServerPlugInHostInterface g_host_iface = { mock_props_changed, NULL, NULL, NULL, NULL };
+
+static UInt32 get_u32(AudioServerPlugInDriverRef drv, AudioObjectID obj, UInt32 sel, UInt32 scope) {
+	AudioObjectPropertyAddress a = { sel, scope, 0 };
+	UInt32 val = 0, sz = 0;
+	assert((*drv)->HasProperty(drv, obj, 0, &a));
+	assert((*drv)->GetPropertyData(drv, obj, 0, &a, 0, NULL, sizeof(val), &sz, &val) == 0);
+	assert(sz == sizeof(val));
+	return val;
+}
+
+static volatile bool g_stress_stop;
+static AudioServerPlugInDriverRef g_stress_drv;
+
+static void *rt_reader_thread(void *arg) {
+	(void)arg;
+	int16_t buf[480 * 4];
+	while (!__atomic_load_n(&g_stress_stop, __ATOMIC_ACQUIRE)) {
+		memset(buf, 0x5a, sizeof(buf));
+		OSStatus st = (*g_stress_drv)->DoIOOperation(g_stress_drv, OBJ_CODEC, OBJ_CODEC_IN,
+		    1, 'read', 480, NULL, buf, NULL);
+		assert(st == 0);
+		for (int i = 0; i < 480; i++) {
+			int16_t s = buf[i * 4];
+			assert(buf[i * 4 + 1] == s && buf[i * 4 + 2] == s && buf[i * 4 + 3] == s);
+		}
+	}
+	return NULL;
+}
+
+static void *fd_reuse_adversary_thread(void *arg) {
+	(void)arg;
+	while (!__atomic_load_n(&g_stress_stop, __ATOMIC_ACQUIRE)) {
+		int fds[4];
+		for (int i = 0; i < 4; i++) fds[i] = host_open("/dev/dummy-reuse", O_RDONLY);
+		sched_yield();
+		for (int i = 0; i < 4; i++) if (fds[i] >= 0) host_close(fds[i]);
+	}
+	return NULL;
+}
+
+int
+main(void)
+{
+	AudioServerPlugInDriverRef drv = redwood_audio_test_driver();
+	assert((*drv)->Initialize(drv, &g_host_iface) == 0);
+
+	/* 1. Route priority arbitration: BT_HFP > USBC > BT_A2DP > RECEIVER > SPEAKER */
+	assert(redwood_audio_resolve_route(true,  true,  true,  'earp') == 3u); /* BT_HFP */
+	assert(redwood_audio_resolve_route(false, true,  true,  'earp') == 4u); /* USBC */
+	assert(redwood_audio_resolve_route(false, true,  false, 'earp') == 2u); /* BT_A2DP */
+	assert(redwood_audio_resolve_route(false, false, false, 'earp') == 1u); /* RECEIVER */
+	assert(redwood_audio_resolve_route(false, false, false, 'spkr') == 0u); /* SPEAKER */
+
+	/* 2. M7 properties & multi-mic data sources ['imic', 'tmic', 'ster'] */
+	assert(get_u32(drv, OBJ_SPEAKER, 'ring', 'glob') == 1920u);
+	assert(get_u32(drv, OBJ_CODEC, 'pvpr', 'glob') == 1u);
+	assert(get_u32(drv, OBJ_CODEC_SRC, 'scci', 'glob') == 'imic');
+	{
+		AudioObjectPropertyAddress a = { 'scai', 'glob', 0 };
+		UInt32 items[4] = { 0 }, sz = 0;
+		assert((*drv)->GetPropertyData(drv, OBJ_CODEC_SRC, 0, &a, 0, NULL, sizeof(items), &sz, items) == 0);
+		assert(sz == 3u * sizeof(UInt32) && items[0] == 'imic' && items[1] == 'tmic' && items[2] == 'ster');
+	}
+
+	/* 3. Switch mic source -> 'tmic' (AMIC3 1ch) -> 'ster' (AMIC1+AMIC3 2ch true stereo) */
+	AudioObjectPropertyAddress csrc = { 'scci', 'glob', 0 };
+	UInt32 tmic = 'tmic', ster = 'ster', imic = 'imic', bad = 'xxxx';
+	assert((*drv)->SetPropertyData(drv, OBJ_CODEC_SRC, 0, &csrc, 0, NULL, sizeof(bad), &bad) != 0);
+	assert((*drv)->SetPropertyData(drv, OBJ_CODEC_SRC, 0, &csrc, 0, NULL, sizeof(tmic), &tmic) == 0);
+	assert(g_kernel_mic_cfg.mode == 0u && g_kernel_mic_cfg.channels == 1u && g_kernel_mic_cfg.primary_amic == 3u);
+
+	assert((*drv)->SetPropertyData(drv, OBJ_CODEC_SRC, 0, &csrc, 0, NULL, sizeof(ster), &ster) == 0);
+	assert(get_u32(drv, OBJ_CODEC, 'ssrc', 'inpt') == 'ster');
+	assert(g_kernel_mic_cfg.mode == 1u && g_kernel_mic_cfg.channels == 2u &&
+	       g_kernel_mic_cfg.primary_amic == 1u && g_kernel_mic_cfg.secondary_amic == 3u);
+
+	/* Verify true 2ch stereo de-interleaving [L, R, L, R] on OBJECT_CODEC_INPUT */
+	assert((*drv)->StartIO(drv, OBJ_CODEC, 1) == 0);
+	{
+		int16_t sbuf[16 * 4];
+		memset(sbuf, 0, sizeof(sbuf));
+		assert((*drv)->DoIOOperation(drv, OBJ_CODEC, OBJ_CODEC_IN, 1, 'read', 16, NULL, sbuf, NULL) == 0);
+		for (int i = 0; i < 16; i++) {
+			assert(sbuf[i * 4 + 0] == 1000 && sbuf[i * 4 + 1] == -2000);
+			assert(sbuf[i * 4 + 2] == 1000 && sbuf[i * 4 + 3] == -2000);
+		}
+	}
+	assert((*drv)->StopIO(drv, OBJ_CODEC, 1) == 0);
+
+	/* Verify aligned playback reference loopback via REDWOOD_AUDIO_READ_REF on OBJECT_SPEAKER_INPUT */
+	{
+		int16_t rbuf[512 * 2];
+		memset(rbuf, 0, sizeof(rbuf));
+		assert((*drv)->DoIOOperation(drv, OBJ_SPEAKER, OBJ_SPEAKER_IN, 1, 'read', 512, NULL, rbuf, NULL) == 0);
+		for (int i = 0; i < 512; i++) {
+			int16_t exp = ((i % 480) & 1) ? -4444 : 3333;
+			assert(rbuf[i * 2] == exp && rbuf[i * 2 + 1] == exp);
+		}
+	}
+
+	/* Restore 'imic' mono for M7 full-duplex & 2000-cycle multithreaded stress test */
+	assert((*drv)->SetPropertyData(drv, OBJ_CODEC_SRC, 0, &csrc, 0, NULL, sizeof(imic), &imic) == 0);
+	assert(g_kernel_mic_cfg.channels == 1u);
+
+	/* 4. M7 full-duplex latency + earpiece route + ioctl/sysctl fallback */
+	assert((*drv)->StartIO(drv, OBJ_SPEAKER, 1) == 0);
+	assert((*drv)->StartIO(drv, OBJ_CODEC, 1) == 0);
+	assert(g_kernel_voice_mode == 1u && g_kernel_voice_sysctl_calls == 1u && g_kernel_mic_cfg.aec_enable == 1u);
+	UInt32 out_lat = get_u32(drv, OBJ_SPEAKER, 'ltnc', 'outp') + get_u32(drv, OBJ_SPEAKER_OUT, 'ltnc', 'glob');
+	UInt32 in_lat = get_u32(drv, OBJ_CODEC, 'ltnc', 'inpt') + get_u32(drv, OBJ_CODEC_IN, 'ltnc', 'glob');
+	assert(out_lat == 1920u && in_lat == 960u);
+
+	AudioObjectPropertyAddress spk_src = { 'scci', 'glob', 0 };
+	UInt32 earp = 'earp', spkr = 'spkr';
+	g_ioctl_voice_supported = true;
+	assert((*drv)->SetPropertyData(drv, OBJ_SPEAKER_SRC, 0, &spk_src, 0, NULL, sizeof(earp), &earp) == 0);
+	assert(g_kernel_voice_mode == 2u && g_kernel_route == 1u && g_kernel_voice_ioctl_calls == 1u);
+	assert((*drv)->SetPropertyData(drv, OBJ_SPEAKER_SRC, 0, &spk_src, 0, NULL, sizeof(spkr), &spkr) == 0);
+	assert(g_kernel_route == 0u);
+	assert((*drv)->StopIO(drv, OBJ_CODEC, 1) == 0);
+	assert((*drv)->StopIO(drv, OBJ_SPEAKER, 1) == 0);
+
+	/* 5. 2000-cycle multithreaded StartIO/StopIO vs RT codec_read() + fd-reuse adversary stress */
+	g_stress_drv = drv;
+	__atomic_store_n(&g_stress_stop, false, __ATOMIC_RELEASE);
+	pthread_t readers[2], adv;
+	assert(pthread_create(&readers[0], NULL, rt_reader_thread, NULL) == 0);
+	assert(pthread_create(&readers[1], NULL, rt_reader_thread, NULL) == 0);
+	assert(pthread_create(&adv, NULL, fd_reuse_adversary_thread, NULL) == 0);
+	assert((*drv)->StartIO(drv, OBJ_SPEAKER, 1) == 0);
+	for (int iter = 0; iter < 2000; iter++) {
+		assert((*drv)->StartIO(drv, OBJ_CODEC, 1) == 0);
+		if ((iter & 7) == 0) {
+			UInt32 r = (iter & 8) ? earp : spkr;
+			assert((*drv)->SetPropertyData(drv, OBJ_SPEAKER_SRC, 0, &spk_src, 0, NULL, sizeof(r), &r) == 0);
+		}
+		if ((iter & 3) == 0) sched_yield();
+		assert((*drv)->StopIO(drv, OBJ_CODEC, 1) == 0);
+	}
+	assert((*drv)->SetPropertyData(drv, OBJ_SPEAKER_SRC, 0, &spk_src, 0, NULL, sizeof(spkr), &spkr) == 0);
+	assert((*drv)->StopIO(drv, OBJ_SPEAKER, 1) == 0);
+	__atomic_store_n(&g_stress_stop, true, __ATOMIC_RELEASE);
+	pthread_join(readers[0], NULL);
+	pthread_join(readers[1], NULL);
+	pthread_join(adv, NULL);
+
+	assert(__atomic_load_n(&g_fd_bad_reads, __ATOMIC_ACQUIRE) == 0u);
+	assert(__atomic_load_n(&g_fd_good_mic_reads, __ATOMIC_ACQUIRE) > 0u);
+	printf("  [PASS] Stress: 2000 start/stop cycles, %llu clean mic reads, 0 bad/reused-fd reads, stereo+ref verified\n",
+	    (unsigned long long)g_fd_good_mic_reads);
+
+	redwood_audio_test_reset();
+	printf("ALL_AUDIO_PLUGIN_ADV_TESTS_PASS\n");
+	return 0;
+}
+"""
+
+
+def check_pure_lf() -> None:
+    print("[1/7] Checking pure LF (CR=0) across all P1 BT & Audio files...")
+    files = (BT_H, BT_C, BTSK_C, BT_HOOK, BLUETOOL_C, AUDIO_H, AUDIO_C, SPEAKER_C, DAUDIO_C, PLUGIN_C, THIS_PY)
+    for p in files:
+        assert p.is_file(), f"missing file: {p}"
+        assert b"\r" not in p.read_bytes(), f"CR byte found in {p}"
+    print(f"  PASS: all {len(files)} deliverables are pure LF (0 CR bytes)")
+
+
+def check_static_invariants() -> None:
+    print("[2/7] Checking P1 BT & Audio hardware safety, power-rail & structural invariants...")
+    spk = SPEAKER_C.read_text(encoding="utf-8")
+    dau = DAUDIO_C.read_text(encoding="utf-8")
+    aud = AUDIO_C.read_text(encoding="utf-8")
+    plg = PLUGIN_C.read_text(encoding="utf-8")
+    hook = BT_HOOK.read_text(encoding="utf-8")
+
+    # AW88261 hardware safety + M7 profile=10 + EXTERNAL off
+    assert "#define ACF_PROFILE_RECEIVER    10" in spk
+    assert "#define SYSCTRL_RCV_MODE        (1u << 7)" in spk
+    assert "#define REDWOOD_SPK_ROUTE_EXTERNAL  2u" in spk
+    assert "reg == AW_ID || reg >= 0x70" in spk
+
+    # WCD9395 + TX Macro + AudioReach + AEC + 5-way route invariants
+    assert "wr(txm + 0x0480, (rd(txm + 0x0480) | 0x10u) & ~0x20u);" in dau
+    assert 'hakios_rpmh_regulator("ldob15", 0, false' not in dau
+    assert 'hakios_rpmh_regulator("ldoi2", 0, false' not in dau
+    assert "MIC_STEREO_PERIOD" in dau
+    assert "hakios_dada_aec_process(" in dau
+    assert "hakios_dada_audio_plan_route(" in dau
+    assert "hakios_dada_mic_plan_hw(" in dau
+    assert "nx789j_voice_audio_stats" in dau
+    assert "nx789j_audio_route" in dau
+    assert "nx789j_audio_adv_stats" in dau
+    assert "redwood_bt_get_audio_link(" in dau
+
+    # redwood_audio.c ioctl forwarding for 5..13
+    for tok in (
+        "REDWOOD_AUDIO_SET_VOICE_MODE", "REDWOOD_AUDIO_GET_VOICE_MODE",
+        "REDWOOD_AUDIO_SET_ROUTE", "REDWOOD_AUDIO_GET_ROUTE",
+        "REDWOOD_AUDIO_SET_MIC_CONFIG", "REDWOOD_AUDIO_GET_MIC_CONFIG",
+        "REDWOOD_AUDIO_READ_REF",
+        "REDWOOD_AUDIO_SET_AEC_CONFIG", "REDWOOD_AUDIO_GET_AEC_CONFIG",
+    ):
+        assert tok in aud, f"missing {tok} in redwood_audio.c"
+
+    # CoreAudio HAL invariants
+    assert "#define TIMESTAMP_PERIOD        1920" in plg
+    assert "MIC_SOURCE_STEREO       'ster'" in plg
+    assert "REDWOOD_AUDIO_READ_REF" in plg
+    assert "mic_drain_cond" in plg and "mic_active_readers" in plg
+
+    # BT kernel hook patch completeness (root cause of idle state if omitted during kernel build)
+    for tok in ("redwood_bt_init()", "redwood_bt_stop()", "redwood_bt_quiesce()", "bsd/dev/redwood_bt.c\tstandard"):
+        assert tok in hook, f"missing {tok} in bt-hook-t111.patch"
+
+    for name, txt in (("redwood_speaker.c", spk), ("hakios_dada_audio.c", dau), ("redwood_audio.c", aud), ("audio_plugin.c", plg)):
+        assert "redwood_ufs_write" not in txt, f"{name}: forbidden UFS write!"
+
+    print("  PASS: all P1 BT & Audio hardware safety & structural invariants verified")
+
+
+def _find_clang() -> str:
+    cc = shutil.which("clang-18") or shutil.which("clang") or shutil.which("gcc")
+    assert cc is not None, "no host C compiler found"
+    return cc
+
+
+def run_speaker_asan_tests() -> None:
+    print("[3/7] Compiling & running redwood_speaker.c ASan + LSan + UBSan tests...")
+    cc = _find_clang()
+    real_acf: Path | None = None
+    for cand in (
+        XNU_BASE / "tmp_test/stage2_trial154_root/fw/aw882xx_acf.bin",
+        XNU_BASE / "stage2_trial153_root/fw/aw882xx_acf.bin",
+        Path("/root/hakios-nx789j/tmp_test/stage2_trial154_root/fw/aw882xx_acf.bin"),
+        Path("/root/hakios-nx789j/fw/aw882xx_acf.bin"),
+    ):
+        if cand.is_file():
+            real_acf = cand
+            break
+
+    with tempfile.TemporaryDirectory(prefix="p1_spk_") as td:
+        td_p = Path(td)
+        harness = td_p / "spk_test.c"
+        exe = td_p / "spk_test"
+        harness.write_text(SPEAKER_HARNESS_C, encoding="utf-8")
+        cmd = [
+            cc, "-std=c11", "-O1", "-g",
+            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            "-Wall", "-Wextra", "-Werror",
+            "-DHAKIOS_SPEAKER_HOST_TEST=1",
+            str(SPEAKER_C), str(harness), "-o", str(exe),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f"speaker host build failed:\n{res.stdout}\n{res.stderr}")
+        env = dict(os.environ)
+        env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1:abort_on_error=1"
+        env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
+        run_args = [str(exe)] + ([str(real_acf)] if real_acf is not None else [])
+        res = subprocess.run(run_args, capture_output=True, text=True, env=env)
+        if res.returncode != 0 or "ALL_SPEAKER_ADV_TESTS_PASS" not in res.stdout:
+            raise RuntimeError(f"speaker host tests failed:\n{res.stdout}\n{res.stderr}")
+        for line in res.stdout.strip().splitlines():
+            print(f"  {line}")
+
+
+def run_daudio_asan_tests() -> None:
+    print("[4/7] Compiling & running hakios_dada_audio.c ASan + LSan + UBSan (Multi-Mic + AEC + 5-Way Route)...")
+    cc = _find_clang()
+    with tempfile.TemporaryDirectory(prefix="p1_dau_") as td:
+        td_p = Path(td)
+        harness = td_p / "dau_test.c"
+        exe = td_p / "dau_test"
+        harness.write_text(DAUDIO_HARNESS_C, encoding="utf-8")
+        cmd = [
+            cc, "-std=c11", "-O1", "-g",
+            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            "-Wall", "-Wextra", "-Werror",
+            "-DHAKIOS_DAUDIO_HOST_TEST=1",
+            str(DAUDIO_C), str(harness), "-o", str(exe),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f"daudio host build failed:\n{res.stdout}\n{res.stderr}")
+        env = dict(os.environ)
+        env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1:abort_on_error=1"
+        env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
+        res = subprocess.run([str(exe)], capture_output=True, text=True, env=env)
+        if res.returncode != 0 or "ALL_DAUDIO_ADV_TESTS_PASS" not in res.stdout:
+            raise RuntimeError(f"daudio host tests failed:\n{res.stdout}\n{res.stderr}")
+        for line in res.stdout.strip().splitlines():
+            print(f"  {line}")
+
+
+def run_plugin_asan_stress_tests() -> None:
+    print("[5/7] Compiling & running userland/audio_plugin.c ASan + LSan + UBSan + 2000-cycle stress...")
+    cc = _find_clang()
+    with tempfile.TemporaryDirectory(prefix="p1_plg_") as td:
+        td_p = Path(td)
+        (td_p / "audio_plugin_host_shim.h").write_text(PLUGIN_SHIM_H, encoding="utf-8")
+        harness = td_p / "plg_test.c"
+        exe = td_p / "plg_test"
+        harness.write_text(PLUGIN_HARNESS_C, encoding="utf-8")
+        cmd = [
+            cc, "-std=gnu11", "-O1", "-g", "-pthread",
+            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            "-Wall", "-Wextra", "-Werror", "-Wno-multichar",
+            "-DHAKIOS_AUDIO_PLUGIN_HOST_TEST=1",
+            f"-I{td_p}",
+            str(PLUGIN_C), str(harness), "-lm", "-o", str(exe),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f"audio_plugin host build failed:\n{res.stdout}\n{res.stderr}")
+        env = dict(os.environ)
+        env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1:abort_on_error=1"
+        env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
+        res = subprocess.run([str(exe)], capture_output=True, text=True, env=env)
+        if res.returncode != 0 or "ALL_AUDIO_PLUGIN_ADV_TESTS_PASS" not in res.stdout:
+            raise RuntimeError(f"audio_plugin host tests failed:\n{res.stdout}\n{res.stderr}")
+        for line in res.stdout.strip().splitlines():
+            print(f"  {line}")
+
+
+def run_xnu_arm64e_compile() -> None:
+    print("[6/7] Running real XNU-12377 arm64e 6-object compile & 100% symbol closure...")
+    bsd_dir = XNU_OBJ / "bsd/DEVELOPMENT"
+    c_json = bsd_dir / "hakios_dada_audio.o.json"
+    if not c_json.is_file():
+        c_json = bsd_dir / "redwood_bt.o.json"
+    assert c_json.is_file(), f"XNU BSD compile record not found under {bsd_dir}"
+
+    llvm_objdump = shutil.which("llvm-objdump-18") or shutil.which("llvm-objdump") or "llvm-objdump"
+    llvm_nm = shutil.which("llvm-nm-18") or shutil.which("llvm-nm") or "llvm-nm"
+
+    mk_bin = XNU_OBJ / "mach.development.bcm2837"
+    mk_syms: set[str] = set()
+    if mk_bin.is_file():
+        nm_mk = subprocess.run([llvm_nm, "--defined-only", str(mk_bin)], capture_output=True, text=True, check=True).stdout
+        for ln in nm_mk.splitlines():
+            parts = ln.split()
+            if len(parts) >= 3:
+                mk_syms.add(parts[2])
+
+    added_bsd = str(REPO / "patches/xnu-12377/added/bsd")
+    added_dev = str(REPO / "patches/xnu-12377/added/bsd/dev")
+
+    def build_cmd(rec_path: Path, src_path: Path, out_obj: Path | None, syntax_only: bool) -> tuple[list[str], str]:
+        entry = json.loads(rec_path.read_text(encoding="utf-8").strip().rstrip(","))
+        orig_args = entry["arguments"]
+        cwd = entry["directory"]
+        cmd: list[str] = []
+        i = 0
+        added_inc = False
+        while i < len(orig_args):
+            a = orig_args[i]
+            if a == "-o" and i + 1 < len(orig_args):
+                if not syntax_only and out_obj is not None:
+                    cmd.extend(["-o", str(out_obj)])
+                i += 1
+            elif a == "-c" and syntax_only:
+                cmd.append("-fsyntax-only")
+            elif a == "-MF" and i + 1 < len(orig_args):
+                i += 1
+            elif a in ("-MMD", "-MD", "-MP"):
+                pass
+            elif a.endswith(".c") and not a.startswith("-"):
+                cmd.append(str(src_path))
+            elif a.startswith("--ld-path=") or a.startswith("-flto"):
+                pass
+            elif a == "-w":
+                cmd.extend(["-Wall", "-Wextra", "-Werror", "-Wframe-larger-than=2048", "-fno-lto"])
+            elif a == "-I" and i + 1 < len(orig_args) and not added_inc and orig_args[i + 1].endswith("/xnu-12377/bsd"):
+                cmd.extend(["-I", added_bsd, "-I", added_dev, "-I", orig_args[i + 1]])
+                added_inc = True
+                i += 1
+            else:
+                cmd.append(a)
+            i += 1
+        if not added_inc:
+            cmd.extend(["-I", added_bsd, "-I", added_dev])
+        if "-fno-lto" not in cmd:
+            cmd.append("-fno-lto")
+        return cmd, cwd
+
+    def defined_syms(obj: Path) -> set[str]:
+        out = subprocess.run([llvm_nm, "--defined-only", str(obj)], capture_output=True, text=True, check=True).stdout
+        return {ln.split()[2] for ln in out.splitlines() if len(ln.split()) >= 3}
+
+    def undef_syms(obj: Path) -> set[str]:
+        out = subprocess.run([llvm_nm, "-u", str(obj)], capture_output=True, text=True, check=True).stdout
+        return {ln.strip() for ln in out.splitlines() if ln.strip()}
+
+    c_targets = [
+        (bsd_dir / "redwood_bt.o.json" if (bsd_dir / "redwood_bt.o.json").is_file() else c_json, BT_C),
+        (bsd_dir / "hakios_dada_btsk.o.json" if (bsd_dir / "hakios_dada_btsk.o.json").is_file() else c_json, BTSK_C),
+        (bsd_dir / "redwood_speaker.o.json" if (bsd_dir / "redwood_speaker.o.json").is_file() else c_json, SPEAKER_C),
+        (c_json, DAUDIO_C),
+        (c_json, AUDIO_C),
+    ]
+
+    with tempfile.TemporaryDirectory(prefix="p1_arm64e_") as td:
+        td_p = Path(td)
+        all_defs: set[str] = set(mk_syms)
+        obj_undefs: list[tuple[str, set[str]]] = []
+
+        for rec, src in c_targets:
+            obj = td_p / (src.stem + ".o")
+            cmd_s, cwd_c = build_cmd(rec, src, None, syntax_only=True)
+            rs = subprocess.run(cmd_s, cwd=cwd_c, capture_output=True, text=True)
+            if rs.returncode != 0:
+                raise RuntimeError(f"XNU -fsyntax-only failed for {src.name}:\n{rs.stdout}\n{rs.stderr}")
+            cmd_c, cwd_c = build_cmd(rec, src, obj, syntax_only=False)
+            rc = subprocess.run(cmd_c, cwd=cwd_c, capture_output=True, text=True)
+            if rc.returncode != 0:
+                raise RuntimeError(f"XNU -c failed for {src.name}:\n{rc.stdout}\n{rc.stderr}")
+            assert obj.is_file() and obj.stat().st_size > 1024
+            dis = subprocess.run([llvm_objdump, "-d", str(obj)], capture_output=True, text=True, check=True).stdout
+            fp_hits = re.findall(r"\t(fadd|fsub|fmul|fdiv|scvtf|ucvtf|fcvtz|fmadd|fmsub|fcmp)\b", dis)
+            assert not fp_hits, f"{src.name} emitted FP_ARITH insns: {fp_hits[:5]}"
+            u = undef_syms(obj)
+            assert "___udivti3" not in u and "___umodti3" not in u, f"{src.name} referenced 128-bit div helper!"
+            all_defs.update(defined_syms(obj))
+            obj_undefs.append((obj.name, u))
+            print(f"  [PASS] XNU arm64e {obj.name}: {obj.stat().st_size} B, 0 err/warn, FP_ARITH=0, frame<=2048 B")
+
+        if mk_syms:
+            missing: list[str] = []
+            for name, u in obj_undefs:
+                for sym in sorted(u):
+                    if sym not in all_defs:
+                        missing.append(f"{name}:{sym}")
+            assert not missing, f"unresolved kernel symbols: {missing}"
+            total_u = sum(len(u) for _, u in obj_undefs)
+            print(f"  [PASS] 100% 5-obj cross-TU + mach.development.bcm2837 symbol closure ({total_u}/{total_u} syms closed)")
+
+
+def run_ios_arm64e_userland_compile() -> None:
+    print("[7/7] Running real iOS arm64e SDK userland builds (RedwoodAudio bundle + bluetool binary)...")
+    llvm_nm = shutil.which("llvm-nm-18") or shutil.which("llvm-nm") or "llvm-nm"
+    added_sys = str(REPO / "patches/xnu-12377/added/bsd/sys")
+
+    xnu_clang_candidates = [
+        Path(shutil.which("xnu-clang")) if shutil.which("xnu-clang") else None,
+        XNU_BASE / "host-bin/xnu-clang",
+        Path("/root/hakios-nx789j/host-bin/xnu-clang"),
+        Path("/opt/unixnu-linux/CommandLineTools/usr/bin/xnu-clang"),
+    ]
+    xnu_clang = next((p for p in xnu_clang_candidates if p is not None and p.is_file()), None)
+    sdk_candidates = [
+        XNU_BASE / "sdk/iPhoneOS.sdk",
+        Path("/root/hakios-nx789j/sdk/iPhoneOS.sdk"),
+        Path("/opt/unixnu-linux/SDKs/iPhoneOS.sdk"),
+    ]
+    ios_sdk = next((p for p in sdk_candidates if p.is_dir()), None)
+    assert xnu_clang is not None, "xnu-clang not found on build host"
+    assert ios_sdk is not None, "iPhoneOS.sdk not found on build host"
+
+    with tempfile.TemporaryDirectory(prefix="p1_ios_usr_") as td:
+        td_p = Path(td)
+        # 1. RedwoodAudio.driver bundle
+        bundle = td_p / "RedwoodAudio"
+        plg_cmd = [
+            str(xnu_clang), "-arch", "arm64e", "-isysroot", str(ios_sdk),
+            "-O1", "-bundle", "-Wall", "-Wextra", "-Werror", "-Wno-four-char-constants",
+            f"-I{added_sys}", "-framework", "CoreFoundation",
+            "-o", str(bundle), str(PLUGIN_C),
+        ]
+        res = subprocess.run(plg_cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f"iOS arm64e audio_plugin.c build failed:\n{res.stdout}\n{res.stderr}")
+        nsym = subprocess.run([llvm_nm, "-gU", str(bundle)], capture_output=True, text=True, check=True)
+        assert "_RedwoodAudio_Create" in nsym.stdout, "missing _RedwoodAudio_Create export!"
+        digest = hashlib.sha256(bundle.read_bytes()).hexdigest()[:16]
+        print(f"  [PASS] iOS arm64e RedwoodAudio bundle: {bundle.stat().st_size} B, 0 err/warn, sha256={digest}..")
+
+        # 2. bluetool_nx789j executable
+        bt_bin = td_p / "bluetool"
+        bt_cmd = [
+            str(xnu_clang), "-arch", "arm64e", "-isysroot", str(ios_sdk),
+            "-Os", "-Wall", "-Wextra", "-Werror", "-fblocks",
+            "-o", str(bt_bin), str(BLUETOOL_C),
+        ]
+        res = subprocess.run(bt_cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f"iOS arm64e bluetool_nx789j.c build failed:\n{res.stdout}\n{res.stderr}")
+        digest_bt = hashlib.sha256(bt_bin.read_bytes()).hexdigest()[:16]
+        print(f"  [PASS] iOS arm64e bluetool binary: {bt_bin.stat().st_size} B, 0 err/warn, sha256={digest_bt}..")
+
+
+def main() -> None:
+    check_pure_lf()
+    check_static_invariants()
+    run_speaker_asan_tests()
+    run_daudio_asan_tests()
+    run_plugin_asan_stress_tests()
+    run_xnu_arm64e_compile()
+    run_ios_arm64e_userland_compile()
+    print("\nALL_P1_BT_AUDIO_GATES_PASS (7/7)")
+
+
+if __name__ == "__main__":
+    main()

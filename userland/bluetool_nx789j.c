@@ -446,10 +446,13 @@ bluetool_decide_action(const char *script, const char *stats)
 }
 
 static bool
-ensure_kernel_bt_ready(const char *script)
+ensure_kernel_bt_ready(const char *script, char *diag_out, size_t diag_cap)
 {
-	char stats[1024];
+	char stats[1280];
 
+	if (diag_out != NULL && diag_cap > 0) {
+		diag_out[0] = '\0';
+	}
 	if (script != NULL &&
 	    (strstr(script, "sleep") != NULL || strstr(script, "off") != NULL ||
 	     strstr(script, "shutdown") != NULL || strstr(script, "powerdown") != NULL)) {
@@ -457,6 +460,9 @@ ensure_kernel_bt_ready(const char *script)
 	}
 
 	if (!read_bt_stats(stats, sizeof(stats))) {
+		if (diag_out != NULL && diag_cap > 0) {
+			snprintf(diag_out, diag_cap, "sysctl hw.nx789j_bt_stats unavailable");
+		}
 		return false;
 	}
 	enum bt_wait_action act = bluetool_decide_action(script, stats);
@@ -465,10 +471,14 @@ ensure_kernel_bt_ready(const char *script)
 	}
 	if (act == BT_ACT_DISABLED) {
 		fprintf(stderr, "bluetool: s3 disabled (nx789j_bt=0), skipping ctl=1\n");
+		if (diag_out != NULL && diag_cap > 0) {
+			snprintf(diag_out, diag_cap, "bt disabled via nx789j_bt=0");
+		}
 		return false;
 	}
 
 	bool triggered = false;
+	unsigned idle_polls = 0;
 	if (act == BT_ACT_TRIGGER_UP) {
 		int mode = 1;
 		int rc = sysctlbyname("hw.nx789j_bt_ctl", NULL, NULL, &mode, sizeof(mode));
@@ -476,32 +486,54 @@ ensure_kernel_bt_ready(const char *script)
 		fprintf(stderr, "bluetool: recovery trigger hw.nx789j_bt_ctl=1 (rc=%d, errno=%d)\n",
 		    rc, rc == 0 ? 0 : errno);
 	} else {
-		fprintf(stderr, "bluetool: waiting for nx789j-bt-auto post-Wi-Fi bring-up (<=40 s)\n");
+		fprintf(stderr, "bluetool: waiting for nx789j-bt-auto post-Wi-Fi bring-up (<=45 s)\n");
 	}
 
 	/*
-	 * Bounded wait <= 40 s (160 * 250 ms, aligned with bt_dev_open 40 s window
+	 * Bounded wait <= 45 s (180 * 250 ms, aligned with bt_dev_open / bt_kctl_connect
 	 * and bt_auto_bringup_thread 35 s Wi-Fi settle + firmware stream).
-	 * Allow a 1 s grace window (i >= 4) after ctl=1 so the async worker thread
-	 * transitions state=off/error -> state=probing before checking terminal states.
+	 * If state remains idle for > 38 s (e.g. Wi-Fi absent or auto hook delayed), issue
+	 * one fallback hw.nx789j_bt_ctl=1 trigger while strictly respecting s3(en=0).
 	 */
-	for (unsigned i = 0; i < 160u && !g_stopping; i++) {
+	for (unsigned i = 0; i < 180u && !g_stopping; i++) {
 		usleep(250000);
 		if (!read_bt_stats(stats, sizeof(stats))) {
 			break;
 		}
 		if (strstr(stats, "s3(en=0") != NULL) {
+			if (diag_out != NULL && diag_cap > 0) {
+				snprintf(diag_out, diag_cap, "bt disabled");
+			}
 			return false;
 		}
 		if (strstr(stats, "state=ready") != NULL) {
 			fprintf(stderr, "bluetool: kernel QCC2072 ready after %u ms\n", (i + 1u) * 250u);
 			return true;
 		}
+		if (strstr(stats, "state=idle") != NULL) {
+			idle_polls++;
+			/* Fallback trigger only after 38 s (152 * 250 ms) so Wi-Fi stage 6 always goes first */
+			if (!triggered && idle_polls == 152u) {
+				int mode = 1;
+				int rc = sysctlbyname("hw.nx789j_bt_ctl", NULL, NULL, &mode, sizeof(mode));
+				triggered = (rc == 0);
+				fprintf(stderr, "bluetool: idle fallback trigger hw.nx789j_bt_ctl=1 (rc=%d)\n", rc);
+			}
+		} else {
+			idle_polls = 0;
+		}
 		if ((!triggered || i >= 4u) &&
 		    (strstr(stats, "state=error") != NULL || strstr(stats, "state=off") != NULL)) {
 			fprintf(stderr, "bluetool: kernel QCC2072 stopped waiting (%s)\n", stats);
+			if (diag_out != NULL && diag_cap > 0) {
+				snprintf(diag_out, diag_cap, "kernel bt state=%s",
+				    strstr(stats, "state=error") != NULL ? "error" : "off");
+			}
 			return false;
 		}
+	}
+	if (diag_out != NULL && diag_cap > 0) {
+		snprintf(diag_out, diag_cap, "timed out waiting for QCC2072 ready");
 	}
 	return false;
 }
@@ -515,10 +547,13 @@ answer_message(xpc_object_t message)
 	    xpc_dictionary_get_string(args, "script") : NULL;
 	xpc_object_t reply = xpc_dictionary_create_reply(message);
 	xpc_connection_t peer = xpc_dictionary_get_remote_connection(message);
+	char diag[128];
 
-	bool ready = ensure_kernel_bt_ready(script);
-	fprintf(stderr, "bluetool: %s script=%s ready=%u -> result=0 manufacturer=15\n",
-	    id != NULL ? id : "(none)", script != NULL ? script : "(none)", ready ? 1u : 0u);
+	bool ready = ensure_kernel_bt_ready(script, diag, sizeof(diag));
+	int64_t rc = ready ? 0 : -1;
+	fprintf(stderr, "bluetool: %s script=%s ready=%u -> result=%lld manufacturer=15 (%s)\n",
+	    id != NULL ? id : "(none)", script != NULL ? script : "(none)",
+	    ready ? 1u : 0u, (long long)rc, diag[0] ? diag : "ok");
 
 	if (reply == NULL || peer == NULL) {
 		if (reply != NULL) {
@@ -526,10 +561,10 @@ answer_message(xpc_object_t message)
 		}
 		return;
 	}
-	xpc_dictionary_set_int64(reply, "result", 0);
+	xpc_dictionary_set_int64(reply, "result", rc);
 	xpc_dictionary_set_int64(reply, "manufacturer", 15); /* Broadcom SIG ID expected by iOS bluetoothd */
 	xpc_dictionary_set_string(reply, "firmware", "Qualcomm QCC2072 ganges, managed by redwood_bt");
-	xpc_dictionary_set_string(reply, "output", "");
+	xpc_dictionary_set_string(reply, "output", diag);
 	xpc_connection_send_message(peer, reply);
 	xpc_release(reply);
 }

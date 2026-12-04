@@ -8,8 +8,14 @@
  * a kernel pipe (like bsd/skywalk/nexus/kpipe/nx_kpipe_loopback.c) whose TX ring empties into the
  * chip's UART and whose RX ring fills from what the chip said.
  */
+#ifndef HAKIOS_BTSK_HOST_TEST
 #include <skywalk/os_skywalk_private.h>
 #include <skywalk/nexus/kpipe/nx_kernel_pipe.h>
+#else
+#include "btsk_host_shim.h"
+#endif
+
+#define BTSK_MAX_H4_FRAME       2060u /* Aligned with REDWOOD_BT_H4_MAX_FRAME (A2DP 3-DH5 / HID ACL) */
 
 extern void hakios_bt_put(const uint8_t *p, uint32_t n);     /* legacy dadabt=4 (hakios_dada_wifi.c) */
 extern uint32_t hakios_bt_take(uint8_t *p, uint32_t most);   /* legacy dadabt=4 */
@@ -20,6 +26,7 @@ extern uint32_t redwood_bt_sk_take(uint8_t *p, uint32_t most);
 void hakios_btsk_start(void);
 bool hakios_btsk_uuid(uint8_t uuid[16]);
 void hakios_btsk_kick(void);
+uint32_t hakios_btsk_rx_slot_cap(uint64_t bufsz);
 
 static uuid_t btsk_dom_uuid, btsk_prov_uuid, btsk_nx_uuid;
 static nexus_controller_t btsk_ncd;
@@ -30,6 +37,15 @@ static volatile int btsk_up;
 static uint32_t btsk_said;
 
 #define SAY(...) do { if (btsk_said++ < 40) printf("btsk: " __VA_ARGS__); } while (0)
+
+uint32_t
+hakios_btsk_rx_slot_cap(uint64_t bufsz)
+{
+	if (bufsz == 0) {
+		return 0;
+	}
+	return (uint32_t)(bufsz < (uint64_t)BTSK_MAX_H4_FRAME ? bufsz : (uint64_t)BTSK_MAX_H4_FRAME);
+}
 
 static errno_t
 btsk_dom_init(kern_nexus_domain_provider_t domprov __unused)
@@ -46,9 +62,12 @@ static errno_t
 btsk_pre_connect(kern_nexus_provider_t nxprov __unused, proc_t p __unused, kern_nexus_t nexus,
     nexus_port_t port, kern_channel_t channel __unused, void **ch_ctx)
 {
-	kern_pbufpool_t tx_pp = NULL;
-	errno_t error = kern_nexus_get_pbufpool(nexus, &tx_pp, &btsk_rx_pp);
+	kern_pbufpool_t tx_pp = NULL, rx_pp = NULL;
+	errno_t error = kern_nexus_get_pbufpool(nexus, &tx_pp, &rx_pp);
 
+	if (error == 0) {
+		__atomic_store_n(&btsk_rx_pp, rx_pp, __ATOMIC_RELEASE);
+	}
 	*ch_ctx = NULL;
 	SAY("bluetoothd opens a channel (port %u): pools %d\n", port, error);
 	return error;
@@ -72,7 +91,7 @@ static void
 btsk_disconnected(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused, kern_channel_t channel __unused)
 {
 	__atomic_store_n(&btsk_up, 0, __ATOMIC_RELEASE);
-	btsk_rx_pp = NULL;
+	__atomic_store_n(&btsk_rx_pp, NULL, __ATOMIC_RELEASE);
 	SAY("the channel is closed\n");
 }
 
@@ -81,9 +100,9 @@ btsk_ring_init(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unuse
     kern_channel_ring_t ring, boolean_t is_tx_ring, void **ring_ctx)
 {
 	if (is_tx_ring) {
-		btsk_txring = ring;
+		__atomic_store_n(&btsk_txring, ring, __ATOMIC_RELEASE);
 	} else {
-		btsk_rxring = ring;
+		__atomic_store_n(&btsk_rxring, ring, __ATOMIC_RELEASE);
 	}
 	*ring_ctx = NULL;
 	return 0;
@@ -92,10 +111,10 @@ btsk_ring_init(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unuse
 static void
 btsk_ring_fini(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused, kern_channel_ring_t ring)
 {
-	if (ring == btsk_txring) {
-		btsk_txring = NULL;
-	} else if (ring == btsk_rxring) {
-		btsk_rxring = NULL;
+	if (ring == __atomic_load_n(&btsk_txring, __ATOMIC_ACQUIRE)) {
+		__atomic_store_n(&btsk_txring, NULL, __ATOMIC_RELEASE);
+	} else if (ring == __atomic_load_n(&btsk_rxring, __ATOMIC_ACQUIRE)) {
+		__atomic_store_n(&btsk_rxring, NULL, __ATOMIC_RELEASE);
 	}
 }
 
@@ -120,7 +139,6 @@ btsk_sync_tx(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused,
     uint32_t flags __unused)
 {
 	kern_channel_slot_t ts, last = NULL;
-	uint32_t slots = 0;
 	bool use_redwood = redwood_bt_sk_active();
 
 	for (ts = kern_channel_get_next_slot(ring, NULL, NULL); ts != NULL; ts = kern_channel_get_next_slot(ring, ts, NULL)) {
@@ -140,7 +158,6 @@ btsk_sync_tx(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused,
 			}
 		}
 		last = ts;
-		slots++;
 	}
 	if (last != NULL) {
 		kern_channel_advance_slot(ring, last);
@@ -155,37 +172,38 @@ btsk_sync_rx(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused,
 {
 	kern_channel_slot_t rs, last = NULL;
 	bool use_redwood = redwood_bt_sk_active();
+	kern_pbufpool_t rx_pp = __atomic_load_n(&btsk_rx_pp, __ATOMIC_ACQUIRE);
+	uint32_t room = hakios_btsk_rx_slot_cap(btsk_bufsz);
 
 	(void)kern_channel_reclaim(ring);
-	if (btsk_rx_pp == NULL) {
+	if (rx_pp == NULL || room == 0 || !__atomic_load_n(&btsk_up, __ATOMIC_ACQUIRE)) {
 		return 0;
 	}
 	for (rs = kern_channel_get_next_slot(ring, NULL, NULL); rs != NULL; rs = kern_channel_get_next_slot(ring, rs, NULL)) {
 		kern_packet_t ph = 0;
 		kern_buflet_t buf;
 		uint8_t *base;
-		uint32_t n, room;
+		uint32_t n;
 
-		if (kern_pbufpool_alloc_nosleep(btsk_rx_pp, 1, &ph) != 0 || ph == 0) {
+		if (kern_pbufpool_alloc_nosleep(rx_pp, 1, &ph) != 0 || ph == 0) {
 			break;
 		}
 		buf = kern_packet_get_next_buflet(ph, NULL);
 		base = buf != NULL ? kern_buflet_get_data_address(buf) : NULL;
-		room = (uint32_t)MIN(btsk_bufsz, 1024ull);
 		if (base != NULL) {
 			n = use_redwood ? redwood_bt_sk_take(base, room) : hakios_bt_take(base, room);
 		} else {
 			n = 0;
 		}
 		if (n == 0) {
-			kern_pbufpool_free(btsk_rx_pp, ph);
+			kern_pbufpool_free(rx_pp, ph);
 			break;
 		}
 		(void)kern_buflet_set_data_offset(buf, 0);
 		(void)kern_buflet_set_data_length(buf, (uint16_t)n);
 		(void)kern_packet_finalize(ph);
 		if (kern_channel_slot_attach_packet(ring, rs, ph) != 0) {
-			kern_pbufpool_free(btsk_rx_pp, ph);
+			kern_pbufpool_free(rx_pp, ph);
 			break;
 		}
 		last = rs;
@@ -200,7 +218,7 @@ btsk_sync_rx(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused,
 void
 hakios_btsk_kick(void)
 {
-	kern_channel_ring_t ring = btsk_rxring;
+	kern_channel_ring_t ring = __atomic_load_n(&btsk_rxring, __ATOMIC_ACQUIRE);
 
 	if (__atomic_load_n(&btsk_up, __ATOMIC_ACQUIRE) && ring != NULL) {
 		kern_channel_notify(ring, 0);
@@ -281,5 +299,5 @@ hakios_btsk_start(void)
 	}
 	uuid_unparse_upper(btsk_nx_uuid, text);
 	printf("btsk: the Bluetooth UART's nexus: %s (error %d), buffers of %llu bytes\n", error == 0 ? text : "NONE", error,
-	    btsk_bufsz);
+	    (unsigned long long)btsk_bufsz);
 }
