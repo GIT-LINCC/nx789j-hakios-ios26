@@ -727,9 +727,11 @@ from pathlib import Path
 
 base_tokens = Path(sys.argv[1]).read_text(encoding="utf-8").strip().split()
 epoch = sys.argv[3]
-# Plan B zero-behavior-change convergence (#313/#314):
+# Plan B zero-behavior-change convergence (#313/#314/#414):
 # - upgrade mpss_probe=1 -> mpss_probe=6 (0 B)
 # - drop redundant compiled-in default dadawifi_staps=200 (-19 B; hakios_dada_wifi.c:3371 default 200)
+# - drop strictly redundant caenv=CA_DISABLE_TILE_SHADERS=1 (-33 B; #414 supportsTileShaders==0 hard-gated)
+# - keep caenv=CA_DISABLE_FILTER_MERGING=1 & caenv=CA_DISABLE_INLINE_SDFS=1 pending live A/B screenshot
 # - preserve fb_threads=4 & nx789j_bl=900 & nxlog-id=t155fp
 # - append bb_efs=1 bb=1 bb_ipa=1 bb_fake_boot=1 (+38 B; omit default-on bb_ap_media=1 & resident mpss_keep=1)
 drop_prefixes = (
@@ -737,7 +739,8 @@ drop_prefixes = (
     "bb_efs=", "bb=", "bb_ipa=", "bb_fake_boot=", "bb_ap_media=",
     "epoch=", "nxlog-id=",
 )
-tokens = [t for t in base_tokens if not t.startswith(drop_prefixes) and t != "dadawifi_staps=200"]
+drop_exact = {{"dadawifi_staps=200", "caenv=CA_DISABLE_TILE_SHADERS=1"}}
+tokens = [t for t in base_tokens if not t.startswith(drop_prefixes) and t not in drop_exact]
 tokens.extend([
     "mpss_probe=6",
     "bb_efs=1",
@@ -752,8 +755,10 @@ for req in (
     "mpss_probe=6", "bb_efs=1", "bb=1", "bb_ipa=1", "bb_fake_boot=1",
     "fb_threads=4", "nx789j_bl=900", "nxlog-id=t155fp",
     "ufs=2", "ufs_write=1", "var_store=1", "var_fs=hfs",
+    "caenv=CA_DISABLE_FILTER_MERGING=1", "caenv=CA_DISABLE_INLINE_SDFS=1",
 ):
     assert req in tokens, f"Missing required boot-arg: {{req}}"
+assert "caenv=CA_DISABLE_TILE_SHADERS=1" not in tokens
 assert "mpss_probe=1" not in tokens
 assert "ml_io_unmap=1" not in cmd
 assert len(cmd) + {LOADER_CMDLINE_MARGIN} <= {BOOT_LINE_MAX_EFFECTIVE}, f"cmdline too long: {{len(cmd)}} + {LOADER_CMDLINE_MARGIN} > {BOOT_LINE_MAX_EFFECTIVE}"
