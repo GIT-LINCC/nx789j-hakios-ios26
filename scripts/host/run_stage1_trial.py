@@ -305,17 +305,53 @@ def main() -> int:
                         help='Skip prior boot_a/vendor_boot_a allowlist check (Slot B & GPT guards still enforced)')
     parser.add_argument('--boot-b-sha', default=None,
                         help='Expected SHA-256 for boot_b when DualBoot is installed on boot_b (vendor_boot_b still strictly matches stock backup)')
+    parser.add_argument('--dry-run', action='store_true',
+                        help='100% offline pre-flight check of trial-dir images, SHA-256, payload.json & Slot-B guards (ZERO ADB/device access)')
     args = parser.parse_args()
 
-    serial = resolve_serial(args.serial)
     images = args.trial_dir.resolve()
     backup_dir = args.backup_dir.resolve()
     expected_b = load_expected_b(backup_dir)
     if args.boot_b_sha:
         expected_b['boot_b'] = args.boot_b_sha.strip().lower()
     allowed_prior_a = load_allowed_prior_a(backup_dir, images)
-    payload_meta = json.loads((images / 'payload.json').read_text())
-    expected_log_id = extract_nxlog_id(payload_meta['kernel_args'])
+    payload_meta = json.loads((images / 'payload.json').read_text(encoding='utf-8'))
+    kernel_args = payload_meta['kernel_args']
+    expected_log_id = extract_nxlog_id(kernel_args)
+
+    if args.dry_run:
+        expected_sz = 96 * 1024 * 1024
+        boot_img = images / 'boot.img'
+        vboot_img = images / 'vendor_boot.img'
+        assert boot_img.is_file() and boot_img.stat().st_size == expected_sz, f'Invalid boot.img: {boot_img}'
+        assert vboot_img.is_file() and vboot_img.stat().st_size == expected_sz, f'Invalid vendor_boot.img: {vboot_img}'
+        boot_sha = sha_file(boot_img)
+        vboot_sha = sha_file(vboot_img)
+        assert re.fullmatch(r'[0-9a-f]{64}', expected_b['boot_b']), f'Invalid boot_b SHA-256: {expected_b["boot_b"]}'
+        assert re.fullmatch(r'[0-9a-f]{64}', expected_b['vendor_boot_b']), f'Invalid vendor_boot_b SHA-256: {expected_b["vendor_boot_b"]}'
+        assert len(kernel_args) <= 927, f'kernel_args too long ({len(kernel_args)} > 927 B)'
+        vsha_file = images / 'vendor_boot.img.sha256'
+        if vsha_file.is_file():
+            rec = vsha_file.read_text(encoding='utf-8').strip().split()[0].lower()
+            assert rec == vboot_sha, f'vendor_boot.img.sha256 mismatch: {rec} != {vboot_sha}'
+        manifest_file = images / 'manifest.json'
+        if manifest_file.is_file():
+            mf = json.loads(manifest_file.read_text(encoding='utf-8'))
+            if 'vboot_sha' in mf:
+                assert mf['vboot_sha'].lower() == vboot_sha, f'manifest vboot_sha mismatch: {mf["vboot_sha"]} != {vboot_sha}'
+            if 'boot_img_sha' in mf:
+                assert mf['boot_img_sha'].lower() == boot_sha, f'manifest boot_img_sha mismatch: {mf["boot_img_sha"]} != {boot_sha}'
+        print(f'[DRY-RUN PASS] trial_dir={images}')
+        print(f'  boot.img          : {boot_img.stat().st_size} B  sha256={boot_sha}')
+        print(f'  vendor_boot.img   : {vboot_img.stat().st_size} B  sha256={vboot_sha}')
+        print(f'  expected boot_b   : {expected_b["boot_b"]}')
+        print(f'  expected vboot_b  : {expected_b["vendor_boot_b"]}')
+        print(f'  nxlog-id / cmdline: {expected_log_id} ({len(kernel_args)} B <= 927 B)')
+        print(f'  allowed prior A   : boot_a={len(allowed_prior_a["boot_a"])}, vendor_boot_a={len(allowed_prior_a["vendor_boot_a"])}')
+        print('  ZERO ADB / device / Slot B / LUN 5 touches.')
+        return 0
+
+    serial = resolve_serial(args.serial)
 
     out = args.run_dir.resolve() if args.run_dir else (images / ('run-' + datetime.now().strftime('%Y%m%d-%H%M%S')))
     out.mkdir(parents=True, exist_ok=True)
