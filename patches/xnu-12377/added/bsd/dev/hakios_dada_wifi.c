@@ -17,6 +17,8 @@
  */
 #include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
+#include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
@@ -2767,7 +2769,7 @@ hp_class(uint64_t n)
 }
 
 static void *
-hp_alloc(uint64_t bytes, uint64_t *pa)
+hp_alloc_raw(uint64_t bytes, uint64_t *pa, uint64_t *block_out)
 {
 	unsigned c = hp_class(bytes);
 	uint64_t block = 1ull << c, off;
@@ -2803,11 +2805,63 @@ hp_alloc(uint64_t bytes, uint64_t *pa)
 		}
 	}
 	hp.live++;
-	bzero((void *)(hp.base_va + off), (size_t)block);
 	if (pa != NULL) {
 		*pa = hp.base_pa + off;
 	}
+	if (block_out != NULL) {
+		*block_out = block;
+	}
 	return (void *)(hp.base_va + off);
+}
+
+static void *
+hp_alloc(uint64_t bytes, uint64_t *pa)
+{
+	uint64_t block = 0;
+	void *p = hp_alloc_raw(bytes, pa, &block);
+
+	if (p != NULL) {
+		bzero(p, (size_t)block);        /* full zero for all DMA rings, REO queues, and descriptors */
+	}
+	return p;
+}
+
+/*
+ * Dedicated SKB packet-buffer allocator called ONLY from nw_net.c:alloc_skb().
+ * Avoids zeroing the full 4 KiB Normal-NC block per packet while strictly zeroing:
+ *   1) the leading 512 B (32 B headroom + 400 B QCC2072/WCN7860 hal_rx_desc + alignment, eliminating stale msdu_done=1);
+ *   2) the trailing skb_shared_info region [payload_sz .. payload_sz + shared_info_sz + 64).
+ */
+void *hakios_dada_wifi_skb_dma_alloc(size_t payload_sz, size_t shared_info_sz, uint64_t *bus);
+
+void *
+hakios_dada_wifi_skb_dma_alloc(size_t payload_sz, size_t shared_info_sz, uint64_t *bus)
+{
+	uint64_t total = (uint64_t)payload_sz + (uint64_t)shared_info_sz + 64ULL;
+	uint64_t block = 0;
+	uint8_t *p = (uint8_t *)hp_alloc_raw(total, bus, &block);
+
+	if (p == NULL) {
+		return NULL;
+	}
+	if (block <= 512ULL) {
+		bzero(p, (size_t)block);
+		return p;
+	}
+	/* Leading hal_rx_desc + headroom guard (512 B strictly covers 32-64 B headroom + 400 B hal_rx_desc). */
+	bzero(p, 512u);
+	/* Trailing skb_shared_info region. */
+	if ((uint64_t)payload_sz < block) {
+		uint64_t tail_off = (uint64_t)payload_sz;
+		uint64_t tail_end = total < block ? total : block;
+		if (tail_off < 512u) {
+			tail_off = 512u;
+		}
+		if (tail_end > tail_off) {
+			bzero(p + tail_off, (size_t)(tail_end - tail_off));
+		}
+	}
+	return p;
 }
 
 static void
@@ -3055,7 +3109,7 @@ wifi_log_is_chatter(const char *line, bool verbose)
 		"qrtr: data from", "ext irq:", "rx ce pipe ", "WMI chan scan list chan[", "mac channel [",
 		"event mgmt rx", "mgmt rx event status"
 	};
-	/* High-frequency scan/WMI chatter (~2,500+ lines / 4 min in bb-m1); re-enable with dadawifi_verbose=1. */
+	/* High-frequency scan/WMI/ring chatter (~8,000+ lines in v14 daily touch); re-enable with dadawifi_verbose=1. */
 	static const char *const quiet_chatter[] = {
 		"scan event foreign channel", "chan info vdev_id", "WMI set sta ps",
 		"WMI vdev id", "Assign MSI to user:", "dp_htt tcl bank_id",
@@ -3063,7 +3117,12 @@ wifi_log_is_chatter(const char *line, bool verbose)
 		"WMI vdev set psmode", "mac scan started", "mac start 11d scan",
 		"send 11d scan start", "mac scan completed",
 		"wifi: rx rings refill free ", "wifi: tx src ",
-		"wifi: rings exc 0 rel 0 st 0 dmaerr 0/", "wifi: rings free mon "
+		"wifi: rings exc 0 rel 0 st 0 dmaerr 0/", "wifi: rings free mon ",
+		"scan event started ", "scan event completed ",
+		"chan info report completed", "mac clean scan vdev", "mac remove link interface",
+		"mac stop 11d for vdev", "send 11d scan stop", "WMI vdev delete id",
+		"vdev delete resp for vdev", " deleted, vdev_id ", " created, vdev_id ",
+		"txpower to set in hw ", "wmi rx reorder queue setup", "wmi wmm set ac "
 	};
 
 	for (size_t k = 0; k < sizeof(always_chatter) / sizeof(always_chatter[0]); k++) {
@@ -3082,19 +3141,32 @@ wifi_log_is_chatter(const char *line, bool verbose)
 }
 /* ---- End Wi-Fi log noise filter ---- */
 
+int hakios_dada_wifi_verbose(void);
+
+int
+hakios_dada_wifi_verbose(void)
+{
+	static int32_t verbose = -1;
+
+	if (verbose < 0) {
+		uint32_t v = 0;
+
+		(void)PE_parse_boot_argn("dadawifi_verbose", &v, sizeof(v));
+		verbose = v != 0 ? 1 : 0;
+	}
+	return (int)verbose;
+}
+
 static void
 plat_log(int level __unused, const char *line)
 {
 	static int32_t trace = -1;
-	static int32_t verbose = -1;
+	bool verbose = hakios_dada_wifi_verbose() != 0;
 
-	if (verbose < 0 && !PE_parse_boot_argn("dadawifi_verbose", &verbose, sizeof(verbose))) {
-		verbose = 0;
-	}
 	if (trace < 0 && !PE_parse_boot_argn("dadawifi_link", &trace, sizeof(trace))) {
 		trace = 0;
 	}
-	if (wifi_log_is_chatter(line, verbose > 0)) {
+	if (wifi_log_is_chatter(line, verbose)) {
 		if (trace > 0) {
 			link_state(line);
 		}
@@ -3766,15 +3838,19 @@ hakios_dada_wifi_quiet_diag(void)
 	if (ep_mhi != 0) {
 		uint32_t mhist = rd(ep_mhi + 0x48), mhictrl = rd(ep_mhi + 0x38);
 		uint32_t bhi = rd(ep_mhi + 0x28);
+		uint32_t ee;
 
 		if (bhi >= ep_bar_size || bhi == 0xffffffffu) {
 			bhi = 0x100;
 		}
+		ee = rd(ep_mhi + bhi + 0x28);
 		say("quiet-diag: dev_sol=%u rddm_at=%llu mhist=%#x mhictrl=%#x bhi=%#x ee=%#x bhist=%#x err=%#x dbg=%#x %#x %#x\n",
 		    dev_sol, (unsigned long long)rddm_at, mhist, mhictrl, bhi,
-		    rd(ep_mhi + bhi + 0x28), rd(ep_mhi + bhi + 0x2c), rd(ep_mhi + bhi + 0x30),
+		    ee, rd(ep_mhi + bhi + 0x2c), rd(ep_mhi + bhi + 0x30),
 		    rd(ep_mhi + bhi + 0x34), rd(ep_mhi + bhi + 0x38), rd(ep_mhi + bhi + 0x3c));
-		if (dev_sol == 1 && !rddm_scanned) {
+		/* Only scan RDDM memory when MHI actually entered RDDM (ee==0x6) or rddm_at was seen;
+		 * NX789J gpio203 (dev_sol) reads 1 even in healthy Mission Mode (ee==0x2). */
+		if ((rddm_at != 0 || ee == 0x6u) && !rddm_scanned) {
 			rddm_scanned = true;
 			rddm_scan();
 		}
@@ -4000,7 +4076,31 @@ hakios_dada_wifi_note(const char *what)
 static inline uint32_t
 wifi_idle_sleep_us(bool poll_custom, uint32_t poll_us, uint32_t stage, bool dark, uint32_t quiet)
 {
-	if (poll_custom || stage < 6u || quiet < 12u) {
+	if (poll_custom || stage < 6u) {
+		return poll_us;
+	}
+	/*
+	 * Active-burst holdover (associated & bright): right after traffic moves, keep sub-ms polling
+	 * (150 us x4 -> 500 us x4 -> 1000 us x4 -> 2000 us x8 = ~22.6 ms) so back-to-back TCP/A-MPDU
+	 * bursts never hit a 2 ms sleep cliff, while strictly preserving the Wave-3 idle contract
+	 * (12 -> 8 ms bright / 18 -> 16 ms / 60 -> 32 ms dark) for unassociated & dark states.
+	 */
+	if (stage >= 8u && !dark) {
+		if (quiet < 4u) {
+			return 150u;
+		}
+		if (quiet < 8u) {
+			return 500u;
+		}
+		if (quiet < 12u) {
+			return 1000u;
+		}
+		if (quiet < 20u) {
+			return poll_us;
+		}
+		return 8000u;
+	}
+	if (quiet < 12u) {
 		return poll_us;
 	}
 	if (dark) {
@@ -4015,6 +4115,38 @@ wifi_idle_sleep_us(bool poll_custom, uint32_t poll_us, uint32_t stage, bool dark
 }
 /* ---- End Wi-Fi driver idle poll cadence --------------------------------------------------------- */
 
+static int wifi_poll_event;
+static volatile uint32_t wifi_tx_wake_pending;
+
+void hakios_dada_wifi_wake_tx(void);
+
+void
+hakios_dada_wifi_wake_tx(void)
+{
+	if (__atomic_exchange_n(&wifi_tx_wake_pending, 1u, __ATOMIC_ACQ_REL) == 0u) {
+		thread_wakeup((event_t)&wifi_poll_event);
+	}
+}
+
+static bool
+wifi_poll_wait_us(uint32_t sleep_us)
+{
+	uint64_t deadline = 0;
+
+	if (__atomic_exchange_n(&wifi_tx_wake_pending, 0u, __ATOMIC_ACQ_REL) != 0u) {
+		return true;
+	}
+	clock_interval_to_deadline(sleep_us, NSEC_PER_USEC, &deadline);
+	assert_wait_deadline((event_t)&wifi_poll_event, THREAD_UNINT, deadline);
+	if (__atomic_load_n(&wifi_tx_wake_pending, __ATOMIC_ACQUIRE) != 0u) {
+		clear_wait(current_thread(), THREAD_AWAKENED);
+		__atomic_store_n(&wifi_tx_wake_pending, 0u, __ATOMIC_RELEASE);
+		return true;
+	}
+	wait_result_t wr = thread_block(THREAD_CONTINUE_NULL);
+	bool woke = (__atomic_exchange_n(&wifi_tx_wake_pending, 0u, __ATOMIC_ACQ_REL) != 0u) || (wr == THREAD_AWAKENED);
+	return woke;
+}
 static void
 driver(void)
 {
@@ -4133,17 +4265,16 @@ driver(void)
 				poll_us = 2000;
 				poll_custom = PE_parse_boot_argn("dadawifi_pollus", &poll_us, sizeof(poll_us));
 				say("ath12k: the driver's idle pause: %u us (dadawifi_pollus%s)\n", poll_us,
-				    poll_custom ? "" : ", adaptive 6000 us when quiet");
+				    poll_custom ? "" : ", adaptive 150us burst -> 8/16/32ms idle + TX-wake");
 			}
 			extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
 			bool dark = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
 			sleep_us_now = wifi_idle_sleep_us(poll_custom, poll_us, nw_wifi_stats.stage, dark, quiet);
-			if (sleep_us_now >= 1000) {
-				ms(sleep_us_now / 1000);
-			} else {
-				us(sleep_us_now);
+			if (wifi_poll_wait_us(sleep_us_now)) {
+				quiet = 0;
+			} else if (quiet < 0xfffffff0u) {
+				quiet++;
 			}
-			quiet += sleep_us_now >= 2000 ? 1 : (i % (2000 / (sleep_us_now ? sleep_us_now : 1)) == 0);
 		} else {
 			quiet = 0;
 		}

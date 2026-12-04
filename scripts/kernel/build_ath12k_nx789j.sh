@@ -24,11 +24,26 @@
 #      reason-0 txpower in ath12k_mac_txpower_recalc(), cap vdev_start arg.max_power &
 #      nw_sta bss_conf.txpower to sar/2 dBm (15 dBm for dadawifi_sar=30, preventing >20 dBm
 #      5 GHz 80 MHz WCN7860 DEV_SOL crash), pass C.sta in tx_eth(), and allow VHT MCS 10/11 RX.
+#   7. v16-all speedup & noise-reduction suite:
+#      - dp_peer.c: backport upstream Linux "wifi: ath12k: allow peer_id 0 in dp peer lookup".
+#      - nw_sta.c: 802.11 WLAN_CATEGORY_BACK RX ADDBA_REQ/RESP + DELBA (max_rx_aggregation=64)
+#        with full teardown cleanup, plus STA-PS quiet-aware heartbeat (0 chatter under idle,
+#        60s rate-limited quiet-diag ONLY on real WMI/TX/MHI stall).
+#      - nw_wifi.c: nw_wifi_is_stalled() detector + pci_state_tagged("quiet-diag") so non-stuck
+#        diagnostics never emit "stuck:" lines or trip trail_keep().
+#      - dp.h + pci.c + nw_mac80211.c + nw_net.c: DP_RXDMA_BUF_RING_SIZE 512->1024, NAPI weight
+#        64->128, RXQ_MAX 512->1024, and alloc_skb() wired to hakios_dada_wifi_skb_dma_alloc().
 set -euo pipefail
 
-ORIG=/root/hakios-nx789j/repo/base/xnu-deps/build/ath12k
-WORK=/root/hakios-nx789j/build-ath12k-nx789j
-LD=/root/hakios-nx789j/repo/base/xnu-deps/host/bin/ld64
+ORIG="${ATH12K_ORIG:-/root/hakios-nx789j/repo/base/xnu-deps/build/ath12k}"
+WORK="${ATH12K_WORK:-/root/hakios-nx789j/build-ath12k-nx789j}"
+if [ -n "${ATH12K_LD:-}" ]; then
+  LD="$ATH12K_LD"
+elif [ -x /root/hakios-nx789j/repo/base/xnu-deps/host/bin/ld64 ]; then
+  LD=/root/hakios-nx789j/repo/base/xnu-deps/host/bin/ld64
+else
+  LD=/root/hakios-nx789j/host-bin/ld64
+fi
 W="$ORIG/ath12kwifi"
 
 export PATH="/opt/unixnu-linux/CommandLineTools/usr/bin:/opt/unixnu-linux/bin:$PATH"
@@ -39,8 +54,11 @@ mkdir -p "$WORK/gen/src" "$WORK/gen/ath12k-src/wifi7" "$WORK/obj" "$WORK/out"
 cp -a "$ORIG/obj/"*.o "$WORK/obj/"
 cp -f "$ORIG/gen/src/nw_wifi.c" "$WORK/gen/src/nw_wifi.c"
 cp -f "$ORIG/gen/src/nw_sta.c" "$WORK/gen/src/nw_sta.c"
+cp -f "$ORIG/gen/src/nw_mac80211.c" "$WORK/gen/src/nw_mac80211.c"
 cp -f "$W/src/nw_mhi.c" "$WORK/gen/src/nw_mhi.c"
-for f in pci.c reg.c wmi.c core.c mac.c dp_rx.c wifi7/dp_rx.c; do
+cp -f "$W/src/nw_net.c" "$WORK/gen/src/nw_net.c"
+cp -f "$ORIG/gen/ath12k-src/dp.h" "$WORK/gen/ath12k-src/dp.h"
+for f in pci.c reg.c wmi.c core.c mac.c dp_peer.c dp_rx.c wifi7/dp_rx.c; do
   cp -f "$ORIG/gen/ath12k-src/$f" "$WORK/gen/ath12k-src/$f"
 done
 
@@ -58,11 +76,54 @@ def patch_file(rel: str, edits: list[tuple[str, str]]):
         s = s.replace(old, new)
     p.write_text(s)
 
-# 1. nw_wifi.c: gate nw_wifi_htt_stats, skip WCN7850 ddr_check on QCC2072, safe MMIO RDDM guard, and quiet==3 diag
+# 1. nw_wifi.c: gate nw_wifi_htt_stats, skip WCN7850 ddr_check on QCC2072, safe MMIO RDDM guard,
+#    pci_state_tagged() (no fake "stuck:" on quiet-diag), and nw_wifi_is_stalled() real-stall detector
 patch_file("gen/src/nw_wifi.c", [
     (
         "if (c->type != 1 || !c->v.addr) continue;",
         "if (c->type != 1 || !c->v.addr || ab->hw_rev == ATH12K_HW_QCC2072_HW10) continue;",
+    ),
+    (
+        "static void pci_state(void) {\n"
+        "  u32 v, v2, v3, v4;\n"
+        '  if (!nw_board->cfg_read(0x04, 4, &v)) lx_log(3, "stuck: pci command/status %08x", v);\n'
+        "  if (!nw_board->cfg_read(0x80000008, 4, &v) && !nw_board->cfg_read(0x8000000c, 4, &v2) && !nw_board->cfg_read(0x80000010, 4, &v3))\n"
+        '    lx_log(3, "stuck: pcie devctl/sta %08x linkcap %08x linkctl/sta %08x", v, v2, v3);\n'
+        "  for (u32 at = 0x100, guard = 0; at >= 0x100 && at < 0x1000 && guard < 32; guard++) {\n"
+        "    if (nw_board->cfg_read(at, 4, &v)) break;\n"
+        "    if ((v & 0xffff) == 1) {\n"
+        "      u32 ue = 0, uem = 0, ces = 0, cap = 0;\n"
+        "      nw_board->cfg_read(at + 4, 4, &ue); nw_board->cfg_read(at + 8, 4, &uem); nw_board->cfg_read(at + 0x10, 4, &ces); nw_board->cfg_read(at + 0x18, 4, &cap);\n"
+        '      lx_log(3, "stuck: aer at %x ue %08x mask %08x ce %08x cap %08x", at, ue, uem, ces, cap);\n'
+        "      nw_board->cfg_read(at + 0x1c, 4, &v); nw_board->cfg_read(at + 0x20, 4, &v2); nw_board->cfg_read(at + 0x24, 4, &v3); nw_board->cfg_read(at + 0x28, 4, &v4);\n"
+        '      lx_log(3, "stuck: aer header log %08x %08x %08x %08x", v, v2, v3, v4);\n'
+        "      return;\n"
+        "    }\n"
+        "    at = v >> 20;\n"
+        "  }\n"
+        '  lx_log(3, "stuck: no aer capability");\n'
+        "}",
+        "static void pci_state_tagged(const char *tag) {\n"
+        "  u32 v, v2, v3, v4;\n"
+        "  int lvl = tag[0] == 's' ? 3 : 4;\n"
+        '  if (!nw_board->cfg_read(0x04, 4, &v)) lx_log(lvl, "%s: pci command/status %08x", tag, v);\n'
+        "  if (!nw_board->cfg_read(0x80000008, 4, &v) && !nw_board->cfg_read(0x8000000c, 4, &v2) && !nw_board->cfg_read(0x80000010, 4, &v3))\n"
+        '    lx_log(lvl, "%s: pcie devctl/sta %08x linkcap %08x linkctl/sta %08x", tag, v, v2, v3);\n'
+        "  for (u32 at = 0x100, guard = 0; at >= 0x100 && at < 0x1000 && guard < 32; guard++) {\n"
+        "    if (nw_board->cfg_read(at, 4, &v)) break;\n"
+        "    if ((v & 0xffff) == 1) {\n"
+        "      u32 ue = 0, uem = 0, ces = 0, cap = 0;\n"
+        "      nw_board->cfg_read(at + 4, 4, &ue); nw_board->cfg_read(at + 8, 4, &uem); nw_board->cfg_read(at + 0x10, 4, &ces); nw_board->cfg_read(at + 0x18, 4, &cap);\n"
+        '      lx_log(lvl, "%s: aer at %x ue %08x mask %08x ce %08x cap %08x", tag, at, ue, uem, ces, cap);\n'
+        "      nw_board->cfg_read(at + 0x1c, 4, &v); nw_board->cfg_read(at + 0x20, 4, &v2); nw_board->cfg_read(at + 0x24, 4, &v3); nw_board->cfg_read(at + 0x28, 4, &v4);\n"
+        '      lx_log(lvl, "%s: aer header log %08x %08x %08x %08x", tag, v, v2, v3, v4);\n'
+        "      return;\n"
+        "    }\n"
+        "    at = v >> 20;\n"
+        "  }\n"
+        '  lx_log(lvl, "%s: no aer capability", tag);\n'
+        "}\n"
+        'static void pci_state(void) { pci_state_tagged("stuck"); }',
     ),
     (
         "  { extern int hakios_dada_wifi_sol_crash(void); if (hakios_dada_wifi_sol_crash()) { g_wmi_stuck = 3; return; } }\t/* tools/mk-ath12k.sh 29 */\n"
@@ -87,6 +148,34 @@ patch_file("gen/src/nw_wifi.c", [
     ),
     (
         "void nw_wifi_htt_stats(int type) {\n  if (!g_hw) return;",
+        "int nw_wifi_is_stalled(void) {\n"
+        "  static u32 last_comp, last_desc_na, last_misc, last_err_ring, last_rx_drop;\n"
+        "  static unsigned tx_stall_secs;\n"
+        "  static int inited;\n"
+        "  if (!g_hw) return 0;\n"
+        "  struct ath12k *ar = ath12k_ah_to_ar(g_hw->priv, 0); struct ath12k_base *ab = ar->ab;\n"
+        "  struct ath12k_dp *dp = ath12k_ab_to_dp(ab); struct ath12k_device_dp_stats *st = &dp->device_stats;\n"
+        "  struct mhi_controller *mhi = ath12k_pci_priv(ab)->mhi_ctrl;\n"
+        "  u32 comp = st->tx_completed[0];\n"
+        "  u32 desc_na = st->tx_err.desc_na[0] + st->tx_err.desc_na[1] + st->tx_err.desc_na[2];\n"
+        "  u32 misc = (u32)atomic_read(&st->tx_err.misc_fail);\n"
+        "  u32 err_ring = st->err_ring_pkts;\n"
+        "  u32 rx_drop = nw_rx_dropped();\n"
+        "  s32 tx_pend = (s32)(st->tx_enqueued[0] - comp);\n"
+        "  int flags = 0;\n"
+        "  if (!inited) {\n"
+        "    last_comp = comp; last_desc_na = desc_na; last_misc = misc; last_err_ring = err_ring; last_rx_drop = rx_drop;\n"
+        "    tx_stall_secs = 0; inited = 1;\n"
+        "  }\n"
+        "  if (tx_pend >= 16 && comp == last_comp) tx_stall_secs++;\n"
+        "  else tx_stall_secs = 0;\n"
+        "  if (ab->htc.endpoint[ATH12K_HTC_EP_2].tx_credits == 0) flags |= 1;\n"
+        "  if (mhi && mhi->ee != MHI_EE_AMSS) flags |= 1;\n"
+        "  if (tx_stall_secs >= 3) flags |= 1;\n"
+        "  if (desc_na != last_desc_na || misc != last_misc || err_ring != last_err_ring || rx_drop != last_rx_drop) flags |= 2;\n"
+        "  last_comp = comp; last_desc_na = desc_na; last_misc = misc; last_err_ring = err_ring; last_rx_drop = rx_drop;\n"
+        "  return flags;\n"
+        "}\n"
         "void nw_wifi_quiet_diag(void) {\n"
         "  if (!g_hw) return;\n"
         "  struct ath12k *ar = ath12k_ah_to_ar(g_hw->priv, 0); struct ath12k_base *ab = ar->ab;\n"
@@ -99,7 +188,7 @@ patch_file("gen/src/nw_wifi.c", [
         "         st->tx_completed[0], st->tx_completed[1], st->tx_completed[2],\n"
         "         st->tx_err.desc_na[0], st->tx_err.desc_na[1], st->tx_err.desc_na[2],\n"
         "         atomic_read(&st->tx_err.misc_fail));\n"
-        "  pci_state();\n"
+        '  pci_state_tagged("quiet-diag");\n'
         "  { extern void hakios_dada_wifi_quiet_diag(void); hakios_dada_wifi_quiet_diag(); }\n"
         "}\n"
         "void nw_wifi_tx_trace_big(unsigned seq, unsigned len, u16 proto, const u8 *dst) {\n"
@@ -137,7 +226,7 @@ patch_file("gen/src/nw_mhi.c", [
     ),
 ])
 
-# 3. pci.c: post-hot-rst PCIe config verify/restore + CE IRQ guard (ae7547bbbb)
+# 3. pci.c: post-hot-rst PCIe config verify/restore + CE IRQ guard (ae7547bbbb) + NAPI weight 64->128
 patch_file("gen/ath12k-src/pci.c", [
     (
         '\tath12k_dbg(ab, ATH12K_DBG_PCI, "pci pcie_hot_rst 0x%x\\n", val);\n\n\tmdelay(5);\n}',
@@ -151,6 +240,10 @@ patch_file("gen/ath12k-src/pci.c", [
     (
         "\tset_bit(ATH12K_FLAG_CE_IRQ_ENABLED, &ab->dev_flags);",
         "\tif (test_and_set_bit(ATH12K_FLAG_CE_IRQ_ENABLED, &ab->dev_flags))\n\t\treturn;",
+    ),
+    (
+        "\t\tnetif_napi_add(irq_grp->napi_ndev, &irq_grp->napi,\n\t\t\t       ath12k_pci_ext_grp_napi_poll);",
+        "\t\tnetif_napi_add_weight(irq_grp->napi_ndev, &irq_grp->napi,\n\t\t\t\t      ath12k_pci_ext_grp_napi_poll, 128);",
     ),
 ])
 
@@ -398,7 +491,46 @@ patch_file("gen/ath12k-src/wifi7/dp_rx.c", [
     ),
 ])
 
+# 8. v16-all: peer_id 0 lookup (upstream Linux), RX ring 512->1024, RXQ_MAX 512->1024, SKB selective DMA zeroing
+patch_file("gen/ath12k-src/dp_peer.c", [
+    (
+        "\tif (!peer_id || peer_id >= ATH12K_DP_PEER_ID_INVALID)",
+        "\tif (peer_id >= ATH12K_DP_PEER_ID_INVALID)",
+    ),
+])
+
+patch_file("gen/ath12k-src/dp.h", [
+    (
+        "#define DP_RXDMA_BUF_RING_SIZE\t\t512",
+        "#define DP_RXDMA_BUF_RING_SIZE\t\t1024",
+    ),
+])
+
+patch_file("gen/src/nw_mac80211.c", [
+    (
+        "#define RXQ_MAX 512",
+        "#define RXQ_MAX 1024",
+    ),
+])
+
+patch_file("gen/src/nw_net.c", [
+    (
+        "  size = ALIGN(size, 4); u64 bus; u8 *b = lx_plat->dma_alloc(size + sizeof(struct skb_shared_info) + 64, &bus); if (!b) { lx_free(s); return 0; }",
+        "  extern void *hakios_dada_wifi_skb_dma_alloc(size_t payload_sz, size_t shared_info_sz, u64 *bus);\n"
+        "  size = ALIGN(size, 4); u64 bus; u8 *b = hakios_dada_wifi_skb_dma_alloc(size, sizeof(struct skb_shared_info), &bus); if (!b) { lx_free(s); return 0; }",
+    ),
+])
+
 patch_file("gen/src/nw_sta.c", [
+    (
+        "  u8 gtk[32]; int gtk_len, gtk_idx; int m4_done; u64 m4_at; u64 hb_at; unsigned hb_frames, hb_beacons, hb_quiet; u64 bmiss_at; unsigned bmiss_frames;",
+        "  u8 gtk[32]; int gtk_len, gtk_idx; int m4_done; u64 m4_at; u64 hb_at; unsigned hb_frames, hb_beacons, hb_quiet; u64 bmiss_at; unsigned bmiss_frames;\n"
+        "  u16 rx_ba_mask; u64 quiet_diag_at;",
+    ),
+    (
+        "  sta->link[0] = &sta->deflink; sta->max_rx_aggregation_subframes = 8; sta->deflink.rx_nss = 1; sta->deflink.bandwidth = cap_bandwidth();",
+        "  sta->link[0] = &sta->deflink; sta->max_rx_aggregation_subframes = 64; sta->deflink.rx_nss = 1; sta->deflink.bandwidth = cap_bandwidth(); C.rx_ba_mask = 0;",
+    ),
     (
         "  if (vht && vht[1] >= 5 && primary >= 4900) {",
         "  extern int hakios_dada_wifi_max_bw(void);\n"
@@ -525,9 +657,137 @@ patch_file("gen/src/nw_sta.c", [
         "  }",
     ),
     (
-        "  if (C.hb_quiet == 1) { nw_wifi_htt_stats(37); nw_wifi_htt_stats(5); nw_wifi_htt_stats(45); nw_wifi_htt_stats(15); }",
-        "  if (C.hb_quiet == 1) { nw_wifi_htt_stats(37); nw_wifi_htt_stats(5); nw_wifi_htt_stats(45); nw_wifi_htt_stats(15); }\n"
-        "  if (C.hb_quiet == 3) { extern void nw_wifi_quiet_diag(void); nw_wifi_quiet_diag(); }",
+        "static void heartbeat(u64 now) {\n"
+        "  if (now - C.hb_at < 1000) return;\n"
+        "  unsigned f = nw_wifi_stats.frames - C.hb_frames, bc = nw_wifi_stats.beacons - C.hb_beacons; static unsigned n;\n"
+        "  C.hb_at = now; C.hb_frames = nw_wifi_stats.frames; C.hb_beacons = nw_wifi_stats.beacons; n++;\n"
+        "  if (f || bc) { if (C.hb_quiet) lx_log(6, \"wifi: frames arrive again after %u quiet seconds\", C.hb_quiet); C.hb_quiet = 0; if (n % 10) return; nw_wifi_htt_stats(37); }\n"
+        "  else C.hb_quiet++;\n"
+        "  char rx[200]; nw_wifi_rx_state(rx, sizeof rx); const char *semi = strchr(rx, ';');\n"
+        "  lx_log(6, \"wifi: last second %u frames %u beacons, quiet %u; rx %.*s\", f, bc, C.hb_quiet, semi ? (int)(semi - rx) : (int)strlen(rx), rx);\n"
+        "  if (semi) lx_log(6, \"wifi: rx rings%s\", semi + 1);\n"
+        "  lx_log(6, \"wifi: tx %s\", tx_reasons());\n"
+        "  nw_wifi_ring_state(rx, sizeof rx); semi = strchr(rx, ';'); lx_log(6, \"wifi: rings %.*s\", semi ? (int)(semi - rx) : (int)strlen(rx), rx); if (semi) lx_log(6, \"wifi: rings%s\", semi + 1);\n"
+        "  if (C.hb_quiet == 1) { nw_wifi_htt_stats(37); nw_wifi_htt_stats(5); nw_wifi_htt_stats(45); nw_wifi_htt_stats(15); } }",
+        "static void heartbeat(u64 now) {\n"
+        "  extern int hakios_dada_wifi_verbose(void);\n"
+        "  extern int nw_wifi_is_stalled(void);\n"
+        "  extern void nw_wifi_quiet_diag(void);\n"
+        "  if (now - C.hb_at < 1000) return;\n"
+        "  unsigned f = nw_wifi_stats.frames - C.hb_frames, bc = nw_wifi_stats.beacons - C.hb_beacons; static unsigned n;\n"
+        "  int verbose = hakios_dada_wifi_verbose();\n"
+        "  C.hb_at = now; C.hb_frames = nw_wifi_stats.frames; C.hb_beacons = nw_wifi_stats.beacons; n++;\n"
+        "  if (f || bc) {\n"
+        "    if (verbose && C.hb_quiet >= 5) lx_log(6, \"wifi: frames arrive again after %u quiet seconds\", C.hb_quiet);\n"
+        "    C.hb_quiet = 0;\n"
+        "    if (!verbose || (n % 10)) return;\n"
+        "    nw_wifi_htt_stats(37);\n"
+        "  } else {\n"
+        "    C.hb_quiet++;\n"
+        "    int st = nw_wifi_is_stalled();\n"
+        "    if (!verbose && !st) return;\n"
+        "    if ((st & 1) && (C.quiet_diag_at == 0 || now - C.quiet_diag_at >= 60000ULL)) {\n"
+        "      C.quiet_diag_at = now;\n"
+        "      nw_wifi_quiet_diag();\n"
+        "    }\n"
+        "  }\n"
+        "  char rx[200]; nw_wifi_rx_state(rx, sizeof rx); const char *semi = strchr(rx, ';');\n"
+        "  lx_log(6, \"wifi: last second %u frames %u beacons, quiet %u; rx %.*s\", f, bc, C.hb_quiet, semi ? (int)(semi - rx) : (int)strlen(rx), rx);\n"
+        "  if (semi) lx_log(6, \"wifi: rx rings%s\", semi + 1);\n"
+        "  lx_log(6, \"wifi: tx %s\", tx_reasons());\n"
+        "  nw_wifi_ring_state(rx, sizeof rx); semi = strchr(rx, ';'); lx_log(6, \"wifi: rings %.*s\", semi ? (int)(semi - rx) : (int)strlen(rx), rx); if (semi) lx_log(6, \"wifi: rings%s\", semi + 1);\n"
+        "  if (verbose && C.hb_quiet == 1) { nw_wifi_htt_stats(37); nw_wifi_htt_stats(5); nw_wifi_htt_stats(45); nw_wifi_htt_stats(15); } }",
+    ),
+    (
+        "static void on_mgmt(struct sk_buff *skb) {",
+        "static void stop_all_rx_ba(void) {\n"
+        "  if (C.sta && g_ops && g_ops->ampdu_action && C.rx_ba_mask) {\n"
+        "    for (u8 tid = 0; tid < 8; tid++) {\n"
+        "      if (!(C.rx_ba_mask & (1u << tid))) continue;\n"
+        "      struct ieee80211_ampdu_params ap; memset(&ap, 0, sizeof ap);\n"
+        "      ap.action = IEEE80211_AMPDU_RX_STOP; ap.sta = C.sta; ap.tid = tid;\n"
+        "      (void)g_ops->ampdu_action(g_hw, g_vif, &ap);\n"
+        "    }\n"
+        "  }\n"
+        "  C.rx_ba_mask = 0;\n"
+        "}\n"
+        "static void on_action_back(struct sk_buff *skb) {\n"
+        "  struct ieee80211_hdr *h = (void *)skb->data;\n"
+        "  struct ieee80211_rx_status *st = IEEE80211_SKB_RXCB(skb);\n"
+        "  if (ieee80211_has_protected(h->frame_control) && !(st->flag & RX_FLAG_IV_STRIPPED)) return;\n"
+        "  if (skb->len < 26) return;\n"
+        "  const u8 *b = skb->data + 24;\n"
+        "  if (b[0] != WLAN_CATEGORY_BACK) return;\n"
+        "  if (b[1] == WLAN_ACTION_ADDBA_REQ) {\n"
+        "    if (skb->len < 33) return;\n"
+        "    u8 token = b[2];\n"
+        "    u16 capab = (u16)(b[3] | ((u16)b[4] << 8));\n"
+        "    u16 timeout = (u16)(b[5] | ((u16)b[6] << 8));\n"
+        "    u16 ssn_ctl = (u16)(b[7] | ((u16)b[8] << 8));\n"
+        "    bool amsdu = !!(capab & 0x0001u);\n"
+        "    u8 policy = (u8)((capab >> 1) & 0x0001u);\n"
+        "    u8 tid = (u8)((capab >> 2) & 0x000fu);\n"
+        "    u16 req_sz = (u16)((capab >> 6) & 0x03ffu);\n"
+        "    u16 ssn = (u16)((ssn_ctl >> 4) & 0x0fffu);\n"
+        "    u16 status = 37;\n"
+        "    u16 win = 0;\n"
+        "    u16 resp_capab = (u16)(((u16)policy << 1) | ((u16)tid << 2));\n"
+        "    if (policy == 1 && tid < 8 && g_ops && g_ops->ampdu_action) {\n"
+        "      win = (req_sz == 0 || req_sz > 64u) ? 64u : req_sz;\n"
+        "      struct ieee80211_ampdu_params ap; memset(&ap, 0, sizeof ap);\n"
+        "      ap.action = IEEE80211_AMPDU_RX_START; ap.sta = C.sta; ap.tid = tid;\n"
+        "      ap.ssn = ssn; ap.buf_size = win; ap.amsdu = amsdu; ap.timeout = timeout;\n"
+        "      if (g_ops->ampdu_action(g_hw, g_vif, &ap) == 0) {\n"
+        "        C.rx_ba_mask |= (u16)(1u << tid);\n"
+        "        status = 0;\n"
+        "        resp_capab = (u16)((amsdu ? 1u : 0u) | (1u << 1) | ((u16)tid << 2) | (win << 6));\n"
+        "      }\n"
+        "    }\n"
+        "    struct sk_buff *resp = new_frame(16);\n"
+        "    if (resp) {\n"
+        "      mgmt_header(resp, IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_ACTION);\n"
+        "      u8 *rb = skb_put(resp, 9);\n"
+        "      rb[0] = WLAN_CATEGORY_BACK; rb[1] = WLAN_ACTION_ADDBA_RESP; rb[2] = token;\n"
+        "      rb[3] = (u8)(status & 0xffu); rb[4] = (u8)(status >> 8);\n"
+        "      rb[5] = (u8)(resp_capab & 0xffu); rb[6] = (u8)(resp_capab >> 8);\n"
+        "      rb[7] = (u8)(timeout & 0xffu); rb[8] = (u8)(timeout >> 8);\n"
+        "      tx_frame(resp);\n"
+        "    }\n"
+        "    lx_log(6, \"wifi: RX ADDBA tid=%u ssn=%u win=%u (req=%u) amsdu=%u status=%u\",\n"
+        "           tid, ssn, win, req_sz, (unsigned)amsdu, status);\n"
+        "    return;\n"
+        "  }\n"
+        "  if (b[1] == WLAN_ACTION_DELBA) {\n"
+        "    if (skb->len < 30) return;\n"
+        "    u16 params = (u16)(b[2] | ((u16)b[3] << 8));\n"
+        "    u16 reason = (u16)(b[4] | ((u16)b[5] << 8));\n"
+        "    int initiator = !!(params & 0x0800u);\n"
+        "    u8 tid = (u8)((params >> 12) & 0x000fu);\n"
+        "    if (initiator && tid < 8 && (C.rx_ba_mask & (1u << tid))) {\n"
+        "      if (g_ops && g_ops->ampdu_action) {\n"
+        "        struct ieee80211_ampdu_params ap; memset(&ap, 0, sizeof ap);\n"
+        "        ap.action = IEEE80211_AMPDU_RX_STOP; ap.sta = C.sta; ap.tid = tid;\n"
+        "        (void)g_ops->ampdu_action(g_hw, g_vif, &ap);\n"
+        "      }\n"
+        "      C.rx_ba_mask &= (u16)~(1u << tid);\n"
+        "      lx_log(6, \"wifi: RX DELBA tid=%u reason=%u\", tid, reason);\n"
+        "    }\n"
+        "  }\n"
+        "}\n"
+        "static void on_mgmt(struct sk_buff *skb) {",
+    ),
+    (
+        "  if ((ieee80211_is_deauth(m->frame_control) || ieee80211_is_disassoc(m->frame_control)) && C.state >= NW_STA_AUTH) {",
+        "  if (C.state >= NW_STA_KEYS && C.sta && ieee80211_is_action(m->frame_control)) { on_action_back(skb); return; }\n"
+        "  if ((ieee80211_is_deauth(m->frame_control) || ieee80211_is_disassoc(m->frame_control)) && C.state >= NW_STA_AUTH) {",
+    ),
+    (
+        "static void teardown(int notify_lost, int reason) {\n  if (C.sta) {\n    if (C.ptk_key)",
+        "static void teardown(int notify_lost, int reason) {\n  if (C.sta) {\n    stop_all_rx_ba();\n    if (C.ptk_key)",
+    ),
+    (
+        "  g_vif->bss_conf.bssid = g_no_bssid; C.ptk_ready = 0; C.hs_stage = 0; C.have_replay = 0; C.chanctx_up = 0;",
+        "  g_vif->bss_conf.bssid = g_no_bssid; C.ptk_ready = 0; C.hs_stage = 0; C.have_replay = 0; C.chanctx_up = 0; C.quiet_diag_at = 0;",
     ),
     (
         "void nw_sta_ready(struct ieee80211_hw *hw) {\n  int r; g_hw = hw; g_ops = nw_wifi_ops(); nw_wifi_stats.stage = 3;",
@@ -554,14 +814,16 @@ CC="clang -target arm64e-apple-ios16.5"
 CINC=$(clang -print-resource-dir)/include
 CFLAGS="-mkernel -mgeneral-regs-only -fno-builtin -fno-common -ffreestanding -fno-strict-aliasing -nostdinc \
   -isystem $W/shim/libc -isystem $CINC -std=gnu11 -O2 -g0 -w -DCONFIG_ATH12K_DEBUG -include lx_pci.h \
-  -I$W/shim/include -I$W/include -I$ORIG/gen/pinned -I$W/src -I$ORIG/gen/ath12k-src -I$ORIG/gen/ath12k-src/wifi7 \
-  -I$ORIG/gen/mhi-src"
+  -I$W/shim/include -I$W/include -I$ORIG/gen/pinned -I$W/src -I$WORK/gen/ath12k-src -I$WORK/gen/ath12k-src/wifi7 \
+  -I$ORIG/gen/ath12k-src -I$ORIG/gen/ath12k-src/wifi7 -I$ORIG/gen/mhi-src"
 
 $CC $CFLAGS -c "$WORK/gen/src/nw_wifi.c" -o "$WORK/obj/nw_wifi.o" &
 $CC $CFLAGS -c "$WORK/gen/src/nw_sta.c" -o "$WORK/obj/nw_sta.o" &
+$CC $CFLAGS -c "$WORK/gen/src/nw_mac80211.c" -o "$WORK/obj/nw_mac80211.o" &
 $CC $CFLAGS -c "$WORK/gen/src/nw_mhi.c" -o "$WORK/obj/nw_mhi.o" &
+$CC $CFLAGS -c "$WORK/gen/src/nw_net.c" -o "$WORK/obj/nw_net.o" &
 $CC $CFLAGS -c "$WORK/gen/ath12k-src/wifi7/dp_rx.c" -o "$WORK/obj/ath12k_wifi7_dp_rx.o" &
-for f in pci reg wmi core mac dp_rx; do
+for f in pci reg wmi core mac dp_peer dp_rx; do
   $CC $CFLAGS -c "$WORK/gen/ath12k-src/$f.c" -o "$WORK/obj/ath12k_$f.o" &
 done
 wait
@@ -569,7 +831,7 @@ wait
 "$LD" -r -arch arm64e "$WORK/obj/"*.o -o "$WORK/out/all.o"
 
 KERNEL="hakios_dada_wifi_note hakios_dada_wifi_rddm_seen hakios_dada_wifi_cbc_cold hakios_dada_wifi_sol_crash \
-  hakios_dada_wifi_quiet_diag \
+  hakios_dada_wifi_quiet_diag hakios_dada_wifi_verbose hakios_dada_wifi_skb_dma_alloc \
   hakios_dada_wifi_coex hakios_dada_wifi_htt_stats hakios_dada_wifi_no_async_sbs hakios_dada_wifi_post_hot_rst \
   hakios_dada_wifi_max_bw hakios_dada_wifi_settle_ms \
   hakios_dada_wifi_max_nss hakios_dada_wifi_ht_en hakios_dada_wifi_vht_en hakios_dada_wifi_vdev_ac hakios_dada_wifi_tx_pace_ms \
@@ -590,6 +852,8 @@ grep -q '^hakios_dada_wifi_htt_stats$' "$WORK/out/undefined.txt"
 grep -q '^hakios_dada_wifi_post_hot_rst$' "$WORK/out/undefined.txt"
 grep -q '^hakios_dada_wifi_no_async_sbs$' "$WORK/out/undefined.txt"
 grep -q '^hakios_dada_wifi_max_bw$' "$WORK/out/undefined.txt"
+grep -q '^hakios_dada_wifi_verbose$' "$WORK/out/undefined.txt"
+grep -q '^hakios_dada_wifi_skb_dma_alloc$' "$WORK/out/undefined.txt"
 
 printf '_nw_wifi_*\n_lx_stack_peak\n_lx_depth_peak\n' > "$WORK/out/exported.txt"
 "$LD" -r -arch arm64e -exported_symbols_list "$WORK/out/exported.txt" "$WORK/out/all.o" -o "$WORK/out/ath12k.o"

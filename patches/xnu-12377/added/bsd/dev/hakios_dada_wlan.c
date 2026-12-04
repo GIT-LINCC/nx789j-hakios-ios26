@@ -197,6 +197,8 @@ log_l2_diag(const char *dir, const uint8_t *eth, size_t len)
 static bool
 link_transmit(mbuf_t packet, size_t length)
 {
+	extern void hakios_dada_wifi_wake_tx(void) __attribute__((weak));
+
 	if (length > sizeof(tx_frame) || nw_wifi_tx == NULL || mbuf_copydata(packet, 0, length, tx_frame) != 0) {
 		tx_dropped++;
 		return false;
@@ -204,6 +206,9 @@ link_transmit(mbuf_t packet, size_t length)
 	if (nw_wifi_tx(tx_frame, length) != 0) {
 		tx_dropped++;
 		return false;
+	}
+	if (hakios_dada_wifi_wake_tx != NULL) {
+		hakios_dada_wifi_wake_tx();
 	}
 	tx_frames++;
 	log_l2_diag("tx", tx_frame, length);
@@ -296,7 +301,7 @@ ev_rx(const uint8_t *eth, size_t len)
 {
 	rx_frames++;
 	log_l2_diag("rx", eth, len);
-	redwood_net_input(eth, len);
+	redwood_net_input_queue(eth, len);
 }
 
 static const struct nw_wifi_events wlan_events = { ev_scan, ev_join, ev_lost, ev_rx };
@@ -704,6 +709,7 @@ hakios_dada_wlan_poll(void)
 	static uint64_t said_at;
 	uint64_t now = mach_absolute_time(), ns;
 
+	redwood_net_input_flush();
 	if (!wlan_station_up && &nw_wifi_stats != NULL && nw_wifi_stats.stage >= 6) {
 		wlan_station_up = true;
 		ev_unsolicited_scan = 0;

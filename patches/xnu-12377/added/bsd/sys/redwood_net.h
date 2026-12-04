@@ -51,6 +51,9 @@ struct redwood_net_link {
 bool redwood_net_attach(const struct redwood_net_link *link);
 /* A frame has arrived. Copied; the buffer is the caller's again on return. */
 void redwood_net_input(const uint8_t *frame, size_t length);
+/* Queue an arrived frame onto an RX mbuf chain (auto-flushes at 64 pkts); call flush at end of poll round. */
+void redwood_net_input_queue(const uint8_t *frame, size_t length);
+void redwood_net_input_flush(void);
 /* Frames can pass now / can no longer pass. */
 void redwood_net_link_state(bool up);
 

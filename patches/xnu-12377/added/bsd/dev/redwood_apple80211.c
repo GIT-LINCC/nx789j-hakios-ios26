@@ -1510,6 +1510,14 @@ redwood_apple80211_ioctl(u_long command, void *data)
 	important = request->req_type == 2 || request->req_type == 10 || request->req_type == 19 ||
 	    request->req_type == 20 || request->req_type == 21 || request->req_type == 22 ||
 	    request->req_type == 29 || request->req_type == 86;
+	/* Suppress repeated ENETDOWN SCAN_REQ console spam while ifconfig down (still counted in note()). */
+	if (is_set && error == ENETDOWN && (request->req_type == 10 || request->req_type == 86)) {
+		static unsigned scan_down_said;
+		if (scan_down_said >= 5) {
+			return error;
+		}
+		scan_down_said++;
+	}
 	/* Suppress repeated expected unjoined ENXIO console spam (still counted in note()). */
 	if (!is_set && error == ENXIO && (request->req_type == 103 || request->req_type == 254)) {
 		static unsigned nxio_said;

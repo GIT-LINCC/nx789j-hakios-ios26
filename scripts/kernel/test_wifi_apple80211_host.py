@@ -18,6 +18,9 @@ import tempfile
 REPO_ROOT = Path(__file__).resolve().parents[2]
 APPLE80211_C = REPO_ROOT / "patches/xnu-12377/added/bsd/dev/redwood_apple80211.c"
 DADA_WLAN_C = REPO_ROOT / "patches/xnu-12377/added/bsd/dev/hakios_dada_wlan.c"
+DADA_WIFI_C = REPO_ROOT / "patches/xnu-12377/added/bsd/dev/hakios_dada_wifi.c"
+REDWOOD_NET_C = REPO_ROOT / "patches/xnu-12377/added/bsd/dev/redwood_net.c"
+REDWOOD_NET_H = REPO_ROOT / "patches/xnu-12377/added/bsd/sys/redwood_net.h"
 REDWOOD_STA_C = REPO_ROOT / "patches/xnu-12377/added/bsd/dev/redwood_sta.c"
 REDWOOD_STA_H = REPO_ROOT / "patches/xnu-12377/added/bsd/sys/redwood_sta.h"
 WIFI_PROBE_C = REPO_ROOT / "userland/nx789j_wifi_probe.c"
@@ -236,6 +239,8 @@ struct redwood_net_link {
 extern bool redwood_net_attach(const struct redwood_net_link *link);
 extern void redwood_net_link_state(bool up);
 extern void redwood_net_input(const uint8_t *frame, size_t length);
+extern void redwood_net_input_queue(const uint8_t *frame, size_t length);
+extern void redwood_net_input_flush(void);
 extern errno_t redwood_apple80211_ioctl(unsigned long command, void *data);
 #endif
 """,
@@ -341,14 +346,25 @@ static unsigned g_ask_power_calls = 0;
 static unsigned g_sta_lost_calls = 0;
 static int g_sta_lost_last_err = 0;
 static const struct redwood_sta_ops *g_attached_ops = NULL;
+static const struct redwood_net_link *g_attached_link = NULL;
 static bool g_net_link_up = false;
 static unsigned g_net_link_events = 0;
+static unsigned g_rx_queue_calls = 0;
+static unsigned g_rx_flush_calls = 0;
+static unsigned g_tx_wake_calls = 0;
+static int g_ask_scan_override_err = 0;
+static int g_nw_tx_ret = 0;
 
 bool redwood_sta_present(void) { return g_sta_present; }
 bool redwood_sta_powered(void) { return g_sta_present && g_sta_powered; }
 bool redwood_sta_busy(void) { return g_sta_busy; }
 int redwood_sta_ask_power(bool on) { g_ask_power_calls++; g_sta_powered = on; return g_sta_present ? 0 : ENXIO; }
-int redwood_sta_ask_scan(const struct redwood_sta_scan *w) { (void)w; g_ask_scan_calls++; return g_sta_present ? 0 : ENXIO; }
+int redwood_sta_ask_scan(const struct redwood_sta_scan *w) {
+	(void)w;
+	g_ask_scan_calls++;
+	if (g_ask_scan_override_err != 0) return g_ask_scan_override_err;
+	return g_sta_present ? 0 : ENXIO;
+}
 int redwood_sta_ask_join(const struct redwood_sta_join *w) { (void)w; return g_sta_present ? 0 : ENXIO; }
 int redwood_sta_ask_leave(void) { g_ask_leave_calls++; return g_sta_present ? 0 : ENXIO; }
 unsigned redwood_sta_heard_count(void) { return g_sta_heard_count; }
@@ -366,9 +382,12 @@ unsigned redwood_sta_channels(struct redwood_sta_channel *out, unsigned most) {
 void redwood_sta_attach(const struct redwood_sta_ops *ops) { g_attached_ops = ops; g_sta_present = (ops != NULL); g_sta_powered = g_sta_present; }
 void redwood_sta_lost(int err) { g_sta_lost_calls++; g_sta_lost_last_err = err; }
 void redwood_sta_refresh_heard(void) {}
-bool redwood_net_attach(const struct redwood_net_link *l) { (void)l; return true; }
+bool redwood_net_attach(const struct redwood_net_link *l) { g_attached_link = l; return true; }
 void redwood_net_link_state(bool up) { g_net_link_up = up; g_net_link_events++; }
 void redwood_net_input(const uint8_t *f, size_t n) { (void)f; (void)n; }
+void redwood_net_input_queue(const uint8_t *f, size_t n) { (void)f; (void)n; g_rx_queue_calls++; }
+void redwood_net_input_flush(void) { g_rx_flush_calls++; }
+void hakios_dada_wifi_wake_tx(void) { g_tx_wake_calls++; }
 void redwood_tl(const char *fmt, ...) { (void)fmt; }
 const uint8_t *redwood_image_file(const char *d, const char *n, uint64_t *s, int *dk) { (void)d; (void)n; (void)s; (void)dk; return NULL; }
 bool redwood_wifi_radio_address(uint8_t *a) { (void)a; return false; }
@@ -468,7 +487,7 @@ void nw_wifi_disconnect(void) {
 		g_nw_state = 1;
 	}
 }
-int nw_wifi_tx(const uint8_t *eth, size_t len) { (void)eth; (void)len; return 0; }
+int nw_wifi_tx(const uint8_t *eth, size_t len) { (void)eth; (void)len; return g_nw_tx_ret; }
 void nw_wifi_status_get(struct nw_wifi_status_stub *st) {
 	memset(st, 0, sizeof(*st));
 	st->state = g_nw_state;
@@ -481,6 +500,7 @@ void nw_wifi_status_get(struct nw_wifi_status_stub *st) {
 
 /* Include hakios_dada_wlan.c with non-conflicting static names by wrapping via a helper TU call:
  * we compile hakios_dada_wlan.c as a second translation unit and drive it via exported test hooks! */
+extern void hakios_dada_wlan_early(void);
 extern void hakios_dada_wlan_events(void);
 extern void hakios_dada_wlan_poll(void);
 
@@ -835,6 +855,73 @@ test_unsolicited_join_failure_suppression(void)
 	printf("[PASS] test_unsolicited_join_failure_suppression\n");
 }
 
+static void
+test_v16_wlan_rx_batch_and_tx_wake(void)
+{
+	hakios_dada_wlan_early();
+	assert(g_nw_ev != NULL && g_nw_ev->rx != NULL);
+	assert(g_attached_link != NULL && g_attached_link->transmit != NULL);
+
+	/* 1. ev_rx() queues packets via redwood_net_input_queue(); poll() flushes batch once */
+	g_rx_queue_calls = 0;
+	g_rx_flush_calls = 0;
+	uint8_t eth[64];
+	memset(eth, 0x11, sizeof(eth));
+	g_nw_ev->rx(eth, sizeof(eth));
+	g_nw_ev->rx(eth, sizeof(eth));
+	g_nw_ev->rx(eth, sizeof(eth));
+	assert(g_rx_queue_calls == 3);
+	assert(g_rx_flush_calls == 0);
+	hakios_dada_wlan_poll();
+	assert(g_rx_flush_calls == 1);
+
+	/* 2. link_transmit() wakes Wi-Fi driver thread immediately on nw_wifi_tx() == 0 */
+	g_tx_wake_calls = 0;
+	g_nw_tx_ret = 0;
+	assert(g_attached_link->transmit((mbuf_t)eth, 64) == true);
+	assert(g_tx_wake_calls == 1);
+
+	/* On TX queue full/error (-2), MUST NOT trigger spurious wakeups */
+	g_nw_tx_ret = -2;
+	assert(g_attached_link->transmit((mbuf_t)eth, 64) == false);
+	assert(g_tx_wake_calls == 1);
+	g_nw_tx_ret = 0;
+
+	printf("[PASS] test_v16_wlan_rx_batch_and_tx_wake\n");
+}
+
+static void
+test_v16_enetdown_scan_rate_limit(void)
+{
+	g_sta_present = true;
+	g_sta_powered = true;
+	g_ask_scan_override_err = ENETDOWN;
+	uint8_t scan_buf[256];
+	memset(scan_buf, 0, sizeof(scan_buf));
+	scan_buf[0] = 1; /* version = 1 */
+
+	/* 12 consecutive ENETDOWN scan requests: all return ENETDOWN & are tracked by note() */
+	unsigned prev_kind_times = 0;
+	for (unsigned i = 0; i < kind_count; i++) {
+		if (kinds[i].set && kinds[i].type == 10) {
+			prev_kind_times = kinds[i].times;
+		}
+	}
+	for (int i = 0; i < 12; i++) {
+		assert(do_ioctl(true, 10, 0, scan_buf, sizeof(scan_buf), NULL) == ENETDOWN);
+	}
+	unsigned after_kind_times = 0;
+	for (unsigned i = 0; i < kind_count; i++) {
+		if (kinds[i].set && kinds[i].type == 10) {
+			after_kind_times = kinds[i].times;
+		}
+	}
+	assert(after_kind_times == prev_kind_times + 12);
+	g_ask_scan_override_err = 0;
+
+	printf("[PASS] test_v16_enetdown_scan_rate_limit\n");
+}
+
 int
 main(void)
 {
@@ -843,7 +930,9 @@ main(void)
 	test_deauth_reason_and_scancache_clear();
 	test_unsolicited_join_failure_suppression();
 	test_dada_wlan_sleep_disconnect_reconnect();
-	printf("ALL WIFI APPLE80211 & DADA_WLAN HOST TESTS PASSED (5/5)\n");
+	test_v16_wlan_rx_batch_and_tx_wake();
+	test_v16_enetdown_scan_rate_limit();
+	printf("ALL WIFI APPLE80211 & DADA_WLAN HOST TESTS PASSED (7/7)\n");
 	return 0;
 }
 """
@@ -1127,8 +1216,460 @@ main(void)
 """
 
 
+NET_STUB_HEADERS: dict[str, str] = {
+    "net/bpf.h": r"""
+#ifndef _STUB_NET_BPF_H_
+#define _STUB_NET_BPF_H_
+#define DLT_EN10MB 1
+#endif
+""",
+    "net/ethernet.h": r"""
+#ifndef _STUB_NET_ETHERNET_H_
+#define _STUB_NET_ETHERNET_H_
+#define ETHER_ADDR_LEN 6
+#define ETHER_HDR_LEN  14
+#define ETHERMTU       1500
+#define ETHERTYPE_IP   0x0800
+#define ETHERTYPE_ARP  0x0806
+#define ETHERTYPE_IPV6 0x86dd
+#endif
+""",
+    "net/if.h": r"""
+#ifndef _STUB_NET_IF_H_
+#define _STUB_NET_IF_H_
+#include <stdint.h>
+#define IFNAMSIZ      16
+#define IFF_UP        0x1
+#define IFF_BROADCAST 0x2
+#define IFF_RUNNING   0x40
+#define IFF_SIMPLEX   0x800
+#define IFF_MULTICAST 0x8000
+#define IF_MINMTU     72
+struct ifdevmtu { int ifdm_current, ifdm_min, ifdm_max; };
+struct ifreq {
+	char ifr_name[IFNAMSIZ];
+	union { int ifr_mtu; struct ifdevmtu ifr_devmtu; };
+};
+struct ifmediareq { int ifm_current, ifm_mask, ifm_status, ifm_active, ifm_count; };
+struct ifmediareq32 { int ifm_current, ifm_mask, ifm_status, ifm_active, ifm_count; uint32_t ifmu_ulist; };
+struct ifmediareq64 { int ifm_current, ifm_mask, ifm_status, ifm_active, ifm_count; uint64_t ifmu_ulist; };
+#define CAST_USER_ADDR_T(x) ((user_addr_t)(uintptr_t)(x))
+#endif
+""",
+    "net/if_ether.h": "#ifndef _STUB_NET_IF_ETHER_H_\n#define _STUB_NET_IF_ETHER_H_\n#endif\n",
+    "net/if_media.h": r"""
+#ifndef _STUB_NET_IF_MEDIA_H_
+#define _STUB_NET_IF_MEDIA_H_
+#define IFM_ETHER     0x20
+#define IFM_IEEE80211 0x80
+#define IFM_AUTO      0
+#define IFM_AVALID    0x1
+#define IFM_ACTIVE    0x2
+#endif
+""",
+    "net/if_types.h": "#ifndef _STUB_NET_IF_TYPES_H_\n#define _STUB_NET_IF_TYPES_H_\n#define IFT_ETHER 6\n#endif\n",
+    "netinet/in.h": r"""
+#ifndef _STUB_NETINET_IN_H_
+#define _STUB_NETINET_IN_H_
+#define IPPROTO_ICMP 1
+#define IPPROTO_TCP  6
+#define IPPROTO_UDP  17
+#endif
+""",
+    "sys/sockio.h": r"""
+#ifndef _STUB_SYS_SOCKIO_NET_H_
+#define _STUB_SYS_SOCKIO_NET_H_
+#define SIOCSIFADDR    1
+#define SIOCSIFFLAGS   2
+#define SIOCGIFMEDIA32 3
+#define SIOCGIFMEDIA64 4
+#define SIOCGIFDEVMTU  5
+#define SIOCSIFMTU     6
+#define SIOCADDMULTI   7
+#define SIOCDELMULTI   8
+#endif
+""",
+    "sys/kern_event.h": r"""
+#ifndef _STUB_SYS_KERN_EVENT_NET_H_
+#define _STUB_SYS_KERN_EVENT_NET_H_
+#include <stdint.h>
+#define KEV_VENDOR_APPLE 1
+#define KEV_NETWORK_CLASS 1
+#define KEV_DL_SUBCLASS 2
+#define KEV_DL_LINK_OFF 12
+#define KEV_DL_LINK_ON  13
+struct kern_event_msg {
+	uint32_t total_size, vendor_code, kev_class, kev_subclass, id, event_code;
+};
+struct net_event_data {
+	uint32_t if_family, if_unit;
+	char if_name[16];
+};
+#endif
+""",
+    "sys/kpi_mbuf.h": r"""
+#ifndef _STUB_KPI_MBUF_NET_H_
+#define _STUB_KPI_MBUF_NET_H_
+#include <stddef.h>
+#include <stdint.h>
+#include <mach/mach_types.h>
+struct stub_mbuf {
+	struct stub_mbuf *nextpkt;
+	void *rcvif;
+	void *hdr;
+	size_t data_off;
+	size_t len;
+	size_t pkthdr_len;
+	uint8_t buf[2048];
+};
+typedef struct stub_mbuf *mbuf_t;
+typedef void *ifnet_t;
+#define MBUF_DONTWAIT 1
+extern errno_t mbuf_allocpacket(int how, size_t len, unsigned int *maxchunks, mbuf_t *mbuf);
+extern errno_t mbuf_copyback(mbuf_t m, size_t off, size_t len, const void *data, int how);
+extern void mbuf_freem(mbuf_t m);
+extern void *mbuf_data(mbuf_t m);
+extern size_t mbuf_pkthdr_len(const mbuf_t m);
+extern void mbuf_pkthdr_setrcvif(mbuf_t m, ifnet_t ifp);
+extern void mbuf_pkthdr_setheader(mbuf_t m, void *hdr);
+extern void mbuf_pkthdr_adjustlen(mbuf_t m, int amount);
+extern void mbuf_setdata(mbuf_t m, void *data, size_t len);
+extern void mbuf_setnextpkt(mbuf_t m, mbuf_t next);
+extern mbuf_t mbuf_nextpkt(mbuf_t m);
+extern errno_t mbuf_copydata(mbuf_t m, size_t off, size_t len, void *out);
+#endif
+""",
+    "net/kpi_interface.h": r"""
+#ifndef _STUB_KPI_INTERFACE_H_
+#define _STUB_KPI_INTERFACE_H_
+#include <stdbool.h>
+#include <stdint.h>
+#include <sys/kpi_mbuf.h>
+#include <sys/kern_event.h>
+#define IFNET_INIT_CURRENT_VERSION 2
+#define IFNET_INIT_LEGACY 1
+#define IFNET_INIT_NX_NOAUTO 2
+#define IFNET_FAMILY_ETHERNET 2
+#define IFNET_SUBFAMILY_ANY 0
+#define IFNET_SUBFAMILY_WIFI 2
+struct ifnet_stat_increment_param {
+	uint32_t packets_in, bytes_in, errors_in;
+	uint32_t packets_out, bytes_out, errors_out;
+	uint32_t collisions, dropped;
+};
+struct ifnet_init_eparams {
+	uint32_t ver, len, flags;
+	const char *uniqueid; uint32_t uniqueid_len;
+	const char *name; uint32_t unit, family, subfamily, type;
+	errno_t (*output)(ifnet_t, mbuf_t);
+	void *demux, *add_proto, *del_proto, *check_multi, *framer_extended;
+	errno_t (*ioctl)(ifnet_t, unsigned long, void *);
+	const void *broadcast_addr; uint32_t broadcast_len;
+};
+extern const uint8_t etherbroadcastaddr[6];
+extern void *ether_demux, *ether_add_proto, *ether_del_proto, *ether_check_multi, *ether_frameout_extended;
+extern errno_t ifnet_allocate_extended(const struct ifnet_init_eparams *init, ifnet_t *ifp);
+extern errno_t ifnet_attach(ifnet_t ifp, void *lladdr);
+extern void ifnet_release(ifnet_t ifp);
+extern void ifnet_set_capabilities_enabled(ifnet_t ifp, uint32_t a, uint32_t b);
+extern void ifnet_set_addrlen(ifnet_t ifp, uint8_t len);
+extern void ifnet_set_baudrate(ifnet_t ifp, uint64_t baud);
+extern errno_t ifnet_set_mtu(ifnet_t ifp, uint32_t mtu);
+extern uint32_t ifnet_mtu(ifnet_t ifp);
+extern void ifnet_set_flags(ifnet_t ifp, uint16_t a, uint16_t b);
+extern uint16_t ifnet_flags(ifnet_t ifp);
+extern void ifnet_set_hdrlen(ifnet_t ifp, uint8_t len);
+extern void ifnet_set_offload(ifnet_t ifp, uint32_t o);
+extern void ifnet_set_lladdr(ifnet_t ifp, const void *addr, size_t len);
+extern void bpfattach(ifnet_t ifp, uint32_t dlt, uint32_t hdrlen);
+extern void bpf_tap_in(ifnet_t ifp, uint32_t dlt, mbuf_t m, void *hdr, size_t hdrlen);
+extern void bpf_tap_out(ifnet_t ifp, uint32_t dlt, mbuf_t m, void *hdr, size_t hdrlen);
+extern errno_t ifnet_input(ifnet_t ifp, mbuf_t head, const struct ifnet_stat_increment_param *stats);
+extern void ifnet_stat_increment(ifnet_t ifp, const struct ifnet_stat_increment_param *stats);
+extern void ifnet_stat_increment_out(ifnet_t ifp, uint32_t pkts, uint32_t bytes, uint32_t errs);
+extern uint32_t ifnet_family(ifnet_t ifp);
+extern uint32_t ifnet_unit(ifnet_t ifp);
+extern const char *ifnet_name(ifnet_t ifp);
+extern void ifnet_event(ifnet_t ifp, struct kern_event_msg *msg);
+#endif
+""",
+    "libkern/libkern.h": r"""
+#ifndef _STUB_LIBKERN_NET_H_
+#define _STUB_LIBKERN_NET_H_
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <strings.h>
+#ifndef __unused
+#define __unused __attribute__((unused))
+#endif
+#endif
+""",
+}
+
+NET_HARNESS_C = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <errno.h>
+#include <kern/thread.h>
+#include <net/if.h>
+#include <net/kpi_interface.h>
+
+uint64_t stub_now_ns = 1000000000ULL;
+int stub_self_pid = 1;
+const char *stub_self_name = "test";
+int stub_copyin_fail = 0;
+void stub_delay_ms(uint32_t ms) { (void)ms; }
+
+const uint8_t etherbroadcastaddr[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+void *ether_demux = NULL, *ether_add_proto = NULL, *ether_del_proto = NULL;
+void *ether_check_multi = NULL, *ether_frameout_extended = NULL;
+
+static int g_dummy_ifp_storage = 1;
+static uint64_t g_recorded_baudrate = 0;
+static unsigned g_ifnet_input_calls = 0;
+static unsigned g_ifnet_input_last_pkts = 0;
+static unsigned g_ifnet_input_last_bytes = 0;
+static unsigned g_ifnet_input_total_pkts = 0;
+static unsigned g_mbuf_allocs = 0;
+static unsigned g_mbuf_frees = 0;
+
+errno_t mbuf_allocpacket(int how, size_t len, unsigned int *maxchunks, mbuf_t *mbuf) {
+	(void)how; (void)maxchunks;
+	if (len > 2048) return ENOBUFS;
+	mbuf_t m = calloc(1, sizeof(*m));
+	if (!m) return ENOMEM;
+	m->len = len;
+	m->pkthdr_len = len;
+	*mbuf = m;
+	g_mbuf_allocs++;
+	return 0;
+}
+errno_t mbuf_copyback(mbuf_t m, size_t off, size_t len, const void *data, int how) {
+	(void)how;
+	if (off + len > sizeof(m->buf)) return EINVAL;
+	memcpy(m->buf + off, data, len);
+	return 0;
+}
+void mbuf_freem(mbuf_t m) { if (m) { g_mbuf_frees++; free(m); } }
+void *mbuf_data(mbuf_t m) { return m->buf + m->data_off; }
+size_t mbuf_pkthdr_len(const mbuf_t m) { return m->pkthdr_len; }
+void mbuf_pkthdr_setrcvif(mbuf_t m, ifnet_t ifp) { m->rcvif = ifp; }
+void mbuf_pkthdr_setheader(mbuf_t m, void *hdr) { m->hdr = hdr; }
+void mbuf_pkthdr_adjustlen(mbuf_t m, int amount) { m->pkthdr_len = (size_t)((int)m->pkthdr_len + amount); }
+void mbuf_setdata(mbuf_t m, void *data, size_t len) { m->data_off = (size_t)((uint8_t *)data - m->buf); m->len = len; }
+void mbuf_setnextpkt(mbuf_t m, mbuf_t next) { m->nextpkt = next; }
+mbuf_t mbuf_nextpkt(mbuf_t m) { return m->nextpkt; }
+errno_t mbuf_copydata(mbuf_t m, size_t off, size_t len, void *out) {
+	memcpy(out, m->buf + m->data_off + off, len);
+	return 0;
+}
+
+errno_t ifnet_allocate_extended(const struct ifnet_init_eparams *init, ifnet_t *ifp) {
+	(void)init; *ifp = &g_dummy_ifp_storage; return 0;
+}
+errno_t ifnet_attach(ifnet_t ifp, void *lladdr) { (void)ifp; (void)lladdr; return 0; }
+void ifnet_release(ifnet_t ifp) { (void)ifp; }
+void ifnet_set_capabilities_enabled(ifnet_t ifp, uint32_t a, uint32_t b) { (void)ifp; (void)a; (void)b; }
+void ifnet_set_addrlen(ifnet_t ifp, uint8_t len) { (void)ifp; (void)len; }
+void ifnet_set_baudrate(ifnet_t ifp, uint64_t baud) { (void)ifp; g_recorded_baudrate = baud; }
+errno_t ifnet_set_mtu(ifnet_t ifp, uint32_t mtu) { (void)ifp; (void)mtu; return 0; }
+uint32_t ifnet_mtu(ifnet_t ifp) { (void)ifp; return 1500; }
+void ifnet_set_flags(ifnet_t ifp, uint16_t a, uint16_t b) { (void)ifp; (void)a; (void)b; }
+uint16_t ifnet_flags(ifnet_t ifp) { (void)ifp; return IFF_UP; }
+void ifnet_set_hdrlen(ifnet_t ifp, uint8_t len) { (void)ifp; (void)len; }
+void ifnet_set_offload(ifnet_t ifp, uint32_t o) { (void)ifp; (void)o; }
+void ifnet_set_lladdr(ifnet_t ifp, const void *addr, size_t len) { (void)ifp; (void)addr; (void)len; }
+void bpfattach(ifnet_t ifp, uint32_t dlt, uint32_t hdrlen) { (void)ifp; (void)dlt; (void)hdrlen; }
+void bpf_tap_in(ifnet_t ifp, uint32_t dlt, mbuf_t m, void *hdr, size_t hdrlen) { (void)ifp; (void)dlt; (void)m; (void)hdr; (void)hdrlen; }
+void bpf_tap_out(ifnet_t ifp, uint32_t dlt, mbuf_t m, void *hdr, size_t hdrlen) { (void)ifp; (void)dlt; (void)m; (void)hdr; (void)hdrlen; }
+void ifnet_stat_increment(ifnet_t ifp, const struct ifnet_stat_increment_param *stats) { (void)ifp; (void)stats; }
+void ifnet_stat_increment_out(ifnet_t ifp, uint32_t pkts, uint32_t bytes, uint32_t errs) { (void)ifp; (void)pkts; (void)bytes; (void)errs; }
+uint32_t ifnet_family(ifnet_t ifp) { (void)ifp; return IFNET_FAMILY_ETHERNET; }
+uint32_t ifnet_unit(ifnet_t ifp) { (void)ifp; return 0; }
+const char *ifnet_name(ifnet_t ifp) { (void)ifp; return "en"; }
+void ifnet_event(ifnet_t ifp, struct kern_event_msg *msg) { (void)ifp; (void)msg; }
+
+errno_t ifnet_input(ifnet_t ifp, mbuf_t head, const struct ifnet_stat_increment_param *stats) {
+	(void)ifp;
+	g_ifnet_input_calls++;
+	unsigned cnt = 0;
+	while (head != NULL) {
+		mbuf_t next = mbuf_nextpkt(head);
+		mbuf_setnextpkt(head, NULL);
+		mbuf_freem(head);
+		head = next;
+		cnt++;
+	}
+	assert(stats != NULL && stats->packets_in == cnt);
+	g_ifnet_input_last_pkts = cnt;
+	g_ifnet_input_last_bytes = stats->bytes_in;
+	g_ifnet_input_total_pkts += cnt;
+	return 0;
+}
+
+kern_return_t kernel_thread_start(thread_continue_t fn, void *param, thread_t *out) {
+	(void)fn; (void)param; (void)out;
+	return 1; /* skip spawning background poll thread in unit test */
+}
+void RedwoodWLANStart(const char *iface, const uint8_t *addr) { (void)iface; (void)addr; }
+void redwood_sta_if_flags(bool up) { (void)up; }
+errno_t redwood_apple80211_ioctl(unsigned long cmd, void *data) { (void)cmd; (void)data; return EOPNOTSUPP; }
+void redwood_virtio_net_init(void) {}
+
+#include "redwood_net.c"
+
+static bool dummy_tx(mbuf_t m, size_t len) { (void)m; (void)len; return true; }
+
+int main(void) {
+	static const struct redwood_net_link link = {
+		.name = "ath12k-test",
+		.address = { 0x02, 0xda, 0xda, 0x11, 0x22, 0x33 },
+		.wireless = true,
+		.up = true,
+		.transmit = dummy_tx,
+		.poll = NULL,
+	};
+	assert(redwood_net_attach(&link) == true);
+	assert(g_recorded_baudrate == 866ULL * 1000 * 1000);
+
+	/* 1. Queue 5 frames -> 0 ifnet_input calls until explicit flush */
+	uint8_t frame[128];
+	memset(frame, 0x42, sizeof(frame));
+	for (int i = 0; i < 5; i++) {
+		redwood_net_input_queue(frame, 100 + (size_t)i);
+	}
+	assert(g_ifnet_input_calls == 0);
+	redwood_net_input_flush();
+	assert(g_ifnet_input_calls == 1);
+	assert(g_ifnet_input_last_pkts == 5);
+	assert(g_ifnet_input_last_bytes == 100 + 101 + 102 + 103 + 104);
+
+	/* Flushing an empty batch is a clean no-op */
+	redwood_net_input_flush();
+	assert(g_ifnet_input_calls == 1);
+
+	/* 2. Queue 65 frames -> auto-flushes 64 pkts at REDWOOD_NET_RX_BATCH_MAX, leaving 1 queued */
+	for (int i = 0; i < 65; i++) {
+		redwood_net_input_queue(frame, 64);
+	}
+	assert(g_ifnet_input_calls == 2);
+	assert(g_ifnet_input_last_pkts == 64);
+	assert(g_ifnet_input_last_bytes == 64 * 64);
+
+	/* 3. Link-down automatically flushes the remaining 1 queued frame (zero leak!) */
+	redwood_net_link_state(false);
+	assert(g_ifnet_input_calls == 3);
+	assert(g_ifnet_input_last_pkts == 1);
+	assert(g_ifnet_input_total_pkts == 70);
+	assert(g_mbuf_allocs == 70 && g_mbuf_frees == 70);
+
+	printf("[PASS] test_redwood_net_rx_batch_and_baudrate (866 Mbps, batch=5/64+linkdown, 0 leaks)\n");
+	return 0;
+}
+"""
+
+
+def _extract_marked_block(src: str, start_marker: str, end_marker: str) -> str:
+    s = src.index(start_marker)
+    e = src.index(end_marker, s)
+    return src[s:e]
+
+
+def build_wifi_pure_harness(wifi_c_path: Path) -> str:
+    src = wifi_c_path.read_text(encoding="utf-8")
+    cadence = _extract_marked_block(
+        src,
+        "/* ---- Pure Wi-Fi driver idle poll cadence",
+        "/* ---- End Wi-Fi driver idle poll cadence",
+    )
+    chatter = _extract_marked_block(
+        src,
+        "/* ---- Pure Wi-Fi log noise filter",
+        "/* ---- End Wi-Fi log noise filter",
+    )
+    return f"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+static bool has(const char *hay, const char *needle) {{
+	size_t n = strlen(needle);
+	for (; *hay; hay++) {{
+		if (strncmp(hay, needle, n) == 0) return true;
+	}}
+	return false;
+}}
+
+{chatter}
+
+{cadence}
+
+int main(void) {{
+	/* 1. Active-burst holdover (associated & bright) */
+	assert(wifi_idle_sleep_us(false, 2000, 8, false, 0) == 150);
+	assert(wifi_idle_sleep_us(false, 2000, 8, false, 3) == 150);
+	assert(wifi_idle_sleep_us(false, 2000, 8, false, 4) == 500);
+	assert(wifi_idle_sleep_us(false, 2000, 8, false, 7) == 500);
+	assert(wifi_idle_sleep_us(false, 2000, 8, false, 8) == 1000);
+	assert(wifi_idle_sleep_us(false, 2000, 8, false, 11) == 1000);
+	assert(wifi_idle_sleep_us(false, 2000, 8, false, 12) == 2000);
+	assert(wifi_idle_sleep_us(false, 2000, 8, false, 19) == 2000);
+	/* Bright idle floor strictly preserved */
+	assert(wifi_idle_sleep_us(false, 2000, 8, false, 20) == 8000);
+	assert(wifi_idle_sleep_us(false, 2000, 8, false, 500) == 8000);
+	/* Wave-3 dark/unassociated idle contract 100% preserved (12/18/60 thresholds) */
+	assert(wifi_idle_sleep_us(true, 2000, 6, true, 100) == 2000);
+	assert(wifi_idle_sleep_us(false, 2000, 5, true, 100) == 2000);
+	assert(wifi_idle_sleep_us(false, 2000, 6, false, 11) == 2000);
+	assert(wifi_idle_sleep_us(false, 2000, 6, false, 12) == 8000);
+	assert(wifi_idle_sleep_us(false, 2000, 6, true, 17) == 8000);
+	assert(wifi_idle_sleep_us(false, 2000, 6, true, 18) == 16000);
+	assert(wifi_idle_sleep_us(false, 2000, 6, true, 59) == 16000);
+	assert(wifi_idle_sleep_us(false, 2000, 6, true, 60) == 32000);
+	assert(wifi_idle_sleep_us(false, 2000, 8, true, 0) == 2000);
+	assert(wifi_idle_sleep_us(false, 2000, 8, true, 12) == 8000);
+	assert(wifi_idle_sleep_us(false, 2000, 8, true, 18) == 16000);
+	assert(wifi_idle_sleep_us(false, 2000, 8, true, 60) == 32000);
+	/* Pre-assoc / custom override respected */
+	assert(wifi_idle_sleep_us(true, 1234, 8, false, 0) == 1234);
+	assert(wifi_idle_sleep_us(false, 2000, 5, false, 0) == 2000);
+	assert(wifi_idle_sleep_us(false, 2000, 6, false, 0) == 2000);
+
+	/* 2. Log noise filter (superset of sysopt Wave-4 + scan/vdev chatter, preserves key events & Wave-4 assertions) */
+	assert(wifi_log_is_chatter("rx ce pipe 3", false) == true);
+	assert(wifi_log_is_chatter("rx ce pipe 3", true) == true);
+	assert(wifi_log_is_chatter("scan event foreign channel freq 5180", false) == true);
+	assert(wifi_log_is_chatter("scan event foreign channel freq 5180", true) == false);
+	assert(wifi_log_is_chatter("mac clean scan vdev 0", false) == true);
+	assert(wifi_log_is_chatter("mac clean scan vdev 0", true) == false);
+	assert(wifi_log_is_chatter("WMI vdev delete id 0", false) == true);
+	assert(wifi_log_is_chatter("wifi: rx rings refill free 1023", false) == true);
+	assert(wifi_log_is_chatter("wifi: rings exc 1 rel 0 st 0 dmaerr 1/0 txc 0/0/0", false) == false);
+	/* Wave-4 contract + critical events MUST NEVER be filtered! */
+	assert(wifi_log_is_chatter("wifi: scan starts on 41 channels", false) == false);
+	assert(wifi_log_is_chatter("wifi: RX ADDBA tid=0 ssn=12 win=64 (req=64) amsdu=1 status=0", false) == false);
+	assert(wifi_log_is_chatter("wifi: RX DELBA tid=0 reason=39", false) == false);
+	assert(wifi_log_is_chatter("wifi: connected", false) == false);
+	assert(wifi_log_is_chatter("wifi: scan 3 finished, 14 networks", false) == false);
+	assert(wifi_log_is_chatter("quiet-diag: wmi credits 0, mhi ee 2", false) == false);
+	assert(wifi_log_is_chatter("stuck: wmi credits 0", false) == false);
+
+	printf("[PASS] test_hakios_dada_wifi_cadence_and_chatter_host\\n");
+	return 0;
+}}
+"""
+
+
 def main() -> int:
-    for p in (APPLE80211_C, DADA_WLAN_C, REDWOOD_STA_C, REDWOOD_STA_H, WIFI_PROBE_C):
+    for p in (APPLE80211_C, DADA_WLAN_C, DADA_WIFI_C, REDWOOD_NET_C, REDWOOD_NET_H, REDWOOD_STA_C, REDWOOD_STA_H, WIFI_PROBE_C):
         if not p.is_file():
             print(f"ERROR: missing {p}", file=sys.stderr)
             return 1
@@ -1230,7 +1771,52 @@ def main() -> int:
             )
             assert r_st.returncode == 0 and "IFACE=lo FOUND=1 UP=1" in r_st.stdout, f"bad status: {r_st.stdout}"
         print(f"[PASS] test_nx789j_wifi_probe_host (http-get {tp.mbps:.1f} Mbps, tcping {pg.avg_ms:.2f} ms)")
-        print("ALL 3 WIFI HOST SUITES PASSED (6/6)")
+
+        # 4. Real redwood_net.c RX batching & 866 Mbps baudrate suite
+        net_inc = tdir / "net_inc"
+        shutil.copytree(inc, net_inc)
+        for rel, body in NET_STUB_HEADERS.items():
+            dst = net_inc / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_text(body.lstrip("\n"), encoding="utf-8", newline="\n")
+        shutil.copy2(REDWOOD_NET_H, net_inc / "sys/redwood_net.h")
+        net_harness = tdir / "net_harness.c"
+        net_harness.write_text(NET_HARNESS_C.lstrip("\n"), encoding="utf-8", newline="\n")
+        net_bin = tdir / "test_redwood_net"
+        net_flags = [
+            compiler, "-std=gnu11", "-DKERNEL=1", "-O1", "-g",
+            "-Wall", "-Wextra", "-Werror", "-Wno-format", "-Wno-unused-function",
+            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            f"-I{net_inc}", f"-I{REDWOOD_NET_C.parent}",
+            str(net_harness), "-lpthread", "-o", str(net_bin),
+        ]
+        print("Compiling suite 4:", " ".join(net_flags))
+        cp4 = subprocess.run(net_flags, check=False)
+        if cp4.returncode != 0:
+            return cp4.returncode
+        run4 = subprocess.run([str(net_bin)], env=env, check=False)
+        if run4.returncode != 0:
+            return run4.returncode
+
+        # 5. Real hakios_dada_wifi.c pure cadence & log-noise filter suite
+        pure_c = tdir / "wifi_pure.c"
+        pure_c.write_text(build_wifi_pure_harness(DADA_WIFI_C).lstrip("\n"), encoding="utf-8", newline="\n")
+        pure_bin = tdir / "test_wifi_pure"
+        pure_flags = [
+            compiler, "-std=gnu11", "-O1", "-g",
+            "-Wall", "-Wextra", "-Werror",
+            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            str(pure_c), "-o", str(pure_bin),
+        ]
+        print("Compiling suite 5:", " ".join(pure_flags))
+        cp5 = subprocess.run(pure_flags, check=False)
+        if cp5.returncode != 0:
+            return cp5.returncode
+        run5 = subprocess.run([str(pure_bin)], env=env, check=False)
+        if run5.returncode != 0:
+            return run5.returncode
+
+        print("ALL 5 WIFI HOST SUITES PASSED (10/10)")
         return 0
 
 

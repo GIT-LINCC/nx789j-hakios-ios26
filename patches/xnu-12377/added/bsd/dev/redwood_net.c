@@ -37,10 +37,14 @@ extern void RedwoodWLANStart(const char *interface, const uint8_t *address);  /*
 
 static LCK_GRP_DECLARE(net_lck_grp, "redwood-net");
 static LCK_MTX_DECLARE(net_tx_lock, &net_lck_grp);
+static LCK_MTX_DECLARE(net_rx_batch_lock, &net_lck_grp);
 static const struct redwood_net_link *net_link;
 static bool net_link_up;
 static bool net_if_up;
 static ifnet_t net_ifp;
+static mbuf_t net_rx_batch_head, net_rx_batch_tail;
+static uint32_t net_rx_batch_pkts, net_rx_batch_bytes;
+#define REDWOOD_NET_RX_BATCH_MAX 64u
 
 /* What has gone through: said once a minute while anything moves. */
 static struct {
@@ -146,11 +150,10 @@ net_output(ifnet_t ifp, mbuf_t packet)
 	return 0;
 }
 
-/* A frame has arrived. */
-void
-redwood_net_input(const uint8_t *frame, size_t length)
+/* Build an Ethernet RX mbuf ready for ifnet_input(). */
+static mbuf_t
+net_build_rx_mbuf(const uint8_t *frame, size_t length)
 {
-	struct ifnet_stat_increment_param stats = { .packets_in = 1, .bytes_in = (uint32_t)length };
 	unsigned int chunks = 1;
 	mbuf_t packet = NULL;
 	char *header;
@@ -159,12 +162,12 @@ redwood_net_input(const uint8_t *frame, size_t length)
 	if (net_ifp == NULL || length < ETHER_HDR_LEN || length > REDWOOD_NET_FRAME_MAX ||
 	    mbuf_allocpacket(MBUF_DONTWAIT, length, &chunks, &packet) != 0) {
 		net_count.dropped_in++;
-		return;
+		return NULL;
 	}
 	if (mbuf_copyback(packet, 0, length, frame, MBUF_DONTWAIT) != 0) {
 		mbuf_freem(packet);
 		net_count.dropped_in++;
-		return;
+		return NULL;
 	}
 	/* as every Ethernet driver hands a frame up: the header noted and stepped over */
 	header = mbuf_data(packet);
@@ -172,10 +175,102 @@ redwood_net_input(const uint8_t *frame, size_t length)
 	mbuf_pkthdr_setheader(packet, header);
 	mbuf_pkthdr_adjustlen(packet, -ETHER_HDR_LEN);
 	mbuf_setdata(packet, header + ETHER_HDR_LEN, length - ETHER_HDR_LEN);
+	mbuf_setnextpkt(packet, NULL);
 	bpf_tap_in(net_ifp, DLT_EN10MB, packet, header, ETHER_HDR_LEN);
 	net_count.received++;
 	net_count.received_bytes += length;
-	ifnet_input(net_ifp, packet, &stats);
+	return packet;
+}
+
+static void
+net_free_rx_chain(mbuf_t head)
+{
+	while (head != NULL) {
+		mbuf_t next = mbuf_nextpkt(head);
+		mbuf_setnextpkt(head, NULL);
+		mbuf_freem(head);
+		head = next;
+	}
+}
+
+/* A frame has arrived. */
+void
+redwood_net_input(const uint8_t *frame, size_t length)
+{
+	struct ifnet_stat_increment_param stats = { .packets_in = 1, .bytes_in = (uint32_t)length };
+	mbuf_t packet = net_build_rx_mbuf(frame, length);
+
+	if (packet != NULL) {
+		ifnet_input(net_ifp, packet, &stats);
+	}
+}
+
+void
+redwood_net_input_flush(void)
+{
+	mbuf_t head;
+	struct ifnet_stat_increment_param stats;
+
+	lck_mtx_lock(&net_rx_batch_lock);
+	head = net_rx_batch_head;
+	if (head == NULL) {
+		lck_mtx_unlock(&net_rx_batch_lock);
+		return;
+	}
+	bzero(&stats, sizeof(stats));
+	stats.packets_in = net_rx_batch_pkts;
+	stats.bytes_in = net_rx_batch_bytes;
+	net_rx_batch_head = NULL;
+	net_rx_batch_tail = NULL;
+	net_rx_batch_pkts = 0;
+	net_rx_batch_bytes = 0;
+	lck_mtx_unlock(&net_rx_batch_lock);
+
+	if (net_ifp != NULL) {
+		ifnet_input(net_ifp, head, &stats);
+	} else {
+		net_free_rx_chain(head);
+	}
+}
+
+void
+redwood_net_input_queue(const uint8_t *frame, size_t length)
+{
+	mbuf_t packet = net_build_rx_mbuf(frame, length);
+	mbuf_t flush_head = NULL;
+	struct ifnet_stat_increment_param stats;
+
+	if (packet == NULL) {
+		return;
+	}
+	lck_mtx_lock(&net_rx_batch_lock);
+	if (net_rx_batch_tail != NULL) {
+		mbuf_setnextpkt(net_rx_batch_tail, packet);
+	} else {
+		net_rx_batch_head = packet;
+	}
+	net_rx_batch_tail = packet;
+	net_rx_batch_pkts++;
+	net_rx_batch_bytes += (uint32_t)length;
+	if (net_rx_batch_pkts >= REDWOOD_NET_RX_BATCH_MAX) {
+		flush_head = net_rx_batch_head;
+		bzero(&stats, sizeof(stats));
+		stats.packets_in = net_rx_batch_pkts;
+		stats.bytes_in = net_rx_batch_bytes;
+		net_rx_batch_head = NULL;
+		net_rx_batch_tail = NULL;
+		net_rx_batch_pkts = 0;
+		net_rx_batch_bytes = 0;
+	}
+	lck_mtx_unlock(&net_rx_batch_lock);
+
+	if (flush_head != NULL) {
+		if (net_ifp != NULL) {
+			ifnet_input(net_ifp, flush_head, &stats);
+		} else {
+			net_free_rx_chain(flush_head);
+		}
+	}
 }
 
 static unsigned net_ioctls_said;
@@ -277,6 +372,9 @@ redwood_net_link_state(bool up)
 	if (net_ifp == NULL || up == net_link_up) {
 		return;
 	}
+	if (!up) {
+		redwood_net_input_flush();
+	}
 	net_link_up = up;
 	printf("net: the link (%s) is %s\n", net_link->name, up ? "up" : "down");
 	net_link_event(net_ifp, up ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF);
@@ -362,7 +460,7 @@ redwood_net_attach(const struct redwood_net_link *link)
 	}
 	ifnet_set_capabilities_enabled(ifp, 0, -1);
 	ifnet_set_addrlen(ifp, ETHER_ADDR_LEN);
-	ifnet_set_baudrate(ifp, 100 * 1000 * 1000);
+	ifnet_set_baudrate(ifp, link->wireless ? 866ULL * 1000 * 1000 : 100ULL * 1000 * 1000);
 	ifnet_set_mtu(ifp, ETHERMTU);
 	ifnet_set_flags(ifp, IFF_BROADCAST | IFF_MULTICAST | IFF_SIMPLEX, 0xffff);
 	ifnet_set_hdrlen(ifp, ETHER_HDR_LEN);
