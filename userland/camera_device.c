@@ -42,6 +42,7 @@
 #endif
 #include "camera_isp.h"
 #include "camera_isp_spectra.h"
+#include "camera_m3.h"
 #include "camera_device_native.inc"
 
 extern void redwood_media_log_line(const char *buf, size_t len);
@@ -496,9 +497,20 @@ struct stream {
 	bool            still_flash_wanted;
 	bool            still_redeye_wanted;
 	bool            still_night_wanted;
+	bool            still_dng_wanted;
+	bool            still_zsl_wanted;
+	bool            pano_active;
 	bool            flash_lit;
 	float           last_lux, last_cct;
+	float           last_af_sharpness;
+	uint32_t        last_af_pos;
+	bool            last_af_settled;
 	uint64_t        frames, stills_given;
+	/* Phase M3: ZSL 8-frame ring, hybrid gyro tracker, seamless zoom & gyro Panorama */
+	struct cam_gyro_tracker gyro_tracker;
+	struct cam_zsl_ring     zsl_ring;
+	struct cam_zoom_ctrl    zoom_ctrl;
+	struct cam_pano_ctx     pano_ctx;
 	/* Opt-in Live Photo circular timeline ring (REDWOOD_LIVE_PHOTO=1; 90 frames = 3s @ 30fps) */
 	struct {
 		uint64_t pts_mach;
@@ -1019,23 +1031,51 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		    s->ae_locked ? 1 : 0, s->awb_locked ? 1 : 0);
 		return 0;
 	}
+	if (key_is(key, "PanoramaMode") || key_is(key, "StartPanorama") || key_is(key, "StopPanorama")) {
+		bool start = key_is(key, "StartPanorama");
+		if (key_is(key, "PanoramaMode")) {
+			start = (value == kCFBooleanTrue);
+			if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
+				int32_t pv = 0;
+				if (CFNumberGetValue(value, kCFNumberSInt32Type, &pv)) start = (pv != 0);
+			}
+		}
+		pthread_mutex_lock(&s->lock);
+		s->pano_active = start;
+		s->ae_locked = start;
+		s->awb_locked = start;
+		pthread_mutex_unlock(&s->lock);
+		say("stream: panorama %s (ae/awb locked=%d)", start ? "START" : "STOP", start ? 1 : 0);
+		return 0;
+	}
 	if (key_is(key, "StillImageCaptureNow")) {
 		pthread_mutex_lock(&s->lock);
 		int fm = s->flash_mode;
 		bool redeye = false;
 		bool night_req = false;
+		bool dng_req = false;
+		bool zsl_req = false;
 
 		if (value != NULL && CFGetTypeID(value) == CFDictionaryGetTypeID()) {
 			fm = parse_flash_mode(CFDictionaryGetValue(value, CFSTR("FlashMode")), fm);
 			redeye = dict_bool(value, CFSTR("GenerateRedEyeAuxiliaryImage"));
 			night_req = dict_bool(value, CFSTR("DigitalFlashCapture")) ||
 			    dict_bool(value, CFSTR("NightModeCapture"));
+			dng_req = dict_bool(value, CFSTR("RawImage")) ||
+			    dict_bool(value, CFSTR("ProRAW")) ||
+			    dict_bool(value, CFSTR("CaptureRaw"));
+			zsl_req = dict_bool(value, CFSTR("ZeroShutterLag")) ||
+			    dict_bool(value, CFSTR("Burst"));
 			CFTypeRef ov = CFDictionaryGetValue(value, CFSTR("BracketedCaptureOverrides"));
 
 			if (ov != NULL && CFGetTypeID(ov) == CFDictionaryGetTypeID()) {
 				fm = parse_flash_mode(CFDictionaryGetValue(ov, CFSTR("FlashMode")), fm);
 			}
 		}
+		s->still_dng_wanted = dng_req ||
+		    rigging_switch_on("REDWOOD_CAPTURE_DNG", "/private/var/tmp/redwood_capture_dng");
+		s->still_zsl_wanted = zsl_req ||
+		    rigging_switch_on("REDWOOD_ZSL_RING", "/private/var/tmp/redwood_zsl_ring");
 		if (s->torch >= 0 && (redeye || fm == 1 || (fm == 2 && s->last_lux > 320.0f))) {
 			s->still_flash_wanted = true;
 			s->still_night_wanted = false;
