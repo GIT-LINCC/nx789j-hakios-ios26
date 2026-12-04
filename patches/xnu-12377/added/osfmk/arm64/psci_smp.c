@@ -78,8 +78,23 @@ static uint32_t psci_idle_mode;
 static bool     psci_idle_supported;
 static bool     psci_smp_init_done;
 static volatile uint32_t psci_c4_disabled, psci_cl5_disabled;
-static volatile uint64_t psci_c4_ok, psci_cl5_ok, psci_idle_errs;
+static volatile uint32_t psci_idle_policy_flags;        /* bit0=interactive touch boost, bit1=panel dark */
+static volatile uint64_t psci_c4_ok, psci_cl5_ok, psci_idle_errs, psci_wfi_skips;
 static volatile int64_t  psci_idle_last_err;
+
+/* ---- Pure Wave-5 adaptive PSCI C4 residency threshold (host-testable, FP_ARITH=0) ---- */
+static inline uint64_t
+psci_idle_min_residency_ns(bool interactive, bool dark)
+{
+	if (dark) {
+		return 600000ULL;       /* screen-off standby: exact legacy 0.6 ms C4 floor (0 power regression) */
+	}
+	if (interactive) {
+		return 12000000ULL;     /* active 120 Hz touch/scroll: use sub-1us WFI instead of 26k/s EL3 SMC C4 */
+	}
+	return 2500000ULL;              /* bright quiet UI: avoid 0.6..2.4 ms C4 micro-thrashing while keeping C4 idle */
+}
+/* ---- End pure Wave-5 adaptive PSCI C4 residency threshold ---- */
 #define PSCI_AFFINITY_OFF       1
 
 #define PSCI_SMP_START_SECONDS  5       /* how long a started core is waited for */
@@ -201,15 +216,21 @@ bool
 psci_smp_idle(uint64_t rem_ns)
 {
 	uint32_t state = 0;
+	uint32_t flags = os_atomic_load(&psci_idle_policy_flags, relaxed);
+	uint64_t c4_min_ns = psci_idle_min_residency_ns((flags & 1u) != 0u, (flags & 2u) != 0u);
 
 	if (!psci_idle_supported || psci_idle_mode == 0 || os_atomic_load(&psci_smp_stopping, acquire)) {
 		return false;
 	}
-	if (psci_idle_mode >= 2u && rem_ns >= 10000000ULL && !os_atomic_load(&psci_cl5_disabled, relaxed)) {
+	if (psci_idle_mode >= 2u && rem_ns >= 10000000ULL && (flags & 1u) == 0u &&
+	    !os_atomic_load(&psci_cl5_disabled, relaxed)) {
 		state = PSCI_STATE_CLUS_RET_PLL;
-	} else if (psci_idle_mode >= 1u && rem_ns >= 600000ULL && !os_atomic_load(&psci_c4_disabled, relaxed)) {
+	} else if (psci_idle_mode >= 1u && rem_ns >= c4_min_ns && !os_atomic_load(&psci_c4_disabled, relaxed)) {
 		state = PSCI_STATE_CORE_RET;
 	} else {
+		if (psci_idle_mode >= 1u && rem_ns >= 600000ULL && rem_ns < c4_min_ns) {
+			os_atomic_inc(&psci_wfi_skips, relaxed);
+		}
 		return false;
 	}
 	int64_t rc = psci_call(PSCI_CPU_SUSPEND, state, 0, 0);
@@ -229,6 +250,23 @@ psci_smp_idle(uint64_t rem_ns)
 		os_atomic_store(&psci_c4_disabled, 1u, release);
 	}
 	return false;
+}
+
+void hakios_psci_set_interactive(bool interactive, bool dark);
+void
+hakios_psci_set_interactive(bool interactive, bool dark)
+{
+	uint32_t val = (interactive ? 1u : 0u) | (dark ? 2u : 0u);
+	if (os_atomic_load(&psci_idle_policy_flags, relaxed) != val) {
+		os_atomic_store(&psci_idle_policy_flags, val, release);
+	}
+}
+
+uint64_t psci_smp_wfi_skips(void);
+uint64_t
+psci_smp_wfi_skips(void)
+{
+	return os_atomic_load(&psci_wfi_skips, relaxed);
 }
 
 void

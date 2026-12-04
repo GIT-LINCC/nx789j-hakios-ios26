@@ -51,7 +51,8 @@ hakios_prime_tier_for_pri(int pri, int mode)
 		if (pri >= 37 && pri < 80) {
 			return 1;
 		}
-		if (pri <= 31 || (pri >= 80 && pri < 97)) {
+		/* Wave-5: exempt pri 85..92 (display presenter=85, GPU preempt=86) from anti-Prime banishment */
+		if (pri <= 31 || (pri >= 80 && pri <= 84) || (pri >= 93 && pri < 97)) {
 			return -1;
 		}
 		return 0;
@@ -60,7 +61,7 @@ hakios_prime_tier_for_pri(int pri, int mode)
 		if (pri >= 31 && pri < 80) {
 			return 1;
 		}
-		if (pri <= 20 || (pri >= 80 && pri < 97)) {
+		if (pri <= 20 || (pri >= 80 && pri <= 84) || (pri >= 93 && pri < 97)) {
 			return -1;
 		}
 		return 0;
@@ -69,9 +70,11 @@ hakios_prime_tier_for_pri(int pri, int mode)
 }
 
 /*
- * Decide whether to override an idle last_processor hint to avoid pinning foreground/game
- * threads on Perf cores when Prime is idle, or waking Prime for background/kernel timers
- * when Perf is idle. Never overrides if hint is already in the desired tier (preserves L1/L2).
+ * Decide whether to override an idle last_processor hint to avoid pinning top-tier foreground/game
+ * threads on Perf cores when Prime is idle, or waking Prime for background/kernel housekeeping timers
+ * when Perf is idle. Wave-5 narrows forced cross-cluster overrides to pri>=46 (USER_INTERACTIVE) and
+ * pri<=20 / 80..84 so mid-tier pri 21..45 & display/GPU 85..92 threads keep their warm L1/L2 cache
+ * instead of thrashing 6,100+ cross-cluster migrations/sec.
  */
 static inline bool
 hakios_should_override_idle_hint_pure(int hint_cpu, uint64_t idle_map, uint64_t prime_mask,
@@ -89,10 +92,10 @@ hakios_should_override_idle_hint_pure(int hint_cpu, uint64_t idle_map, uint64_t 
 	}
 	hint_is_prime = ((prime_mask >> (unsigned)hint_cpu) & 1ULL) != 0ULL;
 	if (tier > 0 && !hint_is_prime && (idle_map & prime_mask) != 0ULL) {
-		return true;
+		return (mode == 2) ? (pri >= 37) : (pri >= 46);
 	}
 	if (tier < 0 && hint_is_prime && (idle_map & ~prime_mask) != 0ULL) {
-		return true;
+		return (pri <= 20) || (pri >= 80 && pri <= 84);
 	}
 	return false;
 }

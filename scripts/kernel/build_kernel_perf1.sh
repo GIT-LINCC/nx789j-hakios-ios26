@@ -779,6 +779,11 @@ groups = {
         "_redwood_rm_fan_quiesce",
         "_preheat_min_bytes",
     ],
+    "sysopt_wave5": [
+        "_hakios_psci_set_interactive",
+        "_psci_smp_wfi_skips",
+        "_redwood_tl",
+    ],
     "gpu_g1": [
         "_hakios_dada_gpu_init",
         "_dada_gpu_submit",
@@ -903,6 +908,8 @@ if [ "$SKIP_TESTS" -eq 0 ]; then
     scripts/kernel/test_sysopt_host.py \
     scripts/kernel/test_sysopt_wave2_host.py \
     scripts/kernel/test_sysopt_wave3_host.py \
+    scripts/kernel/test_sysopt_wave4_host.py \
+    scripts/kernel/test_sysopt_wave5_host.py \
     scripts/kernel/test_gpu_opt_g1_host.py \
     scripts/kernel/test_gpu_boost_t130_host.py \
     scripts/kernel/test_fb_m2_t132v5_host.py \

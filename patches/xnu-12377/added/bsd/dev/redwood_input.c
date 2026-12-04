@@ -28,6 +28,20 @@ static uint32_t touch_lat = 2;          /* 2: not yet looked up */
 
 extern void loader_log_line(const char *line);
 
+/* ---- Pure Wave-5 redwood_tl line-termination guard (host-testable, FP_ARITH=0) ---- */
+static inline void
+redwood_tl_finish_line(char *line, size_t cap, int ret, bool want_nl)
+{
+	if (line == NULL || cap < 2u) {
+		return;
+	}
+	line[cap - 1u] = '\0';
+	if (want_nl && ret >= (int)cap) {
+		line[cap - 2u] = '\n';
+	}
+}
+/* ---- End pure Wave-5 redwood_tl line-termination guard ---- */
+
 /*
  * A "tl:" line, for the kernel's drivers: into the loader's log as it is written -- the kernel's own
  * log keeps only the last of a run, and a live look at the loader's (XL_FOLLOW) then misses nothing.
@@ -37,12 +51,19 @@ void redwood_tl(const char *format, ...) __printflike(1, 2);
 void
 redwood_tl(const char *format, ...)
 {
-	char line[192];
+	char line[384];
 	va_list list;
+	int ret;
+	bool want_nl = false;
 
 	va_start(list, format);
-	vsnprintf(line, sizeof(line), format, list);
+	ret = vsnprintf(line, sizeof(line), format, list);
 	va_end(list);
+	if (ret >= (int)sizeof(line) && format != NULL) {
+		size_t flen = strlen(format);
+		want_nl = (flen > 0u && format[flen - 1u] == '\n');
+	}
+	redwood_tl_finish_line(line, sizeof(line), ret, want_nl);
 	loader_log_line(line);
 }
 

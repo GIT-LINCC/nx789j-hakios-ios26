@@ -498,8 +498,14 @@ void hakios_dada_cpu_touch_hint(void);
 void
 hakios_dada_cpu_touch_hint(void)
 {
+	extern void hakios_psci_set_interactive(bool interactive, bool dark) __attribute__((weak));
+
 	if (!__atomic_load_n(&g_gov_running, __ATOMIC_ACQUIRE)) {
 		return;
+	}
+	/* Wave-5: keep cores in sub-1us WFI (defer 26k/s EL3 SMC C4) immediately on touch arrival. */
+	if (hakios_psci_set_interactive != NULL) {
+		hakios_psci_set_interactive(true, false);
 	}
 	/* Fast 2-instruction check: only wake governor early when clocks/GPU/DDR are below boost floor. */
 	if (!__atomic_load_n(&g_gov_boost_armed, __ATOMIC_ACQUIRE)) {
@@ -1228,6 +1234,12 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 		/* the CPU domains: Wave-4 anti-hitch hispeed jump + multi-core weighting + bright inertia hold */
 		uint32_t down_hyst = dada_cpu_down_hyst_ticks(panel_dark);
 		bool cpu_below_boost = false;
+		{
+			extern void hakios_psci_set_interactive(bool interactive, bool dark) __attribute__((weak));
+			if (hakios_psci_set_interactive != NULL) {
+				hakios_psci_set_interactive(boosted && !panel_dark, panel_dark);
+			}
+		}
 		for (uint32_t d = 0; d < domains; d++) {
 			uint32_t extra = busy_sum[d] > busy[d] ? (busy_sum[d] - busy[d]) / 3u : 0u;
 			uint32_t eff_busy = MIN(1000u, busy[d] + extra);
@@ -1524,11 +1536,13 @@ sysctl_nx789j_cpu_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
     struct sysctl_req *req)
 {
 	extern void psci_smp_idle_stats(uint64_t *c4, uint64_t *cl5, uint64_t *err, int64_t *last_err) __attribute__((weak));
+	extern uint64_t psci_smp_wfi_skips(void) __attribute__((weak));
 	extern int hakios_prime_bias_get(void) __attribute__((weak));
 	extern uint64_t hakios_prime_cpu_mask(void) __attribute__((weak));
 	extern void hakios_prime_sched_stats(uint64_t *to_prime, uint64_t *to_perf, uint64_t *hint_migr) __attribute__((weak));
-	char buf[448];
+	char buf[480];
 	uint64_t c4 = 0, cl5 = 0, perr = 0;
+	uint64_t wfi_skips = psci_smp_wfi_skips != NULL ? psci_smp_wfi_skips() : 0ULL;
 	int64_t lerr = 0;
 	int pbias = hakios_prime_bias_get != NULL ? hakios_prime_bias_get() : 0;
 	uint64_t pmask = hakios_prime_cpu_mask != NULL ? hakios_prime_cpu_mask() : 0ULL;
@@ -1543,13 +1557,13 @@ sysctl_nx789j_cpu_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	int len = snprintf(buf, sizeof(buf),
 	    "gov=%u profile=%d perf_khz=%u/%u busy0=%u%% prime_khz=%u/%u busy1=%u%% "
 	    "gpu_mhz=%u/%u gbusy=%u%% soc_dc=%d gpu_dc=%d hot_s=%u ddr_ib=%#x "
-	    "psci_c4=%llu cl5=%llu perr=%llu(%lld) pbias=%d pmask=%#llx p2p=%llu p2e=%llu pmig=%llu twake=%llu",
+	    "psci_c4=%llu cl5=%llu perr=%llu(%lld) wfiskip=%llu pbias=%d pmask=%#llx p2p=%llu p2e=%llu pmig=%llu twake=%llu",
 	    g_gov_running ? 1u : 0u, g_cpu_profile,
 	    g_stat_perf_khz, g_stat_perf_cap_khz, g_stat_perf_busy,
 	    g_stat_prime_khz, g_stat_prime_cap_khz, g_stat_prime_busy,
 	    g_stat_gpu_mhz, g_stat_gpu_cap_mhz, g_stat_gpu_busy,
 	    (int)g_soc_temp_dc, (int)g_gpu_temp_dc, hot_where, g_stat_ddr_ib,
-	    c4, cl5, perr, lerr, pbias, (unsigned long long)pmask,
+	    c4, cl5, perr, lerr, (unsigned long long)wfi_skips, pbias, (unsigned long long)pmask,
 	    (unsigned long long)p2p, (unsigned long long)p2e, (unsigned long long)pmig,
 	    (unsigned long long)__atomic_load_n(&g_stat_touch_wakes, __ATOMIC_RELAXED));
 	if (len < 0) {

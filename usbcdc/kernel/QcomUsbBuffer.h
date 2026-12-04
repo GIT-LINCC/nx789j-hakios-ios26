@@ -12,6 +12,7 @@
 #define SOC_USB_LOG_BUFFER_BYTES (4u * 1024u * 1024u)
 #define SOC_USB_LOG_WRITE_BUDGET 16384u
 #define SOC_USB_LOG_DRAIN_BUDGET 4096u
+#define SOC_USB_BUF_SPIN_LIMIT   4096u
 struct soc_usb_buffer {
     uint8_t *data;
     size_t capacity, head, tail, used, high_water;
@@ -20,13 +21,31 @@ struct soc_usb_buffer {
 };
 typedef size_t (*soc_usb_buffer_sink)(void *, const void *, size_t);
 
+/* ---- Pure Wave-5 TTAS bounded spin acquisition (host-testable, deadlock-free, FP_ARITH=0) ---- */
+static inline int soc_usb_buffer_try_acquire(struct soc_usb_buffer *b, unsigned int max_spins)
+{
+    unsigned int i;
+    for (i = 0; i <= max_spins; i++) {
+        if (__atomic_load_n(&b->busy, __ATOMIC_RELAXED) == 0u &&
+            !__atomic_exchange_n(&b->busy, 1u, __ATOMIC_ACQUIRE))
+            return 1;
+#if defined(__aarch64__)
+        __asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+        __asm__ volatile("pause" ::: "memory");
+#endif
+    }
+    return 0;
+}
+/* ---- End Wave-5 TTAS bounded spin acquisition ---- */
+
 static inline size_t soc_usb_buffer_write(struct soc_usb_buffer *b,
                                           const void *bytes, size_t count)
 {
     const uint8_t *p = bytes;
     size_t n, i;
     if (!bytes || !count) return 0;
-    if (__atomic_exchange_n(&b->busy, 1u, __ATOMIC_ACQUIRE)) {
+    if (!soc_usb_buffer_try_acquire(b, SOC_USB_BUF_SPIN_LIMIT)) {
         __atomic_fetch_add(&b->contended, count, __ATOMIC_RELAXED);
         return 0;
     }
@@ -53,7 +72,7 @@ static inline size_t soc_usb_buffer_drain(struct soc_usb_buffer *b,
                                           size_t budget)
 {
     size_t n, accepted;
-    if (__atomic_exchange_n(&b->busy, 1u, __ATOMIC_ACQUIRE)) return 0;
+    if (!soc_usb_buffer_try_acquire(b, SOC_USB_BUF_SPIN_LIMIT)) return 0;
     n = b->used;
     if (n > budget) n = budget;
     if (n > SOC_USB_LOG_DRAIN_BUDGET) n = SOC_USB_LOG_DRAIN_BUDGET;

@@ -173,7 +173,7 @@ RE_FB_HIST = re.compile(
     r"MiniIOMobileFramebuffer:\s*from one frame to the next:\s*"
     r"(\d+)\s+times under 10 ms,\s*(\d+)\s+under 18,\s*(\d+)\s+under 26,\s*"
     r"(\d+)\s+under 35,\s*(\d+)\s+longer\s+\(the longest\s+(\d+)\s+ms\);\s*"
-    r"half under\s+(\d+)\s+ms,\s*95 in 100 under\s+(\d+)\s+ms;\s*(\d+)\s+pauses"
+    r"half under\s+(\d+)\s+ms,\s*95 in 100 under\s+(\d+)\s+ms;\s*(\d+)\s+p(?:auses?)?"
 )
 RE_FB_COPY = re.compile(r"MiniIOMobileFramebuffer:\s*(\d+)\s+frames shown from the display's buffers,\s*(\d+)\s+us a copy")
 RE_DCPU = re.compile(
@@ -519,6 +519,7 @@ def analyze_com6_log(log_path: Path, window_ms: float = 200.0, fallback_lines: i
         "redwood26_touch_logs": sum(1 for _, _, b in parsed if "redwood26: input:" in b),
         "rmtfs_writes": sum(1 for _, _, b in parsed if "rmtfs[EFS-RAM]: WRITE" in b),
         "memorystatus_events": sum(1 for _, _, b in parsed if "memorystatus:" in b),
+        "qcom_usb_loss_events": sum(1 for _, _, b in parsed if "QCOM USB LOSS" in b),
         "dcpu_384mhz_busy100": sum(
             1 for _, _, b in parsed
             if (m := RE_DCPU.search(b)) and int(m.group(1)) <= 960000 and int(m.group(4)) >= 80
@@ -815,6 +816,8 @@ def run_live_session(args: argparse.Namespace) -> int:
 
             if args.profile is not None:
                 _hot_sysctl(client, "hw.nx789j_cpu_profile", str(args.profile))
+            if args.fan_auto is not None:
+                _hot_sysctl(client, "hw.nx789j_fan_auto", str(args.fan_auto))
 
             snapshots.append({
                 "phase": "before",
@@ -896,7 +899,7 @@ def run_dry_run_self_test() -> int:
         "[+15.150s] MiniIOMobileFramebuffer: 420 frames in 5004 ms (84 a second), 1850 us each in the driver, after 0 us waiting for the GPU and, 0 of them, 0 us for the next refresh",
         "[+15.160s] MiniIOMobileFramebuffer: from one frame to the next: 360 times under 10 ms, 40 under 18, 10 under 26, 5 under 35, 5 longer (the longest 76 ms); half under 9 ms, 95 in 100 under 18 ms; 3 pauses",
         "[+15.300s] === SIM_TOUCH_SCENE END name=settings_fling cycle=1 ===",
-        "[+16.100s] MiniIOMobileFramebuffer: from one frame to the next: 100 times under 10 ms, 0 under 18, 0 under 26, 0 under 35, 0 longer (the longest 9 ms); half under 8 ms, 95 in 100 under 10 ms; 0 pauses",
+        "[+16.100s] MiniIOMobileFramebuffer: from one frame to the next: 100 times under 10 ms, 0 under 18, 0 under 26, 0 under 35, 0 longer (the longest 9 ms); half under 8 ms, 95 in 100 under 10 ms; 0 pausredwood26: input: UP finger 0",
     ]) + "\n"
 
     synth_after = "\n".join([
@@ -935,8 +938,8 @@ def run_dry_run_self_test() -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(description="NX789J Automated Simulated Daily Touch & Frame-Drop Attribution Suite")
     mode = ap.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--dry-run", action="store_true", help="100% offline self-test (zero hardware access)")
-    mode.add_argument("--analyze-log", type=str, help="100% offline forensic analysis of a COM6 log")
+    mode.add_argument("--dry-run", action="store_true", help="100%% offline self-test (zero hardware access)")
+    mode.add_argument("--analyze-log", type=str, help="100%% offline forensic analysis of a COM6 log")
     mode.add_argument("--live", action="store_true", help="Run real-device automated touch stress (requires lock)")
     ap.add_argument("--com6", type=str, default=None, help="COM6 console port (live mode)")
     ap.add_argument("--hotd-port", type=str, default=None, help="COM7 hotd port (live mode)")
@@ -945,6 +948,7 @@ def main() -> int:
     ap.add_argument("--pre-drain-s", type=float, default=1.5, help="Seconds to drain stale COM6 backlog before Scene 1 (default 1.5)")
     ap.add_argument("--post-scene-wait", type=float, default=2.0, help="Post-scene flush wait in seconds (default 2.0)")
     ap.add_argument("--profile", type=int, choices=(0, 1, 2), default=None, help="Optional hw.nx789j_cpu_profile")
+    ap.add_argument("--fan-auto", type=int, choices=(0, 1, 2), default=None, help="Optional hw.nx789j_fan_auto (0=off, 1=quiet, 2=perf)")
     ap.add_argument("--window-ms", type=float, default=200.0, help="Exact +-ms attribution window for timestamped logs")
     ap.add_argument("--out-dir", type=str, default=None, help="Output directory for JSON/Markdown reports")
     ap.add_argument("--compare", type=str, default=None, help="Baseline daily_touch_report.json for A/B diff")
