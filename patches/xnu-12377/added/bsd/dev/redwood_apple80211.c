@@ -61,11 +61,19 @@ type_name(int32_t type)
 		{ 25, "HOST_AP_MODE" }, { 26, "AP_MODE" }, { 27, "SUPPORTED_CHANNELS" }, { 28, "LOCALE" }, { 29, "DEAUTH" },
 		{ 30, "COUNTERMEASURES" }, { 32, "RATE_SET" }, { 42, "STATION_LIST" }, { 43, "DRIVER_VERSION" },
 		{ 44, "HARDWARE_VERSION" }, { 46, "RSN_IE" }, { 47, "BACKGROUND_SCAN" }, { 48, "AP_IE_LIST" }, { 49, "STATS" },
-		{ 50, "ASSOCIATION_STATUS" }, { 51, "COUNTRY_CODE" }, { 54, "RADIO_INFO" }, { 57, "MCS" }, { 66, "MCS_INDEX_SET" },
-		{ 79, "STA_STATS" }, { 80, "ROAM_THRESH" }, { 85, "IE" }, { 86, "SCAN_REQ_MULTIPLE" }, { 87, "BTCOEX_MODE" },
-		{ 90, "SCANCACHE_CLEAR" }, { 94, "VIRTUAL_IF_CREATE" }, { 95, "VIRTUAL_IF_DELETE" }, { 103, "CURRENT_NETWORK" },
-		{ 106, "RSSI_BOUNDS" }, { 107, "ROAM" }, { 207, "CHANNELS_INFO" }, { 254, "HW_SUPPORTED_CHANNELS" },
-		{ 382, "ABORT_SCAN" }, { 564, "EVENT_FILTER" },
+		{ 50, "ASSOCIATION_STATUS" }, { 51, "COUNTRY_CODE" }, { 54, "RADIO_INFO" }, { 55, "WOW_PARAMETERS" },
+		{ 57, "MCS" }, { 66, "MCS_INDEX_SET" }, { 70, "WOW_ENABLED" }, { 79, "STA_STATS" }, { 80, "ROAM_THRESH" },
+		{ 85, "IE" }, { 86, "SCAN_REQ_MULTIPLE" }, { 87, "BTCOEX_MODE" }, { 90, "SCANCACHE_CLEAR" },
+		{ 94, "VIRTUAL_IF_CREATE" }, { 95, "VIRTUAL_IF_DELETE" }, { 96, "VIRTUAL_IF_ROLE" },
+		{ 97, "VIRTUAL_IF_PARENT" }, { 103, "CURRENT_NETWORK" }, { 106, "RSSI_BOUNDS" }, { 107, "ROAM" },
+		{ 115, "POWER_DEBUG_INFO" }, { 207, "CHANNELS_INFO" }, { 254, "HW_SUPPORTED_CHANNELS" },
+		{ 353, "NSS" }, { 382, "ABORT_SCAN" }, { 397, "RX_RATE" }, { 423, "COUNTRY_BAND_SUPPORT" },
+		{ 470, "DHCP_RENEWAL_DATA" }, { 471, "MOVING_NETWORK" }, { 473, "MIMO_CONFIG" },
+		{ 481, "HEARTBEAT" }, { 482, "INTERFACE_SETTING" }, { 483, "EXTERNAL_POWER_STATE" },
+		{ 485, "APP_STATE" }, { 487, "DPS_SYMPTOMS_INPUT" }, { 511, "TRIGGER_DISCONNECT" },
+		{ 512, "INFRA_ENUMERATED" }, { 531, "ROAM_PARAMS" }, { 552, "DEVICE_TYPE_IN_DHCP_ALLOW" },
+		{ 560, "PROTOCOL_CLEANUP_COMPLETE" }, { 563, "CONNECTION_ID" }, { 564, "EVENT_FILTER" },
+		{ 571, "DEVICE_ORIENTATION" }, { 572, "ACCESSORY_STATE" }, { 582, "REAL_TIME_3PARTY_APP" },
 	};
 
 	for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
@@ -349,6 +357,55 @@ static int join_security = REDWOOD_STA_OPEN;    /* security of the last requeste
 static uint32_t join_auth_lower = 1;            /* auth_lower of last ASSOCIATE (1 = open system) */
 static uint32_t join_auth_upper = 0;            /* auth_upper of last ASSOCIATE (8 = WPA2-PSK, 0 = open) */
 static bool join_modern = true;                 /* true when the caller used iOS 26's >=656 B ASSOCIATE layout */
+static uint16_t last_deauth_reason = 8;         /* IEEE 802.11 reason: 0=joined, 4=inactivity/lost, 8=leaving BSS */
+static uint32_t protocol_cleanup_count;         /* SET 560 (PROTOCOL_CLEANUP_COMPLETE) counter from configd */
+static uint32_t protocol_cleanup_last;
+static uint8_t dhcp_renewal_offload;            /* SET 470 (DHCP_RENEWAL_DATA) 1-byte CFBoolean */
+static uint8_t interface_setting;               /* SET 482 (INTERFACE_SETTING) 1-byte CFBoolean */
+static uint8_t trigger_disconnect_cfg;          /* SET 511 (TRIGGER_DISCONNECT) 1-byte CFBoolean firmware threshold flag */
+
+/* ---- Pure Apple80211 helpers (host-testable, FP_ARITH=0) --------------------------------------------- */
+
+/*
+ * Conservative WCN7851 regulatory-safe active non-DFS fallback channel set returned during early boot
+ * before ath12k finishes cold-boot attach (redwood_sta_channels() == 0). Eliminates pre-attach ENXIO
+ * bursts on HW_SUPPORTED_CHANNELS (254) and CHANNELS_INFO (207); seamlessly superseded by live driver
+ * channels once redwood_sta_attach() completes.
+ */
+static inline unsigned
+apple80211_default_channels(struct redwood_sta_channel *out, unsigned most)
+{
+	static const uint16_t fallback_mhz[] = {
+		2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462,
+		5180, 5200, 5220, 5240,
+		5745, 5765, 5785, 5805, 5825,
+	};
+	unsigned n = 0;
+
+	if (out == NULL) {
+		return 0;
+	}
+	for (unsigned i = 0; i < (unsigned)(sizeof(fallback_mhz) / sizeof(fallback_mhz[0])) && n < most; i++) {
+		out[n].frequency = fallback_mhz[i];
+		out[n].flags = 0;
+		n++;
+	}
+	return n;
+}
+
+static inline uint16_t
+apple80211_link_deauth_reason(int link_status)
+{
+	if (link_status == 1) {
+		return 0;                       /* associated */
+	}
+	if (link_status == 0) {
+		return 8;                       /* IEEE 802.11 DEAUTH_LEAVING (voluntary) */
+	}
+	return 4;                               /* IEEE 802.11 DISASSOC_DUE_TO_INACTIVITY (involuntary loss) */
+}
+
+/* ---- End pure Apple80211 helpers --------------------------------------------------------------------- */
 
 /* ---- channels ---------------------------------------------------------------------------------------- */
 
@@ -520,14 +577,17 @@ get(struct apple80211req *request)
 		return answer_value(request, 1);
 	case 5:                                 /* POWERSAVE: off */
 	case 18:                                /* INT_MIT: off */
-	case 55:                                /* WOW / BT_COEX scalar query */
-	case 96:                                /* GUARD_INTERVAL */
-	case 353:                               /* iOS 26 scalar query (0x161) */
-	case 397:                               /* iOS 26 scalar query (0x18d) */
-	case 423:                               /* iOS 26 scalar query (0x1a7) */
-	case 552:                               /* iOS 26 scalar query (0x228) */
-	case 563:                               /* iOS 26 4-byte configd query (0x233) */
+	case 55:                                /* WOW_PARAMETERS scalar query */
+	case 70:                                /* WOW_ENABLED: off (host-driven wake/reconnect) */
+	case 96:                                /* VIRTUAL_IF_ROLE: 0 = primary non-virtual interface */
+	case 353:                               /* NSS (0x161) */
+	case 397:                               /* RX_RATE (0x18d) */
+	case 423:                               /* COUNTRY_BAND_SUPPORT (0x1a7) */
+	case 552:                               /* DEVICE_TYPE_IN_DHCP_ALLOW (0x228) */
+	case 563:                               /* CONNECTION_ID (0x233, 4-byte configd query) */
 		return answer_value(request, 0);
+	case 97:                                /* VIRTUAL_IF_PARENT: intentionally unsupported on primary en0 */
+		return EOPNOTSUPP;
 	case 115: {                             /* POWER_DEBUG_INFO (2152 B = 0x868 in 23G90) */
 		uint8_t *pinfo = kalloc_data(2152, Z_WAITOK | Z_ZERO);
 
@@ -562,6 +622,9 @@ get(struct apple80211req *request)
 		struct redwood_sta_channel channels[96];
 		unsigned count = redwood_sta_channels(channels, 96);
 
+		if (count == 0) {
+			count = apple80211_default_channels(channels, 96);
+		}
 		if (count == 0 || (answer = kalloc_data(sizeof(*answer), Z_WAITOK | Z_ZERO)) == NULL) {
 			return count == 0 ? ENXIO : ENOMEM;
 		}
@@ -579,6 +642,9 @@ get(struct apple80211req *request)
 		struct redwood_sta_channel channels[96];
 		unsigned count = redwood_sta_channels(channels, 96);
 
+		if (count == 0) {
+			count = apple80211_default_channels(channels, 96);
+		}
 		if (count == 0 || (answer = kalloc_data(sizeof(*answer), Z_WAITOK | Z_ZERO)) == NULL) {
 			return count == 0 ? ENXIO : ENOMEM;
 		}
@@ -680,13 +746,20 @@ get(struct apple80211req *request)
 	case 57:                                /* MCS */
 		error = state->phase != REDWOOD_STA_JOINED ? ENXIO : answer_value(request, 7);
 		break;
-	case 29: {                              /* DEAUTH: why the last association ended (8 = leaving BSS when idle) */
+	case 29: {                              /* DEAUTH: why the last association ended (4 = lost/inactivity, 8 = leaving BSS) */
+		uint16_t reason = 0;
 		struct {
 			uint32_t version;
 			uint16_t reason;
 			uint8_t address[6];
-		} deauth = { .version = 1, .reason = state->phase == REDWOOD_STA_JOINED ? 0 : 8 };
+		} deauth = { .version = 1 };
 
+		if (state->phase != REDWOOD_STA_JOINED) {
+			lck_mtx_lock(&apple80211_lock);
+			reason = last_deauth_reason != 0 ? last_deauth_reason : 8;
+			lck_mtx_unlock(&apple80211_lock);
+		}
+		deauth.reason = reason;
 		error = give(request, &deauth, sizeof(deauth));
 		break;
 	}
@@ -1121,6 +1194,52 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 		}
 		return 0;
 	}
+	case 90:                                /* SCANCACHE_CLEAR: reset per-PID scan cursors */
+		lck_mtx_lock(&apple80211_lock);
+		result_reset_all_locked();
+		lck_mtx_unlock(&apple80211_lock);
+		return 0;
+	case 470:                               /* DHCP_RENEWAL_DATA (1-byte CFBoolean WoW offload toggle) */
+	case 482:                               /* INTERFACE_SETTING (1-byte CFBoolean state toggle) */
+	case 511: {                             /* TRIGGER_DISCONNECT (1-byte CFBoolean firmware threshold config, NOT disconnect) */
+		uint8_t flag = request->req_val != 0 ? 1u : 0u;
+		int error;
+
+		if (request->req_data != USER_ADDR_NULL && request->req_len >= sizeof(flag)) {
+			if ((error = copyin(request->req_data, &flag, sizeof(flag))) != 0) {
+				return error;
+			}
+			flag = flag != 0 ? 1u : 0u;
+		}
+		lck_mtx_lock(&apple80211_lock);
+		if (request->req_type == 470) {
+			dhcp_renewal_offload = flag;
+		} else if (request->req_type == 482) {
+			interface_setting = flag;
+		} else {
+			trigger_disconnect_cfg = flag;
+		}
+		lck_mtx_unlock(&apple80211_lock);
+		snprintf(said, said_size, " (flag=%u)", flag);
+		return 0;
+	}
+	case 560: {                             /* PROTOCOL_CLEANUP_COMPLETE (4-byte uint32_t from configd after IP teardown) */
+		uint32_t val = (uint32_t)request->req_val;
+		uint32_t count;
+		int error;
+
+		if (request->req_data != USER_ADDR_NULL && request->req_len >= sizeof(val)) {
+			if ((error = copyin(request->req_data, &val, sizeof(val))) != 0) {
+				return error;
+			}
+		}
+		lck_mtx_lock(&apple80211_lock);
+		protocol_cleanup_last = val;
+		count = ++protocol_cleanup_count;
+		lck_mtx_unlock(&apple80211_lock);
+		snprintf(said, said_size, " (cleanup=%u #%u)", val, count);
+		return 0;
+	}
 	case 2:                                 /* AUTH_TYPE */
 	case 3:                                 /* CIPHER_KEY */
 	case 5:                                 /* POWERSAVE */
@@ -1128,16 +1247,15 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 	case 28:                                /* LOCALE */
 	case 51:                                /* COUNTRY_CODE */
 	case 87:                                /* BTCOEX_MODE */
-	case 90:                                /* SCANCACHE_CLEAR */
 	case 382:                               /* ABORT_SCAN */
-	case 471:
-	case 473:
-	case 481:
-	case 483:
-	case 485:
-	case 487:
-	case 512:
-	case 531:
+	case 471:                               /* MOVING_NETWORK */
+	case 473:                               /* MIMO_CONFIG */
+	case 481:                               /* HEARTBEAT */
+	case 483:                               /* EXTERNAL_POWER_STATE */
+	case 485:                               /* APP_STATE */
+	case 487:                               /* DPS_SYMPTOMS_INPUT */
+	case 512:                               /* INFRA_ENUMERATED */
+	case 531:                               /* ROAM_PARAMS */
 	case 539:
 	case 542:
 	case 543:
@@ -1146,8 +1264,9 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 	case 546:
 	case 547:
 	case 548:
-	case 572:
-	case 582:
+	case 571:                               /* DEVICE_ORIENTATION (__setDeviceOrientation) */
+	case 572:                               /* ACCESSORY_STATE */
+	case 582:                               /* REAL_TIME_3PARTY_APP */
 		return 0;
 	default:
 		return EOPNOTSUPP;
@@ -1294,6 +1413,12 @@ redwood_apple80211_event(enum redwood_sta_event event, int status)
 			}
 			kfree_data(state, sizeof(*state));
 		}
+		lck_mtx_lock(&apple80211_lock);
+		last_deauth_reason = apple80211_link_deauth_reason(status);
+		if (status != 1) {
+			last_lqm_ns = 0;
+		}
+		lck_mtx_unlock(&apple80211_lock);
 		if (status == 1) {
 			post(EVENT_SSID_CHANGED, &ssid, sizeof(ssid));
 			post(EVENT_BSSID_CHANGED, &bssid, sizeof(bssid));

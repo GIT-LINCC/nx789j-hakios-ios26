@@ -234,6 +234,8 @@ hakios_dada_wlan_early(void)
 
 static volatile int ev_scan_done, ev_unsolicited_scan, ev_join_done, ev_join_result;
 static volatile uint64_t last_air_scan_ms, link_up_ms;
+static bool disconnecting_expected;
+static volatile uint32_t disconnect_count, link_loss_count;
 
 static uint64_t
 cont_ms(void)
@@ -272,9 +274,15 @@ ev_join(int result)
 static void
 ev_lost(int reason)
 {
-	say("the network is lost (%d)\n", reason);
 	link_up_ms = 0;
+	last_air_scan_ms = 0;           /* force fresh air scan on immediate reconnect after drop */
 	redwood_net_link_state(false);
+	if (__atomic_load_n(&disconnecting_expected, __ATOMIC_ACQUIRE)) {
+		say("disconnect confirmed (%d)\n", reason);
+		return;
+	}
+	link_loss_count++;
+	say("the network is lost (%d, losses=%u)\n", reason, link_loss_count);
 	redwood_sta_lost(ECONNRESET);
 }
 
@@ -308,13 +316,44 @@ wait_flag(volatile int *flag, uint32_t most)
 	return *flag != 0;
 }
 
+/* Drain any active/in-progress association cleanly to IDLE so subsequent scans/rejoins never stall. */
+static void
+sta_drain_disconnect(const char *why)
+{
+	struct nw_wifi_status cur;
+
+	link_up_ms = 0;
+	last_air_scan_ms = 0;
+	redwood_net_link_state(false);
+	if (nw_wifi_disconnect == NULL) {
+		return;
+	}
+	__atomic_store_n(&disconnecting_expected, true, __ATOMIC_RELEASE);
+	disconnect_count++;
+	nw_wifi_disconnect();
+	if (nw_wifi_status_get != NULL) {
+		bzero(&cur, sizeof(cur));
+		for (unsigned waited = 0; waited < 1500; waited += 20) {
+			nw_wifi_status_get(&cur);
+			if (cur.state < NW_STA_AUTH) {
+				break;
+			}
+			ms(20);
+		}
+		if (cur.state >= NW_STA_AUTH) {
+			say("%s: disconnect drain timed out in state %u\n", why, cur.state);
+		}
+	}
+	__atomic_store_n(&disconnecting_expected, false, __ATOMIC_RELEASE);
+}
+
 static int
 sta_power(bool on)
 {
-	if (!on && nw_wifi_disconnect != NULL) {
-		nw_wifi_disconnect();
-		link_up_ms = 0;
-		redwood_net_link_state(false);
+	if (!on) {
+		sta_drain_disconnect("power off");
+	} else {
+		last_air_scan_ms = 0;   /* ensure fresh scan immediately after radio power-on */
 	}
 	return 0;
 }
@@ -471,19 +510,11 @@ sta_join(const struct redwood_sta_join *what)
 
 	/* Drain any previous association before starting a new explicit join (WifiNet.cpp: switching network / retry). */
 	if (nw_wifi_status_get != NULL && nw_wifi_disconnect != NULL) {
+		bzero(&cur, sizeof(cur));
 		nw_wifi_status_get(&cur);
 		if (cur.state >= NW_STA_AUTH) {
 			say("switching network: draining previous state %u\n", cur.state);
-			link_up_ms = 0;
-			redwood_net_link_state(false);
-			nw_wifi_disconnect();
-			for (unsigned waited = 0; waited < 1500; waited += 20) {
-				ms(20);
-				nw_wifi_status_get(&cur);
-				if (cur.state < NW_STA_AUTH) {
-					break;
-				}
-			}
+			sta_drain_disconnect("switching network");
 		}
 	}
 
@@ -509,6 +540,8 @@ sta_join(const struct redwood_sta_join *what)
 	}
 	bzero(pass, sizeof(pass));
 	if (!wait_flag(&ev_join_done, 30000)) {
+		say("join timed out after 30 s: draining wedged state\n");
+		sta_drain_disconnect("join timeout");
 		return ETIMEDOUT;
 	}
 	say("join finished: result=%d\n", ev_join_result);
@@ -535,11 +568,7 @@ sta_join(const struct redwood_sta_join *what)
 static int
 sta_leave(void)
 {
-	link_up_ms = 0;
-	if (nw_wifi_disconnect != NULL) {
-		nw_wifi_disconnect();
-	}
-	redwood_net_link_state(false);
+	sta_drain_disconnect("leave");
 	return 0;
 }
 
