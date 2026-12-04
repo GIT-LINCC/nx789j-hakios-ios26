@@ -272,6 +272,17 @@ void     cam3ad_ipehwl_encode_ica_matrix(const float h3x3[9], uint32_t out_f24[9
 uint32_t cam3ad_ipehwl_compute_tf241_blend_q8(cam3ad_ipe_mode_t mode, uint32_t frame_idx,
     uint32_t total_frames, float gain);
 
+/*
+ * Phase N4 silicon-verified Titan 980 IPE680 TF241 7-pass recursive accumulation registers
+ * (captured from RedMagic 10 Pro phaseA_mfnr_r0 p187..p207: 1/2 -> 1/3 -> 1/4 -> 1/5 saturation):
+ *   - 0x0588c accum_cnt: 3, 5, 7, 9, 9, 9, 9
+ *   - 0x059b0 res_alpha: 0xb300b300, 0x6b006b00, 0x24002400, 0, ...
+ *   - 0x059bc blend_q8 : 0x82 (1/2), 0x56 (1/3), 0x41 (1/4), 0x34 (1/5 sat)
+ *   - 0x05a18 eff_q7   : 0x0080 (1.0), 0x0102 (2.0), 0x0180 (3.0), 0x0203 (4.0)
+ */
+void     cam3ad_ipehwl_tf241_stock_regs(uint32_t frame_idx, uint32_t *accum_cnt_out,
+    uint32_t *res_alpha_out, uint32_t *blend_q8_out, uint32_t *eff_q7_out);
+
 /* Bind default cam3ad_ipehwl_csl_ops_t straight onto cam3ad_csl_shim.h functions. */
 void     cam3ad_ipehwl_bind_csl_shim_ops(cam3ad_ipehwl_csl_ops_t *ops);
 

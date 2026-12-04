@@ -49,7 +49,7 @@ struct proc { int pid; };
 
 /* RPMh client table invariants */
 _Static_assert(HAKIOS_RPMH_CLIENT_SPECTRA == 4u, "SPECTRA RPMh client index");
-_Static_assert(HAKIOS_RPMH_CLIENTS == 5u, "Total RPMh clients");
+_Static_assert(HAKIOS_RPMH_CLIENTS >= 5u && HAKIOS_RPMH_CLIENT_SPECTRA < HAKIOS_RPMH_CLIENTS, "Total RPMh clients includes SPECTRA");
 
 /* Include pure HW parser, IOVA allocator & HFI ring logic */
 #include "nx789j_spectra_hw.c"

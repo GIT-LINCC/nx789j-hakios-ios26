@@ -63,6 +63,22 @@
 #define SPG3_MAX_LTM_TARGETS        32u
 #define SPG4_MAX_LTM_TARGETS        128u
 
+/* Phase N4: Titan 980 IPE680 silicon-verified ANR142 & ASF352 dynamic Chromatix targets */
+#define SPG3_IPE_REG_ANR_P0_SCALE   0x00004a48u /* ANR142 Pass 0 Bin 16 noise scale peak (213..384 = 0xd5..0x180) */
+#define SPG3_IPE_DMI_ASF_GAIN       0x01011c08u /* ASF352 DMI word0: (pos_u8<<24)|(neg_u8<<16)|0xff00 */
+#define SPG_NR_TARGET_ANR_P0_SCALE  1u
+#define SPG_NR_TARGET_ASF_GAIN_W0   2u
+#define SPG3_MAX_NR_TARGETS         16u
+#define SPG4_MAX_NR_TARGETS         64u
+
+/* Phase N4: OV50E40 Mode 9 2-Exposure Staggered HDR (SHDR / DOL-HDR) hardware constants */
+#define OV50E40_SHDR_MODE9_W        4096u
+#define OV50E40_SHDR_MODE9_H        2304u
+#define OV50E40_SHDR_MODE9_FLL      3124u /* 0x0c34 @ 30.01 fps, llp=800 */
+#define OV50E40_SHDR_LINE_BUF_OH    74u   /* 0x48 + 2 hardware staggered line-buffer overhead */
+#define OV50E40_SHDR_MAX_REGS       24u
+#define SPG4_STOCK_ISO_TIERS        11u   /* T0 (100) .. T10 (25600) from com.zte.tuned.zte_ov50e40_aston.bin */
+
 /* ---- Phase A Multi-Frame Hardware MFNR (SPG4 / SP4Z) --------------------------------------- */
 #define SPG4_MAGIC                  0x34475053u /* "SPG4" */
 #define SP4Z_MAGIC                  0x5a345053u /* "SP4Z" zlib-compressed SPG4 */
@@ -171,6 +187,14 @@ struct spg_ltm_target {
 	uint32_t length;
 };
 
+struct spg_nr_target {
+	uint32_t stage_idx; /* 0/1 for SPG3; 0..12 for SPG4 */
+	uint32_t kind;      /* SPG_NR_TARGET_ANR_P0_SCALE or SPG_NR_TARGET_ASF_GAIN_W0 */
+	uint32_t buf_id;
+	uint32_t dst_offset;
+	uint32_t base_val;
+};
+
 struct spg3_parsed {
 	const struct spg3_header         *hdr;
 	const struct spg3_stage_desc     *stages;
@@ -186,6 +210,8 @@ struct spg3_parsed {
 	int                               nv12_out_buf;
 	uint32_t                          num_ltm_targets;
 	struct spg_ltm_target             ltm_targets[SPG3_MAX_LTM_TARGETS];
+	uint32_t                          num_nr_targets;
+	struct spg_nr_target              nr_targets[SPG3_MAX_NR_TARGETS];
 };
 
 struct spg3_3a_params {
@@ -302,6 +328,8 @@ struct spg4_parsed {
 	size_t                                blob_size;
 	uint32_t                              num_ltm_targets;
 	struct spg_ltm_target                 ltm_targets[SPG4_MAX_LTM_TARGETS];
+	uint32_t                              num_nr_targets;
+	struct spg_nr_target                  nr_targets[SPG4_MAX_NR_TARGETS];
 };
 
 /* Exact Titan 980 silicon LTM203 PWL validators (disassembled libhwliqinterface2.so @0x24dc50..0x24deb8) */
@@ -388,7 +416,95 @@ void spg3_copy_nv21_to_nv12_zoom_crop(const uint8_t *src_nv21, uint32_t src_w, u
     uint8_t *dst_y, size_t dst_y_stride, uint8_t *dst_uv, size_t dst_uv_stride,
     uint32_t dst_w, uint32_t dst_h, bool video_range, float zoom);
 
+/* ---- Phase N4: OV50E40 2-Exp SHDR + Zero-Halo Bayer Dual-Exposure Fusion + 11-Tier ANR/TF/ASF ---- */
+struct ov50e40_shdr_exp_plan {
+	uint32_t fll;               /* 0x3840/380e/380f (24-bit VTS with FLL anti-tearing guard) */
+	uint32_t long_lines;        /* 0x3500..02 (even-aligned) */
+	uint32_t short_lines;       /* 0x3540..42 (even-aligned, <= FLL - H - 74) */
+	uint16_t long_gain_reg;     /* 0x3508/09 (6-band quantized Q8 0x0100..0x3fc0, & 0xfe) */
+	uint16_t short_gain_reg;    /* 0x3548/49 (6-band quantized Q8 0x0100..0x3fc0, & 0xfe) */
+	uint16_t long_dgain_reg;    /* 0x350a..0c (14-bit Q10, 0x0400 = 1.0x) */
+	uint16_t short_dgain_reg;   /* 0x354a..4c (14-bit Q10, 0x0400 = 1.0x) */
+	uint8_t  dcg_r3506;         /* 0x3506: >=4.0x -> 0xfb, else 0xf9 */
+	bool     fll_guard_applied;
+	float    effective_ratio;   /* Achieved (long_lines * long_gain) / (short_lines * short_gain) */
+};
+
+struct ov50e40_shdr_reg_write {
+	uint16_t reg;
+	uint8_t  val;
+	uint8_t  pad;
+};
+
+struct spg4_hdr_fuse_stats {
+	uint64_t total_quads;
+	uint64_t pure_long_quads;
+	uint64_t blended_quads;
+	uint64_t pure_short_quads;
+	uint64_t ghost_rejected_quads;
+	float    max_hdr_linear;
+	float    used_ratio;
+};
+
+/* Stock RedMagic 10 Pro com.zte.tuned.zte_ov50e40_aston.bin 11-tier ANR142/TF241/ASF352 continuous profile */
+struct spg4_nr_asf_profile {
+	float    eff_iso;
+	float    eff_gain;
+	float    drc_gain;
+	bool     is_mfnr;
+	uint16_t anr_p0_scale_end;     /* Pass 0 +0x140 == Titan 980 reg 0x04a48 (213..384) */
+	uint8_t  anr_p0_radial_th;     /* Pass 0 +0x0a0 (10..25) */
+	uint8_t  anr_p0_edge_th;       /* Pass 0 +0x0ac (6..13) */
+	uint8_t  anr_p0_dark_wt;       /* Pass 0 +0x658 (64..90 single / 64..76 MFNR) */
+	uint8_t  anr_p1_luma_th;       /* Pass 1 +0x3c4 (3..22 single / 1..12 MFNR) */
+	uint8_t  anr_p1_chroma_th;     /* Pass 1 +0x50c (3..22 strong chroma NR) */
+	uint8_t  anr_p2_luma_th;       /* Pass 2 +0x3c4 (2..9 single / 0..6 MFNR) */
+	uint8_t  anr_p2_chroma_th;     /* Pass 2 +0x50c (2..12) */
+	uint16_t tf_mfnr_p0_luma_sad;  /* tf24_ipe_v2 0x23b Pass 0 +0x008 (68..522) */
+	uint16_t tf_mfnr_p0_chroma_sad;/* tf24_ipe_v2 0x23b Pass 0 +0x074 (15..82) */
+	uint16_t tf_mfnr_p1_luma_sad;  /* tf24_ipe_v2 0x23b Pass 1 +0x008 (24..288) */
+	uint16_t tf_mfnr_p2_luma_sad;  /* tf24_ipe_v2 0x23b Pass 2 +0x008 (26..220) */
+	uint16_t tf_ghost_lo;          /* tf24_ipe_v2 0x23b +0x39c (56..393) */
+	uint16_t tf_ghost_hi;          /* tf24_ipe_v2 0x23b +0x3a8 (98..687) */
+	uint16_t tf_prev_luma_th;      /* tf24_ipe_v2 0x06d Pass 0 +0x008 (28..172) */
+	uint16_t tf_prev_chroma_th;    /* tf24_ipe_v2 0x06d Pass 0 +0x074 (9..49) */
+	uint8_t  tf_prev_base_wt;      /* tf24_ipe_v2 0x06d +0x150 (28..192 / 256) */
+	uint8_t  tf_prev_max_decay;    /* tf24_ipe_v2 0x06d +0x154 (114..30 / 256) */
+	float    asf_pos_gain;         /* asf352_ipe_v2 0x27a +0x050 (2.35..1.20, -15% on DRC>=1.65) */
+	float    asf_neg_gain;         /* asf352_ipe_v2 0x27a +0x150 (2.45..1.20, -15% on DRC>=1.65) */
+	float    asf_preview_gain;     /* asf352_ipe_v2 0x06d +0x050 (1.40..1.20) */
+	uint8_t  asf_clamp;            /* +0x354/+0x358: 32 (24 at ISO 800-1600) */
+	uint8_t  asf_coring_pos;       /* +0x790: 0..2 */
+	uint8_t  asf_coring_neg;       /* +0x794 abs: 0..4 */
+	float    asf_dark_atten_start; /* +0x690: 0.40 -> 0.30 -> 0.20 */
+	uint8_t  asf_kernel_class;     /* 0=fine (T0-T1), 1=mid (T2-T8), 2=wide (T9) */
+	uint8_t  asf_dmi_pos_byte;     /* Titan 980 DMI 0x01011c08 byte3 (0x34..0x24) */
+	uint8_t  asf_dmi_neg_byte;     /* Titan 980 DMI 0x01011c08 byte2 (0x37..0x24) */
+};
+
+uint16_t ov50e40_quantize_analog_gain(float gain);
+bool ov50e40_shdr_compute_exposure(uint32_t fll_min, uint32_t active_h, uint32_t prev_long_lines,
+    uint32_t want_long_lines, float want_long_gain, float want_ratio, bool fast_mode,
+    struct ov50e40_shdr_exp_plan *out);
+uint32_t ov50e40_shdr_build_reg_seq(const struct ov50e40_shdr_exp_plan *plan, bool grouphold,
+    struct ov50e40_shdr_reg_write *out_regs, uint32_t max_regs);
+uint8_t spg4_shdr_long_weight_u8(uint32_t norm255);
+bool spg4_bayer_dual_exp_fuse_raw10(const uint8_t *raw_long, const uint8_t *raw_short,
+    uint8_t *raw_out, uint32_t width, uint32_t height, uint32_t stride,
+    uint32_t black, float exp_ratio, struct spg4_hdr_fuse_stats *stats_out);
+void spg4_eval_stock_nr_asf_profile(float eff_iso, float drc_gain, bool is_mfnr,
+    struct spg4_nr_asf_profile *out);
+
 #ifndef CAMERA_ISP_SPECTRA_HOST_TEST
+/*
+ * Phase N4 dual-exposure HDR still render: performs zero-halo Bayer-domain long+short fusion
+ * (Stock shdr10_sw_v2 86%..97% transition + C1 ratio-preserving shoulder compression) and feeds
+ * the recovered MIPI_RAW10 straight into Titan 980 hardware OFE -> IPE680.
+ */
+bool isp_spectra_render_still_hdr_nv12(const struct isp *isp, const struct redwood_camera_frame *f,
+    const uint8_t *raw_long, const uint8_t *raw_short, float exp_ratio,
+    uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride,
+    uint32_t width, uint32_t height, bool video_range, double *spectra_ms_out);
 /*
  * Return true if 5-frame hardware MFNR SPG4 atlas is present and enabled (kill-switch off).
  */

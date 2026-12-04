@@ -284,6 +284,115 @@ spg4_lookup_stage_dmi(const uint8_t *blob, const struct spg4_stage_desc *stages,
 }
 
 static bool
+spg_nr_target_exists(const struct spg_nr_target *arr, uint32_t cnt, uint32_t stage_idx,
+    uint32_t kind, uint32_t buf_id, uint32_t dst_offset)
+{
+	for (uint32_t i = 0u; i < cnt; i++) {
+		if (arr[i].stage_idx == stage_idx && arr[i].kind == kind &&
+		    arr[i].buf_id == buf_id && arr[i].dst_offset == dst_offset) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/*
+ * Bounded Titan 980 CDM stream scanner: finds exact value-word byte offsets of a target MMIO
+ * register inside REG_CONT (op=3) / REG_RANDOM (op=4) commands (verified from libcamxcsl.so:
+ * op=1/2/10/11 DMI, op=3 REG_CONT, op=4 REG_RANDOM, op=5 INDIRECT, op=6 GEN_IRQ, op=7 WAIT,
+ * op=8 CHANGE_BASE, op=9 PERF_CTRL) while safely skipping 0x00000000 alignment padding and
+ * non-CDM metadata headers. Never reads past chunk_len.
+ */
+static void
+spg_scan_cdm_chunk_for_reg(const uint8_t *chunk_data, uint32_t chunk_len,
+    uint32_t stage_idx, uint32_t buf_id, uint32_t dst_base_off,
+    uint32_t target_reg, uint32_t min_val, uint32_t max_val,
+    struct spg_nr_target *out_arr, uint32_t *out_cnt, uint32_t max_targets)
+{
+	if (chunk_data == NULL || chunk_len < 12u || out_arr == NULL || out_cnt == NULL) {
+		return;
+	}
+	uint32_t nwords = chunk_len / 4u;
+	uint32_t wi = 0u;
+	while (wi < nwords && *out_cnt < max_targets) {
+		uint32_t hdr = rd_u32_le(chunk_data + (size_t)wi * 4u);
+		if (hdr == 0u) {
+			wi += 1u; /* skip alignment zero padding between stripes */
+			continue;
+		}
+		uint32_t op = hdr >> 24;
+		if (op == 8u || op == 9u) {
+			wi += 1u;
+		} else if (op == 6u) {
+			wi += 2u;
+		} else if (op == 1u || op == 2u || op == 5u || op == 7u || op == 10u || op == 11u) {
+			wi += 3u;
+		} else if (op == 3u && (hdr & 0x00FF0000u) == 0u) { /* REG_CONT: hdr=(3<<24)|cnt, w1=reg0, w2..=vals */
+			uint32_t cnt = hdr & 0xFFFFu;
+			if (cnt == 0u || cnt > 1024u || wi + 2u + cnt > nwords) {
+				wi += 1u;
+				continue;
+			}
+			uint32_t w1 = rd_u32_le(chunk_data + (size_t)(wi + 1u) * 4u);
+			if ((w1 >> 24) != 0u || (w1 & 3u) != 0u) {
+				wi += 1u;
+				continue;
+			}
+			uint32_t reg0 = w1 & 0x00FFFFFFu;
+			if (target_reg >= reg0 && ((target_reg - reg0) & 3u) == 0u) {
+				uint32_t idx = (target_reg - reg0) >> 2;
+				if (idx < cnt) {
+					uint32_t val = rd_u32_le(chunk_data + (size_t)(wi + 2u + idx) * 4u);
+					uint32_t dst_off = dst_base_off + (wi + 2u + idx) * 4u;
+					if (val >= min_val && val <= max_val &&
+					    !spg_nr_target_exists(out_arr, *out_cnt, stage_idx,
+					        SPG_NR_TARGET_ANR_P0_SCALE, buf_id, dst_off)) {
+						struct spg_nr_target *t = &out_arr[(*out_cnt)++];
+						t->stage_idx = stage_idx;
+						t->kind = SPG_NR_TARGET_ANR_P0_SCALE;
+						t->buf_id = buf_id;
+						t->dst_offset = dst_off;
+						t->base_val = val;
+					}
+				}
+			}
+			wi += 2u + cnt;
+		} else if (op == 4u && (hdr & 0x00FF0000u) == 0u) { /* REG_RANDOM: hdr=(4<<24)|cnt, pairs of (reg, val) */
+			uint32_t cnt = hdr & 0xFFFFu;
+			if (cnt == 0u || cnt > 512u || wi + 1u + cnt * 2u > nwords) {
+				wi += 1u;
+				continue;
+			}
+			uint32_t w1 = rd_u32_le(chunk_data + (size_t)(wi + 1u) * 4u);
+			if ((w1 >> 24) != 0u || (w1 & 3u) != 0u) {
+				wi += 1u;
+				continue;
+			}
+			for (uint32_t k = 0u; k < cnt && *out_cnt < max_targets; k++) {
+				uint32_t roff_raw = rd_u32_le(chunk_data + (size_t)(wi + 1u + k * 2u) * 4u);
+				if ((roff_raw >> 24) == 0u && roff_raw == target_reg) {
+					uint32_t val = rd_u32_le(chunk_data + (size_t)(wi + 2u + k * 2u) * 4u);
+					uint32_t dst_off = dst_base_off + (wi + 2u + k * 2u) * 4u;
+					if (val >= min_val && val <= max_val &&
+					    !spg_nr_target_exists(out_arr, *out_cnt, stage_idx,
+					        SPG_NR_TARGET_ANR_P0_SCALE, buf_id, dst_off)) {
+						struct spg_nr_target *t = &out_arr[(*out_cnt)++];
+						t->stage_idx = stage_idx;
+						t->kind = SPG_NR_TARGET_ANR_P0_SCALE;
+						t->buf_id = buf_id;
+						t->dst_offset = dst_off;
+						t->base_val = val;
+					}
+				}
+			}
+			wi += 1u + cnt * 2u;
+		} else {
+			wi += 1u; /* Skip non-CDM header words (HFI packet header / metadata) */
+		}
+	}
+}
+
+static bool
 range_ok(size_t total, uint64_t off, uint64_t count, uint64_t elem_sz)
 {
 	if (off > (uint64_t)total) {
@@ -496,6 +605,45 @@ spg3_parse_and_validate(const uint8_t *blob, size_t blob_size, struct spg3_parse
 		}
 		if (out->num_ltm_targets > 0u) {
 			captured_ltm = true;
+		}
+	}
+
+	/* Phase N4: capture silicon-verified IPE680 ANR142 (0x04a48) & ASF352 (DMI 0x01011c08 word0) targets */
+	for (uint32_t r = 0u; r < h->num_relocs && out->num_nr_targets < SPG3_MAX_NR_TARGETS; r++) {
+		const struct spg3_reloc_desc *rl = &relocs[r];
+		if (rl->shift8 != 0u || rl->dst_offset < 4u) {
+			continue;
+		}
+		uint32_t w0 = 0u, w2 = 0u;
+		if (!spg3_read_base_u32(blob, bufs, chunks, rl->dst_buf_id, rl->dst_offset - 4u, &w0) ||
+		    !spg3_read_base_u32(blob, bufs, chunks, rl->dst_buf_id, rl->dst_offset + 4u, &w2)) {
+			continue;
+		}
+		uint32_t op = w0 >> 24;
+		if ((op == 1u || op == 2u) && w2 == SPG3_IPE_DMI_ASF_GAIN) {
+			uint32_t first_w = 0u;
+			if (spg3_read_base_u32(blob, bufs, chunks, rl->src_buf_id, rl->src_offset, &first_w) &&
+			    (first_w & 0xFFFFu) == 0xFF00u &&
+			    !spg_nr_target_exists(out->nr_targets, out->num_nr_targets, 1u,
+			        SPG_NR_TARGET_ASF_GAIN_W0, rl->src_buf_id, rl->src_offset)) {
+				struct spg_nr_target *nt = &out->nr_targets[out->num_nr_targets++];
+				nt->stage_idx = 1u;
+				nt->kind = SPG_NR_TARGET_ASF_GAIN_W0;
+				nt->buf_id = rl->src_buf_id;
+				nt->dst_offset = rl->src_offset;
+				nt->base_val = first_w;
+			}
+		}
+	}
+	for (uint32_t b = 0u; b < h->num_bufs && out->num_nr_targets < SPG3_MAX_NR_TARGETS; b++) {
+		if (bufs[b].role != SPG3_ROLE_CMD_STATIC) {
+			continue;
+		}
+		for (uint32_t c = 0u; c < bufs[b].num_chunks && out->num_nr_targets < SPG3_MAX_NR_TARGETS; c++) {
+			const struct spg3_chunk_desc *ch = &chunks[bufs[b].first_chunk + c];
+			spg_scan_cdm_chunk_for_reg(blob + ch->file_offset, ch->length,
+			    1u, b, ch->dst_offset, SPG3_IPE_REG_ANR_P0_SCALE, 0x0080u, 0x0200u,
+			    out->nr_targets, &out->num_nr_targets, SPG3_MAX_NR_TARGETS);
 		}
 	}
 
@@ -1158,6 +1306,46 @@ spg4_parse_and_validate(const uint8_t *blob, size_t blob_size, struct spg4_parse
 					if (found_chunk) break;
 				}
 			}
+		}
+	}
+
+	/* Phase N4: capture silicon-verified IPE680 ANR142 (0x04a48) & ASF352 (DMI 0x01011c08 word0) targets */
+	for (uint32_t s = 0u; s < h->num_stages && out->num_nr_targets < SPG4_MAX_NR_TARGETS; s++) {
+		if (ctxs[stages[s].ctx_id].core_id != 0u) {
+			continue;
+		}
+		const struct spg4_stage_desc *st = &stages[s];
+		for (uint32_t r = 0u; r < st->num_relocs && out->num_nr_targets < SPG4_MAX_NR_TARGETS; r++) {
+			const struct spg4_reloc_desc *rl = &relocs[st->first_reloc + r];
+			if (rl->shift8 != 0u || rl->dst_offset < 4u) {
+				continue;
+			}
+			uint32_t w0 = 0u, w2 = 0u;
+			if (!spg4_read_stage_u32(blob, stages, chunks, s, rl->dst_buf_id, rl->dst_offset - 4u, &w0) ||
+			    !spg4_read_stage_u32(blob, stages, chunks, s, rl->dst_buf_id, rl->dst_offset + 4u, &w2)) {
+				continue;
+			}
+			uint32_t op = w0 >> 24;
+			if ((op == 1u || op == 2u) && w2 == SPG3_IPE_DMI_ASF_GAIN) {
+				uint32_t first_w = 0u;
+				if (spg4_read_stage_u32(blob, stages, chunks, s, rl->src_buf_id, rl->src_offset, &first_w) &&
+				    (first_w & 0xFFFFu) == 0xFF00u &&
+				    !spg_nr_target_exists(out->nr_targets, out->num_nr_targets, s,
+				        SPG_NR_TARGET_ASF_GAIN_W0, rl->src_buf_id, rl->src_offset)) {
+					struct spg_nr_target *nt = &out->nr_targets[out->num_nr_targets++];
+					nt->stage_idx = s;
+					nt->kind = SPG_NR_TARGET_ASF_GAIN_W0;
+					nt->buf_id = rl->src_buf_id;
+					nt->dst_offset = rl->src_offset;
+					nt->base_val = first_w;
+				}
+			}
+		}
+		for (uint32_t c = 0u; c < st->num_chunks && out->num_nr_targets < SPG4_MAX_NR_TARGETS; c++) {
+			const struct spg4_chunk_desc *ch = &chunks[st->first_chunk + c];
+			spg_scan_cdm_chunk_for_reg(blob + ch->file_offset, ch->length,
+			    s, ch->buf_id, ch->dst_offset, SPG3_IPE_REG_ANR_P0_SCALE, 0x0080u, 0x0200u,
+			    out->nr_targets, &out->num_nr_targets, SPG4_MAX_NR_TARGETS);
 		}
 	}
 
@@ -2316,6 +2504,487 @@ spg4_align_burst_frames(const uint8_t *const *raw_frames, uint32_t num_frames,
 	return true;
 }
 
+/* ---- Phase N4: OV50E40 2-Exp SHDR, Zero-Halo Bayer Fusion & 11-Tier Stock ANR/TF/ASF -------- */
+
+uint16_t
+ov50e40_quantize_analog_gain(float gain)
+{
+	/* Exact 6-band piecewise analog gain quantization (com.zte.sensor.ov50e40_aston.so@0x60dc..0x621c):
+	 *   [1,2): step 2; [2,4): 4; [4,8): 8; [8,16): 16; [16,32): 32; [32,63.75]: 64; max 0x3fc0, & 0xfe. */
+	float g = (isfinite(gain) && gain >= 1.0f) ? gain : 1.0f;
+	if (g > 63.75f) g = 63.75f;
+	uint32_t step = 2u;
+	if (g >= 32.0f)      step = 64u;
+	else if (g >= 16.0f) step = 32u;
+	else if (g >= 8.0f)  step = 16u;
+	else if (g >= 4.0f)  step = 8u;
+	else if (g >= 2.0f)  step = 4u;
+	uint32_t raw = (uint32_t)lroundf(g * 256.0f);
+	uint32_t q = (raw / step) * step;
+	if (q < 0x0100u) q = 0x0100u;
+	if (q > 0x3fc0u) q = 0x3fc0u;
+	return (uint16_t)(q & 0xFFFEu);
+}
+
+bool
+ov50e40_shdr_compute_exposure(uint32_t fll_min, uint32_t active_h, uint32_t prev_long_lines,
+    uint32_t want_long_lines, float want_long_gain, float want_ratio, bool fast_mode,
+    struct ov50e40_shdr_exp_plan *out)
+{
+	if (out == NULL || active_h < 64u || fll_min <= active_h + OV50E40_SHDR_LINE_BUF_OH + 8u) {
+		return false;
+	}
+	memset(out, 0, sizeof(*out));
+	const uint32_t margin = fast_mode ? 16u : 32u;
+	const uint32_t min_lines = fast_mode ? 4u : 8u;
+	float ratio = (isfinite(want_ratio) && want_ratio >= 1.0f) ? want_ratio : 1.0f;
+	if (ratio > 16.0f) ratio = 16.0f;
+
+	/* Quantize Long analog gain & pick dynamic DCG (0x3506: >= 4.0x -> 0xfb else 0xf9) */
+	uint16_t lg_reg = ov50e40_quantize_analog_gain(want_long_gain);
+	float lg_eff = (float)lg_reg / 256.0f;
+	uint16_t sg_reg = lg_reg; /* Start matching analog gain; reduce short gain if exposure hits min_lines */
+
+	uint32_t long_l = (want_long_lines < min_lines) ? min_lines : want_long_lines;
+	long_l &= ~1u;
+	if (long_l < min_lines) long_l = min_lines;
+
+	uint32_t short_l = (uint32_t)lroundf((float)long_l / ratio);
+	if (short_l < min_lines) {
+		/* Spill remaining ratio into lower short analog gain (preserving exact exposure ratio) */
+		float need_g = lg_eff / (ratio * ((float)min_lines / (float)long_l));
+		sg_reg = ov50e40_quantize_analog_gain(need_g);
+		short_l = min_lines;
+	}
+	short_l &= ~1u;
+	if (short_l < min_lines) short_l = min_lines;
+
+	/* Ensure FLL accommodates long + short + 3*margin + 1 AND staggered line buffer (active_h + 74 + short) */
+	uint32_t fll = fll_min;
+	uint32_t fll_need_sum = long_l + short_l + 3u * margin + 2u;
+	uint32_t fll_need_buf = active_h + OV50E40_SHDR_LINE_BUF_OH + short_l;
+	if (fll < fll_need_sum) fll = fll_need_sum;
+	if (fll < fll_need_buf) fll = fll_need_buf;
+	if (fll > 0xFFFFFEu) fll = 0xFFFFFEu;
+
+	/* Mandatory OV50E40 anti-tearing FLL guard (com.zte.sensor.ov50e40_aston.so@0x6850..0x68c4):
+	 * if (new_fll - prev_long_lines) in {0, 1, 2, 3}, force new_fll = prev_long_lines + 4! */
+	bool guard_hit = false;
+	if (prev_long_lines > 0u && fll >= prev_long_lines && (fll - prev_long_lines) < 4u) {
+		fll = prev_long_lines + 4u;
+		guard_hit = true;
+	}
+
+	/* Enforce strict staggered hardware line-buffer & interlock ceilings */
+	uint32_t max_short_buf = (fll > active_h + OV50E40_SHDR_LINE_BUF_OH)
+	    ? (fll - active_h - OV50E40_SHDR_LINE_BUF_OH) : min_lines;
+	uint32_t max_short_half = (fll > 2u * margin) ? ((fll - 2u * margin) / 2u) : min_lines;
+	uint32_t max_short = (max_short_buf < max_short_half) ? max_short_buf : max_short_half;
+	max_short &= ~1u;
+	if (max_short < min_lines) max_short = min_lines;
+	if (short_l > max_short) short_l = max_short;
+
+	uint32_t max_long = (fll > short_l + 3u * margin + 1u) ? (fll - short_l - 3u * margin - 1u) : min_lines;
+	max_long &= ~1u;
+	if (max_long < min_lines) max_long = min_lines;
+	if (long_l > max_long) long_l = max_long;
+
+	if (short_l >= long_l) {
+		if (long_l > min_lines + 2u) {
+			short_l = (long_l - 2u) & ~1u;
+		} else {
+			short_l = min_lines;
+			long_l = min_lines + 2u;
+		}
+	}
+
+	float sg_eff = (float)sg_reg / 256.0f;
+	out->fll = fll;
+	out->long_lines = long_l;
+	out->short_lines = short_l;
+	out->long_gain_reg = lg_reg;
+	out->short_gain_reg = sg_reg;
+	out->long_dgain_reg = 0x0400u;  /* 1.0x Q10 */
+	out->short_dgain_reg = 0x0400u; /* 1.0x Q10 */
+	out->dcg_r3506 = (lg_reg >= 0x0400u) ? 0xfbu : 0xf9u;
+	out->fll_guard_applied = guard_hit;
+	out->effective_ratio = ((float)long_l * lg_eff) / ((float)short_l * sg_eff);
+	return true;
+}
+
+uint32_t
+ov50e40_shdr_build_reg_seq(const struct ov50e40_shdr_exp_plan *plan, bool grouphold,
+    struct ov50e40_shdr_reg_write *out_regs, uint32_t max_regs)
+{
+	if (plan == NULL || out_regs == NULL || max_regs < (grouphold ? 23u : 20u)) {
+		return 0u;
+	}
+	uint32_t n = 0u;
+	if (grouphold) {
+		out_regs[n++] = (struct ov50e40_shdr_reg_write){ 0x3208u, 0x00u, 0u };
+	}
+	/* Dynamic DCG + 24-bit FLL (0x3840/0x380e/0x380f) */
+	out_regs[n++] = (struct ov50e40_shdr_reg_write){ 0x3506u, plan->dcg_r3506, 0u };
+	out_regs[n++] = (struct ov50e40_shdr_reg_write){ 0x3840u, (uint8_t)((plan->fll >> 16) & 0xffu), 0u };
+	out_regs[n++] = (struct ov50e40_shdr_reg_write){ 0x380eu, (uint8_t)((plan->fll >> 8) & 0xffu), 0u };
+	out_regs[n++] = (struct ov50e40_shdr_reg_write){ 0x380fu, (uint8_t)(plan->fll & 0xffu), 0u };
+	/* Long exposure (0x3500..02), analog gain (0x3508..09), Q10 digital gain (0x350a..0c) */
+	out_regs[n++] = (struct ov50e40_shdr_reg_write){ 0x3500u, (uint8_t)((plan->long_lines >> 16) & 0xffu), 0u };
+	out_regs[n++] = (struct ov50e40_shdr_reg_write){ 0x3501u, (uint8_t)((plan->long_lines >> 8) & 0xffu), 0u };
+	out_regs[n++] = (struct ov50e40_shdr_reg_write){ 0x3502u, (uint8_t)(plan->long_lines & 0xfeu), 0u };
+	out_regs[n++] = (struct ov50e40_shdr_reg_write){ 0x3508u, (uint8_t)((plan->long_gain_reg >> 8) & 0xffu), 0u };
+	out_regs[n++] = (struct ov50e40_shdr_reg_write){ 0x3509u, (uint8_t)(plan->long_gain_reg & 0xfeu), 0u };
+	out_regs[n++] = (struct ov50e40_shdr_reg_write){ 0x350au, (uint8_t)((plan->long_dgain_reg >> 10) & 0x0fu), 0u };
+	out_regs[n++] = (struct ov50e40_shdr_reg_write){ 0x350bu, (uint8_t)((plan->long_dgain_reg >> 2) & 0xffu), 0u };
+	out_regs[n++] = (struct ov50e40_shdr_reg_write){ 0x350cu, (uint8_t)((plan->long_dgain_reg & 0x03u) << 6), 0u };
+	/* Short exposure (0x3540..42), analog gain (0x3548..49), Q10 digital gain (0x354a..4c) */
+	out_regs[n++] = (struct ov50e40_shdr_reg_write){ 0x3540u, (uint8_t)((plan->short_lines >> 16) & 0xffu), 0u };
+	out_regs[n++] = (struct ov50e40_shdr_reg_write){ 0x3541u, (uint8_t)((plan->short_lines >> 8) & 0xffu), 0u };
+	out_regs[n++] = (struct ov50e40_shdr_reg_write){ 0x3542u, (uint8_t)(plan->short_lines & 0xfeu), 0u };
+	out_regs[n++] = (struct ov50e40_shdr_reg_write){ 0x3548u, (uint8_t)((plan->short_gain_reg >> 8) & 0xffu), 0u };
+	out_regs[n++] = (struct ov50e40_shdr_reg_write){ 0x3549u, (uint8_t)(plan->short_gain_reg & 0xfeu), 0u };
+	out_regs[n++] = (struct ov50e40_shdr_reg_write){ 0x354au, (uint8_t)((plan->short_dgain_reg >> 10) & 0x0fu), 0u };
+	out_regs[n++] = (struct ov50e40_shdr_reg_write){ 0x354bu, (uint8_t)((plan->short_dgain_reg >> 2) & 0xffu), 0u };
+	out_regs[n++] = (struct ov50e40_shdr_reg_write){ 0x354cu, (uint8_t)((plan->short_dgain_reg & 0x03u) << 6), 0u };
+	if (grouphold) {
+		out_regs[n++] = (struct ov50e40_shdr_reg_write){ 0x3208u, 0x10u, 0u };
+		out_regs[n++] = (struct ov50e40_shdr_reg_write){ 0x3208u, 0xa0u, 0u };
+	}
+	return n;
+}
+
+uint8_t
+spg4_shdr_long_weight_u8(uint32_t norm255)
+{
+	/* Stock shdr10_sw_v2 (sid=0x21a) exact Long-frame weight table:
+	 *   0..219 (0..85.9%): 255 (100% Long, zero short-frame shadow noise)
+	 *   220..247 (86.0%..96.9%): linear ramp 246 -> 9
+	 *   248..255 (>=97.3%): 0 (100% Short * exp_ratio, full highlight recovery) */
+	if (norm255 <= 219u) {
+		return 255u;
+	}
+	if (norm255 >= 248u) {
+		return 0u;
+	}
+	uint32_t v = (255u * (248u - norm255) + 14u) / 29u;
+	return (uint8_t)(v > 255u ? 255u : v);
+}
+
+static inline void
+spg4_unpack_raw10_4px(const uint8_t p[5], uint16_t out[4])
+{
+	uint8_t b4 = p[4];
+	out[0] = (uint16_t)(((uint16_t)p[0] << 2) | (b4 & 0x03u));
+	out[1] = (uint16_t)(((uint16_t)p[1] << 2) | ((b4 >> 2) & 0x03u));
+	out[2] = (uint16_t)(((uint16_t)p[2] << 2) | ((b4 >> 4) & 0x03u));
+	out[3] = (uint16_t)(((uint16_t)p[3] << 2) | ((b4 >> 6) & 0x03u));
+}
+
+static inline void
+spg4_pack_raw10_4px(const uint16_t in[4], uint8_t dst[5])
+{
+	uint16_t p0 = in[0] & 0x3FFu;
+	uint16_t p1 = in[1] & 0x3FFu;
+	uint16_t p2 = in[2] & 0x3FFu;
+	uint16_t p3 = in[3] & 0x3FFu;
+	dst[0] = (uint8_t)(p0 >> 2);
+	dst[1] = (uint8_t)(p1 >> 2);
+	dst[2] = (uint8_t)(p2 >> 2);
+	dst[3] = (uint8_t)(p3 >> 2);
+	dst[4] = (uint8_t)((p0 & 3u) | ((p1 & 3u) << 2) | ((p2 & 3u) << 4) | ((p3 & 3u) << 6));
+}
+
+bool
+spg4_bayer_dual_exp_fuse_raw10(const uint8_t *raw_long, const uint8_t *raw_short,
+    uint8_t *raw_out, uint32_t width, uint32_t height, uint32_t stride,
+    uint32_t black, float exp_ratio, struct spg4_hdr_fuse_stats *stats_out)
+{
+	if (raw_long == NULL || raw_short == NULL || raw_out == NULL ||
+	    width < 4u || height < 2u || (width & 3u) != 0u || (height & 1u) != 0u ||
+	    stride < (width * 5u) / 4u || black > 256u) {
+		return false;
+	}
+	float ratio = (isfinite(exp_ratio) && exp_ratio >= 1.0f) ? exp_ratio : 1.0f;
+	if (ratio > 16.0f) ratio = 16.0f;
+
+	const float full = (float)(1023u - black);
+	const float inv_full = 255.0f / full;
+	const float knee = 0.78f * full; /* C1 shoulder knee below 86% transition -> 0..78% bit-exact 1:1 linear */
+	const float max_hdr = full * ratio;
+	const float d_in = max_hdr - knee;
+	const float d_out = full - knee;
+	const float s_slope = (d_out > 1e-3f && d_in > d_out) ? (d_in / d_out) : 1.0f;
+	const float mth = 32.0f * (0.5f + 0.5f * ratio); /* Stock rgbhdr512_ofe_v2 motion_th=32 */
+
+	struct spg4_hdr_fuse_stats st;
+	memset(&st, 0, sizeof(st));
+	st.used_ratio = ratio;
+
+	for (uint32_t y = 0u; y + 1u < height; y += 2u) {
+		const uint8_t *l_r0 = raw_long  + (size_t)y * stride;
+		const uint8_t *l_r1 = raw_long  + (size_t)(y + 1u) * stride;
+		const uint8_t *s_r0 = raw_short + (size_t)y * stride;
+		const uint8_t *s_r1 = raw_short + (size_t)(y + 1u) * stride;
+		uint8_t *o_r0 = raw_out + (size_t)y * stride;
+		uint8_t *o_r1 = raw_out + (size_t)(y + 1u) * stride;
+
+		for (uint32_t x = 0u; x + 3u < width; x += 4u) {
+			size_t boff = (size_t)(x >> 2) * 5u;
+			uint16_t lp0[4], lp1[4], sp0[4], sp1[4], op0[4], op1[4];
+			spg4_unpack_raw10_4px(l_r0 + boff, lp0);
+			spg4_unpack_raw10_4px(l_r1 + boff, lp1);
+			spg4_unpack_raw10_4px(s_r0 + boff, sp0);
+			spg4_unpack_raw10_4px(s_r1 + boff, sp1);
+
+			/* Two 2x2 RGGB Bayer quads per 4-pixel RAW10 pack (q=0: cols 0..1, q=1: cols 2..3) */
+			for (uint32_t q = 0u; q < 2u; q++) {
+				uint32_t c0 = q * 2u;
+				uint32_t c1 = c0 + 1u;
+				float lq[4] = {
+					(lp0[c0] > black) ? (float)(lp0[c0] - black) : 0.0f,
+					(lp0[c1] > black) ? (float)(lp0[c1] - black) : 0.0f,
+					(lp1[c0] > black) ? (float)(lp1[c0] - black) : 0.0f,
+					(lp1[c1] > black) ? (float)(lp1[c1] - black) : 0.0f,
+				};
+				float sq[4] = {
+					(sp0[c0] > black) ? (float)(sp0[c0] - black) : 0.0f,
+					(sp0[c1] > black) ? (float)(sp0[c1] - black) : 0.0f,
+					(sp1[c0] > black) ? (float)(sp1[c0] - black) : 0.0f,
+					(sp1[c1] > black) ? (float)(sp1[c1] - black) : 0.0f,
+				};
+
+				/* Joint 2x2 quad max prevents per-channel clipping mismatch (zero magenta/cyan fringing!) */
+				float ml = lq[0];
+				if (lq[1] > ml) ml = lq[1];
+				if (lq[2] > ml) ml = lq[2];
+				if (lq[3] > ml) ml = lq[3];
+				uint32_t norm255 = (uint32_t)(ml * inv_full + 0.5f);
+				if (norm255 > 255u) norm255 = 255u;
+
+				uint8_t wl_u8 = (ratio > 1.001f) ? spg4_shdr_long_weight_u8(norm255) : 255u;
+				float wl = (float)wl_u8 * (1.0f / 255.0f);
+				st.total_quads++;
+
+				if (wl_u8 == 255u) {
+					st.pure_long_quads++;
+				} else if (wl_u8 == 0u) {
+					st.pure_short_quads++;
+				} else {
+					st.blended_quads++;
+					/* Anti-ghosting check in unsaturated transition band (rgbhdr512_ofe_v2) */
+					float mean_l = 0.25f * (lq[0] + lq[1] + lq[2] + lq[3]);
+					float mean_s_eq = 0.25f * (sq[0] + sq[1] + sq[2] + sq[3]) * ratio;
+					float diff = fabsf(mean_l - mean_s_eq);
+					if (diff > mth) {
+						float gt = (diff - mth) / (2.0f * mth);
+						if (gt > 1.0f) gt = 1.0f;
+						wl = wl + (1.0f - wl) * gt;
+						st.ghost_rejected_quads++;
+					}
+				}
+
+				float hq[4];
+				float ws = 1.0f - wl;
+				float mh = 0.0f;
+				for (int k = 0; k < 4; k++) {
+					float v = wl * lq[k] + ws * (sq[k] * ratio);
+					hq[k] = v;
+					if (v > mh) mh = v;
+				}
+				if (mh > st.max_hdr_linear) {
+					st.max_hdr_linear = mh;
+				}
+
+				/* Strictly monotonic C1 tangent-preserving rational shoulder compression (ZERO spatial halo!)
+				 * Uniform quad scale (m_out / mh) preserves exact R:Gr:Gb:B chromaticity ratios! */
+				float scale = 1.0f;
+				if (mh > knee && ratio > 1.001f && d_in > 1e-3f) {
+					float u = (mh - knee) / d_in;
+					if (u > 1.0f) u = 1.0f;
+					float m_out = knee + d_out * ((s_slope * u) / (1.0f + (s_slope - 1.0f) * u));
+					scale = m_out / mh;
+				} else if (mh > full) {
+					scale = full / mh;
+				}
+
+				uint16_t oq[4];
+				for (int k = 0; k < 4; k++) {
+					long pv = lrintf(hq[k] * scale) + (long)black;
+					if (pv < 0L) pv = 0L;
+					if (pv > 1023L) pv = 1023L;
+					oq[k] = (uint16_t)pv;
+				}
+				op0[c0] = oq[0];
+				op0[c1] = oq[1];
+				op1[c0] = oq[2];
+				op1[c1] = oq[3];
+			}
+			spg4_pack_raw10_4px(op0, o_r0 + boff);
+			spg4_pack_raw10_4px(op1, o_r1 + boff);
+		}
+	}
+
+	if (stats_out != NULL) {
+		*stats_out = st;
+	}
+	return true;
+}
+
+static float
+spg4_lerp_f(float a, float b, float t)
+{
+	return a + (b - a) * t;
+}
+
+void
+spg4_eval_stock_nr_asf_profile(float eff_iso, float drc_gain, bool is_mfnr,
+    struct spg4_nr_asf_profile *out)
+{
+	/* Exact 11-tier Gain trigger tree from Stock RedMagic 10 Pro com.zte.tuned.zte_ov50e40_aston.bin
+	 * (verified bit-exact against Titan 980 IPE680 silicon captures in phase_n4_ov50e40_stock_spec.md):
+	 *   T0..T10 = ISO 100, 200, 400, 800, 1600, 2400, 3200, 6400, 8000, 12800, 25600 */
+	static const float k_gain[SPG4_STOCK_ISO_TIERS] = {
+		1.0f, 2.0f, 4.0f, 8.0f, 16.0f, 24.0f, 32.0f, 64.0f, 80.0f, 128.0f, 256.0f
+	};
+	/* ANR142 Pass 0 +0x140 == Titan 980 reg 0x04a48 (213..384 = 0x00d5..0x0180) */
+	static const float k_anr_p0_single[11] = { 213, 213, 213, 256, 213, 213, 320, 325, 358, 384, 384 };
+	static const float k_anr_p0_mfnr[11]   = { 256, 256, 213, 256, 213, 213, 320, 325, 358, 384, 384 };
+	static const float k_anr_rad[11]       = {  10,  10,  15,  15,  15,  15,  15,  15,  25,  25,  15 };
+	static const float k_anr_edge[11]      = {   6,   6,   8,   8,   8,   8,   8,   8,  13,  13,   8 };
+	static const float k_anr_dark_s[11]    = {  64,  64,  68,  72,  76,  80,  90,  90,  90,  90,  90 };
+	static const float k_anr_dark_m[11]    = {  64,  64,  64,  68,  70,  70,  70,  72,  76,  74,  76 };
+	/* ANR142 Pass 1/2 luma (MFNR 2x lighter!) vs strong chroma NR */
+	static const float k_anr_p1y_s[11]     = {   3,   3,   3,   8,   8,   8,  11,  14,  18,  20,  22 };
+	static const float k_anr_p1y_m[11]     = {   1,   2,   3,   3,   3,   5,   5,   6,   7,   9,  12 };
+	static const float k_anr_p1c[11]       = {   3,   4,   7,   7,  10,  11,  10,  12,  20,  22,  22 };
+	static const float k_anr_p2y_s[11]     = {   2,   2,   2,   3,   4,   4,   4,   5,   8,   8,   9 };
+	static const float k_anr_p2y_m[11]     = {   0,   0,   2,   1,   2,   3,   3,   4,   4,   6,   6 };
+	static const float k_anr_p2c_s[11]     = {   2,   2,   4,   4,   4,   7,   7,   7,   8,  12,  12 };
+	static const float k_anr_p2c_m[11]     = {   2,   2,   4,   3,   4,   6,   7,   7,   8,  12,  12 };
+	/* TF241 MFNR Blend (0x23b) & Preview TNR (0x06d) */
+	static const float k_tf_p0y[11]        = {  68, 127, 129, 169, 276, 369, 288, 313, 435, 432, 522 };
+	static const float k_tf_p0c[11]        = {  15,  18,  32,  41,  82,  36,  61,  34,  46,  64,  64 };
+	static const float k_tf_p1y[11]        = {  24, 134, 139, 163, 160, 234, 288, 138, 271, 182, 220 };
+	static const float k_tf_p2y[11]        = {  26,  62, 124, 106, 124, 136, 220, 127, 124, 163, 201 };
+	static const float k_tf_glo[11]        = {  56,  56,  89, 142, 184, 207, 251, 294, 339, 393, 393 };
+	static const float k_tf_ghi[11]        = {  98,  98, 155, 248, 322, 363, 440, 515, 593, 687, 687 };
+	static const float k_tf_prev_y[11]     = {  28,  32,  40,  52,  56,  57,  68,  88, 104, 160, 172 };
+	static const float k_tf_prev_c[11]     = {   9,  11,  12,  15,  16,  18,  20,  24,  28,  43,  49 };
+	static const float k_tf_prev_wt[11]    = {  28,  51,  56,  64,  84,  92, 102, 115, 141, 166, 192 };
+	static const float k_tf_prev_dec[11]   = { 114,  97,  98,  94,  83,  81,  75,  70,  55,  42,  30 };
+	/* ASF352 Full-res MFNR (0x27a) & Preview (0x06d) + Silicon DMI 0x01011c08 bytes */
+	static const float k_asf_pos[11]       = { 2.35f, 2.20f, 2.20f, 1.85f, 1.70f, 1.50f, 1.40f, 1.35f, 1.30f, 1.20f, 1.20f };
+	static const float k_asf_neg[11]       = { 2.45f, 2.20f, 2.25f, 1.95f, 1.80f, 1.50f, 1.50f, 1.35f, 1.30f, 1.20f, 1.20f };
+	static const float k_asf_prev[11]      = { 1.40f, 1.40f, 1.30f, 1.30f, 1.25f, 1.25f, 1.35f, 1.35f, 1.30f, 1.20f, 1.20f };
+	static const uint8_t k_asf_clamp[11]   = {  32,  32,  32,  24,  24,  32,  32,  32,  32,  32,  32 };
+	static const uint8_t k_asf_corp[11]    = {   0,   0,   0,   1,   2,   2,   2,   2,   2,   2,   2 };
+	static const uint8_t k_asf_corn[11]    = {   0,   0,   1,   2,   2,   4,   2,   2,   2,   2,   2 };
+	static const float k_asf_dark[11]      = { 0.40f, 0.40f, 0.30f, 0.30f, 0.20f, 0.20f, 0.20f, 0.20f, 0.20f, 0.20f, 0.20f };
+	static const uint8_t k_asf_kcls[11]    = {   0,   0,   1,   1,   1,   1,   1,   1,   1,   2,   1 };
+	/* Silicon DMI 0x01011c08 top 2 bytes: StockApp MFNR 0x34/0x37 -> SPG3 0x2d/0x2e -> ISO 6400 0x26/0x26 */
+	static const float k_dmi_pos_m[11]     = { 52, 49, 46, 44, 42, 41, 40, 38, 37, 36, 36 };
+	static const float k_dmi_neg_m[11]     = { 55, 51, 48, 45, 43, 41, 40, 38, 37, 36, 36 };
+	static const float k_dmi_pos_s[11]     = { 45, 45, 42, 42, 40, 41, 43, 38, 37, 36, 36 };
+	static const float k_dmi_neg_s[11]     = { 46, 46, 43, 42, 40, 41, 43, 38, 37, 36, 36 };
+
+	if (out == NULL) {
+		return;
+	}
+	memset(out, 0, sizeof(*out));
+	float iso = (isfinite(eff_iso) && eff_iso > 0.0f) ? eff_iso : 100.0f;
+	if (iso < 50.0f) iso = 50.0f;
+	if (iso > 25600.0f) iso = 25600.0f;
+	float g = iso / 100.0f;
+	if (g < 1.0f) g = 1.0f; /* ISO 50 clamps to T0 matching Stock ov50e40_aston */
+	float drc = (isfinite(drc_gain) && drc_gain >= 1.0f) ? drc_gain : 1.0f;
+	if (drc > 16.0f) drc = 16.0f;
+
+	uint32_t i0 = 0u, i1 = 0u;
+	float t = 0.0f;
+	if (g <= k_gain[0]) {
+		i0 = i1 = 0u;
+	} else if (g >= k_gain[SPG4_STOCK_ISO_TIERS - 1u]) {
+		i0 = i1 = SPG4_STOCK_ISO_TIERS - 1u;
+	} else {
+		float lg = log2f(g);
+		for (uint32_t i = 0u; i + 1u < SPG4_STOCK_ISO_TIERS; i++) {
+			if (g <= k_gain[i + 1u]) {
+				i0 = i;
+				i1 = i + 1u;
+				float l0 = log2f(k_gain[i0]);
+				float l1 = log2f(k_gain[i1]);
+				t = (l1 > l0) ? ((lg - l0) / (l1 - l0)) : 0.0f;
+				break;
+			}
+		}
+	}
+	uint32_t inear = (t >= 0.5f) ? i1 : i0;
+
+	/* Stock modid=0x250/0x27a high-ADRC (>=1.65) auto-reduces ASF sharpening ~15% to avoid shadow noise boost */
+	float drc_asf_scale = 1.0f;
+	if (drc >= 1.65f) {
+		float dt = (drc - 1.65f) / 0.75f;
+		if (dt > 1.0f) dt = 1.0f;
+		drc_asf_scale = 1.0f - 0.15f * dt;
+	}
+
+	out->eff_iso = iso;
+	out->eff_gain = g;
+	out->drc_gain = drc;
+	out->is_mfnr = is_mfnr;
+	out->anr_p0_scale_end = (uint16_t)lroundf(spg4_lerp_f(
+	    is_mfnr ? k_anr_p0_mfnr[i0] : k_anr_p0_single[i0],
+	    is_mfnr ? k_anr_p0_mfnr[i1] : k_anr_p0_single[i1], t));
+	out->anr_p0_radial_th = (uint8_t)lroundf(spg4_lerp_f(k_anr_rad[i0], k_anr_rad[i1], t));
+	out->anr_p0_edge_th   = (uint8_t)lroundf(spg4_lerp_f(k_anr_edge[i0], k_anr_edge[i1], t));
+	out->anr_p0_dark_wt   = (uint8_t)lroundf(spg4_lerp_f(
+	    is_mfnr ? k_anr_dark_m[i0] : k_anr_dark_s[i0],
+	    is_mfnr ? k_anr_dark_m[i1] : k_anr_dark_s[i1], t));
+	out->anr_p1_luma_th   = (uint8_t)lroundf(spg4_lerp_f(
+	    is_mfnr ? k_anr_p1y_m[i0] : k_anr_p1y_s[i0],
+	    is_mfnr ? k_anr_p1y_m[i1] : k_anr_p1y_s[i1], t));
+	out->anr_p1_chroma_th = (uint8_t)lroundf(spg4_lerp_f(k_anr_p1c[i0], k_anr_p1c[i1], t));
+	out->anr_p2_luma_th   = (uint8_t)lroundf(spg4_lerp_f(
+	    is_mfnr ? k_anr_p2y_m[i0] : k_anr_p2y_s[i0],
+	    is_mfnr ? k_anr_p2y_m[i1] : k_anr_p2y_s[i1], t));
+	out->anr_p2_chroma_th = (uint8_t)lroundf(spg4_lerp_f(
+	    is_mfnr ? k_anr_p2c_m[i0] : k_anr_p2c_s[i0],
+	    is_mfnr ? k_anr_p2c_m[i1] : k_anr_p2c_s[i1], t));
+
+	out->tf_mfnr_p0_luma_sad   = (uint16_t)lroundf(spg4_lerp_f(k_tf_p0y[i0], k_tf_p0y[i1], t));
+	out->tf_mfnr_p0_chroma_sad = (uint16_t)lroundf(spg4_lerp_f(k_tf_p0c[i0], k_tf_p0c[i1], t));
+	out->tf_mfnr_p1_luma_sad   = (uint16_t)lroundf(spg4_lerp_f(k_tf_p1y[i0], k_tf_p1y[i1], t));
+	out->tf_mfnr_p2_luma_sad   = (uint16_t)lroundf(spg4_lerp_f(k_tf_p2y[i0], k_tf_p2y[i1], t));
+	out->tf_ghost_lo           = (uint16_t)lroundf(spg4_lerp_f(k_tf_glo[i0], k_tf_glo[i1], t));
+	out->tf_ghost_hi           = (uint16_t)lroundf(spg4_lerp_f(k_tf_ghi[i0], k_tf_ghi[i1], t));
+	out->tf_prev_luma_th       = (uint16_t)lroundf(spg4_lerp_f(k_tf_prev_y[i0], k_tf_prev_y[i1], t));
+	out->tf_prev_chroma_th     = (uint16_t)lroundf(spg4_lerp_f(k_tf_prev_c[i0], k_tf_prev_c[i1], t));
+	out->tf_prev_base_wt       = (uint8_t)lroundf(spg4_lerp_f(k_tf_prev_wt[i0], k_tf_prev_wt[i1], t));
+	out->tf_prev_max_decay     = (uint8_t)lroundf(spg4_lerp_f(k_tf_prev_dec[i0], k_tf_prev_dec[i1], t));
+
+	out->asf_pos_gain          = spg4_lerp_f(k_asf_pos[i0], k_asf_pos[i1], t) * drc_asf_scale;
+	out->asf_neg_gain          = spg4_lerp_f(k_asf_neg[i0], k_asf_neg[i1], t) * drc_asf_scale;
+	out->asf_preview_gain      = spg4_lerp_f(k_asf_prev[i0], k_asf_prev[i1], t) * drc_asf_scale;
+	out->asf_clamp             = k_asf_clamp[inear];
+	out->asf_coring_pos        = k_asf_corp[inear];
+	out->asf_coring_neg        = k_asf_corn[inear];
+	out->asf_dark_atten_start  = spg4_lerp_f(k_asf_dark[i0], k_asf_dark[i1], t);
+	out->asf_kernel_class      = k_asf_kcls[inear];
+
+	long dpos = lrintf(spg4_lerp_f(
+	    is_mfnr ? k_dmi_pos_m[i0] : k_dmi_pos_s[i0],
+	    is_mfnr ? k_dmi_pos_m[i1] : k_dmi_pos_s[i1], t) * drc_asf_scale);
+	long dneg = lrintf(spg4_lerp_f(
+	    is_mfnr ? k_dmi_neg_m[i0] : k_dmi_neg_s[i0],
+	    is_mfnr ? k_dmi_neg_m[i1] : k_dmi_neg_s[i1], t) * drc_asf_scale);
+	if (dpos < 0x1cL) dpos = 0x1cL;
+	if (dpos > 0x3cL) dpos = 0x3cL;
+	if (dneg < 0x1cL) dneg = 0x1cL;
+	if (dneg > 0x3cL) dneg = 0x3cL;
+	out->asf_dmi_pos_byte = (uint8_t)dpos;
+	out->asf_dmi_neg_byte = (uint8_t)dneg;
+}
+
 /* ---- Live iOS /dev/redwood-spectra Execution Engine ----------------------------------------- */
 
 #ifndef CAMERA_ISP_SPECTRA_HOST_TEST
@@ -3196,6 +3865,55 @@ sp_apply_live_ltm203_targets_locked(const struct spg_ltm_target *targets, uint32
 }
 
 static bool
+spectra_n4_nr_kill_switch_off(void)
+{
+	const char *env = getenv("REDWOOD_N4_NR_OFF");
+	if (env != NULL && env[0] != '\0' && strcmp(env, "0") != 0) {
+		return true;
+	}
+	struct stat st;
+	return (stat("/private/var/tmp/redwood_n4_nr_off", &st) == 0);
+}
+
+static int
+sp_apply_live_n4_nr_asf_targets_locked(const struct spg_nr_target *targets, uint32_t num_targets,
+    bool filter_stage, uint32_t stage_idx, const struct spg4_nr_asf_profile *prof, uint32_t *writes_out)
+{
+	if (targets == NULL || num_targets == 0u || prof == NULL || spectra_n4_nr_kill_switch_off()) {
+		return 0;
+	}
+	uint32_t written = 0u;
+	for (uint32_t i = 0u; i < num_targets; i++) {
+		const struct spg_nr_target *t = &targets[i];
+		if (filter_stage && t->stage_idx != stage_idx) {
+			continue;
+		}
+		uint32_t val = 0u;
+		if (t->kind == SPG_NR_TARGET_ANR_P0_SCALE) {
+			uint32_t sc = prof->anr_p0_scale_end;
+			if (sc < 0x00a0u) sc = 0x00a0u;
+			if (sc > 0x01c0u) sc = 0x01c0u;
+			val = sc;
+		} else if (t->kind == SPG_NR_TARGET_ASF_GAIN_W0) {
+			/* Preserve lower 16 bits (0xff00 verified on Titan 980 DMI 0x01011c08) */
+			val = ((uint32_t)prof->asf_dmi_pos_byte << 24) |
+			      ((uint32_t)prof->asf_dmi_neg_byte << 16) |
+			      (t->base_val & 0xFFFFu);
+		} else {
+			continue;
+		}
+		if (sp_write_u32(g_sp.fd, g_sp.kern_buf_id[t->buf_id], t->dst_offset, val) != 0) {
+			return -1;
+		}
+		written++;
+	}
+	if (writes_out != NULL) {
+		*writes_out += written;
+	}
+	return 0;
+}
+
+static bool
 sp_apply_live_cc141_ccm(const cam3ad_eval_isp_resp_t *nresp, float dst[3][3])
 {
 	if (nresp == NULL || nresp->cc141_ok == 0u || dst == NULL) {
@@ -3375,6 +4093,9 @@ isp_spectra_render_still_mfnr_nv12(const struct isp *isp, const struct redwood_c
 	uint32_t applied_iso_tier = has_iso_pi ? p->presets[iso_pi].iso : 0u;
 	float applied_adrc_tier = has_adrc_pi ? ((float)p->presets[adrc_pi].iso / 1000.0f) : 0.0f;
 	uint32_t live_ltm_writes = 0u;
+	uint32_t live_nr_writes = 0u;
+	struct spg4_nr_asf_profile nr_prof;
+	spg4_eval_stock_nr_asf_profile(eff_iso, want_drc, true, &nr_prof);
 
 	uint32_t raw_bytes = f->stride * f->height;
 	uint64_t total_hw_us = 0u;
@@ -3432,6 +4153,13 @@ isp_spectra_render_still_mfnr_nv12(const struct isp *isp, const struct redwood_c
 			pthread_mutex_unlock(&g_sp.lock);
 			return false;
 		}
+		if (sp_apply_live_n4_nr_asf_targets_locked(p->nr_targets, p->num_nr_targets,
+		        true, s, &nr_prof, &live_nr_writes) != 0) {
+			redwood_camera_say("spectra-mfnr: stage %u N4 ANR/ASF write failed", s);
+			sp_teardown_hw_locked();
+			pthread_mutex_unlock(&g_sp.lock);
+			return false;
+		}
 		if (sp_apply_spg4_stage_dyn_locked(s, &a3, ica_mats) != 0) {
 			redwood_camera_say("spectra-mfnr: stage %u dyn 3A/ICA1 write failed", s);
 			sp_teardown_hw_locked();
@@ -3478,7 +4206,7 @@ isp_spectra_render_still_mfnr_nv12(const struct isp *isp, const struct redwood_c
 	if (spectra_ms_out != NULL) {
 		*spectra_ms_out = total_ms;
 	}
-	redwood_camera_say("spectra-mfnr: Titan 980 5F-MFNR shot #%llu %ux%u OK in %.1f ms (align=%s/%.1fms hw=%.1fms, anchor=%u asharp=%.0f/%.0f/%.0f/%.0f/%.0f bdrop=%u shift<=%.1fpx fail=%u, iso=%.0f(n%.0f)->T%u wb=%.2f/%.2f dg=%.2f drc=%.2f->T%.2f ccm=%.2f/%.2f/%.2f nisp=%s[cc=%u,ltm=%u,m=%#x,t=%uus])",
+	redwood_camera_say("spectra-mfnr: Titan 980 5F-MFNR shot #%llu %ux%u OK in %.1f ms (align=%s/%.1fms hw=%.1fms, anchor=%u asharp=%.0f/%.0f/%.0f/%.0f/%.0f bdrop=%u shift<=%.1fpx fail=%u, iso=%.0f(n%.0f)->T%u wb=%.2f/%.2f dg=%.2f drc=%.2f->T%.2f ccm=%.2f/%.2f/%.2f nisp=%s[cc=%u,ltm=%u,nr=%u,m=%#x,t=%uus])",
 	    (unsigned long long)shot_no, width, height, total_ms,
 	    align_res.used_stock_swreg ? "stock-swreg" : "fallback-lk", align_ms,
 	    (double)total_hw_us / 1000.0, anchor_idx,
@@ -3487,7 +4215,7 @@ isp_spectra_render_still_mfnr_nv12(const struct isp *isp, const struct redwood_c
 	    blur_dropped, max_shift_px, align_failed,
 	    base_iso, eff_iso, applied_iso_tier, a3.r_gain, a3.b_gain, a3.digital_gain, want_drc, applied_adrc_tier,
 	    a3.ccm[0][0], a3.ccm[1][1], a3.ccm[2][2],
-	    nisp_ok ? "live" : "off", used_live_cc141 ? 1u : 0u, live_ltm_writes,
+	    nisp_ok ? "live" : "off", used_live_cc141 ? 1u : 0u, live_ltm_writes, live_nr_writes,
 	    nisp.ok_mask, nisp.proc_us);
 	return true;
 }
@@ -3605,6 +4333,7 @@ isp_spectra_render_still_nv12(const struct isp *isp, const struct redwood_camera
 	/* 2c. Overlay live Stock libhwliqinterface2.so LTM203 LUTs if validated; invalidate ADRC preset cache
 	 *     whenever live LUTs overwrite kernel DMI buffers so any later static fallback restores cleanly. */
 	uint32_t live_ltm_writes = 0u;
+	uint32_t live_nr_writes = 0u;
 	if (nisp_ok && nisp.ltm203_luts_valid != 0u) {
 		if (sp_apply_live_ltm203_targets_locked(p->ltm_targets, p->num_ltm_targets,
 		    false, 0u, &nisp, &live_ltm_writes) != 0) {
@@ -3616,6 +4345,20 @@ isp_spectra_render_still_nv12(const struct isp *isp, const struct redwood_camera
 		if (live_ltm_writes > 0u) {
 			g_sp.active_adrc_preset = 0xffffffffu;
 		}
+	}
+
+	/* 2d. Phase N4: overlay continuous Stock 11-tier Chromatix ANR142 (0x04a48) & ASF352 (0x01011c08). */
+	struct spg4_nr_asf_profile nr_prof;
+	spg4_eval_stock_nr_asf_profile(eff_iso, want_drc, false, &nr_prof);
+	if (sp_apply_live_n4_nr_asf_targets_locked(p->nr_targets, p->num_nr_targets,
+	    false, 0u, &nr_prof, &live_nr_writes) != 0) {
+		redwood_camera_say("spectra: N4 ANR/ASF write failed");
+		sp_teardown_hw_locked();
+		pthread_mutex_unlock(&g_sp.lock);
+		return false;
+	}
+	if (live_nr_writes > 0u) {
+		g_sp.active_preset = 0xffffffffu;
 	}
 
 	/* 3. Apply live AWB, Digital Gain, and 3x3 CCM (preferring live Stock cc141) on top of presets. */
@@ -3696,14 +4439,51 @@ isp_spectra_render_still_nv12(const struct isp *isp, const struct redwood_camera
 	if (spectra_ms_out != NULL) {
 		*spectra_ms_out = total_ms;
 	}
-	redwood_camera_say("spectra: Titan 980 shot #%llu %ux%u OK in %.1f ms (OFE=%.1fms IPE=%.1fms, iso=%.0f(n%.0f)->p%u, wb=%.2f/%.2f dg=%.2f adrc=%.2f->%um ccm=%.2f/%.2f/%.2f nisp=%s[cc=%u,ltm=%u,m=%#x,t=%uus])",
+	redwood_camera_say("spectra: Titan 980 shot #%llu %ux%u OK in %.1f ms (OFE=%.1fms IPE=%.1fms, iso=%.0f(n%.0f)->p%u, wb=%.2f/%.2f dg=%.2f adrc=%.2f->%um ccm=%.2f/%.2f/%.2f nisp=%s[cc=%u,ltm=%u,nr=%u,m=%#x,t=%uus])",
 	    (unsigned long long)shot_no, width, height, total_ms,
 	    (double)stage_us[0] / 1000.0, (double)stage_us[1] / 1000.0,
 	    base_iso, eff_iso, preset_iso, a3.r_gain, a3.b_gain, a3.digital_gain, a3.drc, preset_adrc,
 	    a3.ccm[0][0], a3.ccm[1][1], a3.ccm[2][2],
-	    nisp_ok ? "live" : "off", used_live_cc141 ? 1u : 0u, live_ltm_writes,
+	    nisp_ok ? "live" : "off", used_live_cc141 ? 1u : 0u, live_ltm_writes, live_nr_writes,
 	    nisp.ok_mask, nisp.proc_us);
 	return true;
+}
+
+bool
+isp_spectra_render_still_hdr_nv12(const struct isp *isp, const struct redwood_camera_frame *f,
+    const uint8_t *raw_long, const uint8_t *raw_short, float exp_ratio,
+    uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride,
+    uint32_t width, uint32_t height, bool video_range, double *spectra_ms_out)
+{
+	if (isp == NULL || f == NULL || raw_long == NULL || raw_short == NULL ||
+	    y == NULL || uv == NULL || f->stride == 0u || f->height == 0u) {
+		return false;
+	}
+	size_t raw_bytes = (size_t)f->stride * (size_t)f->height;
+	if (raw_bytes == 0u || raw_bytes > (32u * 1024u * 1024u)) {
+		return false;
+	}
+	uint8_t *fused = (uint8_t *)malloc(raw_bytes);
+	if (fused == NULL) {
+		return false;
+	}
+	struct spg4_hdr_fuse_stats hst;
+	bool fused_ok = spg4_bayer_dual_exp_fuse_raw10(raw_long, raw_short, fused,
+	    f->width, f->height, f->stride, f->black ? f->black : 64u, exp_ratio, &hst);
+	if (!fused_ok) {
+		free(fused);
+		return false;
+	}
+	bool ok = isp_spectra_render_still_nv12(isp, f, fused, y, y_stride, uv, uv_stride,
+	    width, height, video_range, spectra_ms_out);
+	free(fused);
+	if (ok) {
+		redwood_camera_say("spectra-hdr: dual-exp Bayer fusion OK (ratio=%.2fx short_q=%llu blend_q=%llu ghost_q=%llu peak=%.0f)",
+		    hst.used_ratio, (unsigned long long)hst.pure_short_quads,
+		    (unsigned long long)hst.blended_quads, (unsigned long long)hst.ghost_rejected_quads,
+		    hst.max_hdr_linear);
+	}
+	return ok;
 }
 
 void

@@ -7733,12 +7733,14 @@ nx_live_vcm_init_locked(void)
 		}
 	}
 	if (ok) {
-		us(1000);
+		/* Phase N4: wait >=10 ms after OIS Still commit (0x7014=0x8000) so DW9784 DSP finishes mode switch
+		 * before accepting 0xD013 DAC writes (eliminates cold-start 2x overshoot from stuck ~200 DAC). */
+		us(10000);
 		ok = s2_i2c_write16(&nx_live_bus, NX_DW9784_ADDR7, NX_DW9784_REG_VCM_DAC,
 		    nx_dw9784_dac_to_reg(NX_DW9784_INIT_CODE));
 	}
 	if (ok) {
-		us(1000);
+		us(2000);
 		ok = s2_i2c_read(&nx_live_bus, NX_DW9784_ADDR7, NX_DW9784_REG_VCM_DAC, 2u, &rb, 2u);
 	}
 	if (!ok) {
@@ -7758,14 +7760,35 @@ nx_live_vcm_init_locked(void)
 		return;
 	}
 	nx_live_vcm_ok = true;
-	nx_live_vcm_pos = NX_DW9784_INIT_CODE;
 	nx_live_ois_mode_cur = (nx_live_ois_enable != 0u) ? REDWOOD_CAM_OIS_STILL : REDWOOD_CAM_OIS_CENTER;
-	(void)nx_live_vcm_walk_locked(nx_live_af_init);
+	nx_live_vcm_pos = nx_dw9784_reg_to_dac(rb);
+	/* Direct closed-loop DSP move to hyperfocal/OTP init DAC with 5 ms settle + mandatory 0xD013 readback */
+	uint32_t init_target = (nx_live_af_init <= NX_DW9784_MAX_CODE) ? nx_live_af_init : NX_DW9784_HYPERFOCAL_CODE;
+	uint16_t init_rb = rb;
+	bool init_synced = false;
+	for (unsigned attempt = 0u; attempt < 2u; attempt++) {
+		if (!s2_i2c_write16(&nx_live_bus, NX_DW9784_ADDR7, NX_DW9784_REG_VCM_DAC,
+		    nx_dw9784_dac_to_reg(init_target))) {
+			break;
+		}
+		us(5000);
+		if (s2_i2c_read(&nx_live_bus, NX_DW9784_ADDR7, NX_DW9784_REG_VCM_DAC, 2u, &init_rb, 2u)) {
+			uint32_t actual_dac = nx_dw9784_reg_to_dac(init_rb);
+			nx_live_vcm_pos = actual_dac;
+			if (actual_dac == init_target) {
+				init_synced = true;
+				break;
+			}
+			say("live: DW9784 init readback mismatch attempt=%u got=%u want=%u; retrying\n",
+			    attempt, actual_dac, init_target);
+		}
+	}
 	nx_live_active_focus = nx_live_vcm_pos;
 	nx_live_staged_focus = nx_live_vcm_pos;
 	nx_live_staged_focus_valid = false;
-	say("live: DW9784 VCM+OIS ready (0x72, park_rb=%#06x(dac=%u), hyperfocal_dac=%u, ois=%s, ois_cal=%u, soft-step<=%u)\n",
-	    rb, nx_dw9784_reg_to_dac(rb), nx_live_vcm_pos,
+	say("live: DW9784 VCM+OIS ready (0x72, park_rb=%#06x(dac=%u), init_rb=%#06x(dac=%u/%u sync=%u), ois=%s, ois_cal=%u, soft-step<=%u)\n",
+	    rb, nx_dw9784_reg_to_dac(rb), init_rb, nx_live_vcm_pos, init_target,
+	    init_synced ? 1u : 0u,
 	    (nx_live_ois_enable != 0u) ? "still" : "center",
 	    ois_cal_ok ? 1u : 0u, NX_DW9784_SOFT_STEP);
 }
@@ -9169,6 +9192,17 @@ nx_live_capture_one_locked(void)
 		if (have_req &&
 		    (req_vts != nx_live_written_vts || req_exp != nx_live_written_exp ||
 		     req_gain != nx_live_written_gain)) {
+			if (sp->sensor == 1u) {
+				/* Phase N4: stock com.zte.sensor.ov50e40_aston.so@0x6850..0x68c4 FLL anti-tearing
+				 * guard & even-line exposure alignment (prevents internal timing drop/tear). */
+				req_exp &= ~1u;
+				if (req_exp < 4u) {
+					req_exp = 4u;
+				}
+				if (req_vts >= nx_live_written_exp && (req_vts - nx_live_written_exp) < 4u) {
+					req_vts = nx_live_written_exp + 4u;
+				}
+			}
 			if (!nx_live_sensor_apply_exp(sp, &nx_live_bus, req_vts, req_exp, req_gain, true)) {
 				say("live: %s group-hold exposure I2C FAILED (vts=%u exp=%u gain=%#x)\n",
 				    sp->name, req_vts, req_exp, req_gain);
