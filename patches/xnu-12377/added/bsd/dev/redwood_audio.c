@@ -1022,6 +1022,37 @@ audio_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flags
 	if (command == REDWOOD_AUDIO_PATCH_CLOCK_SITE) {
 		return audio_patch_clock_site((struct redwood_audio_clock_site *)data);
 	}
+	if (command == REDWOOD_AUDIO_SET_VOICE_MODE) {
+		return hakios_dada_audio_set_voice_mode(*(const uint32_t *)data);
+	}
+	if (command == REDWOOD_AUDIO_GET_VOICE_MODE) {
+		*(uint32_t *)data = hakios_dada_audio_get_voice_mode();
+		return 0;
+	}
+	if (command == REDWOOD_AUDIO_SET_ROUTE) {
+		return hakios_dada_audio_set_route(*(const uint32_t *)data);
+	}
+	if (command == REDWOOD_AUDIO_GET_ROUTE) {
+		*(uint32_t *)data = hakios_dada_audio_get_route();
+		return 0;
+	}
+	if (command == REDWOOD_AUDIO_SET_MIC_CONFIG) {
+		return hakios_dada_audio_set_mic_config((const struct redwood_mic_config *)data);
+	}
+	if (command == REDWOOD_AUDIO_GET_MIC_CONFIG) {
+		hakios_dada_audio_get_mic_config((struct redwood_mic_config *)data);
+		return 0;
+	}
+	if (command == REDWOOD_AUDIO_READ_REF) {
+		return hakios_dada_audio_read_ref((struct redwood_audio_ref_chunk *)data);
+	}
+	if (command == REDWOOD_AUDIO_SET_AEC_CONFIG) {
+		return hakios_dada_audio_set_aec_config((const struct redwood_aec_config *)data);
+	}
+	if (command == REDWOOD_AUDIO_GET_AEC_CONFIG) {
+		hakios_dada_audio_get_aec_config((struct redwood_aec_config *)data);
+		return 0;
+	}
 	if (command != REDWOOD_AUDIO_SET_VOLUME) {
 		return ENOTTY;
 	}

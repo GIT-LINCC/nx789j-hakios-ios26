@@ -88,6 +88,81 @@ struct redwood_audio_clock_site {
 };
 #define REDWOOD_AUDIO_PATCH_CLOCK_SITE _IOWR('r', 4, struct redwood_audio_clock_site)
 
+/*
+ * M7 VoLTE / VoNR full-duplex voice mode (compatible with baseband branch 5188b28):
+ *   0 = normal media/mic (default, 100% stock behavior)
+ *   1 = low-latency full-duplex speakerphone (<=60 ms loopback, DTX keepalive)
+ *   2 = low-latency full-duplex hardware earpiece (top AW88261 0x34 profile=10, bottom 0x35 OFF)
+ */
+#define REDWOOD_AUDIO_VOICE_NORMAL      0u
+#define REDWOOD_AUDIO_VOICE_SPEAKER     1u
+#define REDWOOD_AUDIO_VOICE_EARPIECE    2u
+#define REDWOOD_AUDIO_SET_VOICE_MODE    _IOW('r', 5, uint32_t)
+#define REDWOOD_AUDIO_GET_VOICE_MODE    _IOR('r', 6, uint32_t)
+
+/*
+ * P1 #5 unified 5-way dynamic audio output/call route state machine:
+ *   0 = SPEAKER  (dual AW88261 Music profile=0)
+ *   1 = RECEIVER (top AW88261 0x34 Receiver profile=10 RCV_MODE=1, bottom 0x35 OFF)
+ *   2 = BT_A2DP  (Bluetooth A2DP media via BTAudioHALPlugin; local AW88261 OFF)
+ *   3 = BT_HFP   (Bluetooth HFP SCO/eSCO call; local AW88261 & local WCD9395 OFF)
+ *   4 = USBC     (USB-C UAC external audio; local AW88261 OFF)
+ */
+#define REDWOOD_AUDIO_ROUTE_SPEAKER     0u
+#define REDWOOD_AUDIO_ROUTE_RECEIVER    1u
+#define REDWOOD_AUDIO_ROUTE_BT_A2DP     2u
+#define REDWOOD_AUDIO_ROUTE_BT_HFP      3u
+#define REDWOOD_AUDIO_ROUTE_USBC        4u
+#define REDWOOD_AUDIO_ROUTE_MAX         REDWOOD_AUDIO_ROUTE_USBC
+#define REDWOOD_AUDIO_SET_ROUTE         _IOW('r', 7, uint32_t)
+#define REDWOOD_AUDIO_GET_ROUTE         _IOR('r', 8, uint32_t)
+
+/*
+ * P1 #5 multi-microphone capture configuration (WCD9395 ADC1+ADC2 / SoundWire DP1 ch1+ch2 /
+ * LPASS TX Macro DEC0+DEC1 / AudioReach CODEC_DMA_SOURCE 1ch or 2ch):
+ *   - Default mode=MONO, channels=1 preserves 100% compatibility with legacy /dev/redwood-mic readers.
+ *   - mode=STEREO, channels=2 interleaves Bottom (primary_amic=1) in L and Top (secondary_amic=3) in R.
+ */
+#define REDWOOD_MIC_MODE_MONO           0u
+#define REDWOOD_MIC_MODE_STEREO         1u
+#define REDWOOD_MIC_MODE_DUAL_BEAM      2u
+
+struct redwood_mic_config {
+	uint32_t mode;                  /* REDWOOD_MIC_MODE_* */
+	uint32_t channels;              /* 1 or 2 samples per frame */
+	uint32_t primary_amic;          /* 1..5 (default 1 = Bottom AMIC1) */
+	uint32_t secondary_amic;        /* 1..5 (default 3 = Top AMIC3) */
+	uint32_t aec_enable;            /* 0=raw capture, 1=fixed-point voice AEC+HPF */
+	uint32_t reserved;
+};
+#define REDWOOD_AUDIO_SET_MIC_CONFIG    _IOW('r', 9, struct redwood_mic_config)
+#define REDWOOD_AUDIO_GET_MIC_CONFIG    _IOR('r', 10, struct redwood_mic_config)
+
+/*
+ * P1 #5 aligned playback reference loopback chunk for CoreAudio VPIO (OBJECT_SPEAKER_INPUT).
+ */
+#define REDWOOD_AUDIO_REF_MAX_FRAMES    480u    /* up to 10 ms mono @ 48 kHz */
+struct redwood_audio_ref_chunk {
+	uint32_t frames_req;            /* in: requested mono frames (<= REDWOOD_AUDIO_REF_MAX_FRAMES) */
+	uint32_t frames_got;            /* out: mono frames written to samples[] */
+	uint32_t route;                 /* out: active REDWOOD_AUDIO_ROUTE_* */
+	uint32_t active;                /* out: 1 when playback reference is active */
+	int16_t  samples[REDWOOD_AUDIO_REF_MAX_FRAMES];
+};
+#define REDWOOD_AUDIO_READ_REF          _IOWR('r', 11, struct redwood_audio_ref_chunk)
+
+/*
+ * P1 #5 fixed-point kernel voice AEC tuning parameters (strictly integer, FP_ARITH=0).
+ */
+struct redwood_aec_config {
+	uint32_t enable;                /* 0=bypass, 1=enable */
+	uint32_t hpf_enable;            /* 0=off, 1=150 Hz DC/rumble high-pass */
+	uint32_t step_shift;            /* NLMS step shift 1..6 (default 3 -> mu=0.125) */
+	uint32_t dtd_thresh_q8;         /* Geigel double-talk threshold in Q8 (default 154 -> ~0.60) */
+};
+#define REDWOOD_AUDIO_SET_AEC_CONFIG    _IOW('r', 12, struct redwood_aec_config)
+#define REDWOOD_AUDIO_GET_AEC_CONFIG    _IOR('r', 13, struct redwood_aec_config)
+
 #ifdef KERNEL
 #include <stdbool.h>
 
@@ -121,8 +196,22 @@ bool redwood_speaker_volume(uint32_t below, uint32_t step_ms); /* below Android'
 bool redwood_speaker_healthy(void);     /* no fault reported; on one, both are powered down at once */
 void redwood_speaker_stop(void);        /* faded out, muted, powered down, in Android's order */
 void redwood_speaker_quiesce(void);     /* powered down at once, without sleeping: on a panic's way out */
+bool redwood_speaker_set_route(uint32_t route); /* 0=dual speaker, 1=top earpiece (profile=10), 2=external off */
+uint32_t redwood_speaker_get_route(void);
+bool redwood_speaker_has_receiver_profile(void);
 /* the amplifiers' own temperature and battery voltage read (every second while they play): the reduction they call for */
 uint32_t redwood_speaker_monitor(bool tell);
+
+/* SM8750 AudioReach + WCD9395 + Voice/AEC/Route control hooks (bsd/dev/hakios_dada_audio.c) */
+int      hakios_dada_audio_set_voice_mode(uint32_t mode);
+uint32_t hakios_dada_audio_get_voice_mode(void);
+int      hakios_dada_audio_set_route(uint32_t route);
+uint32_t hakios_dada_audio_get_route(void);
+int      hakios_dada_audio_set_mic_config(const struct redwood_mic_config *cfg);
+void     hakios_dada_audio_get_mic_config(struct redwood_mic_config *out);
+int      hakios_dada_audio_read_ref(struct redwood_audio_ref_chunk *chunk);
+int      hakios_dada_audio_set_aec_config(const struct redwood_aec_config *cfg);
+void     hakios_dada_audio_get_aec_config(struct redwood_aec_config *out);
 
 /*
  * The speakers' guard (bsd/dev/redwood_guard.c): what the samples go through in the feeder on their

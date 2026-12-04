@@ -75,7 +75,9 @@ def run_c_test(name: str, code: str):
         if not clang.lower().endswith(".exe"):
             cmd.insert(-3, "-fsanitize=address,undefined")
         subprocess.run(cmd, check=True)
-        res = subprocess.run([str(exe)], check=True, capture_output=True, text=True)
+        res = subprocess.run([str(exe)], capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f"{name} failed (rc={res.returncode}):\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
         print(res.stdout.strip())
 
 
@@ -163,15 +165,21 @@ def test_static_redlines():
     ):
         assert expected in STAGE3_PATCH, f"missing {expected} in bt-stage3-t112.patch"
 
-    # 12. Skywalk kpipe routes cleanly to redwood_bt_sk_{put,take} without touching s7i
+    # 12. Skywalk kpipe routes cleanly to redwood_bt_sk_{put,take} without touching s7i,
+    #     supports full 2060 B A2DP/HID H4 frames, and uses atomic ring/pool lifecycle ops
     btsk_code = strip_c_comments(BTSK_C)
     assert "redwood_bt_sk_active()" in btsk_code
     assert "redwood_bt_sk_put(" in btsk_code
     assert "redwood_bt_sk_take(" in btsk_code
+    assert "#define BTSK_MAX_H4_FRAME       2060u" in BTSK_C
+    assert "hakios_btsk_rx_slot_cap(" in btsk_code
+    assert "__atomic_load_n(&btsk_rx_pp" in btsk_code
+    assert "__atomic_load_n(&btsk_rxring" in btsk_code
 
     # 13. BlueTool userland shim enforces Broadcom manufacturer=15, nested-dict scan overrides
     #     (verified against iOS 26 23G90 bluetoothd DebugPrefs::getBool @ 0x10005ee00), cfprefsd
-    #     uid-501 cache sync, <1ms SIGTERM, nx789j_bt=0 escape hatch (s3(en=0)), & 40s wait
+    #     uid-501 cache sync, <1ms SIGTERM, nx789j_bt=0 escape hatch (s3(en=0)), 45s wait,
+    #     38s idle fallback trigger, and non-zero failure reporting (no silent fake success)
     bt_tool_code = strip_c_comments(BLUETOOL_C)
     for tok in (
         '"manufacturer", 15',
@@ -194,8 +202,11 @@ def test_static_redlines():
         "setuid(501)",
         "SIGTERM",
         "hw.nx789j_bt_stats",
+        "hw.nx789j_bt_ctl",
         'strstr(stats, "s3(en=0")',
-        "160u",
+        "180u",
+        "152u",
+        "ready ? 0 : -1",
     ):
         assert tok in bt_tool_code, f"missing {tok} in bluetool_nx789j.c"
 
@@ -253,7 +264,14 @@ def test_static_redlines():
     assert "bt_h4_send_chip" not in disp_fn[d_lock:d_unlock]
     assert "say(" not in disp_fn[d_lock:d_unlock]
 
-    print("[PASS] Static redline, s7i protection, SPMI-lock, 7-dict debug plist & Stage 3/A2DP checks (16/16 PASS)")
+    # 17. Phase B1+B2 full-stack invariants: early deterministic MAC pre-publish, kctl ready barrier,
+    #     ACL/SCO/ISO link tracking & audio-route integration export
+    assert "redwood_bt_early_bdaddr(" in code_only
+    assert "redwood_bt_sk_is_serving(" in code_only
+    assert "redwood_bt_get_audio_link(" in code_only
+    assert "g_bt.s3_kctl_waits" in code_only
+
+    print("[PASS] Static redline, s7i protection, SPMI-lock, 7-dict debug plist & Phase B1/B2 checks (17/17 PASS)")
 
 
 def test_suite_protocol_and_policy():
@@ -275,12 +293,16 @@ def test_suite_protocol_and_policy():
         extract_func(BT_C, "static bool\nredwood_bt_nvm_ext_valid("),
         extract_func(BT_C, "static void\nredwood_bt_select_nvm_candidates("),
         extract_func(BT_C, "static void\nredwood_bt_derive_fallback_bdaddr("),
+        extract_func(BT_C, "static void\nredwood_bt_early_bdaddr("),
         extract_func(BT_C, "static bool\nredwood_bt_vsc_build_reply("),
         extract_func(BT_C, "static bool\nredwood_bt_h4_rx_feed_byte("),
         extract_func(BT_C, "static void\nredwood_bt_build_peri_baud_cmd("),
         extract_func(BT_C, "static bool\nredwood_bt_parse_peri_event("),
         extract_func(BT_C, "static bool\nredwood_bt_h4_tx_step("),
         extract_func(BT_C, "static void\nredwood_bt_parse_ad_summary("),
+        extract_func(BT_C, "static void\nbt_handle_list_add("),
+        extract_func(BT_C, "static bool\nbt_handle_list_remove("),
+        extract_func(BT_C, "static void\nredwood_bt_rx_filter_clear_links("),
         extract_func(BT_C, "static void\nredwood_bt_filter_rx_stream("),
         extract_func(BLUETOOL_C, "static bool\nbluetool_plist_needs_upgrade("),
         BLUETOOL_C[BLUETOOL_C.index("enum bt_wait_action {"):BLUETOOL_C.index("static bool\nensure_kernel_bt_ready(")],
@@ -800,7 +822,57 @@ int main(void) {
         assert(memcmp(eir1, eir_copy, sizeof(eir1)) == 0); /* ZERO mutation! */
     }
 
-    printf("[PASS] Suite 1 QCA protocol, baudrate, TLV/ELF/NVM, RF-NVM policy, RSSI telemetry & Stage 3 VSC/BlueTool (ASan+UBSan clean)\n");
+    /* 13. Phase B1+B2: deterministic early MAC + non-mutating ACL/SCO/ISO handle tracker */
+    {
+        uint8_t emac[6];
+        redwood_bt_early_bdaddr(emac);
+        assert((emac[0] & 0x03u) == 0x02u && emac[1] == 0x78u && emac[2] == 0x9eu);
+        /* Must match Peach 2.0 fallback MAC bit-for-bit so bluetoothd sees identical MAC pre/post ready */
+        uint8_t peach_mac[6];
+        struct redwood_bt_edl_version pv;
+        memset(&pv, 0, sizeof(pv));
+        pv.soc_id = 0x40210200u; pv.product_id = 0x21u; pv.rom_ver = 0x0200u; pv.patch_ver = 0u;
+        redwood_bt_derive_fallback_bdaddr(&pv, peach_mac);
+        assert(memcmp(emac, peach_mac, 6u) == 0);
+
+        struct redwood_bt_rx_filter_state lflt;
+        memset(&lflt, 0, sizeof(lflt));
+        /* Classic Connection Complete (0x03): status=0, handle=0x000b, link_type=0x01 (ACL) */
+        uint8_t acl_cc[14] = { 0x04, 0x03, 0x0b, 0x00, 0x0b, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x01, 0x00 };
+        uint8_t acl_cc_orig[14];
+        memcpy(acl_cc_orig, acl_cc, sizeof(acl_cc));
+        for (unsigned i = 0; i < sizeof(acl_cc); i++) redwood_bt_filter_rx_stream(&lflt, acl_cc + i, 1u);
+        assert(memcmp(acl_cc, acl_cc_orig, sizeof(acl_cc)) == 0);
+        assert(lflt.acl_handle_cnt == 1u && lflt.acl_handles[0] == 0x000bu);
+
+        /* Synchronous Connection Complete (0x2c): status=0, handle=0x0041, link_type=0x02 (eSCO), air_mode=0x03 (transparent mSBC) */
+        uint8_t sco_cc[20] = {
+            0x04, 0x2c, 0x11, 0x00, 0x41, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66,
+            0x02, 0x0c, 0x02, 0x3c, 0x00, 0x3c, 0x00, 0x03
+        };
+        for (unsigned i = 0; i < sizeof(sco_cc); i++) redwood_bt_filter_rx_stream(&lflt, sco_cc + i, 1u);
+        assert(lflt.sco_handle_cnt == 1u && lflt.sco_handles[0] == 0x0041u &&
+               lflt.sco_link_type == 0x02u && lflt.sco_air_mode == 0x03u);
+
+        /* LE CIS Established (0x3e sub 0x19): status=0, handle=0x0101 */
+        uint8_t cis_ev[32];
+        memset(cis_ev, 0, sizeof(cis_ev));
+        cis_ev[0] = 0x04; cis_ev[1] = 0x3e; cis_ev[2] = 29u; cis_ev[3] = 0x19; cis_ev[4] = 0x00;
+        cis_ev[5] = 0x01; cis_ev[6] = 0x01;
+        for (unsigned i = 0; i < sizeof(cis_ev); i++) redwood_bt_filter_rx_stream(&lflt, cis_ev + i, 1u);
+        assert(lflt.iso_handle_cnt == 1u && lflt.iso_handles[0] == 0x0101u);
+
+        /* Disconnection Complete (0x05) removes SCO handle 0x0041 cleanly while preserving ACL & ISO */
+        uint8_t disc_sco[7] = { 0x04, 0x05, 0x04, 0x00, 0x41, 0x00, 0x13 };
+        redwood_bt_filter_rx_stream(&lflt, disc_sco, sizeof(disc_sco));
+        assert(lflt.sco_handle_cnt == 0u && lflt.acl_handle_cnt == 1u && lflt.iso_handle_cnt == 1u);
+
+        /* Clear on HCI_Reset wipes remaining handles cleanly */
+        redwood_bt_rx_filter_clear_links(&lflt);
+        assert(lflt.acl_handle_cnt == 0u && lflt.sco_handle_cnt == 0u && lflt.iso_handle_cnt == 0u);
+    }
+
+    printf("[PASS] Suite 1 QCA protocol, baudrate, TLV/ELF/NVM, RF-NVM, ACL/SCO/ISO tracker & Stage 3 VSC/BlueTool (ASan+UBSan clean)\n");
     return 0;
 }
 '''
@@ -1682,6 +1754,68 @@ int main(void) {
            g_h4_rx_filter.hw_err_evts == 1u && g_h4_rx_filter.last_hw_err == 0x2au &&
            g_h4_rx_asm.resync_drops == 0u);
 
+    /* Case 3f: Phase B1+B2 early MAC, HID/HFP/ISO link-state tracking, HCI_Reset cleanup & audio link export */
+    {
+        uint8_t early_mac[6];
+        redwood_bt_early_bdaddr(early_mac);
+        assert((early_mac[0] & 0x03u) == 0x02u && early_mac[1] == 0x78u && early_mac[2] == 0x9eu);
+        assert(redwood_bt_sk_is_serving() == true);
+
+        /* HID policy commands (0x0803 Sniff, 0x080d Write_Link_Policy, 0x080f Write_Default_Link_Policy) +
+         * HFP/ISO commands (0x0428 Setup_Sync_Conn, 0x2062 LE_Create_CIS) */
+        uint8_t b2_cmds[] = {
+            0x01, 0x03, 0x08, 0x02, 0x0b, 0x00,
+            0x01, 0x0d, 0x08, 0x02, 0x0b, 0x00,
+            0x01, 0x0f, 0x08, 0x02, 0x05, 0x00,
+            0x01, 0x28, 0x04, 0x02, 0x0b, 0x00,
+            0x01, 0x64, 0x20, 0x01, 0x01,
+        };
+        uint32_t hid_before = g_bt.s3_hid_policy_cmds;
+        uint32_t aud_before = g_bt.s3_audio_cmds;
+        redwood_bt_sk_put(b2_cmds, sizeof(b2_cmds));
+        assert(g_bt.s3_hid_policy_cmds == hid_before + 3u);
+        assert(g_bt.s3_audio_cmds == aud_before + 2u);
+
+        /* Push ACL (0x03) + eSCO (0x2c) + LE CIS (0x3e/0x19) connection events from chip */
+        uint8_t ev_acl[14] = { 0x04, 0x03, 0x0b, 0x00, 0x0b, 0x00, 1, 2, 3, 4, 5, 6, 0x01, 0x00 };
+        uint8_t ev_sco[20] = { 0x04, 0x2c, 0x11, 0x00, 0x41, 0x00, 1, 2, 3, 4, 5, 6, 0x02, 12, 2, 60, 0, 60, 0, 0x03 };
+        uint8_t ev_cis[32];
+        memset(ev_cis, 0, sizeof(ev_cis));
+        ev_cis[0] = 0x04; ev_cis[1] = 0x3e; ev_cis[2] = 29u; ev_cis[3] = 0x19; ev_cis[4] = 0x00;
+        ev_cis[5] = 0x01; ev_cis[6] = 0x01;
+        q_push(ev_acl, sizeof(ev_acl));
+        q_push(ev_sco, sizeof(ev_sco));
+        q_push(ev_cis, sizeof(ev_cis));
+        assert(bt_se14_pull() == sizeof(ev_acl) + sizeof(ev_sco) + sizeof(ev_cis));
+        uint8_t drain_b2[128];
+        assert(redwood_bt_sk_take(drain_b2, sizeof(drain_b2)) == sizeof(ev_acl) + sizeof(ev_sco) + sizeof(ev_cis));
+
+        struct redwood_bt_audio_link alink;
+        redwood_bt_get_audio_link(&alink);
+        assert(alink.serving == 1u && alink.acl_active_cnt == 1u &&
+               alink.sco_active_cnt == 1u && alink.iso_active_cnt == 1u);
+        assert(alink.sco_handle == 0x0041u && alink.sco_link_type == 0x02u && alink.sco_air_mode == 0x03u);
+
+        /* Disconnect SCO -> SCO cleared cleanly while ACL & LE Audio ISO remain active */
+        uint8_t ev_dsco[7] = { 0x04, 0x05, 0x04, 0x00, 0x41, 0x00, 0x13 };
+        q_push(ev_dsco, sizeof(ev_dsco));
+        assert(bt_se14_pull() == sizeof(ev_dsco));
+        assert(redwood_bt_sk_take(drain_b2, sizeof(drain_b2)) == sizeof(ev_dsco));
+        redwood_bt_get_audio_link(&alink);
+        assert(alink.sco_active_cnt == 0u && alink.sco_handle == REDWOOD_BT_HANDLE_NONE &&
+               alink.acl_active_cnt == 1u && alink.iso_active_cnt == 1u);
+
+        /* Host HCI_Reset (0x0c03) clears all stale ACL/SCO/ISO handles immediately */
+        uint8_t hci_rst_cmd[4] = { 0x01, 0x03, 0x0c, 0x00 };
+        uint32_t rst_before = g_bt.s3_hci_resets;
+        redwood_bt_sk_put(hci_rst_cmd, sizeof(hci_rst_cmd));
+        assert(g_bt.s3_hci_resets == rst_before + 1u);
+        assert(bt_se14_pull() == 7u);
+        assert(redwood_bt_sk_take(drain_b2, sizeof(drain_b2)) == 7u);
+        redwood_bt_get_audio_link(&alink);
+        assert(alink.acl_active_cnt == 0u && alink.sco_active_cnt == 0u && alink.iso_active_cnt == 0u);
+    }
+
     /* Case 4: Clean power-down clears g_bt_serving, lowers ONLY BT_EN, preserves 0x41 */
     assert(bt_power_down_locked(true) == 0);
     assert(mock_got_preshutdown == true && g_bt_serving == 0u);
@@ -1782,8 +1916,266 @@ int main(void) {
     run_c_test("stage2_mock", code)
 
 
+def test_suite_btsk_host():
+    """Compile and test real bsd/dev/hakios_dada_btsk.c under ASan+UBSan:
+    - Verifies full 2060 B A2DP/HID RX slot capacity (no legacy 1024 B truncation)
+    - Verifies bufsz clamping when Skywalk slot < 2060 B
+    - Verifies atomic disconnect / ring teardown safety (zero UAF on concurrent kick/sync_rx)."""
+    shim_h = r'''
+#ifndef BTSK_HOST_SHIM_H
+#define BTSK_HOST_SHIM_H
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifndef __unused
+#define __unused __attribute__((unused))
+#endif
+
+typedef int errno_t;
+typedef int boolean_t;
+typedef uint8_t uuid_t[16];
+typedef char uuid_string_t[37];
+typedef void *proc_t;
+typedef void *nexus_controller_t;
+typedef void *nexus_attr_t;
+typedef void *kern_nexus_domain_provider_t;
+typedef void *kern_nexus_provider_t;
+typedef void *kern_nexus_t;
+typedef void *kern_channel_t;
+typedef void *kern_pbufpool_t;
+typedef void *kern_channel_ring_t;
+typedef void *kern_channel_slot_t;
+typedef void *channel_slot_t;
+typedef uint64_t kern_packet_t;
+typedef void *kern_buflet_t;
+typedef uint32_t nexus_port_t;
+struct kern_slot_prop { uint32_t dummy; };
+
+#define KERN_NEXUS_DOMAIN_PROVIDER_CURRENT_VERSION 1
+#define KERN_NEXUS_CURRENT_VERSION 1
+#define NEXUS_TYPE_KERNEL_PIPE 1
+#define NXPIF_VIRTUAL_DEVICE 1
+#define NEXUS_ATTR_ANONYMOUS 1
+#define NEXUS_ATTR_SLOT_BUF_SIZE 2
+
+struct kern_nexus_domain_provider_init {
+    uint32_t nxdpi_version, nxdpi_flags;
+    errno_t (*nxdpi_init)(kern_nexus_domain_provider_t);
+    void (*nxdpi_fini)(kern_nexus_domain_provider_t);
+};
+struct kern_nexus_provider_init {
+    uint32_t nxpi_version, nxpi_flags;
+    errno_t (*nxpi_pre_connect)(kern_nexus_provider_t, proc_t, kern_nexus_t, nexus_port_t, kern_channel_t, void **);
+    errno_t (*nxpi_connected)(kern_nexus_provider_t, kern_nexus_t, kern_channel_t);
+    void (*nxpi_pre_disconnect)(kern_nexus_provider_t, kern_nexus_t, kern_channel_t);
+    void (*nxpi_disconnected)(kern_nexus_provider_t, kern_nexus_t, kern_channel_t);
+    errno_t (*nxpi_ring_init)(kern_nexus_provider_t, kern_nexus_t, kern_channel_t, kern_channel_ring_t, boolean_t, void **);
+    void (*nxpi_ring_fini)(kern_nexus_provider_t, kern_nexus_t, kern_channel_ring_t);
+    errno_t (*nxpi_slot_init)(kern_nexus_provider_t, kern_nexus_t, kern_channel_ring_t, channel_slot_t, uint32_t, struct kern_slot_prop **, void **);
+    void (*nxpi_slot_fini)(kern_nexus_provider_t, kern_nexus_t, kern_channel_ring_t, channel_slot_t, uint32_t);
+    errno_t (*nxpi_sync_tx)(kern_nexus_provider_t, kern_nexus_t, kern_channel_ring_t, uint32_t);
+    errno_t (*nxpi_sync_rx)(kern_nexus_provider_t, kern_nexus_t, kern_channel_ring_t, uint32_t);
+    void *nxpi_tx_doorbell;
+};
+struct kern_nexus_init {
+    uint32_t nxi_version, nxi_flags;
+    kern_pbufpool_t nxi_tx_pbufpool, nxi_rx_pbufpool;
+};
+
+static inline int uuid_is_null(const uuid_t u) {
+    for (int i = 0; i < 16; i++) if (u[i]) return 0;
+    return 1;
+}
+static inline void uuid_unparse_upper(const uuid_t u, uuid_string_t out) {
+    (void)u; strcpy(out, "00000000-0000-0000-0000-000000000001");
+}
+
+extern errno_t kern_nexus_get_pbufpool(kern_nexus_t, kern_pbufpool_t *, kern_pbufpool_t *);
+extern kern_channel_slot_t kern_channel_get_next_slot(kern_channel_ring_t, kern_channel_slot_t, void *);
+extern kern_packet_t kern_channel_slot_get_packet(kern_channel_ring_t, kern_channel_slot_t);
+extern kern_buflet_t kern_packet_get_next_buflet(kern_packet_t, kern_buflet_t);
+extern uint8_t *kern_buflet_get_data_address(kern_buflet_t);
+extern uint32_t kern_buflet_get_data_length(kern_buflet_t);
+extern uint32_t kern_buflet_get_data_offset(kern_buflet_t);
+extern errno_t kern_buflet_set_data_offset(kern_buflet_t, uint16_t);
+extern errno_t kern_buflet_set_data_length(kern_buflet_t, uint16_t);
+extern errno_t kern_packet_finalize(kern_packet_t);
+extern errno_t kern_channel_slot_attach_packet(kern_channel_ring_t, kern_channel_slot_t, kern_packet_t);
+extern void kern_channel_advance_slot(kern_channel_ring_t, kern_channel_slot_t);
+extern errno_t kern_channel_reclaim(kern_channel_ring_t);
+extern errno_t kern_pbufpool_alloc_nosleep(kern_pbufpool_t, uint32_t, kern_packet_t *);
+extern void kern_pbufpool_free(kern_pbufpool_t, kern_packet_t);
+extern void kern_channel_notify(kern_channel_ring_t, uint32_t);
+extern errno_t kern_nexus_register_domain_provider(uint32_t, const uint8_t *, struct kern_nexus_domain_provider_init *, size_t, uuid_t *);
+extern errno_t kern_nexus_controller_create(nexus_controller_t *);
+extern errno_t kern_nexus_attr_create(nexus_attr_t *);
+extern errno_t kern_nexus_attr_set(nexus_attr_t, uint32_t, uint64_t);
+extern errno_t kern_nexus_controller_register_provider(nexus_controller_t, const uuid_t, const uint8_t *, struct kern_nexus_provider_init *, size_t, nexus_attr_t, uuid_t *);
+extern errno_t kern_nexus_controller_read_provider_attr(nexus_controller_t, const uuid_t, nexus_attr_t);
+extern errno_t kern_nexus_attr_get(nexus_attr_t, uint32_t, uint64_t *);
+extern errno_t kern_nexus_controller_alloc_provider_instance(nexus_controller_t, const uuid_t, void *, void *, uuid_t *, struct kern_nexus_init *);
+extern void kern_nexus_attr_destroy(nexus_attr_t);
+#endif
+'''
+    harness_c = r'''
+#include "btsk_host_shim.h"
+#include <assert.h>
+
+extern void hakios_btsk_start(void);
+extern bool hakios_btsk_uuid(uint8_t uuid[16]);
+extern void hakios_btsk_kick(void);
+extern uint32_t hakios_btsk_rx_slot_cap(uint64_t bufsz);
+
+static struct kern_nexus_provider_init g_prov;
+static uint64_t g_mock_bufsz = 4096u;
+static uint8_t g_rx_src[2060];
+static uint32_t g_rx_src_len = 0;
+static uint32_t g_rx_src_pos = 0;
+static uint32_t g_notify_cnt = 0;
+static uint32_t g_tx_put_bytes = 0;
+
+struct mock_pkt { uint8_t data[4096]; uint16_t off, len; bool in_use; };
+static struct mock_pkt g_pkts[4];
+static uint32_t g_slot_idx = 0;
+static struct mock_pkt *g_attached[4];
+static uint32_t g_attached_cnt = 0;
+static int g_dummy_pool = 1, g_dummy_ring = 2;
+
+void hakios_bt_put(const uint8_t *p, uint32_t n) { (void)p; (void)n; }
+uint32_t hakios_bt_take(uint8_t *p, uint32_t most) { (void)p; (void)most; return 0; }
+bool redwood_bt_sk_active(void) { return true; }
+void redwood_bt_sk_put(const uint8_t *p, uint32_t n) { (void)p; g_tx_put_bytes += n; }
+uint32_t redwood_bt_sk_take(uint8_t *p, uint32_t most) {
+    uint32_t avail = g_rx_src_len - g_rx_src_pos;
+    if (avail == 0) return 0;
+    uint32_t take = avail < most ? avail : most;
+    memcpy(p, g_rx_src + g_rx_src_pos, take);
+    g_rx_src_pos += take;
+    return take;
+}
+
+errno_t kern_nexus_get_pbufpool(kern_nexus_t nx, kern_pbufpool_t *tx, kern_pbufpool_t *rx) {
+    (void)nx; *tx = &g_dummy_pool; *rx = &g_dummy_pool; return 0;
+}
+kern_channel_slot_t kern_channel_get_next_slot(kern_channel_ring_t r, kern_channel_slot_t prev, void *prop) {
+    (void)r; (void)prop;
+    if (prev == NULL) { g_slot_idx = 0; return (kern_channel_slot_t)(uintptr_t)1; }
+    if (g_slot_idx + 1u < 4u) { g_slot_idx++; return (kern_channel_slot_t)(uintptr_t)(g_slot_idx + 1u); }
+    return NULL;
+}
+kern_packet_t kern_channel_slot_get_packet(kern_channel_ring_t r, kern_channel_slot_t s) { (void)r; (void)s; return 0; }
+kern_buflet_t kern_packet_get_next_buflet(kern_packet_t ph, kern_buflet_t prev) { (void)prev; return (kern_buflet_t)(uintptr_t)ph; }
+uint8_t *kern_buflet_get_data_address(kern_buflet_t b) { return ((struct mock_pkt *)b)->data; }
+uint32_t kern_buflet_get_data_length(kern_buflet_t b) { return ((struct mock_pkt *)b)->len; }
+uint32_t kern_buflet_get_data_offset(kern_buflet_t b) { return ((struct mock_pkt *)b)->off; }
+errno_t kern_buflet_set_data_offset(kern_buflet_t b, uint16_t off) { ((struct mock_pkt *)b)->off = off; return 0; }
+errno_t kern_buflet_set_data_length(kern_buflet_t b, uint16_t len) { ((struct mock_pkt *)b)->len = len; return 0; }
+errno_t kern_packet_finalize(kern_packet_t ph) { (void)ph; return 0; }
+errno_t kern_channel_slot_attach_packet(kern_channel_ring_t r, kern_channel_slot_t s, kern_packet_t ph) {
+    (void)r; (void)s;
+    g_attached[g_attached_cnt++] = (struct mock_pkt *)(uintptr_t)ph;
+    return 0;
+}
+void kern_channel_advance_slot(kern_channel_ring_t r, kern_channel_slot_t s) { (void)r; (void)s; }
+errno_t kern_channel_reclaim(kern_channel_ring_t r) { (void)r; return 0; }
+errno_t kern_pbufpool_alloc_nosleep(kern_pbufpool_t pp, uint32_t n, kern_packet_t *ph) {
+    (void)pp; (void)n;
+    for (int i = 0; i < 4; i++) {
+        if (!g_pkts[i].in_use) { g_pkts[i].in_use = true; *ph = (kern_packet_t)(uintptr_t)&g_pkts[i]; return 0; }
+    }
+    return 12;
+}
+void kern_pbufpool_free(kern_pbufpool_t pp, kern_packet_t ph) {
+    (void)pp; ((struct mock_pkt *)(uintptr_t)ph)->in_use = false;
+}
+void kern_channel_notify(kern_channel_ring_t r, uint32_t f) { (void)r; (void)f; g_notify_cnt++; }
+errno_t kern_nexus_register_domain_provider(uint32_t t, const uint8_t *n, struct kern_nexus_domain_provider_init *i, size_t sz, uuid_t *u) {
+    (void)t; (void)n; (void)i; (void)sz; memset(*u, 0x11, 16); return 0;
+}
+errno_t kern_nexus_controller_create(nexus_controller_t *c) { *c = &g_dummy_pool; return 0; }
+errno_t kern_nexus_attr_create(nexus_attr_t *a) { *a = &g_dummy_pool; return 0; }
+errno_t kern_nexus_attr_set(nexus_attr_t a, uint32_t k, uint64_t v) { (void)a; (void)k; (void)v; return 0; }
+errno_t kern_nexus_controller_register_provider(nexus_controller_t c, const uuid_t d, const uint8_t *n, struct kern_nexus_provider_init *p, size_t sz, nexus_attr_t a, uuid_t *u) {
+    (void)c; (void)d; (void)n; (void)sz; (void)a; g_prov = *p; memset(*u, 0x22, 16); return 0;
+}
+errno_t kern_nexus_controller_read_provider_attr(nexus_controller_t c, const uuid_t p, nexus_attr_t a) { (void)c; (void)p; (void)a; return 0; }
+errno_t kern_nexus_attr_get(nexus_attr_t a, uint32_t k, uint64_t *v) { (void)a; (void)k; *v = g_mock_bufsz; return 0; }
+errno_t kern_nexus_controller_alloc_provider_instance(nexus_controller_t c, const uuid_t p, void *x, void *y, uuid_t *u, struct kern_nexus_init *i) {
+    (void)c; (void)p; (void)x; (void)y; (void)i; memset(*u, 0x33, 16); return 0;
+}
+void kern_nexus_attr_destroy(nexus_attr_t a) { (void)a; }
+
+int main(void) {
+    /* 1. RX slot capacity math: full 2060 B A2DP/HID frame (old 1024 B truncation gone!) */
+    assert(hakios_btsk_rx_slot_cap(0u) == 0u);
+    assert(hakios_btsk_rx_slot_cap(512u) == 512u);
+    assert(hakios_btsk_rx_slot_cap(2060u) == 2060u);
+    assert(hakios_btsk_rx_slot_cap(4096u) == 2060u);
+
+    /* 2. Start nexus & connect channel */
+    hakios_btsk_start();
+    uint8_t u[16] = {0};
+    assert(hakios_btsk_uuid(u) && u[0] == 0x33u);
+    void *ctx = NULL;
+    assert(g_prov.nxpi_pre_connect(NULL, NULL, NULL, 0, NULL, &ctx) == 0);
+    assert(g_prov.nxpi_ring_init(NULL, NULL, NULL, &g_dummy_ring, 0, &ctx) == 0);
+    assert(g_prov.nxpi_connected(NULL, NULL, NULL) == 0);
+
+    /* 3. Kick while connected delivers notification */
+    hakios_btsk_kick();
+    assert(g_notify_cnt == 1u);
+
+    /* 4. Full 2060-byte A2DP H4 ACL frame arrives in ONE Skywalk RX slot with ZERO truncation */
+    for (uint32_t i = 0; i < 2060u; i++) g_rx_src[i] = (uint8_t)((i * 29u + 7u) & 0xffu);
+    g_rx_src_len = 2060u; g_rx_src_pos = 0; g_attached_cnt = 0;
+    assert(g_prov.nxpi_sync_rx(NULL, NULL, &g_dummy_ring, 0) == 0);
+    assert(g_attached_cnt == 1u && g_attached[0]->len == 2060u);
+    assert(memcmp(g_attached[0]->data, g_rx_src, 2060u) == 0);
+    assert(g_rx_src_pos == 2060u);
+    g_attached[0]->in_use = false;
+
+    /* 5. Atomic disconnect & ring teardown: subsequent kick() / sync_rx() are safe no-ops (ZERO UAF) */
+    g_prov.nxpi_pre_disconnect(NULL, NULL, NULL);
+    g_prov.nxpi_ring_fini(NULL, NULL, &g_dummy_ring);
+    g_prov.nxpi_disconnected(NULL, NULL, NULL);
+    hakios_btsk_kick();
+    assert(g_notify_cnt == 1u);
+    g_rx_src_pos = 0; g_attached_cnt = 0;
+    assert(g_prov.nxpi_sync_rx(NULL, NULL, &g_dummy_ring, 0) == 0);
+    assert(g_attached_cnt == 0u && g_rx_src_pos == 0u);
+
+    printf("[PASS] Suite 4 hakios_dada_btsk.c Skywalk 2060B full-frame + atomic disconnect safety (ASan+UBSan clean)\n");
+    return 0;
+}
+'''
+    clang = find_host_clang()
+    with tempfile.TemporaryDirectory(prefix="t111-btsk-") as td:
+        td_p = Path(td)
+        (td_p / "btsk_host_shim.h").write_text(shim_h, encoding="utf-8")
+        harness = td_p / "btsk_test.c"
+        exe = td_p / "btsk_test"
+        harness.write_text(harness_c, encoding="utf-8")
+        cmd = [
+            clang, "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror",
+            "-DHAKIOS_BTSK_HOST_TEST=1",
+            "-I", str(td_p),
+            str(BTSK_C_PATH), str(harness), "-o", str(exe),
+        ]
+        if not clang.lower().endswith(".exe"):
+            cmd.insert(-3, "-fsanitize=address,undefined")
+        subprocess.run(cmd, check=True)
+        res = subprocess.run([str(exe)], capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f"{name} failed (rc={res.returncode}):\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+        print(res.stdout.strip())
+
+
 if __name__ == "__main__":
     test_static_redlines()
     test_suite_protocol_and_policy()
     test_suite_fat_and_stage2_mock()
+    test_suite_btsk_host()
     print("ALL_BT_STAGE2_STAGE3_HOST_TESTS_PASS")

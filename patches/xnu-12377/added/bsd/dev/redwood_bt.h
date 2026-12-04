@@ -111,16 +111,22 @@
 
 #define QCA_HCI_EVT_INQ_COMPLETE        0x01u
 #define QCA_HCI_EVT_INQ_RESULT          0x02u
+#define QCA_HCI_EVT_CONN_COMPLETE       0x03u
+#define QCA_HCI_EVT_DISCONN_COMPLETE    0x05u
 #define QCA_HCI_EVT_CMD_COMPLETE        0x0eu
 #define QCA_HCI_EVT_CMD_STATUS          0x0fu
 #define QCA_HCI_EVT_HW_ERROR            0x10u
 #define QCA_HCI_EVT_INQ_RSSI            0x22u
+#define QCA_HCI_EVT_SYNC_CONN_COMPLETE  0x2cu
 #define QCA_HCI_EVT_EXT_INQ_RESULT      0x2fu
 #define QCA_HCI_EVT_LE_META             0x3eu
 #define QCA_HCI_EVT_VENDOR              0xffu
 
+#define QCA_HCI_LE_SUB_CONN_COMPLETE    0x01u
 #define QCA_HCI_LE_SUB_ADV_REPORT       0x02u
+#define QCA_HCI_LE_SUB_ENH_CONN_COMP    0x0au
 #define QCA_HCI_LE_SUB_EXT_ADV_REPORT   0x0du
+#define QCA_HCI_LE_SUB_CIS_ESTABLISHED  0x19u
 
 #define QCA_IBS_SLEEP_IND               0xfeu
 #define QCA_IBS_WAKE_IND                0xfdu
@@ -131,11 +137,17 @@
 #define QCA_HCI_OP_CREATE_CONN          0x0405u
 #define QCA_HCI_OP_DISCONNECT           0x0406u
 #define QCA_HCI_OP_SETUP_SYNC_CONN      0x0428u
+#define QCA_HCI_OP_ACCEPT_SYNC_CONN     0x0429u
 #define QCA_HCI_OP_ENH_SETUP_SYNC       0x043du
+#define QCA_HCI_OP_ENH_ACCEPT_SYNC      0x043eu
+#define QCA_HCI_OP_SNIFF_MODE           0x0803u
+#define QCA_HCI_OP_WR_LINK_POLICY       0x080du
+#define QCA_HCI_OP_WR_DEF_LINK_POLICY   0x080fu
 #define QCA_HCI_OP_SET_EVENT_MASK       0x0c01u
 #define QCA_HCI_OP_RESET                0x0c03u
 #define QCA_HCI_OP_WRITE_LOCAL_NAME     0x0c13u
 #define QCA_HCI_OP_WRITE_SCAN_ENABLE    0x0c1au
+#define QCA_HCI_OP_WR_CLASS_OF_DEV      0x0c24u
 #define QCA_HCI_OP_WR_SCO_FLOW_CTL      0x0c2fu
 #define QCA_HCI_OP_WRITE_INQ_MODE       0x0c45u
 #define QCA_HCI_OP_RD_DEF_ERR_DATA_RPT  0x0c5au
@@ -150,6 +162,7 @@
 #define QCA_HCI_OP_LE_SET_EXT_SCAN_ENA  0x2042u
 #define QCA_HCI_OP_LE_EXT_CREATE_CONN   0x2043u
 #define QCA_HCI_OP_LE_RD_PER_ADV_SZ     0x204au
+#define QCA_HCI_OP_LE_CREATE_CIS        0x2064u
 
 #define QCA_EDL_PATCH_CMD_OPCODE        0xfc00u
 #define QCA_PRE_SHUTDOWN_CMD_OPCODE     0xfc08u
@@ -311,6 +324,28 @@ struct redwood_bt_h4_tx_state {
 	uint32_t iso_pkts;      /* TX ISO packets (LE Audio) */
 };
 
+#define REDWOOD_BT_MAX_ACL_HANDLES      8u
+#define REDWOOD_BT_MAX_SCO_HANDLES      2u
+#define REDWOOD_BT_MAX_ISO_HANDLES      2u
+#define REDWOOD_BT_HANDLE_NONE          0xffffu
+
+/* Snapshot of live Bluetooth A2DP/HFP/LE-Audio transport links for audio routing coordination. */
+struct redwood_bt_audio_link {
+	uint8_t  serving;       /* 1 when QCC2072 is ready & serving bluetoothd */
+	uint8_t  acl_active_cnt;/* active Classic/LE ACL connections (A2DP / HID / GATT) */
+	uint8_t  sco_active_cnt;/* active HFP SCO/eSCO voice connections */
+	uint8_t  iso_active_cnt;/* active LE Audio CIS/ISO connections */
+	uint16_t sco_handle;    /* primary active SCO/eSCO handle (REDWOOD_BT_HANDLE_NONE if none) */
+	uint8_t  sco_air_mode;  /* 0=u-law, 1=A-law, 2=CVSD, 3=transparent/mSBC */
+	uint8_t  sco_link_type; /* 0=SCO, 2=eSCO */
+	uint32_t acl_tx_pkts;
+	uint32_t acl_rx_pkts;
+	uint32_t sco_tx_pkts;
+	uint32_t sco_rx_pkts;
+	uint32_t iso_tx_pkts;
+	uint32_t iso_rx_pkts;
+};
+
 /* Stateful H4-frame-aware RX stream filter (0x1002 octet 18 patcher + telemetry observer) */
 struct redwood_bt_rx_filter_state {
 	uint8_t  supp_matched;
@@ -324,7 +359,7 @@ struct redwood_bt_rx_filter_state {
 	uint8_t  evt_code;
 	uint8_t  evt_plen;
 	uint8_t  evt_idx;
-	uint8_t  evt_hdr[8];
+	uint8_t  evt_hdr[18];
 	uint8_t  evt_b14;       /* HCI event param[14] (RSSI for 0x22/0x2f when Num_Responses==1) */
 	uint8_t  evt_last;      /* last payload byte of active HCI event (RSSI for 0x3e/0x02) */
 	uint32_t refused_cnt;
@@ -333,11 +368,22 @@ struct redwood_bt_rx_filter_state {
 	uint32_t le_adv_evts;   /* LE Advertising / Extended Advertising Report events */
 	uint32_t inq_evts;      /* Classic Inquiry Result events (0x02/0x22/0x2f) */
 	uint32_t inq_comp_evts; /* Classic Inquiry Complete events (0x01) */
+	uint32_t conn_comp_evts;/* Connection Complete / LE Conn Complete events */
+	uint32_t sync_conn_evts;/* Synchronous Connection Complete events (0x2c, HFP SCO/eSCO) */
+	uint32_t disconn_evts;  /* Disconnection Complete events (0x05) */
 	uint32_t acl_rx_pkts;   /* RX ACL frames (0x02, A2DP/HID/L2CAP/SDP) */
 	uint32_t sco_rx_pkts;   /* RX SCO/eSCO frames (0x03, HFP voice) */
 	uint32_t iso_rx_pkts;   /* RX ISO frames (0x05, LE Audio) */
 	uint32_t hw_err_evts;   /* HCI Hardware Error events (0x10) */
 	uint8_t  last_hw_err;   /* last HCI Hardware Error code */
+	uint16_t acl_handles[REDWOOD_BT_MAX_ACL_HANDLES];
+	uint8_t  acl_handle_cnt;
+	uint16_t sco_handles[REDWOOD_BT_MAX_SCO_HANDLES];
+	uint8_t  sco_handle_cnt;
+	uint8_t  sco_air_mode;
+	uint8_t  sco_link_type;
+	uint16_t iso_handles[REDWOOD_BT_MAX_ISO_HANDLES];
+	uint8_t  iso_handle_cnt;
 	bool     has_adv_rssi;
 	bool     has_inq_rssi;
 	int8_t   last_adv_rssi; /* last LE Advertising Report RSSI (dBm) */
@@ -356,8 +402,10 @@ void redwood_bt_quiesce(void);  /* Panic / single-CPU IRQ-off shutdown (no sleep
 
 bool     redwood_bt_stage3_enabled(void);  /* true on SM8750 unless nx789j_bt=0 or dadabt!=0 */
 bool     redwood_bt_sk_active(void);       /* true when redwood_bt owns com.apple.uart.sk.bluetooth */
+bool     redwood_bt_sk_is_serving(void);   /* true when QCC2072 is ready & actively serving H4 */
 void     redwood_bt_sk_put(const uint8_t *p, uint32_t n);
 uint32_t redwood_bt_sk_take(uint8_t *p, uint32_t most);
+void     redwood_bt_get_audio_link(struct redwood_bt_audio_link *out);
 
 bool     redwood_bt_is_ready(void);
 bool     redwood_bt_get_bdaddr(uint8_t out_display[6]);

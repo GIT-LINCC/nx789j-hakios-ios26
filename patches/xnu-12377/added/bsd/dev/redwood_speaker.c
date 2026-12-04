@@ -62,6 +62,7 @@
  * Register layouts: the files above, and Linux's sound/soc/codecs/aw88261.c; pins:
  * drivers/pinctrl/qcom/pinctrl-yupik.c of the same kernel and the phone's own device tree.
  */
+#ifndef HAKIOS_SPEAKER_HOST_TEST
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
@@ -77,12 +78,12 @@ extern kern_return_t thread_terminate(thread_t thread);
 extern void loader_log_putc(char c);
 extern bool hakios_soc_is_sm8750(void);
 
-static vm_offset_t tlmm, gcc, cmd_db;
+static vm_offset_t tlmm, cmd_db;
 static bool sm8750;
 static uint32_t probe_level;
 static bool leaving;                    /* on a panic's way out: nothing sleeps, nothing is said but to the loader */
 static uint16_t seen_chip_id[2];
-static uint32_t stat_starts, stat_stops, stat_faults;
+static uint32_t stat_starts, stat_stops, stat_faults, stat_route_switches;
 static int stat_temp[2], stat_vbat[2];
 static uint32_t stat_dsp_periods, stat_dsp_refused, stat_dsp_last_st;
 static bool stat_dsp_up, stat_amps_active;
@@ -381,6 +382,58 @@ register_write(uint8_t address, uint8_t reg, uint16_t value)
 	bus_give_back();
 	return answered;
 }
+#else /* HAKIOS_SPEAKER_HOST_TEST */
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+static bool leaving;
+static uint16_t seen_chip_id[2];
+static uint32_t stat_starts, stat_stops, stat_faults, stat_route_switches;
+static int stat_temp[2], stat_vbat[2];
+static bool stat_amps_active;
+
+extern bool host_i2c_read(uint8_t address, uint8_t reg, uint16_t *value);
+extern bool host_i2c_write(uint8_t address, uint8_t reg, uint16_t value);
+extern void host_wait_ms(uint32_t ms);
+
+static int
+say(const char *format, ...)
+{
+	(void)format;
+	return 0;
+}
+
+static void
+wait_ms(uint32_t ms)
+{
+	host_wait_ms(ms);
+}
+
+static void
+speaker_hw_init(void)
+{
+}
+
+static void
+show_pins(void)
+{
+}
+
+static bool
+register_read(uint8_t address, uint8_t reg, uint16_t *value)
+{
+	return host_i2c_read(address, reg, value);
+}
+
+static bool
+register_write(uint8_t address, uint8_t reg, uint16_t value)
+{
+	return host_i2c_write(address, reg, value);
+}
+#endif /* HAKIOS_SPEAKER_HOST_TEST */
 
 static const char *
 amplifier_name(uint16_t id)
@@ -425,6 +478,7 @@ amplifier_name(uint16_t id)
 
 #define SYSCTRL_PWDN            (1u << 0)
 #define SYSCTRL_AMPPD           (1u << 1)
+#define SYSCTRL_RCV_MODE        (1u << 7)       /* AW88261 hardware receiver (earpiece) protection mode */
 #define SYSCTRL_HMUTE           (1u << 8)
 #define SYSCTRL_ULS_HMUTE       (1u << 14)
 #define I2SCTRL3_TXEN           (1u << 6)
@@ -452,22 +506,37 @@ amplifier_name(uint16_t id)
 
 /* Android's configuration file ("ACF", Awinic's format; Linux: sound/soc/codecs/aw88395/aw88395_lib.c) */
 #define ACF_PROFILE_MUSIC       0
+#define ACF_PROFILE_RECEIVER    10              /* NX789J stock aw882xx_acf.bin: RCV_MODE=1, -13.500 dB */
 #define ACF_DATA_REGISTERS      4               /* a block with a header of its own and registers in it */
 #define ACF_DATA_MONITOR        10              /* the driver's "monitor": what to do when the chip is cold or the battery low */
 #define MONITOR_ROWS            8
 #define ACF_BLOCK_HEADER        0x3c
 
-struct amplifier {
-	uint8_t address;
-	unsigned device;                /* the file's device number for it (Android's sound-channel) */
-	const char *where;
-	uint16_t profile[64][2];        /* register, value */
+/* Output route modes: 0=dual speaker (Music), 1=top earpiece (Receiver profile=10), 2=external BT/USB-C (both OFF) */
+#define REDWOOD_SPK_ROUTE_SPEAKER   0u
+#define REDWOOD_SPK_ROUTE_RECEIVER  1u
+#define REDWOOD_SPK_ROUTE_EXTERNAL  2u
+#define REDWOOD_SPK_EARPIECE_IDX    1u          /* top amplifier: 0x34, dev=1, slot 1 (Right channel) */
+
+struct amplifier_profile {
+	uint16_t regs[64][2];           /* register, value */
 	unsigned count;
 	uint16_t sysctrl;               /* what the profile has for 0x04, 0x08 and 0x05 */
 	uint16_t i2sctrl3;
 	uint16_t volume_at;             /* Android's level: from the profile's 0x05, in eighths of a dB of attenuation */
-	uint16_t volume;                /* where it is now */
 	uint16_t volume_high;           /* the profile's bits 15:10 of 0x05, which the volume leaves as they are */
+	bool valid;
+};
+
+struct amplifier {
+	uint8_t address;
+	unsigned device;                /* the file's device number for it (Android's sound-channel) */
+	const char *where;
+	struct amplifier_profile music_prof;    /* profile=0: stock Music stereo speaker configuration */
+	struct amplifier_profile rcv_prof;      /* profile=10: stock Receiver hardware earpiece configuration */
+	const struct amplifier_profile *active_prof;
+	uint16_t vcalb;                 /* efuse-derived 0x50 calibration preserved across profile switches */
+	uint16_t volume;                /* where it is now */
 	bool prepared, started;
 	/* the monitor's tables (from the file) and what was last seen */
 	struct { int16_t min, max; uint16_t less; } temp_rows[MONITOR_ROWS], vbat_rows[MONITOR_ROWS];
@@ -481,6 +550,40 @@ static struct amplifier amplifiers[2] = {
 	{ .address = 0x34, .device = 1, .where = "0x34, slot 1", .temp_row = -1, .vbat_row = -1 },
 };
 static bool broken;                     /* something went wrong: both have been powered down, nothing more is done */
+static uint32_t active_route = REDWOOD_SPK_ROUTE_SPEAKER;
+static uint32_t last_below;
+
+bool redwood_speaker_set_route(uint32_t route);
+uint32_t redwood_speaker_get_route(void);
+bool redwood_speaker_has_receiver_profile(void);
+bool redwood_speaker_prepare(const uint8_t *acf, uint64_t size);
+bool redwood_speaker_start(void);
+bool redwood_speaker_volume(uint32_t below, uint32_t step_ms);
+bool redwood_speaker_healthy(void);
+uint32_t redwood_speaker_monitor(bool tell);
+void redwood_speaker_stop(void);
+void redwood_speaker_quiesce(void);
+
+static inline bool
+amp_enabled_for_route(unsigned idx, uint32_t route)
+{
+	if (route == REDWOOD_SPK_ROUTE_EXTERNAL) {
+		return false;
+	}
+	if (route == REDWOOD_SPK_ROUTE_RECEIVER) {
+		return idx == REDWOOD_SPK_EARPIECE_IDX;
+	}
+	return idx < 2u;
+}
+
+static inline const struct amplifier_profile *
+amp_target_profile(const struct amplifier *a, uint32_t route)
+{
+	if (route == REDWOOD_SPK_ROUTE_RECEIVER) {
+		return &a->rcv_prof;
+	}
+	return &a->music_prof;
+}
 
 static uint32_t
 le32(const uint8_t *p)
@@ -564,13 +667,58 @@ acf_monitor(uint16_t device, const uint8_t *block, uint32_t length)
 	}
 }
 
-/* The "Music" profile of every amplifier, from the file; false if the file is not of the shape known. */
+static bool
+acf_validate_profile(const struct amplifier *a, struct amplifier_profile *p, const char *label, bool require_rcv)
+{
+	bool have[3] = { false, false, false };
+
+	p->valid = false;
+	if (p->count == 0 || p->count > 64) {
+		return false;
+	}
+	for (unsigned r = 0; r < p->count; r++) {
+		uint16_t reg = p->regs[r][0], value = p->regs[r][1];
+
+		if (reg == AW_SYSCTRL) {
+			p->sysctrl = value;
+			have[0] = true;
+		} else if (reg == AW_I2SCTRL3) {
+			p->i2sctrl3 = value;
+			have[1] = true;
+		} else if (reg == AW_SYSCTRL2) {
+			/* the driver's aw_pid_2113_reg_val_to_db() */
+			p->volume_at = (uint16_t)(((value & 0x3ff) >> 6) * VOLUME_STEP + (value & 0x3f));
+			p->volume_high = value & 0xfc00;
+			have[2] = true;
+		} else if (reg == AW_ID || reg >= 0x70) {
+			say("speaker: device %u's %s profile writes register %#x, which is not one of the configuration's\n",
+			    a->device, label, reg);
+			return false;
+		}
+	}
+	if (!have[0] || !have[1] || !have[2] || p->volume_at >= VOLUME_LOWEST) {
+		return false;
+	}
+	if (require_rcv) {
+		/* Safety guard: hardware receiver profile MUST enable RCV_MODE and never exceed Music level */
+		if ((p->sysctrl & SYSCTRL_RCV_MODE) == 0 ||
+		    (a->music_prof.valid && p->volume_at < a->music_prof.volume_at)) {
+			say("speaker: device %u's Receiver profile rejected (sysctrl=%#06x vol=%u < music %u)\n",
+			    a->device, p->sysctrl, p->volume_at, a->music_prof.volume_at);
+			return false;
+		}
+	}
+	p->valid = true;
+	return true;
+}
+
+/* The "Music" (profile=0) and optional "Receiver" (profile=10) profiles of every amplifier, from the file. */
 static bool
 acf_profiles(const uint8_t *acf, uint64_t size)
 {
 	uint32_t entry_size, entries, at;
 
-	if (size < 0x50 || size > 0x100000) {
+	if (acf == NULL || size < 0x50 || size > 0x100000) {
 		say("speaker: the configuration file is %llu bytes: not one of Awinic's\n", size);
 		return false;
 	}
@@ -591,6 +739,8 @@ acf_profiles(const uint8_t *acf, uint64_t size)
 		uint32_t checksum, sum = 0, data_length, count;
 		const uint8_t *block = acf + offset;
 		struct amplifier *a = NULL;
+		struct amplifier_profile *dst = NULL;
+		bool is_rcv = (profile == ACF_PROFILE_RECEIVER);
 
 		memcpy(name, entry + 4, 16);
 		name[16] = 0;
@@ -598,7 +748,9 @@ acf_profiles(const uint8_t *acf, uint64_t size)
 			acf_monitor(device, acf + offset, (uint64_t)offset + length <= size ? length : 0);
 			continue;
 		}
-		if (kind != ACF_DATA_REGISTERS || profile != ACF_PROFILE_MUSIC || strcmp(name, "aw88261") != 0) {
+		if (kind != ACF_DATA_REGISTERS ||
+		    (profile != ACF_PROFILE_MUSIC && profile != ACF_PROFILE_RECEIVER) ||
+		    strcmp(name, "aw88261") != 0) {
 			continue;
 		}
 		for (unsigned i = 0; i < 2; i++) {
@@ -607,64 +759,62 @@ acf_profiles(const uint8_t *acf, uint64_t size)
 			}
 		}
 		if (a == NULL || (uint64_t)offset + length > size || length < ACF_BLOCK_HEADER + 4) {
-			say("speaker: the configuration file's entry %u (device %u) does not fit\n", e, device);
-			return false;
+			say("speaker: the configuration file's entry %u (device %u, profile %u) does not fit\n", e, device, profile);
+			if (!is_rcv) {
+				return false;
+			}
+			continue;
 		}
 		checksum = le32(block);
 		data_length = le32(block + 0x10);
 		count = le32(block + ACF_BLOCK_HEADER);
 		if (ACF_BLOCK_HEADER + data_length > length || data_length != 4 + 4 * count || count > 64 ||
 		    le32(block + 0x20) != 2 || le32(block + 0x24) != 2) {
-			say("speaker: device %u's Music profile is not a list of 16-bit registers (%u bytes, %u registers)\n", device,
-			    data_length, count);
-			return false;
+			say("speaker: device %u's %s profile is not a list of 16-bit registers (%u bytes, %u registers)\n", device,
+			    is_rcv ? "Receiver" : "Music", data_length, count);
+			if (!is_rcv) {
+				return false;
+			}
+			continue;
 		}
 		for (uint32_t i = 4; i < ACF_BLOCK_HEADER + data_length; i++) {
 			sum += block[i];
 		}
 		if (sum != checksum) {
-			say("speaker: device %u's Music profile does not add up (%#x, the file says %#x)\n", device, sum, checksum);
-			return false;
+			say("speaker: device %u's %s profile does not add up (%#x, the file says %#x)\n", device,
+			    is_rcv ? "Receiver" : "Music", sum, checksum);
+			if (!is_rcv) {
+				return false;
+			}
+			continue;
 		}
-		a->count = count;
+		dst = is_rcv ? &a->rcv_prof : &a->music_prof;
+		memset(dst, 0, sizeof(*dst));
+		dst->count = count;
 		for (uint32_t i = 0; i < count; i++) {
 			const uint8_t *pair = block + ACF_BLOCK_HEADER + 4 + 4 * i;
 
-			a->profile[i][0] = (uint16_t)(pair[0] | pair[1] << 8);
-			a->profile[i][1] = (uint16_t)(pair[2] | pair[3] << 8);
+			dst->regs[i][0] = (uint16_t)(pair[0] | pair[1] << 8);
+			dst->regs[i][1] = (uint16_t)(pair[2] | pair[3] << 8);
 		}
 	}
 	for (unsigned i = 0; i < 2; i++) {
 		struct amplifier *a = &amplifiers[i];
-		bool have[3] = { false, false, false };
 
-		for (unsigned r = 0; r < a->count; r++) {
-			uint16_t reg = a->profile[r][0], value = a->profile[r][1];
-
-			if (reg == AW_SYSCTRL) {
-				a->sysctrl = value;
-				have[0] = true;
-			} else if (reg == AW_I2SCTRL3) {
-				a->i2sctrl3 = value;
-				have[1] = true;
-			} else if (reg == AW_SYSCTRL2) {
-				/* the driver's aw_pid_2113_reg_val_to_db() */
-				a->volume_at = (uint16_t)(((value & 0x3ff) >> 6) * VOLUME_STEP + (value & 0x3f));
-				a->volume_high = value & 0xfc00;
-				have[2] = true;
-			} else if (reg == AW_ID || reg >= 0x70) {
-				say("speaker: device %u's Music profile writes register %#x, which is not one of the configuration's\n",
-				    a->device, reg);
-				return false;
-			}
-		}
-		if (a->count == 0 || !have[0] || !have[1] || !have[2] || a->volume_at >= VOLUME_LOWEST) {
+		if (!acf_validate_profile(a, &a->music_prof, "Music", false)) {
 			say("speaker: no usable Music profile for device %u (the amplifier at %#x) in the configuration file\n",
 			    a->device, a->address);
 			return false;
 		}
 		say("speaker: the amplifier %s: Music profile of %u registers; Android's volume there is -%u.%03u dB (%#x)\n", a->where,
-		    a->count, a->volume_at / 8, a->volume_at % 8 * 125, a->volume_at);
+		    a->music_prof.count, a->music_prof.volume_at / 8, a->music_prof.volume_at % 8 * 125, a->music_prof.volume_at);
+		if (a->rcv_prof.count > 0 && acf_validate_profile(a, &a->rcv_prof, "Receiver", true)) {
+			say("speaker: the amplifier %s: Receiver profile (profile=10) of %u registers; RCV_MODE=1, -%u.%03u dB (%#x)\n",
+			    a->where, a->rcv_prof.count, a->rcv_prof.volume_at / 8, a->rcv_prof.volume_at % 8 * 125,
+			    a->rcv_prof.volume_at);
+		} else {
+			a->rcv_prof.valid = false;
+		}
 	}
 	return true;
 }
@@ -685,7 +835,7 @@ power_down_now(const char *why)
 			continue;
 		}
 		if (!register_read(a->address, AW_SYSCTRL, &value)) {
-			value = a->sysctrl;
+			value = a->active_prof != NULL ? a->active_prof->sysctrl : a->music_prof.sysctrl;
 		}
 		value |= SYSCTRL_PWDN | SYSCTRL_AMPPD | SYSCTRL_HMUTE;
 		if (!register_write(a->address, AW_SYSCTRL, value) || !register_read(a->address, AW_SYSCTRL, &after)) {
@@ -751,16 +901,17 @@ sysctrl(struct amplifier *a, uint16_t bits, bool set)
 static bool
 set_volume(struct amplifier *a, uint16_t volume)
 {
+	const struct amplifier_profile *p = a->active_prof != NULL ? a->active_prof : &a->music_prof;
 	uint16_t value;
 
 	if (volume > VOLUME_LOWEST) {
 		volume = VOLUME_LOWEST;
 	}
-	if (volume < a->volume_at) {
-		volume = a->volume_at;  /* never louder than Android */
+	if (volume < p->volume_at) {
+		volume = p->volume_at;  /* never louder than Android's active profile */
 	}
 	/* (the other bits as the profile has them and as they were written: not read first, for a quick fade) */
-	value = (uint16_t)(a->volume_high | (volume / VOLUME_STEP) << 6 | volume % VOLUME_STEP);
+	value = (uint16_t)(p->volume_high | (volume / VOLUME_STEP) << 6 | volume % VOLUME_STEP);
 	if (broken || !put(a, AW_SYSCTRL2, value)) {
 		return false;
 	}
@@ -778,11 +929,76 @@ faulty(struct amplifier *a, uint16_t *status)
 	return (*status & SYSST_FAULTS) != 0;
 }
 
+/* Soft-reset and load a validated ACF profile (music_prof or rcv_prof) while the amp is powered down. */
+static bool
+program_profile(struct amplifier *a, const struct amplifier_profile *prof, const char *label)
+{
+	if (broken || prof == NULL || !prof->valid) {
+		return false;
+	}
+	say("speaker: the amplifier %s: soft reset (0x00 <- 0x55aa) for %s profile\n", a->where, label);
+	if (!register_write(a->address, AW_ID, AW_SOFT_RESET)) {
+		power_down_now("the soft reset was not acknowledged");
+		return false;
+	}
+	wait_ms(2);
+	for (unsigned r = 0; r < prof->count; r++) {
+		uint8_t reg = (uint8_t)prof->regs[r][0];
+		uint16_t value = prof->regs[r][1], now;
+
+		switch (reg) {
+		case AW_SYSINTM:
+			value = SYSINTM_DEFAULT;
+			break;
+		case AW_SYSCTRL:
+			/* the three power and mute bits stay as they are; the power stage's mute on */
+			if (!get(a, AW_SYSCTRL, &now)) {
+				power_down_now("0x04 could not be read");
+				return false;
+			}
+			value = (uint16_t)((value & ~(SYSCTRL_PWDN | SYSCTRL_AMPPD | SYSCTRL_HMUTE)) |
+			    (now & (SYSCTRL_PWDN | SYSCTRL_AMPPD | SYSCTRL_HMUTE)) | SYSCTRL_ULS_HMUTE);
+			break;
+		case AW_I2SCTRL3:
+			value &= (uint16_t)~I2SCTRL3_TXEN;
+			break;
+		case AW_VSNTM1:
+			continue;
+		}
+		if (!put(a, reg, value)) {
+			return false;
+		}
+	}
+	a->active_prof = prof;
+	if (!put(a, AW_VSNTM1, a->vcalb) || !set_volume(a, VOLUME_LOWEST)) {
+		return false;
+	}
+	return true;
+}
+
 bool
 redwood_speaker_prepare(const uint8_t *acf, uint64_t size)
 {
 	speaker_hw_init();
 	broken = false;
+	active_route = REDWOOD_SPK_ROUTE_SPEAKER;
+	last_below = 0;
+	for (unsigned i = 0; i < 2; i++) {
+		struct amplifier *a = &amplifiers[i];
+
+		memset(&a->music_prof, 0, sizeof(a->music_prof));
+		memset(&a->rcv_prof, 0, sizeof(a->rcv_prof));
+		a->active_prof = NULL;
+		a->vcalb = 0;
+		a->volume = VOLUME_LOWEST;
+		a->prepared = false;
+		a->started = false;
+		a->temp_count = 0;
+		a->vbat_count = 0;
+		a->looks = 0;
+		a->temp_row = -1;
+		a->vbat_row = -1;
+	}
 	say("speaker: the amplifiers are prepared as Android's driver prepares them; the I2C pins as found:\n");
 	show_pins();
 	if (!acf_profiles(acf, size)) {
@@ -807,9 +1023,9 @@ redwood_speaker_prepare(const uint8_t *acf, uint64_t size)
 		if (!get(a, AW_EFRH4, &h4) || !get(a, AW_EFRH3, &h3) || !get(a, AW_EFRL4, &l4) || !get(a, AW_EFRL3, &l3)) {
 			return false;
 		}
-		for (unsigned r = 0; r < a->count; r++) {
-			if (a->profile[r][0] == AW_DBGCTRL) {
-				ef_or = a->profile[r][1] & DBGCTRL_EF_OR;
+		for (unsigned r = 0; r < a->music_prof.count; r++) {
+			if (a->music_prof.regs[r][0] == AW_DBGCTRL) {
+				ef_or = a->music_prof.regs[r][1] & DBGCTRL_EF_OR;
 			}
 		}
 		/* the driver's aw_dev_get_icalk(), aw_dev_get_vcalk() and aw_dev_set_vcalb() */
@@ -822,44 +1038,12 @@ redwood_speaker_prepare(const uint8_t *acf, uint64_t size)
 			return false;
 		}
 		vcalb = (uint16_t)(8192 * icalk / vcalk);
+		a->vcalb = vcalb;
 		say("speaker: the amplifier %s: fuses %#06x %#06x %#06x %#06x: icalk %d, vcalk %d, so 0x50 is to be %#06x\n", a->where,
 		    h4, h3, l4, l3, icalk, vcalk, vcalb);
 
-		say("speaker: the amplifier %s: soft reset (0x00 <- 0x55aa), as the driver does it first\n", a->where);
 		a->prepared = true;
-		if (!register_write(a->address, AW_ID, AW_SOFT_RESET)) {
-			power_down_now("the soft reset was not acknowledged");
-			return false;
-		}
-		wait_ms(2);
-		for (unsigned r = 0; r < a->count; r++) {
-			uint8_t reg = (uint8_t)a->profile[r][0];
-			uint16_t value = a->profile[r][1], now;
-
-			switch (reg) {
-			case AW_SYSINTM:
-				value = SYSINTM_DEFAULT;
-				break;
-			case AW_SYSCTRL:
-				/* the three power and mute bits stay as they are; the power stage's mute on */
-				if (!get(a, AW_SYSCTRL, &now)) {
-					power_down_now("0x04 could not be read");
-					return false;
-				}
-				value = (uint16_t)((value & ~(SYSCTRL_PWDN | SYSCTRL_AMPPD | SYSCTRL_HMUTE)) |
-				    (now & (SYSCTRL_PWDN | SYSCTRL_AMPPD | SYSCTRL_HMUTE)) | SYSCTRL_ULS_HMUTE);
-				break;
-			case AW_I2SCTRL3:
-				value &= (uint16_t)~I2SCTRL3_TXEN;
-				break;
-			case AW_VSNTM1:
-				continue;
-			}
-			if (!put(a, reg, value)) {
-				return false;
-			}
-		}
-		if (!put(a, AW_VSNTM1, vcalb) || !set_volume(a, VOLUME_LOWEST)) {
+		if (!program_profile(a, &a->music_prof, "Music")) {
 			return false;
 		}
 	}
@@ -867,73 +1051,139 @@ redwood_speaker_prepare(const uint8_t *acf, uint64_t size)
 	return true;
 }
 
-bool
-redwood_speaker_start(void)
+static bool
+start_one(struct amplifier *a)
 {
-	for (unsigned i = 0; i < 2; i++) {
-		struct amplifier *a = &amplifiers[i];
-		uint16_t status = 0, interrupts = 0;
-		unsigned tries;
+	uint16_t status = 0, interrupts = 0;
+	unsigned tries;
 
-		if (broken || !a->prepared) {
+	if (broken || !a->prepared || a->active_prof == NULL) {
+		return false;
+	}
+	say("speaker: the amplifier %s: power-down off\n", a->where);
+	a->started = true;
+	if (!sysctrl(a, SYSCTRL_PWDN, false)) {
+		return false;
+	}
+	wait_ms(2);
+	for (tries = 0; tries < STATUS_TRIES; tries++) {
+		if (!get(a, AW_SYSST, &status)) {
+			power_down_now("the status could not be read");
 			return false;
 		}
-		say("speaker: the amplifier %s: power-down off\n", a->where);
-		a->started = true;
-		if (!sysctrl(a, SYSCTRL_PWDN, false)) {
-			return false;
+		if ((status & SYSST_PLL_CHECK) == SYSST_PLL_CHECK) {
+			break;
 		}
 		wait_ms(2);
-		for (tries = 0; tries < STATUS_TRIES; tries++) {
-			if (!get(a, AW_SYSST, &status)) {
-				power_down_now("the status could not be read");
-				return false;
-			}
-			if ((status & SYSST_PLL_CHECK) == SYSST_PLL_CHECK) {
-				break;
-			}
-			wait_ms(2);
+	}
+	say("speaker: the amplifier %s: status %#06x: its PLL %s\n", a->where, status, tries < STATUS_TRIES ?
+	    "IS LOCKED to the bit clock" : "DOES NOT LOCK: no clock?");
+	if (tries == STATUS_TRIES) {
+		power_down_now("an amplifier's PLL does not lock");
+		return false;
+	}
+	say("speaker: the amplifier %s: amplifier power-down off\n", a->where);
+	if (!sysctrl(a, SYSCTRL_AMPPD, false)) {
+		return false;
+	}
+	wait_ms(1);
+	for (tries = 0; tries < STATUS_TRIES; tries++) {
+		if (faulty(a, &status)) {
+			break;
 		}
-		say("speaker: the amplifier %s: status %#06x: its PLL %s\n", a->where, status, tries < STATUS_TRIES ?
-		    "IS LOCKED to the bit clock" : "DOES NOT LOCK: no clock?");
-		if (tries == STATUS_TRIES) {
-			power_down_now("an amplifier's PLL does not lock");
-			return false;
+		if ((status & SYSST_CHECK) == SYSST_CHECK) {
+			break;
 		}
-		say("speaker: the amplifier %s: amplifier power-down off\n", a->where);
-		if (!sysctrl(a, SYSCTRL_AMPPD, false)) {
+		wait_ms(2);
+	}
+	say("speaker: the amplifier %s: status %#06x\n", a->where, status);
+	if ((status & SYSST_FAULTS) != 0 || (status & SYSST_CHECK) != SYSST_CHECK) {
+		power_down_now((status & SYSST_FAULTS) ? "an amplifier reports a fault" : "an amplifier's status is not as "
+		    "the driver wants it");
+		return false;
+	}
+	if (!put(a, AW_I2SCTRL3, a->active_prof->i2sctrl3) ||   /* the feedback on, as the profile has it */
+	    !sysctrl(a, SYSCTRL_ULS_HMUTE, false) || !sysctrl(a, SYSCTRL_HMUTE, false)) {
+		return false;
+	}
+	if (!get(a, AW_SYSINT, &interrupts) || !get(a, AW_SYSINT, &interrupts) || !put(a, AW_SYSINTM, SYSINTM_DEFAULT)) {
+		power_down_now("the interrupts could not be read");
+		return false;
+	}
+	if (faulty(a, &status)) {
+		say("speaker: the amplifier %s: status %#06x\n", a->where, status);
+		power_down_now("an amplifier reports a fault");
+		return false;
+	}
+	say("speaker: THE AMPLIFIER %s RUNS, unmuted at the lowest volume (status %#06x)\n", a->where, status);
+	return true;
+}
+
+static bool
+stop_one(struct amplifier *a)
+{
+	const struct amplifier_profile *p = a->active_prof != NULL ? a->active_prof : &a->music_prof;
+
+	if (!a->started) {
+		return true;
+	}
+	say("speaker: the amplifier %s is stopped as Android's driver stops it\n", a->where);
+	if (!sysctrl(a, SYSCTRL_ULS_HMUTE, true)) {
+		return false;
+	}
+	while (a->volume < VOLUME_LOWEST) {
+		if (!set_volume(a, (uint16_t)(a->volume + VOLUME_STEP > VOLUME_LOWEST ? VOLUME_LOWEST : a->volume +
+		    VOLUME_STEP))) {
 			return false;
 		}
 		wait_ms(1);
-		for (tries = 0; tries < STATUS_TRIES; tries++) {
-			if (faulty(a, &status)) {
-				break;
+	}
+	if (!sysctrl(a, SYSCTRL_HMUTE, true) || !put(a, AW_I2SCTRL3, (uint16_t)(p->i2sctrl3 & ~I2SCTRL3_TXEN))) {
+		return false;
+	}
+	wait_ms(1);
+	if (!sysctrl(a, SYSCTRL_AMPPD, true) || !sysctrl(a, SYSCTRL_PWDN, true)) {
+		return false;
+	}
+	a->started = false;
+	say("speaker: THE AMPLIFIER %s IS POWERED DOWN\n", a->where);
+	return true;
+}
+
+bool
+redwood_speaker_start(void)
+{
+	if (active_route == REDWOOD_SPK_ROUTE_EXTERNAL) {
+		/* External route (BT A2DP/HFP or USB-C): keep both local AW88261 powered down */
+		for (unsigned i = 0; i < 2; i++) {
+			if (amplifiers[i].started && !stop_one(&amplifiers[i])) {
+				return false;
 			}
-			if ((status & SYSST_CHECK) == SYSST_CHECK) {
-				break;
+		}
+		stat_amps_active = false;
+		return !broken;
+	}
+	for (unsigned i = 0; i < 2; i++) {
+		struct amplifier *a = &amplifiers[i];
+
+		if (!amp_enabled_for_route(i, active_route)) {
+			if (a->started && !stop_one(a)) {
+				return false;
 			}
-			wait_ms(2);
+			continue;
 		}
-		say("speaker: the amplifier %s: status %#06x\n", a->where, status);
-		if ((status & SYSST_FAULTS) != 0 || (status & SYSST_CHECK) != SYSST_CHECK) {
-			power_down_now((status & SYSST_FAULTS) ? "an amplifier reports a fault" : "an amplifier's status is not as "
-			    "the driver wants it");
+		const struct amplifier_profile *want = amp_target_profile(a, active_route);
+		if (broken || !a->prepared || !want->valid) {
 			return false;
 		}
-		if (!put(a, AW_I2SCTRL3, a->i2sctrl3) ||        /* the feedback on, as the profile has it */
-		    !sysctrl(a, SYSCTRL_ULS_HMUTE, false) || !sysctrl(a, SYSCTRL_HMUTE, false)) {
+		if (a->active_prof != want) {
+			if (!program_profile(a, want, active_route == REDWOOD_SPK_ROUTE_RECEIVER ? "Receiver" : "Music")) {
+				return false;
+			}
+		}
+		if (!start_one(a)) {
 			return false;
 		}
-		if (!get(a, AW_SYSINT, &interrupts) || !get(a, AW_SYSINT, &interrupts) || !put(a, AW_SYSINTM, SYSINTM_DEFAULT)) {
-			power_down_now("the interrupts could not be read");
-			return false;
-		}
-		if (faulty(a, &status)) {
-			say("speaker: the amplifier %s: status %#06x\n", a->where, status);
-			power_down_now("an amplifier reports a fault");
-			return false;
-		}
-		say("speaker: THE AMPLIFIER %s RUNS, unmuted at the lowest volume (status %#06x)\n", a->where, status);
 	}
 	stat_starts++;
 	stat_amps_active = true;
@@ -945,26 +1195,39 @@ redwood_speaker_volume(uint32_t below, uint32_t step_ms)
 {
 	uint16_t status;
 
+	last_below = below;
+	if (active_route == REDWOOD_SPK_ROUTE_EXTERNAL) {
+		return !broken;
+	}
 	for (unsigned i = 0; i < 2; i++) {
+		if (!amp_enabled_for_route(i, active_route)) {
+			continue;
+		}
 		struct amplifier *a = &amplifiers[i];
-		uint32_t target = a->volume_at + below;
+		const struct amplifier_profile *p = a->active_prof;
+		uint32_t target;
 
-		if (broken || !a->started) {
+		if (broken || !a->started || p == NULL) {
 			return false;
 		}
+		target = p->volume_at + below;
 		if (target > VOLUME_LOWEST) {
 			target = VOLUME_LOWEST;
 		}
 		say("speaker: the amplifier %s: the volume to -%u.%03u dB (Android's level less %u.%03u dB), 6 dB a step every %u ms\n",
-		    a->where, target / 8, target % 8 * 125, (target - a->volume_at) / 8, (target - a->volume_at) % 8 * 125, step_ms);
+		    a->where, target / 8, target % 8 * 125, (target - p->volume_at) / 8, (target - p->volume_at) % 8 * 125, step_ms);
 	}
-	/* both together, a step every step_ms, the status looked at after every step */
+	/* enabled amp(s) together, a step every step_ms, the status looked at after every step */
 	for (;;) {
 		bool moved = false;
 
 		for (unsigned i = 0; i < 2; i++) {
+			if (!amp_enabled_for_route(i, active_route)) {
+				continue;
+			}
 			struct amplifier *a = &amplifiers[i];
-			uint32_t target = a->volume_at + below, next;
+			const struct amplifier_profile *p = a->active_prof;
+			uint32_t target = p->volume_at + below, next;
 
 			if (target > VOLUME_LOWEST) {
 				target = VOLUME_LOWEST;
@@ -1091,34 +1354,91 @@ redwood_speaker_stop(void)
 		return;                 /* (already powered down) */
 	}
 	for (unsigned i = 0; i < 2; i++) {
-		struct amplifier *a = &amplifiers[i];
-
-		if (!a->started) {
-			continue;
-		}
-		say("speaker: the amplifier %s is stopped as Android's driver stops it\n", a->where);
-		if (!sysctrl(a, SYSCTRL_ULS_HMUTE, true)) {
+		if (!stop_one(&amplifiers[i])) {
 			return;
 		}
-		while (a->volume < VOLUME_LOWEST) {
-			if (!set_volume(a, (uint16_t)(a->volume + VOLUME_STEP > VOLUME_LOWEST ? VOLUME_LOWEST : a->volume +
-			    VOLUME_STEP))) {
-				return;
-			}
-			wait_ms(1);
-		}
-		if (!sysctrl(a, SYSCTRL_HMUTE, true) || !put(a, AW_I2SCTRL3, (uint16_t)(a->i2sctrl3 & ~I2SCTRL3_TXEN))) {
-			return;
-		}
-		wait_ms(1);
-		if (!sysctrl(a, SYSCTRL_AMPPD, true) || !sysctrl(a, SYSCTRL_PWDN, true)) {
-			return;
-		}
-		a->started = false;
-		say("speaker: THE AMPLIFIER %s IS POWERED DOWN\n", a->where);
 	}
 	stat_stops++;
 	stat_amps_active = false;
+}
+
+bool
+redwood_speaker_set_route(uint32_t route)
+{
+	bool was_running;
+
+	if (broken || route > REDWOOD_SPK_ROUTE_EXTERNAL) {
+		return false;
+	}
+	if (route == active_route) {
+		return true;
+	}
+	if (route == REDWOOD_SPK_ROUTE_RECEIVER) {
+		struct amplifier *ear = &amplifiers[REDWOOD_SPK_EARPIECE_IDX];
+
+		if (!ear->prepared || !ear->rcv_prof.valid) {
+			say("speaker: Receiver route requested but profile=10 is unavailable on %s\n", ear->where);
+			return false;
+		}
+	} else if (route == REDWOOD_SPK_ROUTE_SPEAKER) {
+		if (!amplifiers[0].prepared || !amplifiers[1].prepared ||
+		    !amplifiers[0].music_prof.valid || !amplifiers[1].music_prof.valid) {
+			return false;
+		}
+	}
+	was_running = amplifiers[0].started || amplifiers[1].started;
+	if (was_running) {
+		redwood_speaker_stop();
+		if (broken) {
+			return false;
+		}
+	}
+	active_route = route;
+	if (route == REDWOOD_SPK_ROUTE_EXTERNAL) {
+		/* External BT A2DP/HFP or USB-C audio owns output: keep both AW88261 powered down */
+		stat_route_switches++;
+		say("speaker: route -> EXTERNAL (dual AW88261 muted & powered down)\n");
+		return true;
+	}
+	if (route == REDWOOD_SPK_ROUTE_RECEIVER) {
+		/* Bottom amp (0x35) stays muted/powered down; reprogram ONLY top amp (0x34) to profile=10 */
+		struct amplifier *ear = &amplifiers[REDWOOD_SPK_EARPIECE_IDX];
+
+		if (!program_profile(ear, &ear->rcv_prof, "Receiver")) {
+			return false;
+		}
+		say("speaker: route -> RECEIVER (top %s profile=10 RCV_MODE=1 -%u.%03u dB; bottom %s OFF)\n",
+		    ear->where, ear->rcv_prof.volume_at / 8, ear->rcv_prof.volume_at % 8 * 125, amplifiers[0].where);
+	} else {
+		/* Restore dual-amp stock Music profile (profile=0) */
+		for (unsigned i = 0; i < 2; i++) {
+			struct amplifier *a = &amplifiers[i];
+
+			if (a->active_prof != &a->music_prof && !program_profile(a, &a->music_prof, "Music")) {
+				return false;
+			}
+		}
+		say("speaker: route -> SPEAKER (dual AW88261 Music profile=0)\n");
+	}
+	stat_route_switches++;
+	if (was_running) {
+		if (!redwood_speaker_start() || !redwood_speaker_volume(last_below, 1)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+uint32_t
+redwood_speaker_get_route(void)
+{
+	return active_route;
+}
+
+bool
+redwood_speaker_has_receiver_profile(void)
+{
+	return amplifiers[REDWOOD_SPK_EARPIECE_IDX].rcv_prof.valid;
 }
 
 void
@@ -1129,12 +1449,20 @@ redwood_speaker_quiesce(void)
 	for (unsigned i = 0; i < 2; i++) {
 		any |= amplifiers[i].started;
 	}
+#ifndef HAKIOS_SPEAKER_HOST_TEST
 	if (!any || tlmm == 0) {
 		return;
 	}
+#else
+	if (!any) {
+		return;
+	}
+#endif
 	leaving = true;
 	power_down_now("the kernel is on its way out");
 }
+
+#ifndef HAKIOS_SPEAKER_HOST_TEST
 
 /* ---- speaker_probe=N: a look ------------------------------------------------------------------------ */
 
@@ -1203,7 +1531,7 @@ rpmh_address(const char *name)
 		const struct cmd_db_slave *slave = &db->slave[s];
 		const struct cmd_db_entry *entry = (const struct cmd_db_entry *)(db->data + slave->header_offset);
 
-		if (slave->id == 0 || slave->header_offset >= CMD_DB_SIZE - 0x1000 || slave->count > 512) {
+		if (slave->id == 0 || (uint32_t)slave->header_offset >= CMD_DB_SIZE - 0x1000 || slave->count > 512) {
 			continue;
 		}
 		for (unsigned i = 0; i < slave->count; i++) {
@@ -1245,7 +1573,7 @@ probe_thread(__unused void *parameter, __unused wait_result_t result)
 	    sm8750 ? 1u : 0u, probe_level, pin_sda, pin_scl);
 	show_pins();
 	if (!sm8750) {
-		gcc = ml_io_map(GCC_PHYS, GCC_SIZE);
+		(void)ml_io_map(GCC_PHYS, GCC_SIZE);
 		cmd_db = ml_io_map_wcomb(CMD_DB_PHYS, CMD_DB_SIZE);      /* memory, not registers: no alignment rules */
 		show_power();
 	}
@@ -1271,12 +1599,14 @@ redwood_speaker_audio_stats_set(uint32_t periods, uint32_t refused, uint32_t las
 static int
 sysctl_nx789j_speaker_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
 {
-	char buf[256];
+	char buf[320];
 	int n;
+	size_t len;
 
 	n = snprintf(buf, sizeof(buf),
 	    "sm8750=%u probe=%u chip0=0x%04x chip1=0x%04x prep=%u/%u on=%u/%u broken=%u "
 	    "vol=%u/%u temp=%d/%d vbat=%d/%d starts=%u stops=%u faults=%u "
+	    "route=%u rcv_prof=%u rsw=%u "
 	    "dsp_up=%u periods=%u refused=%u last_st=0x%x active=%u",
 	    sm8750 ? 1u : 0u, probe_level, seen_chip_id[0], seen_chip_id[1],
 	    amplifiers[0].prepared ? 1u : 0u, amplifiers[1].prepared ? 1u : 0u,
@@ -1284,9 +1614,11 @@ sysctl_nx789j_speaker_stats(__unused struct sysctl_oid *oidp, __unused void *arg
 	    broken ? 1u : 0u, amplifiers[0].volume, amplifiers[1].volume,
 	    stat_temp[0], stat_temp[1], stat_vbat[0], stat_vbat[1],
 	    stat_starts, stat_stops, stat_faults,
+	    active_route, amplifiers[REDWOOD_SPK_EARPIECE_IDX].rcv_prof.valid ? 1u : 0u, stat_route_switches,
 	    stat_dsp_up ? 1u : 0u, stat_dsp_periods, stat_dsp_refused, stat_dsp_last_st,
 	    stat_amps_active ? 1u : 0u);
-	return SYSCTL_OUT(req, buf, (size_t)n + 1);
+	len = (n < 0) ? 0 : ((size_t)n >= sizeof(buf) ? sizeof(buf) - 1 : (size_t)n);
+	return SYSCTL_OUT(req, buf, len + 1);
 }
 
 SYSCTL_PROC(_hw, OID_AUTO, nx789j_speaker_stats,
@@ -1311,3 +1643,37 @@ redwood_speaker_init(void)
 		thread_deallocate(thread);
 	}
 }
+#else /* HAKIOS_SPEAKER_HOST_TEST */
+struct redwood_speaker_test_state {
+	bool broken;
+	uint32_t active_route;
+	uint32_t starts, stops, faults, route_switches;
+	bool prepared[2], started[2], music_valid[2], rcv_valid[2];
+	uint16_t volume[2], music_vol_at[2], rcv_vol_at[2], active_sysctrl[2], vcalb[2];
+};
+
+void redwood_speaker_test_snapshot(struct redwood_speaker_test_state *out);
+
+void
+redwood_speaker_test_snapshot(struct redwood_speaker_test_state *out)
+{
+	memset(out, 0, sizeof(*out));
+	out->broken = broken;
+	out->active_route = active_route;
+	out->starts = stat_starts;
+	out->stops = stat_stops;
+	out->faults = stat_faults;
+	out->route_switches = stat_route_switches;
+	for (unsigned i = 0; i < 2; i++) {
+		out->prepared[i] = amplifiers[i].prepared;
+		out->started[i] = amplifiers[i].started;
+		out->music_valid[i] = amplifiers[i].music_prof.valid;
+		out->rcv_valid[i] = amplifiers[i].rcv_prof.valid;
+		out->volume[i] = amplifiers[i].volume;
+		out->music_vol_at[i] = amplifiers[i].music_prof.volume_at;
+		out->rcv_vol_at[i] = amplifiers[i].rcv_prof.volume_at;
+		out->active_sysctrl[i] = amplifiers[i].active_prof != NULL ? amplifiers[i].active_prof->sysctrl : 0;
+		out->vcalb[i] = amplifiers[i].vcalb;
+	}
+}
+#endif /* !HAKIOS_SPEAKER_HOST_TEST */
