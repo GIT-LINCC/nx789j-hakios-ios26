@@ -396,6 +396,9 @@ emu_mmio_rd32(void *ctx, enum hakios_ipa_mmio_space sp, uint32_t off)
 		break;
 	case HAKIOS_IPA_SPACE_REG:
 		assert(off < sizeof(e->ipa_regs));
+		/* XPU guard: HLOS (EE=0) MUST NEVER raw-read Modem EE=1+ IRQ banks (0xD000+) or stats regs (0x06D0..0x07DF) */
+		assert(off < HAKIOS_IPA_REG_IRQ_STTS_EE(1u));
+		assert(off < 0x06D0u || off >= 0x07E0u);
 		val = e->ipa_regs[off >> 2];
 		break;
 	case HAKIOS_IPA_SPACE_SRAM:
@@ -456,6 +459,9 @@ emu_mmio_wr32(void *ctx, enum hakios_ipa_mmio_space sp, uint32_t off, uint32_t v
 	}
 	if (sp == HAKIOS_IPA_SPACE_REG) {
 		assert(off < sizeof(e->ipa_regs));
+		/* XPU guard: HLOS (EE=0) MUST NEVER raw-write Modem EE=1+ IRQ banks (0xD000+) or stats regs (0x06D0..0x07DF) */
+		assert(off < 0xD000u);
+		assert(off < 0x06D0u || off >= 0x07E0u);
 		/* CLKON_CFG must NEVER be written on IPA >= v4.5 */
 		assert(off != HAKIOS_IPA_REG_CLKON_CFG);
 		/* ENDP_INIT_HDR_METADATA_MASK_n (0x1018) is CONS-only (min_ep=13 on IPA v5.5) */
@@ -1618,6 +1624,8 @@ test_full_lifecycle_and_data_plane(void)
 	e->ipa_sram[(sram_b + k_sram_regions[SRAM_MODEM_HEADER].offset) >> 2] = 0xAA55AA55u;
 	e->ipa_sram[(sram_b + k_sram_regions[SRAM_MODEM_PROC_CTX].offset) >> 2] = 0xAA55AA55u;
 	e->ipa_sram[(sram_b + k_sram_regions[SRAM_STATS_QUOTA_MODEM].offset) >> 2] = 0xAA55AA55u;
+	e->ipa_sram[(sram_b + k_sram_regions[SRAM_STATS_FILTER_ROUTE].offset) >> 2] = 0x11223344u; /* AP FNR idx 0 untouched */
+	e->ipa_sram[(sram_b + k_sram_regions[SRAM_STATS_FILTER_ROUTE].offset + HAKIOS_IPA_Q6_FNR_START_IDX * 16u) >> 2] = 0xAA55AA55u;
 	e->ipa_sram[(sram_b + k_sram_regions[SRAM_MODEM].offset) >> 2] = 0xAA55AA55u;
 	e->ipa_sram[(sram_b + k_sram_regions[SRAM_PDN_CONFIG].offset) >> 2] = 0xAA55AA55u;
 	((uint32_t *)q6_smem_buf)[0x1000u >> 2] = 0xBEEFCAFEu;
@@ -1654,6 +1662,8 @@ test_full_lifecycle_and_data_plane(void)
 	assert(e->ipa_sram[(sram_b + k_sram_regions[SRAM_MODEM_HEADER].offset) >> 2] == 0u);
 	assert(e->ipa_sram[(sram_b + k_sram_regions[SRAM_MODEM_PROC_CTX].offset) >> 2] == 0u);
 	assert(e->ipa_sram[(sram_b + k_sram_regions[SRAM_STATS_QUOTA_MODEM].offset) >> 2] == 0u);
+	assert(e->ipa_sram[(sram_b + k_sram_regions[SRAM_STATS_FILTER_ROUTE].offset) >> 2] == 0x11223344u);
+	assert(e->ipa_sram[(sram_b + k_sram_regions[SRAM_STATS_FILTER_ROUTE].offset + HAKIOS_IPA_Q6_FNR_START_IDX * 16u) >> 2] == 0u);
 	assert(e->ipa_sram[(sram_b + k_sram_regions[SRAM_MODEM].offset) >> 2] == 0u);
 	assert(e->ipa_sram[(sram_b + k_sram_regions[SRAM_PDN_CONFIG].offset) >> 2] == 0u);
 	assert(((uint32_t *)q6_smem_buf)[0x1000u >> 2] == 0u);
@@ -2132,6 +2142,8 @@ def check_static_invariants() -> None:
     assert 'if (!PE_parse_boot_argn("bb_ipa", &bb_ipa, sizeof(bb_ipa)) || bb_ipa == 0u)' in src
     # D3-4 invariant: ipa_pdp_proto_input must NOT double-increment packets_in/bytes_in
     assert "ifnet_stat_increment_in(interface, 1," not in src, "duplicate RX stats increment in ipa_pdp_proto_input"
+    # XPU invariant: HLOS must NEVER read/write Modem EE=1 IRQ registers directly
+    assert "IRQ_STTS_EE(1" not in src and "IRQ_EN_EE(1" not in src, "forbidden Modem EE=1 raw MMIO access in hakios_ipa_v55.c"
     print("  PASS: clean-room, zero ml_io_unmap, zero LUN5/UFS, read-only sysctl, bb_ipa=0 default, 1x RX stats & SM8750 constants verified")
 
 

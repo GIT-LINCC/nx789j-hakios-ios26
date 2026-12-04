@@ -4215,12 +4215,9 @@ hakios_ipa_dump_fault_regs(const char *tag)
 	if (!g_ipa.initialized || (!g_ipa.rpmh_active && g_ipa.ops.rpmh_vote != NULL)) {
 		return;
 	}
+	/* Strictly HLOS (EE=0) registers only: NEVER touch Modem EE=1 (0xD000+) or raw stats MMIO (0x0700+) */
 	uint32_t irq0 = ipa_rd32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_IRQ_STTS_EE(0u));
 	uint32_t en0  = ipa_rd32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_IRQ_EN_EE(0u));
-	uint32_t irq1 = ipa_rd32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_IRQ_STTS_EE(1u));
-	uint32_t en1  = ipa_rd32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_IRQ_EN_EE(1u));
-	uint32_t fnr4 = ipa_rd32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_STAT_FILTER_IPV4_BASE);
-	uint32_t rt4  = ipa_rd32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_STAT_ROUTER_IPV4_BASE);
 	uint32_t st2  = ipa_rd32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_STATUS(HAKIOS_IPA_EP_AP_MODEM_TX));
 	uint32_t st24 = ipa_rd32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_STATUS(HAKIOS_IPA_EP_AP_MODEM_RX));
 	uint32_t glob = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_GLOB_IRQ_STTS);
@@ -4237,8 +4234,8 @@ hakios_ipa_dump_fault_regs(const char *tag)
 	}
 	char fbuf[256];
 	(void)snprintf(fbuf, sizeof(fbuf),
-	    "fault_dump(%s): ee0=0x%x/0x%x ee1=0x%x/0x%x fnr=0x%x/0x%x epst(2=0x%x,24=0x%x) gsi(g=0x%x,e=0x%x) smmu(fsr=0x%x,far=0x%llx) flt=%u/%u",
-	    tag != NULL ? tag : "?", irq0, en0, irq1, en1, fnr4, rt4, st2, st24, glob, gerr,
+	    "fault_dump(%s): ee0=0x%x/0x%x epst(2=0x%x,24=0x%x) gsi(g=0x%x,e=0x%x) smmu(fsr=0x%x,far=0x%llx) flt=%u/%u",
+	    tag != NULL ? tag : "?", irq0, en0, st2, st24, glob, gerr,
 	    fsr, (unsigned long long)far, g_ipa.ul_flt_v4_cnt, g_ipa.ul_flt_v6_cnt);
 	ipa_log(fbuf);
 }
@@ -4480,20 +4477,26 @@ hakios_ipa_ssr_post_shutdown(void)
 	if (g_ipa.chans[IPA_CHAN_CMD_TX].started && g_ipa.zero_page.iova != 0u) {
 		static const struct {
 			enum ipa_sram_id id;
+			uint16_t sub_off;
 			uint16_t max_len;
 		} k_modem_sram[6] = {
-			{ SRAM_MODEM_HEADER,       0u },
-			{ SRAM_MODEM_PROC_CTX,     0u },
-			{ SRAM_STATS_QUOTA_MODEM,  0u },
-			{ SRAM_STATS_FILTER_ROUTE, (uint16_t)HAKIOS_IPA_Q6_FNR_STATS_SIZE },
-			{ SRAM_MODEM,              0u },
-			{ SRAM_PDN_CONFIG,         0u },
+			{ SRAM_MODEM_HEADER,       0u, 0u },
+			{ SRAM_MODEM_PROC_CTX,     0u, 0u },
+			{ SRAM_STATS_QUOTA_MODEM,  0u, 0u },
+			{ SRAM_STATS_FILTER_ROUTE, (uint16_t)(HAKIOS_IPA_Q6_FNR_START_IDX * 16u), (uint16_t)HAKIOS_IPA_Q6_FNR_STATS_SIZE },
+			{ SRAM_MODEM,              0u, 0u },
+			{ SRAM_PDN_CONFIG,         0u, 0u },
 		};
 		for (uint32_t i = 0u; i < 6u; i++) {
 			const struct ipa_sram_region *r = &k_sram_regions[k_modem_sram[i].id];
-			uint32_t len = (k_modem_sram[i].max_len != 0u && k_modem_sram[i].max_len < r->size)
-			    ? (uint32_t)k_modem_sram[i].max_len : (uint32_t)r->size;
-			uint32_t abs_off = g_ipa.sram_baddr + (uint32_t)r->offset;
+			uint32_t sub = (uint32_t)k_modem_sram[i].sub_off;
+			if (sub >= (uint32_t)r->size) {
+				continue;
+			}
+			uint32_t avail = (uint32_t)r->size - sub;
+			uint32_t len = (k_modem_sram[i].max_len != 0u && k_modem_sram[i].max_len < avail)
+			    ? (uint32_t)k_modem_sram[i].max_len : avail;
+			uint32_t abs_off = g_ipa.sram_baddr + (uint32_t)r->offset + sub;
 			int rc = ipa_dma_sram_write(abs_off, len, g_ipa.zero_page.iova);
 			if (rc == 0) {
 				sram_ok++;
