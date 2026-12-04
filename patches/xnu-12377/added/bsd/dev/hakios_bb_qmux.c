@@ -1526,6 +1526,8 @@ hakios_bb_qmux_ssr_reset(struct hakios_bb_qmux *q,
 		if (q->clients[i].used != 0U) {
 			qmux_client_free(q, i);
 		}
+		/* Dead MPSS session cannot receive stale QRTR DEL_CLIENT; never leak into boot #1+ */
+		q->clients[i].release_pending = 0U;
 	}
 	{
 		struct qmux_wds_state *st = qmux_wds_state_of(q, false, false);
@@ -1533,6 +1535,11 @@ hakios_bb_qmux_ssr_reset(struct hakios_bb_qmux *q,
 			memset(st->msgid_map, 0, sizeof(st->msgid_map));
 		}
 	}
+	memset(q->uim_pending_txn, 0, sizeof(q->uim_pending_txn));
+	memset(q->uim_pending_ef, 0, sizeof(q->uim_pending_ef));
+	memset(q->uim_pending_cid, 0, sizeof(q->uim_pending_cid));
+	memset(q->uim_pending_slot, 0, sizeof(q->uim_pending_slot));
+	q->uim_pending_head = 0U;
 	q->act_registered = 0U;
 	if (sync_bufs != NULL && sync_lens != NULL) {
 		for (uint32_t ch = 0U; ch < HAKIOS_BB_QMUX_CHANNELS; ch++) {

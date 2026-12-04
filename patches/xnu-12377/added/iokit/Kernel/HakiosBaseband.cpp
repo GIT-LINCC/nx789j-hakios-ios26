@@ -2682,7 +2682,37 @@ hakios_bb_bridge_ssr_notify(void)
 
 	IOLockLock(g_bb->lock);
 	(void)hakios_bb_qmux_ssr_reset(&g_bb->qmux, sync_bufs, sync_lens);
+	g_bb->appender.pdp_blocked_mask = 0U;
+	__atomic_store_n(&g_bb->log_qmi_err, 0U, __ATOMIC_RELAXED);
+	__atomic_store_n(&g_bb->log_qmi_ms, 0U, __ATOMIC_RELAXED);
+	__atomic_store_n(&g_bb->log_drop, 0U, __ATOMIC_RELAXED);
 	IOLockUnlock(g_bb->lock);
+
+	/* Bounded drain of stale pre-SSR txq frames (IOFreeData strictly outside g_bb->lock) */
+	for (uint32_t round = 0U; round < (HAKIOS_BB_TX_QUEUE_CAP + 15U) / 16U; round++) {
+		bb_tx_item stale[16];
+		uint32_t nstale = 0U;
+
+		IOLockLock(g_bb->lock);
+		while (g_bb->tx_count > 0U && nstale < 16U) {
+			stale[nstale++] = g_bb->txq[g_bb->tx_head];
+			g_bb->txq[g_bb->tx_head].data = nullptr;
+			g_bb->txq[g_bb->tx_head].len = 0U;
+			g_bb->tx_head = (g_bb->tx_head + 1U) % HAKIOS_BB_TX_QUEUE_CAP;
+			g_bb->tx_count--;
+		}
+		IOLockUnlock(g_bb->lock);
+
+		for (uint32_t i = 0U; i < nstale; i++) {
+			if (stale[i].data != nullptr) {
+				IOFreeData(stale[i].data, stale[i].len);
+				stale[i].data = nullptr;
+			}
+		}
+		if (nstale < 16U) {
+			break;
+		}
+	}
 
 	for (uint32_t ch = 0U; ch < HAKIOS_BB_QMUX_CHANNELS; ch++) {
 		if (sync_lens[ch] > 0U) {
@@ -2693,7 +2723,8 @@ hakios_bb_bridge_ssr_notify(void)
 	for (uint32_t ch = 0U; ch < HAKIOS_BB_QMUX_CHANNELS; ch++) {
 		uint32_t idx = bb_qmux_to_ch((uint8_t)ch);
 		if (g_bb->svc_ifaces[idx] != nullptr) {
-			g_bb->svc_ifaces[idx]->postEvent(1U, 0ULL, 0ULL);
+			/* 39U = kABPLinkDown (matches Apple libIOABP.dylib abpErrorTypeStrings) */
+			g_bb->svc_ifaces[idx]->postEvent(39U, 0ULL, 0ULL);
 		}
 	}
 }

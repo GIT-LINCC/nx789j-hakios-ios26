@@ -455,7 +455,12 @@ test_qmux_ctl_and_lifecycle(void)
 	while (hakios_bb_qmux_next_release(&q) != 0) drained++;
 	assert(drained == 35);
 
-	/* SSR reset emits CTL Sync INDs for both qmux1 and qmux2 and frees remaining clients */
+	/* SSR reset emits CTL Sync INDs for both qmux1 and qmux2, frees remaining clients without stale DEL_CLIENT, and clears UIM pending EF tracker */
+	q.uim_pending_ef[0] = 0x2FE2U;
+	q.uim_pending_txn[0] = 0x1234U;
+	q.uim_pending_cid[0] = 5U;
+	q.uim_pending_slot[0] = 1U;
+	q.uim_pending_head = 3U;
 	uint8_t sbufs[HAKIOS_BB_QMUX_CHANNELS][32];
 	uint32_t slens[HAKIOS_BB_QMUX_CHANNELS];
 	assert(hakios_bb_qmux_ssr_reset(&q, sbufs, slens) == 2);
@@ -464,7 +469,9 @@ test_qmux_ctl_and_lifecycle(void)
 	}
 	drained = 0;
 	while (hakios_bb_qmux_next_release(&q) != 0) drained++;
-	assert(drained == 36);
+	assert(drained == 0);
+	assert(q.uim_pending_ef[0] == 0U && q.uim_pending_txn[0] == 0U &&
+	    q.uim_pending_cid[0] == 0U && q.uim_pending_slot[0] == 0U && q.uim_pending_head == 0U);
 
 	printf("  [PASS] Suite C: QMUX CTL (72 concurrent clients), DEL_SERVER revoke & SSR Sync IND\n");
 }
@@ -1967,8 +1974,25 @@ def check_static_invariants() -> None:
     assert "for (" in sdel_body and "hakios_bb_qmux_server_del(" in sdel_body and "if (n == 0U)" in sdel_body, (
         "D3-5 violation: hakios_bb_bridge_server_del must loop calling hakios_bb_qmux_server_del until drained!"
     )
+    # SSR hardening invariants (#429/#430): reset log quotas, clear pdp_blocked_mask & txq (free outside lock), postEvent(39U)
+    ssr_m = re.search(
+        r"hakios_bb_bridge_ssr_notify\(void\)\n(.*?)^extern \"C\" void\nhakios_bb_bridge_set_modem_ready",
+        cpp_code,
+        flags=re.S | re.M,
+    )
+    assert ssr_m is not None, "hakios_bb_bridge_ssr_notify body not found"
+    ssr_body = ssr_m.group(1)
+    for tok in (
+        "pdp_blocked_mask = 0U;",
+        "&g_bb->log_qmi_err, 0U",
+        "&g_bb->log_qmi_ms, 0U",
+        "&g_bb->log_drop, 0U",
+        "IOFreeData(stale[i].data",
+        "postEvent(39U, 0ULL, 0ULL);",
+    ):
+        assert tok in ssr_body, f"missing SSR hardening invariant in hakios_bb_bridge_ssr_notify: {tok}"
 
-    print("  PASS: M3 safety, privacy, bb=1 gate, /baseband DT, 18 channels, 21 IPAppender selectors & D2-2/2-3/2-4/2-5/3-5 verified")
+    print("  PASS: M3 safety, privacy, bb=1 gate, /baseband DT, 18 channels, 21 IPAppender selectors & D2-2/2-3/2-4/2-5/3-5+SSR verified")
 
 
 def run_asan_ubsan_tests() -> None:
