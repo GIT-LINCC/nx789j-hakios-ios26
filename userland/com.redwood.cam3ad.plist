@@ -9,11 +9,11 @@
 	<key>JetsamProperties</key>
 	<dict>
 		<key>ActiveSoftMemoryLimit</key>
-		<integer>256</integer>
+		<integer>384</integer>
 		<key>InactiveHardMemoryLimit</key>
-		<integer>256</integer>
+		<integer>512</integer>
 		<key>JetsamMemoryLimit</key>
-		<integer>256</integer>
+		<integer>512</integer>
 		<key>JetsamPriority</key>
 		<integer>140</integer>
 	</dict>

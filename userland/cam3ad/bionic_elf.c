@@ -10,6 +10,9 @@
  *    (XNU overwrites TPIDR_EL0 with CPU ID on preempt, while TPIDRRO_EL0 is invariant per thread).
  *  - Diagnostic trap trampolines for any unresolved non-weak call symbol.
  */
+#if !defined(__APPLE__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include "bionic_elf.h"
 
 #include <errno.h>
@@ -91,6 +94,9 @@
 #define PAGE_SZ_16K         16384ULL
 #define PAGE_MASK_16K       (PAGE_SZ_16K - 1ULL)
 
+_Static_assert((size_t)BIONIC_ELF_MAX_TRAPS * 32u <= PAGE_SZ_16K,
+    "BIONIC_ELF_MAX_TRAPS * 32B stubs must fit in one 16 KiB trap page");
+
 typedef struct {
 	uint8_t  e_ident[EI_NIDENT];
 	uint16_t e_type;
@@ -139,18 +145,227 @@ typedef struct {
 	int64_t  r_addend;
 } Elf64_Rela;
 
-/* ---- Pure ARM64 TLSDESC resolver (preserves x1..x30, v0..v31, NZCV) ---- */
+/* ---- Per-Thread PT_TLS + ARM64 TLSDESC Resolver (preserves x1..x29, v0..v31, NZCV) ---- */
+typedef struct {
+	bionic_elf_module_t *mod;
+	uint64_t             offset;
+} bionic_tlsdesc_arg_t;
+
+struct bionic_tlsdesc_node {
+	bionic_tlsdesc_arg_t        arg;
+	struct bionic_tlsdesc_node *next;
+};
+
+static void
+bionic_tls_thread_dtor(void *blk)
+{
+	free(blk);
+}
+
+int
+bionic_elf_mod_tls_init(bionic_elf_module_t *mod, const void *init_image,
+    size_t filesz, size_t memsz, size_t align)
+{
+	if (mod == NULL) {
+		return -1;
+	}
+	if (mod->tls_key_ready) {
+		return 0;
+	}
+	size_t eff_align = (align >= 16u) ? align : 16u;
+	/* Round alignment up to a power of two (bounded at 4096) */
+	size_t p2 = 16u;
+	while (p2 < eff_align && p2 < 4096u) {
+		p2 <<= 1;
+	}
+	eff_align = p2;
+
+	size_t tsz = memsz;
+	if (filesz > tsz) {
+		tsz = filesz;
+	}
+	if (tsz < 64u) {
+		tsz = 64u;
+	}
+	tsz = (tsz + eff_align - 1u) & ~(eff_align - 1u);
+
+	uint8_t *img = NULL;
+	if (filesz > 0u && init_image != NULL) {
+		img = (uint8_t *)malloc(filesz);
+		if (img == NULL) {
+			return -1;
+		}
+		memcpy(img, init_image, filesz);
+	}
+
+	pthread_key_t key;
+	if (pthread_key_create(&key, bionic_tls_thread_dtor) != 0) {
+		free(img);
+		return -1;
+	}
+
+	mod->tls_init_image = img;
+	mod->tls_filesz = (img != NULL) ? filesz : 0u;
+	mod->tls_size = tsz;
+	mod->tls_align = eff_align;
+	mod->tls_key = key;
+	mod->tls_key_ready = true;
+	/* Eagerly instantiate loader-thread TLS block so mod->tls_block stays non-NULL */
+	mod->tls_block = (uint8_t *)bionic_elf_tls_get_addr(mod, 0u);
+	return (mod->tls_block != NULL) ? 0 : -1;
+}
+
+void
+bionic_elf_mod_tls_destroy(bionic_elf_module_t *mod)
+{
+	if (mod == NULL) {
+		return;
+	}
+	struct bionic_tlsdesc_node *n = mod->tlsdesc_head;
+	while (n != NULL) {
+		struct bionic_tlsdesc_node *next = n->next;
+		free(n);
+		n = next;
+	}
+	mod->tlsdesc_head = NULL;
+	mod->tlsdesc_count = 0u;
+
+	if (mod->tls_key_ready) {
+		/* Free calling thread's TLS block explicitly (main thread does not run key dtor) */
+		void *cur = pthread_getspecific(mod->tls_key);
+		if (cur != NULL) {
+			(void)pthread_setspecific(mod->tls_key, NULL);
+			free(cur);
+		}
+		(void)pthread_key_delete(mod->tls_key);
+		mod->tls_key_ready = false;
+	} else if (mod->tls_block != NULL) {
+		free(mod->tls_block);
+	}
+	mod->tls_block = NULL;
+	free(mod->tls_init_image);
+	mod->tls_init_image = NULL;
+	mod->tls_filesz = 0u;
+	mod->tls_size = 0u;
+	mod->tls_align = 0u;
+}
+
+void *
+bionic_elf_tls_get_addr(bionic_elf_module_t *mod, size_t offset)
+{
+	if (mod == NULL || !mod->tls_key_ready) {
+		return NULL;
+	}
+	uint8_t *blk = (uint8_t *)pthread_getspecific(mod->tls_key);
+	if (blk == NULL) {
+		size_t sz = (mod->tls_size >= 64u) ? mod->tls_size : 64u;
+		size_t al = (mod->tls_align >= 16u) ? mod->tls_align : 16u;
+		void *mem = NULL;
+		if (posix_memalign(&mem, al, sz) != 0 || mem == NULL) {
+			return NULL;
+		}
+		blk = (uint8_t *)mem;
+		memset(blk, 0, sz);
+		if (mod->tls_init_image != NULL && mod->tls_filesz > 0u) {
+			size_t cp = (mod->tls_filesz <= sz) ? mod->tls_filesz : sz;
+			memcpy(blk, mod->tls_init_image, cp);
+		}
+		if (pthread_setspecific(mod->tls_key, blk) != 0) {
+			free(blk);
+			return NULL;
+		}
+	}
+	return blk + offset;
+}
+
+static uintptr_t __attribute__((used))
+bionic_tlsdesc_resolve_c(const bionic_tlsdesc_arg_t *arg)
+{
+	if (arg == NULL || arg->mod == NULL) {
+		return 0u;
+	}
+	void *p = bionic_elf_tls_get_addr(arg->mod, (size_t)arg->offset);
+	return (uintptr_t)p;
+}
+
 #if defined(__aarch64__) && defined(__APPLE__)
+/*
+ * AAPCS64 TLSDESC resolver contract:
+ *   Input : x0 = pointer to GOT[2] { resolver_fn, bionic_tlsdesc_arg_t * }
+ *   Output: x0 = signed byte offset from TPIDRRO_EL0 to this thread's TLS variable
+ *   Must preserve ALL GPRs x1..x29, ALL SIMD/FP q0..q31, AND NZCV condition flags!
+ *   Frame = 672 bytes (16B aligned):
+ *     [sp+0x000..0x09f] x1..x18 + x29,x30 (20 regs = 160 B)
+ *     [sp+0x0a0..0x0af] saved NZCV + pad  (16 B)
+ *     [sp+0x0b0..0x2af] q0..q31           (32 x 16 = 512 B) -> total 688 B (0x2b0)
+ */
 __asm__(
 	".text\n"
 	".globl _bionic_tlsdesc_resolver\n"
 	".p2align 4\n"
 	"_bionic_tlsdesc_resolver:\n"
-	"  stp x1, x2, [sp, #-16]!\n"
-	"  mrs x1, tpidrro_el0\n"
+	"  sub sp, sp, #0x2b0\n"
+	"  stp x1,  x2,  [sp, #0x000]\n"
+	"  stp x3,  x4,  [sp, #0x010]\n"
+	"  stp x5,  x6,  [sp, #0x020]\n"
+	"  stp x7,  x8,  [sp, #0x030]\n"
+	"  stp x9,  x10, [sp, #0x040]\n"
+	"  stp x11, x12, [sp, #0x050]\n"
+	"  stp x13, x14, [sp, #0x060]\n"
+	"  stp x15, x16, [sp, #0x070]\n"
+	"  stp x17, x18, [sp, #0x080]\n"
+	"  stp x29, x30, [sp, #0x090]\n"
+	"  mrs x16, nzcv\n"
+	"  str x16, [sp, #0x0a0]\n"
+	"  stp q0,  q1,  [sp, #0x0b0]\n"
+	"  stp q2,  q3,  [sp, #0x0d0]\n"
+	"  stp q4,  q5,  [sp, #0x0f0]\n"
+	"  stp q6,  q7,  [sp, #0x110]\n"
+	"  stp q8,  q9,  [sp, #0x130]\n"
+	"  stp q10, q11, [sp, #0x150]\n"
+	"  stp q12, q13, [sp, #0x170]\n"
+	"  stp q14, q15, [sp, #0x190]\n"
+	"  stp q16, q17, [sp, #0x1b0]\n"
+	"  stp q18, q19, [sp, #0x1d0]\n"
+	"  stp q20, q21, [sp, #0x1f0]\n"
+	"  stp q22, q23, [sp, #0x210]\n"
+	"  stp q24, q25, [sp, #0x230]\n"
+	"  stp q26, q27, [sp, #0x250]\n"
+	"  stp q28, q29, [sp, #0x270]\n"
+	"  stp q30, q31, [sp, #0x290]\n"
 	"  ldr x0, [x0, #8]\n"
+	"  bl  _bionic_tlsdesc_resolve_c\n"
+	"  mrs x1, tpidrro_el0\n"
 	"  sub x0, x0, x1\n"
-	"  ldp x1, x2, [sp], #16\n"
+	"  ldp q30, q31, [sp, #0x290]\n"
+	"  ldp q28, q29, [sp, #0x270]\n"
+	"  ldp q26, q27, [sp, #0x250]\n"
+	"  ldp q24, q25, [sp, #0x230]\n"
+	"  ldp q22, q23, [sp, #0x210]\n"
+	"  ldp q20, q21, [sp, #0x1f0]\n"
+	"  ldp q18, q19, [sp, #0x1d0]\n"
+	"  ldp q16, q17, [sp, #0x1b0]\n"
+	"  ldp q14, q15, [sp, #0x190]\n"
+	"  ldp q12, q13, [sp, #0x170]\n"
+	"  ldp q10, q11, [sp, #0x150]\n"
+	"  ldp q8,  q9,  [sp, #0x130]\n"
+	"  ldp q6,  q7,  [sp, #0x110]\n"
+	"  ldp q4,  q5,  [sp, #0x0f0]\n"
+	"  ldp q2,  q3,  [sp, #0x0d0]\n"
+	"  ldp q0,  q1,  [sp, #0x0b0]\n"
+	"  ldr x16, [sp, #0x0a0]\n"
+	"  msr nzcv, x16\n"
+	"  ldp x29, x30, [sp, #0x090]\n"
+	"  ldp x17, x18, [sp, #0x080]\n"
+	"  ldp x15, x16, [sp, #0x070]\n"
+	"  ldp x13, x14, [sp, #0x060]\n"
+	"  ldp x11, x12, [sp, #0x050]\n"
+	"  ldp x9,  x10, [sp, #0x040]\n"
+	"  ldp x7,  x8,  [sp, #0x030]\n"
+	"  ldp x5,  x6,  [sp, #0x020]\n"
+	"  ldp x3,  x4,  [sp, #0x010]\n"
+	"  ldp x1,  x2,  [sp, #0x000]\n"
+	"  add sp, sp, #0x2b0\n"
 	"  ret\n"
 );
 extern void bionic_tlsdesc_resolver(void);
@@ -309,11 +524,32 @@ find_shim_tier(const bionic_elf_ctx_t *ctx, const char *name, int tier)
 	return NULL;
 }
 
+static inline void
+bionic_ctx_lock(bionic_elf_ctx_t *ctx)
+{
+	if (ctx != NULL && ctx->lock_ready) {
+		(void)pthread_mutex_lock(&ctx->lock);
+	}
+}
+
+static inline void
+bionic_ctx_unlock(bionic_elf_ctx_t *ctx)
+{
+	if (ctx != NULL && ctx->lock_ready) {
+		(void)pthread_mutex_unlock(&ctx->lock);
+	}
+}
+
 void *
 bionic_elf_lookup_global(bionic_elf_ctx_t *ctx, const char *name, const bionic_elf_module_t *skip_mod)
 {
+	if (ctx == NULL || name == NULL) {
+		return NULL;
+	}
+	bionic_ctx_lock(ctx);
 	void *p = find_shim_tier(ctx, name, BIONIC_SHIM_CORE);
 	if (p != NULL) {
+		bionic_ctx_unlock(ctx);
 		return p;
 	}
 	for (int i = 0; i < ctx->num_mods; i++) {
@@ -322,10 +558,13 @@ bionic_elf_lookup_global(bionic_elf_ctx_t *ctx, const char *name, const bionic_e
 		}
 		p = bionic_elf_sym(&ctx->mods[i], name);
 		if (p != NULL) {
+			bionic_ctx_unlock(ctx);
 			return p;
 		}
 	}
-	return find_shim_tier(ctx, name, BIONIC_SHIM_FALLBACK);
+	p = find_shim_tier(ctx, name, BIONIC_SHIM_FALLBACK);
+	bionic_ctx_unlock(ctx);
+	return p;
 }
 
 int
@@ -335,9 +574,21 @@ bionic_elf_ctx_init(bionic_elf_ctx_t *ctx, const char *search_dir)
 	if (search_dir != NULL) {
 		snprintf(ctx->search_dir, sizeof(ctx->search_dir), "%s", search_dir);
 	}
+	pthread_mutexattr_t attr;
+	if (pthread_mutexattr_init(&attr) == 0) {
+		(void)pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+		if (pthread_mutex_init(&ctx->lock, &attr) == 0) {
+			ctx->lock_ready = true;
+		}
+		(void)pthread_mutexattr_destroy(&attr);
+	}
 	ctx->trap_page = mmap(NULL, PAGE_SZ_16K, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
 	if (ctx->trap_page == MAP_FAILED) {
 		ctx->trap_page = NULL;
+		if (ctx->lock_ready) {
+			(void)pthread_mutex_destroy(&ctx->lock);
+			ctx->lock_ready = false;
+		}
 		return -1;
 	}
 	g_trap_ctx = ctx;
@@ -350,9 +601,10 @@ bionic_elf_ctx_destroy(bionic_elf_ctx_t *ctx)
 	if (ctx == NULL) {
 		return;
 	}
+	bionic_ctx_lock(ctx);
 	for (int i = ctx->num_mods - 1; i >= 0; i--) {
 		bionic_elf_module_t *m = &ctx->mods[i];
-		free(m->tls_block);
+		bionic_elf_mod_tls_destroy(m);
 		if (m->base != NULL && m->span_size > 0) {
 			munmap(m->base + m->min_vaddr, m->span_size);
 		}
@@ -366,26 +618,38 @@ bionic_elf_ctx_destroy(bionic_elf_ctx_t *ctx)
 	if (g_trap_ctx == ctx) {
 		g_trap_ctx = NULL;
 	}
+	bool had_lock = ctx->lock_ready;
+	bionic_ctx_unlock(ctx);
+	if (had_lock) {
+		(void)pthread_mutex_destroy(&ctx->lock);
+	}
 	memset(ctx, 0, sizeof(*ctx));
 }
 
 int
 bionic_elf_add_shim(bionic_elf_ctx_t *ctx, const char *name, void *addr, int tier)
 {
-	if (ctx == NULL || name == NULL || ctx->num_shims >= BIONIC_ELF_MAX_SHIMS) {
+	if (ctx == NULL || name == NULL) {
 		return -1;
 	}
+	bionic_ctx_lock(ctx);
 	/* Replace existing entry if same name + tier */
 	for (int i = 0; i < ctx->num_shims; i++) {
 		if (ctx->shims[i].tier == tier && strcmp(ctx->shims[i].name, name) == 0) {
 			ctx->shims[i].addr = addr;
+			bionic_ctx_unlock(ctx);
 			return 0;
 		}
+	}
+	if (ctx->num_shims >= BIONIC_ELF_MAX_SHIMS) {
+		bionic_ctx_unlock(ctx);
+		return -1;
 	}
 	ctx->shims[ctx->num_shims].name = name;
 	ctx->shims[ctx->num_shims].addr = addr;
 	ctx->shims[ctx->num_shims].tier = tier;
 	ctx->num_shims++;
+	bionic_ctx_unlock(ctx);
 	return 0;
 }
 
@@ -397,11 +661,15 @@ bionic_elf_find_mod(bionic_elf_ctx_t *ctx, const char *soname)
 	}
 	const char *base_q = strrchr(soname, '/');
 	base_q = base_q ? base_q + 1 : soname;
+	bionic_ctx_lock(ctx);
 	for (int i = 0; i < ctx->num_mods; i++) {
 		if (strcmp(ctx->mods[i].name, base_q) == 0) {
-			return &ctx->mods[i];
+			bionic_elf_module_t *m = &ctx->mods[i];
+			bionic_ctx_unlock(ctx);
+			return m;
 		}
 	}
+	bionic_ctx_unlock(ctx);
 	return NULL;
 }
 
@@ -422,21 +690,35 @@ apply_one_rela(bionic_elf_ctx_t *ctx, bionic_elf_module_t *mod,
 		*slot = (uint64_t)(uintptr_t)(mod->base + r_addend);
 		return 0;
 	case R_AARCH64_TLSDESC: {
-		uint64_t tls_addr = 0;
+		uint64_t tls_off = 0u;
 		if (rsym == 0) {
-			tls_addr = (uint64_t)(uintptr_t)(mod->tls_block + r_addend);
+			tls_off = (uint64_t)r_addend;
 		} else {
 			const Elf64_Sym *s = &syms[rsym];
 			if (s->st_shndx != SHN_UNDEF) {
-				tls_addr = (uint64_t)(uintptr_t)(mod->tls_block + s->st_value + r_addend);
+				tls_off = s->st_value + (uint64_t)r_addend;
 			} else {
 				fprintf(stderr, "[CAM3AD] unsupported external TLSDESC sym=%s in %s\n",
 				    mod->strtab + s->st_name, mod->name);
 				return -1;
 			}
 		}
+		if (!mod->tls_key_ready) {
+			if (bionic_elf_mod_tls_init(mod, NULL, 0u, (size_t)tls_off + 64u, 16u) != 0) {
+				return -1;
+			}
+		}
+		struct bionic_tlsdesc_node *node = (struct bionic_tlsdesc_node *)calloc(1, sizeof(*node));
+		if (node == NULL) {
+			return -1;
+		}
+		node->arg.mod = mod;
+		node->arg.offset = tls_off;
+		node->next = mod->tlsdesc_head;
+		mod->tlsdesc_head = node;
+		mod->tlsdesc_count++;
 		slot[0] = (uint64_t)(uintptr_t)&bionic_tlsdesc_resolver;
-		slot[1] = tls_addr;
+		slot[1] = (uint64_t)(uintptr_t)&node->arg;
 		return 0;
 	}
 	case R_AARCH64_ABS64:
@@ -595,18 +877,15 @@ apply_relr(bionic_elf_module_t *mod, const uint64_t *entries, size_t count)
 	}
 }
 
-bionic_elf_module_t *
-bionic_elf_load(bionic_elf_ctx_t *ctx, const char *path_or_soname)
+static bionic_elf_module_t *
+bionic_elf_load_locked(bionic_elf_ctx_t *ctx, const char *path_or_soname)
 {
-	if (ctx == NULL || path_or_soname == NULL) {
-		return NULL;
-	}
 	bionic_elf_module_t *existing = bionic_elf_find_mod(ctx, path_or_soname);
 	if (existing != NULL) {
 		return existing;
 	}
 	if (ctx->num_mods >= BIONIC_ELF_MAX_MODS) {
-		fprintf(stderr, "[CAM3AD] too many ELF modules\n");
+		fprintf(stderr, "[CAM3AD] too many ELF modules (max=%d)\n", BIONIC_ELF_MAX_MODS);
 		return NULL;
 	}
 
@@ -719,19 +998,19 @@ bionic_elf_load(bionic_elf_ctx_t *ctx, const char *path_or_soname)
 		}
 	}
 
-	/* Allocate static PT_TLS block (minimum 64 bytes so offset 0 is always safe) */
+	/* Allocate per-thread PT_TLS template + pthread_key_t (minimum 64 bytes, 16-byte aligned) */
 	if (tls_ph != NULL && tls_ph->p_memsz > 0) {
-		size_t tsz = (size_t)tls_ph->p_memsz;
-		if (tsz < 64u) tsz = 64u;
-		mod->tls_block = calloc(1, tsz);
-		mod->tls_size = tsz;
-		if (mod->tls_block == NULL) {
+		const void *img = NULL;
+		size_t fsz = 0u;
+		if (tls_ph->p_filesz > 0 && tls_ph->p_offset + tls_ph->p_filesz <= fsize) {
+			img = file_buf + tls_ph->p_offset;
+			fsz = (size_t)tls_ph->p_filesz;
+		}
+		if (bionic_elf_mod_tls_init(mod, img, fsz, (size_t)tls_ph->p_memsz,
+		    (size_t)tls_ph->p_align) != 0) {
 			munmap(mapped, span);
 			free(file_buf);
 			return NULL;
-		}
-		if (tls_ph->p_filesz > 0 && tls_ph->p_offset + tls_ph->p_filesz <= fsize) {
-			memcpy(mod->tls_block, file_buf + tls_ph->p_offset, (size_t)tls_ph->p_filesz);
 		}
 	}
 
@@ -785,7 +1064,7 @@ bionic_elf_load(bionic_elf_ctx_t *ctx, const char *path_or_soname)
 		for (size_t i = 0; i < n; i++) {
 			if (apply_one_rela(ctx, mod, rela[i].r_offset, rela[i].r_info, rela[i].r_addend) != 0) {
 				ctx->num_mods--;
-				free(mod->tls_block);
+				bionic_elf_mod_tls_destroy(mod);
 				munmap(mapped, span);
 				free(file_buf);
 				return NULL;
@@ -795,7 +1074,7 @@ bionic_elf_load(bionic_elf_ctx_t *ctx, const char *path_or_soname)
 	if (android_rela != NULL && android_rela_sz > 0) {
 		if (apply_android_rela(ctx, mod, android_rela, android_rela_sz) != 0) {
 			ctx->num_mods--;
-			free(mod->tls_block);
+			bionic_elf_mod_tls_destroy(mod);
 			munmap(mapped, span);
 			free(file_buf);
 			return NULL;
@@ -806,7 +1085,7 @@ bionic_elf_load(bionic_elf_ctx_t *ctx, const char *path_or_soname)
 		for (size_t i = 0; i < n; i++) {
 			if (apply_one_rela(ctx, mod, jmprel[i].r_offset, jmprel[i].r_info, jmprel[i].r_addend) != 0) {
 				ctx->num_mods--;
-				free(mod->tls_block);
+				bionic_elf_mod_tls_destroy(mod);
 				munmap(mapped, span);
 				free(file_buf);
 				return NULL;
@@ -915,4 +1194,16 @@ bionic_elf_load(bionic_elf_ctx_t *ctx, const char *path_or_soname)
 	}
 	mod->inits_ran = true;
 	return mod;
+}
+
+bionic_elf_module_t *
+bionic_elf_load(bionic_elf_ctx_t *ctx, const char *path_or_soname)
+{
+	if (ctx == NULL || path_or_soname == NULL) {
+		return NULL;
+	}
+	bionic_ctx_lock(ctx);
+	bionic_elf_module_t *m = bionic_elf_load_locked(ctx, path_or_soname);
+	bionic_ctx_unlock(ctx);
+	return m;
 }

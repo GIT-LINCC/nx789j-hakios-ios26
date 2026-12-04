@@ -2932,13 +2932,105 @@ run_native_isp_selftest(cam3ad_state_t *st, const char *lib_dir)
 	return pass ? 0 : 6;
 }
 
+static int
+run_m0_closure_selftest(cam3ad_state_t *st, const char *lib_dir)
+{
+	if (st == NULL || !st->libs_loaded) {
+		fprintf(stderr, "CAM3AD_M0_CLOSURE_SELFTEST_FAIL base libs not loaded\n");
+		return 1;
+	}
+	/* Register OFE + IPE + CSL + SWReg shims so all M0 Stock targets close with 0 unresolved */
+	if (st->csl_shim == NULL) {
+		st->csl_shim = cam3ad_csl_shim_create();
+		if (st->csl_shim != NULL) {
+			cam3ad_csl_shim_set_active(st->csl_shim);
+		}
+	}
+	if (st->csl_shim != NULL) {
+		bind_csl_shim_to_ofehwl_ops(st->csl_shim, &st->csl_ops);
+		(void)cam3ad_ofehwl_register_shims(&st->ofehwl, &st->elf, lib_dir, &st->csl_ops);
+		(void)cam3ad_ipehwl_register_shims(&st->ipehwl, &st->elf, st->csl_shim, NULL);
+		(void)cam3ad_csl_shim_register(&st->elf);
+	}
+	(void)cam3ad_swreg_register_shims(&st->elf);
+
+	static const char *const k_m0_targets[] = {
+		"com.qti.stats.af.so",
+		"com.qti.stats.asd.so",
+		"libhwliqinterface2.so",
+		"libofestriping.so",
+		"com.qti.hwcfg.ofe.so",
+		"libcamxofehwl.so",
+		"libipebpsstriping.so",
+		"com.qti.hwcfg.ipe.so",
+		"libcamxhwnodecontext.so",
+		"libcamxhwlipedriver.so",
+		"com.qti.camx.chiiqutils.so",
+		"libchilog.so",
+		"libcommonchiutils.so",
+		"libcom.qti.chinodeutils.so",
+		"libswregistrationalgo.so",
+		"libopencv.so",
+		"libmmcamera_mfnr.so",
+		"libmmcamera_mfnr_t4.so",
+		"com.qti.node.swregistration.so",
+		"libcamxswispiqmodule.so",
+		"com.qti.node.swhme.so",
+	};
+
+	const size_t n = sizeof(k_m0_targets) / sizeof(k_m0_targets[0]);
+	uint32_t loaded_ok = 0u, skipped_missing = 0u, failed_load = 0u, total_undef = 0u;
+
+	for (size_t i = 0u; i < n; i++) {
+		char full[512];
+		snprintf(full, sizeof(full), "%s/%s", lib_dir, k_m0_targets[i]);
+		struct stat fst;
+		if (stat(full, &fst) != 0) {
+			skipped_missing++;
+			continue;
+		}
+		bionic_elf_module_t *m = bionic_elf_load(&st->elf, k_m0_targets[i]);
+		if (m == NULL) {
+			fprintf(stderr, "  [M0 FAIL] load failed: %s\n", k_m0_targets[i]);
+			failed_load++;
+			continue;
+		}
+		total_undef += m->unresolved_count;
+		if (m->unresolved_count != 0u) {
+			fprintf(stderr, "  [M0 UNDEF] %s unresolved=%u\n", m->name, m->unresolved_count);
+		} else {
+			loaded_ok++;
+		}
+	}
+
+	/* Verify NX789J property table + HwInterface singleton + hardened dlsym sentinels */
+	char dev_prop[96] = { 0 };
+	int plen = bionic_shim_property_get("ro.product.device", dev_prop, "fallback");
+	void *hw_inst = bionic_shim_hw_iface_get_instance();
+	bool shims_ok = (plen == 6 && strcmp(dev_prop, "NX789J") == 0 &&
+	    hw_inst != NULL && *(void **)hw_inst != NULL &&
+	    bionic_shim_hw_iface_get_titan_version(hw_inst) == 0x00090800u &&
+	    bionic_shim_hw_iface_get_hw_version(hw_inst) == 0x00980100u &&
+	    bionic_shim_dlsym((void *)(intptr_t)-1, "property_get") != NULL &&
+	    bionic_shim_dlsym((void *)(intptr_t)0xdeadbeefu, "property_get") == NULL);
+
+	bool pass = (failed_load == 0u && total_undef == 0u && loaded_ok > 0u && shims_ok);
+	printf("%s loaded=%u/%zu skipped_missing=%u failed=%u total_undef=%u mods=%d/%d shims=%d\n",
+	    pass ? "CAM3AD_M0_CLOSURE_SELFTEST_PASS" : "CAM3AD_M0_CLOSURE_SELFTEST_FAIL",
+	    loaded_ok, n, skipped_missing, failed_load, total_undef,
+	    st->elf.num_mods, BIONIC_ELF_MAX_MODS, shims_ok ? 1 : 0);
+	fflush(stdout);
+	return pass ? 0 : 7;
+}
+
 int
 main(int argc, char **argv)
 {
 	const char *arg_dir = NULL;
 	bool do_ping = false, do_selftest = false, do_hwliq_selftest = false;
 	bool do_ofehwl_selftest = false, do_ipehwl_selftest = false;
-	bool do_swreg_selftest = false, do_native_isp_selftest = false, verbose = false;
+	bool do_swreg_selftest = false, do_native_isp_selftest = false;
+	bool do_m0_closure_selftest = false, verbose = false;
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--ping") == 0) do_ping = true;
 		else if (strcmp(argv[i], "--selftest") == 0) do_selftest = true;
@@ -2947,6 +3039,7 @@ main(int argc, char **argv)
 		else if (strcmp(argv[i], "--ipehwl-selftest") == 0) do_ipehwl_selftest = true;
 		else if (strcmp(argv[i], "--swreg-selftest") == 0) do_swreg_selftest = true;
 		else if (strcmp(argv[i], "--native-isp-selftest") == 0) do_native_isp_selftest = true;
+		else if (strcmp(argv[i], "--m0-closure-selftest") == 0) do_m0_closure_selftest = true;
 		else if (strcmp(argv[i], "--verbose") == 0) verbose = true;
 		else if (argv[i][0] != '-') arg_dir = argv[i];
 	}
@@ -2954,10 +3047,10 @@ main(int argc, char **argv)
 		return run_cli_ping();
 	}
 
-	/* Defense-in-depth alongside com.apple.jetsamproperties.V53.plist: raise own jetsam limit to 256 MB
-	 * BEFORE loading 22.7 MB of stock QTI vendor libraries. */
-	(void)memorystatus_control(CAM3AD_MEMORYSTATUS_CMD_SET_JETSAM_TASK_LIMIT, (int32_t)getpid(), 256u, NULL, 0u);
-	(void)memorystatus_control(CAM3AD_MEMORYSTATUS_CMD_SET_JETSAM_HIGH_WATER_MARK, (int32_t)getpid(), 256u, NULL, 0u);
+	/* Defense-in-depth alongside com.redwood.cam3ad.plist (M0 foundation: ActiveSoft=384 MB, Hard=512 MB
+	 * to accommodate full M1+M2+M3 Stock .so closure + 5F-MFNR zero-copy buffers without Jetsam kills). */
+	(void)memorystatus_control(CAM3AD_MEMORYSTATUS_CMD_SET_JETSAM_TASK_LIMIT, (int32_t)getpid(), 512u, NULL, 0u);
+	(void)memorystatus_control(CAM3AD_MEMORYSTATUS_CMD_SET_JETSAM_HIGH_WATER_MARK, (int32_t)getpid(), 384u, NULL, 0u);
 
 	signal(SIGPIPE, SIG_IGN);
 	signal(SIGTERM, term_handler);
@@ -2983,8 +3076,17 @@ main(int argc, char **argv)
 		fprintf(stderr, "cam3ad: startup failed (lib_dir=%s); sleeping 30s before exit\n", lib_dir);
 		fflush(stderr);
 		if (!do_selftest && !do_hwliq_selftest && !do_ofehwl_selftest &&
-		    !do_ipehwl_selftest && !do_swreg_selftest && !do_native_isp_selftest) sleep(30);
+		    !do_ipehwl_selftest && !do_swreg_selftest && !do_native_isp_selftest &&
+		    !do_m0_closure_selftest) sleep(30);
 		return 2;
+	}
+
+	if (do_m0_closure_selftest) {
+		int rc = run_m0_closure_selftest(st, lib_dir);
+		cam3ad_csl_shim_destroy(st->csl_shim);
+		st->csl_shim = NULL;
+		cam3ad_hwliq_destroy(&st->hwliq);
+		return rc;
 	}
 
 	if (do_native_isp_selftest) {

@@ -11,6 +11,9 @@
  *  - Native libcamxcommonutils.so (CamX::Mutex/Log/OsUtils/CamxCalloc/CamxFree) implementation
  *  - Fallback com.qti.stats.common.so stubs (automatically overridden if real .so is loaded)
  */
+#if !defined(__APPLE__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include "bionic_shims.h"
 #include "bionic_cxa_guard.h"
 
@@ -22,6 +25,7 @@
 #include <locale.h>
 #include <math.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -36,7 +40,9 @@
 #include <unistd.h>
 #include <wchar.h>
 #include <wctype.h>
+#ifdef __APPLE__
 #include <xlocale.h>
+#endif
 
 static bionic_elf_ctx_t *g_shim_ctx = NULL;
 static int g_camx_log_level = 1; /* 0=silent, 1=error/warn, 2=all */
@@ -44,6 +50,18 @@ static int g_camx_log_level = 1; /* 0=silent, 1=error/warn, 2=all */
 static FILE *g_bionic_stdin = NULL;
 static FILE *g_bionic_stdout = NULL;
 static FILE *g_bionic_stderr = NULL;
+/* Legacy Bionic ARM64 __sF[3] (3 x 152B struct __sFILE) referenced via GLOB_DAT by libopencv.so */
+#define BIONIC_SF_ELEM_BYTES 152u
+static uint8_t g_bionic_sF[3u * BIONIC_SF_ELEM_BYTES];
+
+static FILE *
+bionic_norm_fp(FILE *fp)
+{
+	if (fp == (FILE *)(void *)(g_bionic_sF + 0u * BIONIC_SF_ELEM_BYTES)) return stdin;
+	if (fp == (FILE *)(void *)(g_bionic_sF + 1u * BIONIC_SF_ELEM_BYTES)) return stdout;
+	if (fp == (FILE *)(void *)(g_bionic_sF + 2u * BIONIC_SF_ELEM_BYTES)) return stderr;
+	return fp;
+}
 
 void
 bionic_shims_set_camx_log(int level)
@@ -260,7 +278,56 @@ bionic_pthread_create(pthread_t *th, const void *battr, void *(*fn)(void *), voi
 	return rc;
 }
 
-/* ---- 2. Bionic clock / open / auxval / fortify / math / cxa / android shims ---- */
+/* Bionic sizeof(pthread_once_t) == 4 (int32_t) vs Darwin 16 bytes -> MUST NOT bind Darwin pthread_once directly! */
+static pthread_mutex_t g_bionic_once_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_bionic_once_cnd = PTHREAD_COND_INITIALIZER;
+
+int
+bionic_shim_pthread_once(int32_t *once_control, void (*init_routine)(void))
+{
+	if (once_control == NULL || init_routine == NULL) {
+		return EINVAL;
+	}
+	if (__atomic_load_n(once_control, __ATOMIC_ACQUIRE) == 2) {
+		return 0;
+	}
+	pthread_mutex_lock(&g_bionic_once_mtx);
+	for (;;) {
+		int32_t st = __atomic_load_n(once_control, __ATOMIC_ACQUIRE);
+		if (st == 2) {
+			pthread_mutex_unlock(&g_bionic_once_mtx);
+			return 0;
+		}
+		if (st == 0) {
+			__atomic_store_n(once_control, 1, __ATOMIC_RELEASE);
+			pthread_mutex_unlock(&g_bionic_once_mtx);
+			init_routine();
+			pthread_mutex_lock(&g_bionic_once_mtx);
+			__atomic_store_n(once_control, 2, __ATOMIC_RELEASE);
+			pthread_cond_broadcast(&g_bionic_once_cnd);
+			pthread_mutex_unlock(&g_bionic_once_mtx);
+			return 0;
+		}
+		pthread_cond_wait(&g_bionic_once_cnd, &g_bionic_once_mtx);
+	}
+}
+
+/* Bionic pthread_setname_np takes 2 args (pthread_t, const char *); Darwin takes 1 arg (const char *). */
+static int
+bionic_pthread_setname_np(pthread_t tid, const char *name)
+{
+	if (name == NULL) {
+		return EINVAL;
+	}
+#ifdef __APPLE__
+	(void)tid;
+	return pthread_setname_np(name);
+#else
+	return pthread_setname_np(tid, name);
+#endif
+}
+
+/* ---- 2. Bionic clock / open / fcntl / auxval / fortify / math / cxa / android shims ---- */
 static int
 bionic_clock_gettime(int bclk, struct timespec *ts)
 {
@@ -274,7 +341,11 @@ bionic_clock_gettime(int bclk, struct timespec *ts)
 	case 6: /* CLOCK_MONOTONIC_COARSE */
 		dclk = CLOCK_MONOTONIC_RAW; break;
 	case 7: /* CLOCK_BOOTTIME */
+#ifdef __APPLE__
 		dclk = CLOCK_UPTIME_RAW; break;
+#else
+		dclk = CLOCK_BOOTTIME; break;
+#endif
 	default:
 		dclk = CLOCK_MONOTONIC; break;
 	}
@@ -295,6 +366,19 @@ translate_bionic_oflags(int bf)
 }
 
 static int
+translate_darwin_to_bionic_oflags(int df)
+{
+	int bf = df & 3;
+	if (df & O_CREAT)    bf |= 0100;
+	if (df & O_EXCL)     bf |= 0200;
+	if (df & O_TRUNC)    bf |= 01000;
+	if (df & O_APPEND)   bf |= 02000;
+	if (df & O_NONBLOCK) bf |= 04000;
+	if (df & O_CLOEXEC)  bf |= 02000000;
+	return bf;
+}
+
+static int
 bionic_open(const char *path, int bflags, ...)
 {
 	int df = translate_bionic_oflags(bflags);
@@ -309,6 +393,12 @@ bionic_open(const char *path, int bflags, ...)
 }
 
 static int
+bionic_open_2(const char *path, int bflags)
+{
+	return open(path, translate_bionic_oflags(bflags), 0);
+}
+
+static int
 bionic_openat(int dirfd, const char *path, int bflags, ...)
 {
 	int df = translate_bionic_oflags(bflags);
@@ -320,6 +410,42 @@ bionic_openat(int dirfd, const char *path, int bflags, ...)
 		va_end(ap);
 	}
 	return openat(dirfd, path, df, mode);
+}
+
+static int
+bionic_fcntl(int fd, int bcmd, ...)
+{
+	va_list ap;
+	va_start(ap, bcmd);
+	int rc = -1;
+	switch (bcmd) {
+	case 0: /* F_DUPFD */
+		rc = fcntl(fd, F_DUPFD, va_arg(ap, int));
+		break;
+	case 1: /* F_GETFD */
+		rc = fcntl(fd, F_GETFD);
+		break;
+	case 2: /* F_SETFD */
+		rc = fcntl(fd, F_SETFD, va_arg(ap, int));
+		break;
+	case 3: { /* F_GETFL */
+		int df = fcntl(fd, F_GETFL);
+		rc = (df >= 0) ? translate_darwin_to_bionic_oflags(df) : df;
+		break;
+	}
+	case 4: /* F_SETFL */
+		rc = fcntl(fd, F_SETFL, translate_bionic_oflags(va_arg(ap, int)));
+		break;
+	case 1030: /* Linux F_DUPFD_CLOEXEC */
+		rc = fcntl(fd, F_DUPFD_CLOEXEC, va_arg(ap, int));
+		break;
+	default:
+		errno = ENOSYS;
+		rc = -1;
+		break;
+	}
+	va_end(ap);
+	return rc;
 }
 
 static unsigned long
@@ -345,18 +471,25 @@ bionic_sysconf(int bname)
 	}
 }
 
+#ifdef __APPLE__
 static int *bionic_errno(void) { return __error(); }
+#else
+static int *bionic_errno(void) { return &errno; }
+#endif
 static size_t bionic_ctype_get_mb_cur_max(void) { return (size_t)MB_CUR_MAX; }
 
 static void bionic_sincos(double x, double *s, double *c) { *s = sin(x); *c = cos(x); }
 static void bionic_sincosf(float x, float *s, float *c)   { *s = sinf(x); *c = cosf(x); }
 
 static void *bionic_memcpy_chk(void *dst, const void *src, size_t len, size_t dstlen) { (void)dstlen; return memcpy(dst, src, len); }
+static void *bionic_memmove_chk(void *dst, const void *src, size_t len, size_t dstlen) { (void)dstlen; return memmove(dst, src, len); }
 static void *bionic_memset_chk(void *dst, int c, size_t len, size_t dstlen) { (void)dstlen; return memset(dst, c, len); }
 static size_t bionic_strlen_chk(const char *s, size_t buflen) { (void)buflen; return strlen(s); }
 static size_t bionic_strlcpy_chk(char *dst, const char *src, size_t sz, size_t dstlen) { (void)dstlen; return strlcpy(dst, src, sz); }
 static size_t bionic_strlcat_chk(char *dst, const char *src, size_t sz, size_t dstlen) { (void)dstlen; return strlcat(dst, src, sz); }
 static char  *bionic_strchr_chk(const char *s, int c, size_t slen) { (void)slen; return strchr(s, c); }
+static char  *bionic_strrchr_chk(const char *s, int c, size_t slen) { (void)slen; return strrchr(s, c); }
+static ssize_t bionic_write_chk(int fd, const void *buf, size_t count, size_t buflen) { (void)buflen; return write(fd, buf, count); }
 
 /* ---- 2b. AAPCS64 (Linux/Android) va_list <-> Darwin ARM64 variadic formatter bridge ----
  * On Android AAPCS64, `va_list` is a 32-byte struct pointing to register save areas
@@ -582,10 +715,24 @@ bionic_vsnprintf_chk(char *dst, size_t sz, int flag, size_t slen, const char *fm
 static int
 bionic_vfprintf(FILE *fp, const char *fmt, const struct aapcs64_va_list *ap)
 {
+	FILE *nfp = bionic_norm_fp(fp);
 	char buf[1024];
 	int n = bionic_vsnprintf(buf, sizeof(buf), fmt, ap);
-	if (fp != NULL && n > 0) {
-		fwrite(buf, 1, (size_t)(n < (int)sizeof(buf) ? n : (int)sizeof(buf) - 1), fp);
+	if (nfp != NULL && n > 0) {
+		fwrite(buf, 1, (size_t)(n < (int)sizeof(buf) ? n : (int)sizeof(buf) - 1), nfp);
+	}
+	return n;
+}
+
+static int
+bionic_vdprintf(int fd, const char *fmt, const struct aapcs64_va_list *ap)
+{
+	char buf[1024];
+	int n = bionic_vsnprintf(buf, sizeof(buf), fmt, ap);
+	if (fd >= 0 && n > 0) {
+		size_t to_write = (size_t)(n < (int)sizeof(buf) ? n : (int)sizeof(buf) - 1);
+		ssize_t w = write(fd, buf, to_write);
+		if (w < 0) return -1;
 	}
 	return n;
 }
@@ -644,7 +791,7 @@ aapcs64_printf_impl(struct aapcs64_reg_frame *f)
 static int __attribute__((used))
 aapcs64_fprintf_impl(struct aapcs64_reg_frame *f)
 {
-	FILE *fp = (FILE *)(uintptr_t)f->x[0];
+	FILE *fp = bionic_norm_fp((FILE *)(uintptr_t)f->x[0]);
 	const char *fmt = (const char *)(uintptr_t)f->x[1];
 	char buf[1024];
 	int n = aapcs64_vformat(buf, sizeof(buf), fmt, make_va_from_frame(f, 2));
@@ -741,10 +888,14 @@ bionic_shims_get_stats_log_cb(void)
 static char *
 bionic_gnu_strerror_r(int errnum, char *buf, size_t buflen)
 {
+#ifdef __APPLE__
 	if (strerror_r(errnum, buf, buflen) != 0) {
 		snprintf(buf, buflen, "errno %d", errnum);
 	}
 	return buf;
+#else
+	return strerror_r(errnum, buf, buflen);
+#endif
 }
 
 static void
@@ -784,16 +935,119 @@ bionic_android_log_print(int prio, const char *tag, const char *fmt, ...)
 }
 #endif
 
-static int
-bionic_system_property_get(const char *name, char *val)
+/* ---- RedMagic 10 Pro (NX789J / SM8750 / Android 15) Read-Only Vendor Property Table ---- */
+#define BIONIC_PROP_VALUE_MAX 92u
+
+struct nx789j_prop_kv {
+	const char *key;
+	const char *val;
+};
+
+static const struct nx789j_prop_kv k_nx789j_props[] = {
+	{ "ro.product.device",                        "NX789J" },
+	{ "ro.product.model",                         "NX789J" },
+	{ "ro.product.name",                          "NX789J" },
+	{ "ro.product.vendor.device",                 "NX789J" },
+	{ "ro.product.vendor.model",                  "NX789J" },
+	{ "ro.product.vendor.name",                   "NX789J" },
+	{ "ro.product.odm.device",                    "NX789J" },
+	{ "ro.product.manufacturer",                  "nubia" },
+	{ "ro.product.brand",                         "nubia" },
+	{ "ro.board.platform",                        "sun" },
+	{ "ro.vendor.qti.camera.target",              "sun" },
+	{ "ro.soc.model",                             "SM8750" },
+	{ "ro.hardware",                              "qcom" },
+	{ "ro.build.version.sdk",                     "35" },
+	{ "ro.build.version.release",                 "15" },
+	{ "persist.vendor.camera.exposeAuxCameras",   "1" },
+	{ "persist.vendor.camera.HAL3.enabled",       "1" },
+	{ "vendor.camera.aux.packagelist",            "com.android.camera" },
+};
+
+static const char *
+nx789j_lookup_prop(const char *key)
 {
-	(void)name;
-	if (val != NULL) val[0] = '\0';
-	return 0;
+	if (key == NULL || key[0] == '\0') {
+		return NULL;
+	}
+	const size_t n = sizeof(k_nx789j_props) / sizeof(k_nx789j_props[0]);
+	for (size_t i = 0u; i < n; i++) {
+		if (strcmp(k_nx789j_props[i].key, key) == 0) {
+			return k_nx789j_props[i].val;
+		}
+	}
+	return NULL;
 }
 
-static int8_t  bionic_property_get_bool(const char *k, int8_t defv) { (void)k; return defv; }
-static int32_t bionic_property_get_int32(const char *k, int32_t defv) { (void)k; return defv; }
+int
+bionic_shim_system_property_get(const char *name, char *val)
+{
+	if (val == NULL) {
+		return 0;
+	}
+	const char *found = nx789j_lookup_prop(name);
+	if (found == NULL) {
+		val[0] = '\0';
+		return 0;
+	}
+	size_t len = strnlen(found, BIONIC_PROP_VALUE_MAX - 1u);
+	memcpy(val, found, len);
+	val[len] = '\0';
+	return (int)len;
+}
+
+int
+bionic_shim_property_get(const char *key, char *val, const char *def_val)
+{
+	if (val == NULL) {
+		return 0;
+	}
+	const char *src = nx789j_lookup_prop(key);
+	if (src == NULL) {
+		src = def_val;
+	}
+	if (src == NULL) {
+		val[0] = '\0';
+		return 0;
+	}
+	size_t len = strnlen(src, BIONIC_PROP_VALUE_MAX - 1u);
+	memcpy(val, src, len);
+	val[len] = '\0';
+	return (int)len;
+}
+
+int8_t
+bionic_shim_property_get_bool(const char *k, int8_t defv)
+{
+	const char *v = nx789j_lookup_prop(k);
+	if (v == NULL || v[0] == '\0') {
+		return defv;
+	}
+	if (strcmp(v, "1") == 0 || strcmp(v, "true") == 0 || strcmp(v, "y") == 0 ||
+	    strcmp(v, "yes") == 0 || strcmp(v, "on") == 0) {
+		return 1;
+	}
+	if (strcmp(v, "0") == 0 || strcmp(v, "false") == 0 || strcmp(v, "n") == 0 ||
+	    strcmp(v, "no") == 0 || strcmp(v, "off") == 0) {
+		return 0;
+	}
+	return defv;
+}
+
+int32_t
+bionic_shim_property_get_int32(const char *k, int32_t defv)
+{
+	const char *v = nx789j_lookup_prop(k);
+	if (v == NULL || v[0] == '\0') {
+		return defv;
+	}
+	char *endp = NULL;
+	long parsed = strtol(v, &endp, 0);
+	if (endp == v || *endp != '\0') {
+		return defv;
+	}
+	return (int32_t)parsed;
+}
 
 static uint64_t bionic_atrace_get_enabled_tags(void) { return 0ULL; }
 static void     bionic_atrace_begin_body(const char *name) { (void)name; }
@@ -806,33 +1060,118 @@ static void bionic_cxa_finalize(void *dso) { (void)dso; }
 static int bionic_cxa_thread_atexit_impl(void (*fn)(void *), void *arg, void *dso) { (void)fn; (void)arg; (void)dso; return 0; }
 static int bionic_register_atfork(void (*p)(void), void (*pa)(void), void (*c)(void), void *dso) { (void)p; (void)pa; (void)c; (void)dso; return 0; }
 
+/* ---- Hardened Bionic dlopen / dlsym / dlclose / dlerror / dladdr ---- */
+static _Thread_local char g_bionic_dlerr_buf[160];
+static _Thread_local bool g_bionic_dlerr_set = false;
+
+static void
+bionic_set_dlerror(const char *fmt, const char *arg)
+{
+	snprintf(g_bionic_dlerr_buf, sizeof(g_bionic_dlerr_buf), fmt, arg ? arg : "(null)");
+	g_bionic_dlerr_set = true;
+}
+
+const char *
+bionic_shim_dlerror(void)
+{
+	if (!g_bionic_dlerr_set) {
+		return NULL;
+	}
+	g_bionic_dlerr_set = false;
+	return g_bionic_dlerr_buf;
+}
+
+static bool
+bionic_is_valid_mod_handle(const bionic_elf_ctx_t *ctx, const void *handle)
+{
+	if (ctx == NULL || handle == NULL) {
+		return false;
+	}
+	for (int i = 0; i < ctx->num_mods; i++) {
+		if ((const void *)&ctx->mods[i] == handle) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static void *
 bionic_dlopen(const char *path, int flags)
 {
 	(void)flags;
-	if (g_shim_ctx == NULL || path == NULL) {
+	if (g_shim_ctx == NULL || path == NULL || path[0] == '\0') {
+		bionic_set_dlerror("dlopen: invalid path '%s'", path);
 		return NULL;
 	}
 	const char *base = strrchr(path, '/');
 	const char *name = base ? base + 1 : path;
 	size_t nlen = strlen(name);
+	void *m = NULL;
 	if (nlen >= 3 && strcmp(name + nlen - 3, ".so") == 0) {
-		return bionic_elf_load(g_shim_ctx, name);
+		m = bionic_elf_load(g_shim_ctx, name);
+	} else {
+		char with_so[256];
+		snprintf(with_so, sizeof(with_so), "%s.so", name);
+		m = bionic_elf_load(g_shim_ctx, with_so);
+		if (m == NULL) {
+			m = bionic_elf_load(g_shim_ctx, name);
+		}
 	}
-	char with_so[256];
-	snprintf(with_so, sizeof(with_so), "%s.so", name);
-	void *m = bionic_elf_load(g_shim_ctx, with_so);
-	return m ? m : bionic_elf_load(g_shim_ctx, name);
+	if (m == NULL) {
+		bionic_set_dlerror("dlopen: failed to load '%s'", name);
+	}
+	return m;
 }
 
-static void *
-bionic_dlsym(void *handle, const char *sym)
+void *
+bionic_shim_dlsym(void *handle, const char *sym)
 {
-	if (sym == NULL) return NULL;
-	if (handle == NULL) {
-		return g_shim_ctx ? bionic_elf_lookup_global(g_shim_ctx, sym, NULL) : NULL;
+	if (sym == NULL || sym[0] == '\0') {
+		bionic_set_dlerror("dlsym: invalid symbol '%s'", sym);
+		return NULL;
 	}
-	return bionic_elf_sym((const bionic_elf_module_t *)handle, sym);
+	if (g_shim_ctx == NULL) {
+		bionic_set_dlerror("dlsym: loader not initialized for '%s'", sym);
+		return NULL;
+	}
+	/* Guard Bionic RTLD_DEFAULT (NULL), Bionic RTLD_NEXT ((void*)-1), and Darwin RTLD_DEFAULT ((void*)-2) */
+	if (handle == NULL ||
+	    handle == (void *)(intptr_t)-1 ||
+	    handle == (void *)(intptr_t)-2) {
+		void *p = bionic_elf_lookup_global(g_shim_ctx, sym, NULL);
+		if (p == NULL) {
+			bionic_set_dlerror("dlsym: global symbol not found '%s'", sym);
+		}
+		return p;
+	}
+	if (!bionic_is_valid_mod_handle(g_shim_ctx, handle)) {
+		bionic_set_dlerror("dlsym: invalid module handle for '%s'", sym);
+		return NULL;
+	}
+	void *p = bionic_elf_sym((const bionic_elf_module_t *)handle, sym);
+	if (p == NULL) {
+		bionic_set_dlerror("dlsym: symbol not found '%s'", sym);
+	}
+	return p;
+}
+
+int
+bionic_shim_dlclose(void *handle)
+{
+	if (handle == NULL || !bionic_is_valid_mod_handle(g_shim_ctx, handle)) {
+		bionic_set_dlerror("dlclose: invalid module handle (%s)", handle ? "ENOENT" : "NULL");
+		return -1;
+	}
+	/* Loaded ELF modules remain resident until bionic_elf_ctx_destroy() for safe C++ vtables/TLS */
+	return 0;
+}
+
+static int
+bionic_dladdr(const void *addr, void *info)
+{
+	(void)addr;
+	(void)info;
+	return 0;
 }
 
 static int
@@ -992,10 +1331,137 @@ static int    camx_os_fscanf(FILE *fp, const char *fmt, ...)
 static size_t camx_os_strlcpy(char *dst, const char *src, size_t sz) { return strlcpy(dst, src, sz); }
 static size_t camx_os_strlcat(char *dst, const char *src, size_t sz) { return strlcat(dst, src, sz); }
 static void  *camx_os_libmap(const char *path) { return bionic_dlopen(path, 0); }
-static void  *camx_os_libgetaddr(void *h, const char *sym) { return bionic_dlsym(h, sym); }
-static int    camx_os_libunmap(void *h) { (void)h; return 0; }
+static void  *camx_os_libgetaddr(void *h, const char *sym) { return bionic_shim_dlsym(h, sym); }
+static int    camx_os_libunmap(void *h) { return bionic_shim_dlclose(h); }
 static uint32_t camx_oem_get_timeout_ms(void) { return 5000u; }
 static const char *camx_oem_get_data_dir(int dir_enum) { (void)dir_enum; return "/private/var/tmp"; }
+static const char *camx_os_get_coredump_dir(void) { return "/private/var/tmp"; }
+
+struct camx_datetime_shim_s {
+	uint32_t year, month, day, hour, minute, second, millisecond;
+};
+static void
+camx_os_get_datetime(struct camx_datetime_shim_s *dt)
+{
+	if (dt == NULL) return;
+	time_t now = time(NULL);
+	struct tm tmv;
+	memset(&tmv, 0, sizeof(tmv));
+	localtime_r(&now, &tmv);
+	dt->year = (uint32_t)(tmv.tm_year + 1900);
+	dt->month = (uint32_t)(tmv.tm_mon + 1);
+	dt->day = (uint32_t)tmv.tm_mday;
+	dt->hour = (uint32_t)tmv.tm_hour;
+	dt->minute = (uint32_t)tmv.tm_min;
+	dt->second = (uint32_t)tmv.tm_sec;
+	dt->millisecond = 0u;
+}
+
+static void *
+camx_os_load_prebuilt_lib(const char *lib_name, const char *sym_name, void **out_handle, const char *path)
+{
+	(void)path;
+	if (out_handle != NULL) *out_handle = NULL;
+	if (g_shim_ctx == NULL || lib_name == NULL || sym_name == NULL) return NULL;
+	char soname[160];
+	size_t nlen = strlen(lib_name);
+	if (nlen >= 3u && strcmp(lib_name + nlen - 3u, ".so") == 0) {
+		snprintf(soname, sizeof(soname), "%s", lib_name);
+	} else {
+		snprintf(soname, sizeof(soname), "%s.so", lib_name);
+	}
+	bionic_elf_module_t *mod = bionic_elf_find_mod(g_shim_ctx, soname);
+	if (mod == NULL) {
+		char full[420];
+		snprintf(full, sizeof(full), "%s/%s", g_shim_ctx->search_dir, soname);
+		struct stat st;
+		if (stat(full, &st) != 0) return NULL;
+		mod = bionic_elf_load(g_shim_ctx, soname);
+		if (mod == NULL) return NULL;
+	}
+	if (out_handle != NULL) *out_handle = mod;
+	return bionic_elf_sym(mod, sym_name);
+}
+
+/*
+ * Titan 980 / SM8750 CamX::HwInterface singleton stubs (required by com.qti.camx.chiiqutils.so).
+ * Binary-verified in com.qti.camx.chiiqutils.so @0xaecc..0xaf20:
+ *   - Caller immediately executes `ldr x1, [x0]` on GetInstance() result before __cfi_slowpath,
+ *     so GetInstance() MUST return a pointer to a valid static singleton whose [0] holds a vtable ptr!
+ *   - GetTitanVersion() -> 0x00090800 (Titan 980 CSLCameraVersion)
+ *   - GetHwVersion()    -> 0x00980100 (Titan 980 / IPE680 HW version)
+ */
+static void *g_camx_hw_iface_vtable[8] = { NULL };
+static void *g_camx_hw_iface_singleton[4] = { (void *)g_camx_hw_iface_vtable, NULL, NULL, NULL };
+
+void *
+bionic_shim_hw_iface_get_instance(void)
+{
+	return (void *)g_camx_hw_iface_singleton;
+}
+
+uint32_t
+bionic_shim_hw_iface_get_titan_version(void *self)
+{
+	(void)self;
+	return 0x00090800u;
+}
+
+uint32_t
+bionic_shim_hw_iface_get_hw_version(void *self)
+{
+	(void)self;
+	return 0x00980100u;
+}
+
+/*
+ * CamX::ChiImageFormatUtils::GetFormatAlignment(uint32_t plane, const CamImageFormat&, int isGralloc)
+ * Binary-verified in libcamximageformatutils.so @0x259d0..0x25c30:
+ *   Returns packed 64-bit struct { uint32_t strideAlignment; uint32_t scanlineAlignment; } in x0.
+ *   Registered at BIONIC_SHIM_FALLBACK so loading real libcamximageformatutils.so overrides automatically.
+ */
+uint64_t
+bionic_shim_chi_get_format_alignment(uint32_t plane_idx, const void *cam_img_fmt, int is_gralloc)
+{
+	(void)plane_idx;
+	(void)is_gralloc;
+	uint32_t stride_align = 64u;
+	uint32_t scan_align = 64u;
+	if (cam_img_fmt != NULL) {
+		uint32_t fmt = 0u;
+		memcpy(&fmt, cam_img_fmt, sizeof(fmt));
+		/* UBWC formats (0x0c=TP10, 0x0d=NV12, 0x0e=NV12_4R, 0x24=GBR, 0x27=BAYER10, 0x2a=BAYER12) */
+		if (fmt == 0x0cu || fmt == 0x0du || fmt == 0x0eu ||
+		    fmt == 0x24u || fmt == 0x27u || fmt == 0x2au) {
+			stride_align = 128u;
+			scan_align = 32u;
+		}
+	}
+	return ((uint64_t)scan_align << 32) | (uint64_t)stride_align;
+}
+
+static uint8_t g_camx_settings_mgr_fallback[65536];
+static void *camx_settings_mgr_get_instance_fb(void *static_settings_out)
+{
+	(void)static_settings_out;
+	return (void *)g_camx_settings_mgr_fallback;
+}
+
+static uint32_t g_chilog_enable_chx_fb = 0u;
+static uint32_t g_chilog_enable_sys_fb = 0u;
+static void camx_chilog_fb(const char *a, const char *b, const char *c, const char *d,
+    const char *e, int line, const char *fmt, ...)
+{
+	(void)a; (void)b; (void)c; (void)d; (void)e; (void)line; (void)fmt;
+}
+
+/* Fallback zlib gz* stubs (overridden if real libz is loaded; closes libopencv.so & libswregistrationalgo.so) */
+static void *bionic_gzopen_fb(const char *path, const char *mode) { (void)path; (void)mode; return NULL; }
+static int   bionic_gzclose_fb(void *f) { (void)f; return -1; }
+static int   bionic_gzeof_fb(void *f) { (void)f; return 1; }
+static char *bionic_gzgets_fb(void *f, char *buf, int len) { (void)f; (void)buf; (void)len; return NULL; }
+static int   bionic_gzputs_fb(void *f, const char *s) { (void)f; (void)s; return -1; }
+static int   bionic_gzrewind_fb(void *f) { (void)f; return -1; }
 
 struct camx_time_s {
 	uint64_t seconds;
@@ -1146,6 +1612,30 @@ static int camx_hashmap_get(const void *vhm, void *key, void *out_val)
 	return 4; /* CamxResultENoSuch */
 }
 
+static int camx_hashmap_remove(void *vhm, void *key)
+{
+	/* Binary-verified in libcamxcommonutils.so @0x31dd0..0x322a8:
+	 * returns 0 (CamxResultSuccess) if found & removed, 6 if invalid/not found. */
+	camx_hashmap_t *hm = (camx_hashmap_t *)vhm;
+	if (hm == NULL || key == NULL) return 6;
+	const void *kp = camx_hm_key_ptr(hm, &key);
+	for (size_t i = 0; i < hm->count; i++) {
+		if (memcmp(hm->entries[i].key_bytes, kp, hm->eff_key_size) == 0) {
+			free(hm->entries[i].key_bytes);
+			free(hm->entries[i].val_bytes);
+			if (i + 1u < hm->count) {
+				memmove(&hm->entries[i], &hm->entries[i + 1u],
+				    (hm->count - i - 1u) * sizeof(camx_hm_entry_t));
+			}
+			hm->count--;
+			hm->entries[hm->count].key_bytes = NULL;
+			hm->entries[hm->count].val_bytes = NULL;
+			return 0; /* CamxResultSuccess */
+		}
+	}
+	return 6;
+}
+
 static void camx_hashmap_clear(void *vhm)
 {
 	camx_hashmap_t *hm = (camx_hashmap_t *)vhm;
@@ -1183,6 +1673,24 @@ static void camx_hashmap_destroy(void *vhm)
 	free(hm->entries);
 	free(hm);
 }
+
+void *bionic_shim_hashmap_create(const struct bionic_camx_hashmap_params *p)
+{
+	struct camx_hashmap_params lp;
+	if (p == NULL) return camx_hashmap_create(NULL);
+	lp.capacity = p->capacity;
+	lp.load_factor = p->load_factor;
+	lp.key_size = p->key_size;
+	lp.value_size = p->value_size;
+	lp.preallocate = p->preallocate;
+	lp.pad = p->pad;
+	return camx_hashmap_create(&lp);
+}
+int  bionic_shim_hashmap_put(void *vhm, void *key, void *val)        { return camx_hashmap_put(vhm, key, val); }
+int  bionic_shim_hashmap_get(const void *vhm, void *key, void *out)  { return camx_hashmap_get(vhm, key, out); }
+int  bionic_shim_hashmap_remove(void *vhm, void *key)                { return camx_hashmap_remove(vhm, key); }
+void bionic_shim_hashmap_clear(void *vhm)                            { camx_hashmap_clear(vhm); }
+void bionic_shim_hashmap_destroy(void *vhm)                          { camx_hashmap_destroy(vhm); }
 
 /* ---- 4. Fallback com.qti.stats.common.so stubs (Tier 1: overridden if real .so loaded) ---- */
 static uint8_t g_stats_algo_settings_init = 0;
@@ -1222,6 +1730,7 @@ bionic_shims_register(bionic_elf_ctx_t *ctx)
 	ADD_CORE("stdin",  &g_bionic_stdin);
 	ADD_CORE("stdout", &g_bionic_stdout);
 	ADD_CORE("stderr", &g_bionic_stderr);
+	ADD_CORE("__sF",   g_bionic_sF);
 
 	/* ABI-translated pthread / time / fs / fortify / bionic symbols */
 	ADD_CORE("pthread_mutexattr_init",    bionic_pthread_mutexattr_init);
@@ -1243,13 +1752,17 @@ bionic_shims_register(bionic_elf_ctx_t *ctx)
 	ADD_CORE("pthread_getspecific",       bionic_pthread_getspecific);
 	ADD_CORE("pthread_setspecific",       bionic_pthread_setspecific);
 	ADD_CORE("pthread_create",            bionic_pthread_create);
+	ADD_CORE("pthread_once",              bionic_shim_pthread_once);
+	ADD_CORE("pthread_setname_np",        bionic_pthread_setname_np);
 	ADD_CORE("pthread_join",              pthread_join);
 	ADD_CORE("pthread_detach",            pthread_detach);
 	ADD_CORE("pthread_self",              pthread_self);
 
 	ADD_CORE("clock_gettime",             bionic_clock_gettime);
 	ADD_CORE("open",                      bionic_open);
+	ADD_CORE("__open_2",                  bionic_open_2);
 	ADD_CORE("openat",                    bionic_openat);
+	ADD_CORE("fcntl",                     bionic_fcntl);
 	ADD_CORE("getauxval",                 bionic_getauxval);
 	ADD_CORE("sysconf",                   bionic_sysconf);
 	ADD_CORE("__errno",                   bionic_errno);
@@ -1257,14 +1770,18 @@ bionic_shims_register(bionic_elf_ctx_t *ctx)
 	ADD_CORE("sincos",                    bionic_sincos);
 	ADD_CORE("sincosf",                   bionic_sincosf);
 	ADD_CORE("__memcpy_chk",              bionic_memcpy_chk);
+	ADD_CORE("__memmove_chk",             bionic_memmove_chk);
 	ADD_CORE("__memset_chk",              bionic_memset_chk);
 	ADD_CORE("__strlen_chk",              bionic_strlen_chk);
 	ADD_CORE("__strlcpy_chk",             bionic_strlcpy_chk);
 	ADD_CORE("__strlcat_chk",             bionic_strlcat_chk);
 	ADD_CORE("__strchr_chk",              bionic_strchr_chk);
+	ADD_CORE("__strrchr_chk",             bionic_strrchr_chk);
+	ADD_CORE("__write_chk",               bionic_write_chk);
 	ADD_CORE("__vsnprintf_chk",           bionic_vsnprintf_chk);
 	ADD_CORE("vsnprintf",                 bionic_vsnprintf);
 	ADD_CORE("vfprintf",                  bionic_vfprintf);
+	ADD_CORE("vdprintf",                  bionic_vdprintf);
 	ADD_CORE("vasprintf",                 bionic_vasprintf);
 #if defined(__aarch64__) && defined(__APPLE__)
 	ADD_CORE("snprintf",                  bionic_snprintf_thunk);
@@ -1272,14 +1789,18 @@ bionic_shims_register(bionic_elf_ctx_t *ctx)
 	ADD_CORE("fprintf",                   bionic_fprintf_thunk);
 	ADD_CORE("__android_log_print",       bionic_alog_thunk);
 #else
+	ADD_CORE("snprintf",                  snprintf);
+	ADD_CORE("printf",                    printf);
+	ADD_CORE("fprintf",                   fprintf);
 	ADD_CORE("__android_log_print",       bionic_android_log_print);
 #endif
 	ADD_CORE("__gnu_strerror_r",          bionic_gnu_strerror_r);
 	ADD_CORE("__assert2",                 bionic_assert2);
 	ADD_CORE("android_set_abort_message", bionic_android_set_abort_message);
-	ADD_CORE("__system_property_get",     bionic_system_property_get);
-	ADD_CORE("property_get_bool",         bionic_property_get_bool);
-	ADD_CORE("property_get_int32",        bionic_property_get_int32);
+	ADD_CORE("__system_property_get",     bionic_shim_system_property_get);
+	ADD_CORE("property_get",              bionic_shim_property_get);
+	ADD_CORE("property_get_bool",         bionic_shim_property_get_bool);
+	ADD_CORE("property_get_int32",        bionic_shim_property_get_int32);
 	ADD_CORE("atrace_get_enabled_tags",   bionic_atrace_get_enabled_tags);
 	ADD_CORE("atrace_begin_body",         bionic_atrace_begin_body);
 	ADD_CORE("atrace_end_body",           bionic_atrace_end_body);
@@ -1289,7 +1810,10 @@ bionic_shims_register(bionic_elf_ctx_t *ctx)
 	ADD_CORE("__cxa_thread_atexit_impl",  bionic_cxa_thread_atexit_impl);
 	ADD_CORE("__register_atfork",         bionic_register_atfork);
 	ADD_CORE("dlopen",                    bionic_dlopen);
-	ADD_CORE("dlsym",                     bionic_dlsym);
+	ADD_CORE("dlsym",                     bionic_shim_dlsym);
+	ADD_CORE("dlclose",                   bionic_shim_dlclose);
+	ADD_CORE("dlerror",                   bionic_shim_dlerror);
+	ADD_CORE("dladdr",                    bionic_dladdr);
 	ADD_CORE("sendfile",                  bionic_sendfile);
 	ADD_CORE("gettid",                    bionic_shim_gettid);
 	ADD_CORE("syscall",                   bionic_shim_syscall);
@@ -1304,16 +1828,18 @@ bionic_shims_register(bionic_elf_ctx_t *ctx)
 		"_Unwind_GetRegionStart", "_Unwind_RaiseException", "_Unwind_Resume",
 		"_Unwind_SetGR", "_Unwind_SetIP",
 		/* Memory / string / stdio / stdlib */
-		"abort", "aligned_alloc", "atoi", "calloc", "free", "getenv", "malloc", "qsort", "realloc",
+		"abort", "aligned_alloc", "atoi", "calloc", "free", "getenv", "malloc",
+		"posix_memalign", "qsort", "realloc",
 		"__stack_chk_fail",
 		"memchr", "memcmp", "memcpy", "memmove", "memset",
-		"strchr", "strcmp", "strlcat", "strlcpy", "strlen", "strncmp", "strrchr", "strstr",
+		"strchr", "strcmp", "strlcat", "strlcpy", "strlen", "strncmp", "strnlen",
+		"strrchr", "strstr", "strtok_r",
 		"strtod", "strtof", "strtol", "strtold", "strtoll", "strtoul", "strtoull",
 		"strtod_l", "strtof_l", "strtold_l", "strtoll_l", "strtoull_l",
 		"strcoll_l", "strftime_l", "strxfrm_l",
-		"fclose", "feof", "fflush", "fgets", "fopen", "fputc", "fputs", "fread",
+		"fclose", "feof", "fflush", "fgetc", "fgets", "fopen", "fputc", "fputs", "fread",
 		"fseek", "fseeko", "ftell", "ftello", "fwrite", "getc", "mkstemp",
-		"remove", "rename", "rewind", "sscanf", "ungetc", "vsscanf",
+		"putchar", "puts", "remove", "rename", "rewind", "sscanf", "ungetc", "vsscanf",
 		/* Wide / locale */
 		"btowc", "fputwc", "freelocale", "getwc", "localeconv", "mbrlen", "mbrtowc",
 		"mbsnrtowcs", "mbsrtowcs", "mbtowc", "newlocale", "setlocale", "swprintf",
@@ -1324,16 +1850,17 @@ bionic_shims_register(bionic_elf_ctx_t *ctx)
 		"iswprint_l", "iswpunct_l", "iswspace_l", "iswupper_l", "iswxdigit_l",
 		/* POSIX / time / syslog */
 		"chdir", "close", "closedir", "closelog", "fchmod", "fchmodat", "fdopendir",
-		"fstat", "ftruncate", "getcwd", "gettimeofday", "ioctl", "link", "localtime",
-		"lstat", "mkdir", "nanosleep", "opendir", "openlog", "pathconf", "read",
-		"readdir", "readlink", "realpath", "stat", "statvfs", "symlink", "syslog",
-		"truncate", "unlinkat", "utimensat", "write",
+		"fstat", "ftruncate", "getcwd", "getpid", "gettimeofday", "ioctl", "link",
+		"localtime", "localtime_r", "lstat", "mkdir", "nanosleep", "opendir", "openlog",
+		"pathconf", "read", "readdir", "readlink", "realpath", "rmdir", "sched_yield",
+		"stat", "statvfs", "symlink", "syslog", "truncate", "unlink", "unlinkat",
+		"usleep", "utimensat", "write",
 		/* Math */
 		"acos", "acosf", "asin", "asinf", "atan", "atanf", "atan2", "atan2f",
-		"ceil", "ceilf", "cos", "cosf", "exp", "expf", "exp2", "exp2f",
-		"floor", "floorf", "fmod", "fmodf", "ldexp", "ldexpf",
-		"log", "logf", "log2", "log2f", "log10", "log10f",
-		"pow", "powf", "round", "roundf", "sin", "sinf", "sinh", "sinhf",
+		"cbrt", "ceil", "ceilf", "cos", "cosf", "exp", "expf", "exp2", "exp2f",
+		"floor", "floorf", "fmod", "fmodf", "frexp", "frexpf", "hypot", "ldexp", "ldexpf",
+		"log", "logf", "log2", "log2f", "log10", "log10f", "logb",
+		"pow", "powf", "round", "roundf", "scalbn", "sin", "sinf", "sinh", "sinhf",
 		"sqrt", "sqrtf", "tan", "tanf", "tanh", "tanhf", "trunc", "truncf",
 	};
 	for (size_t i = 0; i < sizeof(k_direct) / sizeof(k_direct[0]); i++) {
@@ -1374,6 +1901,9 @@ bionic_shims_register(bionic_elf_ctx_t *ctx)
 	ADD_CORE("_ZN4CamX7OsUtils6LibMapEPKc",             camx_os_libmap);
 	ADD_CORE("_ZN4CamX7OsUtils10LibGetAddrEPvPKc",      camx_os_libgetaddr);
 	ADD_CORE("_ZN4CamX7OsUtils8LibUnmapEPv",            camx_os_libunmap);
+	ADD_CORE("_ZN4CamX7OsUtils11GetDateTimeEP12CamxDateTime", camx_os_get_datetime);
+	ADD_CORE("_ZN4CamX7OsUtils24GetCoreDumpDirectoryPathEv", camx_os_get_coredump_dir);
+	ADD_CORE("_ZN4CamX7OsUtils19LoadPreBuiltLibraryEPKcS2_PPvS2_", camx_os_load_prebuilt_lib);
 	ADD_CORE("_ZN4CamX8OEMUtils24GetTimeoutinMillisecondsEv", camx_oem_get_timeout_ms);
 	ADD_CORE("_ZN4CamX8OEMUtils20GetDataDirectoryPathENS_11OEMUTILSDIRE", camx_oem_get_data_dir);
 	ADD_CORE("_ZN4CamX7OsUtils7GetTimeEP8CamxTime",     camx_os_gettime);
@@ -1388,9 +1918,30 @@ bionic_shims_register(bionic_elf_ctx_t *ctx)
 	ADD_CORE("_ZN4CamX7Hashmap6CreateEPKNS_13HashmapParamsE", camx_hashmap_create);
 	ADD_CORE("_ZN4CamX7Hashmap3PutEPvS1_",              camx_hashmap_put);
 	ADD_CORE("_ZNK4CamX7Hashmap3GetEPvS1_",             camx_hashmap_get);
+	ADD_CORE("_ZN4CamX7Hashmap6RemoveEPv",              camx_hashmap_remove);
 	ADD_CORE("_ZN4CamX7Hashmap7ForeachEPFvPvEi",        camx_hashmap_foreach);
 	ADD_CORE("_ZN4CamX7Hashmap7DestroyEv",              camx_hashmap_destroy);
 	ADD_CORE("_ZN4CamX7Hashmap5ClearEv",                camx_hashmap_clear);
+
+	/* Titan 980 CamX::HwInterface singleton stubs (com.qti.camx.chiiqutils.so) */
+	ADD_CORE("_ZN4CamX11HwInterface11GetInstanceEv",     bionic_shim_hw_iface_get_instance);
+	ADD_CORE("_ZN4CamX11HwInterface12GetHwVersionEv",    bionic_shim_hw_iface_get_hw_version);
+	ADD_CORE("_ZN4CamX11HwInterface15GetTitanVersionEv", bionic_shim_hw_iface_get_titan_version);
+
+	/* Tier-1 fallbacks (automatically overridden when real Stock .so is loaded) */
+	ADD_FALLBACK("_ZN4CamX15SettingsManager11GetInstanceEPNS_14StaticSettingsE",
+	    camx_settings_mgr_get_instance_fb);
+	ADD_FALLBACK("_ZN4CamX19ChiImageFormatUtils18GetFormatAlignmentEjRKNS_14CamImageFormatEi",
+	    bionic_shim_chi_get_format_alignment);
+	ADD_FALLBACK("_ZN6ChiLog9LogSystemEPKcS1_S1_S1_S1_iS1_z", camx_chilog_fb);
+	ADD_FALLBACK("g_enableChxLogs",   &g_chilog_enable_chx_fb);
+	ADD_FALLBACK("g_enableSystemLog", &g_chilog_enable_sys_fb);
+	ADD_FALLBACK("gzopen",   bionic_gzopen_fb);
+	ADD_FALLBACK("gzclose",  bionic_gzclose_fb);
+	ADD_FALLBACK("gzeof",    bionic_gzeof_fb);
+	ADD_FALLBACK("gzgets",   bionic_gzgets_fb);
+	ADD_FALLBACK("gzputs",   bionic_gzputs_fb);
+	ADD_FALLBACK("gzrewind", bionic_gzrewind_fb);
 
 	/* Tier-1 fallbacks for com.qti.stats.common.so (overridden automatically when real .so is loaded) */
 	ADD_FALLBACK("GetAlgoSettings", stub_get_algo_settings);
