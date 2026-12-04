@@ -845,7 +845,13 @@ test_m4_ipa_integration_guards(void)
 	    gfmt.ul_max_size == 4096U && gfmt.dl_min_pad == 4U && gfmt.flow_ctrl == 1U);
 	assert(mpss_m4_wda_fmt_usable(&gfmt, 8192U, &qv) && qv == 1U);
 	gfmt.dl_max_size = 63U;
-	assert(!mpss_m4_wda_fmt_usable(&gfmt, 8192U, &qv)); /* below MTU (e.g. MPSS 1/63) -> must send WDA_SET */
+	assert(mpss_m4_wda_fmt_usable(&gfmt, 8192U, &qv) && qv == 1U); /* SM8750 Embedded IPA KB-unit cap (63) -> adopt */
+	gfmt.dl_max_size = 0U;
+	assert(!mpss_m4_wda_fmt_usable(&gfmt, 8192U, &qv)); /* unconfigured (0) -> must send WDA_SET */
+	gfmt.dl_max_size = 65U;
+	assert(!mpss_m4_wda_fmt_usable(&gfmt, 8192U, &qv)); /* invalid mid-range -> must send WDA_SET */
+	gfmt.dl_max_size = 1499U;
+	assert(!mpss_m4_wda_fmt_usable(&gfmt, 8192U, &qv)); /* below MTU -> must send WDA_SET */
 	gfmt.dl_max_size = 16384U;
 	assert(!mpss_m4_wda_fmt_usable(&gfmt, 8192U, &qv)); /* exceeds RX buf -> must send WDA_SET */
 	gfmt.dl_max_size = 8192U; gfmt.ul_agg = 9U; gfmt.dl_agg = 9U;
@@ -853,7 +859,14 @@ test_m4_ipa_integration_guards(void)
 	gfmt.llp = 1U;
 	assert(!mpss_m4_wda_fmt_usable(&gfmt, 8192U, &qv));
 
-	/* WDA_SET_DATA_FORMAT: confirm NO TLV 0x10 (QoS omitted) and supports agg=5 & agg=9 */
+	/* Regression: mpss_m4_smoke_timed_out must NEVER underflow when loop now < QRTR RX now_ms()! */
+	assert(!mpss_m4_smoke_timed_out(285000ULL, 285001ULL, 15000ULL));
+	assert(!mpss_m4_smoke_timed_out(285000ULL, 285005ULL, 30000ULL));
+	assert(!mpss_m4_smoke_timed_out(285000ULL, 285000ULL, 15000ULL));
+	assert(!mpss_m4_smoke_timed_out(299999ULL, 285000ULL, 15000ULL));
+	assert(mpss_m4_smoke_timed_out(300000ULL, 285000ULL, 15000ULL));
+
+	/* WDA_SET_DATA_FORMAT: confirm NO TLV 0x10 (QoS omitted), UL 0x1B/0x1C bounded, supports agg=5 & agg=9 */
 	uint32_t aggs[2] = { QMI_WDA_AGG_QMAP_V1, QMI_WDA_AGG_QMAP_V5 };
 	for (unsigned ai = 0U; ai < 2U; ai++) {
 		assert(mpss_m4_wda_encode_set_format(aggs[ai], 8192U, 4U, 1U, wb, sizeof(wb), &wl));
@@ -864,6 +877,8 @@ test_m4_ipa_integration_guards(void)
 		assert(m1_tlv_find(wb + 7U, wl - 7U, 0x15U, &tv, &tl) && tl == 4U && m4_le32(tv) == 32U);
 		assert(m1_tlv_find(wb + 7U, wl - 7U, 0x16U, &tv, &tl) && tl == 4U && m4_le32(tv) == 8192U);
 		assert(m1_tlv_find(wb + 7U, wl - 7U, 0x17U, &tv, &tl) && tl == 8U && m4_le32(tv) == 4U && m4_le32(tv + 4U) == 1U);
+		assert(m1_tlv_find(wb + 7U, wl - 7U, 0x1BU, &tv, &tl) && tl == 4U && m4_le32(tv) == 1U);
+		assert(m1_tlv_find(wb + 7U, wl - 7U, 0x1CU, &tv, &tl) && tl == 4U && m4_le32(tv) == 2048U);
 	}
 
 	uint8_t wda_rsp[] = {

@@ -661,12 +661,16 @@ test_std_filtering_and_rewrites(void)
 		assert(find_tlv(m + 7, 9, k_nas_strip[i], &vl) == NULL);
 	}
 
-	/* 2. WDS DeleteAllProfiles (0x00cd) -> SUCCESS; WDS 0x00c7 -> translated to 0x0028 + 13 Apple TLVs stripped */
+	/* 2. WDS DeleteAllProfiles (0x00cd) -> NOT_SUPPORTED (triggers QMIProfileManager best-effort unlock!);
+	 *    WDS 0x00c7 -> translated to 0x0028 + 15 Apple TLVs stripped (incl. 0xC2 IDataCall & 0xD1 ITechHandoverPDN) */
 	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_WDS, wds_cid, 4, 0x00CD, NULL, 0);
 	r = hakios_bb_qmux_from_host(&q, 0, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
-	assert(r.action == HAKIOS_BB_ACT_TO_HOST && resp_qmi_err(h0, r.host_len[0], false) == 0);
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST &&
+	    resp_qmi_err(h0, r.host_len[0], false) == HAKIOS_BB_QMI_ERR_NOT_SUPPORTED);
 
-	static const uint8_t k_wds_strip[] = { 0x90, 0x91, 0x9B, 0x9C, 0xA1, 0xA2, 0xAA, 0xAE, 0xAF, 0xBD, 0xC1, 0xD0, 0xDD };
+	static const uint8_t k_wds_strip[] = {
+		0x90, 0x91, 0x9B, 0x9C, 0xA1, 0xA2, 0xAA, 0xAE, 0xAF, 0xBD, 0xC1, 0xC2, 0xD0, 0xD1, 0xDD
+	};
 	w = 0;
 	uint8_t prof[2] = { 0x00, 0x01 };
 	w += put_tlv(tlvs + w, 0x01, prof, 2);
@@ -678,7 +682,7 @@ test_std_filtering_and_rewrites(void)
 	r = hakios_bb_qmux_from_host(&q, 0, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
 	assert(r.action == HAKIOS_BB_ACT_TO_MODEM && rd16(m + 3) == 0x0028);
 	assert(r.modem_len == 7U + 5U && rd16(m + 5) == 5U && q.wds_00c7_translated == 1U);
-	assert(q.tlvs_stripped == 25U);
+	assert(q.tlvs_stripped == 27U);
 
 	/* 3. WDS BindMuxDataPort (0x00a2): PCIe ep_type=5 -> EMBEDDED(4,1); missing EP beside mux_id -> inserted */
 	uint8_t pcie_ep[8];
@@ -1691,16 +1695,34 @@ test_dual_sim_bsp_vinyl_and_qmi_stats(void)
 	assert(q.svc_tx[HAKIOS_BB_BKT_VINYL] == 2U && q.svc_rx[HAKIOS_BB_BKT_VINYL] == 2U &&
 	    q.svc_err[HAKIOS_BB_BKT_VINYL] == 2U);
 
-	/* 6. Per-service counters & milestone telemetry (DMS 0x002d, WDA 0x0020, WDS 0x00a2/0x0020/0x002d, NAS 0x0024/0x004d) */
+	/* 6. Per-service counters & milestone telemetry (DMS 0x002d/0x002e, WDA 0x0020/0x0030, WDS 0x00a2/0x0020/0x002d, NAS) */
 	uint8_t dms_cid = alloc_cid(&q, 0U, HAKIOS_BB_SVC_DMS);
+	/* Empty DMS 0x002D (GET_OP_MODE) must NOT fire bogus mode=255 milestone */
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_DMS, dms_cid, 9U, 0x002DU, NULL, 0U);
+	r = hakios_bb_qmux_from_host(&q, 0U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_MODEM && q.dms_002d_tx == 0U && r.evt_ms_kind == HAKIOS_BB_MS_NONE);
 	uint8_t op_online = 0U;
 	w = put_tlv(tlvs, 0x01U, &op_online, 1U);
-	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_DMS, dms_cid, 10U, 0x002DU, tlvs, (uint16_t)w);
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_DMS, dms_cid, 10U, 0x002EU, tlvs, (uint16_t)w);
 	r = hakios_bb_qmux_from_host(&q, 0U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
 	assert(r.action == HAKIOS_BB_ACT_TO_MODEM && q.dms_002d_tx == 1U);
 	assert(r.evt_ms_kind == HAKIOS_BB_MS_DMS_SET_OP_MODE && r.evt_ms_a == 0U);
 
 	uint8_t wda_cid = alloc_cid(&q, 0U, HAKIOS_BB_SVC_WDA);
+	/* WDA 0x0030 SetCapability: rewrite TLV 0x01 PCIe EP {5,4} -> Embedded {4,1} */
+	{
+		uint8_t ep8[8];
+		wr32(ep8, 5U); wr32(ep8 + 4U, 4U);
+		uint32_t w30 = put_tlv(tlvs, 0x01U, ep8, 8U);
+		uint8_t eth_pdu = 0U;
+		w30 += put_tlv(tlvs + w30, 0x15U, &eth_pdu, 1U);
+		fl = mk_qmi_frame(req, HAKIOS_BB_SVC_WDA, wda_cid, 10U, 0x0030U, tlvs, (uint16_t)w30);
+		r = hakios_bb_qmux_from_host(&q, 0U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+		assert(r.action == HAKIOS_BB_ACT_TO_MODEM);
+		uint16_t evl = 0U;
+		const uint8_t *ev = find_tlv(m + 7U, rd16(m + 5U), 0x01U, &evl);
+		assert(ev != NULL && evl == 8U && rd32(ev) == 4U && rd32(ev + 4U) == 1U);
+	}
 	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_WDA, wda_cid, 11U, 0x0020U, NULL, 0U);
 	r = hakios_bb_qmux_from_host(&q, 0U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
 	uint32_t wda_p = r.local_port;

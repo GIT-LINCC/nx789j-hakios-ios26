@@ -1982,8 +1982,13 @@ classify_std_msg(uint8_t service, uint16_t msg_id)
 		return APPLE_MSG_PASSTHROUGH;
 
 	case HAKIOS_BB_SVC_WDS:
-		if (msg_id == 0x00CDU) { /* DeleteAllProfiles: protect factory APN table */
-			return APPLE_MSG_REPLY_OK;
+		if (msg_id == 0x00CDU) {
+			/*
+			 * DeleteAllProfiles: protect factory APN table AND return NOT_SUPPORTED (0x005e) so
+			 * iOS 26.6.2 QMIProfileManager takes its built-in best-effort fallback and immediately
+			 * sets mav16_data_profile_creation_ready=true instead of waiting forever for IND 0x00CD.
+			 */
+			return APPLE_MSG_REPLY_UNSUPP;
 		}
 		if (msg_id == 0x00C7U) { /* ResetAndModifyProfileSettings -> hook to 0x0028 */
 			return APPLE_MSG_WDS_00C7;
@@ -2053,8 +2058,8 @@ should_strip_outbound_tlv(const struct hakios_bb_qmux *q, uint8_t service, uint1
 		switch (tlv_type) {
 		case 0x90U: case 0x91U: case 0x9BU: case 0x9CU:
 		case 0xA1U: case 0xA2U: case 0xAAU: case 0xAEU:
-		case 0xAFU: case 0xBDU: case 0xC1U: case 0xD0U:
-		case 0xDDU:
+		case 0xAFU: case 0xBDU: case 0xC1U: case 0xC2U:
+		case 0xD0U: case 0xD1U: case 0xDDU:
 			return true;
 		default:
 			return false;
@@ -2090,6 +2095,11 @@ endpoint_tlv_for_msg(uint8_t service, uint16_t msg_id, uint8_t *out_tlv, bool *i
 	}
 	if (service == HAKIOS_BB_SVC_WDA && msg_id == 0x0021U) { /* WDA GetDataFormat */
 		*out_tlv = 0x10U;
+		*insert_if_mux = false;
+		return true;
+	}
+	if (service == HAKIOS_BB_SVC_WDA && msg_id == 0x0030U) { /* WDA SetCapability (libqmi TLV 0x01) */
+		*out_tlv = 0x01U;
 		*insert_if_mux = false;
 		return true;
 	}
@@ -2459,14 +2469,16 @@ hakios_bb_qmux_from_host(struct hakios_bb_qmux *q,
 	if (service == HAKIOS_BB_SVC_UIM && msg_id == 0x0020U) {
 		uim_note_read_transparent(q, cid, txn, tlvs, tlv_len);
 	}
-	/* Track DMS SetOperatingMode (0x002d) milestone (numeric mode only, zero PII) */
-	if (service == HAKIOS_BB_SVC_DMS && msg_id == 0x002DU) {
+	/* Track DMS SetOperatingMode (0x002e, or legacy 0x002d with TLV 0x01) milestone (numeric mode only, zero PII) */
+	if (service == HAKIOS_BB_SVC_DMS && (msg_id == 0x002EU || msg_id == 0x002DU)) {
 		uint16_t ovl = 0U;
 		const uint8_t *ov = qmi_tlv_find(tlvs, tlv_len, 0x01U, &ovl);
-		q->dms_002d_tx++;
-		r.evt_ms_kind = HAKIOS_BB_MS_DMS_SET_OP_MODE;
-		r.evt_msg_id = msg_id;
-		r.evt_ms_a = (ov != NULL && ovl >= 1U) ? ov[0] : 0xFFU;
+		if (msg_id == 0x002EU || (ov != NULL && ovl >= 1U)) {
+			q->dms_002d_tx++;
+			r.evt_ms_kind = HAKIOS_BB_MS_DMS_SET_OP_MODE;
+			r.evt_msg_id = msg_id;
+			r.evt_ms_a = (ov != NULL && ovl >= 1U) ? ov[0] : 0xFFU;
+		}
 	}
 
 	uint32_t clean_len = qmux_clean_outbound_sdu(q, service, sdu, sdu_len,

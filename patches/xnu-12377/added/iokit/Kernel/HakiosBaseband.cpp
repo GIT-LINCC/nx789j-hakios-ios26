@@ -330,6 +330,7 @@ struct hakios_bb_runtime {
 	uint32_t                      stat_appender_calls;
 	uint32_t                      log_qmi_err;
 	uint32_t                      log_qmi_ms;
+	uint32_t                      log_drop;
 
 	/* Owned service pointers (retained on publish) */
 	AppleBaseband                *svc_bb;
@@ -897,6 +898,15 @@ bb_host_write_dispatch(uint32_t ch_idx, const uint8_t *data, uint32_t len, bb_wr
 					    (unsigned)r.modem_len, (unsigned)r.host_count);
 				}
 			}
+		}
+		if (r.action == HAKIOS_BB_ACT_DROP &&
+		    __atomic_fetch_add(&g_bb->log_drop, 1U, __ATOMIC_RELAXED) < 24U) {
+			uint8_t svc = 0xFFU;
+			uint16_t msgid = 0xFFFFU;
+			bb_qmux_peek_hdr(data, len, &svc, &msgid);
+			uint8_t cid = (len >= 6U) ? data[5] : 0xFFU;
+			IOLog("HakiosBaseband: drop dir=host ch=%u svc=0x%02x cid=%u msg=0x%04x len=%u\n",
+			    (unsigned)qch, (unsigned)svc, (unsigned)cid, (unsigned)msgid, (unsigned)len);
 		}
 		bb_log_qmux_event(r);
 		return kIOReturnSuccess;
@@ -2527,6 +2537,14 @@ hakios_bb_bridge_qrtr_rx(uint32_t dst_port, uint32_t src_node, uint32_t /*src_po
 			}
 		}
 	}
+	if (r.action == HAKIOS_BB_ACT_DROP &&
+	    __atomic_fetch_add(&g_bb->log_drop, 1U, __ATOMIC_RELAXED) < 24U) {
+		const uint8_t *sb = static_cast<const uint8_t *>(sdu);
+		uint16_t msgid = (len >= 5U)
+		    ? (uint16_t)((uint16_t)sb[3] | ((uint16_t)sb[4] << 8)) : 0xFFFFU;
+		IOLog("HakiosBaseband: drop dir=modem port=0x%x src=%u msg=0x%04x len=%u\n",
+		    (unsigned)dst_port, (unsigned)src_node, (unsigned)msgid, (unsigned)len);
+	}
 	bb_log_qmux_event(r);
 	return 1;
 }
@@ -2595,6 +2613,15 @@ hakios_bb_bridge_poll(void)
 				break;
 			}
 			/* Exceeded retry cap (40) or timeout (2000 ms): drop expired head frame, keep trailing order */
+			if (__atomic_fetch_add(&g_bb->log_drop, 1U, __ATOMIC_RELAXED) < 24U) {
+				uint16_t msgid = (batch[i].len >= 5U)
+				    ? (uint16_t)((uint16_t)batch[i].data[3] | ((uint16_t)batch[i].data[4] << 8))
+				    : 0xFFFFU;
+				IOLog("HakiosBaseband: drop dir=tx_eagain port=0x%x->%u:%u msg=0x%04x len=%u retries=%u\n",
+				    (unsigned)batch[i].local_port, (unsigned)batch[i].dst_node,
+				    (unsigned)batch[i].dst_port, (unsigned)msgid,
+				    (unsigned)batch[i].len, (unsigned)batch[i].retries);
+			}
 			IOFreeData(batch[i].data, batch[i].len);
 			batch[i].data = nullptr;
 			dropped++;
@@ -2602,6 +2629,15 @@ hakios_bb_bridge_poll(void)
 				requeue_start = i + 1U;
 			}
 			break;
+		}
+		if (rc != 0 && __atomic_fetch_add(&g_bb->log_drop, 1U, __ATOMIC_RELAXED) < 24U) {
+			uint16_t msgid = (batch[i].len >= 5U)
+			    ? (uint16_t)((uint16_t)batch[i].data[3] | ((uint16_t)batch[i].data[4] << 8))
+			    : 0xFFFFU;
+			IOLog("HakiosBaseband: drop dir=tx_err port=0x%x->%u:%u msg=0x%04x len=%u rc=%d\n",
+			    (unsigned)batch[i].local_port, (unsigned)batch[i].dst_node,
+			    (unsigned)batch[i].dst_port, (unsigned)msgid,
+			    (unsigned)batch[i].len, rc);
 		}
 		IOFreeData(batch[i].data, batch[i].len);
 		batch[i].data = nullptr;
