@@ -214,6 +214,7 @@ net_ioctl(ifnet_t ifp, u_long command, void *data)
 		/* running whenever it is up: notify the station boundary when wireless IFF_UP toggles */
 		ifnet_set_flags(ifp, is_up ? IFF_RUNNING : 0, IFF_RUNNING);
 		if (net_link->wireless && is_up != net_if_up) {
+			printf("net: en0 IFF_UP %d -> %d\n", net_if_up ? 1 : 0, is_up ? 1 : 0);
 			net_if_up = is_up;
 			redwood_sta_if_flags(is_up);
 		}

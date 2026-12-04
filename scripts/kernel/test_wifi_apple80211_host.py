@@ -846,6 +846,7 @@ static pthread_mutex_t g_ev_mtx = PTHREAD_MUTEX_INITIALIZER;
 static unsigned g_ev_power_on = 0, g_ev_power_off = 0, g_ev_link_up = 0, g_ev_link_down = 0;
 static unsigned g_ev_join_ok = 0, g_ev_scan_done = 0;
 static unsigned g_op_power_off = 0, g_op_power_on = 0, g_op_join = 0, g_op_leave = 0, g_op_scan = 0;
+static bool g_fail_next_join_enoent = false;
 static char g_last_join_ssid[33];
 static enum redwood_sta_phase g_mock_phase = REDWOOD_STA_IDLE;
 
@@ -885,6 +886,12 @@ static void mock_heard(void (*each)(const struct redwood_sta_bss *, void *), voi
 static int mock_join(const struct redwood_sta_join *w) {
 	pthread_mutex_lock(&g_ev_mtx);
 	g_op_join++;
+	if (g_fail_next_join_enoent) {
+		g_fail_next_join_enoent = false;
+		g_mock_phase = REDWOOD_STA_IDLE;
+		pthread_mutex_unlock(&g_ev_mtx);
+		return ENOENT;
+	}
 	memset(g_last_join_ssid, 0, sizeof(g_last_join_ssid));
 	memcpy(g_last_join_ssid, w->ssid, w->ssid_length <= 32 ? w->ssid_length : 32);
 	g_mock_phase = REDWOOD_STA_JOINED;
@@ -951,27 +958,47 @@ main(void)
 	assert(g_op_join == 1 && strcmp(g_last_join_ssid, "HomeWiFi") == 0);
 	assert(g_ev_link_up == 1 && sta_joined);
 
-	/* Simulate `ifconfig en0 down` */
+	/* Case A1: `ifconfig en0 down -> up` without wifid POWER=0:
+	 *   POWER MUST stay 1 (ZERO EVENT_POWER_CHANGED(0)), scan/join while down return ENETDOWN,
+	 *   and `ifconfig en0 up` immediately auto-rejoins "HomeWiFi" (even after stale BSS ENOENT retry)! */
+	struct redwood_sta_scan dummy_scan;
+	memset(&dummy_scan, 0, sizeof(dummy_scan));
 	redwood_sta_if_flags(false);
 	wait_idle();
-	assert(g_op_power_off == 1 && g_ev_link_down == 1 && !sta_joined);
+	assert(g_op_leave == 1 && g_ev_link_down == 1 && !sta_joined);
+	assert(redwood_sta_powered() && g_ev_power_off == 0); /* NEVER sends EVENT_POWER_CHANGED(0)! */
 	assert(if_down_suspended && if_down_rejoin);
+	assert(redwood_sta_ask_scan(&dummy_scan) == ENETDOWN);
+	assert(redwood_sta_ask_join(&jn) == ENETDOWN);
 
-	/* Simulate wifid reflexively sending DISASSOCIATE and POWER off while en0 is down: MUST NOT wipe if_down_rejoin! */
-	assert(redwood_sta_ask_leave() == 0);
-	assert(redwood_sta_ask_power(false) == 0);
-	wait_idle();
-	assert(if_down_suspended && if_down_rejoin && last_joined.ssid_length == 8);
-
-	/* Simulate `ifconfig en0 up` -> MUST power on AND seamlessly auto-rejoin "HomeWiFi" + post POWER(1)+LINK(1)! */
-	unsigned prev_pwr_on = g_ev_power_on;
+	/* Simulate stale BSS cache (first rejoin returns ENOENT -> automatic 1-shot scan + retry succeeds!) */
+	g_fail_next_join_enoent = true;
+	unsigned prev_scans_a1 = g_op_scan;
 	unsigned prev_link_up = g_ev_link_up;
 	redwood_sta_if_flags(true);
 	wait_idle();
-	assert(g_op_power_on == 1);
-	assert(g_op_join == 2 && strcmp(g_last_join_ssid, "HomeWiFi") == 0);
-	assert(g_ev_power_on == prev_pwr_on + 1 && g_ev_link_up == prev_link_up + 1);
-	assert(sta_joined && !if_down_suspended && !if_down_rejoin);
+	assert(g_op_scan == prev_scans_a1 + 1);
+	assert(g_op_join == 3 && strcmp(g_last_join_ssid, "HomeWiFi") == 0);
+	assert(g_ev_link_up == prev_link_up + 1 && sta_joined && redwood_sta_powered());
+	assert(!if_down_suspended && !if_down_rejoin);
+
+	/* Case A2 (exact v12 live scenario): `ifconfig en0 down`, then wifid reflexively sends
+	 *   SET 22 (DISASSOCIATE) + SET 19 (POWER=0) in reaction to RTM_IFINFO(IFF_UP=0);
+	 *   `ifconfig en0 up` MUST restore POWER=1 + post EVENT_POWER_CHANGED(1) + auto-rejoin "HomeWiFi"! */
+	redwood_sta_if_flags(false);
+	wait_idle();
+	assert(redwood_sta_ask_leave() == 0);
+	assert(redwood_sta_ask_power(false) == 0);
+	wait_idle();
+	assert(!redwood_sta_powered() && if_down_suspended && if_down_wifid_powered_off && if_down_rejoin);
+
+	unsigned prev_pwr_on = g_ev_power_on;
+	unsigned prev_link_up2 = g_ev_link_up;
+	redwood_sta_if_flags(true);
+	wait_idle();
+	assert(redwood_sta_powered() && g_op_power_on >= 1 && g_ev_power_on == prev_pwr_on + 1);
+	assert(g_op_join == 4 && strcmp(g_last_join_ssid, "HomeWiFi") == 0);
+	assert(g_ev_link_up == prev_link_up2 + 1 && sta_joined && !if_down_suspended && !if_down_wifid_powered_off);
 
 	/* Case B: Explicit user DISASSOCIATE while en0 is UP clears last_joined; ifconfig down->up MUST NOT rejoin, wakes scan instead */
 	assert(redwood_sta_ask_leave() == 0);
@@ -982,7 +1009,7 @@ main(void)
 	wait_idle();
 	redwood_sta_if_flags(true);
 	wait_idle();
-	assert(g_op_join == 2); /* did NOT rejoin forgotten network! */
+	assert(g_op_join == 4); /* did NOT rejoin forgotten network! */
 	assert(g_op_scan == prev_scans + 1); /* woke wifid with fresh scan! */
 
 	/* Case C: Explicit user POWER off (Settings switch) + ifconfig down->up MUST keep radio OFF */
@@ -1003,7 +1030,7 @@ main(void)
 	if (g_sta_tid_valid) {
 		pthread_join(g_sta_tid, NULL);
 	}
-	printf("[PASS] test_redwood_sta_if_flags_rejoin (4/4 cases)\n");
+	printf("[PASS] test_redwood_sta_if_flags_rejoin (5/5 cases)\n");
 	return 0;
 }
 """

@@ -43,9 +43,10 @@ static bool sta_calls;                          /* the thread is in a call of th
 static unsigned sta_reads;                      /* ... and so many others are in its state() */
 static bool sta_on;                             /* the radio's power, as last asked for */
 static bool sta_joined;                         /* true while associated on the current link */
-static bool if_down_suspended;                  /* BSD ifconfig en0 down suspended an active radio */
+static bool if_down_suspended;                  /* BSD ifconfig en0 down suspended link (radio POWER stays 1!) */
 static bool if_down_rejoin;                     /* ifconfig en0 down ran while associated; rejoin last_joined on up */
-static bool if_down_resuming;                   /* waking from BSD ifconfig en0 up */
+static bool if_down_rejoin_retry;               /* allow one fresh scan+join retry if cached BSS aged out while down */
+static bool if_down_wifid_powered_off;          /* wifid sent SET 19 POWER=0 while en0 was administratively down */
 
 /* what has been asked for and not begun */
 static bool asked_power, asked_power_on, asked_join, asked_leave;
@@ -129,30 +130,13 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 				}
 			}
 			lck_mtx_lock(&sta_lock);
-			bool from_if_up = if_down_resuming;
-			if (power_on) {
-				if_down_resuming = false;
-			}
-			bool use_rejoin = error == 0 && power_on && !was_joined && from_if_up &&
-			    if_down_rejoin && last_joined.ssid_length != 0 && !asked_join;
-			bool defer = error == 0 && power_on && !was_joined &&
-			    (use_rejoin || (standing.ssid_length != 0 && !asked_join));
+			bool defer = error == 0 && power_on && !was_joined && standing.ssid_length != 0 && !asked_join;
 			if (defer) {
 				/* wifid enumerates the device the moment "power on" arrives: hold it until the
-				 * standing or ifconfig-up rejoin it triggers is done, so the enumeration finds the network. */
-				asked_join_what = use_rejoin ? last_joined : standing;
+				 * standing join it triggers is done, so the enumeration finds the network. */
+				asked_join_what = standing;
 				asked_join = true;
 				power_report_pending = true;
-				if (use_rejoin) {
-					if_down_rejoin = false;
-				}
-			} else if (error == 0 && power_on && !was_joined && from_if_up) {
-				if_down_rejoin = false;
-				if (!asked_join && asked_scans_count == 0) {
-					/* Wake wifid AutoJoin with a fresh scan when en0 comes back up unjoined. */
-					bzero(&asked_scans[asked_scans_head], sizeof(asked_scans[0]));
-					asked_scans_count = 1;
-				}
 			}
 			lck_mtx_unlock(&sta_lock);
 			if (!defer) {
@@ -169,8 +153,31 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			redwood_apple80211_event(REDWOOD_STA_LINK, 0);
 		} else if (do_join) {
 			error = ops->join(&join);
+			if (error == ENOENT) {
+				bool retry = false;
+
+				lck_mtx_lock(&sta_lock);
+				if (if_down_rejoin_retry && sta_on && !if_down_suspended && !asked_leave && !asked_join) {
+					if_down_rejoin_retry = false;
+					retry = true;
+				}
+				lck_mtx_unlock(&sta_lock);
+				if (retry) {
+					struct redwood_sta_scan fresh;
+
+					bzero(&fresh, sizeof(fresh));
+					(void)ops->scan(&fresh);
+					lck_mtx_lock(&sta_lock);
+					heard_count = 0;
+					lck_mtx_unlock(&sta_lock);
+					ops->heard(heard_one, NULL);
+					redwood_apple80211_event(REDWOOD_STA_SCAN_DONE, 0);
+					error = ops->join(&join);
+				}
+			}
 			lck_mtx_lock(&sta_lock);
-			if (error == 0 && !asked_leave && sta_on) {
+			if_down_rejoin_retry = false;
+			if (error == 0 && !asked_leave && sta_on && !if_down_suspended) {
 				sta_joined = true;
 				last_joined = join;
 			} else if (error != 0) {
@@ -224,7 +231,7 @@ redwood_sta_attach(const struct redwood_sta_ops *ops)
 		asked_power = asked_join = asked_leave = false;
 		power_report_pending = false;
 		sta_joined = false;
-		if_down_suspended = if_down_rejoin = if_down_resuming = false;
+		if_down_suspended = if_down_rejoin = if_down_rejoin_retry = if_down_wifid_powered_off = false;
 		memset_s(&last_joined, sizeof(last_joined), 0, sizeof(last_joined));
 		asked_scans_head = asked_scans_count = 0;
 		while (sta_calls || sta_reads != 0) {
@@ -330,12 +337,17 @@ redwood_sta_ask_power(bool on)
 	if (!on) {
 		if (!if_down_suspended) {
 			if_down_rejoin = false;
+			if_down_rejoin_retry = false;
+			if_down_wifid_powered_off = false;
+		} else {
+			/* wifid reacted to RTM_IFINFO(IFF_UP=0) with SET 19 POWER=0; restore on ifconfig up. */
+			if_down_wifid_powered_off = true;
 		}
 		asked_join = asked_leave = false;
 		asked_scans_head = asked_scans_count = 0;
 		power_report_pending = false;           /* the join never runs; "power off" is said on its own */
 	} else {
-		if_down_suspended = false;
+		if_down_wifid_powered_off = false;
 	}
 	lck_mtx_unlock(&sta_lock);
 	thread_wakeup((event_t)&sta_ops);
@@ -346,34 +358,68 @@ void
 redwood_sta_if_flags(bool up)
 {
 	bool wake = false;
+	bool was_on, was_joined, susp, rejoin, pwr_restore = false;
 
 	lck_mtx_lock(&sta_lock);
 	if (sta_ops == NULL) {
 		lck_mtx_unlock(&sta_lock);
 		return;
 	}
+	was_on = sta_on;
+	was_joined = sta_joined;
 	if (!up) {
 		if (sta_on && !if_down_suspended) {
+			/*
+			 * BSD `ifconfig en0 down`: tear down the 802.11 association via asked_leave
+			 * WITHOUT dropping radio power (sta_on stays true, no EVENT_POWER_CHANGED(0))
+			 * so wifid never flips iOS's Wi-Fi power state to OFF and races SET 19 POWER=0.
+			 */
 			if_down_suspended = true;
 			if_down_rejoin = sta_joined && last_joined.ssid_length != 0;
-			if_down_resuming = false;
-			sta_on = false;
-			asked_power = true;
-			asked_power_on = false;
-			asked_join = asked_leave = false;
+			if_down_rejoin_retry = false;
+			if_down_wifid_powered_off = false;
+			asked_join = false;
+			bzero(&asked_join_what, sizeof(asked_join_what));
 			asked_scans_head = asked_scans_count = 0;
-			power_report_pending = false;
-			wake = true;
+			if (sta_joined) {
+				asked_leave = true;
+				wake = true;
+			}
 		}
 	} else if (if_down_suspended) {
 		if_down_suspended = false;
-		if_down_resuming = true;
-		sta_on = true;
-		asked_power = true;
-		asked_power_on = true;
-		wake = true;
+		if (!sta_on && if_down_wifid_powered_off) {
+			if_down_wifid_powered_off = false;
+			sta_on = true;
+			asked_power = true;
+			asked_power_on = true;
+			pwr_restore = true;
+			wake = true;
+		}
+		if (sta_on) {
+			if (if_down_rejoin && last_joined.ssid_length != 0 && !asked_join) {
+				if_down_rejoin = false;
+				if_down_rejoin_retry = true;
+				asked_join_what = last_joined;
+				asked_join = true;
+				asked_leave = false;
+				wake = true;
+			} else if (!sta_joined && !asked_join && asked_scans_count == 0) {
+				if_down_rejoin = false;
+				bzero(&asked_scans[asked_scans_head], sizeof(asked_scans[0]));
+				asked_scans_count = 1;
+				wake = true;
+			}
+		} else {
+			if_down_rejoin = false;
+		}
 	}
+	susp = if_down_suspended;
+	rejoin = if_down_rejoin;
 	lck_mtx_unlock(&sta_lock);
+	printf("sta: if_flags up=%d (on=%d joined=%d susp=%d rejoin=%d pwr_restore=%d wake=%d)\n",
+	    up ? 1 : 0, was_on ? 1 : 0, was_joined ? 1 : 0, susp ? 1 : 0, rejoin ? 1 : 0,
+	    pwr_restore ? 1 : 0, wake ? 1 : 0);
 	if (wake) {
 		thread_wakeup((event_t)&sta_ops);
 	}
@@ -383,7 +429,7 @@ int
 redwood_sta_ask_scan(const struct redwood_sta_scan *what)
 {
 	lck_mtx_lock(&sta_lock);
-	if (sta_ops == NULL || !sta_on) {
+	if (sta_ops == NULL || !sta_on || if_down_suspended) {
 		lck_mtx_unlock(&sta_lock);
 		return sta_ops == NULL ? ENXIO : ENETDOWN;
 	}
@@ -415,7 +461,7 @@ int
 redwood_sta_ask_join(const struct redwood_sta_join *what)
 {
 	lck_mtx_lock(&sta_lock);
-	if (sta_ops == NULL || !sta_on) {
+	if (sta_ops == NULL || !sta_on || if_down_suspended) {
 		lck_mtx_unlock(&sta_lock);
 		return sta_ops == NULL ? ENXIO : ENETDOWN;
 	}
@@ -443,6 +489,7 @@ redwood_sta_ask_leave(void)
 	asked_join = false;
 	if (!if_down_suspended) {
 		if_down_rejoin = false;
+		if_down_rejoin_retry = false;
 		memset_s(&last_joined, sizeof(last_joined), 0, sizeof(last_joined));
 	}
 	bzero(&asked_join_what, sizeof(asked_join_what));
