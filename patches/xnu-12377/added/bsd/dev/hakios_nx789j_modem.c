@@ -75,11 +75,15 @@ extern lck_mtx_t redwood_smmu_lock;
 extern lck_mtx_t redwood_smem_alloc_lock;
 extern volatile int hakios_mpss_state;
 
-/* Shared thread-safe RPMh & AOP helpers exported by bsd/dev/redwood_adsp.c */
+/* Shared thread-safe RPMh, AOP & ADSP QRTR helpers exported by bsd/dev/redwood_adsp.c */
 extern bool hakios_rpmh_regulator(const char *name, uint32_t mv, bool enable, uint32_t mode);
 extern bool hakios_rpmh_write(const char *name, uint32_t value);
 extern bool hakios_rpmh_level(const char *name, uint32_t level);
 extern bool hakios_aop_send(const char *text);
+extern bool redwood_adsp_qrtr_find(uint32_t service, uint32_t *node_out, uint32_t *port_out);
+extern int  redwood_adsp_qrtr_send(uint32_t from_port, uint32_t to_node, uint32_t to_port,
+    const void *data, uint32_t length);
+extern int  redwood_adsp_qrtr_del_client(uint32_t local_port);
 
 /* Streaming read-only FAT16 API from bsd/dev/redwood_image.c */
 extern int redwood_modem_fat_info(char *part_out, size_t part_cap, uint32_t *bps_out, uint32_t *csz_out, uint32_t *entries_out);
@@ -1454,6 +1458,7 @@ enum {
 #define QRTR_LOCAL_PORT_PDMAP       0x4010U
 #define QRTR_LOCAL_PORT_RMTFS       0x4011U
 #define QRTR_LOCAL_PORT_IPA         0x4016U
+#define QRTR_LOCAL_PORT_ADSP_SSCTL  0x4100U
 
 enum {
 	QRTR_PKT_DATA             = 1,
@@ -1496,6 +1501,7 @@ enum {
 #define QMI_UIM_GET_SLOTS_STATUS    0x0047U
 #define QMI_SSCTL_SHUTDOWN_REQ      0x0021U
 #define QMI_SSCTL_SHUTDOWN_IND      0x0021U
+#define QMI_SSCTL_SUBSYS_EVENT_REQ  0x0023U
 
 #define QMI_PDMAP_IND_REG           0x0020U
 #define QMI_PDMAP_GET_DOMAIN_LIST   0x0021U
@@ -7263,6 +7269,63 @@ mpss_m4_wda_agg_to_qmap(uint32_t ul_proto, uint32_t dl_proto, uint32_t *qmap_ver
 	return true;
 }
 
+/* QMI SSCTL v2 subsystem SSR event values (service 43 = 0x2b, msg 0x0023) */
+enum {
+	MPSS_SSCTL_EVT_BEFORE_POWERUP  = 0U,
+	MPSS_SSCTL_EVT_AFTER_POWERUP   = 1U,
+	MPSS_SSCTL_EVT_BEFORE_SHUTDOWN = 2U,
+	MPSS_SSCTL_EVT_AFTER_SHUTDOWN  = 3U,
+};
+
+enum {
+	MPSS_SSCTL_DRIVEN_FORCED   = 0U,
+	MPSS_SSCTL_DRIVEN_GRACEFUL = 1U,
+};
+
+static bool
+mpss_m1_encode_ssctl_subsys_event(uint16_t txn_id, const char *subsys_name,
+    uint32_t event, bool forced, uint8_t *out, uint32_t cap, uint32_t *len_out)
+{
+	uint8_t name_tlv[16];
+	uint8_t u32_buf[4];
+	uint32_t pos = 7U;
+	size_t nlen;
+
+	if (subsys_name == NULL || out == NULL || len_out == NULL || event > MPSS_SSCTL_EVT_AFTER_SHUTDOWN) {
+		return false;
+	}
+	nlen = strlen(subsys_name);
+	if (nlen == 0U || nlen > 15U || cap < 7U + 3U + 1U + (uint32_t)nlen + 14U) {
+		return false;
+	}
+	/* TLV 0x01: 1-byte length prefix + subsystem ASCII name */
+	name_tlv[0] = (uint8_t)nlen;
+	memcpy(name_tlv + 1U, subsys_name, nlen);
+	if (!m1_tlv_put(out, cap, &pos, 0x01U, name_tlv, (uint16_t)(1U + nlen))) {
+		return false;
+	}
+	/* TLV 0x02: 4-byte LE subsystem SSR event enum */
+	m4_wr_le32(u32_buf, event);
+	if (!m1_tlv_put(out, cap, &pos, 0x02U, u32_buf, 4U)) {
+		return false;
+	}
+	/* TLV 0x10: optional 4-byte LE evt_driven enum (0=FORCED, 1=GRACEFUL) */
+	m4_wr_le32(u32_buf, forced ? MPSS_SSCTL_DRIVEN_FORCED : MPSS_SSCTL_DRIVEN_GRACEFUL);
+	if (!m1_tlv_put(out, cap, &pos, 0x10U, u32_buf, 4U)) {
+		return false;
+	}
+	/* Complete 7-byte QMI header */
+	out[0] = 0x00U; /* QMI_FLAG_REQ */
+	out[1] = (uint8_t)(txn_id & 0xFFU);
+	out[2] = (uint8_t)((txn_id >> 8) & 0xFFU);
+	out[3] = 0x23U; /* QMI_SSCTL_SUBSYS_EVENT_REQ = 0x0023 */
+	out[4] = 0x00U;
+	out[5] = (uint8_t)((pos - 7U) & 0xFFU);
+	out[6] = (uint8_t)(((pos - 7U) >> 8) & 0xFFU);
+	*len_out = pos;
+	return true;
+}
+
 static bool
 mpss_m4_dpm_encode_open_port(uint32_t ep_type, uint32_t iface_id, uint32_t rx_ep, uint32_t tx_ep,
     uint8_t *out, uint32_t cap, uint32_t *len_out)
@@ -10008,6 +10071,44 @@ mpss_m1_sync_stats(const struct mpss_m1_ctx *ctx, const char *state, uint32_t ke
 	lck_mtx_unlock(&modem_l1_lock);
 }
 
+/* Notify ADSP QMI SSCTL v2 (service 43) of MPSS lifecycle transitions so ADSP tears down
+ * its peer MPSS<->ADSP GLINK channels cleanly before MPSS SSR reboot (avoids glink_channel_migration assert). */
+static __attribute__((noinline)) void
+mpss_m1_notify_adsp_ssr(uint32_t event, bool forced, uint32_t wait_ms, bool *used_out)
+{
+	static uint16_t adsp_ssctl_txn;
+	static const char *const k_evt_names[4] = {
+		"BEFORE_POWERUP", "AFTER_POWERUP", "BEFORE_SHUTDOWN", "AFTER_SHUTDOWN"
+	};
+	uint32_t node = 0U, port = 0U;
+	uint8_t pkt[40];
+	uint32_t len = 0U;
+
+	if (event > MPSS_SSCTL_EVT_AFTER_SHUTDOWN) {
+		return;
+	}
+	if (!redwood_adsp_qrtr_find(QMI_SVC_SSCTL, &node, &port)) {
+		return;
+	}
+	uint16_t txn = ++adsp_ssctl_txn;
+	if (txn == 0U) {
+		txn = ++adsp_ssctl_txn;
+	}
+	if (!mpss_m1_encode_ssctl_subsys_event(txn, "modem", event, forced,
+	    pkt, (uint32_t)sizeof(pkt), &len)) {
+		return;
+	}
+	int rc = redwood_adsp_qrtr_send(QRTR_LOCAL_PORT_ADSP_SSCTL, node, port, pkt, len);
+	if (used_out != NULL) {
+		*used_out = true;
+	}
+	say("mpss-m1:   ADSP SSCTL notify modem %s (driven=%s -> %u:%u len=%u rc=%d)\n",
+	    k_evt_names[event], forced ? "FORCED" : "GRACEFUL", node, port, len, rc);
+	if (rc == 0 && wait_ms > 0U) {
+		sleep_ms(wait_ms);
+	}
+}
+
 static __attribute__((noinline)) void
 mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 {
@@ -10035,6 +10136,7 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 	char part[16] = { 0 };
 	char crash_buf[96] = { 0 };
 	bool efs_ready = false, rmtfs_assigned = false, rails_voted = false, dsm_assigned = false;
+	bool adsp_ssctl_used = false;
 	uint32_t smp2p_out_off = 0U;
 	bool smp2p_agreed = false, smp2p_racks = false, smp2p_acked = false;
 	uint32_t ssr_crashes = 0U, ssr_restarts = 0U;
@@ -10446,6 +10548,9 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 			m1_ipa_smp2p_set_clk(ctx, true, true);
 		}
 
+		/* Notify ADSP (if online) before MPSS power-up */
+		mpss_m1_notify_adsp_ssr(MPSS_SSCTL_EVT_BEFORE_POWERUP, attempt > 0U, 100U, &adsp_ssctl_used);
+
 		/* Stream & authenticate modem_dtb (PAS 0x26) then modem (PAS 4) */
 		bounce = kalloc_data(MPSS_L1_STREAM_CHUNK, Z_WAITOK);
 		if (bounce == NULL) {
@@ -10518,6 +10623,7 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 				/* Immediately hand IPCC client 2 draining to redwood_adsp.c doorbells() */
 				hakios_mpss_state = 1;
 				say("mpss-m1:   boot #%u MPSS READY in %d ms (hakios_mpss_state=1)\n", attempt, ready_ms);
+				mpss_m1_notify_adsp_ssr(MPSS_SSCTL_EVT_AFTER_POWERUP, attempt > 0U, 50U, &adsp_ssctl_used);
 				if ((cur_state & SMP2P_BIT_HANDOVER) != 0U && proxy_held != 0U) {
 					handover_seen = true;
 					mpss_m1_drop_proxy(&proxy_held, "handover");
@@ -10998,6 +11104,9 @@ attempt_teardown:
 		hakios_tftp_reset_sessions(&ctx->tftp);
 		mpss_m1_rmtfs_reset_handles(&ctx->rmtfs);
 
+		if (mod_loaded) {
+			mpss_m1_notify_adsp_ssr(MPSS_SSCTL_EVT_BEFORE_SHUTDOWN, (crashed || fatal), 150U, &adsp_ssctl_used);
+		}
 		if ((__atomic_load_n(&mpss_pas_active_mask, __ATOMIC_ACQUIRE) & MPSS_PAS_ACTIVE_CORE) != 0U) {
 			shut_core = mpss_pas_shutdown_one("modem", MPSS_PAS_CORE, MPSS_PAS_ACTIVE_CORE,
 			    mod_loaded, &shut_retries);
@@ -11005,6 +11114,9 @@ attempt_teardown:
 		if ((__atomic_load_n(&mpss_pas_active_mask, __ATOMIC_ACQUIRE) & MPSS_PAS_ACTIVE_DTB) != 0U) {
 			shut_dtb = mpss_pas_shutdown_one("modem_dtb", MPSS_PAS_DTB, MPSS_PAS_ACTIVE_DTB,
 			    false, NULL);
+		}
+		if (mod_loaded) {
+			mpss_m1_notify_adsp_ssr(MPSS_SSCTL_EVT_AFTER_SHUTDOWN, (crashed || fatal), 150U, &adsp_ssctl_used);
 		}
 		if (aop_on) {
 			(void)hakios_aop_send("{class: image, res: load_state, name: modem, val: off}");
@@ -11064,6 +11176,10 @@ final_cleanup:
 	redwood_gps_unbind_transport();
 	if (ctx != NULL) {
 		m1_gps_tx_reset(ctx);
+	}
+	if (adsp_ssctl_used) {
+		(void)redwood_adsp_qrtr_del_client(QRTR_LOCAL_PORT_ADSP_SSCTL);
+		adsp_ssctl_used = false;
 	}
 	if (ctx != NULL && ctx->bb_bridge_active) {
 		if (ctx->bb_ready_gate.published) {

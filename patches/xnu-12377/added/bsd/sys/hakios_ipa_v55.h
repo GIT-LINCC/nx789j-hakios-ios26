@@ -117,8 +117,24 @@ extern "C" {
 #define HAKIOS_IPA_REG_ENDP_INIT_RSRC_GRP(ep)   (0x1038u + 0x80u * (ep))
 #define HAKIOS_IPA_REG_ENDP_INIT_SEQ(ep)        (0x103Cu + 0x80u * (ep))
 #define HAKIOS_IPA_REG_ENDP_STATUS(ep)          (0x1040u + 0x80u * (ep))
+#define HAKIOS_IPA_REG_ENDP_INIT_CONN_TRACK(ep) (0x1050u + 0x80u * (ep))
 #define HAKIOS_IPA_REG_ENDP_FILTER_CACHE(ep)    (0x105Cu + 0x80u * (ep))
-#define HAKIOS_IPA_REG_ENDP_ROUTER_CACHE(ep)    (0x1060u + 0x80u * (ep))
+#define HAKIOS_IPA_REG_ENDP_INIT_PROD_CFG(ep)   (0x106Cu + 0x80u * (ep))
+#define HAKIOS_IPA_REG_ENDP_ROUTER_CACHE(ep)    (0x1070u + 0x80u * (ep))
+#define HAKIOS_IPA_REG_ENDP_INIT_NAT_EXC_SUP(ep) (0x1078u + 0x80u * (ep))
+
+/* IPA v5.5 global / endpoint control bit definitions */
+#define HAKIOS_IPA_ROUTE_DEF_RETAIN_HDR         (1u << 27)
+#define HAKIOS_IPA_ENDP_CFG_PIPE_REPLICATE      (1u << 9)
+#define HAKIOS_IPA_ENDP_STATUS_PKT_SUPPRESS     (1u << 9)
+#define HAKIOS_IPA_PROD_CFG_TX_SEL_UL           0u
+#define HAKIOS_IPA_PROD_CFG_TX_SEL_DL           1u
+
+/* GSI v5.5 CH_QOS fields */
+#define HAKIOS_GSI_QOS_PREFETCH_ESCAPE_BUF      (1u << 10)
+#define HAKIOS_GSI_QOS_PREFETCH_SMART           (2u << 10)
+#define HAKIOS_GSI_QOS_EMPTY_LVL_THR(n)         (((uint32_t)(n) & 0xFFu) << 16)
+#define HAKIOS_GSI_QOS_DB_IN_BYTES              (1u << 24)
 
 /* AP EE = 0 interrupt registers (0xC000 + 0x1000 * EE) */
 #define HAKIOS_IPA_REG_IRQ_STTS                 0xC008u
@@ -129,9 +145,21 @@ extern "C" {
 #define HAKIOS_IPA_REG_IRQ_SUSPEND_EN(n)        (0xC050u + 0x04u * (n))
 #define HAKIOS_IPA_REG_IRQ_SUSPEND_CLR(n)       (0xC070u + 0x04u * (n))
 
+#define HAKIOS_IPA_IRQ_BIT_BAD_SNOC             (1u << 0)
 #define HAKIOS_IPA_IRQ_BIT_UC_0                 (1u << 2)
 #define HAKIOS_IPA_IRQ_BIT_UC_1                 (1u << 3)
+#define HAKIOS_IPA_IRQ_BIT_RX_ERR               (1u << 9)
+#define HAKIOS_IPA_IRQ_BIT_DEAGGR_ERR           (1u << 10)
+#define HAKIOS_IPA_IRQ_BIT_TX_ERR               (1u << 11)
+#define HAKIOS_IPA_IRQ_BIT_PROC_ERR             (1u << 13)
 #define HAKIOS_IPA_IRQ_BIT_TX_SUSPEND           (1u << 14)
+#define HAKIOS_IPA_IRQ_BIT_GSI_EE               (1u << 23)
+#define HAKIOS_IPA_IRQ_ERR_MASK                 (HAKIOS_IPA_IRQ_BIT_BAD_SNOC | \
+                                                 HAKIOS_IPA_IRQ_BIT_RX_ERR | \
+                                                 HAKIOS_IPA_IRQ_BIT_DEAGGR_ERR | \
+                                                 HAKIOS_IPA_IRQ_BIT_TX_ERR | \
+                                                 HAKIOS_IPA_IRQ_BIT_PROC_ERR | \
+                                                 HAKIOS_IPA_IRQ_BIT_GSI_EE)
 
 /* ---- GSI v5.0 / v5.5 Register Offsets (relative to gsi 0x03E04000, EE stride 0x12000) ------- */
 
@@ -250,6 +278,8 @@ extern "C" {
 #define HAKIOS_IPA_CH_MODEM_AP_RX               7u
 #define HAKIOS_IPA_EP_MODEM_DL_NLO_TX           15u
 #define HAKIOS_IPA_CH_MODEM_DL_NLO_TX           2u
+#define HAKIOS_IPA_EP_MODEM_DL_NLO_LL_TX        5u
+#define HAKIOS_IPA_CH_MODEM_DL_NLO_LL_TX        8u
 
 /* IPA immediate command opcodes */
 #define HAKIOS_IPA_CMD_IP_V4_FILTER_INIT        0x03u

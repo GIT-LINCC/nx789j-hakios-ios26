@@ -1020,7 +1020,37 @@ test_m4_ipa_integration_guards(void)
 		assert(mpss_m4_wda_choose_set_agg(NULL, false) == QMI_WDA_AGG_QMAP_V1);
 	}
 
-	printf("  [PASS] M4 IPA/DPM/WDA/WDS wire codecs, WAIT_NET NAS/WDA compat, 8s bb delay & M3 modem_ready gate\n");
+	/* 10. QMI SSCTL v2 SUBSYS_EVENT_REQ (0x0023) wire encoder for ADSP SSR coordination */
+	{
+		uint8_t sbuf[40];
+		uint32_t slen = 0U;
+		assert(mpss_m1_encode_ssctl_subsys_event(0x0007U, "modem",
+		    MPSS_SSCTL_EVT_BEFORE_SHUTDOWN, true, sbuf, sizeof(sbuf), &slen));
+		assert(slen == 30U);
+		/* QMI header: ctrl=0(REQ), txn=0x0007, msg_id=0x0023, tlv_len=23 */
+		assert(sbuf[0] == 0x00U && sbuf[1] == 0x07U && sbuf[2] == 0x00U);
+		assert(sbuf[3] == 0x23U && sbuf[4] == 0x00U && sbuf[5] == 23U && sbuf[6] == 0x00U);
+		/* TLV 0x01: len=6, name_len=5, "modem" */
+		assert(sbuf[7] == 0x01U && sbuf[8] == 6U && sbuf[9] == 0U && sbuf[10] == 5U);
+		assert(memcmp(sbuf + 11U, "modem", 5U) == 0);
+		/* TLV 0x02: len=4, event=BEFORE_SHUTDOWN(2) */
+		assert(sbuf[16] == 0x02U && sbuf[17] == 4U && sbuf[18] == 0U && sbuf[19] == 2U);
+		assert(sbuf[20] == 0U && sbuf[21] == 0U && sbuf[22] == 0U);
+		/* TLV 0x10: len=4, evt_driven=FORCED(0) */
+		assert(sbuf[23] == 0x10U && sbuf[24] == 4U && sbuf[25] == 0U && sbuf[26] == 0U);
+
+		/* Graceful AFTER_POWERUP(1) -> evt_driven=GRACEFUL(1) */
+		assert(mpss_m1_encode_ssctl_subsys_event(0x0102U, "modem",
+		    MPSS_SSCTL_EVT_AFTER_POWERUP, false, sbuf, sizeof(sbuf), &slen));
+		assert(slen == 30U && sbuf[19] == 1U && sbuf[26] == 1U);
+
+		/* Invalid args rejected */
+		assert(!mpss_m1_encode_ssctl_subsys_event(1U, "", 0U, true, sbuf, sizeof(sbuf), &slen));
+		assert(!mpss_m1_encode_ssctl_subsys_event(1U, "modem", 4U, true, sbuf, sizeof(sbuf), &slen));
+		assert(!mpss_m1_encode_ssctl_subsys_event(1U, "modem", 0U, true, sbuf, 29U, &slen));
+	}
+
+	printf("  [PASS] M4 IPA/DPM/WDA/WDS wire codecs, ADSP SSCTL SSR codec, WAIT_NET NAS/WDA compat & M3 modem_ready gate\n");
 }
 
 int
@@ -1088,6 +1118,7 @@ def check_static_invariants() -> None:
     assert "mpss_m4_wda_choose_set_agg(" in code
     assert "hakios_bb_bridge_pdp_is_blocked(i) && !(i == 0U && ctx->smoke_pdp_owned)" in code, \
         "m1_ipa_sync_pdp_state must let smoke_pdp_owned override CommCenter idle block on pdp_ip0!"
+    assert "mpss_m1_notify_adsp_ssr(" in m1_body and "QMI_SSCTL_SUBSYS_EVENT_REQ" in code
     smoke_idx = code.index("mpss_m4_smoke_step(")
     smoke_end = code.index("mpss_m1_qrtr_handle(", smoke_idx)
     smoke_body = code[smoke_idx:smoke_end]
