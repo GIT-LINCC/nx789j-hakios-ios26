@@ -419,6 +419,22 @@ PY
   USBCDC_LIB="$PERF_USBCDC_LIB"
 fi
 
+# Build isolated v16-all ath12k.o from $SYNC/scripts/kernel/build_ath12k_nx789j.sh (NEVER touches $RO_BASE)
+PERF_ATH12K_DIR="$PERF_ROOT/build-ath12k"
+PERF_ATH12K_OBJ="$PERF_ATH12K_DIR/out/ath12k.o"
+if [ -f "$SYNC/scripts/kernel/build_ath12k_nx789j.sh" ]; then
+  ATH12K_FP="$(sha256sum "$SYNC/scripts/kernel/build_ath12k_nx789j.sh" | awk '{print $1}')"
+  ATH12K_STAMP="$PERF_ATH12K_DIR/.ath12k.sha256"
+  if [ "$CLEAN" -eq 1 ] || [ ! -s "$PERF_ATH12K_OBJ" ] || [ "$(cat "$ATH12K_STAMP" 2>/dev/null || true)" != "$ATH12K_FP" ]; then
+    echo "=== [1c/7] Building isolated ath12k.o in $PERF_ATH12K_DIR ==="
+    ATH12K_WORK="$PERF_ATH12K_DIR" bash "$SYNC/scripts/kernel/build_ath12k_nx789j.sh"
+    printf '%s\n' "$ATH12K_FP" > "$ATH12K_STAMP"
+  else
+    echo "=== [1c/7] Reusing isolated $PERF_ATH12K_OBJ (fingerprint matches) ==="
+  fi
+  ATH12K_OBJ="$PERF_ATH12K_OBJ"
+fi
+
 echo "=== [2/7] Staging patches/xnu-12377/added/ + incremental added-file hooks ==="
 rm -rf "$STAGE"
 mkdir -p "$STAGE/added"
@@ -642,6 +658,8 @@ mandatory = [
     obj_root / "bsd/DEVELOPMENT/hakios_dada_wifi.o",
     obj_root / "bsd/DEVELOPMENT/hakios_dada_wlan.o",
     obj_root / "bsd/DEVELOPMENT/redwood_apple80211.o",
+    obj_root / "bsd/DEVELOPMENT/redwood_net.o",
+    obj_root / "bsd/DEVELOPMENT/redwood_sta.o",
     obj_root / "bsd/DEVELOPMENT/hakios_nx789j_touch.o",
     obj_root / "bsd/DEVELOPMENT/apfs_lib.o",
     obj_root / "bsd/DEVELOPMENT/apfs_vfsops.o",
@@ -664,6 +682,7 @@ mandatory = [
     obj_root / "bsd/DEVELOPMENT/redwood_nfc.o",
     obj_root / "bsd/DEVELOPMENT/redwood_adsp.o",
     obj_root / "bsd/DEVELOPMENT/redwood_battery.o",
+    obj_root / "iokit/DEVELOPMENT/RedwoodBattery.cpo",
     obj_root / "bsd/DEVELOPMENT/redwood_gps.o",
     obj_root / "bsd/DEVELOPMENT/hakios_nx789j_modem.o",
     obj_root / "bsd/DEVELOPMENT/hakios_nx789j_tftp.o",
@@ -682,6 +701,9 @@ if (usbcdc_dir / "QcomXnuUsbDebug.o").is_file():
     mandatory.append(usbcdc_dir / "QcomXnuUsbDebug.o")
 if (usbcdc_dir / "UsbHostClass.o").is_file():
     mandatory.append(usbcdc_dir / "UsbHostClass.o")
+ath12k_iso = usbcdc_dir.parent / "build-ath12k/out/ath12k.o"
+if ath12k_iso.is_file():
+    mandatory.append(ath12k_iso)
 
 insn_re = re.compile(r"^\s*[0-9a-f]+:\s+(?:[0-9a-f]{8}|[0-9a-f]{2}\s+[0-9a-f]{2}\s+[0-9a-f]{2}\s+[0-9a-f]{2})\s+")
 fp_re = re.compile(r"\t(fadd|fsub|fmul|fdiv|fmadd|fmsub|fnmadd|fnmsub|fsqrt|fcmp|fcmpe|fcvt|fcvtz|scvtf|ucvtf|fabs|fmax|fmin|frint|fmla|fmls)\b")
@@ -783,6 +805,13 @@ groups = {
         "_hakios_psci_set_interactive",
         "_psci_smp_wfi_skips",
         "_redwood_tl",
+    ],
+    "v16_all_upgrades": [
+        "_hakios_dada_wifi_skb_dma_alloc",
+        "_hakios_dada_wifi_verbose",
+        "_hakios_dada_wifi_wake_tx",
+        "_sysctl__kern_redwood_battery_health",
+        "_hakios_bb_qmux_nas_ind_targets",
     ],
     "gpu_g1": [
         "_hakios_dada_gpu_init",

@@ -51,6 +51,8 @@ EXPECTED_SPG4Z_SHA = "9c2a0f80a5e5f84f4e8a54102be0148b544811ce293614b051582b2f15
 EXPECTED_CAM3AD_PLIST_SHA = "a57e3e67cff7d5c142e9f53a85df25403a7f63a314d42fcff498e733529288d3"
 EXPECTED_TURNIP_GPU4_SHA = "0546696486b3f9d1c7e7fd854b546f47c40ade55f4b3911ef8cc1d4f2defaee4"
 EXPECTED_METAL_GPU4_SHA = "900a7b61ecdb5afc7c9dc9a1a767c81a746347ee57c36c504403c5e2a7542407"
+EXPECTED_TURNIP_GPU8_SHA = "d88b5bfb79ab61fd51e87ecb996c27ef49ae5dd649457877a6735636952afbdf"
+EXPECTED_METAL_GPU8_SHA = "d1712e5bcb5cb88f9a734ed29f2c982276a33c4813a044ebc7d8d29d42083a89"
 
 VENDOR_BOOT_BYTES = 100_663_296
 LOADER_CMDLINE_MARGIN = 96
@@ -126,6 +128,8 @@ def stage_v6_stable_bb_override() -> str:
 def build_remote_payload(
     epoch_val: int,
     bb_dylib_mode: str = "current",
+    turnip_remote_path: str = "/root/hakios-nx789j-gpu/out/libvulkan_freedreno_gpu4.dylib",
+    turnip_expected_sha: str = EXPECTED_TURNIP_GPU4_SHA,
     metal_remote_path: str = "/root/hakios-nx789j-gpu/out/RedwoodMetal_gpu4",
     metal_expected_sha: str = EXPECTED_METAL_GPU4_SHA,
     gpu_tier: str = "gpu4",
@@ -133,6 +137,7 @@ def build_remote_payload(
     bb_repo_root = "$SYNC"
     if bb_dylib_mode == "v6-stable":
         bb_repo_root = stage_v6_stable_bb_override()
+    turnip_expected_sha = turnip_expected_sha.lower()
     metal_expected_sha = metal_expected_sha.lower()
     remote_script = rf'''#!/usr/bin/env bash
 set -euo pipefail
@@ -162,7 +167,7 @@ for req in \
   "$RO_BASE/tmp_test/stage2_trial154_root" \
   "$RO_BASE/tmp_test/stage2_trial71_root/LaunchDaemons/com.apple.abm-helper.plist" \
   "$RO_BASE/tmp_test/trial-154-out/cmdline.txt" \
-  "$RO_GPU_OUT/libvulkan_freedreno_gpu4.dylib" \
+  "{turnip_remote_path}" \
   "{metal_remote_path}" \
   "$RO_BB_RE/extracted/CommCenter" \
   "$RO_BB_RE/extracted/com.apple.CommCenter.plist" \
@@ -331,7 +336,8 @@ xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=26.0 \
 "$CODESIGN" -v "$BIN_OUT/RedwoodAudio"
 file "$BIN_OUT/RedwoodAudio" | grep -q "arm64e (caps: PAC00)"
 "$NM_BIN" -gU "$BIN_OUT/RedwoodAudio" | grep -q "_RedwoodAudio_Create"
-echo "  [5/9] RedwoodAudio bundle (arm64e) OK ($(stat -c%s "$BIN_OUT/RedwoodAudio") B)"
+strings "$BIN_OUT/RedwoodAudio" | grep -q "Receiver"
+echo "  [5/9] RedwoodAudio bundle (arm64e + Receiver Plan B + Plan C) OK ($(stat -c%s "$BIN_OUT/RedwoodAudio") B)"
 
 # 2.6 arm64e bluetool (BT Phase B1+B2)
 xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=26.0 \
@@ -399,6 +405,11 @@ PYTHONDONTWRITEBYTECODE=1 python3 "$BB_REPO_ROOT/scripts/userland/mk_commcenter_
   --repo-root "$BB_REPO_ROOT" \
   --build-inject-dylib
 file "$BB_OUT/libredwood26_bb.dylib" | grep -q "arm64e (caps: PAC00)"
+"$CODESIGN" -v "$BB_OUT/libredwood26_bb.dylib"
+"$CODESIGN" -v "$BB_OUT/CommCenter"
+if [ "{bb_dylib_mode}" = "current" ]; then
+  strings "$BB_OUT/libredwood26_bb.dylib" | grep -q "PSVoiceOnApUseSkywalk"
+fi
 ! "$OTOOL_BIN" -L "$BB_OUT/libredwood26_bb.dylib" | grep -q "PrivateFrameworks"
 ! strings "$BB_OUT/libredwood26_bb.dylib" | grep -qi "annibale"
 echo "  [11/12] libredwood26_bb.dylib (C+C++ arm64e PAC00 mode={bb_dylib_mode}) OK ($(stat -c%s "$BB_OUT/libredwood26_bb.dylib") B)"
@@ -622,10 +633,10 @@ python3 "$SYNC/scripts/pack/sysopt_rootfs_patch.py" \
   --launch-daemons-dir "$STAGE/LaunchDaemons" \
   --verify-only > /dev/null
 
-# 3c. GPU Phase G5/G6 ({gpu_tier} PAC00) read-only copy from /root/hakios-nx789j-gpu/out
-TURNIP_SRC="$RO_GPU_OUT/libvulkan_freedreno_gpu4.dylib"
+# 3c. GPU Phase G5..G9 ({gpu_tier} PAC00) read-only copy from /root/hakios-nx789j-gpu/out
+TURNIP_SRC="{turnip_remote_path}"
 METAL_SRC="{metal_remote_path}"
-test "$(sha256sum "$TURNIP_SRC" | awk '{{print $1}}')" = "{EXPECTED_TURNIP_GPU4_SHA}"
+test "$(sha256sum "$TURNIP_SRC" | awk '{{print $1}}')" = "{turnip_expected_sha}"
 test "$(sha256sum "$METAL_SRC" | awk '{{print $1}}')" = "{metal_expected_sha}"
 file "$TURNIP_SRC" | grep -q "arm64e (caps: PAC00)"
 file "$METAL_SRC" | grep -q "arm64e (caps: PAC00)"
@@ -639,8 +650,12 @@ test -L "$STAGE/share/gpu2/libvulkan_freedreno.dylib"
 test "$(sha256sum "$STAGE/fw/spectra_golden_p3.bin" | awk '{{print $1}}')" = "{EXPECTED_SPG3_SHA}"
 test "$(sha256sum "$STAGE/fw/spectra_mfnr_p5.spg4.z" | awk '{{print $1}}')" = "{EXPECTED_SPG4Z_SHA}"
 test "$(sha256sum "$STAGE/LaunchDaemons/com.redwood.cam3ad.plist" | awk '{{print $1}}')" = "{EXPECTED_CAM3AD_PLIST_SHA}"
-test "$(sha256sum "$STAGE/lib/RedwoodMetal.bundle/libvulkan_freedreno.dylib" | awk '{{print $1}}')" = "{EXPECTED_TURNIP_GPU4_SHA}"
+test "$(sha256sum "$STAGE/lib/RedwoodMetal.bundle/libvulkan_freedreno.dylib" | awk '{{print $1}}')" = "{turnip_expected_sha}"
 test "$(sha256sum "$STAGE/lib/RedwoodMetal.bundle/RedwoodMetal" | awk '{{print $1}}')" = "{metal_expected_sha}"
+"$CODESIGN" -v "$STAGE/lib/RedwoodMetal.bundle/libvulkan_freedreno.dylib"
+"$CODESIGN" -v "$STAGE/lib/RedwoodMetal.bundle/RedwoodMetal"
+"$CODESIGN" -v "$STAGE/lib/libredwood26_bb.dylib"
+"$CODESIGN" -v "$STAGE/lib/RedwoodAudio.driver/RedwoodAudio"
 test -s "$STAGE/lib/CMCaptureResources/V53/AVCaptureSession.plist"
 test -s "$STAGE/bin/spectra_test"
 test -s "$STAGE/bin/pdaf_probe"
@@ -901,9 +916,19 @@ def main(argv: list[str] | None = None) -> int:
         help="Use current HEAD inject_bb26 (default) or immutable v6-cam a4cd9a4 libredwood26_bb.dylib (for v8-cam)",
     )
     ap.add_argument(
+        "--turnip-remote-path",
+        default="/root/hakios-nx789j-gpu/out/libvulkan_freedreno_gpu4.dylib",
+        help="Read-only remote path on xiaoxin to libvulkan_freedreno dylib (e.g., libvulkan_freedreno_gpu8.dylib)",
+    )
+    ap.add_argument(
+        "--turnip-sha",
+        default=EXPECTED_TURNIP_GPU4_SHA,
+        help="Expected SHA-256 of libvulkan_freedreno dylib",
+    )
+    ap.add_argument(
         "--metal-remote-path",
         default="/root/hakios-nx789j-gpu/out/RedwoodMetal_gpu4",
-        help="Read-only remote path on xiaoxin to RedwoodMetal binary (e.g., RedwoodMetal_gpu5)",
+        help="Read-only remote path on xiaoxin to RedwoodMetal binary (e.g., RedwoodMetal_gpu8)",
     )
     ap.add_argument(
         "--metal-sha",
@@ -913,7 +938,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--gpu-tier",
         default="gpu4",
-        help="GPU tier label recorded in manifest (e.g., gpu4 or gpu5)",
+        help="GPU tier label recorded in manifest (e.g., gpu4 or gpu8)",
     )
     args = ap.parse_args(argv)
 
@@ -925,6 +950,8 @@ def main(argv: list[str] | None = None) -> int:
     rmeta = build_remote_payload(
         epoch_val,
         bb_dylib_mode=args.bb_dylib_mode,
+        turnip_remote_path=args.turnip_remote_path,
+        turnip_expected_sha=args.turnip_sha,
         metal_remote_path=args.metal_remote_path,
         metal_expected_sha=args.metal_sha,
         gpu_tier=args.gpu_tier,
@@ -987,13 +1014,17 @@ def main(argv: list[str] | None = None) -> int:
     manifest = {
         "trial": out_dir.name,
         "purpose": (
-            "Ultimate Full-Platform NX789J iOS 26.6.2 image (v15-all): "
-            "Sysopt Wave-1/2/3/4+W4-6 (54940b9: touch-wake DVFS, line-buffered USB console, Wi-Fi touch scan coalesce, "
-            "speaker -94% noise + loader_log_line, nehelper/liveactivitiesd Jetsam, rwtouch + pre-drain sim_daily_touch) + "
-            "Baseband VoNR/VoLTE P0-1/P0-2(Tier1 IMSS/IMSA quiesce+pdp_ip1 stats)/P0-3 + Proxy-DAD 0-SSR (b21864b) + "
-            "GPU/Display Phase G8 anti-hitch kernel (1cc42ea: active floor, fresh busy_us, async surface clear, DPU scan overlap, SMMU/LRU) "
-            "+ RedwoodMetal_gpu7 (7534e7f2) + Camera M0 bionic_elf multi-thread PT_TLS / 21-lib closure / 384-512M Jetsam (a4936e8) "
-            "+ Camera v13/N4/V3/M3 + Wi-Fi bc914c1/08693f2 + BT/Audio b1b0621(480u) + USB-PD/NFC + GNSS EKF + UFP F2."
+            "Ultimate Full-Platform NX789J iOS 26.6.2 image (v16-all): "
+            "Sysopt Wave-1..5 (c0632a9: redwood_tl 384B, TTAS QcomUsbBuffer spin=4096, adaptive PSCI C4 residency, "
+            "Oryon anti-thrash pmig + presenter(85)/preempt(86) exemption) + "
+            "Baseband VoNR/VoLTE Pre-Plan A (PSVoiceOnApUseSkywalk=false 7-interpose) + Fix-A (NAS 2-port QRTR mux) "
+            "+ Fix-B (NAS 0x0073/0x0074 Voice bit restoration) + zero-PII IMS/WMS/pdp1 TX (b427e9f+57ca949) + "
+            "Audio Plan B dedicated Receiver HAL + Plan C opt-in kernel AEC (7f2503d) + "
+            "Wi-Fi v16-all RX A-MPDU ADDBA 64-win + peer_id=0 + TX-wake + RX batching + quiet STA-PS + new ath12k.o (8975c27) + "
+            "Battery 64-bit signed InstantAmperage / SDP cap / USB_TEMP=na / RO BATT_HEALTH (9933a4f) + "
+            "NFC SN300 PULL_DOWN/eGPIO/2ms retry/power-down (7ac1f6c) + "
+            "GPU Phase G9 lock-free waitFence / thermal floor 81C / opt-in DPU ZC (db665ec) + "
+            "Turnip gpu8 (WAIT_ANY backoff) + AdrenoMetal gpu8 (sRGB IOSurface RT) + Camera M0 (384/512M Jetsam)."
         ),
         "git_branch": git_branch,
         "git_commit": git_rev,
