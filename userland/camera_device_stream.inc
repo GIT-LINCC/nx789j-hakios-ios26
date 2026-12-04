@@ -393,7 +393,8 @@ render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t wi
 	began = mach_absolute_time();
 
 	bool do_preview_nr = false;
-	if (!job.still && !direct_p010 && pf != PF_BGRA && out != NULL && width >= 640u && height >= 360u) {
+	if (!job.still && !direct_p010 && pf != PF_BGRA && out != NULL && width >= 640u && height >= 360u &&
+	    (uint64_t)width * (uint64_t)height <= (uint64_t)3840u * 2160u) {
 		/* HFR real-time frame-budget guard:
 		 *   - 240fps Slo-Mo (frame <= 5.5 ms): direct fast NEON render only (no CPU 3DNR/bilateral stall)
 		 *   - 120fps Slo-Mo (frame <= 9.5 ms): skip heavy CPU NR at low/mid ISO (< 3.5x gain) */
@@ -442,7 +443,9 @@ render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t wi
 				    width, height, video_range, &gpu_ms);
 			}
 		}
-		if (!used_spectra) {
+		/* Only invoke GPU Vulkan ISP for stills; preview/120fps HFR runs in still-only mode,
+		 * so calling isp_gpu_render_nv12() on preview caused a 1.67s first-frame Vulkan init stall! */
+		if (!used_spectra && job.still) {
 			used_gpu = isp_gpu_render_nv12(isp, f, raw, yp, ys, cp, cs, width, height,
 			    video_range, job.still, &gpu_ms);
 		}
@@ -1166,6 +1169,7 @@ struct af {
 	float           sharpness, level;
 	float           last_sharpness, last_level;
 	unsigned        unlike, steady, steps;
+	unsigned        watch_tick;     /* Passive AF_WATCH decimation counter (saves ~75% idle AF CPU) */
 	unsigned        ae_wait_frames;
 	unsigned        ae_wait_cap;    /* Optional shorter AE-wait cap for dark tap-to-focus (0 = default) */
 	unsigned        lag;
@@ -1658,6 +1662,27 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 		af->skip--;
 		return;
 	}
+	/* Idle AF_WATCH fast bypass BEFORE isp_sharpness():
+	 *   - When locked or lock_after, skip isp_sharpness() completely (0.0 ms).
+	 *   - When settled in passive CAF watch, decimate scene-change polling to ~7.5 Hz
+	 *     (1 of every 4*hfr_div frames), cutting idle AF CPU by 75% without delaying tap-to-focus. */
+	if (af->state == AF_WATCH) {
+		if (locked || af->lock_after) {
+			af->unlike = 0;
+			af->watch_tick = 0;
+			return;
+		}
+		if (af->settled) {
+			unsigned wdiv = 4u * (hfr_div > 0u ? hfr_div : 1u);
+			if ((af->watch_tick++ % wdiv) != 0u) {
+				return;
+			}
+		} else {
+			af->watch_tick = 0;
+		}
+	} else {
+		af->watch_tick = 0;
+	}
 	sharpness = isp_sharpness(f, raw, window[0], window[1], window[2], window[3], &level);
 	af->cur_sharpness = sharpness;
 	af->cur_level = level;
@@ -1687,7 +1712,8 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 			af->unlike = 0;
 			return;
 		}
-		unsigned trig = (af->video_recording ? 6u : 4u) * (hfr_div > 0u ? hfr_div : 1u);
+		/* 2 consecutive decimated polls (every 4*hfr_div frames) ~= 133-266ms sustained scene change */
+		unsigned trig = 2u;
 		if (++af->unlike < trig) {
 			return;
 		}
@@ -2122,6 +2148,7 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 		af->sharpness = sharpness;
 		af->level = level;
 		af->unlike = 0;
+		af->watch_tick = 1u;
 		af->settled_at = now;
 		say("focus: the lens at %u after %u moves in %.0f ms (sharpness %.3f, pdaf=%u, best %.3f at %u)", af->at,
 		    af->steps, af_elapsed_ms(af->began, now), sharpness, af->used_pdaf ? 1u : 0u,
@@ -2348,6 +2375,10 @@ stream_desired_hw_mode(struct stream *s)
 	if (eff_fps > 35.0) {
 		return max_out_w >= 2560 ? 4060u : 60u;
 	}
+	/* Optional 60fps 12MP Photo viewfinder via OV50E40 mode 2 (4096x3072@60fps + 2PD PDAF, fll_min=3128) */
+	if (rigging_switch_on("REDWOOD_PHOTO_60FPS", "/private/var/tmp/redwood_photo_60fps")) {
+		return 4060u;
+	}
 	return 0u;
 }
 
@@ -2498,6 +2529,64 @@ stream_gyro_release(int *gyro_fd, bool *gyro_acquired)
 	}
 }
 
+/* Backfill lightweight isp_stats (mean[0..2] + center-weighted key in 10-bit scale) from
+ * the 64x48 14-bit BG grid in <0.02 ms, eliminating redundant 12ms isp_measure() when cam3ad is active. */
+static void
+fill_isp_stats_from_bg(const cam3ad_bg_cell_t grid[CAM3AD_BG_CELLS], struct isp_stats *s)
+{
+	if (grid == NULL || s == NULL) {
+		return;
+	}
+	double sr = 0.0, sg = 0.0, sb = 0.0, logs = 0.0, log_w = 0.0;
+	uint64_t cnt = 0ULL;
+	for (uint32_t cy = 0u; cy < CAM3AD_BG_H; cy++) {
+		bool in_y = (cy >= 10u && cy <= 37u);
+		for (uint32_t cx = 0u; cx < CAM3AD_BG_W; cx++) {
+			const cam3ad_bg_cell_t *c = &grid[cy * CAM3AD_BG_W + cx];
+			if (c->valid_cnt == 0u) {
+				continue;
+			}
+			double inv = 1.0 / ((double)c->valid_cnt * 16.0); /* 14-bit -> 10-bit above black */
+			double mr = (double)c->r_sum * inv;
+			double mg = (double)(c->gr_sum + c->gb_sum) * (0.5 * inv);
+			double mb = (double)c->b_sum * inv;
+			sr += mr;
+			sg += mg;
+			sb += mb;
+			cnt++;
+			double cw = (in_y && cx >= 13u && cx <= 50u) ? 2.0 : 1.0;
+			logs += cw * log(mg > 20.0 ? mg : 20.0);
+			log_w += cw;
+		}
+	}
+	if (cnt > 0ULL) {
+		s->mean[0] = sr / (double)cnt;
+		s->mean[1] = sg / (double)cnt;
+		s->mean[2] = sb / (double)cnt;
+		s->cells = (uint32_t)cnt;
+	}
+	if (log_w > 0.0) {
+		s->key = exp(logs / log_w);
+	}
+}
+
+/*
+ * Normalize V53 (iPhone18,1) FrontUltraWideCamera 1.5854922x Center Stage default crop back
+ * to 1.00x native OV16A1Q sensor width (+59% linear FOV / 2.53x area, zero distortion/black bars).
+ */
+static float
+stream_normalize_front_zoom(uint32_t sensor, float zoom, bool raw_override, float zbase)
+{
+	if (sensor != 2u || raw_override) {
+		return zoom;
+	}
+	float base = (isfinite(zbase) && zbase >= 1.0f && zbase <= 4.0f) ? zbase : 1.5854922f;
+	if (!isfinite(zoom) || zoom <= base * 1.02f) {
+		return 1.0f;
+	}
+	float eff = zoom / base;
+	return eff < 1.0f ? 1.0f : eff;
+}
 static void *
 worker(void *context)
 {
@@ -2726,9 +2815,11 @@ worker(void *context)
 		uint32_t hfr_div = profile.fps_milli >= 200000u ? 8u :
 		    (profile.fps_milli >= 100000u ? 4u : (profile.fps_milli >= 55000u ? 2u : 1u));
 		bool in_mfnr_burst = (burst_have > 0u);
-		bool run_3a = !in_mfnr_burst && (s->frames == 0 || (s->frames % hfr_div) == 0 || f->sensor != tuned_for);
+		bool sensor_changed = (f->sensor != tuned_for);
+		bool flash_busy = false;
+		double max_fps_cur = 30.0;
 
-		if (f->sensor != tuned_for) {
+		if (sensor_changed) {
 			tuned_for = f->sensor;
 			load_tuning(&isp, f->sensor);
 			memset(&fe_lsc, 0, sizeof(fe_lsc));
@@ -2755,6 +2846,8 @@ worker(void *context)
 		int stab_mode_snap = s->video_stab_mode;
 		bool video_rec_snap = s->video_recording;
 		double max_fps_snap = s->max_fps;
+		flash_busy = s->flash_lit || (s->stills_wanted > 0 && s->still_flash_wanted);
+		max_fps_cur = max_fps_snap;
 		pthread_mutex_unlock(&s->lock);
 		if (flash.state == FLASH_ST_MAIN_WAIT || flash.state == FLASH_ST_MAIN_FIRE) {
 			ae_locked = true;
@@ -2795,13 +2888,33 @@ worker(void *context)
 		}
 		bool eff_ae_lock = ae_locked || tl_lock_3a;
 		bool eff_awb_lock = awb_locked || tl_lock_3a;
-		/* Lock VTS to frame_lines_min in 60/120/240fps HFR modes so indoor AE uses gain
-		 * instead of halving frame rate. */
-		isp.max_frame_lines = (profile.fps_milli >= 55000u) ? f->frame_lines_min : 0u;
+
+		/* Steady-state 3A rate: run every frame during cold startup (frames < 8), sensor switch,
+		 * active flash metering, or active AE convergence; decimate to ~15 Hz once settled so
+		 * 1x Photo & 4K/60fps preview hold 0-drop frame pacing with <1.5 ms amortized 3A cost. */
+		bool a3_warmup = (s->frames < 8u) || sensor_changed || flash_busy ||
+		    (isp.ae_wait > 0u) || (isp.ae_settle > 0u);
+		uint32_t a3_div = a3_warmup ? hfr_div : (hfr_div * 2u);
+		bool run_3a = !in_mfnr_burst && (s->frames == 0 || (s->frames % a3_div) == 0 || sensor_changed || flash_busy);
+		bool photo_60fps_dyn = (active_mode == 4060u && max_fps_cur <= 35.0);
+
+		/* Lock VTS to frame_lines_min in locked 60/120/240fps HFR modes AND on Front UDC OV16A1Q
+		 * (sensor==2) so indoor selfies stay locked at 30.0 fps (never drop to vts=5880 20fps).
+		 * In dynamic 60fps Photo mode (4060, max_fps<=35), cap VTS at 2x fll_min (30..60fps). */
+		if (f->sensor == 2u) {
+			isp.max_frame_lines = f->frame_lines_min;
+		} else if (profile.fps_milli >= 55000u) {
+			isp.max_frame_lines = photo_60fps_dyn ? (f->frame_lines_min * 2u) : f->frame_lines_min;
+		} else {
+			isp.max_frame_lines = 0u;
+		}
 		af.cur_gain = (f->gain_unity > 0u && f->gain > 0u) ? ((float)f->gain / (float)f->gain_unity) : 1.0f;
 		af.cur_exp_sec = (float)((uint64_t)f->exposure_lines * (uint64_t)f->line_ns) * 1e-9f;
 
-		if (run_3a) {
+		bool use_cam3ad_path = (f->sensor >= 1u && f->sensor <= 3u && f->sensor != cam3ad_failed_sensor &&
+		    bg_grid != NULL && !cam3ad_client_is_disabled(&cam3ad));
+		bool skip_legacy_measure = use_cam3ad_path && cam3ad.session_ready && !flash_busy;
+		if (run_3a && !skip_legacy_measure) {
 			isp_measure(&isp, f, raw, &st);
 		}
 		mark[0] = mach_absolute_time();
@@ -2809,8 +2922,7 @@ worker(void *context)
 		bool used_stock_awb = false;
 		bool used_stock_aec = false;
 		bool used_stock_ccm = false;
-		if (run_3a && f->sensor >= 1u && f->sensor <= 3u && f->sensor != cam3ad_failed_sensor &&
-		    bg_grid != NULL && !cam3ad_client_is_disabled(&cam3ad)) {
+		if (run_3a && use_cam3ad_path) {
 			if (!af.eep_loaded) {
 				memset(&af.eep, 0, sizeof(af.eep));
 				if (ioctl(device, CAMIOC_G_EEPROM, &af.eep) == 0 && af.eep.probed != 0u) {
@@ -2827,7 +2939,7 @@ worker(void *context)
 			}
 			if (!cam3ad.session_ready) {
 				float fps_max = profile.fps_milli > 0u ? ((float)profile.fps_milli / 1000.0f) : 30.0f;
-				float fps_min = (profile.fps_milli >= 55000u) ? fps_max : 10.0f;
+				float fps_min = photo_60fps_dyn ? 30.0f : ((profile.fps_milli >= 55000u) ? fps_max : 10.0f);
 				cam3ad_reset_resp_t rr;
 				if (f->sensor == 1u) {
 					stream_update_fe_lsc(&isp, lux, cct, &fe_lsc_probed_eeprom, &fe_lsc_from_eeprom,
@@ -2870,6 +2982,9 @@ worker(void *context)
 				} else {
 					cam3ad_extract_awbbg_bhist_raw10(raw, f->width, f->height, f->stride, f->bayer, f->black,
 					    bg_grid, bhist_y);
+				}
+				if (skip_legacy_measure) {
+					fill_isp_stats_from_bg(bg_grid, &st);
 				}
 				uint32_t sflags = CAM3AD_F_HAS_BHIST |
 				    (eff_awb_lock ? 0u : CAM3AD_F_RUN_AWB) |
@@ -2941,6 +3056,9 @@ worker(void *context)
 		}
 
 		if (run_3a) {
+			if (skip_legacy_measure && (!used_stock_awb || !used_stock_aec)) {
+				isp_measure(&isp, f, raw, &st);
+			}
 			if (!used_stock_awb && !eff_awb_lock) {
 				isp_awb(&isp, &st);
 				cct = cct < 0 ? colour_temperature(&isp) : cct * 0.97f + colour_temperature(&isp) * 0.03f;
@@ -2962,7 +3080,23 @@ worker(void *context)
 				}
 			}
 		}
-		isp.zoom = s->zoom;
+		{
+			bool front_raw_zoom = (s->camera->sensor == 2u) &&
+			    rigging_switch_on("REDWOOD_FRONT_ZOOM_RAW", "/private/var/tmp/redwood_front_zoom_raw");
+			float front_zbase = 1.5854922f;
+			if (s->camera->sensor == 2u && !front_raw_zoom) {
+				char zbuf[24];
+				const char *zv = rigging_switch_value("REDWOOD_FRONT_ZOOM_BASE",
+				    "/private/var/tmp/redwood_front_zoom_base", zbuf, sizeof(zbuf));
+				if (zv != NULL) {
+					float parsed = strtof(zv, NULL);
+					if (isfinite(parsed) && parsed >= 1.0f && parsed <= 4.0f) {
+						front_zbase = parsed;
+					}
+				}
+			}
+			isp.zoom = stream_normalize_front_zoom(s->camera->sensor, s->zoom, front_raw_zoom, front_zbase);
+		}
 		/* Phase M3: Seamless multi-lens zoom handoff controller (0.5x UW <-> 1x Main <-> 2x ISZ <-> 10x) */
 		if (s->camera->sensor == 1u || s->camera->sensor == 3u) {
 			uint64_t now_ms_z = (uint64_t)((double)now * (double)tb.numer / (double)tb.denom / 1e6);

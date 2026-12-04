@@ -1241,6 +1241,85 @@ main(void)
 		printf("  trial-150 hardware 2PD PDAF solver (sub-pixel +4.25/-5.50/0.00 + GainMap + DCC + flat guard) PASS\n");
 	}
 
+	/* 12. Preview smoothness & Front 30fps/FOV regression checks (t155 #352):
+	 *     - 4096x3072 -> 4032x3024 near-1:1 center-crop fast path (exact Bayer phase parity, sharp checkerboard)
+	 *     - 4096x3072 -> 1620x1216 bilinear downscale (NEON-ready cw>=width path)
+	 *     - Front s2 OV16A1Q locked 30fps (max_frame_lines=3920 -> vts never exceeds 3920 in dark scene,
+	 *       digital gain compensates up to 2.40x and drc up to 2.15x) */
+	{
+		const uint32_t W = 4096u, H = 3072u, STRIDE = 5120u;
+		uint8_t *raw12 = make_synthetic_raw10(W, H, STRIDE, true);
+		struct redwood_camera_frame f;
+		memset(&f, 0, sizeof(f));
+		memcpy(f.magic, REDWOOD_CAMERA_MAGIC, 8);
+		f.header_bytes = sizeof(f);
+		f.width = W; f.height = H; f.stride = STRIDE;
+		f.format = 1u; f.bayer = 0u; f.black = 64u;
+		f.exposure_lines = 3100u; f.line_ns = 5333u;
+		f.gain = 512u; f.gain_unity = 256u; f.gain_max = 16320u;
+		f.frame_lines = 6250u; f.frame_lines_min = 6250u; f.frame_lines_max = 65534u;
+		f.margin = 16u; f.sensor = 1u;
+
+		struct isp isp;
+		isp_init(&isp);
+		isp.zoom = 1.0f;
+
+		/* A. 4096x3072 -> 4032x3024 (hits even-aligned center-crop exact_1to1 3x3 fast path) */
+		uint32_t ow = 4032u, oh = 3024u;
+		uint8_t *y4k = calloc((size_t)ow * 32u, 1);
+		uint8_t *uv4k = calloc((size_t)ow * 16u, 1);
+		assert(y4k && uv4k);
+		isp_render_nv12(&isp, &f, raw12, y4k, ow, uv4k, ow, ow, oh, 0u, 32u, true);
+		uint8_t ymin = 255u, ymax = 0u;
+		for (uint32_t x = 0; x < ow; x++) {
+			if (y4k[ow * 8u + x] < ymin) ymin = y4k[ow * 8u + x];
+			if (y4k[ow * 8u + x] > ymax) ymax = y4k[ow * 8u + x];
+		}
+		assert(ymax > ymin + 40u); /* crisp checkerboard contrast preserved with exact Bayer parity */
+		free(uv4k);
+		free(y4k);
+
+		/* B. 4096x3072 -> 1620x1216 Photo viewfinder downscale */
+		uint32_t pw = 1620u, ph = 1216u;
+		uint8_t *yp = calloc((size_t)pw * 32u, 1);
+		uint8_t *uvp = calloc((size_t)pw * 16u, 1);
+		assert(yp && uvp);
+		isp_render_nv12(&isp, &f, raw12, yp, pw, uvp, pw, pw, ph, 0u, 32u, true);
+		uint8_t pmin = 255u, pmax = 0u;
+		for (uint32_t x = 0; x < pw; x++) {
+			if (yp[pw * 8u + x] < pmin) pmin = yp[pw * 8u + x];
+			if (yp[pw * 8u + x] > pmax) pmax = yp[pw * 8u + x];
+		}
+		assert(pmax > pmin + 30u);
+		free(uvp);
+		free(yp);
+		free(raw12);
+
+		/* C. Front OV16A1Q (sensor=2) locked 30fps indoor AE: VTS stays <= 3920, digital <= 2.40x */
+		struct redwood_camera_frame f2;
+		memset(&f2, 0, sizeof(f2));
+		f2.sensor = 2u; f2.width = 2304u; f2.height = 1728u; f2.stride = 2880u;
+		f2.black = 64u; f2.exposure_lines = 3912u; f2.line_ns = 8503u;
+		f2.gain = 3968u; f2.gain_unity = 256u; f2.gain_max = 3968u;
+		f2.frame_lines = 3920u; f2.frame_lines_min = 3920u; f2.frame_lines_max = 32766u;
+		f2.margin = 8u;
+		struct isp isp2;
+		isp_init(&isp2);
+		isp2.max_frame_lines = f2.frame_lines_min; /* locked 30fps */
+		struct isp_stats st_dark;
+		memset(&st_dark, 0, sizeof(st_dark));
+		st_dark.key = 35.0;
+		st_dark.bright = 180.0;
+		st_dark.cells = 1000u;
+		struct redwood_camera_command cmd2;
+		bool issued = isp_ae(&isp2, &f2, &st_dark, &cmd2);
+		assert(issued);
+		assert(cmd2.c <= f2.frame_lines_min); /* NEVER drops to 20fps vts=5880! */
+		assert(cmd2.a <= f2.frame_lines_min - f2.margin);
+		assert(isp2.digital > 1.0f && isp2.digital <= 2.401f);
+		printf("  trial-155 preview smooth (4032x3024 1:1 + 1620x1216 + front s2 30fps lock) PASS\n");
+	}
+
 	printf("TEST_CAM_T126_HOST_ALL_PASS\n");
 	return 0;
 }
@@ -1343,6 +1422,13 @@ def main():
             "DynamicAspectRatioSupported": True,
             "CameraSensorOrientationCompensation": 270,
             "stillImageNoiseReductionAndFusionScheme": 5,
+            "SmartFramingZoomFactorsByFieldOfView": {
+                "FieldOfViewLandscape": 1.585492228,
+                "FieldOfViewPortrait": 1.585492228,
+                "FieldOfViewZoomedOutLandscape": 1.0,
+                "FieldOfViewZoomedOutPortrait": 1.0,
+            },
+            "BaseZoomFactorOverridesByAspectRatio": {"1:1": 1.2142857143},
             "HighResStillImageDimensions": [
                 {"Width": 4032, "Height": 3024},
                 {"Width": 5712, "Height": 4284, "Flavor": 1},
@@ -1359,10 +1445,17 @@ def main():
         assert cleaned["DynamicAspectRatioSupported"] is False
         assert cleaned["CameraSensorOrientationCompensation"] == 0
         assert cleaned["stillImageNoiseReductionAndFusionScheme"] == 1
+        assert cleaned["SmartFramingZoomFactorsByFieldOfView"] == {
+            "FieldOfViewLandscape": 1.0,
+            "FieldOfViewPortrait": 1.0,
+            "FieldOfViewZoomedOutLandscape": 1.0,
+            "FieldOfViewZoomedOutPortrait": 1.0,
+        }
+        assert cleaned["BaseZoomFactorOverridesByAspectRatio"] == {"1:1": 1.0}
         assert cleaned["HighResStillImageDimensions"] == [{"Width": 4032, "Height": 3024}]
         assert cleaned["nested"]["SmartFramingSupported"] is False
         assert cleaned["nested"]["keepTrue"] is True
-        print("  trial-131/132/148 invariants + mkcameraresources native-12MP strip PASS")
+        print("  trial-131/132/148/155 invariants + mkcameraresources native-12MP & front-1.0x FOV PASS")
 
     # 6. Step 43 (trial-132) audio clock + camera source invariants
     aud_src = (dev_inc / "redwood_audio.c").read_text(encoding="utf-8")
@@ -1517,7 +1610,17 @@ def main():
         assert needle in stream_src, f"missing N3b (t155) EXIF/AF invariant in camera_device_stream.inc: {needle}"
     sp_src = (userland / "camera_isp_spectra.c").read_text(encoding="utf-8")
     assert "spg4_effective_noise_iso(" in sp_src, "missing N3b noise-equivalent ISO helper in camera_isp_spectra.c"
-    print("  trial-155 N3b Stock EXIF + pre-shutter micro-CDAF + noise-equivalent ISO invariants PASS")
+    for needle in (
+        "fill_isp_stats_from_bg(",
+        "stream_normalize_front_zoom(",
+        "REDWOOD_FRONT_ZOOM_RAW",
+        "REDWOOD_PHOTO_60FPS",
+        "if (!used_spectra && job.still)",
+        "watch_tick",
+        "skip_legacy_measure",
+    ):
+        assert needle in stream_src, f"missing t155 #352 preview/FOV invariant in camera_device_stream.inc: {needle}"
+    print("  trial-155 N3b EXIF/micro-CDAF + #352 smooth preview / front FOV invariants PASS")
 
 
 if __name__ == "__main__":

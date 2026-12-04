@@ -130,6 +130,19 @@ def apply_path_b1(value, path="", hits=None):
             elif k == "CameraSensorOrientationCompensation" and isinstance(v, int) and v != 0:
                 hits.append((f"{path}.{k}", v, 0))
                 value[k] = 0
+            elif k == "SmartFramingZoomFactorsByFieldOfView" and isinstance(v, dict):
+                # V53 (iPhone18,1) defaults FrontUltraWideCamera to 1.5855x Center Stage crop for
+                # its 18MP square front sensor; NX789J OV16A1Q is a native 4:3 UDC sensor, so force
+                # 1.0x full FOV across all orientations (+59% linear width / 2.53x area, zero distortion).
+                for fk, fv in list(v.items()):
+                    if isinstance(fv, (int, float)) and abs(float(fv) - 1.0) > 1e-6:
+                        hits.append((f"{path}.{k}.{fk}", fv, 1.0))
+                        v[fk] = 1.0
+            elif k == "BaseZoomFactorOverridesByAspectRatio" and isinstance(v, dict):
+                for ak, av in list(v.items()):
+                    if isinstance(av, (int, float)) and abs(float(av) - 1.0) > 1e-6:
+                        hits.append((f"{path}.{k}.{ak}", av, 1.0))
+                        v[ak] = 1.0
             elif k == "FastSwitchingMainCaptureStreamFormat":
                 # Without 10-bit HDR (SDR 8-bit video), V53's 1080p30/1080p60/720p30/720p60
                 # FastSwitchingMainCaptureStreamFormat='Photo' routes video onto 4:3 Photo
@@ -235,6 +248,13 @@ def stage_v53(source: Path, output: Path, path_b1: bool = True):
                         assert v in (False, 0), f"{p.name}: {k}={v}"
                     if path_b1 and k == "stillImageNoiseReductionAndFusionScheme":
                         assert v == 1, f"{p.name}: scheme={v}"
+                    if path_b1 and k in (
+                        "SmartFramingZoomFactorsByFieldOfView",
+                        "BaseZoomFactorOverridesByAspectRatio",
+                    ) and isinstance(v, dict):
+                        for fk, fv in v.items():
+                            if isinstance(fv, (int, float)):
+                                assert abs(float(fv) - 1.0) < 1e-6, f"{p.name}: {k}.{fk}={fv}"
                     audit(v)
             elif isinstance(o, list):
                 for item in o:

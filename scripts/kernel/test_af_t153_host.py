@@ -40,6 +40,7 @@ TEST_C = r'''
 
 #include "nx789j_cam_tables.h"
 #include "redwood_camera.h"
+#include "camera_isp.h"
 #include "camera_pdaf.h"
 #include "cam3ad_client.h"
 
@@ -314,13 +315,15 @@ static float    g_mock_scene_level = 120.0f;
 static float    g_mock_peak_sharpness = 0.20f; /* intentionally <0.25 to verify AF_SETTLE used_pdaf guard! */
 static uint32_t g_mock_write_history[64];
 static unsigned g_mock_write_count = 0u;
+static unsigned g_mock_sharpness_calls = 0u;
 static uint64_t g_mock_pd_seq = 1u;
 
-static float
+float
 isp_sharpness(const struct redwood_camera_frame *f, const uint8_t *raw,
     float x0, float y0, float x1, float y1, float *level)
 {
 	(void)raw; (void)x0; (void)y0; (void)x1; (void)y1;
+	g_mock_sharpness_calls++;
 	if (level != NULL) {
 		*level = g_mock_scene_level;
 	}
@@ -403,6 +406,7 @@ mock_write(int fd, const void *buf, size_t n)
 #define ioctl mock_ioctl
 #define write mock_write
 #include "af_slice.inc"
+#include "helpers_slice.inc"
 #undef ioctl
 #undef write
 
@@ -682,8 +686,85 @@ test_af_pdaf_converge_and_shutter_guard(void)
 		assert(!af.pdaf_confirm_pending && g_mock_write_count == 1u && af.at > 438u);
 	}
 
+	/* 3.10 (#352 preview smoothness): idle AF_WATCH early bypass & 1/4 passive CAF decimation */
+	{
+		static const float win[4] = { 0.35f, 0.35f, 0.65f, 0.65f };
+		reset_mock_world(&af, &c3a, 512u, 512u);
+		af.state = AF_WATCH;
+		af.settled = true;
+		af.at = 512u;
+		af.sharpness = 0.20f;
+		af.level = 120.0f;
+		af.watch_tick = 1u;
+
+		/* Locked AF_WATCH MUST invoke isp_sharpness() ZERO times over 12 frames */
+		g_mock_sharpness_calls = 0u;
+		for (unsigned i = 0; i < 12u; i++) {
+			struct redwood_camera_frame f;
+			memset(&f, 0, sizeof(f));
+			f.sequence = i + 1u;
+			f.focus = 512u;
+			f.exposure_lines = 1000u;
+			f.frame_lines = 6250u;
+			g_mock_time_ns += 33333333ull;
+			af_frame(0, &af, &f, NULL, win, true /* locked */, false, false, false, false, 30000u, 1u, 1);
+		}
+		assert(g_mock_sharpness_calls == 0u);
+
+		/* Unlocked settled AF_WATCH decimates passive CAF polling to 1/4 frames (3 calls / 12 frames = 75% saved!) */
+		g_mock_sharpness_calls = 0u;
+		af.watch_tick = 1u;
+		for (unsigned i = 0; i < 12u; i++) {
+			step_frame(&af, false, false, false, false);
+		}
+		assert(g_mock_sharpness_calls == 3u);
+		assert(af.state == AF_WATCH);
+
+		/* Sustained scene defocus triggers AF_STEADY cleanly within 8 frames (2 decimated polls) */
+		g_mock_true_focus = 620u; /* drops sharpness way below 0.82 * 0.20 */
+		af.watch_tick = 0u;
+		af.unlike = 0u;
+		for (unsigned i = 0; i < 8u && af.state == AF_WATCH; i++) {
+			step_frame(&af, false, false, false, false);
+		}
+		assert(af.state == AF_STEADY);
+	}
+
+	/* 3.11 (#352 Front FOV & BG stats backfill): real stream_normalize_front_zoom() & fill_isp_stats_from_bg() */
+	{
+		/* Front s2 OV16A1Q: 1.5855x Center Stage default normalizes to exact 1.00x; pinch zoom >1.62x scales smoothly */
+		assert(fabsf(stream_normalize_front_zoom(2u, 1.0f, false, 1.5854922f) - 1.0f) < 1e-5f);
+		assert(fabsf(stream_normalize_front_zoom(2u, 1.5854922f, false, 1.5854922f) - 1.0f) < 1e-5f);
+		assert(fabsf(stream_normalize_front_zoom(2u, 1.61f, false, 1.5854922f) - 1.0f) < 1e-5f);
+		assert(fabsf(stream_normalize_front_zoom(2u, 3.1709844f, false, 1.5854922f) - 2.0f) < 1e-4f);
+		/* Raw override & rear sensors pass zoom through untouched */
+		assert(fabsf(stream_normalize_front_zoom(2u, 1.5854922f, true, 1.5854922f) - 1.5854922f) < 1e-5f);
+		assert(fabsf(stream_normalize_front_zoom(1u, 1.5854922f, false, 1.5854922f) - 1.5854922f) < 1e-5f);
+		assert(fabsf(stream_normalize_front_zoom(3u, 2.0f, false, 1.5854922f) - 2.0f) < 1e-5f);
+
+		/* BG-grid -> isp_stats backfill matches 10-bit above-black scale (14-bit / 16) */
+		cam3ad_bg_cell_t *bg = calloc(CAM3AD_BG_CELLS, sizeof(cam3ad_bg_cell_t));
+		assert(bg != NULL);
+		for (uint32_t i = 0u; i < CAM3AD_BG_CELLS; i++) {
+			bg[i].valid_cnt = 1024u;
+			bg[i].r_sum  = (120u << 4) * 1024u;
+			bg[i].gr_sum = (200u << 4) * 1024u;
+			bg[i].gb_sum = (200u << 4) * 1024u;
+			bg[i].b_sum  = (160u << 4) * 1024u;
+		}
+		struct isp_stats st;
+		memset(&st, 0, sizeof(st));
+		fill_isp_stats_from_bg(bg, &st);
+		assert(st.cells == CAM3AD_BG_CELLS);
+		assert(fabs(st.mean[0] - 120.0) < 0.05);
+		assert(fabs(st.mean[1] - 200.0) < 0.05);
+		assert(fabs(st.mean[2] - 160.0) < 0.05);
+		assert(fabs(st.key - 200.0) < 0.05);
+		free(bg);
+	}
+
 	free(af.pd_buf);
-	printf("  [PASS] test_af_pdaf_converge_and_shutter_guard (incl. N3b settle-drop & N4 Search 2.0/anti-glitch)\n");
+	printf("  [PASS] test_af_pdaf_converge_and_shutter_guard (incl. N3b/N4 & #352 idle AF/FOV/BG-stats)\n");
 }
 
 int
@@ -703,6 +784,13 @@ def extract_af_slice(stream_inc_path: Path) -> str:
     text = stream_inc_path.read_text(encoding="utf-8")
     start = text.index("enum { AF_WATCH,")
     end = text.index("/* Optional per-sensor CCM/LSC tuning file")
+    return text[start:end]
+
+
+def extract_helpers_slice(stream_inc_path: Path) -> str:
+    text = stream_inc_path.read_text(encoding="utf-8")
+    start = text.index("/* Backfill lightweight isp_stats")
+    end = text.index("static void *\nworker(void *context)")
     return text[start:end]
 
 
@@ -770,6 +858,10 @@ def main() -> int:
         )
         (tdir / "af_slice.inc").write_text(
             extract_af_slice(repo / "userland/camera_device_stream.inc"),
+            encoding="utf-8",
+        )
+        (tdir / "helpers_slice.inc").write_text(
+            extract_helpers_slice(repo / "userland/camera_device_stream.inc"),
             encoding="utf-8",
         )
         src = tdir / "test_af_t153_host.c"
