@@ -744,21 +744,37 @@ def check_xnu_shadow_compile() -> None:
             assert not missing, f"unresolved redwood_gps.o XNU symbols: {missing}"
         print(f"  PASS: redwood_gps.o XNU-12377 arm64e -Werror 0 err/0 warn ({gps_o.stat().st_size} B, {len(nm_set)}/{len(nm_set)} syms resolved, 0 ___udivti3, FP_ARITH=0)")
 
-        print("[6/7] Verifying gps-hook-t116.patch (--fuzz=0) + hooked hakios_nx789j_modem.o XNU shadow compile...")
+        print("[6/7] Verifying GNSS hooks in hakios_nx789j_modem.c + hooked hakios_nx789j_modem.o XNU shadow compile...")
         patch_root = td_p / "xnu_mock"
         (patch_root / "bsd/dev").mkdir(parents=True)
         patched_modem = patch_root / "bsd/dev/hakios_nx789j_modem.c"
         shutil.copy2(MODEM_C, patched_modem)
-        p_res = subprocess.run(
-            ["patch", "-p1", "--fuzz=0", "-d", str(patch_root), "-i", str(GPS_PATCH)],
-            capture_output=True, text=True,
-        )
-        assert p_res.returncode == 0, f"patch apply failed: {p_res.stdout}\n{p_res.stderr}"
-        r_res = subprocess.run(
-            ["patch", "-R", "-p1", "--fuzz=0", "--dry-run", "-d", str(patch_root), "-i", str(GPS_PATCH)],
-            capture_output=True, text=True,
-        )
-        assert r_res.returncode == 0, f"reverse patch check failed: {r_res.stderr}"
+        modem_txt = patched_modem.read_text(encoding="utf-8")
+        if "redwood_gps_init(" in modem_txt:
+            for req_hook in (
+                "redwood_gps_init(",
+                "redwood_gps_quiesce(",
+                "redwood_gps_bind_transport(",
+                "redwood_gps_unbind_transport(",
+                "redwood_gps_on_qrtr_server(",
+                "redwood_gps_on_dms_op_mode(",
+                "redwood_gps_poll_stage1(",
+                "redwood_gps_on_qmi_rx(",
+            ):
+                assert req_hook in modem_txt, f"Missing inlined GNSS hook {req_hook} in hakios_nx789j_modem.c"
+            hook_mode = "native-inlined 8/8 GNSS hooks"
+        else:
+            p_res = subprocess.run(
+                ["patch", "-p1", "--fuzz=0", "-d", str(patch_root), "-i", str(GPS_PATCH)],
+                capture_output=True, text=True,
+            )
+            assert p_res.returncode == 0, f"patch apply failed: {p_res.stdout}\n{p_res.stderr}"
+            r_res = subprocess.run(
+                ["patch", "-R", "-p1", "--fuzz=0", "--dry-run", "-d", str(patch_root), "-i", str(GPS_PATCH)],
+                capture_output=True, text=True,
+            )
+            assert r_res.returncode == 0, f"reverse patch check failed: {r_res.stderr}"
+            hook_mode = "gps-hook-t116.patch (--fuzz=0 & -R PASS)"
 
         modem_o = td_p / "hakios_nx789j_modem_hooked.o"
         m_res = subprocess.run(
@@ -779,7 +795,7 @@ def check_xnu_shadow_compile() -> None:
         }
         gps_refs = sorted(s for s in m_u if s.startswith("_redwood_gps_"))
         assert len(gps_refs) == 8 and all(s in gps_def for s in gps_refs), f"GPS hooks mismatch: {gps_refs}"
-        print(f"  PASS: gps-hook-t116.patch (--fuzz=0 & -R PASS) + hooked hakios_nx789j_modem.o ({modem_o.stat().st_size} B, 8/8 _redwood_gps_* closed, FP_ARITH=0)")
+        print(f"  PASS: {hook_mode} + hooked hakios_nx789j_modem.o ({modem_o.stat().st_size} B, 8/8 _redwood_gps_* closed, FP_ARITH=0)")
 
 
 def check_doc_and_hashes() -> None:

@@ -1,0 +1,3794 @@
+/*
+ * Clean-room Qualcomm SM8750 (Pakala / NX789J) IPA v5.5 + GSI v5.5 + QMAP +
+ * Raw-IP cellular ifnet (pdp_ip0..3) XNU kernel driver.
+ *
+ * Strictly derived from docs/baseband/ipa_v55_cleanroom_spec.md and
+ * docs/baseband/m0_commcenter_re.md (Q8). Zero GPL code, zero UFS/LUN 5
+ * access, FP_ARITH=0, stack frames <= 2048 B, host ASan+LSan+UBSan testable.
+ */
+
+#include <sys/hakios_ipa_v55.h>
+
+#ifdef HAKIOS_IPA_HOST_TEST
+#include <errno.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#ifndef PAGE_SIZE
+#define PAGE_SIZE 4096u
+#endif
+#else
+#include <kern/clock.h>
+#include <kern/kalloc.h>
+#include <kern/locks.h>
+#include <kern/thread.h>
+#include <libkern/libkern.h>
+#include <mach/mach_types.h>
+#include <mach/vm_param.h>
+#include <net/bpf.h>
+#include <net/if.h>
+#include <net/if_private.h>
+#include <net/if_types.h>
+#include <net/kpi_interface.h>
+#include <net/kpi_protocol.h>
+#include <netinet/in.h>
+#include <pexpert/pexpert.h>
+#include <sys/errno.h>
+#include <sys/kern_event.h>
+#include <sys/kpi_mbuf.h>
+#include <sys/param.h>
+#include <sys/sockio.h>
+#include <sys/sysctl.h>
+#include <sys/systm.h>
+#include <vm/memory_types.h>
+#include <vm/vm_kern.h>
+#include <vm/vm_kern_xnu.h>
+
+extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern uint64_t kvtophys(vm_offset_t va);
+extern void redwood_tl(const char *format, ...) __printflike(1, 2);
+extern lck_mtx_t redwood_smmu_lock;
+#endif
+
+/* ---- Internal Constants --------------------------------------------------------------------- */
+
+#define IPA_SMMU_IDR0                   0x0020u
+#define IPA_SMMU_IDR1                   0x0024u
+#define IPA_SMMU_SMR(n)                 (0x0800u + 4u * (n))
+#define IPA_SMMU_S2CR(n)                (0x0C00u + 4u * (n))
+#define IPA_SMMU_GR1_CBAR(n)            (0x0000u + 4u * (n))
+#define IPA_SMMU_GR1_CBA2R(n)           (0x0800u + 4u * (n))
+#define IPA_SMMU_CB_SCTLR               0x0000u
+#define IPA_SMMU_CB_TCR2                0x0010u
+#define IPA_SMMU_CB_TTBR0               0x0020u
+#define IPA_SMMU_CB_TTBR1               0x0028u
+#define IPA_SMMU_CB_TCR                 0x0030u
+#define IPA_SMMU_CB_MAIR0               0x0038u
+#define IPA_SMMU_CB_MAIR1               0x003Cu
+#define IPA_SMMU_CB_FSR                 0x0058u
+#define IPA_SMMU_CB_TLBIASID            0x0610u
+#define IPA_SMMU_CB_TLBSYNC             0x07F0u
+#define IPA_SMMU_CB_TLBSTATUS           0x07F4u
+
+#define IPA_PTE_TABLE                   3ULL
+#define IPA_PTE_ADDR_MASK               0x0000FFFFFFFFF000ULL
+/* MAIR0 = 0xF404FF44: idx0=Normal-NC, idx1=Normal-WBWA, idx2=Device-nGnRE */
+#define IPA_PTE_NORMAL_WB               (3ULL | (1ULL << 6) | (1ULL << 2) | (3ULL << 8) | (1ULL << 10) | (1ULL << 11))
+#define IPA_PTE_DEVICE_XN               (3ULL | (1ULL << 6) | (2ULL << 2) | (1ULL << 10) | (1ULL << 11) | (3ULL << 53))
+
+#define IPA_SMMU_NUM_SIDS               2u
+#define IPA_SMMU_MAX_PT_TABLES          32u
+#define IPA_SMMU_MAX_MAPPINGS           64u
+#define IPA_SMMU_PAGE_BYTES             4096u
+
+#define IPA_CANARY_MAGIC                0xDEADBEEFu
+#define IPA_CMD_WAIT_ITERS              2000u
+#define IPA_GSI_CMD_WAIT_ITERS          500u
+
+/* AP GSI channels indexed 0..3 locally */
+enum ipa_ap_chan_idx {
+	IPA_CHAN_CMD_TX   = 0,
+	IPA_CHAN_LAN_RX   = 1,
+	IPA_CHAN_MODEM_TX = 2,
+	IPA_CHAN_MODEM_RX = 3,
+	IPA_CHAN_AP_COUNT = 4,
+};
+
+#define IPA_LAN_RX_SLOTS                8u
+#define IPA_MODEM_RX_SLOTS              16u
+#define IPA_MODEM_TX_SLOTS              32u
+#define IPA_QMI_MAX_BODY                256u
+#define IPA_FILTERED_EP_MASK            ((1ULL << HAKIOS_IPA_EP_AP_MODEM_TX) | \
+                                         (1ULL << HAKIOS_IPA_EP_MODEM_AP_TX) | \
+                                         (1ULL << HAKIOS_IPA_EP_MODEM_DL_NLO_TX))
+
+/* ---- Static IPA v5.5 Specification Tables (Clean-Room Facts) -------------------------------- */
+
+struct ipa_ep_spec {
+	uint8_t  ee_id;
+	uint8_t  ch_id;
+	uint8_t  ep_id;
+	uint8_t  toward_ipa;
+	uint16_t tre_count;
+	uint16_t ev_count;
+	uint8_t  tlv_count;
+	uint8_t  rsrc_grp;
+	uint8_t  filter_support;
+	uint8_t  seq_type;
+};
+
+static const struct ipa_ep_spec k_ipa_ep_specs[7] = {
+	/* AP endpoints (0..3) */
+	{ HAKIOS_IPA_EE_AP,    HAKIOS_IPA_CH_AP_CMD_TX,      HAKIOS_IPA_EP_AP_CMD_TX,      1u, 256u, 256u, 20u, 0u, 0u, 0x00u },
+	{ HAKIOS_IPA_EE_AP,    HAKIOS_IPA_CH_AP_LAN_RX,      HAKIOS_IPA_EP_AP_LAN_RX,      0u, 256u, 256u,  9u, 0u, 0u, 0x00u },
+	{ HAKIOS_IPA_EE_AP,    HAKIOS_IPA_CH_AP_MODEM_TX,    HAKIOS_IPA_EP_AP_MODEM_TX,    1u, 512u, 512u, 25u, 0u, 1u, 0x04u },
+	{ HAKIOS_IPA_EE_AP,    HAKIOS_IPA_CH_AP_MODEM_RX,    HAKIOS_IPA_EP_AP_MODEM_RX,    0u, 256u, 256u,  9u, 1u, 0u, 0x00u },
+	/* Modem endpoints (4..6) */
+	{ HAKIOS_IPA_EE_MODEM, HAKIOS_IPA_CH_MODEM_AP_TX,    HAKIOS_IPA_EP_MODEM_AP_TX,    1u,   0u,   0u,  0u, 0u, 1u, 0x00u },
+	{ HAKIOS_IPA_EE_MODEM, HAKIOS_IPA_CH_MODEM_AP_RX,    HAKIOS_IPA_EP_MODEM_AP_RX,    0u,   0u,   0u,  0u, 0u, 0u, 0x00u },
+	{ HAKIOS_IPA_EE_MODEM, HAKIOS_IPA_CH_MODEM_DL_NLO_TX,HAKIOS_IPA_EP_MODEM_DL_NLO_TX,1u,   0u,   0u,  0u, 0u, 1u, 0x00u },
+};
+
+/* Source resource group limits: 5 types x 8 groups [min, max] */
+struct ipa_rsrc_lim {
+	uint8_t lo;
+	uint8_t hi;
+};
+
+static const struct ipa_rsrc_lim k_src_rsrc[5][8] = {
+	/* t=0 PKT_CONTEXTS */
+	{ {3, 9},   {4, 10},  {0, 0}, {0, 0}, {1, 63},  {0, 63}, {0, 0}, {0, 0} },
+	/* t=1 DESCRIPTOR_LISTS */
+	{ {9, 9},   {12, 12}, {0, 0}, {0, 0}, {10, 10}, {0, 0},  {0, 0}, {0, 0} },
+	/* t=2 DESCRIPTOR_BUFF */
+	{ {9, 9},   {24, 24}, {0, 0}, {0, 0}, {20, 20}, {0, 0},  {0, 0}, {0, 0} },
+	/* t=3 HPS_DMARS */
+	{ {0, 63},  {0, 63},  {0, 0}, {0, 0}, {1, 63},  {0, 63}, {0, 0}, {0, 0} },
+	/* t=4 ACK_ENTRIES */
+	{ {22, 22}, {16, 16}, {0, 0}, {0, 0}, {16, 16}, {0, 0},  {0, 0}, {0, 0} },
+};
+
+/* Destination resource group limits: 3 types x 8 groups [min, max] */
+static const struct ipa_rsrc_lim k_dst_rsrc[3][8] = {
+	/* t=0 DATA_SECTORS */
+	{ {6, 6},  {5, 5},  {0, 0}, {0, 0}, {0, 0}, {0, 0}, {39, 39}, {0, 0} },
+	/* t=1 DPS_DMARS */
+	{ {0, 3},  {0, 3},  {0, 0}, {0, 0}, {0, 0}, {0, 0}, {0, 0},   {0, 0} },
+	/* t=2 ULSO_SEGMENTS */
+	{ {0, 63}, {0, 63}, {0, 0}, {0, 0}, {0, 0}, {0, 0}, {0, 0},   {0, 0} },
+};
+
+/* 25 IPA v5.5 internal SRAM regions (relative to SHARED_MEM_SIZE.MEM_BADDR) */
+enum ipa_sram_id {
+	SRAM_UC_EVENT_RING = 0,
+	SRAM_UC_SHARED,
+	SRAM_UC_INFO,
+	SRAM_V4_FILTER_HASHED,
+	SRAM_V4_FILTER,
+	SRAM_V6_FILTER_HASHED,
+	SRAM_V6_FILTER,
+	SRAM_V4_ROUTE_HASHED,
+	SRAM_V4_ROUTE,
+	SRAM_V6_ROUTE_HASHED,
+	SRAM_V6_ROUTE,
+	SRAM_MODEM_HEADER,
+	SRAM_AP_HEADER,
+	SRAM_MODEM_PROC_CTX,
+	SRAM_AP_PROC_CTX,
+	SRAM_STATS_QUOTA_MODEM,
+	SRAM_STATS_QUOTA_AP,
+	SRAM_STATS_TETHERING,
+	SRAM_AP_V4_FILTER,
+	SRAM_AP_V6_FILTER,
+	SRAM_STATS_FILTER_ROUTE,
+	SRAM_STATS_DROP,
+	SRAM_MODEM,
+	SRAM_NAT_TABLE,
+	SRAM_PDN_CONFIG,
+	SRAM_REGION_COUNT,
+};
+
+struct ipa_sram_region {
+	uint16_t offset;
+	uint16_t size;
+	uint8_t  canaries;
+};
+
+static const struct ipa_sram_region k_sram_regions[SRAM_REGION_COUNT] = {
+	[SRAM_UC_EVENT_RING]      = { 0x0000u, 0x1000u, 0u },
+	[SRAM_UC_SHARED]          = { 0x1000u, 0x0080u, 0u },
+	[SRAM_UC_INFO]            = { 0x1080u, 0x0200u, 0u },
+	[SRAM_V4_FILTER_HASHED]   = { 0x1288u, 0x0078u, 2u },
+	[SRAM_V4_FILTER]          = { 0x1308u, 0x0078u, 2u },
+	[SRAM_V6_FILTER_HASHED]   = { 0x1388u, 0x0078u, 2u },
+	[SRAM_V6_FILTER]          = { 0x1408u, 0x0078u, 2u },
+	[SRAM_V4_ROUTE_HASHED]    = { 0x1488u, 0x0098u, 2u },
+	[SRAM_V4_ROUTE]           = { 0x1528u, 0x0098u, 2u },
+	[SRAM_V6_ROUTE_HASHED]    = { 0x15C8u, 0x0098u, 2u },
+	[SRAM_V6_ROUTE]           = { 0x1668u, 0x0098u, 2u },
+	[SRAM_MODEM_HEADER]       = { 0x1708u, 0x0240u, 2u },
+	[SRAM_AP_HEADER]          = { 0x1948u, 0x01E0u, 0u },
+	[SRAM_MODEM_PROC_CTX]     = { 0x1B40u, 0x0B20u, 2u },
+	[SRAM_AP_PROC_CTX]        = { 0x2660u, 0x0200u, 0u },
+	[SRAM_STATS_QUOTA_MODEM]  = { 0x2868u, 0x0060u, 2u },
+	[SRAM_STATS_QUOTA_AP]     = { 0x28C8u, 0x0048u, 0u },
+	[SRAM_STATS_TETHERING]    = { 0x2910u, 0x03C0u, 0u },
+	[SRAM_AP_V4_FILTER]       = { 0x29B8u, 0x0188u, 2u },
+	[SRAM_AP_V6_FILTER]       = { 0x2B40u, 0x0228u, 0u },
+	[SRAM_STATS_FILTER_ROUTE] = { 0x2CD0u, 0x0C40u, 2u },
+	[SRAM_STATS_DROP]         = { 0x3910u, 0x0020u, 0u },
+	[SRAM_MODEM]              = { 0x3938u, 0x0D48u, 2u },
+	[SRAM_NAT_TABLE]          = { 0x4680u, 0x0900u, 0u },
+	[SRAM_PDN_CONFIG]         = { 0x4F88u, 0x0050u, 2u },
+};
+
+/* ---- Runtime Driver Context ----------------------------------------------------------------- */
+
+struct ipa_dma_mem {
+	void     *va;
+	uint64_t  pa;
+	uint32_t  iova;
+	uint32_t  size;
+};
+
+struct ipa_smmu_pt {
+	uint32_t level;
+	uint32_t key;
+	void    *va;
+	uint64_t pa;
+};
+
+struct ipa_smmu_map_rec {
+	uint32_t iova;
+	uint32_t size;
+	bool     used;
+};
+
+struct ipa_gsi_chan {
+	uint8_t  ch_id;
+	uint8_t  ep_id;
+	uint8_t  ev_id;
+	uint8_t  toward_ipa;
+	uint16_t tre_count;
+	uint16_t ev_count;
+	uint16_t tre_wp;
+	uint16_t tre_rp;
+	uint16_t ev_rp;
+	bool     allocated;
+	bool     started;
+	struct ipa_dma_mem tre_ring;
+	struct ipa_dma_mem ev_ring;
+};
+
+struct ipa_pdp_ctx {
+	uint8_t  mux_id;
+	bool     v4_up;
+	bool     v6_up;
+	bool     congested;
+	uint32_t mtu;
+#ifndef HAKIOS_IPA_HOST_TEST
+	ifnet_t  ifp;
+#endif
+};
+
+struct ipa_driver_ctx {
+	bool initialized;
+	bool ops_ready;
+	struct hakios_ipa_ops ops;
+	void *ops_ctx;
+
+	enum hakios_ipa_state state;
+	enum hakios_qmap_mode qmap_mode;
+	bool ul_csum;
+	bool dl_csum;
+	bool rpmh_active;
+	bool pas_loaded;
+	bool uc_ready;
+	bool smp2p_ready;
+	bool wan_chans_up;
+	bool tx_quiescing;
+
+	/* Hardware capabilities discovered at runtime */
+	uint32_t sram_baddr;
+	uint32_t sram_size;
+	uint32_t gsi_num_ch;
+	uint32_t gsi_num_ev;
+
+	/* SMMU state (SIDs 0x4a0 and 0x4a2 bound to one Stage-1 CB) */
+	bool smmu_ready;
+	bool smmu_owned;
+	uint32_t smmu_page;
+	uint32_t smmu_pages;
+	uint32_t smmu_cb;
+	uint32_t smmu_smr[IPA_SMMU_NUM_SIDS];
+	uint32_t smmu_pt_count;
+	uint32_t smmu_mapped_pages;
+	uint32_t iova_cursor;
+	struct ipa_smmu_pt smmu_pts[IPA_SMMU_MAX_PT_TABLES];
+	struct ipa_smmu_map_rec smmu_maps[IPA_SMMU_MAX_MAPPINGS];
+
+	/* GSI channels & DMA pools */
+	struct ipa_gsi_chan chans[IPA_CHAN_AP_COUNT];
+	struct ipa_dma_mem zero_page;
+	struct ipa_dma_mem cmd_buf;
+	struct ipa_dma_mem flt_tbl_buf;
+	struct ipa_dma_mem rt_tbl_buf;
+	struct ipa_dma_mem lan_rx_pool;
+	struct ipa_dma_mem modem_rx_pool;
+	struct ipa_dma_mem modem_tx_pool;
+	uint8_t  tx_slot_busy[IPA_MODEM_TX_SLOTS];
+	uint16_t tx_slot_cursor;
+
+	/* QMI IPA (svc=49) session state */
+	bool     mpss_qmi_online;
+	uint32_t mpss_qmi_node;
+	uint32_t mpss_qmi_port;
+	bool     modem_ind_subscribed;
+	uint32_t modem_ind_node;
+	uint32_t modem_ind_port;
+	bool     modem_init_sent;
+	bool     modem_init_acked;
+	bool     modem_init_pending;
+	bool     modem_drv_complete;
+	bool     init_complete_ind_sent;
+	uint16_t qmi_txn_seq;
+
+	/* Data plane callbacks & PDP interfaces */
+	hakios_ipa_rx_fn rx_cb;
+	void *rx_ctx;
+	struct ipa_pdp_ctx pdp[HAKIOS_IPA_PDP_MAX];
+
+	/* Pure-integer telemetry */
+	struct hakios_ipa_stats stats;
+
+	/* Dedicated scratch buffers: tx_scratch for ifnet_output, ctrl_tx_scratch for QMAP ctrl ACK */
+	uint8_t tx_scratch[HAKIOS_IPA_TX_BUF_SIZE];
+	uint8_t ctrl_tx_scratch[HAKIOS_IPA_TX_BUF_SIZE];
+
+#ifndef HAKIOS_IPA_HOST_TEST
+	vm_offset_t mmio_gsi;
+	vm_offset_t mmio_reg;
+	vm_offset_t mmio_sram;
+	vm_offset_t mmio_smmu;
+	bool        ifnet_plumbers_ok;
+	bool        ifnet_attached;
+#endif
+};
+
+static struct ipa_driver_ctx g_ipa;
+
+/*
+ * Lock hierarchy (strictly enforced to prevent deadlocks and SSR/teardown UAF):
+ *   g_ipa_rx_lock -> g_ipa_tx_lock
+ * Neither lock is ever held across redwood_smmu_lock, DMA/MMIO teardown, or XNU ifnet_* calls.
+ */
+#ifdef HAKIOS_IPA_HOST_TEST
+static pthread_mutex_t g_ipa_rx_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_ipa_tx_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static inline void
+ipa_rx_lock(void)
+{
+	(void)pthread_mutex_lock(&g_ipa_rx_lock);
+}
+
+static inline void
+ipa_rx_unlock(void)
+{
+	(void)pthread_mutex_unlock(&g_ipa_rx_lock);
+}
+
+static inline void
+ipa_tx_lock(void)
+{
+	(void)pthread_mutex_lock(&g_ipa_tx_lock);
+}
+
+static inline void
+ipa_tx_unlock(void)
+{
+	(void)pthread_mutex_unlock(&g_ipa_tx_lock);
+}
+#else
+static LCK_GRP_DECLARE(g_ipa_lck_grp, "hakios-ipa-v55");
+static LCK_MTX_DECLARE(g_ipa_rx_lock, &g_ipa_lck_grp);
+static LCK_MTX_DECLARE(g_ipa_tx_lock, &g_ipa_lck_grp);
+
+static inline void
+ipa_rx_lock(void)
+{
+	lck_mtx_lock(&g_ipa_rx_lock);
+}
+
+static inline void
+ipa_rx_unlock(void)
+{
+	lck_mtx_unlock(&g_ipa_rx_lock);
+}
+
+static inline void
+ipa_tx_lock(void)
+{
+	lck_mtx_lock(&g_ipa_tx_lock);
+}
+
+static inline void
+ipa_tx_unlock(void)
+{
+	lck_mtx_unlock(&g_ipa_tx_lock);
+}
+#endif
+
+/* ---- Low-Level Helpers & Little/Big-Endian Accessors ---------------------------------------- */
+
+static uint16_t
+rd_le16(const uint8_t *p)
+{
+	return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static uint32_t
+rd_le32(const uint8_t *p)
+{
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+	    ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint16_t
+rd_be16(const uint8_t *p)
+{
+	return ((uint16_t)p[0] << 8) | (uint16_t)p[1];
+}
+
+static void
+wr_le16(uint8_t *p, uint16_t v)
+{
+	p[0] = (uint8_t)(v & 0xFFu);
+	p[1] = (uint8_t)((v >> 8) & 0xFFu);
+}
+
+static void
+wr_le32(uint8_t *p, uint32_t v)
+{
+	p[0] = (uint8_t)(v & 0xFFu);
+	p[1] = (uint8_t)((v >> 8) & 0xFFu);
+	p[2] = (uint8_t)((v >> 16) & 0xFFu);
+	p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static void
+wr_le64(uint8_t *p, uint64_t v)
+{
+	wr_le32(p, (uint32_t)(v & 0xFFFFFFFFULL));
+	wr_le32(p + 4u, (uint32_t)(v >> 32));
+}
+
+static void
+wr_be16(uint8_t *p, uint16_t v)
+{
+	p[0] = (uint8_t)((v >> 8) & 0xFFu);
+	p[1] = (uint8_t)(v & 0xFFu);
+}
+
+static uint32_t
+ipa_rd32(enum hakios_ipa_mmio_space sp, uint32_t off)
+{
+	if (g_ipa.ops.mmio_rd32 != NULL) {
+		return g_ipa.ops.mmio_rd32(g_ipa.ops_ctx, sp, off);
+	}
+	return 0xFFFFFFFFu;
+}
+
+static void
+ipa_wr32(enum hakios_ipa_mmio_space sp, uint32_t off, uint32_t val)
+{
+	if (g_ipa.ops.mmio_wr32 != NULL) {
+		g_ipa.ops.mmio_wr32(g_ipa.ops_ctx, sp, off, val);
+	}
+}
+
+static void
+ipa_udelay(uint32_t usec)
+{
+	if (g_ipa.ops.udelay != NULL) {
+		g_ipa.ops.udelay(g_ipa.ops_ctx, usec);
+	}
+}
+
+static void
+ipa_log(const char *msg)
+{
+	if (g_ipa.ops.log_fn != NULL) {
+		g_ipa.ops.log_fn(g_ipa.ops_ctx, msg);
+	}
+}
+
+static void
+ipa_dma_sync(void *va, size_t sz, bool to_dev)
+{
+	if (g_ipa.ops.dma_sync != NULL && va != NULL && sz > 0u) {
+		g_ipa.ops.dma_sync(g_ipa.ops_ctx, va, sz, to_dev);
+	}
+}
+
+/* ---- Default XNU-12377 Platform Backend ----------------------------------------------------- */
+
+#ifndef HAKIOS_IPA_HOST_TEST
+
+static void
+xnu_cache_civac(const void *ptr, size_t len)
+{
+	uintptr_t start = (uintptr_t)ptr & ~(uintptr_t)63u;
+	uintptr_t end = ((uintptr_t)ptr + len + 63u) & ~(uintptr_t)63u;
+
+	__asm__ volatile ("dsb ishst" ::: "memory");
+	for (uintptr_t a = start; a < end; a += 64u) {
+		__asm__ volatile ("dc civac, %0" :: "r"(a) : "memory");
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+}
+
+static vm_offset_t
+xnu_space_base(enum hakios_ipa_mmio_space sp, uint32_t off)
+{
+	switch (sp) {
+	case HAKIOS_IPA_SPACE_GSI:
+		return (g_ipa.mmio_gsi != 0 && off + 4u <= HAKIOS_IPA_GSI_SIZE) ? g_ipa.mmio_gsi : 0;
+	case HAKIOS_IPA_SPACE_REG:
+		return (g_ipa.mmio_reg != 0 && off + 4u <= HAKIOS_IPA_REG_SIZE) ? g_ipa.mmio_reg : 0;
+	case HAKIOS_IPA_SPACE_SRAM:
+		return (g_ipa.mmio_sram != 0 && off + 4u <= HAKIOS_IPA_SRAM_SIZE) ? g_ipa.mmio_sram : 0;
+	case HAKIOS_IPA_SPACE_SMMU:
+		return (g_ipa.mmio_smmu != 0 && off + 4u <= HAKIOS_IPA_SMMU_SIZE) ? g_ipa.mmio_smmu : 0;
+	default:
+		return 0;
+	}
+}
+
+static uint32_t
+xnu_mmio_rd32(__unused void *ctx, enum hakios_ipa_mmio_space sp, uint32_t off)
+{
+	vm_offset_t base = xnu_space_base(sp, off);
+
+	if (base == 0) {
+		return 0xFFFFFFFFu;
+	}
+	uint32_t v = *(volatile uint32_t *)(base + off);
+	__asm__ volatile ("dsb ld" ::: "memory");
+	return v;
+}
+
+static void
+xnu_mmio_wr32(__unused void *ctx, enum hakios_ipa_mmio_space sp, uint32_t off, uint32_t val)
+{
+	vm_offset_t base = xnu_space_base(sp, off);
+
+	if (base == 0) {
+		return;
+	}
+	__asm__ volatile ("dsb st" ::: "memory");
+	*(volatile uint32_t *)(base + off) = val;
+	__asm__ volatile ("dsb sy" ::: "memory");
+}
+
+static void
+xnu_smmu_lock(__unused void *ctx)
+{
+	lck_mtx_lock(&redwood_smmu_lock);
+}
+
+static void
+xnu_smmu_unlock(__unused void *ctx)
+{
+	lck_mtx_unlock(&redwood_smmu_lock);
+}
+
+static int
+xnu_dma_alloc(__unused void *ctx, size_t size, size_t align, void **va_out, uint64_t *pa_out)
+{
+	size_t alloc_sz = (size + (size_t)PAGE_MASK) & ~(size_t)PAGE_MASK;
+	vm_offset_t kva = 0;
+
+	(void)align;
+	if (alloc_sz == 0 || va_out == NULL || pa_out == NULL) {
+		return EINVAL;
+	}
+	if (kmem_alloc(kernel_map, &kva, alloc_sz, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+	    VM_KERN_MEMORY_BSD) != KERN_SUCCESS) {
+		return ENOMEM;
+	}
+	xnu_cache_civac((const void *)kva, alloc_sz);
+	uint64_t pa = kvtophys(kva);
+	if (pa == 0 || (pa & 0xFFFULL) != 0) {
+		kmem_free(kernel_map, kva, alloc_sz);
+		return EIO;
+	}
+	*va_out = (void *)kva;
+	*pa_out = pa;
+	return 0;
+}
+
+static void
+xnu_dma_free(__unused void *ctx, void *va, __unused uint64_t pa, size_t size)
+{
+	size_t alloc_sz = (size + (size_t)PAGE_MASK) & ~(size_t)PAGE_MASK;
+
+	if (va != NULL && alloc_sz > 0) {
+		kmem_free(kernel_map, (vm_offset_t)va, alloc_sz);
+	}
+}
+
+static void
+xnu_dma_sync(__unused void *ctx, void *va, size_t size, __unused bool to_dev)
+{
+	if (va != NULL && size > 0) {
+		xnu_cache_civac(va, size);
+	}
+}
+
+static void
+xnu_udelay(__unused void *ctx, uint32_t usec)
+{
+	if (usec >= 1000u) {
+		delay_for_interval(usec / 1000u, NSEC_PER_MSEC);
+	} else if (usec > 0u) {
+		delay(usec);
+	}
+}
+
+static void
+xnu_log(__unused void *ctx, const char *msg)
+{
+	redwood_tl("ipa-v55: %s\n", msg);
+}
+
+static bool
+xnu_map_mmio(void)
+{
+	if (g_ipa.mmio_gsi == 0) {
+		g_ipa.mmio_gsi = ml_io_map((vm_offset_t)HAKIOS_IPA_GSI_PHYS, HAKIOS_IPA_GSI_SIZE);
+	}
+	if (g_ipa.mmio_reg == 0) {
+		g_ipa.mmio_reg = ml_io_map((vm_offset_t)HAKIOS_IPA_REG_PHYS, HAKIOS_IPA_REG_SIZE);
+	}
+	if (g_ipa.mmio_sram == 0) {
+		g_ipa.mmio_sram = ml_io_map((vm_offset_t)HAKIOS_IPA_SRAM_PHYS, HAKIOS_IPA_SRAM_SIZE);
+	}
+	if (g_ipa.mmio_smmu == 0) {
+		g_ipa.mmio_smmu = ml_io_map((vm_offset_t)HAKIOS_IPA_SMMU_PHYS, HAKIOS_IPA_SMMU_SIZE);
+	}
+	return g_ipa.mmio_gsi != 0 && g_ipa.mmio_reg != 0 &&
+	    g_ipa.mmio_sram != 0 && g_ipa.mmio_smmu != 0;
+}
+
+#endif /* !HAKIOS_IPA_HOST_TEST */
+
+/* ---- SM8750 Apps SMMU Stage-1 CB & 3-Level Page Table Manager ------------------------------- */
+
+static bool
+ipa_smmu_tlb_sync(void)
+{
+	if (!g_ipa.smmu_ready) {
+		return false;
+	}
+	uint32_t cb_off = (g_ipa.smmu_pages + g_ipa.smmu_cb) * g_ipa.smmu_page;
+
+	ipa_wr32(HAKIOS_IPA_SPACE_SMMU, cb_off + IPA_SMMU_CB_TLBIASID, g_ipa.smmu_cb);
+	ipa_wr32(HAKIOS_IPA_SPACE_SMMU, cb_off + IPA_SMMU_CB_TLBSYNC, 1u);
+	for (uint32_t i = 0; i < 2000u; i++) {
+		if ((ipa_rd32(HAKIOS_IPA_SPACE_SMMU, cb_off + IPA_SMMU_CB_TLBSTATUS) & 1u) == 0u) {
+			return true;
+		}
+		ipa_udelay(2u);
+	}
+	return false;
+}
+
+static uint64_t *
+ipa_smmu_get_table(uint32_t level, uint32_t key, uint64_t *pa_out)
+{
+	for (uint32_t i = 0; i < g_ipa.smmu_pt_count; i++) {
+		if (g_ipa.smmu_pts[i].level == level && g_ipa.smmu_pts[i].key == key) {
+			if (pa_out != NULL) {
+				*pa_out = g_ipa.smmu_pts[i].pa;
+			}
+			return (uint64_t *)g_ipa.smmu_pts[i].va;
+		}
+	}
+	if (g_ipa.smmu_pt_count >= IPA_SMMU_MAX_PT_TABLES || g_ipa.ops.dma_alloc == NULL) {
+		return NULL;
+	}
+	void *va = NULL;
+	uint64_t pa = 0;
+	if (g_ipa.ops.dma_alloc(g_ipa.ops_ctx, IPA_SMMU_PAGE_BYTES, IPA_SMMU_PAGE_BYTES,
+	    &va, &pa) != 0 || va == NULL || pa == 0 || (pa & 0xFFFULL) != 0) {
+		if (va != NULL && g_ipa.ops.dma_free != NULL) {
+			g_ipa.ops.dma_free(g_ipa.ops_ctx, va, pa, IPA_SMMU_PAGE_BYTES);
+		}
+		return NULL;
+	}
+	memset(va, 0, IPA_SMMU_PAGE_BYTES);
+	ipa_dma_sync(va, IPA_SMMU_PAGE_BYTES, true);
+
+	struct ipa_smmu_pt *e = &g_ipa.smmu_pts[g_ipa.smmu_pt_count++];
+	e->level = level;
+	e->key = key;
+	e->va = va;
+	e->pa = pa;
+	if (pa_out != NULL) {
+		*pa_out = pa;
+	}
+	return (uint64_t *)va;
+}
+
+static bool
+ipa_smmu_map_page(uint32_t iova, uint64_t pa, uint64_t attrs)
+{
+	uint32_t idx1 = (iova >> 30) & 0x1FFu;
+	uint32_t idx2 = (iova >> 21) & 0x1FFu;
+	uint32_t idx3 = (iova >> 12) & 0x1FFu;
+	uint32_t key2 = (idx1 << 9) | idx2;
+	uint64_t l2_pa = 0, l3_pa = 0;
+
+	if ((iova & 0xFFFu) != 0 || pa == 0 || (pa & 0xFFFULL) != 0) {
+		return false;
+	}
+	uint64_t *p1 = ipa_smmu_get_table(0u, 0u, NULL);
+	uint64_t *p2 = ipa_smmu_get_table(1u, idx1, &l2_pa);
+	uint64_t *p3 = ipa_smmu_get_table(2u, key2, &l3_pa);
+	if (p1 == NULL || p2 == NULL || p3 == NULL) {
+		return false;
+	}
+	if (p1[idx1] == 0ULL) {
+		p1[idx1] = (l2_pa & IPA_PTE_ADDR_MASK) | IPA_PTE_TABLE;
+		ipa_dma_sync(&p1[idx1], sizeof(uint64_t), true);
+	}
+	if (p2[idx2] == 0ULL) {
+		p2[idx2] = (l3_pa & IPA_PTE_ADDR_MASK) | IPA_PTE_TABLE;
+		ipa_dma_sync(&p2[idx2], sizeof(uint64_t), true);
+	}
+	if (p3[idx3] == 0ULL) {
+		g_ipa.smmu_mapped_pages++;
+	}
+	p3[idx3] = (pa & IPA_PTE_ADDR_MASK) | attrs;
+	ipa_dma_sync(&p3[idx3], sizeof(uint64_t), true);
+	return true;
+}
+
+static void
+ipa_smmu_unmap_page(uint32_t iova)
+{
+	uint32_t idx1 = (iova >> 30) & 0x1FFu;
+	uint32_t idx2 = (iova >> 21) & 0x1FFu;
+	uint32_t idx3 = (iova >> 12) & 0x1FFu;
+	uint32_t key2 = (idx1 << 9) | idx2;
+
+	for (uint32_t i = 0; i < g_ipa.smmu_pt_count; i++) {
+		if (g_ipa.smmu_pts[i].level == 2u && g_ipa.smmu_pts[i].key == key2) {
+			uint64_t *p3 = (uint64_t *)g_ipa.smmu_pts[i].va;
+			if (p3[idx3] != 0ULL) {
+				p3[idx3] = 0ULL;
+				ipa_dma_sync(&p3[idx3], sizeof(uint64_t), true);
+				if (g_ipa.smmu_mapped_pages > 0u) {
+					g_ipa.smmu_mapped_pages--;
+				}
+			}
+			return;
+		}
+	}
+}
+
+uint64_t
+hakios_ipa_smmu_lookup_pa(uint32_t iova)
+{
+	uint32_t idx1 = (iova >> 30) & 0x1FFu;
+	uint32_t idx2 = (iova >> 21) & 0x1FFu;
+	uint32_t idx3 = (iova >> 12) & 0x1FFu;
+	uint32_t key2 = (idx1 << 9) | idx2;
+
+	for (uint32_t i = 0; i < g_ipa.smmu_pt_count; i++) {
+		if (g_ipa.smmu_pts[i].level == 2u && g_ipa.smmu_pts[i].key == key2) {
+			uint64_t pte = ((const uint64_t *)g_ipa.smmu_pts[i].va)[idx3];
+			if ((pte & 3ULL) != 3ULL) {
+				return 0ULL;
+			}
+			return (pte & IPA_PTE_ADDR_MASK) | (uint64_t)(iova & 0xFFFu);
+		}
+	}
+	return 0ULL;
+}
+
+static uint32_t
+ipa_iova_alloc(uint32_t size, uint32_t align)
+{
+	uint32_t aligned_sz = (size + IPA_SMMU_PAGE_BYTES - 1u) & ~(IPA_SMMU_PAGE_BYTES - 1u);
+	uint32_t a = (align > IPA_SMMU_PAGE_BYTES) ? align : IPA_SMMU_PAGE_BYTES;
+
+	if (aligned_sz == 0u || (a & (a - 1u)) != 0u) {
+		return 0u;
+	}
+	if (g_ipa.iova_cursor < HAKIOS_IPA_IOVA_BASE) {
+		g_ipa.iova_cursor = HAKIOS_IPA_IOVA_BASE;
+	}
+	uint32_t cand = (g_ipa.iova_cursor + a - 1u) & ~(a - 1u);
+	if (cand < g_ipa.iova_cursor || cand > HAKIOS_IPA_IOVA_END ||
+	    aligned_sz > HAKIOS_IPA_IOVA_END - cand) {
+		return 0u;
+	}
+	for (uint32_t i = 0; i < IPA_SMMU_MAX_MAPPINGS; i++) {
+		if (!g_ipa.smmu_maps[i].used) {
+			g_ipa.smmu_maps[i].iova = cand;
+			g_ipa.smmu_maps[i].size = aligned_sz;
+			g_ipa.smmu_maps[i].used = true;
+			g_ipa.iova_cursor = cand + aligned_sz;
+			return cand;
+		}
+	}
+	return 0u;
+}
+
+static void
+ipa_iova_release(uint32_t iova, uint32_t size)
+{
+	for (uint32_t off = 0; off < size; off += IPA_SMMU_PAGE_BYTES) {
+		ipa_smmu_unmap_page(iova + off);
+	}
+	for (uint32_t i = 0; i < IPA_SMMU_MAX_MAPPINGS; i++) {
+		if (g_ipa.smmu_maps[i].used && g_ipa.smmu_maps[i].iova == iova) {
+			g_ipa.smmu_maps[i].used = false;
+			break;
+		}
+	}
+	if (g_ipa.smmu_ready) {
+		(void)ipa_smmu_tlb_sync();
+	}
+}
+
+static int
+ipa_dma_alloc_mapped(struct ipa_dma_mem *m, uint32_t size, uint32_t align)
+{
+	uint32_t aligned_sz = (size + IPA_SMMU_PAGE_BYTES - 1u) & ~(IPA_SMMU_PAGE_BYTES - 1u);
+
+	if (m == NULL || aligned_sz == 0u || g_ipa.ops.dma_alloc == NULL) {
+		return EINVAL;
+	}
+	memset(m, 0, sizeof(*m));
+	uint32_t iova = ipa_iova_alloc(aligned_sz, align);
+	if (iova == 0u) {
+		return ENOMEM;
+	}
+	void *va = NULL;
+	uint64_t pa = 0;
+	int rc = g_ipa.ops.dma_alloc(g_ipa.ops_ctx, aligned_sz,
+	    align > IPA_SMMU_PAGE_BYTES ? align : IPA_SMMU_PAGE_BYTES, &va, &pa);
+	if (rc != 0 || va == NULL || pa == 0) {
+		ipa_iova_release(iova, aligned_sz);
+		return (rc != 0) ? rc : ENOMEM;
+	}
+	memset(va, 0, aligned_sz);
+	ipa_dma_sync(va, aligned_sz, true);
+
+	for (uint32_t off = 0; off < aligned_sz; off += IPA_SMMU_PAGE_BYTES) {
+		uint64_t page_pa = pa + off;
+#ifndef HAKIOS_IPA_HOST_TEST
+		page_pa = kvtophys((vm_offset_t)((uint8_t *)va + off));
+#endif
+		if (!ipa_smmu_map_page(iova + off, page_pa, IPA_PTE_NORMAL_WB)) {
+			ipa_iova_release(iova, off);
+			if (g_ipa.ops.dma_free != NULL) {
+				g_ipa.ops.dma_free(g_ipa.ops_ctx, va, pa, aligned_sz);
+			}
+			return ENOMEM;
+		}
+	}
+	if (g_ipa.smmu_ready) {
+		(void)ipa_smmu_tlb_sync();
+	}
+	m->va = va;
+	m->pa = pa;
+	m->iova = iova;
+	m->size = aligned_sz;
+	return 0;
+}
+
+static void
+ipa_dma_free_mapped(struct ipa_dma_mem *m)
+{
+	if (m == NULL || m->va == NULL || m->size == 0u) {
+		return;
+	}
+	if (m->iova != 0u) {
+		ipa_iova_release(m->iova, m->size);
+	}
+	if (g_ipa.ops.dma_free != NULL) {
+		g_ipa.ops.dma_free(g_ipa.ops_ctx, m->va, m->pa, m->size);
+	}
+	memset(m, 0, sizeof(*m));
+}
+
+static int
+ipa_smmu_setup(void)
+{
+	static const uint32_t k_target_sids[IPA_SMMU_NUM_SIDS] = {
+		HAKIOS_IPA_SID_AP,
+		HAKIOS_IPA_SID_UC,
+	};
+	static const uint32_t k_smr_targets[IPA_SMMU_NUM_SIDS] = {
+		(1u << 31) | HAKIOS_IPA_SID_AP,
+		(1u << 31) | HAKIOS_IPA_SID_UC,
+	};
+
+	if (g_ipa.smmu_ready) {
+		return 0;
+	}
+
+	/* Pre-allocate L1 table and 1:1 NX789J IMEM 0x14683000 (8 KiB) before taking smmu_lock */
+	uint64_t root_pa = 0;
+	if (ipa_smmu_get_table(0u, 0u, &root_pa) == NULL) {
+		return ENOMEM;
+	}
+	for (uint32_t off = 0; off < HAKIOS_IPA_IMEM_SIZE; off += IPA_SMMU_PAGE_BYTES) {
+		if (!ipa_smmu_map_page(HAKIOS_IPA_IMEM_IOVA + off,
+		    HAKIOS_IPA_IMEM_PHYS + off, IPA_PTE_DEVICE_XN)) {
+			return ENOMEM;
+		}
+	}
+
+	int rc = EIO;
+	if (g_ipa.ops.smmu_lock != NULL) {
+		g_ipa.ops.smmu_lock(g_ipa.ops_ctx);
+	}
+
+	uint32_t idr0 = ipa_rd32(HAKIOS_IPA_SPACE_SMMU, IPA_SMMU_IDR0);
+	uint32_t idr1 = ipa_rd32(HAKIOS_IPA_SPACE_SMMU, IPA_SMMU_IDR1);
+	if (idr0 == 0xFFFFFFFFu || idr1 == 0xFFFFFFFFu) {
+		rc = ENXIO;
+		goto out_unlock;
+	}
+	uint32_t page = (idr1 >> 31) ? 0x10000u : 0x1000u;
+	uint32_t pages = 2u << ((idr1 >> 28) & 7u);
+	uint32_t streams = idr0 & 0xFFu;
+	uint32_t banks = idr1 & 0xFFu;
+	if (streams > 128u) {
+		streams = 128u;
+	}
+	if (banks > 128u) {
+		banks = 128u;
+	}
+	if (banks < 4u || streams < 4u ||
+	    (uint64_t)(pages + 1u) * (uint64_t)page > (uint64_t)HAKIOS_IPA_SMMU_SIZE) {
+		rc = ENXIO;
+		goto out_unlock;
+	}
+	g_ipa.smmu_page = page;
+	g_ipa.smmu_pages = pages;
+
+	int slots[IPA_SMMU_NUM_SIDS] = { -1, -1 };
+	uint64_t used_cbs[2] = { 0ULL, 0ULL };
+	for (uint32_t i = 0; i < streams; i++) {
+		uint32_t smr = ipa_rd32(HAKIOS_IPA_SPACE_SMMU, IPA_SMMU_SMR(i));
+		uint32_t s2cr = ipa_rd32(HAKIOS_IPA_SPACE_SMMU, IPA_SMMU_S2CR(i));
+		if ((smr & (1u << 31)) != 0u) {
+			uint32_t mask = (smr >> 16) & 0x7FFFu;
+			uint32_t smr_id = smr & 0x7FFFu;
+			bool matched = false;
+			for (uint32_t k = 0; k < IPA_SMMU_NUM_SIDS; k++) {
+				if (smr == k_smr_targets[k]) {
+					slots[k] = (int)i;
+					matched = true;
+				} else if ((smr_id & ~mask) == (k_target_sids[k] & ~mask)) {
+					/* Existing masked SMR overlaps our SID; abort safely */
+					rc = EBUSY;
+					goto out_unlock;
+				}
+			}
+			if (!matched) {
+				uint32_t cb_idx = s2cr & 0x7Fu;
+				used_cbs[cb_idx >> 6] |= (1ULL << (cb_idx & 63u));
+			}
+		}
+	}
+	for (uint32_t k = 0; k < IPA_SMMU_NUM_SIDS; k++) {
+		if (slots[k] >= 0) {
+			continue;
+		}
+		for (uint32_t i = 0; i < streams; i++) {
+			uint32_t smr = ipa_rd32(HAKIOS_IPA_SPACE_SMMU, IPA_SMMU_SMR(i));
+			if ((smr & (1u << 31)) != 0u) {
+				continue;
+			}
+			bool taken = false;
+			for (uint32_t j = 0; j < k; j++) {
+				if (slots[j] == (int)i) {
+					taken = true;
+				}
+			}
+			if (!taken) {
+				slots[k] = (int)i;
+				break;
+			}
+		}
+		if (slots[k] < 0) {
+			rc = ENOSPC;
+			goto out_unlock;
+		}
+	}
+
+	/* Reserve last_cb = banks - 1 (shared bypass bank used by audio/wifi); scan from banks - 2 down */
+	uint32_t gr1_off = page;
+	uint32_t cbar_s1 = (1u << 16) | (0xFu << 12) | (3u << 8);
+	int chosen_cb = -1;
+	for (uint32_t idx = banks - 1u; idx > 1u; idx--) {
+		uint32_t cb = idx - 1u;
+		if (cb >= 128u ||
+		    (uint64_t)(pages + cb + 1u) * (uint64_t)page > (uint64_t)HAKIOS_IPA_SMMU_SIZE ||
+		    (used_cbs[cb >> 6] & (1ULL << (cb & 63u))) != 0ULL) {
+			continue;
+		}
+		uint32_t old_cbar = ipa_rd32(HAKIOS_IPA_SPACE_SMMU, gr1_off + IPA_SMMU_GR1_CBAR(cb));
+		if ((old_cbar & 0x30000u) == 0x30000u) {
+			continue;
+		}
+		uint32_t old_cba2r = ipa_rd32(HAKIOS_IPA_SPACE_SMMU, gr1_off + IPA_SMMU_GR1_CBA2R(cb));
+		/* Program CBA2R (AArch64) BEFORE CBAR on SMMU v500; restore both on probe miss */
+		ipa_wr32(HAKIOS_IPA_SPACE_SMMU, gr1_off + IPA_SMMU_GR1_CBA2R(cb), 1u);
+		ipa_wr32(HAKIOS_IPA_SPACE_SMMU, gr1_off + IPA_SMMU_GR1_CBAR(cb), cbar_s1);
+		uint32_t rb_cbar = ipa_rd32(HAKIOS_IPA_SPACE_SMMU, gr1_off + IPA_SMMU_GR1_CBAR(cb));
+		if ((rb_cbar & 0x30000u) != 0x10000u) {
+			ipa_wr32(HAKIOS_IPA_SPACE_SMMU, gr1_off + IPA_SMMU_GR1_CBAR(cb), old_cbar);
+			ipa_wr32(HAKIOS_IPA_SPACE_SMMU, gr1_off + IPA_SMMU_GR1_CBA2R(cb), old_cba2r);
+			continue;
+		}
+		uint32_t cb_off = (pages + cb) * page;
+		uint32_t sctlr = ipa_rd32(HAKIOS_IPA_SPACE_SMMU, cb_off + IPA_SMMU_CB_SCTLR);
+		if ((sctlr & 1u) == 0u) {
+			chosen_cb = (int)cb;
+			break;
+		}
+		ipa_wr32(HAKIOS_IPA_SPACE_SMMU, gr1_off + IPA_SMMU_GR1_CBAR(cb), old_cbar);
+		ipa_wr32(HAKIOS_IPA_SPACE_SMMU, gr1_off + IPA_SMMU_GR1_CBA2R(cb), old_cba2r);
+	}
+	if (chosen_cb < 0) {
+		rc = ENOSPC;
+		goto out_unlock;
+	}
+
+	uint32_t cb = (uint32_t)chosen_cb;
+	uint32_t cb_off = (pages + cb) * page;
+
+	g_ipa.smmu_cb = cb;
+	for (uint32_t k = 0; k < IPA_SMMU_NUM_SIDS; k++) {
+		g_ipa.smmu_smr[k] = (uint32_t)slots[k];
+	}
+	g_ipa.smmu_owned = true;
+
+	/* Program 3-level 36-bit AArch64 Stage-1 context bank before arming SMRs */
+	ipa_wr32(HAKIOS_IPA_SPACE_SMMU, cb_off + IPA_SMMU_CB_SCTLR, 0u);
+	ipa_wr32(HAKIOS_IPA_SPACE_SMMU, gr1_off + IPA_SMMU_GR1_CBA2R(cb), 1u);
+	ipa_wr32(HAKIOS_IPA_SPACE_SMMU, gr1_off + IPA_SMMU_GR1_CBAR(cb), cbar_s1);
+	ipa_wr32(HAKIOS_IPA_SPACE_SMMU, cb_off + IPA_SMMU_CB_TCR2, 0x00038011u);
+	ipa_wr32(HAKIOS_IPA_SPACE_SMMU, cb_off + IPA_SMMU_CB_TCR, 0x00803519u);
+	uint64_t ttbr0 = (root_pa & IPA_PTE_ADDR_MASK) | ((uint64_t)cb << 48);
+	ipa_wr32(HAKIOS_IPA_SPACE_SMMU, cb_off + IPA_SMMU_CB_TTBR0, (uint32_t)ttbr0);
+	ipa_wr32(HAKIOS_IPA_SPACE_SMMU, cb_off + IPA_SMMU_CB_TTBR0 + 4u, (uint32_t)(ttbr0 >> 32));
+	ipa_wr32(HAKIOS_IPA_SPACE_SMMU, cb_off + IPA_SMMU_CB_TTBR1, 0u);
+	ipa_wr32(HAKIOS_IPA_SPACE_SMMU, cb_off + IPA_SMMU_CB_TTBR1 + 4u, 0u);
+	ipa_wr32(HAKIOS_IPA_SPACE_SMMU, cb_off + IPA_SMMU_CB_MAIR0, 0xF404FF44u);
+	ipa_wr32(HAKIOS_IPA_SPACE_SMMU, cb_off + IPA_SMMU_CB_MAIR1, 0u);
+	ipa_wr32(HAKIOS_IPA_SPACE_SMMU, cb_off + IPA_SMMU_CB_FSR, 0xC00001FEu);
+	ipa_wr32(HAKIOS_IPA_SPACE_SMMU, cb_off + IPA_SMMU_CB_TLBIASID, cb);
+	ipa_wr32(HAKIOS_IPA_SPACE_SMMU, cb_off + IPA_SMMU_CB_TLBSYNC, 1u);
+	bool synced = false;
+	for (uint32_t i = 0; i < 2000u; i++) {
+		if ((ipa_rd32(HAKIOS_IPA_SPACE_SMMU, cb_off + IPA_SMMU_CB_TLBSTATUS) & 1u) == 0u) {
+			synced = true;
+			break;
+		}
+		ipa_udelay(2u);
+	}
+	if (!synced) {
+		rc = ETIMEDOUT;
+		goto out_unlock;
+	}
+	/* BIT12 = S1_ASIDPNE | M | TRE | AFE | CFIE | CFRE */
+	ipa_wr32(HAKIOS_IPA_SPACE_SMMU, cb_off + IPA_SMMU_CB_SCTLR, 0x1027u);
+
+	/*
+	 * Arm S2CR = cb (SHCFG=0 incoming, matching dma-coherent IPA SMMU) while SMR.VALID == 0,
+	 * verify readback, then enable SMR = (1u << 31) | sid and verify readback.
+	 */
+	for (uint32_t k = 0; k < IPA_SMMU_NUM_SIDS; k++) {
+		uint32_t slot = (uint32_t)slots[k];
+		ipa_wr32(HAKIOS_IPA_SPACE_SMMU, IPA_SMMU_SMR(slot), 0u);
+		ipa_wr32(HAKIOS_IPA_SPACE_SMMU, IPA_SMMU_S2CR(slot), cb);
+		if (ipa_rd32(HAKIOS_IPA_SPACE_SMMU, IPA_SMMU_S2CR(slot)) != cb) {
+			rc = EIO;
+			goto out_unlock;
+		}
+		ipa_wr32(HAKIOS_IPA_SPACE_SMMU, IPA_SMMU_SMR(slot), k_smr_targets[k]);
+		if (ipa_rd32(HAKIOS_IPA_SPACE_SMMU, IPA_SMMU_SMR(slot)) != k_smr_targets[k]) {
+			rc = EIO;
+			goto out_unlock;
+		}
+	}
+	g_ipa.smmu_ready = true;
+	if (!ipa_smmu_tlb_sync()) {
+		g_ipa.smmu_ready = false;
+		rc = ETIMEDOUT;
+		goto out_unlock;
+	}
+	rc = 0;
+
+out_unlock:
+	if (g_ipa.ops.smmu_unlock != NULL) {
+		g_ipa.ops.smmu_unlock(g_ipa.ops_ctx);
+	}
+	return rc;
+}
+
+static void
+ipa_smmu_teardown(void)
+{
+	if (g_ipa.smmu_owned) {
+		if (g_ipa.ops.smmu_lock != NULL) {
+			g_ipa.ops.smmu_lock(g_ipa.ops_ctx);
+		}
+		for (uint32_t k = 0; k < IPA_SMMU_NUM_SIDS; k++) {
+			if (g_ipa.smmu_smr[k] < 128u) {
+				ipa_wr32(HAKIOS_IPA_SPACE_SMMU, IPA_SMMU_SMR(g_ipa.smmu_smr[k]), 0u);
+			}
+		}
+		if (g_ipa.smmu_page > 0u) {
+			uint32_t cb_off = (g_ipa.smmu_pages + g_ipa.smmu_cb) * g_ipa.smmu_page;
+			ipa_wr32(HAKIOS_IPA_SPACE_SMMU, cb_off + IPA_SMMU_CB_SCTLR, 0u);
+			ipa_wr32(HAKIOS_IPA_SPACE_SMMU, cb_off + IPA_SMMU_CB_TLBIASID, g_ipa.smmu_cb);
+			ipa_wr32(HAKIOS_IPA_SPACE_SMMU, cb_off + IPA_SMMU_CB_TLBSYNC, 1u);
+		}
+		g_ipa.smmu_ready = false;
+		g_ipa.smmu_owned = false;
+		if (g_ipa.ops.smmu_unlock != NULL) {
+			g_ipa.ops.smmu_unlock(g_ipa.ops_ctx);
+		}
+	}
+	for (uint32_t i = 0; i < g_ipa.smmu_pt_count; i++) {
+		if (g_ipa.smmu_pts[i].va != NULL && g_ipa.ops.dma_free != NULL) {
+			g_ipa.ops.dma_free(g_ipa.ops_ctx, g_ipa.smmu_pts[i].va,
+			    g_ipa.smmu_pts[i].pa, IPA_SMMU_PAGE_BYTES);
+		}
+	}
+	g_ipa.smmu_pt_count = 0u;
+	g_ipa.smmu_mapped_pages = 0u;
+	memset(g_ipa.smmu_pts, 0, sizeof(g_ipa.smmu_pts));
+	memset(g_ipa.smmu_maps, 0, sizeof(g_ipa.smmu_maps));
+	g_ipa.iova_cursor = HAKIOS_IPA_IOVA_BASE;
+}
+
+/* ---- GSI v5.5 Channel & Event Ring Engine --------------------------------------------------- */
+
+static int
+gsi_wait_ev_cmd(uint8_t ev_id)
+{
+	uint32_t mask = 1u << ev_id;
+
+	for (uint32_t i = 0; i < IPA_GSI_CMD_WAIT_ITERS; i++) {
+		uint32_t st = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_SRC_EV_IRQ);
+		if ((st & mask) != 0u) {
+			ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_SRC_EV_IRQ_CLR, mask);
+			return 0;
+		}
+		ipa_udelay(100u);
+	}
+	return ETIMEDOUT;
+}
+
+static int
+gsi_wait_ch_cmd(uint8_t ch_id)
+{
+	uint32_t mask = 1u << ch_id;
+
+	for (uint32_t i = 0; i < IPA_GSI_CMD_WAIT_ITERS; i++) {
+		uint32_t st = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_SRC_CH_IRQ);
+		if ((st & mask) != 0u) {
+			ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_SRC_CH_IRQ_CLR, mask);
+			return 0;
+		}
+		ipa_udelay(100u);
+	}
+	return ETIMEDOUT;
+}
+
+static uint32_t
+gsi_read_ch_state(uint8_t ch_id)
+{
+	uint32_t c0 = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CH_CNTXT_0(ch_id));
+	return (c0 >> 20) & 0xFu;
+}
+
+static int
+gsi_generic_modem_cmd(uint8_t opcode, uint8_t modem_ch_id)
+{
+	uint32_t cmd = ((uint32_t)opcode & 0x1Fu) |
+	    (((uint32_t)modem_ch_id & 0xFFu) << 5) |
+	    (((uint32_t)HAKIOS_IPA_EE_MODEM & 0xFu) << 13);
+
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_GLOB_IRQ_CLR, (1u << 1));
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_GENERIC_CMD, cmd);
+	for (uint32_t i = 0; i < IPA_GSI_CMD_WAIT_ITERS; i++) {
+		uint32_t st = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_GLOB_IRQ_STTS);
+		if ((st & (1u << 1)) != 0u) {
+			ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_GLOB_IRQ_CLR, (1u << 1));
+			uint32_t scr = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CNTXT_SCRATCH_0);
+			uint32_t res = (scr >> 5) & 0x7u;
+			return (res == 1u) ? 0 : EBUSY;
+		}
+		ipa_udelay(100u);
+	}
+	return ETIMEDOUT;
+}
+
+static void
+gsi_ring_ev_db(struct ipa_gsi_chan *c)
+{
+	/* Advertise hardware write ceiling 1 element behind current consumer read index (MSB first) */
+	uint16_t lim_idx = (c->ev_rp == 0u) ? (uint16_t)(c->ev_count - 1u) : (uint16_t)(c->ev_rp - 1u);
+	uint32_t db = c->ev_ring.iova + (uint32_t)lim_idx * HAKIOS_GSI_RING_ELEM_SIZE;
+
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_EV_DOORBELL_1(c->ev_id), 0u);
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_EV_DOORBELL_0(c->ev_id), db);
+}
+
+static void
+gsi_ring_ch_db(struct ipa_gsi_chan *c)
+{
+	uint32_t db = c->tre_ring.iova + (uint32_t)c->tre_wp * HAKIOS_GSI_RING_ELEM_SIZE;
+
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CH_DOORBELL_1(c->ch_id), 0u);
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CH_DOORBELL_0(c->ch_id), db);
+}
+
+static int
+gsi_alloc_channel(enum ipa_ap_chan_idx idx)
+{
+	const struct ipa_ep_spec *sp = &k_ipa_ep_specs[idx];
+	struct ipa_gsi_chan *c = &g_ipa.chans[idx];
+
+	if (c->allocated) {
+		return 0;
+	}
+	c->ch_id = sp->ch_id;
+	c->ep_id = sp->ep_id;
+	c->ev_id = (uint8_t)idx;
+	c->toward_ipa = sp->toward_ipa;
+	c->tre_count = sp->tre_count;
+	c->ev_count = sp->ev_count;
+	c->tre_wp = 0u;
+	c->tre_rp = 0u;
+	c->ev_rp = 0u;
+
+	uint32_t tre_bytes = (uint32_t)c->tre_count * HAKIOS_GSI_RING_ELEM_SIZE;
+	uint32_t ev_bytes = (uint32_t)c->ev_count * HAKIOS_GSI_RING_ELEM_SIZE;
+	int rc = ipa_dma_alloc_mapped(&c->tre_ring, tre_bytes, tre_bytes);
+	if (rc != 0) {
+		return rc;
+	}
+	rc = ipa_dma_alloc_mapped(&c->ev_ring, ev_bytes, ev_bytes);
+	if (rc != 0) {
+		ipa_dma_free_mapped(&c->tre_ring);
+		return rc;
+	}
+
+	/* Step 1: Allocate Event Ring BEFORE programming EV_CNTXT registers (HW requirement) */
+	uint32_t ev_cmd = (HAKIOS_GSI_EV_CMD_ALLOCATE << 24) | c->ev_id;
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_EV_CH_CMD, ev_cmd);
+	rc = gsi_wait_ev_cmd(c->ev_id);
+	if (rc != 0) {
+		goto err_free;
+	}
+
+	uint32_t ev_c0 = HAKIOS_GSI_PROTO_GPI |
+	    (1u << 7) | /* EV_INTYPE = IRQ */
+	    ((uint32_t)c->ev_id << 8) |
+	    ((uint32_t)HAKIOS_IPA_EE_AP << 16) |
+	    ((uint32_t)HAKIOS_GSI_RING_ELEM_SIZE << 24);
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_EV_CNTXT_0(c->ev_id), ev_c0);
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_EV_CNTXT_1(c->ev_id), ev_bytes & 0x00FFFFFFu);
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_EV_CNTXT_2(c->ev_id), c->ev_ring.iova);
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_EV_CNTXT_3(c->ev_id), 0u);
+	/* Never write EV_CNTXT_4 (HW read-only cursor register on GSI v5.5; writing 0 corrupts RP/WP) */
+	/* Moderation: 1 ms (32 ticks @ 32 kHz) for data rings, 0 for command ring */
+	uint32_t modt = (idx == IPA_CHAN_CMD_TX) ? 0u : 32u;
+	uint32_t modc = (idx == IPA_CHAN_CMD_TX) ? 1u : 16u;
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_EV_CNTXT_8(c->ev_id), modt | (modc << 16));
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_EV_CNTXT_9(c->ev_id), 0u);
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_EV_CNTXT_10(c->ev_id), 0u);
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_EV_CNTXT_11(c->ev_id), 0u);
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_EV_CNTXT_12(c->ev_id), 0u);
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_EV_CNTXT_13(c->ev_id), 0u);
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_EV_SCRATCH_0(c->ev_id), 0u);
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_EV_SCRATCH_1(c->ev_id), 0u);
+	gsi_ring_ev_db(c);
+
+	/* Step 2: Allocate Channel BEFORE programming CH_CNTXT registers */
+	uint32_t ch_cmd = (HAKIOS_GSI_CH_CMD_ALLOCATE << 24) | c->ch_id;
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CH_CMD, ch_cmd);
+	rc = gsi_wait_ch_cmd(c->ch_id);
+	if (rc != 0) {
+		goto err_dealloc_ev;
+	}
+
+	/*
+	 * IPA v5.0 / v5.5 critical layout:
+	 *   CH_CNTXT_0: CHTYPE_PROTOCOL[6:0], CHTYPE_DIR[7], CH_EE[11:8], CHID[19:12], ELEMENT_SIZE[31:24]
+	 *   CH_CNTXT_1: CH_R_LENGTH[23:0], CH_ERINDEX[31:24] (moved from CNTXT_0 in GSI v5.0+!)
+	 *   CH_C_QOS:   WRR_WEIGHT=15(CMD)/1(DATA), USE_DB_ENG=0 (direct mode), PREFETCH_MODE=BIT10,
+	 *               DB_IN_BYTES=BIT24 (mandatory on GSI >= v4.9).
+	 */
+	uint32_t ch_c0 = (HAKIOS_GSI_PROTO_GPI & 0x7Fu) |
+	    (c->toward_ipa ? (1u << 7) : 0u) |
+	    ((uint32_t)HAKIOS_IPA_EE_AP << 8) |
+	    ((uint32_t)c->ch_id << 12) |
+	    ((uint32_t)HAKIOS_GSI_RING_ELEM_SIZE << 24);
+	uint32_t ch_c1 = (tre_bytes & 0x00FFFFFFu) | ((uint32_t)c->ev_id << 24);
+	uint32_t wrr = (idx == IPA_CHAN_CMD_TX) ? 15u : 1u;
+	uint32_t qos = wrr |
+	    (1u << 10) |    /* PREFETCH_MODE=ESCAPE_BUF_ONLY (USE_DB_ENG=0 direct mode) */
+	    (1u << 24);     /* DB_IN_BYTES=1 (required on GSI >= v4.9) */
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CH_CNTXT_0(c->ch_id), ch_c0);
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CH_CNTXT_1(c->ch_id), ch_c1);
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CH_CNTXT_2(c->ch_id), c->tre_ring.iova);
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CH_CNTXT_3(c->ch_id), 0u);
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CH_QOS(c->ch_id), qos);
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CH_SCRATCH_0(c->ch_id), 0u);
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CH_SCRATCH_1(c->ch_id), 0u);
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CH_SCRATCH_2(c->ch_id), 0u);
+	uint32_t scr3 = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CH_SCRATCH_3(c->ch_id));
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CH_SCRATCH_3(c->ch_id), scr3 & 0xFFFFu);
+
+	/* Enable IEOB interrupt for this event ring */
+	uint32_t ieob_msk = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_SRC_IEOB_IRQ_MSK);
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_SRC_IEOB_IRQ_MSK, ieob_msk | (1u << c->ev_id));
+
+	c->allocated = true;
+	return 0;
+
+err_dealloc_ev:
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_EV_CH_CMD,
+	    (HAKIOS_GSI_EV_CMD_DE_ALLOC << 24) | c->ev_id);
+	(void)gsi_wait_ev_cmd(c->ev_id);
+err_free:
+	ipa_dma_free_mapped(&c->ev_ring);
+	ipa_dma_free_mapped(&c->tre_ring);
+	return rc;
+}
+
+static int
+gsi_start_channel(enum ipa_ap_chan_idx idx)
+{
+	struct ipa_gsi_chan *c = &g_ipa.chans[idx];
+
+	if (!c->allocated) {
+		return EINVAL;
+	}
+	if (c->started) {
+		return 0;
+	}
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CH_CMD,
+	    (HAKIOS_GSI_CH_CMD_START << 24) | c->ch_id);
+	int rc = gsi_wait_ch_cmd(c->ch_id);
+	if (rc != 0) {
+		return rc;
+	}
+	if (gsi_read_ch_state(c->ch_id) != HAKIOS_GSI_CH_STATE_STARTED) {
+		return EIO;
+	}
+	c->started = true;
+	return 0;
+}
+
+static int
+gsi_stop_and_reset_channel(enum ipa_ap_chan_idx idx, bool dealloc)
+{
+	struct ipa_gsi_chan *c = &g_ipa.chans[idx];
+
+	if (!c->allocated) {
+		return 0;
+	}
+	if (c->started) {
+		for (uint32_t retry = 0; retry < 10u; retry++) {
+			ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CH_CMD,
+			    (HAKIOS_GSI_CH_CMD_STOP << 24) | c->ch_id);
+			(void)gsi_wait_ch_cmd(c->ch_id);
+			uint32_t st = gsi_read_ch_state(c->ch_id);
+			if (st == HAKIOS_GSI_CH_STATE_STOPPED || st == HAKIOS_GSI_CH_STATE_ALLOCATED) {
+				break;
+			}
+			ipa_udelay(500u);
+		}
+		/* Force close any open RX aggregation window before reset */
+		if (!c->toward_ipa) {
+			uint32_t word = c->ep_id / 32u;
+			uint32_t bit = 1u << (c->ep_id % 32u);
+			uint32_t active = ipa_rd32(HAKIOS_IPA_SPACE_REG,
+			    HAKIOS_IPA_REG_STATE_AGGR_ACTIVE(word));
+			if ((active & bit) != 0u) {
+				ipa_wr32(HAKIOS_IPA_SPACE_REG,
+				    HAKIOS_IPA_REG_AGGR_FORCE_CLOSE(word), bit);
+			}
+		}
+		ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CH_CMD,
+		    (HAKIOS_GSI_CH_CMD_RESET << 24) | c->ch_id);
+		(void)gsi_wait_ch_cmd(c->ch_id);
+		c->started = false;
+		c->tre_wp = 0u;
+		c->tre_rp = 0u;
+	}
+	if (dealloc) {
+		uint32_t ieob_msk = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_SRC_IEOB_IRQ_MSK);
+		ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_SRC_IEOB_IRQ_MSK,
+		    ieob_msk & ~(1u << c->ev_id));
+		ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CH_CMD,
+		    (HAKIOS_GSI_CH_CMD_DE_ALLOC << 24) | c->ch_id);
+		(void)gsi_wait_ch_cmd(c->ch_id);
+		ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_EV_CH_CMD,
+		    (HAKIOS_GSI_EV_CMD_DE_ALLOC << 24) | c->ev_id);
+		(void)gsi_wait_ev_cmd(c->ev_id);
+		ipa_dma_free_mapped(&c->ev_ring);
+		ipa_dma_free_mapped(&c->tre_ring);
+		c->allocated = false;
+		c->ev_rp = 0u;
+	}
+	return 0;
+}
+
+static bool
+gsi_ring_has_space(const struct ipa_gsi_chan *c)
+{
+	uint16_t next_wp = (uint16_t)((c->tre_wp + 1u) & (c->tre_count - 1u));
+	return next_wp != c->tre_rp;
+}
+
+static int
+gsi_post_tre(struct ipa_gsi_chan *c, uint64_t addr_iova, uint16_t len_opcode,
+    uint8_t tre_type, uint32_t extra_flags, bool ring_db)
+{
+	if (!c->started || c->tre_ring.va == NULL) {
+		return ENETDOWN;
+	}
+	if (!gsi_ring_has_space(c)) {
+		return ENOBUFS;
+	}
+	struct hakios_gsi_tre *ring = (struct hakios_gsi_tre *)c->tre_ring.va;
+	struct hakios_gsi_tre *tre = &ring[c->tre_wp];
+	tre->addr = addr_iova;
+	tre->len_opcode = len_opcode;
+	tre->reserved = 0u;
+	tre->flags = extra_flags | (((uint32_t)tre_type & 0xFFu) << 16);
+	ipa_dma_sync(tre, sizeof(*tre), true);
+
+	c->tre_wp = (uint16_t)((c->tre_wp + 1u) & (c->tre_count - 1u));
+	if (ring_db) {
+		gsi_ring_ch_db(c);
+	}
+	return 0;
+}
+
+static bool
+gsi_pop_event(struct ipa_gsi_chan *c, struct hakios_gsi_event *out)
+{
+	if (!c->allocated || c->ev_ring.va == NULL || out == NULL) {
+		return false;
+	}
+	/* Poll HW write cursor EV_CNTXT_4 with strict range/alignment guard (no CPU write to ev_ring) */
+	uint32_t wp_iova = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_EV_CNTXT_4(c->ev_id));
+	if (wp_iova < c->ev_ring.iova ||
+	    wp_iova >= c->ev_ring.iova + c->ev_ring.size ||
+	    ((wp_iova - c->ev_ring.iova) % HAKIOS_GSI_RING_ELEM_SIZE) != 0u) {
+		return false;
+	}
+	uint16_t hw_wp_idx = (uint16_t)((wp_iova - c->ev_ring.iova) / HAKIOS_GSI_RING_ELEM_SIZE);
+	if (c->ev_rp == hw_wp_idx) {
+		return false;
+	}
+	struct hakios_gsi_event *ev_ring = (struct hakios_gsi_event *)c->ev_ring.va;
+	struct hakios_gsi_event *ev = &ev_ring[c->ev_rp];
+	ipa_dma_sync(ev, sizeof(*ev), false);
+	*out = *ev;
+
+	c->ev_rp = (uint16_t)((c->ev_rp + 1u) & (c->ev_count - 1u));
+	/* Only advance tre_rp for valid, aligned TRE completions while a TRE is in flight */
+	if (c->tre_rp != c->tre_wp &&
+	    out->xfer_ptr >= c->tre_ring.iova &&
+	    out->xfer_ptr < c->tre_ring.iova + c->tre_ring.size &&
+	    ((out->xfer_ptr - c->tre_ring.iova) % HAKIOS_GSI_RING_ELEM_SIZE) == 0ULL) {
+		c->tre_rp = (uint16_t)((c->tre_rp + 1u) & (c->tre_count - 1u));
+	}
+	gsi_ring_ev_db(c);
+	return true;
+}
+
+/* ---- IPA v5.5 Immediate Commands, SRAM, Endpoints & Status Decoder -------------------------- */
+
+int
+hakios_ipa_decode_status_v55(const uint8_t *raw32, struct hakios_ipa_status_info *out)
+{
+	if (raw32 == NULL || out == NULL) {
+		return EINVAL;
+	}
+	uint32_t w[8];
+	for (uint32_t i = 0; i < 8u; i++) {
+		w[i] = rd_le32(raw32 + 4u * i);
+	}
+	memset(out, 0, sizeof(*out));
+	out->opcode = (uint8_t)(w[0] & 0xFFu);
+	out->exception = (uint8_t)((w[0] >> 8) & 0xFFu);
+	out->mask = (uint16_t)((w[0] >> 16) & 0xFFFFu);
+	out->length = (uint16_t)(w[1] & 0xFFFFu);
+	/* IPA v5.0/v5.5 relocated fields */
+	out->src_endpoint = (uint8_t)((w[1] >> 16) & 0xFFu);
+	out->router_local = ((w[1] >> 27) & 1u) != 0u;
+	out->router_hash = ((w[1] >> 28) & 1u) != 0u;
+	out->metadata = w[2];
+	out->filter_rule = (uint16_t)((w[3] >> 4) & 0x3FFu);
+	out->router_table = (uint8_t)((w[3] >> 14) & 0xFFu);
+	out->router_rule = (uint16_t)((w[3] >> 22) & 0x3FFu);
+	uint32_t tag_lo = ((w[4] >> 16) & 0xFFFFu) | ((w[5] & 0xFFFFu) << 16);
+	uint32_t tag_hi = (w[5] >> 16) & 0xFFFFu;
+	out->tag = ((uint64_t)tag_hi << 32) | (uint64_t)tag_lo;
+	out->dst_endpoint = (uint8_t)((w[7] >> 16) & 0xFFu);
+	out->ucp = ((w[7] >> 31) & 1u) != 0u;
+	return 0;
+}
+
+static int
+ipa_submit_imm_cmd(uint16_t opcode_with_opts, const void *payload, size_t payload_len)
+{
+	struct ipa_gsi_chan *cmd_ch = &g_ipa.chans[IPA_CHAN_CMD_TX];
+
+	if (!cmd_ch->started || g_ipa.cmd_buf.va == NULL || payload_len > g_ipa.cmd_buf.size) {
+		g_ipa.stats.imm_cmds_err++;
+		return EINVAL;
+	}
+	memcpy(g_ipa.cmd_buf.va, payload, payload_len);
+	ipa_dma_sync(g_ipa.cmd_buf.va, payload_len, true);
+
+	int rc = gsi_post_tre(cmd_ch, g_ipa.cmd_buf.iova, opcode_with_opts,
+	    HAKIOS_GSI_TRE_TYPE_IMMD_CMD, HAKIOS_GSI_TRE_FLAG_IEOT, true);
+	if (rc != 0) {
+		g_ipa.stats.imm_cmds_err++;
+		return rc;
+	}
+	struct hakios_gsi_event ev;
+	for (uint32_t i = 0; i < IPA_CMD_WAIT_ITERS; i++) {
+		if (gsi_pop_event(cmd_ch, &ev)) {
+			if (ev.code == HAKIOS_GSI_EVT_CODE_EOT ||
+			    ev.code == HAKIOS_GSI_EVT_CODE_EOB ||
+			    ev.code == HAKIOS_GSI_EVT_CODE_SUCCESS) {
+				g_ipa.stats.imm_cmds_ok++;
+				return 0;
+			}
+			char lbuf[160];
+			(void)snprintf(lbuf, sizeof(lbuf),
+			    "imm_cmd FAIL op=0x%x code=0x%x type=0x%x chid=%u len=%u ptr=0x%llx",
+			    (unsigned)opcode_with_opts, (unsigned)ev.code, (unsigned)ev.type,
+			    (unsigned)ev.chid, (unsigned)ev.len,
+			    (unsigned long long)ev.xfer_ptr);
+			ipa_log(lbuf);
+			g_ipa.stats.imm_cmds_err++;
+			return EIO;
+		}
+		ipa_udelay(50u);
+	}
+	g_ipa.stats.imm_cmds_err++;
+	return ETIMEDOUT;
+}
+
+static int
+ipa_init_sram_and_canaries(void)
+{
+	uint32_t sz_reg = ipa_rd32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_SHARED_MEM_SIZE);
+	uint32_t hw_size = (sz_reg & 0xFFFFu) * 8u;
+	uint32_t hw_baddr = ((sz_reg >> 16) & 0xFFFFu) * 8u;
+
+	if (hw_size == 0u || hw_size > HAKIOS_IPA_SRAM_SIZE) {
+		hw_size = HAKIOS_IPA_SRAM_SIZE;
+	}
+	if (hw_baddr >= HAKIOS_IPA_SRAM_SIZE) {
+		hw_baddr = 0u;
+	}
+	uint32_t sram_end = hw_baddr + hw_size;
+	if (sram_end > HAKIOS_IPA_SRAM_SIZE) {
+		sram_end = HAKIOS_IPA_SRAM_SIZE;
+	}
+	g_ipa.sram_size = hw_size;
+	g_ipa.sram_baddr = hw_baddr;
+
+	/* Zero non-uC SRAM (starting at sram_baddr + 0x1280) before writing canaries */
+	for (uint32_t off = hw_baddr + 0x1280u; off + 4u <= sram_end; off += 4u) {
+		ipa_wr32(HAKIOS_IPA_SPACE_SRAM, off, 0u);
+	}
+	for (uint32_t i = 0; i < SRAM_REGION_COUNT; i++) {
+		const struct ipa_sram_region *r = &k_sram_regions[i];
+		if ((uint32_t)r->offset + (uint32_t)r->size > hw_size) {
+			continue;
+		}
+		uint32_t abs_off = hw_baddr + (uint32_t)r->offset;
+		if (abs_off + (uint32_t)r->size > sram_end) {
+			continue;
+		}
+		if (r->canaries == 2u && r->offset >= 8u && abs_off >= 8u) {
+			ipa_wr32(HAKIOS_IPA_SPACE_SRAM, abs_off - 8u, IPA_CANARY_MAGIC);
+			ipa_wr32(HAKIOS_IPA_SPACE_SRAM, abs_off - 4u, IPA_CANARY_MAGIC);
+		}
+	}
+
+	/* Program LOCAL_PKT_PROC_CNTXT base to MODEM_PROC_CTX SRAM offset */
+	uint32_t proc_off = g_ipa.sram_baddr + k_sram_regions[SRAM_MODEM_PROC_CTX].offset;
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_LOCAL_PKT_PROC_CNTXT, proc_off & 0x3FFFFu);
+	return 0;
+}
+
+static int
+ipa_init_tables_and_hdr(void)
+{
+	/* Zero rule lives at zero_page.iova (128-byte aligned, all zeros) */
+	uint64_t zero_iova = g_ipa.zero_page.iova;
+
+	/*
+	 * Filter table (IPA v5.0 / v5.5 critical rule):
+	 *   No global filter slot! Word[0] is raw filtered endpoint bitmap WITHOUT << 1 shift.
+	 *   Followed by 1 zero-rule pointer per set endpoint bit (3 endpoints -> 4 * 8 = 32 B).
+	 */
+	uint8_t *flt = (uint8_t *)g_ipa.flt_tbl_buf.va;
+	memset(flt, 0, g_ipa.flt_tbl_buf.size);
+	wr_le64(flt + 0u, IPA_FILTERED_EP_MASK);
+	wr_le64(flt + 8u, zero_iova);
+	wr_le64(flt + 16u, zero_iova);
+	wr_le64(flt + 24u, zero_iova);
+	ipa_dma_sync(flt, 64u, true);
+
+	/* Route table: 19 entries (11 Modem + 8 AP) * 8 B = 152 B (0x98 B) */
+	uint8_t *rt = (uint8_t *)g_ipa.rt_tbl_buf.va;
+	memset(rt, 0, g_ipa.rt_tbl_buf.size);
+	for (uint32_t i = 0; i < HAKIOS_IPA_TOTAL_ROUTE_COUNT; i++) {
+		wr_le64(rt + (size_t)i * 8u, zero_iova);
+	}
+	ipa_dma_sync(rt, (size_t)HAKIOS_IPA_TOTAL_ROUTE_COUNT * 8u, true);
+
+	/* 1. HDR_INIT_LOCAL for MODEM_HEADER + AP_HEADER */
+	uint8_t hdr_cmd[16];
+	memset(hdr_cmd, 0, sizeof(hdr_cmd));
+	uint32_t hdr_sz = (uint32_t)k_sram_regions[SRAM_MODEM_HEADER].size +
+	    (uint32_t)k_sram_regions[SRAM_AP_HEADER].size;
+	uint32_t hdr_off = g_ipa.sram_baddr + k_sram_regions[SRAM_MODEM_HEADER].offset;
+	wr_le64(hdr_cmd + 0u, zero_iova);
+	wr_le32(hdr_cmd + 8u, (hdr_sz & 0xFFFu) | ((hdr_off & 0xFFFFu) << 12));
+	int rc = ipa_submit_imm_cmd(HAKIOS_IPA_CMD_HDR_INIT_LOCAL, hdr_cmd, sizeof(hdr_cmd));
+	if (rc != 0) {
+		return rc;
+	}
+
+	/* 2. IPv4/IPv6 Filter & Routing table init commands (24-byte payload each) */
+	static const struct {
+		uint16_t opcode;
+		enum ipa_sram_id hash_id;
+		enum ipa_sram_id nhash_id;
+		uint16_t tbl_bytes;
+		bool     is_filter;
+	} k_tbl_cmds[4] = {
+		{ HAKIOS_IPA_CMD_IP_V4_FILTER_INIT,  SRAM_V4_FILTER_HASHED, SRAM_V4_FILTER, 32u,  true  },
+		{ HAKIOS_IPA_CMD_IP_V6_FILTER_INIT,  SRAM_V6_FILTER_HASHED, SRAM_V6_FILTER, 32u,  true  },
+		{ HAKIOS_IPA_CMD_IP_V4_ROUTING_INIT, SRAM_V4_ROUTE_HASHED,  SRAM_V4_ROUTE,  152u, false },
+		{ HAKIOS_IPA_CMD_IP_V6_ROUTING_INIT, SRAM_V6_ROUTE_HASHED,  SRAM_V6_ROUTE,  152u, false },
+	};
+
+	for (uint32_t i = 0; i < 4u; i++) {
+		uint64_t src_iova = k_tbl_cmds[i].is_filter ? g_ipa.flt_tbl_buf.iova : g_ipa.rt_tbl_buf.iova;
+		uint64_t h_off = (uint64_t)(g_ipa.sram_baddr + k_sram_regions[k_tbl_cmds[i].hash_id].offset);
+		uint64_t nh_off = (uint64_t)(g_ipa.sram_baddr + k_sram_regions[k_tbl_cmds[i].nhash_id].offset);
+		uint64_t sz = k_tbl_cmds[i].tbl_bytes;
+		uint64_t flags = (sz & 0xFFFULL) |
+		    ((h_off & 0xFFFFULL) << 12) |
+		    ((sz & 0xFFFULL) << 28) |
+		    ((nh_off & 0xFFFFULL) << 40);
+		uint8_t cmd24[24];
+		wr_le64(cmd24 + 0u, src_iova);
+		wr_le64(cmd24 + 8u, flags);
+		wr_le64(cmd24 + 16u, src_iova);
+		rc = ipa_submit_imm_cmd(k_tbl_cmds[i].opcode, cmd24, sizeof(cmd24));
+		if (rc != 0) {
+			return rc;
+		}
+	}
+
+	/* 3. Disable per-endpoint filter caches (PROD filtered EPs < 16 only) & router caches (route 0..18) */
+	for (uint32_t i = 0; i < 7u; i++) {
+		uint32_t ep = k_ipa_ep_specs[i].ep_id;
+		if (k_ipa_ep_specs[i].filter_support != 0u && ep < 16u) {
+			ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_FILTER_CACHE(ep), 0u);
+		}
+	}
+	for (uint32_t r = 0; r < HAKIOS_IPA_TOTAL_ROUTE_COUNT; r++) {
+		ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_ROUTER_CACHE(r), 0u);
+	}
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_FILT_ROUT_CACHE_FLUSH, (1u << 0) | (1u << 4));
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_FILT_ROUT_CACHE_FLUSH, 0u);
+	return 0;
+}
+
+static void
+ipa_configure_global_regs(void)
+{
+	/* Disable all IPA interrupts and clear stale status (IRQ_SUSPEND has 2 banks: n=0..1) */
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_IRQ_EN, 0u);
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_IRQ_CLR, 0xFFFFFFFFu);
+	for (uint32_t n = 0; n < 2u; n++) {
+		ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_IRQ_SUSPEND_EN(n), 0u);
+		ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_IRQ_SUSPEND_CLR(n), 0xFFFFFFFFu);
+	}
+
+	/* COMP_CFG (0x0048): set GSI_MULTI_INORDER_RD/WR_DIS (BIT7|BIT8); skip CLKON_CFG on IPA >= v4.5 */
+	uint32_t comp_cfg = ipa_rd32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_COMP_CFG);
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_COMP_CFG, comp_cfg | 0x180u);
+
+	/* SM8750 QSB limits (RMW preserving [31:16]): WRITES[7:0]=0x8C, READS[7:0]=0x00 */
+	uint32_t qsb_w = ipa_rd32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_QSB_MAX_WRITES);
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_QSB_MAX_WRITES, (qsb_w & ~0xFFu) | 0x8Cu);
+	uint32_t qsb_r = ipa_rd32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_QSB_MAX_READS);
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_QSB_MAX_READS, qsb_r & ~0xFFu);
+
+	/* Default exception/fragment route -> AP_LAN_RX (EP 17 on SM8750) */
+	uint32_t route = (uint32_t)HAKIOS_IPA_EP_AP_LAN_RX |
+	    ((uint32_t)HAKIOS_IPA_EP_AP_LAN_RX << 8);
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ROUTE, route);
+
+	/*
+	 * IPA v5.5 QTIME_TIMESTAMP_CFG (0x04AC):
+	 *   DPL bits were removed in v5.5! Program ONLY TAG_TIMESTAMP_LSB[12:8]=14 and NAT_TIMESTAMP_LSB[20:16]=24.
+	 */
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_QTIME_TIMESTAMP_CFG,
+	    (14u << 8) | (24u << 16));
+
+	/* IPA v5.0+ 4-channel pulse granularity: 0=100us(3), 1=1ms(4), 2=10ms(5), 3=10ms(5) */
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_TIMERS_PULSE_GRAN_CFG,
+	    (3u << 0) | (4u << 3) | (5u << 6) | (5u << 9));
+	/* 19.2 MHz XO / 192 -> 100 kHz base pulse (DIV_VALUE = 191, DIV_ENABLE = bit 31) */
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_TIMERS_XO_CLK_DIV_CFG,
+	    191u | (1u << 31));
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_IDLE_INDICATION_CFG, 256u);
+
+	/* Program all 5 source resource types x 8 groups */
+	for (uint32_t t = 0; t < 5u; t++) {
+		uint32_t v01 = ((uint32_t)k_src_rsrc[t][0].lo) | ((uint32_t)k_src_rsrc[t][0].hi << 8) |
+		    ((uint32_t)k_src_rsrc[t][1].lo << 16) | ((uint32_t)k_src_rsrc[t][1].hi << 24);
+		uint32_t v23 = ((uint32_t)k_src_rsrc[t][2].lo) | ((uint32_t)k_src_rsrc[t][2].hi << 8) |
+		    ((uint32_t)k_src_rsrc[t][3].lo << 16) | ((uint32_t)k_src_rsrc[t][3].hi << 24);
+		uint32_t v45 = ((uint32_t)k_src_rsrc[t][4].lo) | ((uint32_t)k_src_rsrc[t][4].hi << 8) |
+		    ((uint32_t)k_src_rsrc[t][5].lo << 16) | ((uint32_t)k_src_rsrc[t][5].hi << 24);
+		uint32_t v67 = ((uint32_t)k_src_rsrc[t][6].lo) | ((uint32_t)k_src_rsrc[t][6].hi << 8) |
+		    ((uint32_t)k_src_rsrc[t][7].lo << 16) | ((uint32_t)k_src_rsrc[t][7].hi << 24);
+		ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_SRC_RSRC_GRP_01(t), v01);
+		ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_SRC_RSRC_GRP_23(t), v23);
+		ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_SRC_RSRC_GRP_45(t), v45);
+		ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_SRC_RSRC_GRP_67(t), v67);
+	}
+
+	/* Program all 3 destination resource types x 8 groups */
+	for (uint32_t t = 0; t < 3u; t++) {
+		uint32_t v01 = ((uint32_t)k_dst_rsrc[t][0].lo) | ((uint32_t)k_dst_rsrc[t][0].hi << 8) |
+		    ((uint32_t)k_dst_rsrc[t][1].lo << 16) | ((uint32_t)k_dst_rsrc[t][1].hi << 24);
+		uint32_t v23 = ((uint32_t)k_dst_rsrc[t][2].lo) | ((uint32_t)k_dst_rsrc[t][2].hi << 8) |
+		    ((uint32_t)k_dst_rsrc[t][3].lo << 16) | ((uint32_t)k_dst_rsrc[t][3].hi << 24);
+		uint32_t v45 = ((uint32_t)k_dst_rsrc[t][4].lo) | ((uint32_t)k_dst_rsrc[t][4].hi << 8) |
+		    ((uint32_t)k_dst_rsrc[t][5].lo << 16) | ((uint32_t)k_dst_rsrc[t][5].hi << 24);
+		uint32_t v67 = ((uint32_t)k_dst_rsrc[t][6].lo) | ((uint32_t)k_dst_rsrc[t][6].hi << 8) |
+		    ((uint32_t)k_dst_rsrc[t][7].lo << 16) | ((uint32_t)k_dst_rsrc[t][7].hi << 24);
+		ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_DST_RSRC_GRP_01(t), v01);
+		ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_DST_RSRC_GRP_23(t), v23);
+		ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_DST_RSRC_GRP_45(t), v45);
+		ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_DST_RSRC_GRP_67(t), v67);
+	}
+}
+
+static void
+ipa_configure_cmd_and_lan_endpoints(void)
+{
+	/* AP_COMMAND_TX (EP 14): DMA mode targeting AP_LAN_RX (EP 17 on SM8750) */
+	uint32_t ep_cmd = HAKIOS_IPA_EP_AP_CMD_TX;
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_CFG(ep_cmd), 0u);
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_NAT(ep_cmd), 0u);
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_HDR(ep_cmd), 0u);
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_HDR_EXT(ep_cmd), 0u);
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_MODE(ep_cmd),
+	    3u | ((uint32_t)HAKIOS_IPA_EP_AP_LAN_RX << 4));
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_AGGR(ep_cmd), 0u);
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_RSRC_GRP(ep_cmd), 0u);
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_SEQ(ep_cmd), 0x00u);
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_STATUS(ep_cmd), 0u);
+
+	/* AP_LAN_RX (EP 17 on SM8750): exception/status pipe, 4B pad align, 500 us aggr */
+	uint32_t ep_lan = HAKIOS_IPA_EP_AP_LAN_RX;
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_CFG(ep_lan), 0u);
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_HDR(ep_lan), 0u);
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_HDR_EXT(ep_lan), (2u << 10));
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_AGGR(ep_lan),
+	    1u | (4u << 2) | (6u << 5) | (5u << 12));
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_HOLB_EN(ep_lan), 1u);
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_HOLB_TMR(ep_lan), (2u << 8));
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_RSRC_GRP(ep_lan), 0u);
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_STATUS(ep_lan), 1u);
+}
+
+static void
+ipa_update_wan_qmap_regs(void)
+{
+	bool is_v5 = (g_ipa.qmap_mode == HAKIOS_QMAP_MODE_V5);
+	bool ul_has_cs_hdr = is_v5 || (g_ipa.qmap_mode == HAKIOS_QMAP_MODE_V4 && g_ipa.ul_csum);
+	bool dl_has_cs_offload = is_v5 || (g_ipa.qmap_mode == HAKIOS_QMAP_MODE_V4 && g_ipa.dl_csum);
+	uint32_t ul_hdr_len = ul_has_cs_hdr ? 8u : 4u;
+	uint32_t dl_hdr_len = is_v5 ? 8u : 4u;
+
+	/*
+	 * IPA v5.5 QMAPv5 (8B header = 4B base + 4B inline csum ext header):
+	 *   - AP_MODEM_TX (EP 2): CS_OFFLOAD_EN=INLINE(1) | CS_METADATA_HDR_OFFSET=1 (+4B) = 0x0A
+	 *     (when software sets out[5]=0x00, HW preserves XNU software L4 checksums untouched)
+	 *   - AP_MODEM_RX (EP 24): CS_OFFLOAD_EN=INLINE(1) = 0x02
+	 * QMAPv1 (4B header): CS_OFFLOAD_EN=NONE(0).
+	 */
+	uint32_t ep_tx = HAKIOS_IPA_EP_AP_MODEM_TX;
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_CFG(ep_tx),
+	    ul_has_cs_hdr ? ((1u << 1) | (1u << 3)) : 0u);
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_HDR(ep_tx),
+	    (ul_hdr_len & 0x3Fu) | (1u << 6) | (1u << 19) | (2u << 20));
+
+	uint32_t ep_rx = HAKIOS_IPA_EP_AP_MODEM_RX;
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_CFG(ep_rx),
+	    dl_has_cs_offload ? (1u << 1) : 0u);
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_HDR(ep_rx),
+	    (dl_hdr_len & 0x3Fu) | (1u << 6) | (1u << 7) | (1u << 19) | (2u << 20));
+}
+
+static void
+ipa_configure_wan_endpoints(void)
+{
+	/* AP_MODEM_TX (EP 2) & AP_MODEM_RX (EP 24): QMAP header length & checksum offload */
+	ipa_update_wan_qmap_regs();
+
+	/* AP_MODEM_TX (EP 2): WAN uplink (HDR_TOTAL_LEN_OR_PAD=0 for QMAP pad field) */
+	uint32_t ep_tx = HAKIOS_IPA_EP_AP_MODEM_TX;
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_NAT(ep_tx), 0u);
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_HDR_EXT(ep_tx),
+	    (1u << 0) | (1u << 1) | (1u << 3));
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_HDR_META(ep_tx), 0x00FF0000u);
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_MODE(ep_tx), 0u);
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_AGGR(ep_tx), 0u);
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_RSRC_GRP(ep_tx), 0u);
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_SEQ(ep_tx), 0x04u);
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_STATUS(ep_tx),
+	    1u | ((uint32_t)HAKIOS_IPA_EP_MODEM_AP_RX << 1));
+
+	/* AP_MODEM_RX (EP 24 on SM8750): WAN downlink, BE metadata_mask=0xFF000000, IPA_GENERIC aggr */
+	uint32_t ep_rx = HAKIOS_IPA_EP_AP_MODEM_RX;
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_HDR_EXT(ep_rx),
+	    (1u << 0) | (1u << 1) | (1u << 3) | (2u << 10));
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_HDR_META(ep_rx), 0xFF000000u);
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_AGGR(ep_rx),
+	    1u | (4u << 2) | (6u << 5) | (5u << 12) | (1u << 23));
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_HOLB_EN(ep_rx), 1u);
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_HOLB_TMR(ep_rx), (2u << 8));
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_RSRC_GRP(ep_rx), 1u);
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_STATUS(ep_rx), 0u);
+}
+
+static int
+ipa_post_rx_pool(enum ipa_ap_chan_idx ch_idx, struct ipa_dma_mem *pool, uint32_t slots)
+{
+	struct ipa_gsi_chan *c = &g_ipa.chans[ch_idx];
+
+	for (uint32_t i = 0; i < slots; i++) {
+		uint32_t iova = pool->iova + i * HAKIOS_IPA_RX_BUF_SIZE;
+		int rc = gsi_post_tre(c, iova, (uint16_t)HAKIOS_IPA_RX_BUF_SIZE,
+		    HAKIOS_GSI_TRE_TYPE_XFER, HAKIOS_GSI_TRE_FLAG_IEOT, i + 1u == slots);
+		if (rc != 0) {
+			return rc;
+		}
+	}
+	return 0;
+}
+
+static int
+ipa_start_wan_channels(void)
+{
+	if (g_ipa.wan_chans_up) {
+		return 0;
+	}
+	int rc = ipa_dma_alloc_mapped(&g_ipa.modem_rx_pool,
+	    IPA_MODEM_RX_SLOTS * HAKIOS_IPA_RX_BUF_SIZE, IPA_SMMU_PAGE_BYTES);
+	if (rc != 0) {
+		return rc;
+	}
+	rc = ipa_dma_alloc_mapped(&g_ipa.modem_tx_pool,
+	    IPA_MODEM_TX_SLOTS * HAKIOS_IPA_TX_BUF_SIZE, IPA_SMMU_PAGE_BYTES);
+	if (rc != 0) {
+		ipa_dma_free_mapped(&g_ipa.modem_rx_pool);
+		return rc;
+	}
+	memset(g_ipa.tx_slot_busy, 0, sizeof(g_ipa.tx_slot_busy));
+	g_ipa.tx_slot_cursor = 0u;
+
+	rc = gsi_alloc_channel(IPA_CHAN_MODEM_TX);
+	if (rc != 0) {
+		goto err_cleanup;
+	}
+	rc = gsi_alloc_channel(IPA_CHAN_MODEM_RX);
+	if (rc != 0) {
+		goto err_cleanup;
+	}
+	ipa_configure_wan_endpoints();
+
+	rc = gsi_start_channel(IPA_CHAN_MODEM_RX);
+	if (rc != 0) {
+		goto err_cleanup;
+	}
+	rc = ipa_post_rx_pool(IPA_CHAN_MODEM_RX, &g_ipa.modem_rx_pool, IPA_MODEM_RX_SLOTS);
+	if (rc != 0) {
+		goto err_cleanup;
+	}
+	rc = gsi_start_channel(IPA_CHAN_MODEM_TX);
+	if (rc != 0) {
+		goto err_cleanup;
+	}
+	ipa_rx_lock();
+	ipa_tx_lock();
+	g_ipa.tx_quiescing = false;
+	g_ipa.wan_chans_up = true;
+	uint32_t qm = (uint32_t)g_ipa.qmap_mode;
+	uint32_t ucs = g_ipa.ul_csum ? 1u : 0u;
+	uint32_t dcs = g_ipa.dl_csum ? 1u : 0u;
+	ipa_tx_unlock();
+	ipa_rx_unlock();
+	char wbuf[128];
+	(void)snprintf(wbuf, sizeof(wbuf),
+	    "wan_chans start OK (EP2/Ch11 TX, EP24/Ch1 RX, qmap=v%u ul_cs=%u dl_cs=%u)",
+	    qm, ucs, dcs);
+	ipa_log(wbuf);
+	return 0;
+
+err_cleanup:
+	(void)gsi_stop_and_reset_channel(IPA_CHAN_MODEM_TX, true);
+	(void)gsi_stop_and_reset_channel(IPA_CHAN_MODEM_RX, true);
+	ipa_dma_free_mapped(&g_ipa.modem_tx_pool);
+	ipa_dma_free_mapped(&g_ipa.modem_rx_pool);
+	{
+		char ebuf[96];
+		(void)snprintf(ebuf, sizeof(ebuf), "wan_chans start FAIL rc=%d", rc);
+		ipa_log(ebuf);
+	}
+	return rc;
+}
+
+/* ---- QMAP v1 / v4 / v5 Encapsulation, Decapsulation & Flow Control -------------------------- */
+
+static uint8_t
+qmap_ip_version(const uint8_t *pkt, size_t len)
+{
+	if (pkt == NULL || len < 20u) {
+		return 0u;
+	}
+	uint8_t ver = (uint8_t)(pkt[0] >> 4);
+	if (ver == 4u && len >= 20u) {
+		uint8_t ihl = (uint8_t)((pkt[0] & 0x0Fu) * 4u);
+		if (ihl >= 20u && (size_t)ihl <= len) {
+			return 4u;
+		}
+	} else if (ver == 6u && len >= 40u) {
+		return 6u;
+	}
+	return 0u;
+}
+
+int
+hakios_qmap_encap(enum hakios_qmap_mode mode, bool ul_csum, uint8_t mux_id,
+    const uint8_t *ip_pkt, size_t ip_len, uint8_t *out, size_t out_cap, size_t *out_len)
+{
+	if (out == NULL || out_len == NULL || ip_pkt == NULL ||
+	    mux_id < HAKIOS_IPA_MUX_MIN || mux_id > HAKIOS_IPA_MUX_MAX) {
+		return EINVAL;
+	}
+	uint8_t ip_ver = qmap_ip_version(ip_pkt, ip_len);
+	if (ip_ver == 0u || ip_len > 0xFF00u) {
+		return EINVAL;
+	}
+
+	uint8_t pad = (uint8_t)((4u - (ip_len & 3u)) & 3u);
+	size_t hdr_len = 4u;
+	if (mode == HAKIOS_QMAP_MODE_V5 || (mode == HAKIOS_QMAP_MODE_V4 && ul_csum)) {
+		hdr_len = 8u;
+	}
+	size_t total = hdr_len + ip_len + pad;
+	if (total > out_cap || ip_len + pad > 0xFFFFu) {
+		return ENOBUFS;
+	}
+
+	/* Base 4-byte QMAP header */
+	out[0] = (uint8_t)(pad & HAKIOS_QMAP_FLAG_PAD_MASK);
+	if (mode == HAKIOS_QMAP_MODE_V5) {
+		out[0] |= HAKIOS_QMAP_FLAG_NEXT_HDR;
+	}
+	out[1] = mux_id;
+	wr_be16(out + 2u, (uint16_t)(ip_len + pad));
+
+	/* Optional 4-byte checksum offload header (v4 UL or v5 extension) */
+	if (mode == HAKIOS_QMAP_MODE_V5) {
+		out[4] = (uint8_t)(HAKIOS_QMAP_V5_TYPE_CSUM_OFFLOAD << 1);
+		out[5] = ul_csum ? HAKIOS_QMAP_V5_CSUM_VALID : 0u;
+		out[6] = 0u;
+		out[7] = 0u;
+	} else if (mode == HAKIOS_QMAP_MODE_V4 && ul_csum) {
+		uint16_t start_off = 0u;
+		uint16_t csum_info = 0u;
+		uint8_t l4_proto = 0u;
+		if (ip_ver == 4u) {
+			start_off = (uint16_t)((ip_pkt[0] & 0x0Fu) * 4u);
+			l4_proto = ip_pkt[9];
+		} else {
+			start_off = 40u;
+			l4_proto = ip_pkt[6];
+		}
+		if (l4_proto == 6u && (size_t)start_off + 20u <= ip_len) {
+			csum_info = HAKIOS_QMAP_V4_UL_ENABLED | 16u;
+		} else if (l4_proto == 17u && (size_t)start_off + 8u <= ip_len) {
+			csum_info = HAKIOS_QMAP_V4_UL_ENABLED | HAKIOS_QMAP_V4_UL_UDP | 6u;
+		}
+		wr_be16(out + 4u, start_off);
+		wr_be16(out + 6u, csum_info);
+	}
+
+	memcpy(out + hdr_len, ip_pkt, ip_len);
+	if (pad > 0u) {
+		memset(out + hdr_len + ip_len, 0, pad);
+	}
+	*out_len = total;
+	return 0;
+}
+
+int
+hakios_qmap_decap(enum hakios_qmap_mode mode, bool dl_csum,
+    const uint8_t *buf, size_t len, hakios_ipa_rx_fn rx_cb, void *rx_ctx,
+    uint32_t *ctrl_frames_out, uint32_t *drop_out)
+{
+	if (buf == NULL || len == 0u) {
+		return EINVAL;
+	}
+	size_t off = 0u;
+	int delivered = 0;
+
+	while (off < len) {
+		if (len - off < 4u) {
+			if (drop_out != NULL) {
+				(*drop_out)++;
+			}
+			break;
+		}
+		uint8_t flags = buf[off + 0u];
+		uint8_t mux_id = buf[off + 1u];
+		uint16_t pkt_len = rd_be16(buf + off + 2u);
+		bool is_cmd = (flags & HAKIOS_QMAP_FLAG_CMD) != 0u;
+		bool next_hdr = (flags & HAKIOS_QMAP_FLAG_NEXT_HDR) != 0u;
+		uint8_t pad = flags & HAKIOS_QMAP_FLAG_PAD_MASK;
+		off += 4u;
+
+		/* Parse optional QMAPv5 chained 4-byte extension headers */
+		bool csum_valid = false;
+		if (next_hdr) {
+			uint32_t ext_guard = 0u;
+			for (;;) {
+				if (len - off < 4u || ext_guard >= 8u) {
+					if (drop_out != NULL) {
+						(*drop_out)++;
+					}
+					return delivered;
+				}
+				uint8_t hdr_info = buf[off + 0u];
+				uint8_t csum_info = buf[off + 1u];
+				uint8_t hdr_type = (uint8_t)((hdr_info >> 1) & 0x7Fu);
+				if (hdr_type == HAKIOS_QMAP_V5_TYPE_CSUM_OFFLOAD &&
+				    (csum_info & HAKIOS_QMAP_V5_CSUM_VALID) != 0u) {
+					csum_valid = true;
+				}
+				off += 4u;
+				ext_guard++;
+				if ((hdr_info & HAKIOS_QMAP_V5_HDR_NEXT) == 0u) {
+					break;
+				}
+			}
+		}
+
+		if (pkt_len == 0u || (size_t)pkt_len > len - off) {
+			if (drop_out != NULL) {
+				(*drop_out)++;
+			}
+			break;
+		}
+		const uint8_t *payload = buf + off;
+		size_t frame_len = (size_t)pkt_len;
+		off += frame_len;
+
+		if (is_cmd) {
+			if (ctrl_frames_out != NULL) {
+				(*ctrl_frames_out)++;
+			}
+			continue;
+		}
+
+		/* Optional QMAPv4 8-byte downlink checksum trailer (appended after payload+pad) */
+		if (mode == HAKIOS_QMAP_MODE_V4 && dl_csum) {
+			if (frame_len <= 8u) {
+				if (drop_out != NULL) {
+					(*drop_out)++;
+				}
+				continue;
+			}
+			const uint8_t *tr = payload + frame_len - 8u;
+			if ((tr[1] & HAKIOS_QMAP_V4_DL_VALID) != 0u) {
+				csum_valid = true;
+			}
+			frame_len -= 8u;
+		}
+
+		if ((size_t)pad >= frame_len) {
+			if (drop_out != NULL) {
+				(*drop_out)++;
+			}
+			continue;
+		}
+		size_t ip_len = frame_len - (size_t)pad;
+		uint8_t ip_ver = qmap_ip_version(payload, ip_len);
+		if (ip_ver == 0u || mux_id < HAKIOS_IPA_MUX_MIN || mux_id > HAKIOS_IPA_MUX_MAX) {
+			if (drop_out != NULL) {
+				(*drop_out)++;
+			}
+			continue;
+		}
+		if (rx_cb != NULL) {
+			rx_cb(rx_ctx, mux_id, ip_ver, payload, ip_len, csum_valid);
+		}
+		delivered++;
+	}
+	return delivered;
+}
+
+/* Requires g_ipa_tx_lock held */
+static int
+ipa_send_raw_qmap_frame_locked(const uint8_t *frame, size_t frame_len)
+{
+	struct ipa_gsi_chan *tx = &g_ipa.chans[IPA_CHAN_MODEM_TX];
+
+	if (!g_ipa.initialized || g_ipa.tx_quiescing || !g_ipa.wan_chans_up ||
+	    !tx->started || g_ipa.modem_tx_pool.va == NULL ||
+	    frame == NULL || frame_len == 0u || frame_len > HAKIOS_IPA_TX_BUF_SIZE) {
+		return EINVAL;
+	}
+	int slot = -1;
+	for (uint32_t i = 0; i < IPA_MODEM_TX_SLOTS; i++) {
+		uint32_t idx = (g_ipa.tx_slot_cursor + i) % IPA_MODEM_TX_SLOTS;
+		if (!g_ipa.tx_slot_busy[idx]) {
+			slot = (int)idx;
+			g_ipa.tx_slot_cursor = (uint16_t)((idx + 1u) % IPA_MODEM_TX_SLOTS);
+			break;
+		}
+	}
+	if (slot < 0) {
+		return ENOBUFS;
+	}
+	uint8_t *dst = (uint8_t *)g_ipa.modem_tx_pool.va + (size_t)slot * HAKIOS_IPA_TX_BUF_SIZE;
+	uint32_t iova = g_ipa.modem_tx_pool.iova + (uint32_t)slot * HAKIOS_IPA_TX_BUF_SIZE;
+	memcpy(dst, frame, frame_len);
+	ipa_dma_sync(dst, frame_len, true);
+
+	int rc = gsi_post_tre(tx, iova, (uint16_t)frame_len,
+	    HAKIOS_GSI_TRE_TYPE_XFER, HAKIOS_GSI_TRE_FLAG_IEOT, true);
+	if (rc != 0) {
+		return rc;
+	}
+	g_ipa.tx_slot_busy[slot] = 1u;
+	return 0;
+}
+
+/* Requires g_ipa_rx_lock held (acquires g_ipa_tx_lock strictly after g_ipa_rx_lock) */
+static void
+ipa_handle_qmap_ctrl_replies(const uint8_t *buf, size_t len)
+{
+	size_t off = 0u;
+
+	while (off + 4u <= len) {
+		uint8_t flags = buf[off + 0u];
+		uint8_t mux_id = buf[off + 1u];
+		uint16_t pkt_len = rd_be16(buf + off + 2u);
+		size_t hdr_skip = 4u;
+		bool ext_ok = true;
+		if ((flags & HAKIOS_QMAP_FLAG_NEXT_HDR) != 0u) {
+			uint32_t ext_guard = 0u;
+			bool more = true;
+			while (more) {
+				if (len - off < hdr_skip + 4u || ext_guard >= 8u) {
+					ext_ok = false;
+					break;
+				}
+				uint8_t hi = buf[off + hdr_skip];
+				hdr_skip += 4u;
+				ext_guard++;
+				more = ((hi & HAKIOS_QMAP_V5_HDR_NEXT) != 0u);
+			}
+		}
+		if (!ext_ok || pkt_len == 0u || (size_t)pkt_len > len - off - hdr_skip) {
+			break;
+		}
+		if ((flags & HAKIOS_QMAP_FLAG_CMD) != 0u && pkt_len >= 8u &&
+		    4u + (size_t)pkt_len <= sizeof(g_ipa.ctrl_tx_scratch)) {
+			const uint8_t *cmd = buf + off + hdr_skip;
+			uint8_t cmd_name = cmd[0];
+			uint8_t cmd_type = cmd[1] & 0x03u;
+			if (cmd_type == HAKIOS_QMAP_CMD_TYPE_REQ) {
+				uint8_t ack_type = (cmd_name == HAKIOS_QMAP_CMD_FLOW_DISABLE ||
+				    cmd_name == HAKIOS_QMAP_CMD_FLOW_ENABLE)
+				    ? HAKIOS_QMAP_CMD_TYPE_ACK : HAKIOS_QMAP_CMD_TYPE_UNSUPPORTED;
+				ipa_tx_lock();
+				g_ipa.ctrl_tx_scratch[0] = HAKIOS_QMAP_FLAG_CMD;
+				g_ipa.ctrl_tx_scratch[1] = mux_id;
+				wr_be16(g_ipa.ctrl_tx_scratch + 2u, pkt_len);
+				memcpy(g_ipa.ctrl_tx_scratch + 4u, cmd, pkt_len);
+				g_ipa.ctrl_tx_scratch[5] = (uint8_t)((cmd[1] & 0xFCu) | ack_type);
+				if (ipa_send_raw_qmap_frame_locked(g_ipa.ctrl_tx_scratch, 4u + (size_t)pkt_len) == 0) {
+					g_ipa.stats.qmap_ctrl_ack_tx++;
+				}
+				ipa_tx_unlock();
+			}
+		}
+		off += hdr_skip + pkt_len;
+	}
+}
+
+/* ---- QMI IPA (svc = 49) Wire Protocol & Handshake Engine ------------------------------------ */
+
+static size_t
+qmi_append_tlv(uint8_t *dst, size_t cap, size_t pos, uint8_t type, const void *val, uint16_t vlen)
+{
+	if (pos + 3u + (size_t)vlen > cap) {
+		return pos;
+	}
+	dst[pos + 0u] = type;
+	wr_le16(dst + pos + 1u, vlen);
+	if (vlen > 0u && val != NULL) {
+		memcpy(dst + pos + 3u, val, vlen);
+	}
+	return pos + 3u + (size_t)vlen;
+}
+
+static size_t
+qmi_append_u8(uint8_t *dst, size_t cap, size_t pos, uint8_t type, uint8_t v)
+{
+	return qmi_append_tlv(dst, cap, pos, type, &v, 1u);
+}
+
+static size_t
+qmi_append_u32(uint8_t *dst, size_t cap, size_t pos, uint8_t type, uint32_t v)
+{
+	uint8_t tmp[4];
+	wr_le32(tmp, v);
+	return qmi_append_tlv(dst, cap, pos, type, tmp, 4u);
+}
+
+static size_t
+qmi_append_pair(uint8_t *dst, size_t cap, size_t pos, uint8_t type, uint32_t a, uint32_t b)
+{
+	uint8_t tmp[8];
+	wr_le32(tmp + 0u, a);
+	wr_le32(tmp + 4u, b);
+	return qmi_append_tlv(dst, cap, pos, type, tmp, 8u);
+}
+
+static size_t
+qmi_append_fnr_stats(uint8_t *dst, size_t cap, size_t pos, uint8_t type,
+    uint32_t start_addr, uint32_t size, uint8_t start_idx, uint8_t end_idx)
+{
+	uint8_t tmp[10];
+	wr_le32(tmp + 0u, start_addr);
+	wr_le32(tmp + 4u, size);
+	tmp[8] = start_idx;
+	tmp[9] = end_idx;
+	return qmi_append_tlv(dst, cap, pos, type, tmp, 10u);
+}
+
+static size_t
+qmi_append_rsp_result(uint8_t *dst, size_t cap, size_t pos, uint16_t result, uint16_t error)
+{
+	uint8_t tmp[4];
+	wr_le16(tmp + 0u, result);
+	wr_le16(tmp + 2u, error);
+	return qmi_append_tlv(dst, cap, pos, 0x02u, tmp, 4u);
+}
+
+static void
+ipa_try_finish_handshake(void)
+{
+	if (!g_ipa.modem_init_acked) {
+		return;
+	}
+	if (g_ipa.modem_init_pending && !g_ipa.modem_drv_complete) {
+		return;
+	}
+	if (!g_ipa.wan_chans_up) {
+		if (ipa_start_wan_channels() != 0) {
+			return;
+		}
+	}
+	if (g_ipa.modem_ind_subscribed && !g_ipa.init_complete_ind_sent && g_ipa.ops.qmi_send != NULL) {
+		uint8_t body[16];
+		size_t blen = qmi_append_rsp_result(body, sizeof(body), 0u, 0u, 0u);
+		uint16_t txn = ++g_ipa.qmi_txn_seq;
+		int irc = g_ipa.ops.qmi_send(g_ipa.ops_ctx, g_ipa.modem_ind_node, g_ipa.modem_ind_port,
+		    HAKIOS_QMI_CTRL_IND, txn, HAKIOS_QMI_IPA_MSG_INIT_COMPLETE_IND, body, blen);
+		if (irc == 0) {
+			g_ipa.init_complete_ind_sent = true;
+			g_ipa.stats.qmi_init_ind_tx++;
+		}
+		char lbuf[128];
+		(void)snprintf(lbuf, sizeof(lbuf),
+		    "qmi tx 0x0022 INIT_COMPLETE_IND -> %u:%u rc=%d",
+		    g_ipa.modem_ind_node, g_ipa.modem_ind_port, irc);
+		ipa_log(lbuf);
+	}
+	bool became_ready = false;
+	ipa_rx_lock();
+	ipa_tx_lock();
+	if (g_ipa.state != HAKIOS_IPA_STATE_DATA_READY) {
+		g_ipa.state = HAKIOS_IPA_STATE_DATA_READY;
+		became_ready = true;
+	}
+	ipa_tx_unlock();
+	ipa_rx_unlock();
+	if (became_ready) {
+		char lbuf[96];
+		(void)snprintf(lbuf, sizeof(lbuf),
+		    "state -> DATA_READY (uc=%u ind_sent=%u)",
+		    g_ipa.uc_ready ? 1u : 0u, g_ipa.init_complete_ind_sent ? 1u : 0u);
+		ipa_log(lbuf);
+	}
+}
+
+static void
+ipa_try_send_init_modem_driver(void)
+{
+	/*
+	 * SM8750 loads ipa_fws from AP via PAS 15 (modem_init=false): MPSS does NOT assert
+	 * SMP2P "ipa" bit 1 (ipa-setup-ready). Send 0x0021 as soon as HW is up and MPSS QMI
+	 * IPA server (svc=49 inst=2) arrives.
+	 */
+	if (g_ipa.state != HAKIOS_IPA_STATE_HW_UP ||
+	    !g_ipa.mpss_qmi_online || g_ipa.modem_init_sent || g_ipa.ops.qmi_send == NULL) {
+		return;
+	}
+	uint32_t b = g_ipa.sram_baddr;
+	uint32_t rt_hi = HAKIOS_IPA_MODEM_ROUTE_COUNT - 1u;
+	uint8_t skip_uc = g_ipa.uc_ready ? 1u : 0u;
+	uint8_t body[IPA_QMI_MAX_BODY];
+	size_t pos = 0u;
+
+	pos = qmi_append_u32(body, sizeof(body), pos, 0x10u, HAKIOS_QMI_IPA_PLATFORM_ANDROID);
+	pos = qmi_append_pair(body, sizeof(body), pos, 0x11u,
+	    b + k_sram_regions[SRAM_MODEM_HEADER].offset,
+	    b + k_sram_regions[SRAM_MODEM_HEADER].offset + k_sram_regions[SRAM_MODEM_HEADER].size - 1u);
+	pos = qmi_append_pair(body, sizeof(body), pos, 0x12u,
+	    b + k_sram_regions[SRAM_V4_ROUTE].offset, rt_hi);
+	pos = qmi_append_pair(body, sizeof(body), pos, 0x13u,
+	    b + k_sram_regions[SRAM_V6_ROUTE].offset, rt_hi);
+	pos = qmi_append_u32(body, sizeof(body), pos, 0x14u,
+	    b + k_sram_regions[SRAM_V4_FILTER].offset);
+	pos = qmi_append_u32(body, sizeof(body), pos, 0x15u,
+	    b + k_sram_regions[SRAM_V6_FILTER].offset);
+	pos = qmi_append_pair(body, sizeof(body), pos, 0x16u,
+	    b + k_sram_regions[SRAM_MODEM].offset, k_sram_regions[SRAM_MODEM].size);
+	pos = qmi_append_u32(body, sizeof(body), pos, 0x17u, HAKIOS_IPA_EP_AP_MODEM_RX);
+	pos = qmi_append_u8(body, sizeof(body), pos, 0x18u, skip_uc);
+	pos = qmi_append_pair(body, sizeof(body), pos, 0x19u,
+	    b + k_sram_regions[SRAM_MODEM_PROC_CTX].offset,
+	    b + k_sram_regions[SRAM_MODEM_PROC_CTX].offset + k_sram_regions[SRAM_MODEM_PROC_CTX].size - 1u);
+	pos = qmi_append_pair(body, sizeof(body), pos, 0x1Bu,
+	    b + k_sram_regions[SRAM_V4_ROUTE_HASHED].offset, rt_hi);
+	pos = qmi_append_pair(body, sizeof(body), pos, 0x1Cu,
+	    b + k_sram_regions[SRAM_V6_ROUTE_HASHED].offset, rt_hi);
+	pos = qmi_append_u32(body, sizeof(body), pos, 0x1Du,
+	    b + k_sram_regions[SRAM_V4_FILTER_HASHED].offset);
+	pos = qmi_append_u32(body, sizeof(body), pos, 0x1Eu,
+	    b + k_sram_regions[SRAM_V6_FILTER_HASHED].offset);
+	pos = qmi_append_u32(body, sizeof(body), pos, 0x1Fu,
+	    b + k_sram_regions[SRAM_STATS_QUOTA_MODEM].offset);
+	pos = qmi_append_u32(body, sizeof(body), pos, 0x20u,
+	    k_sram_regions[SRAM_STATS_QUOTA_MODEM].size);
+	pos = qmi_append_u32(body, sizeof(body), pos, 0x21u,
+	    b + k_sram_regions[SRAM_STATS_DROP].offset);
+	pos = qmi_append_u32(body, sizeof(body), pos, 0x22u,
+	    k_sram_regions[SRAM_STATS_DROP].size);
+	pos = qmi_append_fnr_stats(body, sizeof(body), pos, 0x23u,
+	    b + k_sram_regions[SRAM_STATS_FILTER_ROUTE].offset,
+	    HAKIOS_IPA_Q6_FNR_STATS_SIZE,
+	    (uint8_t)HAKIOS_IPA_Q6_FNR_START_IDX,
+	    (uint8_t)HAKIOS_IPA_Q6_FNR_END_IDX);
+	pos = qmi_append_pair(body, sizeof(body), pos, 0x24u, 0u, HAKIOS_IPA_Q6_SMEM_SIZE);
+
+	uint16_t txn = ++g_ipa.qmi_txn_seq;
+	int qrc = g_ipa.ops.qmi_send(g_ipa.ops_ctx, g_ipa.mpss_qmi_node, g_ipa.mpss_qmi_port,
+	    HAKIOS_QMI_CTRL_REQ, txn, HAKIOS_QMI_IPA_MSG_INIT_MODEM_DRV, body, pos);
+	if (qrc == 0) {
+		g_ipa.modem_init_sent = true;
+		g_ipa.stats.qmi_init_req_tx++;
+		g_ipa.state = HAKIOS_IPA_STATE_HANDSHAKE_SENT;
+	}
+	char lbuf[160];
+	(void)snprintf(lbuf, sizeof(lbuf),
+	    "qmi tx 0x0021 INIT_MODEM_DRV -> %u:%u (len=%zu rt_hi=%u ctrl_ep=%u skip_uc=%u smem=0x%x rc=%d)",
+	    g_ipa.mpss_qmi_node, g_ipa.mpss_qmi_port, pos, rt_hi,
+	    (unsigned)HAKIOS_IPA_EP_AP_MODEM_RX, (unsigned)skip_uc,
+	    (unsigned)HAKIOS_IPA_Q6_SMEM_SIZE, qrc);
+	ipa_log(lbuf);
+}
+
+int
+hakios_ipa_on_qmi_msg(uint32_t src_node, uint32_t src_port, const uint8_t *msg, size_t len)
+{
+	if (!g_ipa.initialized || msg == NULL || len < 7u) {
+		return EINVAL;
+	}
+	uint8_t ctrl = msg[0];
+	uint16_t txn_id = rd_le16(msg + 1u);
+	uint16_t msg_id = rd_le16(msg + 3u);
+	uint16_t tlv_len = rd_le16(msg + 5u);
+	if (7u + (size_t)tlv_len > len) {
+		return EBADMSG;
+	}
+	const uint8_t *tlvs = msg + 7u;
+	char lbuf[160];
+
+	if (msg_id == HAKIOS_QMI_IPA_MSG_IND_REG && ctrl == HAKIOS_QMI_CTRL_REQ) {
+		size_t p = 0u;
+		while (p + 3u <= tlv_len) {
+			uint8_t t = tlvs[p];
+			uint16_t l = rd_le16(tlvs + p + 1u);
+			if (p + 3u + l > tlv_len) {
+				return EBADMSG;
+			}
+			if (t == 0x10u && l >= 1u && tlvs[p + 3u] != 0u) {
+				g_ipa.modem_ind_subscribed = true;
+				g_ipa.modem_ind_node = src_node;
+				g_ipa.modem_ind_port = src_port;
+			}
+			p += 3u + l;
+		}
+		g_ipa.stats.qmi_ind_reg_rx++;
+		(void)snprintf(lbuf, sizeof(lbuf),
+		    "qmi rx 0x0020 IND_REG from %u:%u (sub=%u)",
+		    src_node, src_port, g_ipa.modem_ind_subscribed ? 1u : 0u);
+		ipa_log(lbuf);
+		if (g_ipa.ops.qmi_send != NULL) {
+			uint8_t rsp[16];
+			size_t rlen = qmi_append_rsp_result(rsp, sizeof(rsp), 0u, 0u, 0u);
+			(void)g_ipa.ops.qmi_send(g_ipa.ops_ctx, src_node, src_port,
+			    HAKIOS_QMI_CTRL_RSP, txn_id, HAKIOS_QMI_IPA_MSG_IND_REG, rsp, rlen);
+		}
+		ipa_try_finish_handshake();
+		return 0;
+	}
+
+	if (msg_id == HAKIOS_QMI_IPA_MSG_INIT_MODEM_DRV && ctrl == HAKIOS_QMI_CTRL_RSP) {
+		bool have_rsp = false;
+		uint16_t res = 1u;
+		uint16_t err = 0u;
+		uint8_t pending = 0u;
+		uint32_t ctrl_ep = 0u;
+		uint32_t def_ep = 0u;
+		size_t p = 0u;
+		while (p + 3u <= tlv_len) {
+			uint8_t t = tlvs[p];
+			uint16_t l = rd_le16(tlvs + p + 1u);
+			if (p + 3u + l > tlv_len) {
+				return EBADMSG;
+			}
+			if (t == 0x02u && l >= 4u) {
+				have_rsp = true;
+				res = rd_le16(tlvs + p + 3u);
+				err = rd_le16(tlvs + p + 5u);
+			} else if (t == 0x10u && l >= 4u) {
+				ctrl_ep = rd_le32(tlvs + p + 3u);
+			} else if (t == 0x11u && l >= 4u) {
+				def_ep = rd_le32(tlvs + p + 3u);
+			} else if (t == 0x12u && l >= 1u) {
+				pending = tlvs[p + 3u];
+			}
+			p += 3u + l;
+		}
+		(void)snprintf(lbuf, sizeof(lbuf),
+		    "qmi rx 0x0021 RSP from %u:%u res=%u err=%u pending=%u ctrl_ep=%u def_ep=%u",
+		    src_node, src_port, (unsigned)res, (unsigned)err, (unsigned)pending,
+		    ctrl_ep, def_ep);
+		ipa_log(lbuf);
+		if (!have_rsp || res != 0u) {
+			return EIO;
+		}
+		g_ipa.stats.qmi_init_rsp_rx++;
+		g_ipa.modem_init_acked = true;
+		g_ipa.modem_init_pending = (pending != 0u);
+		ipa_try_finish_handshake();
+		return 0;
+	}
+
+	if (msg_id == HAKIOS_QMI_IPA_MSG_DRV_INIT_COMPLETE && ctrl == HAKIOS_QMI_CTRL_REQ) {
+		bool have_status = false;
+		uint8_t st = 0u;
+		size_t p = 0u;
+		while (p + 3u <= tlv_len) {
+			uint8_t t = tlvs[p];
+			uint16_t l = rd_le16(tlvs + p + 1u);
+			if (p + 3u + l > tlv_len) {
+				return EBADMSG;
+			}
+			if (t == 0x01u && l >= 1u) {
+				have_status = true;
+				st = tlvs[p + 3u];
+			}
+			p += 3u + l;
+		}
+		if (!have_status) {
+			return EBADMSG;
+		}
+		g_ipa.stats.qmi_drv_done_rx++;
+		(void)snprintf(lbuf, sizeof(lbuf),
+		    "qmi rx 0x0035 DRV_INIT_COMPLETE from %u:%u status=%u",
+		    src_node, src_port, (unsigned)st);
+		ipa_log(lbuf);
+		if (g_ipa.ops.qmi_send != NULL) {
+			uint8_t rsp[16];
+			size_t rlen = qmi_append_rsp_result(rsp, sizeof(rsp), 0u, 0u, 0u);
+			(void)g_ipa.ops.qmi_send(g_ipa.ops_ctx, src_node, src_port,
+			    HAKIOS_QMI_CTRL_RSP, txn_id, HAKIOS_QMI_IPA_MSG_DRV_INIT_COMPLETE, rsp, rlen);
+		}
+		if (st != 0u) {
+			g_ipa.modem_drv_complete = true;
+			ipa_try_finish_handshake();
+		}
+		return 0;
+	}
+
+	if (ctrl == HAKIOS_QMI_CTRL_REQ &&
+	    (msg_id == HAKIOS_QMI_IPA_MSG_INSTALL_FLTR ||
+	     msg_id == HAKIOS_QMI_IPA_MSG_FLTR_INSTALLED ||
+	     msg_id == HAKIOS_QMI_IPA_MSG_CONFIG)) {
+		(void)snprintf(lbuf, sizeof(lbuf),
+		    "qmi rx 0x%04x REQ from %u:%u (tlv_len=%u) -> ack OK",
+		    (unsigned)msg_id, src_node, src_port, (unsigned)tlv_len);
+		ipa_log(lbuf);
+		if (g_ipa.ops.qmi_send != NULL) {
+			uint8_t rsp[16];
+			size_t rlen = qmi_append_rsp_result(rsp, sizeof(rsp), 0u, 0u, 0u);
+			(void)g_ipa.ops.qmi_send(g_ipa.ops_ctx, src_node, src_port,
+			    HAKIOS_QMI_CTRL_RSP, txn_id, msg_id, rsp, rlen);
+		}
+		return 0;
+	}
+
+	(void)snprintf(lbuf, sizeof(lbuf),
+	    "qmi rx unhandled ctrl=0x%x msg=0x%04x from %u:%u (tlv_len=%u)",
+	    (unsigned)ctrl, (unsigned)msg_id, src_node, src_port, (unsigned)tlv_len);
+	ipa_log(lbuf);
+	return ENOTSUP;
+}
+
+/* ---- XNU BSD ifnet Raw-IP Cellular Interfaces (pdp_ip0..3) ---------------------------------- */
+
+static int ipa_data_send_locked(uint8_t mux_id, const uint8_t *pkt, size_t len);
+
+#ifndef HAKIOS_IPA_HOST_TEST
+
+static struct ipa_pdp_ctx *
+ipa_pdp_from_ifp(ifnet_t ifp)
+{
+	if (ifp == NULL) {
+		return NULL;
+	}
+	uint32_t unit = ifnet_unit(ifp);
+	if (unit >= HAKIOS_IPA_PDP_MAX) {
+		return NULL;
+	}
+	return &g_ipa.pdp[unit];
+}
+
+static errno_t
+ipa_pdp_demux(__unused ifnet_t interface, mbuf_t data,
+    __unused char *frame_header, protocol_family_t *protocol)
+{
+	struct ipa_pdp_ctx *pdp = ipa_pdp_from_ifp(interface);
+
+	while (data != NULL && mbuf_len(data) < 1u) {
+		data = mbuf_next(data);
+	}
+	if (data == NULL || protocol == NULL || pdp == NULL) {
+		return ENOENT;
+	}
+	uint8_t b0 = *(const uint8_t *)mbuf_data(data);
+	uint8_t ver = (uint8_t)(b0 >> 4);
+	if (ver == 4u && __atomic_load_n(&pdp->v4_up, __ATOMIC_ACQUIRE)) {
+		*protocol = PF_INET;
+		return 0;
+	}
+	if (ver == 6u && __atomic_load_n(&pdp->v6_up, __ATOMIC_ACQUIRE)) {
+		*protocol = PF_INET6;
+		return 0;
+	}
+	return ENOENT;
+}
+
+static errno_t
+ipa_pdp_framer(__unused ifnet_t interface, __unused mbuf_t *packet,
+    __unused const struct sockaddr *dest, __unused IFNET_LLADDR_T dest_lladdr,
+    __unused IFNET_FRAME_TYPE_T frame_type, u_int32_t *prepend_len, u_int32_t *postpend_len)
+{
+	if (prepend_len != NULL) {
+		*prepend_len = 0u;
+	}
+	if (postpend_len != NULL) {
+		*postpend_len = 0u;
+	}
+	return 0;
+}
+
+static errno_t
+ipa_pdp_add_proto(__unused ifnet_t interface, protocol_family_t protocol,
+    __unused const struct ifnet_demux_desc *demux_array, __unused u_int32_t demux_count)
+{
+	if (protocol == PF_INET || protocol == PF_INET6) {
+		return 0;
+	}
+	return ENOPROTOOPT;
+}
+
+static errno_t
+ipa_pdp_del_proto(__unused ifnet_t interface, __unused protocol_family_t protocol)
+{
+	return 0;
+}
+
+static errno_t
+ipa_pdp_proto_input(ifnet_t interface, protocol_family_t protocol,
+    mbuf_t m, __unused char *frame_header)
+{
+	/*
+	 * packets_in / bytes_in are already accounted once via ifnet_input(..., &st)
+	 * in ipa_pdp_inject_rx(); only increment input errors if proto_input() rejects m.
+	 */
+	if (proto_input(protocol, m) != 0) {
+		mbuf_freem(m);
+		ifnet_stat_increment_in(interface, 0, 0, 1);
+	}
+	return 0;
+}
+
+static errno_t
+ipa_pdp_proto_pre_output(ifnet_t interface, protocol_family_t protocol,
+    __unused mbuf_t *packet, __unused const struct sockaddr *dest,
+    __unused void *route, char *frame_type, __unused char *link_layer_dest)
+{
+	struct ipa_pdp_ctx *pdp = ipa_pdp_from_ifp(interface);
+
+	if (pdp == NULL) {
+		return ENXIO;
+	}
+	if (protocol == PF_INET && !__atomic_load_n(&pdp->v4_up, __ATOMIC_ACQUIRE)) {
+		return ENETDOWN;
+	}
+	if (protocol == PF_INET6 && !__atomic_load_n(&pdp->v6_up, __ATOMIC_ACQUIRE)) {
+		return ENETDOWN;
+	}
+	if (frame_type != NULL) {
+		*(protocol_family_t *)(void *)frame_type = protocol;
+	}
+	return 0;
+}
+
+static errno_t
+ipa_pdp_attach_proto(ifnet_t interface, protocol_family_t protocol)
+{
+	struct ifnet_attach_proto_param proto;
+
+	bzero(&proto, sizeof(proto));
+	proto.input = ipa_pdp_proto_input;
+	proto.pre_output = ipa_pdp_proto_pre_output;
+	errno_t rc = ifnet_attach_protocol(interface, protocol, &proto);
+	return (rc == EEXIST) ? 0 : rc;
+}
+
+static errno_t
+ipa_pdp_output(ifnet_t ifp, mbuf_t packet)
+{
+	struct ipa_pdp_ctx *pdp = ipa_pdp_from_ifp(ifp);
+	size_t length = mbuf_pkthdr_len(packet);
+	int rc = ENETDOWN;
+
+	if (pdp != NULL && length >= 20u && length <= HAKIOS_IPA_TX_BUF_SIZE - 16u) {
+		bpf_tap_out(ifp, DLT_RAW, packet, NULL, 0);
+		ipa_tx_lock();
+		if (mbuf_copydata(packet, 0, length, g_ipa.tx_scratch) == 0) {
+			rc = ipa_data_send_locked(pdp->mux_id, g_ipa.tx_scratch, length);
+		}
+		ipa_tx_unlock();
+	}
+	if (rc == 0) {
+		ifnet_stat_increment_out(ifp, 1, (uint32_t)length, 0);
+	} else {
+		ifnet_stat_increment_out(ifp, 0, 0, 1);
+	}
+	mbuf_freem(packet);
+	return 0;
+}
+
+static errno_t
+ipa_pdp_ioctl(ifnet_t ifp, u_long command, void *data)
+{
+	struct ipa_pdp_ctx *pdp = ipa_pdp_from_ifp(ifp);
+	struct ifreq *ifr = (struct ifreq *)data;
+
+	if (pdp == NULL) {
+		return ENXIO;
+	}
+	switch (command) {
+	case SIOCSIFADDR:
+		ifnet_set_flags(ifp, IFF_UP | IFF_RUNNING, IFF_UP | IFF_RUNNING);
+		return 0;
+	case SIOCSIFFLAGS:
+		ifnet_set_flags(ifp, (ifnet_flags(ifp) & IFF_UP) ? IFF_RUNNING : 0, IFF_RUNNING);
+		return 0;
+	case SIOCGIFDEVMTU:
+		if (ifr == NULL) {
+			return EINVAL;
+		}
+		ifr->ifr_devmtu.ifdm_current = ifnet_mtu(ifp);
+		ifr->ifr_devmtu.ifdm_min = HAKIOS_IPA_MIN_MTU;
+		ifr->ifr_devmtu.ifdm_max = HAKIOS_IPA_MAX_MTU;
+		return 0;
+	case SIOCSIFMTU:
+		if (ifr == NULL || ifr->ifr_mtu < (int)HAKIOS_IPA_MIN_MTU ||
+		    ifr->ifr_mtu > (int)HAKIOS_IPA_MAX_MTU) {
+			return EINVAL;
+		}
+		ipa_tx_lock();
+		pdp->mtu = (uint32_t)ifr->ifr_mtu;
+		ipa_tx_unlock();
+		return ifnet_set_mtu(ifp, (uint32_t)ifr->ifr_mtu);
+	case SIOCADDMULTI:
+	case SIOCDELMULTI:
+		return 0;
+#ifdef SIOCSIFCONGESTEDLINK
+	case SIOCSIFCONGESTEDLINK:
+		if (ifr != NULL) {
+			pdp->congested = (ifr->ifr_intval != 0);
+		}
+		return 0;
+#endif
+#ifdef SIOCGIFCONGESTEDLINK
+	case SIOCGIFCONGESTEDLINK:
+		if (ifr != NULL) {
+			ifr->ifr_intval = pdp->congested ? 1 : 0;
+		}
+		return 0;
+#endif
+	default:
+		return EOPNOTSUPP;
+	}
+}
+
+static void
+ipa_pdp_inject_rx(uint8_t mux_id, const uint8_t *pkt, size_t len)
+{
+	if (mux_id < HAKIOS_IPA_MUX_MIN || mux_id > HAKIOS_IPA_MUX_MAX) {
+		return;
+	}
+	struct ipa_pdp_ctx *pdp = &g_ipa.pdp[mux_id - 1u];
+	if (pdp->ifp == NULL || len < 20u || len > HAKIOS_IPA_RX_BUF_SIZE) {
+		return;
+	}
+	unsigned int chunks = 1u;
+	mbuf_t m = NULL;
+	if (mbuf_allocpacket(MBUF_DONTWAIT, len, &chunks, &m) != 0 || m == NULL) {
+		return;
+	}
+	if (mbuf_copyback(m, 0, len, pkt, MBUF_DONTWAIT) != 0) {
+		mbuf_freem(m);
+		return;
+	}
+	mbuf_pkthdr_setrcvif(m, pdp->ifp);
+	bpf_tap_in(pdp->ifp, DLT_RAW, m, NULL, 0);
+	struct ifnet_stat_increment_param st;
+	bzero(&st, sizeof(st));
+	st.packets_in = 1;
+	st.bytes_in = (uint32_t)len;
+	(void)ifnet_input(pdp->ifp, m, &st);
+}
+
+static void
+ipa_pdp_attach_all_ifnets(void)
+{
+	if (g_ipa.ifnet_attached) {
+		return;
+	}
+	if (!g_ipa.ifnet_plumbers_ok) {
+		errno_t r4 = proto_register_plumber(PF_INET, IFNET_FAMILY_CELLULAR,
+		    ipa_pdp_attach_proto, NULL);
+		errno_t r6 = proto_register_plumber(PF_INET6, IFNET_FAMILY_CELLULAR,
+		    ipa_pdp_attach_proto, NULL);
+		if ((r4 == 0 || r4 == EEXIST) && (r6 == 0 || r6 == EEXIST)) {
+			g_ipa.ifnet_plumbers_ok = true;
+		}
+	}
+	for (uint32_t i = 0; i < HAKIOS_IPA_PDP_MAX; i++) {
+		char uid[16];
+		snprintf(uid, sizeof(uid), "hakios-pdp%u", i);
+		struct ifnet_init_eparams init;
+		bzero(&init, sizeof(init));
+		init.ver = IFNET_INIT_CURRENT_VERSION;
+		init.len = sizeof(init);
+		init.flags = IFNET_INIT_LEGACY | IFNET_INIT_NX_NOAUTO;
+		init.uniqueid = uid;
+		init.uniqueid_len = (uint32_t)strlen(uid);
+		init.name = "pdp_ip";
+		init.unit = i;
+		init.family = IFNET_FAMILY_CELLULAR;
+		init.type = IFT_CELLULAR;
+		init.output = ipa_pdp_output;
+		init.demux = ipa_pdp_demux;
+		init.add_proto = ipa_pdp_add_proto;
+		init.del_proto = ipa_pdp_del_proto;
+		init.framer_extended = ipa_pdp_framer;
+		init.ioctl = ipa_pdp_ioctl;
+
+		ifnet_t ifp = NULL;
+		if (ifnet_allocate_extended(&init, &ifp) != 0 || ifp == NULL) {
+			continue;
+		}
+		ifnet_set_capabilities_enabled(ifp, 0, -1);
+		ifnet_set_addrlen(ifp, 0);
+		ifnet_set_hdrlen(ifp, 0);
+		ifnet_set_mtu(ifp, g_ipa.pdp[i].mtu);
+		ifnet_set_baudrate(ifp, 1000u * 1000u * 1000u);
+		ifnet_set_flags(ifp, IFF_POINTOPOINT | IFF_MULTICAST | IFF_NOARP, 0xFFFFu);
+		ifnet_set_offload(ifp, 0);
+		if (ifnet_attach(ifp, NULL) != 0) {
+			ifnet_release(ifp);
+			continue;
+		}
+		bpfattach(ifp, DLT_RAW, 0);
+		g_ipa.pdp[i].ifp = ifp;
+	}
+	g_ipa.ifnet_attached = true;
+}
+
+#endif /* !HAKIOS_IPA_HOST_TEST */
+
+/* ---- Data Path Dispatch & Interrupt / Poll Processing --------------------------------------- */
+
+static void
+ipa_dispatch_rx_packet(void *ctx, uint8_t mux_id, uint8_t ip_ver,
+    const uint8_t *pkt, size_t len, bool csum_valid)
+{
+	(void)ctx;
+	if (mux_id < HAKIOS_IPA_MUX_MIN || mux_id > HAKIOS_IPA_MUX_MAX) {
+		g_ipa.stats.rx_drops++;
+		return;
+	}
+	const struct ipa_pdp_ctx *pdp = &g_ipa.pdp[mux_id - 1u];
+	bool fam_up = (ip_ver == 4u) ? __atomic_load_n(&pdp->v4_up, __ATOMIC_ACQUIRE)
+	    : ((ip_ver == 6u) ? __atomic_load_n(&pdp->v6_up, __ATOMIC_ACQUIRE) : false);
+	if (!fam_up) {
+		g_ipa.stats.rx_drops++;
+		return;
+	}
+	g_ipa.stats.rx_pkts++;
+	g_ipa.stats.rx_bytes += (uint32_t)len;
+	if (g_ipa.rx_cb != NULL) {
+		g_ipa.rx_cb(g_ipa.rx_ctx, mux_id, ip_ver, pkt, len, csum_valid);
+	}
+#ifndef HAKIOS_IPA_HOST_TEST
+	ipa_pdp_inject_rx(mux_id, pkt, len);
+#endif
+}
+
+/* Requires g_ipa_rx_lock held */
+static uint32_t
+ipa_drain_channel_events_rx_locked(enum ipa_ap_chan_idx idx)
+{
+	struct ipa_gsi_chan *c = &g_ipa.chans[idx];
+	struct hakios_gsi_event ev;
+	uint32_t count = 0u;
+
+	if (idx == IPA_CHAN_MODEM_TX) {
+		ipa_tx_lock();
+		if (!g_ipa.initialized || g_ipa.tx_quiescing || !g_ipa.wan_chans_up ||
+		    !c->started || g_ipa.modem_tx_pool.va == NULL) {
+			ipa_tx_unlock();
+			return 0u;
+		}
+		while (gsi_pop_event(c, &ev)) {
+			count++;
+			uint64_t base = g_ipa.modem_tx_pool.iova;
+			if (ev.xfer_ptr < c->tre_ring.iova ||
+			    ev.xfer_ptr >= c->tre_ring.iova + c->tre_ring.size ||
+			    ((ev.xfer_ptr - c->tre_ring.iova) % HAKIOS_GSI_RING_ELEM_SIZE) != 0ULL) {
+				g_ipa.stats.tx_drops++;
+				continue;
+			}
+			uint32_t tre_idx = (uint32_t)((ev.xfer_ptr - c->tre_ring.iova) /
+			    HAKIOS_GSI_RING_ELEM_SIZE);
+			const struct hakios_gsi_tre *tre =
+			    &((const struct hakios_gsi_tre *)c->tre_ring.va)[tre_idx];
+			if (tre->addr >= base && tre->addr < base + g_ipa.modem_tx_pool.size) {
+				uint32_t slot = (uint32_t)((tre->addr - base) / HAKIOS_IPA_TX_BUF_SIZE);
+				if (slot < IPA_MODEM_TX_SLOTS) {
+					g_ipa.tx_slot_busy[slot] = 0u;
+				}
+			}
+		}
+		ipa_tx_unlock();
+		return count;
+	}
+
+	if (!c->started || c->tre_ring.va == NULL) {
+		return 0u;
+	}
+	while (gsi_pop_event(c, &ev)) {
+		count++;
+		if (idx == IPA_CHAN_MODEM_RX && g_ipa.modem_rx_pool.va != NULL) {
+			uint64_t base = g_ipa.modem_rx_pool.iova;
+			if (ev.xfer_ptr < c->tre_ring.iova ||
+			    ev.xfer_ptr >= c->tre_ring.iova + c->tre_ring.size ||
+			    ((ev.xfer_ptr - c->tre_ring.iova) % HAKIOS_GSI_RING_ELEM_SIZE) != 0ULL) {
+				g_ipa.stats.rx_drops++;
+				continue;
+			}
+			uint32_t tre_idx = (uint32_t)((ev.xfer_ptr - c->tre_ring.iova) /
+			    HAKIOS_GSI_RING_ELEM_SIZE);
+			const struct hakios_gsi_tre *tre =
+			    &((const struct hakios_gsi_tre *)c->tre_ring.va)[tre_idx];
+			if (tre->addr >= base && tre->addr < base + g_ipa.modem_rx_pool.size) {
+				uint32_t slot = (uint32_t)((tre->addr - base) / HAKIOS_IPA_RX_BUF_SIZE);
+				if (slot < IPA_MODEM_RX_SLOTS) {
+					uint8_t *buf = (uint8_t *)g_ipa.modem_rx_pool.va +
+					    (size_t)slot * HAKIOS_IPA_RX_BUF_SIZE;
+					size_t rx_len = ev.len;
+					if (rx_len > HAKIOS_IPA_RX_BUF_SIZE) {
+						rx_len = HAKIOS_IPA_RX_BUF_SIZE;
+					}
+					if (rx_len > 0u) {
+						ipa_dma_sync(buf, rx_len, false);
+						uint32_t ctrl_n = 0u, drops = 0u;
+						(void)hakios_qmap_decap(g_ipa.qmap_mode, g_ipa.dl_csum,
+						    buf, rx_len, ipa_dispatch_rx_packet, NULL,
+						    &ctrl_n, &drops);
+						g_ipa.stats.qmap_ctrl_rx += ctrl_n;
+						g_ipa.stats.rx_drops += drops;
+						if (ctrl_n > 0u) {
+							ipa_handle_qmap_ctrl_replies(buf, rx_len);
+						}
+					}
+					/* Recycle buffer back to AP_MODEM_RX */
+					(void)gsi_post_tre(c, base + (uint64_t)slot * HAKIOS_IPA_RX_BUF_SIZE,
+					    (uint16_t)HAKIOS_IPA_RX_BUF_SIZE, HAKIOS_GSI_TRE_TYPE_XFER,
+					    HAKIOS_GSI_TRE_FLAG_IEOT, true);
+				}
+			}
+		} else if (idx == IPA_CHAN_LAN_RX && g_ipa.lan_rx_pool.va != NULL) {
+			uint64_t base = g_ipa.lan_rx_pool.iova;
+			if (ev.xfer_ptr < c->tre_ring.iova ||
+			    ev.xfer_ptr >= c->tre_ring.iova + c->tre_ring.size ||
+			    ((ev.xfer_ptr - c->tre_ring.iova) % HAKIOS_GSI_RING_ELEM_SIZE) != 0ULL) {
+				g_ipa.stats.rx_drops++;
+				continue;
+			}
+			uint32_t tre_idx = (uint32_t)((ev.xfer_ptr - c->tre_ring.iova) /
+			    HAKIOS_GSI_RING_ELEM_SIZE);
+			const struct hakios_gsi_tre *tre =
+			    &((const struct hakios_gsi_tre *)c->tre_ring.va)[tre_idx];
+			if (tre->addr >= base && tre->addr < base + g_ipa.lan_rx_pool.size) {
+				uint32_t slot = (uint32_t)((tre->addr - base) / HAKIOS_IPA_RX_BUF_SIZE);
+				if (slot < IPA_LAN_RX_SLOTS) {
+					(void)gsi_post_tre(c, base + (uint64_t)slot * HAKIOS_IPA_RX_BUF_SIZE,
+					    (uint16_t)HAKIOS_IPA_RX_BUF_SIZE, HAKIOS_GSI_TRE_TYPE_XFER,
+					    HAKIOS_GSI_TRE_FLAG_IEOT, true);
+				}
+			}
+		}
+	}
+	return count;
+}
+
+static bool
+ipa_check_uc_shared(uint32_t *resp_word_out)
+{
+	uint32_t resp_word = ipa_rd32(HAKIOS_IPA_SPACE_SRAM,
+	    k_sram_regions[SRAM_UC_SHARED].offset + 0x0Cu);
+	uint8_t resp = (uint8_t)(resp_word & 0xFFu);
+	if (resp == HAKIOS_IPA_UC_RESP_INIT_COMPLETED && !g_ipa.uc_ready) {
+		g_ipa.uc_ready = true;
+		if (resp_word_out != NULL) {
+			*resp_word_out = resp_word;
+		}
+		return true;
+	}
+	return false;
+}
+
+/* ---- Public Lifecycle, Data & Control APIs -------------------------------------------------- */
+
+void
+hakios_ipa_reset_for_test(void)
+{
+	if (g_ipa.initialized) {
+		(void)hakios_ipa_quiesce(true);
+	}
+	memset(&g_ipa, 0, sizeof(g_ipa));
+}
+
+int
+hakios_ipa_init(const struct hakios_ipa_ops *ops, void *ops_ctx)
+{
+	if (!g_ipa.initialized) {
+		memset(&g_ipa, 0, sizeof(g_ipa));
+		g_ipa.qmap_mode = HAKIOS_QMAP_MODE_V5;
+		g_ipa.ul_csum = false;
+		g_ipa.dl_csum = false;
+		g_ipa.iova_cursor = HAKIOS_IPA_IOVA_BASE;
+		g_ipa.smmu_smr[0] = 0xFFFFFFFFu;
+		g_ipa.smmu_smr[1] = 0xFFFFFFFFu;
+		for (uint32_t i = 0; i < HAKIOS_IPA_PDP_MAX; i++) {
+			g_ipa.pdp[i].mux_id = (uint8_t)(i + 1u);
+			g_ipa.pdp[i].mtu = HAKIOS_IPA_DEFAULT_MTU;
+			g_ipa.pdp[i].v4_up = false;
+			g_ipa.pdp[i].v6_up = false;
+		}
+#ifndef HAKIOS_IPA_HOST_TEST
+		g_ipa.ops.mmio_rd32 = xnu_mmio_rd32;
+		g_ipa.ops.mmio_wr32 = xnu_mmio_wr32;
+		g_ipa.ops.smmu_lock = xnu_smmu_lock;
+		g_ipa.ops.smmu_unlock = xnu_smmu_unlock;
+		g_ipa.ops.dma_alloc = xnu_dma_alloc;
+		g_ipa.ops.dma_free = xnu_dma_free;
+		g_ipa.ops.dma_sync = xnu_dma_sync;
+		g_ipa.ops.udelay = xnu_udelay;
+		g_ipa.ops.log_fn = xnu_log;
+#endif
+		g_ipa.initialized = true;
+		g_ipa.state = HAKIOS_IPA_STATE_INIT_READY;
+	}
+	if (ops != NULL) {
+		if (ops->mmio_rd32 != NULL) g_ipa.ops.mmio_rd32 = ops->mmio_rd32;
+		if (ops->mmio_wr32 != NULL) g_ipa.ops.mmio_wr32 = ops->mmio_wr32;
+		if (ops->smmu_lock != NULL) g_ipa.ops.smmu_lock = ops->smmu_lock;
+		if (ops->smmu_unlock != NULL) g_ipa.ops.smmu_unlock = ops->smmu_unlock;
+		if (ops->dma_alloc != NULL) g_ipa.ops.dma_alloc = ops->dma_alloc;
+		if (ops->dma_free != NULL) g_ipa.ops.dma_free = ops->dma_free;
+		if (ops->dma_sync != NULL) g_ipa.ops.dma_sync = ops->dma_sync;
+		if (ops->rpmh_vote != NULL) g_ipa.ops.rpmh_vote = ops->rpmh_vote;
+		if (ops->pas_load_ipa_fws != NULL) g_ipa.ops.pas_load_ipa_fws = ops->pas_load_ipa_fws;
+		if (ops->pas_shutdown_ipa_fws != NULL) g_ipa.ops.pas_shutdown_ipa_fws = ops->pas_shutdown_ipa_fws;
+		if (ops->smp2p_set_clk != NULL) g_ipa.ops.smp2p_set_clk = ops->smp2p_set_clk;
+		if (ops->qmi_send != NULL) g_ipa.ops.qmi_send = ops->qmi_send;
+		if (ops->udelay != NULL) g_ipa.ops.udelay = ops->udelay;
+		if (ops->log_fn != NULL) g_ipa.ops.log_fn = ops->log_fn;
+		g_ipa.ops_ctx = ops_ctx;
+	}
+	g_ipa.ops_ready = true;
+	return 0;
+}
+
+static void
+ipa_log_hw_fail(const char *stage, int rc)
+{
+	uint32_t gsi_st = 0u, hw2 = 0u, hw4 = 0u, err_log = 0u;
+	uint32_t c0_12 = 0u, c0_14 = 0u, shm_sz = 0u, cb_fsr = 0xFFFFFFFFu;
+
+	if (g_ipa.rpmh_active || g_ipa.ops.rpmh_vote == NULL) {
+		gsi_st = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_STATUS);
+		hw2 = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_HW_PARAM_2);
+		hw4 = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_HW_PARAM_4);
+		err_log = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_ERROR_LOG);
+		c0_12 = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CH_CNTXT_0(HAKIOS_IPA_CH_AP_CMD_TX));
+		c0_14 = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CH_CNTXT_0(HAKIOS_IPA_CH_AP_LAN_RX));
+		shm_sz = ipa_rd32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_SHARED_MEM_SIZE);
+	}
+	if (g_ipa.smmu_owned && g_ipa.smmu_page > 0u &&
+	    (uint64_t)(g_ipa.smmu_pages + g_ipa.smmu_cb + 1u) * (uint64_t)g_ipa.smmu_page <=
+	    (uint64_t)HAKIOS_IPA_SMMU_SIZE) {
+		uint32_t cb_off = (g_ipa.smmu_pages + g_ipa.smmu_cb) * g_ipa.smmu_page;
+		cb_fsr = ipa_rd32(HAKIOS_IPA_SPACE_SMMU, cb_off + IPA_SMMU_CB_FSR);
+	}
+	char lbuf[256];
+	(void)snprintf(lbuf, sizeof(lbuf),
+	    "hw_start FAIL stage=%s rc=%d gsi_st=0x%x hw2=0x%x hw4=0x%x err=0x%x "
+	    "ch12=0x%x ch14=0x%x shm=0x%x cb_fsr=0x%x",
+	    stage, rc, gsi_st, hw2, hw4, err_log, c0_12, c0_14, shm_sz, cb_fsr);
+	ipa_log(lbuf);
+}
+
+int
+hakios_ipa_hw_start(void)
+{
+	if (!g_ipa.initialized) {
+		return EINVAL;
+	}
+	if (g_ipa.state >= HAKIOS_IPA_STATE_HW_UP && g_ipa.state != HAKIOS_IPA_STATE_QUIESCED) {
+		return 0;
+	}
+
+	int rc = 0;
+	const char *stage = "0.0_mmio";
+	char pbuf[128];
+#ifndef HAKIOS_IPA_HOST_TEST
+	if (g_ipa.ops.mmio_rd32 == xnu_mmio_rd32 && !xnu_map_mmio()) {
+		ipa_log("hw_start FAIL stage=0.0_mmio rc=12");
+		return ENOMEM;
+	}
+#endif
+
+	/* Phase 0.1: RPMh core clock ("IP0") and interconnect ("CN0"/"SN0"/"SH0"/"MC0") vote */
+	stage = "0.1_rpmh";
+	if (g_ipa.ops.rpmh_vote != NULL) {
+		rc = g_ipa.ops.rpmh_vote(g_ipa.ops_ctx, true);
+		if (rc != 0) {
+			ipa_log_hw_fail(stage, rc);
+			return rc;
+		}
+		g_ipa.rpmh_active = true;
+	}
+	ipa_log("hw_start phase 0.1 rpmh OK");
+
+	/* Phase 0.2: Apps SMMU Stage-1 CB for SID 0x4a0 (AP) and 0x4a2 (uC) + IMEM 0x14683000 */
+	stage = "0.2_smmu";
+	rc = ipa_smmu_setup();
+	if (rc != 0) {
+		goto err_fail;
+	}
+	(void)snprintf(pbuf, sizeof(pbuf),
+	    "hw_start phase 0.2 smmu OK (cb=%u smr=%u,%u)",
+	    g_ipa.smmu_cb, g_ipa.smmu_smr[0], g_ipa.smmu_smr[1]);
+	ipa_log(pbuf);
+
+	/* Phase 0.3: PAS 15 firmware load & auth (0x9B090000, <= 0xA000) */
+	stage = "0.3_pas15";
+	if (g_ipa.ops.pas_load_ipa_fws != NULL) {
+		uint32_t loaded_sz = 0u;
+		rc = g_ipa.ops.pas_load_ipa_fws(g_ipa.ops_ctx, HAKIOS_IPA_GSI_REGION_PHYS,
+		    HAKIOS_IPA_GSI_REGION_SIZE, &loaded_sz);
+		if (rc != 0 || loaded_sz == 0u || loaded_sz > HAKIOS_IPA_GSI_REGION_SIZE) {
+			rc = (rc != 0) ? rc : EIO;
+			goto err_fail;
+		}
+		g_ipa.pas_loaded = true;
+		(void)snprintf(pbuf, sizeof(pbuf),
+		    "hw_start phase 0.3 pas15 OK (loaded=%u)", loaded_sz);
+		ipa_log(pbuf);
+	}
+
+	/* Phase 0.4: Poll GSI_STATUS.ENABLED == 1 and read HW_PARAM_2 / HW_PARAM_4 */
+	stage = "0.4_gsi_en";
+	bool gsi_en = false;
+	for (uint32_t i = 0; i < 500u; i++) {
+		if ((ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_STATUS) & 1u) != 0u) {
+			gsi_en = true;
+			break;
+		}
+		ipa_udelay(100u);
+	}
+	if (!gsi_en) {
+		rc = ETIMEDOUT;
+		goto err_fail;
+	}
+	uint32_t hw2 = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_HW_PARAM_2);
+	uint32_t hw4 = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_HW_PARAM_4);
+	g_ipa.gsi_num_ch = hw2 & 0xFFu;
+	g_ipa.gsi_num_ev = hw4 & 0xFFu;
+	if (g_ipa.gsi_num_ch < 15u || g_ipa.gsi_num_ev < 4u) {
+		rc = ENXIO;
+		goto err_fail;
+	}
+	(void)snprintf(pbuf, sizeof(pbuf),
+	    "hw_start phase 0.4 gsi_en OK (ch=%u ev=%u)",
+	    g_ipa.gsi_num_ch, g_ipa.gsi_num_ev);
+	ipa_log(pbuf);
+
+	/* Phase 1: IPA global configuration + GSI interrupt setup */
+	stage = "1_global";
+	ipa_configure_global_regs();
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CNTXT_TYPE_IRQ_MSK, 0u);
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_SRC_CH_IRQ_CLR, 0xFFFFFFFFu);
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_SRC_EV_IRQ_CLR, 0xFFFFFFFFu);
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_SRC_IEOB_IRQ_CLR, 0xFFFFFFFFu);
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_GLOB_IRQ_CLR, 0xFFFFFFFFu);
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_GSI_IRQ_CLR, 0xFFFFFFFFu);
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_ERROR_LOG, 0u);
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_ERROR_LOG_CLR, 0xFFFFFFFFu);
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CNTXT_INTSET, 1u);
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_GLOB_IRQ_EN, (1u << 0) | (1u << 1));
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_GSI_IRQ_EN, 0x0Fu);
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_SRC_CH_IRQ_MSK, 0xFFFFFFFFu);
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_SRC_EV_IRQ_MSK, 0xFFFFFFFFu);
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CNTXT_TYPE_IRQ_MSK, 0x4Fu);
+	ipa_log("hw_start phase 1 global/irq OK");
+
+	/* Phase 2: Allocate command/table DMA buffers + AP_COMMAND_TX (Ch12) & AP_LAN_RX (Ch14) */
+	stage = "2_dma_alloc";
+	if ((rc = ipa_dma_alloc_mapped(&g_ipa.zero_page, 4096u, 4096u)) != 0 ||
+	    (rc = ipa_dma_alloc_mapped(&g_ipa.cmd_buf, 4096u, 4096u)) != 0 ||
+	    (rc = ipa_dma_alloc_mapped(&g_ipa.flt_tbl_buf, 4096u, 4096u)) != 0 ||
+	    (rc = ipa_dma_alloc_mapped(&g_ipa.rt_tbl_buf, 4096u, 4096u)) != 0 ||
+	    (rc = ipa_dma_alloc_mapped(&g_ipa.lan_rx_pool,
+	        IPA_LAN_RX_SLOTS * HAKIOS_IPA_RX_BUF_SIZE, 4096u)) != 0) {
+		goto err_fail;
+	}
+	stage = "2_ch_alloc";
+	if ((rc = gsi_alloc_channel(IPA_CHAN_CMD_TX)) != 0 ||
+	    (rc = gsi_alloc_channel(IPA_CHAN_LAN_RX)) != 0) {
+		goto err_fail;
+	}
+	ipa_configure_cmd_and_lan_endpoints();
+	stage = "2_ch_start";
+	if ((rc = gsi_start_channel(IPA_CHAN_LAN_RX)) != 0 ||
+	    (rc = ipa_post_rx_pool(IPA_CHAN_LAN_RX, &g_ipa.lan_rx_pool, IPA_LAN_RX_SLOTS)) != 0 ||
+	    (rc = gsi_start_channel(IPA_CHAN_CMD_TX)) != 0) {
+		goto err_fail;
+	}
+	ipa_log("hw_start phase 2 cmd/lan chans OK");
+
+	/* Phase 3: SRAM zeroing, canaries, filter/route/header init via immediate commands */
+	stage = "3_sram";
+	if ((rc = ipa_init_sram_and_canaries()) != 0) {
+		goto err_fail;
+	}
+	stage = "3_tables";
+	if ((rc = ipa_init_tables_and_hdr()) != 0) {
+		goto err_fail;
+	}
+	(void)snprintf(pbuf, sizeof(pbuf),
+	    "hw_start phase 3 sram/tables OK (baddr=0x%x sz=0x%x)",
+	    g_ipa.sram_baddr, g_ipa.sram_size);
+	ipa_log(pbuf);
+
+	/* Phase 4a: Enable uC & TX_SUSPEND IRQs, check uC ready, advertise SMP2P clock-enabled */
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_IRQ_EN,
+	    HAKIOS_IPA_IRQ_BIT_UC_0 | HAKIOS_IPA_IRQ_BIT_UC_1 | HAKIOS_IPA_IRQ_BIT_TX_SUSPEND);
+	uint32_t uc_word = 0u;
+	if (ipa_check_uc_shared(&uc_word)) {
+		(void)snprintf(pbuf, sizeof(pbuf), "uC INIT_COMPLETED (sram+0x100c=0x%x)", uc_word);
+		ipa_log(pbuf);
+	}
+	if (g_ipa.ops.smp2p_set_clk != NULL) {
+		g_ipa.ops.smp2p_set_clk(g_ipa.ops_ctx, true, true);
+	}
+	ipa_rx_lock();
+	ipa_tx_lock();
+	g_ipa.tx_quiescing = false;
+	g_ipa.state = HAKIOS_IPA_STATE_HW_UP;
+	ipa_tx_unlock();
+	ipa_rx_unlock();
+	ipa_log("HW start OK (IPA v5.5 / GSI v5.5)");
+	ipa_try_send_init_modem_driver();
+	return 0;
+
+err_fail:
+	ipa_log_hw_fail(stage, rc);
+	(void)hakios_ipa_quiesce(true);
+	return rc;
+}
+
+void
+hakios_ipa_on_smp2p_clock_query(bool asserted)
+{
+	(void)asserted;
+	if (!g_ipa.initialized || g_ipa.ops.smp2p_set_clk == NULL) {
+		return;
+	}
+	bool clk_on = (g_ipa.state >= HAKIOS_IPA_STATE_HW_UP &&
+	    g_ipa.state != HAKIOS_IPA_STATE_QUIESCED);
+	g_ipa.ops.smp2p_set_clk(g_ipa.ops_ctx, true, clk_on);
+}
+
+void
+hakios_ipa_on_smp2p_ready(void)
+{
+	if (!g_ipa.initialized) {
+		return;
+	}
+	g_ipa.smp2p_ready = true;
+	ipa_try_send_init_modem_driver();
+}
+
+void
+hakios_ipa_on_mpss_qmi_server(uint32_t node, uint32_t port, bool online)
+{
+	if (!g_ipa.initialized) {
+		return;
+	}
+	g_ipa.mpss_qmi_online = online;
+	g_ipa.mpss_qmi_node = online ? node : 0u;
+	g_ipa.mpss_qmi_port = online ? port : 0u;
+	if (online) {
+		ipa_try_send_init_modem_driver();
+	} else {
+		/* MPSS went down (SSR): reset QMI session & quiesce WAN pipes safely */
+		(void)hakios_ipa_quiesce(false);
+	}
+}
+
+/* Requires g_ipa_tx_lock held */
+static int
+ipa_data_send_locked(uint8_t mux_id, const uint8_t *pkt, size_t len)
+{
+	if (!g_ipa.initialized || g_ipa.tx_quiescing ||
+	    g_ipa.state != HAKIOS_IPA_STATE_DATA_READY || !g_ipa.wan_chans_up) {
+		g_ipa.stats.tx_drops++;
+		return ENETDOWN;
+	}
+	if (mux_id < HAKIOS_IPA_MUX_MIN || mux_id > HAKIOS_IPA_MUX_MAX || pkt == NULL) {
+		g_ipa.stats.tx_drops++;
+		return EINVAL;
+	}
+	uint8_t ip_ver = qmap_ip_version(pkt, len);
+	const struct ipa_pdp_ctx *pdp = &g_ipa.pdp[mux_id - 1u];
+	if (ip_ver == 0u || (ip_ver == 4u && !pdp->v4_up) || (ip_ver == 6u && !pdp->v6_up)) {
+		g_ipa.stats.tx_drops++;
+		return ENETDOWN;
+	}
+	if (len > pdp->mtu) {
+		g_ipa.stats.tx_drops++;
+		return EMSGSIZE;
+	}
+
+	size_t frame_len = 0u;
+	struct ipa_gsi_chan *tx = &g_ipa.chans[IPA_CHAN_MODEM_TX];
+	if (!tx->started || g_ipa.modem_tx_pool.va == NULL) {
+		g_ipa.stats.tx_drops++;
+		return ENETDOWN;
+	}
+	int slot = -1;
+	for (uint32_t i = 0; i < IPA_MODEM_TX_SLOTS; i++) {
+		uint32_t idx = (g_ipa.tx_slot_cursor + i) % IPA_MODEM_TX_SLOTS;
+		if (!g_ipa.tx_slot_busy[idx]) {
+			slot = (int)idx;
+			g_ipa.tx_slot_cursor = (uint16_t)((idx + 1u) % IPA_MODEM_TX_SLOTS);
+			break;
+		}
+	}
+	if (slot < 0) {
+		g_ipa.stats.tx_drops++;
+		return ENOBUFS;
+	}
+	uint8_t *dst = (uint8_t *)g_ipa.modem_tx_pool.va + (size_t)slot * HAKIOS_IPA_TX_BUF_SIZE;
+	uint32_t iova = g_ipa.modem_tx_pool.iova + (uint32_t)slot * HAKIOS_IPA_TX_BUF_SIZE;
+	int rc = hakios_qmap_encap(g_ipa.qmap_mode, g_ipa.ul_csum, mux_id, pkt, len,
+	    dst, HAKIOS_IPA_TX_BUF_SIZE, &frame_len);
+	if (rc != 0) {
+		g_ipa.stats.tx_drops++;
+		return rc;
+	}
+	ipa_dma_sync(dst, frame_len, true);
+	rc = gsi_post_tre(tx, iova, (uint16_t)frame_len,
+	    HAKIOS_GSI_TRE_TYPE_XFER, HAKIOS_GSI_TRE_FLAG_IEOT, true);
+	if (rc != 0) {
+		g_ipa.stats.tx_drops++;
+		return rc;
+	}
+	g_ipa.tx_slot_busy[slot] = 1u;
+	g_ipa.stats.tx_pkts++;
+	g_ipa.stats.tx_bytes += (uint32_t)len;
+	return 0;
+}
+
+int
+hakios_ipa_data_send(uint8_t mux_id, const uint8_t *pkt, size_t len)
+{
+	ipa_tx_lock();
+	int rc = ipa_data_send_locked(mux_id, pkt, len);
+	ipa_tx_unlock();
+	return rc;
+}
+
+void
+hakios_ipa_set_rx_cb(hakios_ipa_rx_fn cb, void *ctx)
+{
+	ipa_rx_lock();
+	g_ipa.rx_cb = cb;
+	g_ipa.rx_ctx = ctx;
+	ipa_rx_unlock();
+}
+
+void
+hakios_ipa_handle_gsi_irq(void)
+{
+	ipa_rx_lock();
+	if (!g_ipa.initialized || g_ipa.tx_quiescing ||
+	    g_ipa.state < HAKIOS_IPA_STATE_HW_UP ||
+	    g_ipa.state == HAKIOS_IPA_STATE_QUIESCED) {
+		ipa_rx_unlock();
+		return;
+	}
+	g_ipa.stats.gsi_irqs++;
+	uint32_t type = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CNTXT_TYPE_IRQ);
+	if ((type & (1u << 2)) != 0u) {
+		uint32_t glob = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_GLOB_IRQ_STTS);
+		if ((glob & (1u << 0)) != 0u) {
+			g_ipa.stats.gsi_err_log = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_ERROR_LOG);
+			ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_ERROR_LOG, 0u);
+			ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_ERROR_LOG_CLR, 0xFFFFFFFFu);
+		}
+		ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_GLOB_IRQ_CLR, glob);
+	}
+	if ((type & (1u << 3)) != 0u) {
+		uint32_t ieob = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_SRC_IEOB_IRQ);
+		ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_SRC_IEOB_IRQ_CLR, ieob);
+		for (uint32_t i = 0; i < IPA_CHAN_AP_COUNT; i++) {
+			if ((ieob & (1u << i)) != 0u) {
+				(void)ipa_drain_channel_events_rx_locked((enum ipa_ap_chan_idx)i);
+			}
+		}
+	}
+	if ((type & (1u << 6)) != 0u) {
+		uint32_t gen = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_GSI_IRQ_STTS);
+		ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_GSI_IRQ_CLR, gen);
+	}
+	ipa_rx_unlock();
+}
+
+void
+hakios_ipa_handle_ipa_irq(void)
+{
+	ipa_rx_lock();
+	if (!g_ipa.initialized || g_ipa.tx_quiescing ||
+	    g_ipa.state < HAKIOS_IPA_STATE_HW_UP ||
+	    g_ipa.state == HAKIOS_IPA_STATE_QUIESCED) {
+		ipa_rx_unlock();
+		return;
+	}
+	g_ipa.stats.ipa_irqs++;
+	uint32_t st = ipa_rd32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_IRQ_STTS);
+	if (st == 0u) {
+		ipa_rx_unlock();
+		return;
+	}
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_IRQ_CLR, st);
+	bool uc_just_ready = false;
+	uint32_t uc_word = 0u;
+	if ((st & (HAKIOS_IPA_IRQ_BIT_UC_0 | HAKIOS_IPA_IRQ_BIT_UC_1)) != 0u) {
+		uc_just_ready = ipa_check_uc_shared(&uc_word);
+	}
+	if ((st & HAKIOS_IPA_IRQ_BIT_TX_SUSPEND) != 0u) {
+		for (uint32_t n = 0; n < 2u; n++) {
+			uint32_t susp = ipa_rd32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_IRQ_SUSPEND_INFO(n));
+			if (susp != 0u) {
+				ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_IRQ_SUSPEND_CLR(n), susp);
+			}
+		}
+	}
+	ipa_rx_unlock();
+	if (uc_just_ready) {
+		char ubuf[96];
+		(void)snprintf(ubuf, sizeof(ubuf), "uC INIT_COMPLETED (sram+0x100c=0x%x)", uc_word);
+		ipa_log(ubuf);
+	}
+}
+
+uint32_t
+hakios_ipa_poll(void)
+{
+	ipa_rx_lock();
+	if (!g_ipa.initialized || g_ipa.tx_quiescing ||
+	    g_ipa.state < HAKIOS_IPA_STATE_HW_UP ||
+	    g_ipa.state == HAKIOS_IPA_STATE_QUIESCED) {
+		ipa_rx_unlock();
+		return 0u;
+	}
+	uint32_t total = 0u;
+	for (uint32_t i = 0; i < IPA_CHAN_AP_COUNT; i++) {
+		if (g_ipa.chans[i].started) {
+			total += ipa_drain_channel_events_rx_locked((enum ipa_ap_chan_idx)i);
+		}
+	}
+	bool uc_just_ready = false;
+	uint32_t uc_word = 0u;
+	if (!g_ipa.uc_ready) {
+		uc_just_ready = ipa_check_uc_shared(&uc_word);
+	}
+	ipa_rx_unlock();
+	if (uc_just_ready) {
+		char ubuf[96];
+		(void)snprintf(ubuf, sizeof(ubuf), "uC INIT_COMPLETED (sram+0x100c=0x%x)", uc_word);
+		ipa_log(ubuf);
+	}
+	return total;
+}
+
+int
+hakios_ipa_quiesce(bool full_shutdown)
+{
+	if (!g_ipa.initialized) {
+		return 0;
+	}
+
+	/*
+	 * Quiesce barrier (lock order: g_ipa_rx_lock -> g_ipa_tx_lock):
+	 * Wait for any active RX/IRQ poll or BSD TX/QMAP-ctrl caller to finish, then
+	 * mark tx_quiescing=true & wan_chans_up=false so no concurrent caller can touch
+	 * DMA pools, TRE rings, or MMIO once locks are released for hardware teardown.
+	 */
+	ipa_rx_lock();
+	ipa_tx_lock();
+	bool had_wan = g_ipa.wan_chans_up;
+	bool was_hw_up = (g_ipa.state >= HAKIOS_IPA_STATE_HW_UP &&
+	    g_ipa.state != HAKIOS_IPA_STATE_QUIESCED);
+	g_ipa.tx_quiescing = true;
+	g_ipa.wan_chans_up = false;
+	if (full_shutdown) {
+		g_ipa.state = HAKIOS_IPA_STATE_QUIESCED;
+		for (uint32_t i = 0; i < HAKIOS_IPA_PDP_MAX; i++) {
+			__atomic_store_n(&g_ipa.pdp[i].v4_up, false, __ATOMIC_RELEASE);
+			__atomic_store_n(&g_ipa.pdp[i].v6_up, false, __ATOMIC_RELEASE);
+		}
+	} else if (g_ipa.state > HAKIOS_IPA_STATE_HW_UP) {
+		g_ipa.state = HAKIOS_IPA_STATE_HW_UP;
+	}
+	ipa_tx_unlock();
+	ipa_rx_unlock();
+
+	/* Stop WAN data channels first (all concurrent TX/RX paths are now fenced off) */
+	if (had_wan) {
+		(void)gsi_stop_and_reset_channel(IPA_CHAN_MODEM_TX, true);
+		(void)gsi_stop_and_reset_channel(IPA_CHAN_MODEM_RX, true);
+		/* Best-effort Inter-EE halt & flow-control disable on modem pipes */
+		(void)gsi_generic_modem_cmd(HAKIOS_GSI_GENERIC_HALT_CH, HAKIOS_IPA_CH_MODEM_AP_TX);
+		(void)gsi_generic_modem_cmd(HAKIOS_GSI_GENERIC_HALT_CH, HAKIOS_IPA_CH_MODEM_AP_RX);
+		(void)gsi_generic_modem_cmd(HAKIOS_GSI_GENERIC_HALT_CH, HAKIOS_IPA_CH_MODEM_DL_NLO_TX);
+		(void)gsi_generic_modem_cmd(HAKIOS_GSI_GENERIC_DIS_FLOW_CTRL, HAKIOS_IPA_CH_MODEM_AP_RX);
+		ipa_dma_free_mapped(&g_ipa.modem_tx_pool);
+		ipa_dma_free_mapped(&g_ipa.modem_rx_pool);
+		memset(g_ipa.tx_slot_busy, 0, sizeof(g_ipa.tx_slot_busy));
+		g_ipa.tx_slot_cursor = 0u;
+	}
+
+	/* Reset QMI handshake state for next MPSS boot */
+	g_ipa.modem_ind_subscribed = false;
+	g_ipa.modem_init_sent = false;
+	g_ipa.modem_init_acked = false;
+	g_ipa.modem_init_pending = false;
+	g_ipa.modem_drv_complete = false;
+	g_ipa.init_complete_ind_sent = false;
+	g_ipa.smp2p_ready = false;
+
+	if (!full_shutdown) {
+		ipa_rx_lock();
+		ipa_tx_lock();
+		g_ipa.tx_quiescing = false;
+		ipa_tx_unlock();
+		ipa_rx_unlock();
+		return 0;
+	}
+
+#ifndef HAKIOS_IPA_HOST_TEST
+	for (uint32_t i = 0; i < HAKIOS_IPA_PDP_MAX; i++) {
+		if (g_ipa.pdp[i].ifp != NULL) {
+			ifnet_set_flags(g_ipa.pdp[i].ifp, 0, IFF_UP | IFF_RUNNING);
+		}
+	}
+#endif
+
+	/* Full teardown: stop CMD/LAN channels, mask IRQs, drop SMP2P/PAS 15/RPMh/SMMU */
+	(void)gsi_stop_and_reset_channel(IPA_CHAN_CMD_TX, true);
+	(void)gsi_stop_and_reset_channel(IPA_CHAN_LAN_RX, true);
+	ipa_dma_free_mapped(&g_ipa.lan_rx_pool);
+	ipa_dma_free_mapped(&g_ipa.rt_tbl_buf);
+	ipa_dma_free_mapped(&g_ipa.flt_tbl_buf);
+	ipa_dma_free_mapped(&g_ipa.cmd_buf);
+	ipa_dma_free_mapped(&g_ipa.zero_page);
+
+	if (was_hw_up) {
+		ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_IRQ_EN, 0u);
+		ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CNTXT_TYPE_IRQ_MSK, 0u);
+	}
+	if (g_ipa.ops.smp2p_set_clk != NULL) {
+		g_ipa.ops.smp2p_set_clk(g_ipa.ops_ctx, true, false);
+	}
+	if (g_ipa.pas_loaded && g_ipa.ops.pas_shutdown_ipa_fws != NULL) {
+		(void)g_ipa.ops.pas_shutdown_ipa_fws(g_ipa.ops_ctx);
+		g_ipa.pas_loaded = false;
+	}
+	if (g_ipa.rpmh_active && g_ipa.ops.rpmh_vote != NULL) {
+		(void)g_ipa.ops.rpmh_vote(g_ipa.ops_ctx, false);
+		g_ipa.rpmh_active = false;
+	}
+	ipa_smmu_teardown();
+	/* Keep the 4 ml_io_map() MMIO apertures permanently cached across quiesce/restart cycles */
+	ipa_rx_lock();
+	ipa_tx_lock();
+	g_ipa.uc_ready = false;
+	g_ipa.tx_quiescing = false;
+	g_ipa.state = HAKIOS_IPA_STATE_QUIESCED;
+	ipa_tx_unlock();
+	ipa_rx_unlock();
+	return 0;
+}
+
+int
+hakios_ipa_set_pdp_family_state(uint8_t mux_id, uint8_t ip_ver, bool up, uint32_t mtu)
+{
+	if (!g_ipa.initialized || mux_id < HAKIOS_IPA_MUX_MIN || mux_id > HAKIOS_IPA_MUX_MAX) {
+		return EINVAL;
+	}
+	if (ip_ver != 4u && ip_ver != 6u) {
+		return EINVAL;
+	}
+	if (mtu != 0u && (mtu < HAKIOS_IPA_MIN_MTU || mtu > HAKIOS_IPA_MAX_MTU)) {
+		return EINVAL;
+	}
+	struct ipa_pdp_ctx *pdp = &g_ipa.pdp[mux_id - 1u];
+	ipa_tx_lock();
+	if (ip_ver == 4u) {
+		__atomic_store_n(&pdp->v4_up, up, __ATOMIC_RELEASE);
+	} else {
+		__atomic_store_n(&pdp->v6_up, up, __ATOMIC_RELEASE);
+	}
+	if (mtu != 0u) {
+		pdp->mtu = mtu;
+	}
+	bool any_up = pdp->v4_up || pdp->v6_up;
+	ipa_tx_unlock();
+#ifndef HAKIOS_IPA_HOST_TEST
+	if (pdp->ifp != NULL) {
+		if (mtu != 0u) {
+			(void)ifnet_set_mtu(pdp->ifp, mtu);
+		}
+		ifnet_set_flags(pdp->ifp, any_up ? (IFF_UP | IFF_RUNNING) : 0, IFF_UP | IFF_RUNNING);
+	}
+#else
+	(void)any_up;
+#endif
+	return 0;
+}
+
+int
+hakios_ipa_set_qmap_mode(enum hakios_qmap_mode mode, bool ul_csum, bool dl_csum)
+{
+	if (mode != HAKIOS_QMAP_MODE_V1 && mode != HAKIOS_QMAP_MODE_V4 &&
+	    mode != HAKIOS_QMAP_MODE_V5) {
+		return EINVAL;
+	}
+	bool changed = false;
+	bool reconf = false;
+	ipa_rx_lock();
+	ipa_tx_lock();
+	changed = (g_ipa.qmap_mode != mode || g_ipa.ul_csum != ul_csum || g_ipa.dl_csum != dl_csum);
+	g_ipa.qmap_mode = mode;
+	g_ipa.ul_csum = ul_csum;
+	g_ipa.dl_csum = dl_csum;
+	if (changed && g_ipa.wan_chans_up && !g_ipa.tx_quiescing &&
+	    g_ipa.state >= HAKIOS_IPA_STATE_HW_UP && g_ipa.state != HAKIOS_IPA_STATE_QUIESCED) {
+		ipa_update_wan_qmap_regs();
+		reconf = true;
+	}
+	ipa_tx_unlock();
+	ipa_rx_unlock();
+	if (changed && g_ipa.initialized) {
+		char lbuf[96];
+		(void)snprintf(lbuf, sizeof(lbuf),
+		    "qmap mode -> v%u (ul_cs=%u dl_cs=%u wan_reconf=%u)",
+		    (unsigned)mode, ul_csum ? 1u : 0u, dl_csum ? 1u : 0u, reconf ? 1u : 0u);
+		ipa_log(lbuf);
+	}
+	return 0;
+}
+
+void
+hakios_ipa_get_stats(struct hakios_ipa_stats *out)
+{
+	if (out == NULL) {
+		return;
+	}
+	ipa_rx_lock();
+	ipa_tx_lock();
+	*out = g_ipa.stats;
+	out->enabled = g_ipa.initialized ? 1u : 0u;
+	out->state = (uint32_t)g_ipa.state;
+	out->hw_ver = HAKIOS_IPA_HW_VER_5_5;
+	out->qmap_mode = (uint32_t)g_ipa.qmap_mode;
+	out->smmu_ready = g_ipa.smmu_ready ? 1u : 0u;
+	out->smmu_cb = g_ipa.smmu_cb;
+	out->smmu_mapped_pages = g_ipa.smmu_mapped_pages;
+	out->uc_ready = g_ipa.uc_ready ? 1u : 0u;
+	out->smp2p_ready = g_ipa.smp2p_ready ? 1u : 0u;
+	out->pdp_v4_mask = 0u;
+	out->pdp_v6_mask = 0u;
+	for (uint32_t i = 0; i < HAKIOS_IPA_PDP_MAX; i++) {
+		if (g_ipa.pdp[i].v4_up) {
+			out->pdp_v4_mask |= (1u << i);
+		}
+		if (g_ipa.pdp[i].v6_up) {
+			out->pdp_v6_mask |= (1u << i);
+		}
+		out->pdp_mtu[i] = g_ipa.pdp[i].mtu;
+	}
+	ipa_tx_unlock();
+	ipa_rx_unlock();
+}
+
+size_t
+hakios_ipa_format_stats(char *buf, size_t cap)
+{
+	struct hakios_ipa_stats st;
+
+	if (buf == NULL || cap == 0u) {
+		return 0u;
+	}
+	hakios_ipa_get_stats(&st);
+	int n = snprintf(buf, cap,
+	    "en=%u st=%u ver=0x%x qmap=v%u smmu=%u(cb=%u,pg=%u) uc=%u smp2p=%u "
+	    "qmi(reg=%u,req=%u,rsp=%u,done=%u,ind=%u) cmd(%u/%u) irq(g=%u,i=%u,err=0x%x) "
+	    "tx(%u/%uB,d=%u) rx(%u/%uB,d=%u) ctrl(%u/%u) pdp(v4=0x%x,v6=0x%x,mtu=%u/%u/%u/%u)",
+	    st.enabled, st.state, st.hw_ver, st.qmap_mode,
+	    st.smmu_ready, st.smmu_cb, st.smmu_mapped_pages,
+	    st.uc_ready, st.smp2p_ready,
+	    st.qmi_ind_reg_rx, st.qmi_init_req_tx, st.qmi_init_rsp_rx,
+	    st.qmi_drv_done_rx, st.qmi_init_ind_tx,
+	    st.imm_cmds_ok, st.imm_cmds_err,
+	    st.gsi_irqs, st.ipa_irqs, st.gsi_err_log,
+	    st.tx_pkts, st.tx_bytes, st.tx_drops,
+	    st.rx_pkts, st.rx_bytes, st.rx_drops,
+	    st.qmap_ctrl_rx, st.qmap_ctrl_ack_tx,
+	    st.pdp_v4_mask, st.pdp_v6_mask,
+	    st.pdp_mtu[0], st.pdp_mtu[1], st.pdp_mtu[2], st.pdp_mtu[3]);
+	if (n < 0) {
+		buf[0] = '\0';
+		return 0u;
+	}
+	return ((size_t)n >= cap) ? (cap - 1u) : (size_t)n;
+}
+
+/* ---- XNU Read-Only Sysctl & Boot Entry Point ------------------------------------------------ */
+
+#ifndef HAKIOS_IPA_HOST_TEST
+
+static int
+sysctl_nx789j_ipa_stats SYSCTL_HANDLER_ARGS
+{
+	char out[384];
+	size_t len = hakios_ipa_format_stats(out, sizeof(out));
+
+	(void)oidp;
+	(void)arg1;
+	(void)arg2;
+	return SYSCTL_OUT(req, out, len + 1u);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_ipa_stats,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_ipa_stats, "A",
+    "SM8750 NX789J IPA v5.5 / GSI v5.5 cellular data plane statistics");
+
+void
+hakios_ipa_boot_init(void)
+{
+	uint32_t bb_ipa = 0u;
+
+	if (!PE_parse_boot_argn("bb_ipa", &bb_ipa, sizeof(bb_ipa)) || bb_ipa == 0u) {
+		return;
+	}
+	if (hakios_ipa_init(NULL, NULL) != 0) {
+		return;
+	}
+	ipa_pdp_attach_all_ifnets();
+	redwood_tl("ipa-v55: boot_init enabled (bb_ipa=%u, pdp_ip0..3 attached)\n", bb_ipa);
+}
+
+#endif /* !HAKIOS_IPA_HOST_TEST */

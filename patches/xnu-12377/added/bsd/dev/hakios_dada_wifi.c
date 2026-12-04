@@ -16,6 +16,7 @@
  *               (lowdma=, lowdma_mb=), past the sound's first 4 MB, and its SMMU stream (0x1401) passes through.
  */
 #include <kern/clock.h>
+#include <kern/locks.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
@@ -29,6 +30,7 @@
 extern void redwood_tl(const char *format, ...) __printflike(1, 2);
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
+extern lck_mtx_t redwood_smmu_lock;
 extern uint64_t hakios_normal_nc_lo, hakios_normal_nc_hi;   /* osfmk/arm/pmap/pmap.c */
 extern bool hakios_rpmh_regulator(const char *name, uint32_t mv, bool enable, uint32_t mode);
 extern bool hakios_rpmh_level(const char *name, uint32_t level);
@@ -961,11 +963,18 @@ link_up(void)
 static bool
 smmu_pass(uint16_t stream)
 {
-	vm_offset_t smmu = ml_io_map(APPS_SMMU_PHYS, 0x100000);
+	static vm_offset_t cached_smmu = 0;
+	vm_offset_t smmu;
 	uint32_t idr0, idr1, count, banks, pages, bank, slot = ~0u, cb;
+	bool ok = false;
 
+	lck_mtx_lock(&redwood_smmu_lock);
+	if (cached_smmu == 0) {
+		cached_smmu = ml_io_map(APPS_SMMU_PHYS, 0x100000);
+	}
+	smmu = cached_smmu;
 	if (smmu == 0) {
-		return false;
+		goto out_unlock;
 	}
 	idr0 = rd(smmu + 0x20);
 	idr1 = rd(smmu + 0x24);
@@ -974,7 +983,7 @@ smmu_pass(uint16_t stream)
 	pages = 1u << (((idr1 >> 28) & 7) + 1);
 	bank = banks - 1;
 	if ((idr1 >> 31) || banks < 2 || pages > 128) {
-		return false;
+		goto out_unlock;
 	}
 	cb = (pages + bank) * 0x1000;
 	for (uint32_t i = 0; i < count; i++) {
@@ -987,13 +996,15 @@ smmu_pass(uint16_t stream)
 			continue;
 		}
 		if (((smr ^ stream) & 0x7fff & ~mask) == 0) {
-			say("fw: stream %#x is matched already (%u: %#x -> %#x)\n", stream, i, smr, rd(smmu + 0xc00 + 4 * i));
-			return ((rd(smmu + 0xc00 + 4 * i) >> 16) & 3) == 1 ||
-			       ((rd(smmu + 0xc00 + 4 * i) & 0xff) == bank && !(rd(smmu + cb) & 1));
+			uint32_t s2cr = rd(smmu + 0xc00 + 4 * i);
+			say("fw: stream %#x is matched already (%u: %#x -> %#x)\n", stream, i, smr, s2cr);
+			ok = ((s2cr >> 16) & 3) == 1 ||
+			     ((s2cr & 0xff) == bank && !(rd(smmu + cb) & 1));
+			goto out_unlock;
 		}
 	}
 	if (slot == ~0u || (rd(smmu + cb) & 1)) {
-		return false;
+		goto out_unlock;
 	}
 	if (rd(smmu + 0x1000 + 4 * bank) != 0x10000 || rd(smmu + 0x1800 + 4 * bank) != 1) {
 		wr(smmu + cb, 0);
@@ -1003,7 +1014,11 @@ smmu_pass(uint16_t stream)
 	wr(smmu + 0xc00 + 4 * slot, bank);
 	wr(smmu + 0x800 + 4 * slot, (1u << 31) | stream);
 	say("fw: stream %#x passes through: match %u, bank %u\n", stream, slot, bank);
-	return rd(smmu + 0x800 + 4 * slot) == ((1u << 31) | stream);
+	ok = (rd(smmu + 0x800 + 4 * slot) == ((1u << 31) | stream));
+
+out_unlock:
+	lck_mtx_unlock(&redwood_smmu_lock);
+	return ok;
 }
 
 extern const uint8_t *redwood_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
@@ -4174,11 +4189,12 @@ wifi_thread(void *arg, wait_result_t w __unused)
 	/* (after the audio DSP: RPMh's command database and sequencer are set up by then) */
 	ms(20000);
 	{
-		/* the modem first, when it is brought up (dadampss=1): with the Wi-Fi's start beside it, it never came up (w131, w133a) */
+		/* the modem first, when it is brought up (dadampss=1 or mpss_probe>=5): with the Wi-Fi's start beside it, it never came up (w131, w133a) */
 		extern volatile int hakios_mpss_state;
-		uint32_t mpss = 0;
+		uint32_t mpss = 0, mpss_probe = 0;
 
-		if (PE_parse_boot_argn("dadampss", &mpss, sizeof(mpss)) && mpss != 0) {
+		if ((PE_parse_boot_argn("dadampss", &mpss, sizeof(mpss)) && mpss != 0) ||
+		    (PE_parse_boot_argn("mpss_probe", &mpss_probe, sizeof(mpss_probe)) && mpss_probe >= 5)) {
 			for (unsigned waited = 0; hakios_mpss_state == 0 && waited < 150; waited++) {
 				ms(1000);
 			}

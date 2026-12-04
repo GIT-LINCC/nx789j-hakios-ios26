@@ -116,6 +116,7 @@ TRACKED_PATCHES=(
   jb-t114.patch
   hfs-t117.patch
   bcopy-phys-copyin-preempt-t124.patch
+  ipsec-esp-null-guard-bb.patch
   hid-resource-t117.patch
   psci-idle-cpu-sysopt.patch
   sysopt-wave3-sched-vm.patch
@@ -164,6 +165,7 @@ if [ "$NEED_BASE" -eq 1 ]; then
     jb-t114.patch \
     hfs-t117.patch \
     bcopy-phys-copyin-preempt-t124.patch \
+    ipsec-esp-null-guard-bb.patch \
     psci-idle-cpu-sysopt.patch \
     sysopt-wave3-sched-vm.patch; do
     echo "  Applying $pf (--fuzz=0)"
@@ -224,7 +226,11 @@ ordered_bsd = [
     ("bsd/dev/nx789j_spectra_hw.c\tstandard\n", "bsd/dev/nx789j_iris_hw.c\tstandard\n"),
     ("bsd/dev/nx789j_iris_hw.c\tstandard\n", "bsd/dev/nx789j_iris.c\tstandard\n"),
     ("bsd/dev/redwood_image.c\tstandard\n", "bsd/dev/hakios_nx789j_modem.c\tstandard\n"),
-    ("bsd/dev/hakios_nx789j_modem.c\tstandard\n", "bsd/dev/redwood_rtc.c\tstandard\n"),
+    ("bsd/dev/hakios_nx789j_modem.c\tstandard\n", "bsd/dev/hakios_nx789j_tftp.c\tstandard\n"),
+    ("bsd/dev/hakios_nx789j_tftp.c\tstandard\n", "bsd/dev/hakios_bb_efs.c\tstandard\n"),
+    ("bsd/dev/hakios_bb_efs.c\tstandard\n", "bsd/dev/hakios_bb_qmux.c\tstandard\n"),
+    ("bsd/dev/hakios_bb_qmux.c\tstandard\n", "bsd/dev/hakios_ipa_v55.c\tstandard\n"),
+    ("bsd/dev/hakios_ipa_v55.c\tstandard\n", "bsd/dev/redwood_rtc.c\tstandard\n"),
     ("bsd/dev/redwood_rtc.c\tstandard\n", "bsd/dev/redwood_rm_fan.c\tstandard\n"),
     ("bsd/dev/redwood_rm_fan.c\tstandard\n", "bsd/dev/redwood_bt.c\tstandard\n"),
     ("bsd/dev/redwood_bt.c\tstandard\n", "bsd/dev/redwood_sensors.c\tstandard\n"),
@@ -238,10 +244,18 @@ bsd_files.write_text(txt, encoding="utf-8")
 
 iokit_files = xnu / "iokit/conf/files"
 itxt = iokit_files.read_text(encoding="utf-8")
+changed_iokit = False
 if "iokit/Kernel/MiniM2Scaler.cpp" not in itxt:
     needle = "iokit/Kernel/MiniIOSurface.cpp\t\t\toptional iokitcpp\n"
     assert needle in itxt, "MiniIOSurface.cpp anchor not found in iokit/conf/files"
     itxt = itxt.replace(needle, needle + "iokit/Kernel/MiniM2Scaler.cpp\t\t\toptional iokitcpp\n", 1)
+    changed_iokit = True
+if "iokit/Kernel/HakiosBaseband.cpp" not in itxt:
+    needle = "iokit/Kernel/GenericARMPE.cpp\t\t\toptional iokitcpp\n"
+    assert needle in itxt, "GenericARMPE.cpp anchor not found in iokit/conf/files"
+    itxt = itxt.replace(needle, needle + "iokit/Kernel/HakiosBaseband.cpp\t\t\toptional iokitcpp\n", 1)
+    changed_iokit = True
+if changed_iokit:
     iokit_files.write_text(itxt, encoding="utf-8")
 PY
 
@@ -645,6 +659,15 @@ mandatory = [
     obj_root / "bsd/DEVELOPMENT/redwood_battery.o",
     obj_root / "bsd/DEVELOPMENT/redwood_gps.o",
     obj_root / "bsd/DEVELOPMENT/hakios_nx789j_modem.o",
+    obj_root / "bsd/DEVELOPMENT/hakios_nx789j_tftp.o",
+    obj_root / "bsd/DEVELOPMENT/hakios_bb_efs.o",
+    obj_root / "bsd/DEVELOPMENT/hakios_bb_qmux.o",
+    obj_root / "bsd/DEVELOPMENT/hakios_ipa_v55.o",
+    obj_root / "iokit/DEVELOPMENT/HakiosBaseband.cpo",
+    obj_root / "bsd/DEVELOPMENT/redwood_ufs.o",
+    obj_root / "bsd/DEVELOPMENT/redwood_ufshc.o",
+    obj_root / "osfmk/DEVELOPMENT/mc_provider.o",
+    obj_root / "bsd/DEVELOPMENT/esp_core.o",
     obj_root / "bsd/DEVELOPMENT/redwood_fingerprint.o",
     obj_root / "bsd/DEVELOPMENT/vfs_syscalls.o",
 ]
@@ -678,7 +701,14 @@ for obj in mandatory:
         assert "_redwood_rm_fan_init" in dis, "redwood_input.o missing call to _redwood_rm_fan_init"
         assert "_redwood_bt_init" in dis, "redwood_input.o missing call to _redwood_bt_init"
         assert "_redwood_fingerprint_init" in dis, "redwood_input.o missing call to _redwood_fingerprint_init"
-        extra = ", calls fan+bt+fp init=OK"
+        assert "_hakios_ipa_boot_init" in dis, "redwood_input.o missing call to _hakios_ipa_boot_init"
+        extra = ", calls fan+bt+fp+ipa init=OK"
+    elif obj.name == "hakios_nx789j_modem.o":
+        assert "_redwood_gps_init" in dis and "_redwood_gps_bind_transport" in dis, \
+            "hakios_nx789j_modem.o missing inlined GNSS QMI_LOC hooks"
+        assert "_hakios_bb_bridge_start" in dis, \
+            "hakios_nx789j_modem.o missing BB bridge hook"
+        extra = ", BB+GNSS QRTR coexistence=OK"
     elif obj.name == "loader_return.o":
         cnt = dis.count("_redwood_rm_fan_quiesce")
         assert cnt >= 3, f"loader_return.o expected >=3 _redwood_rm_fan_quiesce refs, got {cnt}"
@@ -792,6 +822,29 @@ groups = {
         "_sysctl__hw_nx789j_fp_probe",
         "_sysctl__hw_nx789j_fp_hbm_en",
     ],
+    "bb_m3_efs_tftp_qmux_ipa": [
+        "_hakios_bb_efs_init",
+        "_hakios_bb_efs_gate_check",
+        "_hakios_bb_efs_scsi_gate_eval",
+        "_redwood_ufs_read_lun",
+        "_sysctl__kern_hakios_bb_efs",
+        "_sysctl__kern_hakios_bb_efs_denied",
+        "_hakios_tftp_init",
+        "_hakios_tftp_rx",
+        "_hakios_bb_qmux_init",
+        "_hakios_bb_bridge_enabled",
+        "_hakios_bb_bridge_start",
+        "_hakios_bb_bridge_bind_transport",
+        "_hakios_bb_bridge_qrtr_rx",
+        "_hakios_ipa_boot_init",
+        "_hakios_ipa_init",
+        "_hakios_ipa_hw_start",
+        "_hakios_ipa_data_send",
+        "_sysctl__hw_nx789j_ipa_stats",
+        "_redwood_speaker_set_route",
+        "_hakios_dada_audio_set_voice_mode",
+        "_sysctl__hw_nx789j_voice_mode",
+    ],
     "core_baseline": [
         "_redwood_ufs_init",
         "_ufshc_write",
@@ -854,7 +907,14 @@ if [ "$SKIP_TESTS" -eq 0 ]; then
     scripts/kernel/test_nfc_nci_host.py \
     scripts/kernel/test_gps_host.py \
     scripts/kernel/test_fingerprint_host.py \
-    scripts/kernel/test_fp_persona_host.py; do
+    scripts/kernel/test_fp_persona_host.py \
+    scripts/kernel/test_bb_efs_host.py \
+    scripts/kernel/test_mpss_m1_host.py \
+    scripts/kernel/test_mpss_m2_host.py \
+    scripts/kernel/test_bb_m3_host.py \
+    scripts/kernel/test_ipa_v55_host.py \
+    scripts/kernel/test_ipsec_3des_host.py \
+    scripts/kernel/test_voice_audio_m7_host.py; do
     suite="$(basename "$suite_rel")"
     echo "--- Running $suite ---"
     suite_args=()

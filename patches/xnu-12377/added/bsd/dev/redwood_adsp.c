@@ -673,7 +673,7 @@ doorbells(void)
 			 * from the start -- the modem's and the always-on processor's -- kept the modem from ever saying READY,
 			 * w140m/w141m, where the same boot without it came up, w142m)
 			 */
-			if (!dada || hakios_mpss_state != 1) {
+			if (!dada || hakios_mpss_state == 0) {
 				break;
 			}
 			wr(ipcc.base + IPCC_CLEAR, who);

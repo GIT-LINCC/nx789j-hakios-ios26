@@ -314,6 +314,10 @@ inval_dcache(uint64_t start, uint64_t end)
 /* ------------------------------------------------------------------------ */
 /* Log persistence: raw write to a GPT partition (phone only)               */
 
+static int bb_efs_gate_check(uint8_t lun, uint16_t unit, const char *name,
+    const uint8_t *type_guid, uint64_t start_lba, uint64_t lba, uint64_t count,
+    uint32_t op, const char *caller);
+
 static efi_block_io *
 find_log_partition(void)
 {
@@ -329,6 +333,7 @@ find_log_partition(void)
 	for (uint64_t i = 0; i < count; i++) {
 		efi_partition_info *info;
 		efi_block_io *bio;
+		char pname[36];
 		int match = 1;
 
 		if (EFI_ERROR(BS->handle_protocol(handles[i], &part_guid, (void **)&info)) || info->type != 2) {
@@ -341,6 +346,16 @@ find_log_partition(void)
 			}
 		}
 		if (match && !EFI_ERROR(BS->handle_protocol(handles[i], &blk_guid, (void **)&bio))) {
+			unsigned c = 0;
+			while (c + 1u < sizeof(pname) && info->name[c] != 0) {
+				pname[c] = (info->name[c] < 0x80u) ? (char)info->name[c] : '?';
+				c++;
+			}
+			pname[c] = '\0';
+			if (bb_efs_gate_check(0xffu, 0xffffu, pname, (const uint8_t *)&info->type_guid,
+			    info->start_lba, 0, 0, 1u /* BLOCK_OP_WRITE */, "find_log_partition") != 0) {
+				return NULL;
+			}
 			return bio;
 		}
 	}
@@ -2007,8 +2022,327 @@ ufs_survey(void)
 #define BLOCK_MAX_UNITS    16
 #define BLOCK_PART_UNIT    1u                          /* the entry is a whole logical unit, not a partition */
 #define BLOCK_PART_DSU     2u                          /* the DSU image: blocks mapped through its extents, read only */
-#define BLOCK_OP_READ      0u
-#define BLOCK_OP_WRITE     1u
+#define BLOCK_OP_READ          0u
+#define BLOCK_OP_WRITE         1u
+#define BLOCK_OP_UNMAP         2u
+#define BLOCK_OP_FORMAT        3u
+#define BLOCK_OP_WRITE_BUFFER  4u
+#define BLOCK_OP_FLUSH         5u
+
+/*
+ * Unified Baseband EFS / Slot B Hardware Safety Gate (mirror of bsd/dev/hakios_bb_efs.c).
+ * Always armed on core 0 before any write-class or destructive UFS command executes.
+ */
+/* BB_EFS_LOADER_GATE_START */
+#define BB_EFS_ALLOW               0
+#define BB_EFS_DENY_LUN5           1
+#define BB_EFS_DENY_EFS_NAME       2
+#define BB_EFS_DENY_EFS_GUID       3
+#define BB_EFS_DENY_MODEM          4
+#define BB_EFS_DENY_SLOT_B         5
+#define BB_EFS_DENY_DESTRUCTIVE_OP 6
+#define BB_EFS_DENY_NON_LUN0       7
+#define BB_EFS_DENY_UNKNOWN_TARGET 8
+
+#define BB_NX_LUN4_MODEM_A_FIRST   4870ULL
+#define BB_NX_LUN4_MODEM_A_LAST    94469ULL
+#define BB_NX_LUN4_MODEM_B_FIRST   357184ULL
+#define BB_NX_LUN4_MODEM_B_LAST    446783ULL
+#define BB_NX_LUN4_SLOT_B_FIRST    352320ULL
+#define BB_NX_LUN4_SLOT_B_LAST     696953ULL
+
+#define BB_GUID_BYTES(a, b, c, d0, d1, d2, d3, d4, d5, d6, d7) \
+	{ \
+		(uint8_t)((a) & 0xffu), (uint8_t)(((a) >> 8) & 0xffu), \
+		(uint8_t)(((a) >> 16) & 0xffu), (uint8_t)(((a) >> 24) & 0xffu), \
+		(uint8_t)((b) & 0xffu), (uint8_t)(((b) >> 8) & 0xffu), \
+		(uint8_t)((c) & 0xffu), (uint8_t)(((c) >> 8) & 0xffu), \
+		(d0), (d1), (d2), (d3), (d4), (d5), (d6), (d7) \
+	}
+
+static const uint8_t bb_efs_type_guids[][16] = {
+	/* LUN 5 Qualcomm EFS / calibration Type GUIDs (FS1, FS2, FSG, FSC, ztecfg, ALIGN_TO_128K_2) */
+	BB_GUID_BYTES(0xebbeadafu, 0x22c9u, 0xe33bu, 0x8fu, 0x5du, 0x0eu, 0x81u, 0x68u, 0x6au, 0x68u, 0xcbu),
+	BB_GUID_BYTES(0x0a288b1fu, 0x22c9u, 0xe33bu, 0x8fu, 0x5du, 0x0eu, 0x81u, 0x68u, 0x6au, 0x68u, 0xcbu),
+	BB_GUID_BYTES(0x638ff8e2u, 0x22c9u, 0xe33bu, 0x8fu, 0x5du, 0x0eu, 0x81u, 0x68u, 0x6au, 0x68u, 0xcbu),
+	BB_GUID_BYTES(0x57b90a16u, 0x22c9u, 0xe33bu, 0x8fu, 0x5du, 0x0eu, 0x81u, 0x68u, 0x6au, 0x68u, 0xcbu),
+	BB_GUID_BYTES(0xd0271ee3u, 0x60f5u, 0x571fu, 0xb9u, 0x2au, 0x9du, 0x9cu, 0x6bu, 0x00u, 0x90u, 0x7cu),
+	BB_GUID_BYTES(0x6891a3b7u, 0x0cccu, 0x4705u, 0xbbu, 0x53u, 0x26u, 0x73u, 0xcau, 0xc1u, 0x93u, 0xbdu),
+};
+
+static const uint8_t bb_modem_type_guids[][16] = {
+	/* LUN 4 modem_a / modem_b Type GUIDs */
+	BB_GUID_BYTES(0x77036cd4u, 0x03d5u, 0x42bbu, 0x8eu, 0xd1u, 0x37u, 0xe5u, 0xa8u, 0x8bu, 0xaau, 0x34u),
+	BB_GUID_BYTES(0xebd0a0a2u, 0xb9e5u, 0x4433u, 0x87u, 0xc0u, 0x68u, 0xb6u, 0xb7u, 0x26u, 0x99u, 0xc7u),
+};
+
+static const uint8_t bb_slot_b_type_guids[][16] = {
+	BB_GUID_BYTES(0x1344859du, 0x3a6au, 0x4c14u, 0xa3u, 0x16u, 0x9eu, 0x69u, 0x6bu, 0x3au, 0x54u, 0x00u),
+	BB_GUID_BYTES(0x400ffdcdu, 0x22e0u, 0x47e7u, 0x9au, 0x23u, 0xf1u, 0x6eu, 0xd9u, 0x38u, 0x23u, 0x88u),
+	BB_GUID_BYTES(0x20117f86u, 0xe985u, 0x4357u, 0xb9u, 0xeeu, 0x37u, 0x4bu, 0xc1u, 0xd8u, 0x48u, 0x7du),
+	BB_GUID_BYTES(0x6d286a7fu, 0x9f1eu, 0x46b3u, 0xacu, 0xf4u, 0x96u, 0xa0u, 0x59u, 0x1fu, 0xe6u, 0x6fu),
+	BB_GUID_BYTES(0x24d0d418u, 0xd31du, 0x4d8du, 0xacu, 0x2cu, 0x4du, 0x43u, 0x05u, 0x18u, 0x84u, 0x50u),
+	BB_GUID_BYTES(0xbd6928a1u, 0x4ce0u, 0xa038u, 0x4fu, 0x3au, 0x14u, 0x95u, 0xe3u, 0xedu, 0xdfu, 0xfbu),
+	BB_GUID_BYTES(0x7efe5010u, 0x2a1au, 0x4a1au, 0xb8u, 0xbcu, 0x99u, 0x02u, 0x57u, 0x81u, 0x35u, 0x12u),
+	BB_GUID_BYTES(0x6cb747f1u, 0xc2efu, 0x4092u, 0xadu, 0xd0u, 0xcau, 0x39u, 0xf7u, 0x9cu, 0x7au, 0xf4u),
+	BB_GUID_BYTES(0xa053aa7fu, 0x40b8u, 0x4b1cu, 0xbau, 0x08u, 0x2fu, 0x68u, 0xacu, 0x71u, 0xa4u, 0xf4u),
+	BB_GUID_BYTES(0xe1a6a689u, 0x0c8du, 0x4cc6u, 0xb4u, 0xe8u, 0x55u, 0xa4u, 0x32u, 0x0fu, 0xbdu, 0x8au),
+	BB_GUID_BYTES(0x4b7a15d6u, 0x322cu, 0x42acu, 0x81u, 0x10u, 0x88u, 0xb7u, 0xdau, 0x0cu, 0x5du, 0x77u),
+	BB_GUID_BYTES(0xe5b0f3f7u, 0x6606u, 0x43dau, 0xbcu, 0xe1u, 0x84u, 0xdcu, 0x0au, 0x23u, 0x9du, 0xddu),
+	BB_GUID_BYTES(0xd504d6dbu, 0xfa92u, 0x4853u, 0xb5u, 0x9eu, 0xc7u, 0xf2u, 0x92u, 0xe2u, 0xeau, 0x19u),
+	BB_GUID_BYTES(0xdea0ba2cu, 0xcbddu, 0x4805u, 0xb4u, 0xf9u, 0xf4u, 0x28u, 0x25u, 0x1cu, 0x3eu, 0x98u),
+	BB_GUID_BYTES(0x5a325ae4u, 0x4276u, 0xb66du, 0x0au, 0xddu, 0x34u, 0x94u, 0xdfu, 0x27u, 0x70u, 0x6au),
+};
+
+static inline char
+bb_efs_tolower(char c)
+{
+	return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
+}
+
+static size_t
+bb_efs_strlen(const char *s)
+{
+	size_t n = 0;
+
+	if (s == NULL) {
+		return 0;
+	}
+	while (s[n] != '\0') {
+		n++;
+	}
+	return n;
+}
+
+static int
+bb_efs_streq_ci(const char *a, const char *b)
+{
+	if (a == NULL || b == NULL) {
+		return 0;
+	}
+	while (*a != '\0' && *b != '\0') {
+		if (bb_efs_tolower(*a) != bb_efs_tolower(*b)) {
+			return 0;
+		}
+		a++;
+		b++;
+	}
+	return *a == '\0' && *b == '\0';
+}
+
+static int
+bb_efs_prefix_ci(const char *s, const char *prefix)
+{
+	if (s == NULL || prefix == NULL) {
+		return 0;
+	}
+	while (*prefix != '\0') {
+		if (bb_efs_tolower(*s) != bb_efs_tolower(*prefix)) {
+			return 0;
+		}
+		s++;
+		prefix++;
+	}
+	return 1;
+}
+
+static int
+bb_efs_ends_slot_b(const char *name)
+{
+	size_t n = bb_efs_strlen(name);
+
+	return n >= 2u && name[n - 2u] == '_' && bb_efs_tolower(name[n - 1u]) == 'b';
+}
+
+static int
+bb_efs_guid_match(const uint8_t *guid, const uint8_t table[][16], size_t count)
+{
+	if (guid == NULL) {
+		return 0;
+	}
+	for (size_t i = 0; i < count; i++) {
+		if (memcmp(guid, table[i], 16u) == 0) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static int
+bb_efs_lba_overlaps(uint64_t base, uint64_t lba, uint64_t count, uint64_t first, uint64_t last)
+{
+	uint64_t r0, r1;
+
+	if (base > ~0ULL - lba) {
+		return 1;
+	}
+	r0 = base + lba;
+	if (count == 0ULL) {
+		return r0 >= first && r0 <= last;
+	}
+	if (r0 > ~0ULL - (count - 1ULL)) {
+		return 1;
+	}
+	r1 = r0 + (count - 1ULL);
+	return r0 <= last && r1 >= first;
+}
+
+static const char *
+bb_efs_reason_str(int reason)
+{
+	switch (reason) {
+	case BB_EFS_ALLOW:               return "ALLOW";
+	case BB_EFS_DENY_LUN5:           return "LUN5_PROTECTED";
+	case BB_EFS_DENY_EFS_NAME:       return "LUN5_EFS_GPT_NAME";
+	case BB_EFS_DENY_EFS_GUID:       return "LUN5_EFS_GPT_GUID";
+	case BB_EFS_DENY_MODEM:          return "LUN4_MODEM_PROTECTED";
+	case BB_EFS_DENY_SLOT_B:         return "SLOT_B_PROTECTED";
+	case BB_EFS_DENY_DESTRUCTIVE_OP: return "DESTRUCTIVE_OP_FORBIDDEN";
+	case BB_EFS_DENY_NON_LUN0:       return "NON_LUN0_WRITE_FORBIDDEN";
+	case BB_EFS_DENY_UNKNOWN_TARGET: return "UNKNOWN_TARGET_FORBIDDEN";
+	default:                         return "UNKNOWN_DENY";
+	}
+}
+
+static int
+bb_efs_scsi_op_is_write(uint8_t cdb0)
+{
+	switch (cdb0) {
+	case 0x00u: /* TEST UNIT READY */
+	case 0x03u: /* REQUEST SENSE */
+	case 0x12u: /* INQUIRY */
+	case 0x25u: /* READ CAPACITY(10) */
+	case 0x28u: /* READ(10) */
+	case 0x88u: /* READ(16) */
+	case 0x9eu: /* SERVICE ACTION IN(16) */
+		return 0;
+	default:
+		return 1;
+	}
+}
+
+static int
+bb_efs_scsi_gate_eval(uint8_t lun, uint32_t direction, const uint8_t *cdb, unsigned cdb_len)
+{
+	uint8_t op;
+
+	if (cdb == NULL || cdb_len == 0u) {
+		return BB_EFS_DENY_DESTRUCTIVE_OP;
+	}
+	op = cdb[0];
+	if (op == 0x1bu && lun == 0xd0u && direction == 0u) {
+		return BB_EFS_ALLOW;
+	}
+	if (!bb_efs_scsi_op_is_write(op) && direction != 1u) {
+		return BB_EFS_ALLOW;
+	}
+	if (lun == 5u) {
+		return BB_EFS_DENY_LUN5;
+	}
+	if (lun == 2u) {
+		return BB_EFS_DENY_SLOT_B;
+	}
+	if (lun == 4u) {
+		if ((op == 0x2au || op == 0x2eu) && cdb_len >= 10u) {
+			uint64_t lba = ((uint64_t)cdb[2] << 24) | ((uint64_t)cdb[3] << 16) |
+			    ((uint64_t)cdb[4] << 8) | (uint64_t)cdb[5];
+			uint64_t cnt = ((uint64_t)cdb[7] << 8) | (uint64_t)cdb[8];
+
+			if (bb_efs_lba_overlaps(0ULL, lba, cnt, BB_NX_LUN4_MODEM_A_FIRST, BB_NX_LUN4_MODEM_A_LAST) ||
+			    bb_efs_lba_overlaps(0ULL, lba, cnt, BB_NX_LUN4_MODEM_B_FIRST, BB_NX_LUN4_MODEM_B_LAST)) {
+				return BB_EFS_DENY_MODEM;
+			}
+			if (bb_efs_lba_overlaps(0ULL, lba, cnt, BB_NX_LUN4_SLOT_B_FIRST, BB_NX_LUN4_SLOT_B_LAST)) {
+				return BB_EFS_DENY_SLOT_B;
+			}
+		}
+		return BB_EFS_DENY_NON_LUN0;
+	}
+	if (op != 0x2au && op != 0x35u) {
+		return BB_EFS_DENY_DESTRUCTIVE_OP;
+	}
+	if (lun != 0u) {
+		return BB_EFS_DENY_NON_LUN0;
+	}
+	return BB_EFS_ALLOW;
+}
+
+static int
+bb_efs_gate_eval(uint8_t lun, uint16_t unit, const char *name, const uint8_t *type_guid,
+    uint64_t start_lba, uint64_t lba, uint64_t count, uint32_t op)
+{
+	if (op == BLOCK_OP_READ) {
+		return BB_EFS_ALLOW;
+	}
+	if (lun == 5u || unit == 5u || bb_efs_streq_ci(name, "unit5") || bb_efs_streq_ci(name, "sdf")) {
+		return BB_EFS_DENY_LUN5;
+	}
+	if (name != NULL && (
+	    bb_efs_prefix_ci(name, "modemst") ||
+	    bb_efs_streq_ci(name, "fsg") ||
+	    bb_efs_streq_ci(name, "fsc") ||
+	    bb_efs_streq_ci(name, "ztecfg") ||
+	    bb_efs_streq_ci(name, "ALIGN_TO_128K_2"))) {
+		return BB_EFS_DENY_EFS_NAME;
+	}
+	if (bb_efs_guid_match(type_guid, bb_efs_type_guids,
+	    sizeof(bb_efs_type_guids) / sizeof(bb_efs_type_guids[0]))) {
+		return BB_EFS_DENY_EFS_GUID;
+	}
+	if (name != NULL && (
+	    bb_efs_streq_ci(name, "modem_a") ||
+	    bb_efs_streq_ci(name, "modem_b") ||
+	    bb_efs_streq_ci(name, "modem"))) {
+		return BB_EFS_DENY_MODEM;
+	}
+	if (bb_efs_guid_match(type_guid, bb_modem_type_guids,
+	    sizeof(bb_modem_type_guids) / sizeof(bb_modem_type_guids[0]))) {
+		return BB_EFS_DENY_MODEM;
+	}
+	if ((lun == 4u || unit == 4u || bb_efs_streq_ci(name, "unit4") || bb_efs_streq_ci(name, "sde")) &&
+	    (bb_efs_lba_overlaps(start_lba, lba, count, BB_NX_LUN4_MODEM_A_FIRST, BB_NX_LUN4_MODEM_A_LAST) ||
+	     bb_efs_lba_overlaps(start_lba, lba, count, BB_NX_LUN4_MODEM_B_FIRST, BB_NX_LUN4_MODEM_B_LAST))) {
+		return BB_EFS_DENY_MODEM;
+	}
+	if (bb_efs_ends_slot_b(name) || bb_efs_streq_ci(name, "apdpb") ||
+	    bb_efs_streq_ci(name, "unit2") || bb_efs_streq_ci(name, "sdc") ||
+	    lun == 2u || unit == 2u) {
+		return BB_EFS_DENY_SLOT_B;
+	}
+	if (bb_efs_guid_match(type_guid, bb_slot_b_type_guids,
+	    sizeof(bb_slot_b_type_guids) / sizeof(bb_slot_b_type_guids[0]))) {
+		return BB_EFS_DENY_SLOT_B;
+	}
+	if ((lun == 4u || unit == 4u || bb_efs_streq_ci(name, "unit4") || bb_efs_streq_ci(name, "sde")) &&
+	    bb_efs_lba_overlaps(start_lba, lba, count, BB_NX_LUN4_SLOT_B_FIRST, BB_NX_LUN4_SLOT_B_LAST)) {
+		return BB_EFS_DENY_SLOT_B;
+	}
+	if (op != BLOCK_OP_WRITE && op != BLOCK_OP_FLUSH) {
+		return BB_EFS_DENY_DESTRUCTIVE_OP;
+	}
+	if (lun == 0xffu && unit == 0xffffu &&
+	    !(name != NULL &&
+	      (bb_efs_streq_ci(name, "userdata") || bb_efs_streq_ci(name, "var")))) {
+		return BB_EFS_DENY_UNKNOWN_TARGET;
+	}
+	if ((lun != 0xffu && lun != 0u) || (unit != 0xffffu && unit != 0u)) {
+		return BB_EFS_DENY_NON_LUN0;
+	}
+	return BB_EFS_ALLOW;
+}
+
+static inline uint64_t
+bb_efs_gate_blocks(uint64_t len)
+{
+	if (len == 0ULL) {
+		return 0ULL;
+	}
+	if (len <= ~0ULL - 4095ULL) {
+		return (len + 4095ULL) / 4096ULL;
+	}
+	return (len - 1ULL) / 4096ULL + 1ULL;
+}
+/* BB_EFS_LOADER_GATE_END */
 
 /*
  * The one partition a write may reach, and from which of its blocks. darwin is the port's own
@@ -2126,15 +2460,38 @@ static struct loader_block block_shared __attribute__((aligned(0x2000)));
 static void block_io2_probe(efi_handle h, efi_block_io *bio);
 static int block_probe_requested;       /* ufs_probe=1: block_io2_probe() at block_start() */
 static efi_block_io *block_bios[BLOCK_MAX_PARTS];
+static efi_guid block_part_tguid[BLOCK_MAX_PARTS];
+static efi_guid block_part_uguid[BLOCK_MAX_PARTS];
+static uint8_t block_part_has_guid[BLOCK_MAX_PARTS];
 static int block_enabled;
 static int block_write_requested;       /* ufs_write=1 on the command line */
 static int block_write_part = -1;       /* the only partition a write may reach; -1: none, writes refused */
 static uint64_t block_write_first_lba;  /* inclusive lower bound in partition blocks */
 static uint64_t block_write_end_lba;    /* exclusive upper bound in partition blocks */
 static int block_dsu_part = -1;         /* the DSU image's entry (BLOCK_PART_DSU); -1: none */
-static uint64_t block_writes, block_writes_refused, block_write_bytes;
+static uint64_t block_writes, block_writes_refused, block_write_bytes, block_efs_denied;
 static int block_writes_dirty;
 #define BLOCK_STREAM_VERIFY_MAX 16ULL /* <= 64 KiB (slot headers / small metadata): full sync+readback+CRC */
+
+static int
+bb_efs_gate_check(uint8_t lun, uint16_t unit, const char *name, const uint8_t *type_guid,
+    uint64_t start_lba, uint64_t lba, uint64_t count, uint32_t op, const char *caller)
+{
+	int reason = bb_efs_gate_eval(lun, unit, name, type_guid, start_lba, lba, count, op);
+
+	if (reason == BB_EFS_ALLOW) {
+		return 0;
+	}
+	block_efs_denied++;
+	if (block_efs_denied <= 64ULL || (block_efs_denied & (block_efs_denied - 1ULL)) == 0ULL) {
+		print("bb_efs: loader DENY[%s] caller=%s op=%d lun=%d unit=%d part=%s lba=%d cnt=%d denied=%d\n",
+		    bb_efs_reason_str(reason), caller != NULL ? caller : "loader",
+		    (uint64_t)op, (uint64_t)lun, (uint64_t)unit,
+		    (name != NULL && name[0] != '\0') ? name : "(unnamed)",
+		    lba, count, block_efs_denied);
+	}
+	return -1;
+}
 
 /* the bytes of a device path before its end node */
 static uint64_t
@@ -2471,8 +2828,9 @@ static uint8_t nx_ufs_dma[kDmaBytes] __attribute__((aligned(4096)));
 static int nx_ufshc_saved, nx_ufshc_active, nx_ufshc_ready, nx_ufshc_poisoned, nx_ufshc_parts_ready;
 static uint32_t nx_fw_utrlba, nx_fw_utrlbau, nx_fw_utrlrsr;
 static uint64_t nx_meta_start_lba, nx_data_start_lba;
-static efi_block_media nx_meta_media, nx_data_media;
-static efi_block_io nx_meta_bio, nx_data_bio;
+static efi_block_media nx_meta_media, nx_data_media, nx_lun5_media;
+static efi_block_io nx_meta_bio, nx_data_bio, nx_lun5_bio;
+static int nx_lun5_ready;
 #define NX_MAX_RO_PARTS 12U
 struct nx_ro_part {
 	char name[24];
@@ -3068,6 +3426,51 @@ nx_ufshc_query_read(uint8_t opcode, uint8_t idn, uint32_t *val_out)
 	return 0;
 }
 
+/*
+ * D1-2b armed write/flush guard for bare-metal UFSHCI SCSI commands:
+ * both WRITE(10) (direction=1) and SYNCHRONIZE CACHE(10) (cdb[0]=0x35, direction=0)
+ * require an armed write window on LUN 0 and strict CDB/window validation.
+ */
+/* BB_EFS_LOADER_SCSI_EX_GUARD_START */
+static int
+nx_ufshc_scsi_write_guard(uint8_t lun, uint32_t direction, const uint8_t *cdb,
+    unsigned cdb_len, uint32_t data_bytes, int armed)
+{
+	if (cdb == NULL || cdb_len == 0U || cdb_len > 16U) {
+		return -1;
+	}
+	if (direction == 1U || cdb[0] == 0x35U) {
+		uint64_t cdb_lba, cdb_blks;
+
+		if (!armed || lun != 0U || cdb_len < 10U) {
+			return -1;
+		}
+		cdb_lba = ((uint64_t)cdb[2] << 24) | ((uint64_t)cdb[3] << 16) |
+		    ((uint64_t)cdb[4] << 8) | (uint64_t)cdb[5];
+		cdb_blks = ((uint64_t)cdb[7] << 8) | (uint64_t)cdb[8];
+		if (cdb[0] == 0x35U) {
+			if (direction != 0U || data_bytes != 0U ||
+			    cdb[1] != 0U || cdb[6] != 0U || cdb[9] != 0U) {
+				return -1;
+			}
+			if ((cdb_lba != 0ULL || cdb_blks != 0ULL) &&
+			    !nx_write_range_ok(cdb_lba, cdb_blks, BLOCK_NX_ABS_WRITE_FIRST, BLOCK_NX_ABS_WRITE_END)) {
+				return -1;
+			}
+		} else {
+			if (cdb[0] != 0x2aU) {
+				return -1;
+			}
+			if (!nx_write_range_ok(cdb_lba, cdb_blks, BLOCK_NX_ABS_WRITE_FIRST, BLOCK_NX_ABS_WRITE_END) ||
+			    data_bytes != cdb_blks * 4096ULL) {
+				return -1;
+			}
+		}
+	}
+	return 0;
+}
+/* BB_EFS_LOADER_SCSI_EX_GUARD_END */
+
 /* SCSI command over UTP: direction 0 (no data), 2 (device -> host read), or 1 (host -> device write). */
 static int
 nx_ufshc_scsi_ex(uint8_t lun, uint32_t direction, const uint8_t *cdb, unsigned cdb_len, uint32_t data_bytes,
@@ -3082,20 +3485,21 @@ nx_ufshc_scsi_ex(uint8_t lun, uint32_t direction, const uint8_t *cdb, unsigned c
 	if (cdb == NULL || cdb_len == 0 || cdb_len > 16U || data_bytes > kDataMax || (data_bytes & 3U) != 0) {
 		return -1;
 	}
-	if (direction == 1U) {
-		uint64_t cdb_lba, cdb_blks;
-
-		if (!block_write_requested || nx_unixnu_bio == NULL || lun != 0U ||
-		    cdb_len < 10U || cdb[0] != 0x2aU) {
+	{
+		int scsi_deny = bb_efs_scsi_gate_eval(lun, direction, cdb, cdb_len);
+		if (scsi_deny != BB_EFS_ALLOW) {
+			block_efs_denied++;
+			if (block_efs_denied <= 64ULL || (block_efs_denied & (block_efs_denied - 1ULL)) == 0ULL) {
+				print("bb_efs: scsi DENY[%s] lun=%d dir=%d cdb0=%x len=%d denied=%d\n",
+				    bb_efs_reason_str(scsi_deny), (uint64_t)lun, (uint64_t)direction,
+				    (uint64_t)cdb[0], (uint64_t)data_bytes, block_efs_denied);
+			}
 			return -1;
 		}
-		cdb_lba = ((uint64_t)cdb[2] << 24) | ((uint64_t)cdb[3] << 16) |
-		    ((uint64_t)cdb[4] << 8) | (uint64_t)cdb[5];
-		cdb_blks = ((uint64_t)cdb[7] << 8) | (uint64_t)cdb[8];
-		if (!nx_write_range_ok(cdb_lba, cdb_blks, BLOCK_NX_ABS_WRITE_FIRST, BLOCK_NX_ABS_WRITE_END) ||
-		    data_bytes != cdb_blks * 4096ULL) {
-			return -1;
-		}
+	}
+	if (nx_ufshc_scsi_write_guard(lun, direction, cdb, cdb_len, data_bytes,
+	    block_write_requested && nx_unixnu_bio != NULL) != 0) {
+		return -1;
 	}
 	if (!nx_ufshc_clear_ucd()) {
 		return -2;
@@ -3201,6 +3605,10 @@ nx_bio_write_blocks(efi_block_io *self, uint32_t media_id, uint64_t lba, uint64_
 	    rp->end_lba != BLOCK_NX_UNIXNU_LAST || rp->media.last_block != BLOCK_NX_UNIXNU_BLOCKS - 1ULL) {
 		return 0x800000000000000FULL;
 	}
+	if (bb_efs_gate_check(rp->lun, 0xffffu, rp->name, (const uint8_t *)&rp->type_guid,
+	    rp->start_lba, lba, blocks, BLOCK_OP_WRITE, "nx_bio_write_blocks") != 0) {
+		return 0x800000000000000FULL;
+	}
 	abs_lba = rp->start_lba + lba;
 	if (!nx_write_range_ok(abs_lba, blocks, BLOCK_NX_ABS_WRITE_FIRST, BLOCK_NX_ABS_WRITE_END)) {
 		return 0x800000000000000FULL;
@@ -3225,6 +3633,10 @@ nx_bio_flush_blocks(efi_block_io *self)
 	uint32_t scsi = 0;
 
 	if (!block_write_requested || nx_unixnu_bio == NULL || self != nx_unixnu_bio || !nx_ufshc_ready) {
+		return 0x800000000000000FULL;
+	}
+	if (bb_efs_gate_check(0u, 0xffffu, "unixnu", NULL, BLOCK_NX_UNIXNU_FIRST, 0, 0,
+	    BLOCK_OP_FLUSH, "nx_bio_flush_blocks") != 0) {
 		return 0x800000000000000FULL;
 	}
 	if (nx_ufshc_scsi_ex(0U, 0U, sync_cdb, 10U, 0U, 5000000ULL, &scsi) != 0) {
@@ -3310,6 +3722,9 @@ nx_bio_read_blocks(efi_block_io *self, uint32_t media_id, uint64_t lba, uint64_t
 		start_lba = nx_meta_start_lba;
 	} else if (self == &nx_data_bio) {
 		start_lba = nx_data_start_lba;
+	} else if (self == &nx_lun5_bio) {
+		lun = 5U;
+		start_lba = 0ULL;
 	} else {
 		uint32_t k;
 		for (k = 0; k < nx_ro_part_count; k++) {
@@ -3485,6 +3900,7 @@ nx_ufshc_restore(const char *when)
 	nx_ufshc_active = 0;
 	nx_ufshc_ready = 0;
 	nx_ufshc_parts_ready = 0;
+	nx_lun5_ready = 0;
 	nx_unixnu_gpt_count = 0;
 	nx_unixnu_bio = NULL;
 }
@@ -3507,6 +3923,7 @@ nx_ufshc_init(void)
 	nx_ufshc_poisoned = 0;
 	nx_ufshc_ready = 0;
 	nx_ufshc_parts_ready = 0;
+	nx_lun5_ready = 0;
 	nx_unixnu_gpt_count = 0;
 	nx_unixnu_bio = NULL;
 	nx_ufshc_reads = 0;
@@ -3860,6 +4277,9 @@ nx_ufshc_init(void)
 						}
 						rp->lun = 4U;
 						rp->start_lba = ef;
+						rp->end_lba = el;
+						memcpy(&rp->type_guid, e + 0, sizeof(rp->type_guid));
+						memcpy(&rp->unique_guid, e + 16, sizeof(rp->unique_guid));
 						rp->media.media_id = 10U + nx_ro_part_count;
 						rp->media.present = 1U;
 						rp->media.logical = 1U;
@@ -3876,6 +4296,49 @@ nx_ufshc_init(void)
 						break;
 					}
 				}
+			}
+		}
+	}
+	/* Also expose strictly read-only whole LUN 5 ("unit5") for kernel bb_efs GPT snapshot */
+	{
+		static const uint8_t tur[6] = { 0, 0, 0, 0, 0, 0 };
+		int lun5_ok = 0;
+
+		for (unsigned attempt = 0; attempt < 8U; attempt++) {
+			uint32_t scsi = 0;
+			if (nx_ufshc_scsi(5U, tur, 6U, 0, 200000ULL, &scsi) == 0) {
+				lun5_ok = 1;
+				break;
+			}
+			nx_delay_us(5000);
+		}
+		if (lun5_ok && nx_ufshc_read4k(5U, 1ULL, 1U, ufs_buffer) &&
+		    nx_le32(ufs_buffer) == 0x20494645U && nx_le32(ufs_buffer + 4) == 0x54524150U &&
+		    nx_le32(ufs_buffer + 84) == 128U) {
+			uint32_t l5_hb = nx_le32(ufs_buffer + 12);
+			uint64_t l5_bak = nx_le64(ufs_buffer + 32);
+
+			if (nx_le32(ufs_buffer + 8) == 0x00010000U && l5_hb >= 92U && l5_hb <= 4096U &&
+			    nx_le64(ufs_buffer + 24) == 1ULL &&
+			    nx_gpt_crc32(ufs_buffer, l5_hb, 1) == nx_le32(ufs_buffer + 16) &&
+			    l5_bak > 1ULL && l5_bak < 262144ULL) {
+				memset(&nx_lun5_media, 0, sizeof(nx_lun5_media));
+				nx_lun5_media.media_id = 5U;
+				nx_lun5_media.present = 1U;
+				nx_lun5_media.logical = 0U;
+				nx_lun5_media.read_only = 1U;
+				nx_lun5_media.block_size = 4096U;
+				nx_lun5_media.io_align = 4096U;
+				nx_lun5_media.last_block = l5_bak;
+				memset(&nx_lun5_bio, 0, sizeof(nx_lun5_bio));
+				nx_lun5_bio.revision = 0x00010000ULL;
+				nx_lun5_bio.media = &nx_lun5_media;
+				nx_lun5_bio.read_blocks = nx_bio_read_blocks;
+				nx_lun5_bio.write_blocks = NULL;
+				nx_lun5_bio.flush_blocks = NULL;
+				nx_lun5_ready = 1;
+				print("ufs: nx789j: ro unit5 (LUN5) ready (%d blocks, writes permanently disabled)\n",
+				    nx_lun5_media.last_block + 1ULL);
 			}
 		}
 	}
@@ -4173,6 +4636,9 @@ block_start(void)
 	uint64_t nunits = 0;
 
 	memset(&block_shared, 0, sizeof(block_shared));
+	memset(block_part_tguid, 0, sizeof(block_part_tguid));
+	memset(block_part_uguid, 0, sizeof(block_part_uguid));
+	memset(block_part_has_guid, 0, sizeof(block_part_has_guid));
 	block_tables();
 	/* the logical units: the block devices that are not partitions of another */
 	if (!EFI_ERROR(BS->locate_handle_buffer(ByProtocol, &blk_guid, NULL, &count, &handles))) {
@@ -4230,7 +4696,12 @@ block_start(void)
 				}
 			}
 		}
-		if (block_write_requested && block_is_darwin(info, bio, bp)) {
+		block_part_tguid[block_shared.parts] = info->type_guid;
+		block_part_uguid[block_shared.parts] = info->unique_guid;
+		block_part_has_guid[block_shared.parts] = 1u;
+		if (block_write_requested && block_is_darwin(info, bio, bp) &&
+		    bb_efs_gate_check(bp->lun, bp->unit, bp->name, (const uint8_t *)&info->type_guid,
+		        bp->start_lba, BLOCK_WRITE_FIRST, 1, BLOCK_OP_WRITE, "block_start_darwin") == 0) {
 			block_write_part = (int)block_shared.parts;
 			block_write_first_lba = BLOCK_WRITE_FIRST;
 			block_write_end_lba = bp->blocks;
@@ -4295,13 +4766,19 @@ block_start(void)
 			bp->blocks = rp->media.last_block + 1ULL;
 			bp->start_lba = rp->start_lba;
 			bp->unit = 0xffff;
-			bp->lun = 0xff; /* keep kernel native UFS off so all reads use nx_ufshc mailbox cleanly */
+			bp->lun = rp->lun;
+			block_part_tguid[block_shared.parts] = rp->type_guid;
+			block_part_uguid[block_shared.parts] = rp->unique_guid;
+			block_part_has_guid[block_shared.parts] = 1u;
 
 			if (block_write_requested && nx_unixnu_gpt_count == 1U && unixnu_count == 1U &&
 			    str_eq(rp->name, "unixnu")) {
 				const char *why = NULL;
 
-				if (rp->lun != 0U) {
+				if (bb_efs_gate_check(rp->lun, 0xffffu, rp->name, (const uint8_t *)&rp->type_guid,
+				    rp->start_lba, BLOCK_NX_WRITE_FIRST, 1, BLOCK_OP_WRITE, "block_start_unixnu") != 0) {
+					why = "refused by baseband EFS hardware safety gate";
+				} else if (rp->lun != 0U) {
 					why = "not on LUN 0";
 				} else if (memcmp(&rp->type_guid, &nx_type, sizeof(nx_type)) != 0) {
 					why = "type GUID mismatch";
@@ -4328,6 +4805,20 @@ block_start(void)
 				}
 			}
 			block_bios[block_shared.parts++] = &rp->bio;
+		}
+		if (nx_lun5_ready && block_shared.parts < BLOCK_MAX_PARTS) {
+			struct loader_block_part *bp = &block_shared.part[block_shared.parts];
+
+			memset(bp, 0, sizeof(*bp));
+			bp->name[0] = 'u', bp->name[1] = 'n', bp->name[2] = 'i', bp->name[3] = 't', bp->name[4] = '5';
+			bp->block_size = 4096U;
+			bp->blocks = nx_lun5_media.last_block + 1ULL;
+			bp->start_lba = 0ULL;
+			bp->unit = 5U;
+			bp->lun = 5U;
+			bp->flags = BLOCK_PART_UNIT;
+			block_bios[block_shared.parts++] = &nx_lun5_bio;
+			nunits++;
 		}
 	}
 	/*
@@ -4378,7 +4869,7 @@ block_start(void)
 	hc_log_skips = 0;
 	/* per run, like the two above: this loader stays resident across runs, and a tally carried
 	 * over from the run before is read as this one's */
-	block_writes = block_writes_refused = block_write_bytes = 0;
+	block_writes = block_writes_refused = block_write_bytes = block_efs_denied = 0;
 	block_writes_dirty = 0;
 	if (block_write_part >= 0) {
 		block_shared.write_part_plus_one = (uint32_t)block_write_part + 1;
@@ -4497,6 +4988,21 @@ block_poll(void)
 	op = block_shared.ask.op;
 	started = READ_SYSREG(CNTVCT_EL0);
 	bytes = 0;
+	if (op != BLOCK_OP_READ) {
+		uint8_t glun = (part < block_shared.parts) ? block_shared.part[part].lun : 0xffu;
+		uint16_t gunit = (part < block_shared.parts) ? block_shared.part[part].unit : 0xffffu;
+		const char *gname = (part < block_shared.parts) ? block_shared.part[part].name : NULL;
+		const uint8_t *gtguid = (part < block_shared.parts && block_part_has_guid[part])
+		    ? (const uint8_t *)&block_part_tguid[part] : NULL;
+		uint64_t gstart = (part < block_shared.parts) ? block_shared.part[part].start_lba : 0ULL;
+
+		if (bb_efs_gate_check(glun, gunit, gname, gtguid, gstart, lba, count, op, "block_poll") != 0) {
+			block_writes_refused++;
+			s = 0x800000000000000FULL;      /* EFI_ACCESS_DENIED */
+			bytes = 0;
+			goto block_poll_done;
+		}
+	}
 	if (part < block_shared.parts && count != 0 && count <= BLOCK_BUFFER_SIZE / block_shared.part[part].block_size &&
 	    lba < block_shared.part[part].blocks && count <= block_shared.part[part].blocks - lba) {
 		efi_block_io *bio = block_bios[part];
@@ -4590,6 +5096,7 @@ block_poll(void)
 			bytes = 0;              /* an operation this loader does not know: nothing is touched */
 		}
 	}
+block_poll_done:
 	block_shared.answer.status = (int64_t)s;
 	block_shared.answer.ticks += READ_SYSREG(CNTVCT_EL0) - started;
 	if (EFI_ERROR(s)) {
@@ -6341,11 +6848,11 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		print("ufs: the kernel put its own list in %d times and took it out %d times\n",
 		    (uint64_t)block_shared.kernel_native.switched_in, (uint64_t)block_shared.kernel_native.switched_out);
 	}
-	if (block_write_requested) {
+	if (block_write_requested || block_efs_denied != 0) {
 		const char *wname = (block_write_part >= 0 && (uint32_t)block_write_part < block_shared.parts)
 		    ? block_shared.part[block_write_part].name : "none";
-		print("ufs: %d writes into %s, %d bytes, read back the same; %d refused\n", block_writes,
-		    wname, block_write_bytes, block_writes_refused);
+		print("ufs: %d writes into %s, %d bytes, read back the same; %d refused (%d efs-gate denied)\n", block_writes,
+		    wname, block_write_bytes, block_writes_refused, block_efs_denied);
 	}
 	/* ... and its other cores should all be off again: the next kernel cannot start one that is not */
 	for (int i = 1; i < cpu_count; i++) {
@@ -6668,8 +7175,12 @@ dsu_write(efi_block_io *data, uint64_t offset, const uint8_t *src, uint64_t n)
 {
 	uint64_t bs = data->media->block_size, image_at = 0;
 
-	if (dsu_is_unixnu || data->write_blocks == NULL) {
+	if (dsu_is_unixnu || data == NULL || data == &nx_lun5_bio || data->write_blocks == NULL) {
 		print("dsu: refusing write to read-only nx789j partition\n");
+		return 0;
+	}
+	if (bb_efs_gate_check(0xffu, 0xffffu, "userdata", NULL, 0, offset / 4096ULL, bb_efs_gate_blocks(n),
+	    BLOCK_OP_WRITE, "dsu_write") != 0) {
 		return 0;
 	}
 	if (bs == 0 || offset % bs || n % bs || offset + n > dsu_bytes) {

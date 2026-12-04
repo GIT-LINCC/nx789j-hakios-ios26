@@ -1,0 +1,158 @@
+diff --git a/bsd/netinet6/esp_core.c b/bsd/netinet6/esp_core.c
+--- a/bsd/netinet6/esp_core.c
++++ b/bsd/netinet6/esp_core.c
+@@ -96,6 +96,7 @@
+ #include <netkey/keydb.h>
+ #include <netkey/key.h>
+ #include <libkern/crypto/des.h>
++#include <libkern/crypto/crypto_internal.h>
+ 
+ #include <net/net_osdep.h>
+ 
+@@ -317,9 +318,72 @@ static const struct esp_algorithm *esp_a
+ 	&chacha_poly,
+ };
+ 
++/*
++ * Defense-in-depth guard for static-kernel crypto providers (e.g. minicrypto)
++ * that leave unimplemented algorithm descriptors NULL in g_crypto_funcs.
++ */
++static bool
++esp_crypto_provider_ready(int idx)
++{
++	if (idx == SADB_EALG_NULL) {
++		return true;
++	}
++	if (g_crypto_funcs == NULL) {
++		return false;
++	}
++	switch (idx) {
++	case SADB_EALG_DESCBC:
++		return g_crypto_funcs->ccdes_ecb_encrypt != NULL &&
++		       g_crypto_funcs->ccdes_ecb_encrypt->init != NULL &&
++		       g_crypto_funcs->ccdes_ecb_encrypt->ecb != NULL &&
++		       g_crypto_funcs->ccdes_ecb_decrypt != NULL &&
++		       g_crypto_funcs->ccdes_ecb_decrypt->init != NULL &&
++		       g_crypto_funcs->ccdes_ecb_decrypt->ecb != NULL &&
++		       g_crypto_funcs->ccdes_key_is_weak_fn != NULL;
++	case SADB_EALG_3DESCBC:
++		return g_crypto_funcs->cctdes_ecb_encrypt != NULL &&
++		       g_crypto_funcs->cctdes_ecb_encrypt->init != NULL &&
++		       g_crypto_funcs->cctdes_ecb_encrypt->ecb != NULL &&
++		       g_crypto_funcs->cctdes_ecb_decrypt != NULL &&
++		       g_crypto_funcs->cctdes_ecb_decrypt->init != NULL &&
++		       g_crypto_funcs->cctdes_ecb_decrypt->ecb != NULL &&
++		       g_crypto_funcs->ccdes_key_is_weak_fn != NULL;
++	case SADB_X_EALG_RIJNDAELCBC:
++		return g_crypto_funcs->ccaes_cbc_encrypt != NULL &&
++		       g_crypto_funcs->ccaes_cbc_encrypt->init != NULL &&
++		       g_crypto_funcs->ccaes_cbc_encrypt->cbc != NULL &&
++		       g_crypto_funcs->ccaes_cbc_decrypt != NULL &&
++		       g_crypto_funcs->ccaes_cbc_decrypt->init != NULL &&
++		       g_crypto_funcs->ccaes_cbc_decrypt->cbc != NULL;
++	case SADB_X_EALG_AES_GCM:
++	case SADB_X_EALG_AES_GMAC:
++		return g_crypto_funcs->ccaes_gcm_encrypt != NULL &&
++		       g_crypto_funcs->ccaes_gcm_decrypt != NULL &&
++		       g_crypto_funcs->ccgcm_init_with_iv_fn != NULL &&
++		       g_crypto_funcs->ccgcm_inc_iv_fn != NULL;
++	case SADB_X_EALG_CHACHA20POLY1305:
++		return g_crypto_funcs->ccchacha20poly1305_fns != NULL &&
++		       g_crypto_funcs->ccchacha20poly1305_fns->info != NULL &&
++		       g_crypto_funcs->ccchacha20poly1305_fns->init != NULL &&
++		       g_crypto_funcs->ccchacha20poly1305_fns->reset != NULL &&
++		       g_crypto_funcs->ccchacha20poly1305_fns->setnonce != NULL &&
++		       g_crypto_funcs->ccchacha20poly1305_fns->incnonce != NULL &&
++		       g_crypto_funcs->ccchacha20poly1305_fns->aad != NULL &&
++		       g_crypto_funcs->ccchacha20poly1305_fns->encrypt != NULL &&
++		       g_crypto_funcs->ccchacha20poly1305_fns->finalize != NULL &&
++		       g_crypto_funcs->ccchacha20poly1305_fns->decrypt != NULL &&
++		       g_crypto_funcs->ccchacha20poly1305_fns->verify != NULL;
++	default:
++		return false;
++	}
++}
++
+ const struct esp_algorithm *
+ esp_algorithm_lookup(int idx)
+ {
++	if (!esp_crypto_provider_ready(idx)) {
++		return NULL;
++	}
+ 	switch (idx) {
+ 	case SADB_EALG_DESCBC:
+ 		return &des_cbc;
+@@ -363,6 +427,13 @@ esp_schedule(const struct esp_algorithm
+ 	size_t schedlen = 0;
+ 	int error;
+ 
++	if (!esp_crypto_provider_ready(sav->alg_enc)) {
++		ipseclog((LOG_ERR,
++		    "esp_schedule %s: crypto provider missing algorithm %d\n",
++		    algo->name, sav->alg_enc));
++		return EINVAL;
++	}
++
+ 	/* check for key length */
+ 	if (_KEYBITS(sav->key_enc) < algo->keymin ||
+ 	    _KEYBITS(sav->key_enc) > algo->keymax) {
+@@ -512,6 +583,12 @@ esp_descbc_mature(struct secasvar *sav)
+ 		return 1;
+ 	}
+ 
++	if (!esp_crypto_provider_ready(SADB_EALG_DESCBC)) {
++		ipseclog((LOG_ERR,
++		    "esp_descbc_mature: crypto provider lacks DES support.\n"));
++		return 1;
++	}
++
+ 	/* weak key check */
+ 	if (des_is_weak_key((des_cblock *)_KEYBUF(sav->key_enc))) {
+ 		ipseclog((LOG_ERR,
+@@ -552,6 +629,9 @@ esp_des_schedule(
+ 	struct secasvar *sav)
+ {
+ 	LCK_MTX_ASSERT(sadb_mutex, LCK_MTX_ASSERT_OWNED);
++	if (!esp_crypto_provider_ready(SADB_EALG_DESCBC)) {
++		return EINVAL;
++	}
+ 	if (des_ecb_key_sched((des_cblock *)_KEYBUF(sav->key_enc),
+ 	    (des_ecb_key_schedule *)sav->sched_enc)) {
+ 		return EINVAL;
+@@ -622,6 +702,12 @@ esp_cbc_mature(struct secasvar *sav)
+ 		    algo->name, sav->key_enc->sadb_key_bits));
+ 		return 1;
+ 	}
++	if (!esp_crypto_provider_ready(sav->alg_enc)) {
++		ipseclog((LOG_ERR,
++		    "esp_cbc_mature %s: crypto provider missing algorithm %d.\n",
++		    algo->name, sav->alg_enc));
++		return 1;
++	}
+ 	switch (sav->alg_enc) {
+ 	case SADB_EALG_3DESCBC:
+ 		/* weak key check */
+@@ -684,6 +770,12 @@ esp_gcm_mature(struct secasvar *sav)
+ 		    algo->name, sav->key_enc->sadb_key_bits));
+ 		return 1;
+ 	}
++	if (!esp_crypto_provider_ready(sav->alg_enc)) {
++		ipseclog((LOG_ERR,
++		    "esp_gcm_mature %s: crypto provider missing algorithm %d.\n",
++		    algo->name, sav->alg_enc));
++		return 1;
++	}
+ 	switch (sav->alg_enc) {
+ 	case SADB_X_EALG_AES_GCM:
+ 	case SADB_X_EALG_AES_GMAC:
+@@ -718,6 +810,10 @@ esp_3des_schedule(
+ {
+ 	LCK_MTX_ASSERT(sadb_mutex, LCK_MTX_ASSERT_OWNED);
+ 
++	if (!esp_crypto_provider_ready(SADB_EALG_3DESCBC)) {
++		return EINVAL;
++	}
++
+ 	if (des3_ecb_key_sched((des_cblock *)_KEYBUF(sav->key_enc),
+ 	    (des3_ecb_key_schedule *)sav->sched_enc)) {
+ 		return EINVAL;

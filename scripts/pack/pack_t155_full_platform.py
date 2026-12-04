@@ -98,11 +98,15 @@ set -euo pipefail
 
 RO_BASE="/root/hakios-nx789j"
 RO_GPU_OUT="/root/hakios-nx789j-gpu/out"
+RO_BB_RE="/root/hakios-nx789j-bb/re"
 SYSOPT="/root/hakios-nx789j-sysopt"
 SYNC="$SYSOPT/sync"
 K_OUT="$SYSOPT/build/out/mach.development.bcm2837"
 PACK="$SYSOPT/pack_t155_full"
 BIN_OUT="$PACK/userland_out"
+BB_OUT="$PACK/bb_userland_out"
+LOADER_DIR="$PACK/loader"
+LOADER_OUT="$LOADER_DIR/loader-nx789j-t155v4.efi"
 STAGE="$PACK/stage_root"
 TOOLS="$PACK/tools"
 IOS_SDK="$RO_BASE/sdk/iPhoneOS.sdk"
@@ -114,11 +118,16 @@ echo "=== [1/7] RO Sentinel (pre): $PRE_SENTINEL ==="
 for req in \
   "$K_OUT" \
   "$IOS_SDK" \
-  "$RO_BASE/out/loader-nx789j.efi" \
   "$RO_BASE/tmp_test/stage2_trial154_root" \
+  "$RO_BASE/tmp_test/stage2_trial71_root/LaunchDaemons/com.apple.abm-helper.plist" \
   "$RO_BASE/tmp_test/trial-154-out/cmdline.txt" \
   "$RO_GPU_OUT/libvulkan_freedreno_gpu3.dylib" \
   "$RO_GPU_OUT/RedwoodMetal_gpu3" \
+  "$RO_BB_RE/extracted/CommCenter" \
+  "$RO_BB_RE/extracted/com.apple.CommCenter.plist" \
+  "$SYNC/loader/loader.c" \
+  "$SYNC/loader/efi.h" \
+  "$SYNC/loader/identity.h" \
   "$SYNC/userland/init.c" \
   "$SYNC/userland/cam3ad/cam3ad_main.c" \
   "$SYNC/userland/camera_device.c" \
@@ -127,13 +136,16 @@ for req in \
   "$SYNC/userland/redwood_gnssd.c" \
   "$SYNC/userland/inject_location26.c" \
   "$SYNC/userland/inject_fp26.c" \
+  "$SYNC/userland/inject_bb26.c" \
+  "$SYNC/userland/inject_bb26_cxx.cpp" \
   "$SYNC/userland/redwood_nfcd_bridge.c" \
+  "$SYNC/scripts/userland/mk_commcenter_bb.py" \
   "$SYNC/scripts/pack/sysopt_rootfs_patch.py"; do
   test -e "$req" || {{ echo "MISSING: $req" >&2; exit 1; }}
 done
 
 rm -rf "$PACK"
-mkdir -p "$PACK" "$BIN_OUT" "$TOOLS"
+mkdir -p "$PACK" "$BIN_OUT" "$BB_OUT" "$LOADER_DIR" "$TOOLS"
 
 export PATH="$RO_BASE/host-bin:/opt/unixnu-linux/CommandLineTools/usr/bin:$PATH"
 CODESIGN="$RO_BASE/host-bin/codesign"
@@ -301,13 +313,53 @@ file "$BIN_OUT/libredwood26_fp.dylib" | grep -q "arm64e (caps: PAC00)"
 "$OTOOL_BIN" -L "$BIN_OUT/libredwood26_fp.dylib" | grep -q "/redwood/lib/libredwood26_fp.dylib"
 ! "$OTOOL_BIN" -L "$BIN_OUT/libredwood26_fp.dylib" | grep -q "PrivateFrameworks"
 ! strings "$BIN_OUT/libredwood26_fp.dylib" | grep -qi "annibale"
-echo "  [10/10] libredwood26_fp.dylib (arm64e) OK ($(stat -c%s "$BIN_OUT/libredwood26_fp.dylib") B)"
+echo "  [10/12] libredwood26_fp.dylib (arm64e) OK ($(stat -c%s "$BIN_OUT/libredwood26_fp.dylib") B)"
 
-echo "=== [3/7] Staging stage2_trial154_root (RO copy) + ALL 10 merged userland binaries + Persona/FP + Wave-2/3 + GPU gpu3 ==="
+# 2.11 + 2.12 arm64e patched CommCenter + dual-TU (C + C++) libredwood26_bb.dylib via mk_commcenter_bb.py
+PYTHONDONTWRITEBYTECODE=1 python3 "$SYNC/scripts/userland/mk_commcenter_bb.py" \
+  --input "$RO_BB_RE/extracted/CommCenter" \
+  --out-dir "$BB_OUT" \
+  --host-bin "$RO_BASE/host-bin" \
+  --ios-sdk "$IOS_SDK" \
+  --repo-root "$SYNC" \
+  --build-inject-dylib
+file "$BB_OUT/libredwood26_bb.dylib" | grep -q "arm64e (caps: PAC00)"
+! "$OTOOL_BIN" -L "$BB_OUT/libredwood26_bb.dylib" | grep -q "PrivateFrameworks"
+! strings "$BB_OUT/libredwood26_bb.dylib" | grep -qi "annibale"
+echo "  [11/12] libredwood26_bb.dylib (C+C++ arm64e PAC00) OK ($(stat -c%s "$BB_OUT/libredwood26_bb.dylib") B)"
+echo "  [12/12] CommCenter (patched+signed inline arm64e) OK ($(stat -c%s "$BB_OUT/CommCenter") B)"
+
+# 2.13 Build BB UEFI loader.efi with unconditional LUN 5 / Slot B hardware write-protect gate
+LLD_BIN="$(command -v lld-link-18 || echo "$RO_BASE/clang-bin/lld-link")"
+test -x "$LLD_BIN"
+/usr/bin/clang-18 --target=aarch64-unknown-windows -ffreestanding -fno-builtin -fno-stack-protector \
+  -fshort-wchar -mgeneral-regs-only -O1 -Wall -Wextra -Werror -Wno-unused-parameter \
+  -DPAYLOAD_BASE=0xA8000000ULL -DPAYLOAD_MAX_SIZE=0x10000000ULL \
+  -I"$SYNC/loader" -c "$SYNC/loader/loader.c" -o "$LOADER_DIR/loader-nx789j-t155v4.obj"
+"$LLD_BIN" /subsystem:efi_application /entry:efi_main /nodefaultlib \
+  /base:0xA1000000 /out:"$LOADER_OUT" \
+  "$LOADER_DIR/loader-nx789j-t155v4.obj"
+for lsym in nx_bio_write_blocks nx_bio_flush_blocks nx_ufshc_write4k poweroff ufs_crc32; do
+  /usr/bin/llvm-nm-18 "$LOADER_DIR/loader-nx789j-t155v4.obj" | grep -q "[[:space:]]${{lsym}}$" || {{
+    echo "MISSING_LOADER_SYMBOL: $lsym" >&2; exit 1
+  }}
+done
+CRC_IEEE="$(/usr/bin/llvm-objdump-18 -d "$LOADER_DIR/loader-nx789j-t155v4.obj" | grep -Ec '\bcrc32[bhwx]\b' || true)"
+CRC_CAST="$(/usr/bin/llvm-objdump-18 -d "$LOADER_DIR/loader-nx789j-t155v4.obj" | grep -Ec '\bcrc32c[bhwx]\b' || true)"
+L_FP_CNT="$(/usr/bin/llvm-objdump-18 -d "$LOADER_DIR/loader-nx789j-t155v4.obj" | grep -Ec $'\t(fadd|fsub|fmul|fdiv|scvtf|ucvtf|fcvtz|fmadd|fmsub|fcmp)\b' || true)"
+test "$CRC_IEEE" -gt 0
+test "$CRC_CAST" -eq 0
+test "$L_FP_CNT" -eq 0
+grep -qa "bb_efs: loader DENY\[" "$LOADER_OUT"
+echo "  [LOADER] BB loader.efi OK ($(stat -c%s "$LOADER_OUT") B, ieee_crc32=$CRC_IEEE, crc32c=0, FP_ARITH=0, LOADER_EFS_GATE_OK)"
+
+echo "=== [3/7] Staging stage2_trial154_root (RO copy) + ALL 12 merged userland binaries + 6 BB LaunchDaemons + Persona/FP/BB + Wave-2/3 + GPU gpu3 ==="
 cp -a "$RO_BASE/tmp_test/stage2_trial154_root" "$STAGE"
 
-# 3a. Install all 10 merged & freshly signed userland binaries
+# 3a. Install all 12 merged & freshly signed userland binaries
 install -m 0755 "$BIN_OUT/init_perf1" "$STAGE/sbin/init"
+grep -qa "cleared MobileGestalt cache" "$STAGE/sbin/init"
+grep -qa "PersonaVolumes" "$STAGE/sbin/init"
 install -m 0755 "$BIN_OUT/cam3ad" "$STAGE/bin/cam3ad"
 install -m 0755 "$BIN_OUT/libredwood-torch26.dylib" "$STAGE/lib/libredwood-torch26.dylib"
 install -m 0755 "$BIN_OUT/iris_enc_test" "$STAGE/bin/iris_enc_test"
@@ -317,26 +369,124 @@ install -m 0755 "$BIN_OUT/redwood_gnssd" "$STAGE/bin/redwood_gnssd"
 install -m 0755 "$BIN_OUT/libredwood26_location.dylib" "$STAGE/lib/libredwood26_location.dylib"
 install -m 0755 "$BIN_OUT/redwood_nfcd_bridge" "$STAGE/bin/redwood_nfcd_bridge"
 install -m 0755 "$BIN_OUT/libredwood26_fp.dylib" "$STAGE/lib/libredwood26_fp.dylib"
+install -m 0755 "$BB_OUT/libredwood26_bb.dylib" "$STAGE/lib/libredwood26_bb.dylib"
+install -m 0755 "$BB_OUT/CommCenter" "$STAGE/bin/CommCenter"
 
-# 3a-2. Idempotently wire FileProvider + RunningBoard persona dylib in etc/inject.conf and usermanagerd --init in etc/rc
+# 3a-1b. Stage & audit 6 stock 23G90 Baseband LaunchDaemons (468 -> 474, 0 MachServices collisions, 0 BasebandVoice)
+PYTHONDONTWRITEBYTECODE=1 python3 - "$STAGE" "$RO_BB_RE" "$RO_BASE/tmp_test/stage2_trial71_root/LaunchDaemons/com.apple.abm-helper.plist" "$RO_BASE/repo/userland/apfs-work/apfs-tool" <<'PYBB'
+import os, plistlib, shutil, subprocess, sys
+from pathlib import Path
+
+stage = Path(sys.argv[1])
+ro_bb_re = Path(sys.argv[2])
+abm_src = Path(sys.argv[3])
+apfs_tool = Path(sys.argv[4])
+ld_dir = stage / "LaunchDaemons"
+la_dir = stage / "LaunchAngels"
+
+# 1. CommCenter plist (inline /redwood/bin/CommCenter)
+cc_obj = plistlib.loads((ro_bb_re / "extracted/com.apple.CommCenter.plist").read_bytes())
+cc_obj["ProgramArguments"] = ["/redwood/bin/CommCenter"]
+cc_obj.pop("Program", None)
+assert cc_obj.get("Label") == "com.apple.CommCenter"
+assert cc_obj.get("_LimitLoadToDeviceTree") == "baseband"
+assert cc_obj.get("UserName") == "_wireless"
+assert cc_obj.get("KeepAlive") is True
+assert isinstance(cc_obj.get("MachServices"), dict) and len(cc_obj["MachServices"]) == 16
+(ld_dir / "com.apple.CommCenter.plist").write_bytes(plistlib.dumps(cc_obj, fmt=plistlib.FMT_XML, sort_keys=True))
+os.chmod(ld_dir / "com.apple.CommCenter.plist", 0o644)
+
+# 2. abm-helper plist
+abm_raw = abm_src.read_bytes()
+abm_obj = plistlib.loads(abm_raw)
+assert abm_obj.get("Label") == "com.apple.abm-helper"
+assert abm_obj.get("UserName") == "_wireless"
+assert "com.apple.abm.helper.wireless" in abm_obj.get("MachServices", {{}})
+(ld_dir / "com.apple.abm-helper.plist").write_bytes(abm_raw)
+os.chmod(ld_dir / "com.apple.abm-helper.plist", 0o644)
+
+# 3-6. Four stock 23G90 M5/M6 LaunchDaemon plists
+m5_m6 = [
+    ("com.apple.telephonyutilities.callservicesd.plist", "com.apple.telephonyutilities.callservicesd", 34),
+    ("com.apple.identityservicesd.plist", "com.apple.identityservicesd", 8),
+    ("com.apple.CommCenterMobileHelper.plist", "com.apple.CommCenterMobileHelper", 4),
+    ("com.apple.CommCenterRootHelper.plist", "com.apple.CommCenterRootHelper", 4),
+]
+dmg = ro_bb_re / "dmg/rootfs_out/094-95416-090.dmg"
+added_names = {{"com.apple.CommCenter.plist", "com.apple.abm-helper.plist"}}
+added_svcs = {{}}
+for src_n, d in (("com.apple.CommCenter.plist", cc_obj["MachServices"]), ("com.apple.abm-helper.plist", abm_obj["MachServices"])):
+    for s in d:
+        assert s not in added_svcs, f"Mutual MachService collision: {{s}}"
+        added_svcs[s] = src_n
+
+for fname, exp_label, exp_ms in m5_m6:
+    cached = ro_bb_re / "extracted" / fname
+    if cached.is_file():
+        raw = cached.read_bytes()
+    else:
+        assert dmg.is_file(), f"Missing {{cached}} and {{dmg}}"
+        env = dict(os.environ, APFS_TOOL_VOLUME="0")
+        r = subprocess.run([str(apfs_tool), "cat", str(dmg), f"/System/Library/LaunchDaemons/{{fname}}"], capture_output=True, env=env, check=True)
+        raw = r.stdout
+    obj = plistlib.loads(raw)
+    assert obj.get("Label") == exp_label
+    assert isinstance(obj.get("MachServices"), dict) and len(obj["MachServices"]) == exp_ms
+    for s in obj["MachServices"]:
+        assert s not in added_svcs, f"Mutual MachService collision: {{s}} in {{fname}}"
+        added_svcs[s] = fname
+    dst = ld_dir / fname
+    dst.write_bytes(raw)
+    os.chmod(dst, 0o644)
+    added_names.add(fname)
+
+# Verify ZERO MachService collisions across all LaunchDaemons + LaunchAngels
+new_set = set(added_svcs.keys())
+for d in (ld_dir, la_dir):
+    if not d.is_dir():
+        continue
+    for p in sorted(d.glob("*.plist")):
+        if p.name in added_names:
+            continue
+        od = plistlib.loads(p.read_bytes())
+        if od.get("Disabled") is True:
+            continue
+        oms = od.get("MachServices")
+        if isinstance(oms, dict):
+            ov = new_set & set(oms.keys())
+            assert not ov, f"MachService collision with {{d.name}}/{{p.name}}: {{sorted(ov)}}"
+
+# Verify ZERO BasebandVoice artifacts anywhere in stage
+for p in stage.rglob("*"):
+    assert "basebandvoice" not in p.name.lower(), f"FORBIDDEN BasebandVoice in stage: {{p}}"
+total_ld = len(list(ld_dir.glob("*.plist")))
+print(f"  BB 6 LaunchDaemons staged OK (total LaunchDaemons={{total_ld}}, +{{len(new_set)}} MachServices, 0 collisions, 0 BasebandVoice)")
+PYBB
+
+# 3a-2. Idempotently wire FileProvider + RunningBoard + Baseband dylibs in etc/inject.conf and usermanagerd --init in etc/rc
 python3 - "$STAGE/etc/inject.conf" "$STAGE/etc/rc" <<'PYFP'
 import sys
 from pathlib import Path
 
 ic_p = Path(sys.argv[1])
 ic_txt = ic_p.read_text(encoding="utf-8").strip()
-old_entry = "/redwood/lib/libredwood26_fp.dylib fileproviderd"
-entry = "/redwood/lib/libredwood26_fp.dylib fileproviderd runningboardd"
-if entry not in ic_txt:
-    if old_entry in ic_txt:
-        ic_txt = ic_txt.replace(old_entry, entry, 1)
+old_fp_entry = "/redwood/lib/libredwood26_fp.dylib fileproviderd"
+fp_entry = "/redwood/lib/libredwood26_fp.dylib fileproviderd runningboardd"
+bb_entry = "/redwood/lib/libredwood26_bb.dylib CommCenter abm-helper"
+if fp_entry not in ic_txt:
+    if old_fp_entry in ic_txt:
+        ic_txt = ic_txt.replace(old_fp_entry, fp_entry, 1)
     else:
-        ic_txt = ic_txt + " ; " + entry
-assert entry in ic_txt
+        ic_txt = ic_txt + " ; " + fp_entry
+if bb_entry not in ic_txt:
+    ic_txt = ic_txt + " ; " + bb_entry
+assert fp_entry in ic_txt
+assert bb_entry in ic_txt
 assert ic_txt.count("/redwood/lib/libredwood26_fp.dylib") == 1
+assert ic_txt.count("/redwood/lib/libredwood26_bb.dylib") == 1
 assert len(ic_txt) < 2000, f"inject.conf too long: {{len(ic_txt)}} >= 2000 B"
 ic_p.write_text(ic_txt + "\n", encoding="utf-8")
-print(f"  etc/inject.conf updated OK ({{len(ic_txt)}} B < 2000 B)")
+print(f"  etc/inject.conf updated OK ({{len(ic_txt)}} B stripped / {{len(ic_txt)+1}} B with LF < 2000 B)")
 
 rc_p = Path(sys.argv[2])
 rc_txt = rc_p.read_text(encoding="utf-8")
@@ -471,25 +621,51 @@ assert not missing and not extra and not differ, f"census mismatch: miss={{missi
 print(f"  apfs-tool census (Wave-2 0-udiv apfs_lib): {{len(got)}}/{{len(want)}} entries 100% MATCH")
 PYEOF
 
-echo "=== [5/7] Building nx789j-stage2-dsu-payload.bin (cmdline nxlog-id=t155fp) ==="
+echo "=== [5/7] Building nx789j-stage2-dsu-payload.bin (cmdline Plan B 916 B, nxlog-id=t155fp + 5G BB resident) ==="
 python3 - "$RO_BASE/tmp_test/trial-154-out/cmdline.txt" "$PACK/cmdline.txt" "{epoch_val}" <<'PYEOF'
-import re, sys
+import sys
 from pathlib import Path
-base = Path(sys.argv[1]).read_text(encoding="utf-8").strip()
+
+base_tokens = Path(sys.argv[1]).read_text(encoding="utf-8").strip().split()
 epoch = sys.argv[3]
-cmd = re.sub(r"\bepoch=\d+", f"epoch={{epoch}}", base)
-cmd = re.sub(r"\bnxlog-id=\S+", "nxlog-id=t155fp", cmd)
-assert "nxlog-id=t155fp" in cmd
+# Plan B zero-behavior-change convergence (#313/#314):
+# - upgrade mpss_probe=1 -> mpss_probe=6 (0 B)
+# - drop redundant compiled-in default dadawifi_staps=200 (-19 B; hakios_dada_wifi.c:3371 default 200)
+# - preserve fb_threads=4 & nx789j_bl=900 & nxlog-id=t155fp
+# - append bb_efs=1 bb=1 bb_ipa=1 bb_fake_boot=1 (+38 B; omit default-on bb_ap_media=1 & resident mpss_keep=1)
+drop_prefixes = (
+    "mpss_probe=", "mpss_keep=", "mpss_probe_timeout=",
+    "bb_efs=", "bb=", "bb_ipa=", "bb_fake_boot=", "bb_ap_media=",
+    "epoch=", "nxlog-id=",
+)
+tokens = [t for t in base_tokens if not t.startswith(drop_prefixes) and t != "dadawifi_staps=200"]
+tokens.extend([
+    "mpss_probe=6",
+    "bb_efs=1",
+    "bb=1",
+    "bb_ipa=1",
+    "bb_fake_boot=1",
+    f"epoch={{epoch}}",
+    "nxlog-id=t155fp",
+])
+cmd = " ".join(tokens)
+for req in (
+    "mpss_probe=6", "bb_efs=1", "bb=1", "bb_ipa=1", "bb_fake_boot=1",
+    "fb_threads=4", "nx789j_bl=900", "nxlog-id=t155fp",
+    "ufs=2", "ufs_write=1", "var_store=1", "var_fs=hfs",
+):
+    assert req in tokens, f"Missing required boot-arg: {{req}}"
+assert "mpss_probe=1" not in tokens
 assert "ml_io_unmap=1" not in cmd
 assert len(cmd) + {LOADER_CMDLINE_MARGIN} <= {BOOT_LINE_MAX_EFFECTIVE}, f"cmdline too long: {{len(cmd)}} + {LOADER_CMDLINE_MARGIN} > {BOOT_LINE_MAX_EFFECTIVE}"
 Path(sys.argv[2]).write_text(cmd + "\n", encoding="utf-8")
-print(f"  cmdline ({{len(cmd)}} B, +{LOADER_CMDLINE_MARGIN}={{len(cmd)+{LOADER_CMDLINE_MARGIN}}}/{BOOT_LINE_MAX_EFFECTIVE} B): {{cmd}}")
+print(f"  cmdline ({{len(cmd)}} B, +75={{len(cmd)+75}}, +84={{len(cmd)+84}}, +{LOADER_CMDLINE_MARGIN}={{len(cmd)+{LOADER_CMDLINE_MARGIN}}}/{BOOT_LINE_MAX_EFFECTIVE} B): {{cmd}}")
 PYEOF
 
 CMDLINE="$(tr -d '\r\n' < "$PACK/cmdline.txt")"
 python3 "$RO_BASE/repo/base/xnuloader/mkpayload.py" \
   -o "$PACK/nx789j-stage2-dsu-payload.bin" \
-  "loader.efi=$RO_BASE/out/loader-nx789j.efi" \
+  "loader.efi=$LOADER_OUT" \
   "kernel=$K_OUT" \
   "ramdisk=$PACK/root-t155-fp.apfs" \
   --cmdline "$CMDLINE"
@@ -503,7 +679,7 @@ POST_SENTINEL="$(stat -c '%Y %s' "$RO_SENTINEL")"
 echo "  RO Sentinel (post): $POST_SENTINEL"
 test "$PRE_SENTINEL" = "$POST_SENTINEL"
 
-python3 - "$PACK" "$STAGE" "$K_OUT" "$RO_BASE/out/loader-nx789j.efi" "$PRE_SENTINEL" "$POST_SENTINEL" <<'PYEOF'
+python3 - "$PACK" "$STAGE" "$K_OUT" "$LOADER_OUT" "$PRE_SENTINEL" "$POST_SENTINEL" <<'PYEOF'
 import hashlib, json, sys
 from pathlib import Path
 
@@ -544,6 +720,12 @@ meta = {{
     "nfcd_bridge_bytes": (stage / "bin/redwood_nfcd_bridge").stat().st_size,
     "fp_dylib_sha": sha(stage / "lib/libredwood26_fp.dylib"),
     "fp_dylib_bytes": (stage / "lib/libredwood26_fp.dylib").stat().st_size,
+    "bb_dylib_sha": sha(stage / "lib/libredwood26_bb.dylib"),
+    "bb_dylib_bytes": (stage / "lib/libredwood26_bb.dylib").stat().st_size,
+    "commcenter_sha": sha(stage / "bin/CommCenter"),
+    "commcenter_bytes": (stage / "bin/CommCenter").stat().st_size,
+    "total_launchdaemons_count": len(list((stage / "LaunchDaemons").glob("*.plist"))),
+    "loader_efs_gate_ok": True,
     "inject_conf_bytes": len((stage / "etc/inject.conf").read_text(encoding="utf-8").strip()),
     "rc_has_usermanagerd_init": "/usr/libexec/usermanagerd --init" in (stage / "etc/rc").read_text(encoding="utf-8"),
     "spg3_sha": sha(stage / "fw/spectra_golden_p3.bin"),
@@ -603,7 +785,7 @@ def main(argv: list[str] | None = None) -> int:
         ("/root/hakios-nx789j-sysopt/pack_t155_full/nx789j-stage2-dsu-payload.bin", out_dir / "nx789j-stage2-dsu-payload.bin", rmeta["payload_sha"]),
         ("/root/hakios-nx789j-sysopt/pack_t155_full/root-t155-fp.apfs", out_dir / "root-t155-fp.apfs", rmeta["ramdisk_sha"]),
         ("/root/hakios-nx789j-sysopt/build/out/mach.development.bcm2837", out_dir / "mach.development.bcm2837", rmeta["kernel_sha"]),
-        ("/root/hakios-nx789j/out/loader-nx789j.efi", out_dir / "loader-nx789j.efi", rmeta["loader_sha"]),
+        ("/root/hakios-nx789j-sysopt/pack_t155_full/loader/loader-nx789j-t155v4.efi", out_dir / "loader-nx789j.efi", rmeta["loader_sha"]),
     ]
     for rpath, lpath, exp_sha in pull_map:
         pull_remote_file(rpath, lpath)
@@ -691,6 +873,12 @@ def main(argv: list[str] | None = None) -> int:
         "nfcd_bridge_bytes": rmeta["nfcd_bridge_bytes"],
         "fp_dylib_sha": rmeta["fp_dylib_sha"],
         "fp_dylib_bytes": rmeta["fp_dylib_bytes"],
+        "bb_dylib_sha": rmeta["bb_dylib_sha"],
+        "bb_dylib_bytes": rmeta["bb_dylib_bytes"],
+        "commcenter_sha": rmeta["commcenter_sha"],
+        "commcenter_bytes": rmeta["commcenter_bytes"],
+        "total_launchdaemons_count": rmeta["total_launchdaemons_count"],
+        "loader_efs_gate_ok": rmeta["loader_efs_gate_ok"],
         "inject_conf_bytes": rmeta["inject_conf_bytes"],
         "rc_has_usermanagerd_init": rmeta["rc_has_usermanagerd_init"],
         "spg3_sha": rmeta["spg3_sha"],

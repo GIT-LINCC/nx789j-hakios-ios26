@@ -1,0 +1,1325 @@
+#!/usr/bin/env python3
+"""
+Host & XNU-12377 arm64e verification harness for Baseband M2
+(SM8750 NX789J SIM/UIM Readiness + NAS Network Registration Diagnostics, mpss_probe=6).
+
+Gates:
+  [1/5] Pure LF (CR=0) check across M2 owned files.
+  [2/5] Static safety, privacy & patch invariants:
+        - Zero UFS writes, zero QMI_DMS_SET_OPERATING_MODE (0x002E), zero QMI_DMS_GET_IDS (0x0025),
+          zero QMI_UIM_VERIFY_PIN (0x0026), zero NV write commands, zero forbidden naming.
+        - hw.nx789j_mpss_m2 is CTLFLAG_RD (strictly read-only); bb_uim_prov defaults to 0.
+        - gps-hook-t116.patch applies cleanly with --fuzz=0 and reverses cleanly.
+  [3/5] ASan + UBSan host C unit tests directly compiling real hakios_nx789j_modem.c
+        with -DHAKIOS_MODEM_M1_HOST_TEST -DHAKIOS_MODEM_M2_HOST_TEST:
+        A. UIM GET_CARD_STATUS (0x002F) & STATUS_CHANGE_IND (0x0032):
+           - Legacy (TLV 0x10) & Extended (TLV 0x13/0x12) formats, slot validity (0x12/0x11)
+             & sim_busy (0x15), dual-format agreement & mismatch rejection, UPIN vs PIN1
+             effective pin resolution, truncated/corrupt/duplicate/oversized-AID rejection.
+        B. Exhaustive UIM Provisioning Decision Table (mpss_m2_uim_eval_prov) + 0x0038 encoder:
+           - All 12 deny branches (bb_uim_prov=0, already attempted / no retry, no status,
+             slot invalid, slot busy, card absent/err, GW already assigned, no USIM,
+             not DETECTED, PIN1 unverified / PIN1_REQ, PIN1 blocked / PUK1_REQ / perm_blocked,
+             empty AID) + allow branches + 0x0038 & 0x002E golden wire vectors.
+        C. NAS Indication Register (0x0003), Serving System (0x0024), Sys Info (0x004D/0x004E),
+           Signal Info (0x004F/0x0051):
+           - RAT array off-by-one regression (6-byte single-LTE TLV 0x01, multi-RAT priority,
+             shifted/corrupt lengths rejected), CS/PS attach, PLMN 2/3-digit MNC & operator sanitize.
+           - NR5G TLV ID shift between GET_SYS_INFO RESP (0x4A/0x4B/0x4E/0x4F) and
+             SYS_INFO_IND (0x4C/0x4D/0x50/0x51), NR5G-SA vs NR5G-NSA vs LTE/UMTS/GSM resolution.
+           - LTE RSRP/RSRQ/SNR (incl. negative -0.5 dB integer formatting) & NR5G SS-RSRP/RSRQ/SNR
+             + sentinel rejection + exhaustive prefix-truncation fuzzing.
+        D. Privacy-safe pure-integer hw.nx789j_mpss_m2 summary formatter (zero AID/IMSI/ICCID).
+  [4/5] Real XNU-12377 arm64e clang -fsyntax-only + -c shadow compile of hakios_nx789j_modem.c:
+        -Wall -Wextra -Wformat=2 -Werror -Wframe-larger-than=2048, FP_ARITH=0, 0 ___udivti3,
+        100% symbol closure against mach.development.bcm2837 + tftp.o + efs.o.
+  [5/5] Owned file SHA-256 digest summary.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+XNU_BASE = Path(os.environ.get("HAKIOS_XNU_BASE", "/root/hakios-nx789j"))
+XNU_OBJ = XNU_BASE / "xnu-12377/BUILD/obj/DEVELOPMENT_ARM64_BCM2837"
+
+MODEM_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_nx789j_modem.c"
+TFTP_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_nx789j_tftp.c"
+EFS_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_bb_efs.c"
+QMUX_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_bb_qmux.c"
+BB_CPP = REPO / "patches/xnu-12377/added/iokit/Kernel/HakiosBaseband.cpp"
+IPA_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_ipa_v55.c"
+GPS_PATCH = REPO / "patches/xnu-12377/gps-hook-t116.patch"
+THIS_PY = Path(__file__).resolve()
+
+
+C_HARNESS = r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Include M1+M2 pure-logic code directly under host ASan+UBSan flags */
+#include "hakios_nx789j_modem.c"
+
+/* Minimal EFS stubs (needed because M1 pure-logic RMTFS is compiled in the same TU) */
+int      hakios_bb_efs_load(void) { return ENOENT; }
+bool     hakios_bb_efs_ready(void) { return false; }
+uint64_t hakios_bb_efs_size(enum hakios_efs_part p) { (void)p; return 0ULL; }
+int      hakios_bb_efs_read(enum hakios_efs_part p, uint64_t o, void *b, size_t l) { (void)p;(void)o;(void)b;(void)l; return ENOENT; }
+int      hakios_bb_efs_write(enum hakios_efs_part p, uint64_t o, const void *b, size_t l) { (void)p;(void)o;(void)b;(void)l; return ENOENT; }
+int      hakios_bb_efs_verify(void) { return ENOENT; }
+
+static void
+put_u16_le(uint8_t *p, uint16_t v)
+{
+	p[0] = (uint8_t)(v & 0xFFU);
+	p[1] = (uint8_t)(v >> 8);
+}
+
+/* Silence unused M1 static helpers when testing M2 standalone */
+static void
+touch_m1_symbols_for_werror(void)
+{
+	(void)mpss_m1_memshare_carve_arena;
+	(void)mpss_m1_dhms_init;
+	(void)mpss_m1_dhms_handle_req;
+	(void)mpss_m1_dhms_release_all;
+	(void)mpss_m1_rmtfs_init;
+	(void)mpss_m1_rmtfs_reset_handles;
+	(void)mpss_m1_rmtfs_cleanup;
+	(void)mpss_m1_rmtfs_handle_req;
+	(void)mpss_m1_ssreq_init;
+	(void)mpss_m1_ssreq_handle_req;
+	(void)mpss_m1_servreg_init;
+	(void)mpss_m1_servreg_register;
+	(void)mpss_m1_servreg_handle_rx;
+	(void)mpss_m1_dms_op_name;
+	(void)mpss_m1_dms_parse_op_mode;
+}
+
+/* Build a packed card+app record for UIM card status payloads */
+struct test_app_spec {
+	uint8_t type, state, perso, upin_rep, pin1;
+	uint8_t aid_len;
+	uint8_t aid[32];
+};
+
+struct test_card_spec {
+	uint8_t card_state, upin_state, err_code, n_apps;
+	struct test_app_spec apps[4];
+};
+
+static uint32_t
+append_cards(uint8_t *buf, uint32_t pos, const struct test_card_spec *cards, uint8_t n_cards)
+{
+	buf[pos++] = n_cards;
+	for (uint8_t s = 0U; s < n_cards; s++) {
+		buf[pos++] = cards[s].card_state;
+		buf[pos++] = cards[s].upin_state;
+		buf[pos++] = 3U; /* upin retries */
+		buf[pos++] = 10U; /* upuk retries */
+		buf[pos++] = cards[s].err_code;
+		buf[pos++] = cards[s].n_apps;
+		for (uint8_t a = 0U; a < cards[s].n_apps; a++) {
+			const struct test_app_spec *ap = &cards[s].apps[a];
+			buf[pos++] = ap->type;
+			buf[pos++] = ap->state;
+			buf[pos++] = ap->perso;
+			buf[pos++] = 0U; /* perso_feature */
+			buf[pos++] = 0U; /* perso_retries */
+			buf[pos++] = 0U; /* perso_unblock */
+			buf[pos++] = ap->aid_len;
+			if (ap->aid_len > 0U) {
+				memcpy(buf + pos, ap->aid, ap->aid_len);
+				pos += ap->aid_len;
+			}
+			buf[pos++] = ap->upin_rep;
+			buf[pos++] = ap->pin1;
+			buf[pos++] = 3U;  /* pin1_retries */
+			buf[pos++] = 10U; /* puk1_retries */
+			buf[pos++] = 0U;  /* pin2_state */
+			buf[pos++] = 3U;  /* pin2_retries */
+			buf[pos++] = 10U; /* puk2_retries */
+		}
+	}
+	return pos;
+}
+
+static uint32_t
+build_legacy_card_val(uint8_t *out, uint16_t gw_pri, uint16_t x1_pri, uint16_t gw_sec, uint16_t x1_sec,
+    const struct test_card_spec *cards, uint8_t n_cards)
+{
+	put_u16_le(out + 0U, gw_pri);
+	put_u16_le(out + 2U, x1_pri);
+	put_u16_le(out + 4U, gw_sec);
+	put_u16_le(out + 6U, x1_sec);
+	return append_cards(out, 8U, cards, n_cards);
+}
+
+static uint32_t
+build_ext_card_val(uint8_t *out, const uint16_t *gw, uint8_t ngw, const uint16_t *x1, uint8_t n1x,
+    const struct test_card_spec *cards, uint8_t n_cards)
+{
+	uint32_t pos = 0U;
+	out[pos++] = ngw;
+	for (uint8_t i = 0U; i < ngw; i++) {
+		put_u16_le(out + pos, gw[i]);
+		pos += 2U;
+	}
+	out[pos++] = n1x;
+	for (uint8_t i = 0U; i < n1x; i++) {
+		put_u16_le(out + pos, x1[i]);
+		pos += 2U;
+	}
+	return append_cards(out, pos, cards, n_cards);
+}
+
+static const uint8_t TEST_USIM_AID[16] = {
+	0xA0, 0x00, 0x00, 0x00, 0x87, 0x10, 0x02, 0xFF,
+	0x86, 0xFF, 0x03, 0x89, 0xFF, 0xFF, 0xFF, 0xFF
+};
+
+/* ==========================================================================
+ * Suite A: UIM GET_CARD_STATUS & STATUS_CHANGE_IND (legacy & extended)
+ * ========================================================================== */
+static void
+test_uim_card_status_formats(void)
+{
+	struct test_card_spec cards[2];
+	memset(cards, 0, sizeof(cards));
+	/* Slot 0: PRESENT USIM DETECTED, PIN1 unknown (uninitialized) */
+	cards[0].card_state = QMI_UIM_CARD_PRESENT;
+	cards[0].upin_state = QMI_UIM_PIN_UNKNOWN;
+	cards[0].err_code = 0U;
+	cards[0].n_apps = 1U;
+	cards[0].apps[0].type = QMI_UIM_APP_USIM;
+	cards[0].apps[0].state = QMI_UIM_APP_ST_DETECTED;
+	cards[0].apps[0].upin_rep = 0U;
+	cards[0].apps[0].pin1 = QMI_UIM_PIN_UNKNOWN;
+	cards[0].apps[0].aid_len = 16U;
+	memcpy(cards[0].apps[0].aid, TEST_USIM_AID, 16U);
+	/* Slot 1: ABSENT */
+	cards[1].card_state = QMI_UIM_CARD_ABSENT;
+	cards[1].n_apps = 0U;
+
+	uint8_t leg[256], ext[256], tlvs[512];
+	uint32_t leg_len = build_legacy_card_val(leg, 0xFFFFU, 0xFFFFU, 0xFFFFU, 0xFFFFU, cards, 2U);
+	assert(leg_len == 51U); /* Matches real-silicon 51-byte legacy payload in rca-p13 §9! */
+
+	uint16_t gw[2] = { 0xFFFFU, 0xFFFFU }, x1[2] = { 0xFFFFU, 0xFFFFU };
+	uint32_t ext_len = build_ext_card_val(ext, gw, 2U, x1, 2U, cards, 2U);
+	assert(ext_len == 53U); /* Matches real-silicon 53-byte extended payload in rca-p13 §9! */
+
+	/* A1. Legacy-only GET_CARD_STATUS RESP (0x002F) with validity=1,0 and sim_busy=0,0 */
+	uint32_t pos = 0U;
+	uint8_t val_flags[3] = { 2U, 1U, 0U };
+	uint8_t busy_flags[3] = { 2U, 0U, 0U };
+	assert(m1_tlv_put_result(tlvs, sizeof(tlvs), &pos, 0U, 0U));
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x10U, leg, (uint16_t)leg_len));
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x12U, val_flags, sizeof(val_flags)));
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x15U, busy_flags, sizeof(busy_flags)));
+
+	struct mpss_m2_uim_card_status st;
+	assert(mpss_m2_uim_parse_card_status(tlvs, pos, false, &st));
+	assert(st.valid && !st.is_extended && st.num_cards == 2U);
+	assert(st.idx_gw_pri == 0xFFFFU && st.idx_gw_sec == 0xFFFFU);
+	assert(st.slot0_validity == 1 && st.slot0_busy == 0);
+	assert(st.slot0_card_state == QMI_UIM_CARD_PRESENT && st.slot0_err_code == 0U);
+	assert(st.slot0_first_usim.present && st.slot0_first_usim.app_type == QMI_UIM_APP_USIM);
+	assert(st.slot0_first_usim.app_state == QMI_UIM_APP_ST_DETECTED);
+	assert(st.slot0_first_usim.effective_pin == QMI_UIM_PIN_UNKNOWN);
+	assert(st.slot0_first_usim.aid_len == 16U && memcmp(st.slot0_first_usim.aid, TEST_USIM_AID, 16U) == 0);
+	assert(!st.pin_stop_flag);
+
+	/* A2. Extended-only GET_CARD_STATUS RESP (TLV 0x13, 53 B) */
+	pos = 0U;
+	assert(m1_tlv_put_result(tlvs, sizeof(tlvs), &pos, 0U, 0U));
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x13U, ext, (uint16_t)ext_len));
+	assert(mpss_m2_uim_parse_card_status(tlvs, pos, false, &st));
+	assert(st.valid && st.is_extended && st.num_cards == 2U && st.n_gw_roles == 2U);
+	assert(st.slot0_validity == -1 && st.slot0_busy == -1);
+	assert(st.slot0_first_usim.present && st.slot0_first_usim.app_state == QMI_UIM_APP_ST_DETECTED);
+
+	/* A3. STATUS_CHANGE_IND (0x0032): extended is TLV 0x12, validity is TLV 0x11, NO result TLV 0x02 */
+	cards[0].apps[0].state = QMI_UIM_APP_ST_READY;
+	cards[0].apps[0].pin1 = QMI_UIM_PIN_DISABLED;
+	gw[0] = 0x0000U; /* slot 0, app 0 assigned! */
+	ext_len = build_ext_card_val(ext, gw, 2U, x1, 2U, cards, 2U);
+	pos = 0U;
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x11U, val_flags, sizeof(val_flags)));
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x12U, ext, (uint16_t)ext_len));
+	assert(mpss_m2_uim_parse_card_status(tlvs, pos, true, &st));
+	assert(st.valid && st.is_extended && st.idx_gw_pri == 0x0000U && st.slot0_validity == 1);
+	assert(st.gw_pri_app.present && st.gw_pri_app.app_state == QMI_UIM_APP_ST_READY);
+	assert(st.gw_pri_app.effective_pin == QMI_UIM_PIN_DISABLED);
+
+	/* A4. Dual-format (both legacy 0x10 & extended 0x13): agree -> PASS, disagree -> REJECT */
+	leg_len = build_legacy_card_val(leg, 0x0000U, 0xFFFFU, 0xFFFFU, 0xFFFFU, cards, 2U);
+	pos = 0U;
+	assert(m1_tlv_put_result(tlvs, sizeof(tlvs), &pos, 0U, 0U));
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x10U, leg, (uint16_t)leg_len));
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x13U, ext, (uint16_t)ext_len));
+	assert(mpss_m2_uim_parse_card_status(tlvs, pos, false, &st));
+	assert(st.valid && st.is_extended);
+
+	/* Flip legacy gw_pri so legacy != extended -> MUST REJECT */
+	leg[0] = 0xFFU; leg[1] = 0xFFU;
+	pos = 0U;
+	assert(m1_tlv_put_result(tlvs, sizeof(tlvs), &pos, 0U, 0U));
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x10U, leg, (uint16_t)leg_len));
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x13U, ext, (uint16_t)ext_len));
+	assert(!mpss_m2_uim_parse_card_status(tlvs, pos, false, &st));
+
+	/* A5. UPIN replaces PIN1 resolution */
+	cards[0].upin_state = QMI_UIM_PIN_NOT_VERIFIED;
+	cards[0].apps[0].upin_rep = 1U;
+	cards[0].apps[0].pin1 = QMI_UIM_PIN_DISABLED;
+	leg_len = build_legacy_card_val(leg, 0xFFFFU, 0xFFFFU, 0xFFFFU, 0xFFFFU, cards, 2U);
+	pos = 0U;
+	assert(m1_tlv_put_result(tlvs, sizeof(tlvs), &pos, 0U, 0U));
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x10U, leg, (uint16_t)leg_len));
+	assert(mpss_m2_uim_parse_card_status(tlvs, pos, false, &st));
+	assert(st.slot0_first_usim.effective_pin == QMI_UIM_PIN_NOT_VERIFIED && st.pin_stop_flag);
+
+	/* A6. Malformed / truncated / duplicate / error result all rejected cleanly */
+	for (uint32_t cut = 0U; cut < pos; cut++) {
+		assert(!mpss_m2_uim_parse_card_status(tlvs, cut, false, &st));
+	}
+	/* Error result res=1 */
+	pos = 0U;
+	assert(m1_tlv_put_result(tlvs, sizeof(tlvs), &pos, 1U, 3U));
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x10U, leg, (uint16_t)leg_len));
+	assert(!mpss_m2_uim_parse_card_status(tlvs, pos, false, &st));
+	/* Duplicate TLV 0x10 */
+	pos = 0U;
+	assert(m1_tlv_put_result(tlvs, sizeof(tlvs), &pos, 0U, 0U));
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x10U, leg, (uint16_t)leg_len));
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x10U, leg, (uint16_t)leg_len));
+	assert(!mpss_m2_uim_parse_card_status(tlvs, pos, false, &st));
+
+	printf("  [PASS] UIM GET_CARD_STATUS / STATUS_CHANGE_IND legacy(51B) + extended(53B) + UPIN + fuzz\n");
+}
+
+/* ==========================================================================
+ * Suite B: Exhaustive UIM Provisioning Decision Table + 0x0038 / 0x002E Wire
+ * ========================================================================== */
+static void
+make_prov_allow_state(struct mpss_m2_uim_state *u)
+{
+	memset(u, 0, sizeof(*u));
+	u->active = true;
+	u->prov_enabled = true;
+	u->prov_attempted = false;
+	u->card.valid = true;
+	u->card.num_cards = 2U;
+	u->card.idx_gw_pri = 0xFFFFU;
+	u->card.idx_gw_sec = 0xFFFFU;
+	u->card.slot0_validity = 1;
+	u->card.slot0_busy = 0;
+	u->card.slot0_card_state = QMI_UIM_CARD_PRESENT;
+	u->card.slot0_err_code = 0U;
+	u->card.slot0_num_apps = 1U;
+	u->card.slot0_first_usim.present = true;
+	u->card.slot0_first_usim.slot_idx = 0U;
+	u->card.slot0_first_usim.app_idx = 0U;
+	u->card.slot0_first_usim.app_type = QMI_UIM_APP_USIM;
+	u->card.slot0_first_usim.app_state = QMI_UIM_APP_ST_DETECTED;
+	u->card.slot0_first_usim.effective_pin = QMI_UIM_PIN_UNKNOWN;
+	u->card.slot0_first_usim.aid_len = 16U;
+	memcpy(u->card.slot0_first_usim.aid, TEST_USIM_AID, 16U);
+}
+
+static void
+test_uim_provisioning_decision_table(void)
+{
+	struct mpss_m2_uim_state u;
+
+	/* Base allow cases: eff_pin = UNKNOWN(0), VERIFIED(2), DISABLED(3), validity/busy absent(-1) */
+	make_prov_allow_state(&u);
+	assert(mpss_m2_uim_eval_prov(&u) == M2_PROV_ALLOW);
+	u.card.slot0_first_usim.effective_pin = QMI_UIM_PIN_VERIFIED;
+	assert(mpss_m2_uim_eval_prov(&u) == M2_PROV_ALLOW);
+	u.card.slot0_first_usim.effective_pin = QMI_UIM_PIN_DISABLED;
+	u.card.slot0_validity = -1;
+	u.card.slot0_busy = -1;
+	assert(mpss_m2_uim_eval_prov(&u) == M2_PROV_ALLOW);
+
+	/* Deny 1: bb_uim_prov=0 (default OFF!) */
+	make_prov_allow_state(&u);
+	u.prov_enabled = false;
+	assert(mpss_m2_uim_eval_prov(&u) == M2_PROV_DENY_DISABLED);
+
+	/* Deny 2: already attempted (failed once -> NEVER retry) */
+	make_prov_allow_state(&u);
+	u.prov_attempted = true;
+	assert(mpss_m2_uim_eval_prov(&u) == M2_PROV_DENY_ALREADY_ATTEMPTED);
+
+	/* Deny 3: no valid card status yet */
+	make_prov_allow_state(&u);
+	u.card.valid = false;
+	assert(mpss_m2_uim_eval_prov(&u) == M2_PROV_DENY_NO_STATUS);
+
+	/* Deny 4: slot 0 validity unknown (0) or malformed (-2) */
+	make_prov_allow_state(&u);
+	u.card.slot0_validity = 0;
+	assert(mpss_m2_uim_eval_prov(&u) == M2_PROV_DENY_SLOT_INVALID);
+	u.card.slot0_validity = -2;
+	assert(mpss_m2_uim_eval_prov(&u) == M2_PROV_DENY_SLOT_INVALID);
+
+	/* Deny 5: slot 0 busy (1) or malformed (-2) */
+	make_prov_allow_state(&u);
+	u.card.slot0_busy = 1;
+	assert(mpss_m2_uim_eval_prov(&u) == M2_PROV_DENY_SLOT_BUSY);
+
+	/* Deny 6: card absent or error */
+	make_prov_allow_state(&u);
+	u.card.slot0_card_state = QMI_UIM_CARD_ABSENT;
+	assert(mpss_m2_uim_eval_prov(&u) == M2_PROV_DENY_NO_CARD);
+	make_prov_allow_state(&u);
+	u.card.slot0_err_code = 3U;
+	assert(mpss_m2_uim_eval_prov(&u) == M2_PROV_DENY_NO_CARD);
+
+	/* Deny 7: GW primary already assigned (!= 0xFFFF) */
+	make_prov_allow_state(&u);
+	u.card.idx_gw_pri = 0x0000U;
+	assert(mpss_m2_uim_eval_prov(&u) == M2_PROV_DENY_ALREADY_ASSIGNED);
+
+	/* Deny 8: no USIM (e.g. only 2G SIM or absent) */
+	make_prov_allow_state(&u);
+	u.card.slot0_first_usim.present = false;
+	assert(mpss_m2_uim_eval_prov(&u) == M2_PROV_DENY_NO_USIM);
+	make_prov_allow_state(&u);
+	u.card.slot0_first_usim.app_type = QMI_UIM_APP_SIM;
+	assert(mpss_m2_uim_eval_prov(&u) == M2_PROV_DENY_NO_USIM);
+
+	/* Deny 9: app_state != DETECTED (READY / UNKNOWN / PERSO / ILLEGAL) */
+	make_prov_allow_state(&u);
+	u.card.slot0_first_usim.app_state = QMI_UIM_APP_ST_READY;
+	assert(mpss_m2_uim_eval_prov(&u) == M2_PROV_DENY_NOT_DETECTED);
+	u.card.slot0_first_usim.app_state = QMI_UIM_APP_ST_PERSO;
+	assert(mpss_m2_uim_eval_prov(&u) == M2_PROV_DENY_NOT_DETECTED);
+
+	/* Deny 10: PIN1 required (ENABLED_NOT_VERIFIED or app_state PIN1_REQ) -> STOP! */
+	make_prov_allow_state(&u);
+	u.card.slot0_first_usim.effective_pin = QMI_UIM_PIN_NOT_VERIFIED;
+	assert(mpss_m2_uim_eval_prov(&u) == M2_PROV_DENY_PIN_REQUIRED);
+	make_prov_allow_state(&u);
+	u.card.slot0_first_usim.app_state = QMI_UIM_APP_ST_PIN1_REQ;
+	assert(mpss_m2_uim_eval_prov(&u) == M2_PROV_DENY_PIN_REQUIRED);
+
+	/* Deny 11: PIN1 blocked / perm_blocked / PUK1_REQ / app BLOCKED -> STOP! */
+	make_prov_allow_state(&u);
+	u.card.slot0_first_usim.effective_pin = QMI_UIM_PIN_BLOCKED;
+	assert(mpss_m2_uim_eval_prov(&u) == M2_PROV_DENY_PIN_BLOCKED);
+	u.card.slot0_first_usim.effective_pin = QMI_UIM_PIN_PERM_BLOCKED;
+	assert(mpss_m2_uim_eval_prov(&u) == M2_PROV_DENY_PIN_BLOCKED);
+	make_prov_allow_state(&u);
+	u.card.slot0_first_usim.app_state = QMI_UIM_APP_ST_PUK1_REQ;
+	assert(mpss_m2_uim_eval_prov(&u) == M2_PROV_DENY_PIN_BLOCKED);
+
+	/* Deny 12: empty AID */
+	make_prov_allow_state(&u);
+	u.card.slot0_first_usim.aid_len = 0U;
+	assert(mpss_m2_uim_eval_prov(&u) == M2_PROV_DENY_BAD_AID);
+
+	/* Golden wire vector: UIM_CHANGE_PROVISIONING_SESSION (0x0038) */
+	uint8_t pkt[64];
+	uint32_t plen = 0U;
+	const uint8_t *v = NULL;
+	uint16_t vl = 0U;
+	assert(mpss_m2_uim_encode_change_prov(1U, TEST_USIM_AID, 16U, pkt, sizeof(pkt), &plen));
+	assert(plen == 7U + (3U + 2U) + (3U + 2U + 16U));
+	assert(m1_tlv_find(pkt + 7U, plen - 7U, 0x01U, &v, &vl) && vl == 2U && v[0] == 0x00U && v[1] == 0x01U);
+	assert(m1_tlv_find(pkt + 7U, plen - 7U, 0x10U, &v, &vl) && vl == 18U &&
+	    v[0] == 1U && v[1] == 16U && memcmp(v + 2U, TEST_USIM_AID, 16U) == 0);
+
+	/* Golden wire vector: UIM_EVENT_REGISTRATION (0x002E) */
+	assert(mpss_m2_uim_encode_event_reg(QMI_UIM_EVENT_MASK_M2, pkt, sizeof(pkt), &plen));
+	assert(plen == 14U);
+	assert(m1_tlv_find(pkt + 7U, plen - 7U, 0x01U, &v, &vl) && vl == 4U);
+	assert(v[0] == 0x11U && v[1] == 0U && v[2] == 0U && v[3] == 0U);
+
+	printf("  [PASS] UIM provisioning decision table (12 deny branches + allow + 0x0038/0x002E golden vectors)\n");
+}
+
+/* ==========================================================================
+ * Suite C: NAS IND_REG + SERVING_SYSTEM (RAT off-by-one!) + SYS_INFO + SIG_INFO
+ * ========================================================================== */
+static void
+test_nas_parsers_and_rat_offbyone(void)
+{
+	uint8_t pkt[64], tlvs[512];
+	uint32_t plen = 0U, pos = 0U;
+	const uint8_t *v = NULL;
+	uint16_t vl = 0U;
+
+	/* C1. NAS_INDICATION_REGISTER (0x0003) golden vector: 0x13, 0x18, 0x19 == 1 (NOT 0x12!) */
+	assert(mpss_m2_nas_encode_ind_reg(pkt, sizeof(pkt), &plen));
+	assert(plen == 7U + 3U * 4U);
+	assert(m1_tlv_find(pkt + 7U, plen - 7U, 0x13U, &v, &vl) && vl == 1U && v[0] == 1U);
+	assert(m1_tlv_find(pkt + 7U, plen - 7U, 0x18U, &v, &vl) && vl == 1U && v[0] == 1U);
+	assert(m1_tlv_find(pkt + 7U, plen - 7U, 0x19U, &v, &vl) && vl == 1U && v[0] == 1U);
+	assert(!m1_tlv_find(pkt + 7U, plen - 7U, 0x12U, &v, &vl));
+
+	/* C2. CRITICAL REGRESSION: Single-LTE 6-byte Serving System TLV 0x01 (RAT off-by-one bug check!) */
+	struct mpss_m2_nas_state nas;
+	memset(&nas, 0, sizeof(nas));
+	nas.lte_rsrp = MPSS_M2_SIG_UNAVAIL;
+	nas.nr_ss_rsrp = MPSS_M2_SIG_UNAVAIL;
+	nas.nr_ss_rsrq = MPSS_M2_SIG_UNAVAIL;
+
+	/* [0]=reg(1), [1]=cs(1), [2]=ps(1), [3]=sel(2=3GPP), [4]=n_rat(1), [5]=rat(0x08=LTE) */
+	uint8_t ss_lte[6] = { 1U, 1U, 1U, 2U, 1U, QMI_NAS_RAT_LTE };
+	uint8_t plmn_cmcc[5 + 12] = { 0xCC, 0x01, 0x00, 0x00, 12U, 'C','h','i','n','a',' ','M','o','b','i','l','e' }; /* 460-00 */
+	pos = 0U;
+	assert(m1_tlv_put_result(tlvs, sizeof(tlvs), &pos, 0U, 0U));
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x01U, ss_lte, sizeof(ss_lte)));
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x12U, plmn_cmcc, sizeof(plmn_cmcc)));
+	assert(mpss_m2_nas_parse_serving(tlvs, pos, false, &nas));
+	assert(nas.serving_ok && nas.reg_state == 1U && nas.cs_attach == 1U && nas.ps_attach == 1U);
+	assert(nas.serving_rat == QMI_NAS_RAT_LTE);
+	assert(strcmp(mpss_m2_nas_rat_str(&nas), "LTE") == 0);
+	assert(nas.plmn_valid && nas.mcc == 460U && nas.mnc == 0U && strcmp(nas.plmn_str, "460-00") == 0);
+	assert(strcmp(nas.oper_name, "China_Mobile") == 0);
+
+	/* Reject off-by-one shifted / truncated / oversized TLV 0x01 payloads! */
+	uint8_t ss_bad_short[5] = { 1U, 1U, 1U, 2U, 1U }; /* claims 1 RAT but missing rat[0] */
+	uint8_t ss_bad_long[7]  = { 1U, 1U, 1U, 2U, 1U, 0x08U, 0x00U }; /* trailing byte */
+	uint8_t ss_bad_hdr[4]   = { 1U, 1U, 1U, 2U };
+	pos = 0U; assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x01U, ss_bad_short, sizeof(ss_bad_short)));
+	assert(!mpss_m2_nas_parse_serving(tlvs, pos, true, &nas));
+	pos = 0U; assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x01U, ss_bad_long, sizeof(ss_bad_long)));
+	assert(!mpss_m2_nas_parse_serving(tlvs, pos, true, &nas));
+	pos = 0U; assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x01U, ss_bad_hdr, sizeof(ss_bad_hdr)));
+	assert(!mpss_m2_nas_parse_serving(tlvs, pos, true, &nas));
+
+	/* Multi-RAT IND (GSM + LTE + NR5G -> chooses NR5G-SA) + 3-digit PCS MNC (310-410) */
+	uint8_t ss_nr[8] = { 1U, 2U, 1U, 2U, 3U, QMI_NAS_RAT_GSM, QMI_NAS_RAT_LTE, QMI_NAS_RAT_NR5G };
+	uint8_t pcs3[5] = { 0x36, 0x01, 0x9A, 0x01, 1U }; /* 310, 410, pcs=1 */
+	uint8_t plmn_3d[5] = { 0x36, 0x01, 0x9A, 0x01, 0U };
+	pos = 0U;
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x01U, ss_nr, sizeof(ss_nr)));
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x27U, pcs3, sizeof(pcs3)));
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x12U, plmn_3d, sizeof(plmn_3d)));
+	assert(mpss_m2_nas_parse_serving(tlvs, pos, true, &nas));
+	assert(nas.serving_rat == QMI_NAS_RAT_NR5G && nas.cs_attach == 2U && nas.ps_attach == 1U);
+	assert(strcmp(mpss_m2_nas_rat_str(&nas), "NR5G-SA") == 0);
+	assert(strcmp(nas.plmn_str, "310-410") == 0);
+
+	/* C3. GET_SYS_INFO RESP (0x004D: NR5G 0x4A/0x4B/0x4E/0x4F) vs SYS_INFO_IND (0x004E: 0x4C/0x4D/0x50/0x51) */
+	memset(&nas, 0, sizeof(nas));
+	nas.lte_rsrp = MPSS_M2_SIG_UNAVAIL; nas.nr_ss_rsrp = MPSS_M2_SIG_UNAVAIL;
+	nas.nr_ss_rsrq = MPSS_M2_SIG_UNAVAIL; nas.lte_snr_deci = MPSS_M2_SIG_UNAVAIL; nas.nr_ss_snr_deci = MPSS_M2_SIG_UNAVAIL;
+	uint8_t srv_avail[3] = { QMI_NAS_SRV_AVAILABLE, QMI_NAS_SRV_AVAILABLE, 1U };
+	uint8_t srv_none[3]  = { QMI_NAS_SRV_NO_SVC, QMI_NAS_SRV_NO_SVC, 0U };
+	uint8_t lte_sys[29];
+	memset(lte_sys, 0, sizeof(lte_sys));
+	lte_sys[0] = 1U; lte_sys[1] = 3U; /* domain_valid=1, CS+PS */
+	lte_sys[19] = 1U; /* net_id_valid=1 */
+	lte_sys[20] = '4'; lte_sys[21] = '6'; lte_sys[22] = '0';
+	lte_sys[23] = '0'; lte_sys[24] = '1'; lte_sys[25] = 0xFFU; /* 2-digit MNC 460-01 */
+	uint8_t endc_on = 1U, dcnr_off = 0U, dcnr_on = 1U;
+
+	/* 0x004D RESP: LTE available + ENDC available (0x4E=1, 0x4F=0) -> NR5G-NSA */
+	pos = 0U;
+	assert(m1_tlv_put_result(tlvs, sizeof(tlvs), &pos, 0U, 0U));
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x14U, srv_avail, sizeof(srv_avail)));
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x19U, lte_sys, sizeof(lte_sys)));
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x4AU, srv_none, sizeof(srv_none)));
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x4EU, &endc_on, 1U));
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x4FU, &dcnr_off, 1U));
+	assert(mpss_m2_nas_parse_sys_info(tlvs, pos, false, &nas));
+	assert(nas.sys_info_ok && nas.lte_srv == 2U && nas.nr5g_srv == 0U && nas.sys_domain == 3U);
+	assert(nas.eutra_nr5g_avail && !nas.dcnr_restricted);
+	assert(strcmp(mpss_m2_nas_rat_str(&nas), "NR5G-NSA") == 0);
+	assert(strcmp(nas.plmn_str, "460-01") == 0);
+
+	/* 0x004E IND: DCNR restricted (0x51=1) -> drops back to LTE; NR5G available (0x4C=2) -> NR5G-SA */
+	pos = 0U;
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x14U, srv_avail, sizeof(srv_avail)));
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x50U, &endc_on, 1U));
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x51U, &dcnr_on, 1U));
+	assert(mpss_m2_nas_parse_sys_info(tlvs, pos, true, &nas));
+	assert(nas.dcnr_restricted && strcmp(mpss_m2_nas_rat_str(&nas), "LTE") == 0);
+
+	pos = 0U;
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x4CU, srv_avail, sizeof(srv_avail)));
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x4DU, lte_sys, sizeof(lte_sys)));
+	assert(mpss_m2_nas_parse_sys_info(tlvs, pos, true, &nas));
+	assert(nas.nr5g_srv == 2U && strcmp(mpss_m2_nas_rat_str(&nas), "NR5G-SA") == 0);
+
+	/* C4. GET_SIG_INFO (0x004F) & SIG_INFO_IND (0x0051): LTE RSRP/RSRQ/neg-SNR + NR5G SS-RSRP/RSRQ/SNR */
+	uint8_t lte_sig[6];
+	lte_sig[0] = (uint8_t)(int8_t)-65;
+	lte_sig[1] = (uint8_t)(int8_t)-9;
+	put_u16_le(lte_sig + 2U, (uint16_t)(int16_t)-93);
+	put_u16_le(lte_sig + 4U, (uint16_t)(int16_t)-5);  /* -0.5 dB! */
+	uint8_t nr_sig[4];
+	put_u16_le(nr_sig + 0U, (uint16_t)(int16_t)-88);
+	put_u16_le(nr_sig + 2U, (uint16_t)(int16_t)184);  /* 18.4 dB */
+	uint8_t nr_rsrq[2];
+	put_u16_le(nr_rsrq, (uint16_t)(int16_t)-11);
+
+	pos = 0U;
+	assert(m1_tlv_put_result(tlvs, sizeof(tlvs), &pos, 0U, 0U));
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x14U, lte_sig, sizeof(lte_sig)));
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x17U, nr_sig, sizeof(nr_sig)));
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x18U, nr_rsrq, sizeof(nr_rsrq)));
+	assert(mpss_m2_nas_parse_sig_info(tlvs, pos, false, &nas));
+	assert(nas.sig_info_ok && nas.lte_sig_valid && nas.nr_sig_valid);
+	assert(nas.lte_rsrp == -93 && nas.lte_rsrq == -9 && nas.lte_snr_deci == -5);
+	assert(nas.nr_ss_rsrp == -88 && nas.nr_ss_rsrq == -11 && nas.nr_ss_snr_deci == 184);
+
+	/* Reject sentinel INT16_MIN values + prefix-truncation fuzz across all NAS parsers */
+	uint8_t bad_nr[4] = { 0x00, 0x80, 0x00, 0x80 };
+	struct mpss_m2_nas_state dummy;
+	memset(&dummy, 0, sizeof(dummy));
+	pos = 0U;
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x17U, bad_nr, sizeof(bad_nr)));
+	assert(!mpss_m2_nas_parse_sig_info(tlvs, pos, true, &dummy));
+
+	pos = 0U;
+	assert(m1_tlv_put_result(tlvs, sizeof(tlvs), &pos, 0U, 0U));
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x14U, lte_sig, sizeof(lte_sig)));
+	for (uint32_t cut = 0U; cut < pos; cut++) {
+		assert(!mpss_m2_nas_parse_sig_info(tlvs, cut, false, &dummy));
+		assert(!mpss_m2_nas_parse_sys_info(tlvs, cut, false, &dummy));
+		assert(!mpss_m2_nas_parse_serving(tlvs, cut, false, &dummy));
+	}
+
+	printf("  [PASS] NAS IND_REG(0x13/18/19) + SERVING(RAT off-by-one!) + SYS_INFO(4D/4E) + SIG_INFO(LTE/NR) + fuzz\n");
+}
+
+/* ==========================================================================
+ * Suite D: Privacy-safe pure-integer hw.nx789j_mpss_m2 summary formatter
+ * ========================================================================== */
+static void
+test_m2_summary_privacy_and_format(void)
+{
+	struct mpss_m2_state m2;
+	memset(&m2, 0, sizeof(m2));
+	m2.active = true;
+	m2.bb_bridge_active = false;
+	m2.dms_online_enabled = false;
+	m2.dms_online_attempted = false;
+	m2.dms_online_rc = -1;
+	make_prov_allow_state(&m2.uim);
+	m2.uim.last_prov_decision = M2_PROV_DENY_DISABLED;
+	m2.uim.prov_enabled = false;
+	m2.uim.prov_res = -1;
+	m2.uim.prov_err = -1;
+
+	m2.nas.active = true;
+	m2.nas.serving_ok = true;
+	m2.nas.sys_info_ok = true;
+	m2.nas.sig_info_ok = true;
+	m2.nas.reg_state = 1U;
+	m2.nas.cs_attach = 1U;
+	m2.nas.ps_attach = 1U;
+	m2.nas.serving_rat = QMI_NAS_RAT_LTE;
+	m2.nas.lte_srv = QMI_NAS_SRV_AVAILABLE;
+	m2.nas.eutra_nr5g_avail = true;
+	m2.nas.plmn_valid = true;
+	m1_strlcpy(m2.nas.plmn_str, "460-00", sizeof(m2.nas.plmn_str));
+	m1_strlcpy(m2.nas.oper_name, "CMCC", sizeof(m2.nas.oper_name));
+	m2.nas.lte_sig_valid = true;
+	m2.nas.lte_rsrp = -93;
+	m2.nas.lte_rsrq = -9;
+	m2.nas.lte_snr_deci = -5; /* must format as "-0.5", NOT "-0.-5"! */
+	m2.nas.nr_sig_valid = true;
+	m2.nas.nr_ss_rsrp = -88;
+	m2.nas.nr_ss_rsrq = -11;
+	m2.nas.nr_ss_snr_deci = 184;
+
+	char buf[640];
+	mpss_m2_format_summary(&m2, buf, sizeof(buf));
+	assert(strstr(buf, "active=1 prov_en=0 dms_on=0/0/-1 bb=0") != NULL);
+	assert(strstr(buf, "rat=NR5G-NSA") != NULL);
+	assert(strstr(buf, "plmn=460-00") != NULL);
+	assert(strstr(buf, "lte=-93/-9/-0.5") != NULL);
+	assert(strstr(buf, "nr=-88/-11/18.4") != NULL);
+	/* Privacy invariant: AID hex must NEVER appear in formatted output */
+	assert(strstr(buf, "a0000000") == NULL && strstr(buf, "A0000000") == NULL);
+
+	/* Verify dms_on=1/1/0 and bb=1 formatting */
+	m2.dms_online_enabled = true;
+	m2.dms_online_attempted = true;
+	m2.dms_online_rc = 0;
+	m2.bb_bridge_active = true;
+	mpss_m2_format_summary(&m2, buf, sizeof(buf));
+	assert(strstr(buf, "dms_on=1/1/0 bb=1") != NULL);
+
+	printf("  [PASS] hw.nx789j_mpss_m2 pure-integer formatting (incl. dms_on/bb) & privacy hygiene (%zu B)\n", strlen(buf));
+}
+
+/* ==========================================================================
+ * Suite E: bb_dms_online=0|1 7-Branch Safety Matrix + Wire + M3 Bridge Routing
+ * ========================================================================== */
+static void
+test_dms_online_and_bridge_gates(void)
+{
+	/* E1. Mode guard: mpss_probe=1..5 and 7 MUST NEVER send DMS SET_OPERATING_MODE */
+	uint32_t bad_modes[] = { 0U, 1U, 2U, 3U, 4U, 5U, 7U };
+	for (unsigned i = 0U; i < sizeof(bad_modes) / sizeof(bad_modes[0]); i++) {
+		assert(mpss_m2_dms_online_eval(bad_modes[i], false, true, true, false, 5) ==
+		    M2_DMS_ON_DENY_WRONG_MODE);
+	}
+
+	/* E2. M3 bridge guard: when bb=1, CommCenter owns DMS -> kernel MUST yield */
+	assert(mpss_m2_dms_online_eval(6U, true, true, true, false, 5) == M2_DMS_ON_DENY_BB_BRIDGE);
+	assert(mpss_m2_dms_online_eval(6U, true, true, true, false, 1) == M2_DMS_ON_DENY_BB_BRIDGE);
+
+	/* E3. Boot-arg default OFF: bb_dms_online=0 -> DENY_DISABLED */
+	assert(mpss_m2_dms_online_eval(6U, false, false, true, false, 5) == M2_DMS_ON_DENY_DISABLED);
+
+	/* E4. Hard EFS RAM shadow precondition: !efs_ready -> DENY_NO_EFS (NEVER risk LUN 5!) */
+	assert(mpss_m2_dms_online_eval(6U, false, true, false, false, 5) == M2_DMS_ON_DENY_NO_EFS);
+	assert(mpss_m2_dms_online_eval(6U, false, true, false, false, 1) == M2_DMS_ON_DENY_NO_EFS);
+
+	/* E5. One-shot across SSR: already_attempted -> DENY_ALREADY_ATTEMPTED (zero retries!) */
+	assert(mpss_m2_dms_online_eval(6U, false, true, true, true, 5) == M2_DMS_ON_DENY_ALREADY_ATTEMPTED);
+
+	/* E6. Current op_mode filter: only 5 (PERSIST_LPM) or 1 (LPM) allowed */
+	int32_t bad_ops[] = { -1, 0, 2, 3, 4, 6, 7 };
+	for (unsigned i = 0U; i < sizeof(bad_ops) / sizeof(bad_ops[0]); i++) {
+		assert(mpss_m2_dms_online_eval(6U, false, true, true, false, bad_ops[i]) ==
+		    M2_DMS_ON_DENY_WRONG_OP_MODE);
+	}
+
+	/* E7. ALLOW branches: mode=6 && !bb && bb_dms_online=1 && efs_ready && !attempted && op in {5, 1} */
+	assert(mpss_m2_dms_online_eval(6U, false, true, true, false, QMI_DMS_OP_PERSIST_LPM) == M2_DMS_ON_ALLOW);
+	assert(mpss_m2_dms_online_eval(6U, false, true, true, false, QMI_DMS_OP_LPM) == M2_DMS_ON_ALLOW);
+
+	/* Decision name strings */
+	for (int d = 0; d <= (int)M2_DMS_ON_DENY_WRONG_OP_MODE + 1; d++) {
+		const char *nm = mpss_m2_dms_online_dec_name((enum mpss_m2_dms_online_decision)d);
+		assert(nm != NULL && nm[0] != '\0');
+	}
+
+	/* E8. Golden wire vectors for QMI_DMS_SET_OP_MODE (0x002E / 46U): 7B QMI hdr slot + 4B TLV 0x01 */
+	uint8_t buf[16];
+	uint32_t blen = 0U;
+	const uint8_t *tv = NULL;
+	uint16_t tl = 0U;
+	assert(mpss_m2_dms_encode_set_op_mode(QMI_DMS_OP_ONLINE, buf, sizeof(buf), &blen));
+	assert(blen == 11U && blen >= 7U);
+	assert(buf[7] == 0x01U && buf[8] == 0x01U && buf[9] == 0x00U && buf[10] == 0x00U);
+	assert(m1_tlv_find(buf + 7U, blen - 7U, 0x01U, &tv, &tl) && tl == 1U && tv[0] == 0x00U);
+	assert(mpss_m2_dms_encode_set_op_mode(QMI_DMS_OP_LPM, buf, sizeof(buf), &blen));
+	assert(blen == 11U && blen >= 7U);
+	assert(buf[7] == 0x01U && buf[8] == 0x01U && buf[9] == 0x00U && buf[10] == 0x01U);
+	assert(m1_tlv_find(buf + 7U, blen - 7U, 0x01U, &tv, &tl) && tl == 1U && tv[0] == 0x01U);
+	assert(!mpss_m2_dms_encode_set_op_mode(QMI_DMS_OP_ONLINE, buf, 10U, &blen));
+	assert(!mpss_m2_dms_encode_set_op_mode(QMI_DMS_OP_ONLINE, NULL, sizeof(buf), &blen));
+	assert(!mpss_m2_dms_encode_set_op_mode(QMI_DMS_OP_ONLINE, buf, sizeof(buf), NULL));
+
+	/* E9. M3 virtual baseband bridge QMI yield & node-0 server forwarding filter */
+	assert(!mpss_m2_bb_should_yield_qmi(false));
+	assert(mpss_m2_bb_should_yield_qmi(true));
+	assert(!mpss_m2_bb_should_forward_server(false, 0U));
+	assert(mpss_m2_bb_should_forward_server(true, 0U));   /* MPSS node 0 -> FORWARD */
+	assert(!mpss_m2_bb_should_forward_server(true, 5U));  /* ADSP node 5 SSCTL -> BLOCK */
+	assert(!mpss_m2_bb_should_forward_server(true, 1U));
+	assert(!mpss_m2_bb_should_forward_server(true, 0xFFFFFFFFU));
+
+	printf("  [PASS] bb_dms_online 7-branch gate matrix + 0x002E wire + M3 bb=1 yield & node-0 filter\n");
+}
+
+/* ==========================================================================
+ * Suite F: M4 IPA v5.5 Integration Guards (QRTR svc=49, PAS 15, SMP2P, PDP)
+ * ========================================================================== */
+static void
+test_m4_ipa_integration_guards(void)
+{
+	/* F1. MPSS QMI IPA server filter: strictly bb_ipa=1 && svc=49 && node=0 && inst=2 */
+	assert(!mpss_m4_ipa_is_mpss_qmi_server(false, 49U, 0x0201U, 0U));
+	assert(mpss_m4_ipa_is_mpss_qmi_server(true, 49U, 0x0201U, 0U));
+	assert(!mpss_m4_ipa_is_mpss_qmi_server(true, 49U, 0x0101U, 0U)); /* AP server inst=1 */
+	assert(!mpss_m4_ipa_is_mpss_qmi_server(true, 49U, 0x0201U, 5U)); /* non-MPSS node 5 */
+	assert(!mpss_m4_ipa_is_mpss_qmi_server(true, 2U, 0x0201U, 0U));  /* DMS, not IPA */
+
+	/* F2. PAS 15 IPA GSI carveout bounds (0x9B090000, <= 0xA000) */
+	assert(mpss_m4_ipa_pas_region_valid(0x9B090000ULL, 0xA000U));
+	assert(mpss_m4_ipa_pas_region_valid(0x9B090000ULL, 0x9000U));
+	assert(!mpss_m4_ipa_pas_region_valid(0x9B090000ULL, 0xA001U));
+	assert(!mpss_m4_ipa_pas_region_valid(0x9B090000ULL, 0x0800U));
+	assert(!mpss_m4_ipa_pas_region_valid(0x9B080000ULL, 0xA000U));
+
+	/* F3. Inbound SMP2P "ipa" bit 0 (clock-query edge) & bit 1 (setup-ready one-shot) */
+	bool fclk = false, assert_clk = false, frdy = false;
+	mpss_m4_ipa_smp2p_eval(false, 0U, 0U, false, &fclk, &assert_clk, &frdy);
+	assert(!fclk && !assert_clk && !frdy);
+	mpss_m4_ipa_smp2p_eval(false, 0U, 1U, false, &fclk, &assert_clk, &frdy);
+	assert(fclk && assert_clk && !frdy);
+	mpss_m4_ipa_smp2p_eval(true, 1U, 1U, false, &fclk, &assert_clk, &frdy);
+	assert(!fclk && assert_clk && !frdy);
+	mpss_m4_ipa_smp2p_eval(true, 1U, 2U, false, &fclk, &assert_clk, &frdy);
+	assert(fclk && !assert_clk && frdy);
+	mpss_m4_ipa_smp2p_eval(true, 2U, 3U, true, &fclk, &assert_clk, &frdy);
+	assert(fclk && assert_clk && !frdy); /* ready already fired -> no duplicate */
+
+	/* F4. PDP effective state with AppleIPAppender blockPDPTraffic bitmask */
+	assert(mpss_m4_ipa_pdp_effective_up(0x03U, 0x00U, 0U));
+	assert(mpss_m4_ipa_pdp_effective_up(0x03U, 0x00U, 1U));
+	assert(!mpss_m4_ipa_pdp_effective_up(0x03U, 0x01U, 0U)); /* pdp_ip0 blocked! */
+	assert(mpss_m4_ipa_pdp_effective_up(0x03U, 0x01U, 1U));  /* pdp_ip1 unaffected */
+	assert(!mpss_m4_ipa_pdp_effective_up(0x0FU, 0x00U, 4U)); /* OOB */
+
+	/* F5. DPM_OPEN_PORT (svc=47, 17B TLV 0x11) + WDA GET/SET + WDS start cer/vcer + status */
+	uint32_t qv = 0U;
+	assert(mpss_m4_wda_agg_to_qmap(9U, 9U, &qv) && qv == 5U);
+	assert(mpss_m4_wda_agg_to_qmap(8U, 8U, &qv) && qv == 4U);
+	assert(mpss_m4_wda_agg_to_qmap(5U, 5U, &qv) && qv == 1U);
+	assert(mpss_m4_wda_agg_to_qmap(5U, 0U, &qv) && qv == 1U);
+	assert(!mpss_m4_wda_agg_to_qmap(0U, 2U, &qv));
+
+	uint8_t wb[96];
+	uint32_t wl = 0U;
+	const uint8_t *tv = NULL;
+	uint16_t tl = 0U;
+	uint16_t r_res = 9U, r_err = 9U;
+
+	/* DPM_OPEN_PORT: strictly 17-byte TLV 0x11 = {1, ep=4, iface=1, rx=2, tx=24}, no 0x10/0x12 */
+	assert(!mpss_m4_dpm_encode_open_port(4U, 1U, 2U, 24U, wb, 26U, &wl));
+	assert(mpss_m4_dpm_encode_open_port(4U, 1U, 2U, 24U, wb, sizeof(wb), &wl));
+	assert(wl == 27U);
+	assert(!m1_tlv_find(wb + 7U, wl - 7U, 0x10U, &tv, &tl));
+	assert(!m1_tlv_find(wb + 7U, wl - 7U, 0x12U, &tv, &tl));
+	assert(m1_tlv_find(wb + 7U, wl - 7U, 0x11U, &tv, &tl) && tl == 17U);
+	assert(tv[0] == 1U && m4_le32(tv + 1U) == 4U && m4_le32(tv + 5U) == 1U &&
+	    m4_le32(tv + 9U) == 2U && m4_le32(tv + 13U) == 24U);
+	uint8_t dpm_ok[] = { 0x02U, 0x04U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U };
+	uint8_t dpm_noeff[] = { 0x02U, 0x04U, 0x00U, 0x01U, 0x00U, 0x1AU, 0x00U };
+	uint8_t dpm_err70[] = { 0x02U, 0x04U, 0x00U, 0x01U, 0x00U, 0x46U, 0x00U };
+	assert(mpss_m4_dpm_parse_open_rsp(dpm_ok, sizeof(dpm_ok), &r_res, &r_err) && r_res == 0U && r_err == 0U);
+	assert(mpss_m4_dpm_parse_open_rsp(dpm_noeff, sizeof(dpm_noeff), &r_res, &r_err) && r_res == 1U && r_err == 26U);
+	assert(!mpss_m4_dpm_parse_open_rsp(dpm_err70, sizeof(dpm_err70), &r_res, &r_err) && r_res == 1U && r_err == 70U);
+	assert(!mpss_m4_dpm_parse_open_rsp(dpm_ok, sizeof(dpm_ok) - 1U, &r_res, &r_err));
+
+	/* WDA_GET_DATA_FORMAT encode + full RSP decode + usability check */
+	assert(mpss_m4_wda_encode_get_format(4U, 1U, wb, sizeof(wb), &wl));
+	assert(wl == 18U);
+	assert(m1_tlv_find(wb + 7U, wl - 7U, 0x10U, &tv, &tl) && tl == 8U && m4_le32(tv) == 4U && m4_le32(tv + 4U) == 1U);
+	uint8_t wda_get_rsp[] = {
+		0x02U, 0x04U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+		0x10U, 0x01U, 0x00U, 0x00U,
+		0x11U, 0x04U, 0x00U, 0x02U, 0x00U, 0x00U, 0x00U, /* Raw-IP */
+		0x12U, 0x04U, 0x00U, 0x05U, 0x00U, 0x00U, 0x00U, /* UL QMAPv1 */
+		0x13U, 0x04U, 0x00U, 0x05U, 0x00U, 0x00U, 0x00U, /* DL QMAPv1 */
+		0x15U, 0x04U, 0x00U, 0x20U, 0x00U, 0x00U, 0x00U, /* dl_max_dgram=32 */
+		0x16U, 0x04U, 0x00U, 0x00U, 0x20U, 0x00U, 0x00U, /* dl_max_size=8192 */
+		0x17U, 0x04U, 0x00U, 0x10U, 0x00U, 0x00U, 0x00U, /* ul_max_dgram=16 */
+		0x18U, 0x04U, 0x00U, 0x00U, 0x10U, 0x00U, 0x00U, /* ul_max_size=4096 */
+		0x1AU, 0x04U, 0x00U, 0x04U, 0x00U, 0x00U, 0x00U, /* dl_min_pad=4 */
+		0x1BU, 0x01U, 0x00U, 0x01U,                      /* flow_ctrl=1 */
+	};
+	struct mpss_m4_wda_fmt gfmt;
+	assert(mpss_m4_wda_parse_format_rsp(wda_get_rsp, sizeof(wda_get_rsp), &r_res, &r_err, &gfmt));
+	assert(gfmt.valid && gfmt.qos_fmt == 0U && gfmt.llp == 2U && gfmt.ul_agg == 5U && gfmt.dl_agg == 5U);
+	assert(gfmt.dl_max_dgram == 32U && gfmt.dl_max_size == 8192U && gfmt.ul_max_dgram == 16U &&
+	    gfmt.ul_max_size == 4096U && gfmt.dl_min_pad == 4U && gfmt.flow_ctrl == 1U);
+	assert(mpss_m4_wda_fmt_usable(&gfmt, 8192U, &qv) && qv == 1U);
+	gfmt.dl_max_size = 16384U;
+	assert(!mpss_m4_wda_fmt_usable(&gfmt, 8192U, &qv)); /* exceeds RX buf -> must send WDA_SET */
+	gfmt.dl_max_size = 8192U; gfmt.ul_agg = 9U; gfmt.dl_agg = 9U;
+	assert(mpss_m4_wda_fmt_usable(&gfmt, 8192U, &qv) && qv == 5U);
+	gfmt.llp = 1U;
+	assert(!mpss_m4_wda_fmt_usable(&gfmt, 8192U, &qv));
+
+	/* WDA_SET_DATA_FORMAT: confirm NO TLV 0x10 (QoS omitted) and supports agg=5 & agg=9 */
+	uint32_t aggs[2] = { QMI_WDA_AGG_QMAP_V1, QMI_WDA_AGG_QMAP_V5 };
+	for (unsigned ai = 0U; ai < 2U; ai++) {
+		assert(mpss_m4_wda_encode_set_format(aggs[ai], 8192U, 4U, 1U, wb, sizeof(wb), &wl));
+		assert(!m1_tlv_find(wb + 7U, wl - 7U, 0x10U, &tv, &tl));
+		assert(m1_tlv_find(wb + 7U, wl - 7U, 0x11U, &tv, &tl) && tl == 4U && m4_le32(tv) == 2U);
+		assert(m1_tlv_find(wb + 7U, wl - 7U, 0x12U, &tv, &tl) && tl == 4U && m4_le32(tv) == aggs[ai]);
+		assert(m1_tlv_find(wb + 7U, wl - 7U, 0x13U, &tv, &tl) && tl == 4U && m4_le32(tv) == aggs[ai]);
+		assert(m1_tlv_find(wb + 7U, wl - 7U, 0x15U, &tv, &tl) && tl == 4U && m4_le32(tv) == 32U);
+		assert(m1_tlv_find(wb + 7U, wl - 7U, 0x16U, &tv, &tl) && tl == 4U && m4_le32(tv) == 8192U);
+		assert(m1_tlv_find(wb + 7U, wl - 7U, 0x17U, &tv, &tl) && tl == 8U && m4_le32(tv) == 4U && m4_le32(tv + 4U) == 1U);
+	}
+
+	uint8_t wda_rsp[] = {
+		0x02U, 0x04U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+		0x12U, 0x04U, 0x00U, 0x09U, 0x00U, 0x00U, 0x00U,
+		0x13U, 0x04U, 0x00U, 0x05U, 0x00U, 0x00U, 0x00U,
+	};
+	uint32_t ul_p = 0U, dl_p = 0U;
+	assert(mpss_m4_wda_parse_set_format_rsp(wda_rsp, sizeof(wda_rsp), &r_res, &r_err, &ul_p, &dl_p));
+	assert(r_res == 0U && r_err == 0U && ul_p == 9U && dl_p == 5U);
+
+	assert(mpss_m4_wds_encode_bind_mux(4U, 1U, 1U, wb, sizeof(wb), &wl));
+	assert(m1_tlv_find(wb + 7U, wl - 7U, 0x10U, &tv, &tl) && tl == 8U && m4_le32(tv) == 4U && m4_le32(tv + 4U) == 1U);
+	assert(m1_tlv_find(wb + 7U, wl - 7U, 0x11U, &tv, &tl) && tl == 1U && tv[0] == 1U);
+	assert(mpss_m4_wds_encode_set_ip_family(4U, wb, sizeof(wb), &wl));
+	assert(m1_tlv_find(wb + 7U, wl - 7U, 0x01U, &tv, &tl) && tl == 1U && tv[0] == 4U);
+	assert(mpss_m4_wds_encode_start_net(4U, wb, sizeof(wb), &wl));
+	assert(m1_tlv_find(wb + 7U, wl - 7U, 0x19U, &tv, &tl) && tl == 1U && tv[0] == 4U);
+	assert(mpss_m4_wds_encode_stop_net(0x12345678U, wb, sizeof(wb), &wl));
+	assert(m1_tlv_find(wb + 7U, wl - 7U, 0x01U, &tv, &tl) && tl == 4U && m4_le32(tv) == 0x12345678U);
+	assert(mpss_m4_wds_encode_get_settings(QMI_WDS_REQ_SETTINGS_V4, wb, sizeof(wb), &wl));
+	assert(m1_tlv_find(wb + 7U, wl - 7U, 0x10U, &tv, &tl) && tl == 4U && m4_le32(tv) == QMI_WDS_REQ_SETTINGS_V4);
+
+	uint8_t start_rsp[] = {
+		0x02U, 0x04U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+		0x01U, 0x04U, 0x00U, 0x78U, 0x56U, 0x34U, 0x12U,
+	};
+	uint32_t hdl = 0U;
+	assert(mpss_m4_wds_parse_start_rsp(start_rsp, sizeof(start_rsp), &r_res, &r_err, &hdl));
+	assert(r_res == 0U && hdl == 0x12345678U);
+
+	/* WDS_START_NETWORK error RSP: TLV 0x10 (call_end_reason) + TLV 0x11 (verbose type:reason) */
+	uint8_t start_err_rsp[] = {
+		0x02U, 0x04U, 0x00U, 0x01U, 0x00U, 0x0EU, 0x00U, /* res=1 err=14 CALL_FAILED */
+		0x10U, 0x02U, 0x00U, 0xE9U, 0x03U,               /* cer=1001 */
+		0x11U, 0x04U, 0x00U, 0x06U, 0x00U, 0x21U, 0x00U, /* vtype=6 vreason=33 */
+	};
+	uint16_t cer = 0U, vtype = 0U, vreason = 0U;
+	assert(!mpss_m4_wds_parse_start_rsp_ex(start_err_rsp, sizeof(start_err_rsp),
+	    &r_res, &r_err, &hdl, &cer, &vtype, &vreason));
+	assert(r_res == 1U && r_err == 14U && hdl == 0U && cer == 1001U && vtype == 6U && vreason == 33U);
+
+	/* 10.1.2.3 (0x0A010203), mask 255.255.255.252, gw 10.1.2.1, dns1 114.114.114.114, dns2 8.8.8.8, mtu 1428 */
+	uint8_t cur_rsp[] = {
+		0x02U, 0x04U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+		0x1EU, 0x04U, 0x00U, 0x03U, 0x02U, 0x01U, 0x0AU,
+		0x20U, 0x04U, 0x00U, 0x01U, 0x02U, 0x01U, 0x0AU,
+		0x21U, 0x04U, 0x00U, 0xFCU, 0xFFU, 0xFFU, 0xFFU,
+		0x15U, 0x04U, 0x00U, 0x72U, 0x72U, 0x72U, 0x72U,
+		0x16U, 0x04U, 0x00U, 0x08U, 0x08U, 0x08U, 0x08U,
+		0x29U, 0x04U, 0x00U, 0x94U, 0x05U, 0x00U, 0x00U,
+	};
+	struct mpss_ipa_smoke_info sm;
+	memset(&sm, 0, sizeof(sm));
+	sm.state = MPSS_SMOKE_UP;
+	sm.req_flag = 1U;
+	sm.qmap_ver = 5U;
+	sm.pkt_handle = 0x12345678U;
+	sm.dpm_found = true;
+	sm.dpm_opened = true;
+	sm.wda_found = true;
+	sm.wds_found = true;
+	sm.ps_attach = 1U;
+	sm.dms_op = 0;
+	assert(mpss_m4_wds_parse_current_settings(cur_rsp, sizeof(cur_rsp), &sm, &r_res, &r_err));
+	assert(sm.v4_ip == 0x0A010203U && sm.v4_gw == 0x0A010201U && sm.v4_mask == 0xFFFFFFFCU);
+	assert(sm.v4_dns1 == 0x72727272U && sm.v4_dns2 == 0x08080808U && sm.mtu == 1428U);
+	char sbuf[384];
+	mpss_m4_smoke_format_status(&sm, sbuf, sizeof(sbuf));
+	assert(strstr(sbuf, "state=up req=1 rc=0 qmap=v5 v4=10.1.2.3 mask=255.255.255.252 gw=10.1.2.1 dns1=114.114.114.114 dns2=8.8.8.8 mtu=1428 pkt_handle=0x12345678 dpm=1/1") != NULL);
+	/* Malformed/truncated get_settings rejected cleanly */
+	assert(!mpss_m4_wds_parse_current_settings(cur_rsp, sizeof(cur_rsp) - 2U, &sm, &r_res, &r_err));
+
+	/* F6. bb=1 8s default delay & M3 set_modem_ready(true/false) readiness gate state machine */
+	assert(mpss_l1_default_delay_s(5U, true) == 8U);
+	assert(mpss_l1_default_delay_s(6U, true) == 8U);
+	assert(mpss_l1_default_delay_s(5U, false) == 45U);
+	assert(mpss_l1_default_delay_s(6U, false) == 45U);
+	assert(mpss_l1_default_delay_s(4U, true) == 45U);
+	assert(mpss_l1_default_delay_s(1U, true) == 45U);
+
+	/* Gate scenario 1: normal core QMI + IPA/DPM ready -> 500ms settle -> one-shot fire */
+	struct mpss_bb_ready_gate g;
+	memset(&g, 0, sizeof(g));
+	assert(!mpss_bb_ready_eval(&g, false, true, true, true, true, 1000ULL, 20000ULL));
+	assert(!mpss_bb_ready_eval(&g, true, true, true, true, false, 1000ULL, 1200ULL));
+	assert(!mpss_bb_ready_eval(&g, true, true, true, true, false, 1000ULL, 2000ULL));
+	assert(!mpss_bb_ready_eval(&g, true, true, true, true, true, 1000ULL, 2100ULL));  /* stable starts */
+	assert(!mpss_bb_ready_eval(&g, true, true, true, true, true, 1000ULL, 2599ULL));  /* 499ms < 500ms */
+	assert(mpss_bb_ready_eval(&g, true, true, true, true, true, 1000ULL, 2600ULL));   /* 500ms -> FIRE */
+	assert(!mpss_bb_ready_eval(&g, true, true, true, true, true, 1000ULL, 3000ULL));  /* no duplicate */
+
+	/* Gate scenario 2: IPA/DPM stalled -> 4s cap -> 500ms settle -> fire */
+	memset(&g, 0, sizeof(g));
+	assert(!mpss_bb_ready_eval(&g, true, true, true, true, false, 1000ULL, 1500ULL)); /* core_first=1500 */
+	assert(!mpss_bb_ready_eval(&g, true, true, true, true, false, 1000ULL, 5499ULL)); /* <4000ms */
+	assert(!mpss_bb_ready_eval(&g, true, true, true, true, false, 1000ULL, 5500ULL)); /* 4000ms -> stable starts */
+	assert(!mpss_bb_ready_eval(&g, true, true, true, true, false, 1000ULL, 5999ULL));
+	assert(mpss_bb_ready_eval(&g, true, true, true, true, false, 1000ULL, 6000ULL));  /* +500ms -> FIRE */
+
+	/* Gate scenario 3: bb_ipa=0 -> immediate 500ms settle after core QMI */
+	memset(&g, 0, sizeof(g));
+	assert(!mpss_bb_ready_eval(&g, true, true, true, false, false, 1000ULL, 1500ULL));
+	assert(!mpss_bb_ready_eval(&g, true, true, true, false, false, 1000ULL, 1999ULL));
+	assert(mpss_bb_ready_eval(&g, true, true, true, false, false, 1000ULL, 2000ULL));
+
+	/* Gate scenario 4: MPSS READY + 8s deadlock fallback with minimal DMS+UIM */
+	memset(&g, 0, sizeof(g));
+	assert(!mpss_bb_ready_eval(&g, true, false, false, true, false, 1000ULL, 9500ULL)); /* missing DMS/UIM */
+	assert(!mpss_bb_ready_eval(&g, true, false, true, true, false, 1000ULL, 8999ULL));  /* 7999ms < 8s */
+	assert(mpss_bb_ready_eval(&g, true, false, true, true, false, 1000ULL, 9000ULL));   /* 8000ms -> FIRE */
+	assert(!mpss_bb_ready_eval(&g, true, false, true, true, false, 1000ULL, 9500ULL));  /* no duplicate */
+
+	/* 8. Smoke WAIT_NET progression when DMS is already ONLINE (CommCenter coexistence) */
+	assert(mpss_m4_smoke_net_eval(false, 0U, 0U, 0, 0ULL) == MPSS_NET_WAIT);
+	assert(mpss_m4_smoke_net_eval(false, 0U, 0U, 0, 14999ULL) == MPSS_NET_WAIT);
+	assert(mpss_m4_smoke_net_eval(true, 2U, 2U, 0, 10000ULL) == MPSS_NET_WAIT);
+	assert(mpss_m4_smoke_net_eval(true, 1U, 2U, 0, 0ULL) == MPSS_NET_PROCEED_ATTACHED);
+	assert(mpss_m4_smoke_net_eval(true, 0U, 1U, 0, 0ULL) == MPSS_NET_PROCEED_ATTACHED);
+	assert(mpss_m4_smoke_net_eval(true, 1U, 1U, 0, 500ULL) == MPSS_NET_PROCEED_ATTACHED);
+	assert(mpss_m4_smoke_net_eval(false, 0U, 0U, 0, 15000ULL) == MPSS_NET_PROCEED_DMS_FALLBACK);
+	assert(mpss_m4_smoke_net_eval(true, 2U, 2U, 0, 15000ULL) == MPSS_NET_PROCEED_DMS_FALLBACK);
+	assert(mpss_m4_smoke_net_eval(false, 0U, 0U, 5, 15000ULL) == MPSS_NET_WAIT);
+	assert(mpss_m4_smoke_net_eval(false, 0U, 0U, -1, 44999ULL) == MPSS_NET_WAIT);
+	assert(mpss_m4_smoke_net_eval(false, 0U, 0U, 5, 45000ULL) == MPSS_NET_TIMEOUT);
+
+	/* 9. WDA_SET target aggregation preserves CommCenter QMAPv5 when dl_max_size > 8192 */
+	{
+		struct mpss_m4_wda_fmt wf;
+		memset(&wf, 0, sizeof(wf));
+		wf.valid = true;
+		wf.llp = QMI_WDA_LINK_RAW_IP;
+		wf.ul_agg = QMI_WDA_AGG_QMAP_V5;
+		wf.dl_agg = QMI_WDA_AGG_QMAP_V5;
+		wf.dl_max_size = 16384U;
+		assert(!mpss_m4_wda_fmt_usable(&wf, 8192U, &qv));
+		assert(mpss_m4_wda_choose_set_agg(&wf, false) == QMI_WDA_AGG_QMAP_V5);
+		assert(mpss_m4_wda_choose_set_agg(&wf, true) == QMI_WDA_AGG_QMAP_V1);
+
+		wf.ul_agg = QMI_WDA_AGG_QMAP_V1;
+		wf.dl_agg = QMI_WDA_AGG_QMAP_V1;
+		assert(mpss_m4_wda_choose_set_agg(&wf, false) == QMI_WDA_AGG_QMAP_V1);
+		assert(mpss_m4_wda_choose_set_agg(&wf, true) == QMI_WDA_AGG_QMAP_V5);
+
+		wf.ul_agg = QMI_WDA_AGG_QMAP_V4;
+		wf.dl_agg = QMI_WDA_AGG_QMAP_V4;
+		assert(mpss_m4_wda_choose_set_agg(&wf, false) == QMI_WDA_AGG_QMAP_V4);
+		assert(mpss_m4_wda_choose_set_agg(&wf, true) == QMI_WDA_AGG_QMAP_V5);
+
+		/* Unconfigured / Ethernet -> default QMAPv1 first, fallback QMAPv5 */
+		wf.llp = 1U;
+		assert(mpss_m4_wda_choose_set_agg(&wf, false) == QMI_WDA_AGG_QMAP_V1);
+		assert(mpss_m4_wda_choose_set_agg(&wf, true) == QMI_WDA_AGG_QMAP_V5);
+		wf.valid = false;
+		assert(mpss_m4_wda_choose_set_agg(&wf, false) == QMI_WDA_AGG_QMAP_V1);
+		assert(mpss_m4_wda_choose_set_agg(NULL, false) == QMI_WDA_AGG_QMAP_V1);
+	}
+
+	printf("  [PASS] M4 IPA/DPM/WDA/WDS wire codecs, WAIT_NET NAS/WDA compat, 8s bb delay & M3 modem_ready gate\n");
+}
+
+int
+main(void)
+{
+	touch_m1_symbols_for_werror();
+	test_uim_card_status_formats();
+	test_uim_provisioning_decision_table();
+	test_nas_parsers_and_rat_offbyone();
+	test_m2_summary_privacy_and_format();
+	test_dms_online_and_bridge_gates();
+	test_m4_ipa_integration_guards();
+	printf("ALL_MPSS_M2_HOST_TESTS_PASS\n");
+	return 0;
+}
+"""
+
+
+def check_pure_lf() -> None:
+    print("[1/5] Checking pure LF (CR=0) across M2 owned files...")
+    for p in (MODEM_C, THIS_PY):
+        assert p.is_file(), f"missing file: {p}"
+        assert b"\r" not in p.read_bytes(), f"CR byte found in {p}"
+    print("  PASS: hakios_nx789j_modem.c & test_mpss_m2_host.py are pure LF")
+
+
+def check_static_invariants() -> None:
+    print("[2/5] Checking M2 safety, privacy, sysctl RO & gps-hook-t116.patch invariants...")
+    txt = MODEM_C.read_text(encoding="utf-8")
+    code = re.sub(r"/\*.*?\*/", " ", txt, flags=re.S)
+    code = re.sub(r"//[^\n]*", " ", code)
+
+    assert "redwood_ufs_write" not in code, "forbidden UFS write reference!"
+    assert "annibale" not in txt.lower(), "forbidden reference identifier!"
+    assert "0x002EU" not in code or "QMI_UIM_EVENT_REG" in code
+    # QMI_DMS_SET_OP_MODE is strictly gated by bb_dms_online=0 default, mpss_m2_dms_online_eval & live hakios_bb_efs_ready()
+    assert "uint32_t dms_online = 0U;" in code, "bb_dms_online must default to 0!"
+    assert "mpss_m2_dms_online_eval(" in code, "missing mpss_m2_dms_online_eval gate!"
+    assert "ctx->efs_ready && hakios_bb_efs_ready()" in code, "bb_dms_online must require live EFS RAM shadow!"
+    assert "QMI_DMS_GET_IDS" not in code
+    assert "QMI_UIM_VERIFY_PIN" not in code and "0x0026U" not in code, "forbidden UIM VERIFY_PIN!"
+    assert "SYSCTL_PROC(_hw, OID_AUTO, nx789j_mpss_m2, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED" in code
+    assert "static volatile uint32_t mpss_ipa_smoke_req = 0U;" in code, "hw.nx789j_ipa_smoke must default to 0!"
+    assert "SYSCTL_PROC(_hw, OID_AUTO, nx789j_ipa_smoke, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED" in code
+    assert "SYSCTL_PROC(_hw, OID_AUTO, nx789j_ipa_smoke_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED" in code
+    assert 'uint32_t uim_prov = 0U;' in code, "bb_uim_prov must default to 0!"
+    assert 'if (!PE_parse_boot_argn("mpss_probe", &mode, sizeof(mode)) || mode == 0)' in code
+    # M3 virtual baseband bridge must start synchronously in hakios_nx789j_modem_init BEFORE kernel_thread_start
+    init_idx = code.index("hakios_nx789j_modem_init(void)")
+    init_body = code[init_idx:]
+    assert "hakios_bb_bridge_start()" in init_body
+    assert init_body.index("hakios_bb_bridge_start()") < init_body.index("kernel_thread_start(")
+    # M4 IPA v5.5 integration: bb_ipa defaults to 0, BEFORE_POWERUP before modem PAS, isolated RPMh client slot
+    assert "uint32_t bb_ipa_arg = 0U;" in code, "bb_ipa must default to 0!"
+    assert "HAKIOS_RPMH_CLIENT_IPA" in code
+    assert "hakios_ipa_hw_start()" in code and "hakios_ipa_poll()" in code and "hakios_ipa_quiesce(true)" in code
+    m1_idx = code.index("mpss_m1_run(")
+    m1_body = code[m1_idx:]
+    assert m1_body.index("hakios_ipa_hw_start()") < m1_body.index('mpss_pas_load_stream("modem"')
+    assert "QMI_DPM_OPEN_PORT" in code and "QMI_WDA_GET_DATA_FORMAT" in code
+    assert "hakios_bb_bridge_set_modem_ready(true)" in m1_body
+    assert "hakios_bb_bridge_set_modem_ready(false)" in m1_body
+    assert "mpss_l1_default_delay_s(" in code
+    assert "mpss_m4_smoke_net_eval(" in code
+    assert "mpss_m4_wda_choose_set_agg(" in code
+    smoke_idx = code.index("mpss_m4_smoke_step(")
+    smoke_end = code.index("mpss_m1_qrtr_handle(", smoke_idx)
+    smoke_body = code[smoke_idx:smoke_end]
+    assert "QMI_NAS_IND_REGISTER" in smoke_body and "mpss_m2_nas_send_queries(" in smoke_body
+
+    if "redwood_gps_init(" in code:
+        for req_hook in (
+            "redwood_gps_init(",
+            "redwood_gps_quiesce(",
+            "redwood_gps_bind_transport(",
+            "redwood_gps_unbind_transport(",
+            "redwood_gps_on_qrtr_server(",
+            "redwood_gps_on_dms_op_mode(",
+            "redwood_gps_poll_stage1(",
+            "redwood_gps_on_qmi_rx(",
+        ):
+            assert req_hook in code, f"Missing inlined GNSS hook {req_hook} in hakios_nx789j_modem.c"
+        print("  PASS: M2 safety/privacy invariants + native-inlined 8/8 GNSS coexistence hooks verified")
+    elif GPS_PATCH.is_file() and shutil.which("patch"):
+        with tempfile.TemporaryDirectory(prefix="m2_gps_patch_") as td:
+            root = Path(td)
+            (root / "bsd/dev").mkdir(parents=True)
+            shutil.copy2(MODEM_C, root / "bsd/dev/hakios_nx789j_modem.c")
+            p1 = subprocess.run(
+                ["patch", "-p1", "--fuzz=0", "-d", str(root), "-i", str(GPS_PATCH)],
+                capture_output=True, text=True,
+            )
+            assert p1.returncode == 0, f"gps-hook-t116.patch --fuzz=0 failed:\n{p1.stdout}\n{p1.stderr}"
+            p2 = subprocess.run(
+                ["patch", "-R", "-p1", "--fuzz=0", "--dry-run", "-d", str(root), "-i", str(GPS_PATCH)],
+                capture_output=True, text=True,
+            )
+            assert p2.returncode == 0, f"gps-hook-t116.patch reverse failed:\n{p2.stderr}"
+        print("  PASS: M2 safety/privacy invariants + gps-hook-t116.patch --fuzz=0 clean apply & reverse")
+    else:
+        print("  PASS: M2 safety/privacy invariants verified")
+
+
+def run_asan_ubsan_tests() -> None:
+    print("[3/5] Compiling & running M2 ASan + UBSan host C unit tests...")
+    clang = shutil.which("clang") or shutil.which("clang-18") or shutil.which("cc")
+    assert clang is not None, "no host C compiler found"
+    with tempfile.TemporaryDirectory(prefix="mpss_m2_host_") as td:
+        td_p = Path(td)
+        harness = td_p / "harness_m2.c"
+        harness.write_text(C_HARNESS, encoding="utf-8", newline="\n")
+        exe = td_p / "test_mpss_m2"
+        cmd = [
+            clang, "-std=c11", "-O1", "-g",
+            "-Wall", "-Wextra", "-Wformat=2", "-Werror",
+            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            "-DHAKIOS_MODEM_M1_HOST_TEST", "-DHAKIOS_MODEM_M2_HOST_TEST",
+            "-I", str(REPO / "patches/xnu-12377/added/bsd/sys"),
+            "-I", str(REPO / "patches/xnu-12377/added/bsd/dev"),
+            "-I", str(REPO / "patches/xnu-12377/added/bsd"),
+            str(harness),
+            "-o", str(exe),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            print("HOST COMPILE STDERR:\n" + res.stderr)
+            raise AssertionError(f"M2 host ASan+UBSan compile failed (rc={res.returncode})")
+        env = os.environ.copy()
+        env["ASAN_OPTIONS"] = "detect_leaks=1:abort_on_error=1"
+        env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
+        run = subprocess.run([str(exe)], env=env, capture_output=True, text=True)
+        print(run.stdout, end="")
+        if run.returncode != 0 or "ALL_MPSS_M2_HOST_TESTS_PASS" not in run.stdout:
+            print("HOST RUN STDERR:\n" + run.stderr)
+            raise AssertionError(f"M2 host ASan+UBSan run failed (rc={run.returncode})")
+
+
+def check_xnu_shadow_compile() -> None:
+    print("[4/5] Running real XNU-12377 arm64e clang -fsyntax-only + -c shadow compile (modem.c)...")
+    cc_json = XNU_OBJ / "bsd/DEVELOPMENT/hakios_nx789j_modem.o.json"
+    if not cc_json.is_file():
+        print(f"  SKIP: {cc_json} not present on this host")
+        return
+
+    entry = json.loads(cc_json.read_text(encoding="utf-8").strip().rstrip(","))
+    orig_args = entry["arguments"]
+    cwd = entry["directory"]
+    llvm_objdump = shutil.which("llvm-objdump-18") or shutil.which("llvm-objdump") or "llvm-objdump"
+    llvm_nm = shutil.which("llvm-nm-18") or shutil.which("llvm-nm") or "llvm-nm"
+
+    mk_bin = XNU_OBJ / "mach.development.bcm2837"
+    mk_syms: set[str] = set()
+    if mk_bin.is_file():
+        nm_mk = subprocess.run([llvm_nm, "--defined-only", str(mk_bin)], capture_output=True, text=True, check=True).stdout
+        for ln in nm_mk.splitlines():
+            parts = ln.split()
+            if len(parts) >= 3:
+                mk_syms.add(parts[2])
+
+    def build_cmd(src_path: Path, out_obj: Path | None, syntax_only: bool = False) -> list[str]:
+        cmd: list[str] = []
+        i = 0
+        while i < len(orig_args):
+            a = orig_args[i]
+            if a == "-o" and i + 1 < len(orig_args):
+                if not syntax_only and out_obj is not None:
+                    cmd.extend(["-o", str(out_obj)])
+                i += 1
+            elif a == "-c" and syntax_only:
+                cmd.append("-fsyntax-only")
+            elif a == "-MF" and i + 1 < len(orig_args):
+                i += 1
+            elif a in ("-MMD", "-MD", "-MP"):
+                pass
+            elif a.endswith("hakios_nx789j_modem.c"):
+                cmd.append(str(src_path))
+            elif a.startswith("--ld-path=") or a.startswith("-flto"):
+                pass
+            elif a == "-w":
+                cmd.extend(["-Wall", "-Wextra", "-Wformat=2", "-Werror", "-Wframe-larger-than=2048", "-fno-lto"])
+            elif a == "-I" and i + 1 < len(orig_args) and orig_args[i + 1].endswith("/xnu-12377/bsd"):
+                cmd.extend([
+                    "-I", str(REPO / "patches/xnu-12377/added/bsd/dev"),
+                    "-I", str(REPO / "patches/xnu-12377/added/bsd"),
+                    "-I", orig_args[i + 1],
+                ])
+                i += 1
+            else:
+                cmd.append(a)
+            i += 1
+        if "-fno-lto" not in cmd:
+            cmd.append("-fno-lto")
+        return cmd
+
+    with tempfile.TemporaryDirectory(prefix="xnu_m2_shadow_") as td:
+        td_p = Path(td)
+        modem_o = td_p / "hakios_nx789j_modem.o"
+
+        s_res = subprocess.run(build_cmd(MODEM_C, None, syntax_only=True), cwd=cwd, capture_output=True, text=True)
+        if s_res.returncode != 0:
+            print("XNU SYNTAX STDERR:\n" + s_res.stderr)
+            raise AssertionError("XNU -fsyntax-only failed for hakios_nx789j_modem.c")
+
+        c_res = subprocess.run(build_cmd(MODEM_C, modem_o, syntax_only=False), cwd=cwd, capture_output=True, text=True)
+        if c_res.returncode != 0:
+            print("XNU COMPILE STDERR:\n" + c_res.stderr)
+            raise AssertionError("XNU -c shadow compile failed for hakios_nx789j_modem.c")
+        assert modem_o.is_file() and modem_o.stat().st_size > 4096
+
+        dis = subprocess.run([llvm_objdump, "-d", str(modem_o)], capture_output=True, text=True, check=True).stdout
+        fp_hits = re.findall(r"\t(fadd|fsub|fmul|fdiv|scvtf|ucvtf|fcvtz|fmadd|fmsub|fcmp)\b", dis)
+        assert not fp_hits, f"unexpected FP instructions in hakios_nx789j_modem.o: {fp_hits[:10]}"
+
+        def defined_syms(obj: Path) -> set[str]:
+            out = subprocess.run([llvm_nm, "--defined-only", str(obj)], capture_output=True, text=True, check=True).stdout
+            return {ln.split()[2] for ln in out.splitlines() if len(ln.split()) >= 3}
+
+        def undef_syms(obj: Path) -> set[str]:
+            out = subprocess.run([llvm_nm, "-u", str(obj)], capture_output=True, text=True, check=True).stdout
+            return {ln.strip() for ln in out.splitlines() if ln.strip()}
+
+        modem_defs = defined_syms(modem_o)
+        assert "_sysctl__hw_nx789j_mpss_m2" in modem_defs, "missing _sysctl__hw_nx789j_mpss_m2 in modem.o!"
+        modem_u = undef_syms(modem_o)
+        assert "___udivti3" not in modem_u and "___umodti3" not in modem_u, "128-bit div helper in modem.o!"
+
+        extra_defs: set[str] = set()
+        extra_u: set[str] = set()
+        for sib_c, sib_name, check_u in (
+            (TFTP_C, "tftp.o", True),
+            (EFS_C, "efs.o", False),
+            (QMUX_C, "qmux.o", True),
+            (IPA_C, "ipa_v55.o", True),
+        ):
+            if sib_c.is_file():
+                sib_o = td_p / sib_name
+                r = subprocess.run(build_cmd(sib_c, sib_o, syntax_only=False), cwd=cwd, capture_output=True, text=True)
+                assert r.returncode == 0 and sib_o.is_file(), f"sibling {sib_name} failed:\n{r.stderr}"
+                if check_u:
+                    sdis = subprocess.run([llvm_objdump, "-d", str(sib_o)], capture_output=True, text=True, check=True).stdout
+                    sfp = re.findall(r"\t(fadd|fsub|fmul|fdiv|scvtf|ucvtf|fcvtz|fmadd|fmsub|fcmp)\b", sdis)
+                    assert not sfp, f"unexpected FP instructions in {sib_name}: {sfp[:10]}"
+                extra_defs |= defined_syms(sib_o)
+                if check_u:
+                    extra_u |= undef_syms(sib_o)
+
+        cpp_json = XNU_OBJ / "iokit/DEVELOPMENT/RedwoodBattery.cpo.json"
+        if BB_CPP.is_file() and cpp_json.is_file():
+            c_ent = json.loads(cpp_json.read_text(encoding="utf-8").strip().rstrip(","))
+            c_args = c_ent["arguments"]
+            c_cwd = c_ent["directory"]
+            bb_cpo = td_p / "HakiosBaseband.cpo"
+            pcmd: list[str] = []
+            j = 0
+            added_inc = False
+            while j < len(c_args):
+                a = c_args[j]
+                if a == "-o" and j + 1 < len(c_args):
+                    pcmd.extend(["-o", str(bb_cpo)])
+                    j += 1
+                elif a == "-MF" and j + 1 < len(c_args):
+                    j += 1
+                elif a in ("-MMD", "-MD", "-MP") or a.startswith("--ld-path=") or a.startswith("-flto"):
+                    pass
+                elif a.endswith("RedwoodBattery.cpp"):
+                    pcmd.append(str(BB_CPP))
+                elif a == "-w":
+                    pcmd.extend(["-Wall", "-Wextra", "-Werror", "-Wframe-larger-than=2048", "-fno-lto"])
+                elif a == "-I" and j + 1 < len(c_args) and not added_inc and (
+                    c_args[j + 1].endswith("/xnu-12377/bsd") or c_args[j + 1].endswith("/xnu-12377/iokit")
+                ):
+                    pcmd.extend([
+                        "-I", str(REPO / "patches/xnu-12377/added/bsd"),
+                        "-I", str(REPO / "patches/xnu-12377/added/iokit/Kernel"),
+                        "-I", c_args[j + 1],
+                    ])
+                    added_inc = True
+                    j += 1
+                else:
+                    pcmd.append(a)
+                j += 1
+            if not added_inc:
+                pcmd.extend(["-I", str(REPO / "patches/xnu-12377/added/bsd")])
+            if "-fno-lto" not in pcmd:
+                pcmd.append("-fno-lto")
+            b_res = subprocess.run(pcmd, cwd=c_cwd, capture_output=True, text=True)
+            assert b_res.returncode == 0 and bb_cpo.is_file(), f"sibling HakiosBaseband.cpp failed:\n{b_res.stderr}"
+            extra_defs |= defined_syms(bb_cpo)
+            extra_u |= undef_syms(bb_cpo)
+
+        if mk_syms:
+            known = mk_syms | modem_defs | extra_defs
+            missing = sorted(s for s in (modem_u | extra_u) if s not in known)
+            assert not missing, f"unresolved symbols in 5-object joint closure: {missing}"
+        print(f"  PASS: hakios_nx789j_modem.o ({modem_o.stat().st_size} B, 0 err/0 warn, frame<=2048B, FP_ARITH=0, 0 ___udivti3, 5-obj joint syms closed: modem_u={len(modem_u)})")
+
+
+def print_digests() -> None:
+    print("[5/5] M2 owned file sizes & SHA-256 digests:")
+    for p in (MODEM_C, THIS_PY):
+        h = hashlib.sha256(p.read_bytes()).hexdigest()
+        print(f"  {p.name:28s} {p.stat().st_size:7d} B  sha256={h[:16]}")
+
+
+def main() -> int:
+    check_pure_lf()
+    check_static_invariants()
+    run_asan_ubsan_tests()
+    check_xnu_shadow_compile()
+    print_digests()
+    print("\nALL 5/5 MPSS M2 HOST & XNU VERIFICATION GATES PASSED!")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

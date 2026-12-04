@@ -11,10 +11,11 @@
  *   - the small non-cryptographic generator the VM layer asks for
  *
  *   - AES in ECB, CBC and CTR modes (mc_aes.c; the TCP stack needs it at boot)
+ *   - DES and Triple DES (TDEA EDE) in ECB and CBC modes, plus weak-key /
+ *     odd-parity helpers (mc_des.inc; IPsec / IMS-AKA ESP 3DES-CBC)
  *
- * NOT provided (function pointers left NULL; using them will fault): AES-XTS,
- * AES-GCM, DES/3DES, ChaCha20-Poly1305, RSA. Encrypted volumes, IPsec and
- * signature checks need those; the boot path to a ramdisk shell does not.
+ * NOT provided (function pointers left NULL; callers must guard against NULL):
+ * AES-XTS, AES-GCM, ChaCha20-Poly1305, RSA.
  */
 #include <mach/mach_types.h>
 #include <kern/debug.h>
@@ -24,16 +25,20 @@
 #include <libkern/crypto/register_crypto.h>
 #include <libkern/crypto/rand.h>
 #include <corecrypto/cc_priv.h>
+#include <corecrypto/ccdes.h>
 #include <corecrypto/ccdigest.h>
 #include <corecrypto/ccdrbg.h>
 #include <corecrypto/cchmac.h>
 #include <corecrypto/cckprng.h>
+#include <corecrypto/ccmode.h>
+#include <corecrypto/ccmode_impl.h>
 #include <corecrypto/ccrng.h>
 #include <corecrypto/ccsha2.h>
 #include <prng/random.h>
 #include <string.h>
 
 #include "minicrypto.h"
+#include "mc_des.inc"
 
 #ifndef MIN
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
@@ -421,6 +426,17 @@ static struct crypto_functions mc_funcs = {
 	.ccaes_cbc_decrypt = &mc_aes_cbc_decrypt,
 	.ccaes_ctr_crypt = &mc_aes_ctr_crypt,
 
+	.ccdes_ecb_encrypt = &mc_des_ecb_encrypt,
+	.ccdes_ecb_decrypt = &mc_des_ecb_decrypt,
+	.ccdes_cbc_encrypt = &mc_des_cbc_encrypt,
+	.ccdes_cbc_decrypt = &mc_des_cbc_decrypt,
+	.cctdes_ecb_encrypt = &mc_des3_ecb_encrypt,
+	.cctdes_ecb_decrypt = &mc_des3_ecb_decrypt,
+	.cctdes_cbc_encrypt = &mc_des3_cbc_encrypt,
+	.cctdes_cbc_decrypt = &mc_des3_cbc_decrypt,
+	.ccdes_key_is_weak_fn = mc_des_key_is_weak,
+	.ccdes_key_set_odd_parity_fn = mc_des_key_set_odd_parity,
+
 	.ccrng_fn = mc_ccrng,
 
 	.random_generate_fn = mc_random_generate,
@@ -455,6 +471,9 @@ minicrypto_init(void)
 	if (failed == NULL) {
 		failed = mc_aes_selftest();
 	}
+	if (failed == NULL) {
+		failed = mc_des_selftest();
+	}
 	if (failed != NULL) {
 		panic("minicrypto: %s self-test failed", failed);
 	}
@@ -465,6 +484,6 @@ minicrypto_init(void)
 	}
 	/* The PRNG context is ours; the kernel only hands the pointer back to us. */
 	register_and_init_prng((struct cckprng_ctx *)(void *)&mc_prng, &mc_prng_funcs);
-	printf("minicrypto: registered (md5, sha1, sha2, hmac, aes-ecb/cbc/ctr, hmac-drbg prng); no xts/gcm, no RSA\n");
+	printf("minicrypto: registered (md5, sha1, sha2, hmac, aes-ecb/cbc/ctr, des/3des-ecb/cbc, hmac-drbg prng); no xts/gcm/chacha, no RSA\n");
 }
 STARTUP(EARLY_BOOT, STARTUP_RANK_FIRST, minicrypto_init);
