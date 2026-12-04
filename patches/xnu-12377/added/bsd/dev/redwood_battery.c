@@ -282,6 +282,9 @@ SYSCTL_INT(_kern_redwood, OID_AUTO, battery_from_dsp, CTLFLAG_RD | CTLFLAG_LOCKE
 
 extern void RedwoodBatteryReport(const void *state, unsigned size);     /* iokit/Kernel/RedwoodBattery.cpp */
 extern void redwood_usb_drd_on_battmgr(int usb_scope, int cc_orient, int usb_online) __attribute__((weak));
+extern void redwood_usb_drd_on_battmgr_pd(int online, int real_type, int adap_type, int usb_type,
+    int vbus_mv, int curr_ma, int vmax_mv, int cmax_ma, int icl_ma,
+    int temp_dc, int cc_orient, int typec_comp) __attribute__((weak));
 
 void
 redwood_battery_report(const struct redwood_battery_state *b)
@@ -323,6 +326,11 @@ redwood_battery_report(const struct redwood_battery_state *b)
 	battery_updates++;
 	if (redwood_usb_drd_on_battmgr != NULL) {
 		redwood_usb_drd_on_battmgr(usbc_scope, usbc_cc_orient, usbc_online);
+	}
+	if (redwood_usb_drd_on_battmgr_pd != NULL) {
+		redwood_usb_drd_on_battmgr_pd(usbc_online, usbc_real_type, usbc_adap_type, usbc_type,
+		    usbc_vbus_mv, usbc_curr_ma, usbc_vmax_mv, usbc_cmax_ma, usbc_icl_ma,
+		    usbc_temp_deci_c, usbc_cc_orient, usbc_typec_compliant);
 	}
 	RedwoodBatteryReport(b, sizeof(*b));
 }

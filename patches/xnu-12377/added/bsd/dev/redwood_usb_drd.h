@@ -73,6 +73,79 @@
 #define RWDRD_UCSI_BUF_V1_SIZE      48u
 #define RWDRD_UCSI_BUF_V2_SIZE      528u
 
+/* UCSI 1.2/2.0 Read-Only Query Commands (zero PMIC/charger writes!) */
+#define RWPD_UCSI_CMD_GET_PDOS      0x10u
+#define RWPD_UCSI_CMD_GET_CONSTAT   0x12u
+#define RWPD_UCSI_OPMODE_NONE       0u
+#define RWPD_UCSI_OPMODE_USB_DEF    1u
+#define RWPD_UCSI_OPMODE_BC         2u
+#define RWPD_UCSI_OPMODE_PD         3u
+#define RWPD_UCSI_OPMODE_TC_1P5A    4u
+#define RWPD_UCSI_OPMODE_TC_3P0A    5u
+#define RWPD_UCSI_OPMODE_PD_EPR     6u
+
+/* USB-PD 3.0 / 3.1 PDO & APDO Types */
+#define RWPD_PDO_TYPE_FIXED         0u
+#define RWPD_PDO_TYPE_BATTERY       1u
+#define RWPD_PDO_TYPE_VARIABLE      2u
+#define RWPD_PDO_TYPE_APDO          3u
+#define RWPD_APDO_TYPE_PPS          0u
+#define RWPD_APDO_TYPE_EPR_AVS      1u
+#define RWPD_MAX_PDOS               8u
+
+struct rwpd_pdo_info {
+	uint32_t raw;
+	uint8_t  type;              /* RWPD_PDO_TYPE_* */
+	uint8_t  apdo_type;         /* RWPD_APDO_TYPE_* when type == APDO */
+	uint8_t  pps_pwr_limited;
+	uint8_t  valid;
+	uint32_t min_mv;
+	uint32_t max_mv;
+	uint32_t max_ma;
+	uint32_t max_mw;
+};
+
+struct rwpd_rdo_info {
+	uint32_t raw;
+	uint8_t  obj_pos;           /* 1-based Source PDO index */
+	uint8_t  is_pps;
+	uint8_t  valid;
+	uint8_t  reserved0;
+	uint32_t req_mv;
+	uint32_t req_ma;
+	uint32_t max_ma;
+	uint32_t req_mw;
+};
+
+/* Strictly Read-Only USB-PD / PPS Fast-Charge Telemetry (pmic_writes ALWAYS 0) */
+struct rwpd_telem {
+	int32_t  online;
+	int32_t  real_type;         /* 8=PD_PPS, 6=PD, 7=PD_DRP, 0x80..0x82=HVDCP */
+	int32_t  adap_type;
+	int32_t  usb_type;
+	int32_t  live_mv;
+	int32_t  live_ma;
+	int64_t  live_mw;
+	int32_t  max_mv;
+	int32_t  max_ma;
+	int64_t  max_w;
+	int32_t  icl_ma;
+	int32_t  temp_deci_c;       /* 0.1 C, -2730 if unknown */
+	int32_t  cc_orient;         /* 0=open, 1=CC1, 2=CC2, -1=unk */
+	int32_t  typec_compliant;
+	uint8_t  pwr_op_mode;       /* RWPD_UCSI_OPMODE_* */
+	uint8_t  pps_active;        /* 1 when PPS active (read-only observation) */
+	uint8_t  epr_active;        /* 1 when PD 3.1 EPR active */
+	uint8_t  src_pdo_count;
+	uint8_t  pps_pdo_count;
+	uint8_t  reserved[3];
+	struct rwpd_pdo_info src_pdos[RWPD_MAX_PDOS];
+	struct rwpd_rdo_info rdo;
+	uint32_t ucsi_pd_updates;
+	uint32_t battmgr_updates;
+	uint32_t pmic_writes;       /* Invariant: MUST remain 0 forever! */
+};
+
 /* USB-C role & orientation enums */
 enum rwdrd_role {
 	RWDRD_ROLE_DEVICE = 0,
@@ -173,6 +246,7 @@ struct rwdrd_ctx {
 	int32_t          last_err;
 	struct rwdrd_ucsi_state    ucsi;
 	struct rwdrd_altmode_state altmode;
+	struct rwpd_telem          pd;
 };
 
 /* Core DRD & PMIC GLink API (dual-build kernel + host unit test) */
@@ -187,15 +261,33 @@ uint32_t rwdrd_build_ucsi_read_req(uint8_t *out, uint32_t cap);
 uint32_t rwdrd_build_ucsi_write_req(uint8_t *out, uint32_t cap, const uint8_t *ucsi_buf, uint32_t ucsi_len);
 void rwdrd_snapshot_status(struct rwdrd_ctx *ctx, struct rwdrd_status *out);
 
+/* Read-Only USB-PD / PPS Fast-Charge Telemetry API (ZERO PMIC writes!) */
+bool rwpd_decode_pdo(uint32_t raw_pdo, struct rwpd_pdo_info *out);
+bool rwpd_decode_rdo(uint32_t raw_rdo, const struct rwpd_pdo_info *src_pdos, uint8_t src_cnt,
+                     struct rwpd_rdo_info *out);
+void rwpd_ingest_ucsi_pdos(struct rwdrd_ctx *ctx, const uint32_t *raw_pdos, uint8_t count, bool is_source);
+void rwpd_ingest_ucsi_con_status(struct rwdrd_ctx *ctx, const uint8_t *msg_in, uint32_t len);
+void rwpd_ingest_battmgr(struct rwdrd_ctx *ctx, int online, int real_type, int adap_type, int usb_type,
+                         int vbus_mv, int curr_ma, int vmax_mv, int cmax_ma, int icl_ma,
+                         int temp_dc, int cc_orient, int typec_comp);
+uint32_t rwpd_build_ucsi_get_pdos_cmd(uint8_t *cmd8, uint8_t connector, bool partner,
+                                      uint8_t offset, uint8_t num_pdos, bool source);
+int  rwpd_format_stats(const struct rwpd_telem *t, char *dst, size_t cap);
+int  rwpd_format_caps(const struct rwpd_telem *t, char *dst, size_t cap);
+
 #ifdef KERNEL
 #include <sys/ioccom.h>
 #define RWDRD_IOC_GET_STATUS        _IOR('D', 1, struct rwdrd_status)
 #define RWDRD_IOC_SET_ROLE          _IOW('D', 2, uint32_t)
 #define RWDRD_IOC_UCSI_POLL         _IO('D', 3)
+#define RWDRD_IOC_GET_PD_TELEM      _IOR('D', 4, struct rwpd_telem)
 
 void redwood_usb_drd_init(void);
 void redwood_usb_drd_quiesce(void);
 void redwood_usb_drd_on_battmgr(int usb_scope, int cc_orient, int usb_online);
+void redwood_usb_drd_on_battmgr_pd(int online, int real_type, int adap_type, int usb_type,
+                                   int vbus_mv, int curr_ma, int vmax_mv, int cmax_ma, int icl_ma,
+                                   int temp_dc, int cc_orient, int typec_comp);
 #endif
 
 #endif /* _REDWOOD_USB_DRD_H_ */

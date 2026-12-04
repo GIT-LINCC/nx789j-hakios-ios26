@@ -30,6 +30,8 @@ DRD_C = REPO / "patches/xnu-12377/added/bsd/dev/redwood_usb_drd.c"
 USB_DATA_C = REPO / "patches/xnu-12377/added/bsd/dev/redwood_usb_data.c"
 USB_DBG_C = REPO / "usbcdc/kernel/QcomXnuUsbDebug.c"
 USB_DBG_H = REPO / "usbcdc/include/QcomXnuUsbDebug.h"
+USB_HC_H = REPO / "usbcdc/include/UsbHostClass.h"
+USB_HC_C = REPO / "usbcdc/usb/UsbHostClass.c"
 PEXP_USB_H = REPO / "patches/xnu-12377/added/pexpert/pexpert/qcom_usb_debug.h"
 HOOKS_PATCH = REPO / "patches/xnu-12377/p1-usb-nfc-hooks.patch"
 TEST_PY = Path(__file__).resolve()
@@ -48,22 +50,29 @@ def pick_host_cc() -> str:
 
 
 def test_static_redlines():
-    for p in (XHCI_H, XHCI_C, DRD_H, DRD_C, USB_DATA_C, USB_DBG_C, USB_DBG_H, PEXP_USB_H, HOOKS_PATCH, TEST_PY):
+    for p in (XHCI_H, XHCI_C, DRD_H, DRD_C, USB_DATA_C, USB_DBG_C, USB_DBG_H, USB_HC_H, USB_HC_C, PEXP_USB_H, HOOKS_PATCH, TEST_PY):
         raw = p.read_bytes()
         assert b"\r" not in raw, f"CR found in {p}"
 
-    for p in (XHCI_H, XHCI_C, DRD_H, DRD_C):
+    for p in (XHCI_H, XHCI_C, DRD_H, DRD_C, USB_HC_H, USB_HC_C):
         txt = p.read_text(encoding="utf-8")
         nocmt = re.sub(r"/\*.*?\*/", "", txt, flags=re.S)
         nocmt = re.sub(r"//.*", "", nocmt)
         assert "ml_io_unmap(" not in nocmt, f"Forbidden ml_io_unmap in {p.name}"
         assert not re.search(r"\b(float|double)\b", nocmt), f"FP type found in {p.name}"
 
-    # Verify Flash LED 0x1ee hard-skip present in DRD driver
+    # Verify Flash LED 0x1ee hard-skip & strictly read-only hw.nx789j_usb_pd_* sysctls
     drd_txt = DRD_C.read_text(encoding="utf-8")
     assert "RWDRD_PPID_FLASH_FORBIDDEN" in drd_txt
     assert "RWDRD_ROLE_DEVICE" in drd_txt
-    print("[PASS] Static redlines: CR=0, zero ml_io_unmap, zero FP types, Flash LED 0x1ee guard")
+    for node in ("nx789j_usb_pd_stats", "nx789j_usb_pd_caps", "nx789j_usb_pd_mv",
+                 "nx789j_usb_pd_ma", "nx789j_usb_pd_mw", "nx789j_usb_pd_pps_active"):
+        m = re.search(rf"SYSCTL_PROC\(_hw,\s*OID_AUTO,\s*{node},\s*([^,]+),", drd_txt)
+        assert m is not None, f"Missing sysctl hw.{node}"
+        assert "CTLFLAG_RD" in m.group(1) and "CTLFLAG_RW" not in m.group(1), (
+            f"hw.{node} MUST be strictly read-only (CTLFLAG_RD): {m.group(1)}"
+        )
+    print("[PASS] Static redlines: CR=0, zero ml_io_unmap, zero FP, 0x1ee guard, 6x RO hw.nx789j_usb_pd_*")
 
 
 HARNESS_C = r"""
@@ -76,6 +85,7 @@ HARNESS_C = r"""
 
 #include "redwood_xhci.h"
 #include "redwood_usb_drd.h"
+#include "UsbHostClass.h"
 
 /* ======================== Mock SM8750 xHCI Controller ======================== */
 
@@ -617,8 +627,10 @@ test_drd_glink_and_rollback(void)
 	uresp[4] = 1u; uresp[8] = RWDRD_UCSI_READ_BUF_REQ;
 	uresp[12] = 0x20u; uresp[13] = 0x01u; /* UCSI v1.20 */
 	uresp[12 + 5] = 9u;                   /* CCI length = 9 */
-	/* status_flags: bit2=connected(1), bit3=source(1), bits[13:11]=UFP(2) => 0x100C */
-	uresp[12 + 16 + 2] = 0x0cu; uresp[12 + 16 + 3] = 0x10u;
+	/* UCSI 1.2/2.0 Table 4-48 status_flags:
+	 *   [2:0]=PowerOpMode(3=PD), [3]=Connected(1), [4]=PowerDir(1=Src), [15:13]=PartnerType(2=UFP)
+	 *   => (2<<13)|(1<<4)|(1<<3)|3 = 0x401B */
+	uresp[12 + 16 + 2] = 0x1bu; uresp[12 + 16 + 3] = 0x40u;
 	rwdrd_pmic_glink_rx(&ctx, uresp, sizeof(uresp));
 	assert(ctx.ucsi.version == 0x0120u && ctx.ucsi.connected == 1u &&
 	       ctx.ucsi.power_dir == 1u && ctx.ucsi.partner_type == 2u);
@@ -674,11 +686,396 @@ test_drd_glink_and_rollback(void)
 	printf("[PASS] DRD DEVICE<->HOST, UCSI/AltMode, SPMI 0x7FD guard & COM6/COM7 rollback verified\n");
 }
 
+/* ============ Wave-2: Standalone libNx789jUsbCdc.a USB Host Class Tests ============ */
+
+struct mock_hc_bus {
+	uint32_t set_rate_hz;
+	bool     muted;
+	int16_t  vol_q8_8;
+	bool     set_idle_ok;
+	bool     set_proto_ok;
+	uint32_t bomsr_count;
+	uint32_t clear_halt_count;
+
+	/* Mock >2TiB SCSI BOT SSD */
+	uint32_t last_cbw_tag;
+	uint8_t  last_scsi_op;
+	uint32_t tur_calls;
+	bool     inject_phase_err_once;
+	uint8_t  sector_data[512];
+	bool     wrote_sector;
+};
+
+static int
+mhc_ctrl(void *cookie, uint8_t slot, uint8_t bmReqType, uint8_t bReq,
+         uint16_t wValue, uint16_t wIndex, uint16_t wLength, void *data, uint32_t *actual_out)
+{
+	(void)slot; (void)wIndex;
+	struct mock_hc_bus *m = (struct mock_hc_bus *)cookie;
+	if (bmReqType == 0x21u && bReq == QUSB_UAC2_REQ_CUR && (wValue >> 8) == QUSB_UAC2_CS_SAM_FREQ_CTRL && wLength == 4u) {
+		const uint8_t *p = (const uint8_t *)data;
+		m->set_rate_hz = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+		if (actual_out) *actual_out = 4u;
+		return 0;
+	}
+	if (bmReqType == 0xa1u && bReq == QUSB_UAC2_REQ_RANGE && (wValue >> 8) == QUSB_UAC2_CS_SAM_FREQ_CTRL) {
+		/* Return 3 discrete UAC2 sample rates: 44100, 48000, 96000 */
+		uint8_t *p = (uint8_t *)data;
+		uint32_t rates[3] = { 44100u, 48000u, 96000u };
+		p[0] = 3u; p[1] = 0u;
+		for (int i = 0; i < 3; i++) {
+			uint32_t r = rates[i];
+			uint8_t *q = p + 2 + i * 12;
+			q[0] = (uint8_t)r; q[1] = (uint8_t)(r >> 8); q[2] = (uint8_t)(r >> 16); q[3] = (uint8_t)(r >> 24);
+			memcpy(q + 4, q, 4);
+			memset(q + 8, 0, 4);
+		}
+		if (actual_out) *actual_out = 2u + 36u;
+		return 0;
+	}
+	if (bmReqType == 0x21u && bReq == QUSB_UAC2_REQ_CUR && (wValue >> 8) == QUSB_UAC2_FU_MUTE_CTRL) {
+		m->muted = ((const uint8_t *)data)[0] != 0u;
+		if (actual_out) *actual_out = 1u;
+		return 0;
+	}
+	if (bmReqType == 0x21u && bReq == QUSB_UAC2_REQ_CUR && (wValue >> 8) == QUSB_UAC2_FU_VOLUME_CTRL) {
+		const uint8_t *p = (const uint8_t *)data;
+		m->vol_q8_8 = (int16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+		if (actual_out) *actual_out = 2u;
+		return 0;
+	}
+	if (bmReqType == 0x21u && bReq == QUSB_HID_REQ_SET_IDLE) {
+		m->set_idle_ok = true;
+		if (actual_out) *actual_out = 0u;
+		return 0;
+	}
+	if (bmReqType == 0x21u && bReq == QUSB_HID_REQ_SET_PROTOCOL) {
+		m->set_proto_ok = true;
+		if (actual_out) *actual_out = 0u;
+		return 0;
+	}
+	if (bmReqType == 0xa1u && bReq == QUSB_MSC_REQ_GET_MAX_LUN) {
+		((uint8_t *)data)[0] = 0u;
+		if (actual_out) *actual_out = 1u;
+		return 0;
+	}
+	if (bmReqType == 0x21u && bReq == QUSB_MSC_REQ_BOMSR) {
+		m->bomsr_count++;
+		if (actual_out) *actual_out = 0u;
+		return 0;
+	}
+	return -EINVAL;
+}
+
+static int
+mhc_bulk(void *cookie, uint8_t slot, uint8_t ep_addr, bool dir_in, void *data, uint32_t len, uint32_t *actual_out)
+{
+	(void)slot; (void)ep_addr;
+	struct mock_hc_bus *m = (struct mock_hc_bus *)cookie;
+	uint8_t *p = (uint8_t *)data;
+
+	if (!dir_in && len == 31u && p[0] == 'U' && p[1] == 'S' && p[2] == 'B' && p[3] == 'C') {
+		m->last_cbw_tag = (uint32_t)p[4] | ((uint32_t)p[5] << 8) | ((uint32_t)p[6] << 16) | ((uint32_t)p[7] << 24);
+		m->last_scsi_op = p[15];
+		if (actual_out) *actual_out = 31u;
+		return 0;
+	}
+	if (dir_in && len == 13u) {
+		/* CSW */
+		memset(p, 0, 13u);
+		p[0] = 'U'; p[1] = 'S'; p[2] = 'B'; p[3] = 'S';
+		p[4] = (uint8_t)m->last_cbw_tag; p[5] = (uint8_t)(m->last_cbw_tag >> 8);
+		p[6] = (uint8_t)(m->last_cbw_tag >> 16); p[7] = (uint8_t)(m->last_cbw_tag >> 24);
+		if (m->last_scsi_op == QUSB_SCSI_TEST_UNIT_READY && m->tur_calls == 0u) {
+			m->tur_calls++;
+			p[12] = QUSB_MSC_CSW_FAIL; /* First TUR returns Unit Attention */
+		} else if (m->inject_phase_err_once) {
+			m->inject_phase_err_once = false;
+			p[12] = QUSB_MSC_CSW_PHASE_ERR;
+		} else {
+			p[12] = QUSB_MSC_CSW_PASS;
+		}
+		if (actual_out) *actual_out = 13u;
+		return 0;
+	}
+	if (dir_in) {
+		memset(p, 0, len);
+		if (m->last_scsi_op == QUSB_SCSI_INQUIRY && len >= 36u) {
+			memcpy(p + 8, "REDMAGIC", 8);
+			memcpy(p + 16, "NVME_USB4_SSD   ", 16);
+			memcpy(p + 32, "2600", 4);
+		} else if (m->last_scsi_op == QUSB_SCSI_REQUEST_SENSE && len >= 18u) {
+			p[0] = 0x70u; p[2] = 0x06u; p[12] = 0x28u; p[13] = 0x00u; /* Unit Attention */
+		} else if (m->last_scsi_op == QUSB_SCSI_READ_CAPACITY_10 && len >= 8u) {
+			/* >2TiB indicator 0xFFFFFFFF -> forces READ CAPACITY(16)! */
+			p[0] = 0xffu; p[1] = 0xffu; p[2] = 0xffu; p[3] = 0xffu;
+			p[6] = 0x02u; p[7] = 0x00u; /* 512 B */
+		} else if (m->last_scsi_op == QUSB_SCSI_SERVICE_ACTION_IN_16 && len >= 32u) {
+			/* 4 TiB SSD = 0x00000001_FFFFFFFF last LBA (8,589,934,592 blocks) */
+			p[3] = 0x01u; p[4] = 0xffu; p[5] = 0xffu; p[6] = 0xffu; p[7] = 0xffu;
+			p[10] = 0x02u; p[11] = 0x00u; /* 512 B */
+		} else if ((m->last_scsi_op == QUSB_SCSI_READ_10 || m->last_scsi_op == QUSB_SCSI_READ_16) && len == 512u) {
+			memcpy(p, m->sector_data, 512u);
+		}
+		if (actual_out) *actual_out = len;
+		return 0;
+	}
+	if (!dir_in && m->last_scsi_op == QUSB_SCSI_WRITE_10 && len == 512u) {
+		memcpy(m->sector_data, p, 512u);
+		m->wrote_sector = true;
+		if (actual_out) *actual_out = 512u;
+		return 0;
+	}
+	return -EIO;
+}
+
+static int
+mhc_clear_halt(void *cookie, uint8_t slot, uint8_t ep)
+{
+	(void)slot; (void)ep;
+	((struct mock_hc_bus *)cookie)->clear_halt_count++;
+	return 0;
+}
+
+static void
+test_usb_host_class_framework(void)
+{
+	struct mock_hc_bus mb;
+	memset(&mb, 0, sizeof(mb));
+	memcpy(mb.sector_data, "NX789J-4TB-SSD-SECTOR-OK", 24u);
+
+	struct qusb_hc_transport xp = {
+		.cookie = &mb, .control_xfer = mhc_ctrl, .bulk_xfer = mhc_bulk, .clear_halt = mhc_clear_halt,
+	};
+	struct qusb_hc_ctx hc;
+	qusb_hc_init(&hc, &xp);
+
+	/* Composite USB-C Dock: UAC2 (if0+if1) + HID Boot Kbd (if2) + MSC BOT (if3) */
+	static const uint8_t comp_cfg[] = {
+		9u, 2u, 118u, 0u, 4u, 1u, 0u, 0x80u, 100u,
+		/* UAC2 AC iface 0 */
+		9u, 4u, 0u, 0u, 0u, 1u, 1u, 0x20u, 0u,
+		8u, 0x24u, 0x0au, 0x09u, 0x01u, 0x03u, 0u, 0u,             /* Clock Source ID=9 */
+		10u, 0x24u, 0x06u, 0x05u, 0x01u, 0x0fu, 0u, 0u, 0u, 0u,    /* Feature Unit ID=5 */
+		12u, 0x24u, 0x03u, 0x03u, 0x02u, 0x03u, 0u, 0x05u, 0x09u, 0u, 0u, 0u, /* Headphones 0x0302 */
+		/* UAC2 AS iface 1 alt 1 */
+		9u, 4u, 1u, 1u, 2u, 1u, 2u, 0x20u, 0u,
+		16u, 0x24u, 0x01u, 0x01u, 0u, 1u, 1u, 0u, 0u, 0u, 2u, 0u, 0u, 0u, 0u, 0u, /* 2ch */
+		6u, 0x24u, 0x02u, 1u, 4u, 24u,                             /* 24-bit in 4B subslot */
+		7u, 5u, 0x01u, 0x05u, 0x00u, 0x01u, 1u,                    /* Isoc OUT Async EP 0x01 */
+		7u, 5u, 0x81u, 0x11u, 0x04u, 0x00u, 4u,                    /* Async Feedback IN EP 0x81 */
+		/* HID Boot Keyboard iface 2 */
+		9u, 4u, 2u, 0u, 1u, 3u, 1u, 1u, 0u,
+		7u, 5u, 0x82u, 0x03u, 8u, 0u, 8u,
+		/* MSC BOT iface 3 */
+		9u, 4u, 3u, 0u, 2u, 8u, 6u, 0x50u, 0u,
+		7u, 5u, 0x83u, 0x02u, 0x00u, 0x02u, 0u,
+		7u, 5u, 0x04u, 0x02u, 0x00u, 0x02u, 0u,
+	};
+
+	/* 1. Strict COM6/COM7 DEVICE guard: usb_role == 0 MUST reject Host operations with -EPERM */
+	assert(hc.usb_role == 0u);
+	assert(qusb_hc_bind_config(&hc, 1u, 0x1234u, 0x5678u, comp_cfg, sizeof(comp_cfg)) == -EPERM);
+	assert(hc.rejected_in_dev_mode == 1u && hc.bound_mask == 0u);
+
+	/* 2. Switch to HOST role -> bind all 3 classes simultaneously */
+	qusb_hc_set_role(&hc, 1u);
+	assert(qusb_hc_bind_config(&hc, 1u, 0x1234u, 0x5678u, comp_cfg, sizeof(comp_cfg)) == 0);
+	assert(hc.bound_mask == (QUSB_HC_BOUND_UAC2 | QUSB_HC_BOUND_HID | QUSB_HC_BOUND_MSC));
+
+	/* 3. UAC2 control & zero-FP exact integer microframe pacing (44.1 kHz & 192 kHz) */
+	assert(hc.uac2.clock_source_id == 9u && hc.uac2.feature_unit_id == 5u);
+	assert(hc.uac2.out_terminal_type == QUSB_UAC_TERM_HEADPHONES);
+	assert(hc.uac2.alts[0].fb_ep == 0x81u && hc.uac2.alts[0].bit_resolution == 24u);
+	assert(qusb_uac2_query_rate_ranges(&hc) == 0 && hc.uac2.supported_rate_count == 3u);
+	assert(qusb_uac2_set_sample_rate(&hc, 96000u) == 0 && mb.set_rate_hz == 96000u);
+	assert(qusb_uac2_set_mute(&hc, true) == 0 && mb.muted);
+	assert(qusb_uac2_set_volume_q8_8(&hc, -2560) == 0 && mb.vol_q8_8 == -2560); /* -10.0 dB */
+
+	struct qusb_uac2_pacer pacer;
+	qusb_uac2_pacer_init(&pacer, 44100u, true);
+	uint32_t sum44 = 0u;
+	for (uint32_t u = 0u; u < 8000u; u++) sum44 += qusb_uac2_pacer_next_samples(&pacer);
+	assert(sum44 == 44100u); /* Zero drift over 1 second without FP! */
+	uint8_t fb_q16[4] = { 0x00u, 0x80u, 0x05u, 0x00u }; /* 5.5 samples/uframe = 44000 Hz */
+	qusb_uac2_pacer_update_feedback(&pacer, fb_q16, sizeof(fb_q16));
+	uint32_t sum_fb = 0u;
+	for (uint32_t u = 0u; u < 8000u; u++) sum_fb += qusb_uac2_pacer_next_samples(&pacer);
+	assert(sum_fb == 44000u);
+
+	/* 4. HID setup, Boot Kbd/Mouse, DualSense, Xbox & Dynamic Report Descriptor Gamepad */
+	assert(qusb_hid_setup_device(&hc, true) == 0 && mb.set_idle_ok && mb.set_proto_ok);
+	uint8_t krep1[8] = { 0x02u, 0u, 0x04u, 0x05u, 0u, 0u, 0u, 0u };
+	struct qusb_hid_kbd_event kev[8];
+	assert(qusb_hid_decode_kbd(&hc.hid, krep1, 8u, kev, 8u) == 2u && kev[0].pressed && kev[0].keycode == 0x04u);
+	uint8_t krep2[8] = { 0x00u, 0u, 0x04u, 0u, 0u, 0u, 0u, 0u };
+	assert(qusb_hid_decode_kbd(&hc.hid, krep2, 8u, kev, 8u) == 1u && !kev[0].pressed && kev[0].keycode == 0x05u);
+
+	struct qusb_hid_mouse_state mst;
+	uint8_t mrep[4] = { 0x01u, (uint8_t)(int8_t)-15, 22u, (uint8_t)(int8_t)-1 };
+	assert(qusb_hid_decode_mouse(&hc.hid, mrep, 4u, &mst) && mst.dx == -15 && mst.dy == 22 && mst.wheel == -1);
+
+	/* Sony DualSense */
+	struct qusb_hid_dev ds;
+	memset(&ds, 0, sizeof(ds));
+	ds.gp_profile = QUSB_GP_PROFILE_DUALSENSE; ds.gp_deadzone = 2048;
+	uint8_t ds_rep[12] = { 0x01u, 130u, 255u, 0u, 128u, 200u, 100u, 0u, 0x22u, 0x21u, 0x01u, 0u };
+	struct qusb_gamepad_state gp;
+	assert(qusb_hid_decode_gamepad(&ds, ds_rep, sizeof(ds_rep), &gp));
+	assert(gp.lx == 0); /* 130 -> +512 inside 2048 deadzone -> clamped to 0 */
+	assert(gp.ly > 30000 && gp.rx == -32768);
+	assert((gp.buttons & QUSB_GP_BTN_A) && (gp.buttons & QUSB_GP_BTN_DPAD_RIGHT) &&
+	       (gp.buttons & QUSB_GP_BTN_L1) && (gp.buttons & QUSB_GP_BTN_START) && (gp.buttons & QUSB_GP_BTN_HOME));
+
+	/* Xbox XInput */
+	struct qusb_hid_dev xb;
+	memset(&xb, 0, sizeof(xb));
+	xb.gp_profile = QUSB_GP_PROFILE_XBOX; xb.gp_deadzone = 2048;
+	uint8_t xb_rep[20] = { 0x00u, 0x14u, 0x11u, 0x12u, 0xffu, 0x80u, 0x00u, 0x40u, 0u, 0u, 0u, 0u, 0u, 0u };
+	assert(qusb_hid_decode_gamepad(&xb, xb_rep, sizeof(xb_rep), &gp));
+	assert((gp.buttons & QUSB_GP_BTN_DPAD_UP) && (gp.buttons & QUSB_GP_BTN_START) &&
+	       (gp.buttons & QUSB_GP_BTN_A) && (gp.buttons & QUSB_GP_BTN_R1) && gp.lx == 0x4000 && gp.l2 == 65535u);
+
+	/* Dynamic HID Report Descriptor Parser (Generic Desktop Gamepad: X, Y, 8 buttons) */
+	static const uint8_t dyn_rdesc[] = {
+		0x05u, 0x01u,       /* Usage Page (Generic Desktop) */
+		0x09u, 0x05u,       /* Usage (Game Pad) */
+		0xa1u, 0x01u,       /* Collection (Application) */
+		0x09u, 0x30u,       /* Usage (X) */
+		0x09u, 0x31u,       /* Usage (Y) */
+		0x15u, 0x00u,       /* Logical Min (0) */
+		0x26u, 0xffu, 0x00u,/* Logical Max (255) */
+		0x75u, 0x08u,       /* Report Size (8) */
+		0x95u, 0x02u,       /* Report Count (2) */
+		0x81u, 0x02u,       /* Input (Data,Var,Abs) */
+		0x05u, 0x09u,       /* Usage Page (Button) */
+		0x19u, 0x01u,       /* Usage Min (1) */
+		0x29u, 0x08u,       /* Usage Max (8) */
+		0x75u, 0x01u,       /* Report Size (1) */
+		0x95u, 0x08u,       /* Report Count (8) */
+		0x81u, 0x02u,       /* Input (Data,Var,Abs) */
+		0xc0u               /* End Collection */
+	};
+	struct qusb_hid_dev dyn;
+	memset(&dyn, 0, sizeof(dyn));
+	dyn.gp_profile = QUSB_GP_PROFILE_GENERIC; dyn.gp_deadzone = 1024;
+	assert(qusb_hid_parse_report_desc(&dyn, dyn_rdesc, sizeof(dyn_rdesc)) == 0);
+	assert(dyn.kind == QUSB_HID_KIND_GAMEPAD && dyn.field_count == 10u);
+	uint8_t dyn_rep[6] = { 255u, 0u, 0x05u, 0u, 0u, 0u };
+	assert(qusb_hid_decode_gamepad(&dyn, dyn_rep, sizeof(dyn_rep), &gp));
+	assert(gp.lx > 30000 && gp.ly == -32768 && (gp.buttons & QUSB_GP_BTN_A) && (gp.buttons & QUSB_GP_BTN_X));
+
+	/* 5. MSC BOT/SCSI: Unit Attention retry, >2TiB READ CAPACITY(16), READ(16), RO guard, Phase Err recovery */
+	assert(qusb_msc_probe(&hc) == 0);
+	assert(strcmp(hc.msc.vendor, "REDMAGIC") == 0 && strcmp(hc.msc.product, "NVME_USB4_SSD") == 0);
+	assert(hc.msc.use_16byte_cmds && hc.msc.total_blocks == 0x200000000ULL && hc.msc.block_size == 512u);
+	assert(hc.msc.last_sense.sense_key == 0x06u); /* Unit Attention handled cleanly! */
+
+	uint8_t sec[512];
+	assert(qusb_msc_read_blocks(&hc, 0x100000005ULL, 1u, sec, sizeof(sec)) == 0);
+	assert(memcmp(sec, "NX789J-4TB-SSD-SECTOR-OK", 24u) == 0);
+	assert(qusb_msc_write_blocks(&hc, 10u, 1u, sec, sizeof(sec)) == -EROFS); /* Default RO safety! */
+	mb.inject_phase_err_once = true;
+	assert(qusb_msc_read_blocks(&hc, 0u, 1u, sec, sizeof(sec)) == -EIO);
+	assert(mb.bomsr_count == 1u && mb.clear_halt_count == 2u); /* BOT Reset Recovery verified */
+
+	/* 6. MBR & GPT partition table parsers */
+	uint8_t mbr[512];
+	memset(mbr, 0, sizeof(mbr));
+	mbr[510] = 0x55u; mbr[511] = 0xaau;
+	mbr[446 + 4] = 0x0cu; mbr[446 + 8] = 0x00u; mbr[446 + 9] = 0x08u; /* FAT32 LBA 2048 */
+	mbr[446 + 12] = 0x00u; mbr[446 + 13] = 0x40u;                     /* 16384 blocks */
+	struct qusb_msc_partition parts[4];
+	uint8_t pcnt = 0u;
+	assert(qusb_msc_parse_mbr(mbr, sizeof(mbr), parts, 4u, &pcnt) == 0);
+	assert(pcnt == 1u && parts[0].type_code == 0x0cu && parts[0].first_lba == 2048ULL);
+
+	uint8_t gpt_hdr[512], gpt_ents[256];
+	memset(gpt_hdr, 0, sizeof(gpt_hdr)); memset(gpt_ents, 0, sizeof(gpt_ents));
+	memcpy(gpt_hdr, "EFI PART", 8u);
+	gpt_hdr[80] = 2u; gpt_hdr[84] = 128u;
+	gpt_ents[0] = 0xa2u; /* Basic Data GUID low byte */
+	gpt_ents[32] = 0x00u; gpt_ents[33] = 0x08u; /* first_lba = 2048 */
+	gpt_ents[40] = 0xffu; gpt_ents[41] = 0x0fu; /* last_lba  = 4095 */
+	assert(qusb_msc_parse_gpt(gpt_hdr, sizeof(gpt_hdr), gpt_ents, sizeof(gpt_ents), parts, 4u, &pcnt) == 0);
+	assert(pcnt == 1u && parts[0].is_gpt && parts[0].first_lba == 2048ULL && parts[0].num_lbas == 2048ULL);
+
+	/* Return to DEVICE role -> auto-unbinds host classes */
+	qusb_hc_set_role(&hc, 0u);
+	assert(hc.bound_mask == 0u);
+	printf("[PASS] libNx789jUsbCdc.a USB Host Class Framework (UAC2/HID-Gamepad/BOT-SCSI-4TB/MBR-GPT) verified\n");
+}
+
+/* ============ Wave-2: Read-Only USB-PD 3.0/3.1 PPS Telemetry Tests ============ */
+
+static void
+test_usb_pd_pps_readonly_telemetry(void)
+{
+	struct rwdrd_ctx ctx;
+	rwdrd_ctx_init(&ctx, NULL);
+
+	/* 1. Verify read-only UCSI GET_PDOS command builder */
+	uint8_t cmd8[8];
+	assert(rwpd_build_ucsi_get_pdos_cmd(cmd8, 1u, true, 0u, 4u, true) == 8u);
+	assert(cmd8[0] == RWPD_UCSI_CMD_GET_PDOS && cmd8[2] == 0x81u && cmd8[4] == 0x07u);
+
+	/* 2. Decode real RedMagic 80W/100W PD 3.0 PPS + PD 3.1 EPR AVS PDOs:
+	 *    PDO1: Fixed 5V / 3A  -> (100<<10) | 300 = 0x0001912C
+	 *    PDO2: Fixed 9V / 3A  -> (180<<10) | 300 = 0x0002D12C
+	 *    PDO3: Fixed 20V / 5A -> (400<<10) | 500 = 0x000641F4
+	 *    PDO4: SPR PPS APDO 3.3V-21.0V / 5.0A -> (3<<30)|(0<<28)|(210<<17)|(33<<8)|100 = 0xC1A42164
+	 *    PDO5: EPR AVS APDO 15.0V-28.0V / 140W -> (3<<30)|(1<<28)|(280<<17)|(150<<8)|140 = 0xD230968C */
+	uint32_t raw_pdos[5] = {
+		(100u << 10) | 300u,
+		(180u << 10) | 300u,
+		(400u << 10) | 500u,
+		(3u << 30) | (0u << 28) | (210u << 17) | (33u << 8) | 100u,
+		(3u << 30) | (1u << 28) | (280u << 17) | (150u << 8) | 140u,
+	};
+	rwpd_ingest_ucsi_pdos(&ctx, raw_pdos, 5u, true);
+	assert(ctx.pd.src_pdo_count == 5u && ctx.pd.pps_pdo_count == 2u && ctx.pd.epr_active == 1u);
+	assert(ctx.pd.src_pdos[0].max_mv == 5000u && ctx.pd.src_pdos[0].max_ma == 3000u);
+	assert(ctx.pd.src_pdos[3].type == RWPD_PDO_TYPE_APDO && ctx.pd.src_pdos[3].apdo_type == RWPD_APDO_TYPE_PPS);
+	assert(ctx.pd.src_pdos[3].min_mv == 3300u && ctx.pd.src_pdos[3].max_mv == 21000u && ctx.pd.src_pdos[3].max_ma == 5000u);
+	assert(ctx.pd.src_pdos[4].min_mv == 15000u && ctx.pd.src_pdos[4].max_mv == 28000u && ctx.pd.src_pdos[4].max_mw == 140000u);
+
+	/* 3. UCSI GET_CONNECTOR_STATUS with active PPS RDO selecting PDO4 @ 18.2V (910*20mV) / 4.4A (88*50mA) */
+	uint32_t pps_rdo = (4u << 28) | (910u << 9) | 88u;
+	uint8_t con_msg[9];
+	memset(con_msg, 0, sizeof(con_msg));
+	con_msg[2] = 0x0bu; con_msg[3] = 0x20u; /* opmode=3(PD), connected=1, dir=0(Sink), partner=1(DFP) */
+	con_msg[4] = (uint8_t)pps_rdo; con_msg[5] = (uint8_t)(pps_rdo >> 8);
+	con_msg[6] = (uint8_t)(pps_rdo >> 16); con_msg[7] = (uint8_t)(pps_rdo >> 24);
+	rwpd_ingest_ucsi_con_status(&ctx, con_msg, sizeof(con_msg));
+	assert(ctx.pd.pps_active == 1u && ctx.pd.rdo.valid == 1u && ctx.pd.rdo.is_pps == 1u);
+	assert(ctx.pd.rdo.obj_pos == 4u && ctx.pd.rdo.req_mv == 18200u && ctx.pd.rdo.req_ma == 4400u);
+	assert(ctx.pd.rdo.req_mw == 80080u);
+
+	/* 4. Fuse live battmgr 80W PD_PPS telemetry & format stats/caps (ZERO PMIC writes!) */
+	rwpd_ingest_battmgr(&ctx, 1, 8, 6, 5, 18120, 4350, 21000, 5000, 4400, 315, 2, 1);
+	assert(ctx.pd.live_mw == 78822LL && ctx.pd.max_w == 105LL && ctx.pd.pmic_writes == 0u);
+
+	char stats[384], caps[384];
+	assert(rwpd_format_stats(&ctx.pd, stats, sizeof(stats)) > 0);
+	assert(strstr(stats, "pps=1") != NULL && strstr(stats, "neg_mv=18200") != NULL &&
+	       strstr(stats, "live_mw=78822") != NULL && strstr(stats, "pmic_wr=0") != NULL);
+	assert(rwpd_format_caps(&ctx.pd, caps, sizeof(caps)) > 0);
+	assert(strstr(caps, "PDO4:PPS 3300-21000mV 5000mA") != NULL &&
+	       strstr(caps, "PDO5:AVS 15000-28000mV 140W") != NULL);
+
+	/* Unplug clears live PPS active cleanly */
+	rwpd_ingest_battmgr(&ctx, 0, 0, 0, 0, 0, 0, 0, 0, 0, -2730, 0, -1);
+	assert(ctx.pd.online == 0 && ctx.pd.pps_active == 0u && ctx.pd.pmic_writes == 0u);
+	printf("[PASS] Read-only USB-PD 3.0/3.1 PPS & EPR AVS telemetry (0 PMIC writes) verified\n");
+}
+
 int main(void)
 {
 	test_xhci_full_stack();
 	test_hid_and_uac2_parsers();
 	test_drd_glink_and_rollback();
+	test_usb_host_class_framework();
+	test_usb_pd_pps_readonly_telemetry();
 	printf("ALL_USB_DRD_XHCI_HOST_TESTS_PASSED\n");
 	return 0;
 }
@@ -698,7 +1095,8 @@ def main() -> int:
             "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
             "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
             "-I", str(XHCI_H.parent),
-            str(XHCI_C), str(DRD_C), str(harness),
+            "-I", str(USB_HC_H.parent),
+            str(XHCI_C), str(DRD_C), str(USB_HC_C), str(harness),
             "-o", str(exe),
         ]
         subprocess.run(cmd, check=True)

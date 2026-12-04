@@ -114,6 +114,7 @@ def main() -> int:
         MOD / 'soc/QcomUsbDmaDomain.c',
         MOD / 'soc/QcomSm8750Phy.c',
         MOD / 'usb/Dwc3.c',
+        MOD / 'usb/UsbHostClass.c',
         MOD / 'kernel/QcomXnuUsbDebug.c',
         MOD / 'kernel/QcomUsbScreenshot.c',
     ]
@@ -152,6 +153,17 @@ def main() -> int:
         '_qcom_usb_debug_get_status',
         '_qcom_usb_debug_wait_drained',
         '_qcom_usb_debug_stop',
+        '_qcom_usb_debug_suspend_for_host',
+        '_qcom_usb_debug_resume_device',
+        '_qcom_usb_debug_is_suspended',
+        '_qusb_hc_init',
+        '_qusb_hc_set_role',
+        '_qusb_hc_bind_config',
+        '_qusb_uac2_set_sample_rate',
+        '_qusb_uac2_pacer_next_samples',
+        '_qusb_hid_decode_gamepad',
+        '_qusb_msc_probe',
+        '_qusb_msc_read_blocks',
     )
     for req_sym in req_syms:
         if req_sym not in defined:

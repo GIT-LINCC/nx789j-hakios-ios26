@@ -378,6 +378,7 @@ rwnfc_xchg_cmd(struct rwnfc_ctx *ctx, const uint8_t *cmd, uint32_t cmd_len,
 	if (rc != 0) {
 		return rc;
 	}
+	uint8_t tx_mt = (uint8_t)(cmd[0] >> 5);
 	uint8_t want_gid = cmd[0] & 0x0fu;
 	uint8_t want_oid = cmd[1];
 
@@ -390,7 +391,8 @@ rwnfc_xchg_cmd(struct rwnfc_ctx *ctx, const uint8_t *cmd, uint32_t cmd_len,
 		uint8_t mt = (uint8_t)(rsp[0] >> 5);
 		uint8_t gid = rsp[0] & 0x0fu;
 		uint8_t oid = rsp[1];
-		if (mt == RWNFC_NCI_MT_RSP && gid == want_gid && oid == want_oid) {
+		if ((tx_mt == RWNFC_NCI_MT_DATA && mt == RWNFC_NCI_MT_DATA && gid == want_gid) ||
+		    (tx_mt != RWNFC_NCI_MT_DATA && mt == RWNFC_NCI_MT_RSP && gid == want_gid && oid == want_oid)) {
 			if (rsp_len != NULL) {
 				*rsp_len = got;
 			}
