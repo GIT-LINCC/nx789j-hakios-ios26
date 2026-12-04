@@ -440,7 +440,7 @@ grep -q 'CONFIG_TASK_MAX="1024"' "$OBJ/osfmk/DEVELOPMENT/Makefile"
 grep -q 'CONFIG_THREAD_MAX="3072"' "$OBJ/osfmk/DEVELOPMENT/Makefile"
 echo "  CONFIG_TASK_MAX=1024 / CONFIG_THREAD_MAX=3072 verified"
 
-echo "=== [4/7] Verifying non-vacuous FP_ARITH=0 across ALL 18 modified TUs + udiv=0 in _apfs_fletcher64 + fan call-sites ==="
+echo "=== [4/7] Verifying non-vacuous FP_ARITH=0 across ALL 20 modified TUs + udiv=0 in _apfs_fletcher64 + fan/camera call-sites ==="
 python3 - "$OBJ" <<'PY'
 import re
 import shutil
@@ -476,6 +476,8 @@ mandatory = [
     obj_root / "bsd/DEVELOPMENT/apfs_vfsops.o",
     obj_root / "bsd/DEVELOPMENT/hakios_dada_gpu.o",
     obj_root / "iokit/DEVELOPMENT/RedwoodGPU.cpo",
+    obj_root / "bsd/DEVELOPMENT/hakios_dada_camera.o",
+    obj_root / "bsd/DEVELOPMENT/nx789j_spectra_hw.o",
 ]
 
 insn_re = re.compile(r"^\s*[0-9a-f]+:\s+(?:[0-9a-f]{8}|[0-9a-f]{2}\s+[0-9a-f]{2}\s+[0-9a-f]{2}\s+[0-9a-f]{2})\s+")
@@ -512,10 +514,14 @@ for obj in mandatory:
         assert "_hakios_pick_idle_cpu" in dis and "_hakios_should_override_idle_hint" in dis, \
             "sched_prim.o missing Wave-3 Oryon Prime hooks"
         extra = ", Wave-3 Oryon hooks=OK"
+    elif obj.name == "nx789j_spectra_hw.o":
+        assert "_hakios_camcc_spectra_get" in dis and "_hakios_camcc_spectra_put" in dis, \
+            "nx789j_spectra_hw.o missing P0#1 shared CAMCC coordinator calls"
+        extra = ", P0#1 CAMCC coordinator calls=OK"
     print(f"  FP_ARITH=0 OK: {obj.relative_to(obj_root)} ({obj.stat().st_size} B, insns={len(insns)}{extra})")
 PY
 
-echo "=== [5/7] Verifying linked Wave-1 + Wave-2 + Wave-3 + GPU-G1 symbols in mach.development.bcm2837 ==="
+echo "=== [5/7] Verifying linked Wave-1/2/3 + GPU-G1 + Camera t154 symbols in mach.development.bcm2837 ==="
 NM_BIN="/opt/unixnu-linux/CommandLineTools/usr/bin/nm"
 python3 - "$NM_BIN" "$K_BUILD" <<'PY'
 import subprocess
@@ -566,6 +572,14 @@ groups = {
         "_sysctl__hw_nx789j_gpu_stats",
         "_RedwoodGPUStart",
     ],
+    "camera_t154_gdsc": [
+        "_hakios_camcc_top_get",
+        "_hakios_camcc_top_put",
+        "_hakios_camcc_spectra_get",
+        "_hakios_camcc_spectra_put",
+        "_hakios_camcc_quiesce_release_lockless",
+        "_hakios_camcc_get_refcounts",
+    ],
     "core_baseline": [
         "_redwood_ufs_init",
         "_ufshc_write",
@@ -590,8 +604,9 @@ PY
 
 TEST_FAIL=0
 if [ "$SKIP_TESTS" -eq 0 ]; then
-  echo "=== [6/7] Running ALL 10 Host ASan+UBSan Suites (7 Kernel + 3 GPU T6/M3+/G4) ==="
+  echo "=== [6/7] Running ALL 12 Host ASan+UBSan Suites (7 Sysopt + 3 GPU + 2 Camera t154) ==="
   HOST_TEST_PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+  export SPECTRA_SPG3_BIN="$RO_BASE/tmp_test/stage2_trial154_root/fw/spectra_golden_p3.bin"
   for suite_rel in \
     scripts/kernel/test_sysopt_host.py \
     scripts/kernel/test_sysopt_wave2_host.py \
@@ -602,7 +617,9 @@ if [ "$SKIP_TESTS" -eq 0 ]; then
     scripts/kernel/test_fan_t129_host.py \
     scripts/gpu2/test_turnip_redwood_g1_host.py \
     scripts/gpu2/test_metal_plugin_g1_host.py \
-    scripts/gpu2/test_gpu_g4_host.py; do
+    scripts/gpu2/test_gpu_g4_host.py \
+    scripts/kernel/test_cam_gdsc_host.py \
+    scripts/kernel/test_spectra_t141_host.py; do
     suite="$(basename "$suite_rel")"
     echo "--- Running $suite ---"
     if ! env -u HOST_CC -u CC PATH="$HOST_TEST_PATH" python3 "$SYNC/$suite_rel"; then
