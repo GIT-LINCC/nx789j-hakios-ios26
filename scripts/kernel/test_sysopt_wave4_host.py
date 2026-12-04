@@ -34,6 +34,7 @@ USBDBG_C = REPO / "usbcdc/kernel/QcomXnuUsbDebug.c"
 LOADER_RET_C = REPO / "patches/xnu-12377/added/osfmk/arm64/loader_return.c"
 WLAN_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_dada_wlan.c"
 WIFI_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_dada_wifi.c"
+SPEAKER_C = REPO / "patches/xnu-12377/added/bsd/dev/redwood_speaker.c"
 ROOTFS_PATCH_PY = REPO / "scripts/pack/sysopt_rootfs_patch.py"
 SIM_TOUCH_PY = REPO / "scripts/host/sim_daily_touch.py"
 SELF_PATH = Path(__file__).resolve()
@@ -55,7 +56,7 @@ def find_host_clang() -> str:
 
 def test_static_invariants() -> None:
     files = (
-        CPU_C, INPUT_C, USBDBG_C, LOADER_RET_C, WLAN_C, WIFI_C,
+        CPU_C, INPUT_C, USBDBG_C, LOADER_RET_C, WLAN_C, WIFI_C, SPEAKER_C,
         ROOTFS_PATCH_PY, SIM_TOUCH_PY, SELF_PATH,
     )
     forbidden = b"anni" + b"bale"
@@ -70,6 +71,8 @@ def test_static_invariants() -> None:
     loader_s = LOADER_RET_C.read_text(encoding="utf-8")
     wlan_s = WLAN_C.read_text(encoding="utf-8")
     wifi_s = WIFI_C.read_text(encoding="utf-8")
+    spk_s = SPEAKER_C.read_text(encoding="utf-8")
+    sim_s = SIM_TOUCH_PY.read_text(encoding="utf-8")
 
     # W4-1
     assert "hakios_dada_cpu_touch_hint(void)" in cpu_s
@@ -91,6 +94,17 @@ def test_static_invariants() -> None:
     assert "extern uint64_t redwood_touch_last __attribute__((weak));" in wlan_s
     assert "wifi: rx rings refill free " in wifi_s
     assert "wifi: rings exc 0 rel 0 st 0 dmaerr 0/" in wifi_s
+
+    # W4-5 pre-drain & clean session slicing
+    assert "SIM_TOUCH_SESSION_BEGIN" in sim_s
+    assert "--pre-drain-s" in sim_s
+
+    # W4-6 speaker daily log-noise reduction & single-lock loader_log_line
+    assert "loader_log_line(line);" in spk_s
+    assert "loader_log_putc(" not in spk_s
+    assert "speaker_reg_trace_enabled(" in spk_s
+    assert "speaker_step_trace_enabled(" in spk_s
+    assert '"speaker_verbose"' in spk_s
 
     print(f"  [1/4] Static LF=clean, branding & Wave-4 source invariants PASS ({len(files)} files)")
 
@@ -116,6 +130,11 @@ def test_wave4_c_asan() -> None:
         "/* ---- Pure Wi-Fi log noise filter",
         "/* ---- End Wi-Fi log noise filter",
     )
+    spk_w4 = between(
+        SPEAKER_C.read_text(encoding="utf-8"),
+        "/* ---- Pure Wave-4 speaker daily log-noise filter",
+        "/* ---- End pure Wave-4 speaker daily log-noise filter",
+    )
 
     harness = f"""
 #include <assert.h>
@@ -133,6 +152,7 @@ static bool has(const char *hay, const char *needle) {{
 {usb_w4}
 {wlan_w4}
 {wifi_log}
+{spk_w4}
 
 static uint64_t rng = 0x517cc1b727220a95ULL;
 static uint64_t next_u64(void) {{
@@ -221,11 +241,26 @@ static void test_w4_3_wifi_touch_scan_and_chatter(void) {{
     assert(!wifi_log_is_chatter("wifi: scan starts on 41 channels", false));
 }}
 
+static void test_w4_6_speaker_log_filter(void) {{
+    /* Routine OK readback suppressed in default daily mode, ALWAYS emitted on mismatch or speaker_verbose=1 */
+    assert(!speaker_reg_trace_enabled(0u, true));
+    assert(speaker_reg_trace_enabled(0u, false));
+    assert(speaker_reg_trace_enabled(1u, true));
+    assert(speaker_reg_trace_enabled(1u, false));
+
+    /* Routine start/stop/volume steps suppressed in default daily mode, ALWAYS emitted on fault/timeout or verbose=1 */
+    assert(!speaker_step_trace_enabled(0u, false));
+    assert(speaker_step_trace_enabled(0u, true));
+    assert(speaker_step_trace_enabled(1u, false));
+    assert(speaker_step_trace_enabled(1u, true));
+}}
+
 int main(void) {{
     test_w4_1_anti_hitch_dvfs();
     test_w4_2_usb_putc_line_batch();
     test_w4_3_wifi_touch_scan_and_chatter();
-    printf("PASS all Wave-4 C anti-hitch helpers (20,000 DVFS fuzz + 80x USB putc batch + Wi-Fi touch scan)\\n");
+    test_w4_6_speaker_log_filter();
+    printf("PASS all Wave-4 C anti-hitch helpers (20,000 DVFS fuzz + 80x USB putc batch + Wi-Fi touch scan + speaker filter)\\n");
     return 0;
 }}
 """

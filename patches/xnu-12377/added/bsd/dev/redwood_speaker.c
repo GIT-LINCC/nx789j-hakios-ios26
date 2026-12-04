@@ -75,12 +75,13 @@
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t thread_terminate(thread_t thread);
-extern void loader_log_putc(char c);
+extern void loader_log_line(const char *line);
 extern bool hakios_soc_is_sm8750(void);
 
 static vm_offset_t tlmm, cmd_db;
 static bool sm8750;
 static uint32_t probe_level;
+static uint32_t speaker_verbose_state = 2u; /* 2: uninitialized; 0: quiet daily (default); 1: verbose reg trace */
 static bool leaving;                    /* on a panic's way out: nothing sleeps, nothing is said but to the loader */
 static uint16_t seen_chip_id[2];
 static uint32_t stat_starts, stat_stops, stat_faults, stat_route_switches;
@@ -88,7 +89,18 @@ static int stat_temp[2], stat_vbat[2];
 static uint32_t stat_dsp_periods, stat_dsp_refused, stat_dsp_last_st;
 static bool stat_dsp_up, stat_amps_active;
 
-/* Every line to the loader's log as well: what is written to the amplifiers should be known even if the kernel dies. */
+static uint32_t
+speaker_verbose_enabled(void)
+{
+	if (speaker_verbose_state == 2u) {
+		uint32_t v = 0;
+
+		speaker_verbose_state = (PE_parse_boot_argn("speaker_verbose", &v, sizeof(v)) && v != 0u) ? 1u : 0u;
+	}
+	return speaker_verbose_state;
+}
+
+/* Every line to the loader's log (and USB debug console via a single locked bulk write, safe even on panic). */
 static int say(const char *format, ...) __printflike(1, 2);
 
 static int
@@ -101,12 +113,7 @@ say(const char *format, ...)
 	va_start(list, format);
 	length = vsnprintf(line, sizeof(line), format, list);
 	va_end(list);
-	for (const char *c = line; *c != 0; c++) {
-		loader_log_putc(*c);
-	}
-	if (!leaving) {
-		printf("%s", line);
-	}
+	loader_log_line(line);
 	return length;
 }
 
@@ -433,7 +440,29 @@ register_write(uint8_t address, uint8_t reg, uint16_t value)
 {
 	return host_i2c_write(address, reg, value);
 }
+
+static uint32_t
+speaker_verbose_enabled(void)
+{
+	return 0u;
+}
 #endif /* HAKIOS_SPEAKER_HOST_TEST */
+
+/* ---- Pure Wave-4 speaker daily log-noise filter (host-testable, FP_ARITH=0) ---- */
+static inline bool
+speaker_reg_trace_enabled(uint32_t verbose, bool readback_match)
+{
+	/* Always emit register mismatches/errors; suppress routine OK readbacks unless speaker_verbose=1. */
+	return !readback_match || verbose != 0u;
+}
+
+static inline bool
+speaker_step_trace_enabled(uint32_t verbose, bool abnormal)
+{
+	/* Always emit abnormal/fault/timeout steps; suppress routine start/stop/volume steps unless speaker_verbose=1. */
+	return abnormal || verbose != 0u;
+}
+/* ---- End pure Wave-4 speaker daily log-noise filter ---- */
 
 static const char *
 amplifier_name(uint16_t id)
@@ -840,7 +869,7 @@ power_down_now(const char *why)
 		value |= SYSCTRL_PWDN | SYSCTRL_AMPPD | SYSCTRL_HMUTE;
 		if (!register_write(a->address, AW_SYSCTRL, value) || !register_read(a->address, AW_SYSCTRL, &after)) {
 			say("speaker: the amplifier %s: 0x04 <- %#06x NOT ACKNOWLEDGED\n", a->where, value);
-		} else {
+		} else if (speaker_reg_trace_enabled(speaker_verbose_enabled(), after == value)) {
 			say("speaker: the amplifier %s: 0x04 <- %#06x, reads %#06x\n", a->where, value, after);
 		}
 		a->started = false;
@@ -866,8 +895,10 @@ put(struct amplifier *a, uint8_t reg, uint16_t value)
 		power_down_now("a register could not be read back");
 		return false;
 	}
-	say("speaker: the amplifier %s: %#04x <- %#06x, reads %#06x%s\n", a->where, reg, value, after, after == value ? "" :
-	    ": NOT AS WRITTEN");
+	if (speaker_reg_trace_enabled(speaker_verbose_enabled(), after == value)) {
+		say("speaker: the amplifier %s: %#04x <- %#06x, reads %#06x%s\n", a->where, reg, value, after, after == value ? "" :
+		    ": NOT AS WRITTEN");
+	}
 	if (after != value) {
 		power_down_now("a register did not read back as written");
 		return false;
@@ -1060,7 +1091,9 @@ start_one(struct amplifier *a)
 	if (broken || !a->prepared || a->active_prof == NULL) {
 		return false;
 	}
-	say("speaker: the amplifier %s: power-down off\n", a->where);
+	if (speaker_step_trace_enabled(speaker_verbose_enabled(), false)) {
+		say("speaker: the amplifier %s: power-down off\n", a->where);
+	}
 	a->started = true;
 	if (!sysctrl(a, SYSCTRL_PWDN, false)) {
 		return false;
@@ -1076,13 +1109,17 @@ start_one(struct amplifier *a)
 		}
 		wait_ms(2);
 	}
-	say("speaker: the amplifier %s: status %#06x: its PLL %s\n", a->where, status, tries < STATUS_TRIES ?
-	    "IS LOCKED to the bit clock" : "DOES NOT LOCK: no clock?");
+	if (speaker_step_trace_enabled(speaker_verbose_enabled(), tries == STATUS_TRIES)) {
+		say("speaker: the amplifier %s: status %#06x: its PLL %s\n", a->where, status, tries < STATUS_TRIES ?
+		    "IS LOCKED to the bit clock" : "DOES NOT LOCK: no clock?");
+	}
 	if (tries == STATUS_TRIES) {
 		power_down_now("an amplifier's PLL does not lock");
 		return false;
 	}
-	say("speaker: the amplifier %s: amplifier power-down off\n", a->where);
+	if (speaker_step_trace_enabled(speaker_verbose_enabled(), false)) {
+		say("speaker: the amplifier %s: amplifier power-down off\n", a->where);
+	}
 	if (!sysctrl(a, SYSCTRL_AMPPD, false)) {
 		return false;
 	}
@@ -1096,11 +1133,17 @@ start_one(struct amplifier *a)
 		}
 		wait_ms(2);
 	}
-	say("speaker: the amplifier %s: status %#06x\n", a->where, status);
-	if ((status & SYSST_FAULTS) != 0 || (status & SYSST_CHECK) != SYSST_CHECK) {
-		power_down_now((status & SYSST_FAULTS) ? "an amplifier reports a fault" : "an amplifier's status is not as "
-		    "the driver wants it");
-		return false;
+	{
+		bool bad_st = (status & SYSST_FAULTS) != 0 || (status & SYSST_CHECK) != SYSST_CHECK;
+
+		if (speaker_step_trace_enabled(speaker_verbose_enabled(), bad_st)) {
+			say("speaker: the amplifier %s: status %#06x\n", a->where, status);
+		}
+		if (bad_st) {
+			power_down_now((status & SYSST_FAULTS) ? "an amplifier reports a fault" : "an amplifier's status is not as "
+			    "the driver wants it");
+			return false;
+		}
 	}
 	if (!put(a, AW_I2SCTRL3, a->active_prof->i2sctrl3) ||   /* the feedback on, as the profile has it */
 	    !sysctrl(a, SYSCTRL_ULS_HMUTE, false) || !sysctrl(a, SYSCTRL_HMUTE, false)) {
@@ -1127,7 +1170,9 @@ stop_one(struct amplifier *a)
 	if (!a->started) {
 		return true;
 	}
-	say("speaker: the amplifier %s is stopped as Android's driver stops it\n", a->where);
+	if (speaker_step_trace_enabled(speaker_verbose_enabled(), false)) {
+		say("speaker: the amplifier %s is stopped as Android's driver stops it\n", a->where);
+	}
 	if (!sysctrl(a, SYSCTRL_ULS_HMUTE, true)) {
 		return false;
 	}
@@ -1214,8 +1259,10 @@ redwood_speaker_volume(uint32_t below, uint32_t step_ms)
 		if (target > VOLUME_LOWEST) {
 			target = VOLUME_LOWEST;
 		}
-		say("speaker: the amplifier %s: the volume to -%u.%03u dB (Android's level less %u.%03u dB), 6 dB a step every %u ms\n",
-		    a->where, target / 8, target % 8 * 125, (target - p->volume_at) / 8, (target - p->volume_at) % 8 * 125, step_ms);
+		if (speaker_step_trace_enabled(speaker_verbose_enabled(), false)) {
+			say("speaker: the amplifier %s: the volume to -%u.%03u dB (Android's level less %u.%03u dB), 6 dB a step every %u ms\n",
+			    a->where, target / 8, target % 8 * 125, (target - p->volume_at) / 8, (target - p->volume_at) % 8 * 125, step_ms);
+		}
 	}
 	/* enabled amp(s) together, a step every step_ms, the status looked at after every step */
 	for (;;) {

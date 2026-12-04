@@ -185,6 +185,7 @@ RE_GPU_SYNC = re.compile(r"RedwoodGPU:\s*(\d+)\s+Ring-0 compositor submits synce
 RE_DGPU_PREEMPT = re.compile(r"dgpu:\s*gpu:\s*preemption.*?(\d+)\s+us on average,\s*(\d+)\s+at most")
 RE_SPEAKER_ON = re.compile(r"daudio:\s*sound:\s*AW88261 amplifiers ON.*?in\s+(\d+)\s+ms")
 RE_SCENE_MARK = re.compile(r"=== SIM_TOUCH_SCENE\s+(START|END)\s+name=([A-Za-z0-9_]+)\s+cycle=(\d+)")
+RE_SESSION_BEGIN = re.compile(r"=== SIM_TOUCH_SESSION_BEGIN\b")
 
 
 @dataclass
@@ -335,9 +336,18 @@ def estimate_percentile(buckets: list[tuple[int, int]], pct: float) -> int:
 def analyze_com6_log(log_path: Path, window_ms: float = 200.0, fallback_lines: int = 45) -> dict[str, Any]:
     """Parse a COM6 log (timestamped or raw) and build quantitative frame-drop & attribution report."""
     raw_lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    # If a SIM_TOUCH_SESSION_BEGIN marker is present (written after COM6 pre-drain), slice strictly
+    # from that marker onward so stale historical COM6 backlog never leaks into 'untagged'.
+    session_start_idx = 0
+    for idx, ln in enumerate(raw_lines):
+        if RE_SESSION_BEGIN.search(ln):
+            session_start_idx = idx + 1
+    pre_drain_skipped = session_start_idx
+    raw_lines = raw_lines[session_start_idx:]
+
     parsed: list[tuple[int, float | None, str]] = []
     has_timestamps = False
-    for idx, ln in enumerate(raw_lines, 1):
+    for idx, ln in enumerate(raw_lines, session_start_idx + 1):
         ts, body = _parse_line_ts(ln)
         if ts is not None:
             has_timestamps = True
@@ -346,13 +356,22 @@ def analyze_com6_log(log_path: Path, window_ms: float = 200.0, fallback_lines: i
     windows: list[FrameWindow] = []
     copy_us_samples: list[int] = []
     cur_scene = "untagged"
+    last_scene = "untagged"
+    last_scene_end_ts: float | None = None
     pending_summary: tuple[int, int, int, int, int, int] | None = None
     cause_totals: Counter[str] = Counter()
 
     for i, (ln_no, ts, body) in enumerate(parsed):
         ms_sc = RE_SCENE_MARK.search(body)
         if ms_sc:
-            cur_scene = ms_sc.group(2) if ms_sc.group(1) == "START" else "between_scenes"
+            if ms_sc.group(1) == "START":
+                cur_scene = ms_sc.group(2)
+                last_scene = cur_scene
+                last_scene_end_ts = None
+            else:
+                last_scene = ms_sc.group(2)
+                last_scene_end_ts = ts
+                cur_scene = "between_scenes"
             continue
 
         mc = RE_FB_COPY.search(body)
@@ -386,10 +405,16 @@ def analyze_com6_log(log_path: Path, window_ms: float = 200.0, fallback_lines: i
             gpu_w = 0
         pending_summary = None
 
+        # Attribute a 5s FB flush arriving shortly after scene END (<=5.5s) to that just-ended scene.
+        eff_scene = cur_scene
+        if eff_scene == "between_scenes" and last_scene != "untagged":
+            if ts is None or last_scene_end_ts is None or (ts - last_scene_end_ts) <= 5.5:
+                eff_scene = last_scene
+
         fw = FrameWindow(
             line_no=ln_no,
             ts_s=ts,
-            scene=cur_scene,
+            scene=eff_scene,
             frames=frames,
             span_ms=span_ms,
             fps=fps,
@@ -503,6 +528,7 @@ def analyze_com6_log(log_path: Path, window_ms: float = 200.0, fallback_lines: i
     return {
         "log_path": str(log_path),
         "total_lines": len(parsed),
+        "pre_drain_lines_skipped": pre_drain_skipped,
         "has_monotonic_timestamps": has_timestamps,
         "attribution_window_ms": window_ms if has_timestamps else None,
         "frame_windows": len(windows),
@@ -641,13 +667,46 @@ class Com6Recorder:
                 self._fp.flush()
                 self.lines_written += 1
 
-    def start(self) -> None:
+    def start(self, pre_drain_s: float = 0.0, pre_drain_path: Path | None = None) -> int:
         sys.path.insert(0, str(SCRIPT_DIR))
         from usb_cdc_terminal_v2 import open_port  # noqa: PLC0415
 
         self.out_path.parent.mkdir(parents=True, exist_ok=True)
-        self._fp = self.out_path.open("w", encoding="utf-8", newline="\n")
         self._ser = open_port(self.port, timeout_ms=50, buf_bytes=262144)
+
+        drained_bytes = 0
+        if pre_drain_s > 0.0:
+            drain_buf = bytearray()
+            t_start = time.monotonic()
+            min_deadline = t_start + pre_drain_s
+            hard_deadline = min_deadline + 1.5
+            while True:
+                now = time.monotonic()
+                try:
+                    chunk = self._ser.read(65536)
+                except Exception:
+                    chunk = b""
+                if chunk:
+                    drain_buf.extend(chunk)
+                    drained_bytes += len(chunk)
+                    if now >= hard_deadline:
+                        break
+                    # Once min_deadline passes, stop as soon as burst backlog drops below 4 KiB
+                    if now >= min_deadline and len(chunk) < 4096:
+                        break
+                else:
+                    if now >= min_deadline:
+                        break
+                    time.sleep(0.02)
+            if pre_drain_path is not None and drain_buf:
+                pre_drain_path.write_bytes(bytes(drain_buf))
+            # Reset monotonic epoch right after pre-drain so session starts cleanly at +0.000s
+            self.t0 = time.monotonic()
+
+        self._fp = self.out_path.open("w", encoding="utf-8", newline="\n")
+        self._fp.write(f"[+0.000s] === SIM_TOUCH_SESSION_BEGIN pre_drain_s={pre_drain_s:.2f} drained_bytes={drained_bytes} ===\n")
+        self._fp.flush()
+        self.lines_written = 1
 
         def _worker() -> None:
             buf = bytearray()
@@ -677,6 +736,7 @@ class Com6Recorder:
 
         self._thread = threading.Thread(target=_worker, name="com6-recorder", daemon=True)
         self._thread.start()
+        return drained_bytes
 
     def stop(self) -> None:
         self._stop.set()
@@ -744,7 +804,7 @@ def run_live_session(args: argparse.Namespace) -> int:
 
     t0 = time.monotonic()
     rec = Com6Recorder(com6_port, log_path, t0)
-    rec.start()
+    rec_started = False
     snapshots: list[dict[str, Any]] = []
 
     try:
@@ -758,11 +818,17 @@ def run_live_session(args: argparse.Namespace) -> int:
 
             snapshots.append({
                 "phase": "before",
-                "t_s": round(time.monotonic() - t0, 3),
+                "t_s": 0.0,
                 "cpu_stats": _hot_sysctl(client, "hw.nx789j_cpu_stats"),
                 "fan_stats": _hot_sysctl(client, "hw.nx789j_fan_stats"),
                 "ipa_stats": _hot_sysctl(client, "hw.nx789j_ipa_stats"),
             })
+
+            # Pre-drain COM6 immediately before Scene 1 so 0 stale lines & 0 pre-scene idle FB windows leak into untagged
+            drained = rec.start(pre_drain_s=args.pre_drain_s, pre_drain_path=out_dir / "com6_pre_drain.log")
+            rec_started = True
+            t0 = rec.t0
+            snapshots.insert(0, {"phase": "pre_drain", "drained_bytes": drained, "pre_drain_s": args.pre_drain_s})
 
             for cyc in range(1, args.cycles + 1):
                 for sc_name in scene_names:
@@ -789,8 +855,9 @@ def run_live_session(args: argparse.Namespace) -> int:
                 "ipa_stats": _hot_sysctl(client, "hw.nx789j_ipa_stats"),
             })
     finally:
-        time.sleep(1.0)
-        rec.stop()
+        if rec_started:
+            time.sleep(1.0)
+            rec.stop()
 
     telemetry_path.write_text(json.dumps(snapshots, indent=2, ensure_ascii=False), encoding="utf-8")
     report = analyze_com6_log(log_path, window_ms=args.window_ms)
@@ -818,8 +885,10 @@ def run_dry_run_self_test() -> int:
             assert len(b) >= 2 and len(" ".join(b)) < 1024
             total_batches += 1
 
-    # 2. Synthetic timestamped COM6 log exercising exact +-200 ms attribution vs out-of-window noise
+    # 2. Synthetic timestamped COM6 log exercising pre-drain slicing, exact +-200 ms attribution & tail-flush attribution
     synth_before = "\n".join([
+        "[+0.001s] MiniIOMobileFramebuffer: from one frame to the next: 100 times under 10 ms, 0 under 18, 0 under 26, 0 under 35, 99 longer (the longest 99 ms); half under 9 ms, 95 in 100 under 18 ms; 50 pauses",
+        "[+0.000s] === SIM_TOUCH_SESSION_BEGIN pre_drain_s=1.50 drained_bytes=4096 ===",
         "[+10.000s] === SIM_TOUCH_SCENE START name=settings_fling cycle=1 ===",
         "[+11.000s] rmtfs[EFS-RAM]: WRITE(RAM-only) \"/boot/modem_fs2\" bytes=4194304",
         "[+15.050s] dcpu: governor: cpu 384000 kHz (level 0/10, busiest 100%) prime 1017600 kHz (level 0/5, busiest 100%); GPU 342 MHz (cap 832 MHz, busiest 88%); hottest 51.0 C (sensor 2)",
@@ -827,6 +896,7 @@ def run_dry_run_self_test() -> int:
         "[+15.150s] MiniIOMobileFramebuffer: 420 frames in 5004 ms (84 a second), 1850 us each in the driver, after 0 us waiting for the GPU and, 0 of them, 0 us for the next refresh",
         "[+15.160s] MiniIOMobileFramebuffer: from one frame to the next: 360 times under 10 ms, 40 under 18, 10 under 26, 5 under 35, 5 longer (the longest 76 ms); half under 9 ms, 95 in 100 under 18 ms; 3 pauses",
         "[+15.300s] === SIM_TOUCH_SCENE END name=settings_fling cycle=1 ===",
+        "[+16.100s] MiniIOMobileFramebuffer: from one frame to the next: 100 times under 10 ms, 0 under 18, 0 under 26, 0 under 35, 0 longer (the longest 9 ms); half under 8 ms, 95 in 100 under 10 ms; 0 pauses",
     ]) + "\n"
 
     synth_after = "\n".join([
@@ -845,6 +915,9 @@ def run_dry_run_self_test() -> int:
         ra = analyze_com6_log(p_a, window_ms=200.0)
 
         assert rb["has_monotonic_timestamps"] is True
+        assert rb["pre_drain_lines_skipped"] == 2
+        assert "untagged" not in rb["by_scene"] and "between_scenes" not in rb["by_scene"]
+        assert rb["by_scene"]["settings_fling"]["windows"] == 2
         assert rb["summary"]["drops_gt35ms"] == 5 and rb["summary"]["max_frame_ms"] == 76
         assert rb["summary"]["pauses"] == 3
         causes = rb["worst_hitches"][0]["causes"]
@@ -869,7 +942,8 @@ def main() -> int:
     ap.add_argument("--hotd-port", type=str, default=None, help="COM7 hotd port (live mode)")
     ap.add_argument("--cycles", type=int, default=2, help="Number of full daily scene cycles (default 2, ~3 min)")
     ap.add_argument("--scenes", type=str, default=",".join(DEFAULT_SCENE_ORDER), help="Comma-separated scenes")
-    ap.add_argument("--post-scene-wait", type=float, default=1.2, help="Post-scene flush wait in seconds")
+    ap.add_argument("--pre-drain-s", type=float, default=1.5, help="Seconds to drain stale COM6 backlog before Scene 1 (default 1.5)")
+    ap.add_argument("--post-scene-wait", type=float, default=2.0, help="Post-scene flush wait in seconds (default 2.0)")
     ap.add_argument("--profile", type=int, choices=(0, 1, 2), default=None, help="Optional hw.nx789j_cpu_profile")
     ap.add_argument("--window-ms", type=float, default=200.0, help="Exact +-ms attribution window for timestamped logs")
     ap.add_argument("--out-dir", type=str, default=None, help="Output directory for JSON/Markdown reports")
