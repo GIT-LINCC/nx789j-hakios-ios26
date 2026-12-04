@@ -193,6 +193,7 @@ struct spg_nr_target {
 	uint32_t buf_id;
 	uint32_t dst_offset;
 	uint32_t base_val;
+	uint32_t length;    /* byte length (4B for ANR reg; full 1024B = 256 words for ASF352 DMI) */
 };
 
 struct spg3_parsed {
@@ -390,6 +391,12 @@ struct spg4_burst_align_result {
 	uint32_t ordered_src_idx[SPG4_MAX_RAW_FRAMES]; /* [0]=anchor, [1..N-1]=non-anchor (or anchor on drop) */
 	uint32_t ica_mats[SPG4_MAX_RAW_FRAMES][9];     /* [b] for non-anchor slot b+1 */
 };
+
+/* Post-warp DS4 4x3 tile photometric/parallax residual verifier (catches 3D parallax & RS ghosting). */
+bool spg4_verify_ds4_warp_residual(const uint8_t *anchor_ds4, const uint8_t *ref_ds4,
+    uint32_t ds4_w, uint32_t ds4_h, uint32_t full_w, uint32_t full_h,
+    const uint32_t ica1_hw[9], float max_corner_disp_px,
+    float *global_err_px_out, float *worst_tile_err_px_out);
 
 /*
  * Unified 5F-MFNR burst alignment: invokes Stock libswregistrationalgo.so via swreg_fn (CAM3AD_OP_SWREG)

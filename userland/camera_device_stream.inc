@@ -207,8 +207,8 @@ md_put(CFMutableDictionaryRef m, int key, CFTypeRef value)
 
 /* the frame's metadata, as H10ISP/H16ISP's stream gives them (see md_names) */
 static CFDictionaryRef
-frame_metadata(const struct isp *isp, const struct redwood_camera_frame *f, CFStringRef port, int af_status,
-    bool af_locked, bool af_stable, unsigned focus_pos, int64_t focus_cmdid)
+frame_metadata(const struct isp *isp, const struct redwood_camera_frame *f, CFStringRef port, float reported_zoom,
+    int af_status, bool af_locked, bool af_stable, unsigned focus_pos, int64_t focus_cmdid)
 {
 	CFMutableDictionaryRef m;
 	if (md_attachment == NULL) {
@@ -227,7 +227,9 @@ frame_metadata(const struct isp *isp, const struct redwood_camera_frame *f, CFSt
 	if (f->frame_lines != 0 && f->line_ns != 0) {
 		md_put(m, MD_FRAME_RATE, number_f(1e9 / ((double)f->frame_lines * f->line_ns)));
 	}
-	md_put(m, MD_ZOOM, number_f(isp->zoom));
+	/* Report the requested stream zoom factor (s->zoom) rather than normalized isp->zoom so
+	 * BWVideoPreviewSink never sees a zoom shortfall and never applies a secondary GPU crop! */
+	md_put(m, MD_ZOOM, number_f((isfinite(reported_zoom) && reported_zoom >= 1.0f) ? reported_zoom : isp->zoom));
 	if (af_status >= 0) {
 		md_put(m, MD_AFSTATUS, number_i(af_status));
 		md_put(m, MD_AFLOCKED, CFRetain(af_locked ? kCFBooleanTrue : kCFBooleanFalse));
@@ -373,6 +375,29 @@ hdr_mode_for_color_space(int color_space, uint32_t pf)
 }
 
 static void
+preview_tnr_copy_piece(void *context, size_t i)
+{
+	struct preview_nr_job *j = context;
+	uint32_t rows = (j->height + j->pieces - 1u) / j->pieces;
+	rows = (rows + 1u) & ~1u;
+	uint32_t first = (uint32_t)i * rows;
+	if (first >= j->height) {
+		return;
+	}
+	uint32_t end = (i + 1u == j->pieces || first + rows > j->height) ? j->height : first + rows;
+	uint32_t w = j->width;
+	for (uint32_t r = first; r < end; r++) {
+		memcpy(j->y + (size_t)r * j->y_stride, j->tnr->prev_y + (size_t)r * w, w);
+	}
+	uint32_t ur0 = first >> 1, ur1 = (end + 1u) >> 1;
+	uint32_t ch = j->height >> 1;
+	if (ur1 > ch) ur1 = ch;
+	for (uint32_t ur = ur0; ur < ur1; ur++) {
+		memcpy(j->uv + (size_t)ur * j->uv_stride, j->tnr->prev_uv + (size_t)ur * w, w);
+	}
+}
+
+static void
 render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t width, uint32_t height,
     const struct isp *isp, const struct redwood_camera_frame *f, const uint8_t *raw, bool still,
     int color_space, const uint8_t *const *burst_raws, uint32_t burst_count)
@@ -481,7 +506,17 @@ render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t wi
 			isp_tnr_commit(&out->tnr, isp, f);
 		}
 		uint64_t t_after_tnr = mach_absolute_time();
-		dispatch_apply_f(nr_sp.pieces, q, &nr_sp, preview_spatial_piece);
+		/* In >=55 fps HFR preview (e.g. OV50E40 mode 4060 60fps & 120fps Slo-Mo), temporal 3DNR
+		 * already smooths noise at 0.2 ms; skip the 1.8 ms spatial bilateral pass and parallel-copy
+		 * TNR output directly into the CVPixelBuffer so total frame time stays well below 10 ms. */
+		bool skip_hfr_spatial = (f->frame_lines_min > 0u && f->line_ns > 0u &&
+		    (uint64_t)f->frame_lines_min * (uint64_t)f->line_ns <= 18500000ULL &&
+		    out->tnr.tnr_enabled && out->tnr.prev_y != NULL && out->tnr.prev_uv != NULL);
+		if (skip_hfr_spatial) {
+			dispatch_apply_f(nr_sp.pieces, q, &nr_sp, preview_tnr_copy_piece);
+		} else {
+			dispatch_apply_f(nr_sp.pieces, q, &nr_sp, preview_spatial_piece);
+		}
 		uint64_t t_after_sp = mach_absolute_time();
 		if (out->delivered == 0 || (out->delivered % 300u) == 0u) {
 			static mach_timebase_info_data_t pnr_tb;
@@ -2633,6 +2668,8 @@ worker(void *context)
 	uint32_t burst_raw_bytes = 0u;
 	uint32_t cam3ad_failed_sensor = ~0u;
 	bool live_photo_on = rigging_switch_on("REDWOOD_LIVE_PHOTO", "/private/var/tmp/redwood_live_photo");
+	cam3ad_step_3a_resp_t last_aec_log;
+	memset(&last_aec_log, 0, sizeof(last_aec_log));
 
 	mach_timebase_info(&tb);
 	isp_init(&isp);
@@ -2701,6 +2738,7 @@ worker(void *context)
 			    2000000LL);
 			stream_gyro_release(&gyro_fd, &gyro_acquired);
 			gyro_seq = 0;
+			memset(&last_aec_log, 0, sizeof(last_aec_log));
 			say("stream: hot-switched sensor %u -> mode %u (%ux%u @ %.2f fps, pdaf=%u)",
 			    s->camera->sensor, active_mode, profile.width, profile.height,
 			    profile.fps_milli / 1000.0, af.pd_enabled ? 1u : 0u);
@@ -2973,6 +3011,7 @@ worker(void *context)
 							isp.digital = q_dg;
 						}
 						used_stock_aec = true;
+						last_aec_log = r3a;
 					}
 					if (r3a.has_ccm && isfinite(r3a.ccm[0]) && isfinite(r3a.ccm[4]) && isfinite(r3a.ccm[8]) &&
 					    r3a.ccm[0] > 0.5f && r3a.ccm[4] > 0.5f && r3a.ccm[8] > 0.5f) {
@@ -2981,10 +3020,12 @@ worker(void *context)
 					}
 					if (s->frames == 0 || s->frames == 5 || s->frames == 15 ||
 					    s->frames == 30 || s->frames == 60 || (s->frames % 300) == 0) {
-						say("cam3ad: s%u f=%llu (%uus) aec=%u(Lux=%.1f ISO=%u ET=%.2fms G=%.2fx ADRC=%.2f st=%u) awb=%u(R=%.3f B=%.3f CCT=%uK st=%u) ccm=%u(%.2f,%.2f,%.2f)",
+						const cam3ad_step_3a_resp_t *al = (r3a.aec_valid || !last_aec_log.aec_valid)
+						    ? &r3a : &last_aec_log;
+						say("cam3ad: s%u f=%llu (%uus) aec=%u(pend=%u Lux=%.1f ISO=%u ET=%.2fms G=%.2fx ADRC=%.2f st=%u) awb=%u(R=%.3f B=%.3f CCT=%uK st=%u) ccm=%u(%.2f,%.2f,%.2f)",
 						    f->sensor, (unsigned long long)f->sequence, r3a.proc_us,
-						    r3a.aec_valid, r3a.lux_index, r3a.iso,
-						    (double)r3a.next_exp_ns * 1e-6, r3a.next_gain, r3a.adrc_gain, r3a.aec_settled,
+						    al->aec_valid, ae_pend ? 1u : 0u, al->lux_index, al->iso,
+						    (double)al->next_exp_ns * 1e-6, al->next_gain, al->adrc_gain, al->aec_settled,
 						    r3a.awb_valid, r3a.wb_r, r3a.wb_b, r3a.cct, r3a.awb_state,
 						    r3a.has_ccm, isp.ccm[0][0], isp.ccm[1][1], isp.ccm[2][2]);
 					}
@@ -3237,7 +3278,7 @@ worker(void *context)
 		    af.state == AF_FINE || af.state == AF_SETTLE;
 		int af_status = f->focus == REDWOOD_CAMERA_NO_FOCUS ? -1 : (af_searching ? 2 : 4);
 		bool af_stable = af.state == AF_WATCH && af.unlike == 0;
-		CFDictionaryRef metadata = frame_metadata(&isp, f, s->port, af_status, af_locked, af_stable, af.at, focus_cmdid);
+		CFDictionaryRef metadata = frame_metadata(&isp, f, s->port, s->zoom, af_status, af_locked, af_stable, af.at, focus_cmdid);
 
 		if (metadata != NULL) {
 			pthread_mutex_lock(&s->metadata_lock);

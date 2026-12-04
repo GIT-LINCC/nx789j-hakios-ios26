@@ -30,12 +30,12 @@ cam3ad_swreg_policy_default(cam3ad_swreg_policy_t *pol)
 	if (pol == NULL) {
 		return;
 	}
-	pol->min_confidence = 128;
-	pol->min_det = 0.80f;
-	pol->max_det = 1.25f;
-	pol->max_corner_disp_px = 0.0f;
-	pol->max_corner_disp_frac = 0.06f;
-	pol->max_persp_dev = 0.25f;
+	pol->min_confidence = 160;
+	pol->min_det = 0.85f;
+	pol->max_det = 1.18f;
+	pol->max_corner_disp_px = 64.0f;
+	pol->max_corner_disp_frac = 0.015f;
+	pol->max_persp_dev = 0.08f;
 	pol->select_sharpest = true;
 }
 

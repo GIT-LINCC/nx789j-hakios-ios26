@@ -180,10 +180,11 @@ spg3_validate_live_ltm203_bundle(const uint8_t lut_mc_256[256], const uint8_t lu
 	    !spg3_validate_ltm203_pwl12_lut(lut_ss_64, 16u, NULL)) {
 		return false;
 	}
-	/* Reject uninitialized / all-zero / flat-degenerate curves before writing silicon DMI! */
+	/* Reject uninitialized / all-zero / flat-degenerate / IPE-fullscale curves before writing OFE silicon DMI! */
 	uint32_t mc_start = rd_u32_le(lut_mc_256) & 0xFFFu;
 	uint32_t mc_end   = rd_u32_le(lut_mc_256 + 63u * 4u) & 0xFFFu;
-	if (mc_start > 256u || mc_end < 512u || mc_end > 4095u) {
+	/* Stock OFE Master Curve ends in [1579..3314]; reject flat-zero (<512) and IPE 4032 washout (>3700). */
+	if (mc_start > 256u || mc_end < 512u || mc_end > 3700u) {
 		return false;
 	}
 	uint32_t prev_mc = mc_start;
@@ -193,6 +194,26 @@ spg3_validate_live_ltm203_bundle(const uint8_t lut_mc_256[256], const uint8_t lu
 			return false; /* Master curve must be non-decreasing */
 		}
 		prev_mc = cur;
+	}
+	/* Strictly require non-zero Shift Curve / Shift Scale (0x06004508/0x07004508, Stock OFE 0x1e..0x55):
+	 * prevents all-zero lut[5..6] from passing 0-(0-0)==0 PWL check and wiping OFE silicon curves! */
+	uint32_t sc_nz = 0u, ss_nz = 0u;
+	uint32_t prev_sc = 0u, prev_ss = 0u;
+	for (uint32_t i = 0u; i < 16u; i++) {
+		uint32_t sw  = rd_u32_le(lut_sc_64 + (size_t)i * 4u);
+		uint32_t ssw = rd_u32_le(lut_ss_64 + (size_t)i * 4u);
+		uint32_t sb  = sw  & 0xFFFu;
+		uint32_t ssb = ssw & 0xFFFu;
+		if (sw  != 0u) sc_nz++;
+		if (ssw != 0u) ss_nz++;
+		if (i > 0u && (sb + 2u < prev_sc || ssb + 2u < prev_ss)) {
+			return false;
+		}
+		prev_sc = sb;
+		prev_ss = ssb;
+	}
+	if (sc_nz == 0u || ss_nz == 0u || prev_sc < 16u || prev_ss < 16u) {
+		return false;
 	}
 	int32_t ms0 = sign_ext_17((uint32_t)(rd_u64_le(lut_ms_512) & 0x1FFFFULL));
 	if (ms0 < 0x20 || ms0 > 0x2000) {
@@ -353,6 +374,7 @@ spg_scan_cdm_chunk_for_reg(const uint8_t *chunk_data, uint32_t chunk_len,
 						t->buf_id = buf_id;
 						t->dst_offset = dst_off;
 						t->base_val = val;
+						t->length = 4u;
 					}
 				}
 			}
@@ -382,6 +404,7 @@ spg_scan_cdm_chunk_for_reg(const uint8_t *chunk_data, uint32_t chunk_len,
 						t->buf_id = buf_id;
 						t->dst_offset = dst_off;
 						t->base_val = val;
+						t->length = 4u;
 					}
 				}
 			}
@@ -632,6 +655,7 @@ spg3_parse_and_validate(const uint8_t *blob, size_t blob_size, struct spg3_parse
 				nt->buf_id = rl->src_buf_id;
 				nt->dst_offset = rl->src_offset;
 				nt->base_val = first_w;
+				nt->length = (w0 & 0xFFFFu) + 1u;
 			}
 		}
 	}
@@ -1338,6 +1362,7 @@ spg4_parse_and_validate(const uint8_t *blob, size_t blob_size, struct spg4_parse
 					nt->buf_id = rl->src_buf_id;
 					nt->dst_offset = rl->src_offset;
 					nt->base_val = first_w;
+					nt->length = (w0 & 0xFFFFu) + 1u;
 				}
 			}
 		}
@@ -2292,6 +2317,167 @@ spg4_estimate_centered_homography(const uint8_t *ref_raw10, const uint8_t *mov_r
 }
 
 bool
+spg4_verify_ds4_warp_residual(const uint8_t *anchor_ds4, const uint8_t *ref_ds4,
+    uint32_t ds4_w, uint32_t ds4_h, uint32_t full_w, uint32_t full_h,
+    const uint32_t ica1_hw[9], float max_corner_disp_px,
+    float *global_err_px_out, float *worst_tile_err_px_out)
+{
+	if (global_err_px_out != NULL) *global_err_px_out = 0.0f;
+	if (worst_tile_err_px_out != NULL) *worst_tile_err_px_out = 0.0f;
+	if (anchor_ds4 == NULL || ref_ds4 == NULL || ica1_hw == NULL ||
+	    ds4_w < 32u || ds4_h < 24u || full_w < ds4_w || full_h < ds4_h) {
+		return false;
+	}
+	/* Decode exact quantized Titan 980 ICA1 2.0x centered matrix back to full-res homography */
+	double h00 = spg4_decode_ica1_f24(ica1_hw[0]);
+	double h01 = spg4_decode_ica1_f24(ica1_hw[1]);
+	double h02 = spg4_decode_ica1_f24(ica1_hw[2]) * 0.5;
+	double h10 = spg4_decode_ica1_f24(ica1_hw[3]);
+	double h11 = spg4_decode_ica1_f24(ica1_hw[4]);
+	double h12 = spg4_decode_ica1_f24(ica1_hw[5]) * 0.5;
+	double h20 = spg4_decode_ica1_f24(ica1_hw[6]) * 2.0;
+	double h21 = spg4_decode_ica1_f24(ica1_hw[7]) * 2.0;
+	double h22 = spg4_decode_ica1_f24(ica1_hw[8]) + 1.0;
+	if (!isfinite(h22) || fabs(h22) < 0.5) {
+		return false;
+	}
+	double inv22 = 1.0 / h22;
+	double sx = (double)ds4_w / (double)full_w;
+	double sy = (double)ds4_h / (double)full_h;
+	double full_per_ds4 = (double)full_w / (double)ds4_w;
+	/* Map full-res centered H -> DS4 centered H_d */
+	double hd00 = h00 * inv22;
+	double hd01 = h01 * inv22;
+	double hd02 = (h02 * inv22) * sx;
+	double hd10 = h10 * inv22;
+	double hd11 = h11 * inv22;
+	double hd12 = (h12 * inv22) * sy;
+	double hd20 = (h20 * inv22) / sx;
+	double hd21 = (h21 * inv22) / sy;
+
+	const double half_w = 0.5 * (double)ds4_w;
+	const double half_h = 0.5 * (double)ds4_h;
+	const uint32_t x_lo = ds4_w / 12u;
+	const uint32_t x_hi = ds4_w - x_lo;
+	const uint32_t y_lo = ds4_h / 12u;
+	const uint32_t y_hi = ds4_h - y_lo;
+	const uint32_t nx = 4u, ny = 3u;
+	const uint32_t step = (ds4_w >= 512u) ? 2u : 1u;
+
+	double err_sum = 0.0;
+	double worst_err = 0.0;
+	double worst_zncc = 1.0;
+	uint32_t tex_tiles = 0u;
+	uint32_t bad_tiles = 0u;
+
+	for (uint32_t ty = 0u; ty < ny; ty++) {
+		uint32_t r0 = y_lo + (ty * (y_hi - y_lo)) / ny;
+		uint32_t r1 = y_lo + ((ty + 1u) * (y_hi - y_lo)) / ny;
+		if (r0 < 2u) r0 = 2u;
+		if (r1 + 2u > ds4_h) r1 = ds4_h - 2u;
+		for (uint32_t tx = 0u; tx < nx; tx++) {
+			uint32_t c0 = x_lo + (tx * (x_hi - x_lo)) / nx;
+			uint32_t c1 = x_lo + ((tx + 1u) * (x_hi - x_lo)) / nx;
+			if (c0 < 2u) c0 = 2u;
+			if (c1 + 2u > ds4_w) c1 = ds4_w - 2u;
+
+			double sum_a = 0.0, sum_r = 0.0;
+			double sum_aa = 0.0, sum_rr = 0.0, sum_ar = 0.0;
+			double sum_g2 = 0.0;
+			uint32_t cnt = 0u;
+
+			for (uint32_t y = r0; y < r1; y += step) {
+				const uint8_t *arow = anchor_ds4 + (size_t)y * ds4_w;
+				const uint8_t *arow_m = anchor_ds4 + (size_t)(y - 1u) * ds4_w;
+				const uint8_t *arow_p = anchor_ds4 + (size_t)(y + 1u) * ds4_w;
+				double cy = (double)y - half_h;
+				for (uint32_t x = c0; x < c1; x += step) {
+					double cx = (double)x - half_w;
+					double den = hd20 * cx + hd21 * cy + 1.0;
+					if (den <= 0.5) {
+						continue;
+					}
+					double rx = (hd00 * cx + hd01 * cy + hd02) / den + half_w;
+					double ry = (hd10 * cx + hd11 * cy + hd12) / den + half_h;
+					if (rx < 1.0 || ry < 1.0 || rx >= (double)(ds4_w - 2u) || ry >= (double)(ds4_h - 2u)) {
+						continue;
+					}
+					uint32_t ix = (uint32_t)rx;
+					uint32_t iy = (uint32_t)ry;
+					double fx = rx - (double)ix;
+					double fy = ry - (double)iy;
+					const uint8_t *rp0 = ref_ds4 + (size_t)iy * ds4_w + ix;
+					const uint8_t *rp1 = rp0 + ds4_w;
+					double top = (double)rp0[0] * (1.0 - fx) + (double)rp0[1] * fx;
+					double bot = (double)rp1[0] * (1.0 - fx) + (double)rp1[1] * fx;
+					double rv = top * (1.0 - fy) + bot * fy;
+					double av = (double)arow[x];
+					double gx = 0.5 * ((double)arow[x + 1u] - (double)arow[x - 1u]);
+					double gy = 0.5 * ((double)arow_p[x] - (double)arow_m[x]);
+
+					sum_a += av;
+					sum_r += rv;
+					sum_aa += av * av;
+					sum_rr += rv * rv;
+					sum_ar += av * rv;
+					sum_g2 += gx * gx + gy * gy;
+					cnt++;
+				}
+			}
+			if (cnt < 64u) {
+				continue;
+			}
+			double inv_n = 1.0 / (double)cnt;
+			double ma = sum_a * inv_n;
+			double mr = sum_r * inv_n;
+			double va = sum_aa * inv_n - ma * ma;
+			double vr = sum_rr * inv_n - mr * mr;
+			double cov = sum_ar * inv_n - ma * mr;
+			double rms_grad = sqrt(0.5 * sum_g2 * inv_n);
+			if (va < 36.0 || vr < 16.0 || rms_grad < 2.0) {
+				continue; /* Skip flat featureless sky/wall tiles */
+			}
+			double zncc = cov / sqrt(va * vr);
+			if (zncc > 1.0) zncc = 1.0;
+			if (zncc < -1.0) zncc = -1.0;
+			double omz2 = 1.0 - zncc * zncc;
+			if (omz2 < 0.0) omz2 = 0.0;
+			/* Scale-invariant effective residual displacement in full-resolution pixels */
+			double tile_err_px = full_per_ds4 * (sqrt(omz2) * sqrt(va)) / rms_grad;
+			if (zncc < 0.0) {
+				tile_err_px = 16.0;
+			}
+			tex_tiles++;
+			err_sum += tile_err_px;
+			if (tile_err_px > worst_err) {
+				worst_err = tile_err_px;
+			}
+			if (zncc < worst_zncc) {
+				worst_zncc = zncc;
+			}
+			double tile_lim = (max_corner_disp_px > 14.0f) ? 2.8 : 3.6;
+			if (tile_err_px > tile_lim || (zncc < 0.80 && tile_err_px > 2.2)) {
+				bad_tiles++;
+			}
+		}
+	}
+
+	if (tex_tiles == 0u) {
+		return true; /* Uniform dark/smooth scene: do not falsely reject */
+	}
+	double global_err = err_sum / (double)tex_tiles;
+	if (global_err_px_out != NULL) *global_err_px_out = (float)global_err;
+	if (worst_tile_err_px_out != NULL) *worst_tile_err_px_out = (float)worst_err;
+
+	/* Reject global mis-registration OR local 3D close-range parallax / rolling-shutter ghosting */
+	double global_lim = (max_corner_disp_px > 14.0f) ? 2.1 : 2.5;
+	if (global_err > global_lim || bad_tiles >= 1u || worst_zncc < 0.72) {
+		return false;
+	}
+	return true;
+}
+
+bool
 spg4_align_burst_frames(const uint8_t *const *raw_frames, uint32_t num_frames,
     uint32_t raw_w, uint32_t raw_h, uint32_t raw_stride,
     spg4_swreg_rpc_fn swreg_fn, void *swreg_user,
@@ -2327,7 +2513,6 @@ spg4_align_burst_frames(const uint8_t *const *raw_frames, uint32_t num_frames,
 			struct spg4_swreg_burst_out sw;
 			memset(&sw, 0, sizeof(sw));
 			bool sw_ok = swreg_fn(ds4_ptrs, num_frames, ds4_w, ds4_h, raw_w, raw_h, &sw, swreg_user);
-			free(ds4_pool);
 			if (sw_ok && sw.anchor_index < num_frames) {
 				out->used_stock_swreg = true;
 				out->anchor_index = sw.anchor_index;
@@ -2352,7 +2537,11 @@ spg4_align_burst_frames(const uint8_t *const *raw_frames, uint32_t num_frames,
 					const struct spg4_swreg_frame_info *fi = &sw.frames[i];
 					bool too_blurry = (anchor_sharp > 10.0f &&
 					    fi->sharpness_score > 0.0f &&
-					    fi->sharpness_score < anchor_sharp * 0.65f);
+					    fi->sharpness_score < anchor_sharp * 0.80f);
+					bool residual_ok = fi->accepted && !too_blurry &&
+					    spg4_verify_ds4_warp_residual(ds4_ptrs[sw.anchor_index], ds4_ptrs[i],
+					        ds4_w, ds4_h, raw_w, raw_h, fi->ica1_hw, fi->max_corner_disp_px,
+					        NULL, NULL);
 					if (too_blurry) {
 						cand[ncand].idx = sw.anchor_index;
 						cand[ncand].good = false;
@@ -2360,7 +2549,7 @@ spg4_align_burst_frames(const uint8_t *const *raw_frames, uint32_t num_frames,
 						cand[ncand].disp = 1e9f;
 						memcpy(cand[ncand].ica, id_hw, sizeof(id_hw));
 						out->blur_dropped++;
-					} else if (!fi->accepted) {
+					} else if (!fi->accepted || !residual_ok) {
 						cand[ncand].idx = sw.anchor_index;
 						cand[ncand].good = false;
 						cand[ncand].sharp = -2.0f;
@@ -2405,8 +2594,10 @@ spg4_align_burst_frames(const uint8_t *const *raw_frames, uint32_t num_frames,
 					out->ordered_src_idx[s + 1u] = cand[s].idx;
 					memcpy(out->ica_mats[s], cand[s].ica, sizeof(id_hw));
 				}
+				free(ds4_pool);
 				return true;
 			}
+			free(ds4_pool);
 		}
 	}
 
@@ -3826,13 +4017,21 @@ sp_query_native_isp_eval(float gain, float drc, uint32_t img_w, uint32_t img_h,
 
 static int
 sp_apply_live_ltm203_targets_locked(const struct spg_ltm_target *targets, uint32_t num_targets,
-    bool filter_stage, uint32_t stage_idx, const cam3ad_eval_isp_resp_t *nresp, uint32_t *writes_out)
+    bool filter_stage, uint32_t stage_idx, const cam3ad_eval_isp_resp_t *nresp,
+    float coupled_adrc_tier, uint32_t *writes_out)
 {
 	if (targets == NULL || num_targets == 0u || nresp == NULL || nresp->ltm203_luts_valid == 0u) {
 		return 0;
 	}
 	if (!spg3_validate_live_ltm203_bundle(nresp->ltm_mcurve_256, nresp->ltm_mscale_512,
 	    nresp->ltm_scurve_64, nresp->ltm_sscale_64)) {
+		return 0;
+	}
+	/* Preserve 3-stage OFE tone-curve coupling (BGTM 0x01004008 + GTM133 0x0100d008 + LTM203):
+	 * only overlay live LTM203 when its DRC matches the coupled baked BGTM/GTM133 preset tier within 15%. */
+	if (coupled_adrc_tier >= 1.0f &&
+	    (!isfinite(nresp->used_drc_gain) || nresp->used_drc_gain < 1.0f ||
+	     fabsf(nresp->used_drc_gain - coupled_adrc_tier) > 0.15f * coupled_adrc_tier)) {
 		return 0;
 	}
 	uint32_t written = 0u;
@@ -3894,16 +4093,27 @@ sp_apply_live_n4_nr_asf_targets_locked(const struct spg_nr_target *targets, uint
 			if (sc < 0x00a0u) sc = 0x00a0u;
 			if (sc > 0x01c0u) sc = 0x01c0u;
 			val = sc;
+			if (sp_write_u32(g_sp.fd, g_sp.kern_buf_id[t->buf_id], t->dst_offset, val) != 0) {
+				return -1;
+			}
 		} else if (t->kind == SPG_NR_TARGET_ASF_GAIN_W0) {
-			/* Preserve lower 16 bits (0xff00 verified on Titan 980 DMI 0x01011c08) */
+			/* Preserve lower 16 bits (0xff00 verified on Titan 980 DMI 0x01011c08) and fill ALL
+			 * 256 words (1024 B) of the uniform radial ASF gain LUT (never leave 255/256 words stale!). */
 			val = ((uint32_t)prof->asf_dmi_pos_byte << 24) |
 			      ((uint32_t)prof->asf_dmi_neg_byte << 16) |
 			      (t->base_val & 0xFFFFu);
+			uint32_t nbytes = (t->length >= 4u && (t->length & 3u) == 0u && t->length <= 1024u)
+			    ? t->length : 1024u;
+			uint32_t nwords = nbytes / 4u;
+			uint32_t lut[256];
+			for (uint32_t wi = 0u; wi < nwords; wi++) {
+				lut[wi] = val;
+			}
+			if (sp_buf_write(g_sp.fd, g_sp.kern_buf_id[t->buf_id], t->dst_offset, lut, nbytes) != 0) {
+				return -1;
+			}
 		} else {
 			continue;
-		}
-		if (sp_write_u32(g_sp.fd, g_sp.kern_buf_id[t->buf_id], t->dst_offset, val) != 0) {
-			return -1;
 		}
 		written++;
 	}
@@ -4050,6 +4260,8 @@ isp_spectra_render_still_mfnr_nv12(const struct isp *isp, const struct redwood_c
 	float g_g = isp->wb[1] > 0.25f ? isp->wb[1] : 1.0f;
 	float b_g = isp->wb[2] > 0.25f ? isp->wb[2] : 1.0f;
 	float want_drc = (isp->drc >= 1.0f && isfinite(isp->drc)) ? isp->drc : 1.0f;
+	/* Cap 5F-MFNR ADRC at 1.80x (matching 1F SPG3) so indoor scenes never slip into T2.40's 3.4x shadow haze. */
+	if (want_drc > 1.80f) want_drc = 1.80f;
 	float eff_iso = spg4_effective_noise_iso(sensor_gain, dig, want_drc);
 
 	cam3ad_eval_isp_resp_t nisp;
@@ -4147,7 +4359,7 @@ isp_spectra_render_still_mfnr_nv12(const struct isp *isp, const struct redwood_c
 		}
 		if (nisp_ok && nisp.ltm203_luts_valid != 0u &&
 		    sp_apply_live_ltm203_targets_locked(p->ltm_targets, p->num_ltm_targets,
-		        true, s, &nisp, &live_ltm_writes) != 0) {
+		        true, s, &nisp, applied_adrc_tier, &live_ltm_writes) != 0) {
 			redwood_camera_say("spectra-mfnr: stage %u live ltm203 write failed", s);
 			sp_teardown_hw_locked();
 			pthread_mutex_unlock(&g_sp.lock);
@@ -4332,11 +4544,12 @@ isp_spectra_render_still_nv12(const struct isp *isp, const struct redwood_camera
 
 	/* 2c. Overlay live Stock libhwliqinterface2.so LTM203 LUTs if validated; invalidate ADRC preset cache
 	 *     whenever live LUTs overwrite kernel DMI buffers so any later static fallback restores cleanly. */
+	float applied_adrc_tier_1f = has_adrc_preset ? ((float)p->presets[want_adrc].iso / 1000.0f) : 0.0f;
 	uint32_t live_ltm_writes = 0u;
 	uint32_t live_nr_writes = 0u;
 	if (nisp_ok && nisp.ltm203_luts_valid != 0u) {
 		if (sp_apply_live_ltm203_targets_locked(p->ltm_targets, p->num_ltm_targets,
-		    false, 0u, &nisp, &live_ltm_writes) != 0) {
+		    false, 0u, &nisp, applied_adrc_tier_1f, &live_ltm_writes) != 0) {
 			redwood_camera_say("spectra: live ltm203 DMI write failed");
 			sp_teardown_hw_locked();
 			pthread_mutex_unlock(&g_sp.lock);

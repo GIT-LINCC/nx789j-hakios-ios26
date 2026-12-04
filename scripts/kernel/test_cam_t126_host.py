@@ -1618,9 +1618,25 @@ def main():
         "if (!used_spectra && job.still)",
         "watch_tick",
         "skip_legacy_measure",
+        "reported_zoom",
+        "preview_tnr_copy_piece",
+        "skip_hfr_spatial",
+        "pend=%u",
     ):
-        assert needle in stream_src, f"missing t155 #352 preview/FOV invariant in camera_device_stream.inc: {needle}"
-    print("  trial-155 N3b EXIF/micro-CDAF + #352 smooth preview / front FOV invariants PASS")
+        assert needle in stream_src, f"missing t155/t156 preview/FOV/AEC invariant in camera_device_stream.inc: {needle}"
+    inj_src = (userland / "inject_torch26.c").read_text(encoding="utf-8")
+    assert '"t156-v53-front-fov1x-v2\\n"' in inj_src, "REDWOOD_CAM_VOLATILE_STAMP_VAL not bumped to invalidate stale front zoom cache"
+    mk_src = (repo / "scripts/userland/mkcameraresources.py").read_text(encoding="utf-8")
+    assert "MaxContinuousZoomFactorForDepthDataDelivery" in mk_src, "missing MaxContinuousZoomFactorForDepthDataDelivery=1.0 normalization"
+    cam3ad_src = (userland / "cam3ad/cam3ad_main.c").read_text(encoding="utf-8")
+    assert "{ 0,0, 1,1, 2,0, 3,2, 4,0, 5,0, 6,0 }" in cam3ad_src, "missing Stock feature1=2 mode_pairs fix in cam3ad_main.c"
+    assert "pipe_delay = 1u;" in cam3ad_src, "missing settled-AEC pipe_delay=1u fix in cam3ad_main.c"
+    hwliq_src = (userland / "cam3ad/cam3ad_hwliq.c").read_text(encoding="utf-8")
+    assert '"ltm203_ofe_v2"' in hwliq_src, "cam3ad_hwliq.c must query ltm203_ofe_v2 (not ltm203_ipe_v2)"
+    isp_src = (userland / "camera_isp.c").read_text(encoding="utf-8")
+    assert "hfr_60fps_downscale" in isp_src, "missing 60fps direct NEON cell path in camera_isp.c"
+    assert "spg4_verify_ds4_warp_residual(" in sp_src, "missing P1-2 post-warp parallax residual verifier in camera_isp_spectra.c"
+    print("  trial-155/156 N3b+P0/P1 IQ + #369/#370 front 1.0x FOV & 60fps invariants PASS")
 
 
 if __name__ == "__main__":

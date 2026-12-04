@@ -143,6 +143,9 @@ def apply_path_b1(value, path="", hits=None):
                     if isinstance(av, (int, float)) and abs(float(av) - 1.0) > 1e-6:
                         hits.append((f"{path}.{k}.{ak}", av, 1.0))
                         v[ak] = 1.0
+            elif k == "MaxContinuousZoomFactorForDepthDataDelivery" and isinstance(v, (int, float)) and float(v) > 1.0 + 1e-6:
+                hits.append((f"{path}.{k}", v, 1.0))
+                value[k] = 1.0
             elif k == "FastSwitchingMainCaptureStreamFormat":
                 # Without 10-bit HDR (SDR 8-bit video), V53's 1080p30/1080p60/720p30/720p60
                 # FastSwitchingMainCaptureStreamFormat='Photo' routes video onto 4:3 Photo
@@ -255,6 +258,8 @@ def stage_v53(source: Path, output: Path, path_b1: bool = True):
                         for fk, fv in v.items():
                             if isinstance(fv, (int, float)):
                                 assert abs(float(fv) - 1.0) < 1e-6, f"{p.name}: {k}.{fk}={fv}"
+                    if path_b1 and k == "MaxContinuousZoomFactorForDepthDataDelivery" and isinstance(v, (int, float)):
+                        assert float(v) <= 1.0 + 1e-6, f"{p.name}: {k}={v}"
                     audit(v)
             elif isinstance(o, list):
                 for item in o:

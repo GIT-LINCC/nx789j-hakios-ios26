@@ -157,7 +157,7 @@ static const cam3ad_hwliq_slot_layout_t k_hwliq_layouts[CAM3AD_HWLIQ_SLOT_COUNT]
 	{ CAM3AD_HWLIQ_SLOT_CC141,    CAM3AD_IQ2_MOD_CC141,    "cc14_ipe_v2",   0x1b0u, 0x0e8u, 0x008u, 0x068u, 0x0104u, 0x00800u, false },
 	{ CAM3AD_HWLIQ_SLOT_CC131,    CAM3AD_IQ2_MOD_CC131,    "cc13_ofe_v2",   0x068u, 0x01cu, 0x008u, 0x048u, 0x0030u, 0x00400u, false },
 	{ CAM3AD_HWLIQ_SLOT_SWTMC201, CAM3AD_IQ2_MOD_SWTMC201, "tmc20_sw_v2",   0x078u, 0x1800u,0x000u, 0x060u, 0x017cu, 0x01800u, true  },
-	{ CAM3AD_HWLIQ_SLOT_LTM203,   CAM3AD_IQ2_MOD_LTM203,   "ltm203_ipe_v2", 0x6d8u, 0x3d20u,0x418u, 0x6c0u, 0x042cu, 0x03000u, false },
+	{ CAM3AD_HWLIQ_SLOT_LTM203,   CAM3AD_IQ2_MOD_LTM203,   "ltm203_ofe_v2", 0x6d8u, 0x3d20u,0x418u, 0x6c0u, 0x042cu, 0x03000u, false },
 	{ CAM3AD_HWLIQ_SLOT_GTM133,   CAM3AD_IQ2_MOD_GTM133,   "gtm133_ipe_v2", 0x070u, 0x0d0cu,0x008u, 0x060u, 0x0418u, 0x03000u, false },
 	{ CAM3AD_HWLIQ_SLOT_ANR142,   CAM3AD_IQ2_MOD_ANR142,   "anr142_ipe_v2", 0x1f8u, 0x0010u,0x008u, 0x1e8u, 0x2164u, 0x11000u, false },
 	{ CAM3AD_HWLIQ_SLOT_ASF352,   CAM3AD_IQ2_MOD_ASF352,   "asf352_ipe_v2", 0x0b8u, 0x1410u,0x008u, 0x0a8u, 0x0abcu, 0x06000u, false },

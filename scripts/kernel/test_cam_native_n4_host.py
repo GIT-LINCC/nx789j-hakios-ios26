@@ -281,8 +281,10 @@ test_suite_c_stock_11tier_nr_asf_and_tf241(const char *spg3_path, const char *sp
 		for (uint32_t i = 0u; i < p3.num_nr_targets; i++) {
 			if (p3.nr_targets[i].kind == SPG_NR_TARGET_ANR_P0_SCALE) {
 				assert(p3.nr_targets[i].base_val >= 160u && p3.nr_targets[i].base_val <= 512u);
+				assert(p3.nr_targets[i].length == 4u);
 				n_anr3++;
 			} else if (p3.nr_targets[i].kind == SPG_NR_TARGET_ASF_GAIN_W0) {
+				assert(p3.nr_targets[i].length == 1024u);
 				n_asf3++;
 			}
 		}
@@ -306,8 +308,10 @@ test_suite_c_stock_11tier_nr_asf_and_tf241(const char *spg3_path, const char *sp
 		for (uint32_t i = 0u; i < p4.num_nr_targets; i++) {
 			if (p4.nr_targets[i].kind == SPG_NR_TARGET_ANR_P0_SCALE) {
 				assert(p4.nr_targets[i].base_val >= 160u && p4.nr_targets[i].base_val <= 512u);
+				assert(p4.nr_targets[i].length == 4u);
 				n_anr4++;
 			} else if (p4.nr_targets[i].kind == SPG_NR_TARGET_ASF_GAIN_W0) {
+				assert(p4.nr_targets[i].length == 1024u);
 				n_asf4++;
 			}
 		}
@@ -344,7 +348,30 @@ test_suite_d_camera_isp_11tier_alignment(void)
 	isp_tnr_destroy(&tnr);
 	free(uv);
 	free(y);
-	printf("  [PASS] Suite D: camera_isp.c 11-tier Stock ANR/TF/ASF preview & still fallback alignment\n");
+
+	/* Exercise 60fps HFR direct fractional downscale path (mode 4060: 16.68ms frame period, LSC on) */
+	const uint32_t rw = 256u, rh = 192u, rstride = (rw * 5u) / 4u, ow = 100u, oh = 76u;
+	uint8_t *raw60 = calloc((size_t)rh * rstride, 1);
+	uint16_t *rrow = malloc(rw * sizeof(uint16_t));
+	uint8_t *y60 = calloc((size_t)ow * oh, 1);
+	uint8_t *uv60 = calloc((size_t)ow * (oh / 2u), 1);
+	assert(raw60 && rrow && y60 && uv60);
+	for (uint32_t x = 0u; x < rw; x++) rrow[x] = 512u;
+	for (uint32_t r = 0u; r < rh; r++) pack_raw10_row(raw60 + (size_t)r * rstride, rrow, rw);
+	struct redwood_camera_frame f60;
+	memset(&f60, 0, sizeof(f60));
+	f60.width = rw; f60.height = rh; f60.stride = rstride; f60.black = 64u;
+	f60.frame_lines_min = 3128u; f60.line_ns = 5333u; /* 16.68 ms == 60.0 fps */
+	f60.gain_unity = 256u; f60.gain = 256u;
+	isp.lsc.on = true;
+	for (int c = 0; c < 3; c++)
+		for (int gy = 0; gy < LSC_H; gy++)
+			for (int gx = 0; gx < LSC_W; gx++)
+				isp.lsc.gain[c][gy][gx] = 1.05f;
+	isp_render_nv12(&isp, &f60, raw60, y60, ow, uv60, ow, ow, oh, 0u, oh, false);
+	assert(y60[(oh / 2u) * ow + (ow / 2u)] > 100u);
+	free(uv60); free(y60); free(rrow); free(raw60);
+	printf("  [PASS] Suite D: camera_isp.c 11-tier Stock ANR/TF/ASF + 60fps HFR downscale path\n");
 }
 
 int

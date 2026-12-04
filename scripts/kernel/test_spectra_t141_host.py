@@ -877,6 +877,19 @@ test_ltm203_pwl_validators(void)
 	uint8_t z512[512];
 	memset(z512, 0, sizeof(z512));
 	assert(!spg3_validate_live_ltm203_bundle(z512, z512, z512, z512));
+	/* P0-2 trap: valid mc+ms with all-zero SCURVE/SSCALE (v6-cam ltm=80 regression) MUST be rejected! */
+	assert(!spg3_validate_live_ltm203_bundle(mc, ms, z512, ss));
+	assert(!spg3_validate_live_ltm203_bundle(mc, ms, sc, z512));
+	assert(!spg3_validate_live_ltm203_bundle(mc, ms, z512, z512));
+	/* P0-2 trap: IPE full-scale Master Curve (mc[63]=4032 > 3700) MUST be rejected for OFE! */
+	uint8_t mc_ipe[256];
+	for (uint32_t i = 0u; i < 64u; i++) {
+		uint32_t b = i * 64u;
+		uint32_t d = (i + 1u < 64u) ? 64u : 0u;
+		uint32_t w = ((d & 0xFFFu) << 12) | (b & 0xFFFu);
+		memcpy(mc_ipe + (size_t)i * 4u, &w, 4);
+	}
+	assert(!spg3_validate_live_ltm203_bundle(mc_ipe, ms, sc, ss));
 	/* Reject non-monotonic Master Curve */
 	uint8_t mc_bad[256];
 	memcpy(mc_bad, mc, sizeof(mc_bad));
@@ -884,7 +897,7 @@ test_ltm203_pwl_validators(void)
 	memcpy(mc_bad + 10u * 4u, &w_drop, 4);
 	assert(!spg3_validate_ltm203_pwl12_lut(mc_bad, 64u, &bad_idx));
 	assert(!spg3_validate_live_ltm203_bundle(mc_bad, ms, sc, ss));
-	printf("  [PASS] N3a-2 LTM203 17-bit/12-bit PWL validators + black-halo/bit16/flat-zero traps\n");
+	printf("  [PASS] N3a-2/P0-2 LTM203 17-bit/12-bit PWL validators + zero-SC/SS + IPE-4032 traps\n");
 }
 
 static void
@@ -1230,28 +1243,34 @@ mock_spg4_swreg_ok(const uint8_t *const *ds4_frames, uint32_t num_frames,
 	out->rejected_count = 2u;
 
 	const double id_h9[9] = { 1, 0, 0,  0, 1, 0,  0, 0, 0 };
-	const double sh_h9[9] = { 1, 0, 12.0,  0, 1, -8.0,  0, 0, 0 };
+	const double f0_h9[9] = { 1, 0, 12.0,  0, 1, -8.0,  0, 0, 0 };
+	const double f1_h9[9] = { 1, 0, -5.0,  0, 1,  7.0,  0, 0, 0 };
 	for (uint32_t i = 0u; i < 5u; i++) {
-		out->frames[i].sharpness_score = (i == 2u) ? 500.0f : ((i == 4u) ? 100.0f : 420.0f);
+		out->frames[i].sharpness_score = (i == 2u) ? 500.0f : ((i == 4u) ? 100.0f : 440.0f);
 		if (i == 2u) {
 			out->frames[i].accepted = true;
 			out->frames[i].confidence = 256;
 			spg4_encode_ica1_matrix_hw(id_h9, out->frames[i].ica1_hw);
-		} else if (i == 0u || i == 1u) {
+		} else if (i == 0u) {
 			out->frames[i].accepted = true;
 			out->frames[i].confidence = 256;
 			out->frames[i].max_corner_disp_px = 14.4f;
-			spg4_encode_ica1_matrix_hw(sh_h9, out->frames[i].ica1_hw);
+			spg4_encode_ica1_matrix_hw(f0_h9, out->frames[i].ica1_hw);
+		} else if (i == 1u) {
+			out->frames[i].accepted = true;
+			out->frames[i].confidence = 256;
+			out->frames[i].max_corner_disp_px = 8.6f;
+			spg4_encode_ica1_matrix_hw(f1_h9, out->frames[i].ica1_hw);
 		} else if (i == 3u) {
 			/* Rejected by Stock 4-layer shake/parallax gate */
 			out->frames[i].accepted = false;
 			out->frames[i].reject_flags = (1u << 4);
 			spg4_encode_ica1_matrix_hw(id_h9, out->frames[i].ica1_hw);
 		} else {
-			/* Blurry frame (#4: sharp=100 < 500*0.65) -> must be dropped to Anchor */
+			/* Blurry frame (#4: sharp=100 < 500*0.80) -> must be dropped to Anchor */
 			out->frames[i].accepted = true;
 			out->frames[i].confidence = 256;
-			spg4_encode_ica1_matrix_hw(sh_h9, out->frames[i].ica1_hw);
+			spg4_encode_ica1_matrix_hw(f0_h9, out->frames[i].ica1_hw);
 		}
 	}
 	return true;
@@ -1279,8 +1298,8 @@ test_spg4_stock_swreg_integration_and_fallback(void)
 	for (uint32_t i = 0u; i < 5u; i++) {
 		raws[i] = (uint8_t *)calloc((size_t)rh * rstride, 1);
 		assert(raws[i] != NULL);
-		double ox = (i == 0u) ? 6.0 : ((i == 1u) ? -5.0 : ((i == 3u) ? 160.0 : 0.0));
-		double oy = (i == 0u) ? -4.0 : ((i == 1u) ? 7.0 : ((i == 3u) ? -120.0 : 0.0));
+		double ox = (i == 0u) ? 12.0 : ((i == 1u) ? -5.0 : ((i == 3u) ? 160.0 : 0.0));
+		double oy = (i == 0u) ? -8.0 : ((i == 1u) ? 7.0 : ((i == 3u) ? -120.0 : 0.0));
 		for (uint32_t y = 0u; y < rh; y++) {
 			for (uint32_t x = 0u; x < rw; x++) {
 				uint16_t v = synth_scene_val((double)x - ox, (double)y - oy);
@@ -1334,8 +1353,39 @@ test_spg4_stock_swreg_integration_and_fallback(void)
 	assert(fb.align_failed == 1u); /* frame #3 whip-pan (+160,-120) rejected by hardened fallback! */
 	assert(fb.ordered_src_idx[3] == 2u && fb.ica_mats[2][2] == 0u);
 
+	/* 4) P1-2 Post-warp photometric & 4x3 tile 3D parallax residual gate verification */
+	uint32_t ds4_w = rw / 4u, ds4_h = rh / 4u;
+	uint8_t *anc_ds4 = (uint8_t *)malloc((size_t)ds4_w * ds4_h);
+	uint8_t *f0_ds4  = (uint8_t *)malloc((size_t)ds4_w * ds4_h);
+	uint8_t *par_ds4 = (uint8_t *)malloc((size_t)ds4_w * ds4_h);
+	assert(anc_ds4 && f0_ds4 && par_ds4);
+	spg4_raw10_to_ds4_luma(raws[2], rw, rh, rstride, anc_ds4);
+	spg4_raw10_to_ds4_luma(raws[0], rw, rh, rstride, f0_ds4);
+	memcpy(par_ds4, anc_ds4, (size_t)ds4_w * ds4_h);
+	/* Inject localized top-right quadrant 3D parallax (+2 DS4 px = +8 full-res px, exact IMG_0226 mode!) */
+	for (uint32_t y = 8u; y < ds4_h / 2u; y++) {
+		for (uint32_t x = ds4_w / 2u; x + 2u < ds4_w; x++) {
+			par_ds4[(size_t)y * ds4_w + x] = anc_ds4[(size_t)y * ds4_w + (x + 2u)];
+		}
+	}
+	uint32_t id_hw[9], f0_hw[9];
+	const double id_h[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 0 };
+	const double f0_h[9] = { 1, 0, 12.0, 0, 1, -8.0, 0, 0, 0 };
+	spg4_encode_ica1_matrix_hw(id_h, id_hw);
+	spg4_encode_ica1_matrix_hw(f0_h, f0_hw);
+	float g_err = 0.0f, w_err = 0.0f;
+	/* True aligned frame (+12,-8 with 0.875x brightness scaling) MUST PASS cleanly */
+	assert(spg4_verify_ds4_warp_residual(anc_ds4, f0_ds4, ds4_w, ds4_h, rw, rh, f0_hw, 14.4f, &g_err, &w_err));
+	assert(g_err < 1.5f && w_err < 2.2f);
+	/* Wrong identity H on (+12,-8) shifted frame MUST REJECT */
+	assert(!spg4_verify_ds4_warp_residual(anc_ds4, f0_ds4, ds4_w, ds4_h, rw, rh, id_hw, 14.4f, &g_err, &w_err));
+	/* Single-quadrant +8px 3D parallax ghost frame MUST REJECT (catches IMG_0226!) */
+	assert(!spg4_verify_ds4_warp_residual(anc_ds4, par_ds4, ds4_w, ds4_h, rw, rh, id_hw, 16.8f, &g_err, &w_err));
+	assert(w_err > 2.8f);
+	free(par_ds4); free(f0_ds4); free(anc_ds4);
+
 	for (uint32_t i = 0u; i < 5u; i++) free(raws[i]);
-	printf("  [PASS] SPG4 Stock SWREG primary burst wiring + hardened DS16/DS2 fallback & DS4 downsampler\n");
+	printf("  [PASS] SPG4 Stock SWREG + P1-2 post-warp 4x3 parallax gate + hardened DS16/DS2 fallback\n");
 }
 
 static void

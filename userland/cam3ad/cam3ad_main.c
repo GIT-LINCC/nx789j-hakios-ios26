@@ -578,7 +578,9 @@ cam3ad_load_libs(cam3ad_state_t *st, const char *lib_dir)
 	st->sensor_tuning[1].chromatix_pp = st->chromatix_pp;
 	st->active_sensor_id = 1u;
 
-	uint32_t pairs[14] = { 0,0, 1,1, 2,0, 3,0, 4,0, 5,0, 6,0 };
+	/* Match Stock RedMagic 10 Pro camx_r1_filtered.log FillStatsTuningData:
+	 * mode=0, sensor=1, usecase=0, feature1=2 (activates ADRCLuxFaceCap -> ADRC ~1.25 indoor). */
+	uint32_t pairs[14] = { 0,0, 1,1, 2,0, 3,2, 4,0, 5,0, 6,0 };
 	memcpy(st->mode_pairs, pairs, sizeof(pairs));
 	st->ch_param.pParameterParser = st->chromatix_pp;
 	st->ch_param.pModeInfo = st->mode_pairs;
@@ -1032,7 +1034,9 @@ cam3ad_handle_reset(cam3ad_state_t *st, const cam3ad_reset_req_t *req, cam3ad_re
 		wr_u32(sinfo, 0x88, sensor_bin);
 		wr_u32(sinfo, 0x8c, sensor_bin);
 
-		uint32_t pipe_delay = 3u; /* Stock OV50E40 pipeline delay = 3 (matches hdr[2] = fid + 3u) */
+		/* Client waits ae_wait+ae_settle frames before next RUN_AEC so every settled frame carries
+		 * next_ev_{k-1} (1-step effective lag). Verified in com.qti.stats.aec.so @0x276bc..0x27770. */
+		uint32_t pipe_delay = 1u;
 		uint32_t multi_exp[4] = { 0u, 1u, 0u, 0u }; /* hdrMode=0, numOfExposures=1, pad=0, DCGMode=0 */
 		qti_tlv_in_t sp_e[8] = {
 			{ &op_mode,      sizeof(op_mode),      1u },
@@ -1269,7 +1273,7 @@ cam3ad_handle_step_3a(cam3ad_state_t *st, const cam3ad_step_3a_req_t *req, cam3a
 		qti_tlv_in_list_t fid_l = { &fid_e, 1u, 0u };
 		(void)st->aec->SetParam(st->aec, &fid_l);
 
-		uint64_t hdr[3] = { fid, fid, fid + 3u }; /* matches Stock pipe_delay = 3 */
+		uint64_t hdr[3] = { fid, fid, fid + 1u }; /* matches settled-AEC pipe_delay = 1 */
 		qti_tlv_in_t aec_in_e[3] = {
 			{ hdr,         sizeof(hdr),         0u },
 			{ slots,       sizeof(slots),       1u },
@@ -1333,7 +1337,7 @@ cam3ad_handle_step_3a(cam3ad_state_t *st, const cam3ad_step_3a_req_t *req, cam3a
 			st->aec_steps++;
 			st->last_aec_exp_ns = exp_items[0].exposureTimeNs;
 			st->last_aec_gain = out_gain;
-			st->aec_hist_ev[(fid + 3u) & 15u] = next_ev;
+			st->aec_hist_ev[(fid + 1u) & 15u] = next_ev;
 			if (isfinite(lux) && lux >= 0.0f && lux <= 800.0f) {
 				st->last_lux = lux;
 			}
@@ -1716,7 +1720,25 @@ nisp_validate_ltm203_luts(const uint8_t mc256[256], const uint8_t ms512[512],
 	uint32_t mc0 = 0u, mc63 = 0u;
 	memcpy(&mc0, mc256, 4);
 	memcpy(&mc63, mc256 + 63u * 4u, 4);
-	if ((mc0 & 0xFFFu) > 256u || (mc63 & 0xFFFu) < 512u) return false;
+	/* Genuine Stock OFE Master Curve ends in [1579..3314] (reject flat-zero <512 and IPE 4032 washout). */
+	if ((mc0 & 0xFFFu) > 256u || (mc63 & 0xFFFu) < 512u || (mc63 & 0xFFFu) > 3700u) return false;
+
+	/* Strictly require non-zero Shift Curve / Shift Scale (0x06004508/0x07004508, Stock OFE 0x1e..0x55):
+	 * prevents all-zero lut[5..6] from passing 0-(0-0)==0 PWL check and wiping OFE silicon curves! */
+	uint32_t sc_nz = 0u, ss_nz = 0u;
+	uint32_t sc_prev = 0u, ss_prev = 0u;
+	for (uint32_t i = 0u; i < 16u; i++) {
+		uint32_t sw = 0u, ssw = 0u;
+		memcpy(&sw,  sc64 + (size_t)i * 4u, 4);
+		memcpy(&ssw, ss64 + (size_t)i * 4u, 4);
+		uint32_t sb = sw & 0xFFFu, ssb = ssw & 0xFFFu;
+		if (sw  != 0u) sc_nz++;
+		if (ssw != 0u) ss_nz++;
+		if (i > 0u && (sb + 2u < sc_prev || ssb + 2u < ss_prev)) return false;
+		sc_prev = sb;
+		ss_prev = ssb;
+	}
+	if (sc_nz == 0u || ss_nz == 0u || sc_prev < 16u || ss_prev < 16u) return false;
 
 	/* Validate 17-bit Master Scale LUT (0x04004508, 64 x u64, verified @0x24de38) */
 	int32_t b17[64], d17[64];
