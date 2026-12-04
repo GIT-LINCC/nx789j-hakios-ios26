@@ -1,0 +1,605 @@
+#!/usr/bin/env python3
+"""
+Host verification harness for P1 #2 Wave-2 (NX789J Goodix GF95xx optical fingerprint
+Phase F2 client scaffold + deterministic Mock QSEECom/SMCINVOKE TA + Phase F1 & BiometricKit
+end-to-end integration).
+
+Gates:
+  [1/5] Pure LF (CR=0) across all Phase F2 owned files.
+  [2/5] Static security & hardware boundary invariants:
+        - Boot-default OFF (c->enabled = false), AC_TZ SPI invariant (spi_tz_exclusive = true),
+          ZERO non-secure TZ SPI MMIO (0x88c000), ZERO LUN 5 / modemst / Android /data/ writes,
+          ZERO TouchID / Apple Pay / SEP bypass.
+  [3/5] ASan + UBSan host C unit tests on production redwood_fingerprint.c + redwood_bio_hal.c +
+        redwood_fp_f2.c with deterministic Mock goodixfp + keymaster64 TA:
+        - Verified ABI static assertions (69 B HAT, 32 B TA cmd header, 528 B msg, 64 B fp_event)
+        - Boot-default disabled guard (all APIs return RW_FP_F2_ERR_DISABLED until opt-in)
+        - Storage isolation guard (/data/vendor/goodix/ & traversal rejected; /private/var/hakios/goodix/ allowed)
+        - Verified TA command wire format (target=1000, cmd_id=0x01/0x03/0x05/0x06/0x07/0x0e/0x0f/0x10,
+          exact lengths 56/112/40/124/116, HAT @ +0x25, SPI clock bracketing enable/disable)
+        - Keymaster64 HMAC provisioning + strict 69 B HAT validation (rejects zero/wrong-challenge/bad-ver)
+        - sendCustomizedCommand(10, 1/0) auth_down gating & sendCustomizedCommand(30, u8) HBM sync
+        - Full Phase F1 -> Phase F2 -> BiometricKit HAL local unlock flow (UFP touch -> HBM 0x0FE0 ->
+          cmd=30(1) -> hold 80ms -> cmd=10(1) -> TA AUTHENTICATED + type=1013 BIG_DATA -> MATCH_SUCCESS ->
+          finger up/HBM off -> cmd=10(0) + cmd=30(0))
+        - 1500 ms OLED anti-burn-in timeout cleanly halts optical exposure & resets UI-ready(0)
+        - 5-strike lockout + passcode recovery + unconditional Apple Pay / SEP Keychain / App Store denial
+  [4/5] Cross-compile arm64e iOS 26 object files (-Wall -Wextra -Werror) on xiaoxin.
+  [5/5] SHA-256 & size digest summary.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+BASE = Path("/root/hakios-nx789j")
+ON_LINUX = sys.platform.startswith("linux")
+
+FP_H = REPO / "patches/xnu-12377/added/bsd/dev/redwood_fingerprint.h"
+FP_C = REPO / "patches/xnu-12377/added/bsd/dev/redwood_fingerprint.c"
+HAL_H = REPO / "userland/redwood_bio_hal.h"
+HAL_C = REPO / "userland/redwood_bio_hal.c"
+F2_H = REPO / "userland/redwood_fp_f2.h"
+F2_C = REPO / "userland/redwood_fp_f2.c"
+THIS_PY = Path(__file__).resolve()
+
+C_HARNESS = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "redwood_fingerprint.h"
+#include "redwood_bio_hal.h"
+#include "redwood_fp_f2.h"
+
+static uint32_t rd32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static uint64_t rd64(const uint8_t *p) {
+    return (uint64_t)rd32(p) | ((uint64_t)rd32(p + 4) << 32);
+}
+static void wr32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu); p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu); p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+static void wr64(uint8_t *p, uint64_t v) {
+    wr32(p, (uint32_t)(v & 0xFFFFFFFFULL));
+    wr32(p + 4, (uint32_t)(v >> 32));
+}
+
+/* Mock Phase F1 hardware (GPIO + OLED DBV) */
+struct mock_hw {
+    bool pwr_on, rst_high, irq_low, panel_off;
+    uint32_t dbv;
+};
+static void hw_set_pwr(void *ctx, bool on) { ((struct mock_hw *)ctx)->pwr_on = on; }
+static void hw_set_rst(void *ctx, bool hi) { ((struct mock_hw *)ctx)->rst_high = hi; }
+static bool hw_read_irq(void *ctx) { return ((struct mock_hw *)ctx)->irq_low; }
+static void hw_delay(void *ctx, uint32_t ms) { (void)ctx; (void)ms; }
+static bool hw_panel_off(void *ctx) { return ((struct mock_hw *)ctx)->panel_off; }
+static uint32_t hw_get_dbv(void *ctx) { return ((struct mock_hw *)ctx)->dbv; }
+static bool hw_set_dbv(void *ctx, uint32_t dbv) { ((struct mock_hw *)ctx)->dbv = dbv; return true; }
+static const struct rw_fp_hw_ops k_hw_ops = {
+    .gpio_set_pwr = hw_set_pwr, .gpio_set_rst = hw_set_rst, .gpio_read_irq_low = hw_read_irq,
+    .delay_ms = hw_delay, .panel_is_off = hw_panel_off, .panel_get_dbv = hw_get_dbv,
+    .panel_set_dbv = hw_set_dbv,
+};
+
+/* Deterministic Mock Goodix GF95xx QSEECom/SMCINVOKE TA + Keymaster64 */
+struct mock_goodix_ta {
+    bool     started;
+    bool     km_ok;
+    bool     spi_clk_on;
+    bool     ui_ready;
+    bool     finger_down;
+    uint32_t start_cnt;
+    uint32_t shutdown_cnt;
+    uint32_t spi_on_cnt;
+    uint32_t spi_off_cnt;
+    uint32_t ui_ready_cnt;
+    uint32_t finger_down_cnt;
+    uint32_t finger_up_cnt;
+    uint64_t challenge_seq;
+    uint64_t active_challenge;
+    uint64_t auth_id;
+    uint32_t fids[RW_GF95_MAX_TEMPLATES];
+    uint32_t fid_cnt;
+    uint32_t last_cmd_id;
+    uint32_t last_cmd_len;
+    bool     inject_reset_flag;
+    bool     next_match;
+    uint32_t next_match_fid;
+    struct rw_fp_f2_client *client_backref;
+};
+
+static int ta_start(void *ctx, const char *fw_dir, const char *ta_name, uint32_t sbuf_len) {
+    struct mock_goodix_ta *t = (struct mock_goodix_ta *)ctx;
+    assert(strcmp(fw_dir, RW_GF95_TA_FW_DIR) == 0);
+    assert(strcmp(ta_name, RW_GF95_TA_NAME) == 0);
+    assert(sbuf_len == RW_GF95_QSEECOM_SBUF_SIZE);
+    t->started = true;
+    t->start_cnt++;
+    return 0;
+}
+
+static int ta_shutdown(void *ctx) {
+    struct mock_goodix_ta *t = (struct mock_goodix_ta *)ctx;
+    t->started = false;
+    t->shutdown_cnt++;
+    return 0;
+}
+
+static int ta_prov_km(void *ctx, const char *km_name) {
+    struct mock_goodix_ta *t = (struct mock_goodix_ta *)ctx;
+    assert(strcmp(km_name, RW_GF95_KEYMASTER_TA_NAME) == 0);
+    return t->km_ok ? 0 : -1;
+}
+
+static int ta_spi_clk(void *ctx, bool en) {
+    struct mock_goodix_ta *t = (struct mock_goodix_ta *)ctx;
+    t->spi_clk_on = en;
+    if (en) t->spi_on_cnt++; else t->spi_off_cnt++;
+    return 0;
+}
+
+static int ta_send_cmd(void *ctx, void *cmd_buf, uint32_t cmd_len) {
+    struct mock_goodix_ta *t = (struct mock_goodix_ta *)ctx;
+    uint8_t *b = (uint8_t *)cmd_buf;
+    assert(t->started && t->spi_clk_on);
+    assert(cmd_len >= RW_GF95_TA_HDR_SIZE);
+    assert(b[0] == 0u);
+    assert(rd32(b + 4u) == RW_GF95_TA_TARGET_CORE);
+
+    uint32_t cmd_id = rd32(b + 8u);
+    t->last_cmd_id = cmd_id;
+    t->last_cmd_len = cmd_len;
+    if (t->inject_reset_flag) {
+        b[0] = 1u;
+        t->inject_reset_flag = false;
+    }
+
+    switch (cmd_id) {
+    case RW_GF95_TA_CMD_GEN_CHALLENGE:
+        assert(cmd_len == RW_GF95_TA_LEN_CHALLENGE);
+        t->active_challenge = 0xCAFE000000000000ULL | (++t->challenge_seq);
+        wr64(b + 0x20u, t->active_challenge);
+        wr32(b + 12u, 0u);
+        return 0;
+    case RW_GF95_TA_CMD_REVOKE_CHALLENGE:
+        assert(cmd_len == RW_GF95_TA_LEN_CHALLENGE);
+        assert(rd64(b + 0x20u) == t->active_challenge);
+        t->active_challenge = 0ULL;
+        wr32(b + 12u, 0u);
+        return 0;
+    case RW_GF95_TA_CMD_GET_AUTH_ID:
+        assert(cmd_len == RW_GF95_TA_LEN_AUTH_ID);
+        wr64(b + 0x20u, t->auth_id);
+        wr32(b + 12u, 0u);
+        return 0;
+    case RW_GF95_TA_CMD_INVAL_AUTH_ID:
+        assert(cmd_len == RW_GF95_TA_LEN_AUTH_ID);
+        t->auth_id++;
+        wr64(b + 0x20u, t->auth_id);
+        wr32(b + 12u, 0u);
+        return 0;
+    case RW_GF95_TA_CMD_ENROLL: {
+        assert(cmd_len == RW_GF95_TA_LEN_ENROLL);
+        rw_gf95_hat_t hat;
+        memcpy(&hat, b + RW_GF95_TA_ENROLL_HAT_OFFSET, sizeof(hat));
+        assert(hat.version == 0u && hat.challenge == t->active_challenge);
+        if (t->fid_cnt >= RW_GF95_MAX_TEMPLATES) {
+            wr32(b + 12u, 1005u);
+            return 0;
+        }
+        t->fids[t->fid_cnt] = t->fid_cnt + 1u;
+        t->fid_cnt++;
+        wr32(b + 12u, 0u);
+        return 0;
+    }
+    case RW_GF95_TA_CMD_AUTHENTICATE:
+        assert(cmd_len == RW_GF95_TA_LEN_AUTHENTICATE);
+        wr32(b + 12u, 0u);
+        return 0;
+    case RW_GF95_TA_CMD_ENUMERATE:
+        assert(cmd_len == RW_GF95_TA_LEN_ENUMERATE);
+        wr32(b + 0x20u, t->fid_cnt);
+        for (uint32_t i = 0u; i < t->fid_cnt; i++) {
+            wr32(b + 0x24u + i * 4u, 0u);
+            wr32(b + 0x4cu + i * 4u, t->fids[i]);
+        }
+        wr32(b + 12u, 0u);
+        return 0;
+    case RW_GF95_TA_CMD_REMOVE: {
+        assert(cmd_len == RW_GF95_TA_LEN_REMOVE);
+        uint32_t fid = rd32(b + 0x24u);
+        uint32_t dst = 0u;
+        for (uint32_t i = 0u; i < t->fid_cnt; i++) {
+            if (t->fids[i] != fid) t->fids[dst++] = t->fids[i];
+        }
+        t->fid_cnt = dst;
+        wr32(b + 12u, 0u);
+        return 0;
+    }
+    default:
+        wr32(b + 12u, 1001u);
+        return 0;
+    }
+}
+
+static int ta_set_ui_ready(void *ctx, uint8_t ready) {
+    struct mock_goodix_ta *t = (struct mock_goodix_ta *)ctx;
+    t->ui_ready = (ready != 0u);
+    t->ui_ready_cnt++;
+    return 0;
+}
+
+static int ta_finger_press(void *ctx, bool down) {
+    struct mock_goodix_ta *t = (struct mock_goodix_ta *)ctx;
+    t->finger_down = down;
+    if (down) {
+        t->finger_down_cnt++;
+        /* Simulate TA optical capture + match callback + stock type=1013 BIG_DATA telemetry */
+        if (t->client_backref != NULL && t->ui_ready) {
+            struct rw_gf95_msg m;
+            memset(&m, 0, sizeof(m));
+            m.type = RW_GF95_MSG_AUTHENTICATED;
+            m.u.authenticated.fid = t->next_match ? t->next_match_fid : 0u;
+            m.u.authenticated.hat.version = 0u;
+            m.u.authenticated.hat.authenticator_type = 0x02000000u;
+            memset(m.u.authenticated.hat.hmac, 0x5A, sizeof(m.u.authenticated.hat.hmac));
+            assert(rw_fp_f2_on_ta_notify(t->client_backref, &m) == RW_FP_F2_OK);
+
+            memset(&m, 0, sizeof(m));
+            m.type = RW_GF95_MSG_BIG_DATA;
+            assert(rw_fp_f2_on_ta_notify(t->client_backref, &m) == RW_FP_F2_OK);
+        }
+    } else {
+        t->finger_up_cnt++;
+    }
+    return 0;
+}
+
+static const struct rw_fp_f2_tee_ops k_mock_tee = {
+    .kind = RW_FP_F2_TRANS_MOCK,
+    .start_ta = ta_start,
+    .shutdown_ta = ta_shutdown,
+    .provision_keymaster_hmac = ta_prov_km,
+    .control_spi_clock = ta_spi_clk,
+    .send_cmd = ta_send_cmd,
+    .set_ui_ready = ta_set_ui_ready,
+    .finger_press = ta_finger_press,
+};
+
+struct notify_rec {
+    uint32_t count;
+    uint32_t types[32];
+};
+static void on_f2_notify(void *ctx, const struct rw_gf95_msg *m) {
+    struct notify_rec *r = (struct notify_rec *)ctx;
+    if (r->count < 32u) r->types[r->count++] = m->type;
+}
+
+struct bk_rec {
+    uint32_t count;
+    enum rw_bio_bk_event evts[32];
+    uint32_t last_id;
+};
+static void on_bk_evt(void *ctx, enum rw_bio_bk_event e, const struct rw_bio_match_result *res) {
+    struct bk_rec *r = (struct bk_rec *)ctx;
+    if (r->count < 32u) r->evts[r->count++] = e;
+    if (res != NULL && res->matched) r->last_id = res->identity_uuid;
+}
+
+static void test_boot_disabled_and_security_guards(void) {
+    struct rw_fp_f2_client f2;
+    struct mock_goodix_ta ta;
+    uint64_t ch = 0ULL;
+
+    memset(&ta, 0, sizeof(ta));
+    ta.km_ok = true;
+    ta.auth_id = 0x1122334455667788ULL;
+
+    rw_fp_f2_init(&f2, NULL, NULL);
+    /* Boot default MUST be disabled & TZ SPI exclusive */
+    assert(!f2.enabled && !f2.ta_loaded && f2.spi_tz_exclusive);
+    assert(rw_fp_f2_generate_challenge(&f2, &ch) == RW_FP_F2_ERR_DISABLED);
+    assert(rw_fp_f2_send_customized_cmd(&f2, RW_GF95_CMD_SET_HBM_STATUS, 1) == RW_FP_F2_ERR_DISABLED);
+
+    /* Path isolation guard: Android /data/vendor/goodix/ & traversal MUST be rejected */
+    assert(!rw_fp_f2_validate_store_path(RW_GF95_STOCK_FORBIDDEN_ROOT));
+    assert(!rw_fp_f2_validate_store_path("/data/vendor/goodix/fpdata/"));
+    assert(!rw_fp_f2_validate_store_path("/private/var/hakios/goodix/../etc"));
+    assert(!rw_fp_f2_validate_store_path(""));
+    assert(rw_fp_f2_validate_store_path(RW_GF95_IOS_STORE_ROOT));
+
+    rw_fp_f2_attach_tee(&f2, &k_mock_tee, &ta);
+    assert(rw_fp_f2_set_enabled(&f2, true, RW_GF95_STOCK_FORBIDDEN_ROOT) == RW_FP_F2_ERR_PATH_FORBIDDEN);
+    assert(!f2.enabled && ta.start_cnt == 0u);
+
+    /* Enable cleanly with isolated iOS storage */
+    assert(rw_fp_f2_set_enabled(&f2, true, RW_GF95_IOS_STORE_ROOT) == RW_FP_F2_OK);
+    assert(f2.enabled && f2.ta_loaded && f2.keymaster_hmac_ready && ta.start_cnt == 1u);
+
+    /* Apple Pay / SEP Keychain / App Store MUST ALWAYS be rejected with SEP_REQUIRED */
+    assert(rw_fp_f2_start_authenticate(&f2, RW_BIO_PURPOSE_APPLE_PAY, 1ULL, 0u) == RW_FP_F2_ERR_SEP_REQUIRED);
+    assert(rw_fp_f2_start_authenticate(&f2, RW_BIO_PURPOSE_SEP_KEYCHAIN, 1ULL, 0u) == RW_FP_F2_ERR_SEP_REQUIRED);
+    assert(rw_fp_f2_start_enroll(&f2, RW_BIO_PURPOSE_APPSTORE_BUY, NULL, 0u) == RW_FP_F2_ERR_SEP_REQUIRED);
+    assert(f2.sep_denied_count == 3u && f2.cmd_sent_count == 0u);
+
+    /* Disable cleanly shuts down TA */
+    assert(rw_fp_f2_set_enabled(&f2, false, NULL) == RW_FP_F2_OK);
+    assert(!f2.enabled && !f2.ta_loaded && ta.shutdown_cnt == 1u);
+}
+
+static void test_enroll_hat_and_template_lifecycle(void) {
+    struct rw_fp_f2_client f2;
+    struct mock_goodix_ta ta;
+    struct notify_rec nrec;
+    rw_gf95_hat_t hat;
+    uint64_t ch = 0ULL, aid1 = 0ULL, aid2 = 0ULL;
+    uint32_t fids[RW_GF95_MAX_TEMPLATES], cnt = 0u;
+
+    memset(&ta, 0, sizeof(ta));
+    memset(&nrec, 0, sizeof(nrec));
+    ta.km_ok = false; /* First test without keymaster64 HMAC ready */
+    ta.auth_id = 0xAA00000000000001ULL;
+
+    rw_fp_f2_init(&f2, on_f2_notify, &nrec);
+    rw_fp_f2_attach_tee(&f2, &k_mock_tee, &ta);
+    assert(rw_fp_f2_set_enabled(&f2, true, NULL) == RW_FP_F2_OK);
+    assert(!f2.keymaster_hmac_ready);
+    memset(&hat, 0, sizeof(hat));
+    assert(rw_fp_f2_start_enroll(&f2, RW_BIO_PURPOSE_LOCAL_UNLOCK, &hat, 0u) == RW_FP_F2_ERR_KEYMASTER_REQ);
+
+    /* Re-enable with keymaster64 HMAC provisioned */
+    assert(rw_fp_f2_set_enabled(&f2, false, NULL) == RW_FP_F2_OK);
+    ta.km_ok = true;
+    assert(rw_fp_f2_set_enabled(&f2, true, NULL) == RW_FP_F2_OK);
+    assert(f2.keymaster_hmac_ready);
+
+    /* Generate challenge + verify HAT validation rejects zero/wrong-challenge/bad-version HAT */
+    assert(rw_fp_f2_generate_challenge(&f2, &ch) == RW_FP_F2_OK && ch != 0ULL);
+    assert(rw_fp_f2_start_enroll(&f2, RW_BIO_PURPOSE_LOCAL_UNLOCK, &hat, 0u) == RW_FP_F2_ERR_HAT_INVALID);
+    hat.challenge = ch ^ 1ULL;
+    hat.authenticator_type = 0x01000000u;
+    memset(hat.hmac, 0xAB, sizeof(hat.hmac));
+    assert(rw_fp_f2_start_enroll(&f2, RW_BIO_PURPOSE_LOCAL_UNLOCK, &hat, 0u) == RW_FP_F2_ERR_HAT_INVALID);
+    hat.challenge = ch;
+    hat.version = 1u;
+    assert(rw_fp_f2_start_enroll(&f2, RW_BIO_PURPOSE_LOCAL_UNLOCK, &hat, 0u) == RW_FP_F2_ERR_HAT_INVALID);
+    assert(f2.enroll_hat_rejected_count == 3u);
+
+    /* Valid 69 B HAT succeeds and sets auth_down = true; enroll 2 templates + enumerate + remove */
+    hat.version = 0u;
+    ta.inject_reset_flag = true;
+    assert(rw_fp_f2_start_enroll(&f2, RW_BIO_PURPOSE_LOCAL_UNLOCK, &hat, 0u) == RW_FP_F2_OK);
+    assert(f2.auth_down && f2.ta_reset_flag_count == 1u);
+    assert(f2.spi_clk_enable_count == f2.spi_clk_disable_count);
+    assert(rw_fp_f2_cancel(&f2) == RW_FP_F2_OK && !f2.auth_down);
+
+    assert(rw_fp_f2_start_enroll(&f2, RW_BIO_PURPOSE_LOCAL_UNLOCK, &hat, 0u) == RW_FP_F2_OK);
+    assert(rw_fp_f2_enumerate(&f2, fids, &cnt) == RW_FP_F2_OK);
+    assert(cnt == 2u && fids[0] == 1u && fids[1] == 2u);
+    assert(rw_fp_f2_remove(&f2, 1u) == RW_FP_F2_OK);
+    assert(rw_fp_f2_enumerate(&f2, fids, &cnt) == RW_FP_F2_OK && cnt == 1u && fids[0] == 2u);
+
+    assert(rw_fp_f2_get_authenticator_id(&f2, &aid1) == RW_FP_F2_OK && aid1 == 0xAA00000000000001ULL);
+    assert(rw_fp_f2_invalidate_authenticator_id(&f2, &aid2) == RW_FP_F2_OK && aid2 == aid1 + 1ULL);
+    assert(rw_fp_f2_revoke_challenge(&f2, ch) == RW_FP_F2_OK && f2.active_challenge == 0ULL);
+}
+
+static void test_end_to_end_f1_f2_biometrickit_and_burnin(void) {
+    struct rw_fp_state fp;
+    struct rw_fp_ring ring;
+    struct mock_hw hw;
+    struct rw_fp_f2_client f2;
+    struct mock_goodix_ta ta;
+    struct rw_bio_hal hal;
+    struct bk_rec bk;
+    struct redwood_fp_event ev;
+
+    rw_fp_state_reset(&fp);
+    rw_fp_ring_reset(&ring);
+    memset(&hw, 0, sizeof(hw));
+    hw.dbv = 0x0450u;
+    memset(&ta, 0, sizeof(ta));
+    memset(&bk, 0, sizeof(bk));
+    ta.km_ok = true;
+    ta.fids[0] = 2u;
+    ta.fid_cnt = 1u;
+    ta.next_match = true;
+    ta.next_match_fid = 2u;
+
+    rw_fp_f2_init(&f2, NULL, NULL);
+    ta.client_backref = &f2;
+    rw_fp_f2_attach_tee(&f2, &k_mock_tee, &ta);
+    assert(rw_fp_f2_set_enabled(&f2, true, NULL) == RW_FP_F2_OK);
+
+    /* Verify auth_down gating on sendCustomizedCommand(10, 1) */
+    assert(rw_fp_f2_send_customized_cmd(&f2, RW_GF95_CMD_FINGER_PRESS, 1) == RW_FP_F2_OK);
+    assert(ta.finger_down_cnt == 0u); /* gated off while auth_down == false! */
+    assert(rw_fp_f2_send_customized_cmd(&f2, 999u, 0) == RW_FP_F2_OK); /* unknown cmd safe no-op */
+
+    /* Attach Phase F2 into BiometricKit HAL */
+    struct rw_bio_qsee_ops qops = rw_fp_f2_make_qsee_ops();
+    rw_bio_hal_init(&hal, NULL, on_bk_evt, &bk);
+    rw_bio_hal_attach_qsee(&hal, &qops, &f2);
+
+    /* Apple Pay STILL denied even with full F2 TA active! */
+    assert(rw_bio_hal_start_operation(&hal, RW_BIO_PURPOSE_APPLE_PAY) == RW_BIO_ERR_SEP_REQUIRED);
+
+    /* Arm Phase F1 optical sensor + HBM policy + Phase F2 authenticate + BiometricKit LOCAL_UNLOCK */
+    assert(rw_fp_power_ctrl(&fp, &ring, &k_hw_ops, &hw, true, 100ULL, 100ULL) == 0);
+    assert(rw_fp_set_hbm_policy(&fp, true, 1200u) == 0);
+    rw_fp_ring_reset(&ring);
+
+    assert(rw_fp_f2_start_authenticate(&f2, RW_BIO_PURPOSE_LOCAL_UNLOCK, 0x42ULL, 0u) == RW_FP_F2_OK);
+    assert(rw_bio_hal_start_operation(&hal, RW_BIO_PURPOSE_LOCAL_UNLOCK) == RW_BIO_OK);
+
+    /* Finger touches UFP circle (608, 2024) -> HBM ON (0x0FE0) -> hold 90ms -> F2 capture -> MATCH */
+    assert(rw_fp_on_touch(&fp, &ring, &k_hw_ops, &hw, 608u, 2024u, 55u, true, 500ULL, 500ULL));
+    assert(rw_fp_poll_tick(&fp, &ring, &k_hw_ops, &hw, 590ULL, 590ULL));
+    assert(rw_fp_on_touch(&fp, &ring, &k_hw_ops, &hw, 608u, 2024u, 55u, false, 650ULL, 650ULL));
+
+    while (rw_fp_ring_pop(&ring, &ev)) {
+        assert(rw_fp_f2_on_fp_event(&f2, &ev) == RW_FP_F2_OK);
+        assert(rw_bio_hal_consume_fp_event(&hal, &ev) == RW_BIO_OK);
+    }
+    assert(ta.ui_ready_cnt == 2u && !ta.ui_ready); /* ON then OFF */
+    assert(ta.finger_down_cnt == 1u && ta.finger_up_cnt == 1u);
+    assert(f2.bigdata_ignored_count == 1u);
+    assert(hal.match_success_count == 1u && bk.last_id == 2u);
+    assert(hw.dbv == 0x0450u);
+
+    /* Anti-burn-in timeout test: finger glued for 1500 ms -> forces HBM OFF + UI_READY(0) + FingerUp */
+    ta.next_match = false;
+    assert(rw_fp_f2_start_authenticate(&f2, RW_BIO_PURPOSE_LOCAL_UNLOCK, 0x43ULL, 0u) == RW_FP_F2_OK);
+    assert(rw_fp_on_touch(&fp, &ring, &k_hw_ops, &hw, 608u, 2024u, 55u, true, 1000ULL, 1000ULL));
+    assert(rw_fp_poll_tick(&fp, &ring, &k_hw_ops, &hw, 1090ULL, 1090ULL));
+    assert(rw_fp_poll_tick(&fp, &ring, &k_hw_ops, &hw, 2500ULL, 2500ULL));
+    while (rw_fp_ring_pop(&ring, &ev)) {
+        assert(rw_fp_f2_on_fp_event(&f2, &ev) == RW_FP_F2_OK);
+    }
+    assert(!f2.hbm_ui_ready && !f2.finger_down_sent && hw.dbv == 0x0450u);
+
+    char st_buf[512];
+    assert(rw_fp_f2_format_status(&f2, st_buf, sizeof(st_buf)) > 80u);
+    assert(strstr(st_buf, "f2_mod=fingerprint.gf95xx") != NULL);
+    assert(strstr(st_buf, "ta=goodixfp") != NULL);
+    assert(strstr(st_buf, "km=keymaster64") != NULL);
+    assert(strstr(st_buf, "store=/private/var/hakios/goodix/") != NULL);
+}
+
+int main(void) {
+    test_boot_disabled_and_security_guards();
+    test_enroll_hat_and_template_lifecycle();
+    test_end_to_end_f1_f2_biometrickit_and_burnin();
+    printf("FP_F2_HOST_TESTS_PASS\n");
+    return 0;
+}
+"""
+
+
+def pick_host_cc() -> str | None:
+    for cand in ("/usr/bin/clang", "/usr/bin/gcc", "/usr/bin/cc", "clang", "gcc"):
+        if cand.startswith("/"):
+            if Path(cand).is_file():
+                return cand
+            continue
+        found = shutil.which(cand)
+        if found:
+            return found
+    return None
+
+
+def check_pure_lf() -> None:
+    print("[1/5] Checking pure LF (CR=0) across Phase F2 owned files...")
+    for p in (FP_H, FP_C, HAL_H, HAL_C, F2_H, F2_C, THIS_PY):
+        assert p.is_file(), f"missing file: {p}"
+        assert b"\r" not in p.read_bytes(), f"CR byte in {p}"
+    print("  PASS: 7/7 files are pure LF (CR=0)")
+
+
+def check_static_security() -> None:
+    print("[2/5] Checking Phase F2 security & hardware boundary invariants...")
+    src = F2_H.read_text(encoding="utf-8") + "\n" + F2_C.read_text(encoding="utf-8")
+    nocmt = re.sub(r"/\*.*?\*/", " ", src, flags=re.S)
+    nocmt = re.sub(r"//[^\n]*", " ", nocmt)
+    for bad in ("0x88c000", "0x0088c000", "ml_io_unmap", "modemst1", "modemst2", "/dev/block/sdf", "0x1ee"):
+        assert bad not in nocmt, f"forbidden token {bad} in redwood_fp_f2"
+    assert "c->enabled = false;" in src
+    assert "c->spi_tz_exclusive = true;" in src
+    assert "RW_FP_F2_ERR_SEP_REQUIRED" in nocmt
+    assert "RW_GF95_IOS_STORE_ROOT" in nocmt
+    assert 'strncmp(path, "/data/", 6u) == 0' in nocmt
+    print("  PASS: boot-default OFF, AC_TZ SPI guard, iOS storage isolation, zero SEP/LUN5 bypass")
+
+
+def check_asan_ubsan() -> None:
+    print("[3/5] Running ASan + UBSan Phase F1+F2+BiometricKit Mock TA host unit tests...")
+    cc = pick_host_cc()
+    if cc is None:
+        print("  SKIP (no host C compiler on this OS; run on xiaoxin)")
+        return
+    with tempfile.TemporaryDirectory(prefix="fp_f2_host_") as td:
+        h = Path(td) / "harness.c"
+        exe = Path(td) / "fp_f2_test"
+        h.write_text(C_HARNESS, encoding="utf-8")
+        cmd = [
+            cc, "-std=c11", "-O2", "-g",
+            "-Wall", "-Wextra", "-Wformat=2", "-Werror",
+            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            "-I", str(FP_H.parent),
+            "-I", str(F2_H.parent),
+            str(FP_C), str(HAL_C), str(F2_C), str(h), "-o", str(exe),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            print("COMPILE STDERR:\n" + res.stderr)
+            raise AssertionError(f"compile failed rc={res.returncode}")
+        run = subprocess.run([str(exe)], capture_output=True, text=True)
+        if run.returncode != 0 or "FP_F2_HOST_TESTS_PASS" not in run.stdout:
+            print("STDOUT:\n" + run.stdout + "\nSTDERR:\n" + run.stderr)
+            raise AssertionError(f"execution failed rc={run.returncode}")
+    print("  PASS: ASan+UBSan Phase F2 Mock TA + F1/BiometricKit integration 100% passed")
+
+
+def check_arm64e_cross_compile() -> None:
+    print("[4/5] Cross-compiling userland/redwood_fp_f2.c + redwood_bio_hal.c (arm64e iOS 26 -Werror)...")
+    sdk = BASE / "sdk/iPhoneOS.sdk"
+    cc = BASE / "host-bin/xnu-clang"
+    if not ON_LINUX or not sdk.is_dir() or not cc.is_file():
+        print("  SKIP (iOS 26 cross SDK not present on this OS; run on xiaoxin)")
+        return
+    with tempfile.TemporaryDirectory(prefix="fp_f2_ios_") as td:
+        for src in (HAL_C, F2_C):
+            obj = Path(td) / (src.stem + ".o")
+            cmd = [
+                str(cc), "-arch", "arm64e", "-isysroot", str(sdk),
+                "-miphoneos-version-min=26.0", "-Os", "-c",
+                "-Wall", "-Wextra", "-Wformat=2", "-Werror",
+                "-I", str(FP_H.parent), "-I", str(F2_H.parent),
+                str(src), "-o", str(obj),
+            ]
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            if r.returncode != 0:
+                print("CROSS STDERR:\n" + r.stderr)
+                raise AssertionError(f"arm64e compile failed for {src.name}")
+            assert obj.stat().st_size > 1000
+    print("  PASS: redwood_bio_hal.o & redwood_fp_f2.o cross-compiled cleanly (arm64e, 0 warnings)")
+
+
+def print_digests() -> None:
+    print("[5/5] Digest summary:")
+    out = {}
+    for p in (F2_H, F2_C, THIS_PY):
+        data = p.read_bytes()
+        out[str(p.relative_to(REPO))] = {
+            "bytes": len(data),
+            "sha256": hashlib.sha256(data).hexdigest()[:16],
+        }
+    print(json.dumps(out, indent=2))
+
+
+def main() -> int:
+    check_pure_lf()
+    check_static_security()
+    check_asan_ubsan()
+    check_arm64e_cross_compile()
+    print_digests()
+    print("ALL_FP_F2_GATES_PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

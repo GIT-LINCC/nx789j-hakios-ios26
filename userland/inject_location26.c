@@ -34,6 +34,18 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Full 6-DOF ENU IMU/Baro EKF + L1/L5 NMEA 4.11 parser runs centrally inside
+ * redwood_gnssd so we never duplicate 6x6 matrices across every injected client
+ * process (locationd/Compass/Maps/Weather) and keep libredwood26_location.dylib
+ * well within the 12,288 B compressed ramdisk budget. Host unit tests (and
+ * optional -DRW_LOC_EMBED_FULL_EKF builds) enable the full embedded EKF path. */
+#if defined(RW_LOCATION_HOST_TEST) || defined(RW_LOC_EMBED_FULL_EKF)
+#define RW_LOC_HAS_EMBEDDED_EKF 1
+#include "redwood_gnss_ekf.h"
+#else
+#define RW_LOC_HAS_EMBEDDED_EKF 0
+#endif
+
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
@@ -752,6 +764,11 @@ struct rw_loc_fix {
 	uint64_t utc_ms;
 	uint64_t mono_ms;
 	uint16_t sv_tracking;
+	uint16_t l5_tracked;
+	uint8_t  constellation_count;
+	bool     dual_freq_lock;
+	bool     baro_fused;
+	bool     dead_reckoning;
 };
 
 struct rw_loc_fusion_state {
@@ -764,6 +781,11 @@ struct rw_loc_fusion_state {
 	double            pending_lon_deg;
 	uint32_t          gnss_accepted;
 	uint32_t          gnss_rejected_outliers;
+	bool              ekf_enabled;
+#if RW_LOC_HAS_EMBEDDED_EKF
+	struct rw_gnss_multiband mb;
+	struct rw_gnss_ekf       ekf;
+#endif
 };
 
 static inline void
@@ -771,8 +793,58 @@ rw_loc_fusion_init(struct rw_loc_fusion_state *st)
 {
 	if (st != NULL) {
 		memset(st, 0, sizeof(*st));
+#if RW_LOC_HAS_EMBEDDED_EKF
+		rw_gnss_multiband_init(&st->mb);
+		rw_gnss_ekf_init(&st->ekf);
+#endif
 	}
 }
+
+#if RW_LOC_HAS_EMBEDDED_EKF
+static inline void
+rw_loc_fusion_enable_ekf(struct rw_loc_fusion_state *st, bool enable)
+{
+	if (st != NULL) {
+		st->ekf_enabled = enable;
+	}
+}
+
+static inline bool
+rw_loc_fusion_ingest_nmea(struct rw_loc_fusion_state *st, const char *sentence, uint64_t now_mono_ms)
+{
+	if (st == NULL) {
+		return false;
+	}
+	bool ok = rw_gnss_multiband_ingest_nmea(&st->mb, sentence, now_mono_ms);
+	if (ok) {
+		st->ekf_enabled = true;
+	}
+	return ok;
+}
+
+static inline bool
+rw_loc_fusion_ingest_imu(struct rw_loc_fusion_state *st, double ax_mps2, double ay_mps2,
+    double az_mps2, bool has_gyro, double gx_rads, double gy_rads, double gz_rads,
+    uint64_t now_mono_ms)
+{
+	if (st == NULL) {
+		return false;
+	}
+	st->ekf_enabled = true;
+	return rw_gnss_ekf_predict_imu(&st->ekf, ax_mps2, ay_mps2, az_mps2,
+	    has_gyro, gx_rads, gy_rads, gz_rads, now_mono_ms);
+}
+
+static inline bool
+rw_loc_fusion_ingest_baro(struct rw_loc_fusion_state *st, double pressure_pa, uint64_t now_mono_ms)
+{
+	if (st == NULL) {
+		return false;
+	}
+	st->ekf_enabled = true;
+	return rw_gnss_ekf_update_baro(&st->ekf, pressure_pa, now_mono_ms);
+}
+#endif /* RW_LOC_HAS_EMBEDDED_EKF */
 
 static inline double
 rw_haversine_m(double lat1_deg, double lon1_deg, double lat2_deg, double lon2_deg)
@@ -821,6 +893,51 @@ rw_loc_fusion_ingest_gnss(struct rw_loc_fusion_state *st, const struct rw_loc_gp
 		return false;
 	}
 
+#if RW_LOC_HAS_EMBEDDED_EKF
+	if (st->ekf_enabled) {
+		struct rw_gnss_band_summary band;
+		struct rw_gnss_ekf_output eo;
+		bool has_alt = ((ev->valid_mask & RW_LOC_GPS_VALID_ALT_MSL) != 0u);
+		double alt = has_alt ? ((double)ev->alt_msl_mm * 1e-3) : 0.0;
+		double vacc = ((ev->valid_mask & RW_LOC_GPS_VALID_VERT_UNC) != 0u &&
+		    ev->vert_unc_mm > 0) ? ((double)ev->vert_unc_mm * 1e-3) : -1.0;
+		double spd = ((ev->valid_mask & RW_LOC_GPS_VALID_SPEED) != 0u &&
+		    ev->speed_mm_s >= 0) ? ((double)ev->speed_mm_s * 1e-3) : -1.0;
+		double crs = ((ev->valid_mask & RW_LOC_GPS_VALID_HEADING) != 0u &&
+		    ev->heading_mdeg >= 0 && ev->heading_mdeg <= 360000) ?
+		    ((double)ev->heading_mdeg * 1e-3) : -1.0;
+		rw_gnss_multiband_summarize(&st->mb, now_mono_ms, &band);
+		if (!rw_gnss_ekf_update_gnss(&st->ekf, &band, lat, lon, has_alt, alt, hacc, vacc,
+		    spd, crs, now_mono_ms)) {
+			st->gnss_rejected_outliers++;
+			return false;
+		}
+		if (!rw_gnss_ekf_get_output(&st->ekf, &band, now_mono_ms, &eo)) {
+			return false;
+		}
+		st->outlier_streak = 0u;
+		st->gnss.source = RW_LOC_SRC_GNSS;
+		st->gnss.lat_deg = eo.lat_deg;
+		st->gnss.lon_deg = eo.lon_deg;
+		st->gnss.alt_m = (has_alt || eo.baro_fused) ? eo.alt_m : 0.0;
+		st->gnss.hor_acc_m = (eo.hacc_m < hacc * 1.25) ? eo.hacc_m : hacc;
+		st->gnss.vert_acc_m = (has_alt || eo.baro_fused) ? eo.vacc_m : vacc;
+		st->gnss.speed_m_s = (spd >= 0.0) ? eo.speed_m_s : -1.0;
+		st->gnss.course_deg = (crs >= 0.0) ? ((eo.course_deg >= 0.0) ? eo.course_deg : crs) : -1.0;
+		st->gnss.utc_ms = ev->utc_ms;
+		st->gnss.mono_ms = now_mono_ms;
+		st->gnss.sv_tracking = (ev->sv_tracking > 0u) ? ev->sv_tracking : band.total_tracked;
+		st->gnss.l5_tracked = eo.l5_tracked;
+		st->gnss.constellation_count = eo.constellation_count;
+		st->gnss.dual_freq_lock = eo.dual_freq_lock;
+		st->gnss.baro_fused = eo.baro_fused;
+		st->gnss.dead_reckoning = false;
+		st->has_gnss = true;
+		st->gnss_accepted++;
+		return true;
+	}
+#endif /* RW_LOC_HAS_EMBEDDED_EKF */
+
 	/* Single-sample spike/teleport guard with 3-frame consistent relocation acceptance */
 	if (st->has_gnss && now_mono_ms >= st->gnss.mono_ms) {
 		double dt_s = (double)(now_mono_ms - st->gnss.mono_ms) * 1e-3;
@@ -861,6 +978,11 @@ rw_loc_fusion_ingest_gnss(struct rw_loc_fusion_state *st, const struct rw_loc_gp
 	st->gnss.utc_ms = ev->utc_ms;
 	st->gnss.mono_ms = now_mono_ms;
 	st->gnss.sv_tracking = ev->sv_tracking;
+	st->gnss.l5_tracked = 0u;
+	st->gnss.constellation_count = 0u;
+	st->gnss.dual_freq_lock = false;
+	st->gnss.baro_fused = false;
+	st->gnss.dead_reckoning = false;
 	st->has_gnss = true;
 	st->gnss_accepted++;
 	return true;
@@ -877,17 +999,15 @@ rw_loc_fusion_ingest_wifi(struct rw_loc_fusion_state *st, double lat_deg, double
 	    hor_acc_m < 0.0 || hor_acc_m > 50000.0) {
 		return false;
 	}
+	memset(&st->wifi, 0, sizeof(st->wifi));
 	st->wifi.source = RW_LOC_SRC_WIFI_WPS;
 	st->wifi.lat_deg = lat_deg;
 	st->wifi.lon_deg = lon_deg;
-	st->wifi.alt_m = 0.0;
 	st->wifi.hor_acc_m = hor_acc_m;
 	st->wifi.vert_acc_m = -1.0;
 	st->wifi.speed_m_s = -1.0;
 	st->wifi.course_deg = -1.0;
-	st->wifi.utc_ms = 0ULL;
 	st->wifi.mono_ms = now_mono_ms;
-	st->wifi.sv_tracking = 0u;
 	st->has_wifi = true;
 	return true;
 }
@@ -899,12 +1019,39 @@ rw_loc_fusion_select(const struct rw_loc_fusion_state *st, uint64_t now_mono_ms,
 	if (st == NULL) {
 		return RW_LOC_SRC_NONE;
 	}
-	if (st->has_gnss && now_mono_ms >= st->gnss.mono_ms &&
-	    (now_mono_ms - st->gnss.mono_ms) <= RW_LOC_GNSS_STALE_MS) {
-		if (out != NULL) {
-			*out = st->gnss;
+	if (st->has_gnss && now_mono_ms >= st->gnss.mono_ms) {
+		uint64_t age = now_mono_ms - st->gnss.mono_ms;
+		if (age <= RW_LOC_GNSS_STALE_MS) {
+			if (out != NULL) {
+				*out = st->gnss;
+			}
+			return RW_LOC_SRC_GNSS;
 		}
-		return RW_LOC_SRC_GNSS;
+#if RW_LOC_HAS_EMBEDDED_EKF
+		/* Bounded tunnel IMU/baro DR continuity (5..6 s) before Wi-Fi WPS handoff */
+		if (st->ekf_enabled && st->ekf.initialized && st->ekf.imu_predictions > 0u &&
+		    age <= RW_EKF_DR_MAX_MS) {
+			struct rw_gnss_band_summary band;
+			struct rw_gnss_ekf_output eo;
+			rw_gnss_multiband_summarize(&st->mb, now_mono_ms, &band);
+			if (rw_gnss_ekf_get_output(&st->ekf, &band, now_mono_ms, &eo) &&
+			    eo.hacc_m <= RW_EKF_DR_MAX_HACC_M) {
+				if (out != NULL) {
+					*out = st->gnss;
+					out->lat_deg = eo.lat_deg;
+					out->lon_deg = eo.lon_deg;
+					out->alt_m = eo.alt_m;
+					out->hor_acc_m = eo.hacc_m;
+					out->vert_acc_m = eo.vacc_m;
+					out->speed_m_s = eo.speed_m_s;
+					out->course_deg = eo.course_deg;
+					out->baro_fused = eo.baro_fused;
+					out->dead_reckoning = true;
+				}
+				return RW_LOC_SRC_GNSS;
+			}
+		}
+#endif /* RW_LOC_HAS_EMBEDDED_EKF */
 	}
 	if (st->has_wifi && now_mono_ms >= st->wifi.mono_ms &&
 	    (now_mono_ms - st->wifi.mono_ms) <= RW_LOC_WIFI_STALE_MS) {
@@ -1389,6 +1536,15 @@ rw_compass_reader_thread(void *arg)
 				os_unfair_lock_lock(&g_loc_lock);
 				if (ev.type == RW_LOC_SENSOR_EVT_ACCEL) {
 					rw_compass_update_accel_mg(&g_compass, ev.v0, ev.v1, ev.v2);
+#if RW_LOC_HAS_EMBEDDED_EKF
+					if (g_fusion.ekf_enabled) {
+						(void)rw_loc_fusion_ingest_imu(&g_fusion,
+						    (double)ev.v0 * (RW_EKF_GRAVITY_MPS2 / 1000.0),
+						    (double)ev.v1 * (RW_EKF_GRAVITY_MPS2 / 1000.0),
+						    (double)ev.v2 * (RW_EKF_GRAVITY_MPS2 / 1000.0),
+						    false, 0.0, 0.0, 0.0, rw_mono_uptime_ms());
+					}
+#endif
 				} else if (ev.type == RW_LOC_SENSOR_EVT_ORIENTATION) {
 					uint32_t o = ev.flags & 0xFFu;
 					if (o >= 1u && o <= 4u) {
@@ -1401,6 +1557,11 @@ rw_compass_reader_thread(void *arg)
 					    (int32_t)(ev.flags & 0xFFu))) {
 						updated_mag = true;
 					}
+#if RW_LOC_HAS_EMBEDDED_EKF
+				} else if (ev.type == RW_EKF_SENSOR_EVT_BARO) {
+					(void)rw_loc_fusion_ingest_baro(&g_fusion, (double)ev.v0,
+					    rw_mono_uptime_ms());
+#endif
 				}
 				os_unfair_lock_unlock(&g_loc_lock);
 			}

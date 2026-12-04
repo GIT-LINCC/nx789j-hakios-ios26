@@ -1,0 +1,274 @@
+/*
+ * redwood_fp_f2.h -- NX789J (SM8750) Goodix GF95xx ("Delmar" optical 9x) Phase F2 client
+ * scaffold & clean-room QSEECom/SMCINVOKE TA wire-protocol adapter.
+ *
+ * All hardware & protocol constants verified directly from stock NX789J Slot B binaries
+ * (L:\hakios-artifacts\nx789j\bio\slotb_goodix_libs\):
+ *   - fingerprint.gf95xx.default.so (35,712 B):
+ *       * HMI id = "fingerprint.gf95xx", author = "Goodix"
+ *       * sendCustomizedCommand(dev, cmd, extras):
+ *           cmd = 10 (0x0a): extras=1 (gated by auth_down==1) -> dealFingerPressDown()
+ *                            extras=0 -> dealFingerPressUp()
+ *           cmd = 30 (0x1e): extras=(uint8_t)ready -> updateUiReadyStatus(uint8_t) (HBM sync)
+ *       * fingerprintNotify: 528 B (0x210) fingerprint_msg_t, 69 B (0x45) hw_auth_token_t,
+ *           type=1013 (0x3f5) GF_FINGERPRINT_BIG_DATA telemetry
+ *   - libgf_hal.so (565,080 B) + libQSEEComAPI.so (85,168 B) + libminkdescriptor.so (85,512 B):
+ *       * Transport stack: libgf_hal -> libQSEEComAPI ("QSEECOMPAT", qcom,qseecom / qcom,qseecom-ta
+ *         DMA-BUF heaps) -> libminkdescriptor -> /dev/smcinvoke -> goodixfp.mdt (13.95 MiB)
+ *       * initCustomizedParams: TA name "goodixfp", Keymaster TA "keymaster64",
+ *         firmware path "/vendor/firmware_mnt/image", shared cmd buf 4096 B (0x1000)
+ *       * CaEntry::sendCommand: 64 B (0x40) QSEECom_send_modified_cmd wrapper + ION/DMA-BUF fd
+ *       * gf_cmd_header_t (32 B): +0x00 reset_flag, +0x04 target_id (1000 = CORE),
+ *         +0x08 cmd_id, +0x0c gf_error result; payload starts at +0x20:
+ *           cmd_id=0x01 AUTHENTICATE (56 B), 0x03 ENROLL (112 B, 69 B HAT @ +0x25),
+ *           0x05 GET_AUTH_ID (40 B), 0x06 REMOVE (124 B), 0x07 ENUMERATE (116 B),
+ *           0x0e GEN_CHALLENGE (40 B), 0x0f REVOKE_CHALLENGE (40 B), 0x10 INVAL_AUTH_ID (40 B)
+ *       * Stock Linux /dev/goodix_fp ioctl codes ('g' = 0x67):
+ *           0x6702 RESET, 0x6703 ENABLE_IRQ, 0x6704 DISABLE_IRQ,
+ *           0x40046705 ENABLE_SPI_CLK, 0x6706 DISABLE_SPI_CLK,
+ *           0x6707 ENABLE_POWER, 0x6708 DISABLE_POWER
+ *
+ * ABSOLUTE SECURITY & SAFETY BOUNDARIES:
+ *   - DISABLED BY DEFAULT AT BOOT (enabled == false until explicit opt-in).
+ *   - NEVER bypasses or spoofs TouchID SEP, Apple Pay, Keychain kSecAccessControlBiometry*,
+ *     App Store purchases, or TrustZone/Keymaster HMAC verification.
+ *   - Enforces iOS-isolated template storage prefix ("/private/var/hakios/goodix/");
+ *     UNCONDITIONALLY REJECTS stock Android "/data/vendor/goodix/" to guarantee zero Android write.
+ *   - Enforces Phase F1 AC_TZ SPI boundary (never directly touches TZ SPI MMIO 0x88c000) and
+ *     1500 ms OLED HBM anti-burn-in cutoff.
+ */
+#ifndef _USERLAND_REDWOOD_FP_F2_H_
+#define _USERLAND_REDWOOD_FP_F2_H_
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "../patches/xnu-12377/added/bsd/dev/redwood_fingerprint.h"
+#include "redwood_bio_hal.h"
+
+/* ---- Verified GF95xx HAL & QSEECom/SMCINVOKE constants ---- */
+
+#define RW_GF95_MODULE_ID               "fingerprint.gf95xx"
+#define RW_GF95_TA_NAME                 "goodixfp"
+#define RW_GF95_KEYMASTER_TA_NAME       "keymaster64"
+#define RW_GF95_TA_FW_DIR               "/vendor/firmware_mnt/image"
+#define RW_GF95_QSEECOM_SBUF_SIZE       4096u           /* QSEECom_start_app sbuf_len = 0x1000 */
+#define RW_GF95_QSEECOM_MOD_CMD_LEN     64u             /* CaEntry::sendCommand 0x40 wrapper */
+
+/* Isolated iOS storage root (stock Android "/data/vendor/goodix/" is FORBIDDEN) */
+#define RW_GF95_IOS_STORE_ROOT          "/private/var/hakios/goodix/"
+#define RW_GF95_STOCK_FORBIDDEN_ROOT    "/data/vendor/goodix/"
+
+/* Stock /dev/goodix_fp Linux ioctl codes verified from libgf_hal.so goodix::Device */
+#define RW_GF95_LIN_IOC_RESET           0x00006702u
+#define RW_GF95_LIN_IOC_ENABLE_IRQ      0x00006703u
+#define RW_GF95_LIN_IOC_DISABLE_IRQ     0x00006704u
+#define RW_GF95_LIN_IOC_ENABLE_SPI_CLK  0x40046705u
+#define RW_GF95_LIN_IOC_DISABLE_SPI_CLK 0x00006706u
+#define RW_GF95_LIN_IOC_ENABLE_POWER    0x00006707u
+#define RW_GF95_LIN_IOC_DISABLE_POWER   0x00006708u
+
+/* Verified sendCustomizedCommand(dev, cmd, extras) IDs (fingerprint.gf95xx.default.so @ 0x41e8) */
+#define RW_GF95_CMD_FINGER_PRESS        10u             /* 0x0a: extras 1=Down (auth_down), 0=Up */
+#define RW_GF95_CMD_SET_HBM_STATUS      30u             /* 0x1e: extras (u8) UI/HBM ready */
+
+/* Verified libgf_hal.so HalContext::invokeCommand TA command target & cmd_id table */
+#define RW_GF95_TA_TARGET_CORE          1000u           /* 0x3e8 */
+#define RW_GF95_TA_HDR_SIZE             32u             /* 0x20 */
+#define RW_GF95_TA_CMD_AUTHENTICATE     0x01u           /* 56 B (0x38) */
+#define RW_GF95_TA_CMD_ENROLL           0x03u           /* 112 B (0x70), 69 B HAT @ +0x25 */
+#define RW_GF95_TA_CMD_GET_AUTH_ID      0x05u           /* 40 B (0x28) */
+#define RW_GF95_TA_CMD_REMOVE           0x06u           /* 124 B (0x7c) */
+#define RW_GF95_TA_CMD_ENUMERATE        0x07u           /* 116 B (0x74) */
+#define RW_GF95_TA_CMD_GEN_CHALLENGE    0x0eu           /* 40 B (0x28) */
+#define RW_GF95_TA_CMD_REVOKE_CHALLENGE 0x0fu           /* 40 B (0x28) */
+#define RW_GF95_TA_CMD_INVAL_AUTH_ID    0x10u           /* 40 B (0x28) */
+
+#define RW_GF95_TA_LEN_AUTHENTICATE     56u
+#define RW_GF95_TA_LEN_ENROLL           112u
+#define RW_GF95_TA_LEN_CHALLENGE        40u
+#define RW_GF95_TA_LEN_AUTH_ID          40u
+#define RW_GF95_TA_LEN_REMOVE           124u
+#define RW_GF95_TA_LEN_ENUMERATE        116u
+#define RW_GF95_TA_ENROLL_HAT_OFFSET    0x25u           /* verified libgf_hal.so @ 0x3d578 */
+
+/* Verified callback message types (fingerprint.gf95xx.default.so @ 0x4020) */
+#define RW_GF95_MSG_SIZE                528u            /* 0x210 */
+#define RW_GF95_HAT_SIZE                69u             /* 0x45 */
+#define RW_GF95_BIGDATA_SIZE            116u            /* 0x74 */
+#define RW_GF95_MAX_TEMPLATES           5u
+#define RW_GF95_ENROLL_TIMEOUT_S        60u
+
+enum rw_gf95_msg_type {
+	RW_GF95_MSG_ERROR               = 1,
+	RW_GF95_MSG_ACQUIRED            = 2,
+	RW_GF95_MSG_ENROLLING           = 3,
+	RW_GF95_MSG_REMOVED             = 4,
+	RW_GF95_MSG_AUTHENTICATED       = 5,
+	RW_GF95_MSG_ENUMERATED          = 6,
+	RW_GF95_MSG_CHALLENGE_GENERATED = 7,
+	RW_GF95_MSG_CHALLENGE_REVOKED   = 8,
+	RW_GF95_MSG_AUTH_ID_RETRIEVED   = 9,
+	RW_GF95_MSG_AUTH_ID_INVALIDATED = 10,
+	RW_GF95_MSG_BIG_DATA            = 1013,         /* 0x3f5 */
+};
+
+/* Android hw_auth_token_t wire layout (exact 69 bytes packed, big-endian fields per AOSP) */
+typedef struct __attribute__((packed)) rw_gf95_hw_auth_token {
+	uint8_t  version;                               /* must be 0 */
+	uint64_t challenge;                             /* matches active generateChallenge */
+	uint64_t user_id;
+	uint64_t authenticator_id;
+	uint32_t authenticator_type;                    /* big-endian HW_AUTH_PASSWORD=1 / FP=2 */
+	uint64_t timestamp;
+	uint8_t  hmac[32];                              /* HMAC-SHA256 from keymaster64/gatekeeper */
+} rw_gf95_hat_t;
+_Static_assert(sizeof(rw_gf95_hat_t) == RW_GF95_HAT_SIZE, "hw_auth_token_t must be 69 bytes");
+
+/* Verified 32-byte Goodix TA command header (libgf_hal.so HalContext::invokeCommand) */
+struct rw_gf95_ta_cmd_header {
+	uint8_t  reset_flag;                            /* +0x00: cleared before TX, checked on RX */
+	uint8_t  reserved0[3];
+	uint32_t target_id;                             /* +0x04: RW_GF95_TA_TARGET_CORE (1000) */
+	uint32_t cmd_id;                                /* +0x08: RW_GF95_TA_CMD_* */
+	uint32_t result;                                /* +0x0c: gf_error (0 = GF_SUCCESS) */
+	uint8_t  reserved1[16];                         /* +0x10..0x1f */
+};
+_Static_assert(sizeof(struct rw_gf95_ta_cmd_header) == RW_GF95_TA_HDR_SIZE, "TA cmd header must be 32 B");
+
+/* Verified 528-byte callback envelope (fingerprint.gf95xx.default.so @ 0x4020) */
+struct rw_gf95_msg {
+	uint32_t type;                                  /* enum rw_gf95_msg_type */
+	uint32_t reserved0;
+	union {
+		struct {
+			uint32_t fid;
+			uint32_t samples_remaining;
+		} enroll;
+		struct {
+			uint32_t fid;
+			rw_gf95_hat_t hat;
+		} authenticated;
+		struct {
+			uint32_t fids[RW_GF95_MAX_TEMPLATES];
+		} templates;
+		uint64_t value_u64;                     /* challenge / authenticator_id */
+		uint8_t  raw[RW_GF95_MSG_SIZE - 8u];
+	} u;
+};
+_Static_assert(sizeof(struct rw_gf95_msg) == RW_GF95_MSG_SIZE, "gf95xx msg ABI must be 528 B");
+
+/* Phase F2 status codes (negative error codes aligned with rw_bio_status) */
+enum rw_fp_f2_status {
+	RW_FP_F2_OK                     = 0,
+	RW_FP_F2_ERR_INVALID_ARG        = -1,
+	RW_FP_F2_ERR_SEP_REQUIRED       = RW_BIO_ERR_SEP_REQUIRED,      /* -2: hard Apple Pay/SEP block */
+	RW_FP_F2_ERR_TA_UNAVAILABLE     = RW_BIO_ERR_TZ_TA_UNAVAILABLE, /* -3: backend/TA not loaded */
+	RW_FP_F2_ERR_DISABLED           = -10,          /* boot-default OFF until explicitly enabled */
+	RW_FP_F2_ERR_PATH_FORBIDDEN     = -11,          /* rejected Android /data/ or traversal path */
+	RW_FP_F2_ERR_HAT_INVALID        = -12,          /* enroll HAT missing/zero/wrong challenge */
+	RW_FP_F2_ERR_KEYMASTER_REQ      = -13,          /* keymaster64 HMAC provisioning not ready */
+	RW_FP_F2_ERR_TA_FAILED          = -14,          /* TA returned non-zero gf_error */
+	RW_FP_F2_ERR_CAPACITY           = -15,          /* > 5 enrolled templates */
+	RW_FP_F2_ERR_NO_MATCH           = RW_BIO_ERR_NO_MATCH,
+};
+
+enum rw_fp_f2_transport_kind {
+	RW_FP_F2_TRANS_NONE             = 0,            /* boot default */
+	RW_FP_F2_TRANS_SMCINVOKE_QSEE   = 1,            /* /dev/smcinvoke + QSEECOMPAT (SM8750 real) */
+	RW_FP_F2_TRANS_MOCK             = 2,            /* host ASan+UBSan deterministic mock TA */
+};
+
+/*
+ * Pluggable low-level TEE transport ops (QSEECom-over-SMCINVOKE / Mock TA).
+ * Mirrors libgf_hal.so goodix::CaEntry + goodix::Device SPI clock gating + keymaster64 HMAC.
+ */
+struct rw_fp_f2_tee_ops {
+	enum rw_fp_f2_transport_kind kind;
+	int  (*start_ta)(void *ctx, const char *fw_dir, const char *ta_name, uint32_t sbuf_len);
+	int  (*shutdown_ta)(void *ctx);
+	int  (*provision_keymaster_hmac)(void *ctx, const char *km_ta_name);
+	int  (*control_spi_clock)(void *ctx, bool enable);
+	int  (*send_cmd)(void *ctx, void *cmd_buf, uint32_t cmd_len);
+	int  (*set_ui_ready)(void *ctx, uint8_t ready);
+	int  (*finger_press)(void *ctx, bool down);
+};
+
+typedef void (*rw_fp_f2_notify_cb)(void *ctx, const struct rw_gf95_msg *msg);
+
+struct rw_fp_f2_client {
+	bool                        initialized;
+	bool                        enabled;            /* STRICTLY false at boot! */
+	bool                        ta_loaded;
+	bool                        keymaster_hmac_ready;
+	bool                        spi_tz_exclusive;   /* ALWAYS true on NX789J */
+	bool                        auth_down;          /* mirrors fingerprint.gf95xx @ 0xc440 */
+	bool                        auth_to_enroll;     /* mirrors fingerprint.gf95xx @ 0xc444 */
+	bool                        hbm_ui_ready;
+	bool                        finger_down_sent;
+	uint32_t                    active_gid;
+	char                        store_path[128];
+	uint64_t                    active_challenge;
+	uint64_t                    authenticator_id;
+	uint32_t                    last_matched_fid;
+	uint32_t                    last_confidence;
+	bool                        last_match_valid;
+
+	/* Counters for auditability & tests */
+	uint32_t                    sep_denied_count;
+	uint32_t                    cmd_sent_count;
+	uint32_t                    spi_clk_enable_count;
+	uint32_t                    spi_clk_disable_count;
+	uint32_t                    ta_reset_flag_count;
+	uint32_t                    ui_ready_on_count;
+	uint32_t                    ui_ready_off_count;
+	uint32_t                    finger_down_count;
+	uint32_t                    finger_up_count;
+	uint32_t                    bigdata_ignored_count;
+	uint32_t                    enroll_hat_rejected_count;
+
+	const struct rw_fp_f2_tee_ops *tee_ops;
+	void                       *tee_ctx;
+	rw_fp_f2_notify_cb          notify_cb;
+	void                       *notify_ctx;
+};
+
+/* ---- Public Phase F2 client API ---- */
+
+void rw_fp_f2_init(struct rw_fp_f2_client *c, rw_fp_f2_notify_cb cb, void *cb_ctx);
+void rw_fp_f2_attach_tee(struct rw_fp_f2_client *c, const struct rw_fp_f2_tee_ops *ops, void *ctx);
+
+bool rw_fp_f2_validate_store_path(const char *path);
+bool rw_fp_f2_validate_hat(const rw_gf95_hat_t *hat, uint64_t expected_challenge);
+
+int  rw_fp_f2_set_enabled(struct rw_fp_f2_client *c, bool enable, const char *store_path_opt);
+int  rw_fp_f2_generate_challenge(struct rw_fp_f2_client *c, uint64_t *out_challenge);
+int  rw_fp_f2_revoke_challenge(struct rw_fp_f2_client *c, uint64_t challenge);
+int  rw_fp_f2_get_authenticator_id(struct rw_fp_f2_client *c, uint64_t *out_auth_id);
+int  rw_fp_f2_invalidate_authenticator_id(struct rw_fp_f2_client *c, uint64_t *out_new_id);
+int  rw_fp_f2_enumerate(struct rw_fp_f2_client *c, uint32_t out_fids[RW_GF95_MAX_TEMPLATES],
+    uint32_t *out_count);
+int  rw_fp_f2_remove(struct rw_fp_f2_client *c, uint32_t fid);
+
+int  rw_fp_f2_start_enroll(struct rw_fp_f2_client *c, enum rw_bio_purpose purpose,
+    const rw_gf95_hat_t *hat, uint32_t gid);
+int  rw_fp_f2_start_authenticate(struct rw_fp_f2_client *c, enum rw_bio_purpose purpose,
+    uint64_t operation_id, uint32_t gid);
+int  rw_fp_f2_cancel(struct rw_fp_f2_client *c);
+
+/* Exact mirror of fingerprint.gf95xx.default.so sendCustomizedCommand(dev, cmd, extras) */
+int  rw_fp_f2_send_customized_cmd(struct rw_fp_f2_client *c, uint32_t cmd, int32_t extras);
+
+/* Bridge Phase F1 /dev/redwood-fp events (HBM/UFP/timeout) into GF95xx customized commands */
+int  rw_fp_f2_on_fp_event(struct rw_fp_f2_client *c, const struct redwood_fp_event *ev);
+
+/* Inbound TA notification router (handles type=5 AUTHENTICATED + type=1013 BIG_DATA) */
+int  rw_fp_f2_on_ta_notify(struct rw_fp_f2_client *c, const struct rw_gf95_msg *msg);
+
+/* Returns rw_bio_qsee_ops adapter so Phase F2 plugs directly into redwood_bio_hal */
+struct rw_bio_qsee_ops rw_fp_f2_make_qsee_ops(void);
+
+size_t rw_fp_f2_format_status(const struct rw_fp_f2_client *c, char *buf, size_t cap);
+
+#endif /* _USERLAND_REDWOOD_FP_F2_H_ */
