@@ -945,26 +945,47 @@ ipa_dma_free_mapped(struct ipa_dma_mem *m)
 	memset(m, 0, sizeof(*m));
 }
 
+static inline void
+ipa_wcomb_wr32(void *base, uint32_t off, uint32_t val)
+{
+	*(volatile uint32_t *)((uintptr_t)base + (uintptr_t)off) = val;
+}
+
+static inline void
+ipa_wcomb_barrier(void)
+{
+#ifdef HAKIOS_IPA_HOST_TEST
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+#else
+	__asm__ volatile ("dsb sy" ::: "memory");
+#endif
+}
+
+/*
+ * Initialize the SM8750 Q6 peripheral stats TLV header in SMEM item 497.
+ * CRITICAL: On XNU ARM64, SMEM is mapped VM_WIMG_WCOMB (Device-GRE). NEVER call
+ * memset()/memcpy()/dc civac on WCOMB (memset emits DC ZVA -> Alignment Fault EC=0x25)!
+ * Use strictly 4-byte aligned volatile uint32_t stores + dsb sy.
+ */
 static void
 ipa_init_peripheral_stats_hdr(void *va, uint32_t size)
 {
-	if (va == NULL || size < HAKIOS_IPA_Q6_PERIPH_STATS_SIZE) {
+	if (va == NULL || ((uintptr_t)va & 3u) != 0u || size < HAKIOS_IPA_Q6_PERIPH_STATS_SIZE) {
 		return;
 	}
-	uint8_t *p = (uint8_t *)va;
-	memset(p, 0, HAKIOS_IPA_Q6_PERIPH_STATS_SIZE);
-	/* SM8750 peripheral stats TLV header: 20 entries (id 0..19; id 6 has 8B payload, others 4B) */
-	wr_le16(p + 0x04u, 20u);
-	size_t pos = 0x08u;
-	for (uint16_t id = 0u; id < 20u; id++) {
-		uint16_t pay_sz = (id == 6u) ? 8u : 4u;
-		wr_le16(p + pos + 0u, id);
-		wr_le16(p + pos + 2u, pay_sz);
-		pos += 4u + (size_t)pay_sz;
+	for (uint32_t off = 0u; off < HAKIOS_IPA_Q6_PERIPH_STATS_SIZE; off += 4u) {
+		ipa_wcomb_wr32(va, off, 0u);
 	}
-	wr_le16(p + 0xA8u, 0u);
-	wr_le16(p + 0xAAu, 0u);
-	ipa_dma_sync(va, HAKIOS_IPA_Q6_PERIPH_STATS_SIZE, true);
+	/* SM8750 peripheral stats TLV header: 20 entries (id 0..19; id 6 has 8B payload, others 4B) */
+	ipa_wcomb_wr32(va, 0x04u, 20u);
+	uint32_t pos = 0x08u;
+	for (uint32_t id = 0u; id < 20u; id++) {
+		uint32_t pay_sz = (id == 6u) ? 8u : 4u;
+		ipa_wcomb_wr32(va, pos, (id & 0xFFFFu) | ((pay_sz & 0xFFFFu) << 16));
+		pos += 4u + pay_sz;
+	}
+	ipa_wcomb_wr32(va, 0xA8u, 0u);
+	ipa_wcomb_barrier();
 }
 
 static bool
@@ -987,9 +1008,6 @@ ipa_smmu_map_q6_smem(void)
 		}
 	}
 	g_ipa.q6_smem_mapped = true;
-	if (g_ipa.q6_smem_va != NULL) {
-		ipa_init_peripheral_stats_hdr(g_ipa.q6_smem_va, g_ipa.q6_smem_size);
-	}
 	return true;
 }
 
@@ -1739,32 +1757,23 @@ ipa_init_sram_and_canaries(void)
 	/* Program LOCAL_PKT_PROC_CNTXT base to MODEM_PROC_CTX SRAM offset */
 	uint32_t proc_off = g_ipa.sram_baddr + k_sram_regions[SRAM_MODEM_PROC_CTX].offset;
 	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_LOCAL_PKT_PROC_CNTXT, proc_off & 0x3FFFFu);
-
-	/*
-	 * Program IPA v5.5 global Filter/Router stats SRAM base registers (0x0700..0x070C).
-	 * These 4 registers are global/shared across AP and Modem; leaving them at 0 causes
-	 * the first Modem FNR-counted packet (idx 128..195) to write into protected uC/TZ SRAM
-	 * (0x0800+), tripping MPSS IPA_CFG_HW_FATAL_IRQ and TZ access violations.
-	 */
-	uint32_t fnr_base = g_ipa.sram_baddr + k_sram_regions[SRAM_STATS_FILTER_ROUTE].offset;
-	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_STAT_FILTER_IPV4_BASE, fnr_base);
-	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_STAT_FILTER_IPV6_BASE, fnr_base);
-	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_STAT_ROUTER_IPV4_BASE, fnr_base);
-	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_STAT_ROUTER_IPV6_BASE, fnr_base);
-
-	/* Program AP (EE=0) quota/tethering/drop SRAM bases and clear EE=0 stat masks */
-	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_STAT_QUOTA_BASE(0u),
-	    g_ipa.sram_baddr + k_sram_regions[SRAM_STATS_QUOTA_AP].offset);
-	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_STAT_TETHERING_BASE(0u),
-	    g_ipa.sram_baddr + k_sram_regions[SRAM_STATS_TETHERING].offset);
-	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_STAT_DROP_CNT_BASE(0u),
-	    g_ipa.sram_baddr + k_sram_regions[SRAM_STATS_DROP].offset);
-	for (uint32_t k = 0u; k < 2u; k++) {
-		ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_STAT_QUOTA_MASK_EE(0u, k), 0u);
-		ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_STAT_TETHERING_MASK_EE(0u, k), 0u);
-		ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_STAT_DROP_CNT_MASK_EE(0u, k), 0u);
-	}
 	return 0;
+}
+
+static int
+ipa_submit_reg_write(uint32_t reg_off, uint32_t val, uint32_t mask)
+{
+	/* IPA v4.0+/v5.5 REGISTER_WRITE (0x0C): 16B payload, FULL_PIPELINE_CLEAR (2) in opcode[10:9] */
+	uint8_t cmd16[16];
+	uint64_t w0 = (((uint64_t)reg_off >> 5) & 0x7800ULL) |
+	    (((uint64_t)(reg_off & 0xFFFFu)) << 16) |
+	    (((uint64_t)val) << 32);
+	wr_le64(cmd16 + 0u, w0);
+	wr_le32(cmd16 + 8u, mask);
+	wr_le32(cmd16 + 12u, 0u);
+	return ipa_submit_imm_cmd(
+	    (uint16_t)(HAKIOS_IPA_CMD_REGISTER_WRITE | (2u << 9)),
+	    cmd16, sizeof(cmd16));
 }
 
 static int
@@ -1851,6 +1860,38 @@ ipa_init_tables_and_hdr(void)
 	}
 	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_FILT_ROUT_CACHE_FLUSH, (1u << 0) | (1u << 4));
 	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_FILT_ROUT_CACHE_FLUSH, 0u);
+
+	/*
+	 * 4. Program IPA v5.5 global Filter/Router stats SRAM bases (0x0700..0x070C) and AP EE=0
+	 * quota/tethering/drop bases & masks via IPA_IMM_CMD_REGISTER_WRITE (matching stock ipam.ko).
+	 * Leaving 0x0700..0x070C at 0 causes the first Modem FNR-counted packet (idx 128..195) to
+	 * write into protected uC/TZ SRAM (0x0800+), tripping MPSS IPA_CFG_HW_FATAL_IRQ & TZ crash.
+	 */
+	uint32_t fnr_base = g_ipa.sram_baddr + k_sram_regions[SRAM_STATS_FILTER_ROUTE].offset;
+	const struct {
+		uint32_t reg;
+		uint32_t val;
+	} k_stat_writes[13] = {
+		{ HAKIOS_IPA_REG_STAT_FILTER_IPV4_BASE, fnr_base },
+		{ HAKIOS_IPA_REG_STAT_FILTER_IPV6_BASE, fnr_base },
+		{ HAKIOS_IPA_REG_STAT_ROUTER_IPV4_BASE, fnr_base },
+		{ HAKIOS_IPA_REG_STAT_ROUTER_IPV6_BASE, fnr_base },
+		{ HAKIOS_IPA_REG_STAT_QUOTA_BASE(0u),     g_ipa.sram_baddr + k_sram_regions[SRAM_STATS_QUOTA_AP].offset },
+		{ HAKIOS_IPA_REG_STAT_TETHERING_BASE(0u), g_ipa.sram_baddr + k_sram_regions[SRAM_STATS_TETHERING].offset },
+		{ HAKIOS_IPA_REG_STAT_DROP_CNT_BASE(0u),  g_ipa.sram_baddr + k_sram_regions[SRAM_STATS_DROP].offset },
+		{ HAKIOS_IPA_REG_STAT_QUOTA_MASK_EE(0u, 0u),     0u },
+		{ HAKIOS_IPA_REG_STAT_QUOTA_MASK_EE(0u, 1u),     0u },
+		{ HAKIOS_IPA_REG_STAT_TETHERING_MASK_EE(0u, 0u), 0u },
+		{ HAKIOS_IPA_REG_STAT_TETHERING_MASK_EE(0u, 1u), 0u },
+		{ HAKIOS_IPA_REG_STAT_DROP_CNT_MASK_EE(0u, 0u),  0u },
+		{ HAKIOS_IPA_REG_STAT_DROP_CNT_MASK_EE(0u, 1u),  0u },
+	};
+	for (uint32_t i = 0u; i < 13u; i++) {
+		rc = ipa_submit_reg_write(k_stat_writes[i].reg, k_stat_writes[i].val, 0xFFFFFFFFu);
+		if (rc != 0) {
+			return rc;
+		}
+	}
 	return 0;
 }
 
@@ -3789,13 +3830,9 @@ hakios_ipa_hw_start(void)
 	    g_ipa.gsi_num_ch, g_ipa.gsi_num_ev);
 	ipa_log(pbuf);
 
-	/* Phase 1: IPA global configuration + GSI interrupt setup */
+	/* Phase 1: IPA global configuration + GSI interrupt setup (EE=0 registers only; never touch 0x0C000 INTER_EE) */
 	stage = "1_global";
 	ipa_configure_global_regs();
-	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_INTER_EE_CH_IRQ_MSK, 0u);
-	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_INTER_EE_CH_IRQ_CLR, 0xFFFFFFFFu);
-	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_INTER_EE_EV_IRQ_MSK, 0u);
-	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_INTER_EE_EV_IRQ_CLR, 0xFFFFFFFFu);
 	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CNTXT_TYPE_IRQ_MSK, 0u);
 	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_SRC_CH_IRQ_CLR, 0xFFFFFFFFu);
 	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_SRC_EV_IRQ_CLR, 0xFFFFFFFFu);

@@ -257,6 +257,16 @@ emu_process_ch_doorbell(struct hw_emu *e, uint8_t ch_id, uint32_t db_iova)
 				assert(src != NULL && dir == 0u && dsz == 8u && sram_off + 8u <= HAKIOS_IPA_SRAM_SIZE);
 				e->ipa_sram[sram_off >> 2] = rd_le32(src);
 				e->ipa_sram[(sram_off + 4u) >> 2] = rd_le32(src + 4u);
+			} else if (op == HAKIOS_IPA_CMD_REGISTER_WRITE) {
+				/* IPA v4.0+/v5.5 REGISTER_WRITE: FULL_PIPELINE_CLEAR (2) in opcode[10:9] */
+				assert(tre->len_opcode == (HAKIOS_IPA_CMD_REGISTER_WRITE | (2u << 9)));
+				uint64_t w0 = (uint64_t)rd_le32(pay) | ((uint64_t)rd_le32(pay + 4u) << 32);
+				uint32_t reg_off = (uint32_t)(((w0 >> 16) & 0xFFFFu) | ((w0 & 0x7800u) << 5));
+				uint32_t reg_val = (uint32_t)(w0 >> 32);
+				uint32_t reg_msk = rd_le32(pay + 8u);
+				assert(reg_off + 4u <= HAKIOS_IPA_REG_SIZE && (reg_off & 3u) == 0u);
+				uint32_t cur = e->ipa_regs[reg_off >> 2];
+				e->ipa_regs[reg_off >> 2] = (cur & ~reg_msk) | (reg_val & reg_msk);
 			}
 			e->gsi_ch_hw_rp[ch_id] = (uint16_t)((idx + 1u) % tre_count);
 			emu_push_gsi_event(e, ch_id, tre_iova, 0u, HAKIOS_GSI_EVT_CODE_EOT);
@@ -1176,13 +1186,16 @@ test_full_lifecycle_and_data_plane(void)
 	assert(e->ipa_regs[HAKIOS_IPA_REG_STAT_DROP_CNT_BASE(0) >> 2] == (sram_b + 0x3910u));
 	assert(e->ipa_regs[HAKIOS_IPA_REG_ENDP_INIT_HOLB_TMR(HAKIOS_IPA_EP_AP_LAN_RX) >> 2] == 0x011Fu);
 	assert(e->ipa_regs[HAKIOS_IPA_REG_ENDP_INIT_HOLB_EN(HAKIOS_IPA_EP_AP_LAN_RX) >> 2] == 1u);
-	assert(e->imm_cmd_cnt == 5u && st.imm_cmds_ok == 5u && st.imm_cmds_err == 0u);
+	assert(e->imm_cmd_cnt == 18u && st.imm_cmds_ok == 18u && st.imm_cmds_err == 0u);
 	assert(e->imm_cmd_opcodes[0] == HAKIOS_IPA_CMD_HDR_INIT_LOCAL);
 	assert(e->imm_cmd_opcodes[1] == HAKIOS_IPA_CMD_IP_V4_FILTER_INIT);
 	assert(e->imm_cmd_opcodes[2] == HAKIOS_IPA_CMD_IP_V6_FILTER_INIT);
 	assert(e->imm_cmd_opcodes[3] == HAKIOS_IPA_CMD_IP_V4_ROUTING_INIT);
 	assert(e->imm_cmd_opcodes[4] == HAKIOS_IPA_CMD_IP_V6_ROUTING_INIT);
-	printf("  [PASS] Suite C: 25 SM8750 SRAM regions (13 canary pairs, clean TETHERING), FNR bases & 5 immediate commands\n");
+	for (uint32_t i = 5u; i < 18u; i++) {
+		assert(e->imm_cmd_opcodes[i] == HAKIOS_IPA_CMD_REGISTER_WRITE);
+	}
+	printf("  [PASS] Suite C: 25 SM8750 SRAM regions (13 canary pairs, clean TETHERING), 13 REGISTER_WRITE stats & 5 table cmds\n");
 
 	/* ---- Suite D: QMI IPA (svc=49) 4-message handshake (pending=1 path) ---- */
 	/* 1. Modem sends INDICATION_REGISTER_REQ (0x0020) */
