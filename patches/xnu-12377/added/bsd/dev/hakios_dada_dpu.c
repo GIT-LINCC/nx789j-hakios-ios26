@@ -112,7 +112,8 @@ static struct {
 	uint8_t *buffer[BUFFERS];
 	int shown;                      /* the buffer on screen, -1: the boot framebuffer */
 	uint32_t stride, w, h;          /* ... and the picture in it */
-	uint64_t shows, waits_long;
+	uint64_t shows, waits_long, zc_shows;
+	uint32_t zc_claimed;            /* bitmask of BUFFERS slots currently backing live zero-copy IOSurfaces */
 	bool pending;                   /* a flip kicked and not yet seen taken (dadascan_async) */
 	uint32_t saved_vsync, saved_ar;
 	bool tear_modified;
@@ -1322,6 +1323,11 @@ hakios_dada_scanout_buffer(uint32_t bytes)
 	if (hakios_dada_panel_is_shutting_down() || !sc.ready || bytes > sc.buffer_bytes) {
 		return NULL;
 	}
+	int next = sc.shown == 0 ? 1 : 0;
+	/* Never copy-overwrite a splash slot currently backing a live zero-copy IOSurface. */
+	if ((__atomic_load_n(&sc.zc_claimed, __ATOMIC_ACQUIRE) & (1u << (uint32_t)next)) != 0u) {
+		return NULL;
+	}
 	/* the buffer given is the one the flip before last left: the last flip must be taken before it is written again */
 	if (sc.pending) {
 		if (panel_off) {
@@ -1334,7 +1340,170 @@ hakios_dada_scanout_buffer(uint32_t bytes)
 		}
 		sc.pending = false;
 	}
-	return sc.buffer[sc.shown == 0 ? 1 : 0];
+	return sc.buffer[next];
+}
+
+/*
+ * Opt-in SM8750 DPU Zero-Copy Scanout (boot-arg dadascan_zc=1, default 0 until silicon probe passes):
+ * backboardd's two full-screen BGRA swapchain surfaces are backed directly by sc.buffer_pa[0..1] inside
+ * DT splash_region (0xfc800000..0xff300000) so the GPU renders straight into DPU scanout memory with
+ * ZERO CPU copy and ZERO D-cache clean/invalidate.
+ */
+static TUNABLE(uint32_t, scan_async, "dadascan_async", 1);
+static TUNABLE(uint32_t, scan_zc_cfg, "dadascan_zc", 0);
+
+static inline bool
+dada_dpu_zc_geom_ok(uint32_t width, uint32_t height, uint32_t panel_w, uint32_t panel_h,
+    uint32_t mapped_bytes, uint32_t buffer_bytes)
+{
+	if (panel_w == 0u || panel_h == 0u || buffer_bytes == 0u) {
+		return false;
+	}
+	if (width < panel_w || width > panel_w + 64u) {
+		return false;
+	}
+	if (height + 64u < panel_h || height > panel_h + 64u) {
+		return false;
+	}
+	return mapped_bytes != 0u && mapped_bytes <= buffer_bytes;
+}
+
+bool hakios_dada_scanout_zc_eligible(uint32_t width, uint32_t height, uint32_t mapped_bytes);
+bool
+hakios_dada_scanout_zc_eligible(uint32_t width, uint32_t height, uint32_t mapped_bytes)
+{
+	extern bool hakios_dada_gpu_splash_zc_ready(void) __attribute__((weak));
+
+	if (scan_zc_cfg == 0u || !sc.ready) {
+		return false;
+	}
+	if (hakios_dada_gpu_splash_zc_ready == NULL || !hakios_dada_gpu_splash_zc_ready()) {
+		return false;
+	}
+	return dada_dpu_zc_geom_ok(width, height, sc.panel_w, sc.panel_h, mapped_bytes, sc.buffer_bytes);
+}
+
+int hakios_dada_scanout_claim_slot(uint32_t mapped_bytes, uint64_t *pa_out, uint8_t **kva_out, uint32_t *cap_out);
+int
+hakios_dada_scanout_claim_slot(uint32_t mapped_bytes, uint64_t *pa_out, uint8_t **kva_out, uint32_t *cap_out)
+{
+	if (scan_zc_cfg == 0u || !sc.ready || mapped_bytes == 0u || mapped_bytes > sc.buffer_bytes) {
+		return -1;
+	}
+	uint32_t cur = __atomic_load_n(&sc.zc_claimed, __ATOMIC_RELAXED);
+	for (;;) {
+		int found = -1;
+		for (int i = 0; i < BUFFERS; i++) {
+			if ((cur & (1u << (uint32_t)i)) == 0u) {
+				found = i;
+				break;
+			}
+		}
+		if (found < 0) {
+			return -1;
+		}
+		uint32_t next = cur | (1u << (uint32_t)found);
+		if (__atomic_compare_exchange_n(&sc.zc_claimed, &cur, next, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+			if (pa_out != NULL) {
+				*pa_out = (uint64_t)sc.buffer_pa[found];
+			}
+			if (kva_out != NULL) {
+				*kva_out = sc.buffer[found];
+			}
+			if (cap_out != NULL) {
+				*cap_out = sc.buffer_bytes;
+			}
+			return found;
+		}
+	}
+}
+
+void hakios_dada_scanout_release_slot(int slot);
+void
+hakios_dada_scanout_release_slot(int slot)
+{
+	if (slot < 0 || slot >= BUFFERS) {
+		return;
+	}
+	__atomic_fetch_and(&sc.zc_claimed, ~(1u << (uint32_t)slot), __ATOMIC_RELEASE);
+}
+
+bool hakios_dada_scanout_wait_latch(uint32_t limit_us);
+bool
+hakios_dada_scanout_wait_latch(uint32_t limit_us)
+{
+	if (!sc.ready) {
+		return true;
+	}
+	if (!sc.pending) {
+		return true;
+	}
+	if (panel_off) {
+		return false;
+	}
+	if (flush_taken(limit_us)) {
+		sc.pending = false;
+		return true;
+	}
+	return false;
+}
+
+bool hakios_dada_scanout_present_slot(int slot, uint32_t stride, uint32_t w, uint32_t h);
+bool
+hakios_dada_scanout_present_slot(int slot, uint32_t stride, uint32_t w, uint32_t h)
+{
+	int32_t cx = ((int32_t)w - (int32_t)sc.panel_w) / 2;
+	uint32_t sy = h > sc.panel_h ? (h - sc.panel_h) / 2 : 0, rows = MIN(h, sc.panel_h);
+	uint32_t dy = h < sc.panel_h ? (sc.panel_h - h) / 2 : 0;
+
+	if (hakios_dada_panel_is_shutting_down() || !sc.ready || slot < 0 || slot >= BUFFERS || cx < 0) {
+		return false;
+	}
+	if (sc.pending) {
+		if (panel_off || !flush_taken(20000)) {
+			sc.waits_long++;
+			return false;
+		}
+		sc.pending = false;
+	} else if (!flush_taken(20000)) {
+		return false;
+	}
+	__builtin_arm_dsb(0xf);
+	for (unsigned p = 0; p < PIPES; p++) {
+		vm_offset_t b = sc.mdss + MDP + sspp[p].base;
+		uint32_t sx, sw, ox, oy;
+
+		if (!(sc.pipes & (1u << p))) {
+			continue;
+		}
+		sx = (sc.saved[p][1] & 0xffff) + (uint32_t)cx;
+		sw = sc.saved[p][0] & 0xffff;
+		ox = sc.saved[p][3] & 0xffff;
+		oy = (sc.saved[p][3] >> 16) + dy;
+		wr(b + SSPP_SRC0_ADDR, sc.buffer_pa[slot]);
+		wr(b + SSPP_YSTRIDE0, stride & 0xffff);
+		wr(b + SSPP_SRC_SIZE, rows << 16 | sw);
+		wr(b + SSPP_SRC_XY, sy << 16 | sx);
+		wr(b + SSPP_OUT_SIZE, rows << 16 | sw);
+		wr(b + SSPP_OUT_XY, oy << 16 | ox);
+	}
+	kick();
+	sc.stride = stride;
+	sc.w = w;
+	sc.h = h;
+	sc.on_panel = false;
+	__atomic_store_n(&sc.shown, slot, __ATOMIC_RELEASE);
+	sc.shows++;
+	sc.zc_shows++;
+	if (scan_async) {
+		sc.pending = true;
+	} else if (!flush_taken(40000)) {
+		sc.waits_long++;
+	}
+	if (sc.shows % 1024 == 1) {
+		say("%llu frames flipped (%llu zero-copy, %llu not taken within 40 ms)\n", sc.shows, sc.zc_shows, sc.waits_long);
+	}
+	return true;
 }
 
 /*
@@ -1342,7 +1511,6 @@ hakios_dada_scanout_buffer(uint32_t bytes)
  * pipe keeps its place on the panel and reads the same columns of the picture, which is centred on the panel unscaled.
  * Returns once the frame is taken (the buffer before is no longer read); false if it was not within 40 ms.
  */
-static TUNABLE(uint32_t, scan_async, "dadascan_async", 1);
 bool hakios_dada_scanout_show(uint32_t stride, uint32_t w, uint32_t h);
 bool
 hakios_dada_scanout_show(uint32_t stride, uint32_t w, uint32_t h)

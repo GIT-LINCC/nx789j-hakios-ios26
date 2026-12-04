@@ -32,6 +32,11 @@
 #include "MiniIOSurface.h"
 
 extern "C" void redwood_tl(const char * format, ...) __printflike(1, 2);
+extern "C" {
+bool hakios_dada_scanout_zc_eligible(uint32_t width, uint32_t height, uint32_t mapped_bytes);
+int  hakios_dada_scanout_claim_slot(uint32_t mapped_bytes, uint64_t * pa_out, uint8_t ** kva_out, uint32_t * cap_out);
+void hakios_dada_scanout_release_slot(int slot);
+}
 /* hakios: once user space owns the console the kernel's IOLog reaches no log we can read: say it in the loader's */
 #define IOLog(...) redwood_tl(__VA_ARGS__)
 
@@ -207,7 +212,8 @@ surfaceMemoryWriteBack(const void * from, vm_size_t bytes)
 void
 MiniIOSurfaceFlushPixels(MiniIOSurface * surface)
 {
-	if (surface != NULL && surface->client == NULL && surface->kpixels != NULL && surface->info.allocSize != 0) {
+	if (surface != NULL && surface->client == NULL && surface->splashMem == NULL && surface->kpixels != NULL &&
+	    surface->info.allocSize != 0) {
 		surfaceMemoryWriteBack(surface->kpixels, surface->info.allocSize);
 	}
 }
@@ -367,6 +373,14 @@ MiniIOSurface::free(void)
 	OSSafeReleaseNULL(values);
 	OSSafeReleaseNULL(snapshot);
 	OSSafeReleaseNULL(clientMap);
+	if (splashMem != NULL) {
+		splashMem->release();
+		splashMem = NULL;
+	}
+	if (splashSlot >= 0) {
+		hakios_dada_scanout_release_slot(splashSlot);
+		splashSlot = -1;
+	}
 	if (client != NULL) {
 		client->complete();
 		client->release();
@@ -751,8 +765,46 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		alloc = dictNumber(props, "IOSurfaceAllocSize", (uint32_t) needed);
 	}
 
-	s->memory = surfaceMemory((vm_size_t) PAGE_SIZE + (wrapped ? 0 : alloc));
+	/*
+	 * Opt-in SM8750 DPU zero-copy scanout (dadascan_zc=1): back backboardd's full-screen single-plane
+	 * BGRA swapchain surfaces directly by DT splash_region physical buffers (Write-Combined) so GPU
+	 * renders directly into DPU scanout memory with zero CPU copy and zero D-cache flush.
+	 */
+	bool useSplashZc = false;
+	uint64_t splashPa = 0;
+	uint8_t * splashKva = NULL;
+	uint32_t splashCap = 0;
+	int splashSlot = -1;
+	if (wrapped == NULL && planeCount == 0 && bpe == 4 && format == FOURCC('B', 'G', 'R', 'A') && offset == 0) {
+		char zcProc[32] = "";
+		uint64_t gpuMapped64 = round_page_64((uint64_t) alloc + 4ull * (uint64_t) bpr) + PAGE_SIZE;
+
+		proc_selfname(zcProc, sizeof(zcProc));
+		if (strcmp(zcProc, "backboardd") == 0 && gpuMapped64 <= 0xffffffffull &&
+		    hakios_dada_scanout_zc_eligible(width, height, (uint32_t) gpuMapped64)) {
+			splashSlot = hakios_dada_scanout_claim_slot((uint32_t) gpuMapped64, &splashPa, &splashKva, &splashCap);
+			if (splashSlot >= 0) {
+				s->splashMem = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress) splashPa, alloc,
+				    kIODirectionInOut);
+				if (s->splashMem != NULL) {
+					useSplashZc = true;
+				} else {
+					hakios_dada_scanout_release_slot(splashSlot);
+					splashSlot = -1;
+				}
+			}
+		}
+	}
+
+	s->memory = surfaceMemory((vm_size_t) PAGE_SIZE + ((wrapped != NULL || useSplashZc) ? 0 : alloc));
 	if (s->memory == NULL) {
+		if (s->splashMem != NULL) {
+			s->splashMem->release();
+			s->splashMem = NULL;
+		}
+		if (splashSlot >= 0) {
+			hakios_dada_scanout_release_slot(splashSlot);
+		}
 		IOLog("MiniIOSurface: no memory for %u bytes (%u surfaces, %llu MB in use)\n", alloc, gSurfaceCount,
 		    gSurfaceBytes >> 20);
 		s->release();
@@ -761,7 +813,16 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	}
 	s->kbase = (uint8_t *) s->memory->getBytesNoCopy();
 	s->values = OSDictionary::withCapacity(4);
-	s->kpixels = s->kbase + PAGE_SIZE;
+	if (useSplashZc) {
+		s->splashPa = splashPa;
+		s->splashBytes = splashCap;
+		s->splashSlot = splashSlot;
+		s->kpixels = splashKva;
+		bzero(splashKva, alloc);
+		__asm__ volatile ("dsb sy" ::: "memory");
+	} else {
+		s->kpixels = s->kbase + PAGE_SIZE;
+	}
 	if (wrapped != NULL) {
 		s->clientTask = current_task();
 		s->clientAddress = wrapped->unsigned64BitValue();
@@ -856,6 +917,10 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		}
 	}
 	IOLockUnlock(gSurfaceLock);
+	if (useSplashZc) {
+		IOLog("MiniIOSurface: surface %u backed by DPU splash slot %d (pa=%#llx, %u B, zero-copy)\n",
+		    sid, splashSlot, splashPa, alloc);
+	}
 
 	if (gSurfaceKeepB3a8 != 0) {
 		static uint32_t specLogged;
@@ -1281,13 +1346,23 @@ IOSurfaceRootUserClient::addRef(MiniIOSurface * surface)
 		IOLog("MiniIOSurface: cannot map surface %u (%u bytes) into the client\n", surface->sid, surface->info.allocSize);
 		return NULL;
 	}
+	IOMemoryMap * pixelMap = NULL;
+	if (surface->splashMem != NULL) {
+		pixelMap = surface->splashMem->createMappingInTask(fTask, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
+		if (pixelMap == NULL) {
+			map->release();
+			IOLog("MiniIOSurface: cannot map zero-copy splash surface %u (%u bytes) into the client\n",
+			    surface->sid, surface->info.allocSize);
+			return NULL;
+		}
+	} else if (surface->client != NULL && surface->clientTask != fTask) {
+		pixelMap = surface->client->createMappingInTask(fTask, 0, kIOMapAnywhere);
+	}
 	ref = &fRefs[fRefCount++];
 	bzero(ref, sizeof(*ref));
 	ref->surface = surface;
 	ref->map = map;
-	if (surface->client != NULL && surface->clientTask != fTask) {
-		ref->pixelMap = surface->client->createMappingInTask(fTask, 0, kIOMapAnywhere);
-	}
+	ref->pixelMap = pixelMap;
 	surfaceHold(surface);
 	return ref;
 }
@@ -1353,7 +1428,7 @@ IOSurfaceRootUserClient::returnSurface26(struct minisurf_client_ref * ref, bool 
 		return kIOReturnBadArgument;
 	}
 	bzero(r, size);
-	put64(r, 0x00, known ? ~0ULL : s->client == NULL ? address + PAGE_SIZE :
+	put64(r, 0x00, known ? ~0ULL : s->splashMem != NULL ? ref->pixelMap->getAddress() : s->client == NULL ? address + PAGE_SIZE :
 	    ref->pixelMap != NULL ? ref->pixelMap->getAddress() : s->clientAddress);
 	put64(r, 0x08, address);
 	put64(r, 0x10, address + MINISURF_AUX_OFFSET);
@@ -1401,7 +1476,7 @@ IOSurfaceRootUserClient::returnSurface(struct minisurf_client_ref * ref, bool kn
 	memcpy(r + 1, s->planes, size - sizeof(*r));
 	r->shared = address;
 	r->aux = address + MINISURF_AUX_OFFSET;
-	r->base = known ? ~0ULL : s->client == NULL ? address + PAGE_SIZE :
+	r->base = known ? ~0ULL : s->splashMem != NULL ? ref->pixelMap->getAddress() : s->client == NULL ? address + PAGE_SIZE :
 	    ref->pixelMap != NULL ? ref->pixelMap->getAddress() : s->clientAddress;
 	args->structureOutputSize = size;
 	return kIOReturnSuccess;

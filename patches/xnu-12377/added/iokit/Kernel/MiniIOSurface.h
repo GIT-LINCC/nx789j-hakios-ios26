@@ -137,10 +137,16 @@ public:
 	uint32_t                        useCount[2];
 	uint32_t                        purgeable;
 	bool                            traced;         /* made by a program of boot-arg surftrace_of: its ports are said too */
+	/* Opt-in DPU splash_region zero-copy scanout backing (boot-arg dadascan_zc=1): splashSlot >= 0. */
+	IOMemoryDescriptor *            splashMem;
+	uint64_t                        splashPa;
+	uint32_t                        splashBytes;
+	int32_t                         splashSlot;
 
 	virtual bool
 	init(void) APPLE_KEXT_OVERRIDE
 	{
+		splashSlot = -1;
 		return OSObject::init();
 	}
 	virtual void free(void) APPLE_KEXT_OVERRIDE;

@@ -39,6 +39,7 @@ extern void redwood_tl(const char *format, ...) __printflike(1, 2);
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 extern uint64_t kvtophys(vm_offset_t va);
+extern boolean_t pmap_valid_address(uint64_t pa);
 extern const uint8_t *redwood_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
 extern kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void *parameter, integer_t priority,
     thread_t *new_thread);
@@ -1050,7 +1051,9 @@ static TUNABLE(uint32_t, gpu_hwcg_on, "dadagpu_hwcg", 1);
 static TUNABLE(uint32_t, gpu_ifpc_on, "dadagpu_ifpc", 1);
 static TUNABLE(uint32_t, gpu_active_floor_cfg, "dadagpu_active_floor", 7);     /* idx 7 = 607 MHz / bus 6 during >=1.5ms bursts; 0=off */
 static TUNABLE(uint32_t, gpu_active_hold_ms, "dadagpu_active_hold_ms", 400);   /* hold window (ms) after slow GPU submit */
-static bool gpu_ifpc_ready, gpu_slumbering, gpu_idle_bw;
+static TUNABLE(uint32_t, gpu_active_hot_dc, "dadagpu_floor_hot_dc", 810);      /* thermal cutoff in 0.1 C (default 81.0 C < dadahot 85 C) */
+static TUNABLE(uint32_t, gpu_splash_zc_cfg, "dadascan_zc", 0);                 /* opt-in zero-copy DPU splash scanout probe (0=off until verified) */
+static bool gpu_ifpc_ready, gpu_slumbering, gpu_idle_bw, gpu_splash_zc_ok;
 static uint32_t gpu_cur_speed = 1;
 static uint32_t gpu_min_idx, gpu_max_idx, gpu_lock_idx, gpu_boot_cap_idx;
 static uint32_t gpu_last_requested_speed = 9;
@@ -3760,6 +3763,62 @@ hakios_dada_gpu_init(void)
 				dada_gpu_report("the first submission");
 			}
 		}
+		if (gpu_splash_zc_cfg != 0) {
+			/*
+			 * Boot-time 1-word non-destructive silicon self-test for SM8750 DPU Zero-Copy Scanout:
+			 * probe the last 4 KiB page of the 4 MiB spare tail inside DT splash_region (0xfc800000..0xff300000).
+			 * core_space has HUPCF=1 (serve after fault), so a QHEE rejection cannot stall the GPU.
+			 */
+			const uint64_t probe_pa = 0xff2ff000ULL;
+			const uint32_t sentinel_pre = 0xdeadbeefu;
+			const uint32_t sentinel_ok = 0x5a0c0de9u;
+			vm_offset_t probe_va = 0;
+			uint64_t probe_iova = 0;
+
+			if (!pmap_valid_address(probe_pa)) {
+				probe_va = ml_io_map_wcomb(probe_pa, 4096);
+				probe_iova = dada_gpu_address(4096);
+			}
+			if (probe_va != 0 && probe_iova != 0 && dada_gpu_map_range(probe_iova, probe_pa, 4096, false)) {
+				uint32_t context = smmu_context(&core_space);
+				volatile uint32_t *target = (volatile uint32_t *)probe_va;
+				volatile uint32_t *ib = (volatile uint32_t *)(core_scratch.memory + 0x2040);
+				uint64_t ib_iova = CORE_SCRATCH_ADDRESS + 0x2040;
+				uint32_t words = 4, f;
+
+				dada_gpu_tlb_flush();
+				wr(smmu + context + SMMU_CB_FSR, SMMU_FSR_ALL);
+				*target = sentinel_pre;
+				__asm__ volatile ("dsb sy" ::: "memory");
+				ib[0] = 7u << 28 | 3 | odd_parity(3) << 15 | CP_MEM_WRITE << 16 | odd_parity(CP_MEM_WRITE) << 23;
+				ib[1] = (uint32_t)probe_iova;
+				ib[2] = (uint32_t)(probe_iova >> 32);
+				ib[3] = sentinel_ok;
+				to_memory(core_scratch.memory + 0x2040, 64);
+				f = dada_gpu_submit(&ib_iova, &words, 1);
+				for (int i = 0; i < 2000 && !dada_gpu_done(f); i++) {
+					sleep_us(100);
+				}
+				__asm__ volatile ("dsb sy" ::: "memory");
+				bool done = dada_gpu_done(f);
+				bool faulted = space_faulted(&core_space);
+				uint32_t got = *target;
+				if (faulted) {
+					wr(smmu + context + SMMU_CB_FSR, SMMU_FSR_ALL);
+				}
+				dada_gpu_unmap(probe_iova, 4096);
+				dada_gpu_address_free(probe_iova, 4096);
+				gpu_splash_zc_ok = done && !faulted && got == sentinel_ok;
+				say("splash_zc probe %s (pa=%#llx done=%d fault=%d word=%08x)\n",
+				    gpu_splash_zc_ok ? "PASS" : "FAIL -> copy scanout fallback",
+				    probe_pa, done ? 1 : 0, faulted ? 1 : 0, got);
+			} else {
+				if (probe_iova != 0) {
+					dada_gpu_address_free(probe_iova, 4096);
+				}
+				say("splash_zc probe SKIP (pa=%#llx va=%#lx iova=%#llx)\n", probe_pa, probe_va, probe_iova);
+			}
+		}
 		say("THE GPU STAYS ON for the system to draw with: the service RedwoodGPU\n");
 		RedwoodGPUStart();
 		say("done\n");
@@ -3892,9 +3951,45 @@ gpu_send_vote(uint32_t freq_idx, uint32_t bw_idx)
 	return ok;
 }
 
-/* Pure-integer dynamic active-render GPU floor (host-testable, FP_ARITH=0):
+/* Pure-integer dynamic active-render GPU floor with tunable thermal cutoff (host-testable, FP_ARITH=0):
  * holds >=607 MHz (bus 6) for >=1.5 ms bursts and >=734 MHz (bus 8 + ACV) for >=3.0 ms bursts
- * while bright-screen & cool (<73 C); drops to 0 on idle, dark screen, or thermal approach. */
+ * while bright-screen & below hot_dc (default 81.0 C, clamped 60.0..84.0 C, safely below dadahot=85.0 C). */
+static inline uint32_t
+dada_gpu_active_floor_index_hot(uint32_t active_floor_cfg, bool panel_dark_or_idle, int32_t soc_temp_dc,
+    int32_t hot_dc, uint64_t now_ns, uint64_t last_mid_ns, uint64_t last_heavy_ns, uint32_t hold_ms,
+    uint32_t boot_cap_idx, uint32_t speed_count)
+{
+	if (active_floor_cfg == 0u || panel_dark_or_idle || speed_count <= 1u) {
+		return 0u;
+	}
+	int32_t cutoff = hot_dc < 600 ? 600 : (hot_dc > 840 ? 840 : hot_dc);
+	if (soc_temp_dc >= cutoff) {
+		return 0u;
+	}
+	uint32_t clamped_hold = hold_ms < 50u ? 50u : (hold_ms > 2000u ? 2000u : hold_ms);
+	uint64_t hold_ns = (uint64_t)clamped_hold * 1000000ull;
+	uint32_t top = speed_count - 1u;
+	if (boot_cap_idx >= 1u && boot_cap_idx < top) {
+		top = boot_cap_idx;
+	}
+	uint32_t floor = active_floor_cfg < top ? active_floor_cfg : top;
+	if (last_heavy_ns != 0u && now_ns >= last_heavy_ns && (now_ns - last_heavy_ns) < hold_ns) {
+		uint32_t heavy = floor + 2u;
+		if (heavy < 9u) {
+			heavy = 9u;
+		}
+		if (heavy > 10u) {
+			heavy = 10u;
+		}
+		return heavy < top ? heavy : top;
+	}
+	if (last_mid_ns != 0u && now_ns >= last_mid_ns && (now_ns - last_mid_ns) < hold_ns) {
+		return floor;
+	}
+	return 0u;
+}
+
+/* Legacy 9-argument entry preserved verbatim for G8 host regression suite compatibility (73.0 C cutoff). */
 static inline uint32_t
 dada_gpu_active_floor_index(uint32_t active_floor_cfg, bool panel_dark_or_idle, int32_t soc_temp_dc,
     uint64_t now_ns, uint64_t last_mid_ns, uint64_t last_heavy_ns, uint32_t hold_ms,
@@ -3929,6 +4024,13 @@ dada_gpu_active_floor_index(uint32_t active_floor_cfg, bool panel_dark_or_idle, 
 	return 0u;
 }
 
+bool hakios_dada_gpu_splash_zc_ready(void);
+bool
+hakios_dada_gpu_splash_zc_ready(void)
+{
+	return kept && gpu_splash_zc_ok;
+}
+
 static uint32_t
 gpu_current_active_floor(void)
 {
@@ -3940,7 +4042,8 @@ gpu_current_active_floor(void)
 	uint64_t now_ns = 0;
 
 	absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
-	return dada_gpu_active_floor_index(gpu_active_floor_cfg, dark_or_idle, temp_dc, now_ns,
+	return dada_gpu_active_floor_index_hot(gpu_active_floor_cfg, dark_or_idle, temp_dc,
+	    (int32_t)gpu_active_hot_dc, now_ns,
 	    __atomic_load_n(&gpu_last_mid_ns, __ATOMIC_ACQUIRE),
 	    __atomic_load_n(&gpu_last_heavy_ns, __ATOMIC_ACQUIRE),
 	    gpu_active_hold_ms, gpu_boot_cap_idx, GPU_SPEEDS);
@@ -4083,7 +4186,7 @@ sysctl_nx789j_gpu_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	int len = snprintf(buf, sizeof(buf),
 	    "ready=%u cur_mhz=%u idx=%u/%u max_mhz=%u bus=%u bus_kbps=%u busy_us=%llu "
 	    "submits_r0=%llu submits_r1=%llu preempts=%llu scratch_nc=%u ring_flushes=%llu "
-	    "min_mhz=%u max_cap_mhz=%u lock_mhz=%u slumber=%u idle_bw=%u",
+	    "min_mhz=%u max_cap_mhz=%u lock_mhz=%u slumber=%u idle_bw=%u floor_hot_dc=%u splash_zc=%u",
 	    kept ? 1u : 0u, gpu_speed_mhz_at(idx), idx, GPU_SPEEDS > 0 ? GPU_SPEEDS - 1u : 0u,
 	    GPU_SPEEDS > 1 ? gpu_speeds[GPU_SPEEDS - 1u].hz / 1000000u : 0u,
 	    bus, bus_kbps, (unsigned long long)hakios_dada_gpu_busy_us(),
@@ -4091,7 +4194,7 @@ sysctl_nx789j_gpu_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	    (unsigned long long)gpu_total_preempts, core_scratch_nc != 0 ? 1u : 0u,
 	    (unsigned long long)ring_partial_flushes,
 	    gpu_speed_mhz_at(gpu_min_idx), gpu_speed_mhz_at(gpu_max_idx), gpu_speed_mhz_at(gpu_lock_idx),
-	    gpu_slumbering ? 1u : 0u, gpu_idle_bw ? 1u : 0u);
+	    gpu_slumbering ? 1u : 0u, gpu_idle_bw ? 1u : 0u, gpu_active_hot_dc, gpu_splash_zc_ok ? 1u : 0u);
 
 	if (len < 0) {
 		return EINVAL;

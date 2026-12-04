@@ -1,0 +1,113 @@
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+index 59942c7..e6ee18c 100644
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -928,18 +928,30 @@ vk_darwin_sync_wait_many(struct vk_device *_device, uint32_t wait_count,
+       return VK_SUCCESS;
+ 
+    if (wait_flags & VK_SYNC_WAIT_ANY) {
+-      /* Poll every sync in turn until one is done or the deadline passes. */
++      /* G9-T1b: Poll each sync once (no duplicate dw_wait_fence call) with
++       * progressive 50 -> 100 -> 200 us backoff bounded by abs_timeout_ns. */
++      uint32_t attempt = 0u;
+       for (;;) {
+          for (uint32_t i = 0; i < wait_count; i++) {
+             struct vk_darwin_sync *s = container_of(waits[i].sync, struct vk_darwin_sync, vk);
+-            if (darwin_sync_wait(device, s, 0) == VK_SUCCESS ||
+-                (s->state == DARWIN_SYNC_FENCE &&
+-                 dw_wait_fence_locked_free(device, s->fence, 0) == VK_SUCCESS))
+-               return VK_SUCCESS;
++            VkResult res = darwin_sync_wait(device, s, 0);
++            if (res != VK_TIMEOUT)
++               return res;
+          }
+-         if (abs_timeout_ns != UINT64_MAX && os_time_get_nano() >= abs_timeout_ns)
++         uint64_t now = os_time_get_nano();
++         if (abs_timeout_ns != UINT64_MAX && now >= abs_timeout_ns)
+             return VK_TIMEOUT;
+-         usleep(200);
++         uint64_t sleep_us = attempt < 2u ? 50u : (attempt < 6u ? 100u : 200u);
++         if (attempt < 16u)
++            attempt++;
++         if (abs_timeout_ns != UINT64_MAX) {
++            uint64_t rem_us = (abs_timeout_ns - now) / 1000u;
++            if (rem_us == 0u)
++               return VK_TIMEOUT;
++            if (sleep_us > rem_us)
++               sleep_us = rem_us;
++         }
++         usleep((useconds_t)sleep_us);
+       }
+    }
+ 
+diff --git a/src/vulkan/runtime/vk_sync.c b/src/vulkan/runtime/vk_sync.c
+index e5eb134..4df76be 100644
+--- a/src/vulkan/runtime/vk_sync.c
++++ b/src/vulkan/runtime/vk_sync.c
+@@ -391,6 +391,25 @@ can_wait_many(struct vk_device *device,
+    return true;
+ }
+ 
++/* G9-T1a: Bounded progressive backoff (us) for WAIT_ANY multi-sync fallback
++ * (e.g. timeline semaphores without native wait_many), eliminating 76k+/s
++ * zero-sleep kMsmWaitFence(timeout=0) busy-spin storms while keeping
++ * sub-100 us average wakeup latency during active 120 Hz frames.
++ */
++static inline uint64_t
++vk_sync_wait_any_backoff_us(uint32_t attempt)
++{
++   if (attempt < 2u)
++      return 0u;
++   if (attempt < 6u)
++      return 50u;
++   if (attempt < 14u)
++      return 100u;
++   if (attempt < 46u)
++      return 200u;
++   return 500u;
++}
++
+ static VkResult
+ __vk_sync_wait_many(struct vk_device *device,
+                     uint32_t wait_count,
+@@ -410,10 +429,12 @@ __vk_sync_wait_many(struct vk_device *device,
+       return waits[0].sync->type->wait_many(device, wait_count, waits,
+                                             wait_flags, abs_timeout_ns);
+    } else if (wait_flags & VK_SYNC_WAIT_ANY) {
+-      /* If we have multiple syncs and they don't support wait_any or they're
+-       * not all the same type, there's nothing better we can do than spin.
++      /* Multiple syncs without native wait_any (e.g. software timeline
++       * semaphores): poll with bounded progressive sleep instead of
++       * spinning 100% CPU at USER_INTERACTIVE QoS.
+        */
+-      do {
++      uint32_t attempt = 0u;
++      for (;;) {
+          for (uint32_t i = 0; i < wait_count; i++) {
+             VkResult result = __vk_sync_wait(device, waits[i].sync,
+                                              waits[i].wait_value,
+@@ -422,9 +443,21 @@ __vk_sync_wait_many(struct vk_device *device,
+             if (result != VK_TIMEOUT)
+                return result;
+          }
+-      } while (os_time_get_nano() < abs_timeout_ns);
+-
+-      return VK_TIMEOUT;
++         uint64_t now = os_time_get_nano();
++         if (now >= abs_timeout_ns)
++            return VK_TIMEOUT;
++         uint64_t sleep_us = vk_sync_wait_any_backoff_us(attempt);
++         if (attempt < 64u)
++            attempt++;
++         if (sleep_us > 0u) {
++            uint64_t rem_us = (abs_timeout_ns - now) / 1000u;
++            if (rem_us == 0u)
++               return VK_TIMEOUT;
++            if (sleep_us > rem_us)
++               sleep_us = rem_us;
++            os_time_sleep((int64_t)sleep_us);
++         }
++      }
+    } else {
+       for (uint32_t i = 0; i < wait_count; i++) {
+          VkResult result = __vk_sync_wait(device, waits[i].sync,

@@ -48,6 +48,8 @@ int hakios_dada_scanout_init(uint64_t fb, uint32_t panel_w, uint32_t panel_h, ui
 uint8_t * hakios_dada_scanout_buffer(uint32_t bytes);
 bool hakios_dada_scanout_pending(void);
 bool hakios_dada_scanout_show(uint32_t stride, uint32_t w, uint32_t h);
+bool hakios_dada_scanout_present_slot(int slot, uint32_t stride, uint32_t w, uint32_t h);
+bool hakios_dada_scanout_wait_latch(uint32_t limit_us);
 void hakios_dada_scanout_panel(void);
 void hakios_dada_scanout_end(uint8_t * fb, uint32_t row_bytes);
 bool hakios_dada_scanout_active(const volatile uint8_t ** pixels, uint32_t * width, uint32_t * height, uint32_t * stride);
@@ -367,8 +369,10 @@ public:
 	 * buffer of the display controller's, which then shows it -- no scaling here, and the panel's memory untouched.
 	 */
 	bool            fScan;
-	uint32_t        fScanShown, fScanCopied;
+	uint32_t        fScanShown, fScanCopied, fScanZcShown;
 	uint64_t        fScanCopying;
+	MiniIOSurface * fScanLiveSurface;       /* splash-backed zero-copy surface currently scanned out by DPU */
+	void releaseScanLiveSurface(void);
 	int scanout(MiniIOSurface * s, const int32_t * src, const int32_t * dst);
 };
 
@@ -1322,6 +1326,18 @@ scanoutCopyOnlySlice(const uint8_t * src, uint8_t * dst, uint32_t totalBytes, un
 	fbScanoutStreamCopy(dst + off0, src + off0, off1 - off0);
 }
 
+void
+IOMobileFramebuffer::releaseScanLiveSurface(void)
+{
+	if (fScanLiveSurface != NULL) {
+		MiniIOSurface * prev = fScanLiveSurface;
+
+		fScanLiveSurface = NULL;
+		MiniIOSurfaceSetKernelUse(prev, -1);
+		MiniIOSurfaceDrop(prev);
+	}
+}
+
 /*
  * dada: the surface shown by the display controller from a buffer of its own, if it can be: 32 bits a pixel, one
  * plane, of the display's whole size. Returns 1 if shown, 0 if ineligible (draw onto panel), -1 if previous DPU
@@ -1339,6 +1355,36 @@ IOMobileFramebuffer::scanout(MiniIOSurface * s, const int32_t * src, const int32
 	(void) dst;
 	if (s->info.bytesPerElement != 4 || s->info.planeCount != 0 || s->info.width != fWidth || s->info.height != fHeight) {
 		return 0;
+	}
+	/* Opt-in SM8750 DPU zero-copy path (dadascan_zc=1): GPU drew directly into splash_region slot. */
+	if (s->splashSlot >= 0) {
+		if (!hakios_dada_scanout_present_slot(s->splashSlot, s->info.bytesPerRow, s->info.width, s->info.height)) {
+			return hakios_dada_scanout_pending() ? -1 : 0;
+		}
+		fScanCopying += mach_absolute_time() - began;
+		if (fScanLiveSurface != s) {
+			MiniIOSurface * prev = fScanLiveSurface;
+			MiniIOSurface * held = MiniIOSurfaceCopy(s->sid);
+
+			if (held != NULL) {
+				MiniIOSurfaceSetKernelUse(held, 1);
+			}
+			fScanLiveSurface = held;
+			if (prev != NULL) {
+				/* Wait for DPU TE to latch the new slot before letting backboardd reuse the old splash slot. */
+				(void) hakios_dada_scanout_wait_latch(12000);
+				MiniIOSurfaceSetKernelUse(prev, -1);
+				MiniIOSurfaceDrop(prev);
+			}
+		}
+		fScanZcShown++;
+		if (++fScanShown % 600 == 1) {
+			absolutetime_to_nanoseconds(fScanCopying, &nanos);
+			IOLog("MiniIOMobileFramebuffer: %u frames shown from the display's buffers (%u zero-copy), %llu us avg "
+			    "(surface %u, %u bytes a row)\n", fScanShown, fScanZcShown, nanos / fScanShown / NSEC_PER_USEC,
+			    s->sid, s->info.bytesPerRow);
+		}
+		return 1;
 	}
 	/*
 	 * Overlap D-cache clean+invalidate of the already-GPU-complete next surface with the DPU VSync
@@ -1606,6 +1652,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			    swapWord(swap, SWAP_SURFACE(3)));
 		}
 		hakios_dada_scanout_panel();
+		releaseScanLiveSurface();
 	}
 	if (scanned) {
 		layers = 1u;
@@ -1727,6 +1774,7 @@ MiniIOMobileFramebufferEnd(void)
 	if (fb != NULL && fb->fScan) {
 		IOLockLock(fb->fLock);
 		hakios_dada_scanout_end(fb->fBase, fb->fRowBytes);
+		fb->releaseScanLiveSurface();
 		fb->fScan = false;
 		IOLockUnlock(fb->fLock);
 	}
@@ -1741,6 +1789,9 @@ MiniIOMobileFramebufferPowerOff(void)
 	if (fb != NULL) {
 		bool locked = IOLockTryLock(fb->fLock);
 		hakios_dada_panel_shutdown_blank(fb->fBase, fb->fRowBytes, false);
+		if (locked) {
+			fb->releaseScanLiveSurface();
+		}
 		fb->fScan = false;
 		if (locked) {
 			IOLockUnlock(fb->fLock);

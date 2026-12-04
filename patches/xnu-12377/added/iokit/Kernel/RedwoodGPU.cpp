@@ -400,8 +400,8 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 	IOLockLock(gGPULock);
 
 	if (done || redwood_gpu_done(fence)) {
-		gGPUStat.waits++;
-		gGPUStat.waiting += mach_absolute_time() - began;
+		__atomic_fetch_add(&gGPUStat.waits, 1u, __ATOMIC_RELAXED);
+		__atomic_fetch_add(&gGPUStat.waiting, mach_absolute_time() - began, __ATOMIC_RELAXED);
 		return true;
 	}
 	/*
@@ -416,6 +416,73 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 		redwood_gpu_report("no answer");
 		bool still_dead = !redwood_gpu_recover();
 		__atomic_store_n(&gGPUReported, still_dead, __ATOMIC_RELEASE);
+	}
+	return false;
+}
+
+/*
+ * Lock-free fence wait for kMsmWaitFence: never acquires gGPULock on the normal poll/sleep path
+ * (only on the >=1000 ms hang-recovery path), eliminating cross-thread gGPULock contention with
+ * backboardd submit()/newBuffer() during high-frequency Vulkan semaphore waits.
+ */
+static bool
+gpuWaitLockFree(uint32_t fence, uint64_t milliseconds)
+{
+	if (redwood_gpu_done(fence)) {
+		return true;
+	}
+	if (milliseconds == 0 || __atomic_load_n(&gGPUReported, __ATOMIC_ACQUIRE)) {
+		return false;
+	}
+	uint64_t began = mach_absolute_time(), patience, spin_limit = 0;
+	bool done = false;
+
+	nanoseconds_to_absolutetime(milliseconds * NSEC_PER_MSEC, &patience);
+	uint32_t spin_us = MIN(gGPUWaitSpinUs, 200u);
+	if (spin_us != 0) {
+		nanoseconds_to_absolutetime((uint64_t) spin_us * NSEC_PER_USEC, &spin_limit);
+		if (spin_limit > patience) {
+			spin_limit = patience;
+		}
+	}
+	if (spin_limit != 0) {
+		while (!__atomic_load_n(&gGPUReported, __ATOMIC_ACQUIRE) && redwood_gpu_ready()) {
+			if (redwood_gpu_done(fence)) {
+				done = true;
+				break;
+			}
+			if (mach_absolute_time() - began >= spin_limit) {
+				break;
+			}
+			__asm__ volatile ("yield" ::: "memory");
+		}
+	}
+	for (uint32_t attempt = 0; !done && !__atomic_load_n(&gGPUReported, __ATOMIC_ACQUIRE) && redwood_gpu_ready(); attempt++) {
+		if (mach_absolute_time() - began >= patience) {
+			break;
+		}
+		delay_for_interval(redwood_gpu_wait_sleep_us(attempt), NSEC_PER_USEC);
+		if (redwood_gpu_done(fence)) {
+			done = true;
+			break;
+		}
+	}
+	if (done || redwood_gpu_done(fence)) {
+		__atomic_fetch_add(&gGPUStat.waits, 1u, __ATOMIC_RELAXED);
+		__atomic_fetch_add(&gGPUStat.waiting, mach_absolute_time() - began, __ATOMIC_RELAXED);
+		return true;
+	}
+	if (milliseconds >= 1000 && !__atomic_load_n(&gGPUReported, __ATOMIC_ACQUIRE)) {
+		IOLockLock(gGPULock);
+		if (!redwood_gpu_done(fence) && !__atomic_load_n(&gGPUReported, __ATOMIC_ACQUIRE)) {
+			redwood_gpu_report("no answer");
+			bool still_dead = !redwood_gpu_recover();
+			__atomic_store_n(&gGPUReported, still_dead, __ATOMIC_RELEASE);
+		}
+		IOLockUnlock(gGPULock);
+		if (redwood_gpu_done(fence)) {
+			return true;
+		}
 	}
 	return false;
 }
@@ -520,9 +587,8 @@ waitOver(const struct msm_timespec * when, uint32_t fence)
 	static uint32_t told;
 	uint64_t now;
 
-	gGPUStat.over++;
-	if (told < 4) {
-		told++;
+	__atomic_fetch_add(&gGPUStat.over, 1u, __ATOMIC_RELAXED);
+	if (__atomic_load_n(&told, __ATOMIC_RELAXED) < 4u && __atomic_fetch_add(&told, 1u, __ATOMIC_RELAXED) < 4u) {
 		absolutetime_to_nanoseconds(mach_continuous_time(), &now);
 		IOLog("RedwoodGPU: a wait for submission %u, which is not done, until %lld.%09lld s, asked for at %llu.%09llu s: "
 		    "over before it began\n", fence, when->seconds, when->nanoseconds, now / NSEC_PER_SEC, now % NSEC_PER_SEC);
@@ -1636,18 +1702,27 @@ RedwoodGPUUserClient::surfaceBuffer(struct redwood_surface * request)
 		return clientSurfaceBuffer(s, request, began);
 	}
 	size = round_page_64(s->info.allocSize);
-	memory = IOSubMemoryDescriptor::withSubRange(s->memory, PAGE_SIZE, size, kIODirectionInOut);
-	if (memory == NULL || size == 0 || size > GPU_BUFFER_MAX) {
-		OSSafeReleaseNULL(memory);
-		MiniIOSurfaceDrop(s);
-		return kIOReturnNoMemory;
-	}
 	/*
 	 * (the GPU's buffer runs past the surface: freedreno lays an image out with its height aligned to four
 	 * rows, and SpringBoard's 2622x1206 surfaces -- 1208 rows of 10496 bytes -- were refused for wanting
 	 * 14 KB more than they have; the pages past the end repeat the last one, as for a program's memory)
 	 */
 	uint64_t mapped = round_page_64(size + 4 * (uint64_t)s->info.bytesPerRow) + PAGE_SIZE;
+
+	if (s->splashMem != NULL) {
+		if (size == 0 || mapped > s->splashBytes || mapped > GPU_BUFFER_MAX) {
+			MiniIOSurfaceDrop(s);
+			return kIOReturnNoMemory;
+		}
+		memory = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress) s->splashPa, mapped, kIODirectionInOut);
+	} else {
+		memory = IOSubMemoryDescriptor::withSubRange(s->memory, PAGE_SIZE, size, kIODirectionInOut);
+	}
+	if (memory == NULL || size == 0 || size > GPU_BUFFER_MAX) {
+		OSSafeReleaseNULL(memory);
+		MiniIOSurfaceDrop(s);
+		return kIOReturnNoMemory;
+	}
 
 	request->size = mapped;
 	request->offset = s->info.offset;
@@ -1674,6 +1749,14 @@ RedwoodGPUUserClient::surfaceBuffer(struct redwood_surface * request)
 	if (b != NULL) {
 		memory->release();
 		MiniIOSurfaceDrop(s);
+	} else if (s->splashMem != NULL) {
+		if ((b = newBuffer(memory, 0, mapped, 0, &request->handle, 0, mapped)) != NULL) {
+			b->memory = memory;
+			b->kernel = NULL;       /* Write-Combined splash_region: zero CPU dc-civac needed on submit() */
+			b->flushSize = 0;
+			b->surface = s;
+			gGPUStat.surfaces++;
+		}
 	} else if ((b = newBuffer(s->memory, PAGE_SIZE, mapped, 0, &request->handle, 0, size)) != NULL) {
 		b->memory = memory;
 		b->kernel = s->kbase + PAGE_SIZE;
@@ -2154,9 +2237,12 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
 	if (nanos >= 5 * NSEC_PER_SEC) {
 		uint64_t flushing, waiting, taking, worked;
 		uint32_t timed, by[7];
+		uint32_t statWaits = __atomic_exchange_n(&gGPUStat.waits, 0u, __ATOMIC_RELAXED);
+		uint32_t statOver = __atomic_exchange_n(&gGPUStat.over, 0u, __ATOMIC_RELAXED);
+		uint64_t statWaitingTicks = __atomic_exchange_n(&gGPUStat.waiting, 0ull, __ATOMIC_RELAXED);
 
 		absolutetime_to_nanoseconds(gGPUStat.flushing, &flushing);
-		absolutetime_to_nanoseconds(gGPUStat.waiting, &waiting);
+		absolutetime_to_nanoseconds(statWaitingTicks, &waiting);
 		absolutetime_to_nanoseconds(gGPUStat.taking, &taking);
 		redwood_gpu_worked(&worked, &timed, by);
 		uint64_t making;
@@ -2171,7 +2257,7 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
 		    gGPUStat.submissions, nanos / NSEC_PER_MSEC, gGPUStat.commands, gGPUStat.buffers,
 		    (gGPUStat.flushed >> 10) / gGPUStat.submissions, flushing / NSEC_PER_USEC / gGPUStat.submissions,
 		    timed ? worked / timed : 0, timed, by[0], by[1], by[2], by[3], by[4], by[5], by[6], worked / 1000,
-		    gGPUStat.waits, gGPUStat.waits ? waiting / NSEC_PER_USEC / gGPUStat.waits : 0, gGPUStat.over,
+		    statWaits, statWaits ? waiting / NSEC_PER_USEC / statWaits : 0, statOver,
 		    gGPUStat.surfaces, gGPUStat.surfaces ? taking / NSEC_PER_USEC / gGPUStat.surfaces : 0, fBufferCount,
 		    fBufferBytes >> 20);
 		if (gGPUStat.host_ro_skipped || gGPUStat.host_track_skipped || gGPUStat.host_rw_flushed) {
@@ -2219,7 +2305,20 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
 			    "(%u at most, of 1024), %llu KB lost, %u allocations refused\n", used >> 20, live,
 			    largest >> 20, holes, most, lost >> 10, refused);
 		}
-		bzero(&gGPUStat, sizeof(gGPUStat));
+		gGPUStat.since = 0;
+		gGPUStat.flushing = 0;
+		gGPUStat.taking = 0;
+		gGPUStat.flushed = 0;
+		gGPUStat.host_ro_skipped = 0;
+		gGPUStat.host_track_skipped = 0;
+		gGPUStat.host_rw_flushed = 0;
+		gGPUStat.submissions = 0;
+		gGPUStat.commands = 0;
+		gGPUStat.buffers = 0;
+		gGPUStat.surfaces = 0;
+		gGPUStat.made = 0;
+		gGPUStat.given_again = 0;
+		gGPUStat.making = 0;
 	}
 	IOLockUnlock(gGPULock);
 	ret = request->fence != 0 ? kIOReturnSuccess : kIOReturnTimeout;
@@ -2380,16 +2479,21 @@ RedwoodGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 		ret = submit(&r.submit);
 		break;
 	case kMsmWaitFence:
+		/*
+		 * Lock-free fast path: redwood_gpu_done() reads the non-cacheable scratch fence word directly,
+		 * eliminating 76k+/s global gGPULock contention from Vulkan WAIT_ANY semaphore polling.
+		 */
+		if (redwood_gpu_done(r.waitFence.fence)) {
+			break;
+		}
 		waitBegan = mach_absolute_time();
-		IOLockLock(gGPULock);
 		patience = millisecondsUntil(&r.waitFence.timeout);
-		if (!gpuWait(r.waitFence.fence, patience)) {
+		if (!gpuWaitLockFree(r.waitFence.fence, patience)) {
 			ret = kIOReturnTimeout;
 			if (patience == 0) {
 				waitOver(&r.waitFence.timeout, r.waitFence.fence);
 			}
 		}
-		IOLockUnlock(gGPULock);
 		slowWait("fence", waitBegan);
 		break;
 	case kMsmGemMadvise:
