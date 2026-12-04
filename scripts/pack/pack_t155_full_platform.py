@@ -229,9 +229,11 @@ xnu-clang -arch arm64 -isysroot "$IOS_SDK" -miphoneos-version-min=17.0 \
 "$CODESIGN" -v "$BIN_OUT/cam3ad"
 file "$BIN_OUT/cam3ad" | grep -q "64-bit arm64 executable"
 ! strings "$BIN_OUT/cam3ad" | grep -qi "annibale"
-echo "  [2/9] cam3ad (10-TU arm64) OK ($(stat -c%s "$BIN_OUT/cam3ad") B)"
+strings "$BIN_OUT/cam3ad" | grep -q "ltm203_ofe_v2"
+test "$(strings "$BIN_OUT/cam3ad" | grep -c "ltm203_ipe_v2" || true)" -eq 0
+echo "  [2/9] cam3ad (10-TU arm64 ltm203_ofe_v2=OK ltm203_ipe_v2=0) OK ($(stat -c%s "$BIN_OUT/cam3ad") B)"
 
-# 2.3 9-TU arm64e libredwood-torch26.dylib (N4+V3+M3: 2PD-PDAF Search 2.0/SHDR/11-tier NR + 10-bit P010 HDR10/HLG/Time-Lapse/Action EIS/A-V PTS + ZSL/Zoom/DNG/Panorama)
+# 2.3 9-TU arm64e libredwood-torch26.dylib (N4+V3+M3+#352+#358+#372+#374)
 printf 'int FigCapturePreloadShaders(void) {{ return 0; }}\n' > "$PACK/cmcapture_stub.c"
 xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=17.0 -dynamiclib \
   -install_name /System/Library/PrivateFrameworks/CMCapture.framework/CMCapture \
@@ -269,7 +271,10 @@ for sym in \
   _isp_apply_night_enhance_nv12 \
   _isp_apply_portrait_bokeh_nv12 \
   _spg4_effective_noise_iso \
+  _spg4_verify_ds4_warp_residual \
   _cam_dng_validate_buffer \
+  _cam_flash_solve_main_exposure \
+  _cam_flash_blend_wb \
   _isp_render_p010 \
   _isp_downscale_p010_slice \
   _isp_timelapse_init \
@@ -281,8 +286,10 @@ for sym in \
   _pdaf_needs_glitch_confirm; do
   echo "$TORCH_SYMS" | grep -q "$sym" || {{ echo "MISSING SYM in torch26: $sym" >&2; exit 1; }}
 done
+strings "$BIN_OUT/libredwood-torch26.dylib" | grep -q "t156-v53-front-fov1x-v2"
+strings "$BIN_OUT/libredwood-torch26.dylib" | grep -q "pend=%u"
 ! strings "$BIN_OUT/libredwood-torch26.dylib" | grep -qi "annibale"
-echo "  [3/12] libredwood-torch26.dylib (9-TU arm64e M3+V3+N4) OK ($(stat -c%s "$BIN_OUT/libredwood-torch26.dylib") B)"
+echo "  [3/12] libredwood-torch26.dylib (9-TU arm64e M3+V3+N4+t156 21/21 syms) OK ($(stat -c%s "$BIN_OUT/libredwood-torch26.dylib") B)"
 
 # 2.4 4-TU arm64e iris_enc_test (Iris HFR L5.2)
 xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=17.0 \
@@ -301,6 +308,7 @@ file "$BIN_OUT/iris_enc_test" | grep -q "arm64e (caps: PAC00)"
 echo "  [4/9] iris_enc_test (4-TU arm64e) OK ($(stat -c%s "$BIN_OUT/iris_enc_test") B)"
 
 # 2.5 arm64e RedwoodAudio bundle (stereo/AEC/5-way route/M7 earpiece + 50ms A/V sync)
+grep -qE '#define[[:space:]]+LATENCY_MIC_STR_NORMAL[[:space:]]+480u' "$USR/audio_plugin.c"
 xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=26.0 \
   -O1 -bundle -Wall -Wextra -Werror -Wno-four-char-constants \
   -I"$SYS_INC" -framework CoreFoundation \
@@ -413,15 +421,34 @@ cp -a "$RO_BASE/tmp_test/stage2_trial154_root" "$STAGE"
 PYTHONDONTWRITEBYTECODE=1 python3 "$SYNC/scripts/userland/mkcameraresources.py" \
   "$RO_BASE/tmp_test/stage2_trial154_root/lib/CMCaptureResources/V53" \
   "$STAGE/lib/CMCaptureResources/V53"
-PYTHONDONTWRITEBYTECODE=1 python3 - "$STAGE/lib/CMCaptureResources/V53/FrontUltraWideCamera-DeviceInfoBase.plist" <<'PYV53'
+PYTHONDONTWRITEBYTECODE=1 python3 - "$STAGE/lib/CMCaptureResources/V53" <<'PYV53'
 import plistlib, sys
 from pathlib import Path
-doc = plistlib.loads(Path(sys.argv[1]).read_bytes())
+v53_dir = Path(sys.argv[1])
+plists = sorted(v53_dir.glob("*.plist"))
+assert len(plists) == 19, f"Expected 19 V53 plists, got {{len(plists)}}"
+doc = plistlib.loads((v53_dir / "FrontUltraWideCamera-DeviceInfoBase.plist").read_bytes())
 sf = doc["SmartFramingZoomFactorsByFieldOfView"]
 assert sf and all(abs(float(v) - 1.0) < 1e-6 for v in sf.values()), f"Bad SmartFramingZoomFactorsByFieldOfView: {{sf}}"
 bz = doc["BaseZoomFactorOverridesByAspectRatio"]
 assert abs(float(bz["1:1"]) - 1.0) < 1e-6, f"Bad BaseZoomFactorOverridesByAspectRatio: {{bz}}"
-print(f"  V53 Front 1.0x FOV plist audit OK (SmartFraming={{sf}}, BaseZoom={{bz}})")
+depth_zoom_vals = []
+def check_depth(o, name):
+    if isinstance(o, dict):
+        for k, v in o.items():
+            if k == "MaxContinuousZoomFactorForDepthDataDelivery" and isinstance(v, (int, float)):
+                assert float(v) <= 1.0 + 1e-6, f"{{name}}: {{k}}={{v}} > 1.0"
+                if "Front" in name:
+                    assert abs(float(v) - 1.0) < 1e-6, f"{{name}}: {{k}}={{v}} != 1.0"
+                depth_zoom_vals.append((name, float(v)))
+            check_depth(v, name)
+    elif isinstance(o, list):
+        for item in o:
+            check_depth(item, name)
+for p in plists:
+    check_depth(plistlib.loads(p.read_bytes()), p.name)
+assert len(depth_zoom_vals) >= 1, "No MaxContinuousZoomFactorForDepthDataDelivery found in V53 plists"
+print(f"  V53 19 plists Front 1.0x FOV audit OK (SmartFraming={{sf}}, BaseZoom={{bz}}, MaxContinuousZoomFactorForDepthDataDelivery={{depth_zoom_vals}})")
 PYV53
 
 # 3a. Install all 12 merged & freshly signed userland binaries
