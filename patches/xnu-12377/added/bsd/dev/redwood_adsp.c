@@ -3701,6 +3701,40 @@ struct battmgr_message {
 
 static LCK_MTX_DECLARE(battmgr_lock, &adsp_lock_group);
 
+/* Phase U1 PMIC GLink USBC (owner 32779) & AltMode/PAN (owner 32780) demux hooks */
+#define PMIC_GLINK_OWNER_USBC           32779u
+#define PMIC_GLINK_OWNER_USBC_PAN       32780u
+typedef void (*redwood_adsp_pmic_rx_t)(const uint8_t *data, uint32_t length);
+static redwood_adsp_pmic_rx_t pmic_usbc_rx_cb;
+
+bool redwood_adsp_pmic_glink_is_open(void);
+int  redwood_adsp_pmic_glink_send(const void *data, uint32_t length);
+void redwood_adsp_pmic_glink_set_usbc_rx(redwood_adsp_pmic_rx_t cb);
+
+bool
+redwood_adsp_pmic_glink_is_open(void)
+{
+	return glink.up && glink.channel[CHANNEL_PMIC].open;
+}
+
+int
+redwood_adsp_pmic_glink_send(const void *data, uint32_t length)
+{
+	if (data == NULL || length < 12u || length > 1024u) {
+		return EINVAL;
+	}
+	if (!glink.up || !glink.channel[CHANNEL_PMIC].open) {
+		return ENOTCONN;
+	}
+	return glink_send(&glink, &glink.channel[CHANNEL_PMIC], data, length);
+}
+
+void
+redwood_adsp_pmic_glink_set_usbc_rx(redwood_adsp_pmic_rx_t cb)
+{
+	__atomic_store_n(&pmic_usbc_rx_cb, cb, __ATOMIC_RELEASE);
+}
+
 /*
  * Event-driven timing (aligned with upstream f4b54ce5):
  *   - BATTMGR_IDLE_MS:   steady-state poll period (5 s) when no event arrives
@@ -3911,6 +3945,13 @@ battmgr_input(const uint8_t *data, uint32_t length)
 
 	bzero(&m, sizeof(m));
 	memcpy(&m, data, length < sizeof(m) ? length : sizeof(m));
+	if (length >= 12u && (m.owner == PMIC_GLINK_OWNER_USBC || m.owner == PMIC_GLINK_OWNER_USBC_PAN)) {
+		redwood_adsp_pmic_rx_t cb = __atomic_load_n(&pmic_usbc_rx_cb, __ATOMIC_ACQUIRE);
+		if (cb != NULL) {
+			cb(data, length);
+		}
+		return;
+	}
 	if (m.owner != BATTMGR_OWNER || length < 12) {
 		printf("adsp: battmgr: < %u bytes of owner %u, type %u, opcode %#x: not the battery manager's\n", length, m.owner,
 		    m.type, m.opcode);

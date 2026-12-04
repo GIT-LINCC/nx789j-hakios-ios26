@@ -1,0 +1,1140 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * redwood_nfc.c -- SM8750 (NX789J) NXP SN300 & ST ST21NFC Dual-Chip Auto-Probe NCI 2.0 Driver.
+ *
+ * Implements:
+ *   1. Exact NX789J TLMM GPIO32/33 open-drain I2C (with CFG_I2C_PULL bit 13, eGPIO bit 12,
+ *      SCL clock stretching, 9-clock bus recovery, and full pin state save/restore)
+ *   2. Exact NX789J VEN/RESET (GPIO34), CLK_REQ (GPIO35), IRQ (GPIO75) hardware control
+ *   3. Lossless dual-chip auto-probe: NXP SN300 (0x28, MFR 0x04) -> ST ST21NFC (0x08, MFR 0x02,
+ *      with 0x7E idle byte filter)
+ *   4. Full NFC Forum NCI 2.0 / 1.x framing, CORE_RESET + CORE_RESET_NTF parser, CORE_INIT,
+ *      RF_DISCOVER_MAP, RF_DISCOVER, RF_INTF_ACTIVATED_NTF tag decoder, and /dev/redwood-nfc
+ *   5. Default standby (ctl=0) at boot: ZERO GPIO/I2C touches until explicitly opted in,
+ *      zero ml_io_unmap(), pure integer arithmetic (FP_ARITH=0), and clean panic quiesce.
+ */
+#include "redwood_nfc.h"
+
+#ifdef KERNEL
+#include <kern/clock.h>
+#include <kern/locks.h>
+#include <kern/sched_prim.h>
+#include <libkern/libkern.h>
+#include <mach/mach_types.h>
+#include <machine/machine_routines.h>
+#include <miscfs/devfs/devfs.h>
+#include <pexpert/pexpert.h>
+#include <sys/conf.h>
+#include <sys/errno.h>
+#include <sys/fcntl.h>
+#include <sys/proc.h>
+#include <sys/sysctl.h>
+#include <sys/systm.h>
+#include <sys/uio.h>
+#include <sys/vnode.h>
+
+extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern bool hakios_soc_is_sm8750(void);
+#else
+#include <errno.h>
+#include <string.h>
+#endif
+
+#ifndef EINVAL
+#define EINVAL 22
+#endif
+#ifndef EIO
+#define EIO 5
+#endif
+#ifndef ENODEV
+#define ENODEV 19
+#endif
+#ifndef ETIMEDOUT
+#define ETIMEDOUT 60
+#endif
+#ifndef EAGAIN
+#define EAGAIN 35
+#endif
+#ifndef EMSGSIZE
+#define EMSGSIZE 40
+#endif
+
+static uint32_t
+rd_le32(const uint8_t *p)
+{
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+	       ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+void
+rwnfc_ctx_init(struct rwnfc_ctx *ctx, const struct rwnfc_ops *ops)
+{
+	if (ctx == NULL) {
+		return;
+	}
+	memset(ctx, 0, sizeof(*ctx));
+	if (ops != NULL) {
+		ctx->ops = *ops;
+	}
+}
+
+bool
+rwnfc_validate_frame(const uint8_t *buf, uint32_t len)
+{
+	if (buf == NULL || len < RWNFC_NCI_HDR_LEN || len > RWNFC_NCI_MAX_FRAME) {
+		return false;
+	}
+	uint32_t plen = (uint32_t)buf[2];
+	if (len != RWNFC_NCI_HDR_LEN + plen) {
+		return false;
+	}
+	return true;
+}
+
+bool
+rwnfc_rxq_push(struct rwnfc_ctx *ctx, const uint8_t *buf, uint32_t len)
+{
+	if (ctx == NULL || !rwnfc_validate_frame(buf, len)) {
+		return false;
+	}
+	if (ctx->rx_count >= RWNFC_RX_QUEUE_SLOTS) {
+		/* Drop oldest frame to keep bounded memory */
+		ctx->rx_tail = (ctx->rx_tail + 1u) % RWNFC_RX_QUEUE_SLOTS;
+		ctx->rx_count--;
+	}
+	struct rwnfc_nci_frame *slot = &ctx->rx_q[ctx->rx_head];
+	slot->len = (uint16_t)len;
+	memcpy(slot->data, buf, len);
+	ctx->rx_head = (ctx->rx_head + 1u) % RWNFC_RX_QUEUE_SLOTS;
+	ctx->rx_count++;
+	return true;
+}
+
+bool
+rwnfc_rxq_pop(struct rwnfc_ctx *ctx, struct rwnfc_nci_frame *out)
+{
+	if (ctx == NULL || out == NULL || ctx->rx_count == 0u) {
+		return false;
+	}
+	*out = ctx->rx_q[ctx->rx_tail];
+	ctx->rx_tail = (ctx->rx_tail + 1u) % RWNFC_RX_QUEUE_SLOTS;
+	ctx->rx_count--;
+	return true;
+}
+
+static void
+nfc_sleep_ms(struct rwnfc_ctx *ctx, uint32_t ms)
+{
+	if (ctx->ops.delay_ms != NULL && ms > 0u) {
+		ctx->ops.delay_ms(ctx->ops.cookie, ms);
+	}
+}
+
+int
+rwnfc_hw_reset(struct rwnfc_ctx *ctx, enum rwnfc_chip_type chip)
+{
+	if (ctx == NULL || ctx->ops.set_ven == NULL) {
+		return -EINVAL;
+	}
+	/*
+	 * Both NXP SN300 (VEN active-high enable) and ST ST21NFC (RESET active-low pulse)
+	 * cleanly cold-reset with GPIO34 LOW -> HIGH!
+	 * SN300 requires >= 10 ms LOW and >= 10 ms HIGH boot settle;
+	 * ST21NFC requires >= 2 ms LOW and >= 5 ms HIGH boot settle.
+	 */
+	uint32_t low_ms = (chip == RWNFC_CHIP_ST_ST21) ? 5u : 15u;
+	uint32_t high_ms = (chip == RWNFC_CHIP_ST_ST21) ? 10u : 15u;
+
+	ctx->ops.set_ven(ctx->ops.cookie, false);
+	nfc_sleep_ms(ctx, low_ms);
+	ctx->ops.set_ven(ctx->ops.cookie, true);
+	nfc_sleep_ms(ctx, high_ms);
+	ctx->powered = true;
+	ctx->nci_ready = false;
+	ctx->polling = false;
+	return 0;
+}
+
+int
+rwnfc_power_down(struct rwnfc_ctx *ctx)
+{
+	if (ctx == NULL) {
+		return -EINVAL;
+	}
+	if (ctx->ops.set_ven != NULL) {
+		ctx->ops.set_ven(ctx->ops.cookie, false);
+	}
+	ctx->powered = false;
+	ctx->nci_ready = false;
+	ctx->polling = false;
+	return 0;
+}
+
+int
+rwnfc_send_frame(struct rwnfc_ctx *ctx, const uint8_t *buf, uint32_t len)
+{
+	if (ctx == NULL || ctx->ops.i2c_write == NULL || ctx->i2c_addr == 0u) {
+		return -EINVAL;
+	}
+	if (!rwnfc_validate_frame(buf, len)) {
+		return -EMSGSIZE;
+	}
+	int rc = ctx->ops.i2c_write(ctx->ops.cookie, ctx->i2c_addr, buf, len);
+	if (rc != 0) {
+		ctx->i2c_errors++;
+		ctx->last_err = rc;
+		return rc;
+	}
+	ctx->tx_frames++;
+	return 0;
+}
+
+/*
+ * Two-phase NCI I2C receive:
+ *   1. Wait for IRQ high (up to timeout_ms)
+ *   2. Read 3-byte NCI header; on ST21NFC skip idle padding 0x7E frames
+ *   3. If payload_len > 0, read exact payload_len bytes
+ */
+int
+rwnfc_recv_frame(struct rwnfc_ctx *ctx, uint8_t *buf, uint32_t cap,
+                 uint32_t *out_len, uint32_t timeout_ms)
+{
+	if (ctx == NULL || ctx->ops.i2c_read == NULL || ctx->i2c_addr == 0u ||
+	    buf == NULL || cap < RWNFC_NCI_HDR_LEN) {
+		return -EINVAL;
+	}
+
+	uint32_t waited = 0u;
+	if (ctx->ops.get_irq != NULL) {
+		while (!ctx->ops.get_irq(ctx->ops.cookie)) {
+			if (waited >= timeout_ms) {
+				return -ETIMEDOUT;
+			}
+			nfc_sleep_ms(ctx, 1u);
+			waited++;
+		}
+	}
+
+	for (uint32_t retry = 0u; retry < 4u; retry++) {
+		uint8_t hdr[RWNFC_NCI_HDR_LEN];
+		memset(hdr, 0, sizeof(hdr));
+		int rc = ctx->ops.i2c_read(ctx->ops.cookie, ctx->i2c_addr, hdr, RWNFC_NCI_HDR_LEN);
+		if (rc != 0) {
+			ctx->i2c_errors++;
+			ctx->last_err = rc;
+			return rc;
+		}
+		/* ST21NFC emits 0x7E idle characters when no frame is latched yet */
+		if (ctx->chip_type == RWNFC_CHIP_ST_ST21 &&
+		    hdr[0] == RWNFC_ST21_IDLE_BYTE && hdr[1] == RWNFC_ST21_IDLE_BYTE &&
+		    hdr[2] == RWNFC_ST21_IDLE_BYTE) {
+			nfc_sleep_ms(ctx, 1u);
+			continue;
+		}
+		if (hdr[0] == 0xffu && hdr[1] == 0xffu && hdr[2] == 0xffu) {
+			ctx->i2c_errors++;
+			return -EIO;
+		}
+		uint32_t plen = (uint32_t)hdr[2];
+		uint32_t total = RWNFC_NCI_HDR_LEN + plen;
+		if (total > cap || total > RWNFC_NCI_MAX_FRAME) {
+			return -EMSGSIZE;
+		}
+		memcpy(buf, hdr, RWNFC_NCI_HDR_LEN);
+		if (plen > 0u) {
+			rc = ctx->ops.i2c_read(ctx->ops.cookie, ctx->i2c_addr,
+			    buf + RWNFC_NCI_HDR_LEN, plen);
+			if (rc != 0) {
+				ctx->i2c_errors++;
+				ctx->last_err = rc;
+				return rc;
+			}
+		}
+		ctx->rx_frames++;
+		if (out_len != NULL) {
+			*out_len = total;
+		}
+		return 0;
+	}
+	return -EAGAIN;
+}
+
+static void
+parse_core_reset_ntf(struct rwnfc_ctx *ctx, const uint8_t *frame, uint32_t len)
+{
+	/* NCI 2.0 CORE_RESET_NTF: [60 00 L trigger cfg nci_ver mfr_id mfr_len mfr_info...] */
+	if (len < 8u || frame[0] != 0x60u || frame[1] != RWNFC_OID_CORE_RESET) {
+		return;
+	}
+	const uint8_t *p = frame + 3u;
+	uint32_t plen = len - 3u;
+	ctx->nci_version = p[2];
+	ctx->mfr_id = p[3];
+	uint8_t mlen = p[4];
+	if ((uint32_t)mlen > plen - 5u) {
+		mlen = (uint8_t)(plen - 5u);
+	}
+	if (mlen > sizeof(ctx->mfr_info)) {
+		mlen = (uint8_t)sizeof(ctx->mfr_info);
+	}
+	ctx->mfr_info_len = mlen;
+	if (mlen > 0u) {
+		memcpy(ctx->mfr_info, p + 5u, mlen);
+	}
+	if (ctx->mfr_id == RWNFC_MFR_NXP) {
+		ctx->chip_type = RWNFC_CHIP_NXP_SN300;
+	} else if (ctx->mfr_id == RWNFC_MFR_ST) {
+		ctx->chip_type = RWNFC_CHIP_ST_ST21;
+	}
+}
+
+bool
+rwnfc_parse_rf_activated_ntf(const uint8_t *frame, uint32_t len, struct rwnfc_tag_info *tag_out)
+{
+	/*
+	 * NCI 2.0 RF_INTF_ACTIVATED_NTF:
+	 *   hdr:  [0]=0x61 (MT=3, GID=1), [1]=0x05, [2]=plen
+	 *   body: [0]=RF_Disc_ID, [1]=RF_Interface, [2]=RF_Protocol, [3]=Act_RF_Tech_Mode,
+	 *         [4]=Max_Data_Pkt_Payload, [5]=Init_Credits, [6]=RF_Tech_Params_Len,
+	 *         [7..7+tlen-1]=Tech_Params, then DataXchgTech, TxBitRate, RxBitRate, ActParamsLen, ActParams...
+	 */
+	if (frame == NULL || tag_out == NULL || !rwnfc_validate_frame(frame, len)) {
+		return false;
+	}
+	if (frame[0] != 0x61u || frame[1] != RWNFC_OID_RF_INTF_ACTIVATED || len < 10u) {
+		return false;
+	}
+	const uint8_t *p = frame + 3u;
+	uint32_t plen = len - 3u;
+
+	struct rwnfc_tag_info t;
+	memset(&t, 0, sizeof(t));
+	t.valid = 1u;
+	t.rf_disc_id = p[0];
+	t.rf_interface = p[1];
+	t.rf_protocol = p[2];
+	t.rf_tech_mode = p[3];
+
+	uint32_t tech_len = p[6];
+	if (7u + tech_len > plen) {
+		return false;
+	}
+	const uint8_t *tp = p + 7u;
+
+	if (t.rf_tech_mode == RWNFC_TECH_A_PASSIVE_POLL && tech_len >= 4u) {
+		/* NFC-A Poll params: SENS_RES[2], NFCID1_len[1], NFCID1[n], SEL_RES_len[1], SEL_RES[0..1] */
+		t.atqa[0] = tp[0];
+		t.atqa[1] = tp[1];
+		uint32_t uid_len = tp[2];
+		if (3u + uid_len <= tech_len) {
+			uint32_t copy_len = uid_len <= sizeof(t.uid) ? uid_len : (uint32_t)sizeof(t.uid);
+			t.uid_len = (uint8_t)copy_len;
+			memcpy(t.uid, tp + 3u, copy_len);
+			uint32_t sel_off = 3u + uid_len;
+			if (sel_off + 2u <= tech_len && tp[sel_off] >= 1u) {
+				t.sak = tp[sel_off + 1u];
+			}
+		}
+	} else if (t.rf_tech_mode == RWNFC_TECH_B_PASSIVE_POLL && tech_len >= 5u) {
+		/* NFC-B Poll params: SENSB_RES_len[1], PUPI[4]... */
+		uint32_t sb_len = tp[0];
+		if (sb_len >= 4u && 1u + 4u <= tech_len) {
+			t.uid_len = 4u;
+			memcpy(t.uid, tp + 1u, 4u);
+		}
+	} else if (t.rf_tech_mode == RWNFC_TECH_F_PASSIVE_POLL && tech_len >= 12u) {
+		/* NFC-F (FeliCa) Poll params: BitRate[1], SENSF_RES_len[1], ResponseCode[1], NFCID2[8] */
+		t.uid_len = 8u;
+		memcpy(t.uid, tp + 3u, 8u);
+	} else if (t.rf_tech_mode == RWNFC_TECH_V_PASSIVE_POLL && tech_len >= 10u) {
+		/* NFC-V (ISO 15693): RES_FLAG[1], DSFID[1], UID[8] */
+		t.uid_len = 8u;
+		memcpy(t.uid, tp + 2u, 8u);
+	}
+
+	/* Optional Activation Parameters (e.g. ISO-DEP ATS) */
+	uint32_t act_off = 7u + tech_len + 3u;
+	if (act_off < plen) {
+		uint32_t act_len = p[act_off];
+		if (act_off + 1u + act_len <= plen && act_len > 0u) {
+			uint32_t cpy = act_len <= sizeof(t.ats) ? act_len : (uint32_t)sizeof(t.ats);
+			t.ats_len = (uint8_t)cpy;
+			memcpy(t.ats, p + act_off + 1u, cpy);
+		}
+	}
+
+	*tag_out = t;
+	return true;
+}
+
+int
+rwnfc_xchg_cmd(struct rwnfc_ctx *ctx, const uint8_t *cmd, uint32_t cmd_len,
+               uint8_t *rsp, uint32_t rsp_cap, uint32_t *rsp_len, uint32_t timeout_ms)
+{
+	if (ctx == NULL || !rwnfc_validate_frame(cmd, cmd_len) || rsp == NULL || rsp_cap < RWNFC_NCI_HDR_LEN) {
+		return -EINVAL;
+	}
+	int rc = rwnfc_send_frame(ctx, cmd, cmd_len);
+	if (rc != 0) {
+		return rc;
+	}
+	uint8_t want_gid = cmd[0] & 0x0fu;
+	uint8_t want_oid = cmd[1];
+
+	for (uint32_t tries = 0u; tries < 8u; tries++) {
+		uint32_t got = 0u;
+		rc = rwnfc_recv_frame(ctx, rsp, rsp_cap, &got, timeout_ms);
+		if (rc != 0) {
+			return rc;
+		}
+		uint8_t mt = (uint8_t)(rsp[0] >> 5);
+		uint8_t gid = rsp[0] & 0x0fu;
+		uint8_t oid = rsp[1];
+		if (mt == RWNFC_NCI_MT_RSP && gid == want_gid && oid == want_oid) {
+			if (rsp_len != NULL) {
+				*rsp_len = got;
+			}
+			return 0;
+		}
+		/* Interleaved NTF: handle CORE_RESET_NTF / RF_INTF_ACTIVATED_NTF and enqueue for userspace */
+		if (mt == RWNFC_NCI_MT_NTF) {
+			if (gid == RWNFC_NCI_GID_CORE && oid == RWNFC_OID_CORE_RESET) {
+				parse_core_reset_ntf(ctx, rsp, got);
+			} else if (gid == RWNFC_NCI_GID_RF && oid == RWNFC_OID_RF_INTF_ACTIVATED) {
+				struct rwnfc_tag_info tag;
+				if (rwnfc_parse_rf_activated_ntf(rsp, got, &tag)) {
+					tag.seq = ++ctx->tags_seen;
+					ctx->last_tag = tag;
+				}
+			}
+		}
+		(void)rwnfc_rxq_push(ctx, rsp, got);
+	}
+	return -ETIMEDOUT;
+}
+
+static int
+try_probe_chip(struct rwnfc_ctx *ctx, enum rwnfc_chip_type chip, uint8_t addr)
+{
+	ctx->chip_type = chip;
+	ctx->i2c_addr = addr;
+	ctx->nci_version = 0u;
+	ctx->mfr_id = 0u;
+	ctx->mfr_info_len = 0u;
+
+	int rc = rwnfc_hw_reset(ctx, chip);
+	if (rc != 0) {
+		return rc;
+	}
+
+	/* Drain any spontaneous power-on CORE_RESET_NTF if IRQ is already asserted */
+	uint8_t frame[RWNFC_NCI_MAX_FRAME];
+	uint32_t flen = 0u;
+	if (ctx->ops.get_irq != NULL && ctx->ops.get_irq(ctx->ops.cookie)) {
+		if (rwnfc_recv_frame(ctx, frame, sizeof(frame), &flen, 20u) == 0) {
+			parse_core_reset_ntf(ctx, frame, flen);
+		}
+	}
+
+	/* Send CORE_RESET_CMD (Keep Config = 0x00) */
+	static const uint8_t core_reset_cmd[4] = { 0x20u, RWNFC_OID_CORE_RESET, 0x01u, 0x00u };
+	rc = rwnfc_xchg_cmd(ctx, core_reset_cmd, sizeof(core_reset_cmd), frame, sizeof(frame), &flen, 100u);
+	if (rc != 0) {
+		return rc;
+	}
+	if (flen < 4u || frame[3] != RWNFC_STATUS_OK) {
+		return -EIO;
+	}
+
+	if (flen == 6u) {
+		/* NCI 1.x CORE_RESET_RSP: [40 00 03 status nci_ver cfg_status] */
+		ctx->nci_version = frame[4];
+	} else {
+		/* NCI 2.0+: wait for CORE_RESET_NTF [60 00 ...] */
+		uint32_t nlen = 0u;
+		if (rwnfc_recv_frame(ctx, frame, sizeof(frame), &nlen, 100u) == 0) {
+			parse_core_reset_ntf(ctx, frame, nlen);
+		}
+		if (ctx->nci_version == 0u) {
+			ctx->nci_version = 0x20u;
+		}
+	}
+
+	/* Send CORE_INIT_CMD (NCI 2.0+: 2-byte Feature Enable 00 00; NCI 1.x: 0-byte payload) */
+	uint8_t init_cmd[5];
+	uint32_t init_len;
+	if (ctx->nci_version >= 0x20u) {
+		init_cmd[0] = 0x20u;
+		init_cmd[1] = RWNFC_OID_CORE_INIT;
+		init_cmd[2] = 0x02u;
+		init_cmd[3] = 0x00u;
+		init_cmd[4] = 0x00u;
+		init_len = 5u;
+	} else {
+		init_cmd[0] = 0x20u;
+		init_cmd[1] = RWNFC_OID_CORE_INIT;
+		init_cmd[2] = 0x00u;
+		init_len = 3u;
+	}
+	rc = rwnfc_xchg_cmd(ctx, init_cmd, init_len, frame, sizeof(frame), &flen, 150u);
+	if (rc != 0 || flen < 12u || frame[3] != RWNFC_STATUS_OK) {
+		return rc != 0 ? rc : -EIO;
+	}
+	ctx->nfcc_features = rd_le32(frame + 4u);
+	/* NCI 2.0 CORE_INIT_RSP: status[3], feat[4..7], max_conns[8], rt_sz[9..10], max_ctrl_pkt[11] */
+	ctx->max_ctrl_payload = (flen > 11u) ? frame[11] : 255u;
+	ctx->nci_ready = true;
+	ctx->last_err = 0;
+	return 0;
+}
+
+int
+rwnfc_auto_probe_and_init(struct rwnfc_ctx *ctx)
+{
+	if (ctx == NULL) {
+		return -EINVAL;
+	}
+	/* 1. Try NXP SN300 at 0x28 first (nx789j-stock.dts: nq@28) */
+	int rc = try_probe_chip(ctx, RWNFC_CHIP_NXP_SN300, RWNFC_I2C_ADDR_SN300);
+	if (rc == 0) {
+		return 0;
+	}
+	/* 2. Auto-fallback to ST ST21NFC at 0x08 (nx789j-stock.dts: st21nfc@08) */
+	rc = try_probe_chip(ctx, RWNFC_CHIP_ST_ST21, RWNFC_I2C_ADDR_ST21NFC);
+	if (rc == 0) {
+		return 0;
+	}
+	ctx->chip_type = RWNFC_CHIP_NONE;
+	ctx->i2c_addr = 0u;
+	ctx->nci_ready = false;
+	ctx->last_err = -ENODEV;
+	return -ENODEV;
+}
+
+int
+rwnfc_start_discovery(struct rwnfc_ctx *ctx)
+{
+	if (ctx == NULL || !ctx->nci_ready) {
+		return -ENODEV;
+	}
+	/* 1. RF_DISCOVER_MAP_CMD: T2T->Frame, T3T->Frame, ISO-DEP->ISO-DEP, T5T->Frame */
+	static const uint8_t map_cmd[] = {
+		0x21u, RWNFC_OID_RF_DISCOVER_MAP, 13u,
+		4u, /* 4 mapping entries */
+		RWNFC_PROTO_T2T,     0x01u, RWNFC_IFACE_FRAME,
+		RWNFC_PROTO_T3T,     0x01u, RWNFC_IFACE_FRAME,
+		RWNFC_PROTO_ISO_DEP, 0x01u, RWNFC_IFACE_ISO_DEP,
+		RWNFC_PROTO_T5T,     0x01u, RWNFC_IFACE_FRAME,
+	};
+	uint8_t rsp[RWNFC_NCI_MAX_FRAME];
+	uint32_t rlen = 0u;
+	int rc = rwnfc_xchg_cmd(ctx, map_cmd, sizeof(map_cmd), rsp, sizeof(rsp), &rlen, 150u);
+	if (rc != 0 || rlen < 4u || rsp[3] != RWNFC_STATUS_OK) {
+		return rc != 0 ? rc : -EIO;
+	}
+
+	/* 2. RF_DISCOVER_CMD: Poll NFC-A, NFC-B, NFC-F, NFC-V (freq=1 each) */
+	static const uint8_t disc_cmd[] = {
+		0x21u, RWNFC_OID_RF_DISCOVER, 9u,
+		4u,
+		RWNFC_TECH_A_PASSIVE_POLL, 1u,
+		RWNFC_TECH_B_PASSIVE_POLL, 1u,
+		RWNFC_TECH_F_PASSIVE_POLL, 1u,
+		RWNFC_TECH_V_PASSIVE_POLL, 1u,
+	};
+	rc = rwnfc_xchg_cmd(ctx, disc_cmd, sizeof(disc_cmd), rsp, sizeof(rsp), &rlen, 150u);
+	if (rc != 0 || rlen < 4u || rsp[3] != RWNFC_STATUS_OK) {
+		return rc != 0 ? rc : -EIO;
+	}
+	ctx->polling = true;
+	return 0;
+}
+
+int
+rwnfc_stop_discovery(struct rwnfc_ctx *ctx)
+{
+	if (ctx == NULL || !ctx->nci_ready) {
+		return -ENODEV;
+	}
+	/* RF_DEACTIVATE_CMD (0x00 = Idle Mode) */
+	static const uint8_t deact_cmd[4] = { 0x21u, RWNFC_OID_RF_DEACTIVATE, 0x01u, 0x00u };
+	uint8_t rsp[RWNFC_NCI_MAX_FRAME];
+	uint32_t rlen = 0u;
+	int rc = rwnfc_xchg_cmd(ctx, deact_cmd, sizeof(deact_cmd), rsp, sizeof(rsp), &rlen, 150u);
+	ctx->polling = false;
+	return rc;
+}
+
+int
+rwnfc_poll_once(struct rwnfc_ctx *ctx, uint32_t timeout_ms)
+{
+	if (ctx == NULL || !ctx->nci_ready) {
+		return -ENODEV;
+	}
+	uint8_t frame[RWNFC_NCI_MAX_FRAME];
+	uint32_t flen = 0u;
+	int rc = rwnfc_recv_frame(ctx, frame, sizeof(frame), &flen, timeout_ms);
+	if (rc != 0) {
+		return rc;
+	}
+	uint8_t mt = (uint8_t)(frame[0] >> 5);
+	uint8_t gid = frame[0] & 0x0fu;
+	uint8_t oid = frame[1];
+	if (mt == RWNFC_NCI_MT_NTF && gid == RWNFC_NCI_GID_RF && oid == RWNFC_OID_RF_INTF_ACTIVATED) {
+		struct rwnfc_tag_info tag;
+		if (rwnfc_parse_rf_activated_ntf(frame, flen, &tag)) {
+			tag.seq = ++ctx->tags_seen;
+			ctx->last_tag = tag;
+		}
+	}
+	(void)rwnfc_rxq_push(ctx, frame, flen);
+	return 0;
+}
+
+void
+rwnfc_snapshot_info(struct rwnfc_ctx *ctx, struct rwnfc_info *out)
+{
+	if (ctx == NULL || out == NULL) {
+		return;
+	}
+	memset(out, 0, sizeof(*out));
+	out->chip_type = (uint32_t)ctx->chip_type;
+	out->i2c_addr = ctx->i2c_addr;
+	out->powered = ctx->powered ? 1u : 0u;
+	out->nci_ready = ctx->nci_ready ? 1u : 0u;
+	out->polling = ctx->polling ? 1u : 0u;
+	out->nci_version = ctx->nci_version;
+	out->mfr_id = ctx->mfr_id;
+	out->mfr_info_len = ctx->mfr_info_len;
+	memcpy(out->mfr_info, ctx->mfr_info, ctx->mfr_info_len);
+	out->max_ctrl_payload = ctx->max_ctrl_payload;
+	out->irq_level = (ctx->ops.get_irq != NULL && ctx->ops.get_irq(ctx->ops.cookie)) ? 1u : 0u;
+	out->clkreq_level = (ctx->ops.get_clkreq != NULL && ctx->ops.get_clkreq(ctx->ops.cookie)) ? 1u : 0u;
+	out->nfcc_features = ctx->nfcc_features;
+	out->tx_frames = ctx->tx_frames;
+	out->rx_frames = ctx->rx_frames;
+	out->i2c_errors = ctx->i2c_errors;
+	out->tags_seen = ctx->tags_seen;
+	out->last_err = ctx->last_err;
+}
+
+/* ========================================================================== */
+/* XNU Kernel Glue: SM8750 TLMM I2C (GPIO32/33) + GPIO34/35/75 + /dev/redwood-nfc */
+/* ========================================================================== */
+
+#ifdef KERNEL
+#define NFC_GPIO_CFG(n)         (nfc_tlmm + 0x1000UL * (n))
+#define NFC_GPIO_IO(n)          (nfc_tlmm + 0x1000UL * (n) + 4UL)
+#define NFC_CFG_PULL_NONE       0u
+#define NFC_CFG_PULL_DOWN       1u
+#define NFC_CFG_PULL_UP         3u
+#define NFC_CFG_OE              (1u << 9)
+#define NFC_CFG_EGPIO_PRESENT   (1u << 11)
+#define NFC_CFG_EGPIO_ENABLE    (1u << 12)
+#define NFC_CFG_I2C_PULL        (1u << 13)  /* SM8750 qcom,i2c_pull */
+#define NFC_I2C_HALF_US         5u          /* ~100 kHz open-drain */
+
+static LCK_GRP_DECLARE(rwnfc_lck_grp, "redwood-nfc");
+static LCK_MTX_DECLARE(rwnfc_lock, &rwnfc_lck_grp);
+static struct rwnfc_ctx rwnfc_kern;
+static vm_offset_t nfc_tlmm;
+static bool rwnfc_dev_ready;
+static int rwnfc_wait_chan;
+static bool rwnfc_leaving;
+
+static inline uint32_t
+tlmm_rd(vm_offset_t a)
+{
+	return *(volatile uint32_t *)a;
+}
+
+static inline void
+tlmm_wr(vm_offset_t a, uint32_t v)
+{
+	*(volatile uint32_t *)a = v;
+	__asm__ volatile ("dsb sy" ::: "memory");
+}
+
+static void
+tlmm_spin_us(uint32_t us)
+{
+	uint64_t until;
+	nanoseconds_to_absolutetime((uint64_t)us * NSEC_PER_USEC, &until);
+	until += mach_absolute_time();
+	while (mach_absolute_time() < until) {
+		__asm__ volatile ("yield" ::: "memory");
+	}
+}
+
+static uint32_t
+egpio_bit(unsigned pin)
+{
+	return (tlmm_rd(NFC_GPIO_CFG(pin)) & NFC_CFG_EGPIO_PRESENT) ? NFC_CFG_EGPIO_ENABLE : 0u;
+}
+
+static void
+i2c_line(unsigned pin, bool high)
+{
+	if (!high) {
+		tlmm_wr(NFC_GPIO_IO(pin), 0u);
+	}
+	tlmm_wr(NFC_GPIO_CFG(pin),
+	    NFC_CFG_PULL_UP | NFC_CFG_I2C_PULL | egpio_bit(pin) | (high ? 0u : NFC_CFG_OE));
+}
+
+static bool
+i2c_level(unsigned pin)
+{
+	return (tlmm_rd(NFC_GPIO_IO(pin)) & 1u) != 0u;
+}
+
+static bool
+i2c_scl_high(void)
+{
+	i2c_line(RWNFC_PIN_SCL, true);
+	for (uint32_t i = 0u; i < 200u && !i2c_level(RWNFC_PIN_SCL); i++) {
+		tlmm_spin_us(NFC_I2C_HALF_US);
+	}
+	return i2c_level(RWNFC_PIN_SCL);
+}
+
+static void
+i2c_start(void)
+{
+	i2c_line(RWNFC_PIN_SDA, true);
+	(void)i2c_scl_high();
+	tlmm_spin_us(NFC_I2C_HALF_US);
+	i2c_line(RWNFC_PIN_SDA, false);
+	tlmm_spin_us(NFC_I2C_HALF_US);
+	i2c_line(RWNFC_PIN_SCL, false);
+	tlmm_spin_us(NFC_I2C_HALF_US);
+}
+
+static void
+i2c_stop(void)
+{
+	i2c_line(RWNFC_PIN_SDA, false);
+	tlmm_spin_us(NFC_I2C_HALF_US);
+	(void)i2c_scl_high();
+	tlmm_spin_us(NFC_I2C_HALF_US);
+	i2c_line(RWNFC_PIN_SDA, true);
+	tlmm_spin_us(NFC_I2C_HALF_US);
+}
+
+static void
+i2c_bus_recover(void)
+{
+	i2c_line(RWNFC_PIN_SDA, true);
+	i2c_line(RWNFC_PIN_SCL, true);
+	tlmm_spin_us(NFC_I2C_HALF_US);
+	for (uint32_t n = 0u; n < 9u && !i2c_level(RWNFC_PIN_SDA); n++) {
+		i2c_line(RWNFC_PIN_SCL, false);
+		tlmm_spin_us(NFC_I2C_HALF_US);
+		(void)i2c_scl_high();
+		tlmm_spin_us(NFC_I2C_HALF_US);
+	}
+	i2c_stop();
+}
+
+static bool
+i2c_put_byte(uint8_t b)
+{
+	for (int bit = 7; bit >= 0; bit--) {
+		i2c_line(RWNFC_PIN_SDA, ((b >> bit) & 1u) != 0u);
+		tlmm_spin_us(NFC_I2C_HALF_US);
+		(void)i2c_scl_high();
+		tlmm_spin_us(NFC_I2C_HALF_US);
+		i2c_line(RWNFC_PIN_SCL, false);
+	}
+	i2c_line(RWNFC_PIN_SDA, true);
+	tlmm_spin_us(NFC_I2C_HALF_US);
+	(void)i2c_scl_high();
+	bool ack = !i2c_level(RWNFC_PIN_SDA);
+	tlmm_spin_us(NFC_I2C_HALF_US);
+	i2c_line(RWNFC_PIN_SCL, false);
+	return ack;
+}
+
+static uint8_t
+i2c_get_byte(bool ack)
+{
+	uint8_t b = 0u;
+	i2c_line(RWNFC_PIN_SDA, true);
+	for (int bit = 7; bit >= 0; bit--) {
+		tlmm_spin_us(NFC_I2C_HALF_US);
+		(void)i2c_scl_high();
+		if (i2c_level(RWNFC_PIN_SDA)) {
+			b |= (uint8_t)(1u << bit);
+		}
+		tlmm_spin_us(NFC_I2C_HALF_US);
+		i2c_line(RWNFC_PIN_SCL, false);
+	}
+	i2c_line(RWNFC_PIN_SDA, !ack);
+	tlmm_spin_us(NFC_I2C_HALF_US);
+	(void)i2c_scl_high();
+	tlmm_spin_us(NFC_I2C_HALF_US);
+	i2c_line(RWNFC_PIN_SCL, false);
+	i2c_line(RWNFC_PIN_SDA, true);
+	return b;
+}
+
+static int
+k_nfc_i2c_write(void *c, uint8_t addr, const uint8_t *buf, uint32_t len)
+{
+	(void)c;
+	if (nfc_tlmm == 0) {
+		return -ENODEV;
+	}
+	uint32_t saved_sda = tlmm_rd(NFC_GPIO_CFG(RWNFC_PIN_SDA));
+	uint32_t saved_scl = tlmm_rd(NFC_GPIO_CFG(RWNFC_PIN_SCL));
+	i2c_bus_recover();
+	i2c_start();
+	bool ok = i2c_put_byte((uint8_t)(addr << 1));
+	for (uint32_t i = 0u; ok && i < len; i++) {
+		ok = i2c_put_byte(buf[i]);
+	}
+	i2c_stop();
+	tlmm_wr(NFC_GPIO_CFG(RWNFC_PIN_SDA), saved_sda);
+	tlmm_wr(NFC_GPIO_CFG(RWNFC_PIN_SCL), saved_scl);
+	return ok ? 0 : -EIO;
+}
+
+static int
+k_nfc_i2c_read(void *c, uint8_t addr, uint8_t *buf, uint32_t len)
+{
+	(void)c;
+	if (nfc_tlmm == 0) {
+		return -ENODEV;
+	}
+	uint32_t saved_sda = tlmm_rd(NFC_GPIO_CFG(RWNFC_PIN_SDA));
+	uint32_t saved_scl = tlmm_rd(NFC_GPIO_CFG(RWNFC_PIN_SCL));
+	i2c_start();
+	bool ok = i2c_put_byte((uint8_t)((addr << 1) | 1u));
+	if (ok) {
+		for (uint32_t i = 0u; i < len; i++) {
+			buf[i] = i2c_get_byte(i + 1u < len);
+		}
+	}
+	i2c_stop();
+	tlmm_wr(NFC_GPIO_CFG(RWNFC_PIN_SDA), saved_sda);
+	tlmm_wr(NFC_GPIO_CFG(RWNFC_PIN_SCL), saved_scl);
+	return ok ? 0 : -EIO;
+}
+
+static void
+k_nfc_set_ven(void *c, bool high)
+{
+	(void)c;
+	if (nfc_tlmm == 0) {
+		return;
+	}
+	tlmm_wr(NFC_GPIO_IO(RWNFC_PIN_VEN), high ? 2u : 0u);
+	tlmm_wr(NFC_GPIO_CFG(RWNFC_PIN_VEN), NFC_CFG_PULL_NONE | NFC_CFG_OE | egpio_bit(RWNFC_PIN_VEN));
+}
+
+static bool
+k_nfc_get_irq(void *c)
+{
+	(void)c;
+	if (nfc_tlmm == 0) {
+		return false;
+	}
+	/* Configure GPIO75 as input with pull-down matching nfc_int_active */
+	uint32_t cfg = tlmm_rd(NFC_GPIO_CFG(RWNFC_PIN_IRQ));
+	if ((cfg & NFC_CFG_OE) != 0u || ((cfg >> 2) & 0xfu) != 0u) {
+		tlmm_wr(NFC_GPIO_CFG(RWNFC_PIN_IRQ), NFC_CFG_PULL_DOWN | egpio_bit(RWNFC_PIN_IRQ));
+	}
+	return (tlmm_rd(NFC_GPIO_IO(RWNFC_PIN_IRQ)) & 1u) != 0u;
+}
+
+static bool
+k_nfc_get_clkreq(void *c)
+{
+	(void)c;
+	if (nfc_tlmm == 0) {
+		return false;
+	}
+	return (tlmm_rd(NFC_GPIO_IO(RWNFC_PIN_CLKREQ)) & 1u) != 0u;
+}
+
+static void
+k_nfc_delay_ms(void *c, uint32_t ms)
+{
+	(void)c;
+	if (rwnfc_leaving || !ml_get_interrupts_enabled()) {
+		tlmm_spin_us(ms * 1000u);
+	} else {
+		delay_for_interval(ms, NSEC_PER_MSEC);
+	}
+}
+
+static const char *
+chip_name(uint32_t chip)
+{
+	switch (chip) {
+	case RWNFC_CHIP_NXP_SN300: return "nxp-sn300";
+	case RWNFC_CHIP_ST_ST21:   return "st-st21nfc";
+	default:                   return "none";
+	}
+}
+
+static int
+sysctl_nx789j_nfc_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+                        struct sysctl_req *req)
+{
+	struct rwnfc_info info;
+	char buf[320];
+
+	lck_mtx_lock(&rwnfc_lock);
+	rwnfc_snapshot_info(&rwnfc_kern, &info);
+	lck_mtx_unlock(&rwnfc_lock);
+
+	int len = snprintf(buf, sizeof(buf),
+	    "chip=%s addr=%#x pwr=%u nci=%u poll=%u ver=%#x mfr=%#x max_ctrl=%u "
+	    "irq=%u clkreq=%u feat=%#x tx=%u rx=%u i2c_err=%u tags=%u err=%d",
+	    chip_name(info.chip_type), info.i2c_addr, info.powered, info.nci_ready, info.polling,
+	    info.nci_version, info.mfr_id, info.max_ctrl_payload,
+	    info.irq_level, info.clkreq_level, info.nfcc_features,
+	    info.tx_frames, info.rx_frames, info.i2c_errors, info.tags_seen, info.last_err);
+	if (len < 0) {
+		return EINVAL;
+	}
+	if ((size_t)len >= sizeof(buf)) {
+		len = (int)sizeof(buf) - 1;
+	}
+	return SYSCTL_OUT(req, buf, (size_t)len + 1u);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_nfc_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_nfc_stats, "A", "NX789J NFC (SN300/ST21NFC) NCI 2.0 telemetry (read-only)");
+
+static int
+sysctl_nx789j_nfc_ctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+                      struct sysctl_req *req)
+{
+	int val = 0;
+	lck_mtx_lock(&rwnfc_lock);
+	val = rwnfc_kern.polling ? 2 : (rwnfc_kern.nci_ready ? 1 : 0);
+	lck_mtx_unlock(&rwnfc_lock);
+
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err != 0 || req->newptr == USER_ADDR_NULL) {
+		return err;
+	}
+	if (!rwnfc_dev_ready || val < 0 || val > 2) {
+		return EINVAL;
+	}
+	int rc = 0;
+	lck_mtx_lock(&rwnfc_lock);
+	if (val == 0) {
+		rc = rwnfc_power_down(&rwnfc_kern);
+	} else if (val == 1) {
+		rc = rwnfc_auto_probe_and_init(&rwnfc_kern);
+	} else {
+		if (!rwnfc_kern.nci_ready) {
+			rc = rwnfc_auto_probe_and_init(&rwnfc_kern);
+		}
+		if (rc == 0) {
+			rc = rwnfc_start_discovery(&rwnfc_kern);
+		}
+	}
+	lck_mtx_unlock(&rwnfc_lock);
+	return rc < 0 ? -rc : 0;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_nfc_ctl, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_nfc_ctl, "I", "NX789J NFC control (0=standby, 1=probe+NCI init, 2=RF poll)");
+
+static int
+rwnfc_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
+{
+	return rwnfc_dev_ready ? 0 : ENXIO;
+}
+
+static int
+rwnfc_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
+{
+	return 0;
+}
+
+static int
+rwnfc_read(__unused dev_t dev, struct uio *uio, int ioflag)
+{
+	struct rwnfc_nci_frame fr;
+	int err = 0;
+
+	lck_mtx_lock(&rwnfc_lock);
+	for (;;) {
+		if (rwnfc_rxq_pop(&rwnfc_kern, &fr)) {
+			break;
+		}
+		if (rwnfc_kern.nci_ready && rwnfc_poll_once(&rwnfc_kern, 0u) == 0 &&
+		    rwnfc_rxq_pop(&rwnfc_kern, &fr)) {
+			break;
+		}
+		if (ioflag & IO_NDELAY) {
+			lck_mtx_unlock(&rwnfc_lock);
+			return EAGAIN;
+		}
+		struct timespec ts = { .tv_sec = 0, .tv_nsec = 25 * NSEC_PER_MSEC };
+		err = msleep(&rwnfc_wait_chan, &rwnfc_lock, PZERO | PCATCH, "redwood-nfc-r", &ts);
+		if (err && err != EWOULDBLOCK) {
+			lck_mtx_unlock(&rwnfc_lock);
+			return err;
+		}
+	}
+	lck_mtx_unlock(&rwnfc_lock);
+
+	size_t want = (size_t)uio_resid(uio);
+	if (want < fr.len) {
+		return EMSGSIZE;
+	}
+	return uiomove((caddr_t)fr.data, (int)fr.len, uio);
+}
+
+static int
+rwnfc_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+{
+	size_t len = (size_t)uio_resid(uio);
+	if (len < RWNFC_NCI_HDR_LEN || len > RWNFC_NCI_MAX_FRAME) {
+		return EMSGSIZE;
+	}
+	uint8_t buf[RWNFC_NCI_MAX_FRAME];
+	int err = uiomove((caddr_t)buf, (int)len, uio);
+	if (err != 0) {
+		return err;
+	}
+	lck_mtx_lock(&rwnfc_lock);
+	int rc = rwnfc_send_frame(&rwnfc_kern, buf, (uint32_t)len);
+	lck_mtx_unlock(&rwnfc_lock);
+	return rc < 0 ? -rc : 0;
+}
+
+static int
+rwnfc_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __unused struct proc *p)
+{
+	if (!rwnfc_dev_ready) {
+		return ENXIO;
+	}
+	int rc = 0;
+	switch (cmd) {
+	case RWNFC_IOC_GET_INFO:
+		lck_mtx_lock(&rwnfc_lock);
+		rwnfc_snapshot_info(&rwnfc_kern, (struct rwnfc_info *)(void *)data);
+		lck_mtx_unlock(&rwnfc_lock);
+		return 0;
+	case RWNFC_IOC_POWER: {
+		uint32_t on = *(uint32_t *)(void *)data;
+		lck_mtx_lock(&rwnfc_lock);
+		rc = on ? rwnfc_hw_reset(&rwnfc_kern, rwnfc_kern.chip_type) : rwnfc_power_down(&rwnfc_kern);
+		lck_mtx_unlock(&rwnfc_lock);
+		return rc < 0 ? -rc : 0;
+	}
+	case RWNFC_IOC_NCI_INIT:
+		lck_mtx_lock(&rwnfc_lock);
+		rc = rwnfc_auto_probe_and_init(&rwnfc_kern);
+		rwnfc_snapshot_info(&rwnfc_kern, (struct rwnfc_info *)(void *)data);
+		lck_mtx_unlock(&rwnfc_lock);
+		return rc < 0 ? -rc : 0;
+	case RWNFC_IOC_DISCOVER: {
+		uint32_t start = *(uint32_t *)(void *)data;
+		lck_mtx_lock(&rwnfc_lock);
+		rc = start ? rwnfc_start_discovery(&rwnfc_kern) : rwnfc_stop_discovery(&rwnfc_kern);
+		lck_mtx_unlock(&rwnfc_lock);
+		return rc < 0 ? -rc : 0;
+	}
+	case RWNFC_IOC_XCHG_NCI: {
+		struct rwnfc_xchg *x = (struct rwnfc_xchg *)(void *)data;
+		uint32_t out_len = 0u;
+		uint32_t tmo = x->timeout_ms ? x->timeout_ms : 200u;
+		if (tmo > 5000u) {
+			tmo = 5000u;
+		}
+		lck_mtx_lock(&rwnfc_lock);
+		rc = rwnfc_xchg_cmd(&rwnfc_kern, x->tx, x->tx_len, x->rx, sizeof(x->rx), &out_len, tmo);
+		x->rx_len = (uint16_t)out_len;
+		lck_mtx_unlock(&rwnfc_lock);
+		return rc < 0 ? -rc : 0;
+	}
+	case RWNFC_IOC_GET_TAG:
+		lck_mtx_lock(&rwnfc_lock);
+		*(struct rwnfc_tag_info *)(void *)data = rwnfc_kern.last_tag;
+		lck_mtx_unlock(&rwnfc_lock);
+		return 0;
+	default:
+		return ENOTTY;
+	}
+}
+
+static const struct cdevsw rwnfc_cdevsw = {
+	.d_open     = rwnfc_open,
+	.d_close    = rwnfc_close,
+	.d_read     = rwnfc_read,
+	.d_write    = rwnfc_write,
+	.d_ioctl    = rwnfc_ioctl,
+	.d_stop     = eno_stop,
+	.d_reset    = eno_reset,
+	.d_select   = eno_select,
+	.d_mmap     = eno_mmap,
+	.d_strategy = eno_strat,
+	.d_type     = 0,
+};
+
+void
+redwood_nfc_init(void)
+{
+	if (!hakios_soc_is_sm8750()) {
+		return;
+	}
+	nfc_tlmm = ml_io_map(RWNFC_TLMM_PHYS, RWNFC_TLMM_SIZE);
+	if (nfc_tlmm == 0) {
+		printf("redwood-nfc: failed to map SM8750 TLMM\n");
+		return;
+	}
+	struct rwnfc_ops ops = {
+		.cookie     = NULL,
+		.i2c_write  = k_nfc_i2c_write,
+		.i2c_read   = k_nfc_i2c_read,
+		.set_ven    = k_nfc_set_ven,
+		.get_irq    = k_nfc_get_irq,
+		.get_clkreq = k_nfc_get_clkreq,
+		.delay_ms   = k_nfc_delay_ms,
+	};
+	lck_mtx_lock(&rwnfc_lock);
+	rwnfc_ctx_init(&rwnfc_kern, &ops);
+	rwnfc_dev_ready = true;
+	lck_mtx_unlock(&rwnfc_lock);
+
+	int maj = cdevsw_add(-1, &rwnfc_cdevsw);
+	if (maj >= 0) {
+		(void)devfs_make_node(makedev(maj, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0600, "redwood-nfc");
+	}
+	/* Strictly passive standby at boot (zero I2C/GPIO writes unless nfc=1 or sysctl) */
+	uint32_t auto_nfc = 0u;
+	if (PE_parse_boot_argn("nfc", &auto_nfc, sizeof(auto_nfc)) && auto_nfc != 0u) {
+		lck_mtx_lock(&rwnfc_lock);
+		int rc = rwnfc_auto_probe_and_init(&rwnfc_kern);
+		if (rc == 0 && auto_nfc >= 2u) {
+			(void)rwnfc_start_discovery(&rwnfc_kern);
+		}
+		lck_mtx_unlock(&rwnfc_lock);
+		printf("redwood-nfc: boot probe rc=%d chip=%s addr=%#x ver=%#x mfr=%#x\n",
+		    rc, chip_name((uint32_t)rwnfc_kern.chip_type), rwnfc_kern.i2c_addr,
+		    rwnfc_kern.nci_version, rwnfc_kern.mfr_id);
+	} else {
+		printf("redwood-nfc: /dev/redwood-nfc ready (standby, SN300 0x28 / ST21NFC 0x08 auto-probe)\n");
+	}
+}
+
+void
+redwood_nfc_quiesce(void)
+{
+	rwnfc_leaving = true;
+	if (nfc_tlmm != 0 && rwnfc_kern.powered) {
+		k_nfc_set_ven(NULL, false);
+		rwnfc_kern.powered = false;
+		rwnfc_kern.nci_ready = false;
+		rwnfc_kern.polling = false;
+	}
+}
+#endif /* KERNEL */

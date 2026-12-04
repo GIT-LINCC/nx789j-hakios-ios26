@@ -86,6 +86,11 @@ int qcom_usb_data_ready(void);
 uint32_t qcom_usb_data_generation(void);
 void qcom_usb_data_flush_rx(void);
 
+/* Phase U1 DRD coordination: pause/resume DWC3 device mode while keeping SID 0x40 bypass lease. */
+int qcom_usb_debug_suspend_for_host(void);
+int qcom_usb_debug_resume_device(void);
+int qcom_usb_debug_is_suspended(void);
+
 int qcom_usb_debug_register_screenshot(qcom_usb_screenshot_capture capture, void *cookie);
 int qcom_usb_debug_register_framebuffer(const struct qcom_usb_framebuffer *framebuffer);
 

@@ -281,6 +281,7 @@ SYSCTL_INT(_kern_redwood, OID_AUTO, battery_from_dsp, CTLFLAG_RD | CTLFLAG_LOCKE
     &battery_source_dsp, 0, "1 when the values come from the audio DSP's battery manager");
 
 extern void RedwoodBatteryReport(const void *state, unsigned size);     /* iokit/Kernel/RedwoodBattery.cpp */
+extern void redwood_usb_drd_on_battmgr(int usb_scope, int cc_orient, int usb_online) __attribute__((weak));
 
 void
 redwood_battery_report(const struct redwood_battery_state *b)
@@ -320,6 +321,9 @@ redwood_battery_report(const struct redwood_battery_state *b)
 	usbc_cc_orient = b->typec_cc_orient;
 	battery_source_dsp = 1;
 	battery_updates++;
+	if (redwood_usb_drd_on_battmgr != NULL) {
+		redwood_usb_drd_on_battmgr(usbc_scope, usbc_cc_orient, usbc_online);
+	}
 	RedwoodBatteryReport(b, sizeof(*b));
 }
 
