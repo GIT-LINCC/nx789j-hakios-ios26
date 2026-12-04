@@ -30,8 +30,10 @@
 #include <mach/mach_time.h>
 #include <pthread.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <zlib.h>
+#include "cam3ad_client.h"
 #include "nx789j_spectra.h"
 
 extern void redwood_camera_say(const char *format, ...) __attribute__((format(printf, 1, 2)));
@@ -57,6 +59,229 @@ _Static_assert(sizeof(struct spg4_preset_delta_desc) == 20u, "spg4_preset_delta_
 _Static_assert(sizeof(struct spg4_preset_footer) == 24u, "spg4_preset_footer ABI mismatch");
 
 /* ---- Pure SPG3 Parser & Fixed-Point 3A Encoders (host-testable under ASan+UBSan) ------------ */
+
+static inline int32_t
+sign_ext_17(uint32_t v)
+{
+	v &= 0x1FFFFu;
+	return (v & 0x10000u) ? ((int32_t)v - 0x20000) : (int32_t)v;
+}
+
+static inline int32_t
+sign_ext_12(uint32_t v)
+{
+	v &= 0xFFFu;
+	return (v & 0x800u) ? ((int32_t)v - 0x1000) : (int32_t)v;
+}
+
+static inline uint32_t
+rd_u32_le(const uint8_t *p)
+{
+	uint32_t v;
+	memcpy(&v, p, sizeof(v));
+	return v;
+}
+
+static inline uint64_t
+rd_u64_le(const uint8_t *p)
+{
+	uint64_t v;
+	memcpy(&v, p, sizeof(v));
+	return v;
+}
+
+bool
+spg3_validate_ltm203_master_scale_512b(const uint8_t *lut512, uint32_t *bad_idx_out)
+{
+	/*
+	 * Exact Titan 980 silicon 0x04004508 Master Scale LUT (64 x u64 = 512 B, verified from
+	 * libhwliqinterface2.so @0x24de38..0x24deb8):
+	 *   u64[i] = ((uint64_t)(delta17 & 0x1FFFF) << 17) | (base17 & 0x1FFFF)
+	 * Enforces: upper 30 bits == 0, non-negative 17-bit base in [0..65535], and every PWL slope
+	 * delta17[i] matches base17[i+1] - base17[i] within +/-1 LSB (eliminates RGB(0,0,0) black halo!).
+	 */
+	if (lut512 == NULL) {
+		if (bad_idx_out != NULL) *bad_idx_out = 0u;
+		return false;
+	}
+	int32_t bases[64];
+	int32_t deltas[64];
+	for (uint32_t i = 0u; i < 64u; i++) {
+		uint64_t q = rd_u64_le(lut512 + (size_t)i * 8u);
+		if ((q >> 34) != 0ULL) {
+			if (bad_idx_out != NULL) *bad_idx_out = i;
+			return false;
+		}
+		int32_t b = sign_ext_17((uint32_t)(q & 0x1FFFFULL));
+		int32_t d = sign_ext_17((uint32_t)((q >> 17) & 0x1FFFFULL));
+		if (b < 0 || b > 65535) {
+			if (bad_idx_out != NULL) *bad_idx_out = i;
+			return false;
+		}
+		bases[i] = b;
+		deltas[i] = d;
+	}
+	for (uint32_t i = 0u; i < 64u; i++) {
+		if (i + 1u < 64u) {
+			int32_t exp = bases[i + 1u] - bases[i];
+			int32_t diff = deltas[i] - exp;
+			if (diff < -1 || diff > 1) {
+				if (bad_idx_out != NULL) *bad_idx_out = i;
+				return false;
+			}
+		} else {
+			if (deltas[i] < -4096 || deltas[i] > 4096 || bases[i] + deltas[i] < 0) {
+				if (bad_idx_out != NULL) *bad_idx_out = i;
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+bool
+spg3_validate_ltm203_pwl12_lut(const uint8_t *lut, uint32_t count, uint32_t *bad_idx_out)
+{
+	if (lut == NULL || count < 2u || count > 256u) {
+		if (bad_idx_out != NULL) *bad_idx_out = 0u;
+		return false;
+	}
+	for (uint32_t i = 0u; i < count; i++) {
+		uint32_t w = rd_u32_le(lut + (size_t)i * 4u);
+		if ((w >> 24) != 0u) {
+			if (bad_idx_out != NULL) *bad_idx_out = i;
+			return false;
+		}
+		int32_t b = (int32_t)(w & 0xFFFu);
+		int32_t d = sign_ext_12((w >> 12) & 0xFFFu);
+		if (i + 1u < count) {
+			uint32_t nw = rd_u32_le(lut + (size_t)(i + 1u) * 4u);
+			int32_t nb = (int32_t)(nw & 0xFFFu);
+			int32_t diff = d - (nb - b);
+			if (diff < -1 || diff > 1) {
+				if (bad_idx_out != NULL) *bad_idx_out = i;
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+bool
+spg3_validate_live_ltm203_bundle(const uint8_t lut_mc_256[256], const uint8_t lut_ms_512[512],
+    const uint8_t lut_sc_64[64], const uint8_t lut_ss_64[64])
+{
+	if (lut_mc_256 == NULL || lut_ms_512 == NULL || lut_sc_64 == NULL || lut_ss_64 == NULL) {
+		return false;
+	}
+	if (!spg3_validate_ltm203_pwl12_lut(lut_mc_256, 64u, NULL) ||
+	    !spg3_validate_ltm203_master_scale_512b(lut_ms_512, NULL) ||
+	    !spg3_validate_ltm203_pwl12_lut(lut_sc_64, 16u, NULL) ||
+	    !spg3_validate_ltm203_pwl12_lut(lut_ss_64, 16u, NULL)) {
+		return false;
+	}
+	/* Reject uninitialized / all-zero / flat-degenerate curves before writing silicon DMI! */
+	uint32_t mc_start = rd_u32_le(lut_mc_256) & 0xFFFu;
+	uint32_t mc_end   = rd_u32_le(lut_mc_256 + 63u * 4u) & 0xFFFu;
+	if (mc_start > 256u || mc_end < 512u || mc_end > 4095u) {
+		return false;
+	}
+	uint32_t prev_mc = mc_start;
+	for (uint32_t i = 1u; i < 64u; i++) {
+		uint32_t cur = rd_u32_le(lut_mc_256 + (size_t)i * 4u) & 0xFFFu;
+		if (cur + 2u < prev_mc) {
+			return false; /* Master curve must be non-decreasing */
+		}
+		prev_mc = cur;
+	}
+	int32_t ms0 = sign_ext_17((uint32_t)(rd_u64_le(lut_ms_512) & 0x1FFFFULL));
+	if (ms0 < 0x20 || ms0 > 0x2000) {
+		return false; /* Stock OV50E40 Master Scale starts in [0x5a..0x27a]; reject flat-zero! */
+	}
+	return true;
+}
+
+static bool
+spg3_read_base_u32(const uint8_t *blob, const struct spg3_buf_desc *bufs,
+    const struct spg3_chunk_desc *chunks, uint32_t bid, uint32_t off, uint32_t *val_out)
+{
+	const struct spg3_buf_desc *bd = &bufs[bid];
+	for (uint32_t c = 0u; c < bd->num_chunks; c++) {
+		const struct spg3_chunk_desc *ch = &chunks[bd->first_chunk + c];
+		if (off >= ch->dst_offset && ch->length >= 4u && off - ch->dst_offset <= ch->length - 4u) {
+			*val_out = rd_u32_le(blob + ch->file_offset + (off - ch->dst_offset));
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool
+spg3_lookup_reloc_dmi(const uint8_t *blob, const struct spg3_buf_desc *bufs,
+    const struct spg3_chunk_desc *chunks, const struct spg3_reloc_desc *relocs,
+    uint32_t num_relocs, uint32_t sbid, uint32_t soff, uint32_t *dmi_addr_out, uint32_t *dmi_len_out)
+{
+	for (uint32_t r = 0u; r < num_relocs; r++) {
+		const struct spg3_reloc_desc *rl = &relocs[r];
+		if (rl->shift8 != 0u || rl->src_buf_id != sbid || rl->src_offset != soff || rl->dst_offset < 4u) {
+			continue;
+		}
+		uint32_t w0 = 0u, w2 = 0u;
+		if (spg3_read_base_u32(blob, bufs, chunks, rl->dst_buf_id, rl->dst_offset - 4u, &w0) &&
+		    spg3_read_base_u32(blob, bufs, chunks, rl->dst_buf_id, rl->dst_offset + 4u, &w2)) {
+			uint32_t op = w0 >> 24;
+			if (op == 1u || op == 2u) {
+				*dmi_addr_out = w2;
+				*dmi_len_out = (w0 & 0xFFFFu) + 1u;
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+static bool
+spg4_read_stage_u32(const uint8_t *blob, const struct spg4_stage_desc *stages,
+    const struct spg4_chunk_desc *chunks, uint32_t upto_st, uint32_t bid, uint32_t off, uint32_t *val_out)
+{
+	for (int32_t s = (int32_t)upto_st; s >= 0; s--) {
+		const struct spg4_stage_desc *st = &stages[s];
+		for (uint32_t c = 0u; c < st->num_chunks; c++) {
+			const struct spg4_chunk_desc *ch = &chunks[st->first_chunk + c];
+			if (ch->buf_id == bid && off >= ch->dst_offset && ch->length >= 4u &&
+			    off - ch->dst_offset <= ch->length - 4u) {
+				*val_out = rd_u32_le(blob + ch->file_offset + (off - ch->dst_offset));
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+static bool
+spg4_lookup_stage_dmi(const uint8_t *blob, const struct spg4_stage_desc *stages,
+    const struct spg4_chunk_desc *chunks, const struct spg4_reloc_desc *relocs,
+    uint32_t st_i, uint32_t sbid, uint32_t soff, uint32_t *dmi_addr_out, uint32_t *dmi_len_out)
+{
+	const struct spg4_stage_desc *st = &stages[st_i];
+	for (uint32_t r = 0u; r < st->num_relocs; r++) {
+		const struct spg4_reloc_desc *rl = &relocs[st->first_reloc + r];
+		if (rl->shift8 != 0u || rl->src_buf_id != sbid || rl->src_offset != soff || rl->dst_offset < 4u) {
+			continue;
+		}
+		uint32_t w0 = 0u, w2 = 0u;
+		if (spg4_read_stage_u32(blob, stages, chunks, st_i, rl->dst_buf_id, rl->dst_offset - 4u, &w0) &&
+		    spg4_read_stage_u32(blob, stages, chunks, st_i, rl->dst_buf_id, rl->dst_offset + 4u, &w2)) {
+			uint32_t op = w0 >> 24;
+			if (op == 1u || op == 2u) {
+				*dmi_addr_out = w2;
+				*dmi_len_out = (w0 & 0xFFFFu) + 1u;
+				return true;
+			}
+		}
+	}
+	return false;
+}
 
 static bool
 range_ok(size_t total, uint64_t off, uint64_t count, uint64_t elem_sz)
@@ -200,6 +425,77 @@ spg3_parse_and_validate(const uint8_t *blob, size_t blob_size, struct spg3_parse
 		if (p->buf_id >= h->num_bufs ||
 		    (uint64_t)p->offset + sz > bufs[p->buf_id].alloc_size) {
 			return false;
+		}
+	}
+
+	/* Hard N3a-2 gate: validate ALL base & ADRC-preset LTM203 PWL LUTs (eliminates RGB(0,0,0) black halo!)
+	 * and capture exact OFE LTM203 DMI target descriptors for N3a-1 live libhwliqinterface2.so injection. */
+	for (uint32_t r = 0u; r < h->num_relocs; r++) {
+		const struct spg3_reloc_desc *rl = &relocs[r];
+		if (rl->shift8 != 0u || rl->dst_offset < 4u) {
+			continue;
+		}
+		uint32_t w0 = 0u, w2 = 0u;
+		if (!spg3_read_base_u32(blob, bufs, chunks, rl->dst_buf_id, rl->dst_offset - 4u, &w0) ||
+		    !spg3_read_base_u32(blob, bufs, chunks, rl->dst_buf_id, rl->dst_offset + 4u, &w2)) {
+			continue;
+		}
+		uint32_t op = w0 >> 24;
+		uint32_t dlen = (w0 & 0xFFFFu) + 1u;
+		if ((op == 1u || op == 2u) && w2 == SPG3_OFE_DMI_LTM_MSCALE && dlen == 512u) {
+			const struct spg3_buf_desc *sbd = &bufs[rl->src_buf_id];
+			for (uint32_t c = 0u; c < sbd->num_chunks; c++) {
+				const struct spg3_chunk_desc *ch = &chunks[sbd->first_chunk + c];
+				if (rl->src_offset >= ch->dst_offset && ch->length >= 512u &&
+				    rl->src_offset - ch->dst_offset <= ch->length - 512u) {
+					const uint8_t *pay = blob + ch->file_offset + (rl->src_offset - ch->dst_offset);
+					if (!spg3_validate_ltm203_master_scale_512b(pay, NULL)) {
+						return false;
+					}
+					break;
+				}
+			}
+		}
+	}
+
+	bool captured_ltm = false;
+	for (uint32_t pr = 0u; pr < h->num_presets; pr++) {
+		if (presets[pr].pad != SPG3_PRESET_KIND_OFE_ADRC) {
+			continue;
+		}
+		for (uint32_t di = 0u; di < presets[pr].num_deltas; di++) {
+			const struct spg3_delta_desc *dl = &deltas[presets[pr].first_delta + di];
+			uint32_t dmi_addr = 0u, dmi_len = 0u;
+			bool has_dmi = spg3_lookup_reloc_dmi(blob, bufs, chunks, relocs, h->num_relocs,
+			    dl->buf_id, dl->dst_offset, &dmi_addr, &dmi_len);
+			if (dl->length == 512u && (!has_dmi || dmi_addr == SPG3_OFE_DMI_LTM_MSCALE)) {
+				if (!spg3_validate_ltm203_master_scale_512b(blob + dl->file_offset, NULL)) {
+					return false;
+				}
+			} else if (has_dmi && dmi_addr == SPG3_OFE_DMI_LTM_MCURVE && dl->length == 256u) {
+				if (!spg3_validate_ltm203_pwl12_lut(blob + dl->file_offset, 64u, NULL)) {
+					return false;
+				}
+			} else if (dl->length == 64u &&
+			    (!has_dmi || dmi_addr == SPG3_OFE_DMI_LTM_SCURVE || dmi_addr == SPG3_OFE_DMI_LTM_SSCALE)) {
+				if (!spg3_validate_ltm203_pwl12_lut(blob + dl->file_offset, 16u, NULL)) {
+					return false;
+				}
+			}
+			if (!captured_ltm && has_dmi && dmi_len == dl->length &&
+			    (dmi_addr == SPG3_OFE_DMI_LTM_MCURVE || dmi_addr == SPG3_OFE_DMI_LTM_MSCALE ||
+			     dmi_addr == SPG3_OFE_DMI_LTM_SCURVE || dmi_addr == SPG3_OFE_DMI_LTM_SSCALE) &&
+			    out->num_ltm_targets < SPG3_MAX_LTM_TARGETS) {
+				struct spg_ltm_target *t = &out->ltm_targets[out->num_ltm_targets++];
+				t->stage_idx = 0u;
+				t->dmi_addr = dmi_addr;
+				t->buf_id = dl->buf_id;
+				t->dst_offset = dl->dst_offset;
+				t->length = dl->length;
+			}
+		}
+		if (out->num_ltm_targets > 0u) {
+			captured_ltm = true;
 		}
 	}
 
@@ -612,6 +908,88 @@ spg4_parse_and_validate(const uint8_t *blob, size_t blob_size, struct spg4_parse
 		}
 		num_presets = ftr.num_presets;
 		num_deltas = ftr.num_deltas;
+
+		/* Hard N3a-2 gate: validate ALL ADRC-preset LTM203 PWL LUTs & capture OFE LTM targets! */
+		bool captured_ltm = false;
+		for (uint32_t pi = 0u; pi < ftr.num_presets; pi++) {
+			if (presets[pi].pad != SPG3_PRESET_KIND_OFE_ADRC) {
+				continue;
+			}
+			for (uint32_t di = 0u; di < presets[pi].num_deltas; di++) {
+				const struct spg4_preset_delta_desc *dl = &deltas[presets[pi].first_delta + di];
+				uint32_t dmi_addr = 0u, dmi_len = 0u;
+				bool has_dmi = spg4_lookup_stage_dmi(blob, stages, chunks, relocs,
+				    dl->stage_idx, dl->buf_id, dl->dst_offset, &dmi_addr, &dmi_len);
+				if (dl->length == 512u && (!has_dmi || dmi_addr == SPG3_OFE_DMI_LTM_MSCALE)) {
+					if (!spg3_validate_ltm203_master_scale_512b(blob + dl->file_offset, NULL)) {
+						return false;
+					}
+				} else if (has_dmi && dmi_addr == SPG3_OFE_DMI_LTM_MCURVE && dl->length == 256u) {
+					if (!spg3_validate_ltm203_pwl12_lut(blob + dl->file_offset, 64u, NULL)) {
+						return false;
+					}
+				} else if (dl->length == 64u &&
+				    (!has_dmi || dmi_addr == SPG3_OFE_DMI_LTM_SCURVE || dmi_addr == SPG3_OFE_DMI_LTM_SSCALE)) {
+					if (!spg3_validate_ltm203_pwl12_lut(blob + dl->file_offset, 16u, NULL)) {
+						return false;
+					}
+				}
+				if (!captured_ltm && has_dmi && dmi_len == dl->length &&
+				    (dmi_addr == SPG3_OFE_DMI_LTM_MCURVE || dmi_addr == SPG3_OFE_DMI_LTM_MSCALE ||
+				     dmi_addr == SPG3_OFE_DMI_LTM_SCURVE || dmi_addr == SPG3_OFE_DMI_LTM_SSCALE) &&
+				    out->num_ltm_targets < SPG4_MAX_LTM_TARGETS) {
+					struct spg_ltm_target *t = &out->ltm_targets[out->num_ltm_targets++];
+					t->stage_idx = dl->stage_idx;
+					t->dmi_addr = dmi_addr;
+					t->buf_id = dl->buf_id;
+					t->dst_offset = dl->dst_offset;
+					t->length = dl->length;
+				}
+			}
+			if (out->num_ltm_targets > 0u) {
+				captured_ltm = true;
+			}
+		}
+	}
+
+	/* Also enforce 17-bit LTM203 Master Scale integrity on base OFE stage chunks */
+	for (uint32_t s = 0u; s < h->num_stages; s++) {
+		if (ctxs[stages[s].ctx_id].core_id != 1u) {
+			continue;
+		}
+		const struct spg4_stage_desc *st = &stages[s];
+		for (uint32_t r = 0u; r < st->num_relocs; r++) {
+			const struct spg4_reloc_desc *rl = &relocs[st->first_reloc + r];
+			if (rl->shift8 != 0u || rl->dst_offset < 4u) {
+				continue;
+			}
+			uint32_t w0 = 0u, w2 = 0u;
+			if (!spg4_read_stage_u32(blob, stages, chunks, s, rl->dst_buf_id, rl->dst_offset - 4u, &w0) ||
+			    !spg4_read_stage_u32(blob, stages, chunks, s, rl->dst_buf_id, rl->dst_offset + 4u, &w2)) {
+				continue;
+			}
+			uint32_t op = w0 >> 24;
+			uint32_t dlen = (w0 & 0xFFFFu) + 1u;
+			if ((op == 1u || op == 2u) && w2 == SPG3_OFE_DMI_LTM_MSCALE && dlen == 512u) {
+				for (int32_t ps = (int32_t)s; ps >= 0; ps--) {
+					bool found_chunk = false;
+					const struct spg4_stage_desc *pst = &stages[ps];
+					for (uint32_t c = 0u; c < pst->num_chunks; c++) {
+						const struct spg4_chunk_desc *ch = &chunks[pst->first_chunk + c];
+						if (ch->buf_id == rl->src_buf_id && rl->src_offset >= ch->dst_offset &&
+						    ch->length >= 512u && rl->src_offset - ch->dst_offset <= ch->length - 512u) {
+							const uint8_t *pay = blob + ch->file_offset + (rl->src_offset - ch->dst_offset);
+							if (!spg3_validate_ltm203_master_scale_512b(pay, NULL)) {
+								return false;
+							}
+							found_chunk = true;
+							break;
+						}
+					}
+					if (found_chunk) break;
+				}
+			}
+		}
 	}
 
 	out->hdr = h;
@@ -863,6 +1241,37 @@ spg4_raw10_to_ds16_luma(const uint8_t *raw10, uint32_t width, uint32_t height,
 				       re[16] + ro[15] + re[18] + ro[17];
 			}
 			dst[dx] = (uint8_t)((sum + 32u) >> 6);
+		}
+	}
+}
+
+void
+spg4_raw10_to_ds4_luma(const uint8_t *raw10, uint32_t width, uint32_t height,
+    uint32_t stride, uint8_t *out_ds4)
+{
+	/*
+	 * Fast anti-aliased 4x4 box filter from RGGB MIPI_RAW10 (4096x3072 -> 1024x768 DS4 8-bit luma):
+	 * averages all 8 Bayer green MSBs (Gr0,Gr1 on even rows + Gb0,Gb1 on odd rows) per 4x4 block.
+	 */
+	if (raw10 == NULL || out_ds4 == NULL || width < 4u || height < 4u) {
+		return;
+	}
+	uint32_t ds_w = width / 4u;
+	uint32_t ds_h = height / 4u;
+	for (uint32_t dy = 0u; dy < ds_h; dy++) {
+		uint32_t y0 = dy * 4u;
+		const uint8_t *r0 = raw10 + (size_t)(y0 + 0u) * stride;
+		const uint8_t *r1 = r0 + stride;
+		const uint8_t *r2 = r1 + stride;
+		const uint8_t *r3 = r2 + stride;
+		uint8_t *dst = out_ds4 + (size_t)dy * ds_w;
+		for (uint32_t dx = 0u; dx < ds_w; dx++) {
+			size_t bo = (size_t)dx * 5u;
+			uint32_t sum = (uint32_t)r0[bo + 1u] + (uint32_t)r0[bo + 3u] +
+			               (uint32_t)r1[bo + 0u] + (uint32_t)r1[bo + 2u] +
+			               (uint32_t)r2[bo + 1u] + (uint32_t)r2[bo + 3u] +
+			               (uint32_t)r3[bo + 0u] + (uint32_t)r3[bo + 2u];
+			dst[dx] = (uint8_t)((sum + 4u) >> 3);
 		}
 	}
 }
@@ -1446,15 +1855,53 @@ spg4_estimate_centered_homography(const uint8_t *ref_raw10, const uint8_t *mov_r
 		}
 	}
 
-	/* 5. Strict physical sanity bounds: reject wild distortions / whip-pan blur */
+	/* 5. Hardened physical, parallax & inlier-residual bounds: prevent diagonal ghosting */
 	double shift = hypot(H[2], H[5]);
 	if (mean_shift_px_out != NULL) {
 		*mean_shift_px_out = (float)shift;
 	}
+	double det = H[0] * H[4] - H[1] * H[3];
+	double persp_corner = fabs(H[6]) * cx_img + fabs(H[7]) * cy_img;
 	if (!isfinite(shift) || shift > 80.0 ||
+	    !isfinite(det) || det < 0.85 || det > 1.18 ||
+	    !isfinite(persp_corner) || persp_corner > 0.08 ||
 	    fabs(H[0] - 1.0) > 0.04 || fabs(H[4] - 1.0) > 0.04 ||
 	    fabs(H[1]) > 0.04 || fabs(H[3]) > 0.04 ||
 	    fabs(H[6]) > 2.0e-5 || fabs(H[7]) > 2.0e-5) {
+		return false;
+	}
+
+	/* Verify worst-case corner warp displacement <= 96 px and projective denom stays well-conditioned */
+	static const double k_csx[4] = { -1.0,  1.0, -1.0,  1.0 };
+	static const double k_csy[4] = { -1.0, -1.0,  1.0,  1.0 };
+	for (int c = 0; c < 4; c++) {
+		double px = k_csx[c] * cx_img;
+		double py = k_csy[c] * cy_img;
+		double den = H[6] * px + H[7] * py + 1.0;
+		if (!isfinite(den) || den <= 0.80) {
+			return false;
+		}
+		double wx = (H[0] * px + H[1] * py + H[2]) / den;
+		double wy = (H[3] * px + H[4] * py + H[5]) / den;
+		if (hypot(wx - px, wy - py) > 96.0) {
+			return false;
+		}
+	}
+
+	/* Verify mean inlier reprojection residual under final H (rejects non-planar parallax/ghosting) */
+	double res_sum = 0.0;
+	int res_cnt = 0;
+	for (int k = 0; k < nvalid; k++) {
+		if (w_in[k] <= 0.0) continue;
+		double x = tx_c[k], y = ty_c[k];
+		double den = H[6] * x + H[7] * y + 1.0;
+		if (!isfinite(den) || fabs(den) < 0.5) continue;
+		double wx = (H[0] * x + H[1] * y + H[2]) / den;
+		double wy = (H[3] * x + H[4] * y + H[5]) / den;
+		res_sum += hypot(wx - (x + tdx[k]), wy - (y + tdy[k]));
+		res_cnt++;
+	}
+	if (res_cnt < 3 || (res_sum / (double)res_cnt) > 2.2) {
 		return false;
 	}
 
@@ -1462,6 +1909,134 @@ spg4_estimate_centered_homography(const uint8_t *ref_raw10, const uint8_t *mov_r
 		out_h9[i] = H[i];
 	}
 	out_h9[8] = 0.0; /* Titan 980 ICA1 adds implicit +1.0 to h22 */
+	return true;
+}
+
+bool
+spg4_align_burst_frames(const uint8_t *const *raw_frames, uint32_t num_frames,
+    uint32_t raw_w, uint32_t raw_h, uint32_t raw_stride,
+    spg4_swreg_rpc_fn swreg_fn, void *swreg_user,
+    struct spg4_burst_align_result *out)
+{
+	if (raw_frames == NULL || out == NULL || num_frames < 2u || num_frames > SPG4_MAX_RAW_FRAMES ||
+	    raw_w < 64u || raw_h < 64u || raw_stride < (raw_w * 5u) / 4u) {
+		return false;
+	}
+	for (uint32_t i = 0u; i < num_frames; i++) {
+		if (raw_frames[i] == NULL) {
+			return false;
+		}
+	}
+	memset(out, 0, sizeof(*out));
+	const double id_h9[9] = { 1.0, 0.0, 0.0,  0.0, 1.0, 0.0,  0.0, 0.0, 0.0 };
+	uint32_t id_hw[9];
+	spg4_encode_ica1_matrix_hw(id_h9, id_hw);
+
+	/* 1. Primary path: genuine Stock Qualcomm libswregistrationalgo.so via CAM3AD_OP_SWREG (DS4 luma) */
+	if (swreg_fn != NULL) {
+		uint32_t ds4_w = raw_w / 4u;
+		uint32_t ds4_h = raw_h / 4u;
+		size_t ds4_sz = (size_t)ds4_w * (size_t)ds4_h;
+		uint8_t *ds4_pool = (uint8_t *)malloc(ds4_sz * (size_t)num_frames);
+		if (ds4_pool != NULL) {
+			const uint8_t *ds4_ptrs[SPG4_MAX_RAW_FRAMES];
+			for (uint32_t i = 0u; i < num_frames; i++) {
+				uint8_t *dst = ds4_pool + (size_t)i * ds4_sz;
+				spg4_raw10_to_ds4_luma(raw_frames[i], raw_w, raw_h, raw_stride, dst);
+				ds4_ptrs[i] = dst;
+			}
+			struct spg4_swreg_burst_out sw;
+			memset(&sw, 0, sizeof(sw));
+			bool sw_ok = swreg_fn(ds4_ptrs, num_frames, ds4_w, ds4_h, raw_w, raw_h, &sw, swreg_user);
+			free(ds4_pool);
+			if (sw_ok && sw.anchor_index < num_frames) {
+				out->used_stock_swreg = true;
+				out->anchor_index = sw.anchor_index;
+				out->ordered_src_idx[0] = sw.anchor_index;
+				float anchor_sharp = sw.frames[sw.anchor_index].sharpness_score;
+				uint32_t slot = 0u;
+				for (uint32_t i = 0u; i < num_frames; i++) {
+					if (i == sw.anchor_index) {
+						continue;
+					}
+					const struct spg4_swreg_frame_info *fi = &sw.frames[i];
+					bool too_blurry = (anchor_sharp > 10.0f &&
+					    fi->sharpness_score > 0.0f &&
+					    fi->sharpness_score < anchor_sharp * 0.65f);
+					if (too_blurry) {
+						out->ordered_src_idx[slot + 1u] = sw.anchor_index;
+						memcpy(out->ica_mats[slot], id_hw, sizeof(id_hw));
+						out->blur_dropped++;
+					} else if (!fi->accepted) {
+						out->ordered_src_idx[slot + 1u] = sw.anchor_index;
+						memcpy(out->ica_mats[slot], id_hw, sizeof(id_hw));
+						out->align_failed++;
+					} else {
+						out->ordered_src_idx[slot + 1u] = i;
+						memcpy(out->ica_mats[slot], fi->ica1_hw, sizeof(id_hw));
+						if (fi->max_corner_disp_px > out->max_shift_px) {
+							out->max_shift_px = fi->max_corner_disp_px;
+						}
+					}
+					slot++;
+				}
+				return true;
+			}
+		}
+	}
+
+	/* 2. Fallback path (when cam3ad / libswregistrationalgo.so unavailable): hardened DS16 + DS2-LK */
+	const size_t ds16_w = raw_w / 16u;
+	const size_t ds16_h = raw_h / 16u;
+	const size_t ds16_sz = ds16_w * ds16_h;
+	uint8_t *ds16_pool = (uint8_t *)malloc(ds16_sz * (size_t)num_frames);
+	if (ds16_pool == NULL) {
+		return false;
+	}
+	for (uint32_t i = 0u; i < num_frames; i++) {
+		spg4_raw10_to_ds16_luma(raw_frames[i], raw_w, raw_h, raw_stride, ds16_pool + (size_t)i * ds16_sz);
+	}
+	float sharp_scores[SPG4_MAX_RAW_FRAMES] = { 0 };
+	uint32_t anchor_idx = spg4_select_sharpest_anchor(ds16_pool, (uint32_t)ds16_w, (uint32_t)ds16_h,
+	    num_frames, sharp_scores);
+	out->used_stock_swreg = false;
+	out->anchor_index = anchor_idx;
+	out->ordered_src_idx[0] = anchor_idx;
+
+	const uint8_t *anchor_raw = raw_frames[anchor_idx];
+	const uint8_t *anchor_ds16 = ds16_pool + (size_t)anchor_idx * ds16_sz;
+	float anchor_sharp = sharp_scores[anchor_idx];
+
+	uint32_t slot = 0u;
+	for (uint32_t i = 0u; i < num_frames; i++) {
+		if (i == anchor_idx) {
+			continue;
+		}
+		double h9[9] = { 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0 };
+		float shift_px = 0.0f, inlier_r = 0.0f;
+		bool too_blurry = (anchor_sharp > 10.0f && sharp_scores[i] < anchor_sharp * 0.65f);
+		if (too_blurry) {
+			out->ordered_src_idx[slot + 1u] = anchor_idx;
+			out->blur_dropped++;
+		} else {
+			bool ok = spg4_estimate_centered_homography(anchor_raw, raw_frames[i],
+			    anchor_ds16, ds16_pool + (size_t)i * ds16_sz,
+			    raw_w, raw_h, raw_stride, h9, &shift_px, &inlier_r);
+			if (!ok) {
+				out->ordered_src_idx[slot + 1u] = anchor_idx;
+				memcpy(h9, id_h9, sizeof(h9));
+				out->align_failed++;
+			} else {
+				out->ordered_src_idx[slot + 1u] = i;
+				if (shift_px > out->max_shift_px) {
+					out->max_shift_px = shift_px;
+				}
+			}
+		}
+		spg4_encode_ica1_matrix_hw(h9, out->ica_mats[slot]);
+		slot++;
+	}
+	free(ds16_pool);
 	return true;
 }
 
@@ -2245,6 +2820,161 @@ sp_apply_dyn_3a_locked(const struct spg3_3a_params *a)
 	return 0;
 }
 
+static pthread_mutex_t g_swreg_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct cam3ad_client g_swreg_cli;
+static bool g_swreg_cli_inited = false;
+static uint64_t g_swreg_seq = 0ULL;
+
+static bool
+spectra_swreg_kill_switch_off(void)
+{
+	const char *env = getenv("REDWOOD_SWREG_OFF");
+	if (env != NULL && env[0] != '\0' && strcmp(env, "0") != 0) {
+		return true;
+	}
+	struct stat st;
+	return (stat("/private/var/tmp/redwood_swreg_off", &st) == 0);
+}
+
+static bool
+spectra_native_isp_kill_switch_off(void)
+{
+	const char *env = getenv("REDWOOD_NATIVE_ISP_OFF");
+	if (env != NULL && env[0] != '\0' && strcmp(env, "0") != 0) {
+		return true;
+	}
+	struct stat st;
+	return (stat("/private/var/tmp/redwood_native_isp_off", &st) == 0);
+}
+
+static bool
+sp_query_native_isp_eval(float gain, float drc, uint32_t img_w, uint32_t img_h,
+    bool is_mfnr, cam3ad_eval_isp_resp_t *out)
+{
+	if (out == NULL || spectra_native_isp_kill_switch_off()) {
+		return false;
+	}
+	cam3ad_eval_isp_req_t req;
+	memset(&req, 0, sizeof(req));
+	req.gain = (isfinite(gain) && gain >= 1.0f) ? gain : 1.0f;
+	req.drc_gain = (isfinite(drc) && drc >= 1.0f) ? drc : 1.0f;
+	req.img_w = img_w;
+	req.img_h = img_h;
+	req.flags = is_mfnr ? CAM3AD_EVAL_ISP_F_MFNR : 0u;
+	/* Leave lux_index=0 & cct=0 so cam3ad uses live AECXCore last_lux & AWB last_cct! */
+	pthread_mutex_lock(&g_swreg_lock);
+	if (!g_swreg_cli_inited) {
+		cam3ad_client_init(&g_swreg_cli);
+		g_swreg_cli_inited = true;
+	}
+	req.frame_id = ++g_swreg_seq;
+	bool ok = cam3ad_client_eval_isp(&g_swreg_cli, &req, out);
+	pthread_mutex_unlock(&g_swreg_lock);
+	return ok && out->status == 0;
+}
+
+static int
+sp_apply_live_ltm203_targets_locked(const struct spg_ltm_target *targets, uint32_t num_targets,
+    bool filter_stage, uint32_t stage_idx, const cam3ad_eval_isp_resp_t *nresp, uint32_t *writes_out)
+{
+	if (targets == NULL || num_targets == 0u || nresp == NULL || nresp->ltm203_luts_valid == 0u) {
+		return 0;
+	}
+	if (!spg3_validate_live_ltm203_bundle(nresp->ltm_mcurve_256, nresp->ltm_mscale_512,
+	    nresp->ltm_scurve_64, nresp->ltm_sscale_64)) {
+		return 0;
+	}
+	uint32_t written = 0u;
+	for (uint32_t i = 0u; i < num_targets; i++) {
+		const struct spg_ltm_target *t = &targets[i];
+		if (filter_stage && t->stage_idx != stage_idx) {
+			continue;
+		}
+		const uint8_t *src = NULL;
+		uint32_t need_len = 0u;
+		switch (t->dmi_addr) {
+		case SPG3_OFE_DMI_LTM_MCURVE: src = nresp->ltm_mcurve_256; need_len = 256u; break;
+		case SPG3_OFE_DMI_LTM_MSCALE: src = nresp->ltm_mscale_512; need_len = 512u; break;
+		case SPG3_OFE_DMI_LTM_SCURVE: src = nresp->ltm_scurve_64;  need_len = 64u;  break;
+		case SPG3_OFE_DMI_LTM_SSCALE: src = nresp->ltm_sscale_64;  need_len = 64u;  break;
+		default: continue;
+		}
+		if (t->length != need_len) {
+			continue;
+		}
+		if (sp_buf_write(g_sp.fd, g_sp.kern_buf_id[t->buf_id], t->dst_offset, src, need_len) != 0) {
+			return -1;
+		}
+		written++;
+	}
+	if (writes_out != NULL) {
+		*writes_out += written;
+	}
+	return 0;
+}
+
+static bool
+sp_apply_live_cc141_ccm(const cam3ad_eval_isp_resp_t *nresp, float dst[3][3])
+{
+	if (nresp == NULL || nresp->cc141_ok == 0u || dst == NULL) {
+		return false;
+	}
+	float tmp[3][3];
+	for (int r = 0; r < 3; r++) {
+		float row_sum = 0.0f;
+		for (int c = 0; c < 3; c++) {
+			float v = nresp->cc141_ccm[r * 3 + c];
+			if (!isfinite(v) || v < -4.0f || v > 4.0f) {
+				return false;
+			}
+			tmp[r][c] = v;
+			row_sum += v;
+		}
+		if (row_sum < 0.70f || row_sum > 1.30f) {
+			return false;
+		}
+	}
+	memcpy(dst, tmp, sizeof(tmp));
+	return true;
+}
+
+static bool
+sp_swreg_ipc_adapter(const uint8_t *const *ds4_frames, uint32_t num_frames,
+    uint32_t ds4_w, uint32_t ds4_h, uint32_t full_w, uint32_t full_h,
+    struct spg4_swreg_burst_out *out, void *user)
+{
+	(void)user;
+	if (spectra_swreg_kill_switch_off() || out == NULL) {
+		return false;
+	}
+	cam3ad_swreg_resp_t resp;
+	memset(&resp, 0, sizeof(resp));
+	pthread_mutex_lock(&g_swreg_lock);
+	if (!g_swreg_cli_inited) {
+		cam3ad_client_init(&g_swreg_cli);
+		g_swreg_cli_inited = true;
+	}
+	uint64_t seq = ++g_swreg_seq;
+	bool ok = cam3ad_client_swreg_burst(&g_swreg_cli, seq, ds4_frames, num_frames,
+	    ds4_w, ds4_h, ds4_w, full_w, full_h, CAM3AD_SWREG_F_SELECT_ANCHOR, &resp);
+	pthread_mutex_unlock(&g_swreg_lock);
+	if (!ok || resp.status != 0 || resp.num_frames != num_frames || resp.anchor_index >= num_frames) {
+		return false;
+	}
+	out->anchor_index = resp.anchor_index;
+	out->accepted_count = resp.accepted_count;
+	out->rejected_count = resp.rejected_count;
+	for (uint32_t i = 0u; i < num_frames && i < SPG4_MAX_RAW_FRAMES; i++) {
+		out->frames[i].accepted = (resp.frames[i].accepted != 0u);
+		out->frames[i].reject_flags = resp.frames[i].reject_flags;
+		out->frames[i].confidence = resp.frames[i].confidence;
+		out->frames[i].sharpness_score = resp.frames[i].sharpness_score;
+		out->frames[i].max_corner_disp_px = resp.frames[i].max_corner_disp_px;
+		memcpy(out->frames[i].ica1_hw, resp.frames[i].ica1_hw, sizeof(out->frames[i].ica1_hw));
+	}
+	return true;
+}
+
 bool
 isp_spectra_render_still_mfnr_nv12(const struct isp *isp, const struct redwood_camera_frame *f,
     const uint8_t *const *raw_frames, uint32_t num_frames,
@@ -2282,65 +3012,23 @@ isp_spectra_render_still_mfnr_nv12(const struct isp *isp, const struct redwood_c
 	}
 	uint64_t t0 = mach_absolute_time();
 
-	/* 1. Compute DS16 luma, pick sharpest lucky-imaging anchor, & compute subpixel DS2-LK homographies */
-	const size_t ds16_sz = (size_t)SPG4_DS16_W * (size_t)SPG4_DS16_H;
-	uint8_t *ds16_pool = (uint8_t *)malloc(ds16_sz * (size_t)num_frames);
-	if (ds16_pool == NULL) {
+	/* 1. Align burst via genuine Stock Qualcomm libswregistrationalgo.so (CAM3AD_OP_SWREG),
+	 *    falling back cleanly to hardened DS16/DS2-LK + parallax/residual gating if cam3ad is offline. */
+	struct spg4_burst_align_result align_res;
+	if (!spg4_align_burst_frames(raw_frames, num_frames, f->width, f->height, f->stride,
+	    sp_swreg_ipc_adapter, NULL, &align_res)) {
 		return false;
 	}
-	for (uint32_t i = 0; i < num_frames; i++) {
-		spg4_raw10_to_ds16_luma(raw_frames[i], f->width, f->height, f->stride, ds16_pool + i * ds16_sz);
-	}
-	float sharp_scores[SPG4_MAX_RAW_FRAMES] = { 0 };
-	uint32_t anchor_idx = spg4_select_sharpest_anchor(ds16_pool, SPG4_DS16_W, SPG4_DS16_H,
-	    num_frames, sharp_scores);
 	const uint8_t *ordered_raw[SPG4_MAX_RAW_FRAMES];
-	const uint8_t *ordered_ds16[SPG4_MAX_RAW_FRAMES];
-	float ordered_sharp[SPG4_MAX_RAW_FRAMES];
-	ordered_raw[0] = raw_frames[anchor_idx];
-	ordered_ds16[0] = ds16_pool + (size_t)anchor_idx * ds16_sz;
-	ordered_sharp[0] = sharp_scores[anchor_idx];
-	uint32_t oi = 1u;
-	for (uint32_t i = 0; i < num_frames; i++) {
-		if (i == anchor_idx) {
-			continue;
-		}
-		ordered_raw[oi] = raw_frames[i];
-		ordered_ds16[oi] = ds16_pool + (size_t)i * ds16_sz;
-		ordered_sharp[oi] = sharp_scores[i];
-		oi++;
+	for (uint32_t i = 0u; i < num_frames; i++) {
+		ordered_raw[i] = raw_frames[align_res.ordered_src_idx[i]];
 	}
-
 	uint32_t ica_mats[SPG4_MAX_RAW_FRAMES][9];
-	uint32_t align_failed = 0u;
-	uint32_t blur_dropped = 0u;
-	float max_shift_px = 0.0f;
-	for (uint32_t b = 0; b + 1u < num_frames; b++) {
-		double h9[9] = { 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0 };
-		float shift_px = 0.0f, inlier_r = 0.0f;
-		bool too_blurry = (ordered_sharp[0] > 10.0f && ordered_sharp[b + 1u] < ordered_sharp[0] * 0.65f);
-		if (too_blurry) {
-			/* Substitute crisp anchor instead of blending a shutter-shake blurry frame! */
-			ordered_raw[b + 1u] = ordered_raw[0];
-			blur_dropped++;
-		} else {
-			bool ok = spg4_estimate_centered_homography(ordered_raw[0], ordered_raw[b + 1u],
-			    ordered_ds16[0], ordered_ds16[b + 1u],
-			    f->width, f->height, f->stride, h9, &shift_px, &inlier_r);
-			if (!ok) {
-				align_failed++;
-				/* Fall back to crisp anchor + Identity so Titan 980 never blends misaligned pixels */
-				ordered_raw[b + 1u] = ordered_raw[0];
-				h9[0] = 1.0; h9[1] = 0.0; h9[2] = 0.0;
-				h9[3] = 0.0; h9[4] = 1.0; h9[5] = 0.0;
-				h9[6] = 0.0; h9[7] = 0.0; h9[8] = 0.0;
-			} else if (shift_px > max_shift_px) {
-				max_shift_px = shift_px;
-			}
-		}
-		spg4_encode_ica1_matrix_hw(h9, ica_mats[b]);
-	}
-	free(ds16_pool);
+	memcpy(ica_mats, align_res.ica_mats, sizeof(ica_mats));
+	uint32_t anchor_idx = align_res.anchor_index;
+	uint32_t align_failed = align_res.align_failed;
+	uint32_t blur_dropped = align_res.blur_dropped;
+	float max_shift_px = align_res.max_shift_px;
 	uint64_t t_align = mach_absolute_time();
 
 	/* Extreme whip-pan camera motion (>=3 of 4 frames unalignable) -> fall back to 1-frame strong-ANR SPG3! */
@@ -2349,6 +3037,21 @@ isp_spectra_render_still_mfnr_nv12(const struct isp *isp, const struct redwood_c
 		    align_failed, num_frames - 1u);
 		return false;
 	}
+
+	/* 2. Build live 3A params & query Stock libhwliqinterface2.so (CAM3AD_OP_EVAL_ISP) before locking g_sp. */
+	float sensor_gain = (f->gain_unity > 0 && f->gain > 0) ?
+	    ((float)f->gain / (float)f->gain_unity) : 1.0f;
+	float dig = (isp->digital > 0.5f && isfinite(isp->digital)) ? isp->digital : 1.0f;
+	float eff_iso = 100.0f * sensor_gain * dig;
+	float r_g = isp->wb[0] > 0.25f ? isp->wb[0] : 1.0f;
+	float g_g = isp->wb[1] > 0.25f ? isp->wb[1] : 1.0f;
+	float b_g = isp->wb[2] > 0.25f ? isp->wb[2] : 1.0f;
+	float want_drc = (isp->drc >= 1.0f && isfinite(isp->drc)) ? isp->drc : 1.0f;
+
+	cam3ad_eval_isp_resp_t nisp;
+	memset(&nisp, 0, sizeof(nisp));
+	bool nisp_ok = sp_query_native_isp_eval(sensor_gain * dig, want_drc,
+	    f->width, f->height, true, &nisp);
 
 	pthread_mutex_lock(&g_sp.lock);
 	if (g_sp.spg4_disabled || !sp_ensure_spg4_ready_locked()) {
@@ -2363,20 +3066,9 @@ isp_spectra_render_still_mfnr_nv12(const struct isp *isp, const struct redwood_c
 		return false;
 	}
 
-	/* 2. Build live 3A params (WB, calibrated OFE DG, live 3x3 CCM) */
-	float sensor_gain = (f->gain_unity > 0 && f->gain > 0) ?
-	    ((float)f->gain / (float)f->gain_unity) : 1.0f;
-	float dig = (isp->digital > 0.5f && isfinite(isp->digital)) ? isp->digital : 1.0f;
-	float eff_iso = 100.0f * sensor_gain * dig;
-	float r_g = isp->wb[0] > 0.25f ? isp->wb[0] : 1.0f;
-	float g_g = isp->wb[1] > 0.25f ? isp->wb[1] : 1.0f;
-	float b_g = isp->wb[2] > 0.25f ? isp->wb[2] : 1.0f;
-
 	/* Lock OFE digital gain to true 1.00x (dig * g_g), matching Stock Qualcomm Titan 980.
-	 * Tone & dynamic range are handled by Stock OFE ltm203 (0x03/04/06/07_004508) baked into
-	 * spectra_mfnr_p5.spg4 + sensor-side 99.9% highlight-protected AE (never crush darks via dg_scale!). */
-	float want_drc = (isp->drc >= 1.0f && isfinite(isp->drc)) ? isp->drc : 1.0f;
-
+	 * Tone & dynamic range are handled by Stock OFE ltm203 (0x03/04/06/07_004508) — live from
+	 * libhwliqinterface2.so when validated, or N3a-2 repaired Stock presets baked into SPG4. */
 	struct spg3_3a_params a3;
 	memset(&a3, 0, sizeof(a3));
 	a3.r_gain = r_g / g_g;
@@ -2386,6 +3078,7 @@ isp_spectra_render_still_mfnr_nv12(const struct isp *isp, const struct redwood_c
 	a3.iso = eff_iso;
 	a3.drc = want_drc;
 	memcpy(a3.ccm, isp->ccm, sizeof(a3.ccm));
+	bool used_live_cc141 = nisp_ok && sp_apply_live_cc141_ccm(&nisp, a3.ccm);
 	a3.has_ccm = true;
 
 	/* 3. Select live per-shot orthogonal Stock OFE ADRC (1.00..2.40x) & IPE ISO (100..6400) presets,
@@ -2395,6 +3088,7 @@ isp_spectra_render_still_mfnr_nv12(const struct isp *isp, const struct redwood_c
 	uint32_t adrc_pi = spg4_select_adrc_preset(p, want_drc, &has_adrc_pi);
 	uint32_t applied_iso_tier = has_iso_pi ? p->presets[iso_pi].iso : 0u;
 	float applied_adrc_tier = has_adrc_pi ? ((float)p->presets[adrc_pi].iso / 1000.0f) : 0.0f;
+	uint32_t live_ltm_writes = 0u;
 
 	uint32_t raw_bytes = f->stride * f->height;
 	uint64_t total_hw_us = 0u;
@@ -2440,6 +3134,14 @@ isp_spectra_render_still_mfnr_nv12(const struct isp *isp, const struct redwood_c
 		}
 		if (has_iso_pi && sp_apply_spg4_stage_preset_locked(s, iso_pi) != 0) {
 			redwood_camera_say("spectra-mfnr: stage %u ISO preset write failed", s);
+			sp_teardown_hw_locked();
+			pthread_mutex_unlock(&g_sp.lock);
+			return false;
+		}
+		if (nisp_ok && nisp.ltm203_luts_valid != 0u &&
+		    sp_apply_live_ltm203_targets_locked(p->ltm_targets, p->num_ltm_targets,
+		        true, s, &nisp, &live_ltm_writes) != 0) {
+			redwood_camera_say("spectra-mfnr: stage %u live ltm203 write failed", s);
 			sp_teardown_hw_locked();
 			pthread_mutex_unlock(&g_sp.lock);
 			return false;
@@ -2490,11 +3192,14 @@ isp_spectra_render_still_mfnr_nv12(const struct isp *isp, const struct redwood_c
 	if (spectra_ms_out != NULL) {
 		*spectra_ms_out = total_ms;
 	}
-	redwood_camera_say("spectra-mfnr: Titan 980 5F-MFNR shot #%llu %ux%u OK in %.1f ms (align=%.1fms hw=%.1fms, anchor=%u bdrop=%u shift<=%.1fpx fail=%u, iso=%.0f->T%u wb=%.2f/%.2f dg=%.2f drc=%.2f->T%.2f ccm=%.2f/%.2f/%.2f)",
-	    (unsigned long long)shot_no, width, height, total_ms, align_ms,
+	redwood_camera_say("spectra-mfnr: Titan 980 5F-MFNR shot #%llu %ux%u OK in %.1f ms (align=%s/%.1fms hw=%.1fms, anchor=%u bdrop=%u shift<=%.1fpx fail=%u, iso=%.0f->T%u wb=%.2f/%.2f dg=%.2f drc=%.2f->T%.2f ccm=%.2f/%.2f/%.2f nisp=%s[cc=%u,ltm=%u,m=%#x,t=%uus])",
+	    (unsigned long long)shot_no, width, height, total_ms,
+	    align_res.used_stock_swreg ? "stock-swreg" : "fallback-lk", align_ms,
 	    (double)total_hw_us / 1000.0, anchor_idx, blur_dropped, max_shift_px, align_failed,
 	    eff_iso, applied_iso_tier, a3.r_gain, a3.b_gain, a3.digital_gain, want_drc, applied_adrc_tier,
-	    a3.ccm[0][0], a3.ccm[1][1], a3.ccm[2][2]);
+	    a3.ccm[0][0], a3.ccm[1][1], a3.ccm[2][2],
+	    nisp_ok ? "live" : "off", used_live_cc141 ? 1u : 0u, live_ltm_writes,
+	    nisp.ok_mask, nisp.proc_us);
 	return true;
 }
 
@@ -2529,6 +3234,19 @@ isp_spectra_render_still_nv12(const struct isp *isp, const struct redwood_camera
 	}
 	uint64_t t0 = mach_absolute_time();
 
+	/* Compute live gain/ISO/ADRC & query Stock libhwliqinterface2.so (CAM3AD_OP_EVAL_ISP) before locking g_sp. */
+	float sensor_gain = (f->gain_unity > 0 && f->gain > 0) ?
+	    ((float)f->gain / (float)f->gain_unity) : 1.0f;
+	float dig = (isp->digital > 0.5f && isfinite(isp->digital)) ? isp->digital : 1.0f;
+	float eff_iso = 100.0f * sensor_gain * dig;
+	float want_drc = (isp->drc >= 1.0f && isfinite(isp->drc)) ? isp->drc : 1.0f;
+	if (want_drc > 1.80f) want_drc = 1.80f;
+
+	cam3ad_eval_isp_resp_t nisp;
+	memset(&nisp, 0, sizeof(nisp));
+	bool nisp_ok = sp_query_native_isp_eval(sensor_gain * dig, want_drc,
+	    f->width, f->height, false, &nisp);
+
 	pthread_mutex_lock(&g_sp.lock);
 	if (g_sp.disabled) {
 		pthread_mutex_unlock(&g_sp.lock);
@@ -2561,11 +3279,7 @@ isp_spectra_render_still_nv12(const struct isp *isp, const struct redwood_camera
 		}
 	}
 
-	/* 2. Compute live ISO + 3A params and switch stock ISO preset if tier changed. */
-	float sensor_gain = (f->gain_unity > 0 && f->gain > 0) ?
-	    ((float)f->gain / (float)f->gain_unity) : 1.0f;
-	float dig = (isp->digital > 0.5f && isfinite(isp->digital)) ? isp->digital : 1.0f;
-	float eff_iso = 100.0f * sensor_gain * dig;
+	/* 2. Switch stock ISO preset if tier changed. */
 	uint32_t want_preset = spg3_select_iso_preset(p, eff_iso);
 	if (want_preset != g_sp.active_preset) {
 		if (g_sp.active_preset != 0u && sp_apply_preset_deltas_locked(0u) != 0) {
@@ -2586,8 +3300,6 @@ isp_spectra_render_still_nv12(const struct isp *isp, const struct redwood_camera
 	/* 2b. Switch orthogonal Qualcomm hardware OFE ADRC (BGTM + LTM) preset when ADRC changes.
 	 *     Under t149 -0.68 EV Spectra sensor AEC (0.078*white), allow 1F fallback ADRC up to
 	 *     1.80x so flash/fallback single-frame shots match 5F MFNR midtone brightness cleanly. */
-	float want_drc = (isp->drc >= 1.0f && isfinite(isp->drc)) ? isp->drc : 1.0f;
-	if (want_drc > 1.80f) want_drc = 1.80f;
 	bool has_adrc_preset = false;
 	uint32_t want_adrc = spg3_select_adrc_preset(p, want_drc, &has_adrc_preset);
 	if (has_adrc_preset && want_adrc != g_sp.active_adrc_preset) {
@@ -2600,7 +3312,23 @@ isp_spectra_render_still_nv12(const struct isp *isp, const struct redwood_camera
 		g_sp.active_adrc_preset = want_adrc;
 	}
 
-	/* 3. Apply live AWB, Digital Gain, and 3x3 CCM on top of the active stock ISO+ADRC presets. */
+	/* 2c. Overlay live Stock libhwliqinterface2.so LTM203 LUTs if validated; invalidate ADRC preset cache
+	 *     whenever live LUTs overwrite kernel DMI buffers so any later static fallback restores cleanly. */
+	uint32_t live_ltm_writes = 0u;
+	if (nisp_ok && nisp.ltm203_luts_valid != 0u) {
+		if (sp_apply_live_ltm203_targets_locked(p->ltm_targets, p->num_ltm_targets,
+		    false, 0u, &nisp, &live_ltm_writes) != 0) {
+			redwood_camera_say("spectra: live ltm203 DMI write failed");
+			sp_teardown_hw_locked();
+			pthread_mutex_unlock(&g_sp.lock);
+			return false;
+		}
+		if (live_ltm_writes > 0u) {
+			g_sp.active_adrc_preset = 0xffffffffu;
+		}
+	}
+
+	/* 3. Apply live AWB, Digital Gain, and 3x3 CCM (preferring live Stock cc141) on top of presets. */
 	struct spg3_3a_params a3;
 	memset(&a3, 0, sizeof(a3));
 	float r_g = isp->wb[0] > 0.25f ? isp->wb[0] : 1.0f;
@@ -2617,6 +3345,7 @@ isp_spectra_render_still_nv12(const struct isp *isp, const struct redwood_camera
 	/* When native OFE ADRC presets are present, keep IPE680 RGB Gamma 100% stock fixed! */
 	a3.has_drc = !has_adrc_preset;
 	memcpy(a3.ccm, isp->ccm, sizeof(a3.ccm));
+	bool used_live_cc141 = nisp_ok && sp_apply_live_cc141_ccm(&nisp, a3.ccm);
 	a3.has_ccm = true;
 	if (sp_apply_dyn_3a_locked(&a3) != 0) {
 		redwood_camera_say("spectra: dynamic 3A patch write failed");
@@ -2677,10 +3406,13 @@ isp_spectra_render_still_nv12(const struct isp *isp, const struct redwood_camera
 	if (spectra_ms_out != NULL) {
 		*spectra_ms_out = total_ms;
 	}
-	redwood_camera_say("spectra: Titan 980 shot #%llu %ux%u OK in %.1f ms (OFE=%.1fms IPE=%.1fms, iso=%.0f->p%u, wb=%.2f/%.2f dg=%.2f adrc=%.2f->%um)",
+	redwood_camera_say("spectra: Titan 980 shot #%llu %ux%u OK in %.1f ms (OFE=%.1fms IPE=%.1fms, iso=%.0f->p%u, wb=%.2f/%.2f dg=%.2f adrc=%.2f->%um ccm=%.2f/%.2f/%.2f nisp=%s[cc=%u,ltm=%u,m=%#x,t=%uus])",
 	    (unsigned long long)shot_no, width, height, total_ms,
 	    (double)stage_us[0] / 1000.0, (double)stage_us[1] / 1000.0,
-	    eff_iso, preset_iso, a3.r_gain, a3.b_gain, a3.digital_gain, a3.drc, preset_adrc);
+	    eff_iso, preset_iso, a3.r_gain, a3.b_gain, a3.digital_gain, a3.drc, preset_adrc,
+	    a3.ccm[0][0], a3.ccm[1][1], a3.ccm[2][2],
+	    nisp_ok ? "live" : "off", used_live_cc141 ? 1u : 0u, live_ltm_writes,
+	    nisp.ok_mask, nisp.proc_us);
 	return true;
 }
 
@@ -2694,6 +3426,13 @@ isp_spectra_shutdown(void)
 		sp_teardown_hw_locked();
 	}
 	pthread_mutex_unlock(&g_sp.lock);
+
+	pthread_mutex_lock(&g_swreg_lock);
+	if (g_swreg_cli_inited) {
+		cam3ad_client_close(&g_swreg_cli);
+		g_swreg_cli_inited = false;
+	}
+	pthread_mutex_unlock(&g_swreg_lock);
 }
 
 #endif /* !CAMERA_ISP_SPECTRA_HOST_TEST */

@@ -1740,6 +1740,119 @@ stream_desired_hw_mode(struct stream *s)
 	return 0u;
 }
 
+static bool
+stream_load_eeprom_lsc_file(cam3ad_lsc_table_t *out)
+{
+	static const char *const paths[] = {
+		"/redwood/fw/ov50e40_eeprom.bin",
+		"/private/var/tmp/ov50e40_eeprom.bin",
+	};
+	for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+		int fd = open(paths[i], O_RDONLY);
+		if (fd < 0) {
+			continue;
+		}
+		uint8_t buf[4096];
+		ssize_t n = read(fd, buf, sizeof(buf));
+		close(fd);
+		if (n >= (ssize_t)CAM3AD_OV50E40_LSC_MIN_BYTES &&
+		    cam3ad_lsc_parse_ov50e40_eeprom(buf, (size_t)n, out)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static uint16_t
+stream_lsc_float_to_q10(float g)
+{
+	if (!isfinite(g) || g <= 0.0f) {
+		return (uint16_t)CAM3AD_LSC_UNITY_Q10;
+	}
+	float scaled = g * (float)CAM3AD_LSC_UNITY_Q10;
+	if (scaled < (float)CAM3AD_LSC_MIN_Q10) {
+		return (uint16_t)CAM3AD_LSC_MIN_Q10;
+	}
+	if (scaled > (float)CAM3AD_LSC_MAX_Q10) {
+		return (uint16_t)CAM3AD_LSC_MAX_Q10;
+	}
+	return (uint16_t)(scaled + 0.5f);
+}
+
+static void
+stream_update_fe_lsc(const struct isp *isp, float lux, float cct,
+    bool *probed_eeprom, bool *from_eeprom, float *last_lux, float *last_cct,
+    cam3ad_lsc_table_t *lsc_out)
+{
+	if (!*probed_eeprom) {
+		*probed_eeprom = true;
+		if (stream_load_eeprom_lsc_file(lsc_out)) {
+			*from_eeprom = true;
+			return;
+		}
+	}
+	if (*from_eeprom && lsc_out->valid) {
+		return;
+	}
+	float use_lux = (lux >= 0.0f && isfinite(lux)) ? lux : 250.0f;
+	float use_cct = (cct >= 1500.0f && isfinite(cct)) ? cct : 4500.0f;
+	if (lsc_out->valid &&
+	    fabsf(use_lux - *last_lux) < 5.0f &&
+	    fabsf(use_cct - *last_cct) < 100.0f) {
+		return;
+	}
+	uint16_t q10[CAM3AD_LSC_CHANNELS][CAM3AD_LSC_GRID_H][CAM3AD_LSC_GRID_W];
+	if (isp->tuning != NULL && isp->tuning->lsc.lights > 0u) {
+		const struct isp_tune_set *set = &isp->tuning->lsc;
+		uint32_t li = set->lights - 1u;
+		for (uint32_t i = 0; i < set->lights; i++) {
+			if (use_lux <= set->light[i].lux_to) {
+				li = i;
+				break;
+			}
+		}
+		uint32_t ci = set->light[li].ccts - 1u;
+		for (uint32_t j = 0; j < set->light[li].ccts; j++) {
+			if (use_cct <= set->light[li].cct_to[j]) {
+				ci = j;
+				break;
+			}
+		}
+		const float *v = set->light[li].v[ci];
+		if (v != NULL) {
+			const size_t plane = (size_t)CAM3AD_LSC_GRID_H * (size_t)CAM3AD_LSC_GRID_W;
+			for (uint32_t c = 0; c < CAM3AD_LSC_CHANNELS; c++) {
+				for (uint32_t y = 0; y < CAM3AD_LSC_GRID_H; y++) {
+					for (uint32_t x = 0; x < CAM3AD_LSC_GRID_W; x++) {
+						q10[c][y][x] = stream_lsc_float_to_q10(
+						    v[(size_t)c * plane + (size_t)y * CAM3AD_LSC_GRID_W + x]);
+					}
+				}
+			}
+			if (cam3ad_lsc_set_q10(lsc_out, q10)) {
+				*last_lux = use_lux;
+				*last_cct = use_cct;
+				return;
+			}
+		}
+	}
+	if (isp->lsc.on) {
+		for (uint32_t y = 0; y < CAM3AD_LSC_GRID_H; y++) {
+			for (uint32_t x = 0; x < CAM3AD_LSC_GRID_W; x++) {
+				uint16_t gr_gb = stream_lsc_float_to_q10(isp->lsc.gain[1][y][x]);
+				q10[0][y][x] = stream_lsc_float_to_q10(isp->lsc.gain[0][y][x]);
+				q10[1][y][x] = gr_gb;
+				q10[2][y][x] = gr_gb;
+				q10[3][y][x] = stream_lsc_float_to_q10(isp->lsc.gain[2][y][x]);
+			}
+		}
+		if (cam3ad_lsc_set_q10(lsc_out, q10)) {
+			*last_lux = use_lux;
+			*last_cct = use_cct;
+		}
+	}
+}
+
 static void *
 worker(void *context)
 {
@@ -1756,10 +1869,16 @@ worker(void *context)
 	float lux = -1, cct = -1;
 	struct af af = { 0 };
 	struct cam3ad_client cam3ad;
+	cam3ad_lsc_table_t fe_lsc;
+	bool fe_lsc_probed_eeprom = false;
+	bool fe_lsc_from_eeprom = false;
+	float fe_lsc_last_lux = -1000.0f;
+	float fe_lsc_last_cct = -1000.0f;
 	cam3ad_bg_cell_t *bg_grid = malloc(sizeof(cam3ad_bg_cell_t) * CAM3AD_BG_CELLS);
 	uint32_t active_mode = stream_desired_hw_mode(s);
 	int device = camera_native_open_mode(s->camera->sensor, active_mode, &profile);
 
+	memset(&fe_lsc, 0, sizeof(fe_lsc));
 	cam3ad_client_init(&cam3ad);
 	af.cam3ad = &cam3ad;
 	af.far_min = AF_FAR_MIN_DEFAULT;
@@ -1926,6 +2045,11 @@ worker(void *context)
 		if (f->sensor != tuned_for) {
 			tuned_for = f->sensor;
 			load_tuning(&isp, f->sensor);
+			memset(&fe_lsc, 0, sizeof(fe_lsc));
+			fe_lsc_probed_eeprom = false;
+			fe_lsc_from_eeprom = false;
+			fe_lsc_last_lux = -1000.0f;
+			fe_lsc_last_cct = -1000.0f;
 		}
 		pthread_mutex_lock(&s->lock);
 		isp.bias = s->exposure_bias / 256.0f;
@@ -1959,13 +2083,17 @@ worker(void *context)
 			}
 			if (!cam3ad.session_ready) {
 				float fps_max = profile.fps_milli > 0u ? ((float)profile.fps_milli / 1000.0f) : 30.0f;
-				float fps_min = (profile.fps_milli >= 55000u) ? fps_max : 20.0f;
+				float fps_min = (profile.fps_milli >= 55000u) ? fps_max : 10.0f;
 				cam3ad_reset_resp_t rr;
+				stream_update_fe_lsc(&isp, lux, cct, &fe_lsc_probed_eeprom, &fe_lsc_from_eeprom,
+				    &fe_lsc_last_lux, &fe_lsc_last_cct, &fe_lsc);
 				if (cam3ad_client_reset(&cam3ad, f, &af.eep, af.eep_loaded,
 				    fps_min, fps_max, &rr)) {
-					say("cam3ad: session active (%ux%u fps=%.1f..%.1f awb=%u aec=%u pd=%u otp=%.4f/%.4f)",
+					say("cam3ad: session active (%ux%u fps=%.1f..%.1f awb=%u aec=%u pd=%u lsc=%s otp=%.4f/%.4f)",
 					    f->width, f->height, fps_min, fps_max,
-					    rr.awb_ready, rr.aec_ready, rr.pdlib_ready, rr.otp_rg, rr.otp_bg);
+					    rr.awb_ready, rr.aec_ready, rr.pdlib_ready,
+					    fe_lsc.valid ? (fe_lsc_from_eeprom ? "eeprom" : "tuning") : "off",
+					    rr.otp_rg, rr.otp_bg);
 				}
 			}
 			if (cam3ad.session_ready) {
@@ -1982,9 +2110,16 @@ worker(void *context)
 						ae_pend = true;
 					}
 				}
+				stream_update_fe_lsc(&isp, lux, cct, &fe_lsc_probed_eeprom, &fe_lsc_from_eeprom,
+				    &fe_lsc_last_lux, &fe_lsc_last_cct, &fe_lsc);
 				uint32_t bhist_y[CAM3AD_BHIST_BINS];
-				cam3ad_extract_awbbg_bhist_raw10(raw, f->width, f->height, f->stride, f->bayer, f->black,
-				    bg_grid, bhist_y);
+				if (fe_lsc.valid) {
+					cam3ad_extract_awbbg_bhist_lsc_raw10(raw, f->width, f->height, f->stride, f->bayer, f->black,
+					    &fe_lsc, bg_grid, NULL, bhist_y);
+				} else {
+					cam3ad_extract_awbbg_bhist_raw10(raw, f->width, f->height, f->stride, f->bayer, f->black,
+					    bg_grid, bhist_y);
+				}
 				uint32_t sflags = CAM3AD_F_RUN_AWB | CAM3AD_F_HAS_BHIST |
 				    (ae_pend ? 0u : CAM3AD_F_RUN_AEC);
 				uint64_t cur_exp_ns = (uint64_t)f->exposure_lines * (uint64_t)f->line_ns;

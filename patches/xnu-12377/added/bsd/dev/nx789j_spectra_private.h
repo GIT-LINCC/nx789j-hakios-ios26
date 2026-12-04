@@ -39,6 +39,15 @@ extern void redwood_tl(const char *format, ...) __printflike(1, 2);
 extern uint64_t kvtophys(vm_offset_t va);
 extern const uint8_t *redwood_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
 extern lck_mtx_t redwood_smmu_lock;
+
+/* Shared SM8750 CAMCC/GCC/titan_top_gdsc/PLL0 power coordinator (hakios_dada_camera.c).
+ * Strict lock order: spectra_lock / nx_live_lock -> hakios_camcc_lock (leaf lock). */
+extern bool hakios_camcc_top_get(vm_offset_t *gcc_out, vm_offset_t *camcc_out);
+extern void hakios_camcc_top_put(void);
+extern bool hakios_camcc_spectra_get(vm_offset_t *gcc_out, vm_offset_t *camcc_out);
+extern void hakios_camcc_spectra_put(void);
+extern void hakios_camcc_quiesce_release_lockless(bool is_spectra);
+extern void hakios_camcc_get_refcounts(uint32_t *top_refs_out, uint32_t *spectra_refs_out);
 #else
 #include <stdbool.h>
 #include <stddef.h>
@@ -617,6 +626,8 @@ struct spectra_icp_core {
 struct spectra_controller {
 	bool        rpmh_voted;
 	bool        clocks_on;
+	bool        camcc_top_held;
+	bool        core_clocks_on[SPECTRA_CORE_COUNT];
 	bool        pll0_started;
 	bool        pll1_started;
 	bool        pll2_started;
