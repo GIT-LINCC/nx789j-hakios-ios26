@@ -11,12 +11,41 @@
 #include <stdint.h>
 #include "cam3ad/cam3ad_ipc.h"
 
+/* Stock Titan 980 / mc_tfe980 FrontEndLSC mesh (4 Bayer channels x 17x13, UQ6.10: 1024 == 1.0x) */
+#define CAM3AD_LSC_GRID_W         17u
+#define CAM3AD_LSC_GRID_H         13u
+#define CAM3AD_LSC_CHANNELS       4u   /* 0=R, 1=Gr, 2=Gb, 3=B */
+#define CAM3AD_LSC_UNITY_Q10      1024u
+#define CAM3AD_LSC_MIN_Q10        512u  /* 0.5x */
+#define CAM3AD_LSC_MAX_Q10        8192u /* 8.0x */
+
+/* Stock OV50E40 IFE/TFE 14-bit post-BLC+LSC saturation thresholds (verified in camx_r1_filtered.log) */
+#define CAM3AD_AWBBG_SAT_THR_14B  15423u /* FillBGConfigurationData CH_GainThr = 15423 */
+#define CAM3AD_AECBG_SAT_THR_14B  15999u /* SetBGConfigFromAlgoConfig CGTh = 15999 */
+
+/* Stock OV50E40 EEPROM LSC layout (verified in com.zte.eeprom.ov50e40_aston.so) */
+#define CAM3AD_OV50E40_LSC_FLAG_OFF   0x0024u
+#define CAM3AD_OV50E40_LSC_DATA_OFF   0x0025u
+#define CAM3AD_OV50E40_LSC_DATA_LEN   1768u /* 17 * 13 * 4 * 2 bytes */
+#define CAM3AD_OV50E40_LSC_CKSUM_OFF  0x070du
+#define CAM3AD_OV50E40_LSC_MIN_BYTES  0x070eu
+
+typedef struct {
+	uint16_t gain[CAM3AD_LSC_CHANNELS][CAM3AD_LSC_GRID_H][CAM3AD_LSC_GRID_W];
+	bool     valid;
+} cam3ad_lsc_table_t;
+
 struct cam3ad_client {
 	int      fd;
 	int      pd_shm_fd;
 	uint8_t *pd_shm;
 	size_t   pd_shm_len;
+	int      swreg_shm_fd;
+	uint8_t *swreg_shm;
+	size_t   swreg_shm_len;
 	cam3ad_step_3a_req_t *req_3a_buf;
+	char     sock_path[128];      /* optional override; empty -> CAM3AD_SOCK_PATH */
+	char     swreg_shm_path[128]; /* optional override; empty -> CAM3AD_SWREG_SHM_PATH */
 	bool     session_ready;
 	bool     awb_ready;
 	bool     aec_ready;
@@ -27,20 +56,49 @@ struct cam3ad_client {
 	uint32_t err_streak;
 	uint32_t ok_3a;
 	uint32_t ok_pd;
+	uint32_t ok_swreg;
+	uint32_t ok_eval_isp;
 };
 
+/* Initialize a unity (1.0x = 1024 Q10) 4x17x13 FrontEndLSC table. */
+void cam3ad_lsc_init_unity(cam3ad_lsc_table_t *out);
+
+/* Populate a 4x17x13 FrontEndLSC table from explicit UQ6.10 gains (clamped to [0.5x..8.0x]). */
+bool cam3ad_lsc_set_q10(cam3ad_lsc_table_t *out,
+    const uint16_t gain_q10[CAM3AD_LSC_CHANNELS][CAM3AD_LSC_GRID_H][CAM3AD_LSC_GRID_W]);
+
 /*
- * Fast MIPI RAW10 -> Spectra 880 64x48 14-bit AWBBG grid extractor (host-testable under ASan+UBSan).
- * Subtracts black level before shifting << 4 to 14-bit, excludes saturated quads (>=1018) into sat_cnt,
- * and scales subsampled regions to exact hardware quad count so saturation ratios match Spectra OFE.
+ * Parse OV50E40 factory EEPROM LSC section (0x0024 flag, 0x0025..0x070c 4x17x13 u16, 0x070d sum8).
+ * Auto-detects BE/LE and optical-shading vs gain orientation, normalizing to UQ6.10 gains.
+ */
+bool cam3ad_lsc_parse_ov50e40_eeprom(const uint8_t *eep_raw, size_t eep_len, cam3ad_lsc_table_t *out);
+
+/*
+ * Stock Titan 980 / mc_tfe980 bit-exact MIPI RAW10 -> 64x48 14-bit AWB_BG + AEC_BG + 1024-bin BhistY.
+ *   - Subtracts black level and shifts << 4 to 14-bit (NO 1023/959 stretch).
+ *   - Applies bilinear 4x17x13 FrontEndLSC when lsc != NULL && lsc->valid.
+ *   - BhistY uses Stock Y=(5R+9G+2B+8)>>4 on 14-bit post-BLC+LSC, binned uniformly via >> 4
+ *     (matching IFE BHIST BaseConfig 2048..16383 SlopeConfig=4).
+ *   - Strictly separates saturation thresholds:
+ *       * out_awb_grid: excludes quads >= CAM3AD_AWBBG_SAT_THR_14B (15423) when LSC is active,
+ *         or raw10 >= 1018 when lsc == NULL (preventing clipped white from skewing AWB).
+ *       * out_aec_grid (optional): uses Stock CGTh = CAM3AD_AECBG_SAT_THR_14B (15999), preserving
+ *         10-bit 1018..1023 bright monitor pixels so AEC AvgLuma never collapses.
+ */
+void cam3ad_extract_awbbg_bhist_lsc_raw10(const uint8_t *raw, uint32_t width, uint32_t height, uint32_t stride,
+    uint32_t bayer, uint32_t black, const cam3ad_lsc_table_t *lsc,
+    cam3ad_bg_cell_t *out_awb_grid, cam3ad_bg_cell_t *out_aec_grid, uint32_t *out_bhist_y);
+
+/*
+ * Fast MIPI RAW10 -> Spectra 880/980 64x48 14-bit AWBBG grid extractor (host-testable under ASan+UBSan).
+ * Preserves ABI compatibility with camera_device_stream.inc (delegates with lsc=NULL, out_aec_grid=NULL).
  */
 void cam3ad_extract_awbbg_raw10(const uint8_t *raw, uint32_t width, uint32_t height, uint32_t stride,
     uint32_t bayer, uint32_t black, cam3ad_bg_cell_t out_grid[CAM3AD_BG_CELLS]);
 
 /*
- * Single-pass MIPI RAW10 -> 64x48 14-bit AWBBG + 1024-bin uniform BhistY extractor.
- * When out_bhist_y != NULL, accumulates every sampled quad (including >=1018 saturated pixels!)
- * using Stock Titan 980 IFE BHIST YStatsWeights=(5R+9G+2B)/16 on black-level-normalized [0..1023].
+ * Single-pass MIPI RAW10 -> 64x48 14-bit AWBBG + 1024-bin unstretched 14-bit BhistY extractor.
+ * Preserves ABI compatibility with camera_device_stream.inc (delegates with lsc=NULL, out_aec_grid=NULL).
  */
 void cam3ad_extract_awbbg_bhist_raw10(const uint8_t *raw, uint32_t width, uint32_t height, uint32_t stride,
     uint32_t bayer, uint32_t black, cam3ad_bg_cell_t out_grid[CAM3AD_BG_CELLS], uint32_t *out_bhist_y);
@@ -75,5 +133,26 @@ bool cam3ad_client_step_pd(struct cam3ad_client *c, uint64_t frame_id,
     const uint8_t *pd_raw, uint32_t pd_w, uint32_t pd_h, uint32_t pd_stride, uint32_t pd_bytes,
     const float window[4], float analog_gain, float digital_gain, float integration_sec,
     int32_t lens_pos_dac, cam3ad_step_pd_resp_t *resp_out);
+
+/* Override Unix socket / swreg shm paths (NULL or "" keeps default production paths). */
+void cam3ad_client_set_ipc_paths(struct cam3ad_client *c, const char *sock_path, const char *swreg_shm_path);
+
+/*
+ * Dispatch a multi-frame luma burst (e.g. 5x 1024x768 DS4 8-bit) to cam3ad CAM3AD_OP_SWREG
+ * for genuine stock Qualcomm libswregistrationalgo.so registration + anchor selection + 4-layer gate.
+ * Works independently of 3A session_ready so still capture can invoke swreg directly.
+ */
+bool cam3ad_client_swreg_burst(struct cam3ad_client *c, uint64_t frame_id,
+    const uint8_t *const *luma_frames, uint32_t num_frames,
+    uint32_t reg_w, uint32_t reg_h, uint32_t reg_stride,
+    uint32_t full_w, uint32_t full_h, uint32_t flags,
+    cam3ad_swreg_resp_t *resp_out);
+
+/*
+ * Query live Stock libhwliqinterface2.so per-shot ISP parameters (cc141 CCM + ltm203 DMI LUTs +
+ * gtm133 DMI LUT + telemetry) via CAM3AD_OP_EVAL_ISP. Independent of 3A session_ready.
+ */
+bool cam3ad_client_eval_isp(struct cam3ad_client *c, const cam3ad_eval_isp_req_t *req,
+    cam3ad_eval_isp_resp_t *resp_out);
 
 #endif /* CAM3AD_CLIENT_H */

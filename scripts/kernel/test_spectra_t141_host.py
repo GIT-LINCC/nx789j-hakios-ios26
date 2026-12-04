@@ -783,12 +783,108 @@ test_spg3_blob_validation(const char *spg3_path)
 	assert(p.presets[spg3_select_adrc_preset(&p, 3.00f, &has_adrc)].iso == 2400u && has_adrc);
 	assert(p.presets[spg3_select_adrc_preset(&p, NAN, &has_adrc)].iso == 1000u && has_adrc);
 
+	/* N3a-2 hard gate: real SPG3 captures 16 OFE LTM203 targets (4 LUTs x 4 stripes) and
+	 * rejects any corrupted 17-bit Master Scale PWL slope (prevents RGB(0,0,0) black halo!). */
+	assert(p.num_ltm_targets == 16u);
+	uint32_t tested_ms_corrupt = 0u;
+	for (uint32_t pi = 0u; pi < p.hdr->num_presets && tested_ms_corrupt == 0u; pi++) {
+		if (p.presets[pi].pad != SPG3_PRESET_KIND_OFE_ADRC || p.presets[pi].iso != 1800u) {
+			continue;
+		}
+		for (uint32_t di = 0u; di < p.presets[pi].num_deltas; di++) {
+			const struct spg3_delta_desc *dl = &p.deltas[p.presets[pi].first_delta + di];
+			if (dl->length == 512u) {
+				/* Flip 17-bit slope sign bit on entry 60 (exact historical black-halo fault!) */
+				size_t pos = (size_t)dl->file_offset + 60u * 8u + 4u;
+				buf[pos] ^= 0x02u;
+				struct spg3_parsed p_bad;
+				assert(!spg3_parse_and_validate(buf, (size_t)sz, &p_bad));
+				buf[pos] ^= 0x02u;
+				assert(spg3_parse_and_validate(buf, (size_t)sz, &p));
+				tested_ms_corrupt = 1u;
+				break;
+			}
+		}
+	}
+	assert(tested_ms_corrupt == 1u);
+
 	/* Truncated / corrupted magic must be rejected cleanly */
 	assert(!spg3_parse_and_validate(buf, (size_t)sz - 1u, &p));
 	buf[0] ^= 0xffu;
 	assert(!spg3_parse_and_validate(buf, (size_t)sz, &p));
 	free(buf);
-	printf("  [PASS] Real SPG3 Golden Blob validation + ISO preset selection (%ld B)\n", sz);
+	printf("  [PASS] Real SPG3 Golden Blob validation + ISO/ADRC + N3a-2 LTM203 slope gate (targets=16, %ld B)\n", sz);
+}
+
+static void
+test_ltm203_pwl_validators(void)
+{
+	/* 1) Valid 64 x u64 17-bit LTM203 Master Scale LUT (0x04004508: ((d17&0x1FFFF)<<17)|(b17&0x1FFFF)) */
+	uint8_t ms[512];
+	int32_t b17[64];
+	for (uint32_t i = 0u; i < 64u; i++) {
+		/* Typical Stock OV50E40 decreasing curve from 0x1e0 down to 0x020 */
+		b17[i] = 480 - (int32_t)(i * 7u);
+	}
+	for (uint32_t i = 0u; i < 64u; i++) {
+		int32_t d = (i + 1u < 64u) ? (b17[i + 1u] - b17[i]) : -4;
+		uint64_t q = (((uint64_t)((uint32_t)d & 0x1FFFFu)) << 17) | ((uint64_t)((uint32_t)b17[i] & 0x1FFFFu));
+		memcpy(ms + (size_t)i * 8u, &q, 8);
+	}
+	uint32_t bad_idx = 999u;
+	assert(spg3_validate_ltm203_master_scale_512b(ms, &bad_idx));
+
+	/* 2) Historical black-halo trap: corrupted slope sign bit at idx=60 -> must fail at bad_idx==60 */
+	uint8_t ms_bad[512];
+	memcpy(ms_bad, ms, sizeof(ms_bad));
+	ms_bad[60u * 8u + 4u] ^= 0x02u;
+	assert(!spg3_validate_ltm203_master_scale_512b(ms_bad, &bad_idx) && bad_idx == 60u);
+
+	/* 3) Historical 16-bit packing bug at idx=63: 0x3ffff0001 sets bit 16 (base17=-65535!) */
+	memcpy(ms_bad, ms, sizeof(ms_bad));
+	uint64_t bad63 = 0x00000003ffff0001ULL;
+	memcpy(ms_bad + 63u * 8u, &bad63, 8);
+	assert(!spg3_validate_ltm203_master_scale_512b(ms_bad, &bad_idx) && bad_idx == 63u);
+
+	/* 4) Upper garbage bits (q >> 34 != 0) -> must fail */
+	memcpy(ms_bad, ms, sizeof(ms_bad));
+	uint64_t bad_hi = 0ULL;
+	memcpy(&bad_hi, ms_bad + 5u * 8u, 8);
+	bad_hi |= (1ULL << 34);
+	memcpy(ms_bad + 5u * 8u, &bad_hi, 8);
+	assert(!spg3_validate_ltm203_master_scale_512b(ms_bad, &bad_idx) && bad_idx == 5u);
+
+	/* 5) Valid 12-bit PWL LUTs (mc=64xu32, sc/ss=16xu32) + live bundle validator */
+	uint8_t mc[256], sc[64], ss[64];
+	for (uint32_t i = 0u; i < 64u; i++) {
+		uint32_t b = i * 48u;
+		uint32_t d = (i + 1u < 64u) ? 48u : 0u;
+		uint32_t w = ((d & 0xFFFu) << 12) | (b & 0xFFFu);
+		memcpy(mc + (size_t)i * 4u, &w, 4);
+	}
+	for (uint32_t i = 0u; i < 16u; i++) {
+		uint32_t b = i * 32u;
+		uint32_t d = (i + 1u < 16u) ? 32u : 0u;
+		uint32_t w = ((d & 0xFFFu) << 12) | (b & 0xFFFu);
+		memcpy(sc + (size_t)i * 4u, &w, 4);
+		memcpy(ss + (size_t)i * 4u, &w, 4);
+	}
+	assert(spg3_validate_ltm203_pwl12_lut(mc, 64u, &bad_idx));
+	assert(spg3_validate_ltm203_pwl12_lut(sc, 16u, &bad_idx));
+	assert(spg3_validate_live_ltm203_bundle(mc, ms, sc, ss));
+
+	/* Reject flat-zero degenerate bundle */
+	uint8_t z512[512];
+	memset(z512, 0, sizeof(z512));
+	assert(!spg3_validate_live_ltm203_bundle(z512, z512, z512, z512));
+	/* Reject non-monotonic Master Curve */
+	uint8_t mc_bad[256];
+	memcpy(mc_bad, mc, sizeof(mc_bad));
+	uint32_t w_drop = ((0xFF0u) << 12) | 100u; /* slope mismatch */
+	memcpy(mc_bad + 10u * 4u, &w_drop, 4);
+	assert(!spg3_validate_ltm203_pwl12_lut(mc_bad, 64u, &bad_idx));
+	assert(!spg3_validate_live_ltm203_bundle(mc_bad, ms, sc, ss));
+	printf("  [PASS] N3a-2 LTM203 17-bit/12-bit PWL validators + black-halo/bit16/flat-zero traps\n");
 }
 
 static void
@@ -1066,6 +1162,44 @@ test_spg4_ica1_and_homography(const char *spg4_path)
 		assert(!spg4_parse_and_validate(buf, (size_t)sz, &p4));
 		buf[(size_t)sz - sizeof(struct spg4_preset_footer)] ^= 0xffu;
 		assert(spg4_parse_and_validate(buf, (size_t)sz, &p4));
+
+		/* N3a-2 hard gates on real SPG4:
+		 *  (a) 80 OFE LTM203 targets captured (4 LUTs x 4 stripes x 5 OFE stages);
+		 *  (b) Flipping 1 slope sign bit on ADRC=1800 512B Master Scale MUST reject SPG4;
+		 *  (c) Zero loose TF231 FULL words (0x0140605a == 0) & exact 136 Stock seq=723 words (0x01405052);
+		 *  (d) Stock seq=747 PostA 0x10268/0x1026c (0x3e302215 / 0x806e5e4e) present! */
+		assert(p4.num_ltm_targets == 80u);
+		uint32_t tested_spg4_ms = 0u;
+		for (uint32_t pi = 0u; pi < p4.num_presets && tested_spg4_ms == 0u; pi++) {
+			if (p4.presets[pi].pad != SPG3_PRESET_KIND_OFE_ADRC || p4.presets[pi].iso != 1800u) {
+				continue;
+			}
+			for (uint32_t di = 0u; di < p4.presets[pi].num_deltas; di++) {
+				const struct spg4_preset_delta_desc *dl = &p4.deltas[p4.presets[pi].first_delta + di];
+				if (dl->length == 512u) {
+					size_t pos = (size_t)dl->file_offset + 60u * 8u + 4u;
+					buf[pos] ^= 0x02u;
+					struct spg4_parsed p4_bad;
+					assert(!spg4_parse_and_validate(buf, (size_t)sz, &p4_bad));
+					buf[pos] ^= 0x02u;
+					assert(spg4_parse_and_validate(buf, (size_t)sz, &p4));
+					tested_spg4_ms = 1u;
+					break;
+				}
+			}
+		}
+		assert(tested_spg4_ms == 1u);
+
+		uint32_t loose_tf = 0u, stock_tf = 0u, stock_pa0 = 0u, stock_pa1 = 0u;
+		for (size_t off = 0u; off + 4u <= (size_t)sz; off += 4u) {
+			uint32_t w = 0u;
+			memcpy(&w, buf + off, 4);
+			if (w == 0x0140605au) loose_tf++;
+			else if (w == 0x01405052u) stock_tf++;
+			else if (w == 0x3e302215u) stock_pa0++;
+			else if (w == 0x806e5e4eu) stock_pa1++;
+		}
+		assert(loose_tf == 0u && stock_tf == 136u && stock_pa0 >= 1u && stock_pa1 >= 1u);
 	}
 	uint32_t ver = p4.hdr->version;
 	uint32_t npre = p4.num_presets;
@@ -1074,8 +1208,134 @@ test_spg4_ica1_and_homography(const char *spg4_path)
 	buf[0] ^= 0xffu;
 	assert(!spg4_parse_and_validate(buf, (size_t)sz, &p4));
 	free(buf);
-	printf("  [PASS] Real Bright 5F-MFNR SPG4 v%u atlas validation (ctxs=7 stages=13 bufs=92 dyn=314 presets=%u, %ld B)\n",
+	printf("  [PASS] Real Bright 5F-MFNR SPG4 v%u atlas + N3a-2 LTM203/TF231 gates (targets=80 loose_tf=0 stock_tf=136, presets=%u, %ld B)\n",
 	    ver, npre, sz);
+}
+
+static bool
+mock_spg4_swreg_ok(const uint8_t *const *ds4_frames, uint32_t num_frames,
+    uint32_t ds4_w, uint32_t ds4_h, uint32_t full_w, uint32_t full_h,
+    struct spg4_swreg_burst_out *out, void *user)
+{
+	int *calls = (int *)user;
+	(*calls)++;
+	assert(ds4_frames != NULL && num_frames == 5u);
+	assert(ds4_w == 256u && ds4_h == 192u && full_w == 1024u && full_h == 768u);
+	/* Verify DS4 anti-aliased green pixels are non-zero & sensible */
+	assert(ds4_frames[0][ds4_w * (ds4_h / 2u) + (ds4_w / 2u)] > 10u);
+
+	memset(out, 0, sizeof(*out));
+	out->anchor_index = 2u;
+	out->accepted_count = 3u;
+	out->rejected_count = 2u;
+
+	const double id_h9[9] = { 1, 0, 0,  0, 1, 0,  0, 0, 0 };
+	const double sh_h9[9] = { 1, 0, 12.0,  0, 1, -8.0,  0, 0, 0 };
+	for (uint32_t i = 0u; i < 5u; i++) {
+		out->frames[i].sharpness_score = (i == 2u) ? 500.0f : ((i == 4u) ? 100.0f : 420.0f);
+		if (i == 2u) {
+			out->frames[i].accepted = true;
+			out->frames[i].confidence = 256;
+			spg4_encode_ica1_matrix_hw(id_h9, out->frames[i].ica1_hw);
+		} else if (i == 0u || i == 1u) {
+			out->frames[i].accepted = true;
+			out->frames[i].confidence = 256;
+			out->frames[i].max_corner_disp_px = 14.4f;
+			spg4_encode_ica1_matrix_hw(sh_h9, out->frames[i].ica1_hw);
+		} else if (i == 3u) {
+			/* Rejected by Stock 4-layer shake/parallax gate */
+			out->frames[i].accepted = false;
+			out->frames[i].reject_flags = (1u << 4);
+			spg4_encode_ica1_matrix_hw(id_h9, out->frames[i].ica1_hw);
+		} else {
+			/* Blurry frame (#4: sharp=100 < 500*0.65) -> must be dropped to Anchor */
+			out->frames[i].accepted = true;
+			out->frames[i].confidence = 256;
+			spg4_encode_ica1_matrix_hw(sh_h9, out->frames[i].ica1_hw);
+		}
+	}
+	return true;
+}
+
+static bool
+mock_spg4_swreg_offline(const uint8_t *const *ds4_frames, uint32_t num_frames,
+    uint32_t ds4_w, uint32_t ds4_h, uint32_t full_w, uint32_t full_h,
+    struct spg4_swreg_burst_out *out, void *user)
+{
+	(void)ds4_frames; (void)num_frames; (void)ds4_w; (void)ds4_h;
+	(void)full_w; (void)full_h; (void)out;
+	int *calls = (int *)user;
+	(*calls)++;
+	return false; /* Simulate cam3ad daemon offline -> triggers hardened fallback! */
+}
+
+static void
+test_spg4_stock_swreg_integration_and_fallback(void)
+{
+	const uint32_t rw = 1024u, rh = 768u, rstride = (rw * 5u) / 4u;
+	uint8_t *raws[5];
+	uint16_t *row = (uint16_t *)malloc(rw * sizeof(uint16_t));
+	assert(row != NULL);
+	for (uint32_t i = 0u; i < 5u; i++) {
+		raws[i] = (uint8_t *)calloc((size_t)rh * rstride, 1);
+		assert(raws[i] != NULL);
+		double ox = (i == 0u) ? 6.0 : ((i == 1u) ? -5.0 : ((i == 3u) ? 160.0 : 0.0));
+		double oy = (i == 0u) ? -4.0 : ((i == 1u) ? 7.0 : ((i == 3u) ? -120.0 : 0.0));
+		for (uint32_t y = 0u; y < rh; y++) {
+			for (uint32_t x = 0u; x < rw; x++) {
+				uint16_t v = synth_scene_val((double)x - ox, (double)y - oy);
+				/* Slightly soften non-anchor frames so #2 wins sharpness in fallback too */
+				if (i != 2u) {
+					v = (uint16_t)(64u + ((uint32_t)(v - 64u) * 7u) / 8u);
+				}
+				row[x] = v;
+			}
+			pack_raw10_row_test(raws[i] + (size_t)y * rstride, row, rw);
+		}
+	}
+	free(row);
+	const uint8_t *ptrs[5] = { raws[0], raws[1], raws[2], raws[3], raws[4] };
+
+	/* 1) Verify DS4 exact anti-aliased downsampler on uniform RGGB green = 400 (MSB=100) */
+	uint8_t *uni_raw = (uint8_t *)calloc((size_t)rh * rstride, 1);
+	uint16_t *urow = (uint16_t *)malloc(rw * sizeof(uint16_t));
+	uint8_t *ds4_out = (uint8_t *)calloc((rw / 4u) * (rh / 4u), 1);
+	assert(uni_raw && urow && ds4_out);
+	for (uint32_t x = 0u; x < rw; x++) urow[x] = 400u;
+	for (uint32_t y = 0u; y < rh; y++) pack_raw10_row_test(uni_raw + (size_t)y * rstride, urow, rw);
+	spg4_raw10_to_ds4_luma(uni_raw, rw, rh, rstride, ds4_out);
+	assert(ds4_out[0] == 100u && ds4_out[(rw / 4u) * (rh / 4u) - 1u] == 100u);
+	free(ds4_out); free(urow); free(uni_raw);
+
+	/* 2) Primary Stock SWREG path via spg4_align_burst_frames() */
+	int calls_ok = 0;
+	struct spg4_burst_align_result res;
+	assert(spg4_align_burst_frames(ptrs, 5u, rw, rh, rstride, mock_spg4_swreg_ok, &calls_ok, &res));
+	assert(calls_ok == 1 && res.used_stock_swreg);
+	assert(res.anchor_index == 2u && res.ordered_src_idx[0] == 2u);
+	assert(res.align_failed == 1u && res.blur_dropped == 1u);
+	/* Slot 0 -> frame 0 (accepted, tx=+12 -> 24.0 in ICA1 f24) */
+	assert(res.ordered_src_idx[1] == 0u);
+	assert(fabs(spg4_decode_ica1_f24(res.ica_mats[0][2]) - 24.0) < 1e-2);
+	assert(res.ica_mats[0][8] == 0u);
+	/* Slot 1 -> frame 1 (accepted) */
+	assert(res.ordered_src_idx[2] == 1u);
+	/* Slot 2 -> frame 3 rejected -> substituted with anchor (2) + Identity */
+	assert(res.ordered_src_idx[3] == 2u && res.ica_mats[2][0] == 0x050000u && res.ica_mats[2][2] == 0u);
+	/* Slot 3 -> frame 4 blurry -> substituted with anchor (2) + Identity */
+	assert(res.ordered_src_idx[4] == 2u && res.ica_mats[3][0] == 0x050000u && res.ica_mats[3][2] == 0u);
+
+	/* 3) Graceful hardened fallback path when cam3ad daemon is offline */
+	int calls_off = 0;
+	struct spg4_burst_align_result fb;
+	assert(spg4_align_burst_frames(ptrs, 5u, rw, rh, rstride, mock_spg4_swreg_offline, &calls_off, &fb));
+	assert(calls_off == 1 && !fb.used_stock_swreg);
+	assert(fb.anchor_index == 2u && fb.ordered_src_idx[0] == 2u);
+	assert(fb.align_failed == 1u); /* frame #3 whip-pan (+160,-120) rejected by hardened fallback! */
+	assert(fb.ordered_src_idx[3] == 2u && fb.ica_mats[2][2] == 0u);
+
+	for (uint32_t i = 0u; i < 5u; i++) free(raws[i]);
+	printf("  [PASS] SPG4 Stock SWREG primary burst wiring + hardened DS16/DS2 fallback & DS4 downsampler\n");
 }
 
 int
@@ -1083,8 +1343,10 @@ main(int argc, char **argv)
 {
 	printf("[test_spectra_spg3_host] Running SPG3 + SPG4 MFNR ASan+UBSan tests...\n");
 	test_3a_encoders_bit_exact();
+	test_ltm203_pwl_validators();
 	test_spg3_blob_validation(argc >= 2 ? argv[1] : "");
 	test_spg4_ica1_and_homography(argc >= 3 ? argv[2] : "");
+	test_spg4_stock_swreg_integration_and_fallback();
 	printf("ALL_SPECTRA_SPG3_HOST_TESTS_PASS\n");
 	return 0;
 }

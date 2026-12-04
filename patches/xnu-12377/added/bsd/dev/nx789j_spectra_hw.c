@@ -484,6 +484,17 @@ sp_sleep_us(uint32_t us)
 }
 
 static void
+sp_spin_us(uint32_t us)
+{
+	uint64_t delta, deadline;
+
+	nanoseconds_to_absolutetime((uint64_t)us * NSEC_PER_USEC, &delta);
+	deadline = mach_absolute_time() + delta;
+	while (mach_absolute_time() < deadline) {
+	}
+}
+
+static void
 sp_cache_civac(const void *addr, size_t len)
 {
 	uintptr_t cur = (uintptr_t)addr & ~63UL;
@@ -1026,7 +1037,18 @@ spectra_hw_read_smmu_fsr(void)
 	return fsr;
 }
 
-/* ---- Clocks, PLLs (0/1/2), GDSCs (titan_top, ipe_0, ofe), RPMh ------------------------------ */
+/* ---- Clocks, PLLs (1/2), GDSCs (ipe_0, ofe), shared CAMCC coordinator & RPMh ---------------- */
+
+/* ==== BEGIN SPECTRA_CORE_CLOCKS ==== */
+static inline void
+sp_wait_us(uint32_t us, bool lockless)
+{
+	if (lockless) {
+		sp_spin_us(us);
+	} else {
+		sp_sleep_us(us);
+	}
+}
 
 static bool
 sp_enable_cbcr(vm_offset_t base, uint32_t off, bool halt_skip, bool clear_hwcg, const char *name)
@@ -1067,14 +1089,21 @@ sp_enable_cbcr(vm_offset_t base, uint32_t off, bool halt_skip, bool clear_hwcg, 
 }
 
 static void
-sp_disable_cbcr(vm_offset_t base, uint32_t off)
+sp_disable_cbcr(vm_offset_t base, uint32_t off, bool lockless)
 {
 	if (base == 0) {
 		return;
 	}
 	uint32_t v = sp_r32(base, off);
-	if (v != UINT32_MAX) {
-		sp_w32(base, off, v & ~1u);
+	if (v == UINT32_MAX) {
+		return;
+	}
+	sp_w32(base, off, v & ~1u);
+	for (uint32_t i = 0; i < 100u; i++) {
+		if ((sp_r32(base, off) & (1u << 31)) != 0) {
+			return;
+		}
+		sp_wait_us(5u, lockless);
 	}
 }
 
@@ -1127,7 +1156,7 @@ sp_gdsc_set_hw_ctrl(vm_offset_t base, uint32_t off, const char *name)
 }
 
 static void
-sp_gdsc_clear_hw_ctrl(vm_offset_t base, uint32_t off)
+sp_gdsc_clear_hw_ctrl(vm_offset_t base, uint32_t off, bool lockless)
 {
 	if (base == 0) {
 		return;
@@ -1140,13 +1169,13 @@ sp_gdsc_clear_hw_ctrl(vm_offset_t base, uint32_t off)
 			if ((sp_r32(base, off + 4u) & (1u << 16)) != 0) {
 				break;
 			}
-			sp_sleep_us(10);
+			sp_wait_us(10u, lockless);
 		}
 	}
 }
 
 static void
-sp_collapse_gdsc(vm_offset_t base, uint32_t off)
+sp_collapse_gdsc(vm_offset_t base, uint32_t off, bool lockless)
 {
 	if (base == 0) {
 		return;
@@ -1158,7 +1187,7 @@ sp_collapse_gdsc(vm_offset_t base, uint32_t off)
 			if ((sp_r32(base, off + 4u) & (1u << 16)) == 0) {
 				break;
 			}
-			sp_sleep_us(10);
+			sp_wait_us(10u, lockless);
 		}
 	}
 }
@@ -1207,7 +1236,28 @@ sp_taycan_pll_up(vm_offset_t cc, uint32_t base, uint32_t l_val, uint32_t alpha_v
 	}
 	spectra_say("CAMCC %s lock timeout (mode=%#x st=%#x)\n",
 	    name, sp_r32(cc, base + SPECTRA_TPLL_MODE), sp_r32(cc, base + SPECTRA_TPLL_STATUS));
+	sp_w32(cc, base + SPECTRA_TPLL_OPMODE, 0u);
+	sp_w32(cc, base + SPECTRA_TPLL_MODE, sp_r32(cc, base + SPECTRA_TPLL_MODE) & ~SPECTRA_TPLL_RESET_N);
 	return false;
+}
+
+static void
+sp_taycan_pll_down(vm_offset_t cc, uint32_t base)
+{
+	if (cc == 0) {
+		return;
+	}
+	uint32_t mode = sp_r32(cc, base + SPECTRA_TPLL_MODE);
+	if (mode == UINT32_MAX) {
+		return;
+	}
+	/* Strict Taycan ELU reverse order: OUTCTRL=0 -> OUT_MASK=0 -> OPMODE=0 -> RESET_N=0 */
+	sp_w32(cc, base + SPECTRA_TPLL_MODE, mode & ~SPECTRA_TPLL_OUTCTRL);
+	sp_w32(cc, base + SPECTRA_TPLL_USER_CTL,
+	    sp_r32(cc, base + SPECTRA_TPLL_USER_CTL) & ~SPECTRA_TPLL_OUT_MASK);
+	sp_w32(cc, base + SPECTRA_TPLL_OPMODE, 0u);
+	sp_w32(cc, base + SPECTRA_TPLL_MODE,
+	    sp_r32(cc, base + SPECTRA_TPLL_MODE) & ~SPECTRA_TPLL_RESET_N);
 }
 
 static bool
@@ -1217,9 +1267,7 @@ sp_rcg_set(vm_offset_t cc, uint32_t cmd_off, uint32_t cfg_val, const char *name)
 	uint32_t orig = sp_r32(cc, cmd_off + 4u);
 	uint32_t next = (orig & ~0x371fu) | cfg_val;
 
-	/* Avoid glitching a shared running RCG (e.g. slow_ahb/fast_ahb/camnoc_axi while
-	 * /dev/redwood-camera is actively streaming) when it already holds the exact config. */
-	if ((orig & 0x371fu) == cfg_val && (cmd & (1u << 31)) == 0) {
+	if ((orig & 0x371fu) == cfg_val && (cmd & 2u) != 0 && (cmd & (1u << 31)) == 0) {
 		return true;
 	}
 
@@ -1235,6 +1283,33 @@ sp_rcg_set(vm_offset_t cc, uint32_t cmd_off, uint32_t cfg_val, const char *name)
 	spectra_say("RCG %s (+%#x) update timeout (cmd=%#x cfg=%#x)\n",
 	    name, cmd_off, sp_r32(cc, cmd_off), sp_r32(cc, cmd_off + 4u));
 	return false;
+}
+
+static void
+sp_rcg_park(vm_offset_t cc, uint32_t cmd_off, bool lockless)
+{
+	if (cc == 0) {
+		return;
+	}
+	uint32_t cmd = sp_r32(cc, cmd_off);
+	uint32_t cfg = sp_r32(cc, cmd_off + 4u);
+	if (cmd == UINT32_MAX || cfg == UINT32_MAX) {
+		return;
+	}
+	if ((cfg & 0x371fu) != 0u) {
+		if ((cmd & 2u) == 0) {
+			sp_w32(cc, cmd_off, cmd | 2u);
+		}
+		sp_w32(cc, cmd_off + 4u, cfg & ~0x371fu); /* park to BI_TCXO (src=0, div=0) */
+		sp_w32(cc, cmd_off, sp_r32(cc, cmd_off) | 1u); /* UPDATE */
+		for (uint32_t i = 0; i < 200u; i++) {
+			if ((sp_r32(cc, cmd_off) & 1u) == 0) {
+				break;
+			}
+			sp_wait_us(5u, lockless);
+		}
+	}
+	sp_w32(cc, cmd_off, sp_r32(cc, cmd_off) & ~2u); /* clear ROOT_EN */
 }
 
 static bool
@@ -1260,67 +1335,29 @@ sp_base_power_and_clocks_up(void)
 		(void)hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_SPECTRA, "MM1", mm1_v, mm1_v, false);
 	}
 
-	if (g_spectra.gcc == 0) {
-		g_spectra.gcc = ml_io_map(SPECTRA_GCC_PHYS, SPECTRA_GCC_SIZE);
-	}
-	if (g_spectra.camcc == 0) {
-		g_spectra.camcc = ml_io_map(SPECTRA_CAMCC_PHYS, SPECTRA_CAMCC_SIZE);
-	}
 	if (g_spectra.cpas_top == 0) {
 		g_spectra.cpas_top = ml_io_map(SPECTRA_CPAS_TOP_PHYS, SPECTRA_CPAS_TOP_SIZE);
 	}
-	if (g_spectra.gcc == 0 || g_spectra.camcc == 0 || g_spectra.cpas_top == 0) {
-		spectra_say("MMIO map failed gcc=%u camcc=%u cpas=%u\n",
-		    (unsigned)(g_spectra.gcc != 0), (unsigned)(g_spectra.camcc != 0),
-		    (unsigned)(g_spectra.cpas_top != 0));
+	if (g_spectra.cpas_top == 0) {
+		spectra_say("MMIO map failed cpas=0\n");
 		return false;
 	}
 
-	/* GCC camera AHB / AXI / XO branches (same set as hakios_dada_camera.c) */
-	if (!sp_enable_cbcr(g_spectra.gcc, SPECTRA_GCC_CAM_AHB_CBCR, false, true, "gcc_cam_ahb") ||
-	    !sp_enable_cbcr(g_spectra.gcc, SPECTRA_GCC_QMIP_NRT_AHB_CBCR, false, true, "gcc_qmip_nrt") ||
-	    !sp_enable_cbcr(g_spectra.gcc, SPECTRA_GCC_QMIP_RT_AHB_CBCR, false, true, "gcc_qmip_rt") ||
-	    !sp_enable_cbcr(g_spectra.gcc, SPECTRA_GCC_QMIP_CMD_AHB_CBCR, false, true, "gcc_qmip_cmd") ||
-	    !sp_enable_cbcr(g_spectra.gcc, SPECTRA_GCC_CAM_HF_AXI_CBCR, true, true, "gcc_hf_axi") ||
-	    !sp_enable_cbcr(g_spectra.gcc, SPECTRA_GCC_CAM_SF_AXI_CBCR, true, true, "gcc_sf_axi") ||
-	    !sp_enable_cbcr(g_spectra.gcc, SPECTRA_GCC_CAM_XO_CBCR, false, false, "gcc_cam_xo")) {
-		return false;
-	}
-
-	if (!sp_enable_gdsc(g_spectra.camcc, SPECTRA_CAMCC_TITAN_TOP_GDSCR,
-	    "titan_top", &g_spectra.titan_gdsc_started)) {
-		return false;
-	}
-
-	/* Lock CAMCC PLL0 (1200/600/400 MHz for AHB/CAMNOC/ICP0/ICP1) */
-	if (!sp_taycan_pll_up(g_spectra.camcc, SPECTRA_CAMCC_PLL0_BASE, 0x3eu, 0x8000u,
-	    0x00008400u, "PLL0", &g_spectra.pll0_started)) {
-		return false;
-	}
-
-	/* Configure common CAMCC RCGs */
-	if (!sp_rcg_set(g_spectra.camcc, SPECTRA_CAMCC_XO_RCGR, 0x000u, "xo") ||
-	    !sp_rcg_set(g_spectra.camcc, SPECTRA_CAMCC_SLOW_AHB_RCGR, 0x20eu, "slow_ahb") ||
-	    !sp_rcg_set(g_spectra.camcc, SPECTRA_CAMCC_FAST_AHB_RCGR, 0x203u, "fast_ahb") ||
-	    !sp_rcg_set(g_spectra.camcc, SPECTRA_CAMCC_CAMNOC_AXI_RCGR, 0x202u, "camnoc_axi")) {
-		return false;
-	}
-
-	/* Enable common CAMCC top + CAMNOC NRT/RT branches */
-	if (!sp_enable_cbcr(g_spectra.camcc, SPECTRA_CBCR_CAM_TOP_AHB, false, true, "cam_top_ahb") ||
-	    !sp_enable_cbcr(g_spectra.camcc, SPECTRA_CBCR_CAM_TOP_FAST_AHB, false, true, "cam_top_fahb") ||
-	    !sp_enable_cbcr(g_spectra.camcc, SPECTRA_CBCR_CORE_AHB, true, false, "core_ahb") ||
-	    !sp_enable_cbcr(g_spectra.camcc, SPECTRA_CBCR_QDSS_DEBUG_XO, false, true, "qdss_dbg_xo") ||
-	    !sp_enable_cbcr(g_spectra.camcc, SPECTRA_CBCR_CAMNOC_DCD_XO, false, true, "camnoc_dcd_xo") ||
-	    !sp_enable_cbcr(g_spectra.camcc, SPECTRA_CBCR_CAMNOC_XO, false, true, "camnoc_xo") ||
-	    !sp_enable_cbcr(g_spectra.camcc, SPECTRA_CBCR_CAMNOC_RT_AXI, false, true, "camnoc_rt_axi") ||
-	    !sp_enable_cbcr(g_spectra.camcc, SPECTRA_CBCR_CAMNOC_NRT_AXI, false, true, "camnoc_nrt_axi")) {
-		return false;
+	/* Acquire shared GCC/titan_top_gdsc/PLL0/top-CAMNOC + NRT/SF clocks via coordinator */
+	if (!g_spectra.camcc_top_held) {
+		if (!hakios_camcc_spectra_get(&g_spectra.gcc, &g_spectra.camcc)) {
+			spectra_say("shared CAMCC spectra power-up failed\n");
+			(void)hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_SPECTRA, "MM1", 0, 0, false);
+			return false;
+		}
+		g_spectra.camcc_top_held = true;
 	}
 
 	g_spectra.clocks_on = true;
 	return true;
 }
+
+static void sp_core_clocks_down_impl(uint32_t core_id, bool lockless);
 
 static bool
 sp_core_clocks_up(uint32_t core_id)
@@ -1328,22 +1365,23 @@ sp_core_clocks_up(uint32_t core_id)
 	if (!sp_base_power_and_clocks_up()) {
 		return false;
 	}
+	g_spectra.core_clocks_on[core_id] = true;
 
 	if (core_id == SPECTRA_CORE_ICP0) {
 		/* icp0 (300 MHz from PLL0_EVEN/2) + IPE680 (332.5 MHz from PLL1_EVEN) */
 		if (!sp_rcg_set(g_spectra.camcc, SPECTRA_CAMCC_ICP0_RCGR, 0x203u, "icp0_src") ||
 		    !sp_enable_cbcr(g_spectra.camcc, SPECTRA_CBCR_ICP0_AHB, false, true, "icp0_ahb") ||
 		    !sp_enable_cbcr(g_spectra.camcc, SPECTRA_CBCR_ICP0, false, true, "icp0_clk")) {
-			return false;
+			goto fail;
 		}
 		if (!sp_taycan_pll_up(g_spectra.camcc, SPECTRA_CAMCC_PLL1_BASE, 0x22u, 0xa2aau,
 		    0x00000400u, "PLL1", &g_spectra.pll1_started) ||
 		    !sp_rcg_set(g_spectra.camcc, SPECTRA_CAMCC_IPE_NPS_RCGR, 0x401u, "ipe_nps")) {
-			return false;
+			goto fail;
 		}
 		bool started = false;
 		if (!sp_enable_gdsc(g_spectra.camcc, SPECTRA_CAMCC_IPE0_GDSCR, "ipe0", &started)) {
-			return false;
+			goto fail;
 		}
 		g_spectra.ipe_gdsc_on = true;
 		sp_w32(g_spectra.cpas_top, SPECTRA_CPAS_IPE0_PWR_CTRL, 0u);
@@ -1353,7 +1391,7 @@ sp_core_clocks_up(uint32_t core_id)
 		    !sp_enable_cbcr(g_spectra.camcc, SPECTRA_CBCR_IPE_NPS, false, true, "ipe_nps") ||
 		    !sp_enable_cbcr(g_spectra.camcc, SPECTRA_CBCR_IPE_PPS, false, true, "ipe_pps") ||
 		    !sp_enable_cbcr(g_spectra.camcc, SPECTRA_CBCR_CAMNOC_NRT_IPE, false, true, "camnoc_ipe")) {
-			return false;
+			goto fail;
 		}
 		sp_gdsc_set_hw_ctrl(g_spectra.camcc, SPECTRA_CAMCC_IPE0_GDSCR, "ipe0");
 		spectra_say("CPAS ipe0 pwr_ctrl=%#x pwr_status=%#x\n",
@@ -1366,16 +1404,16 @@ sp_core_clocks_up(uint32_t core_id)
 	if (!sp_rcg_set(g_spectra.camcc, SPECTRA_CAMCC_ICP1_RCGR, 0x203u, "icp1_src") ||
 	    !sp_enable_cbcr(g_spectra.camcc, SPECTRA_CBCR_ICP1_AHB, false, true, "icp1_ahb") ||
 	    !sp_enable_cbcr(g_spectra.camcc, SPECTRA_CBCR_ICP1, false, true, "icp1_clk")) {
-		return false;
+		goto fail;
 	}
 	if (!sp_taycan_pll_up(g_spectra.camcc, SPECTRA_CAMCC_PLL2_BASE, 0x23u, 0x4aaau,
 	    0x00000400u, "PLL2", &g_spectra.pll2_started) ||
 	    !sp_rcg_set(g_spectra.camcc, SPECTRA_CAMCC_OFE_RCGR, 0x501u, "ofe_src")) {
-		return false;
+		goto fail;
 	}
 	bool started = false;
 	if (!sp_enable_gdsc(g_spectra.camcc, SPECTRA_CAMCC_OFE_GDSCR, "ofe", &started)) {
-		return false;
+		goto fail;
 	}
 	g_spectra.ofe_gdsc_on = true;
 	sp_w32(g_spectra.cpas_top, SPECTRA_CPAS_OFE_PWR_CTRL, 0u);
@@ -1389,70 +1427,122 @@ sp_core_clocks_up(uint32_t core_id)
 	    !sp_enable_cbcr(g_spectra.camcc, SPECTRA_CBCR_CAMNOC_NRT_OFE_M, false, true, "camnoc_ofe_m") ||
 	    !sp_enable_cbcr(g_spectra.camcc, SPECTRA_CBCR_CAMNOC_NRT_OFE_A, false, true, "camnoc_ofe_a") ||
 	    !sp_enable_cbcr(g_spectra.camcc, SPECTRA_CBCR_CAMNOC_NRT_OFE_H, false, true, "camnoc_ofe_h")) {
-		return false;
+		goto fail;
 	}
 	sp_gdsc_set_hw_ctrl(g_spectra.camcc, SPECTRA_CAMCC_OFE_GDSCR, "ofe");
 	spectra_say("CPAS ofe pwr_ctrl=%#x pwr_status=%#x\n",
 	    sp_r32(g_spectra.cpas_top, SPECTRA_CPAS_OFE_PWR_CTRL),
 	    sp_r32(g_spectra.cpas_top, SPECTRA_CPAS_OFE_PWR_STATUS));
 	return true;
+
+fail:
+	sp_core_clocks_down_impl(core_id, false);
+	return false;
+}
+
+static void
+sp_core_clocks_down_impl(uint32_t core_id, bool lockless)
+{
+	if (core_id >= SPECTRA_CORE_COUNT) {
+		return;
+	}
+	bool camcc_hot = (g_spectra.camcc != 0 && g_spectra.gcc != 0 &&
+	    (sp_r32(g_spectra.gcc, SPECTRA_GCC_CAM_AHB_CBCR) & (1u << 31)) == 0);
+
+	if (camcc_hot && g_spectra.core_clocks_on[core_id]) {
+		if (core_id == SPECTRA_CORE_ICP0) {
+			if (g_spectra.ipe_gdsc_on) {
+				sp_gdsc_clear_hw_ctrl(g_spectra.camcc, SPECTRA_CAMCC_IPE0_GDSCR, lockless);
+			}
+			sp_disable_cbcr(g_spectra.camcc, SPECTRA_CBCR_CAMNOC_NRT_IPE, lockless);
+			sp_disable_cbcr(g_spectra.camcc, SPECTRA_CBCR_IPE_PPS, lockless);
+			sp_disable_cbcr(g_spectra.camcc, SPECTRA_CBCR_IPE_NPS, lockless);
+			sp_disable_cbcr(g_spectra.camcc, SPECTRA_CBCR_IPE_PPS_FAST_AHB, lockless);
+			sp_disable_cbcr(g_spectra.camcc, SPECTRA_CBCR_IPE_NPS_FAST_AHB, lockless);
+			sp_disable_cbcr(g_spectra.camcc, SPECTRA_CBCR_IPE_NPS_AHB, lockless);
+			if (g_spectra.ipe_gdsc_on) {
+				sp_collapse_gdsc(g_spectra.camcc, SPECTRA_CAMCC_IPE0_GDSCR, lockless);
+				g_spectra.ipe_gdsc_on = false;
+			}
+			sp_disable_cbcr(g_spectra.camcc, SPECTRA_CBCR_ICP0, lockless);
+			sp_disable_cbcr(g_spectra.camcc, SPECTRA_CBCR_ICP0_AHB, lockless);
+			/* Park ICP0 + IPE_NPS RCGs back to XO with ROOT_EN=0 BEFORE stopping PLL1 */
+			sp_rcg_park(g_spectra.camcc, SPECTRA_CAMCC_IPE_NPS_RCGR, lockless);
+			sp_rcg_park(g_spectra.camcc, SPECTRA_CAMCC_ICP0_RCGR, lockless);
+			sp_taycan_pll_down(g_spectra.camcc, SPECTRA_CAMCC_PLL1_BASE);
+			g_spectra.pll1_started = false;
+		} else {
+			if (g_spectra.ofe_gdsc_on) {
+				sp_gdsc_clear_hw_ctrl(g_spectra.camcc, SPECTRA_CAMCC_OFE_GDSCR, lockless);
+			}
+			sp_disable_cbcr(g_spectra.camcc, SPECTRA_CBCR_CAMNOC_NRT_OFE_H, lockless);
+			sp_disable_cbcr(g_spectra.camcc, SPECTRA_CBCR_CAMNOC_NRT_OFE_A, lockless);
+			sp_disable_cbcr(g_spectra.camcc, SPECTRA_CBCR_CAMNOC_NRT_OFE_M, lockless);
+			sp_disable_cbcr(g_spectra.camcc, SPECTRA_CBCR_OFE_HDR, lockless);
+			sp_disable_cbcr(g_spectra.camcc, SPECTRA_CBCR_OFE_ANCHOR, lockless);
+			sp_disable_cbcr(g_spectra.camcc, SPECTRA_CBCR_OFE_MAIN, lockless);
+			sp_disable_cbcr(g_spectra.camcc, SPECTRA_CBCR_OFE_HDR_FAHB, lockless);
+			sp_disable_cbcr(g_spectra.camcc, SPECTRA_CBCR_OFE_ANCHOR_FAHB, lockless);
+			sp_disable_cbcr(g_spectra.camcc, SPECTRA_CBCR_OFE_MAIN_FAHB, lockless);
+			sp_disable_cbcr(g_spectra.camcc, SPECTRA_CBCR_OFE_AHB, lockless);
+			if (g_spectra.ofe_gdsc_on) {
+				sp_collapse_gdsc(g_spectra.camcc, SPECTRA_CAMCC_OFE_GDSCR, lockless);
+				g_spectra.ofe_gdsc_on = false;
+			}
+			sp_disable_cbcr(g_spectra.camcc, SPECTRA_CBCR_ICP1, lockless);
+			sp_disable_cbcr(g_spectra.camcc, SPECTRA_CBCR_ICP1_AHB, lockless);
+			/* Park ICP1 + OFE RCGs back to XO with ROOT_EN=0 BEFORE stopping PLL2 */
+			sp_rcg_park(g_spectra.camcc, SPECTRA_CAMCC_OFE_RCGR, lockless);
+			sp_rcg_park(g_spectra.camcc, SPECTRA_CAMCC_ICP1_RCGR, lockless);
+			sp_taycan_pll_down(g_spectra.camcc, SPECTRA_CAMCC_PLL2_BASE);
+			g_spectra.pll2_started = false;
+		}
+	}
+	g_spectra.core_clocks_on[core_id] = false;
+
+	/*
+	 * Once BOTH ICP cores are off:
+	 *  1. Release Spectra's NRT/SF + shared CAMCC top ref via coordinator (gates
+	 *     CAMNOC_NRT_AXI / GCC_CAM_SF_AXI / GCC_QMIP_NRT_AHB, and collapses
+	 *     shared top CBCRs / RCGs / PLL0 / titan_top_gdsc / GCC ONLY when top_refs==0).
+	 *  2. Release only our private MM1 camera-NOC BCM vote (never zero shared
+	 *     mmcx.lvl / mxc.lvl / MM0 / MC0 used by MDSS/DPU/DSI0).
+	 */
+	if (!g_spectra.core_clocks_on[0] && !g_spectra.core_clocks_on[1] &&
+	    !g_spectra.cores[0].pas_booted && !g_spectra.cores[1].pas_booted) {
+		if (g_spectra.camcc_top_held) {
+			g_spectra.camcc_top_held = false;
+			if (lockless) {
+				hakios_camcc_quiesce_release_lockless(true);
+			} else {
+				hakios_camcc_spectra_put();
+			}
+		}
+		if (!lockless) {
+			(void)hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_SPECTRA, "MM1", 0, 0, false);
+		}
+		g_spectra.clocks_on = false;
+	}
 }
 
 static void
 sp_core_clocks_down(uint32_t core_id)
 {
-	if (g_spectra.camcc == 0) {
-		return;
-	}
-	if (core_id == SPECTRA_CORE_ICP0) {
-		if (g_spectra.ipe_gdsc_on) {
-			sp_gdsc_clear_hw_ctrl(g_spectra.camcc, SPECTRA_CAMCC_IPE0_GDSCR);
-		}
-		sp_disable_cbcr(g_spectra.camcc, SPECTRA_CBCR_CAMNOC_NRT_IPE);
-		sp_disable_cbcr(g_spectra.camcc, SPECTRA_CBCR_IPE_PPS);
-		sp_disable_cbcr(g_spectra.camcc, SPECTRA_CBCR_IPE_NPS);
-		sp_disable_cbcr(g_spectra.camcc, SPECTRA_CBCR_IPE_PPS_FAST_AHB);
-		sp_disable_cbcr(g_spectra.camcc, SPECTRA_CBCR_IPE_NPS_FAST_AHB);
-		sp_disable_cbcr(g_spectra.camcc, SPECTRA_CBCR_IPE_NPS_AHB);
-		if (g_spectra.ipe_gdsc_on) {
-			sp_collapse_gdsc(g_spectra.camcc, SPECTRA_CAMCC_IPE0_GDSCR);
-			g_spectra.ipe_gdsc_on = false;
-		}
-		sp_disable_cbcr(g_spectra.camcc, SPECTRA_CBCR_ICP0);
-		sp_disable_cbcr(g_spectra.camcc, SPECTRA_CBCR_ICP0_AHB);
-	} else {
-		if (g_spectra.ofe_gdsc_on) {
-			sp_gdsc_clear_hw_ctrl(g_spectra.camcc, SPECTRA_CAMCC_OFE_GDSCR);
-		}
-		sp_disable_cbcr(g_spectra.camcc, SPECTRA_CBCR_CAMNOC_NRT_OFE_H);
-		sp_disable_cbcr(g_spectra.camcc, SPECTRA_CBCR_CAMNOC_NRT_OFE_A);
-		sp_disable_cbcr(g_spectra.camcc, SPECTRA_CBCR_CAMNOC_NRT_OFE_M);
-		sp_disable_cbcr(g_spectra.camcc, SPECTRA_CBCR_OFE_HDR);
-		sp_disable_cbcr(g_spectra.camcc, SPECTRA_CBCR_OFE_ANCHOR);
-		sp_disable_cbcr(g_spectra.camcc, SPECTRA_CBCR_OFE_MAIN);
-		sp_disable_cbcr(g_spectra.camcc, SPECTRA_CBCR_OFE_HDR_FAHB);
-		sp_disable_cbcr(g_spectra.camcc, SPECTRA_CBCR_OFE_ANCHOR_FAHB);
-		sp_disable_cbcr(g_spectra.camcc, SPECTRA_CBCR_OFE_MAIN_FAHB);
-		sp_disable_cbcr(g_spectra.camcc, SPECTRA_CBCR_OFE_AHB);
-		if (g_spectra.ofe_gdsc_on) {
-			sp_collapse_gdsc(g_spectra.camcc, SPECTRA_CAMCC_OFE_GDSCR);
-			g_spectra.ofe_gdsc_on = false;
-		}
-		sp_disable_cbcr(g_spectra.camcc, SPECTRA_CBCR_ICP1);
-		sp_disable_cbcr(g_spectra.camcc, SPECTRA_CBCR_ICP1_AHB);
-	}
-
-	/*
-	 * Release only our private MM1 camera-NOC BCM vote when both ICP cores are off.
-	 * NEVER zero shared SoC rails (mmcx.lvl / mxc.lvl / MM0 / MC0) on teardown:
-	 * MDSS/DPU/DSI0 and /dev/redwood-camera rely on UEFI/shared MXC+MMCX staying powered
-	 * (same rule as nx789j_iris_hw.c and hakios_dada_camera.c).
-	 */
-	if (!g_spectra.cores[0].pas_booted && !g_spectra.cores[1].pas_booted) {
-		(void)hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_SPECTRA, "MM1", 0, 0, false);
-		g_spectra.clocks_on = false;
-	}
+	sp_core_clocks_down_impl(core_id, false);
 }
+
+static void
+sp_core_clocks_quiesce_lockless(void)
+{
+	sp_core_clocks_down_impl(SPECTRA_CORE_ICP0, true);
+	sp_core_clocks_down_impl(SPECTRA_CORE_ICP1, true);
+	if (g_spectra.camcc_top_held) {
+		g_spectra.camcc_top_held = false;
+		hakios_camcc_quiesce_release_lockless(true);
+	}
+	g_spectra.clocks_on = false;
+}
+/* ==== END SPECTRA_CORE_CLOCKS ==== */
 
 /* ---- TrustZone PAS Authentication & Reset --------------------------------------------------- */
 
@@ -1784,6 +1874,7 @@ spectra_hw_boot_core(uint32_t core_id)
 		return EIO;
 	}
 	if (!sp_smmu_setup()) {
+		sp_core_clocks_down(core_id);
 		return EIO;
 	}
 
@@ -1794,17 +1885,20 @@ spectra_hw_boot_core(uint32_t core_id)
 		c->wd0_va = ml_io_map(c->wd0_phys, SPECTRA_ICP_REG_SIZE);
 	}
 	if (c->csr_va == 0 || c->wd0_va == 0) {
+		sp_core_clocks_down(core_id);
 		return ENOMEM;
 	}
 
 	if (!sp_dma_alloc_map(&c->hfi_mem, c->iova_fwuncached, SPECTRA_HFI_TOTAL_BYTES, false)) {
 		spectra_say("[%s] HFI uncached DMA alloc/map failed\n", c->name);
+		sp_core_clocks_down(core_id);
 		return ENOMEM;
 	}
 	spectra_hfi_qtbl_setup((uint8_t *)c->hfi_mem.kva, c->hfi_mem.iova);
 	sp_cache_civac((const void *)c->hfi_mem.kva, SPECTRA_HFI_TOTAL_BYTES);
 
 	if (!sp_pas_authenticate_core(c)) {
+		sp_core_clocks_down(core_id);
 		return EIO;
 	}
 
@@ -2397,7 +2491,9 @@ void
 nx789j_spectra_quiesce(void)
 {
 	/* Lockless: invoked from loader_return.c during return/reboot/panic. */
-	if (!g_spectra.cores[0].pas_booted && !g_spectra.cores[1].pas_booted && !g_spectra.smmu_owned) {
+	if (!g_spectra.cores[0].pas_booted && !g_spectra.cores[1].pas_booted &&
+	    !g_spectra.smmu_owned && !g_spectra.core_clocks_on[0] &&
+	    !g_spectra.core_clocks_on[1] && !g_spectra.camcc_top_held) {
 		return;
 	}
 	for (uint32_t i = 0; i < SPECTRA_CORE_COUNT; i++) {
@@ -2429,7 +2525,9 @@ nx789j_spectra_quiesce(void)
 		g_spectra.smmu_ready = false;
 		g_spectra.smmu_owned = false;
 	}
-	spectra_say("quiesce complete (dual PAS + SMMU SMRs disarmed)\n");
+	/* Gate ICP0/1 + IPE/OFE CBCRs, collapse ipe0/ofe GDSCs, park RCGs, stop PLL1/2, release shared CAMCC top */
+	sp_core_clocks_quiesce_lockless();
+	spectra_say("quiesce complete (dual PAS + SMMU + clocks/PLLs/GDSCs disarmed)\n");
 }
 
 #endif /* !NX789J_SPECTRA_HOST_TEST */

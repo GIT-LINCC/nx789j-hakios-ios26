@@ -603,7 +603,6 @@ static volatile uint32_t s2_quiesced;
 static vm_offset_t s2_gcc_va;
 static vm_offset_t s2_mclkcc_va;
 static vm_offset_t s2_camcc_va;
-static bool s2_gdsc_on;
 static bool s2_pll0_enabled;
 static uint32_t s2_pll0_locked;
 static uint32_t s2_mclk_khz;
@@ -1664,13 +1663,714 @@ s2_i2c_write16(const struct s2_bus *b, uint8_t addr7, uint16_t reg, uint16_t val
 	return false;
 }
 
+/* ==== BEGIN HAKIOS_CAMCC_COORDINATOR ==== */
+/*
+ * Shared SM8750 CAMCC / GCC / titan_top_gdsc / PLL0 power coordinator.
+ * Serializes all top-level camera power transitions between live VFE-Lite
+ * (hakios_dada_camera.c) and Spectra Titan 980 dual-ICP (nx789j_spectra_hw.c).
+ *
+ * Strict acyclic lock hierarchy (zero deadlock):
+ *   Level 1 (subsystem): nx_live_lock OR spectra_lock (never nested with each other)
+ *   Level 2 (leaf):      hakios_camcc_lock (never acquires any subsystem/SMMU/RPMh lock)
+ *
+ * Hardware invariant (SM8750 CAMCC titan_top_gdsc 0x1134c/0x11350):
+ *   Every child CBCR (incl. camnoc_xo 0x11324 & camnoc_nrt_axi 0x11310), every RCG
+ *   (parked to XO with ROOT_EN=0), PLL1/PLL2, and PLL0 MUST be cleanly stopped BEFORE
+ *   titan_top_gdsc SW_COLLAPSE=1 is asserted, otherwise the GDSC HW FSM wedges
+ *   permanently at gdscr=0x050e0000, cfg=0x00000000 until cold reboot.
+ */
+#define CAMCC_GCC_CAM_AHB_CBCR          0x26004u
+#define CAMCC_GCC_QMIP_NRT_AHB_CBCR     0x26008u
+#define CAMCC_GCC_QMIP_RT_AHB_CBCR      0x2600cu
+#define CAMCC_GCC_QMIP_CMD_AHB_CBCR     0x26010u
+#define CAMCC_GCC_CAM_HF_AXI_CBCR       0x26014u
+#define CAMCC_GCC_CAM_SF_AXI_CBCR       0x26024u
+#define CAMCC_GCC_CAM_XO_CBCR           0x26034u
+
+#define CAMCC_TITAN_TOP_GDSCR           0x1134cu
+#define CAMCC_TITAN_TOP_CFG_GDSCR       0x11350u
+
+#define CAMCC_PLL0_BASE                 0x0000u
+#define CAMCC_PLL1_BASE                 0x1000u
+#define CAMCC_PLL2_BASE                 0x2000u
+#define CAMCC_TPLL_MODE                 0x000u
+#define CAMCC_TPLL_OPMODE               0x004u
+#define CAMCC_TPLL_STATUS               0x00cu
+#define CAMCC_TPLL_L_VAL                0x010u
+#define CAMCC_TPLL_ALPHA_VAL            0x014u
+#define CAMCC_TPLL_USER_CTL             0x018u
+#define CAMCC_TPLL_USER_CTL_U           0x01cu
+#define CAMCC_TPLL_CONFIG_CTL           0x020u
+#define CAMCC_TPLL_CONFIG_CTL_U         0x024u
+#define CAMCC_TPLL_CONFIG_CTL_U1        0x028u
+#define CAMCC_TPLL_TEST_CTL             0x02cu
+#define CAMCC_TPLL_TEST_CTL_U           0x030u
+#define CAMCC_TPLL_OUTCTRL              (1u << 0)
+#define CAMCC_TPLL_RESET_N              (1u << 2)
+#define CAMCC_TPLL_LOCK_DET             (1u << 31)
+#define CAMCC_TPLL_OUT_MASK             0x07u
+
+#define CAMCC_XO_RCGR                   0x11364u
+#define CAMCC_SLOW_AHB_RCGR             0x10100u
+#define CAMCC_FAST_AHB_RCGR             0x100dcu
+#define CAMCC_CAMNOC_AXI_RCGR           0x112e8u
+
+#define CAMCC_CBCR_CAM_TOP_AHB          0x113acu
+#define CAMCC_CBCR_CAM_TOP_FAST_AHB     0x1139cu
+#define CAMCC_CBCR_CORE_AHB             0x11360u
+#define CAMCC_CBCR_QDSS_DEBUG_XO        0x11348u
+#define CAMCC_CBCR_CAMNOC_DCD_XO        0x11320u
+#define CAMCC_CBCR_CAMNOC_XO            0x11324u
+#define CAMCC_CBCR_CAMNOC_RT_AXI        0x11300u
+#define CAMCC_CBCR_CAMNOC_NRT_AXI       0x11310u
+
+#ifndef HAKIOS_CAMCC_HOST_TEST
+static LCK_GRP_DECLARE(hakios_camcc_lck_grp, "nx789j-camcc");
+static LCK_MTX_DECLARE(hakios_camcc_lock, &hakios_camcc_lck_grp);
+#define CAMCC_LOCK()            lck_mtx_lock(&hakios_camcc_lock)
+#define CAMCC_UNLOCK()          lck_mtx_unlock(&hakios_camcc_lock)
+#define CAMCC_MAP_GCC()         ml_io_map(GCC_PHYS, PROBE_GCC_SIZE)
+#define CAMCC_MAP_CAMCC()       ml_io_map(PROBE_CAMCC_PHYS, PROBE_CAMCC_SIZE)
+#define CAMCC_RD(a)             rd(a)
+#define CAMCC_WR(a, v)          wr((a), (v))
+#define CAMCC_US(n)             us(n)
+#define CAMCC_SPIN_US(n)        s3_spin_us(n)
+#define CAMCC_LOG(...)          say(__VA_ARGS__)
+#endif
+
+struct camcc_cbcr_entry {
+	const char *name;
+	uint32_t off;
+	bool halt_skip;
+	bool clear_hwcg;
+};
+
+struct camcc_rcg_entry {
+	const char *name;
+	uint32_t cmd_off;
+	uint32_t cfg_val;
+};
+
+static const struct camcc_cbcr_entry camcc_shared_gcc_clks[5] = {
+	{ "gcc_camera_ahb",          CAMCC_GCC_CAM_AHB_CBCR,      false, true  },
+	{ "gcc_qmip_camera_rt_ahb",  CAMCC_GCC_QMIP_RT_AHB_CBCR,  false, true  },
+	{ "gcc_qmip_camera_cmd_ahb", CAMCC_GCC_QMIP_CMD_AHB_CBCR, false, true  },
+	{ "gcc_camera_hf_axi",       CAMCC_GCC_CAM_HF_AXI_CBCR,   true,  true  },
+	{ "gcc_camera_xo",           CAMCC_GCC_CAM_XO_CBCR,       false, false },
+};
+
+static const struct camcc_rcg_entry camcc_shared_rcgs[4] = {
+	{ "cam_cc_xo_src",            CAMCC_XO_RCGR,         0x000u },
+	{ "cam_cc_slow_ahb_src",      CAMCC_SLOW_AHB_RCGR,   0x20eu },
+	{ "cam_cc_fast_ahb_src",      CAMCC_FAST_AHB_RCGR,   0x203u },
+	{ "cam_cc_camnoc_rt_axi_src", CAMCC_CAMNOC_AXI_RCGR, 0x202u },
+};
+
+static const struct camcc_cbcr_entry camcc_shared_top_clks[7] = {
+	{ "cam_top_ahb",      CAMCC_CBCR_CAM_TOP_AHB,      false, true  },
+	{ "cam_top_fast_ahb", CAMCC_CBCR_CAM_TOP_FAST_AHB, false, true  },
+	{ "core_ahb",         CAMCC_CBCR_CORE_AHB,         true,  false },
+	{ "qdss_debug_xo",    CAMCC_CBCR_QDSS_DEBUG_XO,    false, true  },
+	{ "camnoc_dcd_xo",    CAMCC_CBCR_CAMNOC_DCD_XO,    false, true  },
+	{ "camnoc_xo",        CAMCC_CBCR_CAMNOC_XO,        false, true  },
+	{ "camnoc_rt_axi",    CAMCC_CBCR_CAMNOC_RT_AXI,    false, true  },
+};
+
+static vm_offset_t camcc_coord_gcc_va;
+static vm_offset_t camcc_coord_cc_va;
+static uint32_t camcc_cam_refs;         /* live / stage2 / stage3 / stage3b top refs */
+static uint32_t camcc_sp_refs;          /* Spectra top refs */
+static uint32_t camcc_nrt_refs;         /* Spectra + transient QoS NRT/SF refs */
+static bool camcc_top_hw_on;
+static bool camcc_nrt_hw_on;
+
+/* Atomic mirrors for lockless reboot/panic quiesce & read-only sysctl */
+static volatile uint32_t camcc_cam_refs_atomic;
+static volatile uint32_t camcc_sp_refs_atomic;
+static volatile uint32_t camcc_nrt_refs_atomic;
+static volatile uint32_t camcc_top_hw_atomic;
+static volatile uint32_t camcc_nrt_hw_atomic;
+
+static inline void
+camcc_wait_us(uint32_t n, bool lockless)
+{
+	if (lockless) {
+		CAMCC_SPIN_US(n);
+	} else {
+		CAMCC_US(n);
+	}
+}
+
+static void
+camcc_sync_mirrors_locked(void)
+{
+	__atomic_store_n(&camcc_cam_refs_atomic, camcc_cam_refs, __ATOMIC_RELEASE);
+	__atomic_store_n(&camcc_sp_refs_atomic, camcc_sp_refs, __ATOMIC_RELEASE);
+	__atomic_store_n(&camcc_nrt_refs_atomic, camcc_nrt_refs, __ATOMIC_RELEASE);
+	__atomic_store_n(&camcc_top_hw_atomic, camcc_top_hw_on ? 1u : 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&camcc_nrt_hw_atomic, camcc_nrt_hw_on ? 1u : 0u, __ATOMIC_RELEASE);
+#ifndef HAKIOS_CAMCC_HOST_TEST
+	if (camcc_coord_gcc_va != 0) {
+		s2_gcc_va = camcc_coord_gcc_va;
+	}
+	if (camcc_coord_cc_va != 0) {
+		s2_camcc_va = camcc_coord_cc_va;
+	}
+	if (camcc_top_hw_on) {
+		s2_gdsc_ok = 1u;
+	}
+#endif
+}
+
+static bool
+camcc_cbcr_enable_one(vm_offset_t base, uint32_t off, bool halt_skip, bool clear_hwcg, const char *name)
+{
+	uint32_t before = CAMCC_RD(base + off);
+	if (before == UINT32_MAX) {
+		CAMCC_LOG("camcc: CBCR %s(%#x) invalid read\n", name, off);
+		return false;
+	}
+	uint32_t target = before | 1u;
+	if (clear_hwcg && halt_skip) {
+		target &= ~2u;
+	}
+	CAMCC_WR(base + off, target);
+	if (halt_skip) {
+		CAMCC_US(20);
+		return true;
+	}
+	for (uint32_t t = 0; t < 400u; t++) {
+		uint32_t v = CAMCC_RD(base + off);
+		if ((v & (1u << 31)) == 0 || ((v >> 28) & 7u) == 2u) {
+			return true;
+		}
+		CAMCC_US(5);
+	}
+	if (clear_hwcg && (before & 2u) != 0) {
+		CAMCC_WR(base + off, (before | 1u) & ~2u);
+		for (uint32_t t = 0; t < 400u; t++) {
+			uint32_t v = CAMCC_RD(base + off);
+			if ((v & (1u << 31)) == 0 || ((v >> 28) & 7u) == 2u) {
+				return true;
+			}
+			CAMCC_US(5);
+		}
+	}
+	CAMCC_LOG("camcc: CBCR %s(%#x) HALTED (%#x -> %#x)\n", name, off, before, CAMCC_RD(base + off));
+	return false;
+}
+
+static void
+camcc_cbcr_disable_one(vm_offset_t base, uint32_t off, bool halt_skip, bool lockless)
+{
+	if (base == 0) {
+		return;
+	}
+	uint32_t v = CAMCC_RD(base + off);
+	if (v == UINT32_MAX) {
+		return;
+	}
+	CAMCC_WR(base + off, v & ~1u);
+	if (halt_skip) {
+		camcc_wait_us(20u, lockless);
+		return;
+	}
+	for (uint32_t t = 0; t < 100u; t++) {
+		if ((CAMCC_RD(base + off) & (1u << 31)) != 0) {
+			return;
+		}
+		camcc_wait_us(5u, lockless);
+	}
+}
+
+static bool
+camcc_rcg_set_one(vm_offset_t cc, uint32_t cmd_off, uint32_t cfg_val, const char *name)
+{
+	uint32_t cmd = CAMCC_RD(cc + cmd_off);
+	uint32_t orig = CAMCC_RD(cc + cmd_off + 4u);
+	uint32_t next = (orig & ~0x371fu) | cfg_val;
+
+	if ((orig & 0x371fu) == cfg_val && (cmd & 2u) != 0 && (cmd & (1u << 31)) == 0) {
+		return true;
+	}
+	CAMCC_WR(cc + cmd_off, cmd | 2u); /* ROOT_EN */
+	CAMCC_WR(cc + cmd_off + 4u, next);
+	CAMCC_WR(cc + cmd_off, CAMCC_RD(cc + cmd_off) | 1u); /* UPDATE */
+	for (uint32_t t = 0; t < 200u; t++) {
+		if ((CAMCC_RD(cc + cmd_off) & 1u) == 0) {
+			return true;
+		}
+		CAMCC_US(5);
+	}
+	CAMCC_LOG("camcc: RCG %s(%#x) update timeout (cmd=%#x cfg=%#x)\n",
+	    name, cmd_off, CAMCC_RD(cc + cmd_off), CAMCC_RD(cc + cmd_off + 4u));
+	return false;
+}
+
+static void
+camcc_rcg_park_one(vm_offset_t cc, uint32_t cmd_off, bool lockless)
+{
+	if (cc == 0) {
+		return;
+	}
+	uint32_t cmd = CAMCC_RD(cc + cmd_off);
+	uint32_t cfg = CAMCC_RD(cc + cmd_off + 4u);
+	if (cmd == UINT32_MAX || cfg == UINT32_MAX) {
+		return;
+	}
+	if ((cfg & 0x371fu) != 0u) {
+		if ((cmd & 2u) == 0) {
+			CAMCC_WR(cc + cmd_off, cmd | 2u); /* brief ROOT_EN so UPDATE drains */
+		}
+		CAMCC_WR(cc + cmd_off + 4u, cfg & ~0x371fu); /* park to safe BI_TCXO (src=0, div=0) */
+		CAMCC_WR(cc + cmd_off, CAMCC_RD(cc + cmd_off) | 1u); /* UPDATE */
+		for (uint32_t t = 0; t < 200u; t++) {
+			if ((CAMCC_RD(cc + cmd_off) & 1u) == 0) {
+				break;
+			}
+			camcc_wait_us(5u, lockless);
+		}
+	}
+	CAMCC_WR(cc + cmd_off, CAMCC_RD(cc + cmd_off) & ~2u); /* clear ROOT_EN */
+}
+
+static bool
+camcc_pll0_up_one(vm_offset_t cc)
+{
+	uint32_t mode = CAMCC_RD(cc + CAMCC_PLL0_BASE + CAMCC_TPLL_MODE);
+	uint32_t op = CAMCC_RD(cc + CAMCC_PLL0_BASE + CAMCC_TPLL_OPMODE);
+
+	if ((op & 1u) != 0 && (mode & CAMCC_TPLL_OUTCTRL) != 0 && (mode & CAMCC_TPLL_LOCK_DET) != 0) {
+		return true;
+	}
+	/* Linux camcc-sm8750.c cam_cc_pll0_config (1200 MHz Main / 600 Even / 400 Odd) */
+	CAMCC_WR(cc + CAMCC_PLL0_BASE + CAMCC_TPLL_L_VAL, 0x0044003eu);
+	CAMCC_WR(cc + CAMCC_PLL0_BASE + CAMCC_TPLL_ALPHA_VAL, 0x00008000u);
+	CAMCC_WR(cc + CAMCC_PLL0_BASE + CAMCC_TPLL_CONFIG_CTL, 0x19660387u);
+	CAMCC_WR(cc + CAMCC_PLL0_BASE + CAMCC_TPLL_CONFIG_CTL_U, 0x098060a0u);
+	CAMCC_WR(cc + CAMCC_PLL0_BASE + CAMCC_TPLL_CONFIG_CTL_U1, 0xb416cb20u);
+	CAMCC_WR(cc + CAMCC_PLL0_BASE + CAMCC_TPLL_USER_CTL, 0x00008400u);
+	CAMCC_WR(cc + CAMCC_PLL0_BASE + CAMCC_TPLL_USER_CTL_U, 0x00000002u);
+	CAMCC_WR(cc + CAMCC_PLL0_BASE + CAMCC_TPLL_TEST_CTL, 0u);
+	CAMCC_WR(cc + CAMCC_PLL0_BASE + CAMCC_TPLL_TEST_CTL_U, 0u);
+
+	CAMCC_WR(cc + CAMCC_PLL0_BASE + CAMCC_TPLL_MODE,
+	    CAMCC_RD(cc + CAMCC_PLL0_BASE + CAMCC_TPLL_MODE) & ~CAMCC_TPLL_OUTCTRL);
+	CAMCC_WR(cc + CAMCC_PLL0_BASE + CAMCC_TPLL_OPMODE, 0u);
+	CAMCC_WR(cc + CAMCC_PLL0_BASE + CAMCC_TPLL_MODE,
+	    CAMCC_RD(cc + CAMCC_PLL0_BASE + CAMCC_TPLL_MODE) | CAMCC_TPLL_RESET_N);
+	CAMCC_WR(cc + CAMCC_PLL0_BASE + CAMCC_TPLL_OPMODE, 1u);
+
+	for (uint32_t i = 0; i < 400u; i++) {
+		if ((CAMCC_RD(cc + CAMCC_PLL0_BASE + CAMCC_TPLL_MODE) & CAMCC_TPLL_LOCK_DET) != 0) {
+			CAMCC_WR(cc + CAMCC_PLL0_BASE + CAMCC_TPLL_USER_CTL,
+			    CAMCC_RD(cc + CAMCC_PLL0_BASE + CAMCC_TPLL_USER_CTL) | CAMCC_TPLL_OUT_MASK);
+			CAMCC_WR(cc + CAMCC_PLL0_BASE + CAMCC_TPLL_MODE,
+			    CAMCC_RD(cc + CAMCC_PLL0_BASE + CAMCC_TPLL_MODE) | CAMCC_TPLL_OUTCTRL);
+			CAMCC_LOG("camcc: PLL0 locked @ 1200/600/400 MHz (mode=%#x uctl=%#x)\n",
+			    CAMCC_RD(cc + CAMCC_PLL0_BASE + CAMCC_TPLL_MODE),
+			    CAMCC_RD(cc + CAMCC_PLL0_BASE + CAMCC_TPLL_USER_CTL));
+			return true;
+		}
+		CAMCC_US(10);
+	}
+	CAMCC_LOG("camcc: PLL0 LOCK TIMEOUT (mode=%#x op=%#x st=%#x)\n",
+	    CAMCC_RD(cc + CAMCC_PLL0_BASE + CAMCC_TPLL_MODE),
+	    CAMCC_RD(cc + CAMCC_PLL0_BASE + CAMCC_TPLL_OPMODE),
+	    CAMCC_RD(cc + CAMCC_PLL0_BASE + CAMCC_TPLL_STATUS));
+	CAMCC_WR(cc + CAMCC_PLL0_BASE + CAMCC_TPLL_OPMODE, 0u);
+	CAMCC_WR(cc + CAMCC_PLL0_BASE + CAMCC_TPLL_MODE,
+	    CAMCC_RD(cc + CAMCC_PLL0_BASE + CAMCC_TPLL_MODE) & ~CAMCC_TPLL_RESET_N);
+	return false;
+}
+
+static void
+camcc_taycan_pll_down_one(vm_offset_t cc, uint32_t base)
+{
+	if (cc == 0) {
+		return;
+	}
+	uint32_t mode = CAMCC_RD(cc + base + CAMCC_TPLL_MODE);
+	if (mode == UINT32_MAX) {
+		return;
+	}
+	/* Strict Taycan ELU reverse order: OUTCTRL=0 -> OUT_MASK=0 -> OPMODE=0 -> RESET_N=0 */
+	CAMCC_WR(cc + base + CAMCC_TPLL_MODE, mode & ~CAMCC_TPLL_OUTCTRL);
+	CAMCC_WR(cc + base + CAMCC_TPLL_USER_CTL,
+	    CAMCC_RD(cc + base + CAMCC_TPLL_USER_CTL) & ~CAMCC_TPLL_OUT_MASK);
+	CAMCC_WR(cc + base + CAMCC_TPLL_OPMODE, 0u);
+	CAMCC_WR(cc + base + CAMCC_TPLL_MODE,
+	    CAMCC_RD(cc + base + CAMCC_TPLL_MODE) & ~CAMCC_TPLL_RESET_N);
+}
+
+static bool
+camcc_gdsc_on_one(vm_offset_t cc)
+{
+	uint32_t v = CAMCC_RD(cc + CAMCC_TITAN_TOP_GDSCR);
+	uint32_t cfg = CAMCC_RD(cc + CAMCC_TITAN_TOP_CFG_GDSCR);
+	if (v == UINT32_MAX || cfg == UINT32_MAX) {
+		CAMCC_LOG("camcc: titan_top_gdsc bad read (%#x/%#x)\n", v, cfg);
+		return false;
+	}
+	if ((cfg & (1u << 16)) != 0 && (v & 3u) == 0) {
+		return true;
+	}
+	/* Clear SW_COLLAPSE (bit 0) and HW_CONTROL (bit 1) */
+	CAMCC_WR(cc + CAMCC_TITAN_TOP_GDSCR, v & ~3u);
+	for (uint32_t i = 0; i < 1000u; i++) {
+		v = CAMCC_RD(cc + CAMCC_TITAN_TOP_GDSCR);
+		cfg = CAMCC_RD(cc + CAMCC_TITAN_TOP_CFG_GDSCR);
+		if (cfg != UINT32_MAX && (cfg & (1u << 16)) != 0 && (v & 1u) == 0) {
+			CAMCC_LOG("camcc: titan_top_gdsc ON (gdscr=%#x cfg=%#x)\n", v, cfg);
+			return true;
+		}
+		CAMCC_US(10);
+	}
+	CAMCC_LOG("camcc: titan_top_gdsc failed to power on (gdscr=%#x cfg=%#x)\n", v, cfg);
+	return false;
+}
+
+static void
+camcc_gdsc_collapse_one(vm_offset_t cc, bool lockless)
+{
+	if (cc == 0) {
+		return;
+	}
+	uint32_t v = CAMCC_RD(cc + CAMCC_TITAN_TOP_GDSCR);
+	if (v == UINT32_MAX) {
+		return;
+	}
+	/* Clear HW_CONTROL (bit 1), assert SW_COLLAPSE (bit 0), poll CFG_GDSCR bit 16 == 0 */
+	CAMCC_WR(cc + CAMCC_TITAN_TOP_GDSCR, (v & ~2u) | 1u);
+	for (uint32_t i = 0; i < 500u; i++) {
+		if ((CAMCC_RD(cc + CAMCC_TITAN_TOP_CFG_GDSCR) & (1u << 16)) == 0) {
+			break;
+		}
+		camcc_wait_us(10u, lockless);
+	}
+	CAMCC_LOG("camcc: titan_top_gdsc collapsed (gdscr=%#x cfg=%#x)\n",
+	    CAMCC_RD(cc + CAMCC_TITAN_TOP_GDSCR),
+	    CAMCC_RD(cc + CAMCC_TITAN_TOP_CFG_GDSCR));
+}
+
+static bool
+camcc_nrt_hw_up_locked(void)
+{
+	if (camcc_nrt_hw_on) {
+		return true;
+	}
+	if (camcc_coord_gcc_va == 0 || camcc_coord_cc_va == 0 || !camcc_top_hw_on) {
+		return false;
+	}
+	if (!camcc_cbcr_enable_one(camcc_coord_gcc_va, CAMCC_GCC_QMIP_NRT_AHB_CBCR, false, true, "gcc_qmip_nrt") ||
+	    !camcc_cbcr_enable_one(camcc_coord_gcc_va, CAMCC_GCC_CAM_SF_AXI_CBCR, true, true, "gcc_sf_axi") ||
+	    !camcc_cbcr_enable_one(camcc_coord_cc_va, CAMCC_CBCR_CAMNOC_NRT_AXI, false, true, "camnoc_nrt_axi")) {
+		camcc_cbcr_disable_one(camcc_coord_cc_va, CAMCC_CBCR_CAMNOC_NRT_AXI, false, false);
+		camcc_cbcr_disable_one(camcc_coord_gcc_va, CAMCC_GCC_CAM_SF_AXI_CBCR, true, false);
+		camcc_cbcr_disable_one(camcc_coord_gcc_va, CAMCC_GCC_QMIP_NRT_AHB_CBCR, false, false);
+		return false;
+	}
+	camcc_nrt_hw_on = true;
+	return true;
+}
+
+static void
+camcc_nrt_hw_down_locked(bool lockless)
+{
+	if (camcc_coord_cc_va != 0 && camcc_coord_gcc_va != 0 &&
+	    (CAMCC_RD(camcc_coord_gcc_va + CAMCC_GCC_CAM_AHB_CBCR) & (1u << 31)) == 0) {
+		camcc_cbcr_disable_one(camcc_coord_cc_va, CAMCC_CBCR_CAMNOC_NRT_AXI, false, lockless);
+	}
+	if (camcc_coord_gcc_va != 0) {
+		camcc_cbcr_disable_one(camcc_coord_gcc_va, CAMCC_GCC_CAM_SF_AXI_CBCR, true, lockless);
+		camcc_cbcr_disable_one(camcc_coord_gcc_va, CAMCC_GCC_QMIP_NRT_AHB_CBCR, false, lockless);
+	}
+	camcc_nrt_hw_on = false;
+}
+
+static void
+camcc_top_hw_down_locked(bool lockless)
+{
+	vm_offset_t gcc = camcc_coord_gcc_va;
+	vm_offset_t cc = camcc_coord_cc_va;
+
+	if (cc != 0 && gcc != 0 && (CAMCC_RD(gcc + CAMCC_GCC_CAM_AHB_CBCR) & (1u << 31)) == 0) {
+		/* 1. Ensure all 8 top/CAMNOC CBCRs (including camnoc_nrt_axi & camnoc_xo) are gated */
+		camcc_cbcr_disable_one(cc, CAMCC_CBCR_CAMNOC_NRT_AXI, false, lockless);
+		for (int i = (int)(sizeof(camcc_shared_top_clks) / sizeof(camcc_shared_top_clks[0])) - 1; i >= 0; i--) {
+			camcc_cbcr_disable_one(cc, camcc_shared_top_clks[i].off,
+			    camcc_shared_top_clks[i].halt_skip, lockless);
+		}
+		/* 2. Park all 4 shared RCGs back to XO and clear ROOT_EN */
+		for (int i = (int)(sizeof(camcc_shared_rcgs) / sizeof(camcc_shared_rcgs[0])) - 1; i >= 0; i--) {
+			camcc_rcg_park_one(cc, camcc_shared_rcgs[i].cmd_off, lockless);
+		}
+		/* 3. Power down PLL0 (and guard-check PLL1/PLL2 are off before collapsing titan_top_gdsc) */
+		camcc_taycan_pll_down_one(cc, CAMCC_PLL0_BASE);
+		/* 4. Collapse titan_top_gdsc and poll CFG_GDSCR bit 16 == 0 */
+		camcc_gdsc_collapse_one(cc, lockless);
+	}
+	/* 5. Gate all 7 shared GCC camera branches in reverse order */
+	if (gcc != 0) {
+		camcc_cbcr_disable_one(gcc, CAMCC_GCC_CAM_XO_CBCR, false, lockless);
+		camcc_cbcr_disable_one(gcc, CAMCC_GCC_CAM_SF_AXI_CBCR, true, lockless);
+		camcc_cbcr_disable_one(gcc, CAMCC_GCC_CAM_HF_AXI_CBCR, true, lockless);
+		camcc_cbcr_disable_one(gcc, CAMCC_GCC_QMIP_CMD_AHB_CBCR, false, lockless);
+		camcc_cbcr_disable_one(gcc, CAMCC_GCC_QMIP_RT_AHB_CBCR, false, lockless);
+		camcc_cbcr_disable_one(gcc, CAMCC_GCC_QMIP_NRT_AHB_CBCR, false, lockless);
+		camcc_cbcr_disable_one(gcc, CAMCC_GCC_CAM_AHB_CBCR, false, lockless);
+	}
+	camcc_nrt_hw_on = false;
+	camcc_top_hw_on = false;
+}
+
+static bool
+camcc_top_hw_up_locked(void)
+{
+	if (camcc_top_hw_on) {
+		return true;
+	}
+	if (camcc_coord_gcc_va == 0) {
+		camcc_coord_gcc_va = CAMCC_MAP_GCC();
+	}
+	if (camcc_coord_cc_va == 0) {
+		camcc_coord_cc_va = CAMCC_MAP_CAMCC();
+	}
+	if (camcc_coord_gcc_va == 0 || camcc_coord_cc_va == 0) {
+		CAMCC_LOG("camcc: MMIO map failed gcc=%u camcc=%u\n",
+		    (unsigned)(camcc_coord_gcc_va != 0), (unsigned)(camcc_coord_cc_va != 0));
+		return false;
+	}
+
+	/* 1. Shared GCC camera branches */
+	for (uint32_t i = 0; i < (uint32_t)(sizeof(camcc_shared_gcc_clks) / sizeof(camcc_shared_gcc_clks[0])); i++) {
+		if (!camcc_cbcr_enable_one(camcc_coord_gcc_va, camcc_shared_gcc_clks[i].off,
+		    camcc_shared_gcc_clks[i].halt_skip, camcc_shared_gcc_clks[i].clear_hwcg,
+		    camcc_shared_gcc_clks[i].name)) {
+			goto fail;
+		}
+	}
+	/* 2. titan_top_gdsc */
+	if (!camcc_gdsc_on_one(camcc_coord_cc_va)) {
+		goto fail;
+	}
+	/* 3. CAMCC PLL0 (1200/600/400 MHz) */
+	if (!camcc_pll0_up_one(camcc_coord_cc_va)) {
+		goto fail;
+	}
+	/* 4. 4 shared CAMCC RCGs */
+	for (uint32_t i = 0; i < (uint32_t)(sizeof(camcc_shared_rcgs) / sizeof(camcc_shared_rcgs[0])); i++) {
+		if (!camcc_rcg_set_one(camcc_coord_cc_va, camcc_shared_rcgs[i].cmd_off,
+		    camcc_shared_rcgs[i].cfg_val, camcc_shared_rcgs[i].name)) {
+			goto fail;
+		}
+	}
+	/* 5. 7 shared top/RT/XO CAMCC CBCRs (including camnoc_xo 0x11324) */
+	for (uint32_t i = 0; i < (uint32_t)(sizeof(camcc_shared_top_clks) / sizeof(camcc_shared_top_clks[0])); i++) {
+		if (!camcc_cbcr_enable_one(camcc_coord_cc_va, camcc_shared_top_clks[i].off,
+		    camcc_shared_top_clks[i].halt_skip, camcc_shared_top_clks[i].clear_hwcg,
+		    camcc_shared_top_clks[i].name)) {
+			goto fail;
+		}
+	}
+
+	camcc_top_hw_on = true;
+	return true;
+
+fail:
+	camcc_top_hw_down_locked(false);
+	return false;
+}
+
+bool hakios_camcc_top_get(vm_offset_t *gcc_out, vm_offset_t *camcc_out);
+void hakios_camcc_top_put(void);
+bool hakios_camcc_spectra_get(vm_offset_t *gcc_out, vm_offset_t *camcc_out);
+void hakios_camcc_spectra_put(void);
+void hakios_camcc_quiesce_release_lockless(bool is_spectra);
+void hakios_camcc_get_refcounts(uint32_t *top_refs_out, uint32_t *spectra_refs_out);
+
+bool
+hakios_camcc_top_get(vm_offset_t *gcc_out, vm_offset_t *camcc_out)
+{
+	CAMCC_LOCK();
+	if ((camcc_cam_refs + camcc_sp_refs) == 0u) {
+		if (!camcc_top_hw_up_locked()) {
+			camcc_sync_mirrors_locked();
+			CAMCC_UNLOCK();
+			return false;
+		}
+	}
+	camcc_cam_refs++;
+	camcc_sync_mirrors_locked();
+	if (gcc_out != NULL) {
+		*gcc_out = camcc_coord_gcc_va;
+	}
+	if (camcc_out != NULL) {
+		*camcc_out = camcc_coord_cc_va;
+	}
+	CAMCC_UNLOCK();
+	return true;
+}
+
+void
+hakios_camcc_top_put(void)
+{
+	CAMCC_LOCK();
+	if (camcc_cam_refs == 0u) {
+		CAMCC_UNLOCK();
+		return;
+	}
+	camcc_cam_refs--;
+	if ((camcc_cam_refs + camcc_sp_refs) == 0u) {
+		if (camcc_nrt_hw_on && camcc_nrt_refs == 0u) {
+			camcc_nrt_hw_down_locked(false);
+		}
+		camcc_top_hw_down_locked(false);
+	}
+	camcc_sync_mirrors_locked();
+	CAMCC_UNLOCK();
+}
+
+static bool
+hakios_camcc_nrt_get(void)
+{
+	CAMCC_LOCK();
+	if (!camcc_top_hw_on || (camcc_cam_refs + camcc_sp_refs) == 0u) {
+		CAMCC_UNLOCK();
+		return false;
+	}
+	if (camcc_nrt_refs == 0u) {
+		if (!camcc_nrt_hw_up_locked()) {
+			camcc_sync_mirrors_locked();
+			CAMCC_UNLOCK();
+			return false;
+		}
+	}
+	camcc_nrt_refs++;
+	camcc_sync_mirrors_locked();
+	CAMCC_UNLOCK();
+	return true;
+}
+
+static void
+hakios_camcc_nrt_put(void)
+{
+	CAMCC_LOCK();
+	if (camcc_nrt_refs == 0u) {
+		CAMCC_UNLOCK();
+		return;
+	}
+	camcc_nrt_refs--;
+	if (camcc_nrt_refs == 0u && camcc_nrt_hw_on) {
+		camcc_nrt_hw_down_locked(false);
+	}
+	camcc_sync_mirrors_locked();
+	CAMCC_UNLOCK();
+}
+
+bool
+hakios_camcc_spectra_get(vm_offset_t *gcc_out, vm_offset_t *camcc_out)
+{
+	CAMCC_LOCK();
+	bool brought_top = false;
+	if ((camcc_cam_refs + camcc_sp_refs) == 0u) {
+		if (!camcc_top_hw_up_locked()) {
+			camcc_sync_mirrors_locked();
+			CAMCC_UNLOCK();
+			return false;
+		}
+		brought_top = true;
+	}
+	if (camcc_nrt_refs == 0u) {
+		if (!camcc_nrt_hw_up_locked()) {
+			if (brought_top) {
+				camcc_top_hw_down_locked(false);
+			}
+			camcc_sync_mirrors_locked();
+			CAMCC_UNLOCK();
+			return false;
+		}
+	}
+	camcc_sp_refs++;
+	camcc_nrt_refs++;
+	camcc_sync_mirrors_locked();
+	if (gcc_out != NULL) {
+		*gcc_out = camcc_coord_gcc_va;
+	}
+	if (camcc_out != NULL) {
+		*camcc_out = camcc_coord_cc_va;
+	}
+	CAMCC_UNLOCK();
+	return true;
+}
+
+void
+hakios_camcc_spectra_put(void)
+{
+	CAMCC_LOCK();
+	if (camcc_sp_refs == 0u) {
+		CAMCC_UNLOCK();
+		return;
+	}
+	camcc_sp_refs--;
+	if (camcc_nrt_refs > 0u) {
+		camcc_nrt_refs--;
+	}
+	if (camcc_nrt_refs == 0u && camcc_nrt_hw_on) {
+		camcc_nrt_hw_down_locked(false);
+	}
+	if ((camcc_cam_refs + camcc_sp_refs) == 0u) {
+		camcc_top_hw_down_locked(false);
+	}
+	camcc_sync_mirrors_locked();
+	CAMCC_UNLOCK();
+}
+
+void
+hakios_camcc_quiesce_release_lockless(bool is_spectra)
+{
+	/* Lockless single-CPU IRQ-off reboot/panic path: no mutexes, spin-only waits. */
+	if (is_spectra) {
+		__atomic_store_n(&camcc_sp_refs_atomic, 0u, __ATOMIC_RELEASE);
+		__atomic_store_n(&camcc_nrt_refs_atomic, 0u, __ATOMIC_RELEASE);
+		camcc_sp_refs = 0u;
+		camcc_nrt_refs = 0u;
+		if (__atomic_exchange_n(&camcc_nrt_hw_atomic, 0u, __ATOMIC_ACQ_REL) != 0u) {
+			camcc_nrt_hw_down_locked(true);
+		}
+	} else {
+		__atomic_store_n(&camcc_cam_refs_atomic, 0u, __ATOMIC_RELEASE);
+		camcc_cam_refs = 0u;
+	}
+
+	uint32_t rem_cam = __atomic_load_n(&camcc_cam_refs_atomic, __ATOMIC_ACQUIRE);
+	uint32_t rem_sp = __atomic_load_n(&camcc_sp_refs_atomic, __ATOMIC_ACQUIRE);
+	if (rem_cam == 0u && rem_sp == 0u &&
+	    __atomic_exchange_n(&camcc_top_hw_atomic, 0u, __ATOMIC_ACQ_REL) != 0u) {
+		camcc_top_hw_down_locked(true);
+	}
+}
+
+void
+hakios_camcc_get_refcounts(uint32_t *top_refs_out, uint32_t *spectra_refs_out)
+{
+	uint32_t c = __atomic_load_n(&camcc_cam_refs_atomic, __ATOMIC_ACQUIRE);
+	uint32_t s = __atomic_load_n(&camcc_sp_refs_atomic, __ATOMIC_ACQUIRE);
+	if (top_refs_out != NULL) {
+		*top_refs_out = c + s;
+	}
+	if (spectra_refs_out != NULL) {
+		*spectra_refs_out = s;
+	}
+}
+/* ==== END HAKIOS_CAMCC_COORDINATOR ==== */
+
 struct s2_clk_state {
 	bool mmcx_voted;
 	bool mxc_voted;
-	uint32_t gcc_orig[3];
-	uint32_t gcc_changed_mask;
-	uint32_t gdsc_orig;
-	bool gdsc_changed;
+	bool camcc_top_held;
+	uint32_t mclk_gcc_orig;
+	bool mclk_gcc_changed;
 	uint32_t sleep_orig;
 	uint32_t ctl4100_orig;
 	uint32_t ctl410c_orig;
@@ -1678,8 +2378,6 @@ struct s2_clk_state {
 	bool pll0_on;
 	bool use_24mhz;
 };
-
-static const uint32_t s2_gcc_offs[3] = { 0xa0004u, 0x26004u, 0x26034u };
 
 static bool
 stage2_pll0_up(vm_offset_t cc)
@@ -1749,7 +2447,8 @@ stage2_pll0_down(vm_offset_t cc)
 static void
 stage2_clocks_down(struct s2_clk_state *st)
 {
-	if (s2_mclkcc_va != 0) {
+	if (s2_mclkcc_va != 0 && s2_gcc_va != 0 &&
+	    (rd(s2_gcc_va + 0xa0004u) & (1u << 31)) == 0) {
 		wr(s2_mclkcc_va + S2_MCLK0_CBCR, rd(s2_mclkcc_va + S2_MCLK0_CBCR) & ~1u);
 		wr(s2_mclkcc_va + S2_MCLK0_RCG + S2_RCG_CMD, rd(s2_mclkcc_va + S2_MCLK0_RCG + S2_RCG_CMD) & ~2u);
 		wr(s2_mclkcc_va + S2_MCLK2_CBCR, rd(s2_mclkcc_va + S2_MCLK2_CBCR) & ~1u);
@@ -1766,23 +2465,13 @@ stage2_clocks_down(struct s2_clk_state *st)
 			st->mclkcc_ctl_changed = false;
 		}
 	}
-	if (st->gdsc_changed && s2_camcc_va != 0) {
-		wr(s2_camcc_va + 0x1134c, st->gdsc_orig | 1u);
-		for (unsigned i = 0; i < 200u && (rd(s2_camcc_va + 0x11350) & (1u << 16)) != 0; i++) {
-			us(10);
-		}
-		say("s2: titan_top_gdsc collapsed: gdscr=%#x cfg=%#x\n",
-		    rd(s2_camcc_va + 0x1134c), rd(s2_camcc_va + 0x11350));
-		st->gdsc_changed = false;
-		s2_gdsc_on = false;
+	if (st->mclk_gcc_changed && s2_gcc_va != 0) {
+		wr(s2_gcc_va + 0xa0004u, st->mclk_gcc_orig);
+		st->mclk_gcc_changed = false;
 	}
-	if (st->gcc_changed_mask != 0 && s2_gcc_va != 0) {
-		for (int i = 2; i >= 0; i--) {
-			if ((st->gcc_changed_mask & (1u << i)) != 0) {
-				wr(s2_gcc_va + s2_gcc_offs[i], st->gcc_orig[i]);
-			}
-		}
-		st->gcc_changed_mask = 0;
+	if (st->camcc_top_held) {
+		hakios_camcc_top_put();
+		st->camcc_top_held = false;
 	}
 	/*
 	 * NEVER zero shared RPMh domains (mmcx.lvl / mxc.lvl) on teardown or error rollback:
@@ -1824,62 +2513,22 @@ stage2_clocks_up(struct s2_clk_state *st, uint32_t want_mclk_khz)
 		goto fail;
 	}
 
-	/* 2) GCC camera AHB / MCLK AHB / XO branches */
-	if (s2_gcc_va == 0) {
-		s2_gcc_va = ml_io_map(GCC_PHYS, PROBE_GCC_SIZE);
-	}
-	if (s2_gcc_va == 0) {
-		say("s2: GCC map failed\n");
+	/* 2) Shared GCC camera + titan_top_gdsc + CAMCC PLL0/top branches via coordinator */
+	if (!hakios_camcc_top_get(&s2_gcc_va, &s2_camcc_va)) {
+		say("s2: shared CAMCC top power-up failed\n");
 		goto fail;
 	}
-	for (unsigned i = 0; i < 3u; i++) {
-		uint32_t off = s2_gcc_offs[i];
-		uint32_t before = rd(s2_gcc_va + off);
-		st->gcc_orig[i] = before;
-		wr(s2_gcc_va + off, before | 1u);
-		st->gcc_changed_mask |= (1u << i);
-		for (unsigned t = 0; t < 100u && (rd(s2_gcc_va + off) & (1u << 31)) != 0; t++) {
-			us(10);
-		}
-		if ((rd(s2_gcc_va + off) & (1u << 31)) != 0 && (before & 2u) != 0) {
-			/* Clear HWCG bit 1 if branch remained gated under hardware clock gating */
-			wr(s2_gcc_va + off, (before | 1u) & ~2u);
-			for (unsigned t = 0; t < 100u && (rd(s2_gcc_va + off) & (1u << 31)) != 0; t++) {
-				us(10);
-			}
-		}
-		uint32_t after = rd(s2_gcc_va + off);
-		say("s2: GCC %#x: %#x -> %#x (%s)\n", off, before, after,
-		    (after & (1u << 31)) == 0 ? "on" : "STILL OFF");
-		if (i < 2u && (after & (1u << 31)) != 0) {
-			/* Fail-fast: never touch CAMBISTMCLKCC or CAMCC if AHB branch stays off */
-			say("s2: aborting before cold CAMCC/MCLKCC access\n");
+	st->camcc_top_held = true;
+
+	/* 3) Private GCC cambist_mclk_ahb (0xa0004) for MCLKCC */
+	{
+		uint32_t before = rd(s2_gcc_va + 0xa0004u);
+		st->mclk_gcc_orig = before;
+		st->mclk_gcc_changed = true;
+		if (!camcc_cbcr_enable_one(s2_gcc_va, 0xa0004u, false, true, "gcc_cambist_mclk_ahb")) {
+			say("s2: aborting before cold MCLKCC access\n");
 			goto fail;
 		}
-	}
-
-	/* 3) CAMCC titan_top_gdsc (0x0ade0000 + 0x1134c / 0x11350 bit 16 POWER_ON) */
-	if (s2_camcc_va == 0) {
-		s2_camcc_va = ml_io_map(PROBE_CAMCC_PHYS, PROBE_CAMCC_SIZE);
-	}
-	if (s2_camcc_va == 0) {
-		say("s2: CAMCC map failed\n");
-		goto fail;
-	}
-	st->gdsc_orig = rd(s2_camcc_va + 0x1134c);
-	wr(s2_camcc_va + 0x1134c, st->gdsc_orig & ~1u);
-	st->gdsc_changed = true;
-	s2_gdsc_on = true;
-	for (unsigned i = 0; i < 500u && (rd(s2_camcc_va + 0x11350) & (1u << 16)) == 0; i++) {
-		us(10);
-	}
-	bool gdsc_ok = (rd(s2_camcc_va + 0x11350) & (1u << 16)) != 0;
-	s2_gdsc_ok = gdsc_ok ? 1u : 0u;
-	say("s2: titan_top_gdsc: %#x -> %#x cfg=%#x (%s)\n",
-	    st->gdsc_orig, rd(s2_camcc_va + 0x1134c), rd(s2_camcc_va + 0x11350),
-	    gdsc_ok ? "ON" : "NOT ON");
-	if (!gdsc_ok) {
-		goto fail;
 	}
 
 	/* 4) CAMBISTMCLKCC (0x01760000) sleep_clk + undocumented output enables 0x4100/0x410c */
@@ -2541,8 +3190,6 @@ static uint32_t s3_hw_active;           /* atomic: 1 while Stage 3A clocks/block
 static uint32_t s3_streaming;           /* atomic: 1 while TPG/CSID/VFE enabled */
 static uint32_t s3_smmu_active;         /* atomic: 1 when we installed a new SID 0x1c00 SMR */
 static uint32_t s3_smmu_slot = ~0u;
-static bool s3_camcc_pll0_on;
-static bool s3_gdsc_on;
 
 /* Stage 3A sysctl telemetry */
 static uint32_t s3a_tpgver, s3a_csidver, s3a_vfever;
@@ -2569,12 +3216,9 @@ struct s3_cbcr_desc {
 struct s3_clk_state {
 	bool mmcx_voted;
 	bool mm1_voted;
-	bool gdsc_changed;
-	uint32_t gdsc_orig;
-	bool pll0_started;
-	struct s3_cbcr_desc gcc[7];
-	struct s3_rcg_desc rcgs[7];
-	struct s3_cbcr_desc camcc[13];
+	bool camcc_top_held;
+	struct s3_rcg_desc rcgs[3];
+	struct s3_cbcr_desc camcc[6];
 };
 
 static void
@@ -2589,72 +3233,6 @@ s3_cache_civac(vm_offset_t addr, vm_size_t len)
 	__asm__ volatile ("dsb sy" : : : "memory");
 }
 
-static bool
-s3_camcc_pll0_up(vm_offset_t cc, bool *started_out)
-{
-	uint32_t mode = rd(cc + S3_TPLL_MODE);
-	uint32_t op = rd(cc + S3_TPLL_OPMODE);
-
-	*started_out = false;
-	if ((op & 1u) != 0 && (mode & S3_TPLL_OUTCTRL) != 0 && (mode & S3_TPLL_LOCK_DET) != 0) {
-		say("s3a: CAMCC PLL0 already locked (mode=%#x uctl=%#x)\n",
-		    mode, rd(cc + S3_TPLL_USER_CTL));
-		return true;
-	}
-
-	/* Linux camcc-sm8750.c cam_cc_pll0_config + clk_lucid_evo_pll_configure */
-	wr(cc + S3_TPLL_L_VAL, 0x0044003eu);    /* L=0x3e (62) | TRION_PLL_CAL_VAL(0x44)<<16 */
-	wr(cc + S3_TPLL_ALPHA_VAL, 0x00008000u);/* +0.5 -> 62.5 * 19.2 MHz = 1200.0 MHz */
-	wr(cc + S3_TPLL_CONFIG_CTL, 0x19660387u);
-	wr(cc + S3_TPLL_CONFIG_CTL_U, 0x098060a0u);
-	wr(cc + S3_TPLL_CONFIG_CTL_U1, 0xb416cb20u);
-	wr(cc + S3_TPLL_USER_CTL, 0x00008400u); /* post_div_even=/2 (600M), post_div_odd=/3 (400M) */
-	wr(cc + S3_TPLL_USER_CTL_U, 0x00000002u);
-	wr(cc + S3_TPLL_TEST_CTL, 0u);
-	wr(cc + S3_TPLL_TEST_CTL_U, 0u);
-
-	wr(cc + S3_TPLL_MODE, rd(cc + S3_TPLL_MODE) & ~S3_TPLL_OUTCTRL);
-	wr(cc + S3_TPLL_OPMODE, 0u);            /* PLL_STANDBY */
-	wr(cc + S3_TPLL_MODE, rd(cc + S3_TPLL_MODE) | S3_TPLL_RESET_N);
-
-	/* Linux alpha_pll_lucid_evo_enable */
-	wr(cc + S3_TPLL_OPMODE, 1u);            /* PLL_RUN */
-	bool locked = false;
-	for (unsigned i = 0; i < 200u; i++) {
-		if ((rd(cc + S3_TPLL_MODE) & S3_TPLL_LOCK_DET) != 0) {
-			locked = true;
-			break;
-		}
-		us(10);
-	}
-	if (!locked) {
-		say("s3a: CAMCC PLL0 LOCK TIMEOUT (mode=%#x op=%#x st=%#x)\n",
-		    rd(cc + S3_TPLL_MODE), rd(cc + S3_TPLL_OPMODE), rd(cc + S3_TPLL_STATUS));
-		wr(cc + S3_TPLL_OPMODE, 0u);
-		wr(cc + S3_TPLL_MODE, rd(cc + S3_TPLL_MODE) & ~S3_TPLL_RESET_N);
-		return false;
-	}
-	wr(cc + S3_TPLL_USER_CTL, rd(cc + S3_TPLL_USER_CTL) | S3_TPLL_OUT_MASK);
-	wr(cc + S3_TPLL_MODE, rd(cc + S3_TPLL_MODE) | S3_TPLL_OUTCTRL);
-	*started_out = true;
-	s3_camcc_pll0_on = true;
-	say("s3a: CAMCC PLL0 locked @ 1200/600/400 MHz (mode=%#x uctl=%#x L=%#x)\n",
-	    rd(cc + S3_TPLL_MODE), rd(cc + S3_TPLL_USER_CTL), rd(cc + S3_TPLL_L_VAL));
-	return true;
-}
-
-static void
-s3_camcc_pll0_down(vm_offset_t cc)
-{
-	if (cc == 0) {
-		return;
-	}
-	wr(cc + S3_TPLL_MODE, rd(cc + S3_TPLL_MODE) & ~S3_TPLL_OUTCTRL);
-	wr(cc + S3_TPLL_USER_CTL, rd(cc + S3_TPLL_USER_CTL) & ~S3_TPLL_OUT_MASK);
-	wr(cc + S3_TPLL_OPMODE, 0u);
-	wr(cc + S3_TPLL_MODE, rd(cc + S3_TPLL_MODE) & ~S3_TPLL_RESET_N);
-}
-
 static void
 s3_clocks_down(struct s3_clk_state *st)
 {
@@ -2662,50 +3240,24 @@ s3_clocks_down(struct s3_clk_state *st)
 	    (rd(s2_gcc_va + 0x26004u) & (1u << 31)) == 0) {
 		for (int i = (int)(sizeof(st->camcc) / sizeof(st->camcc[0])) - 1; i >= 0; i--) {
 			if (st->camcc[i].changed) {
-				wr(s2_camcc_va + st->camcc[i].off, st->camcc[i].orig);
+				camcc_cbcr_disable_one(s2_camcc_va, st->camcc[i].off, st->camcc[i].halt_skip, false);
 				st->camcc[i].changed = false;
 			}
 		}
 		for (int i = (int)(sizeof(st->rcgs) / sizeof(st->rcgs[0])) - 1; i >= 0; i--) {
 			if (st->rcgs[i].changed) {
-				uint32_t cmd = st->rcgs[i].cmd_off;
-				wr(s2_camcc_va + cmd + 4u, st->rcgs[i].orig_cfg);
-				wr(s2_camcc_va + cmd, rd(s2_camcc_va + cmd) | 1u);
-				for (unsigned t = 0; t < 100u && (rd(s2_camcc_va + cmd) & 1u) != 0; t++) {
-					us(10);
-				}
-				wr(s2_camcc_va + cmd, rd(s2_camcc_va + cmd) & ~2u);
+				camcc_rcg_park_one(s2_camcc_va, st->rcgs[i].cmd_off, false);
 				st->rcgs[i].changed = false;
 			}
 		}
-		if (st->pll0_started) {
-			s3_camcc_pll0_down(s2_camcc_va);
-			st->pll0_started = false;
-			s3_camcc_pll0_on = false;
-		}
-		if (st->gdsc_changed) {
-			wr(s2_camcc_va + 0x1134cu, st->gdsc_orig | 1u);
-			for (unsigned i = 0; i < 200u && (rd(s2_camcc_va + 0x11350u) & (1u << 16)) != 0; i++) {
-				us(10);
-			}
-			say("s3a: titan_top_gdsc collapsed: gdscr=%#x cfg=%#x\n",
-			    rd(s2_camcc_va + 0x1134cu), rd(s2_camcc_va + 0x11350u));
-			st->gdsc_changed = false;
-			s3_gdsc_on = false;
-		}
 	}
-	if (s2_gcc_va != 0) {
-		for (int i = (int)(sizeof(st->gcc) / sizeof(st->gcc[0])) - 1; i >= 0; i--) {
-			if (st->gcc[i].changed) {
-				wr(s2_gcc_va + st->gcc[i].off, st->gcc[i].orig);
-				st->gcc[i].changed = false;
-			}
-		}
+	if (st->camcc_top_held) {
+		hakios_camcc_top_put();
+		st->camcc_top_held = false;
 	}
 	/*
 	 * Release camera/video-only MM1 BCM (`qnm_camnoc_*`/`qns_mem_noc_sf` in Linux sm8750.c).
-	 * NEVER zero shared MM0 (`qns_mem_noc_hf`), MC0/SH0, or mmcx.lvl: APSS has a single active-set
-	 * RPMh vote with no cross-driver refcount, and MDSS/DPU/DSI0 depend on MMCX + MM0 staying on.
+	 * NEVER zero shared MM0 (`qns_mem_noc_hf`), MC0/SH0, or mmcx.lvl: MDSS/DPU/DSI0 depend on MMCX + MM0.
 	 */
 	if (st->mm1_voted) {
 		(void)hakios_rpmh_write("MM1", 1u << 30); /* commit=1, valid=0 */
@@ -2721,33 +3273,13 @@ s3_clocks_down(struct s3_clk_state *st)
 static bool
 s3_clocks_up(struct s3_clk_state *st)
 {
-	static const struct s3_cbcr_desc gcc_init[7] = {
-		{ "gcc_camera_ahb",          0x26004u, false, true,  0u, false },
-		{ "gcc_qmip_camera_nrt_ahb", 0x26008u, false, true,  0u, false },
-		{ "gcc_qmip_camera_rt_ahb",  0x2600cu, false, true,  0u, false },
-		{ "gcc_qmip_camera_cmd_ahb", 0x26010u, false, true,  0u, false },
-		{ "gcc_camera_hf_axi",       0x26014u, true,  true,  0u, false },
-		{ "gcc_camera_sf_axi",       0x26024u, true,  true,  0u, false },
-		{ "gcc_camera_xo",           0x26034u, false, false, 0u, false },
-	};
-	/* RCG2 CFG = (src << 8) | hid_div (Linux camcc-sm8750.c; stock SVS @ mmcx.lvl=128) */
-	static const struct s3_rcg_desc rcg_init[7] = {
-		{ "cam_cc_xo_src (19.2M)",           0x11364u, 0x000u, 0u, false }, /* BI_TCXO_AO / 1 */
-		{ "cam_cc_slow_ahb_src (80M)",       0x10100u, 0x20eu, 0u, false }, /* PLL0_EVEN(600) / 7.5 */
-		{ "cam_cc_fast_ahb_src (300M)",      0x100dcu, 0x203u, 0u, false }, /* PLL0_EVEN(600) / 2 */
-		{ "cam_cc_camnoc_rt_axi_src (400M)", 0x112e8u, 0x202u, 0u, false }, /* PLL0_EVEN(600) / 1.5 (SVS) */
+	/* Stage 3A private IFE-Lite/CPHY RCGs (shared top RCGs/PLL0/GDSC/GCC owned by coordinator) */
+	static const struct s3_rcg_desc rcg_init[3] = {
 		{ "cam_cc_cphy_rx_src (480M)",       0x11068u, 0x104u, 0u, false }, /* PLL0_MAIN(1200) / 2.5 (SVS) */
 		{ "cam_cc_ife_lite_src (480M)",      0x11150u, 0x104u, 0u, false }, /* PLL0_MAIN(1200) / 2.5 (SVS) */
 		{ "cam_cc_ife_lite_csid_src (480M)", 0x1117cu, 0x104u, 0u, false }, /* PLL0_MAIN(1200) / 2.5 (SVS) */
 	};
-	static const struct s3_cbcr_desc camcc_init[13] = {
-		{ "cam_top_ahb",        0x113acu, false, true,  0u, false },
-		{ "cam_top_fast_ahb",   0x1139cu, false, true,  0u, false }, /* SM8750 pm_clks cpas_fast_ahb */
-		{ "core_ahb",           0x11360u, true,  false, 0u, false }, /* BRANCH_HALT_DELAY */
-		{ "qdss_debug_xo",      0x11348u, false, true,  0u, false },
-		{ "camnoc_dcd_xo",      0x11320u, false, true,  0u, false },
-		{ "camnoc_rt_axi",      0x11300u, false, true,  0u, false },
-		{ "camnoc_nrt_axi",     0x11310u, false, true,  0u, false }, /* hwcg_bit=1 */
+	static const struct s3_cbcr_desc camcc_init[6] = {
 		{ "ife_lite_ahb",       0x111a8u, false, true,  0u, false },
 		{ "ife_lite",           0x11168u, false, true,  0u, false },
 		{ "camnoc_rt_ife_lite", 0x11178u, false, true,  0u, false },
@@ -2759,13 +3291,12 @@ s3_clocks_up(struct s3_clk_state *st)
 	uint32_t vote_bcm = 1u;
 
 	memset(st, 0, sizeof(*st));
-	memcpy(st->gcc, gcc_init, sizeof(gcc_init));
 	memcpy(st->rcgs, rcg_init, sizeof(rcg_init));
 	memcpy(st->camcc, camcc_init, sizeof(camcc_init));
 	(void)PE_parse_boot_argn("cam_probe_mmcx", &mmcx_lvl, sizeof(mmcx_lvl));
 	(void)PE_parse_boot_argn("cam_probe_bcm", &vote_bcm, sizeof(vote_bcm));
 
-	/* 1) RPMh XO + MMCX + MMSS NOC BCMs (MM1 on/off for qnm_camnoc_hf; MM0 modest floor) */
+	/* 1) RPMh XO + MMCX + MMSS NOC BCMs */
 	bool xo_ok = hakios_rpmh_write("xo.lvl", 3u);
 	bool mmcx_ok = hakios_rpmh_level("mmcx.lvl", mmcx_lvl);
 	st->mmcx_voted = mmcx_ok;
@@ -2785,136 +3316,34 @@ s3_clocks_up(struct s3_clk_state *st)
 		    mm1_on, mm1_ok ? "ok" : "skip", mm0_bw, mm0_ok ? "ok" : "skip");
 	}
 
-	/* 2) GCC camera AHB / AXI / XO branches */
-	if (s2_gcc_va == 0) {
-		s2_gcc_va = ml_io_map(GCC_PHYS, PROBE_GCC_SIZE);
-	}
-	if (s2_gcc_va == 0) {
-		s3a_err = 2u;
-		goto fail;
-	}
-	for (unsigned i = 0; i < sizeof(st->gcc) / sizeof(st->gcc[0]); i++) {
-		struct s3_cbcr_desc *b = &st->gcc[i];
-		uint32_t before = rd(s2_gcc_va + b->off);
-		uint32_t target = before | 1u;
-
-		b->orig = before;
-		if (b->clear_hwcg && b->halt_skip) {
-			/* Keep HF/SF AXI un-gated while DMA runs */
-			target &= ~2u;
-		}
-		wr(s2_gcc_va + b->off, target);
-		b->changed = true;
-		if (!b->halt_skip) {
-			for (unsigned t = 0; t < 100u && (rd(s2_gcc_va + b->off) & (1u << 31)) != 0; t++) {
-				us(10);
-			}
-			if ((rd(s2_gcc_va + b->off) & (1u << 31)) != 0 && b->clear_hwcg && (before & 2u) != 0) {
-				wr(s2_gcc_va + b->off, (before | 1u) & ~2u);
-				for (unsigned t = 0; t < 100u && (rd(s2_gcc_va + b->off) & (1u << 31)) != 0; t++) {
-					us(10);
-				}
-			}
-		}
-		uint32_t after = rd(s2_gcc_va + b->off);
-		say("s3a: GCC %s(%#x): %#x -> %#x\n", b->name, b->off, before, after);
-		if (i == 0u && (after & (1u << 31)) != 0) {
-			say("s3a: gcc_camera_ahb stayed OFF; aborting before cold CAMCC access\n");
-			s3a_err = 3u;
-			goto fail;
-		}
-	}
-
-	/* 3) CAMCC titan_top_gdsc (0x0ade0000 + 0x1134c / 0x11350 bit 16 POWER_ON) */
-	if (s2_camcc_va == 0) {
-		s2_camcc_va = ml_io_map(PROBE_CAMCC_PHYS, PROBE_CAMCC_SIZE);
-	}
-	if (s2_camcc_va == 0) {
-		s3a_err = 4u;
-		goto fail;
-	}
-	st->gdsc_orig = rd(s2_camcc_va + 0x1134cu);
-	wr(s2_camcc_va + 0x1134cu, st->gdsc_orig & ~1u);
-	st->gdsc_changed = true;
-	s3_gdsc_on = true;
-	for (unsigned i = 0; i < 500u && (rd(s2_camcc_va + 0x11350u) & (1u << 16)) == 0; i++) {
-		us(10);
-	}
-	if ((rd(s2_camcc_va + 0x11350u) & (1u << 16)) == 0) {
-		say("s3a: titan_top_gdsc failed to power on (gdscr=%#x cfg=%#x)\n",
-		    rd(s2_camcc_va + 0x1134cu), rd(s2_camcc_va + 0x11350u));
+	/* 2) Shared GCC camera + titan_top_gdsc + PLL0 + top/CAMNOC RCGs/CBCRs via coordinator */
+	if (!hakios_camcc_top_get(&s2_gcc_va, &s2_camcc_va)) {
 		s3a_err = 5u;
 		goto fail;
 	}
-	say("s3a: titan_top_gdsc ON (gdscr=%#x cfg=%#x)\n",
-	    rd(s2_camcc_va + 0x1134cu), rd(s2_camcc_va + 0x11350u));
+	st->camcc_top_held = true;
 
-	/* 4) CAMCC Taycan ELU PLL0 @ 1200 MHz (Even 600 MHz, Odd 400 MHz) */
-	if (!s3_camcc_pll0_up(s2_camcc_va, &st->pll0_started)) {
-		s3a_err = 6u;
-		goto fail;
-	}
-
-	/* 5) Configure CAMCC RCG2s */
+	/* 3) Configure Stage 3A private IFE-Lite/CPHY RCG2s */
 	for (unsigned i = 0; i < sizeof(st->rcgs) / sizeof(st->rcgs[0]); i++) {
-		struct s3_rcg_desc *r = &st->rcgs[i];
-		uint32_t cfg_off = r->cmd_off + 4u;
-		uint32_t orig = rd(s2_camcc_va + cfg_off);
-		uint32_t next = (orig & ~0x371fu) | r->cfg_val;
-
-		r->orig_cfg = orig;
-		wr(s2_camcc_va + r->cmd_off, rd(s2_camcc_va + r->cmd_off) | 2u); /* ROOT_EN */
-		wr(s2_camcc_va + cfg_off, next);
-		r->changed = true;
-		wr(s2_camcc_va + r->cmd_off, rd(s2_camcc_va + r->cmd_off) | 1u); /* UPDATE */
-		bool done = false;
-		for (unsigned t = 0; t < 100u; t++) {
-			if ((rd(s2_camcc_va + r->cmd_off) & 1u) == 0) {
-				done = true;
-				break;
-			}
-			us(10);
-		}
-		if (!done) {
-			say("s3a: RCG %s (%#x) UPDATE TIMEOUT (cmd=%#x cfg=%#x)\n",
-			    r->name, r->cmd_off, rd(s2_camcc_va + r->cmd_off), rd(s2_camcc_va + cfg_off));
+		st->rcgs[i].changed = true;
+		if (!camcc_rcg_set_one(s2_camcc_va, st->rcgs[i].cmd_off, st->rcgs[i].cfg_val, st->rcgs[i].name)) {
 			s3a_err = 7u;
 			goto fail;
 		}
 	}
 
-	/* 6) Enable CAMCC CBCR branches */
+	/* 4) Enable Stage 3A private CAMCC CBCR branches */
 	unsigned on_cnt = 0;
 	for (unsigned i = 0; i < sizeof(st->camcc) / sizeof(st->camcc[0]); i++) {
-		struct s3_cbcr_desc *b = &st->camcc[i];
-		uint32_t before = rd(s2_camcc_va + b->off);
-
-		b->orig = before;
-		wr(s2_camcc_va + b->off, before | 1u);
-		b->changed = true;
-		if (b->halt_skip) {
-			us(50);
-			on_cnt++;
-			continue;
-		}
-		for (unsigned t = 0; t < 100u && (rd(s2_camcc_va + b->off) & (1u << 31)) != 0; t++) {
-			us(10);
-		}
-		if ((rd(s2_camcc_va + b->off) & (1u << 31)) != 0 && b->clear_hwcg && (before & 2u) != 0) {
-			wr(s2_camcc_va + b->off, (before | 1u) & ~2u);
-			for (unsigned t = 0; t < 100u && (rd(s2_camcc_va + b->off) & (1u << 31)) != 0; t++) {
-				us(10);
-			}
-		}
-		uint32_t after = rd(s2_camcc_va + b->off);
-		if ((after & (1u << 31)) != 0) {
-			say("s3a: CAMCC %s(%#x) STILL OFF (%#x -> %#x)\n", b->name, b->off, before, after);
+		st->camcc[i].changed = true;
+		if (!camcc_cbcr_enable_one(s2_camcc_va, st->camcc[i].off, st->camcc[i].halt_skip,
+		    st->camcc[i].clear_hwcg, st->camcc[i].name)) {
 			s3a_err = 8u;
 			goto fail;
 		}
 		on_cnt++;
 	}
-	say("s3a: CAMCC clocks ON (7 RCGs, %u/13 CBCRs running)\n", on_cnt);
+	say("s3a: CAMCC clocks ON (shared top + 3 private RCGs, %u/6 private CBCRs running)\n", on_cnt);
 	return true;
 
 fail:
@@ -3865,18 +4294,17 @@ struct s3b_clk_state {
 	uint32_t phy_idx;
 	bool mmcx_voted;
 	bool mm1_voted;
-	bool gdsc_changed;
-	uint32_t gdsc_orig;
-	bool camcc_pll0_started;
+	bool camcc_top_held;
+	uint32_t mclk_gcc_orig;
+	bool mclk_gcc_changed;
 	bool mclkcc_ctl_changed;
 	uint32_t sleep_orig;
 	uint32_t ctl4100_orig;
 	uint32_t ctl410c_orig;
 	bool mclk_pll0_on;
 	bool use_24mhz;
-	struct s3_cbcr_desc gcc[8];
-	struct s3_rcg_desc rcgs[8];
-	struct s3_cbcr_desc camcc[15];
+	struct s3_rcg_desc rcgs[4];
+	struct s3_cbcr_desc camcc[8];
 };
 
 static struct s3b_clk_state s3b_clk_ctx;
@@ -3926,52 +4354,32 @@ s3b_clocks_down(struct s3b_clk_state *st)
 			st->mclkcc_ctl_changed = false;
 		}
 	}
+	if (st->mclk_gcc_changed && s2_gcc_va != 0) {
+		wr(s2_gcc_va + 0xa0004u, st->mclk_gcc_orig);
+		st->mclk_gcc_changed = false;
+	}
+	/* Disable live-private CAMCC CBCRs and park live-private RCGs BEFORE releasing shared top ref */
 	if (s2_camcc_va != 0 && s2_gcc_va != 0 &&
 	    (rd(s2_gcc_va + 0x26004u) & (1u << 31)) == 0) {
 		for (int i = (int)(sizeof(st->camcc) / sizeof(st->camcc[0])) - 1; i >= 0; i--) {
 			if (st->camcc[i].changed) {
-				wr(s2_camcc_va + st->camcc[i].off, st->camcc[i].orig);
+				camcc_cbcr_disable_one(s2_camcc_va, st->camcc[i].off, st->camcc[i].halt_skip, false);
 				st->camcc[i].changed = false;
 			}
 		}
 		for (int i = (int)(sizeof(st->rcgs) / sizeof(st->rcgs[0])) - 1; i >= 0; i--) {
 			if (st->rcgs[i].changed) {
-				uint32_t cmd = st->rcgs[i].cmd_off;
-				wr(s2_camcc_va + cmd + 4u, st->rcgs[i].orig_cfg);
-				wr(s2_camcc_va + cmd, rd(s2_camcc_va + cmd) | 1u);
-				for (unsigned t = 0; t < 100u && (rd(s2_camcc_va + cmd) & 1u) != 0; t++) {
-					us(10);
-				}
-				wr(s2_camcc_va + cmd, rd(s2_camcc_va + cmd) & ~2u);
+				camcc_rcg_park_one(s2_camcc_va, st->rcgs[i].cmd_off, false);
 				st->rcgs[i].changed = false;
 			}
 		}
-		if (st->camcc_pll0_started) {
-			s3_camcc_pll0_down(s2_camcc_va);
-			st->camcc_pll0_started = false;
-			s3_camcc_pll0_on = false;
-		}
-		if (st->gdsc_changed) {
-			wr(s2_camcc_va + 0x1134cu, st->gdsc_orig | 1u);
-			for (unsigned i = 0; i < 200u && (rd(s2_camcc_va + 0x11350u) & (1u << 16)) != 0; i++) {
-				us(10);
-			}
-			say("s3b: titan_top_gdsc collapsed: gdscr=%#x cfg=%#x\n",
-			    rd(s2_camcc_va + 0x1134cu), rd(s2_camcc_va + 0x11350u));
-			st->gdsc_changed = false;
-			s3_gdsc_on = false;
-		}
 	}
-	if (s2_gcc_va != 0) {
-		for (int i = (int)(sizeof(st->gcc) / sizeof(st->gcc[0])) - 1; i >= 0; i--) {
-			if (st->gcc[i].changed) {
-				wr(s2_gcc_va + st->gcc[i].off, st->gcc[i].orig);
-				st->gcc[i].changed = false;
-			}
-		}
+	if (st->camcc_top_held) {
+		hakios_camcc_top_put();
+		st->camcc_top_held = false;
 	}
 	/*
-	 * Release camera/video-only MM1 BCM only.
+	 * Release camera/video-only MM1 BCM only (CLIENT_LEGACY; does not affect CLIENT_SPECTRA).
 	 * NEVER zero shared MM0, mmcx.lvl, mxc.lvl, or CSIPHY rails ldog3/ldoi3/ldof1.
 	 */
 	if (st->mm1_voted) {
@@ -3986,92 +4394,16 @@ s3b_clocks_down(struct s3b_clk_state *st)
 }
 
 static bool
-s3b_cbcr_enable(vm_offset_t base, struct s3_cbcr_desc *b, const char *log_prefix)
-{
-	uint32_t before = rd(base + b->off);
-	uint32_t target = before | 1u;
-
-	b->orig = before;
-	if (b->clear_hwcg && b->halt_skip) {
-		target &= ~2u;
-	}
-	wr(base + b->off, target);
-	b->changed = true;
-	if (b->halt_skip) {
-		us(50);
-		if (log_prefix != NULL) {
-			say("%s %s(%#x): %#x -> %#x\n", log_prefix, b->name, b->off, before, rd(base + b->off));
-		}
-		return true;
-	}
-	for (unsigned t = 0; t < 100u && (rd(base + b->off) & (1u << 31)) != 0; t++) {
-		us(10);
-	}
-	if ((rd(base + b->off) & (1u << 31)) != 0 && b->clear_hwcg && (before & 2u) != 0) {
-		wr(base + b->off, (before | 1u) & ~2u);
-		for (unsigned t = 0; t < 100u && (rd(base + b->off) & (1u << 31)) != 0; t++) {
-			us(10);
-		}
-	}
-	uint32_t after = rd(base + b->off);
-	if (log_prefix != NULL) {
-		say("%s %s(%#x): %#x -> %#x\n", log_prefix, b->name, b->off, before, after);
-	}
-	return (after & (1u << 31)) == 0;
-}
-
-static bool
-s3b_rcg2_set(vm_offset_t base, struct s3_rcg_desc *r)
-{
-	uint32_t cfg_off = r->cmd_off + 4u;
-	uint32_t orig = rd(base + cfg_off);
-	uint32_t next = (orig & ~0x371fu) | r->cfg_val;
-
-	r->orig_cfg = orig;
-	wr(base + r->cmd_off, rd(base + r->cmd_off) | 2u); /* ROOT_EN */
-	wr(base + cfg_off, next);
-	r->changed = true;
-	wr(base + r->cmd_off, rd(base + r->cmd_off) | 1u); /* UPDATE */
-	for (unsigned t = 0; t < 100u; t++) {
-		if ((rd(base + r->cmd_off) & 1u) == 0) {
-			return true;
-		}
-		us(10);
-	}
-	return false;
-}
-
-static bool
 s3b_clocks_up_phy(struct s3b_clk_state *st, uint32_t phy_idx)
 {
-	static const struct s3_cbcr_desc gcc_init[8] = {
-		{ "gcc_camera_ahb",          0x26004u, false, true,  0u, false },
-		{ "gcc_qmip_camera_nrt_ahb", 0x26008u, false, true,  0u, false },
-		{ "gcc_qmip_camera_rt_ahb",  0x2600cu, false, true,  0u, false },
-		{ "gcc_qmip_camera_cmd_ahb", 0x26010u, false, true,  0u, false },
-		{ "gcc_camera_hf_axi",       0x26014u, true,  true,  0u, false },
-		{ "gcc_camera_sf_axi",       0x26024u, true,  true,  0u, false },
-		{ "gcc_camera_xo",           0x26034u, false, false, 0u, false },
-		{ "gcc_cambist_mclk_ahb",    0xa0004u, false, true,  0u, false },
-	};
-	static const struct s3_rcg_desc rcg_init[8] = {
-		{ "cam_cc_xo_src (19.2M)",            0x11364u, 0x000u, 0u, false },
-		{ "cam_cc_slow_ahb_src (80M)",        0x10100u, 0x20eu, 0u, false },
-		{ "cam_cc_fast_ahb_src (300M)",       0x100dcu, 0x203u, 0u, false },
-		{ "cam_cc_camnoc_rt_axi_src (400M)",  0x112e8u, 0x202u, 0u, false }, /* PLL0_EVEN(600) / 1.5 (SVS) */
+	/* Live-private RCGs & CBCRs; shared GCC/titan_top_gdsc/PLL0/common RCGs/top CBCRs owned by coordinator */
+	static const struct s3_rcg_desc rcg_init[4] = {
 		{ "cam_cc_cphy_rx_src (480M)",        0x11068u, 0x104u, 0u, false }, /* PLL0_MAIN(1200) / 2.5 (SVS) */
 		{ "cam_cc_csi0phytimer_src (400M)",   0x10000u, 0x105u, 0u, false }, /* PLL0_MAIN(1200) / 3 */
 		{ "cam_cc_ife_lite_src (480M)",       0x11150u, 0x104u, 0u, false }, /* PLL0_MAIN(1200) / 2.5 (SVS) */
 		{ "cam_cc_ife_lite_csid_src (480M)",  0x1117cu, 0x104u, 0u, false }, /* PLL0_MAIN(1200) / 2.5 (SVS) */
 	};
-	static const struct s3_cbcr_desc camcc_init[15] = {
-		{ "cam_top_ahb",        0x113acu, false, true,  0u, false },
-		{ "cam_top_fast_ahb",   0x1139cu, false, true,  0u, false },
-		{ "core_ahb",           0x11360u, true,  false, 0u, false },
-		{ "qdss_debug_xo",      0x11348u, false, true,  0u, false },
-		{ "camnoc_dcd_xo",      0x11320u, false, true,  0u, false },
-		{ "camnoc_rt_axi",      0x11300u, false, true,  0u, false },
-		{ "camnoc_nrt_axi",     0x11310u, false, true,  0u, false },
+	static const struct s3_cbcr_desc camcc_init[8] = {
 		{ "ife_lite_ahb",       0x111a8u, false, true,  0u, false },
 		{ "ife_lite",           0x11168u, false, true,  0u, false },
 		{ "camnoc_rt_ife_lite", 0x11178u, false, true,  0u, false },
@@ -4086,24 +4418,23 @@ s3b_clocks_up_phy(struct s3b_clk_state *st, uint32_t phy_idx)
 
 	memset(st, 0, sizeof(*st));
 	st->phy_idx = phy_idx;
-	memcpy(st->gcc, gcc_init, sizeof(gcc_init));
 	memcpy(st->rcgs, rcg_init, sizeof(rcg_init));
 	memcpy(st->camcc, camcc_init, sizeof(camcc_init));
 	if (phy_idx == 1u) {
 		/* SM8750 camcc-sm8750.c verbatim CSIPHY1 clocks (400 MHz PLL0_MAIN / 3 = 0x105) */
-		st->rcgs[5] = (struct s3_rcg_desc){ "cam_cc_csi1phytimer_src (400M)", 0x10024u, 0x105u, 0u, false };
-		st->camcc[13] = (struct s3_cbcr_desc){ "csi1phytimer", 0x1003cu, false, true, 0u, false };
-		st->camcc[14] = (struct s3_cbcr_desc){ "csiphy1", 0x10040u, false, true, 0u, false };
+		st->rcgs[1] = (struct s3_rcg_desc){ "cam_cc_csi1phytimer_src (400M)", 0x10024u, 0x105u, 0u, false };
+		st->camcc[6] = (struct s3_cbcr_desc){ "csi1phytimer", 0x1003cu, false, true, 0u, false };
+		st->camcc[7] = (struct s3_cbcr_desc){ "csiphy1", 0x10040u, false, true, 0u, false };
 	} else if (phy_idx == 2u) {
 		/* SM8750 camcc-sm8750.c verbatim CSIPHY2 clocks (400 MHz PLL0_MAIN / 3 = 0x105) */
-		st->rcgs[5] = (struct s3_rcg_desc){ "cam_cc_csi2phytimer_src (400M)", 0x10044u, 0x105u, 0u, false };
-		st->camcc[13] = (struct s3_cbcr_desc){ "csi2phytimer", 0x1005cu, false, true, 0u, false };
-		st->camcc[14] = (struct s3_cbcr_desc){ "csiphy2", 0x10060u, false, true, 0u, false };
+		st->rcgs[1] = (struct s3_rcg_desc){ "cam_cc_csi2phytimer_src (400M)", 0x10044u, 0x105u, 0u, false };
+		st->camcc[6] = (struct s3_cbcr_desc){ "csi2phytimer", 0x1005cu, false, true, 0u, false };
+		st->camcc[7] = (struct s3_cbcr_desc){ "csiphy2", 0x10060u, false, true, 0u, false };
 	} else if (phy_idx == 3u) {
 		/* SM8750 camcc-sm8750.c verbatim CSIPHY3 clocks (400 MHz PLL0_MAIN / 3 = 0x105) */
-		st->rcgs[5] = (struct s3_rcg_desc){ "cam_cc_csi3phytimer_src (400M)", 0x10064u, 0x105u, 0u, false };
-		st->camcc[13] = (struct s3_cbcr_desc){ "csi3phytimer", 0x1007cu, false, true, 0u, false };
-		st->camcc[14] = (struct s3_cbcr_desc){ "csiphy3", 0x10080u, false, true, 0u, false };
+		st->rcgs[1] = (struct s3_rcg_desc){ "cam_cc_csi3phytimer_src (400M)", 0x10064u, 0x105u, 0u, false };
+		st->camcc[6] = (struct s3_cbcr_desc){ "csi3phytimer", 0x1007cu, false, true, 0u, false };
+		st->camcc[7] = (struct s3_cbcr_desc){ "csiphy3", 0x10080u, false, true, 0u, false };
 	}
 	(void)PE_parse_boot_argn("cam_probe_mmcx", &mmcx_lvl, sizeof(mmcx_lvl));
 	(void)PE_parse_boot_argn("cam_probe_bcm", &vote_bcm, sizeof(vote_bcm));
@@ -4128,51 +4459,21 @@ s3b_clocks_up_phy(struct s3b_clk_state *st, uint32_t phy_idx)
 		    mm1_on, mm1_ok ? "ok" : "FAIL", mm0_bw, mm0_ok ? "ok" : "FAIL");
 	}
 
-	/* 2) GCC camera + cambist_mclk AHB/AXI/XO branches */
-	if (s2_gcc_va == 0) {
-		s2_gcc_va = ml_io_map(GCC_PHYS, PROBE_GCC_SIZE);
-	}
-	if (s2_gcc_va == 0) {
-		say("s3b: GCC map failed\n");
-		s3b_err = 2u;
-		goto fail;
-	}
-	for (unsigned i = 0; i < (sizeof(st->gcc) / sizeof(st->gcc[0])); i++) {
-		if (!s3b_cbcr_enable(s2_gcc_va, &st->gcc[i], "s3b: GCC")) {
-			say("s3b: aborting on cold GCC %s (%#x)\n", st->gcc[i].name, st->gcc[i].off);
-			s3b_err = 3u;
-			goto fail;
-		}
-	}
-
-	/* 3) CAMCC titan_top_gdsc */
-	if (s2_camcc_va == 0) {
-		s2_camcc_va = ml_io_map(PROBE_CAMCC_PHYS, PROBE_CAMCC_SIZE);
-	}
-	if (s2_camcc_va == 0) {
-		say("s3b: CAMCC map failed\n");
-		s3b_err = 4u;
-		goto fail;
-	}
-	st->gdsc_orig = rd(s2_camcc_va + 0x1134cu);
-	wr(s2_camcc_va + 0x1134cu, st->gdsc_orig & ~1u);
-	st->gdsc_changed = true;
-	s3_gdsc_on = true;
-	for (unsigned i = 0; i < 200u && (rd(s2_camcc_va + 0x11350u) & (1u << 16)) == 0; i++) {
-		us(10);
-	}
-	bool gdsc_ok = (rd(s2_camcc_va + 0x11350u) & (1u << 16)) != 0;
-	s2_gdsc_ok = gdsc_ok ? 1u : 0u;
-	if (!gdsc_ok) {
-		say("s3b: titan_top_gdsc failed to power on (gdscr=%#x cfg=%#x)\n",
-		    rd(s2_camcc_va + 0x1134cu), rd(s2_camcc_va + 0x11350u));
+	/* 2) Shared GCC camera + titan_top_gdsc + CAMCC PLL0 + common top/CAMNOC RCGs/CBCRs */
+	if (!hakios_camcc_top_get(&s2_gcc_va, &s2_camcc_va)) {
 		s3b_err = 5u;
 		goto fail;
 	}
-	say("s3b: titan_top_gdsc ON (gdscr=%#x cfg=%#x)\n",
-	    rd(s2_camcc_va + 0x1134cu), rd(s2_camcc_va + 0x11350u));
+	st->camcc_top_held = true;
 
-	/* 4) CAMBISTMCLKCC (0x01760000) + Rivian ELU PLL0 @ 960 MHz for 24 MHz MCLK0 */
+	/* 3) Private GCC cambist_mclk_ahb (0xa0004) + CAMBISTMCLKCC Rivian ELU PLL0 @ 960 MHz */
+	st->mclk_gcc_orig = rd(s2_gcc_va + 0xa0004u);
+	st->mclk_gcc_changed = true;
+	if (!camcc_cbcr_enable_one(s2_gcc_va, 0xa0004u, false, true, "gcc_cambist_mclk_ahb")) {
+		say("s3b: aborting on cold GCC gcc_cambist_mclk_ahb (0xa0004)\n");
+		s3b_err = 3u;
+		goto fail;
+	}
 	if (s2_mclkcc_va == 0) {
 		s2_mclkcc_va = ml_io_map(MCLKCC_PHYS, PROBE_MCLKCC_SIZE);
 	}
@@ -4202,28 +4503,31 @@ s3b_clocks_up_phy(struct s3b_clk_state *st, uint32_t phy_idx)
 		say("s3b: MCLKCC PLL0 failed; falling back to 19.2 MHz TCXO\n");
 	}
 
-	/* 5) CAMCC Taycan ELU PLL0 (1200/600/400 MHz) + 8 RCG2s + 15 CBCRs (incl. CSIPHY0) */
-	if (!s3_camcc_pll0_up(s2_camcc_va, &st->camcc_pll0_started)) {
-		s3b_err = 7u;
-		goto fail;
-	}
+	/* 4) Live-private 4 RCG2s + 8 CBCRs (incl. CSIPHY{0..3} & IFE-Lite0) */
 	for (unsigned i = 0; i < (sizeof(st->rcgs) / sizeof(st->rcgs[0])); i++) {
-		if (!s3b_rcg2_set(s2_camcc_va, &st->rcgs[i])) {
-			say("s3b: RCG2 %s (%#x) UPDATE TIMEOUT\n", st->rcgs[i].name, st->rcgs[i].cmd_off);
+		st->rcgs[i].changed = true;
+		if (!camcc_rcg_set_one(s2_camcc_va, st->rcgs[i].cmd_off, st->rcgs[i].cfg_val, st->rcgs[i].name)) {
 			s3b_err = 8u;
 			goto fail;
 		}
 	}
 	for (unsigned i = 0; i < (sizeof(st->camcc) / sizeof(st->camcc[0])); i++) {
-		if (!s3b_cbcr_enable(s2_camcc_va, &st->camcc[i], NULL)) {
-			say("s3b: CAMCC CBCR %s (%#x) HALTED (val=%#x)\n",
-			    st->camcc[i].name, st->camcc[i].off, rd(s2_camcc_va + st->camcc[i].off));
+		st->camcc[i].changed = true;
+		if (!camcc_cbcr_enable_one(s2_camcc_va, st->camcc[i].off, st->camcc[i].halt_skip,
+		    st->camcc[i].clear_hwcg, st->camcc[i].name)) {
 			s3b_err = 9u;
 			goto fail;
 		}
 	}
-	s3_camnoc_rt1_qos_up();
-	say("s3b: CAMCC clocks ON (SVS 400M camnoc/480M ife_lite, 15/15 CBCRs incl. csi%uphytimer/csiphy%u, CAMNOC RT1 QoS)\n",
+	/* Transient NRT/SF ref around TrustZone CAM_QOS_UPDATE_TYPE_STATIC so TZ NRT QoS writes succeed cleanly */
+	{
+		bool nrt_held = hakios_camcc_nrt_get();
+		s3_camnoc_rt1_qos_up();
+		if (nrt_held) {
+			hakios_camcc_nrt_put();
+		}
+	}
+	say("s3b: CAMCC clocks ON (shared top + 4 private RCGs + 8/8 CBCRs incl. csi%uphytimer/csiphy%u, CAMNOC RT1 QoS)\n",
 	    phy_idx, phy_idx);
 	return true;
 
@@ -6542,7 +6846,7 @@ static uint32_t nx_live_pd_flags;
 static uint32_t nx_live_pd_err;
 static uint32_t nx_live_pd_sof;
 static uint32_t nx_live_pd_last_rearm_sof;
-static uint32_t nx_live_pd_rearms;
+static uint32_t __unused nx_live_pd_rearms;
 
 static uint32_t
 nx_live_norm_mode(uint32_t sensor, uint32_t raw_mode)
@@ -9235,7 +9539,9 @@ hakios_dada_camera_quiesce(void)
 	uint32_t s3b_act = __atomic_load_n(&s3b_hw_active, __ATOMIC_ACQUIRE);
 	uint32_t s3b2_act = __atomic_load_n(&s3b2_hw_active, __ATOMIC_ACQUIRE);
 	uint32_t live_act = __atomic_load_n(&nx_live_hw_active, __ATOMIC_ACQUIRE);
-	if (s2_act == 0u && s3_act == 0u && s3b_act == 0u && s3b2_act == 0u && live_act == 0u) {
+	uint32_t cam_refs_act = __atomic_load_n(&camcc_cam_refs_atomic, __ATOMIC_ACQUIRE);
+	if (s2_act == 0u && s3_act == 0u && s3b_act == 0u && s3b2_act == 0u &&
+	    live_act == 0u && cam_refs_act == 0u) {
 		return;
 	}
 	if (s2_act != 0u) {
@@ -9250,17 +9556,16 @@ hakios_dada_camera_quiesce(void)
 				s2_pll0_enabled = false;
 			}
 		}
+		if (s2_gcc_va != 0) {
+			camcc_cbcr_disable_one(s2_gcc_va, 0xa0004u, false, true);
+		}
 		nx_quiesce_pin_low(s2_rst3_va, s2_rst3_orig_cfg, &s2_rst3_active);
 		nx_quiesce_pin_low(s2_rst0_va, s2_rst0_orig_cfg, &s2_rst0_active);
 		nx_quiesce_pin_low(s2_oisvdd_va, 0u, &s2_oisvdd_active);
-		if (s2_gdsc_on && s2_camcc_va != 0 && s2_gcc_va != 0 &&
-		    (rd(s2_gcc_va + 0x26004u) & (1u << 31)) == 0) {
-			wr(s2_camcc_va + 0x1134c, rd(s2_camcc_va + 0x1134c) | 1u);
-			s2_gdsc_on = false;
-		}
+		hakios_camcc_quiesce_release_lockless(false);
 		__atomic_store_n(&s2_hw_active, 0u, __ATOMIC_RELEASE);
 	}
-	if (s3_act != 0u || s3b_act != 0u || s3b2_act != 0u || live_act != 0u) {
+	if (s3_act != 0u || s3b_act != 0u || s3b2_act != 0u || live_act != 0u || cam_refs_act != 0u) {
 		bool camcc_hot = (s2_camcc_va != 0 && s2_gcc_va != 0 &&
 		    (rd(s2_gcc_va + 0x26004u) & (1u << 31)) == 0);
 		if (__atomic_load_n(&s3_streaming, __ATOMIC_ACQUIRE) != 0 && camcc_hot &&
@@ -9311,6 +9616,9 @@ hakios_dada_camera_quiesce(void)
 				s2_pll0_enabled = false;
 			}
 		}
+		if (s2_gcc_va != 0) {
+			camcc_cbcr_disable_one(s2_gcc_va, 0xa0004u, false, true);
+		}
 		nx_quiesce_pin_low(s2_rst3_va, s2_rst3_orig_cfg, &s2_rst3_active);
 		nx_quiesce_pin_low(s2_rst0_va, s2_rst0_orig_cfg, &s2_rst0_active);
 		nx_quiesce_pin_low(s2_oisvdd_va, 0u, &s2_oisvdd_active);
@@ -9320,15 +9628,26 @@ hakios_dada_camera_quiesce(void)
 		nx_quiesce_pin_low(nx_q_rst2_va, nx_q_rst2_orig, &nx_q_rst2_act);
 		nx_quiesce_pin_low(nx_q_vana2_va, nx_q_vana2_orig, &nx_q_vana2_act);
 		if (camcc_hot) {
-			if (s3_camcc_pll0_on) {
-				s3_camcc_pll0_down(s2_camcc_va);
-				s3_camcc_pll0_on = false;
+			/* Gate all live-private CAMCC CBCRs & park live-private RCGs before releasing shared top */
+			static const uint32_t live_cbcrs[] = {
+				0x10080u, 0x1007cu, 0x10060u, 0x1005cu,
+				0x10040u, 0x1003cu, 0x1001cu, 0x10018u,
+				0x10020u, 0x111a4u, 0x11194u, 0x11178u,
+				0x11168u, 0x111a8u,
+			};
+			static const uint32_t live_rcgs[] = {
+				0x1117cu, 0x11150u, 0x10064u, 0x10044u,
+				0x10024u, 0x10000u, 0x11068u,
+			};
+			for (uint32_t i = 0; i < (uint32_t)(sizeof(live_cbcrs) / sizeof(live_cbcrs[0])); i++) {
+				camcc_cbcr_disable_one(s2_camcc_va, live_cbcrs[i], false, true);
 			}
-			if (s3_gdsc_on) {
-				wr(s2_camcc_va + 0x1134cu, rd(s2_camcc_va + 0x1134cu) | 1u);
-				s3_gdsc_on = false;
+			for (uint32_t i = 0; i < (uint32_t)(sizeof(live_rcgs) / sizeof(live_rcgs[0])); i++) {
+				camcc_rcg_park_one(s2_camcc_va, live_rcgs[i], true);
 			}
 		}
+		/* Collapse shared top/PLL0/titan_top_gdsc/GCC ONLY if Spectra is not active */
+		hakios_camcc_quiesce_release_lockless(false);
 		__atomic_store_n(&s3_hw_active, 0u, __ATOMIC_RELEASE);
 		__atomic_store_n(&s3b_hw_active, 0u, __ATOMIC_RELEASE);
 		__atomic_store_n(&s3b2_hw_active, 0u, __ATOMIC_RELEASE);
@@ -9350,6 +9669,8 @@ sysctl_nx789j_cam_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	int n;
 	size_t len;
 
+	uint32_t camcc_top_r = 0u, camcc_sp_r = 0u;
+	hakios_camcc_get_refcounts(&camcc_top_r, &camcc_sp_r);
 	n = snprintf(buf, sizeof(buf),
 	    "dev=%s mode=%u state=%s cmddb=%u/16 pm8010m=%u smmu_smr=%u/%u smmu_cb=%u/%u "
 	    "gdsc=%u pll0=%u mclk_khz=%u s3_id=0x%02x s3_ok=%u s3_mclk=%u s3_bus=%u/%u "
@@ -9360,7 +9681,7 @@ sysctl_nx789j_cam_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	    "live=%u live_on=%u live_sensor=%u live_frames=%llu s1=%llu s2=%llu s3=%llu "
 	    "vcm_ok=%u vcm_pos=%u vcm_steps=%u af_cal=%u/%u/%u pd_en=%u pd_frames=%llu pd_err=%u eep=0x%x/0x%x "
 	    "live_err=%u live_rearm=%u live_ovf=%u live_wdog=%u dma_held=%u "
-	    "active=%u q=%u",
+	    "active=%u camcc=%u/%u q=%u",
 	    dev != NULL ? dev : "unknown", cam_probe_mode, st,
 	    s1_cmddb_found, s1_pm8010m_cnt,
 	    s1_smmu_free_smr, s1_smmu_total_smr, s1_smmu_free_cb, s1_smmu_total_cb,
@@ -9385,6 +9706,7 @@ sysctl_nx789j_cam_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	     __atomic_load_n(&s3b_hw_active, __ATOMIC_ACQUIRE) |
 	     __atomic_load_n(&s3b2_hw_active, __ATOMIC_ACQUIRE) |
 	     __atomic_load_n(&nx_live_hw_active, __ATOMIC_ACQUIRE)),
+	    camcc_top_r, camcc_sp_r,
 	    __atomic_load_n(&s2_quiesced, __ATOMIC_ACQUIRE));
 	len = (n < 0) ? 0 : ((size_t)n >= sizeof(buf) ? sizeof(buf) - 1 : (size_t)n);
 	return SYSCTL_OUT(req, buf, len + 1);

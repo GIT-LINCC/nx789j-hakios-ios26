@@ -9,8 +9,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define BIONIC_ELF_MAX_MODS      16
-#define BIONIC_ELF_MAX_SHIMS     512
+#define BIONIC_ELF_MAX_MODS      32
+#define BIONIC_ELF_MAX_SHIMS     768
 #define BIONIC_ELF_MAX_TRAPS     128
 
 enum bionic_shim_tier {

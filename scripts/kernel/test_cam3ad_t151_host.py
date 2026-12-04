@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Host ASan+UBSan unit test suite for Trial-151 cam3ad IPC, 64x48 14-bit AWBBG extraction,
-and OV50E40 stock AEC exposure quantization (30fps/20fps low-light + 60/120fps HFR lock)."""
+"""Host ASan+UBSan unit test suite for cam3ad IPC, N0 mc_tfe980 bit-exact AWBBG/AECBG/BHIST +
+4x17x13 FrontEndLSC extraction, OV50E40 stock AEC exposure quantization, V5073 cc14 2D CCM,
+and N1a libhwliqinterface2.so ABI / IEEE-754 binary128 (fp128) llroundl / trigger packer."""
 import os
 import subprocess
 import sys
@@ -9,6 +10,7 @@ from pathlib import Path
 
 TEST_C = r'''
 #include <assert.h>
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -17,6 +19,7 @@ TEST_C = r'''
 
 #include "cam3ad_client.h"
 #include "cam3ad/cam3ad_ccm.h"
+#include "cam3ad/cam3ad_hwliq.h"
 #include "camera_isp.h"
 
 static void
@@ -106,7 +109,8 @@ test_bhist_extraction_and_remap(void)
 	assert(raw && line0 && line1);
 
 	/* Left half: clean RGGB (R=264, G=464, B=314); Right half: saturated R=1020, G=500, B=500.
-	 * AWBBG excludes right half into sat_cnt, whereas BhistY MUST bin BOTH halves! */
+	 * AWBBG excludes right half into sat_cnt, whereas BhistY MUST bin BOTH halves using true
+	 * unstretched mc_tfe980 14-bit >> 4 (ZERO +6.67% 1023/959 stretch)! */
 	for (uint32_t x = 0; x < W; x += 2u) {
 		if (x < W / 2u) {
 			line0[x + 0u] = 264u; line0[x + 1u] = 464u;
@@ -127,16 +131,17 @@ test_bhist_extraction_and_remap(void)
 	cam3ad_extract_awbbg_bhist_raw10(raw, W, H, STRIDE, 0u, BL, grid_b, bhist);
 	assert(memcmp(grid_a, grid_b, sizeof(grid_a)) == 0);
 
-	/* Left: rn=213, gn=427, bn=267 -> (5*213+9*427+2*267+8)>>4 = 340
-	 * Right (saturated R=1020!): rn=1020, gn=465, bn=465 -> (5*1020+9*465+2*465+8)>>4 = 638 */
+	/* Unstretched 14-bit mc_tfe980 exact bins:
+	 *   Left:  r14=3200, g14=6400, b14=4000 -> y14=(5*3200+9*6400+2*4000+8)>>4 = 5100 -> bin = 5100>>4 = 318
+	 *   Right: r14=15296, g14=6976, b14=6976 -> y14=(5*15296+9*6976+2*6976+8)>>4 = 9576 -> bin = 9576>>4 = 598 */
 	const uint32_t half_quads = (CAM3AD_BG_CELLS / 2u) * 1024u;
-	assert(bhist[340] == half_quads);
-	assert(bhist[638] == half_quads);
+	assert(bhist[318] == half_quads);
+	assert(bhist[598] == half_quads);
 	uint64_t total = 0ULL;
 	for (uint32_t i = 0; i < CAM3AD_BHIST_BINS; i++) total += bhist[i];
 	assert(total == (uint64_t)CAM3AD_BG_CELLS * 1024ULL);
 
-	/* Full-white saturation (1023 across all channels) MUST land in top bin 1023! */
+	/* Full-white (1023 all channels, BL=64) with unity LSC: c14=15344 -> exact bin 959 (NO +6.67% stretch!) */
 	for (uint32_t x = 0; x < W; x++) { line0[x] = 1023u; line1[x] = 1023u; }
 	for (uint32_t y = 0; y < H; y += 2u) {
 		pack_raw10_row(raw + (size_t)y * STRIDE, line0, W);
@@ -144,6 +149,19 @@ test_bhist_extraction_and_remap(void)
 	}
 	cam3ad_extract_awbbg_bhist_raw10(raw, W, H, STRIDE, 0u, BL, grid_b, bhist);
 	assert(grid_b[0].valid_cnt == 0u && grid_b[0].sat_cnt == 1024u);
+	assert(bhist[959] == CAM3AD_BG_CELLS * 1024u);
+
+	/* With 1.07x FrontEndLSC (1096 Q10), 15344 * 1.07 = 16383 (clamped) -> exact top bin 1023! */
+	cam3ad_lsc_table_t lsc_boost;
+	for (uint32_t c = 0u; c < CAM3AD_LSC_CHANNELS; c++) {
+		for (uint32_t ly = 0u; ly < CAM3AD_LSC_GRID_H; ly++) {
+			for (uint32_t lx = 0u; lx < CAM3AD_LSC_GRID_W; lx++) {
+				lsc_boost.gain[c][ly][lx] = 1096u;
+			}
+		}
+	}
+	lsc_boost.valid = true;
+	cam3ad_extract_awbbg_bhist_lsc_raw10(raw, W, H, STRIDE, 0u, BL, &lsc_boost, NULL, NULL, bhist);
 	assert(bhist[1023] == CAM3AD_BG_CELLS * 1024u);
 
 	/* All-black (<= BL) MUST clamp cleanly to bin 0 without underflow */
@@ -187,7 +205,361 @@ test_bhist_extraction_and_remap(void)
 	free(line1);
 	free(line0);
 	free(raw);
-	printf("  [PASS] cam3ad_extract_awbbg_bhist_raw10 + cam3ad_remap_bhist_y (sat-bins/Y-weights/total_scale)\n");
+	printf("  [PASS] cam3ad_extract_awbbg_bhist_raw10 + cam3ad_remap_bhist_y (unstretched mc_tfe980 14b>>4)\n");
+}
+
+static void
+test_mc_tfe980_n0_lsc_and_dual_threshold(void)
+{
+	/* 1. Test OV50E40 4x17x13 EEPROM LSC parser (shading orientation, gain orientation, invalid cases) */
+	uint8_t eep[CAM3AD_OV50E40_LSC_MIN_BYTES];
+	memset(eep, 0, sizeof(eep));
+	eep[CAM3AD_OV50E40_LSC_FLAG_OFF] = 0x01u;
+
+	/* Synthetic Stock OV50E40 gain-orientation EEPROM (BE u16: center=1044 Q10 matching SPG3_P5, corner=3072 = 3.0x) */
+	for (uint32_t ly = 0u; ly < CAM3AD_LSC_GRID_H; ly++) {
+		double dy = ((double)ly - 6.0) / 6.0;
+		for (uint32_t lx = 0u; lx < CAM3AD_LSC_GRID_W; lx++) {
+			double dx = ((double)lx - 8.0) / 8.0;
+			double r2 = dx * dx + dy * dy; /* 0 at center, 2 at corners */
+			uint16_t g = (uint16_t)(1044.0 + 1014.0 * r2 + 0.5); /* 1044 center, 3072 corners */
+			uint8_t *mp = eep + CAM3AD_OV50E40_LSC_DATA_OFF + (ly * CAM3AD_LSC_GRID_W + lx) * 8u;
+			for (uint32_t c = 0u; c < 4u; c++) {
+				mp[c * 2u + 0u] = (uint8_t)(g >> 8);
+				mp[c * 2u + 1u] = (uint8_t)(g & 0xffu);
+			}
+		}
+	}
+	uint32_t csum = 0u;
+	for (uint32_t i = 0u; i < CAM3AD_OV50E40_LSC_DATA_LEN; i++) {
+		csum += eep[CAM3AD_OV50E40_LSC_DATA_OFF + i];
+	}
+	eep[CAM3AD_OV50E40_LSC_CKSUM_OFF] = (uint8_t)(csum & 0xffu);
+
+	cam3ad_lsc_table_t lsc;
+	assert(cam3ad_lsc_parse_ov50e40_eeprom(eep, sizeof(eep), &lsc));
+	assert(lsc.valid);
+	assert(lsc.gain[0][6][8] == 1044u);
+	assert(lsc.gain[0][0][0] == 3072u);
+	assert(lsc.gain[3][12][16] == 3072u);
+
+	/* Shading-orientation EEPROM (center=1000, corner=333 -> inverted gain 3.0x = 3075 Q10) */
+	uint8_t eep_sh[CAM3AD_OV50E40_LSC_MIN_BYTES];
+	memset(eep_sh, 0, sizeof(eep_sh));
+	eep_sh[CAM3AD_OV50E40_LSC_FLAG_OFF] = 0x01u;
+	for (uint32_t ly = 0u; ly < CAM3AD_LSC_GRID_H; ly++) {
+		double dy = ((double)ly - 6.0) / 6.0;
+		for (uint32_t lx = 0u; lx < CAM3AD_LSC_GRID_W; lx++) {
+			double dx = ((double)lx - 8.0) / 8.0;
+			double r2 = dx * dx + dy * dy;
+			uint16_t v = (uint16_t)(1000.0 / (1.0 + r2) + 0.5); /* 1000 center, 333 corners */
+			uint8_t *mp = eep_sh + CAM3AD_OV50E40_LSC_DATA_OFF + (ly * CAM3AD_LSC_GRID_W + lx) * 8u;
+			for (uint32_t c = 0u; c < 4u; c++) {
+				mp[c * 2u + 0u] = (uint8_t)(v >> 8);
+				mp[c * 2u + 1u] = (uint8_t)(v & 0xffu);
+			}
+		}
+	}
+	csum = 0u;
+	for (uint32_t i = 0u; i < CAM3AD_OV50E40_LSC_DATA_LEN; i++) csum += eep_sh[CAM3AD_OV50E40_LSC_DATA_OFF + i];
+	eep_sh[CAM3AD_OV50E40_LSC_CKSUM_OFF] = (uint8_t)(csum & 0xffu);
+
+	cam3ad_lsc_table_t lsc_sh;
+	assert(cam3ad_lsc_parse_ov50e40_eeprom(eep_sh, sizeof(eep_sh), &lsc_sh));
+	assert(lsc_sh.gain[0][6][8] == 1024u);
+	assert(lsc_sh.gain[0][0][0] >= 3060u && lsc_sh.gain[0][0][0] <= 3090u);
+
+	/* Corrupt flag / checksum / truncated / NULL rejected cleanly */
+	cam3ad_lsc_table_t bad;
+	assert(!cam3ad_lsc_parse_ov50e40_eeprom(NULL, sizeof(eep), &bad));
+	assert(!cam3ad_lsc_parse_ov50e40_eeprom(eep, CAM3AD_OV50E40_LSC_MIN_BYTES - 1u, &bad));
+	eep[CAM3AD_OV50E40_LSC_CKSUM_OFF] ^= 0x55u;
+	assert(!cam3ad_lsc_parse_ov50e40_eeprom(eep, sizeof(eep), &bad));
+	eep[CAM3AD_OV50E40_LSC_CKSUM_OFF] ^= 0x55u;
+	eep[CAM3AD_OV50E40_LSC_FLAG_OFF] = 0x00u;
+	assert(!cam3ad_lsc_parse_ov50e40_eeprom(eep, sizeof(eep), &bad));
+	eep[CAM3AD_OV50E40_LSC_FLAG_OFF] = 0x01u;
+
+	/* 2. Monitor + dark desk scene verifying AWB_BG (15423) vs AEC_BG (15999) strict separation!
+	 *    Center monitor patch: raw=1023 -> post-BLC=15344 -> post-center-LSC(1.037x)=15913:
+	 *      - AWB_BG (CH_GainThr=15423): EXCLUDED (valid_cnt=0, sat_cnt=1024)
+	 *      - AEC_BG (CGTh=15999):       INCLUDED (valid_cnt=1024, sat_cnt=0) -> ZERO -4.12 EV collapse!
+	 *    Surrounding dark desk: raw=110 -> post-BLC=736, corner LSC boosts ~3.0x -> ~2200! */
+	const uint32_t W = 4096u, H = 3072u, STRIDE = 5120u, BL = 64u;
+	uint8_t *raw = calloc((size_t)H * STRIDE, 1);
+	uint16_t *line0 = malloc(W * sizeof(uint16_t));
+	uint16_t *line1 = malloc(W * sizeof(uint16_t));
+	assert(raw && line0 && line1);
+
+	/* Center 8x6 BG cells (cx 28..35, cy 21..26 -> near optical center where LSC=1.037x..1.05x) = bright monitor raw=1023 */
+	const uint32_t mx0 = 28u * 64u, mx1 = 36u * 64u;
+	const uint32_t my0 = 21u * 64u, my1 = 27u * 64u;
+	for (uint32_t y = 0u; y < H; y += 2u) {
+		bool in_my = (y >= my0 && y < my1);
+		for (uint32_t x = 0u; x < W; x++) {
+			uint16_t v = (in_my && x >= mx0 && x < mx1) ? 1023u : 110u;
+			line0[x] = v;
+			line1[x] = v;
+		}
+		pack_raw10_row(raw + (size_t)y * STRIDE, line0, W);
+		pack_raw10_row(raw + (size_t)(y + 1u) * STRIDE, line1, W);
+	}
+
+	cam3ad_bg_cell_t awb_g[CAM3AD_BG_CELLS];
+	cam3ad_bg_cell_t aec_g[CAM3AD_BG_CELLS];
+	uint32_t bhist[CAM3AD_BHIST_BINS];
+	cam3ad_extract_awbbg_bhist_lsc_raw10(raw, W, H, STRIDE, 0u, BL, &lsc, awb_g, aec_g, bhist);
+
+	/* Center monitor cell (cy=24, cx=32): LSC ~ 1044..1055/1024 -> c14 ~ 15644..15808 (strictly in [15423..15999)!) */
+	const cam3ad_bg_cell_t *awb_ctr = &awb_g[24u * 64u + 32u];
+	const cam3ad_bg_cell_t *aec_ctr = &aec_g[24u * 64u + 32u];
+	assert(awb_ctr->valid_cnt == 0u && awb_ctr->sat_cnt == 1024u);
+	assert(aec_ctr->valid_cnt == 1024u && aec_ctr->sat_cnt == 0u);
+	double aec_ctr_mean = (double)aec_ctr->gr_sum / (double)aec_ctr->valid_cnt;
+	assert(aec_ctr_mean >= 15600.0 && aec_ctr_mean <= 15900.0);
+
+	/* Corner dark desk cell (cy=0, cx=0): raw=110 -> blc=736, LSC corner ~ 2.95x -> ~2170 vs center ~763 */
+	const cam3ad_bg_cell_t *corner = &aec_g[0];
+	const cam3ad_bg_cell_t *near_ctr_desk = &aec_g[24u * 64u + 26u];
+	double corner_mean = (double)corner->gr_sum / (double)corner->valid_cnt;
+	double desk_ctr_mean = (double)near_ctr_desk->gr_sum / (double)near_ctr_desk->valid_cnt;
+	assert(corner_mean > desk_ctr_mean * 2.5);
+
+	/* Compare full-frame AEC_BG + BhistY mean luminance against exact continuous mc_tfe980 float reference (<0.1%) */
+	double ref_aec_sum = 0.0, ref_bhist_sum = 0.0;
+	uint64_t ref_quads = 0ULL, ref_aec_valid = 0ULL;
+	for (uint32_t y = 0u; y < H; y += 4u) {
+		double fy = (double)y * 12.0 / (double)(H - 1u);
+		uint32_t iy0 = (uint32_t)fy; if (iy0 >= 12u) iy0 = 11u;
+		double wy = fy - (double)iy0;
+		bool in_my = (y >= my0 && y < my1);
+		for (uint32_t x = 0u; x < W; x += 2u) {
+			double fx = (double)x * 16.0 / (double)(W - 1u);
+			uint32_t ix0 = (uint32_t)fx; if (ix0 >= 16u) ix0 = 15u;
+			double wx = fx - (double)ix0;
+			double g00 = lsc.gain[0][iy0][ix0], g10 = lsc.gain[0][iy0][ix0 + 1u];
+			double g01 = lsc.gain[0][iy0 + 1u][ix0], g11 = lsc.gain[0][iy0 + 1u][ix0 + 1u];
+			double g = ((g00 * (1.0 - wx) + g10 * wx) * (1.0 - wy) +
+			            (g01 * (1.0 - wx) + g11 * wx) * wy) / 1024.0;
+			double raw_v = (in_my && x >= mx0 && x < mx1) ? 1023.0 : 110.0;
+			double c14 = floor((raw_v - (double)BL) * 16.0 * g + 0.5);
+			if (c14 > 16383.0) c14 = 16383.0;
+			ref_bhist_sum += floor(c14 / 16.0);
+			if (c14 < 15999.0) {
+				ref_aec_sum += c14;
+				ref_aec_valid++;
+			}
+			ref_quads++;
+		}
+	}
+	uint64_t ext_aec_sum = 0ULL, ext_aec_cnt = 0ULL;
+	for (uint32_t i = 0u; i < CAM3AD_BG_CELLS; i++) {
+		ext_aec_sum += aec_g[i].gr_sum;
+		ext_aec_cnt += aec_g[i].valid_cnt;
+	}
+	double ext_aec_mean = (double)ext_aec_sum / (double)ext_aec_cnt;
+	double ref_aec_mean = ref_aec_sum / (double)ref_aec_valid;
+	double aec_rel_err = fabs(ext_aec_mean - ref_aec_mean) / ref_aec_mean;
+	assert(aec_rel_err < 0.001); /* < 0.1% vs mc_tfe980 float reference! */
+
+	double ext_bhist_sum = 0.0;
+	uint64_t ext_bhist_cnt = 0ULL;
+	for (uint32_t b = 0u; b < CAM3AD_BHIST_BINS; b++) {
+		ext_bhist_sum += (double)b * (double)bhist[b];
+		ext_bhist_cnt += bhist[b];
+	}
+	double ext_bhist_mean = ext_bhist_sum / (double)ext_bhist_cnt;
+	double ref_bhist_mean = ref_bhist_sum / (double)ref_quads;
+	double bhist_rel_err = fabs(ext_bhist_mean - ref_bhist_mean) / ref_bhist_mean;
+	assert(bhist_rel_err < 0.001); /* < 0.1% vs mc_tfe980 float reference! */
+
+	free(line1);
+	free(line0);
+	free(raw);
+	printf("  [PASS] N0 mc_tfe980 (OV50E40 4x17x13 LSC + AWB 15423 vs AEC 15999 split, err aec=%.4f%% bhist=%.4f%%)\n",
+	    aec_rel_err * 100.0, bhist_rel_err * 100.0);
+}
+
+static void
+double_to_fp128(double d, uint64_t *lo_out, uint64_t *hi_out)
+{
+	uint64_t bits = 0ULL;
+	memcpy(&bits, &d, 8);
+	uint64_t sign = (bits >> 63) & 1ULL;
+	uint32_t exp = (uint32_t)((bits >> 52) & 0x7ffULL);
+	uint64_t frac = bits & 0x000fffffffffffffULL;
+
+	if (exp == 0u) {
+		*lo_out = 0ULL;
+		*hi_out = sign << 63;
+		return;
+	}
+	if (exp == 0x7ffu) {
+		*lo_out = 0ULL;
+		*hi_out = (sign << 63) | (0x7fffULL << 48) | (frac ? (1ULL << 47) : 0ULL);
+		return;
+	}
+	uint64_t qexp = (uint64_t)(exp - 1023u + 16383u);
+	/* 52-bit double frac -> top 48 bits go into hi[47:0], low 4 bits go into lo[63:60] */
+	*hi_out = (sign << 63) | (qexp << 48) | (frac >> 4);
+	*lo_out = (frac & 0xfULL) << 60;
+}
+
+static void
+test_hwliq_abi_fp128_and_triggers(void)
+{
+	assert(cam3ad_hwliq_verify_abi_layout());
+
+	/* Exact IEEE-754 binary128 (fp128) llroundl verification across rounding & shift boundaries */
+	static const struct { double in; long long expect; } fp_cases[] = {
+		{  0.0,            0LL },
+		{ -0.0,            0LL },
+		{  0.4999999,      0LL },
+		{ -0.4999999,      0LL },
+		{  0.5,            1LL },
+		{ -0.5,           -1LL },
+		{  0.5000001,      1LL },
+		{ -0.5000001,     -1LL },
+		{  1.5,            2LL },
+		{ -1.5,           -2LL },
+		{  2.5,            3LL },
+		{ -2.5,           -3LL },
+		{  12345.49,   12345LL },
+		{  12345.5,    12346LL },
+		{ -12345.5,   -12346LL },
+		{  1000000000.5,  1000000001LL },
+		{ -1000000000.5, -1000000001LL },
+		/* Exact exp==48 (k==64, s==0 boundary) and exp==50 (k==62 < 64 branch) */
+		{  281474976710656.0,  281474976710656LL }, /* 2^48 */
+		{ -281474976710656.0, -281474976710656LL },
+		{  1125899906842624.0,  1125899906842624LL }, /* 2^50 */
+		{ -1125899906842624.0, -1125899906842624LL },
+	};
+	for (size_t i = 0; i < sizeof(fp_cases) / sizeof(fp_cases[0]); i++) {
+		uint64_t lo = 0ULL, hi = 0ULL;
+		double_to_fp128(fp_cases[i].in, &lo, &hi);
+		long long got = cam3ad_fp128_llround(lo, hi);
+		assert(got == fp_cases[i].expect);
+	}
+
+	/* Direct binary128 bit-level test for 2^48 + 0.5 (tests exact k==64, s==0, m_lo bit 63 == 1!) */
+	uint64_t hi_48 = ((uint64_t)(16383 + 48) << 48);
+	uint64_t lo_half = (1ULL << 63);
+	assert(cam3ad_fp128_llround(lo_half, hi_48) == ((1LL << 48) + 1LL));
+	assert(cam3ad_fp128_llround(lo_half, hi_48 | (1ULL << 63)) == -((1LL << 48) + 1LL));
+
+	/* Direct binary128 bit-level test for 2^50 + 0.5 (tests k==62 < 64, m_lo bit 61 == 1!) */
+	uint64_t hi_50 = ((uint64_t)(16383 + 50) << 48);
+	uint64_t lo_50_half = (1ULL << 61);
+	assert(cam3ad_fp128_llround(lo_50_half, hi_50) == ((1LL << 50) + 1LL));
+	assert(cam3ad_fp128_llround(lo_50_half, hi_50 | (1ULL << 63)) == -((1LL << 50) + 1LL));
+
+	/* Subnormal, NaN, +/-Inf, overflow */
+	assert(cam3ad_fp128_llround(1ULL, 0ULL) == 0LL); /* subnormal */
+	assert(cam3ad_fp128_llround(0ULL, (0x7fffULL << 48) | 1ULL) == 0LL); /* NaN */
+	assert(cam3ad_fp128_llround(0ULL, (0x7fffULL << 48)) == LLONG_MAX); /* +Inf */
+	assert(cam3ad_fp128_llround(0ULL, (1ULL << 63) | (0x7fffULL << 48)) == LLONG_MIN); /* -Inf */
+	assert(cam3ad_fp128_llround(0ULL, ((uint64_t)(16383 + 80) << 48)) == LLONG_MAX);
+	assert(cam3ad_fp128_llround(0ULL, (1ULL << 63) | ((uint64_t)(16383 + 80) << 48)) == LLONG_MIN);
+
+	/* Trigger packer tests (indoor, flash, NaN fallback) */
+	float master[CAM3AD_HWLIQ_NUM_TRIGGERS];
+	uint64_t mask[2];
+	cam3ad_hwliq_eval_in_t tin = {
+		.lux_index = 347.1f, .gain = 4.5f, .drc_gain = 1.25f, .cct = 5000.0f,
+		.led_sensitivity = 0.0f, .total_scale_ratio = 1.0f, .led_idx = 0u,
+		.img_w = 4096u, .img_h = 3072u, .flash_on = false,
+	};
+	cam3ad_hwliq_pack_triggers(&tin, master, mask);
+	assert(fabsf(master[CAM3AD_TRIG_LUX_IDX] - 347.1f) < 1e-4f);
+	assert(fabsf(master[CAM3AD_TRIG_GAIN] - 4.5f) < 1e-4f);
+	assert(fabsf(master[CAM3AD_TRIG_EFFECTIVE_GAIN] - 4.5f) < 1e-4f);
+	assert(fabsf(master[CAM3AD_TRIG_DRC_GAIN] - 1.25f) < 1e-4f);
+	assert(fabsf(master[CAM3AD_TRIG_CCT] - 5000.0f) < 1e-4f);
+	assert(fabsf(master[CAM3AD_TRIG_LED_IDX]) < 1e-6f);
+	assert((mask[0] & (1ULL << CAM3AD_TRIG_LUX_IDX)) != 0ULL);
+	assert((mask[0] & (1ULL << CAM3AD_TRIG_CCT)) != 0ULL);
+
+	tin.flash_on = true;
+	tin.led_idx = 1u;
+	tin.led_sensitivity = 2.0f;
+	cam3ad_hwliq_pack_triggers(&tin, master, mask);
+	assert(fabsf(master[CAM3AD_TRIG_LED_IDX] - 1.0f) < 1e-5f);
+	assert(fabsf(master[CAM3AD_TRIG_LED_SENSITIVITY] - 2.0f) < 1e-5f);
+
+	tin.lux_index = NAN; tin.gain = NAN; tin.drc_gain = -5.0f; tin.cct = NAN;
+	cam3ad_hwliq_pack_triggers(&tin, master, mask);
+	assert(isfinite(master[CAM3AD_TRIG_LUX_IDX]) && fabsf(master[CAM3AD_TRIG_LUX_IDX] - 250.0f) < 1e-4f);
+	assert(isfinite(master[CAM3AD_TRIG_GAIN]) && fabsf(master[CAM3AD_TRIG_GAIN] - 1.0f) < 1e-4f);
+	assert(isfinite(master[CAM3AD_TRIG_DRC_GAIN]) && fabsf(master[CAM3AD_TRIG_DRC_GAIN] - 1.0f) < 1e-4f);
+	assert(isfinite(master[CAM3AD_TRIG_CCT]) && fabsf(master[CAM3AD_TRIG_CCT] - 5000.0f) < 1e-4f);
+
+	/* Binary-verified 7-module pAuxBuf / InterpAuxDesc / buffer sizing coverage (fixes #151 far=0x30) */
+	static const struct {
+		uint32_t slot;
+		int      mod_id;
+		uint32_t in_sz;
+		uint32_t out_sz;
+		uint32_t chrom_off;
+		uint32_t aux_off;
+		uint32_t stride;
+		bool     out_in_in;
+	} exp_mods[CAM3AD_HWLIQ_SLOT_COUNT] = {
+		{ CAM3AD_HWLIQ_SLOT_CC141,    CAM3AD_IQ2_MOD_CC141,    0x1b0u, 0x0e8u, 0x008u, 0x068u, 0x0104u, false },
+		{ CAM3AD_HWLIQ_SLOT_CC131,    CAM3AD_IQ2_MOD_CC131,    0x068u, 0x01cu, 0x008u, 0x048u, 0x0030u, false },
+		{ CAM3AD_HWLIQ_SLOT_SWTMC201, CAM3AD_IQ2_MOD_SWTMC201, 0x078u, 0x1800u,0x000u, 0x060u, 0x017cu, true  },
+		{ CAM3AD_HWLIQ_SLOT_LTM203,   CAM3AD_IQ2_MOD_LTM203,   0x6d8u, 0x3d20u,0x418u, 0x6c0u, 0x042cu, false },
+		{ CAM3AD_HWLIQ_SLOT_GTM133,   CAM3AD_IQ2_MOD_GTM133,   0x070u, 0x0d0cu,0x008u, 0x060u, 0x0418u, false },
+		{ CAM3AD_HWLIQ_SLOT_ANR142,   CAM3AD_IQ2_MOD_ANR142,   0x1f8u, 0x0010u,0x008u, 0x1e8u, 0x2164u, false },
+		{ CAM3AD_HWLIQ_SLOT_ASF352,   CAM3AD_IQ2_MOD_ASF352,   0x0b8u, 0x1410u,0x008u, 0x0a8u, 0x0abcu, false },
+	};
+	for (uint32_t i = 0u; i < CAM3AD_HWLIQ_SLOT_COUNT; i++) {
+		cam3ad_hwliq_slot_layout_t lay;
+		assert(cam3ad_hwliq_get_slot_layout(i, &lay));
+		assert(lay.slot_idx == (int)exp_mods[i].slot);
+		assert(lay.mod_id == exp_mods[i].mod_id);
+		assert(lay.in_size == exp_mods[i].in_sz);
+		assert(lay.out_size == exp_mods[i].out_sz);
+		assert(lay.chromatix_off == exp_mods[i].chrom_off);
+		assert(lay.aux_off == exp_mods[i].aux_off);
+		assert(lay.interp_stride == exp_mods[i].stride);
+		assert(lay.out_in_input == exp_mods[i].out_in_in);
+
+		cam3ad_iq2_query_out_t q = {
+			.scratchSize = 5u * lay.interp_stride,
+			.numLevels   = 24u, /* numAuxNodes */
+			.numTriggers = 4u,  /* numInterpLevels */
+			.auxSize     = 24u * 0x48u,
+			.trigMask    = { 0ULL, 0ULL },
+		};
+		uint32_t aux_bytes = cam3ad_hwliq_calc_aux_bytes(&q, 0u);
+		uint32_t itp_bytes = cam3ad_hwliq_calc_interp_bytes(i, &q, 0u);
+		assert(aux_bytes >= 24u * 0x48u && (aux_bytes & 15u) == 0u);
+		assert(itp_bytes >= 6u * lay.interp_stride && (itp_bytes & 15u) == 0u);
+
+		uint8_t *in_b = calloc(1, lay.in_size);
+		uint8_t *aux_b = calloc(1, aux_bytes);
+		assert(in_b != NULL && aux_b != NULL);
+		assert(cam3ad_hwliq_fill_aux_desc(i, in_b, lay.in_size, aux_b, &q));
+		uintptr_t got_ptr = 0;
+		uint32_t got_nodes = 0u, got_lvls = 0u;
+		memcpy(&got_ptr,   in_b + lay.aux_off + 0x00u, sizeof(got_ptr));
+		memcpy(&got_nodes, in_b + lay.aux_off + 0x08u, 4);
+		memcpy(&got_lvls,  in_b + lay.aux_off + 0x0cu, 4);
+		assert(got_ptr == (uintptr_t)aux_b);
+		assert(got_nodes == 24u && got_lvls == 4u);
+
+		/* Negative bounds / NULL guards */
+		assert(!cam3ad_hwliq_fill_aux_desc(i, in_b, lay.aux_off + 15u, aux_b, &q));
+		assert(!cam3ad_hwliq_fill_aux_desc(i, in_b, lay.in_size, NULL, &q));
+		free(aux_b);
+		free(in_b);
+	}
+	cam3ad_hwliq_slot_layout_t dummy_lay;
+	assert(!cam3ad_hwliq_get_slot_layout(CAM3AD_HWLIQ_SLOT_COUNT, &dummy_lay));
+	assert(!cam3ad_hwliq_fill_aux_desc(CAM3AD_HWLIQ_SLOT_COUNT, (uint8_t *)&dummy_lay, sizeof(dummy_lay), &dummy_lay, NULL));
+
+	printf("  [PASS] N1a cam3ad_hwliq (ABI + 7-mod pAuxBuf/interp layouts + fp128 llroundl + 104-slot triggers)\n");
 }
 
 static void
@@ -381,13 +753,15 @@ test_cc14_tuned_parser_and_eval(const char *tuned_path)
 int
 main(int argc, char **argv)
 {
-	printf("=== Host ASan+UBSan Suite: cam3ad IPC, 3A Client & Stock 2D cc14 CCM (t152) ===\n");
+	printf("=== Host ASan+UBSan Suite: cam3ad N0 mc_tfe980 Stats + N1a HWLIQ + 3A Client ===\n");
 	assert(sizeof(cam3ad_bg_cell_t) == 20u);
 	assert(sizeof(cam3ad_msg_hdr_t) == 16u);
 	test_awbbg_rggb_and_saturation();
 	test_bhist_extraction_and_remap();
+	test_mc_tfe980_n0_lsc_and_dual_threshold();
 	test_bhist_slot_abi_and_drc_direct();
 	test_exposure_quantization();
+	test_hwliq_abi_fp128_and_triggers();
 	test_cc14_tuned_parser_and_eval(argc >= 2 ? argv[1] : "");
 	printf("TEST_CAM3AD_T151_HOST_PASS\n");
 	return 0;
@@ -413,6 +787,7 @@ def main() -> int:
         src.write_text(TEST_C, encoding="utf-8")
         cmd = [
             cc, "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+            "-DCAM3AD_HWLIQ_HOST_TEST",
             "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
             f"-I{td}",
             f"-I{repo / 'patches/xnu-12377/added/bsd/sys'}",
@@ -420,6 +795,7 @@ def main() -> int:
             str(src),
             str(repo / "userland/cam3ad_client.c"),
             str(repo / "userland/cam3ad/cam3ad_ccm.c"),
+            str(repo / "userland/cam3ad/cam3ad_hwliq.c"),
             str(repo / "userland/camera_isp.c"),
             "-lm",
             "-o", str(exe),

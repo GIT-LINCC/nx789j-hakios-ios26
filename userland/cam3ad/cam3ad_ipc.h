@@ -16,6 +16,8 @@
 #define CAM3AD_SOCK_PATH        "/private/var/tmp/cam3ad.sock"
 #define CAM3AD_PD_SHM_PATH      "/private/var/tmp/cam3ad_pd.shm"
 #define CAM3AD_PD_SHM_BYTES     (4u * 1024u * 1024u) /* >= 4096*768*5/4 = 3,932,160 B */
+#define CAM3AD_SWREG_SHM_PATH   "/private/var/tmp/cam3ad_swreg.shm"
+#define CAM3AD_SWREG_SHM_BYTES  (4u * 1024u * 1024u) /* >= 5 * 1024*768 = 3,932,160 B (DS4 5F) */
 #define CAM3AD_DEFAULT_LIB_DIR  "/private/var/hakios/cam3a"
 #define CAM3AD_FALLBACK_LIB_DIR "/private/var/tmp/cam3a"
 
@@ -31,6 +33,14 @@
 #define CAM3AD_OP_RESET         2u
 #define CAM3AD_OP_STEP_3A       3u
 #define CAM3AD_OP_STEP_PD       4u
+#define CAM3AD_OP_SWREG         5u
+#define CAM3AD_OP_EVAL_ISP      6u
+
+#define CAM3AD_EVAL_ISP_F_FLASH_ON   (1u << 0)
+#define CAM3AD_EVAL_ISP_F_MFNR       (1u << 1)
+
+#define CAM3AD_SWREG_IPC_MAX_FRAMES  8u
+#define CAM3AD_SWREG_F_SELECT_ANCHOR (1u << 0)
 
 #define CAM3AD_F_RUN_AEC        (1u << 0)
 #define CAM3AD_F_RUN_AWB        (1u << 1)
@@ -238,5 +248,102 @@ typedef struct {
 	float    defocus_dac;  /* signed DW9784 physical DAC delta (+ = macro, - = inf) */
 	uint32_t proc_us;
 } cam3ad_step_pd_resp_t;
+
+/* ---- N2 Multi-Frame Stock libswregistrationalgo.so Alignment IPC (CAM3AD_OP_SWREG) ---- */
+typedef struct {
+	uint64_t frame_id;
+	uint32_t num_frames;           /* 2..CAM3AD_SWREG_IPC_MAX_FRAMES (typical 5) */
+	uint32_t reg_width;            /* input luma width in CAM3AD_SWREG_SHM_PATH (e.g., 1024 DS4) */
+	uint32_t reg_height;           /* input luma height (e.g., 768 DS4) */
+	uint32_t reg_stride;           /* bytes per row (>= reg_width) */
+	uint32_t full_width;           /* full-res target width for ICA1 rescaling (e.g., 4096) */
+	uint32_t full_height;          /* full-res target height (e.g., 3072) */
+	uint32_t bit_depth;            /* 8 for 8-bit luma, 10..16 for 16-bit */
+	uint32_t is_16bit;             /* 0 = 8-bit, 1 = 16-bit */
+	uint32_t flags;                /* CAM3AD_SWREG_F_* */
+	float    max_corner_disp_frac; /* 0.0f -> default 0.06f */
+	float    max_persp_dev;        /* 0.0f -> default 0.25f */
+	uint32_t total_shm_bytes;      /* exact bytes written to swreg shm (<= CAM3AD_SWREG_SHM_BYTES) */
+	uint32_t reserved[2];
+} cam3ad_swreg_req_t;
+
+typedef struct {
+	uint32_t accepted;             /* 1 = accepted for Titan 980 MFNR blend, 0 = rejected */
+	uint32_t reject_flags;         /* CAM3AD_SWREG_REJ_* bitmask */
+	int32_t  confidence;           /* raw stock register_mf confidence (0 or 256) */
+	float    sharpness_score;
+	float    max_corner_disp_px;
+	float    det_2x2;
+	float    persp_dev;
+	uint32_t pad0;
+	float    h_full[9];            /* centered full-res 3x3 homography (H[8] = 1.0f; identity if rejected) */
+	uint32_t ica1_hw[9];           /* encoded Titan 980 IPE680 ICA1 24-bit float24 hardware words */
+} cam3ad_swreg_frame_wire_t;
+
+typedef struct {
+	int32_t  status;               /* 0 = ok, <0 = unavailable / error */
+	uint32_t num_frames;
+	uint32_t anchor_index;
+	uint32_t accepted_count;
+	uint32_t rejected_count;
+	uint32_t proc_us;
+	cam3ad_swreg_frame_wire_t frames[CAM3AD_SWREG_IPC_MAX_FRAMES];
+} cam3ad_swreg_resp_t;
+
+_Static_assert(sizeof(cam3ad_swreg_req_t) == 64u, "cam3ad_swreg_req_t must be 64 bytes");
+_Static_assert(sizeof(cam3ad_swreg_frame_wire_t) == 104u, "cam3ad_swreg_frame_wire_t must be 104 bytes");
+_Static_assert(sizeof(cam3ad_swreg_resp_t) == 24u + 8u * 104u, "cam3ad_swreg_resp_t wire size");
+
+/* ---- N3a-1 Live Stock libhwliqinterface2.so Per-Shot ISP Eval IPC (CAM3AD_OP_EVAL_ISP) ---- */
+typedef struct {
+	uint64_t frame_id;
+	float    lux_index;         /* <= 0 -> use cam3ad live AECXCore last_lux */
+	float    gain;              /* <= 0 -> use cam3ad live AECXCore last_aec_gain */
+	float    drc_gain;          /* < 1.0 -> use cam3ad live AECXCore last_adrc */
+	float    cct;               /* < 1500 -> use cam3ad live AWB last_cct */
+	float    led_sensitivity;
+	float    total_scale_ratio;
+	uint32_t led_idx;
+	uint32_t img_w;
+	uint32_t img_h;
+	uint32_t flags;             /* CAM3AD_EVAL_ISP_F_* */
+	uint32_t reserved[4];
+} cam3ad_eval_isp_req_t;
+
+typedef struct {
+	int32_t  status;                 /* 0 = ok, <0 = unavailable / disabled / error */
+	uint32_t ok_mask;                /* bit i => HWLIQ slot i succeeded (0=cc141..6=asf352) */
+	uint32_t proc_us;
+	uint32_t cc141_ok;
+	uint32_t ltm203_luts_valid;      /* 1 = all 4 LTM203 DMI LUTs non-degenerate & slope-verified */
+	uint32_t gtm133_lut_valid;       /* 1 = GTM133 256B DMI LUT populated */
+	float    used_lux_index;
+	float    used_gain;
+	float    used_drc_gain;
+	float    used_cct;
+	float    cc141_ccm[9];           /* live Stock libhwliqinterface2.so 3x3 CCM */
+	float    cc141_offset[3];
+	int16_t  cc141_hw_en;
+	int16_t  cc141_qfactor;
+	int16_t  cc141_hw_c[9];
+	int16_t  pad0;
+	/* Live Stock Titan 980 OFE LTM203 hardware DMI payloads (verified libhwliqinterface2.so @0x24dc50..0x24deb8) */
+	uint8_t  ltm_mcurve_256[256];    /* 0x03004508 (ltm203_luts[3], 64 x u32) */
+	uint8_t  ltm_mscale_512[512];    /* 0x04004508 (ltm203_luts[4], 64 x u64, 17-bit slope) */
+	uint8_t  ltm_scurve_64[64];      /* 0x06004508 (ltm203_luts[5], 16 x u32) */
+	uint8_t  ltm_sscale_64[64];      /* 0x07004508 (ltm203_luts[6], 16 x u32) */
+	/* Live Stock Titan 980 OFE GTM133 hardware DMI payload (verified libcamxofehwl.so @0x601ec..0x60264) */
+	uint8_t  gtm_lut_256[256];       /* 0x0100d008 (gtm133 out+0x1c, 64 x u32) */
+	/* Live Stock IQ telemetry */
+	uint32_t swtmc201_nonzero_words;
+	uint32_t ltm203_nonzero_words;
+	uint32_t gtm133_nonzero_words;
+	uint32_t anr142_nonzero_words;
+	uint32_t asf352_nonzero_words;
+	uint32_t reserved[3];
+} cam3ad_eval_isp_resp_t;
+
+_Static_assert(sizeof(cam3ad_eval_isp_req_t) == 64u, "cam3ad_eval_isp_req_t must be 64 bytes");
+_Static_assert(sizeof(cam3ad_eval_isp_resp_t) == 1296u, "cam3ad_eval_isp_resp_t must be 1296 bytes");
 
 #endif /* CAM3AD_IPC_H */
