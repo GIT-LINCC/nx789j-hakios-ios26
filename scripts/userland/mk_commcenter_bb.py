@@ -88,10 +88,16 @@ CARRIER_BUNDLE_UTILS_INSTALL_NAME = "/usr/lib/CarrierBundleUtilities.dylib"
 CARRIER_BUNDLE_UTILS_MERGE_SYM = (
     "__Z28dictAfterMergingPlistsAtPathRKNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEERKNS_6vectorIS5_NS3_IS5_EEEE"
 )
+CARRIER_BUNDLE_UTILS_VERIFY_SYM = (
+    "__Z28VerifyCarrierBundleSignatureRKNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEE15CBSignatureType16SignatureKeyType"
+)
+CARRIER_BUNDLE_UTILS_VERIFY_TYPE_SYM = (
+    "__Z35VerifyCarrierBundleSignatureForTypeRKNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEE15CBSignatureType"
+)
 COMMCENTER_BASE_INSTALL_NAME = "/System/Library/Frameworks/CoreTelephony.framework/Support/libCommCenterBase.dylib"
 COMMCENTER_BASE_SHOULD_AP_SYM = "__ZN2sd28IMSSubscriberConfigInterface21shouldUseAPMediaStackEbbb"
 INJECT_BB26_INSTALL_NAME = "/redwood/lib/libredwood26_bb.dylib"
-INJECT_BB26_EXPECTED_INTERPOSE_ENTRIES = 4
+INJECT_BB26_EXPECTED_INTERPOSE_ENTRIES = 6
 INJECT_BB26_EXPECTED_INTERPOSE_BYTES = INJECT_BB26_EXPECTED_INTERPOSE_ENTRIES * 16
 
 
@@ -917,7 +923,11 @@ def build_inject_bb26(
             tdir,
             "CarrierBundleUtilities",
             CARRIER_BUNDLE_UTILS_INSTALL_NAME,
-            [CARRIER_BUNDLE_UTILS_MERGE_SYM],
+            [
+                CARRIER_BUNDLE_UTILS_MERGE_SYM,
+                CARRIER_BUNDLE_UTILS_VERIFY_SYM,
+                CARRIER_BUNDLE_UTILS_VERIFY_TYPE_SYM,
+            ],
             host_bin=host_bin,
             ios_sdk=ios_sdk,
             ios_env=ios_env,
@@ -1050,6 +1060,8 @@ def build_inject_bb26(
     ).stdout
     required_syms = (
         CARRIER_BUNDLE_UTILS_MERGE_SYM,
+        CARRIER_BUNDLE_UTILS_VERIFY_SYM,
+        CARRIER_BUNDLE_UTILS_VERIFY_TYPE_SYM,
         COMMCENTER_BASE_SHOULD_AP_SYM,
         "_CFPropertyListCreateWithData",
         "_CFPropertyListCreateWithStream",
@@ -1058,7 +1070,7 @@ def build_inject_bb26(
         if sym not in fixups_out:
             raise RuntimeError(f"Missing required chained-fixup/bind symbol {sym!r} in libredwood26_bb.dylib:\n{fixups_out}")
 
-    # Audit 3: __DATA,__interpose section present with exact 4 entries (64 B on arm64e)
+    # Audit 3: __DATA,__interpose section present with exact 6 entries (96 B on arm64e)
     hdrs_out = subprocess.run(
         [resolved_objdump, "--macho", "--private-headers", str(out_dylib)],
         capture_output=True,

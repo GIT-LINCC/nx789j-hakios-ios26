@@ -87,9 +87,13 @@ def check_hygiene(repo_root: Path) -> None:
     assert "DYLD_INTERPOSE(rw_shouldUseAPMediaStack, orig_shouldUseAPMediaStack)" in c_txt
     assert "~rw_cf_shared_dict()" in cxx_txt, "D4-1 ABI violation: inject_bb26_cxx.cpp missing non-trivial destructor"
     assert mcc.CARRIER_BUNDLE_UTILS_MERGE_SYM in cxx_txt
+    assert mcc.CARRIER_BUNDLE_UTILS_VERIFY_SYM in cxx_txt
+    assert mcc.CARRIER_BUNDLE_UTILS_VERIFY_TYPE_SYM in cxx_txt
+    assert "rw_bb26_verify_enter" in cxx_txt and "rw_bb26_verify_leave" in cxx_txt
+    assert "g_cb_verify_depth" in c_txt
     assert mcc.COMMCENTER_BASE_SHOULD_AP_SYM in c_txt
 
-    print("[PASS] 1. Hygiene & D4-1/D4-2 static checks (pure LF CR=0, O_NOFOLLOW|O_CLOEXEC|0644, 4 cold hooks)")
+    print("[PASS] 1. Hygiene & D4-1/D4-2 static checks (pure LF CR=0, O_NOFOLLOW|O_CLOEXEC|0644, 6 cold hooks + verify guard)")
 
 
 def test_real_commcenter_e2e(re_dir: Path, work_dir: Path, host_bin: Path) -> dict:
@@ -350,7 +354,7 @@ def test_inject_bb26_host_and_arm64e(
     out_dir = work_dir / "out"
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # 5a. Host Linux ASan + LSan + UBSan unit test (6 suites: policy, prologues, D4-1 IMSConfig & shouldUseAPMediaStack)
+    # 5a. Host Linux ASan + LSan + UBSan unit test (7 suites: policy, prologues, D4-1 IMSConfig, VerifyGuard & shouldUseAPMediaStack)
     native_clang = shutil.which("clang-18", path="/usr/bin:/bin") or shutil.which("clang", path="/usr/bin:/bin")
     assert native_clang is not None, "Native host clang not found in /usr/bin"
     host_env = dict(os.environ)
@@ -365,6 +369,7 @@ def test_inject_bb26_host_and_arm64e(
                 native_clang,
                 "-O1",
                 "-g",
+                "-pthread",
                 "-fsanitize=address,undefined",
                 "-fno-omit-frame-pointer",
                 "-Wall",
@@ -379,14 +384,14 @@ def test_inject_bb26_host_and_arm64e(
             env=host_env,
         )
         res = run_cmd([str(host_bin_exe)], env=host_env)
-        assert "[PASS] inject_bb26 host unit tests (all 6 suites" in res.stdout, res.stdout
+        assert "[PASS] inject_bb26 host unit tests (all 7 suites" in res.stdout, res.stdout
 
     # 5b. Authoritative arm64e dylib build + tapi-tbd v4 stubs + x8 sret disasm + chained-fixups + codesign audit
     dylib_info = mcc.build_inject_bb26(repo_root, out_dir, host_bin=host_bin, ios_sdk=ios_sdk)
     assert dylib_info["x8_sret_verified"] is True
     assert dylib_info["codesign_valid"] is True
-    assert dylib_info["interpose_entries"] == 4
-    assert dylib_info["interpose_bytes"] == 64
+    assert dylib_info["interpose_entries"] == 6
+    assert dylib_info["interpose_bytes"] == 96
     assert mcc.CARRIER_BUNDLE_UTILS_INSTALL_NAME in dylib_info["linked_dylibs"]
     assert mcc.COMMCENTER_BASE_INSTALL_NAME in dylib_info["linked_dylibs"]
 
@@ -407,8 +412,8 @@ def test_inject_bb26_host_and_arm64e(
     assert mcc.sha256_bytes((out_dir / "libredwood26_bb.dylib").read_bytes()) == dylib_info["sha256"]
 
     print(
-        f"[PASS] 5. inject_bb26 host ASan+LSan+UBSan (6/6) + arm64e dylib build/sign/audit OK "
-        f"({dylib_info['size']} B, 4 interpose / 64 B, x8 sret verified, sha256={dylib_info['sha256'][:16]}...)"
+        f"[PASS] 5. inject_bb26 host ASan+LSan+UBSan (7/7) + arm64e dylib build/sign/audit OK "
+        f"({dylib_info['size']} B, 6 interpose / 96 B, x8 sret verified, sha256={dylib_info['sha256'][:16]}...)"
     )
     return dylib_info
 

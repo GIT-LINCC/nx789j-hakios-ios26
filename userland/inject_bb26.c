@@ -336,9 +336,34 @@ rw_bb26_apply_cap_override_raw(volatile uint8_t *guard_ptr, volatile uint8_t *fl
 
 static int g_ap_media_active;
 static uint32_t g_ims_patch_count;
+static uint32_t g_verify_bypass_count;
+static _Thread_local uint32_t g_cb_verify_depth;
+
+void
+rw_bb26_verify_enter(void)
+{
+	if (g_cb_verify_depth < UINT32_MAX) {
+		g_cb_verify_depth++;
+	}
+}
+
+void
+rw_bb26_verify_leave(void)
+{
+	if (g_cb_verify_depth > 0u) {
+		g_cb_verify_depth--;
+	}
+}
+
+bool
+rw_bb26_in_cb_verify(void)
+{
+	return g_cb_verify_depth > 0u;
+}
 
 #ifdef RW_BB26_HOST_TEST
 
+#include <pthread.h>
 #include <stdarg.h>
 
 typedef unsigned long CFTypeID;
@@ -635,6 +660,21 @@ rw_bb26_patch_ims_config_plist(CFTypeRef plist, const char *src)
 	if (__builtin_expect(plist == NULL || __atomic_load_n(&g_ap_media_active, __ATOMIC_ACQUIRE) == 0, 1)) {
 		return plist;
 	}
+	/*
+	 * CRITICAL: CarrierBundleUtilities.dylib!VerifyCarrierBundleSignature() hashes .plist
+	 * files by reading them via CFPropertyListCreateWithStream() -> CFPropertyListCreateData()
+	 * (DSC __AUTH_CONST GOT slot interposed process-wide by dyld). Mutating IMSConfig while
+	 * signature verification is active on this thread invalidates Apple's ECDSA signature
+	 * (-67808) and blocks CarrierBundle loading (kValidCarrierBundle=0). Pass through untouched.
+	 */
+	if (__builtin_expect(g_cb_verify_depth > 0u, 0)) {
+		uint32_t bcnt = __atomic_add_fetch(&g_verify_bypass_count, 1u, __ATOMIC_RELAXED);
+		if (bcnt <= 4u) {
+			bb_log("hakios-bb: skip IMSConfig patch during CarrierBundle verify (src=%s depth=%u count=%u)\n",
+			    src != NULL ? src : "?", (unsigned)g_cb_verify_depth, bcnt);
+		}
+		return plist;
+	}
 	if (CFGetTypeID(plist) != CFDictionaryGetTypeID()) {
 		return plist;
 	}
@@ -872,6 +912,14 @@ static bool
 mock_orig_should_use_ap(bool is_wifi, bool is_ap_only, bool is_cs)
 {
 	return is_cs ? false : (is_wifi || is_ap_only);
+}
+
+static void *
+mock_verify_peer_thread(void *arg)
+{
+	bool *saw_verify = (bool *)arg;
+	*saw_verify = rw_bb26_in_cb_verify();
+	return NULL;
 }
 
 int
@@ -1125,7 +1173,76 @@ main(void)
 	ASSERT_TRUE(rw_bb26_should_use_ap_media_stack_decide(false, false, true, false, mock_orig_should_use_ap) == true);
 	ASSERT_TRUE(rw_bb26_should_use_ap_media_stack_decide(false, true, true, true, mock_orig_should_use_ap) == false);
 
-	printf("[PASS] inject_bb26 host unit tests (all 6 suites, D4-1 IMSConfig+shouldUseAPMediaStack, ASan+LSan+UBSan clean)\n");
+	/* 7. CarrierBundle ECDSA verify scope guard: zero IMSConfig mutation while verifying + nesting + TLS isolation */
+	{
+		__atomic_store_n(&g_ap_media_active, 1, __ATOMIC_RELEASE);
+		g_verify_bypass_count = 0u;
+		uint32_t before_patch_cnt = g_ims_patch_count;
+		ASSERT_TRUE(!rw_bb26_in_cb_verify());
+
+		/* Defensive extra leave must not underflow */
+		rw_bb26_verify_leave();
+		ASSERT_TRUE(!rw_bb26_in_cb_verify());
+
+		CFMutableDictionaryRef root = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+		CFMutableDictionaryRef ims = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+		CFMutableDictionaryRef media = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+		CFMutableDictionaryRef voap = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+		CFDictionarySetValue(voap, CFSTR("EnableAPOnlyMode"), kCFBooleanFalse);
+		CFDictionarySetValue(media, CFSTR("VoiceOnAP"), voap);
+		CFRelease(voap);
+		CFDictionarySetValue(ims, CFSTR("Media"), media);
+		CFRelease(media);
+		CFDictionarySetValue(root, CFSTR("IMSConfig"), ims);
+		CFRelease(ims);
+
+		rw_bb26_verify_enter();
+		ASSERT_TRUE(rw_bb26_in_cb_verify());
+		/* Another thread must NOT see verify active (thread-local isolation) */
+		bool peer_saw = true;
+		pthread_t th;
+		ASSERT_TRUE(pthread_create(&th, NULL, mock_verify_peer_thread, &peer_saw) == 0);
+		ASSERT_TRUE(pthread_join(th, NULL) == 0);
+		ASSERT_TRUE(peer_saw == false);
+
+		/* Nested enter -> still guarded after 1 leave */
+		rw_bb26_verify_enter();
+		CFTypeRef ret1 = rw_bb26_patch_ims_config_plist(root, "CFPropertyListCreateWithStream");
+		ASSERT_TRUE(ret1 == root);
+		ASSERT_TRUE(g_ims_patch_count == before_patch_cnt);
+		ASSERT_TRUE(g_verify_bypass_count == 1u);
+		rw_bb26_verify_leave();
+		ASSERT_TRUE(rw_bb26_in_cb_verify());
+
+		CFTypeRef ret2 = rw_bb26_patch_ims_config_plist(root, "CFPropertyListCreateWithStream");
+		ASSERT_TRUE(ret2 == root);
+		ASSERT_TRUE(g_ims_patch_count == before_patch_cnt);
+		ASSERT_TRUE(g_verify_bypass_count == 2u);
+		/* Confirm EnableAPOnlyMode remained untouched kCFBooleanFalse */
+		{
+			CFDictionaryRef o_ims = (CFDictionaryRef)CFDictionaryGetValue(root, CFSTR("IMSConfig"));
+			CFDictionaryRef o_media = (CFDictionaryRef)CFDictionaryGetValue(o_ims, CFSTR("Media"));
+			CFDictionaryRef o_voap = (CFDictionaryRef)CFDictionaryGetValue(o_media, CFSTR("VoiceOnAP"));
+			ASSERT_TRUE(CFDictionaryGetValue(o_voap, CFSTR("EnableAPOnlyMode")) == kCFBooleanFalse);
+		}
+
+		/* Final leave restores normal IMSConfig patching outside verify */
+		rw_bb26_verify_leave();
+		ASSERT_TRUE(!rw_bb26_in_cb_verify());
+		CFDictionaryRef patched = (CFDictionaryRef)rw_bb26_patch_ims_config_plist(root, "dictAfterMergingPlistsAtPath");
+		ASSERT_TRUE(patched != NULL && patched != root);
+		ASSERT_TRUE(g_ims_patch_count == before_patch_cnt + 1u);
+		{
+			CFDictionaryRef o_ims = (CFDictionaryRef)CFDictionaryGetValue(patched, CFSTR("IMSConfig"));
+			CFDictionaryRef o_media = (CFDictionaryRef)CFDictionaryGetValue(o_ims, CFSTR("Media"));
+			CFDictionaryRef o_voap = (CFDictionaryRef)CFDictionaryGetValue(o_media, CFSTR("VoiceOnAP"));
+			ASSERT_TRUE(CFDictionaryGetValue(o_voap, CFSTR("EnableAPOnlyMode")) == kCFBooleanTrue);
+		}
+		CFRelease(patched);
+		ASSERT_TRUE(g_mock_cf_live_objs == 0);
+	}
+
+	printf("[PASS] inject_bb26 host unit tests (all 7 suites, D4-1 IMSConfig+VerifyGuard+shouldUseAPMediaStack, ASan+LSan+UBSan clean)\n");
 	return 0;
 }
 
