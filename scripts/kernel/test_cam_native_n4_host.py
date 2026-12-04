@@ -253,6 +253,21 @@ test_suite_c_stock_11tier_nr_asf_and_tf241(const char *spg3_path, const char *sp
 	assert(fabsf(p100_drc.asf_pos_gain - (2.35f * 0.85f)) < 1e-3f);
 	assert(p100_drc.asf_dmi_pos_byte < p100.asf_dmi_pos_byte);
 
+	/* 3b (v13): Restored Stock 5F-MFNR T100..T400 0x34/0x37 ASF crispness & 1.80x ADRC full gain +
+	 *           Stage 10 ANR_0x04a48 Stock preset preservation (SPG4 only modulates Stage 12!) */
+	struct spg4_nr_asf_profile p452_180;
+	spg4_eval_stock_nr_asf_profile(452.0f, 1.80f, true, &p452_180);
+	assert(p100.asf_dmi_pos_byte == 52u && p100.asf_dmi_neg_byte == 55u);
+	assert(p400.asf_dmi_pos_byte == 52u && p400.asf_dmi_neg_byte == 55u);
+	assert(p452_180.asf_dmi_pos_byte >= 50u && p452_180.asf_dmi_neg_byte >= 53u);
+	struct spg_nr_target t_s10_anr = { 10u, SPG_NR_TARGET_ANR_P0_SCALE, 70u, 0u, 4u, 0x016cu };
+	struct spg_nr_target t_s12_anr = { 12u, SPG_NR_TARGET_ANR_P0_SCALE, 63u, 0u, 4u, 0x00d5u };
+	struct spg_nr_target t_s12_asf = { 12u, SPG_NR_TARGET_ASF_GAIN_W0,  41u, 0u, 1024u, 0x3437ff00u };
+	assert(!spg4_nr_target_applies(&t_s10_anr, true, 10u));  /* SPG4 Stage 10 ANR stays bit-exact Stock! */
+	assert( spg4_nr_target_applies(&t_s12_anr, true, 12u));  /* SPG4 Stage 12 postfilter ANR applies */
+	assert( spg4_nr_target_applies(&t_s12_asf, true, 12u));  /* SPG4 Stage 12 ASF352 DMI applies */
+	assert( spg4_nr_target_applies(&t_s10_anr, false, 0u));  /* 1F SPG3 (filter_stage=false) applies */
+
 	/* 4. Silicon 7-pass TF241 recursive accumulation table (1/2 -> 1/3 -> 1/4 -> 1/5 saturation) */
 	uint32_t acc, ralpha, q8, eff;
 	cam3ad_ipehwl_tf241_stock_regs(0u, &acc, &ralpha, &q8, &eff);

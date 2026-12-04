@@ -1277,7 +1277,8 @@ mock_spg4_swreg_ok(const uint8_t *const *ds4_frames, uint32_t num_frames,
 	const double f0_h9[9] = { 1, 0, 12.0,  0, 1, -8.0,  0, 0, 0 };
 	const double f1_h9[9] = { 1, 0, -5.0,  0, 1,  7.0,  0, 0, 0 };
 	for (uint32_t i = 0u; i < 5u; i++) {
-		out->frames[i].sharpness_score = (i == 2u) ? 500.0f : ((i == 4u) ? 100.0f : 440.0f);
+		/* v13: sharp frames >= 90% of anchor (465/500 = 0.93), blurry frame #4 = 438/500 = 0.876 (<0.90!) */
+		out->frames[i].sharpness_score = (i == 2u) ? 500.0f : ((i == 4u) ? 438.0f : 465.0f);
 		if (i == 2u) {
 			out->frames[i].accepted = true;
 			out->frames[i].confidence = 256;
@@ -1298,7 +1299,7 @@ mock_spg4_swreg_ok(const uint8_t *const *ds4_frames, uint32_t num_frames,
 			out->frames[i].reject_flags = (1u << 4);
 			spg4_encode_ica1_matrix_hw(id_h9, out->frames[i].ica1_hw);
 		} else {
-			/* Blurry frame (#4: sharp=100 < 500*0.80) -> must be dropped to Anchor */
+			/* Blurry frame (#4: sharp=438 < 500*0.90, exact v12 IMG_0236 1724/1971=0.875 mode!) -> dropped */
 			out->frames[i].accepted = true;
 			out->frames[i].confidence = 256;
 			spg4_encode_ica1_matrix_hw(f0_h9, out->frames[i].ica1_hw);
@@ -1346,15 +1347,20 @@ test_spg4_stock_swreg_integration_and_fallback(void)
 	free(row);
 	const uint8_t *ptrs[5] = { raws[0], raws[1], raws[2], raws[3], raws[4] };
 
-	/* 1) Verify DS4 exact anti-aliased downsampler on uniform RGGB green = 400 (MSB=100) */
+	/* 1) Verify DS4 anti-aliased downsampler + black-level-16 sqrt gamma LUT:
+	 *    raw10=64 (BL) -> 0u, raw10=120 (dark indoor) -> 62u, raw10=400 (v=100) -> 151u, raw10=1020 -> 255u */
 	uint8_t *uni_raw = (uint8_t *)calloc((size_t)rh * rstride, 1);
 	uint16_t *urow = (uint16_t *)malloc(rw * sizeof(uint16_t));
 	uint8_t *ds4_out = (uint8_t *)calloc((rw / 4u) * (rh / 4u), 1);
 	assert(uni_raw && urow && ds4_out);
-	for (uint32_t x = 0u; x < rw; x++) urow[x] = 400u;
-	for (uint32_t y = 0u; y < rh; y++) pack_raw10_row_test(uni_raw + (size_t)y * rstride, urow, rw);
-	spg4_raw10_to_ds4_luma(uni_raw, rw, rh, rstride, ds4_out);
-	assert(ds4_out[0] == 100u && ds4_out[(rw / 4u) * (rh / 4u) - 1u] == 100u);
+	static const uint16_t k_raw_vals[4] = { 64u, 120u, 400u, 1020u };
+	static const uint8_t  k_exp_ds4[4]  = {  0u,  62u, 151u,  255u };
+	for (int k = 0; k < 4; k++) {
+		for (uint32_t x = 0u; x < rw; x++) urow[x] = k_raw_vals[k];
+		for (uint32_t y = 0u; y < rh; y++) pack_raw10_row_test(uni_raw + (size_t)y * rstride, urow, rw);
+		spg4_raw10_to_ds4_luma(uni_raw, rw, rh, rstride, ds4_out);
+		assert(ds4_out[0] == k_exp_ds4[k] && ds4_out[(rw / 4u) * (rh / 4u) - 1u] == k_exp_ds4[k]);
+	}
 	free(ds4_out); free(urow); free(uni_raw);
 
 	/* 2) Primary Stock SWREG path via spg4_align_burst_frames() */
@@ -1413,10 +1419,48 @@ test_spg4_stock_swreg_integration_and_fallback(void)
 	/* Single-quadrant +8px 3D parallax ghost frame MUST REJECT (catches IMG_0226!) */
 	assert(!spg4_verify_ds4_warp_residual(anc_ds4, par_ds4, ds4_w, ds4_h, rw, rh, id_hw, 16.8f, &g_err, &w_err));
 	assert(w_err > 2.8f);
+
+	/* 5) v13 Dark indoor keyboard 3D parallax test (raw10=68..100, previously skipped by va<36!):
+	 *    Black-level-16 sqrt gamma lifts dark texture into 16..50/255 so +8px parallax IS REJECTED! */
+	uint8_t *dark_a_raw = (uint8_t *)calloc((size_t)rh * rstride, 1);
+	uint8_t *dark_b_raw = (uint8_t *)calloc((size_t)rh * rstride, 1);
+	uint16_t *drow_a = (uint16_t *)malloc(rw * sizeof(uint16_t));
+	uint16_t *drow_b = (uint16_t *)malloc(rw * sizeof(uint16_t));
+	assert(dark_a_raw && dark_b_raw && drow_a && drow_b);
+	for (uint32_t y = 0u; y < rh; y++) {
+		for (uint32_t x = 0u; x < rw; x++) {
+			/* Dark keycap stripes (raw10 68 vs 92 -> old linear diff=6, va=9 < 36 skipped!) */
+			bool stripe_a = (((x >> 4) ^ (y >> 4)) & 1u) != 0u;
+			uint32_t xs = (y >= rh / 2u && x >= rw / 2u && x + 8u < rw) ? (x + 8u) : x;
+			bool stripe_b = (((xs >> 4) ^ (y >> 4)) & 1u) != 0u;
+			drow_a[x] = stripe_a ? 92u : 68u;
+			drow_b[x] = stripe_b ? 92u : 68u;
+		}
+		pack_raw10_row_test(dark_a_raw + (size_t)y * rstride, drow_a, rw);
+		pack_raw10_row_test(dark_b_raw + (size_t)y * rstride, drow_b, rw);
+	}
+	spg4_raw10_to_ds4_luma(dark_a_raw, rw, rh, rstride, anc_ds4);
+	spg4_raw10_to_ds4_luma(dark_b_raw, rw, rh, rstride, par_ds4);
+	assert(spg4_verify_ds4_warp_residual(anc_ds4, anc_ds4, ds4_w, ds4_h, rw, rh, id_hw, 4.0f, &g_err, &w_err));
+	assert(!spg4_verify_ds4_warp_residual(anc_ds4, par_ds4, ds4_w, ds4_h, rw, rh, id_hw, 10.0f, &g_err, &w_err));
+	free(drow_b); free(drow_a); free(dark_b_raw); free(dark_a_raw);
+
+	/* 6) v13 1F SPG3 fallback gate counts BOTH align_failed + blur_dropped >= 3! */
+	struct spg4_burst_align_result fb_chk;
+	memset(&fb_chk, 0, sizeof(fb_chk));
+	fb_chk.align_failed = 1u; fb_chk.blur_dropped = 1u;
+	assert(!spg4_should_fallback_to_single_frame(&fb_chk, 5u));
+	fb_chk.align_failed = 1u; fb_chk.blur_dropped = 2u;
+	assert(spg4_should_fallback_to_single_frame(&fb_chk, 5u));
+	fb_chk.align_failed = 2u; fb_chk.blur_dropped = 1u;
+	assert(spg4_should_fallback_to_single_frame(&fb_chk, 5u));
+	fb_chk.align_failed = 0u; fb_chk.blur_dropped = 3u;
+	assert(spg4_should_fallback_to_single_frame(&fb_chk, 5u));
+
 	free(par_ds4); free(f0_ds4); free(anc_ds4);
 
 	for (uint32_t i = 0u; i < 5u; i++) free(raws[i]);
-	printf("  [PASS] SPG4 Stock SWREG + P1-2 post-warp 4x3 parallax gate + hardened DS16/DS2 fallback\n");
+	printf("  [PASS] SPG4 Stock SWREG + v13 gamma DS4 / 0.90x blur / 4x3 dark parallax / 1F-fallback\n");
 }
 
 static void

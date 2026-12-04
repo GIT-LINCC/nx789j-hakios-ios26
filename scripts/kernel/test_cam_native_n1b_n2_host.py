@@ -431,10 +431,10 @@ mock_register_mf(const cam3ad_swreg_frame_t *anchor, const cam3ad_swreg_frame_t 
 	for (int k = 0; k < 9; k++) out_matrix[k] = (k % 4 == 0) ? 1.0f : 0.0f;
 
 	switch (tag) {
-	case 10: { /* Normal handheld jitter at DS4 (1024x768 -> 4096x3072): tx=+3.5, ty=-2.25, small rot */
-		float ang = 0.008f; /* ~0.46 deg */
-		out_matrix[0] = cosf(ang);  out_matrix[1] = -sinf(ang); out_matrix[2] = 3.5f;
-		out_matrix[3] = sinf(ang);  out_matrix[4] =  cosf(ang); out_matrix[5] = -2.25f;
+	case 10: { /* Normal handheld jitter at DS4 (<=16px full-res): tx=+2.5 (+10), ty=-1.75 (-7), small rot */
+		float ang = 0.005f; /* ~0.29 deg -> max corner disp ~13.7px <= 16.0px */
+		out_matrix[0] = cosf(ang);  out_matrix[1] = -sinf(ang); out_matrix[2] = 2.5f;
+		out_matrix[3] = sinf(ang);  out_matrix[4] =  cosf(ang); out_matrix[5] = -1.75f;
 		out_matrix[6] = 1.0e-6f;    out_matrix[7] = -2.0e-6f;   out_matrix[8] = 1.0f;
 		*out_confidence = 256;
 		return 0;
@@ -442,9 +442,14 @@ mock_register_mf(const cam3ad_swreg_frame_t *anchor, const cam3ad_swreg_frame_t 
 	case 20: /* Stock match failure: conf = 0 */
 		*out_confidence = 0;
 		return 0;
-	case 30: /* Excessive whip-pan shake: tx = 120 px at DS4 -> 480 px at 4K (> 6% diag ~307px) */
+	case 30: /* Excessive whip-pan shake: tx = 120 px at DS4 -> 480 px at 4K */
 		out_matrix[2] = 120.0f;
 		out_matrix[5] = -40.0f;
+		*out_confidence = 256;
+		return 0;
+	case 35: /* v13 IMG_0237 handheld motion-blur shake: tx=+5.5 (+22px), ty=-3.5 (-14px) -> 26.1px > 16.0px */
+		out_matrix[2] = 5.5f;
+		out_matrix[5] = -3.5f;
 		*out_confidence = 256;
 		return 0;
 	case 40: /* Extreme parallax / perspective tilt (|h20*w/2| + |h21*h/2| = 0.416 > 0.25) */
@@ -611,10 +616,10 @@ test_burst_anchor_and_rejection_gates(void)
 
 	cam3ad_swreg_policy_t pol;
 	cam3ad_swreg_policy_default(&pol);
+	assert(fabsf(pol.max_corner_disp_px - 16.0f) < 1e-4f);
 
-	/* Scale W=128,H=96 -> 4096x3072 (32x) — Wait: mock tags use DS4 (4x), so test at 512x384 -> 4096x3072?
-	 * Let's pass full_w = W*4 = 512, full_h = H*4 = 384 (exact 4x DS4 ratio, diag = 640px, 6% = 38.4px,
-	 * normal shift = (14,-9) -> ~19px PASS, whip-pan shift = (480,-160) -> REJECT)! */
+	/* Pass full_w = W*4 = 512, full_h = H*4 = 384 (exact 4x DS4 ratio):
+	 * normal shift = (10,-7) -> ~13.7px PASS (<=16px), 26.1px & whip-pan -> REJECT! */
 	cam3ad_swreg_burst_res_t br;
 	assert(cam3ad_swreg_align_burst(&ctx, frames, 5u, W * 4u, H * 4u, &pol, &br) == 0);
 
@@ -628,12 +633,12 @@ test_burst_anchor_and_rejection_gates(void)
 	assert(br.frames[2].ica1_hw[0] == 0x050000u && br.frames[2].ica1_hw[4] == 0x050000u);
 	assert(br.frames[2].ica1_hw[8] == 0x000000u); /* hardware implicit +1.0 */
 
-	/* Verify Normal Handheld Jitter (#0): tx = 3.5*4 = +14.0 -> ICA1 2x = +28.0; ty = -2.25*4 = -9.0 -> ICA1 2x = -18.0 */
+	/* Verify Normal Handheld Jitter (#0): tx = 2.5*4 = +10.0 -> ICA1 2x = +20.0; ty = -1.75*4 = -7.0 -> ICA1 2x = -14.0 */
 	assert(br.frames[0].accepted && br.frames[0].reject_flags == CAM3AD_SWREG_REJ_NONE);
-	assert(fabs(br.frames[0].h_full[2] - 14.0) < 1e-4);
-	assert(fabs(br.frames[0].h_full[5] - (-9.0)) < 1e-4);
-	assert(fabs(cam3ad_swreg_decode_ica1_f24(br.frames[0].ica1_hw[2]) - 28.0) < 1e-3);
-	assert(fabs(cam3ad_swreg_decode_ica1_f24(br.frames[0].ica1_hw[5]) - (-18.0)) < 1e-3);
+	assert(fabs(br.frames[0].h_full[2] - 10.0) < 1e-4);
+	assert(fabs(br.frames[0].h_full[5] - (-7.0)) < 1e-4);
+	assert(fabs(cam3ad_swreg_decode_ica1_f24(br.frames[0].ica1_hw[2]) - 20.0) < 1e-3);
+	assert(fabs(cam3ad_swreg_decode_ica1_f24(br.frames[0].ica1_hw[5]) - (-14.0)) < 1e-3);
 	assert(br.frames[0].ica1_hw[8] == 0x000000u);
 
 	/* Verify Rejections & Identity Fallback */
@@ -653,6 +658,11 @@ test_burst_anchor_and_rejection_gates(void)
 	assert((rej_p & CAM3AD_SWREG_REJ_EXCESS_PERSP) != 0u && persp_dev > 0.5f);
 
 	cam3ad_swreg_frame_res_t pair_res;
+	bufs[1][0] = 35; /* v13: 26.1px handheld motion-blur shake MUST be rejected by 16.0px gate! */
+	assert(cam3ad_swreg_align_pair(&ctx, &frames[2], &frames[1], W * 4u, H * 4u, &pol, &pair_res) == 0);
+	assert(!pair_res.accepted && (pair_res.reject_flags & CAM3AD_SWREG_REJ_EXCESS_SHAKE));
+	assert(pair_res.max_corner_disp_px > 25.0f);
+
 	bufs[1][0] = 50; /* bad det = 0.25 */
 	assert(cam3ad_swreg_align_pair(&ctx, &frames[2], &frames[1], W * 4u, H * 4u, &pol, &pair_res) == 0);
 	assert(!pair_res.accepted && (pair_res.reject_flags & CAM3AD_SWREG_REJ_BAD_DET));
@@ -863,7 +873,7 @@ test_swreg_ipc_roundtrip(void)
 	assert(resp.status == 0 && resp.num_frames == 5u && resp.anchor_index == 2u);
 	assert(resp.accepted_count == 2u && resp.rejected_count == 3u);
 	assert(resp.frames[2].accepted == 1u && resp.frames[2].ica1_hw[0] == 0x050000u);
-	assert(resp.frames[0].accepted == 1u && fabs(resp.frames[0].h_full[2] - 14.0f) < 1e-3f);
+	assert(resp.frames[0].accepted == 1u && fabs(resp.frames[0].h_full[2] - 10.0f) < 1e-3f);
 	assert(resp.frames[1].accepted == 0u && (resp.frames[1].reject_flags & CAM3AD_SWREG_REJ_LOW_CONF));
 	assert(resp.frames[3].accepted == 0u && (resp.frames[3].reject_flags & CAM3AD_SWREG_REJ_EXCESS_SHAKE));
 	assert(resp.frames[4].accepted == 0u && (resp.frames[4].reject_flags & CAM3AD_SWREG_REJ_EXCESS_PERSP));

@@ -33,7 +33,7 @@ cam3ad_swreg_policy_default(cam3ad_swreg_policy_t *pol)
 	pol->min_confidence = 160;
 	pol->min_det = 0.85f;
 	pol->max_det = 1.18f;
-	pol->max_corner_disp_px = 64.0f;
+	pol->max_corner_disp_px = 16.0f;
 	pol->max_corner_disp_frac = 0.015f;
 	pol->max_persp_dev = 0.08f;
 	pol->select_sharpest = true;

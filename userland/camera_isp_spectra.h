@@ -408,6 +408,8 @@ bool spg4_align_burst_frames(const uint8_t *const *raw_frames, uint32_t num_fram
     uint32_t raw_w, uint32_t raw_h, uint32_t raw_stride,
     spg4_swreg_rpc_fn swreg_fn, void *swreg_user,
     struct spg4_burst_align_result *out);
+bool spg4_should_fallback_to_single_frame(const struct spg4_burst_align_result *res,
+    uint32_t num_frames);
 uint32_t spg3_select_iso_preset(const struct spg3_parsed *p, float iso);
 uint32_t spg3_select_adrc_preset(const struct spg3_parsed *p, float drc, bool *found_out);
 uint32_t spg3_encode_wb_q10(float gain);
@@ -503,6 +505,7 @@ bool spg4_bayer_dual_exp_fuse_raw10(const uint8_t *raw_long, const uint8_t *raw_
     uint32_t black, float exp_ratio, struct spg4_hdr_fuse_stats *stats_out);
 void spg4_eval_stock_nr_asf_profile(float eff_iso, float drc_gain, bool is_mfnr,
     struct spg4_nr_asf_profile *out);
+bool spg4_nr_target_applies(const struct spg_nr_target *t, bool filter_stage, uint32_t stage_idx);
 
 #ifndef CAMERA_ISP_SPECTRA_HOST_TEST
 /*

@@ -313,6 +313,7 @@ static float    g_mock_dcc_scale = 1.0f;    /* 1.0 = exact, 0.85 = 15% nonlinear
 static int32_t  g_mock_pd_conf = 600;
 static float    g_mock_scene_level = 120.0f;
 static float    g_mock_peak_sharpness = 0.20f; /* intentionally <0.25 to verify AF_SETTLE used_pdaf guard! */
+static float    g_mock_sharpness_override = -1.0f;
 static uint32_t g_mock_write_history[64];
 static unsigned g_mock_write_count = 0u;
 static unsigned g_mock_sharpness_calls = 0u;
@@ -326,6 +327,9 @@ isp_sharpness(const struct redwood_camera_frame *f, const uint8_t *raw,
 	g_mock_sharpness_calls++;
 	if (level != NULL) {
 		*level = g_mock_scene_level;
+	}
+	if (g_mock_sharpness_override >= 0.0f) {
+		return g_mock_sharpness_override;
 	}
 	float dist = (float)((int32_t)f->focus - (int32_t)g_mock_true_focus);
 	/* Sharp Gaussian focus curve around g_mock_true_focus (sigma = 24 logical DAC) */
@@ -439,6 +443,7 @@ reset_mock_world(struct af *af, struct cam3ad_client *c3a, uint32_t start_pos, u
 	g_mock_pd_conf = 600;
 	g_mock_scene_level = 120.0f;
 	g_mock_peak_sharpness = 0.20f;
+	g_mock_sharpness_override = -1.0f;
 	g_mock_pdaf_off = false;
 	g_mock_stale_frames_left = 0u;
 	g_mock_pd_focus_override = REDWOOD_CAMERA_NO_FOCUS;
@@ -763,8 +768,123 @@ test_af_pdaf_converge_and_shutter_guard(void)
 		free(bg);
 	}
 
+	/* 3.12 (v13): High-confidence PDLib lock guard, micro-CDAF +8%/revert guard, & pre-shutter PDLib re-check */
+	{
+		static const float win[4] = { 0.35f, 0.35f, 0.65f, 0.65f };
+
+		/* (a) Exact v12 IMG_0236/0237 bug: PDLib locked conf=980 defocus=0.0 at 436 -> handheld
+		 * single-frame sharpness dip (0.104 vs ref 0.185) MUST NOT trigger pdaf_drop / +6 DAC drift! */
+		reset_mock_world(&af, &c3a, 436u, 436u);
+		af.state = AF_SETTLE;
+		af.at = 436u;
+		af.used_pdaf = true;
+		af.settle_retried = false;
+		af.last_pd_conf = 980u;
+		af.last_pd_defocus_dac = -0.0f;
+		af.pdaf_ref_level = 116.1f;
+		af.best = 0u;
+		af.pos[0] = 436u;
+		af.sharp[0] = 0.185f;
+		g_mock_sharpness_override = 0.104f;
+		g_mock_scene_level = 116.1f;
+		g_mock_write_count = 0u;
+		step_frame(&af, false, false, false, false);
+		assert(af.state == AF_WATCH && af.settled);
+		assert(af.at == 436u && af.used_pdaf);
+		assert(g_mock_write_count == 0u);
+
+		/* (b) Brightness drift (>8%) during medium-conf PDAF settle MUST NOT launch false micro-CDAF */
+		reset_mock_world(&af, &c3a, 436u, 436u);
+		af.state = AF_SETTLE;
+		af.at = 436u;
+		af.used_pdaf = true;
+		af.last_pd_conf = 500u;
+		af.last_pd_defocus_dac = 4.0f;
+		af.pdaf_ref_level = 120.0f;
+		af.best = 0u;
+		af.pos[0] = 436u;
+		af.sharp[0] = 0.20f;
+		g_mock_sharpness_override = 0.12f;
+		g_mock_scene_level = 104.0f; /* -13.3% > 8% drift */
+		g_mock_write_count = 0u;
+		step_frame(&af, false, false, false, false);
+		assert(af.state == AF_WATCH && af.at == 436u && g_mock_write_count == 0u);
+
+		/* (c) Micro-CDAF +8% win threshold: +1.1% noise bump at 442 (0.2018 vs 0.1995 at 436)
+		 * MUST be rejected and lens MUST stay at original 436! */
+		reset_mock_world(&af, &c3a, 436u, 436u);
+		af.at = 436u;
+		af_start_micro_cdaf(0, &af, 436u);
+		assert(af.state == AF_FINE && af.micro_cdaf_active && af.micro_cdaf_orig_pos == 436u);
+		for (unsigned i = 0u; i < 15u && af.state == AF_FINE; i++) {
+			if (af.at == 430u)      g_mock_sharpness_override = 0.1920f;
+			else if (af.at == 436u) g_mock_sharpness_override = 0.1995f;
+			else                    g_mock_sharpness_override = 0.2018f; /* +1.15% < +8% */
+			step_frame(&af, false, false, false, false);
+		}
+		assert(af.state == AF_SETTLE && af.at == 436u);
+		g_mock_sharpness_override = 0.1995f;
+		for (unsigned i = 0u; i < 6u && af.state != AF_WATCH; i++) {
+			step_frame(&af, false, false, false, false);
+		}
+		assert(af.state == AF_WATCH && af.at == 436u);
+
+		/* (d) Micro-CDAF settle regression revert: if 442 had a fluke +12% spike during AF_FINE
+		 * (0.224 vs 0.1995), then dropped to 0.174 (<0.1995) at AF_SETTLE -> MUST revert to 436! */
+		reset_mock_world(&af, &c3a, 436u, 436u);
+		af.at = 436u;
+		af_start_micro_cdaf(0, &af, 436u);
+		for (unsigned i = 0u; i < 20u && af.state == AF_FINE; i++) {
+			if (af.at == 430u)      g_mock_sharpness_override = 0.1900f;
+			else if (af.at == 436u) g_mock_sharpness_override = 0.1995f;
+			else if (af.at == 442u) g_mock_sharpness_override = 0.2240f; /* +12.3% fluke spike */
+			else                    g_mock_sharpness_override = 0.1800f; /* slide endpoint lower */
+			step_frame(&af, false, false, false, false);
+		}
+		assert(af.state == AF_SETTLE && af.at != 436u && af.micro_cdaf_active);
+		/* On settle at moved DAC, sharpness collapses to 0.174 < orig 0.1995 -> MUST revert to 436! */
+		g_mock_sharpness_override = 0.174f;
+		for (unsigned i = 0u; i < 4u && af.at != 436u; i++) {
+			step_frame(&af, false, false, false, false);
+		}
+		assert(af.at == 436u && af.state == AF_SETTLE && !af.micro_cdaf_active);
+		g_mock_sharpness_override = 0.1995f;
+		for (unsigned i = 0u; i < 6u && af.state != AF_WATCH; i++) {
+			step_frame(&af, false, false, false, false);
+		}
+		assert(af.state == AF_WATCH && af.at == 436u);
+
+		/* (e) Pre-shutter silent PDLib re-check (>1.5s stale + conf>=750 + |defocus|>=4 DAC) */
+		reset_mock_world(&af, &c3a, 442u, 436u); /* lens drifted +6 DAC off 436 */
+		af.state = AF_WATCH;
+		af.settled = true;
+		af.at = 442u;
+		af.last_pd_ns = g_mock_time_ns - 500000000ull; /* only 0.5s ago -> skip */
+		g_mock_pd_conf = 900;
+		g_mock_write_count = 0u;
+		assert(!af_pre_shutter_pdaf_check(0, &af, win, g_mock_time_ns));
+		assert(g_mock_write_count == 0u && af.at == 442u);
+
+		/* Advance >1.5s with small 2 DAC error (<4 DAC) -> refreshes telemetry, 0 lens writes */
+		g_mock_true_focus = 440u;
+		g_mock_time_ns += 2000000000ull;
+		assert(!af_pre_shutter_pdaf_check(0, &af, win, g_mock_time_ns));
+		assert(g_mock_write_count == 0u && af.at == 442u && af.last_pd_conf == 900u);
+
+		/* Advance >1.5s with real -6 DAC defocus (442 -> 436, conf=900) -> 1-shot VCM fix! */
+		g_mock_true_focus = 436u;
+		g_mock_time_ns += 2000000000ull;
+		assert(af_pre_shutter_pdaf_check(0, &af, win, g_mock_time_ns));
+		assert(af.state == AF_SETTLE && af.at == 436u && af.settle_retried);
+		assert(g_mock_write_count == 1u);
+		for (unsigned i = 0u; i < 6u && af.state != AF_WATCH; i++) {
+			step_frame(&af, false, false, false, false);
+		}
+		assert(af.state == AF_WATCH && af.settled && af.at == 436u);
+	}
+
 	free(af.pd_buf);
-	printf("  [PASS] test_af_pdaf_converge_and_shutter_guard (incl. N3b/N4 & #352 idle AF/FOV/BG-stats)\n");
+	printf("  [PASS] test_af_pdaf_converge_and_shutter_guard (incl. N3b/N4, #352 & v13 PDLib/micro-CDAF guards)\n");
 }
 
 int

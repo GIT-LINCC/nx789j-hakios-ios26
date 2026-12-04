@@ -1668,9 +1668,31 @@ spg4_raw10_to_ds4_luma(const uint8_t *raw10, uint32_t width, uint32_t height,
     uint32_t stride, uint8_t *out_ds4)
 {
 	/*
-	 * Fast anti-aliased 4x4 box filter from RGGB MIPI_RAW10 (4096x3072 -> 1024x768 DS4 8-bit luma):
-	 * averages all 8 Bayer green MSBs (Gr0,Gr1 on even rows + Gb0,Gb1 on odd rows) per 4x4 block.
+	 * Fast anti-aliased 4x4 box filter + black-level-16 sqrt gamma LUT from RGGB MIPI_RAW10
+	 * (4096x3072 -> 1024x768 DS4 8-bit perceptual luma):
+	 * averages all 8 Bayer green MSBs (Gr0,Gr1 on even rows + Gb0,Gb1 on odd rows) per 4x4 block,
+	 * then maps through lut[v] = (v <= 16) ? 0 : round(255 * sqrt((v - 16) / 239.0)).
+	 * Lifts dark indoor keyboard/deskmat texture 4-8x so Stock libswregistrationalgo.so & 4x3 tile
+	 * parallax residual verification match Stock YUV gamma contrast while preserving ZNCC scaling!
 	 */
+	static const uint8_t k_ds4_gamma_lut[256] = {
+		  0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,
+		  0u,  16u,  23u,  29u,  33u,  37u,  40u,  44u,  47u,  49u,  52u,  55u,  57u,  59u,  62u,  64u,
+		 66u,  68u,  70u,  72u,  74u,  76u,  77u,  79u,  81u,  82u,  84u,  86u,  87u,  89u,  90u,  92u,
+		 93u,  95u,  96u,  98u,  99u, 100u, 102u, 103u, 104u, 106u, 107u, 108u, 109u, 111u, 112u, 113u,
+		114u, 115u, 117u, 118u, 119u, 120u, 121u, 122u, 123u, 125u, 126u, 127u, 128u, 129u, 130u, 131u,
+		132u, 133u, 134u, 135u, 136u, 137u, 138u, 139u, 140u, 141u, 142u, 143u, 144u, 145u, 146u, 147u,
+		148u, 148u, 149u, 150u, 151u, 152u, 153u, 154u, 155u, 156u, 156u, 157u, 158u, 159u, 160u, 161u,
+		162u, 162u, 163u, 164u, 165u, 166u, 167u, 167u, 168u, 169u, 170u, 171u, 171u, 172u, 173u, 174u,
+		175u, 175u, 176u, 177u, 178u, 178u, 179u, 180u, 181u, 181u, 182u, 183u, 184u, 184u, 185u, 186u,
+		187u, 187u, 188u, 189u, 190u, 190u, 191u, 192u, 192u, 193u, 194u, 194u, 195u, 196u, 197u, 197u,
+		198u, 199u, 199u, 200u, 201u, 201u, 202u, 203u, 203u, 204u, 205u, 205u, 206u, 207u, 207u, 208u,
+		209u, 209u, 210u, 211u, 211u, 212u, 213u, 213u, 214u, 214u, 215u, 216u, 216u, 217u, 218u, 218u,
+		219u, 219u, 220u, 221u, 221u, 222u, 223u, 223u, 224u, 224u, 225u, 226u, 226u, 227u, 227u, 228u,
+		229u, 229u, 230u, 230u, 231u, 232u, 232u, 233u, 233u, 234u, 234u, 235u, 236u, 236u, 237u, 237u,
+		238u, 238u, 239u, 240u, 240u, 241u, 241u, 242u, 242u, 243u, 244u, 244u, 245u, 245u, 246u, 246u,
+		247u, 247u, 248u, 249u, 249u, 250u, 250u, 251u, 251u, 252u, 252u, 253u, 253u, 254u, 254u, 255u,
+	};
 	if (raw10 == NULL || out_ds4 == NULL || width < 4u || height < 4u) {
 		return;
 	}
@@ -1689,7 +1711,7 @@ spg4_raw10_to_ds4_luma(const uint8_t *raw10, uint32_t width, uint32_t height,
 			               (uint32_t)r1[bo + 0u] + (uint32_t)r1[bo + 2u] +
 			               (uint32_t)r2[bo + 1u] + (uint32_t)r2[bo + 3u] +
 			               (uint32_t)r3[bo + 0u] + (uint32_t)r3[bo + 2u];
-			dst[dx] = (uint8_t)((sum + 4u) >> 3);
+			dst[dx] = k_ds4_gamma_lut[(sum + 4u) >> 3];
 		}
 	}
 }
@@ -2469,8 +2491,8 @@ spg4_verify_ds4_warp_residual(const uint8_t *anchor_ds4, const uint8_t *ref_ds4,
 			if (zncc < worst_zncc) {
 				worst_zncc = zncc;
 			}
-			double tile_lim = (max_corner_disp_px > 14.0f) ? 2.8 : 3.6;
-			if (tile_err_px > tile_lim || (zncc < 0.80 && tile_err_px > 2.2)) {
+			double tile_lim = (max_corner_disp_px > 8.0f) ? 1.80 : 2.20;
+			if (tile_err_px > tile_lim || (zncc < 0.85 && tile_err_px > 1.60)) {
 				bad_tiles++;
 			}
 		}
@@ -2484,8 +2506,8 @@ spg4_verify_ds4_warp_residual(const uint8_t *anchor_ds4, const uint8_t *ref_ds4,
 	if (worst_tile_err_px_out != NULL) *worst_tile_err_px_out = (float)worst_err;
 
 	/* Reject global mis-registration OR local 3D close-range parallax / rolling-shutter ghosting */
-	double global_lim = (max_corner_disp_px > 14.0f) ? 2.1 : 2.5;
-	if (global_err > global_lim || bad_tiles >= 1u || worst_zncc < 0.72) {
+	double global_lim = (max_corner_disp_px > 8.0f) ? 1.25 : 1.50;
+	if (global_err > global_lim || bad_tiles >= 1u || worst_zncc < 0.85) {
 		return false;
 	}
 	return true;
@@ -2551,7 +2573,7 @@ spg4_align_burst_frames(const uint8_t *const *raw_frames, uint32_t num_frames,
 					const struct spg4_swreg_frame_info *fi = &sw.frames[i];
 					bool too_blurry = (anchor_sharp > 10.0f &&
 					    fi->sharpness_score > 0.0f &&
-					    fi->sharpness_score < anchor_sharp * 0.80f);
+					    fi->sharpness_score < anchor_sharp * 0.90f);
 					bool residual_ok = fi->accepted && !too_blurry &&
 					    spg4_verify_ds4_warp_residual(ds4_ptrs[sw.anchor_index], ds4_ptrs[i],
 					        ds4_w, ds4_h, raw_w, raw_h, fi->ica1_hw, fi->max_corner_disp_px,
@@ -2707,6 +2729,16 @@ spg4_align_burst_frames(const uint8_t *const *raw_frames, uint32_t num_frames,
 	}
 	free(ds16_pool);
 	return true;
+}
+
+bool
+spg4_should_fallback_to_single_frame(const struct spg4_burst_align_result *res, uint32_t num_frames)
+{
+	if (res == NULL || num_frames < 2u) {
+		return true;
+	}
+	uint32_t total_dropped = res->align_failed + res->blur_dropped;
+	return (total_dropped >= 3u || total_dropped + 1u >= num_frames);
 }
 
 /* ---- Phase N4: OV50E40 2-Exp SHDR, Zero-Halo Bayer Fusion & 11-Tier Stock ANR/TF/ASF -------- */
@@ -3086,9 +3118,9 @@ spg4_eval_stock_nr_asf_profile(float eff_iso, float drc_gain, bool is_mfnr,
 	static const uint8_t k_asf_corn[11]    = {   0,   0,   1,   2,   2,   4,   2,   2,   2,   2,   2 };
 	static const float k_asf_dark[11]      = { 0.40f, 0.40f, 0.30f, 0.30f, 0.20f, 0.20f, 0.20f, 0.20f, 0.20f, 0.20f, 0.20f };
 	static const uint8_t k_asf_kcls[11]    = {   0,   0,   1,   1,   1,   1,   1,   1,   1,   2,   1 };
-	/* Silicon DMI 0x01011c08 top 2 bytes: StockApp MFNR 0x34/0x37 -> SPG3 0x2d/0x2e -> ISO 6400 0x26/0x26 */
-	static const float k_dmi_pos_m[11]     = { 52, 49, 46, 44, 42, 41, 40, 38, 37, 36, 36 };
-	static const float k_dmi_neg_m[11]     = { 55, 51, 48, 45, 43, 41, 40, 38, 37, 36, 36 };
+	/* Silicon DMI 0x01011c08 top 2 bytes: StockApp MFNR T100..T400 0x34/0x37 -> T800 0x2e/0x30 -> ISO 6400 0x26/0x26 */
+	static const float k_dmi_pos_m[11]     = { 52, 52, 52, 46, 42, 41, 40, 38, 37, 36, 36 };
+	static const float k_dmi_neg_m[11]     = { 55, 55, 55, 48, 43, 41, 40, 38, 37, 36, 36 };
 	static const float k_dmi_pos_s[11]     = { 45, 45, 42, 42, 40, 41, 43, 38, 37, 36, 36 };
 	static const float k_dmi_neg_s[11]     = { 46, 46, 43, 42, 40, 41, 43, 38, 37, 36, 36 };
 
@@ -3125,10 +3157,11 @@ spg4_eval_stock_nr_asf_profile(float eff_iso, float drc_gain, bool is_mfnr,
 	}
 	uint32_t inear = (t >= 0.5f) ? i1 : i0;
 
-	/* Stock modid=0x250/0x27a high-ADRC (>=1.65) auto-reduces ASF sharpening ~15% to avoid shadow noise boost */
+	/* Stock modid=0x250/0x27a high-ADRC (>=1.85) auto-reduces ASF sharpening up to 15% at ADRC>=2.40
+	 * while keeping full Stock 0x34/0x37 crispness at the 1.80x ADRC indoor sweet spot */
 	float drc_asf_scale = 1.0f;
-	if (drc >= 1.65f) {
-		float dt = (drc - 1.65f) / 0.75f;
+	if (drc >= 1.85f) {
+		float dt = (drc - 1.85f) / 0.55f;
 		if (dt > 1.0f) dt = 1.0f;
 		drc_asf_scale = 1.0f - 0.15f * dt;
 	}
@@ -3188,6 +3221,26 @@ spg4_eval_stock_nr_asf_profile(float eff_iso, float drc_gain, bool is_mfnr,
 	if (dneg > 0x3cL) dneg = 0x3cL;
 	out->asf_dmi_pos_byte = (uint8_t)dpos;
 	out->asf_dmi_neg_byte = (uint8_t)dneg;
+}
+
+bool
+spg4_nr_target_applies(const struct spg_nr_target *t, bool filter_stage, uint32_t stage_idx)
+{
+	if (t == NULL) {
+		return false;
+	}
+	if (filter_stage) {
+		if (t->stage_idx != stage_idx) {
+			return false;
+		}
+		/* In 13-stage 5F-MFNR (SPG4), Stage 10 is the pre-blend ANR pass whose Stock 0x04a48
+		 * preset (0x016c @ T200/T400) intentionally differs from Stage 12 final postfilter
+		 * (0x00d5). Keep Stage 10 bit-exact Stock and only modulate Stage 12 final postfilter. */
+		if (t->kind == SPG_NR_TARGET_ANR_P0_SCALE && t->stage_idx != 12u) {
+			return false;
+		}
+	}
+	return true;
 }
 
 /* ---- Live iOS /dev/redwood-spectra Execution Engine ----------------------------------------- */
@@ -4099,7 +4152,7 @@ sp_apply_live_n4_nr_asf_targets_locked(const struct spg_nr_target *targets, uint
 	uint32_t written = 0u;
 	for (uint32_t i = 0u; i < num_targets; i++) {
 		const struct spg_nr_target *t = &targets[i];
-		if (filter_stage && t->stage_idx != stage_idx) {
+		if (!spg4_nr_target_applies(t, filter_stage, stage_idx)) {
 			continue;
 		}
 		uint32_t val = 0u;
@@ -4256,13 +4309,10 @@ isp_spectra_render_still_mfnr_nv12(const struct isp *isp, const struct redwood_c
 	float max_shift_px = align_res.max_shift_px;
 	uint64_t t_align = mach_absolute_time();
 
-	/* Extreme whip-pan camera motion (<2 usable aligned frames) -> fall back to 1-frame strong-ANR SPG3! */
-	uint32_t non_anchor_cnt = num_frames - 1u;
-	uint32_t dropped_total = align_failed + blur_dropped;
-	uint32_t good_non_anchor = (non_anchor_cnt > dropped_total) ? (non_anchor_cnt - dropped_total) : 0u;
-	if (align_failed >= 3u && good_non_anchor < 2u) {
-		redwood_camera_say("spectra-mfnr: alignment rejected %u/%u frames (good=%u, whip-pan); falling back to 1F SPG3",
-		    align_failed, non_anchor_cnt, good_non_anchor);
+	/* Extreme handheld shake/blur (>=3 of 4 non-anchor frames rejected or blurry) -> fall back to 1F SPG3! */
+	if (spg4_should_fallback_to_single_frame(&align_res, num_frames)) {
+		redwood_camera_say("spectra-mfnr: rejected %u/%u frames (align_fail=%u blur_drop=%u); falling back to 1F SPG3",
+		    align_failed + blur_dropped, num_frames - 1u, align_failed, blur_dropped);
 		return false;
 	}
 
