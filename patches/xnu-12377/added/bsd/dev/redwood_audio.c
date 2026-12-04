@@ -1053,6 +1053,13 @@ audio_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flags
 		hakios_dada_audio_get_aec_config((struct redwood_aec_config *)data);
 		return 0;
 	}
+	if (command == REDWOOD_AUDIO_SET_DSP_CONFIG) {
+		return hakios_dada_audio_set_dsp_config((const struct redwood_speaker_dsp_config *)data);
+	}
+	if (command == REDWOOD_AUDIO_GET_DSP_CONFIG) {
+		hakios_dada_audio_get_dsp_config((struct redwood_speaker_dsp_config *)data);
+		return 0;
+	}
 	if (command != REDWOOD_AUDIO_SET_VOLUME) {
 		return ENOTTY;
 	}

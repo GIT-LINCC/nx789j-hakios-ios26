@@ -53,6 +53,7 @@ BT_C = REPO / "patches/xnu-12377/added/bsd/dev/redwood_bt.c"
 BTSK_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_dada_btsk.c"
 BT_HOOK = REPO / "patches/xnu-12377/bt-hook-t111.patch"
 BLUETOOL_C = REPO / "userland/bluetool_nx789j.c"
+DSP_H = REPO / "patches/xnu-12377/added/bsd/dev/redwood_speaker_dsp.h"
 
 AUDIO_H = REPO / "patches/xnu-12377/added/bsd/sys/redwood_audio.h"
 AUDIO_C = REPO / "patches/xnu-12377/added/bsd/dev/redwood_audio.c"
@@ -370,10 +371,12 @@ main(int argc, char **argv)
 
 DAUDIO_HARNESS_C = r"""
 #include <assert.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include "redwood_speaker_dsp.h"
 
 #define REDWOOD_AUDIO_ROUTE_SPEAKER     0u
 #define REDWOOD_AUDIO_ROUTE_RECEIVER    1u
@@ -540,6 +543,210 @@ main(void)
 	int16_t bm_out[3] = { 0 };
 	hakios_dada_mic_dual_beam_mix(st_in, bm_out, 3u);
 	assert(bm_out[0] == 7000 && bm_out[1] == -32768 && bm_out[2] == 32767);
+
+	/* 6. Wave-2 Dual AW88261 Fixed-Point 5-Band Q30 EQ frequency response verification */
+	{
+		static const double freqs[3] = { 350.0, 1200.0, 3600.0 };
+		double music_db[3] = { 0.0, 0.0, 0.0 };
+		struct redwood_speaker_dsp_state dsp;
+		struct redwood_speaker_dsp_config cfg;
+
+		/* BYPASS preset must be bit-exact passthrough */
+		redwood_speaker_dsp_reset(&dsp, REDWOOD_DSP_PRESET_BYPASS);
+		int16_t bp_in[16] = { 1234, -5678, 32767, -32768, 0, 1, -1, 16384, 500, -500, 100, -100, 42, -42, 777, -777 };
+		int16_t bp_ref[16];
+		memcpy(bp_ref, bp_in, sizeof(bp_in));
+		redwood_speaker_dsp_process(&dsp, bp_in, 8u);
+		assert(memcmp(bp_in, bp_ref, sizeof(bp_in)) == 0);
+
+		for (int fi = 0; fi < 3; fi++) {
+			redwood_speaker_dsp_reset(&dsp, REDWOOD_DSP_PRESET_MUSIC);
+			redwood_speaker_dsp_default_config(REDWOOD_DSP_PRESET_MUSIC, &cfg);
+			cfg.stereo_enable = 0u;
+			cfg.drc_enable = 0u;
+			redwood_speaker_dsp_set_config(&dsp, &cfg);
+
+			double in_e = 0.0, out_e = 0.0;
+			int16_t buf[960 * 2];
+			for (int blk = 0; blk < 6; blk++) {
+				for (int i = 0; i < 960; i++) {
+					double t = (double)(blk * 960 + i) / 48000.0;
+					int16_t s = (int16_t)lround(6000.0 * sin(2.0 * 3.14159265358979323846 * freqs[fi] * t));
+					buf[2 * i] = s;
+					buf[2 * i + 1] = s;
+					if (blk >= 3) in_e += (double)s * (double)s;
+				}
+				redwood_speaker_dsp_process(&dsp, buf, 960u);
+				if (blk >= 3) {
+					for (int i = 0; i < 960; i++) {
+						out_e += (double)buf[2 * i] * (double)buf[2 * i];
+					}
+				}
+			}
+			music_db[fi] = 10.0 * log10(out_e / in_e);
+		}
+		printf("  [PASS] Fixed-point 5-Band Q30 EQ (MUSIC): 350Hz=%+.2fdB, 1.2kHz=%+.2fdB, 3.6kHz=%+.2fdB\n",
+		    music_db[0], music_db[1], music_db[2]);
+		assert(music_db[0] > 1.2 && music_db[0] < 3.5);
+		assert(music_db[1] < -1.0 && music_db[1] > -3.5);
+		assert(music_db[2] > 1.0 && music_db[2] < 3.5);
+
+		/* VOICE preset: attenuate 150 Hz rumble, boost 2.4 kHz vocal presence */
+		double voice_150 = 0.0, voice_2400 = 0.0;
+		for (int fi = 0; fi < 2; fi++) {
+			double fhz = (fi == 0) ? 150.0 : 2400.0;
+			redwood_speaker_dsp_reset(&dsp, REDWOOD_DSP_PRESET_VOICE);
+			redwood_speaker_dsp_default_config(REDWOOD_DSP_PRESET_VOICE, &cfg);
+			cfg.stereo_enable = 0u;
+			cfg.drc_enable = 0u;
+			redwood_speaker_dsp_set_config(&dsp, &cfg);
+			double in_e = 0.0, out_e = 0.0;
+			int16_t buf[960 * 2];
+			for (int blk = 0; blk < 6; blk++) {
+				for (int i = 0; i < 960; i++) {
+					double t = (double)(blk * 960 + i) / 48000.0;
+					int16_t s = (int16_t)lround(6000.0 * sin(2.0 * 3.14159265358979323846 * fhz * t));
+					buf[2 * i] = s;
+					buf[2 * i + 1] = s;
+					if (blk >= 3) in_e += (double)s * (double)s;
+				}
+				redwood_speaker_dsp_process(&dsp, buf, 960u);
+				if (blk >= 3) {
+					for (int i = 0; i < 960; i++) {
+						out_e += (double)buf[2 * i] * (double)buf[2 * i];
+					}
+				}
+			}
+			if (fi == 0) voice_150 = 10.0 * log10(out_e / in_e);
+			else voice_2400 = 10.0 * log10(out_e / in_e);
+		}
+		printf("  [PASS] Fixed-point 5-Band Q30 EQ (VOICE): 150Hz=%+.2fdB, 2.4kHz=%+.2fdB\n",
+		    voice_150, voice_2400);
+		assert(voice_150 < -2.0 && voice_2400 > 1.5);
+	}
+
+	/* 7. Dual-AW88261 Stereo Field Balance: asymmetric L/R trim + M/S width + micro-delay align */
+	{
+		struct redwood_speaker_dsp_state dsp;
+		struct redwood_speaker_dsp_config cfg;
+		redwood_speaker_dsp_reset(&dsp, REDWOOD_DSP_PRESET_GAME);
+		redwood_speaker_dsp_default_config(REDWOOD_DSP_PRESET_GAME, &cfg);
+		cfg.eq_enable = 0u;
+		cfg.drc_enable = 0u;
+		cfg.stereo_enable = 1u;
+		cfg.trim_l_q15 = REDWOOD_DSP_DEFAULT_TRIM_L; /* 30800 = -0.54 dB */
+		cfg.trim_r_q15 = REDWOOD_DSP_DEFAULT_TRIM_R; /* 32768 =  0.00 dB */
+		cfg.width_q15 = 40960u;                      /* 1.25x */
+		cfg.delay_l = 0u;
+		cfg.delay_r = 0u;
+		redwood_speaker_dsp_set_config(&dsp, &cfg);
+
+		/* Mono input: L gets trim_l (30800/32768), R gets 1.0x */
+		int16_t mono_b[2] = { 10000, 10000 };
+		redwood_speaker_dsp_process(&dsp, mono_b, 1u);
+		assert(mono_b[0] >= 9395 && mono_b[0] <= 9405);
+		assert(mono_b[1] == 10000);
+
+		/* Pure anti-phase stereo input: M/S 1.25x widens R to -5000 and L to +5000*trim_l */
+		int16_t wide_b[2] = { 4000, -4000 };
+		redwood_speaker_dsp_process(&dsp, wide_b, 1u);
+		assert(wide_b[1] == -5000);
+		assert(wide_b[0] >= 4695 && wide_b[0] <= 4705);
+
+		/* Micro-delay alignment: delay_l=3 delays L impulse by exact 3 samples while R stays at sample 0 */
+		redwood_speaker_dsp_reset(&dsp, REDWOOD_DSP_PRESET_MUSIC);
+		cfg.trim_l_q15 = 32768u; cfg.trim_r_q15 = 32768u; cfg.width_q15 = 32768u;
+		cfg.delay_l = 3u; cfg.delay_r = 0u;
+		redwood_speaker_dsp_set_config(&dsp, &cfg);
+		int16_t imp[16];
+		memset(imp, 0, sizeof(imp));
+		imp[0] = 12000; imp[1] = 12000;
+		redwood_speaker_dsp_process(&dsp, imp, 8u);
+		assert(imp[1] == 12000 && imp[0] == 0 && imp[2] == 0 && imp[4] == 0 && imp[6] == 12000);
+	}
+
+	/* 8. Stereo-Linked Soft-Knee DRC + Zero-Clipping Peak Limiter under full-scale + EQ boost stress */
+	{
+		struct redwood_speaker_dsp_state dsp;
+		redwood_speaker_dsp_reset(&dsp, REDWOOD_DSP_PRESET_MUSIC);
+		int16_t hot[960 * 2];
+		for (int blk = 0; blk < 6; blk++) {
+			for (int i = 0; i < 960; i++) {
+				if (blk == 0 && i < 64) {
+					/* Hard square-wave transient at +-32767 */
+					hot[2 * i] = (i & 1) ? 32767 : -32767;
+					hot[2 * i + 1] = (i & 1) ? 32767 : -32767;
+				} else if (blk == 5) {
+					/* Asymmetric full-scale L with quiet R -> stereo-linked attenuation */
+					hot[2 * i] = 32767;
+					hot[2 * i + 1] = 8000;
+				} else {
+					/* Full-scale 350 Hz + 3.6 kHz sum hitting both positive MUSIC EQ peaks */
+					double t = (double)(blk * 960 + i) / 48000.0;
+					double v = 0.55 * sin(2.0 * 3.14159265358979323846 * 350.0 * t) +
+					           0.55 * sin(2.0 * 3.14159265358979323846 * 3600.0 * t);
+					if (v > 1.0) v = 1.0;
+					if (v < -1.0) v = -1.0;
+					int16_t s = (int16_t)lround(32767.0 * v);
+					hot[2 * i] = s;
+					hot[2 * i + 1] = s;
+				}
+			}
+			redwood_speaker_dsp_process(&dsp, hot, 960u);
+			for (int i = 0; i < 960 * 2; i++) {
+				int32_t a = hot[i] < 0 ? -(int32_t)hot[i] : (int32_t)hot[i];
+				assert(a <= (int32_t)REDWOOD_DSP_DEFAULT_CEILING);
+			}
+		}
+		printf("  [PASS] Soft-knee DRC + Limiter: frames=%llu drc_f=%llu lim=%llu clip=%llu min_g=%u peak_out=%u (<=%u)\n",
+		    (unsigned long long)dsp.stats.frames, (unsigned long long)dsp.stats.drc_active_frames,
+		    (unsigned long long)dsp.stats.limiter_hits, (unsigned long long)dsp.stats.clipped_samples,
+		    dsp.stats.min_gain_q15, dsp.stats.peak_out, REDWOOD_DSP_DEFAULT_CEILING);
+		assert(dsp.stats.clipped_samples == 0u);
+		assert(dsp.stats.peak_out <= REDWOOD_DSP_DEFAULT_CEILING);
+		assert(dsp.stats.drc_active_frames > 0u);
+		assert(dsp.stats.limiter_hits > 0u);
+		assert(dsp.stats.min_gain_q15 < REDWOOD_DSP_Q15_ONE);
+	}
+
+	/* 9. 10 ms De-Pop Crossfade Ramp Engine: zero step click across SPEAKER -> BT_A2DP -> SPEAKER -> RECEIVER */
+	{
+		struct redwood_depop_ramp ramp;
+		int16_t pbuf[960 * 2];
+		int16_t prev_l = 20000;
+		int32_t max_step = 0;
+
+		redwood_depop_init(&ramp, REDWOOD_AUDIO_ROUTE_SPEAKER, true);
+		/* Request hot switch SPEAKER -> BT_A2DP (external silence) */
+		redwood_depop_request_route(&ramp, REDWOOD_AUDIO_ROUTE_BT_A2DP, false);
+		for (int i = 0; i < 960; i++) { pbuf[2 * i] = 20000; pbuf[2 * i + 1] = 20000; }
+		assert(redwood_depop_apply(&ramp, pbuf, 960u, false) == true);
+		assert(redwood_depop_is_silent(&ramp) && ramp.active_route == REDWOOD_AUDIO_ROUTE_BT_A2DP);
+		for (int i = 0; i < 960; i++) {
+			int32_t d = (int32_t)pbuf[2 * i] - (int32_t)prev_l;
+			if (d < 0) d = -d;
+			if (d > max_step) max_step = d;
+			prev_l = pbuf[2 * i];
+		}
+		/* Second half of 20 ms period MUST be strictly zero (clean hardware amp off window) */
+		for (int i = 480; i < 960; i++) {
+			assert(pbuf[2 * i] == 0 && pbuf[2 * i + 1] == 0);
+		}
+		/* Hot switch back BT_A2DP -> SPEAKER: smooth 10 ms fade-in */
+		redwood_depop_request_route(&ramp, REDWOOD_AUDIO_ROUTE_SPEAKER, true);
+		for (int i = 0; i < 960; i++) { pbuf[2 * i] = 20000; pbuf[2 * i + 1] = 20000; }
+		(void)redwood_depop_apply(&ramp, pbuf, 960u, true);
+		assert(ramp.mode == REDWOOD_DEPOP_OPEN && ramp.gain_q15 == REDWOOD_DSP_Q15_ONE);
+		for (int i = 0; i < 960; i++) {
+			int32_t d = (int32_t)pbuf[2 * i] - (int32_t)prev_l;
+			if (d < 0) d = -d;
+			if (d > max_step) max_step = d;
+			prev_l = pbuf[2 * i];
+		}
+		printf("  [PASS] 10 ms De-Pop crossfade ramp: max adjacent sample delta=%d/32768 (<=64, transitions=%u)\n",
+		    max_step, ramp.transitions);
+		assert(max_step <= 64);
+	}
 
 	printf("ALL_DAUDIO_ADV_TESTS_PASS\n");
 	return 0;
@@ -713,6 +920,9 @@ struct AudioServerPlugInDriverInterface {
 
 extern AudioServerPlugInDriverRef redwood_audio_test_driver(void);
 extern void redwood_audio_test_reset(void);
+extern void redwood_audio_test_poll_bt(void);
+extern uint32_t redwood_audio_test_get_route(void);
+extern uint32_t redwood_audio_test_ramp_gain(void);
 extern uint32_t redwood_audio_resolve_route(bool bt_hfp_active, bool bt_a2dp_active, bool usbc_connected, UInt32 spk_src);
 
 struct redwood_mic_config {
@@ -757,6 +967,10 @@ static struct redwood_mic_config g_kernel_mic_cfg = { 0, 1, 1, 3, 0, 0 };
 static uint32_t g_kernel_mic_cfg_calls = 0;
 static uint32_t g_prop_changes = 0;
 static uint64_t g_clock = 1000000;
+static char g_mock_bt_audio_link[256] = "";
+static bool g_capture_audio_writes = false;
+static int16_t g_audio_out_cap[4096 * 2];
+static uint32_t g_audio_out_frames = 0;
 
 void host_mach_timebase_info(mach_timebase_info_data_t *info) { info->numer = 125; info->denom = 3; }
 UInt64 host_mach_absolute_time(void) { return __atomic_add_fetch(&g_clock, 1000, __ATOMIC_RELAXED); }
@@ -833,11 +1047,17 @@ ssize_t host_read(int fd, void *buf, size_t n) {
 }
 
 ssize_t host_write(int fd, const void *buf, size_t n) {
-	(void)buf;
 	if (fd == 2) return (ssize_t)n;
 	int idx = fd - FD_BASE;
 	pthread_mutex_lock(&g_fd_mtx);
 	bool ok = (idx >= 0 && idx < FD_SLOTS && g_fd_kind[idx] == FD_AUDIO);
+	if (ok && g_capture_audio_writes && buf != NULL) {
+		uint32_t f = (uint32_t)(n / (2u * sizeof(int16_t)));
+		if (g_audio_out_frames + f <= 4096u) {
+			memcpy(&g_audio_out_cap[g_audio_out_frames * 2u], buf, (size_t)f * 2u * sizeof(int16_t));
+			g_audio_out_frames += f;
+		}
+	}
 	pthread_mutex_unlock(&g_fd_mtx);
 	if (!ok) { errno = EBADF; return -1; }
 	return (ssize_t)n;
@@ -887,7 +1107,14 @@ int host_ioctl(int fd, unsigned long req, ...) {
 }
 
 int host_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen) {
-	(void)oldp; (void)oldlenp;
+	if (strcmp(name, "hw.nx789j_bt_audio_link") == 0 && oldp != NULL && oldlenp != NULL) {
+		if (g_mock_bt_audio_link[0] == '\0') { errno = ENOENT; return -1; }
+		size_t need = strlen(g_mock_bt_audio_link) + 1u;
+		size_t copy = (*oldlenp < need) ? *oldlenp : need;
+		memcpy(oldp, g_mock_bt_audio_link, copy);
+		*oldlenp = copy;
+		return 0;
+	}
 	if (strcmp(name, "hw.nx789j_voice_mode") == 0 && newp != NULL && newlen == sizeof(int)) {
 		int v = *(const int *)newp;
 		if (v < 0 || v > 2) { errno = EINVAL; return -1; }
@@ -1060,6 +1287,77 @@ main(void)
 	printf("  [PASS] Stress: 2000 start/stop cycles, %llu clean mic reads, 0 bad/reused-fd reads, stereo+ref verified\n",
 	    (unsigned long long)g_fd_good_mic_reads);
 
+	/* 6. Wave-2: Glitch-free BT A2DP (SBC/AAC) <-> HFP (mSBC) <-> Speaker hot-switch & 10 ms de-pop ramp */
+	{
+		int16_t const_tone[480 * 2];
+		for (int i = 0; i < 480; i++) {
+			const_tone[2 * i] = 20000;
+			const_tone[2 * i + 1] = 20000;
+		}
+		g_mock_bt_audio_link[0] = '\0';
+		g_audio_out_frames = 0;
+		g_capture_audio_writes = true;
+
+		/* Start Speaker -> 480 samples fade-in + 480 samples steady full scale */
+		assert((*drv)->StartIO(drv, OBJ_SPEAKER, 1) == 0);
+		assert((*drv)->DoIOOperation(drv, OBJ_SPEAKER, OBJ_SPEAKER_OUT, 1, 'rite', 480, NULL, const_tone, NULL) == 0);
+		assert(redwood_audio_test_ramp_gain() == 32768u);
+		assert((*drv)->DoIOOperation(drv, OBJ_SPEAKER, OBJ_SPEAKER_OUT, 1, 'rite', 480, NULL, const_tone, NULL) == 0);
+		assert(g_audio_out_cap[(480 + 10) * 2] == 20000);
+
+		/* Hot-switch SPEAKER -> BT A2DP (SBC): must fade out smoothly to 0 in 480 samples, then stay 0 */
+		snprintf(g_mock_bt_audio_link, sizeof(g_mock_bt_audio_link),
+		    "srv=1 acl=1 sco=0 iso=0 a2dp=1 a2dp_codec=1 hfp_codec=0 hint=2 acl_tx=10 sco_tx=0 a2dp_tx=10");
+		redwood_audio_test_poll_bt();
+		assert(redwood_audio_test_get_route() == 2u && g_kernel_route == 2u);
+		assert((*drv)->DoIOOperation(drv, OBJ_SPEAKER, OBJ_SPEAKER_OUT, 1, 'rite', 480, NULL, const_tone, NULL) == 0);
+		assert(redwood_audio_test_ramp_gain() == 0u);
+		assert((*drv)->DoIOOperation(drv, OBJ_SPEAKER, OBJ_SPEAKER_OUT, 1, 'rite', 480, NULL, const_tone, NULL) == 0);
+		for (uint32_t i = 480u * 3u; i < 480u * 4u; i++) {
+			assert(g_audio_out_cap[i * 2u] == 0 && g_audio_out_cap[i * 2u + 1u] == 0);
+		}
+
+		/* Upgrade BT A2DP -> BT HFP (mSBC): local output stays strictly silent */
+		snprintf(g_mock_bt_audio_link, sizeof(g_mock_bt_audio_link),
+		    "srv=1 acl=1 sco=1 iso=0 a2dp=1 a2dp_codec=1 hfp_codec=2 hint=3 acl_tx=20 sco_tx=5 a2dp_tx=10");
+		redwood_audio_test_poll_bt();
+		assert(redwood_audio_test_get_route() == 3u && g_kernel_route == 3u);
+		assert((*drv)->DoIOOperation(drv, OBJ_SPEAKER, OBJ_SPEAKER_OUT, 1, 'rite', 480, NULL, const_tone, NULL) == 0);
+		for (uint32_t i = 480u * 4u; i < 480u * 5u; i++) {
+			assert(g_audio_out_cap[i * 2u] == 0);
+		}
+
+		/* Return BT HFP -> BT A2DP (AAC) -> SPEAKER: smooth 10 ms fade-in back to 20000 */
+		snprintf(g_mock_bt_audio_link, sizeof(g_mock_bt_audio_link),
+		    "srv=1 acl=1 sco=0 iso=0 a2dp=1 a2dp_codec=2 hfp_codec=0 hint=2 acl_tx=30 sco_tx=5 a2dp_tx=20");
+		redwood_audio_test_poll_bt();
+		assert(redwood_audio_test_get_route() == 2u && g_kernel_route == 2u);
+
+		snprintf(g_mock_bt_audio_link, sizeof(g_mock_bt_audio_link),
+		    "srv=1 acl=0 sco=0 iso=0 a2dp=0 a2dp_codec=0 hfp_codec=0 hint=0 acl_tx=30 sco_tx=5 a2dp_tx=20");
+		redwood_audio_test_poll_bt();
+		assert(redwood_audio_test_get_route() == 0u && g_kernel_route == 0u);
+		assert((*drv)->DoIOOperation(drv, OBJ_SPEAKER, OBJ_SPEAKER_OUT, 1, 'rite', 480, NULL, const_tone, NULL) == 0);
+		assert(redwood_audio_test_ramp_gain() == 32768u);
+		assert((*drv)->DoIOOperation(drv, OBJ_SPEAKER, OBJ_SPEAKER_OUT, 1, 'rite', 480, NULL, const_tone, NULL) == 0);
+		assert(g_audio_out_cap[(480u * 6u + 10u) * 2u] == 20000);
+
+		/* Verify ZERO pop across entire 3360-frame hot-switch timeline (max adjacent step <= 64) */
+		int32_t max_delta = 0;
+		for (uint32_t i = 1; i < g_audio_out_frames; i++) {
+			int32_t d = (int32_t)g_audio_out_cap[i * 2u] - (int32_t)g_audio_out_cap[(i - 1u) * 2u];
+			if (d < 0) d = -d;
+			if (d > max_delta) max_delta = d;
+		}
+		printf("  [PASS] BT A2DP(SBC/AAC) <-> HFP(mSBC) <-> Speaker hot-switch: %u frames, max sample delta=%d/32768 (<=64)\n",
+		    g_audio_out_frames, max_delta);
+		assert(max_delta <= 64);
+
+		g_capture_audio_writes = false;
+		g_mock_bt_audio_link[0] = '\0';
+		assert((*drv)->StopIO(drv, OBJ_SPEAKER, 1) == 0);
+	}
+
 	redwood_audio_test_reset();
 	printf("ALL_AUDIO_PLUGIN_ADV_TESTS_PASS\n");
 	return 0;
@@ -1069,7 +1367,7 @@ main(void)
 
 def check_pure_lf() -> None:
     print("[1/7] Checking pure LF (CR=0) across all P1 BT & Audio files...")
-    files = (BT_H, BT_C, BTSK_C, BT_HOOK, BLUETOOL_C, AUDIO_H, AUDIO_C, SPEAKER_C, DAUDIO_C, PLUGIN_C, THIS_PY)
+    files = (BT_H, BT_C, BTSK_C, BT_HOOK, BLUETOOL_C, AUDIO_H, AUDIO_C, SPEAKER_C, DSP_H, DAUDIO_C, PLUGIN_C, THIS_PY)
     for p in files:
         assert p.is_file(), f"missing file: {p}"
         assert b"\r" not in p.read_bytes(), f"CR byte found in {p}"
@@ -1083,12 +1381,29 @@ def check_static_invariants() -> None:
     aud = AUDIO_C.read_text(encoding="utf-8")
     plg = PLUGIN_C.read_text(encoding="utf-8")
     hook = BT_HOOK.read_text(encoding="utf-8")
+    btc = BT_C.read_text(encoding="utf-8")
+    dsph = DSP_H.read_text(encoding="utf-8")
 
     # AW88261 hardware safety + M7 profile=10 + EXTERNAL off
     assert "#define ACF_PROFILE_RECEIVER    10" in spk
     assert "#define SYSCTRL_RCV_MODE        (1u << 7)" in spk
     assert "#define REDWOOD_SPK_ROUTE_EXTERNAL  2u" in spk
     assert "reg == AW_ID || reg >= 0x70" in spk
+
+    # Wave-2 dual AW88261 fixed-point DSP + de-pop ordering (DSP MUST precede redwood_guard_process)
+    assert '#include "redwood_speaker_dsp.h"' in dau
+    assert "redwood_speaker_dsp_process(" in dau
+    assert "redwood_depop_apply(" in dau
+    assert dau.index("redwood_speaker_dsp_process(") < dau.index("redwood_guard_process(")
+    assert "nx789j_audio_dsp" in dau and "nx789j_audio_dsp_stats" in dau
+    dsph_code = re.sub(r"/\*.*?\*/", "", dsph, flags=re.S)
+    assert not re.search(r"\b(float|double)\b", dsph_code), "FP type found in redwood_speaker_dsp.h code"
+
+    # Wave-2 BT A2DP/HFP live link telemetry & HAL hot-switch invariants
+    assert "redwood_bt_inspect_acl_audio(" in btc
+    assert "nx789j_bt_audio_link" in btc
+    assert "hw.nx789j_bt_audio_link" in plg
+    assert "speaker_write_with_depop(" in plg
 
     # WCD9395 + TX Macro + AudioReach + AEC + 5-way route invariants
     assert "wr(txm + 0x0480, (rd(txm + 0x0480) | 0x10u) & ~0x20u);" in dau
@@ -1110,6 +1425,7 @@ def check_static_invariants() -> None:
         "REDWOOD_AUDIO_SET_MIC_CONFIG", "REDWOOD_AUDIO_GET_MIC_CONFIG",
         "REDWOOD_AUDIO_READ_REF",
         "REDWOOD_AUDIO_SET_AEC_CONFIG", "REDWOOD_AUDIO_GET_AEC_CONFIG",
+        "REDWOOD_AUDIO_SET_DSP_CONFIG", "REDWOOD_AUDIO_GET_DSP_CONFIG",
     ):
         assert tok in aud, f"missing {tok} in redwood_audio.c"
 
@@ -1188,7 +1504,8 @@ def run_daudio_asan_tests() -> None:
             "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
             "-Wall", "-Wextra", "-Werror",
             "-DHAKIOS_DAUDIO_HOST_TEST=1",
-            str(DAUDIO_C), str(harness), "-o", str(exe),
+            f"-I{DAUDIO_C.parent}",
+            str(DAUDIO_C), str(harness), "-lm", "-o", str(exe),
         ]
         res = subprocess.run(cmd, capture_output=True, text=True)
         if res.returncode != 0:

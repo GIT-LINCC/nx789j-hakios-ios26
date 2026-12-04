@@ -445,6 +445,223 @@ bluetool_decide_action(const char *script, const char *stats)
 	return BT_ACT_WAIT_AUTO;
 }
 
+#define BT_AUDIO_ROUTE_SPEAKER          0u
+#define BT_AUDIO_ROUTE_RECEIVER         1u
+#define BT_AUDIO_ROUTE_BT_A2DP          2u
+#define BT_AUDIO_ROUTE_BT_HFP           3u
+#define BT_AUDIO_ROUTE_USBC             4u
+#define BT_AUDIO_ROUTE_DEBOUNCE_TICKS   3u /* 3 * 250 ms = 750 ms glitch-free exit debounce */
+
+struct bt_audio_link_state {
+	uint32_t serving;
+	uint32_t acl;
+	uint32_t sco;
+	uint32_t iso;
+	uint32_t a2dp;
+	uint32_t a2dp_codec;    /* 0=none, 1=SBC, 2=AAC, 3=other */
+	uint32_t hfp_codec;     /* 0=none, 1=CVSD, 2=mSBC */
+	uint32_t hint;          /* 0=local, 2=BT_A2DP, 3=BT_HFP */
+	uint32_t acl_tx;
+	uint32_t sco_tx;
+	uint32_t a2dp_tx;
+};
+
+struct bt_route_fsm {
+	uint32_t saved_local_route; /* BT_AUDIO_ROUTE_SPEAKER or BT_AUDIO_ROUTE_RECEIVER */
+	uint32_t active_bt_route;   /* 0=local, 2=BT_A2DP, 3=BT_HFP */
+	uint32_t exit_debounce;     /* consecutive ticks requesting downgrade / exit from BT */
+	uint32_t pending_route;     /* target route waiting for debounce completion */
+	uint32_t switches;
+};
+
+static bool
+bt_parse_kv_u32(const char *s, const char *key, uint32_t *val_out)
+{
+	size_t klen;
+	const char *p;
+
+	if (s == NULL || key == NULL || val_out == NULL) {
+		return false;
+	}
+	klen = strlen(key);
+	p = s;
+	while ((p = strstr(p, key)) != NULL) {
+		if (p == s || p[-1] == ' ' || p[-1] == '\t') {
+			const char *q = p + klen;
+			uint32_t v = 0;
+			bool any = false;
+
+			while (*q >= '0' && *q <= '9') {
+				uint32_t d = (uint32_t)(*q - '0');
+				if (v > (0xffffffffu - d) / 10u) {
+					v = 0xffffffffu;
+				} else {
+					v = v * 10u + d;
+				}
+				any = true;
+				q++;
+			}
+			if (any) {
+				*val_out = v;
+				return true;
+			}
+		}
+		p += klen;
+	}
+	return false;
+}
+
+static bool
+bluetool_parse_bt_audio_link(const char *s, struct bt_audio_link_state *out)
+{
+	if (out == NULL) {
+		return false;
+	}
+	memset(out, 0, sizeof(*out));
+	if (s == NULL || s[0] == '\0') {
+		return false;
+	}
+	if (!bt_parse_kv_u32(s, "srv=", &out->serving)) {
+		return false;
+	}
+	(void)bt_parse_kv_u32(s, "acl=", &out->acl);
+	(void)bt_parse_kv_u32(s, "sco=", &out->sco);
+	(void)bt_parse_kv_u32(s, "iso=", &out->iso);
+	(void)bt_parse_kv_u32(s, "a2dp=", &out->a2dp);
+	(void)bt_parse_kv_u32(s, "a2dp_codec=", &out->a2dp_codec);
+	(void)bt_parse_kv_u32(s, "hfp_codec=", &out->hfp_codec);
+	(void)bt_parse_kv_u32(s, "hint=", &out->hint);
+	(void)bt_parse_kv_u32(s, "acl_tx=", &out->acl_tx);
+	(void)bt_parse_kv_u32(s, "sco_tx=", &out->sco_tx);
+	(void)bt_parse_kv_u32(s, "a2dp_tx=", &out->a2dp_tx);
+	return true;
+}
+
+/*
+ * Glitch-free BT A2DP/HFP audio route state machine (250 ms tick):
+ *   - Unified priority matching RedwoodAudio: BT_HFP > USBC > BT_A2DP > RECEIVER > SPEAKER.
+ *   - Immediate entry/upgrade into BT_A2DP or BT_HFP (0-tick) to prevent local speaker leak.
+ *   - 3-tick (750 ms) debounce on BT_HFP -> BT_A2DP or BT -> LOCAL exit so track skips or
+ *     brief eSCO renegotiation never pop back to speakers.
+ *   - Immediate recovery to saved local route (SPEAKER or RECEIVER) if controller stops serving.
+ */
+static void
+bluetool_bt_audio_route_step(struct bt_route_fsm *fsm, const struct bt_audio_link_state *link,
+    uint32_t cur_sys_route, bool *apply_out, uint32_t *target_out)
+{
+	bool bt_serving = (link != NULL && link->serving != 0u);
+	bool bt_hfp = bt_serving && (link->sco > 0u);
+	bool bt_a2dp = bt_serving && (link->a2dp != 0u || link->hint == BT_AUDIO_ROUTE_BT_A2DP);
+	uint32_t want;
+
+	if (apply_out != NULL) {
+		*apply_out = false;
+	}
+	if (target_out != NULL) {
+		*target_out = cur_sys_route;
+	}
+	if (fsm == NULL) {
+		return;
+	}
+	/* Respect USB-C audio unless HFP voice call takes top priority */
+	if (cur_sys_route == BT_AUDIO_ROUTE_USBC && !bt_hfp) {
+		fsm->active_bt_route = 0u;
+		fsm->exit_debounce = 0u;
+		return;
+	}
+	/* Remember user's active local route before BT takes ownership */
+	if (fsm->active_bt_route == 0u &&
+	    (cur_sys_route == BT_AUDIO_ROUTE_SPEAKER || cur_sys_route == BT_AUDIO_ROUTE_RECEIVER)) {
+		fsm->saved_local_route = cur_sys_route;
+	}
+
+	if (bt_hfp) {
+		want = BT_AUDIO_ROUTE_BT_HFP;
+	} else if (bt_a2dp) {
+		want = BT_AUDIO_ROUTE_BT_A2DP;
+	} else {
+		want = (fsm->saved_local_route == BT_AUDIO_ROUTE_RECEIVER) ?
+		    BT_AUDIO_ROUTE_RECEIVER : BT_AUDIO_ROUTE_SPEAKER;
+	}
+
+	/* Fast entry / upgrade into BT_HFP or BT_A2DP */
+	if (want == BT_AUDIO_ROUTE_BT_HFP) {
+		fsm->exit_debounce = 0u;
+		fsm->pending_route = want;
+		fsm->active_bt_route = BT_AUDIO_ROUTE_BT_HFP;
+		if (cur_sys_route != BT_AUDIO_ROUTE_BT_HFP) {
+			if (apply_out != NULL) {
+				*apply_out = true;
+			}
+			if (target_out != NULL) {
+				*target_out = BT_AUDIO_ROUTE_BT_HFP;
+			}
+			fsm->switches++;
+		}
+		return;
+	}
+	if (want == BT_AUDIO_ROUTE_BT_A2DP && fsm->active_bt_route == 0u) {
+		fsm->exit_debounce = 0u;
+		fsm->pending_route = want;
+		fsm->active_bt_route = BT_AUDIO_ROUTE_BT_A2DP;
+		if (cur_sys_route != BT_AUDIO_ROUTE_BT_A2DP) {
+			if (apply_out != NULL) {
+				*apply_out = true;
+			}
+			if (target_out != NULL) {
+				*target_out = BT_AUDIO_ROUTE_BT_A2DP;
+			}
+			fsm->switches++;
+		}
+		return;
+	}
+
+	/* Downgrade (BT_HFP -> BT_A2DP) or exit (BT -> LOCAL) */
+	if (fsm->active_bt_route != 0u && want != fsm->active_bt_route) {
+		if (!bt_serving) {
+			/* Controller went down/reset: restore local route immediately */
+			fsm->active_bt_route = 0u;
+			fsm->exit_debounce = 0u;
+			fsm->pending_route = want;
+			if (cur_sys_route != want) {
+				if (apply_out != NULL) {
+					*apply_out = true;
+				}
+				if (target_out != NULL) {
+					*target_out = want;
+				}
+				fsm->switches++;
+			}
+			return;
+		}
+		if (want == fsm->pending_route) {
+			fsm->exit_debounce++;
+		} else {
+			fsm->pending_route = want;
+			fsm->exit_debounce = 1u;
+		}
+		if (fsm->exit_debounce >= BT_AUDIO_ROUTE_DEBOUNCE_TICKS) {
+			fsm->exit_debounce = 0u;
+			fsm->active_bt_route = (want == BT_AUDIO_ROUTE_BT_A2DP ||
+			    want == BT_AUDIO_ROUTE_BT_HFP) ? want : 0u;
+			if (cur_sys_route != want) {
+				if (apply_out != NULL) {
+					*apply_out = true;
+				}
+				if (target_out != NULL) {
+					*target_out = want;
+				}
+				fsm->switches++;
+			}
+		}
+		return;
+	}
+
+	/* Settled */
+	fsm->exit_debounce = 0u;
+	fsm->pending_route = want;
+}
+
 static bool
 ensure_kernel_bt_ready(const char *script, char *diag_out, size_t diag_cap)
 {
@@ -569,6 +786,70 @@ answer_message(xpc_object_t message)
 	xpc_release(reply);
 }
 
+static struct bt_route_fsm g_bt_route_fsm;
+
+static void
+write_bt_audio_state_file(uint32_t route, const struct bt_audio_link_state *lnk)
+{
+	static const char kStatePath[] = "/tmp/redwood_bt_audio_state";
+	static const char kStateTmp[] = "/tmp/.redwood_bt_audio_state.tmp";
+	char buf[160];
+	int n = snprintf(buf, sizeof(buf),
+	    "route=%u srv=%u acl=%u sco=%u a2dp=%u a2dp_codec=%u hfp_codec=%u switches=%u\n",
+	    route, lnk->serving, lnk->acl, lnk->sco, lnk->a2dp,
+	    lnk->a2dp_codec, lnk->hfp_codec, g_bt_route_fsm.switches);
+	if (n <= 0 || (size_t)n >= sizeof(buf)) {
+		return;
+	}
+	int fd = open(kStateTmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (fd < 0) {
+		return;
+	}
+	ssize_t wr = write(fd, buf, (size_t)n);
+	close(fd);
+	if (wr == (ssize_t)n) {
+		(void)rename(kStateTmp, kStatePath);
+	} else {
+		(void)unlink(kStateTmp);
+	}
+}
+
+static void
+bt_audio_route_poll_tick(void)
+{
+	char link_buf[256];
+	size_t link_len = sizeof(link_buf) - 1u;
+	struct bt_audio_link_state lnk;
+	uint32_t cur_route = BT_AUDIO_ROUTE_SPEAKER;
+	size_t rlen = sizeof(cur_route);
+	bool apply = false;
+	uint32_t target = BT_AUDIO_ROUTE_SPEAKER;
+
+	if (g_stopping) {
+		return;
+	}
+	if (sysctlbyname("hw.nx789j_bt_audio_link", link_buf, &link_len, NULL, 0) != 0) {
+		return;
+	}
+	link_buf[link_len < sizeof(link_buf) ? link_len : sizeof(link_buf) - 1u] = '\0';
+	if (!bluetool_parse_bt_audio_link(link_buf, &lnk)) {
+		return;
+	}
+	if (sysctlbyname("hw.nx789j_audio_route", &cur_route, &rlen, NULL, 0) != 0) {
+		return;
+	}
+	bluetool_bt_audio_route_step(&g_bt_route_fsm, &lnk, cur_route, &apply, &target);
+	if (apply) {
+		int next_r = (int)target;
+		int rc = sysctlbyname("hw.nx789j_audio_route", NULL, NULL, &next_r, sizeof(next_r));
+		fprintf(stderr, "bluetool: bt audio route %u -> %u (a2dp=%u/%u sco=%u/%u rc=%d)\n",
+		    cur_route, target, lnk.a2dp, lnk.a2dp_codec, lnk.sco, lnk.hfp_codec, rc);
+		if (rc == 0) {
+			write_bt_audio_state_file(target, &lnk);
+		}
+	}
+}
+
 int
 main(void)
 {
@@ -601,6 +882,21 @@ main(void)
 		xpc_connection_resume((xpc_connection_t)peer);
 	});
 	xpc_connection_resume(listener);
-	fprintf(stderr, "bluetool: serving com.apple.BlueTool (NX789J QCC2072 Stage 3)\n");
+
+	dispatch_queue_t route_q = dispatch_queue_create("com.redwood.bluetool.route", DISPATCH_QUEUE_SERIAL);
+	if (route_q != NULL) {
+		dispatch_source_t route_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, route_q);
+		if (route_timer != NULL) {
+			dispatch_source_set_timer(route_timer,
+			    dispatch_time(DISPATCH_TIME_NOW, 250LL * 1000000LL),
+			    250ULL * 1000000ULL, 50ULL * 1000000ULL);
+			dispatch_source_set_event_handler(route_timer, ^{
+				bt_audio_route_poll_tick();
+			});
+			dispatch_resume(route_timer);
+		}
+	}
+
+	fprintf(stderr, "bluetool: serving com.apple.BlueTool (NX789J QCC2072 Stage 3 + BT audio router)\n");
 	dispatch_main();
 }
