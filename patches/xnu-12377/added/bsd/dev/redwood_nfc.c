@@ -215,11 +215,17 @@ rwnfc_recv_frame(struct rwnfc_ctx *ctx, uint8_t *buf, uint32_t cap,
 		}
 	}
 
-	for (uint32_t retry = 0u; retry < 4u; retry++) {
+	uint32_t max_tries = (timeout_ms >= 20u) ? 16u : 4u;
+	for (uint32_t retry = 0u; retry < max_tries; retry++) {
 		uint8_t hdr[RWNFC_NCI_HDR_LEN];
 		memset(hdr, 0, sizeof(hdr));
 		int rc = ctx->ops.i2c_read(ctx->ops.cookie, ctx->i2c_addr, hdr, RWNFC_NCI_HDR_LEN);
 		if (rc != 0) {
+			if (waited + 2u < timeout_ms && retry + 1u < max_tries) {
+				nfc_sleep_ms(ctx, 2u);
+				waited += 2u;
+				continue;
+			}
 			ctx->i2c_errors++;
 			ctx->last_err = rc;
 			return rc;
@@ -229,10 +235,17 @@ rwnfc_recv_frame(struct rwnfc_ctx *ctx, uint8_t *buf, uint32_t cap,
 		    hdr[0] == RWNFC_ST21_IDLE_BYTE && hdr[1] == RWNFC_ST21_IDLE_BYTE &&
 		    hdr[2] == RWNFC_ST21_IDLE_BYTE) {
 			nfc_sleep_ms(ctx, 1u);
+			waited += 1u;
 			continue;
 		}
 		if (hdr[0] == 0xffu && hdr[1] == 0xffu && hdr[2] == 0xffu) {
+			if (waited + 2u < timeout_ms && retry + 1u < max_tries) {
+				nfc_sleep_ms(ctx, 2u);
+				waited += 2u;
+				continue;
+			}
 			ctx->i2c_errors++;
+			ctx->last_err = -EIO;
 			return -EIO;
 		}
 		uint32_t plen = (uint32_t)hdr[2];
@@ -506,6 +519,8 @@ rwnfc_auto_probe_and_init(struct rwnfc_ctx *ctx)
 	if (rc == 0) {
 		return 0;
 	}
+	/* Neither SN300 nor ST21NFC answered: drive VEN low so pwr=0 (never leave chip powered). */
+	(void)rwnfc_power_down(ctx);
 	ctx->chip_type = RWNFC_CHIP_NONE;
 	ctx->i2c_addr = 0u;
 	ctx->nci_ready = false;
@@ -671,7 +686,8 @@ tlmm_spin_us(uint32_t us)
 static uint32_t
 egpio_bit(unsigned pin)
 {
-	return (tlmm_rd(NFC_GPIO_CFG(pin)) & NFC_CFG_EGPIO_PRESENT) ? NFC_CFG_EGPIO_ENABLE : 0u;
+	return (tlmm_rd(NFC_GPIO_CFG(pin)) & NFC_CFG_EGPIO_PRESENT) ?
+	    (NFC_CFG_EGPIO_PRESENT | NFC_CFG_EGPIO_ENABLE) : 0u;
 }
 
 static void
@@ -810,6 +826,7 @@ k_nfc_i2c_read(void *c, uint8_t addr, uint8_t *buf, uint32_t len)
 	}
 	uint32_t saved_sda = tlmm_rd(NFC_GPIO_CFG(RWNFC_PIN_SDA));
 	uint32_t saved_scl = tlmm_rd(NFC_GPIO_CFG(RWNFC_PIN_SCL));
+	i2c_bus_recover();
 	i2c_start();
 	bool ok = i2c_put_byte((uint8_t)((addr << 1) | 1u));
 	if (ok) {
@@ -841,10 +858,12 @@ k_nfc_get_irq(void *c)
 	if (nfc_tlmm == 0) {
 		return false;
 	}
-	/* Configure GPIO75 as input with pull-down matching nfc_int_active */
+	/* Enforce GPIO75 as input + pull-down + APPS eGPIO ownership matching nfc_int_active */
 	uint32_t cfg = tlmm_rd(NFC_GPIO_CFG(RWNFC_PIN_IRQ));
-	if ((cfg & NFC_CFG_OE) != 0u || ((cfg >> 2) & 0xfu) != 0u) {
-		tlmm_wr(NFC_GPIO_CFG(RWNFC_PIN_IRQ), NFC_CFG_PULL_DOWN | egpio_bit(RWNFC_PIN_IRQ));
+	uint32_t want = NFC_CFG_PULL_DOWN | egpio_bit(RWNFC_PIN_IRQ);
+	uint32_t mask = 3u | (0xfu << 2) | NFC_CFG_OE | NFC_CFG_EGPIO_ENABLE;
+	if ((cfg & mask) != (want & mask)) {
+		tlmm_wr(NFC_GPIO_CFG(RWNFC_PIN_IRQ), want);
 	}
 	return (tlmm_rd(NFC_GPIO_IO(RWNFC_PIN_IRQ)) & 1u) != 0u;
 }

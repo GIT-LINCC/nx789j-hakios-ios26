@@ -151,6 +151,9 @@ struct mock_nfc {
 	int      ven_high_cnt;
 	bool     inject_st_idle;   /* Emit 0x7E 0x7E 0x7E before first real response */
 	int      st_idle_left;
+	int      busy_nack_left;   /* Simulate SN300 post-reset I2C read NACKs before ready */
+	int      busy_ff_left;     /* Simulate 0xFF 0xFF 0xFF bus idle reads before ready */
+	bool     force_irq_high;   /* Simulate stuck/early IRQ=1 during read settle */
 
 	/* Queued response frames + two-phase I2C read offset */
 	uint8_t  q[16][RWNFC_NCI_MAX_FRAME];
@@ -197,6 +200,9 @@ static bool
 mock_get_irq(void *c)
 {
 	struct mock_nfc *m = (struct mock_nfc *)c;
+	if (m->force_irq_high) {
+		return true;
+	}
 	return m->ven_high && (m->q_count > 0u || m->st_idle_left > 0);
 }
 
@@ -256,6 +262,15 @@ mock_i2c_read(void *c, uint8_t addr, uint8_t *buf, uint32_t len)
 	struct mock_nfc *m = (struct mock_nfc *)c;
 	if (!m->ven_high || addr != m->active_addr) {
 		return -EIO;
+	}
+	if (m->cur_off == 0u && m->busy_nack_left > 0) {
+		m->busy_nack_left--;
+		return -EIO;
+	}
+	if (m->cur_off == 0u && m->busy_ff_left > 0) {
+		m->busy_ff_left--;
+		memset(buf, 0xff, len);
+		return 0;
 	}
 	if (m->cur_off == 0u && m->st_idle_left > 0) {
 		m->st_idle_left--;
@@ -779,10 +794,61 @@ test_isodep_t4t_t2t_felica_rw_state_machines(void)
 	printf("[PASS] NFC ISO-DEP (Type-A/B APDU 61/6C), T2T, T3T FeliCa NDEF R/W & Apple Pay AID guard verified\n");
 }
 
+static void
+test_dead_bus_auto_power_down(void)
+{
+	struct mock_nfc m;
+	memset(&m, 0, sizeof(m));
+	m.active_addr = 0x7fu;     /* Neither 0x28 nor 0x08 answers */
+	m.force_irq_high = true;   /* Even with IRQ stuck high, probe must fail cleanly & power down */
+
+	struct rwnfc_ops ops = {
+		.cookie = &m, .i2c_write = mock_i2c_write, .i2c_read = mock_i2c_read,
+		.set_ven = mock_set_ven, .get_irq = mock_get_irq, .get_clkreq = mock_get_clkreq,
+		.delay_ms = mock_delay_ms,
+	};
+	struct rwnfc_ctx ctx;
+	rwnfc_ctx_init(&ctx, &ops);
+
+	assert(rwnfc_auto_probe_and_init(&ctx) == -ENODEV);
+	assert(!ctx.powered && !m.ven_high);
+	assert(ctx.chip_type == RWNFC_CHIP_NONE && ctx.i2c_addr == 0u);
+	assert(!ctx.nci_ready && ctx.last_err == -ENODEV);
+	printf("[PASS] Dead-bus auto-probe failure drives VEN low (pwr=0) cleanly\n");
+}
+
+static void
+test_sn300_transient_read_busy_retry(void)
+{
+	struct mock_nfc m;
+	memset(&m, 0, sizeof(m));
+	m.active_addr = RWNFC_I2C_ADDR_SN300;
+	m.mfr_id = RWNFC_MFR_NXP;
+	m.busy_nack_left = 2;      /* 2 transient read NACKs while SN300 settles */
+	m.busy_ff_left = 1;        /* 1 transient 0xFF idle header */
+	m.force_irq_high = true;
+
+	struct rwnfc_ops ops = {
+		.cookie = &m, .i2c_write = mock_i2c_write, .i2c_read = mock_i2c_read,
+		.set_ven = mock_set_ven, .get_irq = mock_get_irq, .get_clkreq = mock_get_clkreq,
+		.delay_ms = mock_delay_ms,
+	};
+	struct rwnfc_ctx ctx;
+	rwnfc_ctx_init(&ctx, &ops);
+
+	assert(rwnfc_auto_probe_and_init(&ctx) == 0);
+	assert(ctx.chip_type == RWNFC_CHIP_NXP_SN300 && ctx.i2c_addr == 0x28u);
+	assert(ctx.mfr_id == RWNFC_MFR_NXP && ctx.nci_ready && ctx.i2c_errors == 0u);
+	assert(rwnfc_power_down(&ctx) == 0 && !ctx.powered && !m.ven_high);
+	printf("[PASS] SN300 transient post-reset I2C read NACK/0xFF retry succeeds cleanly\n");
+}
+
 int main(void)
 {
 	test_sn300_primary_flow();
 	test_st21nfc_fallback_and_multi_tech();
+	test_dead_bus_auto_power_down();
+	test_sn300_transient_read_busy_retry();
 	test_ndef_bridge_parser();
 	test_isodep_t4t_t2t_felica_rw_state_machines();
 	printf("ALL_NFC_NCI_HOST_TESTS_PASSED\n");
