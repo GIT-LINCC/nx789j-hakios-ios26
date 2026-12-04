@@ -255,8 +255,11 @@ test_5f_mfnr_and_negative_guards(void)
 		assert(of.tf241_active == (fi > 0u));
 		if (fi == 0u) {
 			assert(of.tf241_blend_q8 == 0u && of.ica431_f24[2] == 0u);
+			assert(of.spectra_plan.total_reg_writes == (6u + 6u + 4u + 4u + 9u));
 		} else {
 			assert(of.tf241_blend_q8 > 0u && of.ica431_f24[2] != 0u);
+			/* Phase N4: TF241 active frames emit 4 real Titan 980 silicon 1/N recursive regs (0x0588c..0x05a18) */
+			assert(of.spectra_plan.total_reg_writes == (6u + 6u + 4u + 4u + 4u + 9u));
 		}
 		assert(of.ica431_f24[8] == 0u); /* h22 - 1.0 == 0 */
 		assert(of.spectra_plan.total_io_cfgs == 3u && of.spectra_plan.total_relocs == 2u);

@@ -931,6 +931,10 @@ struct af {
 	size_t          pd_buf_cap;
 	float           pd_sign;
 	unsigned        pdaf_iter;
+	unsigned        pdaf_zc_count;       /* Phase N4: zero-crossing count (<=2 with 0.65x closed-loop reverse jump) */
+	unsigned        pdaf_lowconf_streak; /* Phase N4: require 2 consecutive low-conf frames before CDAF fallback */
+	bool            pdaf_caf_mode;       /* Phase N4: true = Monitor/CAF damping (sid=0x219d), false = Search 2.0 (sid=0x21b5) */
+	bool            pdaf_confirm_pending;/* Phase N4: 2-frame same-sign glitch guard when settled & conf<450 or |def|>40 */
 	float           pdaf_prev_pd;
 	float           pdaf_prev_abs_pd;
 	unsigned        pdaf_stale_wait;
@@ -1188,7 +1192,7 @@ af_pdaf_measure(int device, struct af *af, const float window[4], struct pdaf_re
 			out->phase_px = rpd.phase_diff;
 			out->defocus_dac = rpd.defocus_dac * sgn;
 			out->confidence = (rpd.proc_result == 1 && rpd.confidence > 0) ? (uint32_t)rpd.confidence : 0u;
-			out->dcc_slope = (fabsf(rpd.phase_diff) > 0.05f) ? fabsf(rpd.defocus_dac / rpd.phase_diff) : 35.5f;
+			out->dcc_slope = (fabsf(rpd.phase_diff) > 0.05f) ? fabsf(rpd.defocus_dac / rpd.phase_diff) : 33.9f;
 			out->valid = (rpd.proc_result == 1 && out->confidence > 0u);
 			say("focus: cam3ad-pdlib seq=%llu(r0=%llu) at=%u defocus=%dum(%+.1fdac) pd=%+.2f conf=%u res=%d (%uus)",
 			    (unsigned long long)req.sequence, (unsigned long long)req.rdi0_sequence, req.focus,
@@ -1209,20 +1213,28 @@ static void
 af_start_hill(int device, struct af *af, float cur_sharp, float cur_level);
 
 static void
-af_start_focus(int device, struct af *af, const float window[4], float cur_sharp, float cur_level)
+af_start_focus(int device, struct af *af, const float window[4], float cur_sharp, float cur_level,
+    bool explicit_tap)
 {
 	struct pdaf_result pd;
 	uint32_t pd_focus = REDWOOD_CAMERA_NO_FOCUS;
+	uint32_t min_conf = pdaf_min_confidence(af->cur_gain);
 
 	af_ensure_bounds(af);
-	if (af_pdaf_measure(device, af, window, &pd, NULL, &pd_focus) && pd.confidence >= 200u) {
+	if (af_pdaf_measure(device, af, window, &pd, NULL, &pd_focus) && pd.confidence >= min_conf) {
 		uint32_t base = (pd_focus != REDWOOD_CAMERA_NO_FOCUS && pd_focus <= 1023u) ? pd_focus : af->at;
+		float abs_def = fabsf(pd.defocus_dac);
+		bool was_settled = af->settled;
 		af->steps = 0;
 		af->settle_retried = false;
 		af->used_pdaf = true;
 		af->pdaf_stale_wait = 0u;
+		af->pdaf_zc_count = 0u;
+		af->pdaf_lowconf_streak = 0u;
+		af->pdaf_confirm_pending = false;
+		af->pdaf_caf_mode = was_settled && !explicit_tap;
 		af->began = mach_absolute_time();
-		if (fabsf(pd.defocus_dac) <= 4.0f) {
+		if (pdaf_is_converged(abs_def, pd.confidence)) {
 			af->pos[0] = af->at;
 			af->sharp[0] = cur_sharp;
 			af->best = 0u;
@@ -1230,11 +1242,23 @@ af_start_focus(int device, struct af *af, const float window[4], float cur_sharp
 			af_go(device, af, af->at);
 			return;
 		}
-		uint32_t target = af_clamp(af, (int32_t)base + (int32_t)lroundf(pd.defocus_dac));
-		if (fabsf(pd.defocus_dac) <= 8.0f) {
-			af_start_fine(device, af, target, 8u);
+		if (pdaf_needs_glitch_confirm(was_settled, explicit_tap, pd.confidence, abs_def)) {
+			/* Stock PDLib@+0x1c (conf<450) / >40 DAC handheld glitch guard: hold lens stationary
+			 * for 1 frame and require consecutive same-sign confirmation before commanding VCM. */
+			af->state = AF_PDAF;
+			af->pdaf_iter = 0u;
+			af->pdaf_confirm_pending = true;
+			af->pdaf_prev_pd = pd.phase_px;
+			af->pdaf_prev_abs_pd = fabsf(pd.phase_px);
 			return;
 		}
+		float step = pdaf_compute_step_dac(pd.defocus_dac, pd.confidence, af->cur_gain,
+		    af->pdaf_caf_mode, false);
+		int32_t dstep = (int32_t)lroundf(step);
+		if (dstep == 0 && abs_def > 5.0f) {
+			dstep = (pd.defocus_dac > 0.0f) ? 1 : -1;
+		}
+		uint32_t target = af_clamp(af, (int32_t)base + dstep);
 		if (target != af->at) {
 			af->state = AF_PDAF;
 			af->pdaf_iter = 1u;
@@ -1243,10 +1267,16 @@ af_start_focus(int device, struct af *af, const float window[4], float cur_sharp
 			af_go(device, af, target);
 			return;
 		}
-		af_start_fine(device, af, af->at, 8u);
+		/* Already at mechanical/OTP travel limit: lock cleanly without pointless CDAF hunt */
+		af->pos[0] = af->at;
+		af->sharp[0] = cur_sharp;
+		af->best = 0u;
+		af->state = AF_SETTLE;
+		af_go(device, af, af->at);
 		return;
 	}
 	af->used_pdaf = false;
+	af->pdaf_confirm_pending = false;
 	af_start_hill(device, af, cur_sharp, cur_level);
 }
 
@@ -1324,7 +1354,7 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 				    af->at, sharpness, af->sharpness, (long long)focus_cmdid);
 				return;
 			}
-			af_start_focus(device, af, window, sharpness, level);
+			af_start_focus(device, af, window, sharpness, level, win_changed || lock_after);
 			return;
 		} else if (!af->settled && !win_changed && !lock_after) {
 			af->state = AF_WAIT_AE;
@@ -1343,7 +1373,7 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 				af->last_level = level;
 				return;
 			}
-			af_start_focus(device, af, window, sharpness, level);
+			af_start_focus(device, af, window, sharpness, level, win_changed || lock_after);
 			return;
 		}
 	}
@@ -1416,7 +1446,7 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 		}
 		if (af->steady >= need_steady || af->ae_wait_frames >= max_wait) {
 			af->ae_wait_cap = 0u;
-			af_start_focus(device, af, window, sharpness, level);
+			af_start_focus(device, af, window, sharpness, level, af->lock_after);
 		}
 		return;
 	}
@@ -1433,38 +1463,76 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 		if (af->steady < want_steady) {
 			return;
 		}
-		af_start_focus(device, af, window, sharpness, level);
+		af_start_focus(device, af, window, sharpness, level, false);
 		return;
 	}
 	case AF_PDAF: {
 		struct pdaf_result pd;
 		bool stale = false;
 		uint32_t pd_focus = REDWOOD_CAMERA_NO_FOCUS;
-		if (af_pdaf_measure(device, af, window, &pd, &stale, &pd_focus)) {
-			af->pdaf_stale_wait = 0u;
-			if (pd.confidence >= 160u) {
-				float abs_pd = fabsf(pd.phase_px);
-				float abs_def = fabsf(pd.defocus_dac);
-				if (abs_def <= 4.0f) {
-					af->pos[0] = af->at;
-					af->sharp[0] = sharpness;
-					af->best = 0u;
-					af->state = AF_SETTLE;
-					af_go(device, af, af->at);
-					return;
-				}
-				uint32_t target = af_clamp(af, (int32_t)af->at + (int32_t)lroundf(pd.defocus_dac));
-				if (abs_def <= 8.0f) {
-					af_start_fine(device, af, target, 8u);
-					return;
-				}
-				bool zero_cross = (pd.phase_px * af->pdaf_prev_pd < 0.0f && abs_def < 25.0f);
-				bool converging = (abs_pd < af->pdaf_prev_abs_pd * 0.78f) || zero_cross;
-				if (converging) {
-					if (af->pdaf_iter >= 4u) {
-						af_start_fine(device, af, target, 8u);
-						return;
+		uint32_t min_conf = pdaf_min_confidence(af->cur_gain);
+		bool meas_ok = af_pdaf_measure(device, af, window, &pd, &stale, &pd_focus);
+
+		if (!meas_ok && stale && af->pdaf_stale_wait < 3u) {
+			af->pdaf_stale_wait++;
+			return;
+		}
+		af->pdaf_stale_wait = 0u;
+
+		/* Phase N4 settled-state anti-glitch confirmation: require 2 consecutive same-sign frames */
+		if (af->pdaf_confirm_pending) {
+			af->pdaf_confirm_pending = false;
+			if (!meas_ok || pd.confidence < min_conf ||
+			    pdaf_is_converged(fabsf(pd.defocus_dac), pd.confidence) ||
+			    (pd.phase_px * af->pdaf_prev_pd <= 0.0f)) {
+				af->state = AF_WATCH;
+				af->unlike = 0u;
+				return;
+			}
+			float step = pdaf_compute_step_dac(pd.defocus_dac, pd.confidence, af->cur_gain,
+			    af->pdaf_caf_mode, false);
+			int32_t dstep = (int32_t)lroundf(step);
+			if (dstep == 0 && fabsf(pd.defocus_dac) > 5.0f) {
+				dstep = (pd.defocus_dac > 0.0f) ? 1 : -1;
+			}
+			uint32_t target = af_clamp(af, (int32_t)af->at + dstep);
+			if (target != af->at) {
+				af->pdaf_iter = 1u;
+				af->pdaf_prev_pd = pd.phase_px;
+				af->pdaf_prev_abs_pd = fabsf(pd.phase_px);
+				af_go(device, af, target);
+				return;
+			}
+			af->state = AF_WATCH;
+			af->unlike = 0u;
+			return;
+		}
+
+		if (meas_ok && pd.confidence >= min_conf) {
+			af->pdaf_lowconf_streak = 0u;
+			float abs_pd = fabsf(pd.phase_px);
+			float abs_def = fabsf(pd.defocus_dac);
+			if (pdaf_is_converged(abs_def, pd.confidence)) {
+				af->pos[0] = af->at;
+				af->sharp[0] = sharpness;
+				af->best = 0u;
+				af->state = AF_SETTLE;
+				af_go(device, af, af->at);
+				return;
+			}
+			bool zero_cross = (af->pdaf_prev_pd != 0.0f) && (pd.phase_px * af->pdaf_prev_pd < 0.0f);
+			if (zero_cross) {
+				/* Stock closed-loop zero-crossing recovery: stay on PDAF with 0.65x reverse
+				 * damping (up to 2 crossings, iter<=6) instead of aborting into slow AF_HILL! */
+				if (pd.confidence >= 300u && af->pdaf_zc_count < 2u && af->pdaf_iter < 6u) {
+					af->pdaf_zc_count++;
+					float step = pdaf_compute_step_dac(pd.defocus_dac, pd.confidence,
+					    af->cur_gain, af->pdaf_caf_mode, true);
+					int32_t dstep = (int32_t)lroundf(step);
+					if (dstep == 0) {
+						dstep = (pd.defocus_dac > 0.0f) ? 1 : -1;
 					}
+					uint32_t target = af_clamp(af, (int32_t)af->at + dstep);
 					if (target != af->at) {
 						af->pdaf_iter++;
 						af->pdaf_prev_pd = pd.phase_px;
@@ -1472,17 +1540,56 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 						af_go(device, af, target);
 						return;
 					}
-					af_start_fine(device, af, af->at, 8u);
+					af->pos[0] = af->at;
+					af->sharp[0] = sharpness;
+					af->best = 0u;
+					af->state = AF_SETTLE;
+					af_go(device, af, af->at);
 					return;
 				}
-				say("focus: pdaf handoff -> hill (pd=%+.2f prev=%+.2f def=%+.1f conf=%u)",
-				    pd.phase_px, af->pdaf_prev_pd, pd.defocus_dac, pd.confidence);
+				say("focus: pdaf handoff -> hill after zc=%u (pd=%+.2f prev=%+.2f def=%+.1f conf=%u)",
+				    af->pdaf_zc_count, pd.phase_px, af->pdaf_prev_pd, pd.defocus_dac, pd.confidence);
+			} else {
+				bool converging = (af->pdaf_prev_abs_pd <= 0.0f) ||
+				    (abs_pd < af->pdaf_prev_abs_pd * 0.85f) || (abs_def <= 12.0f);
+				if (converging && af->pdaf_iter < 6u) {
+					float step = pdaf_compute_step_dac(pd.defocus_dac, pd.confidence,
+					    af->cur_gain, af->pdaf_caf_mode, false);
+					int32_t dstep = (int32_t)lroundf(step);
+					if (dstep == 0) {
+						dstep = (pd.defocus_dac > 0.0f) ? 1 : -1;
+					}
+					uint32_t target = af_clamp(af, (int32_t)af->at + dstep);
+					if (target != af->at) {
+						af->pdaf_iter++;
+						af->pdaf_prev_pd = pd.phase_px;
+						af->pdaf_prev_abs_pd = abs_pd;
+						af_go(device, af, target);
+						return;
+					}
+					af->pos[0] = af->at;
+					af->sharp[0] = sharpness;
+					af->best = 0u;
+					af->state = AF_SETTLE;
+					af_go(device, af, af->at);
+					return;
+				}
+				if (abs_def <= 10.0f) {
+					af->pos[0] = af->at;
+					af->sharp[0] = sharpness;
+					af->best = 0u;
+					af->state = AF_SETTLE;
+					af_go(device, af, af->at);
+					return;
+				}
+				say("focus: pdaf handoff -> hill (iter=%u pd=%+.2f prev=%+.2f def=%+.1f conf=%u)",
+				    af->pdaf_iter, pd.phase_px, af->pdaf_prev_pd, pd.defocus_dac, pd.confidence);
 			}
-		} else if (stale && af->pdaf_stale_wait < 3u) {
-			af->pdaf_stale_wait++;
+		} else if (++af->pdaf_lowconf_streak < 2u && af->pdaf_iter < 6u) {
+			/* Tolerate 1 transient low-confidence frame before abandoning PDAF */
 			return;
 		}
-		af->pdaf_stale_wait = 0u;
+		af->pdaf_lowconf_streak = 0u;
 		af->used_pdaf = false;
 		af_start_hill(device, af, sharpness, level);
 		return;

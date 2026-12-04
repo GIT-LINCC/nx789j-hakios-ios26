@@ -1398,15 +1398,17 @@ cam3ad_handle_step_pd(cam3ad_state_t *st, const cam3ad_step_pd_req_t *req, cam3a
 	memcpy(&pd_val,     st->pd_out + 0x008, 4);
 	memcpy(&proc_res,   st->pd_out + 0xd04, 4);
 
-	/* Stock Android camx_r1_verb.log verified polarity:
-	 *   Negative PDLib defocus moves HAF step down toward macro -> DW9784 DAC increases (+DAC = macro). */
+	/* Stock Android com.qti.stats.pdlib.so@0x480f4..0x48128 verified ABI:
+	 *   out_buf[0x000] is ALREADY signed 10-bit logical DAC defocus (PDLib multiplies by
+	 *   actuatorSensitivity 1.023018f only for its own debug print, never on out_buf[0x000]!).
+	 *   Negative PDLib defocus moves HAF toward macro -> DW9784 DAC increases (+DAC = macro). */
 	resp->status = (rc == 0) ? 0 : -3;
 	resp->pd_rc = rc;
 	resp->proc_result = proc_res;
 	resp->defocus_um = defocus_um;
 	resp->confidence = conf;
 	resp->phase_diff = isfinite(pd_val) ? pd_val : 0.0f;
-	resp->defocus_dac = -(float)defocus_um / CAM3AD_ACTUATOR_SENS_UM_PER_DAC;
+	resp->defocus_dac = -(float)defocus_um;
 	st->frames_pd++;
 	resp->proc_us = (uint32_t)(mono_us() - t0);
 }

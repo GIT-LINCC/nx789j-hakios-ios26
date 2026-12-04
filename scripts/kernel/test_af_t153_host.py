@@ -507,15 +507,16 @@ test_af_pdaf_converge_and_shutter_guard(void)
 	assert(af.steps <= 3u); /* jump to 512 + settle confirm; ZERO 7-point CDAF sweep! */
 	assert(held_frames > 0u && held_frames < 15u);
 
-	/* 3.3: Macro move (415 -> 649) with 15% DCC nonlinearity + 2 stale RDI1 frames after first jump */
+	/* 3.3: Macro move (415 -> 649) with 15% DCC nonlinearity + 2 stale RDI1 frames after first jump.
+	 *      Phase N4 Search 2.0 damping (199 DAC -> ~0.767 -> +153 DAC -> 568) prevents overshoot & locks cleanly! */
 	reset_mock_world(&af, &c3a, 415u, 649u);
-	g_mock_dcc_scale = 0.85f; /* 1st jump: 415 + 199 = 614; 2nd jump: 614 + 30 = 644; 3rd: 644 + 4 = 648 -> settle */
+	g_mock_dcc_scale = 0.85f;
 	af.settled = true;
 	af.state = AF_WATCH;
 	af.at = 415u;
 	step_frame(&af, true, true, false, false);
 	assert(af.state == AF_PDAF);
-	assert(af.at == 614u);
+	assert(af.at >= 560u && af.at <= 580u); /* damped Search 2.0 single-step jump */
 	/* Inject 2 stale RDI1 frames still tagged with old lens_pos=415 right after skip finishes */
 	g_mock_stale_focus = 415u;
 	g_mock_stale_frames_left = 2u;
@@ -528,24 +529,26 @@ test_af_pdaf_converge_and_shutter_guard(void)
 	}
 	assert(af.state == AF_WATCH);
 	assert(af.used_pdaf);
-	assert(af.at >= 645u && af.at <= 653u);
+	assert(af.at >= 644u && af.at <= 654u);
 	assert(g_mock_stale_frames_left == 0u); /* both stale frames were cleanly waited out */
 
-	/* 3.4: Zero-crossing overshoot recovery (415 -> 524, then pd > 0, defocus = -12 -> 512) */
+	/* 3.4: Large zero-crossing overshoot recovery (Phase N4: g_mock_dcc_scale=1.65 causes >35 DAC overshoot
+	 *      past 512, which previously aborted to slow AF_HILL! Must stay on 0.65x closed-loop PDAF!) */
 	reset_mock_world(&af, &c3a, 415u, 512u);
-	g_mock_dcc_scale = 1.12f; /* overshoots past 512 to 524 on iter 1, then crosses zero back to 511 */
+	g_mock_dcc_scale = 1.65f; /* 1st jump overshoots past 512 (~545..555), crosses zero, 0.65x returns cleanly */
 	af.settled = true;
 	af.state = AF_WATCH;
 	af.at = 415u;
 	step_frame(&af, true, true, false, false);
 	assert(af.state == AF_PDAF);
-	assert(af.at == 524u);
-	for (unsigned i = 0; i < 20u && af.state != AF_WATCH; i++) {
+	assert(af.at > 530u); /* intentionally overshot by >18 DAC to exercise zero-crossing recovery */
+	for (unsigned i = 0; i < 30u && af.state != AF_WATCH; i++) {
 		step_frame(&af, false, false, false, false);
 	}
 	assert(af.state == AF_WATCH);
-	assert(af.used_pdaf); /* zero-crossing stayed on fast PDAF path, did NOT fall back to CDAF hill! */
-	assert(af.at >= 508u && af.at <= 516u);
+	assert(af.used_pdaf); /* zero-crossing stayed on fast 0.65x PDAF path, did NOT fall back to CDAF hill! */
+	assert(af.pdaf_zc_count >= 1u && af.pdaf_zc_count <= 2u);
+	assert(af.at >= 507u && af.at <= 517u);
 
 	/* 3.5: 7-point CDAF fallback (PDAF conf=0) sweeps [313..705] and locks within +-4 DAC of 512 */
 	reset_mock_world(&af, &c3a, 350u, 512u);
@@ -619,8 +622,68 @@ test_af_pdaf_converge_and_shutter_guard(void)
 		assert(g_mock_write_count >= 1u);
 	}
 
+	/* 3.9 (Phase N4): Stock Search 2.0 / CAF damping, gain-adaptive confidence, direct <=5 DAC lock
+	 *      (zero AF_FINE), and settled-state 2-frame anti-glitch confirmation (fixes conf=336 jitter!) */
+	{
+		/* Damping knot verification (Search 2.0 sid=0x21b5 & CAF sid=0x219d) */
+		assert(fabsf(pdaf_focus_damping(10.0f,  false) - 1.00f) < 1e-4f);
+		assert(fabsf(pdaf_focus_damping(32.0f,  false) - 0.95f) < 1e-4f);
+		assert(fabsf(pdaf_focus_damping(64.0f,  false) - 0.90f) < 1e-4f);
+		assert(fabsf(pdaf_focus_damping(128.0f, false) - 0.85f) < 1e-4f);
+		assert(fabsf(pdaf_focus_damping(256.0f, false) - 0.70f) < 1e-4f);
+		assert(fabsf(pdaf_focus_damping(400.0f, false) - 0.60f) < 1e-4f);
+		assert(fabsf(pdaf_focus_damping(32.0f,  true)  - 0.80f) < 1e-4f);
+		assert(fabsf(pdaf_focus_damping(128.0f, true)  - 0.50f) < 1e-4f);
+		assert(fabsf(pdaf_focus_damping(360.0f, true)  - 0.45f) < 1e-4f);
+
+		/* Gain-adaptive confidence gate (sid=0x219f: <=24dB (~15.85x) -> 200, >=31dB (~35.48x) -> 300) */
+		assert(pdaf_min_confidence(1.0f)  == 200u);
+		assert(pdaf_min_confidence(15.5f) == 200u);
+		assert(pdaf_min_confidence(16.0f) >= 200u && pdaf_min_confidence(16.0f) <= 202u);
+		assert(pdaf_min_confidence(24.0f) > 200u && pdaf_min_confidence(24.0f) < 300u);
+		assert(pdaf_min_confidence(36.0f) == 300u);
+		assert(pdaf_min_confidence(63.75f) == 300u);
+
+		/* Convergence gate: <=5.0 always, <=7.0 @ conf>=700 skips AF_FINE */
+		assert(pdaf_is_converged(4.9f, 250u));
+		assert(pdaf_is_converged(6.8f, 750u));
+		assert(!pdaf_is_converged(6.8f, 500u));
+		assert(!pdaf_is_converged(8.0f, 950u));
+
+		/* Settled-state single-frame motion glitch (conf=336, +70 DAC) MUST produce ZERO lens writes! */
+		reset_mock_world(&af, &c3a, 438u, 508u); /* transient +70 DAC glitch */
+		af.settled = true;
+		af.state = AF_WATCH;
+		af.at = 438u;
+		af.sharpness = 0.20f;
+		af.level = 120.0f;
+		g_mock_pd_conf = 336; /* < 450 -> requires 2-frame same-sign confirmation */
+		g_mock_write_count = 0u;
+		af_start_focus(0, &af, (const float[4]){ 0.35f, 0.35f, 0.65f, 0.65f }, 0.20f, 120.0f, false);
+		assert(af.state == AF_PDAF && af.pdaf_confirm_pending);
+		assert(g_mock_write_count == 0u); /* held stationary on frame 1! */
+		/* Next frame: glitch vanished (true focus back at 438) -> aborts back to AF_WATCH with 0 writes! */
+		g_mock_true_focus = 438u;
+		step_frame(&af, false, false, false, false);
+		assert(af.state == AF_WATCH && !af.pdaf_confirm_pending);
+		assert(g_mock_write_count == 0u);
+		assert(af.at == 438u);
+
+		/* Confirmed 2-frame genuine shift when settled: frame 1 holds, frame 2 confirms & jumps! */
+		reset_mock_world(&af, &c3a, 438u, 508u);
+		af.settled = true;
+		af.state = AF_WATCH;
+		af.at = 438u;
+		g_mock_pd_conf = 360;
+		g_mock_write_count = 0u;
+		af_start_focus(0, &af, (const float[4]){ 0.35f, 0.35f, 0.65f, 0.65f }, 0.15f, 120.0f, false);
+		assert(af.pdaf_confirm_pending && g_mock_write_count == 0u);
+		step_frame(&af, false, false, false, false);
+		assert(!af.pdaf_confirm_pending && g_mock_write_count == 1u && af.at > 438u);
+	}
+
 	free(af.pd_buf);
-	printf("  [PASS] test_af_pdaf_converge_and_shutter_guard (incl. N3b PDAF settle drop +/-6 DAC micro-CDAF)\n");
+	printf("  [PASS] test_af_pdaf_converge_and_shutter_guard (incl. N3b settle-drop & N4 Search 2.0/anti-glitch)\n");
 }
 
 int
@@ -678,6 +741,12 @@ def run_static_hygiene_checks(repo: Path) -> None:
 
     # 6. pdaf_probe.c defaults updated to 10-bit logical range
     assert "380u" in probe and "512u" in probe, "pdaf_probe.c default DACs not updated to 10-bit logical range"
+
+    # 7. Phase N4 kernel & cam3ad PDLib fixes present
+    cam3ad_main = (repo / "userland/cam3ad/cam3ad_main.c").read_text(encoding="utf-8")
+    assert "us(10000);" in kern and "init_rb=" in kern, "missing Phase N4 DW9784 10ms OIS settle + 0xD013 readback sync"
+    assert "(req_vts - nx_live_written_exp) < 4u" in kern, "missing Phase N4 OV50E40 FLL anti-tearing guard"
+    assert "resp->defocus_dac = -(float)defocus_um;" in cam3ad_main, "missing Phase N4 PDLib direct DAC ABI fix"
     print("  [PASS] static_hygiene_and_t153_wiring_checks")
 
 

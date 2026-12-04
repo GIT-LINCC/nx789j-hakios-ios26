@@ -154,6 +154,32 @@ cam3ad_ipehwl_compute_tf241_blend_q8(cam3ad_ipe_mode_t mode, uint32_t frame_idx,
 }
 
 void
+cam3ad_ipehwl_tf241_stock_regs(uint32_t frame_idx, uint32_t *accum_cnt_out,
+    uint32_t *res_alpha_out, uint32_t *blend_q8_out, uint32_t *eff_q7_out)
+{
+	/* Exact Titan 980 silicon 7-pass TF241 blend progression (phaseA_mfnr_r0 p187..p207):
+	 * frame_idx == 0 is anchor (TF bypassed -> 0); blend frames 1..7 map to slots 0..6. */
+	static const uint32_t k_accum[7] = { 3u, 5u, 7u, 9u, 9u, 9u, 9u };
+	static const uint32_t k_alpha[7] = { 0xb300b300u, 0x6b006b00u, 0x24002400u, 0u, 0u, 0u, 0u };
+	static const uint32_t k_q8[7]    = { 0x82u, 0x56u, 0x41u, 0x34u, 0x34u, 0x34u, 0x34u };
+	static const uint32_t k_eff[7]   = { 0x0080u, 0x0102u, 0x0180u, 0x0203u, 0x0203u, 0x0203u, 0x0203u };
+
+	if (frame_idx == 0u) {
+		if (accum_cnt_out) *accum_cnt_out = 0u;
+		if (res_alpha_out) *res_alpha_out = 0u;
+		if (blend_q8_out)  *blend_q8_out  = 0u;
+		if (eff_q7_out)    *eff_q7_out    = 0u;
+		return;
+	}
+	uint32_t s = frame_idx - 1u;
+	if (s > 6u) s = 6u;
+	if (accum_cnt_out) *accum_cnt_out = k_accum[s];
+	if (res_alpha_out) *res_alpha_out = k_alpha[s];
+	if (blend_q8_out)  *blend_q8_out  = k_q8[s];
+	if (eff_q7_out)    *eff_q7_out    = k_eff[s];
+}
+
+void
 cam3ad_ipehwl_bind_csl_shim_ops(cam3ad_ipehwl_csl_ops_t *ops)
 {
 	if (ops == NULL) {
@@ -474,7 +500,7 @@ cam3ad_ipehwl_compile_frame_with_iq(cam3ad_ipehwl_ctx_t *ctx,
 	if (iq_or_null != NULL && iq_or_null->swtmc201_ok) iq_ok_cnt++;
 	w = cam3ad_csl_cdm_write_regcontinuous(w, 0x0400u, 4u, nr_asf_regs);
 
-	/* 5. TF241 (Temporal Filter / MFNR) registers */
+	/* 5. TF241 (Temporal Filter / MFNR) summary + real Titan 980 silicon 1/N recursive registers */
 	uint32_t tf241_regs[4] = {
 		tf_active ? 1u : 0u,
 		tf_q8,
@@ -482,6 +508,17 @@ cam3ad_ipehwl_compile_frame_with_iq(cam3ad_ipehwl_ctx_t *ctx,
 		ctx->extra_iq.tf241_ready ? 1u : 0u,
 	};
 	w = cam3ad_csl_cdm_write_regcontinuous(w, 0x0600u, 4u, tf241_regs);
+	if (tf_active) {
+		uint32_t tf_acc = 0u, tf_ralpha = 0u, tf_stock_q8 = 0u, tf_eff_q7 = 0u;
+		cam3ad_ipehwl_tf241_stock_regs(req->frame_idx, &tf_acc, &tf_ralpha, &tf_stock_q8, &tf_eff_q7);
+		uint32_t tf_hw_pairs[8] = {
+			0x0588cu, tf_acc,
+			0x059b0u, tf_ralpha,
+			0x059bcu, tf_stock_q8,
+			0x05a18u, tf_eff_q7,
+		};
+		w = cam3ad_csl_cdm_write_regrandom(w, 4u, tf_hw_pairs);
+	}
 
 	/* 6. ICA431 (Image Warping / Homography float24) registers */
 	w = cam3ad_csl_cdm_write_regcontinuous(w, 0x0800u, 9u, ica_f24);

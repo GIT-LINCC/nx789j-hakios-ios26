@@ -11,7 +11,7 @@
 #define PDAF_MAX_LAG            16
 #define PDAF_NUM_LAGS           (2 * PDAF_MAX_LAG + 1)
 #define PDAF_MAX_PAIR_W         2048u
-#define PDAF_DEFAULT_DCC_SLOPE  35.5f /* Empirical NX789J camx_r1_filtered.log defocus/pd ratio */
+#define PDAF_DEFAULT_DCC_SLOPE  33.9f /* Verified NX789J OV50E40 8x6 Q4 EEPROM global mean (33.9 DAC/px) */
 
 static float
 pdaf_sample_grid_u16(const uint16_t *grid, uint32_t gw, uint32_t gh, float u, float v)
@@ -327,4 +327,102 @@ pdaf_compute_2pd(const uint8_t *raw_pd, uint32_t width, uint32_t height, uint32_
 	out->sad_min = (float)rms_min;
 	out->sad_avg = (float)rms_avg;
 	out->valid = true;
+}
+
+static float
+pdaf_interp_knots(float x, const float *kx, const float *ky, size_t n)
+{
+	if (!isfinite(x) || n == 0u) {
+		return 1.0f;
+	}
+	if (x <= kx[0]) {
+		return ky[0];
+	}
+	for (size_t i = 1u; i < n; i++) {
+		if (x <= kx[i]) {
+			float span = kx[i] - kx[i - 1u];
+			float t = (span > 1e-6f) ? ((x - kx[i - 1u]) / span) : 0.0f;
+			return ky[i - 1u] + (ky[i] - ky[i - 1u]) * t;
+		}
+	}
+	return ky[n - 1u];
+}
+
+float
+pdaf_focus_damping(float abs_defocus_dac, bool caf_mode)
+{
+	/* Stock RedMagic 10 Pro com.zte.tuned.zte_ov50e40_aston.bin PDAF idx=143:
+	 *   Search 2.0 (Tap / triggered jump, +0x344 sid=0x21b5) vs CAF Monitor (+0x20 sid=0x219d). */
+	static const float k_s2_x[6]  = { 16.0f, 32.0f, 64.0f, 128.0f, 256.0f, 399.0f };
+	static const float k_s2_y[6]  = { 1.00f, 0.95f, 0.90f,  0.85f,  0.70f,  0.60f };
+	static const float k_caf_x[5] = { 16.0f, 32.0f, 96.0f, 128.0f, 352.0f };
+	static const float k_caf_y[5] = { 1.00f, 0.80f, 0.70f,  0.50f,  0.45f };
+	float a = (isfinite(abs_defocus_dac) && abs_defocus_dac > 0.0f) ? abs_defocus_dac : 0.0f;
+	if (caf_mode) {
+		return pdaf_interp_knots(a, k_caf_x, k_caf_y, 5u);
+	}
+	return pdaf_interp_knots(a, k_s2_x, k_s2_y, 6u);
+}
+
+uint32_t
+pdaf_min_confidence(float analog_gain)
+{
+	/* Stock PDAF@+0x30 (sid=0x219f): gain <= 24 dB (16x) -> conf >= 200; >= 31 dB (~35.5x) -> conf >= 300 */
+	float g = (isfinite(analog_gain) && analog_gain >= 1.0f) ? analog_gain : 1.0f;
+	float db = 20.0f * log10f(g);
+	if (db <= 24.0f) {
+		return 200u;
+	}
+	if (db >= 31.0f) {
+		return 300u;
+	}
+	float t = (db - 24.0f) / 7.0f;
+	return 200u + (uint32_t)lroundf(t * 100.0f);
+}
+
+bool
+pdaf_is_converged(float abs_defocus_dac, uint32_t confidence)
+{
+	if (!isfinite(abs_defocus_dac)) {
+		return false;
+	}
+	float a = fabsf(abs_defocus_dac);
+	return (a <= 5.0f) || (a <= 7.0f && confidence >= 700u);
+}
+
+float
+pdaf_compute_step_dac(float defocus_dac, uint32_t confidence, float analog_gain,
+    bool caf_mode, bool zero_crossed)
+{
+	if (!isfinite(defocus_dac)) {
+		return 0.0f;
+	}
+	uint32_t min_conf = pdaf_min_confidence(analog_gain);
+	if (confidence < min_conf) {
+		return 0.0f;
+	}
+	float abs_d = fabsf(defocus_dac);
+	float damp = pdaf_focus_damping(abs_d, caf_mode);
+	if (zero_crossed) {
+		damp *= 0.65f; /* Stock reverse overshoot recovery damping (eliminates CDAF hill fallback) */
+	}
+	float step = defocus_dac * damp;
+	if (step < -420.0f) step = -420.0f;
+	if (step > 420.0f)  step = 420.0f;
+	return step;
+}
+
+bool
+pdaf_needs_glitch_confirm(bool settled, bool explicit_tap, uint32_t confidence,
+    float abs_defocus_dac)
+{
+	if (!settled || explicit_tap) {
+		return false;
+	}
+	if (!isfinite(abs_defocus_dac)) {
+		return true;
+	}
+	/* Stock PDLib@+0x1c defocus_confidence_th = 450: require 2 consecutive same-sign frames when
+	 * already locked and receiving either sub-450 confidence or a large >40 DAC handheld glitch. */
+	return (confidence < 450u) || (fabsf(abs_defocus_dac) > 40.0f);
 }

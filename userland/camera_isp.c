@@ -2423,37 +2423,78 @@ isp_eff_gain(const struct isp *isp, const struct redwood_camera_frame *f)
 	return g;
 }
 
+static float
+isp_eval_stock_11tier(float eff_gain, const float tbl[11])
+{
+	/* Exact 11-tier log2(gain) interpolation matching com.zte.tuned.zte_ov50e40_aston.bin T0..T10 */
+	static const float k_g[11] = {
+		1.0f, 2.0f, 4.0f, 8.0f, 16.0f, 24.0f, 32.0f, 64.0f, 80.0f, 128.0f, 256.0f
+	};
+	float g = (isfinite(eff_gain) && eff_gain >= 1.0f) ? eff_gain : 1.0f;
+	if (g <= k_g[0]) return tbl[0];
+	if (g >= k_g[10]) return tbl[10];
+	float lg = log2f(g);
+	for (int i = 0; i < 10; i++) {
+		if (g <= k_g[i + 1]) {
+			float l0 = log2f(k_g[i]);
+			float l1 = log2f(k_g[i + 1]);
+			float t = (l1 > l0) ? ((lg - l0) / (l1 - l0)) : 0.0f;
+			return tbl[i] + (tbl[i + 1] - tbl[i]) * t;
+		}
+	}
+	return tbl[10];
+}
+
 static void
-isp_compute_nr_params(float eff_gain, bool still, int *cth_out, int *yth_out,
+isp_compute_nr_params(float eff_gain, float drc_gain, bool still, int *cth_out, int *yth_out,
     int *dn_q8_out, int *coring_out, int *usm_q8_out)
 {
+	/* Phase N4: align software preview & still fallback NR/USM to Stock RedMagic 10 Pro
+	 * 11-tier Chromatix ANR142 (Pass 1 Y/C) & ASF352 (Full-res 0x27a / Preview 0x06d) curves,
+	 * including high-ADRC (>=1.65) -15% sharpening attenuation to prevent lifted-shadow grain boost. */
+	static const float k_anr_p1c[11]   = {  3,  4,  7,  7, 10, 11, 10, 12, 20, 22, 22 };
+	static const float k_anr_p1y_s[11] = {  3,  3,  3,  8,  8,  8, 11, 14, 18, 20, 22 };
+	static const float k_asf_full[11]  = { 2.35f, 2.20f, 2.20f, 1.85f, 1.70f, 1.50f, 1.40f, 1.35f, 1.30f, 1.20f, 1.20f };
+	static const float k_asf_prev[11]  = { 1.40f, 1.40f, 1.30f, 1.30f, 1.25f, 1.25f, 1.35f, 1.35f, 1.30f, 1.20f, 1.20f };
+	float drc = (isfinite(drc_gain) && drc_gain >= 1.0f) ? drc_gain : 1.0f;
+	float drc_asf_scale = 1.0f;
+	if (drc >= 1.65f) {
+		float dt = (drc - 1.65f) / 0.75f;
+		if (dt > 1.0f) dt = 1.0f;
+		drc_asf_scale = 1.0f - 0.15f * dt;
+	}
+	float p1c = isp_eval_stock_11tier(eff_gain, k_anr_p1c);
+	float p1y = isp_eval_stock_11tier(eff_gain, k_anr_p1y_s);
+
 	if (!still) {
 		/*
 		 * Video / Live Preview NR: 8-core NEON temporal 3DNR runs across ALL video resolutions
 		 * (including 4K60 & 0.5x UW 4K60!), so spatial luma NR stays tight & gentle (yth<=14,
-		 * dn_q8<=88, strictly 3x3) to eliminate waxy smear while 5x5 chroma NR crushes color blotches.
+		 * dn_q8<=88, strictly 3x3) to eliminate waxy smear while 5x5 chroma NR follows Stock
+		 * ANR142 Pass 1 C (3..22) to crush high-ISO color blotches.
 		 */
-		int cth = (int)(22.0f + eff_gain * 3.0f);
+		int cth = (int)(16.0f + p1c * 3.8f + 0.5f);
 		if (cth < 24) cth = 24;
 		if (cth > 72) cth = 72;
 
-		int yth = (int)(7.0f + eff_gain * 0.45f);
+		int yth = (int)(6.0f + p1y * 1.0f + 0.5f);
 		if (yth < 8) yth = 8;
 		if (yth > 14) yth = 14;
 
-		float t_dn = (eff_gain - 1.5f) / 14.5f;
+		float t_dn = (p1y - 3.0f) / 5.0f;
 		if (t_dn < 0.0f) t_dn = 0.0f;
 		if (t_dn > 1.0f) t_dn = 1.0f;
 		int dn_q8 = (int)(28.0f + t_dn * 60.0f + 0.5f);
 
-		int coring = (int)(2.0f + eff_gain * 0.22f);
+		int coring = (int)(2.0f + (p1y - 3.0f) * 0.60f + 0.5f);
 		if (coring < 2) coring = 2;
 		if (coring > 5) coring = 5;
 
-		float t_usm = (eff_gain - 2.0f) / 14.0f;
-		if (t_usm < 0.0f) t_usm = 0.0f;
-		if (t_usm > 1.0f) t_usm = 1.0f;
-		int usm_q8 = (int)(156.0f - t_usm * 56.0f + 0.5f);
+		float asf_p = isp_eval_stock_11tier(eff_gain, k_asf_prev) * drc_asf_scale;
+		float hi_iso_att = 1.0f - 0.35f * t_dn;
+		int usm_q8 = (int)(asf_p * 110.0f * hi_iso_att + 0.5f);
+		if (usm_q8 < 84) usm_q8 = 84;
+		if (usm_q8 > 156) usm_q8 = 156;
 
 		*cth_out = cth;
 		*yth_out = yth;
@@ -2463,27 +2504,28 @@ isp_compute_nr_params(float eff_gain, bool still, int *cth_out, int *yth_out,
 		return;
 	}
 
-	int cth = (int)(14.0f + eff_gain * 3.0f);
-	if (cth < 14) cth = 14;
-	if (cth > 64) cth = 64;
+	/* Still fallback path: strong Stock Pass 1 C chroma NR + monotonic ASF352 0x27a sharpening rolloff */
+	int cth = (int)(12.0f + p1c * 3.8f + 0.5f);
+	if (cth < 18) cth = 18;
+	if (cth > 72) cth = 72;
 
-	int yth = (int)(9.0f + eff_gain * 1.35f);
+	int yth = (int)(7.0f + p1y * 1.55f + 0.5f);
 	if (yth < 10) yth = 10;
 	if (yth > 38) yth = 38;
 
-	float t_dn = (eff_gain - 1.5f) / 12.5f;
+	float t_dn = (p1y - 3.0f) / 15.0f;
 	if (t_dn < 0.0f) t_dn = 0.0f;
 	if (t_dn > 1.0f) t_dn = 1.0f;
-	int dn_q8 = (int)(72.0f + t_dn * 176.0f + 0.5f);
+	int dn_q8 = (int)(68.0f + t_dn * 180.0f + 0.5f);
 
-	int coring = (int)(3.0f + eff_gain * 0.45f);
+	int coring = (int)(2.5f + (p1y - 3.0f) * 0.55f + 0.5f);
 	if (coring < 3) coring = 3;
 	if (coring > 12) coring = 12;
 
-	float t_usm = (eff_gain - 2.0f) / 14.0f;
-	if (t_usm < 0.0f) t_usm = 0.0f;
-	if (t_usm > 1.0f) t_usm = 1.0f;
-	int usm_q8 = (int)(156.0f - t_usm * 104.0f + 0.5f);
+	float asf_s = isp_eval_stock_11tier(eff_gain, k_asf_full) * drc_asf_scale;
+	int usm_q8 = (int)(asf_s * 68.0f + 0.5f);
+	if (usm_q8 < 52) usm_q8 = 52;
+	if (usm_q8 > 168) usm_q8 = 168;
 
 	*cth_out = cth;
 	*yth_out = yth;
@@ -2910,8 +2952,9 @@ isp_enhance_still_nv12(const struct isp *isp, const struct redwood_camera_frame 
 		return;
 	}
 	float eff_gain = isp_eff_gain(isp, f);
+	float drc_g = (isp != NULL && isfinite(isp->drc) && isp->drc >= 1.0f) ? isp->drc : 1.0f;
 	int cth, yth, dn_q8, coring, usm_q8;
-	isp_compute_nr_params(eff_gain, true, &cth, &yth, &dn_q8, &coring, &usm_q8);
+	isp_compute_nr_params(eff_gain, drc_g, true, &cth, &yth, &dn_q8, &coring, &usm_q8);
 	bool wide_uv = eff_gain >= 2.0f;
 	bool wide_y = eff_gain >= 2.5f;
 
@@ -3176,24 +3219,31 @@ isp_tnr_apply_slice(struct isp_tnr *t, const struct isp *isp, const struct redwo
 	}
 
 	float eff_gain = isp_eff_gain(isp, f);
-	float g_norm = (eff_gain - 1.25f) / 14.75f;
-	if (g_norm < 0.0f) g_norm = 0.0f;
-	if (g_norm > 1.0f) g_norm = 1.0f;
-	/* Static temporal history up to ~70% at high ISO (alpha_min >= 76) crushes 4K60/UW4K60/Slo-Mo photon snow,
-	 * while immediately ramping to 256 (0% history) under motion via motion_boost_q8 & tight per-pixel gates. */
-	int alpha_min = (int)(192.0f - g_norm * 116.0f + 0.5f);
+	/* Phase N4: align preview 3DNR temporal min-current weight & luma/chroma gates to Stock
+	 * tf24_ipe_v2 (0x06d): max_decay (114..30 / 256) sets static new-frame alpha floor (raised in
+	 * bright daylight for zero smear, clamped >=76 at high ISO), Pass 0 luma th (28..172) -> [5..9]/[12..20]. */
+	static const float k_tf_prev_dec[11] = { 114, 97, 98, 94, 83, 81, 75, 70, 55, 42, 30 };
+	static const float k_tf_prev_y[11]   = {  28, 32, 40, 52, 56, 57, 68, 88, 104, 160, 172 };
+	float stock_dec = isp_eval_stock_11tier(eff_gain, k_tf_prev_dec);
+	float stock_y   = isp_eval_stock_11tier(eff_gain, k_tf_prev_y);
+	int alpha_min = (int)(stock_dec * 0.92f + 0.5f);
+	if (eff_gain < 2.0f) {
+		float b = (2.0f - eff_gain);
+		if (b > 1.0f) b = 1.0f;
+		alpha_min += (int)(b * 88.0f + 0.5f); /* daylight ISO 100..200: 192 -> 89 zero-smear ramp */
+	}
 	if (alpha_min < 76) alpha_min = 76;
-	if (alpha_min > 208) alpha_min = 208;
+	if (alpha_min > 192) alpha_min = 192;
 	if (t->motion_boost_q8 > 0u) {
 		alpha_min += ((256 - alpha_min) * (int)t->motion_boost_q8) >> 8;
 		if (alpha_min > 256) alpha_min = 256;
 	}
 
 	/* Tight noise-immune thresholds reject handheld micro-jitter & moving objects with zero smear/trails */
-	int lo_y = (int)(4.0f + eff_gain * 0.20f);
+	int lo_y = (int)(3.0f + stock_y * 0.075f + 0.5f);
 	if (lo_y < 5) lo_y = 5;
 	if (lo_y > 9) lo_y = 9;
-	int thr_y = (int)(10.0f + eff_gain * 0.45f);
+	int thr_y = (int)(7.0f + stock_y * 0.18f + 0.5f);
 	if (thr_y < 12) thr_y = 12;
 	if (thr_y > 20) thr_y = 20;
 	int span_y = thr_y - lo_y;
@@ -3392,8 +3442,9 @@ isp_denoise_preview_slice(const struct isp_tnr *t, const struct isp *isp, const 
 	}
 
 	float eff_gain = isp_eff_gain(isp, f);
+	float drc_g = (isp != NULL && isfinite(isp->drc) && isp->drc >= 1.0f) ? isp->drc : 1.0f;
 	int cth, yth, dn_q8, coring, usm_q8;
-	isp_compute_nr_params(eff_gain, false, &cth, &yth, &dn_q8, &coring, &usm_q8);
+	isp_compute_nr_params(eff_gain, drc_g, false, &cth, &yth, &dn_q8, &coring, &usm_q8);
 	if (!t->tnr_enabled) {
 		/* 4K spatial-only path has no 3DNR history & single-pixel 3x3 demosaic: enable 5x5 edge-preserving
 		 * bilateral (2.5x2.5 physical footprint at 1080p eq.) & stronger chroma NR to crush 4K flat-patch
