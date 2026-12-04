@@ -451,6 +451,7 @@ struct hakios_ipa_ops {
 
 typedef void (*hakios_ipa_rx_fn)(void *ctx, uint8_t mux_id, uint8_t ip_ver,
     const uint8_t *pkt, size_t len, bool csum_valid);
+typedef void (*hakios_ipa_ipv6_dad_fn)(void *ctx, uint8_t mux_id, const uint8_t target_ipv6[16]);
 
 /* Pure-integer telemetry snapshot (zero subscriber/privacy fields) */
 struct hakios_ipa_stats {
@@ -487,6 +488,7 @@ struct hakios_ipa_stats {
 	uint32_t pdp_v4_mask;
 	uint32_t pdp_v6_mask;
 	uint32_t pdp_mtu[HAKIOS_IPA_PDP_MAX];
+	uint32_t dad_ns_intercepted;
 };
 
 /* ---- Public Driver & Clean-Room Protocol API ------------------------------------------------ */
@@ -502,6 +504,7 @@ void     hakios_ipa_on_mpss_qmi_server(uint32_t node, uint32_t port, bool online
 int      hakios_ipa_on_qmi_msg(uint32_t src_node, uint32_t src_port, const uint8_t *msg, size_t len);
 int      hakios_ipa_data_send(uint8_t mux_id, const uint8_t *pkt, size_t len);
 void     hakios_ipa_set_rx_cb(hakios_ipa_rx_fn cb, void *ctx);
+void     hakios_ipa_set_ipv6_dad_cb(hakios_ipa_ipv6_dad_fn cb, void *ctx);
 uint32_t hakios_ipa_poll(void);
 void     hakios_ipa_handle_gsi_irq(void);
 void     hakios_ipa_handle_ipa_irq(void);
@@ -521,6 +524,7 @@ int      hakios_qmap_decap(enum hakios_qmap_mode mode, bool dl_csum,
              const uint8_t *buf, size_t len, hakios_ipa_rx_fn rx_cb, void *rx_ctx,
              uint32_t *ctrl_frames_out, uint32_t *drop_out);
 uint64_t hakios_ipa_smmu_lookup_pa(uint32_t iova);
+bool     hakios_ipa_parse_ipv6_dad_ns(const uint8_t *pkt, size_t len, uint8_t out_target16[16]);
 
 #ifndef HAKIOS_IPA_HOST_TEST
 /* XNU boot entry point: checks boot-arg bb_ipa (default 0 = zero overhead) */

@@ -1870,6 +1870,159 @@ test_dual_sim_bsp_vinyl_and_qmi_stats(void)
 	printf("  [PASS] Suite L: Dual-SIM UIM 0x0020 isolation, BSP 5G/DSDS/0xa000/0xb001, CTL 64, VINYL 0x0204, SSR DMS & recent QMI ring\n");
 }
 
+static void
+verify_wds_5561_frame(const uint8_t *f, uint32_t flen, uint8_t exp_cid, const uint8_t exp_addr[16])
+{
+	assert(flen == 33U);
+	/* QMUX header: I/F=1, len=32, flags=0x80 (SVC), svc=0x01 (WDS), cid */
+	assert(f[0] == HAKIOS_BB_QMUX_IF_TYPE);
+	assert(rd16(f + 1U) == 32U);
+	assert(f[3] == HAKIOS_BB_QMUX_FLAG_SVC);
+	assert(f[4] == HAKIOS_BB_SVC_WDS);
+	assert(f[5] == exp_cid);
+	/* QMI SDU header: IND(0x04), txn=0, msg_id=0x5561, tlv_len=20 */
+	assert(f[6] == HAKIOS_BB_QMI_FLAG_IND);
+	assert(rd16(f + 7U) == 0U);
+	assert(rd16(f + 9U) == HAKIOS_BB_WDS_DAD_COMPLETE_IND);
+	assert(rd16(f + 11U) == 20U);
+	/* TLV 0x01 (ipv6_address_info): len=17 = 16B IPv6 + 1B prefix_len(64) */
+	assert(f[13] == 0x01U);
+	assert(rd16(f + 14U) == 17U);
+	assert(memcmp(f + 16U, exp_addr, 16U) == 0);
+	assert(f[32] == 64U);
+}
+
+static void
+bring_wds_client_up(struct hakios_bb_qmux *q, uint8_t ch, uint8_t cid, uint8_t mux_id, uint8_t ip_ver, uint16_t base_txn)
+{
+	uint8_t tlvs[64], rsp_tlvs[16], req[256], sdu[256], h0[256], h1[256], m[256];
+	uint8_t res_ok[4] = { 0U, 0U, 0U, 0U };
+	uint32_t rw = put_tlv(rsp_tlvs, 0x02U, res_ok, 4U);
+	uint32_t w = put_tlv(tlvs, 0x11U, &mux_id, 1U);
+	uint32_t fl = mk_qmi_frame(req, HAKIOS_BB_SVC_WDS, cid, base_txn, 0x00A2U, tlvs, (uint16_t)w);
+	struct hakios_bb_qmux_result r = hakios_bb_qmux_from_host(q, ch, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_MODEM);
+	uint32_t lport = r.local_port;
+	uint32_t sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, base_txn, 0x00A2U, rsp_tlvs, (uint16_t)rw);
+	r = hakios_bb_qmux_from_modem(q, lport, 0U, sdu, sl, h0, h1, sizeof(h0));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST);
+
+	w = put_tlv(tlvs, 0x01U, &ip_ver, 1U);
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_WDS, cid, (uint16_t)(base_txn + 1U), 0x004DU, tlvs, (uint16_t)w);
+	r = hakios_bb_qmux_from_host(q, ch, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_MODEM);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, (uint16_t)(base_txn + 1U), 0x004DU, rsp_tlvs, (uint16_t)rw);
+	(void)hakios_bb_qmux_from_modem(q, lport, 0U, sdu, sl, h0, h1, sizeof(h0));
+
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_WDS, cid, (uint16_t)(base_txn + 2U), 0x0020U, NULL, 0U);
+	r = hakios_bb_qmux_from_host(q, ch, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_MODEM);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, (uint16_t)(base_txn + 2U), 0x0020U, rsp_tlvs, (uint16_t)rw);
+	(void)hakios_bb_qmux_from_modem(q, lport, 0U, sdu, sl, h0, h1, sizeof(h0));
+}
+
+static void
+test_proxy_dad_wds_5561(void)
+{
+	struct hakios_bb_qmux q;
+	hakios_bb_qmux_init(&q);
+	assert(hakios_bb_qmux_server_new(&q, HAKIOS_BB_SVC_WDS, 1U, 0U, 201U));
+
+	/* 3 WDS clients: mux=1 IPv4 (ch0), mux=1 IPv6 (ch0), mux=2 IPv6 IMS (ch1) */
+	uint8_t cid_v4_m1 = alloc_cid(&q, 0U, HAKIOS_BB_SVC_WDS);
+	uint8_t cid_v6_m1 = alloc_cid(&q, 0U, HAKIOS_BB_SVC_WDS);
+	uint8_t cid_v6_m2 = alloc_cid(&q, 1U, HAKIOS_BB_SVC_WDS);
+	bring_wds_client_up(&q, 0U, cid_v4_m1, 1U, 4U, 100U);
+	bring_wds_client_up(&q, 0U, cid_v6_m1, 1U, 6U, 200U);
+	bring_wds_client_up(&q, 1U, cid_v6_m2, 2U, 6U, 300U);
+
+	const uint8_t addr_sec[16] = {
+		0x24u, 0x08u, 0x85u, 0x41u, 0xAAu, 0xBBu, 0xCCu, 0xDDu,
+		0x01u, 0x02u, 0x03u, 0x04u, 0x05u, 0x06u, 0x07u, 0x08u
+	};
+	const uint8_t addr_tmp[16] = {
+		0x24u, 0x08u, 0x85u, 0x41u, 0xAAu, 0xBBu, 0xCCu, 0xDDu,
+		0x11u, 0x22u, 0x33u, 0x44u, 0x55u, 0x66u, 0x77u, 0x88u
+	};
+	const uint8_t addr_ll[16] = { 0xFEu, 0x80u, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+	const uint8_t addr_mc[16] = { 0xFFu, 0x02u, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+	const uint8_t addr_zero[16] = { 0 };
+	const uint8_t addr_loop[16] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+
+	uint8_t bufs[HAKIOS_BB_DAD_IND_MAX_FRAMES][HAKIOS_BB_DAD_IND_FRAME_CAP];
+	uint32_t lens[HAKIOS_BB_DAD_IND_MAX_FRAMES];
+	uint8_t chs[HAKIOS_BB_DAD_IND_MAX_FRAMES];
+
+	/* 1. Invalid / non-global addresses & bad mux_id must emit 0 */
+	assert(hakios_bb_qmux_on_ipv6_dad(&q, 2U, addr_ll, bufs, lens, chs, 4U) == 0U);
+	assert(hakios_bb_qmux_on_ipv6_dad(&q, 2U, addr_mc, bufs, lens, chs, 4U) == 0U);
+	assert(hakios_bb_qmux_on_ipv6_dad(&q, 2U, addr_zero, bufs, lens, chs, 4U) == 0U);
+	assert(hakios_bb_qmux_on_ipv6_dad(&q, 2U, addr_loop, bufs, lens, chs, 4U) == 0U);
+	assert(hakios_bb_qmux_on_ipv6_dad(&q, 0U, addr_sec, bufs, lens, chs, 4U) == 0U);
+	assert(hakios_bb_qmux_on_ipv6_dad(&q, 5U, addr_sec, bufs, lens, chs, 4U) == 0U);
+	assert(q.wds_5561_tx == 0U);
+
+	/* 2. Global SLAAC secured + temporary on mux=2 -> targets ONLY cid_v6_m2 on ch1 */
+	uint32_t n = hakios_bb_qmux_on_ipv6_dad(&q, 2U, addr_sec, bufs, lens, chs, 4U);
+	assert(n == 1U && chs[0] == 1U);
+	verify_wds_5561_frame(bufs[0], lens[0], cid_v6_m2, addr_sec);
+	n = hakios_bb_qmux_on_ipv6_dad(&q, 2U, addr_tmp, bufs, lens, chs, 4U);
+	assert(n == 1U && chs[0] == 1U);
+	verify_wds_5561_frame(bufs[0], lens[0], cid_v6_m2, addr_tmp);
+	/* Duplicate addr_sec re-emits IND without duplicating cache slot */
+	n = hakios_bb_qmux_on_ipv6_dad(&q, 2U, addr_sec, bufs, lens, chs, 4U);
+	assert(n == 1U && q.wds_5561_tx == 3U);
+
+	/* 3. Post-WDS 0x002D FIFO replay: replays exact 2 cached addresses for cid_v6_m2, 0 for IPv4 & mux=1 */
+	n = hakios_bb_qmux_replay_ipv6_dad(&q, 1U, cid_v6_m2, bufs, lens, chs, 4U);
+	assert(n == 2U && chs[0] == 1U && chs[1] == 1U);
+	verify_wds_5561_frame(bufs[0], lens[0], cid_v6_m2, addr_sec);
+	verify_wds_5561_frame(bufs[1], lens[1], cid_v6_m2, addr_tmp);
+	assert(hakios_bb_qmux_replay_ipv6_dad(&q, 0U, cid_v4_m1, bufs, lens, chs, 4U) == 0U);
+	assert(hakios_bb_qmux_replay_ipv6_dad(&q, 0U, cid_v6_m1, bufs, lens, chs, 4U) == 0U);
+	assert(q.wds_5561_tx == 5U);
+
+	/* 4. 5-address ring eviction: newest 4 distinct addresses retained without overflow */
+	for (uint8_t k = 2U; k < 5U; k++) {
+		uint8_t a[16];
+		memcpy(a, addr_sec, 16U);
+		a[15] = (uint8_t)(0xA0U + k);
+		assert(hakios_bb_qmux_on_ipv6_dad(&q, 2U, a, bufs, lens, chs, 4U) == 1U);
+	}
+	n = hakios_bb_qmux_replay_ipv6_dad(&q, 1U, cid_v6_m2, bufs, lens, chs, 4U);
+	assert(n == 4U);
+
+	/* 5. WDS 0x0021 STOP_NET clears mux=2 DAD cache even with pdp_cb==NULL! */
+	uint8_t tlvs[32], req[128], sdu[128], h0[128], h1[128], m[128];
+	uint8_t res_ok[4] = { 0U, 0U, 0U, 0U };
+	uint32_t fl = mk_qmi_frame(req, HAKIOS_BB_SVC_WDS, cid_v6_m2, 310U, 0x0021U, NULL, 0U);
+	struct hakios_bb_qmux_result r = hakios_bb_qmux_from_host(&q, 1U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_MODEM);
+	uint32_t m2_port = r.local_port;
+	uint32_t rw = put_tlv(tlvs, 0x02U, res_ok, 4U);
+	uint32_t sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 310U, 0x0021U, tlvs, (uint16_t)rw);
+	(void)hakios_bb_qmux_from_modem(&q, m2_port, 0U, sdu, sl, h0, h1, sizeof(h0));
+	/* Bring mux=2 IPv6 back UP -> stale DAD cache must be empty! */
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_WDS, cid_v6_m2, 311U, 0x0020U, NULL, 0U);
+	(void)hakios_bb_qmux_from_host(&q, 1U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 311U, 0x0020U, tlvs, (uint16_t)rw);
+	(void)hakios_bb_qmux_from_modem(&q, m2_port, 0U, sdu, sl, h0, h1, sizeof(h0));
+	assert(hakios_bb_qmux_replay_ipv6_dad(&q, 1U, cid_v6_m2, bufs, lens, chs, 4U) == 0U);
+
+	/* 6. SSR reset clears DAD cache */
+	assert(hakios_bb_qmux_on_ipv6_dad(&q, 1U, addr_sec, bufs, lens, chs, 4U) == 1U);
+	assert(chs[0] == 0U && bufs[0][5] == cid_v6_m1);
+	uint8_t sbufs[HAKIOS_BB_QMUX_CHANNELS][32];
+	uint32_t slens[HAKIOS_BB_QMUX_CHANNELS];
+	assert(hakios_bb_qmux_ssr_reset(&q, sbufs, slens) == 2U);
+	assert(hakios_bb_qmux_server_new(&q, HAKIOS_BB_SVC_WDS, 1U, 0U, 201U));
+	cid_v6_m1 = alloc_cid(&q, 0U, HAKIOS_BB_SVC_WDS);
+	bring_wds_client_up(&q, 0U, cid_v6_m1, 1U, 6U, 400U);
+	assert(hakios_bb_qmux_replay_ipv6_dad(&q, 0U, cid_v6_m1, bufs, lens, chs, 4U) == 0U);
+
+	printf("  [PASS] Suite M: Proxy-DAD Apple WDS 0x5561 wire format, mux/IPv6 routing, 0x002D replay & teardown/SSR purge\n");
+}
+
 int
 main(void)
 {
@@ -1885,6 +2038,7 @@ main(void)
 	test_audit_p2_d3_5_batched_revoke();
 	test_scheme_a_reset_gate_and_qsvc_peek();
 	test_dual_sim_bsp_vinyl_and_qmi_stats();
+	test_proxy_dad_wds_5561();
 	printf("ALL_BB_M3_HOST_TESTS_PASS\n");
 	return 0;
 }
@@ -1972,7 +2126,7 @@ def check_static_invariants() -> None:
     for req_qfield in (
         "svc(wds=", "dms=", "nas=", "qos=", "wms=", "voi=", "uim=", "wda=", "pdc=", "dsd=", "bsp=", "vin=", "oth=",
         "ms(act=", "id=0x%x/0x%x", "b001=", "b00c=", "a000=", "u20=", "u6e=",
-        "wda20=", "wdsa2=", "wds20=", "wds2d=", "nas24=", "nas4d=", "dms2d=", "app=",
+        "wda20=", "wdsa2=", "wds20=", "wds2d=", "nas24=", "nas4d=", "dms2d=", "app=", "dad5561=",
     ):
         assert req_qfield in qstats_body, f"hw.nx789j_bb_qmi_stats missing required field: {req_qfield}"
     assert "iccid_bcd" not in qstats_body and "imsi_bcd" not in qstats_body, (
@@ -2062,6 +2216,7 @@ def check_static_invariants() -> None:
         "&g_bb->log_qmi_err, 0U",
         "&g_bb->log_qmi_ms, 0U",
         "&g_bb->log_drop, 0U",
+        "&g_bb->log_dad_5561, 0U",
         "IOFreeData(stale[i].data",
         "postEvent(39U, 0ULL, 0ULL);",
     ):
@@ -2241,6 +2396,8 @@ def check_xnu_shadow_compile() -> None:
             "_hakios_bb_qmux_set_default_qmap_cb",
             "_hakios_bb_qmux_set_pdp_block_mask",
             "_hakios_bb_qmux_want_online_after_ssr",
+            "_hakios_bb_qmux_on_ipv6_dad",
+            "_hakios_bb_qmux_replay_ipv6_dad",
         ):
             assert req_qsym in qmux_defs, f"missing exported symbol {req_qsym} in hakios_bb_qmux.o!"
 
@@ -2258,6 +2415,7 @@ def check_xnu_shadow_compile() -> None:
             "_hakios_bb_bridge_set_bootstage",
             "_hakios_bb_bridge_want_online_after_ssr",
             "_hakios_bb_bridge_dump_recent_qmi",
+            "_hakios_bb_bridge_notify_ipv6_dad",
             "_sysctl__hw_nx789j_bb_stats",
             "_sysctl__hw_nx789j_bb_qmi_stats",
         ):

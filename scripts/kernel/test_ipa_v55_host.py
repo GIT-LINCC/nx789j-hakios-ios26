@@ -2075,6 +2075,141 @@ test_sm8750_edge_guards(void)
 	printf("  [PASS] Suite K: Masked SMR conflict, gsi_num_ch<15 diag & EV_CNTXT_4 range/RO-slot guards\n");
 }
 
+/* ---- Suite L: RFC 4861/4862 IPv6 Global DAD NS Parser & Lockless Proxy-DAD Interception ---- */
+
+struct dad_cap_ctx {
+	uint32_t count;
+	uint8_t  last_mux;
+	uint8_t  last_target[16];
+};
+
+static void
+test_dad_cb(void *ctx, uint8_t mux_id, const uint8_t target_ipv6[16])
+{
+	struct dad_cap_ctx *dc = (struct dad_cap_ctx *)ctx;
+	dc->count++;
+	dc->last_mux = mux_id;
+	memcpy(dc->last_target, target_ipv6, 16u);
+}
+
+static void
+build_ipv6_dad_ns(uint8_t *buf, size_t total_len, const uint8_t target[16])
+{
+	memset(buf, 0, total_len);
+	buf[0] = 0x60u;
+	wr_be16(buf + 4u, (uint16_t)(total_len - 40u));
+	buf[6] = 58u; /* IPPROTO_ICMPV6 */
+	buf[7] = 255u;
+	/* src [8..23] stays :: (all zero) */
+	buf[24] = 0xFFu;
+	buf[25] = 0x02u;
+	buf[35] = 0x01u;
+	buf[36] = 0xFFu;
+	buf[37] = target[13];
+	buf[38] = target[14];
+	buf[39] = target[15];
+	buf[40] = 135u; /* ND_NEIGHBOR_SOLICIT */
+	buf[41] = 0u;
+	memcpy(buf + 48u, target, 16u);
+}
+
+static void
+test_ipv6_dad_ns_interception(void)
+{
+	const uint8_t tgt_global[16] = {
+		0x24u, 0x08u, 0x85u, 0x41u, 0x12u, 0x34u, 0x56u, 0x78u,
+		0x9Au, 0xBCu, 0xDEu, 0xF0u, 0x00u, 0x11u, 0x22u, 0x33u
+	};
+	const uint8_t tgt_ll[16] = {
+		0xFEu, 0x80u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+		0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x11u, 0x22u, 0x33u
+	};
+	const uint8_t tgt_mcast[16] = {
+		0xFFu, 0x02u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+		0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x01u
+	};
+	const uint8_t tgt_zero[16] = { 0 };
+	const uint8_t tgt_loop[16] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+
+	uint8_t ns64[64], ns72[72], parsed[16];
+	build_ipv6_dad_ns(ns64, sizeof(ns64), tgt_global);
+	assert(hakios_ipa_parse_ipv6_dad_ns(ns64, sizeof(ns64), parsed));
+	assert(memcmp(parsed, tgt_global, 16u) == 0);
+
+	/* RFC 7527 Enhanced DAD NS (72 B with 8 B Nonce option) */
+	build_ipv6_dad_ns(ns72, sizeof(ns72), tgt_global);
+	ns72[64] = 14u; /* Nonce option */
+	ns72[65] = 1u;
+	assert(hakios_ipa_parse_ipv6_dad_ns(ns72, sizeof(ns72), parsed));
+	assert(memcmp(parsed, tgt_global, 16u) == 0);
+
+	/* Reject link-local, multicast, unspecified, loopback */
+	uint8_t bad[64];
+	build_ipv6_dad_ns(bad, sizeof(bad), tgt_ll);
+	assert(!hakios_ipa_parse_ipv6_dad_ns(bad, sizeof(bad), parsed));
+	build_ipv6_dad_ns(bad, sizeof(bad), tgt_mcast);
+	assert(!hakios_ipa_parse_ipv6_dad_ns(bad, sizeof(bad), parsed));
+	build_ipv6_dad_ns(bad, sizeof(bad), tgt_zero);
+	assert(!hakios_ipa_parse_ipv6_dad_ns(bad, sizeof(bad), parsed));
+	build_ipv6_dad_ns(bad, sizeof(bad), tgt_loop);
+	assert(!hakios_ipa_parse_ipv6_dad_ns(bad, sizeof(bad), parsed));
+
+	/* Reject non-zero src, mismatched solicited-node multicast, wrong type/code, short/bad len, IPv4, NULL */
+	memcpy(bad, ns64, sizeof(bad)); bad[8] = 0x24u;
+	assert(!hakios_ipa_parse_ipv6_dad_ns(bad, sizeof(bad), parsed));
+	memcpy(bad, ns64, sizeof(bad)); bad[39] ^= 0x01u;
+	assert(!hakios_ipa_parse_ipv6_dad_ns(bad, sizeof(bad), parsed));
+	memcpy(bad, ns64, sizeof(bad)); bad[40] = 136u;
+	assert(!hakios_ipa_parse_ipv6_dad_ns(bad, sizeof(bad), parsed));
+	memcpy(bad, ns64, sizeof(bad)); bad[41] = 1u;
+	assert(!hakios_ipa_parse_ipv6_dad_ns(bad, sizeof(bad), parsed));
+	memcpy(bad, ns64, sizeof(bad)); wr_be16(bad + 4u, 23u);
+	assert(!hakios_ipa_parse_ipv6_dad_ns(bad, sizeof(bad), parsed));
+	memcpy(bad, ns64, sizeof(bad)); wr_be16(bad + 4u, 32u);
+	assert(!hakios_ipa_parse_ipv6_dad_ns(bad, sizeof(bad), parsed));
+	assert(!hakios_ipa_parse_ipv6_dad_ns(ns64, 63u, parsed));
+	memcpy(bad, ns64, sizeof(bad)); bad[0] = 0x45u;
+	assert(!hakios_ipa_parse_ipv6_dad_ns(bad, sizeof(bad), parsed));
+	assert(!hakios_ipa_parse_ipv6_dad_ns(NULL, 64u, parsed));
+	assert(!hakios_ipa_parse_ipv6_dad_ns(ns64, 64u, NULL));
+
+	/* Live hakios_ipa_data_send() interception: global DAD NS locally consumed, link-local forwarded */
+	struct hw_emu *e = g_emu_ptr;
+	struct hakios_ipa_ops ops;
+	bring_up_data_ready(e, &ops);
+	assert(hakios_ipa_set_pdp_family_state(2u, 6u, true, 1500u) == 0);
+
+	struct dad_cap_ctx dc;
+	memset(&dc, 0, sizeof(dc));
+	hakios_ipa_set_ipv6_dad_cb(test_dad_cb, &dc);
+
+	uint32_t wire0 = e->tx_wire_count;
+	assert(hakios_ipa_data_send(2u, ns72, sizeof(ns72)) == 0);
+	assert(dc.count == 1u && dc.last_mux == 2u && memcmp(dc.last_target, tgt_global, 16u) == 0);
+	assert(e->tx_wire_count == wire0); /* Locally consumed, NOT sent to IPA HW! */
+
+	struct hakios_ipa_stats st;
+	hakios_ipa_get_stats(&st);
+	assert(st.dad_ns_intercepted == 1u);
+	char sbuf[384];
+	assert(hakios_ipa_format_stats(sbuf, sizeof(sbuf)) > 0u && strstr(sbuf, "dad=1") != NULL);
+
+	/* Link-local DAD NS must NOT trigger Proxy-DAD callback */
+	build_ipv6_dad_ns(bad, sizeof(bad), tgt_ll);
+	assert(hakios_ipa_data_send(2u, bad, sizeof(bad)) == 0);
+	assert(dc.count == 1u && e->tx_wire_count == wire0 + 1u);
+
+	/* When pdp_ip1 IPv6 is DOWN, DAD NS must NOT trigger callback and must return ENETDOWN */
+	assert(hakios_ipa_set_pdp_family_state(2u, 6u, false, 0u) == 0);
+	assert(hakios_ipa_data_send(2u, ns64, sizeof(ns64)) == ENETDOWN);
+	assert(dc.count == 1u);
+
+	hakios_ipa_set_ipv6_dad_cb(NULL, NULL);
+	assert(hakios_ipa_quiesce(true) == 0);
+	assert(e->dma_allocs == e->dma_frees);
+	printf("  [PASS] Suite L: RFC 4861/4862/7527 IPv6 global DAD NS parser & lockless Proxy-DAD interception\n");
+}
+
 int
 main(void)
 {
@@ -2088,6 +2223,7 @@ main(void)
 	test_malformed_gsi_and_qmap_ctrl_and_rx_stats();
 	test_concurrent_tx_ctrl_quiesce_stress();
 	test_sm8750_edge_guards();
+	test_ipv6_dad_ns_interception();
 
 	free(emu);
 	printf("ALL_IPA_V55_HOST_TESTS_PASS\n");
@@ -2297,6 +2433,8 @@ def check_xnu_shadow_compile() -> None:
         assert "_hakios_ipa_hw_start" in defs, "missing _hakios_ipa_hw_start export"
         assert "_hakios_ipa_ssr_post_shutdown" in defs, "missing _hakios_ipa_ssr_post_shutdown export"
         assert "_hakios_ipa_ssr_before_powerup" in defs, "missing _hakios_ipa_ssr_before_powerup export"
+        assert "_hakios_ipa_parse_ipv6_dad_ns" in defs, "missing _hakios_ipa_parse_ipv6_dad_ns export"
+        assert "_hakios_ipa_set_ipv6_dad_cb" in defs, "missing _hakios_ipa_set_ipv6_dad_cb export"
 
         u_out = subprocess.run([llvm_nm, "-u", str(ipa_o)], capture_output=True, text=True, check=True).stdout
         undefs = {ln.strip() for ln in u_out.splitlines() if ln.strip()}

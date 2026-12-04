@@ -8736,6 +8736,12 @@ m1_ipa_qmap_cb(__unused void *opaque, uint32_t ul_proto, uint32_t dl_proto)
 }
 
 static void
+m1_ipa_ipv6_dad_cb(__unused void *opaque, uint8_t mux_id, const uint8_t target_ipv6[16])
+{
+	hakios_bb_bridge_notify_ipv6_dad(mux_id, target_ipv6);
+}
+
+static void
 m1_ipa_pdp_cb(__unused void *opaque, uint8_t mux_id, uint8_t ip_ver, bool up, uint32_t mtu)
 {
 	if (mux_id < HAKIOS_IPA_MUX_MIN || mux_id > HAKIOS_IPA_MUX_MAX) {
@@ -10580,6 +10586,7 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 		if (ipa_en) {
 			hakios_bb_qmux_set_default_pdp_cb(m1_ipa_pdp_cb, NULL);
 			hakios_bb_qmux_set_default_qmap_cb(m1_ipa_qmap_cb, NULL);
+			hakios_ipa_set_ipv6_dad_cb(m1_ipa_ipv6_dad_cb, NULL);
 		}
 		say("mpss-m1:   M3 virtual baseband bridge bound (bb=1, bb_ipa=%u; yielding DMS/NAS/WDS to CommCenter)\n",
 		    ipa_en ? 1U : 0U);
@@ -11580,6 +11587,7 @@ final_cleanup:
 		if (ctx->ipa_enabled) {
 			hakios_bb_qmux_set_default_pdp_cb(NULL, NULL);
 			hakios_bb_qmux_set_default_qmap_cb(NULL, NULL);
+			hakios_ipa_set_ipv6_dad_cb(NULL, NULL);
 		}
 	}
 	if (ctx != NULL && ctx->ipa_hw_started) {

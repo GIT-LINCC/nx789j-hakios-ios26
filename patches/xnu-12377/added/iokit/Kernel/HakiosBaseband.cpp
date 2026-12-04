@@ -401,6 +401,7 @@ struct hakios_bb_runtime {
 	uint32_t                      log_qmi_err;
 	uint32_t                      log_qmi_ms;
 	uint32_t                      log_drop;
+	uint32_t                      log_dad_5561;
 	bb_recent_qmi_ring            recent_qmi;
 
 	/* Owned service pointers (retained on publish) */
@@ -2280,7 +2281,7 @@ bb_format_qmi_stats(char *out, size_t cap)
 		    "svc(wds=0/0/0 dms=0/0/0 nas=0/0/0 qos=0/0/0 wms=0/0/0 voi=0/0/0 "
 		    "uim=0/0/0 wda=0/0/0 pdc=0/0/0 dsd=0/0/0 bsp=0/0/0 vin=0/0/0 oth=0/0/0) "
 		    "ms(act=0 id=0x0/0x0 b001=0 b00c=0 a000=0 u20=0/0 u6e=0 "
-		    "wda20=0/0 wdsa2=0/0 wds20=0/0 wds2d=0/0 nas24=0 nas4d=0 dms2d=0 app=0/0)");
+		    "wda20=0/0 wdsa2=0/0 wds20=0/0 wds2d=0/0 nas24=0 nas4d=0 dms2d=0 app=0/0 dad5561=0)");
 		return (n < 0) ? 0U : (((size_t)n >= cap) ? (cap - 1U) : (size_t)n);
 	}
 	uint32_t tx[HAKIOS_BB_BKT_COUNT];
@@ -2288,7 +2289,7 @@ bb_format_qmi_stats(char *out, size_t cap)
 	uint32_t er[HAKIOS_BB_BKT_COUNT];
 	uint32_t act, id_c, id_m, b001, b00c, a000, u20_1, u20_2, u6e;
 	uint32_t wda20_ok, wda20_er, wdsa2_ok, wdsa2_er, wds20_ok, wds20_er, wds2d_ok, wds2d_er;
-	uint32_t nas24, nas4d, dms2d;
+	uint32_t nas24, nas4d, dms2d, dad5561;
 
 	IOLockLock(g_bb->lock);
 	memcpy(tx, g_bb->qmux.svc_tx, sizeof(tx));
@@ -2314,6 +2315,7 @@ bb_format_qmi_stats(char *out, size_t cap)
 	nas24 = g_bb->qmux.nas_0024_rx;
 	nas4d = g_bb->qmux.nas_004d_rx;
 	dms2d = g_bb->qmux.dms_002d_tx;
+	dad5561 = g_bb->qmux.wds_5561_tx;
 	IOLockUnlock(g_bb->lock);
 
 	uint32_t app_uc = __atomic_load_n(&g_bb->stat_appender_uc, __ATOMIC_RELAXED);
@@ -2323,7 +2325,7 @@ bb_format_qmi_stats(char *out, size_t cap)
 	    "svc(wds=%u/%u/%u dms=%u/%u/%u nas=%u/%u/%u qos=%u/%u/%u wms=%u/%u/%u voi=%u/%u/%u "
 	    "uim=%u/%u/%u wda=%u/%u/%u pdc=%u/%u/%u dsd=%u/%u/%u bsp=%u/%u/%u vin=%u/%u/%u oth=%u/%u/%u) "
 	    "ms(act=%u id=0x%x/0x%x b001=%u b00c=%u a000=%u u20=%u/%u u6e=%u "
-	    "wda20=%u/%u wdsa2=%u/%u wds20=%u/%u wds2d=%u/%u nas24=%u nas4d=%u dms2d=%u app=%u/%u)",
+	    "wda20=%u/%u wdsa2=%u/%u wds20=%u/%u wds2d=%u/%u nas24=%u nas4d=%u dms2d=%u app=%u/%u dad5561=%u)",
 	    tx[HAKIOS_BB_BKT_WDS], rx[HAKIOS_BB_BKT_WDS], er[HAKIOS_BB_BKT_WDS],
 	    tx[HAKIOS_BB_BKT_DMS], rx[HAKIOS_BB_BKT_DMS], er[HAKIOS_BB_BKT_DMS],
 	    tx[HAKIOS_BB_BKT_NAS], rx[HAKIOS_BB_BKT_NAS], er[HAKIOS_BB_BKT_NAS],
@@ -2339,7 +2341,7 @@ bb_format_qmi_stats(char *out, size_t cap)
 	    tx[HAKIOS_BB_BKT_OTHER], rx[HAKIOS_BB_BKT_OTHER], er[HAKIOS_BB_BKT_OTHER],
 	    act, id_c, id_m, b001, b00c, a000, u20_1, u20_2, u6e,
 	    wda20_ok, wda20_er, wdsa2_ok, wdsa2_er, wds20_ok, wds20_er, wds2d_ok, wds2d_er,
-	    nas24, nas4d, dms2d, app_uc, app_calls);
+	    nas24, nas4d, dms2d, app_uc, app_calls, dad5561);
 	if (n < 0) {
 		out[0] = '\0';
 		return 0U;
@@ -2554,6 +2556,11 @@ hakios_bb_bridge_qrtr_rx(uint32_t dst_port, uint32_t src_node, uint32_t /*src_po
 		return 1;
 	}
 
+	uint8_t dad_bufs[HAKIOS_BB_DAD_IND_MAX_FRAMES][HAKIOS_BB_DAD_IND_FRAME_CAP];
+	uint32_t dad_lens[HAKIOS_BB_DAD_IND_MAX_FRAMES];
+	uint8_t dad_chs[HAKIOS_BB_DAD_IND_MAX_FRAMES];
+	uint32_t ndad = 0U;
+
 	IOLockLock(g_bb->lock);
 	struct hakios_bb_qmux_result r = hakios_bb_qmux_from_modem(&g_bb->qmux,
 	    dst_port, src_node, static_cast<const uint8_t *>(sdu), len,
@@ -2563,12 +2570,23 @@ hakios_bb_bridge_qrtr_rx(uint32_t dst_port, uint32_t src_node, uint32_t /*src_po
 		uint16_t smsg = (uint16_t)((uint16_t)sb[3] | ((uint16_t)sb[4] << 8));
 		uint16_t serr = (r.evt_has_err != 0U) ? r.evt_qmi_err : 0U;
 		bb_recent_qmi_push(&g_bb->recent_qmi, 1U, r.service, r.cid, sb[0], smsg, serr);
+		if (r.service == HAKIOS_BB_SVC_WDS &&
+		    sb[0] == HAKIOS_BB_QMI_FLAG_RESP &&
+		    smsg == 0x002DU && r.evt_has_err == 0U) {
+			ndad = hakios_bb_qmux_replay_ipv6_dad(&g_bb->qmux, r.channel, r.cid,
+			    dad_bufs, dad_lens, dad_chs, HAKIOS_BB_DAD_IND_MAX_FRAMES);
+			for (uint32_t i = 0U; i < ndad; i++) {
+				bb_recent_qmi_push(&g_bb->recent_qmi, 2U, HAKIOS_BB_SVC_WDS,
+				    dad_bufs[i][5], HAKIOS_BB_QMI_FLAG_IND,
+				    HAKIOS_BB_WDS_DAD_COMPLETE_IND, 0U);
+			}
+		}
 	}
 	IOLockUnlock(g_bb->lock);
 
-	uint8_t *hbufs[2] = { nullptr, nullptr };
-	uint32_t hlens[2] = { 0U, 0U };
-	uint32_t hchs[2] = { 0U, 0U };
+	uint8_t *hbufs[2U + HAKIOS_BB_DAD_IND_MAX_FRAMES];
+	uint32_t hlens[2U + HAKIOS_BB_DAD_IND_MAX_FRAMES];
+	uint32_t hchs[2U + HAKIOS_BB_DAD_IND_MAX_FRAMES];
 	uint32_t nhost = 0U;
 
 	if (r.action == HAKIOS_BB_ACT_TO_HOST) {
@@ -2580,6 +2598,18 @@ hakios_bb_bridge_qrtr_rx(uint32_t dst_port, uint32_t src_node, uint32_t /*src_po
 				hbufs[nhost] = static_cast<uint8_t *>(IOMallocData(hlens[nhost]));
 				if (hbufs[nhost] != nullptr) {
 					memcpy(hbufs[nhost], stage->host[i], hlens[nhost]);
+				}
+				nhost++;
+			}
+		}
+		for (uint32_t i = 0U; i < ndad && i < HAKIOS_BB_DAD_IND_MAX_FRAMES; i++) {
+			if (dad_lens[i] > 0U && dad_lens[i] <= HAKIOS_BB_DAD_IND_FRAME_CAP &&
+			    dad_chs[i] < HAKIOS_BB_QMUX_CHANNELS) {
+				hchs[nhost] = bb_qmux_to_ch(dad_chs[i]);
+				hlens[nhost] = dad_lens[i];
+				hbufs[nhost] = static_cast<uint8_t *>(IOMallocData(hlens[nhost]));
+				if (hbufs[nhost] != nullptr) {
+					memcpy(hbufs[nhost], dad_bufs[i], hlens[nhost]);
 				}
 				nhost++;
 			}
@@ -2606,6 +2636,10 @@ hakios_bb_bridge_qrtr_rx(uint32_t dst_port, uint32_t src_node, uint32_t /*src_po
 			if (hbufs[i] != nullptr) {
 				IOFreeData(hbufs[i], hlens[i]);
 			}
+		}
+		if (ndad > 0U && __atomic_fetch_add(&g_bb->log_dad_5561, 1U, __ATOMIC_RELAXED) < 16U) {
+			IOLog("HakiosBaseband: proxy-dad wds_5561 replay cid=%u sent=%u\n",
+			    (unsigned)r.cid, (unsigned)ndad);
 		}
 		if (hchs[0] == (uint32_t)HAKIOS_BB_CH_QMUX1) {
 			if (__atomic_fetch_add(&g_bb->stat_qmux1_rx, 1U, __ATOMIC_RELAXED) < 16U) {
@@ -2777,6 +2811,7 @@ hakios_bb_bridge_ssr_notify(void)
 	__atomic_store_n(&g_bb->log_qmi_err, 0U, __ATOMIC_RELAXED);
 	__atomic_store_n(&g_bb->log_qmi_ms, 0U, __ATOMIC_RELAXED);
 	__atomic_store_n(&g_bb->log_drop, 0U, __ATOMIC_RELAXED);
+	__atomic_store_n(&g_bb->log_dad_5561, 0U, __ATOMIC_RELAXED);
 	IOLockUnlock(g_bb->lock);
 
 	/* Bounded drain of stale pre-SSR txq frames (IOFreeData strictly outside g_bb->lock) */
@@ -2967,6 +3002,37 @@ hakios_bb_bridge_dump_recent_qmi(const char *tag)
 		line[pos] = '\0';
 		IOLog("HakiosBaseband: recent_qmi[%s] %u..%u/%u: %s\n",
 		    lbl, (unsigned)(base + 1U), (unsigned)end, (unsigned)n, line);
+	}
+}
+
+extern "C" void
+hakios_bb_bridge_notify_ipv6_dad(uint8_t mux_id, const uint8_t target_ipv6[16])
+{
+	if (g_bb == nullptr || g_bb->lock == nullptr || target_ipv6 == nullptr) {
+		return;
+	}
+	uint8_t dad_bufs[HAKIOS_BB_DAD_IND_MAX_FRAMES][HAKIOS_BB_DAD_IND_FRAME_CAP];
+	uint32_t dad_lens[HAKIOS_BB_DAD_IND_MAX_FRAMES];
+	uint8_t dad_chs[HAKIOS_BB_DAD_IND_MAX_FRAMES];
+
+	IOLockLock(g_bb->lock);
+	uint32_t n = hakios_bb_qmux_on_ipv6_dad(&g_bb->qmux, mux_id, target_ipv6,
+	    dad_bufs, dad_lens, dad_chs, HAKIOS_BB_DAD_IND_MAX_FRAMES);
+	for (uint32_t i = 0U; i < n; i++) {
+		bb_recent_qmi_push(&g_bb->recent_qmi, 2U, HAKIOS_BB_SVC_WDS,
+		    dad_bufs[i][5], HAKIOS_BB_QMI_FLAG_IND,
+		    HAKIOS_BB_WDS_DAD_COMPLETE_IND, 0U);
+	}
+	IOLockUnlock(g_bb->lock);
+
+	for (uint32_t i = 0U; i < n; i++) {
+		if (dad_lens[i] > 0U && dad_chs[i] < HAKIOS_BB_QMUX_CHANNELS) {
+			bb_ch_push_unlocked(bb_qmux_to_ch(dad_chs[i]), dad_bufs[i], dad_lens[i]);
+		}
+	}
+	if (n > 0U && __atomic_fetch_add(&g_bb->log_dad_5561, 1U, __ATOMIC_RELAXED) < 16U) {
+		IOLog("HakiosBaseband: proxy-dad wds_5561 mux=%u sent=%u\n",
+		    (unsigned)mux_id, (unsigned)n);
 	}
 }
 

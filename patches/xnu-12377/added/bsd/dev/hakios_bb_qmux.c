@@ -780,6 +780,12 @@ struct qmux_wds_msgid_map {
 	uint32_t seq;
 };
 
+struct qmux_wds_dad_cache {
+	uint8_t addrs[HAKIOS_BB_DAD_IND_MAX_FRAMES][16];
+	uint8_t count;
+	uint8_t next;
+};
+
 struct qmux_wds_state {
 	const struct hakios_bb_qmux *owner;
 	uint32_t                     use_seq;
@@ -795,6 +801,7 @@ struct qmux_wds_state {
 	struct qmux_wds_client_track wds[HAKIOS_BB_MAX_CLIENTS];
 	struct qmux_wds_msgid_map    msgid_map[QMUX_WDS_MSGID_MAP_CAP];
 	uint32_t                     msgid_seq;
+	struct qmux_wds_dad_cache    dad[QMUX_WDS_PDP_MAX];
 };
 
 static struct qmux_wds_state g_wds_states[QMUX_WDS_INST_MAX];
@@ -839,11 +846,40 @@ qmux_wds_state_of(const struct hakios_bb_qmux *q, bool create, bool reset)
 }
 
 static void
+qmux_wds_prune_dad_cache(const struct hakios_bb_qmux *q, struct qmux_wds_state *st)
+{
+	if (q == NULL || st == NULL) {
+		return;
+	}
+	for (uint32_t pdp_idx = 0U; pdp_idx < QMUX_WDS_PDP_MAX; pdp_idx++) {
+		if (st->dad[pdp_idx].count == 0U) {
+			continue;
+		}
+		uint8_t mux_id = (uint8_t)(pdp_idx + 1U);
+		bool has_v6 = false;
+		for (uint32_t s = 0U; s < HAKIOS_BB_MAX_CLIENTS; s++) {
+			if (q->clients[s].used == 0U || q->clients[s].service != HAKIOS_BB_SVC_WDS) {
+				continue;
+			}
+			const struct qmux_wds_client_track *w = &st->wds[s];
+			if (w->up != 0U && w->mux_id == mux_id && w->ip_ver == 6U) {
+				has_v6 = true;
+				break;
+			}
+		}
+		if (!has_v6) {
+			memset(&st->dad[pdp_idx], 0, sizeof(st->dad[pdp_idx]));
+		}
+	}
+}
+
+static void
 qmux_wds_reconcile(const struct hakios_bb_qmux *q, struct qmux_wds_state *st)
 {
 	if (q == NULL || st == NULL) {
 		return;
 	}
+	qmux_wds_prune_dad_cache(q, st);
 	hakios_bb_pdp_cb_fn cb = st->pdp_cb;
 	void *cb_ctx = st->pdp_ctx;
 	if (cb == NULL) {
@@ -1533,6 +1569,7 @@ hakios_bb_qmux_ssr_reset(struct hakios_bb_qmux *q,
 		struct qmux_wds_state *st = qmux_wds_state_of(q, false, false);
 		if (st != NULL) {
 			memset(st->msgid_map, 0, sizeof(st->msgid_map));
+			memset(st->dad, 0, sizeof(st->dad));
 		}
 	}
 	memset(q->uim_pending_txn, 0, sizeof(q->uim_pending_txn));
@@ -1621,6 +1658,134 @@ hakios_bb_qmux_build_activation_ind(const struct hakios_bb_qmux *q, uint8_t *out
 	}
 	return qmux_build_sdu_frame(HAKIOS_BB_QMI_FLAG_IND, 0U, 0xB00CU,
 	    HAKIOS_BB_SVC_BSP, q->act_cid, 0U, tlvs, w, out, room);
+}
+
+/* ---- Proxy-DAD Apple private WDS 0x5561 (wds::DadComplete::Indication) ---- */
+
+static bool
+qmux_ipv6_is_global_unicast(const uint8_t addr[16])
+{
+	if (addr == NULL) {
+		return false;
+	}
+	if (addr[0] == 0xFFU || (addr[0] == 0xFEU && (addr[1] & 0xC0U) == 0x80U)) {
+		return false;
+	}
+	uint8_t hi15 = 0U;
+	for (uint32_t i = 0U; i < 15U; i++) {
+		hi15 |= addr[i];
+	}
+	if (hi15 == 0U && addr[15] <= 1U) {
+		return false;
+	}
+	return true;
+}
+
+static uint32_t
+qmux_build_wds_dad_complete_ind(uint8_t cid, const uint8_t target_ipv6[16],
+    uint8_t *out, uint32_t room)
+{
+	uint8_t tlv[20];
+	uint8_t val[17];
+
+	memcpy(val, target_ipv6, 16U);
+	val[16] = 64U; /* /64 SLAAC prefix length */
+	uint32_t w = qmi_tlv_put(tlv, (uint32_t)sizeof(tlv), 0x01U, val, 17U);
+	return qmux_build_sdu_frame(HAKIOS_BB_QMI_FLAG_IND, 0U,
+	    HAKIOS_BB_WDS_DAD_COMPLETE_IND, HAKIOS_BB_SVC_WDS, cid, 0U,
+	    tlv, w, out, room);
+}
+
+static void
+qmux_dad_cache_record(struct qmux_wds_dad_cache *c, const uint8_t target_ipv6[16])
+{
+	for (uint32_t i = 0U; i < c->count && i < HAKIOS_BB_DAD_IND_MAX_FRAMES; i++) {
+		if (memcmp(c->addrs[i], target_ipv6, 16U) == 0) {
+			return;
+		}
+	}
+	uint32_t slot = (c->count < HAKIOS_BB_DAD_IND_MAX_FRAMES) ?
+	    (uint32_t)c->count++ : ((uint32_t)c->next % HAKIOS_BB_DAD_IND_MAX_FRAMES);
+	memcpy(c->addrs[slot], target_ipv6, 16U);
+	c->next = (uint8_t)((slot + 1U) % HAKIOS_BB_DAD_IND_MAX_FRAMES);
+}
+
+uint32_t
+hakios_bb_qmux_on_ipv6_dad(struct hakios_bb_qmux *q, uint8_t mux_id,
+    const uint8_t target_ipv6[16],
+    uint8_t (*out_bufs)[HAKIOS_BB_DAD_IND_FRAME_CAP], uint32_t *out_lens,
+    uint8_t *out_chs, uint32_t max_out)
+{
+	if (q == NULL || mux_id < 1U || mux_id > QMUX_WDS_PDP_MAX ||
+	    !qmux_ipv6_is_global_unicast(target_ipv6)) {
+		return 0U;
+	}
+	struct qmux_wds_state *st = qmux_wds_state_of(q, true, false);
+	if (st == NULL) {
+		return 0U;
+	}
+	qmux_dad_cache_record(&st->dad[mux_id - 1U], target_ipv6);
+	if (out_bufs == NULL || out_lens == NULL || out_chs == NULL || max_out == 0U) {
+		return 0U;
+	}
+	uint32_t emitted = 0U;
+	for (uint32_t s = 0U; s < HAKIOS_BB_MAX_CLIENTS && emitted < max_out; s++) {
+		const struct hakios_bb_qmi_client *c = &q->clients[s];
+		if (c->used == 0U || c->service != HAKIOS_BB_SVC_WDS ||
+		    c->channel >= HAKIOS_BB_QMUX_CHANNELS) {
+			continue;
+		}
+		const struct qmux_wds_client_track *w = &st->wds[s];
+		if (w->up == 0U || w->mux_id != mux_id || w->ip_ver != 6U) {
+			continue;
+		}
+		uint32_t flen = qmux_build_wds_dad_complete_ind(c->cid, target_ipv6,
+		    out_bufs[emitted], HAKIOS_BB_DAD_IND_FRAME_CAP);
+		if (flen > 0U) {
+			out_lens[emitted] = flen;
+			out_chs[emitted] = c->channel;
+			emitted++;
+			q->wds_5561_tx++;
+		}
+	}
+	return emitted;
+}
+
+uint32_t
+hakios_bb_qmux_replay_ipv6_dad(struct hakios_bb_qmux *q,
+    uint8_t channel, uint8_t cid,
+    uint8_t (*out_bufs)[HAKIOS_BB_DAD_IND_FRAME_CAP], uint32_t *out_lens,
+    uint8_t *out_chs, uint32_t max_out)
+{
+	if (q == NULL || channel >= HAKIOS_BB_QMUX_CHANNELS ||
+	    out_bufs == NULL || out_lens == NULL || out_chs == NULL || max_out == 0U) {
+		return 0U;
+	}
+	int slot = qmux_client_find(q, channel, HAKIOS_BB_SVC_WDS, cid);
+	if (slot < 0) {
+		return 0U;
+	}
+	struct qmux_wds_state *st = qmux_wds_state_of(q, false, false);
+	if (st == NULL) {
+		return 0U;
+	}
+	const struct qmux_wds_client_track *w = &st->wds[(uint32_t)slot];
+	if (w->up == 0U || w->ip_ver != 6U || w->mux_id < 1U || w->mux_id > QMUX_WDS_PDP_MAX) {
+		return 0U;
+	}
+	const struct qmux_wds_dad_cache *dad = &st->dad[w->mux_id - 1U];
+	uint32_t emitted = 0U;
+	for (uint32_t i = 0U; i < dad->count && i < HAKIOS_BB_DAD_IND_MAX_FRAMES && emitted < max_out; i++) {
+		uint32_t flen = qmux_build_wds_dad_complete_ind(cid, dad->addrs[i],
+		    out_bufs[emitted], HAKIOS_BB_DAD_IND_FRAME_CAP);
+		if (flen > 0U) {
+			out_lens[emitted] = flen;
+			out_chs[emitted] = channel;
+			emitted++;
+			q->wds_5561_tx++;
+		}
+	}
+	return emitted;
 }
 
 /* ---- CTL (service 0x00) request handler ---- */

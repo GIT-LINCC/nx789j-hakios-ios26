@@ -315,6 +315,11 @@ enum hakios_bb_ms_event {
 #define HAKIOS_BB_IPA_EP_EMBEDDED       4U
 #define HAKIOS_BB_IPA_IFACE_DEFAULT     1U
 
+/* Apple private WDS IPv6 DAD completion indication (synthesized by Proxy-DAD on PDP TX) */
+#define HAKIOS_BB_WDS_DAD_COMPLETE_IND  0x5561U
+#define HAKIOS_BB_DAD_IND_FRAME_CAP     40U
+#define HAKIOS_BB_DAD_IND_MAX_FRAMES    4U
+
 typedef void (*hakios_bb_uim_prov_cb_fn)(void *ctx, uint8_t slot, uint8_t session_type);
 
 struct hakios_bb_qmi_server {
@@ -402,6 +407,7 @@ struct hakios_bb_qmux {
 	uint32_t nas_0024_rx;
 	uint32_t nas_004d_rx;
 	uint32_t dms_002d_tx;
+	uint32_t wds_5561_tx;
 
 	/* Preserved across SSR reset: last CommCenter DMS SetOperatingMode target (0=ONLINE, 1/3/5=LPM/off) */
 	uint8_t  last_dms_op_mode;
@@ -498,6 +504,14 @@ bool     hakios_bb_imsi_from_ef(const uint8_t *ef, uint32_t len, uint8_t out[HAK
 uint32_t hakios_bb_qmux_build_ctl_sync_ind(uint8_t *out, uint32_t room);
 uint32_t hakios_bb_qmux_build_ctl_revoke_ind(uint8_t service, uint8_t cid, uint8_t *out, uint32_t room);
 uint32_t hakios_bb_qmux_build_activation_ind(const struct hakios_bb_qmux *q, uint8_t *out, uint32_t room);
+uint32_t hakios_bb_qmux_on_ipv6_dad(struct hakios_bb_qmux *q, uint8_t mux_id,
+    const uint8_t target_ipv6[16],
+    uint8_t (*out_bufs)[HAKIOS_BB_DAD_IND_FRAME_CAP], uint32_t *out_lens,
+    uint8_t *out_chs, uint32_t max_out);
+uint32_t hakios_bb_qmux_replay_ipv6_dad(struct hakios_bb_qmux *q,
+    uint8_t channel, uint8_t cid,
+    uint8_t (*out_bufs)[HAKIOS_BB_DAD_IND_FRAME_CAP], uint32_t *out_lens,
+    uint8_t *out_chs, uint32_t max_out);
 
 /* ---- Kernel IOKit bridge entry points (implemented in iokit/Kernel/HakiosBaseband.cpp) ---- */
 
@@ -521,6 +535,7 @@ void hakios_bb_bridge_set_uim_prov_cb(hakios_bb_uim_prov_cb_fn cb, void *ctx);
 bool hakios_bb_bridge_pdp_is_blocked(uint32_t pdp_idx);
 bool hakios_bb_bridge_want_online_after_ssr(void);
 void hakios_bb_bridge_dump_recent_qmi(const char *tag);
+void hakios_bb_bridge_notify_ipv6_dad(uint8_t mux_id, const uint8_t target_ipv6[16]);
 
 #ifdef __cplusplus
 }

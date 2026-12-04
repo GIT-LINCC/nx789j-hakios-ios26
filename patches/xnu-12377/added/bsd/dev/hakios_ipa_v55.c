@@ -397,6 +397,10 @@ struct ipa_driver_ctx {
 
 static struct ipa_driver_ctx g_ipa;
 
+/* Lockless Proxy-DAD callback (strictly invoked outside g_ipa_tx_lock / g_ipa_rx_lock). */
+static hakios_ipa_ipv6_dad_fn g_ipa_ipv6_dad_cb;
+static void                  *g_ipa_ipv6_dad_ctx;
+
 /*
  * Lock hierarchy (strictly enforced to prevent deadlocks and SSR/teardown UAF):
  *   g_ipa_rx_lock -> g_ipa_tx_lock
@@ -3228,6 +3232,93 @@ hakios_ipa_on_qmi_msg(uint32_t src_node, uint32_t src_port, const uint8_t *msg, 
 
 static int ipa_data_send_locked(uint8_t mux_id, const uint8_t *pkt, size_t len);
 
+/*
+ * Parse a raw IPv6 packet (at least the first 64 bytes in pkt, total packet length len)
+ * and match an RFC 4861/4862 global-unicast Duplicate Address Detection Neighbor Solicitation:
+ *   - IPv6 (ver=6), Next Header = ICMPv6 (58), Payload Length >= 24 and 40 + pay_len <= len
+ *   - Source address == :: (unspecified)
+ *   - Destination address == ff02::1:ffXX:XXXX matching target[13..15]
+ *   - ICMPv6 Type == 135 (NS), Code == 0
+ *   - Target address is global unicast (rejects ::, ::1, fe80::/10, ff00::/8)
+ */
+bool
+hakios_ipa_parse_ipv6_dad_ns(const uint8_t *pkt, size_t len, uint8_t out_target16[16])
+{
+	static const uint8_t k_sol_mcast_prefix[13] = {
+		0xFFu, 0x02u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+		0x00u, 0x00u, 0x00u, 0x00u, 0x01u, 0xFFu,
+	};
+
+	if (pkt == NULL || out_target16 == NULL || len < 64u) {
+		return false;
+	}
+	if ((pkt[0] >> 4) != 6u || pkt[6] != 58u) {
+		return false;
+	}
+	uint16_t pay_len = rd_be16(pkt + 4u);
+	if (pay_len < 24u || 40u + (size_t)pay_len > len) {
+		return false;
+	}
+	/* Source address must be :: (all 16 bytes zero) */
+	uint8_t src_or = 0u;
+	for (uint32_t i = 0u; i < 16u; i++) {
+		src_or |= pkt[8u + i];
+	}
+	if (src_or != 0u) {
+		return false;
+	}
+	/* ICMPv6 Neighbor Solicitation: type=135, code=0 */
+	if (pkt[40] != 135u || pkt[41] != 0u) {
+		return false;
+	}
+	/* Destination must be solicited-node multicast ff02::1:ff<target[13..15]> */
+	const uint8_t *target = pkt + 48u;
+	if (memcmp(pkt + 24u, k_sol_mcast_prefix, sizeof(k_sol_mcast_prefix)) != 0 ||
+	    pkt[37] != target[13] || pkt[38] != target[14] || pkt[39] != target[15]) {
+		return false;
+	}
+	/* Reject multicast (ff00::/8) and link-local (fe80::/10) */
+	if (target[0] == 0xFFu || (target[0] == 0xFEu && (target[1] & 0xC0u) == 0x80u)) {
+		return false;
+	}
+	/* Reject unspecified (::) and loopback (::1) */
+	uint8_t tgt_hi15 = 0u;
+	for (uint32_t i = 0u; i < 15u; i++) {
+		tgt_hi15 |= target[i];
+	}
+	if (tgt_hi15 == 0u && target[15] <= 1u) {
+		return false;
+	}
+	memcpy(out_target16, target, 16u);
+	return true;
+}
+
+/* Strictly invoked outside g_ipa_tx_lock / g_ipa_rx_lock (zero lock nesting). */
+static bool
+ipa_try_intercept_ipv6_dad(uint8_t mux_id, const uint8_t *hdr64, size_t pkt_len)
+{
+	if (mux_id < HAKIOS_IPA_MUX_MIN || mux_id > HAKIOS_IPA_MUX_MAX ||
+	    hdr64 == NULL || pkt_len < 64u) {
+		return false;
+	}
+	hakios_ipa_ipv6_dad_fn dad_cb = __atomic_load_n(&g_ipa_ipv6_dad_cb, __ATOMIC_ACQUIRE);
+	if (dad_cb == NULL) {
+		return false;
+	}
+	const struct ipa_pdp_ctx *pdp = &g_ipa.pdp[mux_id - 1u];
+	if (!__atomic_load_n(&pdp->v6_up, __ATOMIC_ACQUIRE)) {
+		return false;
+	}
+	uint8_t target16[16];
+	if (!hakios_ipa_parse_ipv6_dad_ns(hdr64, pkt_len, target16)) {
+		return false;
+	}
+	void *dad_ctx = __atomic_load_n(&g_ipa_ipv6_dad_ctx, __ATOMIC_ACQUIRE);
+	__atomic_fetch_add(&g_ipa.stats.dad_ns_intercepted, 1u, __ATOMIC_RELAXED);
+	dad_cb(dad_ctx, mux_id, target16);
+	return true;
+}
+
 #ifndef HAKIOS_IPA_HOST_TEST
 
 static struct ipa_pdp_ctx *
@@ -3356,6 +3447,15 @@ ipa_pdp_output(ifnet_t ifp, mbuf_t packet)
 
 	if (pdp != NULL && length >= 20u && length <= HAKIOS_IPA_TX_BUF_SIZE - 16u) {
 		bpf_tap_out(ifp, DLT_RAW, packet, NULL, 0);
+		if (length >= 64u && __atomic_load_n(&g_ipa_ipv6_dad_cb, __ATOMIC_ACQUIRE) != NULL) {
+			uint8_t hdr64[64];
+			if (mbuf_copydata(packet, 0, sizeof(hdr64), hdr64) == 0 &&
+			    ipa_try_intercept_ipv6_dad(pdp->mux_id, hdr64, length)) {
+				ifnet_stat_increment_out(ifp, 1, (uint32_t)length, 0);
+				mbuf_freem(packet);
+				return 0;
+			}
+		}
 		ipa_tx_lock();
 		if (mbuf_copydata(packet, 0, length, g_ipa.tx_scratch) == 0) {
 			rc = ipa_data_send_locked(pdp->mux_id, g_ipa.tx_scratch, length);
@@ -3696,6 +3796,7 @@ hakios_ipa_reset_for_test(void)
 	if (g_ipa.initialized) {
 		(void)hakios_ipa_quiesce(true);
 	}
+	hakios_ipa_set_ipv6_dad_cb(NULL, NULL);
 	memset(&g_ipa, 0, sizeof(g_ipa));
 }
 
@@ -4058,6 +4159,9 @@ ipa_data_send_locked(uint8_t mux_id, const uint8_t *pkt, size_t len)
 int
 hakios_ipa_data_send(uint8_t mux_id, const uint8_t *pkt, size_t len)
 {
+	if (ipa_try_intercept_ipv6_dad(mux_id, pkt, len)) {
+		return 0;
+	}
 	ipa_tx_lock();
 	int rc = ipa_data_send_locked(mux_id, pkt, len);
 	ipa_tx_unlock();
@@ -4071,6 +4175,18 @@ hakios_ipa_set_rx_cb(hakios_ipa_rx_fn cb, void *ctx)
 	g_ipa.rx_cb = cb;
 	g_ipa.rx_ctx = ctx;
 	ipa_rx_unlock();
+}
+
+void
+hakios_ipa_set_ipv6_dad_cb(hakios_ipa_ipv6_dad_fn cb, void *ctx)
+{
+	if (cb == NULL) {
+		__atomic_store_n(&g_ipa_ipv6_dad_cb, NULL, __ATOMIC_RELEASE);
+		__atomic_store_n(&g_ipa_ipv6_dad_ctx, NULL, __ATOMIC_RELEASE);
+	} else {
+		__atomic_store_n(&g_ipa_ipv6_dad_ctx, ctx, __ATOMIC_RELEASE);
+		__atomic_store_n(&g_ipa_ipv6_dad_cb, cb, __ATOMIC_RELEASE);
+	}
 }
 
 void
@@ -4766,6 +4882,7 @@ hakios_ipa_get_stats(struct hakios_ipa_stats *out)
 	ipa_rx_lock();
 	ipa_tx_lock();
 	*out = g_ipa.stats;
+	out->dad_ns_intercepted = __atomic_load_n(&g_ipa.stats.dad_ns_intercepted, __ATOMIC_RELAXED);
 	out->enabled = g_ipa.initialized ? 1u : 0u;
 	out->state = (uint32_t)g_ipa.state;
 	out->hw_ver = HAKIOS_IPA_HW_VER_5_5;
@@ -4804,7 +4921,7 @@ hakios_ipa_format_stats(char *buf, size_t cap)
 	int n = snprintf(buf, cap,
 	    "en=%u st=%u ver=0x%x qmap=v%u smmu=%u(cb=%u,pg=%u) uc=%u smp2p=%u "
 	    "qmi(reg=%u,req=%u,rsp=%u,done=%u,ind=%u,fltr=%u) flt(%u/%u) cmd(%u/%u) irq(g=%u,i=%u,err=0x%x) "
-	    "tx(%u/%uB,d=%u) rx(%u/%uB,d=%u) ctrl(%u/%u) pdp(v4=0x%x,v6=0x%x,mtu=%u/%u/%u/%u)",
+	    "tx(%u/%uB,d=%u) rx(%u/%uB,d=%u) ctrl(%u/%u) pdp(v4=0x%x,v6=0x%x,mtu=%u/%u/%u/%u) dad=%u",
 	    st.enabled, st.state, st.hw_ver, st.qmap_mode,
 	    st.smmu_ready, st.smmu_cb, st.smmu_mapped_pages,
 	    st.uc_ready, st.smp2p_ready,
@@ -4817,7 +4934,8 @@ hakios_ipa_format_stats(char *buf, size_t cap)
 	    st.rx_pkts, st.rx_bytes, st.rx_drops,
 	    st.qmap_ctrl_rx, st.qmap_ctrl_ack_tx,
 	    st.pdp_v4_mask, st.pdp_v6_mask,
-	    st.pdp_mtu[0], st.pdp_mtu[1], st.pdp_mtu[2], st.pdp_mtu[3]);
+	    st.pdp_mtu[0], st.pdp_mtu[1], st.pdp_mtu[2], st.pdp_mtu[3],
+	    st.dad_ns_intercepted);
 	if (n < 0) {
 		buf[0] = '\0';
 		return 0u;
