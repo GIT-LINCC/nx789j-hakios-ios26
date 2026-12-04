@@ -815,10 +815,15 @@ PY
 
 TEST_FAIL=0
 if [ "$SKIP_TESTS" -eq 0 ]; then
-  echo "=== [6/7] Running ALL 21 Host ASan+UBSan Suites (7 Sysopt + 3 GPU + 5 Camera + 2 BT/Audio + 2 USB/NFC + 2 Bio/GNSS) ==="
+  echo "=== [6/7] Running ALL 28 Host ASan+UBSan Suites (7 Sysopt + 3 GPU + 12 Camera/N3b/Iris + 2 BT/Audio + 2 USB/NFC + 2 Bio/GNSS) ==="
   HOST_TEST_PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
   export SPECTRA_SPG3_BIN="$RO_BASE/tmp_test/stage2_trial154_root/fw/spectra_golden_p3.bin"
   export HAKIOS_XNU_BASE="$RO_BASE"
+  export CAM_N1B_N2_WORK="$PERF_ROOT/tmp_cam_n1b_n2"
+  SPECTRA_EXEC_WORK="$PERF_ROOT/tmp_cam_spectra_exec"
+  export IRIS_STOCK_MBN="$RO_BASE/tmp_test/stage2_trial154_root/fw/vpu35_4v.mbn"
+  export CAM3AD_TUNED_BIN="$RO_BASE/stock_re_full/com.zte.tuned.zte_ov50e40_aston.bin"
+  mkdir -p "$CAM_N1B_N2_WORK" "$SPECTRA_EXEC_WORK"
   for suite_rel in \
     scripts/kernel/test_sysopt_host.py \
     scripts/kernel/test_sysopt_wave2_host.py \
@@ -833,6 +838,13 @@ if [ "$SKIP_TESTS" -eq 0 ]; then
     scripts/kernel/test_cam_gdsc_host.py \
     scripts/kernel/test_spectra_t141_host.py \
     scripts/kernel/test_cam_t126_host.py \
+    scripts/kernel/test_cam3ad_t151_host.py \
+    scripts/kernel/test_cam_native_n1b_n2_host.py \
+    scripts/kernel/test_af_t153_host.py \
+    scripts/kernel/test_cam_ofehwl_host.py \
+    scripts/kernel/test_cam_ipehwl_host.py \
+    scripts/kernel/test_cam_spectra_exec_host.py \
+    scripts/kernel/test_iris_t135_host.py \
     scripts/kernel/test_cam_video_slomo_host.py \
     scripts/kernel/test_cam_multicam_modes_host.py \
     scripts/kernel/test_bt_host.py \
@@ -844,10 +856,14 @@ if [ "$SKIP_TESTS" -eq 0 ]; then
     suite="$(basename "$suite_rel")"
     echo "--- Running $suite ---"
     suite_args=()
-    if [ "$suite" = "test_cam_t126_host.py" ]; then
+    if [ "$suite" = "test_cam_t126_host.py" ] || \
+       [ "$suite" = "test_cam3ad_t151_host.py" ] || \
+       [ "$suite" = "test_cam_native_n1b_n2_host.py" ] || \
+       [ "$suite" = "test_af_t153_host.py" ] || \
+       [ "$suite" = "test_cam_spectra_exec_host.py" ]; then
       suite_args=("$SYNC")
     fi
-    if ! env -u HOST_CC -u CC PATH="$HOST_TEST_PATH" python3 "$SYNC/$suite_rel" "${suite_args[@]}"; then
+    if ! env -u HOST_CC -u CC OUT_DIR="$SPECTRA_EXEC_WORK" PATH="$HOST_TEST_PATH" python3 "$SYNC/$suite_rel" "${suite_args[@]}"; then
       echo "ERROR: Host suite FAILED: $suite" >&2
       TEST_FAIL=1
     else

@@ -97,8 +97,8 @@ def verify_trial_artifacts(trial_dir: Path) -> dict[str, Any]:
     eff_len = len(kargs) + LOADER_CMDLINE_MARGIN
     if eff_len > BOOT_LINE_MAX_EFFECTIVE:
         raise ValueError(f"cmdline too long: {len(kargs)} + {LOADER_CMDLINE_MARGIN} = {eff_len} > {BOOT_LINE_MAX_EFFECTIVE}")
-    if not any(tok in kargs for tok in ("nxlog-id=perf1", "nxlog-id=t154p")):
-        raise ValueError("Missing required nxlog-id=perf1 or nxlog-id=t154p in payload.json kernel_args")
+    if not any(tok in kargs for tok in ("nxlog-id=perf1", "nxlog-id=t154p", "nxlog-id=t155fp")):
+        raise ValueError("Missing required nxlog-id={perf1,t154p,t155fp} in payload.json kernel_args")
     for tok in ("psci_idle=2", "dadagpu=6", "metal=1", "ufs_write=1", "var_store=1", "var_fs=hfs"):
         if tok not in kargs:
             raise ValueError(f"Missing required token {tok!r} in payload.json kernel_args")
