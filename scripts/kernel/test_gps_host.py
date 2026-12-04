@@ -47,6 +47,7 @@ MODEM_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_nx789j_modem.c"
 GPS_DOC = REPO / "docs/gps_t116.md"
 INJECT_LOC_C = REPO / "userland/inject_location26.c"
 GNSSD_C = REPO / "userland/redwood_gnssd.c"
+GNSS_EKF_H = REPO / "userland/redwood_gnss_ekf.h"
 THIS_PY = Path(__file__).resolve()
 
 C_HARNESS_KERNEL = r"""
@@ -535,8 +536,176 @@ static void test_hybrid_fusion_and_gnssd(void) {
     assert(rw_gnssd_xtra_prepare_chunk(xbuf, sizeof(xbuf), 1024u, 4u, &part) == 0u);
 }
 
+static void make_nmea(char *dst, size_t cap, const char *body) {
+    uint8_t acc = 0u;
+    for (const char *p = body; *p != '\0'; p++) {
+        acc ^= (uint8_t)(*p);
+    }
+    snprintf(dst, cap, "$%s*%02X", body, (unsigned)acc);
+}
+
+static void test_wave2_dual_freq_multiconst_and_imu_baro_ekf(void) {
+    struct rw_gnssd_sim_fsm fsm;
+    struct rw_gnss_band_summary band;
+    struct rw_gnssd_location loc;
+    struct redwood_gps_event kev;
+    char sbuf[160];
+
+    rw_gnssd_sim_fsm_init(&fsm);
+
+    /* 1. Ingest NMEA 4.11 GSV/GSA covering GPS L1+L5, BDS B1C+B2a, Galileo E1+E5a, GLONASS G1 */
+    make_nmea(sbuf, sizeof(sbuf), "GPGSV,1,1,04,01,55,120,42,03,40,210,39,06,65,045,44,11,30,300,36,1");
+    assert(rw_gnssd_sim_fsm_on_nmea(&fsm, sbuf, 1000ULL));
+    make_nmea(sbuf, sizeof(sbuf), "GPGSV,1,1,02,01,55,120,40,06,65,045,43,7"); /* GPS L5 */
+    assert(rw_gnssd_sim_fsm_on_nmea(&fsm, sbuf, 1000ULL));
+    make_nmea(sbuf, sizeof(sbuf), "GBGSV,1,1,03,19,60,150,41,20,48,240,38,21,35,080,37,3"); /* BDS B1C */
+    assert(rw_gnssd_sim_fsm_on_nmea(&fsm, sbuf, 1000ULL));
+    make_nmea(sbuf, sizeof(sbuf), "GBGSV,1,1,02,19,60,150,42,20,48,240,39,5"); /* BDS B2a */
+    assert(rw_gnssd_sim_fsm_on_nmea(&fsm, sbuf, 1000ULL));
+    make_nmea(sbuf, sizeof(sbuf), "GAGSV,1,1,02,04,50,180,38,09,42,260,35,7"); /* Galileo E1 */
+    assert(rw_gnssd_sim_fsm_on_nmea(&fsm, sbuf, 1000ULL));
+    make_nmea(sbuf, sizeof(sbuf), "GAGSV,1,1,02,04,50,180,40,09,42,260,37,1"); /* Galileo E5a */
+    assert(rw_gnssd_sim_fsm_on_nmea(&fsm, sbuf, 1000ULL));
+    make_nmea(sbuf, sizeof(sbuf), "GLGSV,1,1,02,65,44,090,34,66,38,200,33,1"); /* GLONASS G1 */
+    assert(rw_gnssd_sim_fsm_on_nmea(&fsm, sbuf, 1000ULL));
+    make_nmea(sbuf, sizeof(sbuf), "GNGSA,A,3,01,03,06,11,19,20,04,09,65,66,,,1.3,0.8,1.0,1");
+    assert(rw_gnssd_sim_fsm_on_nmea(&fsm, sbuf, 1000ULL));
+
+    /* Corrupt checksum must be rejected */
+    assert(!rw_gnssd_sim_fsm_on_nmea(&fsm, "$GPGSV,1,1,01,01,55,120,42,7*FF", 1000ULL));
+    assert(fsm.mb.nmea_bad == 1u);
+
+    rw_gnss_multiband_summarize(&fsm.mb, 1500ULL, &band);
+    assert(band.dual_freq_lock);
+    assert(band.constellation_count == 4u);
+    assert(band.l5_tracked == 6u);           /* 2 GPS L5 + 2 BDS B2a + 2 GAL E5a */
+    assert(band.bds_b1c_tracked == 3u && band.bds_b2a_tracked == 2u);
+    assert(band.total_tracked == 17u);
+    assert(band.hdop > 0.7 && band.hdop < 0.9);
+    assert(band.eff_hacc_scale < 0.70);      /* L1+L5 + 4 constellations tightens observation noise */
+
+    /* Verify stale SVs expire after TTL (> 4500 ms) */
+    struct rw_gnss_band_summary expired;
+    rw_gnss_multiband_summarize(&fsm.mb, 10000ULL, &expired);
+    assert(expired.total_tracked == 0u && !expired.dual_freq_lock && expired.eff_hacc_scale == 1.0);
+
+    /* 2. Stationary ZUPT + Barometer QNH calibration & altitude tracking */
+    memset(&kev, 0, sizeof(kev));
+    kev.magic = RW_GPS_EVENT_MAGIC;
+    kev.version = RW_GPS_EVENT_VERSION;
+    kev.type = RW_GPS_EVENT_TYPE_POSITION;
+    kev.session_status = RW_GPS_SESS_SUCCESS;
+    kev.valid_mask = RW_GPS_POS_VALID_LAT | RW_GPS_POS_VALID_LON | RW_GPS_POS_VALID_HOR_UNC |
+                     RW_GPS_POS_VALID_ALT_MSL | RW_GPS_POS_VALID_VERT_UNC |
+                     RW_GPS_POS_VALID_SPEED | RW_GPS_POS_VALID_HEADING | RW_GPS_POS_VALID_UTC;
+    kev.lat_e7 = 399042111LL;
+    kev.lon_e7 = 1164073963LL;
+    kev.hor_unc_mm = 3000;
+    kev.alt_msl_mm = 50000;   /* 50.0 m MSL */
+    kev.vert_unc_mm = 6000;
+    kev.speed_mm_s = 0;
+    kev.heading_mdeg = 0;
+    kev.utc_ms = 1795705405000ULL;
+
+    /* Feed initial sea-level-ish pressure (100725 Pa ~ 50 m ISA) before first fix */
+    assert(rw_gnssd_sim_fsm_on_baro(&fsm, 100725.0, 1000ULL));
+    assert(!rw_gnssd_sim_fsm_on_baro(&fsm, 5000.0, 1000ULL)); /* out-of-range rejected */
+
+    assert(rw_gnssd_sim_fsm_on_event(&fsm, &kev, 1500ULL, 1795705405.0, &loc) == RW_GNSSD_ACT_START_AND_PUSH);
+    assert(loc.dual_freq_lock && loc.constellation_count == 4u && loc.l5_tracked == 6u);
+    assert(fabs(loc.alt_m - 50.0) < 0.5);
+
+    /* Feed 10 stationary IMU samples (50 ms apart -> 500 ms -> ZUPT locks velocity near 0) */
+    for (int i = 1; i <= 10; i++) {
+        assert(rw_gnssd_sim_fsm_on_imu(&fsm, 0.02, -0.01, RW_EKF_GRAVITY_MPS2 + 0.03,
+            true, 0.002, -0.001, 0.015, 1500ULL + (uint64_t)(i * 50)));
+    }
+    assert(fsm.ekf.zupt_active);
+    assert(fabs(fsm.ekf.x[3]) < 0.05 && fabs(fsm.ekf.x[4]) < 0.05);
+
+    /* Barometer detects +12 m climb (pressure drops ~144 Pa -> 100581 Pa); door-slam spike rejected */
+    assert(!rw_gnssd_sim_fsm_on_baro(&fsm, 96000.0, 2050ULL)); /* ~400 m spike gated */
+    for (int i = 0; i < 6; i++) {
+        assert(rw_gnssd_sim_fsm_on_baro(&fsm, 100581.0, 2100ULL + (uint64_t)(i * 100)));
+    }
+    struct rw_gnss_ekf_output eo;
+    assert(rw_gnss_ekf_get_output(&fsm.ekf, &band, 2600ULL, &eo));
+    assert(eo.baro_fused && eo.alt_m > 58.0 && eo.alt_m < 66.0);
+
+    /* 3. Moving vehicle heading East (90 deg) at 15 m/s -> enters short tunnel (GNSS outage 4 s) */
+    rw_gnssd_sim_fsm_init(&fsm);
+    make_nmea(sbuf, sizeof(sbuf), "GPGSV,1,1,04,01,55,120,42,03,40,210,39,06,65,045,44,11,30,300,36,1");
+    assert(rw_gnssd_sim_fsm_on_nmea(&fsm, sbuf, 10000ULL));
+    make_nmea(sbuf, sizeof(sbuf), "GBGSV,1,1,02,19,60,150,42,20,48,240,39,5");
+    assert(rw_gnssd_sim_fsm_on_nmea(&fsm, sbuf, 10000ULL));
+    kev.speed_mm_s = 15000;     /* 15 m/s East */
+    kev.heading_mdeg = 90000;   /* 90 deg East */
+    kev.alt_msl_mm = 40000;
+    assert(rw_gnssd_sim_fsm_on_event(&fsm, &kev, 10000ULL, 1795705410.0, &loc) == RW_GNSSD_ACT_START_AND_PUSH);
+    rw_gnssd_sim_fsm_on_heading(&fsm, 90.0);
+
+    /* Single-frame 1000 km teleport glitch rejected via Mahalanobis NIS + speed gate */
+    struct redwood_gps_event bad_ev = kev;
+    bad_ev.lat_e7 = 312304000LL;
+    bad_ev.lon_e7 = 1214737000LL;
+    assert(rw_gnssd_sim_fsm_on_event(&fsm, &bad_ev, 11000ULL, 1795705411.0, &loc) == RW_GNSSD_ACT_NONE);
+    assert(fsm.ekf.nis_rejections == 1u);
+
+    /* Inside tunnel: 3 seconds of zero-accel IMU coasting -> dead-reckoning pushes eastward progress */
+    double start_lon = loc.lon_deg;
+    for (int t = 1; t <= 30; t++) {
+        uint64_t now = 10000ULL + (uint64_t)(t * 100);
+        assert(rw_gnssd_sim_fsm_on_imu(&fsm, 0.0, 0.0, RW_EKF_GRAVITY_MPS2,
+            true, 0.0, 0.0, 0.0, now));
+        enum rw_gnssd_action act = rw_gnssd_sim_fsm_on_tick_dr(&fsm, now, 1795705410.0 + t * 0.1, &loc);
+        if (act == RW_GNSSD_ACT_PUSH) {
+            assert(loc.dead_reckoning && loc.lon_deg > start_lon && loc.hacc_m <= RW_EKF_DR_MAX_HACC_M);
+        }
+    }
+    assert(fsm.dr_pushed_count >= 1u);
+
+    /* Prolonged indoor silence > 8 s -> unconditionally releases CLSimulationManager to Wi-Fi WPS */
+    assert(rw_gnssd_sim_fsm_on_tick_dr(&fsm, 18500ULL, 1795705418.5, &loc) == RW_GNSSD_ACT_STOP_WIFI_FALLBACK);
+    assert(!fsm.sim_active && fsm.fallback_count == 1u);
+
+    /* 4. Verify inject_location26.c Wave-2 EKF + multi-band NMEA + DR + Wi-Fi WPS handoff */
+    struct rw_loc_fusion_state lfs;
+    struct rw_loc_fix best;
+    struct rw_loc_gps_event lgev;
+    rw_loc_fusion_init(&lfs);
+    assert(rw_loc_fusion_ingest_wifi(&lfs, 39.9042, 116.4074, 40.0, 1000ULL));
+    make_nmea(sbuf, sizeof(sbuf), "GPGSV,1,1,04,01,55,120,42,03,40,210,39,06,65,045,44,11,30,300,36,1");
+    assert(rw_loc_fusion_ingest_nmea(&lfs, sbuf, 2000ULL));
+    make_nmea(sbuf, sizeof(sbuf), "GBGSV,1,1,02,19,60,150,42,20,48,240,39,5");
+    assert(rw_loc_fusion_ingest_nmea(&lfs, sbuf, 2000ULL));
+    assert(lfs.ekf_enabled);
+    memset(&lgev, 0, sizeof(lgev));
+    lgev.magic = RW_LOC_GPS_EVT_MAGIC;
+    lgev.version = RW_LOC_GPS_EVT_VERSION;
+    lgev.type = RW_LOC_GPS_EVT_POSITION;
+    lgev.session_status = 0u;
+    lgev.valid_mask = RW_LOC_GPS_VALID_LAT | RW_LOC_GPS_VALID_LON | RW_LOC_GPS_VALID_HOR_UNC |
+                      RW_LOC_GPS_VALID_ALT_MSL | RW_LOC_GPS_VALID_SPEED | RW_LOC_GPS_VALID_HEADING;
+    lgev.lat_e7 = 399042111LL;
+    lgev.lon_e7 = 1164073963LL;
+    lgev.hor_unc_mm = 3500;
+    lgev.alt_msl_mm = 45000;
+    lgev.speed_mm_s = 10000;
+    lgev.heading_mdeg = 0;
+    assert(rw_loc_fusion_ingest_gnss(&lfs, &lgev, 2000ULL));
+    assert(rw_loc_fusion_ingest_baro(&lfs, 100780.0, 2200ULL));
+    assert(rw_loc_fusion_ingest_imu(&lfs, 0.0, 0.0, RW_EKF_GRAVITY_MPS2, true, 0.0, 0.0, 0.0, 2500ULL));
+    assert(rw_loc_fusion_select(&lfs, 3000ULL, &best) == RW_LOC_SRC_GNSS);
+    assert(best.dual_freq_lock && best.l5_tracked == 2u && !best.dead_reckoning);
+    /* Short 5.5 s tunnel outage -> EKF DR bridges seamlessly */
+    assert(rw_loc_fusion_select(&lfs, 7500ULL, &best) == RW_LOC_SRC_GNSS && best.dead_reckoning);
+    /* > 6 s outage -> yields cleanly back to Wi-Fi WPS */
+    assert(rw_loc_fusion_select(&lfs, 9500ULL, &best) == RW_LOC_SRC_WIFI_WPS);
+}
+
 int main(void) {
     test_hybrid_fusion_and_gnssd();
+    test_wave2_dual_freq_multiconst_and_imu_baro_ekf();
     printf("GPS_USERLAND_HOST_TESTS_PASS\n");
     return 0;
 }
@@ -545,11 +714,11 @@ int main(void) {
 
 def check_pure_lf() -> None:
     print("[1/7] Checking pure LF (CR=0) across GNSS/location owned files...")
-    for p in (GPS_H, GPS_C, GPS_PATCH, GPS_DOC, INJECT_LOC_C, GNSSD_C, THIS_PY):
+    for p in (GPS_H, GPS_C, GPS_PATCH, GPS_DOC, INJECT_LOC_C, GNSSD_C, GNSS_EKF_H, THIS_PY):
         assert p.is_file(), f"missing owned file: {p}"
         data = p.read_bytes()
         assert b"\r" not in data, f"CR found in {p}"
-    print("  PASS: 7/7 GNSS/location files are pure LF (CR=0)")
+    print("  PASS: 8/8 GNSS/location files are pure LF (CR=0)")
 
 
 def check_static_invariants() -> None:

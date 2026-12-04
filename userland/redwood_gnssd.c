@@ -33,12 +33,24 @@
 #include <string.h>
 
 #include "../patches/xnu-12377/added/bsd/dev/redwood_gps.h"
+#include "redwood_gnss_ekf.h"
 
-#ifndef M_PI
-#define M_PI 3.14159265358979323846
-#endif
+/* Extended multi-constellation NMEA mask adding GLGSV (bit 6) + GAGSV (bit 27) when supported */
+#define RW_GNSSD_NMEA_MULTICONST_MASK   (RW_GPS_NMEA_DEFAULT_MASK | (1u << 6) | (1u << 27))
 
-/* ---- Pure-C validation, XTRA chunking & hybrid GNSS/Wi-Fi simulation FSM ---- */
+/* Matching 32-byte /dev/redwood-sensors ABI (bsd/dev/redwood_sensors.h) */
+#define RW_GNSSD_SENSORS_DEV_PATH       "/dev/redwood-sensors"
+struct rw_gnssd_sensor_event {
+	uint64_t timestamp_abs;
+	uint32_t type;
+	uint32_t flags;
+	int32_t  v0;
+	int32_t  v1;
+	int32_t  v2;
+};
+_Static_assert(sizeof(struct rw_gnssd_sensor_event) == 32u, "redwood_sensor_event ABI must be 32 B");
+
+/* ---- Pure-C validation, XTRA chunking & hybrid GNSS/IMU/Baro/Wi-Fi simulation FSM ---- */
 
 #define RW_GNSSD_UTC_MIN_MS             1704067200000ULL /* 2024-01-01T00:00:00Z */
 #define RW_GNSSD_UTC_MAX_MS             2524608000000ULL /* 2050-01-01T00:00:00Z */
@@ -46,6 +58,7 @@
 #define RW_GNSSD_XTRA_MAX_BYTES         524288u          /* 512 KiB safety cap */
 #define RW_GNSSD_MAX_HACC_M             150.0
 #define RW_GNSSD_FALLBACK_TIMEOUT_MS    8000ULL          /* release to Wi-Fi WPS after 8 s indoor */
+#define RW_GNSSD_DR_INTERVAL_MS         1000ULL          /* 1 Hz tunnel dead-reckoning cadence */
 #define RW_GNSSD_OUTLIER_SPEED_M_S      350.0
 #define RW_GNSSD_CONFIRM_STREAK         3u
 
@@ -67,19 +80,29 @@ struct rw_gnssd_location {
 	double   utc_sec;
 	uint16_t sv_visible;
 	uint16_t sv_tracking;
+	uint16_t l5_tracked;
+	uint8_t  constellation_count;
+	bool     dual_freq_lock;
+	bool     baro_fused;
+	bool     dead_reckoning;
+	bool     zupt_active;
 };
 
 struct rw_gnssd_sim_fsm {
 	bool                    sim_active;
 	bool                    has_last_fix;
 	uint64_t                last_fix_mono_ms;
+	uint64_t                last_dr_push_ms;
 	struct rw_gnssd_location last_fix;
 	uint32_t                outlier_streak;
 	double                  pending_lat;
 	double                  pending_lon;
 	uint32_t                pushed_count;
+	uint32_t                dr_pushed_count;
 	uint32_t                rejected_outliers;
 	uint32_t                fallback_count;
+	struct rw_gnss_multiband mb;
+	struct rw_gnss_ekf       ekf;
 };
 
 static inline bool
@@ -108,18 +131,61 @@ rw_gnssd_sim_fsm_init(struct rw_gnssd_sim_fsm *fsm)
 {
 	if (fsm != NULL) {
 		memset(fsm, 0, sizeof(*fsm));
+		rw_gnss_multiband_init(&fsm->mb);
+		rw_gnss_ekf_init(&fsm->ekf);
+	}
+}
+
+static inline bool
+rw_gnssd_sim_fsm_on_nmea(struct rw_gnssd_sim_fsm *fsm, const char *sentence, uint64_t now_mono_ms)
+{
+	if (fsm == NULL) {
+		return false;
+	}
+	return rw_gnss_multiband_ingest_nmea(&fsm->mb, sentence, now_mono_ms);
+}
+
+static inline bool
+rw_gnssd_sim_fsm_on_imu(struct rw_gnssd_sim_fsm *fsm, double ax_mps2, double ay_mps2, double az_mps2,
+    bool has_gyro, double gx_rads, double gy_rads, double gz_rads, uint64_t now_mono_ms)
+{
+	if (fsm == NULL) {
+		return false;
+	}
+	return rw_gnss_ekf_predict_imu(&fsm->ekf, ax_mps2, ay_mps2, az_mps2,
+	    has_gyro, gx_rads, gy_rads, gz_rads, now_mono_ms);
+}
+
+static inline bool
+rw_gnssd_sim_fsm_on_baro(struct rw_gnssd_sim_fsm *fsm, double pressure_pa, uint64_t now_mono_ms)
+{
+	if (fsm == NULL) {
+		return false;
+	}
+	return rw_gnss_ekf_update_baro(&fsm->ekf, pressure_pa, now_mono_ms);
+}
+
+static inline void
+rw_gnssd_sim_fsm_on_heading(struct rw_gnssd_sim_fsm *fsm, double true_heading_deg)
+{
+	if (fsm != NULL) {
+		rw_gnss_ekf_update_heading_deg(&fsm->ekf, true_heading_deg, 0.25);
 	}
 }
 
 /*
- * Process one 96-byte kernel event from /dev/redwood-gps and decide whether to
+ * Process one 96-byte kernel event from /dev/redwood-gps through the L1+L5 dual-frequency
+ * multi-constellation tracker + 6-state ENU IMU/barometer EKF and decide whether to
  * start/push to CLSimulationManager or ignore.
  */
 static inline enum rw_gnssd_action
 rw_gnssd_sim_fsm_on_event(struct rw_gnssd_sim_fsm *fsm, const struct redwood_gps_event *ev,
     uint64_t now_mono_ms, double fallback_wall_utc_sec, struct rw_gnssd_location *out_loc)
 {
-	double lat, lon, hacc;
+	double lat, lon, hacc, vacc, alt, speed, course;
+	bool has_alt;
+	struct rw_gnss_band_summary band;
+	struct rw_gnss_ekf_output ekf_out;
 	struct rw_gnssd_location loc;
 
 	if (fsm == NULL || ev == NULL) {
@@ -146,51 +212,52 @@ rw_gnssd_sim_fsm_on_event(struct rw_gnssd_sim_fsm *fsm, const struct redwood_gps
 		return RW_GNSSD_ACT_NONE;
 	}
 
-	if (fsm->has_last_fix && now_mono_ms >= fsm->last_fix_mono_ms) {
-		double dt_s = (double)(now_mono_ms - fsm->last_fix_mono_ms) * 1e-3;
-		if (dt_s < 0.25) {
-			dt_s = 0.25;
-		}
-		double dist_m = rw_gnssd_haversine_m(fsm->last_fix.lat_deg, fsm->last_fix.lon_deg, lat, lon);
-		if (dist_m / dt_s > RW_GNSSD_OUTLIER_SPEED_M_S && dist_m > 500.0) {
-			if (fsm->outlier_streak > 0u &&
-			    rw_gnssd_haversine_m(fsm->pending_lat, fsm->pending_lon, lat, lon) < 250.0) {
-				fsm->outlier_streak++;
-			} else {
-				fsm->outlier_streak = 1u;
-			}
-			fsm->pending_lat = lat;
-			fsm->pending_lon = lon;
-			if (fsm->outlier_streak < RW_GNSSD_CONFIRM_STREAK) {
-				fsm->rejected_outliers++;
-				return RW_GNSSD_ACT_NONE;
-			}
-		}
+	has_alt = ((ev->valid_mask & RW_GPS_POS_VALID_ALT_MSL) != 0u);
+	alt = has_alt ? ((double)ev->alt_msl_mm * 1e-3) : 0.0;
+	vacc = ((ev->valid_mask & RW_GPS_POS_VALID_VERT_UNC) != 0u && ev->vert_unc_mm > 0) ?
+	    ((double)ev->vert_unc_mm * 1e-3) : -1.0;
+	speed = ((ev->valid_mask & RW_GPS_POS_VALID_SPEED) != 0u && ev->speed_mm_s >= 0) ?
+	    ((double)ev->speed_mm_s * 1e-3) : -1.0;
+	course = ((ev->valid_mask & RW_GPS_POS_VALID_HEADING) != 0u &&
+	    ev->heading_mdeg >= 0 && ev->heading_mdeg <= 360000) ?
+	    ((double)ev->heading_mdeg * 1e-3) : -1.0;
+
+	rw_gnss_multiband_summarize(&fsm->mb, now_mono_ms, &band);
+
+	if (!rw_gnss_ekf_update_gnss(&fsm->ekf, &band, lat, lon, has_alt, alt, hacc, vacc,
+	    speed, course, now_mono_ms)) {
+		fsm->rejected_outliers++;
+		return RW_GNSSD_ACT_NONE;
+	}
+	if (!rw_gnss_ekf_get_output(&fsm->ekf, &band, now_mono_ms, &ekf_out)) {
+		return RW_GNSSD_ACT_NONE;
 	}
 
 	fsm->outlier_streak = 0u;
 	memset(&loc, 0, sizeof(loc));
-	loc.lat_deg = lat;
-	loc.lon_deg = lon;
-	loc.alt_m = ((ev->valid_mask & RW_GPS_POS_VALID_ALT_MSL) != 0u) ?
-	    ((double)ev->alt_msl_mm * 1e-3) : 0.0;
-	loc.hacc_m = hacc;
-	loc.vacc_m = ((ev->valid_mask & RW_GPS_POS_VALID_VERT_UNC) != 0u && ev->vert_unc_mm > 0) ?
-	    ((double)ev->vert_unc_mm * 1e-3) : -1.0;
-	loc.speed_m_s = ((ev->valid_mask & RW_GPS_POS_VALID_SPEED) != 0u && ev->speed_mm_s >= 0) ?
-	    ((double)ev->speed_mm_s * 1e-3) : -1.0;
-	loc.course_deg = ((ev->valid_mask & RW_GPS_POS_VALID_HEADING) != 0u &&
-	    ev->heading_mdeg >= 0 && ev->heading_mdeg <= 360000) ?
-	    ((double)ev->heading_mdeg * 1e-3) : -1.0;
+	loc.lat_deg = ekf_out.lat_deg;
+	loc.lon_deg = ekf_out.lon_deg;
+	loc.alt_m = (has_alt || ekf_out.baro_fused) ? ekf_out.alt_m : 0.0;
+	loc.hacc_m = (ekf_out.hacc_m > 0.0 && ekf_out.hacc_m < hacc * 1.25) ? ekf_out.hacc_m : hacc;
+	loc.vacc_m = (has_alt || ekf_out.baro_fused) ? ekf_out.vacc_m : vacc;
+	loc.speed_m_s = (speed >= 0.0) ? ekf_out.speed_m_s : -1.0;
+	loc.course_deg = (course >= 0.0) ? ((ekf_out.course_deg >= 0.0) ? ekf_out.course_deg : course) : -1.0;
 	loc.utc_sec = ((ev->valid_mask & RW_GPS_POS_VALID_UTC) != 0u &&
 	    rw_gnssd_validate_utc_ms(ev->utc_ms)) ?
 	    ((double)ev->utc_ms * 1e-3) : fallback_wall_utc_sec;
 	loc.sv_visible = ev->sv_visible;
-	loc.sv_tracking = ev->sv_tracking;
+	loc.sv_tracking = (ev->sv_tracking > 0u) ? ev->sv_tracking : band.total_tracked;
+	loc.l5_tracked = ekf_out.l5_tracked;
+	loc.constellation_count = ekf_out.constellation_count;
+	loc.dual_freq_lock = ekf_out.dual_freq_lock;
+	loc.baro_fused = ekf_out.baro_fused;
+	loc.dead_reckoning = false;
+	loc.zupt_active = ekf_out.zupt_active;
 
 	fsm->last_fix = loc;
 	fsm->has_last_fix = true;
 	fsm->last_fix_mono_ms = now_mono_ms;
+	fsm->last_dr_push_ms = now_mono_ms;
 	fsm->pushed_count++;
 	if (out_loc != NULL) {
 		*out_loc = loc;
@@ -203,11 +270,14 @@ rw_gnssd_sim_fsm_on_event(struct rw_gnssd_sim_fsm *fsm, const struct redwood_gps
 }
 
 /*
- * Periodic timeout check: if GNSS has gone silent indoors (> 8 s), release CLSimulationManager
- * so native iOS locationd Wi-Fi WPS immediately takes over.
+ * Periodic timeout & bounded IMU/Baro dead-reckoning check:
+ *   - After > 8 s without hardware GNSS fix -> release CLSimulationManager to native Wi-Fi WPS.
+ *   - During short tunnel outages (1.5 s .. 6.0 s) when IMU/Baro EKF covariance stays <= 80 m ->
+ *     optionally emit 1 Hz inertial dead-reckoning continuity updates.
  */
 static inline enum rw_gnssd_action
-rw_gnssd_sim_fsm_on_tick(struct rw_gnssd_sim_fsm *fsm, uint64_t now_mono_ms)
+rw_gnssd_sim_fsm_on_tick_dr(struct rw_gnssd_sim_fsm *fsm, uint64_t now_mono_ms,
+    double fallback_wall_utc_sec, struct rw_gnssd_location *out_loc)
 {
 	if (fsm == NULL || !fsm->sim_active) {
 		return RW_GNSSD_ACT_NONE;
@@ -218,7 +288,41 @@ rw_gnssd_sim_fsm_on_tick(struct rw_gnssd_sim_fsm *fsm, uint64_t now_mono_ms)
 		fsm->fallback_count++;
 		return RW_GNSSD_ACT_STOP_WIFI_FALLBACK;
 	}
+	if (out_loc != NULL && fsm->ekf.initialized && fsm->ekf.imu_predictions > 0u &&
+	    now_mono_ms >= fsm->last_fix_mono_ms &&
+	    (now_mono_ms - fsm->last_fix_mono_ms) > 1500ULL &&
+	    (now_mono_ms - fsm->last_fix_mono_ms) <= RW_EKF_DR_MAX_MS &&
+	    now_mono_ms >= fsm->last_dr_push_ms + RW_GNSSD_DR_INTERVAL_MS) {
+		struct rw_gnss_band_summary band;
+		struct rw_gnss_ekf_output ekf_out;
+		rw_gnss_multiband_summarize(&fsm->mb, now_mono_ms, &band);
+		if (rw_gnss_ekf_get_output(&fsm->ekf, &band, now_mono_ms, &ekf_out) &&
+		    ekf_out.hacc_m <= RW_EKF_DR_MAX_HACC_M) {
+			struct rw_gnssd_location loc = fsm->last_fix;
+			loc.lat_deg = ekf_out.lat_deg;
+			loc.lon_deg = ekf_out.lon_deg;
+			loc.alt_m = ekf_out.alt_m;
+			loc.hacc_m = ekf_out.hacc_m;
+			loc.vacc_m = ekf_out.vacc_m;
+			loc.speed_m_s = ekf_out.speed_m_s;
+			loc.course_deg = ekf_out.course_deg;
+			loc.utc_sec = fallback_wall_utc_sec;
+			loc.baro_fused = ekf_out.baro_fused;
+			loc.dead_reckoning = true;
+			loc.zupt_active = ekf_out.zupt_active;
+			fsm->last_dr_push_ms = now_mono_ms;
+			fsm->dr_pushed_count++;
+			*out_loc = loc;
+			return RW_GNSSD_ACT_PUSH;
+		}
+	}
 	return RW_GNSSD_ACT_NONE;
+}
+
+static inline enum rw_gnssd_action
+rw_gnssd_sim_fsm_on_tick(struct rw_gnssd_sim_fsm *fsm, uint64_t now_mono_ms)
+{
+	return rw_gnssd_sim_fsm_on_tick_dr(fsm, now_mono_ms, 0.0, NULL);
 }
 
 /*
@@ -544,30 +648,71 @@ main(int argc, char **argv)
 		fprintf(stderr, "[redwood-gnssd] xtra %s inject rc=%d\n", xtra_path, xrc);
 	}
 
-	/* 3. Start periodic QMI_LOC positioning session */
+	/* 3. Start periodic QMI_LOC positioning session with multi-constellation NMEA 4.11 mask */
 	struct redwood_gps_ioctl_start scfg = {
 		.session_id = 1u,
 		.op_mode = op_mode,
-		.nmea_mask = RW_GPS_NMEA_DEFAULT_MASK,
+		.nmea_mask = RW_GNSSD_NMEA_MULTICONST_MASK,
 		.min_interval_ms = interval_ms,
 	};
 	(void)ioctl(fd, RW_GPS_IOC_START, &scfg);
 
+	int sfd = open(RW_GNSSD_SENSORS_DEV_PATH, O_RDONLY | O_NONBLOCK);
 	rw_gnssd_sim_fsm_init(&fsm);
 	if (enable_sim) {
 		sim_mgr = gnssd_sim_create();
 	}
 
-	fprintf(stderr, "[redwood-gnssd] running (op_mode=%u, interval=%ums, sim=%d)\n",
-	    op_mode, interval_ms, sim_mgr != nil ? 1 : 0);
+	fprintf(stderr, "[redwood-gnssd] running (op_mode=%u, interval=%ums, sim=%d, imu_fd=%d)\n",
+	    op_mode, interval_ms, sim_mgr != nil ? 1 : 0, sfd);
 
 	uint64_t last_utc_sync_ms = gnssd_mono_ms();
 	while (!g_stop) {
 		struct redwood_gps_event ev;
+		struct redwood_gps_nmea_record nmea_rec;
 		uint64_t now_ms = gnssd_mono_ms();
 		double wall_sec = (double)gnssd_wall_utc_ms() * 1e-3;
-		ssize_t nr = read(fd, &ev, sizeof(ev));
 
+		/* Drain NMEA 4.11 GSV/GSA sentences for L1+L5 dual-frequency multi-constellation stats */
+		for (int nb = 0; nb < 16; nb++) {
+			if (ioctl(fd, RW_GPS_IOC_READ_NMEA, &nmea_rec) != 0) {
+				break;
+			}
+			(void)rw_gnssd_sim_fsm_on_nmea(&fsm, nmea_rec.sentence, now_ms);
+		}
+
+		/* Drain /dev/redwood-sensors for IMU (accel/gyro) & barometer EKF prediction/fusion */
+		if (sfd >= 0) {
+			struct rw_gnssd_sensor_event sev;
+			bool have_accel = false, have_gyro = false;
+			double ax = 0.0, ay = 0.0, az = RW_EKF_GRAVITY_MPS2;
+			double gx = 0.0, gy = 0.0, gz = 0.0;
+			for (int sb = 0; sb < 32; sb++) {
+				ssize_t snr = read(sfd, &sev, sizeof(sev));
+				if (snr != (ssize_t)sizeof(sev)) {
+					break;
+				}
+				if (sev.type == RW_EKF_SENSOR_EVT_ACCEL) {
+					ax = (double)sev.v0 * (RW_EKF_GRAVITY_MPS2 / 1000.0);
+					ay = (double)sev.v1 * (RW_EKF_GRAVITY_MPS2 / 1000.0);
+					az = (double)sev.v2 * (RW_EKF_GRAVITY_MPS2 / 1000.0);
+					have_accel = true;
+				} else if (sev.type == RW_EKF_SENSOR_EVT_GYRO) {
+					gx = (double)sev.v0 * 1e-3;
+					gy = (double)sev.v1 * 1e-3;
+					gz = (double)sev.v2 * 1e-3;
+					have_gyro = true;
+				} else if (sev.type == RW_EKF_SENSOR_EVT_BARO) {
+					(void)rw_gnssd_sim_fsm_on_baro(&fsm, (double)sev.v0, now_ms);
+				}
+			}
+			if (have_accel) {
+				(void)rw_gnssd_sim_fsm_on_imu(&fsm, ax, ay, az,
+				    have_gyro, gx, gy, gz, now_ms);
+			}
+		}
+
+		ssize_t nr = read(fd, &ev, sizeof(ev));
 		if (nr == (ssize_t)sizeof(ev)) {
 			struct rw_gnssd_location loc;
 			enum rw_gnssd_action act = rw_gnssd_sim_fsm_on_event(&fsm, &ev, now_ms, wall_sec, &loc);
@@ -577,7 +722,12 @@ main(int argc, char **argv)
 				gnssd_sim_push(sim_mgr, &loc, false);
 			}
 		} else {
-			if (rw_gnssd_sim_fsm_on_tick(&fsm, now_ms) == RW_GNSSD_ACT_STOP_WIFI_FALLBACK) {
+			struct rw_gnssd_location dr_loc;
+			enum rw_gnssd_action tick_act =
+			    rw_gnssd_sim_fsm_on_tick_dr(&fsm, now_ms, wall_sec, &dr_loc);
+			if (tick_act == RW_GNSSD_ACT_PUSH) {
+				gnssd_sim_push(sim_mgr, &dr_loc, false);
+			} else if (tick_act == RW_GNSSD_ACT_STOP_WIFI_FALLBACK) {
 				gnssd_sim_stop(sim_mgr);
 				fprintf(stderr, "[redwood-gnssd] GNSS indoor timeout -> yielded to native Wi-Fi WPS\n");
 			}
@@ -594,8 +744,11 @@ main(int argc, char **argv)
 				}
 				last_utc_sync_ms = now_ms;
 			}
-			usleep(100000u);
+			usleep(50000u);
 		}
+	}
+	if (sfd >= 0) {
+		close(sfd);
 	}
 
 	if (fsm.sim_active) {
