@@ -42,6 +42,10 @@ static bool sta_thread_made;
 static bool sta_calls;                          /* the thread is in a call of the station side's */
 static unsigned sta_reads;                      /* ... and so many others are in its state() */
 static bool sta_on;                             /* the radio's power, as last asked for */
+static bool sta_joined;                         /* true while associated on the current link */
+static bool if_down_suspended;                  /* BSD ifconfig en0 down suspended an active radio */
+static bool if_down_rejoin;                     /* ifconfig en0 down ran while associated; rejoin last_joined on up */
+static bool if_down_resuming;                   /* waking from BSD ifconfig en0 up */
 
 /* what has been asked for and not begun */
 static bool asked_power, asked_power_on, asked_join, asked_leave;
@@ -51,6 +55,7 @@ static struct redwood_sta_join asked_join_what;
 static bool power_report_pending;               /* the "radio on" event, held until the standing join it asked for is done */
 static struct redwood_sta_join standing;        /* the network joined whenever the radio comes on (ssid_length 0: none) */
 static struct redwood_sta_join fallback;        /* ... as it was before a join that has not come through yet */
+static struct redwood_sta_join last_joined;     /* last succeeded join, restored across BSD ifconfig en0 down/up only */
 
 static struct redwood_sta_bss *heard;           /* by the last scan that came to an end */
 static unsigned heard_count;
@@ -115,17 +120,39 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 				kfree_data(state, sizeof(*state));
 			}
 			error = ops->power(power_on);
-			if (!power_on && was_joined) {
-				redwood_apple80211_event(REDWOOD_STA_LINK, 0);
+			if (!power_on) {
+				lck_mtx_lock(&sta_lock);
+				sta_joined = false;
+				lck_mtx_unlock(&sta_lock);
+				if (was_joined) {
+					redwood_apple80211_event(REDWOOD_STA_LINK, 0);
+				}
 			}
 			lck_mtx_lock(&sta_lock);
-			bool defer = error == 0 && power_on && !was_joined && standing.ssid_length != 0 && !asked_join;
+			bool from_if_up = if_down_resuming;
+			if (power_on) {
+				if_down_resuming = false;
+			}
+			bool use_rejoin = error == 0 && power_on && !was_joined && from_if_up &&
+			    if_down_rejoin && last_joined.ssid_length != 0 && !asked_join;
+			bool defer = error == 0 && power_on && !was_joined &&
+			    (use_rejoin || (standing.ssid_length != 0 && !asked_join));
 			if (defer) {
 				/* wifid enumerates the device the moment "power on" arrives: hold it until the
-				 * standing join it triggers is done, so the enumeration finds the network. */
-				asked_join_what = standing;
+				 * standing or ifconfig-up rejoin it triggers is done, so the enumeration finds the network. */
+				asked_join_what = use_rejoin ? last_joined : standing;
 				asked_join = true;
 				power_report_pending = true;
+				if (use_rejoin) {
+					if_down_rejoin = false;
+				}
+			} else if (error == 0 && power_on && !was_joined && from_if_up) {
+				if_down_rejoin = false;
+				if (!asked_join && asked_scans_count == 0) {
+					/* Wake wifid AutoJoin with a fresh scan when en0 comes back up unjoined. */
+					bzero(&asked_scans[asked_scans_head], sizeof(asked_scans[0]));
+					asked_scans_count = 1;
+				}
 			}
 			lck_mtx_unlock(&sta_lock);
 			if (!defer) {
@@ -136,14 +163,23 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			}
 		} else if (leave) {
 			ops->leave();
+			lck_mtx_lock(&sta_lock);
+			sta_joined = false;
+			lck_mtx_unlock(&sta_lock);
 			redwood_apple80211_event(REDWOOD_STA_LINK, 0);
 		} else if (do_join) {
 			error = ops->join(&join);
-			bzero(&join, sizeof(join));
 			lck_mtx_lock(&sta_lock);
+			if (error == 0 && !asked_leave && sta_on) {
+				sta_joined = true;
+				last_joined = join;
+			} else if (error != 0) {
+				sta_joined = false;
+			}
 			bool report_power = power_report_pending && sta_on;
 			power_report_pending = false;
 			lck_mtx_unlock(&sta_lock);
+			memset_s(&join, sizeof(join), 0, sizeof(join));
 			if (report_power) {
 				redwood_apple80211_event(REDWOOD_STA_POWER, 1);
 			}
@@ -187,6 +223,9 @@ redwood_sta_attach(const struct redwood_sta_ops *ops)
 		sta_ops = NULL;
 		asked_power = asked_join = asked_leave = false;
 		power_report_pending = false;
+		sta_joined = false;
+		if_down_suspended = if_down_rejoin = if_down_resuming = false;
+		memset_s(&last_joined, sizeof(last_joined), 0, sizeof(last_joined));
 		asked_scans_head = asked_scans_count = 0;
 		while (sta_calls || sta_reads != 0) {
 			lck_mtx_sleep(&sta_lock, LCK_SLEEP_DEFAULT, (event_t)&sta_calls, THREAD_UNINT);
@@ -223,6 +262,9 @@ redwood_sta_attach(const struct redwood_sta_ops *ops)
 void
 redwood_sta_lost(int error)
 {
+	lck_mtx_lock(&sta_lock);
+	sta_joined = false;
+	lck_mtx_unlock(&sta_lock);
 	redwood_apple80211_event(REDWOOD_STA_LINK, error != 0 ? error : ECONNRESET);
 }
 
@@ -286,13 +328,55 @@ redwood_sta_ask_power(bool on)
 	asked_power = true;
 	asked_power_on = on;
 	if (!on) {
+		if (!if_down_suspended) {
+			if_down_rejoin = false;
+		}
 		asked_join = asked_leave = false;
 		asked_scans_head = asked_scans_count = 0;
 		power_report_pending = false;           /* the join never runs; "power off" is said on its own */
+	} else {
+		if_down_suspended = false;
 	}
 	lck_mtx_unlock(&sta_lock);
 	thread_wakeup((event_t)&sta_ops);
 	return 0;
+}
+
+void
+redwood_sta_if_flags(bool up)
+{
+	bool wake = false;
+
+	lck_mtx_lock(&sta_lock);
+	if (sta_ops == NULL) {
+		lck_mtx_unlock(&sta_lock);
+		return;
+	}
+	if (!up) {
+		if (sta_on && !if_down_suspended) {
+			if_down_suspended = true;
+			if_down_rejoin = sta_joined && last_joined.ssid_length != 0;
+			if_down_resuming = false;
+			sta_on = false;
+			asked_power = true;
+			asked_power_on = false;
+			asked_join = asked_leave = false;
+			asked_scans_head = asked_scans_count = 0;
+			power_report_pending = false;
+			wake = true;
+		}
+	} else if (if_down_suspended) {
+		if_down_suspended = false;
+		if_down_resuming = true;
+		sta_on = true;
+		asked_power = true;
+		asked_power_on = true;
+		wake = true;
+	}
+	lck_mtx_unlock(&sta_lock);
+	if (wake) {
+		thread_wakeup((event_t)&sta_ops);
+	}
 }
 
 int
@@ -357,6 +441,10 @@ redwood_sta_ask_leave(void)
 	}
 	asked_leave = true;
 	asked_join = false;
+	if (!if_down_suspended) {
+		if_down_rejoin = false;
+		memset_s(&last_joined, sizeof(last_joined), 0, sizeof(last_joined));
+	}
 	bzero(&asked_join_what, sizeof(asked_join_what));
 	bzero(&fallback, sizeof(fallback));
 	bool flush_power = power_report_pending;

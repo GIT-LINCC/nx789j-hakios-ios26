@@ -103,6 +103,7 @@ void     redwood_sta_refresh_heard(void);                               /* an in
 /* ---- who wants a network: each asks and returns; the outcome is an event. 0, or an errno ---- */
 bool     redwood_sta_present(void);
 int      redwood_sta_ask_power(bool on);
+void     redwood_sta_if_flags(bool up);                                 /* BSD SIOCSIFFLAGS IFF_UP transition on wireless en0 */
 int      redwood_sta_ask_scan(const struct redwood_sta_scan *what);
 int      redwood_sta_ask_join(const struct redwood_sta_join *what);
 /* ... and joined again whenever the radio is turned on, until some other network is asked for */

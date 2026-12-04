@@ -29,6 +29,7 @@
 #include <sys/kpi_mbuf.h>
 #include <sys/proc.h>
 #include <sys/redwood_net.h>
+#include <sys/redwood_sta.h>
 #include <sys/sockio.h>
 #include <sys/systm.h>
 
@@ -38,6 +39,7 @@ static LCK_GRP_DECLARE(net_lck_grp, "redwood-net");
 static LCK_MTX_DECLARE(net_tx_lock, &net_lck_grp);
 static const struct redwood_net_link *net_link;
 static bool net_link_up;
+static bool net_if_up;
 static ifnet_t net_ifp;
 
 /* What has gone through: said once a minute while anything moves. */
@@ -201,11 +203,22 @@ net_ioctl(ifnet_t ifp, u_long command, void *data)
 	switch (command) {
 	case SIOCSIFADDR:
 		ifnet_set_flags(ifp, IFF_UP, IFF_UP);
+		if (net_link->wireless && !net_if_up) {
+			net_if_up = true;
+			redwood_sta_if_flags(true);
+		}
 		break;
-	case SIOCSIFFLAGS:
-		/* running whenever it is up: the link is there or it is not, nothing is switched on */
-		ifnet_set_flags(ifp, (ifnet_flags(ifp) & IFF_UP) ? IFF_RUNNING : 0, IFF_RUNNING);
+	case SIOCSIFFLAGS: {
+		bool is_up = (ifnet_flags(ifp) & IFF_UP) != 0;
+
+		/* running whenever it is up: notify the station boundary when wireless IFF_UP toggles */
+		ifnet_set_flags(ifp, is_up ? IFF_RUNNING : 0, IFF_RUNNING);
+		if (net_link->wireless && is_up != net_if_up) {
+			net_if_up = is_up;
+			redwood_sta_if_flags(is_up);
+		}
 		break;
+	}
 	case SIOCGIFMEDIA32:
 	case SIOCGIFMEDIA64:
 		/* what configd asks to learn whether the cable is in */
@@ -339,6 +352,7 @@ redwood_net_attach(const struct redwood_net_link *link)
 	}
 	net_link = link;
 	net_link_up = link->up;
+	net_if_up = false;
 	error = ifnet_allocate_extended(&init, &ifp);
 	if (error != 0) {
 		printf("net: the interface cannot be made: error %d\n", error);

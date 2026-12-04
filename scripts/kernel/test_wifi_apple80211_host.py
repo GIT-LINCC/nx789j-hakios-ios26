@@ -18,7 +18,9 @@ import tempfile
 REPO_ROOT = Path(__file__).resolve().parents[2]
 APPLE80211_C = REPO_ROOT / "patches/xnu-12377/added/bsd/dev/redwood_apple80211.c"
 DADA_WLAN_C = REPO_ROOT / "patches/xnu-12377/added/bsd/dev/hakios_dada_wlan.c"
+REDWOOD_STA_C = REPO_ROOT / "patches/xnu-12377/added/bsd/dev/redwood_sta.c"
 REDWOOD_STA_H = REPO_ROOT / "patches/xnu-12377/added/bsd/sys/redwood_sta.h"
+WIFI_PROBE_C = REPO_ROOT / "userland/nx789j_wifi_probe.c"
 
 
 STUB_HEADERS: dict[str, str] = {
@@ -66,12 +68,38 @@ static inline void kfree_data(void *p, size_t sz) {
     "kern/locks.h": r"""
 #ifndef _STUB_KERN_LOCKS_H_
 #define _STUB_KERN_LOCKS_H_
+#include <pthread.h>
 typedef int lck_grp_t;
-typedef int lck_mtx_t;
+typedef pthread_mutex_t lck_mtx_t;
+typedef void *event_t;
+typedef int wait_result_t;
+#define LCK_SLEEP_DEFAULT 0
+#define THREAD_UNINT 0
 #define LCK_GRP_DECLARE(var, name) lck_grp_t var = 0
-#define LCK_MTX_DECLARE(var, grp)  lck_mtx_t var = 0
-static inline void lck_mtx_lock(lck_mtx_t *m) { (void)m; }
-static inline void lck_mtx_unlock(lck_mtx_t *m) { (void)m; }
+#define LCK_MTX_DECLARE(var, grp)  lck_mtx_t var = PTHREAD_MUTEX_INITIALIZER
+static inline void lck_mtx_lock(lck_mtx_t *m) { pthread_mutex_lock(m); }
+static inline void lck_mtx_unlock(lck_mtx_t *m) { pthread_mutex_unlock(m); }
+extern wait_result_t lck_mtx_sleep(lck_mtx_t *m, int flags, event_t ev, int intr);
+#endif
+""",
+    "kern/sched_prim.h": r"""
+#ifndef _STUB_KERN_SCHED_PRIM_H_
+#define _STUB_KERN_SCHED_PRIM_H_
+#include <kern/locks.h>
+extern void thread_wakeup(event_t ev);
+#endif
+""",
+    "kern/thread.h": r"""
+#ifndef _STUB_KERN_THREAD_H_
+#define _STUB_KERN_THREAD_H_
+#include <kern/locks.h>
+#include <pthread.h>
+typedef pthread_t thread_t;
+typedef int kern_return_t;
+typedef void (*thread_continue_t)(void *, wait_result_t);
+#define KERN_SUCCESS 0
+extern kern_return_t kernel_thread_start(thread_continue_t fn, void *param, thread_t *out);
+static inline void thread_deallocate(thread_t t) { (void)t; }
 #endif
 """,
     "libkern/libkern.h": r"""
@@ -182,7 +210,12 @@ static inline void proc_selfname(char *buf, int size) {
 }
 #endif
 """,
-    "sys/redwood_input.h": "#ifndef _STUB_REDWOOD_INPUT_H_\n#define _STUB_REDWOOD_INPUT_H_\n#endif\n",
+    "sys/redwood_input.h": r"""
+#ifndef _STUB_REDWOOD_INPUT_H_
+#define _STUB_REDWOOD_INPUT_H_
+static inline void redwood_wifi_tell(const char *fmt, ...) { (void)fmt; }
+#endif
+""",
     "sys/redwood_net.h": r"""
 #ifndef _STUB_REDWOOD_NET_H_
 #define _STUB_REDWOOD_NET_H_
@@ -730,8 +763,254 @@ main(void)
 """
 
 
+STA_HARNESS_C = r"""
+#include <assert.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/errno.h>
+#include <kern/locks.h>
+#include <kern/sched_prim.h>
+#include <kern/thread.h>
+#include <sys/redwood_sta.h>
+
+static pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
+static bool g_stop_thread = false;
+
+wait_result_t
+lck_mtx_sleep(lck_mtx_t *m, int flags, event_t ev, int intr)
+{
+	(void)flags; (void)ev; (void)intr;
+	if (g_stop_thread) {
+		pthread_mutex_unlock(m);
+		pthread_exit(NULL);
+	}
+	pthread_cond_wait(&g_cond, m);
+	if (g_stop_thread) {
+		pthread_mutex_unlock(m);
+		pthread_exit(NULL);
+	}
+	return 0;
+}
+
+void
+thread_wakeup(event_t ev)
+{
+	(void)ev;
+	pthread_cond_broadcast(&g_cond);
+}
+
+struct thread_tramp {
+	thread_continue_t fn;
+	void *param;
+};
+
+static void *
+tramp_entry(void *arg)
+{
+	struct thread_tramp *t = (struct thread_tramp *)arg;
+	thread_continue_t fn = t->fn;
+	void *param = t->param;
+	free(t);
+	fn(param, 0);
+	return NULL;
+}
+
+static thread_t g_sta_tid;
+static bool g_sta_tid_valid = false;
+
+kern_return_t
+kernel_thread_start(thread_continue_t fn, void *param, thread_t *out)
+{
+	struct thread_tramp *t = (struct thread_tramp *)malloc(sizeof(*t));
+	assert(t != NULL);
+	t->fn = fn;
+	t->param = param;
+	if (pthread_create(&g_sta_tid, NULL, tramp_entry, t) != 0) {
+		free(t);
+		return 1;
+	}
+	g_sta_tid_valid = true;
+	*out = g_sta_tid;
+	return KERN_SUCCESS;
+}
+
+void thread_set_thread_name(thread_t thread, const char *name) { (void)thread; (void)name; }
+
+/* Event log + mock station ops */
+static pthread_mutex_t g_ev_mtx = PTHREAD_MUTEX_INITIALIZER;
+static unsigned g_ev_power_on = 0, g_ev_power_off = 0, g_ev_link_up = 0, g_ev_link_down = 0;
+static unsigned g_ev_join_ok = 0, g_ev_scan_done = 0;
+static unsigned g_op_power_off = 0, g_op_power_on = 0, g_op_join = 0, g_op_leave = 0, g_op_scan = 0;
+static char g_last_join_ssid[33];
+static enum redwood_sta_phase g_mock_phase = REDWOOD_STA_IDLE;
+
+void
+redwood_apple80211_event(enum redwood_sta_event ev, int status)
+{
+	pthread_mutex_lock(&g_ev_mtx);
+	if (ev == REDWOOD_STA_POWER) {
+		if (status == 1) g_ev_power_on++;
+		else g_ev_power_off++;
+	} else if (ev == REDWOOD_STA_LINK) {
+		if (status == 1) g_ev_link_up++;
+		else g_ev_link_down++;
+	} else if (ev == REDWOOD_STA_JOIN_DONE && status == 0) {
+		g_ev_join_ok++;
+	} else if (ev == REDWOOD_STA_SCAN_DONE) {
+		g_ev_scan_done++;
+	}
+	pthread_mutex_unlock(&g_ev_mtx);
+}
+
+static int mock_power(bool on) {
+	pthread_mutex_lock(&g_ev_mtx);
+	if (on) g_op_power_on++;
+	else { g_op_power_off++; g_mock_phase = REDWOOD_STA_IDLE; }
+	pthread_mutex_unlock(&g_ev_mtx);
+	return 0;
+}
+static int mock_scan(const struct redwood_sta_scan *w) {
+	(void)w;
+	pthread_mutex_lock(&g_ev_mtx);
+	g_op_scan++;
+	pthread_mutex_unlock(&g_ev_mtx);
+	return 0;
+}
+static void mock_heard(void (*each)(const struct redwood_sta_bss *, void *), void *ctx) { (void)each; (void)ctx; }
+static int mock_join(const struct redwood_sta_join *w) {
+	pthread_mutex_lock(&g_ev_mtx);
+	g_op_join++;
+	memset(g_last_join_ssid, 0, sizeof(g_last_join_ssid));
+	memcpy(g_last_join_ssid, w->ssid, w->ssid_length <= 32 ? w->ssid_length : 32);
+	g_mock_phase = REDWOOD_STA_JOINED;
+	pthread_mutex_unlock(&g_ev_mtx);
+	return 0;
+}
+static int mock_leave(void) {
+	pthread_mutex_lock(&g_ev_mtx);
+	g_op_leave++;
+	g_mock_phase = REDWOOD_STA_IDLE;
+	pthread_mutex_unlock(&g_ev_mtx);
+	return 0;
+}
+static void mock_state(struct redwood_sta_state *st) {
+	memset(st, 0, sizeof(*st));
+	pthread_mutex_lock(&g_ev_mtx);
+	st->phase = g_mock_phase;
+	pthread_mutex_unlock(&g_ev_mtx);
+}
+static unsigned mock_channels(struct redwood_sta_channel *c, unsigned m) { (void)c; (void)m; return 0; }
+
+#include "redwood_sta.c"
+
+static void
+wait_idle(void)
+{
+	for (int i = 0; i < 200; i++) {
+		if (!redwood_sta_busy()) {
+			usleep(5000);
+			if (!redwood_sta_busy()) return;
+		}
+		usleep(5000);
+	}
+	assert(!redwood_sta_busy());
+}
+
+int
+main(void)
+{
+	static const struct redwood_sta_ops ops = {
+		.power = mock_power,
+		.scan = mock_scan,
+		.heard = mock_heard,
+		.join = mock_join,
+		.leave = mock_leave,
+		.state = mock_state,
+		.channels = mock_channels,
+		.address = { 0x02, 0xda, 0xda, 0x00, 0x00, 0x01 },
+	};
+
+	redwood_sta_attach(&ops);
+	wait_idle();
+
+	/* Case A: User joins "HomeWiFi", then BSD `ifconfig en0 down -> up` + wifid reflexive DISASSOC/POWER-off race */
+	struct redwood_sta_join jn;
+	memset(&jn, 0, sizeof(jn));
+	jn.ssid_length = 8;
+	memcpy(jn.ssid, "HomeWiFi", 8);
+	jn.security = REDWOOD_STA_WPA2_PSK;
+	jn.passphrase_length = 10;
+	memcpy(jn.passphrase, "secret1234", 10);
+	assert(redwood_sta_ask_join(&jn) == 0);
+	wait_idle();
+	assert(g_op_join == 1 && strcmp(g_last_join_ssid, "HomeWiFi") == 0);
+	assert(g_ev_link_up == 1 && sta_joined);
+
+	/* Simulate `ifconfig en0 down` */
+	redwood_sta_if_flags(false);
+	wait_idle();
+	assert(g_op_power_off == 1 && g_ev_link_down == 1 && !sta_joined);
+	assert(if_down_suspended && if_down_rejoin);
+
+	/* Simulate wifid reflexively sending DISASSOCIATE and POWER off while en0 is down: MUST NOT wipe if_down_rejoin! */
+	assert(redwood_sta_ask_leave() == 0);
+	assert(redwood_sta_ask_power(false) == 0);
+	wait_idle();
+	assert(if_down_suspended && if_down_rejoin && last_joined.ssid_length == 8);
+
+	/* Simulate `ifconfig en0 up` -> MUST power on AND seamlessly auto-rejoin "HomeWiFi" + post POWER(1)+LINK(1)! */
+	unsigned prev_pwr_on = g_ev_power_on;
+	unsigned prev_link_up = g_ev_link_up;
+	redwood_sta_if_flags(true);
+	wait_idle();
+	assert(g_op_power_on == 1);
+	assert(g_op_join == 2 && strcmp(g_last_join_ssid, "HomeWiFi") == 0);
+	assert(g_ev_power_on == prev_pwr_on + 1 && g_ev_link_up == prev_link_up + 1);
+	assert(sta_joined && !if_down_suspended && !if_down_rejoin);
+
+	/* Case B: Explicit user DISASSOCIATE while en0 is UP clears last_joined; ifconfig down->up MUST NOT rejoin, wakes scan instead */
+	assert(redwood_sta_ask_leave() == 0);
+	wait_idle();
+	assert(!sta_joined && last_joined.ssid_length == 0);
+	unsigned prev_scans = g_op_scan;
+	redwood_sta_if_flags(false);
+	wait_idle();
+	redwood_sta_if_flags(true);
+	wait_idle();
+	assert(g_op_join == 2); /* did NOT rejoin forgotten network! */
+	assert(g_op_scan == prev_scans + 1); /* woke wifid with fresh scan! */
+
+	/* Case C: Explicit user POWER off (Settings switch) + ifconfig down->up MUST keep radio OFF */
+	assert(redwood_sta_ask_power(false) == 0);
+	wait_idle();
+	assert(!redwood_sta_powered());
+	redwood_sta_if_flags(false);
+	redwood_sta_if_flags(true);
+	wait_idle();
+	assert(!redwood_sta_powered()); /* NEVER hijacked user Wi-Fi OFF switch! */
+
+	/* Case D: Detach cleanly scrubs last_joined and stops worker thread */
+	redwood_sta_attach(NULL);
+	lck_mtx_lock(&sta_lock);
+	g_stop_thread = true;
+	thread_wakeup((event_t)&sta_ops);
+	lck_mtx_unlock(&sta_lock);
+	if (g_sta_tid_valid) {
+		pthread_join(g_sta_tid, NULL);
+	}
+	printf("[PASS] test_redwood_sta_if_flags_rejoin (4/4 cases)\n");
+	return 0;
+}
+"""
+
+
 def main() -> int:
-    for p in (APPLE80211_C, DADA_WLAN_C, REDWOOD_STA_H):
+    for p in (APPLE80211_C, DADA_WLAN_C, REDWOOD_STA_C, REDWOOD_STA_H, WIFI_PROBE_C):
         if not p.is_file():
             print(f"ERROR: missing {p}", file=sys.stderr)
             return 1
@@ -752,41 +1031,89 @@ def main() -> int:
         # Copy real redwood_sta.h into stub sys/
         shutil.copy2(REDWOOD_STA_H, inc / "sys/redwood_sta.h")
 
-        harness = tdir / "harness.c"
-        harness.write_text(HARNESS_C.lstrip("\n"), encoding="utf-8", newline="\n")
-
-        bin_path = tdir / "test_wifi_apple80211"
-        cflags = [
-            compiler,
-            "-std=gnu11",
-            "-DKERNEL=1",
-            "-O1",
-            "-g",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-Wno-format",
-            "-Wno-unused-function",
-            "-Wno-gnu-zero-variadic-macro-arguments",
-            "-fsanitize=address,undefined",
-            "-fno-omit-frame-pointer",
-            f"-I{inc}",
-            f"-I{APPLE80211_C.parent}",
-            str(harness),
-            str(DADA_WLAN_C),
-            "-o",
-            str(bin_path),
-        ]
-        print("Compiling:", " ".join(cflags))
-        cp = subprocess.run(cflags, check=False)
-        if cp.returncode != 0:
-            return cp.returncode
-
         env = os.environ.copy()
         env.setdefault("ASAN_OPTIONS", "detect_leaks=1:abort_on_error=1")
         env.setdefault("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1")
+
+        # 1. Real redwood_apple80211.c + hakios_dada_wlan.c ASan+UBSan suite
+        harness = tdir / "harness.c"
+        harness.write_text(HARNESS_C.lstrip("\n"), encoding="utf-8", newline="\n")
+        bin_path = tdir / "test_wifi_apple80211"
+        cflags = [
+            compiler, "-std=gnu11", "-DKERNEL=1", "-O1", "-g",
+            "-Wall", "-Wextra", "-Werror", "-Wno-format", "-Wno-unused-function",
+            "-Wno-gnu-zero-variadic-macro-arguments",
+            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            f"-I{inc}", f"-I{APPLE80211_C.parent}",
+            str(harness), str(DADA_WLAN_C), "-lpthread", "-o", str(bin_path),
+        ]
+        print("Compiling suite 1:", " ".join(cflags))
+        cp = subprocess.run(cflags, check=False)
+        if cp.returncode != 0:
+            return cp.returncode
         run = subprocess.run([str(bin_path)], env=env, check=False)
-        return run.returncode
+        if run.returncode != 0:
+            return run.returncode
+
+        # 2. Real redwood_sta.c BSD SIOCSIFFLAGS down/up auto-rejoin suite
+        sta_harness = tdir / "sta_harness.c"
+        sta_harness.write_text(STA_HARNESS_C.lstrip("\n"), encoding="utf-8", newline="\n")
+        sta_bin = tdir / "test_redwood_sta"
+        sta_flags = [
+            compiler, "-std=gnu11", "-DKERNEL=1", "-O1", "-g",
+            "-Wall", "-Wextra", "-Werror", "-Wno-format", "-Wno-unused-function",
+            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            f"-I{inc}", f"-I{REDWOOD_STA_C.parent}",
+            str(sta_harness), "-lpthread", "-o", str(sta_bin),
+        ]
+        print("Compiling suite 2:", " ".join(sta_flags))
+        cp2 = subprocess.run(sta_flags, check=False)
+        if cp2.returncode != 0:
+            return cp2.returncode
+        run2 = subprocess.run([str(sta_bin)], env=env, check=False)
+        if run2.returncode != 0:
+            return run2.returncode
+
+        # 3. Real userland/nx789j_wifi_probe.c ASan+UBSan loopback test
+        probe_bin = tdir / "nx789j_wifi_probe"
+        probe_flags = [
+            compiler, "-std=gnu11", "-O1", "-g",
+            "-Wall", "-Wextra", "-Werror",
+            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            str(WIFI_PROBE_C), "-o", str(probe_bin),
+        ]
+        print("Compiling suite 3:", " ".join(probe_flags))
+        cp3 = subprocess.run(probe_flags, check=False)
+        if cp3.returncode != 0:
+            return cp3.returncode
+        sys.path.insert(0, str(REPO_ROOT / "scripts/host"))
+        from verify_wifi_indoor import EphemeralLanServer, parse_http_throughput_output, parse_ping_output
+
+        with EphemeralLanServer(mb=1, bind_ip="127.0.0.1") as srv:
+            r_tp = subprocess.run(
+                [str(probe_bin), "http-get", "127.0.0.1", str(srv.port), "/payload.bin", "10"],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            assert r_tp.returncode == 0, f"probe http-get failed: {r_tp.stdout} {r_tp.stderr}"
+            tp = parse_http_throughput_output("http://127.0.0.1/payload.bin", r_tp.returncode, r_tp.stdout, 1.0, 1.0)
+            assert tp.passed and tp.bytes_transferred == 1024 * 1024, f"bad tp: {tp}"
+
+            r_tcp = subprocess.run(
+                [str(probe_bin), "tcping", "127.0.0.1", str(srv.port), "3", "1000"],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            assert r_tcp.returncode == 0, f"probe tcping failed: {r_tcp.stdout} {r_tcp.stderr}"
+            pg = parse_ping_output("127.0.0.1", r_tcp.stdout)
+            assert pg.passed and pg.received == 3, f"bad tcping: {pg}"
+
+            r_st = subprocess.run(
+                [str(probe_bin), "status", "lo"],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            assert r_st.returncode == 0 and "IFACE=lo FOUND=1 UP=1" in r_st.stdout, f"bad status: {r_st.stdout}"
+        print(f"[PASS] test_nx789j_wifi_probe_host (http-get {tp.mbps:.1f} Mbps, tcping {pg.avg_ms:.2f} ms)")
+        print("ALL 3 WIFI HOST SUITES PASSED (6/6)")
+        return 0
 
 
 if __name__ == "__main__":
