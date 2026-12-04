@@ -151,6 +151,24 @@ extern int kev_post_msg(struct kev_msg *msg);
 #endif
 """,
     "sys/kernel.h": "#ifndef _STUB_SYS_KERNEL_H_\n#define _STUB_SYS_KERNEL_H_\n#endif\n",
+    "sys/sysctl.h": r"""
+#ifndef _STUB_SYS_SYSCTL_H_
+#define _STUB_SYS_SYSCTL_H_
+#include <mach/mach_types.h>
+struct sysctl_oid { int unused; };
+struct sysctl_req { user_addr_t newptr; };
+#define OID_AUTO 0
+#define CTLTYPE_INT 2
+#define CTLFLAG_RW 1
+#define CTLFLAG_LOCKED 2
+static inline int sysctl_handle_int(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req) {
+	(void)oidp; (void)arg1; (void)arg2; (void)req;
+	return 0;
+}
+#define SYSCTL_PROC(parent, nbr, name, access, ptr, arg, handler, fmt, descr) \
+	static void * const _stub_sysctl_##name __attribute__((unused)) = (void *)(uintptr_t)(handler)
+#endif
+""",
     "sys/proc.h": r"""
 #ifndef _STUB_SYS_PROC_H_
 #define _STUB_SYS_PROC_H_
