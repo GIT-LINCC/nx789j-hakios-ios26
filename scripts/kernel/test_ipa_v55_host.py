@@ -245,11 +245,14 @@ emu_process_ch_doorbell(struct hw_emu *e, uint8_t ch_id, uint32_t db_iova)
 				e->captured_filter_bitmap = (uint64_t)rd_le32(tbl) | ((uint64_t)rd_le32(tbl + 4u) << 32);
 				e->captured_filter_rule0 = (uint64_t)rd_le32(tbl + 8u) | ((uint64_t)rd_le32(tbl + 12u) << 32);
 			} else if (op == HAKIOS_IPA_CMD_DMA_SHARED_MEM) {
+				/* IPA v4.0+/v5.5: FULL_PIPELINE_CLEAR (2) MUST live in TRE opcode[10:9], NOT w0[51:50] */
+				assert(tre->len_opcode == (HAKIOS_IPA_CMD_DMA_SHARED_MEM | (2u << 9)));
 				uint64_t w0 = (uint64_t)rd_le32(pay) | ((uint64_t)rd_le32(pay + 4u) << 32);
 				uint64_t sys_iova = (uint64_t)rd_le32(pay + 8u) | ((uint64_t)rd_le32(pay + 12u) << 32);
 				uint32_t dsz = (uint32_t)((w0 >> 16) & 0xFFFFu);
 				uint32_t sram_off = (uint32_t)((w0 >> 32) & 0xFFFFu);
 				uint32_t dir = (uint32_t)((w0 >> 48) & 1u);
+				assert((w0 >> 49) == 0ULL);
 				const uint8_t *src = (const uint8_t *)emu_iova_to_va(e, sys_iova);
 				assert(src != NULL && dir == 0u && dsz == 8u && sram_off + 8u <= HAKIOS_IPA_SRAM_SIZE);
 				e->ipa_sram[sram_off >> 2] = rd_le32(src);
@@ -972,7 +975,8 @@ test_qmap_protocol_and_fuzz(void)
 	uint8_t agg[512];
 	size_t aoff = 0u, l1 = 0u, l2 = 0u;
 	assert(hakios_qmap_encap(HAKIOS_QMAP_MODE_V5, true, 1u, ip4, sizeof(ip4), agg + aoff, sizeof(agg) - aoff, &l1) == 0);
-	assert((agg[0] & HAKIOS_QMAP_FLAG_NEXT_HDR) != 0u && agg[4] == 0x04u && agg[5] == 0x80u);
+	assert(l1 == 8u + sizeof(ip4)); /* QMAPv5 UL emits pad=0 on unaligned packets */
+	assert(agg[0] == HAKIOS_QMAP_FLAG_NEXT_HDR && agg[4] == 0x04u && agg[5] == 0x80u);
 	aoff += l1;
 	/* Insert QMAP control frame (FLOW_DISABLE) in middle */
 	agg[aoff + 0u] = HAKIOS_QMAP_FLAG_CMD;
@@ -1225,7 +1229,7 @@ test_full_lifecycle_and_data_plane(void)
 			assert(l == 4u && rd_le32(b21 + p + 3u) == HAKIOS_IPA_EP_AP_MODEM_RX);
 		}
 		if (t == 0x18u) {
-			assert(l == 1u && b21[p + 3u] == 0u); /* Cold boot: skip_uc_load = 0 */
+			assert(0 && "TLV 0x18 (is_ssr_bootup) must be omitted on cold boot");
 		}
 		if (t == 0x1Bu || t == 0x1Cu) {
 			assert(l == 8u && rd_le32(b21 + p + 7u) == HAKIOS_IPA_MODEM_ROUTE_COUNT - 1u);
@@ -1253,8 +1257,9 @@ test_full_lifecycle_and_data_plane(void)
 		p += 3u + l;
 	}
 	assert(p == l21);
-	/* Expect 0x10..0x19 (bits 0..9) + 0x1b..0x25 (bits 11..21), skipping only 0x1a (bit 10) */
-	assert((seen_tlv_mask & 0x003FFBFFu) == 0x003FFBFFu);
+	/* Expect 0x10..0x17 (bits 0..7) + 0x19 (bit 9) + 0x1b..0x25 (bits 11..21), omitting 0x18 (cold boot) & 0x1a */
+	assert((seen_tlv_mask & 0x003FFAFFu) == 0x003FFAFFu);
+	assert((seen_tlv_mask & (1u << 8)) == 0u);
 
 	/* 3. MPSS replies 0x0021 RSP with modem_driver_init_pending=1 -> must WAIT for 0x0035 */
 	uint8_t rsp21_tlvs[11] = {
@@ -1313,12 +1318,30 @@ test_full_lifecycle_and_data_plane(void)
 		uint32_t prev_cnt = e->qmi_tx_cnt;
 		size_t qblen = build_qmi_msg(qbig, HAKIOS_QMI_CTRL_REQ, 40u, HAKIOS_QMI_IPA_MSG_INSTALL_FLTR, flt_tlvs, sizeof(flt_tlvs));
 		assert(hakios_ipa_on_qmi_msg(0u, 99u, qbig, qblen) == 0);
-		assert(e->qmi_tx_cnt == prev_cnt + 1u);
-		/* Verify TLV 0x02 (OK) + TLV 0x11 (rule_id_list: [77, 88]) */
+		/* Expect BOTH 0x0023 RSP (to client 0:99) AND 0x0024 FLTR_INSTALLED_NOTIF_REQ (to Modem server 0:37) */
+		assert(e->qmi_tx_cnt == prev_cnt + 2u);
+		/* Verify 0x0023 RSP: TLV 0x02 (OK) + TLV 0x11 (rule_id_list: [77, 88]) */
 		const uint8_t *rb = e->qmi_tx[prev_cnt].body;
 		size_t rl = e->qmi_tx[prev_cnt].body_len;
 		assert(rl == 7u + 3u + 9u && rb[0] == 0x02u && rb[7] == 0x11u && rb[10] == 2u);
 		assert(rd_le32(rb + 11u) == 77u && rd_le32(rb + 15u) == 88u);
+		/* Verify 0x0024 NOTIF REQ: dst 0:37, TLV 0x01=2(u32), 0x02=0(u16), 0x03={0}, 0x17={2, 77, 88} */
+		assert(e->qmi_tx[prev_cnt + 1u].ctrl == HAKIOS_QMI_CTRL_REQ &&
+		    e->qmi_tx[prev_cnt + 1u].msg_id == HAKIOS_QMI_IPA_MSG_FLTR_INSTALLED &&
+		    e->qmi_tx[prev_cnt + 1u].dst_node == 0u && e->qmi_tx[prev_cnt + 1u].dst_port == 37u);
+		const uint8_t *nb = e->qmi_tx[prev_cnt + 1u].body;
+		size_t nl = e->qmi_tx[prev_cnt + 1u].body_len;
+		assert(nl == 7u + 5u + 4u + 12u);
+		assert(nb[0] == 0x01u && rd_le16(nb + 1u) == 4u && rd_le32(nb + 3u) == HAKIOS_IPA_EP_AP_MODEM_TX);
+		assert(nb[7] == 0x02u && rd_le16(nb + 8u) == 2u && rd_le16(nb + 10u) == 0u);
+		assert(nb[12] == 0x03u && rd_le16(nb + 13u) == 1u && nb[15] == 0u);
+		assert(nb[16] == 0x17u && rd_le16(nb + 17u) == 9u && nb[19] == 2u &&
+		    rd_le32(nb + 20u) == 77u && rd_le32(nb + 24u) == 88u);
+		/* Verify silent 0x0024 RSP handling */
+		uint8_t rsp24_tlvs[7] = { 0x02u, 0x04u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u };
+		qlen = build_qmi_msg(qbuf, HAKIOS_QMI_CTRL_RSP, e->qmi_tx[prev_cnt + 1u].txn_id,
+		    HAKIOS_QMI_IPA_MSG_FLTR_INSTALLED, rsp24_tlvs, sizeof(rsp24_tlvs));
+		assert(hakios_ipa_on_qmi_msg(0u, 37u, qbuf, qlen) == 0);
 		/* Verify EP 2 SRAM slot (+16) points to 128B-aligned compiled rules and Modem slot untouched */
 		uint64_t sram_v4_ep2 = (uint64_t)e->ipa_sram[(v4_sram + 16u) >> 2] |
 		    ((uint64_t)e->ipa_sram[(v4_sram + 20u) >> 2] << 32);
@@ -1327,7 +1350,7 @@ test_full_lifecycle_and_data_plane(void)
 		assert(sram_v4_ep2 == g_ipa.ul_flt_v4_buf.iova && (sram_v4_ep2 & 0x7FULL) == 0ULL);
 		assert(sram_v6_ep2 == g_ipa.ul_flt_v6_buf.iova && (sram_v6_ep2 & 0x7FULL) == 0ULL);
 		assert(e->ipa_sram[(v4_sram + 72u) >> 2] == 0xCAFEBABEu);
-		/* Verify compiled IPv4 rule header (en_rule=0x400, rt=3, prio=1, rule_id=77, act=0) + metadata body + zero term */
+		/* Verify compiled IPv4 & IPv6 rule headers include retain_hdr=1 (BIT 62) + zero terminator */
 		const uint8_t *hw4 = (const uint8_t *)g_ipa.ul_flt_v4_buf.va;
 		uint64_t h4 = (uint64_t)rd_le32(hw4) | ((uint64_t)rd_le32(hw4 + 4u) << 32);
 		assert((h4 & 0xFFFFULL) == 0x0400ULL);
@@ -1335,8 +1358,12 @@ test_full_lifecycle_and_data_plane(void)
 		assert(((h4 >> 32) & 0xFFULL) == 1ULL);
 		assert(((h4 >> 42) & 0x3FFULL) == 77ULL);
 		assert(((h4 >> 52) & 0x7ULL) == 0ULL);
+		assert(((h4 >> 62) & 1ULL) == 1ULL); /* retain_hdr=1 mandatory for EP 2 QMAPv5 UL! */
 		assert(rd_le32(hw4 + 8u) == 0x00FF0000u && rd_le32(hw4 + 12u) == 0x00010000u);
 		assert(rd_le32(hw4 + 16u) == 0u && rd_le32(hw4 + 20u) == 0u);
+		const uint8_t *hw6 = (const uint8_t *)g_ipa.ul_flt_v6_buf.va;
+		uint64_t h6 = (uint64_t)rd_le32(hw6) | ((uint64_t)rd_le32(hw6 + 4u) << 32);
+		assert(((h6 >> 62) & 1ULL) == 1ULL); /* retain_hdr=1 on match-all rule too */
 		hakios_ipa_get_stats(&st);
 		assert(st.qmi_fltr_req_rx == 1u && st.ul_flt_v4_cnt == 1u && st.ul_flt_v6_cnt == 1u);
 	}
