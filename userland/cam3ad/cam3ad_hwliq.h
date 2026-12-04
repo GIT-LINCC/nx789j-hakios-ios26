@@ -191,6 +191,7 @@ typedef struct {
 	float    lux_index;
 	float    gain;
 	float    drc_gain;
+	float    dark_boost;
 	float    cct;
 	float    led_sensitivity;
 	float    total_scale_ratio;
@@ -222,6 +223,8 @@ typedef struct {
 	float    swtmc201_sample[4];
 	uint32_t ltm203_nonzero_words;
 	uint32_t ltm203_lut_nonzero;
+	uint32_t ltm203_tmc_mask;
+	bool     ltm203_tmc_wired;
 	uint32_t gtm133_nonzero_words;
 	uint32_t anr142_nonzero_words;
 	uint32_t asf352_nonzero_words;
@@ -245,6 +248,21 @@ uint32_t cam3ad_hwliq_calc_interp_bytes(uint32_t slot_idx, const cam3ad_iq2_quer
     uint32_t reported_aux_sz);
 bool cam3ad_hwliq_fill_aux_desc(uint32_t slot_idx, uint8_t *in_buf, uint32_t in_size,
     void *aux_buf, const cam3ad_iq2_query_out_t *query);
+
+/*
+ * Pure-C binary-verified SWTMC201 -> LTM203 input/handoff packers (host-testable):
+ *   - cam3ad_hwliq_prepare_swtmc_in: populates drc_gain@+0x08 & dark_boost@+0x14
+ *     (eliminates fdiv-by-0 at libhwliqinterface2.so @0xdf4d4).
+ *   - cam3ad_hwliq_prepare_ltm_in: validates SWTMC201 knee points (+0x54/+0x70), ensures
+ *     pOutTmc header (+0x10 valid_mask, +0x14 drc_gain), wires pOutTmc -> ltm_in+0x550, and
+ *     populates pass/geometry/scale/fallback fields (+0x404/+0x420/+0x430/+0x440/+0x444/
+ *     +0x57c/+0x58c/+0x6b0/+0x6b4/+0x6b8) verified @0x24bd48..0x24f7dc.
+ */
+void cam3ad_hwliq_prepare_swtmc_in(uint8_t *in_buf, uint32_t in_size,
+    float drc_gain, float dark_boost);
+bool cam3ad_hwliq_prepare_ltm_in(uint8_t *ltm_in, uint32_t ltm_in_size,
+    uint8_t *tmc_out, uint32_t tmc_out_size, float drc_gain,
+    uint32_t img_w, uint32_t img_h);
 
 #ifndef CAM3AD_HWLIQ_HOST_TEST
 /*

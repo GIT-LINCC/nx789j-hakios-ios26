@@ -581,6 +581,31 @@ test_burst_anchor_and_rejection_gates(void)
 	free(b16_blur);
 	free(b16_sharp);
 
+	/* N3b (t155): verify 4x center-ROI focus weight — frame with crisp center & smooth border
+	 * MUST beat frame with crisp border & blurred center! */
+	uint8_t *b_edge = calloc((size_t)W * H, 1u);
+	uint8_t *b_ctr  = calloc((size_t)W * H, 1u);
+	assert(b_edge && b_ctr);
+	for (uint32_t y = 0; y < H; y++) {
+		bool in_cy = (y >= H / 4u && y < H - H / 4u);
+		for (uint32_t x = 0; x < W; x++) {
+			bool in_cx = (x >= W / 4u && x < W - W / 4u);
+			bool in_center = in_cx && in_cy;
+			uint8_t pat = (((x ^ y) & 1u) ? 210u : 45u);
+			b_ctr[(size_t)y * W + x]  = in_center ? pat : 128u;
+			b_edge[(size_t)y * W + x] = in_center ? 128u : pat;
+		}
+	}
+	cam3ad_swreg_frame_t f_roi[2] = {
+		{ b_edge, W, H, W, 8u, 0u, 0u },
+		{ b_ctr,  W, H, W, 8u, 0u, 0u },
+	};
+	float sc_roi[2] = { 0 };
+	assert(cam3ad_swreg_select_anchor(f_roi, 2u, sc_roi) == 1u);
+	assert(sc_roi[1] > sc_roi[0] * 1.5f);
+	free(b_edge);
+	free(b_ctr);
+
 	cam3ad_swreg_ctx_t ctx;
 	cam3ad_swreg_init_with_fn(&ctx, mock_register_mf);
 

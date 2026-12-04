@@ -592,8 +592,35 @@ test_af_pdaf_converge_and_shutter_guard(void)
 	af.state = AF_SETTLE;  assert(is_af_searching_prod(&af));
 	af.state = AF_WATCH;   assert(!is_af_searching_prod(&af));
 
+	/* 3.8 (N3b t155): PDAF settle sharpness collapse (IMG_0224 0.443 -> 0.271, -39%) MUST trigger
+	 * one fast +/-6 DAC micro-CDAF polish (AF_FINE) instead of locking soft! */
+	{
+		struct af af_drop;
+		memset(&af_drop, 0, sizeof(af_drop));
+		af_drop.state = AF_SETTLE;
+		af_drop.at = 420u;
+		af_drop.far_min = 313u;
+		af_drop.near_max = 705u;
+		af_drop.init_pos = 415u;
+		af_drop.used_pdaf = true;
+		af_drop.settle_retried = false;
+		af_drop.best = 0u;
+		af_drop.pos[0] = 420u;
+		af_drop.sharp[0] = 0.443f; /* pre-lock preview peak */
+		g_mock_lens_pos = 420u;
+		g_mock_true_focus = 460u; /* defocused so isp_sharpness at 420 < 0.78 * 0.443 */
+		g_mock_peak_sharpness = 0.30f;
+		g_mock_write_count = 0u;
+		step_frame(&af_drop, false, false, false, false);
+		assert(af_drop.state == AF_FINE);
+		assert(af_drop.settle_retried == true);
+		assert(af_drop.used_pdaf == false);
+		assert(af_drop.fine_span == 6u);
+		assert(g_mock_write_count >= 1u);
+	}
+
 	free(af.pd_buf);
-	printf("  [PASS] test_af_pdaf_converge_and_shutter_guard\n");
+	printf("  [PASS] test_af_pdaf_converge_and_shutter_guard (incl. N3b PDAF settle drop +/-6 DAC micro-CDAF)\n");
 }
 
 int

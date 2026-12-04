@@ -1640,6 +1640,8 @@ cam3ad_handle_eval_isp(cam3ad_state_t *st, const cam3ad_eval_isp_req_t *req, cam
 	    ? req->gain : ((st->last_aec_gain >= 1.0f) ? st->last_aec_gain : 1.0f);
 	ein.drc_gain = (isfinite(req->drc_gain) && req->drc_gain >= 1.0f)
 	    ? req->drc_gain : ((st->last_adrc >= 1.0f) ? st->last_adrc : 1.0f);
+	ein.dark_boost = (isfinite(st->last_dark_boost) && st->last_dark_boost >= 1.0f && st->last_dark_boost <= 16.0f)
+	    ? st->last_dark_boost : 1.0f;
 	ein.cct = (isfinite(req->cct) && req->cct >= 1500.0f && req->cct <= 15000.0f)
 	    ? req->cct : ((st->last_cct >= 1500.0f) ? st->last_cct : 5000.0f);
 	ein.flash_on = (req->flags & CAM3AD_EVAL_ISP_F_FLASH_ON) != 0u;

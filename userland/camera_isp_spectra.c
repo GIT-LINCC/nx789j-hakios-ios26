@@ -1008,6 +1008,28 @@ spg4_parse_and_validate(const uint8_t *blob, size_t blob_size, struct spg4_parse
 	return true;
 }
 
+float
+spg4_effective_noise_iso(float sensor_gain, float digital_gain, float drc_gain)
+{
+	/*
+	 * Stock Qualcomm AECXCore effective ISO = 100 * real_gain * adrc_gain.
+	 * Under ADRC shadow lift (e.g. G=2.58x, ADRC=2.94 -> noise-equivalent ISO ~780 -> T800),
+	 * IPE680 4-pass ANR142 (0x4a28..0x4ad8) and ASF352 (0x1011c08/0xb011c08) must match the
+	 * post-ADRC amplified shadow noise floor rather than pre-ADRC sensor gain alone.
+	 */
+	float sg = (isfinite(sensor_gain) && sensor_gain > 0.0f) ? sensor_gain : 1.0f;
+	float dg = (isfinite(digital_gain) && digital_gain > 0.25f) ? digital_gain : 1.0f;
+	float dr = (isfinite(drc_gain) && drc_gain >= 1.0f) ? drc_gain : 1.0f;
+	float iso = 100.0f * sg * dg * dr;
+	if (!isfinite(iso) || iso < 50.0f) {
+		return 50.0f;
+	}
+	if (iso > 12800.0f) {
+		return 12800.0f;
+	}
+	return iso;
+}
+
 uint32_t
 spg4_select_iso_preset(const struct spg4_parsed *p, float iso, bool *found_out)
 {
@@ -1187,7 +1209,7 @@ spg4_select_sharpest_anchor(const uint8_t *ds16_pool, uint32_t ds_w, uint32_t ds
 				int gx = (int)r1[x + 1u] - (int)r1[x - 1u];
 				int gy = (int)r2[x] - (int)r0[x];
 				int lap = 4 * (int)r1[x] - (int)r1[x - 1u] - (int)r1[x + 1u] - (int)r0[x] - (int)r2[x];
-				double w = (in_cy && x >= cx0 && x < cx1) ? 2.0 : 1.0;
+				double w = (in_cy && x >= cx0 && x < cx1) ? 4.0 : 1.0;
 				energy += w * (double)(gx * gx + gy * gy + (lap * lap) / 4);
 				weight += w;
 			}
@@ -1953,6 +1975,9 @@ spg4_align_burst_frames(const uint8_t *const *raw_frames, uint32_t num_frames,
 				out->used_stock_swreg = true;
 				out->anchor_index = sw.anchor_index;
 				out->ordered_src_idx[0] = sw.anchor_index;
+				for (uint32_t i = 0u; i < num_frames && i < SPG4_MAX_RAW_FRAMES; i++) {
+					out->sharp_scores[i] = sw.frames[i].sharpness_score;
+				}
 				float anchor_sharp = sw.frames[sw.anchor_index].sharpness_score;
 				uint32_t slot = 0u;
 				for (uint32_t i = 0u; i < num_frames; i++) {
@@ -2002,6 +2027,7 @@ spg4_align_burst_frames(const uint8_t *const *raw_frames, uint32_t num_frames,
 	out->used_stock_swreg = false;
 	out->anchor_index = anchor_idx;
 	out->ordered_src_idx[0] = anchor_idx;
+	memcpy(out->sharp_scores, sharp_scores, sizeof(out->sharp_scores));
 
 	const uint8_t *anchor_raw = raw_frames[anchor_idx];
 	const uint8_t *anchor_ds16 = ds16_pool + (size_t)anchor_idx * ds16_sz;
@@ -3042,11 +3068,12 @@ isp_spectra_render_still_mfnr_nv12(const struct isp *isp, const struct redwood_c
 	float sensor_gain = (f->gain_unity > 0 && f->gain > 0) ?
 	    ((float)f->gain / (float)f->gain_unity) : 1.0f;
 	float dig = (isp->digital > 0.5f && isfinite(isp->digital)) ? isp->digital : 1.0f;
-	float eff_iso = 100.0f * sensor_gain * dig;
+	float base_iso = 100.0f * sensor_gain * dig;
 	float r_g = isp->wb[0] > 0.25f ? isp->wb[0] : 1.0f;
 	float g_g = isp->wb[1] > 0.25f ? isp->wb[1] : 1.0f;
 	float b_g = isp->wb[2] > 0.25f ? isp->wb[2] : 1.0f;
 	float want_drc = (isp->drc >= 1.0f && isfinite(isp->drc)) ? isp->drc : 1.0f;
+	float eff_iso = spg4_effective_noise_iso(sensor_gain, dig, want_drc);
 
 	cam3ad_eval_isp_resp_t nisp;
 	memset(&nisp, 0, sizeof(nisp));
@@ -3192,11 +3219,14 @@ isp_spectra_render_still_mfnr_nv12(const struct isp *isp, const struct redwood_c
 	if (spectra_ms_out != NULL) {
 		*spectra_ms_out = total_ms;
 	}
-	redwood_camera_say("spectra-mfnr: Titan 980 5F-MFNR shot #%llu %ux%u OK in %.1f ms (align=%s/%.1fms hw=%.1fms, anchor=%u bdrop=%u shift<=%.1fpx fail=%u, iso=%.0f->T%u wb=%.2f/%.2f dg=%.2f drc=%.2f->T%.2f ccm=%.2f/%.2f/%.2f nisp=%s[cc=%u,ltm=%u,m=%#x,t=%uus])",
+	redwood_camera_say("spectra-mfnr: Titan 980 5F-MFNR shot #%llu %ux%u OK in %.1f ms (align=%s/%.1fms hw=%.1fms, anchor=%u asharp=%.0f/%.0f/%.0f/%.0f/%.0f bdrop=%u shift<=%.1fpx fail=%u, iso=%.0f(n%.0f)->T%u wb=%.2f/%.2f dg=%.2f drc=%.2f->T%.2f ccm=%.2f/%.2f/%.2f nisp=%s[cc=%u,ltm=%u,m=%#x,t=%uus])",
 	    (unsigned long long)shot_no, width, height, total_ms,
 	    align_res.used_stock_swreg ? "stock-swreg" : "fallback-lk", align_ms,
-	    (double)total_hw_us / 1000.0, anchor_idx, blur_dropped, max_shift_px, align_failed,
-	    eff_iso, applied_iso_tier, a3.r_gain, a3.b_gain, a3.digital_gain, want_drc, applied_adrc_tier,
+	    (double)total_hw_us / 1000.0, anchor_idx,
+	    align_res.sharp_scores[0], align_res.sharp_scores[1], align_res.sharp_scores[2],
+	    align_res.sharp_scores[3], align_res.sharp_scores[4],
+	    blur_dropped, max_shift_px, align_failed,
+	    base_iso, eff_iso, applied_iso_tier, a3.r_gain, a3.b_gain, a3.digital_gain, want_drc, applied_adrc_tier,
 	    a3.ccm[0][0], a3.ccm[1][1], a3.ccm[2][2],
 	    nisp_ok ? "live" : "off", used_live_cc141 ? 1u : 0u, live_ltm_writes,
 	    nisp.ok_mask, nisp.proc_us);
@@ -3238,9 +3268,10 @@ isp_spectra_render_still_nv12(const struct isp *isp, const struct redwood_camera
 	float sensor_gain = (f->gain_unity > 0 && f->gain > 0) ?
 	    ((float)f->gain / (float)f->gain_unity) : 1.0f;
 	float dig = (isp->digital > 0.5f && isfinite(isp->digital)) ? isp->digital : 1.0f;
-	float eff_iso = 100.0f * sensor_gain * dig;
+	float base_iso = 100.0f * sensor_gain * dig;
 	float want_drc = (isp->drc >= 1.0f && isfinite(isp->drc)) ? isp->drc : 1.0f;
 	if (want_drc > 1.80f) want_drc = 1.80f;
+	float eff_iso = spg4_effective_noise_iso(sensor_gain, dig, want_drc);
 
 	cam3ad_eval_isp_resp_t nisp;
 	memset(&nisp, 0, sizeof(nisp));
@@ -3406,10 +3437,10 @@ isp_spectra_render_still_nv12(const struct isp *isp, const struct redwood_camera
 	if (spectra_ms_out != NULL) {
 		*spectra_ms_out = total_ms;
 	}
-	redwood_camera_say("spectra: Titan 980 shot #%llu %ux%u OK in %.1f ms (OFE=%.1fms IPE=%.1fms, iso=%.0f->p%u, wb=%.2f/%.2f dg=%.2f adrc=%.2f->%um ccm=%.2f/%.2f/%.2f nisp=%s[cc=%u,ltm=%u,m=%#x,t=%uus])",
+	redwood_camera_say("spectra: Titan 980 shot #%llu %ux%u OK in %.1f ms (OFE=%.1fms IPE=%.1fms, iso=%.0f(n%.0f)->p%u, wb=%.2f/%.2f dg=%.2f adrc=%.2f->%um ccm=%.2f/%.2f/%.2f nisp=%s[cc=%u,ltm=%u,m=%#x,t=%uus])",
 	    (unsigned long long)shot_no, width, height, total_ms,
 	    (double)stage_us[0] / 1000.0, (double)stage_us[1] / 1000.0,
-	    eff_iso, preset_iso, a3.r_gain, a3.b_gain, a3.digital_gain, a3.drc, preset_adrc,
+	    base_iso, eff_iso, preset_iso, a3.r_gain, a3.b_gain, a3.digital_gain, a3.drc, preset_adrc,
 	    a3.ccm[0][0], a3.ccm[1][1], a3.ccm[2][2],
 	    nisp_ok ? "live" : "off", used_live_cc141 ? 1u : 0u, live_ltm_writes,
 	    nisp.ok_mask, nisp.proc_us);

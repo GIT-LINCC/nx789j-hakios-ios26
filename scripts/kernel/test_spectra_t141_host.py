@@ -1338,6 +1338,25 @@ test_spg4_stock_swreg_integration_and_fallback(void)
 	printf("  [PASS] SPG4 Stock SWREG primary burst wiring + hardened DS16/DS2 fallback & DS4 downsampler\n");
 }
 
+static void
+test_spg4_effective_noise_iso(void)
+{
+	/* N3b (t155): noise-equivalent ISO = 100 * sensor_gain * dig * ADRC (matches Stock AECXCore!) */
+	/* Handheld IMG_0223 case: G=2.58x, dig=1.03, ADRC=2.94 -> ~781 (selects T800 instead of T200!) */
+	float iso_img223 = spg4_effective_noise_iso(2.58f, 1.03f, 2.94f);
+	assert(iso_img223 > 770.0f && iso_img223 < 795.0f);
+	/* Bright daylight (1.0x, 1.0x, 1.0x) -> ISO 100 */
+	assert(fabsf(spg4_effective_noise_iso(1.0f, 1.0f, 1.0f) - 100.0f) < 1e-3f);
+	/* Lowlight (8.0x, 1.0x, 2.0x) -> ISO 1600 */
+	assert(fabsf(spg4_effective_noise_iso(8.0f, 1.0f, 2.0f) - 1600.0f) < 1e-2f);
+	/* Clamps & NaN/Inf/sub-unity safety */
+	assert(fabsf(spg4_effective_noise_iso(0.2f, 1.0f, 1.0f) - 50.0f) < 1e-3f);
+	assert(fabsf(spg4_effective_noise_iso(100.0f, 2.0f, 3.0f) - 12800.0f) < 1e-2f);
+	assert(fabsf(spg4_effective_noise_iso(NAN, INFINITY, -2.0f) - 100.0f) < 1e-3f);
+	printf("  [PASS] SPG4 N3b noise-equivalent ISO (G=2.58, dig=1.03, ADRC=2.94 -> %.1f -> T800)\n",
+	    iso_img223);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1347,6 +1366,7 @@ main(int argc, char **argv)
 	test_spg3_blob_validation(argc >= 2 ? argv[1] : "");
 	test_spg4_ica1_and_homography(argc >= 3 ? argv[2] : "");
 	test_spg4_stock_swreg_integration_and_fallback();
+	test_spg4_effective_noise_iso();
 	printf("ALL_SPECTRA_SPG3_HOST_TESTS_PASS\n");
 	return 0;
 }

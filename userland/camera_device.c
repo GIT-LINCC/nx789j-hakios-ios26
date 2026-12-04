@@ -461,6 +461,7 @@ struct stream {
 	pthread_mutex_t metadata_lock;
 	unsigned        stills_wanted;
 	unsigned        still_wait_frames;
+	bool            still_af_retried;
 	int             format_index;
 	double          min_fps, max_fps;
 	float           zoom;
