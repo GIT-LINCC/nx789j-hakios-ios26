@@ -1067,7 +1067,45 @@ test_m4_ipa_integration_guards(void)
 		assert(!mpss_m1_encode_ssctl_subsys_event(1U, "modem", 0U, true, sbuf, 29U, &slen));
 	}
 
-	printf("  [PASS] M4 IPA/DPM/WDA/WDS wire codecs, ADSP SSCTL SSR codec, WAIT_NET NAS/WDA compat & M3 modem_ready gate\n");
+	/* 11. SSR boot #1+ DMS=5 -> DMS=0 (ONLINE) auto-recovery gate (boot #0 / EFS / Airplane / timeout) */
+	{
+		/* boot #0 (ssr_restarts=0) MUST ALWAYS SKIP */
+		assert(mpss_bb_ssr_dms_online_eval(true, 0U, true, true, true, true, true, true, false, false, 0ULL, 1000ULL) ==
+		    MPSS_SSR_ONLINE_SKIP);
+		/* !bb_bridge_active -> SKIP */
+		assert(mpss_bb_ssr_dms_online_eval(false, 1U, true, true, true, true, true, true, false, false, 0ULL, 1000ULL) ==
+		    MPSS_SSR_ONLINE_SKIP);
+		/* !efs_ready (LUN 5 protection) -> SKIP */
+		assert(mpss_bb_ssr_dms_online_eval(true, 1U, true, true, true, true, false, true, false, false, 0ULL, 1000ULL) ==
+		    MPSS_SSR_ONLINE_SKIP);
+		/* !want_online (Airplane Mode / LPM) -> SKIP */
+		assert(mpss_bb_ssr_dms_online_eval(true, 1U, true, true, true, true, true, false, false, false, 0ULL, 1000ULL) ==
+		    MPSS_SSR_ONLINE_SKIP);
+		/* Missing DMS/core/IPA+DPM -> SKIP until ready */
+		assert(mpss_bb_ssr_dms_online_eval(true, 1U, false, true, true, true, true, true, false, false, 0ULL, 1000ULL) ==
+		    MPSS_SSR_ONLINE_SKIP);
+		assert(mpss_bb_ssr_dms_online_eval(true, 1U, true, false, true, true, true, true, false, false, 0ULL, 1000ULL) ==
+		    MPSS_SSR_ONLINE_SKIP);
+		assert(mpss_bb_ssr_dms_online_eval(true, 1U, true, true, true, false, true, true, false, false, 0ULL, 1000ULL) ==
+		    MPSS_SSR_ONLINE_SKIP);
+		/* Ready on SSR boot #1+ (both bb_ipa=1 with ipa_dpm_ok=1 and bb_ipa=0) -> SEND! */
+		assert(mpss_bb_ssr_dms_online_eval(true, 1U, true, true, true, true, true, true, false, false, 0ULL, 1000ULL) ==
+		    MPSS_SSR_ONLINE_SEND);
+		assert(mpss_bb_ssr_dms_online_eval(true, 2U, true, true, false, false, true, true, false, false, 0ULL, 1000ULL) ==
+		    MPSS_SSR_ONLINE_SEND);
+		/* In-flight: WAIT (<1000ms, incl. unsigned-underflow safe now < sent_ms), TIMEOUT at >=1000ms */
+		assert(mpss_bb_ssr_dms_online_eval(true, 1U, true, true, true, true, true, true, true, false, 1500ULL, 1499ULL) ==
+		    MPSS_SSR_ONLINE_WAIT);
+		assert(mpss_bb_ssr_dms_online_eval(true, 1U, true, true, true, true, true, true, true, false, 1500ULL, 2499ULL) ==
+		    MPSS_SSR_ONLINE_WAIT);
+		assert(mpss_bb_ssr_dms_online_eval(true, 1U, true, true, true, true, true, true, true, false, 1500ULL, 2500ULL) ==
+		    MPSS_SSR_ONLINE_TIMEOUT);
+		/* Already done -> SKIP (one-shot per SSR boot) */
+		assert(mpss_bb_ssr_dms_online_eval(true, 1U, true, true, true, true, true, true, true, true, 1500ULL, 1600ULL) ==
+		    MPSS_SSR_ONLINE_SKIP);
+	}
+
+	printf("  [PASS] M4 IPA/DPM/WDA/WDS wire codecs, ADSP SSCTL SSR codec, WAIT_NET NAS/WDA compat, SSR DMS ONLINE & M3 modem_ready gate\n");
 }
 
 int
@@ -1140,6 +1178,9 @@ def check_static_invariants() -> None:
     assert "hakios_ipa_ssr_before_powerup()" in m1_body
     assert "ssreq_restart = true;" in m1_body
     assert "pre-boot GLINK desc zeroed" in m1_body
+    assert "mpss_bb_ssr_dms_online_eval(" in m1_body
+    assert "hakios_bb_bridge_want_online_after_ssr()" in m1_body
+    assert 'hakios_bb_bridge_dump_recent_qmi("ssreq")' in m1_body
     # Stock SM8750 qcom_q6v5_pas.ko SSR invariants: per-boot DSM1/DSM2 assign/unassign, full carveout pre-zero, ACV re-vote
     loop_idx = m1_body.index("for (uint32_t attempt = 0U; ; attempt++)")
     pre_loop = m1_body[:loop_idx]

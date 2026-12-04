@@ -88,6 +88,23 @@ extern void hakios_bb_test_initial_boot_state(bool fake_boot, uint32_t mpss_prob
 extern void hakios_bb_test_next_modem_ready_state(bool ready,
     uint8_t *out_in_reset, int32_t *out_bootstage, uint32_t *out_msg);
 extern uint8_t hakios_bb_test_qmux_peek_ctl_qsvc(const uint8_t *frame, uint32_t len);
+struct bb_recent_qmi_entry {
+	uint8_t  dir;
+	uint8_t  svc;
+	uint8_t  cid;
+	uint8_t  flags;
+	uint16_t msg_id;
+	uint16_t qmi_err;
+};
+struct bb_recent_qmi_ring {
+	struct bb_recent_qmi_entry entries[16];
+	uint32_t                   head;
+	uint32_t                   count;
+};
+extern void hakios_bb_test_recent_qmi_push(struct bb_recent_qmi_ring *ring, uint8_t dir, uint8_t svc,
+    uint8_t cid, uint8_t flags, uint16_t msg_id, uint16_t qmi_err);
+extern uint32_t hakios_bb_test_recent_qmi_snapshot(const struct bb_recent_qmi_ring *ring,
+    struct bb_recent_qmi_entry *out, uint32_t cap);
 
 static uint16_t
 rd16(const uint8_t *p)
@@ -1792,7 +1809,65 @@ test_dual_sim_bsp_vinyl_and_qmi_stats(void)
 	(void)hakios_bb_qmux_from_modem(&q, nas_p, 0U, sdu, sl, h0, h1, sizeof(h0));
 	assert(q.nas_0024_rx == 1U && q.nas_004d_rx == 1U && q.svc_rx[HAKIOS_BB_BKT_NAS] == 2U);
 
-	printf("  [PASS] Suite L: Dual-SIM UIM 0x0020 isolation, BSP 5G/DSDS/0xa000/0xb001, CTL 64, VINYL 0x0204 & 13-bkt QMI stats\n");
+	/* 7. SSR DMS ONLINE persistence (want_online_after_ssr) + Airplane Mode guard + recent-16 QMI ring */
+	{
+		struct hakios_bb_qmux qd;
+		hakios_bb_qmux_init(&qd);
+		assert(!hakios_bb_qmux_want_online_after_ssr(&qd));
+		assert(!hakios_bb_qmux_want_online_after_ssr(NULL));
+		hakios_bb_qmux_server_new(&qd, HAKIOS_BB_SVC_DMS, 1U, 0U, 202U);
+		uint8_t dcid = alloc_cid(&qd, 0U, HAKIOS_BB_SVC_DMS);
+
+		/* Empty DMS 0x002D (GET_OP_MODE) must NOT mark want_online */
+		fl = mk_qmi_frame(req, HAKIOS_BB_SVC_DMS, dcid, 1U, 0x002DU, NULL, 0U);
+		r = hakios_bb_qmux_from_host(&qd, 0U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+		assert(r.action == HAKIOS_BB_ACT_TO_MODEM && !hakios_bb_qmux_want_online_after_ssr(&qd));
+
+		/* DMS 0x002E mode=0 (ONLINE) -> want_online=true AND preserved across hakios_bb_qmux_ssr_reset! */
+		uint8_t mode_val = 0U;
+		w = put_tlv(tlvs, 0x01U, &mode_val, 1U);
+		fl = mk_qmi_frame(req, HAKIOS_BB_SVC_DMS, dcid, 2U, 0x002EU, tlvs, (uint16_t)w);
+		r = hakios_bb_qmux_from_host(&qd, 0U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+		assert(r.action == HAKIOS_BB_ACT_TO_MODEM && hakios_bb_qmux_want_online_after_ssr(&qd));
+
+		uint8_t sbufs[HAKIOS_BB_QMUX_CHANNELS][32];
+		uint32_t slens[HAKIOS_BB_QMUX_CHANNELS];
+		assert(hakios_bb_qmux_ssr_reset(&qd, sbufs, slens) == 2U);
+		assert(hakios_bb_qmux_want_online_after_ssr(&qd)); /* MUST survive SSR! */
+
+		/* Re-register DMS post-SSR & toggle Airplane Mode (LPM=1 / PERSIST_LPM=5) -> want_online=false */
+		hakios_bb_qmux_server_new(&qd, HAKIOS_BB_SVC_DMS, 1U, 0U, 202U);
+		dcid = alloc_cid(&qd, 0U, HAKIOS_BB_SVC_DMS);
+		mode_val = 1U;
+		w = put_tlv(tlvs, 0x01U, &mode_val, 1U);
+		fl = mk_qmi_frame(req, HAKIOS_BB_SVC_DMS, dcid, 3U, 0x002EU, tlvs, (uint16_t)w);
+		r = hakios_bb_qmux_from_host(&qd, 0U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+		assert(r.action == HAKIOS_BB_ACT_TO_MODEM && !hakios_bb_qmux_want_online_after_ssr(&qd));
+		assert(hakios_bb_qmux_ssr_reset(&qd, sbufs, slens) == 2U);
+		assert(!hakios_bb_qmux_want_online_after_ssr(&qd)); /* Airplane Mode stays OFF after SSR! */
+
+		/* Recent-16 QMI black-box ring buffer: FIFO order, 16-entry wrap, tail cap */
+		struct bb_recent_qmi_ring ring;
+		struct bb_recent_qmi_entry snap[16];
+		memset(&ring, 0, sizeof(ring));
+		assert(hakios_bb_test_recent_qmi_snapshot(&ring, snap, 16U) == 0U);
+		for (uint16_t k = 0U; k < 20U; k++) {
+			hakios_bb_test_recent_qmi_push(&ring, (uint8_t)(k % 3U), (uint8_t)(1U + k),
+			    (uint8_t)(k + 10U), 2U, (uint16_t)(0x1000U + k), (k == 19U) ? 0x000EU : 0U);
+		}
+		assert(hakios_bb_test_recent_qmi_snapshot(&ring, snap, 16U) == 16U);
+		for (uint16_t i = 0U; i < 16U; i++) {
+			uint16_t k = (uint16_t)(4U + i);
+			assert(snap[i].svc == (uint8_t)(1U + k));
+			assert(snap[i].cid == (uint8_t)(k + 10U));
+			assert(snap[i].msg_id == (uint16_t)(0x1000U + k));
+		}
+		assert(snap[15].qmi_err == 0x000EU);
+		assert(hakios_bb_test_recent_qmi_snapshot(&ring, snap, 4U) == 4U);
+		assert(snap[0].msg_id == 0x1010U && snap[3].msg_id == 0x1013U);
+	}
+
+	printf("  [PASS] Suite L: Dual-SIM UIM 0x0020 isolation, BSP 5G/DSDS/0xa000/0xb001, CTL 64, VINYL 0x0204, SSR DMS & recent QMI ring\n");
 }
 
 int
@@ -2165,6 +2240,7 @@ def check_xnu_shadow_compile() -> None:
             "_hakios_bb_qmux_set_qmap_cb",
             "_hakios_bb_qmux_set_default_qmap_cb",
             "_hakios_bb_qmux_set_pdp_block_mask",
+            "_hakios_bb_qmux_want_online_after_ssr",
         ):
             assert req_qsym in qmux_defs, f"missing exported symbol {req_qsym} in hakios_bb_qmux.o!"
 
@@ -2180,6 +2256,8 @@ def check_xnu_shadow_compile() -> None:
             "_hakios_bb_bridge_ssr_notify",
             "_hakios_bb_bridge_set_modem_ready",
             "_hakios_bb_bridge_set_bootstage",
+            "_hakios_bb_bridge_want_online_after_ssr",
+            "_hakios_bb_bridge_dump_recent_qmi",
             "_sysctl__hw_nx789j_bb_stats",
             "_sysctl__hw_nx789j_bb_qmi_stats",
         ):

@@ -402,6 +402,10 @@ struct hakios_bb_qmux {
 	uint32_t nas_0024_rx;
 	uint32_t nas_004d_rx;
 	uint32_t dms_002d_tx;
+
+	/* Preserved across SSR reset: last CommCenter DMS SetOperatingMode target (0=ONLINE, 1/3/5=LPM/off) */
+	uint8_t  last_dms_op_mode;
+	uint8_t  dms_op_mode_valid;
 };
 
 enum hakios_bb_qmux_action {
@@ -462,6 +466,7 @@ uint32_t hakios_bb_qmux_server_del(struct hakios_bb_qmux *q, uint32_t service,
  */
 uint32_t hakios_bb_qmux_ssr_reset(struct hakios_bb_qmux *q,
     uint8_t sync_bufs[HAKIOS_BB_QMUX_CHANNELS][32], uint32_t sync_lens[HAKIOS_BB_QMUX_CHANNELS]);
+bool     hakios_bb_qmux_want_online_after_ssr(const struct hakios_bb_qmux *q);
 
 uint32_t hakios_bb_qmux_next_release(struct hakios_bb_qmux *q);
 
@@ -514,6 +519,8 @@ void hakios_bb_bridge_set_bootstage(int32_t stage);
 void hakios_bb_bridge_set_sim_identity(const uint8_t *iccid_bcd10, const uint8_t *imsi_bcd8);
 void hakios_bb_bridge_set_uim_prov_cb(hakios_bb_uim_prov_cb_fn cb, void *ctx);
 bool hakios_bb_bridge_pdp_is_blocked(uint32_t pdp_idx);
+bool hakios_bb_bridge_want_online_after_ssr(void);
+void hakios_bb_bridge_dump_recent_qmi(const char *tag);
 
 #ifdef __cplusplus
 }

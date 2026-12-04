@@ -67,6 +67,58 @@ extern "C" {
 #define HAKIOS_BB_SYNC_READ_SECS        30U
 #define HAKIOS_BB_MAX_FLOWS             16U
 #define HAKIOS_BB_MAX_PDP_UNITS         8U
+#define HAKIOS_BB_RECENT_QMI_CAP        16U
+
+/* Privacy-safe recent QMI metadata ring (zero payload bytes, zero PII) */
+struct bb_recent_qmi_entry {
+	uint8_t  dir;     /* 0=TX(host->modem), 1=RX(modem->host), 2=LO(host->local) */
+	uint8_t  svc;
+	uint8_t  cid;
+	uint8_t  flags;
+	uint16_t msg_id;
+	uint16_t qmi_err;
+};
+
+struct bb_recent_qmi_ring {
+	bb_recent_qmi_entry entries[HAKIOS_BB_RECENT_QMI_CAP];
+	uint32_t            head;
+	uint32_t            count;
+};
+
+static inline void
+bb_recent_qmi_push(bb_recent_qmi_ring *ring, uint8_t dir, uint8_t svc, uint8_t cid,
+    uint8_t flags, uint16_t msg_id, uint16_t qmi_err)
+{
+	if (ring == nullptr) {
+		return;
+	}
+	bb_recent_qmi_entry *e = &ring->entries[ring->head];
+	e->dir = dir;
+	e->svc = svc;
+	e->cid = cid;
+	e->flags = flags;
+	e->msg_id = msg_id;
+	e->qmi_err = qmi_err;
+	ring->head = (ring->head + 1U) % HAKIOS_BB_RECENT_QMI_CAP;
+	if (ring->count < HAKIOS_BB_RECENT_QMI_CAP) {
+		ring->count++;
+	}
+}
+
+static inline uint32_t
+bb_recent_qmi_snapshot(const bb_recent_qmi_ring *ring, bb_recent_qmi_entry *out, uint32_t cap)
+{
+	if (ring == nullptr || out == nullptr || cap == 0U || ring->count == 0U) {
+		return 0U;
+	}
+	uint32_t n = (ring->count < cap) ? ring->count : cap;
+	uint32_t start = (ring->head + HAKIOS_BB_RECENT_QMI_CAP - ring->count) % HAKIOS_BB_RECENT_QMI_CAP;
+	start = (start + (ring->count - n)) % HAKIOS_BB_RECENT_QMI_CAP;
+	for (uint32_t i = 0U; i < n; i++) {
+		out[i] = ring->entries[(start + i) % HAKIOS_BB_RECENT_QMI_CAP];
+	}
+	return n;
+}
 
 /*
  * Shared pure-logic security & concurrency primitives (compiled into both
@@ -199,6 +251,10 @@ extern "C" void hakios_bb_test_initial_boot_state(bool fake_boot, uint32_t mpss_
 extern "C" void hakios_bb_test_next_modem_ready_state(bool ready,
     uint8_t *out_in_reset, int32_t *out_bootstage, uint32_t *out_msg);
 extern "C" uint8_t hakios_bb_test_qmux_peek_ctl_qsvc(const uint8_t *frame, uint32_t len);
+extern "C" void hakios_bb_test_recent_qmi_push(bb_recent_qmi_ring *ring, uint8_t dir, uint8_t svc,
+    uint8_t cid, uint8_t flags, uint16_t msg_id, uint16_t qmi_err);
+extern "C" uint32_t hakios_bb_test_recent_qmi_snapshot(const bb_recent_qmi_ring *ring,
+    bb_recent_qmi_entry *out, uint32_t cap);
 
 extern "C" bool
 hakios_bb_test_valid_io_len(uint64_t raw_len, uint32_t max_len, uint32_t *out_len)
@@ -237,6 +293,20 @@ extern "C" uint8_t
 hakios_bb_test_qmux_peek_ctl_qsvc(const uint8_t *frame, uint32_t len)
 {
 	return bb_qmux_peek_ctl_qsvc(frame, len);
+}
+
+extern "C" void
+hakios_bb_test_recent_qmi_push(bb_recent_qmi_ring *ring, uint8_t dir, uint8_t svc,
+    uint8_t cid, uint8_t flags, uint16_t msg_id, uint16_t qmi_err)
+{
+	bb_recent_qmi_push(ring, dir, svc, cid, flags, msg_id, qmi_err);
+}
+
+extern "C" uint32_t
+hakios_bb_test_recent_qmi_snapshot(const bb_recent_qmi_ring *ring,
+    bb_recent_qmi_entry *out, uint32_t cap)
+{
+	return bb_recent_qmi_snapshot(ring, out, cap);
 }
 #else /* !HAKIOS_BB_HOST_LOGIC_ONLY */
 
@@ -331,6 +401,7 @@ struct hakios_bb_runtime {
 	uint32_t                      log_qmi_err;
 	uint32_t                      log_qmi_ms;
 	uint32_t                      log_drop;
+	bb_recent_qmi_ring            recent_qmi;
 
 	/* Owned service pointers (retained on publish) */
 	AppleBaseband                *svc_bb;
@@ -793,6 +864,19 @@ bb_host_write_dispatch(uint32_t ch_idx, const uint8_t *data, uint32_t len, bb_wr
 		    data, len,
 		    stage->host[0], stage->host[1], HAKIOS_BB_FRAME_MAX,
 		    stage->modem, HAKIOS_BB_FRAME_MAX);
+		if ((r.action == HAKIOS_BB_ACT_TO_MODEM || r.action == HAKIOS_BB_ACT_TO_HOST) &&
+		    len >= 11U && data[4] != HAKIOS_BB_SVC_CTL) {
+			uint8_t rdir = (r.action == HAKIOS_BB_ACT_TO_MODEM) ? 0U : 2U;
+			uint16_t rmsg = (uint16_t)((uint16_t)data[9] | ((uint16_t)data[10] << 8));
+			uint16_t rerr = 0U;
+			if (rdir == 2U && r.host_count > 0U && r.host_len[0] >= 20U &&
+			    stage->host[0][13] == 0x02U && stage->host[0][14] == 0x04U &&
+			    stage->host[0][15] == 0x00U) {
+				rerr = (uint16_t)((uint16_t)stage->host[0][18] |
+				    ((uint16_t)stage->host[0][19] << 8));
+			}
+			bb_recent_qmi_push(&g_bb->recent_qmi, rdir, data[4], data[5], data[6], rmsg, rerr);
+		}
 		if (r.uim_prov_fired != 0U && g_bb->uim_prov_cb != nullptr) {
 			out->uim_cb = g_bb->uim_prov_cb;
 			out->uim_ctx = g_bb->uim_prov_ctx;
@@ -2474,6 +2558,12 @@ hakios_bb_bridge_qrtr_rx(uint32_t dst_port, uint32_t src_node, uint32_t /*src_po
 	struct hakios_bb_qmux_result r = hakios_bb_qmux_from_modem(&g_bb->qmux,
 	    dst_port, src_node, static_cast<const uint8_t *>(sdu), len,
 	    stage->host[0], stage->host[1], HAKIOS_BB_FRAME_MAX);
+	if (r.action == HAKIOS_BB_ACT_TO_HOST && len >= 5U) {
+		const uint8_t *sb = static_cast<const uint8_t *>(sdu);
+		uint16_t smsg = (uint16_t)((uint16_t)sb[3] | ((uint16_t)sb[4] << 8));
+		uint16_t serr = (r.evt_has_err != 0U) ? r.evt_qmi_err : 0U;
+		bb_recent_qmi_push(&g_bb->recent_qmi, 1U, r.service, r.cid, sb[0], smsg, serr);
+	}
 	IOLockUnlock(g_bb->lock);
 
 	uint8_t *hbufs[2] = { nullptr, nullptr };
@@ -2683,6 +2773,7 @@ hakios_bb_bridge_ssr_notify(void)
 	IOLockLock(g_bb->lock);
 	(void)hakios_bb_qmux_ssr_reset(&g_bb->qmux, sync_bufs, sync_lens);
 	g_bb->appender.pdp_blocked_mask = 0U;
+	memset(&g_bb->recent_qmi, 0, sizeof(g_bb->recent_qmi));
 	__atomic_store_n(&g_bb->log_qmi_err, 0U, __ATOMIC_RELAXED);
 	__atomic_store_n(&g_bb->log_qmi_ms, 0U, __ATOMIC_RELAXED);
 	__atomic_store_n(&g_bb->log_drop, 0U, __ATOMIC_RELAXED);
@@ -2822,6 +2913,61 @@ hakios_bb_bridge_pdp_is_blocked(uint32_t pdp_idx)
 	blocked = ((g_bb->appender.pdp_blocked_mask & (1U << pdp_idx)) != 0U);
 	IOLockUnlock(g_bb->lock);
 	return blocked;
+}
+
+extern "C" bool
+hakios_bb_bridge_want_online_after_ssr(void)
+{
+	if (g_bb == nullptr || g_bb->lock == nullptr) {
+		return false;
+	}
+	bool want = false;
+	IOLockLock(g_bb->lock);
+	want = hakios_bb_qmux_want_online_after_ssr(&g_bb->qmux);
+	IOLockUnlock(g_bb->lock);
+	return want;
+}
+
+extern "C" void
+hakios_bb_bridge_dump_recent_qmi(const char *tag)
+{
+	if (g_bb == nullptr || g_bb->lock == nullptr) {
+		return;
+	}
+	bb_recent_qmi_entry snap[HAKIOS_BB_RECENT_QMI_CAP];
+	uint32_t n = 0U;
+
+	IOLockLock(g_bb->lock);
+	n = bb_recent_qmi_snapshot(&g_bb->recent_qmi, snap, HAKIOS_BB_RECENT_QMI_CAP);
+	IOLockUnlock(g_bb->lock);
+
+	const char *lbl = (tag != nullptr) ? tag : "dump";
+	if (n == 0U) {
+		IOLog("HakiosBaseband: recent_qmi[%s]: empty\n", lbl);
+		return;
+	}
+	for (uint32_t base = 0U; base < n; base += 4U) {
+		char line[256];
+		size_t pos = 0U;
+		uint32_t end = (base + 4U < n) ? (base + 4U) : n;
+		for (uint32_t i = base; i < end && pos + 2U < sizeof(line); i++) {
+			const char *d = (snap[i].dir == 0U) ? "TX" : ((snap[i].dir == 1U) ? "RX" : "LO");
+			int w = snprintf(line + pos, sizeof(line) - pos,
+			    "%s%s(%02x:c%u f%u m%04x e%x)",
+			    (i > base) ? " " : "", d,
+			    (unsigned)snap[i].svc, (unsigned)snap[i].cid,
+			    (unsigned)snap[i].flags, (unsigned)snap[i].msg_id,
+			    (unsigned)snap[i].qmi_err);
+			if (w <= 0) {
+				break;
+			}
+			size_t uw = (size_t)w;
+			pos += (uw < sizeof(line) - pos) ? uw : (sizeof(line) - pos - 1U);
+		}
+		line[pos] = '\0';
+		IOLog("HakiosBaseband: recent_qmi[%s] %u..%u/%u: %s\n",
+		    lbl, (unsigned)(base + 1U), (unsigned)end, (unsigned)n, line);
+	}
 }
 
 extern "C" {

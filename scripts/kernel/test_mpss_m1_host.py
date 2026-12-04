@@ -1256,13 +1256,23 @@ test_ssreq_servreg_dms(void)
 	uint32_t st = 99U; memcpy(&st, v, 4U);
 	assert(st == QMI_SSREQ_STATUS_NOT_SERVED);
 
-	/* SSREQ 0x22 (PERIPHERAL_RESTART) -> RESP ok + IND SERVED (0) + periph_restart_req */
+	/* SSREQ 0x22 (PERIPHERAL_RESTART) -> RESP ok + IND SERVED (0) + periph_restart_req + src/tlv/hex log */
 	cap.cnt = 0U;
 	mpss_m1_ssreq_handle_req(&ss, 0U, 300U, 2U, QMI_SSREQ_PERIPHERAL_RESTART, req, rp);
 	assert(cap.cnt == 2U && ss.periph_restart_req && ss.periph_restart_cnt == 1U);
 	assert(m1_tlv_find(cap.pkt[1] + 7U, cap.len[1] - 7U, 0x01U, &v, &vl) && vl == 4U);
 	memcpy(&st, v, 4U);
 	assert(st == QMI_SSREQ_STATUS_SERVED);
+	{
+		struct tftp_test_env *ss_log_env = (struct tftp_test_env *)calloc(1U, sizeof(*ss_log_env));
+		assert(ss_log_env != NULL);
+		struct mpss_m1_ssreq ss_dbg;
+		mpss_m1_ssreq_init(&ss_dbg, NULL, env_log, ss_log_env);
+		mpss_m1_ssreq_handle_req(&ss_dbg, 0U, 300U, 3U, QMI_SSREQ_PERIPHERAL_RESTART, req, rp);
+		assert(ss_log_env->log_cnt == 1U);
+		assert(strstr(ss_log_env->last_log, "src=0:300 cid=7 reason=0x0 has_res=0 tlv=7 hex=01040007000000") != NULL);
+		free(ss_log_env);
+	}
 
 	/* SERVREG_NOTIF register (0x20) + RESP + STATE_UPDATED_IND (0x22) -> auto SET_ACK (0x23) */
 	struct mpss_m1_servreg sr;

@@ -1541,6 +1541,7 @@ hakios_bb_qmux_ssr_reset(struct hakios_bb_qmux *q,
 	memset(q->uim_pending_slot, 0, sizeof(q->uim_pending_slot));
 	q->uim_pending_head = 0U;
 	q->act_registered = 0U;
+	/* Intentionally preserve last_dms_op_mode / dms_op_mode_valid across SSR for DMS ONLINE recovery. */
 	if (sync_bufs != NULL && sync_lens != NULL) {
 		for (uint32_t ch = 0U; ch < HAKIOS_BB_QMUX_CHANNELS; ch++) {
 			sync_lens[ch] = hakios_bb_qmux_build_ctl_sync_ind(sync_bufs[ch], 32U);
@@ -1550,6 +1551,12 @@ hakios_bb_qmux_ssr_reset(struct hakios_bb_qmux *q,
 		}
 	}
 	return emitted;
+}
+
+bool
+hakios_bb_qmux_want_online_after_ssr(const struct hakios_bb_qmux *q)
+{
+	return q != NULL && q->dms_op_mode_valid != 0U && q->last_dms_op_mode == 0U;
 }
 
 uint32_t
@@ -2477,6 +2484,8 @@ hakios_bb_qmux_from_host(struct hakios_bb_qmux *q,
 		uim_note_read_transparent(q, cid, txn, tlvs, tlv_len);
 	}
 	/* Track DMS SetOperatingMode (0x002e, or legacy 0x002d with TLV 0x01) milestone (numeric mode only, zero PII) */
+	bool has_dms_op = false;
+	uint8_t dms_op_val = 0U;
 	if (service == HAKIOS_BB_SVC_DMS && (msg_id == 0x002EU || msg_id == 0x002DU)) {
 		uint16_t ovl = 0U;
 		const uint8_t *ov = qmi_tlv_find(tlvs, tlv_len, 0x01U, &ovl);
@@ -2484,7 +2493,13 @@ hakios_bb_qmux_from_host(struct hakios_bb_qmux *q,
 			q->dms_002d_tx++;
 			r.evt_ms_kind = HAKIOS_BB_MS_DMS_SET_OP_MODE;
 			r.evt_msg_id = msg_id;
-			r.evt_ms_a = (ov != NULL && ovl >= 1U) ? ov[0] : 0xFFU;
+			if (ov != NULL && ovl >= 1U) {
+				has_dms_op = true;
+				dms_op_val = ov[0];
+				r.evt_ms_a = ov[0];
+			} else {
+				r.evt_ms_a = 0xFFU;
+			}
 		}
 	}
 
@@ -2493,6 +2508,10 @@ hakios_bb_qmux_from_host(struct hakios_bb_qmux *q,
 	if (clean_len == 0U) {
 		q->dropped++;
 		return r;
+	}
+	if (has_dms_op) {
+		q->last_dms_op_mode = dms_op_val;
+		q->dms_op_mode_valid = 1U;
 	}
 	/* Track WDS BindMuxDataPort (0x00a2), SetClientIpFamilyPref (0x004d), Start/Stop Net, 0x00c7->0x0028 */
 	if (service == HAKIOS_BB_SVC_WDS) {

@@ -5721,7 +5721,9 @@ mpss_m1_ssreq_handle_req(struct mpss_m1_ssreq *s, uint32_t src_node, uint32_t sr
 	uint16_t vl = 0U;
 	uint32_t ss_cid = 0U, res_code = 0U;
 	uint32_t ind_status = QMI_SSREQ_STATUS_NOT_SERVED;
-	char lbuf[160];
+	bool has_res_tlv = false;
+	char hexbuf[52];
+	char lbuf[256];
 
 	s->rx_cnt++;
 	if (m1_tlv_find(tlvs, tlv_len, 0x01U, &v, &vl) && vl >= 4U) {
@@ -5729,25 +5731,40 @@ mpss_m1_ssreq_handle_req(struct mpss_m1_ssreq *s, uint32_t src_node, uint32_t sr
 	}
 	if (m1_tlv_find(tlvs, tlv_len, 0x10U, &v, &vl) && vl >= 4U) {
 		memcpy(&res_code, v, 4U);
+		has_res_tlv = true;
 	}
 	s->last_client_id = ss_cid;
 	s->last_reason = res_code;
+
+	/* Bounded zero-PII hex dump of small numeric SSREQ TLVs (<=24 B) */
+	{
+		static const char k_hex[] = "0123456789abcdef";
+		uint32_t hlim = (tlvs != NULL) ? ((tlv_len < 24U) ? tlv_len : 24U) : 0U;
+		uint32_t hpos = 0U;
+		for (uint32_t hi = 0U; hi < hlim && hpos + 2U < (uint32_t)sizeof(hexbuf); hi++) {
+			hexbuf[hpos++] = k_hex[tlvs[hi] >> 4];
+			hexbuf[hpos++] = k_hex[tlvs[hi] & 0x0FU];
+		}
+		hexbuf[hpos] = '\0';
+	}
 
 	if (msg_id == QMI_SSREQ_SYSTEM_SHUTDOWN || msg_id == QMI_SSREQ_SYSTEM_RESTART) {
 		s->sys_denied_cnt++;
 		ind_status = QMI_SSREQ_STATUS_NOT_SERVED;
 		snprintf(lbuf, sizeof(lbuf),
-		    "mpss-m1:   ssreq %s (cid=%u reason=0x%x) -> NOT_SERVED (host reboot refused)\n",
+		    "mpss-m1:   ssreq %s (src=%u:%u cid=%u reason=0x%x has_res=%u tlv=%u hex=%s) -> NOT_SERVED (host reboot refused)\n",
 		    msg_id == QMI_SSREQ_SYSTEM_SHUTDOWN ? "SYSTEM_SHUTDOWN" : "SYSTEM_RESTART",
-		    ss_cid, res_code);
+		    src_node, src_port, ss_cid, res_code, has_res_tlv ? 1U : 0U, tlv_len,
+		    hexbuf[0] != '\0' ? hexbuf : "-");
 		m1_log_line(s->log, s->ctx, lbuf);
 	} else if (msg_id == QMI_SSREQ_PERIPHERAL_RESTART) {
 		s->periph_restart_cnt++;
 		s->periph_restart_req = true;
 		ind_status = QMI_SSREQ_STATUS_SERVED;
 		snprintf(lbuf, sizeof(lbuf),
-		    "mpss-m1:   ssreq PERIPHERAL_RESTART (cid=%u reason=0x%x) -> SERVED (queuing bounded SSR)\n",
-		    ss_cid, res_code);
+		    "mpss-m1:   ssreq PERIPHERAL_RESTART (src=%u:%u cid=%u reason=0x%x has_res=%u tlv=%u hex=%s) -> SERVED (queuing bounded SSR)\n",
+		    src_node, src_port, ss_cid, res_code, has_res_tlv ? 1U : 0U, tlv_len,
+		    hexbuf[0] != '\0' ? hexbuf : "-");
 		m1_log_line(s->log, s->ctx, lbuf);
 	} else {
 		(void)m1_tlv_put_result(out, sizeof(out), &pos, 1U, 1U);
@@ -7252,6 +7269,43 @@ mpss_bb_ready_eval(struct mpss_bb_ready_gate *gate, bool bb_bridge_active,
 	return false;
 }
 
+#define MPSS_BB_SSR_ONLINE_TMO_MS      1000ULL
+
+enum mpss_bb_ssr_online_action {
+	MPSS_SSR_ONLINE_SKIP = 0,
+	MPSS_SSR_ONLINE_SEND,
+	MPSS_SSR_ONLINE_WAIT,
+	MPSS_SSR_ONLINE_TIMEOUT,
+};
+
+/*
+ * Pure-logic gate for SSR boot #1+ DMS=5 -> DMS=0 (ONLINE) auto-recovery when bb=1:
+ *   - Strictly disabled on boot #0 (ssr_restarts == 0), !efs_ready, or !want_online
+ *     (preserves Airplane Mode / LPM if CommCenter last commanded DMS != 0).
+ *   - Fires one-shot once core QMI (+ IPA/DPM if bb_ipa=1) are online, before modem_ready=1.
+ *   - Bounded 1000 ms timeout guarantees modem_ready=1 can never deadlock.
+ */
+static enum mpss_bb_ssr_online_action
+mpss_bb_ssr_dms_online_eval(bool bb_bridge_active, uint32_t ssr_restarts,
+    bool dms_found, bool core_ok, bool ipa_enabled, bool ipa_dpm_ok,
+    bool efs_ready, bool want_online, bool sent, bool done,
+    uint64_t sent_ms, uint64_t now)
+{
+	if (!bb_bridge_active || ssr_restarts == 0U || !efs_ready || !want_online || done) {
+		return MPSS_SSR_ONLINE_SKIP;
+	}
+	if (!sent) {
+		if (dms_found && core_ok && (!ipa_enabled || ipa_dpm_ok)) {
+			return MPSS_SSR_ONLINE_SEND;
+		}
+		return MPSS_SSR_ONLINE_SKIP;
+	}
+	if (now >= sent_ms && (now - sent_ms) >= MPSS_BB_SSR_ONLINE_TMO_MS) {
+		return MPSS_SSR_ONLINE_TIMEOUT;
+	}
+	return MPSS_SSR_ONLINE_WAIT;
+}
+
 enum mpss_ipa_smoke_state {
 	MPSS_SMOKE_IDLE = 0,
 	MPSS_SMOKE_WAIT_IPA,
@@ -8173,6 +8227,9 @@ struct mpss_m1_ctx {
 	struct mpss_ipa_smoke_info smoke;
 	struct mpss_m4_wda_fmt   smoke_wda_get_fmt;
 	struct mpss_bb_ready_gate bb_ready_gate;
+	bool                     bb_ssr_online_sent;
+	bool                     bb_ssr_online_done;
+	uint64_t                 bb_ssr_online_sent_ms;
 	uint64_t                 smoke_state_ms;
 	uint64_t                 smoke_net_poll_ms;
 	uint16_t                 smoke_txn;
@@ -9029,6 +9086,11 @@ mpss_m1_handle_dms_resp(struct mpss_m1_ctx *ctx, uint16_t txn, uint16_t msg_id,
 			ctx->m2_dms_lpm_resp_rx = true;
 			say("mpss-m2:   DMS SET_OPERATING_MODE(LPM pre-shutdown) resp: res=%u err=%u\n",
 			    res, err);
+		} else if (txn == 0x2204U) {
+			ctx->bb_ssr_online_done = true;
+			say("mpss-m1:   SSR DMS ONLINE restore resp: res=%u err=%u\n", res, err);
+			qmi_send_empty_req(&ctx->gl, QRTR_LOCAL_PORT_DMS, q->dms_node, q->dms_port,
+			    0x2205U, QMI_DMS_GET_OP_MODE);
 		}
 		return;
 	}
@@ -10617,6 +10679,9 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 		ctx->wds_found = false;
 		memset(&ctx->smoke_wda_get_fmt, 0, sizeof(ctx->smoke_wda_get_fmt));
 		memset(&ctx->bb_ready_gate, 0, sizeof(ctx->bb_ready_gate));
+		ctx->bb_ssr_online_sent = false;
+		ctx->bb_ssr_online_done = false;
+		ctx->bb_ssr_online_sent_ms = 0ULL;
 		ctx->ipa_smp2p_in_seen = false;
 		ctx->ipa_smp2p_in_val = 0U;
 		ctx->ipa_smp2p_ready_fired = false;
@@ -11028,7 +11093,46 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 					    ctx->wds_found && ctx->wda_found;
 					bool min_ok = qmip->dms_found && qmip->uim_found;
 					bool ipa_dpm_ok = mpss_m4_ipa_is_data_ready(ctx) && ctx->dpm_opened;
-					if (mpss_bb_ready_eval(&ctx->bb_ready_gate, true, core_ok, min_ok,
+					bool ssr_online_hold = false;
+
+					if (ssr_restarts > 0U) {
+						bool efs_ok = ctx->efs_ready && hakios_bb_efs_ready();
+						bool want_online = hakios_bb_bridge_want_online_after_ssr();
+						enum mpss_bb_ssr_online_action sact = mpss_bb_ssr_dms_online_eval(
+						    true, ssr_restarts, qmip->dms_found, core_ok,
+						    ctx->ipa_enabled, ipa_dpm_ok, efs_ok, want_online,
+						    ctx->bb_ssr_online_sent, ctx->bb_ssr_online_done,
+						    ctx->bb_ssr_online_sent_ms, now);
+						if (sact == MPSS_SSR_ONLINE_SEND) {
+							uint8_t opkt[16];
+							uint32_t olen = 0U;
+							ctx->bb_ssr_online_sent = true;
+							ctx->bb_ssr_online_sent_ms = now;
+							if (mpss_m2_dms_encode_set_op_mode(QMI_DMS_OP_ONLINE,
+							    opkt, (uint32_t)sizeof(opkt), &olen)) {
+								int orc = m1_send_qmi(m1_cb_qmi_tx, ctx,
+								    QRTR_LOCAL_PORT_DMS, qmip->dms_node, qmip->dms_port,
+								    QMI_FLAG_REQ, 0x2204U, QMI_DMS_SET_OP_MODE,
+								    opkt, olen);
+								say("mpss-m1:   SSR boot #%u DMS SET_OP_MODE(ONLINE) restore sent (efs_ram=1, rc=%d)\n",
+								    attempt, orc);
+								if (orc == 0) {
+									ssr_online_hold = true;
+								} else {
+									ctx->bb_ssr_online_done = true;
+								}
+							} else {
+								ctx->bb_ssr_online_done = true;
+							}
+						} else if (sact == MPSS_SSR_ONLINE_WAIT) {
+							ssr_online_hold = true;
+						} else if (sact == MPSS_SSR_ONLINE_TIMEOUT) {
+							ctx->bb_ssr_online_done = true;
+							say("mpss-m1:   SSR boot #%u DMS ONLINE restore timeout (>=%llu ms) -> releasing modem_ready=1\n",
+							    attempt, (unsigned long long)MPSS_BB_SSR_ONLINE_TMO_MS);
+						}
+					}
+					if (!ssr_online_hold && mpss_bb_ready_eval(&ctx->bb_ready_gate, true, core_ok, min_ok,
 					    ctx->ipa_enabled, ipa_dpm_ok, t_sess, now)) {
 						hakios_bb_bridge_set_modem_ready(true);
 						say("mpss-m1:   M3 baseband bridge -> modem_ready=1 (+%llu ms, dms=%u nas=%u uim=%u wds=%u wda=%u dpm=%u ipa_rdy=%u)\n",
@@ -11131,6 +11235,9 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 				/* SSREQ peripheral restart request -> graceful SSCTL + SSR recovery (NOT a crash!) */
 				if (ctx->ssreq.periph_restart_req) {
 					say("mpss-m1:   honoring SSREQ PERIPHERAL_RESTART -> graceful SSCTL + SSR teardown\n");
+					if (ctx->bb_bridge_active) {
+						hakios_bb_bridge_dump_recent_qmi("ssreq");
+					}
 					ssreq_restart = true;
 					break;
 				}
@@ -11156,6 +11263,9 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 								say("mpss-m1:   MPSS FATAL during resident run (+%llu ms): \"%s\"\n",
 								    (unsigned long long)(now - t_sess),
 								    crash_buf[0] ? crash_buf : "(empty)");
+								if (ctx->bb_bridge_active) {
+									hakios_bb_bridge_dump_recent_qmi("fatal");
+								}
 								if (ctx->ipa_hw_started) {
 									hakios_ipa_dump_fault_regs("resident_fatal");
 								}
@@ -11339,6 +11449,9 @@ attempt_teardown:
 			hakios_bb_bridge_set_modem_ready(false);
 		}
 		memset(&ctx->bb_ready_gate, 0, sizeof(ctx->bb_ready_gate));
+		ctx->bb_ssr_online_sent = false;
+		ctx->bb_ssr_online_done = false;
+		ctx->bb_ssr_online_sent_ms = 0ULL;
 		if (ctx->ipa_hw_started) {
 			m1_ipa_clear_pdp_state(ctx);
 			ctx->ipa_mpss_found = false;
