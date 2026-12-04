@@ -923,6 +923,7 @@ struct AudioServerPlugInDriverInterface {
 extern AudioServerPlugInDriverRef redwood_audio_test_driver(void);
 extern void redwood_audio_test_reset(void);
 extern void redwood_audio_test_poll_bt(void);
+extern void redwood_audio_test_set_kernel_aec(uint32_t enable);
 extern uint32_t redwood_audio_test_get_route(void);
 extern uint32_t redwood_audio_test_ramp_gain(void);
 extern double redwood_audio_test_pll_step(double *int_ppm, int64_t fill_frames, int64_t target_keep);
@@ -950,6 +951,8 @@ enum {
 	OBJ_SPEAKER_VOL,
 	OBJ_CODEC_SRC,
 	OBJ_SPEAKER_SRC,
+	OBJ_RECEIVER, OBJ_RECEIVER_OUT, OBJ_RECEIVER_IN,
+	OBJ_RECEIVER_VOL,
 };
 
 #define FD_BASE 100
@@ -1243,10 +1246,10 @@ main(void)
 	assert((*drv)->SetPropertyData(drv, OBJ_CODEC_SRC, 0, &csrc, 0, NULL, sizeof(imic), &imic) == 0);
 	assert(g_kernel_mic_cfg.channels == 1u);
 
-	/* 4. M7 full-duplex latency + earpiece route + ioctl/sysctl fallback */
+	/* 4. M7 full-duplex latency + earpiece route + ioctl/sysctl fallback (Plan C: kernel AEC default OFF) */
 	assert((*drv)->StartIO(drv, OBJ_SPEAKER, 1) == 0);
 	assert((*drv)->StartIO(drv, OBJ_CODEC, 1) == 0);
-	assert(g_kernel_voice_mode == 1u && g_kernel_voice_sysctl_calls == 1u && g_kernel_mic_cfg.aec_enable == 1u);
+	assert(g_kernel_voice_mode == 1u && g_kernel_voice_sysctl_calls == 1u && g_kernel_mic_cfg.aec_enable == 0u);
 	UInt32 out_lat = get_u32(drv, OBJ_SPEAKER, 'ltnc', 'outp') + get_u32(drv, OBJ_SPEAKER_OUT, 'ltnc', 'glob');
 	UInt32 in_lat = get_u32(drv, OBJ_CODEC, 'ltnc', 'inpt') + get_u32(drv, OBJ_CODEC_IN, 'ltnc', 'glob');
 	assert(out_lat == 1920u && in_lat == 960u);
@@ -1379,9 +1382,12 @@ main(void)
 		double tneg = redwood_audio_test_pll_step(&ippm, 1920 - 2000, 1920);
 		assert(tneg == -100.0 && ippm < 0.0 && ippm >= -100.0);
 
-		/* Full-duplex local call enables AEC, switching to BT_HFP suppresses local speaker AEC */
+		/* Plan C (P1-1): Full-duplex local call keeps kernel 64-tap AEC OFF by default (VPIO owns AEC);
+		 * opt-in enables kernel AEC on local voice routes and still suppresses it on external BT_HFP. */
 		assert((*drv)->StartIO(drv, OBJ_SPEAKER, 1) == 0);
 		assert((*drv)->StartIO(drv, OBJ_CODEC, 1) == 0);
+		assert(g_kernel_mic_cfg.aec_enable == 0u);
+		redwood_audio_test_set_kernel_aec(1u);
 		assert(g_kernel_mic_cfg.aec_enable == 1u);
 		snprintf(g_mock_bt_audio_link, sizeof(g_mock_bt_audio_link),
 		    "srv=1 acl=1 sco=1 iso=0 a2dp=0 a2dp_codec=0 hfp_codec=2 hint=3 acl_tx=5 sco_tx=5 a2dp_tx=0");
@@ -1390,6 +1396,8 @@ main(void)
 		g_mock_bt_audio_link[0] = '\0';
 		redwood_audio_test_poll_bt();
 		assert(g_kernel_route == 0u && g_kernel_mic_cfg.aec_enable == 1u);
+		redwood_audio_test_set_kernel_aec(0u);
+		assert(g_kernel_mic_cfg.aec_enable == 0u);
 		assert((*drv)->StopIO(drv, OBJ_CODEC, 1) == 0);
 		assert((*drv)->StopIO(drv, OBJ_SPEAKER, 1) == 0);
 
@@ -1397,7 +1405,106 @@ main(void)
 		AudioObjectPropertyAddress sr_addr = { 'nsrt', 'glob', 0 };
 		Float64 bad_sr = 16000.0;
 		assert((*drv)->SetPropertyData(drv, OBJ_SPEAKER, 0, &sr_addr, 0, NULL, sizeof(bad_sr), &bad_sr) == '!dat');
-		printf("  [PASS] A/V sync 480u (50ms) lock, +-100ppm PI PLL, BT-HFP AEC gate & rate rejection verified\n");
+		printf("  [PASS] A/V sync 480u (50ms) lock, +-100ppm PI PLL, Plan C opt-in AEC gate & rate rejection verified\n");
+	}
+
+	/* 8. Plan B (P0-2): Dedicated VirtualAudio "Receiver" HAL device (Built-In Receiver safety,
+	 *    mutual exclusion with Speaker, slot-1 mono mirroring, VPIO ref loopback & BT HFP handoff) */
+	{
+		/* Plugin device list exposes 5 devices incl. OBJ_RECEIVER; TranslateUIDToDevice("Receiver") matches */
+		AudioObjectPropertyAddress dev_list_a = { 'dev#', 'glob', 0 };
+		UInt32 devs[8] = { 0 }, sz = 0;
+		assert((*drv)->GetPropertyData(drv, OBJ_PLUGIN, 0, &dev_list_a, 0, NULL, sizeof(devs), &sz, devs) == 0);
+		assert(sz == 5u * sizeof(UInt32) && devs[4] == OBJ_RECEIVER);
+
+		CFStringRef rcv_uid = CFSTR("Receiver");
+		AudioObjectPropertyAddress uid_a = { 'uidd', 'glob', 0 };
+		AudioObjectID resolved = 0;
+		assert((*drv)->GetPropertyData(drv, OBJ_PLUGIN, 0, &uid_a, sizeof(rcv_uid), &rcv_uid, sizeof(resolved), &sz, &resolved) == 0);
+		assert(resolved == OBJ_RECEIVER);
+
+		/* Only Speaker may be default device; Receiver is explicit call-route only, supports 'pvpr'=1,
+		 * exposes OBJ_RECEIVER_VOL, and MUST NOT advertise ('mute','outp',4) so Device_Receiver_Aspen
+		 * takes the Built-In Receiver port creation branch cleanly. */
+		assert(get_u32(drv, OBJ_SPEAKER,  'dflt', 'glob') == 1u);
+		assert(get_u32(drv, OBJ_RECEIVER, 'dflt', 'glob') == 0u);
+		assert(get_u32(drv, OBJ_RECEIVER, 'sflt', 'glob') == 0u);
+		assert(get_u32(drv, OBJ_RECEIVER, 'pvpr', 'glob') == 1u);
+		assert(get_u32(drv, OBJ_RECEIVER_VOL, 'stdv', 'glob') == OBJ_RECEIVER);
+		{
+			AudioObjectPropertyAddress mute4 = { 'mute', 'outp', 4 };
+			assert(!(*drv)->HasProperty(drv, OBJ_RECEIVER, 0, &mute4));
+		}
+		UInt32 rcv_lat = get_u32(drv, OBJ_RECEIVER, 'ltnc', 'outp') + get_u32(drv, OBJ_RECEIVER_OUT, 'ltnc', 'glob');
+		assert(rcv_lat == 1920u); /* 40 ms low-latency call output */
+
+		/* Receiver volume control updates shared kernel attenuation cleanly */
+		AudioObjectPropertyAddress vol_a = { 'lcsv', 'glob', 0 };
+		Float32 v_half = 0.5f, v_full = 1.0f, v_read = 0.0f;
+		assert((*drv)->SetPropertyData(drv, OBJ_RECEIVER_VOL, 0, &vol_a, 0, NULL, sizeof(v_half), &v_half) == 0);
+		assert((*drv)->GetPropertyData(drv, OBJ_RECEIVER_VOL, 0, &vol_a, 0, NULL, sizeof(v_read), &sz, &v_read) == 0);
+		assert(fabsf(v_read - 0.5f) < 1e-4f);
+		assert((*drv)->SetPropertyData(drv, OBJ_RECEIVER_VOL, 0, &vol_a, 0, NULL, sizeof(v_full), &v_full) == 0);
+
+		/* Receiver Tap Stream Input (OBJ_RECEIVER_IN) returns aligned VPIO reference loopback */
+		{
+			int16_t rbuf[128 * 2];
+			memset(rbuf, 0, sizeof(rbuf));
+			assert((*drv)->DoIOOperation(drv, OBJ_RECEIVER, OBJ_RECEIVER_IN, 1, 'read', 128, NULL, rbuf, NULL) == 0);
+			for (int i = 0; i < 128; i++) {
+				int16_t exp = (i & 1) ? -4444 : 3333;
+				assert(rbuf[i * 2] == exp && rbuf[i * 2 + 1] == exp);
+			}
+		}
+
+		/* Start Receiver + Codec: auto-switches to VOICE_EARPIECE (2) + ROUTE_RECEIVER (1), kernel AEC stays OFF (0) */
+		g_audio_out_frames = 0;
+		g_capture_audio_writes = true;
+		assert((*drv)->StartIO(drv, OBJ_RECEIVER, 1) == 0);
+		assert((*drv)->StartIO(drv, OBJ_CODEC, 1) == 0);
+		assert(g_kernel_voice_mode == 2u && g_kernel_route == 1u && g_kernel_mic_cfg.aec_enable == 0u);
+
+		/* L-only voice PCM [16000, 0] MUST be mono-mirrored to [16000, 16000] so top amp 0x34 (slot 1) plays cleanly */
+		int16_t l_only[480 * 2], spk_bad[480 * 2];
+		for (int i = 0; i < 480; i++) {
+			l_only[2 * i] = 16000;
+			l_only[2 * i + 1] = 0;
+			spk_bad[2 * i] = -30000;
+			spk_bad[2 * i + 1] = -30000;
+		}
+		assert((*drv)->DoIOOperation(drv, OBJ_RECEIVER, OBJ_RECEIVER_OUT, 1, 'rite', 480, NULL, l_only, NULL) == 0);
+		assert(redwood_audio_test_ramp_gain() == 32768u);
+		assert((*drv)->DoIOOperation(drv, OBJ_RECEIVER, OBJ_RECEIVER_OUT, 1, 'rite', 480, NULL, l_only, NULL) == 0);
+		assert(g_audio_out_frames == 960u);
+		assert(g_audio_out_cap[(480u + 16u) * 2u] == 16000 && g_audio_out_cap[(480u + 16u) * 2u + 1u] == 16000);
+
+		/* Mutual exclusion: overlapping StartIO(Speaker) + WriteMix while Receiver is active MUST be dropped
+		 * and MUST NOT flip kernel route out of safe RECEIVER profile=10 */
+		assert((*drv)->StartIO(drv, OBJ_SPEAKER, 1) == 0);
+		assert(g_kernel_voice_mode == 2u && g_kernel_route == 1u);
+		assert((*drv)->DoIOOperation(drv, OBJ_SPEAKER, OBJ_SPEAKER_OUT, 1, 'rite', 480, NULL, spk_bad, NULL) == 0);
+		assert(g_audio_out_frames == 960u); /* dropped cleanly! */
+
+		/* BT HFP takeover during Receiver call overrides route to BT_HFP (3), then restores RECEIVER (1) */
+		snprintf(g_mock_bt_audio_link, sizeof(g_mock_bt_audio_link),
+		    "srv=1 acl=1 sco=1 iso=0 a2dp=0 a2dp_codec=0 hfp_codec=2 hint=3 acl_tx=9 sco_tx=9 a2dp_tx=0");
+		redwood_audio_test_poll_bt();
+		assert(g_kernel_route == 3u && redwood_audio_test_get_route() == 3u);
+		g_mock_bt_audio_link[0] = '\0';
+		redwood_audio_test_poll_bt();
+		assert(g_kernel_route == 1u && redwood_audio_test_get_route() == 1u);
+
+		/* Handoff to speakerphone: StopIO(Receiver) while Speaker+Codec running switches smoothly to VOICE_SPEAKER (1) + SPEAKER (0) */
+		assert((*drv)->StopIO(drv, OBJ_RECEIVER, 1) == 0);
+		assert(g_kernel_voice_mode == 1u && g_kernel_route == 0u);
+		assert((*drv)->DoIOOperation(drv, OBJ_SPEAKER, OBJ_SPEAKER_OUT, 1, 'rite', 480, NULL, spk_bad, NULL) == 0);
+		assert(g_audio_out_frames == 1440u && redwood_audio_test_ramp_gain() == 32768u);
+
+		g_capture_audio_writes = false;
+		assert((*drv)->StopIO(drv, OBJ_CODEC, 1) == 0);
+		assert((*drv)->StopIO(drv, OBJ_SPEAKER, 1) == 0);
+		assert(g_kernel_voice_mode == 0u && g_kernel_route == 0u);
+		printf("  [PASS] Plan B dedicated Receiver HAL device: UID/mute4/dflt=0/slot1-mirror/mutex/BT-HFP/speakerphone handoff verified\n");
 	}
 
 	redwood_audio_test_reset();
@@ -1471,7 +1578,7 @@ def check_static_invariants() -> None:
     ):
         assert tok in aud, f"missing {tok} in redwood_audio.c"
 
-    # CoreAudio HAL invariants (strictly lock LATENCY_MIC_STR_NORMAL = 480u + mic_fd_ioctl PLL!)
+    # CoreAudio HAL invariants (strictly lock LATENCY_MIC_STR_NORMAL = 480u + mic_fd_ioctl PLL + Plan B/C!)
     assert "#define TIMESTAMP_PERIOD        1920" in plg
     assert "#define LATENCY_MIC_STR_NORMAL  480u" in plg
     assert "REDWOOD_MIC_GET_CLOCK" in dau and "REDWOOD_MIC_GET_CLOCK" in plg
@@ -1479,6 +1586,9 @@ def check_static_invariants() -> None:
     assert "MIC_SOURCE_STEREO       'ster'" in plg
     assert "REDWOOD_AUDIO_READ_REF" in plg
     assert "mic_drain_cond" in plg and "mic_active_readers" in plg
+    assert 'CFSTR("Receiver")' in plg and "OBJECT_RECEIVER_VOLUME" in plg
+    assert "receiver_io_active" in plg and "kernel_aec_opt_in" in plg
+    assert "WORD(d->object == OBJECT_SPEAKER);" in plg
 
     # BT kernel hook patch completeness (root cause of idle state if omitted during kernel build)
     for tok in ("redwood_bt_init()", "redwood_bt_stop()", "redwood_bt_quiesce()", "bsd/dev/redwood_bt.c\tstandard"):
@@ -1720,6 +1830,12 @@ def run_ios_arm64e_userland_compile() -> None:
         Path("/opt/unixnu-linux/CommandLineTools/usr/bin/xnu-clang"),
     ]
     xnu_clang = next((p for p in xnu_clang_candidates if p is not None and p.is_file()), None)
+    codesign_candidates = [
+        Path(shutil.which("codesign")) if shutil.which("codesign") else None,
+        Path("/opt/unixnu-linux/CommandLineTools/usr/bin/codesign"),
+        XNU_BASE / "host-bin/codesign",
+    ]
+    codesign_bin = next((p for p in codesign_candidates if p is not None and p.is_file()), None)
     sdk_candidates = [
         XNU_BASE / "sdk/iPhoneOS.sdk",
         Path("/root/hakios-nx789j/sdk/iPhoneOS.sdk"),
@@ -1728,6 +1844,17 @@ def run_ios_arm64e_userland_compile() -> None:
     ios_sdk = next((p for p in sdk_candidates if p.is_dir()), None)
     assert xnu_clang is not None, "xnu-clang not found on build host"
     assert ios_sdk is not None, "iPhoneOS.sdk not found on build host"
+
+    def sign_and_verify(path: Path) -> str:
+        if codesign_bin is None:
+            return "no-codesign"
+        rs = subprocess.run([str(codesign_bin), "-f", "-s", "-", str(path)], capture_output=True, text=True)
+        if rs.returncode != 0:
+            raise RuntimeError(f"codesign -s - failed for {path.name}:\n{rs.stdout}\n{rs.stderr}")
+        rv = subprocess.run([str(codesign_bin), "-v", str(path)], capture_output=True, text=True)
+        if rv.returncode != 0:
+            raise RuntimeError(f"codesign -v failed for {path.name}:\n{rv.stdout}\n{rv.stderr}")
+        return "codesign -v PASS"
 
     with tempfile.TemporaryDirectory(prefix="p1_ios_usr_") as td:
         td_p = Path(td)
@@ -1744,8 +1871,9 @@ def run_ios_arm64e_userland_compile() -> None:
             raise RuntimeError(f"iOS arm64e audio_plugin.c build failed:\n{res.stdout}\n{res.stderr}")
         nsym = subprocess.run([llvm_nm, "-gU", str(bundle)], capture_output=True, text=True, check=True)
         assert "_RedwoodAudio_Create" in nsym.stdout, "missing _RedwoodAudio_Create export!"
+        cs_plg = sign_and_verify(bundle)
         digest = hashlib.sha256(bundle.read_bytes()).hexdigest()[:16]
-        print(f"  [PASS] iOS arm64e RedwoodAudio bundle: {bundle.stat().st_size} B, 0 err/warn, sha256={digest}..")
+        print(f"  [PASS] iOS arm64e RedwoodAudio bundle: {bundle.stat().st_size} B, 0 err/warn, {cs_plg}, sha256={digest}..")
 
         # 2. bluetool_nx789j executable
         bt_bin = td_p / "bluetool"
@@ -1757,8 +1885,9 @@ def run_ios_arm64e_userland_compile() -> None:
         res = subprocess.run(bt_cmd, capture_output=True, text=True)
         if res.returncode != 0:
             raise RuntimeError(f"iOS arm64e bluetool_nx789j.c build failed:\n{res.stdout}\n{res.stderr}")
+        cs_bt = sign_and_verify(bt_bin)
         digest_bt = hashlib.sha256(bt_bin.read_bytes()).hexdigest()[:16]
-        print(f"  [PASS] iOS arm64e bluetool binary: {bt_bin.stat().st_size} B, 0 err/warn, sha256={digest_bt}..")
+        print(f"  [PASS] iOS arm64e bluetool binary: {bt_bin.stat().st_size} B, 0 err/warn, {cs_bt}, sha256={digest_bt}..")
 
         # 3. btaudio_indoor_selftest executable (iOS arm64e + host ASan/UBSan unit check)
         st_bin = td_p / "btaudio_indoor_selftest"
@@ -1770,8 +1899,9 @@ def run_ios_arm64e_userland_compile() -> None:
         res = subprocess.run(st_cmd, capture_output=True, text=True)
         if res.returncode != 0:
             raise RuntimeError(f"iOS arm64e btaudio_indoor_selftest.c build failed:\n{res.stdout}\n{res.stderr}")
+        cs_st = sign_and_verify(st_bin)
         digest_st = hashlib.sha256(st_bin.read_bytes()).hexdigest()[:16]
-        print(f"  [PASS] iOS arm64e btaudio_indoor_selftest: {st_bin.stat().st_size} B, 0 err/warn, sha256={digest_st}..")
+        print(f"  [PASS] iOS arm64e btaudio_indoor_selftest: {st_bin.stat().st_size} B, 0 err/warn, {cs_st}, sha256={digest_st}..")
 
         cc = _find_clang()
         host_st = td_p / "btaudio_indoor_selftest_host"

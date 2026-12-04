@@ -14,7 +14,7 @@
  * through which everything in iOS is routed. It knows an iPhone's own devices by their names
  * (their UIDs) and makes a port of each: "Speaker" becomes the speaker port, the route an iPhone
  * with nothing plugged in plays through, with a volume, the volume display and the place in
- * Control Center that go with it. So this presents four devices under those names:
+ * Control Center that go with it. So this presents five devices under those names:
  *
  *   "Speaker"   a stereo output whose samples are written to /dev/redwood-audio, where the
  *               kernel takes them to whatever can play them (see sys/redwood_audio.h), and a
@@ -32,6 +32,12 @@
  *                 - 'tmic' (Top AMIC3, 1ch mono replicated across all 4 slots)
  *                 - 'ster' (Bottom+Top AMIC1+AMIC3, 2ch stereo interleaved mapped to [L, R, L, R])
  *               The kernel listens only while /dev/redwood-mic is open (held warm during DTX).
+ *   "Receiver"  dedicated earpiece device matched by VirtualAudio Device_Receiver_Aspen (Built-In
+ *               Receiver), mutually exclusive with "Speaker" on /dev/redwood-audio. StartIO auto-
+ *               switches kernel voice_mode=EARPIECE + route=RECEIVER (top AW88261 0x34 profile=10
+ *               RCV_MODE=1 -13.5 dB, bottom 0x35 OFF) and mono-mirrors audio to slot 1 so mono/L-only
+ *               voice streams always reach the top earpiece transducer, with aligned VPIO reference
+ *               loopback on OBJECT_RECEIVER_INPUT.
  *
  * CoreAudio's own null device ("Null_Device", described in the framework's Info.plist, playing
  * into nowhere) stays as it is: it is the only device the virtual audio device takes while it
@@ -58,6 +64,7 @@
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -266,7 +273,18 @@ enum {
 	OBJECT_SPEAKER_VOLUME,          /* the speaker output's volume control */
 	OBJECT_CODEC_SOURCE,            /* the codec input's data source control: Bottom/Top/Stereo mics */
 	OBJECT_SPEAKER_SOURCE,          /* the speaker output's data source control: Speaker ('spkr') / Receiver ('earp') */
-	OBJECT_LAST = OBJECT_SPEAKER_SOURCE
+	/* Dedicated VirtualAudio Receiver HAL device (UID "Receiver" -> Device_Receiver_Aspen -> Built-In Receiver) */
+	OBJECT_RECEIVER, OBJECT_RECEIVER_OUTPUT, OBJECT_RECEIVER_INPUT,
+	OBJECT_RECEIVER_VOLUME,         /* the receiver output's volume control (bounded by AW88261 profile=10 -13.5 dB) */
+	OBJECT_LAST = OBJECT_RECEIVER_VOLUME
+};
+
+enum {
+	DEV_IDX_SPEAKER  = 0,
+	DEV_IDX_HAWKING  = 1,
+	DEV_IDX_ACTUATOR = 2,
+	DEV_IDX_CODEC    = 3,
+	DEV_IDX_RECEIVER = 4,
 };
 
 #define VOLUME_RANGE_DB         48.0    /* from the loudest the kernel allows down to the quietest step above 0 */
@@ -304,8 +322,11 @@ static struct device devices[] = {
 	{ .object = OBJECT_HAWKING, .uid = CFSTR("Hawking"), .input = OBJECT_HAWKING_INPUT, .input_channels = 1 },
 	{ .object = OBJECT_ACTUATOR, .uid = CFSTR("Actuator"), .output = OBJECT_ACTUATOR_OUTPUT, .output_channels = 1 },
 	{ .object = OBJECT_CODEC, .uid = CFSTR("Codec"), .input = OBJECT_CODEC_INPUT, .input_channels = CODEC_INPUT_CHANNELS },
+	{ .object = OBJECT_RECEIVER, .uid = CFSTR("Receiver"), .output = OBJECT_RECEIVER_OUTPUT, .input = OBJECT_RECEIVER_INPUT,
+	  .output_channels = REDWOOD_AUDIO_CHANNELS, .input_channels = 2 },
 };
 #define DEVICES                 (sizeof(devices) / sizeof(devices[0]))
+_Static_assert(sizeof(devices) / sizeof(devices[0]) <= 8, "devices[] exceeds struct value.u.words[8]");
 
 #define TRANSPORT_BUILT_IN      'bltn'
 /*
@@ -354,6 +375,14 @@ static uint32_t codec_hw_channels = 1u;                 /* 1 = mono, 2 = stereo 
 static uint32_t voice_mode = REDWOOD_AUDIO_VOICE_NORMAL;
 static uint32_t kernel_voice_mode = REDWOOD_AUDIO_VOICE_NORMAL;
 static uint32_t kernel_audio_route = REDWOOD_AUDIO_ROUTE_SPEAKER;
+/* Atomic mirror of devices[DEV_IDX_RECEIVER].running > 0 for lock-free RT WriteMix mutual exclusion */
+static volatile uint32_t receiver_io_active = 0u;
+/*
+ * Opt-in gate for kernel 64-tap Q15 NLMS AEC (Plan C / P1-1): default OFF (0) because 64 taps
+ * cover only 1.33 ms @ 48 kHz vs 40-60 ms real acoustic loopback and fight iOS native VPIO
+ * (which already receives aligned post-guard reference via REDWOOD_AUDIO_READ_REF).
+ */
+static volatile uint32_t kernel_aec_opt_in = 0u;
 
 /* Live Bluetooth A2DP/HFP transport state polled via hw.nx789j_bt_audio_link (throttled <= 10 Hz) */
 static bool bt_hfp_active_cached;
@@ -521,14 +550,23 @@ volume_to_kernel(void)
 	    v.below / 8.0);
 }
 
+static UInt32
+effective_speaker_source_locked(void)
+{
+	if (devices[DEV_IDX_RECEIVER].running > 0) {
+		return SPEAKER_SOURCE_EARPIECE;
+	}
+	return __atomic_load_n(&speaker_source, __ATOMIC_ACQUIRE);
+}
+
 static uint32_t
 compute_voice_mode_locked(void)
 {
-	if (speaker_source == SPEAKER_SOURCE_EARPIECE) {
+	if (effective_speaker_source_locked() == SPEAKER_SOURCE_EARPIECE) {
 		return REDWOOD_AUDIO_VOICE_EARPIECE;
 	}
 	/* Full-duplex Speaker + Codec active concurrently -> VoLTE/VoNR speakerphone low-latency mode */
-	if (devices[0].running > 0 && devices[3].running > 0) {
+	if (devices[DEV_IDX_SPEAKER].running > 0 && devices[DEV_IDX_CODEC].running > 0) {
 		return REDWOOD_AUDIO_VOICE_SPEAKER;
 	}
 	return REDWOOD_AUDIO_VOICE_NORMAL;
@@ -615,9 +653,13 @@ mic_config_for_source(UInt32 src, uint32_t vmode, uint32_t route, struct redwood
 		mc->primary_amic = 1u;
 		mc->secondary_amic = 3u;
 	}
-	/* Enable kernel fixed-point AEC automatically ONLY during local full-duplex voice calls
-	 * (disabled on external BT A2DP/HFP / USB-C routes and stereo recording). */
-	mc->aec_enable = (local_route && vmode != REDWOOD_AUDIO_VOICE_NORMAL &&
+	/*
+	 * Kernel 64-tap Q15 NLMS covers only 1.33 ms @ 48 kHz vs 40-60 ms acoustic loopback,
+	 * fighting iOS native VoiceProcessingIO (VPIO + REDWOOD_AUDIO_READ_REF). Default OFF (0);
+	 * opt-in via REDWOOD_KERNEL_AEC=1 only during local mono voice calls.
+	 */
+	mc->aec_enable = (__atomic_load_n(&kernel_aec_opt_in, __ATOMIC_ACQUIRE) != 0u &&
+	    local_route && vmode != REDWOOD_AUDIO_VOICE_NORMAL &&
 	    mc->mode != REDWOOD_MIC_MODE_STEREO) ? 1u : 0u;
 }
 
@@ -652,7 +694,7 @@ sync_voice_mode_locked(void)
 	poll_bt_audio_link_locked(false);
 	next = compute_voice_mode_locked();
 	next_route = redwood_audio_resolve_route(bt_hfp_active_cached, bt_a2dp_active_cached,
-	    usbc_audio_present(), __atomic_load_n(&speaker_source, __ATOMIC_ACQUIRE));
+	    usbc_audio_present(), effective_speaker_source_locked());
 	changed = (next != __atomic_load_n(&voice_mode, __ATOMIC_RELAXED));
 	local_audible = (next_route == REDWOOD_AUDIO_ROUTE_SPEAKER ||
 	    next_route == REDWOOD_AUDIO_ROUTE_RECEIVER);
@@ -718,6 +760,12 @@ device_latency_frames(const struct device *d, UInt32 scope)
 		}
 		return voice ? LATENCY_SPK_DEV_VOICE : LATENCY_SPK_DEV_NORMAL;
 	}
+	if (d->object == OBJECT_RECEIVER) {
+		if (scope == kAudioObjectPropertyScopeInput) {
+			return 0;
+		}
+		return LATENCY_SPK_DEV_VOICE;
+	}
 	if (d->object == OBJECT_CODEC) {
 		if (scope == kAudioObjectPropertyScopeOutput) {
 			return 0;
@@ -738,6 +786,9 @@ device_safety_offset_frames(const struct device *d, UInt32 scope)
 	if (d->object == OBJECT_SPEAKER && scope != kAudioObjectPropertyScopeInput) {
 		return voice ? SAFETY_OFFSET_VOICE : SAFETY_OFFSET_NORMAL;
 	}
+	if (d->object == OBJECT_RECEIVER && scope != kAudioObjectPropertyScopeInput) {
+		return SAFETY_OFFSET_VOICE;
+	}
 	if (d->object == OBJECT_CODEC && scope != kAudioObjectPropertyScopeOutput) {
 		return voice ? SAFETY_OFFSET_VOICE : SAFETY_OFFSET_NORMAL;
 	}
@@ -754,6 +805,9 @@ stream_latency_frames(AudioObjectID object)
 
 	if (object == OBJECT_SPEAKER_OUTPUT) {
 		return voice ? LATENCY_SPK_STR_VOICE : LATENCY_SPK_STR_NORMAL;
+	}
+	if (object == OBJECT_RECEIVER_OUTPUT) {
+		return LATENCY_SPK_STR_VOICE;
 	}
 	if (object == OBJECT_CODEC_INPUT) {
 		return voice ? LATENCY_MIC_STR_VOICE : LATENCY_MIC_STR_NORMAL;
@@ -876,7 +930,9 @@ static OSStatus
 initialize(__unused AudioServerPlugInDriverRef driver, AudioServerPlugInHostRef the_host)
 {
 	mach_timebase_info_data_t timebase;
+	const char *aec_env = getenv("REDWOOD_KERNEL_AEC");
 
+	__atomic_store_n(&kernel_aec_opt_in, (aec_env != NULL && aec_env[0] == '1') ? 1u : 0u, __ATOMIC_RELEASE);
 	host = the_host;
 	mach_timebase_info(&timebase);
 	ticks_per_frame = 1e9 * timebase.denom / timebase.numer / REDWOOD_AUDIO_RATE;
@@ -949,7 +1005,7 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 #define LIST(x)         (v.u.words[v.size / sizeof(UInt32)] = (x), v.size += sizeof(UInt32))
 #define STRING(x)       (v.u.string = (x), v.string = true, v.size = sizeof(CFStringRef))
 #define FLOAT(x)        (v.u.decimal = (x), v.size = sizeof(Float32))
-	if (object == OBJECT_SPEAKER_VOLUME) {
+	if (object == OBJECT_SPEAKER_VOLUME || object == OBJECT_RECEIVER_VOLUME) {
 		switch (selector) {
 		case kAudioObjectPropertyBaseClass:
 			WORD(kAudioLevelControlClassID);
@@ -958,7 +1014,7 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 			WORD(kAudioVolumeControlClassID);
 			break;
 		case kAudioObjectPropertyOwner:
-			WORD(OBJECT_SPEAKER);
+			WORD(object == OBJECT_RECEIVER_VOLUME ? OBJECT_RECEIVER : OBJECT_SPEAKER);
 			break;
 		case kAudioObjectPropertyOwnedObjects:
 			v.empty = true;
@@ -1151,7 +1207,7 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 			WORD(device_safety_offset_frames(d, scope));
 			break;
 		case kAudioDevicePropertyVoiceProcessingSupported:
-			if (d->object == OBJECT_SPEAKER || d->object == OBJECT_CODEC) {
+			if (d->object == OBJECT_SPEAKER || d->object == OBJECT_RECEIVER || d->object == OBJECT_CODEC) {
 				WORD(1);
 			}
 			break;
@@ -1177,14 +1233,15 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 			break;
 		case kAudioDevicePropertyDeviceCanBeDefaultDevice:
 		case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice:
-			WORD(d->output != 0);
+			/* Only Speaker may be default media/system output; Receiver is explicit call-route only. */
+			WORD(d->object == OBJECT_SPEAKER);
 			break;
 		case kAudioDevicePropertyDeviceIsRunning:
 			WORD(d->running != 0);
 			break;
 		case kAudioObjectPropertyOwnedObjects:
 		case kAudioDevicePropertyStreams:
-			/* the streams of one direction, or of both (and the speaker's volume/route controls) */
+			/* the streams of one direction, or of both (and the speaker/receiver volume/route controls) */
 			if (scope != kAudioObjectPropertyScopeInput && d->output != 0) {
 				LIST(d->output);
 			}
@@ -1196,6 +1253,10 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 				LIST(OBJECT_SPEAKER_VOLUME);
 				LIST(OBJECT_SPEAKER_SOURCE);
 			}
+			if (selector == kAudioObjectPropertyOwnedObjects && d->object == OBJECT_RECEIVER &&
+			    scope != kAudioObjectPropertyScopeInput) {
+				LIST(OBJECT_RECEIVER_VOLUME);
+			}
 			if (selector == kAudioObjectPropertyOwnedObjects && d->object == OBJECT_CODEC && scope != kAudioObjectPropertyScopeOutput) {
 				LIST(OBJECT_CODEC_SOURCE);
 			}
@@ -1205,6 +1266,9 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 			if (d->object == OBJECT_SPEAKER && scope != kAudioObjectPropertyScopeInput) {
 				LIST(OBJECT_SPEAKER_VOLUME);
 				LIST(OBJECT_SPEAKER_SOURCE);
+			}
+			if (d->object == OBJECT_RECEIVER && scope != kAudioObjectPropertyScopeInput) {
+				LIST(OBJECT_RECEIVER_VOLUME);
 			}
 			if (d->object == OBJECT_CODEC && scope != kAudioObjectPropertyScopeOutput) {
 				LIST(OBJECT_CODEC_SOURCE);
@@ -1328,7 +1392,7 @@ is_property_settable(AudioServerPlugInDriverRef driver, AudioObjectID object, pi
 		return kAudioHardwareUnknownPropertyError;
 	}
 	/* the rate and the formats can be "set", to the ones there are; volume & data sources can be set */
-	if (object == OBJECT_SPEAKER_VOLUME) {
+	if (object == OBJECT_SPEAKER_VOLUME || object == OBJECT_RECEIVER_VOLUME) {
 		*settable = address->mSelector == kAudioLevelControlPropertyScalarValue ||
 		    address->mSelector == kAudioLevelControlPropertyDecibelValue;
 	} else if (object == OBJECT_CODEC_SOURCE || object == OBJECT_SPEAKER_SOURCE) {
@@ -1369,7 +1433,8 @@ get_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
 	if (address == NULL || size == NULL || data == NULL || !has_property(driver, object, client, address)) {
 		return object < OBJECT_PLUGIN || object > OBJECT_LAST ? kAudioHardwareBadObjectError : kAudioHardwareUnknownPropertyError;
 	}
-	if (object == OBJECT_SPEAKER_VOLUME && (address->mSelector == kAudioLevelControlPropertyConvertScalarToDecibels ||
+	if ((object == OBJECT_SPEAKER_VOLUME || object == OBJECT_RECEIVER_VOLUME) &&
+	    (address->mSelector == kAudioLevelControlPropertyConvertScalarToDecibels ||
 	    address->mSelector == kAudioLevelControlPropertyConvertDecibelsToScalar)) {
 		/* what is in the buffer, converted where it is */
 		if (room < sizeof(Float32)) {
@@ -1414,7 +1479,7 @@ set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
 	if (!settable) {
 		return kAudioHardwareIllegalOperationError;
 	}
-	if (object == OBJECT_SPEAKER_VOLUME) {
+	if (object == OBJECT_SPEAKER_VOLUME || object == OBJECT_RECEIVER_VOLUME) {
 		AudioObjectPropertyAddress changed[2] = {
 			{ kAudioLevelControlPropertyScalarValue, kAudioObjectPropertyScopeGlobal, 0 },
 			{ kAudioLevelControlPropertyDecibelValue, kAudioObjectPropertyScopeGlobal, 0 },
@@ -1433,6 +1498,7 @@ set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
 		pthread_mutex_unlock(&lock);
 		if (host != NULL) {
 			host->PropertiesChanged(host, OBJECT_SPEAKER_VOLUME, 2, changed);
+			host->PropertiesChanged(host, OBJECT_RECEIVER_VOLUME, 2, changed);
 		}
 		return 0;
 	}
@@ -1828,9 +1894,16 @@ start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unu
 		d->period_ticks_frac = 0.0;
 		d->seed++;
 		if (d->object == OBJECT_SPEAKER) {
+			if (__atomic_load_n(&receiver_io_active, __ATOMIC_ACQUIRE) == 0u) {
+				written = refused = 0;
+				__atomic_store_n(&spk_ramp_reset_in, 1u, __ATOMIC_RELEASE);
+			}
+			say("redwood: audio: playing\n");
+		} else if (d->object == OBJECT_RECEIVER) {
+			__atomic_store_n(&receiver_io_active, 1u, __ATOMIC_RELEASE);
 			written = refused = 0;
 			__atomic_store_n(&spk_ramp_reset_in, 1u, __ATOMIC_RELEASE);
-			say("redwood: audio: playing\n");
+			say("redwood: audio: receiver playing\n");
 		}
 		if (d->object == OBJECT_CODEC) {
 			codec_open();
@@ -1862,6 +1935,14 @@ stop_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unus
 				    d->pll_trim_ppm, d->pll_int_ppm);
 			}
 			codec_close();
+		} else if (d->object == OBJECT_RECEIVER) {
+			__atomic_store_n(&receiver_io_active, 0u, __ATOMIC_RELEASE);
+			if (devices[DEV_IDX_SPEAKER].running > 0) {
+				__atomic_store_n(&spk_ramp_reset_in, 1u, __ATOMIC_RELEASE);
+			}
+			say("redwood: audio: receiver stopped after %llu.%02llu s (%llu frames not taken by %s)\n",
+			    written / REDWOOD_AUDIO_RATE, written % REDWOOD_AUDIO_RATE * 100 / REDWOOD_AUDIO_RATE,
+			    refused, REDWOOD_AUDIO_DEVICE);
 		} else if (d->object == OBJECT_SPEAKER) {
 			say("redwood: audio: stopped after %llu.%02llu s (%llu frames not taken by %s)\n", written / REDWOOD_AUDIO_RATE,
 			    written % REDWOOD_AUDIO_RATE * 100 / REDWOOD_AUDIO_RATE, refused, REDWOOD_AUDIO_DEVICE);
@@ -1935,7 +2016,7 @@ get_zero_time_stamp(__unused AudioServerPlugInDriverRef driver, AudioObjectID ob
 	*host_time = d->last_host;
 	*seed = d->seed ? d->seed : 1;
 	bool mode_changed = false;
-	if (d->object == OBJECT_SPEAKER || d->object == OBJECT_CODEC) {
+	if (d->object == OBJECT_SPEAKER || d->object == OBJECT_RECEIVER || d->object == OBJECT_CODEC) {
 		mode_changed = sync_voice_mode_locked();
 	}
 	pthread_mutex_unlock(&lock);
@@ -1995,7 +2076,7 @@ actuator_write(const int16_t *samples, UInt32 frames)
 }
 
 static void
-speaker_write_with_depop(const int16_t *src, UInt32 frames)
+speaker_write_with_depop(const int16_t *src, UInt32 frames, bool mono_mirror)
 {
 	uint32_t want_open = __atomic_load_n(&spk_ramp_want_open, __ATOMIC_ACQUIRE);
 	uint32_t do_reset = __atomic_exchange_n(&spk_ramp_reset_in, 0u, __ATOMIC_ACQ_REL);
@@ -2010,8 +2091,8 @@ speaker_write_with_depop(const int16_t *src, UInt32 frames)
 		spk_ramp_mode = PLUGIN_DEPOP_FADING_OUT;
 	}
 
-	/* Steady-state OPEN fast path: zero-copy direct write to /dev/redwood-audio */
-	if (spk_ramp_mode == PLUGIN_DEPOP_OPEN && want_open != 0u) {
+	/* Steady-state stereo OPEN fast path: zero-copy direct write to /dev/redwood-audio */
+	if (!mono_mirror && spk_ramp_mode == PLUGIN_DEPOP_OPEN && want_open != 0u) {
 		if (sink < 0 || write(sink, src, (size_t)frames * REDWOOD_AUDIO_FRAME) < 0) {
 			refused += frames;
 		}
@@ -2019,7 +2100,8 @@ speaker_write_with_depop(const int16_t *src, UInt32 frames)
 		return;
 	}
 
-	/* Ramp or external-route silent path: bounded 1 KiB stack chunk, never mutates CoreAudio buffer */
+	/* Ramp, earpiece mono-mirror (guarantees top amp 0x34 slot 1 gets audio even on L-only streams),
+	 * or external-route silent path: bounded 1 KiB stack chunk, never mutates CoreAudio buffer. */
 	UInt32 done = 0;
 	while (done < frames) {
 		int16_t chunk_pcm[512]; /* 256 stereo frames = 1024 B */
@@ -2035,6 +2117,20 @@ speaker_write_with_depop(const int16_t *src, UInt32 frames)
 				int32_t l = (int32_t)src[(size_t)(done + i) * 2u];
 				int32_t r = (int32_t)src[(size_t)(done + i) * 2u + 1u];
 
+				if (mono_mirror) {
+					int32_t m;
+					if (l == r) {
+						m = l;
+					} else if (r == 0) {
+						m = l;
+					} else if (l == 0) {
+						m = r;
+					} else {
+						m = (l + r) >> 1;
+					}
+					l = m;
+					r = m;
+				}
 				if (g == 0u) {
 					chunk_pcm[2u * i] = 0;
 					chunk_pcm[2u * i + 1u] = 0;
@@ -2087,16 +2183,24 @@ do_io_operation(__unused AudioServerPlugInDriverRef driver, __unused AudioObject
 	}
 	if (operation == kAudioServerPlugInIOOperationReadInput && stream == OBJECT_CODEC_INPUT) {
 		codec_read(buffer, frames);
-	} else if (operation == kAudioServerPlugInIOOperationReadInput && stream == OBJECT_SPEAKER_INPUT) {
+	} else if (operation == kAudioServerPlugInIOOperationReadInput &&
+	    (stream == OBJECT_SPEAKER_INPUT || stream == OBJECT_RECEIVER_INPUT)) {
 		speaker_ref_read(buffer, frames);
 	} else if (operation == kAudioServerPlugInIOOperationReadInput) {
 		/* Hawking's companion input: silence */
 		memset(buffer, 0, (size_t)frames * 2 * d->input_channels);
 	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == OBJECT_ACTUATOR_OUTPUT) {
 		actuator_write(buffer, frames);
-	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == d->output) {
-		/* the kernel takes it all or leaves it: this thread must not wait */
-		speaker_write_with_depop((const int16_t *)buffer, frames);
+	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == OBJECT_RECEIVER_OUTPUT) {
+		/* Receiver owns /dev/redwood-audio under AW88261 profile=10 (top 0x34 slot 1) */
+		speaker_write_with_depop((const int16_t *)buffer, frames, true);
+	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == OBJECT_SPEAKER_OUTPUT) {
+		/* Mutual exclusion: drop concurrent Speaker writes while Receiver holds the earpiece */
+		if (__atomic_load_n(&receiver_io_active, __ATOMIC_ACQUIRE) != 0u) {
+			return 0;
+		}
+		bool earp_mirror = (__atomic_load_n(&speaker_source, __ATOMIC_ACQUIRE) == SPEAKER_SOURCE_EARPIECE);
+		speaker_write_with_depop((const int16_t *)buffer, frames, earp_mirror);
 	}
 	return 0;
 }
@@ -2120,6 +2224,7 @@ RedwoodAudio_Create(__unused CFAllocatorRef allocator, CFUUIDRef type)
 AudioServerPlugInDriverRef redwood_audio_test_driver(void);
 void redwood_audio_test_reset(void);
 void redwood_audio_test_poll_bt(void);
+void redwood_audio_test_set_kernel_aec(uint32_t enable);
 uint32_t redwood_audio_test_get_route(void);
 uint32_t redwood_audio_test_ramp_gain(void);
 double redwood_audio_test_pll_step(double *int_ppm, int64_t fill_frames, int64_t target_keep);
@@ -2134,6 +2239,15 @@ double
 redwood_audio_test_pll_step(double *int_ppm, int64_t fill_frames, int64_t target_keep)
 {
 	return codec_pll_step_ppm(int_ppm, fill_frames, target_keep);
+}
+
+void
+redwood_audio_test_set_kernel_aec(uint32_t enable)
+{
+	pthread_mutex_lock(&lock);
+	__atomic_store_n(&kernel_aec_opt_in, enable ? 1u : 0u, __ATOMIC_RELEASE);
+	mic_config_to_kernel_locked();
+	pthread_mutex_unlock(&lock);
 }
 
 void
@@ -2191,6 +2305,8 @@ redwood_audio_test_reset(void)
 	__atomic_store_n(&voice_mode, REDWOOD_AUDIO_VOICE_NORMAL, __ATOMIC_RELEASE);
 	kernel_voice_mode = REDWOOD_AUDIO_VOICE_NORMAL;
 	kernel_audio_route = REDWOOD_AUDIO_ROUTE_SPEAKER;
+	__atomic_store_n(&receiver_io_active, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&kernel_aec_opt_in, 0u, __ATOMIC_RELEASE);
 	bt_hfp_active_cached = false;
 	bt_a2dp_active_cached = false;
 	bt_a2dp_codec_cached = 0u;
