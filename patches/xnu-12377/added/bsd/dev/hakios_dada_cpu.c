@@ -17,6 +17,7 @@
  */
 #include <kern/clock.h>
 #include <kern/processor.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
@@ -487,6 +488,27 @@ static volatile uint32_t g_stat_prime_khz, g_stat_prime_cap_khz, g_stat_prime_bu
 static volatile uint32_t g_stat_gpu_mhz, g_stat_gpu_cap_mhz, g_stat_gpu_busy;
 static volatile uint32_t g_stat_ddr_ib;
 static volatile bool     g_gov_running;
+static uint32_t          g_gov_wake_event;
+static volatile uint32_t g_gov_touch_pending;
+static volatile uint32_t g_gov_boost_armed;
+static volatile uint64_t g_stat_touch_wakes;
+
+void hakios_dada_cpu_touch_hint(void);
+
+void
+hakios_dada_cpu_touch_hint(void)
+{
+	if (!__atomic_load_n(&g_gov_running, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+	/* Fast 2-instruction check: only wake governor early when clocks/GPU/DDR are below boost floor. */
+	if (!__atomic_load_n(&g_gov_boost_armed, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+	if (__atomic_exchange_n(&g_gov_touch_pending, 1u, __ATOMIC_ACQ_REL) == 0u) {
+		thread_wakeup((event_t)&g_gov_wake_event);
+	}
+}
 
 int hakios_dada_cpu_soc_temp_dc(void);
 
@@ -604,6 +626,59 @@ dada_cpu_effective_boost_khz(int profile, uint32_t base_boost_khz, uint32_t doma
 }
 
 /* ---- End pure CPU profile calculation ----------------------------------------------------------- */
+
+/* ---- Pure Wave-4 anti-hitch DVFS target & hysteresis helpers (host-testable, FP_ARITH=0) -------- */
+
+/*
+ * Eliminate the 3-step (60 ms) crawl out of 384 MHz after scroll boost expires:
+ *   - While screen is on (!panel_dark):
+ *       * eff_busy >= 680 (68%+): snap immediately to hispeed (1785.6 MHz Perf / 2246.4 MHz Prime).
+ *       * eff_busy >= 450 on Perf while below 1152 MHz: jump directly to 1152 MHz mid-band.
+ *       * busy_sum >= 1200 (multi-core burst): preserve concurrent floor (1363 / 1689 MHz).
+ *   - While screen is off (panel_dark): preserve exact legacy scaling so standby stays at 384/1017 MHz.
+ */
+static inline uint64_t
+dada_cpu_anti_hitch_target_khz(uint32_t domain, uint32_t cur_khz, uint32_t eff_busy,
+    uint32_t busy_sum, bool panel_dark)
+{
+	uint64_t want_khz = (uint64_t)cur_khz * (uint64_t)eff_busy * 155ull / 100000ull;
+
+	if (eff_busy > 780u) {
+		uint64_t doubled = 2ull * (uint64_t)cur_khz;
+		if (doubled > want_khz) {
+			want_khz = doubled;
+		}
+	}
+	if (!panel_dark) {
+		if (eff_busy >= 680u) {
+			uint64_t hispeed = (domain == 0u) ? 1785600ull : 2246400ull;
+			if (want_khz < hispeed) {
+				want_khz = hispeed;
+			}
+		} else if (domain == 0u && eff_busy >= 450u && cur_khz < 1152000u) {
+			if (want_khz < 1152000ull) {
+				want_khz = 1152000ull;
+			}
+		}
+		if (busy_sum >= 1200u) {
+			uint64_t floor_khz = (domain == 0u) ? 1363000ull : 1689000ull;
+			if (want_khz < floor_khz) {
+				want_khz = floor_khz;
+			}
+		}
+	}
+	return want_khz;
+}
+
+/* Bright screen holds frequency 6 ticks (120 ms) before stepping down to bridge 120 Hz scroll inertia;
+ * dark screen keeps 4 ticks (80 ms) for rapid return to 384/1017 MHz standby floor. */
+static inline uint32_t
+dada_cpu_down_hyst_ticks(bool panel_dark)
+{
+	return panel_dark ? 4u : 6u;
+}
+
+/* ---- End pure Wave-4 anti-hitch DVFS helpers ---------------------------------------------------- */
 
 static void
 clocks(const char *when)
@@ -817,7 +892,7 @@ static uint32_t therm_split = 1;
  * starts to move (Android's touch boost does the same). 0: off.
  */
 extern uint64_t redwood_touch_last;
-static uint32_t touch_boost_ms = 800, gpu_boost = 9;
+static uint32_t touch_boost_ms = 1200, gpu_boost = 9;
 static int32_t any_too_hot = 950;   /* any sensor over this halves every cap (dadaanyhot, tenths; was 110 C) */
 #define ANY_TOO_HOT             any_too_hot
 
@@ -1019,43 +1094,60 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 		bool dark_sleep = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
 		uint32_t sleep_ms = dada_gov_sleep_ms(dark_sleep, dark_ticks, last_max_cpu_busy, last_gpu_busy);
 
-		delay_for_interval(sleep_ms, NSEC_PER_MSEC);
+		if (!__atomic_load_n(&g_gov_touch_pending, __ATOMIC_ACQUIRE)) {
+			assert_wait_timeout((event_t)&g_gov_wake_event, THREAD_UNINT, sleep_ms, NSEC_PER_MSEC);
+			if (__atomic_load_n(&g_gov_touch_pending, __ATOMIC_ACQUIRE)) {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+			} else {
+				thread_block(THREAD_CONTINUE_NULL);
+			}
+		}
+		bool touch_woken = (__atomic_exchange_n(&g_gov_touch_pending, 0u, __ATOMIC_ACQ_REL) != 0u);
+		if (touch_woken) {
+			__atomic_add_fetch(&g_stat_touch_wakes, 1ull, __ATOMIC_RELAXED);
+		}
 		now = mach_absolute_time();
 		elapsed = now - at_was;
-		if (elapsed < window / 2) {
+		bool short_sample = (elapsed < window / 2);
+		if (short_sample && !touch_woken) {
 			continue;
 		}
-		/* each domain's busiest CPU and aggregate concurrent load, in thousandths */
-		for (uint32_t c = 0; c < cpus; c++) {
-			uint64_t idle = hakios_cpu_idle_mach((int)c), spent = idle - idle_was[c];
-			uint32_t b = spent >= elapsed ? 0 : (uint32_t)((elapsed - spent) * 1000 / elapsed);
+		if (!short_sample) {
+			/* each domain's busiest CPU and aggregate concurrent load, in thousandths */
+			for (uint32_t c = 0; c < cpus; c++) {
+				uint64_t idle = hakios_cpu_idle_mach((int)c), spent = idle - idle_was[c];
+				uint32_t b = spent >= elapsed ? 0 : (uint32_t)((elapsed - spent) * 1000 / elapsed);
 
-			idle_was[c] = idle;
-			cpu_busy_sum[c] += b;
-			if (b > max_cpu_busy) {
-				max_cpu_busy = b;
-			}
-			if (cluster[c] >= 0 && (uint32_t)cluster[c] < domains) {
-				uint32_t d = (uint32_t)cluster[c];
-
-				if (b > busy[d]) {
-					busy[d] = b;
+				idle_was[c] = idle;
+				cpu_busy_sum[c] += b;
+				if (b > max_cpu_busy) {
+					max_cpu_busy = b;
 				}
-				busy_sum[d] += b;
-			}
-		}
-		stat_samples++;
-		gpu_now = hakios_dada_gpu_busy_us();
-		{
-			uint64_t ns;
+				if (cluster[c] >= 0 && (uint32_t)cluster[c] < domains) {
+					uint32_t d = (uint32_t)cluster[c];
 
-			absolutetime_to_nanoseconds(elapsed, &ns);
-			gpu_busy = ns ? (uint32_t)MIN((gpu_now - gpu_was) * 1000000 / ns, 1000ull) : 0;
+					if (b > busy[d]) {
+						busy[d] = b;
+					}
+					busy_sum[d] += b;
+				}
+			}
+			stat_samples++;
+			gpu_now = hakios_dada_gpu_busy_us();
+			{
+				uint64_t ns;
+
+				absolutetime_to_nanoseconds(elapsed, &ns);
+				gpu_busy = ns ? (uint32_t)MIN((gpu_now - gpu_was) * 1000000 / ns, 1000ull) : 0;
+			}
+			last_max_cpu_busy = max_cpu_busy;
+			last_gpu_busy = gpu_busy;
+			gpu_was = gpu_now;
+			at_was = now;
+		} else {
+			/* Early touch-boost wake: boost CPU/GPU/DDR immediately without skewing 20 ms load accounting. */
+			gpu_busy = last_gpu_busy;
 		}
-		last_max_cpu_busy = max_cpu_busy;
-		last_gpu_busy = gpu_busy;
-		gpu_was = gpu_now;
-		at_was = now;
 
 		/* Live CPU profile / frequency ceiling update via sysctl hw.nx789j_cpu_* (0 B cmdline) */
 		{
@@ -1133,40 +1225,38 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			boosted = since < (uint64_t)touch_boost_ms * NSEC_PER_MSEC;
 		}
 
-		/* the CPU domains: multi-core concurrent load weighting + 65% target util (1.55x headroom) */
+		/* the CPU domains: Wave-4 anti-hitch hispeed jump + multi-core weighting + bright inertia hold */
+		uint32_t down_hyst = dada_cpu_down_hyst_ticks(panel_dark);
+		bool cpu_below_boost = false;
 		for (uint32_t d = 0; d < domains; d++) {
 			uint32_t extra = busy_sum[d] > busy[d] ? (busy_sum[d] - busy[d]) / 3u : 0u;
 			uint32_t eff_busy = MIN(1000u, busy[d] + extra);
-			uint64_t want_khz = (uint64_t)dom[d].khz[level[d]] * eff_busy * 155 / 100000;
+			uint64_t want_khz = dada_cpu_anti_hitch_target_khz(d, dom[d].khz[level[d]],
+			    eff_busy, busy_sum[d], panel_dark);
 			uint32_t want = 0;
+			uint32_t bwant = 0;
 
-			if (eff_busy > 780u) {
-				want_khz = MAX(want_khz, 2ull * dom[d].khz[level[d]]);
-			}
-			/* Bright-screen concurrent load floor (>= 1.2 busy cores): prevents downclock spiral while
-			 * keeping single-core idle and dark-screen standby at 384 / 1017 MHz (~0.8 W). */
-			if (!panel_dark && busy_sum[d] >= 1200u) {
-				uint64_t floor_khz = (d == 0) ? 1363000ull : 1689000ull;
-				if (want_khz < floor_khz) {
-					want_khz = floor_khz;
-				}
-			}
 			while (want < dom[d].top_sustained && dom[d].khz[want] < want_khz) {
 				want++;
 			}
-			if (boosted && boost_khz != 0) {
+			if (boost_khz != 0) {
 				uint32_t eff_boost = dada_cpu_effective_boost_khz(g_cpu_profile, boost_khz, d);
-				uint32_t bwant = 0;
 
 				while (bwant < dom[d].top_sustained && dom[d].khz[bwant] < eff_boost) {
 					bwant++;
 				}
-				want = MAX(want, bwant);
+				if (boosted) {
+					want = MAX(want, bwant);
+				}
 			}
 			want = MIN(want, cap[d]);
+			if (short_sample && touch_woken && want < level[d]) {
+				/* Early touch wake only boosts upward; never step down on a sub-window wake. */
+				want = level[d];
+			}
 			if (want > level[d] || level[d] > cap[d]) {
 				down[d] = 0;
-			} else if (want < level[d] && ++down[d] >= 4) {
+			} else if (want < level[d] && ++down[d] >= down_hyst) {
 				down[d] = 0;
 			} else {
 				want = level[d];
@@ -1174,7 +1264,12 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			if (want != level[d] && set_level(d, want)) {
 				level[d] = want;
 			}
-			busy_shown[d] = MAX(busy_shown[d], busy[d]);
+			if (boost_khz != 0 && level[d] < MIN(bwant, cap[d])) {
+				cpu_below_boost = true;
+			}
+			if (!short_sample) {
+				busy_shown[d] = MAX(busy_shown[d], busy[d]);
+			}
 		}
 
 		/* the 3D core */
@@ -1236,12 +1331,21 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 					(void)hakios_rpmh_write("SH0", v);
 					cur_ddr_ib = target_ib;
 				}
-			} else if (cur_ddr_ib != target_ib && (panel_dark || ++ddr_quiet >= (1000 / WINDOW_MS))) {
+			} else if (cur_ddr_ib != target_ib && (panel_dark || ++ddr_quiet >= (1500 / WINDOW_MS))) {
 				uint32_t v = 1u << 30 | 1u << 29 | (target_ib & 0x3fff) << 14 | (target_ib & 0x3fff);
 				(void)hakios_rpmh_write("MC0", v);
 				(void)hakios_rpmh_write("SH0", v);
 				cur_ddr_ib = target_ib;
 			}
+		}
+
+		/* Arm instant touch-boost wakeup whenever clocks, GPU, DDR, or panel are below active boost floor */
+		{
+			bool gpu_below_boost = (gpu_speeds > 0 && gpu < MIN(gpu_boost, gpu_cap));
+			bool ddr_below_boost = (ddr_dynamic && cur_ddr_ib < ddr_active_ib);
+			bool need_wake = (touch_boost_ms != 0) &&
+			    (panel_dark || gpu_dark_idle || cpu_below_boost || gpu_below_boost || ddr_below_boost);
+			__atomic_store_n(&g_gov_boost_armed, need_wake ? 1u : 0u, __ATOMIC_RELEASE);
 		}
 
 		/* Update lightweight live sysctl telemetry snapshot */
@@ -1260,7 +1364,9 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 		g_stat_gpu_busy = gpu_busy / 10u;
 		g_stat_ddr_ib = cur_ddr_ib;
 
-		ticks++;
+		if (!short_sample) {
+			ticks++;
+		}
 		{
 			uint64_t stat_ns = 0;
 			uint64_t log_span_ns = (uint64_t)(gov_log ? 2000u : (panel_dark ? 24000u : 10000u)) * NSEC_PER_MSEC;
@@ -1437,14 +1543,15 @@ sysctl_nx789j_cpu_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	int len = snprintf(buf, sizeof(buf),
 	    "gov=%u profile=%d perf_khz=%u/%u busy0=%u%% prime_khz=%u/%u busy1=%u%% "
 	    "gpu_mhz=%u/%u gbusy=%u%% soc_dc=%d gpu_dc=%d hot_s=%u ddr_ib=%#x "
-	    "psci_c4=%llu cl5=%llu perr=%llu(%lld) pbias=%d pmask=%#llx p2p=%llu p2e=%llu pmig=%llu",
+	    "psci_c4=%llu cl5=%llu perr=%llu(%lld) pbias=%d pmask=%#llx p2p=%llu p2e=%llu pmig=%llu twake=%llu",
 	    g_gov_running ? 1u : 0u, g_cpu_profile,
 	    g_stat_perf_khz, g_stat_perf_cap_khz, g_stat_perf_busy,
 	    g_stat_prime_khz, g_stat_prime_cap_khz, g_stat_prime_busy,
 	    g_stat_gpu_mhz, g_stat_gpu_cap_mhz, g_stat_gpu_busy,
 	    (int)g_soc_temp_dc, (int)g_gpu_temp_dc, hot_where, g_stat_ddr_ib,
 	    c4, cl5, perr, lerr, pbias, (unsigned long long)pmask,
-	    (unsigned long long)p2p, (unsigned long long)p2e, (unsigned long long)pmig);
+	    (unsigned long long)p2p, (unsigned long long)p2e, (unsigned long long)pmig,
+	    (unsigned long long)__atomic_load_n(&g_stat_touch_wakes, __ATOMIC_RELAXED));
 	if (len < 0) {
 		return EINVAL;
 	}

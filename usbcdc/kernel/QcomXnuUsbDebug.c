@@ -1624,7 +1624,37 @@ size_t qcom_usb_debug_write(const void *bytes, size_t count)
     }
     release(flags); return accepted;
 }
-void qcom_usb_debug_putc(char c) { (void)qcom_usb_debug_write(&c, 1); }
+/* ---- Pure Wave-4 line-buffered console USB poll helper (host-testable, FP_ARITH=0) ---- */
+static inline int qcom_usb_putc_should_poll(char c, unsigned int diag_enabled, size_t pending_bytes)
+{
+    return (c == '\n' || diag_enabled != 0u || pending_bytes >= 256u) ? 1 : 0;
+}
+/* ---- End Wave-4 line-buffered console USB poll helper ---- */
+
+void qcom_usb_debug_putc(char c)
+{
+    uint64_t flags;
+    if (native.status.phase == QCOM_USB_DEBUG_DISABLED ||
+        native.status.phase == QCOM_USB_DEBUG_STOPPED) return;
+    (void)backlog_write(&c, 1);
+    if (__atomic_load_n(&usb_host_suspended, __ATOMIC_ACQUIRE)) return;
+    if (native.status.phase != QCOM_USB_DEBUG_ACTIVE) return;
+    if (!qcom_usb_putc_should_poll(c, usb_diag_enabled, soc_usb_buffer_pending(&usb_log_buffer))) return;
+    if (!acquire(&flags)) return;
+    if (native.status.phase == QCOM_USB_DEBUG_ACTIVE) {
+        (void)poll_owned();
+        if (usb_diag_enabled && native.status.phase == QCOM_USB_DEBUG_ACTIVE && dwc3_ready(native.core)) {
+            uint64_t start = counter();
+            unsigned int attempts = 128u;
+            while (attempts-- && (dwc3_queued(native.core) || soc_usb_buffer_pending(&usb_log_buffer)) &&
+                   counter() - start < native.status.counter_frequency / 1000u) {
+                if (!poll_owned()) break;
+                delay_us(0, 10);
+            }
+        }
+    }
+    release(flags);
+}
 
 /* ---- High-speed Port 1 cross-CPU lock-free SPSC rings (512 KiB each) ---- */
 #define QUD_DATA_RING_BYTES 524288u

@@ -136,11 +136,22 @@ touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_dri
 
 /* when a finger last touched the screen, in absolute time: the dada governor boosts the clocks for a while after (hakios_dada_cpu.c) */
 uint64_t redwood_touch_last;
+extern void hakios_dada_cpu_touch_hint(void) __attribute__((weak));
+
+static inline void
+redwood_touch_notify_governor(uint32_t type)
+{
+	if (hakios_dada_cpu_touch_hint != NULL &&
+	    (type == REDWOOD_TOUCH_DOWN || type == REDWOOD_TOUCH_MOVE || type == REDWOOD_BUTTON_DOWN)) {
+		hakios_dada_cpu_touch_hint();
+	}
+}
 
 void
 redwood_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y)
 {
 	redwood_touch_last = mach_absolute_time();
+	redwood_touch_notify_governor(type);
 	touch_post(type, finger, x, y, true);
 }
 
@@ -199,6 +210,7 @@ touch_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 			return EINVAL;
 		}
 		redwood_touch_last = mach_absolute_time();
+		redwood_touch_notify_governor(t.type);
 		touch_post(t.type, t.finger, t.x, t.y, false);
 	}
 	return error;

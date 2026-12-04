@@ -101,6 +101,15 @@ JETSAM_DAEMON_UPDATES: dict[str, dict[str, Any]] = {
         "ActiveSoftMemoryLimit": 32,
         "InactiveHardMemoryLimit": 24,
     },
+    # Wave-4: eliminate observed ActiveSoft 6/10 MiB Jetsam warnings on 8 GiB NX789J (v14 com6_live L2784/L3114)
+    "com.apple.nehelper": {
+        "ActiveSoftMemoryLimit": 32,
+        "InactiveHardMemoryLimit": 24,
+    },
+    "com.apple.liveactivitiesd": {
+        "ActiveSoftMemoryLimit": 32,
+        "InactiveHardMemoryLimit": 24,
+    },
     # Native camera cam3ad (36-96 MiB steady-state, 256 MiB safe ceiling, aligned with com.redwood.cam3ad.plist)
     "com.redwood.cam3ad": {
         "ActiveSoftMemoryLimit": 256,

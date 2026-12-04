@@ -153,6 +153,20 @@ loader_keep_wanted(const char *line)
 			}
 			w = *end == ',' ? end + 1 : end;
 		}
+		/* Wave-4 O(1) fast skip under DAIFSet/loader_log_lock for high-volume driver prefixes
+		 * that never carry SpringBoard/backboardd/dyld crash lines (only when keep_words is unset). */
+		if (words[0] == 0) {
+			if (line[0] == 0 ||
+			    (line[0] == 's' && line[1] == 'p' && line[2] == 'e' && line[3] == 'a' && line[4] == 'k') ||
+			    (line[0] == 'd' && line[1] == 'w' && line[2] == 'i' && line[3] == 'f' && line[4] == 'i') ||
+			    (line[0] == 'm' && line[1] == 'p' && line[2] == 's' && line[3] == 's' && line[4] == '-') ||
+			    (line[0] == 'R' && line[1] == 'e' && line[2] == 'd' && line[3] == 'w' && line[4] == 'o') ||
+			    (line[0] == 'M' && line[1] == 'i' && line[2] == 'n' && line[3] == 'i' && line[4] == 'I') ||
+			    (line[0] == 'a' && line[1] == 'p' && line[2] == 'p' && line[3] == 'l' && line[4] == 'e') ||
+			    (line[0] == 'H' && line[1] == 'a' && line[2] == 'k' && line[3] == 'i' && line[4] == 'o')) {
+				return false;
+			}
+		}
 	}
 	/* launchd on SpringBoard or backboardd going away: why (the respring the user sees as a log out) */
 	{

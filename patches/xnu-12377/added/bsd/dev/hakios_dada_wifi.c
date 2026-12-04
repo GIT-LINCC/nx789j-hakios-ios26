@@ -3061,7 +3061,9 @@ wifi_log_is_chatter(const char *line, bool verbose)
 		"WMI vdev id", "Assign MSI to user:", "dp_htt tcl bank_id",
 		"mac init link arvif", "mac link ID", "mac vdev create", "WMI vdev create",
 		"WMI vdev set psmode", "mac scan started", "mac start 11d scan",
-		"send 11d scan start", "mac scan completed"
+		"send 11d scan start", "mac scan completed",
+		"wifi: rx rings refill free ", "wifi: tx src ",
+		"wifi: rings exc 0 rel 0 st 0 dmaerr 0/", "wifi: rings free mon "
 	};
 
 	for (size_t k = 0; k < sizeof(always_chatter) / sizeof(always_chatter[0]); k++) {

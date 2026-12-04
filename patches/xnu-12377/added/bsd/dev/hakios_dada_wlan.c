@@ -381,6 +381,17 @@ wlan_unjoined_scan_coalesce_ms(bool dark, uint32_t dark_override_ms)
 }
 /* ---- End pure Wi-Fi scan coalescing window ------------------------------------------------------ */
 
+/* ---- Pure Wave-4 active-touch Wi-Fi scan coalescing helper (host-testable, FP_ARITH=0) ---------- */
+static inline uint32_t
+wlan_bright_touch_scan_coalesce_ms(bool touch_active, uint32_t base_ms)
+{
+	if (touch_active && base_ms < 15000u) {
+		return 15000u;          /* defer background 41-ch RF scans while user is actively scrolling/tapping */
+	}
+	return base_ms;
+}
+/* ---- End pure Wave-4 active-touch Wi-Fi scan coalescing helper ---------------------------------- */
+
 static volatile uint32_t wlan_dark_scan_ms = 60000u;
 
 static int
@@ -458,9 +469,19 @@ sta_scan(const struct redwood_sta_scan *what)
 		 */
 		if (s.state < NW_STA_AUTH && !named && last_air_scan_ms != 0) {
 			extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
+			extern uint64_t redwood_touch_last __attribute__((weak));
 			bool dark = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
 			uint32_t win_ms = wlan_unjoined_scan_coalesce_ms(dark, wlan_dark_scan_ms);
 
+			if (!dark && &redwood_touch_last != NULL && redwood_touch_last != 0) {
+				uint64_t now_abs = mach_absolute_time();
+				uint64_t since_ns = 0;
+
+				if (now_abs >= redwood_touch_last) {
+					absolutetime_to_nanoseconds(now_abs - redwood_touch_last, &since_ns);
+					win_ms = wlan_bright_touch_scan_coalesce_ms(since_ns < 3000ULL * NSEC_PER_MSEC, win_ms);
+				}
+			}
 			if (now - last_air_scan_ms < win_ms) {
 				ms(40);
 				return 0;
