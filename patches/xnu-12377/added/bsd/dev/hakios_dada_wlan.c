@@ -234,6 +234,7 @@ hakios_dada_wlan_early(void)
 
 static volatile int ev_scan_done, ev_unsolicited_scan, ev_join_done, ev_join_result;
 static volatile uint64_t last_air_scan_ms, link_up_ms;
+static volatile bool vdev_dirty;
 static bool disconnecting_expected;
 static volatile uint32_t disconnect_count, link_loss_count;
 
@@ -250,6 +251,7 @@ static void
 ev_scan(void)
 {
 	last_air_scan_ms = cont_ms();
+	vdev_dirty = false;
 	ev_unsolicited_scan = 1;
 	ev_scan_done = 1;
 }
@@ -266,6 +268,8 @@ ev_join(int result)
 		}
 	} else {
 		link_up_ms = 0;
+		last_air_scan_ms = 0;
+		vdev_dirty = true;
 		redwood_net_link_state(false);
 	}
 	ev_join_done = 1;
@@ -276,6 +280,7 @@ ev_lost(int reason)
 {
 	link_up_ms = 0;
 	last_air_scan_ms = 0;           /* force fresh air scan on immediate reconnect after drop */
+	vdev_dirty = true;
 	redwood_net_link_state(false);
 	if (__atomic_load_n(&disconnecting_expected, __ATOMIC_ACQUIRE)) {
 		say("disconnect confirmed (%d)\n", reason);
@@ -324,6 +329,7 @@ sta_drain_disconnect(const char *why)
 
 	link_up_ms = 0;
 	last_air_scan_ms = 0;
+	vdev_dirty = true;
 	redwood_net_link_state(false);
 	if (nw_wifi_disconnect == NULL) {
 		return;
@@ -516,6 +522,23 @@ sta_join(const struct redwood_sta_join *what)
 			say("switching network: draining previous state %u\n", cur.state);
 			sta_drain_disconnect("switching network");
 		}
+	}
+
+	/*
+	 * ath12k_mac_op_unassign_vif_chanctx() intentionally leaves a stopped vdev 0 alive after teardown(),
+	 * and reusing that stopped vdev directly without a scan drops Auth RX on WCN7860 (8x Auth timeout).
+	 * One air scan runs mac clean scan vdev -> WMI vdev delete id 0 (clearing vdev_dirty in ev_scan) and
+	 * refreshes g_bss[] so nw_wifi_connect() allocates a clean vdev_id 0.
+	 */
+	if (vdev_dirty && nw_wifi_scan != NULL) {
+		say("cleaning stopped vdev via air scan before join\n");
+		ev_scan_done = 0;
+		ev_unsolicited_scan = 0;
+		(void)nw_wifi_scan(what->ssid_length != 0 ? what->ssid : NULL, what->ssid_length);
+		if (!wait_flag(&ev_scan_done, 15000)) {
+			say("pre-join vdev clean scan timed out after 15 s\n");
+		}
+		ev_unsolicited_scan = 0;
 	}
 
 	if (what->security == REDWOOD_STA_WPA2_PSK) {

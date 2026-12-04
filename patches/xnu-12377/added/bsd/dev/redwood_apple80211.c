@@ -1345,10 +1345,15 @@ redwood_apple80211_event(enum redwood_sta_event event, int status)
 		bool modern, requested;
 
 		lck_mtx_lock(&apple80211_lock);
+		requested = join_requested;
+		if (!requested && status != 0) {
+			lck_mtx_unlock(&apple80211_lock);
+			printf("apple80211: suppressing unsolicited join failure (%d)\n", status);
+			break;
+		}
 		res = status == 0 ? 1 : status == EAUTH ? 21 : status == ETIMEDOUT ? 9 : 2;
 		join_result = res;
 		modern = join_modern;
-		requested = join_requested;
 		requested_usec = join_requested_usec;
 		join_requested = false;
 		lck_mtx_unlock(&apple80211_lock);

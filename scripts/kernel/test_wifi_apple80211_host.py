@@ -400,6 +400,8 @@ static unsigned g_nw_connect_calls = 0;
 static int g_nw_drain_ticks = 0;
 static bool g_nw_fire_lost_on_disconnect = false;
 static bool g_nw_hang_join = false;
+static bool g_hw_vdev_dirty = false;
+static bool g_nw_fail_next_connect_timeout = false;
 
 void stub_delay_ms(uint32_t ms) {
 	stub_now_ns += (uint64_t)ms * 1000000ULL;
@@ -407,6 +409,7 @@ void stub_delay_ms(uint32_t ms) {
 		g_nw_drain_ticks--;
 		if (g_nw_drain_ticks == 0) {
 			g_nw_state = 1; /* NW_STA_IDLE */
+			g_hw_vdev_dirty = true; /* ath12k unassign_vif_chanctx leaves stopped vdev 0 alive */
 			if (g_nw_fire_lost_on_disconnect && g_nw_ev != NULL && g_nw_ev->link_lost != NULL) {
 				g_nw_ev->link_lost(3);
 			}
@@ -418,6 +421,7 @@ void nw_wifi_set_events(const struct nw_wifi_events_stub *ev) { g_nw_ev = ev; }
 int nw_wifi_scan(const uint8_t *ssid, size_t len) {
 	(void)ssid; (void)len;
 	g_nw_scan_calls++;
+	g_hw_vdev_dirty = false; /* mac clean scan vdev -> WMI vdev delete id 0 */
 	if (g_nw_ev != NULL && g_nw_ev->scan_done != NULL) {
 		g_nw_ev->scan_done();
 	}
@@ -438,6 +442,16 @@ int nw_wifi_connect(const uint8_t *ssid, size_t len, const uint8_t *bssid, const
 	g_nw_connect_calls++;
 	if (g_nw_hang_join) {
 		g_nw_state = 5; /* NW_STA_KEYS stuck */
+		return 0;
+	}
+	/* Real WCN7860/ath12k hardware behavior: reusing a stopped dirty vdev 0 drops all Auth RX -> NW_RES_TIMEOUT! */
+	if (g_hw_vdev_dirty || g_nw_fail_next_connect_timeout) {
+		g_nw_fail_next_connect_timeout = false;
+		g_hw_vdev_dirty = true;
+		g_nw_state = 1; /* teardown() returns to IDLE with dirty stopped vdev 0 */
+		if (g_nw_ev != NULL && g_nw_ev->connect_done != NULL) {
+			g_nw_ev->connect_done(2); /* NW_RES_TIMEOUT */
+		}
 		return 0;
 	}
 	g_nw_state = 6; /* NW_STA_UP */
@@ -747,7 +761,78 @@ test_dada_wlan_sleep_disconnect_reconnect(void)
 	assert(g_attached_ops->scan(&sc) == 0);
 	assert(g_nw_scan_calls == 5); /* NOT permanently wedged! */
 
+	/* 7. Exact v13 ifconfig down->up sequence: join -> leave -> DIRECT join (no intermediate scan):
+	 *    sta_join() MUST auto-clean dirty stopped vdev 0 via 1 air scan strictly BEFORE nw_wifi_connect()! */
+	unsigned scans_before = g_nw_scan_calls;
+	assert(g_attached_ops->join(&jn) == 0);
+	assert(g_nw_scan_calls == scans_before); /* clean vdev after scan -> 0 extra scan overhead! */
+	assert(g_attached_ops->leave() == 0);
+	assert(g_hw_vdev_dirty);
+	assert(g_attached_ops->join(&jn) == 0); /* would fail ETIMEDOUT if dirty vdev wasn't cleaned! */
+	assert(!g_hw_vdev_dirty && g_nw_state == 6 && g_net_link_up);
+	assert(g_nw_scan_calls == scans_before + 1);
+
+	/* 8. Direct AP switch while already connected (NW_STA_UP -> join(AP2)):
+	 *    drains AP1 (dirtying vdev) AND cleans vdev via 1 air scan before connecting to AP2! */
+	scans_before = g_nw_scan_calls;
+	assert(g_attached_ops->join(&jn) == 0);
+	assert(!g_hw_vdev_dirty && g_nw_state == 6 && g_net_link_up);
+	assert(g_nw_scan_calls == scans_before + 1);
+
+	/* 9. Failed join (NW_RES_TIMEOUT) marks vdev_dirty + clears coalesce timer -> immediate direct retry cleans vdev! */
+	scans_before = g_nw_scan_calls;
+	assert(g_attached_ops->leave() == 0);
+	assert(g_attached_ops->scan(&sc) == 0);
+	assert(g_nw_scan_calls == scans_before + 1);
+	g_nw_fail_next_connect_timeout = true;
+	assert(g_attached_ops->join(&jn) == ETIMEDOUT);
+	assert(g_hw_vdev_dirty && !g_net_link_up);
+	assert(g_attached_ops->join(&jn) == 0);
+	assert(!g_hw_vdev_dirty && g_nw_state == 6 && g_net_link_up);
+	assert(g_nw_scan_calls == scans_before + 2);
+
 	printf("[PASS] test_dada_wlan_sleep_disconnect_reconnect\n");
+}
+
+static void
+test_unsolicited_join_failure_suppression(void)
+{
+	/* Ensure modern event payload mode and known prior join_result */
+	g_sta_present = true;
+	g_sta_powered = true;
+	g_sta_state.phase = REDWOOD_STA_IDLE;
+	join_modern = true;
+	join_requested = false;
+	join_result = 1;
+
+	/* 1. Unsolicited internal rejoin failure (e.g., if_down_rejoin ETIMEDOUT):
+	 *    MUST NOT post EVENT_ASSOC_DONE and MUST NOT clobber join_result (prevents wifid AutoJoin backoff)! */
+	reset_kevs();
+	redwood_apple80211_event(REDWOOD_STA_JOIN_DONE, ETIMEDOUT);
+	assert(g_kev_count == 0);
+	assert(join_result == 1);
+
+	/* 2. Unsolicited internal rejoin SUCCESS: MUST STILL post EVENT_ASSOC_DONE (result=1)! */
+	reset_kevs();
+	g_sta_state.phase = REDWOOD_STA_JOINED;
+	redwood_apple80211_event(REDWOOD_STA_JOIN_DONE, 0);
+	assert(g_kev_count == 1 && g_kev_codes[0] == EVENT_ASSOC_DONE);
+	assert(join_result == 1);
+
+	/* 3. Explicit wifid SET 20 (ASSOCIATE) failure: MUST STILL post EVENT_ASSOC_DONE (result=9) & clear join_requested! */
+	struct apple80211_assoc_16 a16;
+	memset(&a16, 0, sizeof(a16));
+	a16.params.ssid_length = 4;
+	memcpy(a16.params.ssid, "Test", 4);
+	assert(do_ioctl(true, 20, 0, &a16, sizeof(a16), NULL) == 0);
+	assert(join_requested == true);
+	reset_kevs();
+	g_sta_state.phase = REDWOOD_STA_IDLE;
+	redwood_apple80211_event(REDWOOD_STA_JOIN_DONE, ETIMEDOUT);
+	assert(g_kev_count == 1 && g_kev_codes[0] == EVENT_ASSOC_DONE);
+	assert(join_result == 9 && join_requested == false);
+
+	printf("[PASS] test_unsolicited_join_failure_suppression\n");
 }
 
 int
@@ -756,8 +841,9 @@ main(void)
 	test_23g90_ioctl_gaps();
 	test_preattach_channels_and_enxio_preservation();
 	test_deauth_reason_and_scancache_clear();
+	test_unsolicited_join_failure_suppression();
 	test_dada_wlan_sleep_disconnect_reconnect();
-	printf("ALL WIFI APPLE80211 & DADA_WLAN HOST TESTS PASSED (4/4)\n");
+	printf("ALL WIFI APPLE80211 & DADA_WLAN HOST TESTS PASSED (5/5)\n");
 	return 0;
 }
 """
@@ -846,7 +932,7 @@ static pthread_mutex_t g_ev_mtx = PTHREAD_MUTEX_INITIALIZER;
 static unsigned g_ev_power_on = 0, g_ev_power_off = 0, g_ev_link_up = 0, g_ev_link_down = 0;
 static unsigned g_ev_join_ok = 0, g_ev_scan_done = 0;
 static unsigned g_op_power_off = 0, g_op_power_on = 0, g_op_join = 0, g_op_leave = 0, g_op_scan = 0;
-static bool g_fail_next_join_enoent = false;
+static int g_fail_next_join_err = 0;
 static char g_last_join_ssid[33];
 static enum redwood_sta_phase g_mock_phase = REDWOOD_STA_IDLE;
 
@@ -886,11 +972,12 @@ static void mock_heard(void (*each)(const struct redwood_sta_bss *, void *), voi
 static int mock_join(const struct redwood_sta_join *w) {
 	pthread_mutex_lock(&g_ev_mtx);
 	g_op_join++;
-	if (g_fail_next_join_enoent) {
-		g_fail_next_join_enoent = false;
+	if (g_fail_next_join_err != 0) {
+		int err = g_fail_next_join_err;
+		g_fail_next_join_err = 0;
 		g_mock_phase = REDWOOD_STA_IDLE;
 		pthread_mutex_unlock(&g_ev_mtx);
-		return ENOENT;
+		return err;
 	}
 	memset(g_last_join_ssid, 0, sizeof(g_last_join_ssid));
 	memcpy(g_last_join_ssid, w->ssid, w->ssid_length <= 32 ? w->ssid_length : 32);
@@ -972,7 +1059,7 @@ main(void)
 	assert(redwood_sta_ask_join(&jn) == ENETDOWN);
 
 	/* Simulate stale BSS cache (first rejoin returns ENOENT -> automatic 1-shot scan + retry succeeds!) */
-	g_fail_next_join_enoent = true;
+	g_fail_next_join_err = ENOENT;
 	unsigned prev_scans_a1 = g_op_scan;
 	unsigned prev_link_up = g_ev_link_up;
 	redwood_sta_if_flags(true);
@@ -982,9 +1069,10 @@ main(void)
 	assert(g_ev_link_up == prev_link_up + 1 && sta_joined && redwood_sta_powered());
 	assert(!if_down_suspended && !if_down_rejoin);
 
-	/* Case A2 (exact v12 live scenario): `ifconfig en0 down`, then wifid reflexively sends
+	/* Case A2 (exact v12/v13 live scenario): `ifconfig en0 down`, then wifid reflexively sends
 	 *   SET 22 (DISASSOCIATE) + SET 19 (POWER=0) in reaction to RTM_IFINFO(IFF_UP=0);
-	 *   `ifconfig en0 up` MUST restore POWER=1 + post EVENT_POWER_CHANGED(1) + auto-rejoin "HomeWiFi"! */
+	 *   `ifconfig en0 up` MUST restore POWER=1 + post EVENT_POWER_CHANGED(1) + auto-rejoin "HomeWiFi"
+	 *   (including automatic 1-shot scan + retry on transient ETIMEDOUT)! */
 	redwood_sta_if_flags(false);
 	wait_idle();
 	assert(redwood_sta_ask_leave() == 0);
@@ -992,12 +1080,15 @@ main(void)
 	wait_idle();
 	assert(!redwood_sta_powered() && if_down_suspended && if_down_wifid_powered_off && if_down_rejoin);
 
+	g_fail_next_join_err = ETIMEDOUT;
+	unsigned prev_scans_a2 = g_op_scan;
 	unsigned prev_pwr_on = g_ev_power_on;
 	unsigned prev_link_up2 = g_ev_link_up;
 	redwood_sta_if_flags(true);
 	wait_idle();
 	assert(redwood_sta_powered() && g_op_power_on >= 1 && g_ev_power_on == prev_pwr_on + 1);
-	assert(g_op_join == 4 && strcmp(g_last_join_ssid, "HomeWiFi") == 0);
+	assert(g_op_scan == prev_scans_a2 + 1);
+	assert(g_op_join == 5 && strcmp(g_last_join_ssid, "HomeWiFi") == 0);
 	assert(g_ev_link_up == prev_link_up2 + 1 && sta_joined && !if_down_suspended && !if_down_wifid_powered_off);
 
 	/* Case B: Explicit user DISASSOCIATE while en0 is UP clears last_joined; ifconfig down->up MUST NOT rejoin, wakes scan instead */
@@ -1009,7 +1100,7 @@ main(void)
 	wait_idle();
 	redwood_sta_if_flags(true);
 	wait_idle();
-	assert(g_op_join == 4); /* did NOT rejoin forgotten network! */
+	assert(g_op_join == 5); /* did NOT rejoin forgotten network! */
 	assert(g_op_scan == prev_scans + 1); /* woke wifid with fresh scan! */
 
 	/* Case C: Explicit user POWER off (Settings switch) + ifconfig down->up MUST keep radio OFF */

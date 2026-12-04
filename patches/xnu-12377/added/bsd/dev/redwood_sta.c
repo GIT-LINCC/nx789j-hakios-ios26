@@ -153,7 +153,7 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			redwood_apple80211_event(REDWOOD_STA_LINK, 0);
 		} else if (do_join) {
 			error = ops->join(&join);
-			if (error == ENOENT) {
+			if (error == ENOENT || error == ETIMEDOUT) {
 				bool retry = false;
 
 				lck_mtx_lock(&sta_lock);
@@ -358,7 +358,7 @@ void
 redwood_sta_if_flags(bool up)
 {
 	bool wake = false;
-	bool was_on, was_joined, susp, rejoin, pwr_restore = false;
+	bool was_on, was_joined, susp, rejoin = false, pwr_restore = false;
 
 	lck_mtx_lock(&sta_lock);
 	if (sta_ops == NULL) {
@@ -403,6 +403,7 @@ redwood_sta_if_flags(bool up)
 				asked_join_what = last_joined;
 				asked_join = true;
 				asked_leave = false;
+				rejoin = true;
 				wake = true;
 			} else if (!sta_joined && !asked_join && asked_scans_count == 0) {
 				if_down_rejoin = false;
@@ -415,7 +416,9 @@ redwood_sta_if_flags(bool up)
 		}
 	}
 	susp = if_down_suspended;
-	rejoin = if_down_rejoin;
+	if (!up) {
+		rejoin = if_down_rejoin;
+	}
 	lck_mtx_unlock(&sta_lock);
 	printf("sta: if_flags up=%d (on=%d joined=%d susp=%d rejoin=%d pwr_restore=%d wake=%d)\n",
 	    up ? 1 : 0, was_on ? 1 : 0, was_joined ? 1 : 0, susp ? 1 : 0, rejoin ? 1 : 0,
