@@ -313,6 +313,8 @@ bool spg3_validate_live_ltm203_bundle(const uint8_t lut_mc_256[256], const uint8
 /* Pure math & SPG3/SPG4 validation + DS16/DS2 alignment helpers (host-tested under ASan+UBSan). */
 bool spg3_parse_and_validate(const uint8_t *blob, size_t blob_size, struct spg3_parsed *out);
 bool spg4_parse_and_validate(const uint8_t *blob, size_t blob_size, struct spg4_parsed *out);
+/* Stock AECXCore noise-equivalent ISO = 100 * sensor_gain * digital_gain * drc_gain (clamped [50, 12800]). */
+float spg4_effective_noise_iso(float sensor_gain, float digital_gain, float drc_gain);
 uint32_t spg4_select_iso_preset(const struct spg4_parsed *p, float iso, bool *found_out);
 uint32_t spg4_select_adrc_preset(const struct spg4_parsed *p, float drc, bool *found_out);
 uint32_t spg4_encode_ica1_f24(double val);
@@ -356,6 +358,7 @@ struct spg4_burst_align_result {
 	uint32_t align_failed;
 	uint32_t blur_dropped;
 	float    max_shift_px;
+	float    sharp_scores[SPG4_MAX_RAW_FRAMES];    /* per-frame center-weighted sharpness scores */
 	uint32_t ordered_src_idx[SPG4_MAX_RAW_FRAMES]; /* [0]=anchor, [1..N-1]=non-anchor (or anchor on drop) */
 	uint32_t ica_mats[SPG4_MAX_RAW_FRAMES][9];     /* [b] for non-anchor slot b+1 */
 };

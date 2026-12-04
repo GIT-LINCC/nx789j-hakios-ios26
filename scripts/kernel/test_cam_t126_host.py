@@ -1500,6 +1500,25 @@ def main():
     assert "(P.video_range != 0u) ? 22 : 6" in enh_txt, "GPU shader isp_still_enhance_nv12.comp shadow_sat_q8 out of sync"
     print("  trial-138/139 optical-zone AF + BT.709 + 4K demosaic + photographic S-curve invariants PASS")
 
+    # 11. N3b (trial-155) Stock RedMagic 10 Pro full EXIF + pre-shutter micro-CDAF + noise-equivalent ISO invariants
+    for needle in (
+        "make_shot_env",
+        '"FocalLength"',
+        '"FocalLenIn35mmFilm"',
+        '"FNumber"',
+        '"ExposureTime"',
+        '"ISOSpeedRatings"',
+        "5.43",
+        "1.88",
+        "still_af_retried",
+        "pre-shutter sharpness drop",
+        "pdaf settle drop",
+    ):
+        assert needle in stream_src, f"missing N3b (t155) EXIF/AF invariant in camera_device_stream.inc: {needle}"
+    sp_src = (userland / "camera_isp_spectra.c").read_text(encoding="utf-8")
+    assert "spg4_effective_noise_iso(" in sp_src, "missing N3b noise-equivalent ISO helper in camera_isp_spectra.c"
+    print("  trial-155 N3b Stock EXIF + pre-shutter micro-CDAF + noise-equivalent ISO invariants PASS")
+
 
 if __name__ == "__main__":
     main()

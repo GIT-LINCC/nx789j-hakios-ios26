@@ -237,9 +237,36 @@ frame_metadata(const struct isp *isp, const struct redwood_camera_frame *f, CFSt
 
 struct shot_env {
 	float           lux, cct;
+	double          exposure_time;
+	int32_t         iso;
 	bool            redeye, flash_lit, torch;
 	int32_t         exif_orientation;
 };
+
+static struct shot_env
+make_shot_env(const struct stream *s, const struct isp *isp, const struct redwood_camera_frame *f)
+{
+	double exp_sec = (f != NULL && f->exposure_lines != 0 && f->line_ns != 0)
+	    ? (f->exposure_lines * (double)f->line_ns / 1e9) : 0.0;
+	float sg = (f != NULL && f->gain_unity > 0 && f->gain > 0)
+	    ? ((float)f->gain / (float)f->gain_unity) : 1.0f;
+	float dg = (isp != NULL && isp->digital > 0.5f && isfinite(isp->digital)) ? isp->digital : 1.0f;
+	float drc = (isp != NULL && isp->drc >= 1.0f && isfinite(isp->drc)) ? isp->drc : 1.0f;
+	int32_t iso = (int32_t)lroundf(spg4_effective_noise_iso(sg, dg, drc));
+	if (iso < 50) {
+		iso = 50;
+	}
+	return (struct shot_env){
+		.lux              = s->last_lux,
+		.cct              = s->last_cct,
+		.exposure_time    = exp_sec,
+		.iso              = iso,
+		.redeye           = s->still_redeye_wanted,
+		.flash_lit        = s->flash_lit,
+		.torch            = s->torch >= 0,
+		.exif_orientation = still_exif_orientation(s),
+	};
+}
 
 static CVPixelBufferRef
 picture_buffer(struct output *out, uint32_t *pf, uint32_t *width, uint32_t *height)
@@ -574,10 +601,38 @@ attach_metadata(struct stream *s, struct output *out, CVPixelBufferRef pb, CFDic
 		if (env->redeye) {
 			put(m, "RedEyeAuxiliaryImage", CFRetain(kCFBooleanTrue));
 		}
-		if (env->torch) {
+		{
 			CFMutableDictionaryRef exif = (CFMutableDictionaryRef)new_dict();
-
-			put(exif, "Flash", number_i32(env->flash_lit ? 1 : 16));
+			/* Stock RedMagic 10 Pro (NX789J) optical lens parameters verified from Android 15 EXIF */
+			double focal_mm = 5.43, f_number = 1.88;
+			int32_t focal_35mm = 24;
+			if (s->camera->sensor == 3u) {
+				focal_mm = 2.09;
+				f_number = 2.20;
+				focal_35mm = 14;
+			} else if (s->camera->sensor == 2u) {
+				focal_mm = 3.22;
+				f_number = 2.00;
+				focal_35mm = 26;
+			}
+			put(exif, "FocalLength", number_f(focal_mm));
+			put(exif, "FocalLenIn35mmFilm", number_i32(focal_35mm));
+			put(exif, "FNumber", number_f(f_number));
+			if (env->exposure_time > 0.0 && isfinite(env->exposure_time)) {
+				put(exif, "ExposureTime", number_f(env->exposure_time));
+			}
+			if (env->iso > 0) {
+				CFTypeRef iso_num = number_i32(env->iso);
+				if (iso_num != NULL) {
+					CFArrayRef iso_arr = CFArrayCreate(NULL, (const void **)&iso_num, 1,
+					    &kCFTypeArrayCallBacks);
+					CFRelease(iso_num);
+					if (iso_arr != NULL) {
+						put(exif, "ISOSpeedRatings", iso_arr);
+					}
+				}
+			}
+			put(exif, "Flash", number_i32((env->torch && env->flash_lit) ? 1 : 16));
 			put(m, "{Exif}", exif);
 		}
 	}
@@ -681,8 +736,7 @@ deliver_ex(struct stream *s, struct output *out, const struct isp *isp, const st
 		save_out->video_range = vr;
 	}
 	CVBufferSetAttachments(pb, vr ? colour_attachments_video() : colour_attachments(), kCVAttachmentMode_ShouldPropagate);
-	env = (struct shot_env){ s->last_lux, s->last_cct, s->still_redeye_wanted, s->flash_lit, s->torch >= 0,
-	    still_exif_orientation(s) };
+	env = make_shot_env(s, isp, f);
 	attach_metadata(s, out, pb, metadata, isp, &env);
 
 	CMTime pts = CMClockMakeHostTimeFromSystemUnits(pts_ticks != 0 ? pts_ticks : f->time);
@@ -843,8 +897,8 @@ still_run(void *context)
 }
 
 static struct still_job *
-still_prepare(struct stream *s, struct output *out, const struct isp *isp, uint32_t frame_bytes,
-    CFDictionaryRef metadata)
+still_prepare(struct stream *s, struct output *out, const struct isp *isp, const struct redwood_camera_frame *f,
+    uint32_t frame_bytes, CFDictionaryRef metadata)
 {
 	uint32_t pf, width, height;
 	int slot_idx = -1;
@@ -886,8 +940,7 @@ still_prepare(struct stream *s, struct output *out, const struct isp *isp, uint3
 	j->metadata = metadata != NULL ? (CFDictionaryRef)CFRetain(metadata) : NULL;
 	j->isp = *isp;
 	j->isp.tuning = NULL;
-	j->env = (struct shot_env){ s->last_lux, s->last_cct, s->still_redeye_wanted, s->flash_lit, s->torch >= 0,
-	    still_exif_orientation(s) };
+	j->env = make_shot_env(s, isp, f);
 	j->pf = pf;
 	j->width = width;
 	j->height = height;
@@ -1007,6 +1060,8 @@ struct af {
 	unsigned        pdaf_stale_wait;
 	unsigned        fine_ext;
 	uint32_t        fine_span;
+	float           cur_sharpness;
+	float           cur_level;
 	/* Stock Qualcomm cam3ad client (shared by worker 3A & PDLib) */
 	struct cam3ad_client *cam3ad;
 	float           cur_gain;
@@ -1438,6 +1493,8 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 		return;
 	}
 	sharpness = isp_sharpness(f, raw, window[0], window[1], window[2], window[3], &level);
+	af->cur_sharpness = sharpness;
+	af->cur_level = level;
 
 	switch (af->state) {
 	case AF_WATCH: {
@@ -1784,9 +1841,21 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 		return;
 	}
 	case AF_SETTLE: {
-		/* Self-verifying settle check for CDAF paths: if settled sharpness collapsed >22% below the
-		 * best searched peak, or a quick hill-climb settled weakly (<0.25) on a well-lit scene, run
-		 * one 7-point optical sweep. Skip for closed-loop 2PD PDAF locks (sharp[] isn't a CDAF curve). */
+		/*
+		 * Self-verifying settle check for BOTH 2PD PDAF and CDAF paths:
+		 * - PDAF quick-lock drop (e.g. handheld IMG_0224 0.443 -> 0.271, -39% collapse): run ONE fast
+		 *   +/-6 DAC 3-point micro-CDAF polish (<=60ms) rather than committing a soft lock!
+		 * - CDAF path peak drop or weak lit hill-climb: run one 7-point optical sweep.
+		 */
+		bool pdaf_drop = af->used_pdaf && (af->sharp[af->best] >= 0.15f && sharpness < af->sharp[af->best] * 0.78f);
+		if (!af->settle_retried && pdaf_drop) {
+			af->settle_retried = true;
+			af->used_pdaf = false;
+			say("focus: pdaf settle drop at %u (%.3f vs ref %.3f, lv=%.1f) — running +/-6 DAC micro-CDAF",
+			    af->at, sharpness, af->sharp[af->best], level);
+			af_start_fine(device, af, af->at, 6u);
+			return;
+		}
 		bool peak_drop = !af->used_pdaf && (af->sharp[af->best] >= 0.15f && sharpness < af->sharp[af->best] * 0.78f);
 		bool weak_lit_hill = !af->used_pdaf && (level >= 20.0f && sharpness < 0.25f && af->steps <= 6u);
 		bool allow_resweep = !(af->video_recording && !af->user_triggered);
@@ -2689,6 +2758,7 @@ worker(void *context)
 			}
 		}
 		bool hold_still = false;
+		bool need_pre_shutter_polish = false;
 		if (in_mfnr_burst) {
 			hold_still = true;
 		} else if (s->stills_wanted > 0 && !s->still_redeye_wanted && s->still_flash_wanted && s->torch >= 0) {
@@ -2778,10 +2848,24 @@ worker(void *context)
 			 * Cold-open / active-focus shutter guard: if the user taps shutter while AE is warming up
 			 * or AF is actively locking focus (WAIT_AE/STEADY/PDAF/HILL/SEARCH/FINE/SETTLE), hold briefly
 			 * (<=45 frames, ~1.5s max at 30fps) so the photograph lands sharp and exposed like Android.
+			 * Also guard against pre-shutter sharpness collapse (>22% drop under steady brightness):
+			 * trigger ONE fast +/-6 DAC 3-point micro-CDAF polish (<=60ms) before starting the 5F burst.
 			 */
 			bool wait_af = (f->focus != REDWOOD_CAMERA_NO_FOCUS && !af_locked && (!af.settled || af_searching));
 			bool wait_ae = (s->frames < 4u);
-			if ((wait_af || wait_ae) && s->still_wait_frames < 45u) {
+			bool pre_drop = (!wait_af && !wait_ae &&
+			    f->focus != REDWOOD_CAMERA_NO_FOCUS && !af_locked && af.settled && !af_searching &&
+			    !s->still_af_retried && af.sharpness >= 0.15f && af.cur_sharpness > 0.0f &&
+			    af.cur_sharpness < af.sharpness * 0.78f &&
+			    fabsf(af.cur_level - af.level) <= 0.25f * fmaxf(af.level, 8.0f));
+			if (pre_drop && s->still_wait_frames < 40u) {
+				s->still_af_retried = true;
+				s->still_wait_frames++;
+				need_pre_shutter_polish = true;
+				hold_still = true;
+				say("still capture pre-shutter sharpness drop at %u (%.3f vs locked %.3f, lv=%.1f) — running +/-6 DAC micro-CDAF",
+				    af.at, af.cur_sharpness, af.sharpness, af.cur_level);
+			} else if ((wait_af || wait_ae) && s->still_wait_frames < 45u) {
 				if (s->still_wait_frames == 0u) {
 					say("still capture waiting for focus/AE lock (frame=%llu focus=%u settled=%u searching=%u)",
 					    (unsigned long long)s->frames, af.at, af.settled ? 1u : 0u, af_searching ? 1u : 0u);
@@ -2795,6 +2879,7 @@ worker(void *context)
 			}
 		} else {
 			s->still_wait_frames = 0u;
+			s->still_af_retried = false;
 		}
 		bool want_mfnr_burst = !in_mfnr_burst && s->stills_wanted > 0 && !hold_still &&
 		    !s->still_redeye_wanted && !s->flash_lit &&
@@ -2830,7 +2915,7 @@ worker(void *context)
 				continue;
 			}
 			if (still) {
-				struct still_job *j = still_prepare(s, out, &isp, (uint32_t)bytes, metadata);
+				struct still_job *j = still_prepare(s, out, &isp, f, (uint32_t)bytes, metadata);
 				if (j != NULL) {
 					uint32_t rbytes = f->stride * f->height;
 					uint8_t *bbuf = NULL;
@@ -2930,6 +3015,7 @@ worker(void *context)
 		if (gave_still && s->stills_wanted > 0) {
 			s->stills_wanted--;
 			s->still_redeye_wanted = false;
+			s->still_af_retried = false;
 			if (live_photo_on && s->live_ring_count > 0u) {
 				say("live-photo: captured still with %u buffered timeline frames (window=%.2fs)",
 				    s->live_ring_count, (double)s->live_ring_count / 30.0);
@@ -2958,6 +3044,13 @@ worker(void *context)
 			}
 		}
 		pthread_mutex_unlock(&s->lock);
+		if (need_pre_shutter_polish) {
+			af.began = mach_absolute_time();
+			af.steps = 0;
+			af.used_pdaf = false;
+			af.settle_retried = true;
+			af_start_fine(device, &af, af.at, 6u);
+		}
 		for (unsigned k = 0; k < pending_still_count; k++) {
 			still_dispatch(s, pending_stills[k], buffer);
 		}
@@ -3057,6 +3150,7 @@ stream_start(CMBaseObjectRef o)
 	s->state = CAM_STREAM_ACTIVE;
 	s->frames = 0;
 	s->still_wait_frames = 0;
+	s->still_af_retried = false;
 	say("stream: the graph starts the stream (format %d)", s->format_index);
 	if (pthread_create(&s->worker, NULL, worker, o) != 0) {
 		s->state = CAM_STREAM_STOPPED;
@@ -3103,6 +3197,7 @@ stream_stop(CMBaseObjectRef o)
 	s->still_night_wanted = false;
 	s->stills_wanted = 0;
 	s->still_wait_frames = 0;
+	s->still_af_retried = false;
 	pthread_mutex_unlock(&s->lock);
 	return 0;
 }

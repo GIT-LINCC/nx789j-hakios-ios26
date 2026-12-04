@@ -473,7 +473,7 @@ test_hwliq_abi_fp128_and_triggers(void)
 	cam3ad_hwliq_pack_triggers(&tin, master, mask);
 	assert(fabsf(master[CAM3AD_TRIG_LUX_IDX] - 347.1f) < 1e-4f);
 	assert(fabsf(master[CAM3AD_TRIG_GAIN] - 4.5f) < 1e-4f);
-	assert(fabsf(master[CAM3AD_TRIG_EFFECTIVE_GAIN] - 4.5f) < 1e-4f);
+	assert(fabsf(master[CAM3AD_TRIG_EFFECTIVE_GAIN] - (4.5f * 1.25f)) < 1e-4f);
 	assert(fabsf(master[CAM3AD_TRIG_DRC_GAIN] - 1.25f) < 1e-4f);
 	assert(fabsf(master[CAM3AD_TRIG_CCT] - 5000.0f) < 1e-4f);
 	assert(fabsf(master[CAM3AD_TRIG_LED_IDX]) < 1e-6f);
@@ -559,7 +559,105 @@ test_hwliq_abi_fp128_and_triggers(void)
 	assert(!cam3ad_hwliq_get_slot_layout(CAM3AD_HWLIQ_SLOT_COUNT, &dummy_lay));
 	assert(!cam3ad_hwliq_fill_aux_desc(CAM3AD_HWLIQ_SLOT_COUNT, (uint8_t *)&dummy_lay, sizeof(dummy_lay), &dummy_lay, NULL));
 
-	printf("  [PASS] N1a cam3ad_hwliq (ABI + 7-mod pAuxBuf/interp layouts + fp128 llroundl + 104-slot triggers)\n");
+	/* N3b (t155): verify binary-verified SWTMC201 -> LTM203 input/handoff packers (fixes ms=0,0 / fdiv-by-0) */
+	{
+		uint8_t sw_in[0x78];
+		memset(sw_in, 0, sizeof(sw_in));
+		cam3ad_hwliq_prepare_swtmc_in(sw_in, sizeof(sw_in), 2.40f, 1.50f);
+		float got_drc = 0.0f, got_db = 0.0f, got_sr = 0.0f;
+		memcpy(&got_drc, sw_in + 0x08u, 4u);
+		memcpy(&got_db,  sw_in + 0x14u, 4u);
+		memcpy(&got_sr,  sw_in + 0x34u, 4u);
+		assert(fabsf(got_drc - 2.40f) < 1e-5f);
+		assert(fabsf(got_db  - 1.50f) < 1e-5f);
+		assert(fabsf(got_sr  - 1.00f) < 1e-5f);
+
+		/* Invalid/NaN/sub-unity inputs clamped cleanly to 1.0f (never 0.0f!) */
+		cam3ad_hwliq_prepare_swtmc_in(sw_in, sizeof(sw_in), 0.0f, NAN);
+		memcpy(&got_drc, sw_in + 0x08u, 4u);
+		memcpy(&got_db,  sw_in + 0x14u, 4u);
+		assert(fabsf(got_drc - 1.0f) < 1e-5f && fabsf(got_db - 1.0f) < 1e-5f);
+
+		/* LTM203 handoff: simulate exact RedMagic 10 Pro tmc20_sw_v2[0] (GTM=0.20, LTM1=0.80, LTM2=0.00):
+		 *   - writes +0x10 = 1
+		 *   - LTM1 (+0x54/+0x70/+0x100) holds the REAL 80%-ADRC curve (ky > kx) + 60B spline
+		 *   - LTM2 (+0x8c/+0xa8/+0x13c) holds an IDENTITY (y == x) curve + zero spline!
+		 * ltm203_ipe_v2[0] (rsvd+0x154 = 2) reads LTM2 -> prepare_ltm_in MUST mirror LTM1 (knees + spline)
+		 * into LTM2 AND upgrade +0x10 from 1 -> 3! */
+		uint8_t ltm_in[0x6d8];
+		uint8_t tmc_out[0x1800];
+		memset(ltm_in, 0, sizeof(ltm_in));
+		memset(tmc_out, 0, sizeof(tmc_out));
+		static const float kx[7] = { 0.0f, 0.08f, 0.20f, 0.40f, 0.65f, 0.85f, 1.0f };
+		static const float ky[7] = { 0.0f, 0.16f, 0.34f, 0.56f, 0.78f, 0.92f, 1.0f };
+		float sp1[15];
+		for (int si = 0; si < 15; si++) sp1[si] = 0.125f * (float)(si + 1);
+		uint32_t init_mask = 1u;
+		memcpy(tmc_out + 0x10u,  &init_mask, 4u);
+		memcpy(tmc_out + 0x54u,  kx,  sizeof(kx));
+		memcpy(tmc_out + 0x70u,  ky,  sizeof(ky));
+		memcpy(tmc_out + 0x100u, sp1, sizeof(sp1));
+		/* Identity LTM2 (y == x, zero spline) */
+		memcpy(tmc_out + 0x8cu,  kx,  sizeof(kx));
+		memcpy(tmc_out + 0xa8u,  kx,  sizeof(kx));
+		assert(cam3ad_hwliq_prepare_ltm_in(ltm_in, sizeof(ltm_in), tmc_out, sizeof(tmc_out), 2.40f, 4096u, 3072u));
+
+		uintptr_t wired_p = 0;
+		uint32_t np = 0u, w0 = 0u, h0 = 0u, b8 = 1u, ups = 0u, tmc_mask = 0u;
+		float fb_den = 0.0f, fb_num = 0.0f, tmc_drc = 0.0f;
+		memcpy(&wired_p,  ltm_in + 0x550u, sizeof(wired_p));
+		memcpy(&np,       ltm_in + 0x57cu, 4u);
+		memcpy(&ups,      ltm_in + 0x588u, 4u);
+		memcpy(&w0,       ltm_in + 0x420u, 4u);
+		memcpy(&h0,       ltm_in + 0x430u, 4u);
+		memcpy(&fb_den,   ltm_in + 0x6b0u, 4u);
+		memcpy(&fb_num,   ltm_in + 0x6b4u, 4u);
+		memcpy(&b8,       ltm_in + 0x6b8u, 4u);
+		memcpy(&tmc_mask, tmc_out + 0x10u, 4u);
+		memcpy(&tmc_drc,  tmc_out + 0x14u, 4u);
+		assert(wired_p == (uintptr_t)tmc_out);
+		assert(np == 1u && ups == 1u && w0 == 4096u && h0 == 3072u && ltm_in[0x58cu] == 0x80u);
+		assert(fabsf(fb_den - 1.0f) < 1e-5f && fabsf(fb_num - 2.40f) < 1e-5f && b8 == 0u);
+		assert((tmc_mask & 0x3u) == 0x3u && fabsf(tmc_drc - 2.40f) < 1e-5f);
+		/* Verify LTM1 knees + 60B spline were mirrored bit-exact into LTM2 */
+		assert(memcmp(tmc_out + 0x8cu,  kx,  sizeof(kx))  == 0);
+		assert(memcmp(tmc_out + 0xa8u,  ky,  sizeof(ky))  == 0);
+		assert(memcmp(tmc_out + 0x13cu, sp1, sizeof(sp1)) == 0);
+
+		/* Symmetric case: tmc20_sw_v2[5..9] (LTM2 active, LTM1 identity) must mirror LTM2 -> LTM1 */
+		memset(tmc_out, 0, sizeof(tmc_out));
+		memset(ltm_in, 0, sizeof(ltm_in));
+		uint32_t m2 = 2u;
+		memcpy(tmc_out + 0x10u,  &m2, 4u);
+		memcpy(tmc_out + 0x54u,  kx,  sizeof(kx));
+		memcpy(tmc_out + 0x70u,  kx,  sizeof(kx));
+		memcpy(tmc_out + 0x8cu,  kx,  sizeof(kx));
+		memcpy(tmc_out + 0xa8u,  ky,  sizeof(ky));
+		memcpy(tmc_out + 0x13cu, sp1, sizeof(sp1));
+		assert(cam3ad_hwliq_prepare_ltm_in(ltm_in, sizeof(ltm_in), tmc_out, sizeof(tmc_out), 2.00f, 4096u, 3072u));
+		memcpy(&tmc_mask, tmc_out + 0x10u, 4u);
+		assert(tmc_mask == 0x3u);
+		assert(memcmp(tmc_out + 0x70u,  ky,  sizeof(ky))  == 0);
+		assert(memcmp(tmc_out + 0x100u, sp1, sizeof(sp1)) == 0);
+
+		/* Identity-only LTM1 with zero LTM2 must NOT forge bit 1 (no active curve to mirror) */
+		memset(tmc_out, 0, sizeof(tmc_out));
+		memset(ltm_in, 0, sizeof(ltm_in));
+		memcpy(tmc_out + 0x54u, kx, sizeof(kx));
+		memcpy(tmc_out + 0x70u, kx, sizeof(kx));
+		assert(cam3ad_hwliq_prepare_ltm_in(ltm_in, sizeof(ltm_in), tmc_out, sizeof(tmc_out), 1.00f, 4096u, 3072u));
+		memcpy(&tmc_mask, tmc_out + 0x10u, 4u);
+		assert(tmc_mask == 0x1u);
+
+		/* All-zero or NaN TMC knee points must NOT wire pOutTmc (safe fallback to non-zero 0x6b0/0x6b4) */
+		memset(tmc_out, 0, sizeof(tmc_out));
+		memset(ltm_in, 0, sizeof(ltm_in));
+		assert(!cam3ad_hwliq_prepare_ltm_in(ltm_in, sizeof(ltm_in), tmc_out, sizeof(tmc_out), 1.80f, 4096u, 3072u));
+		memcpy(&wired_p, ltm_in + 0x550u, sizeof(wired_p));
+		assert(wired_p == 0);
+	}
+
+	printf("  [PASS] N1a/N3b cam3ad_hwliq (ABI + 7-mod pAuxBuf + fp128 + EFFECTIVE_GAIN + SWTMC201->LTM203 handoff)\n");
 }
 
 static void

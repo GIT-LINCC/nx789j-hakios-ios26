@@ -128,7 +128,7 @@ cam3ad_hwliq_pack_triggers(const cam3ad_hwliq_eval_in_t *in,
 	set_trigger_slot(master, mask, CAM3AD_TRIG_LENS_ZOOM,           1.0f);
 	set_trigger_slot(master, mask, CAM3AD_TRIG_LED_SENSITIVITY,     led_sens);
 	set_trigger_slot(master, mask, CAM3AD_TRIG_IFE_SCALE_RATIO,     1.0f);
-	set_trigger_slot(master, mask, CAM3AD_TRIG_EFFECTIVE_GAIN,      gain);
+	set_trigger_slot(master, mask, CAM3AD_TRIG_EFFECTIVE_GAIN,      gain * drc);
 	set_trigger_slot(master, mask, CAM3AD_TRIG_PRE_NR_SCALE_RATIO,  1.0f);
 	set_trigger_slot(master, mask, CAM3AD_TRIG_POST_NR_SCALE_RATIO, 1.0f);
 	set_trigger_slot(master, mask, CAM3AD_TRIG_SR_SCALE_RATIO,      1.0f);
@@ -281,6 +281,147 @@ cam3ad_hwliq_verify_abi_layout(void)
 		}
 	}
 	return true;
+}
+
+void
+cam3ad_hwliq_prepare_swtmc_in(uint8_t *in_buf, uint32_t in_size,
+    float drc_gain, float dark_boost)
+{
+	if (in_buf == NULL || in_size < 0x48u) {
+		return;
+	}
+	float drc = (isfinite(drc_gain) && drc_gain >= 1.0f && drc_gain <= 16.0f) ? drc_gain : 1.0f;
+	float db  = (isfinite(dark_boost) && dark_boost >= 1.0f && dark_boost <= 16.0f) ? dark_boost : 1.0f;
+	float one = 1.0f;
+	float zero = 0.0f;
+	/* Verified libhwliqinterface2.so @0xdf404..0xdf4d4:
+	 *   +0x08 (s4)  = total DRC gain (>= 1.0f; divisor in fdiv s5, s12, s4 @0xdf4d4!)
+	 *   +0x14 (s16) = dark_boost_gain (>= 1.0f; @0xdf404 -> (db - 1) * weight + 1)
+	 *   +0x34 (s15) = tone/WB scale ratio (1.0f)
+	 *   +0x44 (s8)  = face area ratio (0.0f) */
+	memcpy(in_buf + 0x08u, &drc,  sizeof(drc));
+	memcpy(in_buf + 0x14u, &db,   sizeof(db));
+	memcpy(in_buf + 0x34u, &one,  sizeof(one));
+	memcpy(in_buf + 0x44u, &zero, sizeof(zero));
+}
+
+static bool
+hwliq_tmc_knees_inspect(const uint8_t *tmc_out, uint32_t tmc_out_size,
+    uint32_t x_off, uint32_t y_off, float *max_delta_out)
+{
+	if (max_delta_out != NULL) {
+		*max_delta_out = 0.0f;
+	}
+	if (tmc_out == NULL || x_off + 28u > tmc_out_size || y_off + 28u > tmc_out_size) {
+		return false;
+	}
+	bool any_nz = false;
+	float max_delta = 0.0f;
+	for (uint32_t k = 0u; k < 7u; k++) {
+		float kx = 0.0f, ky = 0.0f;
+		memcpy(&kx, tmc_out + x_off + k * 4u, 4u);
+		memcpy(&ky, tmc_out + y_off + k * 4u, 4u);
+		if (!isfinite(kx) || !isfinite(ky) ||
+		    kx < -0.01f || kx > 1.01f || ky < -0.01f || ky > 1.01f) {
+			return false;
+		}
+		if (kx > 1e-4f || ky > 1e-4f) {
+			any_nz = true;
+		}
+		float d = fabsf(ky - kx);
+		if (d > max_delta) {
+			max_delta = d;
+		}
+	}
+	if (max_delta_out != NULL) {
+		*max_delta_out = max_delta;
+	}
+	return any_nz;
+}
+
+bool
+cam3ad_hwliq_prepare_ltm_in(uint8_t *ltm_in, uint32_t ltm_in_size,
+    uint8_t *tmc_out, uint32_t tmc_out_size, float drc_gain,
+    uint32_t img_w, uint32_t img_h)
+{
+	if (ltm_in == NULL || ltm_in_size < 0x6c0u) {
+		return false;
+	}
+	float drc = (isfinite(drc_gain) && drc_gain >= 1.0f && drc_gain <= 16.0f) ? drc_gain : 1.0f;
+	float one = 1.0f;
+	uint32_t w = (img_w >= 64u && img_w <= 16384u) ? img_w : 4096u;
+	uint32_t h = (img_h >= 64u && img_h <= 16384u) ? img_h : 3072u;
+	uint32_t one_u = 1u;
+	uint32_t zero_u = 0u;
+	uint8_t  scale_q7 = 0x80u; /* 1.0 in Q7 (verified @0x24f3dc: (x * [in+0x58c] + 64) >> 7) */
+
+	/* Pass/geometry fields verified @0x24bd48..0x24be30 & 0x24f50c..0x24f548 */
+	memcpy(ltm_in + 0x404u, &one_u,   4u); /* numActivePasses = 1 */
+	memcpy(ltm_in + 0x420u, &w,       4u); /* pass_width[0] */
+	memcpy(ltm_in + 0x430u, &h,       4u); /* pass_height[0] */
+	memcpy(ltm_in + 0x440u, &w,       4u); /* full_width */
+	memcpy(ltm_in + 0x444u, &h,       4u); /* full_height */
+	memcpy(ltm_in + 0x57cu, &one_u,   4u); /* numPasses = 1 */
+	memcpy(ltm_in + 0x580u, &zero_u,  4u); /* enable TMC blend weight */
+	memcpy(ltm_in + 0x584u, &zero_u,  4u); /* AI-CAM off */
+	memcpy(ltm_in + 0x588u, &one_u,   4u); /* AI-CAM upscale factor >= 1 (avoids udiv 65536/0 @0x24f540) */
+	ltm_in[0x58cu] = scale_q7;
+	/* Fallback ratio guards (verified @0x24dab4..0x24dac4: fdiv [in+0x6b4] / [in+0x6b0]) */
+	memcpy(ltm_in + 0x6b0u, &one,     4u);
+	memcpy(ltm_in + 0x6b4u, &drc,     4u);
+	memcpy(ltm_in + 0x6b8u, &zero_u,  4u); /* must be 0 so @0x24db88 preserves computed LUTs */
+
+	/*
+	 * Wire SWTMC201 pOutTmc -> ltm_in+0x550 when LTM1 (+0x54/+0x70/+0x100) and/or LTM2 (+0x8c/+0xa8/+0x13c)
+	 * knee curves are finite & non-zero.
+	 *
+	 * CRITICAL (100% binary-verified in com.zte.tuned.zte_ov50e40_aston.bin + libhwliqinterface2.so
+	 * @0x24d668, @0x24d998..0x24d9bc, @0x24f820..0x24fcd8):
+	 *   - ltm203_ipe_v2[0] has rsvd_data+0x154 = 2 -> selects LTM2 (knees +0x8c/+0xa8 56B, spline +0x13c 60B)
+	 *     and gates on `(w11=2) & *(pOutTmc + 0x10) != 0`.
+	 *   - tmc20_sw_v2[0] (default mode) sets pChrom+0x58 = 1 with GTM%=0.20, LTM1%=0.80, LTM2%=0.00 ->
+	 *     SWTMC201 puts the REAL 80%-ADRC curve into LTM1 (+0x54/+0x70/+0x100) and an IDENTITY (y == x)
+	 *     curve into LTM2 (+0x8c/+0xa8/+0x13c)! Snapshot modes [5..9] use the symmetric GTM%=0.20,
+	 *     LTM1%=0.00, LTM2%=0.80 split.
+	 *   - GenerateAdrcLtmCurves (@0x24fcbc) computes MasterScale = max(0, y_out/x_in - 1), so an identity
+	 *     LTM2 curve yields MasterScale == 0 (ms=0,0, ltm_v=0) and collapses MasterCurve to linear at drc>=2.
+	 *   - Mirror whichever of LTM1/LTM2 carries the active non-identity ADRC curve (56B knees + 60B spline)
+	 *     into the inactive/identity partner, and OR valid_bits into *(pOutTmc + 0x10) so both w11=1 and
+	 *     w11=2 receive the genuine Stock 80%-ADRC tone curve.
+	 */
+	bool tmc_wired = false;
+	if (tmc_out != NULL && tmc_out_size >= 0x180u) {
+		float ltm1_delta = 0.0f, ltm2_delta = 0.0f;
+		bool ltm1_ok = hwliq_tmc_knees_inspect(tmc_out, tmc_out_size, 0x54u, 0x70u, &ltm1_delta);
+		bool ltm2_ok = hwliq_tmc_knees_inspect(tmc_out, tmc_out_size, 0x8cu, 0xa8u, &ltm2_delta);
+		bool ltm1_active = ltm1_ok && (ltm1_delta > 1e-4f);
+		bool ltm2_active = ltm2_ok && (ltm2_delta > 1e-4f);
+		if (ltm1_active && !ltm2_active) {
+			memcpy(tmc_out + 0x8cu,  tmc_out + 0x54u,  56u); /* X[7] + Y[7] */
+			memcpy(tmc_out + 0x13cu, tmc_out + 0x100u, 60u); /* cubic spline coeffs (0x3c B @0x24d998) */
+			ltm2_ok = true;
+		} else if (ltm2_active && !ltm1_active) {
+			memcpy(tmc_out + 0x54u,  tmc_out + 0x8cu,  56u);
+			memcpy(tmc_out + 0x100u, tmc_out + 0x13cu, 60u);
+			ltm1_ok = true;
+		}
+		uint32_t valid_bits = (ltm1_ok ? 0x1u : 0u) | (ltm2_ok ? 0x2u : 0u);
+		if (valid_bits != 0u) {
+			uint32_t mask_v = 0u;
+			memcpy(&mask_v, tmc_out + 0x10u, 4u);
+			mask_v |= valid_bits;
+			memcpy(tmc_out + 0x10u, &mask_v, 4u);
+			float hdr_drc = 0.0f;
+			memcpy(&hdr_drc, tmc_out + 0x14u, 4u);
+			if (!isfinite(hdr_drc) || hdr_drc < 1.0f) {
+				memcpy(tmc_out + 0x14u, &drc, 4u);
+			}
+			uintptr_t p = (uintptr_t)tmc_out;
+			memcpy(ltm_in + 0x550u, &p, sizeof(p));
+			tmc_wired = true;
+		}
+	}
+	return tmc_wired;
 }
 
 #ifndef CAM3AD_HWLIQ_HOST_TEST
@@ -604,11 +745,12 @@ cam3ad_hwliq_eval(cam3ad_hwliq_ctx_t *h, const cam3ad_hwliq_eval_in_t *in, cam3a
 	/* Also run Stock UpdateMasterTriggerData on primary triggers if symbol is present */
 	if (h->fn_update_trigger != NULL) {
 		uint64_t stock_mask[2] = { 0ULL, 0ULL };
-		h->fn_update_trigger(master, stock_mask, CAM3AD_TRIG_LUX_IDX,  master[CAM3AD_TRIG_LUX_IDX]);
-		h->fn_update_trigger(master, stock_mask, CAM3AD_TRIG_GAIN,     master[CAM3AD_TRIG_GAIN]);
-		h->fn_update_trigger(master, stock_mask, CAM3AD_TRIG_DRC_GAIN, master[CAM3AD_TRIG_DRC_GAIN]);
-		h->fn_update_trigger(master, stock_mask, CAM3AD_TRIG_CCT,      master[CAM3AD_TRIG_CCT]);
-		h->fn_update_trigger(master, stock_mask, CAM3AD_TRIG_LED_IDX,  master[CAM3AD_TRIG_LED_IDX]);
+		h->fn_update_trigger(master, stock_mask, CAM3AD_TRIG_LUX_IDX,        master[CAM3AD_TRIG_LUX_IDX]);
+		h->fn_update_trigger(master, stock_mask, CAM3AD_TRIG_GAIN,           master[CAM3AD_TRIG_GAIN]);
+		h->fn_update_trigger(master, stock_mask, CAM3AD_TRIG_DRC_GAIN,       master[CAM3AD_TRIG_DRC_GAIN]);
+		h->fn_update_trigger(master, stock_mask, CAM3AD_TRIG_EFFECTIVE_GAIN, master[CAM3AD_TRIG_EFFECTIVE_GAIN]);
+		h->fn_update_trigger(master, stock_mask, CAM3AD_TRIG_CCT,            master[CAM3AD_TRIG_CCT]);
+		h->fn_update_trigger(master, stock_mask, CAM3AD_TRIG_LED_IDX,        master[CAM3AD_TRIG_LED_IDX]);
 		h->fn_update_trigger(master, stock_mask, CAM3AD_TRIG_LED_SENSITIVITY, master[CAM3AD_TRIG_LED_SENSITIVITY]);
 	}
 
@@ -686,7 +828,7 @@ cam3ad_hwliq_eval(cam3ad_hwliq_ctx_t *h, const cam3ad_hwliq_eval_in_t *in, cam3a
 		}
 	}
 
-	/* ---- 3. swtmc201 (TMC20 SW — 0x78B in_buf: pChromatix@+0x00, aux_desc@+0x60, out_buf@+0x70) ---- */
+	/* ---- 3. swtmc201 (TMC20 SW — 0x78B in_buf: pChromatix@+0x00, drc@+0x08, db@+0x14, aux@+0x60, out@+0x70) ---- */
 	cam3ad_hwliq_slot_t *s_tmc = &h->slots[CAM3AD_HWLIQ_SLOT_SWTMC201];
 	if (s_tmc->ready) {
 		memset(s_tmc->in_buf, 0, s_tmc->in_size);
@@ -694,6 +836,8 @@ cam3ad_hwliq_eval(cam3ad_hwliq_ctx_t *h, const cam3ad_hwliq_eval_in_t *in, cam3a
 		memset(s_tmc->out_buf, 0, s_tmc->out_size);
 		memset(s_tmc->aux_buf, 0, s_tmc->aux_alloc_size);
 		hwliq_wr_ptr(s_tmc->in_buf, 0x00u, s_tmc->pChromatix);
+		cam3ad_hwliq_prepare_swtmc_in(s_tmc->in_buf, s_tmc->in_size,
+		    master[CAM3AD_TRIG_DRC_GAIN], in->dark_boost);
 		(void)cam3ad_hwliq_fill_aux_desc(CAM3AD_HWLIQ_SLOT_SWTMC201,
 		    s_tmc->in_buf, s_tmc->in_size, s_tmc->aux_buf, &s_tmc->query);
 		hwliq_wr_ptr(s_tmc->in_buf, 0x70u, s_tmc->out_buf);
@@ -754,7 +898,7 @@ cam3ad_hwliq_eval(cam3ad_hwliq_ctx_t *h, const cam3ad_hwliq_eval_in_t *in, cam3a
 		}
 	}
 
-	/* ---- 5. ltm203 (IPE Local Tone Mapping — pChromatix@+0x418, aux_desc@+0x6c0, 7 LUT ptrs in out) ---- */
+	/* ---- 5. ltm203 (IPE Local Tone Mapping — pChromatix@+0x418, pOutTmc@+0x550, aux@+0x6c0, 7 LUT ptrs) ---- */
 	cam3ad_hwliq_slot_t *s_ltm = &h->slots[CAM3AD_HWLIQ_SLOT_LTM203];
 	if (s_ltm->ready) {
 		memset(s_ltm->in_buf, 0, s_ltm->in_size);
@@ -762,6 +906,13 @@ cam3ad_hwliq_eval(cam3ad_hwliq_ctx_t *h, const cam3ad_hwliq_eval_in_t *in, cam3a
 		memset(s_ltm->out_buf, 0, s_ltm->out_size);
 		memset(s_ltm->aux_buf, 0, s_ltm->aux_alloc_size);
 		hwliq_wr_ptr(s_ltm->in_buf, 0x418u, s_ltm->pChromatix);
+		out->ltm203_tmc_wired = cam3ad_hwliq_prepare_ltm_in(s_ltm->in_buf, s_ltm->in_size,
+		    out->swtmc201_ok ? s_tmc->out_buf : NULL,
+		    out->swtmc201_ok ? s_tmc->out_size : 0u,
+		    master[CAM3AD_TRIG_DRC_GAIN], in->img_w, in->img_h);
+		if (out->swtmc201_ok && s_tmc->out_buf != NULL && s_tmc->out_size >= 0x18u) {
+			memcpy(&out->ltm203_tmc_mask, s_tmc->out_buf + 0x10u, 4u);
+		}
 		(void)cam3ad_hwliq_fill_aux_desc(CAM3AD_HWLIQ_SLOT_LTM203,
 		    s_ltm->in_buf, s_ltm->in_size, s_ltm->aux_buf, &s_ltm->query);
 		for (int i = 0; i < 7; i++) {
@@ -958,11 +1109,11 @@ cam3ad_hwliq_selftest(cam3ad_hwliq_ctx_t *h, const cam3ad_cc14_table_t *cc14_ref
 		const char *label;
 		cam3ad_hwliq_eval_in_t in;
 	} cases[5] = {
-		{ "indoor_seq769", { 347.1f,  2.5f, 1.25f, 5000.0f, 0.0f, 1.0f, 0u, 4096u, 3072u, false } },
-		{ "indoor_4000k",  { 300.0f,  4.0f, 1.50f, 4000.0f, 0.0f, 1.0f, 0u, 4096u, 3072u, false } },
-		{ "bright_day",    { 120.0f,  1.0f, 1.00f, 5500.0f, 0.0f, 1.0f, 0u, 4096u, 3072u, false } },
-		{ "lowlight",      { 450.0f, 18.0f, 2.00f, 3500.0f, 0.0f, 1.0f, 0u, 4096u, 3072u, false } },
-		{ "flash_indoor",  { 300.0f,  4.0f, 1.25f, 5000.0f, 1.0f, 1.0f, 1u, 4096u, 3072u, true  } },
+		{ "indoor_seq769", { .lux_index = 347.1f, .gain =  2.5f, .drc_gain = 1.25f, .dark_boost = 1.15f, .cct = 5000.0f, .led_sensitivity = 0.0f, .total_scale_ratio = 1.0f, .led_idx = 0u, .img_w = 4096u, .img_h = 3072u, .flash_on = false } },
+		{ "indoor_4000k",  { .lux_index = 300.0f, .gain =  4.0f, .drc_gain = 2.40f, .dark_boost = 1.50f, .cct = 4000.0f, .led_sensitivity = 0.0f, .total_scale_ratio = 1.0f, .led_idx = 0u, .img_w = 4096u, .img_h = 3072u, .flash_on = false } },
+		{ "bright_day",    { .lux_index = 120.0f, .gain =  1.0f, .drc_gain = 1.00f, .dark_boost = 1.00f, .cct = 5500.0f, .led_sensitivity = 0.0f, .total_scale_ratio = 1.0f, .led_idx = 0u, .img_w = 4096u, .img_h = 3072u, .flash_on = false } },
+		{ "lowlight",      { .lux_index = 450.0f, .gain = 18.0f, .drc_gain = 2.00f, .dark_boost = 1.60f, .cct = 3500.0f, .led_sensitivity = 0.0f, .total_scale_ratio = 1.0f, .led_idx = 0u, .img_w = 4096u, .img_h = 3072u, .flash_on = false } },
+		{ "flash_indoor",  { .lux_index = 300.0f, .gain =  4.0f, .drc_gain = 1.25f, .dark_boost = 1.00f, .cct = 5000.0f, .led_sensitivity = 1.0f, .total_scale_ratio = 1.0f, .led_idx = 1u, .img_w = 4096u, .img_h = 3072u, .flash_on = true  } },
 	};
 
 	bool all_pass = true;
@@ -985,6 +1136,12 @@ cam3ad_hwliq_selftest(cam3ad_hwliq_ctx_t *h, const cam3ad_cc14_table_t *cc14_ref
 		}
 
 		uint32_t mc0 = 0u, mc63 = 0u, ms0 = 0u, ms1 = 0u, gtm0 = 0u;
+		uint32_t lnz[7] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+		for (int li = 0; li < 7; li++) {
+			if (h->ltm203_luts[li] != NULL) {
+				lnz[li] = count_nonzero_u32(h->ltm203_luts[li], k_ltm203_lut_bytes[li]);
+			}
+		}
 		if (h->ltm203_luts[3] != NULL) {
 			memcpy(&mc0,  h->ltm203_luts[3] + 0u, 4);
 			memcpy(&mc63, h->ltm203_luts[3] + 63u * 4u, 4);
@@ -998,7 +1155,7 @@ cam3ad_hwliq_selftest(cam3ad_hwliq_ctx_t *h, const cam3ad_cc14_table_t *cc14_ref
 		}
 
 		printf("  [HWLIQ %s] ok=%d/7 cc141(ok=%d rc=%d en=%d q=%d diag=%.3f/%.3f/%.3f diff=%.4f) "
-		    "cc131(ok=%d rc=%d) swtmc201(ok=%d rc=%d nz=%u) ltm203(ok=%d rc=%d nz=%u lut=%u mc=%#x/%#x ms=%#x,%#x) "
+		    "cc131(ok=%d rc=%d) swtmc201(ok=%d rc=%d nz=%u) ltm203(ok=%d rc=%d nz=%u lut=%u[%u/%u/%u/%u/%u/%u/%u] tmc=%d(m=%#x) mc=%#x/%#x ms=%#x,%#x) "
 		    "gtm133(ok=%d rc=%d nz=%u w0=%#x) anr142(ok=%d rc=%d nz=%u) asf352(ok=%d rc=%d nz=%u)\n",
 		    cases[ci].label, ok_cnt,
 		    out.cc141_ok ? 1 : 0, out.mod_rc[0], (int)out.cc141_hw_en, (int)out.cc141_qfactor,
@@ -1006,6 +1163,8 @@ cam3ad_hwliq_selftest(cam3ad_hwliq_ctx_t *h, const cam3ad_cc14_table_t *cc14_ref
 		    out.cc131_ok ? 1 : 0, out.mod_rc[1],
 		    out.swtmc201_ok ? 1 : 0, out.mod_rc[2], out.swtmc201_nonzero_words,
 		    out.ltm203_ok ? 1 : 0, out.mod_rc[3], out.ltm203_nonzero_words, out.ltm203_lut_nonzero,
+		    lnz[0], lnz[1], lnz[2], lnz[3], lnz[4], lnz[5], lnz[6],
+		    out.ltm203_tmc_wired ? 1 : 0, out.ltm203_tmc_mask,
 		    mc0, mc63, ms0, ms1,
 		    out.gtm133_ok ? 1 : 0, out.mod_rc[4], out.gtm133_nonzero_words, gtm0,
 		    out.anr142_ok ? 1 : 0, out.mod_rc[5], out.anr142_nonzero_words,

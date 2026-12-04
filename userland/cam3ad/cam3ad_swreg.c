@@ -160,7 +160,7 @@ cam3ad_swreg_select_anchor(const cam3ad_swreg_frame_t *frames, uint32_t num_fram
 					int gx = r - l;
 					int gy = d - u;
 					int lap = 4 * c - l - r - u - d;
-					double wt = (in_cy && x >= cx0 && x < cx1) ? 2.0 : 1.0;
+					double wt = (in_cy && x >= cx0 && x < cx1) ? 4.0 : 1.0;
 					energy += wt * (double)(gx * gx + gy * gy + (lap * lap) / 4);
 					weight += wt;
 				}
