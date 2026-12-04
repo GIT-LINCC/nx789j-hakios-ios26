@@ -790,6 +790,21 @@ rw_bb26_override_capability_bool(const char *dlsym_name, const char *label, uint
 	    (unsigned long long)cache.flag_addr, (unsigned long long)cache.guard_addr);
 }
 
+static void
+rw_bb26_log_mobilegestalt(void)
+{
+	typedef uint8_t (*mg_get_bool_fn_t)(CFStringRef);
+	void *sym = dlsym(RTLD_DEFAULT, "MGGetBoolAnswer");
+	if (sym == NULL) {
+		bb_log("hakios-bb: mg MGGetBoolAnswer not loaded (skipped)\n");
+		return;
+	}
+	mg_get_bool_fn_t mg_bool = (mg_get_bool_fn_t)sym;
+	uint8_t has_bb = mg_bool(CFSTR("HasBaseband"));
+	uint8_t cell_data = mg_bool(CFSTR("cellular-data"));
+	bb_log("hakios-bb: mg HasBaseband=%d cellular-data=%d\n", (int)(has_bb != 0u), (int)(cell_data != 0u));
+}
+
 __attribute__((constructor))
 static void
 rw_bb26_init(void)
@@ -818,6 +833,8 @@ rw_bb26_init(void)
 	bb_log("hakios-bb: init proc=%s pid=%d fake_boot=%d ap_media=%d block_resets=%d no_reset_panic=%d\n",
 	    prog, (int)getpid(), (int)pol.fake_boot, (int)enable_ap_hooks, (int)pol.block_resets,
 	    (int)pol.disable_panic_on_reset);
+
+	rw_bb26_log_mobilegestalt();
 
 	if (enable_ap_hooks) {
 		__atomic_store_n(&g_ap_media_active, 1, __ATOMIC_RELEASE);

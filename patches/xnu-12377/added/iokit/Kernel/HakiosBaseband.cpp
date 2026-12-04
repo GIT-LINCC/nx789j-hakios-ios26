@@ -48,6 +48,7 @@ extern "C" {
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
+#include <sys/proc.h>
 #else /* HAKIOS_BB_HOST_LOGIC_ONLY */
 #include <errno.h>
 #include <stdbool.h>
@@ -230,6 +231,16 @@ struct hakios_bb_runtime {
 	bool                          pbl_image_sent;
 	int32_t                       bootstage;
 	bool                          published;
+
+	/* Rate-limited first-connect / first-QMUX diagnostic counters (zero PII) */
+	uint32_t                      log_bb_uc;
+	uint32_t                      log_bb_ident;
+	uint32_t                      log_ctrl_uc;
+	uint32_t                      log_ctrl_open;
+	uint32_t                      log_iface_uc_mask;
+	uint32_t                      log_iface_open_mask;
+	uint32_t                      log_qmux1_tx;
+	uint32_t                      log_qmux1_rx;
 
 	/* Owned service pointers (retained on publish) */
 	AppleBaseband                *svc_bb;
@@ -600,6 +611,43 @@ struct bb_write_outcome {
 	uint8_t                  uim_session;
 };
 
+/* ---- Rate-limited privacy-safe diagnostic helpers (zero payload/PII) ---- */
+
+static void
+bb_copy_proc_name(char *buf, size_t cap)
+{
+	if (buf == nullptr || cap == 0U) {
+		return;
+	}
+	buf[0] = '?';
+	if (cap > 1U) {
+		buf[1] = '\0';
+	}
+	proc_selfname(buf, (int)cap);
+	buf[cap - 1U] = '\0';
+}
+
+static void
+bb_qmux_peek_hdr(const uint8_t *frame, uint32_t len, uint8_t *out_svc, uint16_t *out_msgid)
+{
+	*out_svc = 0xFFU;
+	*out_msgid = 0xFFFFU;
+	if (frame == nullptr || len < HAKIOS_BB_QMUX_HDR_LEN) {
+		return;
+	}
+	uint8_t svc = frame[4];
+	*out_svc = svc;
+	if (svc == HAKIOS_BB_SVC_CTL) {
+		if (len >= HAKIOS_BB_QMUX_HDR_LEN + 4U) {
+			*out_msgid = (uint16_t)((uint16_t)frame[8] | ((uint16_t)frame[9] << 8));
+		}
+	} else {
+		if (len >= HAKIOS_BB_QMUX_HDR_LEN + 5U) {
+			*out_msgid = (uint16_t)((uint16_t)frame[9] | ((uint16_t)frame[10] << 8));
+		}
+	}
+}
+
 /* ---- Host channel write dispatcher (D2-5: runs unlocked; all IOMallocData outside g_bb->lock) ---- */
 
 static IOReturn
@@ -688,6 +736,16 @@ bb_host_write_dispatch(uint32_t ch_idx, const uint8_t *data, uint32_t len, bb_wr
 			if (mbuf != nullptr) {
 				IOFreeData(mbuf, r.modem_len);
 			}
+		}
+		if (ch_idx == (uint32_t)HAKIOS_BB_CH_QMUX1 &&
+		    __atomic_fetch_add(&g_bb->log_qmux1_tx, 1U, __ATOMIC_RELAXED) < 8U) {
+			uint8_t svc = 0xFFU;
+			uint16_t msgid = 0xFFFFU;
+			bb_qmux_peek_hdr(data, len, &svc, &msgid);
+			IOLog("HakiosBaseband: qmux1 TX proto=qmux1 len=%u svc=0x%02x msg=0x%04x act=%u port=0x%x->%u:%u mlen=%u hcnt=%u\n",
+			    (unsigned)len, (unsigned)svc, (unsigned)msgid, (unsigned)r.action,
+			    (unsigned)r.local_port, (unsigned)r.node, (unsigned)r.port,
+			    (unsigned)r.modem_len, (unsigned)r.host_count);
 		}
 		return kIOReturnSuccess;
 	}
@@ -783,6 +841,27 @@ AppleBasebandUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 	if (stage_changed) {
 		bb_publish_bootstage(next_stage, true);
 	}
+	if (selector == HAKIOS_BB_SEL_SELF_IDENTIFY &&
+	    __atomic_fetch_add(&g_bb->log_bb_ident, 1U, __ATOMIC_RELAXED) < 4U) {
+		char cname[64];
+		size_t clen = 0U;
+		if (args->structureInput != nullptr && args->structureInputSize > 0U) {
+			const uint8_t *src = static_cast<const uint8_t *>(args->structureInput);
+			size_t lim = (args->structureInputSize < sizeof(cname) - 1U)
+			    ? (size_t)args->structureInputSize : (sizeof(cname) - 1U);
+			while (clen < lim && src[clen] != 0U) {
+				uint8_t ch = src[clen];
+				cname[clen] = (ch >= 0x20U && ch <= 0x7EU) ? static_cast<char>(ch) : '.';
+				clen++;
+			}
+		}
+		cname[clen] = '\0';
+		char pname[32];
+		bb_copy_proc_name(pname, sizeof(pname));
+		IOLog("HakiosBaseband: AppleBaseband sel=15 client=\"%s\" proc=%s[%d] in=%u rc=0x%x\n",
+		    clen > 0U ? cname : "?", pname, proc_selfpid(),
+		    (unsigned)args->structureInputSize, (unsigned)rc);
+	}
 	for (uint32_t i = 0U; i < nout; i++) {
 		args->scalarOutput[i] = out[i];
 	}
@@ -807,7 +886,14 @@ IOReturn
 AppleBaseband::newUserClient(task_t task, void *security, UInt32 type,
     OSDictionary *props, IOUserClient **out)
 {
-	return bb_open_client<AppleBasebandUserClient>(this, task, security, type, props, out);
+	IOReturn rc = bb_open_client<AppleBasebandUserClient>(this, task, security, type, props, out);
+	if (g_bb != nullptr && __atomic_fetch_add(&g_bb->log_bb_uc, 1U, __ATOMIC_RELAXED) < 4U) {
+		char pname[32];
+		bb_copy_proc_name(pname, sizeof(pname));
+		IOLog("HakiosBaseband: AppleBaseband::newUserClient proc=%s[%d] type=%u rc=0x%x\n",
+		    pname, proc_selfpid(), (unsigned)type, (unsigned)rc);
+	}
+	return rc;
 }
 
 IOReturn
@@ -918,6 +1004,15 @@ AppleBasebandPCIControlUserClient::externalMethod(uint32_t selector, IOExternalM
 	}
 	switch (selector) {
 	case 0U: /* open */
+		if (g_bb != nullptr && __atomic_fetch_add(&g_bb->log_ctrl_open, 1U, __ATOMIC_RELAXED) < 4U) {
+			char pname[32];
+			bb_copy_proc_name(pname, sizeof(pname));
+			int32_t stage = __atomic_load_n(&g_bb->bootstage, __ATOMIC_RELAXED);
+			IOLog("HakiosBaseband: AppleBasebandPCIControl::open proc=%s[%d] nin=%u bootstage=%d\n",
+			    pname, proc_selfpid(), (unsigned)args->scalarInputCount, stage);
+		}
+		return kIOReturnSuccess;
+
 	case 3U: /* loggerTune */
 		return kIOReturnSuccess;
 
@@ -981,7 +1076,15 @@ IOReturn
 AppleBasebandPCIControl::newUserClient(task_t task, void *security, UInt32 type,
     OSDictionary *props, IOUserClient **out)
 {
-	return bb_open_client<AppleBasebandPCIControlUserClient>(this, task, security, type, props, out);
+	IOReturn rc = bb_open_client<AppleBasebandPCIControlUserClient>(this, task, security, type, props, out);
+	if (g_bb != nullptr && __atomic_fetch_add(&g_bb->log_ctrl_uc, 1U, __ATOMIC_RELAXED) < 4U) {
+		char pname[32];
+		bb_copy_proc_name(pname, sizeof(pname));
+		int32_t stage = __atomic_load_n(&g_bb->bootstage, __ATOMIC_RELAXED);
+		IOLog("HakiosBaseband: AppleBasebandPCIControl::newUserClient proc=%s[%d] type=%u bootstage=%d rc=0x%x\n",
+		    pname, proc_selfpid(), (unsigned)type, stage, (unsigned)rc);
+	}
+	return rc;
 }
 
 IOReturn
@@ -1263,6 +1366,7 @@ AppleBasebandPCIUserClient::externalMethod(uint32_t selector, IOExternalMethodAr
 	case 0U: { /* open(flags) */
 		bool ok = false;
 		int32_t new_stage = HAKIOS_BB_EXEC_INVALID;
+		int32_t cur_stage = HAKIOS_BB_EXEC_INVALID;
 		struct hakios_bb_sahara_out sahara_out;
 		memset(&sahara_out, 0, sizeof(sahara_out));
 
@@ -1283,6 +1387,7 @@ AppleBasebandPCIUserClient::externalMethod(uint32_t selector, IOExternalMethodAr
 				}
 			}
 		}
+		cur_stage = g_bb->bootstage;
 		IOLockUnlock(g_bb->lock);
 
 		for (uint32_t i = 0U; i < sahara_out.count && i < HAKIOS_BB_SAHARA_MAX_OUT; i++) {
@@ -1293,6 +1398,17 @@ AppleBasebandPCIUserClient::externalMethod(uint32_t selector, IOExternalMethodAr
 		}
 		if (new_stage >= HAKIOS_BB_EXEC_PBL) {
 			bb_publish_bootstage(new_stage, true);
+		}
+		if (fChannel < 32U) {
+			uint32_t bit = (1U << fChannel);
+			if ((__atomic_fetch_or(&g_bb->log_iface_open_mask, bit, __ATOMIC_RELAXED) & bit) == 0U) {
+				const struct hakios_bb_channel_desc *d = hakios_bb_channel_info(fChannel);
+				char pname[32];
+				bb_copy_proc_name(pname, sizeof(pname));
+				IOLog("HakiosBaseband: PCIInterface::open proto=%s ch=%u proc=%s[%d] ok=%u bootstage=%d\n",
+				    (d != nullptr && d->protocol != nullptr) ? d->protocol : "?",
+				    (unsigned)fChannel, pname, proc_selfpid(), ok ? 1U : 0U, cur_stage);
+			}
 		}
 		return ok ? kIOReturnSuccess : kIOReturnExclusiveAccess;
 	}
@@ -1459,6 +1575,17 @@ AppleBasebandPCIInterface::newUserClient(task_t task, void *security, UInt32 typ
 		return kIOReturnError;
 	}
 	*out = client;
+	if (g_bb != nullptr && fChannel < 32U) {
+		uint32_t bit = (1U << fChannel);
+		if ((__atomic_fetch_or(&g_bb->log_iface_uc_mask, bit, __ATOMIC_RELAXED) & bit) == 0U) {
+			const struct hakios_bb_channel_desc *d = hakios_bb_channel_info(fChannel);
+			char pname[32];
+			bb_copy_proc_name(pname, sizeof(pname));
+			IOLog("HakiosBaseband: PCIInterface::newUserClient proto=%s ch=%u proc=%s[%d] type=%u\n",
+			    (d != nullptr && d->protocol != nullptr) ? d->protocol : "?",
+			    (unsigned)fChannel, pname, proc_selfpid(), (unsigned)type);
+		}
+	}
 	return kIOReturnSuccess;
 }
 
@@ -1775,8 +1902,8 @@ bb_publish_dt_node(void)
 		IOLog("HakiosBaseband: / not found in IODeviceTree\n");
 		return;
 	}
-	IORegistryEntry *node = OSTypeAlloc(IORegistryEntry);
-	OSDictionary *props = OSDictionary::withCapacity(10);
+	IOService *node = OSTypeAlloc(IOService);
+	OSDictionary *props = OSDictionary::withCapacity(12);
 	if (node != nullptr && props != nullptr) {
 		bb_dt_set_str(props, "name", "baseband");
 		bb_dt_set_str(props, "device_type", "baseband");
@@ -1786,6 +1913,8 @@ bb_publish_dt_node(void)
 		bb_dt_set_str(props, "transport-type", "pcie");
 		bb_dt_set_u32(props, "chip-id", HAKIOS_BB_MAV25_CHIP_ID);
 		bb_dt_set_u32(props, "chip-rev", HAKIOS_BB_MAV25_CHIP_REV);
+		bb_dt_set_u32(props, "class", 3U);
+		bb_dt_set_u32(props, "imeisv", 10U);
 		if (node->init(props)) {
 			node->setName("baseband");
 			node->attachToParent(root, gIODTPlane);
@@ -2073,6 +2202,15 @@ hakios_bb_bridge_qrtr_rx(uint32_t dst_port, uint32_t src_node, uint32_t /*src_po
 			if (hbufs[i] != nullptr) {
 				IOFreeData(hbufs[i], hlens[i]);
 			}
+		}
+		if (hchs[0] == (uint32_t)HAKIOS_BB_CH_QMUX1 &&
+		    __atomic_fetch_add(&g_bb->log_qmux1_rx, 1U, __ATOMIC_RELAXED) < 8U) {
+			const uint8_t *sb = static_cast<const uint8_t *>(sdu);
+			uint16_t msgid = (len >= 5U)
+			    ? (uint16_t)((uint16_t)sb[3] | ((uint16_t)sb[4] << 8)) : 0xFFFFU;
+			IOLog("HakiosBaseband: qmux1 RX proto=qmux1 port=0x%x src=%u len=%u svc=0x%02x msg=0x%04x hcnt=%u\n",
+			    (unsigned)dst_port, (unsigned)src_node, (unsigned)len,
+			    (unsigned)r.service, (unsigned)msgid, (unsigned)nhost);
 		}
 	}
 	return 1;

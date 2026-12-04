@@ -395,6 +395,25 @@ rw_rm_rf(const char *path, int depth)
 }
 
 static void
+clear_mobilegestalt_cache(void)
+{
+	static const char *const mg_caches[] = {
+		"/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist",
+		"/private/var/mobile/Library/Caches/com.apple.MobileGestalt.plist",
+		"/private/var/mobile/Library/Preferences/com.apple.MobileGestalt.plist",
+		"/private/var/mobile/Library/Preferences/com.apple.mobilegestalt.plist",
+	};
+	int removed = 0;
+
+	for (size_t i = 0; i < sizeof(mg_caches) / sizeof(mg_caches[0]); i++) {
+		if (unlink(mg_caches[i]) == 0) {
+			removed++;
+		}
+	}
+	printf("init: cleared MobileGestalt cache (%d removed)\n", removed);
+}
+
+static void
 sync_gpu_build_icon_cache(void)
 {
 	static const char *const icon_caches[] = {
@@ -2394,6 +2413,7 @@ main(int argc, char **argv, char **envp)
 	show_system();
 	mount_writable();
 	restore_var();
+	clear_mobilegestalt_cache();
 	sync_gpu_build_icon_cache();
 	test_files();
 	test_writable();

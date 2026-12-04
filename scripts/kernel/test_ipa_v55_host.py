@@ -692,9 +692,8 @@ emu_pas_load(void *ctx, uint64_t region_pa, uint32_t max_size, uint32_t *loaded_
 	assert(max_size == HAKIOS_IPA_GSI_REGION_SIZE);
 	e->pas_load_cnt++;
 	*loaded_size = 0x9000u; /* Typical 36 KiB ELF span <= 0xA000 carveout */
-	/* Firmware auth brings GSI enabled & uC INIT_COMPLETED */
+	/* SM8750 PAS 15 loads GSI FW only (uC is started later by MPSS after 0x0021 skip_uc_load=0) */
 	e->gsi_regs[HAKIOS_GSI_REG_STATUS >> 2] = 1u;
-	e->ipa_sram[(k_sram_regions[SRAM_UC_SHARED].offset + 0x0Cu) >> 2] = HAKIOS_IPA_UC_RESP_INIT_COMPLETED;
 	return 0;
 }
 
@@ -1135,12 +1134,11 @@ test_full_lifecycle_and_data_plane(void)
 	assert(e->qmi_tx_cnt == 1u && e->qmi_tx[0].msg_id == HAKIOS_QMI_IPA_MSG_IND_REG &&
 	    e->qmi_tx[0].ctrl == HAKIOS_QMI_CTRL_RSP && e->qmi_tx[0].txn_id == 11u);
 
-	/* 2. SMP2P ready + MPSS QMI server online -> AP sends 0x0021 INIT_MODEM_DRIVER_REQ */
-	hakios_ipa_on_smp2p_ready();
+	/* 2. SM8750 modem_init=false: MPSS QMI server online immediately sends 0x0021 WITHOUT smp2p_ready! */
 	hakios_ipa_on_mpss_qmi_server(0u, 37u, true);
 	assert(e->qmi_tx_cnt == 2u && e->qmi_tx[1].msg_id == HAKIOS_QMI_IPA_MSG_INIT_MODEM_DRV &&
 	    e->qmi_tx[1].dst_node == 0u && e->qmi_tx[1].dst_port == 37u);
-	/* Verify all critical TLVs inside 0x0021 REQ incl. sram_baddr (0x20) + SM8750 SRAM offsets */
+	/* Verify all critical TLVs inside 0x0021 REQ incl. sram_baddr (0x20), 0x17=24, rt_hi=10, 0x23(10B), 0x24(0xD800) */
 	uint32_t seen_tlv_mask = 0u;
 	size_t p = 0u;
 	const uint8_t *b21 = e->qmi_tx[1].body;
@@ -1149,26 +1147,54 @@ test_full_lifecycle_and_data_plane(void)
 		uint8_t t = b21[p];
 		uint16_t l = rd_le16(b21 + p + 1u);
 		assert(p + 3u + l <= l21);
-		if (t >= 0x10u && t <= 0x22u) {
+		if (t >= 0x10u && t <= 0x24u) {
 			seen_tlv_mask |= (1u << (t - 0x10u));
 		}
-		if (t == 0x10u) assert(rd_le32(b21 + p + 3u) == HAKIOS_QMI_IPA_PLATFORM_ANDROID);
+		if (t == 0x10u) assert(l == 4u && rd_le32(b21 + p + 3u) == HAKIOS_QMI_IPA_PLATFORM_ANDROID);
 		if (t == 0x12u) {
+			assert(l == 8u);
 			assert(rd_le32(b21 + p + 3u) == sram_b + 0x1528u);
-			assert(rd_le32(b21 + p + 7u) == HAKIOS_IPA_MODEM_ROUTE_COUNT);
+			assert(rd_le32(b21 + p + 7u) == HAKIOS_IPA_MODEM_ROUTE_COUNT - 1u);
+		}
+		if (t == 0x13u) {
+			assert(l == 8u);
+			assert(rd_le32(b21 + p + 3u) == sram_b + 0x1668u);
+			assert(rd_le32(b21 + p + 7u) == HAKIOS_IPA_MODEM_ROUTE_COUNT - 1u);
 		}
 		if (t == 0x16u) {
+			assert(l == 8u);
 			assert(rd_le32(b21 + p + 3u) == sram_b + 0x3938u);
 			assert(rd_le32(b21 + p + 7u) == 0x0D48u);
 		}
+		if (t == 0x17u) {
+			assert(l == 4u && rd_le32(b21 + p + 3u) == HAKIOS_IPA_EP_AP_MODEM_RX);
+		}
+		if (t == 0x18u) {
+			assert(l == 1u && b21[p + 3u] == 0u); /* Cold boot: skip_uc_load = 0 */
+		}
+		if (t == 0x1Bu || t == 0x1Cu) {
+			assert(l == 8u && rd_le32(b21 + p + 7u) == HAKIOS_IPA_MODEM_ROUTE_COUNT - 1u);
+		}
 		if (t == 0x21u) {
-			assert(rd_le32(b21 + p + 3u) == sram_b + 0x3910u);
+			assert(l == 4u && rd_le32(b21 + p + 3u) == sram_b + 0x3910u);
+		}
+		if (t == 0x23u) {
+			assert(l == 10u);
+			assert(rd_le32(b21 + p + 3u) == sram_b + 0x2CD0u);
+			assert(rd_le32(b21 + p + 7u) == HAKIOS_IPA_Q6_FNR_STATS_SIZE);
+			assert(b21[p + 11u] == (uint8_t)HAKIOS_IPA_Q6_FNR_START_IDX);
+			assert(b21[p + 12u] == (uint8_t)HAKIOS_IPA_Q6_FNR_END_IDX);
+		}
+		if (t == 0x24u) {
+			assert(l == 8u);
+			assert(rd_le32(b21 + p + 3u) == 0u);
+			assert(rd_le32(b21 + p + 7u) == HAKIOS_IPA_Q6_SMEM_SIZE);
 		}
 		p += 3u + l;
 	}
 	assert(p == l21);
-	/* Expect 0x10..0x16 (bits 0..6), 0x18..0x19 (bits 8..9), 0x1b..0x22 (bits 11..18) */
-	assert((seen_tlv_mask & 0x0007FB7Fu) == 0x0007FB7Fu);
+	/* Expect 0x10..0x19 (bits 0..9) + 0x1b..0x24 (bits 11..20), skipping only 0x1a (bit 10) */
+	assert((seen_tlv_mask & 0x001FFBFFu) == 0x001FFBFFu);
 
 	/* 3. MPSS replies 0x0021 RSP with modem_driver_init_pending=1 -> must WAIT for 0x0035 */
 	uint8_t rsp21_tlvs[11] = {
@@ -1189,6 +1215,22 @@ test_full_lifecycle_and_data_plane(void)
 	assert(e->qmi_tx[3].msg_id == HAKIOS_QMI_IPA_MSG_INIT_COMPLETE_IND && e->qmi_tx[3].ctrl == HAKIOS_QMI_CTRL_IND);
 	hakios_ipa_get_stats(&st);
 	assert(st.state == HAKIOS_IPA_STATE_DATA_READY && st.qmi_init_ind_tx == 1u);
+
+	/* 5. MPSS optional server REQs: 0x0023 INSTALL_FLTR, 0x0024 FLTR_INSTALLED, 0x0027 CONFIG -> ack SUCCESS */
+	static const uint16_t k_srv_reqs[3] = {
+		HAKIOS_QMI_IPA_MSG_INSTALL_FLTR,
+		HAKIOS_QMI_IPA_MSG_FLTR_INSTALLED,
+		HAKIOS_QMI_IPA_MSG_CONFIG,
+	};
+	for (uint32_t k = 0u; k < 3u; k++) {
+		uint32_t prev_cnt = e->qmi_tx_cnt;
+		qlen = build_qmi_msg(qbuf, HAKIOS_QMI_CTRL_REQ, (uint16_t)(40u + k), k_srv_reqs[k], NULL, 0u);
+		assert(hakios_ipa_on_qmi_msg(0u, 99u, qbuf, qlen) == 0);
+		assert(e->qmi_tx_cnt == prev_cnt + 1u);
+		assert(e->qmi_tx[prev_cnt].ctrl == HAKIOS_QMI_CTRL_RSP && e->qmi_tx[prev_cnt].msg_id == k_srv_reqs[k]);
+		assert(e->qmi_tx[prev_cnt].body_len == 7u && e->qmi_tx[prev_cnt].body[0] == 0x02u &&
+		    rd_le16(e->qmi_tx[prev_cnt].body + 3u) == 0u && rd_le16(e->qmi_tx[prev_cnt].body + 5u) == 0u);
+	}
 	/* Verify WAN endpoint registers (EP 2 TX & EP 24 RX) & WAN CH QoS/SCRATCH_3 */
 	assert(e->ipa_regs[HAKIOS_IPA_REG_ENDP_INIT_HDR_EXT(2) >> 2] == ((1u << 0) | (1u << 1) | (1u << 3)));
 	assert(e->ipa_regs[HAKIOS_IPA_REG_ENDP_STATUS(2) >> 2] == (1u | (22u << 1)));
@@ -1200,7 +1242,19 @@ test_full_lifecycle_and_data_plane(void)
 	assert(e->gsi_regs[HAKIOS_GSI_REG_CH_QOS(HAKIOS_IPA_CH_AP_MODEM_RX) >> 2] == (1u | (1u << 10) | (1u << 24)));
 	assert(e->gsi_regs[HAKIOS_GSI_REG_CH_SCRATCH_3(HAKIOS_IPA_CH_AP_MODEM_TX) >> 2] == 0x00005A3Cu);
 	assert(e->gsi_regs[HAKIOS_GSI_REG_CH_SCRATCH_3(HAKIOS_IPA_CH_AP_MODEM_RX) >> 2] == 0x00005A3Cu);
-	printf("  [PASS] Suite D: QMI IPA (svc=49) 4-msg handshake, SM8750 SRAM TLVs & WAN EP2/EP24 config\n");
+
+	/* 6. Live QMAP mode change after wan_chans_up must reconfigure EP2/EP24 ENDP_INIT_HDR/CFG immediately */
+	assert(hakios_ipa_set_qmap_mode(HAKIOS_QMAP_MODE_V1, false, false) == 0);
+	assert((e->ipa_regs[HAKIOS_IPA_REG_ENDP_INIT_HDR(2) >> 2] & 0x3Fu) == 4u);
+	assert(e->ipa_regs[HAKIOS_IPA_REG_ENDP_INIT_CFG(2) >> 2] == 0u);
+	assert((e->ipa_regs[HAKIOS_IPA_REG_ENDP_INIT_HDR(24) >> 2] & 0x3Fu) == 4u);
+	assert(e->ipa_regs[HAKIOS_IPA_REG_ENDP_INIT_CFG(24) >> 2] == 0u);
+	assert(hakios_ipa_set_qmap_mode(HAKIOS_QMAP_MODE_V5, true, true) == 0);
+	assert((e->ipa_regs[HAKIOS_IPA_REG_ENDP_INIT_HDR(2) >> 2] & 0x3Fu) == 8u);
+	assert(e->ipa_regs[HAKIOS_IPA_REG_ENDP_INIT_CFG(2) >> 2] == (1u << 1));
+	assert((e->ipa_regs[HAKIOS_IPA_REG_ENDP_INIT_HDR(24) >> 2] & 0x3Fu) == 8u);
+	assert(e->ipa_regs[HAKIOS_IPA_REG_ENDP_INIT_CFG(24) >> 2] == (1u << 1));
+	printf("  [PASS] Suite D: QMI IPA (svc=49) handshake (no SMP2P gate), 0x17/rt_hi=10/0x23/0x24, 0x23/24/27 ack & live QMAP reconf\n");
 
 	/* ---- Suite G: pdp_ip0..3 dual-stack & IPv6-only IMS gating + MTU ---- */
 	assert(hakios_ipa_set_pdp_family_state(1u, 4u, true, 1428u) == 0);
@@ -1291,19 +1345,38 @@ test_full_lifecycle_and_data_plane(void)
 	assert(slen > 40u && strstr(summary, "ver=0x18") != NULL && strstr(summary, "pdp(v4=0x1,v6=0x3,mtu=1428/1280/") != NULL);
 	printf("  [PASS] Suite E: GSI ring full/reclaim/600-pkt wrap, DL aggr/ctrl ACK & IRQs\n");
 
-	/* ---- Suite H: MPSS SSR quiesce + pending=0 re-handshake + full teardown 0-leak ---- */
+	/* ---- Suite H: uC ready + MPSS SSR quiesce (skip_uc_load=1) + pending=0 re-handshake + 0-leak ---- */
+	/* Simulate MPSS loading uC -> SRAM_UC_SHARED+0x0C = INIT_COMPLETED (0x1) */
+	e->ipa_sram[(0x1000u + 0x0Cu) >> 2] = HAKIOS_IPA_UC_RESP_INIT_COMPLETED;
+	(void)hakios_ipa_poll();
+	hakios_ipa_get_stats(&st);
+	assert(st.uc_ready == 1u);
+
 	hakios_ipa_on_mpss_qmi_server(0u, 37u, false);
 	assert(e->generic_halt_cnt == 3u && e->generic_dis_fc_cnt == 1u);
 	hakios_ipa_get_stats(&st);
-	assert(st.state == HAKIOS_IPA_STATE_HW_UP);
+	assert(st.state == HAKIOS_IPA_STATE_HW_UP && st.uc_ready == 1u);
 
-	/* Re-handshake with pending=0 (immediate DATA_READY without waiting for 0x0035) */
+	/* Re-handshake with pending=0 (no smp2p_ready needed; TLV 0x18 skip_uc_load MUST be 1 after SSR!) */
 	e->qmi_tx_cnt = 0u;
 	qlen = build_qmi_msg(qbuf, HAKIOS_QMI_CTRL_REQ, 33u, HAKIOS_QMI_IPA_MSG_IND_REG, ind_reg_tlvs, 4u);
 	assert(hakios_ipa_on_qmi_msg(0u, 99u, qbuf, qlen) == 0);
-	hakios_ipa_on_smp2p_ready();
 	hakios_ipa_on_mpss_qmi_server(0u, 37u, true);
 	assert(e->qmi_tx_cnt == 2u && e->qmi_tx[1].msg_id == HAKIOS_QMI_IPA_MSG_INIT_MODEM_DRV);
+	{
+		bool found_skip_uc = false;
+		size_t sp = 0u;
+		while (sp + 3u <= e->qmi_tx[1].body_len) {
+			uint8_t t = e->qmi_tx[1].body[sp];
+			uint16_t l = rd_le16(e->qmi_tx[1].body + sp + 1u);
+			if (t == 0x18u && l == 1u) {
+				assert(e->qmi_tx[1].body[sp + 3u] == 1u);
+				found_skip_uc = true;
+			}
+			sp += 3u + l;
+		}
+		assert(found_skip_uc);
+	}
 	uint8_t rsp21_now[11] = {
 		0x02u, 0x04u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
 		0x12u, 0x01u, 0x00u, 0x00u
@@ -1341,7 +1414,6 @@ bring_up_data_ready(struct hw_emu *e, struct hakios_ipa_ops *ops)
 	uint8_t ind_reg_tlvs[4] = { 0x10u, 0x01u, 0x00u, 0x01u };
 	size_t qlen = build_qmi_msg(qbuf, HAKIOS_QMI_CTRL_REQ, 1u, HAKIOS_QMI_IPA_MSG_IND_REG, ind_reg_tlvs, 4u);
 	assert(hakios_ipa_on_qmi_msg(0u, 99u, qbuf, qlen) == 0);
-	hakios_ipa_on_smp2p_ready();
 	hakios_ipa_on_mpss_qmi_server(0u, 37u, true);
 	uint8_t rsp21_now[11] = { 0x02u, 0x04u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x12u, 0x01u, 0x00u, 0x00u };
 	qlen = build_qmi_msg(qbuf, HAKIOS_QMI_CTRL_RSP, e->qmi_tx[1].txn_id, HAKIOS_QMI_IPA_MSG_INIT_MODEM_DRV, rsp21_now, sizeof(rsp21_now));
@@ -1357,7 +1429,6 @@ rehandshake_after_ssr(struct hw_emu *e)
 	uint8_t ind_reg_tlvs[4] = { 0x10u, 0x01u, 0x00u, 0x01u };
 	size_t qlen = build_qmi_msg(qbuf, HAKIOS_QMI_CTRL_REQ, 50u, HAKIOS_QMI_IPA_MSG_IND_REG, ind_reg_tlvs, 4u);
 	assert(hakios_ipa_on_qmi_msg(0u, 99u, qbuf, qlen) == 0);
-	hakios_ipa_on_smp2p_ready();
 	hakios_ipa_on_mpss_qmi_server(0u, 37u, true);
 	assert(e->qmi_tx_cnt >= 2u);
 	uint8_t rsp21_now[11] = { 0x02u, 0x04u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x12u, 0x01u, 0x00u, 0x00u };

@@ -34,6 +34,8 @@ Strict isolation & verification invariants:
         extracted read-only from stock 23G90 rootfs APFS DMG with zero MachServices collisions
       * /hal/RedwoodAudio.driver -> /redwood/lib/RedwoodAudio.driver and signed RedwoodAudio Mach-O
         bundle audited (optional --redwood-audio-bin override for M7 audio_plugin.c)
+      * /sbin/init built from userland/init.c (arm64e static, ad-hoc signed, 0755) and audited
+        for the MobileGestalt cache-clear marker ("cleared MobileGestalt cache")
       * etc/inject.conf < 2048 B and contains /redwood/lib/libredwood26_bb.dylib CommCenter abm-helper
       * Real XNUP payload budget measured with mkpayload.py against PAYLOAD_MAX_BYTES (95,900,000 B).
 """
@@ -71,6 +73,9 @@ RO_FNVSUM = Path("/root/hakios-nx789j/repo/userland/apfs-work/fnvsum")
 RO_MKPAYLOAD = Path("/root/hakios-nx789j/repo/base/xnuloader/mkpayload.py")
 RO_HOST_BIN = Path("/root/hakios-nx789j/host-bin")
 RO_IOS_SDK = Path("/root/hakios-nx789j/sdk/iPhoneOS.sdk")
+RO_LIBMINI = Path("/root/hakios-nx789j/repo/userland/userland/libmini")
+RO_MINI_OBJ = Path("/root/hakios-nx789j/repo/userland/userland/obj/mini.o")
+RO_START_OBJ = Path("/root/hakios-nx789j/repo/userland/userland/obj/start.o")
 RO_SENTINEL_INJECT = RO_STAGE_T153 / "etc/inject.conf"
 RO_SENTINEL_KERNEL = Path("/root/hakios-nx789j/xnu-12377/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837")
 
@@ -82,6 +87,7 @@ BB_M1_LOADER_REF = Path("/root/hakios-nx789j-bb/build/loader/loader-nx789j-bb-m1
 
 INJECT_CONF_MAX_BYTES = 2048
 INJECT_BB_ENTRY = "/redwood/lib/libredwood26_bb.dylib CommCenter abm-helper"
+INIT_MG_MARKER = b"cleared MobileGestalt cache"
 PAYLOAD_MAX_BYTES = 95_900_000
 EXPECTED_CC_MACH_SERVICE_COUNT = 16
 
@@ -395,10 +401,28 @@ def audit_staging_tree(
     else:
         assert not cc_staged.exists(), "bin/CommCenter must NOT be inside root-bbm3.apfs in var mode"
 
+    # 5. sbin/init audit (must be newly built init_bb_m3 containing MobileGestalt cache-clear marker)
+    init_staged = stage_dir / "sbin/init"
+    assert init_staged.is_file() and not init_staged.is_symlink(), f"Missing regular file sbin/init in {stage_dir}"
+    assert (init_staged.stat().st_mode & 0o755) == 0o755, f"Bad mode on {init_staged}"
+    subprocess.run([str(host_bin / "codesign"), "-v", str(init_staged)], check=True)
+    init_bytes = init_staged.read_bytes()
+    assert INIT_MG_MARKER in init_bytes, (
+        f"Staged sbin/init missing {INIT_MG_MARKER!r} marker (stale init binary?): {init_staged}"
+    )
+    init_audit = {
+        "path": "/sbin/init",
+        "binary_bytes": len(init_bytes),
+        "binary_sha256": sha256_file(init_staged),
+        "codesign_valid": True,
+        "clears_mobilegestalt_cache": True,
+    }
+
     return {
         "hal_entries": hal_entries,
         "baseband_voice_present": False,
         "redwood_audio_driver": rw_audio_audit,
+        "sbin_init": init_audit,
         "commcenter_mach_services": len(cc_ms),
         "abm_helper_present": True,
         "include_m5_m6_daemons": include_m5_m6_daemons,
@@ -474,6 +498,7 @@ def verify_apfs_readback(
     assert "/LaunchDaemons/com.apple.CommCenter.plist" in got
     assert "/LaunchDaemons/com.apple.abm-helper.plist" in got
     assert "/lib/libredwood26_bb.dylib" in got
+    assert "/sbin/init" in got
     assert "/etc/inject.conf" in got
     assert "/hal/RedwoodAudio.driver" in got
     assert "/lib/RedwoodAudio.driver/RedwoodAudio" in got
@@ -625,6 +650,80 @@ def build_m7_redwood_audio_bundle(
     }
 
 
+def build_init_bb_m3(
+    src_root: Path,
+    *,
+    userland_out: Path = BB_USERLAND_OUT,
+    host_bin: Path = RO_HOST_BIN,
+    libmini_dir: Path = RO_LIBMINI,
+    mini_obj: Path = RO_MINI_OBJ,
+    start_obj: Path = RO_START_OBJ,
+) -> dict[str, Any]:
+    """Compile, ad-hoc sign, and marker-audit arm64e static sbin/init from userland/init.c."""
+    init_c = src_root / "userland/init.c"
+    xnu_clang = host_bin / "xnu-clang"
+    codesign_bin = host_bin / "codesign"
+    for req in (init_c, mini_obj, start_obj, xnu_clang, codesign_bin):
+        if not req.is_file():
+            raise FileNotFoundError(f"Missing init_bb_m3 build input/tool: {req}")
+    if not libmini_dir.is_dir():
+        raise FileNotFoundError(f"Missing libmini include directory: {libmini_dir}")
+
+    assert_writable_isolated(userland_out)
+    userland_out.mkdir(parents=True, exist_ok=True)
+    out_init = userland_out / "init_bb_m3"
+    tmp_init = userland_out / f".init_bb_m3.tmp.{os.getpid()}"
+
+    ios_env = dict(os.environ)
+    ios_env["PATH"] = f"{host_bin}:/opt/unixnu-linux/CommandLineTools/usr/bin:/usr/bin:/bin"
+    ios_env["LC_ALL"] = "C"
+
+    try:
+        subprocess.run(
+            [
+                str(xnu_clang),
+                "-arch", "arm64e",
+                "-Os",
+                "-static",
+                "-nostdlib",
+                "-ffreestanding",
+                "-fno-stack-protector",
+                "-fno-builtin",
+                "-Wall", "-Wextra", "-Werror",
+                f"-I{libmini_dir}",
+                "-Wl,-e,_start",
+                "-Wl,-pagezero_size,0x100000000",
+                "-o", str(tmp_init),
+                str(init_c),
+                str(mini_obj),
+                str(start_obj),
+            ],
+            env=ios_env,
+            check=True,
+        )
+        subprocess.run([str(codesign_bin), "-f", "-s", "-", str(tmp_init)], env=ios_env, check=True)
+        subprocess.run([str(codesign_bin), "-v", str(tmp_init)], env=ios_env, check=True)
+        os.chmod(tmp_init, 0o755)
+
+        init_bytes = tmp_init.read_bytes()
+        if INIT_MG_MARKER not in init_bytes:
+            raise RuntimeError(
+                f"Built init_bb_m3 missing expected marker {INIT_MG_MARKER!r}: {tmp_init}"
+            )
+        os.replace(tmp_init, out_init)
+    finally:
+        if tmp_init.exists():
+            tmp_init.unlink()
+
+    return {
+        "path": str(out_init),
+        "size": out_init.stat().st_size,
+        "sha256": sha256_file(out_init),
+        "source": "userland_init_c",
+        "clears_mobilegestalt_cache": True,
+    }
+
+
 def build_one_variant(
     mode: str,
     work_dir: Path,
@@ -638,6 +737,8 @@ def build_one_variant(
     stock_rootfs_dmg: Path = RO_STOCK_23G90_ROOTFS_DMG,
     redwood_audio_bin: Path | None = None,
     redwood_audio_source: str = "stock_t153",
+    init_bin: Path | None = None,
+    init_source: str = "userland_init_c",
 ) -> dict[str, Any]:
     """Stage, audit, pack with mkapfs.py, verify with apfsck -cw + apfs-tool, and budget payload."""
     assert_writable_isolated(work_dir)
@@ -655,6 +756,8 @@ def build_one_variant(
             raise FileNotFoundError(f"Missing required input: {req}")
     if redwood_audio_bin is not None and not redwood_audio_bin.is_file():
         raise FileNotFoundError(f"Missing --redwood-audio-bin input: {redwood_audio_bin}")
+    if init_bin is not None and not init_bin.is_file():
+        raise FileNotFoundError(f"Missing --init-bin input: {init_bin}")
 
     cc_manifest = json.loads(cc_manifest_path.read_text(encoding="utf-8"))
 
@@ -662,10 +765,17 @@ def build_one_variant(
         shutil.rmtree(stage_dir)
     shutil.copytree(stage_t153, stage_dir, symlinks=True)
 
-    # 1. Stage libredwood26_bb.dylib (and optional custom M7 RedwoodAudio bundle binary)
+    # 1. Stage libredwood26_bb.dylib, newly built sbin/init, and optional custom M7 RedwoodAudio bundle binary
     dst_dylib = stage_dir / "lib/libredwood26_bb.dylib"
     shutil.copy2(bb_dylib, dst_dylib)
     os.chmod(dst_dylib, 0o755)
+    if init_bin is not None:
+        dst_init = stage_dir / "sbin/init"
+        if dst_init.is_symlink() or dst_init.exists():
+            dst_init.unlink()
+        dst_init.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(init_bin, dst_init)
+        os.chmod(dst_init, 0o755)
     if redwood_audio_bin is not None:
         dst_rwa = stage_dir / "lib/RedwoodAudio.driver/RedwoodAudio"
         shutil.copy2(redwood_audio_bin, dst_rwa)
@@ -729,6 +839,7 @@ def build_one_variant(
         include_m5_m6_daemons=include_m5_m6_daemons,
     )
     stage_audit["redwood_audio_driver"]["source"] = redwood_audio_source
+    stage_audit["sbin_init"]["source"] = init_source
     nm_bin = find_llvm_nm()
     rwa_syms = subprocess.run(
         [nm_bin, "-gU", str(stage_dir / "lib/RedwoodAudio.driver/RedwoodAudio")],
@@ -811,6 +922,22 @@ def run_local(args: argparse.Namespace) -> int:
                 if not req_m7.is_file():
                     raise FileNotFoundError(f"Missing M7 RedwoodAudio source: {req_m7}")
             rwa_plan = f"auto-build M7 arm64e bundle from {src_root / 'userland/audio_plugin.c'}"
+        if args.init_bin is not None:
+            if not args.init_bin.is_file():
+                raise FileNotFoundError(f"Missing --init-bin: {args.init_bin}")
+            if INIT_MG_MARKER not in args.init_bin.read_bytes():
+                raise ValueError(f"--init-bin missing {INIT_MG_MARKER!r} marker: {args.init_bin}")
+            init_plan = f"custom ({args.init_bin})"
+        else:
+            init_src = src_root / "userland/init.c"
+            for req_init in (init_src, RO_MINI_OBJ, RO_START_OBJ):
+                if not req_init.is_file():
+                    raise FileNotFoundError(f"Missing init_bb_m3 build input: {req_init}")
+            if not RO_LIBMINI.is_dir():
+                raise FileNotFoundError(f"Missing libmini include dir: {RO_LIBMINI}")
+            if INIT_MG_MARKER not in init_src.read_bytes():
+                raise ValueError(f"userland/init.c missing {INIT_MG_MARKER!r} marker: {init_src}")
+            init_plan = f"auto-build arm64e static sbin/init from {init_src} -> {BB_USERLAND_OUT / 'init_bb_m3'}"
         upd = update_inject_conf_text((RO_STAGE_T153 / "etc/inject.conf").read_text(encoding="utf-8"))
         cc_pl = plistlib.loads(RO_STOCK_CC_PLIST.read_bytes())
         abm_pl = plistlib.loads(RO_ABM_HELPER_PLIST.read_bytes())
@@ -876,6 +1003,7 @@ def run_local(args: argparse.Namespace) -> int:
             f"  inject.conf : {len(upd.encode('utf-8'))} / {INJECT_CONF_MAX_BYTES - 1} B\n"
             f"  /hal        : {hal_names} (BasebandVoice absent; RedwoodAudio.driver -> {rw_target}, stock_bin={rw_bin.stat().st_size} B)\n"
             f"  RedwoodAudio: {rwa_plan}\n"
+            f"  sbin/init   : {init_plan}\n"
             f"  CommCenter  : {len(cc_pl['MachServices'])} MachServices, _LimitLoadToDeviceTree=baseband, UserName=_wireless\n"
             f"  abm-helper  : present ({abm_pl['Program']})\n"
             f"  M5/M6 plists: {len(extra_summary)}/4 ({'enabled' if include_m5_m6 else 'skipped via --minimal-daemons'}), "
@@ -896,6 +1024,13 @@ def run_local(args: argparse.Namespace) -> int:
             resolved_rwa_bin = Path(built_rwa["path"])
             resolved_rwa_src = built_rwa["source"]
 
+    resolved_init_bin: Path | None = args.init_bin
+    resolved_init_src = "custom_bin"
+    if resolved_init_bin is None:
+        built_init = build_init_bb_m3(src_root)
+        resolved_init_bin = Path(built_init["path"])
+        resolved_init_src = built_init["source"]
+
     results: list[dict[str, Any]] = []
     if args.compare_both:
         results.append(
@@ -906,6 +1041,8 @@ def run_local(args: argparse.Namespace) -> int:
                 stock_rootfs_dmg=args.stock_rootfs_dmg,
                 redwood_audio_bin=resolved_rwa_bin,
                 redwood_audio_source=resolved_rwa_src,
+                init_bin=resolved_init_bin,
+                init_source=resolved_init_src,
             )
         )
         results.append(
@@ -916,6 +1053,8 @@ def run_local(args: argparse.Namespace) -> int:
                 stock_rootfs_dmg=args.stock_rootfs_dmg,
                 redwood_audio_bin=resolved_rwa_bin,
                 redwood_audio_source=resolved_rwa_src,
+                init_bin=resolved_init_bin,
+                init_source=resolved_init_src,
             )
         )
         chosen = results[0] if mode == "inline" else results[1]
@@ -927,6 +1066,8 @@ def run_local(args: argparse.Namespace) -> int:
             stock_rootfs_dmg=args.stock_rootfs_dmg,
             redwood_audio_bin=resolved_rwa_bin,
             redwood_audio_source=resolved_rwa_src,
+            init_bin=resolved_init_bin,
+            init_source=resolved_init_src,
         )
         results.append(chosen)
 
@@ -946,6 +1087,7 @@ def run_local(args: argparse.Namespace) -> int:
         "selected_mode": mode,
         "include_m5_m6_daemons": include_m5_m6,
         "redwood_audio_source": resolved_rwa_src,
+        "init_source": resolved_init_src,
         "canonical_apfs": str(canonical),
         "canonical_sha256": chosen["apfs_sha256"],
         "ro_sentinel_unchanged": True,
@@ -969,11 +1111,14 @@ def run_local(args: argparse.Namespace) -> int:
         )
     sa = chosen["stage_audit"]
     rwa = sa["redwood_audio_driver"]
+    si = sa["sbin_init"]
     m5m6_names = [d["filename"] for d in sa["m5_m6_daemons"]]
     print(
         f"  Selected canonical: {canonical} ({chosen['apfs_bytes']} B, sha256={chosen['apfs_sha256'][:16]}...)\n"
         f"  inject.conf       : {sa['inject_conf_bytes']} / {INJECT_CONF_MAX_BYTES - 1} B "
         f"(headroom={sa['inject_conf_headroom_bytes']} B)\n"
+        f"  sbin/init         : {si['path']} (src={si['source']}, {si['binary_bytes']} B, "
+        f"sha256={si['binary_sha256'][:16]}..., mg_cache_clear={si['clears_mobilegestalt_cache']})\n"
         f"  M5/M6 daemons     : {len(m5m6_names)}/4 ({'enabled' if include_m5_m6 else 'minimal-daemons'}) "
         f"added_mach_svcs={sa['total_added_mach_services']} collisions={sa['mach_service_collisions']}\n"
         f"  HAL isolation     : {sa['hal_entries']} (BasebandVoice.driver absent)\n"
@@ -986,10 +1131,11 @@ def run_local(args: argparse.Namespace) -> int:
 
 
 def dispatch_to_xiaoxin(argv: list[str], host: str) -> int:
-    """Sync this script + M7 audio_plugin.c sources via pure-LF tar to xiaoxin and invoke with --local."""
+    """Sync this script + userland/init.c + M7 audio_plugin.c sources via pure-LF tar to xiaoxin and invoke with --local."""
     repo_root = Path(__file__).resolve().parents[2]
     sync_rel_paths = [
         "scripts/host/pack_bb_m3_root.py",
+        "userland/init.c",
         "userland/audio_plugin.c",
         "patches/xnu-12377/added/bsd/sys/redwood_audio.h",
     ]
@@ -1047,6 +1193,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="Optional prebuilt RedwoodAudio arm64e Mach-O bundle binary override for /lib/RedwoodAudio.driver/RedwoodAudio")
     ap.add_argument("--stock-redwood-audio", action="store_true",
                     help="Keep stock t153 RedwoodAudio binary instead of auto-building M7 userland/audio_plugin.c")
+    ap.add_argument("--init-bin", type=Path, default=None,
+                    help="Optional prebuilt arm64e static sbin/init binary override (default: build userland/init.c)")
     ap.add_argument("--dry-run", action="store_true", help="Validate inputs, HAL isolation, plists & inject.conf bounds without packing")
     args = ap.parse_args(raw_argv)
 

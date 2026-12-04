@@ -7076,6 +7076,394 @@ mpss_m2_format_summary(const struct mpss_m2_state *m2, char *buf, size_t cap)
 	    lte_s, nr_s, n->serving_rx_cnt, n->sys_info_rx_cnt, n->sig_info_rx_cnt);
 }
 
+/* ---- M4 WDA/WDS QMAP sync & standalone cellular data smoke pure-logic helpers ---- */
+
+#define QMI_SVC_WDS_M4                 1U
+#define QMI_SVC_WDA_M4                 26U     /* 0x1A */
+#define QRTR_LOCAL_PORT_WDA            0x4017U
+#define QRTR_LOCAL_PORT_WDS            0x4018U
+
+#define QMI_WDA_SET_DATA_FORMAT        0x0020U
+#define QMI_WDA_LINK_RAW_IP            2U
+#define QMI_WDA_AGG_QMAP_V1            5U
+#define QMI_WDA_AGG_QMAP_V4            8U
+#define QMI_WDA_AGG_QMAP_V5            9U
+
+#define QMI_WDS_START_NETWORK          0x0020U
+#define QMI_WDS_STOP_NETWORK           0x0021U
+#define QMI_WDS_PKT_STATUS_IND         0x0022U
+#define QMI_WDS_GET_CUR_SETTINGS       0x002DU
+#define QMI_WDS_SET_IP_FAMILY          0x004DU
+#define QMI_WDS_BIND_MUX_DATA_PORT     0x00A2U
+#define QMI_WDS_ERR_NO_EFFECT          0x001AU
+#define QMI_WDS_REQ_SETTINGS_V4        0x0000A310U /* DNS | IP | GW | MTU | IP_FAMILY */
+
+#define QMI_IPA_EP_EMBEDDED_M4         4U
+#define QMI_IPA_IFACE_DEFAULT_M4       1U
+
+enum mpss_ipa_smoke_state {
+	MPSS_SMOKE_IDLE = 0,
+	MPSS_SMOKE_WAIT_IPA,
+	MPSS_SMOKE_WAIT_NET,
+	MPSS_SMOKE_WDA_SENT,
+	MPSS_SMOKE_BIND_SENT,
+	MPSS_SMOKE_IPFAM_SENT,
+	MPSS_SMOKE_START_SENT,
+	MPSS_SMOKE_GETSET_SENT,
+	MPSS_SMOKE_UP,
+	MPSS_SMOKE_STOPPING,
+	MPSS_SMOKE_ERR,
+};
+
+struct mpss_ipa_smoke_info {
+	enum mpss_ipa_smoke_state state;
+	uint32_t req_flag;
+	int32_t  rc;
+	uint32_t qmap_ver;
+	uint32_t v4_ip;
+	uint32_t v4_mask;
+	uint32_t v4_gw;
+	uint32_t v4_dns1;
+	uint32_t v4_dns2;
+	uint32_t mtu;
+	uint32_t pkt_handle;
+	bool     wda_found;
+	bool     wds_found;
+	uint8_t  ps_attach;
+	int32_t  dms_op;
+};
+
+static uint32_t
+m4_le32(const uint8_t *p)
+{
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+	    ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void
+m4_wr_le32(uint8_t *p, uint32_t v)
+{
+	p[0] = (uint8_t)(v & 0xFFU);
+	p[1] = (uint8_t)((v >> 8) & 0xFFU);
+	p[2] = (uint8_t)((v >> 16) & 0xFFU);
+	p[3] = (uint8_t)((v >> 24) & 0xFFU);
+}
+
+static bool
+mpss_m4_wda_agg_to_qmap(uint32_t ul_proto, uint32_t dl_proto, uint32_t *qmap_ver_out)
+{
+	uint32_t p = (dl_proto != 0U) ? dl_proto : ul_proto;
+	uint32_t v = 0U;
+
+	if (p == QMI_WDA_AGG_QMAP_V5) {
+		v = 5U;
+	} else if (p == QMI_WDA_AGG_QMAP_V4) {
+		v = 4U;
+	} else if (p == QMI_WDA_AGG_QMAP_V1) {
+		v = 1U;
+	} else if (ul_proto == QMI_WDA_AGG_QMAP_V5) {
+		v = 5U;
+	} else if (ul_proto == QMI_WDA_AGG_QMAP_V4) {
+		v = 4U;
+	} else if (ul_proto == QMI_WDA_AGG_QMAP_V1) {
+		v = 1U;
+	} else {
+		return false;
+	}
+	if (qmap_ver_out != NULL) {
+		*qmap_ver_out = v;
+	}
+	return true;
+}
+
+static bool
+mpss_m4_wda_encode_set_format(uint32_t agg_proto, uint32_t dl_max_size,
+    uint32_t ep_type, uint32_t iface_id, uint8_t *out, uint32_t cap, uint32_t *len_out)
+{
+	uint32_t pos = 7U;
+	uint8_t qos = 0U;
+	uint8_t u4[4], ep8[8];
+
+	if (out == NULL || len_out == NULL || cap < 72U) {
+		return false;
+	}
+	if (!m1_tlv_put(out, cap, &pos, 0x10U, &qos, 1U)) {
+		return false;
+	}
+	m4_wr_le32(u4, QMI_WDA_LINK_RAW_IP);
+	if (!m1_tlv_put(out, cap, &pos, 0x11U, u4, 4U)) {
+		return false;
+	}
+	m4_wr_le32(u4, agg_proto);
+	if (!m1_tlv_put(out, cap, &pos, 0x12U, u4, 4U) ||
+	    !m1_tlv_put(out, cap, &pos, 0x13U, u4, 4U)) {
+		return false;
+	}
+	m4_wr_le32(u4, 32U);
+	if (!m1_tlv_put(out, cap, &pos, 0x15U, u4, 4U)) {
+		return false;
+	}
+	m4_wr_le32(u4, dl_max_size);
+	if (!m1_tlv_put(out, cap, &pos, 0x16U, u4, 4U)) {
+		return false;
+	}
+	m4_wr_le32(ep8 + 0U, ep_type);
+	m4_wr_le32(ep8 + 4U, iface_id);
+	if (!m1_tlv_put(out, cap, &pos, 0x17U, ep8, 8U)) {
+		return false;
+	}
+	*len_out = pos;
+	return true;
+}
+
+static bool
+mpss_m4_wda_parse_set_format_rsp(const uint8_t *tlvs, uint32_t tlv_len,
+    uint16_t *res_out, uint16_t *err_out, uint32_t *ul_proto_out, uint32_t *dl_proto_out)
+{
+	uint16_t res = 1U, err = 0U;
+	uint32_t ul = 0U, dl = 0U;
+	uint32_t off = 0U;
+
+	if (ul_proto_out != NULL) {
+		*ul_proto_out = 0U;
+	}
+	if (dl_proto_out != NULL) {
+		*dl_proto_out = 0U;
+	}
+	if (!m2_validate_tlv_stream(tlvs, tlv_len, true, &res, &err)) {
+		if (res_out != NULL) *res_out = res;
+		if (err_out != NULL) *err_out = err;
+		return false;
+	}
+	while (off + 3U <= tlv_len) {
+		uint8_t t = tlvs[off];
+		uint16_t l = m2_le16(tlvs + off + 1U);
+		if (t == 0x12U && l >= 4U) {
+			ul = m4_le32(tlvs + off + 3U);
+		} else if (t == 0x13U && l >= 4U) {
+			dl = m4_le32(tlvs + off + 3U);
+		}
+		off += 3U + (uint32_t)l;
+	}
+	if (res_out != NULL) *res_out = res;
+	if (err_out != NULL) *err_out = err;
+	if (ul_proto_out != NULL) *ul_proto_out = ul;
+	if (dl_proto_out != NULL) *dl_proto_out = dl;
+	return true;
+}
+
+static bool
+mpss_m4_wds_encode_bind_mux(uint32_t ep_type, uint32_t iface_id, uint8_t mux_id,
+    uint8_t *out, uint32_t cap, uint32_t *len_out)
+{
+	uint32_t pos = 7U;
+	uint8_t ep8[8];
+
+	if (out == NULL || len_out == NULL || cap < 24U) {
+		return false;
+	}
+	m4_wr_le32(ep8 + 0U, ep_type);
+	m4_wr_le32(ep8 + 4U, iface_id);
+	if (!m1_tlv_put(out, cap, &pos, 0x10U, ep8, 8U) ||
+	    !m1_tlv_put(out, cap, &pos, 0x11U, &mux_id, 1U)) {
+		return false;
+	}
+	*len_out = pos;
+	return true;
+}
+
+static bool
+mpss_m4_wds_encode_set_ip_family(uint8_t ip_fam, uint8_t *out, uint32_t cap, uint32_t *len_out)
+{
+	uint32_t pos = 7U;
+
+	if (out == NULL || len_out == NULL || cap < 12U) {
+		return false;
+	}
+	if (!m1_tlv_put(out, cap, &pos, 0x01U, &ip_fam, 1U)) {
+		return false;
+	}
+	*len_out = pos;
+	return true;
+}
+
+static bool
+mpss_m4_wds_encode_start_net(uint8_t ip_fam, uint8_t *out, uint32_t cap, uint32_t *len_out)
+{
+	uint32_t pos = 7U;
+
+	if (out == NULL || len_out == NULL || cap < 12U) {
+		return false;
+	}
+	if (!m1_tlv_put(out, cap, &pos, 0x19U, &ip_fam, 1U)) {
+		return false;
+	}
+	*len_out = pos;
+	return true;
+}
+
+static bool
+mpss_m4_wds_encode_stop_net(uint32_t pkt_handle, uint8_t *out, uint32_t cap, uint32_t *len_out)
+{
+	uint32_t pos = 7U;
+	uint8_t u4[4];
+
+	if (out == NULL || len_out == NULL || cap < 16U) {
+		return false;
+	}
+	m4_wr_le32(u4, pkt_handle);
+	if (!m1_tlv_put(out, cap, &pos, 0x01U, u4, 4U)) {
+		return false;
+	}
+	*len_out = pos;
+	return true;
+}
+
+static bool
+mpss_m4_wds_encode_get_settings(uint32_t req_mask, uint8_t *out, uint32_t cap, uint32_t *len_out)
+{
+	uint32_t pos = 7U;
+	uint8_t u4[4];
+
+	if (out == NULL || len_out == NULL || cap < 16U) {
+		return false;
+	}
+	m4_wr_le32(u4, req_mask);
+	if (!m1_tlv_put(out, cap, &pos, 0x10U, u4, 4U)) {
+		return false;
+	}
+	*len_out = pos;
+	return true;
+}
+
+static bool
+mpss_m4_wds_parse_start_rsp(const uint8_t *tlvs, uint32_t tlv_len,
+    uint16_t *res_out, uint16_t *err_out, uint32_t *pkt_handle_out)
+{
+	uint16_t res = 1U, err = 0U;
+	uint32_t hdl = 0U;
+	uint32_t off = 0U;
+
+	if (pkt_handle_out != NULL) {
+		*pkt_handle_out = 0U;
+	}
+	if (!m2_validate_tlv_stream(tlvs, tlv_len, false, NULL, NULL)) {
+		if (res_out != NULL) *res_out = 1U;
+		if (err_out != NULL) *err_out = 1U;
+		return false;
+	}
+	bool saw_res = false;
+	while (off + 3U <= tlv_len) {
+		uint8_t t = tlvs[off];
+		uint16_t l = m2_le16(tlvs + off + 1U);
+		if (t == 0x02U && l == 4U) {
+			saw_res = true;
+			res = m2_le16(tlvs + off + 3U);
+			err = m2_le16(tlvs + off + 5U);
+		} else if (t == 0x01U && l >= 4U) {
+			hdl = m4_le32(tlvs + off + 3U);
+		}
+		off += 3U + (uint32_t)l;
+	}
+	if (res_out != NULL) *res_out = res;
+	if (err_out != NULL) *err_out = err;
+	if (pkt_handle_out != NULL) *pkt_handle_out = hdl;
+	return saw_res && (res == 0U || (res == 1U && err == QMI_WDS_ERR_NO_EFFECT));
+}
+
+static bool
+mpss_m4_wds_parse_current_settings(const uint8_t *tlvs, uint32_t tlv_len,
+    struct mpss_ipa_smoke_info *out, uint16_t *res_out, uint16_t *err_out)
+{
+	uint16_t res = 1U, err = 0U;
+	uint32_t off = 0U;
+
+	if (out == NULL) {
+		return false;
+	}
+	if (!m2_validate_tlv_stream(tlvs, tlv_len, true, &res, &err)) {
+		if (res_out != NULL) *res_out = res;
+		if (err_out != NULL) *err_out = err;
+		return false;
+	}
+	out->v4_ip = 0U;
+	out->v4_mask = 0U;
+	out->v4_gw = 0U;
+	out->v4_dns1 = 0U;
+	out->v4_dns2 = 0U;
+	out->mtu = 1500U;
+	while (off + 3U <= tlv_len) {
+		uint8_t t = tlvs[off];
+		uint16_t l = m2_le16(tlvs + off + 1U);
+		if (l >= 4U) {
+			uint32_t v = m4_le32(tlvs + off + 3U);
+			if (t == 0x1EU) {
+				out->v4_ip = v;
+			} else if (t == 0x20U) {
+				out->v4_gw = v;
+			} else if (t == 0x21U) {
+				out->v4_mask = v;
+			} else if (t == 0x15U) {
+				out->v4_dns1 = v;
+			} else if (t == 0x16U) {
+				out->v4_dns2 = v;
+			} else if (t == 0x29U && v >= 576U && v <= 2048U) {
+				out->mtu = v;
+			}
+		}
+		off += 3U + (uint32_t)l;
+	}
+	if (res_out != NULL) *res_out = res;
+	if (err_out != NULL) *err_out = err;
+	return true;
+}
+
+static const char *
+mpss_m4_smoke_state_name(enum mpss_ipa_smoke_state st)
+{
+	switch (st) {
+	case MPSS_SMOKE_IDLE:        return "idle";
+	case MPSS_SMOKE_WAIT_IPA:    return "wait_ipa";
+	case MPSS_SMOKE_WAIT_NET:    return "wait_net";
+	case MPSS_SMOKE_WDA_SENT:    return "wda_sent";
+	case MPSS_SMOKE_BIND_SENT:   return "bind_sent";
+	case MPSS_SMOKE_IPFAM_SENT:  return "ipfam_sent";
+	case MPSS_SMOKE_START_SENT:  return "start_sent";
+	case MPSS_SMOKE_GETSET_SENT: return "getset_sent";
+	case MPSS_SMOKE_UP:          return "up";
+	case MPSS_SMOKE_STOPPING:    return "stopping";
+	case MPSS_SMOKE_ERR:         return "err";
+	default:                     return "unknown";
+	}
+}
+
+static void
+mpss_m4_smoke_format_status(const struct mpss_ipa_smoke_info *s, char *buf, size_t cap)
+{
+	if (s == NULL || buf == NULL || cap == 0U) {
+		return;
+	}
+	snprintf(buf, cap,
+	    "state=%s req=%u rc=%d qmap=v%u "
+	    "v4=%u.%u.%u.%u mask=%u.%u.%u.%u gw=%u.%u.%u.%u "
+	    "dns1=%u.%u.%u.%u dns2=%u.%u.%u.%u mtu=%u pkt_handle=0x%x "
+	    "wda=%u wds=%u ps=%u dms=%d",
+	    mpss_m4_smoke_state_name(s->state), s->req_flag, s->rc, s->qmap_ver,
+	    (s->v4_ip >> 24) & 0xFFU, (s->v4_ip >> 16) & 0xFFU,
+	    (s->v4_ip >> 8) & 0xFFU, s->v4_ip & 0xFFU,
+	    (s->v4_mask >> 24) & 0xFFU, (s->v4_mask >> 16) & 0xFFU,
+	    (s->v4_mask >> 8) & 0xFFU, s->v4_mask & 0xFFU,
+	    (s->v4_gw >> 24) & 0xFFU, (s->v4_gw >> 16) & 0xFFU,
+	    (s->v4_gw >> 8) & 0xFFU, s->v4_gw & 0xFFU,
+	    (s->v4_dns1 >> 24) & 0xFFU, (s->v4_dns1 >> 16) & 0xFFU,
+	    (s->v4_dns1 >> 8) & 0xFFU, s->v4_dns1 & 0xFFU,
+	    (s->v4_dns2 >> 24) & 0xFFU, (s->v4_dns2 >> 16) & 0xFFU,
+	    (s->v4_dns2 >> 8) & 0xFFU, s->v4_dns2 & 0xFFU,
+	    s->mtu, s->pkt_handle,
+	    s->wda_found ? 1U : 0U, s->wds_found ? 1U : 0U,
+	    (unsigned)s->ps_attach, s->dms_op);
+}
+
 #endif /* !HAKIOS_MODEM_M1_HOST_TEST || HAKIOS_MODEM_M2_HOST_TEST */
 
 /* ==========================================================================================
@@ -7252,6 +7640,48 @@ sysctl_nx789j_mpss_m2(__unused struct sysctl_oid *oidp, __unused void *arg1, __u
 SYSCTL_PROC(_hw, OID_AUTO, nx789j_mpss_m2, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, sysctl_nx789j_mpss_m2, "A", "NX789J SM8750 MPSS M2 SIM/UIM & NAS read-only diagnostics");
 
+static volatile uint32_t mpss_ipa_smoke_req = 0U;
+static struct mpss_ipa_smoke_info m4_smoke_stats = {
+	.state = MPSS_SMOKE_IDLE,
+	.dms_op = -1,
+};
+
+static int
+sysctl_nx789j_ipa_smoke(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	int val = (int)__atomic_load_n(&mpss_ipa_smoke_req, __ATOMIC_ACQUIRE);
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+
+	if (err == 0 && req->newptr != USER_ADDR_NULL) {
+		uint32_t nv = (val != 0) ? 1U : 0U;
+		__atomic_store_n(&mpss_ipa_smoke_req, nv, __ATOMIC_RELEASE);
+		say("mpss-ipa:  smoke trigger -> %u via sysctl hw.nx789j_ipa_smoke\n", nv);
+	}
+	return err;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_ipa_smoke, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_nx789j_ipa_smoke, "I", "Trigger standalone SM8750 IPA/WDA/WDS cellular data smoke (0=off,1=on)");
+
+static int
+sysctl_nx789j_ipa_smoke_status(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	char buf[384];
+	struct mpss_ipa_smoke_info s;
+
+	lck_mtx_lock(&modem_l1_lock);
+	s = m4_smoke_stats;
+	lck_mtx_unlock(&modem_l1_lock);
+	s.req_flag = __atomic_load_n(&mpss_ipa_smoke_req, __ATOMIC_ACQUIRE);
+	mpss_m4_smoke_format_status(&s, buf, sizeof(buf));
+	return sysctl_io_string(req, buf, sizeof(buf), 0, NULL);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_ipa_smoke_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_nx789j_ipa_smoke_status, "A", "NX789J standalone IPA/WDA/WDS cellular data smoke status (zero PII)");
+
 /* Heap-allocated M1/M2 runtime state (keeps every kernel stack frame well under 2 KiB) */
 struct mpss_m1_ctx {
 	struct mpss_gl_ctx       gl;
@@ -7272,6 +7702,18 @@ struct mpss_m1_ctx {
 	bool                     ipa_mpss_found;
 	uint32_t                 ipa_mpss_node;
 	uint32_t                 ipa_mpss_port;
+	bool                     wda_found;
+	uint32_t                 wda_node;
+	uint32_t                 wda_port;
+	bool                     wds_found;
+	uint32_t                 wds_node;
+	uint32_t                 wds_port;
+	struct mpss_ipa_smoke_info smoke;
+	uint64_t                 smoke_state_ms;
+	uint64_t                 smoke_net_poll_ms;
+	uint16_t                 smoke_txn;
+	bool                     smoke_wda_fallback;
+	bool                     smoke_pdp_owned;
 	bool                     ipa_smp2p_in_seen;
 	uint32_t                 ipa_smp2p_in_val;
 	bool                     ipa_smp2p_ready_fired;
@@ -7659,11 +8101,25 @@ m1_bb_uim_prov_cb(__unused void *opaque, __unused uint8_t slot, __unused uint8_t
 	__atomic_store_n(&mpss_bb_uim_prov_req, 1U, __ATOMIC_RELEASE);
 }
 
-/* ---- M4 IPA v5.5 platform ops & WDS <-> pdp_ip0..3 lockless bridge (bb_ipa=1 only) ---- */
+/* ---- M4 IPA v5.5 platform ops & WDS/WDA <-> pdp_ip0..3 lockless bridge (bb_ipa=1 only) ---- */
+
+typedef void (*hakios_bb_qmap_cb_fn)(void *ctx, uint32_t ul_proto, uint32_t dl_proto);
+extern void hakios_bb_qmux_set_default_qmap_cb(hakios_bb_qmap_cb_fn cb, void *ctx);
 
 static volatile uint32_t mpss_ipa_pdp_want_v4 = 0U;
 static volatile uint32_t mpss_ipa_pdp_want_v6 = 0U;
 static volatile uint32_t mpss_ipa_pdp_want_mtu[HAKIOS_IPA_PDP_MAX];
+static volatile uint32_t mpss_ipa_want_qmap_ver = 0U;
+
+static void
+m1_ipa_qmap_cb(__unused void *opaque, uint32_t ul_proto, uint32_t dl_proto)
+{
+	uint32_t qv = 0U;
+
+	if (mpss_m4_wda_agg_to_qmap(ul_proto, dl_proto, &qv)) {
+		__atomic_store_n(&mpss_ipa_want_qmap_ver, qv, __ATOMIC_RELEASE);
+	}
+}
 
 static void
 m1_ipa_pdp_cb(__unused void *opaque, uint8_t mux_id, uint8_t ip_ver, bool up, uint32_t mtu)
@@ -7700,6 +8156,11 @@ m1_ipa_pdp_cb(__unused void *opaque, uint8_t mux_id, uint8_t ip_ver, bool up, ui
 static void
 m1_ipa_sync_pdp_state(struct mpss_m1_ctx *ctx)
 {
+	uint32_t want_qmap = __atomic_exchange_n(&mpss_ipa_want_qmap_ver, 0U, __ATOMIC_ACQ_REL);
+	if (want_qmap == 1U || want_qmap == 4U || want_qmap == 5U) {
+		int qrc = hakios_ipa_set_qmap_mode((enum hakios_qmap_mode)want_qmap, false, false);
+		say("mpss-ipa:  WDA QMAP sync -> v%u (rc=%d)\n", want_qmap, qrc);
+	}
 	uint32_t blocked = 0U;
 	if (ctx->bb_bridge_active) {
 		for (uint32_t i = 0U; i < HAKIOS_IPA_PDP_MAX; i++) {
@@ -8274,6 +8735,384 @@ mpss_m2_nas_handle_rx(struct mpss_m1_ctx *ctx, uint32_t src_node, uint32_t src_p
 	}
 }
 
+/* ---- M4 Standalone 4G/5G Data Smoke State Machine (hw.nx789j_ipa_smoke, zero boot-args) ---- */
+
+static void
+mpss_m4_smoke_sync_stats(struct mpss_m1_ctx *ctx)
+{
+	if (ctx == NULL) {
+		return;
+	}
+	ctx->smoke.req_flag = __atomic_load_n(&mpss_ipa_smoke_req, __ATOMIC_ACQUIRE);
+	ctx->smoke.wda_found = ctx->wda_found;
+	ctx->smoke.wds_found = ctx->wds_found;
+	ctx->smoke.ps_attach = ctx->m2.nas.serving_ok ? ctx->m2.nas.ps_attach : 0U;
+	ctx->smoke.dms_op = ctx->qmi.dms_op_mode;
+	lck_mtx_lock(&modem_l1_lock);
+	m4_smoke_stats = ctx->smoke;
+	lck_mtx_unlock(&modem_l1_lock);
+}
+
+static uint16_t
+mpss_m4_smoke_next_txn(struct mpss_m1_ctx *ctx)
+{
+	ctx->smoke_txn++;
+	if (ctx->smoke_txn == 0U) {
+		ctx->smoke_txn = 1U;
+	}
+	return (uint16_t)(0x4000U | (ctx->smoke_txn & 0x0FFFU));
+}
+
+static void
+mpss_m4_smoke_fail(struct mpss_m1_ctx *ctx, int32_t rc, const char *why)
+{
+	ctx->smoke.state = MPSS_SMOKE_ERR;
+	ctx->smoke.rc = rc;
+	say("mpss-ipa:  smoke FAIL (%s, rc=%d)\n", why, rc);
+	mpss_m4_smoke_sync_stats(ctx);
+}
+
+static void
+mpss_m4_smoke_send_wda(struct mpss_m1_ctx *ctx, uint32_t agg_proto, uint64_t now)
+{
+	uint8_t pkt[96];
+	uint32_t plen = 0U;
+
+	if (!mpss_m4_wda_encode_set_format(agg_proto, HAKIOS_IPA_RX_BUF_SIZE,
+	    QMI_IPA_EP_EMBEDDED_M4, QMI_IPA_IFACE_DEFAULT_M4, pkt, (uint32_t)sizeof(pkt), &plen)) {
+		mpss_m4_smoke_fail(ctx, -EINVAL, "wda_encode");
+		return;
+	}
+	uint16_t txn = mpss_m4_smoke_next_txn(ctx);
+	int rc = m1_send_qmi(m1_cb_qmi_tx, ctx, QRTR_LOCAL_PORT_WDA, ctx->wda_node, ctx->wda_port,
+	    QMI_FLAG_REQ, txn, QMI_WDA_SET_DATA_FORMAT, pkt, plen);
+	if (rc != 0) {
+		mpss_m4_smoke_fail(ctx, -rc, "wda_tx");
+		return;
+	}
+	ctx->smoke.state = MPSS_SMOKE_WDA_SENT;
+	ctx->smoke_state_ms = now;
+	say("mpss-ipa:  smoke TX WDA_SET_DATA_FORMAT (agg=%u dl_max=%u ep=%u:%u) -> %u:%u\n",
+	    agg_proto, (unsigned)HAKIOS_IPA_RX_BUF_SIZE,
+	    QMI_IPA_EP_EMBEDDED_M4, QMI_IPA_IFACE_DEFAULT_M4, ctx->wda_node, ctx->wda_port);
+	mpss_m4_smoke_sync_stats(ctx);
+}
+
+static void
+mpss_m4_smoke_stop(struct mpss_m1_ctx *ctx, bool send_wds_stop, bool clear_req)
+{
+	if (ctx == NULL) {
+		return;
+	}
+	if (send_wds_stop && ctx->smoke.pkt_handle != 0U &&
+	    ctx->wds_found && ctx->gl.open && !ctx->gl.broken) {
+		uint8_t pkt[32];
+		uint32_t plen = 0U;
+		if (mpss_m4_wds_encode_stop_net(ctx->smoke.pkt_handle, pkt, (uint32_t)sizeof(pkt), &plen)) {
+			uint16_t txn = mpss_m4_smoke_next_txn(ctx);
+			int rc = m1_send_qmi(m1_cb_qmi_tx, ctx, QRTR_LOCAL_PORT_WDS,
+			    ctx->wds_node, ctx->wds_port, QMI_FLAG_REQ, txn,
+			    QMI_WDS_STOP_NETWORK, pkt, plen);
+			say("mpss-ipa:  smoke TX WDS_STOP_NETWORK (hdl=0x%x rc=%d)\n",
+			    ctx->smoke.pkt_handle, rc);
+		}
+	}
+	if (ctx->smoke_pdp_owned) {
+		m1_ipa_pdp_cb(NULL, 1U, 4U, false, 0U);
+		if (ctx->ipa_hw_started) {
+			m1_ipa_sync_pdp_state(ctx);
+		}
+		ctx->smoke_pdp_owned = false;
+	}
+	if (clear_req) {
+		__atomic_store_n(&mpss_ipa_smoke_req, 0U, __ATOMIC_RELEASE);
+	}
+	memset(&ctx->smoke, 0, sizeof(ctx->smoke));
+	ctx->smoke.state = MPSS_SMOKE_IDLE;
+	ctx->smoke.dms_op = ctx->qmi.dms_op_mode;
+	ctx->smoke_wda_fallback = false;
+	mpss_m4_smoke_sync_stats(ctx);
+}
+
+static void
+mpss_m4_smoke_handle_wda_rx(struct mpss_m1_ctx *ctx, uint8_t flags,
+    uint16_t msg_id, const uint8_t *tlvs, uint32_t tlv_len, uint64_t now)
+{
+	if (flags != QMI_FLAG_RESP || msg_id != QMI_WDA_SET_DATA_FORMAT ||
+	    ctx->smoke.state != MPSS_SMOKE_WDA_SENT) {
+		return;
+	}
+	uint16_t res = 1U, err = 0U;
+	uint32_t ul = 0U, dl = 0U;
+	bool ok = mpss_m4_wda_parse_set_format_rsp(tlvs, tlv_len, &res, &err, &ul, &dl);
+	say("mpss-ipa:  smoke RX WDA_SET_DATA_FORMAT rsp: ok=%u res=%u err=%u ul=%u dl=%u\n",
+	    ok ? 1U : 0U, (unsigned)res, (unsigned)err, ul, dl);
+	if (!ok) {
+		if (!ctx->smoke_wda_fallback) {
+			ctx->smoke_wda_fallback = true;
+			mpss_m4_smoke_send_wda(ctx, QMI_WDA_AGG_QMAP_V1, now);
+			return;
+		}
+		mpss_m4_smoke_fail(ctx, (int32_t)(err != 0U ? err : res), "wda_rsp");
+		return;
+	}
+	uint32_t qv = ctx->smoke_wda_fallback ? 1U : 5U;
+	(void)mpss_m4_wda_agg_to_qmap(ul, dl, &qv);
+	ctx->smoke.qmap_ver = qv;
+	(void)hakios_ipa_set_qmap_mode((enum hakios_qmap_mode)qv, false, false);
+
+	uint8_t pkt[40];
+	uint32_t plen = 0U;
+	if (!mpss_m4_wds_encode_bind_mux(QMI_IPA_EP_EMBEDDED_M4, QMI_IPA_IFACE_DEFAULT_M4,
+	    1U, pkt, (uint32_t)sizeof(pkt), &plen)) {
+		mpss_m4_smoke_fail(ctx, -EINVAL, "bind_encode");
+		return;
+	}
+	uint16_t txn = mpss_m4_smoke_next_txn(ctx);
+	int rc = m1_send_qmi(m1_cb_qmi_tx, ctx, QRTR_LOCAL_PORT_WDS, ctx->wds_node, ctx->wds_port,
+	    QMI_FLAG_REQ, txn, QMI_WDS_BIND_MUX_DATA_PORT, pkt, plen);
+	if (rc != 0) {
+		mpss_m4_smoke_fail(ctx, -rc, "bind_tx");
+		return;
+	}
+	ctx->smoke.state = MPSS_SMOKE_BIND_SENT;
+	ctx->smoke_state_ms = now;
+	say("mpss-ipa:  smoke TX WDS_BIND_MUX_DATA_PORT (ep=%u:%u mux=1 qmap=v%u)\n",
+	    QMI_IPA_EP_EMBEDDED_M4, QMI_IPA_IFACE_DEFAULT_M4, qv);
+	mpss_m4_smoke_sync_stats(ctx);
+}
+
+static void
+mpss_m4_smoke_handle_wds_rx(struct mpss_m1_ctx *ctx, uint8_t flags,
+    uint16_t msg_id, const uint8_t *tlvs, uint32_t tlv_len, uint64_t now)
+{
+	if (flags == QMI_FLAG_IND && msg_id == QMI_WDS_PKT_STATUS_IND) {
+		if (ctx->smoke.state == MPSS_SMOKE_UP && tlv_len >= 4U &&
+		    tlvs[0] == 0x01U && m2_le16(tlvs + 1U) >= 1U && tlvs[3] == 1U) {
+			say("mpss-ipa:  smoke WDS PKT_STATUS DISCONNECTED -> down pdp_ip0\n");
+			if (ctx->smoke_pdp_owned) {
+				m1_ipa_pdp_cb(NULL, 1U, 4U, false, 0U);
+				m1_ipa_sync_pdp_state(ctx);
+				ctx->smoke_pdp_owned = false;
+			}
+			mpss_m4_smoke_fail(ctx, -ENETDOWN, "wds_disconnected");
+		}
+		return;
+	}
+	if (flags != QMI_FLAG_RESP) {
+		return;
+	}
+	uint16_t res = 1U, err = 0U;
+	uint8_t pkt[32];
+	uint32_t plen = 0U;
+
+	if (msg_id == QMI_WDS_BIND_MUX_DATA_PORT && ctx->smoke.state == MPSS_SMOKE_BIND_SENT) {
+		bool ok = m2_validate_tlv_stream(tlvs, tlv_len, true, &res, &err);
+		say("mpss-ipa:  smoke RX WDS_BIND_MUX rsp: ok=%u res=%u err=%u\n",
+		    ok ? 1U : 0U, (unsigned)res, (unsigned)err);
+		if (!ok) {
+			mpss_m4_smoke_fail(ctx, (int32_t)(err != 0U ? err : res), "bind_rsp");
+			return;
+		}
+		if (!mpss_m4_wds_encode_set_ip_family(4U, pkt, (uint32_t)sizeof(pkt), &plen)) {
+			mpss_m4_smoke_fail(ctx, -EINVAL, "ipfam_encode");
+			return;
+		}
+		int rc = m1_send_qmi(m1_cb_qmi_tx, ctx, QRTR_LOCAL_PORT_WDS, ctx->wds_node, ctx->wds_port,
+		    QMI_FLAG_REQ, mpss_m4_smoke_next_txn(ctx), QMI_WDS_SET_IP_FAMILY, pkt, plen);
+		if (rc != 0) {
+			mpss_m4_smoke_fail(ctx, -rc, "ipfam_tx");
+			return;
+		}
+		ctx->smoke.state = MPSS_SMOKE_IPFAM_SENT;
+		ctx->smoke_state_ms = now;
+		mpss_m4_smoke_sync_stats(ctx);
+		return;
+	}
+
+	if (msg_id == QMI_WDS_SET_IP_FAMILY && ctx->smoke.state == MPSS_SMOKE_IPFAM_SENT) {
+		bool ok = m2_validate_tlv_stream(tlvs, tlv_len, true, &res, &err);
+		say("mpss-ipa:  smoke RX WDS_SET_IP_FAMILY(4) rsp: ok=%u res=%u err=%u\n",
+		    ok ? 1U : 0U, (unsigned)res, (unsigned)err);
+		if (!ok) {
+			mpss_m4_smoke_fail(ctx, (int32_t)(err != 0U ? err : res), "ipfam_rsp");
+			return;
+		}
+		if (!mpss_m4_wds_encode_start_net(4U, pkt, (uint32_t)sizeof(pkt), &plen)) {
+			mpss_m4_smoke_fail(ctx, -EINVAL, "start_encode");
+			return;
+		}
+		int rc = m1_send_qmi(m1_cb_qmi_tx, ctx, QRTR_LOCAL_PORT_WDS, ctx->wds_node, ctx->wds_port,
+		    QMI_FLAG_REQ, mpss_m4_smoke_next_txn(ctx), QMI_WDS_START_NETWORK, pkt, plen);
+		if (rc != 0) {
+			mpss_m4_smoke_fail(ctx, -rc, "start_tx");
+			return;
+		}
+		ctx->smoke.state = MPSS_SMOKE_START_SENT;
+		ctx->smoke_state_ms = now;
+		say("mpss-ipa:  smoke TX WDS_START_NETWORK_INTERFACE (IPv4 default PDN)\n");
+		mpss_m4_smoke_sync_stats(ctx);
+		return;
+	}
+
+	if (msg_id == QMI_WDS_START_NETWORK && ctx->smoke.state == MPSS_SMOKE_START_SENT) {
+		uint32_t hdl = 0U;
+		bool ok = mpss_m4_wds_parse_start_rsp(tlvs, tlv_len, &res, &err, &hdl);
+		say("mpss-ipa:  smoke RX WDS_START_NETWORK rsp: ok=%u res=%u err=%u hdl=0x%x\n",
+		    ok ? 1U : 0U, (unsigned)res, (unsigned)err, hdl);
+		if (!ok) {
+			mpss_m4_smoke_fail(ctx, (int32_t)(err != 0U ? err : res), "start_rsp");
+			return;
+		}
+		ctx->smoke.pkt_handle = hdl;
+		if (!mpss_m4_wds_encode_get_settings(QMI_WDS_REQ_SETTINGS_V4, pkt, (uint32_t)sizeof(pkt), &plen)) {
+			mpss_m4_smoke_fail(ctx, -EINVAL, "getset_encode");
+			return;
+		}
+		int rc = m1_send_qmi(m1_cb_qmi_tx, ctx, QRTR_LOCAL_PORT_WDS, ctx->wds_node, ctx->wds_port,
+		    QMI_FLAG_REQ, mpss_m4_smoke_next_txn(ctx), QMI_WDS_GET_CUR_SETTINGS, pkt, plen);
+		if (rc != 0) {
+			mpss_m4_smoke_fail(ctx, -rc, "getset_tx");
+			return;
+		}
+		ctx->smoke.state = MPSS_SMOKE_GETSET_SENT;
+		ctx->smoke_state_ms = now;
+		mpss_m4_smoke_sync_stats(ctx);
+		return;
+	}
+
+	if (msg_id == QMI_WDS_GET_CUR_SETTINGS && ctx->smoke.state == MPSS_SMOKE_GETSET_SENT) {
+		bool ok = mpss_m4_wds_parse_current_settings(tlvs, tlv_len, &ctx->smoke, &res, &err);
+		if (!ok) {
+			mpss_m4_smoke_fail(ctx, (int32_t)(err != 0U ? err : res), "getset_rsp");
+			return;
+		}
+		uint32_t mtu = (ctx->smoke.mtu >= HAKIOS_IPA_MIN_MTU && ctx->smoke.mtu <= HAKIOS_IPA_MAX_MTU) ?
+		    ctx->smoke.mtu : HAKIOS_IPA_DEFAULT_MTU;
+		ctx->smoke.mtu = mtu;
+		ctx->smoke.rc = 0;
+		ctx->smoke.state = MPSS_SMOKE_UP;
+		ctx->smoke_pdp_owned = true;
+		m1_ipa_pdp_cb(NULL, 1U, 4U, true, mtu);
+		m1_ipa_sync_pdp_state(ctx);
+		mpss_m4_smoke_sync_stats(ctx);
+		{
+			char sbuf[384];
+			mpss_m4_smoke_format_status(&ctx->smoke, sbuf, sizeof(sbuf));
+			say("mpss-ipa:  smoke UP -> %s\n", sbuf);
+		}
+	}
+}
+
+static void
+mpss_m4_smoke_step(struct mpss_m1_ctx *ctx, uint64_t now)
+{
+	uint32_t req = __atomic_load_n(&mpss_ipa_smoke_req, __ATOMIC_ACQUIRE);
+
+	if (req == 0U) {
+		if (ctx->smoke.state != MPSS_SMOKE_IDLE) {
+			mpss_m4_smoke_stop(ctx, true, false);
+		}
+		return;
+	}
+	if (!ctx->gl.open || ctx->gl.broken) {
+		return;
+	}
+	if (ctx->smoke.state == MPSS_SMOKE_UP || ctx->smoke.state == MPSS_SMOKE_ERR) {
+		return;
+	}
+	if (ctx->smoke.state == MPSS_SMOKE_IDLE) {
+		memset(&ctx->smoke, 0, sizeof(ctx->smoke));
+		ctx->smoke.state = MPSS_SMOKE_WAIT_IPA;
+		ctx->smoke.dms_op = ctx->qmi.dms_op_mode;
+		ctx->smoke_state_ms = now;
+		ctx->smoke_net_poll_ms = 0ULL;
+		ctx->smoke_wda_fallback = false;
+		say("mpss-ipa:  smoke START requested (waiting IPA DATA_READY + WDA/WDS)\n");
+		mpss_m4_smoke_sync_stats(ctx);
+	}
+
+	if (ctx->smoke.state == MPSS_SMOKE_WAIT_IPA) {
+		struct hakios_ipa_stats ist;
+		hakios_ipa_get_stats(&ist);
+		if (ctx->ipa_hw_started && ist.state == (uint32_t)HAKIOS_IPA_STATE_DATA_READY &&
+		    ctx->wda_found && ctx->wds_found) {
+			ctx->smoke.state = MPSS_SMOKE_WAIT_NET;
+			ctx->smoke_state_ms = now;
+			ctx->smoke_net_poll_ms = 0ULL;
+			say("mpss-ipa:  smoke IPA DATA_READY + WDA/WDS online -> checking DMS/UIM/NAS\n");
+			mpss_m4_smoke_sync_stats(ctx);
+		} else if (now - ctx->smoke_state_ms >= 30000ULL) {
+			mpss_m4_smoke_fail(ctx, -ETIMEDOUT, "wait_ipa");
+		}
+		return;
+	}
+
+	if (ctx->smoke.state == MPSS_SMOKE_WAIT_NET) {
+		if (ctx->m2.nas.serving_ok && ctx->m2.nas.ps_attach == 1U) {
+			mpss_m4_smoke_send_wda(ctx, QMI_WDA_AGG_QMAP_V5, now);
+			return;
+		}
+		if (now - ctx->smoke_state_ms >= 45000ULL) {
+			mpss_m4_smoke_fail(ctx, -ETIMEDOUT, "wait_ps_attach");
+			return;
+		}
+		if (ctx->smoke_net_poll_ms == 0ULL || now - ctx->smoke_net_poll_ms >= 2000ULL) {
+			ctx->smoke_net_poll_ms = now;
+			ctx->m2_enabled = true;
+			struct mpss_qmi_sess *q = &ctx->qmi;
+			if (q->dms_found) {
+				if (q->dms_op_mode < 0) {
+					qmi_send_empty_req(&ctx->gl, QRTR_LOCAL_PORT_DMS,
+					    q->dms_node, q->dms_port, 0x4101U, QMI_DMS_GET_OP_MODE);
+				} else if ((q->dms_op_mode == (int32_t)QMI_DMS_OP_PERSIST_LPM ||
+				    q->dms_op_mode == (int32_t)QMI_DMS_OP_LPM) &&
+				    !ctx->m2.dms_online_attempted) {
+					if (!(ctx->efs_ready && hakios_bb_efs_ready())) {
+						mpss_m4_smoke_fail(ctx, -EACCES, "no_efs_for_online");
+						return;
+					}
+					uint8_t opkt[16];
+					uint32_t olen = 0U;
+					if (mpss_m2_dms_encode_set_op_mode(QMI_DMS_OP_ONLINE,
+					    opkt, (uint32_t)sizeof(opkt), &olen)) {
+						ctx->m2.dms_online_attempted = true;
+						ctx->m2_dms_online_attempted_ever = true;
+						ctx->m2_dms_online_sent_this_boot = true;
+						int orc = m1_send_qmi(m1_cb_qmi_tx, ctx, QRTR_LOCAL_PORT_DMS,
+						    q->dms_node, q->dms_port, QMI_FLAG_REQ, 0x2200U,
+						    QMI_DMS_SET_OP_MODE, opkt, olen);
+						say("mpss-ipa:  smoke DMS SET_OP_MODE(ONLINE) sent (prev=%d rc=%d)\n",
+						    q->dms_op_mode, orc);
+					}
+				} else {
+					qmi_send_empty_req(&ctx->gl, QRTR_LOCAL_PORT_DMS,
+					    q->dms_node, q->dms_port, 0x4102U, QMI_DMS_GET_OP_MODE);
+				}
+			}
+			if (q->uim_found) {
+				if (!ctx->m2.uim.card.valid) {
+					qmi_send_empty_req(&ctx->gl, QRTR_LOCAL_PORT_UIM,
+					    q->uim_node, q->uim_port, 0x4103U, QMI_UIM_GET_CARD_STATUS);
+				} else if (!ctx->m2.uim.prov_attempted) {
+					ctx->m2.uim.prov_enabled = true;
+					mpss_m2_uim_maybe_provision(ctx);
+				}
+			}
+			if (ctx->m2.nas.found) {
+				mpss_m2_nas_send_queries(ctx);
+			}
+			mpss_m4_smoke_sync_stats(ctx);
+		}
+		return;
+	}
+
+	/* In-flight WDA/WDS QMI transaction timeout guard */
+	if (now - ctx->smoke_state_ms >= 15000ULL) {
+		mpss_m4_smoke_fail(ctx, -ETIMEDOUT, mpss_m4_smoke_state_name(ctx->smoke.state));
+	}
+}
+
 static void
 mpss_m1_qrtr_handle(struct mpss_m1_ctx *ctx, const uint8_t *data, uint32_t len, uint64_t t_boot)
 {
@@ -8352,6 +9191,10 @@ mpss_m1_qrtr_handle(struct mpss_m1_ctx *ctx, const uint8_t *data, uint32_t len, 
 			mpss_m1_servreg_handle_rx(&ctx->servreg, h.src_node, h.src_port, flags, msg_id, tlvs, tlv_len);
 		} else if (h.dst_port == QRTR_LOCAL_PORT_IPA && ctx->ipa_hw_started) {
 			(void)hakios_ipa_on_qmi_msg(h.src_node, h.src_port, body, h.size);
+		} else if (h.dst_port == QRTR_LOCAL_PORT_WDA) {
+			mpss_m4_smoke_handle_wda_rx(ctx, flags, msg_id, tlvs, tlv_len, now_ms());
+		} else if (h.dst_port == QRTR_LOCAL_PORT_WDS) {
+			mpss_m4_smoke_handle_wds_rx(ctx, flags, msg_id, tlvs, tlv_len, now_ms());
 		}
 		return;
 	}
@@ -8405,6 +9248,16 @@ mpss_m1_qrtr_handle(struct mpss_m1_ctx *ctx, const uint8_t *data, uint32_t len, 
 				ctx->m2.nas.node = node;
 				ctx->m2.nas.port = port;
 			}
+		} else if (svc == QMI_SVC_WDA_M4 && node == 0U && !ctx->wda_found) {
+			ctx->wda_found = true;
+			ctx->wda_node = node;
+			ctx->wda_port = port;
+			mpss_m4_smoke_sync_stats(ctx);
+		} else if (svc == QMI_SVC_WDS_M4 && node == 0U && !ctx->wds_found) {
+			ctx->wds_found = true;
+			ctx->wds_node = node;
+			ctx->wds_port = port;
+			mpss_m4_smoke_sync_stats(ctx);
 		}
 		if (mpss_m4_ipa_is_mpss_qmi_server(ctx->ipa_hw_started, svc, inst, node)) {
 			ctx->ipa_mpss_found = true;
@@ -8425,6 +9278,14 @@ mpss_m1_qrtr_handle(struct mpss_m1_ctx *ctx, const uint8_t *data, uint32_t len, 
 			ctx->ipa_mpss_found = false;
 			say("mpss-ipa:  MPSS QMI IPA server offline (%u:%u)\n", node, port);
 			hakios_ipa_on_mpss_qmi_server(node, port, false);
+		}
+		if (svc == QMI_SVC_WDA_M4 && ctx->wda_found && node == ctx->wda_node && port == ctx->wda_port) {
+			ctx->wda_found = false;
+			mpss_m4_smoke_sync_stats(ctx);
+		}
+		if (svc == QMI_SVC_WDS_M4 && ctx->wds_found && node == ctx->wds_node && port == ctx->wds_port) {
+			ctx->wds_found = false;
+			mpss_m4_smoke_sync_stats(ctx);
 		}
 		if (mpss_m2_bb_should_forward_server(ctx->bb_bridge_active, node)) {
 			hakios_bb_bridge_server_del(svc, node, port);
@@ -8806,6 +9667,7 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 		hakios_bb_bridge_set_uim_prov_cb(m1_bb_uim_prov_cb, NULL);
 		if (ipa_en) {
 			hakios_bb_qmux_set_default_pdp_cb(m1_ipa_pdp_cb, NULL);
+			hakios_bb_qmux_set_default_qmap_cb(m1_ipa_qmap_cb, NULL);
 		}
 		say("mpss-m1:   M3 virtual baseband bridge bound (bb=1, bb_ipa=%u; yielding DMS/NAS/WDS to CommCenter)\n",
 		    ipa_en ? 1U : 0U);
@@ -9173,12 +10035,13 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 					}
 				}
 
-				/* M4 IPA v5.5 data plane poll + WDS/AppleIPAppender pdp_ip0..3 sync (bb_ipa=1 only) */
+				/* M4 IPA v5.5 data plane poll + WDS/WDA pdp_ip0..3 sync + standalone smoke (bb_ipa=1) */
 				if (ctx->ipa_hw_started) {
 					if (hakios_ipa_poll() > 0U) {
 						did_work = true;
 					}
 					m1_ipa_sync_pdp_state(ctx);
+					mpss_m4_smoke_step(ctx, now);
 				}
 
 				/* Register SERVREG_NOTIF listener once MPSS svc=66 is discovered */
@@ -9340,6 +10203,10 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 				    crash_buf[0] ? crash_buf : "(none)");
 			}
 
+			/* Cleanly stop active standalone IPA smoke PDN before closing GLINK */
+			if (ctx->smoke.state != MPSS_SMOKE_IDLE) {
+				mpss_m4_smoke_stop(ctx, ready_ms >= 0 && !fatal && !crashed, false);
+			}
 			/* Best-effort LPM (<=1 s) before SSCTL when ONLINE was triggered this boot */
 			if (ready_ms >= 0 && !fatal && !crashed && glp->open && !glp->broken &&
 			    ctx->m2_dms_online_sent_this_boot && !ctx->bb_bridge_active && qmip->dms_found) {
@@ -9452,6 +10319,9 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 
 attempt_teardown:
 		last_fatal = fatal;
+		ctx->wda_found = false;
+		ctx->wds_found = false;
+		mpss_m4_smoke_stop(ctx, false, true);
 		if (ctx->ipa_hw_started) {
 			m1_ipa_clear_pdp_state(ctx);
 			ctx->ipa_mpss_found = false;
@@ -9530,6 +10400,7 @@ final_cleanup:
 		hakios_bb_bridge_set_uim_prov_cb(NULL, NULL);
 		if (ctx->ipa_enabled) {
 			hakios_bb_qmux_set_default_pdp_cb(NULL, NULL);
+			hakios_bb_qmux_set_default_qmap_cb(NULL, NULL);
 		}
 	}
 	if (ctx != NULL && ctx->ipa_hw_started) {

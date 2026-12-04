@@ -776,7 +776,87 @@ test_m4_ipa_integration_guards(void)
 	assert(mpss_m4_ipa_pdp_effective_up(0x03U, 0x01U, 1U));  /* pdp_ip1 unaffected */
 	assert(!mpss_m4_ipa_pdp_effective_up(0x0FU, 0x00U, 4U)); /* OOB */
 
-	printf("  [PASS] M4 IPA v5.5 integration guards (QRTR svc=49, PAS 15 bounds, SMP2P edges, PDP block)\n");
+	/* F5. WDA QMAP agg mapping + WDA/WDS standalone smoke wire encoders/parsers & zero-PII status */
+	uint32_t qv = 0U;
+	assert(mpss_m4_wda_agg_to_qmap(9U, 9U, &qv) && qv == 5U);
+	assert(mpss_m4_wda_agg_to_qmap(8U, 8U, &qv) && qv == 4U);
+	assert(mpss_m4_wda_agg_to_qmap(5U, 5U, &qv) && qv == 1U);
+	assert(mpss_m4_wda_agg_to_qmap(5U, 0U, &qv) && qv == 1U);
+	assert(!mpss_m4_wda_agg_to_qmap(0U, 2U, &qv));
+
+	uint8_t wb[96];
+	uint32_t wl = 0U;
+	const uint8_t *tv = NULL;
+	uint16_t tl = 0U;
+	assert(mpss_m4_wda_encode_set_format(QMI_WDA_AGG_QMAP_V5, 8192U, 4U, 1U, wb, sizeof(wb), &wl));
+	assert(m1_tlv_find(wb + 7U, wl - 7U, 0x10U, &tv, &tl) && tl == 1U && tv[0] == 0U);
+	assert(m1_tlv_find(wb + 7U, wl - 7U, 0x11U, &tv, &tl) && tl == 4U && m4_le32(tv) == 2U);
+	assert(m1_tlv_find(wb + 7U, wl - 7U, 0x12U, &tv, &tl) && tl == 4U && m4_le32(tv) == 9U);
+	assert(m1_tlv_find(wb + 7U, wl - 7U, 0x13U, &tv, &tl) && tl == 4U && m4_le32(tv) == 9U);
+	assert(m1_tlv_find(wb + 7U, wl - 7U, 0x15U, &tv, &tl) && tl == 4U && m4_le32(tv) == 32U);
+	assert(m1_tlv_find(wb + 7U, wl - 7U, 0x16U, &tv, &tl) && tl == 4U && m4_le32(tv) == 8192U);
+	assert(m1_tlv_find(wb + 7U, wl - 7U, 0x17U, &tv, &tl) && tl == 8U && m4_le32(tv) == 4U && m4_le32(tv + 4U) == 1U);
+
+	uint8_t wda_rsp[] = {
+		0x02U, 0x04U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+		0x12U, 0x04U, 0x00U, 0x09U, 0x00U, 0x00U, 0x00U,
+		0x13U, 0x04U, 0x00U, 0x05U, 0x00U, 0x00U, 0x00U,
+	};
+	uint16_t r_res = 9U, r_err = 9U;
+	uint32_t ul_p = 0U, dl_p = 0U;
+	assert(mpss_m4_wda_parse_set_format_rsp(wda_rsp, sizeof(wda_rsp), &r_res, &r_err, &ul_p, &dl_p));
+	assert(r_res == 0U && r_err == 0U && ul_p == 9U && dl_p == 5U);
+
+	assert(mpss_m4_wds_encode_bind_mux(4U, 1U, 1U, wb, sizeof(wb), &wl));
+	assert(m1_tlv_find(wb + 7U, wl - 7U, 0x10U, &tv, &tl) && tl == 8U && m4_le32(tv) == 4U && m4_le32(tv + 4U) == 1U);
+	assert(m1_tlv_find(wb + 7U, wl - 7U, 0x11U, &tv, &tl) && tl == 1U && tv[0] == 1U);
+	assert(mpss_m4_wds_encode_set_ip_family(4U, wb, sizeof(wb), &wl));
+	assert(m1_tlv_find(wb + 7U, wl - 7U, 0x01U, &tv, &tl) && tl == 1U && tv[0] == 4U);
+	assert(mpss_m4_wds_encode_start_net(4U, wb, sizeof(wb), &wl));
+	assert(m1_tlv_find(wb + 7U, wl - 7U, 0x19U, &tv, &tl) && tl == 1U && tv[0] == 4U);
+	assert(mpss_m4_wds_encode_stop_net(0x12345678U, wb, sizeof(wb), &wl));
+	assert(m1_tlv_find(wb + 7U, wl - 7U, 0x01U, &tv, &tl) && tl == 4U && m4_le32(tv) == 0x12345678U);
+	assert(mpss_m4_wds_encode_get_settings(QMI_WDS_REQ_SETTINGS_V4, wb, sizeof(wb), &wl));
+	assert(m1_tlv_find(wb + 7U, wl - 7U, 0x10U, &tv, &tl) && tl == 4U && m4_le32(tv) == QMI_WDS_REQ_SETTINGS_V4);
+
+	uint8_t start_rsp[] = {
+		0x02U, 0x04U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+		0x01U, 0x04U, 0x00U, 0x78U, 0x56U, 0x34U, 0x12U,
+	};
+	uint32_t hdl = 0U;
+	assert(mpss_m4_wds_parse_start_rsp(start_rsp, sizeof(start_rsp), &r_res, &r_err, &hdl));
+	assert(r_res == 0U && hdl == 0x12345678U);
+
+	/* 10.1.2.3 (0x0A010203), mask 255.255.255.252, gw 10.1.2.1, dns1 114.114.114.114, dns2 8.8.8.8, mtu 1428 */
+	uint8_t cur_rsp[] = {
+		0x02U, 0x04U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+		0x1EU, 0x04U, 0x00U, 0x03U, 0x02U, 0x01U, 0x0AU,
+		0x20U, 0x04U, 0x00U, 0x01U, 0x02U, 0x01U, 0x0AU,
+		0x21U, 0x04U, 0x00U, 0xFCU, 0xFFU, 0xFFU, 0xFFU,
+		0x15U, 0x04U, 0x00U, 0x72U, 0x72U, 0x72U, 0x72U,
+		0x16U, 0x04U, 0x00U, 0x08U, 0x08U, 0x08U, 0x08U,
+		0x29U, 0x04U, 0x00U, 0x94U, 0x05U, 0x00U, 0x00U,
+	};
+	struct mpss_ipa_smoke_info sm;
+	memset(&sm, 0, sizeof(sm));
+	sm.state = MPSS_SMOKE_UP;
+	sm.req_flag = 1U;
+	sm.qmap_ver = 5U;
+	sm.pkt_handle = hdl;
+	sm.wda_found = true;
+	sm.wds_found = true;
+	sm.ps_attach = 1U;
+	sm.dms_op = 0;
+	assert(mpss_m4_wds_parse_current_settings(cur_rsp, sizeof(cur_rsp), &sm, &r_res, &r_err));
+	assert(sm.v4_ip == 0x0A010203U && sm.v4_gw == 0x0A010201U && sm.v4_mask == 0xFFFFFFFCU);
+	assert(sm.v4_dns1 == 0x72727272U && sm.v4_dns2 == 0x08080808U && sm.mtu == 1428U);
+	char sbuf[384];
+	mpss_m4_smoke_format_status(&sm, sbuf, sizeof(sbuf));
+	assert(strstr(sbuf, "state=up req=1 rc=0 qmap=v5 v4=10.1.2.3 mask=255.255.255.252 gw=10.1.2.1 dns1=114.114.114.114 dns2=8.8.8.8 mtu=1428 pkt_handle=0x12345678") != NULL);
+	/* Malformed/truncated get_settings rejected cleanly */
+	assert(!mpss_m4_wds_parse_current_settings(cur_rsp, sizeof(cur_rsp) - 2U, &sm, &r_res, &r_err));
+
+	printf("  [PASS] M4 IPA v5.5 integration guards + WDA/WDS standalone smoke wire codecs & zero-PII status\n");
 }
 
 int
@@ -819,6 +899,9 @@ def check_static_invariants() -> None:
     assert "QMI_DMS_GET_IDS" not in code
     assert "QMI_UIM_VERIFY_PIN" not in code and "0x0026U" not in code, "forbidden UIM VERIFY_PIN!"
     assert "SYSCTL_PROC(_hw, OID_AUTO, nx789j_mpss_m2, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED" in code
+    assert "static volatile uint32_t mpss_ipa_smoke_req = 0U;" in code, "hw.nx789j_ipa_smoke must default to 0!"
+    assert "SYSCTL_PROC(_hw, OID_AUTO, nx789j_ipa_smoke, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED" in code
+    assert "SYSCTL_PROC(_hw, OID_AUTO, nx789j_ipa_smoke_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED" in code
     assert 'uint32_t uim_prov = 0U;' in code, "bb_uim_prov must default to 0!"
     assert 'if (!PE_parse_boot_argn("mpss_probe", &mode, sizeof(mode)) || mode == 0)' in code
     # M3 virtual baseband bridge must start synchronously in hakios_nx789j_modem_init BEFORE kernel_thread_start

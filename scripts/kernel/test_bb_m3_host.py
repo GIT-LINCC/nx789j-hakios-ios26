@@ -61,8 +61,11 @@ C_HARNESS = r"""
 #include <sys/hakios_bb_bridge.h>
 
 typedef void (*hakios_bb_pdp_cb_fn)(void *ctx, uint8_t mux_id, uint8_t ip_ver, bool up, uint32_t mtu);
+typedef void (*hakios_bb_qmap_cb_fn)(void *ctx, uint32_t ul_proto, uint32_t dl_proto);
 extern void hakios_bb_qmux_set_pdp_cb(struct hakios_bb_qmux *q, hakios_bb_pdp_cb_fn cb, void *ctx);
 extern void hakios_bb_qmux_set_default_pdp_cb(hakios_bb_pdp_cb_fn cb, void *ctx);
+extern void hakios_bb_qmux_set_qmap_cb(struct hakios_bb_qmux *q, hakios_bb_qmap_cb_fn cb, void *ctx);
+extern void hakios_bb_qmux_set_default_qmap_cb(hakios_bb_qmap_cb_fn cb, void *ctx);
 extern void hakios_bb_qmux_set_pdp_block_mask(struct hakios_bb_qmux *q, uint32_t blocked_mask);
 extern void hakios_bb_qmux_set_voice_dial_tlv_strip(struct hakios_bb_qmux *q, bool enable);
 extern bool hakios_bb_qmux_get_voice_dial_tlv_strip(const struct hakios_bb_qmux *q);
@@ -843,6 +846,22 @@ pdp_cb_record(void *ctx, uint8_t mux_id, uint8_t ip_ver, bool up, uint32_t mtu)
 	ev->cnt++;
 }
 
+struct qmap_cb_log {
+	uint32_t cnt;
+	uint32_t ul;
+	uint32_t dl;
+};
+
+static void
+qmap_cb_record(void *ctx, uint32_t ul, uint32_t dl)
+{
+	struct qmap_cb_log *ev = (struct qmap_cb_log *)ctx;
+	assert(ev != NULL);
+	ev->cnt++;
+	ev->ul = ul;
+	ev->dl = dl;
+}
+
 static uint32_t
 mk_modem_sdu(uint8_t *dst, uint8_t flags, uint16_t txn, uint16_t msg_id, const uint8_t *tlvs, uint16_t tlen)
 {
@@ -991,7 +1010,40 @@ test_wds_ipa_pdp_linkage(void)
 	assert(ev.cnt == 1U && ev.mux[0] == 1U && ev.ver[0] == 4U && ev.up[0] == 1U);
 	hakios_bb_qmux_set_default_pdp_cb(NULL, NULL);
 
-	printf("  [PASS] Suite G: WDS 0x00a2/0x004d/0x0020/0x0021/0x0022/0x002d <-> IPA PDP + blockPDPTraffic + SSR\n");
+	/* 8. WDA 0x0020 SetDataFormat RSP -> QMAP version sync callback (v5=9, v1=5, fail ignored) */
+	struct qmap_cb_log qev = { 0, 0, 0 };
+	hakios_bb_qmux_set_default_qmap_cb(NULL, NULL);
+	hakios_bb_qmux_server_new(&q2, HAKIOS_BB_SVC_WDA, 1, 0, 201);
+	uint8_t wda_c = alloc_cid(&q2, 0, HAKIOS_BB_SVC_WDA);
+	fl = mk_qmi_frame(pkt, HAKIOS_BB_SVC_WDA, wda_c, 7, 0x0020, NULL, 0);
+	r = hakios_bb_qmux_from_host(&q2, 0, pkt, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	uint32_t wda_p = r.local_port;
+	hakios_bb_qmux_set_qmap_cb(&q2, qmap_cb_record, &qev);
+	uint8_t q5[4] = { 9, 0, 0, 0 }, q1[4] = { 5, 0, 0, 0 }, res_fail[4] = { 1, 0, 0x30, 0 };
+	tl = put_tlv(tlv, 0x02, res_ok, 4);
+	tl += put_tlv(tlv + tl, 0x12, q5, 4);
+	tl += put_tlv(tlv + tl, 0x13, q5, 4);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 7, 0x0020, tlv, (uint16_t)tl);
+	(void)hakios_bb_qmux_from_modem(&q2, wda_p, 0, sdu, sl, h0, h1, sizeof(h0));
+	assert(qev.cnt == 1U && qev.ul == 9U && qev.dl == 9U);
+	/* Switch to QMAPv1 (5) via default fallback */
+	hakios_bb_qmux_set_qmap_cb(&q2, NULL, NULL);
+	hakios_bb_qmux_set_default_qmap_cb(qmap_cb_record, &qev);
+	tl = put_tlv(tlv, 0x02, res_ok, 4);
+	tl += put_tlv(tlv + tl, 0x12, q1, 4);
+	tl += put_tlv(tlv + tl, 0x13, q1, 4);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 8, 0x0020, tlv, (uint16_t)tl);
+	(void)hakios_bb_qmux_from_modem(&q2, wda_p, 0, sdu, sl, h0, h1, sizeof(h0));
+	assert(qev.cnt == 2U && qev.ul == 5U && qev.dl == 5U);
+	/* Failed WDA RSP must NOT fire callback */
+	tl = put_tlv(tlv, 0x02, res_fail, 4);
+	tl += put_tlv(tlv + tl, 0x12, q5, 4);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 9, 0x0020, tlv, (uint16_t)tl);
+	(void)hakios_bb_qmux_from_modem(&q2, wda_p, 0, sdu, sl, h0, h1, sizeof(h0));
+	assert(qev.cnt == 2U);
+	hakios_bb_qmux_set_default_qmap_cb(NULL, NULL);
+
+	printf("  [PASS] Suite G: WDS 0x00a2/0x004d/0x0020/0x0021/0x0022/0x002d + WDA 0x0020 QMAP sync + blockPDPTraffic + SSR\n");
 }
 
 static void
@@ -1675,6 +1727,8 @@ def check_xnu_shadow_compile() -> None:
         for req_qsym in (
             "_hakios_bb_qmux_set_pdp_cb",
             "_hakios_bb_qmux_set_default_pdp_cb",
+            "_hakios_bb_qmux_set_qmap_cb",
+            "_hakios_bb_qmux_set_default_qmap_cb",
             "_hakios_bb_qmux_set_pdp_block_mask",
         ):
             assert req_qsym in qmux_defs, f"missing exported symbol {req_qsym} in hakios_bb_qmux.o!"

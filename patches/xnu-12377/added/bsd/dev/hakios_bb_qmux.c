@@ -734,11 +734,19 @@ hakios_bb_imsi_from_ef(const uint8_t *ef, uint32_t len, uint8_t out[HAKIOS_BB_IM
 #define QMUX_WDS_MSG_GET_CUR_SET 0x002DU
 #define QMUX_WDS_MSG_SET_IP_FAM  0x004DU
 #define QMUX_WDS_MSG_BIND_MUX    0x00A2U
+#define QMUX_WDA_MSG_SET_DATA_FMT 0x0020U
+
+#define QMUX_WDA_AGG_QMAP_V1     5U
+#define QMUX_WDA_AGG_QMAP_V4     8U
+#define QMUX_WDA_AGG_QMAP_V5     9U
 
 typedef void (*hakios_bb_pdp_cb_fn)(void *ctx, uint8_t mux_id, uint8_t ip_ver, bool up, uint32_t mtu);
+typedef void (*hakios_bb_qmap_cb_fn)(void *ctx, uint32_t ul_proto, uint32_t dl_proto);
 
 void hakios_bb_qmux_set_pdp_cb(struct hakios_bb_qmux *q, hakios_bb_pdp_cb_fn cb, void *ctx);
 void hakios_bb_qmux_set_default_pdp_cb(hakios_bb_pdp_cb_fn cb, void *ctx);
+void hakios_bb_qmux_set_qmap_cb(struct hakios_bb_qmux *q, hakios_bb_qmap_cb_fn cb, void *ctx);
+void hakios_bb_qmux_set_default_qmap_cb(hakios_bb_qmap_cb_fn cb, void *ctx);
 void hakios_bb_qmux_set_pdp_block_mask(struct hakios_bb_qmux *q, uint32_t blocked_mask);
 void hakios_bb_qmux_set_voice_dial_tlv_strip(struct hakios_bb_qmux *q, bool enable);
 bool hakios_bb_qmux_get_voice_dial_tlv_strip(const struct hakios_bb_qmux *q);
@@ -776,6 +784,8 @@ struct qmux_wds_state {
 	uint32_t                     use_seq;
 	hakios_bb_pdp_cb_fn          pdp_cb;
 	void                        *pdp_ctx;
+	hakios_bb_qmap_cb_fn         qmap_cb;
+	void                        *qmap_ctx;
 	uint32_t                     pdp_block_mask;
 	uint8_t                      voice_dial_strip_disable; /* 0 = strip VOICE 0x0020 TLVs 0x60/0x61 (default ON) */
 	uint8_t                      notified_v4;
@@ -790,6 +800,8 @@ static struct qmux_wds_state g_wds_states[QMUX_WDS_INST_MAX];
 static uint32_t              g_wds_use_seq;
 static hakios_bb_pdp_cb_fn   g_default_pdp_cb;
 static void                 *g_default_pdp_ctx;
+static hakios_bb_qmap_cb_fn  g_default_qmap_cb;
+static void                 *g_default_qmap_ctx;
 
 static struct qmux_wds_state *
 qmux_wds_state_of(const struct hakios_bb_qmux *q, bool create, bool reset)
@@ -924,6 +936,24 @@ hakios_bb_qmux_set_default_pdp_cb(hakios_bb_pdp_cb_fn cb, void *ctx)
 {
 	__atomic_store_n(&g_default_pdp_ctx, ctx, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_default_pdp_cb, cb, __ATOMIC_RELEASE);
+}
+
+void
+hakios_bb_qmux_set_qmap_cb(struct hakios_bb_qmux *q, hakios_bb_qmap_cb_fn cb, void *ctx)
+{
+	struct qmux_wds_state *st = qmux_wds_state_of(q, true, false);
+	if (st == NULL) {
+		return;
+	}
+	st->qmap_cb = cb;
+	st->qmap_ctx = ctx;
+}
+
+void
+hakios_bb_qmux_set_default_qmap_cb(hakios_bb_qmap_cb_fn cb, void *ctx)
+{
+	__atomic_store_n(&g_default_qmap_ctx, ctx, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_default_qmap_cb, cb, __ATOMIC_RELEASE);
 }
 
 void
@@ -1177,6 +1207,62 @@ qmux_wds_handle_modem_sdu(struct hakios_bb_qmux *q, uint32_t slot,
 		if (w->up != 0U) {
 			qmux_wds_reconcile(q, st);
 		}
+	}
+}
+
+static bool
+qmux_wda_is_supported_qmap(uint32_t proto)
+{
+	return proto == QMUX_WDA_AGG_QMAP_V1 ||
+	    proto == QMUX_WDA_AGG_QMAP_V4 ||
+	    proto == QMUX_WDA_AGG_QMAP_V5;
+}
+
+static void
+qmux_wda_handle_modem_sdu(struct hakios_bb_qmux *q, const uint8_t *sdu, uint32_t sdu_len)
+{
+	if (q == NULL || sdu == NULL || sdu_len < HAKIOS_BB_QMI_SDU_HDR_LEN) {
+		return;
+	}
+	if (sdu[0] != HAKIOS_BB_QMI_FLAG_RESP) {
+		return;
+	}
+	uint16_t msg_id = bb_rd16(sdu + 3U);
+	uint16_t tlv_len = bb_rd16(sdu + 5U);
+	if (msg_id != QMUX_WDA_MSG_SET_DATA_FMT ||
+	    HAKIOS_BB_QMI_SDU_HDR_LEN + (uint32_t)tlv_len > sdu_len) {
+		return;
+	}
+	const uint8_t *tlvs = sdu + HAKIOS_BB_QMI_SDU_HDR_LEN;
+	if (!qmi_tlv_stream_valid(tlvs, tlv_len)) {
+		return;
+	}
+	uint16_t vl = 0U;
+	const uint8_t *rv = qmi_tlv_find(tlvs, tlv_len, 0x02U, &vl);
+	if (rv == NULL || vl < 4U || bb_rd16(rv) != 0U) {
+		return;
+	}
+	uint32_t ul_proto = 0U, dl_proto = 0U;
+	const uint8_t *uv = qmi_tlv_find(tlvs, tlv_len, 0x12U, &vl);
+	if (uv != NULL && vl >= 4U) {
+		ul_proto = bb_rd32(uv);
+	}
+	const uint8_t *dv = qmi_tlv_find(tlvs, tlv_len, 0x13U, &vl);
+	if (dv != NULL && vl >= 4U) {
+		dl_proto = bb_rd32(dv);
+	}
+	if (!qmux_wda_is_supported_qmap(ul_proto) && !qmux_wda_is_supported_qmap(dl_proto)) {
+		return;
+	}
+	struct qmux_wds_state *st = qmux_wds_state_of(q, false, false);
+	hakios_bb_qmap_cb_fn cb = (st != NULL) ? st->qmap_cb : NULL;
+	void *cb_ctx = (st != NULL) ? st->qmap_ctx : NULL;
+	if (cb == NULL) {
+		cb = __atomic_load_n(&g_default_qmap_cb, __ATOMIC_ACQUIRE);
+		cb_ctx = __atomic_load_n(&g_default_qmap_ctx, __ATOMIC_ACQUIRE);
+	}
+	if (cb != NULL) {
+		cb(cb_ctx, ul_proto, dl_proto);
 	}
 }
 
@@ -2344,6 +2430,8 @@ hakios_bb_qmux_from_modem(struct hakios_bb_qmux *q,
 
 	if (c->service == HAKIOS_BB_SVC_WDS) {
 		qmux_wds_handle_modem_sdu(q, slot, sdu, sdu_len);
+	} else if (c->service == HAKIOS_BB_SVC_WDA) {
+		qmux_wda_handle_modem_sdu(q, sdu, sdu_len);
 	}
 	if (c->service == HAKIOS_BB_SVC_UIM &&
 	    uim_capture_read_resp(q, c->cid, sdu, sdu_len) &&
