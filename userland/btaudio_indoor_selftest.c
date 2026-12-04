@@ -242,12 +242,45 @@ sc_write_u32(const char *name, uint32_t val)
 	return sysctlbyname(name, NULL, NULL, &val, sizeof(val)) == 0;
 }
 
+static void
+drain_ref_chunk(int fd, uint32_t *got_total, uint32_t *nonzero_total)
+{
+	struct redwood_audio_ref_chunk rc;
+
+	for (unsigned k = 0; k < 2u; k++) {
+		memset(&rc, 0, sizeof(rc));
+		rc.frames_req = REDWOOD_AUDIO_REF_MAX_FRAMES;
+		if (ioctl(fd, REDWOOD_AUDIO_READ_REF, &rc) != 0 || rc.frames_got == 0u) {
+			break;
+		}
+		if (got_total != NULL) {
+			*got_total += rc.frames_got;
+		}
+		if (nonzero_total != NULL) {
+			for (uint32_t i = 0; i < rc.frames_got; i++) {
+				if (rc.samples[i] > 16 || rc.samples[i] < -16) {
+					(*nonzero_total)++;
+				}
+			}
+		}
+	}
+}
+
 static bool
-write_safe_tone(int fd, uint32_t ms, double freq_l, double freq_r, double amp)
+write_safe_tone(int fd, uint32_t ms, double freq_l, double freq_r, double amp,
+    uint32_t *ref_got_out, uint32_t *ref_nz_out)
 {
 	uint32_t total = (REDWOOD_AUDIO_RATE * ms) / 1000u;
 	uint32_t done = 0u;
 	int16_t buf[960 * 2];
+
+	/* Align ref_hal_read cursor to current ref_written before starting playback */
+	if (ref_got_out != NULL) {
+		struct redwood_audio_ref_chunk warm;
+		memset(&warm, 0, sizeof(warm));
+		warm.frames_req = REDWOOD_AUDIO_REF_MAX_FRAMES;
+		(void)ioctl(fd, REDWOOD_AUDIO_READ_REF, &warm);
+	}
 
 	while (done < total) {
 		uint32_t n = total - done;
@@ -274,7 +307,23 @@ write_safe_tone(int fd, uint32_t ms, double freq_l, double freq_r, double amp)
 			return false;
 		}
 		done += n;
-		usleep(18000);
+		/*
+		 * Pre-fill 3 periods (60 ms > RING_PREFILL=40 ms) without sleeping so the
+		 * kernel feeder primes immediately and never drains into trailing silence
+		 * under iOS timer coalescing; then pace at 14 ms and read REDWOOD_AUDIO_READ_REF
+		 * live during active playback (matching real CoreAudio VPIO behavior).
+		 */
+		if (done >= 2880u && done < total) {
+			usleep(14000);
+			if (ref_got_out != NULL) {
+				drain_ref_chunk(fd, ref_got_out, ref_nz_out);
+			}
+		}
+	}
+	/* Collect one final active playback period from the 60 ms pre-filled buffer */
+	if (ref_got_out != NULL) {
+		usleep(20000);
+		drain_ref_chunk(fd, ref_got_out, ref_nz_out);
 	}
 	return true;
 }
@@ -378,28 +427,15 @@ main(int argc, char **argv)
 		afd = open(REDWOOD_AUDIO_DEVICE, O_WRONLY);
 	}
 	if (afd >= 0 && !opt_no_tone) {
-		/* Play safe -24 dBFS dual-channel tone (L=440 Hz, R=880 Hz) and verify REDWOOD_AUDIO_READ_REF */
-		(void)write_safe_tone(afd, 360u, 440.0, 880.0, TONE_AMP_SAFE_M24DB);
-		for (unsigned k = 0; k < 4u; k++) {
-			struct redwood_audio_ref_chunk rc;
-			memset(&rc, 0, sizeof(rc));
-			rc.frames_req = REDWOOD_AUDIO_REF_MAX_FRAMES;
-			if (ioctl(afd, REDWOOD_AUDIO_READ_REF, &rc) == 0 && rc.frames_got > 0u) {
-				ref_got_total += rc.frames_got;
-				for (uint32_t i = 0; i < rc.frames_got; i++) {
-					if (rc.samples[i] > 16 || rc.samples[i] < -16) {
-						ref_nonzero++;
-					}
-				}
-			}
-		}
+		/* Play safe -24 dBFS dual-channel tone (L=440 Hz, R=880 Hz) and verify REDWOOD_AUDIO_READ_REF live */
+		(void)write_safe_tone(afd, 360u, 440.0, 880.0, TONE_AMP_SAFE_M24DB, &ref_got_total, &ref_nonzero);
 		ref_ok = (ref_got_total > 0u && ref_nonzero > 0u);
 
 		/* Brief Receiver (profile=10) route switch test */
 		if (!opt_quick && rcv_ok && have_route) {
 			(void)sc_write_u32("hw.nx789j_audio_route", REDWOOD_AUDIO_ROUTE_RECEIVER);
 			usleep(50000);
-			(void)write_safe_tone(afd, 200u, 660.0, 660.0, TONE_AMP_SAFE_M24DB);
+			(void)write_safe_tone(afd, 200u, 660.0, 660.0, TONE_AMP_SAFE_M24DB, NULL, NULL);
 			(void)sc_write_u32("hw.nx789j_audio_route", orig_route);
 			usleep(50000);
 		}

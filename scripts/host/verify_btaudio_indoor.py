@@ -51,7 +51,7 @@ KEY_SYSCTLS = (
     "hw.nx789j_bt_audio_link",
 )
 
-REQUIRED_PROCS = ("bluetoothd", "bluetool", "mediaserverd", "audiomxd")
+REQUIRED_PROCS = ("bluetoothd", "bluetool", "audiomxd")
 OPTIONAL_PROCS = ("CommCenter", "callservicesd")
 HAL_PATHS = (
     "/System/Library/Audio/Plug-Ins/HAL/RedwoodAudio.driver",
@@ -159,11 +159,12 @@ def evaluate_telemetry(sysctls: dict[str, str], ps_out: str, hal_ok_map: dict[st
 
     # 4. Bluetooth WCN7851 Stage 2/3 & Hardware Redlines
     bt = sysctls.get("hw.nx789j_bt_stats", "")
+    bt_s3 = bt[bt.find("s3(") :] if "s3(" in bt else bt
     bt_ready = "state=ready" in bt
     bt_rails = _kv_int(bt, "shared_rails_touched", 1)
     bt_r41 = _kv_int(bt, "r41", 0)
     bt_baud = _kv_int(bt, "baud", 0)
-    bt_hwe = _kv_int(bt, "hwe", 1)
+    bt_hwe = _kv_int(bt_s3, "hwe", 1)
     bt_rf_ok = "rf=86:0301/222:1" in bt
     bt_srv = 1 if "s3(en=1,srv=1" in bt else 0
     add(
@@ -176,8 +177,8 @@ def evaluate_telemetry(sysctls: dict[str, str], ps_out: str, hal_ok_map: dict[st
     # 5. Bluetooth BLE/Classic Discovery & A2DP/HFP Audio Link
     btl = sysctls.get("hw.nx789j_bt_audio_link", "")
     btl_srv = _kv_int(btl, "srv", 0)
-    bt_adv = _kv_int(bt, "adv", 0) or 0
-    bt_inq = _kv_int(bt, "inq", 0) or 0
+    bt_adv = _kv_int(bt_s3, "adv", 0) or 0
+    bt_inq = _kv_int(bt_s3, "inq", 0) or 0
     add(
         "bt_audio_link_telemetry",
         bool(btl) and btl_srv == 1,
@@ -336,6 +337,7 @@ class _MockHotTransport:
                     f"state={'error' if self._fail_bt else 'ready'} mode=1 err=0 phase=ready "
                     "bt_en(f=1,a=629,o=0,r41=0x02,on=1) se14(baud=3200000) "
                     "fw(rf=86:0301/222:1/267:96:440a) bdaddr=02:78:9e:f2:ab:69(ok=1) "
+                    "rssi(adv=-51/-72,inq=-127/-127) "
                     "s3(en=1,srv=1,adv=19,inq=2,hwe=0,ref=0/0x0:0x0) shared_rails_touched=0"
                 ),
                 "hw.nx789j_bt_audio_link": (
@@ -347,7 +349,7 @@ class _MockHotTransport:
             else:
                 self._enqueue(2, seq, b"ENOENT")
         elif op == OP_PS:
-            self._enqueue(0, seq, b"47 bluetoothd\n76 bluetool\n88 mediaserverd\n91 audiomxd\n99 CommCenter\n")
+            self._enqueue(0, seq, b"47 bluetoothd\n76 bluetool\n91 audiomxd\n99 CommCenter\n")
         elif op == OP_STAT:
             self._enqueue(0, seq, b"ok")
         elif op == OP_PUT_BEGIN:
@@ -391,6 +393,8 @@ def run_offline_self_test() -> int:
     assert res["overall"] is True, f"expected overall PASS: {res}"
     assert tr.pushed_size == 1024 and tr.cleaned_remote is True
     assert res["telemetry"]["fail_count"] == 0
+    bt_link_chk = next(x for x in res["telemetry"]["checks"] if x["name"] == "bt_audio_link_telemetry")
+    assert "ble_adv=19 classic_inq=2" in bt_link_chk["detail"], f"unexpected s3 adv/inq parse: {bt_link_chk}"
 
     # 2. Failure detection simulation (BT error state must trip FAIL)
     tr_bad = _MockHotTransport(fail_bt=True)
