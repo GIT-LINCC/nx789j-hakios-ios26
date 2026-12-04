@@ -451,16 +451,23 @@ test_qmux_ctl_and_lifecycle(void)
 		assert(cids[i] >= 1);
 	}
 
-	/* Release one client and check QRTR DEL_CLIENT port queue */
-	uint8_t rel[2] = { HAKIOS_BB_SVC_NAS, cids[0] };
-	tl = put_tlv(tlv, 0x01, rel, 2);
+	/* Release one WDS client -> 1:1 QRTR DEL_CLIENT emitted; release one of 36 NAS clients -> shared pool kept alive (0 DEL_CLIENT) */
+	uint8_t rel_wds[2] = { HAKIOS_BB_SVC_WDS, cids[1] };
+	tl = put_tlv(tlv, 0x01, rel_wds, 2);
 	fl = mk_ctl_frame(req, 4, HAKIOS_BB_CTL_RELEASE_CLIENT_ID, tlv, (uint16_t)tl);
-	r = hakios_bb_qmux_from_host(&q, 0, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	r = hakios_bb_qmux_from_host(&q, 1, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
 	assert(r.action == HAKIOS_BB_ACT_TO_HOST && resp_qmi_err(h0, r.host_len[0], true) == 0);
 	uint32_t del_port = hakios_bb_qmux_next_release(&q);
 	assert(del_port == r.local_port && hakios_bb_qmux_next_release(&q) == 0);
 
-	/* DEL_SERVER on NAS emits CTL RevokeClientId (0x0024) INDs for remaining NAS clients */
+	uint8_t rel[2] = { HAKIOS_BB_SVC_NAS, cids[0] };
+	tl = put_tlv(tlv, 0x01, rel, 2);
+	fl = mk_ctl_frame(req, 5, HAKIOS_BB_CTL_RELEASE_CLIENT_ID, tlv, (uint16_t)tl);
+	r = hakios_bb_qmux_from_host(&q, 0, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && resp_qmi_err(h0, r.host_len[0], true) == 0);
+	assert(hakios_bb_qmux_next_release(&q) == 0U);
+
+	/* DEL_SERVER on NAS emits CTL RevokeClientId (0x0024) INDs for remaining 35 NAS clients; idle shared pool emits 0 DEL_CLIENT */
 	uint8_t rbufs[64][64];
 	uint32_t rlens[64];
 	uint8_t rchs[64];
@@ -468,10 +475,9 @@ test_qmux_ctl_and_lifecycle(void)
 	assert(nrev == 35); /* 36 NAS clients minus 1 already released */
 	assert(rbufs[0][4] == 0x00 && rbufs[0][6] == HAKIOS_BB_CTL_FLAG_IND && rd16(rbufs[0] + 8) == HAKIOS_BB_CTL_REVOKE_CLIENT_ID);
 
-	/* Drain release ports from revoked NAS clients */
 	uint32_t drained = 0;
 	while (hakios_bb_qmux_next_release(&q) != 0) drained++;
-	assert(drained == 35);
+	assert(drained == 0U);
 
 	/* SSR reset emits CTL Sync INDs for both qmux1 and qmux2, frees remaining clients without stale DEL_CLIENT, and clears UIM pending EF tracker */
 	q.uim_pending_ef[0] = 0x2FE2U;
@@ -1456,7 +1462,7 @@ test_audit_p2_d3_5_batched_revoke(void)
 	while (hakios_bb_qmux_next_release(&q) != 0U) {
 		drained++;
 	}
-	assert(drained == 64U);
+	assert(drained == 0U); /* Shared NAS pool ports were never sent TX to MPSS */
 
 	/* 3. NULL revoke buffer (silent cleanup) still frees all remaining DMS clients in one pass */
 	assert(hakios_bb_qmux_server_del(&q, HAKIOS_BB_SVC_DMS, 0U, 202U, NULL, NULL, NULL, 0U) == 0U);
@@ -2263,6 +2269,257 @@ test_ims_wms_zero_pii_diag_telemetry(void)
 	printf("  [PASS] Suite O: Zero-PII NAS 0x1007/0x00A1->0x00E4, local/modem 0x005E & WMS 0x0020 tlv13 diagnostics\n");
 }
 
+static void
+test_fix_a_nas_shared_port_mux(void)
+{
+	struct hakios_bb_qmux q;
+	hakios_bb_qmux_init(&q);
+	assert(hakios_bb_qmux_server_new(&q, HAKIOS_BB_SVC_NAS, 0x00010001U, 0U, 203U));
+
+	/* 1. Allocate 24 simultaneous NAS CIDs across qmux1 (ch=0) and qmux2 (ch=1) */
+	uint8_t cids[24];
+	uint8_t chs[24];
+	for (uint32_t i = 0U; i < 24U; i++) {
+		chs[i] = (uint8_t)(i & 1U);
+		cids[i] = alloc_cid(&q, chs[i], HAKIOS_BB_SVC_NAS);
+		assert(cids[i] != 0U);
+	}
+
+	uint8_t req[256], tlv[64], h0[256], h1[256], m[256], sdu[256];
+	uint8_t res_ok[4] = { 0U, 0U, 0U, 0U };
+	uint8_t sub0[4] = { 0U, 0U, 0U, 0U };
+	uint8_t sub1[4] = { 1U, 0U, 0U, 0U };
+	uint8_t sub2[4] = { 2U, 0U, 0U, 0U };
+
+	/* 2. Concurrent NAS 0x0045 BindSubscription(sub=0) on client 0 & client 1 before MPSS replies */
+	uint32_t tl = put_tlv(tlv, 0x01U, sub0, 4U);
+	uint32_t fl = mk_qmi_frame(req, HAKIOS_BB_SVC_NAS, cids[0], 1U, 0x0045U, tlv, (uint16_t)tl);
+	struct hakios_bb_qmux_result r0 = hakios_bb_qmux_from_host(&q, chs[0], req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r0.action == HAKIOS_BB_ACT_TO_MODEM && r0.local_port == HAKIOS_BB_NAS_POOL_PORT(0U));
+	uint16_t mux_t0 = rd16(m + 1U);
+
+	/* Second concurrent client with SAME host_txn=1 -> must remap to distinct mux_txn on SAME shared port 0x41BE! */
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_NAS, cids[1], 1U, 0x0045U, tlv, (uint16_t)tl);
+	struct hakios_bb_qmux_result r1 = hakios_bb_qmux_from_host(&q, chs[1], req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r1.action == HAKIOS_BB_ACT_TO_MODEM && r1.local_port == HAKIOS_BB_NAS_POOL_PORT(0U));
+	uint16_t mux_t1 = rd16(m + 1U);
+	assert(mux_t1 != mux_t0);
+
+	/* Deliver MPSS RESP out-of-order (client 1 first, then client 0) -> exact (ch, cid, host_txn=1) demux */
+	uint32_t rw = put_tlv(tlv, 0x02U, res_ok, 4U);
+	uint32_t sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, mux_t1, 0x0045U, tlv, (uint16_t)rw);
+	struct hakios_bb_qmux_result rx = hakios_bb_qmux_from_modem(&q, HAKIOS_BB_NAS_POOL_PORT(0U), 0U, sdu, sl, h0, h1, sizeof(h0));
+	assert(rx.action == HAKIOS_BB_ACT_TO_HOST && rx.host_ch[0] == chs[1] && rx.cid == cids[1]);
+	assert(h0[5] == cids[1] && rd16(h0 + 7U) == 1U && resp_qmi_err(h0, rx.host_len[0], false) == 0U);
+
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, mux_t0, 0x0045U, tlv, (uint16_t)rw);
+	rx = hakios_bb_qmux_from_modem(&q, HAKIOS_BB_NAS_POOL_PORT(0U), 0U, sdu, sl, h0, h1, sizeof(h0));
+	assert(rx.action == HAKIOS_BB_ACT_TO_HOST && rx.host_ch[0] == chs[0] && rx.cid == cids[0]);
+	assert(h0[5] == cids[0] && rd16(h0 + 7U) == 1U && resp_qmi_err(h0, rx.host_len[0], false) == 0U);
+
+	/* 3. Now pool[0] is BOUND -> clients 2..15 sending NAS 0x0045(sub=0) get instant local QMI_ERR_NONE (0 MPSS TX!) */
+	for (uint32_t i = 2U; i < 16U; i++) {
+		tl = put_tlv(tlv, 0x01U, sub0, 4U);
+		fl = mk_qmi_frame(req, HAKIOS_BB_SVC_NAS, cids[i], (uint16_t)(10U + i), 0x0045U, tlv, (uint16_t)tl);
+		rx = hakios_bb_qmux_from_host(&q, chs[i], req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+		assert(rx.action == HAKIOS_BB_ACT_TO_HOST && rx.host_count == 1U && rx.host_ch[0] == chs[i]);
+		assert(h0[5] == cids[i] && rd16(h0 + 7U) == (uint16_t)(10U + i));
+		assert(resp_qmi_err(h0, rx.host_len[0], false) == HAKIOS_BB_QMI_ERR_NONE);
+	}
+	assert(q.nas_mux_bind_cached == 14U);
+
+	/* 4. Clients 16..23 bind to sub=1 -> only FIRST goes to shared port 0x41BF; rest cached OK! */
+	tl = put_tlv(tlv, 0x01U, sub1, 4U);
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_NAS, cids[16], 50U, 0x0045U, tlv, (uint16_t)tl);
+	rx = hakios_bb_qmux_from_host(&q, chs[16], req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(rx.action == HAKIOS_BB_ACT_TO_MODEM && rx.local_port == HAKIOS_BB_NAS_POOL_PORT(1U));
+	uint16_t s1_t = rd16(m + 1U);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, s1_t, 0x0045U, tlv, (uint16_t)put_tlv(tlv, 0x02U, res_ok, 4U));
+	rx = hakios_bb_qmux_from_modem(&q, HAKIOS_BB_NAS_POOL_PORT(1U), 0U, sdu, sl, h0, h1, sizeof(h0));
+	assert(rx.action == HAKIOS_BB_ACT_TO_HOST && rx.cid == cids[16] && rd16(h0 + 7U) == 50U);
+
+	for (uint32_t i = 17U; i < 24U; i++) {
+		tl = put_tlv(tlv, 0x01U, sub1, 4U);
+		fl = mk_qmi_frame(req, HAKIOS_BB_SVC_NAS, cids[i], 51U, 0x0045U, tlv, (uint16_t)tl);
+		rx = hakios_bb_qmux_from_host(&q, chs[i], req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+		assert(rx.action == HAKIOS_BB_ACT_TO_HOST && resp_qmi_err(h0, rx.host_len[0], false) == 0U);
+	}
+	assert(q.nas_mux_bind_cached == 21U);
+
+	/* Invalid sub=2 returns QMI_ERR_NOT_SUPPORTED locally without corrupting pool[0] */
+	tl = put_tlv(tlv, 0x01U, sub2, 4U);
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_NAS, cids[0], 55U, 0x0045U, tlv, (uint16_t)tl);
+	rx = hakios_bb_qmux_from_host(&q, chs[0], req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(rx.action == HAKIOS_BB_ACT_TO_HOST && resp_qmi_err(h0, rx.host_len[0], false) == HAKIOS_BB_QMI_ERR_NOT_SUPPORTED);
+
+	/* 5. NAS 0x0003: Apple-only >=0x80 TLV stripped to empty -> local OK (fixes MPSS 0x0011!) */
+	uint8_t one = 1U, zero = 0U;
+	tl = put_tlv(tlv, 0xA0U, &one, 1U);
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_NAS, cids[2], 60U, 0x0003U, tlv, (uint16_t)tl);
+	rx = hakios_bb_qmux_from_host(&q, chs[2], req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(rx.action == HAKIOS_BB_ACT_TO_HOST && resp_qmi_err(h0, rx.host_len[0], false) == 0U);
+	assert(q.nas_0003_empty_ok == 1U);
+
+	/* NAS 0x0003 OR-merge: client 0 enables TLV 0x19=1; later client 3 sending TLV 0x19=0 + TLV 0x18=1 keeps 0x19=1! */
+	tl = put_tlv(tlv, 0x19U, &one, 1U);
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_NAS, cids[0], 61U, 0x0003U, tlv, (uint16_t)tl);
+	rx = hakios_bb_qmux_from_host(&q, chs[0], req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(rx.action == HAKIOS_BB_ACT_TO_MODEM && rx.local_port == HAKIOS_BB_NAS_POOL_PORT(0U));
+	uint16_t vl = 0U;
+	const uint8_t *v19 = find_tlv(m + 7U, rd16(m + 5U), 0x19U, &vl);
+	assert(v19 != NULL && vl == 1U && v19[0] == 1U);
+
+	tl = put_tlv(tlv, 0x19U, &zero, 1U);
+	tl += put_tlv(tlv + tl, 0x18U, &one, 1U);
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_NAS, cids[3], 61U, 0x0003U, tlv, (uint16_t)tl);
+	rx = hakios_bb_qmux_from_host(&q, chs[3], req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(rx.action == HAKIOS_BB_ACT_TO_MODEM && rx.local_port == HAKIOS_BB_NAS_POOL_PORT(0U));
+	v19 = find_tlv(m + 7U, rd16(m + 5U), 0x19U, &vl);
+	assert(v19 != NULL && vl == 1U && v19[0] == 1U); /* Protected from disable by peer client! */
+	const uint8_t *v18 = find_tlv(m + 7U, rd16(m + 5U), 0x18U, &vl);
+	assert(v18 != NULL && vl == 1U && v18[0] == 1U);
+
+	/* 6. Multi-CID IND fanout isolation: sub=0 IND fans out to all 16 sub=0 clients; sub=1 IND fans out to all 8 sub=1 clients */
+	uint8_t dummy_ind[1] = { 1U };
+	tl = put_tlv(tlv, 0x10U, dummy_ind, 1U);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_IND, 0U, 0x0048U, tlv, (uint16_t)tl);
+	rx = hakios_bb_qmux_from_modem(&q, HAKIOS_BB_NAS_POOL_PORT(0U), 0U, sdu, sl, h0, h1, sizeof(h0));
+	assert(rx.action == HAKIOS_BB_ACT_TO_HOST && rx.evt_nas_fanout_sub == 1U);
+	struct hakios_bb_nas_target tgts[HAKIOS_BB_NAS_FANOUT_MAX];
+	uint32_t nextra = hakios_bb_qmux_nas_ind_targets(&q, 0U, rx.host_ch[0], rx.cid, tgts, HAKIOS_BB_NAS_FANOUT_MAX);
+	assert(nextra == 15U); /* 16 sub=0 clients total: 1 in host_buf0 + 15 fanout targets */
+
+	rx = hakios_bb_qmux_from_modem(&q, HAKIOS_BB_NAS_POOL_PORT(1U), 0U, sdu, sl, h0, h1, sizeof(h0));
+	assert(rx.action == HAKIOS_BB_ACT_TO_HOST && rx.evt_nas_fanout_sub == 2U);
+	nextra = hakios_bb_qmux_nas_ind_targets(&q, 1U, rx.host_ch[0], rx.cid, tgts, HAKIOS_BB_NAS_FANOUT_MAX);
+	assert(nextra == 7U); /* 8 sub=1 clients total: 1 in host_buf0 + 7 fanout targets */
+
+	/* 7. Releasing 7 of 8 sub=1 clients emits 0 DEL_CLIENT; releasing the 8th emits DEL_CLIENT(0x41BF) ONLY! */
+	for (uint32_t i = 16U; i < 23U; i++) {
+		uint8_t rel[2] = { HAKIOS_BB_SVC_NAS, cids[i] };
+		tl = put_tlv(tlv, 0x01U, rel, 2U);
+		fl = mk_ctl_frame(req, (uint8_t)(80U + i), HAKIOS_BB_CTL_RELEASE_CLIENT_ID, tlv, (uint16_t)tl);
+		rx = hakios_bb_qmux_from_host(&q, chs[i], req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+		assert(rx.action == HAKIOS_BB_ACT_TO_HOST && resp_qmi_err(h0, rx.host_len[0], true) == 0U);
+		uint32_t pp[4];
+		assert(hakios_bb_qmux_peek_releases(&q, pp, 4U) == 0U);
+	}
+	{
+		uint8_t rel[2] = { HAKIOS_BB_SVC_NAS, cids[23] };
+		tl = put_tlv(tlv, 0x01U, rel, 2U);
+		fl = mk_ctl_frame(req, 120U, HAKIOS_BB_CTL_RELEASE_CLIENT_ID, tlv, (uint16_t)tl);
+		rx = hakios_bb_qmux_from_host(&q, chs[23], req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+		assert(rx.action == HAKIOS_BB_ACT_TO_HOST);
+		uint32_t pp[4];
+		assert(hakios_bb_qmux_peek_releases(&q, pp, 4U) == 1U && pp[0] == HAKIOS_BB_NAS_POOL_PORT(1U));
+		hakios_bb_qmux_ack_release(&q, pp[0]);
+		assert(hakios_bb_qmux_peek_releases(&q, pp, 4U) == 0U);
+	}
+
+	/* 8. SSR clears pool state & pending releases cleanly */
+	uint8_t sbufs[HAKIOS_BB_QMUX_CHANNELS][32];
+	uint32_t slens[HAKIOS_BB_QMUX_CHANNELS];
+	assert(hakios_bb_qmux_ssr_reset(&q, sbufs, slens) == 2U);
+	assert(hakios_bb_qmux_next_release(&q) == 0U);
+
+	printf("  [PASS] Suite P: Fix-A NAS 24-CID 2-port mux (0x41BE/0x41BF), 0x0045 cache/remux, 0x0003 empty/OR, fanout & DEL_CLIENT refcount\n");
+}
+
+static void
+test_fix_b_nas_ims_pref_voice_bit(void)
+{
+	struct hakios_bb_qmux q;
+	hakios_bb_qmux_init(&q);
+	assert(hakios_bb_qmux_server_new(&q, HAKIOS_BB_SVC_NAS, 0x00010001U, 0U, 203U));
+
+	uint8_t cid0 = alloc_cid(&q, 0U, HAKIOS_BB_SVC_NAS);
+	uint8_t cid1 = alloc_cid(&q, 1U, HAKIOS_BB_SVC_NAS);
+	assert(cid0 != 0U && cid1 != 0U);
+
+	uint8_t req[256], tlv[64], h0[256], h1[256], m[256], sdu[256];
+	uint8_t res_ok[4] = { 0U, 0U, 0U, 0U };
+	uint8_t res_e03[4] = { 1U, 0U, 0x03U, 0U }; /* QMI_ERR_INTERNAL */
+
+	/* 1. Early boot BEFORE registration: NAS 0x0073 err=0x0003 must pass through unchanged (no false VoLTE) */
+	uint32_t fl = mk_qmi_frame(req, HAKIOS_BB_SVC_NAS, cid0, 10U, 0x0073U, NULL, 0U);
+	struct hakios_bb_qmux_result r = hakios_bb_qmux_from_host(&q, 0U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_MODEM && r.local_port == HAKIOS_BB_NAS_POOL_PORT(0U));
+	uint32_t rw = put_tlv(tlv, 0x02U, res_e03, 4U);
+	uint32_t sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, rd16(m + 1U), 0x0073U, tlv, (uint16_t)rw);
+	r = hakios_bb_qmux_from_modem(&q, HAKIOS_BB_NAS_POOL_PORT(0U), 0U, sdu, sl, h0, h1, sizeof(h0));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && r.evt_has_err == 1U && r.evt_qmi_err == 0x0003U);
+	assert(resp_qmi_err(h0, r.host_len[0], false) == 0x0003U && q.nas_ims_voice_patched == 0U);
+
+	/* 2. Feed NAS 0x004E SYS_INFO_IND with LTE srv=2 (TLV 0x14=2) -> caches last_sys_mode=0x08 */
+	uint8_t srv_avail = 2U;
+	rw = put_tlv(tlv, 0x14U, &srv_avail, 1U);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_IND, 0U, 0x004EU, tlv, (uint16_t)rw);
+	r = hakios_bb_qmux_from_modem(&q, HAKIOS_BB_NAS_POOL_PORT(0U), 0U, sdu, sl, h0, h1, sizeof(h0));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && q.nas_004d_rx == 1U);
+
+	/* 3. Now NAS 0x0073 err=0x0003 -> synthesized QMI_ERR_NONE + TLV 0x10 (9B: [0x08, 0x03, 0..0])! */
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_NAS, cid0, 11U, 0x0073U, NULL, 0U);
+	r = hakios_bb_qmux_from_host(&q, 0U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	rw = put_tlv(tlv, 0x02U, res_e03, 4U);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, rd16(m + 1U), 0x0073U, tlv, (uint16_t)rw);
+	r = hakios_bb_qmux_from_modem(&q, HAKIOS_BB_NAS_POOL_PORT(0U), 0U, sdu, sl, h0, h1, sizeof(h0));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && r.evt_has_err == 0U);
+	assert(r.evt_ms_kind == HAKIOS_BB_MS_NAS_IMS_PREF && r.evt_ms_a == 0x08U && r.evt_ms_b == 0x83U);
+	assert(resp_qmi_err(h0, r.host_len[0], false) == 0U);
+	uint16_t vl = 0U;
+	const uint8_t *v10 = find_tlv(h0 + 13U, rd16(h0 + 11U), 0x10U, &vl);
+	assert(v10 != NULL && vl == 9U && v10[0] == 0x08U && v10[1] == 0x03U && v10[8] == 0x00U);
+	assert(q.nas_ims_voice_patched == 1U);
+
+	/* 4. NAS 0x0074 IND (TLV 0x01, 9B: LTE 0x08 + mask 0x02 Sms-only) -> in-place 0x02 -> 0x03 + fanout! */
+	uint8_t p_lte_sms[9] = { 0x08U, 0x02U, 0, 0, 0, 0, 0, 0, 0 };
+	rw = put_tlv(tlv, 0x01U, p_lte_sms, 9U);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_IND, 0U, 0x0074U, tlv, (uint16_t)rw);
+	r = hakios_bb_qmux_from_modem(&q, HAKIOS_BB_NAS_POOL_PORT(0U), 0U, sdu, sl, h0, h1, sizeof(h0));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && r.evt_nas_fanout_sub == 1U);
+	assert(r.evt_ms_kind == HAKIOS_BB_MS_NAS_IMS_PREF && r.evt_msg_id == 0x0074U && r.evt_ms_a == 0x08U && r.evt_ms_b == 0x03U);
+	const uint8_t *v01 = find_tlv(h0 + 13U, rd16(h0 + 11U), 0x01U, &vl);
+	assert(v01 != NULL && vl == 9U && v01[0] == 0x08U && v01[1] == 0x03U);
+	assert(q.nas_ims_voice_patched == 2U);
+
+	/* 5. NAS 0x0073 RESP OK (TLV 0x10, 9B: NR5G 0x0C + mask 0x02) -> in-place 0x02 -> 0x03 */
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_NAS, cid1, 12U, 0x0073U, NULL, 0U);
+	r = hakios_bb_qmux_from_host(&q, 1U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	uint8_t p_nr_sms[9] = { 0x0CU, 0x02U, 0, 0, 0, 0, 0, 0, 0 };
+	rw = put_tlv(tlv, 0x02U, res_ok, 4U);
+	rw += put_tlv(tlv + rw, 0x10U, p_nr_sms, 9U);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, rd16(m + 1U), 0x0073U, tlv, (uint16_t)rw);
+	r = hakios_bb_qmux_from_modem(&q, HAKIOS_BB_NAS_POOL_PORT(0U), 0U, sdu, sl, h0, h1, sizeof(h0));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && r.cid == cid1 && rd16(h0 + 7U) == 12U);
+	v10 = find_tlv(h0 + 13U, rd16(h0 + 11U), 0x10U, &vl);
+	assert(v10 != NULL && vl == 9U && v10[0] == 0x0CU && v10[1] == 0x03U);
+	assert(q.nas_ims_voice_patched == 3U);
+
+	/* 6. Non-LTE/NR5G (GSM 0x04), mask==0, and already-0x03 pass through completely untouched */
+	uint8_t p_gsm[9] = { 0x04U, 0x02U, 0, 0, 0, 0, 0, 0, 0 };
+	rw = put_tlv(tlv, 0x01U, p_gsm, 9U);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_IND, 0U, 0x0074U, tlv, (uint16_t)rw);
+	r = hakios_bb_qmux_from_modem(&q, HAKIOS_BB_NAS_POOL_PORT(0U), 0U, sdu, sl, h0, h1, sizeof(h0));
+	v01 = find_tlv(h0 + 13U, rd16(h0 + 11U), 0x01U, &vl);
+	assert(v01 != NULL && vl == 9U && v01[1] == 0x02U && q.nas_ims_voice_patched == 3U);
+
+	uint8_t p_zero[9] = { 0x08U, 0x00U, 0, 0, 0, 0, 0, 0, 0 };
+	rw = put_tlv(tlv, 0x01U, p_zero, 9U);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_IND, 0U, 0x0074U, tlv, (uint16_t)rw);
+	r = hakios_bb_qmux_from_modem(&q, HAKIOS_BB_NAS_POOL_PORT(0U), 0U, sdu, sl, h0, h1, sizeof(h0));
+	v01 = find_tlv(h0 + 13U, rd16(h0 + 11U), 0x01U, &vl);
+	assert(v01 != NULL && vl == 9U && v01[1] == 0x00U && q.nas_ims_voice_patched == 3U);
+
+	uint8_t p_both[9] = { 0x08U, 0x03U, 0, 0, 0, 0, 0, 0, 0 };
+	rw = put_tlv(tlv, 0x01U, p_both, 9U);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_IND, 0U, 0x0074U, tlv, (uint16_t)rw);
+	r = hakios_bb_qmux_from_modem(&q, HAKIOS_BB_NAS_POOL_PORT(0U), 0U, sdu, sl, h0, h1, sizeof(h0));
+	v01 = find_tlv(h0 + 13U, rd16(h0 + 11U), 0x01U, &vl);
+	assert(v01 != NULL && vl == 9U && v01[1] == 0x03U && q.nas_ims_voice_patched == 3U);
+
+	printf("  [PASS] Suite Q: Fix-B NAS 0x0074/0x0073 Voice bit (0x02->0x03), err=0x0003 synth & GSM/zero passthrough\n");
+}
+
 int
 main(void)
 {
@@ -2281,6 +2538,8 @@ main(void)
 	test_proxy_dad_wds_5561();
 	test_p0_vonr_uac_and_del_client_retry();
 	test_ims_wms_zero_pii_diag_telemetry();
+	test_fix_a_nas_shared_port_mux();
+	test_fix_b_nas_ims_pref_voice_bit();
 	printf("ALL_BB_M3_HOST_TESTS_PASS\n");
 	return 0;
 }
@@ -2369,7 +2628,7 @@ def check_static_invariants() -> None:
         "svc(wds=", "dms=", "nas=", "qos=", "wms=", "voi=", "uim=", "wda=", "pdc=", "dsd=", "bsp=", "vin=", "oth=",
         "ms(act=", "id=0x%x/0x%x", "b001=", "b00c=", "a000=", "u20=", "u6e=",
         "wda20=", "wdsa2=", "wds20=", "wds2d=", "nas24=", "nas4d=", "dms2d=", "app=", "dad5561=",
-        "ims(1007=", "wms20=",
+        "ims(1007=", "wms20=", "nasmux(bind=",
     ):
         assert req_qfield in qstats_body, f"hw.nx789j_bb_qmi_stats missing required field: {req_qfield}"
     assert "iccid_bcd" not in qstats_body and "imsi_bcd" not in qstats_body, (
@@ -2381,7 +2640,7 @@ def check_static_invariants() -> None:
     assert "bb_log_qmux_event(" in cpp_code
     assert "log_qmi_err" in cpp_code and "< 32U" in cpp_code
     assert "log_qmi_unsupp" in cpp_code and "< 24U" in cpp_code
-    assert "log_wms_err" in cpp_code and "log_ims_wms_ms" in cpp_code
+    assert "log_wms_err" in cpp_code and "log_ims_wms_ms" in cpp_code and "log_nas_ims_pref" in cpp_code
     assert "log_qmi_ms" in cpp_code and "< 16U" in cpp_code
     assert "HAKIOS_BB_CH_QUEUE_CAP          1024U" in cpp_txt
     # Verify all 21 AppleIPAppender selectors 0..20 exist
@@ -2463,6 +2722,7 @@ def check_static_invariants() -> None:
         "&g_bb->log_wms_err, 0U",
         "&g_bb->log_qmi_ms, 0U",
         "&g_bb->log_ims_wms_ms, 0U",
+        "&g_bb->log_nas_ims_pref, 0U",
         "&g_bb->log_drop, 0U",
         "&g_bb->log_dad_5561, 0U",
         "IOFreeData(stale[i].data",
@@ -2648,6 +2908,7 @@ def check_xnu_shadow_compile() -> None:
             "_hakios_bb_qmux_replay_ipv6_dad",
             "_hakios_bb_qmux_peek_releases",
             "_hakios_bb_qmux_ack_release",
+            "_hakios_bb_qmux_nas_ind_targets",
         ):
             assert req_qsym in qmux_defs, f"missing exported symbol {req_qsym} in hakios_bb_qmux.o!"
 

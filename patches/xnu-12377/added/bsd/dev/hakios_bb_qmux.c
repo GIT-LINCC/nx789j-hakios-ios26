@@ -786,6 +786,49 @@ struct qmux_wds_dad_cache {
 	uint8_t next;
 };
 
+#define QMUX_NAS_TXN_MAP_CAP    64U
+#define QMUX_NAS_MSG_IND_REG    0x0003U
+#define QMUX_NAS_MSG_SERVING    0x0024U
+#define QMUX_NAS_MSG_BIND_SUB   0x0045U
+#define QMUX_NAS_MSG_SYS_INFO   0x004DU
+#define QMUX_NAS_MSG_SYS_IND    0x004EU
+#define QMUX_NAS_MSG_GET_IMSP   0x0073U
+#define QMUX_NAS_MSG_IMSP_IND   0x0074U
+#define QMUX_NAS_SYS_MODE_LTE   0x08U
+#define QMUX_NAS_SYS_MODE_NR5G  0x0CU
+
+enum qmux_nas_bind_state {
+	QMUX_NAS_UNBOUND = 0,
+	QMUX_NAS_BINDING = 1,
+	QMUX_NAS_BOUND   = 2,
+};
+
+struct qmux_nas_client_track {
+	uint8_t sub;    /* 0=Primary (default for unbound clients), 1=Secondary */
+	uint8_t bound;  /* 1 after host sent NAS 0x0045 BindSubscription */
+};
+
+struct qmux_nas_pool_port {
+	uint8_t  bound_state;      /* enum qmux_nas_bind_state */
+	uint8_t  used_on_modem;    /* 1 once any TX went to MPSS on this shared port */
+	uint8_t  release_pending;  /* 1 when refcount drops to 0 and MPSS needs DEL_CLIENT */
+	uint8_t  last_sys_mode;    /* cached registered RAT: 0x08=LTE, 0x0C=NR5G, 0=none */
+	uint32_t ind_reg_mask[4];  /* 128-bit OR-union of enabled standard 1B TLV flags (<0x80) in NAS 0x0003 */
+};
+
+struct qmux_nas_txn_entry {
+	uint8_t  used;
+	uint8_t  sub;
+	uint8_t  slot;
+	uint8_t  channel;
+	uint8_t  cid;
+	uint8_t  is_bind;
+	uint16_t host_txn;
+	uint16_t mux_txn;
+	uint16_t msg_id;
+	uint32_t seq;
+};
+
 struct qmux_wds_state {
 	const struct hakios_bb_qmux *owner;
 	uint32_t                     use_seq;
@@ -802,6 +845,11 @@ struct qmux_wds_state {
 	struct qmux_wds_msgid_map    msgid_map[QMUX_WDS_MSGID_MAP_CAP];
 	uint32_t                     msgid_seq;
 	struct qmux_wds_dad_cache    dad[QMUX_WDS_PDP_MAX];
+	struct qmux_nas_client_track nas_cli[HAKIOS_BB_MAX_CLIENTS];
+	struct qmux_nas_pool_port    nas_pool[HAKIOS_BB_NAS_POOL_SUBS];
+	struct qmux_nas_txn_entry    nas_txn[QMUX_NAS_TXN_MAP_CAP];
+	uint16_t                     nas_next_txn;
+	uint32_t                     nas_txn_seq;
 };
 
 static struct qmux_wds_state g_wds_states[QMUX_WDS_INST_MAX];
@@ -1330,6 +1378,244 @@ qmux_client_find(const struct hakios_bb_qmux *q, uint32_t channel, uint32_t serv
 	return -1;
 }
 
+static bool
+qmux_nas_txn_in_use(const struct qmux_wds_state *st, uint8_t sub, uint16_t mux_txn)
+{
+	for (uint32_t i = 0U; i < QMUX_NAS_TXN_MAP_CAP; i++) {
+		if (st->nas_txn[i].used != 0U && st->nas_txn[i].sub == sub &&
+		    st->nas_txn[i].mux_txn == mux_txn) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static uint16_t
+qmux_nas_txn_alloc(struct qmux_wds_state *st, uint8_t sub, uint8_t slot, uint8_t channel,
+    uint8_t cid, uint16_t host_txn, uint16_t msg_id, uint8_t is_bind)
+{
+	/* Preserve host_txn verbatim whenever it does not collide with an in-flight txn on this sub */
+	uint16_t mux_txn = host_txn;
+	if (mux_txn == 0U || qmux_nas_txn_in_use(st, sub, mux_txn)) {
+		for (uint32_t tries = 0U; tries < 0x10000U; tries++) {
+			uint16_t cand = ++st->nas_next_txn;
+			if (cand == 0U) {
+				cand = ++st->nas_next_txn;
+			}
+			if (!qmux_nas_txn_in_use(st, sub, cand)) {
+				mux_txn = cand;
+				break;
+			}
+		}
+	}
+
+	struct qmux_nas_txn_entry *free_e = NULL;
+	struct qmux_nas_txn_entry *oldest = &st->nas_txn[0];
+	for (uint32_t i = 0U; i < QMUX_NAS_TXN_MAP_CAP; i++) {
+		struct qmux_nas_txn_entry *e = &st->nas_txn[i];
+		if (e->used == 0U) {
+			free_e = e;
+			break;
+		}
+		if (e->seq < oldest->seq) {
+			oldest = e;
+		}
+	}
+	struct qmux_nas_txn_entry *dst = (free_e != NULL) ? free_e : oldest;
+	dst->used = 1U;
+	dst->sub = sub;
+	dst->slot = slot;
+	dst->channel = channel;
+	dst->cid = cid;
+	dst->is_bind = is_bind;
+	dst->host_txn = host_txn;
+	dst->mux_txn = mux_txn;
+	dst->msg_id = msg_id;
+	dst->seq = ++st->nas_txn_seq;
+	return mux_txn;
+}
+
+static bool
+qmux_nas_txn_take(struct qmux_wds_state *st, uint8_t sub, uint16_t mux_txn,
+    struct qmux_nas_txn_entry *out)
+{
+	if (st == NULL || out == NULL) {
+		return false;
+	}
+	for (uint32_t i = 0U; i < QMUX_NAS_TXN_MAP_CAP; i++) {
+		struct qmux_nas_txn_entry *e = &st->nas_txn[i];
+		if (e->used != 0U && e->sub == sub && e->mux_txn == mux_txn) {
+			*out = *e;
+			memset(e, 0, sizeof(*e));
+			return true;
+		}
+	}
+	return false;
+}
+
+static void
+qmux_nas_reap_unused_pools(const struct hakios_bb_qmux *q, struct qmux_wds_state *st)
+{
+	if (q == NULL || st == NULL) {
+		return;
+	}
+	for (uint8_t sub = 0U; sub < HAKIOS_BB_NAS_POOL_SUBS; sub++) {
+		if (st->nas_pool[sub].used_on_modem == 0U) {
+			continue;
+		}
+		bool any_ref = false;
+		for (uint32_t i = 0U; i < HAKIOS_BB_NAS_POOL_SLOT_BASE; i++) {
+			if (q->clients[i].used != 0U &&
+			    q->clients[i].service == HAKIOS_BB_SVC_NAS &&
+			    st->nas_cli[i].sub == sub) {
+				any_ref = true;
+				break;
+			}
+		}
+		if (!any_ref) {
+			st->nas_pool[sub].bound_state = QMUX_NAS_UNBOUND;
+			st->nas_pool[sub].used_on_modem = 0U;
+			st->nas_pool[sub].release_pending = 1U;
+			st->nas_pool[sub].last_sys_mode = 0U;
+			memset(st->nas_pool[sub].ind_reg_mask, 0, sizeof(st->nas_pool[sub].ind_reg_mask));
+			for (uint32_t t = 0U; t < QMUX_NAS_TXN_MAP_CAP; t++) {
+				if (st->nas_txn[t].used != 0U && st->nas_txn[t].sub == sub) {
+					memset(&st->nas_txn[t], 0, sizeof(st->nas_txn[t]));
+				}
+			}
+		}
+	}
+}
+
+static void
+qmux_nas_cache_sys_mode(struct qmux_nas_pool_port *pool, uint8_t flags, uint16_t msg_id,
+    const uint8_t *tlvs, uint32_t tlv_len)
+{
+	if (pool == NULL || tlvs == NULL || !qmi_tlv_stream_valid(tlvs, tlv_len)) {
+		return;
+	}
+	if (msg_id == QMUX_NAS_MSG_SYS_INFO || msg_id == QMUX_NAS_MSG_SYS_IND) {
+		bool is_ind = (flags == HAKIOS_BB_QMI_FLAG_IND);
+		uint16_t vl = 0U;
+		uint8_t lte_srv = 0xFFU, nr_srv = 0xFFU;
+		const uint8_t *v = qmi_tlv_find(tlvs, tlv_len, 0x14U, &vl);
+		if (v != NULL && vl >= 1U) {
+			lte_srv = v[0];
+		}
+		uint8_t nr_tlv = is_ind ? 0x4CU : 0x4AU;
+		v = qmi_tlv_find(tlvs, tlv_len, nr_tlv, &vl);
+		if (v == NULL && msg_id == QMUX_NAS_MSG_SYS_INFO && is_ind) {
+			v = qmi_tlv_find(tlvs, tlv_len, 0x4AU, &vl);
+		}
+		if (v != NULL && vl >= 1U) {
+			nr_srv = v[0];
+		}
+		if (nr_srv == 2U) {
+			pool->last_sys_mode = QMUX_NAS_SYS_MODE_NR5G;
+		} else if (lte_srv == 2U) {
+			pool->last_sys_mode = QMUX_NAS_SYS_MODE_LTE;
+		} else if (lte_srv != 0xFFU || nr_srv != 0xFFU) {
+			pool->last_sys_mode = 0U;
+		}
+	} else if (msg_id == QMUX_NAS_MSG_SERVING) {
+		uint16_t vl = 0U;
+		const uint8_t *v = qmi_tlv_find(tlvs, tlv_len, 0x01U, &vl);
+		if (v != NULL && vl >= 5U && (uint32_t)vl == 5U + (uint32_t)v[4]) {
+			if (v[0] == 1U) { /* REGISTERED */
+				uint8_t best = 0U;
+				for (uint8_t i = 0U; i < v[4]; i++) {
+					uint8_t rat = v[5U + i];
+					if (rat == QMUX_NAS_SYS_MODE_NR5G) {
+						best = QMUX_NAS_SYS_MODE_NR5G;
+						break;
+					}
+					if (rat == QMUX_NAS_SYS_MODE_LTE) {
+						best = QMUX_NAS_SYS_MODE_LTE;
+					}
+				}
+				pool->last_sys_mode = best;
+			} else if (v[0] == 0U) { /* NOT_REGISTERED */
+				pool->last_sys_mode = 0U;
+			}
+		}
+	}
+}
+
+/*
+ * Fix-B (#532): Restore Voice bit (0x01ULL) in 9-byte nas::tlv::IpPrefInfo
+ * (NAS 0x0074 IND TLV 0x01 / NAS 0x0073 RESP TLV 0x10) when sys_mode is LTE (0x08)
+ * or NR5G (0x0C) and MPSS reports non-zero IMS support with Voice cleared (e.g. 0x02 Sms-only).
+ */
+static bool
+qmux_nas_patch_ims_pref_tlv(struct qmux_nas_pool_port *pool, uint8_t *tlvs, uint32_t tlv_len,
+    uint8_t target_tlv, uint8_t *out_sys_mode, uint8_t *out_mask_lo)
+{
+	uint32_t pos = 0U;
+	while (pos + 3U <= tlv_len) {
+		uint8_t t = tlvs[pos];
+		uint16_t l = bb_rd16(tlvs + pos + 1U);
+		if (pos + 3U + (uint32_t)l > tlv_len) {
+			break;
+		}
+		if (t == target_tlv && l == 9U) {
+			uint8_t *v = tlvs + pos + 3U;
+			uint8_t sm = v[0];
+			if (sm == QMUX_NAS_SYS_MODE_LTE || sm == QMUX_NAS_SYS_MODE_NR5G) {
+				if (pool != NULL) {
+					pool->last_sys_mode = sm;
+				}
+				uint64_t m64 = (uint64_t)bb_rd32(v + 1U) |
+				    ((uint64_t)bb_rd32(v + 5U) << 32);
+				if (m64 != 0ULL && (m64 & 0x01ULL) == 0ULL) {
+					v[1] |= 0x01U;
+					if (out_sys_mode != NULL) {
+						*out_sys_mode = sm;
+					}
+					if (out_mask_lo != NULL) {
+						*out_mask_lo = (uint8_t)(v[1] & 0x7FU);
+					}
+					return true;
+				}
+			}
+			return false;
+		}
+		pos += 3U + (uint32_t)l;
+	}
+	return false;
+}
+
+uint32_t
+hakios_bb_qmux_nas_ind_targets(const struct hakios_bb_qmux *q,
+    uint8_t sub, uint8_t skip_channel, uint8_t skip_cid,
+    struct hakios_bb_nas_target *out, uint32_t max_out)
+{
+	if (q == NULL || sub >= HAKIOS_BB_NAS_POOL_SUBS || out == NULL || max_out == 0U) {
+		return 0U;
+	}
+	const struct qmux_wds_state *st = qmux_wds_state_of(q, false, false);
+	if (st == NULL) {
+		return 0U;
+	}
+	uint32_t n = 0U;
+	for (uint32_t i = 0U; i < HAKIOS_BB_NAS_POOL_SLOT_BASE && n < max_out; i++) {
+		const struct hakios_bb_qmi_client *c = &q->clients[i];
+		if (c->used == 0U || c->service != HAKIOS_BB_SVC_NAS ||
+		    c->channel >= HAKIOS_BB_QMUX_CHANNELS) {
+			continue;
+		}
+		if (st->nas_cli[i].sub != sub) {
+			continue;
+		}
+		if (c->channel == skip_channel && c->cid == skip_cid) {
+			continue;
+		}
+		out[n].channel = c->channel;
+		out[n].cid = c->cid;
+		n++;
+	}
+	return n;
+}
+
 static int
 qmux_client_alloc(struct hakios_bb_qmux *q, uint32_t channel, uint32_t service)
 {
@@ -1337,7 +1623,7 @@ qmux_client_alloc(struct hakios_bb_qmux *q, uint32_t channel, uint32_t service)
 	if (channel > HAKIOS_BB_QMUX_INTERNAL || service == 0U || service > 0xFFU) {
 		return -1;
 	}
-	for (uint32_t i = 0U; i < HAKIOS_BB_MAX_CLIENTS; i++) {
+	for (uint32_t i = 0U; i < HAKIOS_BB_NAS_POOL_SLOT_BASE; i++) {
 		if (q->clients[i].used == 0U && q->clients[i].release_pending == 0U) {
 			slot = (int)i;
 			break;
@@ -1357,6 +1643,13 @@ qmux_client_alloc(struct hakios_bb_qmux *q, uint32_t channel, uint32_t service)
 			q->clients[slot].cid = (uint8_t)cid;
 			q->clients[slot].local_only = hakios_bb_is_local_service(service) ? 1U : 0U;
 			q->clients[slot].release_pending = 0U;
+			if (service == HAKIOS_BB_SVC_NAS) {
+				struct qmux_wds_state *st = qmux_wds_state_of(q, true, false);
+				if (st != NULL) {
+					st->nas_cli[(uint32_t)slot].sub = 0U;
+					st->nas_cli[(uint32_t)slot].bound = 0U;
+				}
+			}
 			return slot;
 		}
 	}
@@ -1371,11 +1664,13 @@ qmux_client_free(struct hakios_bb_qmux *q, uint32_t slot)
 		return;
 	}
 	bool is_wds = (c->service == HAKIOS_BB_SVC_WDS);
+	bool is_nas = (c->service == HAKIOS_BB_SVC_NAS);
 	if (q->act_registered != 0U && c->service == HAKIOS_BB_SVC_BSP &&
 	    c->channel == q->act_channel && c->cid == q->act_cid) {
 		q->act_registered = 0U;
 	}
-	c->release_pending = (c->local_only == 0U) ? 1U : 0U;
+	/* Host NAS slots multiplex over shared pool ports (0x41BE/0x41BF) and never own a per-slot MPSS port */
+	c->release_pending = (c->local_only == 0U && !is_nas) ? 1U : 0U;
 	c->used = 0U;
 	if (is_wds) {
 		struct qmux_wds_state *st = qmux_wds_state_of(q, false, false);
@@ -1386,6 +1681,17 @@ qmux_client_free(struct hakios_bb_qmux *q, uint32_t slot)
 			if (was_up) {
 				qmux_wds_reconcile(q, st);
 			}
+		}
+	} else if (is_nas) {
+		struct qmux_wds_state *st = qmux_wds_state_of(q, false, false);
+		if (st != NULL) {
+			memset(&st->nas_cli[slot], 0, sizeof(st->nas_cli[slot]));
+			for (uint32_t t = 0U; t < QMUX_NAS_TXN_MAP_CAP; t++) {
+				if (st->nas_txn[t].used != 0U && st->nas_txn[t].slot == (uint8_t)slot) {
+					memset(&st->nas_txn[t], 0, sizeof(st->nas_txn[t]));
+				}
+			}
+			qmux_nas_reap_unused_pools(q, st);
 		}
 	}
 }
@@ -1570,6 +1876,11 @@ hakios_bb_qmux_ssr_reset(struct hakios_bb_qmux *q,
 		if (st != NULL) {
 			memset(st->msgid_map, 0, sizeof(st->msgid_map));
 			memset(st->dad, 0, sizeof(st->dad));
+			memset(st->nas_cli, 0, sizeof(st->nas_cli));
+			memset(st->nas_pool, 0, sizeof(st->nas_pool));
+			memset(st->nas_txn, 0, sizeof(st->nas_txn));
+			st->nas_next_txn = 0U;
+			st->nas_txn_seq = 0U;
 		}
 	}
 	memset(q->uim_pending_txn, 0, sizeof(q->uim_pending_txn));
@@ -1602,10 +1913,19 @@ hakios_bb_qmux_next_release(struct hakios_bb_qmux *q)
 	if (q == NULL) {
 		return 0U;
 	}
-	for (uint32_t i = 0U; i < HAKIOS_BB_MAX_CLIENTS; i++) {
+	for (uint32_t i = 0U; i < HAKIOS_BB_NAS_POOL_SLOT_BASE; i++) {
 		if (q->clients[i].release_pending != 0U) {
 			q->clients[i].release_pending = 0U;
 			return HAKIOS_BB_QRTR_PORT_BASE + i;
+		}
+	}
+	struct qmux_wds_state *st = qmux_wds_state_of(q, false, false);
+	if (st != NULL) {
+		for (uint8_t sub = 0U; sub < HAKIOS_BB_NAS_POOL_SUBS; sub++) {
+			if (st->nas_pool[sub].release_pending != 0U) {
+				st->nas_pool[sub].release_pending = 0U;
+				return HAKIOS_BB_NAS_POOL_PORT(sub);
+			}
 		}
 	}
 	return 0U;
@@ -1620,9 +1940,17 @@ hakios_bb_qmux_peek_releases(const struct hakios_bb_qmux *q,
 	if (q == NULL || ports_out == NULL || max_ports == 0U) {
 		return 0U;
 	}
-	for (uint32_t i = 0U; i < HAKIOS_BB_MAX_CLIENTS && n < max_ports; i++) {
+	for (uint32_t i = 0U; i < HAKIOS_BB_NAS_POOL_SLOT_BASE && n < max_ports; i++) {
 		if (q->clients[i].release_pending != 0U) {
 			ports_out[n++] = HAKIOS_BB_QRTR_PORT_BASE + i;
+		}
+	}
+	const struct qmux_wds_state *st = qmux_wds_state_of(q, false, false);
+	if (st != NULL) {
+		for (uint8_t sub = 0U; sub < HAKIOS_BB_NAS_POOL_SUBS && n < max_ports; sub++) {
+			if (st->nas_pool[sub].release_pending != 0U) {
+				ports_out[n++] = HAKIOS_BB_NAS_POOL_PORT(sub);
+			}
 		}
 	}
 	return n;
@@ -1635,8 +1963,13 @@ hakios_bb_qmux_ack_release(struct hakios_bb_qmux *q, uint32_t local_port)
 		return;
 	}
 	uint32_t slot = local_port - HAKIOS_BB_QRTR_PORT_BASE;
-	if (slot < HAKIOS_BB_MAX_CLIENTS) {
+	if (slot < HAKIOS_BB_NAS_POOL_SLOT_BASE) {
 		q->clients[slot].release_pending = 0U;
+	} else if (slot < HAKIOS_BB_MAX_CLIENTS) {
+		struct qmux_wds_state *st = qmux_wds_state_of(q, false, false);
+		if (st != NULL) {
+			st->nas_pool[slot - HAKIOS_BB_NAS_POOL_SLOT_BASE].release_pending = 0U;
+		}
 	}
 }
 
@@ -1875,7 +2208,8 @@ qmux_handle_ctl(struct hakios_bb_qmux *q, uint32_t channel,
 		uint8_t info[2] = { svc, q->clients[slot].cid };
 		r.service = svc;
 		r.cid = info[1];
-		r.local_port = HAKIOS_BB_QRTR_PORT_BASE + (uint32_t)slot;
+		r.local_port = (svc == HAKIOS_BB_SVC_NAS) ?
+		    HAKIOS_BB_NAS_POOL_PORT(0U) : (HAKIOS_BB_QRTR_PORT_BASE + (uint32_t)slot);
 		out_len = qmux_build_ctl_resp(txn, msg_id, HAKIOS_BB_QMI_ERR_NONE,
 		    info, 2U, host_buf0, host_room);
 		break;
@@ -1894,10 +2228,18 @@ qmux_handle_ctl(struct hakios_bb_qmux *q, uint32_t channel,
 			    NULL, 0U, host_buf0, host_room);
 			break;
 		}
+		uint8_t rel_sub = 0U;
+		if (v[0] == HAKIOS_BB_SVC_NAS) {
+			const struct qmux_wds_state *st_rel = qmux_wds_state_of(q, false, false);
+			if (st_rel != NULL && st_rel->nas_cli[(uint32_t)slot].sub < HAKIOS_BB_NAS_POOL_SUBS) {
+				rel_sub = st_rel->nas_cli[(uint32_t)slot].sub;
+			}
+		}
 		qmux_client_free(q, (uint32_t)slot);
 		r.service = v[0];
 		r.cid = v[1];
-		r.local_port = HAKIOS_BB_QRTR_PORT_BASE + (uint32_t)slot;
+		r.local_port = (v[0] == HAKIOS_BB_SVC_NAS) ?
+		    HAKIOS_BB_NAS_POOL_PORT(rel_sub) : (HAKIOS_BB_QRTR_PORT_BASE + (uint32_t)slot);
 		out_len = qmux_build_ctl_resp(txn, msg_id, HAKIOS_BB_QMI_ERR_NONE,
 		    v, 2U, host_buf0, host_room);
 		break;
@@ -2774,6 +3116,87 @@ hakios_bb_qmux_from_host(struct hakios_bb_qmux *q,
 		return r;
 	}
 
+	/*
+	 * Fix-A (#532): QMI NAS (svc 0x03) BindSubscription (0x0045) shared-port routing.
+	 * Maps all host NAS CIDs onto 2 shared MPSS QRTR ports (sub 0 -> 0x41BE, sub 1 -> 0x41BF)
+	 * so SM8750 MPSS QCSI never exhausts qmi_nasi client slots (QMI_ERR_CLIENT_IDS_EXHAUSTED).
+	 */
+	struct qmux_wds_state *nas_st = NULL;
+	uint8_t nas_sub = 0U;
+	uint8_t nas_is_bind = 0U;
+	if (service == HAKIOS_BB_SVC_NAS) {
+		nas_st = qmux_wds_state_of(q, true, false);
+		if (nas_st == NULL) {
+			q->dropped++;
+			return r;
+		}
+		if (msg_id == QMUX_NAS_MSG_BIND_SUB) {
+			uint16_t bvl = 0U;
+			const uint8_t *bv = qmi_tlv_find(tlvs, tlv_len, 0x01U, &bvl);
+			if (bv == NULL || (bvl != 4U && bvl != 1U)) {
+				uint32_t l0 = qmux_build_sdu_frame(HAKIOS_BB_QMI_FLAG_RESP, txn, msg_id,
+				    service, cid, HAKIOS_BB_QMI_ERR_MISSING_ARG, NULL, 0U, host_buf0, host_room);
+				if (l0 == 0U) {
+					q->dropped++;
+					return r;
+				}
+				q->svc_rx[bkt]++;
+				q->svc_err[bkt]++;
+				r.action = HAKIOS_BB_ACT_TO_HOST;
+				r.host_count = 1U;
+				r.host_len[0] = l0;
+				r.host_ch[0] = (uint8_t)qmux_ch;
+				r.evt_has_err = 1U;
+				r.evt_local_err = 1U;
+				r.evt_msg_id = msg_id;
+				r.evt_qmi_err = HAKIOS_BB_QMI_ERR_MISSING_ARG;
+				return r;
+			}
+			uint32_t req_sub = (bvl == 4U) ? bb_rd32(bv) : (uint32_t)bv[0];
+			if (req_sub >= HAKIOS_BB_NAS_POOL_SUBS) {
+				uint32_t l0 = qmux_build_sdu_frame(HAKIOS_BB_QMI_FLAG_RESP, txn, msg_id,
+				    service, cid, HAKIOS_BB_QMI_ERR_NOT_SUPPORTED, NULL, 0U, host_buf0, host_room);
+				if (l0 == 0U) {
+					q->dropped++;
+					return r;
+				}
+				q->svc_rx[bkt]++;
+				q->svc_err[bkt]++;
+				r.action = HAKIOS_BB_ACT_TO_HOST;
+				r.host_count = 1U;
+				r.host_len[0] = l0;
+				r.host_ch[0] = (uint8_t)qmux_ch;
+				r.evt_has_err = 1U;
+				r.evt_local_err = 1U;
+				r.evt_msg_id = msg_id;
+				r.evt_qmi_err = HAKIOS_BB_QMI_ERR_NOT_SUPPORTED;
+				return r;
+			}
+			nas_st->nas_cli[(uint32_t)slot].sub = (uint8_t)req_sub;
+			nas_st->nas_cli[(uint32_t)slot].bound = 1U;
+			if (nas_st->nas_pool[req_sub].bound_state == QMUX_NAS_BOUND) {
+				uint32_t l0 = qmux_build_sdu_frame(HAKIOS_BB_QMI_FLAG_RESP, txn, msg_id,
+				    service, cid, HAKIOS_BB_QMI_ERR_NONE, NULL, 0U, host_buf0, host_room);
+				if (l0 == 0U) {
+					q->dropped++;
+					return r;
+				}
+				q->nas_mux_bind_cached++;
+				q->svc_rx[bkt]++;
+				r.action = HAKIOS_BB_ACT_TO_HOST;
+				r.local_port = HAKIOS_BB_NAS_POOL_PORT(req_sub);
+				r.host_count = 1U;
+				r.host_len[0] = l0;
+				r.host_ch[0] = (uint8_t)qmux_ch;
+				return r;
+			}
+			nas_st->nas_pool[req_sub].bound_state = QMUX_NAS_BINDING;
+			nas_is_bind = 1U;
+		}
+		nas_sub = (nas_st->nas_cli[(uint32_t)slot].sub < HAKIOS_BB_NAS_POOL_SUBS) ?
+		    nas_st->nas_cli[(uint32_t)slot].sub : 0U;
+	}
+
 	/* Track UIM ReadTransparent (0x0020) passively for EF_ICCID / EF_IMSI per slot */
 	if (service == HAKIOS_BB_SVC_UIM && msg_id == 0x0020U) {
 		uim_note_read_transparent(q, cid, txn, tlvs, tlv_len);
@@ -2813,6 +3236,54 @@ hakios_bb_qmux_from_host(struct hakios_bb_qmux *q,
 	if (clean_len == 0U) {
 		q->dropped++;
 		return r;
+	}
+	if (service == HAKIOS_BB_SVC_NAS && nas_st != NULL) {
+		if (msg_id == QMUX_NAS_MSG_IND_REG) {
+			uint16_t ctlen = bb_rd16(modem_sdu + 5U);
+			if (ctlen == 0U) {
+				/* Apple-only 0x0003 emptied after >=0x80 TLV strip: return OK (fixes MPSS 0x0011) */
+				uint32_t l0 = qmux_build_sdu_frame(HAKIOS_BB_QMI_FLAG_RESP, txn, msg_id,
+				    service, cid, HAKIOS_BB_QMI_ERR_NONE, NULL, 0U, host_buf0, host_room);
+				if (l0 == 0U) {
+					q->dropped++;
+					return r;
+				}
+				q->nas_0003_empty_ok++;
+				q->svc_rx[bkt]++;
+				r.action = HAKIOS_BB_ACT_TO_HOST;
+				r.local_port = HAKIOS_BB_NAS_POOL_PORT(nas_sub);
+				r.host_count = 1U;
+				r.host_len[0] = l0;
+				r.host_ch[0] = (uint8_t)qmux_ch;
+				return r;
+			}
+			/* Per-sub monotonic OR-merge of standard 1B boolean flag TLVs (<0x80) */
+			uint8_t *mtlvs = modem_sdu + HAKIOS_BB_QMI_SDU_HDR_LEN;
+			uint32_t pos = 0U;
+			while (pos + 3U <= (uint32_t)ctlen) {
+				uint8_t t = mtlvs[pos];
+				uint16_t l = bb_rd16(mtlvs + pos + 1U);
+				if (pos + 3U + (uint32_t)l > (uint32_t)ctlen) {
+					break;
+				}
+				if (t < 0x80U && l == 1U) {
+					uint32_t wi = (uint32_t)t >> 5;
+					uint32_t bit = 1U << ((uint32_t)t & 31U);
+					if (mtlvs[pos + 3U] != 0U) {
+						nas_st->nas_pool[nas_sub].ind_reg_mask[wi] |= bit;
+					} else if ((nas_st->nas_pool[nas_sub].ind_reg_mask[wi] & bit) != 0U) {
+						mtlvs[pos + 3U] = 1U;
+					}
+				}
+				pos += 3U + (uint32_t)l;
+			}
+		}
+		uint16_t mux_txn = qmux_nas_txn_alloc(nas_st, nas_sub, (uint8_t)slot, (uint8_t)qmux_ch,
+		    cid, txn, msg_id, nas_is_bind);
+		bb_wr16(modem_sdu + 1U, mux_txn);
+		nas_st->nas_pool[nas_sub].used_on_modem = 1U;
+		nas_st->nas_pool[nas_sub].release_pending = 0U;
+		r.local_port = HAKIOS_BB_NAS_POOL_PORT(nas_sub);
 	}
 	if (has_dms_op) {
 		q->last_dms_op_mode = dms_op_val;
@@ -2857,6 +3328,194 @@ hakios_bb_qmux_from_modem(struct hakios_bb_qmux *q,
 		q->dropped++;
 		return r;
 	}
+
+	/*
+	 * Fix-A + Fix-B (#532): Shared NAS QRTR pool port ingress (0x41BE=sub 0, 0x41BF=sub 1).
+	 * - RESP: demuxes via nas_txn[] back to exact originating (ch, cid, host_txn),
+	 *         completes BindSubscription (0x0045) state, and patches NAS 0x0073 Voice bit.
+	 * - IND:  caches registered LTE/NR5G sys_mode, patches NAS 0x0074 Voice bit in-place,
+	 *         delivers first client in host_buf0 and sets evt_nas_fanout_sub for fan-out.
+	 */
+	if (slot >= HAKIOS_BB_NAS_POOL_SLOT_BASE) {
+		uint8_t nas_sub = (uint8_t)(slot - HAKIOS_BB_NAS_POOL_SLOT_BASE);
+		if (nas_sub >= HAKIOS_BB_NAS_POOL_SUBS ||
+		    sdu_len < HAKIOS_BB_QMI_SDU_HDR_LEN ||
+		    HAKIOS_BB_QMI_SDU_HDR_LEN + (uint32_t)bb_rd16(sdu + 5U) > sdu_len ||
+		    HAKIOS_BB_QMUX_HDR_LEN + sdu_len > host_room ||
+		    HAKIOS_BB_QMUX_HDR_LEN + sdu_len > 0xFFFFU) {
+			q->dropped++;
+			return r;
+		}
+		const struct hakios_bb_qmi_server *nsrv = qmux_server_find(q, HAKIOS_BB_SVC_NAS);
+		if (nsrv == NULL || nsrv->node != src_node) {
+			q->dropped++;
+			return r;
+		}
+		struct qmux_wds_state *nst = qmux_wds_state_of(q, false, false);
+		if (nst == NULL) {
+			q->dropped++;
+			return r;
+		}
+		struct qmux_nas_pool_port *pool = &nst->nas_pool[nas_sub];
+		uint8_t sdu_flags = sdu[0];
+		uint16_t sdu_txn = bb_rd16(sdu + 1U);
+		uint16_t sdu_msg = bb_rd16(sdu + 3U);
+		uint16_t sdu_tlen = bb_rd16(sdu + 5U);
+		const uint8_t *sdu_tlvs = sdu + HAKIOS_BB_QMI_SDU_HDR_LEN;
+		bool tlvs_ok = qmi_tlv_stream_valid(sdu_tlvs, sdu_tlen);
+
+		if (tlvs_ok) {
+			qmux_nas_cache_sys_mode(pool, sdu_flags, sdu_msg, sdu_tlvs, sdu_tlen);
+		}
+
+		if (sdu_flags == HAKIOS_BB_QMI_FLAG_RESP) {
+			struct qmux_nas_txn_entry ent;
+			if (!qmux_nas_txn_take(nst, nas_sub, sdu_txn, &ent) ||
+			    ent.slot >= HAKIOS_BB_NAS_POOL_SLOT_BASE) {
+				q->dropped++;
+				return r;
+			}
+			const struct hakios_bb_qmi_client *hc = &q->clients[ent.slot];
+			if (hc->used == 0U || hc->service != HAKIOS_BB_SVC_NAS ||
+			    hc->channel != ent.channel || hc->cid != ent.cid) {
+				q->dropped++;
+				return r;
+			}
+
+			qmux_write_hdr(host_buf0, sdu_len, HAKIOS_BB_SVC_NAS, ent.cid);
+			memcpy(host_buf0 + HAKIOS_BB_QMUX_HDR_LEN, sdu, sdu_len);
+			bb_wr16(host_buf0 + HAKIOS_BB_QMUX_HDR_LEN + 1U, ent.host_txn);
+
+			r.action = HAKIOS_BB_ACT_TO_HOST;
+			r.channel = ent.channel;
+			r.service = HAKIOS_BB_SVC_NAS;
+			r.cid = ent.cid;
+			r.host_count = 1U;
+			r.host_len[0] = HAKIOS_BB_QMUX_HDR_LEN + sdu_len;
+			r.host_ch[0] = ent.channel;
+
+			q->svc_rx[HAKIOS_BB_BKT_NAS]++;
+			if (sdu_msg == QMUX_NAS_MSG_SERVING) {
+				q->nas_0024_rx++;
+			} else if (sdu_msg == QMUX_NAS_MSG_SYS_INFO || sdu_msg == QMUX_NAS_MSG_SYS_IND) {
+				q->nas_004d_rx++;
+			}
+
+			if (tlvs_ok) {
+				uint16_t rvl = 0U;
+				const uint8_t *rv = qmi_tlv_find(sdu_tlvs, sdu_tlen, 0x02U, &rvl);
+				if (rv != NULL && rvl >= 4U) {
+					uint16_t res = bb_rd16(rv);
+					uint16_t err = bb_rd16(rv + 2U);
+					if (ent.is_bind != 0U) {
+						if (res == 0U) {
+							pool->bound_state = QMUX_NAS_BOUND;
+						} else if (pool->bound_state != QMUX_NAS_BOUND) {
+							pool->bound_state = QMUX_NAS_UNBOUND;
+						}
+					}
+					bool synth_ok = false;
+					if (sdu_msg == QMUX_NAS_MSG_GET_IMSP) {
+						if (res == 0U) {
+							uint8_t psm = 0U, pmask = 0U;
+							if (qmux_nas_patch_ims_pref_tlv(pool,
+							    host_buf0 + HAKIOS_BB_QMUX_HDR_LEN + HAKIOS_BB_QMI_SDU_HDR_LEN,
+							    sdu_tlen, 0x10U, &psm, &pmask)) {
+								q->nas_ims_voice_patched++;
+								r.evt_ms_kind = HAKIOS_BB_MS_NAS_IMS_PREF;
+								r.evt_msg_id = sdu_msg;
+								r.evt_ms_a = psm;
+								r.evt_ms_b = pmask;
+							}
+						} else if (err == 0x0003U &&
+						    (pool->last_sys_mode == QMUX_NAS_SYS_MODE_LTE ||
+						     pool->last_sys_mode == QMUX_NAS_SYS_MODE_NR5G)) {
+							uint8_t pref9[9];
+							uint8_t extra[16];
+							memset(pref9, 0, sizeof(pref9));
+							pref9[0] = pool->last_sys_mode;
+							pref9[1] = 0x03U; /* Voice | Sms */
+							uint32_t elen = qmi_tlv_put(extra, (uint32_t)sizeof(extra),
+							    0x10U, pref9, 9U);
+							uint32_t l0 = qmux_build_sdu_frame(HAKIOS_BB_QMI_FLAG_RESP,
+							    ent.host_txn, sdu_msg, HAKIOS_BB_SVC_NAS, ent.cid,
+							    HAKIOS_BB_QMI_ERR_NONE, extra, elen, host_buf0, host_room);
+							if (l0 > 0U) {
+								r.host_len[0] = l0;
+								synth_ok = true;
+								q->nas_ims_voice_patched++;
+								r.evt_ms_kind = HAKIOS_BB_MS_NAS_IMS_PREF;
+								r.evt_msg_id = sdu_msg;
+								r.evt_ms_a = pool->last_sys_mode;
+								r.evt_ms_b = 0x83U; /* bit7=synthesized from 0x0003 */
+							}
+						}
+					}
+					if (res != 0U && !synth_ok) {
+						q->svc_err[HAKIOS_BB_BKT_NAS]++;
+						r.evt_has_err = 1U;
+						r.evt_msg_id = sdu_msg;
+						r.evt_qmi_err = (err != 0U) ? err : res;
+					}
+				}
+			}
+			return r;
+		}
+
+		if (sdu_flags == HAKIOS_BB_QMI_FLAG_IND) {
+			int first_slot = -1;
+			for (uint32_t i = 0U; i < HAKIOS_BB_NAS_POOL_SLOT_BASE; i++) {
+				const struct hakios_bb_qmi_client *hc = &q->clients[i];
+				if (hc->used != 0U && hc->service == HAKIOS_BB_SVC_NAS &&
+				    hc->channel < HAKIOS_BB_QMUX_CHANNELS &&
+				    nst->nas_cli[i].sub == nas_sub) {
+					first_slot = (int)i;
+					break;
+				}
+			}
+			if (first_slot < 0) {
+				q->dropped++;
+				return r;
+			}
+			const struct hakios_bb_qmi_client *fc = &q->clients[(uint32_t)first_slot];
+			qmux_write_hdr(host_buf0, sdu_len, HAKIOS_BB_SVC_NAS, fc->cid);
+			memcpy(host_buf0 + HAKIOS_BB_QMUX_HDR_LEN, sdu, sdu_len);
+
+			if (tlvs_ok && sdu_msg == QMUX_NAS_MSG_IMSP_IND) {
+				uint8_t psm = 0U, pmask = 0U;
+				if (qmux_nas_patch_ims_pref_tlv(pool,
+				    host_buf0 + HAKIOS_BB_QMUX_HDR_LEN + HAKIOS_BB_QMI_SDU_HDR_LEN,
+				    sdu_tlen, 0x01U, &psm, &pmask)) {
+					q->nas_ims_voice_patched++;
+					r.evt_ms_kind = HAKIOS_BB_MS_NAS_IMS_PREF;
+					r.evt_msg_id = sdu_msg;
+					r.evt_ms_a = psm;
+					r.evt_ms_b = pmask;
+				}
+			}
+
+			r.action = HAKIOS_BB_ACT_TO_HOST;
+			r.channel = fc->channel;
+			r.service = HAKIOS_BB_SVC_NAS;
+			r.cid = fc->cid;
+			r.host_count = 1U;
+			r.host_len[0] = HAKIOS_BB_QMUX_HDR_LEN + sdu_len;
+			r.host_ch[0] = fc->channel;
+			r.evt_nas_fanout_sub = (uint8_t)(nas_sub + 1U);
+
+			q->svc_rx[HAKIOS_BB_BKT_NAS]++;
+			if (sdu_msg == QMUX_NAS_MSG_SERVING) {
+				q->nas_0024_rx++;
+			} else if (sdu_msg == QMUX_NAS_MSG_SYS_INFO || sdu_msg == QMUX_NAS_MSG_SYS_IND) {
+				q->nas_004d_rx++;
+			}
+			return r;
+		}
+
+		q->dropped++;
+		return r;
+	}
+
 	const struct hakios_bb_qmi_client *c = &q->clients[slot];
 	if (c->used == 0U || c->local_only != 0U ||
 	    sdu_len < HAKIOS_BB_QMI_SDU_HDR_LEN ||

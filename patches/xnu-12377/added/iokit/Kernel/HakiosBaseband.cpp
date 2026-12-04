@@ -425,6 +425,7 @@ struct hakios_bb_runtime {
 	uint32_t                      log_wms_err;
 	uint32_t                      log_qmi_ms;
 	uint32_t                      log_ims_wms_ms;
+	uint32_t                      log_nas_ims_pref;
 	uint32_t                      log_drop;
 	uint32_t                      log_dad_5561;
 	uint32_t                      log_bb_reset;
@@ -862,7 +863,13 @@ bb_log_qmux_event(const struct hakios_bb_qmux_result &r)
 			    (unsigned)r.service, (unsigned)r.evt_msg_id, (unsigned)r.evt_qmi_err);
 		}
 	}
-	if (r.evt_ms_kind == (uint8_t)HAKIOS_BB_MS_NAS_IMS_CTL ||
+	if (r.evt_ms_kind == (uint8_t)HAKIOS_BB_MS_NAS_IMS_PREF) {
+		if (__atomic_fetch_add(&g_bb->log_nas_ims_pref, 1U, __ATOMIC_RELAXED) < 16U) {
+			IOLog("HakiosBaseband: nas-ims-pref msg=0x%04x sys=0x%02x mask=0x%02x synth=%u\n",
+			    (unsigned)r.evt_msg_id, (unsigned)r.evt_ms_a,
+			    (unsigned)(r.evt_ms_b & 0x7FU), (unsigned)((r.evt_ms_b >> 7) & 1U));
+		}
+	} else if (r.evt_ms_kind == (uint8_t)HAKIOS_BB_MS_NAS_IMS_CTL ||
 	    r.evt_ms_kind == (uint8_t)HAKIOS_BB_MS_WMS_RAW_SEND) {
 		if (__atomic_fetch_add(&g_bb->log_ims_wms_ms, 1U, __ATOMIC_RELAXED) < 16U) {
 			if (r.evt_ms_kind == (uint8_t)HAKIOS_BB_MS_NAS_IMS_CTL) {
@@ -2373,7 +2380,7 @@ bb_format_qmi_stats(char *out, size_t cap)
 		    "uim=0/0/0 wda=0/0/0 pdc=0/0/0 dsd=0/0/0 bsp=0/0/0 vin=0/0/0 oth=0/0/0) "
 		    "ms(act=0 id=0x0/0x0 b001=0 b00c=0 a000=0 u20=0/0 u6e=0 "
 		    "wda20=0/0 wdsa2=0/0 wds20=0/0 wds2d=0/0 nas24=0 nas4d=0 dms2d=0 app=0/0 dad5561=0) "
-		    "ims(1007=0,a1=0,e4=0) wms20=0");
+		    "ims(1007=0,a1=0,e4=0) wms20=0 nasmux(bind=0,e03=0,v=0)");
 		return (n < 0) ? 0U : (((size_t)n >= cap) ? (cap - 1U) : (size_t)n);
 	}
 	uint32_t tx[HAKIOS_BB_BKT_COUNT];
@@ -2381,7 +2388,7 @@ bb_format_qmi_stats(char *out, size_t cap)
 	uint32_t er[HAKIOS_BB_BKT_COUNT];
 	uint32_t act, id_c, id_m, b001, b00c, a000, u20_1, u20_2, u6e;
 	uint32_t wda20_ok, wda20_er, wdsa2_ok, wdsa2_er, wds20_ok, wds20_er, wds2d_ok, wds2d_er;
-	uint32_t nas24, nas4d, nas1007, nasa1, nase4, wms20, dms2d, dad5561;
+	uint32_t nas24, nas4d, nas1007, nasa1, nase4, nas_bc, nas_e03, nas_vp, wms20, dms2d, dad5561;
 
 	IOLockLock(g_bb->lock);
 	memcpy(tx, g_bb->qmux.svc_tx, sizeof(tx));
@@ -2409,6 +2416,9 @@ bb_format_qmi_stats(char *out, size_t cap)
 	nas1007 = g_bb->qmux.nas_1007_tx;
 	nasa1 = g_bb->qmux.nas_00a1_tx;
 	nase4 = g_bb->qmux.nas_00e4_ind;
+	nas_bc = g_bb->qmux.nas_mux_bind_cached;
+	nas_e03 = g_bb->qmux.nas_0003_empty_ok;
+	nas_vp = g_bb->qmux.nas_ims_voice_patched;
 	wms20 = g_bb->qmux.wms_0020_tx;
 	dms2d = g_bb->qmux.dms_002d_tx;
 	dad5561 = g_bb->qmux.wds_5561_tx;
@@ -2422,7 +2432,7 @@ bb_format_qmi_stats(char *out, size_t cap)
 	    "uim=%u/%u/%u wda=%u/%u/%u pdc=%u/%u/%u dsd=%u/%u/%u bsp=%u/%u/%u vin=%u/%u/%u oth=%u/%u/%u) "
 	    "ms(act=%u id=0x%x/0x%x b001=%u b00c=%u a000=%u u20=%u/%u u6e=%u "
 	    "wda20=%u/%u wdsa2=%u/%u wds20=%u/%u wds2d=%u/%u nas24=%u nas4d=%u dms2d=%u app=%u/%u dad5561=%u) "
-	    "ims(1007=%u,a1=%u,e4=%u) wms20=%u",
+	    "ims(1007=%u,a1=%u,e4=%u) wms20=%u nasmux(bind=%u,e03=%u,v=%u)",
 	    tx[HAKIOS_BB_BKT_WDS], rx[HAKIOS_BB_BKT_WDS], er[HAKIOS_BB_BKT_WDS],
 	    tx[HAKIOS_BB_BKT_DMS], rx[HAKIOS_BB_BKT_DMS], er[HAKIOS_BB_BKT_DMS],
 	    tx[HAKIOS_BB_BKT_NAS], rx[HAKIOS_BB_BKT_NAS], er[HAKIOS_BB_BKT_NAS],
@@ -2439,7 +2449,7 @@ bb_format_qmi_stats(char *out, size_t cap)
 	    act, id_c, id_m, b001, b00c, a000, u20_1, u20_2, u6e,
 	    wda20_ok, wda20_er, wdsa2_ok, wdsa2_er, wds20_ok, wds20_er, wds2d_ok, wds2d_er,
 	    nas24, nas4d, dms2d, app_uc, app_calls, dad5561,
-	    nas1007, nasa1, nase4, wms20);
+	    nas1007, nasa1, nase4, wms20, nas_bc, nas_e03, nas_vp);
 	if (n < 0) {
 		out[0] = '\0';
 		return 0U;
@@ -2658,6 +2668,8 @@ hakios_bb_bridge_qrtr_rx(uint32_t dst_port, uint32_t src_node, uint32_t /*src_po
 	uint32_t dad_lens[HAKIOS_BB_DAD_IND_MAX_FRAMES];
 	uint8_t dad_chs[HAKIOS_BB_DAD_IND_MAX_FRAMES];
 	uint32_t ndad = 0U;
+	struct hakios_bb_nas_target nas_tgts[HAKIOS_BB_NAS_FANOUT_MAX];
+	uint32_t nnas = 0U;
 
 	IOLockLock(g_bb->lock);
 	struct hakios_bb_qmux_result r = hakios_bb_qmux_from_modem(&g_bb->qmux,
@@ -2679,12 +2691,18 @@ hakios_bb_bridge_qrtr_rx(uint32_t dst_port, uint32_t src_node, uint32_t /*src_po
 				    HAKIOS_BB_WDS_DAD_COMPLETE_IND, 0U);
 			}
 		}
+		if (r.evt_nas_fanout_sub != 0U && r.host_count > 0U &&
+		    r.host_len[0] >= HAKIOS_BB_QMUX_HDR_LEN && r.host_len[0] <= HAKIOS_BB_FRAME_MAX) {
+			nnas = hakios_bb_qmux_nas_ind_targets(&g_bb->qmux,
+			    (uint8_t)(r.evt_nas_fanout_sub - 1U), r.host_ch[0], r.cid,
+			    nas_tgts, HAKIOS_BB_NAS_FANOUT_MAX);
+		}
 	}
 	IOLockUnlock(g_bb->lock);
 
-	uint8_t *hbufs[2U + HAKIOS_BB_DAD_IND_MAX_FRAMES];
-	uint32_t hlens[2U + HAKIOS_BB_DAD_IND_MAX_FRAMES];
-	uint32_t hchs[2U + HAKIOS_BB_DAD_IND_MAX_FRAMES];
+	uint8_t *hbufs[2U + HAKIOS_BB_DAD_IND_MAX_FRAMES + HAKIOS_BB_NAS_FANOUT_MAX];
+	uint32_t hlens[2U + HAKIOS_BB_DAD_IND_MAX_FRAMES + HAKIOS_BB_NAS_FANOUT_MAX];
+	uint32_t hchs[2U + HAKIOS_BB_DAD_IND_MAX_FRAMES + HAKIOS_BB_NAS_FANOUT_MAX];
 	uint32_t nhost = 0U;
 
 	if (r.action == HAKIOS_BB_ACT_TO_HOST) {
@@ -2708,6 +2726,20 @@ hakios_bb_bridge_qrtr_rx(uint32_t dst_port, uint32_t src_node, uint32_t /*src_po
 				hbufs[nhost] = static_cast<uint8_t *>(IOMallocData(hlens[nhost]));
 				if (hbufs[nhost] != nullptr) {
 					memcpy(hbufs[nhost], dad_bufs[i], hlens[nhost]);
+				}
+				nhost++;
+			}
+		}
+		for (uint32_t i = 0U; i < nnas && i < HAKIOS_BB_NAS_FANOUT_MAX; i++) {
+			if (nas_tgts[i].channel < HAKIOS_BB_QMUX_CHANNELS &&
+			    r.host_len[0] >= HAKIOS_BB_QMUX_HDR_LEN &&
+			    r.host_len[0] <= HAKIOS_BB_FRAME_MAX) {
+				hchs[nhost] = bb_qmux_to_ch(nas_tgts[i].channel);
+				hlens[nhost] = r.host_len[0];
+				hbufs[nhost] = static_cast<uint8_t *>(IOMallocData(hlens[nhost]));
+				if (hbufs[nhost] != nullptr) {
+					memcpy(hbufs[nhost], stage->host[0], hlens[nhost]);
+					hbufs[nhost][5] = nas_tgts[i].cid;
 				}
 				nhost++;
 			}
@@ -2943,6 +2975,7 @@ hakios_bb_bridge_ssr_notify(void)
 	__atomic_store_n(&g_bb->log_wms_err, 0U, __ATOMIC_RELAXED);
 	__atomic_store_n(&g_bb->log_qmi_ms, 0U, __ATOMIC_RELAXED);
 	__atomic_store_n(&g_bb->log_ims_wms_ms, 0U, __ATOMIC_RELAXED);
+	__atomic_store_n(&g_bb->log_nas_ims_pref, 0U, __ATOMIC_RELAXED);
 	__atomic_store_n(&g_bb->log_drop, 0U, __ATOMIC_RELAXED);
 	__atomic_store_n(&g_bb->log_dad_5561, 0U, __ATOMIC_RELAXED);
 	__atomic_store_n(&g_bb->log_bb_reset, 0U, __ATOMIC_RELAXED);
@@ -3194,7 +3227,7 @@ SYSCTL_PROC(_hw, OID_AUTO, nx789j_bb_stats,
 static int
 sysctl_nx789j_bb_qmi_stats SYSCTL_HANDLER_ARGS
 {
-	char out[640];
+	char out[768];
 	size_t len = bb_format_qmi_stats(out, sizeof(out));
 
 	(void)oidp;

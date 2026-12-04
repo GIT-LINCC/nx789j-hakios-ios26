@@ -280,6 +280,12 @@ uint32_t hakios_bb_sahara_rx(struct hakios_bb_sahara_state *st, const uint8_t *i
 #define HAKIOS_BB_QRTR_PORT_BASE        0x4100U
 #define HAKIOS_BB_FRAME_MAX             4096U
 
+/* Shared QRTR port pool for QMI NAS (svc 0x03): multiplexes all host NAS CIDs onto 2 MPSS ports */
+#define HAKIOS_BB_NAS_POOL_SUBS         2U
+#define HAKIOS_BB_NAS_POOL_SLOT_BASE    (HAKIOS_BB_MAX_CLIENTS - HAKIOS_BB_NAS_POOL_SUBS)
+#define HAKIOS_BB_NAS_POOL_PORT(sub)    (HAKIOS_BB_QRTR_PORT_BASE + HAKIOS_BB_NAS_POOL_SLOT_BASE + (uint32_t)(sub))
+#define HAKIOS_BB_NAS_FANOUT_MAX        32U
+
 #define HAKIOS_BB_SIM_SLOTS             2U
 #define HAKIOS_BB_ICCID_BCD_LEN         10U
 #define HAKIOS_BB_IMSI_BCD_LEN          8U
@@ -311,6 +317,7 @@ enum hakios_bb_ms_event {
 	HAKIOS_BB_MS_DMS_SET_OP_MODE,
 	HAKIOS_BB_MS_NAS_IMS_CTL,    /* NAS 0x1007 UAC / NAS 0x00A1 -> 0x00E4 CallState */
 	HAKIOS_BB_MS_WMS_RAW_SEND,   /* WMS 0x0020 RawSend (TLV 0x13 SMS-on-IMS flag only, zero PII) */
+	HAKIOS_BB_MS_NAS_IMS_PREF,   /* NAS 0x0074/0x0073 Voice bit restored or 0x0003 synthesized */
 };
 
 /* Default SM8750 embedded IPA endpoint parameters (runtime configurable) */
@@ -411,6 +418,9 @@ struct hakios_bb_qmux {
 	uint32_t nas_1007_tx;
 	uint32_t nas_00a1_tx;
 	uint32_t nas_00e4_ind;
+	uint32_t nas_mux_bind_cached;
+	uint32_t nas_0003_empty_ok;
+	uint32_t nas_ims_voice_patched;
 	uint32_t wms_0020_tx;
 	uint32_t dms_002d_tx;
 	uint32_t wds_5561_tx;
@@ -446,9 +456,15 @@ struct hakios_bb_qmux_result {
 	uint16_t evt_qmi_err;
 	uint8_t  evt_has_err;
 	uint8_t  evt_local_err; /* 1=bridge-synthesized error, 0=modem-returned error */
+	uint8_t  evt_nas_fanout_sub; /* 0=none, 1=fanout NAS IND to sub=0, 2=fanout to sub=1 */
 	uint8_t  evt_ms_kind;   /* enum hakios_bb_ms_event */
-	uint8_t  evt_ms_a;      /* mux_id / iccid_valid_mask / dms_op_mode / nas_ims_act / wms_tlv13 */
-	uint8_t  evt_ms_b;      /* ip_ver / imsi_valid_mask / cid */
+	uint8_t  evt_ms_a;      /* mux_id / iccid_valid_mask / dms_op_mode / nas_ims_act / wms_tlv13 / sys_mode */
+	uint8_t  evt_ms_b;      /* ip_ver / imsi_valid_mask / cid / ims_pref_mask */
+};
+
+struct hakios_bb_nas_target {
+	uint8_t channel;
+	uint8_t cid;
 };
 
 bool     hakios_bb_is_local_service(uint32_t service);
@@ -522,6 +538,9 @@ uint32_t hakios_bb_qmux_replay_ipv6_dad(struct hakios_bb_qmux *q,
     uint8_t channel, uint8_t cid,
     uint8_t (*out_bufs)[HAKIOS_BB_DAD_IND_FRAME_CAP], uint32_t *out_lens,
     uint8_t *out_chs, uint32_t max_out);
+uint32_t hakios_bb_qmux_nas_ind_targets(const struct hakios_bb_qmux *q,
+    uint8_t sub, uint8_t skip_channel, uint8_t skip_cid,
+    struct hakios_bb_nas_target *out, uint32_t max_out);
 
 /* ---- Kernel IOKit bridge entry points (implemented in iokit/Kernel/HakiosBaseband.cpp) ---- */
 
