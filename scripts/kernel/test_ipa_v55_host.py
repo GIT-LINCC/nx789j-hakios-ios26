@@ -1232,12 +1232,15 @@ test_full_lifecycle_and_data_plane(void)
 		    rd_le16(e->qmi_tx[prev_cnt].body + 3u) == 0u && rd_le16(e->qmi_tx[prev_cnt].body + 5u) == 0u);
 	}
 	/* Verify WAN endpoint registers (EP 2 TX & EP 24 RX) & WAN CH QoS/SCRATCH_3 */
+	assert(e->ipa_regs[HAKIOS_IPA_REG_ENDP_INIT_CFG(2) >> 2] == ((1u << 1) | (1u << 3)));
+	assert(e->ipa_regs[HAKIOS_IPA_REG_ENDP_INIT_HDR(2) >> 2] == (8u | (1u << 6) | (1u << 19) | (2u << 20)));
 	assert(e->ipa_regs[HAKIOS_IPA_REG_ENDP_INIT_HDR_EXT(2) >> 2] == ((1u << 0) | (1u << 1) | (1u << 3)));
 	assert(e->ipa_regs[HAKIOS_IPA_REG_ENDP_STATUS(2) >> 2] == (1u | (22u << 1)));
 	assert(e->ipa_regs[HAKIOS_IPA_REG_ENDP_INIT_CFG(24) >> 2] == (1u << 1));
 	assert(e->ipa_regs[HAKIOS_IPA_REG_ENDP_INIT_HDR(24) >> 2] == (8u | (1u << 6) | (1u << 7) | (1u << 19) | (2u << 20)));
 	assert(e->ipa_regs[HAKIOS_IPA_REG_ENDP_INIT_HDR_EXT(24) >> 2] == ((1u << 0) | (1u << 1) | (1u << 3) | (2u << 10)));
-	assert(e->ipa_regs[HAKIOS_IPA_REG_ENDP_INIT_HDR_META(24) >> 2] == 0x00FF0000u);
+	assert(e->ipa_regs[HAKIOS_IPA_REG_ENDP_INIT_HDR_META(24) >> 2] == 0xFF000000u);
+	assert(e->ipa_regs[HAKIOS_IPA_REG_ENDP_INIT_AGGR(24) >> 2] == (1u | (4u << 2) | (6u << 5) | (5u << 12) | (1u << 23)));
 	assert(e->gsi_regs[HAKIOS_GSI_REG_CH_QOS(HAKIOS_IPA_CH_AP_MODEM_TX) >> 2] == (1u | (1u << 10) | (1u << 24)));
 	assert(e->gsi_regs[HAKIOS_GSI_REG_CH_QOS(HAKIOS_IPA_CH_AP_MODEM_RX) >> 2] == (1u | (1u << 10) | (1u << 24)));
 	assert(e->gsi_regs[HAKIOS_GSI_REG_CH_SCRATCH_3(HAKIOS_IPA_CH_AP_MODEM_TX) >> 2] == 0x00005A3Cu);
@@ -1249,9 +1252,15 @@ test_full_lifecycle_and_data_plane(void)
 	assert(e->ipa_regs[HAKIOS_IPA_REG_ENDP_INIT_CFG(2) >> 2] == 0u);
 	assert((e->ipa_regs[HAKIOS_IPA_REG_ENDP_INIT_HDR(24) >> 2] & 0x3Fu) == 4u);
 	assert(e->ipa_regs[HAKIOS_IPA_REG_ENDP_INIT_CFG(24) >> 2] == 0u);
+	/* QMAPv5 with ul_cs=0/dl_cs=0 still has 8B inline csum ext header -> CS_OFFLOAD_EN=INLINE + CS_META_OFF=1 */
+	assert(hakios_ipa_set_qmap_mode(HAKIOS_QMAP_MODE_V5, false, false) == 0);
+	assert((e->ipa_regs[HAKIOS_IPA_REG_ENDP_INIT_HDR(2) >> 2] & 0x3Fu) == 8u);
+	assert(e->ipa_regs[HAKIOS_IPA_REG_ENDP_INIT_CFG(2) >> 2] == ((1u << 1) | (1u << 3)));
+	assert((e->ipa_regs[HAKIOS_IPA_REG_ENDP_INIT_HDR(24) >> 2] & 0x3Fu) == 8u);
+	assert(e->ipa_regs[HAKIOS_IPA_REG_ENDP_INIT_CFG(24) >> 2] == (1u << 1));
 	assert(hakios_ipa_set_qmap_mode(HAKIOS_QMAP_MODE_V5, true, true) == 0);
 	assert((e->ipa_regs[HAKIOS_IPA_REG_ENDP_INIT_HDR(2) >> 2] & 0x3Fu) == 8u);
-	assert(e->ipa_regs[HAKIOS_IPA_REG_ENDP_INIT_CFG(2) >> 2] == (1u << 1));
+	assert(e->ipa_regs[HAKIOS_IPA_REG_ENDP_INIT_CFG(2) >> 2] == ((1u << 1) | (1u << 3)));
 	assert((e->ipa_regs[HAKIOS_IPA_REG_ENDP_INIT_HDR(24) >> 2] & 0x3Fu) == 8u);
 	assert(e->ipa_regs[HAKIOS_IPA_REG_ENDP_INIT_CFG(24) >> 2] == (1u << 1));
 	printf("  [PASS] Suite D: QMI IPA (svc=49) handshake (no SMP2P gate), 0x17/rt_hi=10/0x23/0x24, 0x23/24/27 ack & live QMAP reconf\n");

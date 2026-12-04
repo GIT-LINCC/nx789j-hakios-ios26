@@ -82,6 +82,7 @@ int hakios_bb_channel_find_by_name(const char *protocol);
 
 #define HAKIOS_BB_MAV25_CHIP_ID         0x001F30E1U
 #define HAKIOS_BB_MAV25_PSEUDO_SERIAL   0x5A17C0DEU
+#define HAKIOS_BB_MAV25_PSEUDO_SERIAL64 0x5A17C0DE20260025ULL
 #define HAKIOS_BB_MAV25_CHIP_REV        0x00000001U
 
 /* ---- AppleBaseband control user-client state (selectors 0..50) ---- */
@@ -269,6 +270,7 @@ uint32_t hakios_bb_sahara_rx(struct hakios_bb_sahara_state *st, const uint8_t *i
 #define HAKIOS_BB_QMI_ERR_MISSING_ARG   0x0011U
 #define HAKIOS_BB_QMI_ERR_BAD_SVC       0x001FU
 #define HAKIOS_BB_QMI_ERR_NOT_SUPPORTED 0x005EU
+#define HAKIOS_BB_QMI_ERR_VINYL_NOCAPABLE_UICC 0x0204U
 
 /* Capacity & QRTR port range (non-overlapping with M1/M2 ports 0x4001..0x4015) */
 #define HAKIOS_BB_QMUX_CHANNELS         2U
@@ -278,8 +280,36 @@ uint32_t hakios_bb_sahara_rx(struct hakios_bb_sahara_state *st, const uint8_t *i
 #define HAKIOS_BB_QRTR_PORT_BASE        0x4100U
 #define HAKIOS_BB_FRAME_MAX             4096U
 
+#define HAKIOS_BB_SIM_SLOTS             2U
 #define HAKIOS_BB_ICCID_BCD_LEN         10U
 #define HAKIOS_BB_IMSI_BCD_LEN          8U
+
+/* Privacy-safe 13-bucket per-service QMI counters (numeric IDs only) */
+enum hakios_bb_qmi_bucket {
+	HAKIOS_BB_BKT_WDS = 0,
+	HAKIOS_BB_BKT_DMS,
+	HAKIOS_BB_BKT_NAS,
+	HAKIOS_BB_BKT_QOS,
+	HAKIOS_BB_BKT_WMS,
+	HAKIOS_BB_BKT_VOICE,
+	HAKIOS_BB_BKT_UIM,
+	HAKIOS_BB_BKT_WDA,
+	HAKIOS_BB_BKT_PDC,
+	HAKIOS_BB_BKT_DSD,
+	HAKIOS_BB_BKT_BSP,
+	HAKIOS_BB_BKT_VINYL,
+	HAKIOS_BB_BKT_OTHER,
+	HAKIOS_BB_BKT_COUNT
+};
+
+/* Privacy-safe numeric milestone event tags for rate-limited IOLog outside lock */
+enum hakios_bb_ms_event {
+	HAKIOS_BB_MS_NONE = 0,
+	HAKIOS_BB_MS_WDS_BIND_MUX,
+	HAKIOS_BB_MS_WDS_START_NET,
+	HAKIOS_BB_MS_BSP_ACT_IND,
+	HAKIOS_BB_MS_DMS_SET_OP_MODE,
+};
 
 /* Default SM8750 embedded IPA endpoint parameters (runtime configurable) */
 #define HAKIOS_BB_IPA_EP_EMBEDDED       4U
@@ -317,19 +347,20 @@ struct hakios_bb_qmux {
 	/* Policy switches */
 	uint8_t  wds_translate_00c7;  /* 1 = rewrite WDS 0x00c7 -> 0x0028 + strip TLVs; 0 = NOT_SUPPORTED */
 
-	/* Cached BSP 0xb00c ActivationRegister subscriber & reading-order BCD identity (never logged) */
+	/* Cached BSP 0xb00c ActivationRegister subscriber & dual-slot reading-order BCD identity (never logged) */
 	uint8_t  act_registered;
 	uint8_t  act_channel;
 	uint8_t  act_cid;
-	uint8_t  iccid_valid;
-	uint8_t  imsi_valid;
-	uint8_t  iccid_bcd[HAKIOS_BB_ICCID_BCD_LEN];
-	uint8_t  imsi_bcd[HAKIOS_BB_IMSI_BCD_LEN];
+	uint8_t  iccid_valid_mask; /* bit0=Slot1, bit1=Slot2 */
+	uint8_t  imsi_valid_mask;  /* bit0=Slot1, bit1=Slot2 */
+	uint8_t  iccid_bcd[HAKIOS_BB_SIM_SLOTS][HAKIOS_BB_ICCID_BCD_LEN];
+	uint8_t  imsi_bcd[HAKIOS_BB_SIM_SLOTS][HAKIOS_BB_IMSI_BCD_LEN];
 
-	/* Track pending UIM ReadTransparent (0x0020) requests to cache EF_ICCID / EF_IMSI passively */
+	/* Track pending UIM ReadTransparent (0x0020) requests to cache EF_ICCID / EF_IMSI passively per slot */
 	uint16_t uim_pending_txn[8];
 	uint16_t uim_pending_ef[8];
 	uint8_t  uim_pending_cid[8];
+	uint8_t  uim_pending_slot[8]; /* 0=Slot1, 1=Slot2 */
 	uint8_t  uim_pending_head;
 
 	/* Track last UIM 0x006e MapProvisioningSessionToSlot request & optional M2 provisioning hook */
@@ -349,6 +380,28 @@ struct hakios_bb_qmux {
 	uint32_t bsp_files_acked;
 	uint32_t uim_006e_mapped;
 	uint32_t dropped;
+
+	/* Per-service 13-bucket QMI counters (privacy-safe numeric IDs only) */
+	uint32_t svc_tx[HAKIOS_BB_BKT_COUNT];
+	uint32_t svc_rx[HAKIOS_BB_BKT_COUNT];
+	uint32_t svc_err[HAKIOS_BB_BKT_COUNT];
+
+	/* Privacy-safe milestone counters */
+	uint32_t bsp_b001;
+	uint32_t bsp_b00c_ind;
+	uint32_t uim_0020_s1;
+	uint32_t uim_0020_s2;
+	uint32_t wda_0020_ok;
+	uint32_t wda_0020_err;
+	uint32_t wds_00a2_ok;
+	uint32_t wds_00a2_err;
+	uint32_t wds_0020_ok;
+	uint32_t wds_0020_err;
+	uint32_t wds_002d_ok;
+	uint32_t wds_002d_err;
+	uint32_t nas_0024_rx;
+	uint32_t nas_004d_rx;
+	uint32_t dms_002d_tx;
 };
 
 enum hakios_bb_qmux_action {
@@ -372,12 +425,22 @@ struct hakios_bb_qmux_result {
 	uint8_t  uim_prov_fired;
 	uint8_t  uim_prov_slot;
 	uint8_t  uim_prov_session;
+	/* Privacy-safe numeric event telemetry for rate-limited IOLog outside lock */
+	uint16_t evt_msg_id;
+	uint16_t evt_qmi_err;
+	uint8_t  evt_has_err;
+	uint8_t  evt_ms_kind;   /* enum hakios_bb_ms_event */
+	uint8_t  evt_ms_a;      /* mux_id / iccid_valid_mask / dms_op_mode */
+	uint8_t  evt_ms_b;      /* ip_ver / imsi_valid_mask */
 };
 
 bool     hakios_bb_is_local_service(uint32_t service);
+uint32_t hakios_bb_qmux_svc_bucket(uint8_t service);
 void     hakios_bb_qmux_init(struct hakios_bb_qmux *q);
 void     hakios_bb_qmux_set_ipa_ep(struct hakios_bb_qmux *q, uint32_t ep_type, uint32_t iface_id);
 void     hakios_bb_qmux_set_sim_identity(struct hakios_bb_qmux *q,
+    const uint8_t *iccid_bcd10, const uint8_t *imsi_bcd8);
+void     hakios_bb_qmux_set_sim_identity_slot(struct hakios_bb_qmux *q, uint8_t sim_slot,
     const uint8_t *iccid_bcd10, const uint8_t *imsi_bcd8);
 void     hakios_bb_qmux_set_uim_prov_cb(struct hakios_bb_qmux *q,
     hakios_bb_uim_prov_cb_fn cb, void *ctx);

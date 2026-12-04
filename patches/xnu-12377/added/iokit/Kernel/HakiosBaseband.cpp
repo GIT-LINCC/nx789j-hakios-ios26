@@ -326,6 +326,10 @@ struct hakios_bb_runtime {
 	uint32_t                      stat_qmux1_rx;
 	uint32_t                      stat_qmux2_tx;
 	uint32_t                      stat_qmux2_rx;
+	uint32_t                      stat_appender_uc;
+	uint32_t                      stat_appender_calls;
+	uint32_t                      log_qmi_err;
+	uint32_t                      log_qmi_ms;
 
 	/* Owned service pointers (retained on publish) */
 	AppleBaseband                *svc_bb;
@@ -733,6 +737,41 @@ bb_qmux_peek_hdr(const uint8_t *frame, uint32_t len, uint8_t *out_svc, uint16_t 
 	}
 }
 
+static void
+bb_log_qmux_event(const struct hakios_bb_qmux_result &r)
+{
+	if (g_bb == nullptr) {
+		return;
+	}
+	if (r.evt_has_err != 0U &&
+	    __atomic_fetch_add(&g_bb->log_qmi_err, 1U, __ATOMIC_RELAXED) < 32U) {
+		IOLog("HakiosBaseband: qmi err svc=0x%02x msg=0x%04x err=0x%04x\n",
+		    (unsigned)r.service, (unsigned)r.evt_msg_id, (unsigned)r.evt_qmi_err);
+	}
+	if (r.evt_ms_kind != (uint8_t)HAKIOS_BB_MS_NONE &&
+	    __atomic_fetch_add(&g_bb->log_qmi_ms, 1U, __ATOMIC_RELAXED) < 16U) {
+		switch (r.evt_ms_kind) {
+		case HAKIOS_BB_MS_WDS_BIND_MUX:
+			IOLog("HakiosBaseband: ms wds_a2 mux=%u err=0x%x\n",
+			    (unsigned)r.evt_ms_a, (unsigned)r.evt_qmi_err);
+			break;
+		case HAKIOS_BB_MS_WDS_START_NET:
+			IOLog("HakiosBaseband: ms wds_20 mux=%u ip=%u err=0x%x\n",
+			    (unsigned)r.evt_ms_a, (unsigned)r.evt_ms_b, (unsigned)r.evt_qmi_err);
+			break;
+		case HAKIOS_BB_MS_BSP_ACT_IND:
+			IOLog("HakiosBaseband: ms bsp_b00c id=0x%x/0x%x\n",
+			    (unsigned)r.evt_ms_a, (unsigned)r.evt_ms_b);
+			break;
+		case HAKIOS_BB_MS_DMS_SET_OP_MODE:
+			IOLog("HakiosBaseband: ms dms_op mode=%u\n", (unsigned)r.evt_ms_a);
+			break;
+		default:
+			break;
+		}
+	}
+}
+
 /* ---- Host channel write dispatcher (D2-5: runs unlocked; all IOMallocData outside g_bb->lock) ---- */
 
 static IOReturn
@@ -859,6 +898,7 @@ bb_host_write_dispatch(uint32_t ch_idx, const uint8_t *data, uint32_t len, bb_wr
 				}
 			}
 		}
+		bb_log_qmux_event(r);
 		return kIOReturnSuccess;
 	}
 
@@ -1762,6 +1802,7 @@ AppleIPAppenderUserClient::externalMethod(uint32_t selector, IOExternalMethodArg
 	if (args == nullptr || g_bb == nullptr || g_bb->lock == nullptr) {
 		return kIOReturnBadArgument;
 	}
+	__atomic_fetch_add(&g_bb->stat_appender_calls, 1U, __ATOMIC_RELAXED);
 
 	switch (selector) {
 	case 0U: { /* addFlow(trafficClass, flowId) - struct input */
@@ -1956,7 +1997,11 @@ IOReturn
 AppleIPAppender::newUserClient(task_t task, void *security, UInt32 type,
     OSDictionary *props, IOUserClient **out)
 {
-	return bb_open_client<AppleIPAppenderUserClient>(this, task, security, type, props, out);
+	IOReturn rc = bb_open_client<AppleIPAppenderUserClient>(this, task, security, type, props, out);
+	if (rc == kIOReturnSuccess && g_bb != nullptr) {
+		__atomic_fetch_add(&g_bb->stat_appender_uc, 1U, __ATOMIC_RELAXED);
+	}
+	return rc;
 }
 
 IOReturn
@@ -2123,6 +2168,84 @@ bb_format_stats(char *out, size_t cap)
 	    ready, in_reset, bootstage, servers, clients,
 	    ctl_reqs, local_handled, dropped,
 	    q1_tx, q1_rx, q2_tx, q2_rx);
+	if (n < 0) {
+		out[0] = '\0';
+		return 0U;
+	}
+	return ((size_t)n >= cap) ? (cap - 1U) : (size_t)n;
+}
+
+static size_t
+bb_format_qmi_stats(char *out, size_t cap)
+{
+	if (out == nullptr || cap == 0U) {
+		return 0U;
+	}
+	if (g_bb == nullptr || g_bb->lock == nullptr) {
+		int n = snprintf(out, cap,
+		    "svc(wds=0/0/0 dms=0/0/0 nas=0/0/0 qos=0/0/0 wms=0/0/0 voi=0/0/0 "
+		    "uim=0/0/0 wda=0/0/0 pdc=0/0/0 dsd=0/0/0 bsp=0/0/0 vin=0/0/0 oth=0/0/0) "
+		    "ms(act=0 id=0x0/0x0 b001=0 b00c=0 a000=0 u20=0/0 u6e=0 "
+		    "wda20=0/0 wdsa2=0/0 wds20=0/0 wds2d=0/0 nas24=0 nas4d=0 dms2d=0 app=0/0)");
+		return (n < 0) ? 0U : (((size_t)n >= cap) ? (cap - 1U) : (size_t)n);
+	}
+	uint32_t tx[HAKIOS_BB_BKT_COUNT];
+	uint32_t rx[HAKIOS_BB_BKT_COUNT];
+	uint32_t er[HAKIOS_BB_BKT_COUNT];
+	uint32_t act, id_c, id_m, b001, b00c, a000, u20_1, u20_2, u6e;
+	uint32_t wda20_ok, wda20_er, wdsa2_ok, wdsa2_er, wds20_ok, wds20_er, wds2d_ok, wds2d_er;
+	uint32_t nas24, nas4d, dms2d;
+
+	IOLockLock(g_bb->lock);
+	memcpy(tx, g_bb->qmux.svc_tx, sizeof(tx));
+	memcpy(rx, g_bb->qmux.svc_rx, sizeof(rx));
+	memcpy(er, g_bb->qmux.svc_err, sizeof(er));
+	act = g_bb->qmux.act_registered;
+	id_c = g_bb->qmux.iccid_valid_mask;
+	id_m = g_bb->qmux.imsi_valid_mask;
+	b001 = g_bb->qmux.bsp_b001;
+	b00c = g_bb->qmux.bsp_b00c_ind;
+	a000 = g_bb->qmux.bsp_files_acked;
+	u20_1 = g_bb->qmux.uim_0020_s1;
+	u20_2 = g_bb->qmux.uim_0020_s2;
+	u6e = g_bb->qmux.uim_006e_mapped;
+	wda20_ok = g_bb->qmux.wda_0020_ok;
+	wda20_er = g_bb->qmux.wda_0020_err;
+	wdsa2_ok = g_bb->qmux.wds_00a2_ok;
+	wdsa2_er = g_bb->qmux.wds_00a2_err;
+	wds20_ok = g_bb->qmux.wds_0020_ok;
+	wds20_er = g_bb->qmux.wds_0020_err;
+	wds2d_ok = g_bb->qmux.wds_002d_ok;
+	wds2d_er = g_bb->qmux.wds_002d_err;
+	nas24 = g_bb->qmux.nas_0024_rx;
+	nas4d = g_bb->qmux.nas_004d_rx;
+	dms2d = g_bb->qmux.dms_002d_tx;
+	IOLockUnlock(g_bb->lock);
+
+	uint32_t app_uc = __atomic_load_n(&g_bb->stat_appender_uc, __ATOMIC_RELAXED);
+	uint32_t app_calls = __atomic_load_n(&g_bb->stat_appender_calls, __ATOMIC_RELAXED);
+
+	int n = snprintf(out, cap,
+	    "svc(wds=%u/%u/%u dms=%u/%u/%u nas=%u/%u/%u qos=%u/%u/%u wms=%u/%u/%u voi=%u/%u/%u "
+	    "uim=%u/%u/%u wda=%u/%u/%u pdc=%u/%u/%u dsd=%u/%u/%u bsp=%u/%u/%u vin=%u/%u/%u oth=%u/%u/%u) "
+	    "ms(act=%u id=0x%x/0x%x b001=%u b00c=%u a000=%u u20=%u/%u u6e=%u "
+	    "wda20=%u/%u wdsa2=%u/%u wds20=%u/%u wds2d=%u/%u nas24=%u nas4d=%u dms2d=%u app=%u/%u)",
+	    tx[HAKIOS_BB_BKT_WDS], rx[HAKIOS_BB_BKT_WDS], er[HAKIOS_BB_BKT_WDS],
+	    tx[HAKIOS_BB_BKT_DMS], rx[HAKIOS_BB_BKT_DMS], er[HAKIOS_BB_BKT_DMS],
+	    tx[HAKIOS_BB_BKT_NAS], rx[HAKIOS_BB_BKT_NAS], er[HAKIOS_BB_BKT_NAS],
+	    tx[HAKIOS_BB_BKT_QOS], rx[HAKIOS_BB_BKT_QOS], er[HAKIOS_BB_BKT_QOS],
+	    tx[HAKIOS_BB_BKT_WMS], rx[HAKIOS_BB_BKT_WMS], er[HAKIOS_BB_BKT_WMS],
+	    tx[HAKIOS_BB_BKT_VOICE], rx[HAKIOS_BB_BKT_VOICE], er[HAKIOS_BB_BKT_VOICE],
+	    tx[HAKIOS_BB_BKT_UIM], rx[HAKIOS_BB_BKT_UIM], er[HAKIOS_BB_BKT_UIM],
+	    tx[HAKIOS_BB_BKT_WDA], rx[HAKIOS_BB_BKT_WDA], er[HAKIOS_BB_BKT_WDA],
+	    tx[HAKIOS_BB_BKT_PDC], rx[HAKIOS_BB_BKT_PDC], er[HAKIOS_BB_BKT_PDC],
+	    tx[HAKIOS_BB_BKT_DSD], rx[HAKIOS_BB_BKT_DSD], er[HAKIOS_BB_BKT_DSD],
+	    tx[HAKIOS_BB_BKT_BSP], rx[HAKIOS_BB_BKT_BSP], er[HAKIOS_BB_BKT_BSP],
+	    tx[HAKIOS_BB_BKT_VINYL], rx[HAKIOS_BB_BKT_VINYL], er[HAKIOS_BB_BKT_VINYL],
+	    tx[HAKIOS_BB_BKT_OTHER], rx[HAKIOS_BB_BKT_OTHER], er[HAKIOS_BB_BKT_OTHER],
+	    act, id_c, id_m, b001, b00c, a000, u20_1, u20_2, u6e,
+	    wda20_ok, wda20_er, wdsa2_ok, wdsa2_er, wds20_ok, wds20_er, wds2d_ok, wds2d_er,
+	    nas24, nas4d, dms2d, app_uc, app_calls);
 	if (n < 0) {
 		out[0] = '\0';
 		return 0U;
@@ -2404,6 +2527,7 @@ hakios_bb_bridge_qrtr_rx(uint32_t dst_port, uint32_t src_node, uint32_t /*src_po
 			}
 		}
 	}
+	bb_log_qmux_event(r);
 	return 1;
 }
 
@@ -2586,7 +2710,7 @@ hakios_bb_bridge_set_sim_identity(const uint8_t *iccid_bcd10, const uint8_t *ims
 	if (g_bb == nullptr || g_bb->lock == nullptr) {
 		return;
 	}
-	uint8_t act_buf[128];
+	uint8_t act_buf[192];
 	uint32_t act_len = 0U;
 	uint8_t act_ch = 0U;
 
@@ -2595,6 +2719,9 @@ hakios_bb_bridge_set_sim_identity(const uint8_t *iccid_bcd10, const uint8_t *ims
 	if (g_bb->qmux.act_registered != 0U) {
 		act_len = hakios_bb_qmux_build_activation_ind(&g_bb->qmux,
 		    act_buf, (uint32_t)sizeof(act_buf));
+		if (act_len > 0U) {
+			g_bb->qmux.bsp_b00c_ind++;
+		}
 		act_ch = g_bb->qmux.act_channel;
 	}
 	IOLockUnlock(g_bb->lock);
@@ -2648,6 +2775,23 @@ SYSCTL_PROC(_hw, OID_AUTO, nx789j_bb_stats,
     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     0, 0, sysctl_nx789j_bb_stats, "A",
     "NX789J baseband IOKit bridge statistics");
+
+static int
+sysctl_nx789j_bb_qmi_stats SYSCTL_HANDLER_ARGS
+{
+	char out[640];
+	size_t len = bb_format_qmi_stats(out, sizeof(out));
+
+	(void)oidp;
+	(void)arg1;
+	(void)arg2;
+	return SYSCTL_OUT(req, out, len + 1U);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_bb_qmi_stats,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_bb_qmi_stats, "A",
+    "NX789J baseband per-service QMI counters and milestones");
 
 } /* extern "C" */
 

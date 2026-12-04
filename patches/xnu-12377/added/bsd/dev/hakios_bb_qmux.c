@@ -1354,6 +1354,26 @@ qmux_client_free(struct hakios_bb_qmux *q, uint32_t slot)
 	}
 }
 
+uint32_t
+hakios_bb_qmux_svc_bucket(uint8_t service)
+{
+	switch (service) {
+	case HAKIOS_BB_SVC_WDS:   return HAKIOS_BB_BKT_WDS;
+	case HAKIOS_BB_SVC_DMS:   return HAKIOS_BB_BKT_DMS;
+	case HAKIOS_BB_SVC_NAS:   return HAKIOS_BB_BKT_NAS;
+	case HAKIOS_BB_SVC_QOS:   return HAKIOS_BB_BKT_QOS;
+	case HAKIOS_BB_SVC_WMS:   return HAKIOS_BB_BKT_WMS;
+	case HAKIOS_BB_SVC_VOICE: return HAKIOS_BB_BKT_VOICE;
+	case HAKIOS_BB_SVC_UIM:   return HAKIOS_BB_BKT_UIM;
+	case HAKIOS_BB_SVC_WDA:   return HAKIOS_BB_BKT_WDA;
+	case HAKIOS_BB_SVC_PDC:   return HAKIOS_BB_BKT_PDC;
+	case HAKIOS_BB_SVC_DSD:   return HAKIOS_BB_BKT_DSD;
+	case HAKIOS_BB_SVC_BSP:   return HAKIOS_BB_BKT_BSP;
+	case HAKIOS_BB_SVC_VINYL: return HAKIOS_BB_BKT_VINYL;
+	default:                  return HAKIOS_BB_BKT_OTHER;
+	}
+}
+
 void
 hakios_bb_qmux_init(struct hakios_bb_qmux *q)
 {
@@ -1378,20 +1398,28 @@ hakios_bb_qmux_set_ipa_ep(struct hakios_bb_qmux *q, uint32_t ep_type, uint32_t i
 }
 
 void
+hakios_bb_qmux_set_sim_identity_slot(struct hakios_bb_qmux *q, uint8_t sim_slot,
+    const uint8_t *iccid_bcd10, const uint8_t *imsi_bcd8)
+{
+	if (q == NULL || sim_slot >= HAKIOS_BB_SIM_SLOTS) {
+		return;
+	}
+	uint8_t bit = (uint8_t)(1U << sim_slot);
+	if (iccid_bcd10 != NULL) {
+		memcpy(q->iccid_bcd[sim_slot], iccid_bcd10, HAKIOS_BB_ICCID_BCD_LEN);
+		q->iccid_valid_mask |= bit;
+	}
+	if (imsi_bcd8 != NULL) {
+		memcpy(q->imsi_bcd[sim_slot], imsi_bcd8, HAKIOS_BB_IMSI_BCD_LEN);
+		q->imsi_valid_mask |= bit;
+	}
+}
+
+void
 hakios_bb_qmux_set_sim_identity(struct hakios_bb_qmux *q,
     const uint8_t *iccid_bcd10, const uint8_t *imsi_bcd8)
 {
-	if (q == NULL) {
-		return;
-	}
-	if (iccid_bcd10 != NULL) {
-		memcpy(q->iccid_bcd, iccid_bcd10, HAKIOS_BB_ICCID_BCD_LEN);
-		q->iccid_valid = 1U;
-	}
-	if (imsi_bcd8 != NULL) {
-		memcpy(q->imsi_bcd, imsi_bcd8, HAKIOS_BB_IMSI_BCD_LEN);
-		q->imsi_valid = 1U;
-	}
+	hakios_bb_qmux_set_sim_identity_slot(q, 0U, iccid_bcd10, imsi_bcd8);
 }
 
 void
@@ -1537,11 +1565,12 @@ hakios_bb_qmux_next_release(struct hakios_bb_qmux *q)
 uint32_t
 hakios_bb_qmux_build_activation_ind(const struct hakios_bb_qmux *q, uint8_t *out, uint32_t room)
 {
-	uint8_t tlvs[64];
+	uint8_t tlvs[128];
 	uint32_t w = 0U;
 	uint8_t activated = 0U;     /* bsp::ActivationState::kActivated */
 	uint8_t provisioned = 2U;   /* kProvisioned / kCardProvisionedStateProvisioned */
-	uint8_t accepted = 1U;      /* SlotIsAccepted = true */
+	uint8_t yes = 1U;           /* DsdsAllowed / NrAllowed / SlotIsAccepted */
+	uint8_t no = 0U;            /* SlotIsEmbedded / SlotIsBootstrap */
 
 	if (q == NULL || q->act_registered == 0U || out == NULL) {
 		return 0U;
@@ -1549,15 +1578,32 @@ hakios_bb_qmux_build_activation_ind(const struct hakios_bb_qmux *q, uint8_t *out
 	w += qmi_tlv_put(tlvs + w, (uint32_t)sizeof(tlvs) - w, 0x01U, &activated, 1U);
 	w += qmi_tlv_put(tlvs + w, (uint32_t)sizeof(tlvs) - w, 0x4FU, &provisioned, 1U);
 	w += qmi_tlv_put(tlvs + w, (uint32_t)sizeof(tlvs) - w, 0x50U, &provisioned, 1U);
-	w += qmi_tlv_put(tlvs + w, (uint32_t)sizeof(tlvs) - w, 0x56U, &accepted, 1U);
-	w += qmi_tlv_put(tlvs + w, (uint32_t)sizeof(tlvs) - w, 0x57U, &accepted, 1U);
-	if (q->iccid_valid != 0U) {
-		w += qmi_tlv_put(tlvs + w, (uint32_t)sizeof(tlvs) - w, 0x42U,
-		    q->iccid_bcd, HAKIOS_BB_ICCID_BCD_LEN);
+	if (((q->iccid_valid_mask | q->imsi_valid_mask) & 0x02U) != 0U) {
+		w += qmi_tlv_put(tlvs + w, (uint32_t)sizeof(tlvs) - w, 0x51U, &provisioned, 1U);
 	}
-	if (q->imsi_valid != 0U) {
+	w += qmi_tlv_put(tlvs + w, (uint32_t)sizeof(tlvs) - w, 0x53U, &yes, 1U);
+	w += qmi_tlv_put(tlvs + w, (uint32_t)sizeof(tlvs) - w, 0x54U, &yes, 1U);
+	w += qmi_tlv_put(tlvs + w, (uint32_t)sizeof(tlvs) - w, 0x56U, &yes, 1U);
+	w += qmi_tlv_put(tlvs + w, (uint32_t)sizeof(tlvs) - w, 0x57U, &yes, 1U);
+	w += qmi_tlv_put(tlvs + w, (uint32_t)sizeof(tlvs) - w, 0x58U, &no, 1U);
+	w += qmi_tlv_put(tlvs + w, (uint32_t)sizeof(tlvs) - w, 0x59U, &no, 1U);
+	w += qmi_tlv_put(tlvs + w, (uint32_t)sizeof(tlvs) - w, 0x63U, &no, 1U);
+	w += qmi_tlv_put(tlvs + w, (uint32_t)sizeof(tlvs) - w, 0x64U, &no, 1U);
+	if ((q->iccid_valid_mask & 0x01U) != 0U) {
+		w += qmi_tlv_put(tlvs + w, (uint32_t)sizeof(tlvs) - w, 0x42U,
+		    q->iccid_bcd[0], HAKIOS_BB_ICCID_BCD_LEN);
+	}
+	if ((q->imsi_valid_mask & 0x01U) != 0U) {
 		w += qmi_tlv_put(tlvs + w, (uint32_t)sizeof(tlvs) - w, 0x43U,
-		    q->imsi_bcd, HAKIOS_BB_IMSI_BCD_LEN);
+		    q->imsi_bcd[0], HAKIOS_BB_IMSI_BCD_LEN);
+	}
+	if ((q->iccid_valid_mask & 0x02U) != 0U) {
+		w += qmi_tlv_put(tlvs + w, (uint32_t)sizeof(tlvs) - w, 0x46U,
+		    q->iccid_bcd[1], HAKIOS_BB_ICCID_BCD_LEN);
+	}
+	if ((q->imsi_valid_mask & 0x02U) != 0U) {
+		w += qmi_tlv_put(tlvs + w, (uint32_t)sizeof(tlvs) - w, 0x47U,
+		    q->imsi_bcd[1], HAKIOS_BB_IMSI_BCD_LEN);
 	}
 	return qmux_build_sdu_frame(HAKIOS_BB_QMI_FLAG_IND, 0U, 0xB00CU,
 	    HAKIOS_BB_SVC_BSP, q->act_cid, 0U, tlvs, w, out, room);
@@ -1660,7 +1706,7 @@ qmux_handle_ctl(struct hakios_bb_qmux *q, uint32_t channel,
 		break;
 
 	case HAKIOS_BB_CTL_GET_VERSION_INFO: {
-		uint8_t list[1U + 5U * 40U];
+		uint8_t list[1U + 5U * 64U];
 		uint32_t count = 0U;
 		/* First add CTL (0x00) + locally emulated essential Apple services (AUDIO/BSP/MAVIMS). */
 		static const uint8_t k_local_adv[4][2] = {
@@ -1669,13 +1715,13 @@ qmux_handle_ctl(struct hakios_bb_qmux *q, uint32_t channel,
 			{ HAKIOS_BB_SVC_BSP,    1U },
 			{ HAKIOS_BB_SVC_MAVIMS, 1U },
 		};
-		for (uint32_t i = 0U; i < 4U && count < 40U; i++) {
+		for (uint32_t i = 0U; i < 4U && count < 64U; i++) {
 			uint8_t *e = list + 1U + 5U * count++;
 			e[0] = k_local_adv[i][0];
 			bb_wr16(e + 1U, k_local_adv[i][1]);
 			bb_wr16(e + 3U, 0U);
 		}
-		for (uint32_t i = 0U; i < HAKIOS_BB_MAX_SERVERS && count < 40U; i++) {
+		for (uint32_t i = 0U; i < HAKIOS_BB_MAX_SERVERS && count < 64U; i++) {
 			const struct hakios_bb_qmi_server *s = &q->servers[i];
 			if (s->present == 0U || qmux_server_find(q, s->service) != s) {
 				continue;
@@ -1742,15 +1788,23 @@ qmux_handle_local_service(struct hakios_bb_qmux *q, uint32_t channel,
 	q->local_handled++;
 
 	uint32_t l0 = 0U, l1 = 0U;
+	uint16_t resp_err = HAKIOS_BB_QMI_ERR_NONE;
+	uint32_t bkt = hakios_bb_qmux_svc_bucket(service);
 
 	if (service == HAKIOS_BB_SVC_BSP) {
 		switch (msg_id) {
 		case 0xB001U: { /* GetChipIdSerialNumber */
 			uint8_t v[8];
-			uint8_t tlv[12];
+			uint8_t sn64[8];
+			uint8_t tlv[24];
+			uint32_t tl = 0U;
 			bb_wr32(v, HAKIOS_BB_MAV25_CHIP_ID);
 			bb_wr32(v + 4U, HAKIOS_BB_MAV25_PSEUDO_SERIAL);
-			uint32_t tl = qmi_tlv_put(tlv, sizeof(tlv), 0x01U, v, 8U);
+			bb_wr32(sn64, (uint32_t)(HAKIOS_BB_MAV25_PSEUDO_SERIAL64 & 0xFFFFFFFFULL));
+			bb_wr32(sn64 + 4U, (uint32_t)(HAKIOS_BB_MAV25_PSEUDO_SERIAL64 >> 32));
+			tl += qmi_tlv_put(tlv + tl, (uint32_t)sizeof(tlv) - tl, 0x01U, v, 8U);
+			tl += qmi_tlv_put(tlv + tl, (uint32_t)sizeof(tlv) - tl, 0x10U, sn64, 8U);
+			q->bsp_b001++;
 			l0 = qmux_build_sdu_frame(HAKIOS_BB_QMI_FLAG_RESP, txn, msg_id,
 			    service, cid, HAKIOS_BB_QMI_ERR_NONE, tlv, tl, host_buf0, host_room);
 			break;
@@ -1763,6 +1817,13 @@ qmux_handle_local_service(struct hakios_bb_qmux *q, uint32_t channel,
 			    service, cid, HAKIOS_BB_QMI_ERR_NONE, NULL, 0U, host_buf0, host_room);
 			if (host_buf1 != NULL) {
 				l1 = hakios_bb_qmux_build_activation_ind(q, host_buf1, host_room);
+				if (l1 > 0U) {
+					q->bsp_b00c_ind++;
+					r.evt_ms_kind = HAKIOS_BB_MS_BSP_ACT_IND;
+					r.evt_msg_id = 0xB00CU;
+					r.evt_ms_a = q->iccid_valid_mask;
+					r.evt_ms_b = q->imsi_valid_mask;
+				}
 			}
 			break;
 		}
@@ -1770,18 +1831,23 @@ qmux_handle_local_service(struct hakios_bb_qmux *q, uint32_t channel,
 			uint16_t vl = 0U;
 			const uint8_t *v = qmi_tlv_find(tlvs, tlv_len, 0x01U, &vl);
 			if (v == NULL || vl < 6U) {
+				resp_err = HAKIOS_BB_QMI_ERR_MALFORMED;
 				l0 = qmux_build_sdu_frame(HAKIOS_BB_QMI_FLAG_RESP, txn, msg_id,
-				    service, cid, HAKIOS_BB_QMI_ERR_MALFORMED, NULL, 0U, host_buf0, host_room);
+				    service, cid, resp_err, NULL, 0U, host_buf0, host_room);
 				break;
 			}
 			uint16_t ftype = bb_rd16(v);
 			uint16_t seg = bb_rd16(v + 2U);
 			uint16_t cnt = bb_rd16(v + 4U);
 			if (cnt == 0U || seg >= cnt) {
+				resp_err = HAKIOS_BB_QMI_ERR_MALFORMED;
 				l0 = qmux_build_sdu_frame(HAKIOS_BB_QMI_FLAG_RESP, txn, msg_id,
-				    service, cid, HAKIOS_BB_QMI_ERR_MALFORMED, NULL, 0U, host_buf0, host_room);
+				    service, cid, resp_err, NULL, 0U, host_buf0, host_room);
 				break;
 			}
+			uint16_t sub_vl = 0U;
+			const uint8_t *sub_v = qmi_tlv_find(tlvs, tlv_len, 0x10U, &sub_vl);
+			uint8_t sub_id = (sub_v != NULL && sub_vl >= 1U) ? sub_v[0] : 1U;
 			uint8_t nxt[2];
 			uint8_t tlv[8];
 			bb_wr16(nxt, (uint16_t)(seg + 1U));
@@ -1793,7 +1859,6 @@ qmux_handle_local_service(struct hakios_bb_qmux *q, uint32_t channel,
 				if (host_buf1 != NULL) {
 					uint8_t itlvs[16];
 					uint8_t st_val[2] = { (uint8_t)(ftype & 0xFFU), 0U };
-					uint8_t sub_id = 1U;
 					uint32_t iw = 0U;
 					iw += qmi_tlv_put(itlvs + iw, sizeof(itlvs) - iw, 0x01U, st_val, 2U);
 					iw += qmi_tlv_put(itlvs + iw, sizeof(itlvs) - iw, 0x10U, &sub_id, 1U);
@@ -1815,8 +1880,9 @@ qmux_handle_local_service(struct hakios_bb_qmux *q, uint32_t channel,
 			    service, cid, HAKIOS_BB_QMI_ERR_NONE, NULL, 0U, host_buf0, host_room);
 			break;
 		default:
+			resp_err = HAKIOS_BB_QMI_ERR_NOT_SUPPORTED;
 			l0 = qmux_build_sdu_frame(HAKIOS_BB_QMI_FLAG_RESP, txn, msg_id,
-			    service, cid, HAKIOS_BB_QMI_ERR_NOT_SUPPORTED, NULL, 0U, host_buf0, host_room);
+			    service, cid, resp_err, NULL, 0U, host_buf0, host_room);
 			break;
 		}
 	} else if (service == HAKIOS_BB_SVC_AUDIO) {
@@ -1831,8 +1897,9 @@ qmux_handle_local_service(struct hakios_bb_qmux *q, uint32_t channel,
 			    service, cid, HAKIOS_BB_QMI_ERR_NONE, NULL, 0U, host_buf0, host_room);
 			break;
 		default:
+			resp_err = HAKIOS_BB_QMI_ERR_NOT_SUPPORTED;
 			l0 = qmux_build_sdu_frame(HAKIOS_BB_QMI_FLAG_RESP, txn, msg_id,
-			    service, cid, HAKIOS_BB_QMI_ERR_NOT_SUPPORTED, NULL, 0U, host_buf0, host_room);
+			    service, cid, resp_err, NULL, 0U, host_buf0, host_room);
 			break;
 		}
 	} else if (service == HAKIOS_BB_SVC_MAVIMS) {
@@ -1840,22 +1907,33 @@ qmux_handle_local_service(struct hakios_bb_qmux *q, uint32_t channel,
 			l0 = qmux_build_sdu_frame(HAKIOS_BB_QMI_FLAG_RESP, txn, msg_id,
 			    service, cid, HAKIOS_BB_QMI_ERR_NONE, NULL, 0U, host_buf0, host_room);
 		} else {
+			resp_err = HAKIOS_BB_QMI_ERR_NOT_SUPPORTED;
 			l0 = qmux_build_sdu_frame(HAKIOS_BB_QMI_FLAG_RESP, txn, msg_id,
-			    service, cid, HAKIOS_BB_QMI_ERR_NOT_SUPPORTED, NULL, 0U, host_buf0, host_room);
+			    service, cid, resp_err, NULL, 0U, host_buf0, host_room);
 		}
+	} else if (service == HAKIOS_BB_SVC_VINYL) {
+		resp_err = (msg_id == 0x1000U) ?
+		    HAKIOS_BB_QMI_ERR_VINYL_NOCAPABLE_UICC : HAKIOS_BB_QMI_ERR_NOT_SUPPORTED;
+		l0 = qmux_build_sdu_frame(HAKIOS_BB_QMI_FLAG_RESP, txn, msg_id,
+		    service, cid, resp_err, NULL, 0U, host_buf0, host_room);
 	} else if (service == HAKIOS_BB_SVC_MFSE) {
-		uint16_t err = (msg_id == 0x0800U) ? HAKIOS_BB_QMI_ERR_NONE : HAKIOS_BB_QMI_ERR_NOT_SUPPORTED;
+		resp_err = (msg_id == 0x0800U) ? HAKIOS_BB_QMI_ERR_NONE : HAKIOS_BB_QMI_ERR_NOT_SUPPORTED;
 		l0 = qmux_build_sdu_frame(HAKIOS_BB_QMI_FLAG_RESP, txn, msg_id,
-		    service, cid, err, NULL, 0U, host_buf0, host_room);
+		    service, cid, resp_err, NULL, 0U, host_buf0, host_room);
 	} else {
-		/* 0xe3..0xe5, 0xe7..0xed, MS (0x52), COEX (0x22): strictly NOT_SUPPORTED */
+		/* 0xe3..0xe4, 0xe7..0xed, MS (0x52), COEX (0x22): strictly NOT_SUPPORTED */
+		resp_err = HAKIOS_BB_QMI_ERR_NOT_SUPPORTED;
 		l0 = qmux_build_sdu_frame(HAKIOS_BB_QMI_FLAG_RESP, txn, msg_id,
-		    service, cid, HAKIOS_BB_QMI_ERR_NOT_SUPPORTED, NULL, 0U, host_buf0, host_room);
+		    service, cid, resp_err, NULL, 0U, host_buf0, host_room);
 	}
 
 	if (l0 == 0U) {
 		q->dropped++;
 		return r;
+	}
+	q->svc_rx[bkt]++;
+	if (resp_err != HAKIOS_BB_QMI_ERR_NONE) {
+		q->svc_err[bkt]++;
 	}
 	r.action = HAKIOS_BB_ACT_TO_HOST;
 	r.host_count = 1U;
@@ -2114,12 +2192,31 @@ qmux_clean_outbound_sdu(struct hakios_bb_qmux *q, uint8_t service,
 	return w;
 }
 
-/* ---- Track UIM ReadTransparent (0x0020) for EF_ICCID (0x2FE2) / EF_IMSI (0x6F07) ---- */
+/* ---- Track UIM ReadTransparent (0x0020) for EF_ICCID (0x2FE2) / EF_IMSI (0x6F07) per slot ---- */
+
+static uint8_t
+uim_session_type_to_slot(uint8_t session_type)
+{
+	/* QMI UIM Session Type: 0=PRI_GW, 6=CARD_SLOT_1 -> slot 0; 2=SEC_GW, 7=CARD_SLOT_2 -> slot 1 */
+	if (session_type == 2U || session_type == 7U) {
+		return 1U;
+	}
+	return 0U;
+}
 
 static void
 uim_note_read_transparent(struct hakios_bb_qmux *q, uint8_t cid, uint16_t txn,
     const uint8_t *tlvs, uint32_t tlv_len)
 {
+	uint16_t svl = 0U;
+	const uint8_t *sv = qmi_tlv_find(tlvs, tlv_len, 0x01U, &svl);
+	uint8_t sim_slot = (sv != NULL && svl >= 1U) ? uim_session_type_to_slot(sv[0]) : 0U;
+	if (sim_slot == 1U) {
+		q->uim_0020_s2++;
+	} else {
+		q->uim_0020_s1++;
+	}
+
 	uint16_t vl = 0U;
 	const uint8_t *v = qmi_tlv_find(tlvs, tlv_len, 0x02U, &vl);
 	if (v == NULL || vl < 3U) {
@@ -2134,6 +2231,7 @@ uim_note_read_transparent(struct hakios_bb_qmux *q, uint8_t cid, uint16_t txn,
 	q->uim_pending_txn[idx] = txn;
 	q->uim_pending_ef[idx] = ef_id;
 	q->uim_pending_cid[idx] = cid;
+	q->uim_pending_slot[idx] = sim_slot;
 }
 
 static bool
@@ -2149,15 +2247,17 @@ uim_capture_read_resp(struct hakios_bb_qmux *q, uint8_t cid, const uint8_t *sdu,
 		return false;
 	}
 	uint16_t ef_id = 0U;
+	uint8_t sim_slot = 0U;
 	for (uint32_t i = 0U; i < 8U; i++) {
 		if (q->uim_pending_ef[i] != 0U && q->uim_pending_cid[i] == cid &&
 		    q->uim_pending_txn[i] == txn) {
 			ef_id = q->uim_pending_ef[i];
+			sim_slot = q->uim_pending_slot[i];
 			q->uim_pending_ef[i] = 0U;
 			break;
 		}
 	}
-	if (ef_id == 0U) {
+	if (ef_id == 0U || sim_slot >= HAKIOS_BB_SIM_SLOTS) {
 		return false;
 	}
 	const uint8_t *tlvs = sdu + HAKIOS_BB_QMI_SDU_HDR_LEN;
@@ -2174,22 +2274,23 @@ uim_capture_read_resp(struct hakios_bb_qmux *q, uint8_t cid, const uint8_t *sdu,
 	if ((uint32_t)content_len != (uint32_t)cl - 2U) {
 		return false;
 	}
+	uint8_t bit = (uint8_t)(1U << sim_slot);
 	if (ef_id == 0x2FE2U) {
 		uint8_t bcd[HAKIOS_BB_ICCID_BCD_LEN];
 		if (hakios_bb_iccid_from_ef(cv + 2U, content_len, bcd)) {
-			bool changed = (q->iccid_valid == 0U) ||
-			    (memcmp(q->iccid_bcd, bcd, sizeof(bcd)) != 0);
-			memcpy(q->iccid_bcd, bcd, sizeof(bcd));
-			q->iccid_valid = 1U;
+			bool changed = ((q->iccid_valid_mask & bit) == 0U) ||
+			    (memcmp(q->iccid_bcd[sim_slot], bcd, sizeof(bcd)) != 0);
+			memcpy(q->iccid_bcd[sim_slot], bcd, sizeof(bcd));
+			q->iccid_valid_mask |= bit;
 			return changed;
 		}
 	} else if (ef_id == 0x6F07U) {
 		uint8_t bcd[HAKIOS_BB_IMSI_BCD_LEN];
 		if (hakios_bb_imsi_from_ef(cv + 2U, content_len, bcd)) {
-			bool changed = (q->imsi_valid == 0U) ||
-			    (memcmp(q->imsi_bcd, bcd, sizeof(bcd)) != 0);
-			memcpy(q->imsi_bcd, bcd, sizeof(bcd));
-			q->imsi_valid = 1U;
+			bool changed = ((q->imsi_valid_mask & bit) == 0U) ||
+			    (memcmp(q->imsi_bcd[sim_slot], bcd, sizeof(bcd)) != 0);
+			memcpy(q->imsi_bcd[sim_slot], bcd, sizeof(bcd));
+			q->imsi_valid_mask |= bit;
 			return changed;
 		}
 	}
@@ -2257,6 +2358,9 @@ hakios_bb_qmux_from_host(struct hakios_bb_qmux *q,
 	r.cid = cid;
 	r.local_port = HAKIOS_BB_QRTR_PORT_BASE + (uint32_t)slot;
 
+	uint32_t bkt = hakios_bb_qmux_svc_bucket(service);
+	q->svc_tx[bkt]++;
+
 	/* Apple private or locally-terminated services (never forwarded to MPSS) */
 	if (q->clients[slot].local_only != 0U) {
 		return qmux_handle_local_service(q, qmux_ch, service, cid, txn, msg_id,
@@ -2275,6 +2379,10 @@ hakios_bb_qmux_from_host(struct hakios_bb_qmux *q,
 		if (l0 == 0U) {
 			q->dropped++;
 			return r;
+		}
+		q->svc_rx[bkt]++;
+		if (err != HAKIOS_BB_QMI_ERR_NONE) {
+			q->svc_err[bkt]++;
 		}
 		r.action = HAKIOS_BB_ACT_TO_HOST;
 		r.host_count = 1U;
@@ -2312,6 +2420,7 @@ hakios_bb_qmux_from_host(struct hakios_bb_qmux *q,
 			q->dropped++;
 			return r;
 		}
+		q->svc_rx[bkt]++;
 		r.action = HAKIOS_BB_ACT_TO_HOST;
 		r.host_count = 1U;
 		r.host_len[0] = l0;
@@ -2330,6 +2439,8 @@ hakios_bb_qmux_from_host(struct hakios_bb_qmux *q,
 				q->dropped++;
 				return r;
 			}
+			q->svc_rx[bkt]++;
+			q->svc_err[bkt]++;
 			r.action = HAKIOS_BB_ACT_TO_HOST;
 			r.host_count = 1U;
 			r.host_len[0] = l0;
@@ -2344,9 +2455,18 @@ hakios_bb_qmux_from_host(struct hakios_bb_qmux *q,
 		return r;
 	}
 
-	/* Track UIM ReadTransparent (0x0020) passively for EF_ICCID / EF_IMSI */
+	/* Track UIM ReadTransparent (0x0020) passively for EF_ICCID / EF_IMSI per slot */
 	if (service == HAKIOS_BB_SVC_UIM && msg_id == 0x0020U) {
 		uim_note_read_transparent(q, cid, txn, tlvs, tlv_len);
+	}
+	/* Track DMS SetOperatingMode (0x002d) milestone (numeric mode only, zero PII) */
+	if (service == HAKIOS_BB_SVC_DMS && msg_id == 0x002DU) {
+		uint16_t ovl = 0U;
+		const uint8_t *ov = qmi_tlv_find(tlvs, tlv_len, 0x01U, &ovl);
+		q->dms_002d_tx++;
+		r.evt_ms_kind = HAKIOS_BB_MS_DMS_SET_OP_MODE;
+		r.evt_msg_id = msg_id;
+		r.evt_ms_a = (ov != NULL && ovl >= 1U) ? ov[0] : 0xFFU;
 	}
 
 	uint32_t clean_len = qmux_clean_outbound_sdu(q, service, sdu, sdu_len,
@@ -2429,6 +2549,86 @@ hakios_bb_qmux_from_modem(struct hakios_bb_qmux *q,
 	r.host_len[0] = HAKIOS_BB_QMUX_HDR_LEN + sdu_len;
 	r.host_ch[0] = c->channel;
 
+	/* Privacy-safe per-service RX/ERR counters & milestone telemetry (numeric IDs only) */
+	uint32_t bkt = hakios_bb_qmux_svc_bucket(c->service);
+	uint8_t sdu_flags = sdu[0];
+	uint16_t sdu_msg = bb_rd16(sdu + 3U);
+	uint16_t sdu_tlen = bb_rd16(sdu + 5U);
+	const uint8_t *sdu_tlvs = sdu + HAKIOS_BB_QMI_SDU_HDR_LEN;
+	uint8_t wds_mux_snap = 0U;
+	uint8_t wds_ip_snap = 0U;
+	q->svc_rx[bkt]++;
+
+	if (c->service == HAKIOS_BB_SVC_WDS) {
+		struct qmux_wds_state *wst = qmux_wds_state_of(q, false, false);
+		if (wst != NULL && slot < HAKIOS_BB_MAX_CLIENTS) {
+			wds_mux_snap = (wst->wds[slot].pending_mux_id != 0U) ?
+			    wst->wds[slot].pending_mux_id : wst->wds[slot].mux_id;
+			wds_ip_snap = (wst->wds[slot].start_ip_ver != 0U) ?
+			    wst->wds[slot].start_ip_ver :
+			    ((wst->wds[slot].ip_ver != 0U) ? wst->wds[slot].ip_ver : 4U);
+		}
+	}
+
+	if (sdu_flags == HAKIOS_BB_QMI_FLAG_RESP && qmi_tlv_stream_valid(sdu_tlvs, sdu_tlen)) {
+		uint16_t rvl = 0U;
+		const uint8_t *rv = qmi_tlv_find(sdu_tlvs, sdu_tlen, 0x02U, &rvl);
+		if (rv != NULL && rvl >= 4U) {
+			uint16_t res = bb_rd16(rv);
+			uint16_t err = bb_rd16(rv + 2U);
+			if (res != 0U) {
+				q->svc_err[bkt]++;
+				r.evt_has_err = 1U;
+				r.evt_msg_id = sdu_msg;
+				r.evt_qmi_err = (err != 0U) ? err : res;
+			}
+			if (c->service == HAKIOS_BB_SVC_WDA && sdu_msg == QMUX_WDA_MSG_SET_DATA_FMT) {
+				if (res == 0U) {
+					q->wda_0020_ok++;
+				} else {
+					q->wda_0020_err++;
+				}
+			} else if (c->service == HAKIOS_BB_SVC_WDS) {
+				if (sdu_msg == QMUX_WDS_MSG_BIND_MUX) {
+					if (res == 0U) {
+						q->wds_00a2_ok++;
+					} else {
+						q->wds_00a2_err++;
+					}
+					r.evt_ms_kind = HAKIOS_BB_MS_WDS_BIND_MUX;
+					r.evt_msg_id = sdu_msg;
+					r.evt_qmi_err = (res == 0U) ? 0U : ((err != 0U) ? err : res);
+					r.evt_ms_a = wds_mux_snap;
+				} else if (sdu_msg == QMUX_WDS_MSG_START_NET) {
+					if (res == 0U || (res == 1U && err == 0x001AU)) {
+						q->wds_0020_ok++;
+					} else {
+						q->wds_0020_err++;
+					}
+					r.evt_ms_kind = HAKIOS_BB_MS_WDS_START_NET;
+					r.evt_msg_id = sdu_msg;
+					r.evt_qmi_err = (res == 0U) ? 0U : ((err != 0U) ? err : res);
+					r.evt_ms_a = wds_mux_snap;
+					r.evt_ms_b = wds_ip_snap;
+				} else if (sdu_msg == QMUX_WDS_MSG_GET_CUR_SET) {
+					if (res == 0U) {
+						q->wds_002d_ok++;
+					} else {
+						q->wds_002d_err++;
+					}
+				}
+			}
+		}
+	}
+
+	if (c->service == HAKIOS_BB_SVC_NAS) {
+		if (sdu_msg == 0x0024U) {
+			q->nas_0024_rx++;
+		} else if (sdu_msg == 0x004DU) {
+			q->nas_004d_rx++;
+		}
+	}
+
 	if (c->service == HAKIOS_BB_SVC_WDS) {
 		qmux_wds_handle_modem_sdu(q, slot, sdu, sdu_len);
 	} else if (c->service == HAKIOS_BB_SVC_WDA) {
@@ -2439,9 +2639,14 @@ hakios_bb_qmux_from_modem(struct hakios_bb_qmux *q,
 	    q->act_registered != 0U && host_buf1 != NULL) {
 		uint32_t l1 = hakios_bb_qmux_build_activation_ind(q, host_buf1, host_room);
 		if (l1 > 0U) {
+			q->bsp_b00c_ind++;
 			r.host_count = 2U;
 			r.host_len[1] = l1;
 			r.host_ch[1] = q->act_channel;
+			r.evt_ms_kind = HAKIOS_BB_MS_BSP_ACT_IND;
+			r.evt_msg_id = 0xB00CU;
+			r.evt_ms_a = q->iccid_valid_mask;
+			r.evt_ms_b = q->imsi_valid_mask;
 		}
 	}
 	return r;

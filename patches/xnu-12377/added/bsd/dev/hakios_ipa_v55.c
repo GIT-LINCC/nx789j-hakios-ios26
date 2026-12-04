@@ -1822,19 +1822,28 @@ ipa_configure_cmd_and_lan_endpoints(void)
 static void
 ipa_update_wan_qmap_regs(void)
 {
-	uint32_t ul_hdr_len = (g_ipa.qmap_mode == HAKIOS_QMAP_MODE_V5 ||
-	    (g_ipa.qmap_mode == HAKIOS_QMAP_MODE_V4 && g_ipa.ul_csum)) ? 8u : 4u;
-	uint32_t dl_hdr_len = (g_ipa.qmap_mode == HAKIOS_QMAP_MODE_V5) ? 8u : 4u;
+	bool is_v5 = (g_ipa.qmap_mode == HAKIOS_QMAP_MODE_V5);
+	bool ul_has_cs_hdr = is_v5 || (g_ipa.qmap_mode == HAKIOS_QMAP_MODE_V4 && g_ipa.ul_csum);
+	bool dl_has_cs_offload = is_v5 || (g_ipa.qmap_mode == HAKIOS_QMAP_MODE_V4 && g_ipa.dl_csum);
+	uint32_t ul_hdr_len = ul_has_cs_hdr ? 8u : 4u;
+	uint32_t dl_hdr_len = is_v5 ? 8u : 4u;
 
+	/*
+	 * IPA v5.5 QMAPv5 (8B header = 4B base + 4B inline csum ext header):
+	 *   - AP_MODEM_TX (EP 2): CS_OFFLOAD_EN=INLINE(1) | CS_METADATA_HDR_OFFSET=1 (+4B) = 0x0A
+	 *     (when software sets out[5]=0x00, HW preserves XNU software L4 checksums untouched)
+	 *   - AP_MODEM_RX (EP 24): CS_OFFLOAD_EN=INLINE(1) = 0x02
+	 * QMAPv1 (4B header): CS_OFFLOAD_EN=NONE(0).
+	 */
 	uint32_t ep_tx = HAKIOS_IPA_EP_AP_MODEM_TX;
 	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_CFG(ep_tx),
-	    g_ipa.ul_csum ? (1u << 1) : 0u);
+	    ul_has_cs_hdr ? ((1u << 1) | (1u << 3)) : 0u);
 	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_HDR(ep_tx),
 	    (ul_hdr_len & 0x3Fu) | (1u << 6) | (1u << 19) | (2u << 20));
 
 	uint32_t ep_rx = HAKIOS_IPA_EP_AP_MODEM_RX;
 	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_CFG(ep_rx),
-	    g_ipa.dl_csum ? (1u << 1) : 0u);
+	    dl_has_cs_offload ? (1u << 1) : 0u);
 	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_HDR(ep_rx),
 	    (dl_hdr_len & 0x3Fu) | (1u << 6) | (1u << 7) | (1u << 19) | (2u << 20));
 }
@@ -1858,13 +1867,13 @@ ipa_configure_wan_endpoints(void)
 	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_STATUS(ep_tx),
 	    1u | ((uint32_t)HAKIOS_IPA_EP_MODEM_AP_RX << 1));
 
-	/* AP_MODEM_RX (EP 24 on SM8750): WAN downlink, INLINE CS_OFFLOAD=1, QMAP metadata + INC_PADDING */
+	/* AP_MODEM_RX (EP 24 on SM8750): WAN downlink, BE metadata_mask=0xFF000000, IPA_GENERIC aggr */
 	uint32_t ep_rx = HAKIOS_IPA_EP_AP_MODEM_RX;
 	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_HDR_EXT(ep_rx),
 	    (1u << 0) | (1u << 1) | (1u << 3) | (2u << 10));
-	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_HDR_META(ep_rx), 0x00FF0000u);
+	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_HDR_META(ep_rx), 0xFF000000u);
 	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_AGGR(ep_rx),
-	    1u | (6u << 2) | (6u << 5) | (5u << 12) | (1u << 23));
+	    1u | (4u << 2) | (6u << 5) | (5u << 12) | (1u << 23));
 	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_HOLB_EN(ep_rx), 1u);
 	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_HOLB_TMR(ep_rx), (2u << 8));
 	ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_RSRC_GRP(ep_rx), 1u);

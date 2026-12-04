@@ -961,7 +961,52 @@ test_m4_ipa_integration_guards(void)
 	assert(mpss_bb_ready_eval(&g, true, false, true, true, false, 1000ULL, 9000ULL));   /* 8000ms -> FIRE */
 	assert(!mpss_bb_ready_eval(&g, true, false, true, true, false, 1000ULL, 9500ULL));  /* no duplicate */
 
-	printf("  [PASS] M4 IPA/DPM/WDA/WDS wire codecs, 8s bb delay & M3 modem_ready gate\n");
+	/* 8. Smoke WAIT_NET progression when DMS is already ONLINE (CommCenter coexistence) */
+	assert(mpss_m4_smoke_net_eval(false, 0U, 0U, 0, 0ULL) == MPSS_NET_WAIT);
+	assert(mpss_m4_smoke_net_eval(false, 0U, 0U, 0, 14999ULL) == MPSS_NET_WAIT);
+	assert(mpss_m4_smoke_net_eval(true, 2U, 2U, 0, 10000ULL) == MPSS_NET_WAIT);
+	assert(mpss_m4_smoke_net_eval(true, 1U, 2U, 0, 0ULL) == MPSS_NET_PROCEED_ATTACHED);
+	assert(mpss_m4_smoke_net_eval(true, 0U, 1U, 0, 0ULL) == MPSS_NET_PROCEED_ATTACHED);
+	assert(mpss_m4_smoke_net_eval(true, 1U, 1U, 0, 500ULL) == MPSS_NET_PROCEED_ATTACHED);
+	assert(mpss_m4_smoke_net_eval(false, 0U, 0U, 0, 15000ULL) == MPSS_NET_PROCEED_DMS_FALLBACK);
+	assert(mpss_m4_smoke_net_eval(true, 2U, 2U, 0, 15000ULL) == MPSS_NET_PROCEED_DMS_FALLBACK);
+	assert(mpss_m4_smoke_net_eval(false, 0U, 0U, 5, 15000ULL) == MPSS_NET_WAIT);
+	assert(mpss_m4_smoke_net_eval(false, 0U, 0U, -1, 44999ULL) == MPSS_NET_WAIT);
+	assert(mpss_m4_smoke_net_eval(false, 0U, 0U, 5, 45000ULL) == MPSS_NET_TIMEOUT);
+
+	/* 9. WDA_SET target aggregation preserves CommCenter QMAPv5 when dl_max_size > 8192 */
+	{
+		struct mpss_m4_wda_fmt wf;
+		memset(&wf, 0, sizeof(wf));
+		wf.valid = true;
+		wf.llp = QMI_WDA_LINK_RAW_IP;
+		wf.ul_agg = QMI_WDA_AGG_QMAP_V5;
+		wf.dl_agg = QMI_WDA_AGG_QMAP_V5;
+		wf.dl_max_size = 16384U;
+		assert(!mpss_m4_wda_fmt_usable(&wf, 8192U, &qv));
+		assert(mpss_m4_wda_choose_set_agg(&wf, false) == QMI_WDA_AGG_QMAP_V5);
+		assert(mpss_m4_wda_choose_set_agg(&wf, true) == QMI_WDA_AGG_QMAP_V1);
+
+		wf.ul_agg = QMI_WDA_AGG_QMAP_V1;
+		wf.dl_agg = QMI_WDA_AGG_QMAP_V1;
+		assert(mpss_m4_wda_choose_set_agg(&wf, false) == QMI_WDA_AGG_QMAP_V1);
+		assert(mpss_m4_wda_choose_set_agg(&wf, true) == QMI_WDA_AGG_QMAP_V5);
+
+		wf.ul_agg = QMI_WDA_AGG_QMAP_V4;
+		wf.dl_agg = QMI_WDA_AGG_QMAP_V4;
+		assert(mpss_m4_wda_choose_set_agg(&wf, false) == QMI_WDA_AGG_QMAP_V4);
+		assert(mpss_m4_wda_choose_set_agg(&wf, true) == QMI_WDA_AGG_QMAP_V5);
+
+		/* Unconfigured / Ethernet -> default QMAPv1 first, fallback QMAPv5 */
+		wf.llp = 1U;
+		assert(mpss_m4_wda_choose_set_agg(&wf, false) == QMI_WDA_AGG_QMAP_V1);
+		assert(mpss_m4_wda_choose_set_agg(&wf, true) == QMI_WDA_AGG_QMAP_V5);
+		wf.valid = false;
+		assert(mpss_m4_wda_choose_set_agg(&wf, false) == QMI_WDA_AGG_QMAP_V1);
+		assert(mpss_m4_wda_choose_set_agg(NULL, false) == QMI_WDA_AGG_QMAP_V1);
+	}
+
+	printf("  [PASS] M4 IPA/DPM/WDA/WDS wire codecs, WAIT_NET NAS/WDA compat, 8s bb delay & M3 modem_ready gate\n");
 }
 
 int
@@ -1025,6 +1070,12 @@ def check_static_invariants() -> None:
     assert "hakios_bb_bridge_set_modem_ready(true)" in m1_body
     assert "hakios_bb_bridge_set_modem_ready(false)" in m1_body
     assert "mpss_l1_default_delay_s(" in code
+    assert "mpss_m4_smoke_net_eval(" in code
+    assert "mpss_m4_wda_choose_set_agg(" in code
+    smoke_idx = code.index("mpss_m4_smoke_step(")
+    smoke_end = code.index("mpss_m1_qrtr_handle(", smoke_idx)
+    smoke_body = code[smoke_idx:smoke_end]
+    assert "QMI_NAS_IND_REGISTER" in smoke_body and "mpss_m2_nas_send_queries(" in smoke_body
 
     if GPS_PATCH.is_file() and shutil.which("patch"):
         with tempfile.TemporaryDirectory(prefix="m2_gps_patch_") as td:

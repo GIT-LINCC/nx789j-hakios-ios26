@@ -6065,6 +6065,7 @@ struct mpss_m2_nas_state {
 	uint32_t serving_rx_cnt;
 	uint32_t sys_info_rx_cnt;
 	uint32_t sig_info_rx_cnt;
+	uint8_t  err_log_cnt;
 };
 
 struct mpss_m2_state {
@@ -7435,6 +7436,60 @@ mpss_m4_wda_fmt_usable(const struct mpss_m4_wda_fmt *f, uint32_t max_rx_buf,
 	return true;
 }
 
+enum mpss_m4_net_action {
+	MPSS_NET_WAIT = 0,
+	MPSS_NET_PROCEED_ATTACHED,
+	MPSS_NET_PROCEED_DMS_FALLBACK,
+	MPSS_NET_TIMEOUT,
+};
+
+/*
+ * Pure-logic WAIT_NET progression gate for standalone IPA smoke:
+ *   1. Immediate proceed when NAS reports ps_attach==1 or reg_state==1 (registered);
+ *   2. 15 s fallback when DMS is already ONLINE (0) — prevents deadlock when CommCenter
+ *      already drove DMS ONLINE and/or saturated MPSS QMI_NAS client slots;
+ *   3. 45 s hard timeout when neither attached nor DMS ONLINE.
+ */
+static enum mpss_m4_net_action
+mpss_m4_smoke_net_eval(bool serving_ok, uint8_t reg_state, uint8_t ps_attach,
+    int32_t dms_op, uint64_t elapsed_ms)
+{
+	if (serving_ok && (ps_attach == 1U || reg_state == 1U)) {
+		return MPSS_NET_PROCEED_ATTACHED;
+	}
+	if (elapsed_ms >= 15000ULL && dms_op == (int32_t)QMI_DMS_OP_ONLINE) {
+		return MPSS_NET_PROCEED_DMS_FALLBACK;
+	}
+	if (elapsed_ms >= 45000ULL) {
+		return MPSS_NET_TIMEOUT;
+	}
+	return MPSS_NET_WAIT;
+}
+
+/*
+ * Choose target WDA aggregation protocol for WDA_SET_DATA_FORMAT when WDA_GET_DATA_FORMAT
+ * could not be adopted directly (e.g. dl_max_size > 8192 or unconfigured):
+ *   - First attempt: preserve CommCenter's already-negotiated Raw-IP QMAP protocol
+ *     (9=QMAPv5, 8=QMAPv4, or 5=QMAPv1) while clamping dl_max_size=8192; if none yet,
+ *     prefer QMAPv1 (5).
+ *   - Fallback attempt: toggle between QMAPv5 (9) and QMAPv1 (5).
+ */
+static uint32_t
+mpss_m4_wda_choose_set_agg(const struct mpss_m4_wda_fmt *get_fmt, bool is_fallback)
+{
+	uint32_t pref = QMI_WDA_AGG_QMAP_V1;
+
+	if (get_fmt != NULL && get_fmt->valid && get_fmt->llp == QMI_WDA_LINK_RAW_IP &&
+	    get_fmt->ul_agg == get_fmt->dl_agg &&
+	    mpss_m4_wda_agg_to_qmap(get_fmt->ul_agg, get_fmt->dl_agg, NULL)) {
+		pref = get_fmt->ul_agg;
+	}
+	if (!is_fallback) {
+		return pref;
+	}
+	return (pref == QMI_WDA_AGG_QMAP_V5) ? QMI_WDA_AGG_QMAP_V1 : QMI_WDA_AGG_QMAP_V5;
+}
+
 #if defined(HAKIOS_MODEM_M2_HOST_TEST)
 static bool
 mpss_m4_wda_parse_set_format_rsp(const uint8_t *tlvs, uint32_t tlv_len,
@@ -7945,6 +8000,7 @@ struct mpss_m1_ctx {
 	uint64_t                 smoke_state_ms;
 	uint64_t                 smoke_net_poll_ms;
 	uint16_t                 smoke_txn;
+	uint32_t                 smoke_wda_req_agg;
 	bool                     smoke_wda_fallback;
 	bool                     smoke_pdp_owned;
 	bool                     ipa_smp2p_in_seen;
@@ -8898,6 +8954,13 @@ mpss_m2_nas_handle_rx(struct mpss_m1_ctx *ctx, uint32_t src_node, uint32_t src_p
 		uint8_t prev_cs = n->cs_attach, prev_ps = n->ps_attach;
 		bool prev_ok = n->serving_ok;
 		if (!mpss_m2_nas_parse_serving(tlvs, tlv_len, is_ind, n)) {
+			if (!is_ind && n->err_log_cnt < 5U) {
+				uint16_t res = 0U, err = 0U;
+				(void)m2_validate_tlv_stream(tlvs, tlv_len, true, &res, &err);
+				n->err_log_cnt++;
+				say("mpss-m2:   NAS SERVING RESP err/parse-fail (res=%u err=%u len=%u)\n",
+				    (unsigned)res, (unsigned)err, tlv_len);
+			}
 			return;
 		}
 		if (is_ind) {
@@ -8927,6 +8990,13 @@ mpss_m2_nas_handle_rx(struct mpss_m1_ctx *ctx, uint32_t src_node, uint32_t src_p
 		uint8_t pl = n->lte_srv, pn = n->nr5g_srv;
 		bool pe = n->eutra_nr5g_avail, pok = n->sys_info_ok;
 		if (!mpss_m2_nas_parse_sys_info(tlvs, tlv_len, is_ind, n)) {
+			if (!is_ind && n->err_log_cnt < 5U) {
+				uint16_t res = 0U, err = 0U;
+				(void)m2_validate_tlv_stream(tlvs, tlv_len, true, &res, &err);
+				n->err_log_cnt++;
+				say("mpss-m2:   NAS SYS_INFO RESP err/parse-fail (res=%u err=%u len=%u)\n",
+				    (unsigned)res, (unsigned)err, tlv_len);
+			}
 			return;
 		}
 		if (is_ind) {
@@ -9184,6 +9254,7 @@ mpss_m4_smoke_stop(struct mpss_m1_ctx *ctx, bool send_wds_stop, bool clear_req)
 	memset(&ctx->smoke_wda_get_fmt, 0, sizeof(ctx->smoke_wda_get_fmt));
 	ctx->smoke.state = MPSS_SMOKE_IDLE;
 	ctx->smoke.dms_op = ctx->qmi.dms_op_mode;
+	ctx->smoke_wda_req_agg = 0U;
 	ctx->smoke_wda_fallback = false;
 	mpss_m4_smoke_sync_stats(ctx);
 }
@@ -9207,14 +9278,16 @@ mpss_m4_smoke_handle_wda_rx(struct mpss_m1_ctx *ctx, uint8_t flags,
 		    fmt.dl_min_pad, (unsigned)fmt.flow_ctrl);
 		uint32_t qv = 0U;
 		if (ok && mpss_m4_wda_fmt_usable(&fmt, HAKIOS_IPA_RX_BUF_SIZE, &qv)) {
-			say("mpss-ipa:  smoke adopting default WDA format (Raw-IP qmap=v%u dl_max=%u)\n",
+			say("mpss-ipa:  smoke adopting active WDA format (Raw-IP qmap=v%u dl_max=%u)\n",
 			    qv, fmt.dl_max_size);
 			mpss_m4_smoke_proceed_wds_bind(ctx, qv, now);
 			return;
 		}
-		/* Prefer QMAPv1 (agg=5, 4B pure header) first for clean bring-up, fallback to QMAPv5 (agg=9) */
+		/* Preserve CommCenter's negotiated QMAP version (e.g. v5) while clamping dl_max_size=8192 */
+		uint32_t target_agg = mpss_m4_wda_choose_set_agg(&ctx->smoke_wda_get_fmt, false);
+		ctx->smoke_wda_req_agg = target_agg;
 		ctx->smoke_wda_fallback = false;
-		mpss_m4_smoke_send_wda(ctx, QMI_WDA_AGG_QMAP_V1, now);
+		mpss_m4_smoke_send_wda(ctx, target_agg, now);
 		return;
 	}
 	if (msg_id != QMI_WDA_SET_DATA_FORMAT || ctx->smoke.state != MPSS_SMOKE_WDA_SENT) {
@@ -9228,8 +9301,10 @@ mpss_m4_smoke_handle_wda_rx(struct mpss_m1_ctx *ctx, uint8_t flags,
 	    fmt.llp, fmt.ul_agg, fmt.dl_agg, fmt.dl_max_dgram, fmt.dl_max_size);
 	if (!ok) {
 		if (!ctx->smoke_wda_fallback) {
+			uint32_t fb_agg = mpss_m4_wda_choose_set_agg(&ctx->smoke_wda_get_fmt, true);
 			ctx->smoke_wda_fallback = true;
-			mpss_m4_smoke_send_wda(ctx, QMI_WDA_AGG_QMAP_V5, now);
+			ctx->smoke_wda_req_agg = fb_agg;
+			mpss_m4_smoke_send_wda(ctx, fb_agg, now);
 			return;
 		}
 		uint32_t qv_get = 0U;
@@ -9242,7 +9317,8 @@ mpss_m4_smoke_handle_wda_rx(struct mpss_m1_ctx *ctx, uint8_t flags,
 		mpss_m4_smoke_fail(ctx, (int32_t)(err != 0U ? err : res), "wda_rsp");
 		return;
 	}
-	uint32_t qv = ctx->smoke_wda_fallback ? 5U : 1U;
+	uint32_t qv = 1U;
+	(void)mpss_m4_wda_agg_to_qmap(ctx->smoke_wda_req_agg, ctx->smoke_wda_req_agg, &qv);
 	(void)mpss_m4_wda_agg_to_qmap(fmt.ul_agg, fmt.dl_agg, &qv);
 	mpss_m4_smoke_proceed_wds_bind(ctx, qv, now);
 }
@@ -9395,6 +9471,7 @@ mpss_m4_smoke_step(struct mpss_m1_ctx *ctx, uint64_t now)
 		ctx->smoke.dms_op = ctx->qmi.dms_op_mode;
 		ctx->smoke_state_ms = now;
 		ctx->smoke_net_poll_ms = 0ULL;
+		ctx->smoke_wda_req_agg = 0U;
 		ctx->smoke_wda_fallback = false;
 		say("mpss-ipa:  smoke START requested (waiting IPA DATA_READY + WDA/WDS)\n");
 		mpss_m4_smoke_sync_stats(ctx);
@@ -9406,24 +9483,46 @@ mpss_m4_smoke_step(struct mpss_m1_ctx *ctx, uint64_t now)
 			ctx->smoke.state = MPSS_SMOKE_WAIT_NET;
 			ctx->smoke_state_ms = now;
 			ctx->smoke_net_poll_ms = 0ULL;
+			ctx->m2_enabled = true;
 			say("mpss-ipa:  smoke IPA DATA_READY + DPM open + WDA/WDS online -> checking DMS/UIM/NAS\n");
 			mpss_m4_smoke_sync_stats(ctx);
-		} else if (now - ctx->smoke_state_ms >= 30000ULL) {
-			mpss_m4_smoke_fail(ctx, -ETIMEDOUT, "wait_ipa");
+		} else {
+			if (now - ctx->smoke_state_ms >= 30000ULL) {
+				mpss_m4_smoke_fail(ctx, -ETIMEDOUT, "wait_ipa");
+			}
+			return;
 		}
-		return;
 	}
 
 	if (ctx->smoke.state == MPSS_SMOKE_WAIT_NET) {
-		if (ctx->m2.nas.serving_ok && ctx->m2.nas.ps_attach == 1U) {
+		uint64_t elapsed = (now >= ctx->smoke_state_ms) ? (now - ctx->smoke_state_ms) : 0ULL;
+		enum mpss_m4_net_action net_act = mpss_m4_smoke_net_eval(
+		    ctx->m2.nas.serving_ok, ctx->m2.nas.reg_state, ctx->m2.nas.ps_attach,
+		    ctx->qmi.dms_op_mode, elapsed);
+		if (net_act == MPSS_NET_PROCEED_ATTACHED) {
+			say("mpss-ipa:  smoke NET ready (reg=%u cs=%u ps=%u rat=%s plmn=%s dms=%d) -> WDA_GET\n",
+			    ctx->m2.nas.reg_state, ctx->m2.nas.cs_attach, ctx->m2.nas.ps_attach,
+			    mpss_m2_nas_rat_str(&ctx->m2.nas),
+			    ctx->m2.nas.plmn_valid ? ctx->m2.nas.plmn_str : "none",
+			    ctx->qmi.dms_op_mode);
 			mpss_m4_smoke_send_wda_get(ctx, now);
 			return;
 		}
-		if (now - ctx->smoke_state_ms >= 45000ULL) {
+		if (net_act == MPSS_NET_PROCEED_DMS_FALLBACK) {
+			say("mpss-ipa:  smoke WAIT_NET 15s fallback (dms=0 ONLINE, nas_ok=%u reg=%u cs=%u ps=%u rat=%s plmn=%s) -> WDA_GET\n",
+			    ctx->m2.nas.serving_ok ? 1U : 0U, ctx->m2.nas.reg_state,
+			    ctx->m2.nas.cs_attach, ctx->m2.nas.ps_attach,
+			    mpss_m2_nas_rat_str(&ctx->m2.nas),
+			    ctx->m2.nas.plmn_valid ? ctx->m2.nas.plmn_str : "none");
+			mpss_m4_smoke_send_wda_get(ctx, now);
+			return;
+		}
+		if (net_act == MPSS_NET_TIMEOUT) {
 			mpss_m4_smoke_fail(ctx, -ETIMEDOUT, "wait_ps_attach");
 			return;
 		}
-		if (ctx->smoke_net_poll_ms == 0ULL || now - ctx->smoke_net_poll_ms >= 2000ULL) {
+		if (ctx->smoke_net_poll_ms == 0ULL ||
+		    (now >= ctx->smoke_net_poll_ms && now - ctx->smoke_net_poll_ms >= 3000ULL)) {
 			ctx->smoke_net_poll_ms = now;
 			ctx->m2_enabled = true;
 			struct mpss_qmi_sess *q = &ctx->qmi;
@@ -9466,7 +9565,26 @@ mpss_m4_smoke_step(struct mpss_m1_ctx *ctx, uint64_t now)
 				}
 			}
 			if (ctx->m2.nas.found) {
+				if (!ctx->m2.nas.ind_reg_sent) {
+					uint8_t npkt[32];
+					uint32_t nlen = 0U;
+					ctx->m2.nas.ind_reg_sent = true;
+					if (mpss_m2_nas_encode_ind_reg(npkt, (uint32_t)sizeof(npkt), &nlen)) {
+						int nrc = m1_send_qmi(m1_cb_qmi_tx, ctx, QRTR_LOCAL_PORT_NAS,
+						    ctx->m2.nas.node, ctx->m2.nas.port, QMI_FLAG_REQ,
+						    0x3000U, QMI_NAS_IND_REGISTER, npkt, nlen);
+						say("mpss-ipa:  smoke TX NAS_IND_REGISTER (0x0003) -> %u:%u (rc=%d)\n",
+						    ctx->m2.nas.node, ctx->m2.nas.port, nrc);
+					}
+				}
 				mpss_m2_nas_send_queries(ctx);
+				say("mpss-ipa:  smoke WAIT_NET: dms=%d nas(ok=%u reg=%u cs=%u ps=%u rat=%s plmn=%s rx=%u/%u/%u)\n",
+				    q->dms_op_mode, ctx->m2.nas.serving_ok ? 1U : 0U,
+				    ctx->m2.nas.reg_state, ctx->m2.nas.cs_attach, ctx->m2.nas.ps_attach,
+				    mpss_m2_nas_rat_str(&ctx->m2.nas),
+				    ctx->m2.nas.plmn_valid ? ctx->m2.nas.plmn_str : "none",
+				    ctx->m2.nas.serving_rx_cnt, ctx->m2.nas.sys_info_rx_cnt,
+				    ctx->m2.nas.sig_info_rx_cnt);
 			}
 			mpss_m4_smoke_sync_stats(ctx);
 		}
