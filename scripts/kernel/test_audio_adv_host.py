@@ -53,6 +53,8 @@ BT_C = REPO / "patches/xnu-12377/added/bsd/dev/redwood_bt.c"
 BTSK_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_dada_btsk.c"
 BT_HOOK = REPO / "patches/xnu-12377/bt-hook-t111.patch"
 BLUETOOL_C = REPO / "userland/bluetool_nx789j.c"
+SELFTEST_C = REPO / "userland/btaudio_indoor_selftest.c"
+VERIFY_PY = REPO / "scripts/host/verify_btaudio_indoor.py"
 DSP_H = REPO / "patches/xnu-12377/added/bsd/dev/redwood_speaker_dsp.h"
 
 AUDIO_H = REPO / "patches/xnu-12377/added/bsd/sys/redwood_audio.h"
@@ -923,6 +925,7 @@ extern void redwood_audio_test_reset(void);
 extern void redwood_audio_test_poll_bt(void);
 extern uint32_t redwood_audio_test_get_route(void);
 extern uint32_t redwood_audio_test_ramp_gain(void);
+extern double redwood_audio_test_pll_step(double *int_ppm, int64_t fill_frames, int64_t target_keep);
 extern uint32_t redwood_audio_resolve_route(bool bt_hfp_active, bool bt_a2dp_active, bool usbc_connected, UInt32 spk_src);
 
 struct redwood_mic_config {
@@ -1358,6 +1361,45 @@ main(void)
 		assert((*drv)->StopIO(drv, OBJ_SPEAKER, 1) == 0);
 	}
 
+	/* 7. Audit regression lock: LATENCY_MIC_STR_NORMAL == 480u (50 ms normal A/V sync),
+	 *    +-100 ppm PI PLL bounds, external BT route AEC suppression, & non-48kHz rejection */
+	{
+		/* Normal mode Codec latency MUST be 1920 + 480 = 2400 frames (50 ms, never regress to 960u!) */
+		UInt32 norm_mic_dev = get_u32(drv, OBJ_CODEC, 'ltnc', 'inpt');
+		UInt32 norm_mic_str = get_u32(drv, OBJ_CODEC_IN, 'ltnc', 'glob');
+		assert(norm_mic_dev == 1920u && norm_mic_str == 480u);
+
+		/* PI PLL deadband (+-24), positive/negative servo, and +-100 ppm clamping */
+		double ippm = 0.0;
+		double t0 = redwood_audio_test_pll_step(&ippm, 1930, 1920);
+		assert(ippm == 0.0 && t0 > 0.0 && t0 < 5.0);
+		double tpos = redwood_audio_test_pll_step(&ippm, 1920 + 2000, 1920);
+		assert(tpos == 100.0 && ippm > 0.0 && ippm <= 100.0);
+		ippm = 0.0;
+		double tneg = redwood_audio_test_pll_step(&ippm, 1920 - 2000, 1920);
+		assert(tneg == -100.0 && ippm < 0.0 && ippm >= -100.0);
+
+		/* Full-duplex local call enables AEC, switching to BT_HFP suppresses local speaker AEC */
+		assert((*drv)->StartIO(drv, OBJ_SPEAKER, 1) == 0);
+		assert((*drv)->StartIO(drv, OBJ_CODEC, 1) == 0);
+		assert(g_kernel_mic_cfg.aec_enable == 1u);
+		snprintf(g_mock_bt_audio_link, sizeof(g_mock_bt_audio_link),
+		    "srv=1 acl=1 sco=1 iso=0 a2dp=0 a2dp_codec=0 hfp_codec=2 hint=3 acl_tx=5 sco_tx=5 a2dp_tx=0");
+		redwood_audio_test_poll_bt();
+		assert(g_kernel_route == 3u && g_kernel_mic_cfg.aec_enable == 0u);
+		g_mock_bt_audio_link[0] = '\0';
+		redwood_audio_test_poll_bt();
+		assert(g_kernel_route == 0u && g_kernel_mic_cfg.aec_enable == 1u);
+		assert((*drv)->StopIO(drv, OBJ_CODEC, 1) == 0);
+		assert((*drv)->StopIO(drv, OBJ_SPEAKER, 1) == 0);
+
+		/* Non-48kHz NominalSampleRate cleanly returns kAudioDeviceUnsupportedFormatError */
+		AudioObjectPropertyAddress sr_addr = { 'nsrt', 'glob', 0 };
+		Float64 bad_sr = 16000.0;
+		assert((*drv)->SetPropertyData(drv, OBJ_SPEAKER, 0, &sr_addr, 0, NULL, sizeof(bad_sr), &bad_sr) == '!dat');
+		printf("  [PASS] A/V sync 480u (50ms) lock, +-100ppm PI PLL, BT-HFP AEC gate & rate rejection verified\n");
+	}
+
 	redwood_audio_test_reset();
 	printf("ALL_AUDIO_PLUGIN_ADV_TESTS_PASS\n");
 	return 0;
@@ -1367,7 +1409,7 @@ main(void)
 
 def check_pure_lf() -> None:
     print("[1/7] Checking pure LF (CR=0) across all P1 BT & Audio files...")
-    files = (BT_H, BT_C, BTSK_C, BT_HOOK, BLUETOOL_C, AUDIO_H, AUDIO_C, SPEAKER_C, DSP_H, DAUDIO_C, PLUGIN_C, THIS_PY)
+    files = (BT_H, BT_C, BTSK_C, BT_HOOK, BLUETOOL_C, SELFTEST_C, VERIFY_PY, AUDIO_H, AUDIO_C, SPEAKER_C, DSP_H, DAUDIO_C, PLUGIN_C, THIS_PY)
     for p in files:
         assert p.is_file(), f"missing file: {p}"
         assert b"\r" not in p.read_bytes(), f"CR byte found in {p}"
@@ -1429,8 +1471,11 @@ def check_static_invariants() -> None:
     ):
         assert tok in aud, f"missing {tok} in redwood_audio.c"
 
-    # CoreAudio HAL invariants
+    # CoreAudio HAL invariants (strictly lock LATENCY_MIC_STR_NORMAL = 480u + mic_fd_ioctl PLL!)
     assert "#define TIMESTAMP_PERIOD        1920" in plg
+    assert "#define LATENCY_MIC_STR_NORMAL  480u" in plg
+    assert "REDWOOD_MIC_GET_CLOCK" in dau and "REDWOOD_MIC_GET_CLOCK" in plg
+    assert "mic_fd_ioctl(REDWOOD_MIC_GET_CLOCK" in plg
     assert "MIC_SOURCE_STEREO       'ster'" in plg
     assert "REDWOOD_AUDIO_READ_REF" in plg
     assert "mic_drain_cond" in plg and "mic_active_readers" in plg
@@ -1714,6 +1759,38 @@ def run_ios_arm64e_userland_compile() -> None:
             raise RuntimeError(f"iOS arm64e bluetool_nx789j.c build failed:\n{res.stdout}\n{res.stderr}")
         digest_bt = hashlib.sha256(bt_bin.read_bytes()).hexdigest()[:16]
         print(f"  [PASS] iOS arm64e bluetool binary: {bt_bin.stat().st_size} B, 0 err/warn, sha256={digest_bt}..")
+
+        # 3. btaudio_indoor_selftest executable (iOS arm64e + host ASan/UBSan unit check)
+        st_bin = td_p / "btaudio_indoor_selftest"
+        st_cmd = [
+            str(xnu_clang), "-arch", "arm64e", "-isysroot", str(ios_sdk),
+            "-Os", "-Wall", "-Wextra", "-Werror", f"-I{added_sys}",
+            "-o", str(st_bin), str(SELFTEST_C),
+        ]
+        res = subprocess.run(st_cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f"iOS arm64e btaudio_indoor_selftest.c build failed:\n{res.stdout}\n{res.stderr}")
+        digest_st = hashlib.sha256(st_bin.read_bytes()).hexdigest()[:16]
+        print(f"  [PASS] iOS arm64e btaudio_indoor_selftest: {st_bin.stat().st_size} B, 0 err/warn, sha256={digest_st}..")
+
+        cc = _find_clang()
+        host_st = td_p / "btaudio_indoor_selftest_host"
+        hcmd = [
+            cc, "-std=c11", "-O1", "-g",
+            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            "-Wall", "-Wextra", "-Werror", "-DBTAUDIO_SELFTEST_HOST_TEST=1",
+            f"-I{added_sys}", str(SELFTEST_C), "-lm", "-o", str(host_st),
+        ]
+        res = subprocess.run(hcmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f"host btaudio_indoor_selftest build failed:\n{res.stdout}\n{res.stderr}")
+        env = dict(os.environ)
+        env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1:abort_on_error=1"
+        env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
+        res = subprocess.run([str(host_st)], capture_output=True, text=True, env=env)
+        if res.returncode != 0 or "ALL_BTAUDIO_INDOOR_SELFTEST_UNIT_PASS" not in res.stdout:
+            raise RuntimeError(f"host btaudio_indoor_selftest test failed:\n{res.stdout}\n{res.stderr}")
+        print(f"  [PASS] {res.stdout.strip()} (ASan+LSan+UBSan clean)")
 
 
 def main() -> None:

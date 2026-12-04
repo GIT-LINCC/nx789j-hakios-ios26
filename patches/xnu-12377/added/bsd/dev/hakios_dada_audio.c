@@ -2819,6 +2819,13 @@ hakios_dada_audio_set_route(uint32_t route)
 		return EINVAL;
 	}
 	prev = __atomic_exchange_n(&audio_route, route, __ATOMIC_ACQ_REL);
+	/* Explicit switch back to SPEAKER while voice_mode==EARPIECE downgrades voice_mode to
+	 * VOICE_SPEAKER so hakios_dada_audio_plan_route() does not pin output back to RECEIVER. */
+	if (route == REDWOOD_AUDIO_ROUTE_SPEAKER &&
+	    __atomic_load_n(&voice_mode, __ATOMIC_ACQUIRE) == REDWOOD_AUDIO_VOICE_EARPIECE) {
+		__atomic_store_n(&voice_mode, REDWOOD_AUDIO_VOICE_SPEAKER, __ATOMIC_RELEASE);
+		__atomic_add_fetch(&voice_mode_changes, 1u, __ATOMIC_RELAXED);
+	}
 	if (prev != route) {
 		__atomic_add_fetch(&route_changes, 1u, __ATOMIC_RELAXED);
 		say("audio_route %u -> %u (vmode=%u, changes=%u)\n", prev, route,
@@ -3353,23 +3360,28 @@ mic_ios_thread(void *arg __unused, wait_result_t wr_ __unused)
 		say("mic: iOS stopped (%u, ch=%u) after %llu ms: %llu ms heard, peak %u nz %llu; skip %llu dry %llu short %u bad %u\n",
 		    mic_recordings, plan.channels, ns / NSEC_PER_MSEC, frames * 1000 / RATE, peak, nonzero,
 		    mring_skipped, mring_dry, mic_short_periods, mic_bad_periods);
-		/* Return hardware to zero-power standby after 2000 ms idle grace (unless dadamic_keep=1 or voice DTX)
-		 * so back-to-back video takes avoid 280 ms WCD9395 cold-start silence at clip start. */
+		/* Return hardware to zero-power standby after 2000 ms idle grace (unless dadamic_keep=1 or local voice DTX)
+		 * so back-to-back video takes avoid 280 ms WCD9395 cold-start silence at clip start.
+		 * When BT HFP owns capture (local_mic_allowed == false), allow clean WCD9395 teardown to save power. */
 		if (!keep_warm && up && !mic_quiescing) {
 			uint32_t vmode_now = __atomic_load_n(&voice_mode, __ATOMIC_ACQUIRE);
+			uint32_t rmode_now = __atomic_load_n(&audio_route, __ATOMIC_ACQUIRE);
+			struct hakios_dada_route_plan rp_idle;
 
 			for (unsigned w = 0; w < 200 && !__atomic_load_n(&mic_ios_wants, __ATOMIC_ACQUIRE) && !mic_quiescing; w++) {
 				delay_for_interval(10, NSEC_PER_MSEC);
 			}
 			vmode_now = __atomic_load_n(&voice_mode, __ATOMIC_ACQUIRE);
-			if (hakios_dada_mic_should_teardown(vmode_now, keep_warm != 0, up,
-			    __atomic_load_n(&mic_ios_wants, __ATOMIC_ACQUIRE), mic_quiescing)) {
+			rmode_now = __atomic_load_n(&audio_route, __ATOMIC_ACQUIRE);
+			hakios_dada_audio_plan_route(rmode_now, vmode_now, &rp_idle);
+			if (hakios_dada_mic_should_teardown(rp_idle.local_mic_allowed ? vmode_now : REDWOOD_AUDIO_VOICE_NORMAL,
+			    keep_warm != 0, up, __atomic_load_n(&mic_ios_wants, __ATOMIC_ACQUIRE), mic_quiescing)) {
 				mic_swr_down();
 				up = false;
 				up_hw_ch = 0;
 				say("mic: idle standby (WCD9395 reset, bobb1 off, PRM released)\n");
 			} else if (!__atomic_load_n(&mic_ios_wants, __ATOMIC_ACQUIRE) && !mic_quiescing &&
-			    vmode_now != REDWOOD_AUDIO_VOICE_NORMAL) {
+			    rp_idle.local_mic_allowed && vmode_now != REDWOOD_AUDIO_VOICE_NORMAL) {
 				__atomic_add_fetch(&voice_dtx_mic_holds, 1u, __ATOMIC_RELAXED);
 				say("mic: voice DTX hold (keeping WCD9395 warm, holds=%u)\n",
 				    __atomic_load_n(&voice_dtx_mic_holds, __ATOMIC_RELAXED));

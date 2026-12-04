@@ -594,8 +594,10 @@ audio_route_to_kernel(uint32_t route)
 }
 
 static void
-mic_config_for_source(UInt32 src, uint32_t vmode, struct redwood_mic_config *mc)
+mic_config_for_source(UInt32 src, uint32_t vmode, uint32_t route, struct redwood_mic_config *mc)
 {
+	bool local_route = (route == REDWOOD_AUDIO_ROUTE_SPEAKER || route == REDWOOD_AUDIO_ROUTE_RECEIVER);
+
 	memset(mc, 0, sizeof(*mc));
 	if (src == MIC_SOURCE_STEREO) {
 		mc->mode = REDWOOD_MIC_MODE_STEREO;
@@ -613,8 +615,10 @@ mic_config_for_source(UInt32 src, uint32_t vmode, struct redwood_mic_config *mc)
 		mc->primary_amic = 1u;
 		mc->secondary_amic = 3u;
 	}
-	/* Enable kernel fixed-point AEC automatically during local full-duplex voice calls unless stereo recording */
-	mc->aec_enable = (vmode != REDWOOD_AUDIO_VOICE_NORMAL && mc->mode != REDWOOD_MIC_MODE_STEREO) ? 1u : 0u;
+	/* Enable kernel fixed-point AEC automatically ONLY during local full-duplex voice calls
+	 * (disabled on external BT A2DP/HFP / USB-C routes and stereo recording). */
+	mc->aec_enable = (local_route && vmode != REDWOOD_AUDIO_VOICE_NORMAL &&
+	    mc->mode != REDWOOD_MIC_MODE_STEREO) ? 1u : 0u;
 }
 
 static void
@@ -624,7 +628,7 @@ mic_config_to_kernel_locked(void)
 	UInt32 src = __atomic_load_n(&codec_source, __ATOMIC_ACQUIRE);
 	uint32_t vmode = __atomic_load_n(&voice_mode, __ATOMIC_ACQUIRE);
 
-	mic_config_for_source(src, vmode, &mc);
+	mic_config_for_source(src, vmode, kernel_audio_route, &mc);
 	__atomic_store_n(&codec_hw_channels, mc.channels, __ATOMIC_RELEASE);
 	if (sink >= 0 && ioctl(sink, REDWOOD_AUDIO_SET_MIC_CONFIG, &mc) == 0) {
 		say("redwood: audio: mic_config -> mode=%u ch=%u amic=%u/%u aec=%u\n",
@@ -643,6 +647,7 @@ sync_voice_mode_locked(void)
 	uint32_t prev_route = kernel_audio_route;
 	bool changed;
 	bool local_audible;
+	bool need_mic_sync = false;
 
 	poll_bt_audio_link_locked(false);
 	next = compute_voice_mode_locked();
@@ -656,7 +661,7 @@ sync_voice_mode_locked(void)
 	if (next != kernel_voice_mode) {
 		kernel_voice_mode = next;
 		voice_mode_to_kernel(next);
-		mic_config_to_kernel_locked();
+		need_mic_sync = true;
 	}
 	if (next_route != prev_route) {
 		kernel_audio_route = next_route;
@@ -665,11 +670,15 @@ sync_voice_mode_locked(void)
 		if (local_audible) {
 			__atomic_store_n(&spk_ramp_reset_in, 1u, __ATOMIC_RELEASE);
 		}
+		need_mic_sync = true;
 		say("redwood: audio: hot-switch route %u -> %u (bt_a2dp=%u/%u bt_hfp=%u/%u local=%u)\n",
 		    prev_route, next_route, bt_a2dp_active_cached ? 1u : 0u, bt_a2dp_codec_cached,
 		    bt_hfp_active_cached ? 1u : 0u, bt_hfp_codec_cached, local_audible ? 1u : 0u);
 	} else {
 		__atomic_store_n(&spk_ramp_want_open, local_audible ? 1u : 0u, __ATOMIC_RELEASE);
+	}
+	if (need_mic_sync) {
+		mic_config_to_kernel_locked();
 	}
 	return changed;
 }
@@ -1497,17 +1506,35 @@ set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
 		return 0;
 	}
 	if (address->mSelector == kAudioDevicePropertyNominalSampleRate) {
-		return size == sizeof(Float64) && *(const Float64 *)data == REDWOOD_AUDIO_RATE ? 0 : kAudioDeviceUnsupportedFormatError;
+		if (size == sizeof(Float64) && *(const Float64 *)data == REDWOOD_AUDIO_RATE) {
+			return 0;
+		}
+		static uint32_t rate_reject_logged;
+		if (__atomic_fetch_add(&rate_reject_logged, 1u, __ATOMIC_RELAXED) < 16u && size == sizeof(Float64)) {
+			say("redwood: audio: rejected NominalSampleRate=%.0f Hz on object %u (only %d Hz supported)\n",
+			    *(const Float64 *)data, (unsigned)object, REDWOOD_AUDIO_RATE);
+		}
+		return kAudioDeviceUnsupportedFormatError;
 	}
 	/* a format: the one we have, or nothing */
 	if (size != sizeof(AudioStreamBasicDescription)) {
 		return kAudioHardwareBadPropertySizeError;
 	} else {
 		const AudioStreamBasicDescription *wanted = data, format = format_of(object);
+		bool ok = wanted->mSampleRate == format.mSampleRate && wanted->mFormatID == format.mFormatID &&
+		    wanted->mChannelsPerFrame == format.mChannelsPerFrame && wanted->mBitsPerChannel == format.mBitsPerChannel &&
+		    (wanted->mFormatFlags & kAudioFormatFlagIsSignedInteger);
 
-		return wanted->mSampleRate == format.mSampleRate && wanted->mFormatID == format.mFormatID &&
-		       wanted->mChannelsPerFrame == format.mChannelsPerFrame && wanted->mBitsPerChannel == format.mBitsPerChannel &&
-		       (wanted->mFormatFlags & kAudioFormatFlagIsSignedInteger) ? 0 : kAudioDeviceUnsupportedFormatError;
+		if (!ok) {
+			static uint32_t fmt_reject_logged;
+			if (__atomic_fetch_add(&fmt_reject_logged, 1u, __ATOMIC_RELAXED) < 16u) {
+				say("redwood: audio: rejected format on object %u: rate=%.0f ch=%u bits=%u flags=%#x\n",
+				    (unsigned)object, wanted->mSampleRate, (unsigned)wanted->mChannelsPerFrame,
+				    (unsigned)wanted->mBitsPerChannel, (unsigned)wanted->mFormatFlags);
+			}
+			return kAudioDeviceUnsupportedFormatError;
+		}
+		return 0;
 	}
 }
 
@@ -1773,11 +1800,9 @@ codec_pll_poll(struct device *d)
 {
 	struct redwood_mic_clock mc;
 
-	if (mic < 0) {
-		return;
-	}
 	memset(&mc, 0, sizeof(mc));
-	if (ioctl(mic, REDWOOD_MIC_GET_CLOCK, &mc) < 0 || mc.primed == 0u || mc.target_keep == 0u) {
+	/* Always route through mic_fd_ioctl() so mic_lock/active_readers protect fd lifetime. */
+	if (mic_fd_ioctl(REDWOOD_MIC_GET_CLOCK, &mc) < 0 || mc.primed == 0u || mc.target_keep == 0u) {
 		return;
 	}
 	int64_t fill = (int64_t)(mc.written_frames - mc.read_frames);
@@ -2097,11 +2122,18 @@ void redwood_audio_test_reset(void);
 void redwood_audio_test_poll_bt(void);
 uint32_t redwood_audio_test_get_route(void);
 uint32_t redwood_audio_test_ramp_gain(void);
+double redwood_audio_test_pll_step(double *int_ppm, int64_t fill_frames, int64_t target_keep);
 
 AudioServerPlugInDriverRef
 redwood_audio_test_driver(void)
 {
 	return &driver;
+}
+
+double
+redwood_audio_test_pll_step(double *int_ppm, int64_t fill_frames, int64_t target_keep)
+{
+	return codec_pll_step_ppm(int_ppm, fill_frames, target_keep);
 }
 
 void
@@ -2142,8 +2174,12 @@ redwood_audio_test_reset(void)
 	for (unsigned i = 0; i < DEVICES; i++) {
 		devices[i].running = 0;
 		devices[i].anchor = 0;
+		devices[i].last_host = 0;
 		devices[i].periods = 0;
 		devices[i].seed = 0;
+		devices[i].pll_int_ppm = 0.0;
+		devices[i].pll_trim_ppm = 0.0;
+		devices[i].period_ticks_frac = 0.0;
 	}
 	if (sink >= 0) {
 		close(sink);
