@@ -379,6 +379,8 @@ struct ipa_driver_ctx {
 	struct hakios_ipa_stats stats;
 	uint32_t hw_err_log_cnt;
 	uint32_t rx_drop_log_cnt;
+	uint32_t pdp1_tx_log_cnt;
+	uint32_t pdp1_rx_log_cnt;
 
 	/* Dedicated scratch buffers: tx_scratch for ifnet_output, ctrl_tx_scratch for QMAP ctrl ACK */
 	uint8_t tx_scratch[HAKIOS_IPA_TX_BUF_SIZE];
@@ -3615,6 +3617,41 @@ ipa_pdp_attach_all_ifnets(void)
 
 /* ---- Data Path Dispatch & Interrupt / Poll Processing --------------------------------------- */
 
+/* Privacy-safe numeric-only metadata logger for pdp_ip1 (mux=2, IMS: SIP/ESP/ICMPv6, zero IP/PII) */
+static void
+ipa_log_pdp1_pkt_meta(const char *dir, uint32_t seq, const uint8_t *pkt, size_t len)
+{
+	if (pkt == NULL || len < 1u) {
+		return;
+	}
+	uint8_t ver = (uint8_t)(pkt[0] >> 4);
+	uint8_t nh = 0u;
+	size_t l4_off = 0u;
+	if (ver == 6u && len >= 40u) {
+		nh = pkt[6];
+		l4_off = 40u;
+	} else if (ver == 4u && len >= 20u) {
+		size_t ihl = (size_t)(pkt[0] & 0x0Fu) * 4u;
+		if (ihl >= 20u && ihl <= len) {
+			nh = pkt[9];
+			l4_off = ihl;
+		}
+	}
+	char pbuf[128];
+	if ((nh == 6u || nh == 17u) && l4_off != 0u && l4_off + 4u <= len) {
+		uint16_t sp = (uint16_t)(((uint16_t)pkt[l4_off] << 8) | pkt[l4_off + 1u]);
+		uint16_t dp = (uint16_t)(((uint16_t)pkt[l4_off + 2u] << 8) | pkt[l4_off + 3u]);
+		(void)snprintf(pbuf, sizeof(pbuf),
+		    "pdp1 %s #%u ipv=%u nh=%u sp=%u dp=%u len=%zu",
+		    dir, seq, (unsigned)ver, (unsigned)nh, (unsigned)sp, (unsigned)dp, len);
+	} else {
+		(void)snprintf(pbuf, sizeof(pbuf),
+		    "pdp1 %s #%u ipv=%u nh=%u len=%zu",
+		    dir, seq, (unsigned)ver, (unsigned)nh, len);
+	}
+	ipa_log(pbuf);
+}
+
 static void
 ipa_dispatch_rx_packet(void *ctx, uint8_t mux_id, uint8_t ip_ver,
     const uint8_t *pkt, size_t len, bool csum_valid)
@@ -3642,6 +3679,14 @@ ipa_dispatch_rx_packet(void *ctx, uint8_t mux_id, uint8_t ip_ver,
 	}
 	g_ipa.stats.rx_pkts++;
 	g_ipa.stats.rx_bytes += (uint32_t)len;
+	g_ipa.stats.pdp_rx_pkts[mux_id - 1u]++;
+	g_ipa.stats.pdp_rx_bytes[mux_id - 1u] += (uint32_t)len;
+	if (mux_id == 2u) {
+		uint32_t seq = __atomic_fetch_add(&g_ipa.pdp1_rx_log_cnt, 1u, __ATOMIC_RELAXED);
+		if (seq < 16u) {
+			ipa_log_pdp1_pkt_meta("RX", seq + 1u, pkt, len);
+		}
+	}
 	if (g_ipa.rx_cb != NULL) {
 		g_ipa.rx_cb(g_ipa.rx_ctx, mux_id, ip_ver, pkt, len, csum_valid);
 	}
@@ -4153,6 +4198,8 @@ ipa_data_send_locked(uint8_t mux_id, const uint8_t *pkt, size_t len)
 	g_ipa.tx_slot_busy[slot] = 1u;
 	g_ipa.stats.tx_pkts++;
 	g_ipa.stats.tx_bytes += (uint32_t)len;
+	g_ipa.stats.pdp_tx_pkts[mux_id - 1u]++;
+	g_ipa.stats.pdp_tx_bytes[mux_id - 1u] += (uint32_t)len;
 	return 0;
 }
 
@@ -4165,6 +4212,12 @@ hakios_ipa_data_send(uint8_t mux_id, const uint8_t *pkt, size_t len)
 	ipa_tx_lock();
 	int rc = ipa_data_send_locked(mux_id, pkt, len);
 	ipa_tx_unlock();
+	if (rc == 0 && mux_id == 2u) {
+		uint32_t seq = __atomic_fetch_add(&g_ipa.pdp1_tx_log_cnt, 1u, __ATOMIC_RELAXED);
+		if (seq < 16u) {
+			ipa_log_pdp1_pkt_meta("TX", seq + 1u, pkt, len);
+		}
+	}
 	return rc;
 }
 
@@ -4748,6 +4801,8 @@ hakios_ipa_quiesce(bool full_shutdown)
 	g_ipa.modem_drv_complete = false;
 	g_ipa.init_complete_ind_sent = false;
 	g_ipa.smp2p_ready = false;
+	__atomic_store_n(&g_ipa.pdp1_tx_log_cnt, 0u, __ATOMIC_RELAXED);
+	__atomic_store_n(&g_ipa.pdp1_rx_log_cnt, 0u, __ATOMIC_RELAXED);
 
 	if (!full_shutdown) {
 		ipa_rx_lock();
@@ -4921,7 +4976,8 @@ hakios_ipa_format_stats(char *buf, size_t cap)
 	int n = snprintf(buf, cap,
 	    "en=%u st=%u ver=0x%x qmap=v%u smmu=%u(cb=%u,pg=%u) uc=%u smp2p=%u "
 	    "qmi(reg=%u,req=%u,rsp=%u,done=%u,ind=%u,fltr=%u) flt(%u/%u) cmd(%u/%u) irq(g=%u,i=%u,err=0x%x) "
-	    "tx(%u/%uB,d=%u) rx(%u/%uB,d=%u) ctrl(%u/%u) pdp(v4=0x%x,v6=0x%x,mtu=%u/%u/%u/%u) dad=%u",
+	    "tx(%u/%uB,d=%u) rx(%u/%uB,d=%u) ctrl(%u/%u) pdp(v4=0x%x,v6=0x%x,mtu=%u/%u/%u/%u) "
+	    "pdp1(tx=%u/%uB,rx=%u/%uB) dad=%u",
 	    st.enabled, st.state, st.hw_ver, st.qmap_mode,
 	    st.smmu_ready, st.smmu_cb, st.smmu_mapped_pages,
 	    st.uc_ready, st.smp2p_ready,
@@ -4935,6 +4991,8 @@ hakios_ipa_format_stats(char *buf, size_t cap)
 	    st.qmap_ctrl_rx, st.qmap_ctrl_ack_tx,
 	    st.pdp_v4_mask, st.pdp_v6_mask,
 	    st.pdp_mtu[0], st.pdp_mtu[1], st.pdp_mtu[2], st.pdp_mtu[3],
+	    st.pdp_tx_pkts[1], st.pdp_tx_bytes[1],
+	    st.pdp_rx_pkts[1], st.pdp_rx_bytes[1],
 	    st.dad_ns_intercepted);
 	if (n < 0) {
 		buf[0] = '\0';
@@ -4950,7 +5008,7 @@ hakios_ipa_format_stats(char *buf, size_t cap)
 static int
 sysctl_nx789j_ipa_stats SYSCTL_HANDLER_ARGS
 {
-	char out[384];
+	char out[512];
 	size_t len = hakios_ipa_format_stats(out, sizeof(out));
 
 	(void)oidp;

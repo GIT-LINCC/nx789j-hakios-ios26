@@ -7962,6 +7962,756 @@ mpss_m4_smoke_format_status(const struct mpss_ipa_smoke_info *s, char *buf, size
 	    (unsigned)s->ps_attach, s->dms_op);
 }
 
+/* ---- P0-2 Tier 1: Zero-EFS Modem IMS Quiesce (QMI IMSS svc=18 + QMI IMSA svc=33) ---- */
+
+#define QMI_SVC_IMSS                   18U     /* 0x12 IMS Settings (ver=1, inst=0) */
+#define QMI_SVC_IMSA                   33U     /* 0x21 IMS Application (ver=1, inst=0) */
+#define QRTR_LOCAL_PORT_IMSS           0x401AU
+#define QRTR_LOCAL_PORT_IMSA           0x401BU
+
+#define QMI_IMSS_SET_SVC_ENABLE        0x008FU
+#define QMI_IMSS_GET_SVC_ENABLE        0x0090U /* TLV +1 shift vs 0x008F/0x0091: 0x11=volte, 0x19=ims_en */
+#define QMI_IMSS_SVC_ENABLE_IND        0x0091U
+#define QMI_IMSS_BIND_SUB              0x0098U /* TLV 0x01 u32 sub_type (0=PRIMARY) */
+
+#define QMI_IMSA_GET_REG_STATUS        0x0020U
+#define QMI_IMSA_GET_SVC_STATUS        0x0021U
+#define QMI_IMSA_BIND_SUB              0x0033U /* TLV 0x10 u32 sub_type (0=PRIMARY) */
+
+#define QMI_IMS_SUB_PRIMARY            0U
+#define QMI_IMS_ERR_NO_EFFECT          0x001AU /* 26 */
+#define MPSS_IMS_STEP_TMO_MS           2000ULL
+#define MPSS_IMS_RETRY_BACKOFF_MS      1000ULL
+#define MPSS_IMS_POST_SETTLE_MS        500ULL
+#define MPSS_IMS_MAX_RETRIES           5U
+
+struct mpss_imss_svc_info {
+	bool     valid;
+	uint16_t res;
+	uint16_t err;
+	int32_t  settings_err; /* -1 if TLV 0x10 absent, else u32_le (1 = IMS_NOT_READY) */
+	int8_t   volte;        /* -1 absent, else 0/1 */
+	int8_t   vt;           /* -1 absent, else 0/1 */
+	int8_t   wfc;          /* -1 absent, else 0/1 */
+	int8_t   ims_en;       /* -1 absent, else 0/1 (Get TLV 0x19 / Ind TLV 0x18) */
+	int8_t   ut;           /* -1 absent, else 0/1 */
+	int8_t   sms;          /* -1 absent, else 0/1 */
+	int8_t   ussd;         /* -1 absent, else 0/1 */
+};
+
+struct mpss_imsa_status {
+	bool     reg_valid;
+	uint16_t reg_res;
+	uint16_t reg_err;
+	int32_t  reg_state;    /* -1 absent, 0=NOT_REG, 1=REGING, 2=REG, 3=LIMITED */
+	int32_t  reg_tech;     /* -1 absent, 0=WLAN, 1=WWAN, 2=IWLAN */
+	uint16_t reg_err_code; /* TLV 0x11 u16_le */
+	bool     svc_valid;
+	uint16_t svc_res;
+	uint16_t svc_err;
+	int32_t  sms_st;       /* -1 absent, 0=UNAVAIL, 1=LIMITED, 2=AVAIL */
+	int32_t  voice_st;     /* -1 absent, 0=UNAVAIL, 1=LIMITED, 2=AVAIL */
+	int32_t  vt_st;        /* -1 absent, 0=UNAVAIL, 1=LIMITED, 2=AVAIL */
+	int32_t  sms_tech;     /* -1 absent, 0=WLAN, 1=WWAN, 2=IWLAN */
+	int32_t  voice_tech;   /* -1 absent, 0=WLAN, 1=WWAN, 2=IWLAN */
+	int32_t  vt_tech;      /* -1 absent, 0=WLAN, 1=WWAN, 2=IWLAN */
+};
+
+enum mpss_ims_phase {
+	MPSS_IMS_P_IMSS_BIND = 0,
+	MPSS_IMS_P_IMSS_PRE_GET,
+	MPSS_IMS_P_IMSA_BIND,
+	MPSS_IMS_P_IMSA_PRE_REG,
+	MPSS_IMS_P_IMSA_PRE_SVC,
+	MPSS_IMS_P_IMSS_SET,
+	MPSS_IMS_P_POST_SETTLE,
+	MPSS_IMS_P_IMSS_POST_GET,
+	MPSS_IMS_P_IMSA_POST_REG,
+	MPSS_IMS_P_IMSA_POST_SVC,
+	MPSS_IMS_P_DONE,
+	MPSS_IMS_P_FAILED,
+};
+
+enum mpss_ims_action {
+	MPSS_IMS_ACT_NONE = 0,
+	MPSS_IMS_ACT_IMSS_BIND,
+	MPSS_IMS_ACT_IMSS_PRE_GET,
+	MPSS_IMS_ACT_IMSA_BIND,
+	MPSS_IMS_ACT_IMSA_PRE_REG,
+	MPSS_IMS_ACT_IMSA_PRE_SVC,
+	MPSS_IMS_ACT_IMSS_SET,
+	MPSS_IMS_ACT_IMSS_POST_GET,
+	MPSS_IMS_ACT_IMSA_POST_REG,
+	MPSS_IMS_ACT_IMSA_POST_SVC,
+	MPSS_IMS_ACT_TIMEOUT_RETRY,
+	MPSS_IMS_ACT_DONE_SKIPPED,
+	MPSS_IMS_ACT_DONE_OK,
+	MPSS_IMS_ACT_GIVE_UP,
+};
+
+struct mpss_ims_quiesce {
+	enum mpss_ims_phase       phase;
+	bool                      inflight;
+	bool                      imss_bound;
+	bool                      imsa_bound;
+	bool                      set_needed;
+	bool                      set_done;
+	uint8_t                   retries;
+	uint16_t                  pending_txn;
+	uint16_t                  next_txn;
+	uint64_t                  step_sent_ms;
+	uint64_t                  next_try_ms;
+	uint32_t                  ind_cnt;
+	struct mpss_imss_svc_info imss_before;
+	struct mpss_imss_svc_info imss_after;
+	struct mpss_imsa_status   imsa_before;
+	struct mpss_imsa_status   imsa_after;
+};
+
+static const char *
+mpss_ims_phase_name(enum mpss_ims_phase p)
+{
+	switch (p) {
+	case MPSS_IMS_P_IMSS_BIND:     return "imss_bind";
+	case MPSS_IMS_P_IMSS_PRE_GET:  return "imss_pre_get";
+	case MPSS_IMS_P_IMSA_BIND:     return "imsa_bind";
+	case MPSS_IMS_P_IMSA_PRE_REG:  return "imsa_pre_reg";
+	case MPSS_IMS_P_IMSA_PRE_SVC:  return "imsa_pre_svc";
+	case MPSS_IMS_P_IMSS_SET:      return "imss_set";
+	case MPSS_IMS_P_POST_SETTLE:   return "post_settle";
+	case MPSS_IMS_P_IMSS_POST_GET: return "imss_post_get";
+	case MPSS_IMS_P_IMSA_POST_REG: return "imsa_post_reg";
+	case MPSS_IMS_P_IMSA_POST_SVC: return "imsa_post_svc";
+	case MPSS_IMS_P_DONE:          return "done";
+	case MPSS_IMS_P_FAILED:        return "failed";
+	default:                       return "unknown";
+	}
+}
+
+static void
+mpss_imss_svc_info_init(struct mpss_imss_svc_info *info)
+{
+	if (info == NULL) {
+		return;
+	}
+	memset(info, 0, sizeof(*info));
+	info->res = 1U;
+	info->settings_err = -1;
+	info->volte = -1;
+	info->vt = -1;
+	info->wfc = -1;
+	info->ims_en = -1;
+	info->ut = -1;
+	info->sms = -1;
+	info->ussd = -1;
+}
+
+static void
+mpss_imsa_status_init(struct mpss_imsa_status *st)
+{
+	if (st == NULL) {
+		return;
+	}
+	memset(st, 0, sizeof(*st));
+	st->reg_res = 1U;
+	st->reg_state = -1;
+	st->reg_tech = -1;
+	st->svc_res = 1U;
+	st->sms_st = -1;
+	st->voice_st = -1;
+	st->vt_st = -1;
+	st->sms_tech = -1;
+	st->voice_tech = -1;
+	st->vt_tech = -1;
+}
+
+static void
+mpss_ims_quiesce_reset(struct mpss_ims_quiesce *st)
+{
+	if (st == NULL) {
+		return;
+	}
+	memset(st, 0, sizeof(*st));
+	st->phase = MPSS_IMS_P_IMSS_BIND;
+	mpss_imss_svc_info_init(&st->imss_before);
+	mpss_imss_svc_info_init(&st->imss_after);
+	mpss_imsa_status_init(&st->imsa_before);
+	mpss_imsa_status_init(&st->imsa_after);
+}
+
+static bool
+mpss_ims_encode_imss_bind(uint32_t sub_type, uint8_t *out, uint32_t cap, uint32_t *len_out)
+{
+	uint32_t pos = 7U;
+	uint8_t u4[4];
+
+	if (out == NULL || len_out == NULL || cap < 14U) {
+		return false;
+	}
+	m4_wr_le32(u4, sub_type);
+	if (!m1_tlv_put(out, cap, &pos, 0x01U, u4, 4U)) {
+		return false;
+	}
+	*len_out = pos;
+	return true;
+}
+
+static bool
+mpss_ims_encode_imss_set_disable_keep_volte(uint8_t *out, uint32_t cap, uint32_t *len_out)
+{
+	uint32_t pos = 7U;
+	uint8_t volte_on = 1U;
+	uint8_t ims_off = 0U;
+
+	if (out == NULL || len_out == NULL || cap < 15U) {
+		return false;
+	}
+	/*
+	 * Explicitly keep TLV 0x10 (VoLTE) = 1 so carrier_policy.xml never drops to CS_ONLY,
+	 * while setting TLV 0x18 (IMS Service Enabled) = 0 to deregister Modem ims_task and
+	 * remove qpdplnet DL IPA filters so AP CommCenter/libIPTelephony owns pdp_ip1 SIP/RTP.
+	 */
+	if (!m1_tlv_put(out, cap, &pos, 0x10U, &volte_on, 1U) ||
+	    !m1_tlv_put(out, cap, &pos, 0x18U, &ims_off, 1U)) {
+		return false;
+	}
+	*len_out = pos;
+	return true;
+}
+
+static bool
+mpss_ims_encode_imsa_bind(uint32_t sub_type, uint8_t *out, uint32_t cap, uint32_t *len_out)
+{
+	uint32_t pos = 7U;
+	uint8_t u4[4];
+
+	if (out == NULL || len_out == NULL || cap < 14U) {
+		return false;
+	}
+	m4_wr_le32(u4, sub_type);
+	if (!m1_tlv_put(out, cap, &pos, 0x10U, u4, 4U)) {
+		return false;
+	}
+	*len_out = pos;
+	return true;
+}
+
+static bool
+mpss_ims_parse_imss_result(const uint8_t *tlvs, uint32_t tlv_len,
+    uint16_t *res_out, uint16_t *err_out, int32_t *settings_err_out)
+{
+	uint16_t res = 1U, err = 0U;
+	int32_t serr = -1;
+	uint32_t off = 0U;
+	bool saw_res = false;
+
+	if (res_out != NULL) *res_out = 1U;
+	if (err_out != NULL) *err_out = 0U;
+	if (settings_err_out != NULL) *settings_err_out = -1;
+	if (!m2_validate_tlv_stream(tlvs, tlv_len, false, NULL, NULL)) {
+		return false;
+	}
+	while (off + 3U <= tlv_len) {
+		uint8_t t = tlvs[off];
+		uint16_t l = m2_le16(tlvs + off + 1U);
+		if (t == 0x02U && l == 4U) {
+			saw_res = true;
+			res = m2_le16(tlvs + off + 3U);
+			err = m2_le16(tlvs + off + 5U);
+		} else if (t == 0x10U && l >= 4U) {
+			serr = (int32_t)m4_le32(tlvs + off + 3U);
+		}
+		off += 3U + (uint32_t)l;
+	}
+	if (res_out != NULL) *res_out = res;
+	if (err_out != NULL) *err_out = err;
+	if (settings_err_out != NULL) *settings_err_out = serr;
+	return saw_res;
+}
+
+static bool
+mpss_ims_parse_imss_get_rsp(const uint8_t *tlvs, uint32_t tlv_len, struct mpss_imss_svc_info *out)
+{
+	uint32_t off = 0U;
+	bool saw_res = false;
+
+	if (out == NULL) {
+		return false;
+	}
+	mpss_imss_svc_info_init(out);
+	if (!m2_validate_tlv_stream(tlvs, tlv_len, false, NULL, NULL)) {
+		return false;
+	}
+	while (off + 3U <= tlv_len) {
+		uint8_t t = tlvs[off];
+		uint16_t l = m2_le16(tlvs + off + 1U);
+		if (t == 0x02U && l == 4U) {
+			saw_res = true;
+			out->res = m2_le16(tlvs + off + 3U);
+			out->err = m2_le16(tlvs + off + 5U);
+		} else if (t == 0x10U && l >= 4U) {
+			out->settings_err = (int32_t)m4_le32(tlvs + off + 3U);
+		} else if (l >= 1U) {
+			int8_t b = (int8_t)(tlvs[off + 3U] != 0U ? 1 : 0);
+			if (t == 0x11U) {
+				out->volte = b;
+			} else if (t == 0x12U) {
+				out->vt = b;
+			} else if (t == 0x15U) {
+				out->wfc = b;
+			} else if (t == 0x19U) {
+				out->ims_en = b;
+			} else if (t == 0x1AU) {
+				out->ut = b;
+			} else if (t == 0x1BU) {
+				out->sms = b;
+			} else if (t == 0x1DU) {
+				out->ussd = b;
+			}
+		}
+		off += 3U + (uint32_t)l;
+	}
+	out->valid = saw_res && (out->res == 0U) && (out->settings_err <= 0);
+	return saw_res;
+}
+
+static bool
+mpss_ims_parse_imss_ind(const uint8_t *tlvs, uint32_t tlv_len, struct mpss_imss_svc_info *out)
+{
+	uint32_t off = 0U;
+
+	if (out == NULL) {
+		return false;
+	}
+	mpss_imss_svc_info_init(out);
+	if (!m2_validate_tlv_stream(tlvs, tlv_len, false, NULL, NULL)) {
+		return false;
+	}
+	while (off + 3U <= tlv_len) {
+		uint8_t t = tlvs[off];
+		uint16_t l = m2_le16(tlvs + off + 1U);
+		if (l >= 1U) {
+			int8_t b = (int8_t)(tlvs[off + 3U] != 0U ? 1 : 0);
+			if (t == 0x10U) {
+				out->volte = b;
+			} else if (t == 0x18U) {
+				out->ims_en = b;
+			}
+		}
+		off += 3U + (uint32_t)l;
+	}
+	out->res = 0U;
+	out->err = 0U;
+	out->valid = true;
+	return true;
+}
+
+static bool
+mpss_ims_parse_imsa_reg_rsp(const uint8_t *tlvs, uint32_t tlv_len, struct mpss_imsa_status *out)
+{
+	uint32_t off = 0U;
+	bool saw_res = false;
+	bool has_new_reg = false;
+
+	if (out == NULL) {
+		return false;
+	}
+	out->reg_valid = false;
+	out->reg_res = 1U;
+	out->reg_err = 0U;
+	out->reg_state = -1;
+	out->reg_tech = -1;
+	out->reg_err_code = 0U;
+	if (!m2_validate_tlv_stream(tlvs, tlv_len, false, NULL, NULL)) {
+		return false;
+	}
+	while (off + 3U <= tlv_len) {
+		uint8_t t = tlvs[off];
+		uint16_t l = m2_le16(tlvs + off + 1U);
+		if (t == 0x02U && l == 4U) {
+			saw_res = true;
+			out->reg_res = m2_le16(tlvs + off + 3U);
+			out->reg_err = m2_le16(tlvs + off + 5U);
+		} else if (t == 0x10U && l >= 1U && !has_new_reg) {
+			out->reg_state = (int32_t)tlvs[off + 3U];
+		} else if (t == 0x11U && l >= 2U) {
+			out->reg_err_code = m2_le16(tlvs + off + 3U);
+		} else if (t == 0x12U && l >= 4U) {
+			has_new_reg = true;
+			out->reg_state = (int32_t)m4_le32(tlvs + off + 3U);
+		} else if (t == 0x14U && l >= 4U) {
+			out->reg_tech = (int32_t)m4_le32(tlvs + off + 3U);
+		}
+		/* TLV 0x13 (registration error string) is deliberately never stored or logged (zero-PII). */
+		off += 3U + (uint32_t)l;
+	}
+	out->reg_valid = saw_res && (out->reg_res == 0U);
+	return saw_res;
+}
+
+static bool
+mpss_ims_parse_imsa_svc_rsp(const uint8_t *tlvs, uint32_t tlv_len, struct mpss_imsa_status *out)
+{
+	uint32_t off = 0U;
+	bool saw_res = false;
+
+	if (out == NULL) {
+		return false;
+	}
+	out->svc_valid = false;
+	out->svc_res = 1U;
+	out->svc_err = 0U;
+	out->sms_st = -1;
+	out->voice_st = -1;
+	out->vt_st = -1;
+	out->sms_tech = -1;
+	out->voice_tech = -1;
+	out->vt_tech = -1;
+	if (!m2_validate_tlv_stream(tlvs, tlv_len, false, NULL, NULL)) {
+		return false;
+	}
+	while (off + 3U <= tlv_len) {
+		uint8_t t = tlvs[off];
+		uint16_t l = m2_le16(tlvs + off + 1U);
+		if (t == 0x02U && l == 4U) {
+			saw_res = true;
+			out->svc_res = m2_le16(tlvs + off + 3U);
+			out->svc_err = m2_le16(tlvs + off + 5U);
+		} else if (l >= 4U) {
+			int32_t v = (int32_t)m4_le32(tlvs + off + 3U);
+			if (t == 0x10U) {
+				out->sms_st = v;
+			} else if (t == 0x11U) {
+				out->voice_st = v;
+			} else if (t == 0x12U) {
+				out->vt_st = v;
+			} else if (t == 0x13U) {
+				out->sms_tech = v;
+			} else if (t == 0x14U) {
+				out->voice_tech = v;
+			} else if (t == 0x15U) {
+				out->vt_tech = v;
+			}
+		}
+		off += 3U + (uint32_t)l;
+	}
+	out->svc_valid = saw_res && (out->svc_res == 0U);
+	return saw_res;
+}
+
+static bool
+mpss_ims_phase_is_imsa(enum mpss_ims_phase p)
+{
+	return p == MPSS_IMS_P_IMSA_BIND || p == MPSS_IMS_P_IMSA_PRE_REG ||
+	    p == MPSS_IMS_P_IMSA_PRE_SVC || p == MPSS_IMS_P_IMSA_POST_REG ||
+	    p == MPSS_IMS_P_IMSA_POST_SVC;
+}
+
+static enum mpss_ims_action
+mpss_ims_issue_step(struct mpss_ims_quiesce *st, enum mpss_ims_action act, uint64_t now)
+{
+	st->inflight = true;
+	st->step_sent_ms = now;
+	st->pending_txn = (uint16_t)(0x5100U + (++st->next_txn & 0x00FFU));
+	return act;
+}
+
+static enum mpss_ims_action
+mpss_ims_quiesce_eval(struct mpss_ims_quiesce *st, bool enabled, bool imss_found,
+    bool imsa_found, uint64_t now)
+{
+	if (st == NULL || !enabled || st->phase == MPSS_IMS_P_DONE || st->phase == MPSS_IMS_P_FAILED) {
+		return MPSS_IMS_ACT_NONE;
+	}
+	if (st->inflight) {
+		if (now >= st->step_sent_ms && (now - st->step_sent_ms) >= MPSS_IMS_STEP_TMO_MS) {
+			st->inflight = false;
+			st->pending_txn = 0U;
+			if (mpss_ims_phase_is_imsa(st->phase)) {
+				/* Never let read-only IMSA telemetry timeout block IMSS 0x008F disable. */
+				if (st->phase == MPSS_IMS_P_IMSA_POST_REG || st->phase == MPSS_IMS_P_IMSA_POST_SVC) {
+					st->phase = MPSS_IMS_P_DONE;
+					return MPSS_IMS_ACT_DONE_OK;
+				}
+				if (!st->set_needed) {
+					st->phase = MPSS_IMS_P_DONE;
+					return MPSS_IMS_ACT_DONE_SKIPPED;
+				}
+				st->phase = MPSS_IMS_P_IMSS_SET;
+				st->next_try_ms = now;
+				return MPSS_IMS_ACT_NONE;
+			}
+			if (st->retries < MPSS_IMS_MAX_RETRIES) {
+				st->retries++;
+				st->next_try_ms = now + MPSS_IMS_RETRY_BACKOFF_MS;
+				return MPSS_IMS_ACT_TIMEOUT_RETRY;
+			}
+			st->phase = MPSS_IMS_P_FAILED;
+			return MPSS_IMS_ACT_GIVE_UP;
+		}
+		return MPSS_IMS_ACT_NONE;
+	}
+	if (now < st->next_try_ms) {
+		return MPSS_IMS_ACT_NONE;
+	}
+	if (st->phase == MPSS_IMS_P_POST_SETTLE) {
+		st->phase = MPSS_IMS_P_IMSS_POST_GET;
+	}
+	switch (st->phase) {
+	case MPSS_IMS_P_IMSS_BIND:
+		return imss_found ? mpss_ims_issue_step(st, MPSS_IMS_ACT_IMSS_BIND, now) : MPSS_IMS_ACT_NONE;
+	case MPSS_IMS_P_IMSS_PRE_GET:
+		return imss_found ? mpss_ims_issue_step(st, MPSS_IMS_ACT_IMSS_PRE_GET, now) : MPSS_IMS_ACT_NONE;
+	case MPSS_IMS_P_IMSA_BIND:
+		if (imsa_found) {
+			return mpss_ims_issue_step(st, MPSS_IMS_ACT_IMSA_BIND, now);
+		}
+		if (!st->set_needed) {
+			st->phase = MPSS_IMS_P_DONE;
+			return MPSS_IMS_ACT_DONE_SKIPPED;
+		}
+		st->phase = MPSS_IMS_P_IMSS_SET;
+		return imss_found ? mpss_ims_issue_step(st, MPSS_IMS_ACT_IMSS_SET, now) : MPSS_IMS_ACT_NONE;
+	case MPSS_IMS_P_IMSA_PRE_REG:
+		if (imsa_found && st->imsa_bound) {
+			return mpss_ims_issue_step(st, MPSS_IMS_ACT_IMSA_PRE_REG, now);
+		}
+		if (!st->set_needed) {
+			st->phase = MPSS_IMS_P_DONE;
+			return MPSS_IMS_ACT_DONE_SKIPPED;
+		}
+		st->phase = MPSS_IMS_P_IMSS_SET;
+		return imss_found ? mpss_ims_issue_step(st, MPSS_IMS_ACT_IMSS_SET, now) : MPSS_IMS_ACT_NONE;
+	case MPSS_IMS_P_IMSA_PRE_SVC:
+		if (imsa_found && st->imsa_bound) {
+			return mpss_ims_issue_step(st, MPSS_IMS_ACT_IMSA_PRE_SVC, now);
+		}
+		if (!st->set_needed) {
+			st->phase = MPSS_IMS_P_DONE;
+			return MPSS_IMS_ACT_DONE_SKIPPED;
+		}
+		st->phase = MPSS_IMS_P_IMSS_SET;
+		return imss_found ? mpss_ims_issue_step(st, MPSS_IMS_ACT_IMSS_SET, now) : MPSS_IMS_ACT_NONE;
+	case MPSS_IMS_P_IMSS_SET:
+		if (!st->set_needed) {
+			st->phase = MPSS_IMS_P_DONE;
+			return MPSS_IMS_ACT_DONE_SKIPPED;
+		}
+		return imss_found ? mpss_ims_issue_step(st, MPSS_IMS_ACT_IMSS_SET, now) : MPSS_IMS_ACT_NONE;
+	case MPSS_IMS_P_IMSS_POST_GET:
+		if (!imss_found) {
+			st->phase = MPSS_IMS_P_DONE;
+			return MPSS_IMS_ACT_DONE_OK;
+		}
+		return mpss_ims_issue_step(st, MPSS_IMS_ACT_IMSS_POST_GET, now);
+	case MPSS_IMS_P_IMSA_POST_REG:
+		if (imsa_found && st->imsa_bound) {
+			return mpss_ims_issue_step(st, MPSS_IMS_ACT_IMSA_POST_REG, now);
+		}
+		st->phase = MPSS_IMS_P_DONE;
+		return MPSS_IMS_ACT_DONE_OK;
+	case MPSS_IMS_P_IMSA_POST_SVC:
+		if (imsa_found && st->imsa_bound) {
+			return mpss_ims_issue_step(st, MPSS_IMS_ACT_IMSA_POST_SVC, now);
+		}
+		st->phase = MPSS_IMS_P_DONE;
+		return MPSS_IMS_ACT_DONE_OK;
+	default:
+		return MPSS_IMS_ACT_NONE;
+	}
+}
+
+static void
+mpss_ims_quiesce_on_tx_err(struct mpss_ims_quiesce *st, uint64_t now)
+{
+	if (st == NULL) {
+		return;
+	}
+	st->inflight = false;
+	st->pending_txn = 0U;
+	if (mpss_ims_phase_is_imsa(st->phase)) {
+		if (st->phase == MPSS_IMS_P_IMSA_POST_REG || st->phase == MPSS_IMS_P_IMSA_POST_SVC) {
+			st->phase = MPSS_IMS_P_DONE;
+		} else {
+			st->phase = st->set_needed ? MPSS_IMS_P_IMSS_SET : MPSS_IMS_P_DONE;
+		}
+		st->next_try_ms = now;
+		return;
+	}
+	if (st->retries < MPSS_IMS_MAX_RETRIES) {
+		st->retries++;
+		st->next_try_ms = now + MPSS_IMS_RETRY_BACKOFF_MS;
+	} else {
+		st->phase = MPSS_IMS_P_FAILED;
+	}
+}
+
+static bool
+mpss_ims_quiesce_on_rsp(struct mpss_ims_quiesce *st, bool is_imsa, uint16_t txn, uint16_t msg_id,
+    const uint8_t *tlvs, uint32_t tlv_len, uint64_t now,
+    bool *parsed_ok_out, uint16_t *qmi_res_out, uint16_t *qmi_err_out, int32_t *serr_out)
+{
+	bool parsed = false;
+	uint16_t res = 1U, err = 0U;
+	int32_t serr = -1;
+
+	if (parsed_ok_out != NULL) *parsed_ok_out = false;
+	if (qmi_res_out != NULL) *qmi_res_out = 1U;
+	if (qmi_err_out != NULL) *qmi_err_out = 0U;
+	if (serr_out != NULL) *serr_out = -1;
+	if (st == NULL || !st->inflight || txn != st->pending_txn) {
+		return false;
+	}
+
+	switch (st->phase) {
+	case MPSS_IMS_P_IMSS_BIND:
+		if (is_imsa || msg_id != QMI_IMSS_BIND_SUB) {
+			return false;
+		}
+		st->inflight = false;
+		st->pending_txn = 0U;
+		parsed = mpss_ims_parse_imss_result(tlvs, tlv_len, &res, &err, &serr);
+		if (parsed && ((res == 0U && serr <= 0) || (res == 1U && err == QMI_IMS_ERR_NO_EFFECT))) {
+			st->imss_bound = true;
+			st->phase = MPSS_IMS_P_IMSS_PRE_GET;
+		} else if (st->retries < MPSS_IMS_MAX_RETRIES) {
+			st->retries++;
+			st->next_try_ms = now + MPSS_IMS_RETRY_BACKOFF_MS;
+		} else {
+			st->phase = MPSS_IMS_P_FAILED;
+		}
+		break;
+	case MPSS_IMS_P_IMSS_PRE_GET: {
+		if (is_imsa || msg_id != QMI_IMSS_GET_SVC_ENABLE) {
+			return false;
+		}
+		st->inflight = false;
+		st->pending_txn = 0U;
+		struct mpss_imss_svc_info info;
+		parsed = mpss_ims_parse_imss_get_rsp(tlvs, tlv_len, &info);
+		res = info.res;
+		err = info.err;
+		serr = info.settings_err;
+		st->imss_before = info;
+		if (parsed && info.valid) {
+			st->set_needed = (info.ims_en != 0);
+			st->phase = MPSS_IMS_P_IMSA_BIND;
+		} else if (st->retries < MPSS_IMS_MAX_RETRIES) {
+			st->retries++;
+			st->next_try_ms = now + MPSS_IMS_RETRY_BACKOFF_MS;
+		} else {
+			st->phase = MPSS_IMS_P_FAILED;
+		}
+		break;
+	}
+	case MPSS_IMS_P_IMSA_BIND:
+		if (!is_imsa || msg_id != QMI_IMSA_BIND_SUB) {
+			return false;
+		}
+		st->inflight = false;
+		st->pending_txn = 0U;
+		parsed = mpss_ims_parse_imss_result(tlvs, tlv_len, &res, &err, &serr);
+		if (parsed && (res == 0U || (res == 1U && err == QMI_IMS_ERR_NO_EFFECT))) {
+			st->imsa_bound = true;
+			st->phase = MPSS_IMS_P_IMSA_PRE_REG;
+		} else {
+			st->phase = st->set_needed ? MPSS_IMS_P_IMSS_SET : MPSS_IMS_P_DONE;
+		}
+		break;
+	case MPSS_IMS_P_IMSA_PRE_REG:
+		if (!is_imsa || msg_id != QMI_IMSA_GET_REG_STATUS) {
+			return false;
+		}
+		st->inflight = false;
+		st->pending_txn = 0U;
+		parsed = mpss_ims_parse_imsa_reg_rsp(tlvs, tlv_len, &st->imsa_before);
+		res = st->imsa_before.reg_res;
+		err = st->imsa_before.reg_err;
+		st->phase = MPSS_IMS_P_IMSA_PRE_SVC;
+		break;
+	case MPSS_IMS_P_IMSA_PRE_SVC:
+		if (!is_imsa || msg_id != QMI_IMSA_GET_SVC_STATUS) {
+			return false;
+		}
+		st->inflight = false;
+		st->pending_txn = 0U;
+		parsed = mpss_ims_parse_imsa_svc_rsp(tlvs, tlv_len, &st->imsa_before);
+		res = st->imsa_before.svc_res;
+		err = st->imsa_before.svc_err;
+		st->phase = st->set_needed ? MPSS_IMS_P_IMSS_SET : MPSS_IMS_P_DONE;
+		break;
+	case MPSS_IMS_P_IMSS_SET:
+		if (is_imsa || msg_id != QMI_IMSS_SET_SVC_ENABLE) {
+			return false;
+		}
+		st->inflight = false;
+		st->pending_txn = 0U;
+		parsed = mpss_ims_parse_imss_result(tlvs, tlv_len, &res, &err, &serr);
+		if (parsed && res == 0U && serr <= 0) {
+			st->set_done = true;
+			st->phase = MPSS_IMS_P_POST_SETTLE;
+			st->next_try_ms = now + MPSS_IMS_POST_SETTLE_MS;
+		} else if (st->retries < MPSS_IMS_MAX_RETRIES) {
+			st->retries++;
+			st->next_try_ms = now + MPSS_IMS_RETRY_BACKOFF_MS;
+		} else {
+			st->phase = MPSS_IMS_P_FAILED;
+		}
+		break;
+	case MPSS_IMS_P_IMSS_POST_GET: {
+		if (is_imsa || msg_id != QMI_IMSS_GET_SVC_ENABLE) {
+			return false;
+		}
+		st->inflight = false;
+		st->pending_txn = 0U;
+		struct mpss_imss_svc_info info;
+		parsed = mpss_ims_parse_imss_get_rsp(tlvs, tlv_len, &info);
+		res = info.res;
+		err = info.err;
+		serr = info.settings_err;
+		st->imss_after = info;
+		if (parsed && info.valid) {
+			st->phase = st->imsa_bound ? MPSS_IMS_P_IMSA_POST_REG : MPSS_IMS_P_DONE;
+		} else if (st->retries < MPSS_IMS_MAX_RETRIES) {
+			st->retries++;
+			st->next_try_ms = now + MPSS_IMS_RETRY_BACKOFF_MS;
+		} else {
+			st->phase = st->imsa_bound ? MPSS_IMS_P_IMSA_POST_REG : MPSS_IMS_P_DONE;
+		}
+		break;
+	}
+	case MPSS_IMS_P_IMSA_POST_REG:
+		if (!is_imsa || msg_id != QMI_IMSA_GET_REG_STATUS) {
+			return false;
+		}
+		st->inflight = false;
+		st->pending_txn = 0U;
+		parsed = mpss_ims_parse_imsa_reg_rsp(tlvs, tlv_len, &st->imsa_after);
+		res = st->imsa_after.reg_res;
+		err = st->imsa_after.reg_err;
+		st->phase = MPSS_IMS_P_IMSA_POST_SVC;
+		break;
+	case MPSS_IMS_P_IMSA_POST_SVC:
+		if (!is_imsa || msg_id != QMI_IMSA_GET_SVC_STATUS) {
+			return false;
+		}
+		st->inflight = false;
+		st->pending_txn = 0U;
+		parsed = mpss_ims_parse_imsa_svc_rsp(tlvs, tlv_len, &st->imsa_after);
+		res = st->imsa_after.svc_res;
+		err = st->imsa_after.svc_err;
+		st->phase = MPSS_IMS_P_DONE;
+		break;
+	default:
+		return false;
+	}
+	if (parsed_ok_out != NULL) *parsed_ok_out = parsed;
+	if (qmi_res_out != NULL) *qmi_res_out = res;
+	if (qmi_err_out != NULL) *qmi_err_out = err;
+	if (serr_out != NULL) *serr_out = serr;
+	return true;
+}
+
 #endif /* !HAKIOS_MODEM_M1_HOST_TEST || HAKIOS_MODEM_M2_HOST_TEST */
 
 /* ==========================================================================================
@@ -8007,6 +8757,14 @@ struct mpss_m1_summary {
 	uint32_t servreg_ind;
 	uint32_t servreg_ack;
 	uint32_t servreg_state;
+	uint8_t  ims_phase;
+	int8_t   ims_en_before;
+	int8_t   ims_en_after;
+	int8_t   ims_volte_before;
+	int8_t   ims_volte_after;
+	int32_t  ims_reg_before;
+	int32_t  ims_reg_after;
+	uint8_t  ims_retries;
 	char     crash_reason[256];
 };
 
@@ -8015,6 +8773,12 @@ static struct mpss_m1_summary m1_stats = {
 	.efs_verify_rc = -1,
 	.dms_op_mode = -1,
 	.servreg_state = QMI_SERVREG_STATE_UNINIT,
+	.ims_en_before = -1,
+	.ims_en_after = -1,
+	.ims_volte_before = -1,
+	.ims_volte_after = -1,
+	.ims_reg_before = -1,
+	.ims_reg_after = -1,
 };
 
 static int32_t
@@ -8063,7 +8827,8 @@ sysctl_nx789j_mpss_m1(__unused struct sysctl_oid *oidp, __unused void *arg1, __u
 	    "tftp(rrq=%u/%u,wrq=%u/%u,err=%u,rej=%u,req=%u,tx=%lluB,rx=%lluB) "
 	    "dhms(u=%llu/%lluK,s=%u,q=%u,a=%u,f=%u) "
 	    "rmtfs(o=%u,a=%u,r=%u/%lluB,w=%u/%lluB,e=%u) "
-	    "ssreq(rx=%u,pr=%u) servreg(reg=%u,i=%u,a=%u,st=0x%x) crash=%s",
+	    "ssreq(rx=%u,pr=%u) servreg(reg=%u,i=%u,a=%u,st=0x%x) "
+	    "ims(st=%s,en=%d->%d,v=%d->%d,reg=%d->%d,r=%u) crash=%s",
 	    s.state, s.keep, (unsigned long long)up_s,
 	    s.ssr_crashes, s.ssr_restarts, s.ssr_max,
 	    s.efs_ready ? 1U : 0U, s.efs_verify_rc,
@@ -8080,6 +8845,10 @@ sysctl_nx789j_mpss_m1(__unused struct sysctl_oid *oidp, __unused void *arg1, __u
 	    s.rmtfs_wr_ops, (unsigned long long)s.rmtfs_wr_bytes, s.rmtfs_errs,
 	    s.ssreq_rx, s.ssreq_periph,
 	    s.servreg_reg ? 1U : 0U, s.servreg_ind, s.servreg_ack, s.servreg_state,
+	    mpss_ims_phase_name((enum mpss_ims_phase)s.ims_phase),
+	    (int)s.ims_en_before, (int)s.ims_en_after,
+	    (int)s.ims_volte_before, (int)s.ims_volte_after,
+	    s.ims_reg_before, s.ims_reg_after, (unsigned)s.ims_retries,
 	    s.crash_reason[0] ? s.crash_reason : "clean");
 	return sysctl_io_string(req, buf, sizeof(buf), 0, NULL);
 }
@@ -8224,6 +8993,14 @@ struct mpss_m1_ctx {
 	bool                     wds_found;
 	uint32_t                 wds_node;
 	uint32_t                 wds_port;
+	bool                     ims_quiesce_en;
+	bool                     imss_found;
+	uint32_t                 imss_node;
+	uint32_t                 imss_port;
+	bool                     imsa_found;
+	uint32_t                 imsa_node;
+	uint32_t                 imsa_port;
+	struct mpss_ims_quiesce  ims;
 	struct mpss_ipa_smoke_info smoke;
 	struct mpss_m4_wda_fmt   smoke_wda_get_fmt;
 	struct mpss_bb_ready_gate bb_ready_gate;
@@ -8688,18 +9465,18 @@ m1_gps_tx_reset(struct mpss_m1_ctx *ctx)
 	lck_mtx_unlock(&m1_gps_tx_lock);
 }
 
-static void
+static int
 m1_bb_qrtr_del_client(void *opaque, uint32_t local_port)
 {
 	struct mpss_m1_ctx *ctx = (struct mpss_m1_ctx *)opaque;
 	if (ctx == NULL || !ctx->gl.open || ctx->gl.broken) {
-		return;
+		return EIO;
 	}
 	struct mpss_qrtr_ctrl dc = {
 		.cmd = QRTR_PKT_DEL_CLIENT,
 		.w = { QRTR_NODE_APPS, local_port, 0U, 0U },
 	};
-	(void)qrtr_send_try(ctx, QRTR_PKT_DEL_CLIENT, QRTR_PORT_CTRL, 0U, QRTR_PORT_CTRL,
+	return qrtr_send_try(ctx, QRTR_PKT_DEL_CLIENT, QRTR_PORT_CTRL, 0U, QRTR_PORT_CTRL,
 	    &dc, (uint32_t)sizeof(dc));
 }
 
@@ -9973,6 +10750,208 @@ mpss_m4_smoke_step(struct mpss_m1_ctx *ctx, uint64_t now)
 	}
 }
 
+/* ---- P0-2 Tier 1: Zero-EFS Modem IMS Quiesce runtime driver (IMSS svc=18 + IMSA svc=33) ---- */
+
+static void
+mpss_ims_log_done(const struct mpss_ims_quiesce *st, const char *reason)
+{
+	say("mpss-ims:  done (%s: ims_en %d->%d volte %d->%d reg %d->%d retries=%u)\n",
+	    reason != NULL ? reason : "ok",
+	    (int)st->imss_before.ims_en, (int)st->imss_after.ims_en,
+	    (int)st->imss_before.volte, (int)st->imss_after.volte,
+	    st->imsa_before.reg_state, st->imsa_after.reg_state,
+	    (unsigned)st->retries);
+}
+
+static void
+mpss_ims_quiesce_step(struct mpss_m1_ctx *ctx, uint64_t now)
+{
+	uint8_t pkt[24];
+	uint32_t plen = 7U;
+	uint32_t lport = QRTR_LOCAL_PORT_IMSS;
+	uint32_t dnode = ctx->imss_node;
+	uint32_t dport = ctx->imss_port;
+	uint16_t msg_id = 0U;
+	enum mpss_ims_phase prev_phase = ctx->ims.phase;
+	enum mpss_ims_action act = mpss_ims_quiesce_eval(&ctx->ims, ctx->ims_quiesce_en,
+	    ctx->imss_found, ctx->imsa_found, now);
+
+	if (act == MPSS_IMS_ACT_NONE) {
+		return;
+	}
+	if (act == MPSS_IMS_ACT_TIMEOUT_RETRY) {
+		say("mpss-ims:  step=%s timeout -> retry #%u in %llu ms\n",
+		    mpss_ims_phase_name(prev_phase), (unsigned)ctx->ims.retries,
+		    (unsigned long long)MPSS_IMS_RETRY_BACKOFF_MS);
+		return;
+	}
+	if (act == MPSS_IMS_ACT_DONE_SKIPPED) {
+		mpss_ims_log_done(&ctx->ims, "already_disabled");
+		return;
+	}
+	if (act == MPSS_IMS_ACT_DONE_OK) {
+		mpss_ims_log_done(&ctx->ims, "quiesced");
+		return;
+	}
+	if (act == MPSS_IMS_ACT_GIVE_UP) {
+		say("mpss-ims:  give_up at step=%s after %u retries (non-fatal)\n",
+		    mpss_ims_phase_name(prev_phase), (unsigned)ctx->ims.retries);
+		return;
+	}
+
+	memset(pkt, 0, sizeof(pkt));
+	switch (act) {
+	case MPSS_IMS_ACT_IMSS_BIND:
+		msg_id = QMI_IMSS_BIND_SUB;
+		if (!mpss_ims_encode_imss_bind(QMI_IMS_SUB_PRIMARY, pkt, (uint32_t)sizeof(pkt), &plen)) {
+			mpss_ims_quiesce_on_tx_err(&ctx->ims, now);
+			return;
+		}
+		break;
+	case MPSS_IMS_ACT_IMSS_PRE_GET:
+	case MPSS_IMS_ACT_IMSS_POST_GET:
+		msg_id = QMI_IMSS_GET_SVC_ENABLE;
+		plen = 7U;
+		break;
+	case MPSS_IMS_ACT_IMSS_SET:
+		msg_id = QMI_IMSS_SET_SVC_ENABLE;
+		if (!mpss_ims_encode_imss_set_disable_keep_volte(pkt, (uint32_t)sizeof(pkt), &plen)) {
+			mpss_ims_quiesce_on_tx_err(&ctx->ims, now);
+			return;
+		}
+		break;
+	case MPSS_IMS_ACT_IMSA_BIND:
+		lport = QRTR_LOCAL_PORT_IMSA;
+		dnode = ctx->imsa_node;
+		dport = ctx->imsa_port;
+		msg_id = QMI_IMSA_BIND_SUB;
+		if (!mpss_ims_encode_imsa_bind(QMI_IMS_SUB_PRIMARY, pkt, (uint32_t)sizeof(pkt), &plen)) {
+			mpss_ims_quiesce_on_tx_err(&ctx->ims, now);
+			return;
+		}
+		break;
+	case MPSS_IMS_ACT_IMSA_PRE_REG:
+	case MPSS_IMS_ACT_IMSA_POST_REG:
+		lport = QRTR_LOCAL_PORT_IMSA;
+		dnode = ctx->imsa_node;
+		dport = ctx->imsa_port;
+		msg_id = QMI_IMSA_GET_REG_STATUS;
+		plen = 7U;
+		break;
+	case MPSS_IMS_ACT_IMSA_PRE_SVC:
+	case MPSS_IMS_ACT_IMSA_POST_SVC:
+		lport = QRTR_LOCAL_PORT_IMSA;
+		dnode = ctx->imsa_node;
+		dport = ctx->imsa_port;
+		msg_id = QMI_IMSA_GET_SVC_STATUS;
+		plen = 7U;
+		break;
+	default:
+		return;
+	}
+
+	int rc = m1_send_qmi(m1_cb_qmi_tx, ctx, lport, dnode, dport, QMI_FLAG_REQ,
+	    ctx->ims.pending_txn, msg_id, pkt, plen);
+	if (rc != 0) {
+		say("mpss-ims:  tx err step=%s msg=0x%04x rc=%d\n",
+		    mpss_ims_phase_name(ctx->ims.phase), (unsigned)msg_id, rc);
+		mpss_ims_quiesce_on_tx_err(&ctx->ims, now);
+	}
+}
+
+static void
+mpss_ims_handle_rx(struct mpss_m1_ctx *ctx, bool is_imsa, uint32_t src_node, uint32_t src_port,
+    uint8_t flags, uint16_t txn, uint16_t msg_id, const uint8_t *tlvs, uint32_t tlv_len, uint64_t now)
+{
+	if (!is_imsa) {
+		if (!ctx->imss_found || src_node != ctx->imss_node || src_port != ctx->imss_port) {
+			return;
+		}
+		if (flags == QMI_FLAG_IND && msg_id == QMI_IMSS_SVC_ENABLE_IND) {
+			struct mpss_imss_svc_info ind;
+			if (mpss_ims_parse_imss_ind(tlvs, tlv_len, &ind)) {
+				ctx->ims.ind_cnt++;
+				if (ctx->ims.ind_cnt <= 8U) {
+					say("mpss-ims:  imss ind(0x0091 #%u) volte=%d ims_en=%d\n",
+					    ctx->ims.ind_cnt, (int)ind.volte, (int)ind.ims_en);
+				}
+			}
+			return;
+		}
+	} else {
+		if (!ctx->imsa_found || src_node != ctx->imsa_node || src_port != ctx->imsa_port) {
+			return;
+		}
+	}
+	if (flags != QMI_FLAG_RESP) {
+		return;
+	}
+
+	enum mpss_ims_phase prev_phase = ctx->ims.phase;
+	bool parsed = false;
+	uint16_t res = 1U, err = 0U;
+	int32_t serr = -1;
+	if (!mpss_ims_quiesce_on_rsp(&ctx->ims, is_imsa, txn, msg_id, tlvs, tlv_len, now,
+	    &parsed, &res, &err, &serr)) {
+		return;
+	}
+
+	switch (prev_phase) {
+	case MPSS_IMS_P_IMSS_BIND:
+		say("mpss-ims:  imss bind(sub=0) %s (res=%u err=%u serr=%d)\n",
+		    ctx->ims.imss_bound ? "OK" : "ERR", (unsigned)res, (unsigned)err, serr);
+		break;
+	case MPSS_IMS_P_IMSS_PRE_GET:
+		say("mpss-ims:  imss get(before) res=%u err=%u serr=%d volte=%d ims_en=%d vt=%d wfc=%d sms=%d\n",
+		    (unsigned)ctx->ims.imss_before.res, (unsigned)ctx->ims.imss_before.err,
+		    ctx->ims.imss_before.settings_err, (int)ctx->ims.imss_before.volte,
+		    (int)ctx->ims.imss_before.ims_en, (int)ctx->ims.imss_before.vt,
+		    (int)ctx->ims.imss_before.wfc, (int)ctx->ims.imss_before.sms);
+		break;
+	case MPSS_IMS_P_IMSA_BIND:
+		say("mpss-ims:  imsa bind(sub=0) %s (res=%u err=%u)\n",
+		    ctx->ims.imsa_bound ? "OK" : "SKIP", (unsigned)res, (unsigned)err);
+		break;
+	case MPSS_IMS_P_IMSA_PRE_SVC:
+		say("mpss-ims:  imsa(before) reg=%d tech=%d errc=%u svc(v=%d/t=%d sms=%d/t=%d vt=%d)\n",
+		    ctx->ims.imsa_before.reg_state, ctx->ims.imsa_before.reg_tech,
+		    (unsigned)ctx->ims.imsa_before.reg_err_code,
+		    ctx->ims.imsa_before.voice_st, ctx->ims.imsa_before.voice_tech,
+		    ctx->ims.imsa_before.sms_st, ctx->ims.imsa_before.sms_tech,
+		    ctx->ims.imsa_before.vt_st);
+		break;
+	case MPSS_IMS_P_IMSS_SET:
+		say("mpss-ims:  imss set(0x008F volte=1 ims_en=0) %s (res=%u err=%u serr=%d)\n",
+		    ctx->ims.set_done ? "OK" : "ERR", (unsigned)res, (unsigned)err, serr);
+		break;
+	case MPSS_IMS_P_IMSS_POST_GET:
+		say("mpss-ims:  imss get(after) res=%u err=%u serr=%d volte=%d ims_en=%d vt=%d wfc=%d sms=%d\n",
+		    (unsigned)ctx->ims.imss_after.res, (unsigned)ctx->ims.imss_after.err,
+		    ctx->ims.imss_after.settings_err, (int)ctx->ims.imss_after.volte,
+		    (int)ctx->ims.imss_after.ims_en, (int)ctx->ims.imss_after.vt,
+		    (int)ctx->ims.imss_after.wfc, (int)ctx->ims.imss_after.sms);
+		break;
+	case MPSS_IMS_P_IMSA_POST_SVC:
+		say("mpss-ims:  imsa(after) reg=%d tech=%d errc=%u svc(v=%d/t=%d sms=%d/t=%d vt=%d)\n",
+		    ctx->ims.imsa_after.reg_state, ctx->ims.imsa_after.reg_tech,
+		    (unsigned)ctx->ims.imsa_after.reg_err_code,
+		    ctx->ims.imsa_after.voice_st, ctx->ims.imsa_after.voice_tech,
+		    ctx->ims.imsa_after.sms_st, ctx->ims.imsa_after.sms_tech,
+		    ctx->ims.imsa_after.vt_st);
+		break;
+	default:
+		(void)parsed;
+		break;
+	}
+
+	if (prev_phase != MPSS_IMS_P_DONE && ctx->ims.phase == MPSS_IMS_P_DONE) {
+		mpss_ims_log_done(&ctx->ims, ctx->ims.set_done ? "quiesced" : "already_disabled");
+	} else if (prev_phase != MPSS_IMS_P_FAILED && ctx->ims.phase == MPSS_IMS_P_FAILED) {
+		say("mpss-ims:  give_up at step=%s after %u retries (non-fatal)\n",
+		    mpss_ims_phase_name(prev_phase), (unsigned)ctx->ims.retries);
+	}
+}
+
 static void
 mpss_m1_qrtr_handle(struct mpss_m1_ctx *ctx, const uint8_t *data, uint32_t len, uint64_t t_boot)
 {
@@ -10059,6 +11038,10 @@ mpss_m1_qrtr_handle(struct mpss_m1_ctx *ctx, const uint8_t *data, uint32_t len, 
 			mpss_m4_smoke_handle_wds_rx(ctx, flags, msg_id, tlvs, tlv_len, now_ms());
 		} else if (h.dst_port == RW_GPS_QRTR_LOCAL_PORT) {
 			redwood_gps_on_qmi_rx(h.src_node, h.src_port, body, h.size, now_ms());
+		} else if (h.dst_port == QRTR_LOCAL_PORT_IMSS) {
+			mpss_ims_handle_rx(ctx, false, h.src_node, h.src_port, flags, txn, msg_id, tlvs, tlv_len, now_ms());
+		} else if (h.dst_port == QRTR_LOCAL_PORT_IMSA) {
+			mpss_ims_handle_rx(ctx, true, h.src_node, h.src_port, flags, txn, msg_id, tlvs, tlv_len, now_ms());
 		}
 		return;
 	}
@@ -10085,7 +11068,7 @@ mpss_m1_qrtr_handle(struct mpss_m1_ctx *ctx, const uint8_t *data, uint32_t len, 
 		if (q->svcs <= 28U || svc == QMI_SVC_DMS || svc == QMI_SVC_UIM || svc == QMI_SVC_NAS ||
 		    svc == QMI_SVC_EFS || svc == QMI_SVC_IPA || svc == QMI_SVC_SERVREG || svc == QMI_SVC_SSCTL ||
 		    svc == QMI_SVC_DPM_M4 || svc == QMI_SVC_WDA_M4 || svc == QMI_SVC_WDS_M4 ||
-		    svc == RW_GPS_QRTR_SVC_LOC) {
+		    svc == RW_GPS_QRTR_SVC_LOC || svc == QMI_SVC_IMSS || svc == QMI_SVC_IMSA) {
 			say("mpss-m1:   QRTR NEW_SERVER svc=%u v%u.%u @ node %u port %u\n",
 			    svc, ver, idx, node, port);
 		}
@@ -10130,6 +11113,14 @@ mpss_m1_qrtr_handle(struct mpss_m1_ctx *ctx, const uint8_t *data, uint32_t len, 
 			ctx->wds_node = node;
 			ctx->wds_port = port;
 			mpss_m4_smoke_sync_stats(ctx);
+		} else if (svc == QMI_SVC_IMSS && node == 0U && !ctx->imss_found) {
+			ctx->imss_found = true;
+			ctx->imss_node = node;
+			ctx->imss_port = port;
+		} else if (svc == QMI_SVC_IMSA && node == 0U && !ctx->imsa_found) {
+			ctx->imsa_found = true;
+			ctx->imsa_node = node;
+			ctx->imsa_port = port;
 		}
 		if (mpss_m4_ipa_is_mpss_qmi_server(ctx->ipa_hw_started, svc, inst, node)) {
 			ctx->ipa_mpss_found = true;
@@ -10164,6 +11155,12 @@ mpss_m1_qrtr_handle(struct mpss_m1_ctx *ctx, const uint8_t *data, uint32_t len, 
 		if (svc == QMI_SVC_WDS_M4 && ctx->wds_found && node == ctx->wds_node && port == ctx->wds_port) {
 			ctx->wds_found = false;
 			mpss_m4_smoke_sync_stats(ctx);
+		}
+		if (svc == QMI_SVC_IMSS && ctx->imss_found && node == ctx->imss_node && port == ctx->imss_port) {
+			ctx->imss_found = false;
+		}
+		if (svc == QMI_SVC_IMSA && ctx->imsa_found && node == ctx->imsa_node && port == ctx->imsa_port) {
+			ctx->imsa_found = false;
 		}
 		if (mpss_m2_bb_should_forward_server(ctx->bb_bridge_active, node)) {
 			hakios_bb_bridge_server_del(svc, node, port);
@@ -10237,6 +11234,14 @@ mpss_m1_sync_stats(const struct mpss_m1_ctx *ctx, const char *state, uint32_t ke
 		m1_stats.servreg_ind = ctx->servreg.ind_cnt;
 		m1_stats.servreg_ack = ctx->servreg.ack_cnt;
 		m1_stats.servreg_state = ctx->servreg.pd_state;
+		m1_stats.ims_phase = (uint8_t)ctx->ims.phase;
+		m1_stats.ims_en_before = ctx->ims.imss_before.ims_en;
+		m1_stats.ims_en_after = ctx->ims.imss_after.ims_en;
+		m1_stats.ims_volte_before = ctx->ims.imss_before.volte;
+		m1_stats.ims_volte_after = ctx->ims.imss_after.volte;
+		m1_stats.ims_reg_before = ctx->ims.imsa_before.reg_state;
+		m1_stats.ims_reg_after = ctx->ims.imsa_after.reg_state;
+		m1_stats.ims_retries = ctx->ims.retries;
 
 		/* Mirror key counters into hw.nx789j_mpss_stats and hw.nx789j_mpss_m2 */
 		l2_stats.mode = ctx->m2_enabled ? 6U : 5U;
@@ -10331,6 +11336,7 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 	uint32_t uim_prov = 0U;
 	uint32_t dms_online = 0U;
 	uint32_t bb_ipa_arg = 0U;
+	uint32_t bb_ims_quiesce = 1U;
 	uint32_t assign_en = 1U, rails_en = 1U, allow_again = 0U, dadawifi = 0U, dadampss = 0U;
 	bool m2_en = (mode == 6U);
 	bool bb_bridge = hakios_bb_bridge_enabled();
@@ -10395,13 +11401,15 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 	}
 	(void)PE_parse_boot_argn("bb_ipa", &bb_ipa_arg, sizeof(bb_ipa_arg));
 	ipa_en = (bb_ipa_arg != 0U);
+	(void)PE_parse_boot_argn("bb_ims_quiesce", &bb_ims_quiesce, sizeof(bb_ims_quiesce));
 
-	say("mpss-m1: === START %s MPSS MODE (mode=%u, keep=%u, timeout=%us, ssr_max=%u, dms_poll=%us, bb_uim_prov=%u, bb_dms_online=%u, bb=%u, bb_ipa=%u, ZERO LUN5 writes) ===\n",
+	say("mpss-m1: === START %s MPSS MODE (mode=%u, keep=%u, timeout=%us, ssr_max=%u, dms_poll=%us, bb_uim_prov=%u, bb_dms_online=%u, bb=%u, bb_ipa=%u, bb_ims_q=%u, ZERO LUN5 writes) ===\n",
 	    m2_en ? "M1+M2 RESIDENT+UIM/NAS" : "M1 RESIDENT",
 	    mode, keep, keep ? 0U : timeout_s, ssr_max, dms_poll_s,
 	    (m2_en || bb_bridge) ? (uim_prov ? 1U : 0U) : 0U,
 	    (m2_en && !bb_bridge) ? (dms_online ? 1U : 0U) : 0U,
-	    bb_bridge ? 1U : 0U, ipa_en ? 1U : 0U);
+	    bb_bridge ? 1U : 0U, ipa_en ? 1U : 0U,
+	    (bb_bridge && bb_ims_quiesce != 0U) ? 1U : 0U);
 
 	if (PE_parse_boot_argn("dadampss", &dadampss, sizeof(dadampss)) && dadampss != 0U) {
 		say("mpss-m1: ABORT: conflicting dadampss=%u is active\n", dadampss);
@@ -10471,6 +11479,7 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 	ctx->m2_enabled = m2_en;
 	ctx->bb_bridge_active = bb_bridge;
 	ctx->ipa_enabled = ipa_en;
+	ctx->ims_quiesce_en = (bb_bridge && bb_ims_quiesce != 0U);
 
 	/* Initialize LUN 4 modem_b/modem_a read-only FAT16 reader (subdirectories + VFAT LFN) */
 	if (hakios_tftp_modem_fat_init(&ctx->fat, part, sizeof(part)) != 0 ||
@@ -10684,6 +11693,9 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 		ctx->dpm_open_retries = 0U;
 		ctx->wda_found = false;
 		ctx->wds_found = false;
+		ctx->imss_found = false;
+		ctx->imsa_found = false;
+		mpss_ims_quiesce_reset(&ctx->ims);
 		memset(&ctx->smoke_wda_get_fmt, 0, sizeof(ctx->smoke_wda_get_fmt));
 		memset(&ctx->bb_ready_gate, 0, sizeof(ctx->bb_ready_gate));
 		ctx->bb_ssr_online_sent = false;
@@ -11149,6 +12161,11 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 						    ctx->wda_found ? 1U : 0U, ctx->dpm_opened ? 1U : 0U,
 						    mpss_m4_ipa_is_data_ready(ctx) ? 1U : 0U);
 					}
+				}
+
+				/* P0-2 Tier 1: zero-EFS Modem IMS quiesce (IMSS 18 + IMSA 33; active under bb=1, zero LUN 5 writes) */
+				if (ctx->ims_quiesce_en && ctx->bb_ready_gate.published && glp->open && !glp->broken) {
+					mpss_ims_quiesce_step(ctx, now);
 				}
 
 				/* Register SERVREG_NOTIF listener once MPSS svc=66 is discovered */

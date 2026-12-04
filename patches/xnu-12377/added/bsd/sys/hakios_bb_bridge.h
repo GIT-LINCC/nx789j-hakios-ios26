@@ -276,7 +276,7 @@ uint32_t hakios_bb_sahara_rx(struct hakios_bb_sahara_state *st, const uint8_t *i
 #define HAKIOS_BB_QMUX_CHANNELS         2U
 #define HAKIOS_BB_QMUX_INTERNAL         2U
 #define HAKIOS_BB_MAX_SERVERS           64U
-#define HAKIOS_BB_MAX_CLIENTS           96U
+#define HAKIOS_BB_MAX_CLIENTS           192U
 #define HAKIOS_BB_QRTR_PORT_BASE        0x4100U
 #define HAKIOS_BB_FRAME_MAX             4096U
 
@@ -475,6 +475,9 @@ uint32_t hakios_bb_qmux_ssr_reset(struct hakios_bb_qmux *q,
 bool     hakios_bb_qmux_want_online_after_ssr(const struct hakios_bb_qmux *q);
 
 uint32_t hakios_bb_qmux_next_release(struct hakios_bb_qmux *q);
+uint32_t hakios_bb_qmux_peek_releases(const struct hakios_bb_qmux *q,
+    uint32_t *ports_out, uint32_t max_ports);
+void     hakios_bb_qmux_ack_release(struct hakios_bb_qmux *q, uint32_t local_port);
 
 /*
  * Process one QMUX frame written by CommCenter/ABM on qmux_ch (0=qmux1, 1=qmux2).
@@ -517,7 +520,7 @@ uint32_t hakios_bb_qmux_replay_ipv6_dad(struct hakios_bb_qmux *q,
 
 typedef int  (*hakios_bb_qrtr_tx_fn)(void *ctx, uint32_t local_port, uint32_t dst_node,
     uint32_t dst_port, const void *sdu, uint32_t len);
-typedef void (*hakios_bb_qrtr_del_fn)(void *ctx, uint32_t local_port);
+typedef int  (*hakios_bb_qrtr_del_fn)(void *ctx, uint32_t local_port);
 
 bool hakios_bb_bridge_enabled(void);
 bool hakios_bb_bridge_start(void);

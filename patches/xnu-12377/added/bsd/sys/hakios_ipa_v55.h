@@ -488,6 +488,10 @@ struct hakios_ipa_stats {
 	uint32_t pdp_v4_mask;
 	uint32_t pdp_v6_mask;
 	uint32_t pdp_mtu[HAKIOS_IPA_PDP_MAX];
+	uint32_t pdp_tx_pkts[HAKIOS_IPA_PDP_MAX];
+	uint32_t pdp_tx_bytes[HAKIOS_IPA_PDP_MAX];
+	uint32_t pdp_rx_pkts[HAKIOS_IPA_PDP_MAX];
+	uint32_t pdp_rx_bytes[HAKIOS_IPA_PDP_MAX];
 	uint32_t dad_ns_intercepted;
 };
 

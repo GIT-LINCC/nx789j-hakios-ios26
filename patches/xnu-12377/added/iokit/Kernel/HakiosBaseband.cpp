@@ -241,6 +241,20 @@ bb_qmux_peek_ctl_qsvc(const uint8_t *frame, uint32_t len)
 	return 0xFFU;
 }
 
+static inline bool
+bb_is_host_ctl_sync(const uint8_t *frame, uint32_t len)
+{
+	if (frame == nullptr || len < HAKIOS_BB_QMUX_HDR_LEN + HAKIOS_BB_CTL_HDR_LEN) {
+		return false;
+	}
+	if (frame[0] != HAKIOS_BB_QMUX_IF_TYPE || frame[3] != 0x00U ||
+	    frame[4] != HAKIOS_BB_SVC_CTL || frame[6] != HAKIOS_BB_CTL_FLAG_REQ) {
+		return false;
+	}
+	uint16_t msg_id = (uint16_t)((uint16_t)frame[8] | ((uint16_t)frame[9] << 8));
+	return msg_id == HAKIOS_BB_CTL_SYNC;
+}
+
 #ifdef HAKIOS_BB_HOST_LOGIC_ONLY
 extern "C" bool hakios_bb_test_valid_io_len(uint64_t raw_len, uint32_t max_len, uint32_t *out_len);
 extern "C" bool hakios_bb_test_tx_should_requeue(int rc, bb_tx_item *item, uint64_t now, uint64_t new_deadline);
@@ -251,6 +265,7 @@ extern "C" void hakios_bb_test_initial_boot_state(bool fake_boot, uint32_t mpss_
 extern "C" void hakios_bb_test_next_modem_ready_state(bool ready,
     uint8_t *out_in_reset, int32_t *out_bootstage, uint32_t *out_msg);
 extern "C" uint8_t hakios_bb_test_qmux_peek_ctl_qsvc(const uint8_t *frame, uint32_t len);
+extern "C" bool hakios_bb_test_is_host_ctl_sync(const uint8_t *frame, uint32_t len);
 extern "C" void hakios_bb_test_recent_qmi_push(bb_recent_qmi_ring *ring, uint8_t dir, uint8_t svc,
     uint8_t cid, uint8_t flags, uint16_t msg_id, uint16_t qmi_err);
 extern "C" uint32_t hakios_bb_test_recent_qmi_snapshot(const bb_recent_qmi_ring *ring,
@@ -293,6 +308,12 @@ extern "C" uint8_t
 hakios_bb_test_qmux_peek_ctl_qsvc(const uint8_t *frame, uint32_t len)
 {
 	return bb_qmux_peek_ctl_qsvc(frame, len);
+}
+
+extern "C" bool
+hakios_bb_test_is_host_ctl_sync(const uint8_t *frame, uint32_t len)
+{
+	return bb_is_host_ctl_sync(frame, len);
 }
 
 extern "C" void
@@ -371,6 +392,7 @@ struct hakios_bb_runtime {
 	uint32_t                      tx_count;
 	uint32_t                      tx_dropped;
 	uint32_t                      tx_eagain_requeues;
+	uint32_t                      del_eagain_requeues;
 	bb_appender_state             appender;
 
 	hakios_bb_qrtr_tx_fn          tx_fn;
@@ -402,6 +424,9 @@ struct hakios_bb_runtime {
 	uint32_t                      log_qmi_ms;
 	uint32_t                      log_drop;
 	uint32_t                      log_dad_5561;
+	uint32_t                      log_bb_reset;
+	uint32_t                      log_pdp_block;
+	uint32_t                      log_ctl_sync;
 	bb_recent_qmi_ring            recent_qmi;
 
 	/* Owned service pointers (retained on publish) */
@@ -858,6 +883,8 @@ bb_host_write_dispatch(uint32_t ch_idx, const uint8_t *data, uint32_t len, bb_wr
 			return kIOReturnNoMemory;
 		}
 		uint32_t qch = (ch_idx == (uint32_t)HAKIOS_BB_CH_QMUX2) ? 1U : 0U;
+		bool host_ctl_sync = bb_is_host_ctl_sync(data, len);
+		uint32_t prev_blk_mask = 0U;
 
 		IOLockLock(g_bb->lock);
 		g_bb->ch[ch_idx].frames_in++;
@@ -865,6 +892,10 @@ bb_host_write_dispatch(uint32_t ch_idx, const uint8_t *data, uint32_t len, bb_wr
 		    data, len,
 		    stage->host[0], stage->host[1], HAKIOS_BB_FRAME_MAX,
 		    stage->modem, HAKIOS_BB_FRAME_MAX);
+		if (host_ctl_sync && r.action == HAKIOS_BB_ACT_TO_HOST) {
+			prev_blk_mask = g_bb->appender.pdp_blocked_mask;
+			g_bb->appender.pdp_blocked_mask = 0U;
+		}
 		if ((r.action == HAKIOS_BB_ACT_TO_MODEM || r.action == HAKIOS_BB_ACT_TO_HOST) &&
 		    len >= 11U && data[4] != HAKIOS_BB_SVC_CTL) {
 			uint8_t rdir = (r.action == HAKIOS_BB_ACT_TO_MODEM) ? 0U : 2U;
@@ -885,6 +916,12 @@ bb_host_write_dispatch(uint32_t ch_idx, const uint8_t *data, uint32_t len, bb_wr
 			out->uim_session = r.uim_prov_session;
 		}
 		IOLockUnlock(g_bb->lock);
+
+		if (host_ctl_sync && r.action == HAKIOS_BB_ACT_TO_HOST &&
+		    __atomic_fetch_add(&g_bb->log_ctl_sync, 1U, __ATOMIC_RELAXED) < 16U) {
+			IOLog("HakiosBaseband: host CTL_SYNC ch=%u cleared pdp_blocked_mask (was 0x%x)\n",
+			    (unsigned)qch, (unsigned)prev_blk_mask);
+		}
 
 		uint8_t *hbufs[2] = { nullptr, nullptr };
 		uint32_t hlens[2] = { 0U, 0U };
@@ -1067,24 +1104,43 @@ AppleBasebandUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 	}
 	bool stage_changed = false;
 	int32_t next_stage = HAKIOS_BB_EXEC_INVALID;
+	bool is_reset_sel = (selector == HAKIOS_BB_SEL_RESET_MODEM ||
+	    selector == HAKIOS_BB_SEL_POWERCYCLE ||
+	    (selector == HAKIOS_BB_SEL_POWER && args->scalarInputCount > 0U && args->scalarInput[0] != 0ULL));
+	bool was_fake = false;
+	int32_t cur_stage = HAKIOS_BB_EXEC_INVALID;
+	uint32_t prev_blk = 0U;
 
 	IOLockLock(g_bb->lock);
 	int rc = hakios_bb_ctrl_call(&g_bb->ctrl, selector,
 	    args->scalarInput, args->scalarInputCount, out, &nout);
-	if (rc == HAKIOS_BB_CTRL_OK && !g_bb->fake_boot &&
-	    (selector == HAKIOS_BB_SEL_RESET_MODEM || selector == HAKIOS_BB_SEL_POWERCYCLE ||
-	     (selector == HAKIOS_BB_SEL_POWER && args->scalarInputCount > 0U && args->scalarInput[0] != 0ULL))) {
-		g_bb->pbl_image_sent = false;
-		hakios_bb_sahara_init(&g_bb->sahara, 0x15U);
-		bb_ch_flush_locked(HAKIOS_BB_CH_SAHARA);
-		if (g_bb->bootstage != HAKIOS_BB_EXEC_PBL) {
-			g_bb->bootstage = HAKIOS_BB_EXEC_PBL;
-			next_stage = HAKIOS_BB_EXEC_PBL;
-			stage_changed = true;
+	was_fake = g_bb->fake_boot;
+	cur_stage = g_bb->bootstage;
+	if (rc == HAKIOS_BB_CTRL_OK && is_reset_sel) {
+		prev_blk = g_bb->appender.pdp_blocked_mask;
+		g_bb->appender.pdp_blocked_mask = 0U;
+		if (!g_bb->fake_boot) {
+			g_bb->pbl_image_sent = false;
+			hakios_bb_sahara_init(&g_bb->sahara, 0x15U);
+			bb_ch_flush_locked(HAKIOS_BB_CH_SAHARA);
+			if (g_bb->bootstage != HAKIOS_BB_EXEC_PBL) {
+				g_bb->bootstage = HAKIOS_BB_EXEC_PBL;
+				next_stage = HAKIOS_BB_EXEC_PBL;
+				cur_stage = HAKIOS_BB_EXEC_PBL;
+				stage_changed = true;
+			}
 		}
 	}
 	IOLockUnlock(g_bb->lock);
 
+	if (is_reset_sel && __atomic_fetch_add(&g_bb->log_bb_reset, 1U, __ATOMIC_RELAXED) < 16U) {
+		char pname[32];
+		bb_copy_proc_name(pname, sizeof(pname));
+		uint64_t in0 = (args->scalarInputCount > 0U) ? args->scalarInput[0] : 0ULL;
+		IOLog("HakiosBaseband: AppleBaseband reset sel=%u in0=0x%llx fake=%u stage=%d prev_blk=0x%x proc=%s[%d] rc=0x%x\n",
+		    (unsigned)selector, (unsigned long long)in0, was_fake ? 1U : 0U,
+		    cur_stage, (unsigned)prev_blk, pname, proc_selfpid(), (unsigned)rc);
+	}
 	if (stage_changed) {
 		bb_publish_bootstage(next_stage, true);
 	}
@@ -2044,13 +2100,21 @@ AppleIPAppenderUserClient::externalMethod(uint32_t selector, IOExternalMethodArg
 		}
 		uint32_t idx = (uint32_t)args->scalarInput[0];
 		bool block = (args->scalarInput[1] != 0ULL);
+		uint32_t new_mask = 0U;
 		IOLockLock(g_bb->lock);
 		if (block) {
 			g_bb->appender.pdp_blocked_mask |= (1U << idx);
 		} else {
 			g_bb->appender.pdp_blocked_mask &= ~(1U << idx);
 		}
+		new_mask = g_bb->appender.pdp_blocked_mask;
 		IOLockUnlock(g_bb->lock);
+		if (__atomic_fetch_add(&g_bb->log_pdp_block, 1U, __ATOMIC_RELAXED) < 32U) {
+			char pname[32];
+			bb_copy_proc_name(pname, sizeof(pname));
+			IOLog("HakiosBaseband: AppleIPAppender sel=16 blockPDPTraffic pdp=%u blk=%u mask=0x%x proc=%s[%d]\n",
+			    (unsigned)idx, block ? 1U : 0U, (unsigned)new_mask, pname, proc_selfpid());
+		}
 		return kIOReturnSuccess;
 	}
 
@@ -2681,8 +2745,6 @@ hakios_bb_bridge_poll(void)
 	}
 	bb_tx_item batch[16];
 	uint32_t ntx = 0U;
-	uint32_t rel_ports[16];
-	uint32_t nrel = 0U;
 	hakios_bb_qrtr_tx_fn tx_fn = nullptr;
 	hakios_bb_qrtr_del_fn del_fn = nullptr;
 	void *tctx = nullptr;
@@ -2697,13 +2759,6 @@ hakios_bb_bridge_poll(void)
 		g_bb->txq[g_bb->tx_head].len = 0U;
 		g_bb->tx_head = (g_bb->tx_head + 1U) % HAKIOS_BB_TX_QUEUE_CAP;
 		g_bb->tx_count--;
-	}
-	while (nrel < 16U) {
-		uint32_t p = hakios_bb_qmux_next_release(&g_bb->qmux);
-		if (p == 0U) {
-			break;
-		}
-		rel_ports[nrel++] = p;
 	}
 	IOLockUnlock(g_bb->lock);
 
@@ -2788,9 +2843,50 @@ hakios_bb_bridge_poll(void)
 			}
 		}
 	}
-	for (uint32_t i = 0U; i < nrel; i++) {
-		if (del_fn != nullptr) {
-			del_fn(tctx, rel_ports[i]);
+	/*
+	 * P0-3: Drain QRTR_PKT_DEL_CLIENT using peek -> send -> ack so GLINK EAGAIN never
+	 * silently drops DEL_CLIENT or lets qmux_client_alloc() reuse a stale MPSS port.
+	 */
+	for (uint32_t round = 0U; round < 4U; round++) {
+		uint32_t rel_ports[32];
+		uint32_t ack_ports[32];
+		uint32_t nrel = 0U;
+		uint32_t nack = 0U;
+		uint32_t del_eagain = 0U;
+
+		IOLockLock(g_bb->lock);
+		nrel = hakios_bb_qmux_peek_releases(&g_bb->qmux, rel_ports, 32U);
+		IOLockUnlock(g_bb->lock);
+
+		if (nrel == 0U) {
+			break;
+		}
+		for (uint32_t i = 0U; i < nrel; i++) {
+			if (del_fn == nullptr) {
+				ack_ports[nack++] = rel_ports[i];
+				continue;
+			}
+			int drc = del_fn(tctx, rel_ports[i]);
+			if (drc == EAGAIN || drc == -EAGAIN) {
+				del_eagain++;
+				break;
+			}
+			if (drc != 0 && __atomic_fetch_add(&g_bb->log_drop, 1U, __ATOMIC_RELAXED) < 24U) {
+				IOLog("HakiosBaseband: drop dir=del_err port=0x%x rc=%d\n",
+				    (unsigned)rel_ports[i], drc);
+			}
+			ack_ports[nack++] = rel_ports[i];
+		}
+		if (nack > 0U || del_eagain > 0U) {
+			IOLockLock(g_bb->lock);
+			for (uint32_t i = 0U; i < nack; i++) {
+				hakios_bb_qmux_ack_release(&g_bb->qmux, ack_ports[i]);
+			}
+			g_bb->del_eagain_requeues += del_eagain;
+			IOLockUnlock(g_bb->lock);
+		}
+		if (del_eagain > 0U || nrel < 32U) {
+			break;
 		}
 	}
 }
@@ -2812,6 +2908,9 @@ hakios_bb_bridge_ssr_notify(void)
 	__atomic_store_n(&g_bb->log_qmi_ms, 0U, __ATOMIC_RELAXED);
 	__atomic_store_n(&g_bb->log_drop, 0U, __ATOMIC_RELAXED);
 	__atomic_store_n(&g_bb->log_dad_5561, 0U, __ATOMIC_RELAXED);
+	__atomic_store_n(&g_bb->log_bb_reset, 0U, __ATOMIC_RELAXED);
+	__atomic_store_n(&g_bb->log_pdp_block, 0U, __ATOMIC_RELAXED);
+	__atomic_store_n(&g_bb->log_ctl_sync, 0U, __ATOMIC_RELAXED);
 	IOLockUnlock(g_bb->lock);
 
 	/* Bounded drain of stale pre-SSR txq frames (IOFreeData strictly outside g_bb->lock) */

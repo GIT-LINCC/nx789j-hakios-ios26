@@ -1611,6 +1611,35 @@ hakios_bb_qmux_next_release(struct hakios_bb_qmux *q)
 	return 0U;
 }
 
+uint32_t
+hakios_bb_qmux_peek_releases(const struct hakios_bb_qmux *q,
+    uint32_t *ports_out, uint32_t max_ports)
+{
+	uint32_t n = 0U;
+
+	if (q == NULL || ports_out == NULL || max_ports == 0U) {
+		return 0U;
+	}
+	for (uint32_t i = 0U; i < HAKIOS_BB_MAX_CLIENTS && n < max_ports; i++) {
+		if (q->clients[i].release_pending != 0U) {
+			ports_out[n++] = HAKIOS_BB_QRTR_PORT_BASE + i;
+		}
+	}
+	return n;
+}
+
+void
+hakios_bb_qmux_ack_release(struct hakios_bb_qmux *q, uint32_t local_port)
+{
+	if (q == NULL || local_port < HAKIOS_BB_QRTR_PORT_BASE) {
+		return;
+	}
+	uint32_t slot = local_port - HAKIOS_BB_QRTR_PORT_BASE;
+	if (slot < HAKIOS_BB_MAX_CLIENTS) {
+		q->clients[slot].release_pending = 0U;
+	}
+}
+
 /* ---- BSP 0xb00c ActivationRegister indication builder ---- */
 
 uint32_t
@@ -2134,6 +2163,8 @@ enum apple_msg_policy {
 	APPLE_MSG_REPLY_UNSUPP,
 	APPLE_MSG_UIM_006E,
 	APPLE_MSG_WDS_00C7,
+	APPLE_MSG_NAS_1007,
+	APPLE_MSG_NAS_00A1,
 };
 
 static enum apple_msg_policy
@@ -2147,15 +2178,21 @@ classify_std_msg(uint8_t service, uint16_t msg_id)
 		return APPLE_MSG_PASSTHROUGH;
 
 	case HAKIOS_BB_SVC_NAS:
-		if (msg_id == 0x00A1U || msg_id == 0x00E2U || msg_id == 0x00E6U ||
-		    msg_id == 0x010BU || msg_id == 0x555BU || msg_id == 0x5562U ||
+		if (msg_id == 0x00A1U) { /* CallStateNotification -> OK + paired 0x00E4 IND on Start */
+			return APPLE_MSG_NAS_00A1;
+		}
+		if (msg_id == 0x1007U) { /* StartImsRegistrationUacCheck -> OK + TLV 0x11=u32(1) */
+			return APPLE_MSG_NAS_1007;
+		}
+		if (msg_id == 0x00E2U || msg_id == 0x00E6U || msg_id == 0x010BU ||
+		    msg_id == 0x1008U || msg_id == 0x555BU || msg_id == 0x5562U ||
 		    msg_id == 0x556AU || msg_id == 0x5576U || msg_id == 0x5577U ||
 		    msg_id == 0x5578U) {
 			return APPLE_MSG_REPLY_OK;
 		}
 		if ((msg_id >= 0x5556U && msg_id <= 0x557CU) ||
 		    msg_id == 0x00EBU || msg_id == 0x00ECU ||
-		    (msg_id >= 0x1002U && msg_id <= 0x1008U)) {
+		    (msg_id >= 0x1002U && msg_id <= 0x1006U)) {
 			return APPLE_MSG_REPLY_UNSUPP;
 		}
 		return APPLE_MSG_PASSTHROUGH;
@@ -2577,6 +2614,80 @@ hakios_bb_qmux_from_host(struct hakios_bb_qmux *q,
 		r.host_count = 1U;
 		r.host_len[0] = l0;
 		r.host_ch[0] = (uint8_t)qmux_ch;
+		return r;
+	}
+	if (pol == APPLE_MSG_NAS_1007) {
+		/*
+		 * 23G90 libIPTelephony StartImsRegistrationUacCheck (NAS 0x1007):
+		 * requires QMI_ERR_NONE + TLV 0x11 (nas::tlv::Status, 4B LE uint32_t = 1 = kSuccess).
+		 */
+		uint8_t st_val[4];
+		uint8_t extra[8];
+		bb_wr32(st_val, 1U);
+		uint32_t elen = qmi_tlv_put(extra, (uint32_t)sizeof(extra), 0x11U, st_val, 4U);
+		uint32_t l0 = qmux_build_sdu_frame(HAKIOS_BB_QMI_FLAG_RESP, txn, msg_id,
+		    service, cid, HAKIOS_BB_QMI_ERR_NONE, extra, elen, host_buf0, host_room);
+		if (l0 == 0U) {
+			q->dropped++;
+			return r;
+		}
+		q->apple_msgid_blocked++;
+		q->svc_rx[bkt]++;
+		r.action = HAKIOS_BB_ACT_TO_HOST;
+		r.host_count = 1U;
+		r.host_len[0] = l0;
+		r.host_ch[0] = (uint8_t)qmux_ch;
+		return r;
+	}
+	if (pol == APPLE_MSG_NAS_00A1) {
+		/*
+		 * 23G90 libIPTelephony CallStateNotification (NAS 0x00A1):
+		 * Always reply QMI_ERR_NONE; when TLV 0x01 == u32(0) (Start) and TLV 0x10 (8B CallMediaType)
+		 * is present, also emit paired NAS 0x00E4 IND on the same (channel, cid) with:
+		 *   TLV 0x01 = u32_le(1) (nas::tlv::Response = Success; 0 underflows to Error(2)!)
+		 *   TLV 0x02 = 8B CallType (echoed from TLV 0x10)
+		 *   TLV 0x03 = 1B SystemMode (echoed from TLV 0x11 when present)
+		 */
+		uint32_t l0 = qmux_build_sdu_frame(HAKIOS_BB_QMI_FLAG_RESP, txn, msg_id,
+		    service, cid, HAKIOS_BB_QMI_ERR_NONE, NULL, 0U, host_buf0, host_room);
+		if (l0 == 0U) {
+			q->dropped++;
+			return r;
+		}
+		q->apple_msgid_blocked++;
+		q->svc_rx[bkt]++;
+		r.action = HAKIOS_BB_ACT_TO_HOST;
+		r.host_count = 1U;
+		r.host_len[0] = l0;
+		r.host_ch[0] = (uint8_t)qmux_ch;
+
+		uint16_t v1l = 0U, v10l = 0U, v11l = 0U;
+		const uint8_t *v1 = qmi_tlv_find(tlvs, tlv_len, 0x01U, &v1l);
+		const uint8_t *v10 = qmi_tlv_find(tlvs, tlv_len, 0x10U, &v10l);
+		if (host_buf1 != NULL && v1 != NULL && v1l == 4U && bb_rd32(v1) == 0U &&
+		    v10 != NULL && v10l == 8U) {
+			uint8_t resp_ok[4];
+			uint8_t ind_tlvs[32];
+			uint32_t iw = 0U;
+			bb_wr32(resp_ok, 1U);
+			iw += qmi_tlv_put(ind_tlvs + iw, (uint32_t)sizeof(ind_tlvs) - iw,
+			    0x01U, resp_ok, 4U);
+			iw += qmi_tlv_put(ind_tlvs + iw, (uint32_t)sizeof(ind_tlvs) - iw,
+			    0x02U, v10, 8U);
+			const uint8_t *v11 = qmi_tlv_find(tlvs, tlv_len, 0x11U, &v11l);
+			if (v11 != NULL && v11l >= 1U) {
+				iw += qmi_tlv_put(ind_tlvs + iw, (uint32_t)sizeof(ind_tlvs) - iw,
+				    0x03U, v11, 1U);
+			}
+			uint32_t l1 = qmux_build_sdu_frame(HAKIOS_BB_QMI_FLAG_IND, 0U, 0x00E4U,
+			    service, cid, HAKIOS_BB_QMI_ERR_NONE, ind_tlvs, iw, host_buf1, host_room);
+			if (l1 > 0U) {
+				q->svc_rx[bkt]++;
+				r.host_count = 2U;
+				r.host_len[1] = l1;
+				r.host_ch[1] = (uint8_t)qmux_ch;
+			}
+		}
 		return r;
 	}
 	if (pol == APPLE_MSG_UIM_006E) {

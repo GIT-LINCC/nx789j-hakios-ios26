@@ -88,6 +88,7 @@ extern void hakios_bb_test_initial_boot_state(bool fake_boot, uint32_t mpss_prob
 extern void hakios_bb_test_next_modem_ready_state(bool ready,
     uint8_t *out_in_reset, int32_t *out_bootstage, uint32_t *out_msg);
 extern uint8_t hakios_bb_test_qmux_peek_ctl_qsvc(const uint8_t *frame, uint32_t len);
+extern bool hakios_bb_test_is_host_ctl_sync(const uint8_t *frame, uint32_t len);
 struct bb_recent_qmi_entry {
 	uint8_t  dir;
 	uint8_t  svc;
@@ -2023,6 +2024,163 @@ test_proxy_dad_wds_5561(void)
 	printf("  [PASS] Suite M: Proxy-DAD Apple WDS 0x5561 wire format, mux/IPv6 routing, 0x002D replay & teardown/SSR purge\n");
 }
 
+/* ---- Suite N: P0-1 5G SA VoNR UAC (NAS 0x1007/0x1008 + 0x00A1->0x00E4 IND) & P0-3 DEL_CLIENT EAGAIN retry ---- */
+static void
+test_p0_vonr_uac_and_del_client_retry(void)
+{
+	struct hakios_bb_qmux q;
+	hakios_bb_qmux_init(&q);
+	assert(hakios_bb_qmux_server_new(&q, HAKIOS_BB_SVC_NAS, 1U, 0U, 203U));
+	assert(hakios_bb_qmux_server_new(&q, HAKIOS_BB_SVC_QOS, 1U, 0U, 204U));
+
+	uint8_t nas_cid = alloc_cid(&q, 1U, HAKIOS_BB_SVC_NAS);
+	uint8_t req[256], tlv[128], h0[512], h1[512], m[512];
+	struct hakios_bb_qmux_result r;
+
+	/* 1. NAS 0x1007 (StartImsRegistrationUacCheck) -> QMI_ERR_NONE + exact 7B TLV 0x11 = u32_le(1) */
+	uint8_t sys_mode = 0x0BU; /* NR5G */
+	uint32_t tl = put_tlv(tlv, 0x01U, &sys_mode, 1U);
+	uint32_t fl = mk_qmi_frame(req, HAKIOS_BB_SVC_NAS, nas_cid, 501U, 0x1007U, tlv, (uint16_t)tl);
+	r = hakios_bb_qmux_from_host(&q, 1U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && r.host_count == 1U && r.host_ch[0] == 1U);
+	assert(resp_qmi_err(h0, r.host_len[0], false) == HAKIOS_BB_QMI_ERR_NONE);
+	assert(rd16(h0 + 9U) == 0x1007U && rd16(h0 + 11U) == 14U); /* 7B result + 7B TLV 0x11 */
+	static const uint8_t k_exp_tlv11[7] = { 0x11U, 0x04U, 0x00U, 0x01U, 0x00U, 0x00U, 0x00U };
+	assert(memcmp(h0 + 20U, k_exp_tlv11, 7U) == 0);
+
+	/* 2. NAS 0x1008 (StopImsRegistrationUacCheck) -> QMI_ERR_NONE, no extra TLV; 0x1006 stays UNSUPP */
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_NAS, nas_cid, 502U, 0x1008U, tlv, (uint16_t)tl);
+	r = hakios_bb_qmux_from_host(&q, 1U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && r.host_count == 1U);
+	assert(resp_qmi_err(h0, r.host_len[0], false) == HAKIOS_BB_QMI_ERR_NONE);
+	assert(rd16(h0 + 11U) == 7U);
+
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_NAS, nas_cid, 503U, 0x1006U, NULL, 0U);
+	r = hakios_bb_qmux_from_host(&q, 1U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && r.host_count == 1U);
+	assert(resp_qmi_err(h0, r.host_len[0], false) == HAKIOS_BB_QMI_ERR_NOT_SUPPORTED);
+
+	/* 3. NAS 0x00A1 Start (TLV 0x01=u32(0), TLV 0x10=u64(1), TLV 0x11=u8(0x0B)) -> RESP + 22B-TLV 0x00E4 IND */
+	uint8_t status_start[4] = { 0U, 0U, 0U, 0U };
+	uint8_t media_voice[8] = { 1U, 0U, 0U, 0U, 0U, 0U, 0U, 0U };
+	tl = 0U;
+	tl += put_tlv(tlv + tl, 0x01U, status_start, 4U);
+	tl += put_tlv(tlv + tl, 0x10U, media_voice, 8U);
+	tl += put_tlv(tlv + tl, 0x11U, &sys_mode, 1U);
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_NAS, nas_cid, 510U, 0x00A1U, tlv, (uint16_t)tl);
+	r = hakios_bb_qmux_from_host(&q, 1U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && r.host_count == 2U);
+	assert(r.host_ch[0] == 1U && r.host_ch[1] == 1U);
+	assert(resp_qmi_err(h0, r.host_len[0], false) == HAKIOS_BB_QMI_ERR_NONE);
+	assert(rd16(h0 + 9U) == 0x00A1U);
+	/* Verify paired NAS 0x00E4 IND wire format (35B total = 6B QMUX + 7B SDU + 22B TLVs) */
+	assert(r.host_len[1] == 35U);
+	assert(h1[0] == 0x01U && rd16(h1 + 1U) == 34U && h1[3] == 0x80U);
+	assert(h1[4] == HAKIOS_BB_SVC_NAS && h1[5] == nas_cid);
+	assert(h1[6] == HAKIOS_BB_QMI_FLAG_IND && rd16(h1 + 7U) == 0U);
+	assert(rd16(h1 + 9U) == 0x00E4U && rd16(h1 + 11U) == 22U);
+	uint16_t vl = 0U;
+	const uint8_t *v1 = find_tlv(h1 + 13U, 22U, 0x01U, &vl);
+	assert(v1 != NULL && vl == 4U && rd32(v1) == 1U); /* MUST be 1 (Success), never 0! */
+	const uint8_t *v2 = find_tlv(h1 + 13U, 22U, 0x02U, &vl);
+	assert(v2 != NULL && vl == 8U && memcmp(v2, media_voice, 8U) == 0);
+	const uint8_t *v3 = find_tlv(h1 + 13U, 22U, 0x03U, &vl);
+	assert(v3 != NULL && vl == 1U && v3[0] == sys_mode);
+
+	/* 4. NAS 0x00A1 Start without TLV 0x11 -> RESP + 18B-TLV 0x00E4 IND (TLV 0x01 + TLV 0x02) */
+	tl = 0U;
+	tl += put_tlv(tlv + tl, 0x01U, status_start, 4U);
+	tl += put_tlv(tlv + tl, 0x10U, media_voice, 8U);
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_NAS, nas_cid, 511U, 0x00A1U, tlv, (uint16_t)tl);
+	r = hakios_bb_qmux_from_host(&q, 1U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && r.host_count == 2U);
+	assert(r.host_len[1] == 31U && rd16(h1 + 9U) == 0x00E4U && rd16(h1 + 11U) == 18U);
+	assert(find_tlv(h1 + 13U, 18U, 0x03U, NULL) == NULL);
+
+	/* 5. NAS 0x00A1 non-Start (1=Connect, 2=End, 4=Cancel) or missing/short TLV 0x10 -> RESP ONLY (no 0x00E4) */
+	static const uint32_t k_non_start[3] = { 1U, 2U, 4U };
+	for (uint32_t k = 0U; k < 3U; k++) {
+		uint8_t st4[4];
+		wr32(st4, k_non_start[k]);
+		tl = 0U;
+		tl += put_tlv(tlv + tl, 0x01U, st4, 4U);
+		tl += put_tlv(tlv + tl, 0x10U, media_voice, 8U);
+		tl += put_tlv(tlv + tl, 0x11U, &sys_mode, 1U);
+		fl = mk_qmi_frame(req, HAKIOS_BB_SVC_NAS, nas_cid, (uint16_t)(520U + k), 0x00A1U, tlv, (uint16_t)tl);
+		r = hakios_bb_qmux_from_host(&q, 1U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+		assert(r.action == HAKIOS_BB_ACT_TO_HOST && r.host_count == 1U);
+		assert(resp_qmi_err(h0, r.host_len[0], false) == HAKIOS_BB_QMI_ERR_NONE);
+	}
+	/* Missing TLV 0x10 -> RESP ONLY */
+	tl = put_tlv(tlv, 0x01U, status_start, 4U);
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_NAS, nas_cid, 525U, 0x00A1U, tlv, (uint16_t)tl);
+	r = hakios_bb_qmux_from_host(&q, 1U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && r.host_count == 1U);
+	/* Wrong TLV 0x10 length (4B instead of 8B) -> RESP ONLY */
+	tl = put_tlv(tlv, 0x01U, status_start, 4U);
+	tl += put_tlv(tlv + tl, 0x10U, status_start, 4U);
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_NAS, nas_cid, 526U, 0x00A1U, tlv, (uint16_t)tl);
+	r = hakios_bb_qmux_from_host(&q, 1U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && r.host_count == 1U);
+
+	/* 6. P0-3: Burst 80-client CTL_SYNC -> peek_releases preserves pending across EAGAIN & prevents port reuse */
+	struct hakios_bb_qmux q2;
+	hakios_bb_qmux_init(&q2);
+	assert(hakios_bb_qmux_server_new(&q2, HAKIOS_BB_SVC_QOS, 1U, 0U, 204U));
+	for (uint32_t i = 0U; i < 80U; i++) {
+		assert(alloc_cid(&q2, 0U, HAKIOS_BB_SVC_QOS) != 0U);
+	}
+	uint32_t sfl = mk_ctl_frame(req, 9U, HAKIOS_BB_CTL_SYNC, NULL, 0U);
+	assert(hakios_bb_test_is_host_ctl_sync(req, sfl));
+	r = hakios_bb_qmux_from_host(&q2, 0U, req, sfl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && resp_qmi_err(h0, r.host_len[0], true) == 0U);
+
+	/* Peek twice without ack (simulating GLINK EAGAIN): identical 32 ports remain pending */
+	uint32_t p1[32], p2[32];
+	assert(hakios_bb_qmux_peek_releases(&q2, p1, 32U) == 32U);
+	assert(hakios_bb_qmux_peek_releases(&q2, p2, 32U) == 32U);
+	assert(memcmp(p1, p2, sizeof(p1)) == 0);
+	assert(p1[0] == HAKIOS_BB_QRTR_PORT_BASE && p1[31] == HAKIOS_BB_QRTR_PORT_BASE + 31U);
+
+	/* Re-allocating 80 fresh clients BEFORE DEL_CLIENT drains MUST NOT reuse slots 0..79! */
+	for (uint32_t i = 0U; i < 80U; i++) {
+		uint8_t svc = HAKIOS_BB_SVC_QOS;
+		uint32_t cl = put_tlv(tlv, 0x01U, &svc, 1U);
+		uint32_t cfl = mk_ctl_frame(req, (uint8_t)(20U + i), HAKIOS_BB_CTL_GET_CLIENT_ID, tlv, (uint16_t)cl);
+		assert(!hakios_bb_test_is_host_ctl_sync(req, cfl));
+		r = hakios_bb_qmux_from_host(&q2, 0U, req, cfl, h0, h1, sizeof(h0), m, sizeof(m));
+		assert(r.action == HAKIOS_BB_ACT_TO_HOST && resp_qmi_err(h0, r.host_len[0], true) == 0U);
+		assert(r.local_port >= HAKIOS_BB_QRTR_PORT_BASE + 80U);
+	}
+	/* Partial ack (first 16 ports) -> next peek starts at port 0x4110; ack all 80 -> 0 remaining */
+	for (uint32_t i = 0U; i < 16U; i++) {
+		hakios_bb_qmux_ack_release(&q2, p1[i]);
+	}
+	assert(hakios_bb_qmux_peek_releases(&q2, p2, 32U) == 32U);
+	assert(p2[0] == HAKIOS_BB_QRTR_PORT_BASE + 16U);
+	uint32_t total_acked = 16U;
+	for (;;) {
+		uint32_t n = hakios_bb_qmux_peek_releases(&q2, p2, 32U);
+		if (n == 0U) {
+			break;
+		}
+		for (uint32_t i = 0U; i < n; i++) {
+			hakios_bb_qmux_ack_release(&q2, p2[i]);
+			total_acked++;
+		}
+	}
+	assert(total_acked == 80U);
+
+	/* 7. Negative cases for bb_is_host_ctl_sync */
+	uint8_t sync_ind[32];
+	uint32_t sil = hakios_bb_qmux_build_ctl_sync_ind(sync_ind, sizeof(sync_ind));
+	assert(!hakios_bb_test_is_host_ctl_sync(sync_ind, sil));
+	assert(!hakios_bb_test_is_host_ctl_sync(req, 5U));
+	assert(!hakios_bb_test_is_host_ctl_sync(NULL, 12U));
+
+	printf("  [PASS] Suite N: P0-1 NAS 0x1007(TLV 0x11=1)/0x1008 + 0x00A1->0x00E4 IND & P0-3 DEL_CLIENT peek/ack + CTL_SYNC guard\n");
+}
+
 int
 main(void)
 {
@@ -2039,6 +2197,7 @@ main(void)
 	test_scheme_a_reset_gate_and_qsvc_peek();
 	test_dual_sim_bsp_vinyl_and_qmi_stats();
 	test_proxy_dad_wds_5561();
+	test_p0_vonr_uac_and_del_client_retry();
 	printf("ALL_BB_M3_HOST_TESTS_PASS\n");
 	return 0;
 }
@@ -2398,6 +2557,8 @@ def check_xnu_shadow_compile() -> None:
             "_hakios_bb_qmux_want_online_after_ssr",
             "_hakios_bb_qmux_on_ipv6_dad",
             "_hakios_bb_qmux_replay_ipv6_dad",
+            "_hakios_bb_qmux_peek_releases",
+            "_hakios_bb_qmux_ack_release",
         ):
             assert req_qsym in qmux_defs, f"missing exported symbol {req_qsym} in hakios_bb_qmux.o!"
 
