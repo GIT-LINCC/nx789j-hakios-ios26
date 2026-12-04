@@ -51,6 +51,7 @@ DEFAULT_XNU_OBJ = Path(
 
 IPA_H = REPO / "patches/xnu-12377/added/bsd/sys/hakios_ipa_v55.h"
 IPA_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_ipa_v55.c"
+WIFI_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_dada_wifi.c"
 THIS_PY = Path(__file__).resolve()
 
 
@@ -554,7 +555,8 @@ emu_mmio_wr32(void *ctx, enum hakios_ipa_mmio_space sp, uint32_t off, uint32_t v
 		return;
 	}
 	if (off == HAKIOS_GSI_REG_ERROR_LOG_CLR) {
-		e->gsi_regs[HAKIOS_GSI_REG_ERROR_LOG >> 2] = 0u;
+		/* Real HW ERROR_LOG_CLR clears latch/IRQ only; driver must explicitly write ERROR_LOG = 0 */
+		e->gsi_regs[off >> 2] = val;
 		pthread_mutex_unlock(&e->emu_lock);
 		return;
 	}
@@ -806,6 +808,8 @@ emu_init(struct hw_emu *e, uint16_t sram_baddr_words)
 	 */
 	e->gsi_regs[HAKIOS_GSI_REG_HW_PARAM_2 >> 2] = 24u; /* NUM_CH_PER_EE = 24 */
 	e->gsi_regs[HAKIOS_GSI_REG_HW_PARAM_4 >> 2] = 12u; /* EV_PER_EE = 12 */
+	/* Seed power-on garbage in GSI ERROR_LOG to verify explicit ERROR_LOG=0 clear in Phase 1 */
+	e->gsi_regs[HAKIOS_GSI_REG_ERROR_LOG >> 2] = 0x771FB73Bu;
 	static const uint8_t k_ap_chs[4] = {
 		HAKIOS_IPA_CH_AP_CMD_TX,
 		HAKIOS_IPA_CH_AP_LAN_RX,
@@ -1029,8 +1033,11 @@ test_full_lifecycle_and_data_plane(void)
 	assert(e->smmu_lock_depth == 0 && e->smmu_lock_ops >= 1);
 
 	/* ---- Suite A2: Verify all SM8750 IPA v5.5 / GSI v5.5 hardware register vectors ---- */
-	/* 0. SM8750 real endpoint/channel/EE constants */
+	/* 0. SM8750 real endpoint/channel/EE/event-code constants & explicit ERROR_LOG=0 clear */
 	assert(HAKIOS_IPA_EE_MODEM == 1u);
+	assert(HAKIOS_GSI_EVT_CODE_SUCCESS == 0x1u && HAKIOS_GSI_EVT_CODE_EOT == 0x2u &&
+	    HAKIOS_GSI_EVT_CODE_OVERFLOW == 0x3u && HAKIOS_GSI_EVT_CODE_EOB == 0x4u);
+	assert(e->gsi_regs[HAKIOS_GSI_REG_ERROR_LOG >> 2] == 0u);
 	assert(HAKIOS_IPA_EP_AP_LAN_RX == 17u && HAKIOS_IPA_CH_AP_LAN_RX == 14u);
 	assert(HAKIOS_IPA_EP_AP_MODEM_RX == 24u && HAKIOS_IPA_CH_AP_MODEM_RX == 1u);
 	assert(HAKIOS_IPA_EP_MODEM_AP_RX == 22u && HAKIOS_IPA_CH_MODEM_AP_RX == 7u);
@@ -1725,6 +1732,10 @@ def check_static_invariants() -> None:
         "0x12000u",
         "HAKIOS_GSI_REG_CH_DOORBELL_1(c)",
         "HAKIOS_GSI_REG_EV_DOORBELL_1(e)",
+        "HAKIOS_GSI_EVT_CODE_SUCCESS             0x1u",
+        "HAKIOS_GSI_EVT_CODE_EOT                 0x2u",
+        "HAKIOS_GSI_EVT_CODE_OVERFLOW            0x3u",
+        "HAKIOS_GSI_EVT_CODE_EOB                 0x4u",
         "HAKIOS_IPA_EP_AP_LAN_RX                 17u",
         "HAKIOS_IPA_CH_AP_LAN_RX                 14u",
         "HAKIOS_IPA_EP_AP_MODEM_RX               24u",
@@ -1735,6 +1746,8 @@ def check_static_invariants() -> None:
 
     # P0 invariant: XNU permanent ml_io_map() apertures must NEVER call ml_io_unmap()
     assert "ml_io_unmap" not in src, "forbidden ml_io_unmap reference found in hakios_ipa_v55.c"
+    wifi_src = WIFI_C.read_text(encoding="utf-8")
+    assert "ml_io_unmap" not in wifi_src, "forbidden ml_io_unmap reference found in hakios_dada_wifi.c"
     assert "SYSCTL_PROC(_hw, OID_AUTO, nx789j_ipa_stats,\n    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED" in src
     assert 'uint32_t bb_ipa = 0u;' in src
     assert 'if (!PE_parse_boot_argn("bb_ipa", &bb_ipa, sizeof(bb_ipa)) || bb_ipa == 0u)' in src

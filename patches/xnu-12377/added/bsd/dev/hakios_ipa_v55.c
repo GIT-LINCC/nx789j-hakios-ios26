@@ -1561,10 +1561,19 @@ ipa_submit_imm_cmd(uint16_t opcode_with_opts, const void *payload, size_t payloa
 	struct hakios_gsi_event ev;
 	for (uint32_t i = 0; i < IPA_CMD_WAIT_ITERS; i++) {
 		if (gsi_pop_event(cmd_ch, &ev)) {
-			if (ev.code == HAKIOS_GSI_EVT_CODE_EOT || ev.code == HAKIOS_GSI_EVT_CODE_EOB) {
+			if (ev.code == HAKIOS_GSI_EVT_CODE_EOT ||
+			    ev.code == HAKIOS_GSI_EVT_CODE_EOB ||
+			    ev.code == HAKIOS_GSI_EVT_CODE_SUCCESS) {
 				g_ipa.stats.imm_cmds_ok++;
 				return 0;
 			}
+			char lbuf[160];
+			(void)snprintf(lbuf, sizeof(lbuf),
+			    "imm_cmd FAIL op=0x%x code=0x%x type=0x%x chid=%u len=%u ptr=0x%llx",
+			    (unsigned)opcode_with_opts, (unsigned)ev.code, (unsigned)ev.type,
+			    (unsigned)ev.chid, (unsigned)ev.len,
+			    (unsigned long long)ev.xfer_ptr);
+			ipa_log(lbuf);
 			g_ipa.stats.imm_cmds_err++;
 			return EIO;
 		}
@@ -3070,6 +3079,7 @@ hakios_ipa_hw_start(void)
 	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_SRC_IEOB_IRQ_CLR, 0xFFFFFFFFu);
 	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_GLOB_IRQ_CLR, 0xFFFFFFFFu);
 	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_GSI_IRQ_CLR, 0xFFFFFFFFu);
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_ERROR_LOG, 0u);
 	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_ERROR_LOG_CLR, 0xFFFFFFFFu);
 	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CNTXT_INTSET, 1u);
 	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_GLOB_IRQ_EN, (1u << 0) | (1u << 1));
@@ -3277,6 +3287,7 @@ hakios_ipa_handle_gsi_irq(void)
 		uint32_t glob = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_GLOB_IRQ_STTS);
 		if ((glob & (1u << 0)) != 0u) {
 			g_ipa.stats.gsi_err_log = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_ERROR_LOG);
+			ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_ERROR_LOG, 0u);
 			ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_ERROR_LOG_CLR, 0xFFFFFFFFu);
 		}
 		ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_GLOB_IRQ_CLR, glob);

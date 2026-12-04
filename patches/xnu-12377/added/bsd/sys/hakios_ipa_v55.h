@@ -226,8 +226,9 @@ extern "C" {
 #define HAKIOS_GSI_TRE_FLAG_CHAIN               (1u << 0)
 #define HAKIOS_GSI_TRE_FLAG_IEOT                (1u << 9)
 #define HAKIOS_GSI_TRE_FLAG_BEI                 (1u << 10)
-#define HAKIOS_GSI_EVT_CODE_EOT                 0x1u
-#define HAKIOS_GSI_EVT_CODE_OVERFLOW            0x2u
+#define HAKIOS_GSI_EVT_CODE_SUCCESS             0x1u
+#define HAKIOS_GSI_EVT_CODE_EOT                 0x2u
+#define HAKIOS_GSI_EVT_CODE_OVERFLOW            0x3u
 #define HAKIOS_GSI_EVT_CODE_EOB                 0x4u
 
 /* IPA v5.5 SM8750 cellular endpoint & GSI channel assignments */

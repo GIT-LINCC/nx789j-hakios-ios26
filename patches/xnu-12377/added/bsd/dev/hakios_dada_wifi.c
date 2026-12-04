@@ -29,7 +29,6 @@
 #define say(...) redwood_tl("dwifi: " __VA_ARGS__)
 extern void redwood_tl(const char *format, ...) __printflike(1, 2);
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
-extern void ml_io_unmap(vm_offset_t addr, vm_size_t sz);
 extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 extern lck_mtx_t redwood_smmu_lock;
 extern uint64_t hakios_normal_nc_lo, hakios_normal_nc_hi;   /* osfmk/arm/pmap/pmap.c */
@@ -964,14 +963,19 @@ link_up(void)
 static bool
 smmu_pass(uint16_t stream)
 {
-	vm_offset_t smmu = ml_io_map(APPS_SMMU_PHYS, 0x100000);
+	static vm_offset_t cached_smmu = 0;
+	vm_offset_t smmu;
 	uint32_t idr0, idr1, count, banks, pages, bank, slot = ~0u, cb;
 	bool ok = false;
 
-	if (smmu == 0) {
-		return false;
-	}
 	lck_mtx_lock(&redwood_smmu_lock);
+	if (cached_smmu == 0) {
+		cached_smmu = ml_io_map(APPS_SMMU_PHYS, 0x100000);
+	}
+	smmu = cached_smmu;
+	if (smmu == 0) {
+		goto out_unlock;
+	}
 	idr0 = rd(smmu + 0x20);
 	idr1 = rd(smmu + 0x24);
 	count = MIN(idr0 & 0xff, 128u);
@@ -1014,7 +1018,6 @@ smmu_pass(uint16_t stream)
 
 out_unlock:
 	lck_mtx_unlock(&redwood_smmu_lock);
-	ml_io_unmap(smmu, 0x100000);
 	return ok;
 }
 
