@@ -49,8 +49,8 @@ GOLDEN_BOOT_SHA = "8cef96720c98a24ca4793a82536fd818033ebb7799c5707269b3fbbfb3bf2
 EXPECTED_SPG3_SHA = "168419efc3765a88741093e19503d6c938e7cc627189e46ee51825ab1cc1eef4"
 EXPECTED_SPG4Z_SHA = "9c2a0f80a5e5f84f4e8a54102be0148b544811ce293614b051582b2f15c90266"
 EXPECTED_CAM3AD_PLIST_SHA = "6749f344d1fa296d6711dc00937108a8728da3e0ee013fd1a964300608756556"
-EXPECTED_TURNIP_GPU3_SHA = "1dcf11225ba7bce4f6cb272dc7405519de7ed13235a146db68259c8bcf349f71"
-EXPECTED_METAL_GPU3_SHA = "7c7042e258347ad2cc85d95685d44caeaa99e9b773f012faf2621bd25bc19514"
+EXPECTED_TURNIP_GPU4_SHA = "0546696486b3f9d1c7e7fd854b546f47c40ade55f4b3911ef8cc1d4f2defaee4"
+EXPECTED_METAL_GPU4_SHA = "900a7b61ecdb5afc7c9dc9a1a767c81a746347ee57c36c504403c5e2a7542407"
 
 VENDOR_BOOT_BYTES = 100_663_296
 LOADER_CMDLINE_MARGIN = 96
@@ -121,8 +121,8 @@ for req in \
   "$RO_BASE/tmp_test/stage2_trial154_root" \
   "$RO_BASE/tmp_test/stage2_trial71_root/LaunchDaemons/com.apple.abm-helper.plist" \
   "$RO_BASE/tmp_test/trial-154-out/cmdline.txt" \
-  "$RO_GPU_OUT/libvulkan_freedreno_gpu3.dylib" \
-  "$RO_GPU_OUT/RedwoodMetal_gpu3" \
+  "$RO_GPU_OUT/libvulkan_freedreno_gpu4.dylib" \
+  "$RO_GPU_OUT/RedwoodMetal_gpu4" \
   "$RO_BB_RE/extracted/CommCenter" \
   "$RO_BB_RE/extracted/com.apple.CommCenter.plist" \
   "$SYNC/loader/loader.c" \
@@ -131,14 +131,19 @@ for req in \
   "$SYNC/userland/init.c" \
   "$SYNC/userland/cam3ad/cam3ad_main.c" \
   "$SYNC/userland/camera_device.c" \
+  "$SYNC/userland/camera_m3.c" \
+  "$SYNC/userland/camera_m3.h" \
   "$SYNC/userland/audio_plugin.c" \
   "$SYNC/userland/bluetool_nx789j.c" \
   "$SYNC/userland/redwood_gnssd.c" \
+  "$SYNC/userland/redwood_gnss_ekf.h" \
   "$SYNC/userland/inject_location26.c" \
   "$SYNC/userland/inject_fp26.c" \
   "$SYNC/userland/inject_bb26.c" \
   "$SYNC/userland/inject_bb26_cxx.cpp" \
   "$SYNC/userland/redwood_nfcd_bridge.c" \
+  "$SYNC/userland/redwood_fp_f2.c" \
+  "$SYNC/userland/redwood_fp_f2.h" \
   "$SYNC/scripts/userland/mk_commcenter_bb.py" \
   "$SYNC/scripts/pack/sysopt_rootfs_patch.py"; do
   test -e "$req" || {{ echo "MISSING: $req" >&2; exit 1; }}
@@ -192,7 +197,7 @@ file "$BIN_OUT/cam3ad" | grep -q "64-bit arm64 executable"
 ! strings "$BIN_OUT/cam3ad" | grep -qi "annibale"
 echo "  [2/9] cam3ad (10-TU arm64) OK ($(stat -c%s "$BIN_OUT/cam3ad") B)"
 
-# 2.3 8-TU arm64e libredwood-torch26.dylib (N3b + 4K60/240fps/EIS + 4-cam/UDC/Flash/Night/Portrait/LivePhoto)
+# 2.3 9-TU arm64e libredwood-torch26.dylib (N3b + 4K60/240fps/EIS + 4-cam/UDC/Flash/Night/Portrait/LivePhoto + M3 ZSL/Zoom/DNG/Panorama)
 printf 'int FigCapturePreloadShaders(void) {{ return 0; }}\n' > "$PACK/cmcapture_stub.c"
 xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=17.0 -dynamiclib \
   -install_name /System/Library/PrivateFrameworks/CMCapture.framework/CMCapture \
@@ -206,6 +211,7 @@ xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=17.0 \
   -lobjc -lz -lm -lMobileGestalt \
   "$USR/inject_torch26.c" \
   "$USR/camera_device.c" \
+  "$USR/camera_m3.c" \
   "$USR/camera_isp.c" \
   "$USR/camera_isp_gpu.c" \
   "$USR/camera_isp_spectra.c" \
@@ -228,11 +234,12 @@ for sym in \
   _isp_apply_udc_dehaze_nv12 \
   _isp_apply_night_enhance_nv12 \
   _isp_apply_portrait_bokeh_nv12 \
-  _spg4_effective_noise_iso; do
+  _spg4_effective_noise_iso \
+  _cam_dng_validate_buffer; do
   echo "$TORCH_SYMS" | grep -q "$sym" || {{ echo "MISSING SYM in torch26: $sym" >&2; exit 1; }}
 done
 ! strings "$BIN_OUT/libredwood-torch26.dylib" | grep -qi "annibale"
-echo "  [3/9] libredwood-torch26.dylib (8-TU arm64e) OK ($(stat -c%s "$BIN_OUT/libredwood-torch26.dylib") B)"
+echo "  [3/12] libredwood-torch26.dylib (9-TU arm64e M3) OK ($(stat -c%s "$BIN_OUT/libredwood-torch26.dylib") B)"
 
 # 2.4 4-TU arm64e iris_enc_test (Iris HFR L5.2)
 xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=17.0 \
@@ -270,26 +277,28 @@ xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=26.0 \
 file "$BIN_OUT/bluetool" | grep -q "arm64e (caps: PAC00)"
 echo "  [6/9] bluetool (arm64e) OK ($(stat -c%s "$BIN_OUT/bluetool") B)"
 
-# 2.7 arm64e redwood_gnssd (QMI LOC + XTRA + CLSimulationManager bridge)
+# 2.7 arm64e redwood_gnssd (L1+L5 GNSS + 6D ENU IMU/Baro EKF + XTRA + CLSimulationManager bridge)
 xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=26.0 \
   -Os -Wall -Wextra -Werror \
-  -I"$DEV_INC" -lobjc -lm \
+  -I"$DEV_INC" -I"$USR" -framework CoreFoundation -framework Foundation -lobjc -lm \
   "$USR/redwood_gnssd.c" -o "$BIN_OUT/redwood_gnssd"
 "$CODESIGN" -f -s - "$BIN_OUT/redwood_gnssd"
 "$CODESIGN" -v "$BIN_OUT/redwood_gnssd"
 file "$BIN_OUT/redwood_gnssd" | grep -q "arm64e (caps: PAC00)"
-echo "  [7/9] redwood_gnssd (arm64e) OK ($(stat -c%s "$BIN_OUT/redwood_gnssd") B)"
+echo "  [7/12] redwood_gnssd (arm64e Wave-2 EKF) OK ($(stat -c%s "$BIN_OUT/redwood_gnssd") B)"
 
-# 2.8 arm64e libredwood26_location.dylib (GNSS + compass bridge)
+# 2.8 arm64e libredwood26_location.dylib (GNSS + compass bridge, zlib <= 12288 B guard)
 xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=26.0 \
   -Os -dynamiclib -Wall -Wextra -Wformat=2 -Wno-format-nonliteral -Werror \
   -install_name /redwood/lib/libredwood26_location.dylib \
-  -framework CoreFoundation -framework Foundation -lobjc -lm \
+  -I"$USR" -framework CoreFoundation -framework Foundation -lobjc -lm \
   "$USR/inject_location26.c" -o "$BIN_OUT/libredwood26_location.dylib"
 "$CODESIGN" -f -s - "$BIN_OUT/libredwood26_location.dylib"
 "$CODESIGN" -v "$BIN_OUT/libredwood26_location.dylib"
 file "$BIN_OUT/libredwood26_location.dylib" | grep -q "arm64e (caps: PAC00)"
-echo "  [8/9] libredwood26_location.dylib (arm64e) OK ($(stat -c%s "$BIN_OUT/libredwood26_location.dylib") B)"
+! "$OTOOL_BIN" -L "$BIN_OUT/libredwood26_location.dylib" | grep -q "PrivateFrameworks"
+LOC_ZLIB="$(python3 -c 'import sys, zlib; data = open(sys.argv[1], "rb").read(); z = len(zlib.compress(data, 9)); assert z <= 12288, f"location dylib zlib {{z}} > 12288"; print(z)' "$BIN_OUT/libredwood26_location.dylib")"
+echo "  [8/12] libredwood26_location.dylib (arm64e) OK ($(stat -c%s "$BIN_OUT/libredwood26_location.dylib") B, zlib=${{LOC_ZLIB}} B <= 12288 B)"
 
 # 2.9 arm64e redwood_nfcd_bridge (NCI 2.0 / CoreNFC Tag Reader bridge)
 xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=26.0 \
@@ -512,11 +521,11 @@ python3 "$SYNC/scripts/pack/sysopt_rootfs_patch.py" \
   --launch-daemons-dir "$STAGE/LaunchDaemons" \
   --verify-only > /dev/null
 
-# 3c. GPU Phase G4 (gpu3 PAC00) read-only copy from /root/hakios-nx789j-gpu/out
-TURNIP_SRC="$RO_GPU_OUT/libvulkan_freedreno_gpu3.dylib"
-METAL_SRC="$RO_GPU_OUT/RedwoodMetal_gpu3"
-test "$(sha256sum "$TURNIP_SRC" | awk '{{print $1}}')" = "{EXPECTED_TURNIP_GPU3_SHA}"
-test "$(sha256sum "$METAL_SRC" | awk '{{print $1}}')" = "{EXPECTED_METAL_GPU3_SHA}"
+# 3c. GPU Phase G5 (gpu4 PAC00) read-only copy from /root/hakios-nx789j-gpu/out
+TURNIP_SRC="$RO_GPU_OUT/libvulkan_freedreno_gpu4.dylib"
+METAL_SRC="$RO_GPU_OUT/RedwoodMetal_gpu4"
+test "$(sha256sum "$TURNIP_SRC" | awk '{{print $1}}')" = "{EXPECTED_TURNIP_GPU4_SHA}"
+test "$(sha256sum "$METAL_SRC" | awk '{{print $1}}')" = "{EXPECTED_METAL_GPU4_SHA}"
 file "$TURNIP_SRC" | grep -q "arm64e (caps: PAC00)"
 file "$METAL_SRC" | grep -q "arm64e (caps: PAC00)"
 "$CODESIGN" -v "$TURNIP_SRC"
@@ -529,8 +538,8 @@ test -L "$STAGE/share/gpu2/libvulkan_freedreno.dylib"
 test "$(sha256sum "$STAGE/fw/spectra_golden_p3.bin" | awk '{{print $1}}')" = "{EXPECTED_SPG3_SHA}"
 test "$(sha256sum "$STAGE/fw/spectra_mfnr_p5.spg4.z" | awk '{{print $1}}')" = "{EXPECTED_SPG4Z_SHA}"
 test "$(sha256sum "$STAGE/LaunchDaemons/com.redwood.cam3ad.plist" | awk '{{print $1}}')" = "{EXPECTED_CAM3AD_PLIST_SHA}"
-test "$(sha256sum "$STAGE/lib/RedwoodMetal.bundle/libvulkan_freedreno.dylib" | awk '{{print $1}}')" = "{EXPECTED_TURNIP_GPU3_SHA}"
-test "$(sha256sum "$STAGE/lib/RedwoodMetal.bundle/RedwoodMetal" | awk '{{print $1}}')" = "{EXPECTED_METAL_GPU3_SHA}"
+test "$(sha256sum "$STAGE/lib/RedwoodMetal.bundle/libvulkan_freedreno.dylib" | awk '{{print $1}}')" = "{EXPECTED_TURNIP_GPU4_SHA}"
+test "$(sha256sum "$STAGE/lib/RedwoodMetal.bundle/RedwoodMetal" | awk '{{print $1}}')" = "{EXPECTED_METAL_GPU4_SHA}"
 test -s "$STAGE/lib/CMCaptureResources/V53/AVCaptureSession.plist"
 test -s "$STAGE/bin/spectra_test"
 test -s "$STAGE/bin/pdaf_probe"
@@ -545,7 +554,7 @@ assert v53["XPCService"]["Override"]["com.apple.MapKit.SnapshotService"]["Active
 assert v53["App"]["Override"]["Global"]["ActiveSoftMemoryLimit"] == 4608
 btd = plistlib.loads(Path(sys.argv[2]).read_bytes())
 assert btd["RunAtLoad"] is False and btd["ThrottleInterval"] == 60
-print("  POST-OVERLAY ALL t155-full-platform + gpu3 + Wave-2/3 Jetsam/bluetoothd ASSERTIONS PASS!")
+print("  POST-OVERLAY ALL t155-full-platform v5 + gpu4 + BB + Wave-2/3 Jetsam/bluetoothd ASSERTIONS PASS!")
 PYCHK
 
 echo "=== [4/7] Packing root-t155-fp.apfs + apfsck -cw + isolated apfs-tool census (Wave-2 0-udiv apfs_lib.c) ==="
@@ -733,10 +742,11 @@ meta = {{
     "spg4z_sha": sha(stage / "fw/spectra_mfnr_p5.spg4.z"),
     "spg4z_bytes": (stage / "fw/spectra_mfnr_p5.spg4.z").stat().st_size,
     "avcapture_plist_sha": sha(stage / "lib/CMCaptureResources/V53/AVCaptureSession.plist"),
-    "turnip_gpu3_sha": sha(stage / "lib/RedwoodMetal.bundle/libvulkan_freedreno.dylib"),
-    "turnip_gpu3_bytes": (stage / "lib/RedwoodMetal.bundle/libvulkan_freedreno.dylib").stat().st_size,
-    "metal_gpu3_sha": sha(stage / "lib/RedwoodMetal.bundle/RedwoodMetal"),
-    "metal_gpu3_bytes": (stage / "lib/RedwoodMetal.bundle/RedwoodMetal").stat().st_size,
+    "gpu_tier": "gpu4",
+    "turnip_gpu4_sha": sha(stage / "lib/RedwoodMetal.bundle/libvulkan_freedreno.dylib"),
+    "turnip_gpu4_bytes": (stage / "lib/RedwoodMetal.bundle/libvulkan_freedreno.dylib").stat().st_size,
+    "metal_gpu4_sha": sha(stage / "lib/RedwoodMetal.bundle/RedwoodMetal"),
+    "metal_gpu4_bytes": (stage / "lib/RedwoodMetal.bundle/RedwoodMetal").stat().st_size,
     "ramdisk_sha": sha(pack / "root-t155-fp.apfs"),
     "ramdisk_bytes": (pack / "root-t155-fp.apfs").stat().st_size,
     "payload_sha": sha(pack / "nx789j-stage2-dsu-payload.bin"),
@@ -886,10 +896,11 @@ def main(argv: list[str] | None = None) -> int:
         "spg4z_sha": rmeta["spg4z_sha"],
         "spg4z_bytes": rmeta["spg4z_bytes"],
         "avcapture_plist_sha": rmeta["avcapture_plist_sha"],
-        "turnip_gpu3_sha": rmeta["turnip_gpu3_sha"],
-        "turnip_gpu3_bytes": rmeta["turnip_gpu3_bytes"],
-        "metal_gpu3_sha": rmeta["metal_gpu3_sha"],
-        "metal_gpu3_bytes": rmeta["metal_gpu3_bytes"],
+        "gpu_tier": rmeta["gpu_tier"],
+        "turnip_gpu4_sha": rmeta["turnip_gpu4_sha"],
+        "turnip_gpu4_bytes": rmeta["turnip_gpu4_bytes"],
+        "metal_gpu4_sha": rmeta["metal_gpu4_sha"],
+        "metal_gpu4_bytes": rmeta["metal_gpu4_bytes"],
         "ramdisk_sha": rmeta["ramdisk_sha"],
         "ramdisk_bytes": rmeta["ramdisk_bytes"],
         "payload_sha": rmeta["payload_sha"],

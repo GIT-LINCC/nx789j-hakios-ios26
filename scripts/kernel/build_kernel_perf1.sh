@@ -383,6 +383,7 @@ sources = [
     mod / "soc/QcomUsbDmaDomain.c",
     mod / "soc/QcomSm8750Phy.c",
     mod / "usb/Dwc3.c",
+    mod / "usb/UsbHostClass.c",
     mod / "kernel/QcomXnuUsbDebug.c",
     mod / "kernel/QcomUsbScreenshot.c",
 ]
@@ -405,6 +406,8 @@ defined = subprocess.check_output([nm_bin, "-U", str(archive)], text=True)
 for sym in (
     "_qcom_usb_debug_init", "_qcom_usb_debug_stop",
     "_qcom_usb_debug_suspend_for_host", "_qcom_usb_debug_resume_device", "_qcom_usb_debug_is_suspended",
+    "_qusb_hc_init", "_qusb_hc_set_role", "_qusb_hc_bind_config",
+    "_qusb_uac2_set_sample_rate", "_qusb_hid_decode_gamepad", "_qusb_msc_probe",
 ):
     assert sym in defined, f"Missing {sym} in {archive}"
 print(f"  Isolated libNx789jUsbCdc.a built OK ({archive.stat().st_size} B, {len(objs)} objs)")
@@ -673,6 +676,8 @@ mandatory = [
 ]
 if (usbcdc_dir / "QcomXnuUsbDebug.o").is_file():
     mandatory.append(usbcdc_dir / "QcomXnuUsbDebug.o")
+if (usbcdc_dir / "UsbHostClass.o").is_file():
+    mandatory.append(usbcdc_dir / "UsbHostClass.o")
 
 insn_re = re.compile(r"^\s*[0-9a-f]+:\s+(?:[0-9a-f]{8}|[0-9a-f]{2}\s+[0-9a-f]{2}\s+[0-9a-f]{2}\s+[0-9a-f]{2})\s+")
 fp_re = re.compile(r"\t(fadd|fsub|fmul|fdiv|fmadd|fmsub|fnmadd|fnmsub|fsqrt|fcmp|fcmpe|fcvt|fcvtz|scvtf|ucvtf|fabs|fmax|fmin|frint|fmla|fmls)\b")
@@ -795,13 +800,22 @@ groups = {
         "_redwood_bt_get_audio_link",
         "_sysctl__hw_nx789j_bt_ctl",
         "_sysctl__hw_nx789j_bt_stats",
+        "_sysctl__hw_nx789j_bt_audio_link",
         "_hakios_dada_audio_init",
+        "_sysctl__hw_nx789j_audio_dsp",
+        "_sysctl__hw_nx789j_audio_dsp_stats",
     ],
     "p1_usb_nfc": [
         "_redwood_usb_drd_init",
         "_redwood_usb_drd_quiesce",
         "_sysctl__hw_nx789j_usb_role",
         "_sysctl__hw_nx789j_usb_drd_stats",
+        "_sysctl__hw_nx789j_usb_pd_stats",
+        "_sysctl__hw_nx789j_usb_pd_caps",
+        "_sysctl__hw_nx789j_usb_pd_mv",
+        "_sysctl__hw_nx789j_usb_pd_ma",
+        "_sysctl__hw_nx789j_usb_pd_mw",
+        "_sysctl__hw_nx789j_usb_pd_pps_active",
         "_redwood_xhci_kernel_start",
         "_redwood_xhci_kernel_quiesce",
         "_redwood_nfc_init",
@@ -811,6 +825,9 @@ groups = {
         "_qcom_usb_debug_suspend_for_host",
         "_qcom_usb_debug_resume_device",
         "_qcom_usb_debug_is_suspended",
+        "_qusb_hc_init",
+        "_qusb_hc_set_role",
+        "_qusb_hc_bind_config",
     ],
     "p1_bio_gnss": [
         "_redwood_gps_init",
