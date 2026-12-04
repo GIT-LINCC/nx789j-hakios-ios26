@@ -83,6 +83,11 @@ extern bool hakios_bb_test_valid_io_len(uint64_t raw_len, uint32_t max_len, uint
 extern bool hakios_bb_test_tx_should_requeue(int rc, struct bb_tx_item *item, uint64_t now, uint64_t new_deadline);
 extern uint32_t hakios_bb_test_txq_requeue_front(struct bb_tx_item *txq, uint32_t *head, uint32_t *count,
     struct bb_tx_item *batch, uint32_t start, uint32_t ntx);
+extern void hakios_bb_test_initial_boot_state(bool fake_boot, uint32_t mpss_probe,
+    uint8_t *out_in_reset, int32_t *out_bootstage, bool *out_ready);
+extern void hakios_bb_test_next_modem_ready_state(bool ready,
+    uint8_t *out_in_reset, int32_t *out_bootstage, uint32_t *out_msg);
+extern uint8_t hakios_bb_test_qmux_peek_ctl_qsvc(const uint8_t *frame, uint32_t len);
 
 static uint16_t
 rd16(const uint8_t *p)
@@ -1426,6 +1431,79 @@ test_audit_p2_d3_5_batched_revoke(void)
 	printf("  [PASS] Suite J: Audit P2 D3-5 batched server_del revoke (40=16+16+8+0, 64=4x16+0, zero drop/dup)\n");
 }
 
+static void
+test_scheme_a_reset_gate_and_qsvc_peek(void)
+{
+	assert(HAKIOS_BB_MSG_BB_RESET == 0xe3ff8000U);
+	assert(HAKIOS_BB_MSG_BB_ALIVE == 0xe3ff8001U);
+
+	/* 1. GET_RESET reflects ctrl.in_reset (default 0, held 1 -> released 0) */
+	struct hakios_bb_ctrl_state cs;
+	hakios_bb_ctrl_init(&cs);
+	assert(cs.in_reset == 0U);
+	uint64_t out[2] = { 99ULL, 99ULL };
+	uint32_t nout = 1U;
+	assert(hakios_bb_ctrl_call(&cs, HAKIOS_BB_SEL_GET_RESET, NULL, 0U, out, &nout) == HAKIOS_BB_CTRL_OK);
+	assert(nout == 1U && out[0] == 0ULL);
+
+	cs.in_reset = 1U;
+	nout = 1U;
+	assert(hakios_bb_ctrl_call(&cs, HAKIOS_BB_SEL_GET_RESET, NULL, 0U, out, &nout) == HAKIOS_BB_CTRL_OK);
+	assert(nout == 1U && out[0] == 1ULL);
+
+	cs.in_reset = 0U;
+	nout = 1U;
+	assert(hakios_bb_ctrl_call(&cs, HAKIOS_BB_SEL_GET_RESET, NULL, 0U, out, &nout) == HAKIOS_BB_CTRL_OK);
+	assert(nout == 1U && out[0] == 0ULL);
+
+	/* 2. Scheme A initial boot state matrix (bb_fake_boot x mpss_probe) */
+	uint8_t in_reset = 0xFFU;
+	int32_t bootstage = -1;
+	bool ready = true;
+	hakios_bb_test_initial_boot_state(true, 6U, &in_reset, &bootstage, &ready);
+	assert(in_reset == 1U && bootstage == HAKIOS_BB_EXEC_PBL && !ready);
+
+	hakios_bb_test_initial_boot_state(true, 5U, &in_reset, &bootstage, &ready);
+	assert(in_reset == 1U && bootstage == HAKIOS_BB_EXEC_PBL && !ready);
+
+	hakios_bb_test_initial_boot_state(true, 0U, &in_reset, &bootstage, &ready);
+	assert(in_reset == 0U && bootstage == HAKIOS_BB_EXEC_AMSS && ready);
+
+	hakios_bb_test_initial_boot_state(true, 4U, &in_reset, &bootstage, &ready);
+	assert(in_reset == 0U && bootstage == HAKIOS_BB_EXEC_AMSS && ready);
+
+	hakios_bb_test_initial_boot_state(false, 6U, &in_reset, &bootstage, &ready);
+	assert(in_reset == 0U && bootstage == HAKIOS_BB_EXEC_PBL && !ready);
+
+	/* 3. set_modem_ready(true/false) transition table (in_reset, bootstage, IOGeneralInterest code) */
+	uint32_t msg = 0U;
+	hakios_bb_test_next_modem_ready_state(true, &in_reset, &bootstage, &msg);
+	assert(in_reset == 0U && bootstage == HAKIOS_BB_EXEC_AMSS && msg == HAKIOS_BB_MSG_BB_ALIVE);
+
+	hakios_bb_test_next_modem_ready_state(false, &in_reset, &bootstage, &msg);
+	assert(in_reset == 1U && bootstage == HAKIOS_BB_EXEC_PBL && msg == HAKIOS_BB_MSG_BB_RESET);
+
+	/* 4. CTL GET_CLIENT_ID qsvc peek (single TLV, multi-TLV, missing/truncated) */
+	uint8_t req[64], tlv[32];
+	const uint8_t svcs[4] = { HAKIOS_BB_SVC_WDS, HAKIOS_BB_SVC_DMS, HAKIOS_BB_SVC_NAS, HAKIOS_BB_SVC_UIM };
+	for (uint32_t i = 0U; i < 4U; i++) {
+		uint8_t s = svcs[i];
+		uint32_t tl = put_tlv(tlv, 0x01U, &s, 1U);
+		uint32_t rl = mk_ctl_frame(req, (uint8_t)(i + 1U), HAKIOS_BB_CTL_GET_CLIENT_ID, tlv, (uint16_t)tl);
+		assert(hakios_bb_test_qmux_peek_ctl_qsvc(req, rl) == s);
+	}
+	uint8_t dummy2[2] = { 0xAAU, 0xBBU };
+	uint8_t s_wda = HAKIOS_BB_SVC_WDA;
+	uint32_t tl2 = put_tlv(tlv, 0x10U, dummy2, 2U);
+	tl2 += put_tlv(tlv + tl2, 0x01U, &s_wda, 1U);
+	uint32_t rl2 = mk_ctl_frame(req, 9U, HAKIOS_BB_CTL_GET_CLIENT_ID, tlv, (uint16_t)tl2);
+	assert(hakios_bb_test_qmux_peek_ctl_qsvc(req, rl2) == HAKIOS_BB_SVC_WDA);
+	assert(hakios_bb_test_qmux_peek_ctl_qsvc(req, 10U) == 0xFFU);
+	assert(hakios_bb_test_qmux_peek_ctl_qsvc(NULL, rl2) == 0xFFU);
+
+	printf("  [PASS] Suite K: Scheme A in_reset/bootstage/0xe3ff8000..1 gate & CTL GET_CLIENT_ID qsvc peek\n");
+}
+
 int
 main(void)
 {
@@ -1439,6 +1517,7 @@ main(void)
 	test_m6_voice_and_nas_call_signaling();
 	test_audit_p1_regressions();
 	test_audit_p2_d3_5_batched_revoke();
+	test_scheme_a_reset_gate_and_qsvc_peek();
 	printf("ALL_BB_M3_HOST_TESTS_PASS\n");
 	return 0;
 }
@@ -1480,6 +1559,7 @@ def check_static_invariants() -> None:
                 )
 
     # Structural invariants in HakiosBaseband.cpp
+    cpp_code = strip_comments(cpp_txt)
     assert 'PE_parse_boot_argn("bb", &en, sizeof(en))' in cpp_txt
     assert 'PE_parse_boot_argn("bb_fake_boot"' in cpp_txt
     assert 'node->setName("baseband")' in cpp_txt
@@ -1492,7 +1572,27 @@ def check_static_invariants() -> None:
     assert "matchPropertyTable(OSDictionary *table, SInt32 *score)" in cpp_txt
     assert "matchPropertyTable(OSDictionary *table)" in cpp_txt
     assert "sendAsyncResult64(ref, res, args, count)" in cpp_txt
+    assert "0xe3ff8000U" in h_txt and "0xe3ff8001U" in h_txt
     assert "0xe3ff8100U" in h_txt and "0xe3ff8101U" in h_txt
+    assert "hakios_bb_bridge_set_modem_ready" in h_txt and "hakios_bb_bridge_set_modem_ready" in cpp_txt
+    assert 'PE_parse_boot_argn("mpss_probe"' in cpp_txt
+    assert "SYSCTL_PROC(_hw, OID_AUTO, nx789j_bb_stats," in cpp_txt
+    sysctl_m = re.search(r"SYSCTL_PROC\(_hw,\s*OID_AUTO,\s*nx789j_bb_stats,.*?\);", cpp_code, flags=re.S)
+    assert sysctl_m is not None, "nx789j_bb_stats SYSCTL_PROC block not found"
+    assert "CTLFLAG_RD" in sysctl_m.group(0) and "CTLFLAG_RW" not in sysctl_m.group(0), (
+        "hw.nx789j_bb_stats must be strictly read-only (CTLFLAG_RD)"
+    )
+    stats_m = re.search(r"static size_t\nbb_format_stats\(.*?\n\}\n", cpp_code, flags=re.S)
+    assert stats_m is not None, "bb_format_stats() not found in HakiosBaseband.cpp"
+    stats_body = stats_m.group(0)
+    for req_field in (
+        "ready=", "in_reset=", "bootstage=", "servers=", "clients=",
+        "ctl_reqs=", "local_handled=", "dropped=",
+        "qmux1_tx=", "qmux1_rx=", "qmux2_tx=", "qmux2_rx=",
+    ):
+        assert req_field in stats_body, f"hw.nx789j_bb_stats missing required field: {req_field}"
+    for pii_tok in ("imei", "imsi", "iccid", "msisdn", "aid="):
+        assert pii_tok not in stats_body.lower(), f"Privacy violation in hw.nx789j_bb_stats: {pii_tok}"
     assert "HAKIOS_BB_CH_QUEUE_CAP          1024U" in cpp_txt
     # Verify all 21 AppleIPAppender selectors 0..20 exist
     for sel in range(21):
@@ -1743,7 +1843,9 @@ def check_xnu_shadow_compile() -> None:
             "_hakios_bb_bridge_qrtr_rx",
             "_hakios_bb_bridge_poll",
             "_hakios_bb_bridge_ssr_notify",
+            "_hakios_bb_bridge_set_modem_ready",
             "_hakios_bb_bridge_set_bootstage",
+            "_sysctl__hw_nx789j_bb_stats",
         ):
             assert req_sym in bb_defs, f"missing exported symbol {req_sym} in HakiosBaseband.cpo!"
 

@@ -776,7 +776,7 @@ test_m4_ipa_integration_guards(void)
 	assert(mpss_m4_ipa_pdp_effective_up(0x03U, 0x01U, 1U));  /* pdp_ip1 unaffected */
 	assert(!mpss_m4_ipa_pdp_effective_up(0x0FU, 0x00U, 4U)); /* OOB */
 
-	/* F5. WDA QMAP agg mapping + WDA/WDS standalone smoke wire encoders/parsers & zero-PII status */
+	/* F5. DPM_OPEN_PORT (svc=47, 17B TLV 0x11) + WDA GET/SET + WDS start cer/vcer + status */
 	uint32_t qv = 0U;
 	assert(mpss_m4_wda_agg_to_qmap(9U, 9U, &qv) && qv == 5U);
 	assert(mpss_m4_wda_agg_to_qmap(8U, 8U, &qv) && qv == 4U);
@@ -788,21 +788,73 @@ test_m4_ipa_integration_guards(void)
 	uint32_t wl = 0U;
 	const uint8_t *tv = NULL;
 	uint16_t tl = 0U;
-	assert(mpss_m4_wda_encode_set_format(QMI_WDA_AGG_QMAP_V5, 8192U, 4U, 1U, wb, sizeof(wb), &wl));
-	assert(m1_tlv_find(wb + 7U, wl - 7U, 0x10U, &tv, &tl) && tl == 1U && tv[0] == 0U);
-	assert(m1_tlv_find(wb + 7U, wl - 7U, 0x11U, &tv, &tl) && tl == 4U && m4_le32(tv) == 2U);
-	assert(m1_tlv_find(wb + 7U, wl - 7U, 0x12U, &tv, &tl) && tl == 4U && m4_le32(tv) == 9U);
-	assert(m1_tlv_find(wb + 7U, wl - 7U, 0x13U, &tv, &tl) && tl == 4U && m4_le32(tv) == 9U);
-	assert(m1_tlv_find(wb + 7U, wl - 7U, 0x15U, &tv, &tl) && tl == 4U && m4_le32(tv) == 32U);
-	assert(m1_tlv_find(wb + 7U, wl - 7U, 0x16U, &tv, &tl) && tl == 4U && m4_le32(tv) == 8192U);
-	assert(m1_tlv_find(wb + 7U, wl - 7U, 0x17U, &tv, &tl) && tl == 8U && m4_le32(tv) == 4U && m4_le32(tv + 4U) == 1U);
+	uint16_t r_res = 9U, r_err = 9U;
+
+	/* DPM_OPEN_PORT: strictly 17-byte TLV 0x11 = {1, ep=4, iface=1, rx=2, tx=24}, no 0x10/0x12 */
+	assert(!mpss_m4_dpm_encode_open_port(4U, 1U, 2U, 24U, wb, 26U, &wl));
+	assert(mpss_m4_dpm_encode_open_port(4U, 1U, 2U, 24U, wb, sizeof(wb), &wl));
+	assert(wl == 27U);
+	assert(!m1_tlv_find(wb + 7U, wl - 7U, 0x10U, &tv, &tl));
+	assert(!m1_tlv_find(wb + 7U, wl - 7U, 0x12U, &tv, &tl));
+	assert(m1_tlv_find(wb + 7U, wl - 7U, 0x11U, &tv, &tl) && tl == 17U);
+	assert(tv[0] == 1U && m4_le32(tv + 1U) == 4U && m4_le32(tv + 5U) == 1U &&
+	    m4_le32(tv + 9U) == 2U && m4_le32(tv + 13U) == 24U);
+	uint8_t dpm_ok[] = { 0x02U, 0x04U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U };
+	uint8_t dpm_noeff[] = { 0x02U, 0x04U, 0x00U, 0x01U, 0x00U, 0x1AU, 0x00U };
+	uint8_t dpm_err70[] = { 0x02U, 0x04U, 0x00U, 0x01U, 0x00U, 0x46U, 0x00U };
+	assert(mpss_m4_dpm_parse_open_rsp(dpm_ok, sizeof(dpm_ok), &r_res, &r_err) && r_res == 0U && r_err == 0U);
+	assert(mpss_m4_dpm_parse_open_rsp(dpm_noeff, sizeof(dpm_noeff), &r_res, &r_err) && r_res == 1U && r_err == 26U);
+	assert(!mpss_m4_dpm_parse_open_rsp(dpm_err70, sizeof(dpm_err70), &r_res, &r_err) && r_res == 1U && r_err == 70U);
+	assert(!mpss_m4_dpm_parse_open_rsp(dpm_ok, sizeof(dpm_ok) - 1U, &r_res, &r_err));
+
+	/* WDA_GET_DATA_FORMAT encode + full RSP decode + usability check */
+	assert(mpss_m4_wda_encode_get_format(4U, 1U, wb, sizeof(wb), &wl));
+	assert(wl == 18U);
+	assert(m1_tlv_find(wb + 7U, wl - 7U, 0x10U, &tv, &tl) && tl == 8U && m4_le32(tv) == 4U && m4_le32(tv + 4U) == 1U);
+	uint8_t wda_get_rsp[] = {
+		0x02U, 0x04U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+		0x10U, 0x01U, 0x00U, 0x00U,
+		0x11U, 0x04U, 0x00U, 0x02U, 0x00U, 0x00U, 0x00U, /* Raw-IP */
+		0x12U, 0x04U, 0x00U, 0x05U, 0x00U, 0x00U, 0x00U, /* UL QMAPv1 */
+		0x13U, 0x04U, 0x00U, 0x05U, 0x00U, 0x00U, 0x00U, /* DL QMAPv1 */
+		0x15U, 0x04U, 0x00U, 0x20U, 0x00U, 0x00U, 0x00U, /* dl_max_dgram=32 */
+		0x16U, 0x04U, 0x00U, 0x00U, 0x20U, 0x00U, 0x00U, /* dl_max_size=8192 */
+		0x17U, 0x04U, 0x00U, 0x10U, 0x00U, 0x00U, 0x00U, /* ul_max_dgram=16 */
+		0x18U, 0x04U, 0x00U, 0x00U, 0x10U, 0x00U, 0x00U, /* ul_max_size=4096 */
+		0x1AU, 0x04U, 0x00U, 0x04U, 0x00U, 0x00U, 0x00U, /* dl_min_pad=4 */
+		0x1BU, 0x01U, 0x00U, 0x01U,                      /* flow_ctrl=1 */
+	};
+	struct mpss_m4_wda_fmt gfmt;
+	assert(mpss_m4_wda_parse_format_rsp(wda_get_rsp, sizeof(wda_get_rsp), &r_res, &r_err, &gfmt));
+	assert(gfmt.valid && gfmt.qos_fmt == 0U && gfmt.llp == 2U && gfmt.ul_agg == 5U && gfmt.dl_agg == 5U);
+	assert(gfmt.dl_max_dgram == 32U && gfmt.dl_max_size == 8192U && gfmt.ul_max_dgram == 16U &&
+	    gfmt.ul_max_size == 4096U && gfmt.dl_min_pad == 4U && gfmt.flow_ctrl == 1U);
+	assert(mpss_m4_wda_fmt_usable(&gfmt, 8192U, &qv) && qv == 1U);
+	gfmt.dl_max_size = 16384U;
+	assert(!mpss_m4_wda_fmt_usable(&gfmt, 8192U, &qv)); /* exceeds RX buf -> must send WDA_SET */
+	gfmt.dl_max_size = 8192U; gfmt.ul_agg = 9U; gfmt.dl_agg = 9U;
+	assert(mpss_m4_wda_fmt_usable(&gfmt, 8192U, &qv) && qv == 5U);
+	gfmt.llp = 1U;
+	assert(!mpss_m4_wda_fmt_usable(&gfmt, 8192U, &qv));
+
+	/* WDA_SET_DATA_FORMAT: confirm NO TLV 0x10 (QoS omitted) and supports agg=5 & agg=9 */
+	uint32_t aggs[2] = { QMI_WDA_AGG_QMAP_V1, QMI_WDA_AGG_QMAP_V5 };
+	for (unsigned ai = 0U; ai < 2U; ai++) {
+		assert(mpss_m4_wda_encode_set_format(aggs[ai], 8192U, 4U, 1U, wb, sizeof(wb), &wl));
+		assert(!m1_tlv_find(wb + 7U, wl - 7U, 0x10U, &tv, &tl));
+		assert(m1_tlv_find(wb + 7U, wl - 7U, 0x11U, &tv, &tl) && tl == 4U && m4_le32(tv) == 2U);
+		assert(m1_tlv_find(wb + 7U, wl - 7U, 0x12U, &tv, &tl) && tl == 4U && m4_le32(tv) == aggs[ai]);
+		assert(m1_tlv_find(wb + 7U, wl - 7U, 0x13U, &tv, &tl) && tl == 4U && m4_le32(tv) == aggs[ai]);
+		assert(m1_tlv_find(wb + 7U, wl - 7U, 0x15U, &tv, &tl) && tl == 4U && m4_le32(tv) == 32U);
+		assert(m1_tlv_find(wb + 7U, wl - 7U, 0x16U, &tv, &tl) && tl == 4U && m4_le32(tv) == 8192U);
+		assert(m1_tlv_find(wb + 7U, wl - 7U, 0x17U, &tv, &tl) && tl == 8U && m4_le32(tv) == 4U && m4_le32(tv + 4U) == 1U);
+	}
 
 	uint8_t wda_rsp[] = {
 		0x02U, 0x04U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
 		0x12U, 0x04U, 0x00U, 0x09U, 0x00U, 0x00U, 0x00U,
 		0x13U, 0x04U, 0x00U, 0x05U, 0x00U, 0x00U, 0x00U,
 	};
-	uint16_t r_res = 9U, r_err = 9U;
 	uint32_t ul_p = 0U, dl_p = 0U;
 	assert(mpss_m4_wda_parse_set_format_rsp(wda_rsp, sizeof(wda_rsp), &r_res, &r_err, &ul_p, &dl_p));
 	assert(r_res == 0U && r_err == 0U && ul_p == 9U && dl_p == 5U);
@@ -827,6 +879,17 @@ test_m4_ipa_integration_guards(void)
 	assert(mpss_m4_wds_parse_start_rsp(start_rsp, sizeof(start_rsp), &r_res, &r_err, &hdl));
 	assert(r_res == 0U && hdl == 0x12345678U);
 
+	/* WDS_START_NETWORK error RSP: TLV 0x10 (call_end_reason) + TLV 0x11 (verbose type:reason) */
+	uint8_t start_err_rsp[] = {
+		0x02U, 0x04U, 0x00U, 0x01U, 0x00U, 0x0EU, 0x00U, /* res=1 err=14 CALL_FAILED */
+		0x10U, 0x02U, 0x00U, 0xE9U, 0x03U,               /* cer=1001 */
+		0x11U, 0x04U, 0x00U, 0x06U, 0x00U, 0x21U, 0x00U, /* vtype=6 vreason=33 */
+	};
+	uint16_t cer = 0U, vtype = 0U, vreason = 0U;
+	assert(!mpss_m4_wds_parse_start_rsp_ex(start_err_rsp, sizeof(start_err_rsp),
+	    &r_res, &r_err, &hdl, &cer, &vtype, &vreason));
+	assert(r_res == 1U && r_err == 14U && hdl == 0U && cer == 1001U && vtype == 6U && vreason == 33U);
+
 	/* 10.1.2.3 (0x0A010203), mask 255.255.255.252, gw 10.1.2.1, dns1 114.114.114.114, dns2 8.8.8.8, mtu 1428 */
 	uint8_t cur_rsp[] = {
 		0x02U, 0x04U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
@@ -842,7 +905,9 @@ test_m4_ipa_integration_guards(void)
 	sm.state = MPSS_SMOKE_UP;
 	sm.req_flag = 1U;
 	sm.qmap_ver = 5U;
-	sm.pkt_handle = hdl;
+	sm.pkt_handle = 0x12345678U;
+	sm.dpm_found = true;
+	sm.dpm_opened = true;
 	sm.wda_found = true;
 	sm.wds_found = true;
 	sm.ps_attach = 1U;
@@ -852,11 +917,51 @@ test_m4_ipa_integration_guards(void)
 	assert(sm.v4_dns1 == 0x72727272U && sm.v4_dns2 == 0x08080808U && sm.mtu == 1428U);
 	char sbuf[384];
 	mpss_m4_smoke_format_status(&sm, sbuf, sizeof(sbuf));
-	assert(strstr(sbuf, "state=up req=1 rc=0 qmap=v5 v4=10.1.2.3 mask=255.255.255.252 gw=10.1.2.1 dns1=114.114.114.114 dns2=8.8.8.8 mtu=1428 pkt_handle=0x12345678") != NULL);
+	assert(strstr(sbuf, "state=up req=1 rc=0 qmap=v5 v4=10.1.2.3 mask=255.255.255.252 gw=10.1.2.1 dns1=114.114.114.114 dns2=8.8.8.8 mtu=1428 pkt_handle=0x12345678 dpm=1/1") != NULL);
 	/* Malformed/truncated get_settings rejected cleanly */
 	assert(!mpss_m4_wds_parse_current_settings(cur_rsp, sizeof(cur_rsp) - 2U, &sm, &r_res, &r_err));
 
-	printf("  [PASS] M4 IPA v5.5 integration guards + WDA/WDS standalone smoke wire codecs & zero-PII status\n");
+	/* F6. bb=1 8s default delay & M3 set_modem_ready(true/false) readiness gate state machine */
+	assert(mpss_l1_default_delay_s(5U, true) == 8U);
+	assert(mpss_l1_default_delay_s(6U, true) == 8U);
+	assert(mpss_l1_default_delay_s(5U, false) == 45U);
+	assert(mpss_l1_default_delay_s(6U, false) == 45U);
+	assert(mpss_l1_default_delay_s(4U, true) == 45U);
+	assert(mpss_l1_default_delay_s(1U, true) == 45U);
+
+	/* Gate scenario 1: normal core QMI + IPA/DPM ready -> 500ms settle -> one-shot fire */
+	struct mpss_bb_ready_gate g;
+	memset(&g, 0, sizeof(g));
+	assert(!mpss_bb_ready_eval(&g, false, true, true, true, true, 1000ULL, 20000ULL));
+	assert(!mpss_bb_ready_eval(&g, true, true, true, true, false, 1000ULL, 1200ULL));
+	assert(!mpss_bb_ready_eval(&g, true, true, true, true, false, 1000ULL, 2000ULL));
+	assert(!mpss_bb_ready_eval(&g, true, true, true, true, true, 1000ULL, 2100ULL));  /* stable starts */
+	assert(!mpss_bb_ready_eval(&g, true, true, true, true, true, 1000ULL, 2599ULL));  /* 499ms < 500ms */
+	assert(mpss_bb_ready_eval(&g, true, true, true, true, true, 1000ULL, 2600ULL));   /* 500ms -> FIRE */
+	assert(!mpss_bb_ready_eval(&g, true, true, true, true, true, 1000ULL, 3000ULL));  /* no duplicate */
+
+	/* Gate scenario 2: IPA/DPM stalled -> 4s cap -> 500ms settle -> fire */
+	memset(&g, 0, sizeof(g));
+	assert(!mpss_bb_ready_eval(&g, true, true, true, true, false, 1000ULL, 1500ULL)); /* core_first=1500 */
+	assert(!mpss_bb_ready_eval(&g, true, true, true, true, false, 1000ULL, 5499ULL)); /* <4000ms */
+	assert(!mpss_bb_ready_eval(&g, true, true, true, true, false, 1000ULL, 5500ULL)); /* 4000ms -> stable starts */
+	assert(!mpss_bb_ready_eval(&g, true, true, true, true, false, 1000ULL, 5999ULL));
+	assert(mpss_bb_ready_eval(&g, true, true, true, true, false, 1000ULL, 6000ULL));  /* +500ms -> FIRE */
+
+	/* Gate scenario 3: bb_ipa=0 -> immediate 500ms settle after core QMI */
+	memset(&g, 0, sizeof(g));
+	assert(!mpss_bb_ready_eval(&g, true, true, true, false, false, 1000ULL, 1500ULL));
+	assert(!mpss_bb_ready_eval(&g, true, true, true, false, false, 1000ULL, 1999ULL));
+	assert(mpss_bb_ready_eval(&g, true, true, true, false, false, 1000ULL, 2000ULL));
+
+	/* Gate scenario 4: MPSS READY + 8s deadlock fallback with minimal DMS+UIM */
+	memset(&g, 0, sizeof(g));
+	assert(!mpss_bb_ready_eval(&g, true, false, false, true, false, 1000ULL, 9500ULL)); /* missing DMS/UIM */
+	assert(!mpss_bb_ready_eval(&g, true, false, true, true, false, 1000ULL, 8999ULL));  /* 7999ms < 8s */
+	assert(mpss_bb_ready_eval(&g, true, false, true, true, false, 1000ULL, 9000ULL));   /* 8000ms -> FIRE */
+	assert(!mpss_bb_ready_eval(&g, true, false, true, true, false, 1000ULL, 9500ULL));  /* no duplicate */
+
+	printf("  [PASS] M4 IPA/DPM/WDA/WDS wire codecs, 8s bb delay & M3 modem_ready gate\n");
 }
 
 int
@@ -916,6 +1021,10 @@ def check_static_invariants() -> None:
     m1_idx = code.index("mpss_m1_run(")
     m1_body = code[m1_idx:]
     assert m1_body.index("hakios_ipa_hw_start()") < m1_body.index('mpss_pas_load_stream("modem"')
+    assert "QMI_DPM_OPEN_PORT" in code and "QMI_WDA_GET_DATA_FORMAT" in code
+    assert "hakios_bb_bridge_set_modem_ready(true)" in m1_body
+    assert "hakios_bb_bridge_set_modem_ready(false)" in m1_body
+    assert "mpss_l1_default_delay_s(" in code
 
     if GPS_PATCH.is_file() and shutil.which("patch"):
         with tempfile.TemporaryDirectory(prefix="m2_gps_patch_") as td:

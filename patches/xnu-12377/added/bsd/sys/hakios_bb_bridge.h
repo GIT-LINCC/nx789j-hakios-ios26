@@ -34,6 +34,8 @@ extern "C" {
 #define HAKIOS_BB_EXEC_AMSS             ((int32_t)2)
 
 /* IOGeneralInterest notification codes and 24-byte ABP event payload */
+#define HAKIOS_BB_MSG_BB_RESET          0xe3ff8000U
+#define HAKIOS_BB_MSG_BB_ALIVE          0xe3ff8001U
 #define HAKIOS_BB_MSG_CTRL_EVENT        0xe3ff8100U
 #define HAKIOS_BB_MSG_IFACE_EVENT       0xe3ff8101U
 
@@ -137,6 +139,7 @@ struct hakios_bb_ctrl_state {
 	uint32_t unsupported;
 	uint32_t last_unsupported;
 	uint8_t  powered;
+	uint8_t  in_reset;
 	uint8_t  mux;
 	uint8_t  vbus;
 	uint8_t  coredump_gpio;
@@ -443,6 +446,7 @@ int  hakios_bb_bridge_qrtr_rx(uint32_t dst_port, uint32_t src_node, uint32_t src
     const void *sdu, uint32_t len);
 void hakios_bb_bridge_poll(void);
 void hakios_bb_bridge_ssr_notify(void);
+void hakios_bb_bridge_set_modem_ready(bool ready);
 void hakios_bb_bridge_set_bootstage(int32_t stage);
 void hakios_bb_bridge_set_sim_identity(const uint8_t *iccid_bcd10, const uint8_t *imsi_bcd8);
 void hakios_bb_bridge_set_uim_prov_cb(hakios_bb_uim_prov_cb_fn cb, void *ctx);

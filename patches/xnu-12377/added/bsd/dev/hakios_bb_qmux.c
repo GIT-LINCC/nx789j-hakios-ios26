@@ -115,6 +115,7 @@ hakios_bb_ctrl_init(struct hakios_bb_ctrl_state *st)
 	}
 	memset(st, 0, sizeof(*st));
 	st->powered = 1U;
+	st->in_reset = 0U;
 }
 
 int
@@ -163,7 +164,7 @@ hakios_bb_ctrl_call(struct hakios_bb_ctrl_state *st, uint32_t selector,
 
 	case HAKIOS_BB_SEL_GET_RESET:
 		CTRL_NEED(0U, 1U);
-		CTRL_PUT(0ULL); /* Not held in reset */
+		CTRL_PUT(st->in_reset ? 1ULL : 0ULL);
 		return HAKIOS_BB_CTRL_OK;
 
 	case HAKIOS_BB_SEL_POWERCYCLE:
