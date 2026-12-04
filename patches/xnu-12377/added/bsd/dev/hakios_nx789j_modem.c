@@ -1818,6 +1818,70 @@ mpss_assign_mem(uint64_t stage_base, uint64_t phys_addr, uint64_t size)
 	return mpss_assign_mem_ex(stage_base, phys_addr, size, src, 1U, dst, perm, 1U, "dsm->mss");
 }
 
+/*
+ * Stock SM8750 qcom_q6v5_pas.ko (qcom,sun-modem-pas: decrypt_shutdown=1,
+ * region_assign_idx=3, count=2, exclusive vmid=0xF MSS_MSA):
+ * DSM1 (0x84A00000, 73 MiB) and DSM2 (0x89300000, 10.5 MiB) MUST be assigned
+ * HLOS->MSS_MSA on EVERY boot (boot #0 and boot #1+) and unassigned
+ * MSS_MSA->HLOS on EVERY stop after PAS_SHUTDOWN(4/0x26) + AOP load_state=off.
+ */
+static __attribute__((noinline)) bool
+mpss_dsm_assign_to_mss(uint64_t stage_base)
+{
+	static const uint32_t src[1] = { MPSS_VMID_HLOS };
+	static const uint32_t dst[1] = { MPSS_VMID_MSS_MSA };
+	static const uint32_t perm[1] = { MPSS_PERM_RW };
+	int32_t rc1 = mpss_assign_mem_ex(stage_base, MPSS_DSM1_BASE, MPSS_DSM1_SIZE,
+	    src, 1U, dst, perm, 1U, "dsm1->mss");
+	if (rc1 != 0) {
+		return false;
+	}
+	int32_t rc2 = mpss_assign_mem_ex(stage_base, MPSS_DSM2_BASE, MPSS_DSM2_SIZE,
+	    src, 1U, dst, perm, 1U, "dsm2->mss");
+	if (rc2 != 0) {
+		static const uint32_t rb_src[1] = { MPSS_VMID_MSS_MSA };
+		static const uint32_t rb_dst[1] = { MPSS_VMID_HLOS };
+		(void)mpss_assign_mem_ex(stage_base, MPSS_DSM1_BASE, MPSS_DSM1_SIZE,
+		    rb_src, 1U, rb_dst, perm, 1U, "dsm1-rb->hlos");
+		return false;
+	}
+	return true;
+}
+
+static __attribute__((noinline)) bool
+mpss_dsm_unassign_to_hlos(uint64_t stage_base, bool zero_mem)
+{
+	static const uint32_t src[1] = { MPSS_VMID_MSS_MSA };
+	static const uint32_t dst[1] = { MPSS_VMID_HLOS };
+	static const uint32_t perm[1] = { MPSS_PERM_RW };
+	static const struct {
+		const char *label;
+		uint64_t base;
+		uint64_t size;
+	} k_dsm[2] = {
+		{ "dsm1->hlos", MPSS_DSM1_BASE, MPSS_DSM1_SIZE },
+		{ "dsm2->hlos", MPSS_DSM2_BASE, MPSS_DSM2_SIZE },
+	};
+	int32_t rcs[2] = { -1, -1 };
+	uint32_t zeroed = 0U;
+
+	for (uint32_t i = 0U; i < 2U; i++) {
+		rcs[i] = mpss_assign_mem_ex(stage_base, k_dsm[i].base, k_dsm[i].size,
+		    src, 1U, dst, perm, 1U, k_dsm[i].label);
+		if (rcs[i] == 0 && zero_mem) {
+			struct mpss_iomap map;
+			if (mpss_iomap_open(&map, k_dsm[i].base, (vm_size_t)k_dsm[i].size, VM_WIMG_WCOMB)) {
+				io_zero_wcomb(map.va, (size_t)k_dsm[i].size);
+				dsb_sy();
+				mpss_iomap_close(&map);
+				zeroed++;
+			}
+		}
+	}
+	say("mpss-m1:   DSM1/DSM2 unassign->hlos rc=%d/%d zeroed=%u/2\n", rcs[0], rcs[1], zeroed);
+	return (rcs[0] == 0 && rcs[1] == 0);
+}
+
 /* ---- L2 256 KiB streaming PAS loader (modem_dtb PAS 0x26 & modem PAS 4) ---- */
 
 static bool
@@ -1896,6 +1960,17 @@ mpss_pas_load_stream_ex(const char *base_name, uint32_t pas_id, uint32_t active_
 		return false;
 	}
 
+	/* Zero the full carveout while 100% HLOS-owned (before PAS_MEM_SETUP) so no trailing SSR pages survive */
+	if (!mpss_iomap_open(&mem_map, region_base, (vm_size_t)region_size, VM_WIMG_WCOMB)) {
+		say("mpss-l2:   %s: failed to map carveout 0x%llx (+0x%llx) for pre-zero\n",
+		    base_name, (unsigned long long)region_base, (unsigned long long)region_size);
+		kfree_data(mdt, (vm_size_t)fsize);
+		return false;
+	}
+	io_zero_wcomb(mem_map.va, (size_t)region_size);
+	dsb_sy();
+	mpss_iomap_close(&mem_map);
+
 	/* Stage MDT metadata into <4 GiB 16 KiB-aligned lowdma WCOMB page and invoke PAS_INIT_IMAGE */
 	if (!mpss_iomap_open(&hdr_map, hdr_phys, PAGE_SIZE, VM_WIMG_WCOMB)) {
 		say("mpss-l2:   %s: failed to map lowdma header @ 0x%llx\n", base_name, (unsigned long long)hdr_phys);
@@ -1928,14 +2003,13 @@ mpss_pas_load_stream_ex(const char *base_name, uint32_t pas_id, uint32_t active_
 		return false;
 	}
 
-	/* Map carveout WCOMB, zero span, and stream all PT_LOAD .bNN segments in 256 KiB chunks */
+	/* Map carveout WCOMB and stream all PT_LOAD .bNN segments in 256 KiB chunks (full carveout already zeroed) */
 	if (!mpss_iomap_open(&mem_map, region_base, (vm_size_t)region_size, VM_WIMG_WCOMB)) {
 		say("mpss-l2:   %s: failed to map carveout 0x%llx (+0x%llx)\n",
 		    base_name, (unsigned long long)region_base, (unsigned long long)region_size);
 		kfree_data(mdt, (vm_size_t)fsize);
 		return false;
 	}
-	io_zero_wcomb(mem_map.va, (size_t)setup);
 	for (uint32_t i = 0; i < phnum; i++) {
 		struct mdt_phdr32 ph;
 		void *shdl = NULL;
@@ -8346,6 +8420,9 @@ static uint32_t
 mpss_m1_vote_proxy(void)
 {
 	uint32_t held = 0U;
+	uint32_t acv_on = (1U << 30) | (1U << 29) | (1U << 14) | 1U;
+	/* Re-assert ACV on every boot (dgpu bus level 0 can overwrite shared ACV OFF) */
+	bool acv_ok = hakios_rpmh_write("ACV", acv_on);
 
 	if (hakios_rpmh_arc_request(HAKIOS_RPMH_CLIENT_MODEM, "cx.lvl", HAKIOS_RPMPD_LEVEL_TURBO)) {
 		held |= MPSS_PROXY_CX;
@@ -8362,10 +8439,10 @@ mpss_m1_vote_proxy(void)
 	if (hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_MODEM, "CE0", 0x1000U, 0x1000U, false)) {
 		held |= MPSS_PROXY_CE0;
 	}
-	say("mpss-m1:   per-client RPMh proxy voted (MODEM slot): held=0x%x (cx=%u mss=%u MC0=%u SH0=%u CE0=%u)\n",
+	say("mpss-m1:   per-client RPMh proxy voted (MODEM slot): held=0x%x (cx=%u mss=%u MC0=%u SH0=%u CE0=%u ACV=%u)\n",
 	    held, (held & MPSS_PROXY_CX) ? 1U : 0U, (held & MPSS_PROXY_MSS) ? 1U : 0U,
 	    (held & MPSS_PROXY_MC0) ? 1U : 0U, (held & MPSS_PROXY_SH0) ? 1U : 0U,
-	    (held & MPSS_PROXY_CE0) ? 1U : 0U);
+	    (held & MPSS_PROXY_CE0) ? 1U : 0U, acv_ok ? 1U : 0U);
 	return held;
 }
 
@@ -10446,12 +10523,7 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 		    ipa_en ? 1U : 0U);
 	}
 
-	/* Assign DSM1/DSM2 once and vote shared RF/clock rails once (shared rails NEVER unvoted) */
-	if (assign_en != 0U && !dsm_assigned) {
-		(void)mpss_assign_mem(stage_base, MPSS_DSM1_BASE, MPSS_DSM1_SIZE);
-		(void)mpss_assign_mem(stage_base, MPSS_DSM2_BASE, MPSS_DSM2_SIZE);
-		dsm_assigned = true;
-	}
+	/* Vote shared RF/clock rails once (shared rails NEVER unvoted; DSM1/DSM2 are cycled per-boot below) */
 	if (!rails_voted) {
 		uint32_t acv_on = (1U << 30) | (1U << 29) | (1U << 14) | 1U;
 		(void)hakios_rpmh_write("ACV", acv_on);
@@ -10482,7 +10554,8 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 		uint32_t shut_retries = 0U, smp2p_in_off = 0U, smp2p_in_sz = 0U;
 		bool dtb_loaded = false, mod_loaded = false, aop_on = false;
 		bool fatal = false, crashed = false, ssreq_restart = false, ssctl_acked = false;
-		bool wait_restart_toggle = false, prev_rdone = false;
+		bool wait_restart_toggle = false, prev_rdone = false, wait_ipa_stale = false;
+		uint32_t prev_ipa_val = 0U;
 		uint64_t t_boot = 0ULL;
 
 		if (__atomic_load_n(&mpss_m1_stop_req, __ATOMIC_ACQUIRE) != 0U) {
@@ -10561,6 +10634,13 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 			    prev_w.magic == SMP2P_MAGIC) {
 				prev_rdone = (prev_w.flags & SMP2P_FLAG_RESTART_DONE) != 0U;
 				wait_restart_toggle = true;
+				int pie = smp2p_find_entry(&prev_w, "ipa");
+				if (pie >= 0) {
+					prev_ipa_val = prev_w.entry[pie].value;
+					if (prev_ipa_val != 0U) {
+						wait_ipa_stale = true;
+					}
+				}
 			}
 		}
 
@@ -10569,7 +10649,16 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 		aop_on = hakios_aop_send("{class: image, res: load_state, name: modem, val: on}");
 		say("mpss-m1:   boot #%u: AOP load_state=on=%s\n", attempt, aop_on ? "OK" : "FAIL");
 
-		/* Prepare SMP2P out(428) on cold boot; re-enable IPCC client 2 on every boot */
+		/* Stock qcom_q6v5_pas.ko adsp_start(): assign exclusive DSM1/DSM2 (HLOS -> MSS_MSA) on EVERY boot */
+		if (assign_en != 0U && !dsm_assigned) {
+			dsm_assigned = mpss_dsm_assign_to_mss(stage_base);
+			if (!dsm_assigned) {
+				say("mpss-m1:   boot #%u DSM1/DSM2 assign->mss failed -> aborting attempt\n", attempt);
+				goto attempt_teardown;
+			}
+		}
+
+		/* Prepare SMP2P out(428) on cold boot; re-enable IPCC client 2 on every boot (no premature SEND) */
 		hakios_mpss_state = 0;
 		if (smp2p_out_off == 0U) {
 			smp2p_out_off = mpss_smp2p_setup_out_ex((volatile uint8_t *)smem_va, smem_sz,
@@ -10581,7 +10670,6 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 		} else {
 			wr32(ipcc_va + IPCC_REG_ENABLE, (IPCC_CLIENT_MPSS << 16) | IPCC_SIG_SMP2P);
 			wr32(ipcc_va + IPCC_REG_ENABLE, (IPCC_CLIENT_MPSS << 16) | IPCC_SIG_GLINK);
-			wr32(ipcc_va + IPCC_REG_SEND, (IPCC_CLIENT_MPSS << 16) | IPCC_SIG_SMP2P);
 		}
 
 		/*
@@ -10660,8 +10748,8 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 			}
 		}
 
-		/* Notify ADSP (if online) before MPSS power-up */
-		mpss_m1_notify_adsp_ssr(MPSS_SSCTL_EVT_BEFORE_POWERUP, attempt > 0U, 100U, &adsp_ssctl_used);
+		/* Notify ADSP (if online) before MPSS power-up (stock qcom_sysmon.ko uses evt_driven=FORCED(0)) */
+		mpss_m1_notify_adsp_ssr(MPSS_SSCTL_EVT_BEFORE_POWERUP, true, 100U, &adsp_ssctl_used);
 
 		/* Stream & authenticate modem_dtb (PAS 0x26) then modem (PAS 4) */
 		bounce = kalloc_data(MPSS_L1_STREAM_CHUNK, Z_WAITOK);
@@ -10688,6 +10776,11 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 		/* Wait for SMP2P READY (ignoring stale bits until RESTART_DONE toggles on SSR restarts) */
 		t_boot = now_ms();
 		uint32_t last_state = ~0U;
+		uint64_t next_wait_log_ms = 1000ULL;
+		if (wait_restart_toggle) {
+			say("mpss-m1:   boot #%u waiting for SMP2P RESTART_DONE flip (prev=%u ipa_stale=%u prev_ipa=0x%x)\n",
+			    attempt, prev_rdone ? 1U : 0U, wait_ipa_stale ? 1U : 0U, prev_ipa_val);
+		}
 		while (now_ms() - t_boot < MPSS_L2_READY_WAIT_MS &&
 		    __atomic_load_n(&mpss_m1_stop_req, __ATOMIC_ACQUIRE) == 0U) {
 			struct mpss_smp2p_item in_w;
@@ -10703,16 +10796,45 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 				bool cur_rdone = (in_w.flags & SMP2P_FLAG_RESTART_DONE) != 0U;
 				mpss_smp2p_handle_ack((volatile uint8_t *)smem_va, smem_sz, ipcc_va, smp2p_out_off,
 				    &in_w, &smp2p_agreed, &smp2p_racks, &smp2p_acked);
+				if (wait_restart_toggle && wait_ipa_stale) {
+					int ie = smp2p_find_entry(&in_w, "ipa");
+					if (ie >= 0 && in_w.entry[ie].value != prev_ipa_val) {
+						wait_ipa_stale = false;
+					}
+				}
+				if (!wait_restart_toggle || !wait_ipa_stale) {
+					mpss_m1_ipa_check_smp2p_in(ctx, &in_w);
+				}
 				if (wait_restart_toggle) {
 					if (cur_rdone == prev_rdone) {
+						uint64_t el = now_ms() - t_boot;
+						if (el >= next_wait_log_ms) {
+							int se = smp2p_find_entry(&in_w, "slave-kernel");
+							int ie = smp2p_find_entry(&in_w, "ipa");
+							say("mpss-m1:   +%llu ms waiting SMP2P RESTART_DONE flip (rdone=%u slave=0x%x ipa=0x%x)\n",
+							    (unsigned long long)el, cur_rdone ? 1U : 0U,
+							    se >= 0 ? in_w.entry[se].value : 0U,
+							    ie >= 0 ? in_w.entry[ie].value : 0U);
+							next_wait_log_ms += 1000ULL;
+						}
 						sleep_ms(10);
 						continue;
 					}
+					int se = smp2p_find_entry(&in_w, "slave-kernel");
+					int ie = smp2p_find_entry(&in_w, "ipa");
+					say("mpss-m1:   +%llu ms SMP2P RESTART_DONE flipped (%u -> %u; slave=0x%x ipa=0x%x)\n",
+					    (unsigned long long)(now_ms() - t_boot),
+					    prev_rdone ? 1U : 0U, cur_rdone ? 1U : 0U,
+					    se >= 0 ? in_w.entry[se].value : 0U,
+					    ie >= 0 ? in_w.entry[ie].value : 0U);
 					wait_restart_toggle = false;
+					if (wait_ipa_stale) {
+						wait_ipa_stale = false;
+						mpss_m1_ipa_check_smp2p_in(ctx, &in_w);
+					}
 				}
 				int e = smp2p_find_entry(&in_w, "slave-kernel");
 				cur_state = (e >= 0) ? in_w.entry[e].value : 0U;
-				mpss_m1_ipa_check_smp2p_in(ctx, &in_w);
 			}
 			if (cur_state != last_state) {
 				say("mpss-m1:   +%llu ms SMP2P slave-kernel=0x%x%s%s%s\n",
@@ -10738,7 +10860,7 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 				/* Immediately hand IPCC client 2 draining to redwood_adsp.c doorbells() */
 				hakios_mpss_state = 1;
 				say("mpss-m1:   boot #%u MPSS READY in %d ms (hakios_mpss_state=1)\n", attempt, ready_ms);
-				mpss_m1_notify_adsp_ssr(MPSS_SSCTL_EVT_AFTER_POWERUP, attempt > 0U, 50U, &adsp_ssctl_used);
+				mpss_m1_notify_adsp_ssr(MPSS_SSCTL_EVT_AFTER_POWERUP, true, 50U, &adsp_ssctl_used);
 				if ((cur_state & SMP2P_BIT_HANDOVER) != 0U && proxy_held != 0U) {
 					handover_seen = true;
 					mpss_m1_drop_proxy(&proxy_held, "handover");
@@ -11229,9 +11351,8 @@ attempt_teardown:
 		hakios_tftp_reset_sessions(&ctx->tftp);
 		mpss_m1_rmtfs_reset_handles(&ctx->rmtfs);
 
-		bool forced_ssr = (crashed || fatal || (ssreq_restart && !ssctl_acked));
 		if (mod_loaded) {
-			mpss_m1_notify_adsp_ssr(MPSS_SSCTL_EVT_BEFORE_SHUTDOWN, forced_ssr, 150U, &adsp_ssctl_used);
+			mpss_m1_notify_adsp_ssr(MPSS_SSCTL_EVT_BEFORE_SHUTDOWN, true, 150U, &adsp_ssctl_used);
 		}
 		if ((__atomic_load_n(&mpss_pas_active_mask, __ATOMIC_ACQUIRE) & MPSS_PAS_ACTIVE_CORE) != 0U) {
 			shut_core = mpss_pas_shutdown_one("modem", MPSS_PAS_CORE, MPSS_PAS_ACTIVE_CORE,
@@ -11252,17 +11373,27 @@ attempt_teardown:
 				}
 				dsb_sy();
 			}
-			/* IPA SSR AFTER_SHUTDOWN: zero Modem SRAM + rebuild Q6 SMEM 497 header */
+			/* IPA SSR AFTER_SHUTDOWN: zero the 4 Modem SRAM slices (Q6 SMEM 497 kept intact) */
 			if (ctx->ipa_hw_started) {
 				int prc = hakios_ipa_ssr_post_shutdown();
 				say("mpss-ipa:  IPA v5.5 SSR AFTER_SHUTDOWN rc=%d\n", prc);
 			}
 		}
 		if (mod_loaded) {
-			mpss_m1_notify_adsp_ssr(MPSS_SSCTL_EVT_AFTER_SHUTDOWN, forced_ssr, 150U, &adsp_ssctl_used);
+			mpss_m1_notify_adsp_ssr(MPSS_SSCTL_EVT_AFTER_SHUTDOWN, true, 150U, &adsp_ssctl_used);
 		}
 		if (aop_on) {
 			(void)hakios_aop_send("{class: image, res: load_state, name: modem, val: off}");
+		}
+		/* Stock qcom_q6v5_pas.ko adsp_stop(): unassign & zero exclusive DSM1/DSM2 (MSS_MSA -> HLOS) */
+		bool dsm_unassigned_ok = true;
+		if (dsm_assigned && shut_core == 0 && shut_dtb == 0 &&
+		    (__atomic_load_n(&mpss_pas_active_mask, __ATOMIC_ACQUIRE) &
+		        (MPSS_PAS_ACTIVE_CORE | MPSS_PAS_ACTIVE_DTB)) == 0U) {
+			dsm_unassigned_ok = mpss_dsm_unassign_to_hlos(stage_base, true);
+			if (dsm_unassigned_ok) {
+				dsm_assigned = false;
+			}
 		}
 		mpss_m1_drop_proxy(&proxy_held, (crashed || fatal) ? "crash-teardown" : "shutdown");
 
@@ -11299,6 +11430,7 @@ attempt_teardown:
 			}
 			ssr_crashes++;
 			bool can_restart = (ready_ms >= 0) && (shut_core == 0) && (shut_dtb == 0) &&
+			    dsm_unassigned_ok &&
 			    (__atomic_load_n(&mpss_m1_stop_req, __ATOMIC_ACQUIRE) == 0U) &&
 			    (ssr_restarts < ssr_max);
 			say("mpss-m1:   SSR %s #%u handled (ready_ms=%d ssctl=%u shut=%d/%d restarts=%u/%u -> %s)\n",
@@ -11356,6 +11488,12 @@ final_cleanup:
 			dsb_sy();
 		}
 		mpss_iomap_close(&rmtfs_map);
+	}
+	if (dsm_assigned &&
+	    (__atomic_load_n(&mpss_pas_active_mask, __ATOMIC_ACQUIRE) &
+	        (MPSS_PAS_ACTIVE_CORE | MPSS_PAS_ACTIVE_DTB)) == 0U) {
+		(void)mpss_dsm_unassign_to_hlos(stage_base, true);
+		dsm_assigned = false;
 	}
 	if (rmtfs_assigned &&
 	    (__atomic_load_n(&mpss_pas_active_mask, __ATOMIC_ACQUIRE) & MPSS_PAS_ACTIVE_CORE) == 0U) {

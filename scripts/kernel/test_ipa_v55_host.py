@@ -1615,11 +1615,15 @@ test_full_lifecycle_and_data_plane(void)
 	hakios_ipa_get_stats(&st);
 	assert(st.uc_ready == 1u);
 
-	/* Pre-seed stale SCRATCH_0, Modem SRAM, Modem routes & Q6 SMEM 497 to verify full SSR cleanup */
+	/* Pre-seed stale SCRATCH_0, Q6 HOLB_TMR, Modem SRAM, Modem routes & Q6 SMEM 497 to verify stock-aligned SSR cleanup */
 	e->gsi_regs[HAKIOS_GSI_REG_CNTXT_SCRATCH_0 >> 2] = (7u << 5);
 	e->generic_retry_inject_ch = HAKIOS_IPA_CH_MODEM_AP_TX;
 	e->generic_retry_left = 2u;
 	e->generic_bad_state_ch = HAKIOS_IPA_CH_MODEM_UL_NLO_ACK_RX;
+	for (uint32_t ep = 18u; ep <= 22u; ep++) {
+		e->ipa_regs[HAKIOS_IPA_REG_ENDP_INIT_HOLB_TMR(ep) >> 2] = 0x011Fu;
+		e->holb_en_writes[ep] = 0u;
+	}
 	e->ipa_sram[(sram_b + k_sram_regions[SRAM_V4_ROUTE].offset) >> 2] = 0xDEADC0DEu;
 	e->ipa_sram[(sram_b + k_sram_regions[SRAM_MODEM_HEADER].offset) >> 2] = 0xAA55AA55u;
 	e->ipa_sram[(sram_b + k_sram_regions[SRAM_MODEM_PROC_CTX].offset) >> 2] = 0xAA55AA55u;
@@ -1629,7 +1633,7 @@ test_full_lifecycle_and_data_plane(void)
 	e->ipa_sram[(sram_b + k_sram_regions[SRAM_MODEM].offset) >> 2] = 0xAA55AA55u;
 	e->ipa_sram[(sram_b + k_sram_regions[SRAM_PDN_CONFIG].offset) >> 2] = 0xAA55AA55u;
 	((uint32_t *)q6_smem_buf)[0x1000u >> 2] = 0xBEEFCAFEu;
-	((uint32_t *)q6_smem_buf)[0x04u >> 2] = 0x12345678u;
+	((uint32_t *)q6_smem_buf)[0x04u >> 2] = 20u;
 
 	hakios_ipa_on_mpss_qmi_server(0u, 37u, false);
 	assert(e->generic_retry_left == 0u);
@@ -1639,11 +1643,11 @@ test_full_lifecycle_and_data_plane(void)
 	    e->generic_dis_fc_mask == ((1u << 0) | (1u << 1) | (1u << 2) | (1u << 8)));
 	assert(e->generic_halt_cnt == 9u && e->generic_halt_mask == 0x1FFu);
 	assert(e->imm_reg_flush_cnt >= 1u);
-	/* All 5 Q6 CONS endpoints (18..22) got double-written HOLB_EN=1 twice (>= 4 writes each) */
+	/* All 5 Q6 CONS endpoints (18..22) got double-written HOLB_EN=1 twice (>= 4 writes), HOLB_TMR UNTOUCHED! */
 	for (uint32_t ep = 18u; ep <= 22u; ep++) {
-		assert(e->holb_en_writes[ep] >= 4u);
+		assert(e->holb_en_writes[ep] == 4u);
 		assert(e->ipa_regs[HAKIOS_IPA_REG_ENDP_INIT_HOLB_EN(ep) >> 2] == 1u);
-		assert(e->ipa_regs[HAKIOS_IPA_REG_ENDP_INIT_HOLB_TMR(ep) >> 2] == 0u);
+		assert(e->ipa_regs[HAKIOS_IPA_REG_ENDP_INIT_HOLB_TMR(ep) >> 2] == 0x011Fu);
 	}
 	/* All 5 exception-path PROD endpoints (EP 2, 5, 12, 13, 15) had ENDP_STATUS cleared to 0 */
 	assert(e->ipa_regs[HAKIOS_IPA_REG_ENDP_STATUS(2) >> 2] == 0u);
@@ -1657,21 +1661,24 @@ test_full_lifecycle_and_data_plane(void)
 	hakios_ipa_get_stats(&st);
 	assert(st.state == HAKIOS_IPA_STATE_HW_UP && st.uc_ready == 1u);
 
-	/* SSR AFTER_SHUTDOWN (post PAS_SHUTDOWN): zero all Modem SRAM regions & rebuild Q6 SMEM 497 header */
+	/* SSR AFTER_SHUTDOWN (post PAS_SHUTDOWN): zero ONLY 4 Modem SRAM slices & preserve Q6 SMEM 497! */
 	assert(hakios_ipa_ssr_post_shutdown() == 0);
 	assert(e->ipa_sram[(sram_b + k_sram_regions[SRAM_MODEM_HEADER].offset) >> 2] == 0u);
 	assert(e->ipa_sram[(sram_b + k_sram_regions[SRAM_MODEM_PROC_CTX].offset) >> 2] == 0u);
-	assert(e->ipa_sram[(sram_b + k_sram_regions[SRAM_STATS_QUOTA_MODEM].offset) >> 2] == 0u);
+	assert(e->ipa_sram[(sram_b + k_sram_regions[SRAM_STATS_QUOTA_MODEM].offset) >> 2] == 0xAA55AA55u);
 	assert(e->ipa_sram[(sram_b + k_sram_regions[SRAM_STATS_FILTER_ROUTE].offset) >> 2] == 0x11223344u);
 	assert(e->ipa_sram[(sram_b + k_sram_regions[SRAM_STATS_FILTER_ROUTE].offset + HAKIOS_IPA_Q6_FNR_START_IDX * 16u) >> 2] == 0u);
 	assert(e->ipa_sram[(sram_b + k_sram_regions[SRAM_MODEM].offset) >> 2] == 0u);
-	assert(e->ipa_sram[(sram_b + k_sram_regions[SRAM_PDN_CONFIG].offset) >> 2] == 0u);
-	assert(((uint32_t *)q6_smem_buf)[0x1000u >> 2] == 0u);
+	assert(e->ipa_sram[(sram_b + k_sram_regions[SRAM_PDN_CONFIG].offset) >> 2] == 0xAA55AA55u);
+	assert(((uint32_t *)q6_smem_buf)[0x1000u >> 2] == 0xBEEFCAFEu);
 	assert(((uint32_t *)q6_smem_buf)[0x04u >> 2] == 20u);
 
-	/* SSR BEFORE_POWERUP: clears stale error IRQs & re-asserts SMP2P clock */
-	e->smp2p_clk_en = false;
+	/* SSR BEFORE_POWERUP: clears stale error IRQs & resets SMP2P clock to 0x0; query answers 0x3 on demand */
+	e->smp2p_clk_valid = true;
+	e->smp2p_clk_en = true;
 	hakios_ipa_ssr_before_powerup();
+	assert(!e->smp2p_clk_valid && !e->smp2p_clk_en);
+	hakios_ipa_on_smp2p_clock_query(true);
 	assert(e->smp2p_clk_valid && e->smp2p_clk_en);
 
 	/* Re-handshake with pending=0 (no smp2p_ready needed; TLV 0x18 skip_uc_load MUST be 1 after SSR!) */

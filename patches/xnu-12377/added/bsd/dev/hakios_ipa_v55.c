@@ -4262,7 +4262,11 @@ ipa_dma_sram_write(uint32_t sram_off, uint32_t size, uint64_t src_iova)
 static void
 ipa_q6_avoid_holb(void)
 {
-	/* All 5 SM8750 Q6 CONS endpoints (EE=1): force 0-delay HOLB drop with double-write EN=1 */
+	/*
+	 * All 5 SM8750 Q6 CONS endpoints (EE=1): stock ipam.ko (0x5c74..0x5c9c) &
+	 * dataipa only double-write HOLB_EN=1 and NEVER reset HOLB_EN=0 or HOLB_TMR=0
+	 * on Q6 pipes during SSR.
+	 */
 	static const uint8_t k_q6_cons_eps[5] = {
 		HAKIOS_IPA_EP_MODEM_LAN_RX,
 		HAKIOS_IPA_EP_MODEM_QBAP_STATUS_RX,
@@ -4272,8 +4276,6 @@ ipa_q6_avoid_holb(void)
 	};
 	for (uint32_t i = 0u; i < 5u; i++) {
 		uint32_t ep = k_q6_cons_eps[i];
-		ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_HOLB_EN(ep), 0u);
-		ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_HOLB_TMR(ep), 0u);
 		ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_HOLB_EN(ep), 1u);
 		ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_HOLB_EN(ep), 1u);
 	}
@@ -4466,10 +4468,12 @@ hakios_ipa_ssr_post_shutdown(void)
 
 	/*
 	 * SSR AFTER_SHUTDOWN (called strictly after PAS_SHUTDOWN(modem) returns rc=0):
-	 *   1. Zero all Modem-owned IPA SRAM regions via DMA_SHARED_MEM from zero_page.iova
-	 *      (matches stock ipam.ko ipa3_init_q6_smem + Linux ipa_mem_zero_modem).
-	 *   2. Re-zero Q6 SMEM item 497 using 4B-aligned WCOMB stores (never memset/DC ZVA!)
-	 *      and rebuild the 20-entry peripheral stats TLV header.
+	 *   1. Zero the 4 Modem-owned IPA SRAM regions via DMA_SHARED_MEM from zero_page.iova
+	 *      (MODEM_HEADER, MODEM_PROC_CTX, Q6 FNR stats slice at +0x800, MODEM;
+	 *      do NOT touch SRAM_PDN_CONFIG or SRAM_STATS_QUOTA_MODEM).
+	 *   2. Preserve Q6 SMEM item 497 untouched across SSR (stock ipam.ko allocates &
+	 *      initializes it once at cold boot in ipa3_attach_to_smmu so resident ipa_uc
+	 *      never observes a wiped stats buffer during SSR).
 	 *   3. Clear any stale HW error IRQs accumulated during shutdown.
 	 */
 	int first_err = 0;
@@ -4479,15 +4483,13 @@ hakios_ipa_ssr_post_shutdown(void)
 			enum ipa_sram_id id;
 			uint16_t sub_off;
 			uint16_t max_len;
-		} k_modem_sram[6] = {
+		} k_modem_sram[4] = {
 			{ SRAM_MODEM_HEADER,       0u, 0u },
 			{ SRAM_MODEM_PROC_CTX,     0u, 0u },
-			{ SRAM_STATS_QUOTA_MODEM,  0u, 0u },
 			{ SRAM_STATS_FILTER_ROUTE, (uint16_t)(HAKIOS_IPA_Q6_FNR_START_IDX * 16u), (uint16_t)HAKIOS_IPA_Q6_FNR_STATS_SIZE },
 			{ SRAM_MODEM,              0u, 0u },
-			{ SRAM_PDN_CONFIG,         0u, 0u },
 		};
-		for (uint32_t i = 0u; i < 6u; i++) {
+		for (uint32_t i = 0u; i < 4u; i++) {
 			const struct ipa_sram_region *r = &k_sram_regions[k_modem_sram[i].id];
 			uint32_t sub = (uint32_t)k_modem_sram[i].sub_off;
 			if (sub >= (uint32_t)r->size) {
@@ -4506,24 +4508,13 @@ hakios_ipa_ssr_post_shutdown(void)
 		}
 	}
 
-	bool smem_reinit = false;
-	if (g_ipa.q6_smem_va != NULL && ((uintptr_t)g_ipa.q6_smem_va & 3u) == 0u &&
-	    g_ipa.q6_smem_size >= HAKIOS_IPA_Q6_PERIPH_STATS_SIZE) {
-		for (uint32_t off = 0u; off + 4u <= g_ipa.q6_smem_size; off += 4u) {
-			ipa_wcomb_wr32(g_ipa.q6_smem_va, off, 0u);
-		}
-		ipa_wcomb_barrier();
-		ipa_init_peripheral_stats_hdr(g_ipa.q6_smem_va, g_ipa.q6_smem_size);
-		smem_reinit = true;
-	}
-
 	uint32_t e_glob = 0u, e_gen = 0u, e_ipa = 0u;
 	ipa_clear_hw_error_irqs(&e_glob, &e_gen, &e_ipa);
 
 	char sbuf[192];
 	(void)snprintf(sbuf, sizeof(sbuf),
-	    "ssr_post_shutdown: sram_zero=%u/6 rc=%d q6_smem=%u err_clr(glob=0x%x gen=0x%x ipa=0x%x)",
-	    sram_ok, first_err, smem_reinit ? 1u : 0u, e_glob, e_gen, e_ipa);
+	    "ssr_post_shutdown: sram_zero=%u/4 rc=%d q6_smem=keep err_clr(glob=0x%x gen=0x%x ipa=0x%x)",
+	    sram_ok, first_err, e_glob, e_gen, e_ipa);
 	ipa_log(sbuf);
 	return first_err;
 }
@@ -4536,11 +4527,16 @@ hakios_ipa_ssr_before_powerup(void)
 		return;
 	}
 	ipa_clear_hw_error_irqs(NULL, NULL, NULL);
+	/*
+	 * Stock ipam.ko (ipa3_reset_freeze_vote @ 0xd980) & Linux ipa_modem.c:398
+	 * clear SMP2P "ipa" output bits (CLK_RSP_CMPLT=0, CLK_VOTE=0) on BEFORE_POWERUP;
+	 * hakios_ipa_on_smp2p_clock_query(true) answers (1, 1) on demand when MPSS queries.
+	 */
 	if (g_ipa.ops.smp2p_set_clk != NULL) {
-		g_ipa.ops.smp2p_set_clk(g_ipa.ops_ctx, true, true);
+		g_ipa.ops.smp2p_set_clk(g_ipa.ops_ctx, false, false);
 	}
 	hakios_ipa_dump_fault_regs("ssr_pre_boot");
-	ipa_log("IPA v5.5 SSR BEFORE_POWERUP ready (smp2p_clk=1)");
+	ipa_log("IPA v5.5 SSR BEFORE_POWERUP ready (smp2p_clk=0, on-demand query)");
 }
 
 int

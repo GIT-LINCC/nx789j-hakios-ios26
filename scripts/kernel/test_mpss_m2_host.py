@@ -1140,6 +1140,23 @@ def check_static_invariants() -> None:
     assert "hakios_ipa_ssr_before_powerup()" in m1_body
     assert "ssreq_restart = true;" in m1_body
     assert "pre-boot GLINK desc zeroed" in m1_body
+    # Stock SM8750 qcom_q6v5_pas.ko SSR invariants: per-boot DSM1/DSM2 assign/unassign, full carveout pre-zero, ACV re-vote
+    loop_idx = m1_body.index("for (uint32_t attempt = 0U; ; attempt++)")
+    pre_loop = m1_body[:loop_idx]
+    in_loop = m1_body[loop_idx:]
+    assert "mpss_assign_mem(" not in pre_loop and "mpss_dsm_assign_to_mss(" not in pre_loop
+    assert "mpss_dsm_assign_to_mss(stage_base)" in in_loop
+    assert "mpss_dsm_unassign_to_hlos(stage_base, true)" in in_loop
+    assert in_loop.index("mpss_dsm_assign_to_mss(stage_base)") < in_loop.index('mpss_pas_load_stream("modem_dtb"')
+    wait_loop = in_loop[in_loop.index("while (now_ms() - t_boot"):]
+    assert wait_loop.index("mpss_m1_ipa_check_smp2p_in(ctx, &in_w);") < wait_loop.index("if (wait_restart_toggle) {")
+    pas_idx = code.index("mpss_pas_load_stream_ex(")
+    pas_end = code.index("mpss_pas_load_stream(", pas_idx)
+    pas_body = code[pas_idx:pas_end]
+    assert pas_body.index("io_zero_wcomb(mem_map.va, (size_t)region_size);") < pas_body.index("SCM_PAS_MEM_SETUP")
+    proxy_idx = code.index("mpss_m1_vote_proxy(void)")
+    proxy_end = code.index("mpss_m1_drop_proxy(", proxy_idx)
+    assert 'hakios_rpmh_write("ACV", acv_on)' in code[proxy_idx:proxy_end]
     smoke_idx = code.index("mpss_m4_smoke_step(")
     smoke_end = code.index("mpss_m1_qrtr_handle(", smoke_idx)
     smoke_body = code[smoke_idx:smoke_end]
