@@ -123,10 +123,17 @@ def stage_v6_stable_bb_override() -> str:
     return remote_dir
 
 
-def build_remote_payload(epoch_val: int, bb_dylib_mode: str = "current") -> dict:
+def build_remote_payload(
+    epoch_val: int,
+    bb_dylib_mode: str = "current",
+    metal_remote_path: str = "/root/hakios-nx789j-gpu/out/RedwoodMetal_gpu4",
+    metal_expected_sha: str = EXPECTED_METAL_GPU4_SHA,
+    gpu_tier: str = "gpu4",
+) -> dict:
     bb_repo_root = "$SYNC"
     if bb_dylib_mode == "v6-stable":
         bb_repo_root = stage_v6_stable_bb_override()
+    metal_expected_sha = metal_expected_sha.lower()
     remote_script = rf'''#!/usr/bin/env bash
 set -euo pipefail
 
@@ -156,7 +163,7 @@ for req in \
   "$RO_BASE/tmp_test/stage2_trial71_root/LaunchDaemons/com.apple.abm-helper.plist" \
   "$RO_BASE/tmp_test/trial-154-out/cmdline.txt" \
   "$RO_GPU_OUT/libvulkan_freedreno_gpu4.dylib" \
-  "$RO_GPU_OUT/RedwoodMetal_gpu4" \
+  "{metal_remote_path}" \
   "$RO_BB_RE/extracted/CommCenter" \
   "$RO_BB_RE/extracted/com.apple.CommCenter.plist" \
   "$SYNC/loader/loader.c" \
@@ -292,8 +299,9 @@ done
 strings "$BIN_OUT/libredwood-torch26.dylib" | grep -q "t156-v53-front-fov1x-v2"
 strings "$BIN_OUT/libredwood-torch26.dylib" | grep -q "pend=%u"
 strings "$BIN_OUT/libredwood-torch26.dylib" | grep -q "ofe_hw"
+strings "$BIN_OUT/libredwood-torch26.dylib" | grep -q "warm-start"
 ! strings "$BIN_OUT/libredwood-torch26.dylib" | grep -qi "annibale"
-echo "  [3/12] libredwood-torch26.dylib (9-TU arm64e M3+V3+N4+v11 24/24 syms) OK ($(stat -c%s "$BIN_OUT/libredwood-torch26.dylib") B)"
+echo "  [3/12] libredwood-torch26.dylib (9-TU arm64e M3+V3+N4+v12 24/24 syms) OK ($(stat -c%s "$BIN_OUT/libredwood-torch26.dylib") B)"
 
 # 2.4 4-TU arm64e iris_enc_test (Iris HFR L5.2)
 xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=17.0 \
@@ -611,11 +619,11 @@ python3 "$SYNC/scripts/pack/sysopt_rootfs_patch.py" \
   --launch-daemons-dir "$STAGE/LaunchDaemons" \
   --verify-only > /dev/null
 
-# 3c. GPU Phase G5 (gpu4 PAC00) read-only copy from /root/hakios-nx789j-gpu/out
+# 3c. GPU Phase G5/G6 ({gpu_tier} PAC00) read-only copy from /root/hakios-nx789j-gpu/out
 TURNIP_SRC="$RO_GPU_OUT/libvulkan_freedreno_gpu4.dylib"
-METAL_SRC="$RO_GPU_OUT/RedwoodMetal_gpu4"
+METAL_SRC="{metal_remote_path}"
 test "$(sha256sum "$TURNIP_SRC" | awk '{{print $1}}')" = "{EXPECTED_TURNIP_GPU4_SHA}"
-test "$(sha256sum "$METAL_SRC" | awk '{{print $1}}')" = "{EXPECTED_METAL_GPU4_SHA}"
+test "$(sha256sum "$METAL_SRC" | awk '{{print $1}}')" = "{metal_expected_sha}"
 file "$TURNIP_SRC" | grep -q "arm64e (caps: PAC00)"
 file "$METAL_SRC" | grep -q "arm64e (caps: PAC00)"
 "$CODESIGN" -v "$TURNIP_SRC"
@@ -629,7 +637,7 @@ test "$(sha256sum "$STAGE/fw/spectra_golden_p3.bin" | awk '{{print $1}}')" = "{E
 test "$(sha256sum "$STAGE/fw/spectra_mfnr_p5.spg4.z" | awk '{{print $1}}')" = "{EXPECTED_SPG4Z_SHA}"
 test "$(sha256sum "$STAGE/LaunchDaemons/com.redwood.cam3ad.plist" | awk '{{print $1}}')" = "{EXPECTED_CAM3AD_PLIST_SHA}"
 test "$(sha256sum "$STAGE/lib/RedwoodMetal.bundle/libvulkan_freedreno.dylib" | awk '{{print $1}}')" = "{EXPECTED_TURNIP_GPU4_SHA}"
-test "$(sha256sum "$STAGE/lib/RedwoodMetal.bundle/RedwoodMetal" | awk '{{print $1}}')" = "{EXPECTED_METAL_GPU4_SHA}"
+test "$(sha256sum "$STAGE/lib/RedwoodMetal.bundle/RedwoodMetal" | awk '{{print $1}}')" = "{metal_expected_sha}"
 test -s "$STAGE/lib/CMCaptureResources/V53/AVCaptureSession.plist"
 test -s "$STAGE/bin/spectra_test"
 test -s "$STAGE/bin/pdaf_probe"
@@ -837,7 +845,7 @@ meta = {{
     "spg4z_sha": sha(stage / "fw/spectra_mfnr_p5.spg4.z"),
     "spg4z_bytes": (stage / "fw/spectra_mfnr_p5.spg4.z").stat().st_size,
     "avcapture_plist_sha": sha(stage / "lib/CMCaptureResources/V53/AVCaptureSession.plist"),
-    "gpu_tier": "gpu4",
+    "gpu_tier": "{gpu_tier}",
     "turnip_gpu4_sha": sha(stage / "lib/RedwoodMetal.bundle/libvulkan_freedreno.dylib"),
     "turnip_gpu4_bytes": (stage / "lib/RedwoodMetal.bundle/libvulkan_freedreno.dylib").stat().st_size,
     "metal_gpu4_sha": sha(stage / "lib/RedwoodMetal.bundle/RedwoodMetal"),
@@ -879,6 +887,21 @@ def main(argv: list[str] | None = None) -> int:
         default="current",
         help="Use current HEAD inject_bb26 (default) or immutable v6-cam a4cd9a4 libredwood26_bb.dylib (for v8-cam)",
     )
+    ap.add_argument(
+        "--metal-remote-path",
+        default="/root/hakios-nx789j-gpu/out/RedwoodMetal_gpu4",
+        help="Read-only remote path on xiaoxin to RedwoodMetal binary (e.g., RedwoodMetal_gpu5)",
+    )
+    ap.add_argument(
+        "--metal-sha",
+        default=EXPECTED_METAL_GPU4_SHA,
+        help="Expected SHA-256 of RedwoodMetal binary",
+    )
+    ap.add_argument(
+        "--gpu-tier",
+        default="gpu4",
+        help="GPU tier label recorded in manifest (e.g., gpu4 or gpu5)",
+    )
     args = ap.parse_args(argv)
 
     for req in (STOCK_VENDOR_BOOT, GOLDEN_BOOT_IMG):
@@ -886,7 +909,13 @@ def main(argv: list[str] | None = None) -> int:
             raise FileNotFoundError(f"Missing Windows host prerequisite: {req}")
 
     epoch_val = int(time.time())
-    rmeta = build_remote_payload(epoch_val, bb_dylib_mode=args.bb_dylib_mode)
+    rmeta = build_remote_payload(
+        epoch_val,
+        bb_dylib_mode=args.bb_dylib_mode,
+        metal_remote_path=args.metal_remote_path,
+        metal_expected_sha=args.metal_sha,
+        gpu_tier=args.gpu_tier,
+    )
 
     out_dir = args.out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
