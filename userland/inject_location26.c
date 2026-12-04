@@ -691,6 +691,231 @@ rw_rate_limit_allow(bool *has_last, uint64_t *last_mono_ms,
 	return false;
 }
 
+/* ---- Shared /dev/redwood-gps 96-byte ABI & GNSS/Wi-Fi WPS hybrid fusion arbiter ---- */
+
+#define RW_LOC_GPS_DEV_PATH             "/dev/redwood-gps"
+#define RW_LOC_GPS_EVT_MAGIC            0x52574750u     /* "RWGP" */
+#define RW_LOC_GPS_EVT_VERSION          1u
+#define RW_LOC_GPS_EVT_POSITION         1u
+#define RW_LOC_GPS_VALID_LAT            (1u << 0)
+#define RW_LOC_GPS_VALID_LON            (1u << 1)
+#define RW_LOC_GPS_VALID_HOR_UNC        (1u << 2)
+#define RW_LOC_GPS_VALID_ALT_MSL        (1u << 3)
+#define RW_LOC_GPS_VALID_VERT_UNC       (1u << 4)
+#define RW_LOC_GPS_VALID_SPEED          (1u << 5)
+#define RW_LOC_GPS_VALID_HEADING        (1u << 6)
+
+struct rw_loc_gps_event {
+	uint32_t magic;
+	uint16_t version;
+	uint16_t type;
+	uint64_t timestamp_abs;
+	uint64_t utc_ms;
+	int64_t  lat_e7;
+	int64_t  lon_e7;
+	int32_t  alt_msl_mm;
+	int32_t  hor_unc_mm;
+	int32_t  vert_unc_mm;
+	int32_t  speed_mm_s;
+	int32_t  heading_mdeg;
+	uint32_t valid_mask;
+	uint32_t tech_mask;
+	uint32_t session_status;
+	uint16_t sv_visible;
+	uint16_t sv_tracking;
+	int32_t  max_snr_mdb;
+	uint32_t engine_state;
+	uint32_t reserved[3];
+};
+
+_Static_assert(sizeof(struct rw_loc_gps_event) == 96u, "redwood_gps_event ABI must be 96 B");
+
+#define RW_LOC_SRC_NONE                 0u
+#define RW_LOC_SRC_GNSS                 1u
+#define RW_LOC_SRC_WIFI_WPS             2u
+
+#define RW_LOC_GNSS_MAX_HACC_M          150.0   /* drop coarse GNSS fixes worse than 150 m */
+#define RW_LOC_GNSS_STALE_MS            5000ULL /* yield to Wi-Fi WPS if GNSS silent > 5 s */
+#define RW_LOC_WIFI_STALE_MS            60000ULL
+#define RW_LOC_OUTLIER_SPEED_M_S        350.0   /* reject single-sample teleport spikes */
+#define RW_LOC_REACQ_CONFIRM_FRAMES     3u      /* require 3 consistent samples to accept jump */
+
+struct rw_loc_fix {
+	uint32_t source;            /* RW_LOC_SRC_* */
+	double   lat_deg;           /* pure WGS-84 (never apply GCJ-02 shift in HAL) */
+	double   lon_deg;           /* pure WGS-84 */
+	double   alt_m;
+	double   hor_acc_m;
+	double   vert_acc_m;        /* -1.0 if unknown */
+	double   speed_m_s;         /* -1.0 if unknown */
+	double   course_deg;        /* -1.0 if unknown */
+	uint64_t utc_ms;
+	uint64_t mono_ms;
+	uint16_t sv_tracking;
+};
+
+struct rw_loc_fusion_state {
+	bool              has_gnss;
+	struct rw_loc_fix gnss;
+	bool              has_wifi;
+	struct rw_loc_fix wifi;
+	uint32_t          outlier_streak;
+	double            pending_lat_deg;
+	double            pending_lon_deg;
+	uint32_t          gnss_accepted;
+	uint32_t          gnss_rejected_outliers;
+};
+
+static inline void
+rw_loc_fusion_init(struct rw_loc_fusion_state *st)
+{
+	if (st != NULL) {
+		memset(st, 0, sizeof(*st));
+	}
+}
+
+static inline double
+rw_haversine_m(double lat1_deg, double lon1_deg, double lat2_deg, double lon2_deg)
+{
+	double dlat = (lat2_deg - lat1_deg) * (M_PI / 180.0);
+	double dlon = (lon2_deg - lon1_deg) * (M_PI / 180.0);
+	double rlat1 = lat1_deg * (M_PI / 180.0);
+	double rlat2 = lat2_deg * (M_PI / 180.0);
+	double s1 = sin(0.5 * dlat);
+	double s2 = sin(0.5 * dlon);
+	double a = s1 * s1 + cos(rlat1) * cos(rlat2) * s2 * s2;
+	if (a < 0.0) a = 0.0;
+	if (a > 1.0) a = 1.0;
+	return 2.0 * 6371000.0 * asin(sqrt(a));
+}
+
+static inline bool
+rw_loc_fusion_ingest_gnss(struct rw_loc_fusion_state *st, const struct rw_loc_gps_event *ev,
+    uint64_t now_mono_ms)
+{
+	double lat, lon, hacc;
+
+	if (st == NULL || ev == NULL) {
+		return false;
+	}
+	if (ev->magic != RW_LOC_GPS_EVT_MAGIC || ev->version != RW_LOC_GPS_EVT_VERSION ||
+	    ev->type != RW_LOC_GPS_EVT_POSITION || ev->session_status != 0u) {
+		return false;
+	}
+	if ((ev->valid_mask & (RW_LOC_GPS_VALID_LAT | RW_LOC_GPS_VALID_LON)) !=
+	    (RW_LOC_GPS_VALID_LAT | RW_LOC_GPS_VALID_LON)) {
+		return false;
+	}
+	lat = (double)ev->lat_e7 * 1e-7;
+	lon = (double)ev->lon_e7 * 1e-7;
+	if (!isfinite(lat) || !isfinite(lon) || lat < -90.0 || lat > 90.0 ||
+	    lon < -180.0 || lon > 180.0) {
+		return false;
+	}
+	if ((ev->valid_mask & RW_LOC_GPS_VALID_HOR_UNC) != 0u && ev->hor_unc_mm > 0) {
+		hacc = (double)ev->hor_unc_mm * 1e-3;
+	} else {
+		hacc = 15.0;
+	}
+	if (hacc > RW_LOC_GNSS_MAX_HACC_M) {
+		return false;
+	}
+
+	/* Single-sample spike/teleport guard with 3-frame consistent relocation acceptance */
+	if (st->has_gnss && now_mono_ms >= st->gnss.mono_ms) {
+		double dt_s = (double)(now_mono_ms - st->gnss.mono_ms) * 1e-3;
+		if (dt_s < 0.25) {
+			dt_s = 0.25;
+		}
+		double dist_m = rw_haversine_m(st->gnss.lat_deg, st->gnss.lon_deg, lat, lon);
+		if (dist_m / dt_s > RW_LOC_OUTLIER_SPEED_M_S && dist_m > 500.0) {
+			if (st->outlier_streak > 0u &&
+			    rw_haversine_m(st->pending_lat_deg, st->pending_lon_deg, lat, lon) < 250.0) {
+				st->outlier_streak++;
+			} else {
+				st->outlier_streak = 1u;
+			}
+			st->pending_lat_deg = lat;
+			st->pending_lon_deg = lon;
+			if (st->outlier_streak < RW_LOC_REACQ_CONFIRM_FRAMES) {
+				st->gnss_rejected_outliers++;
+				return false;
+			}
+		}
+	}
+
+	st->outlier_streak = 0u;
+	st->gnss.source = RW_LOC_SRC_GNSS;
+	st->gnss.lat_deg = lat;
+	st->gnss.lon_deg = lon;
+	st->gnss.alt_m = ((ev->valid_mask & RW_LOC_GPS_VALID_ALT_MSL) != 0u) ?
+	    ((double)ev->alt_msl_mm * 1e-3) : 0.0;
+	st->gnss.hor_acc_m = hacc;
+	st->gnss.vert_acc_m = ((ev->valid_mask & RW_LOC_GPS_VALID_VERT_UNC) != 0u &&
+	    ev->vert_unc_mm > 0) ? ((double)ev->vert_unc_mm * 1e-3) : -1.0;
+	st->gnss.speed_m_s = ((ev->valid_mask & RW_LOC_GPS_VALID_SPEED) != 0u &&
+	    ev->speed_mm_s >= 0) ? ((double)ev->speed_mm_s * 1e-3) : -1.0;
+	st->gnss.course_deg = ((ev->valid_mask & RW_LOC_GPS_VALID_HEADING) != 0u &&
+	    ev->heading_mdeg >= 0 && ev->heading_mdeg <= 360000) ?
+	    ((double)ev->heading_mdeg * 1e-3) : -1.0;
+	st->gnss.utc_ms = ev->utc_ms;
+	st->gnss.mono_ms = now_mono_ms;
+	st->gnss.sv_tracking = ev->sv_tracking;
+	st->has_gnss = true;
+	st->gnss_accepted++;
+	return true;
+}
+
+static inline bool
+rw_loc_fusion_ingest_wifi(struct rw_loc_fusion_state *st, double lat_deg, double lon_deg,
+    double hor_acc_m, uint64_t now_mono_ms)
+{
+	if (st == NULL || !isfinite(lat_deg) || !isfinite(lon_deg) || !isfinite(hor_acc_m)) {
+		return false;
+	}
+	if (lat_deg < -90.0 || lat_deg > 90.0 || lon_deg < -180.0 || lon_deg > 180.0 ||
+	    hor_acc_m < 0.0 || hor_acc_m > 50000.0) {
+		return false;
+	}
+	st->wifi.source = RW_LOC_SRC_WIFI_WPS;
+	st->wifi.lat_deg = lat_deg;
+	st->wifi.lon_deg = lon_deg;
+	st->wifi.alt_m = 0.0;
+	st->wifi.hor_acc_m = hor_acc_m;
+	st->wifi.vert_acc_m = -1.0;
+	st->wifi.speed_m_s = -1.0;
+	st->wifi.course_deg = -1.0;
+	st->wifi.utc_ms = 0ULL;
+	st->wifi.mono_ms = now_mono_ms;
+	st->wifi.sv_tracking = 0u;
+	st->has_wifi = true;
+	return true;
+}
+
+static inline uint32_t
+rw_loc_fusion_select(const struct rw_loc_fusion_state *st, uint64_t now_mono_ms,
+    struct rw_loc_fix *out)
+{
+	if (st == NULL) {
+		return RW_LOC_SRC_NONE;
+	}
+	if (st->has_gnss && now_mono_ms >= st->gnss.mono_ms &&
+	    (now_mono_ms - st->gnss.mono_ms) <= RW_LOC_GNSS_STALE_MS) {
+		if (out != NULL) {
+			*out = st->gnss;
+		}
+		return RW_LOC_SRC_GNSS;
+	}
+	if (st->has_wifi && now_mono_ms >= st->wifi.mono_ms &&
+	    (now_mono_ms - st->wifi.mono_ms) <= RW_LOC_WIFI_STALE_MS) {
+		if (out != NULL) {
+			*out = st->wifi;
+		}
+		return RW_LOC_SRC_WIFI_WPS;
+	}
+	return RW_LOC_SRC_NONE;
+}
+
 /* ========================================================================== *
  * Darwin / iOS 26 Runtime Integration (arm64e dylib only; skipped in tests)  *
  * ========================================================================== */
@@ -847,6 +1072,7 @@ static bool g_heading_abi_ok = false;
 static struct rw_reader_ctl g_reader_ctl;
 static struct rw_mgr_slot g_mgrs[RW_MAX_HEADING_MANAGERS];
 static struct rw_compass_state g_compass;
+static struct rw_loc_fusion_state g_fusion;
 
 typedef BOOL (*fn_cls_bool_t)(id, SEL);
 typedef void (*fn_void_t)(id, SEL);
@@ -993,15 +1219,20 @@ rw_dispatch_heading_main_cb(void *raw_ctx)
 			continue;
 		}
 
-		/* Opportunistically sample live Wi-Fi WPS location for WMM-2025 trueHeading */
+		/* Opportunistically sample live Wi-Fi WPS location for hybrid fusion & WMM-2025 trueHeading */
 		if (rw_responds(mgr, s_loc)) {
 			id loc = ((id (*)(id, SEL))objc_msgSend)(mgr, s_loc);
 			if (loc != nil && rw_responds(loc, s_coord) && rw_responds(loc, s_hacc)) {
 				double hacc = ((double (*)(id, SEL))objc_msgSend)(loc, s_hacc);
 				if (hacc >= 0.0 && hacc < 50000.0) {
 					rw_cl_coord2d_t c = ((rw_cl_coord2d_t (*)(id, SEL))objc_msgSend)(loc, s_coord);
+					uint64_t now_ms = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000ULL;
+					struct rw_loc_fix best;
 					os_unfair_lock_lock(&g_loc_lock);
-					rw_compass_update_location(&g_compass, c.lat, c.lon);
+					(void)rw_loc_fusion_ingest_wifi(&g_fusion, c.lat, c.lon, hacc, now_ms);
+					if (rw_loc_fusion_select(&g_fusion, now_ms, &best) != RW_LOC_SRC_NONE) {
+						rw_compass_update_location(&g_compass, best.lat_deg, best.lon_deg);
+					}
 					os_unfair_lock_unlock(&g_loc_lock);
 				}
 			}
@@ -1108,6 +1339,7 @@ static void *
 rw_compass_reader_thread(void *arg)
 {
 	int fd = -1;
+	int gps_fd = -1;
 	int32_t last_orient = RW_CL_ORIENT_PORTRAIT;
 	bool has_last_emit = false;
 	uint64_t last_emit_mono_ms = 0u;
@@ -1118,6 +1350,7 @@ rw_compass_reader_thread(void *arg)
 	pthread_setname_np("redwood compass");
 
 	fd = open(RW_LOC_SENSORS_DEV_PATH, O_RDONLY | O_NONBLOCK);
+	gps_fd = open(RW_LOC_GPS_DEV_PATH, O_RDONLY | O_NONBLOCK);
 
 	for (;;) {
 		os_unfair_lock_lock(&g_loc_lock);
@@ -1125,6 +1358,24 @@ rw_compass_reader_thread(void *arg)
 		os_unfair_lock_unlock(&g_loc_lock);
 		if (should_exit) {
 			break;
+		}
+
+		/* Opportunistically drain /dev/redwood-gps for offline GNSS trueHeading & fusion */
+		if (gps_fd >= 0) {
+			struct rw_loc_gps_event gev;
+			uint64_t now_g_ms = rw_mono_uptime_ms();
+			for (int gburst = 0; gburst < 8; gburst++) {
+				ssize_t gnr = read(gps_fd, &gev, sizeof(gev));
+				if (gnr != (ssize_t)sizeof(gev)) {
+					break;
+				}
+				os_unfair_lock_lock(&g_loc_lock);
+				if (rw_loc_fusion_ingest_gnss(&g_fusion, &gev, now_g_ms)) {
+					rw_compass_update_location(&g_compass,
+					    g_fusion.gnss.lat_deg, g_fusion.gnss.lon_deg);
+				}
+				os_unfair_lock_unlock(&g_loc_lock);
+			}
 		}
 
 		bool updated_mag = false;
@@ -1194,6 +1445,9 @@ rw_compass_reader_thread(void *arg)
 
 	if (fd >= 0) {
 		close(fd);
+	}
+	if (gps_fd >= 0) {
+		close(gps_fd);
 	}
 	return NULL;
 }
@@ -1392,6 +1646,7 @@ rw_try_hook_corelocation(void)
 	}
 
 	rw_compass_init(&g_compass);
+	rw_loc_fusion_init(&g_fusion);
 	g_cl_hooked = true;
 	os_unfair_lock_unlock(&g_loc_lock);
 

@@ -1,0 +1,908 @@
+/*
+ * redwood_fingerprint.c -- NX789J (SM8750) under-display optical fingerprint Phase F1 driver.
+ *
+ * Clean-room XNU-12377 implementation strictly honoring hardware & security boundaries:
+ *   1. Hardware topology verified directly from nx789j-stock.dts, getevent.txt, and
+ *      vendor-periph-dump/modem/firmware_mnt_ls.txt:
+ *        - Goodix under-display optical sensor (goodix,fingerprint), NOT ultrasonic.
+ *        - HLOS-owned TLMM GPIOs: PWR=214 (active high), RST=78 (active high), IRQ=99 (active low).
+ *        - Physical SPI bus (qcom,qup-id=3, 4.8 MHz) is Qualcomm TrustZone AC_TZ exclusive
+ *          and driven exclusively by the signed 13.95 MiB QSEE TA goodixfp.mdt.
+ *        - Optical fingerprint touch circle: center (608, 2024) px, radius 120 px on 1216x2688.
+ *        - Panel HBM illumination DBV: 0x0FE0 with hard 1500 ms OLED burn-in shutoff ceiling.
+ *   2. Zero unsafe TZ SPI MMIO reads/writes: any non-secure SPI probe attempt is deterministically
+ *      rejected with EACCES and logged in tz_spi_denied_count.
+ *   3. Zero boot-time sensor power-on, zero dynamic heap allocation, zero ml_io_unmap,
+ *      zero kernel floating-point / NEON instructions (FP_ARITH=0), lockless sleep-free quiesce.
+ *   4. Exposes /dev/redwood-fp (64-byte event ABI + ioctl) and sysctl hw.nx789j_fp_probe /
+ *      hw.nx789j_fp_hbm_en.
+ */
+
+#include "redwood_fingerprint.h"
+
+#ifdef KERNEL
+#include <kern/clock.h>
+#include <kern/locks.h>
+#include <libkern/libkern.h>
+#include <miscfs/devfs/devfs.h>
+#include <sys/conf.h>
+#include <sys/errno.h>
+#include <sys/ioccom.h>
+#include <sys/param.h>
+#include <sys/proc.h>
+#include <sys/sysctl.h>
+#include <sys/systm.h>
+#include <sys/time.h>
+#include <sys/uio.h>
+#include <sys/vnode.h>
+
+extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
+extern uint32_t hakios_dada_panel_get_brightness(void) __attribute__((weak));
+extern bool hakios_dada_panel_set_brightness(uint32_t dbv) __attribute__((weak));
+#else
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+#ifndef EINVAL
+#define EINVAL 22
+#endif
+#ifndef EACCES
+#define EACCES 13
+#endif
+#ifndef ENODEV
+#define ENODEV 19
+#endif
+#ifndef EAGAIN
+#define EAGAIN 35
+#endif
+#endif
+
+/* ========================================================================== *
+ * Section 1: Pure-integer UFP geometry & zero-heap 64-byte event ring        *
+ * ========================================================================== */
+
+bool
+rw_fp_ufp_hit_test(uint16_t x_px, uint16_t y_px, uint16_t major_px)
+{
+	int32_t dx, dy;
+	uint32_t dist2, rad2;
+
+	if (x_px >= RW_FP_PANEL_WIDTH_PX || y_px >= RW_FP_PANEL_HEIGHT_PX) {
+		return false;
+	}
+	if (major_px > 0u && major_px < RW_FP_UFP_MIN_MAJOR_PX) {
+		return false; /* reject tiny stray noise touches */
+	}
+	dx = (int32_t)x_px - (int32_t)RW_FP_UFP_CENTER_X_PX;
+	dy = (int32_t)y_px - (int32_t)RW_FP_UFP_CENTER_Y_PX;
+	dist2 = (uint32_t)(dx * dx) + (uint32_t)(dy * dy);
+	rad2 = RW_FP_UFP_RADIUS_PX * RW_FP_UFP_RADIUS_PX;
+	return dist2 <= rad2;
+}
+
+void
+rw_fp_ring_reset(struct rw_fp_ring *r)
+{
+	if (r != NULL) {
+		memset(r, 0, sizeof(*r));
+	}
+}
+
+void
+rw_fp_ring_push(struct rw_fp_ring *r, struct redwood_fp_event *ev)
+{
+	if (r == NULL || ev == NULL) {
+		return;
+	}
+	if ((r->tail - r->head) >= RW_FP_EVT_RING_CAP) {
+		r->head++;
+		r->drops++;
+	}
+	ev->magic = RW_FP_EVENT_MAGIC;
+	ev->version = RW_FP_EVENT_VERSION;
+	ev->seq = ++r->seq;
+	r->evts[r->tail & (RW_FP_EVT_RING_CAP - 1u)] = *ev;
+	r->tail++;
+}
+
+bool
+rw_fp_ring_pop(struct rw_fp_ring *r, struct redwood_fp_event *out)
+{
+	if (r == NULL || out == NULL || r->head == r->tail) {
+		return false;
+	}
+	*out = r->evts[r->head & (RW_FP_EVT_RING_CAP - 1u)];
+	r->head++;
+	return true;
+}
+
+/* ========================================================================== *
+ * Section 2: Phase F1 power/reset/IRQ, TZ boundary guard & HBM state machine *
+ * ========================================================================== */
+
+static uint32_t
+fp_state_flags(const struct rw_fp_state *st)
+{
+	uint32_t f = 0u;
+	if (st->hbm_active) {
+		f |= (1u << 0);
+	}
+	if (st->power_state == (uint32_t)RW_FP_PWR_ON_IDLE ||
+	    st->power_state == (uint32_t)RW_FP_PWR_ACTIVE_CAPTURE) {
+		f |= (1u << 1);
+	}
+	if (st->last_irq_low) {
+		f |= (1u << 2);
+	}
+	return f;
+}
+
+static void
+fp_emit(struct rw_fp_ring *ring, const struct rw_fp_state *st, uint16_t type,
+    uint64_t now_ms, uint64_t ts_abs, uint32_t dwell_ms)
+{
+	struct redwood_fp_event ev;
+
+	if (ring == NULL || st == NULL) {
+		return;
+	}
+	memset(&ev, 0, sizeof(ev));
+	ev.type = type;
+	ev.timestamp_abs = ts_abs;
+	ev.mono_ms = now_ms;
+	ev.x_px = st->last_x_px;
+	ev.y_px = st->last_y_px;
+	ev.major_px = st->last_major_px;
+	ev.dbv_value = (uint16_t)st->current_dbv;
+	ev.dwell_ms = dwell_ms;
+	ev.flags = fp_state_flags(st);
+	rw_fp_ring_push(ring, &ev);
+}
+
+static void
+fp_hbm_disable(struct rw_fp_state *st, struct rw_fp_ring *ring,
+    const struct rw_fp_hw_ops *ops, void *ops_ctx,
+    bool timed_out, uint64_t now_ms, uint64_t ts_abs)
+{
+	if (!st->hbm_active) {
+		return;
+	}
+	st->hbm_active = false;
+	if (ops != NULL && ops->panel_set_dbv != NULL && st->saved_dbv > 0u) {
+		(void)ops->panel_set_dbv(ops_ctx, st->saved_dbv);
+		st->current_dbv = st->saved_dbv;
+	}
+	if (timed_out) {
+		st->hbm_timeout_count++;
+		fp_emit(ring, st, (uint16_t)RW_FP_EVT_HBM_TIMEOUT, now_ms, ts_abs,
+		    (now_ms >= st->hbm_on_ms) ? (uint32_t)(now_ms - st->hbm_on_ms) : 0u);
+	} else {
+		fp_emit(ring, st, (uint16_t)RW_FP_EVT_HBM_OFF, now_ms, ts_abs,
+		    (now_ms >= st->hbm_on_ms) ? (uint32_t)(now_ms - st->hbm_on_ms) : 0u);
+	}
+}
+
+static void
+fp_hbm_enable_if_allowed(struct rw_fp_state *st, struct rw_fp_ring *ring,
+    const struct rw_fp_hw_ops *ops, void *ops_ctx,
+    uint64_t now_ms, uint64_t ts_abs)
+{
+	if (!st->hbm_policy_enabled || st->hbm_active) {
+		return;
+	}
+	/* Never force OLED bright pulse while panel is off/suspended */
+	if (ops != NULL && ops->panel_is_off != NULL && ops->panel_is_off(ops_ctx)) {
+		return;
+	}
+	if (ops != NULL && ops->panel_get_dbv != NULL) {
+		uint32_t cur = ops->panel_get_dbv(ops_ctx);
+		st->saved_dbv = (cur > 0u && cur < RW_FP_HBM_DBV) ? cur : 0x03FFu;
+	} else {
+		st->saved_dbv = 0x03FFu;
+	}
+	if (ops != NULL && ops->panel_set_dbv != NULL) {
+		if (!ops->panel_set_dbv(ops_ctx, RW_FP_HBM_DBV)) {
+			return;
+		}
+	}
+	st->current_dbv = RW_FP_HBM_DBV;
+	st->hbm_active = true;
+	st->hbm_on_ms = now_ms;
+	st->hbm_on_count++;
+	fp_emit(ring, st, (uint16_t)RW_FP_EVT_HBM_ON, now_ms, ts_abs, 0u);
+}
+
+void
+rw_fp_state_reset(struct rw_fp_state *st)
+{
+	if (st == NULL) {
+		return;
+	}
+	memset(st, 0, sizeof(*st));
+	st->initialized = true;
+	st->spi_tz_exclusive = (RW_FP_SPI_TZ_EXCLUSIVE != 0u);
+	st->hbm_policy_enabled = false; /* strict opt-in */
+	st->hbm_max_pulse_ms = RW_FP_HBM_DEFAULT_MS;
+	st->power_state = (uint32_t)RW_FP_PWR_OFF;
+	st->finger_state = (uint32_t)RW_FP_FINGER_ABSENT;
+}
+
+void
+rw_fp_fill_caps(struct redwood_fp_caps *caps)
+{
+	if (caps == NULL) {
+		return;
+	}
+	memset(caps, 0, sizeof(*caps));
+	caps->abi_version = RW_FP_EVENT_VERSION;
+	caps->sensor_kind = (uint32_t)RW_FP_SENSOR_GOODIX_OPTICAL;
+	caps->spi_boundary = (uint32_t)RW_FP_BOUNDARY_TZ_EXCLUSIVE;
+	caps->qup_id = RW_FP_QUP_ID;
+	caps->spi_max_hz = RW_FP_SPI_MAX_HZ;
+	caps->gpio_pwr = RW_FP_GPIO_PWR;
+	caps->gpio_rst = RW_FP_GPIO_RST;
+	caps->gpio_irq = RW_FP_GPIO_IRQ;
+	caps->ufp_center_x = RW_FP_UFP_CENTER_X_PX;
+	caps->ufp_center_y = RW_FP_UFP_CENTER_Y_PX;
+	caps->ufp_radius = RW_FP_UFP_RADIUS_PX;
+	caps->hbm_dbv = RW_FP_HBM_DBV;
+	caps->hbm_max_ms = RW_FP_HBM_MAX_MS;
+	caps->qsee_ta_bytes = RW_FP_QSEE_TA_TOTAL_BYTES;
+	caps->sep_apple_pay_supported = 0u; /* HARD SECURITY INVARIANT */
+	memcpy(caps->qsee_ta_name, RW_FP_QSEE_TA_NAME, sizeof(RW_FP_QSEE_TA_NAME));
+}
+
+void
+rw_fp_fill_state(const struct rw_fp_state *st, struct redwood_fp_ioctl_state *out)
+{
+	if (out == NULL) {
+		return;
+	}
+	memset(out, 0, sizeof(*out));
+	if (st == NULL) {
+		return;
+	}
+	out->power_state = st->power_state;
+	out->finger_state = st->finger_state;
+	out->hbm_active = st->hbm_active ? 1u : 0u;
+	out->hbm_policy_enabled = st->hbm_policy_enabled ? 1u : 0u;
+	out->irq_asserted = st->last_irq_low ? 1u : 0u;
+	out->irq_count = st->irq_count;
+	out->reset_count = st->reset_count;
+	out->ufp_down_count = st->ufp_down_count;
+	out->ufp_hold_count = st->ufp_hold_count;
+	out->hbm_on_count = st->hbm_on_count;
+	out->hbm_timeout_count = st->hbm_timeout_count;
+	out->tz_spi_denied_count = st->tz_spi_denied_count;
+	out->saved_dbv = st->saved_dbv;
+	out->current_dbv = st->current_dbv;
+}
+
+int
+rw_fp_power_ctrl(struct rw_fp_state *st, struct rw_fp_ring *ring,
+    const struct rw_fp_hw_ops *ops, void *ops_ctx, bool enable,
+    uint64_t now_ms, uint64_t ts_abs)
+{
+	if (st == NULL) {
+		return EINVAL;
+	}
+	if (enable) {
+		if (ops != NULL) {
+			if (ops->gpio_set_rst != NULL) {
+				ops->gpio_set_rst(ops_ctx, false);
+			}
+			if (ops->gpio_set_pwr != NULL) {
+				ops->gpio_set_pwr(ops_ctx, true);
+			}
+			if (ops->delay_ms != NULL) {
+				ops->delay_ms(ops_ctx, 10u);
+			}
+			if (ops->gpio_set_rst != NULL) {
+				ops->gpio_set_rst(ops_ctx, true);
+			}
+			if (ops->delay_ms != NULL) {
+				ops->delay_ms(ops_ctx, 10u);
+			}
+			if (ops->gpio_read_irq_low != NULL) {
+				st->last_irq_low = ops->gpio_read_irq_low(ops_ctx);
+			}
+		}
+		st->power_state = (uint32_t)RW_FP_PWR_ON_IDLE;
+		st->reset_count++;
+	} else {
+		fp_hbm_disable(st, ring, ops, ops_ctx, false, now_ms, ts_abs);
+		if (ops != NULL) {
+			if (ops->gpio_set_rst != NULL) {
+				ops->gpio_set_rst(ops_ctx, false);
+			}
+			if (ops->gpio_set_pwr != NULL) {
+				ops->gpio_set_pwr(ops_ctx, false);
+			}
+		}
+		st->power_state = (uint32_t)RW_FP_PWR_OFF;
+		st->last_irq_low = false;
+	}
+	fp_emit(ring, st, (uint16_t)RW_FP_EVT_PWR_CHANGE, now_ms, ts_abs, 0u);
+	return 0;
+}
+
+int
+rw_fp_reset_pulse(struct rw_fp_state *st, struct rw_fp_ring *ring,
+    const struct rw_fp_hw_ops *ops, void *ops_ctx, uint64_t now_ms, uint64_t ts_abs)
+{
+	if (st == NULL) {
+		return EINVAL;
+	}
+	if (st->power_state == (uint32_t)RW_FP_PWR_OFF) {
+		return ENODEV;
+	}
+	if (ops != NULL) {
+		if (ops->gpio_set_rst != NULL) {
+			ops->gpio_set_rst(ops_ctx, false);
+		}
+		if (ops->delay_ms != NULL) {
+			ops->delay_ms(ops_ctx, 10u);
+		}
+		if (ops->gpio_set_rst != NULL) {
+			ops->gpio_set_rst(ops_ctx, true);
+		}
+		if (ops->delay_ms != NULL) {
+			ops->delay_ms(ops_ctx, 10u);
+		}
+		if (ops->gpio_read_irq_low != NULL) {
+			bool irq_now = ops->gpio_read_irq_low(ops_ctx);
+			if (irq_now && !st->last_irq_low) {
+				st->irq_count++;
+				st->last_irq_low = true;
+				fp_emit(ring, st, (uint16_t)RW_FP_EVT_IRQ_EDGE, now_ms, ts_abs, 0u);
+			} else {
+				st->last_irq_low = irq_now;
+			}
+		}
+	}
+	st->reset_count++;
+	return 0;
+}
+
+int
+rw_fp_set_hbm_policy(struct rw_fp_state *st, bool enable, uint32_t max_pulse_ms)
+{
+	if (st == NULL) {
+		return EINVAL;
+	}
+	if (max_pulse_ms < 100u) {
+		max_pulse_ms = 100u;
+	} else if (max_pulse_ms > RW_FP_HBM_MAX_MS) {
+		max_pulse_ms = RW_FP_HBM_MAX_MS; /* anti-burn-in hard cap */
+	}
+	st->hbm_policy_enabled = enable;
+	st->hbm_max_pulse_ms = max_pulse_ms;
+	return 0;
+}
+
+/*
+ * Explicit TrustZone AC_TZ SPI boundary guard:
+ * On stock NX789J (SM8750), QUP ID 3 SPI is exclusively owned by QSEE TA goodixfp.mdt.
+ * Direct non-secure HLOS MMIO probing MUST be denied with EACCES to prevent XPU SError.
+ */
+int
+rw_fp_probe_spi_boundary(struct rw_fp_state *st, struct rw_fp_ring *ring,
+    uint64_t now_ms, uint64_t ts_abs)
+{
+	if (st == NULL) {
+		return EINVAL;
+	}
+	if (st->spi_tz_exclusive) {
+		st->tz_spi_denied_count++;
+		fp_emit(ring, st, (uint16_t)RW_FP_EVT_TZ_BOUNDARY_DENIED, now_ms, ts_abs, 0u);
+		return EACCES;
+	}
+	return 0;
+}
+
+bool
+rw_fp_on_touch(struct rw_fp_state *st, struct rw_fp_ring *ring,
+    const struct rw_fp_hw_ops *ops, void *ops_ctx,
+    uint16_t x_px, uint16_t y_px, uint16_t major_px, bool touch_down,
+    uint64_t now_ms, uint64_t ts_abs)
+{
+	bool hit;
+
+	if (st == NULL) {
+		return false;
+	}
+	hit = touch_down && rw_fp_ufp_hit_test(x_px, y_px, major_px);
+
+	if (hit) {
+		st->last_x_px = x_px;
+		st->last_y_px = y_px;
+		st->last_major_px = major_px;
+
+		if (st->finger_state == (uint32_t)RW_FP_FINGER_ABSENT) {
+			st->finger_state = (uint32_t)RW_FP_FINGER_DOWN;
+			st->finger_down_ms = now_ms;
+			st->ufp_down_count++;
+			if (st->power_state == (uint32_t)RW_FP_PWR_ON_IDLE) {
+				st->power_state = (uint32_t)RW_FP_PWR_ACTIVE_CAPTURE;
+			}
+			fp_emit(ring, st, (uint16_t)RW_FP_EVT_FINGER_DOWN, now_ms, ts_abs, 0u);
+			fp_hbm_enable_if_allowed(st, ring, ops, ops_ctx, now_ms, ts_abs);
+			return true;
+		}
+		if (st->finger_state == (uint32_t)RW_FP_FINGER_DOWN &&
+		    now_ms >= st->finger_down_ms &&
+		    (now_ms - st->finger_down_ms) >= RW_FP_HOLD_CONFIRM_MS) {
+			st->finger_state = (uint32_t)RW_FP_FINGER_HOLDING;
+			st->ufp_hold_count++;
+			fp_emit(ring, st, (uint16_t)RW_FP_EVT_FINGER_HOLD, now_ms, ts_abs,
+			    (uint32_t)(now_ms - st->finger_down_ms));
+			return true;
+		}
+		/* Enforce anti-burn-in HBM shutoff even if finger stays glued to screen */
+		if (st->hbm_active && now_ms >= st->hbm_on_ms &&
+		    (now_ms - st->hbm_on_ms) >= st->hbm_max_pulse_ms) {
+			fp_hbm_disable(st, ring, ops, ops_ctx, true, now_ms, ts_abs);
+			return true;
+		}
+		return false;
+	}
+
+	/* Finger lifted or slid outside UFP circle */
+	if (st->finger_state != (uint32_t)RW_FP_FINGER_ABSENT) {
+		uint32_t dwell = (now_ms >= st->finger_down_ms) ?
+		    (uint32_t)(now_ms - st->finger_down_ms) : 0u;
+		st->finger_state = (uint32_t)RW_FP_FINGER_ABSENT;
+		if (st->power_state == (uint32_t)RW_FP_PWR_ACTIVE_CAPTURE) {
+			st->power_state = (uint32_t)RW_FP_PWR_ON_IDLE;
+		}
+		fp_hbm_disable(st, ring, ops, ops_ctx, false, now_ms, ts_abs);
+		fp_emit(ring, st, (uint16_t)RW_FP_EVT_FINGER_UP, now_ms, ts_abs, dwell);
+		return true;
+	}
+	return false;
+}
+
+bool
+rw_fp_poll_tick(struct rw_fp_state *st, struct rw_fp_ring *ring,
+    const struct rw_fp_hw_ops *ops, void *ops_ctx,
+    uint64_t now_ms, uint64_t ts_abs)
+{
+	bool changed = false;
+
+	if (st == NULL) {
+		return false;
+	}
+	/* 1. Anti-burn-in HBM timeout watchdog */
+	if (st->hbm_active && now_ms >= st->hbm_on_ms &&
+	    (now_ms - st->hbm_on_ms) >= st->hbm_max_pulse_ms) {
+		fp_hbm_disable(st, ring, ops, ops_ctx, true, now_ms, ts_abs);
+		changed = true;
+	}
+	/* 2. Dwell-hold promotion if touch driver only sends edge updates */
+	if (st->finger_state == (uint32_t)RW_FP_FINGER_DOWN &&
+	    now_ms >= st->finger_down_ms &&
+	    (now_ms - st->finger_down_ms) >= RW_FP_HOLD_CONFIRM_MS) {
+		st->finger_state = (uint32_t)RW_FP_FINGER_HOLDING;
+		st->ufp_hold_count++;
+		fp_emit(ring, st, (uint16_t)RW_FP_EVT_FINGER_HOLD, now_ms, ts_abs,
+		    (uint32_t)(now_ms - st->finger_down_ms));
+		changed = true;
+	}
+	/* 3. Passive GPIO 99 active-low IRQ edge observation when powered on */
+	if (ops != NULL && ops->gpio_read_irq_low != NULL &&
+	    st->power_state != (uint32_t)RW_FP_PWR_OFF) {
+		bool irq_now = ops->gpio_read_irq_low(ops_ctx);
+		if (irq_now && !st->last_irq_low) {
+			st->irq_count++;
+			st->last_irq_low = true;
+			fp_emit(ring, st, (uint16_t)RW_FP_EVT_IRQ_EDGE, now_ms, ts_abs, 0u);
+			changed = true;
+		} else {
+			st->last_irq_low = irq_now;
+		}
+	}
+	return changed;
+}
+
+static const char *
+fp_pwr_str(uint32_t p)
+{
+	switch (p) {
+	case RW_FP_PWR_OFF:            return "off";
+	case RW_FP_PWR_ON_IDLE:        return "on_idle";
+	case RW_FP_PWR_ACTIVE_CAPTURE: return "active";
+	default:                       return "error";
+	}
+}
+
+static const char *
+fp_finger_str(uint32_t f)
+{
+	switch (f) {
+	case RW_FP_FINGER_ABSENT:  return "absent";
+	case RW_FP_FINGER_DOWN:    return "down";
+	case RW_FP_FINGER_HOLDING: return "holding";
+	default:                   return "unk";
+	}
+}
+
+size_t
+rw_fp_format_probe(const struct rw_fp_state *st, char *buf, size_t cap)
+{
+	int n;
+
+	if (buf == NULL || cap == 0u) {
+		return 0u;
+	}
+	if (st == NULL) {
+		buf[0] = '\0';
+		return 0u;
+	}
+	n = snprintf(buf, cap,
+	    "phase=F1 model=goodix_optical spi_boundary=%s(qup=%u,hz=%u) "
+	    "qsee_ta=%s(%uB) sep_apple_pay=0 "
+	    "gpios(pwr=%u,rst=%u,irq=%u) ufp=(%u,%u,r=%u) "
+	    "pwr=%s finger=%s hbm(en=%u,act=%u,dbv=0x%x,max=%ums,on=%u,to=%u) "
+	    "irq(low=%u,cnt=%u) rst=%u down=%u hold=%u tz_denied=%u",
+	    st->spi_tz_exclusive ? "tz_exclusive" : "hlos_shared",
+	    RW_FP_QUP_ID, RW_FP_SPI_MAX_HZ,
+	    RW_FP_QSEE_TA_NAME, RW_FP_QSEE_TA_TOTAL_BYTES,
+	    RW_FP_GPIO_PWR, RW_FP_GPIO_RST, RW_FP_GPIO_IRQ,
+	    RW_FP_UFP_CENTER_X_PX, RW_FP_UFP_CENTER_Y_PX, RW_FP_UFP_RADIUS_PX,
+	    fp_pwr_str(st->power_state), fp_finger_str(st->finger_state),
+	    st->hbm_policy_enabled ? 1u : 0u, st->hbm_active ? 1u : 0u,
+	    st->current_dbv, st->hbm_max_pulse_ms,
+	    st->hbm_on_count, st->hbm_timeout_count,
+	    st->last_irq_low ? 1u : 0u, st->irq_count,
+	    st->reset_count, st->ufp_down_count, st->ufp_hold_count,
+	    st->tz_spi_denied_count);
+	if (n < 0) {
+		buf[0] = '\0';
+		return 0u;
+	}
+	return ((size_t)n >= cap) ? (cap - 1u) : (size_t)n;
+}
+
+/* ========================================================================== *
+ * Section 3: XNU-12377 kernel integration, TLMM GPIO, /dev/redwood-fp        *
+ * ========================================================================== */
+
+#ifdef KERNEL
+
+static LCK_GRP_DECLARE(fp_lck_grp, "nx789j-fp");
+static LCK_MTX_DECLARE(fp_lock, &fp_lck_grp);
+
+static struct rw_fp_state g_fp_state;
+static struct rw_fp_ring g_fp_ring;
+static vm_offset_t g_fp_tlmm;   /* permanently cached TLMM mapping (zero ml_io_unmap) */
+static volatile uint32_t g_fp_quiesced;
+static bool g_fp_devfs_ready;
+
+static uint64_t
+fp_now_ms(void)
+{
+	uint64_t ns = 0ULL;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns / 1000000ULL;
+}
+
+static bool
+fp_tlmm_ensure_mapped_locked(void)
+{
+	if (g_fp_tlmm == 0) {
+		g_fp_tlmm = ml_io_map(RW_FP_TLMM_PHYS, RW_FP_TLMM_SIZE);
+	}
+	return g_fp_tlmm != 0;
+}
+
+static void
+fp_tlmm_gpio_output(unsigned pin, bool high, unsigned drive_ma)
+{
+	uint32_t drv = (drive_ma >= 2u) ? ((drive_ma / 2u - 1u) & 7u) : 0u;
+
+	if (!fp_tlmm_ensure_mapped_locked() || pin >= 256u) {
+		return;
+	}
+	*(volatile uint32_t *)(g_fp_tlmm + 0x1000UL * pin + 4UL) = high ? 2u : 0u;
+	*(volatile uint32_t *)(g_fp_tlmm + 0x1000UL * pin) = (drv << 6) | (1u << 9);
+}
+
+static bool
+fp_tlmm_gpio_read(unsigned pin)
+{
+	if (!fp_tlmm_ensure_mapped_locked() || pin >= 256u) {
+		return false;
+	}
+	return (*(volatile uint32_t *)(g_fp_tlmm + 0x1000UL * pin + 4UL) & 1u) != 0u;
+}
+
+static void
+fp_hw_set_pwr(__unused void *ctx, bool on)
+{
+	fp_tlmm_gpio_output(RW_FP_GPIO_PWR, on, 8u);
+}
+
+static void
+fp_hw_set_rst(__unused void *ctx, bool high)
+{
+	fp_tlmm_gpio_output(RW_FP_GPIO_RST, high, 8u);
+}
+
+static bool
+fp_hw_read_irq_low(__unused void *ctx)
+{
+	/* GPIO 99 is active-low (flags 0x2008): return true when line is LOW */
+	return !fp_tlmm_gpio_read(RW_FP_GPIO_IRQ);
+}
+
+static void
+fp_hw_delay_ms(__unused void *ctx, uint32_t ms)
+{
+	if (ms > 50u) {
+		ms = 50u;
+	}
+	delay(ms * 1000u);
+}
+
+static bool
+fp_hw_panel_is_off(__unused void *ctx)
+{
+	return (hakios_dada_panel_is_off != NULL) ? hakios_dada_panel_is_off() : false;
+}
+
+static uint32_t
+fp_hw_panel_get_dbv(__unused void *ctx)
+{
+	return (hakios_dada_panel_get_brightness != NULL) ? hakios_dada_panel_get_brightness() : 0x03FFu;
+}
+
+static bool
+fp_hw_panel_set_dbv(__unused void *ctx, uint32_t dbv)
+{
+	return (hakios_dada_panel_set_brightness != NULL) ? hakios_dada_panel_set_brightness(dbv) : false;
+}
+
+static const struct rw_fp_hw_ops g_fp_hw_ops = {
+	.gpio_set_pwr      = fp_hw_set_pwr,
+	.gpio_set_rst      = fp_hw_set_rst,
+	.gpio_read_irq_low = fp_hw_read_irq_low,
+	.delay_ms          = fp_hw_delay_ms,
+	.panel_is_off      = fp_hw_panel_is_off,
+	.panel_get_dbv     = fp_hw_panel_get_dbv,
+	.panel_set_dbv     = fp_hw_panel_set_dbv,
+};
+
+static void
+fp_ensure_init_locked(void)
+{
+	if (!g_fp_state.initialized) {
+		rw_fp_state_reset(&g_fp_state);
+		rw_fp_ring_reset(&g_fp_ring);
+	}
+}
+
+static int
+fp_dev_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
+{
+	if (__atomic_load_n(&g_fp_quiesced, __ATOMIC_ACQUIRE) != 0u) {
+		return ENXIO;
+	}
+	lck_mtx_lock(&fp_lock);
+	fp_ensure_init_locked();
+	lck_mtx_unlock(&fp_lock);
+	return 0;
+}
+
+static int
+fp_dev_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
+{
+	return 0;
+}
+
+static int
+fp_dev_read(__unused dev_t dev, struct uio *uio, int ioflag)
+{
+	struct redwood_fp_event ev;
+	int error = 0, moved = 0;
+
+	if (uio_resid(uio) < (user_ssize_t)sizeof(ev)) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&fp_lock);
+	fp_ensure_init_locked();
+	while (g_fp_ring.head == g_fp_ring.tail) {
+		struct timespec ts = { .tv_sec = 0, .tv_nsec = 100000000L };
+		if (__atomic_load_n(&g_fp_quiesced, __ATOMIC_ACQUIRE) != 0u) {
+			lck_mtx_unlock(&fp_lock);
+			return ENXIO;
+		}
+		if (rw_fp_poll_tick(&g_fp_state, &g_fp_ring, &g_fp_hw_ops, NULL,
+		    fp_now_ms(), mach_absolute_time())) {
+			break;
+		}
+		if ((ioflag & IO_NDELAY) != 0) {
+			lck_mtx_unlock(&fp_lock);
+			return EWOULDBLOCK;
+		}
+		error = msleep(&g_fp_ring.evts, &fp_lock, PZERO | PCATCH, "rw-fp", &ts);
+		if (error != 0 && error != EWOULDBLOCK) {
+			lck_mtx_unlock(&fp_lock);
+			return error;
+		}
+	}
+	while (uio_resid(uio) >= (user_ssize_t)sizeof(ev) && rw_fp_ring_pop(&g_fp_ring, &ev)) {
+		lck_mtx_unlock(&fp_lock);
+		error = uiomove((caddr_t)&ev, (int)sizeof(ev), uio);
+		lck_mtx_lock(&fp_lock);
+		if (error != 0) {
+			break;
+		}
+		moved++;
+	}
+	lck_mtx_unlock(&fp_lock);
+	return moved ? 0 : error;
+}
+
+static int
+fp_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __unused struct proc *p)
+{
+	int rc = 0;
+	bool wake = false;
+	uint32_t before_tail;
+
+	if (__atomic_load_n(&g_fp_quiesced, __ATOMIC_ACQUIRE) != 0u) {
+		return ENXIO;
+	}
+	lck_mtx_lock(&fp_lock);
+	fp_ensure_init_locked();
+	before_tail = g_fp_ring.tail;
+
+	switch (cmd) {
+	case RW_FP_IOC_GET_CAPS:
+		rw_fp_fill_caps((struct redwood_fp_caps *)data);
+		rc = 0;
+		break;
+	case RW_FP_IOC_GET_STATE:
+		(void)rw_fp_poll_tick(&g_fp_state, &g_fp_ring, &g_fp_hw_ops, NULL,
+		    fp_now_ms(), mach_absolute_time());
+		rw_fp_fill_state(&g_fp_state, (struct redwood_fp_ioctl_state *)data);
+		rc = 0;
+		break;
+	case RW_FP_IOC_POWER_CTRL:
+		rc = rw_fp_power_ctrl(&g_fp_state, &g_fp_ring, &g_fp_hw_ops, NULL,
+		    (*(const uint32_t *)data) != 0u, fp_now_ms(), mach_absolute_time());
+		break;
+	case RW_FP_IOC_RESET_PULSE:
+		rc = rw_fp_reset_pulse(&g_fp_state, &g_fp_ring, &g_fp_hw_ops, NULL,
+		    fp_now_ms(), mach_absolute_time());
+		break;
+	case RW_FP_IOC_SET_HBM_POLICY: {
+		const struct redwood_fp_ioctl_hbm_policy *pol =
+		    (const struct redwood_fp_ioctl_hbm_policy *)data;
+		rc = rw_fp_set_hbm_policy(&g_fp_state, pol->enable_auto_hbm != 0u, pol->max_pulse_ms);
+		break;
+	}
+	case RW_FP_IOC_FEED_TOUCH: {
+		const struct redwood_fp_ioctl_touch *t = (const struct redwood_fp_ioctl_touch *)data;
+		uint64_t ms = (t->mono_ms != 0ULL) ? t->mono_ms : fp_now_ms();
+		(void)rw_fp_on_touch(&g_fp_state, &g_fp_ring, &g_fp_hw_ops, NULL,
+		    t->x_px, t->y_px, t->major_px, t->touch_down != 0u,
+		    ms, mach_absolute_time());
+		rc = 0;
+		break;
+	}
+	case RW_FP_IOC_PROBE_SPI_BOUNDARY:
+		rc = rw_fp_probe_spi_boundary(&g_fp_state, &g_fp_ring, fp_now_ms(), mach_absolute_time());
+		break;
+	default:
+		rc = ENOTTY;
+		break;
+	}
+
+	wake = (g_fp_ring.tail != before_tail);
+	lck_mtx_unlock(&fp_lock);
+	if (wake) {
+		wakeup(&g_fp_ring.evts);
+	}
+	return rc;
+}
+
+static const struct cdevsw fp_cdevsw = {
+	.d_open = fp_dev_open, .d_close = fp_dev_close,
+	.d_read = fp_dev_read, .d_write = eno_rdwrt,
+	.d_ioctl = fp_dev_ioctl, .d_stop = eno_stop, .d_reset = eno_reset,
+	.d_select = eno_select, .d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
+};
+
+void
+redwood_fingerprint_init(void)
+{
+	__atomic_store_n(&g_fp_quiesced, 0u, __ATOMIC_RELEASE);
+	lck_mtx_lock(&fp_lock);
+	rw_fp_state_reset(&g_fp_state);
+	rw_fp_ring_reset(&g_fp_ring);
+	if (!g_fp_devfs_ready) {
+		int major = cdevsw_add(-1, &fp_cdevsw);
+		if (major >= 0 &&
+		    devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0644,
+		        "redwood-fp") != NULL) {
+			g_fp_devfs_ready = true;
+		}
+	}
+	lck_mtx_unlock(&fp_lock);
+}
+
+/* Lockless, sleep-free quiesce entry point for reboot/panic path */
+void
+redwood_fingerprint_quiesce(void)
+{
+	__atomic_store_n(&g_fp_quiesced, 1u, __ATOMIC_RELEASE);
+}
+
+void
+redwood_fingerprint_on_touch(uint16_t x_px, uint16_t y_px, uint16_t major_px, bool touch_down)
+{
+	bool wake;
+
+	if (__atomic_load_n(&g_fp_quiesced, __ATOMIC_ACQUIRE) != 0u) {
+		return;
+	}
+	lck_mtx_lock(&fp_lock);
+	fp_ensure_init_locked();
+	wake = rw_fp_on_touch(&g_fp_state, &g_fp_ring, &g_fp_hw_ops, NULL,
+	    x_px, y_px, major_px, touch_down, fp_now_ms(), mach_absolute_time());
+	lck_mtx_unlock(&fp_lock);
+	if (wake) {
+		wakeup(&g_fp_ring.evts);
+	}
+}
+
+static int
+sysctl_nx789j_fp_probe(__unused struct sysctl_oid *oidp, __unused void *arg1,
+    __unused int arg2, struct sysctl_req *req)
+{
+	char buf[512];
+
+	lck_mtx_lock(&fp_lock);
+	fp_ensure_init_locked();
+	(void)rw_fp_format_probe(&g_fp_state, buf, sizeof(buf));
+	lck_mtx_unlock(&fp_lock);
+
+	return sysctl_io_string(req, buf, sizeof(buf), 0, NULL);
+}
+
+static int
+sysctl_nx789j_fp_hbm_en(__unused struct sysctl_oid *oidp, __unused void *arg1,
+    __unused int arg2, struct sysctl_req *req)
+{
+	int val;
+	int err;
+
+	lck_mtx_lock(&fp_lock);
+	fp_ensure_init_locked();
+	val = g_fp_state.hbm_policy_enabled ? 1 : 0;
+	lck_mtx_unlock(&fp_lock);
+
+	err = sysctl_io_number(req, val, sizeof(val), &val, NULL);
+	if (err != 0 || req->newptr == USER_ADDR_NULL) {
+		return err;
+	}
+	if (val != 0 && val != 1) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&fp_lock);
+	(void)rw_fp_set_hbm_policy(&g_fp_state, val != 0, g_fp_state.hbm_max_pulse_ms);
+	lck_mtx_unlock(&fp_lock);
+	return 0;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_fp_probe, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_nx789j_fp_probe, "A",
+    "NX789J Goodix optical UFP Phase F1 probe & TZ boundary summary");
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_fp_hbm_en, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_nx789j_fp_hbm_en, "I",
+    "NX789J optical UFP auto-HBM illumination policy (0=off, 1=opt-in with 1500ms cap)");
+
+#endif /* KERNEL */

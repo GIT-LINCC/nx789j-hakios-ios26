@@ -410,10 +410,19 @@ def build_dylib(out_dylib: Path = DEFAULT_OUT_DYLIB) -> Dict[str, object]:
         raise RuntimeError(f"Compressed dylib too large: {zsz} B > {MAX_DYLIB_ZLIB_BYTES} B")
 
     # Verify zero private framework hard links
-    ot = subprocess.check_output(
-        ["llvm-objdump", "--macho", "--dylibs-used", str(out_dylib)],
-        env=BUILD_ENV, text=True,
-    )
+    objdump_bin = shutil.which("llvm-objdump", path=BUILD_ENV["PATH"])
+    if objdump_bin is None and Path("/opt/unixnu-linux/llvm/bin/llvm-objdump").is_file():
+        objdump_bin = "/opt/unixnu-linux/llvm/bin/llvm-objdump"
+    if objdump_bin is not None:
+        ot = subprocess.check_output(
+            [objdump_bin, "--macho", "--dylibs-used", str(out_dylib)],
+            env=BUILD_ENV, text=True,
+        )
+    else:
+        ot = subprocess.check_output(
+            ["otool", "-L", str(out_dylib)],
+            env=BUILD_ENV, text=True,
+        )
     linked = [ln.strip().split(" (", 1)[0] for ln in ot.splitlines()[1:] if ln.strip()]
     for dep in linked:
         if "PrivateFrameworks" in dep or "CoreLocation" in dep or "CoreMotion" in dep:

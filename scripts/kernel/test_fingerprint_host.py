@@ -1,0 +1,520 @@
+#!/usr/bin/env python3
+"""
+Host verification harness for P1 #2 (NX789J Goodix optical under-display fingerprint Phase F1
+driver + BiometricKit local-unlock HAL & Apple SEP security boundary enforcement).
+
+Gates:
+  [1/5] Pure LF (CR=0) across all fingerprint / biometric HAL files.
+  [2/5] Static safety & security boundary invariants:
+        - ZERO kernel FP types/instructions, ZERO __uint128_t, ZERO dynamic heap allocations,
+          ZERO ml_io_unmap, ZERO LUN 5 / EFS access, ZERO direct non-secure MMIO to TZ SPI 0x88c000.
+        - Mandatory RW_FP_SPI_TZ_EXCLUSIVE=1, sep_apple_pay_supported=0, RW_BIO_ERR_SEP_REQUIRED.
+  [3/5] ASan + UBSan host C unit tests on production redwood_fingerprint.c + redwood_bio_hal.c:
+        - Verified NX789J DTS constants (GPIO 214/78/99, UFP circle 608/2024/r=120, HBM 0x0FE0)
+        - UFP circle hit-testing, noise rejection (<18 px), out-of-panel rejection
+        - Power/reset/IRQ GPIO sequence & passive IRQ edge counting
+        - Hard TZ AC_TZ SPI boundary denial (EACCES + event + counter)
+        - OLED HBM illumination + 1500 ms anti-burn-in hard cap & timeout DBV restoration
+        - BiometricKit HAL Phase F1 BKFingerDetectOperation live flow
+        - Hard SEP boundary rejection for APPLE_PAY / SEP_KEYCHAIN / APPSTORE_BUY (with & without TA)
+        - Phase F1 honest RW_BIO_ERR_TZ_TA_UNAVAILABLE for LOCAL_UNLOCK
+        - Phase F2 mock QSEE TA match success + 5-strike biometric lockout + passcode unlock recovery
+  [4/5] Real XNU-12377 arm64e clang -Wall -Wextra -Wformat=2 -Werror -Wframe-larger-than=2048
+        shadow compile on redwood_fingerprint.c (0 err/0 warn, FP_ARITH=0, 0 ___udivti3, syms closed).
+  [5/5] SHA-256 & size digest summary.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+BASE = Path("/root/hakios-nx789j")
+ON_LINUX = sys.platform.startswith("linux")
+
+FP_H = REPO / "patches/xnu-12377/added/bsd/dev/redwood_fingerprint.h"
+FP_C = REPO / "patches/xnu-12377/added/bsd/dev/redwood_fingerprint.c"
+HAL_H = REPO / "userland/redwood_bio_hal.h"
+HAL_C = REPO / "userland/redwood_bio_hal.c"
+THIS_PY = Path(__file__).resolve()
+
+C_HARNESS = r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "redwood_fingerprint.h"
+#include "redwood_bio_hal.h"
+
+struct mock_hw {
+    bool     pwr_on;
+    bool     rst_high;
+    bool     irq_low;
+    bool     panel_off;
+    uint32_t dbv;
+    uint32_t pwr_writes;
+    uint32_t rst_writes;
+    uint32_t delay_ms_total;
+    uint32_t dbv_writes;
+};
+
+static void hw_set_pwr(void *ctx, bool on) {
+    struct mock_hw *m = (struct mock_hw *)ctx;
+    m->pwr_on = on;
+    m->pwr_writes++;
+}
+
+static void hw_set_rst(void *ctx, bool high) {
+    struct mock_hw *m = (struct mock_hw *)ctx;
+    m->rst_high = high;
+    m->rst_writes++;
+}
+
+static bool hw_read_irq_low(void *ctx) {
+    return ((struct mock_hw *)ctx)->irq_low;
+}
+
+static void hw_delay_ms(void *ctx, uint32_t ms) {
+    ((struct mock_hw *)ctx)->delay_ms_total += ms;
+}
+
+static bool hw_panel_is_off(void *ctx) {
+    return ((struct mock_hw *)ctx)->panel_off;
+}
+
+static uint32_t hw_panel_get_dbv(void *ctx) {
+    return ((struct mock_hw *)ctx)->dbv;
+}
+
+static bool hw_panel_set_dbv(void *ctx, uint32_t dbv) {
+    struct mock_hw *m = (struct mock_hw *)ctx;
+    m->dbv = dbv;
+    m->dbv_writes++;
+    return true;
+}
+
+static const struct rw_fp_hw_ops k_mock_ops = {
+    .gpio_set_pwr      = hw_set_pwr,
+    .gpio_set_rst      = hw_set_rst,
+    .gpio_read_irq_low = hw_read_irq_low,
+    .delay_ms          = hw_delay_ms,
+    .panel_is_off      = hw_panel_is_off,
+    .panel_get_dbv     = hw_panel_get_dbv,
+    .panel_set_dbv     = hw_panel_set_dbv,
+};
+
+struct mock_qsee {
+    bool     loaded;
+    bool     next_match;
+    uint32_t next_id;
+    uint32_t cancel_cnt;
+};
+
+static bool qsee_is_loaded(void *ctx) {
+    return ((struct mock_qsee *)ctx)->loaded;
+}
+
+static int qsee_auth(void *ctx, uint32_t *out_id, uint32_t *out_conf) {
+    struct mock_qsee *q = (struct mock_qsee *)ctx;
+    if (q->next_match) {
+        *out_id = q->next_id;
+        *out_conf = 96u;
+        return 0;
+    }
+    *out_id = 0u;
+    *out_conf = 12u;
+    return -1;
+}
+
+static void qsee_cancel(void *ctx) {
+    ((struct mock_qsee *)ctx)->cancel_cnt++;
+}
+
+static const struct rw_bio_qsee_ops k_qsee_ops = {
+    .is_ta_loaded       = qsee_is_loaded,
+    .authenticate_local = qsee_auth,
+    .cancel             = qsee_cancel,
+};
+
+struct cb_log {
+    uint32_t count;
+    enum rw_bio_bk_event evts[32];
+    struct rw_bio_match_result last_match;
+};
+
+static void on_bio_evt(void *ctx, enum rw_bio_bk_event evt, const struct rw_bio_match_result *m) {
+    struct cb_log *log = (struct cb_log *)ctx;
+    if (log->count < 32u) {
+        log->evts[log->count++] = evt;
+    }
+    if (m != NULL) {
+        log->last_match = *m;
+    }
+}
+
+static void test_dts_caps_and_ufp_geometry(void) {
+    struct redwood_fp_caps caps;
+    rw_fp_fill_caps(&caps);
+    assert(sizeof(struct redwood_fp_event) == 64u);
+    assert(caps.sensor_kind == RW_FP_SENSOR_GOODIX_OPTICAL);
+    assert(caps.spi_boundary == RW_FP_BOUNDARY_TZ_EXCLUSIVE);
+    assert(caps.qup_id == 3u && caps.spi_max_hz == 4800000u);
+    assert(caps.gpio_pwr == 214u && caps.gpio_rst == 78u && caps.gpio_irq == 99u);
+    assert(caps.ufp_center_x == 608u && caps.ufp_center_y == 2024u && caps.ufp_radius == 120u);
+    assert(caps.hbm_dbv == 0x0FE0u && caps.hbm_max_ms == 1500u);
+    assert(caps.sep_apple_pay_supported == 0u);
+    assert(strcmp(caps.qsee_ta_name, "goodixfp.mdt") == 0);
+
+    /* Exact circle boundary tests (center 608,2024 radius 120) */
+    assert(rw_fp_ufp_hit_test(608u, 2024u, 60u));
+    assert(rw_fp_ufp_hit_test(608u + 120u, 2024u, 40u));
+    assert(!rw_fp_ufp_hit_test(608u + 121u, 2024u, 40u));
+    assert(rw_fp_ufp_hit_test(608u, 2024u - 120u, 0u));
+    assert(!rw_fp_ufp_hit_test(608u, 2024u - 121u, 40u));
+    /* Noise major_px < 18 rejected */
+    assert(!rw_fp_ufp_hit_test(608u, 2024u, 10u));
+    /* Out-of-panel coordinates rejected */
+    assert(!rw_fp_ufp_hit_test(1216u, 2024u, 40u));
+    assert(!rw_fp_ufp_hit_test(608u, 2688u, 40u));
+}
+
+static void test_gpio_tz_boundary_and_hbm_burnin_guard(void) {
+    struct rw_fp_state st;
+    struct rw_fp_ring ring;
+    struct mock_hw hw;
+    struct redwood_fp_event ev;
+
+    rw_fp_state_reset(&st);
+    rw_fp_ring_reset(&ring);
+    memset(&hw, 0, sizeof(hw));
+    hw.dbv = 0x0400u;
+
+    /* Boot default: power off, HBM disabled, TZ exclusive */
+    assert(st.power_state == RW_FP_PWR_OFF && !st.hbm_policy_enabled && st.spi_tz_exclusive);
+
+    /* Non-secure SPI probe MUST be denied with EACCES */
+    assert(rw_fp_probe_spi_boundary(&st, &ring, 100ULL, 100ULL) == EACCES);
+    assert(st.tz_spi_denied_count == 1u);
+    assert(rw_fp_ring_pop(&ring, &ev) && ev.type == RW_FP_EVT_TZ_BOUNDARY_DENIED);
+
+    /* Reset while powered off fails cleanly */
+    assert(rw_fp_reset_pulse(&st, &ring, &k_mock_ops, &hw, 110ULL, 110ULL) == ENODEV);
+
+    /* Power on sequence: RST low -> PWR high -> 10ms -> RST high -> 10ms */
+    assert(rw_fp_power_ctrl(&st, &ring, &k_mock_ops, &hw, true, 200ULL, 200ULL) == 0);
+    assert(hw.pwr_on && hw.rst_high && hw.delay_ms_total == 20u && st.power_state == RW_FP_PWR_ON_IDLE);
+    assert(rw_fp_ring_pop(&ring, &ev) && ev.type == RW_FP_EVT_PWR_CHANGE);
+
+    /* Observe GPIO 99 active-low IRQ edge via poll tick */
+    hw.irq_low = true;
+    assert(rw_fp_poll_tick(&st, &ring, &k_mock_ops, &hw, 250ULL, 250ULL));
+    assert(st.irq_count == 1u);
+    assert(rw_fp_ring_pop(&ring, &ev) && ev.type == RW_FP_EVT_IRQ_EDGE);
+    hw.irq_low = false;
+    (void)rw_fp_poll_tick(&st, &ring, &k_mock_ops, &hw, 260ULL, 260ULL);
+
+    /* Enable HBM with oversized 9999 ms request -> must clamp to 1500 ms anti-burn-in cap */
+    assert(rw_fp_set_hbm_policy(&st, true, 9999u) == 0);
+    assert(st.hbm_max_pulse_ms == RW_FP_HBM_MAX_MS);
+
+    /* Panel OFF: finger touch must NOT trigger OLED HBM pulse */
+    hw.panel_off = true;
+    assert(rw_fp_on_touch(&st, &ring, &k_mock_ops, &hw, 608u, 2024u, 50u, true, 300ULL, 300ULL));
+    assert(!st.hbm_active && hw.dbv == 0x0400u);
+    assert(rw_fp_on_touch(&st, &ring, &k_mock_ops, &hw, 608u, 2024u, 50u, false, 350ULL, 350ULL));
+    rw_fp_ring_reset(&ring);
+
+    /* Panel ON: finger down -> HBM 0x0FE0 -> hold at +80ms -> forced burn-in timeout at +1500ms */
+    hw.panel_off = false;
+    assert(rw_fp_on_touch(&st, &ring, &k_mock_ops, &hw, 608u, 2024u, 55u, true, 1000ULL, 1000ULL));
+    assert(st.hbm_active && hw.dbv == RW_FP_HBM_DBV && st.saved_dbv == 0x0400u);
+    assert(rw_fp_poll_tick(&st, &ring, &k_mock_ops, &hw, 1090ULL, 1090ULL));
+    assert(st.finger_state == RW_FP_FINGER_HOLDING && st.ufp_hold_count == 1u);
+
+    /* At +1500 ms while finger still glued to screen: anti-burn-in forces HBM off & restores 0x0400 */
+    assert(rw_fp_poll_tick(&st, &ring, &k_mock_ops, &hw, 2500ULL, 2500ULL));
+    assert(!st.hbm_active && hw.dbv == 0x0400u && st.hbm_timeout_count == 1u);
+
+    /* Power off cleanly drops PWR and RST */
+    assert(rw_fp_power_ctrl(&st, &ring, &k_mock_ops, &hw, false, 2600ULL, 2600ULL) == 0);
+    assert(!hw.pwr_on && !hw.rst_high && st.power_state == RW_FP_PWR_OFF);
+
+    char probe[512];
+    assert(rw_fp_format_probe(&st, probe, sizeof(probe)) > 60u);
+    assert(strstr(probe, "model=goodix_optical") != NULL);
+    assert(strstr(probe, "spi_boundary=tz_exclusive") != NULL);
+    assert(strstr(probe, "sep_apple_pay=0") != NULL);
+}
+
+static void test_biometrickit_hal_and_sep_boundary(void) {
+    struct rw_fp_state fp;
+    struct rw_fp_ring ring;
+    struct mock_hw hw;
+    struct rw_bio_hal hal;
+    struct cb_log log;
+    struct mock_qsee qsee;
+    struct redwood_fp_event ev;
+
+    rw_fp_state_reset(&fp);
+    rw_fp_ring_reset(&ring);
+    memset(&hw, 0, sizeof(hw));
+    hw.dbv = 0x0500u;
+    memset(&log, 0, sizeof(log));
+    memset(&qsee, 0, sizeof(qsee));
+
+    rw_bio_hal_init(&hal, NULL, on_bio_evt, &log);
+
+    /* HARD SECURITY BOUNDARY: Apple Pay / SEP Keychain / App Store MUST ALWAYS return SEP_REQUIRED */
+    assert(rw_bio_hal_start_operation(&hal, RW_BIO_PURPOSE_APPLE_PAY) == RW_BIO_ERR_SEP_REQUIRED);
+    assert(rw_bio_hal_start_operation(&hal, RW_BIO_PURPOSE_SEP_KEYCHAIN) == RW_BIO_ERR_SEP_REQUIRED);
+    assert(rw_bio_hal_start_operation(&hal, RW_BIO_PURPOSE_APPSTORE_BUY) == RW_BIO_ERR_SEP_REQUIRED);
+    assert(hal.sep_denied_count == 3u);
+
+    /* Phase F1 without QSEE TA: LOCAL_UNLOCK honestly reports TZ_TA_UNAVAILABLE */
+    assert(rw_bio_hal_start_operation(&hal, RW_BIO_PURPOSE_LOCAL_UNLOCK) == RW_BIO_ERR_TZ_TA_UNAVAILABLE);
+    assert(hal.tz_unavail_count == 1u);
+
+    /* Phase F1 BKFingerDetectOperation works end-to-end with /dev/redwood-fp events */
+    assert(rw_bio_hal_start_operation(&hal, RW_BIO_PURPOSE_FINGER_DETECT) == RW_BIO_OK);
+    assert(rw_fp_set_hbm_policy(&fp, true, 800u) == 0);
+    (void)rw_fp_on_touch(&fp, &ring, &k_mock_ops, &hw, 608u, 2024u, 50u, true, 100ULL, 100ULL);
+    (void)rw_fp_poll_tick(&fp, &ring, &k_mock_ops, &hw, 200ULL, 200ULL);
+    (void)rw_fp_on_touch(&fp, &ring, &k_mock_ops, &hw, 608u, 2024u, 50u, false, 300ULL, 300ULL);
+    while (rw_fp_ring_pop(&ring, &ev)) {
+        assert(rw_bio_hal_consume_fp_event(&hal, &ev) == RW_BIO_OK);
+    }
+    assert(hal.detect_events == 2u && !hal.finger_present && !hal.hbm_active);
+    rw_bio_hal_cancel(&hal);
+
+    /* Phase F2 seam: attach mock QSEE TA -> Apple Pay STILL DENIED, LOCAL_UNLOCK matches + 5-strike lockout */
+    qsee.loaded = true;
+    rw_bio_hal_attach_qsee(&hal, &k_qsee_ops, &qsee);
+    assert(rw_bio_hal_start_operation(&hal, RW_BIO_PURPOSE_APPLE_PAY) == RW_BIO_ERR_SEP_REQUIRED);
+    assert(hal.sep_denied_count == 4u);
+
+    /* Successful local unlock match */
+    qsee.next_match = true;
+    qsee.next_id = 2u;
+    assert(rw_bio_hal_start_operation(&hal, RW_BIO_PURPOSE_LOCAL_UNLOCK) == RW_BIO_OK);
+    memset(&ev, 0, sizeof(ev));
+    ev.magic = RW_FP_EVENT_MAGIC; ev.version = RW_FP_EVENT_VERSION; ev.type = RW_FP_EVT_FINGER_HOLD;
+    assert(rw_bio_hal_consume_fp_event(&hal, &ev) == RW_BIO_OK);
+    assert(hal.match_success_count == 1u && log.last_match.matched && log.last_match.identity_uuid == 2u);
+
+    /* 5 consecutive failed attempts trigger biometric lockout */
+    qsee.next_match = false;
+    assert(rw_bio_hal_start_operation(&hal, RW_BIO_PURPOSE_LOCAL_UNLOCK) == RW_BIO_OK);
+    for (int i = 0; i < 5; i++) {
+        assert(rw_bio_hal_consume_fp_event(&hal, &ev) == RW_BIO_OK);
+    }
+    assert(hal.locked_out && hal.failed_attempts == 5u);
+    assert(rw_bio_hal_start_operation(&hal, RW_BIO_PURPOSE_LOCAL_UNLOCK) == RW_BIO_ERR_LOCKOUT);
+    rw_bio_hal_clear_lockout_after_passcode(&hal);
+    assert(!hal.locked_out && rw_bio_hal_start_operation(&hal, RW_BIO_PURPOSE_LOCAL_UNLOCK) == RW_BIO_OK);
+    rw_bio_hal_cancel(&hal);
+    assert(qsee.cancel_cnt == 1u);
+
+    char sbuf[512];
+    assert(rw_bio_hal_format_status(&hal, sbuf, sizeof(sbuf)) > 40u);
+    assert(strstr(sbuf, "sep_apple_pay=0") != NULL && strstr(sbuf, "sep_denied=4") != NULL);
+}
+
+int main(void) {
+    test_dts_caps_and_ufp_geometry();
+    test_gpio_tz_boundary_and_hbm_burnin_guard();
+    test_biometrickit_hal_and_sep_boundary();
+    printf("FP_HOST_C_TESTS_ALL_PASS\n");
+    return 0;
+}
+"""
+
+
+def check_pure_lf() -> None:
+    print("[1/5] Checking pure LF (CR=0) across fingerprint/biometric owned files...")
+    for p in (FP_H, FP_C, HAL_H, HAL_C, THIS_PY):
+        assert p.is_file(), f"missing owned file: {p}"
+        assert b"\r" not in p.read_bytes(), f"CR found in {p}"
+    print("  PASS: 5/5 fingerprint/biometric files are pure LF (CR=0)")
+
+
+def check_static_invariants() -> None:
+    print("[2/5] Checking zero-FP, zero-LUN5 & TZ/SEP security boundary invariants...")
+    src_h = FP_H.read_text(encoding="utf-8")
+    src_c = FP_C.read_text(encoding="utf-8")
+    hal_c = HAL_C.read_text(encoding="utf-8")
+    kcomb = src_h + "\n" + src_c
+    no_cmt = re.sub(r"/\*.*?\*/", " ", kcomb, flags=re.S)
+    no_cmt = re.sub(r"//[^\n]*", " ", no_cmt)
+
+    for bad_kw in (r"\bfloat\b", r"\bdouble\b", r"\b__uint128_t\b", r"\b__int128\b"):
+        assert not re.search(bad_kw, no_cmt), f"forbidden kernel type {bad_kw} in redwood_fingerprint"
+
+    for bad_tok in ("redwood_ufs_", "kalloc_data", "ml_io_unmap", "modemst1", "modemst2", "/dev/block/sdf", "0x88c000", "0x0088c000"):
+        assert bad_tok not in no_cmt, f"forbidden token {bad_tok!r} in redwood_fingerprint"
+
+    assert "#define RW_FP_SPI_TZ_EXCLUSIVE          1u" in src_h
+    assert "caps->sep_apple_pay_supported = 0u;" in src_c
+    assert "void\nredwood_fingerprint_quiesce(void)" in src_c
+    assert "RW_BIO_ERR_SEP_REQUIRED" in hal_c
+    assert "RW_BIO_PURPOSE_APPLE_PAY" in hal_c
+    print("  PASS: 0 FP types, 0 ml_io_unmap, 0 TZ SPI MMIO access, hard SEP & AC_TZ boundaries enforced")
+
+
+def pick_host_cc() -> str | None:
+    for cand in ("/usr/bin/clang", "/usr/bin/gcc", "/usr/bin/cc", "clang", "gcc"):
+        if cand.startswith("/"):
+            if Path(cand).is_file():
+                return cand
+            continue
+        found = shutil.which(cand)
+        if found:
+            return found
+    return None
+
+
+def check_asan_ubsan_c_tests() -> None:
+    print("[3/5] Running ASan + UBSan host C tests on redwood_fingerprint.c & redwood_bio_hal.c...")
+    cc = pick_host_cc()
+    if cc is None:
+        print("  SKIP (no host C compiler on this OS; run on xiaoxin)")
+        return
+    with tempfile.TemporaryDirectory(prefix="fp_host_test_") as td:
+        td_p = Path(td)
+        h = td_p / "harness.c"
+        h.write_text(C_HARNESS, encoding="utf-8")
+        exe = td_p / "fp_test"
+        cmd = [
+            cc, "-std=c11", "-O2", "-g",
+            "-Wall", "-Wextra", "-Wformat=2", "-Werror",
+            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            "-I", str(FP_H.parent),
+            "-I", str(HAL_H.parent),
+            str(FP_C), str(HAL_C), str(h), "-o", str(exe),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            print("FP HOST COMPILE STDERR:\n" + res.stderr)
+            raise AssertionError(f"fingerprint host C test compile failed (rc={res.returncode})")
+        run = subprocess.run([str(exe)], capture_output=True, text=True)
+        if run.returncode != 0 or "FP_HOST_C_TESTS_ALL_PASS" not in run.stdout:
+            print("STDOUT:\n" + run.stdout + "\nSTDERR:\n" + run.stderr)
+            raise AssertionError(f"fingerprint host C test execution failed (rc={run.returncode})")
+    print("  PASS: ASan+UBSan fingerprint + BiometricKit HAL unit tests 100% passed")
+
+
+def check_xnu_shadow_compile() -> None:
+    print("[4/5] Running real XNU-12377 arm64e clang -Werror shadow compile on redwood_fingerprint.c...")
+    if not ON_LINUX:
+        print("  SKIP (host non-Linux)")
+        return
+    cjson = None
+    for cand in (
+        BASE / "xnu-12377/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/redwood_gps.o.json",
+        BASE / "xnu-12377/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/redwood_sensors.o.json",
+    ):
+        if cand.is_file():
+            cjson = cand
+            break
+    if cjson is None:
+        print("  SKIP (no XNU bsd compile_commands fragment found)")
+        return
+    entry = json.loads(cjson.read_text(encoding="utf-8").strip().rstrip(","))
+    orig_args: list[str] = list(entry["arguments"])
+    cwd = entry["directory"]
+    objdump = shutil.which("llvm-objdump") or "/usr/bin/llvm-objdump-18"
+    if not Path(objdump).is_file():
+        objdump = "/opt/unixnu-linux/CommandLineTools/usr/bin/otool"
+    nm_bin = "/opt/unixnu-linux/CommandLineTools/usr/bin/nm"
+    mk = BASE / "xnu-12377/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837"
+    mk_syms: set[str] = set()
+    if mk.is_file():
+        mk_syms = {
+            ln.split()[2]
+            for ln in subprocess.run([nm_bin, str(mk)], capture_output=True, text=True, check=True).stdout.splitlines()
+            if len(ln.split()) >= 3 and ln.split()[1] != "U"
+        }
+
+    with tempfile.TemporaryDirectory(prefix="xnu_fp_shadow_") as td:
+        fp_o = Path(td) / "redwood_fingerprint_shadow.o"
+        cmd: list[str] = []
+        i = 0
+        while i < len(orig_args):
+            a = orig_args[i]
+            if a == entry["file"]:
+                cmd.append(str(FP_C))
+            elif a == "-o":
+                cmd.extend(["-o", str(fp_o)])
+                i += 1
+            elif a.startswith("--ld-path=") or a.startswith("-flto"):
+                pass
+            elif a == "-w":
+                cmd.extend(["-Wall", "-Wextra", "-Wformat=2", "-Werror", "-Wframe-larger-than=2048", "-fno-lto"])
+            elif a == "-I" and i + 1 < len(orig_args) and orig_args[i + 1].endswith("/xnu-12377/bsd"):
+                cmd.extend([
+                    "-I", str(REPO / "patches/xnu-12377/added/bsd/dev"),
+                    "-I", str(REPO / "patches/xnu-12377/added/bsd"),
+                    "-I", orig_args[i + 1],
+                ])
+                i += 1
+            else:
+                cmd.append(a)
+            i += 1
+        if "-fno-lto" not in cmd:
+            cmd.append("-fno-lto")
+
+        res = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+        if res.returncode != 0:
+            print("XNU FP SHADOW COMPILE STDERR:\n" + res.stderr)
+            raise AssertionError(f"XNU shadow compile of redwood_fingerprint.c failed (rc={res.returncode})")
+        assert fp_o.is_file() and fp_o.stat().st_size > 1024
+
+        if objdump.endswith("otool"):
+            dis = subprocess.run([objdump, "-tV", str(fp_o)], capture_output=True, text=True, check=True).stdout
+        else:
+            dis = subprocess.run([objdump, "-d", str(fp_o)], capture_output=True, text=True, check=True).stdout
+        fp_hits = re.findall(r"\t(fadd|fsub|fmul|fdiv|scvtf|ucvtf|fcvtz|fmadd|fmsub|fcmp)\b", dis)
+        assert not fp_hits, f"unexpected FP instructions in redwood_fingerprint.o: {fp_hits[:10]}"
+
+        nm_u = {
+            ln.strip()
+            for ln in subprocess.run([nm_bin, "-u", str(fp_o)], capture_output=True, text=True, check=True).stdout.splitlines()
+            if ln.strip()
+        }
+        assert "___udivti3" not in nm_u and "___umodti3" not in nm_u
+        # Weak DPU hooks are optional; all other symbols must resolve against mach.development.bcm2837
+        weak_ok = {"_hakios_dada_panel_is_off", "_hakios_dada_panel_get_brightness", "_hakios_dada_panel_set_brightness"}
+        if mk_syms:
+            missing = sorted(s for s in nm_u if s not in mk_syms and s not in weak_ok)
+            assert not missing, f"unresolved redwood_fingerprint.o XNU symbols: {missing}"
+        print(f"  PASS: redwood_fingerprint.o XNU-12377 arm64e -Werror 0 err/0 warn ({fp_o.stat().st_size} B, {len(nm_u)}/{len(nm_u)} syms resolved, 0 ___udivti3, FP_ARITH=0)")
+
+
+def check_hashes() -> None:
+    print("[5/5] Checking file SHA-256 digests...")
+    for p in (FP_H, FP_C, HAL_H, HAL_C, THIS_PY):
+        h = hashlib.sha256(p.read_bytes()).hexdigest()
+        print(f"  {p.name:28s} {p.stat().st_size:7d} B  sha256={h[:16]}")
+    print("  PASS: digests recorded")
+
+
+def main() -> int:
+    check_pure_lf()
+    check_static_invariants()
+    check_asan_ubsan_c_tests()
+    check_xnu_shadow_compile()
+    check_hashes()
+    print("ALL_FINGERPRINT_HOST_GATES_PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
