@@ -197,7 +197,7 @@ file "$BIN_OUT/cam3ad" | grep -q "64-bit arm64 executable"
 ! strings "$BIN_OUT/cam3ad" | grep -qi "annibale"
 echo "  [2/9] cam3ad (10-TU arm64) OK ($(stat -c%s "$BIN_OUT/cam3ad") B)"
 
-# 2.3 9-TU arm64e libredwood-torch26.dylib (N3b + 4K60/240fps/EIS + 4-cam/UDC/Flash/Night/Portrait/LivePhoto + M3 ZSL/Zoom/DNG/Panorama)
+# 2.3 9-TU arm64e libredwood-torch26.dylib (N4+V3+M3: 2PD-PDAF Search 2.0/SHDR/11-tier NR + 10-bit P010 HDR10/HLG/Time-Lapse/Action EIS/A-V PTS + ZSL/Zoom/DNG/Panorama)
 printf 'int FigCapturePreloadShaders(void) {{ return 0; }}\n' > "$PACK/cmcapture_stub.c"
 xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=17.0 -dynamiclib \
   -install_name /System/Library/PrivateFrameworks/CMCapture.framework/CMCapture \
@@ -205,7 +205,7 @@ xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=17.0 -dynamic
 xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=17.0 \
   -Os -fblocks -dynamiclib -Wall -Wextra -Werror \
   -install_name /redwood/lib/libredwood-torch26.dylib \
-  -I"$SYS_INC" -I"$USR" -I"$VK_INC" \
+  -I"$SYS_INC" -I"$DEV_INC" -I"$USR" -I"$VK_INC" \
   -framework CoreFoundation -framework CoreMedia -framework CoreVideo \
   -framework IOSurface -framework Metal -framework VideoToolbox \
   -lobjc -lz -lm -lMobileGestalt \
@@ -235,11 +235,20 @@ for sym in \
   _isp_apply_night_enhance_nv12 \
   _isp_apply_portrait_bokeh_nv12 \
   _spg4_effective_noise_iso \
-  _cam_dng_validate_buffer; do
+  _cam_dng_validate_buffer \
+  _isp_render_p010 \
+  _isp_downscale_p010_slice \
+  _isp_timelapse_init \
+  _isp_timelapse_step \
+  _isp_action_eis_update \
+  _isp_av_sync_step \
+  _isp_spectra_render_still_hdr_nv12 \
+  _pdaf_compute_step_dac \
+  _pdaf_needs_glitch_confirm; do
   echo "$TORCH_SYMS" | grep -q "$sym" || {{ echo "MISSING SYM in torch26: $sym" >&2; exit 1; }}
 done
 ! strings "$BIN_OUT/libredwood-torch26.dylib" | grep -qi "annibale"
-echo "  [3/12] libredwood-torch26.dylib (9-TU arm64e M3) OK ($(stat -c%s "$BIN_OUT/libredwood-torch26.dylib") B)"
+echo "  [3/12] libredwood-torch26.dylib (9-TU arm64e M3+V3+N4) OK ($(stat -c%s "$BIN_OUT/libredwood-torch26.dylib") B)"
 
 # 2.4 4-TU arm64e iris_enc_test (Iris HFR L5.2)
 xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=17.0 \
@@ -842,17 +851,16 @@ def main(argv: list[str] | None = None) -> int:
     git_rev = subprocess.check_output(["git", "-C", str(REPO), "rev-parse", "HEAD"], text=True).strip()
     git_branch = subprocess.check_output(["git", "-C", str(REPO), "rev-parse", "--abbrev-ref", "HEAD"], text=True).strip()
     manifest = {
-        "trial": "t155-full-platform",
+        "trial": out_dir.name,
         "purpose": (
-            "Ultimate Full-Platform NX789J iOS 26.6.2 image: "
-            "t155 N3b Native Stock Qualcomm Camera (36b7953 + 49257ac: ltm_v=1 + effective-ISO ANR/ASF + "
-            "AF_SETTLE + 4x anchor + full EXIF + P0#1 shared CAMCC) + Video/Slo-Mo (f02cfd5: 4K60+2PD, "
-            "1080p240/720p240, Movie OIS, Video EIS, Iris L5.2, 300s Torch) + Multi-Cam/Modes (bc0023f: "
-            "4-camera Main/UW/Macro/UDC dehaze, Dual Flash Strobe, Night/Portrait/LivePhoto) + "
-            "BT/Audio (d10d2af: 2060B BT + stereo/Q15 AEC/5-way/M7 earpiece + 50ms A/V sync) + "
-            "USB-DRD/xHCI/NFC (542e340: default DEVICE protecting COM6/COM7 + dual NFC SN300/ST21NFC) + "
-            "Bio/GNSS (382d4e2: QMI LOC + XTRA + zero-LUN5 gnssd + Goodix UFP Phase F1 default OFF) + "
-            "Sysopt Wave-1/2/3 + GPU gpu3 PAC00."
+            "Ultimate Full-Platform NX789J iOS 26.6.2 image (v6-cam): "
+            "Camera Phase N4 (7aae1fe: OV50E40 2PD-PDAF Search 2.0/CAF/anti-glitch, closed-loop DW9784 0xD013, "
+            "2-Exp SHDR & zero-halo Bayer 2x2 Quad HDR, 11-tier Chromatix ANR142/TF241/ASF352) + "
+            "Phase V3 (c78311e: 10-bit P010 HDR10/HLG/PQ + Iris Main10, Adaptive Time-Lapse, Action Mode SSC Gyro + RS EIS, "
+            "4K30/60 <=2ms A/V PTS lock + +-100ppm Audio PI PLL) + "
+            "Phase M3 (ZSL/Burst/Seamless Zoom/DNG 1.4/Panorama) + "
+            "P1 Wave-2 (BT 10ms de-pop, 5-band Q30 EQ/DRC, 5-way route, AEC, USB-PD/NFC, 6D GNSS EKF, UFP F2) + "
+            "BB M3 (Dual-SIM + GNSS + #332 smoke_pdp_owned cleanup) + Files v3 + Sysopt Wave-1/2/3 + GPU gpu4 PAC00."
         ),
         "git_branch": git_branch,
         "git_commit": git_rev,
