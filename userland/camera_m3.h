@@ -1,0 +1,323 @@
+/*
+ * NX789J (SM8750 / RedMagic 10 Pro) iOS 26.6.2 Camera Phase M3 — Stock Multi-Cam & Pro Photo Modules:
+ *   1. ZSL (Zero-Shutter-Lag) 8-frame NV12 + metadata ring buffer & Burst capture selector
+ *      (scored by AF sharpness + AF/AE settle + gyro angular stability + shutter recency).
+ *   2. Seamless Multi-Lens Zoom Handoff Controller (0.5x UW <-> 1x Main <-> 2x ISZ <-> 10x)
+ *      with asymmetric hysteresis, dwell guard, dark-scene guard, and smooth AE/AWB/DRC transfer.
+ *   3. DNG 1.4 / ProRAW standard encapsulation (MIPI RAW10 -> 16-bit linear CFA + OV50E40/OV50D40/
+ *      OV16A1Q/OV02F10 Black/White/CCM/AsShotNeutral/NoiseProfile/EXIF tags + structural validator).
+ *   4. Gyro-guided Panorama strip capture & feather-blended NV12 stitcher state machine
+ *      (with hardware IMU / visual 1D-projection optical-flow angular fallback).
+ *
+ * Pure C11, zero Apple/CF/Foundation dependencies: compiles identically into arm64e iOS
+ * libredwood-torch26.dylib and Linux x86_64 host ASan+LSan+UBSan test suites.
+ */
+#ifndef CAMERA_M3_H
+#define CAMERA_M3_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "redwood_camera.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ============================================================================
+ * 1. Hybrid Gyro / Visual Optical-Flow Angular Rate Estimator
+ * ============================================================================ */
+
+#define CAM_GYRO_DS_W                   64u
+#define CAM_GYRO_DS_H                   48u
+
+struct cam_gyro_sample {
+	uint64_t ts_ns;         /* monotonic timestamp in nanoseconds */
+	float    wx_rad_s;      /* pitch rate (rad/s) */
+	float    wy_rad_s;      /* yaw / horizontal pan rate (rad/s) */
+	float    wz_rad_s;      /* roll rate (rad/s) */
+	bool     from_imu;      /* true = hardware IMU, false = visual optical-flow fallback */
+};
+
+struct cam_gyro_tracker {
+	bool     has_prev_luma;
+	uint64_t prev_ts_ns;
+	uint8_t  prev_luma[CAM_GYRO_DS_W * CAM_GYRO_DS_H];
+	uint64_t last_imu_ns;
+	struct cam_gyro_sample latest;
+};
+
+void cam_gyro_tracker_init(struct cam_gyro_tracker *gt);
+void cam_gyro_tracker_feed_imu(struct cam_gyro_tracker *gt, uint64_t ts_ns,
+    float wx_rad_s, float wy_rad_s, float wz_rad_s);
+/* Estimate angular rate (rad/s) from NV12 Y plane if no fresh IMU sample arrived within 100 ms. */
+void cam_gyro_tracker_update_nv12(struct cam_gyro_tracker *gt, uint64_t ts_ns,
+    const uint8_t *y, size_t y_stride, uint32_t width, uint32_t height,
+    float hfov_deg, struct cam_gyro_sample *out);
+float cam_gyro_magnitude(const struct cam_gyro_sample *s);
+
+/* ============================================================================
+ * 2. ZSL (Zero-Shutter-Lag) 8-Frame NV12 Ring Buffer & Burst Capture
+ * ============================================================================ */
+
+#define CAM_ZSL_RING_CAP                8u
+#define CAM_ZSL_DEFAULT_MAX_AGE_NS      500000000ULL /* 500 ms recency window */
+
+struct cam_zsl_meta {
+	uint64_t sequence;
+	uint64_t pts_ns;
+	uint32_t sensor;
+	uint32_t width;
+	uint32_t height;
+	bool     video_range;
+	uint64_t exposure_ns;
+	float    analog_gain;
+	float    digital_gain;
+	float    lux_index;
+	float    cct;
+	float    wb[3];
+	float    zoom;
+	float    af_sharpness;
+	uint32_t af_pos;
+	bool     af_settled;
+	bool     ae_settled;
+	float    gyro_mag_rad_s;
+	bool     flash_on;
+};
+
+struct cam_zsl_slot {
+	bool                valid;
+	struct cam_zsl_meta meta;
+	uint8_t            *y;
+	size_t              y_cap;
+	uint8_t            *uv;
+	size_t              uv_cap;
+};
+
+struct cam_zsl_ring {
+	struct cam_zsl_slot slots[CAM_ZSL_RING_CAP];
+	uint32_t            head;              /* next slot index to write */
+	uint32_t            count;             /* number of valid slots (0..8) */
+	uint64_t            total_pushed;
+	uint64_t            last_burst_seq;    /* deduplication watermark for burst capture */
+	uint32_t            picks_zsl;
+	uint32_t            bursts_exported;
+};
+
+void cam_zsl_ring_init(struct cam_zsl_ring *ring);
+void cam_zsl_ring_reset(struct cam_zsl_ring *ring);
+void cam_zsl_ring_destroy(struct cam_zsl_ring *ring);
+
+bool cam_zsl_ring_push(struct cam_zsl_ring *ring, const struct cam_zsl_meta *meta,
+    const uint8_t *y, size_t y_stride, const uint8_t *uv, size_t uv_stride);
+
+/* Deterministic per-frame quality score (higher = sharper, steadier, fresher). */
+float cam_zsl_score_slot(const struct cam_zsl_meta *m, uint64_t shutter_ts_ns, float max_sharpness);
+
+/* Select the single best ZSL slot index [0..CAM_ZSL_RING_CAP-1], or -1 if empty. */
+int cam_zsl_ring_pick_best(struct cam_zsl_ring *ring, uint64_t shutter_ts_ns,
+    uint64_t max_age_ns, float *score_out);
+
+/*
+ * Extract up to max_out (1..CAM_ZSL_RING_CAP) unique burst frame slot indices.
+ *   - Skips frames with sequence <= last_burst_seq when deduplicate == true.
+ *   - When sort_by_score == false, orders chronologically (oldest -> newest);
+ *     when sort_by_score == true, orders best quality first.
+ * Returns number of slot indices written into out_indices.
+ */
+uint32_t cam_zsl_ring_extract_burst(struct cam_zsl_ring *ring, uint64_t shutter_ts_ns,
+    uint32_t max_out, bool sort_by_score, bool deduplicate,
+    int out_indices[CAM_ZSL_RING_CAP], float out_scores[CAM_ZSL_RING_CAP]);
+
+/* ============================================================================
+ * 3. Seamless Multi-Lens Zoom Controller (0.5x UW <-> 1x Main <-> 2x ISZ <-> 10x)
+ * ============================================================================ */
+
+#define CAM_ZOOM_MIN                    0.50f
+#define CAM_ZOOM_MAX                    10.00f
+#define CAM_ZOOM_UW_BASE                0.50f
+#define CAM_ZOOM_WIDE_BASE              1.00f
+#define CAM_ZOOM_UW_TO_WIDE_THR         1.00f
+#define CAM_ZOOM_WIDE_TO_UW_THR         0.94f   /* 6% asymmetric hysteresis deadband */
+#define CAM_ZOOM_WIDE_TO_UW_DARK_THR    0.65f   /* preserve f/1.88 Main in very dark scenes */
+#define CAM_ZOOM_ISZ_ON_THR             1.98f
+#define CAM_ZOOM_ISZ_OFF_THR            1.90f
+#define CAM_ZOOM_MIN_DWELL_MS           180u
+#define CAM_ZOOM_TRANSITION_FRAMES      8u
+
+/* Calibrated NX789J optical sensitivity ratio: OV50E40 (f/1.88, 2.0um) / OV50D40 (f/2.20, 1.224um) */
+#define CAM_ZOOM_UW_TO_WIDE_EV_RATIO    0.52f
+#define CAM_ZOOM_WIDE_TO_UW_EV_RATIO    (1.0f / CAM_ZOOM_UW_TO_WIDE_EV_RATIO)
+
+struct cam_zoom_decision {
+	uint32_t active_sensor;          /* 3 = Rear Ultra-Wide (OV50D40), 1 = Rear Wide (OV50E40) */
+	bool     sensor_switched;        /* true on the exact tick a physical lens handoff occurred */
+	bool     isz_active;             /* true when 2x ISZ optical-crop band (1.98x..2.55x) is active */
+	float    requested_zoom;         /* clamped user zoom [0.50..10.00] */
+	float    sensor_sub_zoom;        /* crop zoom applied inside active_sensor (>= 1.00) */
+	bool     in_transition;          /* true while AE/AWB cross-lens smoothing ramp is active */
+	float    transition_alpha;       /* 0.0 -> 1.0 smoothstep progress across handoff */
+	float    smooth_ev_scale;        /* exposure multiplier to match perceived brightness on handoff */
+	float    smooth_wb[3];           /* smoothly blended AWB gains across handoff */
+	float    smooth_drc;             /* smoothly blended ADRC gain across handoff */
+};
+
+struct cam_zoom_ctrl {
+	uint32_t active_sensor;          /* 1 (Wide) or 3 (UW) */
+	bool     isz_active;
+	uint64_t last_switch_ms;
+	bool     has_switched;
+	/* Smooth cross-sensor AE/AWB/DRC handoff ramp */
+	uint32_t trans_step;
+	uint32_t trans_total;
+	float    start_ev_scale;
+	float    start_wb[3];
+	float    start_drc;
+	/* Telemetry */
+	uint32_t switch_count;
+	uint32_t hysteresis_blocked;
+};
+
+void cam_zoom_ctrl_init(struct cam_zoom_ctrl *zc, uint32_t initial_sensor);
+void cam_zoom_ctrl_step(struct cam_zoom_ctrl *zc, float requested_zoom, uint64_t now_ms,
+    float cur_lux, const float cur_wb[3], float cur_drc, struct cam_zoom_decision *out);
+
+/* ============================================================================
+ * 4. DNG 1.4 / ProRAW Standard Encapsulation
+ * ============================================================================ */
+
+struct cam_dng_params {
+	const struct redwood_camera_frame *frame;
+	const uint8_t                     *raw10;
+	size_t                             raw10_bytes;
+	float                              wb[3];              /* AWB gains [R, G=1, B] */
+	float                              ccm[3][3];          /* camera RGB -> linear sRGB */
+	bool                               has_ccm;
+	float                              baseline_ev;        /* ExposureBias EV (0.0 default) */
+	int32_t                            exif_orientation;   /* TIFF 1..8 (6 = portrait) */
+	char                               datetime[20];       /* "YYYY:MM:DD HH:MM:SS" (optional) */
+};
+
+struct cam_dng_verify_info {
+	uint32_t width;
+	uint32_t height;
+	uint32_t bits_per_sample;
+	uint32_t photometric;
+	uint32_t white_level;
+	uint32_t black_level[4];
+	uint8_t  dng_version[4];
+	uint8_t  cfa_pattern[4];
+	uint32_t ifd0_tag_count;
+	uint32_t exif_tag_count;
+	uint32_t strip_offset;
+	uint32_t strip_bytes;
+	double   as_shot_neutral[3];
+	double   exposure_sec;
+	double   fnumber;
+	double   focal_mm;
+	uint32_t iso;
+	uint32_t focal_35mm;
+	bool     has_color_matrix1;
+	bool     has_color_matrix2;
+	bool     has_noise_profile;
+};
+
+/*
+ * Unpack MIPI RAW10 -> 16-bit linear CFA and serialize a complete DNG 1.4 buffer.
+ * Caller owns *out_buf (free() when done). Returns true on success.
+ */
+bool cam_dng_encode_raw10(const struct cam_dng_params *p, uint8_t **out_buf, size_t *out_size);
+bool cam_dng_write_file(const struct cam_dng_params *p, const char *path, size_t *bytes_written_out);
+
+/* Strict TIFF 6.0 + DNG 1.4 binary structural & ascending-tag-order validator (host-tested). */
+bool cam_dng_validate_buffer(const uint8_t *buf, size_t len, struct cam_dng_verify_info *info_out);
+
+/* ============================================================================
+ * 5. Gyro-Guided Panorama Strip Capture & Feather-Blended NV12 Stitcher
+ * ============================================================================ */
+
+enum cam_pano_state {
+	CAM_PANO_IDLE      = 0,
+	CAM_PANO_ARMED     = 1,
+	CAM_PANO_CAPTURING = 2,
+	CAM_PANO_FINISHING = 3,
+	CAM_PANO_DONE      = 4,
+	CAM_PANO_ABORTED   = 5,
+};
+
+#define CAM_PANO_GUIDE_OK               0u
+#define CAM_PANO_GUIDE_TOO_FAST         (1u << 0) /* |pan rate| > 38 deg/s */
+#define CAM_PANO_GUIDE_TILT_UP          (1u << 1) /* pitch drifted above +4 deg */
+#define CAM_PANO_GUIDE_TILT_DOWN        (1u << 2) /* pitch drifted below -4 deg */
+#define CAM_PANO_GUIDE_REVERSE          (1u << 3) /* user panned backwards against locked direction */
+#define CAM_PANO_GUIDE_MAX_REACHED      (1u << 4) /* hit 240 deg or canvas width ceiling */
+
+#define CAM_PANO_MAX_CANVAS_W           8192u
+#define CAM_PANO_FEATHER_PX             16u
+#define CAM_PANO_MIN_STRIP_PX           8u
+#define CAM_PANO_MAX_STRIP_PX           96u
+
+struct cam_pano_step_out {
+	enum cam_pano_state state;
+	uint32_t            guide_flags;
+	int                 direction;        /* 0 undecided, +1 L->R, -1 R->L */
+	bool                strip_appended;
+	uint32_t            strip_width_px;
+	uint32_t            canvas_used_w;
+	float               total_pan_deg;
+	float               pitch_drift_deg;
+	float               pan_rate_deg_s;
+};
+
+struct cam_pano_ctx {
+	enum cam_pano_state state;
+	uint32_t            frame_w;
+	uint32_t            frame_h;
+	uint32_t            max_canvas_w;
+	uint32_t            canvas_h;         /* even <= frame_h (cropped slightly for vertical pitch margin) */
+	uint32_t            v_margin_px;      /* vertical headroom for pitch compensation */
+	float               focal_px;         /* horizontal focal length in pixels */
+	float               max_pan_deg;
+	int                 direction;        /* 0 undecided, +1 L->R, -1 R->L */
+	float               accum_pan_rad;    /* signed cumulative pan angle */
+	float               pending_dx_px;    /* fractional sub-strip displacement accumulator */
+	float               pitch_rad;        /* integrated vertical pitch drift */
+	float               max_abs_pitch_deg;
+	float               peak_rate_deg_s;
+	uint64_t            last_ts_ns;
+	bool                has_ts;
+	uint32_t            used_w;           /* pixels populated in canvas (0..max_canvas_w) */
+	uint32_t            strips_stitched;
+	uint32_t            reverse_dropped;
+	uint32_t            fast_warnings;
+	/* Allocated NV12 panorama canvas (row stride == max_canvas_w for both Y and UV) */
+	uint8_t            *canvas_y;
+	uint8_t            *canvas_uv;
+};
+
+void cam_pano_init(struct cam_pano_ctx *ctx);
+void cam_pano_destroy(struct cam_pano_ctx *ctx);
+
+bool cam_pano_start(struct cam_pano_ctx *ctx, uint32_t frame_w, uint32_t frame_h,
+    float hfov_deg, uint32_t max_canvas_w, float max_pan_deg);
+
+bool cam_pano_feed_frame(struct cam_pano_ctx *ctx, uint64_t ts_ns,
+    const struct cam_gyro_sample *gyro,
+    const uint8_t *y, size_t y_stride, const uint8_t *uv, size_t uv_stride,
+    struct cam_pano_step_out *out);
+
+bool cam_pano_finish(struct cam_pano_ctx *ctx);
+void cam_pano_abort(struct cam_pano_ctx *ctx);
+
+/*
+ * Export tightly cropped NV12 panorama (ordered left-to-right regardless of pan direction).
+ * Caller owns *out_y and *out_uv (free() when done).
+ */
+bool cam_pano_export_nv12(const struct cam_pano_ctx *ctx,
+    uint8_t **out_y, uint8_t **out_uv, uint32_t *out_w, uint32_t *out_h);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* CAMERA_M3_H */

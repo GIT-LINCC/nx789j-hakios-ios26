@@ -1,0 +1,1636 @@
+/*
+ * NX789J (SM8750 / RedMagic 10 Pro) iOS 26.6.2 Camera Phase M3 implementation:
+ *   - Hybrid IMU / visual optical-flow gyro angular-rate tracker
+ *   - ZSL 8-frame NV12 + metadata ring buffer & Burst capture selector
+ *   - Seamless multi-lens zoom handoff controller (0.5x UW <-> 1x Main <-> 2x ISZ <-> 10x)
+ *   - Standard DNG 1.4 / ProRAW encoder & structural binary validator
+ *   - Gyro-guided Panorama strip capture & feather-blended NV12 stitcher
+ */
+#include "camera_m3.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+static inline float
+m3_clampf(float v, float lo, float hi)
+{
+	if (!isfinite(v)) return lo;
+	return v < lo ? lo : (v > hi ? hi : v);
+}
+
+static inline int32_t
+m3_clampi(int32_t v, int32_t lo, int32_t hi)
+{
+	return v < lo ? lo : (v > hi ? hi : v);
+}
+
+/* ============================================================================
+ * 1. Hybrid Gyro / Visual Optical-Flow Angular Rate Estimator
+ * ============================================================================ */
+
+void
+cam_gyro_tracker_init(struct cam_gyro_tracker *gt)
+{
+	if (gt == NULL) return;
+	memset(gt, 0, sizeof(*gt));
+}
+
+void
+cam_gyro_tracker_feed_imu(struct cam_gyro_tracker *gt, uint64_t ts_ns,
+    float wx_rad_s, float wy_rad_s, float wz_rad_s)
+{
+	if (gt == NULL) return;
+	gt->last_imu_ns = ts_ns;
+	gt->latest.ts_ns = ts_ns;
+	gt->latest.wx_rad_s = isfinite(wx_rad_s) ? wx_rad_s : 0.0f;
+	gt->latest.wy_rad_s = isfinite(wy_rad_s) ? wy_rad_s : 0.0f;
+	gt->latest.wz_rad_s = isfinite(wz_rad_s) ? wz_rad_s : 0.0f;
+	gt->latest.from_imu = true;
+}
+
+static float
+m3_match_1d_shift(const float *prev, const float *cur, uint32_t n, int max_shift)
+{
+	const int margin = max_shift + 2;
+	if ((int)n <= 2 * margin + 4) {
+		return 0.0f;
+	}
+	float sad[32];
+	int range = 2 * max_shift + 1;
+	if (range > 32) {
+		max_shift = 15;
+		range = 31;
+	}
+	int best_i = max_shift;
+	float best_s = 1e30f;
+	for (int s = -max_shift; s <= max_shift; s++) {
+		float acc = 0.0f;
+		int cnt = 0;
+		for (int x = margin; x < (int)n - margin; x++) {
+			acc += fabsf(cur[x + s] - prev[x]);
+			cnt++;
+		}
+		float v = cnt > 0 ? (acc / (float)cnt) : 1e30f;
+		sad[s + max_shift] = v;
+		if (v < best_s) {
+			best_s = v;
+			best_i = s + max_shift;
+		}
+	}
+	float shift = (float)(best_i - max_shift);
+	if (best_i > 0 && best_i + 1 < range) {
+		float a = sad[best_i - 1], b = sad[best_i], c = sad[best_i + 1];
+		float den = a - 2.0f * b + c;
+		if (den > 1e-4f) {
+			float frac = 0.5f * (a - c) / den;
+			shift += m3_clampf(frac, -0.5f, 0.5f);
+		}
+	}
+	return shift;
+}
+
+void
+cam_gyro_tracker_update_nv12(struct cam_gyro_tracker *gt, uint64_t ts_ns,
+    const uint8_t *y, size_t y_stride, uint32_t width, uint32_t height,
+    float hfov_deg, struct cam_gyro_sample *out)
+{
+	if (gt == NULL) return;
+	uint8_t cur_ds[CAM_GYRO_DS_W * CAM_GYRO_DS_H];
+	bool sampled = false;
+	if (y != NULL && width >= CAM_GYRO_DS_W && height >= CAM_GYRO_DS_H && y_stride >= width) {
+		/* Sample center 80% region to minimize lens distortion */
+		uint32_t x0 = width / 10u;
+		uint32_t y0 = height / 10u;
+		uint32_t rw = width - 2u * x0;
+		uint32_t rh = height - 2u * y0;
+		for (uint32_t r = 0u; r < CAM_GYRO_DS_H; r++) {
+			uint32_t sy = y0 + (uint32_t)(((uint64_t)r * rh + rh / 2u) / CAM_GYRO_DS_H);
+			if (sy >= height) sy = height - 1u;
+			const uint8_t *sr = y + (size_t)sy * y_stride;
+			uint8_t *dr = cur_ds + (size_t)r * CAM_GYRO_DS_W;
+			for (uint32_t c = 0u; c < CAM_GYRO_DS_W; c++) {
+				uint32_t sx = x0 + (uint32_t)(((uint64_t)c * rw + rw / 2u) / CAM_GYRO_DS_W);
+				if (sx >= width) sx = width - 1u;
+				dr[c] = sr[sx];
+			}
+		}
+		sampled = true;
+	}
+
+	/* Prefer real hardware IMU gyro whenever a fresh sample arrived within 100 ms */
+	if (gt->last_imu_ns != 0ULL && ts_ns >= gt->last_imu_ns &&
+	    (ts_ns - gt->last_imu_ns) <= 100000000ULL) {
+		if (sampled) {
+			memcpy(gt->prev_luma, cur_ds, sizeof(cur_ds));
+			gt->has_prev_luma = true;
+			gt->prev_ts_ns = ts_ns;
+		}
+		if (out != NULL) *out = gt->latest;
+		return;
+	}
+
+	struct cam_gyro_sample est;
+	memset(&est, 0, sizeof(est));
+	est.ts_ns = ts_ns;
+	est.from_imu = false;
+
+	if (sampled && gt->has_prev_luma && ts_ns > gt->prev_ts_ns) {
+		double dt_s = (double)(ts_ns - gt->prev_ts_ns) * 1e-9;
+		if (dt_s >= 0.002 && dt_s <= 0.25) {
+			float prev_px[CAM_GYRO_DS_W] = { 0 }, cur_px[CAM_GYRO_DS_W] = { 0 };
+			float prev_py[CAM_GYRO_DS_H] = { 0 }, cur_py[CAM_GYRO_DS_H] = { 0 };
+			for (uint32_t r = 0u; r < CAM_GYRO_DS_H; r++) {
+				for (uint32_t c = 0u; c < CAM_GYRO_DS_W; c++) {
+					float pv = (float)gt->prev_luma[r * CAM_GYRO_DS_W + c];
+					float cv = (float)cur_ds[r * CAM_GYRO_DS_W + c];
+					prev_px[c] += pv;
+					cur_px[c]  += cv;
+					prev_py[r] += pv;
+					cur_py[r]  += cv;
+				}
+			}
+			for (uint32_t c = 0u; c < CAM_GYRO_DS_W; c++) {
+				prev_px[c] /= (float)CAM_GYRO_DS_H;
+				cur_px[c]  /= (float)CAM_GYRO_DS_H;
+			}
+			for (uint32_t r = 0u; r < CAM_GYRO_DS_H; r++) {
+				prev_py[r] /= (float)CAM_GYRO_DS_W;
+				cur_py[r]  /= (float)CAM_GYRO_DS_W;
+			}
+			/* Feature moving left (-dx) corresponds to camera panning right (+wy) */
+			float dx_ds = m3_match_1d_shift(prev_px, cur_px, CAM_GYRO_DS_W, 10);
+			float dy_ds = m3_match_1d_shift(prev_py, cur_py, CAM_GYRO_DS_H, 8);
+			float hfov = m3_clampf(hfov_deg, 25.0f, 130.0f);
+			float half_rad = (float)(0.5 * (double)hfov * M_PI / 180.0);
+			float focal_full = (0.5f * (float)width) / tanf(half_rad);
+			float dx_full = dx_ds * ((float)(width * 8u / 10u) / (float)CAM_GYRO_DS_W);
+			float dy_full = dy_ds * ((float)(height * 8u / 10u) / (float)CAM_GYRO_DS_H);
+			est.wy_rad_s = (float)((-(double)dx_full / (double)focal_full) / dt_s);
+			est.wx_rad_s = (float)((-(double)dy_full / (double)focal_full) / dt_s);
+			est.wz_rad_s = 0.0f;
+		}
+	}
+
+	if (sampled) {
+		memcpy(gt->prev_luma, cur_ds, sizeof(cur_ds));
+		gt->has_prev_luma = true;
+		gt->prev_ts_ns = ts_ns;
+	}
+	gt->latest = est;
+	if (out != NULL) *out = est;
+}
+
+float
+cam_gyro_magnitude(const struct cam_gyro_sample *s)
+{
+	if (s == NULL) return 0.0f;
+	float m = sqrtf(s->wx_rad_s * s->wx_rad_s +
+	                s->wy_rad_s * s->wy_rad_s +
+	                s->wz_rad_s * s->wz_rad_s);
+	return isfinite(m) ? m : 0.0f;
+}
+
+/* ============================================================================
+ * 2. ZSL (Zero-Shutter-Lag) 8-Frame NV12 Ring Buffer & Burst Capture
+ * ============================================================================ */
+
+void
+cam_zsl_ring_init(struct cam_zsl_ring *ring)
+{
+	if (ring == NULL) return;
+	memset(ring, 0, sizeof(*ring));
+}
+
+void
+cam_zsl_ring_reset(struct cam_zsl_ring *ring)
+{
+	if (ring == NULL) return;
+	for (uint32_t i = 0u; i < CAM_ZSL_RING_CAP; i++) {
+		ring->slots[i].valid = false;
+		memset(&ring->slots[i].meta, 0, sizeof(ring->slots[i].meta));
+	}
+	ring->head = 0u;
+	ring->count = 0u;
+}
+
+void
+cam_zsl_ring_destroy(struct cam_zsl_ring *ring)
+{
+	if (ring == NULL) return;
+	for (uint32_t i = 0u; i < CAM_ZSL_RING_CAP; i++) {
+		free(ring->slots[i].y);
+		free(ring->slots[i].uv);
+		ring->slots[i].y = NULL;
+		ring->slots[i].uv = NULL;
+		ring->slots[i].y_cap = 0u;
+		ring->slots[i].uv_cap = 0u;
+		ring->slots[i].valid = false;
+	}
+	ring->head = 0u;
+	ring->count = 0u;
+}
+
+bool
+cam_zsl_ring_push(struct cam_zsl_ring *ring, const struct cam_zsl_meta *meta,
+    const uint8_t *y, size_t y_stride, const uint8_t *uv, size_t uv_stride)
+{
+	if (ring == NULL || meta == NULL || y == NULL || uv == NULL) {
+		return false;
+	}
+	if (meta->width < 2u || meta->height < 2u || (meta->width & 1u) != 0u || (meta->height & 1u) != 0u ||
+	    y_stride < meta->width || uv_stride < meta->width) {
+		return false;
+	}
+	size_t y_need = (size_t)meta->width * (size_t)meta->height;
+	size_t uv_need = (size_t)meta->width * (size_t)(meta->height / 2u);
+	struct cam_zsl_slot *sl = &ring->slots[ring->head];
+
+	if (sl->y_cap < y_need) {
+		uint8_t *ny = (uint8_t *)realloc(sl->y, y_need);
+		if (ny == NULL) return false;
+		sl->y = ny;
+		sl->y_cap = y_need;
+	}
+	if (sl->uv_cap < uv_need) {
+		uint8_t *nuv = (uint8_t *)realloc(sl->uv, uv_need);
+		if (nuv == NULL) return false;
+		sl->uv = nuv;
+		sl->uv_cap = uv_need;
+	}
+
+	for (uint32_t r = 0u; r < meta->height; r++) {
+		memcpy(sl->y + (size_t)r * meta->width, y + (size_t)r * y_stride, meta->width);
+	}
+	for (uint32_t r = 0u; r < meta->height / 2u; r++) {
+		memcpy(sl->uv + (size_t)r * meta->width, uv + (size_t)r * uv_stride, meta->width);
+	}
+	sl->meta = *meta;
+	sl->valid = true;
+
+	ring->head = (ring->head + 1u) % CAM_ZSL_RING_CAP;
+	if (ring->count < CAM_ZSL_RING_CAP) {
+		ring->count++;
+	}
+	ring->total_pushed++;
+	return true;
+}
+
+float
+cam_zsl_score_slot(const struct cam_zsl_meta *m, uint64_t shutter_ts_ns, float max_sharpness)
+{
+	if (m == NULL) return -1e9f;
+	float sharp_norm = 0.0f;
+	if (isfinite(m->af_sharpness) && m->af_sharpness > 0.0f) {
+		if (isfinite(max_sharpness) && max_sharpness > 1e-5f) {
+			sharp_norm = m3_clampf(m->af_sharpness / max_sharpness, 0.0f, 1.0f);
+		} else {
+			sharp_norm = 1.0f;
+		}
+	}
+	float score = 60.0f * sharp_norm;
+	score += m->af_settled ? 20.0f : -15.0f;
+	score += m->ae_settled ? 10.0f : -5.0f;
+
+	/* Strongly penalize angular hand-shake (> ~20 deg/s = 0.35 rad/s) */
+	float gyro = (isfinite(m->gyro_mag_rad_s) && m->gyro_mag_rad_s > 0.0f) ? m->gyro_mag_rad_s : 0.0f;
+	float shake_norm = m3_clampf(gyro / 0.35f, 0.0f, 2.0f);
+	score -= 45.0f * shake_norm;
+
+	/* Gentle recency preference breaks ties toward the shutter moment */
+	if (shutter_ts_ns > m->pts_ns) {
+		float age_s = (float)((double)(shutter_ts_ns - m->pts_ns) * 1e-9);
+		score -= 6.0f * m3_clampf(age_s, 0.0f, 2.0f);
+	}
+	return score;
+}
+
+int
+cam_zsl_ring_pick_best(struct cam_zsl_ring *ring, uint64_t shutter_ts_ns,
+    uint64_t max_age_ns, float *score_out)
+{
+	if (ring == NULL || ring->count == 0u) {
+		return -1;
+	}
+	if (max_age_ns == 0ULL) {
+		max_age_ns = CAM_ZSL_DEFAULT_MAX_AGE_NS;
+	}
+
+	bool eligible[CAM_ZSL_RING_CAP] = { false };
+	uint32_t n_elig = 0u;
+	float max_sharp = 0.0f;
+	for (uint32_t i = 0u; i < CAM_ZSL_RING_CAP; i++) {
+		if (!ring->slots[i].valid) continue;
+		const struct cam_zsl_meta *m = &ring->slots[i].meta;
+		bool fresh = (shutter_ts_ns == 0ULL || m->pts_ns >= shutter_ts_ns ||
+		    (shutter_ts_ns - m->pts_ns) <= max_age_ns);
+		if (fresh) {
+			eligible[i] = true;
+			n_elig++;
+			if (isfinite(m->af_sharpness) && m->af_sharpness > max_sharp) {
+				max_sharp = m->af_sharpness;
+			}
+		}
+	}
+	if (n_elig == 0u) {
+		/* Fallback: consider all valid slots if shutter arrived after a stall */
+		for (uint32_t i = 0u; i < CAM_ZSL_RING_CAP; i++) {
+			if (!ring->slots[i].valid) continue;
+			eligible[i] = true;
+			n_elig++;
+			if (isfinite(ring->slots[i].meta.af_sharpness) &&
+			    ring->slots[i].meta.af_sharpness > max_sharp) {
+				max_sharp = ring->slots[i].meta.af_sharpness;
+			}
+		}
+	}
+	if (n_elig == 0u) {
+		return -1;
+	}
+
+	int best_idx = -1;
+	float best_score = -1e30f;
+	uint64_t best_seq = 0ULL;
+	for (uint32_t i = 0u; i < CAM_ZSL_RING_CAP; i++) {
+		if (!eligible[i]) continue;
+		float sc = cam_zsl_score_slot(&ring->slots[i].meta, shutter_ts_ns, max_sharp);
+		uint64_t seq = ring->slots[i].meta.sequence;
+		if (best_idx < 0 || sc > best_score + 1e-4f ||
+		    (fabsf(sc - best_score) <= 1e-4f && seq > best_seq)) {
+			best_idx = (int)i;
+			best_score = sc;
+			best_seq = seq;
+		}
+	}
+	if (best_idx >= 0) {
+		ring->picks_zsl++;
+		if (score_out != NULL) *score_out = best_score;
+	}
+	return best_idx;
+}
+
+uint32_t
+cam_zsl_ring_extract_burst(struct cam_zsl_ring *ring, uint64_t shutter_ts_ns,
+    uint32_t max_out, bool sort_by_score, bool deduplicate,
+    int out_indices[CAM_ZSL_RING_CAP], float out_scores[CAM_ZSL_RING_CAP])
+{
+	if (ring == NULL || out_indices == NULL || max_out == 0u || ring->count == 0u) {
+		return 0u;
+	}
+	if (max_out > CAM_ZSL_RING_CAP) {
+		max_out = CAM_ZSL_RING_CAP;
+	}
+
+	float max_sharp = 0.0f;
+	for (uint32_t i = 0u; i < CAM_ZSL_RING_CAP; i++) {
+		if (!ring->slots[i].valid) continue;
+		if (deduplicate && ring->slots[i].meta.sequence <= ring->last_burst_seq) continue;
+		if (isfinite(ring->slots[i].meta.af_sharpness) &&
+		    ring->slots[i].meta.af_sharpness > max_sharp) {
+			max_sharp = ring->slots[i].meta.af_sharpness;
+		}
+	}
+
+	struct {
+		int      idx;
+		uint64_t seq;
+		float    score;
+	} cand[CAM_ZSL_RING_CAP];
+	uint32_t n = 0u;
+	for (uint32_t i = 0u; i < CAM_ZSL_RING_CAP; i++) {
+		if (!ring->slots[i].valid) continue;
+		if (deduplicate && ring->slots[i].meta.sequence <= ring->last_burst_seq) continue;
+		cand[n].idx = (int)i;
+		cand[n].seq = ring->slots[i].meta.sequence;
+		cand[n].score = cam_zsl_score_slot(&ring->slots[i].meta, shutter_ts_ns, max_sharp);
+		n++;
+	}
+	if (n == 0u) {
+		return 0u;
+	}
+
+	/* Sort either by descending quality score or ascending chronological sequence */
+	for (uint32_t a = 0u; a < n; a++) {
+		for (uint32_t b = a + 1u; b < n; b++) {
+			bool swap = false;
+			if (sort_by_score) {
+				if (cand[b].score > cand[a].score + 1e-4f ||
+				    (fabsf(cand[b].score - cand[a].score) <= 1e-4f && cand[b].seq > cand[a].seq)) {
+					swap = true;
+				}
+			} else {
+				if (cand[b].seq < cand[a].seq) {
+					swap = true;
+				}
+			}
+			if (swap) {
+				__typeof__(cand[0]) tmp = cand[a];
+				cand[a] = cand[b];
+				cand[b] = tmp;
+			}
+		}
+	}
+
+	uint32_t take = n < max_out ? n : max_out;
+	/* When chronological and n > max_out, take the newest `take` frames */
+	uint32_t start = (!sort_by_score && n > take) ? (n - take) : 0u;
+	uint64_t max_seq = ring->last_burst_seq;
+	for (uint32_t i = 0u; i < take; i++) {
+		out_indices[i] = cand[start + i].idx;
+		if (out_scores != NULL) {
+			out_scores[i] = cand[start + i].score;
+		}
+		if (cand[start + i].seq > max_seq) {
+			max_seq = cand[start + i].seq;
+		}
+	}
+	if (deduplicate) {
+		ring->last_burst_seq = max_seq;
+	}
+	ring->bursts_exported++;
+	return take;
+}
+
+/* ============================================================================
+ * 3. Seamless Multi-Lens Zoom Controller (0.5x UW <-> 1x Main <-> 2x ISZ <-> 10x)
+ * ============================================================================ */
+
+void
+cam_zoom_ctrl_init(struct cam_zoom_ctrl *zc, uint32_t initial_sensor)
+{
+	if (zc == NULL) return;
+	memset(zc, 0, sizeof(*zc));
+	zc->active_sensor = (initial_sensor == 3u) ? 3u : 1u;
+	zc->start_ev_scale = 1.0f;
+	zc->start_wb[0] = 1.0f;
+	zc->start_wb[1] = 1.0f;
+	zc->start_wb[2] = 1.0f;
+	zc->start_drc = 1.0f;
+}
+
+void
+cam_zoom_ctrl_step(struct cam_zoom_ctrl *zc, float requested_zoom, uint64_t now_ms,
+    float cur_lux, const float cur_wb[3], float cur_drc, struct cam_zoom_decision *out)
+{
+	if (zc == NULL || out == NULL) return;
+	memset(out, 0, sizeof(*out));
+
+	float z = m3_clampf(requested_zoom, CAM_ZOOM_MIN, CAM_ZOOM_MAX);
+	float wb_in[3] = {
+		(cur_wb != NULL && isfinite(cur_wb[0]) && cur_wb[0] > 0.25f) ? cur_wb[0] : 1.0f,
+		(cur_wb != NULL && isfinite(cur_wb[1]) && cur_wb[1] > 0.25f) ? cur_wb[1] : 1.0f,
+		(cur_wb != NULL && isfinite(cur_wb[2]) && cur_wb[2] > 0.25f) ? cur_wb[2] : 1.0f,
+	};
+	float drc_in = (isfinite(cur_drc) && cur_drc >= 1.0f && cur_drc <= 3.0f) ? cur_drc : 1.0f;
+	bool dark_scene = isfinite(cur_lux) && cur_lux >= 430.0f;
+	bool dwell_ok = !zc->has_switched || (now_ms >= zc->last_switch_ms &&
+	    (now_ms - zc->last_switch_ms) >= CAM_ZOOM_MIN_DWELL_MS);
+
+	uint32_t want_sensor = zc->active_sensor;
+	if (zc->active_sensor == 3u) {
+		/* Currently Ultra-Wide (0.5x..0.99x): hand off to Main at >= 1.00x */
+		if (z >= CAM_ZOOM_UW_TO_WIDE_THR) {
+			if (dwell_ok) {
+				want_sensor = 1u;
+			} else {
+				zc->hysteresis_blocked++;
+			}
+		}
+	} else {
+		/* Currently Main Wide (1.0x..10.0x): asymmetric hysteresis threshold */
+		float down_thr = dark_scene ? CAM_ZOOM_WIDE_TO_UW_DARK_THR : CAM_ZOOM_WIDE_TO_UW_THR;
+		if (z <= down_thr) {
+			if (dwell_ok) {
+				want_sensor = 3u;
+			} else {
+				zc->hysteresis_blocked++;
+			}
+		} else if (z < CAM_ZOOM_UW_TO_WIDE_THR) {
+			/* Inside hysteresis deadband (0.94..1.00 or dark 0.65..1.00): keep Main steady */
+			zc->hysteresis_blocked++;
+		}
+	}
+
+	bool switched = (want_sensor != zc->active_sensor);
+	if (switched) {
+		float ev_ratio = (want_sensor == 1u) ? CAM_ZOOM_UW_TO_WIDE_EV_RATIO : CAM_ZOOM_WIDE_TO_UW_EV_RATIO;
+		zc->active_sensor = want_sensor;
+		zc->last_switch_ms = now_ms;
+		zc->has_switched = true;
+		zc->switch_count++;
+		zc->trans_step = 0u;
+		zc->trans_total = CAM_ZOOM_TRANSITION_FRAMES;
+		zc->start_ev_scale = ev_ratio;
+		zc->start_wb[0] = wb_in[0];
+		zc->start_wb[1] = wb_in[1];
+		zc->start_wb[2] = wb_in[2];
+		zc->start_drc = drc_in;
+	}
+
+	/* 2x ISZ optical crop band hysteresis on Main sensor (1.98x on, 1.90x off, capped <= 2.55x) */
+	if (zc->active_sensor != 1u || z > 2.55f) {
+		zc->isz_active = false;
+	} else if (!zc->isz_active && z >= CAM_ZOOM_ISZ_ON_THR) {
+		zc->isz_active = true;
+	} else if (zc->isz_active && z <= CAM_ZOOM_ISZ_OFF_THR) {
+		zc->isz_active = false;
+	}
+
+	/* Smooth cubic-step AE/AWB/DRC ramp across lens handoff */
+	float alpha = 1.0f;
+	bool in_trans = false;
+	if (zc->trans_total > 0u && zc->trans_step < zc->trans_total) {
+		in_trans = true;
+		float t = (float)zc->trans_step / (float)zc->trans_total;
+		alpha = t * t * (3.0f - 2.0f * t);
+		zc->trans_step++;
+	}
+
+	out->active_sensor = zc->active_sensor;
+	out->sensor_switched = switched;
+	out->isz_active = zc->isz_active;
+	out->requested_zoom = z;
+	if (zc->active_sensor == 3u) {
+		out->sensor_sub_zoom = m3_clampf(z / CAM_ZOOM_UW_BASE, 1.0f, 4.0f);
+	} else {
+		out->sensor_sub_zoom = m3_clampf(z / CAM_ZOOM_WIDE_BASE, 1.0f, CAM_ZOOM_MAX);
+	}
+	out->in_transition = in_trans;
+	out->transition_alpha = alpha;
+	out->smooth_ev_scale = zc->start_ev_scale * (1.0f - alpha) + 1.0f * alpha;
+	out->smooth_wb[0] = zc->start_wb[0] * (1.0f - alpha) + wb_in[0] * alpha;
+	out->smooth_wb[1] = 1.0f;
+	out->smooth_wb[2] = zc->start_wb[2] * (1.0f - alpha) + wb_in[2] * alpha;
+	out->smooth_drc   = zc->start_drc   * (1.0f - alpha) + drc_in   * alpha;
+}
+
+/* ============================================================================
+ * 4. DNG 1.4 / ProRAW Standard Encapsulation & Structural Validator
+ * ============================================================================ */
+
+enum {
+	TIFF_BYTE      = 1,
+	TIFF_ASCII     = 2,
+	TIFF_SHORT     = 3,
+	TIFF_LONG      = 4,
+	TIFF_RATIONAL  = 5,
+	TIFF_SRATIONAL = 10,
+	TIFF_DOUBLE    = 12,
+};
+
+struct dng_buf {
+	uint8_t *data;
+	size_t   len;
+	size_t   cap;
+	bool     oom;
+};
+
+static bool
+dng_reserve(struct dng_buf *b, size_t need)
+{
+	if (b->oom) return false;
+	if (need <= b->cap) return true;
+	size_t ncap = b->cap ? b->cap : 4096u;
+	while (ncap < need) {
+		if (ncap > (SIZE_MAX >> 1)) {
+			b->oom = true;
+			return false;
+		}
+		ncap <<= 1;
+	}
+	uint8_t *p = (uint8_t *)realloc(b->data, ncap);
+	if (p == NULL) {
+		b->oom = true;
+		return false;
+	}
+	b->data = p;
+	b->cap = ncap;
+	return true;
+}
+
+static void
+dng_put_u16(uint8_t *p, uint16_t v)
+{
+	p[0] = (uint8_t)(v & 0xffu);
+	p[1] = (uint8_t)((v >> 8) & 0xffu);
+}
+
+static void
+dng_put_u32(uint8_t *p, uint32_t v)
+{
+	p[0] = (uint8_t)(v & 0xffu);
+	p[1] = (uint8_t)((v >> 8) & 0xffu);
+	p[2] = (uint8_t)((v >> 16) & 0xffu);
+	p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static void
+dng_put_i32(uint8_t *p, int32_t v)
+{
+	dng_put_u32(p, (uint32_t)v);
+}
+
+static uint16_t
+dng_rd_u16(const uint8_t *p)
+{
+	return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static uint32_t
+dng_rd_u32(const uint8_t *p)
+{
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+	       ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static int32_t
+dng_rd_i32(const uint8_t *p)
+{
+	return (int32_t)dng_rd_u32(p);
+}
+
+static uint32_t
+dng_append_bytes(struct dng_buf *b, const void *src, size_t n)
+{
+	/* Align auxiliary value blocks to 4-byte boundary per TIFF/DNG best practice */
+	size_t pad = (4u - (b->len & 3u)) & 3u;
+	if (!dng_reserve(b, b->len + pad + n)) return 0u;
+	if (pad > 0u) {
+		memset(b->data + b->len, 0, pad);
+		b->len += pad;
+	}
+	uint32_t off = (uint32_t)b->len;
+	if (n > 0u) {
+		memcpy(b->data + b->len, src, n);
+		b->len += n;
+	}
+	return off;
+}
+
+struct dng_ifd_entry {
+	uint16_t tag;
+	uint16_t type;
+	uint32_t count;
+	uint8_t  val_inline[4];
+	bool     has_ext;
+	const uint8_t *ext_ptr;
+	size_t   ext_len;
+	uint32_t ext_off;
+};
+
+static size_t
+dng_type_size(uint16_t type)
+{
+	switch (type) {
+	case TIFF_BYTE:
+	case TIFF_ASCII:     return 1u;
+	case TIFF_SHORT:     return 2u;
+	case TIFF_LONG:      return 4u;
+	case TIFF_RATIONAL:
+	case TIFF_SRATIONAL:
+	case TIFF_DOUBLE:    return 8u;
+	default:             return 0u;
+	}
+}
+
+static bool
+dng_invert_3x3(const double m[9], double inv[9])
+{
+	double c00 =  (m[4] * m[8] - m[5] * m[7]);
+	double c01 = -(m[3] * m[8] - m[5] * m[6]);
+	double c02 =  (m[3] * m[7] - m[4] * m[6]);
+	double c10 = -(m[1] * m[8] - m[2] * m[7]);
+	double c11 =  (m[0] * m[8] - m[2] * m[6]);
+	double c12 = -(m[0] * m[7] - m[1] * m[6]);
+	double c20 =  (m[1] * m[5] - m[2] * m[4]);
+	double c21 = -(m[0] * m[5] - m[2] * m[3]);
+	double c22 =  (m[0] * m[4] - m[1] * m[3]);
+	double det = m[0] * c00 + m[1] * c01 + m[2] * c02;
+	if (!isfinite(det) || fabs(det) < 1e-4) {
+		return false;
+	}
+	double id = 1.0 / det;
+	inv[0] = c00 * id; inv[1] = c10 * id; inv[2] = c20 * id;
+	inv[3] = c01 * id; inv[4] = c11 * id; inv[5] = c21 * id;
+	inv[6] = c02 * id; inv[7] = c12 * id; inv[8] = c22 * id;
+	for (int i = 0; i < 9; i++) {
+		if (!isfinite(inv[i]) || fabs(inv[i]) > 10.0) return false;
+	}
+	return true;
+}
+
+static void
+dng_compute_color_matrix(const float ccm[3][3], bool has_ccm, double out_cm[9])
+{
+	/* Standard ICC sRGB -> CIE XYZ (D50 Bradford-adapted) */
+	static const double k_srgb_to_xyz50[9] = {
+		0.4360747, 0.3850649, 0.1430804,
+		0.2225045, 0.7168786, 0.0606169,
+		0.0139322, 0.0971045, 0.7141733,
+	};
+	/* Calibrated fallback XYZ_D50 -> OV50E40 camera RGB (derived from stock D65 CCM diag ~2.10/1.33/2.04) */
+	static const double k_fallback_cm[9] = {
+		 0.9120, -0.2850, -0.0920,
+		-0.3710,  1.2140,  0.1450,
+		-0.0680,  0.1940,  0.6820,
+	};
+	if (has_ccm) {
+		double prod[9];
+		for (int r = 0; r < 3; r++) {
+			for (int c = 0; c < 3; c++) {
+				double s = 0.0;
+				for (int k = 0; k < 3; k++) {
+					s += k_srgb_to_xyz50[r * 3 + k] * (double)ccm[k][c];
+				}
+				prod[r * 3 + c] = s;
+			}
+		}
+		if (dng_invert_3x3(prod, out_cm)) {
+			return;
+		}
+	}
+	memcpy(out_cm, k_fallback_cm, sizeof(k_fallback_cm));
+}
+
+static void
+dng_pack_srational9(const double m[9], uint8_t out[72])
+{
+	for (int i = 0; i < 9; i++) {
+		int32_t num = (int32_t)llround(m[i] * 10000.0);
+		dng_put_i32(out + i * 8, num);
+		dng_put_i32(out + i * 8 + 4, 10000);
+	}
+}
+
+static void
+dng_pack_cfa(uint32_t bayer, uint8_t cfa[4])
+{
+	/* TIFF/EP CFAPattern: 0=Red, 1=Green, 2=Blue */
+	switch (bayer & 3u) {
+	case 0u: cfa[0] = 0; cfa[1] = 1; cfa[2] = 1; cfa[3] = 2; break; /* RGGB */
+	case 1u: cfa[0] = 1; cfa[1] = 0; cfa[2] = 2; cfa[3] = 1; break; /* GRBG */
+	case 2u: cfa[0] = 1; cfa[1] = 2; cfa[2] = 0; cfa[3] = 1; break; /* GBRG (OV02F10) */
+	default: cfa[0] = 2; cfa[1] = 1; cfa[2] = 1; cfa[3] = 0; break; /* BGGR (OV16A1Q) */
+	}
+}
+
+static bool
+dng_write_ifd(struct dng_buf *b, struct dng_ifd_entry *ents, uint32_t nents, uint32_t *ifd_off_out)
+{
+	/* Sort entries in strictly ascending tag order (mandatory TIFF 6.0 / DNG 1.4 rule) */
+	for (uint32_t a = 0u; a < nents; a++) {
+		for (uint32_t c = a + 1u; c < nents; c++) {
+			if (ents[c].tag < ents[a].tag) {
+				struct dng_ifd_entry tmp = ents[a];
+				ents[a] = ents[c];
+				ents[c] = tmp;
+			}
+		}
+	}
+	/* Align IFD start to 4-byte boundary */
+	size_t pad = (4u - (b->len & 3u)) & 3u;
+	size_t ifd_sz = 2u + (size_t)nents * 12u + 4u;
+	if (!dng_reserve(b, b->len + pad + ifd_sz)) return false;
+	if (pad > 0u) {
+		memset(b->data + b->len, 0, pad);
+		b->len += pad;
+	}
+	uint32_t ifd_off = (uint32_t)b->len;
+	if (ifd_off_out != NULL) *ifd_off_out = ifd_off;
+	/* Reserve IFD table space */
+	memset(b->data + ifd_off, 0, ifd_sz);
+	b->len += ifd_sz;
+
+	/* Append external value payloads after IFD table */
+	for (uint32_t i = 0u; i < nents; i++) {
+		if (ents[i].has_ext) {
+			ents[i].ext_off = dng_append_bytes(b, ents[i].ext_ptr, ents[i].ext_len);
+			if (b->oom) return false;
+		}
+	}
+
+	/* Populate IFD entries */
+	uint8_t *p = b->data + ifd_off;
+	dng_put_u16(p, (uint16_t)nents);
+	p += 2;
+	for (uint32_t i = 0u; i < nents; i++) {
+		dng_put_u16(p + 0, ents[i].tag);
+		dng_put_u16(p + 2, ents[i].type);
+		dng_put_u32(p + 4, ents[i].count);
+		if (ents[i].has_ext) {
+			dng_put_u32(p + 8, ents[i].ext_off);
+		} else {
+			memcpy(p + 8, ents[i].val_inline, 4u);
+		}
+		p += 12;
+	}
+	dng_put_u32(p, 0u); /* next IFD offset = 0 */
+	return true;
+}
+
+static struct dng_ifd_entry
+mk_short1(uint16_t tag, uint16_t v)
+{
+	struct dng_ifd_entry e;
+	memset(&e, 0, sizeof(e));
+	e.tag = tag; e.type = TIFF_SHORT; e.count = 1u;
+	dng_put_u16(e.val_inline, v);
+	return e;
+}
+
+static struct dng_ifd_entry
+mk_short2(uint16_t tag, uint16_t v0, uint16_t v1)
+{
+	struct dng_ifd_entry e;
+	memset(&e, 0, sizeof(e));
+	e.tag = tag; e.type = TIFF_SHORT; e.count = 2u;
+	dng_put_u16(e.val_inline, v0);
+	dng_put_u16(e.val_inline + 2, v1);
+	return e;
+}
+
+static struct dng_ifd_entry
+mk_long1(uint16_t tag, uint32_t v)
+{
+	struct dng_ifd_entry e;
+	memset(&e, 0, sizeof(e));
+	e.tag = tag; e.type = TIFF_LONG; e.count = 1u;
+	dng_put_u32(e.val_inline, v);
+	return e;
+}
+
+static struct dng_ifd_entry
+mk_bytes4(uint16_t tag, uint16_t type, const uint8_t v[4])
+{
+	struct dng_ifd_entry e;
+	memset(&e, 0, sizeof(e));
+	e.tag = tag; e.type = type; e.count = 4u;
+	memcpy(e.val_inline, v, 4u);
+	return e;
+}
+
+static struct dng_ifd_entry
+mk_ext(uint16_t tag, uint16_t type, uint32_t count, const void *ptr, size_t len)
+{
+	struct dng_ifd_entry e;
+	memset(&e, 0, sizeof(e));
+	e.tag = tag; e.type = type; e.count = count;
+	if (len <= 4u) {
+		memcpy(e.val_inline, ptr, len);
+	} else {
+		e.has_ext = true;
+		e.ext_ptr = (const uint8_t *)ptr;
+		e.ext_len = len;
+	}
+	return e;
+}
+
+bool
+cam_dng_encode_raw10(const struct cam_dng_params *p, uint8_t **out_buf, size_t *out_size)
+{
+	if (p == NULL || p->frame == NULL || p->raw10 == NULL || out_buf == NULL || out_size == NULL) {
+		return false;
+	}
+	const struct redwood_camera_frame *f = p->frame;
+	if (f->width < 4u || f->height < 4u || (f->width & 3u) != 0u || (f->height & 1u) != 0u) {
+		return false;
+	}
+	uint32_t min_stride = (f->width * 5u) / 4u;
+	if (f->stride < min_stride || p->raw10_bytes < (size_t)f->stride * (size_t)f->height) {
+		return false;
+	}
+
+	/* Per-sensor NX789J stock optical & model specs */
+	const char *unique_model = "NX789J OV50E40 Wide";
+	uint32_t focal_num = 543u, fnum_num = 188u;
+	uint16_t focal_35 = 24u;
+	if (f->sensor == 3u) {
+		unique_model = "NX789J OV50D40 UltraWide";
+		focal_num = 216u; fnum_num = 220u; focal_35 = 13u;
+	} else if (f->sensor == 2u) {
+		unique_model = "NX789J OV16A1Q Front";
+		focal_num = 354u; fnum_num = 200u; focal_35 = 26u;
+	} else if (f->sensor == 0u) {
+		unique_model = "NX789J OV02F10 Macro";
+		focal_num = 197u; fnum_num = 240u; focal_35 = 28u;
+	}
+
+	const char *make_str = "Nubia";
+	const char *model_str = "RedMagic 10 Pro (NX789J)";
+	const char *sw_str = "HakiOS Camera M3";
+	const char *dt_str = (p->datetime[0] != '\0') ? p->datetime : "2026:12:04 12:00:00";
+
+	uint8_t cfa[4];
+	dng_pack_cfa(f->bayer, cfa);
+	uint8_t dng_ver[4] = { 1u, 4u, 0u, 0u };
+	uint16_t orient = (p->exif_orientation >= 1 && p->exif_orientation <= 8) ?
+	    (uint16_t)p->exif_orientation : 6u;
+
+	uint32_t black = (f->black <= 512u) ? f->black : 64u;
+	uint8_t black4[16];
+	for (int i = 0; i < 4; i++) dng_put_u32(black4 + i * 4, black);
+
+	uint8_t crop_org[8] = { 0 };
+	uint8_t crop_sz[8];
+	dng_put_u32(crop_sz + 0, f->width);
+	dng_put_u32(crop_sz + 4, f->height);
+
+	uint8_t active_area[16];
+	dng_put_u32(active_area + 0,  0u);
+	dng_put_u32(active_area + 4,  0u);
+	dng_put_u32(active_area + 8,  f->height);
+	dng_put_u32(active_area + 12, f->width);
+
+	/* ColorMatrix2 (D65) & ColorMatrix1 (StdA gently warmed from D65) */
+	double cm2[9], cm1[9];
+	dng_compute_color_matrix(p->ccm, p->has_ccm, cm2);
+	for (int i = 0; i < 9; i++) cm1[i] = cm2[i];
+	cm1[0] *= 1.04; cm1[8] *= 0.94;
+	uint8_t cm1_raw[72], cm2_raw[72], cal_id_raw[72];
+	dng_pack_srational9(cm1, cm1_raw);
+	dng_pack_srational9(cm2, cm2_raw);
+	static const double k_id9[9] = { 1, 0, 0,  0, 1, 0,  0, 0, 1 };
+	dng_pack_srational9(k_id9, cal_id_raw);
+
+	uint8_t analog_bal[24];
+	for (int i = 0; i < 3; i++) {
+		dng_put_u32(analog_bal + i * 8, 10000u);
+		dng_put_u32(analog_bal + i * 8 + 4, 10000u);
+	}
+
+	float wr = (isfinite(p->wb[0]) && p->wb[0] > 0.2f && p->wb[0] < 8.0f) ? p->wb[0] : 1.80f;
+	float wg = (isfinite(p->wb[1]) && p->wb[1] > 0.2f && p->wb[1] < 8.0f) ? p->wb[1] : 1.00f;
+	float wb = (isfinite(p->wb[2]) && p->wb[2] > 0.2f && p->wb[2] < 8.0f) ? p->wb[2] : 1.60f;
+	double asn[3] = { (double)wg / (double)wr, 1.0, (double)wg / (double)wb };
+	uint8_t asn_raw[24];
+	for (int i = 0; i < 3; i++) {
+		uint32_t num = (uint32_t)llround(m3_clampf((float)asn[i], 0.05f, 10.0f) * 100000.0f);
+		dng_put_u32(asn_raw + i * 8, num);
+		dng_put_u32(asn_raw + i * 8 + 4, 100000u);
+	}
+
+	uint8_t base_ev_raw[8];
+	dng_put_i32(base_ev_raw + 0, (int32_t)llround((double)m3_clampf(p->baseline_ev, -6.0f, 6.0f) * 1000.0));
+	dng_put_i32(base_ev_raw + 4, 1000);
+
+	/* Live ISO-scaled DNG 1.4 NoiseProfile (6 IEEE-754 LE doubles: [S_r, O_r, S_g, O_g, S_b, O_b]) */
+	double gain_x = (f->gain_unity > 0u && f->gain > 0u) ? ((double)f->gain / (double)f->gain_unity) : 1.0;
+	if (gain_x < 1.0) gain_x = 1.0;
+	double shot_s = 1.8e-5 * gain_x;
+	double read_o = 2.5e-7 * gain_x * gain_x;
+	double np[6] = { shot_s * 1.10, read_o, shot_s, read_o, shot_s * 1.15, read_o };
+	uint8_t np_raw[48];
+	memcpy(np_raw, np, sizeof(np_raw));
+
+	/* EXIF values */
+	uint64_t exp_ns = (uint64_t)f->exposure_lines * (uint64_t)(f->line_ns > 0u ? f->line_ns : 5333u);
+	if (exp_ns < 1000ULL) exp_ns = 10000000ULL;
+	uint32_t exp_us = (uint32_t)(exp_ns / 1000ULL);
+	if (exp_us == 0u) exp_us = 1u;
+	uint8_t exp_rat[8], fnum_rat[8], focal_rat[8];
+	dng_put_u32(exp_rat + 0, exp_us);
+	dng_put_u32(exp_rat + 4, 1000000u);
+	dng_put_u32(fnum_rat + 0, fnum_num);
+	dng_put_u32(fnum_rat + 4, 100u);
+	dng_put_u32(focal_rat + 0, focal_num);
+	dng_put_u32(focal_rat + 4, 100u);
+	uint32_t iso_val = (uint32_t)llround(100.0 * gain_x);
+	if (iso_val < 50u) iso_val = 50u;
+	if (iso_val > 65535u) iso_val = 65535u;
+	static const uint8_t exif_ver[4] = { '0', '2', '3', '2' };
+
+	/* Compute uncompressed 16-bit strip byte size */
+	uint64_t strip_bytes_u64 = (uint64_t)f->width * (uint64_t)f->height * 2ULL;
+	if (strip_bytes_u64 == 0ULL || strip_bytes_u64 > 0x3FFFFFFFULL) {
+		return false;
+	}
+	uint32_t strip_bytes = (uint32_t)strip_bytes_u64;
+
+	struct dng_buf buf;
+	memset(&buf, 0, sizeof(buf));
+	if (!dng_reserve(&buf, 4096u + (size_t)strip_bytes)) {
+		free(buf.data);
+		return false;
+	}
+	/* 8-byte TIFF little-endian header; patch IFD0 offset after ExifIFD */
+	buf.data[0] = 'I'; buf.data[1] = 'I';
+	dng_put_u16(buf.data + 2, 42u);
+	dng_put_u32(buf.data + 4, 0u);
+	buf.len = 8u;
+
+	/* Write ExifIFD first so its file offset is known for IFD0 tag 34665 */
+	struct dng_ifd_entry exif_ents[6];
+	uint32_t nex = 0u;
+	exif_ents[nex++] = mk_ext(33434u, TIFF_RATIONAL, 1u, exp_rat, 8u);
+	exif_ents[nex++] = mk_ext(33437u, TIFF_RATIONAL, 1u, fnum_rat, 8u);
+	exif_ents[nex++] = mk_short1(34855u, (uint16_t)iso_val);
+	exif_ents[nex++] = mk_bytes4(36864u, TIFF_BYTE, exif_ver);
+	exif_ents[nex++] = mk_ext(37386u, TIFF_RATIONAL, 1u, focal_rat, 8u);
+	exif_ents[nex++] = mk_short1(41989u, focal_35);
+	uint32_t exif_off = 0u;
+	if (!dng_write_ifd(&buf, exif_ents, nex, &exif_off)) {
+		free(buf.data);
+		return false;
+	}
+
+	/* Build IFD0 with 37 tags (StripOffsets tag 273 patched after IFD0 write) */
+	struct dng_ifd_entry ifd0[40];
+	uint32_t n0 = 0u;
+	ifd0[n0++] = mk_long1(254u, 0u);
+	ifd0[n0++] = mk_long1(256u, f->width);
+	ifd0[n0++] = mk_long1(257u, f->height);
+	ifd0[n0++] = mk_short1(258u, 16u);
+	ifd0[n0++] = mk_short1(259u, 1u);
+	ifd0[n0++] = mk_short1(262u, 32803u); /* CFA */
+	ifd0[n0++] = mk_ext(271u, TIFF_ASCII, (uint32_t)strlen(make_str) + 1u, make_str, strlen(make_str) + 1u);
+	ifd0[n0++] = mk_ext(272u, TIFF_ASCII, (uint32_t)strlen(model_str) + 1u, model_str, strlen(model_str) + 1u);
+	ifd0[n0++] = mk_long1(273u, 0u); /* StripOffsets placeholder */
+	ifd0[n0++] = mk_short1(274u, orient);
+	ifd0[n0++] = mk_short1(277u, 1u);
+	ifd0[n0++] = mk_long1(278u, f->height);
+	ifd0[n0++] = mk_long1(279u, strip_bytes);
+	ifd0[n0++] = mk_short1(284u, 1u);
+	ifd0[n0++] = mk_ext(305u, TIFF_ASCII, (uint32_t)strlen(sw_str) + 1u, sw_str, strlen(sw_str) + 1u);
+	ifd0[n0++] = mk_ext(306u, TIFF_ASCII, (uint32_t)strlen(dt_str) + 1u, dt_str, strlen(dt_str) + 1u);
+	ifd0[n0++] = mk_short2(33421u, 2u, 2u);
+	ifd0[n0++] = mk_bytes4(33422u, TIFF_BYTE, cfa);
+	ifd0[n0++] = mk_long1(34665u, exif_off);
+	ifd0[n0++] = mk_bytes4(50706u, TIFF_BYTE, dng_ver);
+	ifd0[n0++] = mk_bytes4(50707u, TIFF_BYTE, dng_ver);
+	ifd0[n0++] = mk_ext(50708u, TIFF_ASCII, (uint32_t)strlen(unique_model) + 1u, unique_model, strlen(unique_model) + 1u);
+	ifd0[n0++] = mk_short2(50713u, 2u, 2u);
+	ifd0[n0++] = mk_ext(50714u, TIFF_LONG, 4u, black4, sizeof(black4));
+	ifd0[n0++] = mk_long1(50717u, 1023u);
+	ifd0[n0++] = mk_ext(50719u, TIFF_LONG, 2u, crop_org, sizeof(crop_org));
+	ifd0[n0++] = mk_ext(50720u, TIFF_LONG, 2u, crop_sz, sizeof(crop_sz));
+	ifd0[n0++] = mk_ext(50721u, TIFF_SRATIONAL, 9u, cm1_raw, sizeof(cm1_raw));
+	ifd0[n0++] = mk_ext(50722u, TIFF_SRATIONAL, 9u, cm2_raw, sizeof(cm2_raw));
+	ifd0[n0++] = mk_ext(50723u, TIFF_SRATIONAL, 9u, cal_id_raw, sizeof(cal_id_raw));
+	ifd0[n0++] = mk_ext(50727u, TIFF_RATIONAL, 3u, analog_bal, sizeof(analog_bal));
+	ifd0[n0++] = mk_ext(50728u, TIFF_RATIONAL, 3u, asn_raw, sizeof(asn_raw));
+	ifd0[n0++] = mk_ext(50730u, TIFF_SRATIONAL, 1u, base_ev_raw, sizeof(base_ev_raw));
+	ifd0[n0++] = mk_short1(50778u, 17u); /* Standard Light A */
+	ifd0[n0++] = mk_short1(50779u, 21u); /* D65 */
+	ifd0[n0++] = mk_ext(50829u, TIFF_LONG, 4u, active_area, sizeof(active_area));
+	ifd0[n0++] = mk_ext(51041u, TIFF_DOUBLE, 6u, np_raw, sizeof(np_raw));
+
+	uint32_t ifd0_off = 0u;
+	if (!dng_write_ifd(&buf, ifd0, n0, &ifd0_off)) {
+		free(buf.data);
+		return false;
+	}
+	dng_put_u32(buf.data + 4, ifd0_off);
+
+	/* Align pixel strip to 16-byte boundary and unpack MIPI RAW10 -> 16-bit LE linear CFA */
+	size_t strip_pad = (16u - (buf.len & 15u)) & 15u;
+	if (!dng_reserve(&buf, buf.len + strip_pad + (size_t)strip_bytes)) {
+		free(buf.data);
+		return false;
+	}
+	if (strip_pad > 0u) {
+		memset(buf.data + buf.len, 0, strip_pad);
+		buf.len += strip_pad;
+	}
+	uint32_t strip_off = (uint32_t)buf.len;
+
+	/* Patch StripOffsets (tag 273) inside IFD0 */
+	bool patched_strip = false;
+	for (uint32_t i = 0u; i < n0; i++) {
+		size_t eoff = (size_t)ifd0_off + 2u + (size_t)i * 12u;
+		if (dng_rd_u16(buf.data + eoff) == 273u) {
+			dng_put_u32(buf.data + eoff + 8u, strip_off);
+			patched_strip = true;
+			break;
+		}
+	}
+	if (!patched_strip) {
+		free(buf.data);
+		return false;
+	}
+
+	uint8_t *dst = buf.data + strip_off;
+	for (uint32_t y = 0u; y < f->height; y++) {
+		const uint8_t *s = p->raw10 + (size_t)y * f->stride;
+		uint8_t *d = dst + (size_t)y * (size_t)f->width * 2u;
+		for (uint32_t x = 0u; x < f->width; x += 4u) {
+			uint8_t b4 = s[4];
+			uint16_t p0 = (uint16_t)(((uint16_t)s[0] << 2) | ((b4 >> 0) & 0x03u));
+			uint16_t p1 = (uint16_t)(((uint16_t)s[1] << 2) | ((b4 >> 2) & 0x03u));
+			uint16_t p2 = (uint16_t)(((uint16_t)s[2] << 2) | ((b4 >> 4) & 0x03u));
+			uint16_t p3 = (uint16_t)(((uint16_t)s[3] << 2) | ((b4 >> 6) & 0x03u));
+			dng_put_u16(d + 0, p0);
+			dng_put_u16(d + 2, p1);
+			dng_put_u16(d + 4, p2);
+			dng_put_u16(d + 6, p3);
+			s += 5;
+			d += 8;
+		}
+	}
+	buf.len += (size_t)strip_bytes;
+
+	*out_buf = buf.data;
+	*out_size = buf.len;
+	return true;
+}
+
+bool
+cam_dng_write_file(const struct cam_dng_params *p, const char *path, size_t *bytes_written_out)
+{
+	if (path == NULL || path[0] == '\0') return false;
+	uint8_t *buf = NULL;
+	size_t sz = 0u;
+	if (!cam_dng_encode_raw10(p, &buf, &sz)) {
+		return false;
+	}
+	FILE *fp = fopen(path, "wb");
+	if (fp == NULL) {
+		free(buf);
+		return false;
+	}
+	size_t nw = fwrite(buf, 1u, sz, fp);
+	int rc_close = fclose(fp);
+	free(buf);
+	if (nw != sz || rc_close != 0) {
+		return false;
+	}
+	if (bytes_written_out != NULL) *bytes_written_out = sz;
+	return true;
+}
+
+static bool
+dng_validate_ifd_table(const uint8_t *buf, size_t len, uint32_t ifd_off,
+    uint32_t *count_out, bool is_exif, struct cam_dng_verify_info *info, uint32_t *exif_off_out)
+{
+	if ((size_t)ifd_off + 6u > len) return false;
+	uint16_t cnt = dng_rd_u16(buf + ifd_off);
+	if (cnt == 0u || (size_t)ifd_off + 2u + (size_t)cnt * 12u + 4u > len) return false;
+	if (count_out != NULL) *count_out = cnt;
+
+	int32_t prev_tag = -1;
+	for (uint32_t i = 0u; i < cnt; i++) {
+		size_t eoff = (size_t)ifd_off + 2u + (size_t)i * 12u;
+		uint16_t tag = dng_rd_u16(buf + eoff + 0);
+		uint16_t type = dng_rd_u16(buf + eoff + 2);
+		uint32_t n = dng_rd_u32(buf + eoff + 4);
+		if ((int32_t)tag <= prev_tag) {
+			return false; /* TIFF 6.0 strictly ascending tag order violation */
+		}
+		prev_tag = (int32_t)tag;
+		size_t tsz = dng_type_size(type);
+		if (tsz == 0u || n == 0u) return false;
+		uint64_t bytes = (uint64_t)tsz * (uint64_t)n;
+		const uint8_t *valp = buf + eoff + 8u;
+		if (bytes > 4ULL) {
+			uint32_t off = dng_rd_u32(valp);
+			if ((uint64_t)off + bytes > (uint64_t)len) return false;
+			valp = buf + off;
+		}
+		if (info == NULL) continue;
+		if (!is_exif) {
+			switch (tag) {
+			case 256u: info->width = dng_rd_u32(valp); break;
+			case 257u: info->height = dng_rd_u32(valp); break;
+			case 258u: info->bits_per_sample = dng_rd_u16(valp); break;
+			case 262u: info->photometric = dng_rd_u16(valp); break;
+			case 273u: info->strip_offset = dng_rd_u32(valp); break;
+			case 279u: info->strip_bytes = dng_rd_u32(valp); break;
+			case 33422u: if (n == 4u) memcpy(info->cfa_pattern, valp, 4u); break;
+			case 34665u: if (exif_off_out != NULL) *exif_off_out = dng_rd_u32(valp); break;
+			case 50706u: if (n == 4u) memcpy(info->dng_version, valp, 4u); break;
+			case 50714u:
+				if (n == 4u && type == TIFF_LONG) {
+					for (int k = 0; k < 4; k++) info->black_level[k] = dng_rd_u32(valp + k * 4);
+				}
+				break;
+			case 50717u: info->white_level = dng_rd_u32(valp); break;
+			case 50721u: info->has_color_matrix1 = (n == 9u && type == TIFF_SRATIONAL); break;
+			case 50722u: info->has_color_matrix2 = (n == 9u && type == TIFF_SRATIONAL); break;
+			case 50728u:
+				if (n == 3u && type == TIFF_RATIONAL) {
+					for (int k = 0; k < 3; k++) {
+						uint32_t num = dng_rd_u32(valp + k * 8);
+						uint32_t den = dng_rd_u32(valp + k * 8 + 4);
+						info->as_shot_neutral[k] = den ? (double)num / (double)den : 0.0;
+					}
+				}
+				break;
+			case 51041u: info->has_noise_profile = (n == 6u && type == TIFF_DOUBLE); break;
+			default: break;
+			}
+		} else {
+			switch (tag) {
+			case 33434u: {
+				uint32_t num = dng_rd_u32(valp), den = dng_rd_u32(valp + 4);
+				info->exposure_sec = den ? (double)num / (double)den : 0.0;
+				break;
+			}
+			case 33437u: {
+				uint32_t num = dng_rd_u32(valp), den = dng_rd_u32(valp + 4);
+				info->fnumber = den ? (double)num / (double)den : 0.0;
+				break;
+			}
+			case 34855u: info->iso = dng_rd_u16(valp); break;
+			case 37386u: {
+				uint32_t num = dng_rd_u32(valp), den = dng_rd_u32(valp + 4);
+				info->focal_mm = den ? (double)num / (double)den : 0.0;
+				break;
+			}
+			case 41989u: info->focal_35mm = dng_rd_u16(valp); break;
+			default: break;
+			}
+		}
+	}
+	(void)dng_rd_i32;
+	return true;
+}
+
+bool
+cam_dng_validate_buffer(const uint8_t *buf, size_t len, struct cam_dng_verify_info *info_out)
+{
+	if (buf == NULL || len < 64u) return false;
+	if (buf[0] != 'I' || buf[1] != 'I' || dng_rd_u16(buf + 2) != 42u) return false;
+	uint32_t ifd0_off = dng_rd_u32(buf + 4);
+
+	struct cam_dng_verify_info info;
+	memset(&info, 0, sizeof(info));
+	uint32_t exif_off = 0u;
+	if (!dng_validate_ifd_table(buf, len, ifd0_off, &info.ifd0_tag_count, false, &info, &exif_off)) {
+		return false;
+	}
+	if (exif_off == 0u ||
+	    !dng_validate_ifd_table(buf, len, exif_off, &info.exif_tag_count, true, &info, NULL)) {
+		return false;
+	}
+	if (info.width == 0u || info.height == 0u || info.bits_per_sample != 16u ||
+	    info.photometric != 32803u || info.white_level != 1023u ||
+	    info.dng_version[0] != 1u || info.dng_version[1] != 4u ||
+	    !info.has_color_matrix1 || !info.has_color_matrix2 || !info.has_noise_profile) {
+		return false;
+	}
+	uint64_t expected_strip = (uint64_t)info.width * (uint64_t)info.height * 2ULL;
+	if (info.strip_bytes != expected_strip ||
+	    (uint64_t)info.strip_offset + (uint64_t)info.strip_bytes > (uint64_t)len) {
+		return false;
+	}
+	if (info_out != NULL) *info_out = info;
+	return true;
+}
+
+/* ============================================================================
+ * 5. Gyro-Guided Panorama Strip Capture & Feather-Blended NV12 Stitcher
+ * ============================================================================ */
+
+void
+cam_pano_init(struct cam_pano_ctx *ctx)
+{
+	if (ctx == NULL) return;
+	memset(ctx, 0, sizeof(*ctx));
+	ctx->state = CAM_PANO_IDLE;
+}
+
+void
+cam_pano_destroy(struct cam_pano_ctx *ctx)
+{
+	if (ctx == NULL) return;
+	free(ctx->canvas_y);
+	free(ctx->canvas_uv);
+	memset(ctx, 0, sizeof(*ctx));
+	ctx->state = CAM_PANO_IDLE;
+}
+
+bool
+cam_pano_start(struct cam_pano_ctx *ctx, uint32_t frame_w, uint32_t frame_h,
+    float hfov_deg, uint32_t max_canvas_w, float max_pan_deg)
+{
+	if (ctx == NULL || frame_w < 128u || frame_h < 96u ||
+	    (frame_w & 1u) != 0u || (frame_h & 1u) != 0u) {
+		return false;
+	}
+	cam_pano_destroy(ctx);
+
+	if (max_canvas_w == 0u || max_canvas_w > CAM_PANO_MAX_CANVAS_W) {
+		max_canvas_w = CAM_PANO_MAX_CANVAS_W;
+	}
+	max_canvas_w &= ~1u;
+	if (max_canvas_w < 256u) max_canvas_w = 256u;
+
+	uint32_t v_margin = (frame_h / 16u) & ~1u;
+	if (v_margin < 4u) v_margin = 4u;
+	uint32_t canvas_h = (frame_h - 2u * v_margin) & ~1u;
+	if (canvas_h < 64u) {
+		v_margin = 0u;
+		canvas_h = frame_h;
+	}
+
+	uint8_t *cy = (uint8_t *)calloc((size_t)max_canvas_w, (size_t)canvas_h);
+	uint8_t *cuv = (uint8_t *)malloc((size_t)max_canvas_w * (size_t)(canvas_h / 2u));
+	if (cy == NULL || cuv == NULL) {
+		free(cy);
+		free(cuv);
+		return false;
+	}
+	memset(cuv, 128, (size_t)max_canvas_w * (size_t)(canvas_h / 2u));
+
+	float hfov = m3_clampf(hfov_deg, 25.0f, 130.0f);
+	float half_rad = (float)(0.5 * (double)hfov * M_PI / 180.0);
+	ctx->focal_px = (0.5f * (float)frame_w) / tanf(half_rad);
+	ctx->frame_w = frame_w;
+	ctx->frame_h = frame_h;
+	ctx->max_canvas_w = max_canvas_w;
+	ctx->canvas_h = canvas_h;
+	ctx->v_margin_px = v_margin;
+	ctx->max_pan_deg = (isfinite(max_pan_deg) && max_pan_deg >= 30.0f && max_pan_deg <= 360.0f)
+	    ? max_pan_deg : 240.0f;
+	ctx->canvas_y = cy;
+	ctx->canvas_uv = cuv;
+	ctx->state = CAM_PANO_ARMED;
+	return true;
+}
+
+static void
+pano_blit_strip(struct cam_pano_ctx *ctx, const uint8_t *y, size_t y_stride,
+    const uint8_t *uv, size_t uv_stride, uint32_t src_x, uint32_t src_y,
+    uint32_t dst_x, uint32_t strip_w, uint32_t ov_px, bool ov_on_left)
+{
+	/* Copy non-overlapping strip body */
+	for (uint32_t r = 0u; r < ctx->canvas_h; r++) {
+		memcpy(ctx->canvas_y + (size_t)r * ctx->max_canvas_w + dst_x,
+		    y + (size_t)(src_y + r) * y_stride + src_x, strip_w);
+	}
+	for (uint32_t r = 0u; r < ctx->canvas_h / 2u; r++) {
+		memcpy(ctx->canvas_uv + (size_t)r * ctx->max_canvas_w + dst_x,
+		    uv + (size_t)(src_y / 2u + r) * uv_stride + src_x, strip_w);
+	}
+
+	/* Linear/cosine feather blend across overlap band (even-aligned for NV12 4:2:0) */
+	ov_px &= ~1u;
+	if (ov_px < 2u) return;
+
+	if (ov_on_left) {
+		if (dst_x < ov_px || src_x < ov_px) return;
+		uint32_t ox_dst = dst_x - ov_px;
+		uint32_t ox_src = src_x - ov_px;
+		for (uint32_t r = 0u; r < ctx->canvas_h; r++) {
+			uint8_t *dr = ctx->canvas_y + (size_t)r * ctx->max_canvas_w + ox_dst;
+			const uint8_t *sr = y + (size_t)(src_y + r) * y_stride + ox_src;
+			for (uint32_t k = 0u; k < ov_px; k++) {
+				/* k=0 -> 100% old canvas, k=ov_px-1 -> ~100% new frame */
+				uint32_t a = ((k * 2u + 1u) * 256u) / (ov_px * 2u);
+				dr[k] = (uint8_t)(((uint32_t)dr[k] * (256u - a) + (uint32_t)sr[k] * a + 128u) >> 8);
+			}
+		}
+		for (uint32_t r = 0u; r < ctx->canvas_h / 2u; r++) {
+			uint8_t *dr = ctx->canvas_uv + (size_t)r * ctx->max_canvas_w + ox_dst;
+			const uint8_t *sr = uv + (size_t)(src_y / 2u + r) * uv_stride + ox_src;
+			for (uint32_t k = 0u; k < ov_px; k += 2u) {
+				uint32_t a = ((k + 1u) * 256u) / ov_px;
+				dr[k + 0] = (uint8_t)(((uint32_t)dr[k + 0] * (256u - a) + (uint32_t)sr[k + 0] * a + 128u) >> 8);
+				dr[k + 1] = (uint8_t)(((uint32_t)dr[k + 1] * (256u - a) + (uint32_t)sr[k + 1] * a + 128u) >> 8);
+			}
+		}
+	} else {
+		/* Right-to-left pan: overlap sits to the right of newly placed strip [dst_x + strip_w .. +ov_px) */
+		uint32_t ox_dst = dst_x + strip_w;
+		uint32_t ox_src = src_x + strip_w;
+		if (ox_dst + ov_px > ctx->max_canvas_w || ox_src + ov_px > ctx->frame_w) return;
+		for (uint32_t r = 0u; r < ctx->canvas_h; r++) {
+			uint8_t *dr = ctx->canvas_y + (size_t)r * ctx->max_canvas_w + ox_dst;
+			const uint8_t *sr = y + (size_t)(src_y + r) * y_stride + ox_src;
+			for (uint32_t k = 0u; k < ov_px; k++) {
+				/* k=0 -> ~100% new frame, k=ov_px-1 -> 100% old canvas */
+				uint32_t a = (((ov_px - 1u - k) * 2u + 1u) * 256u) / (ov_px * 2u);
+				dr[k] = (uint8_t)(((uint32_t)dr[k] * (256u - a) + (uint32_t)sr[k] * a + 128u) >> 8);
+			}
+		}
+		for (uint32_t r = 0u; r < ctx->canvas_h / 2u; r++) {
+			uint8_t *dr = ctx->canvas_uv + (size_t)r * ctx->max_canvas_w + ox_dst;
+			const uint8_t *sr = uv + (size_t)(src_y / 2u + r) * uv_stride + ox_src;
+			for (uint32_t k = 0u; k < ov_px; k += 2u) {
+				uint32_t a = ((ov_px - 1u - k) * 256u) / ov_px;
+				dr[k + 0] = (uint8_t)(((uint32_t)dr[k + 0] * (256u - a) + (uint32_t)sr[k + 0] * a + 128u) >> 8);
+				dr[k + 1] = (uint8_t)(((uint32_t)dr[k + 1] * (256u - a) + (uint32_t)sr[k + 1] * a + 128u) >> 8);
+			}
+		}
+	}
+}
+
+bool
+cam_pano_feed_frame(struct cam_pano_ctx *ctx, uint64_t ts_ns,
+    const struct cam_gyro_sample *gyro,
+    const uint8_t *y, size_t y_stride, const uint8_t *uv, size_t uv_stride,
+    struct cam_pano_step_out *out)
+{
+	if (ctx == NULL || y == NULL || uv == NULL || ctx->canvas_y == NULL || ctx->canvas_uv == NULL) {
+		return false;
+	}
+	if (ctx->state != CAM_PANO_ARMED && ctx->state != CAM_PANO_CAPTURING) {
+		return false;
+	}
+	if (y_stride < ctx->frame_w || uv_stride < ctx->frame_w) {
+		return false;
+	}
+
+	struct cam_pano_step_out st;
+	memset(&st, 0, sizeof(st));
+
+	double dt_s = 0.0333;
+	if (ctx->has_ts && ts_ns > ctx->last_ts_ns) {
+		dt_s = (double)(ts_ns - ctx->last_ts_ns) * 1e-9;
+		if (dt_s < 0.001) dt_s = 0.001;
+		if (dt_s > 0.200) dt_s = 0.200;
+	}
+	ctx->last_ts_ns = ts_ns;
+	ctx->has_ts = true;
+
+	float wy = (gyro != NULL && isfinite(gyro->wy_rad_s)) ? gyro->wy_rad_s : 0.0f;
+	float wx = (gyro != NULL && isfinite(gyro->wx_rad_s)) ? gyro->wx_rad_s : 0.0f;
+	float pan_rate_deg = (float)((double)wy * 180.0 / M_PI);
+	if (fabsf(pan_rate_deg) > ctx->peak_rate_deg_s) {
+		ctx->peak_rate_deg_s = fabsf(pan_rate_deg);
+	}
+	if (fabsf(pan_rate_deg) > 38.0f) {
+		st.guide_flags |= CAM_PANO_GUIDE_TOO_FAST;
+		ctx->fast_warnings++;
+	}
+
+	/* Initial anchor frame: seed center 64 px block */
+	if (ctx->state == CAM_PANO_ARMED) {
+		uint32_t anchor_w = 64u;
+		if (anchor_w > ctx->frame_w / 2u) anchor_w = (ctx->frame_w / 2u) & ~1u;
+		uint32_t src_x = ((ctx->frame_w - anchor_w) / 2u) & ~1u;
+		pano_blit_strip(ctx, y, y_stride, uv, uv_stride, src_x, ctx->v_margin_px,
+		    0u, anchor_w, 0u, true);
+		ctx->used_w = anchor_w;
+		ctx->strips_stitched = 1u;
+		ctx->state = CAM_PANO_CAPTURING;
+		st.state = ctx->state;
+		st.direction = 0;
+		st.strip_appended = true;
+		st.strip_width_px = anchor_w;
+		st.canvas_used_w = ctx->used_w;
+		if (out != NULL) *out = st;
+		return true;
+	}
+
+	float dpan_rad = (float)((double)wy * dt_s);
+	ctx->pitch_rad += (float)((double)wx * dt_s);
+	float pitch_deg = (float)((double)ctx->pitch_rad * 180.0 / M_PI);
+	if (fabsf(pitch_deg) > ctx->max_abs_pitch_deg) {
+		ctx->max_abs_pitch_deg = fabsf(pitch_deg);
+	}
+	if (pitch_deg > 4.0f) {
+		st.guide_flags |= CAM_PANO_GUIDE_TILT_UP;
+	} else if (pitch_deg < -4.0f) {
+		st.guide_flags |= CAM_PANO_GUIDE_TILT_DOWN;
+	}
+
+	/* Auto-lock pan direction once cumulative pan reaches 2.5 degrees */
+	if (ctx->direction == 0) {
+		ctx->accum_pan_rad += dpan_rad;
+		float deg = (float)((double)ctx->accum_pan_rad * 180.0 / M_PI);
+		if (fabsf(deg) >= 2.5f) {
+			ctx->direction = (deg > 0.0f) ? 1 : -1;
+			if (ctx->direction < 0) {
+				/* Shift initial anchor block to the right edge so R->L grows cleanly leftward */
+				uint32_t dst_r = ctx->max_canvas_w - ctx->used_w;
+				for (uint32_t r = 0u; r < ctx->canvas_h; r++) {
+					memmove(ctx->canvas_y + (size_t)r * ctx->max_canvas_w + dst_r,
+					    ctx->canvas_y + (size_t)r * ctx->max_canvas_w, ctx->used_w);
+				}
+				for (uint32_t r = 0u; r < ctx->canvas_h / 2u; r++) {
+					memmove(ctx->canvas_uv + (size_t)r * ctx->max_canvas_w + dst_r,
+					    ctx->canvas_uv + (size_t)r * ctx->max_canvas_w, ctx->used_w);
+				}
+			}
+			ctx->pending_dx_px += fabsf(ctx->accum_pan_rad) * ctx->focal_px;
+		}
+	} else {
+		float signed_step = dpan_rad * (float)ctx->direction;
+		if (signed_step < -0.004f) {
+			/* Reject reverse backtrack cleanly without smearing the canvas */
+			ctx->reverse_dropped++;
+			st.guide_flags |= CAM_PANO_GUIDE_REVERSE;
+			st.state = ctx->state;
+			st.direction = ctx->direction;
+			st.canvas_used_w = ctx->used_w;
+			st.total_pan_deg = fabsf((float)((double)ctx->accum_pan_rad * 180.0 / M_PI));
+			st.pitch_drift_deg = pitch_deg;
+			st.pan_rate_deg_s = pan_rate_deg;
+			if (out != NULL) *out = st;
+			return true;
+		}
+		if (signed_step > 0.0f) {
+			ctx->accum_pan_rad += dpan_rad;
+			ctx->pending_dx_px += signed_step * ctx->focal_px;
+		}
+	}
+
+	/* Extract & feather-blend center strip whenever horizontal displacement >= 8 px */
+	if (ctx->direction != 0 && ctx->pending_dx_px >= (float)CAM_PANO_MIN_STRIP_PX) {
+		uint32_t rem = (ctx->max_canvas_w > ctx->used_w) ? ((ctx->max_canvas_w - ctx->used_w) & ~1u) : 0u;
+		uint32_t want_w = ((uint32_t)floorf(ctx->pending_dx_px)) & ~1u;
+		if (want_w > CAM_PANO_MAX_STRIP_PX) want_w = CAM_PANO_MAX_STRIP_PX;
+		if (want_w > ctx->frame_w / 3u) want_w = (ctx->frame_w / 3u) & ~1u;
+		if (want_w > rem) want_w = rem;
+
+		if (want_w >= CAM_PANO_MIN_STRIP_PX) {
+			int32_t dy = (int32_t)llround((double)ctx->pitch_rad * (double)ctx->focal_px);
+			dy = m3_clampi(dy, -(int32_t)ctx->v_margin_px, (int32_t)ctx->v_margin_px);
+			uint32_t src_y = (uint32_t)((int32_t)ctx->v_margin_px + dy) & ~1u;
+			if (src_y + ctx->canvas_h > ctx->frame_h) {
+				src_y = (ctx->frame_h - ctx->canvas_h) & ~1u;
+			}
+			uint32_t src_x = ((ctx->frame_w - want_w) / 2u) & ~1u;
+			uint32_t ov = CAM_PANO_FEATHER_PX;
+			if (ov > ctx->used_w) ov = ctx->used_w;
+
+			if (ctx->direction > 0) {
+				uint32_t dst_x = ctx->used_w;
+				pano_blit_strip(ctx, y, y_stride, uv, uv_stride, src_x, src_y,
+				    dst_x, want_w, ov, true);
+			} else {
+				uint32_t dst_x = ctx->max_canvas_w - ctx->used_w - want_w;
+				pano_blit_strip(ctx, y, y_stride, uv, uv_stride, src_x, src_y,
+				    dst_x, want_w, ov, false);
+			}
+			ctx->used_w += want_w;
+			ctx->pending_dx_px -= (float)want_w;
+			if (ctx->pending_dx_px < 0.0f) ctx->pending_dx_px = 0.0f;
+			ctx->strips_stitched++;
+			st.strip_appended = true;
+			st.strip_width_px = want_w;
+		}
+	}
+
+	float tot_deg = fabsf((float)((double)ctx->accum_pan_rad * 180.0 / M_PI));
+	if (tot_deg >= ctx->max_pan_deg || ctx->used_w + CAM_PANO_MIN_STRIP_PX > ctx->max_canvas_w) {
+		ctx->state = CAM_PANO_DONE;
+		st.guide_flags |= CAM_PANO_GUIDE_MAX_REACHED;
+	}
+
+	st.state = ctx->state;
+	st.direction = ctx->direction;
+	st.canvas_used_w = ctx->used_w;
+	st.total_pan_deg = tot_deg;
+	st.pitch_drift_deg = pitch_deg;
+	st.pan_rate_deg_s = pan_rate_deg;
+	if (out != NULL) *out = st;
+	return true;
+}
+
+bool
+cam_pano_finish(struct cam_pano_ctx *ctx)
+{
+	if (ctx == NULL) return false;
+	if (ctx->state == CAM_PANO_CAPTURING || ctx->state == CAM_PANO_ARMED || ctx->state == CAM_PANO_FINISHING) {
+		ctx->state = (ctx->used_w > 0u) ? CAM_PANO_DONE : CAM_PANO_ABORTED;
+	}
+	return ctx->state == CAM_PANO_DONE;
+}
+
+void
+cam_pano_abort(struct cam_pano_ctx *ctx)
+{
+	if (ctx == NULL) return;
+	ctx->state = CAM_PANO_ABORTED;
+}
+
+bool
+cam_pano_export_nv12(const struct cam_pano_ctx *ctx,
+    uint8_t **out_y, uint8_t **out_uv, uint32_t *out_w, uint32_t *out_h)
+{
+	if (ctx == NULL || out_y == NULL || out_uv == NULL || out_w == NULL || out_h == NULL) {
+		return false;
+	}
+	if ((ctx->state != CAM_PANO_DONE && ctx->state != CAM_PANO_CAPTURING) ||
+	    ctx->canvas_y == NULL || ctx->canvas_uv == NULL ||
+	    ctx->used_w < 2u || ctx->canvas_h < 2u) {
+		return false;
+	}
+	uint32_t w = ctx->used_w & ~1u;
+	uint32_t h = ctx->canvas_h & ~1u;
+	uint32_t x0 = (ctx->direction < 0) ? (ctx->max_canvas_w - w) : 0u;
+	uint8_t *oy = (uint8_t *)malloc((size_t)w * (size_t)h);
+	uint8_t *ouv = (uint8_t *)malloc((size_t)w * (size_t)(h / 2u));
+	if (oy == NULL || ouv == NULL) {
+		free(oy);
+		free(ouv);
+		return false;
+	}
+	for (uint32_t r = 0u; r < h; r++) {
+		memcpy(oy + (size_t)r * w, ctx->canvas_y + (size_t)r * ctx->max_canvas_w + x0, w);
+	}
+	for (uint32_t r = 0u; r < h / 2u; r++) {
+		memcpy(ouv + (size_t)r * w, ctx->canvas_uv + (size_t)r * ctx->max_canvas_w + x0, w);
+	}
+	*out_y = oy;
+	*out_uv = ouv;
+	*out_w = w;
+	*out_h = h;
+	return true;
+}

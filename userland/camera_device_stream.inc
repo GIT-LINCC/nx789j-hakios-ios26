@@ -598,6 +598,70 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 
 	((pixel_buffer_handler)out->handler)(pb, pts);
 	if (!is_still) {
+		/* Phase M3: Hybrid gyro tracker + opt-in 8-frame ZSL ring & gyro-guided Panorama strip capture */
+		bool want_zsl = s->still_zsl_wanted ||
+		    rigging_switch_on("REDWOOD_ZSL_RING", "/private/var/tmp/redwood_zsl_ring");
+		bool want_pano = s->pano_active ||
+		    rigging_switch_on("REDWOOD_PANO_ACTIVE", "/private/var/tmp/redwood_pano_active");
+		if ((want_zsl || want_pano) && pf != PF_BGRA && out == &s->out[0]) {
+			static mach_timebase_info_data_t m3_tb;
+			if (m3_tb.denom == 0) mach_timebase_info(&m3_tb);
+			uint64_t pts_ns = (uint64_t)((double)f->time * (double)m3_tb.numer / (double)m3_tb.denom);
+			float hfov = (s->camera != NULL && s->camera->field_of_view > 10.0)
+			    ? (float)s->camera->field_of_view : 69.0f;
+			CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+			const uint8_t *yp = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+			size_t ys = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+			const uint8_t *cp = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+			size_t cs = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+			struct cam_gyro_sample g;
+			cam_gyro_tracker_update_nv12(&s->gyro_tracker, pts_ns, yp, ys, width, height, hfov, &g);
+			if (want_zsl) {
+				struct cam_zsl_meta zm;
+				memset(&zm, 0, sizeof(zm));
+				zm.sequence = f->sequence;
+				zm.pts_ns = pts_ns;
+				zm.sensor = f->sensor;
+				zm.width = width;
+				zm.height = height;
+				zm.video_range = vr;
+				zm.exposure_ns = (uint64_t)f->exposure_lines * (uint64_t)f->line_ns;
+				zm.analog_gain = (f->gain_unity > 0u) ? ((float)f->gain / (float)f->gain_unity) : 1.0f;
+				zm.digital_gain = isp->digital;
+				zm.lux_index = s->last_lux;
+				zm.cct = s->last_cct;
+				zm.wb[0] = isp->wb[0]; zm.wb[1] = isp->wb[1]; zm.wb[2] = isp->wb[2];
+				zm.zoom = isp->zoom;
+				zm.af_sharpness = s->last_af_sharpness;
+				zm.af_pos = s->last_af_pos;
+				zm.af_settled = s->last_af_settled;
+				zm.ae_settled = !isp_ae_pending(isp, f);
+				zm.gyro_mag_rad_s = cam_gyro_magnitude(&g);
+				zm.flash_on = isp->flash_on;
+				(void)cam_zsl_ring_push(&s->zsl_ring, &zm, yp, ys, cp, cs);
+			}
+			if (want_pano) {
+				if (s->pano_ctx.state == CAM_PANO_IDLE || s->pano_ctx.state == CAM_PANO_DONE ||
+				    s->pano_ctx.state == CAM_PANO_ABORTED) {
+					(void)cam_pano_start(&s->pano_ctx, width, height, hfov, 8192u, 240.0f);
+				}
+				struct cam_pano_step_out po;
+				if (cam_pano_feed_frame(&s->pano_ctx, pts_ns, &g, yp, ys, cp, cs, &po) &&
+				    (po.guide_flags != CAM_PANO_GUIDE_OK || po.state == CAM_PANO_DONE)) {
+					if ((s->pano_ctx.strips_stitched % 15u) == 0u || po.state == CAM_PANO_DONE) {
+						say("pano: st=%d dir=%d w=%u strips=%u pan=%.1fdeg pitch=%.1fdeg rate=%.1fdps guide=%#x",
+						    (int)po.state, po.direction, po.canvas_used_w, s->pano_ctx.strips_stitched,
+						    po.total_pan_deg, po.pitch_drift_deg, po.pan_rate_deg_s, po.guide_flags);
+					}
+				}
+			} else if (s->pano_ctx.state == CAM_PANO_CAPTURING) {
+				(void)cam_pano_finish(&s->pano_ctx);
+				say("pano: finished canvas %ux%u (%u strips, max_pitch=%.1fdeg)",
+				    s->pano_ctx.used_w, s->pano_ctx.canvas_h, s->pano_ctx.strips_stitched,
+				    s->pano_ctx.max_abs_pitch_deg);
+			}
+			CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+		}
 		if (out->held[out->held_next] != NULL) {
 			CVPixelBufferRelease(out->held[out->held_next]);
 		}
@@ -628,6 +692,7 @@ struct still_job {
 	uint8_t        *burst_buf;       /* extra (burst_count-1) RAW10 frames for MFNR; NULL for 1F */
 	uint32_t        burst_raw_bytes; /* bytes per RAW10 frame */
 	uint32_t        burst_count;     /* 5 for MFNR, 1 for 1F */
+	bool            save_dng;        /* Phase M3: also write standard DNG 1.4 / ProRAW file */
 };
 
 static void
@@ -723,6 +788,31 @@ still_run(void *context)
 		}
 		render_picture(j->out, j->pb, j->pf, j->width, j->height, &j->isp, f, raw, true,
 		    bcnt >= 5u ? burst_ptrs : NULL, bcnt);
+		if (j->save_dng && j->frame_bytes > f->header_bytes) {
+			struct cam_dng_params dp;
+			memset(&dp, 0, sizeof(dp));
+			dp.frame = f;
+			dp.raw10 = raw;
+			dp.raw10_bytes = (size_t)(j->frame_bytes - f->header_bytes);
+			dp.wb[0] = j->isp.wb[0]; dp.wb[1] = j->isp.wb[1]; dp.wb[2] = j->isp.wb[2];
+			memcpy(dp.ccm, j->isp.ccm, sizeof(dp.ccm));
+			dp.has_ccm = true;
+			dp.baseline_ev = (j->isp.bias > 0.0f) ? log2f(j->isp.bias) : 0.0f;
+			dp.exif_orientation = j->env.exif_orientation;
+			char dng_path[160];
+			size_t dng_sz = 0u;
+			snprintf(dng_path, sizeof(dng_path), "/private/var/mobile/Media/DCIM/100APPLE/IMG_RAW_%llu.DNG",
+			    (unsigned long long)f->sequence);
+			if (!cam_dng_write_file(&dp, dng_path, &dng_sz)) {
+				snprintf(dng_path, sizeof(dng_path), "/private/var/tmp/IMG_RAW_%llu.DNG",
+				    (unsigned long long)f->sequence);
+				(void)cam_dng_write_file(&dp, dng_path, &dng_sz);
+			}
+			if (dng_sz > 0u) {
+				say("dng: wrote DNG 1.4 ProRAW %s (%zu B, s%u %ux%u)",
+				    dng_path, dng_sz, f->sensor, f->width, f->height);
+			}
+		}
 		free(j->burst_buf);
 		j->burst_buf = NULL;
 		j->burst_count = 0u;
@@ -802,6 +892,7 @@ still_prepare(struct stream *s, struct output *out, const struct isp *isp, uint3
 	j->height = height;
 	j->frame_bytes = frame_bytes;
 	j->slot_idx = slot_idx;
+	j->save_dng = s->still_dng_wanted;
 	return j;
 }
 
@@ -2415,6 +2506,24 @@ worker(void *context)
 			}
 		}
 		isp.zoom = s->zoom;
+		/* Phase M3: Seamless multi-lens zoom handoff controller (0.5x UW <-> 1x Main <-> 2x ISZ <-> 10x) */
+		if (s->camera->sensor == 1u || s->camera->sensor == 3u) {
+			uint64_t now_ms_z = (uint64_t)((double)now * (double)tb.numer / (double)tb.denom / 1e6);
+			struct cam_zoom_decision zdec;
+			cam_zoom_ctrl_step(&s->zoom_ctrl, s->zoom, now_ms_z, lux, isp.wb, isp.drc, &zdec);
+			if (zdec.in_transition) {
+				isp.wb[0] = zdec.smooth_wb[0];
+				isp.wb[1] = 1.0f;
+				isp.wb[2] = zdec.smooth_wb[2];
+				isp_set_drc_direct(&isp, zdec.smooth_drc);
+			}
+			if (zdec.sensor_switched) {
+				say("zoom-handoff: req=%.2fx -> s%u sub=%.2fx isz=%u ev_scale=%.2f (switches=%u hyst_blk=%u)",
+				    zdec.requested_zoom, zdec.active_sensor, zdec.sensor_sub_zoom,
+				    zdec.isz_active ? 1u : 0u, zdec.smooth_ev_scale,
+				    s->zoom_ctrl.switch_count, s->zoom_ctrl.hysteresis_blocked);
+			}
+		}
 		isp.turned = s->camera->turned;
 		isp.rotate_deg = 0;
 		if (s->camera->sensor == 2) {
@@ -2452,6 +2561,9 @@ worker(void *context)
 		}
 		s->last_lux = lux;
 		s->last_cct = cct;
+		s->last_af_sharpness = af.sharpness;
+		s->last_af_pos = af.at;
+		s->last_af_settled = af.settled;
 		af_now = s->af_now;
 		s->af_now = false;
 		if (af_now) {
@@ -2703,6 +2815,17 @@ worker(void *context)
 				say("live-photo: captured still with %u buffered timeline frames (window=%.2fs)",
 				    s->live_ring_count, (double)s->live_ring_count / 30.0);
 			}
+			if (s->still_zsl_wanted && s->zsl_ring.count > 0u) {
+				uint64_t sh_ns = (uint64_t)((double)now * (double)tb.numer / (double)tb.denom);
+				float zscore = 0.0f;
+				int zidx = cam_zsl_ring_pick_best(&s->zsl_ring, sh_ns, CAM_ZSL_DEFAULT_MAX_AGE_NS, &zscore);
+				if (zidx >= 0) {
+					const struct cam_zsl_meta *zm = &s->zsl_ring.slots[zidx].meta;
+					say("zsl: picked slot=%d seq=%llu score=%.1f (sharp=%.3f af_st=%u gyro=%.3frad/s, ring=%u)",
+					    zidx, (unsigned long long)zm->sequence, zscore, zm->af_sharpness,
+					    zm->af_settled ? 1u : 0u, zm->gyro_mag_rad_s, s->zsl_ring.count);
+				}
+			}
 			if (s->stills_wanted == 0) {
 				if (s->flash_lit && s->torch >= 0) {
 					(void)flash_strobe_off(s->torch);
@@ -2724,6 +2847,8 @@ worker(void *context)
 				s->flash_lit = false;
 				s->still_flash_wanted = false;
 				s->still_night_wanted = false;
+				s->still_dng_wanted = false;
+				s->still_zsl_wanted = false;
 			}
 		}
 		pthread_mutex_unlock(&s->lock);
@@ -2855,6 +2980,8 @@ stream_stop(CMBaseObjectRef o)
 	for (int i = 0; i < OUTPUTS; i++) {
 		isp_tnr_destroy(&s->out[i].tnr);
 	}
+	cam_zsl_ring_destroy(&s->zsl_ring);
+	cam_pano_destroy(&s->pano_ctx);
 	pthread_mutex_lock(&s->lock);
 	for (int i = 0; i < STILL_POOL_SLOTS; i++) {
 		if (!s->still_pool[i].busy && s->still_pool[i].buf != NULL) {
@@ -2870,6 +2997,9 @@ stream_stop(CMBaseObjectRef o)
 	s->still_flash_wanted = false;
 	s->still_redeye_wanted = false;
 	s->still_night_wanted = false;
+	s->still_dng_wanted = false;
+	s->still_zsl_wanted = false;
+	s->pano_active = false;
 	s->stills_wanted = 0;
 	s->still_wait_frames = 0;
 	pthread_mutex_unlock(&s->lock);
@@ -3028,6 +3158,10 @@ stream_create(CFAllocatorRef allocator, const struct camera *camera, CFStringRef
 	s->af_window[2] = s->af_window[3] = 0.7f;
 	s->camera = camera;
 	s->port = port;
+	cam_gyro_tracker_init(&s->gyro_tracker);
+	cam_zsl_ring_init(&s->zsl_ring);
+	cam_zoom_ctrl_init(&s->zoom_ctrl, camera != NULL ? camera->sensor : 1u);
+	cam_pano_init(&s->pano_ctx);
 	for (int i = 0; i < OUTPUTS; i++) {
 		s->out[i].name = output_names[i];
 	}
