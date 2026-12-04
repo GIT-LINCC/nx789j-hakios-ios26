@@ -475,6 +475,9 @@ struct stream {
 	bool            af_window_changed;
 	bool            af_lock_after;
 	bool            af_locked;
+	bool            ae_locked;
+	bool            awb_locked;
+	bool            portrait_mode;
 	int64_t         focus_cmdid;
 	float           af_window[4];
 	struct output   out[OUTPUTS];
@@ -489,9 +492,19 @@ struct stream {
 	int             flash_mode;     /* 0 ForceFlashOff, 1 ForceFlashOn, 2 Auto */
 	bool            still_flash_wanted;
 	bool            still_redeye_wanted;
+	bool            still_night_wanted;
 	bool            flash_lit;
 	float           last_lux, last_cct;
 	uint64_t        frames, stills_given;
+	/* Opt-in Live Photo circular timeline ring (REDWOOD_LIVE_PHOTO=1; 90 frames = 3s @ 30fps) */
+	struct {
+		uint64_t pts_mach;
+		uint64_t sequence;
+		uint32_t width;
+		uint32_t height;
+	} live_ring[90];
+	uint32_t        live_ring_head;
+	uint32_t        live_ring_count;
 };
 
 static struct stream *
@@ -885,6 +898,9 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 					CFNumberGetValue(values[i], kCFNumberSInt64Type, &on);
 				}
 				out->enabled = on != 0;
+				if (strcmp(out->name, "Depth") == 0) {
+					s->portrait_mode = (on != 0);
+				}
 			} else {
 				CFTypeRef h = values[i] != NULL && CFGetTypeID(values[i]) == CFDictionaryGetTypeID() ?
 				    CFDictionaryGetValue(values[i], CFSTR("PixelBufferHandler")) : NULL;
@@ -941,14 +957,38 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		device_orientation_set(s, value);
 		return 0;
 	}
+	if (key_is(key, "LockAENow") || key_is(key, "UnlockAENow") ||
+	    key_is(key, "LockAWBNow") || key_is(key, "UnlockAWBNow")) {
+		bool lock_ae = key_is(key, "LockAENow");
+		bool unlock_ae = key_is(key, "UnlockAENow");
+		bool lock_awb = key_is(key, "LockAWBNow");
+		pthread_mutex_lock(&s->lock);
+		if (lock_ae) {
+			s->ae_locked = true;
+		} else if (unlock_ae) {
+			s->ae_locked = false;
+		} else if (lock_awb) {
+			s->awb_locked = true;
+		} else {
+			s->awb_locked = false;
+		}
+		pthread_mutex_unlock(&s->lock);
+		say("stream: %s (ae_locked=%d awb_locked=%d)",
+		    lock_ae ? "LockAENow" : (unlock_ae ? "UnlockAENow" : (lock_awb ? "LockAWBNow" : "UnlockAWBNow")),
+		    s->ae_locked ? 1 : 0, s->awb_locked ? 1 : 0);
+		return 0;
+	}
 	if (key_is(key, "StillImageCaptureNow")) {
 		pthread_mutex_lock(&s->lock);
 		int fm = s->flash_mode;
 		bool redeye = false;
+		bool night_req = false;
 
 		if (value != NULL && CFGetTypeID(value) == CFDictionaryGetTypeID()) {
 			fm = parse_flash_mode(CFDictionaryGetValue(value, CFSTR("FlashMode")), fm);
 			redeye = dict_bool(value, CFSTR("GenerateRedEyeAuxiliaryImage"));
+			night_req = dict_bool(value, CFSTR("DigitalFlashCapture")) ||
+			    dict_bool(value, CFSTR("NightModeCapture"));
 			CFTypeRef ov = CFDictionaryGetValue(value, CFSTR("BracketedCaptureOverrides"));
 
 			if (ov != NULL && CFGetTypeID(ov) == CFDictionaryGetTypeID()) {
@@ -957,6 +997,9 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		}
 		if (s->torch >= 0 && (redeye || fm == 1 || (fm == 2 && s->last_lux > 320.0f))) {
 			s->still_flash_wanted = true;
+			s->still_night_wanted = false;
+		} else {
+			s->still_night_wanted = night_req || (fm == 0 && s->last_lux >= 370.0f);
 		}
 		if (redeye) {
 			s->still_redeye_wanted = true;
@@ -1178,7 +1221,8 @@ redwood_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, 
 		if (port == NULL) {
 			continue;
 		}
-		int torch_fd = cameras[i].sensor == 1 ? open("/dev/redwood-torch", O_RDWR) : -1;
+		/* Stock DTS: both Rear Wide (camera-flash1) and Rear Ultra-Wide (camera-flash3) bind PM8550 flash LED */
+		int torch_fd = (cameras[i].sensor == 1 || cameras[i].sensor == 3) ? open("/dev/redwood-torch", O_RDWR) : -1;
 		int probed = camera_native_probe(cameras[i].sensor, &profile);
 
 		if (probed < 0 && torch_fd < 0) {

@@ -3756,3 +3756,402 @@ isp_tune(struct isp *isp, float lux_index, float cct)
 	}
 	isp->lsc.on = true;
 }
+
+/*
+ * Front Under-Display Camera (OV16A1Q UDC) optical veiling-glare floor removal & local clarity
+ * restoration calibrated to stock mfnr_network_denoise_config_underdisplay.xml (clahe_strength=0.5f)
+ * and defg_data.txt. Operates strictly in-place on NV12 with zero dynamic heap allocation.
+ */
+void
+isp_apply_udc_dehaze_nv12(const struct isp *isp, const struct redwood_camera_frame *f, uint8_t *y,
+    size_t y_stride, uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, bool video_range)
+{
+	if (y == NULL || uv == NULL || width < 16u || height < 16u ||
+	    y_stride < width || uv_stride < width) {
+		return;
+	}
+	const int ymin = video_range ? 16 : 0;
+	const int ymax = video_range ? 235 : 255;
+	const int cmin = video_range ? 16 : 0;
+	const int cmax = video_range ? 240 : 255;
+	const int yspan = ymax - ymin;
+
+	/* 1. Subsampled 256-bin Y histogram + 16x12 coarse local-mean background grid (zero malloc). */
+	uint32_t hist[256] = { 0 };
+	uint32_t total = 0u;
+	uint32_t grid_sum[12][16];
+	uint32_t grid_cnt[12][16];
+	memset(grid_sum, 0, sizeof(grid_sum));
+	memset(grid_cnt, 0, sizeof(grid_cnt));
+
+	uint32_t step = (width >= 1280u && height >= 960u) ? 4u : 2u;
+	for (uint32_t row = 0u; row < height; row += step) {
+		const uint8_t *yr = y + (size_t)row * y_stride;
+		uint32_t gy = (row * 12u) / height;
+		if (gy >= 12u) gy = 11u;
+		for (uint32_t col = 0u; col < width; col += step) {
+			uint8_t v = yr[col];
+			hist[v]++;
+			total++;
+			uint32_t gx = (col * 16u) / width;
+			if (gx >= 16u) gx = 15u;
+			grid_sum[gy][gx] += v;
+			grid_cnt[gy][gx]++;
+		}
+	}
+	if (total < 16u) {
+		return;
+	}
+
+	uint32_t p2_target = (total * 2u) / 100u;
+	uint32_t p98_target = (total * 98u) / 100u;
+	uint32_t acc = 0u;
+	int p2 = ymin, p98 = ymax;
+	bool got_p2 = false;
+	for (int i = 0; i < 256; i++) {
+		acc += hist[i];
+		if (!got_p2 && acc >= p2_target) {
+			p2 = i;
+			got_p2 = true;
+		}
+		if (acc >= p98_target) {
+			p98 = i;
+			break;
+		}
+	}
+
+	/* 2. Estimate OLED diffraction veiling-glare floor (gentler at high ISO to preserve shadow cleanliness). */
+	float gain_x = 1.0f;
+	if (f != NULL && f->gain_unity > 0u && f->gain > 0u) {
+		gain_x = (float)f->gain / (float)f->gain_unity;
+	}
+	if (isp != NULL && isfinite(isp->digital) && isp->digital > 1.0f) {
+		gain_x *= isp->digital;
+	}
+	float iso_atten = (gain_x > 8.0f) ? 0.55f : ((gain_x > 4.0f) ? 0.78f : 1.0f);
+
+	int contrast_span = p98 - p2;
+	int excess_veil = p2 - (ymin + 4);
+	int max_veil = contrast_span / 5;
+	if (max_veil > 26) max_veil = 26;
+	if (max_veil < 0) max_veil = 0;
+	if (excess_veil < 0) excess_veil = 0;
+	if (excess_veil > max_veil) excess_veil = max_veil;
+
+	float veil_sub = (float)excess_veil * 0.65f * iso_atten;
+	float stretch_den = (float)yspan - veil_sub;
+	if (stretch_den < 64.0f) {
+		stretch_den = 64.0f;
+	}
+
+	uint8_t y_lut[256];
+	for (int i = 0; i < 256; i++) {
+		float v = (float)(i - ymin) - veil_sub;
+		if (v < 0.0f) {
+			/* Soft shadow toe avoids hard black crush under OLED veil subtraction */
+			v = 0.0f;
+		}
+		float out_f = (float)ymin + (v * (float)yspan) / stretch_den;
+		int oi = (int)(out_f + 0.5f);
+		if (oi < ymin) oi = ymin;
+		if (oi > ymax) oi = ymax;
+		y_lut[i] = (uint8_t)oi;
+	}
+
+	/* 3. Smooth 16x12 local mean map in post-LUT domain for stock clahe_strength=0.5 micro-clarity recovery. */
+	uint8_t bg_grid[12][16];
+	for (int gy = 0; gy < 12; gy++) {
+		for (int gx = 0; gx < 16; gx++) {
+			uint32_t m = grid_cnt[gy][gx] > 0u ? (grid_sum[gy][gx] / grid_cnt[gy][gx]) : (uint32_t)ymin;
+			if (m > 255u) m = 255u;
+			bg_grid[gy][gx] = y_lut[m];
+		}
+	}
+	int local_k = (int)(36.0f * iso_atten + 0.5f); /* ~0.14x local contrast lift (stock clahe_strength=0.5) */
+
+	for (uint32_t row = 0u; row < height; row++) {
+		uint8_t *yr = y + (size_t)row * y_stride;
+		uint32_t fy_q8 = (row * 11u * 256u) / (height > 1u ? (height - 1u) : 1u);
+		uint32_t gy0 = fy_q8 >> 8;
+		uint32_t gy1 = (gy0 < 11u) ? (gy0 + 1u) : 11u;
+		uint32_t wy = fy_q8 & 255u;
+		for (uint32_t col = 0u; col < width; col++) {
+			int base = (int)y_lut[yr[col]];
+			uint32_t fx_q8 = (col * 15u * 256u) / (width > 1u ? (width - 1u) : 1u);
+			uint32_t gx0 = fx_q8 >> 8;
+			uint32_t gx1 = (gx0 < 15u) ? (gx0 + 1u) : 15u;
+			uint32_t wx = fx_q8 & 255u;
+			int b0 = ((int)bg_grid[gy0][gx0] * (256 - (int)wx) + (int)bg_grid[gy0][gx1] * (int)wx) >> 8;
+			int b1 = ((int)bg_grid[gy1][gx0] * (256 - (int)wx) + (int)bg_grid[gy1][gx1] * (int)wx) >> 8;
+			int bg = (b0 * (256 - (int)wy) + b1 * (int)wy) >> 8;
+			int delta = ((base - bg) * local_k) >> 8;
+			if (delta > 16) delta = 16;
+			if (delta < -16) delta = -16;
+			int out = base + delta;
+			if (out < ymin) out = ymin;
+			if (out > ymax) out = ymax;
+			yr[col] = (uint8_t)out;
+		}
+	}
+
+	/* 4. Mild chroma restoration for OLED-diffraction desaturation (capped <= 1.12x to keep skin natural). */
+	float uv_scale = 1.0f + 0.10f * (veil_sub / 16.0f);
+	if (uv_scale > 1.12f) uv_scale = 1.12f;
+	if (uv_scale > 1.01f) {
+		uint8_t uv_lut[256];
+		for (int i = 0; i < 256; i++) {
+			float d = ((float)i - 128.0f) * uv_scale + 128.0f;
+			int oi = (int)(d + 0.5f);
+			if (oi < cmin) oi = cmin;
+			if (oi > cmax) oi = cmax;
+			uv_lut[i] = (uint8_t)oi;
+		}
+		uint32_t uv_h = height / 2u;
+		uint32_t uv_w = width & ~1u;
+		for (uint32_t row = 0u; row < uv_h; row++) {
+			uint8_t *cr = uv + (size_t)row * uv_stride;
+			for (uint32_t col = 0u; col < uv_w; col++) {
+				cr[col] = uv_lut[cr[col]];
+			}
+		}
+	}
+}
+
+/*
+ * Stock Night Mode shadow lift & highlight-preserving curve calibrated to
+ * mfnr_network_denoise_config_night.xml (brighten_factor=1.25f).
+ */
+void
+isp_apply_night_enhance_nv12(uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride,
+    uint32_t width, uint32_t height, bool video_range, float strength)
+{
+	if (y == NULL || uv == NULL || width < 4u || height < 4u ||
+	    y_stride < width || uv_stride < width) {
+		return;
+	}
+	if (!isfinite(strength) || strength <= 0.0f) {
+		return;
+	}
+	if (strength > 1.5f) {
+		strength = 1.5f;
+	}
+	const int ymin = video_range ? 16 : 0;
+	const int ymax = video_range ? 235 : 255;
+	const float yspan = (float)(ymax - ymin);
+	const float boost = 0.25f * strength; /* stock brighten_factor = 1.25f at strength=1.0 */
+
+	uint8_t y_lut[256];
+	for (int i = 0; i < 256; i++) {
+		float yn = ((float)i - (float)ymin) / yspan;
+		if (yn < 0.0f) yn = 0.0f;
+		if (yn > 1.0f) yn = 1.0f;
+		float roll = 1.0f - yn;
+		float lift = yn * (1.0f + boost * roll * sqrtf(roll));
+		if (lift > 1.0f) lift = 1.0f;
+		int oi = (int)((float)ymin + lift * yspan + 0.5f);
+		if (oi < ymin) oi = ymin;
+		if (oi > ymax) oi = ymax;
+		y_lut[i] = (uint8_t)oi;
+	}
+
+	/* Deep-shadow chroma suppression prevents low-light color blotches after shadow lift. */
+	const uint32_t uv_h = height / 2u;
+	const uint32_t uv_w = width & ~1u;
+	for (uint32_t row = 0u; row < uv_h; row++) {
+		const uint8_t *y0 = y + (size_t)(row * 2u) * y_stride;
+		uint8_t *cr = uv + (size_t)row * uv_stride;
+		for (uint32_t col = 0u; col + 1u < uv_w; col += 2u) {
+			int luma = (int)y0[col];
+			if (luma < ymin + 24) {
+				int cb = (int)cr[col] - 128;
+				int cv = (int)cr[col + 1u] - 128;
+				cr[col] = (uint8_t)(128 + ((cb * 218) >> 8));
+				cr[col + 1u] = (uint8_t)(128 + ((cv * 218) >> 8));
+			}
+		}
+	}
+	for (uint32_t row = 0u; row < height; row++) {
+		uint8_t *yr = y + (size_t)row * y_stride;
+		for (uint32_t col = 0u; col < width; col++) {
+			yr[col] = y_lut[yr[col]];
+		}
+	}
+}
+
+/*
+ * Lightweight focus-aware Portrait background bokeh transition: builds a 1/4-scale 2-pass
+ * Gaussian-blurred background buffer and blends smoothly outside the focus subject ellipse.
+ */
+void
+isp_apply_portrait_bokeh_nv12(uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride,
+    uint32_t width, uint32_t height, float focus_cx, float focus_cy, float strength)
+{
+	if (y == NULL || uv == NULL || width < 32u || height < 32u ||
+	    y_stride < width || uv_stride < width || !isfinite(strength) || strength <= 0.01f) {
+		return;
+	}
+	if (!isfinite(focus_cx) || focus_cx < 0.05f || focus_cx > 0.95f) focus_cx = 0.5f;
+	if (!isfinite(focus_cy) || focus_cy < 0.05f || focus_cy > 0.95f) focus_cy = 0.5f;
+	if (strength > 1.0f) strength = 1.0f;
+
+	uint32_t dw = width / 4u;
+	uint32_t dh = height / 4u;
+	if (dw < 8u || dh < 8u) {
+		return;
+	}
+	size_t dsz = (size_t)dw * (size_t)dh;
+	uint8_t *by = (uint8_t *)malloc(dsz * 2u);
+	uint8_t *buv = (uint8_t *)malloc(dsz * 2u);
+	if (by == NULL || buv == NULL) {
+		free(by);
+		free(buv);
+		return;
+	}
+	uint8_t *by_tmp = by + dsz;
+	uint8_t *buv_tmp = buv + dsz; /* interleaved U,V at (dw/2)*2 = dw bytes/row, dh/2 rows -> dsz/2 <= dsz */
+
+	/* Downsample 4x4 Y into dw x dh */
+	for (uint32_t r = 0u; r < dh; r++) {
+		uint32_t sr = r * 4u;
+		for (uint32_t c = 0u; c < dw; c++) {
+			uint32_t sc = c * 4u;
+			uint32_t s = 0u;
+			for (uint32_t dy = 0u; dy < 4u; dy++) {
+				const uint8_t *p = y + (size_t)(sr + dy) * y_stride + sc;
+				s += p[0] + p[1] + p[2] + p[3];
+			}
+			by[(size_t)r * dw + c] = (uint8_t)((s + 8u) >> 4);
+		}
+	}
+	/* 2-pass separable [1 4 6 4 1]/16 Gaussian blur on Y */
+	for (int pass = 0; pass < 2; pass++) {
+		for (uint32_t r = 0u; r < dh; r++) {
+			const uint8_t *src = by + (size_t)r * dw;
+			uint8_t *dst = by_tmp + (size_t)r * dw;
+			for (uint32_t c = 0u; c < dw; c++) {
+				uint32_t cm2 = (c >= 2u) ? (c - 2u) : 0u;
+				uint32_t cm1 = (c >= 1u) ? (c - 1u) : 0u;
+				uint32_t cp1 = (c + 1u < dw) ? (c + 1u) : (dw - 1u);
+				uint32_t cp2 = (c + 2u < dw) ? (c + 2u) : (dw - 1u);
+				dst[c] = (uint8_t)((src[cm2] + 4u * src[cm1] + 6u * src[c] + 4u * src[cp1] + src[cp2] + 8u) >> 4);
+			}
+		}
+		for (uint32_t r = 0u; r < dh; r++) {
+			uint32_t rm2 = (r >= 2u) ? (r - 2u) : 0u;
+			uint32_t rm1 = (r >= 1u) ? (r - 1u) : 0u;
+			uint32_t rp1 = (r + 1u < dh) ? (r + 1u) : (dh - 1u);
+			uint32_t rp2 = (r + 2u < dh) ? (r + 2u) : (dh - 1u);
+			const uint8_t *r0 = by_tmp + (size_t)rm2 * dw;
+			const uint8_t *r1 = by_tmp + (size_t)rm1 * dw;
+			const uint8_t *r2 = by_tmp + (size_t)r * dw;
+			const uint8_t *r3 = by_tmp + (size_t)rp1 * dw;
+			const uint8_t *r4 = by_tmp + (size_t)rp2 * dw;
+			uint8_t *dst = by + (size_t)r * dw;
+			for (uint32_t c = 0u; c < dw; c++) {
+				dst[c] = (uint8_t)((r0[c] + 4u * r1[c] + 6u * r2[c] + 4u * r3[c] + r4[c] + 8u) >> 4);
+			}
+		}
+	}
+
+	/* Downsample & blur UV at (dw_uv x dh_uv) = (dw/2 pairs x dh/2 rows) */
+	uint32_t udw = dw / 2u;
+	uint32_t udh = dh / 2u;
+	if (udw >= 4u && udh >= 4u) {
+		for (uint32_t r = 0u; r < udh; r++) {
+			const uint8_t *sr0 = uv + (size_t)(r * 4u) * uv_stride;
+			const uint8_t *sr1 = uv + (size_t)(r * 4u + 2u) * uv_stride;
+			uint8_t *dst = buv + (size_t)r * (size_t)(udw * 2u);
+			for (uint32_t c = 0u; c < udw; c++) {
+				uint32_t sc = c * 8u;
+				uint32_t su = sr0[sc] + sr0[sc + 2u] + sr1[sc] + sr1[sc + 2u];
+				uint32_t sv = sr0[sc + 1u] + sr0[sc + 3u] + sr1[sc + 1u] + sr1[sc + 3u];
+				dst[c * 2u + 0u] = (uint8_t)((su + 2u) >> 2);
+				dst[c * 2u + 1u] = (uint8_t)((sv + 2u) >> 2);
+			}
+		}
+		for (uint32_t r = 0u; r < udh; r++) {
+			const uint8_t *src = buv + (size_t)r * (size_t)(udw * 2u);
+			uint8_t *dst = buv_tmp + (size_t)r * (size_t)(udw * 2u);
+			for (uint32_t c = 0u; c < udw; c++) {
+				uint32_t cm1 = (c >= 1u) ? (c - 1u) : 0u;
+				uint32_t cp1 = (c + 1u < udw) ? (c + 1u) : (udw - 1u);
+				dst[c * 2u + 0u] = (uint8_t)((src[cm1 * 2u + 0u] + 2u * src[c * 2u + 0u] + src[cp1 * 2u + 0u] + 2u) >> 2);
+				dst[c * 2u + 1u] = (uint8_t)((src[cm1 * 2u + 1u] + 2u * src[c * 2u + 1u] + src[cp1 * 2u + 1u] + 2u) >> 2);
+			}
+		}
+		for (uint32_t r = 0u; r < udh; r++) {
+			uint32_t rm1 = (r >= 1u) ? (r - 1u) : 0u;
+			uint32_t rp1 = (r + 1u < udh) ? (r + 1u) : (udh - 1u);
+			const uint8_t *r0 = buv_tmp + (size_t)rm1 * (size_t)(udw * 2u);
+			const uint8_t *r1 = buv_tmp + (size_t)r * (size_t)(udw * 2u);
+			const uint8_t *r2 = buv_tmp + (size_t)rp1 * (size_t)(udw * 2u);
+			uint8_t *dst = buv + (size_t)r * (size_t)(udw * 2u);
+			for (uint32_t c = 0u; c < udw * 2u; c++) {
+				dst[c] = (uint8_t)((r0[c] + 2u * r1[c] + r2[c] + 2u) >> 2);
+			}
+		}
+	}
+
+	/* Blend blurred background outside focus ellipse (rx=0.28, ry=0.38 sharp -> smooth feather to 1.0) */
+	const float inv_w = 1.0f / (float)width;
+	const float inv_h = 1.0f / (float)height;
+	const float inv_rx = 1.0f / 0.28f;
+	const float inv_ry = 1.0f / 0.38f;
+	for (uint32_t row = 0u; row < height; row++) {
+		uint8_t *yr = y + (size_t)row * y_stride;
+		float ny = ((float)row * inv_h - focus_cy) * inv_ry;
+		float ny2 = ny * ny;
+		uint32_t dr0 = row / 4u;
+		uint32_t dr1 = (dr0 + 1u < dh) ? (dr0 + 1u) : (dh - 1u);
+		uint32_t wy = (row & 3u) * 64u;
+		const uint8_t *br0 = by + (size_t)dr0 * dw;
+		const uint8_t *br1 = by + (size_t)dr1 * dw;
+		for (uint32_t col = 0u; col < width; col++) {
+			float nx = ((float)col * inv_w - focus_cx) * inv_rx;
+			float r2 = nx * nx + ny2;
+			if (r2 <= 1.0f) {
+				continue;
+			}
+			float t = (sqrtf(r2) - 1.0f) * 1.4f;
+			if (t > 1.0f) t = 1.0f;
+			uint32_t a = (uint32_t)(t * t * (3.0f - 2.0f * t) * strength * 256.0f + 0.5f);
+			if (a == 0u) continue;
+			if (a > 256u) a = 256u;
+			uint32_t dc0 = col / 4u;
+			uint32_t dc1 = (dc0 + 1u < dw) ? (dc0 + 1u) : (dw - 1u);
+			uint32_t wx = (col & 3u) * 64u;
+			uint32_t b0 = (br0[dc0] * (256u - wx) + br0[dc1] * wx) >> 8;
+			uint32_t b1 = (br1[dc0] * (256u - wx) + br1[dc1] * wx) >> 8;
+			uint32_t bv = (b0 * (256u - wy) + b1 * wy) >> 8;
+			yr[col] = (uint8_t)((yr[col] * (256u - a) + bv * a + 128u) >> 8);
+		}
+	}
+	if (udw >= 4u && udh >= 4u) {
+		uint32_t uv_h = height / 2u;
+		uint32_t uv_w = width / 2u;
+		for (uint32_t row = 0u; row < uv_h; row++) {
+			uint8_t *cr = uv + (size_t)row * uv_stride;
+			float ny = ((float)(row * 2u) * inv_h - focus_cy) * inv_ry;
+			float ny2 = ny * ny;
+			uint32_t dr0 = row / 4u;
+			if (dr0 >= udh) dr0 = udh - 1u;
+			const uint8_t *br = buv + (size_t)dr0 * (size_t)(udw * 2u);
+			for (uint32_t col = 0u; col < uv_w; col++) {
+				float nx = ((float)(col * 2u) * inv_w - focus_cx) * inv_rx;
+				float r2 = nx * nx + ny2;
+				if (r2 <= 1.0f) continue;
+				float t = (sqrtf(r2) - 1.0f) * 1.4f;
+				if (t > 1.0f) t = 1.0f;
+				uint32_t a = (uint32_t)(t * t * (3.0f - 2.0f * t) * strength * 256.0f + 0.5f);
+				if (a == 0u) continue;
+				if (a > 256u) a = 256u;
+				uint32_t dc = col / 4u;
+				if (dc >= udw) dc = udw - 1u;
+				cr[col * 2u + 0u] = (uint8_t)((cr[col * 2u + 0u] * (256u - a) + br[dc * 2u + 0u] * a + 128u) >> 8);
+				cr[col * 2u + 1u] = (uint8_t)((cr[col * 2u + 1u] * (256u - a) + br[dc * 2u + 1u] * a + 128u) >> 8);
+			}
+		}
+	}
+	free(by);
+	free(buv);
+}

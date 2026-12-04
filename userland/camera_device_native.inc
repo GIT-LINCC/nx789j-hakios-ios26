@@ -30,7 +30,10 @@ camera_native_fill_profile(uint32_t sensor, const struct redwood_camera_info *in
 	bool supported = false;
 	uint16_t chip_id = 0;
 
-	if (sensor == 1) {
+	if (sensor == 0) {
+		supported = (info->flags & REDWOOD_CAM_INFO_FLAG_MACRO_DETECTED) != 0;
+		chip_id = 0x0056u;
+	} else if (sensor == 1) {
 		supported = (info->flags & (REDWOOD_CAM_INFO_FLAG_BUILTIN_WIDE |
 		    REDWOOD_CAM_INFO_FLAG_WIDE_DETECTED)) != 0;
 		chip_id = info->wide_chip_id;
@@ -111,7 +114,7 @@ camera_native_probe(uint32_t sensor, struct redwood_camera_profile *profile)
 	int fd, err;
 
 	memset(profile, 0, sizeof(*profile));
-	if (sensor < 1 || sensor > 3) {
+	if (sensor > 3) {
 		errno = ENOTSUP;
 		return -1;
 	}
@@ -151,7 +154,7 @@ camera_native_open_mode(uint32_t sensor, uint32_t mode, struct redwood_camera_pr
 	int device = -1, err;
 
 	memset(profile, 0, sizeof(*profile));
-	if (sensor < 1 || sensor > 3) {
+	if (sensor > 3) {
 		errno = ENOTSUP;
 		return -1;
 	}

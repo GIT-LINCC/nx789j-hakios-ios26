@@ -36,6 +36,8 @@
  *                    multi-channel splits torch_ma evenly so total current never exceeds torch_ma).
  */
 #include <kern/clock.h>
+#include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
@@ -43,8 +45,11 @@
 #include <miscfs/devfs/devfs.h>
 #include <pexpert/pexpert.h>
 #include <sys/conf.h>
+#include <sys/errno.h>
+#include <sys/ioccom.h>
 #include <sys/redwood_audio.h>
 #include <sys/redwood_input.h>
+#include <sys/redwood_torch.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/uio.h>
@@ -54,14 +59,25 @@ extern kern_return_t thread_terminate(thread_t thread);
 extern void loader_log_putc(char c);
 extern bool hakios_soc_is_sm8750(void);
 
+LCK_GRP_DECLARE(torch_lck_grp, "redwood_torch");
+LCK_MTX_DECLARE(torch_hw_mtx, &torch_lck_grp);
+
+static int torch_wait_ev;
 static bool sm8750;
 static uint32_t level;
 static uint32_t torch_ma = 125;
 static uint32_t ch_mask = 0x01;
+static uint32_t active_mask;
 static bool broken, leaving;
 static uint8_t flash_type_seen, flash_subtype_seen;
 static uint32_t total_times_lit;
+static uint32_t total_strobes;
 static uint8_t last_alarm_stage;
+static bool strobe_active;
+static uint32_t strobe_mode;
+static uint32_t strobe_ma;
+static uint32_t strobe_mask;
+static uint64_t strobe_until_ms;
 
 static int say(const char *format, ...) __printflike(1, 2);
 
@@ -137,6 +153,17 @@ wait_ms(uint32_t ms)
 	} else {
 		delay_for_interval(ms, NSEC_PER_MSEC);
 	}
+}
+
+static void
+serve_sleep_ms(uint32_t ms)
+{
+	if (leaving) {
+		spin_us(ms * 1000);
+		return;
+	}
+	assert_wait_timeout(&torch_wait_ev, THREAD_UNINT, ms, NSEC_PER_MSEC);
+	thread_block(THREAD_CONTINUE_NULL);
 }
 
 /* ---- the PMIC arbiter (v5 on redwood, v7 on SM8750/nx789j) --------------------------------------- */
@@ -542,27 +569,115 @@ light(uint32_t permille)
 		if (!(ch_mask & (1u << ch))) {
 			continue;
 		}
-		if (!put_bits(FLASH_ITARGET(ch), 0x7f, (uint8_t)code)) {
+		if (!put_bits(FLASH_SAFETY_TIMER(ch), 0x80, 0x00) ||
+		    !put_bits(FLASH_ITARGET(ch), 0x7f, (uint8_t)code)) {
 			return false;
 		}
 	}
-	if (!lit && (!put(FLASH_MODULE_EN, 0x80) || !put_bits(FLASH_EN_LED_CTRL, (uint8_t)ch_mask, (uint8_t)ch_mask))) {
+	if (!lit && (!put(FLASH_MODULE_EN, 0x80) || !put_bits(FLASH_EN_LED_CTRL, 0x0f, (uint8_t)ch_mask))) {
 		return false;
 	}
+	active_mask |= ch_mask;
 	lit = true;
+	return true;
+}
+
+static bool
+strobe_on(uint32_t mode, uint32_t req_ma, uint32_t req_ms, uint32_t req_mask,
+    uint32_t *out_ma, uint32_t *out_ms, uint32_t *out_mask)
+{
+	uint32_t mask = (req_mask & 0x0fu) != 0u ? (req_mask & 0x0fu) :
+	    (sm8750 ? REDWOOD_TORCH_DUAL_LED_MASK : ch_mask);
+	uint32_t max_total = (mode == REDWOOD_TORCH_STROBE_PREFLASH) ?
+	    REDWOOD_TORCH_MAX_PREFLASH_MA : REDWOOD_TORCH_MAX_MAINFLASH_MA;
+	uint32_t def_ma = (mode == REDWOOD_TORCH_STROBE_PREFLASH) ? 200u : 600u;
+	uint32_t total_ma = req_ma > 0u ? req_ma : def_ma;
+	uint32_t ms = req_ms > 0u ? req_ms : 300u;
+	unsigned nch = mask_popcount(mask);
+	uint32_t per_ch_ma, per_ch_ua, code, timer_code;
+	const char *why;
+
+	if (total_ma > max_total) {
+		total_ma = max_total;
+	}
+	per_ch_ma = total_ma / nch;
+	if (per_ch_ma > REDWOOD_TORCH_MAX_CH_MA) {
+		per_ch_ma = REDWOOD_TORCH_MAX_CH_MA;
+		total_ma = per_ch_ma * nch;
+	}
+	per_ch_ua = per_ch_ma * 1000u;
+	if (per_ch_ua < IRES_UA) {
+		per_ch_ua = IRES_UA;
+	}
+	code = (per_ch_ua + IRES_UA / 2u) / IRES_UA - 1u;
+	if (code > 0x7fu) {
+		code = 0x7fu;
+	}
+	if (ms < REDWOOD_TORCH_MIN_STROBE_MS) {
+		ms = REDWOOD_TORCH_MIN_STROBE_MS;
+	} else if (ms > REDWOOD_TORCH_MAX_STROBE_MS) {
+		ms = REDWOOD_TORCH_MAX_STROBE_MS;
+	}
+	/* PM8550/PM8350C FLASH_SAFETY_TIMER: bit7=enable, [6:0] = (ms/10) - 1 (10 ms steps) */
+	timer_code = ((ms + 9u) / 10u) - 1u;
+	if (timer_code > 0x7fu) {
+		timer_code = 0x7fu;
+	}
+
+	if ((why = trouble()) != NULL) {
+		note("strobe refused: %s", why);
+		give_up("trouble before strobe");
+		return false;
+	}
+	/* Briefly drop LED enable before reprogramming ITARGET & arming hardware safety timer */
+	if (lit && !put_bits(FLASH_EN_LED_CTRL, 0x0f, 0x00)) {
+		return false;
+	}
+	if (!put_bits(FLASH_IRESOLUTION, (uint8_t)mask, 0x00)) {
+		return false;
+	}
+	for (unsigned ch = 0; ch < 4; ch++) {
+		if (!(mask & (1u << ch))) {
+			continue;
+		}
+		if (!put_bits(FLASH_STROBE_CTRL(ch), 0x74, 0x00) ||
+		    !put_bits(FLASH_ITARGET(ch), 0x7f, (uint8_t)code) ||
+		    !put(FLASH_SAFETY_TIMER(ch), (uint8_t)(0x80u | timer_code))) {
+			return false;
+		}
+	}
+	if (!put(FLASH_MODULE_EN, 0x80) ||
+	    !put_bits(FLASH_EN_LED_CTRL, 0x0f, (uint8_t)mask)) {
+		return false;
+	}
+	active_mask |= mask;
+	lit = true;
+	if (out_ma != NULL) {
+		*out_ma = total_ma;
+	}
+	if (out_ms != NULL) {
+		*out_ms = ms;
+	}
+	if (out_mask != NULL) {
+		*out_mask = mask;
+	}
 	return true;
 }
 
 static bool
 dark(void)
 {
-	bool ok = put_bits(FLASH_EN_LED_CTRL, (uint8_t)ch_mask, 0x00) && put(FLASH_MODULE_EN, 0x00);
+	uint32_t clear_mask = (active_mask | ch_mask) & 0x0fu;
+	bool ok = put_bits(FLASH_EN_LED_CTRL, 0x0f, 0x00) && put(FLASH_MODULE_EN, 0x00);
 
 	for (unsigned ch = 0; ok && ch < 4; ch++) {
-		if (!(ch_mask & (1u << ch))) {
+		if (!(clear_mask & (1u << ch))) {
 			continue;
 		}
 		ok = put_bits(FLASH_ITARGET(ch), 0x7f, 0x00) && put_bits(FLASH_SAFETY_TIMER(ch), 0x80, 0x00);
+	}
+	if (ok) {
+		active_mask = 0u;
 	}
 	lit = !ok && lit;
 	return ok;
@@ -619,6 +734,15 @@ parse_torch_ascii(const char *buf, size_t len)
 	return whole > 1000u ? 1000u : whole;
 }
 
+static uint64_t
+now_ms(void)
+{
+	uint64_t ns;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns / NSEC_PER_MSEC;
+}
+
 static int
 torch_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 {
@@ -642,6 +766,7 @@ torch_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 			wanted = parse_torch_ascii((const char *)raw, sizeof(value));
 		}
 		asked++;
+		thread_wakeup(&torch_wait_ev);
 		return 0;
 	}
 	if (resid > (user_ssize_t)(sizeof(raw) - 1)) {
@@ -652,6 +777,7 @@ torch_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	}
 	wanted = parse_torch_ascii((const char *)raw, (size_t)resid);
 	asked++;
+	thread_wakeup(&torch_wait_ev);
 	return 0;
 }
 
@@ -664,6 +790,83 @@ torch_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 }
 
 static int
+torch_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __unused struct proc *p)
+{
+	switch (cmd) {
+	case TORCHIOC_G_CAPS: {
+		struct redwood_torch_caps *caps = (struct redwood_torch_caps *)data;
+		if (caps == NULL) {
+			return EINVAL;
+		}
+		memset(caps, 0, sizeof(*caps));
+		caps->version = 1u;
+		caps->flags = REDWOOD_TORCH_CAP_STROBE | REDWOOD_TORCH_CAP_SAFETY_TIMER |
+		    REDWOOD_TORCH_CAP_TEMP_GUARD | (sm8750 ? REDWOOD_TORCH_CAP_DUAL_LED : 0u);
+		caps->max_torch_ma = torch_ma;
+		caps->max_preflash_ma = REDWOOD_TORCH_MAX_PREFLASH_MA;
+		caps->max_mainflash_ma = REDWOOD_TORCH_MAX_MAINFLASH_MA;
+		caps->max_duration_ms = REDWOOD_TORCH_MAX_STROBE_MS;
+		caps->default_ch_mask = sm8750 ? REDWOOD_TORCH_DUAL_LED_MASK : ch_mask;
+		caps->valid_ch_mask = 0x0fu;
+		return 0;
+	}
+	case TORCHIOC_FLASH_STROBE: {
+		const struct redwood_torch_strobe *req = (const struct redwood_torch_strobe *)data;
+		if (req == NULL || req->mode > REDWOOD_TORCH_STROBE_MAINFLASH) {
+			return EINVAL;
+		}
+		if (broken || !flash.writable || flash.write == 0) {
+			return EIO;
+		}
+		int err = 0;
+		lck_mtx_lock(&torch_hw_mtx);
+		asked++;
+		if (req->mode == REDWOOD_TORCH_STROBE_OFF) {
+			wanted = 0u;
+			if (strobe_active || lit) {
+				if (!dark()) {
+					err = EIO;
+				}
+			}
+			strobe_active = false;
+			strobe_mode = REDWOOD_TORCH_STROBE_OFF;
+			strobe_ma = 0u;
+			strobe_mask = 0u;
+			strobe_until_ms = 0u;
+			shown = 0u;
+			note("strobe OFF (ioctl)");
+		} else {
+			uint32_t eff_ma = 0u, eff_ms = 0u, eff_mask = 0u;
+			if (strobe_on(req->mode, req->current_ma, req->duration_ms, req->ch_mask,
+			    &eff_ma, &eff_ms, &eff_mask)) {
+				strobe_active = true;
+				strobe_mode = req->mode;
+				strobe_ma = eff_ma;
+				strobe_mask = eff_mask;
+				strobe_until_ms = now_ms() + (uint64_t)eff_ms + 20ull;
+				total_strobes++;
+				total_times_lit++;
+				shown = 1000u;
+				note("strobe %s ON (%u mA, %u ms hw-timer, mask %#x, batt %d C)",
+				    req->mode == REDWOOD_TORCH_STROBE_PREFLASH ? "PRE" : "MAIN",
+				    eff_ma, eff_ms, eff_mask, redwood_battery_temperature());
+			} else {
+				strobe_active = false;
+				strobe_mode = REDWOOD_TORCH_STROBE_OFF;
+				shown = 0u;
+				err = EIO;
+			}
+		}
+		lck_mtx_unlock(&torch_hw_mtx);
+		thread_wakeup(&torch_wait_ev);
+		return err;
+	}
+	default:
+		return ENOTTY;
+	}
+}
+
+static int
 torch_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
 {
 	return 0;
@@ -671,34 +874,25 @@ torch_open(__unused dev_t dev, __unused int flags, __unused int type, __unused s
 
 static const struct cdevsw torch_cdevsw = {
 	.d_open = torch_open, .d_close = torch_open, .d_read = torch_read, .d_write = torch_write,
-	.d_ioctl = eno_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select,
+	.d_ioctl = torch_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select,
 	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
 };
 
 static int
 sysctl_nx789j_torch_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
 {
-	char buf[220];
+	char buf[260];
 
 	snprintf(buf, sizeof(buf),
-	    "mode=%u sm8750=%u found=%u apid=%u writable=%u type=0x%02x sub=0x%02x lit=%u shown=%u ma=%u mask=0x%x times=%u asked=%u broken=%u alarm_st=%u",
+	    "mode=%u sm8750=%u found=%u apid=%u writable=%u type=0x%02x sub=0x%02x lit=%u shown=%u ma=%u mask=0x%x times=%u strobes=%u strobe_mode=%u asked=%u broken=%u alarm_st=%u",
 	    level, sm8750 ? 1u : 0u, flash.found ? 1u : 0u, (unsigned)flash.channel, flash.writable ? 1u : 0u,
 	    (unsigned)flash_type_seen, (unsigned)flash_subtype_seen, lit ? 1u : 0u, shown, torch_ma, ch_mask,
-	    total_times_lit, asked, broken ? 1u : 0u, (unsigned)last_alarm_stage);
+	    total_times_lit, total_strobes, strobe_mode, asked, broken ? 1u : 0u, (unsigned)last_alarm_stage);
 	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
 }
 
 SYSCTL_PROC(_hw, OID_AUTO, nx789j_torch_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     0, 0, sysctl_nx789j_torch_stats, "A", "NX789J PM8550 flash LED / torch status");
-
-static uint64_t
-now_ms(void)
-{
-	uint64_t ns;
-
-	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-	return ns / NSEC_PER_MSEC;
-}
 
 static void
 serve(void)
@@ -712,11 +906,49 @@ serve(void)
 		say("torch: /dev/redwood-torch cannot be made\n");
 		return;
 	}
-	say("torch: ready on /dev/redwood-torch: max %u mA (mask %#x), limit %u s\n", torch_ma, ch_mask, max_secs);
+	say("torch: ready on /dev/redwood-torch: max %u mA (mask %#x, strobe mask %#x), limit %u s\n",
+	    torch_ma, ch_mask, sm8750 ? REDWOOD_TORCH_DUAL_LED_MASK : ch_mask, max_secs);
 	while (!broken) {
-		uint32_t want = wanted;
 		uint64_t now = now_ms();
+		bool stop_loop = false;
 
+		lck_mtx_lock(&torch_hw_mtx);
+		if (strobe_active) {
+			applied = 0u;
+			if (now >= strobe_until_ms) {
+				note("strobe auto-off after safety window (mode=%u, %u mA)", strobe_mode, strobe_ma);
+				if (!dark()) {
+					stop_loop = true;
+				}
+				strobe_active = false;
+				strobe_mode = REDWOOD_TORCH_STROBE_OFF;
+				strobe_ma = 0u;
+				strobe_mask = 0u;
+				strobe_until_ms = 0u;
+				shown = 0u;
+			} else if (now - last_look >= 50ull) {
+				const char *why;
+
+				last_look = now;
+				if ((why = trouble()) != NULL) {
+					note("STROBE OFF: %s", why);
+					(void)dark();
+					strobe_active = false;
+					strobe_mode = REDWOOD_TORCH_STROBE_OFF;
+					shown = 0u;
+					give_up("trouble during strobe");
+					stop_loop = true;
+				}
+			}
+			lck_mtx_unlock(&torch_hw_mtx);
+			if (stop_loop) {
+				break;
+			}
+			serve_sleep_ms(10);
+			continue;
+		}
+
+		uint32_t want = wanted;
 		if (want == 0) {
 			waiting_for_off = false;
 		}
@@ -738,21 +970,20 @@ serve(void)
 				applied = want;
 				shown = want;
 			} else {
-				break;
+				stop_loop = true;
 			}
 		}
-		if (applied != 0 && now - since >= max_secs * 1000ull) {
+		if (!stop_loop && applied != 0 && now - since >= max_secs * 1000ull) {
 			cut++;
 			note("on for %u s, the limit: off until iOS asks again", max_secs);
 			waiting_for_off = true;
 			if (!dark()) {
-				break;
+				stop_loop = true;
 			}
 			applied = 0;
 			shown = 0;
-			continue;
 		}
-		if (applied != 0 && now - last_look >= 100) {
+		if (!stop_loop && applied != 0 && now - last_look >= 100) {
 			const char *why;
 
 			last_look = now;
@@ -760,16 +991,25 @@ serve(void)
 				note("OFF: %s", why);
 				(void)dark();
 				give_up("trouble while lit");
-				break;
+				stop_loop = true;
 			}
 		}
-		wait_ms(20);
+		lck_mtx_unlock(&torch_hw_mtx);
+		if (stop_loop) {
+			break;
+		}
+		serve_sleep_ms(20);
 	}
+	lck_mtx_lock(&torch_hw_mtx);
 	if (lit) {
 		(void)dark();
 	}
+	strobe_active = false;
+	strobe_mode = REDWOOD_TORCH_STROBE_OFF;
 	shown = 0;
-	say("torch: service stopped (%u times lit, %u cut at %u s)\n", total_times_lit, cut, max_secs);
+	lck_mtx_unlock(&torch_hw_mtx);
+	say("torch: service stopped (%u times lit, %u strobes, %u cut at %u s)\n",
+	    total_times_lit, total_strobes, cut, max_secs);
 }
 
 static void
@@ -926,11 +1166,14 @@ redwood_torch_quiesce(void)
 		return;
 	}
 	leaving = true;
-	if (lit) {
+	if (lit || strobe_active || active_mask != 0u) {
 		broken = false;
+		active_mask = 0x0fu;
+		strobe_active = false;
+		strobe_mode = REDWOOD_TORCH_STROBE_OFF;
 		say("torch: quiesce: light %s\n", dark() ? "switched off" : "COULD NOT BE SWITCHED OFF");
 	}
-	say("torch: session summary (%u events):\n", noted);
+	say("torch: session summary (%u events, %u strobes):\n", noted, total_strobes);
 	for (unsigned i = noted > NOTES ? noted - NOTES : 0; i < noted; i++) {
 		say("torch:   %s\n", notes[i % NOTES]);
 	}
@@ -938,5 +1181,5 @@ redwood_torch_quiesce(void)
 	(void)spmi_read(&flash, FLASH_EN_LED_CTRL, &channels, 1);
 	(void)spmi_read(&flash, FLASH_ITARGET(0), &target, 1);
 	say("torch: quiesce readback: enable=%#04x channels=%#04x target0=%#04x%s\n", module, channels, target,
-	    module == 0 && (channels & (uint8_t)ch_mask) == 0 && target == 0 ? " (dark)" : " (NOT DARK)");
+	    module == 0 && (channels & 0x0fu) == 0 && target == 0 ? " (dark)" : " (NOT DARK)");
 }

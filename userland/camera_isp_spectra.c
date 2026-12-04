@@ -750,6 +750,175 @@ spg3_copy_nv21_to_nv12_crop(const uint8_t *src_nv21, uint32_t src_w, uint32_t sr
 	}
 }
 
+static inline int32_t
+spg3_clamp_i32(int32_t v, int32_t lo, int32_t hi)
+{
+	return v < lo ? lo : (v > hi ? hi : v);
+}
+
+static inline void
+spg3_catmull_weights(float t, float w[4])
+{
+	float t2 = t * t;
+	float t3 = t2 * t;
+	w[0] = -0.5f * t + t2 - 0.5f * t3;
+	w[1] = 1.0f - 2.5f * t2 + 1.5f * t3;
+	w[2] = 0.5f * t + 2.0f * t2 - 1.5f * t3;
+	w[3] = -0.5f * t2 + 0.5f * t3;
+}
+
+void
+spg3_copy_nv21_to_nv12_zoom_crop(const uint8_t *src_nv21, uint32_t src_w, uint32_t src_h,
+    uint32_t src_stride, uint32_t src_uv_off,
+    uint8_t *dst_y, size_t dst_y_stride, uint8_t *dst_uv, size_t dst_uv_stride,
+    uint32_t dst_w, uint32_t dst_h, bool video_range, float zoom)
+{
+	if (src_nv21 == NULL || dst_y == NULL || dst_uv == NULL ||
+	    src_w < 4u || src_h < 4u || dst_w < 2u || dst_h < 2u) {
+		return;
+	}
+	if (!isfinite(zoom) || zoom <= 1.01f) {
+		if (dst_w <= src_w && dst_h <= src_h) {
+			spg3_copy_nv21_to_nv12_crop(src_nv21, src_w, src_h, src_stride, src_uv_off,
+			    dst_y, dst_y_stride, dst_uv, dst_uv_stride, dst_w, dst_h, video_range);
+			return;
+		}
+		zoom = 1.0f;
+	}
+	if (zoom > 8.0f) {
+		zoom = 8.0f;
+	}
+
+	static bool z_lut_ready = false;
+	static uint8_t z_y_lut[256], z_uv_lut[256];
+	if (!z_lut_ready) {
+		for (uint32_t i = 0; i < 256u; i++) {
+			z_y_lut[i] = (uint8_t)(16u + (i * 219u + 127u) / 255u);
+			z_uv_lut[i] = (uint8_t)(16u + (i * 224u + 127u) / 255u);
+		}
+		z_lut_ready = true;
+	}
+
+	/* Aspect-matched center ROI inside src_w x src_h scaled by 1/zoom (2x ISZ crop) */
+	float base_w, base_h;
+	if ((uint64_t)src_w * (uint64_t)dst_h >= (uint64_t)dst_w * (uint64_t)src_h) {
+		base_h = (float)src_h;
+		base_w = base_h * ((float)dst_w / (float)dst_h);
+	} else {
+		base_w = (float)src_w;
+		base_h = base_w * ((float)dst_h / (float)dst_w);
+	}
+	float roi_w = base_w / zoom;
+	float roi_h = base_h / zoom;
+	float x0 = 0.5f * ((float)src_w - roi_w);
+	float y0 = 0.5f * ((float)src_h - roi_h);
+	float sx_step = roi_w / (float)dst_w;
+	float sy_step = roi_h / (float)dst_h;
+	const int32_t sw_max = (int32_t)src_w - 1;
+	const int32_t sh_max = (int32_t)src_h - 1;
+
+	/* Precompute horizontal 4-tap Catmull-Rom taps for crisp 2x ISZ Y resampling */
+	int32_t *x_tap = (int32_t *)malloc((size_t)dst_w * 4u * sizeof(int32_t));
+	float *x_wt = (float *)malloc((size_t)dst_w * 4u * sizeof(float));
+	if (x_tap != NULL && x_wt != NULL) {
+		for (uint32_t dx = 0; dx < dst_w; dx++) {
+			float sx = x0 + ((float)dx + 0.5f) * sx_step - 0.5f;
+			int32_t ix = (int32_t)floorf(sx);
+			float fx = sx - (float)ix;
+			spg3_catmull_weights(fx, &x_wt[(size_t)dx * 4u]);
+			x_tap[(size_t)dx * 4u + 0u] = spg3_clamp_i32(ix - 1, 0, sw_max);
+			x_tap[(size_t)dx * 4u + 1u] = spg3_clamp_i32(ix + 0, 0, sw_max);
+			x_tap[(size_t)dx * 4u + 2u] = spg3_clamp_i32(ix + 1, 0, sw_max);
+			x_tap[(size_t)dx * 4u + 3u] = spg3_clamp_i32(ix + 2, 0, sw_max);
+		}
+		for (uint32_t dy = 0; dy < dst_h; dy++) {
+			float sy = y0 + ((float)dy + 0.5f) * sy_step - 0.5f;
+			int32_t iy = (int32_t)floorf(sy);
+			float fy = sy - (float)iy;
+			float wy[4];
+			spg3_catmull_weights(fy, wy);
+			const uint8_t *r0 = src_nv21 + (size_t)spg3_clamp_i32(iy - 1, 0, sh_max) * src_stride;
+			const uint8_t *r1 = src_nv21 + (size_t)spg3_clamp_i32(iy + 0, 0, sh_max) * src_stride;
+			const uint8_t *r2 = src_nv21 + (size_t)spg3_clamp_i32(iy + 1, 0, sh_max) * src_stride;
+			const uint8_t *r3 = src_nv21 + (size_t)spg3_clamp_i32(iy + 2, 0, sh_max) * src_stride;
+			uint8_t *dr = dst_y + (size_t)dy * dst_y_stride;
+			for (uint32_t dx = 0; dx < dst_w; dx++) {
+				const int32_t *xt = &x_tap[(size_t)dx * 4u];
+				const float *wx = &x_wt[(size_t)dx * 4u];
+				float v0 = wx[0] * r0[xt[0]] + wx[1] * r0[xt[1]] + wx[2] * r0[xt[2]] + wx[3] * r0[xt[3]];
+				float v1 = wx[0] * r1[xt[0]] + wx[1] * r1[xt[1]] + wx[2] * r1[xt[2]] + wx[3] * r1[xt[3]];
+				float v2 = wx[0] * r2[xt[0]] + wx[1] * r2[xt[1]] + wx[2] * r2[xt[2]] + wx[3] * r2[xt[3]];
+				float v3 = wx[0] * r3[xt[0]] + wx[1] * r3[xt[1]] + wx[2] * r3[xt[2]] + wx[3] * r3[xt[3]];
+				int32_t val = (int32_t)(wy[0] * v0 + wy[1] * v1 + wy[2] * v2 + wy[3] * v3 + 0.5f);
+				uint8_t u8 = (uint8_t)spg3_clamp_i32(val, 0, 255);
+				dr[dx] = video_range ? z_y_lut[u8] : u8;
+			}
+		}
+	} else {
+		/* Low-memory bilinear fallback */
+		for (uint32_t dy = 0; dy < dst_h; dy++) {
+			float sy = y0 + ((float)dy + 0.5f) * sy_step - 0.5f;
+			int32_t iy0 = spg3_clamp_i32((int32_t)floorf(sy), 0, sh_max);
+			int32_t iy1 = spg3_clamp_i32(iy0 + 1, 0, sh_max);
+			float fy = sy - floorf(sy);
+			if (fy < 0.0f) fy = 0.0f; else if (fy > 1.0f) fy = 1.0f;
+			const uint8_t *r0 = src_nv21 + (size_t)iy0 * src_stride;
+			const uint8_t *r1 = src_nv21 + (size_t)iy1 * src_stride;
+			uint8_t *dr = dst_y + (size_t)dy * dst_y_stride;
+			for (uint32_t dx = 0; dx < dst_w; dx++) {
+				float sx = x0 + ((float)dx + 0.5f) * sx_step - 0.5f;
+				int32_t ix0 = spg3_clamp_i32((int32_t)floorf(sx), 0, sw_max);
+				int32_t ix1 = spg3_clamp_i32(ix0 + 1, 0, sw_max);
+				float fx = sx - floorf(sx);
+				if (fx < 0.0f) fx = 0.0f; else if (fx > 1.0f) fx = 1.0f;
+				float top = r0[ix0] + fx * ((float)r0[ix1] - (float)r0[ix0]);
+				float bot = r1[ix0] + fx * ((float)r1[ix1] - (float)r1[ix0]);
+				uint8_t u8 = (uint8_t)spg3_clamp_i32((int32_t)(top + fy * (bot - top) + 0.5f), 0, 255);
+				dr[dx] = video_range ? z_y_lut[u8] : u8;
+			}
+		}
+	}
+	free(x_tap);
+	free(x_wt);
+
+	/* UV plane: bilinear resampling of NV21 (V,U) -> NV12 (U,V) */
+	const uint8_t *su_plane = src_nv21 + src_uv_off;
+	const int32_t cw_max = (int32_t)(src_w / 2u) - 1;
+	const int32_t ch_max = (int32_t)(src_h / 2u) - 1;
+	const uint32_t dst_cw = dst_w / 2u;
+	const uint32_t dst_ch = dst_h / 2u;
+	const float cx0 = x0 * 0.5f;
+	const float cy0 = y0 * 0.5f;
+	for (uint32_t dy = 0; dy < dst_ch; dy++) {
+		float sy = cy0 + ((float)dy + 0.5f) * sy_step - 0.5f;
+		int32_t iy = (int32_t)floorf(sy);
+		float fy = sy - (float)iy;
+		if (fy < 0.0f) fy = 0.0f; else if (fy > 1.0f) fy = 1.0f;
+		int32_t iy0 = spg3_clamp_i32(iy, 0, ch_max);
+		int32_t iy1 = spg3_clamp_i32(iy + 1, 0, ch_max);
+		const uint8_t *r0 = su_plane + (size_t)iy0 * src_stride;
+		const uint8_t *r1 = su_plane + (size_t)iy1 * src_stride;
+		uint8_t *dr = dst_uv + (size_t)dy * dst_uv_stride;
+		for (uint32_t dx = 0; dx < dst_cw; dx++) {
+			float sx = cx0 + ((float)dx + 0.5f) * sx_step - 0.5f;
+			int32_t ix = (int32_t)floorf(sx);
+			float fx = sx - (float)ix;
+			if (fx < 0.0f) fx = 0.0f; else if (fx > 1.0f) fx = 1.0f;
+			int32_t ix0 = spg3_clamp_i32(ix, 0, cw_max) * 2;
+			int32_t ix1 = spg3_clamp_i32(ix + 1, 0, cw_max) * 2;
+			/* NV21 byte 0 = V (Cr), byte 1 = U (Cb) */
+			float v_top = r0[ix0 + 0] + fx * ((float)r0[ix1 + 0] - (float)r0[ix0 + 0]);
+			float v_bot = r1[ix0 + 0] + fx * ((float)r1[ix1 + 0] - (float)r1[ix0 + 0]);
+			float u_top = r0[ix0 + 1] + fx * ((float)r0[ix1 + 1] - (float)r0[ix0 + 1]);
+			float u_bot = r1[ix0 + 1] + fx * ((float)r1[ix1 + 1] - (float)r1[ix0 + 1]);
+			uint8_t u8 = (uint8_t)spg3_clamp_i32((int32_t)(u_top + fy * (u_bot - u_top) + 0.5f), 0, 255);
+			uint8_t v8 = (uint8_t)spg3_clamp_i32((int32_t)(v_top + fy * (v_bot - v_top) + 0.5f), 0, 255);
+			dr[dx * 2u + 0u] = video_range ? z_uv_lut[u8] : u8;
+			dr[dx * 2u + 1u] = video_range ? z_uv_lut[v8] : v8;
+		}
+	}
+}
+
 /* ---- Pure SPG4 Parser, Qualcomm ICA1 Float24 Codec & DS16/DS2 Homography Alignment ---------- */
 
 bool
@@ -1954,7 +2123,15 @@ spg4_align_burst_frames(const uint8_t *const *raw_frames, uint32_t num_frames,
 				out->anchor_index = sw.anchor_index;
 				out->ordered_src_idx[0] = sw.anchor_index;
 				float anchor_sharp = sw.frames[sw.anchor_index].sharpness_score;
-				uint32_t slot = 0u;
+				/* Rank non-anchor frames so >5F Night bursts place sharpest accepted frames in slots 1..4 */
+				struct {
+					uint32_t idx;
+					bool     good;
+					float    sharp;
+					float    disp;
+					uint32_t ica[9];
+				} cand[SPG4_MAX_RAW_FRAMES];
+				uint32_t ncand = 0u;
 				for (uint32_t i = 0u; i < num_frames; i++) {
 					if (i == sw.anchor_index) {
 						continue;
@@ -1964,21 +2141,56 @@ spg4_align_burst_frames(const uint8_t *const *raw_frames, uint32_t num_frames,
 					    fi->sharpness_score > 0.0f &&
 					    fi->sharpness_score < anchor_sharp * 0.65f);
 					if (too_blurry) {
-						out->ordered_src_idx[slot + 1u] = sw.anchor_index;
-						memcpy(out->ica_mats[slot], id_hw, sizeof(id_hw));
+						cand[ncand].idx = sw.anchor_index;
+						cand[ncand].good = false;
+						cand[ncand].sharp = -1.0f;
+						cand[ncand].disp = 1e9f;
+						memcpy(cand[ncand].ica, id_hw, sizeof(id_hw));
 						out->blur_dropped++;
 					} else if (!fi->accepted) {
-						out->ordered_src_idx[slot + 1u] = sw.anchor_index;
-						memcpy(out->ica_mats[slot], id_hw, sizeof(id_hw));
+						cand[ncand].idx = sw.anchor_index;
+						cand[ncand].good = false;
+						cand[ncand].sharp = -2.0f;
+						cand[ncand].disp = 1e9f;
+						memcpy(cand[ncand].ica, id_hw, sizeof(id_hw));
 						out->align_failed++;
 					} else {
-						out->ordered_src_idx[slot + 1u] = i;
-						memcpy(out->ica_mats[slot], fi->ica1_hw, sizeof(id_hw));
+						cand[ncand].idx = i;
+						cand[ncand].good = true;
+						cand[ncand].sharp = fi->sharpness_score;
+						cand[ncand].disp = fi->max_corner_disp_px;
+						memcpy(cand[ncand].ica, fi->ica1_hw, sizeof(id_hw));
 						if (fi->max_corner_disp_px > out->max_shift_px) {
 							out->max_shift_px = fi->max_corner_disp_px;
 						}
 					}
-					slot++;
+					ncand++;
+				}
+				if (num_frames > 5u) {
+					for (uint32_t a = 0u; a < ncand; a++) {
+						for (uint32_t b = a + 1u; b < ncand; b++) {
+							bool swap = false;
+							if (cand[b].good && !cand[a].good) {
+								swap = true;
+							} else if (cand[b].good == cand[a].good) {
+								if (cand[b].sharp > cand[a].sharp + 1e-3f) {
+									swap = true;
+								} else if (fabsf(cand[b].sharp - cand[a].sharp) <= 1e-3f &&
+								    cand[b].disp < cand[a].disp) {
+									swap = true;
+								}
+							}
+							if (swap) {
+								__typeof__(cand[0]) tmp = cand[a];
+								cand[a] = cand[b];
+								cand[b] = tmp;
+							}
+						}
+					}
+				}
+				for (uint32_t s = 0u; s < ncand; s++) {
+					out->ordered_src_idx[s + 1u] = cand[s].idx;
+					memcpy(out->ica_mats[s], cand[s].ica, sizeof(id_hw));
 				}
 				return true;
 			}
@@ -2007,7 +2219,14 @@ spg4_align_burst_frames(const uint8_t *const *raw_frames, uint32_t num_frames,
 	const uint8_t *anchor_ds16 = ds16_pool + (size_t)anchor_idx * ds16_sz;
 	float anchor_sharp = sharp_scores[anchor_idx];
 
-	uint32_t slot = 0u;
+	struct {
+		uint32_t idx;
+		bool     good;
+		float    sharp;
+		float    shift;
+		uint32_t ica[9];
+	} fb_cand[SPG4_MAX_RAW_FRAMES];
+	uint32_t fb_ncand = 0u;
 	for (uint32_t i = 0u; i < num_frames; i++) {
 		if (i == anchor_idx) {
 			continue;
@@ -2016,25 +2235,56 @@ spg4_align_burst_frames(const uint8_t *const *raw_frames, uint32_t num_frames,
 		float shift_px = 0.0f, inlier_r = 0.0f;
 		bool too_blurry = (anchor_sharp > 10.0f && sharp_scores[i] < anchor_sharp * 0.65f);
 		if (too_blurry) {
-			out->ordered_src_idx[slot + 1u] = anchor_idx;
+			fb_cand[fb_ncand].idx = anchor_idx;
+			fb_cand[fb_ncand].good = false;
+			fb_cand[fb_ncand].sharp = -1.0f;
+			fb_cand[fb_ncand].shift = 1e9f;
 			out->blur_dropped++;
 		} else {
 			bool ok = spg4_estimate_centered_homography(anchor_raw, raw_frames[i],
 			    anchor_ds16, ds16_pool + (size_t)i * ds16_sz,
 			    raw_w, raw_h, raw_stride, h9, &shift_px, &inlier_r);
 			if (!ok) {
-				out->ordered_src_idx[slot + 1u] = anchor_idx;
+				fb_cand[fb_ncand].idx = anchor_idx;
+				fb_cand[fb_ncand].good = false;
+				fb_cand[fb_ncand].sharp = -2.0f;
+				fb_cand[fb_ncand].shift = 1e9f;
 				memcpy(h9, id_h9, sizeof(h9));
 				out->align_failed++;
 			} else {
-				out->ordered_src_idx[slot + 1u] = i;
+				fb_cand[fb_ncand].idx = i;
+				fb_cand[fb_ncand].good = true;
+				fb_cand[fb_ncand].sharp = sharp_scores[i];
+				fb_cand[fb_ncand].shift = shift_px;
 				if (shift_px > out->max_shift_px) {
 					out->max_shift_px = shift_px;
 				}
 			}
 		}
-		spg4_encode_ica1_matrix_hw(h9, out->ica_mats[slot]);
-		slot++;
+		spg4_encode_ica1_matrix_hw(h9, fb_cand[fb_ncand].ica);
+		fb_ncand++;
+	}
+	if (num_frames > 5u) {
+		for (uint32_t a = 0u; a < fb_ncand; a++) {
+			for (uint32_t b = a + 1u; b < fb_ncand; b++) {
+				bool swap = false;
+				if (fb_cand[b].good && !fb_cand[a].good) {
+					swap = true;
+				} else if (fb_cand[b].good == fb_cand[a].good &&
+				    fb_cand[b].sharp > fb_cand[a].sharp + 1e-3f) {
+					swap = true;
+				}
+				if (swap) {
+					__typeof__(fb_cand[0]) tmp = fb_cand[a];
+					fb_cand[a] = fb_cand[b];
+					fb_cand[b] = tmp;
+				}
+			}
+		}
+	}
+	for (uint32_t s = 0u; s < fb_ncand; s++) {
+		out->ordered_src_idx[s + 1u] = fb_cand[s].idx;
+		memcpy(out->ica_mats[s], fb_cand[s].ica, sizeof(id_hw));
 	}
 	free(ds16_pool);
 	return true;
@@ -2849,7 +3099,8 @@ spectra_native_isp_kill_switch_off(void)
 
 static bool
 sp_query_native_isp_eval(float gain, float drc, uint32_t img_w, uint32_t img_h,
-    bool is_mfnr, cam3ad_eval_isp_resp_t *out)
+    bool is_mfnr, bool flash_on, float led_sensitivity, float zoom,
+    cam3ad_eval_isp_resp_t *out)
 {
 	if (out == NULL || spectra_native_isp_kill_switch_off()) {
 		return false;
@@ -2860,7 +3111,12 @@ sp_query_native_isp_eval(float gain, float drc, uint32_t img_w, uint32_t img_h,
 	req.drc_gain = (isfinite(drc) && drc >= 1.0f) ? drc : 1.0f;
 	req.img_w = img_w;
 	req.img_h = img_h;
-	req.flags = is_mfnr ? CAM3AD_EVAL_ISP_F_MFNR : 0u;
+	req.flags = (is_mfnr ? CAM3AD_EVAL_ISP_F_MFNR : 0u) |
+	    (flash_on ? CAM3AD_EVAL_ISP_F_FLASH_ON : 0u);
+	req.led_sensitivity = flash_on ?
+	    ((isfinite(led_sensitivity) && led_sensitivity > 0.0f) ? led_sensitivity : 1.0f) : 0.0f;
+	req.led_idx = flash_on ? 1u : 0u;
+	req.total_scale_ratio = (isfinite(zoom) && zoom >= 1.0f) ? zoom : 1.0f;
 	/* Leave lux_index=0 & cct=0 so cam3ad uses live AECXCore last_lux & AWB last_cct! */
 	pthread_mutex_lock(&g_swreg_lock);
 	if (!g_swreg_cli_inited) {
@@ -2992,7 +3248,7 @@ isp_spectra_render_still_mfnr_nv12(const struct isp *isp, const struct redwood_c
 	    f->stride != 5120u || (f->bayer & 3u) != 0u) {
 		return false;
 	}
-	if (isp->turned || isp->rotate_deg != 0 || (isp->zoom > 1.02f)) {
+	if (isp->turned || isp->rotate_deg != 0 || (isp->zoom > 2.55f)) {
 		return false;
 	}
 	if (width < 2048u || height < 1536u || width > 4096u || height > 3072u ||
@@ -3031,10 +3287,13 @@ isp_spectra_render_still_mfnr_nv12(const struct isp *isp, const struct redwood_c
 	float max_shift_px = align_res.max_shift_px;
 	uint64_t t_align = mach_absolute_time();
 
-	/* Extreme whip-pan camera motion (>=3 of 4 frames unalignable) -> fall back to 1-frame strong-ANR SPG3! */
-	if (align_failed >= 3u) {
-		redwood_camera_say("spectra-mfnr: alignment rejected %u/%u frames (whip-pan); falling back to 1F SPG3",
-		    align_failed, num_frames - 1u);
+	/* Extreme whip-pan camera motion (<2 usable aligned frames) -> fall back to 1-frame strong-ANR SPG3! */
+	uint32_t non_anchor_cnt = num_frames - 1u;
+	uint32_t dropped_total = align_failed + blur_dropped;
+	uint32_t good_non_anchor = (non_anchor_cnt > dropped_total) ? (non_anchor_cnt - dropped_total) : 0u;
+	if (align_failed >= 3u && good_non_anchor < 2u) {
+		redwood_camera_say("spectra-mfnr: alignment rejected %u/%u frames (good=%u, whip-pan); falling back to 1F SPG3",
+		    align_failed, non_anchor_cnt, good_non_anchor);
 		return false;
 	}
 
@@ -3051,7 +3310,7 @@ isp_spectra_render_still_mfnr_nv12(const struct isp *isp, const struct redwood_c
 	cam3ad_eval_isp_resp_t nisp;
 	memset(&nisp, 0, sizeof(nisp));
 	bool nisp_ok = sp_query_native_isp_eval(sensor_gain * dig, want_drc,
-	    f->width, f->height, true, &nisp);
+	    f->width, f->height, true, isp->flash_on, isp->led_sensitivity, isp->zoom, &nisp);
 
 	pthread_mutex_lock(&g_sp.lock);
 	if (g_sp.spg4_disabled || !sp_ensure_spg4_ready_locked()) {
@@ -3182,8 +3441,8 @@ isp_spectra_render_still_mfnr_nv12(const struct isp *isp, const struct redwood_c
 	}
 	uint64_t shot_no = g_sp.frames_done;
 	uint32_t uv_off = p->hdr->raw_width * p->hdr->raw_height;
-	spg3_copy_nv21_to_nv12_crop(g_sp.nv12_bounce, p->hdr->raw_width, p->hdr->raw_height,
-	    p->hdr->raw_width, uv_off, y, y_stride, uv, uv_stride, width, height, video_range);
+	spg3_copy_nv21_to_nv12_zoom_crop(g_sp.nv12_bounce, p->hdr->raw_width, p->hdr->raw_height,
+	    p->hdr->raw_width, uv_off, y, y_stride, uv, uv_stride, width, height, video_range, isp->zoom);
 	pthread_mutex_unlock(&g_sp.lock);
 
 	double scale_ms = (double)tb.numer / (double)tb.denom / 1e6;
@@ -3219,7 +3478,7 @@ isp_spectra_render_still_nv12(const struct isp *isp, const struct redwood_camera
 	    f->stride != 5120u || (f->bayer & 3u) != 0u) {
 		return false;
 	}
-	if (isp->turned || isp->rotate_deg != 0 || (isp->zoom > 1.02f)) {
+	if (isp->turned || isp->rotate_deg != 0 || (isp->zoom > 2.55f)) {
 		return false;
 	}
 	if (width < 2048u || height < 1536u || width > 4096u || height > 3072u ||
@@ -3245,7 +3504,7 @@ isp_spectra_render_still_nv12(const struct isp *isp, const struct redwood_camera
 	cam3ad_eval_isp_resp_t nisp;
 	memset(&nisp, 0, sizeof(nisp));
 	bool nisp_ok = sp_query_native_isp_eval(sensor_gain * dig, want_drc,
-	    f->width, f->height, false, &nisp);
+	    f->width, f->height, false, isp->flash_on, isp->led_sensitivity, isp->zoom, &nisp);
 
 	pthread_mutex_lock(&g_sp.lock);
 	if (g_sp.disabled) {
@@ -3397,9 +3656,9 @@ isp_spectra_render_still_nv12(const struct isp *isp, const struct redwood_camera
 	uint32_t preset_iso = p->hdr->num_presets > want_preset ? p->presets[want_preset].iso : 100u;
 	uint32_t preset_adrc = (has_adrc_preset && p->hdr->num_presets > want_adrc) ? p->presets[want_adrc].iso : 0u;
 	uint64_t shot_no = g_sp.frames_done;
-	spg3_copy_nv21_to_nv12_crop(g_sp.nv12_bounce, p->hdr->raw_width, p->hdr->raw_height,
+	spg3_copy_nv21_to_nv12_zoom_crop(g_sp.nv12_bounce, p->hdr->raw_width, p->hdr->raw_height,
 	    p->hdr->nv12_stride, p->hdr->nv12_uv_offset,
-	    y, y_stride, uv, uv_stride, width, height, video_range);
+	    y, y_stride, uv, uv_stride, width, height, video_range, isp->zoom);
 	pthread_mutex_unlock(&g_sp.lock);
 
 	double total_ms = (double)(mach_absolute_time() - t0) * tb.numer / tb.denom / 1e6;

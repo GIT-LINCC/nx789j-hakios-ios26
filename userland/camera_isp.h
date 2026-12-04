@@ -86,6 +86,12 @@ struct isp {
 	uint32_t        ae_steps;       /* AE updates issued since stream start (for fast cold-start convergence) */
 	uint32_t        awb_frames;     /* AWB updates since stream start (fast cold-start lock on first frames) */
 	uint32_t        max_frame_lines;/* the longest frame AE may ask for (0: twice the shortest) */
+	bool            flash_on;       /* active flash main-strobe capture (selects stock flash_indoor HWLIQ/CCM) */
+	float           led_sensitivity;/* pre-flash measured flash contribution ratio [0..1] */
+	bool            night_mode;     /* active low-light Night Mode capture */
+	bool            portrait_mode;  /* active Portrait mode (optional gentle focus-aware bokeh) */
+	float           focus_cx;       /* normalized AF ROI center X [0..1] for Portrait bokeh */
+	float           focus_cy;       /* normalized AF ROI center Y [0..1] for Portrait bokeh */
 	struct isp_tuning *tuning;      /* isp_load_tuning()'s, or none */
 };
 
@@ -146,6 +152,23 @@ void isp_render_still_nv12(const struct isp *isp, const struct redwood_camera_fr
  */
 void isp_enhance_still_nv12(const struct isp *isp, const struct redwood_camera_frame *f, uint8_t *y, size_t y_stride,
     uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, bool video_range);
+/*
+ * Front Under-Display Camera (OV16A1Q UDC) optical veiling-glare floor removal & local clarity
+ * restoration calibrated to stock mfnr_network_denoise_config_underdisplay.xml (clahe_strength=0.5).
+ */
+void isp_apply_udc_dehaze_nv12(const struct isp *isp, const struct redwood_camera_frame *f, uint8_t *y,
+    size_t y_stride, uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, bool video_range);
+/*
+ * Stock Night Mode shadow lift & highlight-safe tone curve calibrated to
+ * mfnr_network_denoise_config_night.xml (brighten_factor=1.25f) for non-Spectra sensors or dark stills.
+ */
+void isp_apply_night_enhance_nv12(uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride,
+    uint32_t width, uint32_t height, bool video_range, float strength);
+/*
+ * Lightweight focus-aware Portrait background bokeh transition (zero BWGraph dependency).
+ */
+void isp_apply_portrait_bokeh_nv12(uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride,
+    uint32_t width, uint32_t height, float focus_cx, float focus_cy, float strength);
 
 /*
  * Motion-adaptive temporal + spatial preview/video/Slo-Mo NV12 denoiser & sharpener state.
