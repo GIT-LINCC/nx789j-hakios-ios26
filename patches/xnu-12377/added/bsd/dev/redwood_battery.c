@@ -140,10 +140,45 @@ battery_poll(void)
  * the values that Android shows, from where Android takes them. They are kept here for the sysctls
  * and passed on to the power source that iOS reads (iokit/Kernel/RedwoodBattery.cpp).
  */
-static int battery_full_uah, battery_design_uah, battery_cycles, battery_source_dsp;
+static int battery_full_uah, battery_design_uah, battery_cycles, battery_source_dsp, battery_health;
 static int usbc_online, usbc_type, usbc_adap_type, usbc_real_type;
 static int usbc_vbus_mv, usbc_curr_ma, usbc_vmax_mv, usbc_cmax_ma, usbc_icl_ma;
 static int usbc_temp_deci_c = -2730, usbc_typec_compliant = -1, usbc_scope = -1, usbc_cc_orient = -1;
+
+/*
+ * Normalize ADSP USB_TEMP (0.1 C): on NX789J the USB-C connector thermistor is unpopulated
+ * and ADSP returns 0, which must map to the -2730 ("na") sentinel rather than 0.0 C ("cold").
+ */
+static int
+usbc_normalize_usb_temp(int deci_c)
+{
+	if (deci_c <= 0 || deci_c > 1500) {
+		return -2730;
+	}
+	return deci_c;
+}
+
+/* Linux POWER_SUPPLY_HEALTH_* (BATT_HEALTH = 1) human-readable name */
+static const char *
+batt_health_name(int health)
+{
+	switch (health) {
+	case 1: return "good";
+	case 2: return "overheat";
+	case 3: return "dead";
+	case 4: return "overvolt";
+	case 5: return "failure";
+	case 6: return "cold";
+	case 7: return "wdog";
+	case 8: return "safety";
+	case 9: return "overcurr";
+	case 10: return "calib";
+	case 11: return "warm";
+	case 12: return "cool";
+	case 13: return "hot";
+	default: return "unknown";
+	}
+}
 
 /*
  * Official NX789J stock qti_battery_charger.ko protocol enum:
@@ -233,7 +268,7 @@ sysctl_nx789j_usbc_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, 
 	int vmax_mv = usbc_vmax_mv;
 	int cmax_ma = usbc_cmax_ma;
 	int icl_ma = usbc_icl_ma;
-	int temp_dc = usbc_temp_deci_c;
+	int temp_dc = usbc_normalize_usb_temp(usbc_temp_deci_c);
 	int bmv = battery_voltage_mv > 0 ? battery_voltage_mv : 0;
 	int bma = battery_current_ma;
 	int64_t power_mw = ((int64_t)vbus_mv * (int64_t)curr_ma) / 1000LL;
@@ -251,14 +286,14 @@ sysctl_nx789j_usbc_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, 
 	    "online=%d protocol=%s type=%d adap=%d real=%d vbus_mv=%d curr_ma=%d power_mw=%lld "
 	    "vmax_mv=%d cmax_ma=%d max_w=%lld icl_ma=%d cc=%s typec=%d scope=%d usb_c=%s "
 	    "batt_mv=%d batt_ma=%d batt_mw=%lld soc=%d status=%d from_dsp=%d updates=%llu "
-	    "batt_c=%s tzone=%s chgr=%d notices=%u wakes=%u chgr_wakes=%u ev=%u",
+	    "batt_c=%s tzone=%s health=%s chgr=%d notices=%u wakes=%u chgr_wakes=%u ev=%u",
 	    online, proto, usbc_type, usbc_adap_type, usbc_real_type, vbus_mv, curr_ma,
 	    (long long)power_mw, vmax_mv, cmax_ma, (long long)max_w, icl_ma,
 	    usbc_cc_name(usbc_cc_orient), usbc_typec_compliant, usbc_scope, tbuf,
 	    bmv, bma, (long long)batt_mw, battery_soc_percent, battery_charger_action,
 	    battery_source_dsp, (unsigned long long)battery_updates,
-	    btbuf, usbc_thermal_zone_name(telem.raw_batt_deci_c), telem.chgr_state,
-	    telem.notices, telem.wakes, telem.chgr_wakes, telem.event_driven);
+	    btbuf, usbc_thermal_zone_name(telem.raw_batt_deci_c), batt_health_name(telem.batt_health),
+	    telem.chgr_state, telem.notices, telem.wakes, telem.chgr_wakes, telem.event_driven);
 	if (len < 0) {
 		return EINVAL;
 	}
@@ -279,6 +314,8 @@ SYSCTL_INT(_kern_redwood, OID_AUTO, battery_cycles, CTLFLAG_RD | CTLFLAG_LOCKED,
     &battery_cycles, 0, "the battery's charge cycles (0 if unknown)");
 SYSCTL_INT(_kern_redwood, OID_AUTO, battery_from_dsp, CTLFLAG_RD | CTLFLAG_LOCKED,
     &battery_source_dsp, 0, "1 when the values come from the audio DSP's battery manager");
+SYSCTL_INT(_kern_redwood, OID_AUTO, battery_health, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &battery_health, 0, "battery health from ADSP (Linux POWER_SUPPLY_HEALTH_*, 0=unknown, 1=good)");
 
 extern void RedwoodBatteryReport(const void *state, unsigned size);     /* iokit/Kernel/RedwoodBattery.cpp */
 extern void redwood_usb_drd_on_battmgr(int usb_scope, int cc_orient, int usb_online) __attribute__((weak));
@@ -289,6 +326,7 @@ extern void redwood_usb_drd_on_battmgr_pd(int online, int real_type, int adap_ty
 void
 redwood_battery_report(const struct redwood_battery_state *b)
 {
+	struct hakios_battmgr_telem telem;
 	int percent = (b->percent_hundredths + 50) / 100;
 
 	battery_soc_percent = percent < 0 ? 0 : percent > 100 ? 100 : percent;
@@ -318,10 +356,13 @@ redwood_battery_report(const struct redwood_battery_state *b)
 	usbc_vmax_mv = b->usb_volt_max_uv / 1000;
 	usbc_cmax_ma = b->usb_curr_max_ua / 1000;
 	usbc_icl_ma = b->usb_icl_ua / 1000;
-	usbc_temp_deci_c = b->usb_temp_deci_c;
+	usbc_temp_deci_c = usbc_normalize_usb_temp(b->usb_temp_deci_c);
 	usbc_typec_compliant = b->usb_typec_compliant;
 	usbc_scope = b->usb_scope;
 	usbc_cc_orient = b->typec_cc_orient;
+	bzero(&telem, sizeof(telem));
+	hakios_battmgr_telemetry(&telem);
+	battery_health = telem.batt_health;
 	battery_source_dsp = 1;
 	battery_updates++;
 	if (redwood_usb_drd_on_battmgr != NULL) {

@@ -46,6 +46,7 @@ struct hakios_battmgr_telem {
 	uint32_t last_notice_op;
 	uint32_t last_notice_id;
 	uint32_t event_driven;          /* 1 once event-driven wait loop is active */
+	int32_t  batt_health;           /* POWER_SUPPLY_HEALTH_*: 0=unknown, 1=good, 2=overheat, ... */
 };
 
 void hakios_battmgr_telemetry(struct hakios_battmgr_telem *out);

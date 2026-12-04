@@ -3768,6 +3768,7 @@ static struct {
 	int32_t raw_batt_deci_c;
 	int32_t chgr_state;
 	uint32_t event_driven;
+	int32_t batt_health;
 	/* Strictly read-only SPMI observer channel for PMIH010X CHGR (never writes) */
 	bool chgr_probed, chgr_found;
 	uint16_t chgr_apid;
@@ -3792,6 +3793,7 @@ hakios_battmgr_telemetry(struct hakios_battmgr_telem *out)
 	out->last_notice_op = battmgr.notice_op;
 	out->last_notice_id = battmgr.notice_id;
 	out->event_driven = battmgr.event_driven;
+	out->batt_health = battmgr.batt_health;
 	lck_mtx_unlock(&battmgr_lock);
 }
 
@@ -4320,6 +4322,7 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 		uint32_t usb_type = 0, usb_volt = 0, usb_volt_max = 0, usb_curr = 0, usb_curr_max = 0;
 		uint32_t usb_icl = 0, usb_adap_type = 0, usb_real_type = 0, charge = 0, opt_val = 0;
 		int32_t usb_temp_deci_c = -2730, usb_typec_compliant = -1, usb_scope = -1, typec_cc_orient = -1;
+		int32_t batt_health = 0;
 		/* Standard Qualcomm SM8750 qcom_battmgr.c has no +1 Xiaomi property shift above 9: temp=12, chg=14, cyc=15, des=16, full=17. */
 		uint32_t off = dada ? 1u : 0u;
 		static uint32_t full, design, cycles;
@@ -4335,6 +4338,9 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 			uint32_t cap = 35;
 			/* (what may be missing without harm, and the capacities and the cycles only now and then: they hardly change) */
 			(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_COUNTER - off, &charge);
+			if (battmgr_get(BATTMGR_BATTERY_GET, BATT_HEALTH, &opt_val)) {
+				batt_health = (int32_t)opt_val;
+			}
 			bool usb_volt_ok = battmgr_get(BATTMGR_USB_GET, USB_VOLT_NOW, &usb_volt);
 			if (usb) {
 				(void)battmgr_get(BATTMGR_USB_GET, USB_TYPE, &usb_type);
@@ -4360,7 +4366,8 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 					status = 2u;    /* POWER_SUPPLY_STATUS_DISCHARGING */
 				}
 			}
-			if (battmgr_get(BATTMGR_USB_GET, USB_TEMP, &opt_val)) {
+			/* NX789J returns USB_TEMP=0 when the connector thermistor is unpopulated; keep -2730 ("na"). */
+			if (battmgr_get(BATTMGR_USB_GET, USB_TEMP, &opt_val) && (int32_t)opt_val > 0) {
 				usb_temp_deci_c = (int32_t)opt_val;
 			}
 			if (battmgr_get(BATTMGR_BATTERY_GET, BATT_TYPEC_CC_ORIENT, &opt_val)) {
@@ -4372,9 +4379,10 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 				(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_FULL_DESIGN - off, &design);
 				(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CYCLE_COUNT - off, &cycles);
 			}
-			/* Record uncapped raw battery temp (0.1 C) for read-only RedMagic charging thermal zone telemetry */
+			/* Record uncapped raw battery temp (0.1 C) & read-only BATT_HEALTH telemetry */
 			lck_mtx_lock(&battmgr_lock);
 			battmgr.raw_batt_deci_c = ((int32_t)temp >= 0 ? ((int32_t)temp + 5) : ((int32_t)temp - 5)) / 10;
+			battmgr.batt_health = batt_health;
 			lck_mtx_unlock(&battmgr_lock);
 
 			b.percent_hundredths = (int32_t)capacity;

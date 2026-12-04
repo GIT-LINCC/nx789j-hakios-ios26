@@ -64,6 +64,7 @@ public:
 
 private:
 	void number(const char * key, long long value);
+	void number64(const char * key, long long value);
 	void flag(const char * key, bool value);
 	void object(const char * key, OSObject * value);
 	void dicts(int32_t cycles);
@@ -78,6 +79,19 @@ RedwoodBattery::number(const char * key, long long value)
 {
 	const OSSymbol * symbol = OSSymbol::withCString(key);
 	OSNumber * n = OSNumber::withNumber((unsigned long long) value, 32);
+
+	if (symbol != NULL && n != NULL) {
+		setPSProperty(symbol, n);
+	}
+	OSSafeReleaseNULL(n);
+	OSSafeReleaseNULL(symbol);
+}
+
+void
+RedwoodBattery::number64(const char * key, long long value)
+{
+	const OSSymbol * symbol = OSSymbol::withCString(key);
+	OSNumber * n = OSNumber::withNumber((unsigned long long) value, 64);
 
 	if (symbol != NULL && n != NULL) {
 		setPSProperty(symbol, n);
@@ -190,11 +204,74 @@ RedwoodBattery::placeholders(void)
 	dicts(0);
 }
 
+struct redwood_adapter_rating {
+	long long rep_mv;
+	long long rep_ma;
+	long long rated_w;
+	long long rated_mw;
+	long long live_mv;
+	long long live_ma;
+	long long live_mw;
+	long long icl_ma;
+	int eff_type;
+};
+
+static void
+compute_adapter_rating(const struct redwood_battery_state * b,
+    struct redwood_adapter_rating * out)
+{
+	long long live_mv = b->usb_voltage_uv > 0 ? (b->usb_voltage_uv / 1000) : 0;
+	long long live_ma = b->usb_current_ua > 0 ? (b->usb_current_ua / 1000) : 0;
+	long long max_mv = b->usb_volt_max_uv > 0 ? (b->usb_volt_max_uv / 1000) : 0;
+	long long max_ma = b->usb_curr_max_ua > 0 ? (b->usb_curr_max_ua / 1000) : 0;
+	long long icl_ma = b->usb_icl_ua > 0 ? (b->usb_icl_ua / 1000) : 0;
+	int eff_type = b->usb_real_type != 0 ? b->usb_real_type :
+	    (b->usb_adap_type != 0 ? b->usb_adap_type : b->usb_type);
+	bool is_sdp = (b->usb_type == 1);
+	bool is_pd = (eff_type == 6 || eff_type == 7 || eff_type == 8);
+
+	/*
+	 * On a PC USB-C SDP port (usb_type == 1, real_type == 5/USB-C Rp 3A, not PD),
+	 * ADSP advertises max_ma = 3000 mA from the Type-C Rp resistor while enforcing
+	 * USB 2.0 SDP icl_ma = 500 mA. Cap rated current/watts by icl_ma so iOS sees
+	 * the real host port limit (~2.5 W / 500 mA) instead of a phantom 15 W charger.
+	 */
+	if (is_sdp && !is_pd && (eff_type == 0 || eff_type == 5)) {
+		eff_type = 1;
+	}
+
+	long long rep_mv = live_mv > 0 ? live_mv : max_mv;
+	long long rated_mv = max_mv > 0 ? max_mv : rep_mv;
+	long long rep_ma = max_ma > 0 ? max_ma : (live_ma > 0 ? live_ma : icl_ma);
+	if (is_sdp) {
+		long long sdp_cap_ma = icl_ma > 0 ? icl_ma : 500;
+		if (rep_ma <= 0 || rep_ma > sdp_cap_ma) {
+			rep_ma = sdp_cap_ma;
+		}
+	}
+	long long live_mw = (live_mv * live_ma) / 1000;
+	long long rated_mw = (rated_mv * rep_ma) / 1000;
+	/* Round-half-down at exact .5 W: 5V x 500mA (2.5 W) -> 2 W; 9V x 2.22A (19.98 W) -> 20 W. */
+	long long rated_w = (rated_mv > 0 && rep_ma > 0) ?
+	    ((rated_mv * rep_ma + 499999LL) / 1000000LL) : 0;
+
+	out->rep_mv = rep_mv;
+	out->rep_ma = rep_ma;
+	out->rated_w = rated_w;
+	out->rated_mw = rated_mw;
+	out->live_mv = live_mv;
+	out->live_ma = live_ma;
+	out->live_mw = live_mw;
+	out->icl_ma = icl_ma;
+	out->eff_type = eff_type;
+}
+
 void
 RedwoodBattery::report(const struct redwood_battery_state * b)
 {
 	int percent = (b->percent_hundredths + 50) / 100;
 	bool charging = b->external && b->status == 1;          /* POWER_SUPPLY_STATUS_CHARGING */
+	long long current_ma = (long long) (b->current_ua / 1000);
 
 	percent = percent < 0 ? 0 : percent > 100 ? 100 : percent;
 	setBatteryInstalled(b->present != 0);
@@ -206,9 +283,10 @@ RedwoodBattery::report(const struct redwood_battery_state * b)
 	setCurrentCapacity((unsigned) percent);
 	setMaxCapacity(100);
 	setVoltage((unsigned) (b->voltage_uv / 1000));
-	setAmperage(b->current_ua / 1000);
-	number("InstantAmperage", b->current_ua / 1000);
-	number("Temperature", b->temperature_hundredths);
+	/* Use 64-bit OSNumber so signed discharge current (e.g. -124 mA) sign-extends cleanly on arm64e. */
+	number64(kIOPMPSAmperageKey, current_ma);
+	number64("InstantAmperage", current_ma);
+	number64("Temperature", (long long) b->temperature_hundredths);
 	if (b->charge_uah > 0) {
 		number("AppleRawCurrentCapacity", b->charge_uah / 1000);
 	}
@@ -225,60 +303,54 @@ RedwoodBattery::report(const struct redwood_battery_state * b)
 	dicts(b->cycles);
 
 	if (b->external) {
-		OSDictionary * adapter = OSDictionary::withCapacity(12);
-		long long live_mv = b->usb_voltage_uv > 0 ? (b->usb_voltage_uv / 1000) : 0;
-		long long live_ma = b->usb_current_ua > 0 ? (b->usb_current_ua / 1000) : 0;
-		long long max_mv = b->usb_volt_max_uv > 0 ? (b->usb_volt_max_uv / 1000) : 0;
-		long long max_ma = b->usb_curr_max_ua > 0 ? (b->usb_curr_max_ua / 1000) : 0;
-		long long icl_ma = b->usb_icl_ua > 0 ? (b->usb_icl_ua / 1000) : 0;
-		long long rep_mv = live_mv > 0 ? live_mv : max_mv;
-		long long rep_ma = max_ma > 0 ? max_ma : (live_ma > 0 ? live_ma : icl_ma);
-		long long live_mw = (live_mv * live_ma) / 1000;
-		long long rated_w = (max_mv > 0 && max_ma > 0) ? ((max_mv * max_ma + 500000) / 1000000) :
-		    ((rep_mv * rep_ma + 500000) / 1000000);
-		int eff_type = b->usb_real_type != 0 ? b->usb_real_type :
-		    (b->usb_adap_type != 0 ? b->usb_adap_type : b->usb_type);
+		OSDictionary * adapter = OSDictionary::withCapacity(14);
+		struct redwood_adapter_rating ar;
 		OSNumber * n;
 		OSString * s;
 
+		compute_adapter_rating(b, &ar);
 		if (adapter != NULL) {
-			if ((n = OSNumber::withNumber((unsigned long long) rated_w, 32)) != NULL) {
+			if ((n = OSNumber::withNumber((unsigned long long) ar.rated_w, 32)) != NULL) {
 				adapter->setObject(kIOPMPSAdapterDetailsWattsKey, n);
 				n->release();
 			}
-			if ((n = OSNumber::withNumber((unsigned long long) rep_ma, 32)) != NULL) {
+			if ((n = OSNumber::withNumber((unsigned long long) ar.rated_mw, 32)) != NULL) {
+				adapter->setObject("RatedMilliWatts", n);
+				n->release();
+			}
+			if ((n = OSNumber::withNumber((unsigned long long) ar.rep_ma, 32)) != NULL) {
 				adapter->setObject(kIOPMPSAdapterDetailsAmperageKey, n);
 				n->release();
 			}
-			if ((n = OSNumber::withNumber((unsigned long long) rep_mv, 32)) != NULL) {
+			if ((n = OSNumber::withNumber((unsigned long long) ar.rep_mv, 32)) != NULL) {
 				adapter->setObject(kIOPMPSAdapterDetailsVoltage, n);
 				n->release();
 			}
-			if ((n = OSNumber::withNumber((unsigned long long) family_code(eff_type), 32)) != NULL) {
+			if ((n = OSNumber::withNumber((unsigned long long) family_code(ar.eff_type), 32)) != NULL) {
 				adapter->setObject(kIOPMPSAdapterDetailsFamilyKey, n);
 				n->release();
 			}
-			if ((s = OSString::withCString(adapter_description(eff_type))) != NULL) {
+			if ((s = OSString::withCString(adapter_description(ar.eff_type))) != NULL) {
 				adapter->setObject("Description", s);
 				s->release();
 			}
-			if ((s = OSString::withCString(adapter_protocol_name(eff_type))) != NULL) {
+			if ((s = OSString::withCString(adapter_protocol_name(ar.eff_type))) != NULL) {
 				adapter->setObject("Protocol", s);
 				s->release();
 			}
-			if ((n = OSNumber::withNumber((unsigned long long) live_mv, 32)) != NULL) {
+			if ((n = OSNumber::withNumber((unsigned long long) ar.live_mv, 32)) != NULL) {
 				adapter->setObject("LiveVoltage", n);
 				n->release();
 			}
-			if ((n = OSNumber::withNumber((unsigned long long) live_ma, 32)) != NULL) {
+			if ((n = OSNumber::withNumber((unsigned long long) ar.live_ma, 32)) != NULL) {
 				adapter->setObject("LiveCurrent", n);
 				n->release();
 			}
-			if ((n = OSNumber::withNumber((unsigned long long) live_mw, 32)) != NULL) {
+			if ((n = OSNumber::withNumber((unsigned long long) ar.live_mw, 32)) != NULL) {
 				adapter->setObject("LiveMilliWatts", n);
 				n->release();
 			}
-			if (icl_ma > 0 && (n = OSNumber::withNumber((unsigned long long) icl_ma, 32)) != NULL) {
+			if (ar.icl_ma > 0 && (n = OSNumber::withNumber((unsigned long long) ar.icl_ma, 32)) != NULL) {
 				adapter->setObject("InputCurrentLimit", n);
 				n->release();
 			}
