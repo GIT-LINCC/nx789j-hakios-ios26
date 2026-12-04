@@ -1136,6 +1136,10 @@ def check_static_invariants() -> None:
     assert "hakios_bb_bridge_pdp_is_blocked(i) && !(i == 0U && ctx->smoke_pdp_owned)" in code, \
         "m1_ipa_sync_pdp_state must let smoke_pdp_owned override CommCenter idle block on pdp_ip0!"
     assert "mpss_m1_notify_adsp_ssr(" in m1_body and "QMI_SSCTL_SUBSYS_EVENT_REQ" in code
+    assert "hakios_ipa_ssr_post_shutdown()" in m1_body
+    assert "hakios_ipa_ssr_before_powerup()" in m1_body
+    assert "ssreq_restart = true;" in m1_body
+    assert "pre-boot GLINK desc zeroed" in m1_body
     smoke_idx = code.index("mpss_m4_smoke_step(")
     smoke_end = code.index("mpss_m1_qrtr_handle(", smoke_idx)
     smoke_body = code[smoke_idx:smoke_end]

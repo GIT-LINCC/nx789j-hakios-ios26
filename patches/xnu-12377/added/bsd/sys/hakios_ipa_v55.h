@@ -287,7 +287,7 @@ extern "C" {
 #define HAKIOS_GSI_EVT_CODE_OVERFLOW            0x3u
 #define HAKIOS_GSI_EVT_CODE_EOB                 0x4u
 
-/* IPA v5.5 SM8750 cellular endpoint & GSI channel assignments */
+/* IPA v5.5 SM8750 cellular endpoint & GSI channel assignments (all 9 Q6 EE=1 pipes) */
 #define HAKIOS_IPA_EP_AP_CMD_TX                 14u
 #define HAKIOS_IPA_CH_AP_CMD_TX                 12u
 #define HAKIOS_IPA_EP_AP_LAN_RX                 17u
@@ -296,14 +296,26 @@ extern "C" {
 #define HAKIOS_IPA_CH_AP_MODEM_TX               11u
 #define HAKIOS_IPA_EP_AP_MODEM_RX               24u
 #define HAKIOS_IPA_CH_AP_MODEM_RX               1u
+/* 4 Q6 PROD endpoints (EE = 1) */
 #define HAKIOS_IPA_EP_MODEM_AP_TX               12u
 #define HAKIOS_IPA_CH_MODEM_AP_TX               0u
-#define HAKIOS_IPA_EP_MODEM_AP_RX               22u
-#define HAKIOS_IPA_CH_MODEM_AP_RX               7u
+#define HAKIOS_IPA_EP_MODEM_CMD_TX              13u
+#define HAKIOS_IPA_CH_MODEM_CMD_TX              1u
 #define HAKIOS_IPA_EP_MODEM_DL_NLO_TX           15u
 #define HAKIOS_IPA_CH_MODEM_DL_NLO_TX           2u
 #define HAKIOS_IPA_EP_MODEM_DL_NLO_LL_TX        5u
 #define HAKIOS_IPA_CH_MODEM_DL_NLO_LL_TX        8u
+/* 5 Q6 CONS endpoints (EE = 1) */
+#define HAKIOS_IPA_EP_MODEM_LAN_RX              18u
+#define HAKIOS_IPA_CH_MODEM_LAN_RX              3u
+#define HAKIOS_IPA_EP_MODEM_QBAP_STATUS_RX      19u
+#define HAKIOS_IPA_CH_MODEM_QBAP_STATUS_RX      4u
+#define HAKIOS_IPA_EP_MODEM_UL_NLO_DATA_RX      20u
+#define HAKIOS_IPA_CH_MODEM_UL_NLO_DATA_RX      5u
+#define HAKIOS_IPA_EP_MODEM_UL_NLO_ACK_RX       21u
+#define HAKIOS_IPA_CH_MODEM_UL_NLO_ACK_RX       6u
+#define HAKIOS_IPA_EP_MODEM_AP_RX               22u
+#define HAKIOS_IPA_CH_MODEM_AP_RX               7u
 
 /* IPA immediate command opcodes */
 #define HAKIOS_IPA_CMD_IP_V4_FILTER_INIT        0x03u
@@ -494,6 +506,8 @@ uint32_t hakios_ipa_poll(void);
 void     hakios_ipa_handle_gsi_irq(void);
 void     hakios_ipa_handle_ipa_irq(void);
 int      hakios_ipa_quiesce(bool full_shutdown);
+int      hakios_ipa_ssr_post_shutdown(void);
+void     hakios_ipa_ssr_before_powerup(void);
 int      hakios_ipa_set_pdp_family_state(uint8_t mux_id, uint8_t ip_ver, bool up, uint32_t mtu);
 int      hakios_ipa_set_qmap_mode(enum hakios_qmap_mode mode, bool ul_csum, bool dl_csum);
 void     hakios_ipa_get_stats(struct hakios_ipa_stats *out);

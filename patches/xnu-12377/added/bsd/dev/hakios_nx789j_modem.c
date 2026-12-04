@@ -10481,7 +10481,7 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 		int32_t shut_core = 0, shut_dtb = 0, ready_ms = -1;
 		uint32_t shut_retries = 0U, smp2p_in_off = 0U, smp2p_in_sz = 0U;
 		bool dtb_loaded = false, mod_loaded = false, aop_on = false;
-		bool fatal = false, crashed = false, ssctl_acked = false;
+		bool fatal = false, crashed = false, ssreq_restart = false, ssctl_acked = false;
 		bool wait_restart_toggle = false, prev_rdone = false;
 		uint64_t t_boot = 0ULL;
 
@@ -10643,7 +10643,21 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 				say("mpss-ipa:  IPA v5.5 HW start failed rc=%d (continuing MPSS boot without IPA)\n", irc);
 			}
 		} else if (ipa_en && ctx->ipa_hw_started && attempt > 0U) {
-			m1_ipa_smp2p_set_clk(ctx, true, true);
+			hakios_ipa_ssr_before_powerup();
+		}
+
+		/* Reset existing GLINK SMEM descriptor before boot #1+ PAS_AUTH_AND_RESET (no stale OUR_HEAD!) */
+		if (attempt > 0U) {
+			uint32_t gdesc_sz = 0U;
+			uint32_t gdesc_off = mpss_smem_find_item((const volatile uint8_t *)smem_va, smem_sz,
+			    ITEM_GLINK_DESC, &gdesc_sz);
+			if (gdesc_off != 0U && gdesc_sz >= 32U) {
+				for (uint32_t a = 0U; a < 32U; a += 4U) {
+					smem_wr32((volatile uint8_t *)smem_va, smem_sz, gdesc_off + a, 0U);
+				}
+				dsb_sy();
+				say("mpss-m1:   boot #%u pre-boot GLINK desc zeroed (off=0x%x)\n", attempt, gdesc_off);
+			}
 		}
 
 		/* Notify ADSP (if online) before MPSS power-up */
@@ -10992,10 +11006,10 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 					}
 				}
 
-				/* SSREQ peripheral restart request -> break into SSR recovery */
+				/* SSREQ peripheral restart request -> graceful SSCTL + SSR recovery (NOT a crash!) */
 				if (ctx->ssreq.periph_restart_req) {
-					say("mpss-m1:   honoring SSREQ PERIPHERAL_RESTART -> entering SSR teardown\n");
-					crashed = true;
+					say("mpss-m1:   honoring SSREQ PERIPHERAL_RESTART -> graceful SSCTL + SSR teardown\n");
+					ssreq_restart = true;
 					break;
 				}
 
@@ -11215,8 +11229,9 @@ attempt_teardown:
 		hakios_tftp_reset_sessions(&ctx->tftp);
 		mpss_m1_rmtfs_reset_handles(&ctx->rmtfs);
 
+		bool forced_ssr = (crashed || fatal || (ssreq_restart && !ssctl_acked));
 		if (mod_loaded) {
-			mpss_m1_notify_adsp_ssr(MPSS_SSCTL_EVT_BEFORE_SHUTDOWN, (crashed || fatal), 150U, &adsp_ssctl_used);
+			mpss_m1_notify_adsp_ssr(MPSS_SSCTL_EVT_BEFORE_SHUTDOWN, forced_ssr, 150U, &adsp_ssctl_used);
 		}
 		if ((__atomic_load_n(&mpss_pas_active_mask, __ATOMIC_ACQUIRE) & MPSS_PAS_ACTIVE_CORE) != 0U) {
 			shut_core = mpss_pas_shutdown_one("modem", MPSS_PAS_CORE, MPSS_PAS_ACTIVE_CORE,
@@ -11226,13 +11241,30 @@ attempt_teardown:
 			shut_dtb = mpss_pas_shutdown_one("modem_dtb", MPSS_PAS_DTB, MPSS_PAS_ACTIVE_DTB,
 			    false, NULL);
 		}
+		if (shut_core == 0) {
+			/* Zero GLINK SMEM descriptor while MPSS is 100% stopped so next boot starts clean */
+			uint32_t gdesc_sz = 0U;
+			uint32_t gdesc_off = mpss_smem_find_item((const volatile uint8_t *)smem_va, smem_sz,
+			    ITEM_GLINK_DESC, &gdesc_sz);
+			if (gdesc_off != 0U && gdesc_sz >= 32U) {
+				for (uint32_t a = 0U; a < 32U; a += 4U) {
+					smem_wr32((volatile uint8_t *)smem_va, smem_sz, gdesc_off + a, 0U);
+				}
+				dsb_sy();
+			}
+			/* IPA SSR AFTER_SHUTDOWN: zero Modem SRAM + rebuild Q6 SMEM 497 header */
+			if (ctx->ipa_hw_started) {
+				int prc = hakios_ipa_ssr_post_shutdown();
+				say("mpss-ipa:  IPA v5.5 SSR AFTER_SHUTDOWN rc=%d\n", prc);
+			}
+		}
 		if (mod_loaded) {
-			mpss_m1_notify_adsp_ssr(MPSS_SSCTL_EVT_AFTER_SHUTDOWN, (crashed || fatal), 150U, &adsp_ssctl_used);
+			mpss_m1_notify_adsp_ssr(MPSS_SSCTL_EVT_AFTER_SHUTDOWN, forced_ssr, 150U, &adsp_ssctl_used);
 		}
 		if (aop_on) {
 			(void)hakios_aop_send("{class: image, res: load_state, name: modem, val: off}");
 		}
-		mpss_m1_drop_proxy(&proxy_held, crashed ? "crash-teardown" : "shutdown");
+		mpss_m1_drop_proxy(&proxy_held, (crashed || fatal) ? "crash-teardown" : "shutdown");
 
 		/* Disable IPCC client 2 signals and let redwood_adsp.c drain any final doorbell */
 		wr32(ipcc_va + IPCC_REG_DISABLE, (IPCC_CLIENT_MPSS << 16) | IPCC_SIG_SMP2P);
@@ -11261,7 +11293,7 @@ attempt_teardown:
 			}
 		}
 
-		if (crashed || fatal) {
+		if (crashed || fatal || ssreq_restart) {
 			if (ctx->bb_bridge_active) {
 				hakios_bb_bridge_ssr_notify();
 			}
@@ -11269,9 +11301,10 @@ attempt_teardown:
 			bool can_restart = (ready_ms >= 0) && (shut_core == 0) && (shut_dtb == 0) &&
 			    (__atomic_load_n(&mpss_m1_stop_req, __ATOMIC_ACQUIRE) == 0U) &&
 			    (ssr_restarts < ssr_max);
-			say("mpss-m1:   SSR crash #%u handled (ready_ms=%d shut=%d/%d restarts=%u/%u -> %s)\n",
-			    ssr_crashes, ready_ms, shut_core, shut_dtb, ssr_restarts, ssr_max,
-			    can_restart ? "restarting" : "halted");
+			say("mpss-m1:   SSR %s #%u handled (ready_ms=%d ssctl=%u shut=%d/%d restarts=%u/%u -> %s)\n",
+			    (ssreq_restart && !crashed && !fatal) ? "ssreq" : "crash",
+			    ssr_crashes, ready_ms, ssctl_acked ? 1U : 0U, shut_core, shut_dtb,
+			    ssr_restarts, ssr_max, can_restart ? "restarting" : "halted");
 			if (can_restart) {
 				ssr_restarts++;
 				mpss_m1_sync_stats(ctx, "ssr_restarting", keep, ssr_max, ssr_crashes, ssr_restarts,

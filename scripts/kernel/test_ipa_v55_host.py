@@ -112,8 +112,18 @@ struct hw_emu {
 	int      pas_shut_cnt;
 	bool     smp2p_clk_valid;
 	bool     smp2p_clk_en;
+	uint32_t generic_en_fc_cnt;
+	uint32_t generic_en_fc_mask;
 	uint32_t generic_halt_cnt;
+	uint32_t generic_halt_mask;
 	uint32_t generic_dis_fc_cnt;
+	uint32_t generic_dis_fc_mask;
+	uint32_t generic_retry_inject_ch;
+	uint32_t generic_retry_left;
+	uint32_t generic_bad_state_ch;
+	uint32_t holb_en_writes[36];
+	uint32_t imm_reg_flush_cnt;
+	uint32_t imm_dma_sram_cnt;
 
 	/* Record writes to critical IPA v5.5 registers */
 	bool     wrote_cache_flush;
@@ -254,9 +264,12 @@ emu_process_ch_doorbell(struct hw_emu *e, uint8_t ch_id, uint32_t db_iova)
 				uint32_t dir = (uint32_t)((w0 >> 48) & 1u);
 				assert((w0 >> 49) == 0ULL);
 				const uint8_t *src = (const uint8_t *)emu_iova_to_va(e, sys_iova);
-				assert(src != NULL && dir == 0u && dsz == 8u && sram_off + 8u <= HAKIOS_IPA_SRAM_SIZE);
-				e->ipa_sram[sram_off >> 2] = rd_le32(src);
-				e->ipa_sram[(sram_off + 4u) >> 2] = rd_le32(src + 4u);
+				assert(src != NULL && dir == 0u && dsz >= 4u && (dsz & 3u) == 0u &&
+				    dsz <= 4096u && (sram_off & 3u) == 0u && sram_off + dsz <= HAKIOS_IPA_SRAM_SIZE);
+				for (uint32_t k = 0u; k < dsz; k += 4u) {
+					e->ipa_sram[(sram_off + k) >> 2] = rd_le32(src + k);
+				}
+				e->imm_dma_sram_cnt++;
 			} else if (op == HAKIOS_IPA_CMD_REGISTER_WRITE) {
 				/* IPA v4.0+/v5.5 REGISTER_WRITE: FULL_PIPELINE_CLEAR (2) in opcode[10:9] */
 				assert(tre->len_opcode == (HAKIOS_IPA_CMD_REGISTER_WRITE | (2u << 9)));
@@ -267,6 +280,9 @@ emu_process_ch_doorbell(struct hw_emu *e, uint8_t ch_id, uint32_t db_iova)
 				assert(reg_off + 4u <= HAKIOS_IPA_REG_SIZE && (reg_off & 3u) == 0u);
 				uint32_t cur = e->ipa_regs[reg_off >> 2];
 				e->ipa_regs[reg_off >> 2] = (cur & ~reg_msk) | (reg_val & reg_msk);
+				if (reg_off == HAKIOS_IPA_REG_FILT_ROUT_CACHE_FLUSH && (reg_val & 0x11u) == 0x11u) {
+					e->imm_reg_flush_cnt++;
+				}
 			}
 			e->gsi_ch_hw_rp[ch_id] = (uint16_t)((idx + 1u) % tre_count);
 			emu_push_gsi_event(e, ch_id, tre_iova, 0u, HAKIOS_GSI_EVT_CODE_EOT);
@@ -488,6 +504,14 @@ emu_mmio_wr32(void *ctx, enum hakios_ipa_mmio_space sp, uint32_t off, uint32_t v
 			pthread_mutex_unlock(&e->emu_lock);
 			return;
 		}
+		if (off >= HAKIOS_IPA_REG_ENDP_INIT_HOLB_EN(0) &&
+		    off < HAKIOS_IPA_REG_ENDP_INIT_HOLB_EN(36) &&
+		    ((off - HAKIOS_IPA_REG_ENDP_INIT_HOLB_EN(0)) % 0x80u) == 0u) {
+			uint32_t ep = (off - HAKIOS_IPA_REG_ENDP_INIT_HOLB_EN(0)) / 0x80u;
+			if (val == 1u) {
+				e->holb_en_writes[ep]++;
+			}
+		}
 		e->ipa_regs[off >> 2] = val;
 		pthread_mutex_unlock(&e->emu_lock);
 		return;
@@ -542,13 +566,37 @@ emu_mmio_wr32(void *ctx, enum hakios_ipa_mmio_space sp, uint32_t off, uint32_t v
 	}
 	if (off == HAKIOS_GSI_REG_GENERIC_CMD) {
 		uint8_t op = (uint8_t)(val & 0x1Fu);
+		uint8_t ch_id = (uint8_t)((val >> 5) & 0xFFu);
 		assert(((val >> 13) & 0xFu) == HAKIOS_IPA_EE_MODEM && HAKIOS_IPA_EE_MODEM == 1u);
-		if (op == HAKIOS_GSI_GENERIC_HALT_CH) {
-			e->generic_halt_cnt++;
-		} else if (op == HAKIOS_GSI_GENERIC_DIS_FLOW_CTRL) {
-			e->generic_dis_fc_cnt++;
+		/* Driver MUST clear CNTXT_SCRATCH_0[7:5] before issuing GENERIC_CMD (matches stock gsim.ko) */
+		assert(((e->gsi_regs[HAKIOS_GSI_REG_CNTXT_SCRATCH_0 >> 2] >> 5) & 0x7u) == 0u);
+		/* EN/DIS_FLOW_CTRL are strictly legal ONLY on Q6 PROD channels (0, 1, 2, 8) */
+		if (op == HAKIOS_GSI_GENERIC_EN_FLOW_CTRL || op == HAKIOS_GSI_GENERIC_DIS_FLOW_CTRL) {
+			assert(ch_id == HAKIOS_IPA_CH_MODEM_AP_TX ||
+			    ch_id == HAKIOS_IPA_CH_MODEM_CMD_TX ||
+			    ch_id == HAKIOS_IPA_CH_MODEM_DL_NLO_TX ||
+			    ch_id == HAKIOS_IPA_CH_MODEM_DL_NLO_LL_TX);
 		}
-		e->gsi_regs[HAKIOS_GSI_REG_CNTXT_SCRATCH_0 >> 2] = (1u << 5); /* GENERIC_EE_RESULT = 1 */
+		uint32_t res = 1u;
+		if (ch_id == e->generic_retry_inject_ch && e->generic_retry_left > 0u) {
+			e->generic_retry_left--;
+			res = 6u; /* RETRY */
+		} else if (op == HAKIOS_GSI_GENERIC_HALT_CH && ch_id == e->generic_bad_state_ch) {
+			res = 2u; /* INCORRECT_CHANNEL_STATE (already halted -> benign) */
+		}
+		if (res == 1u || res == 2u) {
+			if (op == HAKIOS_GSI_GENERIC_EN_FLOW_CTRL) {
+				e->generic_en_fc_cnt++;
+				e->generic_en_fc_mask |= (1u << ch_id);
+			} else if (op == HAKIOS_GSI_GENERIC_DIS_FLOW_CTRL) {
+				e->generic_dis_fc_cnt++;
+				e->generic_dis_fc_mask |= (1u << ch_id);
+			} else if (op == HAKIOS_GSI_GENERIC_HALT_CH) {
+				e->generic_halt_cnt++;
+				e->generic_halt_mask |= (1u << ch_id);
+			}
+		}
+		e->gsi_regs[HAKIOS_GSI_REG_CNTXT_SCRATCH_0 >> 2] = (res << 5);
 		e->gsi_regs[HAKIOS_GSI_REG_GLOB_IRQ_STTS >> 2] |= (1u << 1);  /* GP_INT1 */
 		pthread_mutex_unlock(&e->emu_lock);
 		return;
@@ -803,6 +851,8 @@ emu_init(struct hw_emu *e, uint16_t sram_baddr_words)
 	pthread_mutex_init(&e->emu_lock, NULL);
 	e->next_pa = 0x80000000ULL;
 	e->auto_complete_tx = true;
+	e->generic_retry_inject_ch = 0xFFu;
+	e->generic_bad_state_ch = 0xFFu;
 
 	/* Configure Apps SMMU v500: 4 KiB pages, 64 GR pages (2<<5), 64 SMRs, 32 CBs */
 	e->smmu_regs[IPA_SMMU_IDR0 >> 2] = 64u;
@@ -1559,10 +1609,60 @@ test_full_lifecycle_and_data_plane(void)
 	hakios_ipa_get_stats(&st);
 	assert(st.uc_ready == 1u);
 
+	/* Pre-seed stale SCRATCH_0, Modem SRAM, Modem routes & Q6 SMEM 497 to verify full SSR cleanup */
+	e->gsi_regs[HAKIOS_GSI_REG_CNTXT_SCRATCH_0 >> 2] = (7u << 5);
+	e->generic_retry_inject_ch = HAKIOS_IPA_CH_MODEM_AP_TX;
+	e->generic_retry_left = 2u;
+	e->generic_bad_state_ch = HAKIOS_IPA_CH_MODEM_UL_NLO_ACK_RX;
+	e->ipa_sram[(sram_b + k_sram_regions[SRAM_V4_ROUTE].offset) >> 2] = 0xDEADC0DEu;
+	e->ipa_sram[(sram_b + k_sram_regions[SRAM_MODEM_HEADER].offset) >> 2] = 0xAA55AA55u;
+	e->ipa_sram[(sram_b + k_sram_regions[SRAM_MODEM_PROC_CTX].offset) >> 2] = 0xAA55AA55u;
+	e->ipa_sram[(sram_b + k_sram_regions[SRAM_STATS_QUOTA_MODEM].offset) >> 2] = 0xAA55AA55u;
+	e->ipa_sram[(sram_b + k_sram_regions[SRAM_MODEM].offset) >> 2] = 0xAA55AA55u;
+	e->ipa_sram[(sram_b + k_sram_regions[SRAM_PDN_CONFIG].offset) >> 2] = 0xAA55AA55u;
+	((uint32_t *)q6_smem_buf)[0x1000u >> 2] = 0xBEEFCAFEu;
+	((uint32_t *)q6_smem_buf)[0x04u >> 2] = 0x12345678u;
+
 	hakios_ipa_on_mpss_qmi_server(0u, 37u, false);
-	assert(e->generic_halt_cnt == 4u && e->generic_dis_fc_cnt == 1u);
+	assert(e->generic_retry_left == 0u);
+	assert(e->generic_en_fc_cnt == 4u &&
+	    e->generic_en_fc_mask == ((1u << 0) | (1u << 1) | (1u << 2) | (1u << 8)));
+	assert(e->generic_dis_fc_cnt == 4u &&
+	    e->generic_dis_fc_mask == ((1u << 0) | (1u << 1) | (1u << 2) | (1u << 8)));
+	assert(e->generic_halt_cnt == 9u && e->generic_halt_mask == 0x1FFu);
+	assert(e->imm_reg_flush_cnt >= 1u);
+	/* All 5 Q6 CONS endpoints (18..22) got double-written HOLB_EN=1 twice (>= 4 writes each) */
+	for (uint32_t ep = 18u; ep <= 22u; ep++) {
+		assert(e->holb_en_writes[ep] >= 4u);
+		assert(e->ipa_regs[HAKIOS_IPA_REG_ENDP_INIT_HOLB_EN(ep) >> 2] == 1u);
+		assert(e->ipa_regs[HAKIOS_IPA_REG_ENDP_INIT_HOLB_TMR(ep) >> 2] == 0u);
+	}
+	/* All 5 exception-path PROD endpoints (EP 2, 5, 12, 13, 15) had ENDP_STATUS cleared to 0 */
+	assert(e->ipa_regs[HAKIOS_IPA_REG_ENDP_STATUS(2) >> 2] == 0u);
+	assert(e->ipa_regs[HAKIOS_IPA_REG_ENDP_STATUS(5) >> 2] == 0u);
+	assert(e->ipa_regs[HAKIOS_IPA_REG_ENDP_STATUS(12) >> 2] == 0u);
+	assert(e->ipa_regs[HAKIOS_IPA_REG_ENDP_STATUS(13) >> 2] == 0u);
+	assert(e->ipa_regs[HAKIOS_IPA_REG_ENDP_STATUS(15) >> 2] == 0u);
+	/* Planted Modem EP 12 filter slot (0xCAFEBABE) & Modem V4 route 0 (0xDEADC0DE) cleaned back to zero_page */
+	assert(e->ipa_sram[(sram_b + k_sram_regions[SRAM_V4_FILTER].offset + 72u) >> 2] == g_ipa.zero_page.iova);
+	assert(e->ipa_sram[(sram_b + k_sram_regions[SRAM_V4_ROUTE].offset) >> 2] == g_ipa.zero_page.iova);
 	hakios_ipa_get_stats(&st);
 	assert(st.state == HAKIOS_IPA_STATE_HW_UP && st.uc_ready == 1u);
+
+	/* SSR AFTER_SHUTDOWN (post PAS_SHUTDOWN): zero all Modem SRAM regions & rebuild Q6 SMEM 497 header */
+	assert(hakios_ipa_ssr_post_shutdown() == 0);
+	assert(e->ipa_sram[(sram_b + k_sram_regions[SRAM_MODEM_HEADER].offset) >> 2] == 0u);
+	assert(e->ipa_sram[(sram_b + k_sram_regions[SRAM_MODEM_PROC_CTX].offset) >> 2] == 0u);
+	assert(e->ipa_sram[(sram_b + k_sram_regions[SRAM_STATS_QUOTA_MODEM].offset) >> 2] == 0u);
+	assert(e->ipa_sram[(sram_b + k_sram_regions[SRAM_MODEM].offset) >> 2] == 0u);
+	assert(e->ipa_sram[(sram_b + k_sram_regions[SRAM_PDN_CONFIG].offset) >> 2] == 0u);
+	assert(((uint32_t *)q6_smem_buf)[0x1000u >> 2] == 0u);
+	assert(((uint32_t *)q6_smem_buf)[0x04u >> 2] == 20u);
+
+	/* SSR BEFORE_POWERUP: clears stale error IRQs & re-asserts SMP2P clock */
+	e->smp2p_clk_en = false;
+	hakios_ipa_ssr_before_powerup();
+	assert(e->smp2p_clk_valid && e->smp2p_clk_en);
 
 	/* Re-handshake with pending=0 (no smp2p_ready needed; TLV 0x18 skip_uc_load MUST be 1 after SSR!) */
 	e->qmi_tx_cnt = 0u;
@@ -2162,6 +2262,8 @@ def check_xnu_shadow_compile() -> None:
         assert "_sysctl__hw_nx789j_ipa_stats" in defs, "missing _sysctl__hw_nx789j_ipa_stats export"
         assert "_hakios_ipa_boot_init" in defs, "missing _hakios_ipa_boot_init export"
         assert "_hakios_ipa_hw_start" in defs, "missing _hakios_ipa_hw_start export"
+        assert "_hakios_ipa_ssr_post_shutdown" in defs, "missing _hakios_ipa_ssr_post_shutdown export"
+        assert "_hakios_ipa_ssr_before_powerup" in defs, "missing _hakios_ipa_ssr_before_powerup export"
 
         u_out = subprocess.run([llvm_nm, "-u", str(ipa_o)], capture_output=True, text=True, check=True).stdout
         undefs = {ln.strip() for ln in u_out.splitlines() if ln.strip()}

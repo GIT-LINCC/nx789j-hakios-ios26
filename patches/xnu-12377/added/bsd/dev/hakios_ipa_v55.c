@@ -1337,25 +1337,53 @@ gsi_read_ch_state(uint8_t ch_id)
 }
 
 static int
-gsi_generic_modem_cmd(uint8_t opcode, uint8_t modem_ch_id)
+gsi_generic_modem_cmd(uint8_t opcode, uint8_t modem_ch_id, uint32_t *res_out)
 {
 	uint32_t cmd = ((uint32_t)opcode & 0x1Fu) |
 	    (((uint32_t)modem_ch_id & 0xFFu) << 5) |
 	    (((uint32_t)HAKIOS_IPA_EE_MODEM & 0xFu) << 13);
 
-	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_GLOB_IRQ_CLR, (1u << 1));
-	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_GENERIC_CMD, cmd);
-	for (uint32_t i = 0; i < IPA_GSI_CMD_WAIT_ITERS; i++) {
-		uint32_t st = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_GLOB_IRQ_STTS);
-		if ((st & (1u << 1)) != 0u) {
-			ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_GLOB_IRQ_CLR, (1u << 1));
-			uint32_t scr = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CNTXT_SCRATCH_0);
-			uint32_t res = (scr >> 5) & 0x7u;
-			return (res == 1u) ? 0 : EBUSY;
-		}
-		ipa_udelay(100u);
+	if (res_out != NULL) {
+		*res_out = 0u;
 	}
-	return ETIMEDOUT;
+	for (uint32_t attempt = 0u; attempt < 10u; attempt++) {
+		/* Clear GENERIC_EE_RESULT[7:5] in CNTXT_SCRATCH_0 before issuing GENERIC_CMD */
+		uint32_t scr0 = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CNTXT_SCRATCH_0);
+		ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CNTXT_SCRATCH_0, scr0 & ~(0x7u << 5));
+		ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_GLOB_IRQ_CLR, (1u << 1));
+		ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_GENERIC_CMD, cmd);
+
+		bool done = false;
+		uint32_t res = 0u;
+		for (uint32_t i = 0u; i < IPA_GSI_CMD_WAIT_ITERS; i++) {
+			uint32_t st = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_GLOB_IRQ_STTS);
+			if ((st & (1u << 1)) != 0u) {
+				ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_GLOB_IRQ_CLR, (1u << 1));
+				uint32_t scr = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CNTXT_SCRATCH_0);
+				res = (scr >> 5) & 0x7u;
+				done = true;
+				break;
+			}
+			ipa_udelay(100u);
+		}
+		if (!done) {
+			return ETIMEDOUT;
+		}
+		if (res_out != NULL) {
+			*res_out = res;
+		}
+		/* 1 = SUCCESS, 2 = INCORRECT_CHANNEL_STATE (already halted / not allocated) */
+		if (res == 1u || res == 2u) {
+			return 0;
+		}
+		/* 6 = RETRY (channel draining / busy): back off 5 ms up to 10 attempts */
+		if (res == 6u) {
+			ipa_udelay(5000u);
+			continue;
+		}
+		return EBUSY;
+	}
+	return EBUSY;
 }
 
 static void
@@ -4215,6 +4243,303 @@ hakios_ipa_dump_fault_regs(const char *tag)
 	ipa_log(fbuf);
 }
 
+static int
+ipa_dma_sram_write(uint32_t sram_off, uint32_t size, uint64_t src_iova)
+{
+	if (!g_ipa.initialized || !g_ipa.chans[IPA_CHAN_CMD_TX].started ||
+	    size == 0u || (size & 3u) != 0u || size > 4096u ||
+	    sram_off + size > HAKIOS_IPA_SRAM_SIZE) {
+		return EINVAL;
+	}
+	uint8_t dma_cmd[16];
+	/* IPA v4.0+/v5.5 DMA_SHARED_MEM: direction=0 (SYS->LOCAL), FULL_PIPELINE_CLEAR (2) in opcode[10:9] */
+	uint64_t w0 = ((uint64_t)(size & 0xFFFFu) << 16) |
+	    ((uint64_t)(sram_off & 0xFFFFu) << 32);
+	wr_le64(dma_cmd + 0u, w0);
+	wr_le64(dma_cmd + 8u, src_iova);
+	return ipa_submit_imm_cmd(
+	    (uint16_t)(HAKIOS_IPA_CMD_DMA_SHARED_MEM | (2u << 9)),
+	    dma_cmd, sizeof(dma_cmd));
+}
+
+static void
+ipa_q6_avoid_holb(void)
+{
+	/* All 5 SM8750 Q6 CONS endpoints (EE=1): force 0-delay HOLB drop with double-write EN=1 */
+	static const uint8_t k_q6_cons_eps[5] = {
+		HAKIOS_IPA_EP_MODEM_LAN_RX,
+		HAKIOS_IPA_EP_MODEM_QBAP_STATUS_RX,
+		HAKIOS_IPA_EP_MODEM_UL_NLO_DATA_RX,
+		HAKIOS_IPA_EP_MODEM_UL_NLO_ACK_RX,
+		HAKIOS_IPA_EP_MODEM_AP_RX,
+	};
+	for (uint32_t i = 0u; i < 5u; i++) {
+		uint32_t ep = k_q6_cons_eps[i];
+		ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_HOLB_EN(ep), 0u);
+		ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_HOLB_TMR(ep), 0u);
+		ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_HOLB_EN(ep), 1u);
+		ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_ENDP_INIT_HOLB_EN(ep), 1u);
+	}
+}
+
+static uint32_t
+ipa_q6_pipe_flow_control(bool enable)
+{
+	/* Only Q6 PROD channels (4 on SM8750) accept EN_FLOW_CTRL / DIS_FLOW_CTRL */
+	static const uint8_t k_q6_prod_chs[4] = {
+		HAKIOS_IPA_CH_MODEM_AP_TX,
+		HAKIOS_IPA_CH_MODEM_CMD_TX,
+		HAKIOS_IPA_CH_MODEM_DL_NLO_TX,
+		HAKIOS_IPA_CH_MODEM_DL_NLO_LL_TX,
+	};
+	uint8_t op = enable ? HAKIOS_GSI_GENERIC_EN_FLOW_CTRL : HAKIOS_GSI_GENERIC_DIS_FLOW_CTRL;
+	uint32_t ok = 0u;
+
+	for (uint32_t i = 0u; i < 4u; i++) {
+		if (gsi_generic_modem_cmd(op, k_q6_prod_chs[i], NULL) == 0) {
+			ok++;
+		}
+	}
+	return ok;
+}
+
+static int
+ipa_q6_clean_tables(void)
+{
+	if (!g_ipa.chans[IPA_CHAN_CMD_TX].started || g_ipa.zero_page.iova == 0u ||
+	    g_ipa.flt_tbl_buf.va == NULL || g_ipa.rt_tbl_buf.va == NULL) {
+		return EINVAL;
+	}
+	uint64_t zero_iova = g_ipa.zero_page.iova;
+	int first_err = 0;
+
+	/* 1. Reset AP_MODEM_TX (EP 2) and all 3 Q6 filtered PROD slots (EP 5, 12, 15) in all 4 filter tables */
+	uint8_t *slot_va = (uint8_t *)g_ipa.flt_tbl_buf.va + 128u;
+	uint64_t slot_iova = (uint64_t)g_ipa.flt_tbl_buf.iova + 128ULL;
+	wr_le64(slot_va, zero_iova);
+	ipa_dma_sync(slot_va, 8u, true);
+
+	static const enum ipa_sram_id k_flt_tbls[4] = {
+		SRAM_V4_FILTER_HASHED,
+		SRAM_V4_FILTER,
+		SRAM_V6_FILTER_HASHED,
+		SRAM_V6_FILTER,
+	};
+	/* Offsets inside IPA_FILTERED_EP_MASK: EP2=+16, EP5=+40, EP12=+72, EP15=+80 */
+	static const uint32_t k_flt_slot_offs[4] = {
+		IPA_EP2_FLT_SLOT_OFF,
+		40u,
+		72u,
+		80u,
+	};
+	for (uint32_t t = 0u; t < 4u; t++) {
+		uint32_t base_off = g_ipa.sram_baddr + k_sram_regions[k_flt_tbls[t]].offset;
+		for (uint32_t s = 0u; s < 4u; s++) {
+			int rc = ipa_dma_sram_write(base_off + k_flt_slot_offs[s], 8u, slot_iova);
+			if (rc != 0 && first_err == 0) {
+				first_err = rc;
+			}
+		}
+	}
+
+	/* 2. Reset all 11 Modem route entries (0..10 = 88 B) in all 4 route tables back to zero rule */
+	uint8_t *rt = (uint8_t *)g_ipa.rt_tbl_buf.va;
+	for (uint32_t i = 0u; i < HAKIOS_IPA_MODEM_ROUTE_COUNT; i++) {
+		wr_le64(rt + (size_t)i * 8u, zero_iova);
+	}
+	uint32_t rt_bytes = HAKIOS_IPA_MODEM_ROUTE_COUNT * 8u;
+	ipa_dma_sync(rt, rt_bytes, true);
+
+	static const enum ipa_sram_id k_rt_tbls[4] = {
+		SRAM_V4_ROUTE_HASHED,
+		SRAM_V4_ROUTE,
+		SRAM_V6_ROUTE_HASHED,
+		SRAM_V6_ROUTE,
+	};
+	for (uint32_t t = 0u; t < 4u; t++) {
+		uint32_t base_off = g_ipa.sram_baddr + k_sram_regions[k_rt_tbls[t]].offset;
+		int rc = ipa_dma_sram_write(base_off, rt_bytes, g_ipa.rt_tbl_buf.iova);
+		if (rc != 0 && first_err == 0) {
+			first_err = rc;
+		}
+	}
+
+	/* 3. Flush filter & router caches via REGISTER_WRITE with FULL_PIPELINE_CLEAR */
+	int frc = ipa_submit_reg_write(HAKIOS_IPA_REG_FILT_ROUT_CACHE_FLUSH,
+	    (1u << 0) | (1u << 4), (1u << 0) | (1u << 4));
+	if (frc != 0 && first_err == 0) {
+		first_err = frc;
+	}
+	frc = ipa_submit_reg_write(HAKIOS_IPA_REG_FILT_ROUT_CACHE_FLUSH,
+	    0u, (1u << 0) | (1u << 4));
+	if (frc != 0 && first_err == 0) {
+		first_err = frc;
+	}
+	return first_err;
+}
+
+static uint32_t
+ipa_q6_reset_exception_paths(void)
+{
+	/* Clear ENDP_STATUS via REGISTER_WRITE (FULL_PIPELINE_CLEAR) on AP_MODEM_TX + all 4 Q6 PROD EPs */
+	static const uint8_t k_ex_eps[5] = {
+		HAKIOS_IPA_EP_AP_MODEM_TX,
+		HAKIOS_IPA_EP_MODEM_DL_NLO_LL_TX,
+		HAKIOS_IPA_EP_MODEM_AP_TX,
+		HAKIOS_IPA_EP_MODEM_CMD_TX,
+		HAKIOS_IPA_EP_MODEM_DL_NLO_TX,
+	};
+	uint32_t ok = 0u;
+
+	if (!g_ipa.chans[IPA_CHAN_CMD_TX].started) {
+		return 0u;
+	}
+	for (uint32_t i = 0u; i < 5u; i++) {
+		if (ipa_submit_reg_write(HAKIOS_IPA_REG_ENDP_STATUS(k_ex_eps[i]), 0u, 0xFFFFFFFFu) == 0) {
+			ok++;
+		}
+	}
+	return ok;
+}
+
+static uint32_t
+ipa_q6_halt_all_gsi_channels(uint32_t *fail_mask_out)
+{
+	/* Halt ALL 9 SM8750 Q6 EE=1 GSI channels (4 PROD + 5 CONS) */
+	static const uint8_t k_q6_all_chs[9] = {
+		HAKIOS_IPA_CH_MODEM_AP_TX,
+		HAKIOS_IPA_CH_MODEM_CMD_TX,
+		HAKIOS_IPA_CH_MODEM_DL_NLO_TX,
+		HAKIOS_IPA_CH_MODEM_LAN_RX,
+		HAKIOS_IPA_CH_MODEM_QBAP_STATUS_RX,
+		HAKIOS_IPA_CH_MODEM_UL_NLO_DATA_RX,
+		HAKIOS_IPA_CH_MODEM_UL_NLO_ACK_RX,
+		HAKIOS_IPA_CH_MODEM_AP_RX,
+		HAKIOS_IPA_CH_MODEM_DL_NLO_LL_TX,
+	};
+	uint32_t ok = 0u;
+	uint32_t fail_mask = 0u;
+
+	for (uint32_t i = 0u; i < 9u; i++) {
+		uint8_t ch = k_q6_all_chs[i];
+		if (gsi_generic_modem_cmd(HAKIOS_GSI_GENERIC_HALT_CH, ch, NULL) == 0) {
+			ok++;
+		} else {
+			fail_mask |= (1u << ch);
+		}
+	}
+	if (fail_mask_out != NULL) {
+		*fail_mask_out = fail_mask;
+	}
+	return ok;
+}
+
+static void
+ipa_clear_hw_error_irqs(uint32_t *glob_out, uint32_t *gen_out, uint32_t *ipa_out)
+{
+	uint32_t glob_st = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_GLOB_IRQ_STTS);
+	uint32_t gen_st = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_GSI_IRQ_STTS);
+	uint32_t ipa_st = ipa_rd32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_IRQ_STTS);
+
+	if ((glob_st & (1u << 0)) != 0u) {
+		ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_ERROR_LOG, 0u);
+		ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_ERROR_LOG_CLR, 0xFFFFFFFFu);
+		ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_GLOB_IRQ_CLR, (1u << 0));
+	}
+	if (gen_st != 0u) {
+		ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_GSI_IRQ_CLR, gen_st);
+	}
+	if ((ipa_st & HAKIOS_IPA_IRQ_ERR_MASK) != 0u) {
+		ipa_wr32(HAKIOS_IPA_SPACE_REG, HAKIOS_IPA_REG_IRQ_CLR, ipa_st & HAKIOS_IPA_IRQ_ERR_MASK);
+	}
+	if (glob_out != NULL) *glob_out = glob_st;
+	if (gen_out != NULL) *gen_out = gen_st;
+	if (ipa_out != NULL) *ipa_out = ipa_st;
+}
+
+int
+hakios_ipa_ssr_post_shutdown(void)
+{
+	if (!g_ipa.initialized) {
+		return 0;
+	}
+	if (g_ipa.state < HAKIOS_IPA_STATE_HW_UP || g_ipa.state == HAKIOS_IPA_STATE_QUIESCED) {
+		return 0;
+	}
+
+	/*
+	 * SSR AFTER_SHUTDOWN (called strictly after PAS_SHUTDOWN(modem) returns rc=0):
+	 *   1. Zero all Modem-owned IPA SRAM regions via DMA_SHARED_MEM from zero_page.iova
+	 *      (matches stock ipam.ko ipa3_init_q6_smem + Linux ipa_mem_zero_modem).
+	 *   2. Re-zero Q6 SMEM item 497 using 4B-aligned WCOMB stores (never memset/DC ZVA!)
+	 *      and rebuild the 20-entry peripheral stats TLV header.
+	 *   3. Clear any stale HW error IRQs accumulated during shutdown.
+	 */
+	int first_err = 0;
+	uint32_t sram_ok = 0u;
+	if (g_ipa.chans[IPA_CHAN_CMD_TX].started && g_ipa.zero_page.iova != 0u) {
+		static const struct {
+			enum ipa_sram_id id;
+			uint16_t max_len;
+		} k_modem_sram[6] = {
+			{ SRAM_MODEM_HEADER,       0u },
+			{ SRAM_MODEM_PROC_CTX,     0u },
+			{ SRAM_STATS_QUOTA_MODEM,  0u },
+			{ SRAM_STATS_FILTER_ROUTE, (uint16_t)HAKIOS_IPA_Q6_FNR_STATS_SIZE },
+			{ SRAM_MODEM,              0u },
+			{ SRAM_PDN_CONFIG,         0u },
+		};
+		for (uint32_t i = 0u; i < 6u; i++) {
+			const struct ipa_sram_region *r = &k_sram_regions[k_modem_sram[i].id];
+			uint32_t len = (k_modem_sram[i].max_len != 0u && k_modem_sram[i].max_len < r->size)
+			    ? (uint32_t)k_modem_sram[i].max_len : (uint32_t)r->size;
+			uint32_t abs_off = g_ipa.sram_baddr + (uint32_t)r->offset;
+			int rc = ipa_dma_sram_write(abs_off, len, g_ipa.zero_page.iova);
+			if (rc == 0) {
+				sram_ok++;
+			} else if (first_err == 0) {
+				first_err = rc;
+			}
+		}
+	}
+
+	bool smem_reinit = false;
+	if (g_ipa.q6_smem_va != NULL && ((uintptr_t)g_ipa.q6_smem_va & 3u) == 0u &&
+	    g_ipa.q6_smem_size >= HAKIOS_IPA_Q6_PERIPH_STATS_SIZE) {
+		for (uint32_t off = 0u; off + 4u <= g_ipa.q6_smem_size; off += 4u) {
+			ipa_wcomb_wr32(g_ipa.q6_smem_va, off, 0u);
+		}
+		ipa_wcomb_barrier();
+		ipa_init_peripheral_stats_hdr(g_ipa.q6_smem_va, g_ipa.q6_smem_size);
+		smem_reinit = true;
+	}
+
+	uint32_t e_glob = 0u, e_gen = 0u, e_ipa = 0u;
+	ipa_clear_hw_error_irqs(&e_glob, &e_gen, &e_ipa);
+
+	char sbuf[192];
+	(void)snprintf(sbuf, sizeof(sbuf),
+	    "ssr_post_shutdown: sram_zero=%u/6 rc=%d q6_smem=%u err_clr(glob=0x%x gen=0x%x ipa=0x%x)",
+	    sram_ok, first_err, smem_reinit ? 1u : 0u, e_glob, e_gen, e_ipa);
+	ipa_log(sbuf);
+	return first_err;
+}
+
+void
+hakios_ipa_ssr_before_powerup(void)
+{
+	if (!g_ipa.initialized || g_ipa.state < HAKIOS_IPA_STATE_HW_UP ||
+	    g_ipa.state == HAKIOS_IPA_STATE_QUIESCED) {
+		return;
+	}
+	ipa_clear_hw_error_irqs(NULL, NULL, NULL);
+	if (g_ipa.ops.smp2p_set_clk != NULL) {
+		g_ipa.ops.smp2p_set_clk(g_ipa.ops_ctx, true, true);
+	}
+	hakios_ipa_dump_fault_regs("ssr_pre_boot");
+	ipa_log("IPA v5.5 SSR BEFORE_POWERUP ready (smp2p_clk=1)");
+}
+
 int
 hakios_ipa_quiesce(bool full_shutdown)
 {
@@ -4247,30 +4572,46 @@ hakios_ipa_quiesce(bool full_shutdown)
 	ipa_tx_unlock();
 	ipa_rx_unlock();
 
-	/* Stop WAN data channels first (all concurrent TX/RX paths are now fenced off) */
-	if (had_wan) {
+	/*
+	 * SSR BEFORE_SHUTDOWN sequence (matches stock NX789J ipam.ko & Linux ipa_modem.c):
+	 *   Must freeze Q6 PROD pipes, avoid HOLB on all 5 Q6 CONS endpoints, clean ALL Q6
+	 *   filter/route SRAM tables + flush caches, reset exception paths (ENDP_STATUS=0),
+	 *   and disable Q6 PROD flow control BEFORE deallocating AP WAN DMA/SMMU pools,
+	 *   then re-assert HOLB drop and halt ALL 9 Q6 GSI channels (Ch 0..8) before PAS_SHUTDOWN!
+	 */
+	if (!full_shutdown && was_hw_up) {
+		uint32_t fc_en_ok = ipa_q6_pipe_flow_control(true);
+		ipa_q6_avoid_holb();
+		int tbl_rc = ipa_q6_clean_tables();
+		uint32_t ex_ok = ipa_q6_reset_exception_paths();
+		uint32_t fc_dis_ok = ipa_q6_pipe_flow_control(false);
+
+		if (had_wan) {
+			(void)gsi_stop_and_reset_channel(IPA_CHAN_MODEM_TX, true);
+			(void)gsi_stop_and_reset_channel(IPA_CHAN_MODEM_RX, true);
+			ipa_dma_free_mapped(&g_ipa.modem_tx_pool);
+			ipa_dma_free_mapped(&g_ipa.modem_rx_pool);
+			memset(g_ipa.tx_slot_busy, 0, sizeof(g_ipa.tx_slot_busy));
+			g_ipa.tx_slot_cursor = 0u;
+		}
+
+		ipa_q6_avoid_holb();
+		uint32_t halt_fail_mask = 0u;
+		uint32_t halt_ok = ipa_q6_halt_all_gsi_channels(&halt_fail_mask);
+
+		char qbuf[192];
+		(void)snprintf(qbuf, sizeof(qbuf),
+		    "ssr_pre_shutdown: fc_en=%u/4 tbl_rc=%d ex=%u/5 fc_dis=%u/4 wan=%u halt=%u/9(fail=0x%x)",
+		    fc_en_ok, tbl_rc, ex_ok, fc_dis_ok, had_wan ? 1u : 0u, halt_ok, halt_fail_mask);
+		ipa_log(qbuf);
+		hakios_ipa_dump_fault_regs("ssr_quiesce");
+	} else if (had_wan) {
 		(void)gsi_stop_and_reset_channel(IPA_CHAN_MODEM_TX, true);
 		(void)gsi_stop_and_reset_channel(IPA_CHAN_MODEM_RX, true);
-		/* Best-effort Inter-EE halt & flow-control disable on modem pipes */
-		(void)gsi_generic_modem_cmd(HAKIOS_GSI_GENERIC_HALT_CH, HAKIOS_IPA_CH_MODEM_AP_TX);
-		(void)gsi_generic_modem_cmd(HAKIOS_GSI_GENERIC_HALT_CH, HAKIOS_IPA_CH_MODEM_AP_RX);
-		(void)gsi_generic_modem_cmd(HAKIOS_GSI_GENERIC_HALT_CH, HAKIOS_IPA_CH_MODEM_DL_NLO_TX);
-		(void)gsi_generic_modem_cmd(HAKIOS_GSI_GENERIC_HALT_CH, HAKIOS_IPA_CH_MODEM_DL_NLO_LL_TX);
-		(void)gsi_generic_modem_cmd(HAKIOS_GSI_GENERIC_DIS_FLOW_CTRL, HAKIOS_IPA_CH_MODEM_AP_RX);
 		ipa_dma_free_mapped(&g_ipa.modem_tx_pool);
 		ipa_dma_free_mapped(&g_ipa.modem_rx_pool);
 		memset(g_ipa.tx_slot_busy, 0, sizeof(g_ipa.tx_slot_busy));
 		g_ipa.tx_slot_cursor = 0u;
-	}
-
-	/* Reset EP 2 UL filter slots back to zero rule before clearing handshake state on SSR */
-	if (!full_shutdown && was_hw_up && g_ipa.zero_page.iova != 0u) {
-		if (g_ipa.ul_flt_v4_cnt > 0u) {
-			(void)ipa_commit_ep2_flt_slot(false, g_ipa.zero_page.iova);
-		}
-		if (g_ipa.ul_flt_v6_cnt > 0u) {
-			(void)ipa_commit_ep2_flt_slot(true, g_ipa.zero_page.iova);
-		}
 	}
 	g_ipa.ul_flt_v4_cnt = 0u;
 	g_ipa.ul_flt_v6_cnt = 0u;
