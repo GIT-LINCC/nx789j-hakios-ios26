@@ -8557,7 +8557,7 @@ m1_ipa_sync_pdp_state(struct mpss_m1_ctx *ctx)
 	uint32_t blocked = 0U;
 	if (ctx->bb_bridge_active) {
 		for (uint32_t i = 0U; i < HAKIOS_IPA_PDP_MAX; i++) {
-			if (hakios_bb_bridge_pdp_is_blocked(i)) {
+			if (hakios_bb_bridge_pdp_is_blocked(i) && !(i == 0U && ctx->smoke_pdp_owned)) {
 				blocked |= (1U << i);
 			}
 		}

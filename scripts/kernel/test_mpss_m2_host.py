@@ -769,12 +769,26 @@ test_m4_ipa_integration_guards(void)
 	mpss_m4_ipa_smp2p_eval(true, 2U, 3U, true, &fclk, &assert_clk, &frdy);
 	assert(fclk && assert_clk && !frdy); /* ready already fired -> no duplicate */
 
-	/* F4. PDP effective state with AppleIPAppender blockPDPTraffic bitmask */
+	/* F4. PDP effective state with AppleIPAppender blockPDPTraffic bitmask + smoke_pdp_owned override */
 	assert(mpss_m4_ipa_pdp_effective_up(0x03U, 0x00U, 0U));
 	assert(mpss_m4_ipa_pdp_effective_up(0x03U, 0x00U, 1U));
 	assert(!mpss_m4_ipa_pdp_effective_up(0x03U, 0x01U, 0U)); /* pdp_ip0 blocked! */
 	assert(mpss_m4_ipa_pdp_effective_up(0x03U, 0x01U, 1U));  /* pdp_ip1 unaffected */
 	assert(!mpss_m4_ipa_pdp_effective_up(0x0FU, 0x00U, 4U)); /* OOB */
+	{
+		/* Mirror m1_ipa_sync_pdp_state: smoke_pdp_owned overrides bridge block ONLY for pdp_ip0,
+		 * and clearing smoke_pdp_owned seamlessly restores CommCenter's block mask. */
+		uint32_t bridge_blocked = 0x03U; /* pdp_ip0 + pdp_ip1 blocked by idle CommCenter */
+		uint32_t eff_blk_owned = 0U, eff_blk_released = 0U;
+		for (uint32_t i = 0U; i < 4U; i++) {
+			bool is_blk = ((bridge_blocked & (1U << i)) != 0U);
+			if (is_blk && !(i == 0U && true))  eff_blk_owned |= (1U << i);
+			if (is_blk && !(i == 0U && false)) eff_blk_released |= (1U << i);
+		}
+		assert(mpss_m4_ipa_pdp_effective_up(0x03U, eff_blk_owned, 0U));     /* smoke owns pdp_ip0 -> UP */
+		assert(!mpss_m4_ipa_pdp_effective_up(0x03U, eff_blk_owned, 1U));    /* pdp_ip1 still blocked */
+		assert(!mpss_m4_ipa_pdp_effective_up(0x03U, eff_blk_released, 0U)); /* released -> blocked restored */
+	}
 
 	/* F5. DPM_OPEN_PORT (svc=47, 17B TLV 0x11) + WDA GET/SET + WDS start cer/vcer + status */
 	uint32_t qv = 0U;
@@ -1072,6 +1086,8 @@ def check_static_invariants() -> None:
     assert "mpss_l1_default_delay_s(" in code
     assert "mpss_m4_smoke_net_eval(" in code
     assert "mpss_m4_wda_choose_set_agg(" in code
+    assert "hakios_bb_bridge_pdp_is_blocked(i) && !(i == 0U && ctx->smoke_pdp_owned)" in code, \
+        "m1_ipa_sync_pdp_state must let smoke_pdp_owned override CommCenter idle block on pdp_ip0!"
     smoke_idx = code.index("mpss_m4_smoke_step(")
     smoke_end = code.index("mpss_m1_qrtr_handle(", smoke_idx)
     smoke_body = code[smoke_idx:smoke_end]
