@@ -1939,6 +1939,104 @@ restore_var(void)
 	}
 }
 
+/* PERSONA_INIT_LOGIC_START */
+#define PERSONA_STUB_KB_MAX_BYTES 160
+
+static int
+persona_should_unlink_stub_kb(int persona_exists, int persona_is_reg, int64_t persona_size,
+    int usersession_exists)
+{
+	if (persona_exists == 0 || persona_is_reg == 0 || usersession_exists != 0) {
+		return 0;
+	}
+	/*
+	 * Early pre-init empty stub persona.kb is 133 bytes without usersession.kb.
+	 * Unlink only small stub files (<= 160 B) when usersession.kb does not exist so
+	 * usermanagerd --init can regenerate a complete Personal Persona manifest cleanly,
+	 * while never touching real persisted user keybags.
+	 */
+	return (persona_size > 0 && persona_size <= PERSONA_STUB_KB_MAX_BYTES) ? 1 : 0;
+}
+
+static void
+persona_mkdir_p(const char *prefix, const char *rel)
+{
+	char path[256];
+	size_t lp = prefix != NULL ? strlen(prefix) : 0;
+	size_t lr = strlen(rel);
+
+	if (lp + lr >= sizeof(path)) {
+		return;
+	}
+	if (lp > 0) {
+		memcpy(path, prefix, lp);
+	}
+	memcpy(path + lp, rel, lr + 1);
+	(void)mkdir(path, 0755);
+}
+
+static int
+ensure_persona_dirs_at(const char *prefix)
+{
+	static const char *const dirs[] = {
+		"/private/var/keybags",
+		"/private/var/keybags/backup",
+		"/private/var/PersonaVolumes",
+		"/private/var/db",
+		"/private/var/db/dslocal",
+		"/private/var/db/dslocal/nodes",
+		"/private/var/db/dslocal/nodes/Default",
+		"/private/var/db/dslocal/nodes/Default/users",
+		"/private/var/db/dslocal/nodes/Default/groups",
+		"/private/var/db/dslocal/nodes/Default/config",
+	};
+	char p_kb[256];
+	char u_kb[256];
+	struct stat st_p;
+	struct stat st_u;
+	size_t lp = prefix != NULL ? strlen(prefix) : 0;
+	const char *p_rel = "/private/var/keybags/persona.kb";
+	const char *u_rel = "/private/var/keybags/usersession.kb";
+	int p_ok;
+	int u_ok;
+	int unlinked = 0;
+
+	if (lp > 0) {
+		persona_mkdir_p(prefix, "/private");
+		persona_mkdir_p(prefix, "/private/var");
+	}
+	for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+		persona_mkdir_p(prefix, dirs[i]);
+	}
+	if (lp + strlen(p_rel) < sizeof(p_kb) && lp + strlen(u_rel) < sizeof(u_kb)) {
+		if (lp > 0) {
+			memcpy(p_kb, prefix, lp);
+			memcpy(u_kb, prefix, lp);
+		}
+		memcpy(p_kb + lp, p_rel, strlen(p_rel) + 1);
+		memcpy(u_kb + lp, u_rel, strlen(u_rel) + 1);
+		p_ok = stat(p_kb, &st_p) == 0 ? 1 : 0;
+		u_ok = stat(u_kb, &st_u) == 0 ? 1 : 0;
+		if (persona_should_unlink_stub_kb(p_ok,
+		    p_ok && ((st_p.st_mode & S_IFMT) == S_IFREG) ? 1 : 0,
+		    p_ok ? (int64_t)st_p.st_size : 0, u_ok)) {
+			if (unlink(p_kb) == 0) {
+				unlinked = 1;
+				printf("init: removed stub persona.kb (%lld B, no usersession.kb)\n",
+				    (long long)st_p.st_size);
+			}
+		}
+	}
+	return unlinked;
+}
+
+static void
+ensure_persona_dirs(void)
+{
+	(void)ensure_persona_dirs_at("");
+}
+/* PERSONA_INIT_LOGIC_END */
+
 static int
 count_entries(const char *path)
 {
@@ -2400,6 +2498,7 @@ main(int argc, char **argv, char **envp)
 	show_system();
 	mount_writable();
 	restore_var();
+	ensure_persona_dirs();
 	sync_gpu_build_icon_cache();
 	if (init_selftest_enabled(boot_arg("init_selftest"))) {
 		test_files();

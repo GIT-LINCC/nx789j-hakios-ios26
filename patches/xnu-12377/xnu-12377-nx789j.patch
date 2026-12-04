@@ -5078,3 +5078,44 @@ index 22992f3..2af4717 100644
  san/memory/ubsan_log.c                 optional config_ubsan
  
  san/coverage/kcov_ksancov.c            optional config_ksancov
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -10040,6 +10040,37 @@
+ 		mount_drop(locked_mp, 0);
+ 		holding_mntlock = 0;
+ 	}
++	/*
++	 * HFS+ does not implement VFS_RENAME_SWAP in hfs_vnop_renamex (ENOTSUP),
++	 * which breaks atomic RENAME_SWAP updates on /private/var (e.g. usermanagerd
++	 * persona.kb / usersession.kb). Fall back to atomic VNOP_EXCHANGE for two
++	 * distinct regular files on the same HFS mount.
++	 */
++	if (error == ENOTSUP && (flags & VFS_RENAME_SWAP) &&
++	    fvp != NULLVP && tvp != NULLVP && fvp != tvp &&
++	    vnode_isreg(fvp) && vnode_isreg(tvp) &&
++	    fvp->v_mount != NULL && fvp->v_mount == tvp->v_mount &&
++	    strcmp(fvp->v_mount->mnt_vfsstat.f_fstypename, "hfs") == 0) {
++		error = VNOP_EXCHANGE(fvp, tvp, 0, ctx);
++		if (error == 0) {
++			const char *tmpname;
++
++			name_cache_lock();
++			tmpname = fvp->v_name;
++			fvp->v_name = tvp->v_name;
++			tvp->v_name = tmpname;
++			if (fvp->v_parent != tvp->v_parent) {
++				vnode_t tmpvp;
++
++				tmpvp = fvp->v_parent;
++				fvp->v_parent = tvp->v_parent;
++				tvp->v_parent = tmpvp;
++			}
++			name_cache_unlock();
++			cache_purge(fvp);
++			cache_purge(tvp);
++		}
++	}
+ 	if (error) {
+ 		if (error == EDATALESS) {
+ 			/*

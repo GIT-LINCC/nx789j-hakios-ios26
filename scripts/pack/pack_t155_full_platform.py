@@ -126,6 +126,7 @@ for req in \
   "$SYNC/userland/bluetool_nx789j.c" \
   "$SYNC/userland/redwood_gnssd.c" \
   "$SYNC/userland/inject_location26.c" \
+  "$SYNC/userland/inject_fp26.c" \
   "$SYNC/userland/redwood_nfcd_bridge.c" \
   "$SYNC/scripts/pack/sysopt_rootfs_patch.py"; do
   test -e "$req" || {{ echo "MISSING: $req" >&2; exit 1; }}
@@ -143,9 +144,9 @@ DEV_INC="$SYNC/patches/xnu-12377/added/bsd/dev"
 VK_INC="$RO_BASE/mesa-t135/include"
 USR="$SYNC/userland"
 
-echo "=== [2/7] Cross-compiling & ad-hoc signing ALL 9 full-platform userland binaries (-Wall -Wextra -Werror) ==="
+echo "=== [2/7] Cross-compiling & ad-hoc signing ALL 10 full-platform userland binaries (-Wall -Wextra -Werror) ==="
 
-# 2.1 Wave-1 arm64e static freestanding init
+# 2.1 Wave-1 arm64e static freestanding init (incl. ensure_persona_dirs)
 LIBMINI="$RO_BASE/repo/userland/userland/libmini"
 INIT_CC="xnu-clang -arch arm64e -Os -static -nostdlib -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra"
 INIT_LD="-Wl,-e,_start -Wl,-pagezero_size,0x100000000"
@@ -286,12 +287,26 @@ xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=26.0 \
 "$CODESIGN" -f -s - "$BIN_OUT/redwood_nfcd_bridge"
 "$CODESIGN" -v "$BIN_OUT/redwood_nfcd_bridge"
 file "$BIN_OUT/redwood_nfcd_bridge" | grep -q "arm64e (caps: PAC00)"
-echo "  [9/9] redwood_nfcd_bridge (arm64e) OK ($(stat -c%s "$BIN_OUT/redwood_nfcd_bridge") B)"
+echo "  [9/10] redwood_nfcd_bridge (arm64e) OK ($(stat -c%s "$BIN_OUT/redwood_nfcd_bridge") B)"
 
-echo "=== [3/7] Staging stage2_trial154_root (RO copy) + ALL 9 merged userland binaries + Wave-2/3 + GPU gpu3 ==="
+# 2.10 arm64e libredwood26_fp.dylib (FileProviderDaemon HFSX /private/var eligibility & Home-role shim)
+xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=26.0 \
+  -Os -dynamiclib -Wall -Wextra -Werror \
+  -install_name /redwood/lib/libredwood26_fp.dylib \
+  -lobjc \
+  "$USR/inject_fp26.c" -o "$BIN_OUT/libredwood26_fp.dylib"
+"$CODESIGN" -f -s - "$BIN_OUT/libredwood26_fp.dylib"
+"$CODESIGN" -v "$BIN_OUT/libredwood26_fp.dylib"
+file "$BIN_OUT/libredwood26_fp.dylib" | grep -q "arm64e (caps: PAC00)"
+"$OTOOL_BIN" -L "$BIN_OUT/libredwood26_fp.dylib" | grep -q "/redwood/lib/libredwood26_fp.dylib"
+! "$OTOOL_BIN" -L "$BIN_OUT/libredwood26_fp.dylib" | grep -q "PrivateFrameworks"
+! strings "$BIN_OUT/libredwood26_fp.dylib" | grep -qi "annibale"
+echo "  [10/10] libredwood26_fp.dylib (arm64e) OK ($(stat -c%s "$BIN_OUT/libredwood26_fp.dylib") B)"
+
+echo "=== [3/7] Staging stage2_trial154_root (RO copy) + ALL 10 merged userland binaries + Persona/FP + Wave-2/3 + GPU gpu3 ==="
 cp -a "$RO_BASE/tmp_test/stage2_trial154_root" "$STAGE"
 
-# 3a. Install all 9 merged & freshly signed userland binaries
+# 3a. Install all 10 merged & freshly signed userland binaries
 install -m 0755 "$BIN_OUT/init_perf1" "$STAGE/sbin/init"
 install -m 0755 "$BIN_OUT/cam3ad" "$STAGE/bin/cam3ad"
 install -m 0755 "$BIN_OUT/libredwood-torch26.dylib" "$STAGE/lib/libredwood-torch26.dylib"
@@ -301,6 +316,38 @@ install -m 0755 "$BIN_OUT/bluetool" "$STAGE/bin/bluetool"
 install -m 0755 "$BIN_OUT/redwood_gnssd" "$STAGE/bin/redwood_gnssd"
 install -m 0755 "$BIN_OUT/libredwood26_location.dylib" "$STAGE/lib/libredwood26_location.dylib"
 install -m 0755 "$BIN_OUT/redwood_nfcd_bridge" "$STAGE/bin/redwood_nfcd_bridge"
+install -m 0755 "$BIN_OUT/libredwood26_fp.dylib" "$STAGE/lib/libredwood26_fp.dylib"
+
+# 3a-2. Idempotently wire FileProvider dylib in etc/inject.conf and usermanagerd --init in etc/rc
+python3 - "$STAGE/etc/inject.conf" "$STAGE/etc/rc" <<'PYFP'
+import sys
+from pathlib import Path
+
+ic_p = Path(sys.argv[1])
+ic_txt = ic_p.read_text(encoding="utf-8").strip()
+entry = "/redwood/lib/libredwood26_fp.dylib fileproviderd"
+if entry not in ic_txt:
+    ic_txt = ic_txt + " ; " + entry
+assert entry in ic_txt
+assert len(ic_txt) < 2000, f"inject.conf too long: {{len(ic_txt)}} >= 2000 B"
+ic_p.write_text(ic_txt + "\n", encoding="utf-8")
+print(f"  etc/inject.conf updated OK ({{len(ic_txt)}} B < 2000 B)")
+
+rc_p = Path(sys.argv[2])
+rc_txt = rc_p.read_text(encoding="utf-8")
+um_line = "/usr/libexec/usermanagerd --init"
+hot_line = "/redwood/bin/hotd --patch-clocks-only"
+exec_line = "exec /sbin/launchd.ios"
+if um_line not in rc_txt:
+    assert hot_line in rc_txt and exec_line in rc_txt, f"Unexpected etc/rc layout: {{rc_txt!r}}"
+    rc_txt = rc_txt.replace(hot_line + "\n", hot_line + "\n" + um_line + "\n", 1)
+i_hot = rc_txt.find(hot_line)
+i_um = rc_txt.find(um_line)
+i_exec = rc_txt.find(exec_line)
+assert 0 <= i_hot < i_um < i_exec, f"Bad etc/rc ordering: hot={{i_hot}} um={{i_um}} exec={{i_exec}}"
+rc_p.write_text(rc_txt, encoding="utf-8")
+print(f"  etc/rc updated OK (hot@{{i_hot}} < usermanagerd@{{i_um}} < exec@{{i_exec}})")
+PYFP
 
 # 3b. Wave-2/3 LaunchDaemons (bluetoothd on-demand + 8GB Jetsam V53 incl. cam3ad 256MB & MapKit Daemon)
 python3 "$SYNC/scripts/pack/sysopt_rootfs_patch.py" \
@@ -490,6 +537,10 @@ meta = {{
     "location_dylib_bytes": (stage / "lib/libredwood26_location.dylib").stat().st_size,
     "nfcd_bridge_sha": sha(stage / "bin/redwood_nfcd_bridge"),
     "nfcd_bridge_bytes": (stage / "bin/redwood_nfcd_bridge").stat().st_size,
+    "fp_dylib_sha": sha(stage / "lib/libredwood26_fp.dylib"),
+    "fp_dylib_bytes": (stage / "lib/libredwood26_fp.dylib").stat().st_size,
+    "inject_conf_bytes": len((stage / "etc/inject.conf").read_text(encoding="utf-8").strip()),
+    "rc_has_usermanagerd_init": "/usr/libexec/usermanagerd --init" in (stage / "etc/rc").read_text(encoding="utf-8"),
     "spg3_sha": sha(stage / "fw/spectra_golden_p3.bin"),
     "spg3_bytes": (stage / "fw/spectra_golden_p3.bin").stat().st_size,
     "spg4z_sha": sha(stage / "fw/spectra_mfnr_p5.spg4.z"),
@@ -633,6 +684,10 @@ def main(argv: list[str] | None = None) -> int:
         "location_dylib_bytes": rmeta["location_dylib_bytes"],
         "nfcd_bridge_sha": rmeta["nfcd_bridge_sha"],
         "nfcd_bridge_bytes": rmeta["nfcd_bridge_bytes"],
+        "fp_dylib_sha": rmeta["fp_dylib_sha"],
+        "fp_dylib_bytes": rmeta["fp_dylib_bytes"],
+        "inject_conf_bytes": rmeta["inject_conf_bytes"],
+        "rc_has_usermanagerd_init": rmeta["rc_has_usermanagerd_init"],
         "spg3_sha": rmeta["spg3_sha"],
         "spg3_bytes": rmeta["spg3_bytes"],
         "spg4z_sha": rmeta["spg4z_sha"],

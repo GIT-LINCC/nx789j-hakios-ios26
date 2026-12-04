@@ -591,7 +591,7 @@ grep -q 'CONFIG_TASK_MAX="1024"' "$OBJ/osfmk/DEVELOPMENT/Makefile"
 grep -q 'CONFIG_THREAD_MAX="3072"' "$OBJ/osfmk/DEVELOPMENT/Makefile"
 echo "  CONFIG_TASK_MAX=1024 / CONFIG_THREAD_MAX=3072 verified"
 
-echo "=== [4/7] Verifying non-vacuous FP_ARITH=0 across ALL 36 modified/Phase-1 TUs + udiv=0 in _apfs_fletcher64 + call-sites ==="
+echo "=== [4/7] Verifying non-vacuous FP_ARITH=0 across ALL 37+1 modified/Phase-1 TUs + udiv=0 in _apfs_fletcher64 + call-sites ==="
 python3 - "$OBJ" "$PERF_ROOT/build-usbcdc" <<'PY'
 import re
 import shutil
@@ -646,6 +646,7 @@ mandatory = [
     obj_root / "bsd/DEVELOPMENT/redwood_gps.o",
     obj_root / "bsd/DEVELOPMENT/hakios_nx789j_modem.o",
     obj_root / "bsd/DEVELOPMENT/redwood_fingerprint.o",
+    obj_root / "bsd/DEVELOPMENT/vfs_syscalls.o",
 ]
 if (usbcdc_dir / "QcomXnuUsbDebug.o").is_file():
     mandatory.append(usbcdc_dir / "QcomXnuUsbDebug.o")
@@ -852,7 +853,8 @@ if [ "$SKIP_TESTS" -eq 0 ]; then
     scripts/kernel/test_usb_drd_xhci_host.py \
     scripts/kernel/test_nfc_nci_host.py \
     scripts/kernel/test_gps_host.py \
-    scripts/kernel/test_fingerprint_host.py; do
+    scripts/kernel/test_fingerprint_host.py \
+    scripts/kernel/test_fp_persona_host.py; do
     suite="$(basename "$suite_rel")"
     echo "--- Running $suite ---"
     suite_args=()
