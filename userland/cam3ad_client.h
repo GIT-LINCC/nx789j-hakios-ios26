@@ -120,6 +120,35 @@ bool cam3ad_quantize_exposure(uint64_t next_exp_ns, float next_gain, float digit
     const struct redwood_camera_frame *f, uint32_t max_frame_lines,
     uint32_t *lines_out, uint32_t *gain_out, uint32_t *frame_lines_out, float *digital_out);
 
+/*
+ * Smart Auto-FPS (Dynamic VTS 60fps <-> 30fps) state machine & EV-preserving exposure remapper
+ * for OV50E40 mode 4060 Photo viewfinder:
+ *   - Bright light: runs 60 fps (VTS=3128, ET<=16.58 ms).
+ *   - Indoor low light (ET >= 90% of 60fps max && gain >= 3.5x): relaxes VTS up to 2x fll_min
+ *     (6256 = 30 fps, ET<=33.25 ms), halving sensor gain back into low-noise T400!
+ *   - Hysteresis exit back to 60 fps only when total EV < 16.58ms * 2.20x sustained for 12 ticks.
+ */
+typedef struct {
+	bool     lowlight_30fps;
+	uint32_t enter_streak;
+	uint32_t exit_streak;
+} cam3ad_autofps_state_t;
+
+bool cam3ad_autofps_update(cam3ad_autofps_state_t *st, bool enabled,
+    uint64_t exp_ns, float gain, uint32_t fll_min, uint32_t line_ns, bool immediate_enter);
+
+bool cam3ad_autofps_remap_exposure(bool lowlight_30fps, const struct redwood_camera_frame *f,
+    uint32_t max_frame_lines, uint64_t *exp_ns_io, float *gain_io);
+
+/*
+ * Convert cached warm-start exposure/VTS/gain (from a recent <60s stream session) into target
+ * sensor mode register units while preserving total photometric EV across mode/line_ns changes.
+ */
+bool cam3ad_warm_convert_exposure(uint64_t warm_exp_ns, float warm_gain_x, uint64_t warm_frame_ns,
+    uint32_t line_ns, uint32_t fll_min, uint32_t fll_max, uint32_t max_fll_allowed,
+    uint32_t margin, uint32_t gain_unity, uint32_t gain_max,
+    uint32_t *lines_out, uint32_t *gain_out, uint32_t *vts_out);
+
 void cam3ad_client_init(struct cam3ad_client *c);
 void cam3ad_client_close(struct cam3ad_client *c);
 bool cam3ad_client_is_disabled(struct cam3ad_client *c);

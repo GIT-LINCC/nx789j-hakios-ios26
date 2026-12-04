@@ -305,9 +305,17 @@ typedef struct {
 	int                  swreg_shm_fd;
 
 	/* Session tracking */
+	uint32_t             last_sensor_id;
 	uint32_t             sensor_w;
 	uint32_t             sensor_h;
 	float                max_gain;
+	float                last_fps_min;
+	float                last_fps_max;
+	float                active_fps_max;
+	float                last_otp_rg;
+	float                last_otp_bg;
+	uint64_t             last_3a_us;
+	bool                 warm_reused;
 	uint32_t             sessions;
 	uint64_t             frames_3a;
 	uint64_t             frames_pd;
@@ -862,11 +870,80 @@ destroy_aec_handle(aec_handle_t *aec)
 }
 
 static void
+cam3ad_set_aec_fps_range(aec_handle_t *aec, float fps_min, float fps_max)
+{
+	if (aec == NULL || aec->SetParam == NULL) {
+		return;
+	}
+	if (fps_min < 5.0f) fps_min = 5.0f;
+	if (fps_max < fps_min) fps_max = fps_min;
+	float fps[2] = { fps_min, fps_max };
+	qti_tlv_in_t e = { fps, sizeof(fps), 8u }; /* AECAlgoSetParamFPSRange */
+	qti_tlv_in_list_t l = { &e, 1u, 0u };
+	(void)aec->SetParam(aec, &l);
+}
+
+static void
 cam3ad_handle_reset(cam3ad_state_t *st, const cam3ad_reset_req_t *req, cam3ad_reset_resp_t *resp)
 {
 	memset(resp, 0, sizeof(*resp));
 	if (!st->libs_loaded) {
 		resp->status = -1;
+		return;
+	}
+
+	uint32_t sw = (req->sensor_w >= 640u) ? req->sensor_w : 4096u;
+	uint32_t sh = (req->sensor_h >= 480u) ? req->sensor_h : 3072u;
+	uint32_t line_ns = (req->line_ns >= 1000u) ? req->line_ns : 5333u;
+	uint32_t max_lines = (req->frame_lines_max >= 1000u) ? req->frame_lines_max : 65534u;
+	float max_gain = (req->gain_unity > 0u && req->gain_max >= req->gain_unity)
+	    ? ((float)req->gain_max / (float)req->gain_unity) : 63.75f;
+	float fps_min = (req->fps_min >= 5.0f && req->fps_min <= 120.0f) ? req->fps_min : 10.0f;
+	float fps_max = (req->fps_max >= fps_min && req->fps_max <= 240.0f) ? req->fps_max : 30.0f;
+
+	/* Warm-start session reuse (<60s reconnect on identical sensor & geometry):
+	 * keeps already-converged Stock AWB + AECXCore handles alive so stream stop/start
+	 * (photo mode transitions, brief backgrounding) never cold-resets to 1.95ms / 1.00x! */
+	uint64_t now_us = mono_us();
+	bool can_warm_reuse = (st->awb != NULL && st->aec != NULL &&
+	    st->aec_steps >= 2u &&
+	    req->sensor_id != 0u && req->sensor_id == st->last_sensor_id &&
+	    sw == st->sensor_w && sh == st->sensor_h &&
+	    req->init_exp_ns >= 10000ULL &&
+	    isfinite(req->init_gain) && req->init_gain >= 0.99f &&
+	    st->last_3a_us > 0ULL && now_us >= st->last_3a_us &&
+	    (now_us - st->last_3a_us) <= 60000000ULL);
+	if (can_warm_reuse) {
+		st->max_gain = max_gain;
+		st->last_fps_min = fps_min;
+		st->last_fps_max = fps_max;
+		if (fabsf(fps_max - st->active_fps_max) > 0.5f) {
+			cam3ad_set_aec_fps_range(st->aec, fps_min, fps_max);
+			st->active_fps_max = fps_max;
+		}
+		double warm_ev = (double)req->init_exp_ns * (double)req->init_gain;
+		for (int hi = 0; hi < 16; hi++) {
+			st->aec_hist_ev[hi] = warm_ev;
+		}
+		st->last_aec_exp_ns = req->init_exp_ns;
+		st->last_aec_gain = req->init_gain;
+		st->warm_reused = true;
+		if (sw == 4096u && sh == 3072u && st->pd == NULL) {
+			(void)cam3ad_init_pdlib(st, &req->eep, req->has_eeprom != 0u);
+		}
+		st->sessions++;
+		resp->awb_ready = 1u;
+		resp->aec_ready = 1u;
+		resp->pdlib_ready = (st->pd != NULL) ? 1u : 0u;
+		resp->start_exp_ns = req->init_exp_ns;
+		resp->start_gain = req->init_gain;
+		resp->otp_rg = st->last_otp_rg;
+		resp->otp_bg = st->last_otp_bg;
+		resp->status = 0;
+		fprintf(stderr, "cam3ad: WARM-RESET session=#%u (age=%.1fs kept AWB+AEC, %ux%u fps=[%.1f..%.1f] init=%.2fms/%.2fx pd=%u)\n",
+		    st->sessions, (double)(now_us - st->last_3a_us) * 1e-6, sw, sh,
+		    fps_min, fps_max, (double)req->init_exp_ns * 1e-6, req->init_gain, resp->pdlib_ready);
+		fflush(stderr);
 		return;
 	}
 
@@ -887,6 +964,7 @@ cam3ad_handle_reset(cam3ad_state_t *st, const cam3ad_reset_req_t *req, cam3ad_re
 		return;
 	}
 	st->active_sensor_id = sid;
+	st->last_sensor_id = req->sensor_id;
 	st->ch_param.pParameterParser = st->sensor_tuning[sid].chromatix_pp;
 
 	/* Stock NX789J optical & binning parameters per physical sensor (DTS + sensormodule .so) */
@@ -906,19 +984,13 @@ cam3ad_handle_reset(cam3ad_state_t *st, const cam3ad_reset_req_t *req, cam3ad_re
 		sensor_fnum = 2.40f;
 		sensor_bin = 1u;
 	}
-
-	uint32_t sw = (req->sensor_w >= 640u) ? req->sensor_w : 4096u;
-	uint32_t sh = (req->sensor_h >= 480u) ? req->sensor_h : 3072u;
-	uint32_t line_ns = (req->line_ns >= 1000u) ? req->line_ns : 5333u;
-	uint32_t max_lines = (req->frame_lines_max >= 1000u) ? req->frame_lines_max : 65534u;
-	float max_gain = (req->gain_unity > 0u && req->gain_max >= req->gain_unity)
-	    ? ((float)req->gain_max / (float)req->gain_unity) : 63.75f;
-	float fps_min = (req->fps_min >= 5.0f && req->fps_min <= 120.0f) ? req->fps_min : 10.0f;
-	float fps_max = (req->fps_max >= fps_min && req->fps_max <= 240.0f) ? req->fps_max : 30.0f;
-
 	st->sensor_w = sw;
 	st->sensor_h = sh;
 	st->max_gain = max_gain;
+	st->last_fps_min = fps_min;
+	st->last_fps_max = fps_max;
+	st->active_fps_max = fps_max;
+	st->warm_reused = false;
 	st->aec_fid = 10u;
 	st->awb_fid = 10u;
 	st->aec_steps = 0u;
@@ -955,6 +1027,8 @@ cam3ad_handle_reset(cam3ad_state_t *st, const cam3ad_reset_req_t *req, cam3ad_re
 		otp.entries[0].rg = 0.50f;
 		otp.entries[0].bg = 0.50f;
 	}
+	st->last_otp_rg = otp.entries[0].rg;
+	st->last_otp_bg = otp.entries[0].bg;
 	resp->otp_rg = otp.entries[0].rg;
 	resp->otp_bg = otp.entries[0].bg;
 
@@ -1247,23 +1321,20 @@ cam3ad_handle_step_3a(cam3ad_state_t *st, const cam3ad_step_3a_req_t *req, cam3a
 	awb_bg_stats_slot_t slots[4];
 	/* ---- 1. Stock AEC + AECXCore ---- */
 	if ((req->flags & CAM3AD_F_RUN_AEC) != 0u && st->aec != NULL) {
-		uint64_t fid = st->aec_fid++;
-		/* Align stats brightness to what AECXCore's internal history assumes captured `fid`:
-		 * eliminates cold-start dark dip & any sensor quantization/HFR clamp drift! */
-		double assumed_ev = st->aec_hist_ev[fid & 15u];
-		double actual_ev = (req->cur_exp_ns >= 10000ULL && isfinite(req->cur_gain) && req->cur_gain >= 0.99f)
-		    ? ((double)req->cur_exp_ns * (double)req->cur_gain) : assumed_ev;
-		float ev_scale = (assumed_ev > 1000.0 && actual_ev > 1000.0)
-		    ? (float)(assumed_ev / actual_ev) : 1.0f;
-		if (ev_scale < (1.0f / 256.0f)) ev_scale = 1.0f / 256.0f;
-		if (ev_scale > 256.0f) ev_scale = 256.0f;
-		float total_scale = ev_scale / bias;
+		/* Dynamic Auto-FPS ceiling sync: toggle Stock AECXCore FPSRange (type=8) between
+		 * [fps_min..30.0] indoors and [fps_min..fps_max] in bright light without session reset! */
+		float want_fps_max = ((req->flags & CAM3AD_F_CAP_FPS_30) != 0u)
+		    ? fminf(st->last_fps_max, 30.0f) : st->last_fps_max;
+		if (want_fps_max < st->last_fps_min) {
+			want_fps_max = st->last_fps_min;
+		}
+		if (fabsf(want_fps_max - st->active_fps_max) > 0.5f) {
+			cam3ad_set_aec_fps_range(st->aec, st->last_fps_min, want_fps_max);
+			st->active_fps_max = want_fps_max;
+		}
 
 		const bool has_aec_grid = ((req->flags & CAM3AD_F_HAS_AEC_GRID) != 0u);
-		expand_bg_grid(has_aec_grid ? req->aec_grid : req->grid, st->aec_grid, total_scale, true,
-		    has_aec_grid ? 15999ULL : 15344ULL);
-		fill_bg_slots(slots, st->aec_grid, st->sensor_w, st->sensor_h);
-
+		const cam3ad_bg_cell_t *in_aec_grid = has_aec_grid ? req->aec_grid : req->grid;
 		bool has_bhist = ((req->flags & CAM3AD_F_HAS_BHIST) != 0u);
 		if (has_bhist) {
 			uint64_t bh_sum = 0ULL;
@@ -1274,44 +1345,86 @@ cam3ad_handle_step_3a(cam3ad_state_t *st, const cam3ad_step_3a_req_t *req, cam3a
 				has_bhist = false;
 			}
 		}
-		aec_bhist_slot_t bhist_slots[4];
-		if (has_bhist) {
-			cam3ad_remap_bhist_y(req->bhist_y, st->aec_bhist, total_scale);
-			fill_bhist_slots(bhist_slots, st->aec_bhist);
+
+		/* Cold-start photometric pre-convergence (<=12 in-memory steps, ~3ms total on Frame 1):
+		 * eliminates the 1-second dark flash where a brand-new AECXCore starts at 1.95ms / 1.00x
+		 * and drags the sensor down to gain=0x100 (near black!) before slowly ramping back up!
+		 * Guarded by unsaturated linear scene check (<15% saturated cells) and monotonic ramp-up. */
+		uint32_t max_aec_iters = 1u;
+		if (st->aec_steps == 0u && !st->warm_reused &&
+		    req->cur_exp_ns >= 10000ULL && isfinite(req->cur_gain) && req->cur_gain >= 0.99f) {
+			double init_actual_ev = (double)req->cur_exp_ns * (double)req->cur_gain;
+			if (init_actual_ev > st->start_ev * 1.25) {
+				uint32_t sat_cells = 0u;
+				for (uint32_t ci = 0u; ci < CAM3AD_BG_CELLS; ci++) {
+					if (in_aec_grid[ci].sat_cnt > in_aec_grid[ci].valid_cnt) {
+						sat_cells++;
+					}
+				}
+				if (sat_cells < (CAM3AD_BG_CELLS * 15u) / 100u) {
+					max_aec_iters = 12u;
+				}
+			}
 		}
 
-		qti_tlv_in_t fid_e = { &fid, sizeof(fid), 41u };
-		qti_tlv_in_list_t fid_l = { &fid_e, 1u, 0u };
-		(void)st->aec->SetParam(st->aec, &fid_l);
+		double prev_iter_ev = 0.0;
+		for (uint32_t aec_it = 0u; aec_it < max_aec_iters; aec_it++) {
+			uint64_t fid = st->aec_fid++;
+			/* Align stats brightness to what AECXCore's internal history assumes captured `fid`:
+			 * eliminates cold-start dark dip & any sensor quantization/HFR clamp drift! */
+			double assumed_ev = st->aec_hist_ev[fid & 15u];
+			double actual_ev = (req->cur_exp_ns >= 10000ULL && isfinite(req->cur_gain) && req->cur_gain >= 0.99f)
+			    ? ((double)req->cur_exp_ns * (double)req->cur_gain) : assumed_ev;
+			float ev_scale = (assumed_ev > 1000.0 && actual_ev > 1000.0)
+			    ? (float)(assumed_ev / actual_ev) : 1.0f;
+			if (ev_scale < (1.0f / 256.0f)) ev_scale = 1.0f / 256.0f;
+			if (ev_scale > 256.0f) ev_scale = 256.0f;
+			float total_scale = ev_scale / bias;
 
-		uint64_t hdr[3] = { fid, fid, fid + 1u }; /* matches settled-AEC pipe_delay = 1 */
-		qti_tlv_in_t aec_in_e[3] = {
-			{ hdr,         sizeof(hdr),         0u },
-			{ slots,       sizeof(slots),       1u },
-			{ bhist_slots, sizeof(bhist_slots), 2u },
-		};
-		qti_tlv_in_list_t aec_in = { aec_in_e, has_bhist ? 3u : 2u, 0u };
+			expand_bg_grid(in_aec_grid, st->aec_grid, total_scale, true,
+			    has_aec_grid ? 15999ULL : 15344ULL);
+			fill_bg_slots(slots, st->aec_grid, st->sensor_w, st->sensor_h);
 
-		aec_exposure_item_t exp_items[4];
-		memset(exp_items, 0, sizeof(exp_items));
-		memset(st->aec_out0, 0, 2048);
-		memset(st->aec_out1, 0, 512);
-		struct { void *pItems; uint32_t count, elemSize; uint64_t reserved; } exp_desc = {
-			exp_items, 4u, (uint32_t)sizeof(aec_exposure_item_t), 0ULL
-		};
-		qti_tlv_out_t aec_out_e[5] = {
-			{ st->aec_out0, 2048u,            0u, 0u, 0u },
-			{ st->aec_out1, 512u,             0u, 1u, 0u },
-			{ st->aec_out2, 64u,              0u, 2u, 0u },
-			{ st->aec_out3, 64u,              0u, 3u, 0u },
-			{ &exp_desc,    sizeof(exp_desc), 0u, 4u, 0u },
-		};
-		qti_tlv_out_list_t aec_out = { aec_out_e, 5u, 0u };
+			aec_bhist_slot_t bhist_slots[4];
+			if (has_bhist) {
+				cam3ad_remap_bhist_y(req->bhist_y, st->aec_bhist, total_scale);
+				fill_bhist_slots(bhist_slots, st->aec_bhist);
+			}
 
-		int rc_aec = st->aec->Process(st->aec, &aec_in, &aec_out);
-		resp->aec_rc = rc_aec;
-		if (rc_aec == 0 && exp_items[0].exposureTimeNs >= 10000ULL &&
-		    isfinite(exp_items[0].linearGain) && exp_items[0].linearGain >= 0.99f) {
+			qti_tlv_in_t fid_e = { &fid, sizeof(fid), 41u };
+			qti_tlv_in_list_t fid_l = { &fid_e, 1u, 0u };
+			(void)st->aec->SetParam(st->aec, &fid_l);
+
+			uint64_t hdr[3] = { fid, fid, fid + 1u }; /* matches settled-AEC pipe_delay = 1 */
+			qti_tlv_in_t aec_in_e[3] = {
+				{ hdr,         sizeof(hdr),         0u },
+				{ slots,       sizeof(slots),       1u },
+				{ bhist_slots, sizeof(bhist_slots), 2u },
+			};
+			qti_tlv_in_list_t aec_in = { aec_in_e, has_bhist ? 3u : 2u, 0u };
+
+			aec_exposure_item_t exp_items[4];
+			memset(exp_items, 0, sizeof(exp_items));
+			memset(st->aec_out0, 0, 2048);
+			memset(st->aec_out1, 0, 512);
+			struct { void *pItems; uint32_t count, elemSize; uint64_t reserved; } exp_desc = {
+				exp_items, 4u, (uint32_t)sizeof(aec_exposure_item_t), 0ULL
+			};
+			qti_tlv_out_t aec_out_e[5] = {
+				{ st->aec_out0, 2048u,            0u, 0u, 0u },
+				{ st->aec_out1, 512u,             0u, 1u, 0u },
+				{ st->aec_out2, 64u,              0u, 2u, 0u },
+				{ st->aec_out3, 64u,              0u, 3u, 0u },
+				{ &exp_desc,    sizeof(exp_desc), 0u, 4u, 0u },
+			};
+			qti_tlv_out_list_t aec_out = { aec_out_e, 5u, 0u };
+
+			int rc_aec = st->aec->Process(st->aec, &aec_in, &aec_out);
+			resp->aec_rc = rc_aec;
+			if (rc_aec != 0 || exp_items[0].exposureTimeNs < 10000ULL ||
+			    !isfinite(exp_items[0].linearGain) || exp_items[0].linearGain < 0.99f) {
+				break;
+			}
 			float lux = 0.0f, avg_luma = 0.0f, adrc_raw = 1.0f, dark_boost_raw = 1.0f;
 			uint32_t iso = 0u;
 			/* AECAlgoFrameControl (outputType=1, 184B): +0x10 luxIndex, +0x14 SafeISO,
@@ -1364,6 +1477,18 @@ cam3ad_handle_step_3a(cam3ad_state_t *st, const cam3ad_step_3a_req_t *req, cam3a
 			resp->avg_luma = isfinite(avg_luma) ? avg_luma : 0.0f;
 			resp->iso = iso;
 			resp->aec_settled = (st->aec_settled_cnt >= 1u) ? 1u : 0u;
+
+			if (max_aec_iters > 1u) {
+				if (aec_it == 0u && next_ev <= st->start_ev * 1.02) {
+					break; /* bright scene wants <= start_ev */
+				}
+				if (aec_it >= 1u && prev_iter_ev > 1.0 &&
+				    (fabs(next_ev - prev_iter_ev) <= 0.04 * prev_iter_ev ||
+				     next_ev < prev_iter_ev * 0.98)) {
+					break; /* converged cleanly */
+				}
+				prev_iter_ev = next_ev;
+			}
 		}
 	}
 
@@ -1447,6 +1572,9 @@ cam3ad_handle_step_3a(cam3ad_state_t *st, const cam3ad_step_3a_req_t *req, cam3a
 	resp->ltm_dark_boost = st->last_dark_boost;
 
 	st->frames_3a++;
+	if (resp->aec_valid || resp->awb_valid) {
+		st->last_3a_us = mono_us();
+	}
 	resp->proc_us = (uint32_t)(mono_us() - t0);
 	resp->status = (resp->aec_valid || resp->awb_valid) ? 0 : -2;
 }

@@ -1636,16 +1636,20 @@ def main():
     isp_src = (userland / "camera_isp.c").read_text(encoding="utf-8")
     assert "hfr_60fps_downscale" in isp_src, "missing 60fps direct NEON cell path in camera_isp.c"
     assert "spg4_verify_ds4_warp_residual(" in sp_src, "missing P1-2 post-warp parallax residual verifier in camera_isp_spectra.c"
-    assert "spg4_mfnr_noise_iso(" in sp_src, "missing Fix 2 MFNR sqrt-ADRC noise ISO in camera_isp_spectra.c"
-    assert "raw_drc > 2.40f" in sp_src and "drc_comp > 1.30f" in sp_src, "missing Fix 2 2.40x ADRC ceiling + gentle drc_comp in camera_isp_spectra.c"
+    assert "spg4_mfnr_noise_iso(" in sp_src, "missing MFNR sqrt-ADRC noise ISO in camera_isp_spectra.c"
+    assert "raw_drc > 1.80f" in sp_src and "drc_comp" not in sp_src, "v12 5F-MFNR must lock want_drc<=1.80f with 1.00x digital_gain (no drc_comp!)"
     assert "sc_max < 16u || sc_max > 512u" in sp_src and "sc_max < 16u || sc_max > 512u" in cam3ad_src, "missing Fix 1 trapezoid SCURVE/SSCALE validator"
     assert "awb_pipe_delay = 1u;" in cam3ad_src and "awb_op_mode = 1u;" in cam3ad_src, "missing Fix 4 AWB OperationMode/PipelineDelay"
-    assert "CAM3AD_F_HAS_AEC_GRID" in cam3ad_src, "missing Fix 3 independent AEC_BG IPC handling"
+    assert "CAM3AD_F_HAS_AEC_GRID" in cam3ad_src and "CAM3AD_F_CAP_FPS_30" in cam3ad_src, "missing AEC_BG & Auto-FPS IPC flags in cam3ad_main.c"
+    assert "WARM-RESET" in cam3ad_src and "max_aec_iters = 12u" in cam3ad_src, "missing v12 warm session reuse & cold pre-convergence in cam3ad_main.c"
+    shims_src = (userland / "cam3ad/bionic_shims.c").read_text(encoding="utf-8")
+    assert '"__cxa_guard_acquire"' in shims_src and "case 178L:" in shims_src, "missing v12 __cxa_guard + SYS_gettid (178) crash fix in bionic_shims.c"
     c3cli_src = (userland / "cam3ad_client.c").read_text(encoding="utf-8")
     assert "bhist_spatial_roi_weight(" in c3cli_src, "missing Fix 3 Stock 4-ROI spatial BHIST weights"
     assert "cam3ad_lsc_init_ov50e40_ofe_hw(" in c3cli_src and "cam3ad_lsc_init_ov50e40_ofe_hw(" in stream_src, "missing Fix 4 silicon-exact SPG4 OFE_LSC alignment"
     assert "cam3ad_client_step_3a_full(" in stream_src, "missing Fix 3 independent AEC_BG client path"
-    print("  trial-155/156 N3b+P0/P1+v11 Fix1-4 IQ + #369/#370 front 1.0x FOV & 60fps invariants PASS")
+    assert "cam_warm_apply_pre(" in stream_src and "cam3ad_autofps_update(" in stream_src, "missing v12 warm-start & Auto-FPS in camera_device_stream.inc"
+    print("  trial-155/156 v12 (__cxa_guard + warm-start + Auto-FPS + 1.80f/ltm=80/ofe_hw IQ) invariants PASS")
 
 
 if __name__ == "__main__":

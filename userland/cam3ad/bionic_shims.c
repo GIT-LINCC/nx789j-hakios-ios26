@@ -12,6 +12,7 @@
  *  - Fallback com.qti.stats.common.so stubs (automatically overridden if real .so is loaded)
  */
 #include "bionic_shims.h"
+#include "bionic_cxa_guard.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -842,12 +843,52 @@ bionic_sendfile(int out_fd, int in_fd, off_t *offset, size_t count)
 	return -1;
 }
 
-static long
-bionic_syscall(long number, ...)
+int32_t
+bionic_shim_gettid(void)
 {
-	(void)number;
-	errno = ENOSYS;
-	return -1;
+	return bionic_cxa_gettid_impl();
+}
+
+long
+bionic_shim_syscall(long number, ...)
+{
+	/* Linux AArch64 syscall numbers used by Android Bionic libc++ / OpenCV / QTI .so binaries:
+	 *   172=__NR_getpid, 173=__NR_getppid, 174=__NR_getuid, 175=__NR_geteuid, 178=__NR_gettid.
+	 * Returning -1 for SYS_gettid (178) made libc++.so::__cxa_guard_acquire see identical
+	 * owner_tid == my_tid == -1 across worker threads and abort on concurrent static init! */
+	switch (number) {
+	case 178L: /* __NR_gettid */
+		return (long)bionic_shim_gettid();
+	case 172L: /* __NR_getpid */
+		return (long)getpid();
+	case 173L: /* __NR_getppid */
+		return (long)getppid();
+	case 174L: /* __NR_getuid */
+		return (long)getuid();
+	case 175L: /* __NR_geteuid */
+		return (long)geteuid();
+	default:
+		errno = ENOSYS;
+		return -1;
+	}
+}
+
+int
+bionic_shim_cxa_guard_acquire(uint64_t *guard)
+{
+	return bionic_cxa_guard_acquire_impl(guard, NULL);
+}
+
+void
+bionic_shim_cxa_guard_release(uint64_t *guard)
+{
+	bionic_cxa_guard_release_impl(guard);
+}
+
+void
+bionic_shim_cxa_guard_abort(uint64_t *guard)
+{
+	bionic_cxa_guard_abort_impl(guard);
 }
 
 /* ---- 3. Native libcamxcommonutils.so implementation ---- */
@@ -1250,7 +1291,11 @@ bionic_shims_register(bionic_elf_ctx_t *ctx)
 	ADD_CORE("dlopen",                    bionic_dlopen);
 	ADD_CORE("dlsym",                     bionic_dlsym);
 	ADD_CORE("sendfile",                  bionic_sendfile);
-	ADD_CORE("syscall",                   bionic_syscall);
+	ADD_CORE("gettid",                    bionic_shim_gettid);
+	ADD_CORE("syscall",                   bionic_shim_syscall);
+	ADD_CORE("__cxa_guard_acquire",       bionic_shim_cxa_guard_acquire);
+	ADD_CORE("__cxa_guard_release",       bionic_shim_cxa_guard_release);
+	ADD_CORE("__cxa_guard_abort",         bionic_shim_cxa_guard_abort);
 
 	/* Direct Darwin libc / libm / libunwind symbols (identical AArch64 ABI) */
 	static const char *const k_direct[] = {

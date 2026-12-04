@@ -33,11 +33,14 @@ static void
 tone(struct isp *isp, float drc)
 {
 	const double toe = 0.056;
+	/* Match live viewfinder preview black level 1:1 with 5F-MFNR 1800m (drc <= 1.80) while
+	 * keeping raw AECXCore isp->drc intact for metadata and downstream Spectra pipelines. */
+	const double cdrc = (drc > 1.80f) ? 1.80 : ((drc < 1.0f) ? 1.0 : (double)drc);
 
 	for (int i = 0; i < 4096; i++) {
 		double v = i >= LUT_WHITE ? 1.0 : (double)i / LUT_WHITE;
 		double vt = (v * v / (v + toe)) * (1.0 + toe);
-		double vd = drc * vt / (1.0 + (drc - 1.0) * vt);
+		double vd = cdrc * vt / (1.0 + (cdrc - 1.0) * vt);
 		double s = vd <= 0.0031308 ? 12.92 * vd : 1.055 * pow(vd, 1.0 / 2.4) - 0.055;
 
 		/* Shadow-weighted monotonic S-curve: deepens true blacks without pushing highlights into clipping. */
@@ -1575,11 +1578,13 @@ thread_cell_lines(const struct isp *isp, const struct redwood_camera_frame *f, u
 	size_t need = 3 * row_bytes + width * sizeof(struct x_sample);
 
 	crop(isp, f, width, height, &lines.x0, &lines.y0, &lines.cw, &lines.ch);
-	/* Keep exact 1:1 cell mapping (e.g. mode 4 3840x2160 -> 1920x1080) and >=55fps HFR downscale
-	 * (e.g. mode 4060 4096x3072@60fps -> 1620x1216) on the direct NEON cell path to stay < 10 ms/frame,
-	 * and use bilinear 2x2 cell filtering for 30fps fractional downscaling (<=2x) and digital zoom. */
-	bool hfr_60fps_downscale = (f->frame_lines_min > 0u && f->line_ns > 0u &&
-	    (uint64_t)f->frame_lines_min * (uint64_t)f->line_ns <= 18500000ULL &&
+	/* Keep exact 1:1 cell mapping (e.g. mode 4 3840x2160 -> 1920x1080) and active >=55fps HFR downscale
+	 * (e.g. mode 4060 daylight 60fps -> 1620x1216) on the direct NEON cell path to stay < 10 ms/frame.
+	 * When Auto-FPS relaxes VTS to 30fps indoors (cur_fll*line_ns ~ 33.3ms), automatically re-enable
+	 * anti-aliased bilinear 2x2 cell filtering for crisp monitor text & clean dark tones! */
+	uint32_t cur_fll = (f->frame_lines > 0u) ? f->frame_lines : f->frame_lines_min;
+	bool hfr_60fps_downscale = (cur_fll > 0u && f->line_ns > 0u &&
+	    (uint64_t)cur_fll * (uint64_t)f->line_ns <= 18500000ULL &&
 	    lines.cw >= width && lines.ch >= height && !isp->turned);
 	if ((lines.cw == width && lines.ch == height) || hfr_60fps_downscale ||
 	    lines.cw > width * 2 || lines.ch > height * 2 ||

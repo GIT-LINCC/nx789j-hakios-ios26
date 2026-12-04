@@ -9,15 +9,20 @@ import tempfile
 from pathlib import Path
 
 TEST_C = r'''
+#define _POSIX_C_SOURCE 200809L
 #include <assert.h>
 #include <limits.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
 
 #include "cam3ad_client.h"
+#include "cam3ad/bionic_cxa_guard.h"
 #include "cam3ad/cam3ad_ccm.h"
 #include "cam3ad/cam3ad_hwliq.h"
 #include "camera_isp.h"
@@ -895,6 +900,174 @@ test_cc14_tuned_parser_and_eval(const char *tuned_path)
 	printf("  [PASS] cam3ad_cc14 (real V5073 tuned bin, 3 lux x 12 mats, 0-LSB seq=769 match, 2D sweep)\n");
 }
 
+struct cxa_test_ctx {
+	uint64_t guard;
+	int      init_count;
+	int      ready_val;
+	int      abort_first;
+	int32_t  tids[8];
+	pthread_barrier_t bar;
+};
+
+static void *
+cxa_worker(void *arg)
+{
+	struct cxa_test_ctx *ctx = (struct cxa_test_ctx *)arg;
+	int32_t my_tid = bionic_cxa_gettid_impl();
+	assert(my_tid > 0);
+	assert(bionic_cxa_gettid_impl() == my_tid);
+	/* Record unique TID for caller cross-check */
+	int slot = __atomic_fetch_add(&ctx->ready_val, 1, __ATOMIC_RELAXED);
+	if (slot >= 0 && slot < 8) {
+		ctx->tids[slot] = my_tid;
+	}
+	pthread_barrier_wait(&ctx->bar);
+
+	bool rec = false;
+	if (bionic_cxa_guard_acquire_impl(&ctx->guard, &rec) == 1) {
+		assert(!rec);
+		struct timespec ts = { 0, 3000000L }; /* 3ms: force all 7 peer threads into cond_wait! */
+		nanosleep(&ts, NULL);
+		if (__atomic_exchange_n(&ctx->abort_first, 0, __ATOMIC_ACQ_REL) == 1) {
+			bionic_cxa_guard_abort_impl(&ctx->guard);
+			/* After abort, re-enter so either we or a woken peer completes init cleanly */
+			if (bionic_cxa_guard_acquire_impl(&ctx->guard, &rec) == 1) {
+				assert(!rec);
+				__atomic_fetch_add(&ctx->init_count, 1, __ATOMIC_RELAXED);
+				bionic_cxa_guard_release_impl(&ctx->guard);
+			}
+		} else {
+			__atomic_fetch_add(&ctx->init_count, 1, __ATOMIC_RELAXED);
+			bionic_cxa_guard_release_impl(&ctx->guard);
+		}
+	}
+	assert(!rec);
+	assert((((uint8_t *)&ctx->guard)[0] & 1u) == 1u);
+	return NULL;
+}
+
+static void
+test_v12_cxa_guard_autofps_and_warmstart(void)
+{
+	/* 1. Multi-threaded 8-pthread __cxa_guard_acquire/release/abort contention + unique gettid */
+	for (int round = 0; round < 2; round++) {
+		struct cxa_test_ctx ctx;
+		memset(&ctx, 0, sizeof(ctx));
+		ctx.abort_first = (round == 1) ? 1 : 0;
+		assert(pthread_barrier_init(&ctx.bar, NULL, 8) == 0);
+		pthread_t th[8];
+		for (int i = 0; i < 8; i++) {
+			assert(pthread_create(&th[i], NULL, cxa_worker, &ctx) == 0);
+		}
+		for (int i = 0; i < 8; i++) {
+			assert(pthread_join(th[i], NULL) == 0);
+		}
+		pthread_barrier_destroy(&ctx.bar);
+		assert(ctx.init_count == 1);
+		for (int i = 0; i < 8; i++) {
+			assert(ctx.tids[i] > 0);
+			for (int j = i + 1; j < 8; j++) {
+				assert(ctx.tids[i] != ctx.tids[j]);
+			}
+		}
+	}
+	/* Genuine same-thread recursion is still detected accurately */
+	uint64_t rec_guard = 0ULL;
+	bool rec_flag = false;
+	assert(bionic_cxa_guard_acquire_impl(&rec_guard, &rec_flag) == 1 && !rec_flag);
+	assert(bionic_cxa_guard_acquire_impl(&rec_guard, &rec_flag) == -1 && rec_flag);
+	bionic_cxa_guard_abort_impl(&rec_guard);
+	assert(bionic_cxa_guard_acquire_impl(&rec_guard, &rec_flag) == 1 && !rec_flag);
+	bionic_cxa_guard_release_impl(&rec_guard);
+	assert(bionic_cxa_guard_acquire_impl(&rec_guard, &rec_flag) == 0 && !rec_flag);
+
+	/* 2. Smart Auto-FPS (mode 4060: 60fps daylight <-> 30fps indoor lowlight with hysteresis + EV remap) */
+	cam3ad_autofps_state_t afps;
+	memset(&afps, 0, sizeof(afps));
+	const uint32_t fll60 = 3128u, lns = 5333u;
+	/* Daylight 60fps stays 60fps */
+	for (int i = 0; i < 10; i++) {
+		assert(!cam3ad_autofps_update(&afps, true, 8000000ULL, 1.0f, fll60, lns, false));
+		assert(!cam3ad_autofps_update(&afps, true, 16580000ULL, 2.5f, fll60, lns, false));
+	}
+	/* Indoor low-light (ET=16.58ms, G=6.75x): enters on tick 4 (or immediately on cold Frame 1) */
+	assert(!cam3ad_autofps_update(&afps, true, 16580000ULL, 6.75f, fll60, lns, false));
+	assert(!cam3ad_autofps_update(&afps, true, 16580000ULL, 6.75f, fll60, lns, false));
+	assert(!cam3ad_autofps_update(&afps, true, 16580000ULL, 6.75f, fll60, lns, false));
+	assert(cam3ad_autofps_update(&afps, true, 16580000ULL, 6.75f, fll60, lns, false));
+	/* Hysteresis band (EV = 16.58ms * 2.8x = 33.25ms * 1.4x) MUST stay in 30fps without flicker */
+	for (int i = 0; i < 20; i++) {
+		assert(cam3ad_autofps_update(&afps, true, 33160000ULL, 1.40f, fll60, lns, false));
+	}
+	/* Bright recovery (EV < 16.58ms * 2.20x): requires 12 sustained ticks before returning to 60fps */
+	for (int i = 0; i < 11; i++) {
+		assert(cam3ad_autofps_update(&afps, true, 16580000ULL, 1.80f, fll60, lns, false));
+	}
+	assert(!cam3ad_autofps_update(&afps, true, 16580000ULL, 1.80f, fll60, lns, false));
+	/* Immediate cold-start indoor entry */
+	assert(cam3ad_autofps_update(&afps, true, 16580000ULL, 6.75f, fll60, lns, true));
+	/* Disabled (locked HFR video) forces 60fps */
+	assert(!cam3ad_autofps_update(&afps, false, 16580000ULL, 6.75f, fll60, lns, true));
+
+	/* EV-preserving exposure remap (16.58ms * 6.75x -> ~33.28ms * ~3.36x = T400!) */
+	struct redwood_camera_frame f4060;
+	memset(&f4060, 0, sizeof(f4060));
+	f4060.sensor = 1u;
+	f4060.line_ns = lns;
+	f4060.frame_lines_min = fll60;
+	f4060.frame_lines_max = 65534u;
+	f4060.margin = 16u;
+	f4060.gain_unity = 256u;
+	f4060.gain_max = 16320u;
+	f4060.exposure_lines = 3112u;
+	f4060.gain = 1728u;
+	f4060.frame_lines = fll60;
+
+	uint64_t r_exp = 16580000ULL;
+	float r_gain = 6.75f;
+	double orig_ev = (double)r_exp * (double)r_gain;
+	assert(cam3ad_autofps_remap_exposure(true, &f4060, fll60 * 2u, &r_exp, &r_gain));
+	assert(r_exp >= 33000000ULL && r_exp <= 33300000ULL);
+	assert(r_gain >= 3.30f && r_gain <= 3.45f); /* halved into T400! */
+	assert(fabs((double)r_exp * (double)r_gain - orig_ev) / orig_ev < 0.001);
+
+	/* Quantize 30fps -> 60fps VTS contraction MUST return true so sensor actually returns to 60fps! */
+	f4060.exposure_lines = 3112u;
+	f4060.gain = 512u;
+	f4060.frame_lines = fll60 * 2u; /* currently 30fps VTS=6256 */
+	uint32_t ql = 0u, qg = 0u, qv = 0u;
+	float qd = 0.0f;
+	assert(cam3ad_quantize_exposure((uint64_t)3112u * lns, 2.0f, 1.0f, &f4060, fll60, &ql, &qg, &qv, &qd));
+	assert(qv == 0u); /* kernel restores fll_min=3128 (60fps) */
+
+	/* 3. Warm-start exposure conversion (same mode + cross-mode EV preservation) */
+	uint32_t wl = 0u, wg = 0u, wv = 0u;
+	assert(cam3ad_warm_convert_exposure(33250000ULL, 3.375f, 33363248ULL,
+	    5333u, 3128u, 65534u, 6256u, 16u, 256u, 16320u, &wl, &wg, &wv));
+	assert(wl >= 6230u && wl <= 6240u && wv == 6256u);
+	assert(wg >= 860u && wg <= 870u);
+
+	/* Cross-mode: 33.25ms@3.375x -> locked 4K60 (line_ns=3160, fll_min=5274) preserves EV via 2x gain */
+	assert(cam3ad_warm_convert_exposure(33250000ULL, 3.375f, 33363248ULL,
+	    3160u, 5274u, 65534u, 5274u, 16u, 256u, 16320u, &wl, &wg, &wv));
+	assert(wl == 5258u && wv == 5274u);
+	double ev_in = 33250000.0 * 3.375;
+	double ev_out = (double)wl * 3160.0 * ((double)wg / 256.0);
+	assert(fabs(ev_out - ev_in) / ev_in < 0.005);
+	assert(!cam3ad_warm_convert_exposure(0ULL, 1.0f, 0ULL, 5333u, 3128u, 65534u, 6256u, 16u, 256u, 16320u, &wl, &wg, &wv));
+
+	/* 4. Preview tone WYSIWYG cap at 1.80f (raw isp.drc telemetry preserved at 2.40f) */
+	struct isp isp18, isp24;
+	isp_init(&isp18);
+	isp_init(&isp24);
+	isp_set_drc_direct(&isp18, 1.80f);
+	isp_set_drc_direct(&isp24, 2.40f);
+	assert(fabsf(isp24.drc - 2.40f) < 1e-6f);
+	assert(memcmp(isp18.gamma, isp24.gamma, sizeof(isp18.gamma)) == 0);
+
+	printf("  [PASS] v12 __cxa_guard (8-thread contention+abort+recursion) + Auto-FPS + warm-start + WYSIWYG tone\n");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -907,6 +1080,7 @@ main(int argc, char **argv)
 	test_bhist_slot_abi_and_drc_direct();
 	test_exposure_quantization();
 	test_hwliq_abi_fp128_and_triggers();
+	test_v12_cxa_guard_autofps_and_warmstart();
 	test_cc14_tuned_parser_and_eval(argc >= 2 ? argv[1] : "");
 	printf("TEST_CAM3AD_T151_HOST_PASS\n");
 	return 0;
@@ -942,6 +1116,7 @@ def main() -> int:
             str(repo / "userland/cam3ad/cam3ad_ccm.c"),
             str(repo / "userland/cam3ad/cam3ad_hwliq.c"),
             str(repo / "userland/camera_isp.c"),
+            "-lpthread",
             "-lm",
             "-o", str(exe),
         ]

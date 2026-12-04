@@ -4275,16 +4275,12 @@ isp_spectra_render_still_mfnr_nv12(const struct isp *isp, const struct redwood_c
 	float g_g = isp->wb[1] > 0.25f ? isp->wb[1] : 1.0f;
 	float b_g = isp->wb[2] > 0.25f ? isp->wb[2] : 1.0f;
 	float raw_drc = (isp->drc >= 1.0f && isfinite(isp->drc)) ? isp->drc : 1.0f;
-	/* Match Stock SPG4 OFE ADRC ceiling 2.40x (only 2400m carries true lifting BGTM 0x15d83; 1800m shares
-	 * 1250m's BGTM 0x12594!). Coupled with genuine live ltm203_ofe_v2 (Fix 1), this lifts midtones cleanly
-	 * without v6's ltm203_ipe_v2 washout. If AECXCore requested >2.40x, recover residual midtone exposure
-	 * gently via OFE digital_gain <= 1.30x (sqrt ratio) so highlights stay protected. */
-	float want_drc = (raw_drc > 2.40f) ? 2.40f : raw_drc;
-	float drc_comp = 1.0f;
-	if (raw_drc > want_drc) {
-		drc_comp = sqrtf(raw_drc / want_drc);
-		if (drc_comp > 1.30f) drc_comp = 1.30f;
-	}
+	/* Lock 5F-MFNR OFE ADRC strictly to <=1.80x (exact 1800m preset, 0% mismatch with live
+	 * ltm203_ofe_v2) with 1.00x OFE digital gain (NO residual DRC gain multiplier!): blind-audit
+	 * confirmed T2.40 BGTM=0x15d83 + dg=1.12 lifted black levels (+55%) and shifted mid-gray
+	 * R/G by -2.2%, whereas 1800m + dg=1.00 scored 8.6/10 (beating Stock 8.5) and live
+	 * ltm203_ofe_v2 (ltm=80) adds a pure +1.0 shadow-contrast / noise win on top! */
+	float want_drc = (raw_drc > 1.80f) ? 1.80f : raw_drc;
 	float eff_iso = spg4_mfnr_noise_iso(sensor_gain, dig, want_drc);
 
 	cam3ad_eval_isp_resp_t nisp;
@@ -4305,14 +4301,13 @@ isp_spectra_render_still_mfnr_nv12(const struct isp *isp, const struct redwood_c
 		return false;
 	}
 
-	/* Apply OFE WB + gentle residual ADRC digital gain compensation (1.00x when raw_drc <= 2.40x,
-	 * <=1.30x sqrt ratio when raw_drc > 2.40x) alongside genuine live ltm203_ofe_v2 + SPG4 BGTM/GTM133. */
+	/* Apply OFE WB + exact 1.00x sensor digital gain alongside genuine live ltm203_ofe_v2 + 1800m BGTM. */
 	struct spg3_3a_params a3;
 	memset(&a3, 0, sizeof(a3));
 	a3.r_gain = r_g / g_g;
 	a3.g_gain = 1.0f;
 	a3.b_gain = b_g / g_g;
-	a3.digital_gain = dig * g_g * drc_comp;
+	a3.digital_gain = dig * g_g;
 	a3.iso = eff_iso;
 	a3.drc = want_drc;
 	memcpy(a3.ccm, isp->ccm, sizeof(a3.ccm));

@@ -793,7 +793,163 @@ cam3ad_quantize_exposure(uint64_t next_exp_ns, float next_gain, float digital_ga
 		return false;
 	}
 	return (lines != f->exposure_lines || gain_reg != f->gain ||
-	    (frame_lines != f->frame_lines && frame_lines > f->frame_lines_min));
+	    (f->frame_lines > 0u && frame_lines != f->frame_lines));
+}
+
+bool
+cam3ad_autofps_update(cam3ad_autofps_state_t *st, bool enabled,
+    uint64_t exp_ns, float gain, uint32_t fll_min, uint32_t line_ns, bool immediate_enter)
+{
+	if (st == NULL) {
+		return false;
+	}
+	if (!enabled || fll_min <= 16u || line_ns == 0u || exp_ns < 10000ULL ||
+	    !isfinite(gain) || gain < 0.99f) {
+		st->lowlight_30fps = false;
+		st->enter_streak = 0u;
+		st->exit_streak = 0u;
+		return false;
+	}
+
+	uint64_t base_max_exp_ns = (uint64_t)(fll_min - 16u) * (uint64_t)line_ns;
+	double total_ev = (double)exp_ns * (double)gain;
+	double enter_ev = (double)base_max_exp_ns * 3.50;
+	double exit_ev  = (double)base_max_exp_ns * 2.20;
+
+	if (!st->lowlight_30fps) {
+		bool want_enter = (exp_ns >= (base_max_exp_ns * 90ULL) / 100ULL && gain >= 3.50f) ||
+		    (total_ev >= enter_ev);
+		if (want_enter) {
+			st->enter_streak++;
+			st->exit_streak = 0u;
+			uint32_t need = immediate_enter ? 1u : 4u;
+			if (st->enter_streak >= need) {
+				st->lowlight_30fps = true;
+				st->enter_streak = 0u;
+			}
+		} else {
+			st->enter_streak = 0u;
+		}
+	} else {
+		if (total_ev < exit_ev) {
+			st->exit_streak++;
+			st->enter_streak = 0u;
+			if (st->exit_streak >= 12u) {
+				st->lowlight_30fps = false;
+				st->exit_streak = 0u;
+			}
+		} else {
+			st->exit_streak = 0u;
+		}
+	}
+	return st->lowlight_30fps;
+}
+
+bool
+cam3ad_autofps_remap_exposure(bool lowlight_30fps, const struct redwood_camera_frame *f,
+    uint32_t max_frame_lines, uint64_t *exp_ns_io, float *gain_io)
+{
+	if (!lowlight_30fps || f == NULL || exp_ns_io == NULL || gain_io == NULL) {
+		return false;
+	}
+	if (f->line_ns == 0u || f->frame_lines_min <= f->margin || f->frame_lines_max < f->frame_lines_min ||
+	    *exp_ns_io < 10000ULL || !isfinite(*gain_io) || *gain_io <= 1.05f) {
+		return false;
+	}
+	uint32_t longest = (max_frame_lines > f->frame_lines_min) ? max_frame_lines : (f->frame_lines_min * 2u);
+	if (longest > f->frame_lines_max) {
+		longest = f->frame_lines_max;
+	}
+	if (longest <= f->margin) {
+		return false;
+	}
+	uint64_t max_exp_ns = (uint64_t)(longest - f->margin) * (uint64_t)f->line_ns;
+	if (*exp_ns_io >= max_exp_ns) {
+		return false;
+	}
+	double max_scale = (double)max_exp_ns / (double)(*exp_ns_io);
+	double want_scale = (double)(*gain_io); /* keep remapped gain >= 1.0x */
+	double scale = (want_scale < max_scale) ? want_scale : max_scale;
+	if (!isfinite(scale) || scale <= 1.02) {
+		return false;
+	}
+	uint64_t new_exp = (uint64_t)((double)(*exp_ns_io) * scale + 0.5);
+	if (new_exp > max_exp_ns) {
+		new_exp = max_exp_ns;
+	}
+	double actual_scale = (double)new_exp / (double)(*exp_ns_io);
+	float new_gain = (float)((double)(*gain_io) / actual_scale);
+	if (new_gain < 1.0f) {
+		new_gain = 1.0f;
+	}
+	*exp_ns_io = new_exp;
+	*gain_io = new_gain;
+	return true;
+}
+
+bool
+cam3ad_warm_convert_exposure(uint64_t warm_exp_ns, float warm_gain_x, uint64_t warm_frame_ns,
+    uint32_t line_ns, uint32_t fll_min, uint32_t fll_max, uint32_t max_fll_allowed,
+    uint32_t margin, uint32_t gain_unity, uint32_t gain_max,
+    uint32_t *lines_out, uint32_t *gain_out, uint32_t *vts_out)
+{
+	if (lines_out == NULL || gain_out == NULL || vts_out == NULL ||
+	    warm_exp_ns < 10000ULL || !isfinite(warm_gain_x) || warm_gain_x < 0.99f ||
+	    line_ns == 0u || fll_min <= margin || fll_max < fll_min ||
+	    gain_unity == 0u || gain_max < gain_unity) {
+		return false;
+	}
+	uint32_t longest = (max_fll_allowed > 0u) ? max_fll_allowed : ((fll_min * 3u) / 2u);
+	if (longest < fll_min) longest = fll_min;
+	if (longest > fll_max) longest = fll_max;
+	uint32_t max_exp_lines = longest - margin;
+
+	double req_lines_d = (double)warm_exp_ns / (double)line_ns;
+	double scale = 1.0;
+	uint32_t lines;
+	if (req_lines_d < 8.0) {
+		lines = 8u;
+		scale = req_lines_d / 8.0;
+	} else if (req_lines_d > (double)max_exp_lines) {
+		lines = max_exp_lines;
+		scale = req_lines_d / (double)max_exp_lines;
+	} else {
+		lines = (uint32_t)(req_lines_d + 0.5);
+	}
+	lines &= ~1u;
+	if (lines < 8u) lines = 8u;
+
+	uint32_t vts = fll_min;
+	if (warm_frame_ns > 0ULL) {
+		uint32_t want_vts = (uint32_t)((double)warm_frame_ns / (double)line_ns + 0.5);
+		if (want_vts > vts) vts = want_vts;
+	}
+	if (vts < lines + margin) {
+		vts = lines + margin;
+	}
+	if (vts > longest) {
+		vts = longest;
+	}
+	vts &= ~1u;
+	if (vts < fll_min) {
+		vts = fll_min;
+	}
+	if (lines > vts - margin) {
+		lines = (vts - margin) & ~1u;
+	}
+
+	double want_gain_x = (double)warm_gain_x * scale;
+	if (want_gain_x < 1.0) want_gain_x = 1.0;
+	double max_analog = (double)gain_max / (double)gain_unity;
+	if (want_gain_x > max_analog) want_gain_x = max_analog;
+	uint32_t gain_reg = (uint32_t)(want_gain_x * (double)gain_unity + 0.5);
+	if (gain_reg < gain_unity) gain_reg = gain_unity;
+	if (gain_reg > gain_max) gain_reg = gain_max;
+
+	*lines_out = lines;
+	*gain_out = gain_reg;
+	*vts_out = vts;
+	return true;
 }
 
 static int

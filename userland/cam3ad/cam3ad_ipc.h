@@ -47,7 +47,8 @@
 #define CAM3AD_F_AE_APPLIED     (1u << 2)
 #define CAM3AD_F_HAS_BHIST      (1u << 3)
 #define CAM3AD_F_HAS_AEC_GRID   (1u << 4)
-#define CAM3AD_F_FLASH_ON       (1u << 5)
+#define CAM3AD_F_CAP_FPS_30     (1u << 5) /* Auto-FPS indoor low-light: cap AECXCore fps_max=30.0 */
+#define CAM3AD_F_FLASH_ON       (1u << 6)
 
 /* Stock OV50E40 + DW9784 actuator sensitivity (um/DAC) from stock ov50e40_pdaf */
 #define CAM3AD_ACTUATOR_SENS_UM_PER_DAC 1.023018f

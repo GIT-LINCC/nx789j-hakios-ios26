@@ -506,11 +506,13 @@ render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t wi
 			isp_tnr_commit(&out->tnr, isp, f);
 		}
 		uint64_t t_after_tnr = mach_absolute_time();
-		/* In >=55 fps HFR preview (e.g. OV50E40 mode 4060 60fps & 120fps Slo-Mo), temporal 3DNR
-		 * already smooths noise at 0.2 ms; skip the 1.8 ms spatial bilateral pass and parallel-copy
-		 * TNR output directly into the CVPixelBuffer so total frame time stays well below 10 ms. */
-		bool skip_hfr_spatial = (f->frame_lines_min > 0u && f->line_ns > 0u &&
-		    (uint64_t)f->frame_lines_min * (uint64_t)f->line_ns <= 18500000ULL &&
+		/* In active >=55 fps HFR preview (e.g. OV50E40 mode 4060 daylight 60fps & 120fps Slo-Mo),
+		 * temporal 3DNR already smooths noise at 0.2 ms; skip spatial bilateral to stay < 10 ms.
+		 * When Auto-FPS relaxes mode 4060 VTS to 30fps indoors (cur_fll*line_ns ~ 33.3 ms),
+		 * automatically re-enable spatial bilateral NR + halo-clamped USM for crisp indoor preview! */
+		uint32_t cur_fll = (f->frame_lines > 0u) ? f->frame_lines : f->frame_lines_min;
+		bool skip_hfr_spatial = (cur_fll > 0u && f->line_ns > 0u &&
+		    (uint64_t)cur_fll * (uint64_t)f->line_ns <= 18500000ULL &&
 		    out->tnr.tnr_enabled && out->tnr.prev_y != NULL && out->tnr.prev_uv != NULL);
 		if (skip_hfr_spatial) {
 			dispatch_apply_f(nr_sp.pieces, q, &nr_sp, preview_tnr_copy_piece);
@@ -2514,6 +2516,207 @@ stream_gyro_release(int *gyro_fd, bool *gyro_acquired)
 	}
 }
 
+/*
+ * 60-second per-sensor warm-start cache: remembers converged exposure/gain/VTS/WB/CCM/focus/Auto-FPS
+ * across stream stop/start cycles (mode transitions, brief backgrounding, post-capture reconnects).
+ * Pre-written into /dev/redwood-camera BEFORE first CAMIOC_CAPTURE so kernel nx_live_start_locked()
+ * programs OV50E40 + DW9784 at warm values before Frame 1 is exposed — eliminating the 1s dark flash!
+ */
+#define CAM_WARM_TTL_NS (60ULL * 1000000000ULL)
+
+struct cam_warm_state {
+	bool     valid;
+	uint64_t saved_ns;
+	uint32_t sensor;
+	uint32_t active_mode;
+	uint32_t width;
+	uint32_t height;
+	uint32_t line_ns;
+	uint32_t fll_min;
+	uint32_t fll_max;
+	uint32_t margin;
+	uint32_t gain_unity;
+	uint32_t gain_max;
+	uint64_t exp_ns;
+	float    gain_x;
+	uint64_t frame_ns;
+	uint32_t focus_pos;
+	bool     focus_valid;
+	float    wb[3];
+	float    ccm[3][3];
+	bool     has_ccm;
+	float    lux;
+	float    cct;
+	float    drc;
+	bool     lowlight_30fps;
+};
+
+static pthread_mutex_t g_cam_warm_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct cam_warm_state g_cam_warm_cache[4];
+
+static uint64_t
+stream_now_ns(void)
+{
+	static mach_timebase_info_data_t tb;
+	if (tb.denom == 0) {
+		mach_timebase_info(&tb);
+	}
+	uint64_t t = mach_absolute_time();
+	return (t / tb.denom) * tb.numer + ((t % tb.denom) * tb.numer) / tb.denom;
+}
+
+static void
+cam_warm_save(uint32_t sensor, uint32_t active_mode, const struct redwood_camera_frame *f,
+    const struct isp *isp, float lux, float cct, const struct af *af, bool lowlight_30fps)
+{
+	if (sensor < 1u || sensor > 3u || f == NULL || isp == NULL ||
+	    f->exposure_lines == 0u || f->line_ns == 0u || f->gain == 0u || f->gain_unity == 0u) {
+		return;
+	}
+	struct cam_warm_state w;
+	memset(&w, 0, sizeof(w));
+	w.valid = true;
+	w.saved_ns = stream_now_ns();
+	w.sensor = sensor;
+	w.active_mode = active_mode;
+	w.width = f->width;
+	w.height = f->height;
+	w.line_ns = f->line_ns;
+	w.fll_min = f->frame_lines_min;
+	w.fll_max = f->frame_lines_max;
+	w.margin = f->margin;
+	w.gain_unity = f->gain_unity;
+	w.gain_max = f->gain_max;
+	w.exp_ns = (uint64_t)f->exposure_lines * (uint64_t)f->line_ns;
+	w.gain_x = (float)f->gain / (float)f->gain_unity;
+	uint32_t cur_fll = (f->frame_lines >= f->frame_lines_min) ? f->frame_lines : f->frame_lines_min;
+	w.frame_ns = (uint64_t)cur_fll * (uint64_t)f->line_ns;
+	if (af != NULL && sensor == 1u && af->at >= AF_FAR_MIN_DEFAULT && af->at <= AF_NEAR_MAX_DEFAULT) {
+		w.focus_pos = af->at;
+		w.focus_valid = true;
+	} else if (sensor == 1u && f->focus != REDWOOD_CAMERA_NO_FOCUS &&
+	    f->focus >= AF_FAR_MIN_DEFAULT && f->focus <= AF_NEAR_MAX_DEFAULT) {
+		w.focus_pos = f->focus;
+		w.focus_valid = true;
+	}
+	w.wb[0] = (isfinite(isp->wb[0]) && isp->wb[0] >= 0.5f && isp->wb[0] <= 6.0f) ? isp->wb[0] : 1.0f;
+	w.wb[1] = 1.0f;
+	w.wb[2] = (isfinite(isp->wb[2]) && isp->wb[2] >= 0.5f && isp->wb[2] <= 6.0f) ? isp->wb[2] : 1.0f;
+	if (isfinite(isp->ccm[0][0]) && isp->ccm[0][0] > 0.5f &&
+	    isfinite(isp->ccm[1][1]) && isp->ccm[1][1] > 0.5f &&
+	    isfinite(isp->ccm[2][2]) && isp->ccm[2][2] > 0.5f) {
+		memcpy(w.ccm, isp->ccm, sizeof(w.ccm));
+		w.has_ccm = true;
+	}
+	w.lux = isfinite(lux) ? lux : -1.0f;
+	w.cct = isfinite(cct) ? cct : -1.0f;
+	w.drc = (isfinite(isp->drc) && isp->drc >= 1.0f && isp->drc <= 3.0f) ? isp->drc : 1.0f;
+	w.lowlight_30fps = lowlight_30fps;
+
+	pthread_mutex_lock(&g_cam_warm_lock);
+	g_cam_warm_cache[sensor] = w;
+	pthread_mutex_unlock(&g_cam_warm_lock);
+}
+
+static bool
+cam_warm_load(uint32_t sensor, struct cam_warm_state *out)
+{
+	if (out == NULL) {
+		return false;
+	}
+	memset(out, 0, sizeof(*out));
+	if (sensor < 1u || sensor > 3u) {
+		return false;
+	}
+	uint64_t now = stream_now_ns();
+	pthread_mutex_lock(&g_cam_warm_lock);
+	struct cam_warm_state w = g_cam_warm_cache[sensor];
+	pthread_mutex_unlock(&g_cam_warm_lock);
+	if (!w.valid || now < w.saved_ns || (now - w.saved_ns) > CAM_WARM_TTL_NS) {
+		return false;
+	}
+	*out = w;
+	return true;
+}
+
+static bool
+cam_warm_apply_pre(int device, uint32_t sensor, uint32_t active_mode,
+    const struct redwood_camera_profile *profile, bool photo_60fps_dyn,
+    const struct cam_warm_state *w, struct isp *isp, struct af *af,
+    float *lux_io, float *cct_io, cam3ad_autofps_state_t *auto_fps)
+{
+	if (w == NULL || !w->valid || profile == NULL || isp == NULL) {
+		return false;
+	}
+	if (w->wb[0] > 0.5f && w->wb[2] > 0.5f) {
+		isp->wb[0] = w->wb[0];
+		isp->wb[1] = 1.0f;
+		isp->wb[2] = w->wb[2];
+	}
+	if (w->has_ccm) {
+		memcpy(isp->ccm, w->ccm, sizeof(isp->ccm));
+	}
+	if (w->drc >= 1.0f) {
+		isp_set_drc_direct(isp, w->drc);
+	}
+	if (lux_io != NULL && w->lux >= 0.0f) {
+		*lux_io = w->lux;
+	}
+	if (cct_io != NULL && w->cct >= 1500.0f) {
+		*cct_io = w->cct;
+	}
+	if (auto_fps != NULL) {
+		auto_fps->lowlight_30fps = photo_60fps_dyn && w->lowlight_30fps;
+		auto_fps->enter_streak = 0u;
+		auto_fps->exit_streak = 0u;
+	}
+	if (sensor == 1u && w->focus_valid &&
+	    w->focus_pos >= AF_FAR_MIN_DEFAULT && w->focus_pos <= AF_NEAR_MAX_DEFAULT) {
+		struct redwood_camera_command fc;
+		memset(&fc, 0, sizeof(fc));
+		fc.command = REDWOOD_CAMERA_FOCUS;
+		fc.a = w->focus_pos;
+		(void)write(device, &fc, sizeof(fc));
+		if (af != NULL) {
+			af->at = w->focus_pos;
+		}
+	}
+	bool applied_exp = false;
+	if (w->active_mode == active_mode && w->width == profile->width && w->height == profile->height &&
+	    w->line_ns > 0u && w->fll_min > w->margin) {
+		uint32_t max_fll = 0u;
+		if (sensor == 2u) {
+			max_fll = w->fll_min;
+		} else if (profile->fps_milli >= 55000u) {
+			max_fll = (photo_60fps_dyn && auto_fps != NULL && auto_fps->lowlight_30fps)
+			    ? (w->fll_min * 2u) : w->fll_min;
+		}
+		uint32_t w_lines = 0u, w_gain = 0u, w_vts = 0u;
+		if (cam3ad_warm_convert_exposure(w->exp_ns, w->gain_x, w->frame_ns,
+		    w->line_ns, w->fll_min, w->fll_max, max_fll, w->margin,
+		    w->gain_unity, w->gain_max, &w_lines, &w_gain, &w_vts)) {
+			struct redwood_camera_command ec;
+			memset(&ec, 0, sizeof(ec));
+			ec.command = REDWOOD_CAMERA_EXPOSURE;
+			ec.a = w_lines;
+			ec.b = w_gain;
+			ec.c = (w_vts > w->fll_min) ? w_vts : 0u;
+			(void)write(device, &ec, sizeof(ec));
+			isp->asked_lines = w_lines;
+			isp->asked_gain = w_gain;
+			isp->asked_frame_lines = ec.c;
+			applied_exp = true;
+			double age_s = (double)(stream_now_ns() - w->saved_ns) * 1e-9;
+			say("stream: warm-start s%u mode %u (age=%.1fs exp=%u gain=%#x vts=%u focus=%u wb=%.2f/%.2f lux=%.0f lowlight=%u)",
+			    sensor, active_mode, age_s, w_lines, w_gain, w_vts,
+			    w->focus_valid ? w->focus_pos : 0u, w->wb[0], w->wb[2],
+			    w->lux >= 0.0f ? w->lux : 0.0f,
+			    (auto_fps != NULL && auto_fps->lowlight_30fps) ? 1u : 0u);
+		}
+	}
+	return applied_exp;
+}
+
 /* Backfill lightweight isp_stats (mean[0..2] + center-weighted key in 10-bit scale) from
  * the 64x48 14-bit BG grid in <0.02 ms, eliminating redundant 12ms isp_measure() when cam3ad is active. */
 static void
@@ -2683,12 +2886,27 @@ worker(void *context)
 	bool live_photo_on = rigging_switch_on("REDWOOD_LIVE_PHOTO", "/private/var/tmp/redwood_live_photo");
 	cam3ad_step_3a_resp_t last_aec_log;
 	memset(&last_aec_log, 0, sizeof(last_aec_log));
+	cam3ad_autofps_state_t auto_fps;
+	memset(&auto_fps, 0, sizeof(auto_fps));
+	struct cam_warm_state warm_snap;
+	memset(&warm_snap, 0, sizeof(warm_snap));
+	bool warm_exp_applied = false;
+	struct redwood_camera_frame last_warm_frame;
+	memset(&last_warm_frame, 0, sizeof(last_warm_frame));
+	bool have_last_warm_frame = false;
 
 	mach_timebase_info(&tb);
 	isp_init(&isp);
+	double init_max_fps = 30.0;
 	pthread_mutex_lock(&s->lock);
 	s->exif_mode = orient_exif_mode();
+	init_max_fps = s->max_fps;
 	pthread_mutex_unlock(&s->lock);
+	if (cam_warm_load(s->camera->sensor, &warm_snap)) {
+		bool init_dyn = (active_mode == 4060u && init_max_fps <= 35.0);
+		warm_exp_applied = cam_warm_apply_pre(device, s->camera->sensor, active_mode,
+		    &profile, init_dyn, &warm_snap, &isp, &af, &lux, &cct, &auto_fps);
+	}
 	if (s->exif_mode > 0) {
 		say("stream: photographs ExifOrientation fixed at %d", s->exif_mode);
 	} else if (s->exif_mode < 0) {
@@ -2698,6 +2916,10 @@ worker(void *context)
 		uint32_t want_mode = stream_desired_hw_mode(s);
 		if (want_mode != active_mode) {
 			struct redwood_camera_profile next_prof;
+			if (have_last_warm_frame && !s->flash_lit) {
+				cam_warm_save(s->camera->sensor, active_mode, &last_warm_frame, &isp,
+				    lux, cct, &af, auto_fps.lowlight_30fps);
+			}
 			for (unsigned bk = 0u; bk < burst_job_count; bk++) {
 				still_free(burst_jobs[bk]);
 			}
@@ -2725,6 +2947,7 @@ worker(void *context)
 				bytes_cap = bytes;
 			}
 			last_sequence = 0;
+			have_last_warm_frame = false;
 			isp.ae_wait = 0;
 			isp.ae_steps = 0;
 			isp.awb_frames = 0;
@@ -2752,6 +2975,17 @@ worker(void *context)
 			stream_gyro_release(&gyro_fd, &gyro_acquired);
 			gyro_seq = 0;
 			memset(&last_aec_log, 0, sizeof(last_aec_log));
+			memset(&auto_fps, 0, sizeof(auto_fps));
+			memset(&warm_snap, 0, sizeof(warm_snap));
+			warm_exp_applied = false;
+			if (cam_warm_load(s->camera->sensor, &warm_snap)) {
+				pthread_mutex_lock(&s->lock);
+				double sw_max_fps = s->max_fps;
+				pthread_mutex_unlock(&s->lock);
+				bool sw_dyn = (active_mode == 4060u && sw_max_fps <= 35.0);
+				warm_exp_applied = cam_warm_apply_pre(device, s->camera->sensor, active_mode,
+				    &profile, sw_dyn, &warm_snap, &isp, &af, &lux, &cct, &auto_fps);
+			}
 			say("stream: hot-switched sensor %u -> mode %u (%ux%u @ %.2f fps, pdaf=%u)",
 			    s->camera->sensor, active_mode, profile.width, profile.height,
 			    profile.fps_milli / 1000.0, af.pd_enabled ? 1u : 0u);
@@ -2803,8 +3037,13 @@ worker(void *context)
 		const uint8_t *raw = buffer + f->header_bytes;
 		struct redwood_camera_command c;
 		uint64_t mark[5];
-		uint32_t hfr_div = profile.fps_milli >= 200000u ? 8u :
-		    (profile.fps_milli >= 100000u ? 4u : (profile.fps_milli >= 55000u ? 2u : 1u));
+		uint32_t active_fll = (f->frame_lines > 0u) ? f->frame_lines : f->frame_lines_min;
+		uint64_t active_period_ns = (active_fll > 0u && f->line_ns > 0u)
+		    ? ((uint64_t)active_fll * (uint64_t)f->line_ns) : 0ULL;
+		uint32_t eff_fps_milli = (active_period_ns > 0ULL)
+		    ? (uint32_t)(1000000000000ULL / active_period_ns) : profile.fps_milli;
+		uint32_t hfr_div = eff_fps_milli >= 200000u ? 8u :
+		    (eff_fps_milli >= 100000u ? 4u : (eff_fps_milli >= 55000u ? 2u : 1u));
 		bool in_mfnr_burst = (burst_have > 0u);
 		bool sensor_changed = (f->sensor != tuned_for);
 		bool flash_busy = false;
@@ -2888,16 +3127,45 @@ worker(void *context)
 		uint32_t a3_div = a3_warmup ? hfr_div : (hfr_div * 2u);
 		bool run_3a = !in_mfnr_burst && (s->frames == 0 || (s->frames % a3_div) == 0 || sensor_changed || flash_busy);
 		bool photo_60fps_dyn = (active_mode == 4060u && max_fps_cur <= 35.0);
+		if (!photo_60fps_dyn) {
+			auto_fps.lowlight_30fps = false;
+			auto_fps.enter_streak = 0u;
+			auto_fps.exit_streak = 0u;
+		}
 
 		/* Lock VTS to frame_lines_min in locked 60/120/240fps HFR modes AND on Front UDC OV16A1Q
 		 * (sensor==2) so indoor selfies stay locked at 30.0 fps (never drop to vts=5880 20fps).
-		 * In dynamic 60fps Photo mode (4060, max_fps<=35), cap VTS at 2x fll_min (30..60fps). */
+		 * In Smart Auto-FPS Photo mode (4060, max_fps<=35): hold VTS=fll_min (60fps) in bright
+		 * light and dynamically relax up to 2x fll_min (30fps, ET<=33.2ms) indoors! */
 		if (f->sensor == 2u) {
 			isp.max_frame_lines = f->frame_lines_min;
 		} else if (profile.fps_milli >= 55000u) {
-			isp.max_frame_lines = photo_60fps_dyn ? (f->frame_lines_min * 2u) : f->frame_lines_min;
+			isp.max_frame_lines = (photo_60fps_dyn && auto_fps.lowlight_30fps)
+			    ? (f->frame_lines_min * 2u) : f->frame_lines_min;
 		} else {
 			isp.max_frame_lines = 0u;
+		}
+		if (warm_snap.valid && !warm_exp_applied && !flash_busy) {
+			/* Cross-mode warm handoff (different geometry/line_ns): apply EV-matched exposure on Frame 1! */
+			uint32_t w_lines = 0u, w_gain = 0u, w_vts = 0u;
+			if (cam3ad_warm_convert_exposure(warm_snap.exp_ns, warm_snap.gain_x, warm_snap.frame_ns,
+			    f->line_ns, f->frame_lines_min, f->frame_lines_max, isp.max_frame_lines,
+			    f->margin, f->gain_unity, f->gain_max, &w_lines, &w_gain, &w_vts)) {
+				memset(&c, 0, sizeof(c));
+				c.command = REDWOOD_CAMERA_EXPOSURE;
+				c.a = w_lines;
+				c.b = w_gain;
+				c.c = (w_vts > f->frame_lines_min) ? w_vts : 0u;
+				(void)write(device, &c, sizeof(c));
+				isp.asked_lines = w_lines;
+				isp.asked_gain = w_gain;
+				isp.asked_frame_lines = c.c;
+				isp.ae_wait = ISP_AE_READBACK_FRAMES;
+				isp.ae_settle = 1u;
+				say("stream: warm-start cross-mode s%u mode %u (exp=%u gain=%#x vts=%u)",
+				    f->sensor, active_mode, w_lines, w_gain, w_vts);
+			}
+			warm_exp_applied = true;
 		}
 		af.cur_gain = (f->gain_unity > 0u && f->gain > 0u) ? ((float)f->gain / (float)f->gain_unity) : 1.0f;
 		af.cur_exp_sec = (float)((uint64_t)f->exposure_lines * (uint64_t)f->line_ns) * 1e-9f;
@@ -2978,7 +3246,8 @@ worker(void *context)
 				uint32_t sflags = CAM3AD_F_HAS_BHIST |
 				    (eff_awb_lock ? 0u : CAM3AD_F_RUN_AWB) |
 				    ((ae_pend || eff_ae_lock) ? 0u : CAM3AD_F_RUN_AEC) |
-				    (isp.flash_on ? CAM3AD_F_FLASH_ON : 0u);
+				    (isp.flash_on ? CAM3AD_F_FLASH_ON : 0u) |
+				    ((photo_60fps_dyn && auto_fps.lowlight_30fps) ? CAM3AD_F_CAP_FPS_30 : 0u);
 				uint64_t cur_exp_ns = (uint64_t)f->exposure_lines * (uint64_t)f->line_ns;
 				cam3ad_step_3a_resp_t r3a;
 				if ((sflags & (CAM3AD_F_RUN_AWB | CAM3AD_F_RUN_AEC)) == 0u) {
@@ -3004,9 +3273,32 @@ worker(void *context)
 					} else if (r3a.aec_valid) {
 						lux = r3a.lux_index;
 						isp_set_drc_direct(&isp, r3a.adrc_gain);
+						bool prev_ll = auto_fps.lowlight_30fps;
+						bool next_ll = cam3ad_autofps_update(&auto_fps,
+						    photo_60fps_dyn && !flash_busy,
+						    r3a.next_exp_ns, r3a.next_gain,
+						    f->frame_lines_min, f->line_ns,
+						    s->frames < 4u);
+						if (photo_60fps_dyn) {
+							isp.max_frame_lines = next_ll
+							    ? (f->frame_lines_min * 2u) : f->frame_lines_min;
+							if (next_ll != prev_ll) {
+								say("stream: auto-fps s%u mode %u -> %s (VTS<=%u, raw ET=%.2fms G=%.2fx Lux=%.1f)",
+								    f->sensor, active_mode,
+								    next_ll ? "30fps-lowlight" : "60fps-bright",
+								    isp.max_frame_lines,
+								    (double)r3a.next_exp_ns * 1e-6, r3a.next_gain, r3a.lux_index);
+							}
+						}
+						uint64_t eff_exp_ns = r3a.next_exp_ns;
+						float eff_gain = r3a.next_gain;
+						if (photo_60fps_dyn && next_ll) {
+							(void)cam3ad_autofps_remap_exposure(true, f,
+							    isp.max_frame_lines, &eff_exp_ns, &eff_gain);
+						}
 						uint32_t q_lines = 0u, q_gain = 0u, q_vts = 0u;
 						float q_dg = 1.0f;
-						if (cam3ad_quantize_exposure(r3a.next_exp_ns, r3a.next_gain, r3a.digital_gain,
+						if (cam3ad_quantize_exposure(eff_exp_ns, eff_gain, r3a.digital_gain,
 						    f, isp.max_frame_lines, &q_lines, &q_gain, &q_vts, &q_dg)) {
 							isp.digital = q_dg;
 							isp.asked_lines = q_lines;
@@ -3271,7 +3563,16 @@ worker(void *context)
 		}
 		if (!in_mfnr_burst) {
 			af_frame(device, &af, f, raw, af_win, af_locked, af_now, af_win_changed, af_lock_after,
-			    isp_ae_pending(&isp, f), profile.fps_milli, hfr_div, focus_cmdid);
+			    isp_ae_pending(&isp, f), eff_fps_milli, hfr_div, focus_cmdid);
+		}
+		if (!in_mfnr_burst && !flash_busy && s->frames >= 5u &&
+		    f->exposure_lines > 0u && f->gain > 0u) {
+			last_warm_frame = *f;
+			have_last_warm_frame = true;
+			if ((s->frames % 5u) == 0u) {
+				cam_warm_save(f->sensor, active_mode, f, &isp, lux, cct, &af,
+				    auto_fps.lowlight_30fps);
+			}
 		}
 		mark[3] = mach_absolute_time();
 		s->frames++;
@@ -3666,6 +3967,10 @@ worker(void *context)
 			    (unsigned long long)f->sequence, f->sensor, f->width, f->height, st.mean[1], isp.wb[0], isp.wb[2],
 			    f->exposure_lines, f->gain, f->frame_lines, f->focus, isp.digital);
 		}
+	}
+	if (have_last_warm_frame && !s->flash_lit) {
+		cam_warm_save(s->camera->sensor, active_mode, &last_warm_frame, &isp,
+		    lux, cct, &af, auto_fps.lowlight_30fps);
 	}
 	for (unsigned bk = 0u; bk < burst_job_count; bk++) {
 		still_free(burst_jobs[bk]);
