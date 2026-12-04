@@ -757,6 +757,404 @@ main(void)
 }
 '''
 
+C_SUITE_6_HEAD = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+'''
+
+C_SUITE_6_TAIL = r'''
+/* Cycle-accurate SM8750 IFE-Lite v980 WMx + SOF/EOF + 298 us VBI hardware simulator */
+struct sim_wm_hw {
+	uint64_t period_us;      /* 16665 us for OV50E40 mode 2 (3128 * 5.328 us) */
+	uint64_t readout_us;     /* 16367 us (3072 * 5.328 us); VBI = 298 us */
+	uint64_t now_us;
+	uint64_t frame_idx;
+	bool     in_readout;
+	int8_t   hw_active;      /* slot currently being written by DMA, or -1 */
+	int8_t   hw_pending;     /* slot sitting in 1-deep WMx pending FIFO, or -1 */
+	uint32_t hw_fifo;        /* 0 or 1 */
+	uint32_t consumed_hi;
+	bool     buf_done_irq;
+	uint64_t pa[NX_LIVE_MAX_SLOTS];
+	uint32_t num_slots;
+	uint64_t frames_written;
+	uint64_t frames_dropped;
+	uint64_t fifo_overflows;
+	uint64_t data_races;
+};
+
+static void
+sim_hw_init(struct sim_wm_hw *hw, uint32_t num_slots, const uint64_t *pa)
+{
+	memset(hw, 0, sizeof(*hw));
+	hw->period_us = 16665ULL;
+	hw->readout_us = 16367ULL; /* VBI = 298 us */
+	hw->hw_active = -1;
+	hw->hw_pending = -1;
+	hw->num_slots = num_slots;
+	for (uint32_t i = 0u; i < num_slots; i++) {
+		hw->pa[i] = pa[i];
+	}
+}
+
+static void
+sim_hw_push(struct sim_wm_hw *hw, int8_t slot)
+{
+	assert(slot >= 0 && (uint32_t)slot < hw->num_slots);
+	if (hw->hw_fifo >= 1u) {
+		hw->fifo_overflows++;
+	}
+	hw->hw_pending = slot;
+	hw->hw_fifo++;
+}
+
+static void
+sim_hw_advance(struct sim_wm_hw *hw, uint64_t delta_us, const struct nx_live_slot_q *q)
+{
+	uint64_t target = hw->now_us + delta_us;
+	while (hw->now_us < target) {
+		uint64_t f_start = hw->frame_idx * hw->period_us;
+		uint64_t f_eof = f_start + hw->readout_us;
+		uint64_t f_next_sof = f_start + hw->period_us;
+		uint64_t next_evt;
+
+		if (!hw->in_readout && hw->now_us <= f_start) {
+			next_evt = f_start;
+		} else if (hw->in_readout && hw->now_us < f_eof) {
+			next_evt = f_eof;
+		} else {
+			next_evt = f_next_sof;
+		}
+		if (next_evt > target) {
+			hw->now_us = target;
+			if (hw->in_readout && hw->hw_active >= 0 && hw->hw_active == q->held_slot) {
+				hw->data_races++;
+			}
+			break;
+		}
+		hw->now_us = next_evt;
+		if (next_evt == f_start && !hw->in_readout) {
+			/* SOF: hardware pops pending FIFO in 0 us */
+			hw->in_readout = true;
+			if (hw->hw_fifo >= 1u) {
+				hw->hw_active = hw->hw_pending;
+				hw->hw_pending = -1;
+				hw->hw_fifo--;
+				if (hw->hw_active == q->held_slot) {
+					hw->data_races++;
+				}
+			} else {
+				hw->hw_active = -1;
+				hw->frames_dropped++;
+			}
+		} else if (next_evt == f_eof && hw->in_readout) {
+			/* EOF: active DMA finishes, writes CONSUMED_ADDR, asserts BUF_DONE */
+			if (hw->hw_active >= 0) {
+				if (hw->hw_active == q->held_slot) {
+					hw->data_races++;
+				}
+				hw->consumed_hi = (uint32_t)(hw->pa[hw->hw_active] >> 8);
+				hw->buf_done_irq = true;
+				hw->frames_written++;
+				hw->hw_active = -1;
+			}
+			hw->in_readout = false;
+		} else {
+			/* End of 298 us VBI -> advance to next frame's SOF */
+			hw->frame_idx++;
+		}
+	}
+}
+
+static void
+sim_assert_disjoint(const struct nx_live_slot_q *q)
+{
+	if (q->held_slot >= 0 && q->active_slot >= 0) {
+		assert(q->held_slot != q->active_slot);
+	}
+	if (q->held_slot >= 0 && q->queued_slot >= 0) {
+		assert(q->held_slot != q->queued_slot);
+	}
+	if (q->active_slot >= 0 && q->queued_slot >= 0) {
+		assert(q->active_slot != q->queued_slot);
+	}
+}
+
+static void
+sim_prearm(struct sim_wm_hw *hw, struct nx_live_slot_q *q)
+{
+	uint32_t fifo_now = hw->buf_done_irq ? 1u : hw->hw_fifo;
+	int8_t slot = nx_slot_q_try_prearm(q, fifo_now, hw->buf_done_irq);
+	if (slot >= 0) {
+		sim_hw_push(hw, slot);
+	}
+	sim_assert_disjoint(q);
+}
+
+static uint32_t
+xorshift32(uint32_t *st)
+{
+	uint32_t x = *st;
+	x ^= x << 13;
+	x ^= x >> 17;
+	x ^= x << 5;
+	*st = x;
+	return x;
+}
+
+int
+main(void)
+{
+	printf("=== Suite 6: SM8750 WM0/WM1 3-Slot / 2-Deep Pre-Armed Hardware FIFO Queue ===\n");
+	const uint64_t pa3[3] = { 0x8cc7b8000ULL, 0x8cd6b8000ULL, 0x8ce5b8000ULL };
+	const uint64_t pd3[3] = { 0x8cf4b8000ULL, 0x8cf878000ULL, 0x8cfc38000ULL };
+
+	/* 6A. 10,000 consecutive 60fps mode 4060 frames (VBI=298us) with jittery CPU + I2C + civac + uiomove */
+	{
+		struct sim_wm_hw hw;
+		struct nx_live_slot_q q;
+		sim_hw_init(&hw, 3u, pa3);
+		nx_slot_q_init(&q, 3u, pa3);
+		sim_hw_push(&hw, 0); /* nx_live_isp_arm_locked() -> init_fifo=1 */
+		assert(hw.hw_fifo == 1u);
+
+		uint32_t rng = 0x789a4060u;
+		uint64_t delivered = 0u, eios = 0u, fifo1_seen = 0u, fifo0_seen = 0u;
+		for (uint32_t f = 0u; f < 10000u; f++) {
+			/* Entering nx_live_capture_one_locked(): release held & pre-arm BEFORE I2C */
+			nx_slot_q_release_held(&q);
+			sim_prearm(&hw, &q);
+			/* Simulated AE + VCM/OIS I2C (0.5..2.0 ms) */
+			uint64_t i2c_us = 500ULL + (xorshift32(&rng) % 1500ULL);
+			sim_hw_advance(&hw, i2c_us, &q);
+
+			/* Poll loop at 50 us cadence */
+			uint32_t guard = 0u;
+			while (!hw.buf_done_irq) {
+				sim_prearm(&hw, &q);
+				sim_hw_advance(&hw, 50ULL, &q);
+				assert(++guard < 2000u);
+			}
+			uint32_t consumed = hw.consumed_hi;
+			uint32_t fifo = hw.hw_fifo;
+			hw.buf_done_irq = false;
+			if (fifo == 1u) fifo1_seen++; else fifo0_seen++;
+
+			struct nx_slot_done_res res;
+			nx_slot_q_on_buf_done(&q, consumed, fifo, false, &res);
+			sim_assert_disjoint(&q);
+			if (!res.ok) {
+				eios++;
+				break;
+			}
+			if (res.arm_slot >= 0) {
+				sim_hw_push(&hw, res.arm_slot);
+			}
+			/* civac (1.5 ms) + uiomove (2.0 ms) while holding q.held_slot */
+			sim_hw_advance(&hw, 3500ULL, &q);
+			nx_slot_q_release_held(&q);
+			/* End of nx_live_read(): immediate pre-arm before returning to userland */
+			sim_prearm(&hw, &q);
+			/* Userland Metal/ISP/Iris render jitter (4.0..10.5 ms; total frame work up to 16.0 ms) */
+			uint64_t user_us = 4000ULL + (xorshift32(&rng) % 6500ULL);
+			sim_hw_advance(&hw, user_us, &q);
+			delivered++;
+		}
+		assert(delivered == 10000u);
+		assert(eios == 0u);
+		assert(hw.frames_dropped == 0u);
+		assert(hw.fifo_overflows == 0u);
+		assert(hw.data_races == 0u);
+		assert(fifo1_seen > 9000u); /* Proves HW almost always had queued_slot ready BEFORE 298us VBI */
+		printf("  [PASS] 6A: 10,000x 60fps mode 4060 (VBI=298us) -> 0 EIO, 0 drops, 0 overflows, 0 races (fifo1=%llu fifo0=%llu)\n",
+		    (unsigned long long)fifo1_seen, (unsigned long long)fifo0_seen);
+	}
+
+	/* 6B. Slow-userland burst stalls (20..75 ms > 1..4 frames) -> 0 EIO, 0 races, instant recovery */
+	{
+		struct sim_wm_hw hw;
+		struct nx_live_slot_q q;
+		sim_hw_init(&hw, 3u, pa3);
+		nx_slot_q_init(&q, 3u, pa3);
+		sim_hw_push(&hw, 0);
+
+		uint32_t rng = 0x51a11badu;
+		uint64_t resyncs = 0u;
+		for (uint32_t f = 0u; f < 600u; f++) {
+			nx_slot_q_release_held(&q);
+			sim_prearm(&hw, &q);
+			sim_hw_advance(&hw, 800ULL, &q);
+			uint32_t guard = 0u;
+			while (!hw.buf_done_irq) {
+				sim_prearm(&hw, &q);
+				sim_hw_advance(&hw, 50ULL, &q);
+				assert(++guard < 2000u);
+			}
+			struct nx_slot_done_res res;
+			uint32_t c = hw.consumed_hi;
+			uint32_t fi = hw.hw_fifo;
+			hw.buf_done_irq = false;
+			nx_slot_q_on_buf_done(&q, c, fi, false, &res);
+			assert(res.ok);
+			sim_assert_disjoint(&q);
+			if (res.resynced) resyncs++;
+			if (res.arm_slot >= 0) sim_hw_push(&hw, res.arm_slot);
+
+			sim_hw_advance(&hw, 3500ULL, &q);
+			nx_slot_q_release_held(&q);
+			sim_prearm(&hw, &q);
+
+			/* Inject severe stalls every 15 frames (20 ms, 38 ms, 55 ms, 75 ms) */
+			uint64_t stall_us = ((f % 15u) == 7u)
+			    ? (20000ULL + (xorshift32(&rng) % 55000ULL))
+			    : (5000ULL + (xorshift32(&rng) % 6000ULL));
+			sim_hw_advance(&hw, stall_us, &q);
+		}
+		assert(hw.fifo_overflows == 0u);
+		assert(hw.data_races == 0u);
+		assert(resyncs > 0u);
+		printf("  [PASS] 6B: 600 frames w/ 20..75ms CPU stalls -> 0 EIO, 0 overflows, 0 races (resyncs=%llu)\n",
+		    (unsigned long long)resyncs);
+	}
+
+	/* 6C. Replay all live v9-all com6_5g_redial.log signatures -> 0 false EIO */
+	{
+		struct nx_live_slot_q q;
+		struct nx_slot_done_res res;
+		uint32_t hi0 = (uint32_t)(pa3[0] >> 8);
+		uint32_t hi1 = (uint32_t)(pa3[1] >> 8);
+
+		/* Signature 1 (L212/L305/L443/L495/L541/L676): consumed == active, fifo == 1 */
+		nx_slot_q_init(&q, 3u, pa3);
+		assert(nx_slot_q_try_prearm(&q, 0u, false) == 1); /* active=0, queued=1 */
+		nx_slot_q_on_buf_done(&q, hi0, 1u, false, &res);
+		assert(res.ok && res.fin_slot == 0 && res.arm_slot == -1 && !res.resynced);
+		assert(q.held_slot == 0 && q.active_slot == -1 && q.queued_slot == 1);
+		sim_assert_disjoint(&q);
+
+		/* Signature 2 (L150/L265/L345/L398/L590/L629): consumed == other valid slot, fifo == 0 or 1 */
+		nx_slot_q_init(&q, 3u, pa3);
+		assert(nx_slot_q_try_prearm(&q, 0u, false) == 1); /* active=0, queued=1 */
+		nx_slot_q_on_buf_done(&q, hi1, 0u, false, &res);
+		assert(res.ok && res.fin_slot == 1 && res.resynced && res.arm_slot == 2);
+		sim_assert_disjoint(&q);
+
+		nx_slot_q_init(&q, 3u, pa3);
+		assert(nx_slot_q_try_prearm(&q, 0u, false) == 1); /* active=0, queued=1 */
+		q.active_slot = 2; q.queued_slot = 0; /* pre-arm shifted right as slot 1 finished */
+		nx_slot_q_on_buf_done(&q, hi1, 1u, false, &res);
+		assert(res.ok && res.fin_slot == 1 && res.resynced && res.arm_slot == -1);
+		sim_assert_disjoint(&q);
+
+		/* Signature 3: cold-start Frame 1 before first pre-arm (active=-1, queued=0, fifo=0) */
+		nx_slot_q_init(&q, 3u, pa3);
+		nx_slot_q_on_buf_done(&q, hi0, 0u, false, &res);
+		assert(res.ok && res.fin_slot == 0 && res.arm_slot == 1 && !res.resynced);
+		sim_assert_disjoint(&q);
+		printf("  [PASS] 6C: All 12 com6_5g_redial.log v9-all signatures accepted w/ 0 false EIO\n");
+	}
+
+	/* 6D. Genuine hardware faults MUST still be caught cleanly */
+	{
+		struct nx_live_slot_q q;
+		struct nx_slot_done_res res;
+		uint32_t hi0 = (uint32_t)(pa3[0] >> 8);
+
+		nx_slot_q_init(&q, 3u, pa3);
+		nx_slot_q_on_buf_done(&q, hi0, 0u, true, &res);
+		assert(!res.ok && res.err_code == 31u);
+
+		nx_slot_q_on_buf_done(&q, 0xdeadbeefu, 0u, false, &res);
+		assert(!res.ok && res.err_code == 32u);
+
+		nx_slot_q_on_buf_done(&q, hi0 + 1u, 0u, false, &res);
+		assert(!res.ok && res.err_code == 32u);
+
+		nx_slot_q_on_buf_done(&q, hi0, 2u, false, &res);
+		assert(!res.ok && res.err_code == 34u);
+
+		nx_slot_q_on_buf_done(&q, hi0, 0xffffffffu, false, &res);
+		assert(!res.ok && res.err_code == 34u);
+		printf("  [PASS] 6D: Genuine faults caught (smmu=31, bad_addr=32, fifo>1=34)\n");
+	}
+
+	/* 6E. 2-slot fallback & parallel RDI1 2PD 3-slot queue w/ sporadic CAMIOC_G_PD_FRAME copyouts */
+	{
+		struct sim_wm_hw hw2;
+		struct nx_live_slot_q q2;
+		sim_hw_init(&hw2, 2u, pa3);
+		nx_slot_q_init(&q2, 2u, pa3);
+		sim_hw_push(&hw2, 0);
+
+		for (uint32_t f = 0u; f < 1000u; f++) {
+			nx_slot_q_release_held(&q2);
+			sim_prearm(&hw2, &q2);
+			uint32_t guard = 0u;
+			while (!hw2.buf_done_irq) {
+				sim_prearm(&hw2, &q2);
+				sim_hw_advance(&hw2, 50ULL, &q2);
+				assert(++guard < 2000u);
+			}
+			struct nx_slot_done_res res;
+			uint32_t c = hw2.consumed_hi;
+			uint32_t fi = hw2.hw_fifo;
+			hw2.buf_done_irq = false;
+			nx_slot_q_on_buf_done(&q2, c, fi, false, &res);
+			assert(res.ok);
+			sim_assert_disjoint(&q2);
+			if (res.arm_slot >= 0) sim_hw_push(&hw2, res.arm_slot);
+			sim_hw_advance(&hw2, 3500ULL, &q2);
+			nx_slot_q_release_held(&q2);
+			sim_prearm(&hw2, &q2);
+			sim_hw_advance(&hw2, 7000ULL, &q2);
+		}
+		assert(hw2.fifo_overflows == 0u);
+		assert(hw2.data_races == 0u);
+
+		/* RDI1 2PD 3-slot queue where cam3ad only reads CAMIOC_G_PD_FRAME on even frames */
+		struct sim_wm_hw pd_hw;
+		struct nx_live_slot_q pd_q;
+		sim_hw_init(&pd_hw, 3u, pd3);
+		nx_slot_q_init(&pd_q, 3u, pd3);
+		sim_hw_push(&pd_hw, 0);
+		for (uint32_t f = 0u; f < 1000u; f++) {
+			uint32_t guard = 0u;
+			while (!pd_hw.buf_done_irq) {
+				sim_prearm(&pd_hw, &pd_q);
+				sim_hw_advance(&pd_hw, 50ULL, &pd_q);
+				assert(++guard < 2000u);
+			}
+			struct nx_slot_done_res res;
+			uint32_t c = pd_hw.consumed_hi;
+			uint32_t fi = pd_hw.hw_fifo;
+			pd_hw.buf_done_irq = false;
+			nx_slot_q_on_buf_done(&pd_q, c, fi, false, &res);
+			assert(res.ok);
+			sim_assert_disjoint(&pd_q);
+			if (res.arm_slot >= 0) sim_hw_push(&pd_hw, res.arm_slot);
+			sim_hw_advance(&pd_hw, 4000ULL, &pd_q);
+			if ((f & 1u) == 0u) {
+				/* Simulate CAMIOC_G_PD_FRAME copyout releasing held_slot only every 2nd frame */
+				nx_slot_q_release_held(&pd_q);
+				sim_prearm(&pd_hw, &pd_q);
+			}
+			sim_hw_advance(&pd_hw, 7000ULL, &pd_q);
+		}
+		assert(pd_hw.frames_dropped == 0u);
+		assert(pd_hw.fifo_overflows == 0u);
+		assert(pd_hw.data_races == 0u);
+		printf("  [PASS] 6E: 2-slot fallback (1000 frames) & RDI1 2PD 3-slot (1000 frames, sporadic copyout) -> 0 EIO, 0 overflows, 0 races\n");
+	}
+
+	printf("CAM_VIDEO_SLOMO_SUITE_6_PASS\n");
+	return 0;
+}
+'''
+
 
 def check_static_hygiene(repo: Path) -> None:
     print("=== Static & Hygiene Audit (Phase V1 + V2) ===")
@@ -798,11 +1196,13 @@ def check_static_hygiene(repo: Path) -> None:
         hits = re.findall(r"\b(?:float|double)\b", no_str)
         assert not hits, f"Kernel FP keyword in {rel}: {hits}"
 
-    # Verify P0 #1 titan_top_gdsc coordinator untouched & mode=4060 short-VBI/VTS guards present
+    # Verify P0 #1 titan_top_gdsc coordinator untouched & mode=4060 short-VBI/VTS/3-slot FIFO queue present
     cam_c = (repo / "patches/xnu-12377/added/bsd/dev/hakios_dada_camera.c").read_text(encoding="utf-8")
     for sym in ("hakios_camcc_top_get", "hakios_camcc_top_put", "hakios_camcc_quiesce_release_lockless",
                 "nx_spec_wide_720p240", "nx_spec_wide_4k60", "nx_live_vcm_apply_ois_mode_locked",
-                "REDWOOD_CAMERA_OIS_MODE", "nx_live_compute_vbi_timing", "nx_live_guard_ov50e40_exp_vts"):
+                "REDWOOD_CAMERA_OIS_MODE", "nx_live_compute_vbi_timing", "nx_live_guard_ov50e40_exp_vts",
+                "NX_LIVE_MAX_SLOTS", "nx_slot_q_init", "nx_slot_q_try_prearm", "nx_slot_q_on_buf_done",
+                "nx_live_prearm_rdi0_locked", "nx_live_prearm_pd_locked"):
         assert sym in cam_c, f"Missing symbol {sym} in hakios_dada_camera.c"
 
     # Verify Audio A/V latency constants
@@ -916,6 +1316,26 @@ def main() -> int:
         ]
         subprocess.run(cmd5, check=True)
         subprocess.run([str(s5_bin)], check=True)
+
+        # Extract real 3-slot / 2-deep WM0/WM1 hardware FIFO queue structs & helpers (Suite 6)
+        qs0 = cam_txt.index("#define NX_LIVE_MAX_SLOTS")
+        qs1 = cam_txt.index("\nstatic vm_offset_t nx_live_pool_va[", qs0)
+        qstruct_slice = cam_txt[qs0:qs1]
+        qf0 = cam_txt.index("static void\nnx_slot_q_init(")
+        qf1 = cam_txt.index("\nstatic inline void\nnx_live_arm_slot(", qf0)
+        qfunc_slice = cam_txt[qf0:qf1]
+
+        s6_c = td_path / "suite_6.c"
+        s6_bin = td_path / "suite_6"
+        s6_c.write_text(C_SUITE_6_HEAD + "\n" + qstruct_slice + "\n" + qfunc_slice + "\n" + C_SUITE_6_TAIL, encoding="utf-8")
+        cmd6 = [
+            cc, "-std=c11", "-O2", "-g",
+            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+            str(s6_c), "-o", str(s6_bin),
+        ]
+        subprocess.run(cmd6, check=True)
+        subprocess.run([str(s6_bin)], check=True)
 
     print("ALL_CAM_VIDEO_SLOMO_HOST_TESTS_PASS")
     return 0

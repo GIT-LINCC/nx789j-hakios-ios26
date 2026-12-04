@@ -6860,17 +6860,39 @@ static struct s2_saved_pin nx_live_p_vdig;
 static struct s2_saved_pin nx_live_p_vana;
 static struct s2_bus nx_live_bus;
 
-/* Boot-reserved dual contiguous DMA slots (prevents ENOMEM after physical RAM fragmentation). */
-static vm_offset_t nx_live_pool_va[2];
+/* Boot-reserved 3-slot contiguous DMA pool (prevents ENOMEM after physical RAM fragmentation
+ * and provides 3 strictly disjoint slots: held_slot / active_slot / queued_slot for 0-us SOF handoff). */
+#define NX_LIVE_MAX_SLOTS       3u
+
+struct nx_live_slot_q {
+	uint32_t num_slots;                 /* 3 (preferred) or 2 (fallback) */
+	uint32_t pa_hi[NX_LIVE_MAX_SLOTS];  /* (uint32_t)(pa[i] >> 8) */
+	int8_t   active_slot;               /* slot currently being DMA'd by HW, or -1 if idle */
+	int8_t   queued_slot;               /* slot sitting in WMx pending FIFO (fifo>=1), or -1 */
+	int8_t   held_slot;                 /* slot pinned for CPU civac/uiomove/copyout, or -1 */
+	uint8_t  next_rr;                   /* round-robin cursor (0..num_slots-1) */
+};
+
+struct nx_slot_done_res {
+	bool     ok;                        /* true = valid frame in fin_slot; false = genuine HW fault */
+	uint8_t  err_code;                  /* 0 if ok; 31=smmu_bad, 32=unknown_addr, 34=fifo_overflow */
+	int8_t   fin_slot;                  /* completed slot index (0..num_slots-1) */
+	int8_t   arm_slot;                  /* if >= 0, caller must immediately arm pa[arm_slot] (hw_fifo==0) */
+	bool     resynced;                  /* true if queue resynced after slow-CPU multi-frame skip */
+};
+
+static vm_offset_t nx_live_pool_va[NX_LIVE_MAX_SLOTS];
 static vm_size_t nx_live_pool_slot_bytes;
-static uint64_t nx_live_pool_pa[2];
+static uint64_t nx_live_pool_pa[NX_LIVE_MAX_SLOTS];
+static uint32_t nx_live_pool_count;
 static bool nx_live_pool_ready;
 
-static vm_offset_t nx_live_slot_va[2];
+static vm_offset_t nx_live_slot_va[NX_LIVE_MAX_SLOTS];
 static vm_size_t nx_live_slot_alloc_bytes;
 static uint32_t nx_live_slot_stride;
-static uint64_t nx_live_pa[2];
-static uint32_t nx_live_writing_slot;
+static uint64_t nx_live_pa[NX_LIVE_MAX_SLOTS];
+static uint32_t nx_live_slot_count;
+static struct nx_live_slot_q nx_live_q;
 static uint32_t nx_live_ready_slot;
 static uint32_t nx_live_pre_sgfsr;
 static uint32_t nx_live_reset_status;
@@ -6913,20 +6935,22 @@ static struct redwood_camera_eeprom nx_live_eeprom_by_sensor[4];
 static bool nx_live_eeprom_probed_sensor[4];
 static uint8_t nx_live_eep_tmp[1024];
 
-/* Parallel CSID-Lite 0 RDI1 (VC=1, DT=0x2B) + VFE-Lite 0 WM1 hardware 2PD PDAF ring */
-static vm_offset_t nx_live_pd_pool_va[2];
+/* Parallel CSID-Lite 0 RDI1 (VC=1, DT=0x2B) + VFE-Lite 0 WM1 hardware 2PD PDAF 3-slot ring */
+static vm_offset_t nx_live_pd_pool_va[NX_LIVE_MAX_SLOTS];
 static vm_size_t nx_live_pd_pool_slot_bytes;
-static uint64_t nx_live_pd_pool_pa[2];
+static uint64_t nx_live_pd_pool_pa[NX_LIVE_MAX_SLOTS];
+static uint32_t nx_live_pd_pool_count;
 static bool nx_live_pd_pool_ready;
 
-static vm_offset_t nx_live_pd_slot_va[2];
+static vm_offset_t nx_live_pd_slot_va[NX_LIVE_MAX_SLOTS];
 static vm_size_t nx_live_pd_slot_alloc_bytes;
 static uint32_t nx_live_pd_slot_stride;
-static uint64_t nx_live_pd_pa[2];
+static uint64_t nx_live_pd_pa[NX_LIVE_MAX_SLOTS];
+static uint32_t nx_live_pd_slot_count;
+static struct nx_live_slot_q nx_live_pd_q;
 static bool nx_live_pd_active;
 static bool nx_live_pd_frame_ready;
 static bool nx_live_pd_need_civac;
-static uint32_t nx_live_pd_writing_slot;
 static uint32_t nx_live_pd_ready_slot;
 static uint64_t nx_live_pd_seq;
 static uint64_t nx_live_pd_total_frames;
@@ -8093,6 +8117,161 @@ nx_live_arm_watchdog_locked(void)
 	}
 }
 
+/*
+ * Pure-integer 3-slot / 2-deep SM8750 IFE-Lite v980 WM0/WM1 hardware FIFO queue state machine.
+ *
+ * Invariants:
+ *   1. WMx_IMAGE_ADDR + RUP|AUP is pushed ONLY when WMx_FIFO_COUNT == 0 (or once on reset),
+ *      keeping hardware pending FIFO depth strictly in {0, 1} (1 active DMA + 1 pending in HW).
+ *   2. At every instant, {held_slot, active_slot, queued_slot} are pairwise disjoint:
+ *      hardware never overwrites the slot CPU is civac/uiomove/copyout'ing.
+ *   3. At 60fps mode 4060 (VBI = 298 us), the next slot is pre-armed during active readout
+ *      (16.37 ms window, 55x wider than VBI), so hardware pops it at SOF in 0 us without
+ *      requiring CPU intervention inside the 298 us VBI.
+ *   4. At BUF_DONE, hw_fifo == 0 or hw_fifo == 1 are both valid and healthy; only genuine
+ *      hardware faults (SMMU fault, unknown CONSUMED_ADDR, or hw_fifo > 1) return EIO.
+ */
+static void
+nx_slot_q_init(struct nx_live_slot_q *q, uint32_t num_slots, const uint64_t *pa_arr)
+{
+	if (num_slots < 2u) {
+		num_slots = 2u;
+	}
+	if (num_slots > NX_LIVE_MAX_SLOTS) {
+		num_slots = NX_LIVE_MAX_SLOTS;
+	}
+	memset(q, 0, sizeof(*q));
+	q->num_slots = num_slots;
+	for (uint32_t i = 0u; i < num_slots; i++) {
+		q->pa_hi[i] = (uint32_t)(pa_arr[i] >> 8);
+	}
+	q->active_slot = -1;
+	q->queued_slot = 0; /* Caller arms pa_arr[0] into WMx pending FIFO right after reset */
+	q->held_slot = -1;
+	q->next_rr = (uint8_t)(1u % num_slots);
+}
+
+static int8_t
+nx_slot_q_find_slot(const struct nx_live_slot_q *q, uint32_t consumed_hi)
+{
+	for (uint32_t i = 0u; i < q->num_slots && i < NX_LIVE_MAX_SLOTS; i++) {
+		if (q->pa_hi[i] == consumed_hi) {
+			return (int8_t)i;
+		}
+	}
+	return -1;
+}
+
+static int8_t
+nx_slot_q_pick_free(const struct nx_live_slot_q *q, int8_t avoid_slot)
+{
+	uint32_t n = q->num_slots;
+	if (n < 2u || n > NX_LIVE_MAX_SLOTS) {
+		return -1;
+	}
+	for (uint32_t k = 0u; k < n; k++) {
+		int8_t cand = (int8_t)(((uint32_t)q->next_rr + k) % n);
+		if (cand != q->active_slot && cand != q->queued_slot &&
+		    cand != q->held_slot && cand != avoid_slot) {
+			return cand;
+		}
+	}
+	return -1;
+}
+
+static int8_t
+nx_slot_q_try_prearm(struct nx_live_slot_q *q, uint32_t hw_fifo, bool buf_done_pending)
+{
+	if (buf_done_pending || hw_fifo != 0u || q->num_slots < 2u) {
+		return -1;
+	}
+	int8_t avoid = -1;
+	if (q->queued_slot >= 0) {
+		/* SOF popped queued_slot from WMx pending FIFO into the active DMA engine */
+		avoid = q->active_slot;
+		q->active_slot = q->queued_slot;
+		q->queued_slot = -1;
+	}
+	int8_t next = nx_slot_q_pick_free(q, (q->num_slots >= 3u) ? avoid : -1);
+	if (next < 0) {
+		return -1;
+	}
+	q->queued_slot = next;
+	q->next_rr = (uint8_t)(((uint32_t)next + 1u) % q->num_slots);
+	return next;
+}
+
+static void
+nx_slot_q_release_held(struct nx_live_slot_q *q)
+{
+	q->held_slot = -1;
+}
+
+static void
+nx_slot_q_on_buf_done(struct nx_live_slot_q *q, uint32_t consumed_hi, uint32_t hw_fifo,
+    bool smmu_bad, struct nx_slot_done_res *out)
+{
+	memset(out, 0, sizeof(*out));
+	out->fin_slot = -1;
+	out->arm_slot = -1;
+
+	if (smmu_bad) {
+		out->err_code = 31u;
+		return;
+	}
+	int8_t fin = nx_slot_q_find_slot(q, consumed_hi);
+	if (fin < 0) {
+		out->err_code = 32u;
+		return;
+	}
+	if (hw_fifo > 1u) {
+		out->err_code = 34u;
+		return;
+	}
+
+	out->ok = true;
+	out->fin_slot = fin;
+	q->held_slot = fin;
+
+	if (fin == q->active_slot) {
+		if (q->queued_slot >= 0) {
+			if (hw_fifo == 1u) {
+				/* Steady state: queued_slot is pre-armed in WMx FIFO for next SOF */
+				q->active_slot = -1;
+			} else {
+				/* Next SOF already popped queued_slot into active DMA during VBI */
+				q->active_slot = q->queued_slot;
+				q->queued_slot = -1;
+			}
+		} else {
+			q->active_slot = -1;
+		}
+	} else if (fin == q->queued_slot) {
+		/* Cold-start Frame 1 (active_slot == -1) or slow-CPU multi-frame skip */
+		if (q->active_slot >= 0 || hw_fifo != 0u) {
+			out->resynced = true;
+		}
+		q->active_slot = -1;
+		q->queued_slot = -1;
+	} else {
+		/* Valid disjoint slot (e.g. pre-arm shifted active/queued right as EOF asserted BUF_DONE) */
+		out->resynced = true;
+		if (hw_fifo == 0u && q->queued_slot >= 0) {
+			q->active_slot = q->queued_slot;
+			q->queued_slot = -1;
+		}
+	}
+
+	if (hw_fifo == 0u && q->queued_slot < 0) {
+		int8_t next = nx_slot_q_pick_free(q, -1);
+		if (next >= 0) {
+			q->queued_slot = next;
+			q->next_rr = (uint8_t)(((uint32_t)next + 1u) % q->num_slots);
+			out->arm_slot = next;
+		}
+	}
+}
+
 static inline void
 nx_live_arm_slot(uint64_t pa)
 {
@@ -8110,6 +8289,43 @@ nx_live_arm_pd_slot(uint64_t pa)
 	wr(s3_vfe_va + S3_VFE_BUS_WM1_IMAGE_ADDR, (uint32_t)(pa >> 8));
 	wr(s3_csid_va + S3_CSID_LITE_RUP_AUP_CMD,
 	    S3_CSID_LITE_RUP_RDI1 | S3_CSID_LITE_AUP_RDI1);
+	ml_set_interrupts_enabled(istate);
+}
+
+static void
+nx_live_prearm_rdi0_locked(void)
+{
+	if (!nx_live_streaming || s3_csid_va == 0 || s3_vfe_va == 0 || nx_live_q.num_slots < 2u) {
+		return;
+	}
+	boolean_t istate = ml_set_interrupts_enabled(FALSE);
+	bool buf_done = (rd(s3_csid_va + S3_CSID_BUF_DONE_IRQ_STATUS) & S3_CSID_BUF_DONE_RDI0) != 0u;
+	uint32_t fifo_now = buf_done ? 1u : rd(s3_vfe_va + S3_VFE_BUS_WM0_FIFO_COUNT);
+	int8_t slot = nx_slot_q_try_prearm(&nx_live_q, fifo_now, buf_done);
+	if (slot >= 0) {
+		wr(s3_vfe_va + S3_VFE_BUS_WM0_IMAGE_ADDR, (uint32_t)(nx_live_pa[slot] >> 8));
+		wr(s3_csid_va + S3_CSID_LITE_RUP_AUP_CMD,
+		    S3_CSID_LITE_RUP_RDI0 | S3_CSID_LITE_AUP_RDI0);
+	}
+	ml_set_interrupts_enabled(istate);
+}
+
+static void
+nx_live_prearm_pd_locked(void)
+{
+	if (!nx_live_streaming || !nx_live_pd_active || s3_csid_va == 0 || s3_vfe_va == 0 ||
+	    nx_live_pd_q.num_slots < 2u) {
+		return;
+	}
+	boolean_t istate = ml_set_interrupts_enabled(FALSE);
+	bool buf_done = (rd(s3_csid_va + S3_CSID_BUF_DONE_IRQ_STATUS) & S3_CSID_BUF_DONE_RDI1) != 0u;
+	uint32_t fifo_now = buf_done ? 1u : rd(s3_vfe_va + S3_VFE_BUS_WM1_FIFO_COUNT);
+	int8_t slot = nx_slot_q_try_prearm(&nx_live_pd_q, fifo_now, buf_done);
+	if (slot >= 0) {
+		wr(s3_vfe_va + S3_VFE_BUS_WM1_IMAGE_ADDR, (uint32_t)(nx_live_pd_pa[slot] >> 8));
+		wr(s3_csid_va + S3_CSID_LITE_RUP_AUP_CMD,
+		    S3_CSID_LITE_RUP_RDI1 | S3_CSID_LITE_AUP_RDI1);
+	}
 	ml_set_interrupts_enabled(istate);
 }
 
@@ -8134,12 +8350,13 @@ nx_live_pd_service_locked(const struct nx_live_sensor_spec *sp, uint32_t buf_irq
 		}
 		wr(s3_csid_va + S3_CSID_IRQ_CMD, 1u);
 
-		uint32_t fin = nx_live_pd_writing_slot;
-		uint32_t expect = (uint32_t)(nx_live_pd_pa[fin] >> 8);
-		if (consumed == expect && fifo == 0u) {
-			uint32_t next = fin ^ 1u;
-			nx_live_arm_pd_slot(nx_live_pd_pa[next]);
-			nx_live_pd_writing_slot = next;
+		struct nx_slot_done_res pd_res;
+		nx_slot_q_on_buf_done(&nx_live_pd_q, consumed, fifo, false, &pd_res);
+		if (pd_res.ok) {
+			uint32_t fin = (uint32_t)pd_res.fin_slot;
+			if (pd_res.arm_slot >= 0) {
+				nx_live_arm_pd_slot(nx_live_pd_pa[pd_res.arm_slot]);
+			}
 			nx_live_pd_ready_slot = fin;
 			nx_live_pd_frame_ready = true;
 			nx_live_pd_need_civac = true;
@@ -8155,18 +8372,18 @@ nx_live_pd_service_locked(const struct nx_live_sensor_spec *sp, uint32_t buf_irq
 			if (nx_live_pd_session_frames == 1u) {
 				uint32_t bp = rd(s3_csid_va + S3_CSID_RDI1_BYTES_PING);
 				uint32_t bg = rd(s3_csid_va + S3_CSID_RDI1_BYTES_PONG);
-				say("live: %s RDI1 2PD first frame ready (seq=%llu %ux%u pa=%#llx consumed=%#x fifo=%u bping=%u bpong=%u)\n",
+				say("live: %s RDI1 2PD first frame ready (seq=%llu %ux%u pa=%#llx consumed=%#x fifo=%u slots=%u bping=%u bpong=%u)\n",
 				    sp->name, (unsigned long long)nx_live_pd_seq, sp->pd_width, sp->pd_height,
-				    (unsigned long long)nx_live_pd_pa[fin], consumed, fifo, bp, bg);
+				    (unsigned long long)nx_live_pd_pa[fin], consumed, fifo, nx_live_pd_q.num_slots, bp, bg);
 			}
 		} else {
 			nx_live_pd_err++;
 			if (nx_live_pd_err <= 8u || (nx_live_pd_err % 50u) == 0u) {
-				say("live: %s RDI1 2PD err #%u (consumed=%#x exp=%#x fifo=%u rdi1=%#x)\n",
-				    sp->name, nx_live_pd_err, consumed, expect, fifo, rdi1_irq);
+				say("live: %s RDI1 2PD err #%u (consumed=%#x fifo=%u err=%u rdi1=%#x)\n",
+				    sp->name, nx_live_pd_err, consumed, fifo, pd_res.err_code, rdi1_irq);
 			}
 			if (fifo == 0u) {
-				nx_live_arm_pd_slot(nx_live_pd_pa[fin]);
+				nx_live_prearm_pd_locked();
 			}
 		}
 		return;
@@ -8174,13 +8391,14 @@ nx_live_pd_service_locked(const struct nx_live_sensor_spec *sp, uint32_t buf_irq
 	if (rdi1_irq != 0u) {
 		wr(s3_csid_va + S3_CSID_RDI1_IRQ_CLEAR, rdi1_irq);
 		wr(s3_csid_va + S3_CSID_IRQ_CMD, 1u);
+		nx_live_prearm_pd_locked();
 		if ((rdi1_irq & S3_CSID_RDI0_IRQ_EOF) != 0u &&
-		    nx_live_pd_sof >= 2u && (nx_live_pd_sof - nx_live_pd_last_rearm_sof) >= 2u) {
+		    nx_live_pd_sof >= 3u && (nx_live_pd_sof - nx_live_pd_last_rearm_sof) >= 3u) {
 			uint32_t fifo_now = rd(s3_vfe_va + S3_VFE_BUS_WM1_FIFO_COUNT);
 			if ((rd(s3_csid_va + S3_CSID_BUF_DONE_IRQ_STATUS) & S3_CSID_BUF_DONE_RDI1) == 0u &&
 			    (rd(s3_csid_va + S3_CSID_RDI1_IRQ_STATUS) & S3_CSID_RDI0_IRQ_SOF) == 0u) {
 				if (fifo_now == 0u) {
-					nx_live_arm_pd_slot(nx_live_pd_pa[nx_live_pd_writing_slot]);
+					nx_live_prearm_pd_locked();
 				} else {
 					wr(s3_csid_va + S3_CSID_LITE_RUP_AUP_CMD,
 					    S3_CSID_LITE_RUP_RDI1 | S3_CSID_LITE_AUP_RDI1);
@@ -8202,7 +8420,7 @@ nx_live_stop_locked(const char *reason)
 	    nx_live_oisvdd_on || nx_live_mclk_on || nx_live_bus.taken ||
 	    nx_live_p_rst.saved || nx_live_p_mclk.saved || nx_live_p_oisvdd.saved ||
 	    nx_live_p_vdig.saved || nx_live_p_vana.saved ||
-	    nx_live_slot_va[0] != 0 || nx_live_slot_va[1] != 0 ||
+	    nx_live_slot_va[0] != 0 || nx_live_slot_va[1] != 0 || nx_live_slot_va[2] != 0 ||
 	    __atomic_load_n(&nx_live_hw_active, __ATOMIC_ACQUIRE) != 0u ||
 	    __atomic_load_n(&s3b2_hw_active, __ATOMIC_ACQUIRE) != 0u;
 
@@ -8391,29 +8609,33 @@ nx_live_stop_locked(const char *reason)
 	__atomic_store_n(&s3b2_hw_active, 0u, __ATOMIC_RELEASE);
 	__atomic_store_n(&nx_live_hw_active, 0u, __ATOMIC_RELEASE);
 	if (nx_live_slot_alloc_bytes != 0) {
-		for (unsigned i = 0u; i < 2u; i++) {
+		for (unsigned i = 0u; i < NX_LIVE_MAX_SLOTS; i++) {
 			if (nx_live_slot_va[i] != 0) {
 				kmem_free(kernel_map, nx_live_slot_va[i], nx_live_slot_alloc_bytes);
 			}
 		}
 	}
-	nx_live_slot_va[0] = 0;
-	nx_live_slot_va[1] = 0;
+	for (unsigned i = 0u; i < NX_LIVE_MAX_SLOTS; i++) {
+		nx_live_slot_va[i] = 0;
+		nx_live_pa[i] = 0;
+	}
 	nx_live_slot_alloc_bytes = 0;
-	nx_live_pa[0] = 0;
-	nx_live_pa[1] = 0;
+	nx_live_slot_count = 0u;
+	memset(&nx_live_q, 0, sizeof(nx_live_q));
 	if (nx_live_pd_slot_alloc_bytes != 0) {
-		for (unsigned i = 0u; i < 2u; i++) {
+		for (unsigned i = 0u; i < NX_LIVE_MAX_SLOTS; i++) {
 			if (nx_live_pd_slot_va[i] != 0) {
 				kmem_free(kernel_map, nx_live_pd_slot_va[i], nx_live_pd_slot_alloc_bytes);
 			}
 		}
 	}
-	nx_live_pd_slot_va[0] = 0;
-	nx_live_pd_slot_va[1] = 0;
+	for (unsigned i = 0u; i < NX_LIVE_MAX_SLOTS; i++) {
+		nx_live_pd_slot_va[i] = 0;
+		nx_live_pd_pa[i] = 0;
+	}
 	nx_live_pd_slot_alloc_bytes = 0;
-	nx_live_pd_pa[0] = 0;
-	nx_live_pd_pa[1] = 0;
+	nx_live_pd_slot_count = 0u;
+	memset(&nx_live_pd_q, 0, sizeof(nx_live_pd_q));
 	__atomic_store_n(&nx_live_dma_held, 0u, __ATOMIC_RELEASE);
 	say("live: %s powered down (%s, session_frames=%llu, active=0 dma_held=0)\n",
 	    sp->name, reason != NULL ? reason : "stop", (unsigned long long)nx_live_session_frames);
@@ -8548,8 +8770,10 @@ nx_live_isp_arm_locked(const struct nx_live_sensor_spec *sp, uint64_t slot_pa, u
 	wr(s3_csid_va + S3_CSID_TOP_IRQ_CLEAR, 0xffffffffu);
 	wr(s3_csid_va + S3_CSID_IRQ_CMD, 1u);
 
+	nx_slot_q_init(&nx_live_q, nx_live_slot_count, nx_live_pa);
 	if (nx_live_pd_active && sp->pd_bytes != 0u) {
-		uint64_t pd_pa = nx_live_pd_pa[nx_live_pd_writing_slot];
+		nx_slot_q_init(&nx_live_pd_q, nx_live_pd_slot_count, nx_live_pd_pa);
+		uint64_t pd_pa = nx_live_pd_pa[0];
 		boolean_t istate = ml_set_interrupts_enabled(FALSE);
 		wr(s3_vfe_va + S3_VFE_BUS_WM0_IMAGE_ADDR, (uint32_t)(slot_pa >> 8));
 		wr(s3_vfe_va + S3_VFE_BUS_WM1_IMAGE_ADDR, (uint32_t)(pd_pa >> 8));
@@ -8587,7 +8811,7 @@ nx_live_soft_recover_locked(const struct nx_live_sensor_spec *sp, uint32_t reado
 	nx_live_pd_sof = 0u;
 	nx_live_pd_last_rearm_sof = 0u;
 	uint32_t fifo = 0u;
-	if (!nx_live_isp_arm_locked(sp, nx_live_pa[nx_live_writing_slot], &fifo)) {
+	if (!nx_live_isp_arm_locked(sp, nx_live_pa[0], &fifo)) {
 		return false;
 	}
 	if (!nx_live_sensor_stream(sp, &nx_live_bus, true)) {
@@ -8647,22 +8871,30 @@ nx_live_start_locked(void)
 	nx_live_slot_stride = (sp->frame_bytes + 4095u) & ~4095u;
 	vm_size_t slot_alloc = round_page((vm_size_t)nx_live_slot_stride);
 
-	/* 1) Borrow boot-reserved dual contiguous DMA slots (or allocate two independent slots). */
-	if (nx_live_pool_ready && slot_alloc <= nx_live_pool_slot_bytes) {
-		nx_live_slot_va[0] = nx_live_pool_va[0];
-		nx_live_slot_va[1] = nx_live_pool_va[1];
-		nx_live_pa[0] = nx_live_pool_pa[0];
-		nx_live_pa[1] = nx_live_pool_pa[1];
+	/* 1) Borrow boot-reserved 3-slot contiguous DMA pool (or allocate up to 3 independent slots, 2-slot fallback). */
+	for (unsigned i = 0u; i < NX_LIVE_MAX_SLOTS; i++) {
+		nx_live_slot_va[i] = 0;
+		nx_live_pa[i] = 0;
+	}
+	nx_live_slot_count = 0u;
+	if (nx_live_pool_ready && nx_live_pool_count >= 2u && slot_alloc <= nx_live_pool_slot_bytes) {
+		nx_live_slot_count = nx_live_pool_count;
 		nx_live_slot_alloc_bytes = 0;
-		bzero((void *)nx_live_slot_va[0], nx_live_slot_stride);
-		bzero((void *)nx_live_slot_va[1], nx_live_slot_stride);
+		for (unsigned i = 0u; i < nx_live_slot_count; i++) {
+			nx_live_slot_va[i] = nx_live_pool_va[i];
+			nx_live_pa[i] = nx_live_pool_pa[i];
+			bzero((void *)nx_live_slot_va[i], nx_live_slot_stride);
+		}
 	} else {
-		nx_live_slot_va[0] = 0;
-		nx_live_slot_va[1] = 0;
 		nx_live_slot_alloc_bytes = slot_alloc;
-		for (unsigned i = 0u; i < 2u; i++) {
+		for (unsigned i = 0u; i < NX_LIVE_MAX_SLOTS; i++) {
 			if (kmem_alloc_contig(kernel_map, &nx_live_slot_va[i], slot_alloc, PAGE_MASK, 0, 0,
 			    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+				if (i >= 2u) {
+					say("live: %s 3rd DMA slot alloc failed (%zu B); falling back to 2-slot ring\n",
+					    sp->name, (size_t)slot_alloc);
+					break;
+				}
 				say("live: %s kmem_alloc_contig slot%u(%zu B) FAILED\n",
 				    sp->name, i, (size_t)slot_alloc);
 				nx_live_err = 10u;
@@ -8670,26 +8902,26 @@ nx_live_start_locked(void)
 				goto fail;
 			}
 			nx_live_pa[i] = kvtophys(nx_live_slot_va[i]);
+			nx_live_slot_count = i + 1u;
 		}
 	}
 	__atomic_store_n(&nx_live_dma_held, 1u, __ATOMIC_RELEASE);
-	if (nx_live_pa[0] == 0 || nx_live_pa[1] == 0 ||
-	    (nx_live_pa[0] & 0xffULL) != 0 || (nx_live_pa[1] & 0xffULL) != 0 ||
-	    (nx_live_pa[0] >> 40) != 0 || (nx_live_pa[1] >> 40) != 0) {
-		say("live: %s invalid DMA PA pa0=%#llx pa1=%#llx\n",
-		    sp->name, (unsigned long long)nx_live_pa[0], (unsigned long long)nx_live_pa[1]);
-		nx_live_err = 11u;
-		goto fail;
+	for (unsigned i = 0u; i < nx_live_slot_count; i++) {
+		if (nx_live_pa[i] == 0 || (nx_live_pa[i] & 0xffULL) != 0 || (nx_live_pa[i] >> 40) != 0) {
+			say("live: %s invalid DMA PA slot%u=%#llx\n",
+			    sp->name, i, (unsigned long long)nx_live_pa[i]);
+			nx_live_err = 11u;
+			goto fail;
+		}
+		s3_cache_civac(nx_live_slot_va[i], nx_live_slot_stride);
 	}
-	s3_cache_civac(nx_live_slot_va[0], nx_live_slot_stride);
-	s3_cache_civac(nx_live_slot_va[1], nx_live_slot_stride);
 
-	/* 1b) Optional parallel RDI1 2PD DMA ping-pong ring (4096x768 RAW10 = 3.75 MiB x 2) */
+	/* 1b) Optional parallel RDI1 2PD 3-slot DMA ring (4096x768 RAW10 = 3.75 MiB x 3, 2-slot fallback) */
 	nx_live_pd_active = false;
 	nx_live_pd_frame_ready = false;
 	nx_live_pd_need_civac = false;
-	nx_live_pd_writing_slot = 0u;
 	nx_live_pd_ready_slot = 0u;
+	nx_live_pd_slot_count = 0u;
 	nx_live_pd_session_frames = 0u;
 	nx_live_pd_sof = 0u;
 	nx_live_pd_last_rearm_sof = 0u;
@@ -8698,30 +8930,32 @@ nx_live_start_locked(void)
 		nx_live_pd_slot_stride = (sp->pd_bytes + 4095u) & ~4095u;
 		vm_size_t pd_alloc = round_page((vm_size_t)nx_live_pd_slot_stride);
 		bool pd_ok = false;
-		if (nx_live_pd_pool_ready && pd_alloc <= nx_live_pd_pool_slot_bytes) {
-			nx_live_pd_slot_va[0] = nx_live_pd_pool_va[0];
-			nx_live_pd_slot_va[1] = nx_live_pd_pool_va[1];
-			nx_live_pd_pa[0] = nx_live_pd_pool_pa[0];
-			nx_live_pd_pa[1] = nx_live_pd_pool_pa[1];
+		for (unsigned i = 0u; i < NX_LIVE_MAX_SLOTS; i++) {
+			nx_live_pd_slot_va[i] = 0;
+			nx_live_pd_pa[i] = 0;
+		}
+		if (nx_live_pd_pool_ready && nx_live_pd_pool_count >= 2u && pd_alloc <= nx_live_pd_pool_slot_bytes) {
+			nx_live_pd_slot_count = nx_live_pd_pool_count;
 			nx_live_pd_slot_alloc_bytes = 0;
-			bzero((void *)nx_live_pd_slot_va[0], nx_live_pd_slot_stride);
-			bzero((void *)nx_live_pd_slot_va[1], nx_live_pd_slot_stride);
+			for (unsigned i = 0u; i < nx_live_pd_slot_count; i++) {
+				nx_live_pd_slot_va[i] = nx_live_pd_pool_va[i];
+				nx_live_pd_pa[i] = nx_live_pd_pool_pa[i];
+				bzero((void *)nx_live_pd_slot_va[i], nx_live_pd_slot_stride);
+			}
 			pd_ok = true;
 		} else {
-			nx_live_pd_slot_va[0] = 0;
-			nx_live_pd_slot_va[1] = 0;
 			nx_live_pd_slot_alloc_bytes = pd_alloc;
-			pd_ok = true;
-			for (unsigned i = 0u; i < 2u; i++) {
+			for (unsigned i = 0u; i < NX_LIVE_MAX_SLOTS; i++) {
 				if (kmem_alloc_contig(kernel_map, &nx_live_pd_slot_va[i], pd_alloc, PAGE_MASK, 0, 0,
 				    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
-					pd_ok = false;
 					break;
 				}
 				nx_live_pd_pa[i] = kvtophys(nx_live_pd_slot_va[i]);
+				nx_live_pd_slot_count = i + 1u;
 			}
+			pd_ok = (nx_live_pd_slot_count >= 2u);
 			if (!pd_ok) {
-				for (unsigned i = 0u; i < 2u; i++) {
+				for (unsigned i = 0u; i < NX_LIVE_MAX_SLOTS; i++) {
 					if (nx_live_pd_slot_va[i] != 0) {
 						kmem_free(kernel_map, nx_live_pd_slot_va[i], pd_alloc);
 						nx_live_pd_slot_va[i] = 0;
@@ -8729,13 +8963,22 @@ nx_live_start_locked(void)
 					}
 				}
 				nx_live_pd_slot_alloc_bytes = 0;
+				nx_live_pd_slot_count = 0u;
 			}
 		}
-		if (pd_ok && nx_live_pd_pa[0] != 0 && nx_live_pd_pa[1] != 0 &&
-		    (nx_live_pd_pa[0] & 0xffULL) == 0 && (nx_live_pd_pa[1] & 0xffULL) == 0 &&
-		    (nx_live_pd_pa[0] >> 40) == 0 && (nx_live_pd_pa[1] >> 40) == 0) {
-			s3_cache_civac(nx_live_pd_slot_va[0], nx_live_pd_slot_stride);
-			s3_cache_civac(nx_live_pd_slot_va[1], nx_live_pd_slot_stride);
+		if (pd_ok) {
+			for (unsigned i = 0u; i < nx_live_pd_slot_count; i++) {
+				if (nx_live_pd_pa[i] == 0 || (nx_live_pd_pa[i] & 0xffULL) != 0 ||
+				    (nx_live_pd_pa[i] >> 40) != 0) {
+					pd_ok = false;
+					break;
+				}
+			}
+		}
+		if (pd_ok) {
+			for (unsigned i = 0u; i < nx_live_pd_slot_count; i++) {
+				s3_cache_civac(nx_live_pd_slot_va[i], nx_live_pd_slot_stride);
+			}
 			nx_live_pd_active = true;
 		} else {
 			say("live: %s RDI1 2PD DMA unavailable; continuing RDI0-only\n", sp->name);
@@ -9106,15 +9349,16 @@ nx_live_start_locked(void)
 		goto fail;
 	}
 	nx_live_sensor_streaming = true;
-	nx_live_writing_slot = 0u;
 	nx_live_ready_slot = 0u;
 	nx_live_frame_ready = false;
 	nx_live_streaming = true;
 	nx_live_arm_watchdog_locked();
-	say("live: %s (sensor=%u) started (%ux%u bayer=%u phy=%u settle=%u vts=%u exp=%u gain=%#x af=%u pd=%u init_fifo=%u pa=%#llx/%#llx)\n",
+	say("live: %s (sensor=%u) started (%ux%u bayer=%u phy=%u settle=%u vts=%u exp=%u gain=%#x af=%u pd=%u init_fifo=%u slots=%u/%u pa=%#llx/%#llx/%#llx)\n",
 	    sp->name, sp->sensor, sp->width, sp->height, sp->bayer, sp->phy_idx, settle_cnt,
 	    init_vts, init_exp, init_gain, nx_live_vcm_ok ? 1u : 0u, nx_live_pd_active ? 1u : 0u, init_fifo,
-	    (unsigned long long)nx_live_pa[0], (unsigned long long)nx_live_pa[1]);
+	    nx_live_slot_count, nx_live_pd_active ? nx_live_pd_slot_count : 0u,
+	    (unsigned long long)nx_live_pa[0], (unsigned long long)nx_live_pa[1],
+	    (unsigned long long)nx_live_pa[2]);
 	return 0;
 
 fail:
@@ -9247,6 +9491,14 @@ nx_live_capture_one_locked(void)
 			(void)nx_live_vcm_apply_ois_mode_locked(req_ois0);
 		}
 	} else {
+		/* Any previous held frame is being replaced by this capture: release it & pre-arm WM0/WM1
+		 * BEFORE spending ~0.5-1.5ms on I2C so hardware always has a pending address for next SOF. */
+		nx_slot_q_release_held(&nx_live_q);
+		nx_live_prearm_rdi0_locked();
+		if (nx_live_pd_active) {
+			nx_live_prearm_pd_locked();
+		}
+
 		/* Apply queued AE, VCM focus, and DW9784 OIS mode updates inside VBI */
 		bool have_req = false, have_focus = false, have_ois = false;
 		uint32_t req_vts = 0u, req_exp = 0u, req_gain = 0u, req_focus = 0u;
@@ -9398,14 +9650,14 @@ nx_live_capture_one_locked(void)
 			}
 			wr(s3_csid_va + S3_CSID_IRQ_CMD, 1u);
 
-			uint32_t finished = nx_live_writing_slot;
-			uint32_t expect_addr = (uint32_t)(nx_live_pa[finished] >> 8);
-			uint32_t next = finished ^ 1u;
-
 			uint32_t sgfsr = (s3_smmu_va != 0) ? rd(s3_smmu_va + S3_SMMU_SGFSR) : 0u;
 			uint32_t synr1 = (s3_smmu_va != 0) ? rd(s3_smmu_va + S3_SMMU_SGFSYNR1) : 0u;
 			bool smmu_bad = (sgfsr != 0u && sgfsr != nx_live_pre_sgfsr &&
 			    (synr1 & 0x7fffu) == S3_CAM_IFE_SID);
+
+			struct nx_slot_done_res done_res;
+			nx_slot_q_on_buf_done(&nx_live_q, consumed, fifo, smmu_bad, &done_res);
+			uint32_t finished = done_res.ok ? (uint32_t)done_res.fin_slot : 0u;
 
 			nx_live_cap.buf_done = buf_irq;
 			nx_live_cap.top_irq = acc_top;
@@ -9418,20 +9670,21 @@ nx_live_capture_one_locked(void)
 			nx_live_cap.dma_address = nx_live_pa[finished];
 			nx_live_cap.flags = REDWOOD_CAM_CAPTURE_BUF_DONE;
 
-			if (consumed != expect_addr || smmu_bad || fifo != 0u) {
-				say("live: %s frame error (consumed=%#x exp=%#x fifo=%u sgfsr=%#x synr1=%#x)\n",
-				    sp->name, consumed, expect_addr, fifo, sgfsr, synr1);
-				nx_live_err = smmu_bad ? 31u : (fifo != 0u ? 34u : 32u);
+			if (!done_res.ok) {
+				say("live: %s frame error (consumed=%#x fifo=%u err=%u slots=%u pa0=%#x pa1=%#x pa2=%#x sgfsr=%#x synr1=%#x)\n",
+				    sp->name, consumed, fifo, done_res.err_code, nx_live_q.num_slots,
+				    nx_live_q.pa_hi[0], nx_live_q.pa_hi[1], nx_live_q.pa_hi[2], sgfsr, synr1);
+				nx_live_err = done_res.err_code;
 				err = EIO;
 				break;
 			}
 			nx_live_cap.flags |= REDWOOD_CAM_CAPTURE_ADDR_MATCH;
 
-			/* Arm next ping-pong slot exactly once: if SOF pops it immediately, FIFO_COUNT
-			 * legitimately reads 0 because WM0 already moved pa[next] into the active DMA
-			 * engine; pushing pa[next] a second time would corrupt the 1-deep ping-pong FIFO. */
-			nx_live_arm_slot(nx_live_pa[next]);
-			nx_live_writing_slot = next;
+			/* If next SOF already popped queued_slot (fifo==0), arm the disjoint 3rd slot immediately;
+			 * otherwise queued_slot is already waiting in WM0 FIFO (fifo==1) for 0-us SOF handoff. */
+			if (done_res.arm_slot >= 0) {
+				nx_live_arm_slot(nx_live_pa[done_res.arm_slot]);
+			}
 
 			vm_offset_t fin_va = nx_live_slot_va[finished];
 			s3_cache_civac(fin_va, sp->frame_bytes);
@@ -9447,6 +9700,7 @@ nx_live_capture_one_locked(void)
 				uint32_t buf_pd = buf_irq | rd(s3_csid_va + S3_CSID_BUF_DONE_IRQ_STATUS);
 				uint32_t r1_pd = rdi1_irq | rd(s3_csid_va + S3_CSID_RDI1_IRQ_STATUS);
 				nx_live_pd_service_locked(sp, buf_pd, r1_pd, nx_live_seq);
+				nx_live_prearm_pd_locked();
 			}
 			nx_live_cap.state = REDWOOD_CAM_CAPTURE_STREAMING;
 			nx_live_cap.error = 0u;
@@ -9472,16 +9726,21 @@ nx_live_capture_one_locked(void)
 			nx_live_frame_ready = true;
 			nx_live_arm_watchdog_locked();
 			if (nx_live_session_frames == 1u) {
-				say("live: %s first frame ready (seq=%llu %ux%u pa=%#llx consumed=%#x fifo=%u exp=%u gain=%#x vts=%u focus=%#x)\n",
+				say("live: %s first frame ready (seq=%llu %ux%u pa=%#llx consumed=%#x fifo=%u slots=%u exp=%u gain=%#x vts=%u focus=%#x)\n",
 				    sp->name, (unsigned long long)nx_live_seq, sp->width, sp->height,
-				    (unsigned long long)nx_live_pa[finished], consumed, fifo,
+				    (unsigned long long)nx_live_pa[finished], consumed, fifo, nx_live_q.num_slots,
 				    nx_live_hdr.exposure_lines, nx_live_hdr.gain, nx_live_hdr.frame_lines,
 				    nx_live_hdr.focus);
 			}
 			return;
 		}
-		if (nx_live_pd_active && ((buf_irq & S3_CSID_BUF_DONE_RDI1) != 0u || rdi1_irq != 0u)) {
-			nx_live_pd_service_locked(sp, buf_irq, rdi1_irq, prev_seq + 1u);
+		/* Pre-arm WM0/WM1 as soon as SOF pops the pending slot into active DMA (16.37 ms window!) */
+		nx_live_prearm_rdi0_locked();
+		if (nx_live_pd_active) {
+			if ((buf_irq & S3_CSID_BUF_DONE_RDI1) != 0u || rdi1_irq != 0u) {
+				nx_live_pd_service_locked(sp, buf_irq, rdi1_irq, prev_seq + 1u);
+			}
+			nx_live_prearm_pd_locked();
 		}
 		if (rdi_irq != 0u || rx_irq != 0u || top_irq != 0u) {
 			if (top_irq != 0u) {
@@ -9509,11 +9768,10 @@ nx_live_capture_one_locked(void)
 				}
 			}
 
-			if (rearm_cnt < 4u && sof >= 1u && (sof - last_rearm_sof) >= 2u &&
+			/* Only intervene if >= 3 consecutive SOFs pass without BUF_DONE (genuinely stuck RUP
+			 * latch): NEVER double-push active_slot when fifo >= 1; strobe RUP|AUP only. */
+			if (rearm_cnt < 4u && sof >= 2u && (sof - last_rearm_sof) >= 3u &&
 			    (rdi_irq & S3_CSID_RDI0_IRQ_EOF) != 0u) {
-				/* Wait up to min(3 ms, VBI/2) for AXI writeback drain without ever crossing
-				 * the next frame's SOF (at 60fps mode 2 VBI is only 298 us: crossing SOF pops
-				 * our FIFO entry into active DMA so re-arming would double-push -> fifo=1 EIO). */
 				bool buf_done_late = false;
 				bool sof_crossed = false;
 				unsigned wait_steps = eof_wait_us / eof_step_us;
@@ -9538,12 +9796,12 @@ nx_live_capture_one_locked(void)
 					continue;
 				}
 				if (fifo_now == 0u) {
-					nx_live_arm_slot(nx_live_pa[nx_live_writing_slot]);
+					nx_live_prearm_rdi0_locked();
 					last_rearm_sof = sof;
 					rearm_cnt++;
 					nx_live_rearms++;
 					if (nx_live_rearms <= 5u || (nx_live_rearms % 50u) == 0u) {
-						say("live: %s VBI in-place RUP|AUP re-arm #%u (seq=%llu sof=%u fifo=0)\n",
+						say("live: %s VBI pre-arm recovery #%u (seq=%llu sof=%u fifo=0)\n",
 						    sp->name, nx_live_rearms, (unsigned long long)prev_seq, sof);
 					}
 				} else {
@@ -9557,7 +9815,7 @@ nx_live_capture_one_locked(void)
 						    sp->name, nx_live_rearms, (unsigned long long)prev_seq, sof, fifo_now);
 					}
 				}
-			} else if (rearm_cnt < 4u && (sof - last_rearm_sof) >= 2u) {
+			} else if (rearm_cnt < 4u && (sof - last_rearm_sof) >= 3u) {
 				us(readout_us);
 				uint32_t buf_now = rd(s3_csid_va + S3_CSID_BUF_DONE_IRQ_STATUS);
 				if ((buf_now & S3_CSID_BUF_DONE_RDI0) != 0u ||
@@ -9566,7 +9824,7 @@ nx_live_capture_one_locked(void)
 				}
 				uint32_t fifo_now = rd(s3_vfe_va + S3_VFE_BUS_WM0_FIFO_COUNT);
 				if (fifo_now == 0u) {
-					nx_live_arm_slot(nx_live_pa[nx_live_writing_slot]);
+					nx_live_prearm_rdi0_locked();
 				} else {
 					wr(s3_csid_va + S3_CSID_LITE_RUP_AUP_CMD,
 					    S3_CSID_LITE_RUP_RDI0 | S3_CSID_LITE_AUP_RDI0);
@@ -9575,7 +9833,7 @@ nx_live_capture_one_locked(void)
 				rearm_cnt++;
 				nx_live_rearms++;
 				if (nx_live_rearms <= 5u || (nx_live_rearms % 50u) == 0u) {
-					say("live: %s SOF-fallback RUP|AUP re-arm #%u (seq=%llu sof=%u fifo=%u)\n",
+					say("live: %s SOF-fallback RUP|AUP recovery #%u (seq=%llu sof=%u fifo=%u)\n",
 					    sp->name, nx_live_rearms, (unsigned long long)prev_seq, sof, fifo_now);
 				}
 			}
@@ -9736,7 +9994,8 @@ nx_live_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fflag, 
 		req->rdi0_sequence = nx_live_pd_rdi0_seq;
 		if (ubuf != 0ULL) {
 			if (!nx_live_pd_active || !nx_live_pd_frame_ready || sp->pd_bytes == 0u ||
-			    nx_live_pd_ready_slot >= 2u || nx_live_pd_slot_va[nx_live_pd_ready_slot] == 0) {
+			    nx_live_pd_ready_slot >= nx_live_pd_slot_count ||
+			    nx_live_pd_slot_va[nx_live_pd_ready_slot] == 0) {
 				err = EAGAIN;
 			} else if (cap_bytes < sp->pd_bytes) {
 				err = EINVAL;
@@ -9749,6 +10008,8 @@ nx_live_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fflag, 
 				err = copyout((const void *)pd_va, (user_addr_t)ubuf, (size_t)sp->pd_bytes);
 				if (err == 0) {
 					req->copied_bytes = sp->pd_bytes;
+					nx_slot_q_release_held(&nx_live_pd_q);
+					nx_live_prearm_pd_locked();
 				}
 			}
 		}
@@ -9802,8 +10063,9 @@ nx_live_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 			return err;
 		}
 	}
-	if (nx_live_ready_slot >= 2u || nx_live_slot_va[nx_live_ready_slot] == 0) {
+	if (nx_live_ready_slot >= nx_live_slot_count || nx_live_slot_va[nx_live_ready_slot] == 0) {
 		nx_live_frame_ready = false;
+		nx_slot_q_release_held(&nx_live_q);
 		lck_mtx_unlock(&nx_live_lock);
 		return EIO;
 	}
@@ -9815,7 +10077,14 @@ nx_live_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		err = uiomove((caddr_t)src, (int)sp->frame_bytes, uio);
 	}
 	nx_live_frame_ready = false;
+	nx_slot_q_release_held(&nx_live_q);
 	if (nx_live_streaming) {
+		/* SOF typically popped queued_slot during civac+uiomove (~3.5ms); pre-arm the next
+		 * disjoint slot right now so HW has 12+ ms margin before the next 298 us VBI! */
+		nx_live_prearm_rdi0_locked();
+		if (nx_live_pd_active) {
+			nx_live_prearm_pd_locked();
+		}
 		nx_live_arm_watchdog_locked();
 	}
 	lck_mtx_unlock(&nx_live_lock);
@@ -9965,73 +10234,84 @@ nx_live_register(void)
 		return;
 	}
 	nx_live_mode = 1u;
-	/* Pre-reserve 2 independent contiguous DMA frame slots (fits 4096x3072 RAW10 = 15.00 MiB each)
-	 * while early boot RAM is unfragmented; zero camera hardware/MMIO touched (active=0 dma_held=0). */
+	/* Pre-reserve 3 independent contiguous DMA frame slots (fits 4096x3072 RAW10 = 15.00 MiB each,
+	 * graceful fallback to 2 slots) while early boot RAM is unfragmented (0 bytes from lowdma);
+	 * zero camera hardware/MMIO touched (active=0 dma_held=0). */
 	uint32_t max_fb = nx_spec_wide_12mp.frame_bytes;
 	if (nx_spec_ultra_12mp.frame_bytes > max_fb) {
 		max_fb = nx_spec_ultra_12mp.frame_bytes;
 	}
 	vm_size_t pool_sz = round_page((vm_size_t)((max_fb + 4095u) & ~4095u));
-	bool pool_ok = true;
-	for (unsigned i = 0u; i < 2u; i++) {
+	uint32_t pool_got = 0u;
+	for (unsigned i = 0u; i < NX_LIVE_MAX_SLOTS; i++) {
 		if (kmem_alloc_contig(kernel_map, &nx_live_pool_va[i], pool_sz, PAGE_MASK, 0, 0,
 		    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
-			pool_ok = false;
 			break;
 		}
 		nx_live_pool_pa[i] = kvtophys(nx_live_pool_va[i]);
 		if (nx_live_pool_pa[i] == 0 || (nx_live_pool_pa[i] & 0xffULL) != 0 ||
 		    (nx_live_pool_pa[i] >> 40) != 0) {
-			pool_ok = false;
+			kmem_free(kernel_map, nx_live_pool_va[i], pool_sz);
+			nx_live_pool_va[i] = 0;
+			nx_live_pool_pa[i] = 0;
 			break;
 		}
+		pool_got = i + 1u;
 	}
-	if (pool_ok) {
+	if (pool_got >= 2u) {
 		nx_live_pool_slot_bytes = pool_sz;
+		nx_live_pool_count = pool_got;
 		nx_live_pool_ready = true;
-		say("live: reserved dual contiguous DMA pool (2x%zu KiB, pa0=%#llx pa1=%#llx, active=0 dma_held=0)\n",
-		    (size_t)(pool_sz >> 10), (unsigned long long)nx_live_pool_pa[0],
-		    (unsigned long long)nx_live_pool_pa[1]);
+		say("live: reserved %u-slot contiguous DMA pool (%ux%zu KiB, pa0=%#llx pa1=%#llx pa2=%#llx, active=0 dma_held=0)\n",
+		    pool_got, pool_got, (size_t)(pool_sz >> 10),
+		    (unsigned long long)nx_live_pool_pa[0], (unsigned long long)nx_live_pool_pa[1],
+		    (unsigned long long)nx_live_pool_pa[2]);
 	} else {
-		for (unsigned i = 0u; i < 2u; i++) {
+		for (unsigned i = 0u; i < NX_LIVE_MAX_SLOTS; i++) {
 			if (nx_live_pool_va[i] != 0) {
 				kmem_free(kernel_map, nx_live_pool_va[i], pool_sz);
 				nx_live_pool_va[i] = 0;
 				nx_live_pool_pa[i] = 0;
 			}
 		}
+		nx_live_pool_count = 0u;
 		say("live: boot DMA pool reserve skipped (will allocate per-stream)\n");
 	}
 	if (nx_live_pdaf_enable != 0u && nx_spec_wide_12mp.pd_bytes != 0u) {
 		vm_size_t pd_pool_sz = round_page((vm_size_t)((nx_spec_wide_12mp.pd_bytes + 4095u) & ~4095u));
-		bool pd_pool_ok = true;
-		for (unsigned i = 0u; i < 2u; i++) {
+		uint32_t pd_pool_got = 0u;
+		for (unsigned i = 0u; i < NX_LIVE_MAX_SLOTS; i++) {
 			if (kmem_alloc_contig(kernel_map, &nx_live_pd_pool_va[i], pd_pool_sz, PAGE_MASK, 0, 0,
 			    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
-				pd_pool_ok = false;
 				break;
 			}
 			nx_live_pd_pool_pa[i] = kvtophys(nx_live_pd_pool_va[i]);
 			if (nx_live_pd_pool_pa[i] == 0 || (nx_live_pd_pool_pa[i] & 0xffULL) != 0 ||
 			    (nx_live_pd_pool_pa[i] >> 40) != 0) {
-				pd_pool_ok = false;
+				kmem_free(kernel_map, nx_live_pd_pool_va[i], pd_pool_sz);
+				nx_live_pd_pool_va[i] = 0;
+				nx_live_pd_pool_pa[i] = 0;
 				break;
 			}
+			pd_pool_got = i + 1u;
 		}
-		if (pd_pool_ok) {
+		if (pd_pool_got >= 2u) {
 			nx_live_pd_pool_slot_bytes = pd_pool_sz;
+			nx_live_pd_pool_count = pd_pool_got;
 			nx_live_pd_pool_ready = true;
-			say("live: reserved dual RDI1 2PD DMA pool (2x%zu KiB, pa0=%#llx pa1=%#llx)\n",
-			    (size_t)(pd_pool_sz >> 10), (unsigned long long)nx_live_pd_pool_pa[0],
-			    (unsigned long long)nx_live_pd_pool_pa[1]);
+			say("live: reserved %u-slot RDI1 2PD DMA pool (%ux%zu KiB, pa0=%#llx pa1=%#llx pa2=%#llx)\n",
+			    pd_pool_got, pd_pool_got, (size_t)(pd_pool_sz >> 10),
+			    (unsigned long long)nx_live_pd_pool_pa[0], (unsigned long long)nx_live_pd_pool_pa[1],
+			    (unsigned long long)nx_live_pd_pool_pa[2]);
 		} else {
-			for (unsigned i = 0u; i < 2u; i++) {
+			for (unsigned i = 0u; i < NX_LIVE_MAX_SLOTS; i++) {
 				if (nx_live_pd_pool_va[i] != 0) {
 					kmem_free(kernel_map, nx_live_pd_pool_va[i], pd_pool_sz);
 					nx_live_pd_pool_va[i] = 0;
 					nx_live_pd_pool_pa[i] = 0;
 				}
 			}
+			nx_live_pd_pool_count = 0u;
 			say("live: boot RDI1 2PD DMA pool reserve skipped (will allocate per-stream)\n");
 		}
 	}
