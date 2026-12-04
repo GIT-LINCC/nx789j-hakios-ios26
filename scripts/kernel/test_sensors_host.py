@@ -1895,11 +1895,11 @@ def run_t117_static_patch_and_xnu_gates() -> None:
     # 3. Verify sensors-hook-t111.patch & sensors-stage2-t112.patch still apply with --fuzz=0
     #    and run real XNU-12377 arm64e clang-24 -Werror shadow compilation in WSL when available.
     wsl_code = f"""
-import json, re, shutil, subprocess, sys, tempfile
+import json, os, re, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
 REPO = Path({win_to_wsl(REPO_ROOT)!r})
-BASE = Path("/root/hakios-nx789j")
+BASE = Path(os.environ.get("HAKIOS_XNU_BASE", "/root/hakios-nx789j"))
 OBJ  = BASE / "xnu-12377/BUILD/obj/DEVELOPMENT_ARM64_BCM2837"
 SNS_JSON = OBJ / "bsd/DEVELOPMENT/redwood_sensors.o.json"
 BL_JSON  = OBJ / "iokit/DEVELOPMENT/MiniAppleARMBacklight.cpo.json"
@@ -1918,11 +1918,45 @@ with tempfile.TemporaryDirectory(prefix="nx789j_t117_als_bl_") as td:
     shutil.copy2(REPO / "patches/xnu-12377/added/bsd/dev/redwood_sensors.h", tdp / "bsd/dev/redwood_sensors.h")
     shutil.copy2(REPO / "patches/xnu-12377/added/bsd/dev/redwood_sensors.c", tdp / "bsd/dev/redwood_sensors.c")
 
-    for pname in ("sensors-hook-t111.patch", "sensors-stage2-t112.patch"):
-        pfile = REPO / "patches/xnu-12377" / pname
-        r = subprocess.run(["patch", "-p1", "--fuzz=0", "--batch", "-i", str(pfile)], cwd=tdp, capture_output=True, text=True)
-        assert r.returncode == 0, f"{{pname}} --fuzz=0 failed:\\n{{r.stdout}}\\n{{r.stderr}}"
-    print("PASS gate_patch_fuzz0 (sensors-hook-t111.patch + sensors-stage2-t112.patch)")
+    adsp_txt = (tdp / "bsd/dev/redwood_adsp.c").read_text(encoding="utf-8")
+    if "redwood_sensors_adsp_up" in adsp_txt:
+        for sym in (
+            "CHANNEL_FASTRPC",
+            "fastrpcglink-apps-dsp",
+            "redwood_adsp_fastrpc_is_open",
+            "redwood_adsp_fastrpc_send",
+            "redwood_adsp_fastrpc_set_rx",
+            "redwood_sensors_adsp_up",
+            "redwood_sensors_adsp_down",
+            "redwood_sensors_quiesce",
+            "redwood_sensors_service_event",
+        ):
+            assert sym in adsp_txt, f"Missing inlined sensors hook {{sym}} in redwood_adsp.c"
+        # Extract & apply MiniAppleARMBacklight.cpp hunk with --fuzz=0
+        lines = (REPO / "patches/xnu-12377/sensors-hook-t111.patch").read_text(encoding="utf-8").splitlines(keepends=True)
+        out_h, cur_h, cur_f = [], [], None
+        for ln in lines:
+            if ln.startswith("diff --git ") or (ln.startswith("--- ") and not (cur_h and cur_h[0].startswith("diff --git "))):
+                if cur_h and cur_f == "iokit/Kernel/MiniAppleARMBacklight.cpp":
+                    out_h.extend(cur_h)
+                cur_h, cur_f = [ln], None
+            else:
+                cur_h.append(ln)
+                if ln.startswith("+++ b/"):
+                    cur_f = ln[6:].strip().split("\\t", 1)[0]
+        if cur_h and cur_f == "iokit/Kernel/MiniAppleARMBacklight.cpp":
+            out_h.extend(cur_h)
+        bl_patch = tdp / "sensors_bl.patch"
+        bl_patch.write_text("".join(out_h), encoding="utf-8")
+        r = subprocess.run(["patch", "-p1", "--fuzz=0", "--batch", "-i", str(bl_patch)], cwd=tdp, capture_output=True, text=True)
+        assert r.returncode == 0, f"sensors-hook-t111.patch (MiniAppleARMBacklight.cpp) --fuzz=0 failed:\\n{{r.stdout}}\\n{{r.stderr}}"
+        print("PASS gate_patch_fuzz0 (redwood_adsp.c 9/9 inlined hooks + MiniAppleARMBacklight.cpp --fuzz=0)")
+    else:
+        for pname in ("sensors-hook-t111.patch", "sensors-stage2-t112.patch"):
+            pfile = REPO / "patches/xnu-12377" / pname
+            r = subprocess.run(["patch", "-p1", "--fuzz=0", "--batch", "-i", str(pfile)], cwd=tdp, capture_output=True, text=True)
+            assert r.returncode == 0, f"{{pname}} --fuzz=0 failed:\\n{{r.stdout}}\\n{{r.stderr}}"
+        print("PASS gate_patch_fuzz0 (sensors-hook-t111.patch + sensors-stage2-t112.patch)")
 
     if not (SNS_JSON.is_file() and BL_JSON.is_file() and MACH_K.is_file()):
         print("SKIP gate_xnu_shadow_compile (XNU BUILD/obj not present in this environment)")
@@ -1965,9 +1999,9 @@ with tempfile.TemporaryDirectory(prefix="nx789j_t117_als_bl_") as td:
     sns_o = tdp / "redwood_sensors.o"
     bl_o  = tdp / "MiniAppleARMBacklight.o"
     compile_from_json(SNS_JSON, tdp / "bsd/dev/redwood_sensors.c", sns_o,
-                      ["-I/root/hakios-nx789j/xnu-12377/bsd/dev", "-Wall", "-Wextra", "-Wformat=2", "-Werror", "-Wframe-larger-than=2048"], tdp / "bsd/dev")
+                      [f"-I{{BASE}}/xnu-12377/bsd/dev", "-Wall", "-Wextra", "-Wformat=2", "-Werror", "-Wframe-larger-than=2048"], tdp / "bsd/dev")
     compile_from_json(BL_JSON, tdp / "iokit/Kernel/MiniAppleARMBacklight.cpp", bl_o,
-                      ["-I/root/hakios-nx789j/xnu-12377/iokit/Kernel", "-Wall", "-Wextra", "-Werror",
+                      [f"-I{{BASE}}/xnu-12377/iokit/Kernel", "-Wall", "-Wextra", "-Werror",
                        "-Wno-reorder-init-list", "-Wno-missing-designated-field-initializers"], tdp / "iokit/Kernel")
 
     # Verify symbol closure across redwood_sensors.o + MiniAppleARMBacklight.o + mach.development.bcm2837

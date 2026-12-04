@@ -61,6 +61,33 @@ fill_nv12_pattern(uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride,
 	}
 }
 
+static void
+fill_p010_pattern(uint16_t *y, size_t y_stride_bytes, uint16_t *uv, size_t uv_stride_bytes,
+    uint32_t w, uint32_t h, uint32_t frame_idx)
+{
+	size_t y_stride = y_stride_bytes / sizeof(uint16_t);
+	size_t uv_stride = uv_stride_bytes / sizeof(uint16_t);
+	for (uint32_t r = 0; r < h; r++) {
+		uint16_t *row = y + (size_t)r * y_stride;
+		uint32_t base = 64u + ((r * 2u + frame_idx * 19u) % 840u);
+		for (uint32_t c = 0; c < w; c++) {
+			uint32_t y10 = 64u + (((c >> 1) + base) % 876u);
+			row[c] = (uint16_t)(y10 << 6);
+		}
+	}
+	for (uint32_t r = 0; r < h / 2u; r++) {
+		uint16_t *row = uv + (size_t)r * uv_stride;
+		uint32_t cb10 = 256u + ((r * 3u + frame_idx * 11u) % 512u);
+		uint32_t cr10 = 768u - ((r * 5u + frame_idx * 13u) % 512u);
+		uint16_t cb16 = (uint16_t)(cb10 << 6);
+		uint16_t cr16 = (uint16_t)(cr10 << 6);
+		for (uint32_t c = 0; c < w; c += 2u) {
+			row[c] = cb16;
+			row[c + 1u] = cr16;
+		}
+	}
+}
+
 static bool
 annexb_has_start_code(const uint8_t *buf, uint32_t len)
 {
@@ -181,6 +208,126 @@ run_ioctl_case(int fd, const char *label, uint32_t codec, uint32_t w, uint32_t h
 		fail = 1;
 	}
 	printf("%s [%s]: sid=%u open=%.1fms frames=%u/%u kf=%u bytes=%llu bad_sc=%u "
+	    "hw_avg=%.2fms hw_max=%.2fms eff_fps=%.1f\n",
+	    fail ? "FAIL" : "PASS", label, sp.session_id,
+	    (double)open_us / 1000.0, emitted, nframes, keyframes,
+	    (unsigned long long)total_bytes, bad_sc, avg_ms, max_ms, fps_eff);
+	return fail;
+}
+
+static int
+run_ioctl_case_p010(int fd, const char *label, uint32_t w, uint32_t h,
+    uint32_t fps, uint32_t bitrate, uint32_t nframes, uint32_t color_space)
+{
+	struct iris_session_params sp;
+	memset(&sp, 0, sizeof(sp));
+	sp.codec_type = IRIS_CODEC_HEVC;
+	sp.width = w;
+	sp.height = h;
+	sp.domain = IRIS_DOMAIN_ENCODER;
+	sp.fps = fps;
+	sp.bitrate_bps = bitrate;
+	sp.gop_frames = fps;
+	sp.profile = IRIS_HEVC_PROFILE_MAIN10;
+	sp.rc_mode = IRIS_RC_MODE_VBR;
+	sp.color_full_range = IRIS_COLOR_PACK(0u, color_space, 1u);
+
+	uint64_t t0 = now_us();
+	if (ioctl(fd, IRIS_IOC_OPEN_SESSION, &sp) != 0) {
+		printf("FAIL [%s]: OPEN_SESSION(P010 Main10) errno=%d\n", label, errno);
+		return 1;
+	}
+	uint64_t open_us = now_us() - t0;
+
+	size_t y_stride = ((size_t)w * 2u + 255u) & ~255u;
+	size_t uv_stride = y_stride;
+	uint16_t *y_buf = (uint16_t *)malloc(y_stride * h);
+	uint16_t *uv_buf = (uint16_t *)malloc(uv_stride * (h / 2u));
+	uint32_t out_cap = 3u * 1024u * 1024u;
+	uint8_t *out_buf = (uint8_t *)malloc(out_cap);
+	if (!y_buf || !uv_buf || !out_buf) {
+		printf("FAIL [%s]: OOM\n", label);
+		free(y_buf); free(uv_buf); free(out_buf);
+		ioctl(fd, IRIS_IOC_CLOSE_SESSION, &sp.session_id);
+		return 1;
+	}
+
+	uint32_t emitted = 0, keyframes = 0, bad_sc = 0;
+	uint64_t total_bytes = 0, total_hw_us = 0, max_hw_us = 0;
+	uint64_t t_enc0 = now_us();
+	int fail = 0;
+
+	for (uint32_t i = 0; i < nframes; i++) {
+		fill_p010_pattern(y_buf, y_stride, uv_buf, uv_stride, w, h, i);
+		struct iris_encode_frame ef;
+		memset(&ef, 0, sizeof(ef));
+		ef.session_id = sp.session_id;
+		ef.flags = (i == 0) ? IRIS_ENC_FLAG_FORCE_KEYFRAME : 0u;
+		ef.in_user_y = (uint64_t)(uintptr_t)y_buf;
+		ef.in_user_uv = (uint64_t)(uintptr_t)uv_buf;
+		ef.in_y_stride = (uint32_t)y_stride;
+		ef.in_uv_stride = (uint32_t)uv_stride;
+		ef.in_tag = (uint64_t)(i + 1u);
+		ef.out_user_addr = (uint64_t)(uintptr_t)out_buf;
+		ef.out_capacity = out_cap;
+
+		if (ioctl(fd, IRIS_IOC_ENCODE_FRAME, &ef) != 0) {
+			printf("FAIL [%s]: ENCODE_FRAME(P010) #%u errno=%d\n", label, i, errno);
+			fail = 1;
+			break;
+		}
+		if ((ef.flags & IRIS_ENC_OUT_ENCODED) != 0 && ef.out_len > 0) {
+			emitted++;
+			total_bytes += ef.out_len;
+			total_hw_us += ef.encode_us;
+			if (ef.encode_us > max_hw_us) max_hw_us = ef.encode_us;
+			if ((ef.flags & IRIS_ENC_OUT_KEYFRAME) != 0) keyframes++;
+			if (!annexb_has_start_code(out_buf, ef.out_len)) bad_sc++;
+		}
+	}
+
+	if (!fail) {
+		for (uint32_t d = 0; d < 16u; d++) {
+			struct iris_encode_frame ef;
+			memset(&ef, 0, sizeof(ef));
+			ef.session_id = sp.session_id;
+			ef.flags = IRIS_ENC_FLAG_DRAIN;
+			ef.out_user_addr = (uint64_t)(uintptr_t)out_buf;
+			ef.out_capacity = out_cap;
+			if (ioctl(fd, IRIS_IOC_ENCODE_FRAME, &ef) != 0) {
+				printf("FAIL [%s]: DRAIN(P010) #%u errno=%d\n", label, d, errno);
+				fail = 1;
+				break;
+			}
+			if ((ef.flags & IRIS_ENC_OUT_ENCODED) != 0 && ef.out_len > 0) {
+				emitted++;
+				total_bytes += ef.out_len;
+				total_hw_us += ef.encode_us;
+				if (ef.encode_us > max_hw_us) max_hw_us = ef.encode_us;
+				if ((ef.flags & IRIS_ENC_OUT_KEYFRAME) != 0) keyframes++;
+				if (!annexb_has_start_code(out_buf, ef.out_len)) bad_sc++;
+			}
+			if ((ef.flags & IRIS_ENC_OUT_EOS) != 0) {
+				break;
+			}
+		}
+	}
+	uint64_t wall_us = now_us() - t_enc0;
+
+	uint32_t sid = sp.session_id;
+	if (ioctl(fd, IRIS_IOC_CLOSE_SESSION, &sid) != 0) {
+		printf("FAIL [%s]: CLOSE_SESSION errno=%d\n", label, errno);
+		fail = 1;
+	}
+	free(y_buf); free(uv_buf); free(out_buf);
+
+	double avg_ms = emitted > 0 ? (double)total_hw_us / emitted / 1000.0 : 0.0;
+	double max_ms = (double)max_hw_us / 1000.0;
+	double fps_eff = wall_us > 0 ? (double)emitted * 1e6 / (double)wall_us : 0.0;
+	if (emitted < nframes || keyframes == 0 || bad_sc > 0) {
+		fail = 1;
+	}
+	printf("%s [%s]: sid=%u P010/Main10 open=%.1fms frames=%u/%u kf=%u bytes=%llu bad_sc=%u "
 	    "hw_avg=%.2fms hw_max=%.2fms eff_fps=%.1f\n",
 	    fail ? "FAIL" : "PASS", label, sp.session_id,
 	    (double)open_us / 1000.0, emitted, nframes, keyframes,
@@ -325,6 +472,106 @@ run_vt_case(const char *label, CMVideoCodecType codec, int32_t w, int32_t h,
 
 	int fail = (st != noErr || cb.errors > 0 || cb.frames < nframes || cb.keyframes == 0 || !cb.fmt_ok || !hw_flag);
 	printf("%s [VT %s]: hw=%d eid=%s frames=%u/%u kf=%u bytes=%llu fmt=%d err=%u(st=%d) total=%.1fms drain=%.1fms fps=%.1f\n",
+	    fail ? "FAIL" : "PASS", label, hw_flag ? 1 : 0, eid_buf, cb.frames, nframes, cb.keyframes,
+	    (unsigned long long)cb.total_bytes, cb.fmt_ok ? 1 : 0, cb.errors, (int)cb.first_err,
+	    (double)total_us / 1000.0, (double)drain_us / 1000.0,
+	    total_us > 0 ? (double)cb.frames * 1e6 / (double)total_us : 0.0);
+	return fail;
+}
+
+static int
+run_vt_p010_case(const char *label, int32_t w, int32_t h, int32_t fps, int32_t bitrate,
+    uint32_t nframes, bool use_pq)
+{
+	struct vt_cb_state cb = { 0 };
+	VTCompressionSessionRef sess = NULL;
+
+	OSStatus st = VTCompressionSessionCreate(kCFAllocatorDefault, w, h, kCMVideoCodecType_HEVC,
+	    NULL, NULL, kCFAllocatorDefault, vt_output_cb, &cb, &sess);
+	if (st != noErr || sess == NULL) {
+		printf("FAIL [VT %s]: Create failed (%d)\n", label, (int)st);
+		return 1;
+	}
+
+	CFBooleanRef using_hw = NULL;
+	(void)VTSessionCopyProperty(sess, CFSTR("UsingHardwareAcceleratedVideoEncoder"),
+	    kCFAllocatorDefault, &using_hw);
+	bool hw_flag = (using_hw != NULL && CFGetTypeID(using_hw) == CFBooleanGetTypeID() &&
+	    CFBooleanGetValue(using_hw));
+	if (using_hw) CFRelease(using_hw);
+
+	CFStringRef cf_eid = NULL;
+	char eid_buf[96] = "<none>";
+	(void)VTSessionCopyProperty(sess, CFSTR("EncoderID"), kCFAllocatorDefault, &cf_eid);
+	if (cf_eid != NULL && CFGetTypeID(cf_eid) == CFStringGetTypeID()) {
+		(void)CFStringGetCString(cf_eid, eid_buf, sizeof(eid_buf), kCFStringEncodingUTF8);
+	}
+	if (cf_eid) CFRelease(cf_eid);
+	if (!hw_flag && strstr(eid_buf, "iris") != NULL) {
+		hw_flag = true;
+	}
+
+	CFNumberRef cf_br = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &bitrate);
+	CFNumberRef cf_fps = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &fps);
+	(void)VTSessionSetProperty(sess, kVTCompressionPropertyKey_ProfileLevel, CFSTR("HEVC_Main10_AutoLevel"));
+	(void)VTSessionSetProperty(sess, kVTCompressionPropertyKey_ColorPrimaries, CFSTR("ITU_R_2020"));
+	(void)VTSessionSetProperty(sess, kVTCompressionPropertyKey_YCbCrMatrix, CFSTR("ITU_R_2020"));
+	(void)VTSessionSetProperty(sess, kVTCompressionPropertyKey_TransferFunction,
+	    use_pq ? CFSTR("SMPTE_ST_2084_PQ") : CFSTR("ITU_R_2100_HLG"));
+	(void)VTSessionSetProperty(sess, kVTCompressionPropertyKey_AverageBitRate, cf_br);
+	(void)VTSessionSetProperty(sess, kVTCompressionPropertyKey_ExpectedFrameRate, cf_fps);
+	(void)VTSessionSetProperty(sess, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
+	(void)VTSessionSetProperty(sess, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
+	CFRelease(cf_br);
+	CFRelease(cf_fps);
+
+	st = VTCompressionSessionPrepareToEncodeFrames(sess);
+	if (st != noErr) {
+		printf("FAIL [VT %s]: Prepare(Main10) failed (%d)\n", label, (int)st);
+		VTCompressionSessionInvalidate(sess);
+		CFRelease(sess);
+		return 1;
+	}
+
+	CVPixelBufferRef pb = NULL;
+	CVReturn cvr = CVPixelBufferCreate(kCFAllocatorDefault, (size_t)w, (size_t)h,
+	    0x78343230u /* 'x420' P010 */, NULL, &pb);
+	if (cvr != kCVReturnSuccess || pb == NULL) {
+		printf("FAIL [VT %s]: CVPixelBufferCreate(x420) failed (%d)\n", label, (int)cvr);
+		VTCompressionSessionInvalidate(sess);
+		CFRelease(sess);
+		return 1;
+	}
+
+	uint64_t t0 = now_us();
+	for (uint32_t i = 0; i < nframes; i++) {
+		CVPixelBufferLockBaseAddress(pb, 0);
+		fill_p010_pattern(
+		    (uint16_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 0), CVPixelBufferGetBytesPerRowOfPlane(pb, 0),
+		    (uint16_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 1), CVPixelBufferGetBytesPerRowOfPlane(pb, 1),
+		    (uint32_t)w, (uint32_t)h, i);
+		CVPixelBufferUnlockBaseAddress(pb, 0);
+
+		CMTime pts = CMTimeMake((int64_t)i, fps);
+		CMTime dur = CMTimeMake(1, fps);
+		st = VTCompressionSessionEncodeFrame(sess, pb, pts, dur, NULL, NULL, NULL);
+		if (st != noErr) {
+			printf("FAIL [VT %s]: EncodeFrame(P010) #%u failed (%d)\n", label, i, (int)st);
+			cb.errors++;
+			break;
+		}
+	}
+	uint64_t t_drain0 = now_us();
+	st = VTCompressionSessionCompleteFrames(sess, kCMTimeInvalid);
+	uint64_t drain_us = now_us() - t_drain0;
+	uint64_t total_us = now_us() - t0;
+
+	CVPixelBufferRelease(pb);
+	VTCompressionSessionInvalidate(sess);
+	CFRelease(sess);
+
+	int fail = (st != noErr || cb.errors > 0 || cb.frames < nframes || cb.keyframes == 0 || !cb.fmt_ok || !hw_flag);
+	printf("%s [VT %s]: hw=%d eid=%s P010/Main10 frames=%u/%u kf=%u bytes=%llu fmt=%d err=%u(st=%d) total=%.1fms drain=%.1fms fps=%.1f\n",
 	    fail ? "FAIL" : "PASS", label, hw_flag ? 1 : 0, eid_buf, cb.frames, nframes, cb.keyframes,
 	    (unsigned long long)cb.total_bytes, cb.fmt_ok ? 1 : 0, cb.errors, (int)cb.first_err,
 	    (double)total_us / 1000.0, (double)drain_us / 1000.0,
@@ -487,6 +734,12 @@ main(int argc, char **argv)
 		failures += run_ioctl_case(fd, "H264-1080p60",  IRIS_CODEC_H264, 1920, 1080, 60,  20000000, 20);
 		failures += run_ioctl_case(fd, "H264-4K60",     IRIS_CODEC_H264, 3840, 2160, 60,  65000000, 15);
 		failures += run_ioctl_case(fd, "H264-1080p240", IRIS_CODEC_H264, 1920, 1080, 240, 70000000, 24);
+		if ((info.flags & IRIS_INFO_HEVC_MAIN10) != 0u) {
+			failures += run_ioctl_case_p010(fd, "HEVC-Main10-1080p60-HLG", 1920, 1080, 60, 22500000, 20,
+			    IRIS_COLOR_SPACE_BT2020_HLG);
+			failures += run_ioctl_case_p010(fd, "HEVC-Main10-4K30-PQ",     3840, 2160, 30, 52000000, 15,
+			    IRIS_COLOR_SPACE_BT2020_PQ);
+		}
 		close(fd);
 	}
 
@@ -497,6 +750,8 @@ main(int argc, char **argv)
 		failures += run_vt_case("HEVC-1080p240", kCMVideoCodecType_HEVC, 1920, 1080, 240, 50000000, 24);
 		failures += run_vt_case("H264-1080p60",  kCMVideoCodecType_H264, 1920, 1080, 60,  20000000, 20);
 		failures += run_vt_case("H264-4K60",     kCMVideoCodecType_H264, 3840, 2160, 60,  65000000, 12);
+		failures += run_vt_p010_case("HEVC-Main10-1080p60-HLG", 1920, 1080, 60, 22500000, 16, false);
+		failures += run_vt_p010_case("HEVC-Main10-4K30-PQ",     3840, 2160, 30, 52000000, 12, true);
 	}
 
 	if (do_gpu) {

@@ -95,7 +95,7 @@ iris_enc_non_comv_size(uint32_t w, uint32_t h, uint32_t lcu_size, bool is_hevc)
 }
 
 static uint32_t
-iris_enc_line_vpu33_size(uint32_t w, uint32_t h, uint32_t lcu_size, bool is_hevc)
+iris_enc_line_vpu33_size(uint32_t w, uint32_t h, uint32_t lcu_size, bool is_hevc, bool ten_bit)
 {
 	uint32_t w_lcu = (w + lcu_size - 1u) / lcu_size;
 	uint32_t h_lcu = (h + lcu_size - 1u) / lcu_size;
@@ -103,19 +103,20 @@ iris_enc_line_vpu33_size(uint32_t w, uint32_t h, uint32_t lcu_size, bool is_hevc
 	uint32_t h_coded = h_lcu * lcu_size;
 	const uint32_t pipes = IRIS_VPU35_NUM_PIPES;
 	const uint32_t pipe_align = 256u << (pipes - 1u);
+	uint32_t bit_depth = ten_bit ? 10u : 8u;
 
-	uint32_t lb_data = iris_align(8u * w_coded + 1024u, 256u) +
-	    iris_align((8u * w_coded + 1024u) >> 1, 256u) * 2u;
+	uint32_t lb_data = iris_align(bit_depth * w_coded + 1024u, 256u) +
+	    iris_align((bit_depth * w_coded + 1024u) >> 1, 256u) * 2u;
 	uint32_t left_ctrl = is_hevc ? ((h_coded + 32u) / 32u * 4u * 16u) :
 	    ((h_coded + 15u) / 16u * 5u * 16u);
 	left_ctrl = iris_align(iris_align(left_ctrl + 512u, 512u) * pipes, 256u);
-	uint32_t left_recon_pix = (2u * h_coded + 256u + pipe_align - 1u) & ~(pipe_align - 1u);
+	uint32_t left_recon_pix = (((ten_bit ? 4u : 2u) * h_coded + 256u) + pipe_align - 1u) & ~(pipe_align - 1u);
 	uint32_t top_ctrl_fe = is_hevc ? iris_align(64u * (w_coded >> 5), 256u) :
 	    iris_align(256u + 16u * (w_coded >> 4), 256u);
 	uint32_t left_ctrl_fe = ((256u + 64u * (h_coded >> 4) + pipe_align - 1u) & ~(pipe_align - 1u)) * pipes;
-	uint32_t left_meta_y = iris_align(256u + 64u * (h_coded / 64u), 256u) * pipes;
-	uint32_t left_meta_uv = iris_align(256u + 64u * (h_coded / 32u), 256u) * pipes;
-	uint32_t lb_recon_pix = iris_align(2u * w_coded, 256u);
+	uint32_t left_meta_y = iris_align(256u + 64u * (h_coded / (ten_bit ? 32u : 64u)), 256u) * pipes;
+	uint32_t left_meta_uv = iris_align(256u + 64u * (h_coded / (ten_bit ? 16u : 32u)), 256u) * pipes;
+	uint32_t lb_recon_pix = iris_align((ten_bit ? 3u : 2u) * w_coded, 256u);
 	uint32_t lb_ctrl = iris_align(w_coded, 256u);
 	uint32_t lb_sde = iris_align(256u + 16u * (w_coded >> 4), 256u);
 	uint32_t top_sao = iris_align(16u * (w_coded >> 5), 256u);
@@ -138,34 +139,119 @@ iris_enc_line_vpu33_size(uint32_t w, uint32_t h, uint32_t lcu_size, bool is_hevc
 }
 
 static uint32_t
-iris_enc_scratch2_size(uint32_t w, uint32_t h, uint32_t num_ref)
+iris_enc_scratch2_size(uint32_t w, uint32_t h, uint32_t num_ref, bool ten_bit)
 {
-	uint32_t aligned_h = iris_align(h, 32u);
-	uint32_t chroma_h = iris_align(h >> 1, 32u);
-	uint32_t aligned_w = iris_align(w, 128u);
-	uint32_t meta_stride = iris_align((w + 31u) / 32u, 64u);
-	uint32_t meta_bh = iris_align((h + 7u) / 8u, 16u);
+	if (!ten_bit) {
+		uint32_t aligned_h = iris_align(h, 32u);
+		uint32_t chroma_h = iris_align(h >> 1, 32u);
+		uint32_t aligned_w = iris_align(w, 128u);
+		uint32_t meta_stride = iris_align((w + 31u) / 32u, 64u);
+		uint32_t meta_bh = iris_align((h + 7u) / 8u, 16u);
+		uint32_t meta_y = iris_align(meta_stride * meta_bh, 4096u);
+		uint32_t one = (aligned_h + chroma_h) * aligned_w + meta_y + meta_y;
+		return one * (num_ref + 3u) + 4096u;
+	}
+	/* Upstream Linux qcom/iris hfi_buffer_scratch2_enc(..., ten_bit=true): TP10_UBWC DPB */
+	uint32_t ref_buf_h = iris_align(h, 32u);
+	uint32_t ref_luma_w = ((w + 191u) / 192u) * 192u;
+	uint32_t ref_stride = iris_align(4u * (ref_luma_w / 3u), 128u);
+	uint32_t luma_size = iris_align(ref_buf_h * ref_stride, 4096u);
+	uint32_t ref_chrm_h = iris_align((h + 1u) >> 1, 32u);
+	uint32_t chroma_size = iris_align(ref_stride * ref_chrm_h, 4096u);
+	uint32_t meta_stride = iris_align((w + 47u) / 48u, 64u);
+	uint32_t meta_bh = iris_align((h + 3u) / 4u, 16u);
 	uint32_t meta_y = iris_align(meta_stride * meta_bh, 4096u);
-	uint32_t one = (aligned_h + chroma_h) * aligned_w + meta_y + meta_y;
+	uint32_t one = luma_size + chroma_size + meta_y + meta_y;
 	return one * (num_ref + 3u) + 4096u;
 }
 
 /* Exposed for host unit test verification. */
+void iris_enc_internal_sizes_ex(uint32_t codec_type, uint32_t w, uint32_t h, uint32_t stage, bool is_10bit, uint32_t sizes[6]);
 void iris_enc_internal_sizes(uint32_t codec_type, uint32_t w, uint32_t h, uint32_t stage, uint32_t sizes[6]);
 
 void
-iris_enc_internal_sizes(uint32_t codec_type, uint32_t w, uint32_t h, uint32_t stage, uint32_t sizes[6])
+iris_enc_internal_sizes_ex(uint32_t codec_type, uint32_t w, uint32_t h, uint32_t stage, bool is_10bit, uint32_t sizes[6])
 {
 	bool is_hevc = (codec_type == IRIS_CODEC_HEVC);
+	bool ten_bit = is_hevc && is_10bit;
 	uint32_t lcu = is_hevc ? 32u : 16u;
 	uint32_t num_ref = 1u; /* B_FRAME = 0, LTR = 0 */
 
 	sizes[0] = iris_align(iris_enc_bin_size(w, h, stage, lcu), 65536u);
 	sizes[1] = iris_align(iris_enc_comv_size(w, h, lcu, num_ref + 1u, is_hevc), 65536u);
 	sizes[2] = iris_align(iris_enc_non_comv_size(w, h, lcu, is_hevc), 65536u);
-	sizes[3] = iris_align(iris_enc_line_vpu33_size(w, h, lcu, is_hevc), 65536u);
+	sizes[3] = iris_align(iris_enc_line_vpu33_size(w, h, lcu, is_hevc, ten_bit), 65536u);
 	sizes[4] = iris_align(HFI_BUFFER_ARP_ENC, 65536u);
-	sizes[5] = iris_align(iris_enc_scratch2_size(w, h, num_ref), 65536u);
+	sizes[5] = iris_align(iris_enc_scratch2_size(w, h, num_ref, ten_bit), 65536u);
+}
+
+void
+iris_enc_internal_sizes(uint32_t codec_type, uint32_t w, uint32_t h, uint32_t stage, uint32_t sizes[6])
+{
+	iris_enc_internal_sizes_ex(codec_type, w, h, stage, false, sizes);
+}
+
+/*
+ * Pack HFI_PROP_SIGNAL_COLOR_INFO (0x03000155) matching upstream Linux iris_hfi_gen2_get_color_info():
+ *   bits  0.. 7: matrix_coeff
+ *   bits  8..15: transfer_char
+ *   bits 16..23: primaries
+ *   bit  24    : colour_description_present_flag (1)
+ *   bit  25    : full_range (0=video, 1=full)
+ *   bits 26..28: video_format (5 = unspecified)
+ *   bit  29    : video_signal_type_present_flag (1)
+ */
+static uint32_t
+iris_enc_pack_signal_color_info(uint32_t color_flags)
+{
+	uint32_t full = (color_flags & IRIS_COLOR_RANGE_FULL) ? 1u : 0u;
+	uint32_t cs = (color_flags & IRIS_COLOR_SPACE_MASK) >> IRIS_COLOR_SPACE_SHIFT;
+	uint32_t primaries = HFI_PRIMARIES_BT709;
+	uint32_t transfer = HFI_TRANSFER_BT709;
+	uint32_t matrix = HFI_MATRIX_COEFF_BT709;
+
+	if (cs == IRIS_COLOR_SPACE_BT2020_HLG) {
+		primaries = HFI_PRIMARIES_BT2020;
+		transfer = HFI_TRANSFER_BT2100_2_HLG;
+		matrix = HFI_MATRIX_COEFF_BT2020_NCL;
+	} else if (cs == IRIS_COLOR_SPACE_BT2020_PQ) {
+		primaries = HFI_PRIMARIES_BT2020;
+		transfer = HFI_TRANSFER_SMPTE_ST2084_PQ;
+		matrix = HFI_MATRIX_COEFF_BT2020_NCL;
+	} else if (cs == IRIS_COLOR_SPACE_P3_D65) {
+		primaries = HFI_PRIMARIES_SMPTE_EG431_1;
+		transfer = HFI_TRANSFER_BT709;
+		matrix = HFI_MATRIX_COEFF_BT709;
+	}
+	return (matrix & 0xffu) |
+	    ((transfer & 0xffu) << 8) |
+	    ((primaries & 0xffu) << 16) |
+	    (1u << 24) |
+	    (full << 25) |
+	    (5u << 26) |
+	    (1u << 29);
+}
+
+/* Compute linear NV12 (8-bit) or P010 (10-bit) raw DMA geometry & HFI pixel stride. */
+static void
+iris_enc_raw_geometry(uint32_t w, uint32_t h, bool is_10bit, uint32_t page_align,
+    uint32_t *y_stride_out, uint32_t *y_scan_out, uint32_t *uv_stride_out,
+    uint32_t *uv_scan_out, uint32_t *hfi_stride_out, uint32_t *frame_sz_out)
+{
+	uint32_t ys = is_10bit ? iris_align(w * 2u, 256u) : iris_align(w, 128u);
+	uint32_t ysc = iris_align(h, 32u);
+	uint32_t uvs = ys;
+	uint32_t uvsc = ysc / 2u;
+	uint32_t hfi_s = is_10bit ? (ys / 2u) : ys;
+	uint32_t pa = page_align >= 4096u ? page_align : 4096u;
+	uint32_t fsz = iris_align(ys * ysc + uvs * uvsc, pa);
+
+	if (y_stride_out != NULL) *y_stride_out = ys;
+	if (y_scan_out != NULL) *y_scan_out = ysc;
+	if (uv_stride_out != NULL) *uv_stride_out = uvs;
+	if (uv_scan_out != NULL) *uv_scan_out = uvsc;
+	if (hfi_stride_out != NULL) *hfi_stride_out = hfi_s;
+	if (frame_sz_out != NULL) *frame_sz_out = fsz;
 }
 
 static uint32_t
@@ -236,15 +322,11 @@ iris_annexb_is_keyframe(uint32_t codec_type, const uint8_t *data, uint32_t len)
 static int
 iris_enc_alloc_buffers(struct iris_session *s)
 {
-	s->y_stride = iris_align(s->width, 128u);
-	s->y_scanlines = iris_align(s->height, 32u);
-	s->uv_stride = s->y_stride;
-	s->uv_scanlines = s->y_scanlines / 2u;
-	s->raw_frame_size = iris_align(s->y_stride * s->y_scanlines +
-	    s->uv_stride * s->uv_scanlines, (uint32_t)PAGE_SIZE);
+	iris_enc_raw_geometry(s->width, s->height, s->is_10bit, (uint32_t)PAGE_SIZE,
+	    &s->y_stride, &s->y_scanlines, &s->uv_stride, &s->uv_scanlines, NULL, &s->raw_frame_size);
 
 	uint32_t sizes[6];
-	iris_enc_internal_sizes(s->codec_type, s->width, s->height, s->enc_stage, sizes);
+	iris_enc_internal_sizes_ex(s->codec_type, s->width, s->height, s->enc_stage, s->is_10bit, sizes);
 	uint64_t total_intern = 0;
 	for (uint32_t i = 0; i < 6u; i++) {
 		total_intern += sizes[i];
@@ -326,18 +408,20 @@ iris_hfi_enc_session_open(struct iris_session *s)
 	}
 	s->opened = true;
 
-	/* 2. Codec + input port (HFI_PORT_RAW) config params */
+	/* 2. Codec + input port (HFI_PORT_RAW) config params (8-bit NV12 or 10-bit P010) */
 	uint32_t in_crop[2] = { 0u, 0u };
+	uint32_t hfi_y_stride = s->is_10bit ? (s->y_stride / 2u) : s->y_stride;
+	uint32_t hfi_uv_stride = s->is_10bit ? (s->uv_stride / 2u) : s->uv_stride;
 	uint32_t stride_scan[2] = {
-		(s->y_stride << 16) | s->y_scanlines,
-		(s->uv_stride << 16) | s->uv_scanlines
+		(hfi_y_stride << 16) | s->y_scanlines,
+		(hfi_uv_stride << 16) | s->uv_scanlines
 	};
-	/* BT.709 primaries=1, transfer=1, matrix=1, color_desc=1, video_fmt=5, sig_present=1 */
-	uint32_t color_info = s->enc_color_full_range ? 0x37010101u : 0x35010101u;
+	uint32_t color_fmt = s->is_10bit ? HFI_COLOR_FMT_P010 : HFI_COLOR_FMT_NV12;
+	uint32_t color_info = iris_enc_pack_signal_color_info(s->enc_color_flags);
 
 	pkt_begin(&b, s->wire_session_id);
 	if (!pkt_add_u32(&b, HFI_PROP_CODEC, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32_ENUM, HFI_PORT_NONE, hfi_codec) ||
-	    !pkt_add_u32(&b, HFI_PROP_COLOR_FORMAT, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32_ENUM, HFI_PORT_RAW, HFI_COLOR_FMT_NV12) ||
+	    !pkt_add_u32(&b, HFI_PROP_COLOR_FORMAT, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32_ENUM, HFI_PORT_RAW, color_fmt) ||
 	    !pkt_add_u32(&b, HFI_PROP_RAW_RESOLUTION, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_32_PACKED, HFI_PORT_RAW, (s->width << 16) | s->height) ||
 	    !pkt_add(&b, HFI_PROP_CROP_OFFSETS, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_64_PACKED, HFI_PORT_RAW, in_crop, sizeof(in_crop)) ||
 	    !pkt_add(&b, HFI_PROP_LINEAR_STRIDE_SCANLINE, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_64_PACKED, HFI_PORT_RAW, stride_scan, sizeof(stride_scan)) ||
@@ -348,8 +432,9 @@ iris_hfi_enc_session_open(struct iris_session *s)
 
 	/* 3. Output port (HFI_PORT_BITSTREAM) config params + encoder properties */
 	uint32_t out_crop[2] = { 0u, ((coded_w - s->width) << 16) | (coded_h - s->height) };
-	uint32_t profile = s->enc_profile ? s->enc_profile : (is_hevc ? 0u : 4u); /* HEVC Main=0, H264 High=4 */
+	uint32_t profile = s->enc_profile ? s->enc_profile : (is_hevc ? (s->is_10bit ? IRIS_HEVC_PROFILE_MAIN10 : IRIS_HEVC_PROFILE_MAIN) : IRIS_H264_PROFILE_HIGH);
 	uint32_t level = s->enc_level ? s->enc_level : iris_enc_auto_level(s->codec_type, s->width, s->height, s->enc_fps);
+	uint32_t bit_depth = s->is_10bit ? HFI_BIT_DEPTH_10 : HFI_BIT_DEPTH_8;
 	uint32_t rc_hfi = s->enc_rc_mode == IRIS_RC_MODE_CBR ? HFI_RC_CBR_CFR : HFI_RC_VBR_CFR;
 
 	pkt_begin(&b, s->wire_session_id);
@@ -358,6 +443,7 @@ iris_hfi_enc_session_open(struct iris_session *s)
 	    !pkt_add_u32(&b, HFI_PROP_FRAME_RATE, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_Q16, HFI_PORT_BITSTREAM, s->enc_fps << 16) ||
 	    !pkt_add_u32(&b, HFI_PROP_PROFILE, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32_ENUM, HFI_PORT_BITSTREAM, profile) ||
 	    !pkt_add_u32(&b, HFI_PROP_LEVEL, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32_ENUM, HFI_PORT_BITSTREAM, level) ||
+	    !pkt_add_u32(&b, HFI_PROP_LUMA_CHROMA_BIT_DEPTH, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32, HFI_PORT_BITSTREAM, bit_depth) ||
 	    !pkt_add_u32(&b, HFI_PROP_STAGE, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32, HFI_PORT_NONE, s->enc_stage) ||
 	    !pkt_add_u32(&b, HFI_PROP_SEQ_HEADER_MODE, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32_ENUM, HFI_PORT_BITSTREAM, HFI_SEQ_HEADER_PREFIX_WITH_SYNC_FRAME) ||
 	    !pkt_add_u32(&b, HFI_PROP_RATE_CONTROL, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32_ENUM, HFI_PORT_BITSTREAM, rc_hfi) ||
@@ -573,8 +659,9 @@ iris_hfi_encode_frame(struct iris_session *s, struct iris_encode_frame *req)
 		if (s->draining) {
 			return EBUSY;
 		}
+		uint32_t row_bytes = s->is_10bit ? (s->width * 2u) : s->width;
 		if (req->in_user_y == 0 || req->in_user_uv == 0 ||
-		    req->in_y_stride < s->width || req->in_uv_stride < s->width) {
+		    req->in_y_stride < row_bytes || req->in_uv_stride < row_bytes) {
 			return EINVAL;
 		}
 
@@ -612,7 +699,7 @@ iris_hfi_encode_frame(struct iris_session *s, struct iris_encode_frame *req)
 			return EBUSY;
 		}
 
-		/* Copy userland NV12 Y & UV planes into DMA raw slot. */
+		/* Copy userland NV12 (8-bit) or P010 (10-bit) Y & UV planes into DMA raw slot. */
 		struct iris_dma_buf *rb = &s->raw[raw_idx];
 		uint8_t *dst_y = (uint8_t *)rb->kva;
 		uint8_t *dst_uv = dst_y + (size_t)s->y_stride * s->y_scanlines;
@@ -626,7 +713,7 @@ iris_hfi_encode_frame(struct iris_session *s, struct iris_encode_frame *req)
 		} else {
 			for (uint32_t row = 0; row < s->height; row++) {
 				int err = copyin((user_addr_t)(req->in_user_y + (uint64_t)row * req->in_y_stride),
-				    dst_y + (size_t)row * s->y_stride, s->width);
+				    dst_y + (size_t)row * s->y_stride, row_bytes);
 				if (err != 0) {
 					return err;
 				}
@@ -640,7 +727,7 @@ iris_hfi_encode_frame(struct iris_session *s, struct iris_encode_frame *req)
 		} else {
 			for (uint32_t row = 0; row < uv_rows; row++) {
 				int err = copyin((user_addr_t)(req->in_user_uv + (uint64_t)row * req->in_uv_stride),
-				    dst_uv + (size_t)row * s->uv_stride, s->width);
+				    dst_uv + (size_t)row * s->uv_stride, row_bytes);
 				if (err != 0) {
 					return err;
 				}

@@ -101,6 +101,7 @@ struct render_job {
 	CVPixelBufferRef pb;
 	uint32_t format, width, height, pieces;
 	bool still;                     /* the photograph: every pixel of the sensor (isp_render_still_nv12) */
+	enum isp_hdr_mode hdr_mode;     /* 10-bit P010 OETF & gamut mode (SDR709 / HLG / PQ) */
 	uint8_t *dst_y;                 /* optional cached RAM target (avoids uncached IOSurface readback in TNR) */
 	size_t dst_y_stride;
 	uint8_t *dst_uv;
@@ -118,6 +119,13 @@ render_piece(void *context, size_t i)
 	if (j->format == PF_BGRA) {
 		isp_render_bgra(j->isp, j->f, j->raw, CVPixelBufferGetBaseAddress(j->pb), CVPixelBufferGetBytesPerRow(j->pb), j->width,
 		    j->height, first, end);
+	} else if (!j->still && (j->format == PF_X420 || j->format == PF_XF20)) {
+		isp_render_p010(j->isp, j->f, j->raw,
+		    (uint16_t *)CVPixelBufferGetBaseAddressOfPlane(j->pb, 0),
+		    CVPixelBufferGetBytesPerRowOfPlane(j->pb, 0),
+		    (uint16_t *)CVPixelBufferGetBaseAddressOfPlane(j->pb, 1),
+		    CVPixelBufferGetBytesPerRowOfPlane(j->pb, 1),
+		    j->width, j->height, first, end, j->format == PF_X420, j->hdr_mode);
 	} else if (j->still) {
 		isp_render_still_nv12(j->isp, j->f, j->raw, CVPixelBufferGetBaseAddressOfPlane(j->pb, 0),
 		    CVPixelBufferGetBytesPerRowOfPlane(j->pb, 0), CVPixelBufferGetBaseAddressOfPlane(j->pb, 1),
@@ -349,12 +357,31 @@ preview_spatial_piece(void *context, size_t i)
 	    first, end, j->video_range);
 }
 
+static enum isp_hdr_mode
+hdr_mode_for_color_space(int color_space, uint32_t pf)
+{
+	if (color_space == 2) {
+		return ISP_HDR_BT2020_HLG;
+	}
+	if (color_space == 3) {
+		return ISP_HDR_BT2020_PQ;
+	}
+	if (pf == PF_X420 || pf == PF_XF20) {
+		return camera_hdr10_enabled() ? ISP_HDR_BT2020_HLG : ISP_HDR_SDR_709;
+	}
+	return ISP_HDR_SDR_709;
+}
+
 static void
 render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t width, uint32_t height,
     const struct isp *isp, const struct redwood_camera_frame *f, const uint8_t *raw, bool still,
-    const uint8_t *const *burst_raws, uint32_t burst_count)
+    int color_space, const uint8_t *const *burst_raws, uint32_t burst_count)
 {
-	struct render_job job = { isp, f, raw, pb, pf, width, height, 8, still && pf != PF_BGRA, NULL, 0, NULL, 0 };
+	enum isp_hdr_mode hdr_mode = hdr_mode_for_color_space(color_space, pf);
+	bool direct_p010 = (!still && (pf == PF_X420 || pf == PF_XF20));
+	struct render_job job = {
+		isp, f, raw, pb, pf, width, height, 8, still && pf != PF_BGRA, hdr_mode, NULL, 0, NULL, 0
+	};
 	bool governed = still && !rigging_switch_on("REDWOOD_STILL_SWARM", "/private/var/tmp/redwood_still_swarm");
 	uint64_t began;
 	double still_y = 0, still_cb = 0, still_cr = 0;
@@ -366,7 +393,7 @@ render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t wi
 	began = mach_absolute_time();
 
 	bool do_preview_nr = false;
-	if (!job.still && pf != PF_BGRA && out != NULL && width >= 640u && height >= 360u) {
+	if (!job.still && !direct_p010 && pf != PF_BGRA && out != NULL && width >= 640u && height >= 360u) {
 		/* HFR real-time frame-budget guard:
 		 *   - 240fps Slo-Mo (frame <= 5.5 ms): direct fast NEON render only (no CPU 3DNR/bilateral stall)
 		 *   - 120fps Slo-Mo (frame <= 9.5 ms): skip heavy CPU NR at low/mid ISO (< 3.5x gain) */
@@ -398,7 +425,7 @@ render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t wi
 	bool used_spectra = false;
 	bool used_gpu = false;
 	double gpu_ms = 0.0;
-	if (pf != PF_BGRA && !do_preview_nr) {
+	if (pf != PF_BGRA && !do_preview_nr && !direct_p010) {
 		uint8_t *yp = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
 		uint8_t *cp = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
 		size_t ys = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
@@ -521,7 +548,7 @@ render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t wi
 			still_cr /= n;
 		}
 	}
-	if (pf == PF_X420 || pf == PF_X422 || pf == PF_XF20) {
+	if (!direct_p010 && (pf == PF_X420 || pf == PF_X422 || pf == PF_XF20)) {
 		uint8_t *y_base = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
 		size_t y_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
 		uint8_t *uv_base = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
@@ -669,8 +696,22 @@ downscale_nv12_piece(void *context, size_t i)
 }
 
 static void
+downscale_p010_piece(void *context, size_t i)
+{
+	struct downscale_job *j = context;
+	uint32_t rows = (j->dst_h + j->pieces - 1u) / j->pieces;
+	uint32_t first = ((uint32_t)i * rows) & ~1u;
+	uint32_t end = (i + 1u == j->pieces) ? j->dst_h : (((uint32_t)(i + 1u) * rows) & ~1u);
+
+	isp_downscale_p010_slice((const uint16_t *)j->src_y, j->src_ys,
+	    (const uint16_t *)j->src_uv, j->src_uvs, j->src_w, j->src_h,
+	    (uint16_t *)j->dst_y, j->dst_ys, (uint16_t *)j->dst_uv, j->dst_uvs,
+	    j->dst_w, j->dst_h, first, end);
+}
+
+static void
 deliver_ex(struct stream *s, struct output *out, const struct isp *isp, const struct redwood_camera_frame *f,
-    const uint8_t *raw, CFDictionaryRef metadata, uint64_t pts_ticks,
+    const uint8_t *raw, CFDictionaryRef metadata, uint64_t pts_ticks, int color_space,
     const struct rendered_nv12_ref *reuse_src, struct rendered_nv12_ref *save_out)
 {
 	uint32_t pf, width, height;
@@ -683,6 +724,7 @@ deliver_ex(struct stream *s, struct output *out, const struct isp *isp, const st
 	}
 	is_still = strncmp(out->name, "StillImage", 10) == 0;
 	bool is_nv12_8 = (pf == PF_420F || pf == PF_420V);
+	bool is_p010 = (pf == PF_X420 || pf == PF_XF20);
 	bool vr = (pf == PF_420V || pf == PF_X420 || pf == PF_X422);
 
 	bool reused = false;
@@ -694,8 +736,8 @@ deliver_ex(struct stream *s, struct output *out, const struct isp *isp, const st
 		uint64_t hi = a > b ? a : b;
 		aspect_ok = (hi > 0u && diff * 16u <= hi);
 	}
-	if (!is_still && is_nv12_8 && aspect_ok &&
-	    reuse_src->video_range == vr &&
+	if (!is_still && (is_nv12_8 || (is_p010 && reuse_src != NULL && reuse_src->pf == pf)) &&
+	    aspect_ok && reuse_src->video_range == vr &&
 	    width <= reuse_src->width && height <= reuse_src->height) {
 		if (CVPixelBufferLockBaseAddress(reuse_src->pb, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess) {
 			if (CVPixelBufferLockBaseAddress(pb, 0) == kCVReturnSuccess) {
@@ -717,7 +759,7 @@ deliver_ex(struct stream *s, struct output *out, const struct isp *isp, const st
 				if (dj.src_y != NULL && dj.src_uv != NULL && dj.dst_y != NULL && dj.dst_uv != NULL) {
 					dispatch_apply_f(dj.pieces,
 					    dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0),
-					    &dj, downscale_nv12_piece);
+					    &dj, is_p010 ? downscale_p010_piece : downscale_nv12_piece);
 					reused = true;
 				}
 				CVPixelBufferUnlockBaseAddress(pb, 0);
@@ -726,16 +768,20 @@ deliver_ex(struct stream *s, struct output *out, const struct isp *isp, const st
 		}
 	}
 	if (!reused) {
-		render_picture(out, pb, pf, width, height, isp, f, raw, is_still, NULL, 0u);
+		render_picture(out, pb, pf, width, height, isp, f, raw, is_still, color_space, NULL, 0u);
 	}
-	if (!is_still && is_nv12_8 && save_out != NULL && save_out->pb == NULL) {
+	if (!is_still && (is_nv12_8 || is_p010) && save_out != NULL && save_out->pb == NULL) {
 		save_out->pb = CVPixelBufferRetain(pb);
 		save_out->pf = pf;
 		save_out->width = width;
 		save_out->height = height;
 		save_out->video_range = vr;
 	}
-	CVBufferSetAttachments(pb, vr ? colour_attachments_video() : colour_attachments(), kCVAttachmentMode_ShouldPropagate);
+	enum isp_hdr_mode hdr = hdr_mode_for_color_space(color_space, pf);
+	CFDictionaryRef ca = (is_p010 && hdr == ISP_HDR_BT2020_HLG) ? colour_attachments_hlg() :
+	    ((is_p010 && hdr == ISP_HDR_BT2020_PQ) ? colour_attachments_pq() :
+	    (vr ? colour_attachments_video() : colour_attachments()));
+	CVBufferSetAttachments(pb, ca, kCVAttachmentMode_ShouldPropagate);
 	env = make_shot_env(s, isp, f);
 	attach_metadata(s, out, pb, metadata, isp, &env);
 
@@ -931,7 +977,7 @@ still_run(void *context)
 			}
 			bcnt = j->burst_count;
 		}
-		render_picture(j->out, j->pb, j->pf, j->width, j->height, &j->isp, f, raw, true,
+		render_picture(j->out, j->pb, j->pf, j->width, j->height, &j->isp, f, raw, true, 0,
 		    bcnt >= 5u ? burst_ptrs : NULL, bcnt);
 		if (j->save_dng && j->frame_bytes > f->header_bytes) {
 			struct cam_dng_params dp;
@@ -2305,6 +2351,40 @@ stream_update_fe_lsc(const struct isp *isp, float lux, float cct,
 	}
 }
 
+static inline uint64_t
+stream_ticks_to_ns(uint64_t ticks, mach_timebase_info_data_t tb)
+{
+	if (tb.denom == 0u) {
+		return ticks;
+	}
+	return (uint64_t)(((__uint128_t)ticks * (__uint128_t)tb.numer) / (__uint128_t)tb.denom);
+}
+
+static inline uint64_t
+stream_ns_to_ticks(uint64_t ns, mach_timebase_info_data_t tb)
+{
+	if (tb.numer == 0u) {
+		return ns;
+	}
+	return (uint64_t)(((__uint128_t)ns * (__uint128_t)tb.denom + (tb.numer / 2u)) / (__uint128_t)tb.numer);
+}
+
+static void
+stream_gyro_release(int *gyro_fd, bool *gyro_acquired)
+{
+	if (*gyro_fd >= 0) {
+		if (*gyro_acquired) {
+			struct rw_gyro_ctl ctl;
+			memset(&ctl, 0, sizeof(ctl));
+			ctl.enable = 0u;
+			(void)ioctl(*gyro_fd, SNSIOC_GYRO_CTL, &ctl);
+			*gyro_acquired = false;
+		}
+		close(*gyro_fd);
+		*gyro_fd = -1;
+	}
+}
+
 static void *
 worker(void *context)
 {
@@ -2314,6 +2394,9 @@ worker(void *context)
 	struct redwood_camera_capture capture;
 	struct isp isp;
 	struct isp_eis eis = { 0 };
+	struct isp_action_eis action_eis;
+	struct isp_timelapse tl = { 0 };
+	struct isp_av_sync av_sync;
 	struct flash_meter flash = { 0 };
 	struct isp_stats st = { 0 };
 	uint8_t *buffer = NULL;
@@ -2321,8 +2404,13 @@ worker(void *context)
 	uint32_t tuned_for = ~0u;
 	int applied_ois_mode = -1;
 	uint64_t last_pts_ticks = 0;
+	int gyro_fd = -1;
+	bool gyro_acquired = false;
+	uint64_t gyro_seq = 0;
 	bool ois_movie_off = rigging_switch_on("REDWOOD_OIS_MOVIE_OFF", "/private/var/tmp/redwood_ois_movie_off");
 	bool video_eis_off = rigging_switch_on("REDWOOD_VIDEO_EIS_OFF", "/private/var/tmp/redwood_video_eis_off");
+	bool action_mode_env = rigging_switch_on("REDWOOD_ACTION_MODE", "/private/var/tmp/redwood_action_mode");
+	uint32_t tl_env_iv = 0u;
 	{
 		char ebuf[16];
 		const char *ev = rigging_switch_value("REDWOOD_VIDEO_EIS",
@@ -2330,7 +2418,17 @@ worker(void *context)
 		if (ev != NULL && atoi(ev) == 0) {
 			video_eis_off = true;
 		}
+		const char *tv = rigging_switch_value("REDWOOD_TIMELAPSE",
+		    "/private/var/tmp/redwood_timelapse", ebuf, sizeof(ebuf));
+		if (tv != NULL) {
+			int iv = atoi(tv);
+			if (iv > 0) {
+				tl_env_iv = (iv == 1) ? 15u : (uint32_t)iv;
+			}
+		}
 	}
+	isp_action_eis_reset(&action_eis, (float)s->camera->field_of_view, 0.01637f);
+	isp_av_sync_reset(&av_sync, 33333333ULL, 2000000LL);
 	float lux = -1, cct = -1;
 	struct af af = { 0 };
 	struct cam3ad_client cam3ad;
@@ -2455,6 +2553,12 @@ worker(void *context)
 			cam3ad.session_ready = false;
 			applied_ois_mode = -1;
 			isp_eis_reset(&eis);
+			isp_action_eis_reset(&action_eis, (float)s->camera->field_of_view, 0.01637f);
+			isp_av_sync_reset(&av_sync,
+			    profile.fps_milli > 0u ? (1000000000000ULL / profile.fps_milli) : 33333333ULL,
+			    2000000LL);
+			stream_gyro_release(&gyro_fd, &gyro_acquired);
+			gyro_seq = 0;
 			say("stream: hot-switched sensor %u -> mode %u (%ux%u @ %.2f fps, pdaf=%u)",
 			    s->camera->sensor, active_mode, profile.width, profile.height,
 			    profile.fps_milli / 1000.0, af.pd_enabled ? 1u : 0u);
@@ -2533,6 +2637,11 @@ worker(void *context)
 		night_on = s->still_night_wanted;
 		cur_fcx = 0.5f * (s->af_window[0] + s->af_window[2]);
 		cur_fcy = 0.5f * (s->af_window[1] + s->af_window[3]);
+		int color_space_snap = s->color_space;
+		bool tl_capture_snap = s->timelapse_capture;
+		int stab_mode_snap = s->video_stab_mode;
+		bool video_rec_snap = s->video_recording;
+		double max_fps_snap = s->max_fps;
 		pthread_mutex_unlock(&s->lock);
 		if (flash.state == FLASH_ST_MAIN_WAIT || flash.state == FLASH_ST_MAIN_FIRE) {
 			ae_locked = true;
@@ -2543,6 +2652,36 @@ worker(void *context)
 		    rigging_switch_on("REDWOOD_PORTRAIT_BOKEH", "/private/var/tmp/redwood_portrait_bokeh");
 		isp.focus_cx = cur_fcx;
 		isp.focus_cy = cur_fcy;
+
+		/* Phase V3 Pillar 4: 4K30/60 bounded-drift A/V PTS lock (<= 2 ms against hardware wall clock) */
+		uint64_t raw_pts_ticks = f->time != 0 ? f->time : now;
+		uint64_t raw_pts_ns = stream_ticks_to_ns(raw_pts_ticks, tb);
+		uint64_t nom_period_ns = (f->frame_lines > 0u && f->line_ns > 0u) ?
+		    ((uint64_t)f->frame_lines * (uint64_t)f->line_ns) :
+		    (profile.fps_milli > 0u ? (1000000000000ULL / profile.fps_milli) : 33333333ULL);
+		uint64_t synced_pts_ns = isp_av_sync_step(&av_sync, raw_pts_ns, f->sequence, nom_period_ns);
+
+		/* Phase V3 Pillar 2: Adaptive Time-Lapse decimation + AE/AWB anti-flicker lock */
+		bool want_tl = video_rec_snap && (tl_capture_snap || tl_env_iv > 0u ||
+		    (max_fps_snap > 0.0 && max_fps_snap <= 4.0));
+		bool tl_emit = true;
+		bool tl_lock_3a = false;
+		uint64_t tl_pts_ns = synced_pts_ns;
+		if (want_tl && !tl.active) {
+			isp_timelapse_init(&tl, tl_env_iv >= 2u ? tl_env_iv : 15u, 30u, 900u);
+			say("stream: Time-Lapse started (interval=%u out_fps=%u target=%u)",
+			    tl.interval, tl.out_fps, tl.target_max_frames);
+		} else if (!want_tl && tl.active) {
+			say("stream: Time-Lapse stopped (raw=%llu emitted=%llu interval=%u doublings=%u)",
+			    (unsigned long long)tl.raw_frames, (unsigned long long)tl.emitted_frames,
+			    tl.interval, tl.doublings);
+			tl.active = false;
+		}
+		if (tl.active) {
+			tl_emit = isp_timelapse_step(&tl, synced_pts_ns, &tl_pts_ns, &tl_lock_3a);
+		}
+		bool eff_ae_lock = ae_locked || tl_lock_3a;
+		bool eff_awb_lock = awb_locked || tl_lock_3a;
 		/* Lock VTS to frame_lines_min in 60/120/240fps HFR modes so indoor AE uses gain
 		 * instead of halving frame rate. */
 		isp.max_frame_lines = (profile.fps_milli >= 55000u) ? f->frame_lines_min : 0u;
@@ -2620,8 +2759,8 @@ worker(void *context)
 					    bg_grid, bhist_y);
 				}
 				uint32_t sflags = CAM3AD_F_HAS_BHIST |
-				    (awb_locked ? 0u : CAM3AD_F_RUN_AWB) |
-				    ((ae_pend || ae_locked) ? 0u : CAM3AD_F_RUN_AEC) |
+				    (eff_awb_lock ? 0u : CAM3AD_F_RUN_AWB) |
+				    ((ae_pend || eff_ae_lock) ? 0u : CAM3AD_F_RUN_AEC) |
 				    (isp.flash_on ? CAM3AD_F_FLASH_ON : 0u);
 				uint64_t cur_exp_ns = (uint64_t)f->exposure_lines * (uint64_t)f->line_ns;
 				cam3ad_step_3a_resp_t r3a;
@@ -2630,17 +2769,17 @@ worker(void *context)
 					used_stock_aec = true;
 				} else if (cam3ad_client_step_3a_bhist(&cam3ad, f->sequence, cur_exp_ns, af.cur_gain,
 				    isp.bias, sflags, bg_grid, bhist_y, &r3a)) {
-					if (awb_locked) {
-						used_stock_awb = true;
-					} else if (r3a.awb_valid) {
+					if (r3a.awb_valid && !eff_awb_lock) {
 						isp.wb[0] = r3a.wb_r;
 						isp.wb[1] = 1.0f;
 						isp.wb[2] = r3a.wb_b;
 						isp.awb_frames++;
 						cct = (float)r3a.cct;
 						used_stock_awb = true;
+					} else if (eff_awb_lock) {
+						used_stock_awb = true;
 					}
-					if (ae_pend || ae_locked) {
+					if (ae_pend || eff_ae_lock) {
 						used_stock_aec = true;
 					} else if (r3a.aec_valid) {
 						lux = r3a.lux_index;
@@ -2689,17 +2828,17 @@ worker(void *context)
 		}
 
 		if (run_3a) {
-			if (!used_stock_awb && !awb_locked) {
+			if (!used_stock_awb && !eff_awb_lock) {
 				isp_awb(&isp, &st);
 				cct = cct < 0 ? colour_temperature(&isp) : cct * 0.97f + colour_temperature(&isp) * 0.03f;
 			}
-			if (!used_stock_aec) {
+			if (!used_stock_aec && !eff_ae_lock) {
 				float measured_lux = lux_index(&isp, f);
 				if (isfinite(measured_lux)) {
 					lux = lux < 0 ? measured_lux : lux * 0.9f + measured_lux * 0.1f;
 				}
 			}
-			if (lux >= 0) {
+			if (lux >= 0 && !eff_awb_lock) {
 				float saved_ccm[3][3];
 				if (used_stock_ccm) {
 					memcpy(saved_ccm, isp.ccm, sizeof(saved_ccm));
@@ -2752,7 +2891,7 @@ worker(void *context)
 			}
 		}
 		mark[1] = mach_absolute_time();
-		if (run_3a && !used_stock_aec && !ae_locked && isp_ae(&isp, f, &st, &c)) {
+		if (run_3a && !used_stock_aec && !eff_ae_lock && isp_ae(&isp, f, &st, &c)) {
 			(void)write(device, &c, sizeof(c));
 		}
 		mark[2] = mach_absolute_time();
@@ -2800,14 +2939,46 @@ worker(void *context)
 				}
 			}
 		}
-		/* Lightweight software Video EIS (complements DW9784 HW Movie OIS on 30/60fps wide video).
-		 * At 1.0x zoom on 4096x3072, 1.066389x crop yields exact 1920x1080 cells = 3840x2160 1:1
-		 * sensor pixels (zero upscaling, enables exact_1to1 4K fast path, +64/+228 cells margin). */
-		if (video_rec && !video_eis_off && f->sensor == 1u &&
+		/* Phase V3 Pillar 3: Action Mode Gyro 2nd-Order HPF EIS + Rolling-Shutter Skew Compensation
+		 * (on-demand SSC gyro 200 Hz via /dev/redwood-sensors, 1.18x overscan; auto-released on stop),
+		 * falling back to standard 1.066389x visual Video EIS when Action Mode is not active. */
+		bool eis_eligible = video_rec && !video_eis_off && f->sensor == 1u &&
 		    profile.fps_milli < 100000u && !isp.turned && isp.rotate_deg == 0 &&
-		    f->width >= 3840u && f->height >= 2160u) {
-			if (isp.zoom < 1.066389f) {
-				isp.zoom = 1.066389f;
+		    f->width >= 3840u && f->height >= 2160u;
+		bool want_action = eis_eligible && (stab_mode_snap >= 3 || action_mode_env);
+		if (want_action) {
+			if (gyro_fd < 0) {
+				gyro_fd = open(REDWOOD_SENSORS_DEVICE, O_RDONLY | O_NONBLOCK);
+			}
+			if (gyro_fd >= 0 && !gyro_acquired) {
+				struct rw_gyro_ctl gctl;
+				memset(&gctl, 0, sizeof(gctl));
+				gctl.enable = 1u;
+				gctl.rate_hz = RW_SENSOR_GYRO_HZ_DEFAULT;
+				if (ioctl(gyro_fd, SNSIOC_GYRO_CTL, &gctl) == 0) {
+					gyro_acquired = true;
+					gyro_seq = 0;
+					say("stream: Action Mode SSC gyro acquired (refs=%u, rate=%u mHz)",
+					    gctl.active_refs, gctl.applied_mhz);
+				}
+			}
+			if (gyro_fd >= 0 && gyro_acquired) {
+				struct rw_gyro_batch gb;
+				memset(&gb, 0, sizeof(gb));
+				gb.since_seq = gyro_seq;
+				if (ioctl(gyro_fd, SNSIOC_G_GYRO_BATCH, &gb) == 0) {
+					gyro_seq = gb.since_seq;
+					for (uint32_t gi = 0u; gi < gb.count && gi < RW_GYRO_BATCH_MAX; gi++) {
+						uint64_t gns = stream_ticks_to_ns(gb.samples[gi].timestamp_abs, tb);
+						isp_action_eis_push_gyro(&action_eis, gns,
+						    (float)gb.samples[gi].gx_mrad * 0.001f,
+						    (float)gb.samples[gi].gy_mrad * 0.001f,
+						    (float)gb.samples[gi].gz_mrad * 0.001f);
+					}
+				}
+			}
+			if (isp.zoom < 1.18f) {
+				isp.zoom = 1.18f;
 			}
 			float cells_w = (float)(f->width / 2u);
 			float cells_h = (float)(f->height / 2u);
@@ -2815,17 +2986,45 @@ worker(void *context)
 			float eff_h = cells_h / isp.zoom;
 			float max_sx = (cells_w - eff_w) * 0.5f;
 			float max_sy = (cells_h - eff_h) * 0.5f;
-			if (max_sx > 48.0f) max_sx = 48.0f;
-			if (max_sy > 48.0f) max_sy = 48.0f;
-			if (!isp_eis_update(&eis, f, raw, isp.zoom, max_sx, max_sy, &isp.eis_dx, &isp.eis_dy)) {
+			if (max_sx > 144.0f) max_sx = 144.0f;
+			if (max_sy > 112.0f) max_sy = 112.0f;
+			if (!isp_action_eis_update(&action_eis, f, raw, raw_pts_ns, isp.zoom, max_sx, max_sy,
+			    &isp.eis_dx, &isp.eis_dy, &isp.rs_skew_x, &isp.rs_skew_y)) {
 				isp.eis_dx = 0.0f;
 				isp.eis_dy = 0.0f;
+				isp.rs_skew_x = 0.0f;
+				isp.rs_skew_y = 0.0f;
 			}
 		} else {
-			isp.eis_dx = 0.0f;
-			isp.eis_dy = 0.0f;
-			if (eis.valid) {
-				isp_eis_reset(&eis);
+			if (gyro_acquired || gyro_fd >= 0) {
+				stream_gyro_release(&gyro_fd, &gyro_acquired);
+				gyro_seq = 0;
+				isp_action_eis_reset(&action_eis, (float)s->camera->field_of_view, 0.01637f);
+			}
+			isp.rs_skew_x = 0.0f;
+			isp.rs_skew_y = 0.0f;
+			if (eis_eligible) {
+				if (isp.zoom < 1.066389f) {
+					isp.zoom = 1.066389f;
+				}
+				float cells_w = (float)(f->width / 2u);
+				float cells_h = (float)(f->height / 2u);
+				float eff_w = cells_w / isp.zoom;
+				float eff_h = cells_h / isp.zoom;
+				float max_sx = (cells_w - eff_w) * 0.5f;
+				float max_sy = (cells_h - eff_h) * 0.5f;
+				if (max_sx > 48.0f) max_sx = 48.0f;
+				if (max_sy > 48.0f) max_sy = 48.0f;
+				if (!isp_eis_update(&eis, f, raw, isp.zoom, max_sx, max_sy, &isp.eis_dx, &isp.eis_dy)) {
+					isp.eis_dx = 0.0f;
+					isp.eis_dy = 0.0f;
+				}
+			} else {
+				isp.eis_dx = 0.0f;
+				isp.eis_dy = 0.0f;
+				if (eis.valid) {
+					isp_eis_reset(&eis);
+				}
 			}
 		}
 		if (!in_mfnr_burst) {
@@ -2835,12 +3034,16 @@ worker(void *context)
 		mark[3] = mach_absolute_time();
 		s->frames++;
 
-		/* Strictly monotonic hardware timestamp for AVAssetWriter / CoreAudio A/V PTS lock */
-		uint64_t pts_ticks = f->time != 0 ? f->time : now;
+		/* Strictly monotonic wall-clock-locked timestamp (<= 2 ms drift) for AVAssetWriter / CoreAudio */
+		uint64_t pts_ticks = stream_ns_to_ticks(synced_pts_ns, tb);
+		if (pts_ticks == 0) {
+			pts_ticks = raw_pts_ticks;
+		}
 		if (last_pts_ticks != 0 && pts_ticks <= last_pts_ticks) {
 			pts_ticks = last_pts_ticks + 1u;
 		}
 		last_pts_ticks = pts_ticks;
+		uint64_t tl_pts_ticks = tl.active ? stream_ns_to_ticks(tl_pts_ns, tb) : pts_ticks;
 
 		bool af_searching = af.state == AF_WAIT_AE || af.state == AF_STEADY ||
 		    af.state == AF_PDAF || af.state == AF_HILL || af.state == AF_SEARCH ||
@@ -3078,12 +3281,19 @@ worker(void *context)
 		}
 		struct rendered_nv12_ref primary_ref = { 0 };
 		for (int v = 0; s->state == CAM_STREAM_ACTIVE && v < vid_count; v++) {
-			struct output *out = &s->out[vid_idx[v]];
+			int out_i = vid_idx[v];
+			struct output *out = &s->out[out_i];
+			/* In Time-Lapse mode, decimate PrimaryScaler (recording encoder) on adaptive cadence
+			 * with synthesized 30fps PTS while keeping SecondaryScaler viewfinder live. */
+			if (tl.active && out_i == 0 && !tl_emit) {
+				continue;
+			}
+			uint64_t out_pts = (tl.active && out_i == 0) ? tl_pts_ticks : pts_ticks;
 			out->tnr.af_moving = af_searching;
 			if (primary_ref.pb == NULL) {
-				deliver_ex(s, out, &isp, f, raw, metadata, pts_ticks, NULL, &primary_ref);
+				deliver_ex(s, out, &isp, f, raw, metadata, out_pts, color_space_snap, NULL, &primary_ref);
 			} else {
-				deliver_ex(s, out, &isp, f, raw, metadata, pts_ticks, &primary_ref, NULL);
+				deliver_ex(s, out, &isp, f, raw, metadata, out_pts, color_space_snap, &primary_ref, NULL);
 			}
 		}
 		if (primary_ref.pb != NULL) {
@@ -3197,9 +3407,9 @@ worker(void *context)
 		if (++pace_frames == 300) {
 			double ms = (double)tb.numer / tb.denom / 1e6;
 
-			say("pace: %u frames in %.1f s, %u of the sensor's skipped; at most %.0f ms between two; %.1f ms each here (%.1f giving pictures)",
+			say("pace: %u frames in %.1f s, %u of the sensor's skipped; at most %.0f ms between two; %.1f ms each here (%.1f giving pictures); av_drift_max=%.2fms",
 			    pace_frames, (got - pace_from) * ms / 1000, skipped, longest * ms, work * ms / pace_frames,
-			    rendering * ms / pace_frames);
+			    rendering * ms / pace_frames, (double)av_sync.max_abs_drift_ns * 1e-6);
 			pace_frames = skipped = 0;
 			pace_from = got;
 			longest = work = rendering = 0;
@@ -3221,6 +3431,7 @@ worker(void *context)
 	if (s->still_deliver_queue != NULL) {
 		dispatch_sync(s->still_deliver_queue, ^{});
 	}
+	stream_gyro_release(&gyro_fd, &gyro_acquired);
 	free(af.pd_buf);
 	free(bg_grid);
 	cam3ad_client_close(&cam3ad);

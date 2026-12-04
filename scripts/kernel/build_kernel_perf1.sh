@@ -608,7 +608,7 @@ grep -q 'CONFIG_TASK_MAX="1024"' "$OBJ/osfmk/DEVELOPMENT/Makefile"
 grep -q 'CONFIG_THREAD_MAX="3072"' "$OBJ/osfmk/DEVELOPMENT/Makefile"
 echo "  CONFIG_TASK_MAX=1024 / CONFIG_THREAD_MAX=3072 verified"
 
-echo "=== [4/7] Verifying non-vacuous FP_ARITH=0 across ALL 37+1 modified/Phase-1 TUs + udiv=0 in _apfs_fletcher64 + call-sites ==="
+echo "=== [4/7] Verifying non-vacuous FP_ARITH=0 across ALL 48+2 modified/Phase-1/V3 TUs + udiv=0 in _apfs_fletcher64 + call-sites ==="
 python3 - "$OBJ" "$PERF_ROOT/build-usbcdc" <<'PY'
 import re
 import shutil
@@ -648,6 +648,8 @@ mandatory = [
     obj_root / "bsd/DEVELOPMENT/hakios_dada_camera.o",
     obj_root / "bsd/DEVELOPMENT/nx789j_spectra_hw.o",
     obj_root / "bsd/DEVELOPMENT/nx789j_iris.o",
+    obj_root / "bsd/DEVELOPMENT/nx789j_iris_hfi.o",
+    obj_root / "bsd/DEVELOPMENT/redwood_sensors.o",
     obj_root / "bsd/DEVELOPMENT/redwood_torch.o",
     obj_root / "bsd/DEVELOPMENT/hakios_dada_audio.o",
     obj_root / "bsd/DEVELOPMENT/redwood_audio.o",

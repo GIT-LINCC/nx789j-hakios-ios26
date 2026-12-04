@@ -34,6 +34,11 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#if defined(KERNEL) || defined(__APPLE__)
+#include <sys/ioccom.h>
+#else
+#include <sys/ioctl.h>
+#endif
 
 /* ---- QRTR & QMI SSC service constants (libqmi data/qmi-service-ssc.json) ---- */
 
@@ -186,6 +191,42 @@ struct redwood_sensor_event {
 	int32_t  v2;                            /* accel/orient: az_mg */
 };
 
+/*
+ * On-demand high-rate SSC Gyroscope interface for Camera Action Mode EIS + Rolling-Shutter
+ * skew compensation (completely disjoint from evt_ring and RW_SENSOR_EN_MASK so backboardd
+ * is never flooded and idle power stays zero). Refcounted + 3s poll watchdog + panel-off release.
+ */
+#define RW_GYRO_RING_SIZE               64u     /* power of two (~320..640 ms @ 100..200 Hz) */
+#define RW_GYRO_BATCH_MAX               32u
+#define RW_SENSOR_GYRO_HZ_MIN           50u
+#define RW_SENSOR_GYRO_HZ_MAX           200u
+#define RW_SENSOR_GYRO_HZ_DEFAULT       200u
+
+struct rw_gyro_sample {
+	uint64_t timestamp_abs;                 /* mach_absolute_time() on SSC sample arrival */
+	int32_t  gx_mrad;                       /* angular velocity X in milli-rad/s */
+	int32_t  gy_mrad;                       /* angular velocity Y in milli-rad/s */
+	int32_t  gz_mrad;                       /* angular velocity Z in milli-rad/s */
+	int32_t  accuracy;                      /* SSC accuracy 0..3 */
+};
+
+struct rw_gyro_ctl {
+	uint32_t enable;                        /* in: 1=acquire ref, 0=release ref */
+	uint32_t rate_hz;                       /* in: desired rate 50..200 Hz (0=default 200) */
+	uint32_t active_refs;                   /* out: active client reference count */
+	uint32_t applied_mhz;                   /* out: active SSC gyro rate in milli-Hz */
+};
+
+struct rw_gyro_batch {
+	uint64_t since_seq;                     /* in: last seen seq (0=latest); out: newest seq */
+	uint32_t count;                         /* out: valid samples copied (<= RW_GYRO_BATCH_MAX) */
+	uint32_t dropped;                       /* out: ring overwrites / gap count */
+	struct rw_gyro_sample samples[RW_GYRO_BATCH_MAX];
+};
+
+#define SNSIOC_GYRO_CTL                 _IOWR('S', 1, struct rw_gyro_ctl)
+#define SNSIOC_G_GYRO_BATCH             _IOWR('S', 2, struct rw_gyro_batch)
+
 /* ---- Decoded QMI & Protobuf structures (fixed size, zero heap) ---- */
 
 struct rw_ssc_suid {
@@ -314,7 +355,11 @@ bool rw_ssc_mount_matrix_is_valid(const int32_t mat_q16[9]);
 void rw_ssc_apply_mount_matrix_mg(const int32_t mat_q16[9],
          int32_t x_mps2_milli, int32_t y_mps2_milli, int32_t z_mps2_milli,
          int32_t *ox_mg, int32_t *oy_mg, int32_t *oz_mg);
+void rw_ssc_apply_mount_matrix_mrad(const int32_t mat_q16[9],
+         int32_t rx_mrad, int32_t ry_mrad, int32_t rz_mrad,
+         int32_t *ox_mrad, int32_t *oy_mrad, int32_t *oz_mrad);
 uint32_t rw_ssc_pick_accel_rate_milli_hz(const struct rw_ssc_attr_info *attr, uint32_t target_hz);
+uint32_t rw_ssc_pick_gyro_rate_milli_hz(const struct rw_ssc_attr_info *attr, uint32_t target_hz);
 uint32_t rw_sensors_default_enable_mask(uint32_t boot_mode, unsigned discovered_count,
              bool user_override, uint32_t cur_mask);
 

@@ -23,10 +23,30 @@
 #define IRIS_INFO_FW_PRESENT            0x02u
 #define IRIS_INFO_HW_READY              0x04u
 #define IRIS_INFO_ENCODER               0x08u
+#define IRIS_INFO_HEVC_MAIN10           0x10u
 
 /* Rate control modes for encoder sessions */
 #define IRIS_RC_MODE_VBR                0u
 #define IRIS_RC_MODE_CBR                1u
+
+/* Backward-compatible colorimetry & 10-bit P010 flags packed in iris_session_params.color_full_range */
+#define IRIS_COLOR_RANGE_FULL           0x01u   /* bit 0: 0=video range, 1=full range (legacy 0/1 compatible) */
+#define IRIS_COLOR_SPACE_SHIFT          1u      /* bits 1..3: color space selector */
+#define IRIS_COLOR_SPACE_MASK           0x0Eu
+#define IRIS_COLOR_SPACE_BT709          0u      /* SDR BT.709 (default) */
+#define IRIS_COLOR_SPACE_BT2020_HLG     1u      /* HDR BT.2020 + ARIB STD-B67 HLG (transfer=18) */
+#define IRIS_COLOR_SPACE_BT2020_PQ      2u      /* HDR10 BT.2020 + SMPTE ST 2084 PQ (transfer=16) */
+#define IRIS_COLOR_SPACE_P3_D65         3u      /* Display P3 D65 (primaries=12) */
+#define IRIS_COLOR_FLAG_10BIT_P010      0x10u   /* bit 4: 10-bit P010 input + HEVC Main10 profile */
+#define IRIS_COLOR_PACK(full, cs, is10) \
+	(((full) ? IRIS_COLOR_RANGE_FULL : 0u) | \
+	 (((uint32_t)(cs) & 7u) << IRIS_COLOR_SPACE_SHIFT) | \
+	 ((is10) ? IRIS_COLOR_FLAG_10BIT_P010 : 0u))
+
+/* Encoder HEVC / H.264 profile selectors (matching V4L2/HFI Gen2 enums) */
+#define IRIS_HEVC_PROFILE_MAIN          0u
+#define IRIS_HEVC_PROFILE_MAIN10        1u
+#define IRIS_H264_PROFILE_HIGH          4u
 
 /* Decoder frame flags */
 #define IRIS_FRAME_DECODED              0x01u

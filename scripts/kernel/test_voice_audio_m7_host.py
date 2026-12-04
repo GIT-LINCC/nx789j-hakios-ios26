@@ -1083,7 +1083,9 @@ def check_static_invariants() -> None:
     assert "OBJECT_SPEAKER_SOURCE" in plg
     assert "SPEAKER_SOURCE_EARPIECE 'earp'" in plg
     assert "mic_drain_cond" in plg and "mic_active_readers" in plg
-    assert "d->seed++;" in plg and "d->object == OBJECT_SPEAKER" in plg and "elapsed_periods" in plg
+    assert "d->seed++;" in plg and "d->object == OBJECT_SPEAKER" in plg and (
+        "elapsed_periods" in plg or "d->periods += steps" in plg
+    )
 
     for name, txt in (("redwood_speaker.c", spk), ("hakios_dada_audio.c", dau), ("audio_plugin.c", plg)):
         assert "redwood_ufs_write" not in txt, f"{name}: forbidden UFS write!"

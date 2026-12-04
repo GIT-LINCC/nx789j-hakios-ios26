@@ -187,6 +187,22 @@ struct redwood_speaker_dsp_config {
 #define REDWOOD_AUDIO_SET_DSP_CONFIG    _IOW('r', 14, struct redwood_speaker_dsp_config)
 #define REDWOOD_AUDIO_GET_DSP_CONFIG    _IOR('r', 15, struct redwood_speaker_dsp_config)
 
+/*
+ * ioctl(REDWOOD_MIC_GET_CLOCK) on /dev/redwood-mic: lock-free snapshot of ADSP DMA capture
+ * progress and ring fill level so RedwoodAudio.driver can servo its CoreAudio timestamp rate
+ * within +-100 ppm to lock A/V PTS drift <= 2 ms over long 4K30/60 video recordings.
+ */
+struct redwood_mic_clock {
+	uint64_t written_frames;        /* cumulative frames written by ADSP DMA since open */
+	uint64_t read_frames;           /* cumulative frames consumed by /dev/redwood-mic reader */
+	uint64_t dma_host_time;         /* mach_absolute_time() of latest ADSP DMA period */
+	uint32_t target_keep;           /* active keep target (1920 normal / 480 voice) */
+	uint32_t sample_rate;           /* REDWOOD_AUDIO_RATE (48000 Hz) */
+	uint32_t ring_frames;           /* MRING_FRAMES (16384) */
+	uint32_t primed;                /* 1 once ring reached target_keep */
+};
+#define REDWOOD_MIC_GET_CLOCK           _IOR('r', 16, struct redwood_mic_clock)
+
 #ifdef KERNEL
 #include <stdbool.h>
 

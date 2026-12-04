@@ -2768,7 +2768,10 @@ mic_swr_thread(void *arg __unused, wait_result_t wr_ __unused)
 
 static int16_t *mring;                          /* stereo interleaved [MRING_FRAMES * 2] (L=primary, R=secondary) */
 static volatile uint64_t mring_written;
+static volatile uint64_t mring_read_atomic;
+static volatile uint64_t mring_dma_host_time;
 static uint64_t mring_read, mring_skipped, mring_dry;
+static volatile uint32_t mring_primed_atomic;
 static bool mring_primed;
 static volatile uint32_t mic_ios_wants;
 static LCK_SPIN_DECLARE(cfg_lock, &daudio_group);
@@ -2995,6 +2998,8 @@ mic_dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	want = (uint64_t)uio_resid(uio) / frame_bytes;
 	avail = hakios_dada_mring_adjust_read(vmode, written, &mring_read, &mring_primed,
 	    &mring_skipped, &mring_dry, want);
+	__atomic_store_n(&mring_read_atomic, mring_read, __ATOMIC_RELEASE);
+	__atomic_store_n(&mring_primed_atomic, mring_primed ? 1u : 0u, __ATOMIC_RELEASE);
 	if (avail == 0u) {
 		return 0;
 	}
@@ -3021,6 +3026,7 @@ mic_dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 			error = uiomove((caddr_t)tmp, (int)(n * 2u), uio);
 		}
 		mring_read += n;
+		__atomic_store_n(&mring_read_atomic, mring_read, __ATOMIC_RELEASE);
 		want -= n;
 		avail -= n;
 	}
@@ -3056,6 +3062,20 @@ mic_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fflag, 
 	case REDWOOD_AUDIO_GET_DSP_CONFIG:
 		hakios_dada_audio_get_dsp_config((struct redwood_speaker_dsp_config *)data);
 		return 0;
+	case REDWOOD_MIC_GET_CLOCK: {
+		struct redwood_mic_clock *mc = (struct redwood_mic_clock *)data;
+		struct hakios_dada_voice_params vp;
+
+		hakios_dada_voice_params_for(__atomic_load_n(&voice_mode, __ATOMIC_ACQUIRE), &vp);
+		mc->written_frames = __atomic_load_n(&mring_written, __ATOMIC_ACQUIRE);
+		mc->read_frames = __atomic_load_n(&mring_read_atomic, __ATOMIC_ACQUIRE);
+		mc->dma_host_time = __atomic_load_n(&mring_dma_host_time, __ATOMIC_ACQUIRE);
+		mc->target_keep = vp.mic_keep_frames;
+		mc->sample_rate = RATE;
+		mc->ring_frames = MRING_FRAMES;
+		mc->primed = __atomic_load_n(&mring_primed_atomic, __ATOMIC_ACQUIRE);
+		return 0;
+	}
 	default:
 		return ENOTTY;
 	}
@@ -3182,8 +3202,11 @@ mic_ios_thread(void *arg __unused, wait_result_t wr_ __unused)
 			continue;
 		}
 		mring_primed = false;
+		__atomic_store_n(&mring_primed_atomic, 0u, __ATOMIC_RELEASE);
 		mring_skipped = mring_dry = 0;
 		mring_read = __atomic_load_n(&mring_written, __ATOMIC_ACQUIRE);
+		__atomic_store_n(&mring_read_atomic, mring_read, __ATOMIC_RELEASE);
+		__atomic_store_n(&mring_dma_host_time, mach_absolute_time(), __ATOMIC_RELEASE);
 		__atomic_store_n(&mic_done, 0u, __ATOMIC_RELEASE);
 		hakios_dada_aec_reset(&aec_state);
 		absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
@@ -3287,6 +3310,7 @@ mic_ios_thread(void *arg __unused, wait_result_t wr_ __unused)
 							mring[idx * 2u + 1u] = s;
 						}
 					}
+					__atomic_store_n(&mring_dma_host_time, mach_absolute_time(), __ATOMIC_RELEASE);
 					__atomic_store_n(&mring_written, at + nframes, __ATOMIC_RELEASE);
 					frames += nframes;
 				}

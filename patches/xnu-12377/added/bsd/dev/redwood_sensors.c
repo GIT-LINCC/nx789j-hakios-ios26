@@ -1325,6 +1325,33 @@ rw_ssc_apply_mount_matrix_mg(const int32_t mat_q16[9],
 	}
 }
 
+void
+rw_ssc_apply_mount_matrix_mrad(const int32_t mat_q16[9],
+    int32_t rx_mrad, int32_t ry_mrad, int32_t rz_mrad,
+    int32_t *ox_mrad, int32_t *oy_mrad, int32_t *oz_mrad)
+{
+	int32_t ident[9];
+	const int32_t *m = mat_q16;
+	int64_t rx, ry, rz;
+
+	if (m == NULL || !rw_ssc_mount_matrix_is_valid(m)) {
+		rw_ssc_mount_matrix_identity(ident);
+		m = ident;
+	}
+	rx = ((int64_t)m[0] * rx_mrad + (int64_t)m[1] * ry_mrad + (int64_t)m[2] * rz_mrad) / 65536LL;
+	ry = ((int64_t)m[3] * rx_mrad + (int64_t)m[4] * ry_mrad + (int64_t)m[5] * rz_mrad) / 65536LL;
+	rz = ((int64_t)m[6] * rx_mrad + (int64_t)m[7] * ry_mrad + (int64_t)m[8] * rz_mrad) / 65536LL;
+	if (ox_mrad != NULL) {
+		*ox_mrad = clamp_i32(rx, -35000, 35000);
+	}
+	if (oy_mrad != NULL) {
+		*oy_mrad = clamp_i32(ry, -35000, 35000);
+	}
+	if (oz_mrad != NULL) {
+		*oz_mrad = clamp_i32(rz, -35000, 35000);
+	}
+}
+
 uint32_t
 rw_sensors_default_enable_mask(uint32_t boot_mode, unsigned discovered_count,
     bool user_override, uint32_t cur_mask)
@@ -1384,6 +1411,44 @@ rw_ssc_pick_accel_rate_milli_hz(const struct rw_ssc_attr_info *attr, uint32_t ta
 		}
 	}
 	return (best != 0u && best <= 55000u) ? best : target_mhz;
+}
+
+uint32_t
+rw_ssc_pick_gyro_rate_milli_hz(const struct rw_ssc_attr_info *attr, uint32_t target_hz)
+{
+	uint32_t clamped_hz = target_hz ? target_hz : RW_SENSOR_GYRO_HZ_DEFAULT;
+	uint32_t target_mhz, best = 0u, best_diff = 0xFFFFFFFFu;
+
+	if (clamped_hz < RW_SENSOR_GYRO_HZ_MIN) {
+		clamped_hz = RW_SENSOR_GYRO_HZ_MIN;
+	} else if (clamped_hz > RW_SENSOR_GYRO_HZ_MAX) {
+		clamped_hz = RW_SENSOR_GYRO_HZ_MAX;
+	}
+	target_mhz = clamped_hz * 1000u;
+	if (attr == NULL || attr->rate_count == 0u) {
+		return target_mhz;
+	}
+	/* Prefer an advertised rate inside [50, 215] Hz closest to target_hz (SM8750 IMUs advertise 104/208 Hz) */
+	for (unsigned i = 0; i < attr->rate_count && i < RW_SSC_MAX_ATTR_RATES; i++) {
+		uint32_t r = attr->rates_milli_hz[i];
+		if (r >= RW_SENSOR_GYRO_HZ_MIN * 1000u && r <= 215000u) {
+			uint32_t d = (r > target_mhz) ? (r - target_mhz) : (target_mhz - r);
+			if (d < best_diff) {
+				best_diff = d;
+				best = r;
+			}
+		}
+	}
+	if (best != 0u) {
+		return best;
+	}
+	for (unsigned i = 0; i < attr->rate_count && i < RW_SSC_MAX_ATTR_RATES; i++) {
+		uint32_t r = attr->rates_milli_hz[i];
+		if (r >= RW_SENSOR_GYRO_HZ_MIN * 1000u && (best == 0u || r < best)) {
+			best = r;
+		}
+	}
+	return (best != 0u && best <= 420000u) ? best : target_mhz;
 }
 
 /*
@@ -4602,6 +4667,18 @@ static struct {
 	int32_t                 mag_mut[3];             /* mx/my/mz in milli-uT (ak0991x) */
 	int32_t                 mag_acc;
 
+	/* On-demand high-rate gyroscope ring (disjoint from evt_ring; Camera Action Mode EIS only) */
+	bool                    gyro_valid;
+	int32_t                 gyro_mrad[3];           /* gx/gy/gz in milli-rad/s */
+	int32_t                 gyro_acc;
+	uint32_t                gyro_client_refs;
+	uint32_t                gyro_target_hz;
+	uint32_t                gyro_applied_hz;
+	uint64_t                gyro_last_poll_ms;
+	struct rw_gyro_sample   gyro_ring[RW_GYRO_RING_SIZE];
+	uint64_t                gyro_seq;               /* monotonically increasing sample sequence */
+	uint32_t                gyro_dropped;
+
 	/* Fixed 64-entry /dev/redwood-sensors ring */
 	struct redwood_sensor_event evt_ring[SENSOR_RING_SIZE];
 	uint32_t                evt_head;
@@ -4873,6 +4950,27 @@ sensors_dispatch_pb_event(void *ctx, struct rw_ssc_suid suid, uint32_t msg_id,
 			g_sns.mag_valid = true;
 			sensors_ring_push_locked(REDWOOD_SENSOR_EVT_MAG,
 			    (uint32_t)(g_sns.mag_acc & 0xFF), mx, my, mz);
+		} else if (idx == RW_SENSOR_GYRO && ev.count >= 3u &&
+		    ev.val_valid[0] && ev.val_valid[1] && ev.val_valid[2]) {
+			int32_t rx = clamp_i32(ev.val_milli[0], -35000, 35000);
+			int32_t ry = clamp_i32(ev.val_milli[1], -35000, 35000);
+			int32_t rz = clamp_i32(ev.val_milli[2], -35000, 35000);
+			int32_t gx = 0, gy = 0, gz = 0;
+
+			rw_ssc_apply_mount_matrix_mrad(g_sns.slots[RW_SENSOR_GYRO].attr.mount_q16,
+			    rx, ry, rz, &gx, &gy, &gz);
+			g_sns.gyro_mrad[0] = gx;
+			g_sns.gyro_mrad[1] = gy;
+			g_sns.gyro_mrad[2] = gz;
+			g_sns.gyro_acc = ev.has_accuracy ? ev.accuracy : 0;
+			g_sns.gyro_valid = true;
+			struct rw_gyro_sample *gs = &g_sns.gyro_ring[g_sns.gyro_seq & (RW_GYRO_RING_SIZE - 1u)];
+			gs->timestamp_abs = mach_absolute_time();
+			gs->gx_mrad = gx;
+			gs->gy_mrad = gy;
+			gs->gz_mrad = gz;
+			gs->accuracy = g_sns.gyro_acc;
+			g_sns.gyro_seq++;
 		}
 		lck_mtx_unlock(&sensors_lock);
 		return;
@@ -5184,16 +5282,22 @@ sensors_subscribe_slot(enum rw_sensor_kind kind, uint32_t target_hz)
 	} else if (kind == RW_SENSOR_MAG) {
 		rate_mhz = rw_ssc_pick_accel_rate_milli_hz(&attr, target_hz ? target_hz : 10u);
 		len = rw_ssc_pb_encode_enable_continuous(uid, rate_mhz, pb, sizeof(pb));
+	} else if (kind == RW_SENSOR_GYRO) {
+		rate_mhz = rw_ssc_pick_gyro_rate_milli_hz(&attr, target_hz ? target_hz : RW_SENSOR_GYRO_HZ_DEFAULT);
+		len = rw_ssc_pb_encode_enable_continuous(uid, rate_mhz, pb, sizeof(pb));
 	}
 	if (len > 0 && sensors_send_pb(pb, len)) {
 		uint32_t sub_bit = (kind == RW_SENSOR_ACCEL) ? RW_SENSOR_EN_ACCEL :
-		    (kind == RW_SENSOR_MAG) ? RW_SENSOR_EN_MAG : RW_SENSOR_EN_ALS;
+		    (kind == RW_SENSOR_MAG) ? RW_SENSOR_EN_MAG :
+		    (kind == RW_SENSOR_ALS) ? RW_SENSOR_EN_ALS : 0u;
 		lck_mtx_lock(&sensors_lock);
 		g_sns.slots[kind].subscribed = true;
 		g_sns.slots[kind].active_rate_mhz = rate_mhz;
 		g_sns.active_sub_mask |= sub_bit;
 		if (kind == RW_SENSOR_ACCEL) {
 			g_sns.applied_accel_hz = target_hz;
+		} else if (kind == RW_SENSOR_GYRO) {
+			g_sns.gyro_applied_hz = target_hz ? target_hz : RW_SENSOR_GYRO_HZ_DEFAULT;
 		}
 		lck_mtx_unlock(&sensors_lock);
 		sensors_say("sensors: subscribed %s (%s, %u mHz)\n", kSensorTypes[kind],
@@ -5209,7 +5313,8 @@ sensors_unsubscribe_slot(enum rw_sensor_kind kind, const char *reason)
 	bool was_sub;
 	int len;
 	uint32_t sub_bit = (kind == RW_SENSOR_ACCEL) ? RW_SENSOR_EN_ACCEL :
-	    (kind == RW_SENSOR_MAG) ? RW_SENSOR_EN_MAG : RW_SENSOR_EN_ALS;
+	    (kind == RW_SENSOR_MAG) ? RW_SENSOR_EN_MAG :
+	    (kind == RW_SENSOR_ALS) ? RW_SENSOR_EN_ALS : 0u;
 
 	lck_mtx_lock(&sensors_lock);
 	was_sub = g_sns.slots[kind].subscribed;
@@ -5226,6 +5331,9 @@ sensors_unsubscribe_slot(enum rw_sensor_kind kind, const char *reason)
 	g_sns.slots[kind].subscribed = false;
 	g_sns.slots[kind].active_rate_mhz = 0u;
 	g_sns.active_sub_mask &= ~sub_bit;
+	if (kind == RW_SENSOR_GYRO) {
+		g_sns.gyro_applied_hz = 0u;
+	}
 	lck_mtx_unlock(&sensors_lock);
 	sensors_say("sensors: unsubscribed %s (%s)\n", kSensorTypes[kind], reason);
 }
@@ -5249,7 +5357,80 @@ sensors_dev_open(__unused dev_t dev, __unused int flags, __unused int devtype, _
 static int
 sensors_dev_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
 {
+	/* Last close of /dev/redwood-sensors: release any leaked on-demand gyro refs immediately */
+	lck_mtx_lock(&sensors_lock);
+	if (g_sns.gyro_client_refs > 0u) {
+		g_sns.gyro_client_refs = 0u;
+		wakeup(&g_sns);
+	}
+	lck_mtx_unlock(&sensors_lock);
 	return 0;
+}
+
+static int
+sensors_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __unused struct proc *p)
+{
+	if (cmd == SNSIOC_GYRO_CTL) {
+		struct rw_gyro_ctl *ctl = (struct rw_gyro_ctl *)data;
+		uint64_t now_ms = sensors_now_ms();
+
+		lck_mtx_lock(&sensors_lock);
+		if (ctl->enable != 0u) {
+			if (g_sns.gyro_client_refs < 16u) {
+				g_sns.gyro_client_refs++;
+			}
+			uint32_t hz = ctl->rate_hz ? ctl->rate_hz : RW_SENSOR_GYRO_HZ_DEFAULT;
+			if (hz < RW_SENSOR_GYRO_HZ_MIN) hz = RW_SENSOR_GYRO_HZ_MIN;
+			if (hz > RW_SENSOR_GYRO_HZ_MAX) hz = RW_SENSOR_GYRO_HZ_MAX;
+			g_sns.gyro_target_hz = hz;
+			g_sns.gyro_last_poll_ms = now_ms;
+		} else {
+			if (g_sns.gyro_client_refs > 0u) {
+				g_sns.gyro_client_refs--;
+			}
+		}
+		ctl->active_refs = g_sns.gyro_client_refs;
+		ctl->applied_mhz = g_sns.slots[RW_SENSOR_GYRO].active_rate_mhz;
+		wakeup(&g_sns);
+		lck_mtx_unlock(&sensors_lock);
+		return 0;
+	}
+	if (cmd == SNSIOC_G_GYRO_BATCH) {
+		struct rw_gyro_batch *batch = (struct rw_gyro_batch *)data;
+		uint64_t now_ms = sensors_now_ms();
+		uint64_t since = batch->since_seq;
+
+		lck_mtx_lock(&sensors_lock);
+		if (g_sns.gyro_client_refs > 0u) {
+			g_sns.gyro_last_poll_ms = now_ms;
+		}
+		uint64_t head = g_sns.gyro_seq;
+		uint64_t oldest = (head > RW_GYRO_RING_SIZE) ? (head - RW_GYRO_RING_SIZE) : 0ULL;
+		uint64_t start;
+		uint32_t gap = 0u;
+		if (since == 0ULL || since > head) {
+			start = (head > RW_GYRO_BATCH_MAX) ? (head - RW_GYRO_BATCH_MAX) : oldest;
+		} else if (since < oldest) {
+			gap = (uint32_t)((oldest - since) > 0xFFFFFFFFULL ? 0xFFFFFFFFULL : (oldest - since));
+			g_sns.gyro_dropped += gap;
+			start = (head - oldest > RW_GYRO_BATCH_MAX) ? (head - RW_GYRO_BATCH_MAX) : oldest;
+		} else {
+			start = since;
+			if (head - start > RW_GYRO_BATCH_MAX) {
+				start = head - RW_GYRO_BATCH_MAX;
+			}
+		}
+		uint32_t cnt = 0u;
+		for (uint64_t s = start; s < head && cnt < RW_GYRO_BATCH_MAX; s++) {
+			batch->samples[cnt++] = g_sns.gyro_ring[s & (RW_GYRO_RING_SIZE - 1u)];
+		}
+		batch->since_seq = head;
+		batch->count = cnt;
+		batch->dropped = g_sns.gyro_dropped;
+		lck_mtx_unlock(&sensors_lock);
+		return 0;
+	}
+	return ENOTTY;
 }
 
 static int
@@ -5294,7 +5475,7 @@ sensors_dev_read(__unused dev_t dev, struct uio *uio, int ioflag)
 static const struct cdevsw sensors_cdevsw = {
 	.d_open = sensors_dev_open, .d_close = sensors_dev_close,
 	.d_read = sensors_dev_read, .d_write = eno_rdwrt,
-	.d_ioctl = eno_ioctl, .d_stop = eno_stop, .d_reset = eno_reset,
+	.d_ioctl = sensors_dev_ioctl, .d_stop = eno_stop, .d_reset = eno_reset,
 	.d_select = eno_select, .d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
 };
 
@@ -6077,6 +6258,8 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 		bool dark = (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off());
 		uint32_t live_dbv = 0u;
 		uint32_t en, active, want, target_hz, applied_hz;
+		bool gyro_sub = false, want_gyro = false, gyro_stale = false;
+		uint32_t gyro_hz = RW_SENSOR_GYRO_HZ_DEFAULT, gyro_applied_hz = 0u;
 		bool do_bl = false, need_attr = false, reg_ok = false, need_mseq_sync = false;
 		uint32_t bl_mn = 0u, bl_mseq = 0u;
 		bool svc_ok;
@@ -6130,6 +6313,17 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 			g_sns.bl_sync_manual_seq = false;
 		}
 		want = (dark || !svc_ok) ? 0u : (en & (RW_SENSOR_EN_ACCEL | RW_SENSOR_EN_ALS | RW_SENSOR_EN_MAG));
+		if (g_sns.gyro_client_refs > 0u) {
+			uint64_t now_ms_g = sensors_now_ms();
+			if (now_ms_g > g_sns.gyro_last_poll_ms + 3000ULL) {
+				g_sns.gyro_client_refs = 0u;
+				gyro_stale = true;
+			}
+		}
+		gyro_sub = g_sns.slots[RW_SENSOR_GYRO].subscribed;
+		gyro_hz = g_sns.gyro_target_hz ? g_sns.gyro_target_hz : RW_SENSOR_GYRO_HZ_DEFAULT;
+		gyro_applied_hz = g_sns.gyro_applied_hz;
+		want_gyro = (!dark && svc_ok && g_sns.gyro_client_refs > 0u);
 		if (g_sns.pending_bl_update) {
 			g_sns.pending_bl_update = false;
 			if (!dark && !need_mseq_sync && g_sns.bl_manual_seq_valid &&
@@ -6194,8 +6388,12 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 		if ((active & RW_SENSOR_EN_MAG) != 0u && (want & RW_SENSOR_EN_MAG) == 0u) {
 			sensors_unsubscribe_slot(RW_SENSOR_MAG, dark ? "panel-off" : "disabled");
 		}
+		if (gyro_sub && !want_gyro) {
+			sensors_unsubscribe_slot(RW_SENSOR_GYRO,
+			    dark ? "panel-off" : (gyro_stale ? "stale-watchdog" : "idle"));
+		}
 
-		/* Subscribe newly requested sensors (or reconfigure accel rate) */
+		/* Subscribe newly requested sensors (or reconfigure accel/gyro rate) */
 		if ((want & RW_SENSOR_EN_ACCEL) != 0u &&
 		    ((active & RW_SENSOR_EN_ACCEL) == 0u || target_hz != applied_hz)) {
 			sensors_subscribe_slot(RW_SENSOR_ACCEL, target_hz);
@@ -6205,6 +6403,9 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 		}
 		if ((want & RW_SENSOR_EN_MAG) != 0u && (active & RW_SENSOR_EN_MAG) == 0u) {
 			sensors_subscribe_slot(RW_SENSOR_MAG, 10u);
+		}
+		if (want_gyro && (!gyro_sub || gyro_hz != gyro_applied_hz)) {
+			sensors_subscribe_slot(RW_SENSOR_GYRO, gyro_hz);
 		}
 
 		/* Opt-in ALS -> MiniAppleARMBacklight update (strictly yields full wake cycle on manual/CB write) */
@@ -6240,9 +6441,11 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 		/* Sleep: 250 ms while streaming (fast panel-off reaction), 1000 ms while idle */
 		lck_mtx_lock(&sensors_lock);
 		if (!g_sns.stopping && !g_sns.pending_bl_update) {
+			bool idle = (g_sns.active_sub_mask == 0u && g_sns.enable_mask == 0u &&
+			    g_sns.gyro_client_refs == 0u && !g_sns.slots[RW_SENSOR_GYRO].subscribed);
 			struct timespec ts = {
-				.tv_sec = (g_sns.active_sub_mask == 0u && g_sns.enable_mask == 0u) ? 1 : 0,
-				.tv_nsec = (g_sns.active_sub_mask == 0u && g_sns.enable_mask == 0u) ? 0 : (250 * NSEC_PER_MSEC),
+				.tv_sec = idle ? 1 : 0,
+				.tv_nsec = idle ? 0 : (250 * NSEC_PER_MSEC),
 			};
 			msleep(&g_sns, &sensors_lock, PZERO, "nx789j-sensors", &ts);
 		}
@@ -6251,6 +6454,7 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 
 	/* Clean teardown while QRTR/FastRPC GLINK channels are still up */
 	sensors_unsubscribe_slot(RW_SENSOR_ACCEL, "shutdown");
+	sensors_unsubscribe_slot(RW_SENSOR_GYRO, "shutdown");
 	sensors_unsubscribe_slot(RW_SENSOR_ALS, "shutdown");
 	sensors_unsubscribe_slot(RW_SENSOR_MAG, "shutdown");
 	redwood_adsp_qrtr_set_rx(0u, NULL);
@@ -6337,6 +6541,11 @@ sysctl_nx789j_sensor_stats(__unused struct sysctl_oid *oidp, __unused void *arg1
 		    g_sns.mag_mut[1] < 0 ? "-" : "", ay / 1000, (ay % 1000) / 100,
 		    g_sns.mag_mut[2] < 0 ? "-" : "", az / 1000, (az % 1000) / 100,
 		    g_sns.mag_acc);
+	}
+	if (g_sns.gyro_valid || g_sns.gyro_client_refs > 0u) {
+		pos = buf_append(buf, sizeof(buf), pos, "gyro_mrad=(%d,%d,%d,a=%d,refs=%u,seq=%llu) ",
+		    g_sns.gyro_mrad[0], g_sns.gyro_mrad[1], g_sns.gyro_mrad[2], g_sns.gyro_acc,
+		    g_sns.gyro_client_refs, (unsigned long long)g_sns.gyro_seq);
 	}
 	lck_mtx_unlock(&sensors_lock);
 
@@ -6488,6 +6697,7 @@ redwood_sensors_service_event(bool arrived, uint32_t node, uint32_t port)
 	} else {
 		g_sns.svc_online = false;
 		g_sns.active_sub_mask = 0u;
+		g_sns.gyro_applied_hz = 0u;
 		for (unsigned i = 0; i < RW_SENSOR_COUNT; i++) {
 			g_sns.slots[i].subscribed = false;
 		}

@@ -296,10 +296,10 @@ iris_annexb_to_avcc_hvcc(const uint8_t *src, size_t src_len, uint32_t iris_codec
 
 /*
  * Default bitrate ladder aligned with Apple Camera.app / SM8750 Iris VPU v3.5 across
- * 30/60/120/240fps (720p, 1080p, 4K) for both HEVC and H.264 (pure helper, host-testable).
+ * 30/60/120/240fps (720p, 1080p, 4K) for both 8-bit & 10-bit HEVC Main10 and H.264.
  */
 static uint32_t
-iris_enc_default_bitrate(uint32_t w, uint32_t h, uint32_t fps, uint32_t codec)
+iris_enc_default_bitrate_ex(uint32_t w, uint32_t h, uint32_t fps, uint32_t codec, bool is_10bit)
 {
 	uint64_t pixels = (uint64_t)w * (uint64_t)h;
 	uint32_t base;
@@ -320,6 +320,10 @@ iris_enc_default_bitrate(uint32_t w, uint32_t h, uint32_t fps, uint32_t codec)
 		/* 60fps Video: 4K60 -> 48M HEVC / 67.5M H.264; 1080p60 -> 21M HEVC / 30M H.264 */
 		base = (uint32_t)(((uint64_t)base * 3u) / 2u);
 	}
+	if (is_10bit && codec == IRIS_CODEC_HEVC) {
+		/* 10-bit HDR10/HLG Main10 +25% bitrate uplift for highlight roll-off preservation */
+		base = (uint32_t)(((uint64_t)base * 5u) / 4u);
+	}
 	if (base < 200000u) {
 		base = 200000u;
 	}
@@ -327,6 +331,34 @@ iris_enc_default_bitrate(uint32_t w, uint32_t h, uint32_t fps, uint32_t codec)
 		base = 120000000u;
 	}
 	return base;
+}
+
+static uint32_t
+iris_enc_default_bitrate(uint32_t w, uint32_t h, uint32_t fps, uint32_t codec)
+{
+	return iris_enc_default_bitrate_ex(w, h, fps, codec, false);
+}
+
+/* Map CoreVideo/VideoToolbox colorimetry string names into IRIS_COLOR_SPACE_* enum (host-testable). */
+static uint32_t
+iris_enc_color_space_from_names(const char *primaries, const char *transfer, const char *matrix)
+{
+	if (transfer != NULL) {
+		if (strstr(transfer, "2084") != NULL || strstr(transfer, "PQ") != NULL) {
+			return IRIS_COLOR_SPACE_BT2020_PQ;
+		}
+		if (strstr(transfer, "HLG") != NULL || strstr(transfer, "2100") != NULL) {
+			return IRIS_COLOR_SPACE_BT2020_HLG;
+		}
+	}
+	if ((primaries != NULL && strstr(primaries, "2020") != NULL) ||
+	    (matrix != NULL && strstr(matrix, "2020") != NULL)) {
+		return IRIS_COLOR_SPACE_BT2020_HLG;
+	}
+	if (primaries != NULL && strstr(primaries, "P3") != NULL) {
+		return IRIS_COLOR_SPACE_P3_D65;
+	}
+	return IRIS_COLOR_SPACE_BT709;
 }
 
 /* Convert CoreMedia/VT DataRateLimits pair (bytes, duration_sec) into clamped bps (0 if invalid). */
@@ -454,6 +486,8 @@ struct iris_vt_encoder {
 	double           gop_duration_sec;
 	uint32_t         rc_mode;
 	uint32_t         color_full_range;
+	uint32_t         color_space;       /* IRIS_COLOR_SPACE_* (BT709 / BT2020_HLG / BT2020_PQ / P3_D65) */
+	bool             is_10bit;          /* true for 10-bit P010 ('x420'/'xf20') + HEVC Main10 */
 	bool             real_time;
 	bool             allow_reordering;
 	bool             hw_opened;
@@ -464,6 +498,8 @@ struct iris_vt_encoder {
 	CFStringRef      color_primaries;
 	CFStringRef      transfer_function;
 	CFStringRef      ycbcr_matrix;
+	CFDataRef        mastering_display;
+	CFDataRef        content_light_level;
 	uint8_t          last_ps_blob[IRIS_VT_ENC_PS_BUF_CAP];
 	size_t           last_ps_len;
 	uint8_t         *annexb_buf;
@@ -622,12 +658,17 @@ iris_enc_ensure_hw_open_locked(struct iris_vt_encoder *enc)
 
 	uint32_t bitrate = enc->bitrate_bps;
 	if (bitrate == 0) {
-		bitrate = iris_enc_default_bitrate(enc->width, enc->height, fps, enc->iris_codec);
+		bitrate = iris_enc_default_bitrate_ex(enc->width, enc->height, fps, enc->iris_codec, enc->is_10bit);
 	}
 	if (bitrate < 200000u) bitrate = 200000u;
 	if (bitrate > 120000000u) bitrate = 120000000u;
 
 	uint32_t gop = iris_enc_compute_gop_frames(enc->gop_frames, enc->gop_duration_sec, fps);
+	uint32_t eff_cs = enc->color_space;
+	if (enc->is_10bit && eff_cs == IRIS_COLOR_SPACE_BT709 &&
+	    enc->color_primaries == NULL && enc->transfer_function == NULL) {
+		eff_cs = IRIS_COLOR_SPACE_BT2020_HLG;
+	}
 
 	struct iris_session_params sp;
 	memset(&sp, 0, sizeof(sp));
@@ -639,24 +680,27 @@ iris_enc_ensure_hw_open_locked(struct iris_vt_encoder *enc)
 	sp.bitrate_bps = bitrate;
 	sp.gop_frames = gop;
 	sp.rc_mode = enc->rc_mode;
-	sp.color_full_range = enc->color_full_range;
+	sp.color_full_range = IRIS_COLOR_PACK(enc->color_full_range, eff_cs, enc->is_10bit);
+	sp.profile = (enc->iris_codec == IRIS_CODEC_HEVC && enc->is_10bit) ?
+	    IRIS_HEVC_PROFILE_MAIN10 : 0u;
 
 	int rc = iris_enc_sys_ioctl(enc->fd, IRIS_IOC_OPEN_SESSION, &sp);
 	if (rc != 0 || sp.session_id == 0) {
-		iris_enc_log("iris_vt_enc[%d]: OPEN_SESSION failed rc=%d errno=%d %s %ux%u@%u br=%u\n",
+		iris_enc_log("iris_vt_enc[%d]: OPEN_SESSION failed rc=%d errno=%d %s %ux%u@%u br=%u 10b=%u cs=%u\n",
 		    getpid(), rc, errno,
 		    enc->iris_codec == IRIS_CODEC_HEVC ? "hevc" : "h264",
-		    enc->width, enc->height, fps, bitrate);
+		    enc->width, enc->height, fps, bitrate, enc->is_10bit ? 1u : 0u, eff_cs);
 		iris_enc_close_hw_locked(enc);
 		return kVTVideoEncoderMalfunctionErr;
 	}
 
 	enc->session_id = sp.session_id;
 	enc->hw_opened = true;
-	iris_enc_log("iris_vt_enc[%d]: opened sid=%u %s %ux%u@%ufps br=%u gop=%u rc=%u full=%u\n",
+	iris_enc_log("iris_vt_enc[%d]: opened sid=%u %s %ux%u@%ufps br=%u gop=%u rc=%u full=%u 10b=%u cs=%u\n",
 	    getpid(), enc->session_id,
 	    enc->iris_codec == IRIS_CODEC_HEVC ? "hevc" : "h264",
-	    enc->width, enc->height, fps, bitrate, gop, enc->rc_mode, enc->color_full_range);
+	    enc->width, enc->height, fps, bitrate, gop, enc->rc_mode, enc->color_full_range,
+	    enc->is_10bit ? 1u : 0u, eff_cs);
 	return noErr;
 }
 
@@ -699,17 +743,32 @@ iris_enc_update_format_desc_locked(struct iris_vt_encoder *enc,
 	    CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
 	        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 	if (ext != NULL) {
-		if (enc->color_primaries != NULL) {
-			CFDictionarySetValue(ext, kCMFormatDescriptionExtension_ColorPrimaries,
-			    enc->color_primaries);
+		CFStringRef cp = enc->color_primaries;
+		CFStringRef tf = enc->transfer_function;
+		CFStringRef ym = enc->ycbcr_matrix;
+		if (enc->is_10bit && enc->color_space != IRIS_COLOR_SPACE_BT709) {
+			if (cp == NULL) cp = kCMFormatDescriptionColorPrimaries_ITU_R_2020;
+			if (tf == NULL) {
+				tf = (enc->color_space == IRIS_COLOR_SPACE_BT2020_PQ) ?
+				    kCMFormatDescriptionTransferFunction_SMPTE_ST_2084_PQ :
+				    kCMFormatDescriptionTransferFunction_ITU_R_2100_HLG;
+			}
+			if (ym == NULL) ym = kCMFormatDescriptionYCbCrMatrix_ITU_R_2020;
 		}
-		if (enc->transfer_function != NULL) {
-			CFDictionarySetValue(ext, kCMFormatDescriptionExtension_TransferFunction,
-			    enc->transfer_function);
+		if (cp != NULL) {
+			CFDictionarySetValue(ext, kCMFormatDescriptionExtension_ColorPrimaries, cp);
 		}
-		if (enc->ycbcr_matrix != NULL) {
-			CFDictionarySetValue(ext, kCMFormatDescriptionExtension_YCbCrMatrix,
-			    enc->ycbcr_matrix);
+		if (tf != NULL) {
+			CFDictionarySetValue(ext, kCMFormatDescriptionExtension_TransferFunction, tf);
+		}
+		if (ym != NULL) {
+			CFDictionarySetValue(ext, kCMFormatDescriptionExtension_YCbCrMatrix, ym);
+		}
+		if (enc->mastering_display != NULL) {
+			CFDictionarySetValue(ext, CFSTR("MasteringDisplayColorVolume"), enc->mastering_display);
+		}
+		if (enc->content_light_level != NULL) {
+			CFDictionarySetValue(ext, CFSTR("ContentLightLevelInfo"), enc->content_light_level);
 		}
 		if (enc->color_full_range != 0) {
 			CFDictionarySetValue(ext, kCMFormatDescriptionExtension_FullRangeVideo,
@@ -877,6 +936,14 @@ iris_vt_enc_finalize(CFTypeRef obj)
 			CFRelease(enc->ycbcr_matrix);
 			enc->ycbcr_matrix = NULL;
 		}
+		if (enc->mastering_display != NULL) {
+			CFRelease(enc->mastering_display);
+			enc->mastering_display = NULL;
+		}
+		if (enc->content_light_level != NULL) {
+			CFRelease(enc->content_light_level);
+			enc->content_light_level = NULL;
+		}
 		free(enc->annexb_buf);
 		free(enc->avcc_buf);
 		enc->annexb_buf = NULL;
@@ -907,6 +974,27 @@ iris_cf_number_to_double(CFTypeRef val, double *out)
 		return false;
 	}
 	return CFNumberGetValue((CFNumberRef)val, kCFNumberDoubleType, out);
+}
+
+static void
+iris_vt_refresh_color_space_locked(struct iris_vt_encoder *enc)
+{
+	char cp[64] = { 0 }, tf[64] = { 0 }, ym[64] = { 0 };
+	if (enc->color_primaries != NULL) {
+		(void)CFStringGetCString(enc->color_primaries, cp, sizeof(cp), kCFStringEncodingUTF8);
+	}
+	if (enc->transfer_function != NULL) {
+		(void)CFStringGetCString(enc->transfer_function, tf, sizeof(tf), kCFStringEncodingUTF8);
+	}
+	if (enc->ycbcr_matrix != NULL) {
+		(void)CFStringGetCString(enc->ycbcr_matrix, ym, sizeof(ym), kCFStringEncodingUTF8);
+	}
+	uint32_t next_cs = iris_enc_color_space_from_names(
+	    cp[0] ? cp : NULL, tf[0] ? tf : NULL, ym[0] ? ym : NULL);
+	if (enc->hw_opened && enc->frames_in == 0 && next_cs != enc->color_space) {
+		iris_enc_close_hw_locked(enc);
+	}
+	enc->color_space = next_cs;
 }
 
 static OSStatus
@@ -964,10 +1052,20 @@ iris_vt_enc_apply_property_locked(struct iris_vt_encoder *enc, CFStringRef key, 
 	}
 	if (CFEqual(key, kVTCompressionPropertyKey_ProfileLevel)) {
 		if (val != NULL && CFGetTypeID(val) == CFStringGetTypeID()) {
-			/* Reject 10-bit profiles so callers needing Main10 fall back cleanly */
-			if (CFStringFind((CFStringRef)val, CFSTR("Main10"), 0).location != kCFNotFound ||
-			    CFStringFind((CFStringRef)val, CFSTR("Main42210"), 0).location != kCFNotFound) {
+			CFStringRef ps = (CFStringRef)val;
+			/* Always reject 4:2:2 10-bit profiles so callers needing 4:2:2 fall back cleanly */
+			if (CFStringFind(ps, CFSTR("Main42210"), 0).location != kCFNotFound) {
 				return kVTPropertyNotSupportedErr;
+			}
+			bool want_10 = (CFStringFind(ps, CFSTR("Main10"), 0).location != kCFNotFound);
+			if (want_10) {
+				if (enc->iris_codec != IRIS_CODEC_HEVC) {
+					return kVTPropertyNotSupportedErr;
+				}
+				if (enc->hw_opened && enc->frames_in == 0 && !enc->is_10bit) {
+					iris_enc_close_hw_locked(enc);
+				}
+				enc->is_10bit = true;
 			}
 		}
 		return noErr;
@@ -992,6 +1090,7 @@ iris_vt_enc_apply_property_locked(struct iris_vt_encoder *enc, CFStringRef key, 
 		if (val != NULL && CFGetTypeID(val) == CFStringGetTypeID()) {
 			enc->color_primaries = (CFStringRef)CFRetain(val);
 		}
+		iris_vt_refresh_color_space_locked(enc);
 		return noErr;
 	}
 	if (CFEqual(key, kVTCompressionPropertyKey_TransferFunction)) {
@@ -1002,6 +1101,7 @@ iris_vt_enc_apply_property_locked(struct iris_vt_encoder *enc, CFStringRef key, 
 		if (val != NULL && CFGetTypeID(val) == CFStringGetTypeID()) {
 			enc->transfer_function = (CFStringRef)CFRetain(val);
 		}
+		iris_vt_refresh_color_space_locked(enc);
 		return noErr;
 	}
 	if (CFEqual(key, kVTCompressionPropertyKey_YCbCrMatrix)) {
@@ -1012,6 +1112,31 @@ iris_vt_enc_apply_property_locked(struct iris_vt_encoder *enc, CFStringRef key, 
 		if (val != NULL && CFGetTypeID(val) == CFStringGetTypeID()) {
 			enc->ycbcr_matrix = (CFStringRef)CFRetain(val);
 		}
+		iris_vt_refresh_color_space_locked(enc);
+		return noErr;
+	}
+	if (CFEqual(key, CFSTR("MasteringDisplayColorVolume"))) {
+		if (enc->mastering_display != NULL) {
+			CFRelease(enc->mastering_display);
+			enc->mastering_display = NULL;
+		}
+		if (val != NULL && CFGetTypeID(val) == CFDataGetTypeID()) {
+			enc->mastering_display = (CFDataRef)CFRetain(val);
+		}
+		return noErr;
+	}
+	if (CFEqual(key, CFSTR("ContentLightLevelInfo"))) {
+		if (enc->content_light_level != NULL) {
+			CFRelease(enc->content_light_level);
+			enc->content_light_level = NULL;
+		}
+		if (val != NULL && CFGetTypeID(val) == CFDataGetTypeID()) {
+			enc->content_light_level = (CFDataRef)CFRetain(val);
+		}
+		return noErr;
+	}
+	if (CFEqual(key, CFSTR("HDRMetadataInsertionMode")) ||
+	    CFEqual(key, CFSTR("PreserveDynamicHDRMetadata"))) {
 		return noErr;
 	}
 	if (CFEqual(key, kVTCompressionPropertyKey_DataRateLimits)) {
@@ -1151,15 +1276,21 @@ iris_vt_enc_start_session(CFTypeRef encoder, VTEncoderSessionRef session,
 	enc->allow_reordering = false;
 	pthread_mutex_unlock(&enc->lock);
 
-	/* Advertise preferred NV12 8-bit biplanar formats (420v / 420f) */
-	int32_t fmts[2] = {
+	/* Advertise preferred NV12 8-bit ('420v'/'420f') + P010 10-bit ('x420'/'xf20' for HEVC Main10) */
+	int32_t fmts[4] = {
 		(int32_t)kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
 		(int32_t)kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+		(int32_t)kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+		(int32_t)kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
 	};
-	CFNumberRef n0 = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &fmts[0]);
-	CFNumberRef n1 = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &fmts[1]);
-	const void *fmt_vals[2] = { n0, n1 };
-	CFArrayRef fmt_arr = CFArrayCreate(kCFAllocatorDefault, fmt_vals, 2, &kCFTypeArrayCallBacks);
+	CFIndex nfmts = (enc->iris_codec == IRIS_CODEC_HEVC) ? 4 : 2;
+	CFNumberRef fn[4] = { NULL, NULL, NULL, NULL };
+	const void *fmt_vals[4] = { NULL, NULL, NULL, NULL };
+	for (CFIndex fi = 0; fi < nfmts; fi++) {
+		fn[fi] = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &fmts[fi]);
+		fmt_vals[fi] = fn[fi];
+	}
+	CFArrayRef fmt_arr = CFArrayCreate(kCFAllocatorDefault, fmt_vals, nfmts, &kCFTypeArrayCallBacks);
 
 	int32_t w = dimensions.width;
 	int32_t h = dimensions.height;
@@ -1178,8 +1309,9 @@ iris_vt_enc_start_session(CFTypeRef encoder, VTEncoderSessionRef session,
 	if (cf_w) CFRelease(cf_w);
 	if (cf_h) CFRelease(cf_h);
 	if (fmt_arr) CFRelease(fmt_arr);
-	if (n0) CFRelease(n0);
-	if (n1) CFRelease(n1);
+	for (CFIndex fi = 0; fi < nfmts; fi++) {
+		if (fn[fi]) CFRelease(fn[fi]);
+	}
 	return st;
 }
 
@@ -1217,6 +1349,10 @@ iris_vt_enc_copy_supported_properties(CFTypeRef encoder, CFDictionaryRef *out_pr
 		kVTCompressionPropertyKey_ColorPrimaries,
 		kVTCompressionPropertyKey_TransferFunction,
 		kVTCompressionPropertyKey_YCbCrMatrix,
+		CFSTR("MasteringDisplayColorVolume"),
+		CFSTR("ContentLightLevelInfo"),
+		CFSTR("HDRMetadataInsertionMode"),
+		CFSTR("PreserveDynamicHDRMetadata"),
 		kVTCompressionPropertyKey_CleanAperture,
 		kVTCompressionPropertyKey_PixelAspectRatio,
 		kVTCompressionPropertyKey_H264EntropyMode,
@@ -1300,19 +1436,26 @@ iris_vt_enc_encode_frame(CFTypeRef encoder, VTEncodeFrameRef frame_ref,
 	pthread_mutex_lock(&enc->lock);
 
 	OSType pf = CVPixelBufferGetPixelFormatType(image_buffer);
-	if (pf != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
-	    pf != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
-		iris_enc_log("iris_vt_enc[%d]: unsupported pixel format 0x%08x\n",
-		    getpid(), (unsigned)pf);
+	bool is_nv12_8 = (pf == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+	    pf == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
+	bool is_p010_10 = (pf == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
+	    pf == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange);
+	if (!is_nv12_8 && !(is_p010_10 && enc->iris_codec == IRIS_CODEC_HEVC)) {
+		iris_enc_log("iris_vt_enc[%d]: unsupported pixel format 0x%08x (codec=%u)\n",
+		    getpid(), (unsigned)pf, enc->iris_codec);
 		status = paramErr;
 		goto failed_emit;
 	}
-	uint32_t want_full_range = (pf == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) ? 1u : 0u;
-	if (enc->hw_opened && enc->frames_in == 0 && enc->color_full_range != want_full_range) {
+	uint32_t want_full_range = (pf == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
+	    pf == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange) ? 1u : 0u;
+	bool want_10bit = is_p010_10;
+	if (enc->hw_opened && enc->frames_in == 0 &&
+	    (enc->color_full_range != want_full_range || enc->is_10bit != want_10bit)) {
 		iris_enc_close_hw_locked(enc);
 	}
 	if (!enc->hw_opened) {
 		enc->color_full_range = want_full_range;
+		enc->is_10bit = want_10bit;
 		status = iris_enc_ensure_hw_open_locked(enc);
 		if (status != noErr) {
 			goto failed_emit;

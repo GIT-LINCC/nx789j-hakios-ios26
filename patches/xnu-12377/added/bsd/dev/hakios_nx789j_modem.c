@@ -9346,11 +9346,11 @@ mpss_m4_smoke_stop(struct mpss_m1_ctx *ctx, bool send_wds_stop, bool clear_req)
 		}
 	}
 	if (ctx->smoke_pdp_owned) {
+		ctx->smoke_pdp_owned = false;
 		m1_ipa_pdp_cb(NULL, 1U, 4U, false, 0U);
 		if (ctx->ipa_hw_started) {
 			m1_ipa_sync_pdp_state(ctx);
 		}
-		ctx->smoke_pdp_owned = false;
 	}
 	if (clear_req) {
 		__atomic_store_n(&mpss_ipa_smoke_req, 0U, __ATOMIC_RELEASE);
@@ -9437,9 +9437,9 @@ mpss_m4_smoke_handle_wds_rx(struct mpss_m1_ctx *ctx, uint8_t flags,
 		    tlvs[0] == 0x01U && m2_le16(tlvs + 1U) >= 1U && tlvs[3] == 1U) {
 			say("mpss-ipa:  smoke WDS PKT_STATUS DISCONNECTED -> down pdp_ip0\n");
 			if (ctx->smoke_pdp_owned) {
+				ctx->smoke_pdp_owned = false;
 				m1_ipa_pdp_cb(NULL, 1U, 4U, false, 0U);
 				m1_ipa_sync_pdp_state(ctx);
-				ctx->smoke_pdp_owned = false;
 			}
 			mpss_m4_smoke_fail(ctx, -ENETDOWN, "wds_disconnected");
 		}
