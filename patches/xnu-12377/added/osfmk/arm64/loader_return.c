@@ -66,6 +66,9 @@ extern void redwood_mic_quiesce(void);
 extern void hakios_dada_audio_quiesce(void);
 extern void hakios_dada_camera_quiesce(void);
 extern void hakios_nx789j_modem_quiesce(void);
+extern void redwood_bt_stop(void);
+extern void redwood_bt_quiesce(void);
+extern void redwood_fingerprint_quiesce(void) __attribute__((weak));
 extern void nx789j_iris_quiesce(void);
 extern void nx789j_spectra_quiesce(void);
 extern void redwood_usb_drd_quiesce(void) __attribute__((weak));
@@ -558,6 +561,10 @@ loader_return(void)
 	hakios_dada_audio_quiesce();    /* WCD9395 micbias/TX quiesce if dadamic=2/3 was active */
 	hakios_dada_camera_quiesce();   /* SM8750 camera sensors/clocks/LDOs quiesce if cam_probe=2 was active */
 	hakios_nx789j_modem_quiesce();  /* SM8750 MPSS PAS shutdown if mpss_probe=2/3 was active */
+	redwood_bt_quiesce();           /* SM8750 QCC2072 BT_EN low only (never touches s7i) */
+	if (redwood_fingerprint_quiesce != NULL) {
+		redwood_fingerprint_quiesce();
+	}
 	nx789j_iris_quiesce();          /* SM8750 Iris VPU v3.5 PAS 9 + GDSC + SMMU quiesce if active */
 	nx789j_spectra_quiesce();       /* SM8750 Spectra Titan 980 dual-ICP PAS 0x21/0x32 + SMMU quiesce if active */
 	if (redwood_usb_drd_quiesce != NULL) {
@@ -614,10 +621,14 @@ loader_return_for(bool poweroff)
 		    poweroff ? 1u : 0u, psci_po);
 		loader_log_puts(poweroff ? "\n--- orderly poweroff requested by iOS ---\n" :
 		    "\n--- orderly restart requested by iOS ---\n");
+		redwood_bt_stop();
 		redwood_wifi_stop();
 		redwood_adsp_stop();
 		redwood_torch_quiesce();
 		redwood_rm_fan_quiesce();
+		if (redwood_fingerprint_quiesce != NULL) {
+			redwood_fingerprint_quiesce();
+		}
 		if (redwood_usb_drd_quiesce != NULL) {
 			redwood_usb_drd_quiesce();
 		}
@@ -658,8 +669,18 @@ loader_return_for(bool poweroff)
 		hakios_dada_audio_quiesce();
 		hakios_dada_camera_quiesce();
 		hakios_nx789j_modem_quiesce();
+		redwood_bt_quiesce();
+		if (redwood_fingerprint_quiesce != NULL) {
+			redwood_fingerprint_quiesce();
+		}
 		nx789j_iris_quiesce();
 		nx789j_spectra_quiesce();
+		if (redwood_usb_drd_quiesce != NULL) {
+			redwood_usb_drd_quiesce();
+		}
+		if (redwood_nfc_quiesce != NULL) {
+			redwood_nfc_quiesce();
+		}
 		(void)psci_smp_system_off();
 		loader_log_puts("hakios: direct PSCI_SYSTEM_OFF returned, falling back to loader poweroff intent\n");
 	}
@@ -749,6 +770,7 @@ loader_return_finish(const char *banner, uint32_t as_panic)
 	if (!as_panic) {
 		redwood_var_save_on_return();   /* the data volume kept, while the system is still whole */
 		redwood_adreno_stop();          /* a GPU kept for the system is given back while there is a thread to wait in */
+		redwood_bt_stop();              /* QCC2072 BT off before Wi-Fi stop (BT_EN low only, s7i untouched) */
 		redwood_wifi_stop();            /* and the Wi-Fi DSP, if it runs, shut down */
 		redwood_adsp_stop();            /* and the audio DSP */
 #if XNU_QCOM_USB_DEBUG

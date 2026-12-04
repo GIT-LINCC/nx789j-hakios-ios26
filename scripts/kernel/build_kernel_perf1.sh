@@ -251,6 +251,157 @@ else
   echo "=== [1/7] Reusing initialized $XNU (base patch fingerprint matches) ==="
 fi
 
+# Idempotently apply Phase 1 bsd/conf/files hooks (p1-usb-nfc-hooks.patch --fuzz=0 + redwood_fingerprint.c)
+# without invalidating the cached XNU object tree when base patches already match.
+if ! grep -q "bsd/dev/redwood_usb_drd.c" "$XNU/bsd/conf/files"; then
+  echo "  Applying p1-usb-nfc-hooks.patch (--fuzz=0) to bsd/conf/files"
+  patch -p1 --fuzz=0 -s -d "$XNU" -i "$SRC/p1-usb-nfc-hooks.patch"
+  NEED_RECONF=1
+fi
+if ! grep -q "bsd/dev/redwood_fingerprint.c" "$XNU/bsd/conf/files"; then
+  echo "  Registering bsd/dev/redwood_fingerprint.c in bsd/conf/files"
+  python3 - "$XNU/bsd/conf/files" <<'PY'
+import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+txt = p.read_text(encoding="utf-8")
+anchor = "bsd/dev/redwood_gps.c\tstandard\n"
+entry = "bsd/dev/redwood_fingerprint.c\tstandard\n"
+assert anchor in txt, "redwood_gps.c anchor not found in bsd/conf/files"
+p.write_text(txt.replace(anchor, anchor + entry, 1), encoding="utf-8")
+PY
+  NEED_RECONF=1
+fi
+if [ -f "$OBJ/bsd/DEVELOPMENT/Makefile" ]; then
+  if ! grep -q "redwood_usb_drd" "$OBJ/bsd/DEVELOPMENT/Makefile" || ! grep -q "redwood_fingerprint" "$OBJ/bsd/DEVELOPMENT/Makefile"; then
+    NEED_RECONF=1
+  fi
+fi
+
+# Build isolated libNx789jUsbCdc.a from $SYNC/usbcdc (includes Phase U1 DRD suspend/resume hooks)
+PERF_USBCDC_DIR="$PERF_ROOT/build-usbcdc"
+PERF_USBCDC_LIB="$PERF_USBCDC_DIR/libNx789jUsbCdc.a"
+if [ -d "$SYNC/usbcdc" ]; then
+  USBCDC_FP="$(find "$SYNC/usbcdc" -type f \( -name '*.c' -o -name '*.h' \) | sort | xargs sha256sum | sha256sum | awk '{print $1}')"
+  USBCDC_STAMP="$PERF_USBCDC_DIR/.usbcdc.sha256"
+  if [ "$CLEAN" -eq 1 ] || [ ! -s "$PERF_USBCDC_LIB" ] || [ "$(cat "$USBCDC_STAMP" 2>/dev/null || true)" != "$USBCDC_FP" ]; then
+    echo "=== [1b/7] Building isolated libNx789jUsbCdc.a from $SYNC/usbcdc ==="
+    python3 - "$RO_BASE" "$XNU" "$SYNC/usbcdc" "$PERF_USBCDC_DIR" <<'PY'
+import json, os, shutil, struct, subprocess, sys
+from pathlib import Path
+
+ro_base = Path(sys.argv[1])
+xnu = Path(sys.argv[2])
+mod = Path(sys.argv[3])
+out_dir = Path(sys.argv[4])
+out_dir.mkdir(parents=True, exist_ok=True)
+
+c_record = xnu / "BUILD/obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/startup.o.json"
+if not c_record.is_file():
+    c_record = ro_base / "xnu-12377/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/startup.o.json"
+assert c_record.is_file(), f"Missing startup.o.json: {c_record}"
+
+raw = c_record.read_text(encoding="utf-8")
+rec = json.loads(raw[: raw.find("}") + 1])
+orig_args = rec["arguments"]
+cxx_only = (
+    "-fapple-kext", "-fno-rtti", "-fno-exceptions", "-fno-threadsafe-statics",
+    "-fcxx-modules", "-fvisibility-inlines-hidden", "-fsized-deallocation",
+    "-fno-c++-static-destructors", "-fc++-static-destructors=none",
+)
+
+def build_cmd(src: Path, obj: Path) -> list[str]:
+    cmd = [orig_args[0]]
+    skip_next = False
+    for i, arg in enumerate(orig_args):
+        if skip_next:
+            skip_next = False
+            continue
+        if i == 0:
+            continue
+        if arg in ("-xc", "-xc++", "-w"):
+            continue
+        if arg in ("-x", "-o"):
+            skip_next = True
+            continue
+        if arg == "-Xclang" and i + 1 < len(orig_args) and orig_args[i + 1].startswith("-W") and not orig_args[i + 1].startswith("-Wno-"):
+            skip_next = True
+            continue
+        if (arg.startswith("-W") and not arg.startswith("-Wno-")) or arg == rec["file"] or arg == rec["output"] or arg.startswith("-fsanitize"):
+            continue
+        if arg in cxx_only or arg.startswith(("-std=", "-stdlib=", "--driver-mode=", "--ld-path=")):
+            continue
+        cmd.append(arg)
+    cmd[1:1] = ["--driver-mode=gcc", "-x", "c", "-std=gnu11", "-ffreestanding"]
+    for inc in (mod, mod / "include", mod / "soc", mod / "usb", mod / "kernel", xnu / "osfmk"):
+        cmd.extend(["-I", str(inc)])
+    cmd.extend([
+        '-DQUD_SOC_HEADER="soc/Sm8750.h"',
+        "-DXNU_QCOM_USB_DEBUG=1",
+        "-DQUD_LOADER_RETURN_REBOOT=1",
+        "-mgeneral-regs-only",
+        "-Wall", "-Wextra", "-Werror",
+        "-Wno-unused-parameter",
+        "-Wno-missing-include-dirs",
+        "-Wno-missing-field-initializers",
+        "-Wno-missing-designated-field-initializers",
+        str(src), "-o", str(obj),
+    ])
+    return cmd
+
+def audit_macho(obj: Path) -> None:
+    data = obj.read_bytes()
+    magic, cpu, subtype, kind, count, _ = struct.unpack_from("<6I", data)
+    assert (magic, cpu, subtype, kind) == (0xfeedfacf, 0x100000c, 0x80000002, 1), f"Bad Mach-O in {obj}"
+    off = 32
+    dep = None
+    for _ in range(count):
+        cmd, length = struct.unpack_from("<II", data, off)
+        if cmd == 0x32:
+            dep = struct.unpack_from("<II", data, off + 8)
+        off += length
+    assert dep == (2, 0x1a0000), f"Bad deployment {dep} in {obj}"
+
+sources = [
+    mod / "soc/QcomUsbPrepare.c",
+    mod / "soc/QcomUsbQualify.c",
+    mod / "soc/QcomUsbBypass.c",
+    mod / "soc/QcomUsbDmaDomain.c",
+    mod / "soc/QcomSm8750Phy.c",
+    mod / "usb/Dwc3.c",
+    mod / "kernel/QcomXnuUsbDebug.c",
+    mod / "kernel/QcomUsbScreenshot.c",
+]
+cwd = rec["directory"]
+if not Path(cwd).is_dir():
+    cwd = str(ro_base / "xnu-12377/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT")
+objs = []
+for src in sources:
+    obj = out_dir / (src.stem + ".o")
+    subprocess.run(build_cmd(src, obj), cwd=cwd, check=True)
+    audit_macho(obj)
+    objs.append(obj)
+
+archive = out_dir / "libNx789jUsbCdc.a"
+archive.unlink(missing_ok=True)
+ar_bin = next((shutil.which(n) for n in ("llvm-ar", "llvm-ar-18", "ar") if shutil.which(n)), "ar")
+nm_bin = "/opt/unixnu-linux/CommandLineTools/usr/bin/nm"
+subprocess.run([ar_bin, "rcs", str(archive), *(str(o) for o in objs)], check=True)
+defined = subprocess.check_output([nm_bin, "-U", str(archive)], text=True)
+for sym in (
+    "_qcom_usb_debug_init", "_qcom_usb_debug_stop",
+    "_qcom_usb_debug_suspend_for_host", "_qcom_usb_debug_resume_device", "_qcom_usb_debug_is_suspended",
+):
+    assert sym in defined, f"Missing {sym} in {archive}"
+print(f"  Isolated libNx789jUsbCdc.a built OK ({archive.stat().st_size} B, {len(objs)} objs)")
+PY
+    printf '%s\n' "$USBCDC_FP" > "$USBCDC_STAMP"
+  else
+    echo "=== [1b/7] Reusing isolated $PERF_USBCDC_LIB (fingerprint matches) ==="
+  fi
+  USBCDC_LIB="$PERF_USBCDC_LIB"
+fi
+
 echo "=== [2/7] Staging patches/xnu-12377/added/ + incremental added-file hooks ==="
 rm -rf "$STAGE"
 mkdir -p "$STAGE/added"
@@ -440,8 +591,8 @@ grep -q 'CONFIG_TASK_MAX="1024"' "$OBJ/osfmk/DEVELOPMENT/Makefile"
 grep -q 'CONFIG_THREAD_MAX="3072"' "$OBJ/osfmk/DEVELOPMENT/Makefile"
 echo "  CONFIG_TASK_MAX=1024 / CONFIG_THREAD_MAX=3072 verified"
 
-echo "=== [4/7] Verifying non-vacuous FP_ARITH=0 across ALL 20 modified TUs + udiv=0 in _apfs_fletcher64 + fan/camera call-sites ==="
-python3 - "$OBJ" <<'PY'
+echo "=== [4/7] Verifying non-vacuous FP_ARITH=0 across ALL 36 modified/Phase-1 TUs + udiv=0 in _apfs_fletcher64 + call-sites ==="
+python3 - "$OBJ" "$PERF_ROOT/build-usbcdc" <<'PY'
 import re
 import shutil
 import subprocess
@@ -449,6 +600,7 @@ import sys
 from pathlib import Path
 
 obj_root = Path(sys.argv[1])
+usbcdc_dir = Path(sys.argv[2])
 llvm_objdump = (
     shutil.which("llvm-objdump-18")
     or shutil.which("/usr/bin/llvm-objdump-18")
@@ -478,7 +630,25 @@ mandatory = [
     obj_root / "iokit/DEVELOPMENT/RedwoodGPU.cpo",
     obj_root / "bsd/DEVELOPMENT/hakios_dada_camera.o",
     obj_root / "bsd/DEVELOPMENT/nx789j_spectra_hw.o",
+    obj_root / "bsd/DEVELOPMENT/nx789j_iris.o",
+    obj_root / "bsd/DEVELOPMENT/redwood_torch.o",
+    obj_root / "bsd/DEVELOPMENT/hakios_dada_audio.o",
+    obj_root / "bsd/DEVELOPMENT/redwood_audio.o",
+    obj_root / "bsd/DEVELOPMENT/redwood_speaker.o",
+    obj_root / "bsd/DEVELOPMENT/redwood_bt.o",
+    obj_root / "bsd/DEVELOPMENT/hakios_dada_btsk.o",
+    obj_root / "bsd/DEVELOPMENT/redwood_usb_data.o",
+    obj_root / "bsd/DEVELOPMENT/redwood_usb_drd.o",
+    obj_root / "bsd/DEVELOPMENT/redwood_xhci.o",
+    obj_root / "bsd/DEVELOPMENT/redwood_nfc.o",
+    obj_root / "bsd/DEVELOPMENT/redwood_adsp.o",
+    obj_root / "bsd/DEVELOPMENT/redwood_battery.o",
+    obj_root / "bsd/DEVELOPMENT/redwood_gps.o",
+    obj_root / "bsd/DEVELOPMENT/hakios_nx789j_modem.o",
+    obj_root / "bsd/DEVELOPMENT/redwood_fingerprint.o",
 ]
+if (usbcdc_dir / "QcomXnuUsbDebug.o").is_file():
+    mandatory.append(usbcdc_dir / "QcomXnuUsbDebug.o")
 
 insn_re = re.compile(r"^\s*[0-9a-f]+:\s+(?:[0-9a-f]{8}|[0-9a-f]{2}\s+[0-9a-f]{2}\s+[0-9a-f]{2}\s+[0-9a-f]{2})\s+")
 fp_re = re.compile(r"\t(fadd|fsub|fmul|fdiv|fmadd|fmsub|fnmadd|fnmsub|fsqrt|fcmp|fcmpe|fcvt|fcvtz|scvtf|ucvtf|fabs|fmax|fmin|frint|fmla|fmls)\b")
@@ -505,11 +675,16 @@ for obj in mandatory:
         extra = f", _apfs_fletcher64={len(finsns)} insns udiv=0"
     elif obj.name == "redwood_input.o":
         assert "_redwood_rm_fan_init" in dis, "redwood_input.o missing call to _redwood_rm_fan_init"
-        extra = ", calls _redwood_rm_fan_init=OK"
+        assert "_redwood_bt_init" in dis, "redwood_input.o missing call to _redwood_bt_init"
+        assert "_redwood_fingerprint_init" in dis, "redwood_input.o missing call to _redwood_fingerprint_init"
+        extra = ", calls fan+bt+fp init=OK"
     elif obj.name == "loader_return.o":
         cnt = dis.count("_redwood_rm_fan_quiesce")
         assert cnt >= 3, f"loader_return.o expected >=3 _redwood_rm_fan_quiesce refs, got {cnt}"
-        extra = f", _redwood_rm_fan_quiesce refs={cnt}"
+        assert "_redwood_bt_quiesce" in dis and "_redwood_bt_stop" in dis, "loader_return.o missing BT stop/quiesce"
+        assert "_redwood_usb_drd_quiesce" in dis and "_redwood_nfc_quiesce" in dis, "loader_return.o missing USB/NFC quiesce"
+        assert "_redwood_fingerprint_quiesce" in dis, "loader_return.o missing FP quiesce"
+        extra = f", fan({cnt})+bt+usb+nfc+fp quiesce=OK"
     elif obj.name == "sched_prim.o":
         assert "_hakios_pick_idle_cpu" in dis and "_hakios_should_override_idle_hint" in dis, \
             "sched_prim.o missing Wave-3 Oryon Prime hooks"
@@ -518,10 +693,11 @@ for obj in mandatory:
         assert "_hakios_camcc_spectra_get" in dis and "_hakios_camcc_spectra_put" in dis, \
             "nx789j_spectra_hw.o missing P0#1 shared CAMCC coordinator calls"
         extra = ", P0#1 CAMCC coordinator calls=OK"
-    print(f"  FP_ARITH=0 OK: {obj.relative_to(obj_root)} ({obj.stat().st_size} B, insns={len(insns)}{extra})")
+    rel_name = obj.relative_to(obj_root) if str(obj).startswith(str(obj_root)) else obj.name
+    print(f"  FP_ARITH=0 OK: {rel_name} ({obj.stat().st_size} B, insns={len(insns)}{extra})")
 PY
 
-echo "=== [5/7] Verifying linked Wave-1/2/3 + GPU-G1 + Camera t154 symbols in mach.development.bcm2837 ==="
+echo "=== [5/7] Verifying linked Wave-1/2/3 + GPU-G1 + Camera + Phase-1 Full-Platform symbols in mach.development.bcm2837 ==="
 NM_BIN="/opt/unixnu-linux/CommandLineTools/usr/bin/nm"
 python3 - "$NM_BIN" "$K_BUILD" <<'PY'
 import subprocess
@@ -572,13 +748,48 @@ groups = {
         "_sysctl__hw_nx789j_gpu_stats",
         "_RedwoodGPUStart",
     ],
-    "camera_t154_gdsc": [
+    "camera_t154_video_multicam": [
         "_hakios_camcc_top_get",
         "_hakios_camcc_top_put",
         "_hakios_camcc_spectra_get",
         "_hakios_camcc_spectra_put",
         "_hakios_camcc_quiesce_release_lockless",
         "_hakios_camcc_get_refcounts",
+        "_sysctl__hw_nx789j_cam_stats",
+    ],
+    "p1_bt_audio": [
+        "_redwood_bt_init",
+        "_redwood_bt_stop",
+        "_redwood_bt_quiesce",
+        "_redwood_bt_get_audio_link",
+        "_sysctl__hw_nx789j_bt_ctl",
+        "_sysctl__hw_nx789j_bt_stats",
+        "_hakios_dada_audio_init",
+    ],
+    "p1_usb_nfc": [
+        "_redwood_usb_drd_init",
+        "_redwood_usb_drd_quiesce",
+        "_sysctl__hw_nx789j_usb_role",
+        "_sysctl__hw_nx789j_usb_drd_stats",
+        "_redwood_xhci_kernel_start",
+        "_redwood_xhci_kernel_quiesce",
+        "_redwood_nfc_init",
+        "_redwood_nfc_quiesce",
+        "_sysctl__hw_nx789j_nfc_ctl",
+        "_sysctl__hw_nx789j_nfc_stats",
+        "_qcom_usb_debug_suspend_for_host",
+        "_qcom_usb_debug_resume_device",
+        "_qcom_usb_debug_is_suspended",
+    ],
+    "p1_bio_gnss": [
+        "_redwood_gps_init",
+        "_redwood_gps_quiesce",
+        "_sysctl__hw_nx789j_gps_probe",
+        "_sysctl__hw_nx789j_gps_ctrl",
+        "_redwood_fingerprint_init",
+        "_redwood_fingerprint_quiesce",
+        "_sysctl__hw_nx789j_fp_probe",
+        "_sysctl__hw_nx789j_fp_hbm_en",
     ],
     "core_baseline": [
         "_redwood_ufs_init",
@@ -604,9 +815,10 @@ PY
 
 TEST_FAIL=0
 if [ "$SKIP_TESTS" -eq 0 ]; then
-  echo "=== [6/7] Running ALL 12 Host ASan+UBSan Suites (7 Sysopt + 3 GPU + 2 Camera t154) ==="
+  echo "=== [6/7] Running ALL 21 Host ASan+UBSan Suites (7 Sysopt + 3 GPU + 5 Camera + 2 BT/Audio + 2 USB/NFC + 2 Bio/GNSS) ==="
   HOST_TEST_PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
   export SPECTRA_SPG3_BIN="$RO_BASE/tmp_test/stage2_trial154_root/fw/spectra_golden_p3.bin"
+  export HAKIOS_XNU_BASE="$RO_BASE"
   for suite_rel in \
     scripts/kernel/test_sysopt_host.py \
     scripts/kernel/test_sysopt_wave2_host.py \
@@ -619,10 +831,23 @@ if [ "$SKIP_TESTS" -eq 0 ]; then
     scripts/gpu2/test_metal_plugin_g1_host.py \
     scripts/gpu2/test_gpu_g4_host.py \
     scripts/kernel/test_cam_gdsc_host.py \
-    scripts/kernel/test_spectra_t141_host.py; do
+    scripts/kernel/test_spectra_t141_host.py \
+    scripts/kernel/test_cam_t126_host.py \
+    scripts/kernel/test_cam_video_slomo_host.py \
+    scripts/kernel/test_cam_multicam_modes_host.py \
+    scripts/kernel/test_bt_host.py \
+    scripts/kernel/test_audio_adv_host.py \
+    scripts/kernel/test_usb_drd_xhci_host.py \
+    scripts/kernel/test_nfc_nci_host.py \
+    scripts/kernel/test_gps_host.py \
+    scripts/kernel/test_fingerprint_host.py; do
     suite="$(basename "$suite_rel")"
     echo "--- Running $suite ---"
-    if ! env -u HOST_CC -u CC PATH="$HOST_TEST_PATH" python3 "$SYNC/$suite_rel"; then
+    suite_args=()
+    if [ "$suite" = "test_cam_t126_host.py" ]; then
+      suite_args=("$SYNC")
+    fi
+    if ! env -u HOST_CC -u CC PATH="$HOST_TEST_PATH" python3 "$SYNC/$suite_rel" "${suite_args[@]}"; then
       echo "ERROR: Host suite FAILED: $suite" >&2
       TEST_FAIL=1
     else

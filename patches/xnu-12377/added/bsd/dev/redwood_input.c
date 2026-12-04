@@ -290,6 +290,16 @@ redwood_input_init(void)
 	}
 	redwood_rm_fan_init();                 /* Step 27B: NX789J active cooling fan (default OFF at boot, 0 hw writes) */
 	{
+		extern void redwood_bt_init(void);
+
+		redwood_bt_init();             /* Step 22 QCC2072 BT Stage 2+3 (0 boot hw writes; auto post-Wi-Fi / hw.nx789j_bt_ctl) */
+	}
+	{
+		extern void redwood_fingerprint_init(void);
+
+		redwood_fingerprint_init();    /* Phase F1 Goodix optical UFP (/dev/redwood-fp; default OFF at boot, 0 hw writes) */
+	}
+	{
 		extern void nx789j_iris_init(void);
 
 		nx789j_iris_init();            /* Step 41h: SM8750 Iris VPU v3.5 (/dev/redwood-iris, lazy HW bring-up) */
