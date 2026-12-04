@@ -46,16 +46,25 @@ def gate1_static_and_lf() -> str:
     assert "annibale" not in fp_txt.lower()
     for tok in (
         "rw_fp_is_target_prog",
+        "rw_fp_is_rb_prog",
         "rw_fp_is_hfs_private_var",
+        "rw_fp_lookup_kernel_persona",
         "getprogname()",
         'objc_getClass("FPDVolume")',
         "initWithStatFS:knownRole:volumeManager:",
         "volumeRoleForStatFS:",
+        'objc_getClass("RBPersonaManager")',
+        "personaForIdentity:context:personaUID:personaUniqueString:",
+        "kpersona_find",
+        "objc_retainAutorelease",
         "method_setImplementation",
         "sizeof(struct statfs) == 2168u",
     ):
         assert tok in fp_txt, f"Missing token {tok!r} in {INJECT_FP_C}"
-    assert "PrivateFrameworks" not in fp_txt, "inject_fp26.c must not hard-link PrivateFrameworks"
+    # Verify PrivateFrameworks only appears inside dynamic dlopen() fallback (never a hard link / #import)
+    for ln in fp_txt.splitlines():
+        if "PrivateFrameworks" in ln:
+            assert "dlopen(" in ln, f"Unexpected non-dlopen PrivateFrameworks reference: {ln!r}"
 
     init_txt = INIT_C.read_text(encoding="utf-8")
     for tok in (
@@ -92,7 +101,7 @@ def gate1_static_and_lf() -> str:
     for tok in (
         "inject_fp26.c",
         "/redwood/lib/libredwood26_fp.dylib",
-        "/redwood/lib/libredwood26_fp.dylib fileproviderd",
+        "/redwood/lib/libredwood26_fp.dylib fileproviderd runningboardd",
         "/usr/libexec/usermanagerd --init",
         "0 <= i_hot < i_um < i_exec",
         "len(ic_txt) < 2000",
@@ -113,10 +122,58 @@ def gate2_inject_fp26_asan(cc: str) -> None:
 #define RW_FP26_HOST_TEST 1
 #include "inject_fp26.c"
 
+static int mock_kpersona_normal(const char *name, uint32_t uid, uint32_t *id_out, size_t *idlen)
+{
+	assert(uid == (uint32_t)-1);
+	assert(id_out != NULL && idlen != NULL && *idlen == 1u);
+	if (strcmp(name, "FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5") == 0) {
+		*id_out = 1000u;
+		*idlen = 1u;
+		return 1;
+	}
+	/* Legacy spoofed UUID 11111111-... does NOT exist in kernel -> ESRCH (-1) */
+	*id_out = (uint32_t)-1;
+	*idlen = 0u;
+	return -1;
+}
+
+static int mock_kpersona_rc_zero(const char *name, uint32_t uid, uint32_t *id_out, size_t *idlen)
+{
+	(void)name; (void)uid;
+	*id_out = 1000u;
+	*idlen = 1u;
+	return 0;
+}
+
+static int mock_kpersona_rc_two(const char *name, uint32_t uid, uint32_t *id_out, size_t *idlen)
+{
+	(void)name; (void)uid;
+	*id_out = 1000u;
+	*idlen = 1u;
+	return 2;
+}
+
+static int mock_kpersona_cnt_mismatch(const char *name, uint32_t uid, uint32_t *id_out, size_t *idlen)
+{
+	(void)name; (void)uid;
+	*id_out = 1000u;
+	*idlen = 0u;
+	return 1;
+}
+
+static int mock_kpersona_uid_neg1(const char *name, uint32_t uid, uint32_t *id_out, size_t *idlen)
+{
+	(void)name; (void)uid;
+	*id_out = (uint32_t)-1;
+	*idlen = 1u;
+	return 1;
+}
+
 int main(void)
 {
-	/* 1. Strict process gating */
+	/* 1. Strict process gating (fileproviderd + runningboardd only) */
 	assert(rw_fp_is_target_prog("fileproviderd") == true);
+	assert(rw_fp_is_target_prog("runningboardd") == false);
 	assert(rw_fp_is_target_prog(NULL) == false);
 	assert(rw_fp_is_target_prog("") == false);
 	assert(rw_fp_is_target_prog("fileprovider") == false);
@@ -124,6 +181,15 @@ int main(void)
 	assert(rw_fp_is_target_prog("SpringBoard") == false);
 	assert(rw_fp_is_target_prog("Files") == false);
 	assert(rw_fp_is_target_prog("usermanagerd") == false);
+
+	assert(rw_fp_is_rb_prog("runningboardd") == true);
+	assert(rw_fp_is_rb_prog("fileproviderd") == false);
+	assert(rw_fp_is_rb_prog(NULL) == false);
+	assert(rw_fp_is_rb_prog("") == false);
+	assert(rw_fp_is_rb_prog("runningboard") == false);
+	assert(rw_fp_is_rb_prog("runningboardd2") == false);
+	assert(rw_fp_is_rb_prog("SpringBoard") == false);
+	assert(rw_fp_is_rb_prog("containermanagerd") == false);
 
 	/* 2. Exact HFS /private/var & /var eligibility predicate */
 	assert(rw_fp_is_hfs_private_var("hfs", "/private/var") == true);
@@ -159,7 +225,27 @@ int main(void)
 	assert(rw_fp_select_volume_role("hfs", "/Volumes/USB", 5u) == 5u);
 	assert(rw_fp_select_volume_role(NULL, NULL, 9u) == 9u);
 
-	printf("  PASS: inject_fp26.c process gate, HFS /private/var predicate, spoof & Home role (ASan+UBSan clean)\n");
+	/* 5. RunningBoard real kernel-persona lookup matrix */
+	uint32_t out_uid = 0xDEADBEEFu;
+	assert(rw_fp_lookup_kernel_persona("FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5", &out_uid, mock_kpersona_normal) == true);
+	assert(out_uid == 1000u);
+	/* NULL out_uid allowed on hit */
+	assert(rw_fp_lookup_kernel_persona("FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5", NULL, mock_kpersona_normal) == true);
+	/* Legacy spoofed UUID MUST fail without clobbering out_uid */
+	out_uid = 777u;
+	assert(rw_fp_lookup_kernel_persona("11111111-1111-4111-8111-000000000501", &out_uid, mock_kpersona_normal) == false);
+	assert(out_uid == 777u);
+	/* Strict input & return-code rejection matrix */
+	assert(rw_fp_lookup_kernel_persona(NULL, &out_uid, mock_kpersona_normal) == false);
+	assert(rw_fp_lookup_kernel_persona("", &out_uid, mock_kpersona_normal) == false);
+	assert(rw_fp_lookup_kernel_persona("FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5", &out_uid, NULL) == false);
+	assert(rw_fp_lookup_kernel_persona("FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5", &out_uid, mock_kpersona_rc_zero) == false);
+	assert(rw_fp_lookup_kernel_persona("FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5", &out_uid, mock_kpersona_rc_two) == false);
+	assert(rw_fp_lookup_kernel_persona("FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5", &out_uid, mock_kpersona_cnt_mismatch) == false);
+	assert(rw_fp_lookup_kernel_persona("FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5", &out_uid, mock_kpersona_uid_neg1) == false);
+	assert(out_uid == 777u);
+
+	printf("  PASS: inject_fp26.c fileproviderd + runningboardd persona lookup matrix (ASan+UBSan clean)\n");
 	return 0;
 }
 '''
@@ -449,16 +535,34 @@ int main(void)
 
 def gate5_packager_rc_inject_contract() -> None:
     print("[5/5] Testing etc/inject.conf & etc/rc transformation idempotency & constraints...")
+    old_entry = "/redwood/lib/libredwood26_fp.dylib fileproviderd"
+    entry = "/redwood/lib/libredwood26_fp.dylib fileproviderd runningboardd"
+
+    # Case A: fresh append + idempotency
     sample_ic = "/redwood/lib/libredwood26.dylib backboardd SpringBoard ; /redwood/lib/libredwood26_chrono.dylib chronod"
-    entry = "/redwood/lib/libredwood26_fp.dylib fileproviderd"
     for _ in range(2):
         if entry not in sample_ic:
-            sample_ic = sample_ic + " ; " + entry
+            if old_entry in sample_ic:
+                sample_ic = sample_ic.replace(old_entry, entry, 1)
+            else:
+                sample_ic = sample_ic + " ; " + entry
     assert sample_ic.count(entry) == 1
+    assert sample_ic.count("/redwood/lib/libredwood26_fp.dylib") == 1
     assert len(sample_ic) < 2000
 
-    # Verify realistic 1649 B inject.conf + 51 B stays well under 2000 B
-    assert 1649 + len(" ; " + entry) == 1700 < 2000
+    # Case B: upgrade from old v2 entry without duplicating
+    upgraded_ic = "/redwood/lib/libredwood26_chrono.dylib chronod ; " + old_entry
+    for _ in range(2):
+        if entry not in upgraded_ic:
+            if old_entry in upgraded_ic:
+                upgraded_ic = upgraded_ic.replace(old_entry, entry, 1)
+            else:
+                upgraded_ic = upgraded_ic + " ; " + entry
+    assert upgraded_ic.count(entry) == 1
+    assert upgraded_ic.count("/redwood/lib/libredwood26_fp.dylib") == 1
+
+    # Verify realistic 1648 B stripped inject.conf + 65 B stays well under 2000 B
+    assert 1648 + len(" ; " + entry) == 1713 < 2000
 
     sample_rc = (
         "# rc\n"
@@ -474,7 +578,7 @@ def gate5_packager_rc_inject_contract() -> None:
             sample_rc = sample_rc.replace(hot_line + "\n", hot_line + "\n" + um_line + "\n", 1)
     assert sample_rc.count(um_line) == 1
     assert 0 <= sample_rc.find(hot_line) < sample_rc.find(um_line) < sample_rc.find(exec_line)
-    print("  PASS: etc/inject.conf (1700 B < 2000 B) & etc/rc ordering + idempotency verified")
+    print("  PASS: etc/inject.conf (1713 B < 2000 B, fileproviderd runningboardd) & etc/rc ordering + idempotency verified")
 
 
 def main() -> int:

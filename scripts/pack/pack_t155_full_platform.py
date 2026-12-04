@@ -318,17 +318,22 @@ install -m 0755 "$BIN_OUT/libredwood26_location.dylib" "$STAGE/lib/libredwood26_
 install -m 0755 "$BIN_OUT/redwood_nfcd_bridge" "$STAGE/bin/redwood_nfcd_bridge"
 install -m 0755 "$BIN_OUT/libredwood26_fp.dylib" "$STAGE/lib/libredwood26_fp.dylib"
 
-# 3a-2. Idempotently wire FileProvider dylib in etc/inject.conf and usermanagerd --init in etc/rc
+# 3a-2. Idempotently wire FileProvider + RunningBoard persona dylib in etc/inject.conf and usermanagerd --init in etc/rc
 python3 - "$STAGE/etc/inject.conf" "$STAGE/etc/rc" <<'PYFP'
 import sys
 from pathlib import Path
 
 ic_p = Path(sys.argv[1])
 ic_txt = ic_p.read_text(encoding="utf-8").strip()
-entry = "/redwood/lib/libredwood26_fp.dylib fileproviderd"
+old_entry = "/redwood/lib/libredwood26_fp.dylib fileproviderd"
+entry = "/redwood/lib/libredwood26_fp.dylib fileproviderd runningboardd"
 if entry not in ic_txt:
-    ic_txt = ic_txt + " ; " + entry
+    if old_entry in ic_txt:
+        ic_txt = ic_txt.replace(old_entry, entry, 1)
+    else:
+        ic_txt = ic_txt + " ; " + entry
 assert entry in ic_txt
+assert ic_txt.count("/redwood/lib/libredwood26_fp.dylib") == 1
 assert len(ic_txt) < 2000, f"inject.conf too long: {{len(ic_txt)}} >= 2000 B"
 ic_p.write_text(ic_txt + "\n", encoding="utf-8")
 print(f"  etc/inject.conf updated OK ({{len(ic_txt)}} B < 2000 B)")
