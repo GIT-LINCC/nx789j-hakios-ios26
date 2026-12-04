@@ -92,7 +92,41 @@ def pull_remote_file(remote_path: str, local_path: Path) -> None:
         raise RuntimeError(f"Failed pulling {remote_path}: {proc.stderr.decode('utf-8', errors='replace')}")
 
 
-def build_remote_payload(epoch_val: int) -> dict:
+def stage_v6_stable_bb_override() -> str:
+    """Stage immutable a4cd9a4 (v6-cam) inject_bb26 sources under /root/hakios-nx789j-sysopt/v6_bb_override."""
+    import io
+    import tarfile
+
+    remote_dir = "/root/hakios-nx789j-sysopt/v6_bb_override"
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for rel in (
+            "userland/inject_bb26.c",
+            "userland/inject_bb26_cxx.cpp",
+            "scripts/userland/mk_commcenter_bb.py",
+        ):
+            data = subprocess.check_output(["git", "-C", str(REPO), "show", f"a4cd9a4:{rel}"])
+            ti = tarfile.TarInfo(name=rel)
+            ti.size = len(data)
+            ti.mode = 0o755 if rel.endswith(".py") else 0o644
+            tf.addfile(ti, io.BytesIO(data))
+    subprocess.run(
+        ["ssh", "xiaoxin", f"wsl -d Ubuntu-24.04 -u root -- bash -s"],
+        input=f"set -euo pipefail\nrm -rf {remote_dir}\nmkdir -p {remote_dir}\n".encode("utf-8"),
+        check=True,
+    )
+    subprocess.run(
+        ["ssh", "xiaoxin", f"wsl -d Ubuntu-24.04 -u root -- tar -xzf - -C {remote_dir}"],
+        input=buf.getvalue(),
+        check=True,
+    )
+    return remote_dir
+
+
+def build_remote_payload(epoch_val: int, bb_dylib_mode: str = "current") -> dict:
+    bb_repo_root = "$SYNC"
+    if bb_dylib_mode == "v6-stable":
+        bb_repo_root = stage_v6_stable_bb_override()
     remote_script = rf'''#!/usr/bin/env bash
 set -euo pipefail
 
@@ -334,17 +368,18 @@ file "$BIN_OUT/libredwood26_fp.dylib" | grep -q "arm64e (caps: PAC00)"
 echo "  [10/12] libredwood26_fp.dylib (arm64e) OK ($(stat -c%s "$BIN_OUT/libredwood26_fp.dylib") B)"
 
 # 2.11 + 2.12 arm64e patched CommCenter + dual-TU (C + C++) libredwood26_bb.dylib via mk_commcenter_bb.py
-PYTHONDONTWRITEBYTECODE=1 python3 "$SYNC/scripts/userland/mk_commcenter_bb.py" \
+BB_REPO_ROOT="{bb_repo_root}"
+PYTHONDONTWRITEBYTECODE=1 python3 "$BB_REPO_ROOT/scripts/userland/mk_commcenter_bb.py" \
   --input "$RO_BB_RE/extracted/CommCenter" \
   --out-dir "$BB_OUT" \
   --host-bin "$RO_BASE/host-bin" \
   --ios-sdk "$IOS_SDK" \
-  --repo-root "$SYNC" \
+  --repo-root "$BB_REPO_ROOT" \
   --build-inject-dylib
 file "$BB_OUT/libredwood26_bb.dylib" | grep -q "arm64e (caps: PAC00)"
 ! "$OTOOL_BIN" -L "$BB_OUT/libredwood26_bb.dylib" | grep -q "PrivateFrameworks"
 ! strings "$BB_OUT/libredwood26_bb.dylib" | grep -qi "annibale"
-echo "  [11/12] libredwood26_bb.dylib (C+C++ arm64e PAC00) OK ($(stat -c%s "$BB_OUT/libredwood26_bb.dylib") B)"
+echo "  [11/12] libredwood26_bb.dylib (C+C++ arm64e PAC00 mode={bb_dylib_mode}) OK ($(stat -c%s "$BB_OUT/libredwood26_bb.dylib") B)"
 echo "  [12/12] CommCenter (patched+signed inline arm64e) OK ($(stat -c%s "$BB_OUT/CommCenter") B)"
 
 # 2.13 Build BB UEFI loader.efi with unconditional LUN 5 / Slot B hardware write-protect gate
@@ -371,8 +406,23 @@ test "$L_FP_CNT" -eq 0
 grep -qa "bb_efs: loader DENY\[" "$LOADER_OUT"
 echo "  [LOADER] BB loader.efi OK ($(stat -c%s "$LOADER_OUT") B, ieee_crc32=$CRC_IEEE, crc32c=0, FP_ARITH=0, LOADER_EFS_GATE_OK)"
 
-echo "=== [3/7] Staging stage2_trial154_root (RO copy) + ALL 12 merged userland binaries + 6 BB LaunchDaemons + Persona/FP/BB + Wave-2/3 + GPU gpu3 ==="
+echo "=== [3/7] Staging stage2_trial154_root (RO copy) + V53 1.0x Front FOV plists + ALL 12 merged userland binaries + 6 BB LaunchDaemons + Persona/FP/BB + Wave-2/3 + GPU gpu4 ==="
 cp -a "$RO_BASE/tmp_test/stage2_trial154_root" "$STAGE"
+
+# 3a-0. Regenerate ALL 19 V53 CMCaptureResources plists via updated mkcameraresources.py (Front 1.0x native FOV)
+PYTHONDONTWRITEBYTECODE=1 python3 "$SYNC/scripts/userland/mkcameraresources.py" \
+  "$RO_BASE/tmp_test/stage2_trial154_root/lib/CMCaptureResources/V53" \
+  "$STAGE/lib/CMCaptureResources/V53"
+PYTHONDONTWRITEBYTECODE=1 python3 - "$STAGE/lib/CMCaptureResources/V53/FrontUltraWideCamera-DeviceInfoBase.plist" <<'PYV53'
+import plistlib, sys
+from pathlib import Path
+doc = plistlib.loads(Path(sys.argv[1]).read_bytes())
+sf = doc["SmartFramingZoomFactorsByFieldOfView"]
+assert sf and all(abs(float(v) - 1.0) < 1e-6 for v in sf.values()), f"Bad SmartFramingZoomFactorsByFieldOfView: {{sf}}"
+bz = doc["BaseZoomFactorOverridesByAspectRatio"]
+assert abs(float(bz["1:1"]) - 1.0) < 1e-6, f"Bad BaseZoomFactorOverridesByAspectRatio: {{bz}}"
+print(f"  V53 Front 1.0x FOV plist audit OK (SmartFraming={{sf}}, BaseZoom={{bz}})")
+PYV53
 
 # 3a. Install all 12 merged & freshly signed userland binaries
 install -m 0755 "$BIN_OUT/init_perf1" "$STAGE/sbin/init"
@@ -787,6 +837,12 @@ PYEOF
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Build & pack offline t155-full-platform vendor_boot.img")
     ap.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR, help="Windows output directory")
+    ap.add_argument(
+        "--bb-dylib-mode",
+        choices=("current", "v6-stable"),
+        default="current",
+        help="Use current HEAD inject_bb26 (default) or immutable v6-cam a4cd9a4 libredwood26_bb.dylib (for v8-cam)",
+    )
     args = ap.parse_args(argv)
 
     for req in (STOCK_VENDOR_BOOT, GOLDEN_BOOT_IMG):
@@ -794,7 +850,7 @@ def main(argv: list[str] | None = None) -> int:
             raise FileNotFoundError(f"Missing Windows host prerequisite: {req}")
 
     epoch_val = int(time.time())
-    rmeta = build_remote_payload(epoch_val)
+    rmeta = build_remote_payload(epoch_val, bb_dylib_mode=args.bb_dylib_mode)
 
     out_dir = args.out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -920,6 +976,8 @@ def main(argv: list[str] | None = None) -> int:
         "ro_sentinel_pre": rmeta["ro_sentinel_pre"],
         "ro_sentinel_post": rmeta["ro_sentinel_post"],
         "xnup_readback_verified": True,
+        "front_fov_1x_plist_verified": True,
+        "bb_dylib_mode": args.bb_dylib_mode,
         "sysopt_rootfs_patch": rmeta["sysopt_rootfs_patch"],
     }
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
