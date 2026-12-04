@@ -77,9 +77,14 @@ void redwood_gpu_stop(void);
  * later ticket being done says nothing about an earlier one of the other ring, nor redwood_gpu_last() about the other
  * ring's last. Without the boot-arg (or on the redwood) dada_gpu_rings() is false and none of this changes anything.
  */
+bool hakios_dada_gpu_ready(void);
 bool dada_gpu_rings(void);
 uint32_t dada_gpu_last_on(uint32_t ring);
 void dada_gpu_next_ring(uint32_t ring);
+bool dada_gpu_map_range(uint64_t address, uint64_t phys, uint64_t size, bool read_only);
+void dada_gpu_unmap_deferred(uint64_t address, uint64_t size);
+void dada_gpu_tlb_flush(void);
+void dada_gpu_to_memory_range(void * start, uint64_t size);
 
 void RedwoodGPUStart(void);
 void RedwoodGPUStop(void);
@@ -243,12 +248,48 @@ static bool gGPUCached;                         /* boot-arg gpu_cached=1 */
  */
 static uint32_t gGPUFairMs;
 static TUNABLE(uint32_t, gGPURingSyncMs, "gpu_ring_sync_ms", 3);
+static TUNABLE(uint32_t, gGPURingSyncAdapt, "gpu_ring_sync_adapt", 1);
 extern "C" void hakios_cputop_start(void);
 static uint64_t gGPUFairWaits, gGPUFairWaited;  /* submissions that waited so, and for how long together (absolute time) */
-static uint64_t gGPURingSyncWaits, gGPURingSyncWaited;
+static uint64_t gGPURingSyncWaits, gGPURingSyncWaited, gGPURingSyncSkipped;
+static uint32_t gGPURingSyncTimeoutStreak, gGPURingSyncSkipLeft, gGPURingSyncCleanStreak;
 static TUNABLE(uint32_t, gGPUClientSnapshot, "gpu_client_snapshot", 1);
 static TUNABLE(uint32_t, gGPUWaitSpinUs, "gpu_wait_spin_us", 40);
 static bool gGPUSaidSetIova;                    /* MSM_INFO_SET_IOVA has been refused out loud once */
+
+/*
+ * Pure-integer adaptive Ring-0 compositor hazard wait budget (host-testable, FP_ARITH=0):
+ * keeps full gpu_ring_sync_ms when Ring-1 draws finish within budget (normal daily UI),
+ * and backs off after repeated timeouts (heavy 3D game / Control Center blur) so Ring-0
+ * stops burning 3 ms of futile timeout stall per frame before preempting anyway.
+ */
+static inline uint32_t
+redwood_ring_sync_budget_ms(uint32_t base_ms, bool adapt, uint32_t timeout_streak, uint32_t * skip_left)
+{
+	if (base_ms == 0u) {
+		return 0u;
+	}
+	uint32_t clamped = base_ms > 250u ? 250u : base_ms;
+
+	if (!adapt) {
+		return clamped;
+	}
+	if (skip_left != NULL && *skip_left > 0u) {
+		(*skip_left)--;
+		return 0u;
+	}
+	if (timeout_streak == 0u) {
+		return clamped;
+	}
+	if (timeout_streak == 1u) {
+		uint32_t half = clamped / 2u;
+		return half > 0u ? half : 1u;
+	}
+	if (skip_left != NULL) {
+		*skip_left = timeout_streak >= 4u ? 3u : 1u;
+	}
+	return 1u;
+}
 
 /* Progressive sleep interval (us) after bounded lock-free spin in gpuWait(): 50 -> 50 -> 100 -> 100 -> 200 us. */
 static uint32_t
@@ -740,6 +781,7 @@ class RedwoodGPUUserClient : public IOUserClient
 	bool keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_t address, uint64_t size, uint32_t flags);
 	IOReturn hostBuffer(struct redwood_host * request);
 	void dropKept(struct gpu_kept * k);
+	void dropKeptDeferred(struct gpu_kept * k);
 	void reap(void);
 	IOReturn gemNew(struct msm_gem_new * request);
 	IOReturn surfaceBuffer(struct redwood_surface * request);
@@ -915,8 +957,15 @@ RedwoodGPUUserClient::clientClose(void)
 			}
 		}
 		reap();
+		bool unmappedKept = false;
 		for (uint32_t i = 0; i < GPU_KEPT; i++) {
-			dropKept(&fKept[i]);
+			if (fKept[i].memory != NULL) {
+				dropKeptDeferred(&fKept[i]);
+				unmappedKept = true;
+			}
+		}
+		if (unmappedKept && redwood_gpu_ready() && hakios_dada_gpu_ready()) {
+			dada_gpu_tlb_flush();
 		}
 		if (fLeftCount != 0) {
 			IOLog("RedwoodGPU: the GPU is not done with %u buffers of a program that is gone: they stay its own\n", fLeftCount);
@@ -1027,12 +1076,6 @@ RedwoodGPUUserClient::reclaimSpace(uint64_t size)
 			uint32_t had = c->fLeftCount;
 			c->reap();
 			given += had - c->fLeftCount;
-			for (uint32_t k = 0; k < GPU_KEPT; k++) {
-				if (c->fKept[k].memory != NULL) {
-					kept += c->fKept[k].size;
-					c->dropKept(&c->fKept[k]);
-				}
-			}
 			if (pending == 0 && c->fLeftCount != 0) {
 				pending = c->fLeft[0].fence;
 			}
@@ -1042,6 +1085,63 @@ RedwoodGPUUserClient::reclaimSpace(uint64_t size)
 			return 0;
 		}
 		address = redwood_gpu_address(size);
+		if (address != 0) {
+			break;
+		}
+		/* Incrementally evict oldest kept buffers globally across clients until the requested VA span opens,
+		 * preserving warm compositor buffers instead of wiping every client's pool to 0 MB. */
+		uint64_t batchBytes = 0;
+		uint32_t batchCount = 0;
+		bool needTlbFlush = false;
+		for (;;) {
+			RedwoodGPUUserClient * victimClient = NULL;
+			struct gpu_kept * victim = NULL;
+			bool checkedSelf = false;
+
+			for (uint32_t i = 0; i <= GPU_CLIENTS; i++) {
+				RedwoodGPUUserClient * c = i < GPU_CLIENTS ? gGPUClients[i] : (checkedSelf ? NULL : this);
+
+				if (c == NULL) {
+					continue;
+				}
+				if (c == this) {
+					checkedSelf = true;
+				}
+				for (uint32_t k = 0; k < GPU_KEPT; k++) {
+					if (c->fKept[k].memory != NULL &&
+					    (victim == NULL || c->fKept[k].since < victim->since)) {
+						victim = &c->fKept[k];
+						victimClient = c;
+					}
+				}
+			}
+			if (victim == NULL) {
+				break;
+			}
+			kept += victim->size;
+			batchBytes += victim->size;
+			batchCount++;
+			victimClient->dropKeptDeferred(victim);
+			needTlbFlush = true;
+			if (batchBytes >= size || batchCount >= 8u) {
+				if (needTlbFlush && hakios_dada_gpu_ready()) {
+					dada_gpu_tlb_flush();
+					needTlbFlush = false;
+				}
+				address = redwood_gpu_address(size);
+				if (address != 0) {
+					break;
+				}
+				batchBytes = 0;
+				batchCount = 0;
+			}
+		}
+		if (needTlbFlush && redwood_gpu_ready() && hakios_dada_gpu_ready()) {
+			dada_gpu_tlb_flush();
+		}
+		if (address == 0) {
+			address = redwood_gpu_address(size);
+		}
 		absolutetime_to_nanoseconds(mach_absolute_time() - began, &elapsed);
 		if (address != 0 || pending == 0 || elapsed >= GPU_RECLAIM_WAIT_MS * NSEC_PER_MSEC ||
 		    !gpuWait(pending, GPU_RECLAIM_WAIT_MS - elapsed / NSEC_PER_MSEC)) {
@@ -1089,8 +1189,9 @@ RedwoodGPUUserClient::reclaimMemory(uint64_t needed)
 {
 	static uint64_t saidAt;
 	uint64_t kept = 0, since;
+	uint64_t goal = needed < (16ull << 20) ? (16ull << 20) : needed;
 	uint32_t given = 0, clients = 0;
-	bool sawSelf = false;
+	bool sawSelf = false, needTlbFlush = false;
 
 	IOLockLock(gGPULock);
 	for (uint32_t i = 0; i <= GPU_CLIENTS; i++) {
@@ -1105,13 +1206,40 @@ RedwoodGPUUserClient::reclaimMemory(uint64_t needed)
 		uint32_t had = c->fLeftCount;
 		c->reap();
 		given += had - c->fLeftCount;
-		for (uint32_t k = 0; k < GPU_KEPT; k++) {
-			if (c->fKept[k].memory != NULL) {
-				kept += c->fKept[k].size;
-				c->dropKept(&c->fKept[k]);
+		clients++;
+	}
+	/* Evict oldest kept buffers globally until target memory is freed, batching SMMU TLB invalidation. */
+	while (kept < goal) {
+		RedwoodGPUUserClient * victimClient = NULL;
+		struct gpu_kept * victim = NULL;
+		bool checkedSelf = false;
+
+		for (uint32_t i = 0; i <= GPU_CLIENTS; i++) {
+			RedwoodGPUUserClient * c = i < GPU_CLIENTS ? gGPUClients[i] : (checkedSelf ? NULL : this);
+
+			if (c == NULL) {
+				continue;
+			}
+			if (c == this) {
+				checkedSelf = true;
+			}
+			for (uint32_t k = 0; k < GPU_KEPT; k++) {
+				if (c->fKept[k].memory != NULL &&
+				    (victim == NULL || c->fKept[k].since < victim->since)) {
+					victim = &c->fKept[k];
+					victimClient = c;
+				}
 			}
 		}
-		clients++;
+		if (victim == NULL) {
+			break;
+		}
+		kept += victim->size;
+		victimClient->dropKeptDeferred(victim);
+		needTlbFlush = true;
+	}
+	if (needTlbFlush && redwood_gpu_ready() && hakios_dada_gpu_ready()) {
+		dada_gpu_tlb_flush();
 	}
 	IOLockUnlock(gGPULock);
 	absolutetime_to_nanoseconds(mach_absolute_time() - saidAt, &since);
@@ -1164,28 +1292,48 @@ RedwoodGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint
 		return NULL;
 	}
 	b->address = address;
-	for (uint64_t offset = 0; offset < size && mapped; offset += 4096) {
-		IOByteCount got = 0;
-		addr64_t phys;
+	{
+		bool fastRange = hakios_dada_gpu_ready();
+		bool ro = (flags & MSM_BO_GPU_READONLY) != 0;
+		uint64_t fastLimit = (shift == 0) ? ((length != 0 && length < size) ? (length & ~4095ull) : size) : 0;
 
-		/*
-		 * `shift`: memory that does not start on a page of the GPU's (a program's own, which a
-		 * surface was made around): GPU page n holds the physical page that byte n * 4096 - shift
-		 * of the memory is in, so the memory's first byte is at the buffer's `shift`. No byte past
-		 * `length` is asked for: the last page is the one the last byte is in.
-		 */
-		if (shift != 0 || length != 0) {
-			uint64_t at = offset > shift ? offset - shift : 0;
+		for (uint64_t offset = 0; offset < size && mapped; ) {
+			IOByteCount got = 0;
+			addr64_t phys;
 
-			if (length != 0 && at >= length) {
-				at = length - 1;
+			if (fastRange && offset < fastLimit) {
+				phys = memory->getPhysicalSegment(from + offset, &got, kIOMemoryMapperNone);
+				if (phys != 0 && (phys & 4095ull) == 0 && got >= 4096) {
+					uint64_t span = (uint64_t) (got & ~(IOByteCount) 4095);
+					if (offset + span > fastLimit) {
+						span = fastLimit - offset;
+					}
+					mapped = dada_gpu_map_range(b->address + offset, phys, span, ro);
+					offset += span;
+					continue;
+				}
 			}
-			phys = memory->getPhysicalSegment(from + at, &got, kIOMemoryMapperNone) & ~(addr64_t) 4095;
-		} else {
-			phys = memory->getPhysicalSegment(from + offset, &got, kIOMemoryMapperNone);
-		}
 
-		mapped = phys != 0 && redwood_gpu_map(b->address + offset, phys, flags & MSM_BO_GPU_READONLY);
+			/*
+			 * `shift`: memory that does not start on a page of the GPU's (a program's own, which a
+			 * surface was made around): GPU page n holds the physical page that byte n * 4096 - shift
+			 * of the memory is in, so the memory's first byte is at the buffer's `shift`. No byte past
+			 * `length` is asked for: the last page is the one the last byte is in.
+			 */
+			if (shift != 0 || length != 0) {
+				uint64_t at = offset > shift ? offset - shift : 0;
+
+				if (length != 0 && at >= length) {
+					at = length - 1;
+				}
+				phys = memory->getPhysicalSegment(from + at, &got, kIOMemoryMapperNone) & ~(addr64_t) 4095;
+			} else {
+				phys = memory->getPhysicalSegment(from + offset, &got, kIOMemoryMapperNone);
+			}
+
+			mapped = phys != 0 && redwood_gpu_map(b->address + offset, phys, ro);
+			offset += 4096;
+		}
 	}
 	redwood_gpu_mapped();
 	if (!mapped) {
@@ -1217,6 +1365,26 @@ RedwoodGPUUserClient::dropKept(struct gpu_kept * k)
 	}
 	if (redwood_gpu_ready()) {
 		redwood_gpu_unmap(k->address, k->size);
+		redwood_gpu_address_free(k->address, k->size);
+	}
+	k->memory->release();
+	k->memory = NULL;
+	fKeptBytes -= k->size;
+}
+
+/* With the lock held: unmap PTEs without per-BO SMMU TLB sync; caller invokes dada_gpu_tlb_flush() once. */
+void
+RedwoodGPUUserClient::dropKeptDeferred(struct gpu_kept * k)
+{
+	if (k->memory == NULL) {
+		return;
+	}
+	if (redwood_gpu_ready()) {
+		if (hakios_dada_gpu_ready()) {
+			dada_gpu_unmap_deferred(k->address, k->size);
+		} else {
+			redwood_gpu_unmap(k->address, k->size);
+		}
 		redwood_gpu_address_free(k->address, k->size);
 	}
 	k->memory->release();
@@ -1595,20 +1763,39 @@ RedwoodGPUUserClient::clientSurfaceBuffer(MiniIOSurface * s, struct redwood_surf
 		}
 	} else if (gGPUClientSnapshot && s->kpixels != NULL) {
 		/*
-		 * (boot-arg gpu_client_snapshot, default 1) The pixels as they are now, copied into memory of the GPU's
-		 * own, rather than the program's pages themselves: iconservicesagent hands the window server an icon
-		 * made around its own memory and then draws the next picture -- a label -- into that same memory, and the
-		 * icons on the home screen had the labels of other icons in their lower part (dada, 27 October). The
-		 * window server takes such a surface when it has been drawn; what it is to show is what was there then.
+		 * (boot-arg gpu_client_snapshot, default 1) Allocate the kernel snapshot buffer and copy
+		 * the client pixels OUTSIDE gGPULock so backboardd Ring-0 submits never stall behind
+		 * kernel memory allocation or pixel copy; re-check fClosed/fBuffers[] after re-locking.
 		 */
+		vm_size_t copyBytes = (vm_size_t) round_page_64(length + 4 * (uint64_t) s->info.bytesPerRow) + PAGE_SIZE;
+
+		IOLockUnlock(gGPULock);
 		IOBufferMemoryDescriptor * copy = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
 		    kIODirectionInOut | kIOMemoryKernelUserShared | (gGPUCached ? 0 : kIOMapWriteCombineCache),
-		    (vm_size_t) round_page_64(length + 4 * (uint64_t) s->info.bytesPerRow) + PAGE_SIZE, PAGE_SIZE);
-
+		    copyBytes, PAGE_SIZE);
 		if (copy != NULL) {
+			memcpy(copy->getBytesNoCopy(), s->kpixels, (size_t) length);
+		}
+		IOLockLock(gGPULock);
+		if (fClosed || fBuffers == NULL || !redwood_gpu_ready()) {
+			OSSafeReleaseNULL(copy);
+			IOLockUnlock(gGPULock);
+			MiniIOSurfaceDrop(s);
+			return kIOReturnNoMemory;
+		}
+		for (uint32_t i = 0; i < GPU_BUFFERS; i++) {
+			if (fBuffers[i].memory != NULL && fBuffers[i].surface == s) {
+				b = &fBuffers[i];
+				request->handle = i + 1;
+				break;
+			}
+		}
+		if (b != NULL) {
+			OSSafeReleaseNULL(copy);
+			MiniIOSurfaceDrop(s);
+		} else if (copy != NULL) {
 			uint64_t mapped = copy->getLength();
 
-			memcpy(copy->getBytesNoCopy(), s->kpixels, (size_t) length);
 			request->size = mapped;
 			request->offset = (uint32_t) s->info.offset;
 			if ((b = newBuffer(copy, 0, mapped, 0, &request->handle)) != NULL) {
@@ -1701,6 +1888,7 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
 	uint64_t addresses[GPU_SUBMIT_CMDS];
 	uint32_t words[GPU_SUBMIT_CMDS], count = 0;
 	uint64_t began, nanos, again;
+	bool batchCacheFlush = false;
 	IOReturn ret = kIOReturnBadArgument;
 
 	if (request->nr_cmds == 0 || request->nr_cmds > GPU_SUBMIT_CMDS || request->nr_bos == 0 || request->nr_bos > GPU_SUBMIT_BOS) {
@@ -1771,11 +1959,31 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
 			}
 		}
 		if (n_ring1 != 0) {
-			uint64_t waited = mach_absolute_time();
+			uint32_t budgetMs = redwood_ring_sync_budget_ms(gGPURingSyncMs, gGPURingSyncAdapt != 0,
+			    gGPURingSyncTimeoutStreak, &gGPURingSyncSkipLeft);
 
-			(void)gpuWaitList(ring1_fences, n_ring1, MIN(gGPURingSyncMs, 250u));
-			gGPURingSyncWaits++;
-			gGPURingSyncWaited += mach_absolute_time() - waited;
+			gGPURingSyncCleanStreak = 0;
+			if (budgetMs != 0) {
+				uint64_t waited = mach_absolute_time();
+				bool synced = gpuWaitList(ring1_fences, n_ring1, budgetMs);
+
+				gGPURingSyncWaits++;
+				gGPURingSyncWaited += mach_absolute_time() - waited;
+				if (synced) {
+					gGPURingSyncTimeoutStreak = 0;
+					gGPURingSyncSkipLeft = 0;
+				} else if (gGPURingSyncTimeoutStreak < 255u) {
+					gGPURingSyncTimeoutStreak++;
+				}
+			} else {
+				gGPURingSyncSkipped++;
+			}
+		} else if (gGPURingSyncTimeoutStreak != 0 || gGPURingSyncSkipLeft != 0) {
+			if (++gGPURingSyncCleanStreak >= 4u) {
+				gGPURingSyncTimeoutStreak = 0;
+				gGPURingSyncSkipLeft = 0;
+				gGPURingSyncCleanStreak = 0;
+			}
 		}
 	}
 	/*
@@ -1791,6 +1999,7 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
 	 */
 	began = mach_absolute_time();
 	nanoseconds_to_absolutetime(GPU_PUSH_AGAIN_MS * NSEC_PER_MSEC, &again);
+	batchCacheFlush = hakios_dada_gpu_ready();
 	for (uint32_t i = 0; i < request->nr_bos; i++) {
 		struct gpu_buffer * b = buffer(bos[i].handle);
 
@@ -1837,7 +2046,11 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
 			continue;               /* (a buffer of no kernel mapping: write-combined for the program, nothing cached) */
 		}
 		uint64_t flush_len = b->flushSize ? b->flushSize : b->size;
-		redwood_gpu_to_memory(b->kernel, flush_len);
+		if (batchCacheFlush) {
+			dada_gpu_to_memory_range(b->kernel, flush_len);
+		} else {
+			redwood_gpu_to_memory(b->kernel, flush_len);
+		}
 		gGPUStat.flushed += flush_len;
 		if (b->flags & GPU_BUFFER_HOST) {
 			gGPUStat.host_rw_flushed += flush_len;
@@ -1980,13 +2193,14 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
 				    gGPUFairWaits, gGPUFairMs, gGPUFairWaits ? waited / 1000 / gGPUFairWaits : 0);
 				gGPUFairWaits = gGPUFairWaited = 0;
 			}
-			if (gGPURingSyncWaits != 0) {
+			if (gGPURingSyncWaits != 0 || gGPURingSyncSkipped != 0) {
 				uint64_t synced;
 
 				absolutetime_to_nanoseconds(gGPURingSyncWaited, &synced);
-				IOLog("RedwoodGPU: %llu Ring-0 compositor submits synced Ring-1 surfaces (gpu_ring_sync_ms=%u), %llu us each\n",
-				    gGPURingSyncWaits, gGPURingSyncMs, synced / 1000 / gGPURingSyncWaits);
-				gGPURingSyncWaits = gGPURingSyncWaited = 0;
+				IOLog("RedwoodGPU: %llu Ring-0 compositor submits synced Ring-1 surfaces (gpu_ring_sync_ms=%u, skipped=%llu), %llu us each\n",
+				    gGPURingSyncWaits, gGPURingSyncMs, gGPURingSyncSkipped,
+				    gGPURingSyncWaits ? synced / 1000 / gGPURingSyncWaits : 0);
+				gGPURingSyncWaits = gGPURingSyncWaited = gGPURingSyncSkipped = 0;
 			}
 		}
 		if (gpu_va != 0) {

@@ -40,6 +40,8 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 extern uint64_t kvtophys(vm_offset_t va);
 extern const uint8_t *redwood_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
+extern kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void *parameter, integer_t priority,
+    thread_t *new_thread);
 
 #define say(...) redwood_tl("dgpu: " __VA_ARGS__)
 
@@ -382,6 +384,18 @@ to_memory(vm_offset_t start, vm_size_t size)
 	__asm__ volatile ("dsb sy");
 }
 
+/* Clean+invalidate without trailing DSB for batched multi-BO submission flushes; caller ends with to_memory(0, 0). */
+static void
+to_memory_range(vm_offset_t start, vm_size_t size)
+{
+	if (size == 0) {
+		return;
+	}
+	for (vm_offset_t line = start & ~(vm_offset_t)63; line < start + size; line += 64) {
+		__asm__ volatile ("dc civac, %0" : : "r" (line));
+	}
+}
+
 /* Clean-only cache push for CPU->GPU write-only buffers (ringbuffers): keeps CPU L1 lines hot. */
 static void
 to_memory_clean(vm_offset_t start, vm_size_t size)
@@ -574,10 +588,19 @@ space_map(struct gpu_space *space, uint64_t address, uint64_t phys, uint64_t att
 static void
 space_commit(struct gpu_space *space)
 {
+	if (space->dirty_count == 0) {
+		return;
+	}
+	/* SMMU page-table walker only reads PTEs: clean-only (dc cvac) with a single trailing dsb sy
+	 * keeps active L3 tables warm in CPU L1/L2 and avoids N redundant full-system barriers. */
 	for (uint32_t i = 0; i < space->dirty_count; i++) {
-		to_memory((vm_offset_t)space->tables[space->dirty[i]].table, 4096);
+		vm_offset_t start = (vm_offset_t)space->tables[space->dirty[i]].table;
+		for (vm_offset_t line = start & ~(vm_offset_t)63; line < start + 4096; line += 64) {
+			__asm__ volatile ("dc cvac, %0" : : "r" (line));
+		}
 		space->is_dirty[space->dirty[i]] = 0;
 	}
+	__asm__ volatile ("dsb sy");
 	space->dirty_count = 0;
 }
 
@@ -1025,10 +1048,13 @@ phase_gmu_start(void)
 
 static TUNABLE(uint32_t, gpu_hwcg_on, "dadagpu_hwcg", 1);
 static TUNABLE(uint32_t, gpu_ifpc_on, "dadagpu_ifpc", 1);
+static TUNABLE(uint32_t, gpu_active_floor_cfg, "dadagpu_active_floor", 7);     /* idx 7 = 607 MHz / bus 6 during >=1.5ms bursts; 0=off */
+static TUNABLE(uint32_t, gpu_active_hold_ms, "dadagpu_active_hold_ms", 400);   /* hold window (ms) after slow GPU submit */
 static bool gpu_ifpc_ready, gpu_slumbering, gpu_idle_bw;
 static uint32_t gpu_cur_speed = 1;
-static uint32_t gpu_min_idx, gpu_max_idx, gpu_lock_idx;
+static uint32_t gpu_min_idx, gpu_max_idx, gpu_lock_idx, gpu_boot_cap_idx;
 static uint32_t gpu_last_requested_speed = 9;
+static uint64_t gpu_last_mid_ns, gpu_last_heavy_ns;
 static lck_grp_t *gpu_speed_grp;
 static lck_mtx_t *gpu_speed_lock;
 
@@ -2249,32 +2275,100 @@ dada_gpu_map(uint64_t address, uint64_t phys, bool read_only)
 	return space_map(&core_space, address, phys, PTE_CORE | (read_only ? PTE_READ_ONLY : 0));
 }
 
+/* Batch-map a contiguous physical span [phys, phys+size) at [address, address+size): 1 L3 lookup per 2 MiB. */
+bool dada_gpu_map_range(uint64_t address, uint64_t phys, uint64_t size, bool read_only);
+bool
+dada_gpu_map_range(uint64_t address, uint64_t phys, uint64_t size, bool read_only)
+{
+	if (size == 0 || ((address | phys | size) & 4095ull) != 0) {
+		return false;
+	}
+	uint64_t attr = PTE_CORE | (read_only ? PTE_READ_ONLY : 0) | PTE_PAGE;
+	uint64_t off = 0;
+
+	while (off < size) {
+		uint64_t cur_va = address + off;
+		uint32_t idx = (uint32_t)((cur_va >> 12) & 0x1ffu);
+		uint32_t run = 512u - idx;
+		uint64_t rem_pages = (size - off) >> 12;
+
+		if ((uint64_t)run > rem_pages) {
+			run = (uint32_t)rem_pages;
+		}
+		uint32_t at = 0;
+		uint64_t *level3 = space_leaf(&core_space, cur_va, true, &at);
+		if (level3 == NULL) {
+			return false;
+		}
+		uint64_t cur_pa = phys + off;
+		for (uint32_t k = 0; k < run; k++) {
+			level3[idx + k] = (cur_pa + ((uint64_t)k << 12)) | attr;
+		}
+		space_dirty(&core_space, at);
+		off += (uint64_t)run << 12;
+	}
+	return true;
+}
+
 void
 dada_gpu_mapped(void)
 {
 	space_commit(&core_space);
 }
 
+/* Clear PTEs for [address, address+size) without flushing SMMU TLB yet (pair with dada_gpu_tlb_flush). */
+void dada_gpu_unmap_deferred(uint64_t address, uint64_t size);
 void
-dada_gpu_unmap(uint64_t address, uint64_t size)
+dada_gpu_unmap_deferred(uint64_t address, uint64_t size)
+{
+	uint64_t off = 0;
+
+	while (off < size) {
+		uint64_t cur_va = address + off;
+		uint32_t idx = (uint32_t)((cur_va >> 12) & 0x1ffu);
+		uint32_t run = 512u - idx;
+		uint64_t rem_pages = (size - off + 4095ull) >> 12;
+
+		if ((uint64_t)run > rem_pages) {
+			run = (uint32_t)rem_pages;
+		}
+		uint32_t at = 0;
+		uint64_t *level3 = space_leaf(&core_space, cur_va, false, &at);
+		if (level3 != NULL) {
+			for (uint32_t k = 0; k < run; k++) {
+				level3[idx + k] = 0;
+			}
+			space_dirty(&core_space, at);
+		}
+		off += (uint64_t)run << 12;
+	}
+}
+
+void dada_gpu_tlb_flush(void);
+void
+dada_gpu_tlb_flush(void)
 {
 	uint32_t context = smmu_context(&core_space);
 
-	/* the entries emptied (0: no page), without making tables where there are none */
-	for (uint64_t offset = 0; offset < size; offset += 4096) {
-		uint32_t at;
-		uint64_t *level3 = space_leaf(&core_space, address + offset, false, &at);
-
-		if (level3 != NULL) {
-			level3[(address + offset) >> 12 & 0x1ff] = 0;
-			space_dirty(&core_space, at);
-		}
-	}
 	space_commit(&core_space);
 	wr(smmu + context + SMMU_CB_TLBIASID, core_space.context);
 	wr(smmu + context + SMMU_CB_TLBSYNC, 1);
 	for (int i = 0; i < 1000 && (rd(smmu + context + SMMU_CB_TLBSTATUS) & 1); i++) {
 	}
+}
+
+void
+dada_gpu_unmap(uint64_t address, uint64_t size)
+{
+	dada_gpu_unmap_deferred(address, size);
+	dada_gpu_tlb_flush();
+}
+
+void dada_gpu_to_memory_range(void *start, uint64_t size);
+void
+dada_gpu_to_memory_range(void *start, uint64_t size)
+{
+	to_memory_range((vm_offset_t)start, size);
 }
 
 void
@@ -2430,7 +2524,21 @@ time_taken(uint64_t ticks, uint32_t which, int32_t pid)
 	busy_ticks += ticks;
 	timed_count++;
 	pid_add(pid, ticks);
+	/* Stamp slow-submission clocks (>=1.5 ms = 28800 ticks, >=3.0 ms = 57600 ticks @ 19.2 MHz)
+	 * so active UI scrolling/blur is never trapped at 342 MHz / bus 3 after touch-boost expires. */
+	if (ticks >= 28800ull) {
+		uint64_t now_ns = 0;
+
+		absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
+		__atomic_store_n(&gpu_last_mid_ns, now_ns, __ATOMIC_RELEASE);
+		if (ticks >= 57600ull) {
+			__atomic_store_n(&gpu_last_heavy_ns, now_ns, __ATOMIC_RELEASE);
+		}
+	}
 }
+
+static uint32_t times_seq;                      /* even/odd seqlock around busy_ticks + ring_timed/timed */
+static uint64_t busy_us_hwm;                    /* monotonic high-water mark returned by hakios_dada_gpu_busy_us() */
 
 static void
 times_add_rings(void)
@@ -2442,6 +2550,9 @@ times_add_rings(void)
 	} else {
 		to_memory(core_scratch.memory, 4096);
 	}
+	uint32_t seq = __atomic_load_n(&times_seq, __ATOMIC_RELAXED);
+	__atomic_store_n(&times_seq, seq + 1u, __ATOMIC_RELAXED);
+	__atomic_thread_fence(__ATOMIC_RELEASE);
 	for (uint32_t r = 0; r < RINGS; r++) {
 		volatile uint64_t *times = (volatile uint64_t *)(base + RING_TIMES_AT(r));
 		uint32_t done = *(volatile uint32_t *)(base + RING_FENCE_AT(r));
@@ -2461,6 +2572,7 @@ times_add_rings(void)
 			}
 		}
 	}
+	__atomic_store_n(&times_seq, seq + 2u, __ATOMIC_RELEASE);
 }
 
 static void
@@ -2480,6 +2592,9 @@ times_add(void)
 		to_memory(core_scratch.memory, 4096);
 	}
 	done = *(volatile uint32_t *)(base + FENCE_AT);
+	uint32_t seq = __atomic_load_n(&times_seq, __ATOMIC_RELAXED);
+	__atomic_store_n(&times_seq, seq + 1u, __ATOMIC_RELAXED);
+	__atomic_thread_fence(__ATOMIC_RELEASE);
 	if (done - timed > TIMES) {
 		timed = done - TIMES;
 	}
@@ -2504,6 +2619,7 @@ times_add(void)
 			pid_add(times_pid[slot], ticks);
 		}
 	}
+	__atomic_store_n(&times_seq, seq + 2u, __ATOMIC_RELEASE);
 }
 
 void
@@ -2573,9 +2689,12 @@ enum { PREEMPT_NONE, PREEMPT_START, PREEMPT_FINISH, PREEMPT_TRIGGERED, PREEMPT_F
 
 static TUNABLE(uint32_t, gpu_preempt_ib, "dadagpu_preempt_ib", 1);
 static TUNABLE(uint32_t, gpu_preempt_post, "dadagpu_preempt_post", 1);  /* 0: the postamble a NOP (preempt_disable_postamble) */
+static TUNABLE(uint32_t, gpu_preempt_spin_us, "dadagpu_preempt_spin_us", 40);  /* bounded initial spin for CP switch (0..80 us) */
+static TUNABLE(uint32_t, gpu_preempt_poll_us, "dadagpu_preempt_poll_us", 50);  /* base progressive poll (25..250 us; 250=legacy) */
 static struct gpu_block core_record[RINGS], core_smmu_info, core_postamble;
 static uint32_t postamble_words;
 static uint32_t preempt_state, cur_ring, next_ring;
+static bool preempt_spun;
 static bool restore_wptr[RINGS];
 static uint64_t preempt_began;                  /* when the switch in flight was asked for (absolute time) */
 static lck_grp_t *preempt_group;
@@ -2700,6 +2819,7 @@ preempt_trigger(void)
 	Gw64(G8_CP_CONTEXT_SWITCH_PRIV_NON_SECURE_RESTORE_ADDR, CORE_RECORD_ADDRESS(r));
 	next_ring = r;
 	preempt_began = mach_absolute_time();
+	preempt_spun = false;
 	preempt_stat.triggered++;
 	preempt_state = PREEMPT_TRIGGERED;
 	__asm__ volatile ("dsb sy");
@@ -2736,9 +2856,38 @@ gpu_oob_wake_locked(void)
 	say("IFPC wake (g2h %08x gx %08x)\n", granted, rd(gpu + GX_GDSCR_OFFSET));
 }
 
-static bool
-preempt_poll(void)
+/* Pure-integer progressive poll curve for preemption thread (host-testable, FP_ARITH=0). */
+static inline uint32_t
+dada_gpu_preempt_poll_interval_us(bool in_flight, uint32_t streak, uint32_t base_us)
 {
+	uint32_t base = (base_us >= 25u && base_us <= PREEMPT_POLL_US) ? base_us : PREEMPT_POLL_US;
+
+	if (base >= PREEMPT_POLL_US) {
+		return PREEMPT_POLL_US;
+	}
+	if (in_flight) {
+		if (streak < 2u) {
+			return base;
+		}
+		if (streak < 5u) {
+			uint32_t mid = base * 2u;
+			return mid > 150u ? 150u : mid;
+		}
+		return PREEMPT_POLL_US;
+	}
+	if (streak < 4u) {
+		uint32_t idle_poll = base * 2u;
+		return idle_poll > 100u ? 100u : idle_poll;
+	}
+	return PREEMPT_POLL_US;
+}
+
+static bool
+preempt_poll(bool *completed_out)
+{
+	if (completed_out != NULL) {
+		*completed_out = false;
+	}
 	if (!preempt_on || preempt_halted || gpu_slumbering) {
 		return false;
 	}
@@ -2746,6 +2895,23 @@ preempt_poll(void)
 		uint64_t now = mach_absolute_time(), ns;
 		uint32_t cntl = G(G8_CP_CONTEXT_SWITCH_CNTL);
 
+		/* First poll after trigger: bounded spin (<=80 us) catches typical 15-40 us CP switches
+		 * immediately without sleeping a full timer quantum, keeping GPU utilization high. */
+		if ((cntl & SWITCH_STOP) != 0 && !preempt_spun && gpu_preempt_spin_us != 0) {
+			uint32_t spin_us = gpu_preempt_spin_us > 80u ? 80u : gpu_preempt_spin_us;
+			uint64_t spin_limit = 0;
+
+			preempt_spun = true;
+			nanoseconds_to_absolutetime((uint64_t)spin_us * NSEC_PER_USEC, &spin_limit);
+			while ((cntl & SWITCH_STOP) != 0 && !preempt_halted && !gpu_slumbering) {
+				if (mach_absolute_time() - now >= spin_limit) {
+					break;
+				}
+				__builtin_arm_yield();
+				cntl = G(G8_CP_CONTEXT_SWITCH_CNTL);
+			}
+			now = mach_absolute_time();
+		}
 		absolutetime_to_nanoseconds(now - preempt_began, &ns);
 		if (cntl & SWITCH_STOP) {
 			if (ns < PREEMPT_WATCHDOG_S * NSEC_PER_SEC) {
@@ -2772,6 +2938,9 @@ preempt_poll(void)
 		}
 		if (gpu_log) {
 			redwood_tl("tl: P %u in %llu\n", cur_ring, ns / 1000);
+		}
+		if (completed_out != NULL) {
+			*completed_out = true;
 		}
 	}
 	if (preempt_state != PREEMPT_NONE) {
@@ -2804,15 +2973,37 @@ preempt_say(void)
 	    preempt_state == PREEMPT_FAULTED ? " (FAULTED: no more switches)" : "");
 }
 
+static uint32_t gpu_current_active_floor(void);
+static bool gpu_apply_effective_speed(uint32_t requested);
+
 static void
 preempt_thread(__unused void *parameter, __unused wait_result_t result)
 {
+	uint32_t poll_streak = 0;
+	uint64_t last_floor_chk = 0;
+
 	for (;;) {
 		uint64_t now, ns, deadline;
-		bool again;
+		bool again, completed = false;
 
+		/* Rate-limited (>=20 ms) active-render floor check strictly OUTSIDE preempt_lock and BEFORE
+		 * assert_wait_*() so HFI vote/mutex never nests under preempt_lock or clobbers thread wait state. */
+		if (kept && core_powered && gmu_runs && !gpu_slumbering && !gpu_idle_bw) {
+			uint64_t chk_now = mach_absolute_time(), chk_ns = 0;
+
+			absolutetime_to_nanoseconds(chk_now - last_floor_chk, &chk_ns);
+			if (last_floor_chk == 0 || chk_ns >= 20u * NSEC_PER_MSEC) {
+				last_floor_chk = chk_now;
+				uint32_t req = __atomic_load_n(&gpu_last_requested_speed, __ATOMIC_RELAXED);
+				uint32_t fl = gpu_current_active_floor();
+				uint32_t cur = __atomic_load_n(&gpu_cur_speed, __ATOMIC_RELAXED);
+				if ((fl > cur) || (fl == 0 && cur > req && gpu_min_idx == 0 && gpu_lock_idx == 0)) {
+					(void)gpu_apply_effective_speed(req);
+				}
+			}
+		}
 		lck_mtx_lock(preempt_lock);
-		again = preempt_poll();
+		again = preempt_poll(&completed);
 		now = mach_absolute_time();
 		absolutetime_to_nanoseconds(now - preempt_stat.since, &ns);
 		if (ns >= 10 * NSEC_PER_SEC) {
@@ -2823,10 +3014,21 @@ preempt_thread(__unused void *parameter, __unused wait_result_t result)
 			preempt_stat.since = now;
 		}
 		if (again) {
-			nanoseconds_to_absolutetime(PREEMPT_POLL_US * NSEC_PER_USEC, &deadline);
+			uint32_t poll_us;
+
+			if (completed) {
+				poll_streak = 0;
+			}
+			poll_us = dada_gpu_preempt_poll_interval_us(preempt_state == PREEMPT_TRIGGERED, poll_streak,
+			    gpu_preempt_poll_us);
+			if (poll_streak < 16u) {
+				poll_streak++;
+			}
+			nanoseconds_to_absolutetime((uint64_t)poll_us * NSEC_PER_USEC, &deadline);
 			assert_wait_deadline_with_leeway((event_t)&preempt_poller, THREAD_UNINT, TIMEOUT_URGENCY_SYS_CRITICAL,
 			    now + deadline, 0);
 		} else {
+			poll_streak = 0;
 			assert_wait_timeout((event_t)&preempt_poller, THREAD_UNINT, 10000, NSEC_PER_MSEC);
 		}
 		lck_mtx_unlock(preempt_lock);
@@ -3105,10 +3307,12 @@ preempt_setup(void)
 		return;
 	}
 	preempt_stat.since = mach_absolute_time();
-	if (kernel_thread_start(preempt_thread, NULL, &thread) != KERN_SUCCESS) {
+	/* Elevate preemption poller to priority 86 (above display presenter 85, below touch 92). */
+	if (kernel_thread_start_priority(preempt_thread, NULL, 86, &thread) != KERN_SUCCESS) {
 		say("preemption: no thread to look after it: one ring, as before\n");
 		return;
 	}
+	thread_set_thread_name(thread, "dada gpu preempt");
 	thread_deallocate(thread);
 	preempt_on = true;
 	say("TWO RINGS, PREEMPTION ON: ring 0 for backboardd, ring 1 for everybody else (on ring %u; ring 0 rptr %u, its "
@@ -3165,9 +3369,14 @@ submit_rings(const uint64_t *addresses, const uint32_t *words, uint32_t count)
 	}
 	fence = ticket;
 	last_ticket[r] = ticket;
-	slot = ring_count[r]++ % TIMES;
-	slot_ticket[r][slot] = ticket;
-	slot_pid[r][slot] = proc_selfpid();
+	{
+		uint32_t cur_rc = ring_count[r];
+		slot = cur_rc % TIMES;
+		slot_ticket[r][slot] = ticket;
+		slot_pid[r][slot] = proc_selfpid();
+		/* Publish ring_count AFTER slot_ticket so lock-free busy_us reader never observes stale tickets. */
+		__atomic_store_n(&ring_count[r], cur_rc + 1u, __ATOMIC_RELEASE);
+	}
 	preempt_stat.submitted[r]++;
 	gpu_total_submits[r]++;
 
@@ -3490,6 +3699,23 @@ hakios_dada_gpu_init(void)
 	gpu = ml_io_map(GPU_PHYS, GPU_SIZE);
 	smmu = ml_io_map(SMMU_PHYS, SMMU_SIZE);
 	gpu_speeds_choose();
+	if (gpu_speed_lock == NULL) {
+		gpu_speed_grp = lck_grp_alloc_init("dada gpu speed", LCK_GRP_ATTR_NULL);
+		gpu_speed_lock = lck_mtx_alloc_init(gpu_speed_grp, LCK_ATTR_NULL);
+	}
+	{
+		uint32_t cap_mhz = 660;
+
+		if (PE_parse_boot_argn("dadagpu_mhz", &cap_mhz, sizeof(cap_mhz)) && cap_mhz != 0) {
+			uint32_t idx = 1;
+			for (uint32_t i = 1; i < GPU_SPEEDS; i++) {
+				if (gpu_speeds[i].hz / 1000000u <= cap_mhz) {
+					idx = i;
+				}
+			}
+			gpu_boot_cap_idx = idx;
+		}
+	}
 	say("Adreno 830: phases 1..%u\n", last);
 	for (phase = 1; phase <= last && phase <= sizeof(phases) / sizeof(phases[0]); phase++) {
 		if (!phases[phase - 1]()) {
@@ -3549,11 +3775,89 @@ hakios_dada_gpu_init(void)
  * and a new speed for it: a6xx_hfi_set_freq's message to the GMU (GX_BW_PERF_VOTE), which Linux sends whenever
  * devfreq picks another level. The GMU moves the clock and its supply itself.
  */
+/*
+ * Lock-free monotonic GPU busy counter for the 20 ms governor (hakios_dada_cpu.c):
+ * folds both already-retired busy_ticks AND any newly completed NC-scratch ring timestamps not
+ * yet consumed by times_add(), eliminating 20-100 ms DVFS blindness after UI animation bursts.
+ */
 uint64_t hakios_dada_gpu_busy_us(void);
 uint64_t
 hakios_dada_gpu_busy_us(void)
 {
-	return busy_ticks * 10 / 192;
+	uint64_t total_ticks = __atomic_load_n(&busy_ticks, __ATOMIC_ACQUIRE);
+
+	if (core_scratch_nc != 0 && kept && !gpu_slumbering) {
+		for (int attempt = 0; attempt < 4; attempt++) {
+			uint32_t seq1 = __atomic_load_n(&times_seq, __ATOMIC_ACQUIRE);
+			if (seq1 & 1u) {
+				__builtin_arm_yield();
+				continue;
+			}
+			uint64_t base_ticks = __atomic_load_n(&busy_ticks, __ATOMIC_RELAXED);
+			uint64_t extra = 0;
+
+			__asm__ volatile ("dmb ld" ::: "memory");
+			if (preempt_on) {
+				for (uint32_t r = 0; r < RINGS; r++) {
+					uint32_t rc = __atomic_load_n(&ring_count[r], __ATOMIC_ACQUIRE);
+					uint32_t rt = __atomic_load_n(&ring_timed[r], __ATOMIC_RELAXED);
+					uint32_t done = *(volatile uint32_t *)(core_scratch_nc + RING_FENCE_AT(r));
+					volatile uint64_t *times = (volatile uint64_t *)(core_scratch_nc + RING_TIMES_AT(r));
+
+					if (rc - rt > TIMES) {
+						rt = rc - TIMES;
+					}
+					for (uint32_t n = 0; n < TIMES && rt != rc; n++, rt++) {
+						uint32_t s = rt % TIMES;
+						uint32_t tkt = __atomic_load_n(&slot_ticket[r][s], __ATOMIC_RELAXED);
+
+						if ((int32_t)(done - tkt) < 0) {
+							break;
+						}
+						uint64_t t0 = times[2 * s];
+						uint64_t t1 = times[2 * s + 1];
+						if (t1 > t0) {
+							extra += (t1 - t0);
+						}
+					}
+				}
+			} else {
+				uint32_t t_snap = __atomic_load_n(&timed, __ATOMIC_RELAXED);
+				uint32_t done = *(volatile uint32_t *)(core_scratch_nc + FENCE_AT);
+				volatile uint64_t *times = (volatile uint64_t *)(core_scratch_nc + TIMES_AT);
+
+				if (done - t_snap > TIMES) {
+					t_snap = done - TIMES;
+				}
+				for (uint32_t n = 0; n < TIMES && t_snap != done; n++) {
+					uint32_t cur = ++t_snap;
+					uint32_t s = cur % TIMES;
+					uint64_t t0 = times[2 * s];
+					uint64_t t1 = times[2 * s + 1];
+
+					if (cur != 0 && t1 > t0) {
+						extra += (t1 - t0);
+					}
+				}
+			}
+			__atomic_thread_fence(__ATOMIC_ACQUIRE);
+			uint32_t seq2 = __atomic_load_n(&times_seq, __ATOMIC_RELAXED);
+			if (seq1 == seq2) {
+				total_ticks = base_ticks + extra;
+				break;
+			}
+		}
+	}
+	uint64_t us = total_ticks * 10ull / 192ull;
+	uint64_t prev = __atomic_load_n(&busy_us_hwm, __ATOMIC_RELAXED);
+	for (;;) {
+		if (us <= prev) {
+			return prev;
+		}
+		if (__atomic_compare_exchange_n(&busy_us_hwm, &prev, us, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+			return us;
+		}
+	}
 }
 
 uint32_t hakios_dada_gpu_speeds(uint32_t *mhz, uint32_t max);
@@ -3586,6 +3890,60 @@ gpu_send_vote(uint32_t freq_idx, uint32_t bw_idx)
 	hfi_quiet = false;
 	lck_mtx_unlock(gpu_speed_lock);
 	return ok;
+}
+
+/* Pure-integer dynamic active-render GPU floor (host-testable, FP_ARITH=0):
+ * holds >=607 MHz (bus 6) for >=1.5 ms bursts and >=734 MHz (bus 8 + ACV) for >=3.0 ms bursts
+ * while bright-screen & cool (<73 C); drops to 0 on idle, dark screen, or thermal approach. */
+static inline uint32_t
+dada_gpu_active_floor_index(uint32_t active_floor_cfg, bool panel_dark_or_idle, int32_t soc_temp_dc,
+    uint64_t now_ns, uint64_t last_mid_ns, uint64_t last_heavy_ns, uint32_t hold_ms,
+    uint32_t boot_cap_idx, uint32_t speed_count)
+{
+	if (active_floor_cfg == 0u || panel_dark_or_idle || speed_count <= 1u) {
+		return 0u;
+	}
+	if (soc_temp_dc >= 730) {
+		return 0u;
+	}
+	uint32_t clamped_hold = hold_ms < 50u ? 50u : (hold_ms > 2000u ? 2000u : hold_ms);
+	uint64_t hold_ns = (uint64_t)clamped_hold * 1000000ull;
+	uint32_t top = speed_count - 1u;
+	if (boot_cap_idx >= 1u && boot_cap_idx < top) {
+		top = boot_cap_idx;
+	}
+	uint32_t floor = active_floor_cfg < top ? active_floor_cfg : top;
+	if (last_heavy_ns != 0u && now_ns >= last_heavy_ns && (now_ns - last_heavy_ns) < hold_ns) {
+		uint32_t heavy = floor + 2u;
+		if (heavy < 9u) {
+			heavy = 9u;
+		}
+		if (heavy > 10u) {
+			heavy = 10u;
+		}
+		return heavy < top ? heavy : top;
+	}
+	if (last_mid_ns != 0u && now_ns >= last_mid_ns && (now_ns - last_mid_ns) < hold_ns) {
+		return floor;
+	}
+	return 0u;
+}
+
+static uint32_t
+gpu_current_active_floor(void)
+{
+	extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
+	extern int hakios_dada_cpu_soc_temp_dc(void) __attribute__((weak));
+	bool dark_or_idle = gpu_slumbering || gpu_idle_bw ||
+	    (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off());
+	int32_t temp_dc = (hakios_dada_cpu_soc_temp_dc != NULL) ? (int32_t)hakios_dada_cpu_soc_temp_dc() : -2730;
+	uint64_t now_ns = 0;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
+	return dada_gpu_active_floor_index(gpu_active_floor_cfg, dark_or_idle, temp_dc, now_ns,
+	    __atomic_load_n(&gpu_last_mid_ns, __ATOMIC_ACQUIRE),
+	    __atomic_load_n(&gpu_last_heavy_ns, __ATOMIC_ACQUIRE),
+	    gpu_active_hold_ms, gpu_boot_cap_idx, GPU_SPEEDS);
 }
 
 /* Pure-integer helper: convert requested MHz (0 = disabled) to highest OPP index <= mhz (min 1). */
@@ -3634,20 +3992,32 @@ dada_gpu_clamp_speed_index(uint32_t requested, uint32_t min_idx, uint32_t max_id
 static bool
 gpu_apply_effective_speed(uint32_t requested)
 {
-	uint32_t eff = dada_gpu_clamp_speed_index(requested, gpu_min_idx, gpu_max_idx, gpu_lock_idx, GPU_SPEEDS);
+	uint32_t active_floor = gpu_current_active_floor();
+	uint32_t eff_min = gpu_min_idx > active_floor ? gpu_min_idx : active_floor;
+	uint32_t eff = dada_gpu_clamp_speed_index(requested, eff_min, gpu_max_idx, gpu_lock_idx, GPU_SPEEDS);
 
-	if (eff == 0) {
+	if (eff == 0 || !core_powered || !gmu_runs) {
 		return false;
 	}
+	if (gpu_speed_lock == NULL) {
+		gpu_speed_grp = lck_grp_alloc_init("dada gpu speed", LCK_GRP_ATTR_NULL);
+		gpu_speed_lock = lck_mtx_alloc_init(gpu_speed_grp, LCK_ATTR_NULL);
+	}
+	lck_mtx_lock(gpu_speed_lock);
 	if (eff == gpu_cur_speed && !gpu_idle_bw) {
+		lck_mtx_unlock(gpu_speed_lock);
 		return true;
 	}
-	if (!gpu_send_vote(eff, gpu_bus_index(eff))) {
-		return false;
+	uint32_t vote[4] = { 0, 1, eff, gpu_bus_index(eff) };
+	hfi_quiet = true;
+	bool ok = hfi_send("a speed", HFI_MSG_GX_BW_PERF_VOTE, vote, 4);
+	hfi_quiet = false;
+	if (ok) {
+		gpu_cur_speed = eff;
+		gpu_idle_bw = false;
 	}
-	gpu_cur_speed = eff;
-	gpu_idle_bw = false;
-	return true;
+	lck_mtx_unlock(gpu_speed_lock);
+	return ok;
 }
 
 bool hakios_dada_gpu_set_speed(uint32_t index);

@@ -252,9 +252,30 @@ look(uint64_t fb)
 /* ---- frames -------------------------------------------------------------------------------------------------------- */
 
 /*
- * Until CTL has taken the last flush (its bits clear at the frame that latches them), LIMIT_US at most. Slept for, a
- * millisecond at a time after a first short look: spinning here cost up to a refresh (8 ms) of a core every frame.
+ * Until CTL has taken the last flush (its bits clear at the frame that latches them), LIMIT_US at most.
+ * Boot-arg dadascan_poll_us=N (default 200 us; 1000 restores legacy IOSleep(1)):
+ * avoids 1.0-1.8 ms IOSleep(1) timer-coalescing overshoot past the 120 Hz TE latch while still
+ * sleeping cleanly without busy-spinning a core for the whole refresh.
  */
+static TUNABLE(uint32_t, scan_poll_us, "dadascan_poll_us", 200);
+
+static inline uint32_t
+dada_dpu_flush_poll_us(uint32_t waited_us, uint32_t base_us)
+{
+	if (base_us == 0u || base_us >= 1000u) {
+		return 1000u;
+	}
+	uint32_t step = base_us < 50u ? 50u : base_us;
+	if (waited_us < 4000u) {
+		return step;
+	}
+	if (waited_us < 12000u) {
+		uint32_t mid = step * 2u;
+		return mid > 500u ? 500u : mid;
+	}
+	return 1000u;
+}
+
 static bool
 flush_taken(uint32_t limit_us)
 {
@@ -264,8 +285,14 @@ flush_taken(uint32_t limit_us)
 		}
 		delay(50);
 	}
-	for (uint32_t waited = 200; waited < limit_us; waited += 1000) {
-		IOSleep(1);
+	for (uint32_t waited = 200; waited < limit_us; ) {
+		uint32_t step = dada_dpu_flush_poll_us(waited, scan_poll_us);
+		if (step >= 1000u) {
+			IOSleep(1);
+		} else {
+			delay_for_interval(step, NSEC_PER_USEC);
+		}
+		waited += step;
 		if ((dpu(CTL(sc.ctl) + CTL_FLUSH) & sc.flush) == 0) {
 			return true;
 		}

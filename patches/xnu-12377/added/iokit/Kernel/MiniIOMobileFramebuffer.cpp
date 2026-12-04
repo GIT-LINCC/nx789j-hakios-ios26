@@ -187,7 +187,16 @@ static TUNABLE(uint32_t, gOnTheBeat, "fb_beat", 1);
  * drawRows()). Three by default: a frame is in the panel's memory 3 ms after its turn instead of 9
  * to 10 (the phone, 15 October; fb_threads=1 is how it was).
  */
-static TUNABLE(uint32_t, gThreads, "fb_threads", 3);
+static TUNABLE(uint32_t, gThreads, "fb_threads", 4);
+/*
+ * Boot-arg fb_clear_on_present=0 (default): keep big-surface clearing off the priority-85
+ * presenter thread (MiniIOSurface's background thread_call clears kept surfaces asynchronously)
+ * so 120 Hz frames never stall 15-50 ms behind kept-surface bzero+dc-civac bursts.
+ * Boot-arg fb_scan_overlap_inv=1 (default): when a previous DPU flip is still pending, clean &
+ * invalidate the GPU-completed next surface in parallel BEFORE waiting for the DPU latch.
+ */
+static TUNABLE(uint32_t, gClearOnPresent, "fb_clear_on_present", 0);
+static TUNABLE(uint32_t, gScanOverlapInv, "fb_scan_overlap_inv", 1);
 #define SWAP_QUEUE              2                       /* frames that may wait for the panel at most (fb_queue) */
 static TUNABLE(uint32_t, gQueue, "fb_queue", 2);
 static inline unsigned
@@ -806,10 +815,14 @@ sample_at(int64_t i, int64_t in, int64_t out)
  * scaling a whole frame takes one processor some 9 ms, so with boot-arg fb_threads=N it is shared
  * out between N of them, each with rows of its own and a row of blending of its own.
  */
+static void scanoutInvalidateSlice(const uint8_t * src, uint32_t totalBytes, unsigned share, unsigned threads);
+static void scanoutCopyOnlySlice(const uint8_t * src, uint8_t * dst, uint32_t totalBytes, unsigned share, unsigned threads);
+
 struct RowJob {
 	const uint8_t * pixels;
 	uint8_t *       scanout_dst;
 	uint32_t        scanout_bytes;
+	uint8_t         scanout_mode;           /* 0: invalidate+copy, 1: invalidate-only, 2: copy-only */
 	uint32_t        stride;
 	int32_t         sx, sy, sw, sh, px0, py0, px1, py1, cx0, cx1;
 	bool            filter, unscaled;
@@ -978,7 +991,11 @@ IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
 		done = fb->fHelperGeneration;
 		job = fb->fHelperJob;
 		IOLockUnlock(fb->fHelperLock);
-		if (job->scanout_dst != NULL) {
+		if (job->scanout_mode == 1u) {
+			scanoutInvalidateSlice(job->pixels, job->scanout_bytes, index + 1, fb->fThreads);
+		} else if (job->scanout_mode == 2u) {
+			scanoutCopyOnlySlice(job->pixels, job->scanout_dst, job->scanout_bytes, index + 1, fb->fThreads);
+		} else if (job->scanout_dst != NULL) {
 			scanoutSlice(job->pixels, job->scanout_dst, job->scanout_bytes, index + 1, fb->fThreads);
 		} else {
 			/* share index + 1 of fThreads (the presenter takes share 0) */
@@ -1217,13 +1234,92 @@ IOMobileFramebuffer::presenter(void)
 			}
 		}
 		/* Release the swap slot only after scanout()/drawLayer() has finished reading the surfaces. */
+		bool moreWaiting;
+
 		IOLockLock(fSwapLock);
 		fSwapFirst = (fSwapFirst + 1) % SWAP_QUEUE;
 		fSwapsWaiting--;
+		moreWaiting = (fSwapsWaiting != 0);
 		IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
 		IOLockUnlock(fSwapLock);
-		MiniIOSurfaceClearKept();               /* (the next frame is some milliseconds away) */
+		if (gClearOnPresent != 0 && !moreWaiting) {
+			MiniIOSurfaceClearKept();
+		}
 	}
+}
+
+/* ---- Pure non-temporal copy + pre-latch invalidate helpers (FP_ARITH=0, zero Wave-3 overlap) ---- */
+static inline void
+fbScanoutStreamCopy(uint8_t * dst, const uint8_t * src, size_t len)
+{
+#if defined(__aarch64__)
+	if (len >= 64u && ((((uintptr_t) dst) | ((uintptr_t) src)) & 15u) == 0u) {
+		size_t n = len & ~(size_t) 63u;
+		const uint8_t * s = src;
+		uint8_t * d = dst;
+
+		while (n != 0u) {
+			uint64_t r0, r1, r2, r3, r4, r5, r6, r7;
+			__asm__ volatile (
+				"ldnp %0, %1, [%8]\n\t"
+				"ldnp %2, %3, [%8, #16]\n\t"
+				"ldnp %4, %5, [%8, #32]\n\t"
+				"ldnp %6, %7, [%8, #48]\n\t"
+				"stnp %0, %1, [%9]\n\t"
+				"stnp %2, %3, [%9, #16]\n\t"
+				"stnp %4, %5, [%9, #32]\n\t"
+				"stnp %6, %7, [%9, #48]"
+				: "=&r" (r0), "=&r" (r1), "=&r" (r2), "=&r" (r3),
+				  "=&r" (r4), "=&r" (r5), "=&r" (r6), "=&r" (r7)
+				: "r" (s), "r" (d)
+				: "memory"
+			);
+			s += 64;
+			d += 64;
+			n -= 64;
+		}
+		size_t rem = len & 63u;
+		if (rem != 0u) {
+			memcpy(d, s, rem);
+		}
+		return;
+	}
+#endif
+	memcpy(dst, src, len);
+}
+
+static void
+scanoutInvalidateSlice(const uint8_t * src, uint32_t totalBytes, unsigned share, unsigned threads)
+{
+	uint32_t off0 = (uint32_t) (((uint64_t) totalBytes * share / threads) & ~(uint64_t) 63);
+	uint32_t off1 = (share + 1 == threads) ? totalBytes :
+	    (uint32_t) (((uint64_t) totalBytes * (share + 1) / threads) & ~(uint64_t) 63);
+
+	if (off1 <= off0) {
+		return;
+	}
+	const uint8_t * s0 = src + off0;
+	uint32_t len = off1 - off0;
+	uintptr_t start = (uintptr_t) s0 & ~(uintptr_t) 63;
+	uintptr_t end = (uintptr_t) s0 + len;
+
+	for (uintptr_t line = start; line < end; line += 64) {
+		__asm__ volatile ("dc civac, %0" : : "r" (line) : "memory");
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+}
+
+static void
+scanoutCopyOnlySlice(const uint8_t * src, uint8_t * dst, uint32_t totalBytes, unsigned share, unsigned threads)
+{
+	uint32_t off0 = (uint32_t) (((uint64_t) totalBytes * share / threads) & ~(uint64_t) 63);
+	uint32_t off1 = (share + 1 == threads) ? totalBytes :
+	    (uint32_t) (((uint64_t) totalBytes * (share + 1) / threads) & ~(uint64_t) 63);
+
+	if (off1 <= off0) {
+		return;
+	}
+	fbScanoutStreamCopy(dst + off0, src + off0, off1 - off0);
 }
 
 /*
@@ -1237,11 +1333,42 @@ IOMobileFramebuffer::scanout(MiniIOSurface * s, const int32_t * src, const int32
 	uint32_t bytes = s->info.bytesPerRow * s->info.height;
 	uint64_t began = mach_absolute_time(), nanos;
 	uint8_t * buffer;
+	bool preInvalidated = false;
 
 	(void) src;
 	(void) dst;
 	if (s->info.bytesPerElement != 4 || s->info.planeCount != 0 || s->info.width != fWidth || s->info.height != fHeight) {
 		return 0;
+	}
+	/*
+	 * Overlap D-cache clean+invalidate of the already-GPU-complete next surface with the DPU VSync
+	 * latch wait whenever a previous flip is still pending: eliminates ~0.4-0.8 ms of post-latch
+	 * stall before scanoutStreamCopy() can begin.
+	 */
+	if (gScanOverlapInv != 0 && hakios_dada_scanout_pending()) {
+		if (fThreads <= 1 || fHelpersStarted + 1 < fThreads) {
+			scanoutInvalidateSlice(s->pixels(), bytes, 0, 1);
+		} else {
+			RowJob invJob;
+
+			bzero(&invJob, sizeof(invJob));
+			invJob.pixels = s->pixels();
+			invJob.scanout_bytes = bytes;
+			invJob.scanout_mode = 1u;
+			IOLockLock(fHelperLock);
+			fHelperJob = &invJob;
+			fHelpersBusy = fThreads - 1;
+			fHelperGeneration++;
+			IOLockWakeup(fHelperLock, &fHelperGeneration, false);
+			IOLockUnlock(fHelperLock);
+			scanoutInvalidateSlice(invJob.pixels, invJob.scanout_bytes, 0, fThreads);
+			IOLockLock(fHelperLock);
+			while (fHelpersBusy != 0) {
+				IOLockSleep(fHelperLock, &fHelpersBusy, THREAD_UNINT);
+			}
+			IOLockUnlock(fHelperLock);
+		}
+		preInvalidated = true;
 	}
 	buffer = hakios_dada_scanout_buffer(bytes);
 	if (buffer == NULL) {
@@ -1253,7 +1380,11 @@ IOMobileFramebuffer::scanout(MiniIOSurface * s, const int32_t * src, const int32
 	 * black or stale blocks that come and go as the lines do. Out of the cache first (clean and invalidate).
 	 */
 	if (fThreads <= 1 || fHelpersStarted + 1 < fThreads) {
-		scanoutSlice(s->pixels(), buffer, bytes, 0, 1);
+		if (preInvalidated) {
+			scanoutCopyOnlySlice(s->pixels(), buffer, bytes, 0, 1);
+		} else {
+			scanoutSlice(s->pixels(), buffer, bytes, 0, 1);
+		}
 	} else {
 		RowJob job;
 
@@ -1261,13 +1392,18 @@ IOMobileFramebuffer::scanout(MiniIOSurface * s, const int32_t * src, const int32
 		job.pixels = s->pixels();
 		job.scanout_dst = buffer;
 		job.scanout_bytes = bytes;
+		job.scanout_mode = preInvalidated ? 2u : 0u;
 		IOLockLock(fHelperLock);
 		fHelperJob = &job;
 		fHelpersBusy = fThreads - 1;
 		fHelperGeneration++;
 		IOLockWakeup(fHelperLock, &fHelperGeneration, false);
 		IOLockUnlock(fHelperLock);
-		scanoutSlice(job.pixels, job.scanout_dst, job.scanout_bytes, 0, fThreads);
+		if (preInvalidated) {
+			scanoutCopyOnlySlice(job.pixels, job.scanout_dst, job.scanout_bytes, 0, fThreads);
+		} else {
+			scanoutSlice(job.pixels, job.scanout_dst, job.scanout_bytes, 0, fThreads);
+		}
 		IOLockLock(fHelperLock);
 		while (fHelpersBusy != 0) {
 			IOLockSleep(fHelperLock, &fHelpersBusy, THREAD_UNINT);

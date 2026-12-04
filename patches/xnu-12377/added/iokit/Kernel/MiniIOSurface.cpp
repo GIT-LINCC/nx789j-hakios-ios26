@@ -171,7 +171,8 @@ OSDefineMetaClassAndStructors(MiniIOSurface, OSObject);
  */
 #define SURFACE_KEEP_FROM       (4u << 20)      /* bytes: smaller ones are not worth it */
 #define SURFACE_KEPT            4
-#define SURFACE_CLEAR_MS        40              /* kept memory is cleared this long after, if the display's driver has not done it */
+#define SURFACE_CLEAR_MS        12              /* kept memory is cleared asynchronously after idle gap (surf_clear_ms) */
+#define SURFACE_CLEAR_CHUNK     (1u << 20)      /* 1 MiB L2-friendly zero+writeback slices */
 
 static struct {
 	IOBufferMemoryDescriptor *      memory;
@@ -185,6 +186,7 @@ static thread_call_t    gSurfaceClearing;
 static uint32_t         gSurfacesGivenAgain;    /* for MiniIOSurfaceCost() */
 /* boot-arg surf_clear=0: kept memory is given out as it is (to see what the clearing costs; a surface is then not all zeroes) */
 static TUNABLE(uint32_t, gSurfaceClear, "surf_clear", 1);
+static TUNABLE(uint32_t, gSurfaceClearMs, "surf_clear_ms", SURFACE_CLEAR_MS);
 
 /*
  * dada: zeroes the processor wrote are in its cache, dirty, until they are written back: the GPU then draws into the memory
@@ -210,6 +212,22 @@ MiniIOSurfaceFlushPixels(MiniIOSurface * surface)
 	}
 }
 
+static void
+surfaceMemoryZeroAndWriteBack(void * base, vm_size_t total)
+{
+	uint8_t * ptr = (uint8_t *) base;
+
+	for (vm_size_t off = 0; off < total; ) {
+		vm_size_t step = total - off;
+		if (step > SURFACE_CLEAR_CHUNK) {
+			step = SURFACE_CLEAR_CHUNK;
+		}
+		bzero(ptr + off, step);
+		surfaceMemoryWriteBack(ptr + off, step);
+		off += step;
+	}
+}
+
 void
 MiniIOSurfaceClearKept(void)
 {
@@ -225,8 +243,7 @@ MiniIOSurfaceClearKept(void)
 		}
 		gSurfaceKept[i].busy = true;
 		IOLockUnlock(gSurfaceKeptLock);
-		bzero(memory->getBytesNoCopy(), memory->getCapacity());
-		surfaceMemoryWriteBack(memory->getBytesNoCopy(), memory->getCapacity());
+		surfaceMemoryZeroAndWriteBack(memory->getBytesNoCopy(), memory->getCapacity());
 		IOLockLock(gSurfaceKeptLock);
 		gSurfaceKept[i].busy = false;
 		gSurfaceKept[i].clear = true;
@@ -263,8 +280,7 @@ surfaceMemory(vm_size_t bytes)
 		gSurfacesGivenAgain += memory != NULL;
 		IOLockUnlock(gSurfaceKeptLock);
 		if (memory != NULL && !clear) {
-			bzero(memory->getBytesNoCopy(), gSurfaceClear ? bytes : PAGE_SIZE);
-			surfaceMemoryWriteBack(memory->getBytesNoCopy(), gSurfaceClear ? bytes : PAGE_SIZE);
+			surfaceMemoryZeroAndWriteBack(memory->getBytesNoCopy(), gSurfaceClear ? bytes : PAGE_SIZE);
 		}
 	}
 	if (memory == NULL) {
@@ -321,8 +337,9 @@ surfaceMemoryBack(IOBufferMemoryDescriptor * memory)
 		if (memory == NULL) {
 			if (gSurfaceClear) {
 				AbsoluteTime deadline;
+				uint32_t delayMs = (gSurfaceClearMs >= 1u && gSurfaceClearMs <= 200u) ? gSurfaceClearMs : SURFACE_CLEAR_MS;
 
-				clock_interval_to_deadline(SURFACE_CLEAR_MS, kMillisecondScale, &deadline);
+				clock_interval_to_deadline(delayMs, kMillisecondScale, &deadline);
 				thread_call_enter_delayed(gSurfaceClearing, deadline);
 			}
 			return;
