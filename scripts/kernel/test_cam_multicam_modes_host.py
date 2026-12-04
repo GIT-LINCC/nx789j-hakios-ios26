@@ -571,6 +571,40 @@ int main(void) {
 		}
 		free(y);
 		free(uv);
+
+		/* Real OV16A1Q 1216x1216 square preview geometry + 16x16 min-width boundary check (0-div ramp) */
+		const uint32_t W2 = 1216u, H2 = 1216u;
+		const size_t ys2 = W2 + 64u, cs2 = W2 + 64u;
+		uint8_t *y2 = calloc(H2, ys2);
+		uint8_t *uv2 = calloc(H2 / 2u, cs2);
+		for (uint32_t r = 0; r < H2; r++) {
+			for (uint32_t c = 0; c < W2; c++) {
+				y2[r * ys2 + c] = (c < W2 / 2u) ? (uint8_t)(46u + (r & 15u)) : (uint8_t)(184u + (c & 15u));
+			}
+		}
+		for (uint32_t r = 0; r < H2 / 2u; r++) {
+			for (uint32_t c = 0; c < W2; c += 2u) {
+				uv2[r * cs2 + c + 0] = 110u;
+				uv2[r * cs2 + c + 1] = 146u;
+			}
+		}
+		isp_init(&dummy_isp);
+		double d2_before = plane_mean(y2, ys2, 16, 16, W2 / 2u - 16, H2 - 16);
+		double b2_before = plane_mean(y2, ys2, W2 / 2u + 16, 16, W2 - 16, H2 - 16);
+		isp_apply_udc_dehaze_nv12(&dummy_isp, &dummy_f, y2, ys2, uv2, cs2, W2, H2, false);
+		double d2_after = plane_mean(y2, ys2, 16, 16, W2 / 2u - 16, H2 - 16);
+		double b2_after = plane_mean(y2, ys2, W2 / 2u + 16, 16, W2 - 16, H2 - 16);
+		assert(d2_after < d2_before - 5.0);
+		assert((b2_after - d2_after) > (b2_before - d2_before) + 8.0);
+		assert(uv2[(H2 / 4u) * cs2 + (W2 / 2u) + 0] < 110u);
+		assert(uv2[(H2 / 4u) * cs2 + (W2 / 2u) + 1] > 146u);
+		uint8_t y16[16 * 16], uv16[8 * 16];
+		memset(y16, 80, sizeof(y16));
+		memset(uv16, 128, sizeof(uv16));
+		isp_apply_udc_dehaze_nv12(&dummy_isp, &dummy_f, y16, 16, uv16, 16, 16, 16, true);
+		isp_destroy(&dummy_isp);
+		free(y2);
+		free(uv2);
 	}
 
 	/* ---- 3. Night Mode Enhancement (isp_apply_night_enhance_nv12, highlight-safe + chroma NR) ---- */

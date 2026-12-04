@@ -4300,17 +4300,20 @@ isp_apply_udc_dehaze_nv12(const struct isp *isp, const struct redwood_camera_fra
 	memset(grid_sum, 0, sizeof(grid_sum));
 	memset(grid_cnt, 0, sizeof(grid_cnt));
 
-	uint32_t step = (width >= 1280u && height >= 960u) ? 4u : 2u;
+	uint32_t step = (width >= 960u && height >= 720u) ? 4u : 2u;
+	uint32_t gx_step_q16 = (uint32_t)(((uint64_t)step * 16ULL << 16) / (uint64_t)width);
 	for (uint32_t row = 0u; row < height; row += step) {
 		const uint8_t *yr = y + (size_t)row * y_stride;
 		uint32_t gy = (row * 12u) / height;
 		if (gy >= 12u) gy = 11u;
+		uint32_t gx_acc = 0u;
 		for (uint32_t col = 0u; col < width; col += step) {
 			uint8_t v = yr[col];
 			hist[v]++;
 			total++;
-			uint32_t gx = (col * 16u) / width;
+			uint32_t gx = gx_acc >> 16;
 			if (gx >= 16u) gx = 15u;
+			gx_acc += gx_step_q16;
 			grid_sum[gy][gx] += v;
 			grid_cnt[gy][gx]++;
 		}
@@ -4385,28 +4388,79 @@ isp_apply_udc_dehaze_nv12(const struct isp *isp, const struct redwood_camera_fra
 	}
 	int local_k = (int)(36.0f * iso_atten + 0.5f); /* ~0.14x local contrast lift (stock clahe_strength=0.5) */
 
+	/* Precompute 15 horizontal segment boundaries & fixed-point inverse spans once per frame (0 divs in pixel loop) */
+	uint32_t seg_x[16];
+	int32_t inv_span_q16[15];
+	for (uint32_t gx = 0u; gx < 15u; gx++) {
+		seg_x[gx] = (gx * (width - 1u)) / 15u;
+	}
+	seg_x[15] = width;
+	for (uint32_t gx = 0u; gx < 15u; gx++) {
+		uint32_t span = seg_x[gx + 1u] - seg_x[gx];
+		inv_span_q16[gx] = (span > 0u) ? (int32_t)(65536u / span) : 0;
+	}
+#if CAM_ISP_NEON
+	const int16x8_t v_sub_q4 = vdupq_n_s16((int16_t)(((float)ymin + veil_sub) * 16.0f + 0.5f));
+	const int16x4_t v_scale_q11 = vdup_n_s16((int16_t)(((float)yspan / stretch_den) * 2048.0f + 0.5f));
+	const int16x8_t v_zero = vdupq_n_s16(0);
+	const int16x8_t v_ymin = vdupq_n_s16((int16_t)ymin);
+	const int16x8_t v_ymax = vdupq_n_s16((int16_t)ymax);
+	const int16x8_t v_localk = vdupq_n_s16((int16_t)local_k);
+	const int16x8_t v_p16 = vdupq_n_s16(16);
+	const int16x8_t v_m16 = vdupq_n_s16(-16);
+#endif
 	for (uint32_t row = 0u; row < height; row++) {
 		uint8_t *yr = y + (size_t)row * y_stride;
 		uint32_t fy_q8 = (row * 11u * 256u) / (height > 1u ? (height - 1u) : 1u);
 		uint32_t gy0 = fy_q8 >> 8;
 		uint32_t gy1 = (gy0 < 11u) ? (gy0 + 1u) : 11u;
-		uint32_t wy = fy_q8 & 255u;
-		for (uint32_t col = 0u; col < width; col++) {
-			int base = (int)y_lut[yr[col]];
-			uint32_t fx_q8 = (col * 15u * 256u) / (width > 1u ? (width - 1u) : 1u);
-			uint32_t gx0 = fx_q8 >> 8;
-			uint32_t gx1 = (gx0 < 15u) ? (gx0 + 1u) : 15u;
-			uint32_t wx = fx_q8 & 255u;
-			int b0 = ((int)bg_grid[gy0][gx0] * (256 - (int)wx) + (int)bg_grid[gy0][gx1] * (int)wx) >> 8;
-			int b1 = ((int)bg_grid[gy1][gx0] * (256 - (int)wx) + (int)bg_grid[gy1][gx1] * (int)wx) >> 8;
-			int bg = (b0 * (256 - (int)wy) + b1 * (int)wy) >> 8;
-			int delta = ((base - bg) * local_k) >> 8;
-			if (delta > 16) delta = 16;
-			if (delta < -16) delta = -16;
-			int out = base + delta;
-			if (out < ymin) out = ymin;
-			if (out > ymax) out = ymax;
-			yr[col] = (uint8_t)out;
+		int wy = (int)(fy_q8 & 255u);
+		int inv_wy = 256 - wy;
+		int row_knot[16];
+		for (int gx = 0; gx < 16; gx++) {
+			row_knot[gx] = ((int)bg_grid[gy0][gx] * inv_wy + (int)bg_grid[gy1][gx] * wy + 128) >> 8;
+		}
+		for (uint32_t gx = 0u; gx < 15u; gx++) {
+			uint32_t col = seg_x[gx];
+			uint32_t col_end = seg_x[gx + 1u];
+			int32_t bg_q16 = (int32_t)row_knot[gx] << 16;
+			int32_t bg_step = (int32_t)(row_knot[gx + 1u] - row_knot[gx]) * inv_span_q16[gx];
+#if CAM_ISP_NEON
+			if (col + 8u <= col_end) {
+				int32x4_t v_bg_lo = { bg_q16, bg_q16 + bg_step, bg_q16 + 2 * bg_step, bg_q16 + 3 * bg_step };
+				int32x4_t v_bg_hi = { bg_q16 + 4 * bg_step, bg_q16 + 5 * bg_step,
+				                      bg_q16 + 6 * bg_step, bg_q16 + 7 * bg_step };
+				int32x4_t v_step8 = vdupq_n_s32(bg_step * 8);
+				for (; col + 8u <= col_end; col += 8u) {
+					uint8x8_t v_in8 = vld1_u8(yr + col);
+					int16x8_t v_in16 = vreinterpretq_s16_u16(vmovl_u8(v_in8));
+					int16x8_t v_q4 = vmaxq_s16(vsubq_s16(vshlq_n_s16(v_in16, 4), v_sub_q4), v_zero);
+					int16x4_t b_lo = vrshrn_n_s32(vmull_s16(vget_low_s16(v_q4), v_scale_q11), 15);
+					int16x4_t b_hi = vrshrn_n_s32(vmull_s16(vget_high_s16(v_q4), v_scale_q11), 15);
+					int16x8_t v_base = vminq_s16(vaddq_s16(vcombine_s16(b_lo, b_hi), v_ymin), v_ymax);
+					int16x8_t v_bg = vcombine_s16(vshrn_n_s32(v_bg_lo, 16), vshrn_n_s32(v_bg_hi, 16));
+					v_bg_lo = vaddq_s32(v_bg_lo, v_step8);
+					v_bg_hi = vaddq_s32(v_bg_hi, v_step8);
+					int16x8_t v_delta = vshrq_n_s16(vmulq_s16(vsubq_s16(v_base, v_bg), v_localk), 8);
+					v_delta = vmaxq_s16(vminq_s16(v_delta, v_p16), v_m16);
+					int16x8_t v_out = vmaxq_s16(vminq_s16(vaddq_s16(v_base, v_delta), v_ymax), v_ymin);
+					vst1_u8(yr + col, vqmovun_s16(v_out));
+				}
+				bg_q16 = vgetq_lane_s32(v_bg_lo, 0);
+			}
+#endif
+			for (; col < col_end; col++) {
+				int base = (int)y_lut[yr[col]];
+				int bg = bg_q16 >> 16;
+				bg_q16 += bg_step;
+				int delta = ((base - bg) * local_k) >> 8;
+				if (delta > 16) delta = 16;
+				else if (delta < -16) delta = -16;
+				int out = base + delta;
+				if (out < ymin) out = ymin;
+				else if (out > ymax) out = ymax;
+				yr[col] = (uint8_t)out;
+			}
 		}
 	}
 
@@ -4424,9 +4478,28 @@ isp_apply_udc_dehaze_nv12(const struct isp *isp, const struct redwood_camera_fra
 		}
 		uint32_t uv_h = height / 2u;
 		uint32_t uv_w = width & ~1u;
+#if CAM_ISP_NEON
+		const int16x8_t v_128 = vdupq_n_s16(128);
+		const int16x8_t v_uvs_q7 = vdupq_n_s16((int16_t)(uv_scale * 128.0f + 0.5f));
+		const int16x8_t v_cmin = vdupq_n_s16((int16_t)cmin);
+		const int16x8_t v_cmax = vdupq_n_s16((int16_t)cmax);
+#endif
 		for (uint32_t row = 0u; row < uv_h; row++) {
 			uint8_t *cr = uv + (size_t)row * uv_stride;
-			for (uint32_t col = 0u; col < uv_w; col++) {
+			uint32_t col = 0u;
+#if CAM_ISP_NEON
+			for (; col + 16u <= uv_w; col += 16u) {
+				uint8x16_t v = vld1q_u8(cr + col);
+				int16x8_t lo = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(v)));
+				int16x8_t hi = vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(v)));
+				lo = vaddq_s16(vrshrq_n_s16(vmulq_s16(vsubq_s16(lo, v_128), v_uvs_q7), 7), v_128);
+				hi = vaddq_s16(vrshrq_n_s16(vmulq_s16(vsubq_s16(hi, v_128), v_uvs_q7), 7), v_128);
+				lo = vmaxq_s16(vminq_s16(lo, v_cmax), v_cmin);
+				hi = vmaxq_s16(vminq_s16(hi, v_cmax), v_cmin);
+				vst1q_u8(cr + col, vcombine_u8(vqmovun_s16(lo), vqmovun_s16(hi)));
+			}
+#endif
+			for (; col < uv_w; col++) {
 				cr[col] = uv_lut[cr[col]];
 			}
 		}
