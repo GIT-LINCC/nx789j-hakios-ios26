@@ -85,6 +85,8 @@ def check_hygiene(repo_root: Path) -> None:
     assert "DYLD_INTERPOSE(rw_CFPropertyListCreateWithData, CFPropertyListCreateWithData)" in c_txt
     assert "DYLD_INTERPOSE(rw_CFPropertyListCreateWithStream, CFPropertyListCreateWithStream)" in c_txt
     assert "DYLD_INTERPOSE(rw_shouldUseAPMediaStack, orig_shouldUseAPMediaStack)" in c_txt
+    assert "DYLD_INTERPOSE(rw_os_feature_enabled_impl, orig_os_feature_enabled_impl)" in c_txt
+    assert "PSVoiceOnApUseSkywalk" in c_txt and "FEATUREFLAGS_DISABLED" in c_txt
     assert "~rw_cf_shared_dict()" in cxx_txt, "D4-1 ABI violation: inject_bb26_cxx.cpp missing non-trivial destructor"
     assert mcc.CARRIER_BUNDLE_UTILS_MERGE_SYM in cxx_txt
     assert mcc.CARRIER_BUNDLE_UTILS_VERIFY_SYM in cxx_txt
@@ -93,7 +95,7 @@ def check_hygiene(repo_root: Path) -> None:
     assert "g_cb_verify_depth" in c_txt
     assert mcc.COMMCENTER_BASE_SHOULD_AP_SYM in c_txt
 
-    print("[PASS] 1. Hygiene & D4-1/D4-2 static checks (pure LF CR=0, O_NOFOLLOW|O_CLOEXEC|0644, 6 cold hooks + verify guard)")
+    print("[PASS] 1. Hygiene & D4-1/D4-2 static checks (pure LF CR=0, O_NOFOLLOW|O_CLOEXEC|0644, 7 cold hooks + verify guard + NoSkywalk)")
 
 
 def test_real_commcenter_e2e(re_dir: Path, work_dir: Path, host_bin: Path) -> dict:
@@ -366,7 +368,37 @@ def test_libtelephony_cap_prologues_match_real_binary(re_dir: Path) -> None:
         actual = struct.unpack_from("<13I", data, off)
         assert actual == words, f"{name} @ 0x{va:x}: got {[hex(x) for x in actual]}, expected {[hex(x) for x in words]}"
 
-    print("[PASS] 4. Real 23G90 libTelephonyCapabilities prologues match inject_bb26.c (5/5: 3 bool + 2 framed eSIM/Vinyl)")
+    # Cross-check real 23G90 libsystem_featureflags.dylib!_os_feature_enabled_impl 22-word prologue in DSC if present
+    dsc_46 = re_dir.parent / "dsc/dyld_shared_cache_arm64e.46"
+    ff_checked = False
+    if dsc_46.is_file():
+        expected_ff = (
+            0xD503237F, 0xD101C3FF, 0xA9035FF8, 0xA90457F6,
+            0xA9054FF4, 0xA9067BFD, 0x910183FD, 0xAA0103F4,
+            0xAA0003F5, 0xF022A828, 0xF9424108, 0xF9400108,
+            0xF90017E8, 0xF026CB08, 0xF9436D08, 0xB100051F,
+            0x54003C21, 0x940001E3, 0xB40039A0, 0xF026CB08,
+            0x395B4108, 0x37003948,
+        )
+        ff_va = 0x232F459B8
+        with dsc_46.open("rb") as f:
+            hdr = f.read(4096)
+            map_off, map_cnt = struct.unpack_from("<II", hdr, 16)
+            f.seek(map_off)
+            for _ in range(map_cnt):
+                addr, sz, foff, _maxp, _initp = struct.unpack("<QQQII", f.read(32))
+                if addr <= ff_va < addr + sz:
+                    f.seek(foff + (ff_va - addr))
+                    actual_ff = struct.unpack("<22I", f.read(22 * 4))
+                    assert actual_ff == expected_ff, (
+                        f"_os_feature_enabled_impl @ 0x{ff_va:x}: got {[hex(x) for x in actual_ff]}"
+                    )
+                    ff_checked = True
+                    break
+        assert ff_checked, f"VA 0x{ff_va:x} not found in {dsc_46}"
+
+    ff_tag = "+ 1 featureflags 22-insn" if ff_checked else "(DSC optional)"
+    print(f"[PASS] 4. Real 23G90 prologues match inject_bb26.c (3 bool + 2 framed eSIM/Vinyl {ff_tag})")
 
 
 def test_inject_bb26_host_and_arm64e(
@@ -409,14 +441,14 @@ def test_inject_bb26_host_and_arm64e(
             env=host_env,
         )
         res = run_cmd([str(host_bin_exe)], env=host_env)
-        assert "[PASS] inject_bb26 host unit tests (all 8 suites" in res.stdout, res.stdout
+        assert "[PASS] inject_bb26 host unit tests (all 9 suites" in res.stdout, res.stdout
 
     # 5b. Authoritative arm64e dylib build + tapi-tbd v4 stubs + x8 sret disasm + chained-fixups + codesign audit
     dylib_info = mcc.build_inject_bb26(repo_root, out_dir, host_bin=host_bin, ios_sdk=ios_sdk)
     assert dylib_info["x8_sret_verified"] is True
     assert dylib_info["codesign_valid"] is True
-    assert dylib_info["interpose_entries"] == 6
-    assert dylib_info["interpose_bytes"] == 96
+    assert dylib_info["interpose_entries"] == 7
+    assert dylib_info["interpose_bytes"] == 112
     assert mcc.CARRIER_BUNDLE_UTILS_INSTALL_NAME in dylib_info["linked_dylibs"]
     assert mcc.COMMCENTER_BASE_INSTALL_NAME in dylib_info["linked_dylibs"]
 
@@ -437,8 +469,8 @@ def test_inject_bb26_host_and_arm64e(
     assert mcc.sha256_bytes((out_dir / "libredwood26_bb.dylib").read_bytes()) == dylib_info["sha256"]
 
     print(
-        f"[PASS] 5. inject_bb26 host ASan+LSan+UBSan (8/8) + arm64e dylib build/sign/audit OK "
-        f"({dylib_info['size']} B, 6 interpose / 96 B, x8 sret verified, sha256={dylib_info['sha256'][:16]}...)"
+        f"[PASS] 5. inject_bb26 host ASan+LSan+UBSan (9/9) + arm64e dylib build/sign/audit OK "
+        f"({dylib_info['size']} B, 7 interpose / 112 B, x8 sret verified, sha256={dylib_info['sha256'][:16]}...)"
     )
     return dylib_info
 

@@ -309,6 +309,8 @@ enum hakios_bb_ms_event {
 	HAKIOS_BB_MS_WDS_START_NET,
 	HAKIOS_BB_MS_BSP_ACT_IND,
 	HAKIOS_BB_MS_DMS_SET_OP_MODE,
+	HAKIOS_BB_MS_NAS_IMS_CTL,    /* NAS 0x1007 UAC / NAS 0x00A1 -> 0x00E4 CallState */
+	HAKIOS_BB_MS_WMS_RAW_SEND,   /* WMS 0x0020 RawSend (TLV 0x13 SMS-on-IMS flag only, zero PII) */
 };
 
 /* Default SM8750 embedded IPA endpoint parameters (runtime configurable) */
@@ -406,6 +408,10 @@ struct hakios_bb_qmux {
 	uint32_t wds_002d_err;
 	uint32_t nas_0024_rx;
 	uint32_t nas_004d_rx;
+	uint32_t nas_1007_tx;
+	uint32_t nas_00a1_tx;
+	uint32_t nas_00e4_ind;
+	uint32_t wms_0020_tx;
 	uint32_t dms_002d_tx;
 	uint32_t wds_5561_tx;
 
@@ -439,9 +445,10 @@ struct hakios_bb_qmux_result {
 	uint16_t evt_msg_id;
 	uint16_t evt_qmi_err;
 	uint8_t  evt_has_err;
+	uint8_t  evt_local_err; /* 1=bridge-synthesized error, 0=modem-returned error */
 	uint8_t  evt_ms_kind;   /* enum hakios_bb_ms_event */
-	uint8_t  evt_ms_a;      /* mux_id / iccid_valid_mask / dms_op_mode */
-	uint8_t  evt_ms_b;      /* ip_ver / imsi_valid_mask */
+	uint8_t  evt_ms_a;      /* mux_id / iccid_valid_mask / dms_op_mode / nas_ims_act / wms_tlv13 */
+	uint8_t  evt_ms_b;      /* ip_ver / imsi_valid_mask / cid */
 };
 
 bool     hakios_bb_is_local_service(uint32_t service);

@@ -2609,6 +2609,10 @@ hakios_bb_qmux_from_host(struct hakios_bb_qmux *q,
 		q->svc_rx[bkt]++;
 		if (err != HAKIOS_BB_QMI_ERR_NONE) {
 			q->svc_err[bkt]++;
+			r.evt_has_err = 1U;
+			r.evt_local_err = 1U;
+			r.evt_msg_id = msg_id;
+			r.evt_qmi_err = err;
 		}
 		r.action = HAKIOS_BB_ACT_TO_HOST;
 		r.host_count = 1U;
@@ -2632,11 +2636,16 @@ hakios_bb_qmux_from_host(struct hakios_bb_qmux *q,
 			return r;
 		}
 		q->apple_msgid_blocked++;
+		q->nas_1007_tx++;
 		q->svc_rx[bkt]++;
 		r.action = HAKIOS_BB_ACT_TO_HOST;
 		r.host_count = 1U;
 		r.host_len[0] = l0;
 		r.host_ch[0] = (uint8_t)qmux_ch;
+		r.evt_ms_kind = HAKIOS_BB_MS_NAS_IMS_CTL;
+		r.evt_msg_id = msg_id;
+		r.evt_ms_a = 1U;
+		r.evt_ms_b = cid;
 		return r;
 	}
 	if (pol == APPLE_MSG_NAS_00A1) {
@@ -2655,6 +2664,7 @@ hakios_bb_qmux_from_host(struct hakios_bb_qmux *q,
 			return r;
 		}
 		q->apple_msgid_blocked++;
+		q->nas_00a1_tx++;
 		q->svc_rx[bkt]++;
 		r.action = HAKIOS_BB_ACT_TO_HOST;
 		r.host_count = 1U;
@@ -2682,12 +2692,17 @@ hakios_bb_qmux_from_host(struct hakios_bb_qmux *q,
 			uint32_t l1 = qmux_build_sdu_frame(HAKIOS_BB_QMI_FLAG_IND, 0U, 0x00E4U,
 			    service, cid, HAKIOS_BB_QMI_ERR_NONE, ind_tlvs, iw, host_buf1, host_room);
 			if (l1 > 0U) {
+				q->nas_00e4_ind++;
 				q->svc_rx[bkt]++;
 				r.host_count = 2U;
 				r.host_len[1] = l1;
 				r.host_ch[1] = (uint8_t)qmux_ch;
 			}
 		}
+		r.evt_ms_kind = HAKIOS_BB_MS_NAS_IMS_CTL;
+		r.evt_msg_id = msg_id;
+		r.evt_ms_a = (r.host_count == 2U) ? 2U : 1U;
+		r.evt_ms_b = cid;
 		return r;
 	}
 	if (pol == APPLE_MSG_UIM_006E) {
@@ -2741,6 +2756,10 @@ hakios_bb_qmux_from_host(struct hakios_bb_qmux *q,
 			}
 			q->svc_rx[bkt]++;
 			q->svc_err[bkt]++;
+			r.evt_has_err = 1U;
+			r.evt_local_err = 1U;
+			r.evt_msg_id = msg_id;
+			r.evt_qmi_err = HAKIOS_BB_QMI_ERR_NOT_SUPPORTED;
 			r.action = HAKIOS_BB_ACT_TO_HOST;
 			r.host_count = 1U;
 			r.host_len[0] = l0;
@@ -2777,6 +2796,16 @@ hakios_bb_qmux_from_host(struct hakios_bb_qmux *q,
 				r.evt_ms_a = 0xFFU;
 			}
 		}
+	}
+	/* Track WMS RawSend (0x0020) SMS-on-IMS flag (TLV 0x13 only; ZERO PDU / phone number!) */
+	if (service == HAKIOS_BB_SVC_WMS && msg_id == 0x0020U) {
+		uint16_t imsl = 0U;
+		const uint8_t *imsv = qmi_tlv_find(tlvs, tlv_len, 0x13U, &imsl);
+		q->wms_0020_tx++;
+		r.evt_ms_kind = HAKIOS_BB_MS_WMS_RAW_SEND;
+		r.evt_msg_id = msg_id;
+		r.evt_ms_a = (imsv != NULL && imsl >= 1U) ? imsv[0] : 0xFFU;
+		r.evt_ms_b = cid;
 	}
 
 	uint32_t clean_len = qmux_clean_outbound_sdu(q, service, sdu, sdu_len,

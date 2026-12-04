@@ -2181,6 +2181,88 @@ test_p0_vonr_uac_and_del_client_retry(void)
 	printf("  [PASS] Suite N: P0-1 NAS 0x1007(TLV 0x11=1)/0x1008 + 0x00A1->0x00E4 IND & P0-3 DEL_CLIENT peek/ack + CTL_SYNC guard\n");
 }
 
+static void
+test_ims_wms_zero_pii_diag_telemetry(void)
+{
+	struct hakios_bb_qmux q;
+	hakios_bb_qmux_init(&q);
+	assert(hakios_bb_qmux_server_new(&q, HAKIOS_BB_SVC_NAS, 1U, 0U, 203U));
+	assert(hakios_bb_qmux_server_new(&q, HAKIOS_BB_SVC_WMS, 1U, 0U, 205U));
+
+	uint8_t nas_cid = alloc_cid(&q, 1U, HAKIOS_BB_SVC_NAS);
+	uint8_t wms_cid = alloc_cid(&q, 0U, HAKIOS_BB_SVC_WMS);
+	assert(nas_cid != 0U && wms_cid != 0U);
+
+	uint8_t req[256], tlv[64], h0[256], h1[256], m[256], sdu[128];
+
+	/* 1. NAS 0x1007 -> milestone HAKIOS_BB_MS_NAS_IMS_CTL (act=1) + nas_1007_tx */
+	uint8_t sys_mode = 0x0BU;
+	uint32_t tl = put_tlv(tlv, 0x01U, &sys_mode, 1U);
+	uint32_t fl = mk_qmi_frame(req, HAKIOS_BB_SVC_NAS, nas_cid, 601U, 0x1007U, tlv, (uint16_t)tl);
+	struct hakios_bb_qmux_result r = hakios_bb_qmux_from_host(&q, 1U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && r.evt_has_err == 0U);
+	assert(r.evt_ms_kind == HAKIOS_BB_MS_NAS_IMS_CTL && r.evt_msg_id == 0x1007U);
+	assert(r.evt_ms_a == 1U && r.evt_ms_b == nas_cid && q.nas_1007_tx == 1U);
+
+	/* 2. NAS 0x00A1 Start (paired 0x00E4 IND -> act=2) vs End (RESP only -> act=1) */
+	uint8_t st0[4] = { 0U, 0U, 0U, 0U };
+	uint8_t st2[4] = { 2U, 0U, 0U, 0U };
+	uint8_t media[8] = { 1U, 0U, 0U, 0U, 0U, 0U, 0U, 0U };
+	tl = put_tlv(tlv, 0x01U, st0, 4U);
+	tl += put_tlv(tlv + tl, 0x10U, media, 8U);
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_NAS, nas_cid, 602U, 0x00A1U, tlv, (uint16_t)tl);
+	r = hakios_bb_qmux_from_host(&q, 1U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.host_count == 2U && r.evt_ms_kind == HAKIOS_BB_MS_NAS_IMS_CTL && r.evt_msg_id == 0x00A1U);
+	assert(r.evt_ms_a == 2U && r.evt_ms_b == nas_cid && q.nas_00a1_tx == 1U && q.nas_00e4_ind == 1U);
+
+	tl = put_tlv(tlv, 0x01U, st2, 4U);
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_NAS, nas_cid, 603U, 0x00A1U, tlv, (uint16_t)tl);
+	r = hakios_bb_qmux_from_host(&q, 1U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.host_count == 1U && r.evt_ms_kind == HAKIOS_BB_MS_NAS_IMS_CTL && r.evt_ms_a == 1U);
+	assert(q.nas_00a1_tx == 2U && q.nas_00e4_ind == 1U);
+
+	/* 3. Local-blocked QMI_ERR_NOT_SUPPORTED flags evt_has_err=1 + evt_local_err=1 */
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_NAS, nas_cid, 604U, 0x1006U, NULL, 0U);
+	r = hakios_bb_qmux_from_host(&q, 1U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && r.evt_has_err == 1U && r.evt_local_err == 1U);
+	assert(r.evt_msg_id == 0x1006U && r.evt_qmi_err == HAKIOS_BB_QMI_ERR_NOT_SUPPORTED);
+
+	/* 4. WMS (svc=5) 0x0020 RawSend zero-PII TLV 0x13 (0, 1, absent->0xFF) + modem WMS error (local=0) */
+	uint8_t dummy_pdu[4] = { 0x00U, 0x01U, 0x00U, 0x00U };
+	uint8_t ims0 = 0U, ims1 = 1U;
+	tl = put_tlv(tlv, 0x01U, dummy_pdu, sizeof(dummy_pdu));
+	tl += put_tlv(tlv + tl, 0x13U, &ims0, 1U);
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_WMS, wms_cid, 610U, 0x0020U, tlv, (uint16_t)tl);
+	r = hakios_bb_qmux_from_host(&q, 0U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_MODEM && r.evt_ms_kind == HAKIOS_BB_MS_WMS_RAW_SEND);
+	assert(r.evt_msg_id == 0x0020U && r.evt_ms_a == 0U && r.evt_ms_b == wms_cid && q.wms_0020_tx == 1U);
+	uint32_t wms_port = r.local_port;
+
+	tl = put_tlv(tlv, 0x01U, dummy_pdu, sizeof(dummy_pdu));
+	tl += put_tlv(tlv + tl, 0x13U, &ims1, 1U);
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_WMS, wms_cid, 611U, 0x0020U, tlv, (uint16_t)tl);
+	r = hakios_bb_qmux_from_host(&q, 0U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_MODEM && r.evt_ms_kind == HAKIOS_BB_MS_WMS_RAW_SEND);
+	assert(r.evt_ms_a == 1U && q.wms_0020_tx == 2U);
+
+	tl = put_tlv(tlv, 0x01U, dummy_pdu, sizeof(dummy_pdu));
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_WMS, wms_cid, 612U, 0x0020U, tlv, (uint16_t)tl);
+	r = hakios_bb_qmux_from_host(&q, 0U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_MODEM && r.evt_ms_kind == HAKIOS_BB_MS_WMS_RAW_SEND);
+	assert(r.evt_ms_a == 0xFFU && q.wms_0020_tx == 3U);
+
+	/* Modem-returned WMS error sets evt_has_err=1, evt_local_err=0 */
+	uint8_t res_unsupp[4] = { 1U, 0U, 0x5EU, 0U };
+	uint32_t rw = put_tlv(tlv, 0x02U, res_unsupp, 4U);
+	uint32_t sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 611U, 0x0020U, tlv, (uint16_t)rw);
+	r = hakios_bb_qmux_from_modem(&q, wms_port, 0U, sdu, sl, h0, h1, sizeof(h0));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && r.service == HAKIOS_BB_SVC_WMS);
+	assert(r.evt_has_err == 1U && r.evt_local_err == 0U && r.evt_msg_id == 0x0020U);
+	assert(r.evt_qmi_err == HAKIOS_BB_QMI_ERR_NOT_SUPPORTED);
+
+	printf("  [PASS] Suite O: Zero-PII NAS 0x1007/0x00A1->0x00E4, local/modem 0x005E & WMS 0x0020 tlv13 diagnostics\n");
+}
+
 int
 main(void)
 {
@@ -2198,6 +2280,7 @@ main(void)
 	test_dual_sim_bsp_vinyl_and_qmi_stats();
 	test_proxy_dad_wds_5561();
 	test_p0_vonr_uac_and_del_client_retry();
+	test_ims_wms_zero_pii_diag_telemetry();
 	printf("ALL_BB_M3_HOST_TESTS_PASS\n");
 	return 0;
 }
@@ -2286,6 +2369,7 @@ def check_static_invariants() -> None:
         "svc(wds=", "dms=", "nas=", "qos=", "wms=", "voi=", "uim=", "wda=", "pdc=", "dsd=", "bsp=", "vin=", "oth=",
         "ms(act=", "id=0x%x/0x%x", "b001=", "b00c=", "a000=", "u20=", "u6e=",
         "wda20=", "wdsa2=", "wds20=", "wds2d=", "nas24=", "nas4d=", "dms2d=", "app=", "dad5561=",
+        "ims(1007=", "wms20=",
     ):
         assert req_qfield in qstats_body, f"hw.nx789j_bb_qmi_stats missing required field: {req_qfield}"
     assert "iccid_bcd" not in qstats_body and "imsi_bcd" not in qstats_body, (
@@ -2296,6 +2380,8 @@ def check_static_invariants() -> None:
             assert pii_tok not in lit.lower(), f"Privacy violation in hw.nx789j_bb_qmi_stats literal: {lit}"
     assert "bb_log_qmux_event(" in cpp_code
     assert "log_qmi_err" in cpp_code and "< 32U" in cpp_code
+    assert "log_qmi_unsupp" in cpp_code and "< 24U" in cpp_code
+    assert "log_wms_err" in cpp_code and "log_ims_wms_ms" in cpp_code
     assert "log_qmi_ms" in cpp_code and "< 16U" in cpp_code
     assert "HAKIOS_BB_CH_QUEUE_CAP          1024U" in cpp_txt
     # Verify all 21 AppleIPAppender selectors 0..20 exist
@@ -2373,7 +2459,10 @@ def check_static_invariants() -> None:
     for tok in (
         "pdp_blocked_mask = 0U;",
         "&g_bb->log_qmi_err, 0U",
+        "&g_bb->log_qmi_unsupp, 0U",
+        "&g_bb->log_wms_err, 0U",
         "&g_bb->log_qmi_ms, 0U",
+        "&g_bb->log_ims_wms_ms, 0U",
         "&g_bb->log_drop, 0U",
         "&g_bb->log_dad_5561, 0U",
         "IOFreeData(stale[i].data",

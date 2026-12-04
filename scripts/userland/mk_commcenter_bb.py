@@ -97,7 +97,7 @@ CARRIER_BUNDLE_UTILS_VERIFY_TYPE_SYM = (
 COMMCENTER_BASE_INSTALL_NAME = "/System/Library/Frameworks/CoreTelephony.framework/Support/libCommCenterBase.dylib"
 COMMCENTER_BASE_SHOULD_AP_SYM = "__ZN2sd28IMSSubscriberConfigInterface21shouldUseAPMediaStackEbbb"
 INJECT_BB26_INSTALL_NAME = "/redwood/lib/libredwood26_bb.dylib"
-INJECT_BB26_EXPECTED_INTERPOSE_ENTRIES = 6
+INJECT_BB26_EXPECTED_INTERPOSE_ENTRIES = 7
 INJECT_BB26_EXPECTED_INTERPOSE_BYTES = INJECT_BB26_EXPECTED_INTERPOSE_ENTRIES * 16
 
 
@@ -1065,6 +1065,7 @@ def build_inject_bb26(
         COMMCENTER_BASE_SHOULD_AP_SYM,
         "_CFPropertyListCreateWithData",
         "_CFPropertyListCreateWithStream",
+        "__os_feature_enabled_impl",
     )
     for sym in required_syms:
         if sym not in fixups_out:

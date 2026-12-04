@@ -44,6 +44,20 @@
  *              __auth_got 0x101e90300)
  *             -> Returns (isCS ? false : true), covering all 4 CommCenter call sites while
  *                preserving CS fallback behavior.
+ *   4. AP RTP BSD-Socket Fallback (Pre-Plan A, default ON in CommCenter; disable with
+ *      bb_skywalk=1 or HAKIOS_BB_SKYWALK=1):
+ *      - On NX789J, pdp_ip1 uses legacy ifnet TX without a Skywalk flowswitch
+ *        ("skip attaching fsw to pdp_ip1 using legacy TX model"), so AVCAudioSession's
+ *        Skywalk path fails with err=9.
+ *      - Both CommCenter (via __auth_got) and libIPTelephony.dylib (via direct intra-DSC
+ *        branch island -> libsystem_featureflags.dylib!_os_feature_enabled_impl @ 0x232f459b8)
+ *        query os_feature_enabled(ipTelephony, PSVoiceOnApUseSkywalk).
+ *      - Belt #1 (covers ALL intra-DSC callers including libIPTelephony.dylib): set/append
+ *        FEATUREFLAGS_DISABLED="ipTelephony/PSVoiceOnApUseSkywalk" (deduped) and strictly
+ *        validate the 22-instruction _os_feature_enabled_impl prologue to flip process-private
+ *        __DATA_DIRTY g_has_env_overrides=1 if dispatch_once already ran before constructor.
+ *      - Belt #2 (covers CommCenter GOT directly): DYLD_INTERPOSE(_os_feature_enabled_impl)
+ *        returning false for ("ipTelephony", "PSVoiceOnApUseSkywalk").
  */
 
 #include <stdbool.h>
@@ -65,9 +79,14 @@
 #include <unistd.h>
 #endif
 
-#define RW_BB26_CAP_PROLOGUE_INSNS 7u
-#define RW_BB26_CAP_FRAMED_INSNS   13u
-#define RW_BB26_CAP_MAX_DATA_SPAN  0x10000u /* guard & flag live in same __DATA_DIRTY segment */
+#define RW_BB26_CAP_PROLOGUE_INSNS  7u
+#define RW_BB26_CAP_FRAMED_INSNS    13u
+#define RW_BB26_CAP_MAX_DATA_SPAN   0x10000u /* guard & flag live in same __DATA_DIRTY segment */
+#define RW_BB26_FF_PROLOGUE_INSNS   22u
+#define RW_BB26_FF_MAX_DATA_SPAN    64u      /* g_has_env_overrides (+0x6d0) & g_once (+0x6d8) */
+#define RW_BB26_FF_SKYWALK_DOMAIN   "ipTelephony"
+#define RW_BB26_FF_SKYWALK_FEATURE  "PSVoiceOnApUseSkywalk"
+#define RW_BB26_FF_SKYWALK_ENTRY    "ipTelephony/PSVoiceOnApUseSkywalk"
 
 typedef struct {
 	bool fake_boot;
@@ -75,6 +94,7 @@ typedef struct {
 	bool block_resets;
 	bool disable_panic_on_reset;
 	bool no_esim;
+	bool disable_skywalk;
 } rw_bb26_policy_t;
 
 typedef struct {
@@ -87,6 +107,11 @@ typedef struct {
 	uint64_t value_addr;
 	uint8_t  value_width; /* 4 (ldr w0) or 8 (ldr x0) */
 } rw_bb26_cap_scalar_cache_t;
+
+typedef struct {
+	uint64_t once_addr;
+	uint64_t flag_addr;
+} rw_bb26_ff_env_t;
 
 /* -------------------------------------------------------------------------
  * Pure-C helpers (shared between arm64e iOS dylib and host ASan+UBSan tests)
@@ -180,7 +205,7 @@ rw_bb26_parse_env_bool(const char *env_val, bool *out_val)
 static void
 rw_bb26_resolve_policy(const char *bootargs, const char *env_fake_boot, const char *env_ap_media,
     const char *env_block_resets, const char *env_panic_on_reset, const char *env_no_esim,
-    rw_bb26_policy_t *out)
+    const char *env_skywalk, rw_bb26_policy_t *out)
 {
 	bool v = false;
 
@@ -192,6 +217,7 @@ rw_bb26_resolve_policy(const char *bootargs, const char *env_fake_boot, const ch
 	out->block_resets = false;
 	out->disable_panic_on_reset = true;
 	out->no_esim = true;
+	out->disable_skywalk = true;
 
 	if (rw_bb26_parse_bootarg_bool(bootargs, "bb_fake_boot", &v)) {
 		out->fake_boot = v;
@@ -207,6 +233,9 @@ rw_bb26_resolve_policy(const char *bootargs, const char *env_fake_boot, const ch
 	}
 	if (rw_bb26_parse_bootarg_bool(bootargs, "bb_no_esim", &v)) {
 		out->no_esim = v;
+	}
+	if (rw_bb26_parse_bootarg_bool(bootargs, "bb_skywalk", &v)) {
+		out->disable_skywalk = !v;
 	}
 
 	if (rw_bb26_parse_env_bool(env_fake_boot, &v)) {
@@ -224,6 +253,73 @@ rw_bb26_resolve_policy(const char *bootargs, const char *env_fake_boot, const ch
 	if (rw_bb26_parse_env_bool(env_no_esim, &v)) {
 		out->no_esim = v;
 	}
+	if (rw_bb26_parse_env_bool(env_skywalk, &v)) {
+		out->disable_skywalk = !v;
+	}
+}
+
+static bool
+rw_bb26_should_disable_skywalk_ff(bool active, const char *domain, const char *feature)
+{
+	if (!active || domain == NULL || feature == NULL) {
+		return false;
+	}
+	return domain[0] == 'i' && feature[0] == 'P' &&
+	    strcmp(domain, RW_BB26_FF_SKYWALK_DOMAIN) == 0 &&
+	    strcmp(feature, RW_BB26_FF_SKYWALK_FEATURE) == 0;
+}
+
+/*
+ * Build a colon-separated FEATUREFLAGS_DISABLED value containing `entry` without
+ * introducing duplicates (libsystem_featureflags logs a warning on duplicate tokens).
+ */
+static bool
+rw_bb26_append_ff_disabled(const char *existing, const char *entry, char *out, size_t out_cap)
+{
+	if (entry == NULL || entry[0] == '\0' || out == NULL || out_cap == 0u) {
+		return false;
+	}
+	size_t entry_len = strlen(entry);
+	if (existing == NULL || existing[0] == '\0') {
+		if (entry_len + 1u > out_cap) {
+			return false;
+		}
+		memcpy(out, entry, entry_len + 1u);
+		return true;
+	}
+
+	/* Scan colon-delimited tokens for an exact match to avoid duplicates */
+	const char *p = existing;
+	while (*p != '\0') {
+		const char *sep = strchr(p, ':');
+		size_t tok_len = (sep != NULL) ? (size_t)(sep - p) : strlen(p);
+		if (tok_len == entry_len && memcmp(p, entry, entry_len) == 0) {
+			size_t ex_len = strlen(existing);
+			if (ex_len + 1u > out_cap) {
+				return false;
+			}
+			memcpy(out, existing, ex_len + 1u);
+			return true;
+		}
+		if (sep == NULL) {
+			break;
+		}
+		p = sep + 1;
+	}
+
+	size_t ex_len = strlen(existing);
+	bool need_sep = existing[ex_len - 1u] != ':';
+	size_t total = ex_len + (need_sep ? 1u : 0u) + entry_len;
+	if (total + 1u > out_cap) {
+		return false;
+	}
+	memcpy(out, existing, ex_len);
+	size_t pos = ex_len;
+	if (need_sep) {
+		out[pos++] = ':';
+	}
+	memcpy(out + pos, entry, entry_len + 1u);
+	return true;
 }
 
 static bool
@@ -448,6 +544,93 @@ rw_bb26_apply_cap_override_scalar(volatile uint8_t *guard_ptr, volatile void *va
 	} else {
 		__atomic_store_n((volatile uint64_t *)val_ptr, desired, __ATOMIC_RELEASE);
 	}
+	return true;
+}
+
+/*
+ * Strictly decode the 23G90 libsystem_featureflags.dylib!_os_feature_enabled_impl
+ * 22-instruction prologue (0x232f459b8) to locate:
+ *   - g_once_env_overrides (dispatch_once_t, [13..14]: adrp x8 + ldr x8, [x8, #imm*8])
+ *   - g_has_env_overrides  (uint8_t,         [19..20]: adrp x8 + ldrb w8, [x8, #imm])
+ * Used solely to activate FEATUREFLAGS_DISABLED for intra-DSC callers (libIPTelephony.dylib)
+ * if dispatch_once already completed before our constructor executed.
+ */
+static bool
+rw_bb26_decode_ff_env_flag(uint64_t fn_pc, const uint32_t insns[RW_BB26_FF_PROLOGUE_INSNS],
+    rw_bb26_ff_env_t *out)
+{
+	uint64_t canary_page = 0;
+	uint64_t once_page = 0;
+	uint64_t flag_page = 0;
+	uint64_t once_addr;
+	uint64_t flag_addr;
+
+	if (fn_pc == 0u || (fn_pc & 3u) != 0u || insns == NULL || out == NULL) {
+		return false;
+	}
+	/* [0..8] exact pacibsp + stack frame + x20/x21 saves */
+	if (insns[0] != 0xD503237Fu || insns[1] != 0xD101C3FFu ||
+	    insns[2] != 0xA9035FF8u || insns[3] != 0xA90457F6u ||
+	    insns[4] != 0xA9054FF4u || insns[5] != 0xA9067BFDu ||
+	    insns[6] != 0x910183FDu || insns[7] != 0xAA0103F4u ||
+	    insns[8] != 0xAA0003F5u) {
+		return false;
+	}
+	/* [9..12] stack protector guard load & spill */
+	if (!rw_bb26_decode_adrp_x8(fn_pc + 9u * 4u, insns[9], &canary_page)) {
+		return false;
+	}
+	if ((insns[10] & 0xFFC003FFu) != 0xF9400108u || insns[11] != 0xF9400108u ||
+	    (insns[12] & 0xFFC003FFu) != 0xF90003E8u) {
+		return false;
+	}
+	/* [13..16] adrp x8; ldr x8, [x8, #once_off]; cmn x8, #1; b.ne <fwd> */
+	if (!rw_bb26_decode_adrp_x8(fn_pc + 13u * 4u, insns[13], &once_page)) {
+		return false;
+	}
+	if ((insns[14] & 0xFFC003FFu) != 0xF9400108u || insns[15] != 0xB100051Fu) {
+		return false;
+	}
+	if ((insns[16] & 0xFF00001Fu) != 0x54000001u) {
+		return false;
+	}
+	uint32_t bne_imm19 = (insns[16] >> 5) & 0x7FFFFu;
+	if (bne_imm19 == 0u || (bne_imm19 & 0x40000u) != 0u) {
+		return false;
+	}
+	/* [17..18] bl <get_shm>; cbz x0, <fwd> */
+	if ((insns[17] & 0xFC000000u) != 0x94000000u ||
+	    (insns[18] & 0xFF00001Fu) != 0xB4000000u) {
+		return false;
+	}
+	uint32_t cbz_imm19 = (insns[18] >> 5) & 0x7FFFFu;
+	if (cbz_imm19 == 0u || (cbz_imm19 & 0x40000u) != 0u) {
+		return false;
+	}
+	/* [19..21] adrp x8; ldrb w8, [x8, #flag_off]; tbnz w8, #0, <fwd> */
+	if (!rw_bb26_decode_adrp_x8(fn_pc + 19u * 4u, insns[19], &flag_page)) {
+		return false;
+	}
+	if ((insns[20] & 0xFFC003FFu) != 0x39400108u ||
+	    (insns[21] & 0xFFF8001Fu) != 0x37000008u) {
+		return false;
+	}
+	uint32_t tbnz_imm14 = (insns[21] >> 5) & 0x3FFFu;
+	if (tbnz_imm14 == 0u || (tbnz_imm14 & 0x2000u) != 0u) {
+		return false;
+	}
+
+	uint32_t once_off = ((insns[14] >> 10) & 0xFFFu) * 8u;
+	uint32_t flag_off = (insns[20] >> 10) & 0xFFFu;
+	once_addr = once_page + once_off;
+	flag_addr = flag_page + flag_off;
+	if (once_addr == 0u || flag_addr == 0u || (once_addr & 7u) != 0u ||
+	    once_addr <= flag_addr || (once_addr - flag_addr) > RW_BB26_FF_MAX_DATA_SPAN) {
+		return false;
+	}
+
+	out->once_addr = once_addr;
+	out->flag_addr = flag_addr;
 	return true;
 }
 
@@ -714,7 +897,9 @@ static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
 static size_t g_log_bytes;
 static int g_log_fd = -2;
 static bool g_bb26_active;
+static int g_disable_skywalk_active;
 static uint32_t g_should_ap_count;
+static uint32_t g_skywalk_ff_count;
 
 __attribute__((format(printf, 1, 2)))
 static void
@@ -916,6 +1101,82 @@ rw_shouldUseAPMediaStack(bool isWifi, bool isAPOnly, bool isCS)
 }
 DYLD_INTERPOSE(rw_shouldUseAPMediaStack, orig_shouldUseAPMediaStack)
 
+extern bool orig_os_feature_enabled_impl(const char *domain, const char *feature)
+    __asm__("__os_feature_enabled_impl");
+
+static bool
+rw_os_feature_enabled_impl(const char *domain, const char *feature)
+{
+	bool active = __atomic_load_n(&g_disable_skywalk_active, __ATOMIC_ACQUIRE) != 0;
+	if (__builtin_expect(rw_bb26_should_disable_skywalk_ff(active, domain, feature), 0)) {
+		uint32_t cnt = __atomic_add_fetch(&g_skywalk_ff_count, 1u, __ATOMIC_RELAXED);
+		if (cnt <= 4u) {
+			bb_log("hakios-bb: interpose _os_feature_enabled_impl(%s/%s) -> 0 (count=%u)\n",
+			    domain, feature, cnt);
+		}
+		return false;
+	}
+	return orig_os_feature_enabled_impl(domain, feature);
+}
+DYLD_INTERPOSE(rw_os_feature_enabled_impl, orig_os_feature_enabled_impl)
+
+static void
+rw_bb26_disable_skywalk_feature_flag(void)
+{
+	char ff_env[512];
+
+	__atomic_store_n(&g_disable_skywalk_active, 1, __ATOMIC_RELEASE);
+
+	if (rw_bb26_append_ff_disabled(getenv("FEATUREFLAGS_DISABLED"),
+	    RW_BB26_FF_SKYWALK_ENTRY, ff_env, sizeof(ff_env))) {
+		(void)setenv("FEATUREFLAGS_DISABLED", ff_env, 1);
+	} else {
+		bb_log("hakios-bb: FEATUREFLAGS_DISABLED buffer too small (interpose only)\n");
+	}
+
+	uintptr_t fn_pc = (uintptr_t)ptrauth_strip((const void *)&orig_os_feature_enabled_impl,
+	    ptrauth_key_function_pointer);
+	uint32_t insns[RW_BB26_FF_PROLOGUE_INSNS];
+	memcpy(insns, (const void *)fn_pc, sizeof(insns));
+
+	rw_bb26_ff_env_t ff;
+	if (!rw_bb26_decode_ff_env_flag((uint64_t)fn_pc, insns, &ff)) {
+		bool after = orig_os_feature_enabled_impl(RW_BB26_FF_SKYWALK_DOMAIN,
+		    RW_BB26_FF_SKYWALK_FEATURE);
+		bb_log("hakios-bb: PSVoiceOnApUseSkywalk prologue mismatch at %p (after=%u env+interpose)\n",
+		    (void *)fn_pc, after ? 1u : 0u);
+		return;
+	}
+
+	volatile int64_t *once_ptr = (volatile int64_t *)(uintptr_t)ff.once_addr;
+	volatile uint8_t *flag_ptr = (volatile uint8_t *)(uintptr_t)ff.flag_addr;
+	int64_t once_before = __atomic_load_n(once_ptr, __ATOMIC_ACQUIRE);
+	uint8_t flag_before = __atomic_load_n(flag_ptr, __ATOMIC_ACQUIRE);
+	bool before = false;
+	bool after = false;
+
+	if (once_before == -1) {
+		/* dispatch_once already ran before constructor: capture before, activate env path, verify */
+		before = orig_os_feature_enabled_impl(RW_BB26_FF_SKYWALK_DOMAIN,
+		    RW_BB26_FF_SKYWALK_FEATURE);
+		if (flag_before == 0u) {
+			__atomic_store_n(flag_ptr, 1u, __ATOMIC_RELEASE);
+		}
+		after = orig_os_feature_enabled_impl(RW_BB26_FF_SKYWALK_DOMAIN,
+		    RW_BB26_FF_SKYWALK_FEATURE);
+	} else {
+		/* Fresh process: FEATUREFLAGS_DISABLED is already set before dispatch_once runs */
+		after = orig_os_feature_enabled_impl(RW_BB26_FF_SKYWALK_DOMAIN,
+		    RW_BB26_FF_SKYWALK_FEATURE);
+		before = after;
+	}
+	uint8_t flag_after = __atomic_load_n(flag_ptr, __ATOMIC_ACQUIRE);
+
+	bb_log("hakios-bb: PSVoiceOnApUseSkywalk %u -> %u (once=%lld flag=%u->%u addr=0x%llx)\n",
+	    before ? 1u : 0u, after ? 1u : 0u, (long long)once_before,
+	    (unsigned)flag_before, (unsigned)flag_after, (unsigned long long)ff.flag_addr);
+}
+
 static void
 rw_bb26_override_capability_bool(const char *dlsym_name, const char *label, uint8_t desired)
 {
@@ -1040,18 +1301,22 @@ rw_bb26_init(void)
 	rw_bb26_policy_t pol;
 	rw_bb26_resolve_policy(bootargs, getenv("HAKIOS_BB_FAKE_BOOT"), getenv("HAKIOS_BB_AP_MEDIA"),
 	    getenv("HAKIOS_BB_BLOCK_RESETS"), getenv("HAKIOS_BB_PANIC_ON_RESET"),
-	    getenv("HAKIOS_BB_NO_ESIM"), &pol);
+	    getenv("HAKIOS_BB_NO_ESIM"), getenv("HAKIOS_BB_SKYWALK"), &pol);
 
 	bool enable_ap_hooks = pol.ap_media_stack && rw_bb26_is_commcenter(prog);
+	bool enable_skywalk_fix = pol.disable_skywalk && rw_bb26_is_commcenter(prog);
 
-	bb_log("hakios-bb: init proc=%s pid=%d fake_boot=%d ap_media=%d block_resets=%d no_reset_panic=%d no_esim=%d\n",
+	bb_log("hakios-bb: init proc=%s pid=%d fake_boot=%d ap_media=%d block_resets=%d no_reset_panic=%d no_esim=%d no_skywalk=%d\n",
 	    prog, (int)getpid(), (int)pol.fake_boot, (int)enable_ap_hooks, (int)pol.block_resets,
-	    (int)pol.disable_panic_on_reset, (int)pol.no_esim);
+	    (int)pol.disable_panic_on_reset, (int)pol.no_esim, (int)enable_skywalk_fix);
 
 	rw_bb26_log_mobilegestalt();
 
 	if (enable_ap_hooks) {
 		__atomic_store_n(&g_ap_media_active, 1, __ATOMIC_RELEASE);
+	}
+	if (enable_skywalk_fix) {
+		rw_bb26_disable_skywalk_feature_flag();
 	}
 
 	if (pol.fake_boot) {
@@ -1125,38 +1390,45 @@ main(void)
 
 	/* 2. Boot-arg & env policy resolution */
 	rw_bb26_policy_t pol;
-	rw_bb26_resolve_policy("", NULL, NULL, NULL, NULL, NULL, &pol);
+	rw_bb26_resolve_policy("", NULL, NULL, NULL, NULL, NULL, NULL, &pol);
 	ASSERT_TRUE(pol.fake_boot == true);
 	ASSERT_TRUE(pol.ap_media_stack == true);
 	ASSERT_TRUE(pol.block_resets == false);
 	ASSERT_TRUE(pol.disable_panic_on_reset == true);
 	ASSERT_TRUE(pol.no_esim == true);
+	ASSERT_TRUE(pol.disable_skywalk == true);
 
-	rw_bb26_resolve_policy("xbb_fake_boot=0 bb_fake_boot=01 bb_ap_media=2 bb_block_resets=yes bb_no_esim=nope",
-	    NULL, NULL, NULL, NULL, NULL, &pol);
+	rw_bb26_resolve_policy("xbb_fake_boot=0 bb_fake_boot=01 bb_ap_media=2 bb_block_resets=yes bb_no_esim=nope bb_skywalk=yes",
+	    NULL, NULL, NULL, NULL, NULL, NULL, &pol);
 	ASSERT_TRUE(pol.fake_boot == true);
 	ASSERT_TRUE(pol.ap_media_stack == true);
 	ASSERT_TRUE(pol.block_resets == false);
 	ASSERT_TRUE(pol.no_esim == true);
+	ASSERT_TRUE(pol.disable_skywalk == true);
 
-	rw_bb26_resolve_policy("debug=0x8 bb_fake_boot=0 bb_ap_media=0 bb_block_resets=1 bb_panic_on_reset=1 bb_no_esim=0",
-	    NULL, NULL, NULL, NULL, NULL, &pol);
+	rw_bb26_resolve_policy("debug=0x8 bb_fake_boot=0 bb_ap_media=0 bb_block_resets=1 bb_panic_on_reset=1 bb_no_esim=0 bb_skywalk=1",
+	    NULL, NULL, NULL, NULL, NULL, NULL, &pol);
 	ASSERT_TRUE(pol.fake_boot == false);
 	ASSERT_TRUE(pol.ap_media_stack == false);
 	ASSERT_TRUE(pol.block_resets == true);
 	ASSERT_TRUE(pol.disable_panic_on_reset == false);
 	ASSERT_TRUE(pol.no_esim == false);
+	ASSERT_TRUE(pol.disable_skywalk == false);
 
-	rw_bb26_resolve_policy("bb_fake_boot=0 bb_fake_boot=1 bb_no_esim=0 bb_no_esim=1", NULL, NULL, NULL, NULL, NULL, &pol);
+	rw_bb26_resolve_policy("bb_fake_boot=0 bb_fake_boot=1 bb_no_esim=0 bb_no_esim=1 bb_skywalk=1 bb_skywalk=0",
+	    NULL, NULL, NULL, NULL, NULL, NULL, &pol);
 	ASSERT_TRUE(pol.fake_boot == true);
 	ASSERT_TRUE(pol.no_esim == true);
+	ASSERT_TRUE(pol.disable_skywalk == true);
 
-	rw_bb26_resolve_policy("bb_fake_boot=1 bb_ap_media=1 bb_no_esim=1", "0", "false", "1", "true", "0", &pol);
+	rw_bb26_resolve_policy("bb_fake_boot=1 bb_ap_media=1 bb_no_esim=1 bb_skywalk=0",
+	    "0", "false", "1", "true", "0", "1", &pol);
 	ASSERT_TRUE(pol.fake_boot == false);
 	ASSERT_TRUE(pol.ap_media_stack == false);
 	ASSERT_TRUE(pol.block_resets == true);
 	ASSERT_TRUE(pol.disable_panic_on_reset == false);
 	ASSERT_TRUE(pol.no_esim == false);
+	ASSERT_TRUE(pol.disable_skywalk == false);
 
 	/* 3. Exact 23G90 libTelephonyCapabilities prologue decoding (real machine words!) */
 	rw_bb26_cap_cache_t cache;
@@ -1487,7 +1759,68 @@ main(void)
 		ASSERT_TRUE(v64 == 0uLL);
 	}
 
-	printf("[PASS] inject_bb26 host unit tests (all 8 suites, D4-1 IMSConfig+VerifyGuard+NoEsim+shouldUseAPMediaStack, ASan+LSan+UBSan clean)\n");
+	/* 9. Pre-Plan A: PSVoiceOnApUseSkywalk=false (FEATUREFLAGS_DISABLED dedup, 22-word 23G90 prologue, interpose) */
+	{
+		/* 9a. Interpose matcher */
+		ASSERT_TRUE(rw_bb26_should_disable_skywalk_ff(true, "ipTelephony", "PSVoiceOnApUseSkywalk"));
+		ASSERT_TRUE(!rw_bb26_should_disable_skywalk_ff(false, "ipTelephony", "PSVoiceOnApUseSkywalk"));
+		ASSERT_TRUE(!rw_bb26_should_disable_skywalk_ff(true, "ipTelephony", "PSVoiceOnApUseSkywalk2"));
+		ASSERT_TRUE(!rw_bb26_should_disable_skywalk_ff(true, "OtherDomain", "PSVoiceOnApUseSkywalk"));
+		ASSERT_TRUE(!rw_bb26_should_disable_skywalk_ff(true, NULL, "PSVoiceOnApUseSkywalk"));
+		ASSERT_TRUE(!rw_bb26_should_disable_skywalk_ff(true, "ipTelephony", NULL));
+
+		/* 9b. FEATUREFLAGS_DISABLED colon-delimited dedup builder */
+		char buf[128];
+		ASSERT_TRUE(rw_bb26_append_ff_disabled(NULL, RW_BB26_FF_SKYWALK_ENTRY, buf, sizeof(buf)));
+		ASSERT_TRUE(strcmp(buf, "ipTelephony/PSVoiceOnApUseSkywalk") == 0);
+		ASSERT_TRUE(rw_bb26_append_ff_disabled("", RW_BB26_FF_SKYWALK_ENTRY, buf, sizeof(buf)));
+		ASSERT_TRUE(strcmp(buf, "ipTelephony/PSVoiceOnApUseSkywalk") == 0);
+		ASSERT_TRUE(rw_bb26_append_ff_disabled("CoreAudio/Foo", RW_BB26_FF_SKYWALK_ENTRY, buf, sizeof(buf)));
+		ASSERT_TRUE(strcmp(buf, "CoreAudio/Foo:ipTelephony/PSVoiceOnApUseSkywalk") == 0);
+		ASSERT_TRUE(rw_bb26_append_ff_disabled("CoreAudio/Foo:", RW_BB26_FF_SKYWALK_ENTRY, buf, sizeof(buf)));
+		ASSERT_TRUE(strcmp(buf, "CoreAudio/Foo:ipTelephony/PSVoiceOnApUseSkywalk") == 0);
+		/* Exact duplicate in middle -> unchanged */
+		ASSERT_TRUE(rw_bb26_append_ff_disabled("A/B:ipTelephony/PSVoiceOnApUseSkywalk:C/D",
+		    RW_BB26_FF_SKYWALK_ENTRY, buf, sizeof(buf)));
+		ASSERT_TRUE(strcmp(buf, "A/B:ipTelephony/PSVoiceOnApUseSkywalk:C/D") == 0);
+		/* Prefix/superstring is NOT a duplicate -> appended */
+		ASSERT_TRUE(rw_bb26_append_ff_disabled("ipTelephony/PSVoiceOnApUseSkywalk2",
+		    RW_BB26_FF_SKYWALK_ENTRY, buf, sizeof(buf)));
+		ASSERT_TRUE(strcmp(buf, "ipTelephony/PSVoiceOnApUseSkywalk2:ipTelephony/PSVoiceOnApUseSkywalk") == 0);
+		/* Buffer too small -> fail closed */
+		ASSERT_TRUE(!rw_bb26_append_ff_disabled("CoreAudio/Foo", RW_BB26_FF_SKYWALK_ENTRY, buf, 16u));
+		ASSERT_TRUE(!rw_bb26_append_ff_disabled(NULL, "", buf, sizeof(buf)));
+
+		/* 9c. Exact 22-word 23G90 libsystem_featureflags!_os_feature_enabled_impl @ 0x232f459b8 */
+		const uint32_t ff_insns[RW_BB26_FF_PROLOGUE_INSNS] = {
+			0xd503237fu, 0xd101c3ffu, 0xa9035ff8u, 0xa90457f6u,
+			0xa9054ff4u, 0xa9067bfdu, 0x910183fdu, 0xaa0103f4u,
+			0xaa0003f5u, 0xf022a828u, 0xf9424108u, 0xf9400108u,
+			0xf90017e8u, 0xf026cb08u, 0xf9436d08u, 0xb100051fu,
+			0x54003c21u, 0x940001e3u, 0xb40039a0u, 0xf026cb08u,
+			0x395b4108u, 0x37003948u
+		};
+		rw_bb26_ff_env_t ff;
+		ASSERT_TRUE(rw_bb26_decode_ff_env_flag(0x232f459b8uLL, ff_insns, &ff));
+		ASSERT_TRUE(ff.once_addr == 0x2808a86d8uLL);
+		ASSERT_TRUE(ff.flag_addr == 0x2808a86d0uLL);
+		ASSERT_TRUE(ff.once_addr - ff.flag_addr == 8u);
+		/* ASLR slide invariance */
+		ASSERT_TRUE(rw_bb26_decode_ff_env_flag(0x232f459b8uLL + 0x14000000uLL, ff_insns, &ff));
+		ASSERT_TRUE(ff.once_addr == 0x2808a86d8uLL + 0x14000000uLL);
+		ASSERT_TRUE(ff.flag_addr == 0x2808a86d0uLL + 0x14000000uLL);
+		/* Reject tampering on ANY of the 22 instructions */
+		for (size_t i = 0; i < RW_BB26_FF_PROLOGUE_INSNS; i++) {
+			uint32_t bad[RW_BB26_FF_PROLOGUE_INSNS];
+			memcpy(bad, ff_insns, sizeof(bad));
+			bad[i] = 0xd503201fu; /* NOP */
+			ASSERT_TRUE(!rw_bb26_decode_ff_env_flag(0x232f459b8uLL, bad, &ff));
+		}
+		ASSERT_TRUE(!rw_bb26_decode_ff_env_flag(0x232f459b9uLL, ff_insns, &ff));
+		ASSERT_TRUE(!rw_bb26_decode_ff_env_flag(0uLL, ff_insns, &ff));
+	}
+
+	printf("[PASS] inject_bb26 host unit tests (all 9 suites, D4-1 IMSConfig+VerifyGuard+NoEsim+NoSkywalk+shouldUseAPMediaStack, ASan+LSan+UBSan clean)\n");
 	return 0;
 }
 

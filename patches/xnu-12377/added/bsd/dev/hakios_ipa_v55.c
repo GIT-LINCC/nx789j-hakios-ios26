@@ -3233,6 +3233,8 @@ hakios_ipa_on_qmi_msg(uint32_t src_node, uint32_t src_port, const uint8_t *msg, 
 /* ---- XNU BSD ifnet Raw-IP Cellular Interfaces (pdp_ip0..3) ---------------------------------- */
 
 static int ipa_data_send_locked(uint8_t mux_id, const uint8_t *pkt, size_t len);
+static void ipa_log_pdp1_pkt_meta(const char *dir, uint32_t seq, const uint8_t *pkt,
+    size_t hdr_len, size_t wire_len);
 
 /*
  * Parse a raw IPv6 packet (at least the first 64 bytes in pkt, total packet length len)
@@ -3446,6 +3448,9 @@ ipa_pdp_output(ifnet_t ifp, mbuf_t packet)
 	struct ipa_pdp_ctx *pdp = ipa_pdp_from_ifp(ifp);
 	size_t length = mbuf_pkthdr_len(packet);
 	int rc = ENETDOWN;
+	uint8_t pdp1_meta[64];
+	size_t pdp1_meta_len = 0u;
+	bool log_pdp1_tx = false;
 
 	if (pdp != NULL && length >= 20u && length <= HAKIOS_IPA_TX_BUF_SIZE - 16u) {
 		bpf_tap_out(ifp, DLT_RAW, packet, NULL, 0);
@@ -3458,6 +3463,13 @@ ipa_pdp_output(ifnet_t ifp, mbuf_t packet)
 				return 0;
 			}
 		}
+		if (pdp->mux_id == 2u &&
+		    __atomic_load_n(&g_ipa.pdp1_tx_log_cnt, __ATOMIC_RELAXED) < 16u) {
+			pdp1_meta_len = (length < sizeof(pdp1_meta)) ? length : sizeof(pdp1_meta);
+			if (mbuf_copydata(packet, 0, pdp1_meta_len, pdp1_meta) == 0) {
+				log_pdp1_tx = true;
+			}
+		}
 		ipa_tx_lock();
 		if (mbuf_copydata(packet, 0, length, g_ipa.tx_scratch) == 0) {
 			rc = ipa_data_send_locked(pdp->mux_id, g_ipa.tx_scratch, length);
@@ -3466,6 +3478,12 @@ ipa_pdp_output(ifnet_t ifp, mbuf_t packet)
 	}
 	if (rc == 0) {
 		ifnet_stat_increment_out(ifp, 1, (uint32_t)length, 0);
+		if (log_pdp1_tx) {
+			uint32_t seq = __atomic_fetch_add(&g_ipa.pdp1_tx_log_cnt, 1u, __ATOMIC_RELAXED);
+			if (seq < 16u) {
+				ipa_log_pdp1_pkt_meta("TX", seq + 1u, pdp1_meta, pdp1_meta_len, length);
+			}
+		}
 	} else {
 		ifnet_stat_increment_out(ifp, 0, 0, 1);
 	}
@@ -3619,35 +3637,35 @@ ipa_pdp_attach_all_ifnets(void)
 
 /* Privacy-safe numeric-only metadata logger for pdp_ip1 (mux=2, IMS: SIP/ESP/ICMPv6, zero IP/PII) */
 static void
-ipa_log_pdp1_pkt_meta(const char *dir, uint32_t seq, const uint8_t *pkt, size_t len)
+ipa_log_pdp1_pkt_meta(const char *dir, uint32_t seq, const uint8_t *pkt, size_t hdr_len, size_t wire_len)
 {
-	if (pkt == NULL || len < 1u) {
+	if (pkt == NULL || hdr_len < 1u) {
 		return;
 	}
 	uint8_t ver = (uint8_t)(pkt[0] >> 4);
 	uint8_t nh = 0u;
 	size_t l4_off = 0u;
-	if (ver == 6u && len >= 40u) {
+	if (ver == 6u && hdr_len >= 40u) {
 		nh = pkt[6];
 		l4_off = 40u;
-	} else if (ver == 4u && len >= 20u) {
+	} else if (ver == 4u && hdr_len >= 20u) {
 		size_t ihl = (size_t)(pkt[0] & 0x0Fu) * 4u;
-		if (ihl >= 20u && ihl <= len) {
+		if (ihl >= 20u && ihl <= hdr_len) {
 			nh = pkt[9];
 			l4_off = ihl;
 		}
 	}
 	char pbuf[128];
-	if ((nh == 6u || nh == 17u) && l4_off != 0u && l4_off + 4u <= len) {
+	if ((nh == 6u || nh == 17u) && l4_off != 0u && l4_off + 4u <= hdr_len) {
 		uint16_t sp = (uint16_t)(((uint16_t)pkt[l4_off] << 8) | pkt[l4_off + 1u]);
 		uint16_t dp = (uint16_t)(((uint16_t)pkt[l4_off + 2u] << 8) | pkt[l4_off + 3u]);
 		(void)snprintf(pbuf, sizeof(pbuf),
 		    "pdp1 %s #%u ipv=%u nh=%u sp=%u dp=%u len=%zu",
-		    dir, seq, (unsigned)ver, (unsigned)nh, (unsigned)sp, (unsigned)dp, len);
+		    dir, seq, (unsigned)ver, (unsigned)nh, (unsigned)sp, (unsigned)dp, wire_len);
 	} else {
 		(void)snprintf(pbuf, sizeof(pbuf),
 		    "pdp1 %s #%u ipv=%u nh=%u len=%zu",
-		    dir, seq, (unsigned)ver, (unsigned)nh, len);
+		    dir, seq, (unsigned)ver, (unsigned)nh, wire_len);
 	}
 	ipa_log(pbuf);
 }
@@ -3684,7 +3702,7 @@ ipa_dispatch_rx_packet(void *ctx, uint8_t mux_id, uint8_t ip_ver,
 	if (mux_id == 2u) {
 		uint32_t seq = __atomic_fetch_add(&g_ipa.pdp1_rx_log_cnt, 1u, __ATOMIC_RELAXED);
 		if (seq < 16u) {
-			ipa_log_pdp1_pkt_meta("RX", seq + 1u, pkt, len);
+			ipa_log_pdp1_pkt_meta("RX", seq + 1u, pkt, len, len);
 		}
 	}
 	if (g_ipa.rx_cb != NULL) {
@@ -4215,7 +4233,7 @@ hakios_ipa_data_send(uint8_t mux_id, const uint8_t *pkt, size_t len)
 	if (rc == 0 && mux_id == 2u) {
 		uint32_t seq = __atomic_fetch_add(&g_ipa.pdp1_tx_log_cnt, 1u, __ATOMIC_RELAXED);
 		if (seq < 16u) {
-			ipa_log_pdp1_pkt_meta("TX", seq + 1u, pkt, len);
+			ipa_log_pdp1_pkt_meta("TX", seq + 1u, pkt, len, len);
 		}
 	}
 	return rc;

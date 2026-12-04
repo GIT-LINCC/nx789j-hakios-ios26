@@ -2344,7 +2344,15 @@ def check_static_invariants() -> None:
     assert "ifnet_stat_increment_in(interface, 1," not in src, "duplicate RX stats increment in ipa_pdp_proto_input"
     # XPU invariant: HLOS must NEVER read/write Modem EE=1 IRQ registers directly
     assert "IRQ_STTS_EE(1" not in src and "IRQ_EN_EE(1" not in src, "forbidden Modem EE=1 raw MMIO access in hakios_ipa_v55.c"
-    print("  PASS: clean-room, zero ml_io_unmap, zero LUN5/UFS, read-only sysctl, bb_ipa=0 default, 1x RX stats & SM8750 constants verified")
+    # pdp_ip1 TX metadata logging invariant: ipa_pdp_output must call ipa_log_pdp1_pkt_meta("TX", ...) strictly outside ipa_tx_lock()
+    pdp_out_m = re.search(r"static errno_t\nipa_pdp_output\(.*?\n\}\n", src, flags=re.S)
+    assert pdp_out_m is not None, "ipa_pdp_output() not found in hakios_ipa_v55.c"
+    pdp_out_body = pdp_out_m.group(0)
+    assert 'ipa_log_pdp1_pkt_meta("TX"' in pdp_out_body, "ipa_pdp_output missing pdp1 TX metadata logging"
+    assert pdp_out_body.index("ipa_tx_unlock();") < pdp_out_body.index('ipa_log_pdp1_pkt_meta("TX"'), (
+        "ipa_log_pdp1_pkt_meta in ipa_pdp_output must execute strictly outside ipa_tx_lock()"
+    )
+    print("  PASS: clean-room, zero ml_io_unmap, zero LUN5/UFS, read-only sysctl, bb_ipa=0 default, 1x RX stats, pdp1 TX meta & SM8750 constants verified")
 
 
 def run_asan_ubsan_tests() -> None:
