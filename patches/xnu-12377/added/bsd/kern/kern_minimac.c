@@ -232,7 +232,7 @@ minisandbox_container_path(user_addr_t arg)
 	task = proc_task(p);
 	if (user_stack == 0 || argslen == 0 || task == TASK_NULL) {
 		proc_rele(p);
-		return 0;
+		return ENOENT;
 	}
 	/* the same way as sysctl_procargsx(): the task keeps the map alive once the process is let go */
 	task_reference(task);
@@ -240,7 +240,7 @@ minisandbox_container_path(user_addr_t arg)
 	map = get_task_map_reference(task);
 	task_deallocate(task);
 	if (map == VM_MAP_NULL) {
-		return 0;
+		return ENOENT;
 	}
 	strings_size = vm_map_round_page(argslen, vm_map_page_mask(map));
 	if (kmem_alloc(kernel_map, &strings, strings_size, KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_BSD) != KERN_SUCCESS) {
@@ -256,13 +256,15 @@ minisandbox_container_path(user_addr_t arg)
 			vm_map_copy_discard(copy);
 		}
 		kmem_free(kernel_map, strings, strings_size);
-		return 0;                       /* the process is on its way out, or has unmapped its own stack */
+		return ENOENT;                  /* the process is on its way out, or has unmapped its own stack */
 	}
 
+	bool found = false;
 	end = (const char *)(strings + strings_size);
 	for (s = end - argslen; s < end; s += len + 1) {
 		len = strnlen(s, end - s);
 		if (len > prefix_len && s + len < end && strncmp(s, SANDBOX_CONTAINER_VARIABLE, prefix_len) == 0) {
+			found = true;
 			s += prefix_len;
 			len -= prefix_len;
 			error = len < args.size ? copyout(s, args.buffer, len + 1) : ENAMETOOLONG;
@@ -270,7 +272,7 @@ minisandbox_container_path(user_addr_t arg)
 		}
 	}
 	kmem_free(kernel_map, strings, strings_size);
-	return error;
+	return found ? error : ENOENT;
 }
 
 /*
@@ -399,13 +401,55 @@ minisandbox_extension_consume(struct proc *p, user_addr_t arg)
 	return error;
 }
 
+/*
+ * SANDBOX_SYSCALL_CHECK (call == 2): libsystem_sandbox!_sandbox_check_common.
+ * BlastDoor services (MessagesBlastDoorService / IDSBlastDoorService) assert
+ * sandbox_check(getpid(), NULL, 0) == 1 at startup; report confined=1 ONLY
+ * for BlastDoor processes so cfprefsd's non-sandboxed senders stay untouched.
+ */
+#define SANDBOX_SYSCALL_CHECK 2
+
+struct minimac_sb_check {
+	user_addr_t out_result;         /* +0x00: uint64_t * */
+	int64_t     pid;                /* +0x08: target pid */
+	user_addr_t operation;          /* +0x10: const char * (NULL => "is sandboxed?") */
+};
+
+static int
+minisandbox_sandbox_check(user_addr_t arg)
+{
+	struct minimac_sb_check a;
+	proc_t tp;
+	bool is_blastdoor;
+
+	if (copyin(arg, &a, sizeof(a)) != 0) {
+		return 0;
+	}
+	if (a.operation != 0 || a.out_result == 0 || a.pid <= 0 || a.pid > INT_MAX) {
+		return 0;
+	}
+	tp = proc_find((int)a.pid);
+	if (tp == PROC_NULL) {
+		return 0;
+	}
+	is_blastdoor = (strnstr(tp->p_name, "BlastDoor", sizeof(tp->p_name)) != NULL) ||
+	    (strnstr(tp->p_comm, "BlastDoo", sizeof(tp->p_comm)) != NULL);
+	proc_rele(tp);
+	if (is_blastdoor) {
+		const uint64_t confined = 1;
+		(void)copyout(&confined, a.out_result, sizeof(confined));
+	}
+	return 0;
+}
+
 /* Which request numbers have been seen: one log line each, to learn what user space asks for. */
 static uint64_t minisandbox_seen;
 
 static int
 minisandbox_policy_syscall(struct proc *p, int call, user_addr_t arg)
 {
-	const bool answered = (call == SANDBOX_SYSCALL_CONTAINER_PATH) ||
+	const bool answered = (call == SANDBOX_SYSCALL_CHECK) ||
+	    (call == SANDBOX_SYSCALL_CONTAINER_PATH) ||
 	    (minisandbox_ext_enabled() &&
 	    (call == SANDBOX_SYSCALL_EXTENSION_ISSUE || call == SANDBOX_SYSCALL_EXTENSION_CONSUME));
 
@@ -413,6 +457,9 @@ minisandbox_policy_syscall(struct proc *p, int call, user_addr_t arg)
 		minisandbox_seen |= 1ULL << call;
 		printf("minisandbox: request %d (first seen from %s[%d]): %s\n", call, p->p_comm, proc_getpid(p),
 		    answered ? "answered" : "allowed");
+	}
+	if (call == SANDBOX_SYSCALL_CHECK) {
+		return minisandbox_sandbox_check(arg);
 	}
 	if (call == SANDBOX_SYSCALL_CONTAINER_PATH) {
 		return minisandbox_container_path(arg);
