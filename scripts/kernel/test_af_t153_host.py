@@ -833,7 +833,9 @@ def run_static_hygiene_checks(repo: Path) -> None:
     # 7. Phase N4 kernel & cam3ad PDLib fixes present
     cam3ad_main = (repo / "userland/cam3ad/cam3ad_main.c").read_text(encoding="utf-8")
     assert "us(10000);" in kern and "init_rb=" in kern, "missing Phase N4 DW9784 10ms OIS settle + 0xD013 readback sync"
-    assert "(req_vts - nx_live_written_exp) < 4u" in kern, "missing Phase N4 OV50E40 FLL anti-tearing guard"
+    assert (
+        "(req_vts - nx_live_written_exp) < 4u" in kern or "nx_live_guard_ov50e40_exp_vts(" in kern
+    ), "missing Phase N4 / mode=4060 OV50E40 FLL anti-tearing guard"
     assert "resp->defocus_dac = -(float)defocus_um;" in cam3ad_main, "missing Phase N4 PDLib direct DAC ABI fix"
     print("  [PASS] static_hygiene_and_t153_wiring_checks")
 

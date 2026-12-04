@@ -873,12 +873,24 @@ def main() -> int:
         s4_c = td_path / "suite_4.c"
         s4_bin = td_path / "suite_4"
         s4_c.write_text(C_SUITE_4_HEAD + "\n" + af_slice + "\n" + C_SUITE_4_TAIL, encoding="utf-8")
+        pdaf_o = td_path / "camera_pdaf_n4.o"
+        subprocess.run(
+            [
+                cc, "-std=c11", "-O2", "-g",
+                "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+                "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+                "-Dpdaf_compute_2pd=real_pdaf_compute_2pd",
+                f"-I{td_path}", f"-I{bsd_root}", f"-I{bsd_dev}", f"-I{bsd_sys}", f"-I{userland}",
+                "-c", str(userland / "camera_pdaf.c"), "-o", str(pdaf_o),
+            ],
+            check=True,
+        )
         cmd4 = [
             cc, "-std=c11", "-O2", "-g",
             "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
             "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-unused-parameter",
             f"-I{td_path}", f"-I{bsd_root}", f"-I{bsd_dev}", f"-I{bsd_sys}", f"-I{userland}",
-            str(s4_c), "-lm", "-o", str(s4_bin),
+            str(s4_c), str(pdaf_o), "-lm", "-o", str(s4_bin),
         ]
         subprocess.run(cmd4, check=True)
         subprocess.run([str(s4_bin)], check=True)
