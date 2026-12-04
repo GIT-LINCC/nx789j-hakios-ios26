@@ -637,6 +637,8 @@ mandatory = [
     obj_root / "bsd/DEVELOPMENT/redwood_input.o",
     obj_root / "bsd/DEVELOPMENT/redwood_buttons.o",
     obj_root / "iokit/DEVELOPMENT/MiniIOMobileFramebuffer.cpo",
+    obj_root / "iokit/DEVELOPMENT/MiniIOSurface.cpo",
+    obj_root / "bsd/DEVELOPMENT/hakios_dada_dpu.o",
     obj_root / "bsd/DEVELOPMENT/hakios_dada_wifi.o",
     obj_root / "bsd/DEVELOPMENT/hakios_dada_wlan.o",
     obj_root / "bsd/DEVELOPMENT/redwood_apple80211.o",

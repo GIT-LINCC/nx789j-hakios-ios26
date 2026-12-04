@@ -48,7 +48,7 @@ GOLDEN_BOOT_SHA = "8cef96720c98a24ca4793a82536fd818033ebb7799c5707269b3fbbfb3bf2
 # Immutable verified SHA-256 locks preserved across t155-full-platform
 EXPECTED_SPG3_SHA = "168419efc3765a88741093e19503d6c938e7cc627189e46ee51825ab1cc1eef4"
 EXPECTED_SPG4Z_SHA = "9c2a0f80a5e5f84f4e8a54102be0148b544811ce293614b051582b2f15c90266"
-EXPECTED_CAM3AD_PLIST_SHA = "6749f344d1fa296d6711dc00937108a8728da3e0ee013fd1a964300608756556"
+EXPECTED_CAM3AD_PLIST_SHA = "a57e3e67cff7d5c142e9f53a85df25403a7f63a314d42fcff498e733529288d3"
 EXPECTED_TURNIP_GPU4_SHA = "0546696486b3f9d1c7e7fd854b546f47c40ade55f4b3911ef8cc1d4f2defaee4"
 EXPECTED_METAL_GPU4_SHA = "900a7b61ecdb5afc7c9dc9a1a767c81a746347ee57c36c504403c5e2a7542407"
 
@@ -170,6 +170,7 @@ for req in \
   "$SYNC/loader/efi.h" \
   "$SYNC/loader/identity.h" \
   "$SYNC/userland/init.c" \
+  "$SYNC/userland/com.redwood.cam3ad.plist" \
   "$SYNC/userland/cam3ad/cam3ad_main.c" \
   "$SYNC/userland/camera_device.c" \
   "$SYNC/userland/camera_m3.c" \
@@ -237,8 +238,9 @@ xnu-clang -arch arm64 -isysroot "$IOS_SDK" -miphoneos-version-min=17.0 \
 file "$BIN_OUT/cam3ad" | grep -q "64-bit arm64 executable"
 ! strings "$BIN_OUT/cam3ad" | grep -qi "annibale"
 strings "$BIN_OUT/cam3ad" | grep -q "ltm203_ofe_v2"
+strings "$BIN_OUT/cam3ad" | grep -q "m0-closure-selftest"
 test "$(strings "$BIN_OUT/cam3ad" | grep -c "ltm203_ipe_v2" || true)" -eq 0
-echo "  [2/9] cam3ad (10-TU arm64 ltm203_ofe_v2=OK ltm203_ipe_v2=0) OK ($(stat -c%s "$BIN_OUT/cam3ad") B)"
+echo "  [2/9] cam3ad (10-TU arm64 M0+ltm203_ofe_v2=OK ltm203_ipe_v2=0) OK ($(stat -c%s "$BIN_OUT/cam3ad") B)"
 
 # 2.3 9-TU arm64e libredwood-torch26.dylib (N4+V3+M3+#352+#358+#372+#374)
 printf 'int FigCapturePreloadShaders(void) {{ return 0; }}\n' > "$PACK/cmcapture_stub.c"
@@ -468,6 +470,7 @@ install -m 0755 "$BIN_OUT/init_perf1" "$STAGE/sbin/init"
 grep -qa "cleared MobileGestalt cache" "$STAGE/sbin/init"
 grep -qa "PersonaVolumes" "$STAGE/sbin/init"
 install -m 0755 "$BIN_OUT/cam3ad" "$STAGE/bin/cam3ad"
+install -m 0644 "$USR/com.redwood.cam3ad.plist" "$STAGE/LaunchDaemons/com.redwood.cam3ad.plist"
 install -m 0755 "$BIN_OUT/libredwood-torch26.dylib" "$STAGE/lib/libredwood-torch26.dylib"
 install -m 0755 "$BIN_OUT/iris_enc_test" "$STAGE/bin/iris_enc_test"
 install -m 0755 "$BIN_OUT/RedwoodAudio" "$STAGE/lib/RedwoodAudio.driver/RedwoodAudio"
@@ -641,18 +644,27 @@ test "$(sha256sum "$STAGE/lib/RedwoodMetal.bundle/RedwoodMetal" | awk '{{print $
 test -s "$STAGE/lib/CMCaptureResources/V53/AVCaptureSession.plist"
 test -s "$STAGE/bin/spectra_test"
 test -s "$STAGE/bin/pdaf_probe"
-python3 - "$STAGE/LaunchDaemons/com.apple.jetsamproperties.V53.plist" "$STAGE/LaunchDaemons/com.apple.bluetoothd.plist" <<'PYCHK'
+test -s "$STAGE/bin/rwtouch"
+"$CODESIGN" -v "$STAGE/bin/rwtouch"
+python3 - "$STAGE/LaunchDaemons/com.apple.jetsamproperties.V53.plist" "$STAGE/LaunchDaemons/com.apple.bluetoothd.plist" "$STAGE/LaunchDaemons/com.redwood.cam3ad.plist" <<'PYCHK'
 import plistlib, sys
 from pathlib import Path
 v53 = plistlib.loads(Path(sys.argv[1]).read_bytes())["Version4"]
-assert v53["Daemon"]["Override"]["com.redwood.cam3ad"]["ActiveSoftMemoryLimit"] == 256
+assert v53["Daemon"]["Override"]["com.redwood.cam3ad"]["ActiveSoftMemoryLimit"] == 384
+assert v53["Daemon"]["Override"]["com.redwood.cam3ad"]["InactiveHardMemoryLimit"] == 512
 assert v53["Daemon"]["Override"]["com.redwood.cam3ad"]["JetsamPriority"] == 140
+assert v53["Daemon"]["Override"]["com.apple.nehelper"]["ActiveSoftMemoryLimit"] == 32
+assert v53["Daemon"]["Override"]["com.apple.liveactivitiesd"]["ActiveSoftMemoryLimit"] == 32
 assert v53["Daemon"]["Override"]["com.apple.MapKit.SnapshotService"]["ActiveSoftMemoryLimit"] == 64
 assert v53["XPCService"]["Override"]["com.apple.MapKit.SnapshotService"]["ActiveSoftMemoryLimit"] == 64
 assert v53["App"]["Override"]["Global"]["ActiveSoftMemoryLimit"] == 4608
 btd = plistlib.loads(Path(sys.argv[2]).read_bytes())
 assert btd["RunAtLoad"] is False and btd["ThrottleInterval"] == 60
-print("  POST-OVERLAY ALL t155-full-platform v5 + gpu4 + BB + Wave-2/3 Jetsam/bluetoothd ASSERTIONS PASS!")
+cam_pl = plistlib.loads(Path(sys.argv[3]).read_bytes())
+assert cam_pl["JetsamProperties"]["ActiveSoftMemoryLimit"] == 384
+assert cam_pl["JetsamProperties"]["JetsamMemoryLimit"] == 512
+assert cam_pl["JetsamProperties"]["InactiveHardMemoryLimit"] == 512
+print("  POST-OVERLAY ALL t155-full-platform v15-all + gpu7 + BB + Cam M0 (384/512M) + Wave-2/3/4 Jetsam/bluetoothd/rwtouch ASSERTIONS PASS!")
 PYCHK
 
 echo "=== [4/7] Packing root-t155-fp.apfs + apfsck -cw + isolated apfs-tool census (Wave-2 0-udiv apfs_lib.c) ==="
@@ -816,6 +828,7 @@ meta = {{
     "init_bytes": (stage / "sbin/init").stat().st_size,
     "cam3ad_sha": sha(stage / "bin/cam3ad"),
     "cam3ad_bytes": (stage / "bin/cam3ad").stat().st_size,
+    "cam3ad_plist_sha": sha(stage / "LaunchDaemons/com.redwood.cam3ad.plist"),
     "torch26_sha": sha(stage / "lib/libredwood-torch26.dylib"),
     "torch26_bytes": (stage / "lib/libredwood-torch26.dylib").stat().st_size,
     "iris_enc_test_sha": sha(stage / "bin/iris_enc_test"),
@@ -974,14 +987,13 @@ def main(argv: list[str] | None = None) -> int:
     manifest = {
         "trial": out_dir.name,
         "purpose": (
-            "Ultimate Full-Platform NX789J iOS 26.6.2 image (v6-cam): "
-            "Camera Phase N4 (7aae1fe: OV50E40 2PD-PDAF Search 2.0/CAF/anti-glitch, closed-loop DW9784 0xD013, "
-            "2-Exp SHDR & zero-halo Bayer 2x2 Quad HDR, 11-tier Chromatix ANR142/TF241/ASF352) + "
-            "Phase V3 (c78311e: 10-bit P010 HDR10/HLG/PQ + Iris Main10, Adaptive Time-Lapse, Action Mode SSC Gyro + RS EIS, "
-            "4K30/60 <=2ms A/V PTS lock + +-100ppm Audio PI PLL) + "
-            "Phase M3 (ZSL/Burst/Seamless Zoom/DNG 1.4/Panorama) + "
-            "P1 Wave-2 (BT 10ms de-pop, 5-band Q30 EQ/DRC, 5-way route, AEC, USB-PD/NFC, 6D GNSS EKF, UFP F2) + "
-            "BB M3 (Dual-SIM + GNSS + #332 smoke_pdp_owned cleanup) + Files v3 + Sysopt Wave-1/2/3 + GPU gpu4 PAC00."
+            "Ultimate Full-Platform NX789J iOS 26.6.2 image (v15-all): "
+            "Sysopt Wave-1/2/3/4+W4-6 (54940b9: touch-wake DVFS, line-buffered USB console, Wi-Fi touch scan coalesce, "
+            "speaker -94% noise + loader_log_line, nehelper/liveactivitiesd Jetsam, rwtouch + pre-drain sim_daily_touch) + "
+            "Baseband VoNR/VoLTE P0-1/P0-2(Tier1 IMSS/IMSA quiesce+pdp_ip1 stats)/P0-3 + Proxy-DAD 0-SSR (b21864b) + "
+            "GPU/Display Phase G8 anti-hitch kernel (1cc42ea: active floor, fresh busy_us, async surface clear, DPU scan overlap, SMMU/LRU) "
+            "+ RedwoodMetal_gpu7 (7534e7f2) + Camera M0 bionic_elf multi-thread PT_TLS / 21-lib closure / 384-512M Jetsam (a4936e8) "
+            "+ Camera v13/N4/V3/M3 + Wi-Fi bc914c1/08693f2 + BT/Audio b1b0621(480u) + USB-PD/NFC + GNSS EKF + UFP F2."
         ),
         "git_branch": git_branch,
         "git_commit": git_rev,
@@ -996,6 +1008,7 @@ def main(argv: list[str] | None = None) -> int:
         "init_bytes": rmeta["init_bytes"],
         "cam3ad_sha": rmeta["cam3ad_sha"],
         "cam3ad_bytes": rmeta["cam3ad_bytes"],
+        "cam3ad_plist_sha": rmeta["cam3ad_plist_sha"],
         "torch26_sha": rmeta["torch26_sha"],
         "torch26_bytes": rmeta["torch26_bytes"],
         "iris_enc_test_sha": rmeta["iris_enc_test_sha"],

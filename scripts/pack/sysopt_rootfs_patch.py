@@ -110,18 +110,18 @@ JETSAM_DAEMON_UPDATES: dict[str, dict[str, Any]] = {
         "ActiveSoftMemoryLimit": 32,
         "InactiveHardMemoryLimit": 24,
     },
-    # Native camera cam3ad (36-96 MiB steady-state, 256 MiB safe ceiling, aligned with com.redwood.cam3ad.plist)
+    # Native camera cam3ad (M0 bionic_elf multi-thread PT_TLS + Stock 21-lib closure, aligned with com.redwood.cam3ad.plist 384/512 MiB)
     "com.redwood.cam3ad": {
-        "ActiveSoftMemoryLimit": 256,
-        "InactiveHardMemoryLimit": 256,
+        "ActiveSoftMemoryLimit": 384,
+        "InactiveHardMemoryLimit": 512,
         "JetsamPriority": 140,
         "ThreadLimit": 128,
         "EnablePressuredExit": False,
         "EnergyEfficiencyMode": "UserInterface",
     },
     "com.apple.cam3ad": {
-        "ActiveSoftMemoryLimit": 256,
-        "InactiveHardMemoryLimit": 256,
+        "ActiveSoftMemoryLimit": 384,
+        "InactiveHardMemoryLimit": 512,
         "JetsamPriority": 140,
         "ThreadLimit": 128,
         "EnablePressuredExit": False,
@@ -338,7 +338,8 @@ def patch_jetsam_v53_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
     assert v4_ver["Daemon"]["Override"]["com.apple.lsd"]["ActiveSoftMemoryLimit"] == 64
     assert v4_ver["Daemon"]["Override"]["com.apple.linkd"]["InactiveHardMemoryLimit"] == 32
     assert v4_ver["Daemon"]["Override"]["com.apple.assetsd"]["InactiveHardMemoryLimit"] == 64
-    assert v4_ver["Daemon"]["Override"]["com.redwood.cam3ad"]["ActiveSoftMemoryLimit"] == 256
+    assert v4_ver["Daemon"]["Override"]["com.redwood.cam3ad"]["ActiveSoftMemoryLimit"] == 384
+    assert v4_ver["Daemon"]["Override"]["com.redwood.cam3ad"]["InactiveHardMemoryLimit"] == 512
     assert v4_ver["Daemon"]["Override"]["com.redwood.cam3ad"]["JetsamPriority"] == 140
 
     report = {

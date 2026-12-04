@@ -385,7 +385,8 @@ def test_rootfs_patch_python() -> None:
     v53_p = plistlib.loads(v53_out)["Version4"]
     assert v53_p["App"]["Override"]["Global"]["ActiveSoftMemoryLimit"] == 4608
     assert v53_p["App"]["Override"]["Global"]["ActiveHardMemoryLimit"] == -1
-    assert v53_p["Daemon"]["Override"]["com.redwood.cam3ad"]["ActiveSoftMemoryLimit"] == 256
+    assert v53_p["Daemon"]["Override"]["com.redwood.cam3ad"]["ActiveSoftMemoryLimit"] == 384
+    assert v53_p["Daemon"]["Override"]["com.redwood.cam3ad"]["InactiveHardMemoryLimit"] == 512
     assert v53_p["Daemon"]["Override"]["com.apple.unrelated_daemon"] == {"ActiveSoftMemoryLimit": 25, "JetsamPriority": 100}
     assert v53_p["XPCService"]["Override"]["com.apple.MapKit.SnapshotService"]["ActiveSoftMemoryLimit"] == 64
     # Idempotency check
