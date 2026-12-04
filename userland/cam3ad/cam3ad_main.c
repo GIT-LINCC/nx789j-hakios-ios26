@@ -253,12 +253,26 @@ crash_handler(int sig, siginfo_t *si, void *vuc)
 	_exit(128 + sig);
 }
 
+typedef struct {
+	bool                tried;
+	bool                loaded;
+	void               *tdm;
+	void               *chromatix_pp;
+	cam3ad_cc14_table_t cc14;
+} cam3ad_sensor_tuning_t;
+
 /* ---- Daemon runtime state (zero steady-state mallocs) ---- */
 typedef struct {
 	bionic_elf_ctx_t     elf;
 	bool                 libs_loaded;
 	void                *tdm;
 	void                *chromatix_pp;
+	void               *(*fn_tdm_create)(void);
+	int                 (*fn_tdm_load)(void *, const char *);
+	int                 (*fn_tdm_tree)(void *);
+	void               *(*fn_tdm_get)(void *);
+	cam3ad_sensor_tuning_t sensor_tuning[4];
+	uint32_t             active_sensor_id;
 	void                *log_cb;
 	uint32_t             mode_pairs[14];
 	stats_chromatix_param_t ch_param;
@@ -545,6 +559,10 @@ cam3ad_load_libs(cam3ad_state_t *st, const char *lib_dir)
 		fprintf(stderr, "cam3ad: TuningDataManager symbols missing\n");
 		return -3;
 	}
+	st->fn_tdm_create = fn_create;
+	st->fn_tdm_load   = fn_load;
+	st->fn_tdm_tree   = fn_tree;
+	st->fn_tdm_get    = fn_get;
 	st->tdm = fn_create();
 	int rc_load = fn_load(st->tdm, tuned_path);
 	int rc_tree = fn_tree(st->tdm);
@@ -554,6 +572,11 @@ cam3ad_load_libs(cam3ad_state_t *st, const char *lib_dir)
 		    rc_load, rc_tree, st->chromatix_pp, tuned_path);
 		return -4;
 	}
+	st->sensor_tuning[1].tried = true;
+	st->sensor_tuning[1].loaded = true;
+	st->sensor_tuning[1].tdm = st->tdm;
+	st->sensor_tuning[1].chromatix_pp = st->chromatix_pp;
+	st->active_sensor_id = 1u;
 
 	uint32_t pairs[14] = { 0,0, 1,1, 2,0, 3,0, 4,0, 5,0, 6,0 };
 	memcpy(st->mode_pairs, pairs, sizeof(pairs));
@@ -595,6 +618,7 @@ cam3ad_load_libs(cam3ad_state_t *st, const char *lib_dir)
 	}
 
 	if (cam3ad_cc14_load_file(tuned_path, &st->cc14)) {
+		st->sensor_tuning[1].cc14 = st->cc14;
 		fprintf(stderr, "cam3ad: loaded stock cc14_ipe_v2 2D CCM (%u lux bands, %u matrices, flash=%d)\n",
 		    st->cc14.num_lights, st->cc14.total_mats, st->cc14.has_flash ? 1 : 0);
 	} else {
@@ -610,6 +634,65 @@ cam3ad_load_libs(cam3ad_state_t *st, const char *lib_dir)
 	fprintf(stderr, "cam3ad: loaded stock QTI AWB+AEC+AECXCore+PDLib + TuningDataManager from %s\n", lib_dir);
 	fflush(stderr);
 	return 0;
+}
+
+static bool
+cam3ad_ensure_sensor_tuning(cam3ad_state_t *st, uint32_t sensor_id)
+{
+	static const char *const k_tuned_names[4] = {
+		"com.zte.tuned.zte_ov02f10_aston.bin",
+		"com.zte.tuned.zte_ov50e40_aston.bin",
+		"com.zte.tuned.zte_ov16a1q_aston.bin",
+		"com.zte.tuned.zte_ov50d40_aston.bin",
+	};
+	if (sensor_id > 3u || !st->libs_loaded) {
+		return false;
+	}
+	cam3ad_sensor_tuning_t *slot = &st->sensor_tuning[sensor_id];
+	if (slot->tried) {
+		return slot->loaded;
+	}
+	slot->tried = true;
+	slot->loaded = false;
+
+	char tuned_path[512];
+	snprintf(tuned_path, sizeof(tuned_path), "%s/%s", st->lib_dir, k_tuned_names[sensor_id]);
+	struct stat sb;
+	if (stat(tuned_path, &sb) != 0 || sb.st_size <= 0) {
+		fprintf(stderr, "cam3ad: sensor=%u tuning %s not present (secondary fallback)\n",
+		    sensor_id, tuned_path);
+		fflush(stderr);
+		return false;
+	}
+	if (!st->fn_tdm_create || !st->fn_tdm_load || !st->fn_tdm_tree || !st->fn_tdm_get) {
+		return false;
+	}
+	void *tdm = st->fn_tdm_create();
+	if (tdm == NULL) {
+		return false;
+	}
+	int rc_load = st->fn_tdm_load(tdm, tuned_path);
+	int rc_tree = (rc_load == 0) ? st->fn_tdm_tree(tdm) : -1;
+	void *pp = (rc_tree == 0) ? st->fn_tdm_get(tdm) : NULL;
+	if (rc_load != 0 || rc_tree != 0 || pp == NULL) {
+		fprintf(stderr, "cam3ad: sensor=%u TuningDataManager failed load=%d tree=%d pp=%p (%s)\n",
+		    sensor_id, rc_load, rc_tree, pp, tuned_path);
+		fflush(stderr);
+		return false;
+	}
+	slot->tdm = tdm;
+	slot->chromatix_pp = pp;
+	if (cam3ad_cc14_load_file(tuned_path, &slot->cc14)) {
+		fprintf(stderr, "cam3ad: sensor=%u loaded %s + cc14 (%u lux bands, %u mats, flash=%d)\n",
+		    sensor_id, k_tuned_names[sensor_id], slot->cc14.num_lights, slot->cc14.total_mats,
+		    slot->cc14.has_flash ? 1 : 0);
+	} else {
+		fprintf(stderr, "cam3ad: sensor=%u loaded %s (no cc14_ipe_v2 table)\n",
+		    sensor_id, k_tuned_names[sensor_id]);
+	}
+	fflush(stderr);
+	slot->loaded = true;
+	return true;
 }
 
 static int
@@ -794,6 +877,34 @@ cam3ad_handle_reset(cam3ad_state_t *st, const cam3ad_reset_req_t *req, cam3ad_re
 		st->aec = NULL;
 	}
 
+	uint32_t sid = (req->sensor_id <= 3u) ? req->sensor_id : 1u;
+	if (!cam3ad_ensure_sensor_tuning(st, sid)) {
+		resp->status = -3;
+		fprintf(stderr, "cam3ad: RESET sensor=%u tuning unavailable; client should use C ISP\n", sid);
+		fflush(stderr);
+		return;
+	}
+	st->active_sensor_id = sid;
+	st->ch_param.pParameterParser = st->sensor_tuning[sid].chromatix_pp;
+
+	/* Stock NX789J optical & binning parameters per physical sensor (DTS + sensormodule .so) */
+	float sensor_focal = 5.43f;
+	float sensor_fnum = 1.88f;
+	uint32_t sensor_bin = 2u;
+	if (sid == 2u) {        /* Front UDC OV16A1Q */
+		sensor_focal = 3.54f;
+		sensor_fnum = 2.00f;
+		sensor_bin = 2u;
+	} else if (sid == 3u) { /* Rear UltraWide OV50D40 */
+		sensor_focal = 2.16f;
+		sensor_fnum = 2.20f;
+		sensor_bin = 2u;
+	} else if (sid == 0u) { /* Rear Macro OV02F10 */
+		sensor_focal = 1.97f;
+		sensor_fnum = 2.40f;
+		sensor_bin = 1u;
+	}
+
 	uint32_t sw = (req->sensor_w >= 640u) ? req->sensor_w : 4096u;
 	uint32_t sh = (req->sensor_h >= 480u) ? req->sensor_h : 3072u;
 	uint32_t line_ns = (req->line_ns >= 1000u) ? req->line_ns : 5333u;
@@ -817,17 +928,31 @@ cam3ad_handle_reset(cam3ad_state_t *st, const cam3ad_reset_req_t *req, cam3ad_re
 	st->last_adrc = 1.0f;
 	st->last_dark_boost = 1.0f;
 
-	/* ---- 1. Create & configure Stock AWB with live OV50E40 OTP calibration ---- */
+	/* ---- 1. Create & configure Stock AWB with live per-sensor OTP calibration ---- */
 	awb_otp_cal_t otp;
 	memset(&otp, 0, sizeof(otp));
-	otp.count = 1;
-	otp.entries[0].isAvailable = 1;
-	otp.entries[0].cct = 5000;
 	bool has_awb_otp = req->has_eeprom &&
 	    (req->eep.valid_mask & REDWOOD_CAM_EEP_AWB) != 0u &&
 	    req->eep.awb_rg > 100u && req->eep.awb_bg > 100u;
-	otp.entries[0].rg = has_awb_otp ? ((float)req->eep.awb_rg / 1023.0f) : 0.415445f;
-	otp.entries[0].bg = has_awb_otp ? ((float)req->eep.awb_bg / 1023.0f) : 0.472141f;
+	if (has_awb_otp) {
+		otp.count = 1;
+		otp.entries[0].isAvailable = 1;
+		otp.entries[0].cct = 5000;
+		otp.entries[0].rg = (float)req->eep.awb_rg / 1023.0f;
+		otp.entries[0].bg = (float)req->eep.awb_bg / 1023.0f;
+	} else if (sid == 1u) {
+		otp.count = 1;
+		otp.entries[0].isAvailable = 1;
+		otp.entries[0].cct = 5000;
+		otp.entries[0].rg = 0.415445f;
+		otp.entries[0].bg = 0.472141f;
+	} else {
+		otp.count = 0;
+		otp.entries[0].isAvailable = 0;
+		otp.entries[0].cct = 5000;
+		otp.entries[0].rg = 0.50f;
+		otp.entries[0].bg = 0.50f;
+	}
 	resp->otp_rg = otp.entries[0].rg;
 	resp->otp_bg = otp.entries[0].bg;
 
@@ -847,12 +972,11 @@ cam3ad_handle_reset(cam3ad_state_t *st, const cam3ad_reset_req_t *req, cam3ad_re
 	if (rc_awb == 0 && awb != NULL) {
 		uint8_t awb_sinfo[0x98];
 		memset(awb_sinfo, 0, sizeof(awb_sinfo));
-		float afocal = 5.43f; /* Stock OV50E40 focal length (camx_r1_filtered.log:1954) */
 		wr_u32(awb_sinfo, 0x00, sw);
 		wr_u32(awb_sinfo, 0x04, sh);
-		wr_f32(awb_sinfo, 0x48, afocal);
-		wr_u32(awb_sinfo, 0x88, 2u); /* hBin = 2 */
-		wr_u32(awb_sinfo, 0x8c, 2u); /* vBin = 2 */
+		wr_f32(awb_sinfo, 0x48, sensor_focal);
+		wr_u32(awb_sinfo, 0x88, sensor_bin);
+		wr_u32(awb_sinfo, 0x8c, sensor_bin);
 		uint32_t awb_role[8] = { 0 };
 		uint32_t awb_win[8] = { 0, 0, sw, sh, 0, 0, 0, 0 };
 		qti_tlv_in_t awb_sp_e[4] = {
@@ -866,7 +990,7 @@ cam3ad_handle_reset(cam3ad_state_t *st, const cam3ad_reset_req_t *req, cam3ad_re
 		st->awb = awb;
 		resp->awb_ready = 1u;
 	} else {
-		fprintf(stderr, "cam3ad: AWB Create failed rc=%d\n", rc_awb);
+		fprintf(stderr, "cam3ad: AWB Create failed rc=%d (sensor=%u)\n", rc_awb, sid);
 	}
 
 	/* ---- 2. Create & configure Stock AEC + AECXCore ---- */
@@ -887,7 +1011,7 @@ cam3ad_handle_reset(cam3ad_state_t *st, const cam3ad_reset_req_t *req, cam3ad_re
 		uint32_t crop_win[4] = { 0, 0, sw, sh };
 		uint8_t sinfo[0x98];
 		memset(sinfo, 0, sizeof(sinfo));
-		float min_gain = 1.0f, fnum = 1.88f, focal = 5.43f; /* Stock OV50E40 focal=5.43mm */
+		float min_gain = 1.0f;
 		uint64_t pclk = 1000000000ULL;
 		uint32_t llp = line_ns; /* llp / pclk == line_ns * 1e-9 exact! */
 		uint64_t min_exp_ns = (uint64_t)line_ns * 4ULL;
@@ -900,13 +1024,13 @@ cam3ad_handle_reset(cam3ad_state_t *st, const cam3ad_reset_req_t *req, cam3ad_re
 		wr_u32(sinfo, 0x20, llp);
 		wr_u32(sinfo, 0x30, sw);
 		wr_u32(sinfo, 0x34, sh);
-		wr_f32(sinfo, 0x3c, fnum);
-		wr_f32(sinfo, 0x48, focal);
+		wr_f32(sinfo, 0x3c, sensor_fnum);
+		wr_f32(sinfo, 0x48, sensor_focal);
 		wr_u64(sinfo, 0x50, min_exp_ns);
 		/* Binary-verified in CopySensorInfo (0x3da54) & SetCHIInput (0x3947c):
-		 * sinfo+0x88 is uint32_t hBin, sinfo+0x8c is uint32_t vBin (OV50E40 12MP binned: 2, 2). */
-		wr_u32(sinfo, 0x88, 2u);
-		wr_u32(sinfo, 0x8c, 2u);
+		 * sinfo+0x88 is uint32_t hBin, sinfo+0x8c is uint32_t vBin. */
+		wr_u32(sinfo, 0x88, sensor_bin);
+		wr_u32(sinfo, 0x8c, sensor_bin);
 
 		uint32_t pipe_delay = 3u; /* Stock OV50E40 pipeline delay = 3 (matches hdr[2] = fid + 3u) */
 		uint32_t multi_exp[4] = { 0u, 1u, 0u, 0u }; /* hdrMode=0, numOfExposures=1, pad=0, DCGMode=0 */
@@ -970,19 +1094,19 @@ cam3ad_handle_reset(cam3ad_state_t *st, const cam3ad_reset_req_t *req, cam3ad_re
 		fprintf(stderr, "cam3ad: AEC Create failed rc=%d\n", rc_aec);
 	}
 
-	/* ---- 3. Initialize Stock PDLib (4096x3072 2PD mode) ---- */
-	if (sw == 4096u && sh == 3072u) {
+	/* ---- 3. Initialize Stock PDLib (Rear Wide OV50E40 4096x3072 2PD mode only) ---- */
+	if (sid == 1u && sw == 4096u && sh == 3072u) {
 		if (cam3ad_init_pdlib(st, &req->eep, req->has_eeprom != 0u) == 0) {
 			resp->pdlib_ready = 1u;
 		}
-	} else if (st->pd != NULL) {
+	} else if (sid == 1u && st->pd != NULL) {
 		resp->pdlib_ready = 1u;
 	}
 
 	st->sessions++;
 	resp->status = (resp->awb_ready || resp->aec_ready) ? 0 : -2;
-	fprintf(stderr, "cam3ad: RESET session=#%u %ux%u line=%uns fps=[%.1f..%.1f] maxG=%.2fx otp=(%.4f,%.4f) ready(awb=%u aec=%u pd=%u)\n",
-	    st->sessions, sw, sh, line_ns, fps_min, fps_max, max_gain,
+	fprintf(stderr, "cam3ad: RESET session=#%u sensor=%u %ux%u line=%uns fps=[%.1f..%.1f] maxG=%.2fx otp=(%.4f,%.4f) ready(awb=%u aec=%u pd=%u)\n",
+	    st->sessions, sid, sw, sh, line_ns, fps_min, fps_max, max_gain,
 	    resp->otp_rg, resp->otp_bg, resp->awb_ready, resp->aec_ready, resp->pdlib_ready);
 	fflush(stderr);
 }
@@ -1278,7 +1402,7 @@ cam3ad_handle_step_3a(cam3ad_state_t *st, const cam3ad_step_3a_req_t *req, cam3a
 		}
 	}
 
-	/* ---- 3. Live Stock 2D (LuxIndex x CCT) cc14_ipe_v2 3x3 CCM + LTM ADRC gain ---- */
+	/* ---- 3. Live Stock 2D (LuxIndex x CCT x Flash) cc14_ipe_v2 3x3 CCM + LTM ADRC gain ---- */
 	bool native_isp_off = false;
 	{
 		const char *env = getenv("REDWOOD_NATIVE_ISP_OFF");
@@ -1291,12 +1415,15 @@ cam3ad_handle_step_3a(cam3ad_state_t *st, const cam3ad_step_3a_req_t *req, cam3a
 			}
 		}
 	}
-	if (!native_isp_off && st->hwliq.ready &&
-	    cam3ad_hwliq_eval_cc141_fast(&st->hwliq, st->last_lux, st->last_cct, false, resp->ccm)) {
+	bool flash_on = (req->flags & CAM3AD_F_FLASH_ON) != 0u;
+	uint32_t sid = (st->active_sensor_id <= 3u) ? st->active_sensor_id : 1u;
+	const cam3ad_cc14_table_t *cc14 = &st->sensor_tuning[sid].cc14;
+	if (sid == 1u && !native_isp_off && st->hwliq.ready &&
+	    cam3ad_hwliq_eval_cc141_fast(&st->hwliq, st->last_lux, st->last_cct, flash_on, resp->ccm)) {
 		resp->has_ccm = 1u;
 		resp->reserved[0] = 1.0f; /* 1.0 = genuine live Stock libhwliqinterface2.so cc141 */
-	} else if (st->cc14.loaded) {
-		if (cam3ad_cc14_eval(&st->cc14, st->last_lux, st->last_cct, false, resp->ccm)) {
+	} else if (cc14->loaded) {
+		if (cam3ad_cc14_eval(cc14, st->last_lux, st->last_cct, flash_on, resp->ccm)) {
 			resp->has_ccm = 1u;
 			resp->reserved[0] = 0.0f; /* 0.0 = fallback Chromatix V5073 cc14 parser */
 		}

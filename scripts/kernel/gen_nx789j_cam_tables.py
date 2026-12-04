@@ -160,6 +160,10 @@ def main():
     assert (ov50e_m2["w"], ov50e_m2["h"], ov50e_m2["cfa"], ov50e_m2["lanes"], ov50e_m2["is3ph"]) == (4096, 3072, 4, 3, 1)
     assert len(ov50e_m2["regs"]) == 350 and ov50e_m2["fll"] == 3128
 
+    ov50e_m3 = m50e.mode_regs(3)
+    assert (ov50e_m3["w"], ov50e_m3["h"], ov50e_m3["cfa"], ov50e_m3["lanes"], ov50e_m3["is3ph"]) == (4096, 3072, 4, 3, 1)
+    assert len(ov50e_m3["regs"]) == 352
+
     ov50e_m4 = m50e.mode_regs(4)
     assert (ov50e_m4["w"], ov50e_m4["h"], ov50e_m4["cfa"], ov50e_m4["lanes"], ov50e_m4["is3ph"]) == (3840, 2160, 4, 3, 1)
     assert len(ov50e_m4["regs"]) == 349
@@ -180,6 +184,9 @@ def main():
     ov50d_m1 = m50d.mode_regs(1)
     assert (ov50d_m1["w"], ov50d_m1["h"], ov50d_m1["cfa"], ov50d_m1["lanes"], ov50d_m1["is3ph"], ov50d_m1["deskew"]) == (3840, 2160, 4, 4, 0, 1)
     assert len(ov50d_init) == 1649 and len(ov50d_m1["regs"]) == 116
+    ov50d_m2 = m50d.mode_regs(2)
+    assert (ov50d_m2["w"], ov50d_m2["h"], ov50d_m2["cfa"], ov50d_m2["lanes"], ov50d_m2["is3ph"], ov50d_m2["deskew"]) == (4000, 3000, 4, 4, 0, 1)
+    assert len(ov50d_m2["regs"]) == 116
     assert ov50d_init[0][0] == 0x0103 and ov50d_init[0][1] == [1]
 
     # Verify DW9784 actuator init & OISDriver active/centering sequences inside ov50e40_aston.bin
@@ -277,30 +284,42 @@ struct nx_cam_reg16 {{
 #define NX_OV50E40_EEPROM_DCC_BASE      0x0A89u /* PDAF2D DCC: 0x0A89 Q, 0x0A8B w(8), 0x0A8D h(6), 0x0A8F..0x0AEE 8x6 */
 #define NX_OV50E40_EEPROM_OIS_FLAG      0x105Du /* OIS info: 0x105E..0x1101 (164 B; first 8 B = 4xBE16 cal) + csum 0x1102 */
 #define NX_OV50E40_EEPROM_OIS_CAL       0x105Eu /* 4xBE16 OTP words -> DW9784 0x108A/8C/8E/90 */
+#define NX_OV16A1Q_EEPROM_ADDR7         0x54u   /* com.zte.eeprom.ov16a1q_aston.so (CCI1-M0, 8-bit 0xA8, 16-bit reg addr) */
+#define NX_OV16A1Q_EEPROM_MOD_FLAG      0x0000u /* flag + 0x0001..0x0007 (7 B) + csum 0x0008 */
+#define NX_OV16A1Q_EEPROM_AWB_FLAG      0x000Cu /* flag + 0x000D..0x0018 (12 B) + csum 0x0019 */
+#define NX_OV16A1Q_EEPROM_LSC_FLAG      0x001Au /* flag + 0x001B..0x0702 (1768 B) + csum 0x0703 */
+#define NX_OV50D40_EEPROM_ADDR7         0x51u   /* com.zte.eeprom.ov50d40_aston.so (CCI0-M0, 8-bit 0xA2, 16-bit reg addr) */
+#define NX_OV50D40_EEPROM_MOD_FLAG      0x0000u /* flag + 0x0001..0x0009 (9 B) + csum 0x000A */
+#define NX_OV50D40_EEPROM_AWB_FLAG      0x000Bu /* flag + 0x000C..0x0017 (12 B) + csum 0x0018 */
+#define NX_OV50D40_EEPROM_LSC_FLAG      0x0024u /* flag + 0x0025..0x070C (1768 B) + csum 0x070D */
 #define NX_DW9784_MAX_CODE              1023u   /* Max 10-bit logical DAC (0xD013 = 2046) */
 #define NX_DW9784_SOFT_STEP             32u     /* Max logical DAC delta per soft-landing step (64 hw codes) */
 #define NX_DW9784_STEP_US               300u    /* Settling interval between soft-landing steps */
 
 {fmt_reg16_table("nx_ov50e40_mode1", ov50e_m1["regs"], "OV50E40_ASTON mode 1: 4096x3072 RAW10 3-trio C-PHY (llp=400, fll=6250@30.00fps + 4096x768 2PD)")}
 {fmt_reg16_table("nx_ov50e40_mode2", ov50e_m2["regs"], "OV50E40_ASTON mode 2: 4096x3072 RAW10 3-trio C-PHY (llp=400, fll=3128@60.00fps + 4096x768 2PD, 4K60/1080p60 w/ PDAF)")}
+{fmt_reg16_table("nx_ov50e40_mode3", ov50e_m3["regs"], "OV50E40_ASTON mode 3: 4096x3072 RAW10 3-trio C-PHY Night LongExp (llp=1650, fll=4544@10.00fps, line_ns=22007, max 1.44s)")}
 {fmt_reg16_table("nx_ov50e40_mode4", ov50e_m4["regs"], "OV50E40_ASTON mode 4: 3840x2160 RAW10 3-trio C-PHY (llp=237, fll=2636@120.05fps -> 1080p120 / 4K60 no2pd fallback)")}
 {fmt_reg16_table("nx_ov50e40_mode7", ov50e_m7["regs"], "OV50E40_ASTON mode 7: 1920x1080 RAW10 3-trio C-PHY (llp=237, fll=1318@240.00fps -> true 1080p240 Slo-Mo & fallback)")}
 {fmt_reg16_table("nx_ov16a1q_mode1", ov16a_m1["regs"], "OV16A1Q_ASTON mode 1: 2304x1728 RAW10 GBRG 4-lane D-PHY (self-contained w/ 0x0103=1, llp=850, fll=3920@30fps)")}
 {fmt_reg16_table("nx_ov50d40_init", ov50d_init, "OV50D40_ASTON init: 1649 regs (starts w/ 0x0103=1)")}
 {fmt_reg16_table("nx_ov50d40_mode0", ov50d_m0["regs"], "OV50D40_ASTON mode 0: 4096x3072 RAW10 4-lane D-PHY deskew=1 (llp=850, fll=3920@30.01fps, 12.5MP 100% 4:3 FOV)")}
 {fmt_reg16_table("nx_ov50d40_mode1", ov50d_m1["regs"], "OV50D40_ASTON mode 1: 3840x2160 RAW10 4-lane D-PHY deskew=1 (llp=650, fll=2564@60fps -> VTS=5128@30fps, fallback)")}
+{fmt_reg16_table("nx_ov50d40_mode2", ov50d_m2["regs"], "OV50D40_ASTON mode 2: 4000x3000 RAW10 4-lane D-PHY deskew=1 Night LongExp (llp=4250, fll=3920@6.00fps, line_ns=42517, max 2.79s)")}
 #endif /* _NX789J_CAM_TABLES_H_ */
 """
     OUT_HDR.write_text(hdr, encoding="utf-8", newline="\n")
     print(f"GENERATED {OUT_HDR} ({len(hdr):,} B)")
     print(f"  ov50e40_mode1 : {len(ov50e_m1['regs'])} regs ({ov50e_m1['w']}x{ov50e_m1['h']} fps={ov50e_m1['fps']:.2f})")
     print(f"  ov50e40_mode2 : {len(ov50e_m2['regs'])} regs ({ov50e_m2['w']}x{ov50e_m2['h']} fps={ov50e_m2['fps']:.2f})")
+    print(f"  ov50e40_mode3 : {len(ov50e_m3['regs'])} regs ({ov50e_m3['w']}x{ov50e_m3['h']} fps={ov50e_m3['fps']:.2f})")
     print(f"  ov50e40_mode4 : {len(ov50e_m4['regs'])} regs ({ov50e_m4['w']}x{ov50e_m4['h']} fps={ov50e_m4['fps']:.2f})")
     print(f"  ov50e40_mode7 : {len(ov50e_m7['regs'])} regs ({ov50e_m7['w']}x{ov50e_m7['h']} fps={ov50e_m7['fps']:.2f})")
     print(f"  ov16a1q_mode1 : {len(ov16a_m1['regs'])} regs ({ov16a_m1['w']}x{ov16a_m1['h']} fps={ov16a_m1['fps']:.2f})")
     print(f"  ov50d40_init  : {len(ov50d_init)} regs")
     print(f"  ov50d40_mode0 : {len(ov50d_m0['regs'])} regs ({ov50d_m0['w']}x{ov50d_m0['h']} fps={ov50d_m0['fps']:.2f})")
     print(f"  ov50d40_mode1 : {len(ov50d_m1['regs'])} regs ({ov50d_m1['w']}x{ov50d_m1['h']} fps={ov50d_m1['fps']:.2f})")
+    print(f"  ov50d40_mode2 : {len(ov50d_m2['regs'])} regs ({ov50d_m2['w']}x{ov50d_m2['h']} fps={ov50d_m2['fps']:.2f})")
 
 
 if __name__ == "__main__":

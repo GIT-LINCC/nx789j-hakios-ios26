@@ -380,6 +380,10 @@ void spg3_copy_nv21_to_nv12_crop(const uint8_t *src_nv21, uint32_t src_w, uint32
     uint32_t src_stride, uint32_t src_uv_off,
     uint8_t *dst_y, size_t dst_y_stride, uint8_t *dst_uv, size_t dst_uv_stride,
     uint32_t dst_w, uint32_t dst_h, bool video_range);
+void spg3_copy_nv21_to_nv12_zoom_crop(const uint8_t *src_nv21, uint32_t src_w, uint32_t src_h,
+    uint32_t src_stride, uint32_t src_uv_off,
+    uint8_t *dst_y, size_t dst_y_stride, uint8_t *dst_uv, size_t dst_uv_stride,
+    uint32_t dst_w, uint32_t dst_h, bool video_range, float zoom);
 
 #ifndef CAMERA_ISP_SPECTRA_HOST_TEST
 /*

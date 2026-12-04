@@ -46,6 +46,7 @@
 #define CAM3AD_F_RUN_AWB        (1u << 1)
 #define CAM3AD_F_AE_APPLIED     (1u << 2)
 #define CAM3AD_F_HAS_BHIST      (1u << 3)
+#define CAM3AD_F_FLASH_ON       (1u << 4)
 
 /* Stock OV50E40 + DW9784 actuator sensitivity (um/DAC) from stock ov50e40_pdaf */
 #define CAM3AD_ACTUATOR_SENS_UM_PER_DAC 1.023018f

@@ -82,6 +82,8 @@ struct redwood_camera_command {
 #define REDWOOD_CAM_INFO_FLAG_ULTRA_DETECTED    (1u << 9) /* Built-in OV50D40 Rear Ultra-Wide (3840x2160) */
 #define REDWOOD_CAM_INFO_FLAG_AF_VCM            (1u << 10) /* DW9784 VCM autofocus active on Rear Wide */
 #define REDWOOD_CAM_INFO_FLAG_PDAF_2PD          (1u << 11) /* Hardware CSID RDI1 + VFE WM1 2PD stream active */
+#define REDWOOD_CAM_INFO_FLAG_MACRO_DETECTED    (1u << 12) /* Built-in OV02F10 Rear Macro (1600x1200@30fps) */
+#define REDWOOD_CAM_INFO_FLAG_LONG_EXP          (1u << 13) /* Built-in Night LongExp modes (OV50E40 m3 / OV50D40 m2) */
 
 struct redwood_camera_info {
 	uint32_t        flags;          /* REDWOOD_CAM_INFO_FLAG_* */

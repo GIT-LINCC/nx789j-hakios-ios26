@@ -4,6 +4,7 @@
  * (included by camera_device.c).
  */
 #include <sys/sysctl.h>
+#include "redwood_torch.h"
 #include "camera_isp_gpu.h"
 #include "camera_pdaf.h"
 #include "cam3ad_client.h"
@@ -440,17 +441,46 @@ render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t wi
 		}
 	}
 
-	if (job.still) {
+	/* Post-ISP per-sensor & mode enhancements (before 10-bit packing & luma telemetry) */
+	if (pf != PF_BGRA) {
 		uint8_t *yp = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
 		uint8_t *cp = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
 		size_t ys = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
 		size_t cs = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
 		bool video_range = (pf == PF_420V || pf == PF_X420 || pf == PF_X422);
+
+		/* Front UDC (OV16A1Q) OLED veiling-glare dehaze (opt-out via REDWOOD_UDC_DEHAZE=0) */
+		if (f->sensor == 2u) {
+			char dbuf[16];
+			const char *dv = rigging_switch_value("REDWOOD_UDC_DEHAZE",
+			    "/private/var/tmp/redwood_udc_dehaze", dbuf, sizeof(dbuf));
+			if (dv == NULL || dv[0] != '0') {
+				isp_apply_udc_dehaze_nv12(isp, f, yp, ys, cp, cs, width, height, video_range);
+			}
+		}
+		if (job.still) {
+			if (!used_spectra && !used_gpu) {
+				isp_enhance_still_nv12(isp, f, yp, ys, cp, cs, width, height, video_range);
+			}
+			if (isp->night_mode) {
+				isp_apply_night_enhance_nv12(yp, ys, cp, cs, width, height, video_range,
+				    used_mfnr ? 0.35f : 1.0f);
+			}
+			if (isp->portrait_mode) {
+				float pcx = (isp->focus_cx > 0.01f && isp->focus_cx < 0.99f) ? isp->focus_cx : 0.5f;
+				float pcy = (isp->focus_cy > 0.01f && isp->focus_cy < 0.99f) ? isp->focus_cy : 0.5f;
+				isp_apply_portrait_bokeh_nv12(yp, ys, cp, cs, width, height, pcx, pcy, 0.75f);
+			}
+		}
+	}
+
+	if (job.still) {
+		uint8_t *yp = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+		uint8_t *cp = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+		size_t ys = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+		size_t cs = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
 		unsigned n = 0;
 
-		if (!used_spectra && !used_gpu) {
-			isp_enhance_still_nv12(isp, f, yp, ys, cp, cs, width, height, video_range);
-		}
 		for (uint32_t y = 0; y + 1 < height; y += 16) {
 			for (uint32_t x = 0; x + 1 < width; x += 16, n++) {
 				still_y += yp[(size_t)y * ys + x];
@@ -773,16 +803,17 @@ still_run(void *context)
 		    j->out->name, (unsigned long long)f->sequence,
 		    (double)(mach_absolute_time() - j->enqueued) * tb.numer / tb.denom / 1e6,
 		    j->burst_count > 1u ? j->burst_count : 1u);
-		const uint8_t *burst_ptrs[5] = { raw, NULL, NULL, NULL, NULL };
+		const uint8_t *burst_ptrs[SPG4_MAX_RAW_FRAMES] = { raw };
 		uint32_t bcnt = 0u;
-		if (j->burst_count == 5u && j->burst_buf != NULL && j->burst_raw_bytes > 0u) {
-			for (uint32_t bi = 1u; bi < 5u; bi++) {
+		if (j->burst_count >= 5u && j->burst_count <= SPG4_MAX_RAW_FRAMES &&
+		    j->burst_buf != NULL && j->burst_raw_bytes > 0u) {
+			for (uint32_t bi = 1u; bi < j->burst_count; bi++) {
 				burst_ptrs[bi] = j->burst_buf + (size_t)(bi - 1u) * j->burst_raw_bytes;
 			}
-			bcnt = 5u;
+			bcnt = j->burst_count;
 		}
 		render_picture(j->out, j->pb, j->pf, j->width, j->height, &j->isp, f, raw, true,
-		    bcnt == 5u ? burst_ptrs : NULL, bcnt);
+		    bcnt >= 5u ? burst_ptrs : NULL, bcnt);
 		free(j->burst_buf);
 		j->burst_buf = NULL;
 		j->burst_count = 0u;
@@ -1785,7 +1816,7 @@ af_frame(int device, struct af *af, const struct redwood_camera_frame *f, const 
 static void
 load_tuning(struct isp *isp, uint32_t sensor)
 {
-	static const char *const names[] = { NULL, "ov50e40", "ov16a1q", "ov50d40" };
+	static const char *const names[] = { "ov02f10", "ov50e40", "ov16a1q", "ov50d40" };
 	char path[96];
 
 	if (sensor >= sizeof(names) / sizeof(names[0]) || names[sensor] == NULL) {
@@ -1802,10 +1833,138 @@ load_tuning(struct isp *isp, uint32_t sensor)
 	}
 }
 
+enum {
+	FLASH_ST_IDLE = 0,
+	FLASH_ST_PRE_WARMUP = 1,
+	FLASH_ST_MAIN_WAIT = 2,
+	FLASH_ST_MAIN_FIRE = 3,
+};
+
 struct flash_meter {
+	int      state;
+	bool     legacy_torch;
 	unsigned frames;
 	uint32_t lines, gain;
+	double   amb_key;
+	float    amb_wb[3];
+	float    amb_digital;
+	uint32_t amb_lines, amb_gain, amb_vts;
+	float    led_sens;
+	uint32_t target_lines, target_gain, target_vts;
 };
+
+static bool
+flash_strobe_off(int torch_fd)
+{
+	if (torch_fd < 0) {
+		return false;
+	}
+	struct redwood_torch_strobe st = {
+		.mode = REDWOOD_TORCH_STROBE_OFF,
+		.current_ma = 0u,
+		.duration_ms = 0u,
+		.ch_mask = 0u,
+	};
+	if (ioctl(torch_fd, TORCHIOC_FLASH_STROBE, &st) == 0) {
+		return true;
+	}
+	uint32_t dark = 0u;
+	return write(torch_fd, &dark, sizeof(dark)) == (ssize_t)sizeof(dark);
+}
+
+static bool
+flash_strobe_fire(int torch_fd, uint32_t mode, uint32_t ma, uint32_t ms, bool *used_legacy)
+{
+	if (torch_fd < 0) {
+		return false;
+	}
+	struct redwood_torch_strobe st = {
+		.mode = mode,
+		.current_ma = ma,
+		.duration_ms = ms,
+		.ch_mask = 0u, /* kernel selects SM8750 dual-LED 0x9 */
+	};
+	if (ioctl(torch_fd, TORCHIOC_FLASH_STROBE, &st) == 0) {
+		if (used_legacy != NULL) {
+			*used_legacy = false;
+		}
+		return true;
+	}
+	if (errno == ENOTTY) {
+		uint32_t full = 1000u;
+		if (write(torch_fd, &full, sizeof(full)) == (ssize_t)sizeof(full)) {
+			if (used_legacy != NULL) {
+				*used_legacy = true;
+			}
+			return true;
+		}
+	}
+	return false;
+}
+
+/*
+ * Photometric Pre-Flash -> Main-Flash exposure solver:
+ *   pred_main_key = amb_key + max(pre_key - amb_key, 0) * (main_ma / pre_ma)
+ * Reduces analog gain first (lowest noise), then exposure lines, keeping sensor within valid bounds.
+ */
+static void
+flash_compute_main_params(double amb_key, double pre_key, float pre_ma, float main_ma,
+    const struct redwood_camera_frame *f, uint32_t cur_lines, uint32_t cur_gain,
+    uint32_t *out_lines, uint32_t *out_gain, uint32_t *out_vts, float *out_led_sens)
+{
+	double white = (f != NULL && f->black < 900u) ? (double)(1023u - f->black) : 959.0;
+	double target_key = 0.14 * white;
+	double delta = (pre_key > amb_key) ? (pre_key - amb_key) : 0.0;
+	double denom = pre_key > 1.0 ? pre_key : 1.0;
+	float led_sens = (float)(delta / denom);
+	if (led_sens < 0.05f) led_sens = 0.05f;
+	if (led_sens > 1.00f) led_sens = 1.00f;
+
+	double ma_ratio = (pre_ma > 1.0f && main_ma >= pre_ma) ? ((double)main_ma / (double)pre_ma) : 1.0;
+	double pred_main = amb_key + delta * ma_ratio;
+	if (pred_main < 1.0) pred_main = 1.0;
+	double ev_scale = target_key / pred_main;
+	if (ev_scale < 0.06) ev_scale = 0.06;
+	if (ev_scale > 1.50) ev_scale = 1.50;
+
+	uint32_t unity = (f != NULL && f->gain_unity > 0u) ? f->gain_unity : 256u;
+	uint32_t gmax = (f != NULL && f->gain_max >= unity) ? f->gain_max : (unity * 16u);
+	uint32_t margin = (f != NULL && f->margin > 0u) ? f->margin : 16u;
+	uint32_t vts_min = (f != NULL && f->frame_lines_min > margin + 8u) ? f->frame_lines_min : 3200u;
+	uint32_t vts_max = (f != NULL && f->frame_lines_max >= vts_min) ? f->frame_lines_max : 65534u;
+	uint32_t max_lines = vts_min > margin ? (vts_min - margin) : 4u;
+
+	double g = (double)(cur_gain >= unity ? cur_gain : unity);
+	double l = (double)(cur_lines >= 4u ? cur_lines : 4u);
+	double total_ev = l * (g / (double)unity) * ev_scale;
+
+	/* Prefer dropping gain toward 1.0x first (cleanest SNR), then adjusting integration lines */
+	double new_l = l;
+	if (new_l > (double)max_lines) new_l = (double)max_lines;
+	double new_g = (total_ev / (new_l > 4.0 ? new_l : 4.0)) * (double)unity;
+	if (new_g < (double)unity) {
+		new_g = (double)unity;
+		new_l = total_ev;
+	} else if (new_g > (double)gmax) {
+		new_g = (double)gmax;
+		new_l = total_ev / ((double)gmax / (double)unity);
+	}
+	if (new_l < 4.0) new_l = 4.0;
+	if (new_l > (double)(vts_max - margin)) new_l = (double)(vts_max - margin);
+
+	uint32_t ql = (uint32_t)(new_l + 0.5);
+	uint32_t qg = (uint32_t)(new_g + 0.5);
+	if (ql < 4u) ql = 4u;
+	if (qg < unity) qg = unity;
+	if (qg > gmax) qg = gmax;
+	uint32_t qv = (ql + margin > vts_min) ? (ql + margin) : vts_min;
+	if (qv > vts_max) qv = vts_max;
+
+	if (out_lines != NULL) *out_lines = ql;
+	if (out_gain != NULL) *out_gain = qg;
+	if (out_vts != NULL) *out_vts = qv;
+	if (out_led_sens != NULL) *out_led_sens = led_sens;
+}
 
 static bool
 flash_wait_for_exposure(struct flash_meter *meter, const struct isp *isp, const struct redwood_camera_frame *f)
@@ -1828,13 +1987,17 @@ stream_desired_hw_mode(struct stream *s)
 	uint32_t sensor = s->camera->sensor;
 	double max_fps = 30.0, max_allowed = 0.0, eff_fps;
 	int32_t max_out_w = 0;
+	bool want_night = false;
+	float cur_lux = 0.0f;
 
-	if (sensor == 2u) {
+	if (sensor == 0u || sensor == 2u) {
 		return 0u;
 	}
 	pthread_mutex_lock(&s->lock);
 	max_fps = s->max_fps;
 	max_allowed = s->max_allowed_fps;
+	want_night = s->still_night_wanted;
+	cur_lux = s->last_lux;
 	for (int i = 0; i < 2; i++) {
 		CFDictionaryRef oc = s->out[i].config;
 		CFNumberRef cw = oc != NULL ? CFDictionaryGetValue(oc, CFSTR("Width")) : NULL;
@@ -1847,7 +2010,15 @@ stream_desired_hw_mode(struct stream *s)
 	pthread_mutex_unlock(&s->lock);
 	eff_fps = (max_allowed > 0.0 && max_allowed < max_fps) ? max_allowed : max_fps;
 	if (sensor == 3u) {
+		if (want_night && cur_lux >= 430.0f &&
+		    rigging_switch_on("REDWOOD_NIGHT_LONGEXP", "/private/var/tmp/redwood_night_longexp")) {
+			return 6u; /* OV50D40 Mode 2 Night UW 6fps long-exposure */
+		}
 		return eff_fps > 35.0 ? 60u : 0u;
+	}
+	if (want_night && cur_lux >= 430.0f &&
+	    rigging_switch_on("REDWOOD_NIGHT_LONGEXP", "/private/var/tmp/redwood_night_longexp")) {
+		return 10u; /* OV50E40 Mode 3 Night Wide 10fps long-exposure */
 	}
 	if (eff_fps > 130.0) {
 		return (max_out_w > 0 && max_out_w <= 1280) ? 720240u : 240u;
@@ -2054,12 +2225,14 @@ worker(void *context)
 	mach_timebase_info_data_t tb;
 	uint64_t got = 0, pace_from = 0, longest = 0, work = 0, rendering = 0;
 	uint32_t pace_frames = 0, skipped = 0, last_sequence = 0;
-	/* Zero-idle-RAM 5-frame burst RAW10 collection state for Titan 980 hardware MFNR */
+	/* Zero-idle-RAM 5F (normal) / 8F (Night) burst RAW10 collection state for Titan 980 hardware MFNR */
 	struct still_job *burst_jobs[OUTPUTS];
 	unsigned burst_job_count = 0u;
 	unsigned burst_have = 0u;
-	const unsigned burst_target = 5u;
+	unsigned burst_target = 5u;
 	uint32_t burst_raw_bytes = 0u;
+	uint32_t cam3ad_failed_sensor = ~0u;
+	bool live_photo_on = rigging_switch_on("REDWOOD_LIVE_PHOTO", "/private/var/tmp/redwood_live_photo");
 
 	mach_timebase_info(&tb);
 	isp_init(&isp);
@@ -2186,10 +2359,30 @@ worker(void *context)
 			fe_lsc_from_eeprom = false;
 			fe_lsc_last_lux = -1000.0f;
 			fe_lsc_last_cct = -1000.0f;
+			cam3ad.session_ready = false;
+			cam3ad_failed_sensor = ~0u;
+			af.eep_loaded = false;
 		}
+		bool ae_locked = false, awb_locked = false, portrait_on = false, night_on = false;
+		float cur_fcx = 0.5f, cur_fcy = 0.5f;
 		pthread_mutex_lock(&s->lock);
 		isp.bias = s->exposure_bias / 256.0f;
+		ae_locked = s->ae_locked;
+		awb_locked = s->awb_locked;
+		portrait_on = s->portrait_mode;
+		night_on = s->still_night_wanted;
+		cur_fcx = 0.5f * (s->af_window[0] + s->af_window[2]);
+		cur_fcy = 0.5f * (s->af_window[1] + s->af_window[3]);
 		pthread_mutex_unlock(&s->lock);
+		if (flash.state == FLASH_ST_MAIN_WAIT || flash.state == FLASH_ST_MAIN_FIRE) {
+			ae_locked = true;
+			awb_locked = true;
+		}
+		isp.night_mode = night_on;
+		isp.portrait_mode = portrait_on ||
+		    rigging_switch_on("REDWOOD_PORTRAIT_BOKEH", "/private/var/tmp/redwood_portrait_bokeh");
+		isp.focus_cx = cur_fcx;
+		isp.focus_cy = cur_fcy;
 		/* Lock VTS to frame_lines_min in 60/120/240fps HFR modes so indoor AE uses gain
 		 * instead of halving frame rate. */
 		isp.max_frame_lines = (profile.fps_milli >= 55000u) ? f->frame_lines_min : 0u;
@@ -2204,14 +2397,17 @@ worker(void *context)
 		bool used_stock_awb = false;
 		bool used_stock_aec = false;
 		bool used_stock_ccm = false;
-		if (run_3a && f->sensor == 1u && bg_grid != NULL && !cam3ad_client_is_disabled(&cam3ad)) {
+		if (run_3a && f->sensor >= 1u && f->sensor <= 3u && f->sensor != cam3ad_failed_sensor &&
+		    bg_grid != NULL && !cam3ad_client_is_disabled(&cam3ad)) {
 			if (!af.eep_loaded) {
 				memset(&af.eep, 0, sizeof(af.eep));
 				if (ioctl(device, CAMIOC_G_EEPROM, &af.eep) == 0 && af.eep.probed != 0u) {
 					af.eep_loaded = true;
-					af_apply_eeprom_bounds(&af);
-					say("focus: EEPROM loaded valid=%#x csum=%#x af=%u/%u(bounds=%u..%u init=%u) awb=%u/%u gm=%ux%u dcc=%ux%u(q=%u)",
-					    af.eep.valid_mask, af.eep.csum_mask, af.eep.af_inf, af.eep.af_macro,
+					if (f->sensor == 1u) {
+						af_apply_eeprom_bounds(&af);
+					}
+					say("focus: s%u EEPROM loaded valid=%#x csum=%#x af=%u/%u(bounds=%u..%u init=%u) awb=%u/%u gm=%ux%u dcc=%ux%u(q=%u)",
+					    f->sensor, af.eep.valid_mask, af.eep.csum_mask, af.eep.af_inf, af.eep.af_macro,
 					    af.far_min, af.near_max, af.init_pos,
 					    af.eep.awb_rg, af.eep.awb_bg,
 					    af.eep.pd_gm_w, af.eep.pd_gm_h, af.eep.pd_dcc_w, af.eep.pd_dcc_h, af.eep.pd_dcc_q);
@@ -2221,15 +2417,20 @@ worker(void *context)
 				float fps_max = profile.fps_milli > 0u ? ((float)profile.fps_milli / 1000.0f) : 30.0f;
 				float fps_min = (profile.fps_milli >= 55000u) ? fps_max : 10.0f;
 				cam3ad_reset_resp_t rr;
-				stream_update_fe_lsc(&isp, lux, cct, &fe_lsc_probed_eeprom, &fe_lsc_from_eeprom,
-				    &fe_lsc_last_lux, &fe_lsc_last_cct, &fe_lsc);
+				if (f->sensor == 1u) {
+					stream_update_fe_lsc(&isp, lux, cct, &fe_lsc_probed_eeprom, &fe_lsc_from_eeprom,
+					    &fe_lsc_last_lux, &fe_lsc_last_cct, &fe_lsc);
+				}
 				if (cam3ad_client_reset(&cam3ad, f, &af.eep, af.eep_loaded,
 				    fps_min, fps_max, &rr)) {
-					say("cam3ad: session active (%ux%u fps=%.1f..%.1f awb=%u aec=%u pd=%u lsc=%s otp=%.4f/%.4f)",
-					    f->width, f->height, fps_min, fps_max,
+					say("cam3ad: s%u session active (%ux%u fps=%.1f..%.1f awb=%u aec=%u pd=%u lsc=%s otp=%.4f/%.4f)",
+					    f->sensor, f->width, f->height, fps_min, fps_max,
 					    rr.awb_ready, rr.aec_ready, rr.pdlib_ready,
 					    fe_lsc.valid ? (fe_lsc_from_eeprom ? "eeprom" : "tuning") : "off",
 					    rr.otp_rg, rr.otp_bg);
+				} else if (f->sensor != 1u) {
+					cam3ad_failed_sensor = f->sensor;
+					say("cam3ad: s%u tuning unavailable; using built-in C ISP", f->sensor);
 				}
 			}
 			if (cam3ad.session_ready) {
@@ -2246,23 +2447,32 @@ worker(void *context)
 						ae_pend = true;
 					}
 				}
-				stream_update_fe_lsc(&isp, lux, cct, &fe_lsc_probed_eeprom, &fe_lsc_from_eeprom,
-				    &fe_lsc_last_lux, &fe_lsc_last_cct, &fe_lsc);
+				if (f->sensor == 1u) {
+					stream_update_fe_lsc(&isp, lux, cct, &fe_lsc_probed_eeprom, &fe_lsc_from_eeprom,
+					    &fe_lsc_last_lux, &fe_lsc_last_cct, &fe_lsc);
+				}
 				uint32_t bhist_y[CAM3AD_BHIST_BINS];
-				if (fe_lsc.valid) {
+				if (f->sensor == 1u && fe_lsc.valid) {
 					cam3ad_extract_awbbg_bhist_lsc_raw10(raw, f->width, f->height, f->stride, f->bayer, f->black,
 					    &fe_lsc, bg_grid, NULL, bhist_y);
 				} else {
 					cam3ad_extract_awbbg_bhist_raw10(raw, f->width, f->height, f->stride, f->bayer, f->black,
 					    bg_grid, bhist_y);
 				}
-				uint32_t sflags = CAM3AD_F_RUN_AWB | CAM3AD_F_HAS_BHIST |
-				    (ae_pend ? 0u : CAM3AD_F_RUN_AEC);
+				uint32_t sflags = CAM3AD_F_HAS_BHIST |
+				    (awb_locked ? 0u : CAM3AD_F_RUN_AWB) |
+				    ((ae_pend || ae_locked) ? 0u : CAM3AD_F_RUN_AEC) |
+				    (isp.flash_on ? CAM3AD_F_FLASH_ON : 0u);
 				uint64_t cur_exp_ns = (uint64_t)f->exposure_lines * (uint64_t)f->line_ns;
 				cam3ad_step_3a_resp_t r3a;
-				if (cam3ad_client_step_3a_bhist(&cam3ad, f->sequence, cur_exp_ns, af.cur_gain,
+				if ((sflags & (CAM3AD_F_RUN_AWB | CAM3AD_F_RUN_AEC)) == 0u) {
+					used_stock_awb = true;
+					used_stock_aec = true;
+				} else if (cam3ad_client_step_3a_bhist(&cam3ad, f->sequence, cur_exp_ns, af.cur_gain,
 				    isp.bias, sflags, bg_grid, bhist_y, &r3a)) {
-					if (r3a.awb_valid) {
+					if (awb_locked) {
+						used_stock_awb = true;
+					} else if (r3a.awb_valid) {
 						isp.wb[0] = r3a.wb_r;
 						isp.wb[1] = 1.0f;
 						isp.wb[2] = r3a.wb_b;
@@ -2270,7 +2480,7 @@ worker(void *context)
 						cct = (float)r3a.cct;
 						used_stock_awb = true;
 					}
-					if (ae_pend) {
+					if (ae_pend || ae_locked) {
 						used_stock_aec = true;
 					} else if (r3a.aec_valid) {
 						lux = r3a.lux_index;
@@ -2304,8 +2514,8 @@ worker(void *context)
 					}
 					if (s->frames == 0 || s->frames == 5 || s->frames == 15 ||
 					    s->frames == 30 || s->frames == 60 || (s->frames % 300) == 0) {
-						say("cam3ad: f=%llu (%uus) aec=%u(Lux=%.1f ISO=%u ET=%.2fms G=%.2fx ADRC=%.2f st=%u) awb=%u(R=%.3f B=%.3f CCT=%uK st=%u) ccm=%u(%.2f,%.2f,%.2f)",
-						    (unsigned long long)f->sequence, r3a.proc_us,
+						say("cam3ad: s%u f=%llu (%uus) aec=%u(Lux=%.1f ISO=%u ET=%.2fms G=%.2fx ADRC=%.2f st=%u) awb=%u(R=%.3f B=%.3f CCT=%uK st=%u) ccm=%u(%.2f,%.2f,%.2f)",
+						    f->sensor, (unsigned long long)f->sequence, r3a.proc_us,
 						    r3a.aec_valid, r3a.lux_index, r3a.iso,
 						    (double)r3a.next_exp_ns * 1e-6, r3a.next_gain, r3a.adrc_gain, r3a.aec_settled,
 						    r3a.awb_valid, r3a.wb_r, r3a.wb_b, r3a.cct, r3a.awb_state,
@@ -2319,7 +2529,7 @@ worker(void *context)
 		}
 
 		if (run_3a) {
-			if (!used_stock_awb) {
+			if (!used_stock_awb && !awb_locked) {
 				isp_awb(&isp, &st);
 				cct = cct < 0 ? colour_temperature(&isp) : cct * 0.97f + colour_temperature(&isp) * 0.03f;
 			}
@@ -2364,7 +2574,7 @@ worker(void *context)
 			}
 		}
 		mark[1] = mach_absolute_time();
-		if (run_3a && !used_stock_aec && isp_ae(&isp, f, &st, &c)) {
+		if (run_3a && !used_stock_aec && !ae_locked && isp_ae(&isp, f, &st, &c)) {
 			(void)write(device, &c, sizeof(c));
 		}
 		mark[2] = mach_absolute_time();
@@ -2467,24 +2677,101 @@ worker(void *context)
 			pthread_mutex_unlock(&s->metadata_lock);
 		}
 		pthread_mutex_lock(&s->lock);
+		if (live_photo_on) {
+			uint32_t slot = s->live_ring_head % 90u;
+			s->live_ring[slot].pts_mach = f->time;
+			s->live_ring[slot].sequence = f->sequence;
+			s->live_ring[slot].width = f->width;
+			s->live_ring[slot].height = f->height;
+			s->live_ring_head = (slot + 1u) % 90u;
+			if (s->live_ring_count < 90u) {
+				s->live_ring_count++;
+			}
+		}
 		bool hold_still = false;
 		if (in_mfnr_burst) {
 			hold_still = true;
 		} else if (s->stills_wanted > 0 && !s->still_redeye_wanted && s->still_flash_wanted && s->torch >= 0) {
 			if (!s->flash_lit) {
-				uint32_t full = 1000;
-
-				if (write(s->torch, &full, sizeof(full)) == (ssize_t)sizeof(full)) {
+				bool used_legacy = false;
+				if (flash_strobe_fire(s->torch, REDWOOD_TORCH_STROBE_PREFLASH, 200u, 350u, &used_legacy)) {
 					s->flash_lit = true;
 					flash = (struct flash_meter){ 0 };
+					flash.state = FLASH_ST_PRE_WARMUP;
+					flash.legacy_torch = used_legacy;
+					flash.amb_key = st.key;
+					memcpy(flash.amb_wb, isp.wb, sizeof(flash.amb_wb));
+					flash.amb_digital = isp.digital;
+					flash.amb_lines = f->exposure_lines;
+					flash.amb_gain = f->gain;
+					flash.amb_vts = f->frame_lines;
 					hold_still = true;
-					say("still flash lit (1000/1000) for photograph warmup");
+					say("still flash PRE-FLASH lit (%s) amb_key=%.1f exp=%u gain=%#x",
+					    used_legacy ? "legacy-torch" : "200mA dual-LED strobe",
+					    flash.amb_key, flash.amb_lines, flash.amb_gain);
 				} else {
 					s->still_flash_wanted = false;
-					say("still flash write failed; delivering photograph without flash");
+					say("still flash strobe failed; delivering photograph without flash");
 				}
-			} else {
+			} else if (flash.legacy_torch) {
 				hold_still = flash_wait_for_exposure(&flash, &isp, f);
+			} else if (flash.state == FLASH_ST_PRE_WARMUP) {
+				if (++flash.frames <= 2u) {
+					hold_still = true;
+				} else {
+					flash_compute_main_params(flash.amb_key, st.key, 200.0f, 600.0f, f,
+					    f->exposure_lines, f->gain,
+					    &flash.target_lines, &flash.target_gain, &flash.target_vts,
+					    &flash.led_sens);
+					/* Program main-flash exposure and blend AWB toward 5000K PM8550 flash LED */
+					memset(&c, 0, sizeof(c));
+					c.command = REDWOOD_CAMERA_EXPOSURE;
+					c.a = flash.target_lines;
+					c.b = flash.target_gain;
+					c.c = flash.target_vts;
+					(void)write(device, &c, sizeof(c));
+					float w_blend = flash.led_sens * 0.55f;
+					isp.wb[0] = isp.wb[0] * (1.0f - w_blend) + 1.65f * w_blend;
+					isp.wb[1] = 1.0f;
+					isp.wb[2] = isp.wb[2] * (1.0f - w_blend) + 1.55f * w_blend;
+					isp.digital = 1.0f;
+					isp.flash_on = true;
+					isp.led_sensitivity = flash.led_sens;
+					/* Cool LED during sensor exposure pipeline settle before Main Flash */
+					(void)flash_strobe_off(s->torch);
+					flash.state = FLASH_ST_MAIN_WAIT;
+					flash.frames = 0u;
+					hold_still = true;
+					say("still flash PRE-FLASH metered: pre_key=%.1f amb=%.1f led_sens=%.2f -> main exp=%u gain=%#x",
+					    st.key, flash.amb_key, flash.led_sens, flash.target_lines, flash.target_gain);
+				}
+			} else if (flash.state == FLASH_ST_MAIN_WAIT) {
+				bool echoed = (f->exposure_lines == flash.target_lines && f->gain == flash.target_gain);
+				if (!echoed && ++flash.frames < ISP_AE_READBACK_FRAMES) {
+					hold_still = true;
+				} else {
+					bool unused_leg = false;
+					if (flash_strobe_fire(s->torch, REDWOOD_TORCH_STROBE_MAINFLASH, 600u, 300u, &unused_leg)) {
+						flash.state = FLASH_ST_MAIN_FIRE;
+						flash.frames = 0u;
+						hold_still = true;
+						say("still flash MAIN-FLASH fired (600mA dual-LED, 300ms hw-timer, echoed=%u)",
+						    echoed ? 1u : 0u);
+					} else {
+						/* Fallback: release still immediately if strobe fails */
+						flash.state = FLASH_ST_IDLE;
+						isp.flash_on = false;
+						s->flash_lit = false;
+						hold_still = false;
+					}
+				}
+			} else if (flash.state == FLASH_ST_MAIN_FIRE) {
+				/* Skip 1 transition frame so full rolling-shutter scan sees uniform 600 mA Main Flash */
+				if (++flash.frames < 2u) {
+					hold_still = true;
+				} else {
+					hold_still = false;
+				}
 			}
 		} else if (s->stills_wanted > 0) {
 			/*
@@ -2512,8 +2799,11 @@ worker(void *context)
 		bool want_mfnr_burst = !in_mfnr_burst && s->stills_wanted > 0 && !hold_still &&
 		    !s->still_redeye_wanted && !s->flash_lit &&
 		    f->sensor == 1u && f->width == 4096u && f->height == 3072u && f->stride == 5120u &&
-		    (f->bayer & 3u) == 0u && !isp.turned && isp.rotate_deg == 0 && isp.zoom <= 1.02f &&
+		    (f->bayer & 3u) == 0u && !isp.turned && isp.rotate_deg == 0 && isp.zoom <= 2.55f &&
 		    isp_spectra_mfnr_available();
+		if (want_mfnr_burst) {
+			burst_target = s->still_night_wanted ? 8u : 5u;
+		}
 		bool gave_still = false;
 		struct still_job *pending_stills[OUTPUTS];
 		unsigned pending_still_count = 0;
@@ -2640,15 +2930,31 @@ worker(void *context)
 		if (gave_still && s->stills_wanted > 0) {
 			s->stills_wanted--;
 			s->still_redeye_wanted = false;
+			if (live_photo_on && s->live_ring_count > 0u) {
+				say("live-photo: captured still with %u buffered timeline frames (window=%.2fs)",
+				    s->live_ring_count, (double)s->live_ring_count / 30.0);
+			}
 			if (s->stills_wanted == 0) {
 				if (s->flash_lit && s->torch >= 0) {
-					uint32_t dark = 0;
-
-					(void)write(s->torch, &dark, sizeof(dark));
-					say("still flash extinguished (0/1000) after photograph");
+					(void)flash_strobe_off(s->torch);
+					say("still flash extinguished after photograph (led_sens=%.2f)", flash.led_sens);
+					if (!flash.legacy_torch && flash.amb_lines >= 4u) {
+						memset(&c, 0, sizeof(c));
+						c.command = REDWOOD_CAMERA_EXPOSURE;
+						c.a = flash.amb_lines;
+						c.b = flash.amb_gain;
+						c.c = flash.amb_vts;
+						(void)write(device, &c, sizeof(c));
+						memcpy(isp.wb, flash.amb_wb, sizeof(isp.wb));
+						isp.digital = flash.amb_digital;
+					}
 				}
+				flash.state = FLASH_ST_IDLE;
+				isp.flash_on = false;
+				isp.led_sensitivity = 0.0f;
 				s->flash_lit = false;
 				s->still_flash_wanted = false;
+				s->still_night_wanted = false;
 			}
 		}
 		pthread_mutex_unlock(&s->lock);
@@ -2706,13 +3012,12 @@ worker(void *context)
 	camera_native_stop(device);
 	pthread_mutex_lock(&s->lock);
 	if (s->flash_lit && s->torch >= 0) {
-		uint32_t dark = 0;
-
-		(void)write(s->torch, &dark, sizeof(dark));
+		(void)flash_strobe_off(s->torch);
 	}
 	s->flash_lit = false;
 	s->still_flash_wanted = false;
 	s->still_redeye_wanted = false;
+	s->still_night_wanted = false;
 	pthread_mutex_unlock(&s->lock);
 	if (s->state == CAM_STREAM_ACTIVE) {
 		s->state = CAM_STREAM_FAULTED;
@@ -2790,13 +3095,12 @@ stream_stop(CMBaseObjectRef o)
 		}
 	}
 	if (s->flash_lit && s->torch >= 0) {
-		uint32_t dark = 0;
-
-		(void)write(s->torch, &dark, sizeof(dark));
+		(void)flash_strobe_off(s->torch);
 		s->flash_lit = false;
 	}
 	s->still_flash_wanted = false;
 	s->still_redeye_wanted = false;
+	s->still_night_wanted = false;
 	s->stills_wanted = 0;
 	s->still_wait_frames = 0;
 	pthread_mutex_unlock(&s->lock);
