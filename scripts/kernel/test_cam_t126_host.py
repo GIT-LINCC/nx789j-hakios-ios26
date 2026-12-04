@@ -1441,11 +1441,13 @@ def main():
         assert needle in inj_src, f"missing trial-134 invariant in inject_torch26.c: {needle}"
     print("  trial-134 source invariants PASS")
 
-    # 9. Step 45 (trial-136) Android-parity Rear Portrait + Mode 4 full-res Slo-Mo + 3DNR/Spatial NR invariants
+    # 9. Step 45 (trial-136) + Phase V1/V2 stock Mode 2/4/7/8 HFR + Rear Portrait + 3DNR/Spatial NR invariants
     for needle in (
-        "OV50E40-1080p60-M4",
+        "OV50E40-4K60-2PD",
+        "OV50E40-1080p60-2PD",
         "OV50E40-1080p120-M4",
-        "OV50E40-1080p240-M4",
+        "OV50E40-1080p240-M7",
+        "OV50E40-720p240-M8",
         "nx_spec_wide_1080p120_sub",
         "cam_hfr_sub",
         "sof_crossed",

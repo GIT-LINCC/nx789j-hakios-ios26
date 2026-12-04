@@ -294,6 +294,82 @@ iris_annexb_to_avcc_hvcc(const uint8_t *src, size_t src_len, uint32_t iris_codec
 	return out_off > 0;
 }
 
+/*
+ * Default bitrate ladder aligned with Apple Camera.app / SM8750 Iris VPU v3.5 across
+ * 30/60/120/240fps (720p, 1080p, 4K) for both HEVC and H.264 (pure helper, host-testable).
+ */
+static uint32_t
+iris_enc_default_bitrate(uint32_t w, uint32_t h, uint32_t fps, uint32_t codec)
+{
+	uint64_t pixels = (uint64_t)w * (uint64_t)h;
+	uint32_t base;
+	if (pixels >= 3840ULL * 2160ULL) {
+		base = (codec == IRIS_CODEC_HEVC) ? 32000000u : 45000000u;
+	} else if (pixels >= 1920ULL * 1080ULL) {
+		base = (codec == IRIS_CODEC_HEVC) ? 14000000u : 20000000u;
+	} else {
+		base = (codec == IRIS_CODEC_HEVC) ? 6000000u : 9000000u;
+	}
+	if (fps >= 180u) {
+		/* 240fps Slo-Mo: 1080p240 -> 49M HEVC / 70M H.264; 720p240 -> 21M HEVC / 31.5M H.264 */
+		base = (uint32_t)(((uint64_t)base * 7u) / 2u);
+	} else if (fps >= 100u) {
+		/* 120fps Slo-Mo: 1080p120 -> 30.8M HEVC / 44M H.264; 4K120 -> 70.4M HEVC / 99M H.264 */
+		base = (uint32_t)(((uint64_t)base * 11u) / 5u);
+	} else if (fps >= 50u) {
+		/* 60fps Video: 4K60 -> 48M HEVC / 67.5M H.264; 1080p60 -> 21M HEVC / 30M H.264 */
+		base = (uint32_t)(((uint64_t)base * 3u) / 2u);
+	}
+	if (base < 200000u) {
+		base = 200000u;
+	}
+	if (base > 120000000u) {
+		base = 120000000u;
+	}
+	return base;
+}
+
+/* Convert CoreMedia/VT DataRateLimits pair (bytes, duration_sec) into clamped bps (0 if invalid). */
+static uint32_t
+iris_enc_compute_data_rate_bps(double bytes, double duration_sec)
+{
+	if (!(bytes > 0.0 && bytes < 1e15) || !(duration_sec > 0.0 && duration_sec < 1e9)) {
+		return 0u;
+	}
+	double bps = (bytes * 8.0) / duration_sec;
+	if (!(bps > 0.0 && bps < 1e18)) {
+		return 0u;
+	}
+	if (bps < 200000.0) {
+		bps = 200000.0;
+	}
+	if (bps > 120000000.0) {
+		bps = 120000000.0;
+	}
+	return (uint32_t)(bps + 0.5);
+}
+
+/* Compute GOP length in frames from explicit MaxKeyFrameInterval, duration, and target FPS. */
+static uint32_t
+iris_enc_compute_gop_frames(uint32_t explicit_gop, double gop_duration_sec, uint32_t fps)
+{
+	uint32_t f = fps < 1u ? 30u : (fps > 240u ? 240u : fps);
+	uint32_t gop = explicit_gop;
+	if (gop == 0u && gop_duration_sec > 0.0) {
+		double g = gop_duration_sec * (double)f;
+		if (g < 1.0) g = 1.0;
+		if (g > 600.0) g = 600.0;
+		gop = (uint32_t)(g + 0.5);
+	}
+	if (gop == 0u) {
+		gop = f; /* 1-second IDR cadence across 30/60/120/240fps */
+	}
+	if (gop > 600u) {
+		gop = 600u;
+	}
+	return gop;
+}
+
 #ifndef IRIS_VT_HOST_TEST
 
 /*
@@ -510,29 +586,6 @@ iris_enc_close_hw_locked(struct iris_vt_encoder *enc)
 	enc->hw_opened = false;
 }
 
-static uint32_t
-iris_enc_default_bitrate(uint32_t w, uint32_t h, uint32_t fps, uint32_t codec)
-{
-	uint64_t pixels = (uint64_t)w * (uint64_t)h;
-	uint32_t base;
-	if (pixels >= 3840ULL * 2160ULL) {
-		base = (codec == IRIS_CODEC_HEVC) ? 32000000u : 45000000u;
-	} else if (pixels >= 1920ULL * 1080ULL) {
-		base = (codec == IRIS_CODEC_HEVC) ? 14000000u : 20000000u;
-	} else {
-		base = (codec == IRIS_CODEC_HEVC) ? 6000000u : 9000000u;
-	}
-	if (fps >= 100u) {
-		base = (uint32_t)((uint64_t)base * 2u);
-	} else if (fps >= 50u) {
-		base = (uint32_t)((uint64_t)base * 3u / 2u);
-	}
-	if (base > 100000000u) {
-		base = 100000000u;
-	}
-	return base;
-}
-
 static OSStatus
 iris_enc_ensure_hw_open_locked(struct iris_vt_encoder *enc)
 {
@@ -574,16 +627,7 @@ iris_enc_ensure_hw_open_locked(struct iris_vt_encoder *enc)
 	if (bitrate < 200000u) bitrate = 200000u;
 	if (bitrate > 120000000u) bitrate = 120000000u;
 
-	uint32_t gop = enc->gop_frames;
-	if (gop == 0 && enc->gop_duration_sec > 0.0) {
-		double g = enc->gop_duration_sec * (double)fps;
-		if (g < 1.0) g = 1.0;
-		if (g > 600.0) g = 600.0;
-		gop = (uint32_t)(g + 0.5);
-	}
-	if (gop == 0) {
-		gop = fps; /* 1-second IDR cadence for fast seeking & scrub */
-	}
+	uint32_t gop = iris_enc_compute_gop_frames(enc->gop_frames, enc->gop_duration_sec, fps);
 
 	struct iris_session_params sp;
 	memset(&sp, 0, sizeof(sp));
@@ -876,7 +920,11 @@ iris_vt_enc_apply_property_locked(struct iris_vt_encoder *enc, CFStringRef key, 
 		if (iris_cf_number_to_double(val, &br) && br > 0) {
 			if (br < 200000.0) br = 200000.0;
 			if (br > 120000000.0) br = 120000000.0;
-			enc->bitrate_bps = (uint32_t)br;
+			uint32_t next_br = (uint32_t)br;
+			if (enc->hw_opened && enc->frames_in == 0 && next_br != enc->bitrate_bps) {
+				iris_enc_close_hw_locked(enc);
+			}
+			enc->bitrate_bps = next_br;
 		}
 		return noErr;
 	}
@@ -885,20 +933,31 @@ iris_vt_enc_apply_property_locked(struct iris_vt_encoder *enc, CFStringRef key, 
 		if (iris_cf_number_to_double(val, &fps) && fps > 0) {
 			if (fps < 1.0) fps = 1.0;
 			if (fps > 240.0) fps = 240.0;
-			enc->fps = (uint32_t)(fps + 0.5);
+			uint32_t next_fps = (uint32_t)(fps + 0.5);
+			if (enc->hw_opened && enc->frames_in == 0 && next_fps != enc->fps) {
+				iris_enc_close_hw_locked(enc);
+			}
+			enc->fps = next_fps;
 		}
 		return noErr;
 	}
 	if (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameInterval)) {
 		double gop = 0;
 		if (iris_cf_number_to_double(val, &gop) && gop >= 0) {
-			enc->gop_frames = gop > 600.0 ? 600u : (uint32_t)(gop + 0.5);
+			uint32_t next_gop = gop > 600.0 ? 600u : (uint32_t)(gop + 0.5);
+			if (enc->hw_opened && enc->frames_in == 0 && next_gop != enc->gop_frames) {
+				iris_enc_close_hw_locked(enc);
+			}
+			enc->gop_frames = next_gop;
 		}
 		return noErr;
 	}
 	if (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration)) {
 		double sec = 0;
 		if (iris_cf_number_to_double(val, &sec) && sec >= 0) {
+			if (enc->hw_opened && enc->frames_in == 0 && sec != enc->gop_duration_sec) {
+				iris_enc_close_hw_locked(enc);
+			}
 			enc->gop_duration_sec = sec;
 		}
 		return noErr;
@@ -955,8 +1014,27 @@ iris_vt_enc_apply_property_locked(struct iris_vt_encoder *enc, CFStringRef key, 
 		}
 		return noErr;
 	}
-	if (CFEqual(key, kVTCompressionPropertyKey_DataRateLimits) ||
-	    CFEqual(key, kVTCompressionPropertyKey_AllowTemporalCompression) ||
+	if (CFEqual(key, kVTCompressionPropertyKey_DataRateLimits)) {
+		/* CFArray of pairs [bytes, duration_sec]: derive target bitrate when AverageBitRate is unset */
+		if (val != NULL && CFGetTypeID(val) == CFArrayGetTypeID()) {
+			CFArrayRef arr = (CFArrayRef)val;
+			if (CFArrayGetCount(arr) >= 2) {
+				double lim_bytes = 0.0, lim_sec = 0.0;
+				if (iris_cf_number_to_double(CFArrayGetValueAtIndex(arr, 0), &lim_bytes) &&
+				    iris_cf_number_to_double(CFArrayGetValueAtIndex(arr, 1), &lim_sec)) {
+					uint32_t lim_bps = iris_enc_compute_data_rate_bps(lim_bytes, lim_sec);
+					if (lim_bps > 0u && enc->bitrate_bps == 0u) {
+						if (enc->hw_opened && enc->frames_in == 0) {
+							iris_enc_close_hw_locked(enc);
+						}
+						enc->bitrate_bps = lim_bps;
+					}
+				}
+			}
+		}
+		return noErr;
+	}
+	if (CFEqual(key, kVTCompressionPropertyKey_AllowTemporalCompression) ||
 	    CFEqual(key, kVTCompressionPropertyKey_Quality) ||
 	    CFEqual(key, kVTCompressionPropertyKey_CleanAperture) ||
 	    CFEqual(key, kVTCompressionPropertyKey_PixelAspectRatio) ||
@@ -1229,8 +1307,12 @@ iris_vt_enc_encode_frame(CFTypeRef encoder, VTEncodeFrameRef frame_ref,
 		status = paramErr;
 		goto failed_emit;
 	}
+	uint32_t want_full_range = (pf == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) ? 1u : 0u;
+	if (enc->hw_opened && enc->frames_in == 0 && enc->color_full_range != want_full_range) {
+		iris_enc_close_hw_locked(enc);
+	}
 	if (!enc->hw_opened) {
-		enc->color_full_range = (pf == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) ? 1u : 0u;
+		enc->color_full_range = want_full_range;
 		status = iris_enc_ensure_hw_open_locked(enc);
 		if (status != noErr) {
 			goto failed_emit;

@@ -480,17 +480,23 @@ main(int argc, char **argv)
 			close(fd);
 			return 1;
 		}
-		failures += run_ioctl_case(fd, "HEVC-1080p60", IRIS_CODEC_HEVC, 1920, 1080, 60, 18000000, 30);
-		failures += run_ioctl_case(fd, "HEVC-4K60",    IRIS_CODEC_HEVC, 3840, 2160, 60, 40000000, 20);
-		failures += run_ioctl_case(fd, "H264-1080p60", IRIS_CODEC_H264, 1920, 1080, 60, 20000000, 20);
+		failures += run_ioctl_case(fd, "HEVC-1080p60",  IRIS_CODEC_HEVC, 1920, 1080, 60,  18000000, 30);
+		failures += run_ioctl_case(fd, "HEVC-4K60",     IRIS_CODEC_HEVC, 3840, 2160, 60,  48000000, 20);
+		failures += run_ioctl_case(fd, "HEVC-1080p120", IRIS_CODEC_HEVC, 1920, 1080, 120, 32000000, 30);
+		failures += run_ioctl_case(fd, "HEVC-1080p240", IRIS_CODEC_HEVC, 1920, 1080, 240, 50000000, 30);
+		failures += run_ioctl_case(fd, "H264-1080p60",  IRIS_CODEC_H264, 1920, 1080, 60,  20000000, 20);
+		failures += run_ioctl_case(fd, "H264-4K60",     IRIS_CODEC_H264, 3840, 2160, 60,  65000000, 15);
+		failures += run_ioctl_case(fd, "H264-1080p240", IRIS_CODEC_H264, 1920, 1080, 240, 70000000, 24);
 		close(fd);
 	}
 
 	if (do_vt) {
 		nx789j_register_iris_video_encoders();
-		failures += run_vt_case("HEVC-1080p60", kCMVideoCodecType_HEVC, 1920, 1080, 60, 18000000, 30);
-		failures += run_vt_case("HEVC-4K60",    kCMVideoCodecType_HEVC, 3840, 2160, 60, 40000000, 15);
-		failures += run_vt_case("H264-1080p60", kCMVideoCodecType_H264, 1920, 1080, 60, 20000000, 20);
+		failures += run_vt_case("HEVC-1080p60",  kCMVideoCodecType_HEVC, 1920, 1080, 60,  18000000, 30);
+		failures += run_vt_case("HEVC-4K60",     kCMVideoCodecType_HEVC, 3840, 2160, 60,  48000000, 15);
+		failures += run_vt_case("HEVC-1080p240", kCMVideoCodecType_HEVC, 1920, 1080, 240, 50000000, 24);
+		failures += run_vt_case("H264-1080p60",  kCMVideoCodecType_H264, 1920, 1080, 60,  20000000, 20);
+		failures += run_vt_case("H264-4K60",     kCMVideoCodecType_H264, 3840, 2160, 60,  65000000, 12);
 	}
 
 	if (do_gpu) {

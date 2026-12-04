@@ -462,7 +462,8 @@ struct stream {
 	unsigned        stills_wanted;
 	unsigned        still_wait_frames;
 	int             format_index;
-	double          min_fps, max_fps;
+	double          min_fps, max_fps, max_allowed_fps;
+	bool            video_recording;
 	float           zoom;
 	uint32_t        exposure_bias, said_bias;
 	int64_t         device_orientation;
@@ -486,6 +487,7 @@ struct stream {
 	volatile int    state;
 	bool            worker_started;
 	int             torch;
+	float           torch_level;
 	int             flash_mode;     /* 0 ForceFlashOff, 1 ForceFlashOn, 2 Auto */
 	bool            still_flash_wanted;
 	bool            still_redeye_wanted;
@@ -554,6 +556,16 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 		value = number_f(s->min_fps);
 	} else if (key_is(key, "MaximumFrameRate")) {
 		value = number_f(s->max_fps);
+	} else if (key_is(key, "MaximumAllowedFrameRate")) {
+		pthread_mutex_lock(&s->lock);
+		double maf = s->max_allowed_fps > 0.0 ? s->max_allowed_fps : s->max_fps;
+		pthread_mutex_unlock(&s->lock);
+		value = number_f(maf);
+	} else if (key_is(key, "VideoRecordingInProgress")) {
+		pthread_mutex_lock(&s->lock);
+		bool rec = s->video_recording;
+		pthread_mutex_unlock(&s->lock);
+		value = CFRetain(rec ? kCFBooleanTrue : kCFBooleanFalse);
 	} else if (key_is(key, "Clock")) {
 		value = CFRetain(CMClockGetHostTimeClock());
 	} else if (key_is(key, "TorchLevel")) {
@@ -581,7 +593,9 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 				    (CFMutableDictionaryRef)new_dict();
 
 				if (!CFDictionaryContainsKey(oc, CFSTR("BufferPoolBytesPerRowAlignmentRequirement"))) {
-					put(oc, "BufferPoolBytesPerRowAlignmentRequirement", number_i(64));
+					/* 128-byte row alignment satisfies CoreVideo/Metal AND enables single-copyin
+					 * contiguous NV12 DMA into Qualcomm Iris VPU v3.5 (eliminates row-by-row copyin). */
+					put(oc, "BufferPoolBytesPerRowAlignmentRequirement", number_i(128));
 				}
 				if (!CFDictionaryContainsKey(oc, CFSTR("BufferPoolPlaneAlignmentRequirement"))) {
 					put(oc, "BufferPoolPlaneAlignmentRequirement", number_i(64));
@@ -785,25 +799,51 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		s->zoom = (float)zoom;
 		return 0;
 	}
-	if (key_is(key, "MinimumFrameRate") || key_is(key, "MaximumFrameRate")) {
+	if (key_is(key, "MinimumFrameRate") || key_is(key, "MaximumFrameRate") ||
+	    key_is(key, "MaximumAllowedFrameRate")) {
 		double fps = 0;
 		bool is_min = key_is(key, "MinimumFrameRate");
+		bool is_allowed = key_is(key, "MaximumAllowedFrameRate");
 
 		if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
 			CFNumberGetValue(value, kCFNumberDoubleType, &fps);
 		}
 		pthread_mutex_lock(&s->lock);
-		double prev = is_min ? s->min_fps : s->max_fps;
+		double prev = is_min ? s->min_fps : (is_allowed ? s->max_allowed_fps : s->max_fps);
 		if (is_min) {
 			s->min_fps = fps;
+		} else if (is_allowed) {
+			s->max_allowed_fps = fps;
 		} else {
 			s->max_fps = fps;
 		}
 		pthread_mutex_unlock(&s->lock);
 		if (!is_min && fabs(fps - prev) >= 1.0) {
-			say("stream: MaximumFrameRate %.1f -> %.1f", prev, fps);
+			say("stream: %s %.1f -> %.1f",
+			    is_allowed ? "MaximumAllowedFrameRate" : "MaximumFrameRate", prev, fps);
 		}
 		say_once("stream: set", key, value);
+		return 0;
+	}
+	if (key_is(key, "VideoRecordingInProgress")) {
+		bool rec = false;
+		if (value != NULL) {
+			if (CFGetTypeID(value) == CFBooleanGetTypeID()) {
+				rec = CFBooleanGetValue((CFBooleanRef)value);
+			} else if (CFGetTypeID(value) == CFNumberGetTypeID()) {
+				int iv = 0;
+				if (CFNumberGetValue(value, kCFNumberIntType, &iv)) {
+					rec = iv != 0;
+				}
+			}
+		}
+		pthread_mutex_lock(&s->lock);
+		bool prev = s->video_recording;
+		s->video_recording = rec;
+		pthread_mutex_unlock(&s->lock);
+		if (rec != prev) {
+			say("stream: VideoRecordingInProgress %d -> %d", prev ? 1 : 0, rec ? 1 : 0);
+		}
 		return 0;
 	}
 	if (key_is(key, "VideoOutputConfigurations") || key_is(key, "VideoOutputsEnabled") || key_is(key, "VideoOutputHandlers")) {
@@ -1031,6 +1071,9 @@ torch_set(struct stream *s, CFTypeRef value)
 		say("the flashlight write failed at %u of 1000", thousandths);
 		return ERR_NOT_AVAILABLE;
 	}
+	pthread_mutex_lock(&s->lock);
+	s->torch_level = (float)level;
+	pthread_mutex_unlock(&s->lock);
 	say("the flashlight requested at %u of 1000", thousandths);
 	return 0;
 }

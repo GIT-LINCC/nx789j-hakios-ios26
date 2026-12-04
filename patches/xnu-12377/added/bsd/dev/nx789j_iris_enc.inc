@@ -172,6 +172,7 @@ static uint32_t
 iris_enc_auto_level(uint32_t codec_type, uint32_t w, uint32_t h, uint32_t fps)
 {
 	uint64_t pixels = (uint64_t)w * (uint64_t)h;
+	uint64_t px_rate = pixels * (uint64_t)(fps > 0u ? fps : 30u);
 
 	if (codec_type == IRIS_CODEC_HEVC) {
 		/* V4L2/HFI HEVC level enum: 6=4.1, 7=5.0, 8=5.1, 9=5.2 */
@@ -179,18 +180,23 @@ iris_enc_auto_level(uint32_t codec_type, uint32_t w, uint32_t h, uint32_t fps)
 			return 6u; /* 4.1 */
 		}
 		if (pixels <= 4096ULL * 2176ULL && fps <= 60u) {
-			return 8u; /* 5.1 */
+			return 8u; /* 5.1 (1080p60 / 4K30 / 4K60) */
 		}
-		return 9u; /* 5.2 (4K120 / 1080p120+) */
+		return 9u; /* 5.2 (4K120 / 1080p120 / 1080p240) */
 	}
-	/* V4L2/HFI H.264 level enum: 12=4.1, 13=4.2, 14=5.0, 15=5.1, 16=5.2 */
+	/* V4L2/HFI H.264 level enum: 12=4.1, 13=4.2, 14=5.0, 15=5.1, 16=5.2.
+	 * H.264 Level 5.1 caps macroblock rate at 983,040 MB/s (~251.6M px/s);
+	 * 4K60 (497.7M px/s) and 1080p120/240 (248.8M..497.7M px/s) require Level 5.2 (16u). */
 	if (pixels <= 1920ULL * 1088ULL && fps <= 30u) {
 		return 12u; /* 4.1 */
 	}
 	if (pixels <= 1920ULL * 1088ULL && fps <= 60u) {
 		return 13u; /* 4.2 */
 	}
-	return 15u; /* 5.1 */
+	if (px_rate > 251658240ULL || (pixels >= 1280ULL * 720ULL && fps > 60u)) {
+		return 16u; /* 5.2 (4K60 / 1080p120 / 1080p240 / 720p240) */
+	}
+	return 15u; /* 5.1 (4K30) */
 }
 
 static bool

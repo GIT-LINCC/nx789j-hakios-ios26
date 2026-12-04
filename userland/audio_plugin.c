@@ -223,6 +223,14 @@ struct device {
 
 #define CODEC_INPUT_CHANNELS    4       /* matches AID8021 4-mic VAD graphs under ProductIDOverride=9 */
 #define CODEC_READ_CHUNK        1024    /* stack-bounded mono chunk (2 KiB) per non-blocking read() */
+/*
+ * Accurate /dev/redwood-mic input pipeline latency for Camera.app A/V PTS synchronization:
+ * hakios_dada_audio.c holds MRING_KEEP (1920 frames = 40 ms) plus one 10 ms ADSP capture period
+ * (480 frames), so reporting 2400 frames (50 ms) latency + 480 frames (10 ms) safety offset lets
+ * CoreAudio/AVAssetWriter align microphone PCM precisely with CSID video frame PTS.
+ */
+#define CODEC_INPUT_LATENCY     2400    /* 50 ms @ 48 kHz (MRING_KEEP 1920 + DSP period 480) */
+#define CODEC_INPUT_SAFETY      480     /* 10 ms @ 48 kHz (one DSP DMA period) */
 
 static struct device devices[] = {
 	{ .object = OBJECT_SPEAKER, .uid = CFSTR("Speaker"), .output = OBJECT_SPEAKER_OUTPUT, .input = OBJECT_SPEAKER_INPUT,
@@ -617,10 +625,14 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 			WORD(d->object);
 			break;
 		case kAudioDevicePropertyClockDomain:
-		case kAudioDevicePropertyLatency:
-		case kAudioDevicePropertySafetyOffset:
 		case kAudioDevicePropertyIsHidden:
 			WORD(0);
+			break;
+		case kAudioDevicePropertyLatency:
+			WORD((d->object == OBJECT_CODEC && scope != kAudioObjectPropertyScopeOutput) ? CODEC_INPUT_LATENCY : 0);
+			break;
+		case kAudioDevicePropertySafetyOffset:
+			WORD((d->object == OBJECT_CODEC && scope != kAudioObjectPropertyScopeOutput) ? CODEC_INPUT_SAFETY : 0);
 			break;
 		case kAudioDevicePropertyDeviceIsAlive:
 			WORD(1);
@@ -696,7 +708,7 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 			WORD(1);
 			break;
 		case kAudioStreamPropertyLatency:
-			WORD(0);
+			WORD(object == OBJECT_CODEC_INPUT ? CODEC_INPUT_LATENCY : 0);
 			break;
 		case kAudioStreamPropertyVirtualFormat:
 		case kAudioStreamPropertyPhysicalFormat:

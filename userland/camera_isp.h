@@ -74,6 +74,7 @@ struct isp {
 	float           digital;        /* more gain, for what AE cannot reach with the sensor's */
 	float           bias;           /* AE's target times this: the exposure bias asked for (2^EV) */
 	float           zoom;           /* the picture is the middle 1/zoom of the sensor each way (1: the whole of it) */
+	float           eis_dx, eis_dy; /* optional video EIS crop shift in 2x2 Bayer cells (clamped safely inside margin) */
 	bool            turned;         /* the picture turned half round (a sensor mounted the other way up) */
 	int             rotate_deg;     /* quarter-turn clockwise rotation in degrees (0, 90, 180, 270) */
 	float           ccm[3][3];      /* the colour matrix, camera RGB (white balanced) to linear sRGB; rows sum to 1 */
@@ -183,6 +184,38 @@ void isp_denoise_preview_slice(const struct isp_tnr *t, const struct isp *isp, c
     uint32_t first_row, uint32_t end_row, bool video_range);
 void isp_enhance_preview_nv12(struct isp_tnr *t, const struct isp *isp, const struct redwood_camera_frame *f,
     uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, bool video_range);
+/*
+ * Lightweight software video EIS (paired with DW9784 hardware Movie OIS):
+ * estimates frame-to-frame global translation from 64x48 RAW10 green 1D projections (<0.2 ms),
+ * applies high-pass damped filtering to reject handheld jitter while tracking deliberate pans,
+ * and outputs bounded 2x2-cell crop offsets safely within the sensor overscan margin.
+ */
+#define ISP_EIS_W       64u
+#define ISP_EIS_H       48u
+struct isp_eis {
+	float           prev_x[ISP_EIS_W];
+	float           prev_y[ISP_EIS_H];
+	float           filt_x, filt_y;  /* high-pass stabilized offset in 2x2 Bayer cells */
+	uint32_t        width, height;
+	uint32_t        sensor;
+	float           prev_zoom;
+	bool            valid;
+};
+
+void isp_eis_reset(struct isp_eis *e);
+bool isp_eis_update(struct isp_eis *e, const struct redwood_camera_frame *f, const uint8_t *raw,
+    float zoom, float max_shift_x, float max_shift_y, float *out_dx, float *out_dy);
+
+/*
+ * Fast multi-threaded NEON NV12 -> NV12 downscaler for dual-output video recording
+ * (e.g. PrimaryScaler 4K/1080p -> SecondaryScaler 1080p/720p preview without re-running RAW10
+ * demosaic, 3DNR, or spatial denoise). Rows [first_row, end_row) are rounded to even pairs.
+ */
+void isp_downscale_nv12_slice(const uint8_t *src_y, size_t src_y_stride,
+    const uint8_t *src_uv, size_t src_uv_stride, uint32_t src_w, uint32_t src_h,
+    uint8_t *dst_y, size_t dst_y_stride, uint8_t *dst_uv, size_t dst_uv_stride,
+    uint32_t dst_w, uint32_t dst_h, uint32_t first_row, uint32_t end_row);
+
 void isp_render_full_nv12(const struct isp *isp, const struct redwood_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
     uint8_t *uv, size_t uv_stride, uint32_t first_row, uint32_t end_row, bool video_range);
 /*
