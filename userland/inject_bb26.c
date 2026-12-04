@@ -66,19 +66,27 @@
 #endif
 
 #define RW_BB26_CAP_PROLOGUE_INSNS 7u
-#define RW_BB26_CAP_MAX_DATA_SPAN 0x10000u /* guard & flag live in same __DATA_DIRTY segment */
+#define RW_BB26_CAP_FRAMED_INSNS   13u
+#define RW_BB26_CAP_MAX_DATA_SPAN  0x10000u /* guard & flag live in same __DATA_DIRTY segment */
 
 typedef struct {
 	bool fake_boot;
 	bool ap_media_stack;
 	bool block_resets;
 	bool disable_panic_on_reset;
+	bool no_esim;
 } rw_bb26_policy_t;
 
 typedef struct {
 	uint64_t guard_addr;
 	uint64_t flag_addr;
 } rw_bb26_cap_cache_t;
+
+typedef struct {
+	uint64_t guard_addr;
+	uint64_t value_addr;
+	uint8_t  value_width; /* 4 (ldr w0) or 8 (ldr x0) */
+} rw_bb26_cap_scalar_cache_t;
 
 /* -------------------------------------------------------------------------
  * Pure-C helpers (shared between arm64e iOS dylib and host ASan+UBSan tests)
@@ -171,7 +179,8 @@ rw_bb26_parse_env_bool(const char *env_val, bool *out_val)
 
 static void
 rw_bb26_resolve_policy(const char *bootargs, const char *env_fake_boot, const char *env_ap_media,
-    const char *env_block_resets, const char *env_panic_on_reset, rw_bb26_policy_t *out)
+    const char *env_block_resets, const char *env_panic_on_reset, const char *env_no_esim,
+    rw_bb26_policy_t *out)
 {
 	bool v = false;
 
@@ -182,6 +191,7 @@ rw_bb26_resolve_policy(const char *bootargs, const char *env_fake_boot, const ch
 	out->ap_media_stack = true;
 	out->block_resets = false;
 	out->disable_panic_on_reset = true;
+	out->no_esim = true;
 
 	if (rw_bb26_parse_bootarg_bool(bootargs, "bb_fake_boot", &v)) {
 		out->fake_boot = v;
@@ -195,6 +205,9 @@ rw_bb26_resolve_policy(const char *bootargs, const char *env_fake_boot, const ch
 	if (rw_bb26_parse_bootarg_bool(bootargs, "bb_panic_on_reset", &v)) {
 		out->disable_panic_on_reset = !v;
 	}
+	if (rw_bb26_parse_bootarg_bool(bootargs, "bb_no_esim", &v)) {
+		out->no_esim = v;
+	}
 
 	if (rw_bb26_parse_env_bool(env_fake_boot, &v)) {
 		out->fake_boot = v;
@@ -207,6 +220,9 @@ rw_bb26_resolve_policy(const char *bootargs, const char *env_fake_boot, const ch
 	}
 	if (rw_bb26_parse_env_bool(env_panic_on_reset, &v)) {
 		out->disable_panic_on_reset = !v;
+	}
+	if (rw_bb26_parse_env_bool(env_no_esim, &v)) {
+		out->no_esim = v;
 	}
 }
 
@@ -327,6 +343,111 @@ rw_bb26_apply_cap_override_raw(volatile uint8_t *guard_ptr, volatile uint8_t *fl
 		return false;
 	}
 	__atomic_store_n(flag_ptr, desired ? (uint8_t)1u : (uint8_t)0u, __ATOMIC_RELEASE);
+	return true;
+}
+
+/*
+ * Strictly decode the 23G90 libTelephonyCapabilities framed cached-scalar prologue:
+ *   [0]  pacibsp                      (0xd503237f)
+ *   [1]  stp    x20, x19, [sp, #-32]! (0xa9be4ff4)
+ *   [2]  stp    x29, x30, [sp, #16]   (0xa9017bfd)
+ *   [3]  add    x29, sp, #16          (0x910043fd)
+ *   [4]  adrp   x8, <guard_page>
+ *   [5]  add    x8, x8, #<guard_off>
+ *   [6]  ldaprb w8, [x8]              (0x38bfc108)
+ *   [7]  tbz    w8, #0, <init_label>  (forward branch)
+ *   [8]  adrp   x8, <val_page>
+ *   [9]  ldr    w0, [x8, #imm12*4]    (width=4) OR ldr x0, [x8, #imm12*8] (width=8)
+ *   [10] ldp    x29, x30, [sp, #16]   (0xa9417bfd)
+ *   [11] ldp    x20, x19, [sp], #32   (0xa8c24ff4)
+ *   [12] retab                        (0xd65f0fff)
+ */
+static bool
+rw_bb26_decode_cap_framed_scalar_cache(uint64_t fn_pc, const uint32_t insns[RW_BB26_CAP_FRAMED_INSNS],
+    rw_bb26_cap_scalar_cache_t *out)
+{
+	uint64_t guard_page = 0;
+	uint64_t val_page = 0;
+	uint64_t guard_addr;
+	uint64_t val_addr;
+	uint64_t span;
+	uint32_t val_off;
+	uint8_t width;
+
+	if (fn_pc == 0u || (fn_pc & 3u) != 0u || insns == NULL || out == NULL) {
+		return false;
+	}
+	if (insns[0] != 0xD503237Fu || insns[1] != 0xA9BE4FF4u ||
+	    insns[2] != 0xA9017BFDu || insns[3] != 0x910043FDu) {
+		return false;
+	}
+	if (!rw_bb26_decode_adrp_x8(fn_pc + 16u, insns[4], &guard_page)) {
+		return false;
+	}
+	if ((insns[5] & 0xFFC003FFu) != 0x91000108u) {
+		return false;
+	}
+	uint32_t guard_off = (insns[5] >> 10) & 0xFFFu;
+	if (insns[6] != 0x38BFC108u) {
+		return false;
+	}
+	if ((insns[7] & 0xFFF8001Fu) != 0x36000008u) {
+		return false;
+	}
+	uint32_t tbz_imm14 = (insns[7] >> 5) & 0x3FFFu;
+	if (tbz_imm14 == 0u || (tbz_imm14 & 0x2000u) != 0u) {
+		return false;
+	}
+	if (!rw_bb26_decode_adrp_x8(fn_pc + 32u, insns[8], &val_page)) {
+		return false;
+	}
+	if ((insns[9] & 0xFFC003FFu) == 0xB9400100u) {
+		val_off = ((insns[9] >> 10) & 0xFFFu) * 4u;
+		width = 4u;
+	} else if ((insns[9] & 0xFFC003FFu) == 0xF9400100u) {
+		val_off = ((insns[9] >> 10) & 0xFFFu) * 8u;
+		width = 8u;
+	} else {
+		return false;
+	}
+	if (insns[10] != 0xA9417BFDu || insns[11] != 0xA8C24FF4u || insns[12] != 0xD65F0FFFu) {
+		return false;
+	}
+
+	guard_addr = guard_page + guard_off;
+	val_addr = val_page + val_off;
+	if (guard_addr == 0u || val_addr == 0u || guard_addr == val_addr) {
+		return false;
+	}
+	if ((val_addr & (uint64_t)(width - 1u)) != 0u) {
+		return false;
+	}
+	span = guard_addr > val_addr ? (guard_addr - val_addr) : (val_addr - guard_addr);
+	if (span > RW_BB26_CAP_MAX_DATA_SPAN) {
+		return false;
+	}
+
+	out->guard_addr = guard_addr;
+	out->value_addr = val_addr;
+	out->value_width = width;
+	return true;
+}
+
+static bool
+rw_bb26_apply_cap_override_scalar(volatile uint8_t *guard_ptr, volatile void *val_ptr,
+    uint8_t width, uint64_t desired)
+{
+	if (guard_ptr == NULL || val_ptr == NULL || (width != 4u && width != 8u)) {
+		return false;
+	}
+	if ((__atomic_load_n(guard_ptr, __ATOMIC_ACQUIRE) & 1u) == 0u) {
+		return false;
+	}
+	if (width == 4u) {
+		__atomic_store_n((volatile uint32_t *)val_ptr, (uint32_t)desired, __ATOMIC_RELEASE);
+	} else {
+		__atomic_store_n((volatile uint64_t *)val_ptr, desired, __ATOMIC_RELEASE);
+	}
 	return true;
 }
 
@@ -831,6 +952,58 @@ rw_bb26_override_capability_bool(const char *dlsym_name, const char *label, uint
 }
 
 static void
+rw_bb26_override_capability_scalar(const char *dlsym_name, const char *label, uint8_t expected_width, uint64_t desired)
+{
+	void *sym = dlsym(RTLD_DEFAULT, dlsym_name);
+	if (sym == NULL) {
+		bb_log("hakios-bb: %s not loaded in this process (skipped)\n", label);
+		return;
+	}
+
+	uintptr_t fn_pc = (uintptr_t)ptrauth_strip(sym, ptrauth_key_function_pointer);
+	uint32_t insns[RW_BB26_CAP_FRAMED_INSNS];
+	memcpy(insns, (const void *)fn_pc, sizeof(insns));
+
+	rw_bb26_cap_scalar_cache_t cache;
+	if (!rw_bb26_decode_cap_framed_scalar_cache((uint64_t)fn_pc, insns, &cache) ||
+	    cache.value_width != expected_width) {
+		bb_log("hakios-bb: %s framed prologue mismatch at %p (refusing unsafe write)\n", label, (void *)fn_pc);
+		return;
+	}
+
+	uint64_t before;
+	uint64_t after;
+	if (expected_width == 4u) {
+		typedef uint32_t (*cap_u32_fn_t)(void);
+		cap_u32_fn_t fn = (cap_u32_fn_t)sym;
+		before = (uint64_t)fn();
+		if (!rw_bb26_apply_cap_override_scalar((volatile uint8_t *)(uintptr_t)cache.guard_addr,
+		    (volatile void *)(uintptr_t)cache.value_addr, 4u, desired)) {
+			bb_log("hakios-bb: %s guard uninitialized at 0x%llx (skipped)\n", label,
+			    (unsigned long long)cache.guard_addr);
+			return;
+		}
+		after = (uint64_t)fn();
+	} else {
+		typedef uint64_t (*cap_u64_fn_t)(void);
+		cap_u64_fn_t fn = (cap_u64_fn_t)sym;
+		before = fn();
+		if (!rw_bb26_apply_cap_override_scalar((volatile uint8_t *)(uintptr_t)cache.guard_addr,
+		    (volatile void *)(uintptr_t)cache.value_addr, 8u, desired)) {
+			bb_log("hakios-bb: %s guard uninitialized at 0x%llx (skipped)\n", label,
+			    (unsigned long long)cache.guard_addr);
+			return;
+		}
+		after = fn();
+	}
+
+	bb_log("hakios-bb: %s %llu -> %llu (val=0x%llx width=%u guard=0x%llx)\n", label,
+	    (unsigned long long)before, (unsigned long long)after,
+	    (unsigned long long)cache.value_addr, (unsigned)cache.value_width,
+	    (unsigned long long)cache.guard_addr);
+}
+
+static void
 rw_bb26_log_mobilegestalt(void)
 {
 	typedef uint8_t (*mg_get_bool_fn_t)(CFStringRef);
@@ -866,13 +1039,14 @@ rw_bb26_init(void)
 
 	rw_bb26_policy_t pol;
 	rw_bb26_resolve_policy(bootargs, getenv("HAKIOS_BB_FAKE_BOOT"), getenv("HAKIOS_BB_AP_MEDIA"),
-	    getenv("HAKIOS_BB_BLOCK_RESETS"), getenv("HAKIOS_BB_PANIC_ON_RESET"), &pol);
+	    getenv("HAKIOS_BB_BLOCK_RESETS"), getenv("HAKIOS_BB_PANIC_ON_RESET"),
+	    getenv("HAKIOS_BB_NO_ESIM"), &pol);
 
 	bool enable_ap_hooks = pol.ap_media_stack && rw_bb26_is_commcenter(prog);
 
-	bb_log("hakios-bb: init proc=%s pid=%d fake_boot=%d ap_media=%d block_resets=%d no_reset_panic=%d\n",
+	bb_log("hakios-bb: init proc=%s pid=%d fake_boot=%d ap_media=%d block_resets=%d no_reset_panic=%d no_esim=%d\n",
 	    prog, (int)getpid(), (int)pol.fake_boot, (int)enable_ap_hooks, (int)pol.block_resets,
-	    (int)pol.disable_panic_on_reset);
+	    (int)pol.disable_panic_on_reset, (int)pol.no_esim);
 
 	rw_bb26_log_mobilegestalt();
 
@@ -891,6 +1065,18 @@ rw_bb26_init(void)
 	if (pol.disable_panic_on_reset) {
 		rw_bb26_override_capability_bool("_ZN12capabilities3abs26shouldPanicOnBasebandResetEv",
 		    "capabilities::abs::shouldPanicOnBasebandReset", 0u);
+	}
+	if (pol.no_esim) {
+		/*
+		 * NX789J has dual physical SIMs and zero eSIM/Vinyl hardware (vin=0/0/0).
+		 * Align V53 CommCenter with Apple's native dual-physical-SIM no-eSIM profile
+		 * (C4000/C4020/C4030) so CellularPlanController does not gate pdp:0 on an
+		 * empty fVinylInfoList (kCellularPlan=0) or stall waiting for Vinyl readiness.
+		 */
+		rw_bb26_override_capability_scalar("_ZN12capabilities2ct29getProvisioningProfileSupportEv",
+		    "capabilities::ct::getProvisioningProfileSupport", 4u, 0uLL);
+		rw_bb26_override_capability_scalar("_ZN12capabilities2ct23supportedVinylSlotCountEv",
+		    "capabilities::ct::supportedVinylSlotCount", 8u, 0uLL);
 	}
 }
 
@@ -939,33 +1125,38 @@ main(void)
 
 	/* 2. Boot-arg & env policy resolution */
 	rw_bb26_policy_t pol;
-	rw_bb26_resolve_policy("", NULL, NULL, NULL, NULL, &pol);
+	rw_bb26_resolve_policy("", NULL, NULL, NULL, NULL, NULL, &pol);
 	ASSERT_TRUE(pol.fake_boot == true);
 	ASSERT_TRUE(pol.ap_media_stack == true);
 	ASSERT_TRUE(pol.block_resets == false);
 	ASSERT_TRUE(pol.disable_panic_on_reset == true);
+	ASSERT_TRUE(pol.no_esim == true);
 
-	rw_bb26_resolve_policy("xbb_fake_boot=0 bb_fake_boot=01 bb_ap_media=2 bb_block_resets=yes",
-	    NULL, NULL, NULL, NULL, &pol);
+	rw_bb26_resolve_policy("xbb_fake_boot=0 bb_fake_boot=01 bb_ap_media=2 bb_block_resets=yes bb_no_esim=nope",
+	    NULL, NULL, NULL, NULL, NULL, &pol);
 	ASSERT_TRUE(pol.fake_boot == true);
 	ASSERT_TRUE(pol.ap_media_stack == true);
 	ASSERT_TRUE(pol.block_resets == false);
+	ASSERT_TRUE(pol.no_esim == true);
 
-	rw_bb26_resolve_policy("debug=0x8 bb_fake_boot=0 bb_ap_media=0 bb_block_resets=1 bb_panic_on_reset=1",
-	    NULL, NULL, NULL, NULL, &pol);
+	rw_bb26_resolve_policy("debug=0x8 bb_fake_boot=0 bb_ap_media=0 bb_block_resets=1 bb_panic_on_reset=1 bb_no_esim=0",
+	    NULL, NULL, NULL, NULL, NULL, &pol);
 	ASSERT_TRUE(pol.fake_boot == false);
 	ASSERT_TRUE(pol.ap_media_stack == false);
 	ASSERT_TRUE(pol.block_resets == true);
 	ASSERT_TRUE(pol.disable_panic_on_reset == false);
+	ASSERT_TRUE(pol.no_esim == false);
 
-	rw_bb26_resolve_policy("bb_fake_boot=0 bb_fake_boot=1", NULL, NULL, NULL, NULL, &pol);
+	rw_bb26_resolve_policy("bb_fake_boot=0 bb_fake_boot=1 bb_no_esim=0 bb_no_esim=1", NULL, NULL, NULL, NULL, NULL, &pol);
 	ASSERT_TRUE(pol.fake_boot == true);
+	ASSERT_TRUE(pol.no_esim == true);
 
-	rw_bb26_resolve_policy("bb_fake_boot=1 bb_ap_media=1", "0", "false", "1", "true", &pol);
+	rw_bb26_resolve_policy("bb_fake_boot=1 bb_ap_media=1 bb_no_esim=1", "0", "false", "1", "true", "0", &pol);
 	ASSERT_TRUE(pol.fake_boot == false);
 	ASSERT_TRUE(pol.ap_media_stack == false);
 	ASSERT_TRUE(pol.block_resets == true);
 	ASSERT_TRUE(pol.disable_panic_on_reset == false);
+	ASSERT_TRUE(pol.no_esim == false);
 
 	/* 3. Exact 23G90 libTelephonyCapabilities prologue decoding (real machine words!) */
 	rw_bb26_cap_cache_t cache;
@@ -1242,7 +1433,61 @@ main(void)
 		ASSERT_TRUE(g_mock_cf_live_objs == 0);
 	}
 
-	printf("[PASS] inject_bb26 host unit tests (all 7 suites, D4-1 IMSConfig+VerifyGuard+shouldUseAPMediaStack, ASan+LSan+UBSan clean)\n");
+	/* 8. Exact 23G90 libTelephonyCapabilities framed scalar prologue decoding (eSIM/Vinyl) + atomic override */
+	{
+		rw_bb26_cap_scalar_cache_t sc;
+
+		/* capabilities::ct::getProvisioningProfileSupport() @ 0x1cde2f210 -> guard=0x1ed0ab460, u32=0x1ed0aaf94 */
+		const uint32_t prov_insns[RW_BB26_CAP_FRAMED_INSNS] = {
+			0xd503237fu, 0xa9be4ff4u, 0xa9017bfdu, 0x910043fdu,
+			0x900f93e8u, 0x91118108u, 0x38bfc108u, 0x360000c8u,
+			0xf00f93c8u, 0xb94f9500u, 0xa9417bfdu, 0xa8c24ff4u,
+			0xd65f0fffu
+		};
+		ASSERT_TRUE(rw_bb26_decode_cap_framed_scalar_cache(0x1cde2f210uLL, prov_insns, &sc));
+		ASSERT_TRUE(sc.guard_addr == 0x1ed0ab460uLL);
+		ASSERT_TRUE(sc.value_addr == 0x1ed0aaf94uLL);
+		ASSERT_TRUE(sc.value_width == 4u);
+		/* ASLR slide invariance */
+		ASSERT_TRUE(rw_bb26_decode_cap_framed_scalar_cache(0x1cde2f210uLL + 0x18000000uLL, prov_insns, &sc));
+		ASSERT_TRUE(sc.guard_addr == 0x1ed0ab460uLL + 0x18000000uLL);
+		ASSERT_TRUE(sc.value_addr == 0x1ed0aaf94uLL + 0x18000000uLL);
+
+		/* capabilities::ct::supportedVinylSlotCount() @ 0x1cde294fc -> guard=0x1ed0ab178, u64=0x1ed0ab170 */
+		const uint32_t vinyl_insns[RW_BB26_CAP_FRAMED_INSNS] = {
+			0xd503237fu, 0xa9be4ff4u, 0xa9017bfdu, 0x910043fdu,
+			0xd00f9408u, 0x9105e108u, 0x38bfc108u, 0x360000c8u,
+			0xd00f9408u, 0xf940b900u, 0xa9417bfdu, 0xa8c24ff4u,
+			0xd65f0fffu
+		};
+		ASSERT_TRUE(rw_bb26_decode_cap_framed_scalar_cache(0x1cde294fcuLL, vinyl_insns, &sc));
+		ASSERT_TRUE(sc.guard_addr == 0x1ed0ab178uLL);
+		ASSERT_TRUE(sc.value_addr == 0x1ed0ab170uLL);
+		ASSERT_TRUE(sc.value_width == 8u);
+
+		/* Reject tampering on any single instruction of the 13-word prologue */
+		for (size_t i = 0; i < RW_BB26_CAP_FRAMED_INSNS; i++) {
+			uint32_t bad[RW_BB26_CAP_FRAMED_INSNS];
+			memcpy(bad, prov_insns, sizeof(bad));
+			bad[i] = 0xd503201fu; /* NOP */
+			ASSERT_TRUE(!rw_bb26_decode_cap_framed_scalar_cache(0x1cde2f210uLL, bad, &sc));
+		}
+
+		/* Atomic 32-bit & 64-bit override semantics */
+		uint8_t g = 0u;
+		uint32_t v32 = 1u;
+		uint64_t v64 = 1uLL;
+		ASSERT_TRUE(!rw_bb26_apply_cap_override_scalar(&g, &v32, 4u, 0uLL));
+		ASSERT_TRUE(v32 == 1u);
+		g = 1u;
+		ASSERT_TRUE(!rw_bb26_apply_cap_override_scalar(&g, &v32, 2u, 0uLL));
+		ASSERT_TRUE(rw_bb26_apply_cap_override_scalar(&g, &v32, 4u, 0uLL));
+		ASSERT_TRUE(v32 == 0u);
+		ASSERT_TRUE(rw_bb26_apply_cap_override_scalar(&g, &v64, 8u, 0uLL));
+		ASSERT_TRUE(v64 == 0uLL);
+	}
+
+	printf("[PASS] inject_bb26 host unit tests (all 8 suites, D4-1 IMSConfig+VerifyGuard+NoEsim+shouldUseAPMediaStack, ASan+LSan+UBSan clean)\n");
 	return 0;
 }
 

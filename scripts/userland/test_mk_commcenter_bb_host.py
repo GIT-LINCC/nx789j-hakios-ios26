@@ -322,7 +322,7 @@ def test_libtelephony_cap_prologues_match_real_binary(re_dir: Path) -> None:
         cursor += cmdsize
     assert text_vmaddr is not None and text_fileoff is not None
 
-    expected = {
+    expected_bool = {
         "shouldBoot": (
             0x1CDE1BFAC,
             (0xF00F9468, 0x91158108, 0x38BFC108, 0x36000088, 0xF00F9468, 0x39532900, 0xD65F03C0),
@@ -336,12 +336,37 @@ def test_libtelephony_cap_prologues_match_real_binary(re_dir: Path) -> None:
             (0xD00F9468, 0x91164108, 0x38BFC108, 0x36000088, 0xD00F9468, 0x39533900, 0xD65F03C0),
         ),
     }
-    for name, (va, words) in expected.items():
+    for name, (va, words) in expected_bool.items():
         off = text_fileoff + (va - text_vmaddr)
         actual = struct.unpack_from("<7I", data, off)
         assert actual == words, f"{name} @ 0x{va:x}: got {[hex(x) for x in actual]}, expected {[hex(x) for x in words]}"
 
-    print("[PASS] 4. Real 23G90 libTelephonyCapabilities prologues match inject_bb26.c (3/3)")
+    expected_framed = {
+        "getProvisioningProfileSupport": (
+            0x1CDE2F210,
+            (
+                0xD503237F, 0xA9BE4FF4, 0xA9017BFD, 0x910043FD,
+                0x900F93E8, 0x91118108, 0x38BFC108, 0x360000C8,
+                0xF00F93C8, 0xB94F9500, 0xA9417BFD, 0xA8C24FF4,
+                0xD65F0FFF,
+            ),
+        ),
+        "supportedVinylSlotCount": (
+            0x1CDE294FC,
+            (
+                0xD503237F, 0xA9BE4FF4, 0xA9017BFD, 0x910043FD,
+                0xD00F9408, 0x9105E108, 0x38BFC108, 0x360000C8,
+                0xD00F9408, 0xF940B900, 0xA9417BFD, 0xA8C24FF4,
+                0xD65F0FFF,
+            ),
+        ),
+    }
+    for name, (va, words) in expected_framed.items():
+        off = text_fileoff + (va - text_vmaddr)
+        actual = struct.unpack_from("<13I", data, off)
+        assert actual == words, f"{name} @ 0x{va:x}: got {[hex(x) for x in actual]}, expected {[hex(x) for x in words]}"
+
+    print("[PASS] 4. Real 23G90 libTelephonyCapabilities prologues match inject_bb26.c (5/5: 3 bool + 2 framed eSIM/Vinyl)")
 
 
 def test_inject_bb26_host_and_arm64e(
@@ -384,7 +409,7 @@ def test_inject_bb26_host_and_arm64e(
             env=host_env,
         )
         res = run_cmd([str(host_bin_exe)], env=host_env)
-        assert "[PASS] inject_bb26 host unit tests (all 7 suites" in res.stdout, res.stdout
+        assert "[PASS] inject_bb26 host unit tests (all 8 suites" in res.stdout, res.stdout
 
     # 5b. Authoritative arm64e dylib build + tapi-tbd v4 stubs + x8 sret disasm + chained-fixups + codesign audit
     dylib_info = mcc.build_inject_bb26(repo_root, out_dir, host_bin=host_bin, ios_sdk=ios_sdk)
@@ -412,7 +437,7 @@ def test_inject_bb26_host_and_arm64e(
     assert mcc.sha256_bytes((out_dir / "libredwood26_bb.dylib").read_bytes()) == dylib_info["sha256"]
 
     print(
-        f"[PASS] 5. inject_bb26 host ASan+LSan+UBSan (7/7) + arm64e dylib build/sign/audit OK "
+        f"[PASS] 5. inject_bb26 host ASan+LSan+UBSan (8/8) + arm64e dylib build/sign/audit OK "
         f"({dylib_info['size']} B, 6 interpose / 96 B, x8 sret verified, sha256={dylib_info['sha256'][:16]}...)"
     )
     return dylib_info

@@ -1669,6 +1669,29 @@ mount_writable(void)
 	}
 
 	/*
+	 * Ensure CommCenterMobileHelper BundleSymlink target directories exist with mobile:mobile
+	 * (501:501) ownership on both fresh and persistent HFS /private/var boots; BundleSymlink
+	 * invokes remove()+symlink() without mkdir().
+	 */
+	{
+		static const char *const cb_dirs[] = {
+			"/private/var/mobile/Library/Carrier Bundles",
+			"/private/var/mobile/Library/Carrier Bundles/BundleLinks",
+			"/private/var/mobile/Library/Carrier Bundles/Library",
+			"/private/var/mobile/Library/Carrier Bundles/Library/Preferences",
+			"/private/var/mobile/Library/Carrier Bundles/Overlay",
+			"/private/var/mobile/Library/CountryBundles",
+			"/private/var/mobile/Library/CountryBundles/BundleLinks",
+		};
+		for (unsigned i = 0; i < sizeof(cb_dirs) / sizeof(cb_dirs[0]); i++) {
+			if (mkdir(cb_dirs[i], 0755) == 0 || errno == EEXIST) {
+				(void)chmod(cb_dirs[i], 0755);
+				(void)chown(cb_dirs[i], 501, 501);
+			}
+		}
+	}
+
+	/*
 	 * dark=1: the system in dark appearance (UIKit's UserInterfaceStyleMode 2), written before
 	 * cfprefsd starts -- the lock screen's wallpaper has a light and a dark rendering
 	 */
