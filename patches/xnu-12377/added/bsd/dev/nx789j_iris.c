@@ -114,7 +114,7 @@ iris_ioctl_get_info(struct iris_device_info *info)
 
 	memset(&out, 0, sizeof(out));
 	out.version = IRIS_ABI_VERSION;
-	out.flags = IRIS_INFO_DEV_PRESENT | IRIS_INFO_ENCODER;
+	out.flags = IRIS_INFO_DEV_PRESENT | IRIS_INFO_ENCODER | IRIS_INFO_HEVC_MAIN10;
 	out.max_width = IRIS_MAX_WIDTH;
 	out.max_height = IRIS_MAX_HEIGHT;
 
@@ -200,9 +200,21 @@ iris_ioctl_open_session(struct iris_session_params *params, int pid)
 		slot->enc_gop = gop;
 		slot->enc_rc_mode = params->rc_mode == IRIS_RC_MODE_CBR ? IRIS_RC_MODE_CBR : IRIS_RC_MODE_VBR;
 		slot->enc_stage = slot->enc_rc_mode == IRIS_RC_MODE_CBR ? 1u : 2u;
-		slot->enc_color_full_range = params->color_full_range ? 1u : 0u;
+		slot->enc_color_flags = params->color_full_range;
+		slot->enc_color_full_range = (params->color_full_range & IRIS_COLOR_RANGE_FULL) ? 1u : 0u;
 		slot->enc_profile = params->profile;
 		slot->enc_level = params->level;
+		bool want_10bit = ((params->color_full_range & IRIS_COLOR_FLAG_10BIT_P010) != 0u) ||
+		    (slot->codec_type == IRIS_CODEC_HEVC && params->profile == IRIS_HEVC_PROFILE_MAIN10);
+		if (want_10bit && slot->codec_type != IRIS_CODEC_HEVC) {
+			memset(slot, 0, sizeof(*slot));
+			return EOPNOTSUPP;
+		}
+		slot->is_10bit = want_10bit;
+		if (want_10bit) {
+			slot->enc_profile = IRIS_HEVC_PROFILE_MAIN10;
+			slot->enc_color_flags |= IRIS_COLOR_FLAG_10BIT_P010;
+		}
 	}
 
 	int err = iris_hfi_session_open(slot);

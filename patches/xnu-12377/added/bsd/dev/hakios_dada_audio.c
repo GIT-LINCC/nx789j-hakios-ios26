@@ -1945,7 +1945,10 @@ mic_swr_thread(void *arg __unused, wait_result_t wr_ __unused)
 
 static int16_t *mring;
 static volatile uint64_t mring_written;
+static volatile uint64_t mring_read_atomic;
+static volatile uint64_t mring_dma_host_time;
 static uint64_t mring_read, mring_skipped, mring_dry;
+static volatile uint32_t mring_primed_atomic;
 static bool mring_primed;
 static volatile uint32_t mic_ios_wants;
 
@@ -1963,6 +1966,7 @@ mic_dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	if (avail > MRING_MOST) {
 		mring_skipped += avail - MRING_KEEP;
 		mring_read = written - MRING_KEEP;
+		__atomic_store_n(&mring_read_atomic, mring_read, __ATOMIC_RELEASE);
 		avail = MRING_KEEP;
 	}
 	if (!mring_primed) {
@@ -1970,6 +1974,7 @@ mic_dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 			return 0;
 		}
 		mring_primed = true;
+		__atomic_store_n(&mring_primed_atomic, 1u, __ATOMIC_RELEASE);
 	}
 	if (avail < want) {
 		mring_dry++;
@@ -1977,6 +1982,7 @@ mic_dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		 * only re-prime if the ring completely drains to 0 samples. */
 		if (avail == 0) {
 			mring_primed = false;
+			__atomic_store_n(&mring_primed_atomic, 0u, __ATOMIC_RELEASE);
 		}
 	}
 	while (want > 0 && avail > 0 && error == 0) {
@@ -1985,10 +1991,29 @@ mic_dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		n = n < MRING_FRAMES - at ? n : MRING_FRAMES - at;
 		error = uiomove((caddr_t)&mring[at], (int)(n * 2), uio);
 		mring_read += n;
+		__atomic_store_n(&mring_read_atomic, mring_read, __ATOMIC_RELEASE);
 		want -= n;
 		avail -= n;
 	}
 	return error;
+}
+
+static int
+mic_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __unused struct proc *p)
+{
+	if (cmd == REDWOOD_MIC_GET_CLOCK) {
+		struct redwood_mic_clock *mc = (struct redwood_mic_clock *)data;
+
+		mc->written_frames = __atomic_load_n(&mring_written, __ATOMIC_ACQUIRE);
+		mc->read_frames = __atomic_load_n(&mring_read_atomic, __ATOMIC_ACQUIRE);
+		mc->dma_host_time = __atomic_load_n(&mring_dma_host_time, __ATOMIC_ACQUIRE);
+		mc->target_keep = MRING_KEEP;
+		mc->sample_rate = RATE;
+		mc->ring_frames = MRING_FRAMES;
+		mc->primed = __atomic_load_n(&mring_primed_atomic, __ATOMIC_ACQUIRE);
+		return 0;
+	}
+	return ENOTTY;
 }
 
 static int
@@ -2012,7 +2037,7 @@ mic_dev_close(__unused dev_t dev, __unused int flags, __unused int type, __unuse
 
 static const struct cdevsw mic_cdevsw = {
 	.d_open = mic_dev_open, .d_close = mic_dev_close, .d_read = mic_dev_read, .d_write = eno_rdwrt,
-	.d_ioctl = eno_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select,
+	.d_ioctl = mic_dev_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select,
 	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
 };
 
@@ -2073,8 +2098,11 @@ mic_ios_thread(void *arg __unused, wait_result_t wr_ __unused)
 			continue;
 		}
 		mring_primed = false;
+		__atomic_store_n(&mring_primed_atomic, 0u, __ATOMIC_RELEASE);
 		mring_skipped = mring_dry = 0;
 		mring_read = __atomic_load_n(&mring_written, __ATOMIC_ACQUIRE);
+		__atomic_store_n(&mring_read_atomic, mring_read, __ATOMIC_RELEASE);
+		__atomic_store_n(&mring_dma_host_time, mach_absolute_time(), __ATOMIC_RELEASE);
 		__atomic_store_n(&mic_done, 0u, __ATOMIC_RELEASE);
 		absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
 		say("mic: iOS records (%u): the graphs started in %llu ms\n", mic_recordings, ns / NSEC_PER_MSEC);
@@ -2122,6 +2150,7 @@ mic_ios_thread(void *arg __unused, wait_result_t wr_ __unused)
 						}
 						mring[(at + i) % MRING_FRAMES] = x[i];
 					}
+					__atomic_store_n(&mring_dma_host_time, mach_absolute_time(), __ATOMIC_RELEASE);
 					__atomic_store_n(&mring_written, at + nframes, __ATOMIC_RELEASE);
 					frames += nframes;
 				}

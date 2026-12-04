@@ -42,6 +42,7 @@
 #endif
 #include "camera_isp.h"
 #include "camera_isp_spectra.h"
+#include "../patches/xnu-12377/added/bsd/dev/redwood_sensors.h"
 #include "camera_device_native.inc"
 
 extern void redwood_media_log_line(const char *buf, size_t len);
@@ -306,6 +307,8 @@ static const struct prop stream_props[] = {
 	{ "AEMaxGain", "Number", "ReadWrite" }, { "AEMinGain", "Number", "ReadWrite" }, { "FaceDetectionEnabled", "Boolean", "ReadWrite" },
 	{ "FaceDetectionConfiguration", "Collection", "ReadWrite" },
 	{ "VideoRecordingInProgress", "Boolean", "ReadWrite" }, { "MemoryPoolID", "Number", "ReadWrite" },
+	{ "VideoStabilizationMode", "Number", "ReadWrite" }, { "PreferredVideoStabilizationMode", "Number", "ReadWrite" },
+	{ "TimeLapseCapture", "Boolean", "ReadWrite" },
 	{ "ChromaNoiseReductionEnabled", "Boolean", "ReadWrite" }, { "TemporalNoiseReductionEnabled", "Boolean", "ReadWrite" },
 	{ "MultipleOutputSupportEnabled", "Boolean", "ReadWrite" }, { "VideoOutputsColorInfo", "Collection", "ReadOnly" },
 	{ "GeometricDistortionCorrectedRects", "Collection", "ReadOnly" },
@@ -412,6 +415,50 @@ colour_attachments_video(void)
 	return attachments;
 }
 
+/* 10-bit HDR HLG ('x420' / ColorSpace=2): ITU-R BT.2020 primaries & matrix, ITU-R BT.2100 HLG transfer */
+static CFDictionaryRef
+colour_attachments_hlg(void)
+{
+	static CFDictionaryRef attachments;
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		const void *keys[] = { kCVImageBufferColorPrimariesKey, kCVImageBufferYCbCrMatrixKey,
+		    kCVImageBufferTransferFunctionKey };
+		const void *values[] = { CFSTR("ITU_R_2020"), CFSTR("ITU_R_2020"), CFSTR("ITU_R_2100_HLG") };
+
+		attachments = CFDictionaryCreate(NULL, keys, values, 3, &kCFTypeDictionaryKeyCallBacks,
+		    &kCFTypeDictionaryValueCallBacks);
+	});
+	return attachments;
+}
+
+/* 10-bit HDR10 PQ ('x420' / ColorSpace=3): ITU-R BT.2020 primaries & matrix, SMPTE ST 2084 PQ transfer */
+static CFDictionaryRef
+colour_attachments_pq(void)
+{
+	static CFDictionaryRef attachments;
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		const void *keys[] = { kCVImageBufferColorPrimariesKey, kCVImageBufferYCbCrMatrixKey,
+		    kCVImageBufferTransferFunctionKey };
+		const void *values[] = { CFSTR("ITU_R_2020"), CFSTR("ITU_R_2020"), CFSTR("SMPTE_ST_2084_PQ") };
+
+		attachments = CFDictionaryCreate(NULL, keys, values, 3, &kCFTypeDictionaryKeyCallBacks,
+		    &kCFTypeDictionaryValueCallBacks);
+	});
+	return attachments;
+}
+
+static bool
+camera_hdr10_enabled(void)
+{
+	const char *v = getenv("REDWOOD_HDR10_VIDEO");
+	return (v != NULL && v[0] != '\0' && strcmp(v, "0") != 0) ||
+	       access("/private/var/tmp/redwood_hdr10_video", F_OK) == 0;
+}
+
 #define MAX_ZOOM                16
 
 static const struct camera {
@@ -464,6 +511,11 @@ struct stream {
 	int             format_index;
 	double          min_fps, max_fps, max_allowed_fps;
 	bool            video_recording;
+	int             color_space;    /* 0=sRGB/BT709, 1=P3_D65, 2=HLG_BT2020, 3=PQ_BT2020 */
+	bool            ae_locked;      /* LockAENow / UnlockAENow */
+	bool            awb_locked;     /* LockAWBNow / UnlockAWBNow */
+	bool            timelapse_capture; /* TimeLapseCapture property */
+	int             video_stab_mode;   /* 0=Off, 1=Standard, 2=Cinematic, 3=CinematicExt, 4=ActionMode */
 	float           zoom;
 	uint32_t        exposure_bias, said_bias;
 	int64_t         device_orientation;
@@ -656,9 +708,14 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 		value = d;
 	} else if (key_is(key, "VideoOutputsColorInfo")) {
 		CFMutableDictionaryRef d = (CFMutableDictionaryRef)new_dict();
+		pthread_mutex_lock(&s->lock);
+		int cs = s->color_space;
+		pthread_mutex_unlock(&s->lock);
+		CFDictionaryRef ca = (cs == 2) ? colour_attachments_hlg() :
+		    (cs == 3 ? colour_attachments_pq() : colour_attachments());
 
 		for (int i = 0; i < PICTURE_OUTPUTS; i++) {
-			put(d, output_names[i], CFRetain(colour_attachments()));
+			put(d, output_names[i], CFRetain(ca));
 		}
 		value = d;
 	} else if (key_is(key, "SupportedPropertiesDictionary")) {
@@ -668,16 +725,36 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 	} else if (key_is(key, "ZoomFactor")) {
 		value = number_f(s->zoom);
 	} else if (key_is(key, "SupportedColorSpaces")) {
-		CFNumberRef srgb = number_i(0);
-
-		value = CFArrayCreate(NULL, (const void **)&srgb, 1, &kCFTypeArrayCallBacks);
-		CFRelease(srgb);
+		if (camera_hdr10_enabled()) {
+			CFNumberRef cs_arr[3] = { number_i(0), number_i(1), number_i(2) };
+			value = CFArrayCreate(NULL, (const void **)cs_arr, 3, &kCFTypeArrayCallBacks);
+			CFRelease(cs_arr[0]);
+			CFRelease(cs_arr[1]);
+			CFRelease(cs_arr[2]);
+		} else {
+			CFNumberRef srgb = number_i(0);
+			value = CFArrayCreate(NULL, (const void **)&srgb, 1, &kCFTypeArrayCallBacks);
+			CFRelease(srgb);
+		}
 	} else if (key_is(key, "DeviceOrientation")) {
 		pthread_mutex_lock(&s->lock);
 		value = number_i(s->device_orientation);
 		pthread_mutex_unlock(&s->lock);
 	} else if (key_is(key, "ColorSpace")) {
-		value = number_i(0);
+		pthread_mutex_lock(&s->lock);
+		int cs = s->color_space;
+		pthread_mutex_unlock(&s->lock);
+		value = number_i(cs);
+	} else if (key_is(key, "VideoStabilizationMode") || key_is(key, "PreferredVideoStabilizationMode")) {
+		pthread_mutex_lock(&s->lock);
+		int vm = s->video_stab_mode;
+		pthread_mutex_unlock(&s->lock);
+		value = number_i(vm);
+	} else if (key_is(key, "TimeLapseCapture")) {
+		pthread_mutex_lock(&s->lock);
+		bool tl = s->timelapse_capture;
+		pthread_mutex_unlock(&s->lock);
+		value = CFRetain(tl ? kCFBooleanTrue : kCFBooleanFalse);
 	} else if (key_is(key, "FlashMode")) {
 		pthread_mutex_lock(&s->lock);
 		int fm = s->flash_mode;
@@ -843,6 +920,82 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		pthread_mutex_unlock(&s->lock);
 		if (rec != prev) {
 			say("stream: VideoRecordingInProgress %d -> %d", prev ? 1 : 0, rec ? 1 : 0);
+		}
+		return 0;
+	}
+	if (key_is(key, "ColorSpace")) {
+		int64_t cs = 0;
+		if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
+			CFNumberGetValue(value, kCFNumberSInt64Type, &cs);
+		}
+		if (cs < 0 || cs > 3) {
+			return ERR_PARAM;
+		}
+		pthread_mutex_lock(&s->lock);
+		int prev = s->color_space;
+		s->color_space = (int)cs;
+		pthread_mutex_unlock(&s->lock);
+		if (prev != (int)cs) {
+			say("stream: ColorSpace %d -> %d", prev, (int)cs);
+		}
+		return 0;
+	}
+	if (key_is(key, "LockAENow") || key_is(key, "UnlockAENow")) {
+		bool lock_ae = key_is(key, "LockAENow");
+		pthread_mutex_lock(&s->lock);
+		bool prev = s->ae_locked;
+		s->ae_locked = lock_ae;
+		pthread_mutex_unlock(&s->lock);
+		if (prev != lock_ae) {
+			say("stream: AE %s", lock_ae ? "LOCKED" : "UNLOCKED");
+		}
+		return 0;
+	}
+	if (key_is(key, "LockAWBNow") || key_is(key, "UnlockAWBNow")) {
+		bool lock_awb = key_is(key, "LockAWBNow");
+		pthread_mutex_lock(&s->lock);
+		bool prev = s->awb_locked;
+		s->awb_locked = lock_awb;
+		pthread_mutex_unlock(&s->lock);
+		if (prev != lock_awb) {
+			say("stream: AWB %s", lock_awb ? "LOCKED" : "UNLOCKED");
+		}
+		return 0;
+	}
+	if (key_is(key, "VideoStabilizationMode") || key_is(key, "PreferredVideoStabilizationMode")) {
+		int64_t vm = 0;
+		if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
+			CFNumberGetValue(value, kCFNumberSInt64Type, &vm);
+		}
+		if (vm < 0) vm = 0;
+		if (vm > 5) vm = 5;
+		pthread_mutex_lock(&s->lock);
+		int prev = s->video_stab_mode;
+		s->video_stab_mode = (int)vm;
+		pthread_mutex_unlock(&s->lock);
+		if (prev != (int)vm) {
+			say("stream: VideoStabilizationMode %d -> %d", prev, (int)vm);
+		}
+		return 0;
+	}
+	if (key_is(key, "TimeLapseCapture")) {
+		bool tl = false;
+		if (value != NULL) {
+			if (CFGetTypeID(value) == CFBooleanGetTypeID()) {
+				tl = CFBooleanGetValue((CFBooleanRef)value);
+			} else if (CFGetTypeID(value) == CFNumberGetTypeID()) {
+				int iv = 0;
+				if (CFNumberGetValue(value, kCFNumberIntType, &iv)) {
+					tl = iv != 0;
+				}
+			}
+		}
+		pthread_mutex_lock(&s->lock);
+		bool prev = s->timelapse_capture;
+		s->timelapse_capture = tl;
+		pthread_mutex_unlock(&s->lock);
+		if (prev != tl) {
+			say("stream: TimeLapseCapture %d -> %d", prev ? 1 : 0, tl ? 1 : 0);
 		}
 		return 0;
 	}

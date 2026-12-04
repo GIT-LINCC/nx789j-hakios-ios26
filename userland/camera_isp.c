@@ -1238,9 +1238,28 @@ render_line(const struct isp *isp, const struct redwood_camera_frame *f, const u
 		}
 		return;
 	}
+	uint32_t row_x0 = x0;
 	uint32_t cy = y0 + (uint32_t)((uint64_t)row * ch / height);
+	bool has_rs = (fabsf(isp->rs_skew_x) > 0.05f || fabsf(isp->rs_skew_y) > 0.05f);
+	if (has_rs) {
+		float ynorm = height > 1u ? ((float)row / (float)(height - 1u) - 0.5f) : 0.0f;
+		if (isfinite(isp->rs_skew_x) && cells_w > cw) {
+			int32_t rx = (int32_t)x0 + (int32_t)lroundf(ynorm * isp->rs_skew_x);
+			int32_t hi = (int32_t)(cells_w - cw);
+			if (rx < 0) rx = 0;
+			if (rx > hi) rx = hi;
+			row_x0 = (uint32_t)rx;
+		}
+		if (isfinite(isp->rs_skew_y) && cells_h > 1u) {
+			int32_t ry = (int32_t)cy + (int32_t)lroundf(ynorm * isp->rs_skew_y);
+			int32_t hi = (int32_t)(cells_h - 1u);
+			if (ry < 0) ry = 0;
+			if (ry > hi) ry = hi;
+			cy = (uint32_t)ry;
+		}
+	}
 	const uint8_t *top = raw + (size_t)cy * 2 * f->stride;
-	uint64_t step = ((uint64_t)cw << 16) / width, at = (uint64_t)x0 << 16;
+	uint64_t step = ((uint64_t)cw << 16) / width, at = (uint64_t)row_x0 << 16;
 	float row_lsc[3][LSC_W], gains[3] = { 1, 1, 1 };
 	float gx_scale = cells_w > 1 ? (float)(LSC_W - 1) / (float)(cells_w - 1) : 0.0f;
 
@@ -1258,7 +1277,7 @@ render_line(const struct isp *isp, const struct redwood_camera_frame *f, const u
 
 #if CAM_ISP_NEON
 	/* Fast 4-cell-at-a-time ARM64 NEON 1:1 path (used by mode 4 3840x2160 -> 1920x1080 60/120fps!) */
-	if (cw == width && ch == height && !isp->turned && (x0 & 1u) == 0u) {
+	if (cw == width && ch == height && !isp->turned && (row_x0 & 1u) == 0u) {
 		float32x4_t m00 = vdupq_n_f32(p.m[0][0]), m01 = vdupq_n_f32(p.m[0][1]), m02 = vdupq_n_f32(p.m[0][2]);
 		float32x4_t m10 = vdupq_n_f32(p.m[1][0]), m11 = vdupq_n_f32(p.m[1][1]), m12 = vdupq_n_f32(p.m[1][2]);
 		float32x4_t m20 = vdupq_n_f32(p.m[2][0]), m21 = vdupq_n_f32(p.m[2][1]), m22 = vdupq_n_f32(p.m[2][2]);
@@ -1266,7 +1285,7 @@ render_line(const struct isp *isp, const struct redwood_camera_frame *f, const u
 		int32x4_t vzero = vdupq_n_s32(0), vmax = vdupq_n_s32(4095);
 		uint32_t x = 0;
 		for (; x + 4u <= width; x += 4u) {
-			uint32_t cx = x0 + x;
+			uint32_t cx = row_x0 + x;
 			float32x4_t vr, vg, vb;
 			raw10_unpack4_cells(top, f->stride, cx, f->bayer, (int)f->black, &vr, &vg, &vb);
 			if (isp->lsc.on) {
@@ -1302,7 +1321,7 @@ render_line(const struct isp *isp, const struct redwood_camera_frame *f, const u
 			d[9] = isp->gamma[tr[3]]; d[10] = isp->gamma[tg[3]]; d[11] = isp->gamma[tb[3]];
 		}
 		for (; x < width; x++) {
-			uint32_t cx = x0 + x;
+			uint32_t cx = row_x0 + x;
 			int v[4], g = 0;
 			cell(top, f->stride, cx, f->black, v);
 			for (int j = 0; j < 4; j++) g += j != r && j != b ? v[j] : 0;
@@ -1354,7 +1373,8 @@ thread_cell_lines(const struct isp *isp, const struct redwood_camera_frame *f, u
 	/* Keep exact 1:1 cell mapping (e.g. mode 4 3840x2160 -> 1920x1080) on the direct fast path,
 	 * and use bilinear 2x2 cell filtering both for upscaling and fractional downscaling (<=2x,
 	 * e.g. 4096x3072 -> 1440x1080 Photo preview or 1080p30) to suppress moire and cut raw noise. */
-	if ((lines.cw == width && lines.ch == height) || lines.cw > width * 2 || lines.ch > height * 2)
+	if ((lines.cw == width && lines.ch == height) || lines.cw > width * 2 || lines.ch > height * 2 ||
+	    fabsf(isp->rs_skew_x) > 0.05f || fabsf(isp->rs_skew_y) > 0.05f)
 		return lines;
 	if (need > capacity) {
 		void *resized = realloc(storage, need);
@@ -1839,6 +1859,7 @@ render_fast_demosaic_nv12(const struct isp *isp, const struct redwood_camera_fra
 
 	cfa(f->bayer, colour);
 	pipe_init(isp, &p, f->black);
+	bool has_rs = (fabsf(isp->rs_skew_x) > 0.05f || fabsf(isp->rs_skew_y) > 0.05f);
 
 	for (uint32_t row = first_row & ~1u; row < end_row && row < height; row += 2u) {
 		bool second = row + 1u < height;
@@ -1847,8 +1868,25 @@ render_fast_demosaic_nv12(const struct isp *isp, const struct redwood_camera_fra
 
 		for (int l = 0; l < 2; l++) {
 			uint32_t r_idx = l ? (second ? row + 1u : row) : row;
+			uint32_t row_sx0 = sx0;
+			int32_t rs_dy_px = 0;
+			if (has_rs) {
+				float ynorm = height > 1u ? ((float)r_idx / (float)(height - 1u) - 0.5f) : 0.0f;
+				if (isfinite(isp->rs_skew_x) && f->width > sw) {
+					int32_t rx = (int32_t)sx0 + ((int32_t)lroundf(2.0f * ynorm * isp->rs_skew_x) & ~1);
+					int32_t hi = (int32_t)((f->width - sw) & ~1u);
+					if (rx < 0) rx = 0;
+					if (rx > hi) rx = hi;
+					row_sx0 = (uint32_t)rx;
+				}
+				if (isfinite(isp->rs_skew_y)) {
+					rs_dy_px = (int32_t)lroundf(2.0f * ynorm * isp->rs_skew_y);
+				}
+			}
 			if (exact_1to1) {
-				int target_sy = (int)(sy0 + r_idx);
+				int target_sy = (int)(sy0 + r_idx) + rs_dy_px;
+				if (target_sy < 0) target_sy = 0;
+				if (target_sy >= (int)f->height) target_sy = (int)f->height - 1;
 				const uint16_t *r3[3];
 				for (int dy = -1; dy <= 1; dy++) {
 					int want = target_sy + dy;
@@ -1872,18 +1910,23 @@ render_fast_demosaic_nv12(const struct isp *isp, const struct redwood_camera_fra
 					}
 					r3[dy + 1] = raw_slot[found] + 2;
 				}
-				demosaic3x3_row(isp, f, r3[0], r3[1], r3[2], (uint32_t)target_sy, sx0, sw, colour, &p, line[l]);
+				demosaic3x3_row(isp, f, r3[0], r3[1], r3[2], (uint32_t)target_sy, row_sx0, sw, colour, &p, line[l]);
 			} else {
-				float fy = ((float)r_idx + 0.5f) * (float)sh / (float)height - 0.5f;
+				float fy = ((float)r_idx + 0.5f) * (float)sh / (float)height - 0.5f + (float)rs_dy_px;
 				if (fy < 0.0f) fy = 0.0f;
 				if (fy > (float)(sh - 1u)) fy = (float)(sh - 1u);
 				uint32_t ry0 = (uint32_t)fy;
 				uint32_t ry1 = ry0 + 1u < sh ? ry0 + 1u : ry0;
 				int ty_q8 = (int)((fy - (float)ry0) * 256.0f + 0.5f);
 				const uint8_t *rows_rgb[2];
+				if (has_rs) {
+					src_sy[0] = src_sy[1] = -1;
+				}
 
 				for (int m = 0; m < 2; m++) {
 					int target_sy = (int)(sy0 + (m ? ry1 : ry0));
+					if (target_sy < 0) target_sy = 0;
+					if (target_sy >= (int)f->height) target_sy = (int)f->height - 1;
 					int slot = -1;
 					for (int s_i = 0; s_i < 2; s_i++) {
 						if (src_sy[s_i] == target_sy) {
@@ -1916,7 +1959,7 @@ render_fast_demosaic_nv12(const struct isp *isp, const struct redwood_camera_fra
 							}
 							r3[dy + 1] = raw_slot[found] + 2;
 						}
-						demosaic3x3_row(isp, f, r3[0], r3[1], r3[2], (uint32_t)target_sy, sx0, sw, colour, &p, src_rgb[slot]);
+						demosaic3x3_row(isp, f, r3[0], r3[1], r3[2], (uint32_t)target_sy, row_sx0, sw, colour, &p, src_rgb[slot]);
 						src_sy[slot] = target_sy;
 					}
 					rows_rgb[m] = src_rgb[slot];
@@ -4081,4 +4124,898 @@ isp_downscale_nv12_slice(const uint8_t *src_y, size_t src_y_stride,
 			}
 		}
 	}
+}
+
+/* ---- Phase V3 Pillar 1: True 10-bit P010 HDR10/HLG/BT.2020 ISP & P010 Downscaler -------------------- */
+
+/* ITU-R BT.2087 exact linear Rec.709 -> Rec.2020 gamut matrix (rows sum to 1.000000) */
+static const float kRec709To2020[3][3] = {
+	{ 0.627404f, 0.329283f, 0.043313f },
+	{ 0.069097f, 0.919540f, 0.011362f },
+	{ 0.016391f, 0.088013f, 0.895595f },
+};
+
+static void
+build_hdr10_oetf_lut(enum isp_hdr_mode mode, float drc, uint16_t lut[4096])
+{
+	const double toe = (mode == ISP_HDR_SDR_709) ? 0.056 : 0.014;
+	const double d = (drc >= 1.0f && isfinite(drc)) ? (double)(drc > 2.5f ? 2.5f : drc) : 1.0;
+
+	/* ITU-R BT.2100 HLG constants */
+	const double hlg_a = 0.17883277;
+	const double hlg_b = 0.28466892;
+	const double hlg_c = 0.55991073;
+
+	/* SMPTE ST 2084 PQ constants (1000-nit mastering peak => E=1.0 maps to 0.10 of 10,000 nits) */
+	const double pq_m1 = 2610.0 / 16384.0;
+	const double pq_m2 = 2523.0 / 32.0;
+	const double pq_c1 = 3424.0 / 4096.0;
+	const double pq_c2 = 2413.0 / 128.0;
+	const double pq_c3 = 2392.0 / 128.0;
+
+	for (int i = 0; i < 4096; i++) {
+		double v = i >= LUT_WHITE ? 1.0 : (double)i / (double)LUT_WHITE;
+		double vt = (v * v / (v + toe)) * (1.0 + toe);
+		double vd = d * vt / (1.0 + (d - 1.0) * vt);
+		double e;
+
+		if (mode == ISP_HDR_BT2020_HLG) {
+			e = (vd <= (1.0 / 12.0)) ? sqrt(3.0 * vd) : (hlg_a * log(12.0 * vd - hlg_b) + hlg_c);
+		} else if (mode == ISP_HDR_BT2020_PQ) {
+			double y = vd * 0.10; /* 1000-nit camera HDR10 peak (18% grey -> 180 nits, PQ ~0.56) */
+			double ym1 = pow(y > 0.0 ? y : 0.0, pq_m1);
+			e = pow((pq_c1 + pq_c2 * ym1) / (1.0 + pq_c3 * ym1), pq_m2);
+		} else {
+			e = (vd <= 0.0031308) ? (12.92 * vd) : (1.055 * pow(vd, 1.0 / 2.4) - 0.055);
+		}
+		if (e < 0.0) e = 0.0;
+		if (e > 1.0) e = 1.0;
+		int code = (int)(e * 1023.0 + 0.5);
+		if (code < 0) code = 0;
+		if (code > 1023) code = 1023;
+		lut[i] = (uint16_t)code;
+	}
+}
+
+static void
+pipe_init_hdr(const struct isp *isp, struct pipe *p, uint32_t black, enum isp_hdr_mode mode)
+{
+	struct pipe base;
+	pipe_init(isp, &base, black);
+	if (mode == ISP_HDR_SDR_709) {
+		*p = base;
+		return;
+	}
+	p->identity = false;
+	for (int r = 0; r < 3; r++) {
+		for (int c = 0; c < 3; c++) {
+			p->m[r][c] = kRec709To2020[r][0] * base.m[0][c] +
+			    kRec709To2020[r][1] * base.m[1][c] +
+			    kRec709To2020[r][2] * base.m[2][c];
+		}
+	}
+}
+
+static inline uint16_t
+curve10(const uint16_t lut[4096], float v)
+{
+	int i = (int)(v + 0.5f);
+	return lut[i < 0 ? 0 : (i > 4095 ? 4095 : i)];
+}
+
+static inline void
+pixel10(const uint16_t lut[4096], const struct pipe *p, float r, float g, float b, uint16_t *rgb10)
+{
+	rgb10[0] = curve10(lut, p->m[0][0] * r + p->m[0][1] * g + p->m[0][2] * b);
+	rgb10[1] = curve10(lut, p->m[1][0] * r + p->m[1][1] * g + p->m[1][2] * b);
+	rgb10[2] = curve10(lut, p->m[2][0] * r + p->m[2][1] * g + p->m[2][2] * b);
+}
+
+/*
+ * Convert two rows of 10-bit R'G'B' (0..1023) to MSB-aligned P010 (val10 << 6).
+ * Exact zero-sum chroma coefficients ensure neutral greys map bit-exact to Cb=Cr=512 (0x8000).
+ */
+static void
+p010_pair(const uint16_t *rgb0, const uint16_t *rgb1, uint32_t width,
+    uint16_t *y0, uint16_t *y1, uint16_t *uv, bool video_range, bool bt2020)
+{
+	static const int32_t k2020_v[9] = { 14742, 38049, 3328,  -8014, -20686, 28700, 28700, -26391, -2309 };
+	static const int32_t k2020_f[9] = { 17216, 44433, 3887,  -9150, -23618, 32768, 32768, -30133, -2635 };
+	static const int32_t k709_v[9]  = { 11931, 40136, 4052,  -6577, -22123, 28700, 28700, -26070, -2630 };
+	static const int32_t k709_f[9]  = { 13933, 46871, 4732,  -7509, -25259, 32768, 32768, -29765, -3003 };
+	const int32_t *k = bt2020 ? (video_range ? k2020_v : k2020_f) : (video_range ? k709_v : k709_f);
+	const int32_t oy = (video_range ? (64 << 16) : 0) + (1 << 15);
+	const int32_t ymin = video_range ? 64 : 0;
+	const int32_t ymax = video_range ? 940 : 1023;
+	const int32_t cmin = video_range ? 64 : 0;
+	const int32_t cmax = video_range ? 960 : 1023;
+
+	for (int l = 0; l < 2; l++) {
+		const uint16_t *p = l ? rgb1 : rgb0;
+		uint16_t *out = l ? y1 : y0;
+		if (out == NULL) {
+			continue;
+		}
+		for (uint32_t x = 0; x < width; x++, p += 3) {
+			int32_t yv = (k[0] * (int32_t)p[0] + k[1] * (int32_t)p[1] + k[2] * (int32_t)p[2] + oy) >> 16;
+			if (yv < ymin) yv = ymin;
+			if (yv > ymax) yv = ymax;
+			out[x] = (uint16_t)(yv << 6);
+		}
+	}
+	for (uint32_t x = 0; x < width; x += 2u) {
+		uint32_t x1 = (x + 1u < width) ? (x + 1u) : x;
+		int32_t R = (int32_t)rgb0[3u * x] + rgb0[3u * x1] + rgb1[3u * x] + rgb1[3u * x1];
+		int32_t G = (int32_t)rgb0[3u * x + 1u] + rgb0[3u * x1 + 1u] + rgb1[3u * x + 1u] + rgb1[3u * x1 + 1u];
+		int32_t B = (int32_t)rgb0[3u * x + 2u] + rgb0[3u * x1 + 2u] + rgb1[3u * x + 2u] + rgb1[3u * x1 + 2u];
+		int32_t cb = (k[3] * R + k[4] * G + k[5] * B + (512 << 18) + (1 << 17)) >> 18;
+		int32_t cr = (k[6] * R + k[7] * G + k[8] * B + (512 << 18) + (1 << 17)) >> 18;
+		if (cb < cmin) cb = cmin;
+		if (cb > cmax) cb = cmax;
+		if (cr < cmin) cr = cmin;
+		if (cr > cmax) cr = cmax;
+		uv[x] = (uint16_t)(cb << 6);
+		uv[x + 1u] = (uint16_t)(cr << 6);
+	}
+}
+
+static void
+render_line_p010_cell(const struct isp *isp, const struct redwood_camera_frame *f, const uint8_t *raw,
+    uint32_t width, uint32_t height, uint32_t row, uint32_t x0, uint32_t y0, uint32_t cw, uint32_t ch,
+    int r_idx, int b_idx, const struct pipe *p, const uint16_t lut[4096], uint16_t *rgb10)
+{
+	uint32_t cells_w = f->width / 2u, cells_h = f->height / 2u;
+	if (isp->turned) {
+		row = height - 1u - row;
+	}
+	uint32_t row_x0 = x0;
+	uint32_t cy = y0 + (uint32_t)((uint64_t)row * ch / height);
+	bool has_rs = (fabsf(isp->rs_skew_x) > 0.05f || fabsf(isp->rs_skew_y) > 0.05f);
+	if (has_rs) {
+		float ynorm = height > 1u ? ((float)row / (float)(height - 1u) - 0.5f) : 0.0f;
+		if (isfinite(isp->rs_skew_x) && cells_w > cw) {
+			int32_t rx = (int32_t)x0 + (int32_t)lroundf(ynorm * isp->rs_skew_x);
+			int32_t hi = (int32_t)(cells_w - cw);
+			if (rx < 0) rx = 0;
+			if (rx > hi) rx = hi;
+			row_x0 = (uint32_t)rx;
+		}
+		if (isfinite(isp->rs_skew_y) && cells_h > 1u) {
+			int32_t ry = (int32_t)cy + (int32_t)lroundf(ynorm * isp->rs_skew_y);
+			int32_t hi = (int32_t)(cells_h - 1u);
+			if (ry < 0) ry = 0;
+			if (ry > hi) ry = hi;
+			cy = (uint32_t)ry;
+		}
+	}
+	const uint8_t *top = raw + (size_t)cy * 2u * f->stride;
+	uint64_t step = ((uint64_t)cw << 16) / width, at = (uint64_t)row_x0 << 16;
+	float row_lsc[3][LSC_W], gains[3] = { 1.0f, 1.0f, 1.0f };
+	float gx_scale = cells_w > 1u ? (float)(LSC_W - 1) / (float)(cells_w - 1u) : 0.0f;
+
+	if (isp->lsc.on) {
+		float gy = cells_h > 1u ? (float)cy / (float)(cells_h - 1u) * (LSC_H - 1) : 0.0f;
+		int ly = (int)gy > LSC_H - 2 ? LSC_H - 2 : (int)gy;
+		float fy = gy - (float)ly;
+		for (int c = 0; c < 3; c++) {
+			for (int lx = 0; lx < LSC_W; lx++) {
+				row_lsc[c][lx] = isp->lsc.gain[c][ly][lx] * (1.0f - fy) +
+				    isp->lsc.gain[c][ly + 1][lx] * fy;
+			}
+		}
+	}
+	for (uint32_t x = 0; x < width; x++, at += step) {
+		uint32_t cx = (uint32_t)(at >> 16);
+		if (cx >= cells_w) cx = cells_w - 1u;
+		int v[4], g = 0;
+		cell(top, f->stride, cx, f->black, v);
+		for (int j = 0; j < 4; j++) {
+			g += (j != r_idx && j != b_idx) ? v[j] : 0;
+		}
+		if (isp->lsc.on) {
+			float gx = (float)cx * gx_scale;
+			int lx = (int)gx > LSC_W - 2 ? LSC_W - 2 : (int)gx;
+			float fx = gx - (float)lx;
+			for (int c = 0; c < 3; c++) {
+				gains[c] = row_lsc[c][lx] + (row_lsc[c][lx + 1] - row_lsc[c][lx]) * fx;
+			}
+		}
+		uint32_t ox = isp->turned ? (width - 1u - x) : x;
+		pixel10(lut, p, v[r_idx] * gains[0], g * 0.5f * gains[1], v[b_idx] * gains[2], rgb10 + 3u * ox);
+	}
+}
+
+static void
+demosaic3x3_row_p010(const struct isp *isp, const struct redwood_camera_frame *f,
+    const uint16_t *r0, const uint16_t *r1, const uint16_t *r2,
+    uint32_t sy, uint32_t sx0, uint32_t sw, const int colour[4], const struct pipe *p,
+    const uint16_t lut[4096], uint16_t *rgb10)
+{
+	int c_even = colour[(sy & 1u) * 2u + 0u];
+	int c_odd = colour[(sy & 1u) * 2u + 1u];
+	bool even_is_g = (c_even == 1);
+	bool row_has_r = (c_even == 0 || c_odd == 0);
+	float row_lsc[3][LSC_W];
+	float gx_scale = f->width > 1u ? (float)(LSC_W - 1) / (float)(f->width - 1u) : 0.0f;
+
+	if (isp->lsc.on) {
+		float gy = f->height > 1u ? (float)sy / (float)(f->height - 1u) * (LSC_H - 1) : 0.0f;
+		int ly = (int)gy > LSC_H - 2 ? LSC_H - 2 : (int)gy;
+		float fy = gy - (float)ly;
+		for (int c = 0; c < 3; c++) {
+			for (int lx = 0; lx < LSC_W; lx++) {
+				row_lsc[c][lx] = isp->lsc.gain[c][ly][lx] * (1.0f - fy) +
+				    isp->lsc.gain[c][ly + 1][lx] * fy;
+			}
+		}
+	}
+	for (uint32_t x = 0; x < sw; x++) {
+		uint32_t sx = sx0 + x;
+		bool is_g = ((sx & 1u) == 0u) ? even_is_g : !even_is_g;
+		int hv, gv, vv;
+		if (!is_g) {
+			hv = (int)r1[sx];
+			gv = ((int)r1[(int)sx - 1] + (int)r1[sx + 1u] + (int)r0[sx] + (int)r2[sx] + 2) >> 2;
+			vv = ((int)r0[(int)sx - 1] + (int)r0[sx + 1u] + (int)r2[(int)sx - 1] + (int)r2[sx + 1u] + 2) >> 2;
+		} else {
+			hv = ((int)r1[(int)sx - 1] + (int)r1[sx + 1u] + 1) >> 1;
+			gv = (int)r1[sx];
+			vv = ((int)r0[sx] + (int)r2[sx] + 1) >> 1;
+		}
+		float rf = (float)(row_has_r ? hv : vv);
+		float gf = (float)gv;
+		float bf = (float)(row_has_r ? vv : hv);
+		if (isp->lsc.on) {
+			float gx = (float)sx * gx_scale;
+			int lx = (int)gx > LSC_W - 2 ? LSC_W - 2 : (int)gx;
+			float fx = gx - (float)lx;
+			rf *= row_lsc[0][lx] + (row_lsc[0][lx + 1] - row_lsc[0][lx]) * fx;
+			gf *= row_lsc[1][lx] + (row_lsc[1][lx + 1] - row_lsc[1][lx]) * fx;
+			bf *= row_lsc[2][lx] + (row_lsc[2][lx + 1] - row_lsc[2][lx]) * fx;
+		}
+		pixel10(lut, p, rf, gf, bf, rgb10 + 3u * x);
+	}
+}
+
+void
+isp_render_p010(const struct isp *isp, const struct redwood_camera_frame *f, const uint8_t *raw,
+    uint16_t *y, size_t y_stride_bytes, uint16_t *uv, size_t uv_stride_bytes,
+    uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row,
+    bool video_range, enum isp_hdr_mode hdr_mode)
+{
+	if (isp == NULL || f == NULL || raw == NULL || y == NULL || uv == NULL ||
+	    width < 2u || width > 8192u || height < 2u ||
+	    y_stride_bytes < (size_t)width * 2u || uv_stride_bytes < (size_t)width * 2u ||
+	    f->width < 4u || f->height < 4u) {
+		return;
+	}
+	static __thread uint16_t cached_lut[4096];
+	static __thread int cached_mode = -1;
+	static __thread float cached_drc = -1.0f;
+	if (cached_mode != (int)hdr_mode || fabsf(isp->drc - cached_drc) > 0.002f) {
+		build_hdr10_oetf_lut(hdr_mode, isp->drc, cached_lut);
+		cached_mode = (int)hdr_mode;
+		cached_drc = isp->drc;
+	}
+
+	uint16_t *line_mem = malloc(2u * 3u * (size_t)width * sizeof(uint16_t));
+	if (line_mem == NULL) {
+		return;
+	}
+	uint16_t *line[2] = { line_mem, line_mem + 3u * (size_t)width };
+	struct pipe p;
+	pipe_init_hdr(isp, &p, f->black, hdr_mode);
+	bool bt2020 = (hdr_mode != ISP_HDR_SDR_709);
+	size_t y_stride = y_stride_bytes / sizeof(uint16_t);
+	size_t uv_stride = uv_stride_bytes / sizeof(uint16_t);
+	uint32_t x0, y0, cw, ch;
+	crop(isp, f, width, height, &x0, &y0, &cw, &ch);
+
+	/* Full-resolution 4K 3x3 demosaic path for crisp 10-bit HDR10 4K recording */
+	uint32_t sx0 = x0 * 2u, sy0 = y0 * 2u, sw = cw * 2u, sh = ch * 2u;
+	if (width >= (f->width * 3u) / 4u && !isp->turned && isp->rotate_deg == 0 &&
+	    sw >= width && sh >= height && sx0 + sw <= f->width && sy0 + sh <= f->height) {
+		size_t raw_row_u16 = (size_t)f->width + 8u;
+		bool exact_1to1 = (sw == width && sh == height);
+		uint16_t *raw_mem = malloc(3u * raw_row_u16 * sizeof(uint16_t));
+		uint16_t *src_mem = exact_1to1 ? NULL : malloc(2u * 3u * (size_t)sw * sizeof(uint16_t));
+		if (raw_mem != NULL && (exact_1to1 || src_mem != NULL)) {
+			uint16_t *raw_slot[3] = { raw_mem, raw_mem + raw_row_u16, raw_mem + 2u * raw_row_u16 };
+			int32_t raw_sy[3] = { -100, -100, -100 };
+			uint16_t *src_rgb[2] = { src_mem, src_mem != NULL ? src_mem + 3u * (size_t)sw : NULL };
+			int32_t src_sy[2] = { -1, -1 };
+			int colour[4];
+			bool has_rs = (fabsf(isp->rs_skew_x) > 0.05f || fabsf(isp->rs_skew_y) > 0.05f);
+			cfa(f->bayer, colour);
+
+			for (uint32_t row = first_row & ~1u; row < end_row && row < height; row += 2u) {
+				bool second = row + 1u < height;
+				uint16_t *y0p = y + (size_t)row * y_stride;
+				uint16_t *y1p = second ? y + (size_t)(row + 1u) * y_stride : NULL;
+				for (int l = 0; l < 2; l++) {
+					uint32_t r_idx = l ? (second ? row + 1u : row) : row;
+					uint32_t row_sx0 = sx0;
+					int32_t rs_dy_px = 0;
+					if (has_rs) {
+						float ynorm = height > 1u ? ((float)r_idx / (float)(height - 1u) - 0.5f) : 0.0f;
+						if (isfinite(isp->rs_skew_x) && f->width > sw) {
+							int32_t rx = (int32_t)sx0 + ((int32_t)lroundf(2.0f * ynorm * isp->rs_skew_x) & ~1);
+							int32_t hi = (int32_t)((f->width - sw) & ~1u);
+							if (rx < 0) rx = 0;
+							if (rx > hi) rx = hi;
+							row_sx0 = (uint32_t)rx;
+						}
+						if (isfinite(isp->rs_skew_y)) {
+							rs_dy_px = (int32_t)lroundf(2.0f * ynorm * isp->rs_skew_y);
+						}
+					}
+					if (exact_1to1) {
+						int target_sy = (int)(sy0 + r_idx) + rs_dy_px;
+						if (target_sy < 0) target_sy = 0;
+						if (target_sy >= (int)f->height) target_sy = (int)f->height - 1;
+						const uint16_t *r3[3];
+						for (int dy = -1; dy <= 1; dy++) {
+							int want = target_sy + dy, found = -1;
+							for (int k = 0; k < 3; k++) {
+								if (raw_sy[k] == want) { found = k; break; }
+							}
+							if (found < 0) {
+								found = 0;
+								for (int k = 0; k < 3; k++) {
+									if (raw_sy[k] < target_sy - 1 || raw_sy[k] > target_sy + 1) { found = k; break; }
+								}
+								unpack_raw10_row_pad(f, raw, want, raw_slot[found]);
+								raw_sy[found] = want;
+							}
+							r3[dy + 1] = raw_slot[found] + 2;
+						}
+						demosaic3x3_row_p010(isp, f, r3[0], r3[1], r3[2], (uint32_t)target_sy,
+						    row_sx0, sw, colour, &p, cached_lut, line[l]);
+					} else {
+						float fy = ((float)r_idx + 0.5f) * (float)sh / (float)height - 0.5f + (float)rs_dy_px;
+						if (fy < 0.0f) fy = 0.0f;
+						if (fy > (float)(sh - 1u)) fy = (float)(sh - 1u);
+						uint32_t ry0 = (uint32_t)fy;
+						uint32_t ry1 = (ry0 + 1u < sh) ? (ry0 + 1u) : ry0;
+						int ty_q8 = (int)((fy - (float)ry0) * 256.0f + 0.5f);
+						const uint16_t *rows_rgb[2];
+						if (has_rs) {
+							src_sy[0] = src_sy[1] = -1;
+						}
+						for (int m = 0; m < 2; m++) {
+							int target_sy = (int)(sy0 + (m ? ry1 : ry0));
+							if (target_sy < 0) target_sy = 0;
+							if (target_sy >= (int)f->height) target_sy = (int)f->height - 1;
+							int slot = -1;
+							for (int si = 0; si < 2; si++) {
+								if (src_sy[si] == target_sy) { slot = si; break; }
+							}
+							if (slot < 0) {
+								slot = (src_sy[0] == (int)(sy0 + ry0)) ? 1 : 0;
+								const uint16_t *r3[3];
+								for (int dy = -1; dy <= 1; dy++) {
+									int want = target_sy + dy, found = -1;
+									for (int k = 0; k < 3; k++) {
+										if (raw_sy[k] == want) { found = k; break; }
+									}
+									if (found < 0) {
+										found = 0;
+										for (int k = 0; k < 3; k++) {
+											if (raw_sy[k] < target_sy - 1 || raw_sy[k] > target_sy + 1) { found = k; break; }
+										}
+										unpack_raw10_row_pad(f, raw, want, raw_slot[found]);
+										raw_sy[found] = want;
+									}
+									r3[dy + 1] = raw_slot[found] + 2;
+								}
+								demosaic3x3_row_p010(isp, f, r3[0], r3[1], r3[2], (uint32_t)target_sy,
+								    row_sx0, sw, colour, &p, cached_lut, src_rgb[slot]);
+								src_sy[slot] = target_sy;
+							}
+							rows_rgb[m] = src_rgb[slot];
+						}
+						int ity_q8 = 256 - ty_q8;
+						float x_step = (float)sw / (float)width;
+						for (uint32_t x = 0; x < width; x++) {
+							float fx = ((float)x + 0.5f) * x_step - 0.5f;
+							if (fx < 0.0f) fx = 0.0f;
+							if (fx > (float)(sw - 1u)) fx = (float)(sw - 1u);
+							uint32_t rx0 = (uint32_t)fx;
+							uint32_t rx1 = (rx0 + 1u < sw) ? (rx0 + 1u) : rx0;
+							int tx_q8 = (int)((fx - (float)rx0) * 256.0f + 0.5f);
+							int itx_q8 = 256 - tx_q8;
+							size_t o0 = (size_t)rx0 * 3u, o1 = (size_t)rx1 * 3u;
+							uint16_t *d = line[l] + (size_t)x * 3u;
+							for (int c = 0; c < 3; c++) {
+								int top_v = ((int)rows_rgb[0][o0 + c] * itx_q8 + (int)rows_rgb[0][o1 + c] * tx_q8 + 128) >> 8;
+								int bot_v = ((int)rows_rgb[1][o0 + c] * itx_q8 + (int)rows_rgb[1][o1 + c] * tx_q8 + 128) >> 8;
+								d[c] = (uint16_t)((top_v * ity_q8 + bot_v * ty_q8 + 128) >> 8);
+							}
+						}
+					}
+				}
+				p010_pair(line[0], line[1], width, y0p, y1p, uv + (size_t)(row / 2u) * uv_stride, video_range, bt2020);
+			}
+			free(src_mem);
+			free(raw_mem);
+			free(line_mem);
+			return;
+		}
+		free(src_mem);
+		free(raw_mem);
+	}
+
+	int r_idx, b_idx;
+	cell_places(f->bayer, &r_idx, &b_idx);
+	for (uint32_t row = first_row & ~1u; row < end_row && row < height; row += 2u) {
+		bool second = row + 1u < height;
+		uint16_t *y0p = y + (size_t)row * y_stride;
+		uint16_t *y1p = second ? y + (size_t)(row + 1u) * y_stride : NULL;
+		render_line_p010_cell(isp, f, raw, width, height, row, x0, y0, cw, ch, r_idx, b_idx, &p, cached_lut, line[0]);
+		render_line_p010_cell(isp, f, raw, width, height, second ? row + 1u : row, x0, y0, cw, ch, r_idx, b_idx, &p, cached_lut, line[1]);
+		p010_pair(line[0], line[1], width, y0p, y1p, uv + (size_t)(row / 2u) * uv_stride, video_range, bt2020);
+	}
+	free(line_mem);
+}
+
+void
+isp_downscale_p010_slice(const uint16_t *src_y, size_t src_y_stride_bytes,
+    const uint16_t *src_uv, size_t src_uv_stride_bytes, uint32_t src_w, uint32_t src_h,
+    uint16_t *dst_y, size_t dst_y_stride_bytes, uint16_t *dst_uv, size_t dst_uv_stride_bytes,
+    uint32_t dst_w, uint32_t dst_h, uint32_t first_row, uint32_t end_row)
+{
+	if (src_y == NULL || src_uv == NULL || dst_y == NULL || dst_uv == NULL ||
+	    src_w < 2u || src_h < 2u || dst_w < 2u || dst_h < 2u ||
+	    src_y_stride_bytes < (size_t)src_w * 2u || src_uv_stride_bytes < (size_t)src_w * 2u ||
+	    dst_y_stride_bytes < (size_t)dst_w * 2u || dst_uv_stride_bytes < (size_t)dst_w * 2u) {
+		return;
+	}
+	uint32_t r0 = first_row & ~1u;
+	uint32_t r1 = end_row > dst_h ? dst_h : end_row;
+	if (r0 >= r1) {
+		return;
+	}
+	size_t sys = src_y_stride_bytes / sizeof(uint16_t);
+	size_t suvs = src_uv_stride_bytes / sizeof(uint16_t);
+	size_t dys = dst_y_stride_bytes / sizeof(uint16_t);
+	size_t duvs = dst_uv_stride_bytes / sizeof(uint16_t);
+
+	uint32_t cw = src_w, ch = src_h;
+	if ((uint64_t)dst_w * src_h > (uint64_t)dst_h * src_w) {
+		ch = (uint32_t)(((uint64_t)src_w * dst_h / dst_w) & ~1ULL);
+	} else if ((uint64_t)dst_w * src_h < (uint64_t)dst_h * src_w) {
+		cw = (uint32_t)(((uint64_t)src_h * dst_w / dst_h) & ~1ULL);
+	}
+	if (cw < 2u) cw = 2u;
+	if (ch < 2u) ch = 2u;
+	uint32_t sx0 = ((src_w - cw) / 2u) & ~1u;
+	uint32_t sy0 = ((src_h - ch) / 2u) & ~1u;
+
+	if (cw == dst_w * 2u && ch == dst_h * 2u) {
+		for (uint32_t r = r0; r < r1; r++) {
+			const uint16_t *s0 = src_y + (size_t)(sy0 + r * 2u) * sys + sx0;
+			const uint16_t *s1 = s0 + sys;
+			uint16_t *d = dst_y + (size_t)r * dys;
+			for (uint32_t x = 0; x < dst_w; x++) {
+				uint32_t sx = x * 2u;
+				uint32_t avg = ((uint32_t)(s0[sx] >> 6) + (s0[sx + 1u] >> 6) +
+				    (s1[sx] >> 6) + (s1[sx + 1u] >> 6) + 2u) >> 2;
+				d[x] = (uint16_t)(avg << 6);
+			}
+		}
+		uint32_t ur0 = r0 >> 1, ur1 = (r1 + 1u) >> 1;
+		uint32_t dst_ch = dst_h >> 1, dst_cw = dst_w >> 1;
+		if (ur1 > dst_ch) ur1 = dst_ch;
+		for (uint32_t ur = ur0; ur < ur1; ur++) {
+			const uint16_t *u0 = src_uv + (size_t)((sy0 >> 1) + ur * 2u) * suvs + sx0;
+			const uint16_t *u1 = u0 + suvs;
+			uint16_t *du = dst_uv + (size_t)ur * duvs;
+			for (uint32_t ux = 0; ux < dst_cw; ux++) {
+				size_t s = (size_t)ux * 4u;
+				uint32_t cb = ((uint32_t)(u0[s] >> 6) + (u0[s + 2u] >> 6) +
+				    (u1[s] >> 6) + (u1[s + 2u] >> 6) + 2u) >> 2;
+				uint32_t cr = ((uint32_t)(u0[s + 1u] >> 6) + (u0[s + 3u] >> 6) +
+				    (u1[s + 1u] >> 6) + (u1[s + 3u] >> 6) + 2u) >> 2;
+				du[ux * 2u + 0u] = (uint16_t)(cb << 6);
+				du[ux * 2u + 1u] = (uint16_t)(cr << 6);
+			}
+		}
+		return;
+	}
+
+	uint32_t x_step = (uint32_t)(((uint64_t)cw << 16) / dst_w);
+	uint32_t y_step = (uint32_t)(((uint64_t)ch << 16) / dst_h);
+	for (uint32_t r = r0; r < r1; r++) {
+		uint32_t fy = (r * y_step) + (y_step >> 1);
+		uint32_t ry0 = fy >> 16;
+		if (ry0 >= ch) ry0 = ch - 1u;
+		uint32_t ry1 = (ry0 + 1u < ch) ? (ry0 + 1u) : ry0;
+		uint32_t wy = (fy >> 8) & 0xffu;
+		uint32_t iwy = 256u - wy;
+		const uint16_t *s0 = src_y + (size_t)(sy0 + ry0) * sys + sx0;
+		const uint16_t *s1 = src_y + (size_t)(sy0 + ry1) * sys + sx0;
+		uint16_t *d = dst_y + (size_t)r * dys;
+		uint32_t fx = x_step >> 1;
+		for (uint32_t x = 0; x < dst_w; x++, fx += x_step) {
+			uint32_t rx0 = fx >> 16;
+			if (rx0 >= cw) rx0 = cw - 1u;
+			uint32_t rx1 = (rx0 + 1u < cw) ? (rx0 + 1u) : rx0;
+			uint32_t wx = (fx >> 8) & 0xffu;
+			uint32_t iwx = 256u - wx;
+			uint32_t top = ((s0[rx0] >> 6) * iwx + (s0[rx1] >> 6) * wx + 128u) >> 8;
+			uint32_t bot = ((s1[rx0] >> 6) * iwx + (s1[rx1] >> 6) * wx + 128u) >> 8;
+			d[x] = (uint16_t)(((top * iwy + bot * wy + 128u) >> 8) << 6);
+		}
+	}
+
+	uint32_t dst_cw = dst_w >> 1, dst_ch = dst_h >> 1;
+	uint32_t src_cw = cw >> 1, src_ch = ch >> 1;
+	uint32_t ur0 = r0 >> 1, ur1 = (r1 + 1u) >> 1;
+	if (ur1 > dst_ch) ur1 = dst_ch;
+	uint32_t ux_step = (uint32_t)(((uint64_t)src_cw << 16) / (dst_cw ? dst_cw : 1u));
+	uint32_t uy_step = (uint32_t)(((uint64_t)src_ch << 16) / (dst_ch ? dst_ch : 1u));
+	for (uint32_t ur = ur0; ur < ur1; ur++) {
+		uint32_t fuy = (ur * uy_step) + (uy_step >> 1);
+		uint32_t uy0 = fuy >> 16;
+		if (uy0 >= src_ch) uy0 = src_ch - 1u;
+		uint32_t uy1 = (uy0 + 1u < src_ch) ? (uy0 + 1u) : uy0;
+		uint32_t wy = (fuy >> 8) & 0xffu;
+		uint32_t iwy = 256u - wy;
+		const uint16_t *u0 = src_uv + (size_t)((sy0 >> 1) + uy0) * suvs + sx0;
+		const uint16_t *u1 = src_uv + (size_t)((sy0 >> 1) + uy1) * suvs + sx0;
+		uint16_t *du = dst_uv + (size_t)ur * duvs;
+		uint32_t fux = ux_step >> 1;
+		for (uint32_t ux = 0; ux < dst_cw; ux++, fux += ux_step) {
+			uint32_t ux0 = fux >> 16;
+			if (ux0 >= src_cw) ux0 = src_cw - 1u;
+			uint32_t ux1 = (ux0 + 1u < src_cw) ? (ux0 + 1u) : ux0;
+			uint32_t wx = (fux >> 8) & 0xffu;
+			uint32_t iwx = 256u - wx;
+			for (uint32_t c = 0; c < 2u; c++) {
+				uint32_t top = ((u0[ux0 * 2u + c] >> 6) * iwx + (u0[ux1 * 2u + c] >> 6) * wx + 128u) >> 8;
+				uint32_t bot = ((u1[ux0 * 2u + c] >> 6) * iwx + (u1[ux1 * 2u + c] >> 6) * wx + 128u) >> 8;
+				du[ux * 2u + c] = (uint16_t)(((top * iwy + bot * wy + 128u) >> 8) << 6);
+			}
+		}
+	}
+}
+
+/* ---- Phase V3 Pillar 2: Adaptive Time-Lapse Capture Engine ----------------------------------------- */
+
+void
+isp_timelapse_init(struct isp_timelapse *tl, uint32_t initial_interval,
+    uint32_t out_fps, uint32_t target_max_frames)
+{
+	if (tl == NULL) {
+		return;
+	}
+	memset(tl, 0, sizeof(*tl));
+	tl->active = true;
+	tl->out_fps = (out_fps >= 15u && out_fps <= 60u) ? out_fps : 30u;
+	tl->interval = (initial_interval >= 2u && initial_interval <= 480u) ? initial_interval : 15u;
+	tl->max_interval = 480u;
+	tl->target_max_frames = (target_max_frames >= 60u) ? target_max_frames : 900u;
+	tl->warmup_frames = 15u;
+}
+
+bool
+isp_timelapse_step(struct isp_timelapse *tl, uint64_t raw_pts_ns,
+    uint64_t *out_pts_ns, bool *want_lock_3a)
+{
+	if (tl == NULL || !tl->active) {
+		if (out_pts_ns != NULL) *out_pts_ns = raw_pts_ns;
+		if (want_lock_3a != NULL) *want_lock_3a = false;
+		return true;
+	}
+	tl->raw_frames++;
+	if (!tl->ae_awb_locked && tl->raw_frames > tl->warmup_frames) {
+		tl->ae_awb_locked = true;
+	}
+	if (want_lock_3a != NULL) {
+		*want_lock_3a = tl->ae_awb_locked;
+	}
+
+	bool emit = false;
+	if (tl->emitted_frames == 0ULL) {
+		tl->base_pts_ns = raw_pts_ns;
+		tl->phase_frames = 0ULL;
+		emit = true;
+	} else {
+		tl->phase_frames++;
+		if (tl->phase_frames >= (uint64_t)tl->interval) {
+			tl->phase_frames = 0ULL;
+			emit = true;
+		}
+	}
+	if (!emit) {
+		return false;
+	}
+	uint64_t synth_pts = tl->base_pts_ns + (tl->emitted_frames * 1000000000ULL) / (uint64_t)tl->out_fps;
+	tl->emitted_frames++;
+	if (tl->emitted_frames >= (uint64_t)tl->target_max_frames &&
+	    (tl->emitted_frames % (uint64_t)tl->target_max_frames) == 0ULL &&
+	    tl->interval < tl->max_interval) {
+		uint32_t next_iv = tl->interval * 2u;
+		if (next_iv > tl->max_interval) next_iv = tl->max_interval;
+		tl->interval = next_iv;
+		tl->doublings++;
+	}
+	if (out_pts_ns != NULL) {
+		*out_pts_ns = synth_pts;
+	}
+	return true;
+}
+
+/* ---- Phase V3 Pillar 3: Action Mode Gyro 2nd-Order HPF EIS + Rolling-Shutter Skew ------------------ */
+
+void
+isp_action_eis_reset(struct isp_action_eis *ae, float fov_deg, float readout_sec)
+{
+	if (ae == NULL) {
+		return;
+	}
+	memset(ae, 0, sizeof(*ae));
+	ae->fov_deg = (fov_deg >= 20.0f && fov_deg <= 140.0f) ? fov_deg : 69.4f;
+	ae->readout_sec = (readout_sec >= 0.001f && readout_sec <= 0.050f) ? readout_sec : 0.01637f;
+}
+
+void
+isp_action_eis_push_gyro(struct isp_action_eis *ae, uint64_t t_ns, float wx, float wy, float wz)
+{
+	if (ae == NULL || !isfinite(wx) || !isfinite(wy) || !isfinite(wz)) {
+		return;
+	}
+	uint32_t slot = ae->head & (ISP_ACTION_GYRO_RING - 1u);
+	ae->ring[slot].t_ns = t_ns;
+	ae->ring[slot].wx = wx;
+	ae->ring[slot].wy = wy;
+	ae->ring[slot].wz = wz;
+	ae->head++;
+	if (ae->count < ISP_ACTION_GYRO_RING) {
+		ae->count++;
+	}
+}
+
+bool
+isp_action_eis_update(struct isp_action_eis *ae, const struct redwood_camera_frame *f,
+    const uint8_t *raw, uint64_t frame_ns, float zoom, float max_shift_x, float max_shift_y,
+    float *out_dx, float *out_dy, float *out_rs_x, float *out_rs_y)
+{
+	if (out_dx != NULL) *out_dx = 0.0f;
+	if (out_dy != NULL) *out_dy = 0.0f;
+	if (out_rs_x != NULL) *out_rs_x = 0.0f;
+	if (out_rs_y != NULL) *out_rs_y = 0.0f;
+	if (ae == NULL || f == NULL || f->width < 64u || f->height < 64u) {
+		return false;
+	}
+	if (max_shift_x < 1.0f && max_shift_y < 1.0f) {
+		return false;
+	}
+
+	/* Dynamic readout duration from sensor line_ns * height when available, else OV50E40 16.37 ms */
+	float t_ro = ae->readout_sec;
+	if (f->line_ns > 0u && f->height > 0u) {
+		float meas_ro = (float)((uint64_t)f->line_ns * (uint64_t)f->height) * 1e-9f;
+		if (meas_ro >= 0.002f && meas_ro <= 0.040f) {
+			t_ro = meas_ro;
+		}
+	}
+
+	/* Collect gyro samples inside the current frame window (last_frame_ns, frame_ns] */
+	uint64_t win_start = (ae->last_frame_ns != 0ULL && frame_ns > ae->last_frame_ns &&
+	    frame_ns - ae->last_frame_ns <= 100000000ULL) ? ae->last_frame_ns :
+	    (frame_ns > 33333333ULL ? frame_ns - 33333333ULL : 0ULL);
+	uint64_t ro_ns = (uint64_t)(t_ro * 1e9f);
+	uint64_t rs_win_start = (frame_ns > ro_ns) ? (frame_ns - ro_ns) : 0ULL;
+
+	float d_angle_x = 0.0f, d_angle_y = 0.0f;
+	float rs_sum_x = 0.0f, rs_sum_y = 0.0f;
+	uint32_t win_n = 0u, rs_n = 0u;
+	uint64_t prev_t = win_start;
+
+	if (ae->count > 0u) {
+		uint32_t oldest = (ae->head >= ae->count) ? (ae->head - ae->count) : 0u;
+		for (uint32_t i = 0u; i < ae->count; i++) {
+			const struct isp_gyro_pt *gp = &ae->ring[(oldest + i) & (ISP_ACTION_GYRO_RING - 1u)];
+			if (gp->t_ns <= win_start || gp->t_ns > frame_ns + 5000000ULL) {
+				continue;
+			}
+			float dt = (gp->t_ns > prev_t) ? ((float)(gp->t_ns - prev_t) * 1e-9f) : 0.005f;
+			if (dt > 0.035f) dt = 0.035f;
+			prev_t = gp->t_ns;
+			/* Slow online DC bias estimator (only tracks quiet resting bias < 0.25 rad/s) */
+			if (fabsf(gp->wx) < 0.25f && fabsf(gp->wy) < 0.25f) {
+				ae->bias_x = ae->bias_x * 0.992f + gp->wx * 0.008f;
+				ae->bias_y = ae->bias_y * 0.992f + gp->wy * 0.008f;
+			}
+			float wx = gp->wx - ae->bias_x;
+			float wy = gp->wy - ae->bias_y;
+			d_angle_x += wx * dt;
+			d_angle_y += wy * dt;
+			win_n++;
+			if (gp->t_ns >= rs_win_start) {
+				rs_sum_x += wx;
+				rs_sum_y += wy;
+				rs_n++;
+			}
+		}
+	}
+	ae->last_frame_ns = frame_ns;
+
+	/* Graceful visual 1D-projection fallback whenever SSC gyro is unavailable */
+	if (win_n == 0u) {
+		ae->gyro_active = false;
+		if (raw != NULL) {
+			return isp_eis_update(&ae->visual_fallback, f, raw, zoom, max_shift_x, max_shift_y,
+			    out_dx, out_dy);
+		}
+		return false;
+	}
+
+	ae->gyro_active = true;
+	ae->valid = true;
+	ae->angle_x += d_angle_x;
+	ae->angle_y += d_angle_y;
+
+	/* 2nd-order cascaded HPF (alpha=0.88 -> double zero at DC: rejects gyro bias & smooth pans,
+	 * passes 1..15 Hz running/handheld shake cleanly to cancel camera motion). */
+	const float alpha = 0.88f;
+	float h1x = alpha * (ae->hpf1_x + ae->angle_x - ae->prev_in_x);
+	float h1y = alpha * (ae->hpf1_y + ae->angle_y - ae->prev_in_y);
+	float h2x = alpha * (ae->hpf2_x + h1x - ae->prev_hpf1_x);
+	float h2y = alpha * (ae->hpf2_y + h1y - ae->prev_hpf1_y);
+	ae->prev_in_x = ae->angle_x;
+	ae->prev_in_y = ae->angle_y;
+	ae->prev_hpf1_x = h1x;
+	ae->prev_hpf1_y = h1y;
+	ae->hpf1_x = h1x;
+	ae->hpf1_y = h1y;
+	ae->hpf2_x = h2x;
+	ae->hpf2_y = h2y;
+
+	float cells_w = (float)(f->width / 2u);
+	float half_fov_rad = (ae->fov_deg * 0.5f) * (3.14159265f / 180.0f);
+	float tan_hfov = tanf(half_fov_rad);
+	float focal_cells = (tan_hfov > 0.05f) ? ((0.5f * cells_w) / tan_hfov) : (cells_w * 0.72f);
+
+	/* Angular motion projection: yaw (wy) -> horizontal shift, pitch (wx) -> vertical shift */
+	float dx = -focal_cells * h2y;
+	float dy = -focal_cells * h2x;
+	float rs_x = 0.0f, rs_y = 0.0f;
+	if (rs_n > 0u) {
+		float wy_avg = rs_sum_y / (float)rs_n;
+		float wx_avg = rs_sum_x / (float)rs_n;
+		rs_x = -focal_cells * wy_avg * t_ro;
+		rs_y = -focal_cells * wx_avg * t_ro;
+	}
+
+	/* Jointly clamp RS skew and global shift so |dx| + 0.5*|rs_x| <= max_shift_x on every row */
+	float max_rs_x = max_shift_x * 0.70f;
+	float max_rs_y = max_shift_y * 0.70f;
+	if (rs_x > max_rs_x) rs_x = max_rs_x;
+	if (rs_x < -max_rs_x) rs_x = -max_rs_x;
+	if (rs_y > max_rs_y) rs_y = max_rs_y;
+	if (rs_y < -max_rs_y) rs_y = -max_rs_y;
+
+	float rem_x = max_shift_x - 0.5f * fabsf(rs_x);
+	float rem_y = max_shift_y - 0.5f * fabsf(rs_y);
+	if (rem_x < 0.0f) rem_x = 0.0f;
+	if (rem_y < 0.0f) rem_y = 0.0f;
+	if (dx > rem_x) dx = rem_x;
+	if (dx < -rem_x) dx = -rem_x;
+	if (dy > rem_y) dy = rem_y;
+	if (dy < -rem_y) dy = -rem_y;
+
+	if (out_dx != NULL) *out_dx = dx;
+	if (out_dy != NULL) *out_dy = dy;
+	if (out_rs_x != NULL) *out_rs_x = rs_x;
+	if (out_rs_y != NULL) *out_rs_y = rs_y;
+	return true;
+}
+
+/* ---- Phase V3 Pillar 4: 4K30/60 Bounded-Drift A/V PTS Tracker (<= 2 ms wall-clock lock) ------------ */
+
+void
+isp_av_sync_reset(struct isp_av_sync *av, uint64_t nominal_period_ns, int64_t max_drift_ns)
+{
+	if (av == NULL) {
+		return;
+	}
+	memset(av, 0, sizeof(*av));
+	av->nominal_period_ns = (nominal_period_ns >= 2000000ULL && nominal_period_ns <= 200000000ULL) ?
+	    nominal_period_ns : 33333333ULL;
+	av->pll_period_ns = (double)av->nominal_period_ns;
+	av->max_drift_ns = (max_drift_ns >= 250000LL && max_drift_ns <= 10000000LL) ?
+	    max_drift_ns : 2000000LL;
+}
+
+uint64_t
+isp_av_sync_step(struct isp_av_sync *av, uint64_t raw_ns, uint64_t seq, uint64_t nominal_period_ns)
+{
+	if (av == NULL) {
+		return raw_ns;
+	}
+	uint64_t nom = (nominal_period_ns >= 2000000ULL && nominal_period_ns <= 200000000ULL) ?
+	    nominal_period_ns : (av->nominal_period_ns ? av->nominal_period_ns : 33333333ULL);
+	if (av->max_drift_ns <= 0) {
+		av->max_drift_ns = 2000000LL;
+	}
+	if (!av->valid) {
+		av->nominal_period_ns = nom;
+		av->pll_period_ns = (double)nom;
+		av->last_pts_ns = raw_ns;
+		av->last_raw_ns = raw_ns;
+		av->last_seq = seq;
+		av->last_drift_ns = 0;
+		av->valid = true;
+		return raw_ns;
+	}
+	/* If nominal frame period changed (e.g. AE low-light frame-rate drop), smoothly rebase */
+	if (nom != av->nominal_period_ns) {
+		av->nominal_period_ns = nom;
+		av->pll_period_ns = (double)nom;
+	}
+
+	uint64_t seq_delta = (seq > av->last_seq) ? (seq - av->last_seq) : 1ULL;
+	if (seq_delta > 1ULL && seq_delta <= 60ULL) {
+		av->drop_count += (seq_delta - 1ULL);
+	}
+	if (seq_delta > 60ULL || raw_ns <= av->last_raw_ns) {
+		uint64_t pts = raw_ns > av->last_pts_ns ? raw_ns : (av->last_pts_ns + 1000ULL);
+		av->resync_count++;
+		av->pll_period_ns = (double)nom;
+		av->last_pts_ns = pts;
+		av->last_raw_ns = raw_ns;
+		av->last_seq = seq;
+		av->last_drift_ns = (int64_t)pts - (int64_t)raw_ns;
+		return pts;
+	}
+
+	uint64_t pred_ns = av->last_pts_ns + (uint64_t)llround((double)seq_delta * av->pll_period_ns);
+	int64_t err_ns = (int64_t)raw_ns - (int64_t)pred_ns;
+	if (err_ns > (int64_t)(nom * 2ULL) || err_ns < -(int64_t)(nom * 2ULL)) {
+		uint64_t pts = raw_ns > av->last_pts_ns ? raw_ns : (av->last_pts_ns + 1000ULL);
+		av->resync_count++;
+		av->pll_period_ns = (double)nom;
+		av->last_pts_ns = pts;
+		av->last_raw_ns = raw_ns;
+		av->last_seq = seq;
+		av->last_drift_ns = (int64_t)pts - (int64_t)raw_ns;
+		return pts;
+	}
+
+	/* Bounded PI slew: absorb +-4 ms IRQ jitter while tracking crystal skew up to +-500 ppm */
+	int64_t corr = err_ns / 8;
+	if (corr > 200000LL) corr = 200000LL;
+	if (corr < -200000LL) corr = -200000LL;
+	av->pll_period_ns += ((double)err_ns / (double)seq_delta) * 0.002;
+	double min_p = (double)nom * 0.9995;
+	double max_p = (double)nom * 1.0005;
+	if (av->pll_period_ns < min_p) av->pll_period_ns = min_p;
+	if (av->pll_period_ns > max_p) av->pll_period_ns = max_p;
+
+	int64_t cand = (int64_t)pred_ns + corr;
+	/* Hard wall-clock drift guard: |emitted_pts - raw_ns| <= max_drift_ns (2.0 ms) */
+	int64_t drift = cand - (int64_t)raw_ns;
+	if (drift > av->max_drift_ns) {
+		cand = (int64_t)raw_ns + av->max_drift_ns;
+	} else if (drift < -av->max_drift_ns) {
+		cand = (int64_t)raw_ns - av->max_drift_ns;
+	}
+	if (cand < 0) cand = 0;
+	uint64_t pts = (uint64_t)cand;
+	if (pts <= av->last_pts_ns) {
+		pts = av->last_pts_ns + 1000ULL;
+	}
+
+	int64_t final_drift = (int64_t)pts - (int64_t)raw_ns;
+	uint64_t abs_d = final_drift < 0 ? (uint64_t)(-final_drift) : (uint64_t)final_drift;
+	if (abs_d > av->max_abs_drift_ns) {
+		av->max_abs_drift_ns = abs_d;
+	}
+	av->last_drift_ns = final_drift;
+	av->last_pts_ns = pts;
+	av->last_raw_ns = raw_ns;
+	av->last_seq = seq;
+	return pts;
 }

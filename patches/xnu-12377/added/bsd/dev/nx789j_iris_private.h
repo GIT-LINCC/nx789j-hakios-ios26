@@ -301,6 +301,22 @@ typedef uintptr_t vm_offset_t;
 #define HFI_COLOR_FMT_NV12               1u
 #define HFI_COLOR_FMT_P010               3u
 
+/* Upstream Linux qcom/iris HFI Gen2 luma/chroma bit-depth & ITU-T H.273 colorimetry enums */
+#define HFI_BIT_DEPTH_8                  ((8u << 16) | 8u)
+#define HFI_BIT_DEPTH_10                 ((10u << 16) | 10u)
+
+#define HFI_PRIMARIES_BT709              1u
+#define HFI_PRIMARIES_BT2020             9u
+#define HFI_PRIMARIES_SMPTE_EG431_1      12u    /* Display P3 D65 */
+
+#define HFI_TRANSFER_BT709               1u
+#define HFI_TRANSFER_SRGB_SYCC           13u
+#define HFI_TRANSFER_SMPTE_ST2084_PQ     16u
+#define HFI_TRANSFER_BT2100_2_HLG        18u
+
+#define HFI_MATRIX_COEFF_BT709           1u
+#define HFI_MATRIX_COEFF_BT2020_NCL      9u
+
 #define HFI_RC_VBR_CFR                   0u
 #define HFI_RC_CBR_CFR                   1u
 
@@ -457,6 +473,7 @@ struct iris_session {
 	uint32_t            enc_rc_mode;
 	uint32_t            enc_stage;
 	uint32_t            enc_color_full_range;
+	uint32_t            enc_color_flags;    /* packed IRIS_COLOR_* flags (range, cs, 10-bit P010) */
 	uint32_t            enc_profile;
 	uint32_t            enc_level;
 	uint32_t            last_picture_type;

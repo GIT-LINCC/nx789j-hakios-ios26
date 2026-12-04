@@ -217,8 +217,12 @@ struct device {
 	/* its clock, running while anybody does I/O */
 	unsigned running;               /* how many clients have started I/O */
 	UInt64 anchor;                  /* mach_absolute_time() when the first of them did */
+	UInt64 last_host;               /* monotonic host_time at the end of `periods' (PLL-trimmed) */
 	UInt64 periods;                 /* whole timestamp periods since */
 	UInt64 seed;                    /* clock epoch: incremented each time I/O restarts */
+	Float64 pll_int_ppm;            /* PI integral rate trim (+-100 ppm max) */
+	Float64 pll_trim_ppm;           /* current applied rate trim (+-100 ppm max) */
+	Float64 period_ticks_frac;      /* sub-tick fractional carry for zero rounding drift */
 };
 
 #define CODEC_INPUT_CHANNELS    4       /* matches AID8021 4-mic VAD graphs under ProductIDOverride=9 */
@@ -1001,6 +1005,60 @@ codec_read(int16_t *samples, UInt32 frames)
 	mic_heard += have;
 }
 
+/*
+ * Bounded +-100 ppm PI PLL for /dev/redwood-mic (OBJECT_CODEC):
+ * tracks ADSP audio clock vs APPS 19.2 MHz timer crystal via REDWOOD_MIC_GET_CLOCK so mring stays
+ * centered around target_keep (1920 frames = 40 ms) with <= 2 ms long-term A/V PTS drift and zero
+ * skip/dry glitches across long 4K30/60 video recordings.
+ */
+#define CODEC_PLL_MAX_PPM       100.0
+#define CODEC_PLL_DEADBAND_FR   24      /* +-0.5 ms @ 48 kHz */
+
+static Float64
+codec_pll_step_ppm(Float64 *int_ppm, int64_t fill_frames, int64_t target_keep)
+{
+	int64_t err = fill_frames - target_keep;
+	if (err > 4800) {
+		err = 4800;
+	} else if (err < -4800) {
+		err = -4800;
+	}
+	/* Positive err (ring filling up -> ADSP crystal faster than host) -> positive trim_ppm
+	 * shortens reported host ticks per period so CoreAudio reads slightly faster. */
+	Float64 p_ppm = (Float64)err * 0.15;
+	if (err > CODEC_PLL_DEADBAND_FR || err < -CODEC_PLL_DEADBAND_FR) {
+		*int_ppm += (Float64)err * 0.02;
+		if (*int_ppm > CODEC_PLL_MAX_PPM) {
+			*int_ppm = CODEC_PLL_MAX_PPM;
+		} else if (*int_ppm < -CODEC_PLL_MAX_PPM) {
+			*int_ppm = -CODEC_PLL_MAX_PPM;
+		}
+	}
+	Float64 total = *int_ppm + p_ppm;
+	if (total > CODEC_PLL_MAX_PPM) {
+		total = CODEC_PLL_MAX_PPM;
+	} else if (total < -CODEC_PLL_MAX_PPM) {
+		total = -CODEC_PLL_MAX_PPM;
+	}
+	return total;
+}
+
+static void
+codec_pll_poll(struct device *d)
+{
+	struct redwood_mic_clock mc;
+
+	if (mic < 0) {
+		return;
+	}
+	memset(&mc, 0, sizeof(mc));
+	if (ioctl(mic, REDWOOD_MIC_GET_CLOCK, &mc) < 0 || mc.primed == 0u || mc.target_keep == 0u) {
+		return;
+	}
+	int64_t fill = (int64_t)(mc.written_frames - mc.read_frames);
+	d->pll_trim_ppm = codec_pll_step_ppm(&d->pll_int_ppm, fill, (int64_t)mc.target_keep);
+}
+
 static OSStatus
 start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unused UInt32 client)
 {
@@ -1012,7 +1070,11 @@ start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unu
 	pthread_mutex_lock(&lock);
 	if (d->running++ == 0) {
 		d->anchor = mach_absolute_time();
+		d->last_host = d->anchor;
 		d->periods = 0;
+		d->pll_int_ppm = 0.0;
+		d->pll_trim_ppm = 0.0;
+		d->period_ticks_frac = 0.0;
 		d->seed++;
 		if (d->object == OBJECT_SPEAKER) {
 			written = refused = 0;
@@ -1037,6 +1099,10 @@ stop_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unus
 	pthread_mutex_lock(&lock);
 	if (d->running != 0 && --d->running == 0) {
 		if (d->object == OBJECT_CODEC) {
+			if (fabs(d->pll_trim_ppm) >= 0.5) {
+				say("redwood: audio: mic PLL final trim %+.1f ppm (int %+.1f ppm)\n",
+				    d->pll_trim_ppm, d->pll_int_ppm);
+			}
 			codec_close();
 		} else if (d->object == OBJECT_SPEAKER) {
 			say("redwood: audio: stopped after %llu.%02llu s (%llu frames not taken by %s)\n", written / REDWOOD_AUDIO_RATE,
@@ -1052,7 +1118,7 @@ static OSStatus
 get_zero_time_stamp(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unused UInt32 client,
     Float64 *sample_time, UInt64 *host_time, UInt64 *seed)
 {
-	Float64 ticks_per_period = ticks_per_frame * TIMESTAMP_PERIOD;
+	Float64 base_period_ticks = ticks_per_frame * TIMESTAMP_PERIOD;
 	UInt64 now = mach_absolute_time();
 	struct device *d = device_of(object);
 
@@ -1062,18 +1128,49 @@ get_zero_time_stamp(__unused AudioServerPlugInDriverRef driver, AudioObjectID ob
 	pthread_mutex_lock(&lock);
 	if (d->anchor == 0) {
 		d->anchor = now;
+		d->last_host = now;
 		d->periods = 0;
+		d->pll_int_ppm = 0.0;
+		d->pll_trim_ppm = 0.0;
+		d->period_ticks_frac = 0.0;
 		if (d->seed == 0) {
 			d->seed = 1;
 		}
-	} else if (now > d->anchor && ticks_per_period > 0.0) {
-		UInt64 elapsed_periods = (UInt64)((Float64)(now - d->anchor) / ticks_per_period);
-		if (elapsed_periods > d->periods) {
-			d->periods = elapsed_periods;
+	} else if (now > d->last_host && base_period_ticks > 0.0) {
+		Float64 eff_period = base_period_ticks * (1.0 - d->pll_trim_ppm * 1e-6);
+		if (eff_period < base_period_ticks * 0.999) {
+			eff_period = base_period_ticks * 0.999;
+		}
+		UInt64 dt = now - d->last_host;
+		if ((Float64)dt >= eff_period) {
+			UInt64 steps = (UInt64)((Float64)dt / eff_period);
+			if (steps > 8) {
+				/* Large wall-clock jump (e.g. wake/resume): catch up cleanly in one step */
+				Float64 adv = (Float64)steps * eff_period + d->period_ticks_frac;
+				UInt64 adv_i = (UInt64)adv;
+				d->period_ticks_frac = adv - (Float64)adv_i;
+				d->last_host += adv_i;
+				d->periods += steps;
+				if (d->object == OBJECT_CODEC) {
+					codec_pll_poll(d);
+				}
+			} else {
+				for (UInt64 k = 0; k < steps; k++) {
+					Float64 adv = eff_period + d->period_ticks_frac;
+					UInt64 adv_i = (UInt64)adv;
+					d->period_ticks_frac = adv - (Float64)adv_i;
+					d->last_host += adv_i;
+					d->periods++;
+					if (d->object == OBJECT_CODEC) {
+						codec_pll_poll(d);
+						eff_period = base_period_ticks * (1.0 - d->pll_trim_ppm * 1e-6);
+					}
+				}
+			}
 		}
 	}
 	*sample_time = (Float64)d->periods * TIMESTAMP_PERIOD;
-	*host_time = d->anchor + (UInt64)((Float64)d->periods * ticks_per_period);
+	*host_time = d->last_host;
 	*seed = d->seed ? d->seed : 1;
 	pthread_mutex_unlock(&lock);
 	return 0;

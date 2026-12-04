@@ -75,6 +75,7 @@ struct isp {
 	float           bias;           /* AE's target times this: the exposure bias asked for (2^EV) */
 	float           zoom;           /* the picture is the middle 1/zoom of the sensor each way (1: the whole of it) */
 	float           eis_dx, eis_dy; /* optional video EIS crop shift in 2x2 Bayer cells (clamped safely inside margin) */
+	float           rs_skew_x, rs_skew_y; /* optional Action Mode rolling-shutter top-to-bottom shear in 2x2 cells */
 	bool            turned;         /* the picture turned half round (a sensor mounted the other way up) */
 	int             rotate_deg;     /* quarter-turn clockwise rotation in degrees (0, 90, 180, 270) */
 	float           ccm[3][3];      /* the colour matrix, camera RGB (white balanced) to linear sRGB; rows sum to 1 */
@@ -215,6 +216,103 @@ void isp_downscale_nv12_slice(const uint8_t *src_y, size_t src_y_stride,
     const uint8_t *src_uv, size_t src_uv_stride, uint32_t src_w, uint32_t src_h,
     uint8_t *dst_y, size_t dst_y_stride, uint8_t *dst_uv, size_t dst_uv_stride,
     uint32_t dst_w, uint32_t dst_h, uint32_t first_row, uint32_t end_row);
+
+/* ---- Phase V3 Pillar 1: True 10-bit P010 HDR10/HLG/BT.2020 ISP & P010 Downscaler -------------------- */
+
+enum isp_hdr_mode {
+	ISP_HDR_SDR_709    = 0, /* 10-bit BT.709 / sRGB OETF + BT.709 YCbCr */
+	ISP_HDR_BT2020_HLG = 1, /* ITU-R BT.2100 HLG OETF + BT.2020 gamut + BT.2020 NCL YCbCr */
+	ISP_HDR_BT2020_PQ  = 2, /* SMPTE ST 2084 PQ (HDR10, 1000-nit peak) + BT.2020 gamut + BT.2020 NCL YCbCr */
+};
+
+/*
+ * Direct 10-bit RAW10 -> MSB-aligned P010 ('x420' video_range=true / 'xf20' video_range=false)
+ * renderer bypassing the 8-bit gamma LUT. y_stride and uv_stride are in BYTES.
+ */
+void isp_render_p010(const struct isp *isp, const struct redwood_camera_frame *f, const uint8_t *raw,
+    uint16_t *y, size_t y_stride_bytes, uint16_t *uv, size_t uv_stride_bytes,
+    uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row,
+    bool video_range, enum isp_hdr_mode hdr_mode);
+
+/* Multi-threaded slice P010 -> P010 downscaler (strides in BYTES, preserves << 6 MSB alignment). */
+void isp_downscale_p010_slice(const uint16_t *src_y, size_t src_y_stride_bytes,
+    const uint16_t *src_uv, size_t src_uv_stride_bytes, uint32_t src_w, uint32_t src_h,
+    uint16_t *dst_y, size_t dst_y_stride_bytes, uint16_t *dst_uv, size_t dst_uv_stride_bytes,
+    uint32_t dst_w, uint32_t dst_h, uint32_t first_row, uint32_t end_row);
+
+/* ---- Phase V3 Pillar 2: Adaptive Time-Lapse Capture Engine ----------------------------------------- */
+
+struct isp_timelapse {
+	bool            active;
+	uint32_t        out_fps;            /* playback fps (default 30) */
+	uint32_t        interval;           /* adaptive decimation: 15 -> 30 -> 60 -> 120 -> 240 -> 480 */
+	uint32_t        max_interval;       /* cap (default 480 = 16 s @ 30 fps) */
+	uint32_t        target_max_frames;  /* doubling threshold (default 900 = 30 s @ 30 fps) */
+	uint32_t        warmup_frames;      /* frames before locking AE/AWB anti-flicker (default 15) */
+	uint64_t        raw_frames;
+	uint64_t        emitted_frames;
+	uint64_t        phase_frames;
+	uint64_t        base_pts_ns;
+	uint32_t        doublings;
+	bool            ae_awb_locked;
+};
+
+void isp_timelapse_init(struct isp_timelapse *tl, uint32_t initial_interval,
+    uint32_t out_fps, uint32_t target_max_frames);
+bool isp_timelapse_step(struct isp_timelapse *tl, uint64_t raw_pts_ns,
+    uint64_t *out_pts_ns, bool *want_lock_3a);
+
+/* ---- Phase V3 Pillar 3: Action Mode Gyro 2nd-Order HPF EIS + Rolling-Shutter Skew ------------------ */
+
+#define ISP_ACTION_GYRO_RING 64u
+
+struct isp_gyro_pt {
+	uint64_t        t_ns;
+	float           wx, wy, wz;     /* rad/s in sensor frame */
+};
+
+struct isp_action_eis {
+	struct isp_gyro_pt ring[ISP_ACTION_GYRO_RING];
+	uint32_t        head;
+	uint32_t        count;
+	uint64_t        last_frame_ns;
+	float           bias_x, bias_y;     /* slow DC bias estimator (rad/s) */
+	float           angle_x, angle_y;   /* integrated angle (rad) */
+	float           hpf1_x, hpf1_y;     /* 1st-stage HPF state */
+	float           hpf2_x, hpf2_y;     /* 2nd-stage HPF state */
+	float           prev_in_x, prev_in_y;
+	float           prev_hpf1_x, prev_hpf1_y;
+	float           fov_deg;            /* horizontal FOV (69.4 deg for OV50E40) */
+	float           readout_sec;        /* rolling-shutter readout time (0.01637 s default) */
+	struct isp_eis  visual_fallback;    /* seamless fallback when SSC gyro absent */
+	bool            gyro_active;
+	bool            valid;
+};
+
+void isp_action_eis_reset(struct isp_action_eis *ae, float fov_deg, float readout_sec);
+void isp_action_eis_push_gyro(struct isp_action_eis *ae, uint64_t t_ns, float wx, float wy, float wz);
+bool isp_action_eis_update(struct isp_action_eis *ae, const struct redwood_camera_frame *f,
+    const uint8_t *raw, uint64_t frame_ns, float zoom, float max_shift_x, float max_shift_y,
+    float *out_dx, float *out_dy, float *out_rs_x, float *out_rs_y);
+
+/* ---- Phase V3 Pillar 4: 4K30/60 Bounded-Drift A/V PTS Tracker (<= 2 ms wall-clock lock) ------------ */
+
+struct isp_av_sync {
+	bool            valid;
+	uint64_t        nominal_period_ns;  /* expected frame interval (e.g. 16,666,667 ns @ 60 fps) */
+	double          pll_period_ns;      /* crystal-tracked filtered period */
+	uint64_t        last_pts_ns;        /* emitted monotonic PTS */
+	uint64_t        last_raw_ns;        /* last hardware capture wall-clock timestamp */
+	uint64_t        last_seq;           /* last sensor frame sequence */
+	int64_t         max_drift_ns;       /* hard drift clamp (default 2,000,000 ns = 2 ms) */
+	int64_t         last_drift_ns;      /* signed (emitted - raw) on latest frame */
+	uint64_t        max_abs_drift_ns;   /* peak |drift| observed since reset */
+	uint64_t        resync_count;       /* count of large-gap snaps */
+	uint64_t        drop_count;         /* cumulative sensor frame drops absorbed */
+};
+
+void isp_av_sync_reset(struct isp_av_sync *av, uint64_t nominal_period_ns, int64_t max_drift_ns);
+uint64_t isp_av_sync_step(struct isp_av_sync *av, uint64_t raw_ns, uint64_t seq, uint64_t nominal_period_ns);
 
 void isp_render_full_nv12(const struct isp *isp, const struct redwood_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
     uint8_t *uv, size_t uv_stride, uint32_t first_row, uint32_t end_row, bool video_range);

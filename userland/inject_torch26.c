@@ -1263,6 +1263,16 @@ static IMP original_src_cfg_set_req_fmt;
 static IMP original_src_cfg_set_cs;
 
 static bool
+hdr10_video_enabled(void)
+{
+	const char *env = getenv("REDWOOD_HDR10_VIDEO");
+	if (env != NULL && env[0] != '\0') {
+		return atoi(env) != 0;
+	}
+	return access("/private/var/tmp/redwood_hdr10_video", F_OK) == 0;
+}
+
+static bool
 is_ten_bit_pixel_format(uint32_t pf)
 {
 	return pf == 0x78343230u /* 'x420' */ ||
@@ -1287,6 +1297,23 @@ coerce_source_format_to_8bit(id fmt)
 	uint32_t pf = ((uint32_t (*)(id, SEL))objc_msgSend)(fmt, fmt_sel);
 	if (!is_ten_bit_pixel_format(pf)) {
 		return nil;
+	}
+	if (hdr10_video_enabled()) {
+		/* Native 10-bit HDR10/HLG P010 ('x420'/'xf20') passes straight to Iris HEVC Main10;
+		 * rewrite only packed 10-bit ('p420'/'p422') or 4:2:2 ('x422') -> planar 'x420' P010. */
+		if (pf == 0x78343230u /* 'x420' */ || pf == 0x78663230u /* 'xf20' */) {
+			return nil;
+		}
+		id fmt10 = ((id (*)(id, SEL, uint32_t))objc_msgSend)(fmt, copy_sel, 0x78343230u /* 'x420' */);
+		if (fmt10 != nil) {
+			static unsigned log10_cnt;
+			if (log10_cnt < 16) {
+				log10_cnt++;
+				say("redwood: media: normalized 10-bit HDR format '%c%c%c%c' -> 'x420' (P010)\n",
+				    pf_ch(pf, 24), pf_ch(pf, 16), pf_ch(pf, 8), pf_ch(pf, 0));
+			}
+		}
+		return fmt10;
 	}
 	id fmt8 = ((id (*)(id, SEL, uint32_t))objc_msgSend)(fmt, copy_sel, 0x34323076u /* '420v' */);
 	if (fmt8 != nil) {
@@ -1318,7 +1345,7 @@ src_cfg_init_xpc(id self, SEL selector, id xpc)
 		CFRelease((CFTypeRef)fmt8);
 	}
 	int cs = ((int (*)(id, SEL))objc_msgSend)(obj, sel_registerName("colorSpace"));
-	if (cs >= 2 || (fmt8 != nil && cs != 0)) {
+	if (!hdr10_video_enabled() && (cs >= 2 || (fmt8 != nil && cs != 0))) {
 		static unsigned cs_log;
 		if (cs_log < 16) {
 			cs_log++;
@@ -1348,7 +1375,7 @@ src_cfg_set_req_fmt(id self, SEL selector, id fmt)
 static void
 src_cfg_set_cs(id self, SEL selector, int cs)
 {
-	if (cs >= 2) {
+	if (!hdr10_video_enabled() && cs >= 2) {
 		cs = 0;
 	}
 	((void (*)(id, SEL, int))original_src_cfg_set_cs)(self, selector, cs);
@@ -1360,10 +1387,17 @@ src_cfg_set_cs(id self, SEL selector, int cs)
  * dyld shared cache (CMCapture -> VideoToolbox). Sanitizing the ObjC videoSettings /
  * compressionSettings dictionaries before VTCompressionSessionCreate forces VCPHEVC onto
  * 8-bit HEVC_Main_AutoLevel + BT.709 SDR (profile_idc=1, bits=8), cutting encode time ~2.5x.
+ * When REDWOOD_HDR10_VIDEO=1 is active, preserves HEVC_Main10 + BT.2020 HLG/PQ for Iris Main10.
  */
 static CFMutableDictionaryRef
 sanitize_hevc_dict(CFDictionaryRef src, bool *changed_out)
 {
+	if (hdr10_video_enabled()) {
+		if (changed_out != NULL) {
+			*changed_out = false;
+		}
+		return NULL;
+	}
 	if (src == NULL || CFGetTypeID(src) != CFDictionaryGetTypeID()) {
 		return NULL;
 	}
