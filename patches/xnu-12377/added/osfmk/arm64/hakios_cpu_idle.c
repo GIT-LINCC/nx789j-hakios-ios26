@@ -148,6 +148,17 @@ hakios_pick_idle_cpu_pure_ex(uint64_t idle_map, uint64_t prime_mask, int pri, in
 			if (perf_idle != 0ULL) {
 				return hakios_lsb_first64(perf_idle);
 			}
+			/*
+			 * v23 P0-B: While screen is dark and all Perf cores are momentarily busy,
+			 * refuse to wake deep-sleeping Prime cores (PSCI C4) for low-priority /
+			 * kernel housekeeping threads (pri < 37 or 80..96). Returning -1 lets
+			 * sched_prim.c:5304-5398 enqueue onto the least-loaded active Perf core
+			 * (deadlock-free via lsb_first(available_map)), eliminating p2p/pmig Prime
+			 * ping-pong while still allowing high-priority wake work (37..79) to spill.
+			 */
+			if (pri < 37 || (pri >= 80 && pri < 97)) {
+				return -1;
+			}
 			return hakios_lsb_first64(idle_map);
 		}
 		tier = hakios_prime_tier_for_pri(pri, mode);

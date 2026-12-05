@@ -1625,19 +1625,17 @@ int main(void) {{
 	/* Bright idle floor strictly preserved */
 	assert(wifi_idle_sleep_us(false, 2000, 8, false, 20) == 8000);
 	assert(wifi_idle_sleep_us(false, 2000, 8, false, 500) == 8000);
-	/* Wave-3 dark/unassociated idle contract 100% preserved (12/18/60 thresholds) */
+	/* v23 P0-B dark/unassociated idle contract (fast 8-step re-entry + 160 ms unjoined dark) */
 	assert(wifi_idle_sleep_us(true, 2000, 6, true, 100) == 2000);
 	assert(wifi_idle_sleep_us(false, 2000, 5, true, 100) == 2000);
 	assert(wifi_idle_sleep_us(false, 2000, 6, false, 11) == 2000);
 	assert(wifi_idle_sleep_us(false, 2000, 6, false, 12) == 8000);
-	assert(wifi_idle_sleep_us(false, 2000, 6, true, 17) == 8000);
-	assert(wifi_idle_sleep_us(false, 2000, 6, true, 18) == 16000);
-	assert(wifi_idle_sleep_us(false, 2000, 6, true, 59) == 16000);
-	assert(wifi_idle_sleep_us(false, 2000, 6, true, 60) == 32000);
+	assert(wifi_idle_sleep_us(false, 2000, 6, true, 3) == 2000);
+	assert(wifi_idle_sleep_us(false, 2000, 6, true, 4) == 160000);
 	assert(wifi_idle_sleep_us(false, 2000, 8, true, 0) == 2000);
-	assert(wifi_idle_sleep_us(false, 2000, 8, true, 12) == 8000);
-	assert(wifi_idle_sleep_us(false, 2000, 8, true, 18) == 16000);
-	assert(wifi_idle_sleep_us(false, 2000, 8, true, 60) == 32000);
+	assert(wifi_idle_sleep_us(false, 2000, 8, true, 4) == 16000);
+	assert(wifi_idle_sleep_us(false, 2000, 8, true, 7) == 16000);
+	assert(wifi_idle_sleep_us(false, 2000, 8, true, 8) == 80000);
 	/* Pre-assoc / custom override respected */
 	assert(wifi_idle_sleep_us(true, 1234, 8, false, 0) == 1234);
 	assert(wifi_idle_sleep_us(false, 2000, 5, false, 0) == 2000);

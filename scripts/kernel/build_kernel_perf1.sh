@@ -997,6 +997,11 @@ groups = {
         "_hakios_bb_bridge_set_tx_wake_cb",
         "_qcom_usb_wake_worker",
     ],
+    "v23_sysopt_pwr_upgrades": [
+        "_hakios_dada_cpu_panel_wake",
+        "_hakios_nx789j_touch_panel_wake",
+        "_hakios_fb_panel_wake",
+    ],
     "gpu_g11_zpool": [
         "__ZL24redwood_gpu_zpool_workerPvi",
         "__ZL32sysctl__hw_redwood_gpu_zpool_hit",
@@ -1046,6 +1051,7 @@ if [ "$SKIP_TESTS" -eq 0 ]; then
     scripts/kernel/test_sysopt_wave6_host.py \
     scripts/kernel/test_sysopt_wave7_host.py \
     scripts/kernel/test_sysopt_wave8_host.py \
+    scripts/kernel/test_sysopt_wave9_host.py \
     scripts/kernel/test_audio_adsp_idle_host.py \
     scripts/kernel/test_v22_usb_torch_idle_host.py \
     scripts/kernel/test_p1_t124_host.py \

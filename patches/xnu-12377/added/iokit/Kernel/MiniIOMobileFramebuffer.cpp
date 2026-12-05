@@ -2172,6 +2172,18 @@ MiniIOMobileFramebufferPowerOff(void)
 
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 
+/* ---- Pure VSync period helper (host-testable, FP_ARITH=0) -------------------------------------- */
+static inline uint64_t
+fb_vsync_period_ns(bool panel_off, uint32_t refresh_hz)
+{
+	if (panel_off) {
+		return 2000000000ULL;   /* v23 P0-B: 0.5 Hz (2000 ms) dark keepalive; instant wake via hakios_fb_panel_wake() */
+	}
+	uint32_t hz = refresh_hz != 0u ? refresh_hz : 60u;
+	return 1000000000ULL / (uint64_t)hz;
+}
+/* ---- End pure VSync period helper -------------------------------------------------------------- */
+
 class IOMobileFramebufferUserClient : public IOUserClient
 {
 	OSDeclareDefaultStructors(IOMobileFramebufferUserClient);
@@ -2193,6 +2205,7 @@ class IOMobileFramebufferUserClient : public IOUserClient
 	void armVSync(void);
 
 public:
+	void wakeVSyncOnPanelOn(void);
 	virtual bool initWithTask(task_t owningTask, void * securityID, UInt32 type, OSDictionary * properties) APPLE_KEXT_OVERRIDE;
 	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
@@ -2203,6 +2216,79 @@ public:
 };
 
 OSDefineMetaClassAndStructors(IOMobileFramebufferUserClient, IOUserClient);
+
+/* Active VSync client registry (lock order: gFBClientsLock -> client->fLock; never nested in clientClose). */
+#define kFBMaxTrackedClients 16u
+static IOLock * gFBClientsLock;
+static IOMobileFramebufferUserClient * gFBClients[kFBMaxTrackedClients];
+
+static void
+fbRegisterClient(IOMobileFramebufferUserClient * client)
+{
+	if (gFBClientsLock == NULL || client == NULL) {
+		return;
+	}
+	IOLockLock(gFBClientsLock);
+	for (unsigned i = 0; i < kFBMaxTrackedClients; i++) {
+		if (gFBClients[i] == client) {
+			IOLockUnlock(gFBClientsLock);
+			return;
+		}
+	}
+	for (unsigned i = 0; i < kFBMaxTrackedClients; i++) {
+		if (gFBClients[i] == NULL) {
+			gFBClients[i] = client;
+			break;
+		}
+	}
+	IOLockUnlock(gFBClientsLock);
+}
+
+static void
+fbUnregisterClient(IOMobileFramebufferUserClient * client)
+{
+	if (gFBClientsLock == NULL || client == NULL) {
+		return;
+	}
+	IOLockLock(gFBClientsLock);
+	for (unsigned i = 0; i < kFBMaxTrackedClients; i++) {
+		if (gFBClients[i] == client) {
+			gFBClients[i] = NULL;
+		}
+	}
+	IOLockUnlock(gFBClientsLock);
+}
+
+void
+IOMobileFramebufferUserClient::wakeVSyncOnPanelOn(void)
+{
+	if (fLock == NULL) {
+		return;
+	}
+	IOLockLock(fLock);
+	if (fVSyncRunning && !fClosed && fVSyncCall != NULL) {
+		fVSyncTime = 0;
+		armVSync();
+	}
+	IOLockUnlock(fLock);
+}
+
+extern "C" void hakios_fb_panel_wake(void);
+extern "C" void
+hakios_fb_panel_wake(void)
+{
+	if (gFBClientsLock == NULL) {
+		return;
+	}
+	IOLockLock(gFBClientsLock);
+	for (unsigned i = 0; i < kFBMaxTrackedClients; i++) {
+		IOMobileFramebufferUserClient * c = gFBClients[i];
+		if (c != NULL) {
+			c->wakeVSyncOnPanelOn();
+		}
+	}
+	IOLockUnlock(gFBClientsLock);
+}
 
 bool
 IOMobileFramebufferUserClient::initWithTask(task_t owningTask, void * securityID, UInt32 type, OSDictionary * properties)
@@ -2228,7 +2314,11 @@ IOMobileFramebufferUserClient::start(IOService * provider)
 	}
 	fLock = IOLockAlloc();
 	fVSyncCall = thread_call_allocate(&IOMobileFramebufferUserClient::vsyncFired, this);
-	return fLock != NULL && fVSyncCall != NULL;
+	if (fLock == NULL || fVSyncCall == NULL) {
+		return false;
+	}
+	fbRegisterClient(this);
+	return true;
 }
 
 IOReturn
@@ -2239,6 +2329,7 @@ IOMobileFramebufferUserClient::clientClose(void)
 		fClosed = true;
 		IOLockUnlock(fLock);
 	}
+	fbUnregisterClient(this);
 	if (fVSyncCall != NULL) {
 		thread_call_cancel_wait(fVSyncCall);
 	}
@@ -2251,6 +2342,7 @@ IOMobileFramebufferUserClient::clientClose(void)
 void
 IOMobileFramebufferUserClient::free(void)
 {
+	fbUnregisterClient(this);
 	if (fVSyncCall != NULL) {
 		thread_call_cancel_wait(fVSyncCall);
 		thread_call_free(fVSyncCall);
@@ -2304,9 +2396,9 @@ IOMobileFramebufferUserClient::armVSync(void)
 		fVSyncRunning = false;
 		return;
 	}
-	/* one refresh after the last; pace down to 2 Hz while the OLED panel is off to eliminate 120 Hz wakeups */
-	uint32_t hz = hakios_dada_panel_is_off() ? 2u : refreshHz();
-	nanoseconds_to_absolutetime(NSEC_PER_SEC / hz, &period);
+	/* one refresh after the last; pace down to 0.5 Hz (2000 ms) while OLED is off; instant wake via hakios_fb_panel_wake() */
+	uint64_t period_ns = fb_vsync_period_ns(hakios_dada_panel_is_off(), refreshHz());
+	nanoseconds_to_absolutetime(period_ns, &period);
 	fVSyncTime += period;
 	if (fVSyncTime <= now || fVSyncTime > now + 2 * period) {
 		fVSyncTime = now + period;
@@ -2772,6 +2864,9 @@ static SYSCTL_PROC(_hw, OID_AUTO, nx789j_fb_swapwait,
 void
 MiniIOMobileFramebufferStart(IOService * provider)
 {
+	if (gFBClientsLock == NULL) {
+		gFBClientsLock = IOLockAlloc();
+	}
 	IOMobileFramebuffer * fb = OSTypeAlloc(IOMobileFramebuffer);
 
 	if (fb == NULL || !fb->init() || !fb->attach(provider)) {

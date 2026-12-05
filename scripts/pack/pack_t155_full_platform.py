@@ -188,10 +188,13 @@ drop_args = set(json.loads(sys.argv[5]))
 drop_prefixes = (
     "mpss_probe=", "mpss_keep=", "mpss_probe_timeout=",
     "bb_efs=", "bb=", "bb_ipa=", "bb_fake_boot=", "bb_ap_media=",
-    "epoch=", "nxlog-id=",
+    "epoch=", "nxlog-id=", "dadawifi_aspm=",
 )
 drop_exact = {{"dadawifi_staps=200", "caenv=CA_DISABLE_TILE_SHADERS=1"}} | drop_args
 tokens = [t for t in base_tokens if not t.startswith(drop_prefixes) and t not in drop_exact]
+has_custom_aspm = any(t.startswith("dadawifi_aspm=") for t in add_args)
+if not has_custom_aspm and "dadawifi_aspm=2" not in drop_args:
+    tokens.append("dadawifi_aspm=2")
 tokens.extend([
     "mpss_probe=6",
     "bb_efs=1",
@@ -988,10 +991,13 @@ drop_args = set(json.loads(sys.argv[5]))
 drop_prefixes = (
     "mpss_probe=", "mpss_keep=", "mpss_probe_timeout=",
     "bb_efs=", "bb=", "bb_ipa=", "bb_fake_boot=", "bb_ap_media=",
-    "epoch=", "nxlog-id=",
+    "epoch=", "nxlog-id=", "dadawifi_aspm=",
 )
 drop_exact = {{"dadawifi_staps=200", "caenv=CA_DISABLE_TILE_SHADERS=1"}} | drop_args
 tokens = [t for t in base_tokens if not t.startswith(drop_prefixes) and t not in drop_exact]
+has_custom_aspm = any(t.startswith("dadawifi_aspm=") for t in add_args)
+if not has_custom_aspm and "dadawifi_aspm=2" not in drop_args:
+    tokens.append("dadawifi_aspm=2")
 tokens.extend([
     "mpss_probe=6",
     "bb_efs=1",

@@ -754,6 +754,23 @@ say_summary(void)
 	    bus.reads ? bus.total_ns / bus.reads / 1000 : 0, bus.longest_ns / 1000, bus.failed);
 }
 
+/* ---- Pure button dark-poll cadence (host-testable, FP_ARITH=0, zero PMIC writes) --------------- */
+/*
+ * v23 P0-B: drop dark idle poll from 100 ms (10 Hz) to 200 ms (5 Hz), while snapping immediately
+ * to 10 ms whenever ANY key is held or has a 1-sample raw edge pending debounce confirmation
+ * (button_look() requires 2 identical samples) or the RedMagic slider has a pending state/haptic
+ * transition. Cuts dark 2-sample confirm window from 400 ms -> 10 ms with zero PMIC writes.
+ */
+static inline uint32_t
+redwood_buttons_poll_ms(bool panel_dark, bool active_or_pending)
+{
+	if (!panel_dark) {
+		return 25u;
+	}
+	return active_or_pending ? 10u : 200u;
+}
+/* ---- End pure button dark-poll cadence --------------------------------------------------------- */
+
 static void
 buttons_thread(void *parameter, __unused wait_result_t result)
 {
@@ -837,7 +854,16 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 		}
 		{
 			extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
-			uint32_t pause_ms = (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off()) ? 100u : 25u;
+			bool dark = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
+			bool active_or_pending =
+			    power.down || volume_up.down || volume_down.down ||
+			    (power.usable && power.last != power.down) ||
+			    (volume_up.usable && volume_up.last != volume_up.down) ||
+			    (volume_down.usable && volume_down.last != volume_down.down) ||
+			    rm_slider.haptic_clear_pending ||
+			    (rm_slider.usable && rm_slider.cand_valid &&
+			        (!rm_slider.initialized || rm_slider.cand_muted != rm_slider.muted));
+			uint32_t pause_ms = redwood_buttons_poll_ms(dark, active_or_pending);
 			delay_for_interval(pause_ms, NSEC_PER_MSEC);
 		}
 	}

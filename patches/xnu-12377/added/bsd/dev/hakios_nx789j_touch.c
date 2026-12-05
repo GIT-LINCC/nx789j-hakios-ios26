@@ -33,6 +33,7 @@
  */
 #ifndef HOST_TOUCH_TEST
 #include <kern/clock.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
@@ -1595,6 +1596,38 @@ micros_now(void)
 	return ns / 1000;
 }
 
+static int g_touch_panel_event;
+static volatile uint32_t g_touch_panel_wake;
+
+void hakios_nx789j_touch_panel_wake(void);
+
+void
+hakios_nx789j_touch_panel_wake(void)
+{
+	if (__atomic_exchange_n(&g_touch_panel_wake, 1u, __ATOMIC_ACQ_REL) == 0u) {
+		thread_wakeup((event_t)&g_touch_panel_event);
+	}
+}
+
+static void
+touch_wait_dark_us(uint32_t sleep_us)
+{
+	uint64_t deadline = 0;
+
+	if (__atomic_exchange_n(&g_touch_panel_wake, 0u, __ATOMIC_ACQ_REL) != 0u) {
+		return;
+	}
+	clock_interval_to_deadline(sleep_us, NSEC_PER_USEC, &deadline);
+	assert_wait_deadline((event_t)&g_touch_panel_event, THREAD_UNINT, deadline);
+	if (__atomic_load_n(&g_touch_panel_wake, __ATOMIC_ACQUIRE) != 0u) {
+		clear_wait(current_thread(), THREAD_AWAKENED);
+		__atomic_store_n(&g_touch_panel_wake, 0u, __ATOMIC_RELEASE);
+		return;
+	}
+	(void)thread_block(THREAD_CONTINUE_NULL);
+	(void)__atomic_exchange_n(&g_touch_panel_wake, 0u, __ATOMIC_ACQ_REL);
+}
+
 /* Pure idle fallback cadence: 100 ms when TLMM edge-latch is armed (6.25x fewer idle bitbang SPI reads,
  * 0 ms added touch latency since first touch latches GPIO_INTR_STATUS immediately); 16 ms if unlatched. */
 static inline uint32_t
@@ -1605,7 +1638,8 @@ nx789j_touch_idle_fallback_us(bool latched)
 
 /*
  * Pure adaptive touch loop sleep cadence (us):
- *   - Panel dark & no finger down: 200 ms (5 Hz) — cuts dark-screen wakeups 4x vs 50 ms.
+ *   - Panel dark & no finger down: 1000 ms (1 Hz, v23 P0-B; screen-on wakes immediately via
+ *     hakios_nx789j_touch_panel_wake() -> <1 ms wake latency).
  *   - Active finger down or within 2 s of touch (typing/scrolling/gaming): exact poll_us (default 2 ms / 500 Hz).
  *   - Bright idle 2..15 s (or unlatched): 6 ms (<1 frame at 120 Hz).
  *   - Bright deep idle >15 s with TLMM edge-latch armed: 12 ms (halves bright idle polling while
@@ -1616,7 +1650,7 @@ nx789j_touch_sleep_us(uint32_t poll_us, bool panel_dark, bool contact_down,
     bool int_latched, bool have_last_touch, uint64_t since_touch_ms)
 {
 	if (panel_dark && !contact_down) {
-		return 200000u;
+		return 1000000u;
 	}
 	if (contact_down) {
 		return poll_us;
@@ -1694,7 +1728,7 @@ nx789j_touch_thread(__unused void *parameter, __unused wait_result_t result)
 		uint64_t now_us;
 
 		if (panel_dark && !any_contact_down()) {
-			sleep_us(nx789j_touch_sleep_us(poll_us, true, false, int_latched, false, 0ULL));
+			touch_wait_dark_us(nx789j_touch_sleep_us(poll_us, true, false, int_latched, false, 0ULL));
 			continue;
 		}
 		/* Wall-clock fallback: 100 ms idle when edge-latched (16 ms unlatched), 8 ms while touching. */

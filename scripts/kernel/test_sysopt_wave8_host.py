@@ -74,7 +74,7 @@ def test_static_invariants() -> None:
     assert "#include <kern/sched_prim.h>" in bt_s
     assert "bt_pump_wait_us(" in bt_s and "bt_pump_wake();" in bt_s
     assert "return dark ? 45000u : 8000u;" in bt_s
-    assert "if (quiet >= 120u)" in wifi_s and "return 80000u;" in wifi_s
+    assert "return (quiet < 4u) ? poll_us : 160000u;" in wifi_s and "return 80000u;" in wifi_s
     assert "rw_sensors_worker_sleep_ms(" in sns_s and "void\nredwood_sensors_panel_wake(void)" in sns_s
     print(f"  [1/2] Static LF=clean, lock-order & Wave-8/v22 P1-6 source invariants PASS ({len(files)} files)")
 
@@ -158,11 +158,12 @@ static void test_cpu_idle_dark_policy(void) {{
     assert(!hakios_should_override_idle_hint_pure_ex(5, nx_prime, nx_prime, 47, 1, true));/* Perf busy */
     assert(!hakios_should_override_idle_hint_pure_ex(5, nx_all, nx_prime, 47, 0, true));  /* mode=0 off */
 
-    /* 4. Dark mode pick_idle_cpu: packs all non-RT onto Perf; spills to Prime only if all Perf busy */
+    /* 4. Dark mode pick_idle_cpu: packs all non-RT onto Perf; v23 blocks Prime spill for pri<37 & 80..96 */
     for (int pri = 0; pri < 97; pri++) {{
         assert(hakios_pick_idle_cpu_pure_ex(nx_all, nx_prime, pri, 1, &rr, true) == 0);
         assert(hakios_pick_idle_cpu_pure_ex(nx_all, nx_prime, pri, 2, &rr, true) == 0);
-        assert(hakios_pick_idle_cpu_pure_ex(nx_prime, nx_prime, pri, 1, &rr, true) == 5);
+        int expect_spill = (pri < 37 || (pri >= 80 && pri < 97)) ? -1 : 5;
+        assert(hakios_pick_idle_cpu_pure_ex(nx_prime, nx_prime, pri, 1, &rr, true) == expect_spill);
     }}
     /* 100k-step randomized dark standby simulation: threads starting on Prime drain to Perf once,
        then steady-state Perf->Prime == 0 and steady-state pmig == 0 */
@@ -199,19 +200,19 @@ static void test_bt_wifi_sensors_dark_cadence(void) {{
     assert(bt_pump_sleep_us(0u, false, false, false) == 25000u);
     assert(bt_pump_sleep_us(0u, false, false, true) == 100000u);
 
-    /* Wi-Fi dark ramp preserving Wave-3 quiet=60 -> 32 ms and adding quiet>=120 -> 80 ms */
+    /* Wi-Fi v23 fast 8-step dark re-entry (unjoined 160 ms @ quiet>=4; assoc 2->16->80 ms @ quiet>=8) */
     assert(wifi_idle_sleep_us(true, 2000u, 8u, true, 500u) == 2000u);
     assert(wifi_idle_sleep_us(false, 2000u, 5u, true, 500u) == 2000u);
     assert(wifi_idle_sleep_us(false, 2000u, 8u, false, 0u) == 150u);
     assert(wifi_idle_sleep_us(false, 2000u, 8u, false, 20u) == 8000u);
     assert(wifi_idle_sleep_us(false, 2000u, 8u, false, 500u) == 8000u);
-    assert(wifi_idle_sleep_us(false, 2000u, 6u, true, 11u) == 2000u);
-    assert(wifi_idle_sleep_us(false, 2000u, 6u, true, 12u) == 8000u);
-    assert(wifi_idle_sleep_us(false, 2000u, 6u, true, 18u) == 16000u);
-    assert(wifi_idle_sleep_us(false, 2000u, 6u, true, 60u) == 32000u);
-    assert(wifi_idle_sleep_us(false, 2000u, 6u, true, 119u) == 32000u);
-    assert(wifi_idle_sleep_us(false, 2000u, 6u, true, 120u) == 80000u);
-    assert(wifi_idle_sleep_us(false, 2000u, 8u, true, 120u) == 80000u);
+    assert(wifi_idle_sleep_us(false, 2000u, 6u, true, 3u) == 2000u);
+    assert(wifi_idle_sleep_us(false, 2000u, 6u, true, 4u) == 160000u);
+    assert(wifi_idle_sleep_us(false, 2000u, 7u, true, 4u) == 160000u);
+    assert(wifi_idle_sleep_us(false, 2000u, 8u, true, 3u) == 2000u);
+    assert(wifi_idle_sleep_us(false, 2000u, 8u, true, 4u) == 16000u);
+    assert(wifi_idle_sleep_us(false, 2000u, 8u, true, 7u) == 16000u);
+    assert(wifi_idle_sleep_us(false, 2000u, 8u, true, 8u) == 80000u);
     assert(wifi_idle_sleep_us(false, 2000u, 8u, true, 10000u) == 80000u);
 
     /* Sensors supervisory loop cadence */

@@ -4072,6 +4072,102 @@ hakios_dada_wifi_note(const char *what)
 	say("note: %s\n", what);
 }
 
+/* ---- Pure Wi-Fi PCIe L1SS capability & timing calculator (host-testable, FP_ARITH=0) ----------- */
+struct wifi_l1ss_plan {
+	uint32_t rp_ctl1;
+	uint32_t rp_ctl2;
+	uint32_t ep_ctl1;
+	uint32_t ep_ctl2;
+	uint32_t en_mask;
+	uint32_t cm_restore_us;
+	uint32_t t_power_on_us;
+};
+
+static inline uint32_t
+wifi_l1ss_decode_tpo_us(uint32_t cap_reg)
+{
+	uint32_t scale = (cap_reg >> 16) & 3u;
+	uint32_t val = (cap_reg >> 19) & 0x1fu;
+	uint32_t unit = (scale == 0u) ? 2u : (scale == 1u) ? 10u : (scale == 2u) ? 100u : 0u;
+
+	return val * unit;
+}
+
+static inline uint32_t
+wifi_l1ss_encode_ctl2(uint32_t cur_ctl2, uint32_t tpo_us)
+{
+	uint32_t scale, val;
+
+	if (tpo_us <= 62u) {
+		scale = 0u;
+		val = (tpo_us + 1u) / 2u;
+	} else if (tpo_us <= 310u) {
+		scale = 1u;
+		val = (tpo_us + 9u) / 10u;
+	} else {
+		scale = 2u;
+		val = (tpo_us + 99u) / 100u;
+		if (val > 31u) {
+			val = 31u;
+		}
+	}
+	return (cur_ctl2 & ~0xfbu) | ((val & 0x1fu) << 3) | (scale & 3u);
+}
+
+/*
+ * PCIe 5.0 sec. 5.5.4 / 7.8.3 compliant L1.1/L1.2 register computation:
+ *   - Verifies both RP and EP expose L1 PM Substates extended cap (ID 0x001E) with L1_PM_SS=1.
+ *   - Intersects supported substates (bits 3:0); optionally masks out L1.2 (bits 0,2) if !allow_l12.
+ *   - Computes RP Common_Mode_Restore_Time = max(rp_cm, ep_cm) with 70 us (0x46) conservative floor.
+ *   - Computes T_POWER_ON = max(rp_tpo, ep_tpo) with 100 us conservative floor for L1SS_CTL2.
+ */
+static inline bool
+wifi_calc_l1ss_regs(uint32_t rp_hdr, uint32_t rp_cap, uint32_t rp_ctl1_cur, uint32_t rp_ctl2_cur,
+    uint32_t ep_hdr, uint32_t ep_cap, uint32_t ep_ctl1_cur, uint32_t ep_ctl2_cur,
+    uint32_t ltr_thresh, bool allow_l12, struct wifi_l1ss_plan *out)
+{
+	uint32_t en, rp_cm, ep_cm, cm, rp_tpo, ep_tpo, tpo;
+
+	if (out == NULL) {
+		return false;
+	}
+	if ((rp_hdr & 0xffffu) != 0x001eu || (ep_hdr & 0xffffu) != 0x001eu) {
+		return false;
+	}
+	if ((rp_cap & 0x10u) == 0u || (ep_cap & 0x10u) == 0u) {
+		return false;
+	}
+	en = (rp_cap & ep_cap) & 0x0fu;
+	if (!allow_l12) {
+		en &= ~0x05u;   /* keep L1.1 only (bits 1,3) */
+	}
+	if (en == 0u) {
+		return false;
+	}
+	rp_cm = (rp_cap >> 8) & 0xffu;
+	ep_cm = (ep_cap >> 8) & 0xffu;
+	cm = rp_cm > ep_cm ? rp_cm : ep_cm;
+	if (cm == 0u) {
+		cm = 0x46u;     /* Android SM8750 RP 70 us fallback */
+	}
+	rp_tpo = wifi_l1ss_decode_tpo_us(rp_cap);
+	ep_tpo = wifi_l1ss_decode_tpo_us(ep_cap);
+	tpo = rp_tpo > ep_tpo ? rp_tpo : ep_tpo;
+	if (tpo < 100u) {
+		tpo = 100u;     /* conservative 100 us T_POWER_ON floor */
+	}
+	ltr_thresh &= 0xe3ff0000u;
+	out->rp_ctl1 = (rp_ctl1_cur & 0x1c0000f0u) | ltr_thresh | (cm << 8) | en;
+	out->ep_ctl1 = (ep_ctl1_cur & 0x1c00fff0u) | ltr_thresh | en;
+	out->rp_ctl2 = wifi_l1ss_encode_ctl2(rp_ctl2_cur, tpo);
+	out->ep_ctl2 = wifi_l1ss_encode_ctl2(ep_ctl2_cur, tpo);
+	out->en_mask = en;
+	out->cm_restore_us = cm;
+	out->t_power_on_us = tpo;
+	return true;
+}
+/* ---- End pure Wi-Fi PCIe L1SS capability & timing calculator ----------------------------------- */
+
 /* ---- Pure Wi-Fi driver idle poll cadence (host-testable, FP_ARITH=0) ---------------------------- */
 static inline uint32_t
 wifi_idle_sleep_us(bool poll_custom, uint32_t poll_us, uint32_t stage, bool dark, uint32_t quiet)
@@ -4082,8 +4178,7 @@ wifi_idle_sleep_us(bool poll_custom, uint32_t poll_us, uint32_t stage, bool dark
 	/*
 	 * Active-burst holdover (associated & bright): right after traffic moves, keep sub-ms polling
 	 * (150 us x4 -> 500 us x4 -> 1000 us x4 -> 2000 us x8 = ~22.6 ms) so back-to-back TCP/A-MPDU
-	 * bursts never hit a 2 ms sleep cliff, while strictly preserving the Wave-3 idle contract
-	 * (12 -> 8 ms bright / 18 -> 16 ms / 60 -> 32 ms dark) for unassociated & dark states.
+	 * bursts never hit a 2 ms sleep cliff.
 	 */
 	if (stage >= 8u && !dark) {
 		if (quiet < 4u) {
@@ -4100,19 +4195,27 @@ wifi_idle_sleep_us(bool poll_custom, uint32_t poll_us, uint32_t stage, bool dark
 		}
 		return 8000u;
 	}
-	if (quiet < 12u) {
-		return poll_us;
-	}
+	/*
+	 * v23 P0-B dark-screen fast re-entry backoff:
+	 *   - Unjoined dark standby (stage 6..7, NOT active scan stage 5): 4 ticks grace -> 160 ms (6.25 Hz).
+	 *   - Associated dark standby (stage >= 8): compress 120-step (2.66 s) ramp to 8 steps (72 ms):
+	 *     4x poll_us (8 ms burst drain) -> 4x 16 ms (64 ms tail) -> 80 ms (12.5 Hz, <100 ms DTIM);
+	 *     TX and screen-on still wake immediately via wifi_poll_event.
+	 */
 	if (dark) {
-		if (quiet >= 120u) {
-			return 80000u;  /* v22 P1-6 deep dark standby (12.5 Hz, <100 ms DTIM); TX wakes via wifi_poll_event */
+		if (stage < 8u) {
+			return (quiet < 4u) ? poll_us : 160000u;
 		}
-		if (quiet >= 60u) {
-			return 32000u;  /* dark idle (~31 Hz): preserves Wave-3 quiet=60 contract */
+		if (quiet < 4u) {
+			return poll_us;
 		}
-		if (quiet >= 18u) {
+		if (quiet < 8u) {
 			return 16000u;
 		}
+		return 80000u;
+	}
+	if (quiet < 12u) {
+		return poll_us;
 	}
 	return 8000u;
 }
@@ -4288,16 +4391,39 @@ driver(void)
 				aspm_done = true;
 				(void)PE_parse_boot_argn("dadawifi_aspm", &aspm, sizeof(aspm));
 				if (aspm >= 1 && ep_dbi != 0 && ep_conf != 0) {
+					bool l1ss_ok = false;
+					uint32_t rp_hdr = rd(ep_dbi + 0x17c), rp_cap = rd(ep_dbi + 0x180);
+					uint32_t ep_hdr = rd(ep_conf + 0x1fc), ep_cap = rd(ep_conf + 0x200);
 					if (aspm >= 2) {
+						struct wifi_l1ss_plan plan;
 						uint32_t th = is_nx789j_board() ? 0x40960000u : 0x40df0000u;
-						wr(ep_dbi + 0x184, (rd(ep_dbi + 0x184) & 0x0000fff0u) | th | 0xfu);
-						wr(ep_conf + 0x204, (rd(ep_conf + 0x204) & 0x0000fff0u) | th | 0xfu);
+						/* PCIe 5.0 sec. 5.5.4: disable ASPM before programming L1SS_CTL2/CTL1. */
+						wr(ep_conf + 0x80, rd(ep_conf + 0x80) & ~3u);
+						wr(ep_dbi + DBI_LINK_CONTROL, rd(ep_dbi + DBI_LINK_CONTROL) & ~3u);
+						/* Ensure LTR Mechanism Enable (DevCtl2 bit 10) is set on both ends for L1.2. */
+						wr(ep_dbi + 0x98, rd(ep_dbi + 0x98) | (1u << 10));
+						wr(ep_conf + 0x98, rd(ep_conf + 0x98) | (1u << 10));
+						if (wifi_calc_l1ss_regs(rp_hdr, rp_cap, rd(ep_dbi + 0x184), rd(ep_dbi + 0x188),
+						    ep_hdr, ep_cap, rd(ep_conf + 0x204), rd(ep_conf + 0x208), th, true, &plan)) {
+							wr(ep_dbi + 0x188, plan.rp_ctl2);
+							wr(ep_conf + 0x208, plan.ep_ctl2);
+							wr(ep_dbi + 0x184, plan.rp_ctl1);
+							wr(ep_conf + 0x204, plan.ep_ctl1);
+							l1ss_ok = true;
+							say("ath12k: PCIe L1SS armed (en=%#x cm=%uus tpo=%uus): rp cap %#x ctl2 %#x; ep cap %#x ctl2 %#x\n",
+							    plan.en_mask, plan.cm_restore_us, plan.t_power_on_us,
+							    rp_cap, rd(ep_dbi + 0x188), ep_cap, rd(ep_conf + 0x208));
+						} else {
+							say("ath12k: PCIe L1SS unsupported (rp hdr=%#x cap=%#x; ep hdr=%#x cap=%#x), falling back to L1\n",
+							    rp_hdr, rp_cap, ep_hdr, ep_cap);
+						}
 					}
-					/* ASPM L1 only (bit 1 = 2u, clear L0s bit 0 per QCOM SM8750 Linux) */
+					/* ASPM L1 only (bit 1 = 2u, clear L0s bit 0 per QCOM SM8750 Linux; RP first then EP) */
 					wr(ep_dbi + DBI_LINK_CONTROL, (rd(ep_dbi + DBI_LINK_CONTROL) & ~3u) | 2u);
 					wr(ep_conf + 0x80, (rd(ep_conf + 0x80) & ~3u) | 2u);
-					say("ath12k: post-boot PCIe ASPM (dadawifi_aspm=%u): rp lnkctl %#x l1ss %#x; ep lnkctl %#x l1ss %#x\n",
-					    aspm, rd(ep_dbi + DBI_LINK_CONTROL), rd(ep_dbi + 0x184), rd(ep_conf + 0x80), rd(ep_conf + 0x204));
+					say("ath12k: post-boot PCIe ASPM (dadawifi_aspm=%u l1ss=%u): rp lnkctl %#x l1ss %#x; ep lnkctl %#x l1ss %#x\n",
+					    aspm, l1ss_ok ? 1u : 0u, rd(ep_dbi + DBI_LINK_CONTROL), rd(ep_dbi + 0x184),
+					    rd(ep_conf + 0x80), rd(ep_conf + 0x204));
 				}
 			}
 		}

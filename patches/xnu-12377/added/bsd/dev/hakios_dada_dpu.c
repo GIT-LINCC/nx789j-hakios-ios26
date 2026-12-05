@@ -615,9 +615,9 @@ nx789j_configure_refresh(void)
  *   nx789j_bl=DBV   (0: leave the loader's) the panel's brightness (DCS 0x51, two bytes, high first: the stock panel's
  *                   qcom,mdss-dsi-bl-inverted-dbv, "39 01 .. 03 51 hi lo"), set once the display is ours and again at
  *                   each wake; at most 0xdbb, the stock panel's qcom,mdss-dsi-bl-max-level (Android 43 % ~ 0x5ec).
- *   fb_power=0      iOS's display power requests ignored, as before (default 1: DCS 0x28 display off / 0x29 on, the
- *                   stock panel's lp1/nolp commands without the doze mode; the panel keeps its RAM and the DPU's
- *                   autorefresh runs on, so a wake is one command and nothing has to be restarted).
+ *   fb_power=0      iOS's display power requests ignored, as before (1: DCS 0x28 display off / 0x29 on; default 2:
+ *                   stock BOE NT37801 deep sleep 0x28 + 0x10 SLPIN on screen-off, 0x11 SLPOUT + 0x35/0x53 + 0x29 on
+ *                   wake with automatic 120 Hz TE verification so DDIC DC/DC booster & ELVDD/ELVSS power down).
  *
  * The commands go as the 120 Hz switch's do: INTF1's autorefresh paused for the transfer (well under a millisecond),
  * page 0 (fe 00) first.
@@ -636,7 +636,7 @@ static int panel_last_pwr_mode = -1;
 static uint32_t panel_saved_ar;
 static uint32_t panel_bl_ok, panel_bl_err, panel_bl_skip, panel_bl_vbsync;
 static uint32_t panel_off_cnt, panel_on_cnt, panel_blank_cnt;
-static TUNABLE(uint32_t, panel_power_on, "fb_power", 1);
+static TUNABLE(uint32_t, panel_power_on, "fb_power", 2);
 
 #define NX789J_BL_MIN           16u
 #define NX789J_BL_MAX           0xdbbu
@@ -723,8 +723,12 @@ panel_read_power_mode_locked(const char *tag)
 	}
 	pm = nx789j_dsi_read_dcs(panel_dsi, 0x0au);
 	if (pm < 0) {
-		panel_read_disabled = true;
-		say("panel: DCS 0x0A readback (%s) unavailable (rc=%d), disabling further reads\n", tag, pm);
+		if (!panel_in_sleep) {
+			panel_read_disabled = true;
+			say("panel: DCS 0x0A readback (%s) unavailable (rc=%d), disabling further reads\n", tag, pm);
+		} else {
+			say("panel: DCS 0x0A readback (%s) skipped in SLPIN (rc=%d)\n", tag, pm);
+		}
 		return;
 	}
 	uint8_t b0 = (pm > 0xff) ? (uint8_t)((unsigned)pm >> 8) : (uint8_t)pm;
@@ -916,9 +920,11 @@ hakios_dada_panel_power(bool on)
 	static const struct panel_dcs_cmd slpin_cmd[1] = {
 		{ 1, { 0x10, 0x00, 0x00 }, 120 },
 	};
-	static const struct panel_dcs_cmd slpout_cmds[2] = {
+	static const struct panel_dcs_cmd slpout_cmds[4] = {
 		{ 2, { 0xfe, 0x00, 0x00 }, 1 },
 		{ 1, { 0x11, 0x00, 0x00 }, 100 },
+		{ 2, { 0x35, 0x00, 0x00 }, 0 },   /* stock BOE NT37801 DTS [114]: re-arm TE output */
+		{ 2, { 0x53, 0x20, 0x00 }, 0 },   /* stock BOE NT37801 DTS [115]: re-arm BCTRL for DBV 0x51 */
 	};
 	static const struct panel_dcs_cmd on_cmds[2] = {
 		{ 2, { 0xfe, 0x00, 0x00 }, 1 },
@@ -966,7 +972,7 @@ hakios_dada_panel_power(bool on)
 		};
 
 		if (panel_in_sleep) {
-			rc = panel_dcs_run(slpout_cmds, 2, true, true);
+			rc = panel_dcs_run(slpout_cmds, 4, true, true);
 			if (rc == 0) {
 				panel_in_sleep = false;
 			}
@@ -975,10 +981,15 @@ hakios_dada_panel_power(bool on)
 			rc = panel_dcs_run(on_cmds, 2, true, true);
 		}
 		if (rc != 0) {
-			/* Never leave the panel dark: retry short 0x29, then long-write fallback (DT 0x39). */
+			/* Never leave the panel dark: retry SLPOUT first if still in sleep, then 0x29 short/long fallback. */
 			static const struct panel_dcs_cmd on_long[1] = {
 				{ 2, { 0x29, 0x00, 0x00 }, 20 },
 			};
+			if (panel_in_sleep) {
+				if (panel_dcs_run(slpout_cmds, 4, true, true) == 0) {
+					panel_in_sleep = false;
+				}
+			}
 			rc = panel_dcs_run(on_cmds, 2, true, true);
 			if (rc != 0) {
 				rc = panel_dcs_run(on_long, 1, true, true);
@@ -986,7 +997,7 @@ hakios_dada_panel_power(bool on)
 		}
 		(void)panel_dcs_run(bcmds, 2, true, true);
 		panel_bl_blanked = false;
-		if (panel_on_cnt == 0u) {
+		if (panel_on_cnt == 0u || (woke_from_sleep && panel_on_cnt <= 2u)) {
 			panel_read_power_mode_locked("on");
 		}
 		panel_resume_ar_locked();
@@ -1006,6 +1017,24 @@ hakios_dada_panel_power(bool on)
 		}
 		if (redwood_sensors_panel_wake != NULL) {
 			redwood_sensors_panel_wake();
+		}
+		if (!cur_dark) {
+			extern void hakios_dada_cpu_panel_wake(void) __attribute__((weak));
+			extern void hakios_nx789j_touch_panel_wake(void) __attribute__((weak));
+			extern void hakios_fb_panel_wake(void) __attribute__((weak));
+			extern void hakios_dada_wifi_wake_tx(void) __attribute__((weak));
+			if (hakios_dada_cpu_panel_wake != NULL) {
+				hakios_dada_cpu_panel_wake();
+			}
+			if (hakios_nx789j_touch_panel_wake != NULL) {
+				hakios_nx789j_touch_panel_wake();
+			}
+			if (hakios_fb_panel_wake != NULL) {
+				hakios_fb_panel_wake();
+			}
+			if (hakios_dada_wifi_wake_tx != NULL) {
+				hakios_dada_wifi_wake_tx();
+			}
 		}
 	}
 	say("panel: display %s (fb_power=%u, mode0A=%d): %d\n", on ? "on" : "off", panel_power_on, panel_last_pwr_mode, rc);

@@ -490,8 +490,22 @@ static volatile uint32_t g_stat_ddr_ib;
 static volatile bool     g_gov_running;
 static uint32_t          g_gov_wake_event;
 static volatile uint32_t g_gov_touch_pending;
+static volatile uint32_t g_gov_panel_wake_pending;
 static volatile uint32_t g_gov_boost_armed;
 static volatile uint64_t g_stat_touch_wakes;
+
+void hakios_dada_cpu_panel_wake(void);
+
+void
+hakios_dada_cpu_panel_wake(void)
+{
+	if (!__atomic_load_n(&g_gov_running, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+	if (__atomic_exchange_n(&g_gov_panel_wake_pending, 1u, __ATOMIC_ACQ_REL) == 0u) {
+		thread_wakeup((event_t)&g_gov_wake_event);
+	}
+}
 
 void hakios_dada_cpu_touch_hint(void);
 
@@ -612,10 +626,12 @@ dada_cpu_level_for_max_khz(const uint32_t *khz, uint32_t levels, uint32_t hw_sus
 }
 
 /*
- * Wave-3 adaptive governor sleep cadence: stay at 160 ms (6.25 Hz) while screen is off AND
- * the system is genuinely idle (<25% busiest CPU and <10% GPU), but snap immediately back to
- * 20 ms when background compute/compile/download/benchmark traffic arrives so dark-screen
- * workloads never suffer 160 ms DVFS ramp lag.
+ * Wave-3 / v23 P0-B adaptive governor sleep cadence:
+ *   - Bright or first 10 ticks dark: 20 ms (50 Hz).
+ *   - Dark compute/download/benchmark (>=25% CPU or >=10% GPU): snap back to 20 ms.
+ *   - Steady deep dark idle (dark_ticks >= 15, <15% CPU, 0% GPU): 500 ms (2 Hz);
+ *     screen-on wakes immediately via hakios_dada_cpu_panel_wake().
+ *   - Transitional dark idle: 160 ms (6.25 Hz).
  */
 static inline uint32_t
 dada_gov_sleep_ms(bool dark_sleep, uint32_t dark_ticks, uint32_t max_cpu_busy, uint32_t gpu_busy)
@@ -625,6 +641,9 @@ dada_gov_sleep_ms(bool dark_sleep, uint32_t dark_ticks, uint32_t max_cpu_busy, u
 	}
 	if (max_cpu_busy >= 250u || gpu_busy >= 100u) {
 		return 20u;
+	}
+	if (dark_ticks >= 15u && max_cpu_busy < 150u && gpu_busy == 0u) {
+		return 500u;
 	}
 	return 160u;
 }
@@ -1144,22 +1163,25 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 		bool dark_sleep = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
 		uint32_t sleep_ms = dada_gov_sleep_ms(dark_sleep, dark_ticks, last_max_cpu_busy, last_gpu_busy);
 
-		if (!__atomic_load_n(&g_gov_touch_pending, __ATOMIC_ACQUIRE)) {
+		if (!__atomic_load_n(&g_gov_touch_pending, __ATOMIC_ACQUIRE) &&
+		    !__atomic_load_n(&g_gov_panel_wake_pending, __ATOMIC_ACQUIRE)) {
 			assert_wait_timeout((event_t)&g_gov_wake_event, THREAD_UNINT, sleep_ms, NSEC_PER_MSEC);
-			if (__atomic_load_n(&g_gov_touch_pending, __ATOMIC_ACQUIRE)) {
+			if (__atomic_load_n(&g_gov_touch_pending, __ATOMIC_ACQUIRE) ||
+			    __atomic_load_n(&g_gov_panel_wake_pending, __ATOMIC_ACQUIRE)) {
 				clear_wait(current_thread(), THREAD_AWAKENED);
 			} else {
 				thread_block(THREAD_CONTINUE_NULL);
 			}
 		}
 		bool touch_woken = (__atomic_exchange_n(&g_gov_touch_pending, 0u, __ATOMIC_ACQ_REL) != 0u);
+		bool panel_woken = (__atomic_exchange_n(&g_gov_panel_wake_pending, 0u, __ATOMIC_ACQ_REL) != 0u);
 		if (touch_woken) {
 			__atomic_add_fetch(&g_stat_touch_wakes, 1ull, __ATOMIC_RELAXED);
 		}
 		now = mach_absolute_time();
 		elapsed = now - at_was;
 		bool short_sample = (elapsed < window / 2);
-		if (short_sample && !touch_woken) {
+		if (short_sample && !touch_woken && !panel_woken) {
 			continue;
 		}
 		if (!short_sample) {

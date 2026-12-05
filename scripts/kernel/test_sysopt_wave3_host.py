@@ -105,7 +105,7 @@ def test_static_invariants() -> None:
     assert "wlan_unjoined_scan_coalesce_ms(dark, wlan_dark_scan_ms)" in wlan_s
     assert "wifi_idle_sleep_us(poll_custom, poll_us, nw_wifi_stats.stage, dark, quiet)" in wifi_s
     assert "nx789j_touch_sleep_us(" in touch_s
-    assert "? 100u : 25u;" in buttons_s
+    assert "redwood_buttons_poll_ms(dark, active_or_pending)" in buttons_s
 
     # W3-6
     assert "unsigned int preheat_min_bytes = (1024 * 64);" in patch_s
@@ -300,18 +300,19 @@ static void test_w3_5_idle_wakeups(void) {{
     assert(wlan_unjoined_scan_coalesce_ms(true, 0u) == 4500u);       /* sysctl=0 -> legacy */
     assert(wlan_unjoined_scan_coalesce_ms(true, 999999u) == 300000u);/* clamped at 5 min */
 
-    /* Wi-Fi driver loop cadence */
+    /* Wi-Fi driver loop cadence (v23 fast 8-step dark re-entry + 160 ms unjoined dark) */
     assert(wifi_idle_sleep_us(true, 2000u, 6u, true, 100u) == 2000u);
     assert(wifi_idle_sleep_us(false, 2000u, 5u, true, 100u) == 2000u);
     assert(wifi_idle_sleep_us(false, 2000u, 6u, false, 11u) == 2000u);
     assert(wifi_idle_sleep_us(false, 2000u, 6u, false, 12u) == 8000u);
-    assert(wifi_idle_sleep_us(false, 2000u, 6u, true, 17u) == 8000u);
-    assert(wifi_idle_sleep_us(false, 2000u, 6u, true, 18u) == 16000u);
-    assert(wifi_idle_sleep_us(false, 2000u, 6u, true, 59u) == 16000u);
-    assert(wifi_idle_sleep_us(false, 2000u, 6u, true, 60u) == 32000u);
+    assert(wifi_idle_sleep_us(false, 2000u, 6u, true, 3u) == 2000u);
+    assert(wifi_idle_sleep_us(false, 2000u, 6u, true, 4u) == 160000u);
+    assert(wifi_idle_sleep_us(false, 2000u, 8u, true, 3u) == 2000u);
+    assert(wifi_idle_sleep_us(false, 2000u, 8u, true, 4u) == 16000u);
+    assert(wifi_idle_sleep_us(false, 2000u, 8u, true, 8u) == 80000u);
 
-    /* Touch adaptive sleep */
-    assert(nx789j_touch_sleep_us(2000u, true, false, true, true, 500ULL) == 200000u);
+    /* Touch adaptive sleep (v23 1000 ms event-wakeable dark sleep) */
+    assert(nx789j_touch_sleep_us(2000u, true, false, true, true, 500ULL) == 1000000u);
     assert(nx789j_touch_sleep_us(2000u, true, true, true, true, 0ULL) == 2000u);
     assert(nx789j_touch_sleep_us(2000u, false, true, true, true, 20000ULL) == 2000u);
     assert(nx789j_touch_sleep_us(2000u, false, false, true, true, 1999ULL) == 2000u);
