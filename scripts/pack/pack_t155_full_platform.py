@@ -614,8 +614,9 @@ test -x "$LLD_BIN"
 "$LLD_BIN" /subsystem:efi_application /entry:efi_main /nodefaultlib \
   /base:0xA1000000 /out:"$LOADER_OUT" \
   "$LOADER_DIR/loader-nx789j-t155v4.obj"
+LOADER_NM="$(/usr/bin/llvm-nm-18 "$LOADER_DIR/loader-nx789j-t155v4.obj")"
 for lsym in nx_bio_write_blocks nx_bio_flush_blocks nx_ufshc_write4k poweroff ufs_crc32; do
-  /usr/bin/llvm-nm-18 "$LOADER_DIR/loader-nx789j-t155v4.obj" | grep -q "[[:space:]]${{lsym}}$" || {{
+  grep -q "[[:space:]]${{lsym}}$" <<< "$LOADER_NM" || {{
     echo "MISSING_LOADER_SYMBOL: $lsym" >&2; exit 1
   }}
 done
@@ -1303,16 +1304,16 @@ def main(argv: list[str] | None = None) -> int:
     manifest = {
         "trial": out_dir.name,
         "purpose": (
-            "Ultimate Full-Platform NX789J iOS 26.6.2 image (v22-all): "
-            "v22 5-lane convergence (P1-6 panel_dark Prime migration gate + BT 45ms/Wi-Fi 80ms/Sensors 1s dark idle; "
-            "Audio/ADSP dark idle -1224/s + VoLTE 48kHz zero-underrun ring + hotd 4 new 23G90 VoLTE/VPIO 19.2MHz libs "
-            "+ RedwoodAudio 40ms voice prefill & 10Hz USB-C poll + WCD9395 SWR retry; "
-            "Modem mpss_m1 dark idle -167/s + QCI-1 IPA A/B ping-pong + lock-free ifnet_input; "
-            "USB/hotd & Torch dark idle -247/s; "
-            "BB26 Belt#1 AllowRTPStackHandover=false + Belt#2 RTPManager AP media alias fixing LTE handover BasebandCrash) + "
-            "v21-all baseline (3-surface SwapWait triple-buffering + dadascan_zc=1 + Skywalk NA(ifp) NULL fix + "
-            "zpool 2.0 + RedwoodMetal_gpu10 + Turnip gpu9 + dadagpu_mhz=1100 + sample=0 + 180s WLAN coalesce + "
-            "audiomxd P0 stub + ST21NFC v18 + Camera M0 384/512M)."
+            "Ultimate Full-Platform NX789J iOS 26.6.2 image (v23-all): "
+            "v23 5-lane deep standby power & VoLTE clear-voice convergence ("
+            "P0-A BOE NT37801 fb_power=2 0x10/0x11+0x35/0x53+120Hz verify + PCIe 5.0 L1SS dadawifi_aspm=2 at 0 B cmdline growth; "
+            "P0-B dark Prime spill block + Wi-Fi 8-step/160ms fast re-entry + Gov 500ms/Touch 1s/FB 0.5Hz with zero-lag panel wake + Buttons 200ms/10ms confirm; "
+            "USB DWC3 INTID 165 IRQ + battmgr event-driven/dark filter + QMP SS PHY P3 + bMaxPower=250; "
+            "Earpiece dual-slot mirror + element=3 independent receiver volume; "
+            "Modem GSI INTID 464 IRQ + RX_SLOTS=32 + pdp1_gap telemetry + IP0=120/CN0=1 + dark SN0/SH0/MC0 down-vote + "
+            "NAS 0x00A1/0x00E6 MPSS passthrough suppressing DSDS SUB1 RF tune-away + optional 8B NAS 0x004B) + "
+            "v22-all/v21-all baseline (3-surface SwapWait + dadascan_zc=1 + zpool 2.0 + RedwoodMetal_gpu10 + Turnip gpu9 + "
+            "dadagpu_mhz=1100 + sample=0 + audiomxd P0 stub + ST21NFC v18 + Camera M0 384/512M)."
         ),
         "ab_added_boot_args": list(args.add_boot_arg),
         "ab_dropped_boot_args": list(args.drop_boot_arg),

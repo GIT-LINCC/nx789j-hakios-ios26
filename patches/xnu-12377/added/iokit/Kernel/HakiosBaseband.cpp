@@ -426,6 +426,9 @@ struct hakios_bb_runtime {
 	uint32_t                      log_qmi_ms;
 	uint32_t                      log_ims_wms_ms;
 	uint32_t                      log_nas_ims_pref;
+	uint32_t                      log_nas_00a1_rsp;
+	uint32_t                      log_nas_004b_tx;
+	uint32_t                      log_nas_004b_rsp;
 	uint32_t                      log_drop;
 	uint32_t                      log_dad_5561;
 	uint32_t                      log_bb_reset;
@@ -876,7 +879,17 @@ bb_log_qmux_event(const struct hakios_bb_qmux_result &r)
 			    (unsigned)r.service, (unsigned)r.evt_msg_id, (unsigned)r.evt_qmi_err);
 		}
 	}
-	if (r.evt_ms_kind == (uint8_t)HAKIOS_BB_MS_NAS_IMS_PREF) {
+	if (r.evt_ms_kind == (uint8_t)HAKIOS_BB_MS_NAS_00A1_RSP) {
+		if (__atomic_fetch_add(&g_bb->log_nas_00a1_rsp, 1U, __ATOMIC_RELAXED) < 32U) {
+			IOLog("HakiosBaseband: nas_00a1_rsp err=0x%04x cid=%u fl=0x%x\n",
+			    (unsigned)r.evt_qmi_err, (unsigned)r.evt_ms_b, (unsigned)r.evt_ms_a);
+		}
+	} else if (r.evt_ms_kind == (uint8_t)HAKIOS_BB_MS_NAS_004B_RSP) {
+		if (__atomic_fetch_add(&g_bb->log_nas_004b_rsp, 1U, __ATOMIC_RELAXED) < 16U) {
+			IOLog("HakiosBaseband: nas_004b_rsp err=0x%04x mask=0x%x\n",
+			    (unsigned)r.evt_qmi_err, (unsigned)r.evt_ms_a);
+		}
+	} else if (r.evt_ms_kind == (uint8_t)HAKIOS_BB_MS_NAS_IMS_PREF) {
 		if (__atomic_fetch_add(&g_bb->log_nas_ims_pref, 1U, __ATOMIC_RELAXED) < 16U) {
 			IOLog("HakiosBaseband: nas-ims-pref msg=0x%04x sys=0x%02x mask=0x%02x synth=%u\n",
 			    (unsigned)r.evt_msg_id, (unsigned)r.evt_ms_a,
@@ -2400,7 +2413,8 @@ bb_format_qmi_stats(char *out, size_t cap)
 		    "uim=0/0/0 wda=0/0/0 pdc=0/0/0 dsd=0/0/0 bsp=0/0/0 vin=0/0/0 oth=0/0/0) "
 		    "ms(act=0 id=0x0/0x0 b001=0 b00c=0 a000=0 u20=0/0 u6e=0 "
 		    "wda20=0/0 wdsa2=0/0 wds20=0/0 wds2d=0/0 nas24=0 nas4d=0 dms2d=0 app=0/0 dad5561=0) "
-		    "ims(1007=0,a1=0,e4=0) wms20=0 nasmux(bind=0,e03=0,v=0)");
+		    "ims(1007=0,a1=0,e4=0) wms20=0 nasmux(bind=0,e03=0,v=0) "
+		    "a1pt(tx=0,ok=0,er=0,e4n=0,e4s=0,e6=0,4b=0)");
 		return (n < 0) ? 0U : (((size_t)n >= cap) ? (cap - 1U) : (size_t)n);
 	}
 	uint32_t tx[HAKIOS_BB_BKT_COUNT];
@@ -2409,6 +2423,7 @@ bb_format_qmi_stats(char *out, size_t cap)
 	uint32_t act, id_c, id_m, b001, b00c, a000, u20_1, u20_2, u6e;
 	uint32_t wda20_ok, wda20_er, wdsa2_ok, wdsa2_er, wds20_ok, wds20_er, wds2d_ok, wds2d_er;
 	uint32_t nas24, nas4d, nas1007, nasa1, nase4, nas_bc, nas_e03, nas_vp, wms20, dms2d, dad5561;
+	uint32_t a1_pt, a1_ok, a1_er, e4_nat, e4_syn, e6_pt, n4b_tx;
 
 	IOLockLock(g_bb->lock);
 	memcpy(tx, g_bb->qmux.svc_tx, sizeof(tx));
@@ -2436,6 +2451,13 @@ bb_format_qmi_stats(char *out, size_t cap)
 	nas1007 = g_bb->qmux.nas_1007_tx;
 	nasa1 = g_bb->qmux.nas_00a1_tx;
 	nase4 = g_bb->qmux.nas_00e4_ind;
+	a1_pt = g_bb->qmux.nas_00a1_pt_tx;
+	a1_ok = g_bb->qmux.nas_00a1_rsp_ok;
+	a1_er = g_bb->qmux.nas_00a1_rsp_err;
+	e4_nat = g_bb->qmux.nas_00e4_native;
+	e4_syn = g_bb->qmux.nas_00e4_synth;
+	e6_pt = g_bb->qmux.nas_00e6_pt_tx;
+	n4b_tx = g_bb->qmux.nas_004b_tx;
 	nas_bc = g_bb->qmux.nas_mux_bind_cached;
 	nas_e03 = g_bb->qmux.nas_0003_empty_ok;
 	nas_vp = g_bb->qmux.nas_ims_voice_patched;
@@ -2452,7 +2474,8 @@ bb_format_qmi_stats(char *out, size_t cap)
 	    "uim=%u/%u/%u wda=%u/%u/%u pdc=%u/%u/%u dsd=%u/%u/%u bsp=%u/%u/%u vin=%u/%u/%u oth=%u/%u/%u) "
 	    "ms(act=%u id=0x%x/0x%x b001=%u b00c=%u a000=%u u20=%u/%u u6e=%u "
 	    "wda20=%u/%u wdsa2=%u/%u wds20=%u/%u wds2d=%u/%u nas24=%u nas4d=%u dms2d=%u app=%u/%u dad5561=%u) "
-	    "ims(1007=%u,a1=%u,e4=%u) wms20=%u nasmux(bind=%u,e03=%u,v=%u)",
+	    "ims(1007=%u,a1=%u,e4=%u) wms20=%u nasmux(bind=%u,e03=%u,v=%u) "
+	    "a1pt(tx=%u,ok=%u,er=%u,e4n=%u,e4s=%u,e6=%u,4b=%u)",
 	    tx[HAKIOS_BB_BKT_WDS], rx[HAKIOS_BB_BKT_WDS], er[HAKIOS_BB_BKT_WDS],
 	    tx[HAKIOS_BB_BKT_DMS], rx[HAKIOS_BB_BKT_DMS], er[HAKIOS_BB_BKT_DMS],
 	    tx[HAKIOS_BB_BKT_NAS], rx[HAKIOS_BB_BKT_NAS], er[HAKIOS_BB_BKT_NAS],
@@ -2469,7 +2492,8 @@ bb_format_qmi_stats(char *out, size_t cap)
 	    act, id_c, id_m, b001, b00c, a000, u20_1, u20_2, u6e,
 	    wda20_ok, wda20_er, wdsa2_ok, wdsa2_er, wds20_ok, wds20_er, wds2d_ok, wds2d_er,
 	    nas24, nas4d, dms2d, app_uc, app_calls, dad5561,
-	    nas1007, nasa1, nase4, wms20, nas_bc, nas_e03, nas_vp);
+	    nas1007, nasa1, nase4, wms20, nas_bc, nas_e03, nas_vp,
+	    a1_pt, a1_ok, a1_er, e4_nat, e4_syn, e6_pt, n4b_tx);
 	if (n < 0) {
 		out[0] = '\0';
 		return 0U;
@@ -2535,9 +2559,18 @@ hakios_bb_bridge_start(void)
 
 	uint32_t ep_type = HAKIOS_BB_IPA_EP_EMBEDDED;
 	uint32_t ep_iface = HAKIOS_BB_IPA_IFACE_DEFAULT;
+	uint32_t nas_a1_pt = 1U;
+	uint32_t active_subs = 0U;
 	(void)PE_parse_boot_argn("bb_ipa_ep", &ep_type, sizeof(ep_type));
 	(void)PE_parse_boot_argn("bb_ipa_iface", &ep_iface, sizeof(ep_iface));
+	(void)PE_parse_boot_argn("bb_nas_callstate_pt", &nas_a1_pt, sizeof(nas_a1_pt));
+	(void)PE_parse_boot_argn("bb_active_subs", &active_subs, sizeof(active_subs));
+	if (active_subs > 3U) {
+		active_subs = 3U;
+	}
 	hakios_bb_qmux_set_ipa_ep(&rt->qmux, ep_type, ep_iface);
+	hakios_bb_qmux_set_nas_callstate_pt(&rt->qmux, nas_a1_pt != 0U);
+	hakios_bb_qmux_set_active_subs(&rt->qmux, (uint8_t)active_subs);
 
 	g_bb = rt;
 
@@ -2576,9 +2609,10 @@ hakios_bb_bridge_start(void)
 	}
 
 	rt->published = true;
-	IOLog("HakiosBaseband: published %u/%u services (fake_boot=%u bootstage=%d in_reset=%u mpss_probe=%u ipa_ep=%u/%u)\n",
+	IOLog("HakiosBaseband: published %u/%u services (fake_boot=%u bootstage=%d in_reset=%u mpss_probe=%u ipa_ep=%u/%u a1_pt=%u asubs=%u)\n",
 	    made, 5U + (uint32_t)HAKIOS_BB_CH_COUNT, rt->fake_boot ? 1U : 0U,
-	    rt->bootstage, (unsigned)rt->ctrl.in_reset, (unsigned)mpss_probe, ep_type, ep_iface);
+	    rt->bootstage, (unsigned)rt->ctrl.in_reset, (unsigned)mpss_probe, ep_type, ep_iface,
+	    (nas_a1_pt != 0U) ? 1U : 0U, (unsigned)active_subs);
 	return true;
 }
 
@@ -2718,7 +2752,12 @@ hakios_bb_bridge_qrtr_rx(uint32_t dst_port, uint32_t src_node, uint32_t /*src_po
 			    nas_tgts, HAKIOS_BB_NAS_FANOUT_MAX);
 		}
 	}
+	bool want_4b_wake = hakios_bb_qmux_has_pending_active_subs(&g_bb->qmux);
 	IOLockUnlock(g_bb->lock);
+
+	if (want_4b_wake) {
+		bb_notify_tx_wake_unlocked();
+	}
 
 	uint8_t *hbufs[2U + HAKIOS_BB_DAD_IND_MAX_FRAMES + HAKIOS_BB_NAS_FANOUT_MAX];
 	uint32_t hlens[2U + HAKIOS_BB_DAD_IND_MAX_FRAMES + HAKIOS_BB_NAS_FANOUT_MAX];
@@ -2812,6 +2851,7 @@ hakios_bb_bridge_qrtr_rx(uint32_t dst_port, uint32_t src_node, uint32_t /*src_po
 		}
 	}
 	if (r.action == HAKIOS_BB_ACT_DROP &&
+	    r.evt_ms_kind != (uint8_t)HAKIOS_BB_MS_NAS_004B_RSP &&
 	    __atomic_fetch_add(&g_bb->log_drop, 1U, __ATOMIC_RELAXED) < 24U) {
 		const uint8_t *sb = static_cast<const uint8_t *>(sdu);
 		uint16_t msgid = (len >= 5U)
@@ -2929,6 +2969,46 @@ hakios_bb_bridge_poll(void)
 			}
 		}
 	}
+	/* Optional boot-idle NAS 0x004B SetDualStandbyPref (only when bb_active_subs=1..3, never during active call) */
+	if (tx_fn != nullptr) {
+		uint32_t lp4b = 0U, n4b = 0U, p4b = 0U, len4b = 0U;
+		uint16_t txn4b = 0U;
+		uint8_t sdu4b[24];
+		uint8_t mask4b = 0U;
+		bool send4b = false;
+
+		IOLockLock(g_bb->lock);
+		if (hakios_bb_qmux_poll_active_subs_req(&g_bb->qmux, &lp4b, &n4b, &p4b,
+		    &txn4b, sdu4b, (uint32_t)sizeof(sdu4b), &len4b)) {
+			mask4b = g_bb->qmux.active_subs_mask;
+			send4b = true;
+		}
+		IOLockUnlock(g_bb->lock);
+
+		if (send4b) {
+			int rc4b = tx_fn(tctx, lp4b, n4b, p4b, sdu4b, len4b);
+			if (rc4b == EAGAIN || rc4b == -EAGAIN) {
+				IOLockLock(g_bb->lock);
+				hakios_bb_qmux_retry_active_subs(&g_bb->qmux, txn4b);
+				g_bb->tx_eagain_requeues++;
+				IOLockUnlock(g_bb->lock);
+			} else if (rc4b == 0) {
+				if (__atomic_fetch_add(&g_bb->log_nas_004b_tx, 1U, __ATOMIC_RELAXED) < 8U) {
+					IOLog("HakiosBaseband: nas_004b_tx mask=0x%x port=0x%x->%u:%u len=%u\n",
+					    (unsigned)mask4b, (unsigned)lp4b, (unsigned)n4b, (unsigned)p4b,
+					    (unsigned)len4b);
+				}
+			} else {
+				IOLockLock(g_bb->lock);
+				g_bb->tx_dropped++;
+				IOLockUnlock(g_bb->lock);
+				if (__atomic_fetch_add(&g_bb->log_drop, 1U, __ATOMIC_RELAXED) < 24U) {
+					IOLog("HakiosBaseband: drop dir=tx_4b port=0x%x->%u:%u rc=%d\n",
+					    (unsigned)lp4b, (unsigned)n4b, (unsigned)p4b, rc4b);
+				}
+			}
+		}
+	}
 	/*
 	 * P0-3: Drain QRTR_PKT_DEL_CLIENT using peek -> send -> ack so GLINK EAGAIN never
 	 * silently drops DEL_CLIENT or lets qmux_client_alloc() reuse a stale MPSS port.
@@ -2996,6 +3076,9 @@ hakios_bb_bridge_ssr_notify(void)
 	__atomic_store_n(&g_bb->log_qmi_ms, 0U, __ATOMIC_RELAXED);
 	__atomic_store_n(&g_bb->log_ims_wms_ms, 0U, __ATOMIC_RELAXED);
 	__atomic_store_n(&g_bb->log_nas_ims_pref, 0U, __ATOMIC_RELAXED);
+	__atomic_store_n(&g_bb->log_nas_00a1_rsp, 0U, __ATOMIC_RELAXED);
+	__atomic_store_n(&g_bb->log_nas_004b_tx, 0U, __ATOMIC_RELAXED);
+	__atomic_store_n(&g_bb->log_nas_004b_rsp, 0U, __ATOMIC_RELAXED);
 	__atomic_store_n(&g_bb->log_drop, 0U, __ATOMIC_RELAXED);
 	__atomic_store_n(&g_bb->log_dad_5561, 0U, __ATOMIC_RELAXED);
 	__atomic_store_n(&g_bb->log_bb_reset, 0U, __ATOMIC_RELAXED);

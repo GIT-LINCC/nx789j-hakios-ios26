@@ -315,9 +315,11 @@ enum hakios_bb_ms_event {
 	HAKIOS_BB_MS_WDS_START_NET,
 	HAKIOS_BB_MS_BSP_ACT_IND,
 	HAKIOS_BB_MS_DMS_SET_OP_MODE,
-	HAKIOS_BB_MS_NAS_IMS_CTL,    /* NAS 0x1007 UAC / NAS 0x00A1 -> 0x00E4 CallState */
+	HAKIOS_BB_MS_NAS_IMS_CTL,    /* NAS 0x1007 UAC / NAS 0x00A1 CallState TX/local */
 	HAKIOS_BB_MS_WMS_RAW_SEND,   /* WMS 0x0020 RawSend (TLV 0x13 SMS-on-IMS flag only, zero PII) */
 	HAKIOS_BB_MS_NAS_IMS_PREF,   /* NAS 0x0074/0x0073 Voice bit restored or 0x0003 synthesized */
+	HAKIOS_BB_MS_NAS_00A1_RSP,   /* MPSS NAS 0x00A1 RESP (raw err + synth/0x00E4 flags, zero PII) */
+	HAKIOS_BB_MS_NAS_004B_RSP,   /* MPSS NAS 0x004B SetDualStandbyPref RESP (zero PII) */
 };
 
 /* Default SM8750 embedded IPA endpoint parameters (runtime configurable) */
@@ -360,6 +362,10 @@ struct hakios_bb_qmux {
 
 	/* Policy switches */
 	uint8_t  wds_translate_00c7;  /* 1 = rewrite WDS 0x00c7 -> 0x0028 + strip TLVs; 0 = NOT_SUPPORTED */
+	uint8_t  nas_callstate_pt;    /* 1 (default) = passthrough NAS 0x00A1/0x00E6 to MPSS; 0 = local rollback */
+	uint8_t  active_subs_mask;    /* 0 (default) = untouched; 1..3 = boot-idle NAS 0x004B ActiveSubs mask */
+	uint8_t  active_subs_sent;    /* 1 once boot-idle NAS 0x004B sent in current MPSS epoch (reset on SSR) */
+	uint8_t  active_call_depth;   /* count of active NAS 0x00A1 calls (guards 0x004B against active call) */
 
 	/* Cached BSP 0xb00c ActivationRegister subscriber & dual-slot reading-order BCD identity (never logged) */
 	uint8_t  act_registered;
@@ -417,7 +423,18 @@ struct hakios_bb_qmux {
 	uint32_t nas_004d_rx;
 	uint32_t nas_1007_tx;
 	uint32_t nas_00a1_tx;
+	uint32_t nas_00a1_pt_tx;
+	uint32_t nas_00a1_rsp_ok;
+	uint32_t nas_00a1_rsp_err;
 	uint32_t nas_00e4_ind;
+	uint32_t nas_00e4_native;
+	uint32_t nas_00e4_synth;
+	uint32_t nas_00e6_pt_tx;
+	uint32_t nas_00e6_rsp_ok;
+	uint32_t nas_00e6_rsp_err;
+	uint32_t nas_004b_tx;
+	uint32_t nas_004b_rsp_ok;
+	uint32_t nas_004b_rsp_err;
 	uint32_t nas_mux_bind_cached;
 	uint32_t nas_0003_empty_ok;
 	uint32_t nas_ims_voice_patched;
@@ -471,6 +488,15 @@ bool     hakios_bb_is_local_service(uint32_t service);
 uint32_t hakios_bb_qmux_svc_bucket(uint8_t service);
 void     hakios_bb_qmux_init(struct hakios_bb_qmux *q);
 void     hakios_bb_qmux_set_ipa_ep(struct hakios_bb_qmux *q, uint32_t ep_type, uint32_t iface_id);
+void     hakios_bb_qmux_set_nas_callstate_pt(struct hakios_bb_qmux *q, bool enable);
+void     hakios_bb_qmux_set_active_subs(struct hakios_bb_qmux *q, uint8_t mask);
+uint32_t hakios_bb_qmux_build_nas_004b_sdu(uint16_t txn, uint8_t active_mask,
+    uint8_t *out, uint32_t room);
+bool     hakios_bb_qmux_has_pending_active_subs(const struct hakios_bb_qmux *q);
+bool     hakios_bb_qmux_poll_active_subs_req(struct hakios_bb_qmux *q,
+    uint32_t *local_port_out, uint32_t *node_out, uint32_t *port_out, uint16_t *mux_txn_out,
+    uint8_t *sdu_out, uint32_t sdu_room, uint32_t *sdu_len_out);
+void     hakios_bb_qmux_retry_active_subs(struct hakios_bb_qmux *q, uint16_t mux_txn);
 void     hakios_bb_qmux_set_sim_identity(struct hakios_bb_qmux *q,
     const uint8_t *iccid_bcd10, const uint8_t *imsi_bcd8);
 void     hakios_bb_qmux_set_sim_identity_slot(struct hakios_bb_qmux *q, uint8_t sim_slot,
