@@ -582,4 +582,237 @@ redwood_depop_apply(struct redwood_depop_ramp *r, int16_t *pcm, uint32_t frames,
 	return switched;
 }
 
+/* ---- Pure Fixed-Point (FP_ARITH=0) VoLTE/VoNR Downlink Voice Conditioning Engine ---- */
+
+#define REDWOOD_VOICE_DL_GAIN_RCV_DEFAULT  48u    /* +6.000 dB makeup (paired with profile=10 -13.5 dB HW) */
+#define REDWOOD_VOICE_DL_GAIN_SPK_DEFAULT  68u    /* +8.500 dB makeup (paired with -3.0 dB HW speakerphone) */
+#define REDWOOD_VOICE_DL_GAIN_MAX          96u    /* +12.000 dB hard cap */
+#define REDWOOD_VOICE_DL_DRC_THRESH        14000u /* -7.4 dBFS: preserves natural speech dynamics */
+#define REDWOOD_VOICE_DL_CEILING_RCV       26000u /* -2.0 dBFS strict ear-safe ceiling (0 clip) */
+#define REDWOOD_VOICE_DL_CEILING_SPK       29000u /* -1.06 dBFS strict speakerphone ceiling (0 clip) */
+#define REDWOOD_VOICE_DL_Q15_SIX_DB        65381u /* round(32768 * 10^(6/20)) */
+
+struct redwood_voice_dl_stats {
+	uint64_t frames;
+	uint64_t drc_active_frames;
+	uint64_t limiter_hits;
+	uint64_t clipped_samples;
+	uint32_t min_gain_q15;
+	uint32_t peak_in;
+	uint32_t peak_out;
+};
+
+struct redwood_voice_dl_state {
+	struct redwood_biquad_ch_state bq[REDWOOD_DSP_BANDS][2];
+	uint32_t env_q15;       /* stereo-linked peak envelope in sample units * 256 (Q8) */
+	uint32_t gain_q15;      /* smoothed DRC gain in Q15 (<= 32768) */
+	uint32_t last_vmode;    /* tracks VOICE_SPEAKER (1) vs VOICE_EARPIECE (2) transitions */
+	struct redwood_voice_dl_stats stats;
+};
+
+/* Convert gain_eighths (0..96 = +0.000..+12.000 dB) into exact Q15 linear multiplier (FP_ARITH=0). */
+static inline uint32_t
+redwood_voice_dl_gain_q15(uint32_t gain_eighths)
+{
+	static const uint16_t k_up_q15[48] = {
+		32768u, 33243u, 33725u, 34214u, 34710u, 35213u, 35723u, 36241u,
+		36766u, 37299u, 37840u, 38388u, 38945u, 39509u, 40082u, 40663u,
+		41252u, 41850u, 42457u, 43072u, 43697u, 44330u, 44973u, 45625u,
+		46286u, 46957u, 47638u, 48328u, 49029u, 49739u, 50460u, 51192u,
+		51934u, 52687u, 53450u, 54225u, 55011u, 55808u, 56617u, 57438u,
+		58271u, 59115u, 59972u, 60842u, 61723u, 62618u, 63526u, 64447u,
+	};
+	uint64_t q;
+
+	if (gain_eighths > REDWOOD_VOICE_DL_GAIN_MAX) {
+		gain_eighths = REDWOOD_VOICE_DL_GAIN_MAX;
+	}
+	q = (uint64_t)k_up_q15[gain_eighths % 48u];
+	for (uint32_t i = 0; i < gain_eighths / 48u; i++) {
+		q = (q * (uint64_t)REDWOOD_VOICE_DL_Q15_SIX_DB + 16384ULL) >> 15;
+	}
+	return (uint32_t)q;
+}
+
+static inline void
+redwood_voice_dl_reset(struct redwood_voice_dl_state *st)
+{
+	if (st == NULL) {
+		return;
+	}
+	memset(st, 0, sizeof(*st));
+	st->gain_q15 = REDWOOD_DSP_Q15_ONE;
+	st->stats.min_gain_q15 = REDWOOD_DSP_Q15_ONE;
+}
+
+/*
+ * VoLTE/VoNR downlink speech conditioner (strictly active ONLY during voice calls):
+ *   1. Calibrated Q15 speech makeup gain (+6.0 dB Receiver / +8.5 dB Speakerphone) compensating
+ *      for ITU-T P.56 -24 dBFS telephony speech level under DisableOutputProcessing=True.
+ *   2. 5-Band Q30 VOICE Presence EQ (260 Hz LS -4 dB rumble/excursion cut, 800 Hz +1 dB,
+ *      2.4 kHz +2.5 dB intelligibility boost, 5.5 kHz -1.5 dB, 9 kHz -3 dB anti-hiss).
+ *   3. Stereo-linked 3:1 soft-knee speech DRC + instantaneous zero-clipping hard-ceiling limiter
+ *      (<= 26000 Receiver / <= 29000 Speakerphone), feeding into redwood_depop + redwood_guard +
+ *      VPIO reference loopback.
+ */
+static inline void
+redwood_voice_dl_process(struct redwood_voice_dl_state *st, int16_t *pcm, uint32_t frames,
+    uint32_t vmode, uint32_t gain_eighths)
+{
+	const struct redwood_biquad_q30 *tbl;
+	uint32_t makeup_q15, ceiling;
+	const uint32_t thresh = REDWOOD_VOICE_DL_DRC_THRESH;
+
+	if (st == NULL || pcm == NULL || frames == 0u) {
+		return;
+	}
+	if (st->last_vmode != vmode) {
+		memset(st->bq, 0, sizeof(st->bq));
+		st->env_q15 = 0u;
+		st->gain_q15 = REDWOOD_DSP_Q15_ONE;
+		st->last_vmode = vmode;
+	}
+	if (st->gain_q15 == 0u) {
+		st->gain_q15 = REDWOOD_DSP_Q15_ONE;
+	}
+	if (st->stats.min_gain_q15 == 0u) {
+		st->stats.min_gain_q15 = REDWOOD_DSP_Q15_ONE;
+	}
+	tbl = redwood_dsp_preset_table(REDWOOD_DSP_PRESET_VOICE);
+	makeup_q15 = redwood_voice_dl_gain_q15(gain_eighths);
+	ceiling = (vmode == 2u) ? REDWOOD_VOICE_DL_CEILING_RCV : REDWOOD_VOICE_DL_CEILING_SPK;
+
+	for (uint32_t n = 0; n < frames; n++) {
+		int32_t in_l = (int32_t)pcm[2u * n];
+		int32_t in_r = (int32_t)pcm[2u * n + 1u];
+		uint32_t abs_in_l = (uint32_t)(in_l < 0 ? -in_l : in_l);
+		uint32_t abs_in_r = (uint32_t)(in_r < 0 ? -in_r : in_r);
+		uint32_t pin = abs_in_l > abs_in_r ? abs_in_l : abs_in_r;
+
+		if (pin > st->stats.peak_in) {
+			st->stats.peak_in = pin;
+		}
+
+		/* Stage 1: Q15 makeup gain directly into Q8 biquad headroom (>> 7 = * 256 / 32768) */
+		int64_t ch[2] = {
+			redwood_dsp_rshift_sym((int64_t)in_l * (int64_t)makeup_q15, 7u),
+			redwood_dsp_rshift_sym((int64_t)in_r * (int64_t)makeup_q15, 7u),
+		};
+
+		/* Stage 2: 5-Band Q30 VOICE presence EQ with +-262144 sample Q8 anti-runaway clamp */
+		if (tbl != NULL) {
+			for (uint32_t b = 0; b < REDWOOD_DSP_BANDS; b++) {
+				const struct redwood_biquad_q30 *c = &tbl[b];
+				for (uint32_t k = 0; k < 2u; k++) {
+					struct redwood_biquad_ch_state *s = &st->bq[b][k];
+					int64_t x = ch[k];
+					int64_t acc = c->b0 * x + c->b1 * s->x1 + c->b2 * s->x2 -
+					    c->a1 * s->y1 - c->a2 * s->y2;
+					int64_t y = redwood_dsp_rshift_sym(acc, 30u);
+
+					if (y > 67108864LL) {
+						y = 67108864LL;
+					} else if (y < -67108864LL) {
+						y = -67108864LL;
+					}
+					s->x2 = s->x1;
+					s->x1 = x;
+					s->y2 = s->y1;
+					s->y1 = y;
+					ch[k] = y;
+				}
+			}
+		}
+
+		int32_t sl = (int32_t)redwood_dsp_rshift_sym(ch[0], 8u);
+		int32_t sr = (int32_t)redwood_dsp_rshift_sym(ch[1], 8u);
+
+		/* Stage 3: Stereo-linked 3:1 soft-knee speech DRC + zero-clipping peak limiter */
+		uint32_t al = (uint32_t)(sl < 0 ? -sl : sl);
+		uint32_t ar = (uint32_t)(sr < 0 ? -sr : sr);
+		uint32_t peak = al > ar ? al : ar;
+		uint32_t peak_q8 = peak * 256u;
+
+		if (peak_q8 > st->env_q15) {
+			st->env_q15 += (peak_q8 - st->env_q15 + 15u) >> 4;
+		} else {
+			st->env_q15 -= (st->env_q15 - peak_q8) >> 11;
+		}
+		uint32_t env = st->env_q15 >> 8;
+		uint32_t target_gain = REDWOOD_DSP_Q15_ONE;
+
+		if (env > thresh) {
+			uint32_t over = env - thresh;
+			uint32_t comp_out = thresh + over / 3u;
+
+			if (comp_out > ceiling) {
+				comp_out = ceiling;
+			}
+			target_gain = (uint32_t)(((uint64_t)comp_out * REDWOOD_DSP_Q15_ONE) / (uint64_t)env);
+			if (target_gain > REDWOOD_DSP_Q15_ONE) {
+				target_gain = REDWOOD_DSP_Q15_ONE;
+			}
+			st->stats.drc_active_frames++;
+		}
+
+		if (target_gain < st->gain_q15) {
+			st->gain_q15 = target_gain;
+		} else {
+			uint32_t diff = target_gain - st->gain_q15;
+			st->gain_q15 += (diff + 255u) >> 8;
+			if (st->gain_q15 > REDWOOD_DSP_Q15_ONE) {
+				st->gain_q15 = REDWOOD_DSP_Q15_ONE;
+			}
+		}
+
+		uint32_t eff_gain = st->gain_q15;
+		if (peak > 0u) {
+			uint64_t proj = ((uint64_t)peak * (uint64_t)eff_gain) >> 15;
+			if (proj > ceiling) {
+				uint32_t lim_g = (uint32_t)(((uint64_t)ceiling * REDWOOD_DSP_Q15_ONE) / (uint64_t)peak);
+				if (lim_g < eff_gain) {
+					eff_gain = lim_g;
+					st->gain_q15 = lim_g;
+					st->stats.limiter_hits++;
+				}
+			}
+		}
+		if (eff_gain < st->stats.min_gain_q15) {
+			st->stats.min_gain_q15 = eff_gain;
+		}
+		sl = (int32_t)redwood_dsp_rshift_sym((int64_t)sl * (int64_t)eff_gain, 15u);
+		sr = (int32_t)redwood_dsp_rshift_sym((int64_t)sr * (int64_t)eff_gain, 15u);
+
+		if (sl > (int32_t)ceiling) {
+			sl = (int32_t)ceiling;
+		} else if (sl < -(int32_t)ceiling) {
+			sl = -(int32_t)ceiling;
+		}
+		if (sr > (int32_t)ceiling) {
+			sr = (int32_t)ceiling;
+		} else if (sr < -(int32_t)ceiling) {
+			sr = -(int32_t)ceiling;
+		}
+
+		if (sl > 32767 || sl < -32768) {
+			st->stats.clipped_samples++;
+		}
+		if (sr > 32767 || sr < -32768) {
+			st->stats.clipped_samples++;
+		}
+		int16_t ol = redwood_dsp_sat16(sl);
+		int16_t or_ = redwood_dsp_sat16(sr);
+		uint32_t aol = (uint32_t)(ol < 0 ? -(int32_t)ol : (int32_t)ol);
+		uint32_t aor = (uint32_t)(or_ < 0 ? -(int32_t)or_ : (int32_t)or_);
+		uint32_t pout = aol > aor ? aol : aor;
+
+		if (pout > st->stats.peak_out) {
+			st->stats.peak_out = pout;
+		}
+		pcm[2u * n] = ol;
+		pcm[2u * n + 1u] = or_;
+	}
+	st->stats.frames += frames;
+}
+
 #endif /* _BSD_DEV_REDWOOD_SPEAKER_DSP_H_ */

@@ -140,6 +140,8 @@ struct redwood_aec_config {
 #define FEEDER_IDLE_PARK_MS      5000u          /* >= 5 s since last write/sound before park */
 #define AMP_WATCH_ACTIVE_MS      5u             /* 200 Hz while amps ON / voice active / route switching */
 #define AMP_WATCH_IDLE_MS        200u           /* 5 Hz idle standby (event-woken in < 1 ms) */
+#define DEFAULT_NX_BELOW         48u            /* 6.000 dB under Android Music (-2.125 dB) */
+#define VOICE_SPK_BELOW_CAP      24u            /* 3.000 dB under Android Music during VoLTE speakerphone */
 
 struct hakios_dada_voice_params {
 	uint32_t play_prefill_frames;
@@ -231,6 +233,8 @@ bool hakios_dada_feeder_can_park(bool idle_en, bool panel_off, bool amps_on,
     uint64_t now_ticks, uint64_t last_activity_ticks, uint64_t min_quiet_ticks);
 uint32_t hakios_dada_amp_watcher_sleep_ms(bool amps_on, uint32_t vmode,
     bool route_pending, uint32_t depop_wait_ticks);
+uint32_t hakios_dada_effective_below(uint32_t base_below, uint32_t spk_hw_route,
+    uint32_t vmode, uint32_t ios_extra);
 
 void
 hakios_dada_voice_params_for(uint32_t mode, struct hakios_dada_voice_params *out)
@@ -747,6 +751,37 @@ hakios_dada_amp_watcher_sleep_ms(bool amps_on, uint32_t vmode,
 	return AMP_WATCH_IDLE_MS;
 }
 
+/*
+ * Effective AW88261 hardware attenuation (in eighths of a dB below the active ACF profile's
+ * baseline volume_at) and matching redwood_guard attenuation reference:
+ *   - Normal media (SPEAKER, voice_mode=NORMAL): full base_below (default 48 = -6.000 dB under
+ *     Android Music -2.125 dB -> -8.125 dB total). Zero regression for music/video/VoiceMemos.
+ *   - VoLTE Earpiece (RECEIVER, profile=10 RCV_MODE=1): stock aw882xx_acf.bin ALREADY applies
+ *     -13.500 dB + RCV_MODE=1 + reduced boost (0x60=0x0f0d). Drop the Music -6.0 dB double
+ *     attenuation so Receiver reaches Android's calibrated -13.500 dB ceiling (+6.0 dB recovery),
+ *     while preserving any explicit debug attenuation above 48 (e.g. sound_below=720).
+ *   - VoLTE Speakerphone (SPEAKER, voice_mode=VOICE_SPEAKER): band-limited high-crest speech
+ *     guarded by redwood_guard + voice_dl limiter relaxes default -6.0 dB to -3.0 dB (24 eighths,
+ *     -5.125 dB total under 0 dB, preserving explicit sound_below < 24 or > 48).
+ */
+uint32_t
+hakios_dada_effective_below(uint32_t base_below, uint32_t spk_hw_route,
+    uint32_t vmode, uint32_t ios_extra)
+{
+	uint32_t route_base = base_below;
+
+	if (spk_hw_route == VOICE_SPK_ROUTE_RECEIVER) {
+		route_base = (base_below > DEFAULT_NX_BELOW) ? (base_below - DEFAULT_NX_BELOW) : 0u;
+	} else if (spk_hw_route == VOICE_SPK_ROUTE_SPEAKER && vmode == REDWOOD_AUDIO_VOICE_SPEAKER) {
+		if (base_below > DEFAULT_NX_BELOW) {
+			route_base = VOICE_SPK_BELOW_CAP + (base_below - DEFAULT_NX_BELOW);
+		} else if (base_below > VOICE_SPK_BELOW_CAP) {
+			route_base = VOICE_SPK_BELOW_CAP;
+		}
+	}
+	return route_base + ios_extra;
+}
+
 #ifndef HAKIOS_DAUDIO_HOST_TEST
 
 extern bool hakios_rpmh_regulator(const char *name, uint32_t mv, bool enable, uint32_t mode);
@@ -817,8 +852,12 @@ static volatile uint8_t *buffer;
 static uint32_t map_handle;
 static uint32_t token = 100;
 static bool nx_aw88261;                 /* SM8750 NX789J: Primary MI2S 32-bit SD1 + dual AW88261 + redwood_guard */
-static uint32_t nx_below = 48;          /* default 6.0 dB under Android's -2.125 dB profile (override via sound_below=) */
+static uint32_t nx_below = DEFAULT_NX_BELOW; /* default 6.0 dB under Android's -2.125 dB Music profile (override via sound_below=) */
 static uint32_t nx_gain = 0;            /* optional pre-guard gain in eighths of a dB (override via sound_gain=) */
+static uint32_t voice_dl_enable = 1u;   /* VoLTE downlink voice EQ + makeup + DRC (override via voice_dl_enable=0) */
+static uint32_t voice_dl_gain_rcv = REDWOOD_VOICE_DL_GAIN_RCV_DEFAULT; /* +6.0 dB Receiver makeup (voice_dl_gain_rcv=) */
+static uint32_t voice_dl_gain_spk = REDWOOD_VOICE_DL_GAIN_SPK_DEFAULT; /* +8.5 dB Speakerphone makeup (voice_dl_gain_spk=) */
+static volatile uint32_t nx_last_eff_below = DEFAULT_NX_BELOW;
 static int16_t period_pcm[PERIOD_FRAMES * CHANNELS];
 static volatile uint32_t feeder_running;
 static volatile uint32_t mic_ios_wants;
@@ -867,6 +906,7 @@ static bool spk_dsp_cfg_inited;
 static volatile uint32_t spk_dsp_cfg_gen;
 static uint32_t spk_dsp_applied_gen;
 static struct redwood_speaker_dsp_state spk_dsp;
+static struct redwood_voice_dl_state voice_dl;
 static struct redwood_depop_ramp spk_depop;
 static volatile uint32_t spk_depop_silent;
 
@@ -1581,10 +1621,22 @@ fill_period(uint32_t slot)
 			loud = false;
 		} else if (active_rp.earpiece_mono_mix) {
 			hakios_dada_earpiece_mono_mix(period_pcm, PERIOD_FRAMES);
+			if (nx_aw88261 && voice_dl_enable != 0u &&
+			    spk_dsp.cfg.preset != REDWOOD_DSP_PRESET_BYPASS) {
+				redwood_voice_dl_process(&voice_dl, period_pcm, PERIOD_FRAMES,
+				    REDWOOD_AUDIO_VOICE_EARPIECE, voice_dl_gain_rcv);
+			}
 			voice_earpiece_periods++;
 		} else if (nx_aw88261) {
-			/* Dual AW88261 fixed-point 5-Band EQ + stereo field balance + soft-knee DRC limiter */
-			redwood_speaker_dsp_process(&spk_dsp, period_pcm, PERIOD_FRAMES);
+			if (vmode == REDWOOD_AUDIO_VOICE_SPEAKER && voice_dl_enable != 0u &&
+			    spk_dsp.cfg.preset != REDWOOD_DSP_PRESET_BYPASS) {
+				/* VoLTE speakerphone: voice presence EQ + makeup gain + soft-knee DRC */
+				redwood_voice_dl_process(&voice_dl, period_pcm, PERIOD_FRAMES,
+				    REDWOOD_AUDIO_VOICE_SPEAKER, voice_dl_gain_spk);
+			} else {
+				/* Dual AW88261 fixed-point 5-Band EQ + stereo field balance + soft-knee DRC limiter */
+				redwood_speaker_dsp_process(&spk_dsp, period_pcm, PERIOD_FRAMES);
+			}
 		}
 		(void)redwood_depop_apply(&spk_depop, period_pcm, PERIOD_FRAMES, rp.local_amp_allowed);
 		if (redwood_depop_is_silent(&spk_depop)) {
@@ -1673,6 +1725,7 @@ nx_amp_watcher_thread(void *arg __unused, wait_result_t wr_ __unused)
 	bool amps_on = false, given_up = false, muted = false, dtx_hold_counted = false;
 	uint32_t extra = 0, vol_gen = 0, monitor = 0, mon_looks = 0, depop_wait_ticks = 0;
 	uint32_t cur_route = VOICE_SPK_ROUTE_SPEAKER, failed_route_key = 0xffffffffu;
+	uint32_t applied_below = 0xffffffffu;
 	uint64_t last_health = 0, last_mon = 0;
 	uint64_t start_window, quiet_window, health_int, mon_int;
 
@@ -1681,6 +1734,7 @@ nx_amp_watcher_thread(void *arg __unused, wait_result_t wr_ __unused)
 	nanoseconds_to_absolutetime(200ull * NSEC_PER_MSEC, &health_int);
 	nanoseconds_to_absolutetime(1000ull * NSEC_PER_MSEC, &mon_int);
 	redwood_guard_attenuation(nx_below);
+	__atomic_store_n(&nx_last_eff_below, nx_below, __ATOMIC_RELEASE);
 	__atomic_store_n(&nx_amps_active, 0u, __ATOMIC_RELEASE);
 
 	while (!nx_watcher_stop) {
@@ -1696,6 +1750,7 @@ nx_amp_watcher_thread(void *arg __unused, wait_result_t wr_ __unused)
 		uint32_t route_key = (rmode << 4) | vmode;
 		bool route_pending;
 		uint32_t sleep_ms;
+		uint32_t eff_below;
 
 		bool vol_updated = false;
 
@@ -1706,9 +1761,10 @@ nx_amp_watcher_thread(void *arg __unused, wait_result_t wr_ __unused)
 			extra = ex_now;
 			muted = mut_now;
 			vol_updated = true;
-			say("sound: iOS volume update: %s%u.%03u dB below cap (%u.%03u dB under Android)\n",
-			    muted ? "muted; " : "", extra / 8, extra % 8 * 125, (nx_below + extra) / 8,
-			    (nx_below + extra) % 8 * 125);
+			eff_below = hakios_dada_effective_below(nx_below, cur_route, vmode, extra);
+			say("sound: iOS volume update: %s%u.%03u dB below cap (eff %u.%03u dB under Android route=%u vmode=%u)\n",
+			    muted ? "muted; " : "", extra / 8, extra % 8 * 125, eff_below / 8,
+			    eff_below % 8 * 125, cur_route, vmode);
 		}
 		if (route_key != failed_route_key && rp.speaker_hw_route != cur_route && !given_up) {
 			/* Wait up to 25 ms for fill_period() 10 ms de-pop fade-out to reach zero before switching amps */
@@ -1723,24 +1779,29 @@ nx_amp_watcher_thread(void *arg __unused, wait_result_t wr_ __unused)
 			 * Stop amps before reprogramming route profile so redwood_speaker_set_route()
 			 * never restarts the new route with the previous route's stale last_below
 			 * (e.g. blasting dual speakers at Receiver's 0 dB offset); the power-on path
-			 * immediately below restarts with the new route's exact (nx_below + extra).
+			 * immediately below restarts with the new route's exact eff_below.
 			 */
 			if (amps_on) {
 				redwood_speaker_stop();
 				amps_on = false;
+				applied_below = 0xffffffffu;
 				dtx_hold_counted = false;
 			}
 			if (redwood_speaker_set_route(rp.speaker_hw_route)) {
 				cur_route = rp.speaker_hw_route;
 				failed_route_key = 0xffffffffu;
+				applied_below = 0xffffffffu;
+				eff_below = hakios_dada_effective_below(nx_below, cur_route, vmode, extra);
 				if (!rp.local_amp_allowed || muted) {
 					redwood_guard_attenuation(REDWOOD_GUARD_SILENT);
 				} else {
-					redwood_guard_attenuation(nx_below + extra);
+					redwood_guard_attenuation(eff_below);
+					__atomic_store_n(&nx_last_eff_below, eff_below, __ATOMIC_RELEASE);
 				}
 			} else if (!redwood_speaker_healthy()) {
 				redwood_guard_attenuation(REDWOOD_GUARD_SILENT);
 				amps_on = false;
+				applied_below = 0xffffffffu;
 				given_up = true;
 			} else {
 				/* Receiver profile unavailable in ACF: keep current route without spinning */
@@ -1748,23 +1809,33 @@ nx_amp_watcher_thread(void *arg __unused, wait_result_t wr_ __unused)
 			}
 		}
 
-		if (vol_updated) {
+		eff_below = hakios_dada_effective_below(nx_below, cur_route, vmode, extra);
+		if (vol_updated || (amps_on && !muted && rp.local_amp_allowed && eff_below != applied_below)) {
 			if (muted || !rp.local_amp_allowed) {
 				redwood_guard_attenuation(REDWOOD_GUARD_SILENT);
 				if (amps_on) {
 					redwood_speaker_stop();
 					amps_on = false;
+					applied_below = 0xffffffffu;
 				}
 			} else if (amps_on && !given_up) {
-				if (!redwood_speaker_volume(nx_below + extra, 1)) {
+				if (!redwood_speaker_volume(eff_below, 1)) {
 					redwood_guard_attenuation(REDWOOD_GUARD_SILENT);
 					amps_on = false;
+					applied_below = 0xffffffffu;
 					given_up = true;
 				} else {
-					redwood_guard_attenuation(nx_below + extra);
+					redwood_guard_attenuation(eff_below);
+					if (!vol_updated && applied_below != 0xffffffffu) {
+						say("sound: voice ceiling update (route=%u vmode=%u): below=%u.%03u dB\n",
+						    cur_route, vmode, eff_below / 8, eff_below % 8 * 125);
+					}
+					applied_below = eff_below;
+					__atomic_store_n(&nx_last_eff_below, eff_below, __ATOMIC_RELEASE);
 				}
 			} else if (!given_up) {
-				redwood_guard_attenuation(nx_below + extra);
+				redwood_guard_attenuation(eff_below);
+				__atomic_store_n(&nx_last_eff_below, eff_below, __ATOMIC_RELEASE);
 			}
 		}
 		if (!rp.local_amp_allowed) {
@@ -1772,18 +1843,22 @@ nx_amp_watcher_thread(void *arg __unused, wait_result_t wr_ __unused)
 				redwood_guard_attenuation(REDWOOD_GUARD_SILENT);
 				redwood_speaker_stop();
 				amps_on = false;
+				applied_below = 0xffffffffu;
 				dtx_hold_counted = false;
 				say("sound: external audio route=%u active: dual AW88261 OFF\n", rmode);
 			}
 		} else if (hakios_dada_amp_should_power_on(vmode, amps_on, given_up, muted, now, sounded, start_window)) {
-			if (!redwood_speaker_start() || !redwood_speaker_volume(nx_below + extra, 1)) {
+			if (!redwood_speaker_start() || !redwood_speaker_volume(eff_below, 1)) {
 				say("sound: AW88261 amplifiers failed to start; continuing silently\n");
 				redwood_guard_attenuation(REDWOOD_GUARD_SILENT);
+				applied_below = 0xffffffffu;
 				given_up = true;
 			} else {
 				uint64_t wake_ns = 0;
 
-				redwood_guard_attenuation(nx_below + extra);
+				redwood_guard_attenuation(eff_below);
+				applied_below = eff_below;
+				__atomic_store_n(&nx_last_eff_below, eff_below, __ATOMIC_RELEASE);
 				amps_on = true;
 				dtx_hold_counted = false;
 				last_health = mach_absolute_time();
@@ -1793,12 +1868,13 @@ nx_amp_watcher_thread(void *arg __unused, wait_result_t wr_ __unused)
 					absolutetime_to_nanoseconds(last_health - sounded, &wake_ns);
 				}
 				say("sound: AW88261 amplifiers ON (route=%u vmode=%u) in %llu ms (below=%u.%03u dB)\n",
-				    cur_route, vmode, wake_ns / NSEC_PER_MSEC, (nx_below + extra) / 8,
-				    (nx_below + extra) % 8 * 125);
+				    cur_route, vmode, wake_ns / NSEC_PER_MSEC, eff_below / 8,
+				    eff_below % 8 * 125);
 			}
 		} else if (hakios_dada_amp_should_power_off(vmode, amps_on, now, sounded, quiet_window)) {
 			redwood_speaker_stop();
 			amps_on = false;
+			applied_below = 0xffffffffu;
 			dtx_hold_counted = false;
 			say("silence: dual AW88261 amplifiers OFF\n");
 		} else if (amps_on && now - last_health >= health_int) {
@@ -4196,7 +4272,7 @@ sysctl_nx789j_voice_audio_stats(__unused struct sysctl_oid *oidp, __unused void 
 	hakios_dada_voice_params_for(vmode, &vp);
 	n = snprintf(buf, sizeof(buf),
 	    "vmode=%u changes=%u spk_route=%u trims=%u earp_periods=%u dtx_amp=%u dtx_mic=%u "
-	    "play_inflight=%u play_prefill=%u mic_keep=%u parks=%u parked=%u",
+	    "play_inflight=%u play_prefill=%u mic_keep=%u parks=%u parked=%u eff_below=%u",
 	    vmode,
 	    __atomic_load_n(&voice_mode_changes, __ATOMIC_RELAXED),
 	    nx_aw88261 ? redwood_speaker_get_route() : 0u,
@@ -4206,7 +4282,8 @@ sysctl_nx789j_voice_audio_stats(__unused struct sysctl_oid *oidp, __unused void 
 	    __atomic_load_n(&voice_dtx_mic_holds, __ATOMIC_RELAXED),
 	    vp.play_in_flight, vp.play_prefill_frames, vp.mic_keep_frames,
 	    __atomic_load_n(&feeder_parks, __ATOMIC_RELAXED),
-	    __atomic_load_n(&feeder_parked, __ATOMIC_ACQUIRE));
+	    __atomic_load_n(&feeder_parked, __ATOMIC_ACQUIRE),
+	    __atomic_load_n(&nx_last_eff_below, __ATOMIC_ACQUIRE));
 	len = (n < 0) ? 0 : ((size_t)n >= sizeof(buf) ? sizeof(buf) - 1 : (size_t)n);
 	return SYSCTL_OUT(req, buf, len + 1);
 }
@@ -4294,7 +4371,7 @@ SYSCTL_PROC(_hw, OID_AUTO, nx789j_audio_dsp,
 static int
 sysctl_nx789j_audio_dsp_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
 {
-	char buf[384];
+	char buf[480];
 	struct redwood_speaker_dsp_config cfg;
 	int n;
 	size_t len;
@@ -4303,7 +4380,8 @@ sysctl_nx789j_audio_dsp_stats(__unused struct sysctl_oid *oidp, __unused void *a
 	n = snprintf(buf, sizeof(buf),
 	    "preset=%u eq=%u drc=%u stereo=%u trim=%u/%u width=%u delay=%u/%u "
 	    "frames=%llu drc_f=%llu lim=%llu clip=%llu min_g=%u pin=%u pout=%u "
-	    "depop_mode=%u depop_tr=%u depop_sil=%u",
+	    "depop_mode=%u depop_tr=%u depop_sil=%u "
+	    "vdl_en=%u vdl_g=%u/%u vdl_f=%llu vdl_pin=%u vdl_pout=%u vdl_lim=%llu vdl_clip=%llu",
 	    cfg.preset, cfg.eq_enable, cfg.drc_enable, cfg.stereo_enable,
 	    cfg.trim_l_q15, cfg.trim_r_q15, cfg.width_q15, cfg.delay_l, cfg.delay_r,
 	    (unsigned long long)spk_dsp.stats.frames,
@@ -4312,7 +4390,12 @@ sysctl_nx789j_audio_dsp_stats(__unused struct sysctl_oid *oidp, __unused void *a
 	    (unsigned long long)spk_dsp.stats.clipped_samples,
 	    spk_dsp.stats.min_gain_q15, spk_dsp.stats.peak_in, spk_dsp.stats.peak_out,
 	    spk_depop.mode, spk_depop.transitions,
-	    __atomic_load_n(&spk_depop_silent, __ATOMIC_ACQUIRE));
+	    __atomic_load_n(&spk_depop_silent, __ATOMIC_ACQUIRE),
+	    voice_dl_enable, voice_dl_gain_rcv, voice_dl_gain_spk,
+	    (unsigned long long)voice_dl.stats.frames,
+	    voice_dl.stats.peak_in, voice_dl.stats.peak_out,
+	    (unsigned long long)voice_dl.stats.limiter_hits,
+	    (unsigned long long)voice_dl.stats.clipped_samples);
 	len = (n < 0) ? 0 : ((size_t)n >= sizeof(buf) ? sizeof(buf) - 1 : (size_t)n);
 	return SYSCTL_OUT(req, buf, len + 1);
 }
@@ -4350,11 +4433,22 @@ audio_thread(void *arg __unused, wait_result_t wr_ __unused)
 			nx_aw88261 = true;
 			PE_parse_boot_argn("sound_below", &nx_below, sizeof(nx_below));
 			PE_parse_boot_argn("sound_gain", &nx_gain, sizeof(nx_gain));
+			PE_parse_boot_argn("voice_dl_enable", &voice_dl_enable, sizeof(voice_dl_enable));
+			PE_parse_boot_argn("voice_dl_gain_rcv", &voice_dl_gain_rcv, sizeof(voice_dl_gain_rcv));
+			PE_parse_boot_argn("voice_dl_gain_spk", &voice_dl_gain_spk, sizeof(voice_dl_gain_spk));
 			if (nx_gain > REDWOOD_GUARD_MAX_GAIN) {
 				nx_gain = REDWOOD_GUARD_MAX_GAIN;
 			}
-			say("NX789J SM8750 dual AW88261 mode (fw/aw882xx_acf.bin %llu B, Primary MI2S SD1 32-bit, below=%u.%03u dB, gain=%u.%03u dB)\n",
-			    acf_size, nx_below / 8, nx_below % 8 * 125, nx_gain / 8, nx_gain % 8 * 125);
+			if (voice_dl_gain_rcv > REDWOOD_VOICE_DL_GAIN_MAX) {
+				voice_dl_gain_rcv = REDWOOD_VOICE_DL_GAIN_MAX;
+			}
+			if (voice_dl_gain_spk > REDWOOD_VOICE_DL_GAIN_MAX) {
+				voice_dl_gain_spk = REDWOOD_VOICE_DL_GAIN_MAX;
+			}
+			say("NX789J SM8750 dual AW88261 mode (fw/aw882xx_acf.bin %llu B, Primary MI2S SD1 32-bit, below=%u.%03u dB, gain=%u.%03u dB, voice_dl=%u rcv=+%u.%03u spk=+%u.%03u dB)\n",
+			    acf_size, nx_below / 8, nx_below % 8 * 125, nx_gain / 8, nx_gain % 8 * 125,
+			    voice_dl_enable, voice_dl_gain_rcv / 8, voice_dl_gain_rcv % 8 * 125,
+			    voice_dl_gain_spk / 8, voice_dl_gain_spk % 8 * 125);
 		}
 	}
 	pins();
@@ -4475,6 +4569,7 @@ audio_thread(void *arg __unused, wait_result_t wr_ __unused)
 		hakios_dada_audio_get_dsp_config(&init_dsp);
 		redwood_speaker_dsp_reset(&spk_dsp, init_dsp.preset);
 		redwood_speaker_dsp_set_config(&spk_dsp, &init_dsp);
+		redwood_voice_dl_reset(&voice_dl);
 		spk_dsp_applied_gen = __atomic_load_n(&spk_dsp_cfg_gen, __ATOMIC_ACQUIRE);
 		redwood_depop_init(&spk_depop, __atomic_load_n(&audio_route, __ATOMIC_ACQUIRE), true);
 		__atomic_store_n(&spk_depop_silent, 0u, __ATOMIC_RELEASE);

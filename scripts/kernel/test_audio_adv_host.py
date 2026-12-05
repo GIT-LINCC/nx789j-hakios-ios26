@@ -439,6 +439,7 @@ extern void hakios_dada_aec_process(struct hakios_dada_aec_state *st, const stru
     const int16_t *far_ref, int16_t *near_inout, uint32_t frames);
 extern uint32_t hakios_dada_aec_erle_x10(const struct hakios_dada_aec_state *st);
 extern void hakios_dada_mic_dual_beam_mix(const int16_t *stereo_in, int16_t *mono_out, uint32_t frames);
+extern uint32_t hakios_dada_effective_below(uint32_t base_below, uint32_t spk_hw_route, uint32_t vmode, uint32_t ios_extra);
 
 int
 main(void)
@@ -772,6 +773,120 @@ main(void)
 		printf("  [PASS] 10 ms De-Pop crossfade ramp: max adjacent sample delta=%d/32768 (<=64, transitions=%u)\n",
 		    max_step, ramp.transitions);
 		assert(max_step <= 64);
+	}
+
+	/* 10. VoLTE Downlink Volume Calibration (Receiver profile=10 + Speakerphone):
+	 *     - Effective AW88261 hardware attenuation budget (zero regression on normal media!)
+	 *     - Fixed-point voice downlink makeup gain + VOICE presence EQ + soft-knee DRC + 0-clip ceiling */
+	{
+		/* 10a. Hardware attenuation offset:
+		 *  - Normal media (route=0, vmode=0): stays at 48 + extra (6.0 dB under Android Music)
+		 *  - Receiver (route=1, vmode=2): drops Music's spurious 48 -> 0 + extra (+6.0 dB recovery,
+		 *    matching Android stock profile=10 -13.5 dB ceiling), while preserving debug sound_below=720 -> 672
+		 *  - Speakerphone (route=0, vmode=1): relaxes 48 -> 24 + extra (+3.0 dB recovery), honors <24 and >48 */
+		assert(hakios_dada_effective_below(48u, 0u, 0u, 0u)   == 48u);
+		assert(hakios_dada_effective_below(48u, 0u, 0u, 144u) == 192u);
+		assert(hakios_dada_effective_below(48u, 1u, 2u, 0u)   == 0u);
+		assert(hakios_dada_effective_below(48u, 1u, 2u, 144u) == 144u);
+		assert(hakios_dada_effective_below(720u, 1u, 2u, 0u)  == 672u);
+		assert(hakios_dada_effective_below(48u, 0u, 1u, 0u)   == 24u);
+		assert(hakios_dada_effective_below(48u, 0u, 1u, 80u)  == 104u);
+		assert(hakios_dada_effective_below(16u, 0u, 1u, 0u)   == 16u);
+		assert(hakios_dada_effective_below(720u, 0u, 1u, 0u)  == 696u);
+
+		/* 10b. Fixed-point Q15 gain table accuracy & +12 dB hard clamp */
+		assert(redwood_voice_dl_gain_q15(0u) == 32768u);
+		assert(redwood_voice_dl_gain_q15(48u) >= 65370u && redwood_voice_dl_gain_q15(48u) <= 65390u);
+		assert(redwood_voice_dl_gain_q15(68u) >= 87170u && redwood_voice_dl_gain_q15(68u) <= 87210u);
+		assert(redwood_voice_dl_gain_q15(96u) == redwood_voice_dl_gain_q15(200u));
+
+		/* 10c. Realistic 10010 VoLTE speech RMS (peak ~2300 = -23 dBFS) & 35% peaks (11468 = -9.1 dBFS):
+		 *      verify substantial positive vocal gain on BOTH Receiver and Speakerphone + mono symmetry! */
+		struct redwood_voice_dl_state vdl;
+		double rcv_1k_db = 0.0, spk_1k_db = 0.0, spk_2k4_db = 0.0, rcv_150_db = 0.0;
+		for (int c = 0; c < 4; c++) {
+			double fhz = (c == 2) ? 2400.0 : (c == 3) ? 150.0 : 1000.0;
+			uint32_t vm = (c == 0 || c == 3) ? 2u : 1u;
+			uint32_t g8 = (vm == 2u) ? REDWOOD_VOICE_DL_GAIN_RCV_DEFAULT : REDWOOD_VOICE_DL_GAIN_SPK_DEFAULT;
+			double in_e = 0.0, out_e = 0.0;
+			int16_t buf[960 * 2];
+
+			redwood_voice_dl_reset(&vdl);
+			for (int blk = 0; blk < 6; blk++) {
+				for (int i = 0; i < 960; i++) {
+					double t = (double)(blk * 960 + i) / 48000.0;
+					int16_t s = (int16_t)lround(3000.0 * sin(2.0 * 3.14159265358979323846 * fhz * t));
+					buf[2 * i] = s;
+					buf[2 * i + 1] = s;
+					if (blk >= 3) in_e += (double)s * (double)s;
+				}
+				redwood_voice_dl_process(&vdl, buf, 960u, vm, g8);
+				if (vm == 2u) {
+					for (int i = 0; i < 960; i++) {
+						assert(buf[2 * i] == buf[2 * i + 1]); /* exact mono mirror preserved for top amp 0x34 */
+					}
+				}
+				if (blk >= 3) {
+					for (int i = 0; i < 960; i++) {
+						out_e += (double)buf[2 * i] * (double)buf[2 * i];
+					}
+				}
+			}
+			double gdb = 10.0 * log10(out_e / in_e);
+			if (c == 0) rcv_1k_db = gdb;
+			else if (c == 1) spk_1k_db = gdb;
+			else if (c == 2) spk_2k4_db = gdb;
+			else rcv_150_db = gdb;
+		}
+		printf("  [PASS] VoLTE DL voice_dl: RCV 1kHz=%+.2fdB (150Hz=%+.2fdB), SPK 1kHz=%+.2fdB 2.4kHz=%+.2fdB\n",
+		    rcv_1k_db, rcv_150_db, spk_1k_db, spk_2k4_db);
+		assert(rcv_1k_db > 5.5 && rcv_1k_db < 8.5);
+		assert(rcv_150_db < rcv_1k_db - 2.5); /* 260 Hz low-shelf cuts micro-earpiece rumble */
+		assert(spk_1k_db > 8.0 && spk_1k_db < 11.0);
+		assert(spk_2k4_db > spk_1k_db + 1.0); /* 2.4 kHz vocal intelligibility lift */
+
+		/* 10d. Full-scale adversarial stress (+-32767 square + loud 2.4 kHz DTMF/ringback) on BOTH
+		 *      Receiver & Speakerphone: STRICT zero clipping & exact ear/speaker ceiling enforcement! */
+		for (int m = 0; m < 2; m++) {
+			uint32_t vm = (m == 0) ? 2u : 1u;
+			uint32_t g8 = (vm == 2u) ? REDWOOD_VOICE_DL_GAIN_RCV_DEFAULT : REDWOOD_VOICE_DL_GAIN_SPK_DEFAULT;
+			uint32_t ceil_exp = (vm == 2u) ? REDWOOD_VOICE_DL_CEILING_RCV : REDWOOD_VOICE_DL_CEILING_SPK;
+			int16_t hot[960 * 2];
+
+			redwood_voice_dl_reset(&vdl);
+			for (int blk = 0; blk < 5; blk++) {
+				for (int i = 0; i < 960; i++) {
+					int16_t s;
+					if (blk == 0 && i < 64) {
+						s = (i & 1) ? 32767 : -32767;
+					} else {
+						double t = (double)(blk * 960 + i) / 48000.0;
+						s = (int16_t)lround(32767.0 * sin(2.0 * 3.14159265358979323846 * 2400.0 * t));
+					}
+					hot[2 * i] = s;
+					hot[2 * i + 1] = s;
+				}
+				redwood_voice_dl_process(&vdl, hot, 960u, vm, g8);
+				for (int i = 0; i < 960 * 2; i++) {
+					int32_t a = hot[i] < 0 ? -(int32_t)hot[i] : (int32_t)hot[i];
+					assert(a <= (int32_t)ceil_exp);
+				}
+			}
+			assert(vdl.stats.clipped_samples == 0u);
+			assert(vdl.stats.peak_out <= ceil_exp);
+			assert(vdl.stats.drc_active_frames > 0u);
+			assert(vdl.stats.limiter_hits > 0u);
+		}
+		/* Live mode transition (RECEIVER -> SPEAKER -> RECEIVER) cleanly resets filter history */
+		redwood_voice_dl_reset(&vdl);
+		int16_t tr[64 * 2];
+		for (int i = 0; i < 64; i++) { tr[2 * i] = 11468; tr[2 * i + 1] = 11468; }
+		redwood_voice_dl_process(&vdl, tr, 64u, 2u, REDWOOD_VOICE_DL_GAIN_RCV_DEFAULT);
+		assert(vdl.last_vmode == 2u);
+		redwood_voice_dl_process(&vdl, tr, 64u, 1u, REDWOOD_VOICE_DL_GAIN_SPK_DEFAULT);
+		assert(vdl.last_vmode == 1u && vdl.stats.clipped_samples == 0u);
+		printf("  [PASS] VoLTE DL safety ceiling (RCV<=%u, SPK<=%u, clip=0) & HW below budget verified\n",
+		    REDWOOD_VOICE_DL_CEILING_RCV, REDWOOD_VOICE_DL_CEILING_SPK);
 	}
 
 	printf("ALL_DAUDIO_ADV_TESTS_PASS\n");
@@ -1624,11 +1739,14 @@ def check_static_invariants() -> None:
     assert "#define REDWOOD_SPK_ROUTE_EXTERNAL  2u" in spk
     assert "reg == AW_ID || reg >= 0x70" in spk
 
-    # Wave-2 dual AW88261 fixed-point DSP + de-pop ordering (DSP MUST precede redwood_guard_process)
+    # Wave-2 dual AW88261 fixed-point DSP + VoLTE DL voice conditioning + de-pop ordering (MUST precede redwood_guard_process)
     assert '#include "redwood_speaker_dsp.h"' in dau
     assert "redwood_speaker_dsp_process(" in dau
+    assert "redwood_voice_dl_process(" in dau
+    assert "hakios_dada_effective_below(" in dau
     assert "redwood_depop_apply(" in dau
     assert dau.index("redwood_speaker_dsp_process(") < dau.index("redwood_guard_process(")
+    assert dau.index("redwood_voice_dl_process(") < dau.index("redwood_guard_process(")
     assert "nx789j_audio_dsp" in dau and "nx789j_audio_dsp_stats" in dau
     dsph_code = re.sub(r"/\*.*?\*/", "", dsph, flags=re.S)
     assert not re.search(r"\b(float|double)\b", dsph_code), "FP type found in redwood_speaker_dsp.h code"
