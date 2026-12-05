@@ -478,21 +478,21 @@ main(void)
 	assert(vp.loopback_budget_ms == 160u);
 	assert(!vp.hold_amps_on_dtx && !vp.hold_mic_warm_dtx && !vp.earpiece_mono_mix);
 
-	/* 2. Mode 1 (speakerphone voice): <= 60 ms loopback, DTX hold ON, stereo speaker route */
+	/* 2. Mode 1 (speakerphone voice): <= 100 ms jitter-safe loopback, DTX hold ON, stereo speaker route */
 	hakios_dada_voice_params_for(1u, &vp);
-	assert(vp.play_prefill_frames == 480u);
+	assert(vp.play_prefill_frames == 1920u);
 	assert(vp.play_in_flight == 2u);
-	assert(vp.play_ring_trim_max == 1440u);
-	assert(vp.play_prefill_flush_ms == 10u);
-	assert(vp.mic_keep_frames == 480u);
-	assert(vp.mic_most_frames == 1440u);
+	assert(vp.play_ring_trim_max == 4800u);
+	assert(vp.play_prefill_flush_ms == 30u);
+	assert(vp.mic_keep_frames == 960u);
+	assert(vp.mic_most_frames == 2880u);
 	assert(vp.speaker_route == 0u);
-	assert(vp.loopback_budget_ms <= 60u && vp.loopback_budget_ms == 60u);
+	assert(vp.loopback_budget_ms <= 100u && vp.loopback_budget_ms == 100u);
 	assert(vp.hold_amps_on_dtx && vp.hold_mic_warm_dtx && !vp.earpiece_mono_mix);
 
-	/* 3. Mode 2 (earpiece voice): <= 60 ms loopback, DTX hold ON, RECEIVER route + mono downmix */
+	/* 3. Mode 2 (earpiece voice): <= 100 ms jitter-safe loopback, DTX hold ON, RECEIVER route + mono downmix */
 	hakios_dada_voice_params_for(2u, &vp);
-	assert(vp.loopback_budget_ms <= 60u && vp.loopback_budget_ms == 60u);
+	assert(vp.loopback_budget_ms <= 100u && vp.loopback_budget_ms == 100u);
 	assert(vp.speaker_route == 1u);
 	assert(vp.hold_amps_on_dtx && vp.hold_mic_warm_dtx && vp.earpiece_mono_mix);
 
@@ -532,18 +532,20 @@ main(void)
 	assert(pcm[6] == 0 && pcm[7] == -32768);
 	assert(pcm[8] == 0 && pcm[9] == 32767);
 
-	/* 6. Mic ring dynamic buffering: 40 ms normal vs 10 ms voice (max 30 ms before skip) */
+	/* 6. Mic ring dynamic buffering: 40 ms normal vs 20 ms voice (max 60 ms before skip) */
 	uint64_t rpos = 0, skipped = 0, dry = 0;
 	bool primed = false;
 	/* Normal mode: 1000 frames (< 1920) waits for priming */
 	assert(hakios_dada_mring_adjust_read(0u, 1000, &rpos, &primed, &skipped, &dry, 480) == 0);
 	assert(!primed);
-	/* Voice mode: 1000 frames (>= 480) primes immediately without waiting 40 ms! */
+	/* Voice mode: 500 frames (< 960) waits for priming; 1000 frames (>= 960) primes cleanly! */
+	assert(hakios_dada_mring_adjust_read(1u, 500, &rpos, &primed, &skipped, &dry, 480) == 0);
+	assert(!primed);
 	uint64_t avail = hakios_dada_mring_adjust_read(1u, 1000, &rpos, &primed, &skipped, &dry, 480);
 	assert(primed && avail == 1000);
-	/* Voice mode: 2400 frames backlog (> 1440) immediately trims down to 480 frames (10 ms)! */
-	avail = hakios_dada_mring_adjust_read(2u, 2400, &rpos, &primed, &skipped, &dry, 480);
-	assert(avail == 480 && rpos == 1920 && skipped == 1920);
+	/* Voice mode: 3200 frames backlog (> 2880) trims cleanly down to 960 frames (20 ms)! */
+	avail = hakios_dada_mring_adjust_read(2u, 3200, &rpos, &primed, &skipped, &dry, 480);
+	assert(avail == 960 && rpos == 2240 && skipped == 2240);
 	/* Normal mode: 3000 frames backlog (<= 4800) does NOT trim */
 	rpos = 0; skipped = 0; dry = 0; primed = true;
 	avail = hakios_dada_mring_adjust_read(0u, 3000, &rpos, &primed, &skipped, &dry, 480);
@@ -979,15 +981,15 @@ main(void)
 	assert(g_kernel_voice_mode == 0u && g_kernel_voice_sysctl_calls == 0u);
 	assert((*drv)->StopIO(drv, OBJ_CODEC, 1) == 0);
 
-	/* 3. Full-duplex Speaker + Codec -> voice_mode == 1 (ENOTTY ioctl -> sysctl fallback) & 60 ms latency */
+	/* 3. Full-duplex Speaker + Codec -> voice_mode == 1 (ENOTTY ioctl -> sysctl fallback) & 100 ms jitter-safe latency */
 	assert((*drv)->StartIO(drv, OBJ_SPEAKER, 1) == 0);
 	assert((*drv)->StartIO(drv, OBJ_CODEC, 1) == 0);
 	assert(g_kernel_voice_mode == 1u && g_kernel_voice_sysctl_calls == 1u);
 	UInt32 out_lat = get_u32(drv, OBJ_SPEAKER, 'ltnc', 'outp') + get_u32(drv, OBJ_SPEAKER_OUT, 'ltnc', 'glob');
 	UInt32 in_lat = get_u32(drv, OBJ_CODEC, 'ltnc', 'inpt') + get_u32(drv, OBJ_CODEC_IN, 'ltnc', 'glob');
-	assert(out_lat == 1920u && in_lat == 960u); /* total 2880 frames = 60.0 ms <= 60 ms! */
-	assert(get_u32(drv, OBJ_SPEAKER, 'saft', 'outp') == 240u);
-	assert(get_u32(drv, OBJ_CODEC, 'saft', 'inpt') == 240u);
+	assert(out_lat == 3360u && in_lat == 1440u); /* total 4800 frames = 100.0 ms <= 100 ms! */
+	assert(get_u32(drv, OBJ_SPEAKER, 'saft', 'outp') == 480u);
+	assert(get_u32(drv, OBJ_CODEC, 'saft', 'inpt') == 480u);
 
 	/* 4. Mid-call route switch -> 'earp' (voice_mode == 2), invalid rejected, then back to 'spkr' -> stop */
 	AudioObjectPropertyAddress src_addr = { 'scci', 'glob', 0 };
@@ -1273,7 +1275,11 @@ def run_xnu_and_ios_arm64e_compile() -> None:
         all_defs: set[str] = set(mk_syms)
         obj_undefs: list[tuple[str, set[str]]] = []
 
-        for src in (SPEAKER_C, DAUDIO_C):
+        srcs = [SPEAKER_C, DAUDIO_C]
+        bt_c = REPO / "patches/xnu-12377/added/bsd/dev/redwood_bt.c"
+        if bt_c.is_file():
+            srcs.append(bt_c)
+        for src in srcs:
             obj = td_p / (src.stem + ".o")
             cmd_s, cwd_c = build_cmd(c_json, src, None, syntax_only=True)
             rs = subprocess.run(cmd_s, cwd=cwd_c, capture_output=True, text=True)

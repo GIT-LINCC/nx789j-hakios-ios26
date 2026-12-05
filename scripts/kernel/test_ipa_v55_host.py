@@ -838,6 +838,7 @@ static void
 emu_rx_cb(void *ctx, uint8_t mux_id, uint8_t ip_ver, const uint8_t *pkt, size_t len, bool csum_valid)
 {
 	struct hw_emu *e = (struct hw_emu *)ctx;
+	assert(g_ipa_rx_lock_held == 0);
 	assert(len <= sizeof(e->rx_pkts[0].data));
 	e->rx_total_cnt++;
 	if (e->rx_cnt < 64u) {
@@ -1416,11 +1417,12 @@ test_full_lifecycle_and_data_plane(void)
 		    ((uint64_t)e->ipa_sram[(v4_sram + 20u) >> 2] << 32);
 		uint64_t sram_v6_ep2 = (uint64_t)e->ipa_sram[(v6_sram + 16u) >> 2] |
 		    ((uint64_t)e->ipa_sram[(v6_sram + 20u) >> 2] << 32);
-		assert(sram_v4_ep2 == g_ipa.ul_flt_v4_buf.iova && (sram_v4_ep2 & 0x7FULL) == 0ULL);
-		assert(sram_v6_ep2 == g_ipa.ul_flt_v6_buf.iova && (sram_v6_ep2 & 0x7FULL) == 0ULL);
+		assert(g_ipa.ul_flt_v4_active == 0u && g_ipa.ul_flt_v6_active == 0u);
+		assert(sram_v4_ep2 == g_ipa.ul_flt_v4_buf[g_ipa.ul_flt_v4_active].iova && (sram_v4_ep2 & 0x7FULL) == 0ULL);
+		assert(sram_v6_ep2 == g_ipa.ul_flt_v6_buf[g_ipa.ul_flt_v6_active].iova && (sram_v6_ep2 & 0x7FULL) == 0ULL);
 		assert(e->ipa_sram[(v4_sram + 72u) >> 2] == 0xCAFEBABEu);
 		/* Verify compiled IPv4 & IPv6 rule headers include retain_hdr=1 (BIT 62) + zero terminator */
-		const uint8_t *hw4 = (const uint8_t *)g_ipa.ul_flt_v4_buf.va;
+		const uint8_t *hw4 = (const uint8_t *)g_ipa.ul_flt_v4_buf[g_ipa.ul_flt_v4_active].va;
 		uint64_t h4 = (uint64_t)rd_le32(hw4) | ((uint64_t)rd_le32(hw4 + 4u) << 32);
 		assert((h4 & 0xFFFFULL) == 0x0400ULL);
 		assert(((h4 >> 16) & 0xFFULL) == 3ULL);
@@ -1430,7 +1432,7 @@ test_full_lifecycle_and_data_plane(void)
 		assert(((h4 >> 62) & 1ULL) == 1ULL); /* retain_hdr=1 mandatory for EP 2 QMAPv5 UL! */
 		assert(rd_le32(hw4 + 8u) == 0x00FF0000u && rd_le32(hw4 + 12u) == 0x00010000u);
 		assert(rd_le32(hw4 + 16u) == 0u && rd_le32(hw4 + 20u) == 0u);
-		const uint8_t *hw6 = (const uint8_t *)g_ipa.ul_flt_v6_buf.va;
+		const uint8_t *hw6 = (const uint8_t *)g_ipa.ul_flt_v6_buf[g_ipa.ul_flt_v6_active].va;
 		uint64_t h6 = (uint64_t)rd_le32(hw6) | ((uint64_t)rd_le32(hw6 + 4u) << 32);
 		assert(((h6 >> 62) & 1ULL) == 1ULL); /* retain_hdr=1 on match-all rule too */
 		hakios_ipa_get_stats(&st);
@@ -2253,6 +2255,210 @@ test_ipv6_dad_ns_interception(void)
 	printf("  [PASS] Suite L: RFC 4861/4862/7527 IPv6 global DAD NS parser, Proxy-DAD & pdp_ip1 per-PDP telemetry\n");
 }
 
+/* ---- Suite M: VoLTE QCI-1 A/B ping-pong UL filter safety, 0x25/26/2D/37, lockless RX & TX wake ---- */
+
+struct suite_m_ctx {
+	uint32_t rx_calls;
+	uint32_t reentrant_tx_ok;
+	uint32_t tx_wakes;
+};
+
+static void
+suite_m_tx_wake_cb(void *ctx)
+{
+	struct suite_m_ctx *mc = (struct suite_m_ctx *)ctx;
+	assert(g_ipa_tx_lock_held == 0);
+	assert(g_ipa_rx_lock_held == 0);
+	mc->tx_wakes++;
+}
+
+static void
+suite_m_rx_reentrant_cb(void *ctx, uint8_t mux_id, uint8_t ip_ver,
+    const uint8_t *pkt, size_t len, bool csum_valid)
+{
+	struct suite_m_ctx *mc = (struct suite_m_ctx *)ctx;
+	(void)csum_valid;
+	assert(g_ipa_rx_lock_held == 0);
+	assert(g_ipa_tx_lock_held == 0);
+	mc->rx_calls++;
+	if (mux_id == 2u && ip_ver == 6u && len >= 40u) {
+		/* Re-entrant TX from inside RX delivery proves zero lock-inversion / contention */
+		if (hakios_ipa_data_send(2u, pkt, len) == 0) {
+			mc->reentrant_tx_ok++;
+		}
+	}
+}
+
+static void
+fill_ex_rule(uint8_t *dst173, uint32_t ip_type, uint32_t rt_idx, uint32_t mux_id, uint32_t rule_id)
+{
+	memset(dst173, 0, 173u);
+	wr_le32(dst173 + 0u, ip_type);
+	wr_le32(dst173 + 154u, 0u); /* PASS_TO_ROUTING */
+	dst173[158] = 1u;
+	wr_le32(dst173 + 159u, rt_idx);
+	dst173[163] = 1u;
+	wr_le32(dst173 + 164u, mux_id);
+	wr_le32(dst173 + 168u, rule_id);
+}
+
+static void
+test_volte_qci1_ab_pingpong_and_lockless_rx_tx_wake(void)
+{
+	struct hw_emu *e = g_emu_ptr;
+	struct hakios_ipa_ops ops;
+	bring_up_data_ready(e, &ops);
+	assert(hakios_ipa_set_pdp_family_state(2u, 6u, true, 1280u) == 0);
+
+	struct suite_m_ctx mc;
+	memset(&mc, 0, sizeof(mc));
+	hakios_ipa_set_tx_wake_cb(suite_m_tx_wake_cb, &mc);
+	hakios_ipa_set_rx_cb(suite_m_rx_reentrant_cb, &mc);
+
+	uint32_t sram_b = g_ipa.sram_baddr;
+	uint32_t v4_sram = sram_b + k_sram_regions[SRAM_V4_FILTER].offset;
+	uint32_t v6_sram = sram_b + k_sram_regions[SRAM_V6_FILTER].offset;
+	uint8_t qbig[640];
+	uint8_t flt_tlvs[4u + 2u * 173u];
+
+	/* Wave 1 (0x0023): install 1 IPv4 + 1 IPv6 rule -> lands in A/B slot 0 */
+	memset(flt_tlvs, 0, sizeof(flt_tlvs));
+	flt_tlvs[0] = 0x15u;
+	wr_le16(flt_tlvs + 1u, (uint16_t)(1u + 2u * 173u));
+	flt_tlvs[3] = 2u;
+	fill_ex_rule(flt_tlvs + 4u, 0u, 2u, 1u, 10u);
+	fill_ex_rule(flt_tlvs + 4u + 173u, 1u, 4u, 2u, 11u);
+	e->qmi_tx_cnt = 0u;
+	size_t qlen = build_qmi_msg(qbig, HAKIOS_QMI_CTRL_REQ, 100u,
+	    HAKIOS_QMI_IPA_MSG_INSTALL_FLTR, flt_tlvs, sizeof(flt_tlvs));
+	assert(hakios_ipa_on_qmi_msg(0u, 99u, qbig, qlen) == 0);
+	assert(g_ipa.ul_flt_v4_active == 0u && g_ipa.ul_flt_v6_active == 0u);
+	assert(g_ipa.ul_flt_v4_cnt == 1u && g_ipa.ul_flt_v6_cnt == 1u);
+	uint64_t p4_s0 = (uint64_t)e->ipa_sram[(v4_sram + 16u) >> 2] |
+	    ((uint64_t)e->ipa_sram[(v4_sram + 20u) >> 2] << 32);
+	uint64_t p6_s0 = (uint64_t)e->ipa_sram[(v6_sram + 16u) >> 2] |
+	    ((uint64_t)e->ipa_sram[(v6_sram + 20u) >> 2] << 32);
+	assert(p4_s0 == g_ipa.ul_flt_v4_buf[0].iova);
+	assert(p6_s0 == g_ipa.ul_flt_v6_buf[0].iova);
+
+	/* Snapshot live slot 0 bytes BEFORE second-wave VoLTE QCI-1 reinstall */
+	uint8_t snap_v4_s0[32], snap_v6_s0[32];
+	memcpy(snap_v4_s0, g_ipa.ul_flt_v4_buf[0].va, sizeof(snap_v4_s0));
+	memcpy(snap_v6_s0, g_ipa.ul_flt_v6_buf[0].va, sizeof(snap_v6_s0));
+
+	/* Wave 2 (standard Qualcomm 0x0037 INSTALL_FLTR_EX_V01): 2 IPv6 QCI-1 rules (RTP+RTCP), no IPv4 */
+	memset(flt_tlvs, 0, sizeof(flt_tlvs));
+	flt_tlvs[0] = 0x10u; /* filter_spec_ex_list in 0x0037 */
+	wr_le16(flt_tlvs + 1u, (uint16_t)(1u + 2u * 173u));
+	flt_tlvs[3] = 2u;
+	fill_ex_rule(flt_tlvs + 4u, 1u, 6u, 2u, 201u);
+	fill_ex_rule(flt_tlvs + 4u + 173u, 1u, 7u, 2u, 202u);
+	e->qmi_tx_cnt = 0u;
+	qlen = build_qmi_msg(qbig, HAKIOS_QMI_CTRL_REQ, 101u,
+	    HAKIOS_QMI_IPA_MSG_INSTALL_FLTR_EX_V01, flt_tlvs, sizeof(flt_tlvs));
+	assert(hakios_ipa_on_qmi_msg(0u, 99u, qbig, qlen) == 0);
+	/* 0x0037 RSP uses TLV 0x10 for rule_id_list + triggers 0x0024 NOTIF */
+	assert(e->qmi_tx_cnt == 2u);
+	assert(e->qmi_tx[0].msg_id == HAKIOS_QMI_IPA_MSG_INSTALL_FLTR_EX_V01 &&
+	    e->qmi_tx[0].ctrl == HAKIOS_QMI_CTRL_RSP && e->qmi_tx[0].body[7] == 0x10u &&
+	    e->qmi_tx[0].body[10] == 2u && rd_le32(e->qmi_tx[0].body + 11u) == 201u &&
+	    rd_le32(e->qmi_tx[0].body + 15u) == 202u);
+	assert(e->qmi_tx[1].msg_id == HAKIOS_QMI_IPA_MSG_FLTR_INSTALLED);
+	/* V6 flipped atomically to slot 1 while old slot 0 stayed 100% untouched; V4 kept slot 0! */
+	assert(g_ipa.ul_flt_v6_active == 1u && g_ipa.ul_flt_v6_cnt == 2u);
+	assert(g_ipa.ul_flt_v4_active == 0u && g_ipa.ul_flt_v4_cnt == 1u);
+	uint64_t p6_s1 = (uint64_t)e->ipa_sram[(v6_sram + 16u) >> 2] |
+	    ((uint64_t)e->ipa_sram[(v6_sram + 20u) >> 2] << 32);
+	assert(p6_s1 == g_ipa.ul_flt_v6_buf[1].iova && p6_s1 != p6_s0);
+	assert(memcmp(g_ipa.ul_flt_v6_buf[0].va, snap_v6_s0, sizeof(snap_v6_s0)) == 0);
+	assert(memcmp(g_ipa.ul_flt_v4_buf[0].va, snap_v4_s0, sizeof(snap_v4_s0)) == 0);
+
+	/* Wave 3 (0x0023): ping-pong back (V4: 0->1, V6: 1->0) while preserving prior active slot bytes */
+	uint8_t snap_v6_s1[32];
+	memcpy(snap_v6_s1, g_ipa.ul_flt_v6_buf[1].va, sizeof(snap_v6_s1));
+	memset(flt_tlvs, 0, sizeof(flt_tlvs));
+	flt_tlvs[0] = 0x15u;
+	wr_le16(flt_tlvs + 1u, (uint16_t)(1u + 2u * 173u));
+	flt_tlvs[3] = 2u;
+	fill_ex_rule(flt_tlvs + 4u, 0u, 3u, 1u, 301u);
+	fill_ex_rule(flt_tlvs + 4u + 173u, 1u, 5u, 2u, 302u);
+	e->qmi_tx_cnt = 0u;
+	qlen = build_qmi_msg(qbig, HAKIOS_QMI_CTRL_REQ, 102u,
+	    HAKIOS_QMI_IPA_MSG_INSTALL_FLTR, flt_tlvs, sizeof(flt_tlvs));
+	assert(hakios_ipa_on_qmi_msg(0u, 99u, qbig, qlen) == 0);
+	assert(g_ipa.ul_flt_v4_active == 1u && g_ipa.ul_flt_v6_active == 0u);
+	assert(memcmp(g_ipa.ul_flt_v4_buf[0].va, snap_v4_s0, sizeof(snap_v4_s0)) == 0);
+	assert(memcmp(g_ipa.ul_flt_v6_buf[1].va, snap_v6_s1, sizeof(snap_v6_s1)) == 0);
+
+	/* Wave 4: explicit num_ipv6_filters=0 (TLV 0x13) clears V6 to zero_page without touching V4 */
+	uint8_t clr_v6_tlv[7] = { 0x13u, 0x04u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u };
+	e->qmi_tx_cnt = 0u;
+	qlen = build_qmi_msg(qbig, HAKIOS_QMI_CTRL_REQ, 103u,
+	    HAKIOS_QMI_IPA_MSG_INSTALL_FLTR, clr_v6_tlv, sizeof(clr_v6_tlv));
+	assert(hakios_ipa_on_qmi_msg(0u, 99u, qbig, qlen) == 0);
+	uint64_t p6_clr = (uint64_t)e->ipa_sram[(v6_sram + 16u) >> 2] |
+	    ((uint64_t)e->ipa_sram[(v6_sram + 20u) >> 2] << 32);
+	uint64_t p4_keep = (uint64_t)e->ipa_sram[(v4_sram + 16u) >> 2] |
+	    ((uint64_t)e->ipa_sram[(v4_sram + 20u) >> 2] << 32);
+	assert(p6_clr == g_ipa.zero_page.iova && g_ipa.ul_flt_v6_cnt == 0u);
+	assert(p4_keep == g_ipa.ul_flt_v4_buf[1].iova && g_ipa.ul_flt_v4_cnt == 1u);
+
+	/* Wave 5: empty 0x0023 clears remaining V4 back to zero_page */
+	e->qmi_tx_cnt = 0u;
+	qlen = build_qmi_msg(qbig, HAKIOS_QMI_CTRL_REQ, 104u,
+	    HAKIOS_QMI_IPA_MSG_INSTALL_FLTR, NULL, 0u);
+	assert(hakios_ipa_on_qmi_msg(0u, 99u, qbig, qlen) == 0);
+	uint64_t p4_clr = (uint64_t)e->ipa_sram[(v4_sram + 16u) >> 2] |
+	    ((uint64_t)e->ipa_sram[(v4_sram + 20u) >> 2] << 32);
+	assert(p4_clr == g_ipa.zero_page.iova && g_ipa.ul_flt_v4_cnt == 0u);
+
+	/* Safe OK-ACK for 0x0025 (ENABLE_FORCE_CLEAR), 0x0026 (DISABLE_FORCE_CLEAR), 0x002D */
+	static const uint16_t k_extra_acks[3] = {
+		HAKIOS_QMI_IPA_MSG_ENABLE_FORCE_CLEAR,
+		HAKIOS_QMI_IPA_MSG_DISABLE_FORCE_CLEAR,
+		HAKIOS_QMI_IPA_MSG_DEINSTALL_FLTR_EX,
+	};
+	for (uint32_t i = 0u; i < 3u; i++) {
+		e->qmi_tx_cnt = 0u;
+		qlen = build_qmi_msg(qbig, HAKIOS_QMI_CTRL_REQ, (uint16_t)(110u + i),
+		    k_extra_acks[i], NULL, 0u);
+		assert(hakios_ipa_on_qmi_msg(0u, 99u, qbig, qlen) == 0);
+		assert(e->qmi_tx_cnt == 1u && e->qmi_tx[0].ctrl == HAKIOS_QMI_CTRL_RSP &&
+		    e->qmi_tx[0].msg_id == k_extra_acks[i] && e->qmi_tx[0].body_len == 7u &&
+		    e->qmi_tx[0].body[0] == 0x02u && rd_le16(e->qmi_tx[0].body + 3u) == 0u &&
+		    rd_le16(e->qmi_tx[0].body + 5u) == 0u);
+	}
+
+	/* Lockless batched RX delivery (poll + GSI IRQ) with re-entrant TX & TX wake outside locks */
+	uint8_t rtp6[80];
+	make_ipv6_tcp(rtp6, sizeof(rtp6), 0x77u);
+	uint8_t aggr[512];
+	size_t aoff = 0u;
+	for (uint32_t k = 0u; k < 4u; k++) {
+		size_t fl = 0u;
+		assert(hakios_qmap_encap(HAKIOS_QMAP_MODE_V5, true, 2u, rtp6, sizeof(rtp6),
+		    aggr + aoff, sizeof(aggr) - aoff, &fl) == 0);
+		aoff += fl;
+	}
+	/* Path 1: hakios_ipa_poll() */
+	emu_inject_modem_rx(e, aggr, aoff);
+	assert(hakios_ipa_poll() >= 1u);
+	assert(mc.rx_calls == 4u && mc.reentrant_tx_ok == 4u && mc.tx_wakes == 4u);
+
+	/* Path 2: hakios_ipa_handle_gsi_irq() */
+	emu_inject_modem_rx(e, aggr, aoff);
+	e->gsi_regs[HAKIOS_GSI_REG_CNTXT_TYPE_IRQ >> 2] = (1u << 3);
+	e->gsi_regs[HAKIOS_GSI_REG_SRC_IEOB_IRQ >> 2] = (1u << IPA_CHAN_MODEM_RX);
+	hakios_ipa_handle_gsi_irq();
+	assert(mc.rx_calls == 8u && mc.reentrant_tx_ok == 8u && mc.tx_wakes == 8u);
+
+	hakios_ipa_set_tx_wake_cb(NULL, NULL);
+	hakios_ipa_set_rx_cb(NULL, NULL);
+	assert(hakios_ipa_quiesce(true) == 0);
+	assert(e->dma_allocs == e->dma_frees);
+	printf("  [PASS] Suite M: VoLTE QCI-1 A/B ping-pong UL filter, 0x25/26/2D/37, lockless RX & TX wake\n");
+}
+
 int
 main(void)
 {
@@ -2267,6 +2473,7 @@ main(void)
 	test_concurrent_tx_ctrl_quiesce_stress();
 	test_sm8750_edge_guards();
 	test_ipv6_dad_ns_interception();
+	test_volte_qci1_ab_pingpong_and_lockless_rx_tx_wake();
 
 	free(emu);
 	printf("ALL_IPA_V55_HOST_TESTS_PASS\n");
@@ -2352,7 +2559,20 @@ def check_static_invariants() -> None:
     assert pdp_out_body.index("ipa_tx_unlock();") < pdp_out_body.index('ipa_log_pdp1_pkt_meta("TX"'), (
         "ipa_log_pdp1_pkt_meta in ipa_pdp_output must execute strictly outside ipa_tx_lock()"
     )
-    print("  PASS: clean-room, zero ml_io_unmap, zero LUN5/UFS, read-only sysctl, bb_ipa=0 default, 1x RX stats, pdp1 TX meta & SM8750 constants verified")
+    # VoLTE QCI-1 RX lock invariant: ifnet_input() must ONLY run inside ipa_rx_batch_flush_unlocked(), strictly after ipa_rx_unlock()
+    disp_m = re.search(r"static void\nipa_dispatch_rx_packet\(.*?\n\}\n", src, flags=re.S)
+    assert disp_m is not None and "ifnet_input(" not in disp_m.group(0), (
+        "ipa_dispatch_rx_packet must never invoke ifnet_input() under g_ipa_rx_lock"
+    )
+    for fn_name in ("hakios_ipa_handle_gsi_irq", "hakios_ipa_poll"):
+        fn_m = re.search(rf"\n{fn_name}\(void\)\n\{{.*?\n\}}\n", src, flags=re.S)
+        assert fn_m is not None, f"{fn_name} not found"
+        fbody = fn_m.group(0)
+        assert "ipa_rx_batch_flush_unlocked(" in fbody, f"{fn_name} missing ipa_rx_batch_flush_unlocked()"
+        assert fbody.rindex("ipa_rx_unlock();") < fbody.index("ipa_rx_batch_flush_unlocked("), (
+            f"{fn_name} must flush RX batch strictly after ipa_rx_unlock()"
+        )
+    print("  PASS: clean-room, zero ml_io_unmap, zero LUN5/UFS, read-only sysctl, bb_ipa=0 default, 1x RX stats, lockless ifnet_input & SM8750 constants verified")
 
 
 def run_asan_ubsan_tests() -> None:
@@ -2486,6 +2706,7 @@ def check_xnu_shadow_compile() -> None:
         assert "_hakios_ipa_ssr_before_powerup" in defs, "missing _hakios_ipa_ssr_before_powerup export"
         assert "_hakios_ipa_parse_ipv6_dad_ns" in defs, "missing _hakios_ipa_parse_ipv6_dad_ns export"
         assert "_hakios_ipa_set_ipv6_dad_cb" in defs, "missing _hakios_ipa_set_ipv6_dad_cb export"
+        assert "_hakios_ipa_set_tx_wake_cb" in defs, "missing _hakios_ipa_set_tx_wake_cb export"
 
         u_out = subprocess.run([llvm_nm, "-u", str(ipa_o)], capture_output=True, text=True, check=True).stdout
         undefs = {ln.strip() for ln in u_out.splitlines() if ln.strip()}

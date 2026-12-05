@@ -343,9 +343,13 @@ extern "C" {
 #define HAKIOS_QMI_IPA_MSG_INIT_COMPLETE_IND    0x0022u
 #define HAKIOS_QMI_IPA_MSG_INSTALL_FLTR         0x0023u
 #define HAKIOS_QMI_IPA_MSG_FLTR_INSTALLED       0x0024u
+#define HAKIOS_QMI_IPA_MSG_ENABLE_FORCE_CLEAR   0x0025u
+#define HAKIOS_QMI_IPA_MSG_DISABLE_FORCE_CLEAR  0x0026u
 #define HAKIOS_QMI_IPA_MSG_CONFIG               0x0027u
 #define HAKIOS_QMI_IPA_MSG_INSTALL_FLTR_EX      0x002Cu
+#define HAKIOS_QMI_IPA_MSG_DEINSTALL_FLTR_EX    0x002Du
 #define HAKIOS_QMI_IPA_MSG_DRV_INIT_COMPLETE    0x0035u
+#define HAKIOS_QMI_IPA_MSG_INSTALL_FLTR_EX_V01  0x0037u
 #define HAKIOS_QMI_IPA_PLATFORM_ANDROID         3u
 
 #define HAKIOS_QMI_CTRL_REQ                     0x00u
@@ -452,6 +456,7 @@ struct hakios_ipa_ops {
 typedef void (*hakios_ipa_rx_fn)(void *ctx, uint8_t mux_id, uint8_t ip_ver,
     const uint8_t *pkt, size_t len, bool csum_valid);
 typedef void (*hakios_ipa_ipv6_dad_fn)(void *ctx, uint8_t mux_id, const uint8_t target_ipv6[16]);
+typedef void (*hakios_ipa_wake_fn)(void *ctx);
 
 /* Pure-integer telemetry snapshot (zero subscriber/privacy fields) */
 struct hakios_ipa_stats {
@@ -509,6 +514,7 @@ int      hakios_ipa_on_qmi_msg(uint32_t src_node, uint32_t src_port, const uint8
 int      hakios_ipa_data_send(uint8_t mux_id, const uint8_t *pkt, size_t len);
 void     hakios_ipa_set_rx_cb(hakios_ipa_rx_fn cb, void *ctx);
 void     hakios_ipa_set_ipv6_dad_cb(hakios_ipa_ipv6_dad_fn cb, void *ctx);
+void     hakios_ipa_set_tx_wake_cb(hakios_ipa_wake_fn cb, void *ctx);
 uint32_t hakios_ipa_poll(void);
 void     hakios_ipa_handle_gsi_irq(void);
 void     hakios_ipa_handle_ipa_irq(void);

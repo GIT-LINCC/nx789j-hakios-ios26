@@ -547,6 +547,7 @@ uint32_t hakios_bb_qmux_nas_ind_targets(const struct hakios_bb_qmux *q,
 typedef int  (*hakios_bb_qrtr_tx_fn)(void *ctx, uint32_t local_port, uint32_t dst_node,
     uint32_t dst_port, const void *sdu, uint32_t len);
 typedef int  (*hakios_bb_qrtr_del_fn)(void *ctx, uint32_t local_port);
+typedef void (*hakios_bb_wake_fn)(void *ctx);
 
 bool hakios_bb_bridge_enabled(void);
 bool hakios_bb_bridge_start(void);
@@ -561,6 +562,7 @@ void hakios_bb_bridge_set_modem_ready(bool ready);
 void hakios_bb_bridge_set_bootstage(int32_t stage);
 void hakios_bb_bridge_set_sim_identity(const uint8_t *iccid_bcd10, const uint8_t *imsi_bcd8);
 void hakios_bb_bridge_set_uim_prov_cb(hakios_bb_uim_prov_cb_fn cb, void *ctx);
+void hakios_bb_bridge_set_tx_wake_cb(hakios_bb_wake_fn cb, void *ctx);
 bool hakios_bb_bridge_pdp_is_blocked(uint32_t pdp_idx);
 bool hakios_bb_bridge_want_online_after_ssr(void);
 void hakios_bb_bridge_dump_recent_qmi(const char *tag);

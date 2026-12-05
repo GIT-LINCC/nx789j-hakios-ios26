@@ -462,40 +462,113 @@ index ffe7ce0..69dad69 100644
  	}
  #endif /* DEVFS */
  
-@@ -1109,11 +1131,233 @@ bsdinit_task(void)
+@@ -1109,11 +1131,332 @@ bsdinit_task(void)
  	lock_trace = 1;
  }
  
 +#if XNU_QCOM_USB_DEBUG
 +extern processor_t thread_bind(processor_t processor);
 +extern void thread_terminate_self(void);
++extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
 +
 +static unsigned int qcom_usb_worker_state;
++static volatile uint32_t qcom_usb_wake_seq;
 +static volatile kern_return_t qcom_usb_worker_start_result;
 +static unsigned int qcom_usb_reboot_state;
++
++/* ---- Pure v22 USB worker dark-idle cadence helper (host-testable, FP_ARITH=0) ---- */
++#define QCOM_USB_DARK_IDLE_AFTER_MS     2000u
++#define QCOM_USB_IDLE_POLL_US           5000u
++#define QCOM_USB_DARK_IDLE_POLL_US      20000u
++
++static inline uint32_t
++qcom_usb_worker_sleep_us(unsigned int active_burst, bool panel_dark,
++    bool had_activity, uint32_t *idle_ms_inout)
++{
++	if (active_burst >= 2u) {
++		if (idle_ms_inout != NULL) {
++			*idle_ms_inout = 0u;
++		}
++		return 100u;
++	}
++	if (active_burst != 0u) {
++		if (idle_ms_inout != NULL) {
++			*idle_ms_inout = 0u;
++		}
++		return 1000u;
++	}
++	if (had_activity || !panel_dark) {
++		if (idle_ms_inout != NULL) {
++			*idle_ms_inout = 0u;
++		}
++		return QCOM_USB_IDLE_POLL_US;
++	}
++	if (idle_ms_inout != NULL && *idle_ms_inout >= QCOM_USB_DARK_IDLE_AFTER_MS) {
++		return QCOM_USB_DARK_IDLE_POLL_US;
++	}
++	return QCOM_USB_IDLE_POLL_US;
++}
++
++static inline void
++qcom_usb_worker_idle_advance(uint32_t *idle_ms_inout, uint32_t slept_us,
++    bool panel_dark, bool had_activity, bool woken_early)
++{
++	uint32_t add_ms, next;
++
++	if (idle_ms_inout == NULL) {
++		return;
++	}
++	if (!panel_dark || had_activity || woken_early) {
++		*idle_ms_inout = 0u;
++		return;
++	}
++	add_ms = slept_us / 1000u;
++	if (add_ms == 0u) {
++		add_ms = 1u;
++	}
++	if (*idle_ms_inout <= QCOM_USB_DARK_IDLE_AFTER_MS) {
++		next = *idle_ms_inout + add_ms;
++		*idle_ms_inout = next > QCOM_USB_DARK_IDLE_AFTER_MS ?
++		    QCOM_USB_DARK_IDLE_AFTER_MS : next;
++	}
++}
++/* ---- End pure v22 USB worker dark-idle cadence helper ---- */
 +
 +void
 +qcom_usb_wake_worker(void)
 +{
++	__atomic_add_fetch(&qcom_usb_wake_seq, 1u, __ATOMIC_RELEASE);
 +	thread_wakeup((event_t)&qcom_usb_worker_state);
++}
++
++static bool
++qcom_usb_worker_wait_us(uint32_t sleep_us, uint32_t wake_seq_before)
++{
++	uint64_t deadline;
++	wait_result_t wr;
++
++	clock_interval_to_deadline(sleep_us, NSEC_PER_USEC, &deadline);
++	wr = assert_wait_deadline((event_t)&qcom_usb_worker_state,
++	    THREAD_UNINT, deadline);
++	if (wr == THREAD_WAITING) {
++		if (__atomic_load_n(&qcom_usb_wake_seq, __ATOMIC_ACQUIRE) != wake_seq_before) {
++			clear_wait(current_thread(), THREAD_AWAKENED);
++			return true;
++		}
++		wr = thread_block(THREAD_CONTINUE_NULL);
++	}
++	return (wr == THREAD_AWAKENED) ||
++	    (__atomic_load_n(&qcom_usb_wake_seq, __ATOMIC_ACQUIRE) != wake_seq_before);
 +}
 +
 +static void
 +qcom_usb_worker_wait(unsigned int active_burst)
 +{
-+	uint64_t deadline;
++	uint32_t wake_seq = __atomic_load_n(&qcom_usb_wake_seq, __ATOMIC_ACQUIRE);
++	uint32_t sleep_us = active_burst >= 2u ? 100u :
++	    (active_burst != 0u ? 1000u : QCOM_USB_IDLE_POLL_US);
 +
-+	if (active_burst >= 2u) {
-+		clock_interval_to_deadline(100, NSEC_PER_USEC, &deadline);
-+	} else if (active_burst) {
-+		clock_interval_to_deadline(1, NSEC_PER_MSEC, &deadline);
-+	} else {
-+		clock_interval_to_deadline(5, NSEC_PER_MSEC, &deadline);
-+	}
-+	if (assert_wait_deadline((event_t)&qcom_usb_worker_state,
-+	    THREAD_UNINT, deadline) == THREAD_WAITING) {
-+		thread_block(THREAD_CONTINUE_NULL);
-+	}
++	(void)qcom_usb_worker_wait_us(sleep_us, wake_seq);
 +}
 +
 +static void
@@ -635,19 +708,45 @@ index ffe7ce0..69dad69 100644
 +			printf("QCOM USB CONTROL active hook=%u\n", status.control_hook_owned);
 +		}
 +	}
-+	for (;;) {
-+		if (panic_active()) {
-+			break;
++	{
++		uint32_t dark_idle_ms = 0u;
++		uint64_t prev_replayed = status.buffer_replayed;
++		uint64_t prev_ctl_replies = status.control_replies;
++
++		for (;;) {
++			uint32_t wake_seq, sleep_us;
++			unsigned int active_burst;
++			bool panel_dark, had_activity, woken_early;
++
++			if (panic_active()) {
++				break;
++			}
++			wake_seq = __atomic_load_n(&qcom_usb_wake_seq, __ATOMIC_ACQUIRE);
++			qcom_usb_debug_poll();
++			qcom_usb_debug_get_status(&status);
++			if (status.phase != QCOM_USB_DEBUG_ACTIVE) {
++				break;
++			}
++			if (control_active) {
++				qcom_usb_start_reboot_once();
++			}
++			active_burst = (unsigned int)qcom_usb_debug_poll_active();
++			panel_dark = (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off());
++			had_activity = (active_burst != 0u) ||
++			    (status.last_poll_events != 0u) ||
++			    (status.rx_pending != 0u) ||
++			    (status.buffer_replayed != prev_replayed) ||
++			    (status.control_replies != prev_ctl_replies) ||
++			    (qcom_usb_data_rx_pending() != 0u) ||
++			    (__atomic_load_n(&qcom_usb_wake_seq, __ATOMIC_ACQUIRE) != wake_seq);
++			prev_replayed = status.buffer_replayed;
++			prev_ctl_replies = status.control_replies;
++			sleep_us = qcom_usb_worker_sleep_us(active_burst, panel_dark,
++			    had_activity, &dark_idle_ms);
++			woken_early = qcom_usb_worker_wait_us(sleep_us, wake_seq);
++			qcom_usb_worker_idle_advance(&dark_idle_ms, sleep_us, panel_dark,
++			    had_activity, woken_early);
 +		}
-+		qcom_usb_debug_get_status(&status);
-+		if (status.phase != QCOM_USB_DEBUG_ACTIVE) {
-+			break;
-+		}
-+		qcom_usb_debug_poll();
-+		if (control_active) {
-+			qcom_usb_start_reboot_once();
-+		}
-+		qcom_usb_worker_wait((unsigned int)qcom_usb_debug_poll_active());
 +	}
 +
 +stopped:

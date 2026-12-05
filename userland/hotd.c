@@ -1411,6 +1411,10 @@ static bool patch_audio_haptic_timebase(const char *phase)
         "/System/Library/PrivateFrameworks/AudioSessionServer.framework/AudioSessionServer",
         "/System/Library/PrivateFrameworks/AudioDSPGraph.framework/AudioDSPGraph",
         "/Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin/VirtualAudio",
+        "/System/Library/Frameworks/AudioToolbox.framework/libEmbeddedSystemAUs.dylib",
+        "/System/Library/Frameworks/AudioToolbox.framework/libAudioDSP.dylib",
+        "/System/Library/PrivateFrameworks/VoiceProcessor.framework/VoiceProcessor",
+        "/usr/lib/libAudioDSPCore.dylib",
     };
     const size_t n_libs = sizeof(k_libs) / sizeof(k_libs[0]);
     mach_timebase_info_data_t tb = { 0, 0 };

@@ -52,10 +52,12 @@
 #include <kern/clock.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
+#include <machine/machine_routines.h>
 #include <pexpert/arm64/boot.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
@@ -74,6 +76,7 @@ extern void loader_log_putc(char c);
 extern lck_mtx_t redwood_smmu_lock;
 extern lck_mtx_t redwood_smem_alloc_lock;
 extern volatile int hakios_mpss_state;
+extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
 
 /* Shared thread-safe RPMh, AOP & ADSP QRTR helpers exported by bsd/dev/redwood_adsp.c */
 extern bool hakios_rpmh_regulator(const char *name, uint32_t mv, bool enable, uint32_t mode);
@@ -5963,6 +5966,76 @@ mpss_m1_dms_parse_op_mode(const uint8_t *tlvs, uint32_t tlv_len, struct mpss_m1_
 	return true;
 }
 
+/* ---- P0-3 Screen-Off Resident Idle Backoff Cadence (pure-logic, host-testable, FP_ARITH=0) ---- */
+
+#define MPSS_M1_DARK_IDLE_STREAK    50U
+#define MPSS_M1_SLEEP_BUSY_MS       1U
+#define MPSS_M1_SLEEP_IDLE_MS       5U
+#define MPSS_M1_SLEEP_DARK_MS       30U
+#define MPSS_M1_SMP2P_IPA_MS        10ULL
+#define MPSS_M1_SMP2P_DARK_MS       80ULL
+#define MPSS_M1_SMP2P_NOIPA_MS      100ULL
+
+struct mpss_m1_idle_state {
+	uint32_t dark_idle_streak;
+	bool     dark_backoff;
+};
+
+static inline void
+mpss_m1_idle_reset(struct mpss_m1_idle_state *st)
+{
+	if (st != NULL) {
+		st->dark_idle_streak = 0U;
+		st->dark_backoff = false;
+	}
+}
+
+/*
+ * Decide resident event-loop sleep duration (1/5/30 ms) and SMP2P poll interval (10/80/100 ms):
+ *   - Enters 30 ms (33 Hz) idle sleep & 80 ms SMP2P poll ONLY after >= 50 consecutive
+ *     fully idle rounds while the panel is off and initial bring-up/smoke are settled.
+ *   - Any GLINK/QMI/IPA/GPS activity, pending TFTP, queued GLINK RX bytes, external TX
+ *     wakeup, or screen-on immediately resets dark_idle_streak=0 and restores low latency.
+ */
+static inline uint32_t
+mpss_m1_idle_step(struct mpss_m1_idle_state *st, bool panel_dark, bool allow_dark,
+    bool did_work, bool tftp_pending, uint32_t gl_rx_bytes, uint32_t gl_msg_min,
+    bool woken, bool ipa_hw_started, uint64_t *smp2p_interval_ms_out)
+{
+	bool busy = did_work || tftp_pending || (gl_rx_bytes >= gl_msg_min);
+	uint32_t wait_ms;
+
+	if (st == NULL) {
+		if (smp2p_interval_ms_out != NULL) {
+			*smp2p_interval_ms_out = ipa_hw_started ? MPSS_M1_SMP2P_IPA_MS : MPSS_M1_SMP2P_NOIPA_MS;
+		}
+		return busy ? MPSS_M1_SLEEP_BUSY_MS : MPSS_M1_SLEEP_IDLE_MS;
+	}
+
+	if (!panel_dark || !allow_dark || busy || gl_rx_bytes != 0U || woken) {
+		st->dark_idle_streak = 0U;
+		st->dark_backoff = false;
+		wait_ms = busy ? MPSS_M1_SLEEP_BUSY_MS : MPSS_M1_SLEEP_IDLE_MS;
+	} else {
+		if (st->dark_idle_streak < MPSS_M1_DARK_IDLE_STREAK) {
+			st->dark_idle_streak++;
+		}
+		st->dark_backoff = (st->dark_idle_streak >= MPSS_M1_DARK_IDLE_STREAK);
+		wait_ms = st->dark_backoff ? MPSS_M1_SLEEP_DARK_MS : MPSS_M1_SLEEP_IDLE_MS;
+	}
+
+	if (smp2p_interval_ms_out != NULL) {
+		if (!ipa_hw_started) {
+			*smp2p_interval_ms_out = MPSS_M1_SMP2P_NOIPA_MS;
+		} else if (st->dark_backoff) {
+			*smp2p_interval_ms_out = MPSS_M1_SMP2P_DARK_MS;
+		} else {
+			*smp2p_interval_ms_out = MPSS_M1_SMP2P_IPA_MS;
+		}
+	}
+	return wait_ms;
+}
+
 /* ==========================================================================================
  * M2 SIM/UIM READINESS + NAS NETWORK DIAGNOSTICS (mpss_probe=6, PURE-LOGIC KERNEL + HOST TEST)
  *
@@ -8856,6 +8929,55 @@ sysctl_nx789j_mpss_m1(__unused struct sysctl_oid *oidp, __unused void *arg1, __u
 SYSCTL_PROC(_hw, OID_AUTO, nx789j_mpss_m1, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, sysctl_nx789j_mpss_m1, "A", "NX789J SM8750 MPSS M1 resident mode status summary");
 
+/* Static BSS race-free wakeup channel for mpss_m1_run (100% immune to teardown UAF). */
+static volatile uint32_t mpss_m1_wake_pending;
+static int mpss_m1_wake_event;
+
+static void
+mpss_m1_wake(void)
+{
+	__atomic_store_n(&mpss_m1_wake_pending, 1U, __ATOMIC_RELEASE);
+	if (ml_get_interrupts_enabled()) {
+		thread_wakeup((event_t)&mpss_m1_wake_event);
+	}
+}
+
+static void
+m1_wake_cb(__unused void *opaque)
+{
+	mpss_m1_wake();
+}
+
+static bool
+mpss_m1_wait_ms(uint32_t ms)
+{
+	uint64_t deadline = 0ULL;
+
+	if (ms == 0U) {
+		return __atomic_exchange_n(&mpss_m1_wake_pending, 0U, __ATOMIC_ACQ_REL) != 0U;
+	}
+	if (__atomic_load_n(&mpss_m1_stop_req, __ATOMIC_ACQUIRE) != 0U) {
+		return true;
+	}
+	if (!ml_get_interrupts_enabled()) {
+		sleep_ms(ms);
+		return false;
+	}
+	if (__atomic_exchange_n(&mpss_m1_wake_pending, 0U, __ATOMIC_ACQ_REL) != 0U) {
+		return true;
+	}
+	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
+	assert_wait_deadline((event_t)&mpss_m1_wake_event, THREAD_UNINT, deadline);
+	if (__atomic_load_n(&mpss_m1_stop_req, __ATOMIC_ACQUIRE) != 0U ||
+	    __atomic_exchange_n(&mpss_m1_wake_pending, 0U, __ATOMIC_ACQ_REL) != 0U) {
+		clear_wait(current_thread(), THREAD_AWAKENED);
+		return true;
+	}
+	wait_result_t wr = thread_block(THREAD_CONTINUE_NULL);
+	return (__atomic_exchange_n(&mpss_m1_wake_pending, 0U, __ATOMIC_ACQ_REL) != 0U) ||
+	    (wr == THREAD_AWAKENED);
+}
+
 static int
 sysctl_nx789j_mpss_stop(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
     struct sysctl_req *req)
@@ -8865,6 +8987,7 @@ sysctl_nx789j_mpss_stop(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 
 	if (err == 0 && req->newptr != USER_ADDR_NULL && val != 0) {
 		__atomic_store_n(&mpss_m1_stop_req, 1U, __ATOMIC_RELEASE);
+		mpss_m1_wake();
 		say("mpss-m1:   orderly shutdown requested via sysctl hw.nx789j_mpss_stop=1\n");
 	}
 	return err;
@@ -8923,6 +9046,7 @@ sysctl_nx789j_ipa_smoke(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	if (err == 0 && req->newptr != USER_ADDR_NULL) {
 		uint32_t nv = (val != 0) ? 1U : 0U;
 		__atomic_store_n(&mpss_ipa_smoke_req, nv, __ATOMIC_RELEASE);
+		mpss_m1_wake();
 		say("mpss-ipa:  smoke trigger -> %u via sysctl hw.nx789j_ipa_smoke\n", nv);
 	}
 	return err;
@@ -8975,6 +9099,7 @@ struct mpss_m1_ctx {
 	bool                     m2_enabled;
 	bool                     efs_ready;
 	bool                     bb_bridge_active;
+	bool                     bb_tx_activity;
 	bool                     ipa_enabled;
 	bool                     ipa_hw_started;
 	bool                     ipa_mpss_found;
@@ -9379,6 +9504,7 @@ m1_bb_qrtr_tx(void *opaque, uint32_t local_port, uint32_t dst_node, uint32_t dst
 	if (ctx == NULL || !ctx->gl.open || ctx->gl.broken) {
 		return EIO;
 	}
+	ctx->bb_tx_activity = true;
 	return qrtr_send_try(ctx, QRTR_PKT_DATA, local_port, dst_node, dst_port, sdu, len);
 }
 
@@ -9414,6 +9540,7 @@ m1_gps_tx_cb(void *opaque, uint32_t src_port, uint32_t dst_node, uint32_t dst_po
 	memcpy(ctx->gps_tx_q[ctx->gps_tx_tail].data, qmi_pkt, len);
 	ctx->gps_tx_tail = next_tail;
 	lck_mtx_unlock(&m1_gps_tx_lock);
+	mpss_m1_wake();
 	return 0;
 }
 
@@ -9472,6 +9599,7 @@ m1_bb_qrtr_del_client(void *opaque, uint32_t local_port)
 	if (ctx == NULL || !ctx->gl.open || ctx->gl.broken) {
 		return EIO;
 	}
+	ctx->bb_tx_activity = true;
 	struct mpss_qrtr_ctrl dc = {
 		.cmd = QRTR_PKT_DEL_CLIENT,
 		.w = { QRTR_NODE_APPS, local_port, 0U, 0U },
@@ -9490,6 +9618,7 @@ static void
 m1_bb_uim_prov_cb(__unused void *opaque, __unused uint8_t slot, __unused uint8_t session_type)
 {
 	__atomic_store_n(&mpss_bb_uim_prov_req, 1U, __ATOMIC_RELEASE);
+	mpss_m1_wake();
 }
 
 /* ---- M4 IPA v5.5 platform ops & WDS/WDA <-> pdp_ip0..3 lockless bridge (bb_ipa=1 only) ---- */
@@ -9509,6 +9638,7 @@ m1_ipa_qmap_cb(__unused void *opaque, uint32_t ul_proto, uint32_t dl_proto)
 
 	if (mpss_m4_wda_agg_to_qmap(ul_proto, dl_proto, &qv)) {
 		__atomic_store_n(&mpss_ipa_want_qmap_ver, qv, __ATOMIC_RELEASE);
+		mpss_m1_wake();
 	}
 }
 
@@ -9548,6 +9678,7 @@ m1_ipa_pdp_cb(__unused void *opaque, uint8_t mux_id, uint8_t ip_ver, bool up, ui
 			__atomic_store_n(&mpss_ipa_pdp_want_mtu[idx], 0U, __ATOMIC_RELEASE);
 		}
 	}
+	mpss_m1_wake();
 }
 
 static void
@@ -11592,6 +11723,7 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 		(void)hakios_bb_bridge_start();
 		hakios_bb_bridge_bind_transport(m1_bb_qrtr_tx, m1_bb_qrtr_del_client, ctx);
 		hakios_bb_bridge_set_uim_prov_cb(m1_bb_uim_prov_cb, NULL);
+		hakios_bb_bridge_set_tx_wake_cb(m1_wake_cb, NULL);
 		if (ipa_en) {
 			hakios_bb_qmux_set_default_pdp_cb(m1_ipa_pdp_cb, NULL);
 			hakios_bb_qmux_set_default_qmap_cb(m1_ipa_qmap_cb, NULL);
@@ -11599,6 +11731,9 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 		}
 		say("mpss-m1:   M3 virtual baseband bridge bound (bb=1, bb_ipa=%u; yielding DMS/NAS/WDS to CommCenter)\n",
 		    ipa_en ? 1U : 0U);
+	}
+	if (ipa_en) {
+		hakios_ipa_set_tx_wake_cb(m1_wake_cb, NULL);
 	}
 
 	/* Vote shared RF/clock rails once (shared rails NEVER unvoted; DSM1/DSM2 are cycled per-boot below) */
@@ -12022,6 +12157,11 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 			uint64_t t_sess = now_ms(), t_open = 0ULL;
 			uint64_t t_last_smp2p = t_sess, t_last_hb = t_sess, t_last_sync = t_sess;
 			uint64_t bounded_deadline = (keep == 0U) ? (t_sess + (uint64_t)timeout_s * 1000ULL) : 0ULL;
+			struct mpss_m1_idle_state idle_st;
+			mpss_m1_idle_reset(&idle_st);
+			uint64_t smp2p_int_ms = ctx->ipa_hw_started ? MPSS_M1_SMP2P_IPA_MS : MPSS_M1_SMP2P_NOIPA_MS;
+			bool prev_woken = false;
+			__atomic_store_n(&mpss_m1_wake_pending, 0U, __ATOMIC_RELEASE);
 
 			mpss_m1_sync_stats(ctx, "running", keep, ssr_max, ssr_crashes, ssr_restarts,
 			    t_m1_start, 0ULL, efs_ready, proxy_held, handover_seen, ready_ms, false, "");
@@ -12074,9 +12214,14 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 
 				/* M3 virtual baseband bridge TX drain + UIM 0x006e -> safe M2 0x0038 hook */
 				if (ctx->bb_bridge_active && glp->open && !glp->broken) {
+					ctx->bb_tx_activity = false;
 					hakios_bb_bridge_poll();
+					if (ctx->bb_tx_activity) {
+						did_work = true;
+					}
 					if (__atomic_exchange_n(&mpss_bb_uim_prov_req, 0U, __ATOMIC_ACQ_REL) != 0U &&
 					    ctx->m2.uim.prov_enabled && !ctx->m2.uim.prov_attempted) {
+						did_work = true;
 						if (ctx->m2.uim.card.valid) {
 							mpss_m2_uim_maybe_provision(ctx);
 						} else if (qmip->uim_found) {
@@ -12266,8 +12411,14 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 					break;
 				}
 
-				/* Poll SMP2P (every 10 ms with IPA for fast clock-query response, else 100 ms) */
-				if (now - t_last_smp2p >= (ctx->ipa_hw_started ? 10ULL : 100ULL)) {
+				/* Poll SMP2P (10 ms with IPA, relaxed to 80 ms during screen-off idle, else 100 ms) */
+				bool panel_dark = (hakios_dada_panel_is_off != NULL) && hakios_dada_panel_is_off();
+				if (!panel_dark && idle_st.dark_backoff) {
+					mpss_m1_idle_reset(&idle_st);
+					smp2p_int_ms = ctx->ipa_hw_started ? MPSS_M1_SMP2P_IPA_MS : MPSS_M1_SMP2P_NOIPA_MS;
+				}
+				uint64_t eff_smp2p_ms = !ctx->ipa_hw_started ? MPSS_M1_SMP2P_NOIPA_MS : smp2p_int_ms;
+				if (now - t_last_smp2p >= eff_smp2p_ms) {
 					struct mpss_smp2p_item in_w;
 					t_last_smp2p = now;
 					if (smp2p_in_off != 0U &&
@@ -12322,11 +12473,14 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 					    ctx->servreg.pd_state, ctx->servreg.ack_cnt);
 				}
 
-				if (did_work || tftp_pending || gl_rx_waiting(glp) >= sizeof(struct mpss_gl_msg)) {
-					sleep_ms(1);
-				} else {
-					sleep_ms(5);
-				}
+				bool allow_dark = (!ctx->bb_bridge_active || ctx->bb_ready_gate.published) &&
+				    (!ctx->ipa_hw_started || ctx->dpm_opened) &&
+				    (ctx->smoke.state == MPSS_SMOKE_IDLE);
+				uint32_t wait_ms = mpss_m1_idle_step(&idle_st, panel_dark, allow_dark,
+				    did_work, tftp_pending, gl_rx_waiting(glp),
+				    (uint32_t)sizeof(struct mpss_gl_msg), prev_woken,
+				    ctx->ipa_hw_started, &smp2p_int_ms);
+				prev_woken = mpss_m1_wait_ms(wait_ms);
 			}
 
 			if (glp->broken && !crashed) {
@@ -12601,11 +12755,15 @@ final_cleanup:
 		}
 		hakios_bb_bridge_bind_transport(NULL, NULL, NULL);
 		hakios_bb_bridge_set_uim_prov_cb(NULL, NULL);
+		hakios_bb_bridge_set_tx_wake_cb(NULL, NULL);
 		if (ctx->ipa_enabled) {
 			hakios_bb_qmux_set_default_pdp_cb(NULL, NULL);
 			hakios_bb_qmux_set_default_qmap_cb(NULL, NULL);
 			hakios_ipa_set_ipv6_dad_cb(NULL, NULL);
 		}
+	}
+	if (ctx != NULL && ctx->ipa_enabled) {
+		hakios_ipa_set_tx_wake_cb(NULL, NULL);
 	}
 	if (ctx != NULL && ctx->ipa_hw_started) {
 		m1_ipa_clear_pdp_state(ctx);

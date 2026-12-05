@@ -87,6 +87,10 @@ def check_hygiene(repo_root: Path) -> None:
     assert "DYLD_INTERPOSE(rw_shouldUseAPMediaStack, orig_shouldUseAPMediaStack)" in c_txt
     assert "DYLD_INTERPOSE(rw_os_feature_enabled_impl, orig_os_feature_enabled_impl)" in c_txt
     assert "PSVoiceOnApUseSkywalk" in c_txt and "FEATUREFLAGS_DISABLED" in c_txt
+    assert "AllowRTPStackHandover" in c_txt, "Belt #1 missing: AllowRTPStackHandover must be forced false"
+    assert "rw_bb26_alias_rtp_controllers_raw" in c_txt, "Belt #2 missing: RTPManager controller alias helper"
+    assert "_ZN16IMSClientManager14callOnImsQueueEU13block_pointerFvvE" in c_txt
+    assert "_ZN14IMSCallManager21sendCallStatusRequestERKNSt3__112basic_stringIcNS0_11char_traitsIcEENS0_9allocatorIcEEEE13UacCallStatusbb" in c_txt
     assert "~rw_cf_shared_dict()" in cxx_txt, "D4-1 ABI violation: inject_bb26_cxx.cpp missing non-trivial destructor"
     assert mcc.CARRIER_BUNDLE_UTILS_MERGE_SYM in cxx_txt
     assert mcc.CARRIER_BUNDLE_UTILS_VERIFY_SYM in cxx_txt
@@ -397,8 +401,78 @@ def test_libtelephony_cap_prologues_match_real_binary(re_dir: Path) -> None:
                     break
         assert ff_checked, f"VA 0x{ff_va:x} not found in {dsc_46}"
 
+    # Cross-check real 23G90 libIPTelephony.dylib Belt #2 prologues & structural offsets
+    ipt_path = re_dir / "libIPTelephony.dylib"
+    ipt_checked = False
+    if ipt_path.is_file():
+        ipt_data = ipt_path.read_bytes()
+        i_magic, _ct, _cs, _ft, i_ncmds, _sc, _fl, _r = struct.unpack_from("<8I", ipt_data, 0)
+        assert i_magic == mcc.MH_MAGIC_64
+        i_cur = 32
+        ipt_vm = ipt_fo = None
+        for _ in range(i_ncmds):
+            cmd, cmdsize = struct.unpack_from("<2I", ipt_data, i_cur)
+            if cmd == mcc.LC_SEGMENT_64:
+                segname = ipt_data[i_cur + 8 : i_cur + 24].split(b"\x00", 1)[0].decode("ascii", "replace")
+                if segname == "__TEXT":
+                    ipt_vm, _vs, ipt_fo, _fs = struct.unpack_from("<4Q", ipt_data, i_cur + 24)
+                    break
+            i_cur += cmdsize
+        assert ipt_vm is not None and ipt_fo is not None
+
+        expected_ipt = {
+            "IMSClientManager::callOnImsQueue": (
+                0x20DA315E0,
+                (
+                    0xD503237F, 0xD100C3FF, 0xA9014FF4, 0xA9027BFD,
+                    0x910083FD, 0xAA0003F4, 0x910023E8, 0x94000013,
+                ),
+            ),
+            "ims::getQueue": (
+                0x20DA31648,
+                (
+                    0xD503237F, 0xA9BD57F6, 0xA9014FF4, 0xA9027BFD,
+                    0x910083FD, 0xAA0803F3, 0xF039A995, 0xF94532B4,
+                    0xB4000074, 0xF9000274,
+                ),
+            ),
+            "IMSCallManager::sendCallStatusRequest": (
+                0x20DAFB30C,
+                (
+                    0xD503237F, 0xD10283FF, 0xA90757F6, 0xA9084FF4,
+                    0xA9097BFD, 0x910243FD, 0xAA0403F5, 0xAA0303F6,
+                    0xAA0203F3, 0xAA0103F4, 0xB81D83A2, 0xD10103A8,
+                    0x97FCD964, 0xF85C03A0,
+                ),
+            ),
+            "IPTelephonyManager::instance": (
+                0x20DA318CC,
+                (
+                    0xD503237F, 0xD10103FF, 0xA9024FF4, 0xA9037BFD,
+                    0x9100C3FD, 0xAA0803F3, 0xF039A994, 0xF9452288,
+                    0xB5000248,
+                ),
+            ),
+            # Pin exact 23G90 object field offsets used by Belt #2:
+            #   IPTelephonyManager+0xe8 (BambiClient), BambiClient+0xd8 (RTPManager),
+            #   RTPManager+0xc0 (m_controllers.root), node+0x28 (ctrl_ptr), controller+0x40 (m_type)
+            "IPTelephonyManager::getBambiClient+0xe8": (0x20DA3A5A0, (0x3CCE8120,)),
+            "BambiClient::initializeStack+0xd8": (0x20DEEA9A4, (0xA90DDA97,)),
+            "RTPManager::initialize+0xc0": (0x20DF03F64, (0xF84C0F68,)),
+            "RTPManager::initialize+node0x28": (0x20DF04394, (0xA902E119,)),
+            "RTPManager::stackControllerInitialized+0x40": (0x20DF0C78C, (0xB9404102,)),
+        }
+        for name, (va, words) in expected_ipt.items():
+            off = ipt_fo + (va - ipt_vm)
+            actual = struct.unpack_from(f"<{len(words)}I", ipt_data, off)
+            assert actual == words, (
+                f"{name} @ 0x{va:x}: got {[hex(x) for x in actual]}, expected {[hex(x) for x in words]}"
+            )
+        ipt_checked = True
+
     ff_tag = "+ 1 featureflags 22-insn" if ff_checked else "(DSC optional)"
-    print(f"[PASS] 4. Real 23G90 prologues match inject_bb26.c (3 bool + 2 framed eSIM/Vinyl {ff_tag})")
+    ipt_tag = "+ 4 libIPTelephony prologues & 5 offsets" if ipt_checked else "(libIPTelephony optional)"
+    print(f"[PASS] 4. Real 23G90 prologues match inject_bb26.c (3 bool + 2 framed eSIM/Vinyl {ff_tag} {ipt_tag})")
 
 
 def test_inject_bb26_host_and_arm64e(
@@ -441,7 +515,7 @@ def test_inject_bb26_host_and_arm64e(
             env=host_env,
         )
         res = run_cmd([str(host_bin_exe)], env=host_env)
-        assert "[PASS] inject_bb26 host unit tests (all 9 suites" in res.stdout, res.stdout
+        assert "[PASS] inject_bb26 host unit tests (all 11 suites" in res.stdout, res.stdout
 
     # 5b. Authoritative arm64e dylib build + tapi-tbd v4 stubs + x8 sret disasm + chained-fixups + codesign audit
     dylib_info = mcc.build_inject_bb26(repo_root, out_dir, host_bin=host_bin, ios_sdk=ios_sdk)
@@ -469,7 +543,7 @@ def test_inject_bb26_host_and_arm64e(
     assert mcc.sha256_bytes((out_dir / "libredwood26_bb.dylib").read_bytes()) == dylib_info["sha256"]
 
     print(
-        f"[PASS] 5. inject_bb26 host ASan+LSan+UBSan (9/9) + arm64e dylib build/sign/audit OK "
+        f"[PASS] 5. inject_bb26 host ASan+LSan+UBSan (11/11) + arm64e dylib build/sign/audit OK "
         f"({dylib_info['size']} B, 7 interpose / 112 B, x8 sret verified, sha256={dylib_info['sha256'][:16]}...)"
     )
     return dylib_info

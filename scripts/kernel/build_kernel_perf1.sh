@@ -736,6 +736,7 @@ mandatory = [
     obj_root / "bsd/DEVELOPMENT/nexus_traffic_rule_eth.o",
     obj_root / "bsd/DEVELOPMENT/redwood_fingerprint.o",
     obj_root / "bsd/DEVELOPMENT/vfs_syscalls.o",
+    obj_root / "bsd/DEVELOPMENT/bsd_init.o",
 ]
 if (usbcdc_dir / "QcomXnuUsbDebug.o").is_file():
     mandatory.append(usbcdc_dir / "QcomXnuUsbDebug.o")
@@ -816,6 +817,10 @@ for obj in mandatory:
         cbzs = [ln for ln in finsns if re.search(r"\tcbz\b", ln)]
         assert len(cbzs) >= 3, f"{obj.name} {sym} missing NA(ifp)/nifna_netif/nif_nx NULL guards (cbz={len(cbzs)})"
         extra = f", {sym} NULL-guards(cbz={len(cbzs)})=OK"
+    elif obj.name == "bsd_init.o":
+        assert "_qcom_usb_wake_worker" in dis, "bsd_init.o missing _qcom_usb_wake_worker"
+        assert "_hakios_dada_panel_is_off" in dis, "bsd_init.o missing v22 dark-idle _hakios_dada_panel_is_off ref"
+        extra = ", v22 USB dark-idle=OK"
     rel_name = obj.relative_to(obj_root) if str(obj).startswith(str(obj_root)) else obj.name
     print(f"  FP_ARITH=0 OK: {rel_name} ({obj.stat().st_size} B, insns={len(insns)}{extra})")
 PY
@@ -986,6 +991,12 @@ groups = {
         "_hakios_cpu_idle_set_panel_dark",
         "_redwood_sensors_panel_wake",
     ],
+    "v22_idle_volte_upgrades": [
+        "_hakios_dada_audio_notify_volume",
+        "_hakios_ipa_set_tx_wake_cb",
+        "_hakios_bb_bridge_set_tx_wake_cb",
+        "_qcom_usb_wake_worker",
+    ],
     "gpu_g11_zpool": [
         "__ZL24redwood_gpu_zpool_workerPvi",
         "__ZL32sysctl__hw_redwood_gpu_zpool_hit",
@@ -1035,6 +1046,8 @@ if [ "$SKIP_TESTS" -eq 0 ]; then
     scripts/kernel/test_sysopt_wave6_host.py \
     scripts/kernel/test_sysopt_wave7_host.py \
     scripts/kernel/test_sysopt_wave8_host.py \
+    scripts/kernel/test_audio_adsp_idle_host.py \
+    scripts/kernel/test_v22_usb_torch_idle_host.py \
     scripts/kernel/test_p1_t124_host.py \
     scripts/kernel/test_gpu_g9_host.py \
     scripts/kernel/test_gpu_g11_host.py \

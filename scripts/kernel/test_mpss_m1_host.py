@@ -1324,6 +1324,85 @@ test_ssreq_servreg_dms(void)
 	printf("  [PASS] SSREQ (svc 53) + SERVREG_NOTIF (svc 66) + DMS op_mode (0x2D) decode\n");
 }
 
+static void
+test_screen_off_idle_backoff(void)
+{
+	struct mpss_m1_idle_state st;
+	uint64_t smp2p_ms = 0ULL;
+	uint32_t w;
+
+	mpss_m1_idle_reset(&st);
+
+	/* Screen-on: stays 5 ms idle / 10 ms SMP2P regardless of idle duration */
+	for (uint32_t i = 0U; i < 120U; i++) {
+		w = mpss_m1_idle_step(&st, false, true, false, false, 0U, 16U, false, true, &smp2p_ms);
+		assert(w == MPSS_M1_SLEEP_IDLE_MS && smp2p_ms == MPSS_M1_SMP2P_IPA_MS);
+		assert(st.dark_idle_streak == 0U && !st.dark_backoff);
+	}
+
+	/* Bring-up / smoke active (allow_dark=false): never backs off even while dark */
+	for (uint32_t i = 0U; i < 80U; i++) {
+		w = mpss_m1_idle_step(&st, true, false, false, false, 0U, 16U, false, true, &smp2p_ms);
+		assert(w == MPSS_M1_SLEEP_IDLE_MS && smp2p_ms == MPSS_M1_SMP2P_IPA_MS);
+		assert(st.dark_idle_streak == 0U && !st.dark_backoff);
+	}
+
+	/* Dark idle ramp: ticks 1..49 stay 5 ms / 10 ms; tick 50+ enters 30 ms / 80 ms */
+	for (uint32_t i = 1U; i < MPSS_M1_DARK_IDLE_STREAK; i++) {
+		w = mpss_m1_idle_step(&st, true, true, false, false, 0U, 16U, false, true, &smp2p_ms);
+		assert(w == MPSS_M1_SLEEP_IDLE_MS && smp2p_ms == MPSS_M1_SMP2P_IPA_MS);
+		assert(st.dark_idle_streak == i && !st.dark_backoff);
+	}
+	for (uint32_t i = 0U; i < 20U; i++) {
+		w = mpss_m1_idle_step(&st, true, true, false, false, 0U, 16U, false, true, &smp2p_ms);
+		assert(w == MPSS_M1_SLEEP_DARK_MS && smp2p_ms == MPSS_M1_SMP2P_DARK_MS);
+		assert(st.dark_idle_streak == MPSS_M1_DARK_IDLE_STREAK && st.dark_backoff);
+	}
+
+	/* Without IPA HW started, SMP2P stays 100 ms while sleep still relaxes to 30 ms */
+	w = mpss_m1_idle_step(&st, true, true, false, false, 0U, 16U, false, false, &smp2p_ms);
+	assert(w == MPSS_M1_SLEEP_DARK_MS && smp2p_ms == MPSS_M1_SMP2P_NOIPA_MS);
+
+	/* Instant wakeup (bb_bridge / ipa_tx): resets streak=0 and restores 5 ms / 10 ms */
+	w = mpss_m1_idle_step(&st, true, true, false, false, 0U, 16U, true, true, &smp2p_ms);
+	assert(w == MPSS_M1_SLEEP_IDLE_MS && smp2p_ms == MPSS_M1_SMP2P_IPA_MS);
+	assert(st.dark_idle_streak == 0U && !st.dark_backoff);
+
+	/* Re-enter dark backoff, then verify did_work / tftp_pending / gl_rx / panel-on exits */
+	for (uint32_t i = 0U; i < MPSS_M1_DARK_IDLE_STREAK; i++) {
+		(void)mpss_m1_idle_step(&st, true, true, false, false, 0U, 16U, false, true, &smp2p_ms);
+	}
+	assert(st.dark_backoff);
+	w = mpss_m1_idle_step(&st, true, true, true, false, 0U, 16U, false, true, &smp2p_ms);
+	assert(w == MPSS_M1_SLEEP_BUSY_MS && smp2p_ms == MPSS_M1_SMP2P_IPA_MS && st.dark_idle_streak == 0U);
+
+	for (uint32_t i = 0U; i < MPSS_M1_DARK_IDLE_STREAK; i++) {
+		(void)mpss_m1_idle_step(&st, true, true, false, false, 0U, 16U, false, true, &smp2p_ms);
+	}
+	w = mpss_m1_idle_step(&st, true, true, false, true, 0U, 16U, false, true, &smp2p_ms);
+	assert(w == MPSS_M1_SLEEP_BUSY_MS && smp2p_ms == MPSS_M1_SMP2P_IPA_MS && !st.dark_backoff);
+
+	for (uint32_t i = 0U; i < MPSS_M1_DARK_IDLE_STREAK; i++) {
+		(void)mpss_m1_idle_step(&st, true, true, false, false, 0U, 16U, false, true, &smp2p_ms);
+	}
+	w = mpss_m1_idle_step(&st, true, true, false, false, 4U, 16U, false, true, &smp2p_ms);
+	assert(w == MPSS_M1_SLEEP_IDLE_MS && smp2p_ms == MPSS_M1_SMP2P_IPA_MS && !st.dark_backoff);
+
+	for (uint32_t i = 0U; i < MPSS_M1_DARK_IDLE_STREAK; i++) {
+		(void)mpss_m1_idle_step(&st, true, true, false, false, 0U, 16U, false, true, &smp2p_ms);
+	}
+	w = mpss_m1_idle_step(&st, true, true, false, false, 16U, 16U, false, true, &smp2p_ms);
+	assert(w == MPSS_M1_SLEEP_BUSY_MS && smp2p_ms == MPSS_M1_SMP2P_IPA_MS && !st.dark_backoff);
+
+	for (uint32_t i = 0U; i < MPSS_M1_DARK_IDLE_STREAK; i++) {
+		(void)mpss_m1_idle_step(&st, true, true, false, false, 0U, 16U, false, true, &smp2p_ms);
+	}
+	w = mpss_m1_idle_step(&st, false, true, false, false, 0U, 16U, false, true, &smp2p_ms);
+	assert(w == MPSS_M1_SLEEP_IDLE_MS && smp2p_ms == MPSS_M1_SMP2P_IPA_MS && !st.dark_backoff);
+
+	printf("  [PASS] P0-3 screen-off idle backoff (5->30 ms, SMP2P 10->80 ms, instant TX/RX/screen-on exit)\n");
+}
+
 int
 main(void)
 {
@@ -1332,6 +1411,7 @@ main(void)
 	test_dhms_memshare();
 	test_rmtfs_efs();
 	test_ssreq_servreg_dms();
+	test_screen_off_idle_backoff();
 	free(g_fat_img);
 	printf("ALL_MPSS_M1_HOST_TESTS_PASS\n");
 	return 0;

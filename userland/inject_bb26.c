@@ -38,12 +38,28 @@
  *                mutable copy setting:
  *                  IMSConfig["Media"]["VoiceOnAP"]["EnableAPOnlyMode"] = true
  *                  IMSConfig["Internal"]["UseAPMediaStack"]            = true
+ *                  IMSConfig["Internal"]["AllowRTPStackHandover"]      = false
  *                leaving all non-IMSConfig plists untouched (zero copy).
  *          d. sd::IMSSubscriberConfigInterface::shouldUseAPMediaStack(bool, bool, bool)
  *             (/System/Library/Frameworks/CoreTelephony.framework/Support/libCommCenterBase.dylib,
  *              __auth_got 0x101e90300)
  *             -> Returns (isCS ? false : true), covering all 4 CommCenter call sites while
  *                preserving CS fallback behavior.
+ *      - Belt #1 (active calls): IMSConfig["Internal"]["AllowRTPStackHandover"] = false prevents
+ *        BambiClient::setMediaManagerForStack(toAP=false) from triggering an AP->Baseband media
+ *        stack handover on LTE cell changes (kLteCellChanged) during an active VoLTE call.
+ *      - Belt #2 (idle LTE handovers + defense-in-depth, zero new DYLD_INTERPOSE / zero new dylibs):
+ *        When activeCalls == 0, IPTelephonyManager::updateNetworkServices computes
+ *        toAP = (vendor==4 || isWifi) -> false on Qualcomm LTE, bypassing AllowRTPStackHandover
+ *        and calling RTPManager::initializeApplicationId(stackId, appId, kRTPStackTypeBaseband=2)
+ *        -> QMIRTPCommandDriver::serviceBindReq (Apple QMI MS 0x52) -> QMI_ERR_NOT_SUPPORTED (94)
+ *        -> RTPManager::stackError -> BambiClient::handleFatalError ("BasebandCrash").
+ *        We strictly decode 23G90 libIPTelephony.dylib prologues via dlsym to locate the serial
+ *        ims::getQueue() and IPTelephonyManager::instance() globals, then on ims::getQueue()
+ *        atomically alias RTPManager::m_controllers[Baseband(2)] -> AVCRTPStackController(1)
+ *        and release the unused QMIRTPStackController. Subsequent Baseband init requests resolve
+ *        to AVCRTPStackController (m_type=1), keeping m_stackTypes[stackId]=AP with zero QMI
+ *        MS 0x52 traffic and preserving Wi-Fi <-> Cellular handover.
  *   4. AP RTP BSD-Socket Fallback (Pre-Plan A, default ON in CommCenter; disable with
  *      bb_skywalk=1 or HAKIOS_BB_SKYWALK=1):
  *      - On NX789J, pdp_ip1 uses legacy ifnet TX without a Skywalk flowswitch
@@ -69,6 +85,7 @@
 
 #ifndef RW_BB26_HOST_TEST
 #include <CoreFoundation/CoreFoundation.h>
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -79,14 +96,33 @@
 #include <unistd.h>
 #endif
 
-#define RW_BB26_CAP_PROLOGUE_INSNS  7u
-#define RW_BB26_CAP_FRAMED_INSNS    13u
-#define RW_BB26_CAP_MAX_DATA_SPAN   0x10000u /* guard & flag live in same __DATA_DIRTY segment */
-#define RW_BB26_FF_PROLOGUE_INSNS   22u
-#define RW_BB26_FF_MAX_DATA_SPAN    64u      /* g_has_env_overrides (+0x6d0) & g_once (+0x6d8) */
-#define RW_BB26_FF_SKYWALK_DOMAIN   "ipTelephony"
-#define RW_BB26_FF_SKYWALK_FEATURE  "PSVoiceOnApUseSkywalk"
-#define RW_BB26_FF_SKYWALK_ENTRY    "ipTelephony/PSVoiceOnApUseSkywalk"
+#define RW_BB26_CAP_PROLOGUE_INSNS     7u
+#define RW_BB26_CAP_FRAMED_INSNS       13u
+#define RW_BB26_CAP_MAX_DATA_SPAN      0x10000u /* guard & flag live in same __DATA_DIRTY segment */
+#define RW_BB26_FF_PROLOGUE_INSNS      22u
+#define RW_BB26_FF_MAX_DATA_SPAN       64u      /* g_has_env_overrides (+0x6d0) & g_once (+0x6d8) */
+#define RW_BB26_FF_SKYWALK_DOMAIN      "ipTelephony"
+#define RW_BB26_FF_SKYWALK_FEATURE     "PSVoiceOnApUseSkywalk"
+#define RW_BB26_FF_SKYWALK_ENTRY       "ipTelephony/PSVoiceOnApUseSkywalk"
+
+/* Verified 23G90 libIPTelephony.dylib Belt #2 constants (zero DSC mod, zero new dylibs) */
+#define RW_BB26_IPT_CALL_QUEUE_INSNS   8u
+#define RW_BB26_IPT_GET_QUEUE_INSNS    10u
+#define RW_BB26_IPT_SEND_STATUS_INSNS  14u
+#define RW_BB26_IPT_INSTANCE_INSNS     9u
+#define RW_BB26_IPT_MAX_SLOT_SPAN      0x1000u  /* g_ipt_mgr (+0xa40) & g_ims_queue (+0xa60) */
+#define RW_BB26_IPT_MGR_BAMBI_OFF      0xE8u    /* IPTelephonyManager::m_bambiClient.__ptr_ */
+#define RW_BB26_BAMBI_RTPMGR_OFF       0xD8u    /* BambiClient::m_rtpManager.__ptr_ */
+#define RW_BB26_RTPMGR_CTRL_MAP_OFF    0xB8u    /* RTPManager::m_controllers (std::map) */
+#define RW_BB26_CTRL_TYPE_OFF          0x40u    /* RTPStackController::m_type (1=AP, 2=Baseband) */
+#define RW_BB26_RTP_TYPE_AP            1u
+#define RW_BB26_RTP_TYPE_BASEBAND      2u
+#define RW_BB26_RTPMGR_MAX_CTRLS       8u
+#define RW_BB26_RBTREE_MAX_DEPTH       16u
+#define RW_BB26_IPT_CALL_QUEUE_SYM     "_ZN16IMSClientManager14callOnImsQueueEU13block_pointerFvvE"
+#define RW_BB26_IPT_SEND_STATUS_SYM \
+	"_ZN14IMSCallManager21sendCallStatusRequestERKNSt3__112basic_stringIcNS0_11char_traitsIcEENS0_9allocatorIcEEEE13UacCallStatusbb"
+#define RW_BB26_LIBCXX_REL_SHARED_SYM  "_ZNSt3__119__shared_weak_count16__release_sharedEv"
 
 typedef struct {
 	bool fake_boot;
@@ -112,6 +148,54 @@ typedef struct {
 	uint64_t once_addr;
 	uint64_t flag_addr;
 } rw_bb26_ff_env_t;
+
+/* Exact libc++ ARM64 ABI layout verified against 23G90 libIPTelephony.dylib */
+typedef struct rw_bb26_shared_cntrl {
+	void   *vtable;
+	int64_t shared_owners;
+	int64_t shared_weak_owners;
+} rw_bb26_shared_cntrl_t;
+
+typedef struct rw_bb26_ctrl_node {
+	struct rw_bb26_ctrl_node *left;      /* +0x00 */
+	struct rw_bb26_ctrl_node *right;     /* +0x08 */
+	struct rw_bb26_ctrl_node *parent;    /* +0x10 */
+	uint8_t                   is_black;  /* +0x18 */
+	uint8_t                   pad0[7];
+	uint32_t                  key;       /* +0x20: RTPStackType */
+	uint32_t                  pad1;
+	void                     *ctrl_ptr;  /* +0x28: shared_ptr.__ptr_ */
+	rw_bb26_shared_cntrl_t   *ctrl_cntrl;/* +0x30: shared_ptr.__cntrl_ */
+} rw_bb26_ctrl_node_t;
+
+typedef struct rw_bb26_ctrl_map {
+	rw_bb26_ctrl_node_t *begin_node;     /* +0x00 (RTPManager + 0xB8) */
+	rw_bb26_ctrl_node_t *root;           /* +0x08 (RTPManager + 0xC0) */
+	size_t               size;           /* +0x10 (RTPManager + 0xC8) */
+} rw_bb26_ctrl_map_t;
+
+_Static_assert(offsetof(rw_bb26_shared_cntrl_t, shared_owners) == 0x08u, "shared_owners offset");
+_Static_assert(offsetof(rw_bb26_ctrl_node_t, left) == 0x00u, "node.left offset");
+_Static_assert(offsetof(rw_bb26_ctrl_node_t, right) == 0x08u, "node.right offset");
+_Static_assert(offsetof(rw_bb26_ctrl_node_t, key) == 0x20u, "node.key offset");
+_Static_assert(offsetof(rw_bb26_ctrl_node_t, ctrl_ptr) == 0x28u, "node.ctrl_ptr offset");
+_Static_assert(offsetof(rw_bb26_ctrl_node_t, ctrl_cntrl) == 0x30u, "node.ctrl_cntrl offset");
+_Static_assert(offsetof(rw_bb26_ctrl_map_t, root) == 0x08u, "map.root offset");
+_Static_assert(offsetof(rw_bb26_ctrl_map_t, size) == 0x10u, "map.size offset");
+
+typedef enum {
+	RW_BB26_ALIAS_NOT_READY = 0,
+	RW_BB26_ALIAS_APPLIED = 1,
+	RW_BB26_ALIAS_ALREADY_DONE = 2,
+	RW_BB26_ALIAS_INVALID_LAYOUT = 3,
+} rw_bb26_alias_status_t;
+
+typedef struct {
+	rw_bb26_alias_status_t status;
+	void                  *ap_ctrl;
+	void                  *prev_bb_ctrl;
+	bool                   released_prev;
+} rw_bb26_alias_result_t;
 
 /* -------------------------------------------------------------------------
  * Pure-C helpers (shared between arm64e iOS dylib and host ASan+UBSan tests)
@@ -333,13 +417,13 @@ rw_bb26_should_use_ap_media_stack_decide(bool active, bool is_wifi, bool is_ap_o
 }
 
 static bool
-rw_bb26_decode_adrp_x8(uint64_t pc, uint32_t insn, uint64_t *out_page)
+rw_bb26_decode_adrp_reg(uint64_t pc, uint32_t insn, uint32_t expected_rd, uint64_t *out_page)
 {
-	if (out_page == NULL) {
+	if (out_page == NULL || expected_rd > 30u) {
 		return false;
 	}
-	/* ADRP: op=1 (bit 31), bits[28:24]=10000 -> (insn & 0x9F000000) == 0x90000000, Rd == x8 */
-	if ((insn & 0x9F00001Fu) != 0x90000008u) {
+	/* ADRP: op=1 (bit 31), bits[28:24]=10000 -> (insn & 0x9F000000) == 0x90000000, Rd == expected_rd */
+	if ((insn & 0x9F00001Fu) != (0x90000000u | expected_rd)) {
 		return false;
 	}
 	uint32_t immlo = (insn >> 29) & 0x3u;
@@ -349,6 +433,33 @@ rw_bb26_decode_adrp_x8(uint64_t pc, uint32_t insn, uint64_t *out_page)
 	uint64_t base_page = pc & ~0xFFFuLL;
 	uint64_t delta = (uint64_t)simm * 4096uLL;
 	*out_page = base_page + delta;
+	return true;
+}
+
+static bool
+rw_bb26_decode_adrp_x8(uint64_t pc, uint32_t insn, uint64_t *out_page)
+{
+	return rw_bb26_decode_adrp_reg(pc, insn, 8u, out_page);
+}
+
+static bool
+rw_bb26_decode_bl_target(uint64_t pc, uint32_t insn, uint64_t *out_target)
+{
+	if (out_target == NULL || pc == 0u || (pc & 3u) != 0u) {
+		return false;
+	}
+	/* BL: bits[31:26] == 100101 -> (insn & 0xFC000000) == 0x94000000 */
+	if ((insn & 0xFC000000u) != 0x94000000u) {
+		return false;
+	}
+	uint32_t imm26 = insn & 0x03FFFFFFu;
+	int64_t simm = (imm26 & (1u << 25)) != 0u ? (int64_t)((uint64_t)imm26 | ~0x03FFFFFFuLL) : (int64_t)imm26;
+	uint64_t delta = (uint64_t)simm * 4uLL;
+	uint64_t target = pc + delta;
+	if (target == 0u || (target & 3u) != 0u) {
+		return false;
+	}
+	*out_target = target;
 	return true;
 }
 
@@ -634,6 +745,281 @@ rw_bb26_decode_ff_env_flag(uint64_t fn_pc, const uint32_t insns[RW_BB26_FF_PROLO
 	return true;
 }
 
+/*
+ * Strictly decode 23G90 libIPTelephony.dylib!IMSClientManager::callOnImsQueue(void (^)(void))
+ * 8-instruction prologue (0x20da315e0) to locate internal ims::getQueue() (0x20da31648).
+ */
+static bool
+rw_bb26_decode_ipt_call_on_queue_bl(uint64_t fn_pc, const uint32_t insns[RW_BB26_IPT_CALL_QUEUE_INSNS],
+    uint64_t *out_get_queue_pc)
+{
+	if (fn_pc == 0u || (fn_pc & 3u) != 0u || insns == NULL || out_get_queue_pc == NULL) {
+		return false;
+	}
+	if (insns[0] != 0xD503237Fu || insns[1] != 0xD100C3FFu ||
+	    insns[2] != 0xA9014FF4u || insns[3] != 0xA9027BFDu ||
+	    insns[4] != 0x910083FDu || insns[5] != 0xAA0003F4u ||
+	    insns[6] != 0x910023E8u) {
+		return false;
+	}
+	return rw_bb26_decode_bl_target(fn_pc + 7u * 4u, insns[7], out_get_queue_pc);
+}
+
+/*
+ * Strictly decode 23G90 libIPTelephony.dylib!ims::getQueue() 10-instruction prologue
+ * (0x20da31648) to locate the serial dispatch_queue_t singleton slot (0x280f64a60 + slide).
+ */
+static bool
+rw_bb26_decode_ipt_get_queue_slot(uint64_t fn_pc, const uint32_t insns[RW_BB26_IPT_GET_QUEUE_INSNS],
+    uint64_t *out_queue_slot)
+{
+	uint64_t page = 0;
+
+	if (fn_pc == 0u || (fn_pc & 3u) != 0u || insns == NULL || out_queue_slot == NULL) {
+		return false;
+	}
+	if (insns[0] != 0xD503237Fu || insns[1] != 0xA9BD57F6u ||
+	    insns[2] != 0xA9014FF4u || insns[3] != 0xA9027BFDu ||
+	    insns[4] != 0x910083FDu || insns[5] != 0xAA0803F3u) {
+		return false;
+	}
+	/* [6] adrp x21, <page> */
+	if (!rw_bb26_decode_adrp_reg(fn_pc + 6u * 4u, insns[6], 21u, &page)) {
+		return false;
+	}
+	/* [7] ldr x20, [x21, #imm12*8] (Rn=21, Rt=20) */
+	if ((insns[7] & 0xFFC003FFu) != 0xF94002B4u) {
+		return false;
+	}
+	/* [8] cbz x20, <fwd> (Rt=20, positive forward imm19) */
+	if ((insns[8] & 0xFF00001Fu) != 0xB4000014u) {
+		return false;
+	}
+	uint32_t cbz_imm19 = (insns[8] >> 5) & 0x7FFFFu;
+	if (cbz_imm19 == 0u || (cbz_imm19 & 0x40000u) != 0u) {
+		return false;
+	}
+	/* [9] str x20, [x19] */
+	if (insns[9] != 0xF9000274u) {
+		return false;
+	}
+
+	uint64_t slot = page + (uint64_t)(((insns[7] >> 10) & 0xFFFu) * 8u);
+	if (slot == 0u || (slot & 7u) != 0u) {
+		return false;
+	}
+	*out_queue_slot = slot;
+	return true;
+}
+
+/*
+ * Strictly decode 23G90 libIPTelephony.dylib!IMSCallManager::sendCallStatusRequest(...)
+ * 14-instruction prologue (0x20dafb30c) to locate internal IPTelephonyManager::instance() (0x20da318cc).
+ */
+static bool
+rw_bb26_decode_ipt_send_status_bl(uint64_t fn_pc, const uint32_t insns[RW_BB26_IPT_SEND_STATUS_INSNS],
+    uint64_t *out_instance_pc)
+{
+	if (fn_pc == 0u || (fn_pc & 3u) != 0u || insns == NULL || out_instance_pc == NULL) {
+		return false;
+	}
+	if (insns[0] != 0xD503237Fu || insns[1] != 0xD10283FFu ||
+	    insns[2] != 0xA90757F6u || insns[3] != 0xA9084FF4u ||
+	    insns[4] != 0xA9097BFDu || insns[5] != 0x910243FDu ||
+	    insns[6] != 0xAA0403F5u || insns[7] != 0xAA0303F6u ||
+	    insns[8] != 0xAA0203F3u || insns[9] != 0xAA0103F4u ||
+	    insns[10] != 0xB81D83A2u || insns[11] != 0xD10103A8u ||
+	    insns[13] != 0xF85C03A0u) {
+		return false;
+	}
+	return rw_bb26_decode_bl_target(fn_pc + 12u * 4u, insns[12], out_instance_pc);
+}
+
+/*
+ * Strictly decode 23G90 libIPTelephony.dylib!IPTelephonyManager::instance() 9-instruction prologue
+ * (0x20da318cc) to locate the shared_ptr<IPTelephonyManager> singleton slot (0x280f64a40 + slide).
+ */
+static bool
+rw_bb26_decode_ipt_instance_slot(uint64_t fn_pc, const uint32_t insns[RW_BB26_IPT_INSTANCE_INSNS],
+    uint64_t *out_mgr_slot)
+{
+	uint64_t page = 0;
+
+	if (fn_pc == 0u || (fn_pc & 3u) != 0u || insns == NULL || out_mgr_slot == NULL) {
+		return false;
+	}
+	if (insns[0] != 0xD503237Fu || insns[1] != 0xD10103FFu ||
+	    insns[2] != 0xA9024FF4u || insns[3] != 0xA9037BFDu ||
+	    insns[4] != 0x9100C3FDu || insns[5] != 0xAA0803F3u) {
+		return false;
+	}
+	/* [6] adrp x20, <page> */
+	if (!rw_bb26_decode_adrp_reg(fn_pc + 6u * 4u, insns[6], 20u, &page)) {
+		return false;
+	}
+	/* [7] ldr x8, [x20, #imm12*8] (Rn=20, Rt=8) */
+	if ((insns[7] & 0xFFC003FFu) != 0xF9400288u) {
+		return false;
+	}
+	/* [8] cbnz x8, <fwd> (Rt=8, positive forward imm19) */
+	if ((insns[8] & 0xFF00001Fu) != 0xB5000008u) {
+		return false;
+	}
+	uint32_t cbnz_imm19 = (insns[8] >> 5) & 0x7FFFFu;
+	if (cbnz_imm19 == 0u || (cbnz_imm19 & 0x40000u) != 0u) {
+		return false;
+	}
+
+	uint64_t slot = page + (uint64_t)(((insns[7] >> 10) & 0xFFFu) * 8u);
+	if (slot == 0u || (slot & 7u) != 0u) {
+		return false;
+	}
+	*out_mgr_slot = slot;
+	return true;
+}
+
+static bool
+rw_bb26_validate_ipt_slot_pair(uint64_t mgr_slot, uint64_t queue_slot)
+{
+	if (mgr_slot == 0u || queue_slot == 0u || (mgr_slot & 7u) != 0u || (queue_slot & 7u) != 0u) {
+		return false;
+	}
+	return queue_slot > mgr_slot && (queue_slot - mgr_slot) <= RW_BB26_IPT_MAX_SLOT_SPAN;
+}
+
+static rw_bb26_ctrl_node_t *
+rw_bb26_ctrl_map_find(const rw_bb26_ctrl_map_t *map, uint32_t key, bool *out_corrupt)
+{
+	if (out_corrupt != NULL) {
+		*out_corrupt = false;
+	}
+	if (map == NULL || map->root == NULL) {
+		return NULL;
+	}
+	rw_bb26_ctrl_node_t *cur = map->root;
+	for (uint32_t depth = 0u; depth < RW_BB26_RBTREE_MAX_DEPTH && cur != NULL; depth++) {
+		if (((uintptr_t)cur & 7u) != 0u) {
+			if (out_corrupt != NULL) {
+				*out_corrupt = true;
+			}
+			return NULL;
+		}
+		if (cur->key == key) {
+			return cur;
+		}
+		cur = (key < cur->key) ? cur->left : cur->right;
+	}
+	if (cur != NULL && out_corrupt != NULL) {
+		*out_corrupt = true;
+	}
+	return NULL;
+}
+
+/*
+ * Alias RTPManager::m_controllers[Baseband(2)] -> AVCRTPStackController(1).
+ * Must execute serialized on ims::getQueue() (the sole owner of RTPManager).
+ * Fail-closed on any unexpected map size, tree cycle, controller m_type, or refcount.
+ */
+static rw_bb26_alias_status_t
+rw_bb26_alias_rtp_controllers_raw(rw_bb26_ctrl_map_t *map, void (*release_fn)(void *),
+    rw_bb26_alias_result_t *out)
+{
+	if (out != NULL) {
+		memset(out, 0, sizeof(*out));
+		out->status = RW_BB26_ALIAS_NOT_READY;
+	}
+	if (map == NULL) {
+		return RW_BB26_ALIAS_NOT_READY;
+	}
+	if (map->size > RW_BB26_RTPMGR_MAX_CTRLS) {
+		if (out != NULL) {
+			out->status = RW_BB26_ALIAS_INVALID_LAYOUT;
+		}
+		return RW_BB26_ALIAS_INVALID_LAYOUT;
+	}
+	if (map->root == NULL || map->size < 2u) {
+		return RW_BB26_ALIAS_NOT_READY;
+	}
+
+	bool corrupt_ap = false;
+	bool corrupt_bb = false;
+	rw_bb26_ctrl_node_t *node_ap = rw_bb26_ctrl_map_find(map, RW_BB26_RTP_TYPE_AP, &corrupt_ap);
+	rw_bb26_ctrl_node_t *node_bb = rw_bb26_ctrl_map_find(map, RW_BB26_RTP_TYPE_BASEBAND, &corrupt_bb);
+	if (corrupt_ap || corrupt_bb) {
+		if (out != NULL) {
+			out->status = RW_BB26_ALIAS_INVALID_LAYOUT;
+		}
+		return RW_BB26_ALIAS_INVALID_LAYOUT;
+	}
+	if (node_ap == NULL || node_bb == NULL) {
+		return RW_BB26_ALIAS_NOT_READY;
+	}
+
+	void *ap_ptr = node_ap->ctrl_ptr;
+	rw_bb26_shared_cntrl_t *ap_cntrl = node_ap->ctrl_cntrl;
+	void *bb_ptr = node_bb->ctrl_ptr;
+	rw_bb26_shared_cntrl_t *bb_cntrl = node_bb->ctrl_cntrl;
+	if (ap_ptr == NULL || ap_cntrl == NULL || bb_ptr == NULL || bb_cntrl == NULL ||
+	    ((uintptr_t)ap_ptr & 7u) != 0u || ((uintptr_t)ap_cntrl & 7u) != 0u ||
+	    ((uintptr_t)bb_ptr & 7u) != 0u || ((uintptr_t)bb_cntrl & 7u) != 0u) {
+		if (out != NULL) {
+			out->status = RW_BB26_ALIAS_INVALID_LAYOUT;
+		}
+		return RW_BB26_ALIAS_INVALID_LAYOUT;
+	}
+
+	uint32_t ap_type = *(const uint32_t *)((const uint8_t *)ap_ptr + RW_BB26_CTRL_TYPE_OFF);
+	uint32_t bb_type = *(const uint32_t *)((const uint8_t *)bb_ptr + RW_BB26_CTRL_TYPE_OFF);
+	if (ap_type != RW_BB26_RTP_TYPE_AP) {
+		if (out != NULL) {
+			out->status = RW_BB26_ALIAS_INVALID_LAYOUT;
+		}
+		return RW_BB26_ALIAS_INVALID_LAYOUT;
+	}
+	if (bb_ptr == ap_ptr && bb_cntrl == ap_cntrl) {
+		if (out != NULL) {
+			out->status = RW_BB26_ALIAS_ALREADY_DONE;
+			out->ap_ctrl = ap_ptr;
+			out->prev_bb_ctrl = bb_ptr;
+		}
+		return RW_BB26_ALIAS_ALREADY_DONE;
+	}
+	if (bb_type != RW_BB26_RTP_TYPE_BASEBAND) {
+		if (out != NULL) {
+			out->status = RW_BB26_ALIAS_INVALID_LAYOUT;
+		}
+		return RW_BB26_ALIAS_INVALID_LAYOUT;
+	}
+
+	/* libc++ __shared_owners_ is 0-based (0 == 1 strong owner, < 0 == expired/corrupt) */
+	if (__atomic_load_n(&ap_cntrl->shared_owners, __ATOMIC_ACQUIRE) < 0 ||
+	    __atomic_load_n(&bb_cntrl->shared_owners, __ATOMIC_ACQUIRE) < 0) {
+		if (out != NULL) {
+			out->status = RW_BB26_ALIAS_INVALID_LAYOUT;
+		}
+		return RW_BB26_ALIAS_INVALID_LAYOUT;
+	}
+
+	/* Retain AP controller (+1 strong ref) before storing into key=2 slot */
+	(void)__atomic_fetch_add(&ap_cntrl->shared_owners, 1, __ATOMIC_RELAXED);
+	node_bb->ctrl_ptr = ap_ptr;
+	node_bb->ctrl_cntrl = ap_cntrl;
+
+	bool released = false;
+	if (release_fn != NULL) {
+		release_fn(bb_cntrl);
+		released = true;
+	}
+
+	if (out != NULL) {
+		out->status = RW_BB26_ALIAS_APPLIED;
+		out->ap_ctrl = ap_ptr;
+		out->prev_bb_ctrl = bb_ptr;
+		out->released_prev = released;
+	}
+	return RW_BB26_ALIAS_APPLIED;
+}
+
 /* -------------------------------------------------------------------------
  * Shared runtime state & mock CF shim (for Linux ASan+LSan+UBSan testing)
  * ------------------------------------------------------------------------- */
@@ -901,6 +1287,17 @@ static int g_disable_skywalk_active;
 static uint32_t g_should_ap_count;
 static uint32_t g_skywalk_ff_count;
 
+/* Belt #2 runtime state (CommCenter only, serialized mutation on ims::getQueue()) */
+static volatile uintptr_t *g_ims_queue_slot;
+static volatile uintptr_t *g_ipt_mgr_slot;
+static void (*g_release_shared_fn)(void *);
+static int g_rtp_guard_ready;
+static int g_rtp_alias_done;
+static int g_rtp_check_queued;
+static int g_rtp_burst_active;
+
+static void rw_bb26_maybe_nudge_rtp_guard(bool kick_burst);
+
 __attribute__((format(printf, 1, 2)))
 static void
 bb_log(const char *fmt, ...)
@@ -1030,8 +1427,9 @@ rw_bb26_patch_ims_config_plist(CFTypeRef plist, const char *src)
 	CFDictionarySetValue(ims_mut, CFSTR("Media"), media_mut);
 	CFRelease(media_mut);
 
-	/* 2. Override ImsDefaultPrefs UseAPMediaStack = false -> true under IMSConfig/Internal */
+	/* 2. Override ImsDefaultPrefs UseAPMediaStack = false -> true and AllowRTPStackHandover = true -> false */
 	CFDictionarySetValue(int_mut, CFSTR("UseAPMediaStack"), kCFBooleanTrue);
+	CFDictionarySetValue(int_mut, CFSTR("AllowRTPStackHandover"), kCFBooleanFalse);
 	CFDictionarySetValue(ims_mut, CFSTR("Internal"), int_mut);
 	CFRelease(int_mut);
 
@@ -1042,8 +1440,11 @@ rw_bb26_patch_ims_config_plist(CFTypeRef plist, const char *src)
 	CFRelease(plist);
 
 	uint32_t cnt = __atomic_add_fetch(&g_ims_patch_count, 1u, __ATOMIC_RELAXED);
-	bb_log("hakios-bb: patched IMSConfig plist (src=%s count=%u EnableAPOnlyMode=true UseAPMediaStack=true)\n",
+	bb_log("hakios-bb: patched IMSConfig plist (src=%s count=%u EnableAPOnlyMode=true UseAPMediaStack=true AllowRTPStackHandover=false)\n",
 	    src != NULL ? src : "?", cnt);
+#ifndef RW_BB26_HOST_TEST
+	rw_bb26_maybe_nudge_rtp_guard(true);
+#endif
 	return root_mut;
 }
 
@@ -1096,6 +1497,7 @@ rw_shouldUseAPMediaStack(bool isWifi, bool isAPOnly, bool isCS)
 			bb_log("hakios-bb: shouldUseAPMediaStack(wifi=%d apOnly=%d cs=%d) -> %d (count=%u)\n",
 			    (int)isWifi, (int)isAPOnly, (int)isCS, (int)res, cnt);
 		}
+		rw_bb26_maybe_nudge_rtp_guard(true);
 	}
 	return res;
 }
@@ -1107,6 +1509,7 @@ extern bool orig_os_feature_enabled_impl(const char *domain, const char *feature
 static bool
 rw_os_feature_enabled_impl(const char *domain, const char *feature)
 {
+	rw_bb26_maybe_nudge_rtp_guard(false);
 	bool active = __atomic_load_n(&g_disable_skywalk_active, __ATOMIC_ACQUIRE) != 0;
 	if (__builtin_expect(rw_bb26_should_disable_skywalk_ff(active, domain, feature), 0)) {
 		uint32_t cnt = __atomic_add_fetch(&g_skywalk_ff_count, 1u, __ATOMIC_RELAXED);
@@ -1119,6 +1522,184 @@ rw_os_feature_enabled_impl(const char *domain, const char *feature)
 	return orig_os_feature_enabled_impl(domain, feature);
 }
 DYLD_INTERPOSE(rw_os_feature_enabled_impl, orig_os_feature_enabled_impl)
+
+static const uint32_t k_rw_bb26_rtp_burst_delays_ms[] = {
+	50u, 100u, 150u, 250u, 500u, 1000u, 2000u, 3000u
+};
+
+static void
+rw_bb26_check_rtp_on_ims_queue(void *ctx)
+{
+	(void)ctx;
+	__atomic_store_n(&g_rtp_check_queued, 0, __ATOMIC_RELEASE);
+
+	if (__atomic_load_n(&g_rtp_guard_ready, __ATOMIC_ACQUIRE) == 0 ||
+	    __atomic_load_n(&g_rtp_alias_done, __ATOMIC_ACQUIRE) != 0 ||
+	    g_ipt_mgr_slot == NULL) {
+		return;
+	}
+
+	uintptr_t mgr_raw = __atomic_load_n(g_ipt_mgr_slot, __ATOMIC_ACQUIRE);
+	if (mgr_raw == 0u || (mgr_raw & 7u) != 0u) {
+		return;
+	}
+	uintptr_t bambi_raw = *(const uintptr_t *)(const void *)(mgr_raw + RW_BB26_IPT_MGR_BAMBI_OFF);
+	if (bambi_raw == 0u || (bambi_raw & 7u) != 0u) {
+		return;
+	}
+	uintptr_t rtp_raw = *(const uintptr_t *)(const void *)(bambi_raw + RW_BB26_BAMBI_RTPMGR_OFF);
+	if (rtp_raw == 0u || (rtp_raw & 7u) != 0u) {
+		return;
+	}
+
+	rw_bb26_ctrl_map_t *ctrl_map = (rw_bb26_ctrl_map_t *)(void *)(rtp_raw + RW_BB26_RTPMGR_CTRL_MAP_OFF);
+	rw_bb26_alias_result_t res;
+	rw_bb26_alias_status_t st = rw_bb26_alias_rtp_controllers_raw(ctrl_map, g_release_shared_fn, &res);
+
+	if (st == RW_BB26_ALIAS_APPLIED || st == RW_BB26_ALIAS_ALREADY_DONE) {
+		__atomic_store_n(&g_rtp_alias_done, 1, __ATOMIC_RELEASE);
+		bb_log("hakios-bb: aliased RTPManager::m_controllers[Baseband(2)] -> AVCRTPStackController "
+		    "(status=%u rtp=%p avc=%p prev_qmi=%p released=%u)\n",
+		    (unsigned)st, (void *)rtp_raw, res.ap_ctrl, res.prev_bb_ctrl,
+		    res.released_prev ? 1u : 0u);
+	} else if (st == RW_BB26_ALIAS_INVALID_LAYOUT) {
+		__atomic_store_n(&g_rtp_guard_ready, 0, __ATOMIC_RELEASE);
+		bb_log("hakios-bb: RTPManager::m_controllers layout mismatch at rtp=%p (fail-closed, Belt #1 remains active)\n",
+		    (void *)rtp_raw);
+	}
+}
+
+static void
+rw_bb26_enqueue_rtp_check_if_ready(void)
+{
+	if (g_ims_queue_slot == NULL) {
+		return;
+	}
+	uintptr_t q_raw = __atomic_load_n(g_ims_queue_slot, __ATOMIC_ACQUIRE);
+	if (q_raw == 0u || (q_raw & 7u) != 0u) {
+		return;
+	}
+	int expected = 0;
+	if (!__atomic_compare_exchange_n(&g_rtp_check_queued, &expected, 1, false,
+	    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+		return;
+	}
+	dispatch_async_f((dispatch_queue_t)(void *)q_raw, NULL, rw_bb26_check_rtp_on_ims_queue);
+}
+
+static void
+rw_bb26_rtp_burst_step(void *ctx)
+{
+	size_t step = (size_t)(uintptr_t)ctx;
+	size_t nsteps = sizeof(k_rw_bb26_rtp_burst_delays_ms) / sizeof(k_rw_bb26_rtp_burst_delays_ms[0]);
+
+	if (__atomic_load_n(&g_rtp_guard_ready, __ATOMIC_ACQUIRE) == 0 ||
+	    __atomic_load_n(&g_rtp_alias_done, __ATOMIC_ACQUIRE) != 0) {
+		__atomic_store_n(&g_rtp_burst_active, 0, __ATOMIC_RELEASE);
+		return;
+	}
+
+	rw_bb26_enqueue_rtp_check_if_ready();
+
+	if (step < nsteps && __atomic_load_n(&g_rtp_alias_done, __ATOMIC_ACQUIRE) == 0) {
+		int64_t delay_ns = (int64_t)k_rw_bb26_rtp_burst_delays_ms[step] * (int64_t)NSEC_PER_MSEC;
+		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, delay_ns),
+		    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
+		    (void *)(uintptr_t)(step + 1u), rw_bb26_rtp_burst_step);
+	} else {
+		__atomic_store_n(&g_rtp_burst_active, 0, __ATOMIC_RELEASE);
+	}
+}
+
+static void
+rw_bb26_maybe_nudge_rtp_guard(bool kick_burst)
+{
+	if (__builtin_expect(__atomic_load_n(&g_rtp_guard_ready, __ATOMIC_ACQUIRE) == 0 ||
+	    __atomic_load_n(&g_rtp_alias_done, __ATOMIC_ACQUIRE) != 0, 1)) {
+		return;
+	}
+	rw_bb26_enqueue_rtp_check_if_ready();
+	if (kick_burst) {
+		int expected = 0;
+		if (__atomic_compare_exchange_n(&g_rtp_burst_active, &expected, 1, false,
+		    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+			int64_t delay_ns = (int64_t)k_rw_bb26_rtp_burst_delays_ms[0] * (int64_t)NSEC_PER_MSEC;
+			dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, delay_ns),
+			    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
+			    (void *)(uintptr_t)1u, rw_bb26_rtp_burst_step);
+		}
+	}
+}
+
+static void
+rw_bb26_init_ipt_rtp_guard(void)
+{
+	void *sym_callq = dlsym(RTLD_DEFAULT, RW_BB26_IPT_CALL_QUEUE_SYM);
+	void *sym_sendst = dlsym(RTLD_DEFAULT, RW_BB26_IPT_SEND_STATUS_SYM);
+	if (sym_callq == NULL || sym_sendst == NULL) {
+		bb_log("hakios-bb: libIPTelephony symbols unavailable (callq=%p sendst=%p; Belt #1 active)\n",
+		    sym_callq, sym_sendst);
+		return;
+	}
+
+	uintptr_t callq_pc = (uintptr_t)ptrauth_strip(sym_callq, ptrauth_key_function_pointer);
+	uint32_t callq_insns[RW_BB26_IPT_CALL_QUEUE_INSNS];
+	memcpy(callq_insns, (const void *)callq_pc, sizeof(callq_insns));
+
+	uint64_t getq_pc = 0;
+	if (!rw_bb26_decode_ipt_call_on_queue_bl((uint64_t)callq_pc, callq_insns, &getq_pc)) {
+		bb_log("hakios-bb: callOnImsQueue prologue mismatch at %p (fail-closed; Belt #1 active)\n",
+		    (void *)callq_pc);
+		return;
+	}
+
+	uint32_t getq_insns[RW_BB26_IPT_GET_QUEUE_INSNS];
+	memcpy(getq_insns, (const void *)(uintptr_t)getq_pc, sizeof(getq_insns));
+	uint64_t queue_slot = 0;
+	if (!rw_bb26_decode_ipt_get_queue_slot(getq_pc, getq_insns, &queue_slot)) {
+		bb_log("hakios-bb: ims::getQueue prologue mismatch at %p (fail-closed; Belt #1 active)\n",
+		    (void *)(uintptr_t)getq_pc);
+		return;
+	}
+
+	uintptr_t sendst_pc = (uintptr_t)ptrauth_strip(sym_sendst, ptrauth_key_function_pointer);
+	uint32_t sendst_insns[RW_BB26_IPT_SEND_STATUS_INSNS];
+	memcpy(sendst_insns, (const void *)sendst_pc, sizeof(sendst_insns));
+
+	uint64_t inst_pc = 0;
+	if (!rw_bb26_decode_ipt_send_status_bl((uint64_t)sendst_pc, sendst_insns, &inst_pc)) {
+		bb_log("hakios-bb: sendCallStatusRequest prologue mismatch at %p (fail-closed; Belt #1 active)\n",
+		    (void *)sendst_pc);
+		return;
+	}
+
+	uint32_t inst_insns[RW_BB26_IPT_INSTANCE_INSNS];
+	memcpy(inst_insns, (const void *)(uintptr_t)inst_pc, sizeof(inst_insns));
+	uint64_t mgr_slot = 0;
+	if (!rw_bb26_decode_ipt_instance_slot(inst_pc, inst_insns, &mgr_slot)) {
+		bb_log("hakios-bb: IPTelephonyManager::instance prologue mismatch at %p (fail-closed; Belt #1 active)\n",
+		    (void *)(uintptr_t)inst_pc);
+		return;
+	}
+
+	if (!rw_bb26_validate_ipt_slot_pair(mgr_slot, queue_slot)) {
+		bb_log("hakios-bb: libIPTelephony slot span invalid (mgr=0x%llx queue=0x%llx; fail-closed)\n",
+		    (unsigned long long)mgr_slot, (unsigned long long)queue_slot);
+		return;
+	}
+
+	void *sym_rel = dlsym(RTLD_DEFAULT, RW_BB26_LIBCXX_REL_SHARED_SYM);
+	typedef void (*rel_shared_fn_t)(void *);
+	g_release_shared_fn = (rel_shared_fn_t)sym_rel;
+	g_ims_queue_slot = (volatile uintptr_t *)(uintptr_t)queue_slot;
+	g_ipt_mgr_slot = (volatile uintptr_t *)(uintptr_t)mgr_slot;
+	__atomic_store_n(&g_rtp_guard_ready, 1, __ATOMIC_RELEASE);
+
+	bb_log("hakios-bb: ipt rtp guard armed (queue_slot=0x%llx mgr_slot=0x%llx span=0x%llx rel=%d)\n",
+	    (unsigned long long)queue_slot, (unsigned long long)mgr_slot,
+	    (unsigned long long)(queue_slot - mgr_slot), g_release_shared_fn != NULL ? 1 : 0);
+	rw_bb26_maybe_nudge_rtp_guard(true);
+}
 
 static void
 rw_bb26_disable_skywalk_feature_flag(void)
@@ -1314,6 +1895,7 @@ rw_bb26_init(void)
 
 	if (enable_ap_hooks) {
 		__atomic_store_n(&g_ap_media_active, 1, __ATOMIC_RELEASE);
+		rw_bb26_init_ipt_rtp_guard();
 	}
 	if (enable_skywalk_fix) {
 		rw_bb26_disable_skywalk_feature_flag();
@@ -1371,6 +1953,18 @@ mock_verify_peer_thread(void *arg)
 	bool *saw_verify = (bool *)arg;
 	*saw_verify = rw_bb26_in_cb_verify();
 	return NULL;
+}
+
+static int g_mock_release_calls;
+static void *g_mock_released_ptr;
+
+static void
+mock_release_shared(void *cntrl_void)
+{
+	rw_bb26_shared_cntrl_t *c = (rw_bb26_shared_cntrl_t *)cntrl_void;
+	g_mock_release_calls++;
+	g_mock_released_ptr = cntrl_void;
+	(void)__atomic_fetch_sub(&c->shared_owners, 1, __ATOMIC_ACQ_REL);
 }
 
 int
@@ -1528,6 +2122,7 @@ main(void)
 		CFDictionaryRef o_int = (CFDictionaryRef)CFDictionaryGetValue(o_ims, CFSTR("Internal"));
 		ASSERT_TRUE(o_int != NULL);
 		ASSERT_TRUE(CFDictionaryGetValue(o_int, CFSTR("UseAPMediaStack")) == kCFBooleanTrue);
+		ASSERT_TRUE(CFDictionaryGetValue(o_int, CFSTR("AllowRTPStackHandover")) == kCFBooleanFalse);
 
 		CFRelease(out);
 		ASSERT_TRUE(g_mock_cf_live_objs == 0);
@@ -1557,17 +2152,19 @@ main(void)
 		CFDictionaryRef o_int = (CFDictionaryRef)CFDictionaryGetValue(o_ims, CFSTR("Internal"));
 		ASSERT_TRUE(CFDictionaryGetValue(o_voap, CFSTR("EnableAPOnlyMode")) == kCFBooleanTrue);
 		ASSERT_TRUE(CFDictionaryGetValue(o_int, CFSTR("UseAPMediaStack")) == kCFBooleanTrue);
+		ASSERT_TRUE(CFDictionaryGetValue(o_int, CFSTR("AllowRTPStackHandover")) == kCFBooleanFalse);
 
 		CFRelease(out);
 		ASSERT_TRUE(g_mock_cf_live_objs == 0);
 	}
 
-	/* 5c. Existing Internal section preserves sibling keys; non-dict Media is replaced cleanly */
+	/* 5c. Existing Internal section preserves sibling keys & flips AllowRTPStackHandover=True->False; non-dict Media is replaced cleanly */
 	{
 		CFMutableDictionaryRef root = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
 		CFMutableDictionaryRef ims = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
 		CFMutableDictionaryRef intern = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
 		CFDictionarySetValue(intern, CFSTR("OtherFlag"), kCFBooleanFalse);
+		CFDictionarySetValue(intern, CFSTR("AllowRTPStackHandover"), kCFBooleanTrue);
 		CFDictionarySetValue(ims, CFSTR("Internal"), intern);
 		CFRelease(intern);
 		CFDictionarySetValue(ims, CFSTR("Media"), kCFBooleanFalse); /* unexpected type */
@@ -1581,6 +2178,7 @@ main(void)
 		CFDictionaryRef o_voap = (CFDictionaryRef)CFDictionaryGetValue(o_media, CFSTR("VoiceOnAP"));
 		ASSERT_TRUE(CFDictionaryGetValue(o_int, CFSTR("OtherFlag")) == kCFBooleanFalse);
 		ASSERT_TRUE(CFDictionaryGetValue(o_int, CFSTR("UseAPMediaStack")) == kCFBooleanTrue);
+		ASSERT_TRUE(CFDictionaryGetValue(o_int, CFSTR("AllowRTPStackHandover")) == kCFBooleanFalse);
 		ASSERT_TRUE(CFDictionaryGetValue(o_voap, CFSTR("EnableAPOnlyMode")) == kCFBooleanTrue);
 
 		CFRelease(out);
@@ -1699,7 +2297,10 @@ main(void)
 			CFDictionaryRef o_ims = (CFDictionaryRef)CFDictionaryGetValue(patched, CFSTR("IMSConfig"));
 			CFDictionaryRef o_media = (CFDictionaryRef)CFDictionaryGetValue(o_ims, CFSTR("Media"));
 			CFDictionaryRef o_voap = (CFDictionaryRef)CFDictionaryGetValue(o_media, CFSTR("VoiceOnAP"));
+			CFDictionaryRef o_int = (CFDictionaryRef)CFDictionaryGetValue(o_ims, CFSTR("Internal"));
 			ASSERT_TRUE(CFDictionaryGetValue(o_voap, CFSTR("EnableAPOnlyMode")) == kCFBooleanTrue);
+			ASSERT_TRUE(CFDictionaryGetValue(o_int, CFSTR("UseAPMediaStack")) == kCFBooleanTrue);
+			ASSERT_TRUE(CFDictionaryGetValue(o_int, CFSTR("AllowRTPStackHandover")) == kCFBooleanFalse);
 		}
 		CFRelease(patched);
 		ASSERT_TRUE(g_mock_cf_live_objs == 0);
@@ -1820,7 +2421,210 @@ main(void)
 		ASSERT_TRUE(!rw_bb26_decode_ff_env_flag(0uLL, ff_insns, &ff));
 	}
 
-	printf("[PASS] inject_bb26 host unit tests (all 9 suites, D4-1 IMSConfig+VerifyGuard+NoEsim+NoSkywalk+shouldUseAPMediaStack, ASan+LSan+UBSan clean)\n");
+	/* 10. Belt #2: Exact 23G90 libIPTelephony.dylib 4-function prologue decoding + ASLR slide + tamper rejection */
+	{
+		const uint32_t callq_insns[RW_BB26_IPT_CALL_QUEUE_INSNS] = {
+			0xd503237fu, 0xd100c3ffu, 0xa9014ff4u, 0xa9027bfdu,
+			0x910083fdu, 0xaa0003f4u, 0x910023e8u, 0x94000013u
+		};
+		const uint32_t getq_insns[RW_BB26_IPT_GET_QUEUE_INSNS] = {
+			0xd503237fu, 0xa9bd57f6u, 0xa9014ff4u, 0xa9027bfdu,
+			0x910083fdu, 0xaa0803f3u, 0xf039a995u, 0xf94532b4u,
+			0xb4000074u, 0xf9000274u
+		};
+		const uint32_t sendst_insns[RW_BB26_IPT_SEND_STATUS_INSNS] = {
+			0xd503237fu, 0xd10283ffu, 0xa90757f6u, 0xa9084ff4u,
+			0xa9097bfdu, 0x910243fdu, 0xaa0403f5u, 0xaa0303f6u,
+			0xaa0203f3u, 0xaa0103f4u, 0xb81d83a2u, 0xd10103a8u,
+			0x97fcd964u, 0xf85c03a0u
+		};
+		const uint32_t inst_insns[RW_BB26_IPT_INSTANCE_INSNS] = {
+			0xd503237fu, 0xd10103ffu, 0xa9024ff4u, 0xa9037bfdu,
+			0x9100c3fdu, 0xaa0803f3u, 0xf039a994u, 0xf9452288u,
+			0xb5000248u
+		};
+
+		uint64_t getq_pc = 0;
+		uint64_t queue_slot = 0;
+		uint64_t inst_pc = 0;
+		uint64_t mgr_slot = 0;
+
+		ASSERT_TRUE(rw_bb26_decode_ipt_call_on_queue_bl(0x20da315e0uLL, callq_insns, &getq_pc));
+		ASSERT_TRUE(getq_pc == 0x20da31648uLL);
+		ASSERT_TRUE(rw_bb26_decode_ipt_get_queue_slot(getq_pc, getq_insns, &queue_slot));
+		ASSERT_TRUE(queue_slot == 0x280f64a60uLL);
+
+		ASSERT_TRUE(rw_bb26_decode_ipt_send_status_bl(0x20dafb30cuLL, sendst_insns, &inst_pc));
+		ASSERT_TRUE(inst_pc == 0x20da318ccuLL);
+		ASSERT_TRUE(rw_bb26_decode_ipt_instance_slot(inst_pc, inst_insns, &mgr_slot));
+		ASSERT_TRUE(mgr_slot == 0x280f64a40uLL);
+		ASSERT_TRUE(rw_bb26_validate_ipt_slot_pair(mgr_slot, queue_slot));
+		ASSERT_TRUE(queue_slot - mgr_slot == 0x20uLL);
+
+		/* ASLR slide invariance (+0x1c000000) */
+		const uint64_t slide = 0x1c000000uLL;
+		ASSERT_TRUE(rw_bb26_decode_ipt_call_on_queue_bl(0x20da315e0uLL + slide, callq_insns, &getq_pc));
+		ASSERT_TRUE(getq_pc == 0x20da31648uLL + slide);
+		ASSERT_TRUE(rw_bb26_decode_ipt_get_queue_slot(getq_pc, getq_insns, &queue_slot));
+		ASSERT_TRUE(queue_slot == 0x280f64a60uLL + slide);
+		ASSERT_TRUE(rw_bb26_decode_ipt_send_status_bl(0x20dafb30cuLL + slide, sendst_insns, &inst_pc));
+		ASSERT_TRUE(inst_pc == 0x20da318ccuLL + slide);
+		ASSERT_TRUE(rw_bb26_decode_ipt_instance_slot(inst_pc, inst_insns, &mgr_slot));
+		ASSERT_TRUE(mgr_slot == 0x280f64a40uLL + slide);
+		ASSERT_TRUE(rw_bb26_validate_ipt_slot_pair(mgr_slot, queue_slot));
+
+		/* Reject tampering on ANY single word of all 4 prologues */
+		for (size_t i = 0; i < RW_BB26_IPT_CALL_QUEUE_INSNS; i++) {
+			uint32_t bad[RW_BB26_IPT_CALL_QUEUE_INSNS];
+			memcpy(bad, callq_insns, sizeof(bad));
+			bad[i] = 0xd503201fu;
+			ASSERT_TRUE(!rw_bb26_decode_ipt_call_on_queue_bl(0x20da315e0uLL, bad, &getq_pc));
+		}
+		for (size_t i = 0; i < RW_BB26_IPT_GET_QUEUE_INSNS; i++) {
+			uint32_t bad[RW_BB26_IPT_GET_QUEUE_INSNS];
+			memcpy(bad, getq_insns, sizeof(bad));
+			bad[i] = 0xd503201fu;
+			ASSERT_TRUE(!rw_bb26_decode_ipt_get_queue_slot(0x20da31648uLL, bad, &queue_slot));
+		}
+		for (size_t i = 0; i < RW_BB26_IPT_SEND_STATUS_INSNS; i++) {
+			uint32_t bad[RW_BB26_IPT_SEND_STATUS_INSNS];
+			memcpy(bad, sendst_insns, sizeof(bad));
+			bad[i] = 0xd503201fu;
+			ASSERT_TRUE(!rw_bb26_decode_ipt_send_status_bl(0x20dafb30cuLL, bad, &inst_pc));
+		}
+		for (size_t i = 0; i < RW_BB26_IPT_INSTANCE_INSNS; i++) {
+			uint32_t bad[RW_BB26_IPT_INSTANCE_INSNS];
+			memcpy(bad, inst_insns, sizeof(bad));
+			bad[i] = 0xd503201fu;
+			ASSERT_TRUE(!rw_bb26_decode_ipt_instance_slot(0x20da318ccuLL, bad, &mgr_slot));
+		}
+
+		/* Reject bad alignment / zero PCs / bad slot pairs */
+		ASSERT_TRUE(!rw_bb26_decode_ipt_call_on_queue_bl(0x20da315e1uLL, callq_insns, &getq_pc));
+		ASSERT_TRUE(!rw_bb26_decode_ipt_get_queue_slot(0uLL, getq_insns, &queue_slot));
+		ASSERT_TRUE(!rw_bb26_decode_ipt_send_status_bl(0x20dafb30duLL, sendst_insns, &inst_pc));
+		ASSERT_TRUE(!rw_bb26_decode_ipt_instance_slot(0uLL, inst_insns, &mgr_slot));
+		ASSERT_TRUE(!rw_bb26_validate_ipt_slot_pair(0x280f64a60uLL, 0x280f64a40uLL));
+		ASSERT_TRUE(!rw_bb26_validate_ipt_slot_pair(0x280f64a40uLL, 0x280f64a40uLL));
+		ASSERT_TRUE(!rw_bb26_validate_ipt_slot_pair(0x280f64a40uLL, 0x280f66000uLL));
+		ASSERT_TRUE(!rw_bb26_validate_ipt_slot_pair(0x280f64a44uLL, 0x280f64a60uLL));
+	}
+
+	/* 11. Belt #2: RTPManager::m_controllers Baseband(2)->AP(1) RB-tree alias + refcount + fail-closed checks */
+	{
+		_Alignas(8) uint8_t ap_obj[0x48];
+		_Alignas(8) uint8_t bb_obj[0x48];
+		_Alignas(8) uint8_t unk_obj[0x48];
+		memset(ap_obj, 0, sizeof(ap_obj));
+		memset(bb_obj, 0, sizeof(bb_obj));
+		memset(unk_obj, 0, sizeof(unk_obj));
+		*(uint32_t *)(ap_obj + RW_BB26_CTRL_TYPE_OFF) = RW_BB26_RTP_TYPE_AP;
+		*(uint32_t *)(bb_obj + RW_BB26_CTRL_TYPE_OFF) = RW_BB26_RTP_TYPE_BASEBAND;
+		*(uint32_t *)(unk_obj + RW_BB26_CTRL_TYPE_OFF) = 99u;
+
+		/* 11a. Normal 2-node tree (root=Baseband(2), left=AP(1) — matches RTPManager::initialize insertion order!) */
+		rw_bb26_shared_cntrl_t ap_cntrl = { NULL, 0, 0 }; /* 0 == 1 strong owner */
+		rw_bb26_shared_cntrl_t bb_cntrl = { NULL, 0, 0 };
+		rw_bb26_ctrl_node_t n_ap;
+		rw_bb26_ctrl_node_t n_bb;
+		memset(&n_ap, 0, sizeof(n_ap));
+		memset(&n_bb, 0, sizeof(n_bb));
+		n_ap.key = RW_BB26_RTP_TYPE_AP;
+		n_ap.ctrl_ptr = ap_obj;
+		n_ap.ctrl_cntrl = &ap_cntrl;
+		n_ap.parent = &n_bb;
+		n_bb.key = RW_BB26_RTP_TYPE_BASEBAND;
+		n_bb.ctrl_ptr = bb_obj;
+		n_bb.ctrl_cntrl = &bb_cntrl;
+		n_bb.left = &n_ap;
+		n_bb.is_black = 1u;
+
+		rw_bb26_ctrl_map_t map = { &n_ap, &n_bb, 2u };
+		rw_bb26_alias_result_t res;
+		g_mock_release_calls = 0;
+		g_mock_released_ptr = NULL;
+
+		ASSERT_TRUE(rw_bb26_alias_rtp_controllers_raw(&map, mock_release_shared, &res) == RW_BB26_ALIAS_APPLIED);
+		ASSERT_TRUE(res.status == RW_BB26_ALIAS_APPLIED);
+		ASSERT_TRUE(res.ap_ctrl == ap_obj);
+		ASSERT_TRUE(res.prev_bb_ctrl == bb_obj);
+		ASSERT_TRUE(res.released_prev == true);
+		ASSERT_TRUE(n_bb.ctrl_ptr == ap_obj);
+		ASSERT_TRUE(n_bb.ctrl_cntrl == &ap_cntrl);
+		ASSERT_TRUE(ap_cntrl.shared_owners == 1);  /* 2 strong owners now */
+		ASSERT_TRUE(bb_cntrl.shared_owners == -1); /* released once */
+		ASSERT_TRUE(g_mock_release_calls == 1);
+		ASSERT_TRUE(g_mock_released_ptr == &bb_cntrl);
+
+		/* 11b. Idempotent re-invocation does not double-retain or double-release */
+		ASSERT_TRUE(rw_bb26_alias_rtp_controllers_raw(&map, mock_release_shared, &res) == RW_BB26_ALIAS_ALREADY_DONE);
+		ASSERT_TRUE(ap_cntrl.shared_owners == 1);
+		ASSERT_TRUE(g_mock_release_calls == 1);
+
+		/* 11c. 3-node tree (root=AP(1), left=0, right=Baseband(2)) with release_fn == NULL */
+		rw_bb26_shared_cntrl_t ap2 = { NULL, 2, 0 };
+		rw_bb26_shared_cntrl_t bb2 = { NULL, 0, 0 };
+		rw_bb26_ctrl_node_t n0, n1, n2;
+		memset(&n0, 0, sizeof(n0));
+		memset(&n1, 0, sizeof(n1));
+		memset(&n2, 0, sizeof(n2));
+		n0.key = 0u;
+		n1.key = RW_BB26_RTP_TYPE_AP;
+		n1.left = &n0;
+		n1.right = &n2;
+		n1.ctrl_ptr = ap_obj;
+		n1.ctrl_cntrl = &ap2;
+		n2.key = RW_BB26_RTP_TYPE_BASEBAND;
+		n2.ctrl_ptr = bb_obj;
+		n2.ctrl_cntrl = &bb2;
+		rw_bb26_ctrl_map_t map3 = { &n0, &n1, 3u };
+		ASSERT_TRUE(rw_bb26_alias_rtp_controllers_raw(&map3, NULL, &res) == RW_BB26_ALIAS_APPLIED);
+		ASSERT_TRUE(res.released_prev == false);
+		ASSERT_TRUE(n2.ctrl_ptr == ap_obj && n2.ctrl_cntrl == &ap2);
+		ASSERT_TRUE(ap2.shared_owners == 3);
+		ASSERT_TRUE(bb2.shared_owners == 0);
+
+		/* 11d. Fail-closed NOT_READY cases (NULL, empty, 1-node, missing key) */
+		ASSERT_TRUE(rw_bb26_alias_rtp_controllers_raw(NULL, mock_release_shared, &res) == RW_BB26_ALIAS_NOT_READY);
+		rw_bb26_ctrl_map_t empty_map = { NULL, NULL, 0u };
+		ASSERT_TRUE(rw_bb26_alias_rtp_controllers_raw(&empty_map, mock_release_shared, &res) == RW_BB26_ALIAS_NOT_READY);
+		rw_bb26_ctrl_map_t one_map = { &n_ap, &n_ap, 1u };
+		ASSERT_TRUE(rw_bb26_alias_rtp_controllers_raw(&one_map, mock_release_shared, &res) == RW_BB26_ALIAS_NOT_READY);
+		n2.key = 3u; /* missing key 2 */
+		ASSERT_TRUE(rw_bb26_alias_rtp_controllers_raw(&map3, mock_release_shared, &res) == RW_BB26_ALIAS_NOT_READY);
+
+		/* 11e. Fail-closed INVALID_LAYOUT cases (oversized map, cyclic tree, wrong m_type, expired refcount) */
+		rw_bb26_ctrl_map_t huge_map = { &n_ap, &n_bb, 99u };
+		ASSERT_TRUE(rw_bb26_alias_rtp_controllers_raw(&huge_map, mock_release_shared, &res) == RW_BB26_ALIAS_INVALID_LAYOUT);
+
+		rw_bb26_ctrl_node_t cyc_a, cyc_b;
+		memset(&cyc_a, 0, sizeof(cyc_a));
+		memset(&cyc_b, 0, sizeof(cyc_b));
+		cyc_a.key = 0u;
+		cyc_a.right = &cyc_b;
+		cyc_b.key = 3u;
+		cyc_b.left = &cyc_a;
+		rw_bb26_ctrl_map_t cyc_map = { &cyc_a, &cyc_a, 2u };
+		ASSERT_TRUE(rw_bb26_alias_rtp_controllers_raw(&cyc_map, mock_release_shared, &res) == RW_BB26_ALIAS_INVALID_LAYOUT);
+
+		/* Wrong m_type on Baseband slot -> must refuse without mutating */
+		rw_bb26_shared_cntrl_t ap3 = { NULL, 0, 0 };
+		rw_bb26_shared_cntrl_t bb3 = { NULL, 0, 0 };
+		n_ap.ctrl_ptr = ap_obj;
+		n_ap.ctrl_cntrl = &ap3;
+		n_bb.ctrl_ptr = unk_obj;
+		n_bb.ctrl_cntrl = &bb3;
+		ASSERT_TRUE(rw_bb26_alias_rtp_controllers_raw(&map, mock_release_shared, &res) == RW_BB26_ALIAS_INVALID_LAYOUT);
+		ASSERT_TRUE(n_bb.ctrl_ptr == unk_obj && ap3.shared_owners == 0);
+
+		/* Expired/corrupt shared_owners (< 0) -> must refuse without mutating */
+		n_bb.ctrl_ptr = bb_obj;
+		bb3.shared_owners = -1;
+		ASSERT_TRUE(rw_bb26_alias_rtp_controllers_raw(&map, mock_release_shared, &res) == RW_BB26_ALIAS_INVALID_LAYOUT);
+		ASSERT_TRUE(n_bb.ctrl_ptr == bb_obj && ap3.shared_owners == 0);
+	}
+
+	printf("[PASS] inject_bb26 host unit tests (all 11 suites, D4-1 IMSConfig+VerifyGuard+NoEsim+NoSkywalk+shouldUseAPMediaStack+ForceAPMedia, ASan+LSan+UBSan clean)\n");
 	return 0;
 }
 

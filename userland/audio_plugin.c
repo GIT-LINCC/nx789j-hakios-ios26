@@ -345,20 +345,21 @@ _Static_assert(sizeof(devices) / sizeof(devices[0]) <= 8, "devices[] exceeds str
  * Clock anchor period (frames) & real pipeline latency reported to CoreAudio/audiomxd/VPIO:
  *   - TIMESTAMP_PERIOD = 1920 frames (40 ms, down from 16384 / 341 ms): exact multiple of 10 ms/20 ms
  *     VoLTE/VPIO quanta while still >= 1024 frames for normal media playback IO buffers.
- *   - Voice mode total loopback = 1920 (Speaker out: 1440 dev + 480 stream) + 960 (Codec in: 480 dev + 480 stream)
- *     = 2880 frames (60 ms, fits iOS VPIO software AEC convergence window).
+ *   - Voice mode total loopback = 3360 (Speaker out: 1440 dev + 1920 stream = 70 ms matching 40 ms
+ *     VOICE_RING_PREFILL + 30 ms steady DSP queue) + 1440 (Codec in: 960 dev + 480 stream = 30 ms
+ *     matching 20 ms VOICE_MRING_KEEP + 10 ms capture) = 4800 frames (100 ms, fits VPIO AEC ~200 ms).
  */
 #define TIMESTAMP_PERIOD        1920
 #define LATENCY_SPK_DEV_NORMAL  3840u   /* 80 ms (4 * 20 ms IN_FLIGHT) */
 #define LATENCY_SPK_STR_NORMAL  960u    /* 20 ms prefill/DAC */
 #define LATENCY_SPK_DEV_VOICE   1440u   /* 30 ms (2 * 20 ms voice IN_FLIGHT steady) */
-#define LATENCY_SPK_STR_VOICE   480u    /* 10 ms voice prefill -> 40 ms total output */
+#define LATENCY_SPK_STR_VOICE   1920u   /* 40 ms voice prefill -> 70 ms total output (zero-underrun) */
 #define LATENCY_MIC_DEV_NORMAL  1920u   /* 40 ms normal MRING_KEEP */
 #define LATENCY_MIC_STR_NORMAL  480u    /* 10 ms ADSP capture period -> 2400 (CODEC_INPUT_LATENCY = 50 ms) */
-#define LATENCY_MIC_DEV_VOICE   480u    /* 10 ms voice MRING_KEEP */
-#define LATENCY_MIC_STR_VOICE   480u    /* 10 ms capture -> 20 ms total input (60 ms loopback) */
+#define LATENCY_MIC_DEV_VOICE   960u    /* 20 ms voice MRING_KEEP (1 full ADSP capture period) */
+#define LATENCY_MIC_STR_VOICE   480u    /* 10 ms capture -> 30 ms total input (100 ms loopback) */
 #define SAFETY_OFFSET_NORMAL    ((UInt32)CODEC_INPUT_SAFETY) /* 480u = 10 ms */
-#define SAFETY_OFFSET_VOICE     240u    /* 5 ms */
+#define SAFETY_OFFSET_VOICE     480u    /* 10 ms */
 #define LATENCY_ACTUATOR_DEV    480u    /* 10 ms */
 #define SAFETY_OFFSET_ACTUATOR  240u    /* 5 ms */
 
@@ -384,9 +385,10 @@ static volatile uint32_t receiver_io_active = 0u;
  */
 static volatile uint32_t kernel_aec_opt_in = 0u;
 
-/* Live Bluetooth A2DP/HFP transport state polled via hw.nx789j_bt_audio_link (throttled <= 10 Hz) */
+/* Live Bluetooth A2DP/HFP & USB-C audio transport state polled (throttled <= 10 Hz) */
 static bool bt_hfp_active_cached;
 static bool bt_a2dp_active_cached;
+static bool usbc_audio_present_cached;
 static uint32_t bt_a2dp_codec_cached;
 static uint32_t bt_hfp_codec_cached;
 static UInt64 bt_poll_last_ticks;
@@ -503,6 +505,7 @@ poll_bt_audio_link_locked(bool force)
 		return;
 	}
 	bt_poll_last_ticks = now;
+	usbc_audio_present_cached = usbc_audio_present();
 	if (sysctlbyname("hw.nx789j_bt_audio_link", buf, &len, NULL, 0) != 0) {
 		bt_hfp_active_cached = false;
 		bt_a2dp_active_cached = false;
@@ -682,7 +685,7 @@ mic_config_to_kernel_locked(void)
 
 /* Recompute effective voice_mode & 5-way BT/USB-C/local route with lock held; returns true if latency/voice mode changed. */
 static bool
-sync_voice_mode_locked(void)
+sync_voice_mode_locked(bool force_poll)
 {
 	uint32_t next;
 	uint32_t next_route;
@@ -691,10 +694,10 @@ sync_voice_mode_locked(void)
 	bool local_audible;
 	bool need_mic_sync = false;
 
-	poll_bt_audio_link_locked(false);
+	poll_bt_audio_link_locked(force_poll);
 	next = compute_voice_mode_locked();
 	next_route = redwood_audio_resolve_route(bt_hfp_active_cached, bt_a2dp_active_cached,
-	    usbc_audio_present(), effective_speaker_source_locked());
+	    usbc_audio_present_cached, effective_speaker_source_locked());
 	changed = (next != __atomic_load_n(&voice_mode, __ATOMIC_RELAXED));
 	local_audible = (next_route == REDWOOD_AUDIO_ROUTE_SPEAKER ||
 	    next_route == REDWOOD_AUDIO_ROUTE_RECEIVER);
@@ -1544,7 +1547,7 @@ set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
 		}
 		pthread_mutex_lock(&lock);
 		__atomic_store_n(&speaker_source, wanted, __ATOMIC_RELEASE);
-		mode_changed = sync_voice_mode_locked();
+		mode_changed = sync_voice_mode_locked(true);
 		pthread_mutex_unlock(&lock);
 		if (host != NULL) {
 			AudioObjectPropertyAddress ctrl_changed = {
@@ -1909,7 +1912,7 @@ start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unu
 			codec_open();
 			mic_config_to_kernel_locked();
 		}
-		mode_changed = sync_voice_mode_locked();
+		mode_changed = sync_voice_mode_locked(true);
 	}
 	pthread_mutex_unlock(&lock);
 	if (mode_changed) {
@@ -1947,7 +1950,7 @@ stop_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unus
 			say("redwood: audio: stopped after %llu.%02llu s (%llu frames not taken by %s)\n", written / REDWOOD_AUDIO_RATE,
 			    written % REDWOOD_AUDIO_RATE * 100 / REDWOOD_AUDIO_RATE, refused, REDWOOD_AUDIO_DEVICE);
 		}
-		mode_changed = sync_voice_mode_locked();
+		mode_changed = sync_voice_mode_locked(true);
 	}
 	pthread_mutex_unlock(&lock);
 	if (mode_changed) {
@@ -2017,7 +2020,7 @@ get_zero_time_stamp(__unused AudioServerPlugInDriverRef driver, AudioObjectID ob
 	*seed = d->seed ? d->seed : 1;
 	bool mode_changed = false;
 	if (d->object == OBJECT_SPEAKER || d->object == OBJECT_RECEIVER || d->object == OBJECT_CODEC) {
-		mode_changed = sync_voice_mode_locked();
+		mode_changed = sync_voice_mode_locked(false);
 	}
 	pthread_mutex_unlock(&lock);
 	if (mode_changed) {
@@ -2257,7 +2260,7 @@ redwood_audio_test_poll_bt(void)
 
 	pthread_mutex_lock(&lock);
 	poll_bt_audio_link_locked(true);
-	mode_changed = sync_voice_mode_locked();
+	mode_changed = sync_voice_mode_locked(false);
 	pthread_mutex_unlock(&lock);
 	if (mode_changed) {
 		notify_voice_latency_changed();
@@ -2309,6 +2312,7 @@ redwood_audio_test_reset(void)
 	__atomic_store_n(&kernel_aec_opt_in, 0u, __ATOMIC_RELEASE);
 	bt_hfp_active_cached = false;
 	bt_a2dp_active_cached = false;
+	usbc_audio_present_cached = false;
 	bt_a2dp_codec_cached = 0u;
 	bt_hfp_codec_cached = 0u;
 	bt_poll_last_ticks = 0;

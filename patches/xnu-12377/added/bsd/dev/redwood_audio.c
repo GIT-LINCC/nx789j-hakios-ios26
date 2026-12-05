@@ -1064,11 +1064,15 @@ audio_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flags
 		return ENOTTY;
 	}
 	const struct redwood_audio_volume *volume = (const struct redwood_audio_volume *)data;
+	extern void hakios_dada_audio_notify_volume(void) __attribute__((weak));
 	lck_mtx_lock(&audio_lock);
 	volume_below = volume->below;
 	volume_muted = volume->muted != 0;
 	volume_generation++;
 	lck_mtx_unlock(&audio_lock);
+	if (hakios_dada_audio_notify_volume != NULL) {
+		hakios_dada_audio_notify_volume();
+	}
 	printf("redwood-audio: the volume: %s%u.%03u dB under the loudest\n", volume->muted ? "muted; " : "", volume->below / 8,
 	    volume->below % 8 * 125);
 	return 0;

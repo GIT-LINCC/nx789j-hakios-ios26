@@ -155,14 +155,43 @@ wait_ms(uint32_t ms)
 	}
 }
 
+/* ---- Pure v22 torch serve cadence helper (host-testable, FP_ARITH=0) ---- */
+#define REDWOOD_TORCH_STROBE_POLL_MS    10u
+#define REDWOOD_TORCH_LIT_POLL_MS       20u
+#define REDWOOD_TORCH_IDLE_POLL_MS      1000u
+
+static inline uint32_t
+redwood_torch_serve_sleep_ms(bool strobe_on, uint32_t applied_level,
+    uint32_t pending_want, bool waiting_off)
+{
+	uint32_t eff_want;
+
+	if (strobe_on) {
+		return REDWOOD_TORCH_STROBE_POLL_MS;
+	}
+	if (applied_level != 0u) {
+		return REDWOOD_TORCH_LIT_POLL_MS;
+	}
+	eff_want = waiting_off ? 0u : pending_want;
+	if (eff_want != 0u) {
+		return REDWOOD_TORCH_LIT_POLL_MS;
+	}
+	return REDWOOD_TORCH_IDLE_POLL_MS;
+}
+/* ---- End pure v22 torch serve cadence helper ---- */
+
+/* Called with torch_hw_mtx held; arms wait before releasing mutex so no wakeup is missed. */
 static void
-serve_sleep_ms(uint32_t ms)
+serve_wait_locked(uint32_t ms)
 {
 	if (leaving) {
-		spin_us(ms * 1000);
+		uint32_t cap_ms = ms > REDWOOD_TORCH_LIT_POLL_MS ? REDWOOD_TORCH_LIT_POLL_MS : ms;
+		lck_mtx_unlock(&torch_hw_mtx);
+		spin_us(cap_ms * 1000u);
 		return;
 	}
 	assert_wait_timeout(&torch_wait_ev, THREAD_UNINT, ms, NSEC_PER_MSEC);
+	lck_mtx_unlock(&torch_hw_mtx);
 	thread_block(THREAD_CONTINUE_NULL);
 }
 
@@ -748,6 +777,7 @@ torch_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 {
 	user_ssize_t resid = uio_resid(uio);
 	uint8_t raw[32] = { 0 };
+	uint32_t next_wanted;
 	int error;
 
 	if (resid <= 0) {
@@ -760,23 +790,24 @@ torch_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 			return error;
 		}
 		if (value <= 1000u) {
-			wanted = value;
+			next_wanted = value;
 		} else {
 			memcpy(raw, &value, sizeof(value));
-			wanted = parse_torch_ascii((const char *)raw, sizeof(value));
+			next_wanted = parse_torch_ascii((const char *)raw, sizeof(value));
 		}
-		asked++;
-		thread_wakeup(&torch_wait_ev);
-		return 0;
+	} else {
+		if (resid > (user_ssize_t)(sizeof(raw) - 1)) {
+			resid = (user_ssize_t)(sizeof(raw) - 1);
+		}
+		if ((error = uiomove((caddr_t)raw, (int)resid, uio)) != 0) {
+			return error;
+		}
+		next_wanted = parse_torch_ascii((const char *)raw, (size_t)resid);
 	}
-	if (resid > (user_ssize_t)(sizeof(raw) - 1)) {
-		resid = (user_ssize_t)(sizeof(raw) - 1);
-	}
-	if ((error = uiomove((caddr_t)raw, (int)resid, uio)) != 0) {
-		return error;
-	}
-	wanted = parse_torch_ascii((const char *)raw, (size_t)resid);
+	lck_mtx_lock(&torch_hw_mtx);
+	wanted = next_wanted;
 	asked++;
+	lck_mtx_unlock(&torch_hw_mtx);
 	thread_wakeup(&torch_wait_ev);
 	return 0;
 }
@@ -940,11 +971,11 @@ serve(void)
 					stop_loop = true;
 				}
 			}
-			lck_mtx_unlock(&torch_hw_mtx);
 			if (stop_loop) {
+				lck_mtx_unlock(&torch_hw_mtx);
 				break;
 			}
-			serve_sleep_ms(10);
+			serve_wait_locked(REDWOOD_TORCH_STROBE_POLL_MS);
 			continue;
 		}
 
@@ -994,11 +1025,11 @@ serve(void)
 				stop_loop = true;
 			}
 		}
-		lck_mtx_unlock(&torch_hw_mtx);
 		if (stop_loop) {
+			lck_mtx_unlock(&torch_hw_mtx);
 			break;
 		}
-		serve_sleep_ms(20);
+		serve_wait_locked(redwood_torch_serve_sleep_ms(strobe_active, applied, wanted, waiting_for_off));
 	}
 	lck_mtx_lock(&torch_hw_mtx);
 	if (lit) {
@@ -1166,6 +1197,9 @@ redwood_torch_quiesce(void)
 		return;
 	}
 	leaving = true;
+	if (ml_get_interrupts_enabled()) {
+		thread_wakeup(&torch_wait_ev);
+	}
 	if (lit || strobe_active || active_mask != 0u) {
 		broken = false;
 		active_mask = 0x0fu;

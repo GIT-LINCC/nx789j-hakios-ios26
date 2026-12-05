@@ -76,6 +76,10 @@
  * qcom,glink/adsp, qcom,ipcc@408000, power-controller@c300000, reserved-memory), layouts from
  * Linux (see redwood_wifi.c for the files).
  */
+#ifdef HAKIOS_ADSP_LINK_HOST_TEST
+#include <stdbool.h>
+#include <stdint.h>
+#else
 #include <kern/clock.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
@@ -94,12 +98,39 @@
 #include <sys/vnode.h>
 #include <sys/vnode_internal.h>
 #include <vm/vm_kern.h>
-#include <vm/vm_kern_xnu.h>  /* xnu-12377: KMA_*/kmem_alloc moved to the internal header */
+#include <vm/vm_kern_xnu.h>  /* xnu-12377: KMA_* and kmem_alloc moved to the internal header */
 
 #include "hakios_soc.h"        /* which phone is this: its addresses, from its device tree */
 #include <sys/hakios_rpmh.h>
 #include <sys/redwood_audio.h>
 #include <sys/redwood_input.h>
+#endif
+
+/*
+ * Adaptive GLINK link_thread() poll interval (us):
+ *   - Sync RPC in flight (apr_sync_waiters > 0): 1 ms (zero added RPC latency)
+ *   - Idle standby (idle_loops >= 50, e.g. screen-off with daudio feeder parked): 50 ms dark (20 Hz) / 10 ms bright
+ *   - Screen-off audio-only playback fallback (only OP_WRITE_DONE arriving, idle_loops >= 2): 6 ms (~167 Hz vs 1000 Hz)
+ *   - Active QRTR/PMIC/FastRPC/mic/bright bursts: 1 ms
+ */
+uint32_t redwood_adsp_link_wait_us(unsigned idle_loops, bool dark, uint32_t sync_waiters, bool only_play_done);
+
+uint32_t
+redwood_adsp_link_wait_us(unsigned idle_loops, bool dark, uint32_t sync_waiters, bool only_play_done)
+{
+	if (sync_waiters != 0u) {
+		return 1000u;
+	}
+	if (idle_loops >= 50u) {
+		return dark ? 50000u : 10000u;
+	}
+	if (dark && only_play_done && idle_loops >= 2u) {
+		return 6000u;
+	}
+	return 1000u;
+}
+
+#ifndef HAKIOS_ADSP_LINK_HOST_TEST
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
@@ -2512,6 +2543,40 @@ static struct glink_edge glink = {
 	},
 };
 
+static volatile bool link_wanted, link_runs;
+static int link_wait_ev;
+static volatile uint32_t link_kick_gen;
+static volatile uint32_t link_only_play_done;
+static volatile uint32_t link_idle_loops_atomic;
+static volatile uint32_t apr_sync_waiters;
+
+static void
+adsp_link_wake(bool reset_play_only)
+{
+	if (reset_play_only) {
+		__atomic_store_n(&link_only_play_done, 0u, __ATOMIC_RELEASE);
+	}
+	__atomic_add_fetch(&link_kick_gen, 1u, __ATOMIC_RELEASE);
+	if (!leaving && link_runs) {
+		thread_wakeup((event_t)&link_wait_ev);
+	}
+}
+
+static void
+adsp_link_sleep_us(uint32_t wait_us, uint32_t seen_gen)
+{
+	if (leaving) {
+		delay(wait_us);
+		return;
+	}
+	assert_wait_timeout((event_t)&link_wait_ev, THREAD_INTERRUPTIBLE, wait_us, NSEC_PER_USEC);
+	if (!link_wanted || __atomic_load_n(&link_kick_gen, __ATOMIC_ACQUIRE) != seen_gen) {
+		clear_wait(current_thread(), THREAD_AWAKENED);
+		return;
+	}
+	(void)thread_block(THREAD_CONTINUE_NULL);
+}
+
 static struct glink_channel *
 glink_theirs(struct glink_edge *g, uint32_t theirs)
 {
@@ -2940,6 +3005,22 @@ glink_send(struct glink_edge *g, struct glink_channel *channel, const void *data
 	header.message.param2 = channel->their_intents[found].id;
 	glink_put(g, &header, sizeof(header), data, length);
 	lck_mtx_unlock(g->lock);
+	if (g == &glink && link_runs) {
+		bool is_play_write = false;
+
+		if (dada && channel == &glink.channel[CHANNEL_APR] && length >= 24u) {
+			uint32_t gpr_op = 0;
+
+			memcpy(&gpr_op, (const uint8_t *)data + 20, sizeof(gpr_op));
+			is_play_write = (gpr_op == 0x0400100au); /* DATA_CMD_WR_SH_MEM_EP_DATA_BUFFER_V2 */
+		}
+		if (!is_play_write) {
+			adsp_link_wake(true);
+		} else if (__atomic_load_n(&link_idle_loops_atomic, __ATOMIC_ACQUIRE) >= 50u ||
+		    __atomic_load_n(&apr_sync_waiters, __ATOMIC_ACQUIRE) != 0u) {
+			adsp_link_wake(false);
+		}
+	}
 	return 0;
 }
 
@@ -3439,6 +3520,7 @@ gpr_ask(uint32_t port, uint32_t opcode, const void *payload, uint32_t length, bo
 	h[4] = token;
 	h[5] = opcode;
 	apr_answer.there = false;
+	__atomic_add_fetch(&apr_sync_waiters, 1u, __ATOMIC_ACQ_REL);
 	if (glink_send(&glink, &glink.channel[CHANNEL_APR], packet, at) == 0) {
 		gpr_out++;
 		for (uint32_t waited = 0; waited < ms && !answered; waited++) {
@@ -3451,6 +3533,7 @@ gpr_ask(uint32_t port, uint32_t opcode, const void *payload, uint32_t length, bo
 			lck_mtx_lock(&apr_lock);
 		}
 	}
+	__atomic_sub_fetch(&apr_sync_waiters, 1u, __ATOMIC_RELEASE);
 	lck_mtx_unlock(&apr_lock);
 	return answered;
 }
@@ -3477,6 +3560,7 @@ hakios_adsp_gpr_raw(const void *packet, uint32_t length, uint32_t ms, uint32_t *
 	lck_mtx_lock(&apr_lock);
 	if (ms != 0) {
 		apr_answer.there = false;
+		__atomic_add_fetch(&apr_sync_waiters, 1u, __ATOMIC_ACQ_REL);
 	}
 	int error = glink_send(&glink, &glink.channel[CHANNEL_APR], packet, length);
 	if (error != 0) {
@@ -3502,6 +3586,9 @@ hakios_adsp_gpr_raw(const void *packet, uint32_t length, uint32_t ms, uint32_t *
 			sleep_ms(1);
 			lck_mtx_lock(&apr_lock);
 		}
+	}
+	if (ms != 0) {
+		__atomic_sub_fetch(&apr_sync_waiters, 1u, __ATOMIC_RELEASE);
 	}
 	if (answered && ms != 0) {
 		if (answer_opcode != NULL) {
@@ -3590,6 +3677,7 @@ redwood_adsp_apr(uint8_t service, uint16_t port, uint32_t token, uint32_t opcode
 	header->token = token;
 	apr_answer.there = false;
 	apr_waited_for = token;
+	__atomic_add_fetch(&apr_sync_waiters, 1u, __ATOMIC_ACQ_REL);
 	error = glink_send(&glink, &glink.channel[CHANNEL_APR], packet, (uint32_t)sizeof(*header) + length);
 	if (error != 0) {
 		printf("adsp: apr: > opcode %#x to service %u: NOT SENT (%d)\n", opcode, service, error);
@@ -3609,6 +3697,7 @@ redwood_adsp_apr(uint8_t service, uint16_t port, uint32_t token, uint32_t opcode
 			sleep_ms(1);
 		}
 	}
+	__atomic_sub_fetch(&apr_sync_waiters, 1u, __ATOMIC_RELEASE);
 	apr_waited_for = 0;
 	lck_mtx_unlock(&apr_lock);
 	return answered;
@@ -4478,8 +4567,6 @@ battmgr_stop(void)
 
 /* ---- the link's thread ----------------------------------------------------------------------------- */
 
-static volatile bool link_wanted, link_runs;
-
 static void
 link_thread(__unused void *parameter, __unused wait_result_t result)
 {
@@ -4489,21 +4576,36 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 
 	extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
 	unsigned idle_loops = 0;
+	uint32_t loop_kick_gen = __atomic_load_n(&link_kick_gen, __ATOMIC_ACQUIRE);
 
+	__atomic_store_n(&link_idle_loops_atomic, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&link_only_play_done, 0u, __ATOMIC_RELEASE);
 	bzero(&last, sizeof(last));
 	dsp_words(&last);
 	while (link_wanted) {
-		uint32_t wait_us = 1000;
-		if (idle_loops >= 50) {
-			bool dark = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
-			wait_us = dark ? 50000u : 10000u;
+		bool dark = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
+		uint32_t sync_w = __atomic_load_n(&apr_sync_waiters, __ATOMIC_ACQUIRE);
+		bool only_play = __atomic_load_n(&link_only_play_done, __ATOMIC_ACQUIRE) != 0u;
+		uint32_t wait_us = redwood_adsp_link_wait_us(idle_loops, dark, sync_w, only_play);
+		uint32_t cur_kick;
+
+		adsp_link_sleep_us(wait_us, loop_kick_gen);
+		cur_kick = __atomic_load_n(&link_kick_gen, __ATOMIC_ACQUIRE);
+		if (cur_kick != loop_kick_gen) {
+			/* Outbound TX kicked us out of deep sleep: stay at 1 ms poll until reply arrives */
+			idle_loops = 0;
+			loop_kick_gen = cur_kick;
 		}
-		sleep_us(wait_us);
+		if (!link_wanted) {
+			break;
+		}
 		uint32_t db_before = doorbell.glink + doorbell.smp2p;
 		doorbells();
 		bool had_activity = (doorbell.glink + doorbell.smp2p) != db_before;
+		bool saw_other_pkt = false, saw_play_done_pkt = false;
 		if (dsp_words(&words) && memcmp(&words, &last, sizeof(words)) != 0) {
 			had_activity = true;
+			saw_other_pkt = true;
 			last = words;
 			dsp_listen(&words);
 			if ((dsp_state(&words) & DSP_FATAL) && !gave_up) {
@@ -4533,29 +4635,49 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 			}
 			had_activity = true;
 			if (from == CHANNEL_QRTR) {
+				saw_other_pkt = true;
 				qrtr_input(packet->data, packet->length);
 			} else if (from == CHANNEL_PMIC) {
+				saw_other_pkt = true;
 				battmgr_input(packet->data, packet->length);
 			} else if (from == CHANNEL_FASTRPC) {
 				redwood_adsp_fastrpc_rx_t cb = __atomic_load_n(&fastrpc_rx_cb, __ATOMIC_ACQUIRE);
 
+				saw_other_pkt = true;
 				if (cb != NULL) {
 					cb(packet->data, packet->length);
 				}
 			} else {
 				if (dada) {
+					uint32_t gpr_op = 0;
+
+					if (packet->length >= 24u) {
+						memcpy(&gpr_op, packet->data + 20, sizeof(gpr_op));
+					}
+					if (gpr_op == 0x05001004u) { /* OP_WRITE_DONE */
+						saw_play_done_pkt = true;
+					} else {
+						saw_other_pkt = true;
+					}
 					gpr_input(packet->data, packet->length);
 				} else {
+					saw_other_pkt = true;
 					apr_input(packet->data, packet->length);
 				}
 			}
 			kfree_data(packet, sizeof(*packet) + packet->length);
+		}
+		if (saw_other_pkt) {
+			__atomic_store_n(&link_only_play_done, 0u, __ATOMIC_RELEASE);
+		} else if (saw_play_done_pkt) {
+			__atomic_store_n(&link_only_play_done, 1u, __ATOMIC_RELEASE);
 		}
 		if (had_activity) {
 			idle_loops = 0;
 		} else if (idle_loops < 1000) {
 			idle_loops++;
 		}
+		__atomic_store_n(&link_idle_loops_atomic, idle_loops, __ATOMIC_RELEASE);
 	}
 	link_runs = false;
 	thread_terminate(current_thread());
@@ -4568,6 +4690,7 @@ link_stop(void)
 
 	if (link_runs) {
 		link_wanted = false;
+		adsp_link_wake(true);
 		for (unsigned ms = 0; ms < 2000 && link_runs; ms++) {
 			sleep_ms(1);
 		}
@@ -5683,3 +5806,5 @@ redwood_adsp_init(void)
 	}
 	printf("adsp: the system goes on starting\n");
 }
+
+#endif /* !HAKIOS_ADSP_LINK_HOST_TEST */

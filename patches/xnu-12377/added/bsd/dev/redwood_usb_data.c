@@ -5,6 +5,7 @@
 #include <kern/clock.h>
 #include <kern/locks.h>
 #include <kern/sched_prim.h>
+#include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <miscfs/devfs/devfs.h>
 #include <pexpert/qcom_usb_debug.h>
@@ -37,11 +38,23 @@ static int rwusb_open_count;
 static uint8_t rwusb_rx_bounce[32768];
 static uint8_t rwusb_tx_bounce[32768];
 static int rwusb_wait_chan;
+static volatile uint32_t rwusb_io_seq;
+
+/* ---- Pure v22 /dev/redwood-usb read fallback cadence (host-testable, FP_ARITH=0) ---- */
+#define RWUSB_READ_IDLE_TIMEOUT_MS  500u
+
+static inline bool
+rwusb_should_skip_wait(uint32_t seq_now, uint32_t seq_before, size_t rx_pending, int open_count)
+{
+	return (seq_now != seq_before) || (rx_pending > 0u) || (open_count == 0);
+}
+/* ---- End pure v22 /dev/redwood-usb read fallback cadence ---- */
 
 static void
 rwusb_on_io_wakeup(void)
 {
-	wakeup(&rwusb_wait_chan);
+	__atomic_add_fetch(&rwusb_io_seq, 1u, __ATOMIC_RELEASE);
+	thread_wakeup((event_t)&rwusb_wait_chan);
 }
 
 static int
@@ -64,7 +77,7 @@ rwusb_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unus
 	lck_mtx_lock(&rwusb_lock);
 	rwusb_open_count = 0;
 	lck_mtx_unlock(&rwusb_lock);
-	wakeup(&rwusb_wait_chan);
+	rwusb_on_io_wakeup();
 	return 0;
 }
 
@@ -76,6 +89,7 @@ rwusb_read(__unused dev_t dev, struct uio *uio, int ioflag)
 
 	lck_mtx_lock(&rwusb_lock);
 	while (uio_resid(uio) > 0) {
+		uint32_t seq_before = __atomic_load_n(&rwusb_io_seq, __ATOMIC_ACQUIRE);
 		size_t want = (size_t)uio_resid(uio);
 		if (want > sizeof(rwusb_rx_bounce)) {
 			want = sizeof(rwusb_rx_bounce);
@@ -95,20 +109,30 @@ rwusb_read(__unused dev_t dev, struct uio *uio, int ioflag)
 			}
 			continue;
 		}
-		if (moved > 0) {
+		if (moved > 0 || rwusb_open_count == 0) {
 			break;
 		}
 		if (ioflag & IO_NDELAY) {
 			error = EAGAIN;
 			break;
 		}
-		struct timespec ts = { .tv_sec = 0, .tv_nsec = 20 * NSEC_PER_MSEC };
-		error = msleep(&rwusb_wait_chan, &rwusb_lock, PZERO | PCATCH, "redwood-usb-r", &ts);
-		if (error == EWOULDBLOCK) {
-			error = 0;
-			continue;
+		uint64_t deadline;
+		wait_result_t wr;
+		clock_interval_to_deadline(RWUSB_READ_IDLE_TIMEOUT_MS, NSEC_PER_MSEC, &deadline);
+		wr = assert_wait_deadline((event_t)&rwusb_wait_chan, THREAD_ABORTSAFE, deadline);
+		if (wr == THREAD_WAITING) {
+			if (rwusb_should_skip_wait(
+			    __atomic_load_n(&rwusb_io_seq, __ATOMIC_ACQUIRE),
+			    seq_before, qcom_usb_data_rx_pending(), rwusb_open_count)) {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+				continue;
+			}
+			lck_mtx_unlock(&rwusb_lock);
+			wr = thread_block(THREAD_CONTINUE_NULL);
+			lck_mtx_lock(&rwusb_lock);
 		}
-		if (error) {
+		if (wr == THREAD_INTERRUPTED) {
+			error = EINTR;
 			break;
 		}
 	}

@@ -11,7 +11,7 @@ Gates:
         - Live & cold route switches (SPEAKER <-> RECEIVER <-> EXTERNAL), safe register < 0x70
         - External route (BT A2DP/HFP / USB-C) cleanly powers down both AW88261 amplifiers
   [4/7] ASan + LSan + UBSan host C unit tests compiling real bsd/dev/hakios_dada_audio.c:
-        - M7 zero-regression voice params (<= 60 ms loopback, DTX amp/mic hold, earpiece mono-mix)
+        - M7 zero-regression voice params (<= 100 ms jitter-safe loopback, DTX amp/mic hold, earpiece mono-mix)
         - 5-way dynamic route arbitration (SPEAKER / RECEIVER / BT_A2DP / BT_HFP / USBC)
         - WCD9395 + SoundWire DP1 + TX Macro DEC0/DEC1 + AudioReach 1ch/2ch hardware plan (0xbc00 < 0xc000)
         - Pure fixed-point (FP_ARITH=0) 64-tap Q15 NLMS AEC convergence (ERLE >= 12.0 dB) + Geigel DTD freeze
@@ -451,9 +451,10 @@ main(void)
 	hakios_dada_voice_params_for(0u, &vp);
 	assert(vp.play_in_flight == 4u && vp.play_prefill_frames == 1920u && vp.loopback_budget_ms == 160u);
 	hakios_dada_voice_params_for(1u, &vp);
-	assert(vp.play_in_flight == 2u && vp.loopback_budget_ms == 60u && vp.hold_amps_on_dtx && vp.hold_mic_warm_dtx);
+	assert(vp.play_in_flight == 2u && vp.play_prefill_frames == 1920u && vp.play_ring_trim_max == 4800u &&
+	    vp.mic_keep_frames == 960u && vp.loopback_budget_ms == 100u && vp.hold_amps_on_dtx && vp.hold_mic_warm_dtx);
 	hakios_dada_voice_params_for(2u, &vp);
-	assert(vp.speaker_route == 1u && vp.earpiece_mono_mix && vp.loopback_budget_ms == 60u);
+	assert(vp.speaker_route == 1u && vp.earpiece_mono_mix && vp.loopback_budget_ms == 100u);
 
 	/* 2. Unified 5-way dynamic audio route arbitration */
 	hakios_dada_audio_plan_route(REDWOOD_AUDIO_ROUTE_SPEAKER, 0u, &rp);
@@ -1252,7 +1253,7 @@ main(void)
 	assert(g_kernel_voice_mode == 1u && g_kernel_voice_sysctl_calls == 1u && g_kernel_mic_cfg.aec_enable == 0u);
 	UInt32 out_lat = get_u32(drv, OBJ_SPEAKER, 'ltnc', 'outp') + get_u32(drv, OBJ_SPEAKER_OUT, 'ltnc', 'glob');
 	UInt32 in_lat = get_u32(drv, OBJ_CODEC, 'ltnc', 'inpt') + get_u32(drv, OBJ_CODEC_IN, 'ltnc', 'glob');
-	assert(out_lat == 1920u && in_lat == 960u);
+	assert(out_lat == 3360u && in_lat == 1440u);
 
 	AudioObjectPropertyAddress spk_src = { 'scci', 'glob', 0 };
 	UInt32 earp = 'earp', spkr = 'spkr';
@@ -1436,7 +1437,7 @@ main(void)
 			assert(!(*drv)->HasProperty(drv, OBJ_RECEIVER, 0, &mute4));
 		}
 		UInt32 rcv_lat = get_u32(drv, OBJ_RECEIVER, 'ltnc', 'outp') + get_u32(drv, OBJ_RECEIVER_OUT, 'ltnc', 'glob');
-		assert(rcv_lat == 1920u); /* 40 ms low-latency call output */
+		assert(rcv_lat == 3360u); /* 70 ms jitter-safe call output (matches 1920 prefill + 2x960 in-flight) */
 
 		/* Receiver volume control updates shared kernel attenuation cleanly */
 		AudioObjectPropertyAddress vol_a = { 'lcsv', 'glob', 0 };

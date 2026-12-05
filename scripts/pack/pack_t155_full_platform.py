@@ -313,6 +313,7 @@ for req in \
   "$SYNC/loader/efi.h" \
   "$SYNC/loader/identity.h" \
   "$SYNC/userland/init.c" \
+  "$SYNC/userland/hotd.c" \
   "$SYNC/userland/com.redwood.cam3ad.plist" \
   "$SYNC/userland/cam3ad/cam3ad_main.c" \
   "$SYNC/userland/camera_device.c" \
@@ -361,6 +362,22 @@ $INIT_CC -I"$LIBMINI" -Werror -Wno-unused-function -Wno-unused-parameter $INIT_L
 "$CODESIGN" -v "$BIN_OUT/init_perf1"
 file "$BIN_OUT/init_perf1" | grep -q "arm64e (caps: PAC00)"
 echo "  [1/9] init_perf1 OK ($(stat -c%s "$BIN_OUT/init_perf1") B)"
+
+# 2.1b arm64e hotd (24->19.2 MHz DSC clock patcher incl. 4 v22 VoLTE/VPIO libs + USB-C hot-overlay daemon)
+xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=26.0 \
+  -O2 -Wall -Wextra -Werror \
+  "$USR/hotd.c" -o "$BIN_OUT/hotd"
+"$CODESIGN" -f -s - "$BIN_OUT/hotd"
+"$CODESIGN" -v "$BIN_OUT/hotd"
+file "$BIN_OUT/hotd" | grep -q "arm64e (caps: PAC00)"
+for libname in \
+  "libEmbeddedSystemAUs.dylib" \
+  "libAudioDSP.dylib" \
+  "VoiceProcessor.framework/VoiceProcessor" \
+  "libAudioDSPCore.dylib"; do
+  strings "$BIN_OUT/hotd" | grep -q "$libname" || {{ echo "MISSING VPIO LIB in hotd: $libname" >&2; exit 1; }}
+done
+echo "  [1b/13] hotd (arm64e PAC00 + 4 v22 VoLTE/VPIO 19.2MHz libs) OK ($(stat -c%s "$BIN_OUT/hotd") B)"
 
 # 2.2 10-TU arm64 cam3ad (t155 N3b ltm_v=1 + multi-cam per-sensor Chromatix)
 xnu-clang -arch arm64 -isysroot "$IOS_SDK" -miphoneos-version-min=17.0 \
@@ -465,8 +482,10 @@ xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=17.0 \
 file "$BIN_OUT/iris_enc_test" | grep -q "arm64e (caps: PAC00)"
 echo "  [4/9] iris_enc_test (4-TU arm64e) OK ($(stat -c%s "$BIN_OUT/iris_enc_test") B)"
 
-# 2.5 arm64e RedwoodAudio bundle (stereo/AEC/5-way route/M7 earpiece + 50ms A/V sync)
+# 2.5 arm64e RedwoodAudio bundle (stereo/AEC/5-way route/M7 earpiece + v22 40ms voice prefill & 10Hz USB-C poll)
 grep -qE '#define[[:space:]]+LATENCY_MIC_STR_NORMAL[[:space:]]+480u' "$USR/audio_plugin.c"
+grep -qE '#define[[:space:]]+LATENCY_SPK_STR_VOICE[[:space:]]+1920u' "$USR/audio_plugin.c"
+grep -q "usbc_audio_present_cached" "$USR/audio_plugin.c"
 xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=26.0 \
   -O1 -bundle -Wall -Wextra -Werror -Wno-four-char-constants \
   -I"$SYS_INC" -framework CoreFoundation \
@@ -574,6 +593,7 @@ file "$BB_OUT/libredwood26_bb.dylib" | grep -q "arm64e (caps: PAC00)"
 "$CODESIGN" -v "$BB_OUT/CommCenter"
 if [ "{bb_dylib_mode}" = "current" ]; then
   strings "$BB_OUT/libredwood26_bb.dylib" | grep -q "PSVoiceOnApUseSkywalk"
+  strings "$BB_OUT/libredwood26_bb.dylib" | grep -q "AllowRTPStackHandover"
 fi
 ! "$OTOOL_BIN" -L "$BB_OUT/libredwood26_bb.dylib" | grep -q "PrivateFrameworks"
 ! strings "$BB_OUT/libredwood26_bb.dylib" | grep -qi "annibale"
@@ -645,6 +665,9 @@ PYV53
 install -m 0755 "$BIN_OUT/init_perf1" "$STAGE/sbin/init"
 grep -qa "cleared MobileGestalt cache" "$STAGE/sbin/init"
 grep -qa "PersonaVolumes" "$STAGE/sbin/init"
+install -m 0755 "$BIN_OUT/hotd" "$STAGE/bin/hotd"
+"$CODESIGN" -v "$STAGE/bin/hotd"
+strings "$STAGE/bin/hotd" | grep -q "libEmbeddedSystemAUs.dylib"
 install -m 0755 "$BIN_OUT/cam3ad" "$STAGE/bin/cam3ad"
 install -m 0644 "$USR/com.redwood.cam3ad.plist" "$STAGE/LaunchDaemons/com.redwood.cam3ad.plist"
 install -m 0755 "$BIN_OUT/libredwood-torch26.dylib" "$STAGE/lib/libredwood-torch26.dylib"
@@ -842,6 +865,9 @@ test "$(sha256sum "$STAGE/lib/RedwoodMetal.bundle/RedwoodMetal" | awk '{{print $
 "$CODESIGN" -v "$STAGE/lib/libredwood26_bb.dylib"
 "$CODESIGN" -v "$STAGE/lib/libredwood26_chrono.dylib"
 "$CODESIGN" -v "$STAGE/lib/RedwoodAudio.driver/RedwoodAudio"
+"$CODESIGN" -v "$STAGE/bin/hotd"
+strings "$STAGE/bin/hotd" | grep -q "libEmbeddedSystemAUs.dylib"
+strings "$STAGE/bin/hotd" | grep -q "VoiceProcessor.framework/VoiceProcessor"
 if [ -n "{audiomxd_remote_str}" ]; then
   test "$(sha256sum "$STAGE/lib/libredwood26_audiomxd.dylib" | awk '{{print $1}}')" = "{audiomxd_sha_str}"
   "$CODESIGN" -v "$STAGE/lib/libredwood26_audiomxd.dylib"
@@ -1041,6 +1067,8 @@ meta = {{
     "loader_bytes": loader.stat().st_size,
     "init_sha": sha(stage / "sbin/init"),
     "init_bytes": (stage / "sbin/init").stat().st_size,
+    "hotd_sha": sha(stage / "bin/hotd"),
+    "hotd_bytes": (stage / "bin/hotd").stat().st_size,
     "cam3ad_sha": sha(stage / "bin/cam3ad"),
     "cam3ad_bytes": (stage / "bin/cam3ad").stat().st_size,
     "cam3ad_plist_sha": sha(stage / "LaunchDaemons/com.redwood.cam3ad.plist"),
@@ -1268,14 +1296,16 @@ def main(argv: list[str] | None = None) -> int:
     manifest = {
         "trial": out_dir.name,
         "purpose": (
-            "Ultimate Full-Platform NX789J iOS 26.6.2 image (v21): "
-            "Sysopt Wave-8 (true 3-surface hardware triple-buffering via kFBMethodSwapWait kIOReturnBusy/Sync signaling "
-            "+ hw.nx789j_fb_swapwait + <=500ms gesture-active histogram, sample=0 eliminating rw_sample thread freezes, "
-            "180s continuous-touch Wi-Fi coalesce, dadagpu_mhz=1100 + gpu_boost=10 832MHz + touch_boost_ms=1500, "
-            "profile=1 default 3.07/3.53 GHz, deviceaccessd 32/24M Jetsam, chronod HomeWidgetLockScreen guard) + "
-            "GPU G11 zpool 2.0 (7d3adc1: 128+64=192 MiB two-bucket + submit->reap + prewarm=2, RedwoodMetal_gpu10 F1a) + "
-            "Turnip gpu9 (blocking-slice WAIT_ANY) + audiomxd P0 anonymous XPC stub + ST21NFC v18 + "
-            "Baseband VoNR/VoLTE Fix-A/B + Audio Plan B/C + Wi-Fi v16 + Battery + Camera M0 (384/512M)."
+            "Ultimate Full-Platform NX789J iOS 26.6.2 image (v22-all): "
+            "v22 5-lane convergence (P1-6 panel_dark Prime migration gate + BT 45ms/Wi-Fi 80ms/Sensors 1s dark idle; "
+            "Audio/ADSP dark idle -1224/s + VoLTE 48kHz zero-underrun ring + hotd 4 new 23G90 VoLTE/VPIO 19.2MHz libs "
+            "+ RedwoodAudio 40ms voice prefill & 10Hz USB-C poll + WCD9395 SWR retry; "
+            "Modem mpss_m1 dark idle -167/s + QCI-1 IPA A/B ping-pong + lock-free ifnet_input; "
+            "USB/hotd & Torch dark idle -247/s; "
+            "BB26 Belt#1 AllowRTPStackHandover=false + Belt#2 RTPManager AP media alias fixing LTE handover BasebandCrash) + "
+            "v21-all baseline (3-surface SwapWait triple-buffering + dadascan_zc=1 + Skywalk NA(ifp) NULL fix + "
+            "zpool 2.0 + RedwoodMetal_gpu10 + Turnip gpu9 + dadagpu_mhz=1100 + sample=0 + 180s WLAN coalesce + "
+            "audiomxd P0 stub + ST21NFC v18 + Camera M0 384/512M)."
         ),
         "ab_added_boot_args": list(args.add_boot_arg),
         "ab_dropped_boot_args": list(args.drop_boot_arg),
@@ -1290,6 +1320,8 @@ def main(argv: list[str] | None = None) -> int:
         "loader_bytes": rmeta["loader_bytes"],
         "init_sha": rmeta["init_sha"],
         "init_bytes": rmeta["init_bytes"],
+        "hotd_sha": rmeta.get("hotd_sha", ""),
+        "hotd_bytes": rmeta.get("hotd_bytes", 0),
         "cam3ad_sha": rmeta["cam3ad_sha"],
         "cam3ad_bytes": rmeta["cam3ad_bytes"],
         "cam3ad_plist_sha": rmeta["cam3ad_plist_sha"],

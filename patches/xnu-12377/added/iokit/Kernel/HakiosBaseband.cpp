@@ -455,6 +455,19 @@ struct bb_qmux_rx_stage {
 /* Pure POD globals (zero static C++ constructors/destructors). */
 static hakios_bb_runtime *g_bb = nullptr;
 static int g_bb_enabled_cached = -1;
+static hakios_bb_wake_fn g_bb_tx_wake_cb = nullptr;
+static void *g_bb_tx_wake_ctx = nullptr;
+
+/* Lockless TX wakeup hook (strictly invoked outside g_bb->lock). */
+static inline void
+bb_notify_tx_wake_unlocked(void)
+{
+	hakios_bb_wake_fn cb = __atomic_load_n(&g_bb_tx_wake_cb, __ATOMIC_ACQUIRE);
+	if (cb != nullptr) {
+		void *ctx = __atomic_load_n(&g_bb_tx_wake_ctx, __ATOMIC_ACQUIRE);
+		cb(ctx);
+	}
+}
 
 /* Forward-only subclass exposing protected static IOUserClient::sendAsyncResult64. */
 class HakiosBBAsyncHelper : public IOUserClient
@@ -949,6 +962,8 @@ bb_host_write_dispatch(uint32_t ch_idx, const uint8_t *data, uint32_t len, bb_wr
 			out->uim_slot = r.uim_prov_slot;
 			out->uim_session = r.uim_prov_session;
 		}
+		uint32_t tmp_rel_port = 0U;
+		bool has_pending_del = (hakios_bb_qmux_peek_releases(&g_bb->qmux, &tmp_rel_port, 1U) > 0U);
 		IOLockUnlock(g_bb->lock);
 
 		if (host_ctl_sync && r.action == HAKIOS_BB_ACT_TO_HOST &&
@@ -986,6 +1001,7 @@ bb_host_write_dispatch(uint32_t ch_idx, const uint8_t *data, uint32_t len, bb_wr
 		}
 		IOFreeData(stage, sizeof(*stage));
 
+		bool queued_modem = false;
 		if (nhost > 0U || want_modem) {
 			IOLockLock(g_bb->lock);
 			for (uint32_t i = 0U; i < nhost; i++) {
@@ -1005,6 +1021,7 @@ bb_host_write_dispatch(uint32_t ch_idx, const uint8_t *data, uint32_t len, bb_wr
 				} else if (bb_queue_tx_owned_locked(r.local_port, r.node, r.port,
 				    mbuf, r.modem_len)) {
 					mbuf = nullptr;
+					queued_modem = true;
 				}
 			}
 			IOLockUnlock(g_bb->lock);
@@ -1017,6 +1034,9 @@ bb_host_write_dispatch(uint32_t ch_idx, const uint8_t *data, uint32_t len, bb_wr
 			if (mbuf != nullptr) {
 				IOFreeData(mbuf, r.modem_len);
 			}
+		}
+		if (queued_modem || has_pending_del) {
+			bb_notify_tx_wake_unlocked();
 		}
 		if (ch_idx == (uint32_t)HAKIOS_BB_CH_QMUX1) {
 			if (__atomic_fetch_add(&g_bb->stat_qmux1_tx, 1U, __ATOMIC_RELAXED) < 16U) {
@@ -3104,6 +3124,18 @@ hakios_bb_bridge_set_uim_prov_cb(hakios_bb_uim_prov_cb_fn cb, void *ctx)
 	g_bb->uim_prov_cb = cb;
 	g_bb->uim_prov_ctx = ctx;
 	IOLockUnlock(g_bb->lock);
+}
+
+extern "C" void
+hakios_bb_bridge_set_tx_wake_cb(hakios_bb_wake_fn cb, void *ctx)
+{
+	if (cb == nullptr) {
+		__atomic_store_n(&g_bb_tx_wake_cb, nullptr, __ATOMIC_RELEASE);
+		__atomic_store_n(&g_bb_tx_wake_ctx, nullptr, __ATOMIC_RELEASE);
+	} else {
+		__atomic_store_n(&g_bb_tx_wake_ctx, ctx, __ATOMIC_RELEASE);
+		__atomic_store_n(&g_bb_tx_wake_cb, cb, __ATOMIC_RELEASE);
+	}
 }
 
 extern "C" bool
