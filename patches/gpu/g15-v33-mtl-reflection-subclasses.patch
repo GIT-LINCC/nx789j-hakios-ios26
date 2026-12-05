@@ -1,0 +1,63 @@
+--- a/AdrenoMetal/NativeBridgeMetalFrontend.mm
++++ b/AdrenoMetal/NativeBridgeMetalFrontend.mm
+@@ -1966,15 +1966,17 @@
+ @property(nonatomic,strong) NSData *bitCodeHashData;
+ @property(nonatomic,strong) MTLFunctionConstantValues *constantValues;   // specialized with (nil: none), for the zero-rest rebuild of a refused pipeline
+ @end
+-@interface NBFunctionConstant : NSObject
++@interface NBFunctionConstant : MTLFunctionConstant
+ @property(nonatomic,copy) NSString *name;
+ @property(nonatomic) MTLDataType type;
+ @property(nonatomic) NSUInteger index;
+-@property(nonatomic,getter=isRequired) BOOL required;
++@property(nonatomic) BOOL required;
+ @end
+ @implementation NBFunctionConstant
++@synthesize name=_nbName, type=_nbType, index=_nbIndex, required=_nbRequired;
++- (BOOL)isRequired {return _nbRequired;}
+ @end
+-@interface NBFunctionAttribute : NSObject
++@interface NBFunctionAttribute : MTLAttribute
+ @property(nonatomic,copy) NSString *name;
+ @property(nonatomic) NSUInteger attributeIndex;
+ @property(nonatomic) MTLDataType attributeType;
+@@ -1983,6 +1985,18 @@
+ @property(nonatomic,getter=isPatchControlPointData) BOOL patchControlPointData;
+ @end
+ @implementation NBFunctionAttribute
++@synthesize name=_nbName, attributeIndex=_nbAttrIndex, attributeType=_nbAttrType, active=_nbActive, patchData=_nbPatchData, patchControlPointData=_nbPatchCPData;
++@end
++@interface NBVertexAttribute : MTLVertexAttribute
++@property(nonatomic,copy) NSString *name;
++@property(nonatomic) NSUInteger attributeIndex;
++@property(nonatomic) MTLDataType attributeType;
++@property(nonatomic,getter=isActive) BOOL active;
++@property(nonatomic,getter=isPatchData) BOOL patchData;
++@property(nonatomic,getter=isPatchControlPointData) BOOL patchControlPointData;
++@end
++@implementation NBVertexAttribute
++@synthesize name=_nbName, attributeIndex=_nbAttrIndex, attributeType=_nbAttrType, active=_nbActive, patchData=_nbPatchData, patchControlPointData=_nbPatchCPData;
+ @end
+ static void libraryAirBytes(NBLibrary *library,const void *bytes,size_t length) {
+  const uint8_t *file=(const uint8_t *)bytes;
+@@ -2022,7 +2036,19 @@
+  }
+  return attributes;
+ }
+-- (NSArray *)vertexAttributes {return self.functionType==MTLFunctionTypeVertex?[self stageInputAttributes]:nil;}
++- (NSArray *)vertexAttributes {
++ if(self.functionType!=MTLFunctionTypeVertex || !_handle)return nil;
++ int32_t count=nmb_function_attribute_count(_handle);if(count<=0)return nil;
++ NSMutableArray *attributes=[NSMutableArray arrayWithCapacity:count];
++ for(int32_t i=0;i<count;i++) {
++  char name[1024];uint64_t facts[5]={};
++  size_t length=nmb_function_attribute_at(_handle,(uint32_t)i,name,sizeof name,facts);
++  if(!length || length>sizeof name)return nil;
++  NBVertexAttribute *a=[NBVertexAttribute new];a.name=@(name);a.attributeIndex=facts[0];a.attributeType=(MTLDataType)facts[1];
++  a.active=facts[2];a.patchData=facts[3];a.patchControlPointData=facts[4];[attributes addObject:a];
++ }
++ return attributes;
++}
+ - (NSDictionary<NSString *,MTLFunctionConstant *> *)functionConstantsDictionary {
+  NSMutableDictionary *result=[NSMutableDictionary dictionary];
+  if(!_handle)return result;
