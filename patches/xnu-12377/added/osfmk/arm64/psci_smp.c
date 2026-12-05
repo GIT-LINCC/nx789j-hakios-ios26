@@ -68,20 +68,26 @@ psci_smp_boot_cpu(void)
 #define PSCI_AFFINITY_INFO      0xC4000004u
 #define PSCI_SYSTEM_OFF         0x84000008u
 #define PSCI_FEATURES           0x8400000Au
-#define PSCI_SET_SUSPEND_MODE   0x8400000Eu
+#define PSCI_SET_SUSPEND_MODE   0x8400000Fu     /* DEN0022D §5.19: 0=PC, 1=OSI (0x0E was SYSTEM_SUSPEND!) */
+#define PSCI_RET_DENIED         (-3)
 
 /* Qualcomm SM8750 PSCI 1.0 retention idle states (StateType bit 30 == 0: standby/retention, returns inline like WFI) */
 #define PSCI_STATE_CORE_RET     0x00000004u     /* medium/large-cluster c4 ret (min residency 560 us) */
 #define PSCI_STATE_CLUS_RET_PLL 0x01000054u     /* cluster cl5 ret-pll-off (min residency 9144 us) */
 
 static uint32_t psci_idle_mode;
+static uint32_t psci_core0_idle_dt;
 static bool     psci_idle_supported;
+static bool     psci_osi_active;
 static bool     psci_smp_init_done;
 static volatile uint32_t psci_c4_disabled, psci_cl5_disabled;
+static volatile uint32_t psci_c0_active_mask, psci_c1_active_mask;
 static volatile uint32_t psci_idle_policy_flags;        /* bit0=interactive touch boost, bit1=panel dark */
-static volatile uint64_t psci_c4_ok, psci_cl5_ok, psci_idle_errs, psci_wfi_skips;
+static volatile uint64_t psci_c4_ok, psci_cl5_ok, psci_cl5_c0_ok, psci_cl5_c1_ok;
+static volatile uint64_t psci_cl5_denied, psci_idle_errs, psci_wfi_skips;
 static volatile int64_t  psci_idle_last_err;
 
+/* H1_PSCI_CL5_PURE_START */
 /* ---- Pure Wave-5 adaptive PSCI C4 residency threshold (host-testable, FP_ARITH=0) ---- */
 static inline uint64_t
 psci_idle_min_residency_ns(bool interactive, bool dark)
@@ -95,6 +101,42 @@ psci_idle_min_residency_ns(bool interactive, bool dark)
 	return 2500000ULL;              /* bright quiet UI: avoid 0.6..2.4 ms C4 micro-thrashing while keeping C4 idle */
 }
 /* ---- End pure Wave-5 adaptive PSCI C4 residency threshold ---- */
+
+static inline uint32_t
+psci_select_idle_state_pure(uint32_t idle_mode, bool osi_active, bool cl5_disabled, bool c4_disabled,
+    bool interactive, bool dark, bool is_prime, uint32_t cluster_rem_active, bool core0_suspended, uint64_t rem_ns)
+{
+	uint64_t c4_min_ns = psci_idle_min_residency_ns(interactive, dark);
+
+	if (idle_mode >= 2u && osi_active && !cl5_disabled && !interactive && rem_ns >= 10000000ULL &&
+	    cluster_rem_active == 0u && (is_prime || core0_suspended)) {
+		return PSCI_STATE_CLUS_RET_PLL;
+	}
+	if (idle_mode >= 1u && !c4_disabled && rem_ns >= c4_min_ns) {
+		return PSCI_STATE_CORE_RET;
+	}
+	return 0u;
+}
+
+/*
+ * Classify PSCI_CPU_SUSPEND return code per ARM DEN0022D §5.4.2.2:
+ *   0 = entered & returned cleanly
+ *   1 = benign OSI CL5 race (-3 DENIED) -> single-shot fallback to C4 WITHOUT latching cl5_disabled
+ *   2 = hard CL5 error (-1/-2/etc.) -> permanently latch cl5_disabled and fallback to C4
+ *  -1 = hard C4 error -> permanently latch c4_disabled
+ */
+static inline int
+psci_classify_idle_rc_pure(uint32_t req_state, int64_t rc)
+{
+	if (rc == 0) {
+		return 0;
+	}
+	if (req_state == PSCI_STATE_CLUS_RET_PLL) {
+		return (rc == PSCI_RET_DENIED) ? 1 : 2;
+	}
+	return -1;
+}
+/* H1_PSCI_CL5_PURE_END */
 #define PSCI_AFFINITY_OFF       1
 
 #define PSCI_SMP_START_SECONDS  5       /* how long a started core is waited for */
@@ -148,7 +190,32 @@ psci_call(uint64_t function, uint64_t arg1, uint64_t arg2, uint64_t arg3)
 		__asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) : :
                     "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17");
 	}
-	return (int64_t)x0;
+	return (int64_t)(int32_t)(uint32_t)x0;
+}
+
+extern bool redwood_ufs_core0_is_suspended(void) __attribute__((weak));
+extern void redwood_ufs_set_c0_xnu_idle(uint32_t idle) __attribute__((weak));
+
+static inline bool
+psci_cpu_is_prime(int cpu)
+{
+	cpu_data_t *cdp = (cpu >= 0 && cpu < MAX_CPUS) ? cpu_datap(cpu) : NULL;
+
+	return cdp != NULL && (((cdp->cpu_phys_id >> 16) & 0xffu) != 0u);
+}
+
+static inline void
+psci_cluster_mark_active(int cpu, bool active)
+{
+	if (cpu < 0 || cpu >= 32) {
+		return;
+	}
+	volatile uint32_t *maskp = psci_cpu_is_prime(cpu) ? &psci_c1_active_mask : &psci_c0_active_mask;
+	if (active) {
+		(void)__atomic_or_fetch(maskp, (1u << (unsigned)cpu), __ATOMIC_ACQ_REL);
+	} else {
+		(void)__atomic_and_fetch(maskp, ~(1u << (unsigned)cpu), __ATOMIC_ACQ_REL);
+	}
 }
 
 static const char *
@@ -194,20 +261,36 @@ psci_smp_init(void)
 		(void)PE_parse_boot_argn("psci_idle", &psci_idle_mode, sizeof(psci_idle_mode));
 		int64_t feat = psci_call(PSCI_FEATURES, PSCI_CPU_SUSPEND, 0, 0);
 		psci_idle_supported = (feat >= 0);
+		uint32_t dt_osi = 0u, dt_c0_idle = 0u;
 		int64_t osi_rc = -1;
-		if (psci_smp_started == 0 && psci_idle_mode >= 2u && feat >= 0 && (feat & 1)) {
+		if (SecureDTLookupEntry(NULL, "/chosen", &chosen) == kSuccess) {
+			if (SecureDTGetProperty(chosen, "hakios,psci-osi", &prop, &size) == kSuccess && size == sizeof(uint32_t)) {
+				memcpy(&dt_osi, prop, sizeof(dt_osi));
+			}
+			if (SecureDTGetProperty(chosen, "hakios,core0-idle", &prop, &size) == kSuccess && size == sizeof(uint32_t)) {
+				memcpy(&dt_c0_idle, prop, sizeof(dt_c0_idle));
+			}
+		}
+		psci_core0_idle_dt = dt_c0_idle;
+		if (dt_osi != 0u) {
+			psci_osi_active = true;
+			osi_rc = 0;
+		} else if (psci_smp_started == 0 && psci_idle_mode >= 2u && feat >= 0 && (feat & 1)) {
 			osi_rc = psci_call(PSCI_SET_SUSPEND_MODE, 1, 0, 0);
+			psci_osi_active = (osi_rc == 0);
 		}
 		/*
-		 * SM8750 denies OS-initiated mode (-3) while physical core 0 stays ON for loader return;
-		 * pre-disable cluster CL5 up front so psci_smp_idle() never wastes a doomed SMC trap.
+		 * Pre-disable cluster CL5 only when OSI mode is unavailable (e.g., core0_idle=0/1 where
+		 * loader kept PC mode); under OSI mode (core0_idle=2), dual-cluster Last-Man CL5 is armed.
 		 */
 		if (psci_idle_mode >= 2u && osi_rc != 0) {
 			os_atomic_store(&psci_cl5_disabled, 1u, release);
 		}
-		snprintf(line, sizeof(line), "hakios: psci_smp_init: CPU_SUSPEND feat=%lld (%#llx) psci_idle=%u osi=%lld cl5=%u\n",
-		    feat, (unsigned long long)feat, psci_idle_mode, osi_rc,
-		    os_atomic_load(&psci_cl5_disabled, relaxed) ? 0u : 1u);
+		psci_cluster_mark_active(cpu_number(), true);
+		snprintf(line, sizeof(line),
+		    "hakios: psci_smp_init: CPU_SUSPEND feat=%lld (%#llx) psci_idle=%u osi=%lld(ldr=%u) cl5=%u core0_idle=%u\n",
+		    feat, (unsigned long long)feat, psci_idle_mode, osi_rc, dt_osi,
+		    os_atomic_load(&psci_cl5_disabled, relaxed) ? 0u : 1u, psci_core0_idle_dt);
 		loader_log_line(line);
 	}
 }
@@ -215,38 +298,95 @@ psci_smp_init(void)
 bool
 psci_smp_idle(uint64_t rem_ns)
 {
-	uint32_t state = 0;
+	uint32_t state = 0u;
 	uint32_t flags = os_atomic_load(&psci_idle_policy_flags, relaxed);
-	uint64_t c4_min_ns = psci_idle_min_residency_ns((flags & 1u) != 0u, (flags & 2u) != 0u);
+	bool interactive = (flags & 1u) != 0u;
+	bool dark = (flags & 2u) != 0u;
+	uint64_t c4_min_ns = psci_idle_min_residency_ns(interactive, dark);
+	int cpu = cpu_number();
+	bool is_prime = psci_cpu_is_prime(cpu);
+	bool tracked = (cpu >= 0 && cpu < 32);
+	volatile uint32_t *maskp = is_prime ? &psci_c1_active_mask : &psci_c0_active_mask;
+	uint32_t rem_active = 1u;
+	bool core0_susp = false;
 
 	if (!psci_idle_supported || psci_idle_mode == 0 || os_atomic_load(&psci_smp_stopping, acquire)) {
 		return false;
 	}
-	if (psci_idle_mode >= 2u && rem_ns >= 10000000ULL && (flags & 1u) == 0u &&
-	    !os_atomic_load(&psci_cl5_disabled, relaxed)) {
-		state = PSCI_STATE_CLUS_RET_PLL;
-	} else if (psci_idle_mode >= 1u && rem_ns >= c4_min_ns && !os_atomic_load(&psci_c4_disabled, relaxed)) {
-		state = PSCI_STATE_CORE_RET;
-	} else {
-		if (psci_idle_mode >= 1u && rem_ns >= 600000ULL && rem_ns < c4_min_ns) {
+	if (rem_ns < c4_min_ns) {
+		if (psci_idle_mode >= 1u && rem_ns >= 600000ULL) {
 			os_atomic_inc(&psci_wfi_skips, relaxed);
 		}
 		return false;
 	}
+	if (tracked) {
+		rem_active = __atomic_and_fetch(maskp, ~(1u << (unsigned)cpu), __ATOMIC_ACQ_REL);
+		if (!is_prime && rem_active == 0u && psci_osi_active && redwood_ufs_set_c0_xnu_idle != NULL) {
+			redwood_ufs_set_c0_xnu_idle(1u);
+			if (__atomic_load_n(maskp, __ATOMIC_ACQUIRE) != 0u) {
+				redwood_ufs_set_c0_xnu_idle(0u);
+				rem_active = 1u;
+			}
+		}
+	}
+	if (!is_prime && rem_active == 0u && psci_osi_active && redwood_ufs_core0_is_suspended != NULL) {
+		core0_susp = redwood_ufs_core0_is_suspended();
+	}
+	state = psci_select_idle_state_pure(psci_idle_mode, psci_osi_active,
+	    os_atomic_load(&psci_cl5_disabled, relaxed) != 0u,
+	    os_atomic_load(&psci_c4_disabled, relaxed) != 0u,
+	    interactive, dark, is_prime, rem_active, core0_susp, rem_ns);
+	if (state == 0u) {
+		if (tracked) {
+			(void)__atomic_or_fetch(maskp, (1u << (unsigned)cpu), __ATOMIC_ACQ_REL);
+		}
+		if (!is_prime && psci_osi_active && redwood_ufs_set_c0_xnu_idle != NULL) {
+			redwood_ufs_set_c0_xnu_idle(0u);
+		}
+		return false;
+	}
+
 	int64_t rc = psci_call(PSCI_CPU_SUSPEND, state, 0, 0);
-	if (rc == 0) {
+	int cls = psci_classify_idle_rc_pure(state, rc);
+	if (cls == 1 || cls == 2) {
+		if (cls == 1) {
+			os_atomic_inc(&psci_cl5_denied, relaxed);
+		} else {
+			psci_idle_last_err = rc;
+			os_atomic_inc(&psci_idle_errs, relaxed);
+			os_atomic_store(&psci_cl5_disabled, 1u, release);
+		}
+		/* Single-shot fallback to C4 so this idle interval still enters retention cleanly. */
+		if (os_atomic_load(&psci_c4_disabled, relaxed) == 0u) {
+			state = PSCI_STATE_CORE_RET;
+			rc = psci_call(PSCI_CPU_SUSPEND, state, 0, 0);
+			cls = psci_classify_idle_rc_pure(state, rc);
+		}
+	}
+
+	if (tracked) {
+		(void)__atomic_or_fetch(maskp, (1u << (unsigned)cpu), __ATOMIC_ACQ_REL);
+	}
+	if (!is_prime && psci_osi_active && redwood_ufs_set_c0_xnu_idle != NULL) {
+		redwood_ufs_set_c0_xnu_idle(0u);
+	}
+
+	if (cls == 0) {
 		if (state == PSCI_STATE_CLUS_RET_PLL) {
 			os_atomic_inc(&psci_cl5_ok, relaxed);
+			if (is_prime) {
+				os_atomic_inc(&psci_cl5_c1_ok, relaxed);
+			} else {
+				os_atomic_inc(&psci_cl5_c0_ok, relaxed);
+			}
 		} else {
 			os_atomic_inc(&psci_c4_ok, relaxed);
 		}
 		return true;
 	}
-	psci_idle_last_err = rc;
-	os_atomic_inc(&psci_idle_errs, relaxed);
-	if (state == PSCI_STATE_CLUS_RET_PLL) {
-		os_atomic_store(&psci_cl5_disabled, 1u, release);
-	} else {
+	if (cls < 0) {
+		psci_idle_last_err = rc;
+		os_atomic_inc(&psci_idle_errs, relaxed);
 		os_atomic_store(&psci_c4_disabled, 1u, release);
 	}
 	return false;
@@ -283,6 +423,16 @@ psci_smp_idle_stats(uint64_t *c4, uint64_t *cl5, uint64_t *err, int64_t *last_er
 	if (last_err) *last_err = psci_idle_last_err;
 }
 
+void psci_smp_cl5_detail_stats(uint64_t *c0_cl5, uint64_t *c1_cl5, uint64_t *denied, uint32_t *osi_active);
+void
+psci_smp_cl5_detail_stats(uint64_t *c0_cl5, uint64_t *c1_cl5, uint64_t *denied, uint32_t *osi_active)
+{
+	if (c0_cl5) *c0_cl5 = os_atomic_load(&psci_cl5_c0_ok, relaxed);
+	if (c1_cl5) *c1_cl5 = os_atomic_load(&psci_cl5_c1_ok, relaxed);
+	if (denied) *denied = os_atomic_load(&psci_cl5_denied, relaxed);
+	if (osi_active) *osi_active = psci_osi_active ? 1u : 0u;
+}
+
 /* A processor other than the boot processor says how far it has come. */
 void
 psci_smp_cpu_reached(uint32_t stage)
@@ -294,6 +444,7 @@ psci_smp_cpu_reached(uint32_t stage)
 void
 psci_smp_cpu_running(void)
 {
+	psci_cluster_mark_active(cpu_number(), true);
 	psci_smp_cpu_reached(PSCI_SMP_CPU_RUNNING);
 }
 
@@ -410,6 +561,7 @@ psci_smp_cpu_off(void)
 	/* leave nothing behind that would interrupt a core that is no longer there */
 	__builtin_arm_wsr64("CNTV_CTL_EL0", CNTV_CTL_EL0_IMASKED);
 	gic_v3_irq_cpu_shutdown();
+	psci_cluster_mark_active(cpu_number(), false);
 	os_atomic_store(&psci_smp_cpu_stage[cpu_number()], PSCI_SMP_CPU_OFF, release);
 	__builtin_arm_dsb(DSB_SY);
 

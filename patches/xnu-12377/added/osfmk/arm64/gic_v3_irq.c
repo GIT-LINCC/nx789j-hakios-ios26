@@ -73,6 +73,7 @@
 
 #define GIC_SGI_SIGNAL          0           /* cpu_signal(): another processor wants this one's attention */
 #define GIC_SGI_STOP            1           /* psci_smp_stop_here(): the system is going back to the boot loader */
+#define GIC_SGI_CORE0_WAKE      2           /* v24 H1: wake physical Core 0 (MPIDR 0x0) from PSCI_CPU_SUSPEND */
 #define GIC_INTID_VTIMER        27          /* EL1 virtual timer PPI */
 #define GIC_INTID_SPI_MIN       32
 #define GIC_INTID_SPURIOUS_MIN  1020
@@ -120,6 +121,7 @@ uint64_t gic_v3_spi_count(uint32_t intid);
 void gic_v3_irq_cpu_shutdown(void);
 void gic_v3_irq_signal(uint32_t phys_id);
 void gic_v3_irq_signal_stop(uint32_t phys_id);
+void gic_v3_irq_signal_core0(void);
 
 static inline uint32_t
 gic_read32(vm_offset_t addr)
@@ -170,6 +172,14 @@ void
 gic_v3_irq_signal_stop(uint32_t phys_id)
 {
 	gic_send_sgi(phys_id, GIC_SGI_STOP);
+}
+
+void
+gic_v3_irq_signal_core0(void)
+{
+	if (gicd_base != 0) {
+		gic_send_sgi(0u, GIC_SGI_CORE0_WAKE);
+	}
 }
 
 /* An SPI that a driver has attached: its handler called. false: nobody has it. */

@@ -28,6 +28,7 @@ extern int64_t          psci_smp_system_off(void);
 /* osfmk/arm64/gic_v3_irq.c */
 extern void             gic_v3_irq_signal(uint32_t phys_id);
 extern void             gic_v3_irq_signal_stop(uint32_t phys_id);
+extern void             gic_v3_irq_signal_core0(void);
 extern void             gic_v3_irq_quiesce(void);
 extern void             gic_v3_irq_cpu_shutdown(void);
 

@@ -1474,11 +1474,30 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 						cpu_busy_sum[c] = 0;
 					}
 					extern void psci_smp_idle_stats(uint64_t *c4, uint64_t *cl5, uint64_t *err, int64_t *last_err) __attribute__((weak));
+					extern void psci_smp_cl5_detail_stats(uint64_t *c0_cl5, uint64_t *c1_cl5, uint64_t *denied, uint32_t *osi_active) __attribute__((weak));
+					extern void redwood_ufs_core0_stats(uint32_t *mode, uint32_t *fb, uint64_t *c4, uint64_t *cl5,
+					    uint64_t *sgi, uint64_t *tmr, uint64_t *err, uint64_t *stray, int64_t *last_err) __attribute__((weak));
 					if (psci_smp_idle_stats != NULL) {
 						uint64_t c4 = 0, cl5 = 0, perr = 0; int64_t lerr = 0;
+						uint64_t cl5_c0 = 0, cl5_c1 = 0, cl5_den = 0; uint32_t osi_on = 0;
+						uint32_t c0_m = 0, c0_fb = 0;
+						uint64_t c0_c4 = 0, c0_cl5 = 0, c0_sgi = 0, c0_tmr = 0, c0_err = 0, c0_st = 0;
+						int64_t c0_lerr = 0;
 						psci_smp_idle_stats(&c4, &cl5, &perr, &lerr);
-						say("governor: each CPU busy %% over %u s:%s | psci c4=%llu cl5=%llu err=%llu(%lld) acv=%d\n",
-						    span_s, each, c4, cl5, perr, lerr, acv_dropped ? 0 : 1);
+						if (psci_smp_cl5_detail_stats != NULL) {
+							psci_smp_cl5_detail_stats(&cl5_c0, &cl5_c1, &cl5_den, &osi_on);
+						}
+						if (redwood_ufs_core0_stats != NULL) {
+							redwood_ufs_core0_stats(&c0_m, &c0_fb, &c0_c4, &c0_cl5, &c0_sgi, &c0_tmr, &c0_err, &c0_st, &c0_lerr);
+						}
+						if (c0_m != 0u) {
+							say("governor: each CPU busy %% over %u s:%s | psci c4=%llu cl5=%llu(%llu/%llu,d=%llu,osi=%u) err=%llu(%lld) acv=%d c0(m=%u,fb=%u,c4=%llu,cl5=%llu,sgi=%llu,tmr=%llu,st=%llu)\n",
+							    span_s, each, c4, cl5, cl5_c0, cl5_c1, cl5_den, osi_on, perr, lerr, acv_dropped ? 0 : 1,
+							    c0_m, c0_fb, c0_c4, c0_cl5, c0_sgi, c0_tmr, c0_st);
+						} else {
+							say("governor: each CPU busy %% over %u s:%s | psci c4=%llu cl5=%llu err=%llu(%lld) acv=%d\n",
+							    span_s, each, c4, cl5, perr, lerr, acv_dropped ? 0 : 1);
+						}
 					} else {
 						say("governor: each CPU busy %% over %u s:%s\n", span_s, each);
 					}
@@ -1603,12 +1622,19 @@ sysctl_nx789j_cpu_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
     struct sysctl_req *req)
 {
 	extern void psci_smp_idle_stats(uint64_t *c4, uint64_t *cl5, uint64_t *err, int64_t *last_err) __attribute__((weak));
+	extern void psci_smp_cl5_detail_stats(uint64_t *c0_cl5, uint64_t *c1_cl5, uint64_t *denied, uint32_t *osi_active) __attribute__((weak));
 	extern uint64_t psci_smp_wfi_skips(void) __attribute__((weak));
+	extern void redwood_ufs_core0_stats(uint32_t *mode, uint32_t *fb, uint64_t *c4, uint64_t *cl5,
+	    uint64_t *sgi, uint64_t *tmr, uint64_t *err, uint64_t *stray, int64_t *last_err) __attribute__((weak));
 	extern int hakios_prime_bias_get(void) __attribute__((weak));
 	extern uint64_t hakios_prime_cpu_mask(void) __attribute__((weak));
 	extern void hakios_prime_sched_stats(uint64_t *to_prime, uint64_t *to_perf, uint64_t *hint_migr) __attribute__((weak));
-	char buf[480];
+	char buf[704];
 	uint64_t c4 = 0, cl5 = 0, perr = 0;
+	uint64_t cl5_c0 = 0, cl5_c1 = 0, cl5_den = 0;
+	uint32_t osi_on = 0, c0_m = 0, c0_fb = 0;
+	uint64_t c0_c4 = 0, c0_cl5 = 0, c0_sgi = 0, c0_tmr = 0, c0_err = 0, c0_st = 0;
+	int64_t c0_lerr = 0;
 	uint64_t wfi_skips = psci_smp_wfi_skips != NULL ? psci_smp_wfi_skips() : 0ULL;
 	int64_t lerr = 0;
 	int pbias = hakios_prime_bias_get != NULL ? hakios_prime_bias_get() : 0;
@@ -1618,21 +1644,34 @@ sysctl_nx789j_cpu_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	if (psci_smp_idle_stats != NULL) {
 		psci_smp_idle_stats(&c4, &cl5, &perr, &lerr);
 	}
+	if (psci_smp_cl5_detail_stats != NULL) {
+		psci_smp_cl5_detail_stats(&cl5_c0, &cl5_c1, &cl5_den, &osi_on);
+	}
+	if (redwood_ufs_core0_stats != NULL) {
+		redwood_ufs_core0_stats(&c0_m, &c0_fb, &c0_c4, &c0_cl5, &c0_sgi, &c0_tmr, &c0_err, &c0_st, &c0_lerr);
+	}
 	if (hakios_prime_sched_stats != NULL) {
 		hakios_prime_sched_stats(&p2p, &p2e, &pmig);
 	}
 	int len = snprintf(buf, sizeof(buf),
 	    "gov=%u profile=%d perf_khz=%u/%u busy0=%u%% prime_khz=%u/%u busy1=%u%% "
 	    "gpu_mhz=%u/%u gbusy=%u%% soc_dc=%d gpu_dc=%d hot_s=%u ddr_ib=%#x "
-	    "psci_c4=%llu cl5=%llu perr=%llu(%lld) wfiskip=%llu pbias=%d pmask=%#llx p2p=%llu p2e=%llu pmig=%llu twake=%llu",
+	    "psci_c4=%llu cl5=%llu cl5_c0=%llu cl5_c1=%llu cl5_den=%llu osi=%u perr=%llu(%lld) wfiskip=%llu "
+	    "pbias=%d pmask=%#llx p2p=%llu p2e=%llu pmig=%llu twake=%llu "
+	    "c0_m=%u c0_fb=%u c0_c4=%llu c0_cl5=%llu c0_sgi=%llu c0_tmr=%llu c0_err=%llu(%lld) c0_stray=%llu",
 	    g_gov_running ? 1u : 0u, g_cpu_profile,
 	    g_stat_perf_khz, g_stat_perf_cap_khz, g_stat_perf_busy,
 	    g_stat_prime_khz, g_stat_prime_cap_khz, g_stat_prime_busy,
 	    g_stat_gpu_mhz, g_stat_gpu_cap_mhz, g_stat_gpu_busy,
 	    (int)g_soc_temp_dc, (int)g_gpu_temp_dc, hot_where, g_stat_ddr_ib,
-	    c4, cl5, perr, lerr, (unsigned long long)wfi_skips, pbias, (unsigned long long)pmask,
+	    c4, cl5, (unsigned long long)cl5_c0, (unsigned long long)cl5_c1,
+	    (unsigned long long)cl5_den, osi_on, perr, lerr, (unsigned long long)wfi_skips,
+	    pbias, (unsigned long long)pmask,
 	    (unsigned long long)p2p, (unsigned long long)p2e, (unsigned long long)pmig,
-	    (unsigned long long)__atomic_load_n(&g_stat_touch_wakes, __ATOMIC_RELAXED));
+	    (unsigned long long)__atomic_load_n(&g_stat_touch_wakes, __ATOMIC_RELAXED),
+	    c0_m, c0_fb, (unsigned long long)c0_c4, (unsigned long long)c0_cl5,
+	    (unsigned long long)c0_sgi, (unsigned long long)c0_tmr,
+	    (unsigned long long)c0_err, (long long)c0_lerr, (unsigned long long)c0_st);
 	if (len < 0) {
 		return EINVAL;
 	}

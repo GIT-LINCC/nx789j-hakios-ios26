@@ -61,6 +61,19 @@ extern void IOSleep(unsigned int milliseconds);
 extern void loader_return(void);        /* osfmk/arm64/loader_return.c */
 extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);   /* osfmk/arm64/caches_asm.s */
 
+/*
+ * v24 H1: wake physical Core 0 (MPIDR 0x0) out of PSCI_CPU_SUSPEND via dedicated GICv3 SGI 2
+ * (matching GIC_SGI_CORE0_WAKE=2 in gic_v3_irq.c and other_cpu_return_stub in loader.c).
+ */
+static inline void
+ufs_signal_core0_sgi2(void)
+{
+	if ((__builtin_arm_rsr64("ICC_SRE_EL1") & 1ULL) != 0ULL) {
+		__builtin_arm_wsr64("ICC_SGI1R_EL1", (2ULL << 24) | 1ULL);
+		__asm__ volatile ("isb" ::: "memory");
+	}
+}
+
 /* the page the loader publishes: the same layout as struct loader_block in xnuloader/loader.c */
 #define BLOCK_MAGIC        0x4b434f4c42574452ULL       /* "RDWBLOCK" */
 #define BLOCK_VERSION      3
@@ -166,16 +179,31 @@ struct loader_block {
 	} native __attribute__((aligned(128)));
 	struct {
 		volatile uint32_t take_back;   /* the loader's: it takes the controller back, send nothing more */
+		volatile uint32_t core0_idle_mode;
+		volatile uint32_t core0_psci_state;
+		volatile uint32_t core0_fallback;
+		volatile uint64_t core0_c4_ok;
+		volatile uint64_t core0_cl5_ok;
+		volatile uint64_t core0_sgi_wakes;
+		volatile uint64_t core0_tmr_wakes;
+		volatile uint64_t core0_psci_errs;
+		volatile uint64_t core0_stray_irqs;
+		volatile int64_t  core0_last_err;
 	} loader_native __attribute__((aligned(128)));
 	struct {
 		volatile uint32_t list_in;     /* this kernel's: its list is in */
 		uint32_t switched_in, switched_out;
 		volatile uint32_t cnr_at_switch;       /* UTRLCNR when its list went in (for the loader's take-back) */
+		volatile uint32_t cluster0_xnu_idle;   /* v24 H1: 1 while all XNU Perf cores in Cluster 0 are in PSCI sleep */
+		uint32_t reserved_k;
 	} kernel_native __attribute__((aligned(128)));
 };
 
 _Static_assert(__builtin_offsetof(struct loader_block, ask) == 128,
     "the loader's page must stay the size it was: what is before ask has to fit in its padding");
+_Static_assert(__builtin_offsetof(struct loader_block, kernel_native) -
+    __builtin_offsetof(struct loader_block, loader_native) == 128,
+    "loader_native must remain inside its existing 128 B cache line");
 
 #define UFS_PAGE           0x4000UL
 #define UFS_TIMEOUT_MS     20000        /* core 0 answers in well under a second; this is for a dead loader */
@@ -474,6 +502,10 @@ ufs_request(uint32_t op, uint32_t part, uint64_t lba, uint64_t count, uint8_t *d
 	__asm__ volatile ("dmb sy" ::: "memory");
 	ufs_page->ask.request = seq;
 	__asm__ volatile ("dsb sy\nsev" ::: "memory");
+	/* v24 H1 Dekker wakeup: if Core 0 is parked in PSCI_CPU_SUSPEND, wake it via dedicated GICv3 SGI 2. */
+	if (ufs_page->loader_native.core0_psci_state != 0u) {
+		ufs_signal_core0_sgi2();
+	}
 
 	started = mach_absolute_time();
 	while (ufs_page->answer.answered != seq) {
@@ -488,7 +520,11 @@ ufs_request(uint32_t op, uint32_t part, uint64_t lba, uint64_t count, uint8_t *d
 			continue;
 		}
 		IOSleep(1);
-		if (++waited_ms > UFS_TIMEOUT_MS) {
+		if (++waited_ms == 5 && ufs_page->loader_native.core0_idle_mode != 0u) {
+			/* Belt-and-suspenders SGI 2 nudge if Core 0 has not answered within 5 ms. */
+			ufs_signal_core0_sgi2();
+		}
+		if (waited_ms > UFS_TIMEOUT_MS) {
 			/* no answer: the loader is gone or stuck; nothing more is asked of it */
 			printf("ufs: no answer from the loader to request %u in %u s: the storage is off from now on\n",
 			    seq, UFS_TIMEOUT_MS / 1000);
@@ -548,6 +584,52 @@ ufs_request(uint32_t op, uint32_t part, uint64_t lba, uint64_t count, uint8_t *d
 	}
 	ufshc_power_io_end();
 	return 0;
+}
+
+bool redwood_ufs_core0_is_suspended(void);
+bool
+redwood_ufs_core0_is_suspended(void)
+{
+	return ufs_page != NULL && ufs_page->loader_native.core0_psci_state != 0u;
+}
+
+void redwood_ufs_set_c0_xnu_idle(uint32_t idle);
+void
+redwood_ufs_set_c0_xnu_idle(uint32_t idle)
+{
+	if (ufs_page != NULL) {
+		ufs_page->kernel_native.cluster0_xnu_idle = idle;
+		__asm__ volatile ("dmb ishst" ::: "memory");
+	}
+}
+
+void redwood_ufs_core0_stats(uint32_t *mode, uint32_t *fb, uint64_t *c4, uint64_t *cl5,
+    uint64_t *sgi, uint64_t *tmr, uint64_t *err, uint64_t *stray, int64_t *last_err);
+void
+redwood_ufs_core0_stats(uint32_t *mode, uint32_t *fb, uint64_t *c4, uint64_t *cl5,
+    uint64_t *sgi, uint64_t *tmr, uint64_t *err, uint64_t *stray, int64_t *last_err)
+{
+	if (ufs_page == NULL) {
+		if (mode) *mode = 0u;
+		if (fb) *fb = 0u;
+		if (c4) *c4 = 0ULL;
+		if (cl5) *cl5 = 0ULL;
+		if (sgi) *sgi = 0ULL;
+		if (tmr) *tmr = 0ULL;
+		if (err) *err = 0ULL;
+		if (stray) *stray = 0ULL;
+		if (last_err) *last_err = 0;
+		return;
+	}
+	if (mode) *mode = ufs_page->loader_native.core0_idle_mode;
+	if (fb) *fb = ufs_page->loader_native.core0_fallback;
+	if (c4) *c4 = ufs_page->loader_native.core0_c4_ok;
+	if (cl5) *cl5 = ufs_page->loader_native.core0_cl5_ok;
+	if (sgi) *sgi = ufs_page->loader_native.core0_sgi_wakes;
+	if (tmr) *tmr = ufs_page->loader_native.core0_tmr_wakes;
+	if (err) *err = ufs_page->loader_native.core0_psci_errs;
+	if (stray) *stray = ufs_page->loader_native.core0_stray_irqs;
+	if (last_err) *last_err = ufs_page->loader_native.core0_last_err;
 }
 
 /* One of this driver's devices (block or character): a request to it costs tens of microseconds */

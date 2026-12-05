@@ -1082,11 +1082,23 @@ jump_to_kernel(uint64_t entry, uint64_t boot_args_pa)
 /* N, leaves what the kernel returned where core 0 looks for it, wakes core  */
 /* 0 and switches its own core off.                                         */
 
-#define PSCI_CPU_OFF       0x84000002u
-#define PSCI_CPU_ON        0xC4000003u
-#define PSCI_AFFINITY_INFO 0xC4000004u      /* (MPIDR, 0): 0 = that core is on, 1 = off, 2 = being started */
-#define PSCI_SYSTEM_OFF    0x84000008u
-#define PSCI_NOT_SUPPORTED (-1)
+#define PSCI_CPU_SUSPEND        0xC4000001u
+#define PSCI_CPU_OFF            0x84000002u
+#define PSCI_CPU_ON             0xC4000003u
+#define PSCI_AFFINITY_INFO      0xC4000004u      /* (MPIDR, 0): 0 = that core is on, 1 = off, 2 = being started */
+#define PSCI_SYSTEM_OFF         0x84000008u
+#define PSCI_FEATURES           0x8400000Au
+#define PSCI_SET_SUSPEND_MODE   0x8400000Fu      /* DEN0022D §5.19: 0=PC, 1=OSI (0x0E is SYSTEM_SUSPEND!) */
+#define PSCI_STATE_CORE_RET     0x00000004u      /* SM8750 C4 retention (bit 30 == 0: no context loss) */
+#define PSCI_STATE_CLUS_RET_PLL 0x01000054u      /* SM8750 CL5 ret-pll-off (bit 30 == 0, min 9.144 ms) */
+#define PSCI_NOT_SUPPORTED      (-1)
+#define PSCI_RET_DENIED         (-3)
+
+#define CORE0_GIC_SGI_WAKE      2u               /* dedicated XNU -> Core 0 wakeup SGI (XNU uses SGI 0/1) */
+#define CORE0_GIC_PPI_VTIMER    27u              /* EL1 virtual timer PPI (CNTP_* traps under Gunyah) */
+#define CORE0_GIC_PRIO_WAKE     0x20u            /* strictly higher than ICC_PMR_EL1=0x40 (SPIs >= 0x80 masked) */
+#define CORE0_GIC_PMR_MASK      0x40u
+#define CORE0_STRAY_IRQ_LIMIT   32u              /* per-second stray non-SGI2/non-PPI27 IAR trip -> legacy WFE */
 
 #define LOADER_INTENT_MAGIC    0x52455455524E0000ULL /* "RETURN\0\0" in CTX_ELR (x4) on reason == 0 */
 #define LOADER_INTENT_POWEROFF 1ULL
@@ -1289,6 +1301,14 @@ __asm__ (
         "  str x9, [x10]\n"
         "  dsb sy\n"
         "  sev\n"
+        /* Wake physical Core 0 (MPIDR 0x0) out of PSCI_CPU_SUSPEND via dedicated GICv3 SGI 2 (0x02000001). */
+        "  mrs x9, icc_sre_el1\n"
+        "  tbz x9, #0, 3f\n"
+        "  mov x9, #1\n"
+        "  movk x9, #0x0200, lsl #16\n"
+        "  msr icc_sgi1r_el1, x9\n"
+        "  isb\n"
+        "3:\n"
         "  adrp x10, psci_by_hvc\n"
         "  add  x10, x10, :lo12:psci_by_hvc\n"
         "  ldr x9, [x10]\n"
@@ -1412,6 +1432,7 @@ static int getenv_wdt_off = 0;   /* set to 1 to run dada without the watchdog */
 static const struct kernel_live *running_live;
 static uint64_t running_slide;
 static void usb_poll_command(void);
+static int usb_is_active(void);
 
 static uint64_t
 seconds_since(uint64_t then)
@@ -2443,17 +2464,32 @@ struct loader_block {
 	/* written by the loader during a run: it takes the controller back (a hung kernel); send nothing more */
 	struct {
 		volatile uint32_t take_back;
+		volatile uint32_t core0_idle_mode;     /* 0=legacy WFE, 1=Core 0 PSCI C4, 2=Core 0 PSCI C4 + OSI CL5 */
+		volatile uint32_t core0_psci_state;    /* 0=active/WFE, 1=Core 0 parked in PSCI_CPU_SUSPEND */
+		volatile uint32_t core0_fallback;      /* 1 if Core 0 tripped self-protection fallback to legacy WFE */
+		volatile uint64_t core0_c4_ok;         /* Core 0 PSCI C4 retention entries */
+		volatile uint64_t core0_cl5_ok;        /* Core 0 PSCI CL5 entries (mode 2) */
+		volatile uint64_t core0_sgi_wakes;     /* SGI 2 wakeups (UFS / return) */
+		volatile uint64_t core0_tmr_wakes;     /* CNTV PPI 27 timer wakeups (5 s WDT / heartbeat) */
+		volatile uint64_t core0_psci_errs;     /* PSCI_CPU_SUSPEND errors on Core 0 */
+		volatile uint64_t core0_stray_irqs;    /* unexpected non-SGI2/non-PPI27 IAR hits on Core 0 */
+		volatile int64_t  core0_last_err;      /* last PSCI error code on Core 0 */
 	} loader_native __attribute__((aligned(128)));
 	/* written by the kernel: its list is in the controller (for the loader's log) */
 	struct {
 		volatile uint32_t list_in;
 		uint32_t switched_in, switched_out;
 		volatile uint32_t cnr_at_switch;       /* UTRLCNR when the kernel's list went in */
+		volatile uint32_t cluster0_xnu_idle;   /* 1 while all XNU Perf cores in Cluster 0 are in PSCI sleep */
+		uint32_t reserved_k;
 	} kernel_native __attribute__((aligned(128)));
 };
 
 _Static_assert(__builtin_offsetof(struct loader_block, ask) == 128,
     "the page must stay the size it was: the fields before ask have to fit in what was padding");
+_Static_assert(__builtin_offsetof(struct loader_block, kernel_native) -
+    __builtin_offsetof(struct loader_block, loader_native) == 128,
+    "loader_native must remain inside its existing 128 B cache line");
 
 /* (8 KB is as far as this target aligns; the kernel maps whole 16 KB pages around both) */
 static struct loader_block block_shared __attribute__((aligned(0x2000)));
@@ -5182,13 +5218,329 @@ psci_call(uint64_t function, uint64_t a1, uint64_t a2, uint64_t a3)
 
 		__asm__ volatile ("hvc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3)
                         : : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17");
-		status = (int64_t)x0;
+		status = (int64_t)(int32_t)(uint32_t)x0;
 	} else {
 		smc_x3 = a3;
-		status = (int64_t)smc_call(function, a1, a2, NULL, NULL);
+		status = (int64_t)(int32_t)(uint32_t)smc_call(function, a1, a2, NULL, NULL);
 		smc_x3 = 0;
 	}
 	return status;
+}
+
+/* ---- v24 H1: Core 0 PSCI retention sleep + GICv3 SGI 2 + CNTV 5s timer + pre-boot OSI ---- */
+static uint32_t core0_idle_requested;
+static uint64_t core0_gicr_pa;
+static int      core0_psci_feat_ok;
+static int      loader_psci_osi_state;   /* 0=PC/untried, 1=OSI active, -1=denied/unsupported */
+static int64_t  loader_psci_osi_rc = -1;
+
+/* H1_CORE0_IDLE_PURE_START */
+struct core0_idle_sm {
+	uint32_t mode;            /* 0=WFE, 1=C4, 2=C4+OSI CL5 */
+	uint32_t osi_active;      /* 1 if PSCI_SET_SUSPEND_MODE(1) succeeded pre-boot */
+	uint32_t fallback;        /* 1 if tripped self-protection -> permanently legacy WFE */
+	uint32_t cl5_disabled;    /* 1 if CL5 returned hard error (!= -3) */
+	uint64_t stray_win_t0;    /* start tick of 1-second stray IRQ sliding window */
+	uint32_t stray_in_win;    /* unexpected non-SGI2/non-PPI27 count in current window */
+	uint64_t c4_ok, cl5_ok, sgi_wakes, tmr_wakes, psci_errs, stray_irqs;
+	int64_t  last_err;
+};
+
+static inline uint64_t
+core0_next_wake_tick_pure(uint64_t now, uint64_t last_pet, uint64_t freq, int wdt_on)
+{
+	uint64_t five_s;
+	uint64_t margin;
+	uint64_t target;
+
+	if (freq == 0ULL) {
+		freq = 19200000ULL;
+	}
+	five_s = 5ULL * freq;
+	margin = freq / 100ULL;          /* +10 ms past 5 s so seconds_since(last_pet) >= 5 on first wake */
+	if (wdt_on) {
+		target = last_pet + five_s + margin;
+		if (target <= now + (freq / 1000ULL)) {
+			return 0ULL;         /* WDT pet already due (<1 ms): skip sleep and pet immediately */
+		}
+		if (target - now > five_s + margin) {
+			target = now + five_s + margin;
+		}
+		return target;
+	}
+	return now + five_s + margin;
+}
+
+static inline uint32_t
+core0_select_psci_state_pure(const struct core0_idle_sm *sm, uint32_t cluster0_xnu_idle, uint64_t budget_ticks,
+    uint64_t freq)
+{
+	uint64_t min_cl5_ticks = (freq ? freq : 19200000ULL) / 100ULL; /* 10 ms (> 9.144 ms DTS CL5 residency) */
+
+	if (sm->mode >= 2u && sm->osi_active != 0u && sm->cl5_disabled == 0u &&
+	    cluster0_xnu_idle != 0u && budget_ticks >= min_cl5_ticks) {
+		return 0x01000054u;      /* PSCI_STATE_CLUS_RET_PLL (Cluster 0 CL5) */
+	}
+	return 0x00000004u;              /* PSCI_STATE_CORE_RET (Core 0 C4) */
+}
+
+/*
+ * Process PSCI_CPU_SUSPEND outcome on Core 0.
+ * Returns: 0 = sleep succeeded (or CL5 -3 handled by retry C4), 1 = retry immediately with C4,
+ *         -1 = fatal C4 error -> caller MUST disarm GIC/CNTV and fall back to legacy WFE.
+ */
+static inline int
+core0_handle_psci_rc_pure(struct core0_idle_sm *sm, uint32_t req_state, int64_t rc)
+{
+	if (rc == 0) {
+		if (req_state == 0x01000054u) {
+			sm->cl5_ok++;
+		} else {
+			sm->c4_ok++;
+		}
+		return 0;
+	}
+	if (req_state == 0x01000054u) {
+		if (rc == -3) {
+			/* DEN0022D §5.4.2.2: benign OSI race with another cluster core waking -> single-shot C4 retry. */
+			return 1;
+		}
+		/* Hard error (-1 NOT_SUPPORTED / -2 INVALID_PARAMETERS): disable Core 0 CL5, keep C4 alive. */
+		sm->cl5_disabled = 1u;
+		sm->psci_errs++;
+		sm->last_err = rc;
+		return 1;
+	}
+	sm->psci_errs++;
+	sm->last_err = rc;
+	sm->fallback = 1u;
+	return -1;
+}
+
+/*
+ * Account one acknowledged GICv3 INTID after PSCI_CPU_SUSPEND returns.
+ * Returns 1 if stray IRQ storm (> 32/s) tripped fallback, else 0.
+ */
+static inline int
+core0_account_irq_pure(struct core0_idle_sm *sm, uint32_t intid, uint64_t now, uint64_t freq)
+{
+	if (intid == 2u) {
+		sm->sgi_wakes++;
+		return 0;
+	}
+	if (intid == 27u) {
+		sm->tmr_wakes++;
+		return 0;
+	}
+	sm->stray_irqs++;
+	if (freq == 0ULL) {
+		freq = 19200000ULL;
+	}
+	if (sm->stray_win_t0 == 0ULL || now - sm->stray_win_t0 >= freq) {
+		sm->stray_win_t0 = now;
+		sm->stray_in_win = 1u;
+	} else {
+		sm->stray_in_win++;
+	}
+	if (sm->stray_in_win > 32u) {
+		sm->fallback = 1u;
+		return 1;
+	}
+	return 0;
+}
+/* H1_CORE0_IDLE_PURE_END */
+
+static inline void
+core0_sync_telemetry(const struct core0_idle_sm *sm, uint32_t psci_state)
+{
+	block_shared.loader_native.core0_idle_mode = sm->mode;
+	block_shared.loader_native.core0_psci_state = psci_state;
+	block_shared.loader_native.core0_fallback = sm->fallback;
+	block_shared.loader_native.core0_c4_ok = sm->c4_ok;
+	block_shared.loader_native.core0_cl5_ok = sm->cl5_ok;
+	block_shared.loader_native.core0_sgi_wakes = sm->sgi_wakes;
+	block_shared.loader_native.core0_tmr_wakes = sm->tmr_wakes;
+	block_shared.loader_native.core0_psci_errs = sm->psci_errs;
+	block_shared.loader_native.core0_stray_irqs = sm->stray_irqs;
+	block_shared.loader_native.core0_last_err = sm->last_err;
+	clean_dcache((uint64_t)(uintptr_t)&block_shared.loader_native,
+	    (uint64_t)(uintptr_t)&block_shared.loader_native + sizeof(block_shared.loader_native));
+	__asm__ volatile ("dsb sy" ::: "memory");
+}
+
+static uint64_t
+core0_find_gicr_pa(uint64_t this_mpidr)
+{
+	uint64_t base = PLAT->gic_redist;
+	uint64_t size = PLAT->gic_redist_size ? PLAT->gic_redist_size : 0x100000ULL;
+	uint64_t stride = PLAT->gic_redist_stride;
+	uint32_t want_aff = (uint32_t)(((this_mpidr >> 32) & 0xffu) << 24 | (this_mpidr & 0xffffffu));
+
+	if (base == 0 || !nx_ensure_mmio_mapped(base, size)) {
+		return 0;
+	}
+	for (uint64_t frame = base; frame + 0x20000ULL <= base + size;) {
+		uint64_t typer = *(volatile uint64_t *)(uintptr_t)(frame + 0x0008ULL);
+
+		if ((uint32_t)(typer >> 32) == want_aff) {
+			return frame;
+		}
+		if (typer & (1ULL << 4)) {
+			break;
+		}
+		frame += stride ? stride : ((typer & (1ULL << 1)) ? 0x40000ULL : 0x20000ULL);
+	}
+	return 0;
+}
+
+static void
+core0_idle_prepare(uint64_t this_mpidr, uint64_t kernel_mpidr)
+{
+	int64_t feat;
+
+	core0_gicr_pa = 0;
+	core0_psci_feat_ok = 0;
+	if (!plat_is_sm8750(PLAT) || kernel_mpidr == this_mpidr || core0_idle_requested == 0u) {
+		return;
+	}
+	feat = psci_call(PSCI_FEATURES, PSCI_CPU_SUSPEND, 0, 0);
+	if (feat < 0) {
+		print("core0_idle: PSCI_CPU_SUSPEND unsupported (%d), falling back to WFE\n", (uint64_t)feat);
+		return;
+	}
+	core0_gicr_pa = core0_find_gicr_pa(this_mpidr);
+	if (core0_gicr_pa == 0) {
+		print("core0_idle: failed to map/find GICR0 for MPIDR %x, falling back to WFE\n", this_mpidr);
+		return;
+	}
+	core0_psci_feat_ok = 1;
+	/*
+	 * Pre-boot OSI mode activation (core0_idle=2): right now physical Core 0 is the ONLY online CPU
+	 * in the SoC (all secondary cores 1..7 are PSCI_AFFINITY_OFF == 1), satisfying ARM DEN0022D §5.19.
+	 */
+	if (core0_idle_requested >= 2u && (feat & 1) != 0) {
+		if (loader_psci_osi_state == 0) {
+			int64_t sfeat = psci_call(PSCI_FEATURES, PSCI_SET_SUSPEND_MODE, 0, 0);
+
+			if (sfeat >= 0) {
+				loader_psci_osi_rc = psci_call(PSCI_SET_SUSPEND_MODE, 1, 0, 0);
+				loader_psci_osi_state = (loader_psci_osi_rc == 0) ? 1 : -1;
+			} else {
+				loader_psci_osi_rc = sfeat;
+				loader_psci_osi_state = -1;
+			}
+		}
+	} else if (core0_idle_requested < 2u && loader_psci_osi_state == 1) {
+		/* Resident loader switching back from mode 2 -> mode 0/1 between runs: restore PC mode cleanly. */
+		if (psci_call(PSCI_SET_SUSPEND_MODE, 0, 0, 0) == 0) {
+			loader_psci_osi_state = 0;
+			loader_psci_osi_rc = 0;
+		}
+	}
+	print("core0_idle: req=%d feat=%x gicr0=%x osi_state=%x osi_rc=%x\n",
+	    (uint64_t)core0_idle_requested, (uint64_t)feat, core0_gicr_pa,
+	    (uint64_t)(int64_t)loader_psci_osi_state, (uint64_t)loader_psci_osi_rc);
+}
+
+struct core0_gic_saved {
+	int armed;
+	uint64_t pmr, bpr1, cntv_ctl, cntv_cval;
+	uint32_t gicr_ien, gicr_ig, gicr_igm;
+	uint8_t  prio_sgi2, prio_ppi27;
+};
+
+static int
+core0_gic_arm(struct core0_gic_saved *sv, uint64_t gicr0)
+{
+	uint64_t sre, sgi_base, t0, lim;
+	uint32_t waker, mask;
+
+	memset(sv, 0, sizeof(*sv));
+	sre = READ_SYSREG(S3_0_C12_C12_5);               /* ICC_SRE_EL1 */
+	if ((sre & 1ULL) == 0ULL || gicr0 == 0ULL) {
+		return 0;
+	}
+	waker = nx_mmio_rd(gicr0 + 0x0014ULL);
+	if (waker & 0x6u) {
+		nx_mmio_wr(gicr0 + 0x0014ULL, waker & ~0x2u);
+		t0 = READ_SYSREG(CNTVCT_EL0);
+		lim = nx_ticks_from_us(10000ULL);
+		while (nx_mmio_rd(gicr0 + 0x0014ULL) & 0x4u) {
+			if (READ_SYSREG(CNTVCT_EL0) - t0 >= lim) {
+				return 0;
+			}
+		}
+	}
+	sgi_base = gicr0 + 0x10000ULL;
+	sv->pmr = READ_SYSREG(S3_0_C4_C6_0);             /* ICC_PMR_EL1 */
+	sv->bpr1 = READ_SYSREG(S3_0_C12_C12_3);          /* ICC_BPR1_EL1 */
+	sv->cntv_ctl = READ_SYSREG(CNTV_CTL_EL0);
+	sv->cntv_cval = READ_SYSREG(CNTV_CVAL_EL0);
+	sv->gicr_ien = nx_mmio_rd(sgi_base + 0x0100ULL); /* GICR_ISENABLER0 */
+	sv->gicr_ig = nx_mmio_rd(sgi_base + 0x0080ULL);  /* GICR_IGROUPR0 */
+	sv->gicr_igm = nx_mmio_rd(sgi_base + 0x0d00ULL); /* GICR_IGRPMODR0 */
+	sv->prio_sgi2 = *(volatile uint8_t *)(uintptr_t)(sgi_base + 0x0400ULL + CORE0_GIC_SGI_WAKE);
+	sv->prio_ppi27 = *(volatile uint8_t *)(uintptr_t)(sgi_base + 0x0400ULL + CORE0_GIC_PPI_VTIMER);
+
+	/* Mask CNTV so stale UEFI tick cannot fire; clear all Core 0 private SGI/PPI enable/pending/active. */
+	__asm__ volatile ("msr cntv_ctl_el0, %0\nisb" : : "r" (2ULL));
+	nx_mmio_wr(sgi_base + 0x0180ULL, 0xffffffffu);   /* GICR_ICENABLER0 */
+	nx_mmio_wr(sgi_base + 0x0280ULL, 0xffffffffu);   /* GICR_ICPENDR0 */
+	nx_mmio_wr(sgi_base + 0x0380ULL, 0xffffffffu);   /* GICR_ICACTIVER0 */
+
+	/* Enable ONLY SGI 2 + PPI 27 at priority 0x20; PMR=0x40 hardware-masks all SPIs (>=0x80). */
+	mask = (1u << CORE0_GIC_SGI_WAKE) | (1u << CORE0_GIC_PPI_VTIMER);
+	nx_mmio_wr(sgi_base + 0x0080ULL, sv->gicr_ig | mask);
+	nx_mmio_wr(sgi_base + 0x0d00ULL, sv->gicr_igm & ~mask);
+	*(volatile uint8_t *)(uintptr_t)(sgi_base + 0x0400ULL + CORE0_GIC_SGI_WAKE) = CORE0_GIC_PRIO_WAKE;
+	*(volatile uint8_t *)(uintptr_t)(sgi_base + 0x0400ULL + CORE0_GIC_PPI_VTIMER) = CORE0_GIC_PRIO_WAKE;
+	__asm__ volatile ("dsb sy" ::: "memory");
+	nx_mmio_wr(sgi_base + 0x0100ULL, mask);
+
+	__asm__ volatile ("msr S3_0_C12_C9_0, %0" : : "r" (0ULL));                     /* ICC_AP1R0_EL1 */
+	__asm__ volatile ("msr S3_0_C12_C12_3, %0" : : "r" (0ULL));                    /* ICC_BPR1_EL1 */
+	__asm__ volatile ("msr S3_0_C4_C6_0, %0" : : "r" ((uint64_t)CORE0_GIC_PMR_MASK)); /* ICC_PMR_EL1 */
+	__asm__ volatile ("msr S3_0_C12_C12_7, %0\nisb" : : "r" (1ULL));               /* ICC_IGRPEN1_EL1 */
+	sv->armed = 1;
+	return 1;
+}
+
+static void
+core0_gic_disarm_to_wfe(const struct core0_gic_saved *sv, uint64_t orig_cntk)
+{
+	__asm__ volatile ("msr cntv_ctl_el0, %0\nisb" : : "r" (2ULL));
+	__asm__ volatile ("msr S3_0_C12_C12_7, %0\nisb" : : "r" (0ULL));               /* ICC_IGRPEN1_EL1 = 0 */
+	if (sv->armed) {
+		__asm__ volatile ("msr S3_0_C4_C6_0, %0\nisb" : : "r" (sv->pmr));
+	}
+	/* Restore 3.41 ms ARMv8 Event Stream so legacy WFE loop works identically. */
+	__asm__ volatile ("msr cntkctl_el1, %0\nisb" : : "r" ((orig_cntk & ~(0xfull << 4)) | (15ull << 4) | (1ull << 2)));
+}
+
+static void
+core0_gic_restore(const struct core0_gic_saved *sv, uint64_t gicr0)
+{
+	uint64_t sgi_base;
+
+	if (!sv->armed || gicr0 == 0ULL) {
+		return;
+	}
+	sgi_base = gicr0 + 0x10000ULL;
+	__asm__ volatile ("msr S3_0_C12_C12_7, %0\nisb" : : "r" (0ULL));
+	__asm__ volatile ("msr cntv_ctl_el0, %0\nisb" : : "r" (2ULL));
+	nx_mmio_wr(sgi_base + 0x0180ULL, 0xffffffffu);
+	nx_mmio_wr(sgi_base + 0x0280ULL, 0xffffffffu);
+	nx_mmio_wr(sgi_base + 0x0380ULL, 0xffffffffu);
+	*(volatile uint8_t *)(uintptr_t)(sgi_base + 0x0400ULL + CORE0_GIC_SGI_WAKE) = sv->prio_sgi2;
+	*(volatile uint8_t *)(uintptr_t)(sgi_base + 0x0400ULL + CORE0_GIC_PPI_VTIMER) = sv->prio_ppi27;
+	nx_mmio_wr(sgi_base + 0x0080ULL, sv->gicr_ig);
+	nx_mmio_wr(sgi_base + 0x0d00ULL, sv->gicr_igm);
+	nx_mmio_wr(sgi_base + 0x0100ULL, sv->gicr_ien);
+	__asm__ volatile ("msr cntv_cval_el0, %0" : : "r" (sv->cntv_cval));
+	__asm__ volatile ("msr cntv_ctl_el0, %0" : : "r" (sv->cntv_ctl));
+	__asm__ volatile ("msr S3_0_C12_C9_0, %0" : : "r" (0ULL));
+	__asm__ volatile ("msr S3_0_C12_C12_3, %0" : : "r" (sv->bpr1));
+	__asm__ volatile ("msr S3_0_C4_C6_0, %0\nisb" : : "r" (sv->pmr));
 }
 
 /*
@@ -5204,8 +5556,20 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
     uint64_t budget)
 {
 	uint64_t daif = 0, group1 = 0, orig_cntk = 0, started, last_pet, last_battery, last_beat_at, last_beat = 0, noted = 0;
+	uint64_t last_ufs_at = 0, freq = READ_SYSREG(CNTFRQ_EL0);
+	struct core0_idle_sm c0sm;
+	struct core0_gic_saved c0gic;
 	int64_t status;
-	int arrived = 0, watching_only = 0;
+	int arrived = 0, watching_only = 0, c0_psci_on = 0;
+
+	if (freq == 0ULL) {
+		freq = 19200000ULL;
+	}
+	memset(&c0sm, 0, sizeof(c0sm));
+	memset(&c0gic, 0, sizeof(c0gic));
+	c0sm.mode = (core0_psci_feat_ok && !usb_is_active()) ? core0_idle_requested : 0u;
+	c0sm.osi_active = (loader_psci_osi_state == 1) ? 1u : 0u;
+	core0_sync_telemetry(&c0sm, 0u);
 
 	running_live = live;
 	running_slide = slide;
@@ -5238,7 +5602,7 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 	/* the last argument arrives in that core's x0 */
 	status = psci_call(PSCI_CPU_ON, mpidr, (uint64_t)(uintptr_t)&other_cpu_entry, (uint64_t)(uintptr_t)&other_cpu_start);
 
-	started = last_pet = last_battery = last_beat_at = READ_SYSREG(CNTVCT_EL0);
+	started = last_pet = last_battery = last_beat_at = last_ufs_at = READ_SYSREG(CNTVCT_EL0);
 	print("core %x: the firmware answers %d to the request to start it\n", mpidr, (uint64_t)status);
 	if (PLAT->log_other_cpu) {
 		flush_log();
@@ -5274,6 +5638,12 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 			orig_cntk = READ_SYSREG(CNTKCTL_EL1);
 			/* Enable ARMv8 Event Stream (EVNTEN=1, EVNTI=15 -> 3.41 ms WFE wakeup on 19.2 MHz timer) */
 			__asm__ volatile ("msr cntkctl_el1, %0\nisb" : : "r" ((orig_cntk & ~(0xfull << 4)) | (15ull << 4) | (1ull << 2)));
+			if (c0sm.mode >= 1u && !usb_is_active() && core0_gic_arm(&c0gic, core0_gicr_pa)) {
+				c0_psci_on = 1;
+			} else if (c0sm.mode >= 1u) {
+				c0sm.fallback = 1u;
+			}
+			core0_sync_telemetry(&c0sm, 0u);
 		}
 		/* both are written by a core with its caches off: look at memory, not at our copy */
 		flush_dcache((uint64_t)(uintptr_t)&other_cpu_done, (uint64_t)(uintptr_t)&other_cpu_done + 8);
@@ -5321,12 +5691,14 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 			static unsigned ufs_hot;
 			if (block_enabled && block_poll()) {
 				ufs_hot = 64;
+				last_ufs_at = READ_SYSREG(CNTVCT_EL0);
 			}
 			usb_poll_command();
 			if (ufs_hot > 0) {
 				for (int k = 0; k < 32; k++) {
 					if (block_enabled && block_poll()) {
 						ufs_hot = 64;
+						last_ufs_at = READ_SYSREG(CNTVCT_EL0);
 					}
 					for (volatile int i = 0; i < 200; i++) {
 					}
@@ -5334,12 +5706,109 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 				if (ufs_hot > 0) {
 					ufs_hot--;
 				}
+			} else if (c0_psci_on && c0sm.fallback == 0u && !usb_is_active()) {
+				uint64_t now = READ_SYSREG(CNTVCT_EL0);
+
+				if (now - last_ufs_at < freq / 100ULL) {
+					/* <10 ms after UFS burst: one fast WFE pass (<50 ns SEV wake) before PSCI sleep. */
+					__asm__ volatile ("wfe" ::: "memory");
+					if (block_enabled && block_poll()) {
+						ufs_hot = 64;
+						last_ufs_at = READ_SYSREG(CNTVCT_EL0);
+					}
+				} else {
+					uint64_t target = core0_next_wake_tick_pure(now, last_pet, freq,
+					    wdt_armed && (budget == 0 || seconds_since(started) < budget + 60));
+
+					if (target != 0ULL) {
+						/* Dekker step 1: publish core0_psci_state=1 to DRAM BEFORE final check. */
+						core0_sync_telemetry(&c0sm, 1u);
+						/* Dekker step 2: re-check return & UFS mailbox after barrier -> 0 lost wakeups. */
+						flush_dcache((uint64_t)(uintptr_t)&other_cpu_done,
+						    (uint64_t)(uintptr_t)&other_cpu_done + 8);
+						if (other_cpu_done) {
+							core0_sync_telemetry(&c0sm, 0u);
+							flush_dcache((uint64_t)(uintptr_t)&loader_ctx[CTX_LOG_PA],
+							    (uint64_t)(uintptr_t)&loader_ctx[CTX_KSP + 1]);
+							break;
+						}
+						if (block_enabled && block_poll()) {
+							ufs_hot = 64;
+							last_ufs_at = READ_SYSREG(CNTVCT_EL0);
+							core0_sync_telemetry(&c0sm, 0u);
+						} else {
+							uint32_t xnu_c0_idle = 0u;
+							uint32_t pstate;
+							int64_t rc;
+							int act;
+
+							if (c0sm.mode >= 2u && c0sm.osi_active != 0u && c0sm.cl5_disabled == 0u) {
+								flush_dcache((uint64_t)(uintptr_t)&block_shared.kernel_native,
+								    (uint64_t)(uintptr_t)&block_shared.kernel_native +
+								    sizeof(block_shared.kernel_native));
+								xnu_c0_idle = block_shared.kernel_native.cluster0_xnu_idle;
+							}
+							pstate = core0_select_psci_state_pure(&c0sm, xnu_c0_idle,
+							    target - now, freq);
+							/* Silence 293 Hz Event Stream while parked in PSCI_CPU_SUSPEND. */
+							__asm__ volatile ("msr cntkctl_el1, %0" : : "r" (orig_cntk & ~(1ULL << 2)));
+							__asm__ volatile ("msr cntv_cval_el0, %0" : : "r" (target));
+							__asm__ volatile ("msr cntv_ctl_el0, %0\nisb" : : "r" (1ULL));
+							rc = psci_call(PSCI_CPU_SUSPEND, pstate, 0, 0);
+							act = core0_handle_psci_rc_pure(&c0sm, pstate, rc);
+							if (act == 1) {
+								/* Transient OSI CL5 -3 (or hard CL5 err): single-shot C4 retry. */
+								rc = psci_call(PSCI_CPU_SUSPEND, PSCI_STATE_CORE_RET, 0, 0);
+								act = core0_handle_psci_rc_pure(&c0sm, PSCI_STATE_CORE_RET, rc);
+							}
+							/* Immediately quiet CNTV and clear core0_psci_state=0. */
+							__asm__ volatile ("msr cntv_ctl_el0, %0\nisb" : : "r" (2ULL));
+							if (act < 0) {
+								c0_psci_on = 0;
+								core0_gic_disarm_to_wfe(&c0gic, orig_cntk);
+							} else {
+								/* Drain pending SGI 2 / PPI 27 via ICC_IAR1_EL1 + EOI (DAIF.I stays 1). */
+								uint64_t wake_now = READ_SYSREG(CNTVCT_EL0);
+								int got_sgi = 0;
+
+								for (int d = 0; d < 8; d++) {
+									uint64_t iar = READ_SYSREG(S3_0_C12_C12_0);
+									uint32_t intid = (uint32_t)(iar & 0xffffffu);
+
+									if (intid >= 1020u) {
+										break;
+									}
+									if (intid == CORE0_GIC_SGI_WAKE) {
+										got_sgi = 1;
+									}
+									__asm__ volatile ("msr S3_0_C12_C12_1, %0\nisb" : : "r" (iar));
+									if (core0_account_irq_pure(&c0sm, intid, wake_now, freq) != 0) {
+										c0_psci_on = 0;
+										core0_gic_disarm_to_wfe(&c0gic, orig_cntk);
+										break;
+									}
+								}
+								if (got_sgi && c0_psci_on) {
+									/* Re-enable Event Stream for fast burst WFE hysteresis. */
+									__asm__ volatile ("msr cntkctl_el1, %0\nisb" : :
+									    "r" ((orig_cntk & ~(0xfull << 4)) | (15ull << 4) | (1ull << 2)));
+								}
+							}
+							core0_sync_telemetry(&c0sm, 0u);
+							if (block_enabled && block_poll()) {
+								ufs_hot = 64;
+								last_ufs_at = READ_SYSREG(CNTVCT_EL0);
+							}
+						}
+					}
+				}
 			} else {
 				/* UFS idle: park core 0 in WFE (woken <50ns by redwood_ufs SEV, or 3.41ms event stream) */
 				for (int k = 0; k < 25; k++) {
 					__asm__ volatile ("wfe" ::: "memory");
 					if (block_enabled && block_poll()) {
 						ufs_hot = 64;
+						last_ufs_at = READ_SYSREG(CNTVCT_EL0);
 						break;
 					}
 					flush_dcache((uint64_t)(uintptr_t)&other_cpu_done, (uint64_t)(uintptr_t)&other_cpu_done + 8);
@@ -5350,7 +5819,9 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 			}
 		} else {
 			if (block_enabled) {
-				block_poll();
+				if (block_poll()) {
+					last_ufs_at = READ_SYSREG(CNTVCT_EL0);
+				}
 			}
 			usb_poll_command();
 			if (block_enabled) {
@@ -5360,7 +5831,9 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 				 * 4 KB ReadBlocks takes (27 us). Same length of pause as below.
 				 */
 				for (int k = 0; k < 64; k++) {
-					block_poll();
+					if (block_poll()) {
+						last_ufs_at = READ_SYSREG(CNTVCT_EL0);
+					}
 					for (volatile int i = 0; i < 300; i++) {
 					}
 				}
@@ -5373,9 +5846,16 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 	running_live = NULL;
 
 	if (watching_only) {
+		core0_sync_telemetry(&c0sm, 0u);
+		core0_gic_restore(&c0gic, core0_gicr_pa);
 		__asm__ volatile ("msr cntkctl_el1, %0\nisb" : : "r" (orig_cntk));
 		__asm__ volatile ("msr S3_0_C12_C12_7, %0\nisb" : : "r" (group1));
 		__asm__ volatile ("msr daif, %0" : : "r" (daif));
+	}
+	if (c0sm.mode >= 1u) {
+		print("core0_idle: mode=%d fb=%d c4=%d cl5=%d sgi=%d tmr=%d err=%d(%x) stray=%d\n",
+		    (uint64_t)c0sm.mode, (uint64_t)c0sm.fallback, c0sm.c4_ok, c0sm.cl5_ok,
+		    c0sm.sgi_wakes, c0sm.tmr_wakes, c0sm.psci_errs, (uint64_t)c0sm.last_err, c0sm.stray_irqs);
 	}
 	/* hakios: report the core-200 PAC probe (written by the stub with its caches off) */
 	flush_dcache((uint64_t)(uintptr_t)&other_cpu_probe_key0, (uint64_t)(uintptr_t)&other_cpu_probe_key0 + 8);
@@ -6299,9 +6779,15 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	block_write_end_lba = 0;
 	nx_unixnu_bio = NULL;
 	dsu_prefer_unixnu = 0;
+	/* v24 H1: default core0_idle=1 (Core 0 PSCI C4 + SGI 2 + CNTV 5s) on SM8750; override via core0_idle=0|1|2. */
+	core0_idle_requested = plat_is_sm8750(PLAT) ? 1u : 0u;
 	for (const char *c = pi.cmdline; *c; c++) {
 		if (starts_with(c, "bootcpu=") && (c == pi.cmdline || c[-1] == ' ') && c[8] >= '0' && c[8] <= '7') {
 			kernel_mpidr = (uint64_t)(c[8] - '0') << PLAT->core_shift;
+		}
+		if (starts_with(c, "core0_idle=") && (c == pi.cmdline || c[-1] == ' ') &&
+		    c[11] >= '0' && c[11] <= '2' && (c[12] == 0 || c[12] == ' ')) {
+			core0_idle_requested = (uint32_t)(c[11] - '0');
 		}
 		more_cores |= (starts_with(c, "cpus=") || starts_with(c, "cpumask=")) && (c == pi.cmdline || c[-1] == ' ');
 		battery_requested |= starts_with(c, "battery=1") && (c == pi.cmdline || c[-1] == ' ') &&
@@ -6336,6 +6822,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	if (checkpoint == CHECKPOINT_SELFTEST) {
 		kernel_mpidr = this_mpidr;
 	}
+	/* v24 H1: map GICR0 + probe PSCI_CPU_SUSPEND + optionally enable OSI mode while Core 0 is the sole online CPU. */
+	core0_idle_prepare(this_mpidr, kernel_mpidr);
 
 	/* where the kernel will show its signs of life, and how long it has said it will run */
 	const struct kernel_live *kernel_live = NULL;
@@ -6530,6 +7018,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	dt_prop_str(&w, "psci-method", plat->psci_hvc ? "hvc" : "smc");
 	/* where the kernel is to start its other cores: the PAC keys first (secondary_cpu_entry) */
 	dt_prop_u64(&w, "hakios,secondary-entry", (uint64_t)(uintptr_t)&secondary_cpu_entry);
+	dt_prop_u32(&w, "hakios,core0-idle", core0_psci_feat_ok ? core0_idle_requested : 0u);
+	dt_prop_u32(&w, "hakios,psci-osi", loader_psci_osi_state == 1 ? 1u : 0u);
+	dt_prop_u32(&w, "hakios,psci-osi-rc", (uint32_t)(int32_t)loader_psci_osi_rc);
 	/* the time now, by the firmware's clock (the kernel has no real-time clock driver) */
 	uint64_t epoch = firmware_epoch();
 	if (epoch != 0) {
@@ -6937,6 +7428,12 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 #define USB_CHUNK    (1024 * 1024)
 
 static usb_device_protocol *USB;
+
+static int
+usb_is_active(void)
+{
+	return USB != NULL;
+}
 static int download_to_ramdisk;     /* set by "oem ramdisk" for the one download that follows */
 static int download_ramdisk_append; /* ... "oem ramdisk append": after what is there (an image over 4 GB, in pieces) */
 static uint8_t *usb_rx_buf, *usb_tx_buf;
