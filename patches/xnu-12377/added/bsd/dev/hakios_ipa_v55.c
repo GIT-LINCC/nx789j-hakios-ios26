@@ -106,7 +106,17 @@ enum ipa_ap_chan_idx {
 #define IPA_LAN_RX_SLOTS                8u
 #define IPA_MODEM_RX_SLOTS              32u
 #define IPA_MODEM_TX_SLOTS              32u
-#define IPA_GSI_IRQ_SPURIOUS_LIMIT      8u
+#define IPA_GSI_IRQ_STORM_LIMIT         32u
+#define IPA_GSI_IRQ_EMPTY_WINDOW_MS     100ULL
+#define IPA_GSI_IRQ_COOLDOWN_MS         10000ULL
+#define IPA_GSI_IRQ_MAX_RECOVERIES      3u
+#define IPA_GSI_IRQ_TYPE_IEOB_BIT       (1u << 3)
+#define IPA_GSI_IRQ_DATA_EV_MASK        ((1u << IPA_CHAN_LAN_RX) | \
+                                         (1u << IPA_CHAN_MODEM_TX) | \
+                                         (1u << IPA_CHAN_MODEM_RX))
+#define IPA_GSI_IRQ_ST_DISARMED         0u
+#define IPA_GSI_IRQ_ST_ARMED            1u
+#define IPA_GSI_IRQ_ST_DISARMING        2u
 #define IPA_PDP1_GAP_ACTIVE_MAX_MS      5000ULL
 #define IPA_PDP1_GAP_WARN_MS            60ULL
 #define IPA_QMI_MAX_BODY                384u
@@ -393,15 +403,20 @@ struct ipa_driver_ctx {
 	uint32_t pdp1_rx_log_cnt;
 	uint64_t pdp1_rx_last_ms;
 
-	/* Lockless GICv3 GSI SPI 432 (INTID 464) arm/disarm & storm-guard state */
+	/* Lockless GICv3 GSI SPI 432 (INTID 464) 3-state arm/disarm & storm-guard state */
 	uint32_t gsi_irq_attached;
-	uint32_t gsi_irq_armed;
+	uint32_t gsi_irq_state;          /* IPA_GSI_IRQ_ST_DISARMED / ARMED / DISARMING */
+	uint32_t gsi_irq_in_isr;         /* >0 while hard-IRQ top-half is executing */
 	uint32_t gsi_irq_fired;
 	uint32_t gsi_irq_storm;
 	uint32_t gsi_irq_hard_cnt;
 	uint32_t gsi_irq_spurious_streak;
 	uint32_t gsi_irq_spurious_cnt;
 	uint32_t gsi_irq_unarmed_streak;
+	uint32_t gsi_irq_unarmed_cnt;
+	uint32_t gsi_irq_recover_cnt;
+	uint64_t gsi_irq_empty_last_ms;
+	uint64_t gsi_irq_storm_ts_ms;
 	bool     gsi_irq_storm_logged;
 
 	/* Dedicated scratch buffers: tx_scratch for ifnet_output, ctrl_tx_scratch for QMAP ctrl ACK */
@@ -1587,8 +1602,8 @@ gsi_alloc_channel(enum ipa_ap_chan_idx idx)
 	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_EV_CNTXT_2(c->ev_id), c->ev_ring.iova);
 	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_EV_CNTXT_3(c->ev_id), 0u);
 	/* Never write EV_CNTXT_4 (HW read-only cursor register on GSI v5.5; writing 0 corrupts RP/WP) */
-	/* Moderation: 1 ms (32 ticks @ 32 kHz) for data rings, modc=1 so single packets complete immediately */
-	uint32_t modt = (idx == IPA_CHAN_CMD_TX) ? 0u : 32u;
+	/* Moderation: modt=0 with modc=1 avoids delayed 1 ms tail IEOB firing on already-drained rings */
+	uint32_t modt = 0u;
 	uint32_t modc = 1u;
 	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_EV_CNTXT_8(c->ev_id), modt | (modc << 16));
 	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_EV_CNTXT_9(c->ev_id), 0u);
@@ -1637,9 +1652,16 @@ gsi_alloc_channel(enum ipa_ap_chan_idx idx)
 	uint32_t scr3 = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CH_SCRATCH_3(c->ch_id));
 	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CH_SCRATCH_3(c->ch_id), scr3 & 0xFFFFu);
 
-	/* Enable IEOB interrupt for this event ring */
+	/*
+	 * Enable IEOB IRQ ONLY on data/exception event rings (ev=1..3: LAN_RX, MODEM_TX, MODEM_RX).
+	 * AP_COMMAND_TX (ev=0) is synchronously polled inside ipa_submit_imm_cmd() and stays masked.
+	 */
 	uint32_t ieob_msk = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_SRC_IEOB_IRQ_MSK);
-	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_SRC_IEOB_IRQ_MSK, ieob_msk | (1u << c->ev_id));
+	if (idx != IPA_CHAN_CMD_TX) {
+		ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_SRC_IEOB_IRQ_MSK, ieob_msk | (1u << c->ev_id));
+	} else {
+		ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_SRC_IEOB_IRQ_MSK, ieob_msk & ~(1u << c->ev_id));
+	}
 
 	c->allocated = true;
 	return 0;
@@ -4191,27 +4213,40 @@ ipa_has_pending_events_rx_locked(void)
 
 /*
  * Hard-IRQ top-half for level-triggered GICv3 GSI SPI 432 (INTID 464).
- * Strictly lockless, zero sleep, zero IPA/GSI MMIO access: masks SPI 464 immediately
- * so the CPU exits IRQ context cleanly and wakes mpss_m1_run() to drain GSI events.
+ * Strictly lockless, zero sleep, zero IPA/GSI MMIO access: 3-state
+ * ARMED -> DISARMING -> DISARMED protocol absorbs benign cross-CPU races with
+ * hakios_ipa_gsi_irq_disarm() without incurring false unarmed/spurious strikes.
  */
 static void
 ipa_gsi_spi_handler(void *hctx, uint32_t intid)
 {
 	(void)hctx;
+	__atomic_fetch_add(&g_ipa.gsi_irq_in_isr, 1u, __ATOMIC_ACQ_REL);
+	uint32_t expected = IPA_GSI_IRQ_ST_ARMED;
+	bool was_armed = __atomic_compare_exchange_n(&g_ipa.gsi_irq_state, &expected,
+	    IPA_GSI_IRQ_ST_DISARMED, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
 	if (g_ipa.ops.gsi_irq_mask != NULL) {
 		g_ipa.ops.gsi_irq_mask(g_ipa.ops_ctx, intid);
 	}
 	__atomic_fetch_add(&g_ipa.gsi_irq_hard_cnt, 1u, __ATOMIC_RELAXED);
-	if (__atomic_exchange_n(&g_ipa.gsi_irq_armed, 0u, __ATOMIC_ACQ_REL) != 0u) {
+	if (was_armed) {
 		__atomic_store_n(&g_ipa.gsi_irq_unarmed_streak, 0u, __ATOMIC_RELAXED);
 		__atomic_store_n(&g_ipa.gsi_irq_fired, 1u, __ATOMIC_RELEASE);
+		__atomic_fetch_sub(&g_ipa.gsi_irq_in_isr, 1u, __ATOMIC_RELEASE);
 		ipa_notify_rx_irq_wake_unlocked();
-	} else {
-		__atomic_fetch_add(&g_ipa.gsi_irq_spurious_cnt, 1u, __ATOMIC_RELAXED);
-		uint32_t s = __atomic_add_fetch(&g_ipa.gsi_irq_unarmed_streak, 1u, __ATOMIC_RELAXED);
-		if (s >= IPA_GSI_IRQ_SPURIOUS_LIMIT) {
-			__atomic_store_n(&g_ipa.gsi_irq_storm, 1u, __ATOMIC_RELEASE);
-		}
+		return;
+	}
+	__atomic_fetch_sub(&g_ipa.gsi_irq_in_isr, 1u, __ATOMIC_RELEASE);
+	if (expected == IPA_GSI_IRQ_ST_DISARMING) {
+		/* Benign cross-CPU in-flight IRQ racing with hakios_ipa_gsi_irq_disarm() */
+		__atomic_store_n(&g_ipa.gsi_irq_unarmed_streak, 0u, __ATOMIC_RELAXED);
+		return;
+	}
+	/* Unexpected hard IRQ while strictly DISARMED */
+	__atomic_fetch_add(&g_ipa.gsi_irq_unarmed_cnt, 1u, __ATOMIC_RELAXED);
+	uint32_t s = __atomic_add_fetch(&g_ipa.gsi_irq_unarmed_streak, 1u, __ATOMIC_RELAXED);
+	if (s >= IPA_GSI_IRQ_STORM_LIMIT) {
+		__atomic_store_n(&g_ipa.gsi_irq_storm, 1u, __ATOMIC_RELEASE);
 	}
 }
 
@@ -4225,7 +4260,7 @@ ipa_gsi_irq_attach_internal(void)
 	    g_ipa.ops.gsi_irq_mask == NULL || g_ipa.ops.gsi_irq_unmask == NULL) {
 		return ENOTSUP;
 	}
-	__atomic_store_n(&g_ipa.gsi_irq_armed, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_ipa.gsi_irq_state, IPA_GSI_IRQ_ST_DISARMING, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_ipa.gsi_irq_fired, 0u, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_ipa.gsi_irq_storm, 0u, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_ipa.gsi_irq_spurious_streak, 0u, __ATOMIC_RELEASE);
@@ -4236,7 +4271,10 @@ ipa_gsi_irq_attach_internal(void)
 	    ipa_gsi_spi_handler, NULL);
 	if (rc == 0) {
 		g_ipa.ops.gsi_irq_mask(g_ipa.ops_ctx, HAKIOS_GSI_IRQ_INTID);
+		__atomic_store_n(&g_ipa.gsi_irq_state, IPA_GSI_IRQ_ST_DISARMED, __ATOMIC_RELEASE);
 		__atomic_store_n(&g_ipa.gsi_irq_attached, 1u, __ATOMIC_RELEASE);
+	} else {
+		__atomic_store_n(&g_ipa.gsi_irq_state, IPA_GSI_IRQ_ST_DISARMED, __ATOMIC_RELEASE);
 	}
 	return rc;
 }
@@ -4244,7 +4282,7 @@ ipa_gsi_irq_attach_internal(void)
 static void
 ipa_gsi_irq_detach_internal(void)
 {
-	__atomic_store_n(&g_ipa.gsi_irq_armed, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_ipa.gsi_irq_state, IPA_GSI_IRQ_ST_DISARMING, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_ipa.gsi_irq_fired, 0u, __ATOMIC_RELEASE);
 	if (__atomic_exchange_n(&g_ipa.gsi_irq_attached, 0u, __ATOMIC_ACQ_REL) != 0u) {
 		if (g_ipa.ops.gsi_irq_mask != NULL) {
@@ -4254,6 +4292,7 @@ ipa_gsi_irq_detach_internal(void)
 			g_ipa.ops.gsi_irq_detach(g_ipa.ops_ctx, HAKIOS_GSI_IRQ_INTID);
 		}
 	}
+	__atomic_store_n(&g_ipa.gsi_irq_state, IPA_GSI_IRQ_ST_DISARMED, __ATOMIC_RELEASE);
 }
 
 static bool
@@ -4467,6 +4506,7 @@ hakios_ipa_hw_start(void)
 	stage = "1_global";
 	ipa_configure_global_regs();
 	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CNTXT_TYPE_IRQ_MSK, 0u);
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_SRC_IEOB_IRQ_MSK, 0u);
 	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_SRC_CH_IRQ_CLR, 0xFFFFFFFFu);
 	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_SRC_EV_IRQ_CLR, 0xFFFFFFFFu);
 	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_SRC_IEOB_IRQ_CLR, 0xFFFFFFFFu);
@@ -4475,13 +4515,21 @@ hakios_ipa_hw_start(void)
 	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_ERROR_LOG, 0u);
 	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_ERROR_LOG_CLR, 0xFFFFFFFFu);
 	/* Attach level-triggered GICv3 GSI SPI 432 (INTID 464) masked while GSI IRQ line is quiet */
+	__atomic_store_n(&g_ipa.gsi_irq_recover_cnt, 0u, __ATOMIC_RELEASE);
+	g_ipa.gsi_irq_empty_last_ms = 0ULL;
+	g_ipa.gsi_irq_storm_ts_ms = 0ULL;
 	int irq_rc = ipa_gsi_irq_attach_internal();
 	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CNTXT_INTSET, 1u);
 	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_GLOB_IRQ_EN, (1u << 0) | (1u << 1));
 	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_GSI_IRQ_EN, 0x0Eu);
 	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_SRC_CH_IRQ_MSK, 0xFFFFFFFFu);
 	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_SRC_EV_IRQ_MSK, 0xFFFFFFFFu);
-	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CNTXT_TYPE_IRQ_MSK, 0x4Fu);
+	/*
+	 * Propagate ONLY IEOB (bit 3) to GICv3 GSI SPI 432 (INTID 464).
+	 * CH/EV/GLOB/GEN status registers remain enabled for synchronous command waiters
+	 * and hakios_ipa_poll() error polling without asserting SPI 464 on non-data events.
+	 */
+	ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CNTXT_TYPE_IRQ_MSK, IPA_GSI_IRQ_TYPE_IEOB_BIT);
 	(void)snprintf(pbuf, sizeof(pbuf),
 	    "hw_start phase 1 global/irq OK (gsi_irq intid=%u attached=%u rc=%d)",
 	    HAKIOS_GSI_IRQ_INTID,
@@ -4763,7 +4811,8 @@ hakios_ipa_gsi_irq_arm(void)
 		ipa_rx_unlock();
 		return false;
 	}
-	if (ipa_has_pending_events_rx_locked()) {
+	if (__atomic_load_n(&g_ipa.gsi_irq_in_isr, __ATOMIC_ACQUIRE) != 0u ||
+	    ipa_has_pending_events_rx_locked()) {
 		ipa_rx_unlock();
 		return false;
 	}
@@ -4771,22 +4820,17 @@ hakios_ipa_gsi_irq_arm(void)
 	if (ieob != 0u) {
 		ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_SRC_IEOB_IRQ_CLR, ieob);
 	}
-	uint32_t ch_st = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_SRC_CH_IRQ);
-	if (ch_st != 0u) {
-		ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_SRC_CH_IRQ_CLR, ch_st);
-	}
-	uint32_t ev_st = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_SRC_EV_IRQ);
-	if (ev_st != 0u) {
-		ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_SRC_EV_IRQ_CLR, ev_st);
-	}
-	/* Re-check both ring write cursors & CNTXT_TYPE_IRQ after clearing stale bits */
-	uint32_t type = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CNTXT_TYPE_IRQ) & 0x4Fu;
-	if (type != 0u || ipa_has_pending_events_rx_locked()) {
+	/* Re-check IEOB status (acts as MMIO write barrier) & ring write cursors before unmask */
+	uint32_t ieob_rem = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_SRC_IEOB_IRQ) &
+	    IPA_GSI_IRQ_DATA_EV_MASK;
+	uint32_t type = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CNTXT_TYPE_IRQ) &
+	    IPA_GSI_IRQ_TYPE_IEOB_BIT;
+	if (ieob_rem != 0u || type != 0u || ipa_has_pending_events_rx_locked()) {
 		ipa_rx_unlock();
 		return false;
 	}
 	__atomic_store_n(&g_ipa.gsi_irq_fired, 0u, __ATOMIC_RELEASE);
-	__atomic_store_n(&g_ipa.gsi_irq_armed, 1u, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_ipa.gsi_irq_state, IPA_GSI_IRQ_ST_ARMED, __ATOMIC_RELEASE);
 	g_ipa.ops.gsi_irq_unmask(g_ipa.ops_ctx, HAKIOS_GSI_IRQ_INTID);
 	ipa_rx_unlock();
 	return true;
@@ -4795,10 +4839,20 @@ hakios_ipa_gsi_irq_arm(void)
 bool
 hakios_ipa_gsi_irq_disarm(void)
 {
-	__atomic_store_n(&g_ipa.gsi_irq_armed, 0u, __ATOMIC_RELEASE);
+	/*
+	 * Transition ARMED -> DISARMING BEFORE gsi_irq_mask() so any in-flight SPI 464
+	 * racing on another CPU while GICD_ICENABLER + RWP completes sees DISARMING
+	 * instead of DISARMED, then transition DISARMING -> DISARMED strictly AFTER mask.
+	 */
+	uint32_t exp = IPA_GSI_IRQ_ST_ARMED;
+	bool entered_disarming = __atomic_compare_exchange_n(&g_ipa.gsi_irq_state,
+	    &exp, IPA_GSI_IRQ_ST_DISARMING, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
 	if (g_ipa.ops.gsi_irq_mask != NULL &&
 	    __atomic_load_n(&g_ipa.gsi_irq_attached, __ATOMIC_ACQUIRE) != 0u) {
 		g_ipa.ops.gsi_irq_mask(g_ipa.ops_ctx, HAKIOS_GSI_IRQ_INTID);
+	}
+	if (entered_disarming) {
+		__atomic_store_n(&g_ipa.gsi_irq_state, IPA_GSI_IRQ_ST_DISARMED, __ATOMIC_RELEASE);
 	}
 	return __atomic_exchange_n(&g_ipa.gsi_irq_fired, 0u, __ATOMIC_ACQ_REL) != 0u;
 }
@@ -4809,27 +4863,83 @@ hakios_ipa_gsi_irq_note_poll(bool irq_fired, uint32_t drained_events)
 	if (!g_ipa.initialized) {
 		return;
 	}
+	uint64_t now = ipa_now_ms();
 	if (irq_fired) {
 		if (drained_events > 0u) {
 			__atomic_store_n(&g_ipa.gsi_irq_spurious_streak, 0u, __ATOMIC_RELAXED);
+			g_ipa.gsi_irq_empty_last_ms = 0ULL;
 		} else {
 			__atomic_fetch_add(&g_ipa.gsi_irq_spurious_cnt, 1u, __ATOMIC_RELAXED);
-			uint32_t streak = __atomic_add_fetch(&g_ipa.gsi_irq_spurious_streak, 1u, __ATOMIC_RELAXED);
-			if (streak >= IPA_GSI_IRQ_SPURIOUS_LIMIT) {
+			uint32_t streak;
+			if (g_ipa.gsi_irq_empty_last_ms != 0ULL &&
+			    now >= g_ipa.gsi_irq_empty_last_ms &&
+			    (now - g_ipa.gsi_irq_empty_last_ms) <= IPA_GSI_IRQ_EMPTY_WINDOW_MS) {
+				streak = __atomic_add_fetch(&g_ipa.gsi_irq_spurious_streak, 1u, __ATOMIC_RELAXED);
+			} else {
+				streak = 1u;
+				__atomic_store_n(&g_ipa.gsi_irq_spurious_streak, 1u, __ATOMIC_RELAXED);
+			}
+			g_ipa.gsi_irq_empty_last_ms = now;
+			if (streak >= IPA_GSI_IRQ_STORM_LIMIT) {
 				__atomic_store_n(&g_ipa.gsi_irq_storm, 1u, __ATOMIC_RELEASE);
 			}
 		}
 	}
-	if (__atomic_load_n(&g_ipa.gsi_irq_storm, __ATOMIC_ACQUIRE) != 0u && !g_ipa.gsi_irq_storm_logged) {
-		ipa_gsi_irq_detach_internal();
-		g_ipa.gsi_irq_storm_logged = true;
-		char sbuf[128];
-		(void)snprintf(sbuf, sizeof(sbuf),
-		    "gsi_irq storm guard triggered (intid=%u hard=%u spur=%u) -> polling fallback",
-		    HAKIOS_GSI_IRQ_INTID,
-		    __atomic_load_n(&g_ipa.gsi_irq_hard_cnt, __ATOMIC_RELAXED),
-		    __atomic_load_n(&g_ipa.gsi_irq_spurious_cnt, __ATOMIC_RELAXED));
-		ipa_log(sbuf);
+	if (__atomic_load_n(&g_ipa.gsi_irq_storm, __ATOMIC_ACQUIRE) != 0u) {
+		if (!g_ipa.gsi_irq_storm_logged) {
+			ipa_gsi_irq_detach_internal();
+			g_ipa.gsi_irq_storm_ts_ms = now;
+			g_ipa.gsi_irq_storm_logged = true;
+			uint32_t rec = __atomic_load_n(&g_ipa.gsi_irq_recover_cnt, __ATOMIC_RELAXED);
+			char sbuf[160];
+			(void)snprintf(sbuf, sizeof(sbuf),
+			    "gsi_irq storm guard triggered (intid=%u hard=%u spur=%u unarm=%u rec=%u/%u) -> %s",
+			    HAKIOS_GSI_IRQ_INTID,
+			    __atomic_load_n(&g_ipa.gsi_irq_hard_cnt, __ATOMIC_RELAXED),
+			    __atomic_load_n(&g_ipa.gsi_irq_spurious_cnt, __ATOMIC_RELAXED),
+			    __atomic_load_n(&g_ipa.gsi_irq_unarmed_cnt, __ATOMIC_RELAXED),
+			    rec, IPA_GSI_IRQ_MAX_RECOVERIES,
+			    (rec < IPA_GSI_IRQ_MAX_RECOVERIES) ? "10s polling cooldown" : "permanent polling fallback");
+			ipa_log(sbuf);
+		} else if (__atomic_load_n(&g_ipa.gsi_irq_recover_cnt, __ATOMIC_RELAXED) < IPA_GSI_IRQ_MAX_RECOVERIES &&
+		    now >= g_ipa.gsi_irq_storm_ts_ms &&
+		    (now - g_ipa.gsi_irq_storm_ts_ms) >= IPA_GSI_IRQ_COOLDOWN_MS &&
+		    !g_ipa.tx_quiescing && g_ipa.wan_chans_up &&
+		    g_ipa.state == HAKIOS_IPA_STATE_DATA_READY) {
+			bool recovered = false;
+			int rrc = 0;
+			uint32_t rec_num = 0u;
+			ipa_rx_lock();
+			if (!g_ipa.tx_quiescing && g_ipa.wan_chans_up &&
+			    g_ipa.state == HAKIOS_IPA_STATE_DATA_READY &&
+			    __atomic_load_n(&g_ipa.gsi_irq_storm, __ATOMIC_ACQUIRE) != 0u &&
+			    __atomic_load_n(&g_ipa.gsi_irq_recover_cnt, __ATOMIC_RELAXED) < IPA_GSI_IRQ_MAX_RECOVERIES) {
+				ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CNTXT_TYPE_IRQ_MSK, 0u);
+				ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_SRC_IEOB_IRQ_CLR, 0xFFFFFFFFu);
+				rrc = ipa_gsi_irq_attach_internal();
+				ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CNTXT_TYPE_IRQ_MSK,
+				    IPA_GSI_IRQ_TYPE_IEOB_BIT);
+				rec_num = __atomic_add_fetch(&g_ipa.gsi_irq_recover_cnt, 1u, __ATOMIC_RELAXED);
+				if (rrc == 0) {
+					g_ipa.gsi_irq_empty_last_ms = 0ULL;
+					g_ipa.gsi_irq_storm_ts_ms = 0ULL;
+					recovered = true;
+				} else {
+					__atomic_store_n(&g_ipa.gsi_irq_storm, 1u, __ATOMIC_RELEASE);
+					g_ipa.gsi_irq_storm_logged = true;
+					g_ipa.gsi_irq_storm_ts_ms = now;
+				}
+			}
+			ipa_rx_unlock();
+			if (rec_num > 0u) {
+				char rbuf[160];
+				(void)snprintf(rbuf, sizeof(rbuf),
+				    "gsi_irq cooldown recovery #%u/%u (intid=%u ok=%u rc=%d)",
+				    rec_num, IPA_GSI_IRQ_MAX_RECOVERIES,
+				    HAKIOS_GSI_IRQ_INTID, recovered ? 1u : 0u, rrc);
+				ipa_log(rbuf);
+			}
+		}
 	}
 }
 
@@ -4857,13 +4967,15 @@ hakios_ipa_handle_gsi_irq(void)
 		}
 		ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_GLOB_IRQ_CLR, glob);
 	}
-	if ((type & (1u << 3)) != 0u) {
+	if ((type & IPA_GSI_IRQ_TYPE_IEOB_BIT) != 0u) {
 		uint32_t ieob = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_SRC_IEOB_IRQ);
-		ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_SRC_IEOB_IRQ_CLR, ieob);
 		for (uint32_t i = 0; i < IPA_CHAN_AP_COUNT; i++) {
 			if ((ieob & (1u << i)) != 0u) {
 				(void)ipa_drain_channel_events_rx_locked((enum ipa_ap_chan_idx)i, &rx_batch);
 			}
+		}
+		if (ieob != 0u) {
+			ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_SRC_IEOB_IRQ_CLR, ieob);
 		}
 	}
 	if ((type & (1u << 6)) != 0u) {
@@ -4926,14 +5038,18 @@ hakios_ipa_poll(void)
 		return 0u;
 	}
 	uint32_t total = 0u;
-	uint32_t ieob = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_SRC_IEOB_IRQ);
-	if (ieob != 0u) {
-		ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_SRC_IEOB_IRQ_CLR, ieob);
-	}
+	/*
+	 * Drain-then-clear order (matching Linux NAPI): consume all pending event rings and push
+	 * EV_DOORBELL BEFORE clearing SRC_IEOB_IRQ_CLR so no residual IEOB remains latched.
+	 */
 	for (uint32_t i = 0; i < IPA_CHAN_AP_COUNT; i++) {
 		if (g_ipa.chans[i].started) {
 			total += ipa_drain_channel_events_rx_locked((enum ipa_ap_chan_idx)i, &rx_batch);
 		}
+	}
+	uint32_t ieob = ipa_rd32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_SRC_IEOB_IRQ);
+	if (ieob != 0u) {
+		ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_SRC_IEOB_IRQ_CLR, ieob);
 	}
 	bool uc_just_ready = false;
 	uint32_t uc_word = 0u;
@@ -5411,7 +5527,30 @@ hakios_ipa_quiesce(bool full_shutdown)
 	__atomic_store_n(&g_ipa.pdp1_rx_last_ms, 0ULL, __ATOMIC_RELAXED);
 
 	if (!full_shutdown) {
+		/*
+		 * SSR resets per-MPSS-session GSI IRQ recovery budget and re-attaches SPI 464
+		 * if a prior session fell back to polling, so the new session starts clean.
+		 */
+		__atomic_store_n(&g_ipa.gsi_irq_recover_cnt, 0u, __ATOMIC_RELEASE);
+		__atomic_store_n(&g_ipa.gsi_irq_spurious_streak, 0u, __ATOMIC_RELAXED);
+		__atomic_store_n(&g_ipa.gsi_irq_unarmed_streak, 0u, __ATOMIC_RELAXED);
+		g_ipa.gsi_irq_empty_last_ms = 0ULL;
+		g_ipa.gsi_irq_storm_ts_ms = 0ULL;
 		ipa_rx_lock();
+		if (was_hw_up &&
+		    (__atomic_load_n(&g_ipa.gsi_irq_attached, __ATOMIC_ACQUIRE) == 0u ||
+		     __atomic_load_n(&g_ipa.gsi_irq_storm, __ATOMIC_ACQUIRE) != 0u)) {
+			ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CNTXT_TYPE_IRQ_MSK, 0u);
+			ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_SRC_IEOB_IRQ_CLR, 0xFFFFFFFFu);
+			if (__atomic_load_n(&g_ipa.gsi_irq_attached, __ATOMIC_ACQUIRE) == 0u) {
+				(void)ipa_gsi_irq_attach_internal();
+			} else {
+				__atomic_store_n(&g_ipa.gsi_irq_storm, 0u, __ATOMIC_RELEASE);
+				g_ipa.gsi_irq_storm_logged = false;
+			}
+			ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_CNTXT_TYPE_IRQ_MSK,
+			    IPA_GSI_IRQ_TYPE_IEOB_BIT);
+		}
 		ipa_tx_lock();
 		g_ipa.tx_quiescing = false;
 		ipa_tx_unlock();
@@ -5591,12 +5730,14 @@ hakios_ipa_format_stats(char *buf, size_t cap)
 		return 0u;
 	}
 	hakios_ipa_get_stats(&st);
+	uint32_t gsi_un = __atomic_load_n(&g_ipa.gsi_irq_unarmed_cnt, __ATOMIC_RELAXED);
+	uint32_t gsi_rec = __atomic_load_n(&g_ipa.gsi_irq_recover_cnt, __ATOMIC_RELAXED);
 	int n = snprintf(buf, cap,
 	    "en=%u st=%u ver=0x%x qmap=v%u smmu=%u(cb=%u,pg=%u) uc=%u smp2p=%u "
 	    "qmi(reg=%u,req=%u,rsp=%u,done=%u,ind=%u,fltr=%u) flt(%u/%u) cmd(%u/%u) irq(g=%u,i=%u,err=0x%x) "
 	    "tx(%u/%uB,d=%u) rx(%u/%uB,d=%u) ctrl(%u/%u) pdp(v4=0x%x,v6=0x%x,mtu=%u/%u/%u/%u) "
 	    "pdp1(tx=%u/%uB,rx=%u/%uB) dad=%u "
-	    "gsi_irq(h=%u,a=%u,s=%u,sp=%u) rx_mb=%u pdp1_gap(max=%u,g60=%u)",
+	    "gsi_irq(h=%u,a=%u,s=%u,sp=%u,un=%u,rec=%u) rx_mb=%u pdp1_gap(max=%u,g60=%u)",
 	    st.enabled, st.state, st.hw_ver, st.qmap_mode,
 	    st.smmu_ready, st.smmu_cb, st.smmu_mapped_pages,
 	    st.uc_ready, st.smp2p_ready,
@@ -5614,6 +5755,7 @@ hakios_ipa_format_stats(char *buf, size_t cap)
 	    st.pdp_rx_pkts[1], st.pdp_rx_bytes[1],
 	    st.dad_ns_intercepted,
 	    st.gsi_irq_hard_cnt, st.gsi_irq_attached, st.gsi_irq_storm, st.gsi_irq_spurious_cnt,
+	    gsi_un, gsi_rec,
 	    st.rx_ev_max_batch, st.pdp1_rx_max_gap_ms, st.pdp1_rx_gaps_gt60ms);
 	if (n < 0) {
 		buf[0] = '\0';
