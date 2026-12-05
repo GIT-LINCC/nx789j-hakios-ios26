@@ -28,9 +28,11 @@
  *               haptics as waveforms (through the chain 'd22_actuator_general'); its samples go to
  *               the kernel's motor driver, /dev/redwood-haptic (see actuator_write())
  *   "Codec"     one input of four channels supporting dynamic built-in mic source selection:
- *                 - 'imic' (Bottom AMIC1, 1ch mono replicated across all 4 slots, stock default)
+ *                 - 'imic' (Default iOS Built-In Mic -> kernel calibrated default AMIC3 on NX789J,
+ *                   1ch mono replicated across all 4 slots for AID8021 + BuiltInMicSelection=1;
+ *                   defers primary_amic=0 so dadamic_amic=1..5 boot-arg overrides remain respected)
  *                 - 'tmic' (Top AMIC3, 1ch mono replicated across all 4 slots)
- *                 - 'ster' (Bottom+Top AMIC1+AMIC3, 2ch stereo interleaved mapped to [L, R, L, R])
+ *                 - 'ster' (Top+Bottom AMIC3+AMIC1, 2ch stereo interleaved mapped to [L, R, L, R])
  *               The kernel listens only while /dev/redwood-mic is open (held warm during DTX).
  *   "Receiver"  dedicated earpiece device matched by VirtualAudio Device_Receiver_Aspen (Built-In
  *               Receiver), mutually exclusive with "Speaker" on /dev/redwood-audio. StartIO auto-
@@ -676,18 +678,23 @@ mic_config_for_source(UInt32 src, uint32_t vmode, uint32_t route, struct redwood
 	if (src == MIC_SOURCE_STEREO) {
 		mc->mode = REDWOOD_MIC_MODE_STEREO;
 		mc->channels = 2u;
-		mc->primary_amic = 1u;
-		mc->secondary_amic = 3u;
+		mc->primary_amic = 3u;
+		mc->secondary_amic = 1u;
 	} else if (src == MIC_SOURCE_TOP) {
 		mc->mode = REDWOOD_MIC_MODE_MONO;
 		mc->channels = 1u;
 		mc->primary_amic = 3u;
 		mc->secondary_amic = 1u;
 	} else {
+		/*
+		 * Default iOS Built-In Microphone ('imic'): leave primary/secondary AMIC as 0 so the
+		 * kernel applies its calibrated board default (NX789J AMIC3/AMIC1) and respects any
+		 * dadamic_amic=1..5 boot-arg override without userland clobbering it back to AMIC1.
+		 */
 		mc->mode = REDWOOD_MIC_MODE_MONO;
 		mc->channels = 1u;
-		mc->primary_amic = 1u;
-		mc->secondary_amic = 3u;
+		mc->primary_amic = 0u;
+		mc->secondary_amic = 0u;
 	}
 	/*
 	 * Kernel 64-tap Q15 NLMS covers only 1.33 ms @ 48 kHz vs 40-60 ms acoustic loopback,

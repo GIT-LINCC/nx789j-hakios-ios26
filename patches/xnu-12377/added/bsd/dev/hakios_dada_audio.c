@@ -164,6 +164,16 @@ struct hakios_dada_route_plan {
 	bool     aec_recommended;       /* true for local full-duplex voice (SPEAKER/RECEIVER) */
 };
 
+/*
+ * NX789J live raw /dev/redwood-mic speech calibration (v24-all-r5):
+ *   - AMIC3 (top unobstructed): peak=-2.9 dBFS, max20ms=-17.5 dBFS, hf=0.695
+ *   - AMIC1 (bottom edge):      peak=-23.7 dBFS, max20ms=-31.8 dBFS, hf=0.327
+ *   - AMIC4 (right side):       peak=-19.9 dBFS, max20ms=-27.1 dBFS, hf=0.306
+ * Default primary AMIC is 3 (AMIC3), secondary 1 (AMIC1); overridable via dadamic_amic=1..5.
+ */
+#define HAKIOS_MIC_DEFAULT_PRIMARY_AMIC   3u
+#define HAKIOS_MIC_DEFAULT_SECONDARY_AMIC 1u
+
 struct hakios_dada_mic_hw_plan {
 	uint32_t channels;              /* 1 or 2 */
 	uint32_t period_bytes;          /* 1920 (1ch) or 3840 (2ch) */
@@ -415,7 +425,7 @@ hakios_dada_mic_plan_hw(const struct redwood_mic_config *cfg, uint32_t adc_mode,
     struct hakios_dada_mic_hw_plan *out)
 {
 	uint32_t ch = 1u;
-	uint32_t pri = 1u, sec = 3u;
+	uint32_t pri = HAKIOS_MIC_DEFAULT_PRIMARY_AMIC, sec = HAKIOS_MIC_DEFAULT_SECONDARY_AMIC;
 	uint32_t am = adc_mode & 0x0fu;
 
 	if (out == NULL) {
@@ -434,7 +444,8 @@ hakios_dada_mic_plan_hw(const struct redwood_mic_config *cfg, uint32_t adc_mode,
 		}
 	}
 	if (ch == 2u && sec == pri) {
-		sec = (pri == 1u) ? 3u : 1u;
+		sec = (pri == HAKIOS_MIC_DEFAULT_PRIMARY_AMIC) ?
+		    HAKIOS_MIC_DEFAULT_SECONDARY_AMIC : HAKIOS_MIC_DEFAULT_PRIMARY_AMIC;
 	}
 	out->channels = ch;
 	out->period_bytes = (ch == 2u) ? MIC_STEREO_PERIOD : MIC_PERIOD;
@@ -835,11 +846,12 @@ static volatile uint32_t ref_active;
 static struct redwood_mic_config mic_cfg = {
 	.mode = REDWOOD_MIC_MODE_MONO,
 	.channels = 1u,
-	.primary_amic = 1u,
-	.secondary_amic = 3u,
+	.primary_amic = HAKIOS_MIC_DEFAULT_PRIMARY_AMIC,
+	.secondary_amic = HAKIOS_MIC_DEFAULT_SECONDARY_AMIC,
 	.aec_enable = 0u,
 	.reserved = 0u,
 };
+static volatile uint32_t mic_boot_primary_amic = HAKIOS_MIC_DEFAULT_PRIMARY_AMIC;
 static volatile uint32_t mic_cfg_gen;
 static struct redwood_aec_config aec_cfg = {
 	.enable = 0u,
@@ -2343,8 +2355,8 @@ mic_capture(uint32_t type, uint32_t index, void (*select)(unsigned), unsigned co
  * Linux has it for sm8750-mtp (lpass-tx-macro.c, soundwire/qcom.c v2.0, wcd939x.c, wcd939x-sdw.c): the codec's TX port 1
  * (ADC1..4 on channels 1..4) on the master's port 2, lane 2. Here ADC1 alone, its input (AMIC1..5, TX_NEW_CH12_MUX) swept,
  * all four mic biases on; decimator 0 from SWR_MIC0.
- * Boot-args: dadamic_lane (2), dadamic_si (1), dadamic_mport (2), dadamic_gain (ADC1 gain 0..20, 16), dadamic_mode (3 normal),
- * dadamic_rate (WCD TX clock rate field, 0 = 9.6 MHz), dadamic_div2 (0), dadamic_vol (decimator gain in dB, signed, 26).
+ * Boot-args: dadamic_lane (2), dadamic_si (1), dadamic_mport (2), dadamic_gain (ADC1 gain 0..20, 14), dadamic_mode (3 normal),
+ * dadamic_rate (WCD TX clock rate field, 0 = 9.6 MHz), dadamic_div2 (0), dadamic_vol (decimator gain in dB, signed, 22).
  */
 #define TX_MACRO_PHYS           0x06ae0000UL
 #define SWRM_PHYS               0x07630000UL
@@ -2608,7 +2620,7 @@ static bool
 mic_swr_up(const struct hakios_dada_mic_hw_plan *plan)
 {
 	vm_offset_t lpi, tlmm, va;
-	uint32_t gain = 16, mode = 3, rate = 0, vol = 26, smic = 1, hw, cfg, chen = 0, prm_mask;
+	uint32_t gain = 14, mode = 3, rate = 0, vol = 22, smic = 1, hw, cfg, chen = 0, prm_mask;
 	uint8_t id[4] = { 0 }, b, scp = 0, cur_bank = 0xff;
 	bool linked = false, nx = is_nx789j(), v_l15, v_l2i, v_bob1, chip_ok = true;
 	struct hakios_dada_mic_hw_plan local_plan;
@@ -2647,10 +2659,10 @@ mic_swr_up(const struct hakios_dada_mic_hw_plan *plan)
 		return false;
 	}
 	mic_prm_held_mask = prm_mask;
-	/* the codec's supplies (verified in Android regulator_summary_all.txt: L15B 1.8V, L2I 1.2V, BOB1 3.296V) */
+	/* the codec's supplies (verified in Android regulator_summary_all.txt & nx789j.dts: L15B 1.8V, L2I 1.2V, BOB1 3.296V) */
 	v_l15 = hakios_rpmh_regulator("ldob15", 1800, true, 7);
 	v_l2i = hakios_rpmh_regulator("ldoi2", 1200, true, 7);
-	v_bob1 = hakios_rpmh_regulator("bobb1", 0, true, 0);
+	v_bob1 = hakios_rpmh_regulator("bobb1", nx ? 3296u : 0u, true, 0);
 	mic_bobb1_voted = v_bob1;
 	say("mic: supplies: L15B %s, L2I %s, BOB1 %s\n", v_l15 ? "on" : "NOT VOTED",
 	    v_l2i ? "on" : "NOT VOTED", v_bob1 ? "on" : "NOT VOTED");
@@ -2960,6 +2972,22 @@ mic_swr_up(const struct hakios_dada_mic_hw_plan *plan)
 	if (p->txm_dec1_enable != 0u) {
 		wr(txm + 0x0480, rd(txm + 0x0480) & ~0x10u);
 	}
+	/*
+	 * Settle TX macro HPF from power-on pop-suppression 150 Hz (CF_MIN_3DB_150HZ = 2) down to
+	 * 75 Hz (CF_MIN_3DB_75HZ = 1, lpass-tx-macro.c) so 85-150 Hz human voice fundamentals are
+	 * preserved while sub-75 Hz desk-knock rumble and DC offset remain suppressed.
+	 */
+	delay_for_interval(50, NSEC_PER_MSEC);
+	wr(txm + 0x0404, (rd(txm + 0x0404) & ~0x60u) | (1u << 5));
+	wr(txm + 0x0418, (rd(txm + 0x0418) & ~3u) | 2u);
+	us_wait(25);
+	wr(txm + 0x0418, (rd(txm + 0x0418) & ~3u) | 1u);
+	if (p->txm_dec1_enable != 0u) {
+		wr(txm + 0x0484, (rd(txm + 0x0484) & ~0x60u) | (1u << 5));
+		wr(txm + 0x0498, (rd(txm + 0x0498) & ~3u) | 2u);
+		us_wait(25);
+		wr(txm + 0x0498, (rd(txm + 0x0498) & ~3u) | 1u);
+	}
 	say("mic: TX dec0: mux %#x/%#x ctl %#x cfg0 %#x sec2 %#x vol %#x (ch=%u amic=%u/%u)\n",
 	    rd(txm + 0x100), rd(txm + 0x104), rd(txm + 0x400), rd(txm + 0x404), rd(txm + 0x418), rd(txm + 0x40c),
 	    p->channels, p->primary_amic, p->secondary_amic);
@@ -3036,7 +3064,7 @@ mic_swr_thread(void *arg __unused, wait_result_t wr_ __unused)
  * for 100% legacy compatibility, or 2ch Bottom+Top interleaved stereo / dual-mic beam via
  * REDWOOD_AUDIO_SET_MIC_CONFIG). The path (mic_swr_up(): WCD9395, SoundWire DP1, TX macro) comes up
  * on first open and returns to standby after 300 ms idle (held warm during VoLTE/VoNR DTX).
- * Boot-arg dadamic_amic=N: default primary analog input (1..5, default 1 = Bottom AMIC1).
+ * Boot-arg dadamic_amic=N: default primary analog input (1..5, default 3 = NX789J AMIC3).
  */
 #define MIC_WANT_DEV            1u              /* /dev/redwood-mic open (cleared on VFS last close) */
 #define MIC_WANT_SELFTEST       2u              /* dadamic_selftest active (disjoint from userland open) */
@@ -3133,10 +3161,12 @@ hakios_dada_audio_set_mic_config(const struct redwood_mic_config *cfg)
 	}
 	next = *cfg;
 	if (next.primary_amic == 0u) {
-		next.primary_amic = 1u;
+		uint32_t def_pri = __atomic_load_n(&mic_boot_primary_amic, __ATOMIC_ACQUIRE);
+		next.primary_amic = (def_pri >= 1u && def_pri <= 5u) ? def_pri : HAKIOS_MIC_DEFAULT_PRIMARY_AMIC;
 	}
 	if (next.secondary_amic == 0u) {
-		next.secondary_amic = 3u;
+		next.secondary_amic = (next.primary_amic == HAKIOS_MIC_DEFAULT_PRIMARY_AMIC) ?
+		    HAKIOS_MIC_DEFAULT_SECONDARY_AMIC : HAKIOS_MIC_DEFAULT_PRIMARY_AMIC;
 	}
 	if (next.mode == REDWOOD_MIC_MODE_STEREO) {
 		next.channels = 2u;
@@ -3420,7 +3450,7 @@ static const struct cdevsw mic_cdevsw = {
 static void
 mic_ios_thread(void *arg __unused, wait_result_t wr_ __unused)
 {
-	uint32_t amic = 1, keep_warm = 0, adc_mode = 3;
+	uint32_t amic = HAKIOS_MIC_DEFAULT_PRIMARY_AMIC, keep_warm = 0, adc_mode = 3;
 	uint32_t up_hw_ch = 0, applied_gen = 0;
 	uint8_t applied_pri = 0, applied_sec = 0;
 	bool up = false;
@@ -3429,10 +3459,15 @@ mic_ios_thread(void *arg __unused, wait_result_t wr_ __unused)
 	(void)PE_parse_boot_argn("dadamic_keep", &keep_warm, sizeof(keep_warm));
 	(void)PE_parse_boot_argn("dadamic_mode", &adc_mode, sizeof(adc_mode));
 	if (amic < 1 || amic > 5) {
-		amic = 1;
+		amic = HAKIOS_MIC_DEFAULT_PRIMARY_AMIC;
 	}
+	__atomic_store_n(&mic_boot_primary_amic, amic, __ATOMIC_RELEASE);
 	lck_spin_lock(&cfg_lock);
 	mic_cfg.primary_amic = amic;
+	if (mic_cfg.secondary_amic == amic) {
+		mic_cfg.secondary_amic = (amic == HAKIOS_MIC_DEFAULT_PRIMARY_AMIC) ?
+		    HAKIOS_MIC_DEFAULT_SECONDARY_AMIC : HAKIOS_MIC_DEFAULT_PRIMARY_AMIC;
+	}
 	lck_spin_unlock(&cfg_lock);
 
 	while (!mic_quiescing) {

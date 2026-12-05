@@ -482,6 +482,12 @@ main(void)
 	assert(rp.speaker_hw_route == 2u && !rp.local_amp_allowed && rp.local_mic_allowed);
 
 	/* 3. WCD9395 + SoundWire DP1 + TX Macro DEC0/DEC1 + AudioReach 1ch/2ch hardware plan */
+	/* Default NULL/zero config MUST select NX789J calibrated primary AMIC3 (0x3127[2:0]=3) + secondary AMIC1 */
+	hakios_dada_mic_plan_hw(NULL, 3u, &mp);
+	assert(mp.channels == 1u && mp.primary_amic == 3u && mp.secondary_amic == 1u);
+	assert(mp.wcd_ch12_mux == 0x03u && mp.wcd_hpf_mask == 0x40u && mp.wcd_ana_mode_val == 0x03u);
+	assert(mp.wcd_dig_clk_mask == 0x10u && mp.swr_dp1_ch_en == 0x01u && mp.txm_dec1_enable == 0u && mp.ar_ch_mask == 0x01u);
+
 	struct redwood_mic_config mc = { REDWOOD_MIC_MODE_MONO, 1u, 1u, 3u, 0u, 0u };
 	hakios_dada_mic_plan_hw(&mc, 3u, &mp);
 	assert(mp.channels == 1u && mp.period_bytes == 1920u && mp.dma_end_offset == 0x8000u + 4u * 1920u);
@@ -489,19 +495,27 @@ main(void)
 	assert(mp.wcd_ch12_mux == 0x01u && mp.wcd_hpf_mask == 0x40u && mp.wcd_ana_mode_val == 0x03u);
 	assert(mp.wcd_dig_clk_mask == 0x10u && mp.swr_dp1_ch_en == 0x01u && mp.txm_dec1_enable == 0u && mp.ar_ch_mask == 0x01u);
 
-	/* Stereo Bottom (AMIC1) + Top (AMIC3) */
-	mc.mode = REDWOOD_MIC_MODE_STEREO; mc.channels = 2u; mc.primary_amic = 1u; mc.secondary_amic = 3u;
+	/* Stereo Top (AMIC3) + Bottom (AMIC1) */
+	mc.mode = REDWOOD_MIC_MODE_STEREO; mc.channels = 2u; mc.primary_amic = 3u; mc.secondary_amic = 1u;
 	hakios_dada_mic_plan_hw(&mc, 3u, &mp);
 	assert(mp.channels == 2u && mp.period_bytes == 3840u && mp.dma_end_offset == 0xbc00u);
 	assert(mp.dma_end_offset < 0xc000u); /* 1024 B safety margin before CMD_OFFSET */
-	assert(mp.wcd_ch12_mux == ((1u) | (3u << 3))); /* 0x19: ADC1=AMIC1, ADC2=AMIC3 */
+	assert(mp.wcd_ch12_mux == ((3u) | (1u << 3))); /* 0x0b: ADC1=AMIC3, ADC2=AMIC1 */
 	assert(mp.wcd_hpf_mask == 0x60u && mp.wcd_ana_mode_val == 0x33u && mp.wcd_dig_clk_mask == 0x30u);
 	assert(mp.swr_dp1_ch_en == 0x03u && mp.txm_dec1_enable == 1u && mp.ar_ch_mask == 0x03u);
 
-	/* Duplicate primary/secondary auto-repaired */
+	/* Explicit Stereo Bottom (AMIC1) + Top (AMIC3) still supported */
+	mc.mode = REDWOOD_MIC_MODE_STEREO; mc.channels = 2u; mc.primary_amic = 1u; mc.secondary_amic = 3u;
+	hakios_dada_mic_plan_hw(&mc, 3u, &mp);
+	assert(mp.wcd_ch12_mux == ((1u) | (3u << 3))); /* 0x19: ADC1=AMIC1, ADC2=AMIC3 */
+
+	/* Duplicate primary/secondary auto-repaired symmetrically (3/3->3/1, 1/1->1/3) */
 	mc.mode = REDWOOD_MIC_MODE_DUAL_BEAM; mc.primary_amic = 3u; mc.secondary_amic = 3u;
 	hakios_dada_mic_plan_hw(&mc, 3u, &mp);
 	assert(mp.channels == 2u && mp.primary_amic == 3u && mp.secondary_amic == 1u);
+	mc.primary_amic = 1u; mc.secondary_amic = 1u;
+	hakios_dada_mic_plan_hw(&mc, 3u, &mp);
+	assert(mp.channels == 2u && mp.primary_amic == 1u && mp.secondary_amic == 3u);
 
 	/* 4. Pure fixed-point 64-tap Q15 NLMS AEC convergence (ERLE >= 12.0 dB) + Geigel DTD protection */
 	struct hakios_dada_aec_state st;
@@ -1227,17 +1241,18 @@ main(void)
 		assert(sz == 3u * sizeof(UInt32) && items[0] == 'imic' && items[1] == 'tmic' && items[2] == 'ster');
 	}
 
-	/* 3. Switch mic source -> 'tmic' (AMIC3 1ch) -> 'ster' (AMIC1+AMIC3 2ch true stereo) */
+	/* 3. Switch mic source -> 'tmic' (AMIC3 1ch) -> 'ster' (AMIC3+AMIC1 2ch true stereo) */
 	AudioObjectPropertyAddress csrc = { 'scci', 'glob', 0 };
 	UInt32 tmic = 'tmic', ster = 'ster', imic = 'imic', bad = 'xxxx';
 	assert((*drv)->SetPropertyData(drv, OBJ_CODEC_SRC, 0, &csrc, 0, NULL, sizeof(bad), &bad) != 0);
 	assert((*drv)->SetPropertyData(drv, OBJ_CODEC_SRC, 0, &csrc, 0, NULL, sizeof(tmic), &tmic) == 0);
-	assert(g_kernel_mic_cfg.mode == 0u && g_kernel_mic_cfg.channels == 1u && g_kernel_mic_cfg.primary_amic == 3u);
+	assert(g_kernel_mic_cfg.mode == 0u && g_kernel_mic_cfg.channels == 1u &&
+	       g_kernel_mic_cfg.primary_amic == 3u && g_kernel_mic_cfg.secondary_amic == 1u);
 
 	assert((*drv)->SetPropertyData(drv, OBJ_CODEC_SRC, 0, &csrc, 0, NULL, sizeof(ster), &ster) == 0);
 	assert(get_u32(drv, OBJ_CODEC, 'ssrc', 'inpt') == 'ster');
 	assert(g_kernel_mic_cfg.mode == 1u && g_kernel_mic_cfg.channels == 2u &&
-	       g_kernel_mic_cfg.primary_amic == 1u && g_kernel_mic_cfg.secondary_amic == 3u);
+	       g_kernel_mic_cfg.primary_amic == 3u && g_kernel_mic_cfg.secondary_amic == 1u);
 
 	/* Verify true 2ch stereo de-interleaving [L, R, L, R] on OBJECT_CODEC_INPUT */
 	assert((*drv)->StartIO(drv, OBJ_CODEC, 1) == 0);
@@ -1263,9 +1278,10 @@ main(void)
 		}
 	}
 
-	/* Restore 'imic' mono for M7 full-duplex & 2000-cycle multithreaded stress test */
+	/* Restore 'imic' mono (primary_amic=0 defers to kernel NX789J AMIC3 / dadamic_amic= override) */
 	assert((*drv)->SetPropertyData(drv, OBJ_CODEC_SRC, 0, &csrc, 0, NULL, sizeof(imic), &imic) == 0);
-	assert(g_kernel_mic_cfg.channels == 1u);
+	assert(g_kernel_mic_cfg.mode == 0u && g_kernel_mic_cfg.channels == 1u &&
+	       g_kernel_mic_cfg.primary_amic == 0u && g_kernel_mic_cfg.secondary_amic == 0u);
 
 	/* 4. M7 full-duplex latency + earpiece route + ioctl/sysctl fallback (Plan C: kernel AEC default OFF) */
 	assert((*drv)->StartIO(drv, OBJ_SPEAKER, 1) == 0);
@@ -1624,6 +1640,10 @@ def check_static_invariants() -> None:
     assert "speaker_write_with_depop(" in plg
 
     # WCD9395 + TX Macro + AudioReach + AEC + 5-way route invariants
+    assert "#define HAKIOS_MIC_DEFAULT_PRIMARY_AMIC   3u" in dau
+    assert 'hakios_rpmh_regulator("bobb1", nx ? 3296u : 0u, true, 0)' in dau
+    assert "uint32_t gain = 14, mode = 3, rate = 0, vol = 22" in dau
+    assert "wr(txm + 0x0404, (rd(txm + 0x0404) & ~0x60u) | (1u << 5));" in dau
     assert "wr(txm + 0x0480, (rd(txm + 0x0480) | 0x10u) & ~0x20u);" in dau
     assert 'hakios_rpmh_regulator("ldob15", 0, false' not in dau
     assert 'hakios_rpmh_regulator("ldoi2", 0, false' not in dau
