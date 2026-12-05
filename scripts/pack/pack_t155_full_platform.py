@@ -54,6 +54,7 @@ EXPECTED_METAL_GPU4_SHA = "900a7b61ecdb5afc7c9dc9a1a767c81a746347ee57c36c504403c
 EXPECTED_TURNIP_GPU8_SHA = "d88b5bfb79ab61fd51e87ecb996c27ef49ae5dd649457877a6735636952afbdf"
 EXPECTED_METAL_GPU8_SHA = "d1712e5bcb5cb88f9a734ed29f2c982276a33c4813a044ebc7d8d29d42083a89"
 EXPECTED_TURNIP_GPU9_SHA = "9c2a8aa9476a008d45a2b4aae0452c93bf363e1770fbe0e5fc97d13ba5f4035c"
+EXPECTED_METAL_GPU9_SHA = "50cd7b062dc04c9cae18789b96c8a883c1ddf2865c84fb1bd96d427da176490c"
 EXPECTED_NFCD_BRIDGE_V17_SHA = "417534fe04060a3ab6d406c657dbde96ff70c7cb63eddb048a5a7a31e95e093c"
 EXPECTED_NFCD_BRIDGE_V18_SHA = "5511e2363784843882ff855814b35d29fc66f7f982b39ed98c56354cc9172da7"
 EXPECTED_AUDIOMXD_DYLIB_SHA = "2d87f458174a13c8dd68d861325ba9a48590e1f5a594ea1a268f925fe396732d"
@@ -1244,14 +1245,14 @@ def main(argv: list[str] | None = None) -> int:
     manifest = {
         "trial": out_dir.name,
         "purpose": (
-            "Ultimate Full-Platform NX789J iOS 26.6.2 image (v18-all): "
-            "audiomxd P0 in-process anonymous XPC stub (0b210a5: eliminates 5,421/s endpointmanager.xpc storm + "
-            "audiomxd InactiveHardMemoryLimit 75->160M) + "
+            "Ultimate Full-Platform NX789J iOS 26.6.2 image (v19-all): "
+            "RedwoodMetal_gpu9 (b2e46d3: Plan B zero-cost lenient BGRA8UnormSRGB color attachment usage) + "
+            "audiomxd P0 anonymous XPC stub (0b210a5: 635k->0 endpointmanager.xpc + InactiveHard 75->160M) + "
             "ST21NFC v18 (6c01895: kernel rwnfc_close RF/VEN auto-cleanup + zero-signal O_NONBLOCK --timeout) + "
             "Sysopt Wave-1..6 (5195cae: pri=85 Perf packing, 2-core Prime DVFS anti-undershoot 1689/2246 MHz, "
             "active-render PSCI WFI keepalive, 384B redwood_tl, TTAS QcomUsbBuffer) + "
             "GPU Phase G10 (a610080: blocking-slice WAIT_ANY Turnip gpu9 + microsecond WaitFence + "
-            "pmap-splash-normal-nc-g10.patch Normal-NC & 0-DC-ZVA + AdrenoMetal gpu8) + "
+            "pmap-splash-normal-nc-g10.patch Normal-NC & 0-DC-ZVA) + "
             "Baseband VoNR/VoLTE + Audio Plan B/C + Wi-Fi v16 (ath12k.o 824KB) + Battery + Camera M0 (384/512M)."
         ),
         "ab_added_boot_args": list(args.add_boot_arg),
