@@ -3173,6 +3173,34 @@ fail_change_next_allocation:
 		*(uint32_t *)ap->a_data = 0;
 		return 0;
 
+	/*
+	 * FileProvider's _fpfs_eviction_urgency_with_validation() also queries APFS
+	 * purgeable flags/info via read-only ffsctl() when building a VFSItem for
+	 * regular files inside LocalStorageFileProvider. HFS+ has no APFS purgeable
+	 * state, so returning zeroed flags/info is semantically exact while leaving
+	 * all mutating APFS ioctls returning ENOTTY.
+	 */
+	case _IOR('J', 71, uint64_t):	/* APFS_GET_PURGEABLE_FILE_FLAGS (0x40084a47) */
+		if (ap->a_data == NULL) {
+			return EINVAL;
+		}
+		*(uint64_t *)ap->a_data = 0;
+		return 0;
+
+	case _IOR('J', 123, uint8_t[16]):	/* APFS_GET_PURGEABLE_FILE_FLAGS_EXT (0x40104a7b) */
+		if (ap->a_data == NULL) {
+			return EINVAL;
+		}
+		bzero(ap->a_data, 16);
+		return 0;
+
+	case _IOR('J', 109, uint8_t[48]):	/* APFS_GET_PURGEABLE_STATS (0x40304a6d) */
+		if (ap->a_data == NULL) {
+			return EINVAL;
+		}
+		bzero(ap->a_data, 48);
+		return 0;
+
 	default:
 		return (ENOTTY);
 	}
