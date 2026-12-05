@@ -1162,8 +1162,9 @@ SYSCTL_PROC(_hw, OID_AUTO, nx789j_ufs_power, CTLTYPE_STRING | CTLFLAG_RD | CTLFL
 #define UFS_AHIT_BRIGHT                 ((3u << 10) | 15u) /* TS=3 (1 ms) * 15 = 15 ms (0x0C0F) */
 #define UFS_AHIT_DARK                   ((3u << 10) | 5u)  /* TS=3 (1 ms) * 5  = 5 ms  (0x0C05) */
 #define UFS_RCG_CFG_MASK                0x71fu          /* SRC_SEL[10:8] | HID_DIV[4:0] */
-#define UFS_RCG_CFG_100MHZ              ((6u << 8) | 5u)/* gpll0_out_even / 3 = 100 MHz */
+#define UFS_RCG_CFG_SVS_201MHZ          ((5u << 8) | 7u)/* gpll4 / 4 = 201.5 MHz (same PLL as 403 MHz, SVS) */
 #define UFS_RCG_CMD_UPDATE              1u
+#define UFS_V24_BOOT_GRACE_US           60000000ULL     /* 60 s post-boot grace: never scale during boot/ADSP/MPSS */
 #define UFS_CBCR_AXI                    0x77018u
 #define UFS_CBCR_UNIPRO                 0x7706cu
 #define UFS_CBCR_ICE                    0x7707cu
@@ -1172,7 +1173,7 @@ SYSCTL_PROC(_hw, OID_AUTO, nx789j_ufs_power, CTLTYPE_STRING | CTLFLAG_RD | CTLFL
 static inline uint32_t
 ufs_v24_rcg_low_cfg(uint32_t saved_cfg)
 {
-	return (saved_cfg & ~UFS_RCG_CFG_MASK) | UFS_RCG_CFG_100MHZ;
+	return (saved_cfg & ~UFS_RCG_CFG_MASK) | UFS_RCG_CFG_SVS_201MHZ;
 }
 
 static inline uint32_t
@@ -1191,19 +1192,19 @@ ufs_v24_should_upscale_on_busy(bool scaled_down, bool panel_dark, bool force_ful
 }
 
 static inline bool
-ufs_v24_can_downscale(bool scale_ready, bool scaled_down, uint32_t hc_inf, uint32_t io_inf,
-    uint32_t utrldbr, uint32_t utmrldbr)
+ufs_v24_can_downscale(bool scale_ready, bool scaled_down, bool panel_dark, uint64_t uptime_us,
+    uint32_t hc_inf, uint32_t io_inf, uint32_t utrldbr, uint32_t utmrldbr)
 {
-	return scale_ready && !scaled_down && hc_inf == 0u && io_inf == 0u &&
-	    utrldbr == 0u && utmrldbr == 0u;
+	return scale_ready && !scaled_down && panel_dark && uptime_us >= UFS_V24_BOOT_GRACE_US &&
+	    hc_inf == 0u && io_inf == 0u && utrldbr == 0u && utmrldbr == 0u;
 }
 
 static inline bool
-ufs_v24_can_program_ah8(bool ah8_ready, uint32_t hc_inf, uint32_t io_inf,
-    uint32_t utrldbr, uint32_t utmrldbr)
+ufs_v24_can_program_ah8(bool ah8_ready, bool panel_dark, uint64_t uptime_us,
+    uint32_t hc_inf, uint32_t io_inf, uint32_t utrldbr, uint32_t utmrldbr)
 {
-	return ah8_ready && hc_inf == 0u && io_inf == 0u &&
-	    utrldbr == 0u && utmrldbr == 0u;
+	return ah8_ready && panel_dark && uptime_us >= UFS_V24_BOOT_GRACE_US &&
+	    hc_inf == 0u && io_inf == 0u && utrldbr == 0u && utmrldbr == 0u;
 }
 /* ---- End pure v24 UFS dynamic RCG/VF & Auto-Hibern8 helpers ---- */
 
@@ -1213,6 +1214,7 @@ static const uint32_t ufs_v24_rcg_offs[3] = { UFS_RCG_AXI, UFS_RCG_UNIPRO, UFS_R
 
 static vm_offset_t ufs_v24_gcc_page;
 static vm_offset_t ufs_v24_hc;
+static uint64_t ufs_v24_init_time;
 static uint32_t ufs_v24_boot_lvl;
 static uint32_t ufs_v24_saved_cfg[3];
 static int32_t ufs_v24_boot_mhz[3] = { -1, -1, -1 };
@@ -1343,12 +1345,13 @@ ufs_v24_apply_upscale_locked(bool force_full)
 			ok = false;
 		}
 	}
-	if (ungated_ah8 && !force_full && ufs_v24_hc != 0 && ufs_v24_ah8_ready &&
+	if (ungated_ah8 && ufs_v24_hc != 0 && ufs_v24_ah8_active &&
 	    ufs_v24_hc_rd(UFSHC_UTRLDBR) == 0u && ufs_v24_hc_rd(UFSHC_UTMRLDBR) == 0u) {
-		uint32_t want = ufs_v24_target_ahit(ufs_v24_cap_ah8, ufs_v24_ah8_en, false, ufs_v24_boot_ahit);
-		ufs_v24_hc_wr(UFSHC_UFS_AH8_CFG, ufs_v24_hc_rd(UFSHC_UFS_AH8_CFG) | UFS_HW_CLK_CTRL_EN);
-		ufs_v24_hc_wr(UFSHC_AHIT, want);
-		ufs_v24_cur_ahit = want;
+		/* Disarm dark-only Auto-Hibern8 when returning to bright/full-speed operation. */
+		ufs_v24_hc_wr(UFSHC_AHIT, ufs_v24_boot_ahit);
+		ufs_v24_hc_wr(UFSHC_UFS_AH8_CFG, ufs_v24_boot_ah8_cfg);
+		ufs_v24_cur_ahit = ufs_v24_boot_ahit;
+		ufs_v24_ah8_active = false;
 	}
 	if (ok) {
 		ufs_axi_mhz = ufs_v24_boot_mhz[0];
@@ -1360,6 +1363,7 @@ ufs_v24_apply_upscale_locked(bool force_full)
 		ufs_v24_scale_err++;
 		ufs_v24_scale_ready = false;
 		os_atomic_store(&ufs_v24_scaled_down, 0u, release);
+		hc_say("ufs: v24: upscale rcg failed (err=%u), keeping NOM\n", ufs_v24_scale_err);
 	}
 }
 
@@ -1380,10 +1384,11 @@ ufshc_v24_restore_ah8_nolock(void)
 void
 ufshc_v24_on_resident(vm_offset_t gcc_page, uint32_t boot_lvl)
 {
-	uint32_t scale_arg = 1u, ah8_arg = 1u, scalable = 0u;
+	uint32_t scale_arg = 1u, ah8_arg = 0u, scalable = 0u;
 
 	PE_parse_boot_argn("ufs_scale", &scale_arg, sizeof(scale_arg));
 	PE_parse_boot_argn("ufs_ah8", &ah8_arg, sizeof(ah8_arg));
+	ufs_v24_init_time = mach_absolute_time();
 	ufs_v24_scale_en = (scale_arg != 0u);
 	ufs_v24_ah8_en = (ah8_arg != 0u);
 	ufs_v24_gcc_page = gcc_page;
@@ -1401,7 +1406,7 @@ ufshc_v24_on_resident(vm_offset_t gcc_page, uint32_t boot_lvl)
 
 			ufs_v24_saved_cfg[i] = cfg;
 			ufs_v24_rcg_scalable[i] = ((cmd & RCG_CMD_ROOT_OFF) == 0u &&
-			    hz > 100000000u && hz != UINT32_MAX);
+			    hz > 201500000u && hz != UINT32_MAX);
 			if (ufs_v24_rcg_scalable[i]) {
 				scalable++;
 			}
@@ -1421,7 +1426,7 @@ ufshc_v24_on_resident(vm_offset_t gcc_page, uint32_t boot_lvl)
 		}
 	}
 	ufs_v24_scale_ready = ufs_v24_scale_en && gcc_page != 0 && scalable > 0u &&
-	    boot_lvl > HAKIOS_RPMPD_LEVEL_LOW_SVS;
+	    boot_lvl > HAKIOS_RPMPD_LEVEL_SVS;
 
 	ufs_v24_hc = (hc != 0) ? hc : ml_io_map(UFSHC_PHYS, UFSHC_SIZE);
 	if (ufs_v24_hc != 0) {
@@ -1445,19 +1450,20 @@ ufshc_v24_on_resident(vm_offset_t gcc_page, uint32_t boot_lvl)
 void
 ufshc_v24_on_busy(void)
 {
-	if (os_atomic_load(&ufs_v24_scaled_down, acquire) == 0u) {
+	if (os_atomic_load(&ufs_v24_scaled_down, acquire) == 0u && !ufs_v24_ah8_active) {
 		return;
 	}
 	{
 		bool panel_dark = (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off());
 		if (panel_dark) {
-			/* Dark-screen background I/O stays at 100 MHz / LOW_SVS: avoids NOM bump. */
+			/* Dark-screen background I/O stays at 201 MHz / SVS: avoids NOM bump. */
 			return;
 		}
 	}
 	lck_mtx_lock(&ufs_power_lock);
 	if (!hc_dead && !hc_closed && !ufs_power_quiesced) {
 		ufs_v24_apply_upscale_locked(false);
+		ufshc_v24_restore_ah8_nolock();
 	}
 	lck_mtx_unlock(&ufs_power_lock);
 }
@@ -1470,10 +1476,11 @@ ufshc_v24_on_idle_locked(void)
 	uint32_t utrldbr = (ufs_v24_hc != 0) ? ufs_v24_hc_rd(UFSHC_UTRLDBR) : 0u;
 	uint32_t utmrldbr = (ufs_v24_hc != 0) ? ufs_v24_hc_rd(UFSHC_UTMRLDBR) : 0u;
 	bool panel_dark = (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off());
+	uint64_t uptime_us = hc_us_since(ufs_v24_init_time);
 
-	/* H7-1: RCG downscale (403 -> 100 MHz) FIRST, then CX/MX drop (NOM -> LOW_SVS) SECOND */
+	/* H7-1 (v24-r2): Dark-screen + post-boot (>=60 s) only: RCG 403->201.5 MHz FIRST, CX/MX NOM->SVS (128) SECOND */
 	if (ufs_v24_can_downscale(ufs_v24_scale_ready, os_atomic_load(&ufs_v24_scaled_down, acquire) != 0u,
-	    hc_inf, io_inf, utrldbr, utmrldbr)) {
+	    panel_dark, uptime_us, hc_inf, io_inf, utrldbr, utmrldbr)) {
 		bool switched[3] = { false, false, false };
 		bool ok = true;
 
@@ -1497,29 +1504,30 @@ ufshc_v24_on_idle_locked(void)
 			ufs_v24_scale_err++;
 			ufs_v24_scale_ready = false;
 		} else {
-			ufs_cx_ok = hakios_rpmh_arc_request(HAKIOS_RPMH_CLIENT_UFS, "cx.lvl", HAKIOS_RPMPD_LEVEL_LOW_SVS);
-			ufs_mx_ok = hakios_rpmh_arc_request(HAKIOS_RPMH_CLIENT_UFS, "mx.lvl", HAKIOS_RPMPD_LEVEL_LOW_SVS);
-			ufs_corner_lvl = HAKIOS_RPMPD_LEVEL_LOW_SVS;
+			ufs_cx_ok = hakios_rpmh_arc_request(HAKIOS_RPMH_CLIENT_UFS, "cx.lvl", HAKIOS_RPMPD_LEVEL_SVS);
+			ufs_mx_ok = hakios_rpmh_arc_request(HAKIOS_RPMH_CLIENT_UFS, "mx.lvl", HAKIOS_RPMPD_LEVEL_SVS);
+			ufs_corner_lvl = HAKIOS_RPMPD_LEVEL_SVS;
 			if (ufs_v24_rcg_scalable[0]) {
-				ufs_axi_mhz = 100;
+				ufs_axi_mhz = 201;
 			}
 			if (ufs_v24_rcg_scalable[1]) {
-				ufs_unipro_mhz = 100;
+				ufs_unipro_mhz = 201;
 			}
 			if (ufs_v24_rcg_scalable[2]) {
-				ufs_ice_mhz = 100;
+				ufs_ice_mhz = 201;
 			}
 			os_atomic_store(&ufs_v24_scaled_down, 1u, release);
 			ufs_v24_scale_dn++;
 			if (ufs_v24_scale_dn == 1u) {
-				hc_say("ufs: v24: idle downscaled to 100 MHz + LOW_SVS (64) (cx=%d mx=%d)\n",
+				hc_say("ufs: v24: dark idle downscaled to 201 MHz + SVS (128) (cx=%d mx=%d)\n",
 				    ufs_cx_ok ? 1 : 0, ufs_mx_ok ? 1 : 0);
 			}
 		}
 	}
 
-	/* H7-2: Program hardware Auto-Hibern8 + HW clock request gating AFTER RCG switch */
-	if (ufs_v24_hc != 0 && ufs_v24_can_program_ah8(ufs_v24_ah8_ready, hc_inf, io_inf, utrldbr, utmrldbr)) {
+	/* H7-2 (v24-r2): Opt-in (ufs_ah8=1) Auto-Hibern8, dark-screen + post-boot (>=60 s) only */
+	if (ufs_v24_hc != 0 && ufs_v24_can_program_ah8(ufs_v24_ah8_ready, panel_dark, uptime_us,
+	    hc_inf, io_inf, utrldbr, utmrldbr)) {
 		uint32_t want = ufs_v24_target_ahit(ufs_v24_cap_ah8, ufs_v24_ah8_en, panel_dark, ufs_v24_boot_ahit);
 		if (!ufs_v24_ah8_active || ufs_v24_cur_ahit != want) {
 			uint32_t cfg = ufs_v24_hc_rd(UFSHC_UFS_AH8_CFG);

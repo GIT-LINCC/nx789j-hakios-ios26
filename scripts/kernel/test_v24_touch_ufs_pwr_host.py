@@ -141,7 +141,10 @@ def test_static_hygiene() -> None:
     assert "UFS_HW_CLK_CTRL_EN" in v24_ufs_nc
     assert "UFS_AHIT_BRIGHT" in v24_ufs_nc
     assert "UFS_AHIT_DARK" in v24_ufs_nc
-    assert "HAKIOS_RPMPD_LEVEL_LOW_SVS" in v24_ufs_nc
+    assert "HAKIOS_RPMPD_LEVEL_SVS" in v24_ufs_nc
+    assert "UFS_V24_BOOT_GRACE_US" in v24_ufs_nc
+    assert "UFS_RCG_CFG_SVS_201MHZ" in v24_ufs_nc
+    assert "ah8_arg = 0u" in v24_ufs_nc, "v24-r2 must keep ufs_ah8=0 by default!"
     assert "float" not in v24_ufs_nc and "double" not in v24_ufs_nc, "FP_ARITH=0 violation in ufs v24!"
     # Quiesce & hc_put_back restore hooks
     put_back_fn = between(ufshc_s, "static void\nhc_put_back(", "static void\nhc_put_back_print(")
@@ -350,23 +353,23 @@ static bool mock_rcg_switch(struct mock_ufs_hw *hw, bool to_low) {{
     return true;
 }}
 
-static void mock_ufs_downscale_and_ah8(struct mock_ufs_hw *hw, bool panel_dark,
+static void mock_ufs_downscale_and_ah8(struct mock_ufs_hw *hw, bool panel_dark, uint64_t uptime_us,
     uint32_t hc_inf, uint32_t io_inf, bool scale_en, bool ah8_en, uint32_t boot_ahit) {{
     hw->log_n = 0;
-    if (ufs_v24_can_downscale(scale_en, hw->scaled_down, hc_inf, io_inf, hw->utrldbr, hw->utmrldbr)) {{
-        /* STEP 1: Frequency down FIRST */
+    if (ufs_v24_can_downscale(scale_en, hw->scaled_down, panel_dark, uptime_us, hc_inf, io_inf, hw->utrldbr, hw->utmrldbr)) {{
+        /* STEP 1: Frequency down FIRST (same GPLL4 src=5, div2=7 -> 201.5 MHz) */
         assert(mock_rcg_switch(hw, true));
-        /* STEP 2: Voltage down SECOND (only after all RCGs at 100 MHz!) */
+        /* STEP 2: Voltage down SECOND (only after all RCGs at 201.5 MHz!) */
         for (int i = 0; i < 3; i++) {{
-            assert((hw->rcg_cfg[i] & UFS_RCG_CFG_MASK) == UFS_RCG_CFG_100MHZ);
+            assert((hw->rcg_cfg[i] & UFS_RCG_CFG_MASK) == UFS_RCG_CFG_SVS_201MHZ);
         }}
-        hw->cx_lvl = HAKIOS_RPMPD_LEVEL_LOW_SVS;
-        hw->mx_lvl = HAKIOS_RPMPD_LEVEL_LOW_SVS;
+        hw->cx_lvl = HAKIOS_RPMPD_LEVEL_SVS;
+        hw->mx_lvl = HAKIOS_RPMPD_LEVEL_SVS;
         hw_record(hw, OP_VOLT_LOW);
         hw->scaled_down = true;
     }}
     if (ufs_v24_can_program_ah8(ah8_en && (hw->cap & UFSHC_CAP_AH8) && hw->ver >= 0x200u && (hw->hce & 1u),
-            hc_inf, io_inf, hw->utrldbr, hw->utmrldbr)) {{
+            panel_dark, uptime_us, hc_inf, io_inf, hw->utrldbr, hw->utmrldbr)) {{
         uint32_t want = ufs_v24_target_ahit(true, ah8_en, panel_dark, boot_ahit);
         hw->ah8_cfg |= UFS_HW_CLK_CTRL_EN;
         hw->ahit = want;
@@ -396,13 +399,13 @@ static void mock_ufs_upscale(struct mock_ufs_hw *hw, bool panel_dark, bool force
         /* STEP 3: Frequency up SECOND */
         assert(mock_rcg_switch(hw, false));
         hw->scaled_down = false;
-        if (ungated && !force_full && hw->ah8_active) {{
-            hw->ah8_cfg |= UFS_HW_CLK_CTRL_EN;
-            hw->ahit = UFS_AHIT_BRIGHT;
-            hw_record(hw, OP_AH8_ON);
+        if (ungated && hw->ah8_active && hw->utrldbr == 0u && hw->utmrldbr == 0u) {{
+            hw->ahit = boot_ahit;
+            hw->ah8_cfg = boot_cfg;
+            hw->ah8_active = false;
         }}
     }}
-    if (force_full && hw->ah8_active && hw->utrldbr == 0u && hw->utmrldbr == 0u) {{
+    if ((force_full || !panel_dark) && hw->ah8_active && hw->utrldbr == 0u && hw->utmrldbr == 0u) {{
         hw->ahit = boot_ahit;
         hw->ah8_cfg = boot_cfg;
         hw->ah8_active = false;
@@ -410,11 +413,11 @@ static void mock_ufs_upscale(struct mock_ufs_hw *hw, bool panel_dark, bool force
 }}
 
 static void test_ufs_vf_and_ah8(void) {{
-    /* Verify low_cfg preserves upper MODE/flags while swapping SRC_SEL+HID_DIV to 100 MHz */
+    /* Verify low_cfg preserves upper MODE/flags while swapping SRC_SEL+HID_DIV to 201.5 MHz (same GPLL4 src=5) */
     uint32_t saved_403 = (2u << 12) | (5u << 8) | 3u; /* MODE=2, src=5, div2=3 */
-    uint32_t low_100 = ufs_v24_rcg_low_cfg(saved_403);
-    assert((low_100 & ~UFS_RCG_CFG_MASK) == (2u << 12));
-    assert((low_100 & UFS_RCG_CFG_MASK) == ((6u << 8) | 5u));
+    uint32_t low_201 = ufs_v24_rcg_low_cfg(saved_403);
+    assert((low_201 & ~UFS_RCG_CFG_MASK) == (2u << 12));
+    assert((low_201 & UFS_RCG_CFG_MASK) == ((5u << 8) | 7u));
 
     /* Verify AHIT targets */
     assert(ufs_v24_target_ahit(true, true, false, 0u) == 0x0c0fu); /* 15 ms bright */
@@ -424,64 +427,78 @@ static void test_ufs_vf_and_ah8(void) {{
 
     struct mock_ufs_hw hw = {{0}};
     hw.cap = UFSHC_CAP_AH8 | (1u << 24) | 31u;
-    hw.ver = 0x310u;
+    hw.ver = 0x400u;
     hw.hce = 1u;
     hw.ahit = 0u;
-    hw.ah8_cfg = 0x01u;
+    hw.ah8_cfg = 0x1800u;
     hw.cx_lvl = HAKIOS_RPMPD_LEVEL_NOM;
     hw.mx_lvl = HAKIOS_RPMPD_LEVEL_NOM;
     hw.hibern8_clk_gated = true;
     for (int i = 0; i < 3; i++) hw.saved_cfg[i] = hw.rcg_cfg[i] = saved_403;
 
-    /* Active doorbell blocks BOTH downscale and AH8 write */
+    /* 1. Boot grace (< 60 s): MUST block BOTH downscale and AH8 even if dark! */
+    mock_ufs_downscale_and_ah8(&hw, true, 1000000ULL, 0u, 0u, true, true, 0u);
+    assert(!hw.scaled_down && !hw.ah8_active && hw.cx_lvl == HAKIOS_RPMPD_LEVEL_NOM);
+    mock_ufs_downscale_and_ah8(&hw, true, 59999999ULL, 0u, 0u, true, true, 0u);
+    assert(!hw.scaled_down && !hw.ah8_active && hw.cx_lvl == HAKIOS_RPMPD_LEVEL_NOM);
+
+    /* 2. Bright screen (>= 60 s): MUST block BOTH downscale and AH8 (zero bright RPMh churn)! */
+    mock_ufs_downscale_and_ah8(&hw, false, 90000000ULL, 0u, 0u, true, true, 0u);
+    assert(!hw.scaled_down && !hw.ah8_active && hw.cx_lvl == HAKIOS_RPMPD_LEVEL_NOM);
+
+    /* 3. Active doorbell blocks BOTH downscale and AH8 write */
     hw.utrldbr = 1u;
-    mock_ufs_downscale_and_ah8(&hw, true, 0u, 0u, true, true, 0u);
+    mock_ufs_downscale_and_ah8(&hw, true, 90000000ULL, 0u, 0u, true, true, 0u);
     assert(!hw.scaled_down && !hw.ah8_active && hw.cx_lvl == HAKIOS_RPMPD_LEVEL_NOM);
     hw.utrldbr = 0u;
 
-    /* Idle dark -> STRICT ORDER: OP_RCG_LOW -> OP_VOLT_LOW -> OP_AH8_ON */
-    mock_ufs_downscale_and_ah8(&hw, true, 0u, 0u, true, true, 0u);
+    /* 4. Post-boot (>= 60 s) dark idle -> STRICT ORDER: OP_RCG_LOW (201M) -> OP_VOLT_LOW (SVS 128) -> OP_AH8_ON */
+    mock_ufs_downscale_and_ah8(&hw, true, 60000000ULL, 0u, 0u, true, true, 0u);
     assert(hw.scaled_down && hw.ah8_active && hw.ahit == 0x0c05u && (hw.ah8_cfg & 0x3cu) == 0x3cu);
     assert(hw.log_n == 3 && hw.log[0] == OP_RCG_LOW && hw.log[1] == OP_VOLT_LOW && hw.log[2] == OP_AH8_ON);
 
-    /* Dark background I/O keeps 100 MHz / LOW_SVS (no SoC NOM bump!) */
-    mock_ufs_upscale(&hw, true, false, 0u, 0x01u);
-    assert(hw.scaled_down && hw.cx_lvl == HAKIOS_RPMPD_LEVEL_LOW_SVS && hw.log_n == 0);
+    /* 5. Dark background I/O keeps 201.5 MHz / SVS (128) (no SoC NOM bump!) */
+    mock_ufs_upscale(&hw, true, false, 0u, 0x1800u);
+    assert(hw.scaled_down && hw.cx_lvl == HAKIOS_RPMPD_LEVEL_SVS && hw.log_n == 0);
 
-    /* Bright I/O with Hibern8 ROOT_OFF=1 -> STRICT ORDER: OP_VOLT_HIGH -> OP_AH8_OFF -> OP_RCG_HIGH -> OP_AH8_ON */
-    mock_ufs_upscale(&hw, false, false, 0u, 0x01u);
-    assert(!hw.scaled_down && hw.cx_lvl == HAKIOS_RPMPD_LEVEL_NOM && hw.ahit == 0x0c0fu);
-    assert(hw.log_n == 4 && hw.log[0] == OP_VOLT_HIGH && hw.log[1] == OP_AH8_OFF &&
-           hw.log[2] == OP_RCG_HIGH && hw.log[3] == OP_AH8_ON);
+    /* 6. Bright I/O with Hibern8 ROOT_OFF=1 -> STRICT ORDER: OP_VOLT_HIGH -> OP_AH8_OFF -> OP_RCG_HIGH; AH8 disarmed */
+    mock_ufs_upscale(&hw, false, false, 0u, 0x1800u);
+    assert(!hw.scaled_down && !hw.ah8_active && hw.cx_lvl == HAKIOS_RPMPD_LEVEL_NOM && hw.ahit == 0u && hw.ah8_cfg == 0x1800u);
+    assert(hw.log_n == 3 && hw.log[0] == OP_VOLT_HIGH && hw.log[1] == OP_AH8_OFF && hw.log[2] == OP_RCG_HIGH);
     for (int i = 0; i < 3; i++) assert(hw.rcg_cfg[i] == saved_403);
 
-    /* Quiesce from dark scaled-down restores NOM + 403 MHz + exact boot AHIT & AH8_CFG */
-    mock_ufs_downscale_and_ah8(&hw, true, 0u, 0u, true, true, 0u);
-    assert(hw.scaled_down && hw.ah8_active);
-    mock_ufs_upscale(&hw, true, true, 0u, 0x01u);
-    assert(!hw.scaled_down && !hw.ah8_active && hw.cx_lvl == HAKIOS_RPMPD_LEVEL_NOM &&
-           hw.mx_lvl == HAKIOS_RPMPD_LEVEL_NOM && hw.ahit == 0u && hw.ah8_cfg == 0x01u);
+    /* 7. Default mode (ufs_scale=1, ufs_ah8=0): scales to 201M/SVS on dark idle, NEVER touches AHIT/AH8_CFG! */
+    mock_ufs_downscale_and_ah8(&hw, true, 120000000ULL, 0u, 0u, true, false, 0u);
+    assert(hw.scaled_down && !hw.ah8_active && hw.ahit == 0u && hw.ah8_cfg == 0x1800u && hw.cx_lvl == HAKIOS_RPMPD_LEVEL_SVS);
 
-    /* 20,000-step randomized fuzz checking VF & AH8 invariants under every transition */
+    /* 8. Quiesce from dark scaled-down restores NOM + 403 MHz + exact boot AHIT & AH8_CFG */
+    mock_ufs_upscale(&hw, true, true, 0u, 0x1800u);
+    assert(!hw.scaled_down && !hw.ah8_active && hw.cx_lvl == HAKIOS_RPMPD_LEVEL_NOM &&
+           hw.mx_lvl == HAKIOS_RPMPD_LEVEL_NOM && hw.ahit == 0u && hw.ah8_cfg == 0x1800u);
+
+    /* 9. 20,000-step randomized fuzz checking boot grace, dark-only & VF invariants */
     uint32_t rng = 0x55465334u;
     for (int i = 0; i < 20000; i++) {{
         rng = rng * 1664525u + 1013904223u;
         bool dark = (rng & 1u) != 0u;
         bool busy = ((rng >> 1) & 1u) != 0u;
         bool quiesce = ((rng >> 2) & 63u) == 0u;
+        bool ah8_opt = ((rng >> 9) & 3u) == 0u;
+        uint64_t up = ((rng >> 11) & 3u) == 0u ? 15000000ULL : 90000000ULL;
         uint32_t db = ((rng >> 8) & 7u) == 0u ? 1u : 0u;
         hw.utrldbr = db;
         if (quiesce) {{
             hw.utrldbr = 0u;
-            mock_ufs_upscale(&hw, dark, true, 0u, 0x01u);
-            assert(!hw.scaled_down && hw.cx_lvl == HAKIOS_RPMPD_LEVEL_NOM && hw.ahit == 0u && hw.ah8_cfg == 0x01u);
+            mock_ufs_upscale(&hw, dark, true, 0u, 0x1800u);
+            assert(!hw.scaled_down && !hw.ah8_active && hw.cx_lvl == HAKIOS_RPMPD_LEVEL_NOM && hw.ahit == 0u && hw.ah8_cfg == 0x1800u);
         }} else if (busy) {{
-            mock_ufs_upscale(&hw, dark, false, 0u, 0x01u);
+            mock_ufs_upscale(&hw, dark, false, 0u, 0x1800u);
         }} else {{
-            mock_ufs_downscale_and_ah8(&hw, dark, 0u, 0u, true, true, 0u);
+            mock_ufs_downscale_and_ah8(&hw, dark, up, 0u, 0u, true, ah8_opt, 0u);
         }}
-        /* Global safety invariant: NEVER at 403 MHz while voltage < NOM! */
-        if ((hw.rcg_cfg[0] & UFS_RCG_CFG_MASK) != UFS_RCG_CFG_100MHZ) {{
+        /* Global safety invariant: NEVER at 403 MHz while voltage < NOM, NEVER below SVS (128)! */
+        assert(hw.cx_lvl >= HAKIOS_RPMPD_LEVEL_SVS && hw.mx_lvl >= HAKIOS_RPMPD_LEVEL_SVS);
+        if ((hw.rcg_cfg[0] & UFS_RCG_CFG_MASK) != UFS_RCG_CFG_SVS_201MHZ) {{
             assert(hw.cx_lvl >= HAKIOS_RPMPD_LEVEL_NOM && hw.mx_lvl >= HAKIOS_RPMPD_LEVEL_NOM);
         }}
     }}
