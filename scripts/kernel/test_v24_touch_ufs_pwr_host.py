@@ -145,6 +145,9 @@ def test_static_hygiene() -> None:
     assert "UFS_V24_BOOT_GRACE_US" in v24_ufs_nc
     assert "UFS_RCG_CFG_SVS_201MHZ" in v24_ufs_nc
     assert "ah8_arg = 0u" in v24_ufs_nc, "v24-r2 must keep ufs_ah8=0 by default!"
+    assert "ufshc_v24_on_busy_locked(" in ufshc_s, "v24-r3 must serialize busy upscale under ufs_power_lock!"
+    assert "ufshc_v24_on_io_error(" in v24_ufs_nc, "v24-r3 must expose ufshc_v24_on_io_error self-healing latch!"
+    assert "io_err_latch=" in v24_ufs_sec, "v24-r3 must expose io_err_latch in sysctl!"
     assert "float" not in v24_ufs_nc and "double" not in v24_ufs_nc, "FP_ARITH=0 violation in ufs v24!"
     # Quiesce & hc_put_back restore hooks
     put_back_fn = between(ufshc_s, "static void\nhc_put_back(", "static void\nhc_put_back_print(")
@@ -405,7 +408,7 @@ static void mock_ufs_upscale(struct mock_ufs_hw *hw, bool panel_dark, bool force
             hw->ah8_active = false;
         }}
     }}
-    if ((force_full || !panel_dark) && hw->ah8_active && hw->utrldbr == 0u && hw->utmrldbr == 0u) {{
+    if (hw->ah8_active && hw->utrldbr == 0u && hw->utmrldbr == 0u) {{
         hw->ahit = boot_ahit;
         hw->ah8_cfg = boot_cfg;
         hw->ah8_active = false;
@@ -457,9 +460,17 @@ static void test_ufs_vf_and_ah8(void) {{
     assert(hw.scaled_down && hw.ah8_active && hw.ahit == 0x0c05u && (hw.ah8_cfg & 0x3cu) == 0x3cu);
     assert(hw.log_n == 3 && hw.log[0] == OP_RCG_LOW && hw.log[1] == OP_VOLT_LOW && hw.log[2] == OP_AH8_ON);
 
-    /* 5. Dark background I/O keeps 201.5 MHz / SVS (128) (no SoC NOM bump!) */
+    /* 5. v24-r3: Dark background I/O MUST upscale to 403 MHz / NOM (256) BEFORE I/O!
+     * (SM8750 UFS 4.0 HS-Gear5 + REG_UFS_SYS1CLK_1US expect 403 MHz / NOM during transfer;
+     *  50 ms after I/O finishes, dark idle drops right back to 201.5 MHz / SVS (128).) */
     mock_ufs_upscale(&hw, true, false, 0u, 0x1800u);
-    assert(hw.scaled_down && hw.cx_lvl == HAKIOS_RPMPD_LEVEL_SVS && hw.log_n == 0);
+    assert(!hw.scaled_down && !hw.ah8_active && hw.cx_lvl == HAKIOS_RPMPD_LEVEL_NOM && hw.mx_lvl == HAKIOS_RPMPD_LEVEL_NOM);
+    assert(hw.log_n == 3 && hw.log[0] == OP_VOLT_HIGH && hw.log[1] == OP_AH8_OFF && hw.log[2] == OP_RCG_HIGH);
+    for (int i = 0; i < 3; i++) assert(hw.rcg_cfg[i] == saved_403);
+
+    /* 5b. Re-enter dark idle -> drops back to 201.5 MHz / SVS (128), then bright I/O upscales cleanly */
+    mock_ufs_downscale_and_ah8(&hw, true, 70000000ULL, 0u, 0u, true, true, 0u);
+    assert(hw.scaled_down && hw.ah8_active && hw.cx_lvl == HAKIOS_RPMPD_LEVEL_SVS);
 
     /* 6. Bright I/O with Hibern8 ROOT_OFF=1 -> STRICT ORDER: OP_VOLT_HIGH -> OP_AH8_OFF -> OP_RCG_HIGH; AH8 disarmed */
     mock_ufs_upscale(&hw, false, false, 0u, 0x1800u);

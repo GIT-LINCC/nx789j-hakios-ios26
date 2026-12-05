@@ -927,7 +927,8 @@ static uint64_t ufs_bw_last, ufs_bw_ons, ufs_bw_offs;
 static thread_call_t ufs_idle_call;
 
 extern void ufshc_v24_on_resident(vm_offset_t gcc_page, uint32_t boot_lvl) __attribute__((weak));
-extern void ufshc_v24_on_busy(void) __attribute__((weak));
+extern bool ufshc_v24_needs_busy_wake(void) __attribute__((weak));
+extern void ufshc_v24_on_busy_locked(void) __attribute__((weak));
 extern void ufshc_v24_on_idle_locked(void) __attribute__((weak));
 extern void ufshc_v24_on_quiesce(void) __attribute__((weak));
 
@@ -994,7 +995,9 @@ ufshc_power_idle_cb(__unused thread_call_param_t p0, __unused thread_call_param_
 				hc_say("ufs: native: bandwidth given back after %u ms idle: %s\n",
 				    UFS_GATING_DELAY_MS, ok ? "ok" : "a request failed");
 			}
-			if (ufshc_v24_on_idle_locked != NULL) {
+			if (ufshc_v24_on_idle_locked != NULL &&
+			    os_atomic_load(&hc_in_flight, acquire) == 0 &&
+			    os_atomic_load(&ufs_io_in_flight, acquire) == 0) {
 				ufshc_v24_on_idle_locked();
 			}
 		} else if (ufs_idle_call != NULL) {
@@ -1055,17 +1058,20 @@ ufshc_power_busy(void)
 	uint64_t now;
 
 	if (ufs_power_enabled && !hc_dead && !hc_closed && !ufs_power_quiesced &&
-	    ufshc_v24_on_busy != NULL) {
-		ufshc_v24_on_busy();
-	}
-	if (ufs_power_enabled && !hc_dead && !hc_closed && !ufs_power_quiesced && !os_atomic_load(&ufs_bw_on, acquire)) {
+	    (!os_atomic_load(&ufs_bw_on, acquire) ||
+	     (ufshc_v24_needs_busy_wake != NULL && ufshc_v24_needs_busy_wake()))) {
 		lck_mtx_lock(&ufs_power_lock);
-		if (!ufs_bw_on && !hc_dead && !hc_closed && !ufs_power_quiesced) {
-			bool ok = ufshc_power_bandwidth(true);
-			os_atomic_store(&ufs_bw_on, true, release);
-			if (ufs_bw_ons++ == 0) {
-				hc_say("ufs: native: bandwidth asked (MODE_MAX peak %u KB/s on ufs-ddr, cpu-ufs enabled): %s\n",
-				    UFS_MEM_PEAK_KBPS, ok ? "ok" : "a request failed");
+		if (!hc_dead && !hc_closed && !ufs_power_quiesced) {
+			if (ufshc_v24_on_busy_locked != NULL) {
+				ufshc_v24_on_busy_locked();
+			}
+			if (!ufs_bw_on) {
+				bool ok = ufshc_power_bandwidth(true);
+				os_atomic_store(&ufs_bw_on, true, release);
+				if (ufs_bw_ons++ == 0) {
+					hc_say("ufs: native: bandwidth asked (MODE_MAX peak %u KB/s on ufs-ddr, cpu-ufs enabled): %s\n",
+					    UFS_MEM_PEAK_KBPS, ok ? "ok" : "a request failed");
+				}
 			}
 		}
 		lck_mtx_unlock(&ufs_power_lock);
@@ -1188,7 +1194,12 @@ ufs_v24_target_ahit(bool ah8_supported, bool ah8_enabled, bool panel_dark, uint3
 static inline bool
 ufs_v24_should_upscale_on_busy(bool scaled_down, bool panel_dark, bool force_full)
 {
-	return scaled_down && (force_full || !panel_dark);
+	/* v24-r3: ALWAYS restore 403 MHz / NOM (256) before ANY UFS I/O (bright or dark).
+	 * SM8750 UFS 4.0 HS-Gear5 + REG_UFS_SYS1CLK_1US (0xC0) expect 403 MHz / NOM during transfer;
+	 * dark idle re-enters 201.5 MHz / SVS (128) automatically 50 ms after I/O finishes. */
+	(void)panel_dark;
+	(void)force_full;
+	return scaled_down;
 }
 
 static inline bool
@@ -1225,6 +1236,7 @@ static bool ufs_v24_scale_ready;
 static uint32_t ufs_v24_scaled_down;
 static uint64_t ufs_v24_scale_dn, ufs_v24_scale_up;
 static uint32_t ufs_v24_scale_err;
+static uint32_t ufs_v24_io_err_latch;
 
 static bool ufs_v24_ah8_en;
 static bool ufs_v24_cap_ah8;
@@ -1359,6 +1371,10 @@ ufs_v24_apply_upscale_locked(bool force_full)
 		ufs_ice_mhz = ufs_v24_boot_mhz[2];
 		os_atomic_store(&ufs_v24_scaled_down, 0u, release);
 		ufs_v24_scale_up++;
+		if (ufs_v24_scale_up == 1u) {
+			hc_say("ufs: v24: upscaled back to %d MHz + NOM (%u) (dark=%u)\n",
+			    ufs_axi_mhz, ufs_corner_lvl, panel_dark ? 1u : 0u);
+		}
 	} else {
 		ufs_v24_scale_err++;
 		ufs_v24_scale_ready = false;
@@ -1447,25 +1463,46 @@ ufshc_v24_on_resident(vm_offset_t gcc_page, uint32_t boot_lvl)
 	}
 }
 
+bool
+ufshc_v24_needs_busy_wake(void)
+{
+	return os_atomic_load(&ufs_v24_scaled_down, acquire) != 0u || ufs_v24_ah8_active;
+}
+
 void
-ufshc_v24_on_busy(void)
+ufshc_v24_on_busy_locked(void)
 {
 	if (os_atomic_load(&ufs_v24_scaled_down, acquire) == 0u && !ufs_v24_ah8_active) {
 		return;
 	}
-	{
-		bool panel_dark = (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off());
-		if (panel_dark) {
-			/* Dark-screen background I/O stays at 201 MHz / SVS: avoids NOM bump. */
-			return;
-		}
+	ufs_v24_apply_upscale_locked(true);
+	ufshc_v24_restore_ah8_nolock();
+}
+
+bool
+ufshc_v24_on_io_error(uint64_t status)
+{
+	bool latched = false;
+
+	if (!ufs_power_enabled || ufs_power_quiesced) {
+		return false;
 	}
 	lck_mtx_lock(&ufs_power_lock);
-	if (!hc_dead && !hc_closed && !ufs_power_quiesced) {
-		ufs_v24_apply_upscale_locked(false);
+	if (ufs_v24_scale_dn > 0u &&
+	    (ufs_v24_scale_ready || os_atomic_load(&ufs_v24_scaled_down, acquire) != 0u || ufs_v24_ah8_active)) {
+		ufs_v24_apply_upscale_locked(true);
 		ufshc_v24_restore_ah8_nolock();
+		ufs_v24_scale_ready = false;
+		ufs_v24_ah8_ready = false;
+		ufs_v24_io_err_latch++;
+		latched = true;
 	}
 	lck_mtx_unlock(&ufs_power_lock);
+	if (latched) {
+		hc_say("ufs: v24: loader status=%#llx after scale_dn=%llu -> latched 403 MHz/NOM for rest of boot\n",
+		    (unsigned long long)status, (unsigned long long)ufs_v24_scale_dn);
+	}
+	return latched;
 }
 
 void
@@ -1568,11 +1605,11 @@ ufshc_v24_sysctl_append(char *buf, size_t cap)
 	uint32_t cur_cfg = (ufs_v24_hc != 0) ? ufs_v24_hc_rd(UFSHC_UFS_AH8_CFG) : ufs_v24_boot_ah8_cfg;
 
 	return snprintf(buf, cap,
-	    " scaled=%u scale_dn=%llu scale_up=%llu scale_err=%u cap_ah8=%u ah8_en=%u ahit=0x%x ah8_cfg=0x%x hwcg=0x%x",
+	    " scaled=%u scale_dn=%llu scale_up=%llu scale_err=%u io_err_latch=%u cap_ah8=%u ah8_en=%u ahit=0x%x ah8_cfg=0x%x hwcg=0x%x",
 	    os_atomic_load(&ufs_v24_scaled_down, relaxed) ? 1u : 0u,
 	    (unsigned long long)ufs_v24_scale_dn, (unsigned long long)ufs_v24_scale_up,
-	    ufs_v24_scale_err, ufs_v24_cap_ah8 ? 1u : 0u, ufs_v24_ah8_active ? 1u : 0u,
-	    cur_ahit, cur_cfg, ufs_v24_hwcg_mask);
+	    ufs_v24_scale_err, ufs_v24_io_err_latch, ufs_v24_cap_ah8 ? 1u : 0u,
+	    ufs_v24_ah8_active ? 1u : 0u, cur_ahit, cur_cfg, ufs_v24_hwcg_mask);
 }
 
 static struct hc_slot *

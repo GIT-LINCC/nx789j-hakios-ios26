@@ -54,6 +54,7 @@ void ufshc_power_init(void);
 void ufshc_power_io_begin(void);
 void ufshc_power_io_end(void);
 void ufshc_power_quiesce(void);
+bool ufshc_v24_on_io_error(uint64_t status);
 void redwood_ufs_quiesce(void);
 
 #endif

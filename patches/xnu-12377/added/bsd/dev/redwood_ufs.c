@@ -464,6 +464,7 @@ ufs_request(uint32_t op, uint32_t part, uint64_t lba, uint64_t count, uint8_t *d
 	uint64_t bytes = count * ufs_page->part[part].block_size, started, waited_ms = 0;
 	uint32_t seq = ++ufs_seq;
 	int64_t status;
+	bool retried_v24 = false;
 
 	if (op != BLOCK_OP_READ) {
 		int gate_err = ufs_efs_gate_part(part, (enum hakios_bb_efs_op)op, lba, count, "ufs_request");
@@ -495,6 +496,7 @@ ufs_request(uint32_t op, uint32_t part, uint64_t lba, uint64_t count, uint8_t *d
 		FlushPoC_DcacheRegion((vm_offset_t)ufs_buffer, (size_t)bytes);
 		ufs_last_part = ~0u;
 	}
+retry_v24:
 	ufs_page->ask.part = part;
 	ufs_page->ask.lba = lba;
 	ufs_page->ask.count = count;
@@ -543,6 +545,14 @@ ufs_request(uint32_t op, uint32_t part, uint64_t lba, uint64_t count, uint8_t *d
 	}
 	status = ufs_page->answer.status;
 	if (status != 0) {
+		if (!retried_v24 && ufshc_v24_on_io_error((uint64_t)status) && op == BLOCK_OP_READ &&
+		    !ufs_dead && !ufs_closing) {
+			retried_v24 = true;
+			IOSleep(5);
+			seq = ++ufs_seq;
+			waited_ms = 0;
+			goto retry_v24;
+		}
 		printf("ufs: %s: blocks %llu..%llu: the loader's %s failed (status %llx)\n",
 		    ufs_page->part[part].name, lba, lba + count - 1,
 		    op == BLOCK_OP_WRITE ? "write" : "read", (uint64_t)status);
