@@ -152,6 +152,7 @@ rwnfc_hw_reset(struct rwnfc_ctx *ctx, enum rwnfc_chip_type chip)
 	ctx->powered = true;
 	ctx->nci_ready = false;
 	ctx->polling = false;
+	ctx->disc_pending = false;
 	return 0;
 }
 
@@ -167,6 +168,7 @@ rwnfc_power_down(struct rwnfc_ctx *ctx)
 	ctx->powered = false;
 	ctx->nci_ready = false;
 	ctx->polling = false;
+	ctx->disc_pending = false;
 	return 0;
 }
 
@@ -392,6 +394,7 @@ rwnfc_xchg_cmd(struct rwnfc_ctx *ctx, const uint8_t *cmd, uint32_t cmd_len,
 		return rc;
 	}
 	uint8_t tx_mt = (uint8_t)(cmd[0] >> 5);
+	bool tx_pbf = (cmd[0] & 0x10u) != 0u;
 	uint8_t want_gid = cmd[0] & 0x0fu;
 	uint8_t want_oid = cmd[1];
 
@@ -404,8 +407,19 @@ rwnfc_xchg_cmd(struct rwnfc_ctx *ctx, const uint8_t *cmd, uint32_t cmd_len,
 		uint8_t mt = (uint8_t)(rsp[0] >> 5);
 		uint8_t gid = rsp[0] & 0x0fu;
 		uint8_t oid = rsp[1];
-		if ((tx_mt == RWNFC_NCI_MT_DATA && mt == RWNFC_NCI_MT_DATA && gid == want_gid) ||
-		    (tx_mt != RWNFC_NCI_MT_DATA && mt == RWNFC_NCI_MT_RSP && gid == want_gid && oid == want_oid)) {
+		bool match = false;
+		if (tx_mt == RWNFC_NCI_MT_DATA) {
+			if (tx_pbf) {
+				/* Intermediate segmented TX (PBF=1) expects CORE_CONN_CREDITS_NTF (60 06) */
+				match = (mt == RWNFC_NCI_MT_NTF && gid == RWNFC_NCI_GID_CORE &&
+				         oid == RWNFC_OID_CORE_CONN_CREDITS);
+			} else {
+				match = (mt == RWNFC_NCI_MT_DATA && gid == want_gid);
+			}
+		} else {
+			match = (mt == RWNFC_NCI_MT_RSP && gid == want_gid && oid == want_oid);
+		}
+		if (match) {
 			if (rsp_len != NULL) {
 				*rsp_len = got;
 			}
@@ -528,30 +542,112 @@ rwnfc_auto_probe_and_init(struct rwnfc_ctx *ctx)
 	return -ENODEV;
 }
 
+static uint8_t
+rwnfc_proto_select_iface(uint8_t proto, uint8_t *iface_out)
+{
+	switch (proto) {
+	case RWNFC_PROTO_ISO_DEP:
+		*iface_out = RWNFC_IFACE_ISO_DEP;
+		return 4u;
+	case RWNFC_PROTO_T2T:
+	case RWNFC_PROTO_T3T:
+		*iface_out = RWNFC_IFACE_FRAME;
+		return 3u;
+	case RWNFC_PROTO_T5T:
+		*iface_out = RWNFC_IFACE_FRAME;
+		return 2u;
+	default:
+		*iface_out = RWNFC_IFACE_FRAME;
+		return 1u;
+	}
+}
+
+static void
+rwnfc_handle_discover_ntf(struct rwnfc_ctx *ctx, const uint8_t *frame, uint32_t len)
+{
+	/*
+	 * NCI 2.0 Section 7.2.2 RF_DISCOVER_NTF (61 04):
+	 *   body: [0]=RF_Disc_ID, [1]=RF_Protocol, [2]=RF_Tech_Mode,
+	 *         [3]=Tech_Params_Len, [4..4+tlen-1]=Tech_Params, [4+tlen]=Ntf_Type
+	 *   Ntf_Type: 0x00=Last, 0x01=Last(limit), 0x02=More to follow.
+	 */
+	if (ctx == NULL || frame == NULL || len < 8u ||
+	    frame[0] != 0x61u || frame[1] != RWNFC_OID_RF_DISCOVER_SELECT) {
+		return;
+	}
+	const uint8_t *p = frame + 3u;
+	uint32_t plen = len - 3u;
+	uint32_t tlen = p[3];
+	if (4u + tlen >= plen) {
+		return;
+	}
+	uint8_t disc_id = p[0];
+	uint8_t proto = p[1];
+	uint8_t ntf_type = p[4u + tlen];
+	uint8_t iface = RWNFC_IFACE_FRAME;
+	uint8_t prio = rwnfc_proto_select_iface(proto, &iface);
+
+	if (!ctx->disc_pending || prio > ctx->disc_best_prio) {
+		ctx->disc_pending = true;
+		ctx->disc_best_id = disc_id;
+		ctx->disc_best_proto = proto;
+		ctx->disc_best_iface = iface;
+		ctx->disc_best_prio = prio;
+	}
+
+	if (ntf_type != 0x02u && ctx->disc_pending) {
+		uint8_t sel_cmd[6] = {
+			0x21u, RWNFC_OID_RF_DISCOVER_SELECT, 0x03u,
+			ctx->disc_best_id, ctx->disc_best_proto, ctx->disc_best_iface,
+		};
+		uint8_t rsp[RWNFC_NCI_MAX_FRAME];
+		uint32_t rlen = 0u;
+		ctx->disc_pending = false;
+		(void)rwnfc_xchg_cmd(ctx, sel_cmd, sizeof(sel_cmd), rsp, sizeof(rsp), &rlen, 150u);
+	}
+}
+
 int
 rwnfc_start_discovery(struct rwnfc_ctx *ctx)
 {
 	if (ctx == NULL || !ctx->nci_ready) {
 		return -ENODEV;
 	}
-	/* 1. RF_DISCOVER_MAP_CMD: T2T->Frame, T3T->Frame, ISO-DEP->ISO-DEP, T5T->Frame */
-	static const uint8_t map_cmd[] = {
+	ctx->disc_pending = false;
+
+	/* 1. RF_DISCOVER_MAP_CMD: try T2T+T3T+ISO-DEP+T5T, fallback to T2T+ISO-DEP if T5T/T3T unsupported */
+	static const uint8_t map_full[] = {
 		0x21u, RWNFC_OID_RF_DISCOVER_MAP, 13u,
-		4u, /* 4 mapping entries */
+		4u,
 		RWNFC_PROTO_T2T,     0x01u, RWNFC_IFACE_FRAME,
 		RWNFC_PROTO_T3T,     0x01u, RWNFC_IFACE_FRAME,
 		RWNFC_PROTO_ISO_DEP, 0x01u, RWNFC_IFACE_ISO_DEP,
 		RWNFC_PROTO_T5T,     0x01u, RWNFC_IFACE_FRAME,
 	};
+	static const uint8_t map_ab[] = {
+		0x21u, RWNFC_OID_RF_DISCOVER_MAP, 7u,
+		2u,
+		RWNFC_PROTO_T2T,     0x01u, RWNFC_IFACE_FRAME,
+		RWNFC_PROTO_ISO_DEP, 0x01u, RWNFC_IFACE_ISO_DEP,
+	};
 	uint8_t rsp[RWNFC_NCI_MAX_FRAME];
 	uint32_t rlen = 0u;
-	int rc = rwnfc_xchg_cmd(ctx, map_cmd, sizeof(map_cmd), rsp, sizeof(rsp), &rlen, 150u);
-	if (rc != 0 || rlen < 4u || rsp[3] != RWNFC_STATUS_OK) {
-		return rc != 0 ? rc : -EIO;
+	int rc = rwnfc_xchg_cmd(ctx, map_full, sizeof(map_full), rsp, sizeof(rsp), &rlen, 150u);
+	if (rc != 0) {
+		return rc;
+	}
+	if (rlen < 4u || rsp[3] != RWNFC_STATUS_OK) {
+		rc = rwnfc_xchg_cmd(ctx, map_ab, sizeof(map_ab), rsp, sizeof(rsp), &rlen, 150u);
+		if (rc != 0 || rlen < 4u || rsp[3] != RWNFC_STATUS_OK) {
+			return rc != 0 ? rc : -EIO;
+		}
 	}
 
-	/* 2. RF_DISCOVER_CMD: Poll NFC-A, NFC-B, NFC-F, NFC-V (freq=1 each) */
-	static const uint8_t disc_cmd[] = {
+	/*
+	 * 2. RF_DISCOVER_CMD: try full Poll [NFC-A, NFC-B, NFC-F, NFC-V]; if NFCC rejects NFC-V (0x06)
+	 *    or NFC-F (0x02) with STATUS != OK, fall back to core ISO-14443 [NFC-A 0x00, NFC-B 0x01].
+	 */
+	static const uint8_t disc_full[] = {
 		0x21u, RWNFC_OID_RF_DISCOVER, 9u,
 		4u,
 		RWNFC_TECH_A_PASSIVE_POLL, 1u,
@@ -559,9 +655,21 @@ rwnfc_start_discovery(struct rwnfc_ctx *ctx)
 		RWNFC_TECH_F_PASSIVE_POLL, 1u,
 		RWNFC_TECH_V_PASSIVE_POLL, 1u,
 	};
-	rc = rwnfc_xchg_cmd(ctx, disc_cmd, sizeof(disc_cmd), rsp, sizeof(rsp), &rlen, 150u);
-	if (rc != 0 || rlen < 4u || rsp[3] != RWNFC_STATUS_OK) {
-		return rc != 0 ? rc : -EIO;
+	static const uint8_t disc_ab[] = {
+		0x21u, RWNFC_OID_RF_DISCOVER, 5u,
+		2u,
+		RWNFC_TECH_A_PASSIVE_POLL, 1u,
+		RWNFC_TECH_B_PASSIVE_POLL, 1u,
+	};
+	rc = rwnfc_xchg_cmd(ctx, disc_full, sizeof(disc_full), rsp, sizeof(rsp), &rlen, 150u);
+	if (rc != 0) {
+		return rc;
+	}
+	if (rlen < 4u || rsp[3] != RWNFC_STATUS_OK) {
+		rc = rwnfc_xchg_cmd(ctx, disc_ab, sizeof(disc_ab), rsp, sizeof(rsp), &rlen, 150u);
+		if (rc != 0 || rlen < 4u || rsp[3] != RWNFC_STATUS_OK) {
+			return rc != 0 ? rc : -EIO;
+		}
 	}
 	ctx->polling = true;
 	return 0;
@@ -579,6 +687,7 @@ rwnfc_stop_discovery(struct rwnfc_ctx *ctx)
 	uint32_t rlen = 0u;
 	int rc = rwnfc_xchg_cmd(ctx, deact_cmd, sizeof(deact_cmd), rsp, sizeof(rsp), &rlen, 150u);
 	ctx->polling = false;
+	ctx->disc_pending = false;
 	return rc;
 }
 
@@ -605,6 +714,9 @@ rwnfc_poll_once(struct rwnfc_ctx *ctx, uint32_t timeout_ms)
 		}
 	}
 	(void)rwnfc_rxq_push(ctx, frame, flen);
+	if (mt == RWNFC_NCI_MT_NTF && gid == RWNFC_NCI_GID_RF && oid == RWNFC_OID_RF_DISCOVER_SELECT) {
+		rwnfc_handle_discover_ntf(ctx, frame, flen);
+	}
 	return 0;
 }
 

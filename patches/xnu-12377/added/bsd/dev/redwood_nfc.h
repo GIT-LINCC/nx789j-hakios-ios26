@@ -62,6 +62,7 @@
 /* NCI RF OIDs */
 #define RWNFC_OID_RF_DISCOVER_MAP   0x00u
 #define RWNFC_OID_RF_DISCOVER       0x03u
+#define RWNFC_OID_RF_DISCOVER_SELECT 0x04u  /* CMD/RSP: RF_DISCOVER_SELECT; NTF: RF_DISCOVER_NTF */
 #define RWNFC_OID_RF_INTF_ACTIVATED 0x05u
 #define RWNFC_OID_RF_DEACTIVATE     0x06u
 
@@ -182,6 +183,13 @@ struct rwnfc_ctx {
 	int32_t  last_err;
 
 	struct rwnfc_tag_info last_tag;
+
+	/* Multi-protocol RF_DISCOVER_NTF (61 04) host-select candidate state */
+	bool     disc_pending;
+	uint8_t  disc_best_id;
+	uint8_t  disc_best_proto;
+	uint8_t  disc_best_iface;
+	uint8_t  disc_best_prio;
 
 	/* Bounded NCI RX ring buffer for /dev/redwood-nfc read() */
 	struct rwnfc_nci_frame rx_q[RWNFC_RX_QUEUE_SLOTS];

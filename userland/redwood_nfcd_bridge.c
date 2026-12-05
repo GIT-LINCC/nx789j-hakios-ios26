@@ -1447,11 +1447,14 @@ rwnfc_format_tag_json(const struct rwnfc_tag_info_u *tag, const struct rwnfc_nde
 
 #ifndef NFCD_BRIDGE_HOST_TEST
 static volatile sig_atomic_t g_quit;
+static volatile sig_atomic_t g_timed_out;
 
 static void
 on_sig(int sig)
 {
-	(void)sig;
+	if (sig == SIGALRM) {
+		g_timed_out = 1;
+	}
 	g_quit = 1;
 }
 
@@ -1515,6 +1518,7 @@ main(int argc, char **argv)
 {
 	bool one_shot_probe = false;
 	bool do_ndef_read = false;
+	unsigned int timeout_sec = 0u;
 	const char *write_uri = NULL;
 	const char *write_text = NULL;
 	const char *raw_apdu_hex = NULL;
@@ -1524,6 +1528,14 @@ main(int argc, char **argv)
 			one_shot_probe = true;
 		} else if (strcmp(argv[i], "--read") == 0) {
 			do_ndef_read = true;
+		} else if (strcmp(argv[i], "--timeout") == 0 && i + 1 < argc) {
+			char *endp = NULL;
+			unsigned long v = strtoul(argv[++i], &endp, 10);
+			if (endp == NULL || *endp != '\0' || v == 0ul || v > 3600ul) {
+				fprintf(stderr, "redwood-nfcd-bridge: invalid --timeout (expect 1..3600 sec)\n");
+				return 1;
+			}
+			timeout_sec = (unsigned int)v;
 		} else if (strcmp(argv[i], "--write-uri") == 0 && i + 1 < argc) {
 			write_uri = argv[++i];
 		} else if (strcmp(argv[i], "--write-text") == 0 && i + 1 < argc) {
@@ -1533,8 +1545,15 @@ main(int argc, char **argv)
 		}
 	}
 
-	signal(SIGTERM, on_sig);
-	signal(SIGINT, on_sig);
+	/* Use sigaction with sa_flags = 0 (NO SA_RESTART) so SIGTERM/SIGINT/SIGALRM break blocking read() immediately. */
+	struct sigaction sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = on_sig;
+	sigemptyset(&sa.sa_mask);
+	sa.sa_flags = 0;
+	(void)sigaction(SIGTERM, &sa, NULL);
+	(void)sigaction(SIGINT, &sa, NULL);
+	(void)sigaction(SIGALRM, &sa, NULL);
 
 	int fd = open(RWNFC_DEV_PATH, O_RDWR);
 	if (fd < 0) {
@@ -1547,6 +1566,8 @@ main(int argc, char **argv)
 	if (ioctl(fd, RWNFC_IOC_NCI_INIT, &info) < 0) {
 		fprintf(stderr, "redwood-nfcd-bridge: NCI init failed: %s (chip=%u addr=%#x)\n",
 		    strerror(errno), info.chip_type, info.i2c_addr);
+		uint32_t off = 0u;
+		(void)ioctl(fd, RWNFC_IOC_POWER, &off);
 		close(fd);
 		return 2;
 	}
@@ -1570,15 +1591,23 @@ main(int argc, char **argv)
 	uint32_t en = 1u;
 	if (ioctl(fd, RWNFC_IOC_DISCOVER, &en) < 0) {
 		fprintf(stderr, "redwood-nfcd-bridge: RF discover failed: %s\n", strerror(errno));
+		uint32_t off = 0u;
+		(void)ioctl(fd, RWNFC_IOC_POWER, &off);
 		close(fd);
 		return 3;
 	}
 
+	if (timeout_sec > 0u) {
+		alarm(timeout_sec);
+	}
 	uint32_t last_seq = 0u;
 	while (!g_quit) {
 		uint8_t frame[RWNFC_NCI_MAX_FRAME];
 		ssize_t r = read(fd, frame, sizeof(frame));
 		if (r <= 0) {
+			if (g_quit) {
+				break;
+			}
 			usleep(50000);
 			continue;
 		}
@@ -1630,10 +1659,15 @@ main(int argc, char **argv)
 		}
 	}
 
+	alarm(0);
 	en = 0u;
 	(void)ioctl(fd, RWNFC_IOC_DISCOVER, &en);
 	(void)ioctl(fd, RWNFC_IOC_POWER, &en);
 	close(fd);
+	if (g_timed_out && last_seq == 0u) {
+		fprintf(stderr, "redwood-nfcd-bridge: timed out after %u s (no tag detected)\n", timeout_sec);
+		return 4;
+	}
 	return 0;
 }
 #endif /* NFCD_BRIDGE_HOST_TEST */

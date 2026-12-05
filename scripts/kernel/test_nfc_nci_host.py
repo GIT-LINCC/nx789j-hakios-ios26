@@ -63,10 +63,15 @@ def test_static_redlines():
         "RWNFC_I2C_ADDR_ST21NFC      0x08u",
     ):
         assert expected in h_txt, f"Missing exact NX789J DTS constant: {expected}"
-    # Verify strict default nfc_ctl=0 (zero boot GPIO/I2C touches)
+    # Verify strict default nfc_ctl=0 (zero boot GPIO/I2C touches) and hardened CLI signal/power cleanup
     nfc_txt = NFC_C.read_text(encoding="utf-8")
+    bridge_txt = BRIDGE_C.read_text(encoding="utf-8")
     assert "rwnfc_ctl_mode" in nfc_txt or "nx789j_nfc_ctl" in nfc_txt
-    print("[PASS] Static redlines: CR=0, zero ml_io_unmap, zero FP, exact NX789J DTS pins, default nfc_ctl=0")
+    assert "RWNFC_OID_RF_DISCOVER_SELECT" in h_txt and "RWNFC_OID_RF_DISCOVER_SELECT" in nfc_txt
+    assert "sigaction(SIGTERM" in bridge_txt and "sa.sa_flags = 0;" in bridge_txt
+    assert "signal(SIGTERM" not in bridge_txt, "Must use sigaction(sa_flags=0), not BSD SA_RESTART signal()"
+    assert "--timeout" in bridge_txt and "SIGALRM" in bridge_txt
+    print("[PASS] Static redlines: CR=0, zero ml_io_unmap, zero FP, exact NX789J DTS pins, default nfc_ctl=0 & sigaction")
 
 
 HARNESS_C = r"""
@@ -154,6 +159,11 @@ struct mock_nfc {
 	int      busy_nack_left;   /* Simulate SN300 post-reset I2C read NACKs before ready */
 	int      busy_ff_left;     /* Simulate 0xFF 0xFF 0xFF bus idle reads before ready */
 	bool     force_irq_high;   /* Simulate stuck/early IRQ=1 during read settle */
+	bool     reject_nfcv_disc; /* Reject RF_DISCOVER containing NFC-V (0x06) with STATUS 0x09 */
+	int      disc_cmd_cnt;
+	uint8_t  last_disc_n;
+	int      sel_cmd_cnt;
+	uint8_t  sel_id, sel_proto, sel_iface;
 
 	/* Queued response frames + two-phase I2C read offset */
 	uint8_t  q[16][RWNFC_NCI_MAX_FRAME];
@@ -249,8 +259,44 @@ mock_i2c_write(void *c, uint8_t addr, const uint8_t *buf, uint32_t len)
 		return 0;
 	}
 	if (b0 == 0x21u && (b1 == RWNFC_OID_RF_DISCOVER_MAP || b1 == RWNFC_OID_RF_DISCOVER || b1 == RWNFC_OID_RF_DEACTIVATE)) {
-		uint8_t rsp[4] = { 0x41u, b1, 1u, 0x00u };
+		uint8_t status = 0x00u;
+		if (b1 == RWNFC_OID_RF_DISCOVER) {
+			m->disc_cmd_cnt++;
+			m->last_disc_n = (len >= 4u) ? buf[3] : 0u;
+			if (m->reject_nfcv_disc && m->last_disc_n > 2u) {
+				status = 0x09u; /* STATUS_INVALID_PARAM when NFC-V unsupported */
+			}
+		}
+		uint8_t rsp[4] = { 0x41u, b1, 1u, status };
 		mock_push(m, rsp, sizeof(rsp));
+		return 0;
+	}
+	if (b0 == 0x21u && b1 == RWNFC_OID_RF_DISCOVER_SELECT && len >= 6u) {
+		m->sel_cmd_cnt++;
+		m->sel_id = buf[3];
+		m->sel_proto = buf[4];
+		m->sel_iface = buf[5];
+		static const uint8_t rsp[4] = { 0x41u, RWNFC_OID_RF_DISCOVER_SELECT, 1u, 0x00u };
+		mock_push(m, rsp, sizeof(rsp));
+		/* Emit activated ISO-14443-4A tag for selected disc_id */
+		uint8_t act_ntf[] = {
+			0x61u, 0x05u, 20u,
+			m->sel_id, m->sel_iface, m->sel_proto, RWNFC_TECH_A_PASSIVE_POLL,
+			0xffu, 1u,
+			9u, 0x00u, 0x04u, 4u, 0xcau, 0xfeu, 0xbau, 0xbeu, 1u, 0x20u,
+			0x00u, 0x00u, 0x00u, 0u
+		};
+		mock_push(m, act_ntf, sizeof(act_ntf));
+		return 0;
+	}
+	if ((b0 >> 5) == RWNFC_NCI_MT_DATA) {
+		/* NCI 2.0: PBF=1 intermediate TX only gets CORE_CONN_CREDITS_NTF (60 06); PBF=0 gets 60 06 + DATA */
+		static const uint8_t cred[6] = { 0x60u, 0x06u, 3u, 1u, 0u, 1u };
+		mock_push(m, cred, sizeof(cred));
+		if ((b0 & 0x10u) == 0u) {
+			static const uint8_t reply[5] = { 0x00u, 0x00u, 2u, 0x90u, 0x00u };
+			mock_push(m, reply, sizeof(reply));
+		}
 		return 0;
 	}
 	return 0;
@@ -843,12 +889,77 @@ test_sn300_transient_read_busy_retry(void)
 	printf("[PASS] SN300 transient post-reset I2C read NACK/0xFF retry succeeds cleanly\n");
 }
 
+static void
+test_st21nfc_fallback_discover_and_host_select(void)
+{
+	struct mock_nfc m;
+	memset(&m, 0, sizeof(m));
+	m.active_addr = RWNFC_I2C_ADDR_ST21NFC;
+	m.mfr_id = RWNFC_MFR_ST;
+	m.inject_st_idle = true;
+	m.reject_nfcv_disc = true; /* Reject 4-tech NFC-V discovery -> must fall back to [NFC-A, NFC-B] */
+
+	struct rwnfc_ops ops = {
+		.cookie = &m, .i2c_write = mock_i2c_write, .i2c_read = mock_i2c_read,
+		.set_ven = mock_set_ven, .get_irq = mock_get_irq, .get_clkreq = mock_get_clkreq,
+		.delay_ms = mock_delay_ms,
+	};
+	struct rwnfc_ctx ctx;
+	rwnfc_ctx_init(&ctx, &ops);
+
+	assert(rwnfc_auto_probe_and_init(&ctx) == 0);
+	assert(rwnfc_start_discovery(&ctx) == 0 && ctx.polling);
+	assert(m.disc_cmd_cnt == 2 && m.last_disc_n == 2u);
+
+	/* Multi-protocol card: first MIFARE (0x80, More=0x02), then ISO-DEP (0x04, Last=0x00) */
+	static const uint8_t disc_ntf1[] = {
+		0x61u, 0x04u, 14u,
+		1u, 0x80u, RWNFC_TECH_A_PASSIVE_POLL,
+		9u, 0x00u, 0x04u, 4u, 0xcau, 0xfeu, 0xbau, 0xbeu, 1u, 0x28u,
+		0x02u /* More Notification to follow */
+	};
+	static const uint8_t disc_ntf2[] = {
+		0x61u, 0x04u, 14u,
+		2u, RWNFC_PROTO_ISO_DEP, RWNFC_TECH_A_PASSIVE_POLL,
+		9u, 0x00u, 0x04u, 4u, 0xcau, 0xfeu, 0xbau, 0xbeu, 1u, 0x20u,
+		0x00u /* Last Notification -> must trigger RF_DISCOVER_SELECT(id=2, ISO-DEP) */
+	};
+	mock_push(&m, disc_ntf1, sizeof(disc_ntf1));
+	mock_push(&m, disc_ntf2, sizeof(disc_ntf2));
+
+	assert(rwnfc_poll_once(&ctx, 50u) == 0);
+	assert(m.sel_cmd_cnt == 0 && ctx.disc_pending); /* Still waiting for last NTF */
+	assert(rwnfc_poll_once(&ctx, 50u) == 0);
+	assert(m.sel_cmd_cnt == 1 && !ctx.disc_pending);
+	assert(m.sel_id == 2u && m.sel_proto == RWNFC_PROTO_ISO_DEP && m.sel_iface == RWNFC_IFACE_ISO_DEP);
+
+	/* Next poll picks up RF_INTF_ACTIVATED_NTF (61 05) from RF_DISCOVER_SELECT */
+	assert(rwnfc_poll_once(&ctx, 50u) == 0);
+	assert(ctx.tags_seen == 1u && ctx.last_tag.valid);
+	assert(ctx.last_tag.rf_protocol == RWNFC_PROTO_ISO_DEP && ctx.last_tag.uid_len == 4u);
+	assert(ctx.last_tag.uid[0] == 0xcau && ctx.last_tag.uid[3] == 0xbeu);
+
+	/* PBF=1 segmented TX must match CORE_CONN_CREDITS_NTF (60 06); PBF=0 skips 60 06 and returns DATA */
+	static const uint8_t tx_seg1[] = { 0x10u, 0x00u, 4u, 'A', 'B', 'C', 'D' };
+	static const uint8_t tx_seg2[] = { 0x00u, 0x00u, 2u, 'E', 'F' };
+	uint8_t rx[32];
+	uint32_t rlen = 0u;
+	assert(rwnfc_xchg_cmd(&ctx, tx_seg1, sizeof(tx_seg1), rx, sizeof(rx), &rlen, 100u) == 0);
+	assert(rlen == 6u && rx[0] == 0x60u && rx[1] == 0x06u && rx[5] == 1u);
+	assert(rwnfc_xchg_cmd(&ctx, tx_seg2, sizeof(tx_seg2), rx, sizeof(rx), &rlen, 100u) == 0);
+	assert(rlen == 5u && rx[0] == 0x00u && rx[3] == 0x90u && rx[4] == 0x00u);
+
+	assert(rwnfc_power_down(&ctx) == 0 && !ctx.powered && !m.ven_high);
+	printf("[PASS] ST21NFC NFC-V->A/B discover fallback, multi-proto 61 04->21 04 select & PBF=1 credits verified\n");
+}
+
 int main(void)
 {
 	test_sn300_primary_flow();
 	test_st21nfc_fallback_and_multi_tech();
 	test_dead_bus_auto_power_down();
 	test_sn300_transient_read_busy_retry();
+	test_st21nfc_fallback_discover_and_host_select();
 	test_ndef_bridge_parser();
 	test_isodep_t4t_t2t_felica_rw_state_machines();
 	printf("ALL_NFC_NCI_HOST_TESTS_PASSED\n");
