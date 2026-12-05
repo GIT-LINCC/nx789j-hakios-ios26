@@ -225,6 +225,14 @@ JETSAM_DAEMON_UPDATES: dict[str, dict[str, Any]] = {
         "JetsamPriority": 140,
         "EnablePressuredExit": False,
     },
+    # v32: local loopback SAP/Mescal signer LaunchDaemon (Unicorn JIT + CoreFP ~106 MiB RSS, 0.0% idle CPU)
+    "com.redwood.sapd": {
+        "ActiveSoftMemoryLimit": 256,
+        "InactiveHardMemoryLimit": 256,
+        "JetsamPriority": 100,
+        "ThreadLimit": 64,
+        "EnablePressuredExit": False,
+    },
     # MapKit.SnapshotService runs as type:daemon on iOS 26.6.2 (observed killed at 14 MiB in perf-trial1)
     "com.apple.MapKit.SnapshotService": {
         "ActiveSoftMemoryLimit": 64,

@@ -37,7 +37,10 @@ def gate1_static_and_lf() -> None:
     assert "bsd/kern/kern_exec.c" in ptxt
 
     mtxt = STORE_M.read_text(encoding="utf-8")
-    assert "NSInteger type" in mtxt and "hook_fp_initType(id self, SEL _cmd, NSInteger type" in mtxt
+    assert "NSInteger type" in mtxt and "hook_fp_initType(__attribute__((ns_consumed)) id self, SEL _cmd, NSInteger type" in mtxt
+    assert "ns_returns_retained" in mtxt
+    assert "hook_fp_exchangeData" in mtxt
+    assert "MTLFunctionConstantInternal" in mtxt
     assert "hook_fp_initType(id self, SEL _cmd, id type" not in mtxt
     assert "127.0.0.1:8099/sign" in mtxt
     assert "NSPPrivateAccessTokenFetcher" in mtxt
@@ -45,11 +48,18 @@ def gate1_static_and_lf() -> None:
     assert "_addiTunesStoreAccountType" in mtxt
     assert "kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly" in mtxt
 
+    sapd_plist = REPO / "userland/com.redwood.sapd.plist"
+    assert sapd_plist.is_file() and b"\r\n" not in sapd_plist.read_bytes()
+    stxt = sapd_plist.read_text(encoding="utf-8")
+    assert "com.redwood.sapd" in stxt and "/private/var/hakios_sapd/sapd-home" in stxt
+
     btxt = BUILD_SH.read_text(encoding="utf-8")
     assert btxt.count("exec-inject-4k-v31.patch") >= 2
 
     pack_txt = PACK_PY.read_text(encoding="utf-8")
     assert "libredwood26_store.dylib" in pack_txt
+    assert "libredwood26_bio.dylib" in pack_txt
+    assert "com.redwood.sapd.plist" in pack_txt
     assert "len(ic_txt) < 4000" in pack_txt
     print("  PASS: static & LF hygiene verified")
 

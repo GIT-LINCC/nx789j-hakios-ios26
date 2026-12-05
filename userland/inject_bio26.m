@@ -12,9 +12,11 @@
  */
 #import <Foundation/Foundation.h>
 #include <fcntl.h>
+#include <mach-o/dyld.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <poll.h>
+#include <pthread.h>
 #include <spawn.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -29,7 +31,8 @@
 
 extern char **environ;
 
-#define RW_BIO_CTL_PATH "/private/var/hakios/bio/redwood_bio_ctl"
+#define RW_BIO_CTL_SYS_PATH "/redwood/bin/redwood_bio_ctl"
+#define RW_BIO_CTL_VAR_PATH "/private/var/hakios/bio/redwood_bio_ctl"
 #define RW_LA_POLICY_BIOMETRICS 1L
 #define RW_LA_POLICY_OWNER_AUTH 2L
 #define RW_LA_BIOMETRY_TOUCHID  1L
@@ -39,6 +42,20 @@ extern char **environ;
 
 static char g_proc[64] = "unknown";
 static bool g_allowed_proc = false;
+static pthread_mutex_t g_bio_hook_lock = PTHREAD_MUTEX_INITIALIZER;
+static volatile int g_bio_hooked = 0;
+
+static const char *
+rw_bio_ctl_path(void)
+{
+	if (access(RW_BIO_CTL_SYS_PATH, X_OK) == 0) {
+		return RW_BIO_CTL_SYS_PATH;
+	}
+	if (access(RW_BIO_CTL_VAR_PATH, X_OK) == 0) {
+		return RW_BIO_CTL_VAR_PATH;
+	}
+	return NULL;
+}
 
 static void
 rw_bio_log(const char *fmt, ...)
@@ -98,18 +115,22 @@ static bool
 rw_mode_ready(enum rw_bio_mode_kind m)
 {
 	if (m == RW_MODE_OFF) return false;
-	if (m == RW_MODE_FACE) return rw_face_template_ready() && access(RW_BIO_CTL_PATH, X_OK) == 0;
+	if (m == RW_MODE_FACE) return rw_face_template_ready() && rw_bio_ctl_path() != NULL;
 	if (m == RW_MODE_UFP) return access("/dev/redwood-fp", R_OK) == 0;
-	if (m == RW_MODE_BOTH) return rw_face_template_ready() && access(RW_BIO_CTL_PATH, X_OK) == 0;
+	if (m == RW_MODE_BOTH) return rw_face_template_ready() && rw_bio_ctl_path() != NULL;
 	return false;
 }
 
 static int
 rw_run_face_verify(void)
 {
-	char *argv[] = { (char *)RW_BIO_CTL_PATH, (char *)"verify-face", (char *)"5", NULL };
+	const char *ctl = rw_bio_ctl_path();
+	if (ctl == NULL) {
+		return -1;
+	}
+	char *argv[] = { (char *)ctl, (char *)"verify-face", (char *)"5", NULL };
 	pid_t pid = 0;
-	int rc = posix_spawn(&pid, RW_BIO_CTL_PATH, NULL, NULL, argv, environ);
+	int rc = posix_spawn(&pid, ctl, NULL, NULL, argv, environ);
 	if (rc != 0 || pid <= 0) {
 		return -1;
 	}
@@ -223,22 +244,19 @@ hook_eval_opts(id self, SEL _cmd, long policy, id options, void (^reply)(NSDicti
 	orig_eval_opts(self, _cmd, policy, options, reply);
 }
 
-__attribute__((constructor))
 static void
-redwood_bio26_init(void)
+rw_bio_try_install_hooks(void)
 {
-	const char *pn = getprogname();
-	if (pn != NULL && *pn != '\0') {
-		strlcpy(g_proc, pn, sizeof(g_proc));
-	}
-	g_allowed_proc = (strcmp(g_proc, "AppStore") == 0 ||
-	                  strcmp(g_proc, "Passwords") == 0 ||
-	                  strcmp(g_proc, "Preferences") == 0);
-	if (!g_allowed_proc) {
+	if (!g_allowed_proc || __atomic_load_n(&g_bio_hooked, __ATOMIC_ACQUIRE)) {
 		return;
 	}
 	Class cls = objc_getClass("LAContext");
 	if (cls == Nil) {
+		return;
+	}
+	pthread_mutex_lock(&g_bio_hook_lock);
+	if (__atomic_load_n(&g_bio_hooked, __ATOMIC_RELAXED)) {
+		pthread_mutex_unlock(&g_bio_hook_lock);
 		return;
 	}
 	int cnt = 0;
@@ -263,6 +281,38 @@ redwood_bio26_init(void)
 		method_setImplementation(m, (IMP)hook_eval_opts);
 		cnt++;
 	}
-	rw_bio_log("redwood_bio[%s]: armed opt-in LAContext bridge (%d hooks, active_mode=%d)\n",
-	    g_proc, cnt, (int)rw_read_active_mode());
+	if (cnt > 0) {
+		__atomic_store_n(&g_bio_hooked, 1, __ATOMIC_RELEASE);
+		rw_bio_log("redwood_bio[%s]: armed opt-in LAContext bridge (%d hooks, active_mode=%d)\n",
+		    g_proc, cnt, (int)rw_read_active_mode());
+	}
+	pthread_mutex_unlock(&g_bio_hook_lock);
+}
+
+static void
+rw_bio_image_added(const struct mach_header *mh, intptr_t slide)
+{
+	(void)mh;
+	(void)slide;
+	if (!__atomic_load_n(&g_bio_hooked, __ATOMIC_ACQUIRE)) {
+		rw_bio_try_install_hooks();
+	}
+}
+
+__attribute__((constructor))
+static void
+redwood_bio26_init(void)
+{
+	const char *pn = getprogname();
+	if (pn != NULL && *pn != '\0') {
+		strlcpy(g_proc, pn, sizeof(g_proc));
+	}
+	g_allowed_proc = (strcmp(g_proc, "AppStore") == 0 ||
+	                  strcmp(g_proc, "Passwords") == 0 ||
+	                  strcmp(g_proc, "Preferences") == 0);
+	if (!g_allowed_proc) {
+		return;
+	}
+	rw_bio_try_install_hooks();
+	_dyld_register_func_for_add_image(rw_bio_image_added);
 }

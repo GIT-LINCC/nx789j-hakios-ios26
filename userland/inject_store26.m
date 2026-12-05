@@ -242,10 +242,17 @@ hook_fp_signData(id self, SEL _cmd, id data, NSError *__autoreleasing *error)
 	return orig_fp_signData(self, _cmd, data, error);
 }
 
-/* ARC-safe signature: type is NSInteger (NOT id!) */
-static id (*orig_fp_initType)(id, SEL, NSInteger, id, NSError *__autoreleasing *);
+/* ARC-safe init ABI: self is ns_consumed (+1), return value is ns_returns_retained (+1). */
+typedef id (*rw_fp_init_fn_t)(__attribute__((ns_consumed)) id, SEL, NSInteger, id,
+    NSError *__autoreleasing *) __attribute__((ns_returns_retained));
+typedef id (*rw_objc_alloc_fn_t)(id, SEL) __attribute__((ns_returns_retained));
+static rw_fp_init_fn_t orig_fp_initType = NULL;
+static const void *kRwFpStubKey = &kRwFpStubKey;
+
+__attribute__((ns_returns_retained))
 static id
-hook_fp_initType(id self, SEL _cmd, NSInteger type, id logKey, NSError *__autoreleasing *error)
+hook_fp_initType(__attribute__((ns_consumed)) id self, SEL _cmd, NSInteger type, id logKey,
+    NSError *__autoreleasing *error)
 {
 	NSError *e = nil;
 	id res = orig_fp_initType(self, _cmd, type, logKey, &e);
@@ -259,7 +266,29 @@ hook_fp_initType(id self, SEL _cmd, NSInteger type, id logKey, NSError *__autore
 		*error = nil;
 	}
 	Class cls = objc_getClass("AMSMescalFairPlay");
-	return cls != Nil ? class_createInstance(cls, 0) : nil;
+	if (cls == Nil) {
+		return nil;
+	}
+	id stub = ((rw_objc_alloc_fn_t)objc_msgSend)((id)cls, sel_registerName("alloc"));
+	if (stub != nil) {
+		objc_setAssociatedObject(stub, kRwFpStubKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+	}
+	return stub;
+}
+
+static id (*orig_fp_exchangeData)(id, SEL, id, NSError *__autoreleasing *);
+static id
+hook_fp_exchangeData(id self, SEL _cmd, id data, NSError *__autoreleasing *error)
+{
+	if (objc_getAssociatedObject(self, kRwFpStubKey) != nil) {
+		if (error != NULL) {
+			*error = [NSError errorWithDomain:@"AMSErrorDomain"
+			                             code:204
+			                         userInfo:@{ NSLocalizedDescriptionKey: @"sapd loopback unavailable" }];
+		}
+		return nil;
+	}
+	return orig_fp_exchangeData(self, _cmd, data, error);
 }
 
 static BOOL (*orig_fp_isComplete)(id, SEL);
@@ -269,6 +298,106 @@ hook_fp_isComplete(id self, SEL _cmd)
 	(void)self;
 	(void)_cmd;
 	return YES;
+}
+
+/* ============================================================================
+ * PART 1B: RedwoodMetal NBFunction.functionConstantsDictionary -> MTLFunctionConstant
+ * Fixes Swift VFX.framework Dictionary._unconditionallyBridgeFromObjectiveC
+ * (swift_dynamicCastFailure because NBFunctionConstant inherits from NSObject).
+ * ============================================================================ */
+static id (*orig_nb_func_consts)(id, SEL);
+static volatile int g_metal_vfx_hooked = 0;
+
+static id
+hook_nb_func_consts(id self, SEL _cmd)
+{
+	id raw = orig_nb_func_consts(self, _cmd);
+	if (raw == nil || ![raw isKindOfClass:[NSDictionary class]]) {
+		return raw;
+	}
+	NSDictionary *dict = (NSDictionary *)raw;
+	if (dict.count == 0) {
+		return dict;
+	}
+	Class mtlBaseCls = objc_getClass("MTLFunctionConstant");
+	Class mtlIntCls = objc_getClass("MTLFunctionConstantInternal");
+	if (mtlBaseCls == Nil || mtlIntCls == Nil) {
+		return dict;
+	}
+	SEL initSel = sel_registerName("initWithName:type:index:required:");
+	if (![mtlIntCls instancesRespondToSelector:initSel]) {
+		return dict;
+	}
+	typedef id (*mtl_fc_init_fn_t)(__attribute__((ns_consumed)) id, SEL, NSString *, NSUInteger,
+	    NSUInteger, BOOL) __attribute__((ns_returns_retained));
+	BOOL needsWrap = NO;
+	for (id k in dict) {
+		id v = dict[k];
+		if (![v isKindOfClass:mtlBaseCls]) {
+			needsWrap = YES;
+			break;
+		}
+	}
+	if (!needsWrap) {
+		return dict;
+	}
+	NSMutableDictionary *out = [NSMutableDictionary dictionaryWithCapacity:dict.count];
+	for (id k in dict) {
+		id v = dict[k];
+		if ([v isKindOfClass:mtlBaseCls]) {
+			out[k] = v;
+			continue;
+		}
+		NSString *cname = nil;
+		if ([v respondsToSelector:sel_registerName("name")]) {
+			cname = ((NSString *(*)(id, SEL))objc_msgSend)(v, sel_registerName("name"));
+		}
+		if (cname == nil && [k isKindOfClass:[NSString class]]) {
+			cname = (NSString *)k;
+		}
+		if (cname == nil) {
+			continue;
+		}
+		NSUInteger ctype = 0;
+		if ([v respondsToSelector:sel_registerName("type")]) {
+			ctype = ((NSUInteger (*)(id, SEL))objc_msgSend)(v, sel_registerName("type"));
+		}
+		NSUInteger cindex = 0;
+		if ([v respondsToSelector:sel_registerName("index")]) {
+			cindex = ((NSUInteger (*)(id, SEL))objc_msgSend)(v, sel_registerName("index"));
+		}
+		BOOL creq = NO;
+		if ([v respondsToSelector:sel_registerName("isRequired")]) {
+			creq = ((BOOL (*)(id, SEL))objc_msgSend)(v, sel_registerName("isRequired"));
+		} else if ([v respondsToSelector:sel_registerName("required")]) {
+			creq = ((BOOL (*)(id, SEL))objc_msgSend)(v, sel_registerName("required"));
+		}
+		id allocObj = ((rw_objc_alloc_fn_t)objc_msgSend)((id)mtlIntCls, sel_registerName("alloc"));
+		id realFc = allocObj != nil
+		    ? ((mtl_fc_init_fn_t)objc_msgSend)(allocObj, initSel, cname, ctype, cindex, creq)
+		    : nil;
+		if (realFc != nil) {
+			out[k] = realFc;
+		}
+	}
+	return out;
+}
+
+static void
+try_hook_metal_vfx(void)
+{
+	if (__atomic_load_n(&g_metal_vfx_hooked, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+	if (objc_getClass("NBFunction") == Nil) {
+		return;
+	}
+	if (rw_hook_method("NBFunction", "functionConstantsDictionary", false,
+	        (IMP)hook_nb_func_consts, (IMP *)&orig_nb_func_consts)) {
+		__atomic_store_n(&g_metal_vfx_hooked, 1, __ATOMIC_RELEASE);
+		rw_log("redwood_store[%s]: hooked NBFunction.functionConstantsDictionary -> MTLFunctionConstantInternal\n",
+		    g_proc);
+	}
 }
 
 /* NSPPrivateAccessTokenFetcher fast error (eliminates 30s timeout stall) */
@@ -335,6 +464,8 @@ install_mescal_hooks(void)
 	    (IMP)hook_fp_signData, (IMP *)&orig_fp_signData) ? 1 : 0;
 	cnt += rw_hook_method("AMSMescalFairPlay", "initWithMescalType:logKey:error:", false,
 	    (IMP)hook_fp_initType, (IMP *)&orig_fp_initType) ? 1 : 0;
+	cnt += rw_hook_method("AMSMescalFairPlay", "exchangeData:error:", false,
+	    (IMP)hook_fp_exchangeData, (IMP *)&orig_fp_exchangeData) ? 1 : 0;
 	cnt += rw_hook_method("AMSMescalFairPlay", "isComplete", false,
 	    (IMP)hook_fp_isComplete, (IMP *)&orig_fp_isComplete) ? 1 : 0;
 	rw_log("redwood_store[%s]: mescal hooks installed (%d)\n", g_proc, cnt);
@@ -949,6 +1080,10 @@ rw_image_added(const struct mach_header *hdr, intptr_t slide)
 	if (hdr == NULL || hdr->magic != MH_MAGIC_64) {
 		return;
 	}
+	/* RedwoodMetal.bundle is MH_BUNDLE (no LC_ID_DYLIB), so probe NBFunction before LC_ID_DYLIB scan */
+	if (!__atomic_load_n(&g_metal_vfx_hooked, __ATOMIC_ACQUIRE)) {
+		try_hook_metal_vfx();
+	}
 	const struct load_command *cmd = (const struct load_command *)((const struct mach_header_64 *)hdr + 1);
 	const char *name = NULL;
 	for (uint32_t i = 0; i < hdr->ncmds; i++) {
@@ -1013,6 +1148,7 @@ redwood_store26_init(void)
 
 	install_mescal_hooks();
 	try_hook_pat();
+	try_hook_metal_vfx();
 	install_store_hooks();
 	install_akd_kc_hooks();
 	_dyld_register_func_for_add_image(rw_image_added);

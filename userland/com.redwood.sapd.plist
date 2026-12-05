@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>EnablePressuredExit</key>
+	<false/>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>HOME</key>
+		<string>/private/var/hakios_sapd/sapd-home</string>
+	</dict>
+	<key>ExitTimeOut</key>
+	<integer>3</integer>
+	<key>JetsamProperties</key>
+	<dict>
+		<key>ActiveSoftMemoryLimit</key>
+		<integer>256</integer>
+		<key>InactiveHardMemoryLimit</key>
+		<integer>256</integer>
+		<key>JetsamMemoryLimit</key>
+		<integer>256</integer>
+		<key>JetsamPriority</key>
+		<integer>100</integer>
+	</dict>
+	<key>KeepAlive</key>
+	<dict>
+		<key>PathState</key>
+		<dict>
+			<key>/private/var/hakios_sapd/sapd-ios</key>
+			<true/>
+		</dict>
+	</dict>
+	<key>Label</key>
+	<string>com.redwood.sapd</string>
+	<key>ProcessType</key>
+	<string>Adaptive</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/private/var/hakios_sapd/sapd-ios</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StandardErrorPath</key>
+	<string>/private/var/sapd.log</string>
+	<key>StandardOutPath</key>
+	<string>/private/var/sapd.log</string>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+	<key>UserName</key>
+	<string>root</string>
+</dict>
+</plist>

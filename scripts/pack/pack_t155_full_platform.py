@@ -660,7 +660,7 @@ strings "$BIN_OUT/libredwood26_poster.dylib" | grep -q "MercuryPoster"
 ! strings "$BIN_OUT/libredwood26_poster.dylib" | grep -qi "annibale"
 echo "  [10e/15] libredwood26_poster.dylib (arm64e PAC00 + ATX->PNG + v30 3A-1 safe gallery whitelist + 3A-2 procedural default) OK ($(stat -c%s "$BIN_OUT/libredwood26_poster.dylib") B)"
 
-# 2.10f arm64e libredwood26_store.dylib (v31: local sapd Mescal bridge for Weather/AppStore/Maps + catalog fixes + akd cku mapping)
+# 2.10f arm64e libredwood26_store.dylib (v32: local sapd Mescal + ARC-safe FP stub + Metal VFX MTLFunctionConstantInternal + catalog + akd)
 xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=26.0 \
   -Os -fobjc-arc -fblocks -dynamiclib -Wall -Wextra -Werror \
   -install_name /redwood/lib/libredwood26_store.dylib \
@@ -673,10 +673,34 @@ file "$BIN_OUT/libredwood26_store.dylib" | grep -q "arm64e (caps: PAC00)"
 ! "$OTOOL_BIN" -L "$BIN_OUT/libredwood26_store.dylib" | grep -q "PrivateFrameworks"
 strings "$BIN_OUT/libredwood26_store.dylib" | grep -q "127.0.0.1:8099/sign"
 strings "$BIN_OUT/libredwood26_store.dylib" | grep -q "NSPPrivateAccessTokenFetcher"
+strings "$BIN_OUT/libredwood26_store.dylib" | grep -q "MTLFunctionConstantInternal"
+strings "$BIN_OUT/libredwood26_store.dylib" | grep -q "exchangeData:error:"
 strings "$BIN_OUT/libredwood26_store.dylib" | grep -q "Placeholder.mill"
 strings "$BIN_OUT/libredwood26_store.dylib" | grep -q "_addiTunesStoreAccountType"
 ! strings "$BIN_OUT/libredwood26_store.dylib" | grep -qi "annibale"
-echo "  [10f/16] libredwood26_store.dylib (arm64e PAC00 + Weather/AppStore sapd Mescal + catalog + akd) OK ($(stat -c%s "$BIN_OUT/libredwood26_store.dylib") B)"
+echo "  [10f/18] libredwood26_store.dylib (arm64e PAC00 + Weather/VFX/AppStore sapd Mescal + catalog + akd) OK ($(stat -c%s "$BIN_OUT/libredwood26_store.dylib") B)"
+
+# 2.10g arm64e redwood_bio_ctl + libredwood26_bio.dylib (v32: OV16A1Q 2D face + Goodix UFP local controller & opt-in mode=off LAContext bridge)
+xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=26.0 \
+  -Os -Wall -Wextra -Werror \
+  -I"$USR" -I"$DEV_INC" \
+  "$USR/redwood_bio_ctl.c" -o "$BIN_OUT/redwood_bio_ctl"
+"$CODESIGN" -f -s - "$BIN_OUT/redwood_bio_ctl"
+"$CODESIGN" -v "$BIN_OUT/redwood_bio_ctl"
+file "$BIN_OUT/redwood_bio_ctl" | grep -q "arm64e (caps: PAC00)"
+xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=26.0 \
+  -Os -fobjc-arc -fblocks -dynamiclib -Wall -Wextra -Werror \
+  -install_name /redwood/lib/libredwood26_bio.dylib \
+  -I"$USR" -framework Foundation -lobjc \
+  "$USR/inject_bio26.m" -o "$BIN_OUT/libredwood26_bio.dylib"
+"$CODESIGN" -f -s - "$BIN_OUT/libredwood26_bio.dylib"
+"$CODESIGN" -v "$BIN_OUT/libredwood26_bio.dylib"
+file "$BIN_OUT/libredwood26_bio.dylib" | grep -q "arm64e (caps: PAC00)"
+"$OTOOL_BIN" -L "$BIN_OUT/libredwood26_bio.dylib" | grep -q "/redwood/lib/libredwood26_bio.dylib"
+! "$OTOOL_BIN" -L "$BIN_OUT/libredwood26_bio.dylib" | grep -q "PrivateFrameworks"
+strings "$BIN_OUT/libredwood26_bio.dylib" | grep -q "LAContext"
+! strings "$BIN_OUT/libredwood26_bio.dylib" | grep -qi "annibale"
+echo "  [10g/18] redwood_bio_ctl ($(stat -c%s "$BIN_OUT/redwood_bio_ctl") B) + libredwood26_bio.dylib ($(stat -c%s "$BIN_OUT/libredwood26_bio.dylib") B) OK"
 
 # 2.11 + 2.12 arm64e patched CommCenter + dual-TU (C + C++) libredwood26_bb.dylib via mk_commcenter_bb.py
 BB_REPO_ROOT="{bb_repo_root}"
@@ -783,6 +807,9 @@ install -m 0755 "$BIN_OUT/libredwood26_t112.dylib" "$STAGE/lib/libredwood26_t112
 install -m 0755 "$BIN_OUT/libredwood26_settings.dylib" "$STAGE/lib/libredwood26_settings.dylib"
 install -m 0755 "$BIN_OUT/libredwood26_poster.dylib" "$STAGE/lib/libredwood26_poster.dylib"
 install -m 0755 "$BIN_OUT/libredwood26_store.dylib" "$STAGE/lib/libredwood26_store.dylib"
+install -m 0755 "$BIN_OUT/redwood_bio_ctl" "$STAGE/bin/redwood_bio_ctl"
+install -m 0755 "$BIN_OUT/libredwood26_bio.dylib" "$STAGE/lib/libredwood26_bio.dylib"
+install -m 0644 "$USR/com.redwood.sapd.plist" "$STAGE/LaunchDaemons/com.redwood.sapd.plist"
 install -m 0755 "$BB_OUT/libredwood26_bb.dylib" "$STAGE/lib/libredwood26_bb.dylib"
 install -m 0755 "$BB_OUT/CommCenter" "$STAGE/bin/CommCenter"
 
@@ -1028,16 +1055,21 @@ store_entry = (
     "/redwood/lib/libredwood26_store.dylib Weather WeatherWidget weatherd "
     "AppStore appstored amsaccountsd jetpackassetd accountsd akd Maps"
 )
+bio_entry = "/redwood/lib/libredwood26_bio.dylib AppStore Passwords Preferences"
 if store_entry not in ic_txt:
     ic_txt = ic_txt + " ; " + store_entry
+if bio_entry not in ic_txt:
+    ic_txt = ic_txt + " ; " + bio_entry
 assert settings_entry_v29 in ic_txt
 assert ic_txt.count("/redwood/lib/libredwood26_settings.dylib") == 1
 assert fp_entry in ic_txt
 assert bb_entry in ic_txt
 assert store_entry in ic_txt
+assert bio_entry in ic_txt
 assert ic_txt.count("/redwood/lib/libredwood26_fp.dylib") == 1
 assert ic_txt.count("/redwood/lib/libredwood26_bb.dylib") == 1
 assert ic_txt.count("/redwood/lib/libredwood26_store.dylib") == 1
+assert ic_txt.count("/redwood/lib/libredwood26_bio.dylib") == 1
 assert len(ic_txt) < 4000, f"inject.conf too long: {{len(ic_txt)}} >= 4000 B"
 ic_p.write_text(ic_txt + "\n", encoding="utf-8")
 print(f"  etc/inject.conf updated OK ({{len(ic_txt)}} B stripped / {{len(ic_txt)+1}} B with LF < 4000 B)")
@@ -1045,22 +1077,19 @@ print(f"  etc/inject.conf updated OK ({{len(ic_txt)}} B stripped / {{len(ic_txt)
 rc_p = Path(sys.argv[2])
 rc_txt = rc_p.read_text(encoding="utf-8")
 um_line = "/usr/libexec/usermanagerd --init"
-sapd_line = "/private/var/hakios_sapd/sapd-ios >> /private/var/sapd.log &"
 hot_line = "/redwood/bin/hotd --patch-clocks-only"
 exec_line = "exec /sbin/launchd.ios"
+# Remove legacy pre-launchd sapd line if present (sapd-ios now runs under launchd via com.redwood.sapd.plist)
+rc_txt = rc_txt.replace("/private/var/hakios_sapd/sapd-ios >> /private/var/sapd.log &\n", "")
 if um_line not in rc_txt:
     assert hot_line in rc_txt and exec_line in rc_txt, f"Unexpected etc/rc layout: {{rc_txt!r}}"
     rc_txt = rc_txt.replace(hot_line + "\n", hot_line + "\n" + um_line + "\n", 1)
-if sapd_line not in rc_txt:
-    assert um_line in rc_txt and exec_line in rc_txt
-    rc_txt = rc_txt.replace(um_line + "\n", um_line + "\n" + sapd_line + "\n", 1)
 i_hot = rc_txt.find(hot_line)
 i_um = rc_txt.find(um_line)
-i_sapd = rc_txt.find(sapd_line)
 i_exec = rc_txt.find(exec_line)
-assert 0 <= i_hot < i_um < i_sapd < i_exec, f"Bad etc/rc ordering: hot={{i_hot}} um={{i_um}} sapd={{i_sapd}} exec={{i_exec}}"
+assert 0 <= i_hot < i_um < i_exec, f"Bad etc/rc ordering: hot={{i_hot}} um={{i_um}} exec={{i_exec}}"
 rc_p.write_text(rc_txt, encoding="utf-8")
-print(f"  etc/rc updated OK (hot@{{i_hot}} < usermanagerd@{{i_um}} < sapd@{{i_sapd}} < exec@{{i_exec}})")
+print(f"  etc/rc updated OK (hot@{{i_hot}} < usermanagerd@{{i_um}} < exec@{{i_exec}}; sapd via LaunchDaemon)")
 PYFP
 
 # 3b. Wave-2/3 LaunchDaemons (bluetoothd on-demand + 8GB Jetsam V53 incl. cam3ad 256MB & MapKit Daemon)
@@ -1097,6 +1126,9 @@ test "$(sha256sum "$STAGE/lib/RedwoodMetal.bundle/RedwoodMetal" | awk '{{print $
 "$CODESIGN" -v "$STAGE/lib/libredwood26_t112.dylib"
 "$CODESIGN" -v "$STAGE/lib/libredwood26_settings.dylib"
 "$CODESIGN" -v "$STAGE/lib/libredwood26_poster.dylib"
+"$CODESIGN" -v "$STAGE/lib/libredwood26_store.dylib"
+"$CODESIGN" -v "$STAGE/lib/libredwood26_bio.dylib"
+"$CODESIGN" -v "$STAGE/bin/redwood_bio_ctl"
 "$CODESIGN" -v "$STAGE/lib/RedwoodAudio.driver/RedwoodAudio"
 "$CODESIGN" -v "$STAGE/bin/hotd"
 strings "$STAGE/bin/hotd" | grep -q "libEmbeddedSystemAUs.dylib"
@@ -1110,10 +1142,18 @@ test -s "$STAGE/bin/spectra_test"
 test -s "$STAGE/bin/pdaf_probe"
 test -s "$STAGE/bin/rwtouch"
 "$CODESIGN" -v "$STAGE/bin/rwtouch"
-python3 - "$STAGE/LaunchDaemons/com.apple.jetsamproperties.V53.plist" "$STAGE/LaunchDaemons/com.apple.bluetoothd.plist" "$STAGE/LaunchDaemons/com.redwood.cam3ad.plist" "$STAGE/LaunchDaemons/com.apple.sharingd.plist" "$STAGE/LaunchDaemons/com.apple.corespotlightservice.plist" <<'PYCHK'
+python3 - "$STAGE/LaunchDaemons/com.apple.jetsamproperties.V53.plist" "$STAGE/LaunchDaemons/com.apple.bluetoothd.plist" "$STAGE/LaunchDaemons/com.redwood.cam3ad.plist" "$STAGE/LaunchDaemons/com.apple.sharingd.plist" "$STAGE/LaunchDaemons/com.apple.corespotlightservice.plist" "$STAGE/LaunchDaemons/com.redwood.sapd.plist" <<'PYCHK'
 import plistlib, sys
 from pathlib import Path
 v53 = plistlib.loads(Path(sys.argv[1]).read_bytes())["Version4"]
+assert v53["Daemon"]["Override"]["com.redwood.sapd"]["ActiveSoftMemoryLimit"] == 256
+assert v53["Daemon"]["Override"]["com.redwood.sapd"]["InactiveHardMemoryLimit"] == 256
+assert v53["Daemon"]["Override"]["com.redwood.sapd"]["ThreadLimit"] == 64
+sapd_pl = plistlib.loads(Path(sys.argv[6]).read_bytes())
+assert sapd_pl["Label"] == "com.redwood.sapd"
+assert sapd_pl["EnvironmentVariables"]["HOME"] == "/private/var/hakios_sapd/sapd-home"
+assert sapd_pl["RunAtLoad"] is True
+assert sapd_pl["KeepAlive"]["PathState"]["/private/var/hakios_sapd/sapd-ios"] is True
 assert v53["Daemon"]["Override"]["com.redwood.cam3ad"]["ActiveSoftMemoryLimit"] == 384
 assert v53["Daemon"]["Override"]["com.redwood.cam3ad"]["InactiveHardMemoryLimit"] == 512
 assert v53["Daemon"]["Override"]["com.redwood.cam3ad"]["JetsamPriority"] == 140
