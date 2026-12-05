@@ -1,0 +1,36 @@
+diff --git a/bsd/skywalk/nexus/nexus_traffic_rule_inet.c b/bsd/skywalk/nexus/nexus_traffic_rule_inet.c
+--- a/bsd/skywalk/nexus/nexus_traffic_rule_inet.c
++++ b/bsd/skywalk/nexus/nexus_traffic_rule_inet.c
+@@ -764,8 +764,13 @@ inet_traffic_rule_notify(struct nxctl_traffic_rule *ntr, uint32_t flags)
+ 		err = ENXIO;
+ 		goto done;
+ 	}
++	if (NA(ifp) == NULL || NA(ifp)->nifna_netif == NULL) {
++		DTRACE_SKYWALK1(llink__not__enabled, struct ifnet *, ifp);
++		err = ENOTSUP;
++		goto done;
++	}
+ 	nif = NA(ifp)->nifna_netif;
+-	if (!NX_LLINK_PROV(nif->nif_nx)) {
++	if (nif->nif_nx == NULL || !NX_LLINK_PROV(nif->nif_nx)) {
+ 		DTRACE_SKYWALK1(llink__not__enabled, struct ifnet *, ifp);
+ 		err = ENOTSUP;
+ 		goto done;
+diff --git a/bsd/skywalk/nexus/nexus_traffic_rule_eth.c b/bsd/skywalk/nexus/nexus_traffic_rule_eth.c
+--- a/bsd/skywalk/nexus/nexus_traffic_rule_eth.c
++++ b/bsd/skywalk/nexus/nexus_traffic_rule_eth.c
+@@ -506,8 +506,13 @@ eth_traffic_rule_notify(struct nxctl_traffic_rule *ntr, uint32_t flags)
+ 		err = ENXIO;
+ 		goto done;
+ 	}
++	if (NA(ifp) == NULL || NA(ifp)->nifna_netif == NULL) {
++		DTRACE_SKYWALK1(llink__not__enabled, struct ifnet *, ifp);
++		err = ENOTSUP;
++		goto done;
++	}
+ 	nif = NA(ifp)->nifna_netif;
+-	if (!NX_LLINK_PROV(nif->nif_nx)) {
++	if (nif->nif_nx == NULL || !NX_LLINK_PROV(nif->nif_nx)) {
+ 		DTRACE_SKYWALK1(llink__not__enabled, struct ifnet *, ifp);
+ 		err = ENOTSUP;
+ 		goto done;

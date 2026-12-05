@@ -78,6 +78,7 @@ for req in \
   "$SRC/psci-idle-cpu-sysopt.patch" \
   "$SRC/sysopt-wave3-sched-vm.patch" \
   "$SRC/pmap-splash-normal-nc-g10.patch" \
+  "$SRC/skywalk-traffic-rule-na-null.patch" \
   "$SRC/added"; do
   if [ ! -e "$req" ]; then
     echo "ERROR: Missing required input: $req" >&2
@@ -169,7 +170,8 @@ if [ "$NEED_BASE" -eq 1 ]; then
     ipsec-esp-null-guard-bb.patch \
     psci-idle-cpu-sysopt.patch \
     sysopt-wave3-sched-vm.patch \
-    pmap-splash-normal-nc-g10.patch; do
+    pmap-splash-normal-nc-g10.patch \
+    skywalk-traffic-rule-na-null.patch; do
     echo "  Applying $pf (--fuzz=0)"
     patch -p1 --fuzz=0 -s -d "$XNU" -i "$SRC/$pf"
   done
@@ -271,6 +273,13 @@ fi
 if ! grep -q "hakios_splash_nc_lo" "$XNU/osfmk/arm/pmap/pmap.c"; then
   echo "  Applying pmap-splash-normal-nc-g10.patch (--fuzz=0) to osfmk/arm/pmap/pmap.c"
   patch -p1 --fuzz=0 -s -d "$XNU" -i "$SRC/pmap-splash-normal-nc-g10.patch"
+fi
+
+# Idempotently apply Skywalk traffic rule NA(ifp) NULL guard (VoLTE pdp_ip1 call panic fix)
+if ! grep -q "NA(ifp) == NULL || NA(ifp)->nifna_netif == NULL" "$XNU/bsd/skywalk/nexus/nexus_traffic_rule_inet.c" || \
+   ! grep -q "NA(ifp) == NULL || NA(ifp)->nifna_netif == NULL" "$XNU/bsd/skywalk/nexus/nexus_traffic_rule_eth.c"; then
+  echo "  Applying skywalk-traffic-rule-na-null.patch (--fuzz=0) to nexus_traffic_rule_{inet,eth}.c"
+  patch -p1 --fuzz=0 -s -d "$XNU" -i "$SRC/skywalk-traffic-rule-na-null.patch"
 fi
 
 # Idempotently apply Phase 1 bsd/conf/files hooks (p1-usb-nfc-hooks.patch --fuzz=0 + redwood_fingerprint.c)
@@ -723,6 +732,8 @@ mandatory = [
     obj_root / "bsd/DEVELOPMENT/redwood_ufshc.o",
     obj_root / "osfmk/DEVELOPMENT/mc_provider.o",
     obj_root / "bsd/DEVELOPMENT/esp_core.o",
+    obj_root / "bsd/DEVELOPMENT/nexus_traffic_rule_inet.o",
+    obj_root / "bsd/DEVELOPMENT/nexus_traffic_rule_eth.o",
     obj_root / "bsd/DEVELOPMENT/redwood_fingerprint.o",
     obj_root / "bsd/DEVELOPMENT/vfs_syscalls.o",
 ]
@@ -795,6 +806,16 @@ for obj in mandatory:
         assert "_hakios_camcc_spectra_get" in dis and "_hakios_camcc_spectra_put" in dis, \
             "nx789j_spectra_hw.o missing P0#1 shared CAMCC coordinator calls"
         extra = ", P0#1 CAMCC coordinator calls=OK"
+    elif obj.name in ("nexus_traffic_rule_inet.o", "nexus_traffic_rule_eth.o"):
+        sym = "_inet_traffic_rule_notify" if obj.name == "nexus_traffic_rule_inet.o" else "_eth_traffic_rule_notify"
+        fdis = subprocess.run(
+            [llvm_objdump, "-d", f"--disassemble-symbols={sym}", str(obj)],
+            capture_output=True, text=True, check=True,
+        ).stdout
+        finsns = [ln for ln in fdis.splitlines() if insn_re.match(ln)]
+        cbzs = [ln for ln in finsns if re.search(r"\tcbz\b", ln)]
+        assert len(cbzs) >= 3, f"{obj.name} {sym} missing NA(ifp)/nifna_netif/nif_nx NULL guards (cbz={len(cbzs)})"
+        extra = f", {sym} NULL-guards(cbz={len(cbzs)})=OK"
     rel_name = obj.relative_to(obj_root) if str(obj).startswith(str(obj_root)) else obj.name
     print(f"  FP_ARITH=0 OK: {rel_name} ({obj.stat().st_size} B, insns={len(insns)}{extra})")
 PY
@@ -960,6 +981,8 @@ groups = {
         "__ZN19IOMobileFramebuffer8swapWaitEjj",
         "__ZN19IOMobileFramebuffer15markSwapLatchedEj",
         "__ZL29sysctl__hw_nx789j_fb_swapwait",
+        "_inet_traffic_rule_notify",
+        "_eth_traffic_rule_notify",
     ],
     "gpu_g11_zpool": [
         "__ZL24redwood_gpu_zpool_workerPvi",

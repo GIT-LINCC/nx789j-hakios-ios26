@@ -637,16 +637,35 @@ def test_sim_daily_touch_dry_run() -> None:
         timeout=20,
     )
     assert "[PASS] sim_daily_touch.py --dry-run OK" in res.stdout
-    print("  [4/4] sim_daily_touch.py --dry-run (unlock guard + active-touch + ZC parser) PASS")
+    print("  [4/5] sim_daily_touch.py --dry-run (unlock guard + active-touch + ZC parser) PASS")
+
+
+def test_skywalk_traffic_rule_na_null_patch() -> None:
+    patch_path = REPO / "patches/xnu-12377/skywalk-traffic-rule-na-null.patch"
+    raw = patch_path.read_bytes()
+    assert b"\r" not in raw, "CRLF found in skywalk-traffic-rule-na-null.patch"
+    txt = raw.decode("utf-8")
+    for target in (
+        "bsd/skywalk/nexus/nexus_traffic_rule_inet.c",
+        "bsd/skywalk/nexus/nexus_traffic_rule_eth.c",
+        "inet_traffic_rule_notify",
+        "eth_traffic_rule_notify",
+    ):
+        assert target in txt, f"Missing {target} in skywalk-traffic-rule-na-null.patch"
+    assert txt.count("+	if (NA(ifp) == NULL || NA(ifp)->nifna_netif == NULL) {") == 2
+    assert txt.count("+	if (nif->nif_nx == NULL || !NX_LLINK_PROV(nif->nif_nx)) {") == 2
+    assert txt.count("+		err = ENOTSUP;") == 2
+    print("  [5/5] skywalk-traffic-rule-na-null.patch (inet+eth NA(ifp)/nifna_netif/nif_nx NULL guards) PASS")
 
 
 def main() -> int:
-    print(f"=== Running NX789J Wave-7 / v20 Host Verification Suite (repo={REPO}) ===")
+    print(f"=== Running NX789J Wave-7 / v21 Host Verification Suite (repo={REPO}) ===")
     test_static_invariants()
     test_wave7_c_asan()
     test_rootfs_deviceaccessd()
     test_sim_daily_touch_dry_run()
-    print("=== ALL 4/4 WAVE-7 / v20 HOST TESTS PASS ===")
+    test_skywalk_traffic_rule_na_null_patch()
+    print("=== ALL 5/5 WAVE-7 / v21 HOST TESTS PASS ===")
     return 0
 
 
