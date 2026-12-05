@@ -1058,9 +1058,12 @@ if sys.argv[3]:
     assert ic_txt.count("/redwood/lib/libredwood26_audiomxd.dylib") == 1
 store_entry = (
     "/redwood/lib/libredwood26_store.dylib Weather WeatherWidget weatherd "
-    "AppStore appstored amsaccountsd jetpackassetd accountsd akd Maps"
+    "AppStore appstored amsaccountsd amsengagementd storekitd itunesstored jetpackassetd accountsd akd Maps"
 )
-bio_entry = "/redwood/lib/libredwood26_bio.dylib AppStore Passwords Preferences"
+bio_entry = (
+    "/redwood/lib/libredwood26_bio.dylib AppStore Passwords Preferences "
+    "appstored amsaccountsd amsengagementd storekitd itunesstored"
+)
 if store_entry not in ic_txt:
     ic_txt = ic_txt + " ; " + store_entry
 if bio_entry not in ic_txt:

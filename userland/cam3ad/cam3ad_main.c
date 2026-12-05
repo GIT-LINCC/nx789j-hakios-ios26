@@ -2032,17 +2032,14 @@ cam3ad_handle_eval_isp(cam3ad_state_t *st, const cam3ad_eval_isp_req_t *req, cam
 static void
 prep_m4_shm_file(void)
 {
-	/* Create sparse 20 MiB 0666 file at startup (0 physical pages / 0 VA mapped until first M4 shot)
-	 * so non-root clients can always open & write RAW10 before issuing CAM3AD_OP_RENDER_STILL. */
+	/* Create a 0-byte 0666 placeholder at startup (ZERO HFS+ /private/var disk blocks until
+	 * first M4 shot; both cam3ad_client_map_m4_shm() and ensure_m4_shm() ftruncate(20 MiB) lazily). */
 	int fd = open(CAM3AD_M4_SHM_PATH, O_RDWR | O_CREAT, 0666);
 	if (fd < 0) {
 		return;
 	}
 	(void)fchmod(fd, 0666);
-	struct stat st;
-	if (fstat(fd, &st) != 0 || (size_t)st.st_size < CAM3AD_M4_SHM_BYTES) {
-		(void)ftruncate(fd, (off_t)CAM3AD_M4_SHM_BYTES);
-	}
+	(void)ftruncate(fd, 0);
 	close(fd);
 }
 
@@ -2086,6 +2083,7 @@ release_m4_shm(cam3ad_state_t *st)
 		st->m4_shm = NULL;
 	}
 	if (st->m4_shm_fd >= 0) {
+		(void)ftruncate(st->m4_shm_fd, 0);
 		close(st->m4_shm_fd);
 		st->m4_shm_fd = -1;
 	}

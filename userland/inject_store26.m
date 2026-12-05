@@ -1140,6 +1140,8 @@ redwood_store26_init(void)
 	g_is_store_proc = g_is_appstore || g_is_accountsd ||
 	    strcmp(g_proc, "appstored") == 0 ||
 	    strcmp(g_proc, "amsaccountsd") == 0 ||
+	    strcmp(g_proc, "amsengagementd") == 0 ||
+	    strcmp(g_proc, "storekitd") == 0 ||
 	    strcmp(g_proc, "jetpackassetd") == 0 ||
 	    strcmp(g_proc, "itunesstored") == 0;
 

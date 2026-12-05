@@ -154,6 +154,18 @@ hook_can_eval(id self, SEL _cmd, long policy, NSError *__autoreleasing *error)
 	return orig_can_eval(self, _cmd, policy, error);
 }
 
+static BOOL (*orig_can_eval_core)(id, SEL, long, NSError *__autoreleasing *);
+static BOOL
+hook_can_eval_core(id self, SEL _cmd, long policy, NSError *__autoreleasing *error)
+{
+	enum rw_bio_mode_kind m = rw_read_active_mode();
+	if (g_allowed_proc && (policy == RW_LA_POLICY_BIOMETRICS || policy == RW_LA_POLICY_OWNER_AUTH) && rw_mode_ready(m)) {
+		if (error != NULL) *error = nil;
+		return YES;
+	}
+	return orig_can_eval_core(self, _cmd, policy, error);
+}
+
 static long (*orig_biometry_type)(id, SEL);
 static long
 hook_biometry_type(id self, SEL _cmd)
@@ -165,27 +177,38 @@ hook_biometry_type(id self, SEL _cmd)
 	return orig_biometry_type(self, _cmd);
 }
 
+static int
+rw_eval_local_auth_sync(enum rw_bio_mode_kind m, float *score_out, uint32_t *locked_out)
+{
+	int ok = -1;
+	float score = 0.0f;
+	uint32_t locked = 0;
+	if (m == RW_MODE_FACE) {
+		ok = (rw_run_face_verify_inproc(&score, &locked) == RW_BIO_FACE_OK) ? 0 : -1;
+	} else if (m == RW_MODE_UFP) {
+		ok = rw_run_ufp_wait(5);
+	} else if (m == RW_MODE_BOTH) {
+		if (rw_face_template_ready()) {
+			ok = (rw_run_face_verify_inproc(&score, &locked) == RW_BIO_FACE_OK) ? 0 : -1;
+		}
+		if (ok != 0) {
+			ok = rw_run_ufp_wait(4);
+		}
+	}
+	if (score_out != NULL) *score_out = score;
+	if (locked_out != NULL) *locked_out = locked;
+	rw_bio_log("redwood_bio[%s]: local confirm mode=%d score=%.3f locked=%u result=%s\n",
+	    g_proc, (int)m, score, locked, ok == 0 ? "VERIFIED" : "DENIED");
+	return ok;
+}
+
 static void
 rw_dispatch_local_auth(enum rw_bio_mode_kind m, void (^reply)(BOOL, NSError *))
 {
 	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-		int ok = -1;
 		float score = 0.0f;
 		uint32_t locked = 0;
-		if (m == RW_MODE_FACE) {
-			ok = (rw_run_face_verify_inproc(&score, &locked) == RW_BIO_FACE_OK) ? 0 : -1;
-		} else if (m == RW_MODE_UFP) {
-			ok = rw_run_ufp_wait(5);
-		} else if (m == RW_MODE_BOTH) {
-			if (rw_face_template_ready()) {
-				ok = (rw_run_face_verify_inproc(&score, &locked) == RW_BIO_FACE_OK) ? 0 : -1;
-			}
-			if (ok != 0) {
-				ok = rw_run_ufp_wait(4);
-			}
-		}
-		rw_bio_log("redwood_bio[%s]: local confirm mode=%d score=%.3f locked=%u result=%s\n",
-		    g_proc, (int)m, score, locked, ok == 0 ? "VERIFIED" : "DENIED");
+		int ok = rw_eval_local_auth_sync(m, &score, &locked);
 		if (ok == 0) {
 			reply(YES, nil);
 		} else {
@@ -195,6 +218,31 @@ rw_dispatch_local_auth(enum rw_bio_mode_kind m, void (^reply)(BOOL, NSError *))
 			reply(NO, err);
 		}
 	});
+}
+
+static id (*orig_eval_opts_sync)(id, SEL, long, id, NSError *__autoreleasing *);
+static id
+hook_eval_opts_sync(id self, SEL _cmd, long policy, id options, NSError *__autoreleasing *error)
+{
+	enum rw_bio_mode_kind m = rw_read_active_mode();
+	if (g_allowed_proc &&
+	    (policy == RW_LA_POLICY_BIOMETRICS || policy == RW_LA_POLICY_OWNER_AUTH) &&
+	    rw_mode_ready(m)) {
+		float score = 0.0f;
+		uint32_t locked = 0;
+		int ok = rw_eval_local_auth_sync(m, &score, &locked);
+		if (ok == 0) {
+			if (error != NULL) *error = nil;
+			return @{};
+		}
+		if (error != NULL) {
+			*error = [NSError errorWithDomain:@"com.apple.LocalAuthentication"
+			                             code:(locked ? RW_LA_ERR_LOCKOUT : RW_LA_ERR_AUTH_FAILED)
+			                         userInfo:@{ NSLocalizedDescriptionKey: @"Local biometric confirmation failed" }];
+		}
+		return nil;
+	}
+	return orig_eval_opts_sync(self, _cmd, policy, options, error);
 }
 
 static void (*orig_eval_reason)(id, SEL, long, id, void (^)(BOOL, NSError *));
@@ -249,6 +297,11 @@ rw_bio_try_install_hooks(void)
 		method_setImplementation(m, (IMP)hook_can_eval);
 		cnt++;
 	}
+	if ((m = class_getInstanceMethod(cls, sel_registerName("canEvaluateCorePolicy:error:"))) != NULL) {
+		orig_can_eval_core = (BOOL (*)(id, SEL, long, NSError *__autoreleasing *))method_getImplementation(m);
+		method_setImplementation(m, (IMP)hook_can_eval_core);
+		cnt++;
+	}
 	if ((m = class_getInstanceMethod(cls, sel_registerName("biometryType"))) != NULL) {
 		orig_biometry_type = (long (*)(id, SEL))method_getImplementation(m);
 		method_setImplementation(m, (IMP)hook_biometry_type);
@@ -262,6 +315,11 @@ rw_bio_try_install_hooks(void)
 	if ((m = class_getInstanceMethod(cls, sel_registerName("evaluatePolicy:options:reply:"))) != NULL) {
 		orig_eval_opts = (void (*)(id, SEL, long, id, void (^)(NSDictionary *, NSError *)))method_getImplementation(m);
 		method_setImplementation(m, (IMP)hook_eval_opts);
+		cnt++;
+	}
+	if ((m = class_getInstanceMethod(cls, sel_registerName("evaluatePolicy:options:error:"))) != NULL) {
+		orig_eval_opts_sync = (id (*)(id, SEL, long, id, NSError *__autoreleasing *))method_getImplementation(m);
+		method_setImplementation(m, (IMP)hook_eval_opts_sync);
 		cnt++;
 	}
 	if (cnt > 0) {
@@ -292,7 +350,12 @@ redwood_bio26_init(void)
 	}
 	g_allowed_proc = (strcmp(g_proc, "AppStore") == 0 ||
 	                  strcmp(g_proc, "Passwords") == 0 ||
-	                  strcmp(g_proc, "Preferences") == 0);
+	                  strcmp(g_proc, "Preferences") == 0 ||
+	                  strcmp(g_proc, "appstored") == 0 ||
+	                  strcmp(g_proc, "amsaccountsd") == 0 ||
+	                  strcmp(g_proc, "amsengagementd") == 0 ||
+	                  strcmp(g_proc, "storekitd") == 0 ||
+	                  strcmp(g_proc, "itunesstored") == 0);
 	if (!g_allowed_proc) {
 		return;
 	}

@@ -59,8 +59,15 @@ def gate1_static_and_lf() -> None:
     pack_txt = PACK_PY.read_text(encoding="utf-8")
     assert "libredwood26_store.dylib" in pack_txt
     assert "libredwood26_bio.dylib" in pack_txt
+    assert "itunesstored" in pack_txt and "amsengagementd" in pack_txt and "storekitd" in pack_txt
     assert "com.redwood.sapd.plist" in pack_txt
     assert "len(ic_txt) < 4000" in pack_txt
+    bio_m = REPO / "userland/inject_bio26.m"
+    assert bio_m.is_file() and b"\r\n" not in bio_m.read_bytes()
+    biotxt = bio_m.read_text(encoding="utf-8")
+    assert "evaluatePolicy:options:error:" in biotxt
+    assert "canEvaluateCorePolicy:error:" in biotxt
+    assert "appstored" in biotxt and "amsaccountsd" in biotxt and "storekitd" in biotxt
     print("  PASS: static & LF hygiene verified")
 
 
