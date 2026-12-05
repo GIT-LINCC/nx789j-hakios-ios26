@@ -2343,14 +2343,30 @@ spectra_hw_config_io(uint32_t core_id, uint32_t fw_handle, uint32_t config_iova,
 		uint32_t words = 0;
 		rc = sp_wait_msg_op(c, want_ack, op, msg, SPECTRA_MAX_MSG_WORDS, &words, tmo);
 		if (rc == 0) {
-			if (words * 4u < offsetof(struct spectra_hfi_msg_async_ack, msg_data)) {
+			const uint32_t payload_w =
+			    (uint32_t)(offsetof(struct spectra_hfi_msg_async_ack, msg_data) / sizeof(uint32_t));
+			if (words < payload_w) {
 				rc = EIO;
 			} else {
 				const struct spectra_hfi_msg_async_ack *ack =
 				    (const struct spectra_hfi_msg_async_ack *)msg;
 				fw_err = ack->err_type;
-				if (words * 4u >= offsetof(struct spectra_hfi_msg_async_ack, msg_data) + 4u) {
-					scratch_sz = ack->msg_data[0];
+				if (core_id == SPECTRA_CORE_ICP0) {
+					/*
+					 * Per stock SM8750 camera.ko cam_icp_mgr_process_cb:
+					 * HFI_IPEBPS_CMD_OPCODE_IPE_CONFIG_IO async ack payload is
+					 * struct hfi_msg_ipe_config { uint32_t rc; uint32_t scratch_mem_size; }
+					 * at +0x20 / +0x24 (msg[payload_w + 0] / msg[payload_w + 1]).
+					 */
+					if (words >= payload_w + 2u && payload_w + 2u <= SPECTRA_MAX_MSG_WORDS) {
+						uint32_t ipe_cfg_rc = msg[payload_w + 0u];
+						scratch_sz = msg[payload_w + 1u];
+						if (fw_err == 0 && ipe_cfg_rc != 0) {
+							fw_err = ipe_cfg_rc;
+						}
+					}
+				} else if (words >= payload_w + 1u && payload_w + 1u <= SPECTRA_MAX_MSG_WORDS) {
+					scratch_sz = msg[payload_w + 0u];
 				}
 				if (fw_err != 0) {
 					rc = EIO;
