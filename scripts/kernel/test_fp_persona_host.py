@@ -44,11 +44,25 @@ def gate1_static_and_lf() -> str:
 
     fp_txt = INJECT_FP_C.read_text(encoding="utf-8")
     assert "annibale" not in fp_txt.lower()
+    assert "UMUserPersonaAttributes" not in fp_txt, "inject_fp26.c must NEVER spoof UMUserPersonaAttributes"
     for tok in (
         "rw_fp_is_target_prog",
         "rw_fp_is_rb_prog",
+        "rw_fp_is_ui_service_prog",
+        "rw_fp_should_boost_stack",
+        "rw_fp_parse_caenv",
+        "rw_fp_format_crash_line",
         "rw_fp_is_hfs_private_var",
         "rw_fp_lookup_kernel_persona",
+        "LocalStorageFileProvider",
+        "SharingUIService",
+        "SharingViewService",
+        "QuickLookUIExtension",
+        "Preview",
+        "RW_FP_BIG_STACK_MIN",
+        "RW_FP_BIG_STACK",
+        "__DATA,__interpose",
+        "rw_fp_big_pthread_create",
         "getprogname()",
         'objc_getClass("FPDVolume")',
         "initWithStatFS:knownRole:volumeManager:",
@@ -101,7 +115,10 @@ def gate1_static_and_lf() -> str:
     for tok in (
         "inject_fp26.c",
         "/redwood/lib/libredwood26_fp.dylib",
-        "/redwood/lib/libredwood26_fp.dylib fileproviderd runningboardd",
+        "/redwood/lib/libredwood26_fp.dylib fileproviderd LocalStorageFileProvider ",
+        "runningboardd SharingUIService SharingViewService QuickLookUIExtension Preview",
+        "patch_sharingd_plist",
+        "com.apple.sharingd.plist",
         "/usr/libexec/usermanagerd --init",
         "0 <= i_hot < i_um < i_exec",
         "len(ic_txt) < 2000",
@@ -169,11 +186,36 @@ static int mock_kpersona_uid_neg1(const char *name, uint32_t uid, uint32_t *id_o
 	return 1;
 }
 
+struct mock_env_rec {
+	char names[8][64];
+	char vals[8][64];
+	size_t count;
+};
+
+static int mock_setenv_cb(const char *name, const char *val, int overwrite, void *ctx)
+{
+	struct mock_env_rec *rec = (struct mock_env_rec *)ctx;
+	assert(overwrite == 1);
+	assert(name != NULL && val != NULL);
+	assert(rec->count < 8u);
+	assert(strlen(name) < sizeof(rec->names[0]));
+	assert(strlen(val) < sizeof(rec->vals[0]));
+	strcpy(rec->names[rec->count], name);
+	strcpy(rec->vals[rec->count], val);
+	rec->count++;
+	return 0;
+}
+
 int main(void)
 {
-	/* 1. Strict process gating (fileproviderd + runningboardd only) */
+	/* 1. Strict mutually exclusive 3-role process gating */
 	assert(rw_fp_is_target_prog("fileproviderd") == true);
+	assert(rw_fp_is_target_prog("LocalStorageFileProvider") == true);
 	assert(rw_fp_is_target_prog("runningboardd") == false);
+	assert(rw_fp_is_target_prog("SharingUIService") == false);
+	assert(rw_fp_is_target_prog("SharingViewService") == false);
+	assert(rw_fp_is_target_prog("QuickLookUIExtension") == false);
+	assert(rw_fp_is_target_prog("Preview") == false);
 	assert(rw_fp_is_target_prog(NULL) == false);
 	assert(rw_fp_is_target_prog("") == false);
 	assert(rw_fp_is_target_prog("fileprovider") == false);
@@ -184,12 +226,87 @@ int main(void)
 
 	assert(rw_fp_is_rb_prog("runningboardd") == true);
 	assert(rw_fp_is_rb_prog("fileproviderd") == false);
+	assert(rw_fp_is_rb_prog("LocalStorageFileProvider") == false);
+	assert(rw_fp_is_rb_prog("SharingUIService") == false);
 	assert(rw_fp_is_rb_prog(NULL) == false);
 	assert(rw_fp_is_rb_prog("") == false);
 	assert(rw_fp_is_rb_prog("runningboard") == false);
 	assert(rw_fp_is_rb_prog("runningboardd2") == false);
 	assert(rw_fp_is_rb_prog("SpringBoard") == false);
 	assert(rw_fp_is_rb_prog("containermanagerd") == false);
+
+	assert(rw_fp_is_ui_service_prog("SharingUIService") == true);
+	assert(rw_fp_is_ui_service_prog("SharingViewService") == true);
+	assert(rw_fp_is_ui_service_prog("QuickLookUIExtension") == true);
+	assert(rw_fp_is_ui_service_prog("Preview") == true);
+	assert(rw_fp_is_ui_service_prog("fileproviderd") == false);
+	assert(rw_fp_is_ui_service_prog("LocalStorageFileProvider") == false);
+	assert(rw_fp_is_ui_service_prog("runningboardd") == false);
+	assert(rw_fp_is_ui_service_prog("SpringBoard") == false);
+	assert(rw_fp_is_ui_service_prog("SharingUIService2") == false);
+	assert(rw_fp_is_ui_service_prog(NULL) == false);
+	assert(rw_fp_is_ui_service_prog("") == false);
+
+	/* 1b. 24 MiB pthread stack boost gate (ONLY Role-3 UI processes, ONLY when req < 4 MiB) */
+	assert(RW_FP_BIG_STACK_MIN == (4u << 20));
+	assert(RW_FP_BIG_STACK == (24u << 20));
+	assert(rw_fp_should_boost_stack("SharingUIService", 0u) == true);
+	assert(rw_fp_should_boost_stack("SharingUIService", 512u * 1024u) == true);
+	assert(rw_fp_should_boost_stack("SharingViewService", RW_FP_BIG_STACK_MIN - 1u) == true);
+	assert(rw_fp_should_boost_stack("QuickLookUIExtension", 1024u * 1024u) == true);
+	assert(rw_fp_should_boost_stack("Preview", 0u) == true);
+	assert(rw_fp_should_boost_stack("SharingUIService", RW_FP_BIG_STACK_MIN) == false);
+	assert(rw_fp_should_boost_stack("SharingUIService", RW_FP_BIG_STACK) == false);
+	assert(rw_fp_should_boost_stack("Preview", 32u << 20) == false);
+	assert(rw_fp_should_boost_stack("fileproviderd", 0u) == false);
+	assert(rw_fp_should_boost_stack("LocalStorageFileProvider", 0u) == false);
+	assert(rw_fp_should_boost_stack("runningboardd", 0u) == false);
+	assert(rw_fp_should_boost_stack("SpringBoard", 0u) == false);
+	assert(rw_fp_should_boost_stack(NULL, 0u) == false);
+
+	/* 1c. kern.bootargs caenv=NAME=VALUE parser edge-case matrix */
+	struct mock_env_rec rec;
+	memset(&rec, 0, sizeof(rec));
+	assert(rw_fp_parse_caenv(NULL, mock_setenv_cb, &rec) == 0u);
+	assert(rw_fp_parse_caenv("caenv=A=1", NULL, &rec) == 0u);
+	assert(rw_fp_parse_caenv("", mock_setenv_cb, &rec) == 0u);
+	const char *args =
+		"fb_threads=4\tcaenv=CA_DISABLE_INLINE_SDFS=1 mycaenv=FAKE=9 "
+		"caenv=NOEQ caenv==EMPTYNAME caenv=CA_DISABLE_FILTER_MERGING=1 "
+		"caenv=EMPTY_VAL= caenv=NESTED=A=B  ";
+	size_t applied = rw_fp_parse_caenv(args, mock_setenv_cb, &rec);
+	assert(applied == 4u && rec.count == 4u);
+	assert(strcmp(rec.names[0], "CA_DISABLE_INLINE_SDFS") == 0 && strcmp(rec.vals[0], "1") == 0);
+	assert(strcmp(rec.names[1], "CA_DISABLE_FILTER_MERGING") == 0 && strcmp(rec.vals[1], "1") == 0);
+	assert(strcmp(rec.names[2], "EMPTY_VAL") == 0 && strcmp(rec.vals[2], "") == 0);
+	assert(strcmp(rec.names[3], "NESTED") == 0 && strcmp(rec.vals[3], "A=B") == 0);
+
+	/* Oversized caenv token (>= 160 B) rejected safely without overflow */
+	char huge_args[256];
+	memset(huge_args, 'A', sizeof(huge_args) - 1u);
+	memcpy(huge_args, "caenv=", 6u);
+	huge_args[10] = '=';
+	huge_args[sizeof(huge_args) - 1u] = '\0';
+	memset(&rec, 0, sizeof(rec));
+	assert(rw_fp_parse_caenv(huge_args, mock_setenv_cb, &rec) == 0u && rec.count == 0u);
+
+	/* 1d. Async-signal-safe crash summary formatter boundary tests */
+	char cbuf[256];
+	size_t cn = rw_fp_format_crash_line(cbuf, sizeof(cbuf), "SharingUIService", 504, 11,
+	    (uintptr_t)0xdeadbeefcafebabeULL);
+	assert(cn == strlen(cbuf));
+	assert(strcmp(cbuf,
+	    "[redwood26_fp] crash proc=SharingUIService pid=504 sig=11 addr=0xdeadbeefcafebabe\n") == 0);
+	cn = rw_fp_format_crash_line(cbuf, sizeof(cbuf), NULL, -1, 6, 0u);
+	assert(strcmp(cbuf,
+	    "[redwood26_fp] crash proc=unknown pid=-1 sig=6 addr=0x0000000000000000\n") == 0);
+	char tiny_c[16];
+	cn = rw_fp_format_crash_line(tiny_c, sizeof(tiny_c), "Preview", 12, 11, 0x1234u);
+	assert(cn == 15u && tiny_c[15] == '\0');
+	char one_c[1] = { 'Z' };
+	assert(rw_fp_format_crash_line(one_c, sizeof(one_c), "Preview", 1, 11, 0u) == 0u && one_c[0] == '\0');
+	assert(rw_fp_format_crash_line(NULL, 32u, "Preview", 1, 11, 0u) == 0u);
+	assert(rw_fp_format_crash_line(tiny_c, 0u, "Preview", 1, 11, 0u) == 0u);
 
 	/* 2. Exact HFS /private/var & /var eligibility predicate */
 	assert(rw_fp_is_hfs_private_var("hfs", "/private/var") == true);
@@ -535,34 +652,51 @@ int main(void)
 
 def gate5_packager_rc_inject_contract() -> None:
     print("[5/5] Testing etc/inject.conf & etc/rc transformation idempotency & constraints...")
-    old_entry = "/redwood/lib/libredwood26_fp.dylib fileproviderd"
-    entry = "/redwood/lib/libredwood26_fp.dylib fileproviderd runningboardd"
+    old_entry_v1 = "/redwood/lib/libredwood26_fp.dylib fileproviderd"
+    old_entry_v2 = "/redwood/lib/libredwood26_fp.dylib fileproviderd runningboardd"
+    entry = (
+        "/redwood/lib/libredwood26_fp.dylib fileproviderd LocalStorageFileProvider "
+        "runningboardd SharingUIService SharingViewService QuickLookUIExtension Preview"
+    )
+
+    def apply_fp(ic: str) -> str:
+        if entry not in ic:
+            if old_entry_v2 in ic:
+                ic = ic.replace(old_entry_v2, entry, 1)
+            elif old_entry_v1 in ic:
+                ic = ic.replace(old_entry_v1, entry, 1)
+            else:
+                ic = ic + " ; " + entry
+        return ic
 
     # Case A: fresh append + idempotency
     sample_ic = "/redwood/lib/libredwood26.dylib backboardd SpringBoard ; /redwood/lib/libredwood26_chrono.dylib chronod"
     for _ in range(2):
-        if entry not in sample_ic:
-            if old_entry in sample_ic:
-                sample_ic = sample_ic.replace(old_entry, entry, 1)
-            else:
-                sample_ic = sample_ic + " ; " + entry
+        sample_ic = apply_fp(sample_ic)
     assert sample_ic.count(entry) == 1
     assert sample_ic.count("/redwood/lib/libredwood26_fp.dylib") == 1
     assert len(sample_ic) < 2000
 
-    # Case B: upgrade from old v2 entry without duplicating
-    upgraded_ic = "/redwood/lib/libredwood26_chrono.dylib chronod ; " + old_entry
+    # Case B: upgrade from old v1 entry without duplicating
+    upgraded_v1 = "/redwood/lib/libredwood26_chrono.dylib chronod ; " + old_entry_v1
     for _ in range(2):
-        if entry not in upgraded_ic:
-            if old_entry in upgraded_ic:
-                upgraded_ic = upgraded_ic.replace(old_entry, entry, 1)
-            else:
-                upgraded_ic = upgraded_ic + " ; " + entry
-    assert upgraded_ic.count(entry) == 1
-    assert upgraded_ic.count("/redwood/lib/libredwood26_fp.dylib") == 1
+        upgraded_v1 = apply_fp(upgraded_v1)
+    assert upgraded_v1.count(entry) == 1
+    assert upgraded_v1.count("/redwood/lib/libredwood26_fp.dylib") == 1
+    assert upgraded_v1.count("runningboardd") == 1
 
-    # Verify realistic 1648 B stripped inject.conf + 65 B stays well under 2000 B
-    assert 1648 + len(" ; " + entry) == 1713 < 2000
+    # Case C: upgrade from old v2 entry without leaving trailing duplicate runningboardd
+    upgraded_v2 = "/redwood/lib/libredwood26_chrono.dylib chronod ; " + old_entry_v2 + " ; /redwood/lib/libredwood26_bb.dylib CommCenter abm-helper"
+    for _ in range(2):
+        upgraded_v2 = apply_fp(upgraded_v2)
+    assert upgraded_v2.count(entry) == 1
+    assert upgraded_v2.count("/redwood/lib/libredwood26_fp.dylib") == 1
+    assert upgraded_v2.count("runningboardd") == 1
+
+    # Verify realistic v23-all 1824 B inject.conf upgraded from v2 -> v3 (+90 B = 1914 B < 2000 B)
+    delta = len(entry) - len(old_entry_v2)
+    assert delta == 90
+    assert 1824 + delta == 1914 < 2000
 
     sample_rc = (
         "# rc\n"
@@ -578,7 +712,7 @@ def gate5_packager_rc_inject_contract() -> None:
             sample_rc = sample_rc.replace(hot_line + "\n", hot_line + "\n" + um_line + "\n", 1)
     assert sample_rc.count(um_line) == 1
     assert 0 <= sample_rc.find(hot_line) < sample_rc.find(um_line) < sample_rc.find(exec_line)
-    print("  PASS: etc/inject.conf (1713 B < 2000 B, fileproviderd runningboardd) & etc/rc ordering + idempotency verified")
+    print("  PASS: etc/inject.conf (1914 B < 2000 B, G09 3-role FP+RB+ShareSheet/QuickLook/Preview) & etc/rc ordering + idempotency verified")
 
 
 def main() -> int:

@@ -1,19 +1,23 @@
 /*
- * libredwood26_fp.dylib -- FileProviderDaemon HFSX /private/var shim & RunningBoard kernel-persona
- * fallback shim for NX789J iOS 26 (23G90).
- *
- * Strictly process-gated via getprogname():
- *   1. "fileproviderd":
- *      - Swizzles -[FPDVolume initWithStatFS:knownRole:volumeManager:]: when statfs is ("hfs",
- *        "/private/var" or "/var"), passes a stack copy with f_fstypename="apfs" to original IMP.
- *      - Swizzles +[FPDVolume volumeRoleForStatFS:]: when statfs is ("hfs", "/private/var" or
- *        "/var"), returns 1u (Home volume role), else forwards to original IMP.
- *   2. "runningboardd":
- *      - Swizzles -[RBPersonaManager personaForIdentity:context:personaUID:personaUniqueString:]:
+ * libredwood26_fp.dylib -- Process-gated compatibility shim for NX789J iOS 26 (23G90):
+ *   1. FileProvider HFSX /private/var eligibility & Home-role shim:
+ *      - "fileproviderd", "LocalStorageFileProvider":
+ *        Swizzles -[FPDVolume initWithStatFS:knownRole:volumeManager:] and
+ *        +[FPDVolume volumeRoleForStatFS:] when FPDVolume is loaded, spoofing a stack copy
+ *        of statfs ("hfs", "/private/var" or "/var") -> "apfs" / Home volume role (1u).
+ *   2. RunningBoard real kernel-persona fallback shim:
+ *      - "runningboardd":
+ *        Swizzles -[RBPersonaManager personaForIdentity:context:personaUID:personaUniqueString:]:
  *        calls original IMP first; if NO (because _personasSupported == 0), queries real XNU
- *        kernel personas via libSystem kpersona_find() for [identity personaString] /
- *        [context managedPersona]. Only exact kernel-backed personas (rc==1 && cnt==1 && uid!=-1)
- *        succeed, leaving legacy spoofed UUIDs (11111111-...) returning NO untouched.
+ *        kernel personas via libSystem kpersona_find(). Only exact kernel-backed personas
+ *        (rc==1 && cnt==1 && uid!=-1) succeed; legacy spoofed UUIDs (11111111-...) stay NO.
+ *   3. Remote ShareSheet / QuickLook / Preview UI service runtime guard:
+ *      - "SharingUIService", "SharingViewService", "QuickLookUIExtension", "Preview":
+ *        Applies CoreAnimation caenv=NAME=VALUE boot-args before CA initializes, boosts sub-4 MiB
+ *        pthread_create() stacks to 24 MiB via __DATA,__interpose (matching libredwood26.dylib
+ *        for Adreno/Turnip/Metal shader & SwiftUI depth), and records fatal signals to
+ *        /private/var/tmp/crash.log via async-signal-safe formatting.
+ *        NEVER touches UserManagement persona attributes or spoofs any persona.
  *
  * Zero private framework hard links (otool -L links only libobjc + libSystem; RunningBoard is
  * resolved dynamically via dlopen(RTLD_LAZY) only when RBPersonaManager is not yet loaded).
@@ -27,19 +31,202 @@
 
 /* ---- Pure host-testable logic helpers (shared by production dylib & ASan+UBSan host tests) ---- */
 
+#define RW_FP_BIG_STACK_MIN (4u << 20)
+#define RW_FP_BIG_STACK     (24u << 20)
+
 typedef int (*rw_fp_kpersona_find_fn)(const char *name, uint32_t uid,
     uint32_t *id_out, size_t *idlen);
+typedef int (*rw_fp_setenv_fn)(const char *name, const char *value, int overwrite, void *ctx);
 
 static inline bool
 rw_fp_is_target_prog(const char *progname)
 {
-	return progname != NULL && strcmp(progname, "fileproviderd") == 0;
+	if (progname == NULL) {
+		return false;
+	}
+	return strcmp(progname, "fileproviderd") == 0 ||
+	    strcmp(progname, "LocalStorageFileProvider") == 0;
 }
 
 static inline bool
 rw_fp_is_rb_prog(const char *progname)
 {
 	return progname != NULL && strcmp(progname, "runningboardd") == 0;
+}
+
+static inline bool
+rw_fp_is_ui_service_prog(const char *progname)
+{
+	if (progname == NULL) {
+		return false;
+	}
+	return strcmp(progname, "SharingUIService") == 0 ||
+	    strcmp(progname, "SharingViewService") == 0 ||
+	    strcmp(progname, "QuickLookUIExtension") == 0 ||
+	    strcmp(progname, "Preview") == 0;
+}
+
+static inline bool
+rw_fp_should_boost_stack(const char *progname, size_t req_stack)
+{
+	return rw_fp_is_ui_service_prog(progname) && req_stack < RW_FP_BIG_STACK_MIN;
+}
+
+static inline bool
+rw_fp_is_space(char c)
+{
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
+/*
+ * Parse whitespace-delimited caenv=NAME=VALUE tokens from kern.bootargs.
+ * Strictly requires token boundary (rejects foo_caenv=...), non-empty NAME, and total
+ * NAME=VALUE length < 160 bytes. Returns count of applied entries.
+ */
+static inline size_t
+rw_fp_parse_caenv(const char *bootargs, rw_fp_setenv_fn setenv_fn, void *ctx)
+{
+	size_t applied = 0u;
+	const char *p;
+
+	if (bootargs == NULL || setenv_fn == NULL) {
+		return 0u;
+	}
+
+	p = bootargs;
+	while (*p != '\0') {
+		const char *tok_start;
+		size_t tok_len;
+
+		while (*p != '\0' && rw_fp_is_space(*p)) {
+			p++;
+		}
+		if (*p == '\0') {
+			break;
+		}
+		tok_start = p;
+		while (*p != '\0' && !rw_fp_is_space(*p)) {
+			p++;
+		}
+		tok_len = (size_t)(p - tok_start);
+		if (tok_len > 6u && memcmp(tok_start, "caenv=", 6u) == 0) {
+			const char *kv = tok_start + 6u;
+			size_t kv_len = tok_len - 6u;
+			char setting[160];
+			char *eq;
+
+			if (kv_len >= sizeof(setting)) {
+				continue;
+			}
+			memcpy(setting, kv, kv_len);
+			setting[kv_len] = '\0';
+			eq = strchr(setting, '=');
+			if (eq == NULL || eq == setting) {
+				continue;
+			}
+			*eq = '\0';
+			if (setenv_fn(setting, eq + 1, 1, ctx) == 0) {
+				applied++;
+			}
+		}
+	}
+	return applied;
+}
+
+static inline void
+rw_fp_append_bytes(char *buf, size_t cap, size_t *pos, const char *src, size_t n)
+{
+	size_t avail;
+
+	if (buf == NULL || cap == 0u || pos == NULL || src == NULL || *pos + 1u >= cap) {
+		return;
+	}
+	avail = cap - 1u - *pos;
+	if (n > avail) {
+		n = avail;
+	}
+	if (n > 0u) {
+		memcpy(buf + *pos, src, n);
+		*pos += n;
+	}
+	buf[*pos] = '\0';
+}
+
+static inline void
+rw_fp_append_cstr(char *buf, size_t cap, size_t *pos, const char *s)
+{
+	if (s == NULL) {
+		s = "(null)";
+	}
+	rw_fp_append_bytes(buf, cap, pos, s, strlen(s));
+}
+
+static inline void
+rw_fp_append_dec(char *buf, size_t cap, size_t *pos, int val)
+{
+	char tmp[24];
+	size_t idx = 0u;
+	uint64_t u;
+
+	if (val < 0) {
+		rw_fp_append_bytes(buf, cap, pos, "-", 1u);
+		u = (uint64_t)(-(int64_t)val);
+	} else {
+		u = (uint64_t)val;
+	}
+	if (u == 0u) {
+		tmp[idx++] = '0';
+	} else {
+		while (u > 0u && idx < sizeof(tmp)) {
+			tmp[idx++] = (char)('0' + (u % 10u));
+			u /= 10u;
+		}
+	}
+	while (idx > 0u) {
+		idx--;
+		rw_fp_append_bytes(buf, cap, pos, &tmp[idx], 1u);
+	}
+}
+
+static inline void
+rw_fp_append_hex64(char *buf, size_t cap, size_t *pos, uint64_t val)
+{
+	static const char hex[] = "0123456789abcdef";
+	char out[18];
+
+	out[0] = '0';
+	out[1] = 'x';
+	for (int i = 0; i < 16; i++) {
+		unsigned shift = (unsigned)((15 - i) * 4);
+		out[2 + i] = hex[(val >> shift) & 0xfu];
+	}
+	rw_fp_append_bytes(buf, cap, pos, out, sizeof(out));
+}
+
+/*
+ * Async-signal-safe, allocation-free crash summary formatter.
+ * Guarantees NUL termination whenever cap > 0 and returns written byte length (excluding NUL).
+ */
+static inline size_t
+rw_fp_format_crash_line(char *buf, size_t cap, const char *prog, int pid, int sig,
+    uintptr_t fault_addr)
+{
+	size_t pos = 0u;
+
+	if (buf == NULL || cap == 0u) {
+		return 0u;
+	}
+	buf[0] = '\0';
+	rw_fp_append_cstr(buf, cap, &pos, "[redwood26_fp] crash proc=");
+	rw_fp_append_cstr(buf, cap, &pos, prog != NULL && prog[0] != '\0' ? prog : "unknown");
+	rw_fp_append_cstr(buf, cap, &pos, " pid=");
+	rw_fp_append_dec(buf, cap, &pos, pid);
+	rw_fp_append_cstr(buf, cap, &pos, " sig=");
+	rw_fp_append_dec(buf, cap, &pos, sig);
+	rw_fp_append_cstr(buf, cap, &pos, " addr=");
+	rw_fp_append_hex64(buf, cap, &pos, (uint64_t)fault_addr);
+	rw_fp_append_bytes(buf, cap, &pos, "\n", 1u);
+	return pos;
 }
 
 static inline bool
@@ -96,11 +283,16 @@ rw_fp_lookup_kernel_persona(const char *utf8, uint32_t *out_uid,
 #ifndef RW_FP26_HOST_TEST
 
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <sys/mount.h>
+#include <sys/sysctl.h>
 #include <sys/types.h>
+#include <unistd.h>
 
 _Static_assert(sizeof(struct statfs) == 2168u, "iOS arm64e struct statfs ABI must be 2168 bytes");
 _Static_assert(sizeof(uid_t) == sizeof(uint32_t), "iOS arm64e uid_t must be 32-bit");
@@ -108,7 +300,7 @@ _Static_assert(sizeof(uid_t) == sizeof(uint32_t), "iOS arm64e uid_t must be 32-b
 extern int kpersona_find(const char *name, uid_t uid, uid_t *id, size_t *idlen);
 extern id objc_retainAutorelease(id obj);
 
-/* ---- Role 1: fileproviderd (FPDVolume HFSX /private/var eligibility & Home role) ---- */
+/* ---- Role 1: fileproviderd / LocalStorageFileProvider (FPDVolume HFSX /private/var shim) ---- */
 
 typedef id (*rw_fp_init_statfs_fn)(id self, SEL _cmd, const struct statfs *st,
     unsigned int known_role, id volume_manager);
@@ -274,6 +466,129 @@ rw_fp_install_runningboardd_hooks(void)
 	}
 }
 
+/* ---- Role 3: SharingUIService / SharingViewService / QuickLookUIExtension / Preview ---- */
+
+static char g_rw_fp_crash_proc[64];
+static int g_rw_fp_crash_busy;
+
+static int
+rw_fp_prod_setenv(const char *name, const char *value, int overwrite, void *ctx)
+{
+	(void)ctx;
+	return setenv(name, value, overwrite);
+}
+
+static void
+rw_fp_apply_caenv_from_bootargs(void)
+{
+	char args[2048];
+	size_t size = sizeof(args) - 1u;
+
+	memset(args, 0, sizeof(args));
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+		return;
+	}
+	if (size >= sizeof(args)) {
+		size = sizeof(args) - 1u;
+	}
+	args[size] = '\0';
+	(void)rw_fp_parse_caenv(args, rw_fp_prod_setenv, NULL);
+}
+
+static void
+rw_fp_fatal_sig(int sig, siginfo_t *info, void *uctx)
+{
+	char line[256];
+	size_t n;
+	int fd;
+	uintptr_t addr = 0u;
+
+	(void)uctx;
+	if (__atomic_exchange_n(&g_rw_fp_crash_busy, 1, __ATOMIC_ACQ_REL) == 0) {
+		if (info != NULL) {
+			addr = (uintptr_t)info->si_addr;
+		}
+		n = rw_fp_format_crash_line(line, sizeof(line), g_rw_fp_crash_proc,
+		    (int)getpid(), sig, addr);
+		if (n > 0u) {
+			fd = open("/private/var/tmp/crash.log",
+			    O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+			if (fd >= 0) {
+				ssize_t ignored = write(fd, line, n);
+				(void)ignored;
+				(void)close(fd);
+			}
+		}
+	}
+	(void)signal(sig, SIG_DFL);
+	(void)raise(sig);
+}
+
+static void
+rw_fp_install_ui_crash_logger(const char *prog)
+{
+	static const int fatal_sigs[] = { SIGSEGV, SIGBUS, SIGABRT, SIGILL, SIGTRAP };
+	struct sigaction sa;
+	size_t n;
+
+	if (prog != NULL && prog[0] != '\0') {
+		n = strlen(prog);
+		if (n >= sizeof(g_rw_fp_crash_proc)) {
+			n = sizeof(g_rw_fp_crash_proc) - 1u;
+		}
+		memcpy(g_rw_fp_crash_proc, prog, n);
+		g_rw_fp_crash_proc[n] = '\0';
+	} else {
+		memcpy(g_rw_fp_crash_proc, "unknown", 8u);
+	}
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_sigaction = rw_fp_fatal_sig;
+	sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
+	sigemptyset(&sa.sa_mask);
+	for (size_t i = 0u; i < sizeof(fatal_sigs) / sizeof(fatal_sigs[0]); i++) {
+		(void)sigaction(fatal_sigs[i], &sa, NULL);
+	}
+}
+
+static int
+rw_fp_big_pthread_create(pthread_t *thread, const pthread_attr_t *attr,
+    void *(*start)(void *), void *arg)
+{
+	const char *prog = getprogname();
+	size_t stack = 0u;
+
+	if (!rw_fp_is_ui_service_prog(prog)) {
+		return pthread_create(thread, attr, start, arg);
+	}
+	if (attr != NULL) {
+		(void)pthread_attr_getstacksize(attr, &stack);
+	}
+	if (rw_fp_should_boost_stack(prog, stack)) {
+		pthread_attr_t own;
+
+		if (pthread_attr_init(&own) == 0) {
+			if (attr != NULL) {
+				own = *attr;
+			}
+			if (pthread_attr_setstacksize(&own, RW_FP_BIG_STACK) == 0) {
+				int rc = pthread_create(thread, &own, start, arg);
+				(void)pthread_attr_destroy(&own);
+				return rc;
+			}
+			(void)pthread_attr_destroy(&own);
+		}
+	}
+	return pthread_create(thread, attr, start, arg);
+}
+
+__attribute__((used)) static struct {
+	const void *replacement;
+	const void *original;
+} rw_fp_interposers[] __attribute__((section("__DATA,__interpose"))) = {
+	{ (const void *)(uintptr_t)&rw_fp_big_pthread_create, (const void *)(uintptr_t)&pthread_create },
+};
+
 __attribute__((constructor))
 static void
 rw_fp26_init(void)
@@ -284,6 +599,9 @@ rw_fp26_init(void)
 		rw_fp_install_fileproviderd_hooks();
 	} else if (rw_fp_is_rb_prog(prog)) {
 		rw_fp_install_runningboardd_hooks();
+	} else if (rw_fp_is_ui_service_prog(prog)) {
+		rw_fp_apply_caenv_from_bootargs();
+		rw_fp_install_ui_crash_logger(prog);
 	}
 }
 

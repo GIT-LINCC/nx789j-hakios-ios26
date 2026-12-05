@@ -554,7 +554,7 @@ else
   echo "  [9/10] redwood_nfcd_bridge (arm64e) OK ($(stat -c%s "$BIN_OUT/redwood_nfcd_bridge") B)"
 fi
 
-# 2.10 arm64e libredwood26_fp.dylib (FileProviderDaemon HFSX /private/var eligibility & Home-role shim)
+# 2.10 arm64e libredwood26_fp.dylib (FileProvider/LocalStorage HFSX + RunningBoard persona + ShareSheet/QuickLook/Preview UI caenv/24M stack)
 xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=26.0 \
   -Os -dynamiclib -Wall -Wextra -Werror \
   -install_name /redwood/lib/libredwood26_fp.dylib \
@@ -565,8 +565,12 @@ xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=26.0 \
 file "$BIN_OUT/libredwood26_fp.dylib" | grep -q "arm64e (caps: PAC00)"
 "$OTOOL_BIN" -L "$BIN_OUT/libredwood26_fp.dylib" | grep -q "/redwood/lib/libredwood26_fp.dylib"
 ! "$OTOOL_BIN" -L "$BIN_OUT/libredwood26_fp.dylib" | grep -q "PrivateFrameworks"
+strings "$BIN_OUT/libredwood26_fp.dylib" | grep -q "LocalStorageFileProvider"
+strings "$BIN_OUT/libredwood26_fp.dylib" | grep -q "SharingUIService"
+strings "$BIN_OUT/libredwood26_fp.dylib" | grep -q "QuickLookUIExtension"
+! strings "$BIN_OUT/libredwood26_fp.dylib" | grep -q "UMUserPersonaAttributes"
 ! strings "$BIN_OUT/libredwood26_fp.dylib" | grep -qi "annibale"
-echo "  [10/13] libredwood26_fp.dylib (arm64e) OK ($(stat -c%s "$BIN_OUT/libredwood26_fp.dylib") B)"
+echo "  [10/13] libredwood26_fp.dylib (arm64e FP+RB+ShareSheet/QuickLook UI guard) OK ($(stat -c%s "$BIN_OUT/libredwood26_fp.dylib") B)"
 
 # 2.10b arm64e libredwood26_chrono.dylib (chronod HEIC->PNG + v20 HomeWidgetLockScreen watchdog guard)
 xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=26.0 \
@@ -778,6 +782,53 @@ total_ld = len(list(ld_dir.glob("*.plist")))
 print(f"  BB 6 LaunchDaemons staged OK (total LaunchDaemons={{total_ld}}, +{{len(new_set)}} MachServices, 0 collisions, 0 BasebandVoice)")
 PYBB
 
+# 3a-1b2. Restore & sanitize stock 23G90 com.apple.sharingd.plist (strict on-demand local ShareSheet/Sharing only, 0 dark wakeups, 0 collisions)
+PYTHONDONTWRITEBYTECODE=1 python3 - "$STAGE" "$RO_BB_RE" "$RO_BASE/repo/userland/apfs-work/apfs-tool" "$SYNC/scripts/pack" <<'PYSD'
+import os, plistlib, subprocess, sys
+from pathlib import Path
+
+stage = Path(sys.argv[1])
+ro_bb_re = Path(sys.argv[2])
+apfs_tool = Path(sys.argv[3])
+sys.path.insert(0, sys.argv[4])
+import sysopt_rootfs_patch as srp  # noqa: E402
+
+ld_dir = stage / "LaunchDaemons"
+la_dir = stage / "LaunchAngels"
+fname = "com.apple.sharingd.plist"
+cached = ro_bb_re / "extracted" / fname
+dmg = ro_bb_re / "dmg/rootfs_out/094-95416-090.dmg"
+if cached.is_file():
+    raw = cached.read_bytes()
+else:
+    assert dmg.is_file(), f"Missing {{cached}} and {{dmg}}"
+    env = dict(os.environ, APFS_TOOL_VOLUME="0")
+    r = subprocess.run([str(apfs_tool), "cat", str(dmg), f"/System/Library/LaunchDaemons/{{fname}}"], capture_output=True, env=env, check=True)
+    raw = r.stdout
+
+sanitized, rep = srp.patch_sharingd_plist(raw)
+sd_svcs = set(rep["kept_services"])
+for d in (ld_dir, la_dir):
+    if not d.is_dir():
+        continue
+    for p in sorted(d.glob("*.plist")):
+        if p.name in (fname, "com.apple.jetsamproperties.V53.plist"):
+            continue
+        od = plistlib.loads(p.read_bytes())
+        if od.get("Disabled") is True:
+            continue
+        oms = od.get("MachServices")
+        if isinstance(oms, dict):
+            ov = sd_svcs & set(oms.keys())
+            assert not ov, f"sharingd MachService collision with {{d.name}}/{{p.name}}: {{sorted(ov)}}"
+
+dst = ld_dir / fname
+dst.write_bytes(sanitized)
+os.chmod(dst, 0o644)
+total_ld = len(list(ld_dir.glob("*.plist")))
+print(f"  sharingd sanitized on-demand staged OK (total LaunchDaemons={{total_ld}}, kept={{rep['mach_services_kept']}}/{{rep['mach_services_orig']}} MachServices, 0 collisions, RunAtLoad={{rep['run_at_load']}})")
+PYSD
+
 # 3a-1c. Optional v18 P0 audiomxd anonymous XPC stub dylib (eliminates 5,421/s endpointmanager.xpc storm)
 if [ -n "{audiomxd_remote_str}" ]; then
   test -s "{audiomxd_remote_str}"
@@ -798,13 +849,19 @@ from pathlib import Path
 
 ic_p = Path(sys.argv[1])
 ic_txt = ic_p.read_text(encoding="utf-8").strip()
-old_fp_entry = "/redwood/lib/libredwood26_fp.dylib fileproviderd"
-fp_entry = "/redwood/lib/libredwood26_fp.dylib fileproviderd runningboardd"
+old_fp_entry_v2 = "/redwood/lib/libredwood26_fp.dylib fileproviderd runningboardd"
+old_fp_entry_v1 = "/redwood/lib/libredwood26_fp.dylib fileproviderd"
+fp_entry = (
+    "/redwood/lib/libredwood26_fp.dylib fileproviderd LocalStorageFileProvider "
+    "runningboardd SharingUIService SharingViewService QuickLookUIExtension Preview"
+)
 bb_entry = "/redwood/lib/libredwood26_bb.dylib CommCenter abm-helper"
 amx_entry = "/redwood/lib/libredwood26_audiomxd.dylib audiomxd"
 if fp_entry not in ic_txt:
-    if old_fp_entry in ic_txt:
-        ic_txt = ic_txt.replace(old_fp_entry, fp_entry, 1)
+    if old_fp_entry_v2 in ic_txt:
+        ic_txt = ic_txt.replace(old_fp_entry_v2, fp_entry, 1)
+    elif old_fp_entry_v1 in ic_txt:
+        ic_txt = ic_txt.replace(old_fp_entry_v1, fp_entry, 1)
     else:
         ic_txt = ic_txt + " ; " + fp_entry
 if bb_entry not in ic_txt:
@@ -882,7 +939,7 @@ test -s "$STAGE/bin/spectra_test"
 test -s "$STAGE/bin/pdaf_probe"
 test -s "$STAGE/bin/rwtouch"
 "$CODESIGN" -v "$STAGE/bin/rwtouch"
-python3 - "$STAGE/LaunchDaemons/com.apple.jetsamproperties.V53.plist" "$STAGE/LaunchDaemons/com.apple.bluetoothd.plist" "$STAGE/LaunchDaemons/com.redwood.cam3ad.plist" <<'PYCHK'
+python3 - "$STAGE/LaunchDaemons/com.apple.jetsamproperties.V53.plist" "$STAGE/LaunchDaemons/com.apple.bluetoothd.plist" "$STAGE/LaunchDaemons/com.redwood.cam3ad.plist" "$STAGE/LaunchDaemons/com.apple.sharingd.plist" <<'PYCHK'
 import plistlib, sys
 from pathlib import Path
 v53 = plistlib.loads(Path(sys.argv[1]).read_bytes())["Version4"]
@@ -897,7 +954,22 @@ assert v53["Daemon"]["Override"]["com.apple.liveactivitiesd"]["ActiveSoftMemoryL
 assert v53["Daemon"]["Override"]["com.apple.deviceaccessd"]["ActiveSoftMemoryLimit"] == 32
 assert v53["Daemon"]["Override"]["com.apple.deviceaccessd"]["InactiveHardMemoryLimit"] == 24
 assert v53["Daemon"]["Override"]["com.apple.MapKit.SnapshotService"]["ActiveSoftMemoryLimit"] == 64
+assert v53["Daemon"]["Override"]["com.apple.FileProvider"]["ActiveSoftMemoryLimit"] == 64
+assert v53["Daemon"]["Override"]["com.apple.FileProvider"]["InactiveHardMemoryLimit"] == 48
+assert v53["Daemon"]["Override"]["com.apple.quicklook.ThumbnailsAgent"]["ActiveSoftMemoryLimit"] == 64
+assert v53["Daemon"]["Override"]["com.apple.quicklook.ThumbnailsAgent"]["InactiveHardMemoryLimit"] == 32
+assert v53["Daemon"]["Override"]["com.apple.sharingd"]["ActiveSoftMemoryLimit"] == 64
+assert v53["Daemon"]["Override"]["com.apple.sharingd"]["InactiveHardMemoryLimit"] == 64
+assert v53["Extension"]["Override"]["com.apple.fileprovider-nonui"]["ActiveHardMemoryLimit"] == 64
+assert v53["Extension"]["Override"]["com.apple.fileprovider-nonui"]["InactiveHardMemoryLimit"] == 48
 assert v53["XPCService"]["Override"]["com.apple.MapKit.SnapshotService"]["ActiveSoftMemoryLimit"] == 64
+for xname in (
+    "com.apple.DocumentManagerCore.Downloads",
+    "com.apple.DocumentManagerCore.Rename",
+    "com.apple.FileProviderDaemon.FPCKService",
+):
+    assert v53["XPCService"]["Override"][xname]["ActiveSoftMemoryLimit"] == 32
+    assert v53["XPCService"]["Override"][xname]["InactiveHardMemoryLimit"] == 24
 assert v53["App"]["Override"]["Global"]["ActiveSoftMemoryLimit"] == 4608
 btd = plistlib.loads(Path(sys.argv[2]).read_bytes())
 assert btd["RunAtLoad"] is False and btd["ThrottleInterval"] == 60
@@ -905,7 +977,12 @@ cam_pl = plistlib.loads(Path(sys.argv[3]).read_bytes())
 assert cam_pl["JetsamProperties"]["ActiveSoftMemoryLimit"] == 384
 assert cam_pl["JetsamProperties"]["JetsamMemoryLimit"] == 512
 assert cam_pl["JetsamProperties"]["InactiveHardMemoryLimit"] == 512
-print("  POST-OVERLAY ALL t155-full-platform v15-all + gpu7 + BB + Cam M0 (384/512M) + Wave-2/3/4 Jetsam/bluetoothd/rwtouch ASSERTIONS PASS!")
+sd_pl = plistlib.loads(Path(sys.argv[4]).read_bytes())
+assert sd_pl["RunAtLoad"] is False and sd_pl["EnablePressuredExit"] is True and sd_pl["ThrottleInterval"] == 60
+assert "KeepAlive" not in sd_pl and "PublishesEvents" not in sd_pl and "LaunchEvents" not in sd_pl
+assert "com.apple.sharing.sharesheet" in sd_pl["MachServices"] and "com.apple.SharingServices" in sd_pl["MachServices"]
+assert len(sd_pl["MachServices"]) == 11
+print("  POST-OVERLAY ALL t155-full-platform v24 + BB + Cam M0 (384/512M) + Files/ShareSheet/sharingd + Wave-2/3/4 Jetsam/bluetoothd/rwtouch ASSERTIONS PASS!")
 PYCHK
 
 echo "=== [4/7] Packing root-t155-fp.apfs + apfsck -cw + isolated apfs-tool census (Wave-2 0-udiv apfs_lib.c) ==="

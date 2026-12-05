@@ -67,6 +67,53 @@ REQUIRED_BTD_ENV = {
 
 BTD_THROTTLE_INTERVAL_SECS = 60
 
+# On-demand local ShareSheet / Sharing MachServices preserved for com.apple.sharingd.plist
+# (strictly strips all 23 cloud / APS / Alloy IDS wake / Handoff / Continuity / Watch / TV /
+# HomePod / Vision / DDUI / paired-device services to guarantee 0 dark-screen wakeup regression).
+SHARINGD_ALLOWED_MACH_SERVICES = (
+    "com.apple.SharingServices",
+    "com.apple.sharing.HUD",
+    "com.apple.sharing.accessibility",
+    "com.apple.sharing.airdrop.service",
+    "com.apple.sharing.collaborationuserdefaults",
+    "com.apple.sharing.sharesheet",
+    "com.apple.sharing.sharesheetrecipients",
+    "com.apple.sharing.sharesheetuserdefaults",
+    "com.apple.sharing.transfer-observer",
+    "com.apple.sharingd",
+    "com.apple.sharingd.nsxpc",
+)
+
+SHARINGD_REQUIRED_MACH_SERVICES = (
+    "com.apple.SharingServices",
+    "com.apple.sharing.sharesheet",
+    "com.apple.sharing.sharesheetrecipients",
+    "com.apple.sharing.sharesheetuserdefaults",
+    "com.apple.sharingd",
+    "com.apple.sharingd.nsxpc",
+)
+
+SHARINGD_FORBIDDEN_MACH_TOKENS = (
+    ".aps",
+    ".alloy.",
+    "-idswake",
+    ".handoff.",
+    "usernotifications.delegate",
+    "DDUI",
+    "DeviceDiscoveryUI",
+    "b332setup",
+    "paireddevice",
+    "pairedcontactmanager",
+    "pinpairing",
+    "remote-text-editing",
+    "classroom-transfer",
+    "adnotice",
+    "secureimport",
+)
+
+SHARINGD_THROTTLE_INTERVAL_SECS = 60
+SHARINGD_EXIT_TIMEOUT_SECS = 3
+
 # Targeted 8 GiB NX789J Jetsam tuning overrides (merged non-destructively into stock V53 plist)
 JETSAM_APP_GLOBAL_UPDATES: dict[str, Any] = {
     "ActiveSoftMemoryLimit": 4608,
@@ -168,6 +215,27 @@ JETSAM_DAEMON_UPDATES: dict[str, dict[str, Any]] = {
         "InactiveHardMemoryLimit": 48,
         "JetsamPriority": 60,
     },
+    # v24 Files.app / ShareSheet / QuickLook Jetsam relief (fix fileproviderd SIGKILL -9 at 12 MiB)
+    "com.apple.FileProvider": {
+        "ActiveSoftMemoryLimit": 64,
+        "InactiveHardMemoryLimit": 48,
+    },
+    "com.apple.quicklook.ThumbnailsAgent": {
+        "ActiveSoftMemoryLimit": 64,
+        "InactiveHardMemoryLimit": 32,
+    },
+    "com.apple.sharingd": {
+        "ActiveSoftMemoryLimit": 64,
+        "InactiveHardMemoryLimit": 64,
+    },
+}
+
+JETSAM_EXTENSION_UPDATES: dict[str, dict[str, Any]] = {
+    # v24 LocalStorageFileProvider.appex extension point (stock 20/20 MiB hard cap; preserves JetsamPriority=90)
+    "com.apple.fileprovider-nonui": {
+        "ActiveHardMemoryLimit": 64,
+        "InactiveHardMemoryLimit": 48,
+    },
 }
 
 JETSAM_XPCSERVICE_UPDATES: dict[str, dict[str, Any]] = {
@@ -175,6 +243,19 @@ JETSAM_XPCSERVICE_UPDATES: dict[str, dict[str, Any]] = {
         "ActiveSoftMemoryLimit": 64,
         "InactiveHardMemoryLimit": 48,
         "JetsamPriority": 60,
+    },
+    # v24 Files.app / FileProvider XPCServices (escape 6/6 MiB XPCService Global hard cap)
+    "com.apple.DocumentManagerCore.Downloads": {
+        "ActiveSoftMemoryLimit": 32,
+        "InactiveHardMemoryLimit": 24,
+    },
+    "com.apple.DocumentManagerCore.Rename": {
+        "ActiveSoftMemoryLimit": 32,
+        "InactiveHardMemoryLimit": 24,
+    },
+    "com.apple.FileProviderDaemon.FPCKService": {
+        "ActiveSoftMemoryLimit": 32,
+        "InactiveHardMemoryLimit": 24,
     },
 }
 
@@ -257,6 +338,85 @@ def patch_bluetoothd_plist(raw_bytes: bytes, mode: str = "on-demand") -> tuple[b
     return out, report
 
 
+def _is_forbidden_sharingd_service(svc: str) -> bool:
+    return any(tok in svc for tok in SHARINGD_FORBIDDEN_MACH_TOKENS)
+
+
+def patch_sharingd_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
+    """Sanitize stock 23G90 com.apple.sharingd.plist to strict on-demand local ShareSheet/Sharing only.
+
+    Eliminates RunAtLoad, KeepAlive, PublishesEvents, LaunchEvents, and all 23 cloud/APS/Alloy/
+    Handoff/Continuity/Watch/TV/HomePod/Vision/DDUI MachServices so dark-screen wakeup count
+    remains 0 while SharingUIService and ShareSheet XPC lookups succeed on demand.
+    """
+    orig = plistlib.loads(raw_bytes)
+    if not isinstance(orig, dict) or orig.get("Label") != "com.apple.sharingd":
+        raise ValueError("input plist is not com.apple.sharingd")
+
+    orig_ms = orig.get("MachServices")
+    if not isinstance(orig_ms, dict) or not orig_ms:
+        raise ValueError("com.apple.sharingd.plist missing MachServices")
+
+    patched = copy.deepcopy(orig)
+    removed_keys: list[str] = []
+    for k in ("Disabled", "KeepAlive", "PublishesEvents", "LaunchEvents"):
+        if k in patched:
+            patched.pop(k, None)
+            removed_keys.append(k)
+
+    allowed_set = set(SHARINGD_ALLOWED_MACH_SERVICES)
+    kept_ms = {svc: val for svc, val in orig_ms.items() if svc in allowed_set}
+    dropped_ms = sorted(svc for svc in orig_ms if svc not in allowed_set)
+
+    missing_req = [s for s in SHARINGD_REQUIRED_MACH_SERVICES if s not in kept_ms]
+    if missing_req:
+        raise ValueError(f"com.apple.sharingd.plist missing required ShareSheet MachServices: {missing_req}")
+    forbidden_kept = [s for s in kept_ms if _is_forbidden_sharingd_service(s)]
+    if forbidden_kept:
+        raise ValueError(f"com.apple.sharingd.plist retained forbidden cloud/wake MachServices: {forbidden_kept}")
+
+    patched["MachServices"] = kept_ms
+    patched["RunAtLoad"] = False
+    patched["EnablePressuredExit"] = True
+    patched["EnableTransactions"] = True
+    patched["ProcessType"] = "Adaptive"
+    patched["ExitTimeOut"] = SHARINGD_EXIT_TIMEOUT_SECS
+    patched["ThrottleInterval"] = SHARINGD_THROTTLE_INTERVAL_SECS
+    patched["StandardOutPath"] = "/dev/null"
+    patched["StandardErrorPath"] = "/dev/null"
+    patched["UserName"] = str(patched.get("UserName") or "mobile")
+
+    out = plistlib.dumps(patched, fmt=plistlib.FMT_XML, sort_keys=True)
+    check = plistlib.loads(out)
+    assert check["Label"] == "com.apple.sharingd"
+    assert check.get("Disabled") is not True
+    assert check["RunAtLoad"] is False
+    assert check["EnablePressuredExit"] is True
+    assert check["EnableTransactions"] is True
+    assert check["ThrottleInterval"] == SHARINGD_THROTTLE_INTERVAL_SECS
+    assert check["ExitTimeOut"] == SHARINGD_EXIT_TIMEOUT_SECS
+    for k in ("KeepAlive", "PublishesEvents", "LaunchEvents"):
+        assert k not in check
+    for req in SHARINGD_REQUIRED_MACH_SERVICES:
+        assert req in check["MachServices"], f"missing required MachService {req}"
+    assert all(not _is_forbidden_sharingd_service(s) for s in check["MachServices"])
+    assert set(check["MachServices"].keys()).issubset(allowed_set)
+
+    report = {
+        "label": check["Label"],
+        "run_at_load": check["RunAtLoad"],
+        "enable_pressured_exit": check["EnablePressuredExit"],
+        "throttle_interval": check["ThrottleInterval"],
+        "exit_timeout": check["ExitTimeOut"],
+        "removed_keys": removed_keys,
+        "mach_services_orig": len(orig_ms),
+        "mach_services_kept": len(check["MachServices"]),
+        "mach_services_dropped": len(dropped_ms),
+        "kept_services": sorted(check["MachServices"].keys()),
+    }
+    return out, report
+
+
 def patch_jetsam_v53_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
     """Apply 8 GiB NX789J Jetsam budget tuning to com.apple.jetsamproperties.V53.plist (bplist00)."""
     orig = plistlib.loads(raw_bytes)
@@ -271,7 +431,12 @@ def patch_jetsam_v53_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
     patched = copy.deepcopy(orig)
     v4 = patched["Version4"]
 
-    changes: dict[str, Any] = {"App.Override.Global": {}, "Daemon.Override": {}, "XPCService.Override": {}}
+    changes: dict[str, Any] = {
+        "App.Override.Global": {},
+        "Daemon.Override": {},
+        "Extension.Override": {},
+        "XPCService.Override": {},
+    }
 
     # 1. App.Override.Global (heavy 3D games / foreground apps)
     app_global = dict(v4["App"]["Override"].get("Global") or {})
@@ -282,7 +447,7 @@ def patch_jetsam_v53_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
             changes["App.Override.Global"][k] = {"old": old_v, "new": v}
     v4["App"]["Override"]["Global"] = app_global
 
-    # 2. Daemon.Override (SpringBoard, lsd, linkd, assetsd, containermanagerd, wifid, cam3ad, redwood daemons)
+    # 2. Daemon.Override (SpringBoard, lsd, linkd, assetsd, FileProvider, ThumbnailsAgent, sharingd, cam3ad, ...)
     daemons = v4["Daemon"]["Override"]
     for name, updates in JETSAM_DAEMON_UPDATES.items():
         if name in PROTECTED_STOCK_DAEMONS:
@@ -302,13 +467,35 @@ def patch_jetsam_v53_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
         if entry_diff:
             changes["Daemon.Override"][name] = entry_diff
 
-    # 3. XPCService.Override (MapKit.SnapshotService)
+    # 3. Extension.Override (com.apple.fileprovider-nonui when Extension section is present)
+    has_ext_section = isinstance(v4.get("Extension"), dict) and isinstance(v4["Extension"].get("Override"), dict)
+    if has_ext_section:
+        exts = v4["Extension"]["Override"]
+        for name, updates in JETSAM_EXTENSION_UPDATES.items():
+            cur = dict(exts.get(name) or {})
+            entry_diff = {}
+            for k, v in updates.items():
+                old_v = cur.get(k)
+                if isinstance(old_v, int) and isinstance(v, int) and k.endswith("MemoryLimit"):
+                    if not _limit_ge(v, old_v):
+                        continue
+                cur[k] = v
+                if old_v != v:
+                    entry_diff[k] = {"old": old_v, "new": v}
+            exts[name] = cur
+            if entry_diff:
+                changes["Extension.Override"][name] = entry_diff
+
+    # 4. XPCService.Override (MapKit.SnapshotService + Files/FileProvider XPCServices)
     xpcs = v4["XPCService"]["Override"]
     for name, updates in JETSAM_XPCSERVICE_UPDATES.items():
         cur = dict(xpcs.get(name) or {})
         entry_diff = {}
         for k, v in updates.items():
             old_v = cur.get(k)
+            if isinstance(old_v, int) and isinstance(v, int) and k.endswith("MemoryLimit"):
+                if not _limit_ge(v, old_v):
+                    continue
             cur[k] = v
             if old_v != v:
                 entry_diff[k] = {"old": old_v, "new": v}
@@ -346,12 +533,23 @@ def patch_jetsam_v53_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
         if "InactiveHardMemoryLimit" in amx_orig:
             assert _limit_ge(amx_ver["InactiveHardMemoryLimit"], amx_orig["InactiveHardMemoryLimit"])
 
-    # Ensure no unrelated daemon was deleted or corrupted
+    # Ensure no unrelated daemon/extension/XPCService was deleted or corrupted
     orig_daemons = v4_orig["Daemon"]["Override"]
     ver_daemons = v4_ver["Daemon"]["Override"]
     for k, v in orig_daemons.items():
         if k not in JETSAM_DAEMON_UPDATES:
             assert ver_daemons.get(k) == v, f"unrelated daemon {k} drifted"
+    if has_ext_section:
+        orig_exts = v4_orig["Extension"]["Override"]
+        ver_exts = v4_ver["Extension"]["Override"]
+        for k, v in orig_exts.items():
+            if k not in JETSAM_EXTENSION_UPDATES:
+                assert ver_exts.get(k) == v, f"unrelated extension {k} drifted"
+    orig_xpcs = v4_orig["XPCService"]["Override"]
+    ver_xpcs = v4_ver["XPCService"]["Override"]
+    for k, v in orig_xpcs.items():
+        if k not in JETSAM_XPCSERVICE_UPDATES:
+            assert ver_xpcs.get(k) == v, f"unrelated XPCService {k} drifted"
 
     # Explicit budget assertions for key targets
     assert v4_ver["App"]["Override"]["Global"]["ActiveSoftMemoryLimit"] == 4608
@@ -365,6 +563,22 @@ def patch_jetsam_v53_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
     assert v4_ver["Daemon"]["Override"]["com.redwood.cam3ad"]["ActiveSoftMemoryLimit"] == 384
     assert v4_ver["Daemon"]["Override"]["com.redwood.cam3ad"]["InactiveHardMemoryLimit"] == 512
     assert v4_ver["Daemon"]["Override"]["com.redwood.cam3ad"]["JetsamPriority"] == 140
+    assert _limit_ge(v4_ver["Daemon"]["Override"]["com.apple.FileProvider"]["ActiveSoftMemoryLimit"], 64)
+    assert _limit_ge(v4_ver["Daemon"]["Override"]["com.apple.FileProvider"]["InactiveHardMemoryLimit"], 48)
+    assert _limit_ge(v4_ver["Daemon"]["Override"]["com.apple.quicklook.ThumbnailsAgent"]["ActiveSoftMemoryLimit"], 64)
+    assert _limit_ge(v4_ver["Daemon"]["Override"]["com.apple.quicklook.ThumbnailsAgent"]["InactiveHardMemoryLimit"], 32)
+    assert _limit_ge(v4_ver["Daemon"]["Override"]["com.apple.sharingd"]["ActiveSoftMemoryLimit"], 64)
+    assert _limit_ge(v4_ver["Daemon"]["Override"]["com.apple.sharingd"]["InactiveHardMemoryLimit"], 64)
+    if has_ext_section:
+        assert _limit_ge(v4_ver["Extension"]["Override"]["com.apple.fileprovider-nonui"]["ActiveHardMemoryLimit"], 64)
+        assert _limit_ge(v4_ver["Extension"]["Override"]["com.apple.fileprovider-nonui"]["InactiveHardMemoryLimit"], 48)
+    for xname in (
+        "com.apple.DocumentManagerCore.Downloads",
+        "com.apple.DocumentManagerCore.Rename",
+        "com.apple.FileProviderDaemon.FPCKService",
+    ):
+        assert _limit_ge(v4_ver["XPCService"]["Override"][xname]["ActiveSoftMemoryLimit"], 32)
+        assert _limit_ge(v4_ver["XPCService"]["Override"][xname]["InactiveHardMemoryLimit"], 24)
 
     report = {
         "format": "bplist00",
@@ -413,6 +627,29 @@ def audit_launch_daemons_dir(ld_dir: Path) -> dict[str, Any]:
                     "PublishesEvents": d.get("PublishesEvents"),
                     "ThrottleInterval": d.get("ThrottleInterval", 10),
                 })
+        elif label == "com.apple.sharingd":
+            ms_dict = d.get("MachServices") if isinstance(d.get("MachServices"), dict) else {}
+            bad_svcs = [s for s in ms_dict if _is_forbidden_sharingd_service(s)]
+            if (
+                d.get("RunAtLoad") is not False
+                or d.get("KeepAlive")
+                or d.get("PublishesEvents")
+                or d.get("LaunchEvents")
+                or d.get("EnablePressuredExit") is not True
+                or int(d.get("ThrottleInterval", 10)) < 30
+                or bad_svcs
+            ):
+                respawn_risks.append({
+                    "label": label,
+                    "reason": "sharingd_wakeup_or_resident_risk",
+                    "RunAtLoad": d.get("RunAtLoad"),
+                    "KeepAlive": d.get("KeepAlive"),
+                    "PublishesEvents": d.get("PublishesEvents"),
+                    "LaunchEvents": bool(d.get("LaunchEvents")),
+                    "EnablePressuredExit": d.get("EnablePressuredExit"),
+                    "ThrottleInterval": d.get("ThrottleInterval", 10),
+                    "forbidden_mach_services": bad_svcs,
+                })
         ms = d.get("MachServices")
         if isinstance(ms, dict):
             for svc in ms.keys():
@@ -421,9 +658,9 @@ def audit_launch_daemons_dir(ld_dir: Path) -> dict[str, Any]:
     all_overlaps = {svc: owners for svc, owners in mach_owners.items() if len(owners) > 1}
     # Stock iOS plists legitimately share system-app MachServices across boot shells
     # (SpringBoard / ClarityBoard / checkerboard / devicerecoveryassistant).
-    # Strictly forbid ANY collision involving com.apple.bluetoothd or com.redwood.* (incl. xpc-sink)!
+    # Strictly forbid ANY collision involving com.apple.bluetoothd, com.apple.sharingd, or com.redwood.* (incl. xpc-sink)!
     def _is_guarded_owner(label: str) -> bool:
-        return label == "com.apple.bluetoothd" or label.startswith("com.redwood.")
+        return label in ("com.apple.bluetoothd", "com.apple.sharingd") or label.startswith("com.redwood.")
 
     collisions = {
         svc: owners
@@ -447,8 +684,9 @@ def apply_to_launch_daemons_dir(
     bt_mode: str = "on-demand",
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Apply both Wave-2 plist optimizations to a staged LaunchDaemons directory."""
+    """Apply LaunchDaemons (bluetoothd, sharingd) and Jetsam V53 optimizations to a staged directory."""
     btd_path = ld_dir / "com.apple.bluetoothd.plist"
+    sharingd_path = ld_dir / "com.apple.sharingd.plist"
     jetsam_path = ld_dir / "com.apple.jetsamproperties.V53.plist"
     result: dict[str, Any] = {"ld_dir": str(ld_dir), "dry_run": dry_run}
 
@@ -460,6 +698,15 @@ def apply_to_launch_daemons_dir(
         result["bluetoothd"] = btd_rep
     else:
         result["bluetoothd"] = {"skipped": "file_not_found"}
+
+    if sharingd_path.is_file():
+        new_sd, sd_rep = patch_sharingd_plist(sharingd_path.read_bytes())
+        if not dry_run:
+            sharingd_path.write_bytes(new_sd)
+            os.chmod(sharingd_path, 0o644)
+        result["sharingd"] = sd_rep
+    else:
+        result["sharingd"] = {"skipped": "file_not_found"}
 
     if jetsam_path.is_file():
         new_jet, jet_rep = patch_jetsam_v53_plist(jetsam_path.read_bytes())

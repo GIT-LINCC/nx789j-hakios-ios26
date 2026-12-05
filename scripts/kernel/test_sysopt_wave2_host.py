@@ -353,11 +353,85 @@ def test_rootfs_patch_python() -> None:
     assert plistlib.loads(btd_compat)["RunAtLoad"] is True
     assert plistlib.loads(btd_compat)["ThrottleInterval"] == 60
 
+    # 1b. sharingd plist sanitization test (exact 34-service 23G90 stock mirror -> 11 local services)
+    sd_stock = {
+        "Label": "com.apple.sharingd",
+        "Program": "/usr/libexec/sharingd",
+        "UserName": "mobile",
+        "RunAtLoad": True,
+        "KeepAlive": True,
+        "EnablePressuredExit": False,
+        "EnableTransactions": True,
+        "POSIXSpawnType": "Interactive",
+        "PublishesEvents": "com.apple.sharing.matching",
+        "LaunchEvents": {
+            "com.apple.rapport.matching": {
+                "com.apple.DDUI-Picker": {"serviceType": "com.apple.DDUI-Picker", "type": "server"},
+            }
+        },
+        "MachServices": {
+            **{s: True for s in srp.SHARINGD_ALLOWED_MACH_SERVICES},
+            "com.apple.coreservices.appleid.aps": True,
+            "com.apple.private.alloy.continuity.auth-idswake": True,
+            "com.apple.private.alloy.continuity.unlock-idswake": True,
+            "com.apple.private.alloy.sharing.ranging-idswake": True,
+            "com.apple.sharing.handoff.advertising": True,
+            "com.apple.sharing.handoff.scanning": True,
+            "com.apple.sharing.remote-text-editing": True,
+            "com.apple.sharing.pinpairing": True,
+            "com.apple.sharingd.b332setup": True,
+            "com.apple.sharingd.pairedcontactmanager": True,
+            "com.apple.sharingd.paireddevice": True,
+            "com.apple.sharing.adnotice.services": True,
+            "com.apple.sharing.classroom-transfer": True,
+            "com.apple.sharing.secureimport.service": True,
+            "com.apple.DDUI.UserAcceptService": True,
+            "com.apple.DeviceDiscoveryUI.Permission": True,
+            "com.apple.usernotifications.delegate.com.apple.Sharing.WatchRemoteNotifications": True,
+            "com.apple.usernotifications.delegate.com.apple.Sharing.TVRemoteNotifications": True,
+            "com.apple.usernotifications.delegate.com.apple.Sharing.HomePodRemoteNotifications": True,
+            "com.apple.usernotifications.delegate.com.apple.Sharing.VisionUnlockiOSNotifications": True,
+            "com.apple.usernotifications.delegate.com.apple.SFUserNotificationTVLatency": True,
+            "com.apple.usernotifications.delegate.com.apple.Sharing.b7ce1794a1c8766816fc7b7500742862": True,
+            "com.apple.usernotifications.delegate.com.apple.UserNotifications.DeviceDiscoveryUIAgent": True,
+        },
+    }
+    sd_raw = plistlib.dumps(sd_stock, fmt=plistlib.FMT_XML, sort_keys=True)
+    sd_out, sd_rep = srp.patch_sharingd_plist(sd_raw)
+    sd_parsed = plistlib.loads(sd_out)
+    assert sd_parsed["RunAtLoad"] is False
+    assert sd_parsed["EnablePressuredExit"] is True
+    assert sd_parsed["EnableTransactions"] is True
+    assert sd_parsed["ThrottleInterval"] == 60
+    assert sd_parsed["ExitTimeOut"] == 3
+    assert "KeepAlive" not in sd_parsed
+    assert "PublishesEvents" not in sd_parsed
+    assert "LaunchEvents" not in sd_parsed
+    assert sd_rep["mach_services_orig"] == 34
+    assert sd_rep["mach_services_kept"] == 11
+    assert sd_rep["mach_services_dropped"] == 23
+    assert "com.apple.sharing.sharesheet" in sd_parsed["MachServices"]
+    assert "com.apple.SharingServices" in sd_parsed["MachServices"]
+    assert "com.apple.coreservices.appleid.aps" not in sd_parsed["MachServices"]
+    assert "com.apple.private.alloy.continuity.auth-idswake" not in sd_parsed["MachServices"]
+    assert "com.apple.sharing.handoff.scanning" not in sd_parsed["MachServices"]
+    # Idempotency
+    sd_out2, _ = srp.patch_sharingd_plist(sd_out)
+    assert sd_out2 == sd_out
+
     # 2. Jetsam V53 plist test (synthetic + real stock V53 if available on xiaoxin)
     v53_synth = {
         "Version4": {
             "System": {"Default": {"Global": {}}, "Override": {"Global": {"KernelHighWaterMark": 78, "UserReclaimableLimit": 62}}},
             "App": {"Default": {"Global": {}}, "Override": {"Global": {"LogicalWritesLimit": 1024, "MallocLargeCache": True, "OSLogRateLimit": 64, "ThreadLimit": 512, "FreezerEligible": True}}},
+            "Extension": {
+                "Default": {"Global": {}},
+                "Override": {
+                    "Global": {"ActiveHardMemoryLimit": 6, "InactiveHardMemoryLimit": 6, "EnablePressuredExit": False},
+                    "com.apple.fileprovider-nonui": {"ActiveHardMemoryLimit": 20, "InactiveHardMemoryLimit": 20, "JetsamPriority": 90},
+                    "com.apple.unrelated_ext": {"ActiveHardMemoryLimit": 100, "InactiveHardMemoryLimit": 100},
+                },
+            },
             "XPCService": {"Default": {"Global": {}}, "Override": {"Global": {"ActiveSoftMemoryLimit": 6, "InactiveHardMemoryLimit": 6}}},
             "Daemon": {
                 "Default": {"Global": {}},
@@ -370,6 +444,9 @@ def test_rootfs_patch_python() -> None:
                     "com.apple.assetsd": {"ActiveSoftMemoryLimit": 400, "InactiveHardMemoryLimit": 22, "JetsamPriority": 140},
                     "com.apple.containermanagerd": {"ActiveSoftMemoryLimit": 12, "JetsamPriority": 140},
                     "com.apple.wifid": {"ActiveSoftMemoryLimit": 19, "InactiveHardMemoryLimit": 13, "JetsamPriority": 140},
+                    "com.apple.FileProvider": {"ActiveSoftMemoryLimit": 20, "InactiveHardMemoryLimit": 12},
+                    "com.apple.quicklook.ThumbnailsAgent": {"ActiveSoftMemoryLimit": 60, "InactiveHardMemoryLimit": 10},
+                    "com.apple.sharingd": {"ActiveSoftMemoryLimit": 36, "InactiveHardMemoryLimit": 36, "JetsamPriority": 140},
                     "com.apple.CommCenter": {"ActiveSoftMemoryLimit": 36, "InactiveHardMemoryLimit": 27, "JetsamPriority": 190},
                     "com.apple.audiomxd": {"ActiveSoftMemoryLimit": 200, "InactiveHardMemoryLimit": 75, "JetsamPriority": 140},
                     "com.apple.runningboardd": {"ActiveSoftMemoryLimit": 40, "InactiveHardMemoryLimit": 40, "JetsamPriority": 180},
@@ -390,17 +467,29 @@ def test_rootfs_patch_python() -> None:
     assert v53_p["Daemon"]["Override"]["com.apple.audiomxd"]["InactiveHardMemoryLimit"] == 160
     assert v53_p["Daemon"]["Override"]["com.apple.audiomxd"]["ActiveSoftMemoryLimit"] == 200
     assert v53_p["Daemon"]["Override"]["com.apple.audiomxd"]["JetsamPriority"] == 140
+    assert v53_p["Daemon"]["Override"]["com.apple.FileProvider"] == {"ActiveSoftMemoryLimit": 64, "InactiveHardMemoryLimit": 48}
+    assert v53_p["Daemon"]["Override"]["com.apple.quicklook.ThumbnailsAgent"] == {"ActiveSoftMemoryLimit": 64, "InactiveHardMemoryLimit": 32}
+    assert v53_p["Daemon"]["Override"]["com.apple.sharingd"] == {"ActiveSoftMemoryLimit": 64, "InactiveHardMemoryLimit": 64, "JetsamPriority": 140}
+    assert v53_p["Extension"]["Override"]["com.apple.fileprovider-nonui"] == {"ActiveHardMemoryLimit": 64, "InactiveHardMemoryLimit": 48, "JetsamPriority": 90}
+    assert v53_p["Extension"]["Override"]["com.apple.unrelated_ext"] == {"ActiveHardMemoryLimit": 100, "InactiveHardMemoryLimit": 100}
     assert v53_p["Daemon"]["Override"]["com.apple.unrelated_daemon"] == {"ActiveSoftMemoryLimit": 25, "JetsamPriority": 100}
     assert v53_p["XPCService"]["Override"]["com.apple.MapKit.SnapshotService"]["ActiveSoftMemoryLimit"] == 64
+    for xname in (
+        "com.apple.DocumentManagerCore.Downloads",
+        "com.apple.DocumentManagerCore.Rename",
+        "com.apple.FileProviderDaemon.FPCKService",
+    ):
+        assert v53_p["XPCService"]["Override"][xname] == {"ActiveSoftMemoryLimit": 32, "InactiveHardMemoryLimit": 24}
     # Idempotency check
     v53_out2, v53_rep2 = srp.patch_jetsam_v53_plist(v53_out)
     assert plistlib.loads(v53_out2) == plistlib.loads(v53_out)
     assert not any(v53_rep2["changes"].values()), f"expected zero diff on second run: {v53_rep2['changes']}"
 
-    # 3. Full directory apply + collision audit
+    # 3. Full directory apply + collision & sharingd wakeup risk audit
     with tempfile.TemporaryDirectory(prefix="sysopt-w2-ld-") as td:
         ld = Path(td)
         (ld / "com.apple.bluetoothd.plist").write_bytes(btd_raw)
+        (ld / "com.apple.sharingd.plist").write_bytes(sd_raw)
         (ld / "com.apple.jetsamproperties.V53.plist").write_bytes(v53_raw)
         (ld / "com.redwood.xpc-sink.plist").write_bytes(plistlib.dumps({
             "Label": "com.redwood.xpc-sink",
@@ -410,16 +499,21 @@ def test_rootfs_patch_python() -> None:
         rep = srp.apply_to_launch_daemons_dir(ld, bt_mode="on-demand", dry_run=False)
         assert rep["audit"]["mach_collisions"] == {}
         assert rep["audit"]["respawn_risks"] == []
+        assert rep["sharingd"]["mach_services_kept"] == 11
 
-        # Inject deliberate collision and assert detection
+        # Inject deliberate collisions (bluetoothd + sharingd) and unsanitized sharingd risk
         (ld / "com.bad.hijack.plist").write_bytes(plistlib.dumps({
             "Label": "com.bad.hijack",
-            "MachServices": {"com.apple.bluetooth.xpc": True},
+            "MachServices": {"com.apple.bluetooth.xpc": True, "com.apple.sharing.sharesheet": True},
         }, fmt=plistlib.FMT_XML))
         aud = srp.audit_launch_daemons_dir(ld)
         assert "com.apple.bluetooth.xpc" in aud["mach_collisions"]
+        assert "com.apple.sharing.sharesheet" in aud["mach_collisions"]
+        (ld / "com.apple.sharingd.plist").write_bytes(sd_raw)
+        aud_bad = srp.audit_launch_daemons_dir(ld)
+        assert any(r.get("label") == "com.apple.sharingd" for r in aud_bad["respawn_risks"])
 
-    # 4. If running on xiaoxin where real stock/staged V53 & bluetoothd plists exist (READ-ONLY!), verify on real Apple files!
+    # 4. If running on xiaoxin where real stock/staged V53, bluetoothd & 23G90 sharingd exist (READ-ONLY!), verify on real Apple files!
     real_notes = []
     for stage_tag in ("stage2_trial143_root", "stage2_trial153_root"):
         v53_p = Path(f"/root/hakios-nx789j/tmp_test/{stage_tag}/LaunchDaemons/com.apple.jetsamproperties.V53.plist")
@@ -437,6 +531,19 @@ def test_rootfs_patch_python() -> None:
                 f"{stage_tag}({rv_rep['orig_bytes']}B->{rv_rep['new_bytes']}B, "
                 f"daemons {rv_rep['daemon_entries_orig']}->{rv_rep['daemon_entries_new']}, btd_ms={rb_rep['mach_services_count']})"
             )
+    apfs_tool_p = Path("/root/hakios-nx789j/repo/userland/apfs-work/apfs-tool")
+    rootfs_dmg_p = Path("/root/hakios-nx789j-bb/re/dmg/rootfs_out/094-95416-090.dmg")
+    if apfs_tool_p.is_file() and rootfs_dmg_p.is_file():
+        env = dict(os.environ, APFS_TOOL_VOLUME="0")
+        sd_real_raw = subprocess.check_output(
+            [str(apfs_tool_p), "cat", str(rootfs_dmg_p), "/System/Library/LaunchDaemons/com.apple.sharingd.plist"],
+            env=env,
+        )
+        sd_real_out, sd_real_rep = srp.patch_sharingd_plist(sd_real_raw)
+        sd_real_out2, _ = srp.patch_sharingd_plist(sd_real_out)
+        assert sd_real_out2 == sd_real_out
+        assert sd_real_rep["mach_services_orig"] == 34 and sd_real_rep["mach_services_kept"] == 11
+        real_notes.append(f"23G90-sharingd({sd_real_rep['mach_services_orig']}->{sd_real_rep['mach_services_kept']}ms)")
     real_note = "; ".join(real_notes) if real_notes else "synthetic-only"
 
     print(f"  [rootfs_patch] PASS ({real_note})")
