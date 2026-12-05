@@ -77,13 +77,14 @@ def test_static_invariants() -> None:
     sim_s = SIM_TOUCH_PY.read_text(encoding="utf-8")
     pack_s = PACK_PY.read_text(encoding="utf-8")
 
-    # P0-1: default CPU profile=1 + dadacpu_profile= boot-arg + legacy symbol contract
+    # P0-1: default CPU profile=1 + dadacpu_profile= boot-arg + legacy symbol contract + v21 boost defaults
     assert "static volatile int      g_cpu_profile;" in cpu_s
     assert 'PE_parse_boot_argn("dadacpu_profile"' in cpu_s
     assert "dada_cpu_default_boot_profile(" in cpu_s
+    assert "touch_boost_ms = 1500, gpu_boost = 10;" in cpu_s
 
-    # P0-2: 45s active-touch Wi-Fi scan coalescing
-    assert "return 45000u;" in wlan_s
+    # P0-2 / v21 P0-3: 180s continuous-touch Wi-Fi scan coalescing
+    assert "return 180000u;" in wlan_s
 
     # P0-3a: com.apple.deviceaccessd Jetsam V53 budget
     assert '"com.apple.deviceaccessd"' in patch_s
@@ -95,7 +96,7 @@ def test_static_invariants() -> None:
     assert "_EXExtensionProcess" in chrono_s and "_EXQueryResult" in chrono_s and "_EXQuery" in chrono_s
     assert "libredwood26_chrono.dylib" in pack_s
 
-    # P0-4: 3-slot zero-copy DPU guardrails + async latchReaper
+    # P0-4 + v21 P0-1: 3-slot zero-copy DPU guardrails + async latchReaper + kFBMethodSwapWait 3-surface unlock
     assert "#define BUFFERS                 3" in dpu_s
     assert "#define BUFFERS_COPY            2" in dpu_s
     assert '"dadascan_zc_slots"' in dpu_s
@@ -105,15 +106,23 @@ def test_static_invariants() -> None:
     assert '"dadascan_zc_pipe"' in fb_s
     assert "IOMobileFramebuffer::latchReaper(" in fb_s
     assert "IOMobileFramebuffer::drainScanRetire(" in fb_s
+    assert "IOMobileFramebuffer::swapWait(" in fb_s
+    assert "IOMobileFramebuffer::markSwapLatched(" in fb_s
+    assert "IOMobileFramebuffer::advanceSwapLatchedToCurrent(" in fb_s
+    assert "fb_swap_wait_is_pending(" in fb_s
+    assert "FB_SWAPWAIT_NONBLOCK" in fb_s and "FB_SWAPWAIT_SYNC_MAX_MS" in fb_s
+    assert "sysctl_nx789j_fb_swapwait" in fb_s and "nx789j_fb_swapwait" in fb_s
     assert 'thread_set_thread_name(thread, "frames to the panel: latch reaper")' in fb_s
 
-    # P1-1: companion active-touch histogram (preserving original line untouched) + unlock guard
+    # P1-1: companion active-touch (1.2s) & gesture-active (500ms) histograms + unlock guard + sw_busy/sw_sync
     assert "MiniIOMobileFramebuffer: from one frame to the next:" in fb_s
     assert "MiniIOMobileFramebuffer: active-touch frame intervals:" in fb_s
+    assert "MiniIOMobileFramebuffer: gesture-active frame intervals:" in fb_s
+    assert "sw_busy %u sw_sync %u" in fb_s
     assert "HOME_ENSURE_BATCH" in sim_s and "--no-unlock-guard" in sim_s
-    assert "RE_FB_ACTIVE_HIST" in sim_s and "RE_FB_ZC" in sim_s
+    assert "RE_FB_ACTIVE_HIST" in sim_s and "RE_FB_GESTURE_HIST" in sim_s and "RE_FB_ZC" in sim_s
 
-    print(f"  [1/4] Static LF=clean, branding & Wave-7/v20 source invariants PASS ({len(files)} files)")
+    print(f"  [1/4] Static LF=clean, branding & Wave-7/8 (v20+v21) source invariants PASS ({len(files)} files)")
 
 
 def test_wave7_c_asan() -> None:
@@ -134,8 +143,8 @@ def test_wave7_c_asan() -> None:
     )
     fb_pure = between(
         FB_CPP.read_text(encoding="utf-8"),
-        "/* ---- Pure Wave-7 ZC pipelined latch & active-touch helpers",
-        "/* ---- End pure Wave-7 ZC pipelined latch & active-touch helpers",
+        "/* ---- Pure Wave-7/8 ZC pipelined latch, SwapWait & touch-window helpers",
+        "/* ---- End pure Wave-7/8 ZC pipelined latch, SwapWait & touch-window helpers",
     )
     chrono_pure = between(
         CHRONO_C.read_text(encoding="utf-8"),
@@ -149,6 +158,9 @@ def test_wave7_c_asan() -> None:
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#ifndef _WIN32
+#include <pthread.h>
+#endif
 
 #ifndef MAX
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
@@ -182,11 +194,12 @@ static void test_p0_1_cpu_default_profile(void) {{
     assert(c1.cpu_hot_dc == 900 && c1.cpu_cool_dc == 830 && c1.cpu_too_hot_dc == 980);
 }}
 
-static void test_p0_2_wifi_45s_touch_coalesce(void) {{
-    assert(wlan_bright_touch_scan_coalesce_ms(true, 4500u) == 45000u);
+static void test_p0_2_wifi_180s_touch_coalesce(void) {{
+    assert(wlan_bright_touch_scan_coalesce_ms(true, 4500u) == 180000u);
     assert(wlan_bright_touch_scan_coalesce_ms(false, 4500u) == 4500u);
-    assert(wlan_bright_touch_scan_coalesce_ms(true, 45000u) == 45000u);
-    assert(wlan_bright_touch_scan_coalesce_ms(true, 60000u) == 60000u);
+    assert(wlan_bright_touch_scan_coalesce_ms(true, 45000u) == 180000u);
+    assert(wlan_bright_touch_scan_coalesce_ms(true, 180000u) == 180000u);
+    assert(wlan_bright_touch_scan_coalesce_ms(true, 200000u) == 200000u);
 }}
 
 static void test_p0_3b_home_widget_filter(void) {{
@@ -343,12 +356,211 @@ static void test_p0_4_and_p1_1_fb_pipe_and_active_touch(void) {{
     }}
 }}
 
+/* Faithful model of 23G90 QuartzCore IOMFBDisplay::can_update_ + allocate_buffer (0x183f74958 / 0x183efc240) */
+static int run_quartzcore_3page_sim(int32_t swapwait_enabled, uint32_t zc_slots, int frames, int *slot2_uses_out) {{
+    /* 3 Pages initialized by AppleDisplay::AppleDisplay (0x18407468c: _page_count=3, _current_page=1) */
+    uint32_t page_swap_id[3] = {{ 0, 0, 0 }};
+    int page_buf[3] = {{ -1, -1, -1 }};
+    int buf_use[4] = {{ 0, 0, 0, 0 }};
+    int num_bufs = 0;
+    int cur_page = 1;
+    int swapped_page = 0;
+
+    uint32_t presented = 0;
+    uint32_t prev_presented = 0;
+    uint32_t latched = 0;
+    uint32_t next_swap_id = 0xffffff00u; /* Cross 32-bit wrap boundary mid-run! */
+    int slot2_uses = 0;
+
+    for (int f = 0; f < frames; f++) {{
+        /* Periodic SwapCancel / dark-screen flush tests mid-stream */
+        bool panel_off = (f == 400 || f == 900);
+        if (panel_off) {{
+            fb_swap_id_advance_atomic(&latched, presented);
+        }}
+
+        /* Simulate TE latch completing for the frame BEFORE the latest one (normal 120 Hz async overlap) */
+        if (prev_presented != 0u) {{
+            fb_swap_id_advance_atomic(&latched, prev_presented);
+        }}
+
+        /* can_update_ loop: checks min(page_count=3, 2) = 2 pages starting from cur_page, skipping swapped_page */
+        int p = cur_page;
+        int pages_avail = 0;
+        for (int iter = 0; iter < 2; iter++) {{
+            if (p == 3) p = 0;
+            if (p == swapped_page) {{
+                p++;
+                continue;
+            }}
+            if (page_swap_id[p] != 0u) {{
+                int next_p = (p + 1) % 3;
+                uint32_t check_id = fb_swap_id_gt(page_swap_id[next_p], page_swap_id[p])
+                    ? page_swap_id[next_p] : page_swap_id[p];
+                bool busy = fb_swap_wait_is_pending(check_id, latched, presented, zc_slots,
+                    swapwait_enabled, panel_off, false);
+                if (busy) {{
+                    /* 0x183f74b40: cbnz w25, 0x183f75320 -> keep Page[p].buffer bound, exit loop! */
+                    break;
+                }}
+                if (page_buf[p] >= 0) {{
+                    assert(buf_use[page_buf[p]] == 1);
+                    buf_use[page_buf[p]]--;
+                    page_buf[p] = -1;
+                }}
+                page_swap_id[p] = 0u;
+            }}
+            pages_avail++;
+            p++;
+        }}
+        assert(pages_avail >= 1);
+
+        /* allocate_buffer (0x183efc240): reuse first buffer with use_count==0, else create new buffer */
+        int chosen = -1;
+        for (int b = 0; b < num_bufs; b++) {{
+            if (buf_use[b] == 0) {{
+                chosen = b;
+                break;
+            }}
+        }}
+        if (chosen < 0) {{
+            assert(num_bufs < 4);
+            chosen = num_bufs++;
+        }}
+        buf_use[chosen]++;
+        page_buf[cur_page] = chosen;
+        if (chosen == 2) {{
+            slot2_uses++;
+        }}
+
+        /* SwapBegin + SwapEnd (skip swap_id == 0 across wraparound) */
+        if (++next_swap_id == 0u) next_swap_id = 1u;
+        uint32_t sid = next_swap_id;
+        page_swap_id[cur_page] = sid;
+        prev_presented = presented;
+        fb_swap_id_advance_atomic(&presented, sid);
+        if (f == 0) {{
+            /* First frame has prev==NULL -> latched synchronously on first show() */
+            fb_swap_id_advance_atomic(&latched, sid);
+        }}
+
+        /* finish_update_ (0x183f59e3c): _swapped_page = _current_page; _current_page = (_current_page + 1) % 3 */
+        swapped_page = cur_page;
+        cur_page = (cur_page + 1) % 3;
+    }}
+    *slot2_uses_out = slot2_uses;
+    return num_bufs;
+}}
+
+#ifndef _WIN32
+struct swapwait_mt_ctx {{
+    uint32_t presented;
+    uint32_t latched;
+    uint32_t ready;
+    uint32_t done;
+    uint64_t busy_hits;
+    uint64_t ok_hits;
+}};
+
+static void *swapwait_reaper_fn(void *arg) {{
+    struct swapwait_mt_ctx *c = (struct swapwait_mt_ctx *)arg;
+    __atomic_fetch_add(&c->ready, 1u, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&c->done, __ATOMIC_ACQUIRE)) {{
+        uint32_t p = __atomic_load_n(&c->presented, __ATOMIC_ACQUIRE);
+        if (p != 0u) {{
+            uint32_t target = (p == 1u) ? 0xffffffffu : (p - 1u);
+            fb_swap_id_advance_atomic(&c->latched, target);
+        }}
+    }}
+    fb_swap_id_advance_atomic(&c->latched, __atomic_load_n(&c->presented, __ATOMIC_ACQUIRE));
+    return NULL;
+}}
+
+static void *swapwait_poller_fn(void *arg) {{
+    struct swapwait_mt_ctx *c = (struct swapwait_mt_ctx *)arg;
+    uint64_t b = 0, ok = 0;
+    __atomic_fetch_add(&c->ready, 1u, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&c->done, __ATOMIC_ACQUIRE) || (b + ok) == 0u) {{
+        uint32_t p = __atomic_load_n(&c->presented, __ATOMIC_ACQUIRE);
+        uint32_t l = __atomic_load_n(&c->latched, __ATOMIC_ACQUIRE);
+        if (p != 0u) {{
+            /* Poll latest presented swap_id, an orphan future ID, and an older ID */
+            if (fb_swap_wait_is_pending(p, l, p, 3u, 1, false, false)) b++;
+            else ok++;
+            assert(fb_swap_wait_is_pending(p + 5u, l, p, 3u, 1, false, false) == false);
+        }}
+    }}
+    __atomic_fetch_add(&c->busy_hits, b, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&c->ok_hits, ok, __ATOMIC_RELAXED);
+    return NULL;
+}}
+#endif
+
+static void test_v21_swapwait_wrap_orphan_and_3buf_sim(void) {{
+    /* 1. 32-bit wrap-around comparisons */
+    assert(fb_swap_id_gt(2u, 1u) == true);
+    assert(fb_swap_id_gt(1u, 1u) == false);
+    assert(fb_swap_id_gt(1u, 2u) == false);
+    assert(fb_swap_id_gt(0u, 0xffffffffu) == true);
+    assert(fb_swap_id_gt(1u, 0xfffffffeu) == true);
+    assert(fb_swap_id_gt(0xfffffffeu, 1u) == false);
+
+    /* 2. Pending decision guardrails (orphan ID, zc_slots=2, sysctl=0, panel_off, shutting_down, swap_id=0) */
+    assert(fb_swap_wait_is_pending(10u, 9u, 10u, 3u, 1, false, false) == true);
+    assert(fb_swap_wait_is_pending(9u, 9u, 10u, 3u, 1, false, false) == false);  /* already latched */
+    assert(fb_swap_wait_is_pending(11u, 9u, 10u, 3u, 1, false, false) == false); /* orphan SwapBegin without SwapEnd! */
+    assert(fb_swap_wait_is_pending(10u, 9u, 10u, 2u, 1, false, false) == false); /* v21-zc2 single-var control */
+    assert(fb_swap_wait_is_pending(10u, 9u, 10u, 3u, 0, false, false) == false); /* hw.nx789j_fb_swapwait=0 */
+    assert(fb_swap_wait_is_pending(10u, 9u, 10u, 3u, 1, true, false) == false);  /* panel off */
+    assert(fb_swap_wait_is_pending(10u, 9u, 10u, 3u, 1, false, true) == false);  /* shutting down */
+    assert(fb_swap_wait_is_pending(0u, 0u, 10u, 3u, 1, false, false) == false);  /* swap_id 0 */
+
+    /* Wrap-around pending check across 0xffffffff -> 1 */
+    assert(fb_swap_wait_is_pending(1u, 0xffffffffu, 1u, 3u, 1, false, false) == true);
+    assert(fb_swap_wait_is_pending(2u, 0xffffffffu, 1u, 3u, 1, false, false) == false); /* orphan past wrap */
+    assert(fb_swap_wait_is_pending(0xffffffffu, 1u, 2u, 3u, 1, false, false) == false); /* already latched pre-wrap */
+
+    /* 3. Tight 500 ms gesture-active window check */
+    uint64_t gwin = 500000000ULL;
+    assert(fb_frame_is_active_touch(5500000000ULL, 5000000000ULL, gwin) == true);
+    assert(fb_frame_is_active_touch(5500000001ULL, 5000000000ULL, gwin) == false);
+
+    /* 4. QuartzCore 23G90 3-page simulation: prove legacy=2 buffers (slot2=0) vs v21=3 buffers (slot2 active!) */
+    int s2_legacy = 0, s2_zc2 = 0, s2_v21 = 0;
+    assert(run_quartzcore_3page_sim(0, 3u, 2000, &s2_legacy) == 2 && s2_legacy == 0);
+    assert(run_quartzcore_3page_sim(1, 2u, 2000, &s2_zc2) == 2 && s2_zc2 == 0);
+    assert(run_quartzcore_3page_sim(1, 3u, 2000, &s2_v21) == 3 && s2_v21 >= 600);
+
+#ifndef _WIN32
+    /* 5. Multi-threaded ASan+UBSan concurrency stress (presenter + latchReaper + 2 pollers, 20,000 swaps) */
+    struct swapwait_mt_ctx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    pthread_t th_reaper, th_p1, th_p2;
+    assert(pthread_create(&th_reaper, NULL, swapwait_reaper_fn, &ctx) == 0);
+    assert(pthread_create(&th_p1, NULL, swapwait_poller_fn, &ctx) == 0);
+    assert(pthread_create(&th_p2, NULL, swapwait_poller_fn, &ctx) == 0);
+    while (__atomic_load_n(&ctx.ready, __ATOMIC_ACQUIRE) < 3u) {{}}
+    uint32_t seq = 0xfffff000u; /* Force wraparound during live concurrent polling */
+    for (int i = 0; i < 50000; i++) {{
+        if (++seq == 0u) seq = 1u;
+        fb_swap_id_advance_atomic(&ctx.presented, seq);
+    }}
+    __atomic_store_n(&ctx.done, 1u, __ATOMIC_RELEASE);
+    assert(pthread_join(th_reaper, NULL) == 0);
+    assert(pthread_join(th_p1, NULL) == 0);
+    assert(pthread_join(th_p2, NULL) == 0);
+    assert(ctx.latched == ctx.presented);
+    assert(ctx.busy_hits + ctx.ok_hits > 0u);
+#endif
+}}
+
 int main(void) {{
     test_p0_1_cpu_default_profile();
-    test_p0_2_wifi_45s_touch_coalesce();
+    test_p0_2_wifi_180s_touch_coalesce();
     test_p0_3b_home_widget_filter();
     test_p0_4_dpu_3slot_guardrails();
     test_p0_4_and_p1_1_fb_pipe_and_active_touch();
+    test_v21_swapwait_wrap_orphan_and_3buf_sim();
     puts("WAVE7_C_ASAN_UBSAN_PASS");
     return 0;
 }}
@@ -362,6 +574,7 @@ int main(void) {{
         cmd = [
             clang, "-std=gnu11", "-O2", "-g", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
             "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            *([] if sys.platform == "win32" else ["-pthread"]),
             str(src), "-o", str(exe),
         ]
         if sys.platform == "win32":

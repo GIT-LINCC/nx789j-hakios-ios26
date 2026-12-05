@@ -1268,12 +1268,12 @@ def main(argv: list[str] | None = None) -> int:
     manifest = {
         "trial": out_dir.name,
         "purpose": (
-            "Ultimate Full-Platform NX789J iOS 26.6.2 image (v20): "
-            "Sysopt Wave-7 (3-slot 0xfc800000 zero-copy + pri-85 async latchReaper, profile=1 default 3.07/3.53 GHz + "
-            "dadagpu_mhz=967, 45s active-touch Wi-Fi coalesce, deviceaccessd 32/24M Jetsam, chronod HomeWidgetLockScreen guard, "
-            "active-touch companion histogram) + "
-            "GPU G11 (17d9b2c: RedwoodMetal_gpu10 F1a zero-copy [[color(0)]] fetch + 9150343e, RedwoodGPU.cpp G1 async pre-zeroing "
-            "<=128 MiB pool + G2 GPU_KEPT_SECONDS=120) + "
+            "Ultimate Full-Platform NX789J iOS 26.6.2 image (v21): "
+            "Sysopt Wave-8 (true 3-surface hardware triple-buffering via kFBMethodSwapWait kIOReturnBusy/Sync signaling "
+            "+ hw.nx789j_fb_swapwait + <=500ms gesture-active histogram, sample=0 eliminating rw_sample thread freezes, "
+            "180s continuous-touch Wi-Fi coalesce, dadagpu_mhz=1100 + gpu_boost=10 832MHz + touch_boost_ms=1500, "
+            "profile=1 default 3.07/3.53 GHz, deviceaccessd 32/24M Jetsam, chronod HomeWidgetLockScreen guard) + "
+            "GPU G11 zpool 2.0 (7d3adc1: 128+64=192 MiB two-bucket + submit->reap + prewarm=2, RedwoodMetal_gpu10 F1a) + "
             "Turnip gpu9 (blocking-slice WAIT_ANY) + audiomxd P0 anonymous XPC stub + ST21NFC v18 + "
             "Baseband VoNR/VoLTE Fix-A/B + Audio Plan B/C + Wi-Fi v16 + Battery + Camera M0 (384/512M)."
         ),

@@ -936,7 +936,7 @@ static uint32_t therm_split = 1;
  * starts to move (Android's touch boost does the same). 0: off.
  */
 extern uint64_t redwood_touch_last;
-static uint32_t touch_boost_ms = 1200, gpu_boost = 9;
+static uint32_t touch_boost_ms = 1500, gpu_boost = 10;
 static int32_t any_too_hot = 950;   /* any sensor over this halves every cap (dadaanyhot, tenths; was 110 C) */
 #define ANY_TOO_HOT             any_too_hot
 
@@ -1038,7 +1038,7 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 {
 	uint64_t idle_was[MAX_CPUS] = { 0 }, at_was, gpu_was, window;
 	uint32_t level[4], cap[4], down[4] = { 0 }, cpus = MIN(ml_get_cpu_count(), (unsigned)MAX_CPUS);
-	uint32_t gpu_mhz[16] = { 0 }, gpu_speeds = hakios_dada_gpu_speeds(gpu_mhz, 16), gpu = 9, gpu_cap = GPU_HIGH;
+	uint32_t gpu_mhz[16] = { 0 }, gpu_speeds = hakios_dada_gpu_speeds(gpu_mhz, 16), gpu = 10, gpu_cap = GPU_HIGH;
 	uint32_t gpu_down = 0, ticks = 0, stat_samples = 0, busy_shown[4] = { 0 }, gpu_busy_shown = 0, cpu_busy_sum[MAX_CPUS] = { 0 };
 	uint32_t last_max_cpu_busy = 0, last_gpu_busy = 0;
 	uint64_t stat_t0 = 0;

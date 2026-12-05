@@ -29,6 +29,7 @@
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
 #include <pexpert/qcom_usb_debug.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/proc.h>
 
@@ -112,6 +113,9 @@ enum {
 #define FRAME_TIMES             64                      /* milliseconds told apart between two frames */
 #define FRAME_PAUSE             90                      /* from so many on, nothing was moving: not a slow frame */
 #define ACTIVE_TOUCH_WINDOW_MS  1200u                   /* frames within 1.2 s of last touch feed active-touch histogram */
+#define GESTURE_TOUCH_WINDOW_MS 500u                    /* frames within 500 ms of last touch (excludes idle 30 Hz clock icon) */
+#define FB_SWAPWAIT_NONBLOCK    0x80000000u             /* 23G90 QuartzCore IOMFBDisplay::can_update_ non-blocking poll bit */
+#define FB_SWAPWAIT_SYNC_MAX_MS 12u                     /* bounded sync SwapWait ceiling (prevents any backboardd hang) */
 #define SWAP_GPU_MS             500                     /* a frame the GPU has not drawn by then is shown as it is */
 #define SWAP_NEW_MS             33                      /* ... and one not yet given to the GPU at all is waited for this long (show()) */
 #define SHOWN_SLOTS             8                       /* the surfaces whose last shown submission is kept (fShown) */
@@ -209,6 +213,14 @@ static TUNABLE(uint32_t, gScanOverlapInv, "fb_scan_overlap_inv", 1);
  * Explicit dadascan_zc_pipe=0 forces synchronous wait_latch; =1 forces async latchReaper.
  */
 static TUNABLE(uint32_t, gScanZcPipe, "dadascan_zc_pipe", 2);
+/*
+ * Live sysctl hw.nx789j_fb_swapwait (default 1; 0 B cmdline):
+ * When 3-slot zero-copy is active (zc_slots >= 3), return kIOReturnBusy (0xe00002d5) from non-blocking
+ * kFBMethodSwapWait (flags & 0x80000000) while swap_id is in (fLastLatchedSwapID, fLastPresentedSwapID].
+ * Verified on 23G90 QuartzCore IOMFBDisplay::can_update_ (0x183f74b0c/0x183f74ec0): keeps Page[prev]
+ * bound so allocate_buffer() creates surface #3 and claims DPU splash slot 2 (0xfc800000).
+ */
+static volatile int32_t gFBSwapWaitEnabled = 1;
 #define SWAP_QUEUE              2                       /* frames that may wait for the panel at most (fb_queue) */
 static TUNABLE(uint32_t, gQueue, "fb_queue", 2);
 static inline unsigned
@@ -333,8 +345,10 @@ public:
 	/* ... and how evenly: the time from each frame to the next, counted by the millisecond (the last count: longer) */
 	uint64_t        fLastFrame;
 	uint32_t        fFrameTimes[FRAME_TIMES + 1], fFramePauses, fFrameLongest;
-	/* companion histogram restricted to frames within ACTIVE_TOUCH_WINDOW_MS of redwood_touch_last */
+	/* companion histogram restricted to frames within ACTIVE_TOUCH_WINDOW_MS (1.2 s) of redwood_touch_last */
 	uint32_t        fActiveFrameTimes[FRAME_TIMES + 1], fActiveFramePauses, fActiveFrameLongest;
+	/* tight gesture-active histogram restricted to frames within GESTURE_TOUCH_WINDOW_MS (500 ms) of redwood_touch_last */
+	uint32_t        fGestureFrameTimes[FRAME_TIMES + 1], fGestureFramePauses, fGestureFrameLongest;
 	/* boot-arg fb_diff=1: which pixels of the panel each frame changed (it costs: the panel's memory is slow to read) */
 	bool            fDiff;
 	uint64_t        fDiffPixels;
@@ -387,13 +401,22 @@ public:
 	MiniIOSurface * fScanLiveSurface;       /* splash-backed zero-copy surface currently scanned out by DPU */
 	IOLock *        fRetireLock;
 	MiniIOSurface * fScanRetiringSurface;   /* previous ZC surface awaiting async TE latch before release */
+	uint32_t        fScanRetiringSwapID;    /* swap_id whose DPU TE latch latchReaper is waiting for */
+	uint32_t        fLastPresentedSwapID;   /* latest swap_id accepted by present() (SwapEnd) */
+	uint32_t        fLastLatchedSwapID;     /* latest swap_id confirmed latched by DPU (or flushed on cancel/dark) */
+	uint32_t        fStatSwapWaitBusy;      /* non-blocking SwapWait -> kIOReturnBusy count */
+	uint32_t        fStatSwapWaitSync;      /* blocking SwapWait calls */
+	uint32_t        fStatSwapWaitSyncTimeout; /* blocking SwapWait calls that hit 12 ms ceiling */
 	uint64_t        fRetireGen, fRetireDoneGen;
 	bool            fRetireStarted;
 	static void latchReaperMain(void * self, wait_result_t result);
 	void latchReaper(void);
 	void drainScanRetire(void);
 	void releaseScanLiveSurface(void);
-	int scanout(MiniIOSurface * s, const int32_t * src, const int32_t * dst);
+	void markSwapLatched(uint32_t swapID);
+	void advanceSwapLatchedToCurrent(void);
+	IOReturn swapWait(uint32_t swapID, uint32_t flags);
+	int scanout(MiniIOSurface * s, const int32_t * src, const int32_t * dst, uint32_t swapID, bool * asyncLatchOut);
 };
 
 OSDefineMetaClassAndStructors(IOMobileFramebuffer, IOService);
@@ -1152,11 +1175,43 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	IOLockUnlock(fHelperLock);
 }
 
-/* ---- Pure Wave-7 ZC pipelined latch & active-touch helpers (host-testable, FP_ARITH=0) --------- */
+/* ---- Pure Wave-7/8 ZC pipelined latch, SwapWait & touch-window helpers (host-testable, FP_ARITH=0) */
 static inline bool
 fb_frame_is_active_touch(uint64_t now_abs, uint64_t touch_abs, uint64_t window_abs)
 {
 	return touch_abs != 0u && now_abs >= touch_abs && (now_abs - touch_abs) <= window_abs;
+}
+
+static inline bool
+fb_swap_id_gt(uint32_t a, uint32_t b)
+{
+	return (int32_t) (a - b) > 0;
+}
+
+static inline void
+fb_swap_id_advance_atomic(uint32_t * slot, uint32_t candidate)
+{
+	uint32_t cur = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+
+	while (candidate != 0u && (cur == 0u || fb_swap_id_gt(candidate, cur))) {
+		if (__atomic_compare_exchange_n(slot, &cur, candidate, true, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+			break;
+		}
+	}
+}
+
+static inline bool
+fb_swap_wait_is_pending(uint32_t swap_id, uint32_t latched_id, uint32_t presented_id,
+    uint32_t zc_slots, int32_t enabled, bool panel_off, bool shutting_down)
+{
+	if (enabled == 0 || zc_slots < 3u || panel_off || shutting_down || swap_id == 0u) {
+		return false;
+	}
+	/* Never stall on orphan/unsubmitted swap_ids (SwapBegin without SwapEnd). */
+	if (fb_swap_id_gt(swap_id, presented_id)) {
+		return false;
+	}
+	return fb_swap_id_gt(swap_id, latched_id);
 }
 
 struct fb_zc_pipe_plan {
@@ -1178,7 +1233,7 @@ fb_zc_pipe_decide(uint32_t pipe_cfg, uint32_t zc_slots, bool reaper_started, boo
 	p.sync_wait_prev = (!p.use_pipe && has_prev);
 	return p;
 }
-/* ---- End pure Wave-7 ZC pipelined latch & active-touch helpers --------------------------------- */
+/* ---- End pure Wave-7/8 ZC pipelined latch, SwapWait & touch-window helpers --------------------- */
 
 /*
  * How evenly the frames of the last seconds came: how many followed the one before within the
@@ -1191,17 +1246,20 @@ IOMobileFramebuffer::reportFrameTimes(void)
 	static const uint32_t limits[] = { 10, 18, 26, 35, FRAME_TIMES + 1 };
 	uint32_t within[sizeof(limits) / sizeof(limits[0])] = { 0 }, total = 0, sum = 0, half = 0, most = 0;
 	uint32_t aWithin[sizeof(limits) / sizeof(limits[0])] = { 0 }, aTotal = 0, aSum = 0, aHalf = 0, aMost = 0;
+	uint32_t gWithin[sizeof(limits) / sizeof(limits[0])] = { 0 }, gTotal = 0, gSum = 0, gHalf = 0, gMost = 0;
 
 	for (uint32_t ms = 0; ms <= FRAME_TIMES; ms++) {
 		for (uint32_t i = 0; i < sizeof(limits) / sizeof(limits[0]); i++) {
 			if (ms < limits[i]) {
 				within[i] += fFrameTimes[ms];
 				aWithin[i] += fActiveFrameTimes[ms];
+				gWithin[i] += fGestureFrameTimes[ms];
 				break;
 			}
 		}
 		total += fFrameTimes[ms];
 		aTotal += fActiveFrameTimes[ms];
+		gTotal += fGestureFrameTimes[ms];
 	}
 	for (uint32_t ms = 0; ms <= FRAME_TIMES && total != 0; ms++) {
 		sum += fFrameTimes[ms];
@@ -1221,6 +1279,15 @@ IOMobileFramebuffer::reportFrameTimes(void)
 			aMost = ms + 1;
 		}
 	}
+	for (uint32_t ms = 0; ms <= FRAME_TIMES && gTotal != 0; ms++) {
+		gSum += fGestureFrameTimes[ms];
+		if (gHalf == 0 && 2 * gSum >= gTotal) {
+			gHalf = ms + 1;
+		}
+		if (gMost == 0 && 100 * gSum >= 95 * gTotal) {
+			gMost = ms + 1;
+		}
+	}
 	if (total != 0) {
 		IOLog("MiniIOMobileFramebuffer: from one frame to the next: %u times under 10 ms, %u under 18, %u under 26, %u under 35, "
 		    "%u longer (the longest %u ms); half under %u ms, 95 in 100 under %u ms; %u pauses\n", within[0], within[1],
@@ -1231,10 +1298,17 @@ IOMobileFramebuffer::reportFrameTimes(void)
 		    "%u longer (the longest %u ms); half under %u ms, 95 in 100 under %u ms; %u pauses\n", aWithin[0], aWithin[1],
 		    aWithin[2], aWithin[3], aWithin[4], fActiveFrameLongest, aHalf, aMost, fActiveFramePauses);
 	}
+	if (gTotal != 0) {
+		IOLog("MiniIOMobileFramebuffer: gesture-active frame intervals: %u times under 10 ms, %u under 18, %u under 26, %u under 35, "
+		    "%u longer (the longest %u ms); half under %u ms, 95 in 100 under %u ms; %u pauses\n", gWithin[0], gWithin[1],
+		    gWithin[2], gWithin[3], gWithin[4], fGestureFrameLongest, gHalf, gMost, fGestureFramePauses);
+	}
 	bzero(fFrameTimes, sizeof(fFrameTimes));
 	fFramePauses = fFrameLongest = 0;
 	bzero(fActiveFrameTimes, sizeof(fActiveFrameTimes));
 	fActiveFramePauses = fActiveFrameLongest = 0;
+	bzero(fGestureFrameTimes, sizeof(fGestureFrameTimes));
+	fGestureFramePauses = fGestureFrameLongest = 0;
 }
 
 /* SwapEnd: the swap is handed to the thread that puts frames on the panel, as soon as that has no other waiting. */
@@ -1242,8 +1316,10 @@ void
 IOMobileFramebuffer::present(const uint8_t * swap)
 {
 	AbsoluteTime deadline;
+	uint32_t swapID = swapWord(swap, SWAP_ID);
 
 	if (hakios_dada_panel_is_shutting_down()) {
+		markSwapLatched(swapID);
 		return;
 	}
 	uint64_t now = mach_absolute_time(), period, pause;
@@ -1253,7 +1329,7 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 	nanoseconds_to_absolutetime(FRAME_PAUSE * NSEC_PER_MSEC, &pause);
 	clock_interval_to_deadline(SWAP_HELD_MS, kMillisecondScale, &deadline);
 	if (gTouchLat) {
-		redwood_tl("tl: s %u at %llu\n", swapWord(swap, SWAP_ID), micros(now));
+		redwood_tl("tl: s %u at %llu\n", swapID, micros(now));
 	}
 	IOLockLock(fSwapLock);
 	fStatSwapsLate += fSwapTime != 0 && now - fSwapTime > period && now - fSwapTime < pause;
@@ -1264,6 +1340,7 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 		    fSwapsWaiting >= swapQueue()) {
 			fStatLost++;                    /* (the GPU has stopped answering: the frame before is waiting for it) */
 			IOLockUnlock(fSwapLock);
+			markSwapLatched(swapID);
 			return;
 		}
 	}
@@ -1278,6 +1355,9 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 			/* Keep IOSurfaceIsInUse() true until presenter() finishes scanout()/drawLayer(). */
 			MiniIOSurfaceSetKernelUse(fSwapSurfaces[slot][layer], 1);
 		}
+	}
+	if (swapID != 0u) {
+		fb_swap_id_advance_atomic(&fLastPresentedSwapID, swapID);
 	}
 	fSwapsWaiting++;
 	IOLockWakeup(fSwapLock, fSwap, true);
@@ -1418,7 +1498,9 @@ IOMobileFramebuffer::latchReaper(void)
 		}
 		uint64_t targetGen = fRetireGen;
 		MiniIOSurface * old = fScanRetiringSurface;
+		uint32_t targetSwapID = fScanRetiringSwapID;
 		fScanRetiringSurface = NULL;
+		fScanRetiringSwapID = 0;
 		IOLockUnlock(fRetireLock);
 
 		uint64_t latchBegan = mach_absolute_time();
@@ -1431,11 +1513,85 @@ IOMobileFramebuffer::latchReaper(void)
 		}
 
 		IOLockLock(fRetireLock);
+		if (targetSwapID != 0u) {
+			fb_swap_id_advance_atomic(&fLastLatchedSwapID, targetSwapID);
+		}
 		seenGen = targetGen;
 		fRetireDoneGen = targetGen;
 		IOLockWakeup(fRetireLock, &fRetireDoneGen, false);
+		IOLockWakeup(fRetireLock, &fLastLatchedSwapID, false);
 		IOLockUnlock(fRetireLock);
 	}
+}
+
+void
+IOMobileFramebuffer::markSwapLatched(uint32_t swapID)
+{
+	if (swapID == 0u) {
+		return;
+	}
+	if (fRetireLock != NULL) {
+		IOLockLock(fRetireLock);
+		fb_swap_id_advance_atomic(&fLastLatchedSwapID, swapID);
+		IOLockWakeup(fRetireLock, &fLastLatchedSwapID, false);
+		IOLockUnlock(fRetireLock);
+	} else {
+		fb_swap_id_advance_atomic(&fLastLatchedSwapID, swapID);
+	}
+}
+
+void
+IOMobileFramebuffer::advanceSwapLatchedToCurrent(void)
+{
+	uint32_t cur = __atomic_load_n(&fSwapID, __ATOMIC_ACQUIRE);
+	uint32_t pres = __atomic_load_n(&fLastPresentedSwapID, __ATOMIC_ACQUIRE);
+	uint32_t target = fb_swap_id_gt(pres, cur) ? pres : cur;
+
+	if (target != 0u) {
+		markSwapLatched(target);
+	} else if (fRetireLock != NULL) {
+		IOLockLock(fRetireLock);
+		IOLockWakeup(fRetireLock, &fLastLatchedSwapID, false);
+		IOLockUnlock(fRetireLock);
+	}
+}
+
+IOReturn
+IOMobileFramebuffer::swapWait(uint32_t swapID, uint32_t flags)
+{
+	uint32_t zcSlots = fScan ? hakios_dada_scanout_zc_slot_count() : 0u;
+	int32_t en = __atomic_load_n(&gFBSwapWaitEnabled, __ATOMIC_RELAXED);
+	bool panelOff = hakios_dada_panel_is_off();
+	bool shuttingDown = hakios_dada_panel_is_shutting_down();
+	uint32_t latched = __atomic_load_n(&fLastLatchedSwapID, __ATOMIC_ACQUIRE);
+	uint32_t presented = __atomic_load_n(&fLastPresentedSwapID, __ATOMIC_ACQUIRE);
+
+	if (!fb_swap_wait_is_pending(swapID, latched, presented, zcSlots, en, panelOff, shuttingDown)) {
+		return kIOReturnSuccess;
+	}
+	if ((flags & FB_SWAPWAIT_NONBLOCK) != 0u) {
+		__atomic_fetch_add(&fStatSwapWaitBusy, 1u, __ATOMIC_RELAXED);
+		return kIOReturnBusy;
+	}
+	if (fRetireLock == NULL || !fRetireStarted) {
+		return kIOReturnSuccess;
+	}
+	__atomic_fetch_add(&fStatSwapWaitSync, 1u, __ATOMIC_RELAXED);
+	AbsoluteTime deadline;
+	clock_interval_to_deadline(FB_SWAPWAIT_SYNC_MAX_MS, kMillisecondScale, &deadline);
+	IOLockLock(fRetireLock);
+	while (fb_swap_wait_is_pending(swapID,
+	    __atomic_load_n(&fLastLatchedSwapID, __ATOMIC_ACQUIRE),
+	    __atomic_load_n(&fLastPresentedSwapID, __ATOMIC_ACQUIRE),
+	    zcSlots, __atomic_load_n(&gFBSwapWaitEnabled, __ATOMIC_RELAXED),
+	    hakios_dada_panel_is_off(), hakios_dada_panel_is_shutting_down())) {
+		if (IOLockSleepDeadline(fRetireLock, &fLastLatchedSwapID, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
+			__atomic_fetch_add(&fStatSwapWaitSyncTimeout, 1u, __ATOMIC_RELAXED);
+			break;
+		}
+	}
+	IOLockUnlock(fRetireLock);
+	return kIOReturnSuccess;
 }
 
 void
@@ -1467,6 +1623,7 @@ IOMobileFramebuffer::releaseScanLiveSurface(void)
 		MiniIOSurfaceSetKernelUse(prev, -1);
 		MiniIOSurfaceDrop(prev);
 	}
+	advanceSwapLatchedToCurrent();
 }
 
 /*
@@ -1475,7 +1632,8 @@ IOMobileFramebuffer::releaseScanLiveSurface(void)
  * flip is still pending (caller must not overwrite live buffer or fall back to CPU copy).
  */
 int
-IOMobileFramebuffer::scanout(MiniIOSurface * s, const int32_t * src, const int32_t * dst)
+IOMobileFramebuffer::scanout(MiniIOSurface * s, const int32_t * src, const int32_t * dst, uint32_t swapID,
+    bool * asyncLatchOut)
 {
 	uint32_t bytes = s->info.bytesPerRow * s->info.height;
 	uint64_t began = mach_absolute_time(), nanos;
@@ -1484,6 +1642,9 @@ IOMobileFramebuffer::scanout(MiniIOSurface * s, const int32_t * src, const int32
 
 	(void) src;
 	(void) dst;
+	if (asyncLatchOut != NULL) {
+		*asyncLatchOut = false;
+	}
 	if (s->info.bytesPerElement != 4 || s->info.planeCount != 0 || s->info.width != fWidth || s->info.height != fHeight) {
 		return 0;
 	}
@@ -1511,15 +1672,19 @@ IOMobileFramebuffer::scanout(MiniIOSurface * s, const int32_t * src, const int32
 			fScanLiveSurface = held;
 		}
 		if (plan.wake_reaper) {
-			/* Guardrail #3: hand off TE wait_latch + prev-surface release asynchronously to latchReaper. */
+			/* Guardrail #3: hand off TE wait_latch + prev-surface release + swap_id latch mark to latchReaper. */
 			IOLockLock(fRetireLock);
 			fScanRetiringSurface = prev;
+			fScanRetiringSwapID = swapID;
 			fRetireGen++;
 			IOLockWakeup(fRetireLock, &fRetireGen, true);
 			IOLockUnlock(fRetireLock);
 			fScanZcPipeFlips++;
+			if (asyncLatchOut != NULL) {
+				*asyncLatchOut = true;
+			}
 		} else if (prev != NULL) {
-			/* Legacy synchronous wait_latch path (dadascan_zc_pipe=0 A/B comparison). */
+			/* Legacy synchronous wait_latch path (dadascan_zc_pipe=0 / dadascan_zc_slots=2 A/B comparison). */
 			uint64_t latchBegan = mach_absolute_time();
 			(void) hakios_dada_scanout_wait_latch(12000);
 			__atomic_fetch_add(&fScanZcLatchWait, mach_absolute_time() - latchBegan, __ATOMIC_RELAXED);
@@ -1533,12 +1698,15 @@ IOMobileFramebuffer::scanout(MiniIOSurface * s, const int32_t * src, const int32
 			absolutetime_to_nanoseconds(__atomic_load_n(&fScanZcLatchWait, __ATOMIC_RELAXED), &latchNanos);
 			absolutetime_to_nanoseconds(fScanZcPipeWait, &pipeWaitNanos);
 			IOLog("MiniIOMobileFramebuffer: %u frames shown from the display's buffers (%u zero-copy, pipe %u), flip %llu us avg, "
-			    "latch %llu us avg, pipe_wait %llu us avg, fb_fallback %u (surface %u, %u bytes a row)\n",
+			    "latch %llu us avg, pipe_wait %llu us avg, fb_fallback %u, sw_busy %u sw_sync %u (surface %u, %u bytes a row)\n",
 			    fScanShown, fScanZcShown, fScanZcPipeFlips,
 			    nanos / fScanShown / NSEC_PER_USEC,
 			    fScanZcShown != 0 ? latchNanos / fScanZcShown / NSEC_PER_USEC : 0ULL,
 			    fScanZcPipeFlips != 0 ? pipeWaitNanos / fScanZcPipeFlips / NSEC_PER_USEC : 0ULL,
-			    fScanZcNonSplashFallbacks, s->sid, s->info.bytesPerRow);
+			    fScanZcNonSplashFallbacks,
+			    __atomic_load_n(&fStatSwapWaitBusy, __ATOMIC_RELAXED),
+			    __atomic_load_n(&fStatSwapWaitSync, __ATOMIC_RELAXED),
+			    s->sid, s->info.bytesPerRow);
 		}
 		return 1;
 	}
@@ -1752,11 +1920,15 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	if (fLastFrame != 0) {
 		uint64_t lastTouch = __atomic_load_n(&redwood_touch_last, __ATOMIC_RELAXED);
 		uint64_t touchWinAbs = 0;
+		uint64_t gestureWinAbs = 0;
 		bool activeTouch = false;
+		bool gestureTouch = false;
 
 		if (lastTouch != 0) {
 			nanoseconds_to_absolutetime((uint64_t) ACTIVE_TOUCH_WINDOW_MS * NSEC_PER_MSEC, &touchWinAbs);
+			nanoseconds_to_absolutetime((uint64_t) GESTURE_TOUCH_WINDOW_MS * NSEC_PER_MSEC, &gestureWinAbs);
 			activeTouch = fb_frame_is_active_touch(began, lastTouch, touchWinAbs);
+			gestureTouch = fb_frame_is_active_touch(began, lastTouch, gestureWinAbs);
 		}
 		absolutetime_to_nanoseconds(began - fLastFrame, &nanos);
 		nanos /= NSEC_PER_MSEC;
@@ -1764,6 +1936,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			fFramePauses++;
 			if (activeTouch) {
 				fActiveFramePauses++;
+			}
+			if (gestureTouch) {
+				fGestureFramePauses++;
 			}
 		} else {
 			uint32_t bucket = nanos < FRAME_TIMES ? (uint32_t) nanos : FRAME_TIMES;
@@ -1773,22 +1948,29 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 				fActiveFrameTimes[bucket]++;
 				fActiveFrameLongest = nanos > fActiveFrameLongest ? (uint32_t) nanos : fActiveFrameLongest;
 			}
+			if (gestureTouch) {
+				fGestureFrameTimes[bucket]++;
+				fGestureFrameLongest = nanos > fGestureFrameLongest ? (uint32_t) nanos : fGestureFrameLongest;
+			}
 		}
 	}
 	fLastFrame = began;
+	uint32_t swapID = swapWord(swap, SWAP_ID);
 	report = fSwapsShown < 8;
 	if (report) {
 		IOLog("MiniIOMobileFramebuffer: swap %u (#%u): surfaces %u %u %u %u, layers set 0x%x cleared 0x%x\n",
-		    swapWord(swap, SWAP_ID), fSwapsShown, swapWord(swap, SWAP_SURFACE(0)), swapWord(swap, SWAP_SURFACE(1)),
+		    swapID, fSwapsShown, swapWord(swap, SWAP_SURFACE(0)), swapWord(swap, SWAP_SURFACE(1)),
 		    swapWord(swap, SWAP_SURFACE(2)), swapWord(swap, SWAP_SURFACE(3)), set, swapWord(swap, SWAP_LAYERS_CLEARED));
 	}
 	if (hakios_dada_panel_is_shutting_down() || (fScan && hakios_dada_panel_is_off())) {
 		/* Panel is shutting down or dark with INTF1 AR paused: skip DPU kick and CPU copy cleanly. */
 		fStatLost++;
 		IOLockUnlock(fLock);
+		markSwapLatched(swapID);
 		return;
 	}
 	bool scanned = false;
+	bool asyncLatch = false;
 	if (fScan && swapWord(swap, SWAP_SURFACE(1)) == 0 && swapWord(swap, SWAP_SURFACE(2)) == 0 &&
 	    swapWord(swap, SWAP_SURFACE(3)) == 0 && surfaces[0] != NULL) {
 		int32_t src[4], dst[4];
@@ -1796,7 +1978,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 
 		memcpy(src, swap + SWAP_SOURCE(0), sizeof(src));
 		memcpy(dst, swap + SWAP_DEST(0), sizeof(dst));
-		scanRes = scanout(surfaces[0], src, dst);
+		scanRes = scanout(surfaces[0], src, dst, swapID, &asyncLatch);
 		if (scanRes < 0) {
 			/* Previous DPU flip still pending (or panel autorefresh paused while dark).
 			 * Never overwrite the live buffer and never tear down scanout to CPU fallback. */
@@ -1811,11 +1993,12 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 				IOLockLock(fLock);
 			}
 			if (!drop) {
-				scanRes = scanout(surfaces[0], src, dst);
+				scanRes = scanout(surfaces[0], src, dst, swapID, &asyncLatch);
 			}
 			if (scanRes < 0) {
 				fStatLost++;
 				IOLockUnlock(fLock);
+				markSwapLatched(swapID);
 				return;
 			}
 		}
@@ -1823,7 +2006,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	}
 	if (fScan && !scanned) {
 		if (fScanCopied++ < 4) {
-			IOLog("MiniIOMobileFramebuffer: swap %u is copied by the CPU (surfaces %u %u %u %u)\n", swapWord(swap, SWAP_ID),
+			IOLog("MiniIOMobileFramebuffer: swap %u is copied by the CPU (surfaces %u %u %u %u)\n", swapID,
 			    swapWord(swap, SWAP_SURFACE(0)), swapWord(swap, SWAP_SURFACE(1)), swapWord(swap, SWAP_SURFACE(2)),
 			    swapWord(swap, SWAP_SURFACE(3)));
 		}
@@ -1837,6 +2020,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		fGraphics = true;
 	} else {
 		showLayers(swap, surfaces, set, report, &layers, &recorded);
+	}
+	if (!asyncLatch) {
+		markSwapLatched(swapID);
 	}
 	drawn = mach_absolute_time();
 	if (recorded != NULL) {
@@ -1945,6 +2131,7 @@ MiniIOMobileFramebufferEnd(void)
 	if (hakios_dada_panel_is_shutting_down()) {
 		if (fb != NULL) {
 			fb->fScan = false;
+			fb->advanceSwapLatchedToCurrent();
 		}
 		return;
 	}
@@ -1969,6 +2156,8 @@ MiniIOMobileFramebufferPowerOff(void)
 		hakios_dada_panel_shutdown_blank(fb->fBase, fb->fRowBytes, false);
 		if (locked) {
 			fb->releaseScanLiveSurface();
+		} else {
+			fb->advanceSwapLatchedToCurrent();
 		}
 		fb->fScan = false;
 		if (locked) {
@@ -2249,20 +2438,27 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		fOwner->present((const uint8_t *) args->structureInput);
 		return kIOReturnSuccess;
 
-	case kFBMethodSwapWait:                         /* a swap is on the screen as soon as it is made */
+	case kFBMethodSwapWait: {                       /* in: swap_id, flags (bit 31 = non-blocking poll), timeout */
+		uint32_t swapID = args->scalarInputCount > 0 ? (uint32_t) in[0] : 0u;
+		uint32_t flags = args->scalarInputCount > 1 ? (uint32_t) in[1] : 0u;
+
 		if (gTouchLat) {
 			redwood_tl("tl: w %llu %#llx %#llx at %llu\n", args->scalarInputCount > 0 ? in[0] : 0,
 			    args->scalarInputCount > 1 ? in[1] : 0, args->scalarInputCount > 2 ? in[2] : 0, micros(mach_absolute_time()));
 		}
-		return kIOReturnSuccess;
+		return fOwner->swapWait(swapID, flags);
+	}
 	case kFBMethodRequestPowerChange:               /* in: 0 the display off (lock), else on (backboardd) */
 		if (hakios_dada_panel_is_shutting_down()) {
+			fOwner->advanceSwapLatchedToCurrent();
 			return kIOReturnSuccess;
 		}
 		if (fOwner->fScan && args->scalarInputCount >= 1) {
 			bool on = in[0] != 0;
 			(void) hakios_dada_panel_power(on);
-			if (on) {
+			if (!on) {
+				fOwner->advanceSwapLatchedToCurrent();
+			} else {
 				IOLockLock(fLock);
 				if (fVSyncRunning && !fClosed) {
 					fVSyncTime = 0;
@@ -2272,9 +2468,11 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 			}
 		}
 		return kIOReturnSuccess;
-	case kFBMethodSwapSignal:
 	case kFBMethodSwapCancel:
 	case kFBMethodSwapCancelAll:
+		fOwner->advanceSwapLatchedToCurrent();
+		return kIOReturnSuccess;
+	case kFBMethodSwapSignal:
 	case kFBMethodChangeFrameInfo:
 		return kIOReturnSuccess;
 
@@ -2544,6 +2742,32 @@ MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t hei
 		    (size_t) columns * 4);
 	}
 }
+
+static int
+sysctl_nx789j_fb_swapwait SYSCTL_HANDLER_ARGS
+{
+	int val = (int) __atomic_load_n(&gFBSwapWaitEnabled, __ATOMIC_RELAXED);
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+
+	(void) arg1;
+	(void) arg2;
+	if (err != 0 || req->newptr == USER_ADDR_NULL) {
+		return err;
+	}
+	if (val != 0 && val != 1) {
+		return EINVAL;
+	}
+	__atomic_store_n(&gFBSwapWaitEnabled, (int32_t) val, __ATOMIC_RELEASE);
+	if (val == 0 && gFramebuffer != NULL) {
+		gFramebuffer->advanceSwapLatchedToCurrent();
+	}
+	return 0;
+}
+
+static SYSCTL_PROC(_hw, OID_AUTO, nx789j_fb_swapwait,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_nx789j_fb_swapwait, "I",
+    "NX789J 3-surface ZC kFBMethodSwapWait Busy/Sync signaling (0=legacy instant-ok, 1=3-buffer)");
 
 void
 MiniIOMobileFramebufferStart(IOService * provider)

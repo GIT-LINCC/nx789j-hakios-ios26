@@ -80,7 +80,7 @@ def test_static_invariants() -> None:
     assert "clear_wait(current_thread(), THREAD_AWAKENED);" in cpu_s
     assert "dada_cpu_anti_hitch_target_khz(" in cpu_s
     assert "dada_cpu_down_hyst_ticks(" in cpu_s
-    assert "touch_boost_ms = 1200" in cpu_s
+    assert "touch_boost_ms = 1500" in cpu_s
     assert "twake=%llu" in cpu_s
     assert "redwood_touch_notify_governor(" in input_s
     assert "extern void hakios_dada_cpu_touch_hint(void) __attribute__((weak));" in input_s
@@ -226,9 +226,10 @@ static void test_w4_2_usb_putc_line_batch(void) {{
 }}
 
 static void test_w4_3_wifi_touch_scan_and_chatter(void) {{
-    assert(wlan_bright_touch_scan_coalesce_ms(true, 4500u) == 45000u);
+    assert(wlan_bright_touch_scan_coalesce_ms(true, 4500u) == 180000u);
     assert(wlan_bright_touch_scan_coalesce_ms(false, 4500u) == 4500u);
-    assert(wlan_bright_touch_scan_coalesce_ms(true, 60000u) == 60000u);
+    assert(wlan_bright_touch_scan_coalesce_ms(true, 60000u) == 180000u);
+    assert(wlan_bright_touch_scan_coalesce_ms(true, 200000u) == 200000u);
 
     /* Zero-error 1 Hz ring dumps suppressed when verbose=false */
     assert(wifi_log_is_chatter("wifi: rx rings refill free 286; waiting 0 0 0 0; queued 0, dropped 0", false));

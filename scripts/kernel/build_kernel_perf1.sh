@@ -957,6 +957,9 @@ groups = {
         "_hakios_dada_scanout_zc_slot_count",
         "__ZN19IOMobileFramebuffer11latchReaperEv",
         "__ZN19IOMobileFramebuffer15drainScanRetireEv",
+        "__ZN19IOMobileFramebuffer8swapWaitEjj",
+        "__ZN19IOMobileFramebuffer15markSwapLatchedEj",
+        "__ZL29sysctl__hw_nx789j_fb_swapwait",
     ],
     "gpu_g11_zpool": [
         "__ZL24redwood_gpu_zpool_workerPvi",

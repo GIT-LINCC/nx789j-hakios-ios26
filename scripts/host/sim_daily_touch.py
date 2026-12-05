@@ -192,11 +192,18 @@ RE_FB_ACTIVE_HIST = re.compile(
     r"(\d+)\s+under 35,\s*(\d+)\s+longer\s+\(the longest\s+(\d+)\s+ms\);\s*"
     r"half under\s+(\d+)\s+ms,\s*95 in 100 under\s+(\d+)\s+ms;\s*(\d+)\s+p(?:auses?)?"
 )
+RE_FB_GESTURE_HIST = re.compile(
+    r"MiniIOMobileFramebuffer:\s*gesture-active frame intervals:\s*"
+    r"(\d+)\s+times under 10 ms,\s*(\d+)\s+under 18,\s*(\d+)\s+under 26,\s*"
+    r"(\d+)\s+under 35,\s*(\d+)\s+longer\s+\(the longest\s+(\d+)\s+ms\);\s*"
+    r"half under\s+(\d+)\s+ms,\s*95 in 100 under\s+(\d+)\s+ms;\s*(\d+)\s+p(?:auses?)?"
+)
 RE_FB_COPY = re.compile(r"MiniIOMobileFramebuffer:\s*(\d+)\s+frames shown from the display's buffers,\s*(\d+)\s+us a copy")
 RE_FB_ZC = re.compile(
     r"MiniIOMobileFramebuffer:\s*(\d+)\s+frames shown from the display's buffers\s+"
     r"\((\d+)\s+zero-copy(?:,\s*pipe\s+(\d+))?\),\s*flip\s+(\d+)\s+us avg,\s*"
     r"latch\s+(\d+)\s+us avg,\s*(?:pipe_wait\s+(\d+)\s+us avg,\s*)?fb_fallback\s+(\d+)"
+    r"(?:,\s*sw_busy\s+(\d+)\s+sw_sync\s+(\d+))?"
 )
 RE_DCPU = re.compile(
     r"dcpu:\s*governor:\s*cpu\s+(\d+)\s+kHz\s+\(level\s+(\d+)/(\d+),\s*busiest\s+(\d+)%\)\s+"
@@ -377,6 +384,7 @@ def analyze_com6_log(log_path: Path, window_ms: float = 200.0, fallback_lines: i
 
     windows: list[FrameWindow] = []
     active_windows: list[tuple[int, int, int, int, int, int, int, int, int]] = []
+    gesture_windows: list[tuple[int, int, int, int, int, int, int, int, int]] = []
     copy_us_samples: list[tuple[int, int]] = []
     zc_samples: list[dict[str, int]] = []
     cur_scene = "untagged"
@@ -412,11 +420,18 @@ def analyze_com6_log(log_path: Path, window_ms: float = 200.0, fallback_lines: i
                 "latch_us": int(mzc.group(5)),
                 "pipe_wait_us": int(mzc.group(6)) if mzc.group(6) is not None else 0,
                 "fb_fallback": int(mzc.group(7)),
+                "sw_busy": int(mzc.group(8)) if mzc.group(8) is not None else 0,
+                "sw_sync": int(mzc.group(9)) if mzc.group(9) is not None else 0,
             })
 
         mah = RE_FB_ACTIVE_HIST.search(body)
         if mah:
             active_windows.append(tuple(map(int, mah.groups())))
+            continue
+
+        mgh = RE_FB_GESTURE_HIST.search(body)
+        if mgh:
+            gesture_windows.append(tuple(map(int, mgh.groups())))
             continue
 
         ms_sum = RE_FB_SUMMARY.search(body)
@@ -614,6 +629,21 @@ def analyze_com6_log(log_path: Path, window_ms: float = 200.0, fallback_lines: i
     act_p95_med = sorted(x[7] for x in active_windows)[len(active_windows) // 2] if active_windows else 0
     act_pauses = sum(x[8] for x in active_windows)
 
+    # Tight gesture-active companion histogram rollup (<=500 ms of touch, excludes 30 Hz idle Clock icon)
+    gest_u10 = sum(x[0] for x in gesture_windows)
+    gest_u18 = sum(x[1] for x in gesture_windows)
+    gest_u26 = sum(x[2] for x in gesture_windows)
+    gest_u35 = sum(x[3] for x in gesture_windows)
+    gest_o35 = sum(x[4] for x in gesture_windows)
+    gest_tot = gest_u10 + gest_u18 + gest_u26 + gest_u35 + gest_o35
+    gest_gt18 = gest_u26 + gest_u35 + gest_o35
+    gest_gt26 = gest_u35 + gest_o35
+    gest_gt35 = gest_o35
+    gest_max_ms = max((x[5] for x in gesture_windows), default=0)
+    gest_p50_med = sorted(x[6] for x in gesture_windows)[len(gesture_windows) // 2] if gesture_windows else 0
+    gest_p95_med = sorted(x[7] for x in gesture_windows)[len(gesture_windows) // 2] if gesture_windows else 0
+    gest_pauses = sum(x[8] for x in gesture_windows)
+
     # Zero-copy DPU scanout summary (latest cumulative sample in session)
     zc_last = zc_samples[-1] if zc_samples else {}
 
@@ -625,6 +655,7 @@ def analyze_com6_log(log_path: Path, window_ms: float = 200.0, fallback_lines: i
         "attribution_window_ms": window_ms if has_timestamps else None,
         "frame_windows": len(windows),
         "active_touch_windows": len(active_windows),
+        "gesture_touch_windows": len(gesture_windows),
         "summary": {
             "total_frames": tot_hist,
             "under_10ms": tot_u10,
@@ -653,6 +684,14 @@ def analyze_com6_log(log_path: Path, window_ms: float = 200.0, fallback_lines: i
             "active_touch_p95_ms": act_p95_med,
             "active_touch_max_ms": act_max_ms,
             "active_touch_pauses": act_pauses,
+            "gesture_touch_frames": gest_tot,
+            "gesture_touch_drop_gt18_per_1k": round(gest_gt18 * 1000.0 / max(gest_tot, 1), 2) if gest_tot else 0.0,
+            "gesture_touch_drop_gt26_per_1k": round(gest_gt26 * 1000.0 / max(gest_tot, 1), 2) if gest_tot else 0.0,
+            "gesture_touch_drop_gt35_per_1k": round(gest_gt35 * 1000.0 / max(gest_tot, 1), 2) if gest_tot else 0.0,
+            "gesture_touch_p50_ms": gest_p50_med,
+            "gesture_touch_p95_ms": gest_p95_med,
+            "gesture_touch_max_ms": gest_max_ms,
+            "gesture_touch_pauses": gest_pauses,
             "fb_driver_us_avg": fb_driver_us_avg,
             "fb_driver_us_min": fb_driver_us_min,
             "fb_driver_us_max": fb_driver_us_max,
@@ -665,6 +704,8 @@ def analyze_com6_log(log_path: Path, window_ms: float = 200.0, fallback_lines: i
             "fb_zc_latch_us_avg": zc_last.get("latch_us", 0),
             "fb_zc_pipe_wait_us_avg": zc_last.get("pipe_wait_us", 0),
             "fb_zc_fallback": zc_last.get("fb_fallback", 0),
+            "fb_zc_sw_busy": zc_last.get("sw_busy", 0),
+            "fb_zc_sw_sync": zc_last.get("sw_sync", 0),
         },
         "cause_attribution_counts": dict(cause_totals.most_common()),
         "noise_counters": noise_counts,
@@ -727,6 +768,16 @@ def render_markdown_report(report: dict[str, Any], baseline: dict[str, Any] | No
         ):
             lines.append(row(lbl, k, u))
 
+    if s.get("gesture_touch_frames", 0) > 0 or (baseline and baseline["summary"].get("gesture_touch_frames", 0) > 0):
+        for lbl, k, u in (
+            ("手势活跃帧数 (<=500ms 内，剥离30Hz时钟)", "gesture_touch_frames", ""),
+            ("手势活跃 >18 ms 掉帧率", "gesture_touch_drop_gt18_per_1k", " /1k"),
+            ("手势活跃 >26 ms 掉帧率", "gesture_touch_drop_gt26_per_1k", " /1k"),
+            ("手势活跃 >35 ms 卡顿率", "gesture_touch_drop_gt35_per_1k", " /1k"),
+            ("手势活跃 P50 / 最大单帧", "gesture_touch_p50_ms", " ms"),
+        ):
+            lines.append(row(lbl, k, u))
+
     if s.get("fb_zc_frames", 0) > 0 or (baseline and baseline["summary"].get("fb_zc_frames", 0) > 0):
         for lbl, k, u in (
             ("零拷贝帧数 / 流水线翻转数", "fb_zc_frames", ""),
@@ -735,6 +786,8 @@ def render_markdown_report(report: dict[str, Any], baseline: dict[str, Any] | No
             ("零拷贝异步 TE 锁存均值 (latch_us)", "fb_zc_latch_us_avg", " us"),
             ("零拷贝主线程等待均值 (pipe_wait_us)", "fb_zc_pipe_wait_us_avg", " us"),
             ("零拷贝非 splash 回退次数 (fb_fallback)", "fb_zc_fallback", ""),
+            ("三缓冲 SwapWait 非阻塞 Busy 次数 (sw_busy)", "fb_zc_sw_busy", ""),
+            ("三缓冲 SwapWait 同步等待次数 (sw_sync)", "fb_zc_sw_sync", ""),
         ):
             lines.append(row(lbl, k, u))
 
@@ -1103,10 +1156,11 @@ def run_dry_run_self_test() -> int:
 
     synth_after = "\n".join([
         "[+10.000s] === SIM_TOUCH_SCENE START name=settings_fling cycle=1 ===",
-        "[+15.145s] MiniIOMobileFramebuffer: 1201 frames shown from the display's buffers (1201 zero-copy, pipe 1201), flip 26 us avg, latch 4100 us avg, pipe_wait 12 us avg, fb_fallback 0 (surface 1, 4608 bytes a row)",
+        "[+15.145s] MiniIOMobileFramebuffer: 1201 frames shown from the display's buffers (1201 zero-copy, pipe 1201), flip 26 us avg, latch 4100 us avg, pipe_wait 12 us avg, fb_fallback 0, sw_busy 980 sw_sync 2 (surface 1, 4608 bytes a row)",
         "[+15.150s] MiniIOMobileFramebuffer: 580 frames in 5001 ms (116 a second), 42 us each in the driver, after 0 us waiting for the GPU and, 0 of them, 0 us for the next refresh",
         "[+15.160s] MiniIOMobileFramebuffer: from one frame to the next: 565 times under 10 ms, 13 under 18, 2 under 26, 0 under 35, 0 longer (the longest 19 ms); half under 8 ms, 95 in 100 under 10 ms; 0 pauses",
         "[+15.161s] MiniIOMobileFramebuffer: active-touch frame intervals: 510 times under 10 ms, 9 under 18, 1 under 26, 0 under 35, 0 longer (the longest 19 ms); half under 8 ms, 95 in 100 under 10 ms; 0 pauses",
+        "[+15.162s] MiniIOMobileFramebuffer: gesture-active frame intervals: 480 times under 10 ms, 8 under 18, 1 under 26, 0 under 35, 0 longer (the longest 19 ms); half under 8 ms, 95 in 100 under 10 ms; 0 pauses",
         "[+15.300s] === SIM_TOUCH_SCENE END name=settings_fling cycle=1 ===",
     ]) + "\n"
 
@@ -1136,13 +1190,16 @@ def run_dry_run_self_test() -> int:
         assert ra["summary"]["fb_driver_us_avg"] == 42
         assert ra["summary"]["active_touch_frames"] == 520
         assert ra["summary"]["active_touch_drop_gt18_per_1k"] == 1.92
+        assert ra["summary"]["gesture_touch_frames"] == 489
+        assert ra["summary"]["gesture_touch_drop_gt18_per_1k"] == 2.04
         assert ra["summary"]["fb_zc_frames"] == 1201 and ra["summary"]["fb_zc_pipe_flips"] == 1201
         assert ra["summary"]["fb_zc_flip_us_avg"] == 26 and ra["summary"]["fb_zc_latch_us_avg"] == 4100
         assert ra["summary"]["fb_zc_pipe_wait_us_avg"] == 12 and ra["summary"]["fb_zc_fallback"] == 0
+        assert ra["summary"]["fb_zc_sw_busy"] == 980 and ra["summary"]["fb_zc_sw_sync"] == 2
         assert len(HOME_ENSURE_BATCH) >= 10 and HOME_ENSURE_BATCH[0] == "swipe"
         md = render_markdown_report(ra, baseline=rb)
         assert "-5" in md and "settings_fling" in md and "driver_us" in md and "delta copy_us" in md
-        assert "活跃触控" in md and "pipe_wait_us" in md
+        assert "活跃触控" in md and "手势活跃" in md and "pipe_wait_us" in md and "sw_busy" in md
 
     # 3. Verify _hot_sysctl_write / _hot_sysctl wire protocol with a 100% offline mock HotClient
     sys.path.insert(0, str(SCRIPT_DIR))
