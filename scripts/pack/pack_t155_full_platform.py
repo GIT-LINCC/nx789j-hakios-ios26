@@ -53,6 +53,8 @@ EXPECTED_TURNIP_GPU4_SHA = "0546696486b3f9d1c7e7fd854b546f47c40ade55f4b3911ef8cc
 EXPECTED_METAL_GPU4_SHA = "900a7b61ecdb5afc7c9dc9a1a767c81a746347ee57c36c504403c5e2a7542407"
 EXPECTED_TURNIP_GPU8_SHA = "d88b5bfb79ab61fd51e87ecb996c27ef49ae5dd649457877a6735636952afbdf"
 EXPECTED_METAL_GPU8_SHA = "d1712e5bcb5cb88f9a734ed29f2c982276a33c4813a044ebc7d8d29d42083a89"
+EXPECTED_TURNIP_GPU9_SHA = "9c2a8aa9476a008d45a2b4aae0452c93bf363e1770fbe0e5fc97d13ba5f4035c"
+EXPECTED_NFCD_BRIDGE_V17_SHA = "417534fe04060a3ab6d406c657dbde96ff70c7cb63eddb048a5a7a31e95e093c"
 
 VENDOR_BOOT_BYTES = 100_663_296
 LOADER_CMDLINE_MARGIN = 96
@@ -133,12 +135,140 @@ def build_remote_payload(
     metal_remote_path: str = "/root/hakios-nx789j-gpu/out/RedwoodMetal_gpu4",
     metal_expected_sha: str = EXPECTED_METAL_GPU4_SHA,
     gpu_tier: str = "gpu4",
+    nfcd_bridge_remote_path: str | None = None,
+    nfcd_bridge_expected_sha: str | None = None,
+    add_boot_args: list[str] | None = None,
+    drop_boot_args: list[str] | None = None,
+    reuse_remote_rootfs: bool = False,
 ) -> dict:
     bb_repo_root = "$SYNC"
     if bb_dylib_mode == "v6-stable":
         bb_repo_root = stage_v6_stable_bb_override()
     turnip_expected_sha = turnip_expected_sha.lower()
     metal_expected_sha = metal_expected_sha.lower()
+    nfcd_remote_str = nfcd_bridge_remote_path or ""
+    nfcd_sha_str = (nfcd_bridge_expected_sha or "").lower()
+    add_args_json = json.dumps(list(add_boot_args or []))
+    drop_args_json = json.dumps(list(drop_boot_args or []))
+
+    if reuse_remote_rootfs:
+        repack_script = rf'''#!/usr/bin/env bash
+set -euo pipefail
+
+RO_BASE="/root/hakios-nx789j"
+SYSOPT="/root/hakios-nx789j-sysopt"
+K_OUT="$SYSOPT/build/out/mach.development.bcm2837"
+PACK="$SYSOPT/pack_t155_full"
+LOADER_OUT="$PACK/loader/loader-nx789j-t155v4.efi"
+RO_SENTINEL="$RO_BASE/xnu-12377/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837"
+
+PRE_SENTINEL="$(stat -c '%Y %s' "$RO_SENTINEL")"
+echo "=== [REUSE 1/3] RO Sentinel (pre): $PRE_SENTINEL ==="
+for req in "$K_OUT" "$LOADER_OUT" "$PACK/root-t155-fp.apfs" "$PACK/remote_meta.json" "$RO_BASE/tmp_test/trial-154-out/cmdline.txt"; do
+  test -s "$req" || {{ echo "MISSING REUSE ARTIFACT: $req" >&2; exit 1; }}
+done
+
+echo "=== [REUSE 2/3] Rebuilding cmdline + nx789j-stage2-dsu-payload.bin (bit-identical kernel/loader/rootfs) ==="
+python3 - "$RO_BASE/tmp_test/trial-154-out/cmdline.txt" "$PACK/cmdline.txt" "{epoch_val}" '{add_args_json}' '{drop_args_json}' <<'PYEOF'
+import json, sys
+from pathlib import Path
+
+base_tokens = Path(sys.argv[1]).read_text(encoding="utf-8").strip().split()
+epoch = sys.argv[3]
+add_args = json.loads(sys.argv[4])
+drop_args = set(json.loads(sys.argv[5]))
+drop_prefixes = (
+    "mpss_probe=", "mpss_keep=", "mpss_probe_timeout=",
+    "bb_efs=", "bb=", "bb_ipa=", "bb_fake_boot=", "bb_ap_media=",
+    "epoch=", "nxlog-id=",
+)
+drop_exact = {{"dadawifi_staps=200", "caenv=CA_DISABLE_TILE_SHADERS=1"}} | drop_args
+tokens = [t for t in base_tokens if not t.startswith(drop_prefixes) and t not in drop_exact]
+tokens.extend([
+    "mpss_probe=6",
+    "bb_efs=1",
+    "bb=1",
+    "bb_ipa=1",
+    "bb_fake_boot=1",
+    f"epoch={{epoch}}",
+    "nxlog-id=t155fp",
+])
+for tok in add_args:
+    if tok not in tokens:
+        tokens.append(tok)
+cmd = " ".join(tokens)
+req_list = [
+    "mpss_probe=6", "bb_efs=1", "bb=1", "bb_ipa=1", "bb_fake_boot=1",
+    "fb_threads=4", "nx789j_bl=900", "nxlog-id=t155fp",
+    "ufs=2", "ufs_write=1", "var_store=1", "var_fs=hfs",
+    "caenv=CA_DISABLE_INLINE_SDFS=1",
+]
+if "caenv=CA_DISABLE_FILTER_MERGING=1" not in drop_args:
+    req_list.append("caenv=CA_DISABLE_FILTER_MERGING=1")
+else:
+    assert "caenv=CA_DISABLE_FILTER_MERGING=1" not in tokens
+for req in req_list:
+    assert req in tokens, f"Missing required boot-arg: {{req}}"
+for tok in add_args:
+    assert tok in tokens, f"Missing added boot-arg: {{tok}}"
+assert "caenv=CA_DISABLE_TILE_SHADERS=1" not in tokens
+assert "mpss_probe=1" not in tokens
+assert "ml_io_unmap=1" not in cmd
+assert len(cmd) + {LOADER_CMDLINE_MARGIN} <= {BOOT_LINE_MAX_EFFECTIVE}, f"cmdline too long: {{len(cmd)}} + {LOADER_CMDLINE_MARGIN} > {BOOT_LINE_MAX_EFFECTIVE}"
+Path(sys.argv[2]).write_text(cmd + "\n", encoding="utf-8")
+print(f"  cmdline ({{len(cmd)}} B, +{LOADER_CMDLINE_MARGIN}={{len(cmd)+{LOADER_CMDLINE_MARGIN}}}/{BOOT_LINE_MAX_EFFECTIVE} B): {{cmd}}")
+PYEOF
+
+CMDLINE="$(tr -d '\r\n' < "$PACK/cmdline.txt")"
+python3 "$RO_BASE/repo/base/xnuloader/mkpayload.py" \
+  -o "$PACK/nx789j-stage2-dsu-payload.bin" \
+  "loader.efi=$LOADER_OUT" \
+  "kernel=$K_OUT" \
+  "ramdisk=$PACK/root-t155-fp.apfs" \
+  --cmdline "$CMDLINE"
+
+PAYLOAD_BYTES="$(stat -c%s "$PACK/nx789j-stage2-dsu-payload.bin")"
+echo "  payload bytes: $PAYLOAD_BYTES (limit 95900000)"
+test "$PAYLOAD_BYTES" -le 95900000
+
+echo "=== [REUSE 3/3] Updating remote_meta.json + RO Sentinel (post) ==="
+POST_SENTINEL="$(stat -c '%Y %s' "$RO_SENTINEL")"
+echo "  RO Sentinel (post): $POST_SENTINEL"
+test "$PRE_SENTINEL" = "$POST_SENTINEL"
+
+python3 - "$PACK" "$PRE_SENTINEL" "$POST_SENTINEL" <<'PYEOF'
+import hashlib, json, sys
+from pathlib import Path
+
+pack = Path(sys.argv[1])
+def sha(p: Path) -> str:
+    h = hashlib.sha256()
+    with p.open("rb") as f:
+        for ch in iter(lambda: f.read(1 << 20), b""):
+            h.update(ch)
+    return h.hexdigest().lower()
+
+meta = json.loads((pack / "remote_meta.json").read_text(encoding="utf-8"))
+meta["payload_sha"] = sha(pack / "nx789j-stage2-dsu-payload.bin")
+meta["payload_bytes"] = (pack / "nx789j-stage2-dsu-payload.bin").stat().st_size
+meta["cmdline"] = (pack / "cmdline.txt").read_text(encoding="utf-8").strip()
+meta["ro_sentinel_pre"] = sys.argv[2]
+meta["ro_sentinel_post"] = sys.argv[3]
+(pack / "remote_meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+print("REMOTE_T155_REUSE_PACK_OK payload_sha=" + meta["payload_sha"])
+PYEOF
+'''
+        res = subprocess.run(
+            ["ssh", "xiaoxin", "wsl -d Ubuntu-24.04 -u root -- bash -s"],
+            input=repack_script.replace("\r\n", "\n").encode("utf-8"),
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f"Remote reuse repack failed with exit {res.returncode}")
+        meta_res = subprocess.run(
+            ["ssh", "xiaoxin", "wsl -d Ubuntu-24.04 -u root -- cat /root/hakios-nx789j-sysopt/pack_t155_full/remote_meta.json"],
+            check=True, capture_output=True, text=True,
+        )
+        return json.loads(meta_res.stdout)
     remote_script = rf'''#!/usr/bin/env bash
 set -euo pipefail
 
@@ -379,7 +509,18 @@ xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=26.0 \
 "$CODESIGN" -f -s - "$BIN_OUT/redwood_nfcd_bridge"
 "$CODESIGN" -v "$BIN_OUT/redwood_nfcd_bridge"
 file "$BIN_OUT/redwood_nfcd_bridge" | grep -q "arm64e (caps: PAC00)"
-echo "  [9/10] redwood_nfcd_bridge (arm64e) OK ($(stat -c%s "$BIN_OUT/redwood_nfcd_bridge") B)"
+if [ -n "{nfcd_remote_str}" ]; then
+  test -s "{nfcd_remote_str}"
+  if [ -n "{nfcd_sha_str}" ]; then
+    test "$(sha256sum "{nfcd_remote_str}" | awk '{{print $1}}')" = "{nfcd_sha_str}"
+  fi
+  file "{nfcd_remote_str}" | grep -q "arm64e (caps: PAC00)"
+  "$CODESIGN" -v "{nfcd_remote_str}"
+  install -m 0755 "{nfcd_remote_str}" "$BIN_OUT/redwood_nfcd_bridge"
+  echo "  [9/10] redwood_nfcd_bridge (source -Werror OK + staged verified prebuilt {nfcd_sha_str[:16]}...) OK ($(stat -c%s "$BIN_OUT/redwood_nfcd_bridge") B)"
+else
+  echo "  [9/10] redwood_nfcd_bridge (arm64e) OK ($(stat -c%s "$BIN_OUT/redwood_nfcd_bridge") B)"
+fi
 
 # 2.10 arm64e libredwood26_fp.dylib (FileProviderDaemon HFSX /private/var eligibility & Home-role shim)
 xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=26.0 \
@@ -755,26 +896,21 @@ assert not missing and not extra and not differ, f"census mismatch: miss={{missi
 print(f"  apfs-tool census (Wave-2 0-udiv apfs_lib): {{len(got)}}/{{len(want)}} entries 100% MATCH")
 PYEOF
 
-echo "=== [5/7] Building nx789j-stage2-dsu-payload.bin (cmdline Plan B 916 B, nxlog-id=t155fp + 5G BB resident) ==="
-python3 - "$RO_BASE/tmp_test/trial-154-out/cmdline.txt" "$PACK/cmdline.txt" "{epoch_val}" <<'PYEOF'
-import sys
+echo "=== [5/7] Building nx789j-stage2-dsu-payload.bin (cmdline Plan B, nxlog-id=t155fp + 5G BB resident) ==="
+python3 - "$RO_BASE/tmp_test/trial-154-out/cmdline.txt" "$PACK/cmdline.txt" "{epoch_val}" '{add_args_json}' '{drop_args_json}' <<'PYEOF'
+import json, sys
 from pathlib import Path
 
 base_tokens = Path(sys.argv[1]).read_text(encoding="utf-8").strip().split()
 epoch = sys.argv[3]
-# Plan B zero-behavior-change convergence (#313/#314/#414):
-# - upgrade mpss_probe=1 -> mpss_probe=6 (0 B)
-# - drop redundant compiled-in default dadawifi_staps=200 (-19 B; hakios_dada_wifi.c:3371 default 200)
-# - drop strictly redundant caenv=CA_DISABLE_TILE_SHADERS=1 (-33 B; #414 supportsTileShaders==0 hard-gated)
-# - keep caenv=CA_DISABLE_FILTER_MERGING=1 & caenv=CA_DISABLE_INLINE_SDFS=1 pending live A/B screenshot
-# - preserve fb_threads=4 & nx789j_bl=900 & nxlog-id=t155fp
-# - append bb_efs=1 bb=1 bb_ipa=1 bb_fake_boot=1 (+38 B; omit default-on bb_ap_media=1 & resident mpss_keep=1)
+add_args = json.loads(sys.argv[4])
+drop_args = set(json.loads(sys.argv[5]))
 drop_prefixes = (
     "mpss_probe=", "mpss_keep=", "mpss_probe_timeout=",
     "bb_efs=", "bb=", "bb_ipa=", "bb_fake_boot=", "bb_ap_media=",
     "epoch=", "nxlog-id=",
 )
-drop_exact = {{"dadawifi_staps=200", "caenv=CA_DISABLE_TILE_SHADERS=1"}}
+drop_exact = {{"dadawifi_staps=200", "caenv=CA_DISABLE_TILE_SHADERS=1"}} | drop_args
 tokens = [t for t in base_tokens if not t.startswith(drop_prefixes) and t not in drop_exact]
 tokens.extend([
     "mpss_probe=6",
@@ -785,14 +921,24 @@ tokens.extend([
     f"epoch={{epoch}}",
     "nxlog-id=t155fp",
 ])
+for tok in add_args:
+    if tok not in tokens:
+        tokens.append(tok)
 cmd = " ".join(tokens)
-for req in (
+req_list = [
     "mpss_probe=6", "bb_efs=1", "bb=1", "bb_ipa=1", "bb_fake_boot=1",
     "fb_threads=4", "nx789j_bl=900", "nxlog-id=t155fp",
     "ufs=2", "ufs_write=1", "var_store=1", "var_fs=hfs",
-    "caenv=CA_DISABLE_FILTER_MERGING=1", "caenv=CA_DISABLE_INLINE_SDFS=1",
-):
+    "caenv=CA_DISABLE_INLINE_SDFS=1",
+]
+if "caenv=CA_DISABLE_FILTER_MERGING=1" not in drop_args:
+    req_list.append("caenv=CA_DISABLE_FILTER_MERGING=1")
+else:
+    assert "caenv=CA_DISABLE_FILTER_MERGING=1" not in tokens
+for req in req_list:
     assert req in tokens, f"Missing required boot-arg: {{req}}"
+for tok in add_args:
+    assert tok in tokens, f"Missing added boot-arg: {{tok}}"
 assert "caenv=CA_DISABLE_TILE_SHADERS=1" not in tokens
 assert "mpss_probe=1" not in tokens
 assert "ml_io_unmap=1" not in cmd
@@ -938,7 +1084,40 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--gpu-tier",
         default="gpu4",
-        help="GPU tier label recorded in manifest (e.g., gpu4 or gpu8)",
+        help="GPU tier label recorded in manifest (e.g., gpu4, gpu8, or gpu9)",
+    )
+    ap.add_argument(
+        "--nfcd-bridge-remote-path",
+        default=None,
+        help="Optional verified prebuilt arm64e redwood_nfcd_bridge path on xiaoxin",
+    )
+    ap.add_argument(
+        "--nfcd-bridge-sha",
+        default=None,
+        help="Expected SHA-256 of prebuilt redwood_nfcd_bridge",
+    )
+    ap.add_argument(
+        "--add-boot-arg",
+        action="append",
+        default=[],
+        help="Append a boot-arg token for single-variable A/B (repeatable, e.g. m2v-dyn-fb=1)",
+    )
+    ap.add_argument(
+        "--drop-boot-arg",
+        action="append",
+        default=[],
+        help="Remove a boot-arg token for single-variable A/B (repeatable, e.g. caenv=CA_DISABLE_FILTER_MERGING=1)",
+    )
+    ap.add_argument(
+        "--reuse-remote-rootfs",
+        action="store_true",
+        help="Reuse already-verified remote kernel, loader.efi, and root-t155-fp.apfs (only rebuild cmdline + payload + vendor_boot)",
+    )
+    ap.add_argument(
+        "--epoch",
+        type=int,
+        default=None,
+        help="Optional explicit epoch boot-arg integer (defaults to current time)",
     )
     args = ap.parse_args(argv)
 
@@ -946,7 +1125,7 @@ def main(argv: list[str] | None = None) -> int:
         if not req.is_file():
             raise FileNotFoundError(f"Missing Windows host prerequisite: {req}")
 
-    epoch_val = int(time.time())
+    epoch_val = args.epoch if args.epoch is not None else int(time.time())
     rmeta = build_remote_payload(
         epoch_val,
         bb_dylib_mode=args.bb_dylib_mode,
@@ -955,6 +1134,11 @@ def main(argv: list[str] | None = None) -> int:
         metal_remote_path=args.metal_remote_path,
         metal_expected_sha=args.metal_sha,
         gpu_tier=args.gpu_tier,
+        nfcd_bridge_remote_path=args.nfcd_bridge_remote_path,
+        nfcd_bridge_expected_sha=args.nfcd_bridge_sha,
+        add_boot_args=args.add_boot_arg,
+        drop_boot_args=args.drop_boot_arg,
+        reuse_remote_rootfs=args.reuse_remote_rootfs,
     )
 
     out_dir = args.out_dir
@@ -1014,18 +1198,16 @@ def main(argv: list[str] | None = None) -> int:
     manifest = {
         "trial": out_dir.name,
         "purpose": (
-            "Ultimate Full-Platform NX789J iOS 26.6.2 image (v16-all): "
-            "Sysopt Wave-1..5 (c0632a9: redwood_tl 384B, TTAS QcomUsbBuffer spin=4096, adaptive PSCI C4 residency, "
-            "Oryon anti-thrash pmig + presenter(85)/preempt(86) exemption) + "
-            "Baseband VoNR/VoLTE Pre-Plan A (PSVoiceOnApUseSkywalk=false 7-interpose) + Fix-A (NAS 2-port QRTR mux) "
-            "+ Fix-B (NAS 0x0073/0x0074 Voice bit restoration) + zero-PII IMS/WMS/pdp1 TX (b427e9f+57ca949) + "
-            "Audio Plan B dedicated Receiver HAL + Plan C opt-in kernel AEC (7f2503d) + "
-            "Wi-Fi v16-all RX A-MPDU ADDBA 64-win + peer_id=0 + TX-wake + RX batching + quiet STA-PS + new ath12k.o (8975c27) + "
-            "Battery 64-bit signed InstantAmperage / SDP cap / USB_TEMP=na / RO BATT_HEALTH (9933a4f) + "
-            "NFC SN300 PULL_DOWN/eGPIO/2ms retry/power-down (7ac1f6c) + "
-            "GPU Phase G9 lock-free waitFence / thermal floor 81C / opt-in DPU ZC (db665ec) + "
-            "Turnip gpu8 (WAIT_ANY backoff) + AdrenoMetal gpu8 (sRGB IOSurface RT) + Camera M0 (384/512M Jetsam)."
+            "Ultimate Full-Platform NX789J iOS 26.6.2 image (v17-all): "
+            "Sysopt Wave-1..6 (5195cae: pri=85 fb_threads Perf packing, 2-core Prime DVFS anti-undershoot "
+            "1689/2246 MHz, active-render PSCI WFI keepalive, 384B redwood_tl, TTAS QcomUsbBuffer spin=4096) + "
+            "GPU Phase G10 (a610080: blocking-slice WAIT_ANY Turnip gpu9 + microsecond WaitFence + "
+            "pmap-splash-normal-nc-g10.patch Normal-NC & 0-DC-ZVA surfaceZeroAligned64 hardening + AdrenoMetal gpu8) + "
+            "NFC ST21NFC hardening (6aed771: multi-proto RF_DISCOVER_SELECT, NFC-V->A/B fallback, sigaction/--timeout, PBF=1 credits) + "
+            "Baseband VoNR/VoLTE Pre-Plan A + Fix-A + Fix-B + Audio Plan B/C + Wi-Fi v16 (ath12k.o 824KB) + Battery + Camera M0 (384/512M)."
         ),
+        "ab_added_boot_args": list(args.add_boot_arg),
+        "ab_dropped_boot_args": list(args.drop_boot_arg),
         "git_branch": git_branch,
         "git_commit": git_rev,
         "vboot_sha": vsha,

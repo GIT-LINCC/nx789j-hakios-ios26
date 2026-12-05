@@ -77,6 +77,7 @@ for req in \
   "$SRC/xnu-12377-nx789j.patch" \
   "$SRC/psci-idle-cpu-sysopt.patch" \
   "$SRC/sysopt-wave3-sched-vm.patch" \
+  "$SRC/pmap-splash-normal-nc-g10.patch" \
   "$SRC/added"; do
   if [ ! -e "$req" ]; then
     echo "ERROR: Missing required input: $req" >&2
@@ -167,7 +168,8 @@ if [ "$NEED_BASE" -eq 1 ]; then
     bcopy-phys-copyin-preempt-t124.patch \
     ipsec-esp-null-guard-bb.patch \
     psci-idle-cpu-sysopt.patch \
-    sysopt-wave3-sched-vm.patch; do
+    sysopt-wave3-sched-vm.patch \
+    pmap-splash-normal-nc-g10.patch; do
     echo "  Applying $pf (--fuzz=0)"
     patch -p1 --fuzz=0 -s -d "$XNU" -i "$SRC/$pf"
   done
@@ -263,6 +265,12 @@ PY
   NEED_RECONF=1
 else
   echo "=== [1/7] Reusing initialized $XNU (base patch fingerprint matches) ==="
+fi
+
+# Idempotently apply GPU G10 pmap splash Normal-NC patch without invalidating cached XNU objects
+if ! grep -q "hakios_splash_nc_lo" "$XNU/osfmk/arm/pmap/pmap.c"; then
+  echo "  Applying pmap-splash-normal-nc-g10.patch (--fuzz=0) to osfmk/arm/pmap/pmap.c"
+  patch -p1 --fuzz=0 -s -d "$XNU" -i "$SRC/pmap-splash-normal-nc-g10.patch"
 fi
 
 # Idempotently apply Phase 1 bsd/conf/files hooks (p1-usb-nfc-hooks.patch --fuzz=0 + redwood_fingerprint.c)
@@ -664,6 +672,7 @@ assert llvm_objdump, "llvm-objdump not found"
 
 mandatory = [
     obj_root / "osfmk/DEVELOPMENT/cpu.o",
+    obj_root / "osfmk/DEVELOPMENT/pmap.o",
     obj_root / "osfmk/DEVELOPMENT/psci_smp.o",
     obj_root / "osfmk/DEVELOPMENT/hakios_cpu_idle.o",
     obj_root / "osfmk/DEVELOPMENT/sched_prim.o",
@@ -737,8 +746,19 @@ for obj in mandatory:
     if hits:
         print(f"ERROR: FP_ARITH={len(hits)} in {obj.name}: {hits[:5]}", file=sys.stderr)
         sys.exit(1)
+    if "___udivti3" in dis:
+        print(f"ERROR: ___udivti3 reference found in {obj.name}", file=sys.stderr)
+        sys.exit(1)
     extra = ""
-    if obj.name == "apfs_lib.o":
+    if obj.name == "pmap.o":
+        assert "_hakios_splash_nc_lo" in dis and "_hakios_splash_nc_hi" in dis, \
+            "pmap.o missing _hakios_splash_nc_lo/_hi (pmap-splash-normal-nc-g10.patch not applied!)"
+        extra = ", splash_nc_lo/hi=OK"
+    elif obj.name == "hakios_dada_dpu.o":
+        assert "_hakios_splash_nc_lo" in dis and "_hakios_splash_nc_hi" in dis, \
+            "hakios_dada_dpu.o missing weak refs to _hakios_splash_nc_lo/_hi"
+        extra = ", splash_nc arm=OK"
+    elif obj.name == "apfs_lib.o":
         fdis = subprocess.run(
             [llvm_objdump, "-d", "--disassemble-symbols=_apfs_fletcher64", str(obj)],
             capture_output=True, text=True, check=True,
@@ -832,6 +852,13 @@ groups = {
         "_hakios_dada_wifi_wake_tx",
         "_sysctl__kern_redwood_battery_health",
         "_hakios_bb_qmux_nas_ind_targets",
+    ],
+    "v17_all_upgrades": [
+        "_hakios_splash_nc_lo",
+        "_hakios_splash_nc_hi",
+        "_hakios_dada_scanout_zc_eligible",
+        "_hakios_dada_scanout_wait_latch",
+        "_hakios_dada_gpu_splash_zc_ready",
     ],
     "gpu_g1": [
         "_hakios_dada_gpu_init",
@@ -959,6 +986,8 @@ if [ "$SKIP_TESTS" -eq 0 ]; then
     scripts/kernel/test_sysopt_wave3_host.py \
     scripts/kernel/test_sysopt_wave4_host.py \
     scripts/kernel/test_sysopt_wave5_host.py \
+    scripts/kernel/test_sysopt_wave6_host.py \
+    scripts/kernel/test_gpu_g9_host.py \
     scripts/kernel/test_gpu_opt_g1_host.py \
     scripts/kernel/test_gpu_boost_t130_host.py \
     scripts/kernel/test_fb_m2_t132v5_host.py \
