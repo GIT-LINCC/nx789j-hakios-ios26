@@ -120,6 +120,17 @@ int main(void) {
 """
 
 def main():
+    for fname in ("redwood_bio_face.h", "redwood_bio_cam.h", "redwood_bio_ctl.c", "inject_bio26.m"):
+        p = HDR_DIR / fname
+        raw = p.read_bytes()
+        assert b"\r\n" not in raw, f"CRLF found in {p}"
+        assert b"annibale" not in raw.lower(), f"Forbidden token in {p}"
+    cam_h = (HDR_DIR / "redwood_bio_cam.h").read_text(encoding="utf-8")
+    assert "RW_BIO_MOBILE_UID" in cam_h and "fchown" in cam_h and "0644" in cam_h
+    bio_m = (HDR_DIR / "inject_bio26.m").read_text(encoding="utf-8")
+    assert "posix_spawn" not in bio_m, "inject_bio26.m must run in-process (no sandbox-blocked posix_spawn)"
+    assert "rw_bio_verify_face_inproc" in bio_m
+
     cc = shutil.which("clang") or shutil.which("gcc") or shutil.which("cc")
     assert cc, "No C compiler found"
     with tempfile.TemporaryDirectory() as td:

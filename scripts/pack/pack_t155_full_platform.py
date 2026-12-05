@@ -691,7 +691,7 @@ file "$BIN_OUT/redwood_bio_ctl" | grep -q "arm64e (caps: PAC00)"
 xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=26.0 \
   -Os -fobjc-arc -fblocks -dynamiclib -Wall -Wextra -Werror \
   -install_name /redwood/lib/libredwood26_bio.dylib \
-  -I"$USR" -framework Foundation -lobjc \
+  -I"$USR" -I"$DEV_INC" -framework Foundation -lobjc \
   "$USR/inject_bio26.m" -o "$BIN_OUT/libredwood26_bio.dylib"
 "$CODESIGN" -f -s - "$BIN_OUT/libredwood26_bio.dylib"
 "$CODESIGN" -v "$BIN_OUT/libredwood26_bio.dylib"

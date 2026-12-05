@@ -7,8 +7,9 @@
  * Security invariants:
  *   - Default OFF (when mode.txt is absent or "off", 100% passthrough).
  *   - NEVER activates in Passbook, Apple Pay, SpringBoard lock-screen, or Keychain SEP daemons.
- *   - NEVER fabricates success: executes real on-device OV16A1Q 2D face verification
- *     (redwood_bio_ctl verify-face) and/or /dev/redwood-fp optical circle dwell confirmation.
+ *   - NEVER fabricates success: executes real in-process OV16A1Q 2D face verification
+ *     (/dev/redwood-camera sensor=2, direct ioctl with no subprocess launch) and/or /dev/redwood-fp
+ *     optical circle dwell confirmation.
  */
 #import <Foundation/Foundation.h>
 #include <fcntl.h>
@@ -17,22 +18,16 @@
 #include <objc/runtime.h>
 #include <poll.h>
 #include <pthread.h>
-#include <spawn.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
-#include "redwood_bio_face.h"
+#include "redwood_bio_cam.h"
 
-extern char **environ;
-
-#define RW_BIO_CTL_SYS_PATH "/redwood/bin/redwood_bio_ctl"
-#define RW_BIO_CTL_VAR_PATH "/private/var/hakios/bio/redwood_bio_ctl"
 #define RW_LA_POLICY_BIOMETRICS 1L
 #define RW_LA_POLICY_OWNER_AUTH 2L
 #define RW_LA_BIOMETRY_TOUCHID  1L
@@ -44,18 +39,6 @@ static char g_proc[64] = "unknown";
 static bool g_allowed_proc = false;
 static pthread_mutex_t g_bio_hook_lock = PTHREAD_MUTEX_INITIALIZER;
 static volatile int g_bio_hooked = 0;
-
-static const char *
-rw_bio_ctl_path(void)
-{
-	if (access(RW_BIO_CTL_SYS_PATH, X_OK) == 0) {
-		return RW_BIO_CTL_SYS_PATH;
-	}
-	if (access(RW_BIO_CTL_VAR_PATH, X_OK) == 0) {
-		return RW_BIO_CTL_VAR_PATH;
-	}
-	return NULL;
-}
 
 static void
 rw_bio_log(const char *fmt, ...)
@@ -103,42 +86,28 @@ static bool
 rw_face_template_ready(void)
 {
 	struct rw_bio_face_store st;
-	int fd = open(RW_BIO_TEMPLATE_PATH, O_RDONLY);
-	if (fd < 0) return false;
-	ssize_t n = read(fd, &st, sizeof(st));
-	close(fd);
-	if (n != (ssize_t)sizeof(st)) return false;
-	return rw_bio_store_validate(&st) == RW_BIO_FACE_OK && st.pose_count > 0 && st.locked_out == 0;
+	return rw_bio_load_store_file(&st) == RW_BIO_FACE_OK && st.pose_count > 0 && st.locked_out == 0;
 }
 
 static bool
 rw_mode_ready(enum rw_bio_mode_kind m)
 {
 	if (m == RW_MODE_OFF) return false;
-	if (m == RW_MODE_FACE) return rw_face_template_ready() && rw_bio_ctl_path() != NULL;
+	if (m == RW_MODE_FACE) return rw_face_template_ready() && access(REDWOOD_CAMERA_DEVICE, R_OK | W_OK) == 0;
 	if (m == RW_MODE_UFP) return access("/dev/redwood-fp", R_OK) == 0;
-	if (m == RW_MODE_BOTH) return rw_face_template_ready() && rw_bio_ctl_path() != NULL;
+	if (m == RW_MODE_BOTH) {
+		return (rw_face_template_ready() && access(REDWOOD_CAMERA_DEVICE, R_OK | W_OK) == 0) ||
+		       access("/dev/redwood-fp", R_OK) == 0;
+	}
 	return false;
 }
 
 static int
-rw_run_face_verify(void)
+rw_run_face_verify_inproc(float *score_out, uint32_t *locked_out)
 {
-	const char *ctl = rw_bio_ctl_path();
-	if (ctl == NULL) {
-		return -1;
-	}
-	char *argv[] = { (char *)ctl, (char *)"verify-face", (char *)"5", NULL };
-	pid_t pid = 0;
-	int rc = posix_spawn(&pid, ctl, NULL, NULL, argv, environ);
-	if (rc != 0 || pid <= 0) {
-		return -1;
-	}
-	int status = 0;
-	if (waitpid(pid, &status, 0) < 0) {
-		return -1;
-	}
-	return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
+	uint32_t strikes = 0;
+	int rc = rw_bio_verify_face_inproc(score_out, &strikes, locked_out, false);
+	return rc;
 }
 
 static int
@@ -193,21 +162,27 @@ rw_dispatch_local_auth(enum rw_bio_mode_kind m, void (^reply)(BOOL, NSError *))
 {
 	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
 		int ok = -1;
+		float score = 0.0f;
+		uint32_t locked = 0;
 		if (m == RW_MODE_FACE) {
-			ok = rw_run_face_verify();
+			ok = (rw_run_face_verify_inproc(&score, &locked) == RW_BIO_FACE_OK) ? 0 : -1;
 		} else if (m == RW_MODE_UFP) {
 			ok = rw_run_ufp_wait(5);
 		} else if (m == RW_MODE_BOTH) {
-			ok = rw_run_face_verify();
-			if (ok != 0) ok = rw_run_ufp_wait(4);
+			if (rw_face_template_ready()) {
+				ok = (rw_run_face_verify_inproc(&score, &locked) == RW_BIO_FACE_OK) ? 0 : -1;
+			}
+			if (ok != 0) {
+				ok = rw_run_ufp_wait(4);
+			}
 		}
-		rw_bio_log("redwood_bio[%s]: local confirm mode=%d result=%s\n",
-		    g_proc, (int)m, ok == 0 ? "VERIFIED" : "DENIED");
+		rw_bio_log("redwood_bio[%s]: local confirm mode=%d score=%.3f locked=%u result=%s\n",
+		    g_proc, (int)m, score, locked, ok == 0 ? "VERIFIED" : "DENIED");
 		if (ok == 0) {
 			reply(YES, nil);
 		} else {
 			NSError *err = [NSError errorWithDomain:@"com.apple.LocalAuthentication"
-			                                   code:RW_LA_ERR_AUTH_FAILED
+			                                   code:(locked ? RW_LA_ERR_LOCKOUT : RW_LA_ERR_AUTH_FAILED)
 			                               userInfo:@{ NSLocalizedDescriptionKey: @"Local biometric confirmation failed" }];
 			reply(NO, err);
 		}
