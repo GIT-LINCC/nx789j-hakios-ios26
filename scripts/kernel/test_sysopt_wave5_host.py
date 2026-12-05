@@ -75,8 +75,8 @@ def test_static_invariants() -> None:
     assert "psci_smp_wfi_skips(void)" in psci_s
     assert "hakios_psci_set_interactive(" in cpu_s
     assert "wfiskip=%llu" in cpu_s
-    # W5-3
-    assert "pri >= 80 && pri <= 84" in idle_s
+    # W5-3 / W6-2 (pri=85 4x fb_threads packed onto Perf; pri 86..92 GPU preempt/touch IRQ remain exempt)
+    assert "pri >= 80 && pri <= 85" in idle_s
     assert "(mode == 2) ? (pri >= 37) : (pri >= 46)" in idle_s
     # W5-4
     assert "100%% offline" in sim_s
@@ -224,12 +224,14 @@ static void test_w5_3_oryon_anti_thrash_sched(void) {{
     const uint64_t nx_prime = (1ULL << 5) | (1ULL << 6);
     const uint64_t nx_all   = 0x7fULL;
 
-    /* Display presenter (pri=85) and GPU preempt_thread (pri=86) MUST NOT be banished off Prime! */
-    assert(hakios_prime_tier_for_pri(85, 1) == 0);
+    /* Wave-6: 4x fb_threads (pri=85) pack onto Perf so they never preempt backboardd off Prime;
+     * GPU preempt_thread (pri=86) and touch SPI IRQ (pri=92) stay exempt as neutral! */
+    assert(hakios_prime_tier_for_pri(85, 1) == -1);
+    assert(hakios_should_override_idle_hint_pure(5, nx_all, nx_prime, 85, 1));
     assert(hakios_prime_tier_for_pri(86, 1) == 0);
     assert(hakios_prime_tier_for_pri(92, 1) == 0);
-    assert(!hakios_should_override_idle_hint_pure(5, nx_all, nx_prime, 85, 1));
     assert(!hakios_should_override_idle_hint_pure(6, nx_all, nx_prime, 86, 1));
+    assert(!hakios_should_override_idle_hint_pure(6, nx_all, nx_prime, 92, 1));
 
     /* Low kernel housekeeping (81) & BG (4) still pack onto Perf and evict off Prime */
     assert(hakios_prime_tier_for_pri(81, 1) == -1);

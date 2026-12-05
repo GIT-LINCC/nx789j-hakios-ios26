@@ -636,11 +636,21 @@ dada_cpu_effective_boost_khz(int profile, uint32_t base_boost_khz, uint32_t doma
 /* ---- Pure Wave-4 anti-hitch DVFS target & hysteresis helpers (host-testable, FP_ARITH=0) -------- */
 
 /*
- * Eliminate the 3-step (60 ms) crawl out of 384 MHz after scroll boost expires:
+ * Eliminate the 3-step (60 ms) crawl out of 384 MHz and 2-core Prime DVFS undershoot during scroll:
  *   - While screen is on (!panel_dark):
- *       * eff_busy >= 680 (68%+): snap immediately to hispeed (1785.6 MHz Perf / 2246.4 MHz Prime).
- *       * eff_busy >= 450 on Perf while below 1152 MHz: jump directly to 1152 MHz mid-band.
- *       * busy_sum >= 1200 (multi-core burst): preserve concurrent floor (1363 / 1689 MHz).
+ *       * Perf (domain 0):
+ *           - eff_busy >= 680 (68%+): snap immediately to hispeed 1785.6 MHz.
+ *           - eff_busy >= 450 while below 1152 MHz: jump directly to 1152 MHz mid-band.
+ *           - busy_sum >= 1200 (multi-core burst): preserve concurrent floor 1363 MHz.
+ *       * Prime (domain 1, 2 Oryon Prime cores):
+ *           - Active 60/120 Hz scrolling runs backboardd at 36..55% average busy over 20 ms
+ *             windows (100% saturated during each ~8 ms encode half-frame), which falls below the
+ *             64.5% break-even of 1.55x schedutil and previously trapped Prime at 1017.6 MHz
+ *             (level 0/5, 2.2x slower than sustained 2246.4 MHz).
+ *           - eff_busy >= 550 or busy_sum >= 950: snap immediately to 2246.4 MHz sustained.
+ *           - eff_busy >= 350 or busy_sum >= 650: hold at least 1689.6 MHz (level 3/5).
+ *           - True bright idle (<35% single / <65% dual, e.g. reading at 1..15%) still drops to
+ *             1017.6 MHz floor.
  *   - While screen is off (panel_dark): preserve exact legacy scaling so standby stays at 384/1017 MHz.
  */
 static inline uint64_t
@@ -656,20 +666,28 @@ dada_cpu_anti_hitch_target_khz(uint32_t domain, uint32_t cur_khz, uint32_t eff_b
 		}
 	}
 	if (!panel_dark) {
-		if (eff_busy >= 680u) {
-			uint64_t hispeed = (domain == 0u) ? 1785600ull : 2246400ull;
-			if (want_khz < hispeed) {
-				want_khz = hispeed;
+		if (domain == 0u) {
+			if (eff_busy >= 680u) {
+				if (want_khz < 1785600ull) {
+					want_khz = 1785600ull;
+				}
+			} else if (eff_busy >= 450u && cur_khz < 1152000u) {
+				if (want_khz < 1152000ull) {
+					want_khz = 1152000ull;
+				}
 			}
-		} else if (domain == 0u && eff_busy >= 450u && cur_khz < 1152000u) {
-			if (want_khz < 1152000ull) {
-				want_khz = 1152000ull;
+			if (busy_sum >= 1200u && want_khz < 1363000ull) {
+				want_khz = 1363000ull;
 			}
-		}
-		if (busy_sum >= 1200u) {
-			uint64_t floor_khz = (domain == 0u) ? 1363000ull : 1689000ull;
-			if (want_khz < floor_khz) {
-				want_khz = floor_khz;
+		} else {
+			if (eff_busy >= 550u || busy_sum >= 950u) {
+				if (want_khz < 2246400ull) {
+					want_khz = 2246400ull;
+				}
+			} else if (eff_busy >= 350u || busy_sum >= 650u) {
+				if (want_khz < 1689600ull) {
+					want_khz = 1689600ull;
+				}
 			}
 		}
 	}
@@ -1237,7 +1255,8 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 		{
 			extern void hakios_psci_set_interactive(bool interactive, bool dark) __attribute__((weak));
 			if (hakios_psci_set_interactive != NULL) {
-				hakios_psci_set_interactive(boosted && !panel_dark, panel_dark);
+				/* Keep sub-1us WFI active during post-boost scroll inertia while GPU renders frames. */
+				hakios_psci_set_interactive(!panel_dark && (boosted || gpu_busy >= 100u), panel_dark);
 			}
 		}
 		for (uint32_t d = 0; d < domains; d++) {

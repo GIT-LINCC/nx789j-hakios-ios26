@@ -29,6 +29,7 @@ from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 RWTOUCH_BIN = "/redwood/bin/rwtouch"
+SYSCTL_BINS = ("/var/jb/usr/sbin/sysctl", "/usr/sbin/sysctl")
 
 # ---------------------------------------------------------------------------
 # Realistic Daily Usage Gesture Scenarios (each rwtouch invocation < 12 s to
@@ -354,7 +355,7 @@ def analyze_com6_log(log_path: Path, window_ms: float = 200.0, fallback_lines: i
         parsed.append((idx, ts, body))
 
     windows: list[FrameWindow] = []
-    copy_us_samples: list[int] = []
+    copy_us_samples: list[tuple[int, int]] = []
     cur_scene = "untagged"
     last_scene = "untagged"
     last_scene_end_ts: float | None = None
@@ -376,7 +377,7 @@ def analyze_com6_log(log_path: Path, window_ms: float = 200.0, fallback_lines: i
 
         mc = RE_FB_COPY.search(body)
         if mc:
-            copy_us_samples.append(int(mc.group(2)))
+            copy_us_samples.append((int(mc.group(1)), int(mc.group(2))))
 
         ms_sum = RE_FB_SUMMARY.search(body)
         if ms_sum:
@@ -526,6 +527,38 @@ def analyze_com6_log(log_path: Path, window_ms: float = 200.0, fallback_lines: i
         ),
     }
 
+    # True per-window driver_us / gpu_wait_us (unaffected by pre-test boot idle history)
+    drv_wins = [w for w in windows if w.driver_us > 0 and w.frames > 0]
+    fb_driver_us_avg = (
+        sum(w.driver_us * w.frames for w in drv_wins) // sum(w.frames for w in drv_wins)
+        if drv_wins else 0
+    )
+    fb_driver_us_min = min((w.driver_us for w in drv_wins), default=0)
+    fb_driver_us_max = max((w.driver_us for w in drv_wins), default=0)
+    gw_wins = [w for w in windows if w.frames > 0]
+    fb_gpu_wait_us_avg = (
+        sum(w.gpu_wait_us * w.frames for w in gw_wins) // sum(w.frames for w in gw_wins)
+        if gw_wins else 0
+    )
+
+    # Boot-lifetime cumulative copy_us vs true in-session incremental delta copy_us:
+    # MiniIOMobileFramebuffer prints fScanCopying/fScanShown since boot, so pre-test idle
+    # 10 FPS @ 384 MHz frames contaminate the raw average; differencing consecutive (N, avg)
+    # pairs recovers the exact in-session copy_us.
+    fb_copy_us_avg = (
+        sum(avg_us for _, avg_us in copy_us_samples) // len(copy_us_samples)
+        if copy_us_samples else 0
+    )
+    delta_num = 0
+    delta_den = 0
+    for (n1, a1), (n2, a2) in zip(copy_us_samples, copy_us_samples[1:]):
+        if n2 > n1:
+            dt_us = n2 * a2 - n1 * a1
+            if dt_us >= 0:
+                delta_num += dt_us
+                delta_den += (n2 - n1)
+    fb_copy_us_delta_avg = (delta_num // delta_den) if delta_den > 0 else 0
+
     return {
         "log_path": str(log_path),
         "total_lines": len(parsed),
@@ -553,7 +586,12 @@ def analyze_com6_log(log_path: Path, window_ms: float = 200.0, fallback_lines: i
             "p95_ms_bucket_ub": p95_agg,
             "p99_ms_bucket_ub": p99_agg,
             "max_frame_ms": max_frame_ms,
-            "fb_copy_us_avg": (sum(copy_us_samples) // len(copy_us_samples)) if copy_us_samples else 0,
+            "fb_driver_us_avg": fb_driver_us_avg,
+            "fb_driver_us_min": fb_driver_us_min,
+            "fb_driver_us_max": fb_driver_us_max,
+            "fb_gpu_wait_us_avg": fb_gpu_wait_us_avg,
+            "fb_copy_us_delta_avg": fb_copy_us_delta_avg,
+            "fb_copy_us_avg": fb_copy_us_avg,
         },
         "cause_attribution_counts": dict(cause_totals.most_common()),
         "noise_counters": noise_counts,
@@ -577,7 +615,7 @@ def render_markdown_report(report: dict[str, Any], baseline: dict[str, Any] | No
     ]
 
     def row(label: str, key: str, unit: str = "") -> str:
-        cur = s[key]
+        cur = s.get(key, 0)
         if baseline is None:
             return f"| {label} | {cur}{unit} |"
         base = baseline["summary"].get(key, 0)
@@ -599,7 +637,9 @@ def render_markdown_report(report: dict[str, Any], baseline: dict[str, Any] | No
         (">35 ms 剧烈卡顿帧数（总计）", "drops_gt35ms", ""),
         (">35 ms 剧烈卡顿率（每千帧）", "drop_gt35_per_1k", " /1k"),
         ("帧停顿次数 (pauses)", "pauses", ""),
-        ("Framebuffer 拷贝均值", "fb_copy_us_avg", " us"),
+        ("Framebuffer 单窗驱动耗时均值 (driver_us)", "fb_driver_us_avg", " us"),
+        ("Framebuffer 本轮增量拷贝均值 (delta copy_us)", "fb_copy_us_delta_avg", " us"),
+        ("Framebuffer 累计拷贝均值 (boot-lifetime)", "fb_copy_us_avg", " us"),
     ):
         lines.append(row(lbl, k, u))
 
@@ -769,12 +809,52 @@ def _hot_run_rwtouch(client: Any, rwtouch_args: list[str], timeout_s: float = 18
     return 0, ""
 
 
+def _hot_sysctl_write(
+    client: Any,
+    name: str,
+    value: str,
+    timeout_s: float = 8.0,
+    sysctl_bins: tuple[str, ...] = SYSCTL_BINS,
+) -> tuple[bool, str, str]:
+    """Write a kernel sysctl via hotd OP_RUN (`sysctl -w name=value`).
+
+    hotd's OP_SYSCTL passes raw ASCII bytes directly to sysctlbyname(), which fails with EINVAL
+    for CTLTYPE_INT nodes (hw.nx789j_fan_auto, hw.nx789j_cpu_profile). Invoking the iOS sysctl
+    CLI (/var/jb/usr/sbin/sysctl with /usr/sbin/sysctl fallback) handles binary int encoding
+    and returns exact exit status + stdout.
+    """
+    from hot import OP_RUN  # noqa: PLC0415
+
+    last_bin = sysctl_bins[0] if sysctl_bins else "/usr/sbin/sysctl"
+    last_err = "no sysctl binary configured"
+    for bin_path in sysctl_bins:
+        last_bin = bin_path
+        argv = [bin_path, "-w", f"{name}={value}"]
+        payload = b"".join(a.encode("utf-8") + b"\x00" for a in argv)
+        st, data = client.call(OP_RUN, payload, timeout_s=timeout_s)
+        if st != 0:
+            last_err = f"OP_RUN st={st}: {data.decode('utf-8', errors='replace').rstrip(chr(0)).strip()}"
+            continue
+        if len(data) >= 4:
+            rc = struct.unpack_from("<i", data, 0)[0]
+            out = data[4:].decode("utf-8", errors="replace").rstrip("\x00").strip()
+            if rc == 0:
+                return True, bin_path, out
+            last_err = f"rc={rc}: {out}"
+            continue
+        return True, bin_path, ""
+    return False, last_bin, last_err
+
+
 def _hot_sysctl(client: Any, name: str, value: str | None = None) -> str:
+    if value is not None:
+        ok, _bin_used, msg = _hot_sysctl_write(client, name, value)
+        return msg if ok else f"ERR(write): {msg}"
     from hot import OP_SYSCTL  # noqa: PLC0415
 
-    payload = (f"{name}={value}" if value is not None else name).encode("utf-8") + b"\x00"
+    payload = name.encode("utf-8") + b"\x00"
     st, data = client.call(OP_SYSCTL, payload, timeout_s=8.0)
-    txt = data.decode("utf-8", errors="replace").strip()
+    txt = data.decode("utf-8", errors="replace").rstrip("\x00").strip()
     return txt if st == 0 else f"ERR({st}): {txt}"
 
 
@@ -814,18 +894,28 @@ def run_live_session(args: argparse.Namespace) -> int:
             if st != 0:
                 raise RuntimeError(f"hotd ping failed: st={st} {rep!r}")
 
+            applied_sysctls: dict[str, Any] = {}
             if args.profile is not None:
-                _hot_sysctl(client, "hw.nx789j_cpu_profile", str(args.profile))
+                ok_p, bin_p, out_p = _hot_sysctl_write(client, "hw.nx789j_cpu_profile", str(args.profile))
+                applied_sysctls["hw.nx789j_cpu_profile"] = {"value": args.profile, "ok": ok_p, "bin": bin_p, "out": out_p}
+                if not ok_p:
+                    print(f"[WARN] failed to set hw.nx789j_cpu_profile={args.profile}: {out_p}", file=sys.stderr)
             if args.fan_auto is not None:
-                _hot_sysctl(client, "hw.nx789j_fan_auto", str(args.fan_auto))
+                ok_f, bin_f, out_f = _hot_sysctl_write(client, "hw.nx789j_fan_auto", str(args.fan_auto))
+                applied_sysctls["hw.nx789j_fan_auto"] = {"value": args.fan_auto, "ok": ok_f, "bin": bin_f, "out": out_f}
+                if not ok_f:
+                    print(f"[WARN] failed to set hw.nx789j_fan_auto={args.fan_auto}: {out_f}", file=sys.stderr)
 
-            snapshots.append({
+            before_snap: dict[str, Any] = {
                 "phase": "before",
                 "t_s": 0.0,
                 "cpu_stats": _hot_sysctl(client, "hw.nx789j_cpu_stats"),
                 "fan_stats": _hot_sysctl(client, "hw.nx789j_fan_stats"),
                 "ipa_stats": _hot_sysctl(client, "hw.nx789j_ipa_stats"),
-            })
+            }
+            if applied_sysctls:
+                before_snap["applied_sysctls"] = applied_sysctls
+            snapshots.append(before_snap)
 
             # Pre-drain COM6 immediately before Scene 1 so 0 stale lines & 0 pre-scene idle FB windows leak into untagged
             drained = rec.start(pre_drain_s=args.pre_drain_s, pre_drain_path=out_dir / "com6_pre_drain.log")
@@ -897,8 +987,10 @@ def run_dry_run_self_test() -> int:
         "[+15.050s] dcpu: governor: cpu 384000 kHz (level 0/10, busiest 100%) prime 1017600 kHz (level 0/5, busiest 100%); GPU 342 MHz (cap 832 MHz, busiest 88%); hottest 51.0 C (sensor 2)",
         "[+15.100s] dwifi/ath12k: wifi: scan starts on 41 channels",
         "[+15.150s] MiniIOMobileFramebuffer: 420 frames in 5004 ms (84 a second), 1850 us each in the driver, after 0 us waiting for the GPU and, 0 of them, 0 us for the next refresh",
+        "[+15.155s] MiniIOMobileFramebuffer: 2400 frames shown from the display's buffers, 2660 us a copy",
         "[+15.160s] MiniIOMobileFramebuffer: from one frame to the next: 360 times under 10 ms, 40 under 18, 10 under 26, 5 under 35, 5 longer (the longest 76 ms); half under 9 ms, 95 in 100 under 18 ms; 3 pauses",
         "[+15.300s] === SIM_TOUCH_SCENE END name=settings_fling cycle=1 ===",
+        "[+16.050s] MiniIOMobileFramebuffer: 3000 frames shown from the display's buffers, 2400 us a copy",
         "[+16.100s] MiniIOMobileFramebuffer: from one frame to the next: 100 times under 10 ms, 0 under 18, 0 under 26, 0 under 35, 0 longer (the longest 9 ms); half under 8 ms, 95 in 100 under 10 ms; 0 pausredwood26: input: UP finger 0",
     ]) + "\n"
 
@@ -923,15 +1015,59 @@ def run_dry_run_self_test() -> int:
         assert rb["by_scene"]["settings_fling"]["windows"] == 2
         assert rb["summary"]["drops_gt35ms"] == 5 and rb["summary"]["max_frame_ms"] == 76
         assert rb["summary"]["pauses"] == 3
+        assert rb["summary"]["fb_driver_us_avg"] == 1850
+        # Incremental delta across (2400, 2660) -> (3000, 2400) = (7200000 - 6384000)/600 = 1360 us
+        assert rb["summary"]["fb_copy_us_delta_avg"] == 1360
+        assert rb["summary"]["fb_copy_us_avg"] == 2530
         causes = rb["worst_hitches"][0]["causes"]
         assert "CPU_COLD_RAMP" in causes and "WIFI_41CH_SCAN_OR_CHATTER" in causes
         # Ensure 4.1s-earlier rmtfs write was NOT falsely attributed within +-200ms!
         assert "RMTFS_4M_WRITE" not in causes
         assert ra["summary"]["drops_gt35ms"] == 0 and ra["summary"]["pauses"] == 0
+        assert ra["summary"]["fb_driver_us_avg"] == 950
         md = render_markdown_report(ra, baseline=rb)
-        assert "-5" in md and "settings_fling" in md
+        assert "-5" in md and "settings_fling" in md and "driver_us" in md and "delta copy_us" in md
 
-    print(f"[PASS] sim_daily_touch.py --dry-run OK ({len(DEFAULT_SCENE_ORDER)} scenes, {total_batches} rwtouch batches, +-200ms attribution verified, 0 hardware access)")
+    # 3. Verify _hot_sysctl_write / _hot_sysctl wire protocol with a 100% offline mock HotClient
+    sys.path.insert(0, str(SCRIPT_DIR))
+    from hot import OP_RUN, OP_SYSCTL  # noqa: PLC0415
+
+    class _MockHotClient:
+        def __init__(self, fail_jb: bool = False) -> None:
+            self.fail_jb = fail_jb
+            self.calls: list[tuple[int, bytes]] = []
+
+        def call(self, op: int, payload: bytes = b"", timeout_s: float = 8.0) -> tuple[int, bytes]:
+            self.calls.append((op, payload))
+            if op == OP_RUN:
+                argv = [a.decode("utf-8") for a in payload.split(b"\x00") if a]
+                if self.fail_jb and argv[0].startswith("/var/jb/"):
+                    return 2, b"posix_spawn /var/jb/usr/sbin/sysctl failed: No such file or directory"
+                assert argv[1] == "-w" and "=" in argv[2]
+                k, v = argv[2].split("=", 1)
+                return 0, struct.pack("<i", 0) + f"{k}: 0 -> {v}\n".encode("utf-8")
+            if op == OP_SYSCTL:
+                assert b"=" not in payload, "OP_SYSCTL must never be used for integer writes!"
+                return 0, b"ready=1 auto=2 rpm=14200\x00"
+            raise AssertionError(f"unexpected op {op}")
+
+    mock_primary = _MockHotClient(fail_jb=False)
+    ok_f, bin_f, out_f = _hot_sysctl_write(mock_primary, "hw.nx789j_fan_auto", "2")
+    assert ok_f and bin_f == "/var/jb/usr/sbin/sysctl" and "-> 2" in out_f
+    assert mock_primary.calls[0] == (OP_RUN, b"/var/jb/usr/sbin/sysctl\x00-w\x00hw.nx789j_fan_auto=2\x00")
+    assert "-> 2" in _hot_sysctl(mock_primary, "hw.nx789j_fan_auto", "2")
+    assert _hot_sysctl(mock_primary, "hw.nx789j_fan_stats") == "ready=1 auto=2 rpm=14200"
+
+    mock_fallback = _MockHotClient(fail_jb=True)
+    ok_p, bin_p, out_p = _hot_sysctl_write(mock_fallback, "hw.nx789j_cpu_profile", "1")
+    assert ok_p and bin_p == "/usr/sbin/sysctl" and "-> 1" in out_p
+    assert len(mock_fallback.calls) == 2
+    assert mock_fallback.calls[1] == (OP_RUN, b"/usr/sbin/sysctl\x00-w\x00hw.nx789j_cpu_profile=1\x00")
+
+    print(
+        f"[PASS] sim_daily_touch.py --dry-run OK ({len(DEFAULT_SCENE_ORDER)} scenes, {total_batches} rwtouch batches, "
+        "+-200ms attribution + OP_RUN sysctl -w + delta copy_us verified, 0 hardware access)"
+    )
     return 0
 
 
