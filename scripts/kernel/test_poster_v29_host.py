@@ -95,6 +95,46 @@ test_3a2_default_and_persisted_upgrade(void)
 	    false, true, 1, "com.apple.WallpaperKit.CollectionsPoster", "7565") == false);
 }
 
+static void
+test_3a1_gallery_whitelist_and_cap(void)
+{
+	/* Strictly allow ONLY the 5 verified lightweight, zero-crash extensions */
+	assert(rw_poster_is_safe_gallery_extension("com.apple.GradientPoster.GradientPosterExtension") == true);
+	assert(rw_poster_is_safe_gallery_extension("com.apple.PhotosUIPrivate.PhotosPosterProvider") == true);
+	assert(rw_poster_is_safe_gallery_extension("com.apple.EmojiPoster.EmojiPosterExtension") == true);
+	assert(rw_poster_is_safe_gallery_extension("com.apple.Posters.KaleidoscopePosterApp.KaleidoscopePoster") == true);
+	assert(rw_poster_is_safe_gallery_extension("com.apple.PridePoster.PridePosterExtension") == true);
+
+	/* Strictly block heavy/crashing/watchdog extensions that triggered v29 Jetsam storm */
+	assert(rw_poster_is_safe_gallery_extension("com.apple.AegirPoster") == false);
+	assert(rw_poster_is_safe_gallery_extension("com.apple.WeatherPoster") == false);
+	assert(rw_poster_is_safe_gallery_extension("com.apple.MercuryPoster") == false);
+	assert(rw_poster_is_safe_gallery_extension("com.apple.WallpaperKit.CollectionsPoster") == false);
+	assert(rw_poster_is_safe_gallery_extension("com.apple.UnityPoster.UnityPosterExtension") == false);
+	assert(rw_poster_is_safe_gallery_extension("com.apple.RhizomePoster") == false);
+	assert(rw_poster_is_safe_gallery_extension("com.apple.ExtragalacticPoster") == false);
+	assert(rw_poster_is_safe_gallery_extension("com.apple.PaperBoard.LegacyPoster") == false);
+	assert(rw_poster_is_safe_gallery_extension("com.apple.ClockPoster.ClockPosterExtension") == false);
+	assert(rw_poster_is_safe_gallery_extension(NULL) == false);
+	assert(rw_poster_is_safe_gallery_extension("") == false);
+
+	/* Per-extension preview cap */
+	assert(rw_poster_gallery_cap_count(0) == 0);
+	assert(rw_poster_gallery_cap_count(1) == 1);
+	assert(rw_poster_gallery_cap_count(4) == 4);
+	assert(rw_poster_gallery_cap_count(9) == 4);
+	assert(rw_poster_gallery_cap_count(50) == 4);
+
+	/* Stale GalleryCache plist filename matcher */
+	assert(rw_poster_is_gallery_cache_plist_name("1796502294.735600.plist") == true);
+	assert(rw_poster_is_gallery_cache_plist_name(".rw_v30_safe_gallery") == false);
+	assert(rw_poster_is_gallery_cache_plist_name(".hidden.plist") == false);
+	assert(rw_poster_is_gallery_cache_plist_name(".plist") == false);
+	assert(rw_poster_is_gallery_cache_plist_name("plist") == false);
+	assert(rw_poster_is_gallery_cache_plist_name("foo.db") == false);
+	assert(rw_poster_is_gallery_cache_plist_name(NULL) == false);
+}
+
 int
 main(void)
 {
@@ -102,7 +142,8 @@ main(void)
 	test_kill_switch();
 	test_3a1_gallery_gating();
 	test_3a2_default_and_persisted_upgrade();
-	printf("HOST_POSTER_V29_UNIT_TESTS_PASS (4 suites, ASan+UBSan clean)\n");
+	test_3a1_gallery_whitelist_and_cap();
+	printf("HOST_POSTER_V29_UNIT_TESTS_PASS (5 suites, ASan+UBSan clean)\n");
 	return 0;
 }
 '''
@@ -183,6 +224,13 @@ def check_dylib_artifact(dylib: Path) -> None:
         "initWithGalleryCacheURL:galleryLayoutProvider:runtimeAssertionProvider:",
         "PBFProactivePosterGalleryLayoutProvider",
         "PBFBasicPosterGalleryLayoutProvider",
+        "handlePosterDescriptorsDidChange:withCompletion:",
+        "setPosterDescriptorsByExtensionBundleIdentifier:",
+        "com.apple.PhotosUIPrivate.PhotosPosterProvider",
+        "com.apple.EmojiPoster.EmojiPosterExtension",
+        "com.apple.Posters.KaleidoscopePosterApp.KaleidoscopePoster",
+        "com.apple.PridePoster.PridePosterExtension",
+        ".rw_v30_safe_gallery",
         "com.apple.proactive.FaceSuggestions.xpc",
         "PBFInitialPosterHelper",
         "initialPosterConfigurationsWithModelCoordinatorProvider:role:",

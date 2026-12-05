@@ -628,11 +628,12 @@ strings "$BIN_OUT/libredwood26_settings.dylib" | grep -q "PLBatteryUIBackendMode
 strings "$BIN_OUT/libredwood26_settings.dylib" | grep -q "SpotlightSettingsController"
 strings "$BIN_OUT/libredwood26_settings.dylib" | grep -q "CSSearchQueryContext"
 strings "$BIN_OUT/libredwood26_settings.dylib" | grep -q "CSUserQuery"
-strings "$BIN_OUT/libredwood26_settings.dylib" | grep -q "PSCoreSpotlightIndexer"
+strings "$BIN_OUT/libredwood26_settings.dylib" | grep -q "CSSearchableItem"
+strings "$BIN_OUT/libredwood26_settings.dylib" | grep -q "settings-navigation://com.apple.Settings."
 ! strings "$BIN_OUT/libredwood26_settings.dylib" | grep -qi "annibale"
-echo "  [10d/15] libredwood26_settings.dylib (arm64e PAC00 + v27 HM + v28 WiFi + v29 Battery/Search/Passwords) OK ($(stat -c%s "$BIN_OUT/libredwood26_settings.dylib") B)"
+echo "  [10d/15] libredwood26_settings.dylib (arm64e PAC00 + v27 HM + v28 WiFi + v29/v30 Battery/LocalSearch/Passwords) OK ($(stat -c%s "$BIN_OUT/libredwood26_settings.dylib") B)"
 
-# 2.10e arm64e libredwood26_poster.dylib (ATX->PNG + v29 Track 3A-1 offline gallery + 3A-2 procedural default LockScreen)
+# 2.10e arm64e libredwood26_poster.dylib (ATX->PNG + v30 Track 3A-1 safe gallery whitelist + 3A-2 procedural default LockScreen)
 xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=17.0 \
   -Os -fblocks -dynamiclib -Wall -Wextra -Wformat=2 -Werror \
   -install_name /redwood/lib/libredwood26_poster.dylib \
@@ -647,12 +648,17 @@ file "$BIN_OUT/libredwood26_poster.dylib" | grep -q "arm64e (caps: PAC00)"
 strings "$BIN_OUT/libredwood26_poster.dylib" | grep -q "PUIImageOnDiskFormat"
 strings "$BIN_OUT/libredwood26_poster.dylib" | grep -q "PBFGalleryController"
 strings "$BIN_OUT/libredwood26_poster.dylib" | grep -q "PBFBasicPosterGalleryLayoutProvider"
+strings "$BIN_OUT/libredwood26_poster.dylib" | grep -q "handlePosterDescriptorsDidChange:withCompletion:"
+strings "$BIN_OUT/libredwood26_poster.dylib" | grep -q "PhotosPosterProvider"
+strings "$BIN_OUT/libredwood26_poster.dylib" | grep -q "EmojiPosterExtension"
+strings "$BIN_OUT/libredwood26_poster.dylib" | grep -q "KaleidoscopePoster"
+strings "$BIN_OUT/libredwood26_poster.dylib" | grep -q "PridePosterExtension"
 strings "$BIN_OUT/libredwood26_poster.dylib" | grep -q "PBFInitialPosterHelper"
 strings "$BIN_OUT/libredwood26_poster.dylib" | grep -q "PBFPosterExtensionDataStore"
 strings "$BIN_OUT/libredwood26_poster.dylib" | grep -q "GradientPosterExtension"
 strings "$BIN_OUT/libredwood26_poster.dylib" | grep -q "MercuryPoster"
 ! strings "$BIN_OUT/libredwood26_poster.dylib" | grep -qi "annibale"
-echo "  [10e/15] libredwood26_poster.dylib (arm64e PAC00 + ATX->PNG + v29 3A-1 gallery + 3A-2 procedural default) OK ($(stat -c%s "$BIN_OUT/libredwood26_poster.dylib") B)"
+echo "  [10e/15] libredwood26_poster.dylib (arm64e PAC00 + ATX->PNG + v30 3A-1 safe gallery whitelist + 3A-2 procedural default) OK ($(stat -c%s "$BIN_OUT/libredwood26_poster.dylib") B)"
 
 # 2.11 + 2.12 arm64e patched CommCenter + dual-TU (C + C++) libredwood26_bb.dylib via mk_commcenter_bb.py
 BB_REPO_ROOT="{bb_repo_root}"

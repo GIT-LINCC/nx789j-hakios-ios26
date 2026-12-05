@@ -332,11 +332,37 @@ test_v29_settings_and_passwords_guards(void)
 	assert(strcmp(rw_settings_privacy_btn_title_or_empty(NULL), "") == 0);
 	assert(strcmp(rw_settings_privacy_btn_title_or_empty("About Search & Privacy"), "About Search & Privacy") == 0);
 
-	/* Track 2B-A: CoreSpotlight lexical search MUST fail-closed when spotlightknowledged is up or fix disabled */
+	/* Track 2B: CoreSpotlight lexical & zero-daemon local bilingual catalog */
 	assert(rw_settings_search_should_disable_semantic(true, false) == true);
 	assert(rw_settings_search_should_disable_semantic(true, true) == false);
 	assert(rw_settings_search_should_disable_semantic(false, false) == false);
 	assert(rw_settings_search_should_disable_semantic(false, true) == false);
+
+	/* Local catalog active ONLY when enabled and IndexAgent or spotlightknowledged is absent */
+	assert(rw_settings_search_should_use_local_catalog(true, false, false) == true);
+	assert(rw_settings_search_should_use_local_catalog(true, false, true) == true);
+	assert(rw_settings_search_should_use_local_catalog(true, true, false) == true);
+	assert(rw_settings_search_should_use_local_catalog(true, true, true) == false);
+	assert(rw_settings_search_should_use_local_catalog(false, false, false) == false);
+
+	/* Bilingual UTF-8 Chinese + case-insensitive English + synonym matching */
+	assert(rw_settings_search_count_matches("\xe7\x94\xb5\xe6\xb1\xa0") >= 1u);       /* 电池 */
+	assert(rw_settings_search_count_matches(" \xe7\x94\xb5\xe6\xb1\xa0 ") >= 1u);    /* trimmed 电池 */
+	assert(rw_settings_search_count_matches("Battery") >= 1u);
+	assert(rw_settings_search_count_matches("wi-fi") >= 1u);
+	assert(rw_settings_search_count_matches("WIFI") >= 1u);
+	assert(rw_settings_search_count_matches("\xe5\xa2\x99\xe7\xba\xb8") >= 1u);      /* 墙纸 */
+	assert(rw_settings_search_count_matches("\xe5\xa3\x81\xe7\xba\xb8") >= 1u);      /* 壁纸 synonym */
+	assert(rw_settings_search_count_matches("\xe5\xad\x98\xe5\x82\xa8") >= 1u);      /* 存储 synonym */
+	assert(rw_settings_search_count_matches("\xe9\x80\x9a\xe7\x94\xa8") >= 5u);      /* 通用 + sub-pages */
+	assert(rw_settings_search_count_matches("\xe8\x93\x9d\xe7\x89\x99") >= 1u);      /* 蓝牙 */
+	assert(rw_settings_search_count_matches("bluetooth") >= 1u);
+	assert(rw_settings_search_count_matches("\xe6\x90\x9c\xe7\xb4\xa2") >= 1u);      /* 搜索 */
+	assert(rw_settings_search_count_matches("vpn") >= 1u);
+	assert(rw_settings_search_count_matches("") == 0u);
+	assert(rw_settings_search_count_matches("   ") == 0u);
+	assert(rw_settings_search_count_matches(NULL) == 0u);
+	assert(rw_settings_search_count_matches("zzz_no_such_setting_xyz") == 0u);
 }
 
 int
@@ -516,8 +542,8 @@ def check_dylib_artifact(dylib: Path) -> None:
 
     raw_sz = dylib.stat().st_size
     zsz = len(zlib.compress(dylib.read_bytes(), 9))
-    assert zsz < 16384, f"Dylib zlib size too large: {zsz} B"
-    print(f"DYLIB_ARTIFACT_OK: {dylib} raw={raw_sz} B, zlib={zsz} B (< 16384 B), deps=3 (CF/objc/System)")
+    assert zsz < 24576, f"Dylib zlib size too large: {zsz} B"
+    print(f"DYLIB_ARTIFACT_OK: {dylib} raw={raw_sz} B, zlib={zsz} B (< 24576 B), deps=3 (CF/objc/System)")
 
 
 def main() -> int:

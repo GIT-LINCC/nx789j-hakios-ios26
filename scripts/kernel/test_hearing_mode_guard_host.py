@@ -518,7 +518,7 @@ def main() -> int:
     if args.t112_dylib is not None:
         check_dylib_artifact(args.t112_dylib, "/redwood/lib/libredwood26_t112.dylib", 16384)
     if args.settings_dylib is not None:
-        check_dylib_artifact(args.settings_dylib, "/redwood/lib/libredwood26_settings.dylib", 16384)
+        check_dylib_artifact(args.settings_dylib, "/redwood/lib/libredwood26_settings.dylib", 24576)
     print("ALL_HEARING_MODE_GUARD_GATES_PASS")
     return 0
 

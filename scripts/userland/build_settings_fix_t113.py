@@ -45,8 +45,9 @@ from pathlib import Path
 BASE = Path("/root/hakios-nx789j")
 IOS_SDK = BASE / "sdk/iPhoneOS.sdk"
 DEFAULT_OUT_DYLIB = BASE / "tmp_test/libredwood26_settings.dylib"
-MAX_ZLIB_BYTES = 16384
-TARGET_ZLIB_BYTES = 12288
+# v30 holds 13 surgical hooks + 35-entry bilingual zero-daemon Settings search catalog (raw ~88 KB, zlib ~19 KB)
+MAX_ZLIB_BYTES = 24576
+TARGET_ZLIB_BYTES = 20480
 
 BUILD_ENV = os.environ.copy()
 BUILD_ENV["PATH"] = (
@@ -84,7 +85,7 @@ SETTINGS_FIX_T113_C = r'''/*
 #define RW_MKB_LOCK_STATE_DISABLED 3
 #define RW_SETTINGS_POWERLOG_SVC   "com.apple.powerlogHelperd.XPCService.xpc"
 #define RW_SETTINGS_SKD_SVC        "com.apple.spotlightknowledged"
-#define RW_SETTINGS_CSS_SVC        "com.apple.corespotlightservice"
+#define RW_SETTINGS_INDEX_SVC      "com.apple.spotlight.IndexAgent"
 #define RW_SETTINGS_DEFAULT_NAME   "iPhone"
 #define RW_SETTINGS_HM_BURST_MAX   3u
 #define RW_SETTINGS_HM_COOLDOWN_NS (30ULL * 1000000000ULL)
@@ -460,11 +461,156 @@ rw_settings_privacy_btn_title_or_empty(const char *title)
 	return title != NULL ? title : "";
 }
 
-/* Track 2B-A: Force lexical CoreSpotlight search only when spotlightknowledged is absent. */
+/* Track 2B: Local zero-daemon Settings search catalog when IndexAgent or spotlightknowledged is absent. */
 static inline bool
 rw_settings_search_should_disable_semantic(bool fix_enabled, bool spotlightknowledged_up)
 {
 	return fix_enabled && !spotlightknowledged_up;
+}
+
+static inline bool
+rw_settings_search_should_use_local_catalog(bool fix_enabled, bool index_agent_up, bool spotlightknowledged_up)
+{
+	return fix_enabled && (!index_agent_up || !spotlightknowledged_up);
+}
+
+static inline unsigned char
+rw_ascii_tolower(unsigned char c)
+{
+	return (c >= 'A' && c <= 'Z') ? (unsigned char)(c + 32u) : c;
+}
+
+static inline bool
+rw_strcasestr_utf8_range(const char *hay, size_t hlen, const char *needle, size_t nlen)
+{
+	size_t i, j;
+
+	if (hay == NULL || needle == NULL || nlen == 0u || nlen > hlen) {
+		return false;
+	}
+	for (i = 0u; i + nlen <= hlen; i++) {
+		for (j = 0u; j < nlen; j++) {
+			if (rw_ascii_tolower((unsigned char)hay[i + j]) != rw_ascii_tolower((unsigned char)needle[j])) {
+				break;
+			}
+		}
+		if (j == nlen) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/*
+ * Flat zero-relocation UTF-8 catalog ("zh|sub|kw|url_tail|icon_tail\n"):
+ * avoids 175+ arm64e DYLD_CHAINED_FIXUPS pointer entries and keeps dylib zlib < 16 KiB.
+ */
+static const char k_rw_settings_catalog_blob[] =
+	"\xe6\x97\xa0\xe7\xba\xbf\xe5\xb1\x80\xe5\x9f\x9f\xe7\xbd\x91|\xe8\xae\xbe\xe7\xbd\xae|wifi wi-fi wlan \xe7\xbd\x91\xe7\xbb\x9c|WiFi|wifi\n"
+	"\xe8\x93\x9d\xe7\x89\x99|\xe8\xae\xbe\xe7\xbd\xae|bluetooth bt|Bluetooth|bluetooth\n"
+	"\xe8\x9c\x82\xe7\xaa\x9d\xe7\xbd\x91\xe7\xbb\x9c|\xe8\xae\xbe\xe7\xbd\xae|cellular 5g 4g sim \xe7\xa7\xbb\xe5\x8a\xa8\xe6\x95\xb0\xe6\x8d\xae|Cellular|cellular-settings\n"
+	"\xe4\xb8\xaa\xe4\xba\xba\xe7\x83\xad\xe7\x82\xb9|\xe8\xae\xbe\xe7\xbd\xae|hotspot tether|PersonalHotspot|personal-hotspot\n"
+	"VPN|\xe8\xae\xbe\xe7\xbd\xae|vpn \xe4\xbb\xa3\xe7\x90\x86 \xe7\xbd\x91\xe7\xbb\x9c|VPN|vpn\n"
+	"\xe7\x94\xb5\xe6\xb1\xa0|\xe8\xae\xbe\xe7\xbd\xae|battery power \xe7\x94\xb5\xe9\x87\x8f \xe5\x85\x85\xe7\x94\xb5|Battery|battery\n"
+	"\xe9\x80\x9a\xe7\x94\xa8|\xe8\xae\xbe\xe7\xbd\xae|general|General|gear\n"
+	"\xe5\x85\xb3\xe4\xba\x8e\xe6\x9c\xac\xe6\x9c\xba|\xe9\x80\x9a\xe7\x94\xa8|about device model \xe5\x9e\x8b\xe5\x8f\xb7 \xe7\x89\x88\xe6\x9c\xac|General/About|gear\n"
+	"iPhone \xe5\x82\xa8\xe5\xad\x98\xe7\xa9\xba\xe9\x97\xb4|\xe9\x80\x9a\xe7\x94\xa8|storage disk \xe5\xad\x98\xe5\x82\xa8 \xe5\xae\xb9\xe9\x87\x8f|General/STORAGE_MGMT|gear\n"
+	"\xe8\xbd\xaf\xe4\xbb\xb6\xe6\x9b\xb4\xe6\x96\xb0|\xe9\x80\x9a\xe7\x94\xa8|software update ota \xe7\xb3\xbb\xe7\xbb\x9f|General/SOFTWARE_UPDATE_LINK|gear\n"
+	"\xe9\x9a\x94\xe7\xa9\xba\xe6\x8a\x95\xe9\x80\x81|\xe9\x80\x9a\xe7\x94\xa8|airdrop|General/AIRDROP_LINK|gear\n"
+	"\xe6\x97\xa5\xe6\x9c\x9f\xe4\xb8\x8e\xe6\x97\xb6\xe9\x97\xb4|\xe9\x80\x9a\xe7\x94\xa8|date time clock \xe6\x97\xb6\xe5\x8c\xba|General/DATE_AND_TIME|gear\n"
+	"\xe9\x94\xae\xe7\x9b\x98|\xe9\x80\x9a\xe7\x94\xa8|keyboard input \xe8\xbe\x93\xe5\x85\xa5\xe6\xb3\x95|General/Keyboard|gear\n"
+	"\xe8\xaf\xad\xe8\xa8\x80\xe4\xb8\x8e\xe5\x9c\xb0\xe5\x8c\xba|\xe9\x80\x9a\xe7\x94\xa8|language region locale \xe4\xb8\xad\xe6\x96\x87 english|General/INTERNATIONAL|gear\n"
+	"\xe4\xbc\xa0\xe8\xbe\x93\xe6\x88\x96\xe8\xbf\x98\xe5\x8e\x9f iPhone|\xe9\x80\x9a\xe7\x94\xa8|reset restore \xe6\x8a\xb9\xe6\x8e\x89 \xe9\x87\x8d\xe7\xbd\xae|General/Reset|gear\n"
+	"\xe6\x98\xbe\xe7\xa4\xba\xe4\xb8\x8e\xe4\xba\xae\xe5\xba\xa6|\xe8\xae\xbe\xe7\xbd\xae|display brightness dark \xe6\xb7\xb1\xe8\x89\xb2 \xe5\xb1\x8f\xe5\xb9\x95|Display|display\n"
+	"\xe5\xa2\x99\xe7\xba\xb8|\xe8\xae\xbe\xe7\xbd\xae|wallpaper lockscreen \xe5\xa3\x81\xe7\xba\xb8 \xe9\x94\x81\xe5\xb1\x8f|Wallpaper|wallpaper\n"
+	"\xe4\xb8\xbb\xe5\xb1\x8f\xe5\xb9\x95\xe4\xb8\x8e App \xe8\xb5\x84\xe6\xba\x90\xe5\xba\x93|\xe8\xae\xbe\xe7\xbd\xae|homescreen app library \xe6\xa1\x8c\xe9\x9d\xa2|HomeScreenAndAppLibrary|home-screen\n"
+	"\xe6\x8e\xa7\xe5\x88\xb6\xe4\xb8\xad\xe5\xbf\x83|\xe8\xae\xbe\xe7\xbd\xae|control center \xe9\xa3\x8e\xe6\x89\x87|ControlCenter|control-center\n"
+	"\xe9\x80\x9a\xe7\x9f\xa5|\xe8\xae\xbe\xe7\xbd\xae|notifications push \xe6\x8e\xa8\xe9\x80\x81|Notifications|notifications\n"
+	"\xe5\xa3\xb0\xe9\x9f\xb3\xe4\xb8\x8e\xe8\xa7\xa6\xe6\x84\x9f|\xe8\xae\xbe\xe7\xbd\xae|sounds haptics audio \xe9\x9f\xb3\xe9\x87\x8f \xe9\x93\x83\xe5\xa3\xb0|Sounds|sound\n"
+	"\xe4\xb8\x93\xe6\xb3\xa8\xe6\xa8\xa1\xe5\xbc\x8f|\xe8\xae\xbe\xe7\xbd\xae|focus dnd \xe5\x8b\xbf\xe6\x89\xb0|Focus|focus\n"
+	"\xe5\xb1\x8f\xe5\xb9\x95\xe4\xbd\xbf\xe7\x94\xa8\xe6\x97\xb6\xe9\x97\xb4|\xe8\xae\xbe\xe7\xbd\xae|screen time|ScreenTime|screen-time\n"
+	"\xe6\x90\x9c\xe7\xb4\xa2|\xe8\xae\xbe\xe7\xbd\xae|search spotlight \xe6\x9f\xa5\xe6\x89\xbe|Search|search\n"
+	"\xe8\xbe\x85\xe5\x8a\xa9\xe5\x8a\x9f\xe8\x83\xbd|\xe8\xae\xbe\xe7\xbd\xae|accessibility voiceover \xe8\xa7\xa6\xe6\x8e\xa7|Accessibility|accessibility\n"
+	"\xe9\x9a\x90\xe7\xa7\x81\xe4\xb8\x8e\xe5\xae\x89\xe5\x85\xa8\xe6\x80\xa7|\xe8\xae\xbe\xe7\xbd\xae|privacy security location \xe5\xae\x9a\xe4\xbd\x8d \xe6\x9d\x83\xe9\x99\x90|PrivacyAndSecurity|privacy\n"
+	"\xe9\x9d\xa2\xe5\xae\xb9 ID \xe4\xb8\x8e\xe5\xaf\x86\xe7\xa0\x81|\xe8\xae\xbe\xe7\xbd\xae|passcode face id lock \xe5\xaf\x86\xe7\xa0\x81|Passcode|passcode\n"
+	"\xe7\x9b\xb8\xe6\x9c\xba|\xe8\xae\xbe\xe7\xbd\xae|camera photo video \xe6\x8b\x8d\xe7\x85\xa7|Camera|camera\n"
+	"App|\xe8\xae\xbe\xe7\xbd\xae|apps applications \xe5\xba\x94\xe7\x94\xa8|Apps|apps-on-iphone\n"
+	"Apple \xe8\xb4\xa6\xe6\x88\xb7|\xe8\xae\xbe\xe7\xbd\xae|apple id account icloud \xe8\xb4\xa6\xe5\x8f\xb7|AppleAccount|account\n"
+	"\xe5\xbe\x85\xe6\x9c\xba\xe6\x98\xbe\xe7\xa4\xba|\xe8\xae\xbe\xe7\xbd\xae|standby|StandBy|standby\n"
+	"\xe6\x93\x8d\xe4\xbd\x9c\xe6\x8c\x89\xe9\x92\xae|\xe8\xae\xbe\xe7\xbd\xae|action button \xe6\x8c\x89\xe9\x94\xae|ActionButton|iphone-action-button\n"
+	"\xe7\xb4\xa7\xe6\x80\xa5\xe8\x81\x94\xe7\xbb\x9c|\xe8\xae\xbe\xe7\xbd\xae|sos emergency|SOS|emergency-sos\n"
+	"\xe5\xbc\x80\xe5\x8f\x91\xe8\x80\x85|\xe8\xae\xbe\xe7\xbd\xae|developer debug \xe8\xb0\x83\xe8\xaf\x95|Developer|developer-tools\n"
+	"Siri|\xe8\xae\xbe\xe7\xbd\xae|siri \xe8\xaf\xad\xe9\x9f\xb3|Siri|search\n";
+
+struct rw_search_span {
+	const char *p[5];
+	size_t n[5];
+};
+
+static inline bool
+rw_settings_catalog_next(const char **cursor, struct rw_search_span *out)
+{
+	const char *cur = *cursor;
+	const char *nl;
+	int f;
+
+	if (cur == NULL || *cur == '\0') {
+		return false;
+	}
+	nl = strchr(cur, '\n');
+	if (nl == NULL) {
+		nl = cur + strlen(cur);
+	}
+	for (f = 0; f < 5; f++) {
+		const char *bar = (f < 4) ? memchr(cur, '|', (size_t)(nl - cur)) : nl;
+		if (bar == NULL) {
+			*cursor = (*nl == '\n') ? nl + 1 : nl;
+			return false;
+		}
+		out->p[f] = cur;
+		out->n[f] = (size_t)(bar - cur);
+		cur = (f < 4) ? bar + 1 : nl;
+	}
+	*cursor = (*nl == '\n') ? nl + 1 : nl;
+	return true;
+}
+
+static inline bool
+rw_settings_search_match_span(const char *query, const struct rw_search_span *sp)
+{
+	size_t nlen;
+
+	if (query == NULL || sp == NULL) {
+		return false;
+	}
+	while (*query == ' ' || *query == '\t') {
+		query++;
+	}
+	nlen = strlen(query);
+	while (nlen > 0u && (query[nlen - 1u] == ' ' || query[nlen - 1u] == '\t')) {
+		nlen--;
+	}
+	if (nlen == 0u) {
+		return false;
+	}
+	return rw_strcasestr_utf8_range(sp->p[0], sp->n[0], query, nlen) ||
+	       rw_strcasestr_utf8_range(sp->p[2], sp->n[2], query, nlen) ||
+	       rw_strcasestr_utf8_range(sp->p[1], sp->n[1], query, nlen);
+}
+
+static inline size_t
+rw_settings_search_count_matches(const char *query)
+{
+	const char *cur = k_rw_settings_catalog_blob;
+	struct rw_search_span sp;
+	size_t cnt = 0u;
+
+	while (rw_settings_catalog_next(&cur, &sp)) {
+		if (rw_settings_search_match_span(query, &sp)) {
+			cnt++;
+		}
+	}
+	return cnt;
 }
 
 #ifndef RW_SETTINGS_HOST_TEST
@@ -522,7 +668,6 @@ static volatile int g_log_battery;
 static volatile int g_log_spotlight_ui;
 static volatile int g_log_spotlight_bundle;
 static volatile int g_log_cs_query;
-static volatile int g_cs_index_kicked;
 static bool g_is_preferences_app;
 static bool g_hm_guard_enabled = true;
 static bool g_wifi_settings_fix_enabled = true;
@@ -571,6 +716,8 @@ static IMP g_orig_obflow_title;
 static IMP g_orig_cs_disable_sem;
 static IMP g_orig_cs_init_uq;
 static IMP g_orig_cs_init_q;
+static IMP g_orig_cs_start;
+static char k_rw_cs_qstr_key;
 
 static void say(const char *format, ...) __attribute__((format(printf, 1, 2)));
 
@@ -2040,43 +2187,91 @@ rw_obflow_button_title(id self, SEL _cmd)
 	return (g_v29_fix_enabled && res == nil) ? (id)CFSTR("") : res;
 }
 
-/* ---- 13. Settings bottom search bar pure lexical CoreSpotlight fallback (v29 Track 2B-A) ---- */
+/* ---- 13. Settings bottom search bar zero-daemon local bilingual catalog (v30 Track 2B) ---- */
 
-static void
-rw_cs_maybe_kick_index(void)
+static id
+rw_cfstr_from_utf8_len(const char *s, size_t n)
 {
-	if (!__sync_bool_compare_and_swap(&g_cs_index_kicked, 0, 1)) {
-		return;
+	if (s == NULL || n == 0u) {
+		return nil;
 	}
-	if (!rw_mach_service_available(RW_SETTINGS_CSS_SVC)) {
-		say("[redwood26-settings] search-index: %s absent\n", RW_SETTINGS_CSS_SVC);
-		return;
+	CFStringRef cf = CFStringCreateWithBytes(kCFAllocatorDefault, (const UInt8 *)s, (CFIndex)n, kCFStringEncodingUTF8, false);
+	return cf != NULL ? ((id (*)(id, SEL))objc_msgSend)((id)cf, sel_registerName("autorelease")) : nil;
+}
+
+static id
+rw_cs_build_local_items(const char *query)
+{
+	Class arr_cls = objc_getClass("NSMutableArray");
+	Class item_cls = objc_getClass("CSSearchableItem");
+	Class attr_cls = objc_getClass("CSSearchableItemAttributeSet");
+	Class url_cls = objc_getClass("NSURL");
+	const char *cur = k_rw_settings_catalog_blob;
+	struct rw_search_span sp;
+	id items;
+	size_t idx = 0u;
+
+	if (arr_cls == Nil || item_cls == Nil || attr_cls == Nil || url_cls == Nil) {
+		return nil;
 	}
-	dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
-		void *pool = objc_autoreleasePoolPush();
-		Class idx_cls = objc_getClass("PSCoreSpotlightIndexer");
-		id idx = idx_cls != Nil ? ((id (*)(id, SEL))objc_msgSend)((id)idx_cls, sel_registerName("sharedInstance")) : nil;
-		if (idx != nil && rw_responds(idx, sel_registerName("hasfirstPartyIndexItems:"))) {
-			((void (*)(id, SEL, void (^)(BOOL)))objc_msgSend)(idx, sel_registerName("hasfirstPartyIndexItems:"), ^(BOOL has_items) {
-				say("[redwood26-settings] search-index: hasFirstParty=%d\n", has_items ? 1 : 0);
-				if (!has_items) {
-					Class ic = objc_getClass("PSCoreSpotlightIndexer");
-					id inst = ic != Nil ? ((id (*)(id, SEL))objc_msgSend)((id)ic, sel_registerName("sharedInstance")) : nil;
-					Class ucls = objc_getClass("NSURL");
-					if (inst != nil && ucls != Nil && rw_responds(inst, sel_registerName("indexManifestBundlesAtURL:withCompletion:"))) {
-						id url = ((id (*)(id, SEL, id, BOOL))objc_msgSend)(
-						    (id)ucls, sel_registerName("fileURLWithPath:isDirectory:"),
-						    (id)CFSTR("/System/Library/PreferenceBundles"), YES);
-						if (url != nil) {
-							((void (*)(id, SEL, id, id))objc_msgSend)(
-							    inst, sel_registerName("indexManifestBundlesAtURL:withCompletion:"), url, nil);
-						}
-					}
-				}
-			});
+	items = ((id (*)(id, SEL))objc_msgSend)((id)arr_cls, sel_registerName("array"));
+	if (items == nil) {
+		return nil;
+	}
+	while (rw_settings_catalog_next(&cur, &sp)) {
+		char url_buf[160], icon_buf[96], uid_buf[64];
+		int ulen, ilen, dlen;
+		id attr, url, item, title, sub, icon_id, uid;
+
+		idx++;
+		if (!rw_settings_search_match_span(query, &sp)) {
+			continue;
 		}
-		objc_autoreleasePoolPop(pool);
-	});
+		ulen = snprintf(url_buf, sizeof(url_buf), "settings-navigation://com.apple.Settings.%.*s", (int)sp.n[3], sp.p[3]);
+		ilen = snprintf(icon_buf, sizeof(icon_buf), "com.apple.graphic-icon.%.*s", (int)sp.n[4], sp.p[4]);
+		dlen = snprintf(uid_buf, sizeof(uid_buf), "rw.settings.%zu", idx);
+		if (ulen <= 0 || ulen >= (int)sizeof(url_buf) ||
+		    ilen <= 0 || ilen >= (int)sizeof(icon_buf) ||
+		    dlen <= 0 || dlen >= (int)sizeof(uid_buf)) {
+			continue;
+		}
+		attr = ((id (*)(id, SEL))objc_msgSend)((id)attr_cls, sel_registerName("alloc"));
+		attr = ((id (*)(id, SEL, id))objc_msgSend)(attr, sel_registerName("initWithItemContentType:"), (id)CFSTR("public.item"));
+		if (attr == nil) {
+			continue;
+		}
+		title = rw_cfstr_from_utf8_len(sp.p[0], sp.n[0]);
+		sub = rw_cfstr_from_utf8_len(sp.p[1], sp.n[1]);
+		icon_id = rw_cfstr_from_utf8_len(icon_buf, (size_t)ilen);
+		uid = rw_cfstr_from_utf8_len(uid_buf, (size_t)dlen);
+		url = ((id (*)(id, SEL, id))objc_msgSend)((id)url_cls, sel_registerName("URLWithString:"),
+		    rw_cfstr_from_utf8_len(url_buf, (size_t)ulen));
+		if (title != nil) {
+			((void (*)(id, SEL, id))objc_msgSend)(attr, sel_registerName("setTitle:"), title);
+		}
+		if (sub != nil && rw_responds(attr, sel_registerName("setSubtitle:"))) {
+			((void (*)(id, SEL, id))objc_msgSend)(attr, sel_registerName("setSubtitle:"), sub);
+		}
+		if (url != nil) {
+			((void (*)(id, SEL, id))objc_msgSend)(attr, sel_registerName("setURL:"), url);
+		}
+		if (icon_id != nil && rw_responds(attr, sel_registerName("setThumbnailContentType:"))) {
+			((void (*)(id, SEL, id))objc_msgSend)(attr, sel_registerName("setThumbnailContentType:"), icon_id);
+		}
+		if (rw_responds(attr, sel_registerName("setThumbnailBundleID:"))) {
+			((void (*)(id, SEL, id))objc_msgSend)(attr, sel_registerName("setThumbnailBundleID:"), (id)CFSTR("com.apple.Preferences"));
+		}
+		item = ((id (*)(id, SEL))objc_msgSend)((id)item_cls, sel_registerName("alloc"));
+		item = ((id (*)(id, SEL, id, id, id))objc_msgSend)(
+		    item, sel_registerName("initWithUniqueIdentifier:domainIdentifier:attributeSet:"),
+		    uid, (id)CFSTR("com.apple.Settings"), attr);
+		((void (*)(id, SEL))objc_msgSend)(attr, sel_registerName("release"));
+		if (item != nil) {
+			((void (*)(id, SEL, id))objc_msgSend)(items, sel_registerName("addObject:"), item);
+			((void (*)(id, SEL))objc_msgSend)(item, sel_registerName("release"));
+		}
+	}
+	return items;
 }
 
 static BOOL
@@ -2096,18 +2291,18 @@ static id
 rw_cs_init_common(id self, SEL _cmd, id qstr, id ctx, IMP orig_fn)
 {
 	typedef id (*fn_t)(id, SEL, id, id);
+	id inst;
 
 	if (rw_settings_search_should_disable_semantic(g_v29_fix_enabled, rw_mach_service_available(RW_SETTINGS_SKD_SVC))) {
 		if (ctx != nil && rw_responds(ctx, sel_registerName("setDisableSemanticSearch:"))) {
 			((void (*)(id, SEL, BOOL))objc_msgSend)(ctx, sel_registerName("setDisableSemanticSearch:"), YES);
 		}
-		if (__sync_bool_compare_and_swap(&g_log_cs_query, 0, 1)) {
-			say("[redwood26-settings] search-bar: lexical CoreSpotlight forced (skd=0 css=%d)\n",
-			    rw_mach_service_available(RW_SETTINGS_CSS_SVC) ? 1 : 0);
-		}
-		rw_cs_maybe_kick_index();
 	}
-	return orig_fn != NULL ? ((fn_t)orig_fn)(self, _cmd, qstr, ctx) : nil;
+	inst = orig_fn != NULL ? ((fn_t)orig_fn)(self, _cmd, qstr, ctx) : nil;
+	if (inst != nil && qstr != nil) {
+		objc_setAssociatedObject(inst, &k_rw_cs_qstr_key, qstr, OBJC_ASSOCIATION_COPY_NONATOMIC);
+	}
+	return inst;
 }
 
 static id
@@ -2120,6 +2315,63 @@ static id
 rw_cs_init_q(id self, SEL _cmd, id qstr, id ctx)
 {
 	return rw_cs_init_common(self, _cmd, qstr, ctx, __atomic_load_n(&g_orig_cs_init_q, __ATOMIC_ACQUIRE));
+}
+
+static void
+rw_cs_query_start(id self, SEL _cmd)
+{
+	typedef void (*fn_t)(id, SEL);
+	IMP orig_fn = __atomic_load_n(&g_orig_cs_start, __ATOMIC_ACQUIRE);
+	id qstr = g_is_preferences_app ? objc_getAssociatedObject(self, &k_rw_cs_qstr_key) : nil;
+
+	if (qstr != nil && rw_settings_search_should_use_local_catalog(
+	    g_v29_fix_enabled,
+	    rw_mach_service_available(RW_SETTINGS_INDEX_SVC),
+	    rw_mach_service_available(RW_SETTINGS_SKD_SVC))) {
+		id q_ref = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("retain"));
+		id qs_ref = ((id (*)(id, SEL))objc_msgSend)(qstr, sel_registerName("retain"));
+		dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+			void *pool = objc_autoreleasePoolPush();
+			char qbuf[160];
+			BOOL cancelled = rw_responds(q_ref, sel_registerName("isCancelled")) &&
+			    ((BOOL (*)(id, SEL))objc_msgSend)(q_ref, sel_registerName("isCancelled"));
+			if (!cancelled) {
+				qbuf[0] = '\0';
+				(void)rw_nsstring_to_cstr(qs_ref, qbuf, sizeof(qbuf));
+				id items = rw_cs_build_local_items(qbuf);
+				unsigned long cnt = (items != nil && rw_responds(items, sel_registerName("count")))
+				    ? ((unsigned long (*)(id, SEL))objc_msgSend)(items, sel_registerName("count"))
+				    : 0ul;
+				if (__atomic_fetch_add(&g_log_cs_query, 1, __ATOMIC_RELAXED) < 4) {
+					say("[redwood26-settings] search-bar: local catalog '%s' -> %lu items\n", qbuf, cnt);
+				}
+				if (cnt > 0ul) {
+					id fih = rw_responds(q_ref, sel_registerName("foundItemsHandler"))
+					    ? ((id (*)(id, SEL))objc_msgSend)(q_ref, sel_registerName("foundItemsHandler")) : nil;
+					if (fih != nil && rw_responds(q_ref, sel_registerName("handleFoundItems:"))) {
+						((void (*)(id, SEL, id))objc_msgSend)(q_ref, sel_registerName("handleFoundItems:"), items);
+					} else if (rw_responds(q_ref, sel_registerName("foundItemHandler"))) {
+						void (^single_cb)(id) = ((void (^(*)(id, SEL))(id))objc_msgSend)(q_ref, sel_registerName("foundItemHandler"));
+						if (single_cb != NULL) {
+							for (unsigned long k = 0; k < cnt; k++) {
+								single_cb(((id (*)(id, SEL, unsigned long))objc_msgSend)(items, sel_registerName("objectAtIndex:"), k));
+							}
+						}
+					}
+				}
+				if (rw_responds(q_ref, sel_registerName("handleCompletion:"))) {
+					((void (*)(id, SEL, id))objc_msgSend)(q_ref, sel_registerName("handleCompletion:"), nil);
+				}
+			}
+			((void (*)(id, SEL))objc_msgSend)(qs_ref, sel_registerName("release"));
+			((void (*)(id, SEL))objc_msgSend)(q_ref, sel_registerName("release"));
+			objc_autoreleasePoolPop(pool);
+		});
+		return;
+	}
+	if (orig_fn != NULL) {
+		((fn_t)orig_fn)(self, _cmd);
+	}
 }
 
 static void
@@ -2158,12 +2410,14 @@ rw_settings_v29_apply_hooks(void)
 	if (!__atomic_load_n(&g_hooked_cs_query, __ATOMIC_ACQUIRE)) {
 		Class c1 = objc_getClass("CSSearchQueryContext");
 		Class c2 = objc_getClass("CSUserQuery");
-		if ((c1 != Nil || c2 != Nil) && __sync_bool_compare_and_swap(&g_hooked_cs_query, 0, 1)) {
+		Class c3 = objc_getClass("CSSearchQuery");
+		if ((c1 != Nil || c2 != Nil || c3 != Nil) && __sync_bool_compare_and_swap(&g_hooked_cs_query, 0, 1)) {
 			int ok = 0;
 			ok += rw_hook_inst(c1, "disableSemanticSearch", (IMP)rw_cs_disable_semantic, &g_orig_cs_disable_sem);
 			ok += rw_hook_inst(c2, "initWithUserQueryString:userQueryContext:", (IMP)rw_cs_init_uq, &g_orig_cs_init_uq);
 			ok += rw_hook_inst(c2, "initWithUserQueryString:queryContext:", (IMP)rw_cs_init_q, &g_orig_cs_init_q);
-			say("[redwood26-settings] hooked CoreSpotlight lexical search (%d/3)\n", ok);
+			ok += rw_hook_inst(c3, "start", (IMP)rw_cs_query_start, &g_orig_cs_start);
+			say("[redwood26-settings] hooked CoreSpotlight local search (%d/4)\n", ok);
 		}
 	}
 }
@@ -2564,9 +2818,13 @@ def main() -> int:
         "setDisableSemanticSearch:",
         "CSUserQuery",
         "initWithUserQueryString:userQueryContext:",
+        "CSSearchableItem",
+        "CSSearchableItemAttributeSet",
+        "handleFoundItems:",
+        "handleCompletion:",
+        "settings-navigation://com.apple.Settings.%.*s",
         "com.apple.spotlightknowledged",
-        "com.apple.corespotlightservice",
-        "PSCoreSpotlightIndexer",
+        "com.apple.spotlight.IndexAgent",
     ):
         assert tok in strings_out, f"Missing expected token in dylib: {tok}"
 
