@@ -18,6 +18,16 @@
  *        for Adreno/Turnip/Metal shader & SwiftUI depth), and records fatal signals to
  *        /private/var/tmp/crash.log via async-signal-safe formatting.
  *        NEVER touches UserManagement persona attributes or spoofs any persona.
+ *   4. VoiceMemos spatial-capture bypass:
+ *      - "VoiceMemos":
+ *        V53 Gestalt reports SpatialAudioCapture and rc_channelConfiguration defaults to 2, so
+ *        VMAudioService routes recording through CaptureSessionRecorder (AVCaptureSession FOA ->
+ *        cameracaptured), which this port cannot serve and the record button bounces back.
+ *        Swizzles -[VMAudioService _userPreferenceIsSpatialCapture] -> NO and maps
+ *        -[NSUserDefaults rc_channelConfiguration] 2 (Spatial) -> 0 (Mono), so recording takes
+ *        the native VMRecordingEngine (AVAudioEngine) path. HAKIOS_VM_SPATIAL=1 skips the hooks.
+ *        Same 24 MiB pthread stack floor as Role 3, so whichever __interpose wins when both
+ *        libredwood26.dylib and this library are inserted, VoiceMemos never loses its big stacks.
  *
  * Zero private framework hard links (otool -L links only libobjc + libSystem; RunningBoard is
  * resolved dynamically via dlopen(RTLD_LAZY) only when RBPersonaManager is not yet loaded).
@@ -67,9 +77,30 @@ rw_fp_is_ui_service_prog(const char *progname)
 }
 
 static inline bool
+rw_fp_is_voicememos_prog(const char *progname)
+{
+	return progname != NULL && strcmp(progname, "VoiceMemos") == 0;
+}
+
+/* Spatial bypass is on unless HAKIOS_VM_SPATIAL is exactly "1". */
+static inline bool
+rw_fp_vm_bypass_enabled(const char *env_val)
+{
+	return env_val == NULL || strcmp(env_val, "1") != 0;
+}
+
+/* RCVoiceMemosChannelConfiguration: 0 = Mono, 1 = Stereo, 2 = SpatialAudioCapture. */
+static inline long
+rw_fp_vm_map_channel_config(long cfg)
+{
+	return cfg == 2L ? 0L : cfg;
+}
+
+static inline bool
 rw_fp_should_boost_stack(const char *progname, size_t req_stack)
 {
-	return rw_fp_is_ui_service_prog(progname) && req_stack < RW_FP_BIG_STACK_MIN;
+	return (rw_fp_is_ui_service_prog(progname) || rw_fp_is_voicememos_prog(progname)) &&
+	    req_stack < RW_FP_BIG_STACK_MIN;
 }
 
 static inline bool
@@ -284,6 +315,7 @@ rw_fp_lookup_kernel_persona(const char *utf8, uint32_t *out_uid,
 
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <mach-o/dyld.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <pthread.h>
@@ -558,7 +590,7 @@ rw_fp_big_pthread_create(pthread_t *thread, const pthread_attr_t *attr,
 	const char *prog = getprogname();
 	size_t stack = 0u;
 
-	if (!rw_fp_is_ui_service_prog(prog)) {
+	if (!rw_fp_is_ui_service_prog(prog) && !rw_fp_is_voicememos_prog(prog)) {
 		return pthread_create(thread, attr, start, arg);
 	}
 	if (attr != NULL) {
@@ -589,6 +621,125 @@ __attribute__((used)) static struct {
 	{ (const void *)(uintptr_t)&rw_fp_big_pthread_create, (const void *)(uintptr_t)&pthread_create },
 };
 
+/* ---- Role 4: VoiceMemos (spatial-capture bypass -> native VMRecordingEngine) ---- */
+
+typedef BOOL (*rw_fp_vm_bool_fn)(id self, SEL _cmd);
+typedef long (*rw_fp_vm_long_fn)(id self, SEL _cmd);
+
+static rw_fp_vm_long_fn g_orig_vm_channel_cfg;
+static int g_vm_svc_hooked;
+static int g_vm_cfg_hooked;
+
+static BOOL
+rw_fp_hook_vm_spatial_pref(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return NO;
+}
+
+static long
+rw_fp_hook_vm_channel_cfg(id self, SEL _cmd)
+{
+	rw_fp_vm_long_fn orig = __atomic_load_n(&g_orig_vm_channel_cfg, __ATOMIC_ACQUIRE);
+
+	if (orig == NULL) {
+		return 0L;
+	}
+	return rw_fp_vm_map_channel_config(orig(self, _cmd));
+}
+
+static void
+rw_fp_vm_note(const char *what)
+{
+	char line[96];
+	size_t pos = 0u;
+
+	line[0] = '\0';
+	rw_fp_append_cstr(line, sizeof(line), &pos, "[redwood26_fp] VoiceMemos ");
+	rw_fp_append_cstr(line, sizeof(line), &pos, what);
+	rw_fp_append_cstr(line, sizeof(line), &pos, " svc=");
+	rw_fp_append_dec(line, sizeof(line), &pos, __atomic_load_n(&g_vm_svc_hooked, __ATOMIC_ACQUIRE));
+	rw_fp_append_cstr(line, sizeof(line), &pos, " cfg=");
+	rw_fp_append_dec(line, sizeof(line), &pos, __atomic_load_n(&g_vm_cfg_hooked, __ATOMIC_ACQUIRE));
+	rw_fp_append_bytes(line, sizeof(line), &pos, "\n", 1u);
+	{
+		ssize_t ignored = write(STDERR_FILENO, line, pos);
+		(void)ignored;
+	}
+}
+
+/* Idempotent: each hook is installed at most once (CAS on its flag). Returns true when both are in. */
+static bool
+rw_fp_vm_try_install(void)
+{
+	if (__atomic_load_n(&g_vm_svc_hooked, __ATOMIC_ACQUIRE) == 0) {
+		Class svc = objc_getClass("VMAudioService");
+		Method m;
+
+		if (svc == Nil) {
+			svc = objc_getClass("_TtC10VoiceMemos14VMAudioService");
+		}
+		m = (svc != Nil) ? class_getInstanceMethod(svc, sel_registerName("_userPreferenceIsSpatialCapture")) : NULL;
+		if (m != NULL) {
+			int expect = 0;
+
+			if (__atomic_compare_exchange_n(&g_vm_svc_hooked, &expect, 1, false,
+			    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+				(void)method_setImplementation(m, (IMP)rw_fp_hook_vm_spatial_pref);
+			}
+		}
+	}
+	if (__atomic_load_n(&g_vm_cfg_hooked, __ATOMIC_ACQUIRE) == 0) {
+		Class ud = objc_getClass("NSUserDefaults");
+		Method m = (ud != Nil) ? class_getInstanceMethod(ud, sel_registerName("rc_channelConfiguration")) : NULL;
+
+		if (m != NULL) {
+			int expect = 0;
+
+			if (__atomic_compare_exchange_n(&g_vm_cfg_hooked, &expect, 1, false,
+			    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+				IMP prev = method_getImplementation(m);
+
+				__atomic_store_n(&g_orig_vm_channel_cfg, (rw_fp_vm_long_fn)prev, __ATOMIC_RELEASE);
+				(void)method_setImplementation(m, (IMP)rw_fp_hook_vm_channel_cfg);
+			}
+		}
+	}
+	return __atomic_load_n(&g_vm_svc_hooked, __ATOMIC_ACQUIRE) != 0 &&
+	       __atomic_load_n(&g_vm_cfg_hooked, __ATOMIC_ACQUIRE) != 0;
+}
+
+/* Late-loaded image (VoiceMemos.framework not yet mapped at constructor time): retry, then stop. */
+static void
+rw_fp_vm_add_image(const struct mach_header *mh, intptr_t slide)
+{
+	(void)mh;
+	(void)slide;
+	if (__atomic_load_n(&g_vm_svc_hooked, __ATOMIC_ACQUIRE) != 0 &&
+	    __atomic_load_n(&g_vm_cfg_hooked, __ATOMIC_ACQUIRE) != 0) {
+		return;
+	}
+	if (rw_fp_vm_try_install()) {
+		rw_fp_vm_note("spatial-bypass late");
+	}
+}
+
+static void
+rw_fp_install_voicememos_hooks(void)
+{
+	if (!rw_fp_vm_bypass_enabled(getenv("HAKIOS_VM_SPATIAL"))) {
+		rw_fp_vm_note("spatial-bypass skipped (HAKIOS_VM_SPATIAL=1)");
+		return;
+	}
+	if (rw_fp_vm_try_install()) {
+		rw_fp_vm_note("spatial-bypass");
+		return;
+	}
+	rw_fp_vm_note("spatial-bypass pending");
+	_dyld_register_func_for_add_image(rw_fp_vm_add_image);
+}
+
 __attribute__((constructor))
 static void
 rw_fp26_init(void)
@@ -602,6 +753,8 @@ rw_fp26_init(void)
 	} else if (rw_fp_is_ui_service_prog(prog)) {
 		rw_fp_apply_caenv_from_bootargs();
 		rw_fp_install_ui_crash_logger(prog);
+	} else if (rw_fp_is_voicememos_prog(prog)) {
+		rw_fp_install_voicememos_hooks();
 	}
 }
 

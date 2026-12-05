@@ -568,6 +568,8 @@ file "$BIN_OUT/libredwood26_fp.dylib" | grep -q "arm64e (caps: PAC00)"
 strings "$BIN_OUT/libredwood26_fp.dylib" | grep -q "LocalStorageFileProvider"
 strings "$BIN_OUT/libredwood26_fp.dylib" | grep -q "SharingUIService"
 strings "$BIN_OUT/libredwood26_fp.dylib" | grep -q "QuickLookUIExtension"
+strings "$BIN_OUT/libredwood26_fp.dylib" | grep -q "_userPreferenceIsSpatialCapture"
+strings "$BIN_OUT/libredwood26_fp.dylib" | grep -q "rc_channelConfiguration"
 ! strings "$BIN_OUT/libredwood26_fp.dylib" | grep -q "UMUserPersonaAttributes"
 ! strings "$BIN_OUT/libredwood26_fp.dylib" | grep -qi "annibale"
 echo "  [10/13] libredwood26_fp.dylib (arm64e FP+RB+ShareSheet/QuickLook UI guard) OK ($(stat -c%s "$BIN_OUT/libredwood26_fp.dylib") B)"
@@ -849,16 +851,19 @@ from pathlib import Path
 
 ic_p = Path(sys.argv[1])
 ic_txt = ic_p.read_text(encoding="utf-8").strip()
-old_fp_entry_v2 = "/redwood/lib/libredwood26_fp.dylib fileproviderd runningboardd"
-old_fp_entry_v1 = "/redwood/lib/libredwood26_fp.dylib fileproviderd"
-fp_entry = (
+old_fp_entry_v3 = (
     "/redwood/lib/libredwood26_fp.dylib fileproviderd LocalStorageFileProvider "
     "runningboardd SharingUIService SharingViewService QuickLookUIExtension Preview"
 )
+old_fp_entry_v2 = "/redwood/lib/libredwood26_fp.dylib fileproviderd runningboardd"
+old_fp_entry_v1 = "/redwood/lib/libredwood26_fp.dylib fileproviderd"
+fp_entry = old_fp_entry_v3 + " VoiceMemos"
 bb_entry = "/redwood/lib/libredwood26_bb.dylib CommCenter abm-helper"
 amx_entry = "/redwood/lib/libredwood26_audiomxd.dylib audiomxd"
 if fp_entry not in ic_txt:
-    if old_fp_entry_v2 in ic_txt:
+    if old_fp_entry_v3 in ic_txt:
+        ic_txt = ic_txt.replace(old_fp_entry_v3, fp_entry, 1)
+    elif old_fp_entry_v2 in ic_txt:
         ic_txt = ic_txt.replace(old_fp_entry_v2, fp_entry, 1)
     elif old_fp_entry_v1 in ic_txt:
         ic_txt = ic_txt.replace(old_fp_entry_v1, fp_entry, 1)
@@ -1381,16 +1386,15 @@ def main(argv: list[str] | None = None) -> int:
     manifest = {
         "trial": out_dir.name,
         "purpose": (
-            "Ultimate Full-Platform NX789J iOS 26.6.2 image (v23-all): "
-            "v23 5-lane deep standby power & VoLTE clear-voice convergence ("
-            "P0-A BOE NT37801 fb_power=2 0x10/0x11+0x35/0x53+120Hz verify + PCIe 5.0 L1SS dadawifi_aspm=2 at 0 B cmdline growth; "
-            "P0-B dark Prime spill block + Wi-Fi 8-step/160ms fast re-entry + Gov 500ms/Touch 1s/FB 0.5Hz with zero-lag panel wake + Buttons 200ms/10ms confirm; "
-            "USB DWC3 INTID 165 IRQ + battmgr event-driven/dark filter + QMP SS PHY P3 + bMaxPower=250; "
-            "Earpiece dual-slot mirror + element=3 independent receiver volume; "
-            "Modem GSI INTID 464 IRQ + RX_SLOTS=32 + pdp1_gap telemetry + IP0=120/CN0=1 + dark SN0/SH0/MC0 down-vote + "
-            "NAS 0x00A1/0x00E6 MPSS passthrough suppressing DSDS SUB1 RF tune-away + optional 8B NAS 0x004B) + "
-            "v22-all/v21-all baseline (3-surface SwapWait + dadascan_zc=1 + zpool 2.0 + RedwoodMetal_gpu10 + Turnip gpu9 + "
-            "dadagpu_mhz=1100 + sample=0 + audiomxd P0 stub + ST21NFC v18 + Camera M0 384/512M)."
+            "Ultimate Full-Platform NX789J iOS 26.6.2 image (v24-all): "
+            "v24 6-lane convergence (H1 Core 0 PSCI C4 retention + SGI2/CNTV wake + DEN0022D 0x8400000F OSI + "
+            "dual-cluster Last-Man CL5 via core0_idle=0|1|2; H6 GT9916 ldob14 dark sleep + parallel pre-wake; "
+            "H7 UFS RCG 403<->100 MHz + CX/MX 256->64 + Auto-Hibern8; battmgr op=0x101 filter + DWC3 XFERNOTREADY fix; "
+            "GSI INTID 464 3-state IRQ + IEOB-only + modt=0 + 10s self-heal; on-demand sharingd + 6 Jetsam raises + "
+            "inject_fp26 4-role (FP/RB/ShareSheet-QuickLook-Preview/VoiceMemos spatial bypass); "
+            "RedwoodMetal_gpu11 + Turnip gpu10) on top of v23-all "
+            "(fb_power=2, dadawifi_aspm=2, dark Prime spill block, USB/GSI IRQs, NAS 0x00A1/0x00E6 passthrough, "
+            "3-surface SwapWait + dadascan_zc=1 + zpool 2.0 + dadagpu_mhz=1100 + sample=0)."
         ),
         "ab_added_boot_args": list(args.add_boot_arg),
         "ab_dropped_boot_args": list(args.drop_boot_arg),

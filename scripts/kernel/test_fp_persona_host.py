@@ -73,8 +73,18 @@ def gate1_static_and_lf() -> str:
         "objc_retainAutorelease",
         "method_setImplementation",
         "sizeof(struct statfs) == 2168u",
+        "rw_fp_is_voicememos_prog",
+        "rw_fp_vm_bypass_enabled",
+        "rw_fp_vm_map_channel_config",
+        '"_userPreferenceIsSpatialCapture"',
+        '"rc_channelConfiguration"',
+        'getenv("HAKIOS_VM_SPATIAL")',
+        "_dyld_register_func_for_add_image(rw_fp_vm_add_image)",
     ):
         assert tok in fp_txt, f"Missing token {tok!r} in {INJECT_FP_C}"
+    # Role 4 must never touch voicememod or cameracaptured, and never link VoiceMemos.framework
+    for bad in ("voicememod", "cameracaptured\")", "VoiceMemos.framework/"):
+        assert bad not in fp_txt, f"Role 4 must not reference {bad!r}"
     # Verify PrivateFrameworks only appears inside dynamic dlopen() fallback (never a hard link / #import)
     for ln in fp_txt.splitlines():
         if "PrivateFrameworks" in ln:
@@ -117,6 +127,8 @@ def gate1_static_and_lf() -> str:
         "/redwood/lib/libredwood26_fp.dylib",
         "/redwood/lib/libredwood26_fp.dylib fileproviderd LocalStorageFileProvider ",
         "runningboardd SharingUIService SharingViewService QuickLookUIExtension Preview",
+        'fp_entry = old_fp_entry_v3 + " VoiceMemos"',
+        "_userPreferenceIsSpatialCapture",
         "patch_sharingd_plist",
         "com.apple.sharingd.plist",
         "/usr/libexec/usermanagerd --init",
@@ -263,6 +275,31 @@ int main(void)
 	assert(rw_fp_should_boost_stack("runningboardd", 0u) == false);
 	assert(rw_fp_should_boost_stack("SpringBoard", 0u) == false);
 	assert(rw_fp_should_boost_stack(NULL, 0u) == false);
+
+	/* 1b'. Role 4 VoiceMemos gating, HAKIOS_VM_SPATIAL kill switch & channel-config mapping */
+	assert(rw_fp_is_voicememos_prog("VoiceMemos") == true);
+	assert(rw_fp_is_voicememos_prog("voicememod") == false);
+	assert(rw_fp_is_voicememos_prog("VoiceMemos2") == false);
+	assert(rw_fp_is_voicememos_prog("VoiceMemo") == false);
+	assert(rw_fp_is_voicememos_prog("cameracaptured") == false);
+	assert(rw_fp_is_voicememos_prog(NULL) == false);
+	assert(rw_fp_is_voicememos_prog("") == false);
+	assert(rw_fp_is_ui_service_prog("VoiceMemos") == false);
+	assert(rw_fp_is_target_prog("VoiceMemos") == false);
+	assert(rw_fp_is_rb_prog("VoiceMemos") == false);
+	assert(rw_fp_should_boost_stack("VoiceMemos", 512u * 1024u) == true);
+	assert(rw_fp_should_boost_stack("VoiceMemos", RW_FP_BIG_STACK_MIN) == false);
+	assert(rw_fp_should_boost_stack("voicememod", 0u) == false);
+	assert(rw_fp_vm_bypass_enabled(NULL) == true);
+	assert(rw_fp_vm_bypass_enabled("") == true);
+	assert(rw_fp_vm_bypass_enabled("0") == true);
+	assert(rw_fp_vm_bypass_enabled("11") == true);
+	assert(rw_fp_vm_bypass_enabled("1") == false);
+	assert(rw_fp_vm_map_channel_config(2L) == 0L);
+	assert(rw_fp_vm_map_channel_config(0L) == 0L);
+	assert(rw_fp_vm_map_channel_config(1L) == 1L);
+	assert(rw_fp_vm_map_channel_config(3L) == 3L);
+	assert(rw_fp_vm_map_channel_config(-1L) == -1L);
 
 	/* 1c. kern.bootargs caenv=NAME=VALUE parser edge-case matrix */
 	struct mock_env_rec rec;
@@ -654,14 +691,17 @@ def gate5_packager_rc_inject_contract() -> None:
     print("[5/5] Testing etc/inject.conf & etc/rc transformation idempotency & constraints...")
     old_entry_v1 = "/redwood/lib/libredwood26_fp.dylib fileproviderd"
     old_entry_v2 = "/redwood/lib/libredwood26_fp.dylib fileproviderd runningboardd"
-    entry = (
+    old_entry_v3 = (
         "/redwood/lib/libredwood26_fp.dylib fileproviderd LocalStorageFileProvider "
         "runningboardd SharingUIService SharingViewService QuickLookUIExtension Preview"
     )
+    entry = old_entry_v3 + " VoiceMemos"
 
     def apply_fp(ic: str) -> str:
         if entry not in ic:
-            if old_entry_v2 in ic:
+            if old_entry_v3 in ic:
+                ic = ic.replace(old_entry_v3, entry, 1)
+            elif old_entry_v2 in ic:
                 ic = ic.replace(old_entry_v2, entry, 1)
             elif old_entry_v1 in ic:
                 ic = ic.replace(old_entry_v1, entry, 1)
@@ -693,10 +733,19 @@ def gate5_packager_rc_inject_contract() -> None:
     assert upgraded_v2.count("/redwood/lib/libredwood26_fp.dylib") == 1
     assert upgraded_v2.count("runningboardd") == 1
 
-    # Verify realistic v23-all 1824 B inject.conf upgraded from v2 -> v3 (+90 B = 1914 B < 2000 B)
+    # Case D: upgrade from v3 (v24 3-role) entry to v4 (+ VoiceMemos) without duplicating
+    upgraded_v3 = "/redwood/lib/libredwood26.dylib VoiceMemos SpringBoard ; " + old_entry_v3 + " ; /redwood/lib/libredwood26_bb.dylib CommCenter abm-helper"
+    for _ in range(2):
+        upgraded_v3 = apply_fp(upgraded_v3)
+    assert upgraded_v3.count(entry) == 1
+    assert upgraded_v3.count("/redwood/lib/libredwood26_fp.dylib") == 1
+    assert upgraded_v3.count(" Preview VoiceMemos") == 1
+    assert upgraded_v3.endswith("/redwood/lib/libredwood26_bb.dylib CommCenter abm-helper")
+
+    # Realistic v23-all 1824 B inject.conf: v2 -> v4 (+101 B = 1925 B < 2000 B)
     delta = len(entry) - len(old_entry_v2)
-    assert delta == 90
-    assert 1824 + delta == 1914 < 2000
+    assert delta == 101
+    assert 1824 + delta == 1925 < 2000
 
     sample_rc = (
         "# rc\n"
@@ -712,7 +761,7 @@ def gate5_packager_rc_inject_contract() -> None:
             sample_rc = sample_rc.replace(hot_line + "\n", hot_line + "\n" + um_line + "\n", 1)
     assert sample_rc.count(um_line) == 1
     assert 0 <= sample_rc.find(hot_line) < sample_rc.find(um_line) < sample_rc.find(exec_line)
-    print("  PASS: etc/inject.conf (1914 B < 2000 B, G09 3-role FP+RB+ShareSheet/QuickLook/Preview) & etc/rc ordering + idempotency verified")
+    print("  PASS: etc/inject.conf (1925 B < 2000 B, G09 4-role FP+RB+ShareSheet/QuickLook/Preview+VoiceMemos) & etc/rc ordering + idempotency verified")
 
 
 def main() -> int:
