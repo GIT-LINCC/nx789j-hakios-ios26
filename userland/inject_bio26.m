@@ -12,6 +12,7 @@
  *     optical circle dwell confirmation.
  */
 #import <Foundation/Foundation.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <objc/message.h>
@@ -360,5 +361,15 @@ redwood_bio26_init(void)
 		return;
 	}
 	rw_bio_try_install_hooks();
+	if (!__atomic_load_n(&g_bio_hooked, __ATOMIC_ACQUIRE)) {
+		/*
+		 * On iOS 26 dyld4, lazy dlopen() of a dyld_shared_cache framework runs add_image
+		 * callbacks before libobjc registers its classes ("move loaded to delayed").
+		 * Pre-opening LocalAuthentication (already resident in dyld_shared_cache) ensures
+		 * LAContext is registered and hooked before main() in all 8 whitelisted processes.
+		 */
+		(void)dlopen("/System/Library/Frameworks/LocalAuthentication.framework/LocalAuthentication", RTLD_LAZY);
+		rw_bio_try_install_hooks();
+	}
 	_dyld_register_func_for_add_image(rw_bio_image_added);
 }

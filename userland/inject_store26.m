@@ -1073,6 +1073,18 @@ install_akd_kc_hooks(void)
  * dyld image callback & constructor
  * ============================================================================ */
 
+static pthread_mutex_t g_store_hook_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void
+rw_install_all_objc_hooks(void)
+{
+	pthread_mutex_lock(&g_store_hook_lock);
+	try_hook_pat();
+	install_mescal_hooks();
+	install_store_hooks();
+	pthread_mutex_unlock(&g_store_hook_lock);
+}
+
 static void
 rw_image_added(const struct mach_header *hdr, intptr_t slide)
 {
@@ -1098,13 +1110,15 @@ rw_image_added(const struct mach_header *hdr, intptr_t slide)
 	}
 	const char *base = strrchr(name, '/');
 	base = base != NULL ? base + 1 : name;
-	if (strcmp(base, "NetworkServiceProxy") == 0) {
-		try_hook_pat();
-	} else if (strcmp(base, "AppleMediaServices") == 0 ||
-	           strcmp(base, "AccountsDaemon") == 0 ||
-	           strcmp(base, "iTunesStore") == 0) {
-		install_mescal_hooks();
-		install_store_hooks();
+	if (strcmp(base, "NetworkServiceProxy") == 0 ||
+	    strcmp(base, "AppleMediaServices") == 0 ||
+	    strcmp(base, "AccountsDaemon") == 0 ||
+	    strcmp(base, "iTunesStore") == 0) {
+		rw_install_all_objc_hooks();
+		/* Retry once asynchronously in case dyld4 delayed-dlopen mapped ObjC classes after add_image */
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+			rw_install_all_objc_hooks();
+		});
 	}
 }
 
@@ -1148,10 +1162,8 @@ redwood_store26_init(void)
 	rw_log("redwood_store[%s]: loaded (store=%d appstore=%d akd=%d)\n",
 	    g_proc, g_is_store_proc ? 1 : 0, g_is_appstore ? 1 : 0, g_is_akd ? 1 : 0);
 
-	install_mescal_hooks();
-	try_hook_pat();
+	rw_install_all_objc_hooks();
 	try_hook_metal_vfx();
-	install_store_hooks();
 	install_akd_kc_hooks();
 	_dyld_register_func_for_add_image(rw_image_added);
 }

@@ -68,6 +68,7 @@ def gate1_static_and_lf() -> None:
     assert "evaluatePolicy:options:error:" in biotxt
     assert "canEvaluateCorePolicy:error:" in biotxt
     assert "appstored" in biotxt and "amsaccountsd" in biotxt and "storekitd" in biotxt
+    assert "LocalAuthentication.framework/LocalAuthentication" in biotxt
     print("  PASS: static & LF hygiene verified")
 
 
