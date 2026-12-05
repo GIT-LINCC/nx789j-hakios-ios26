@@ -74,7 +74,10 @@ SETTINGS_FIX_T113_C = r'''/*
 #define RW_SETTINGS_FALLBACK_DIR   "/private/var/mobile/Library/Caches/com.apple.Preferences"
 #define RW_SETTINGS_ST_SERVICE     "com.apple.ScreenTimeAgent.persistence"
 #define RW_SETTINGS_SA_SERVICE     "com.apple.spaceattributiond"
+#define RW_SETTINGS_HM_SERVICE     "com.apple.HearingModeService"
 #define RW_SETTINGS_DEFAULT_NAME   "iPhone"
+#define RW_SETTINGS_HM_BURST_MAX   3u
+#define RW_SETTINGS_HM_COOLDOWN_NS (30ULL * 1000000000ULL)
 
 #define RW_SIZER_MAX_APPS          120
 #define RW_SIZER_MAX_DEPTH         4
@@ -294,6 +297,56 @@ rw_settings_is_valid_bundle_key_cstr(const char *bid)
 	return strchr(bid, ',') == NULL;
 }
 
+typedef struct {
+	uint64_t window_start_ns;
+	uint32_t rapid_count;
+	uint32_t suppressed_count;
+} rw_settings_hm_retry_t;
+
+static inline bool
+rw_settings_hm_guard_enabled(const char *env_val)
+{
+	if (env_val == NULL || env_val[0] == '\0') {
+		return true;
+	}
+	if (strcmp(env_val, "0") == 0 ||
+	    strcmp(env_val, "off") == 0 || strcmp(env_val, "OFF") == 0 ||
+	    strcmp(env_val, "false") == 0 || strcmp(env_val, "FALSE") == 0) {
+		return false;
+	}
+	return true;
+}
+
+static inline bool
+rw_settings_hm_setup_allow(bool guard_enabled, bool service_available, uint64_t now_ns, rw_settings_hm_retry_t *st)
+{
+	if (!guard_enabled) {
+		return true;
+	}
+	if (!service_available) {
+		if (st != NULL) {
+			st->suppressed_count++;
+		}
+		return false;
+	}
+	if (st == NULL) {
+		return true;
+	}
+	if (st->rapid_count == 0u ||
+	    now_ns < st->window_start_ns ||
+	    (now_ns - st->window_start_ns) >= RW_SETTINGS_HM_COOLDOWN_NS) {
+		st->window_start_ns = now_ns;
+		st->rapid_count = 1u;
+		return true;
+	}
+	if (st->rapid_count < RW_SETTINGS_HM_BURST_MAX) {
+		st->rapid_count++;
+		return true;
+	}
+	st->suppressed_count++;
+	return false;
+}
+
 #ifndef RW_SETTINGS_HOST_TEST
 
 #include <Block.h>
@@ -313,6 +366,7 @@ rw_settings_is_valid_bundle_key_cstr(const char *bid)
 #include <stdlib.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 extern void *objc_autoreleasePoolPush(void);
@@ -331,6 +385,14 @@ static volatile int g_hooked_sa_vol;
 static volatile int g_hooked_sa_sizer;
 static volatile int g_hooked_st_disk;
 static volatile int g_hooked_about;
+static volatile int g_hooked_hm_client;
+static volatile int g_hooked_pahms;
+static volatile int g_hm_svc_cache;
+static volatile int g_log_hm_client;
+static volatile int g_log_pahms;
+static bool g_hm_guard_enabled = true;
+static pthread_mutex_t g_hm_retry_lock = PTHREAD_MUTEX_INITIALIZER;
+static rw_settings_hm_retry_t g_hm_retry_state;
 static volatile int g_dyld_async_pending;
 
 static volatile int g_log_nsurl_cnt;
@@ -358,6 +420,8 @@ static IMP g_orig_st_storage_space;
 static IMP g_orig_about_dev_name;
 static IMP g_orig_about_set_dev_name;
 static IMP g_orig_about_set_val;
+static IMP g_orig_hm_ensure_xpc;
+static IMP g_orig_pahms_setup;
 
 static void say(const char *format, ...) __attribute__((format(printf, 1, 2)));
 
@@ -397,7 +461,7 @@ rw_hook_inst(Class cls, const char *sel_name, IMP repl, IMP *orig)
 	cur = method_getImplementation(m);
 	if (cur != repl) {
 		if (orig != NULL && *orig == NULL) {
-			*orig = cur;
+			__atomic_store_n(orig, cur, __ATOMIC_RELEASE);
 		}
 		method_setImplementation(m, repl);
 	}
@@ -416,7 +480,7 @@ rw_hook_cls(Class cls, const char *sel_name, IMP repl, IMP *orig)
 	cur = method_getImplementation(m);
 	if (cur != repl) {
 		if (orig != NULL && *orig == NULL) {
-			*orig = cur;
+			__atomic_store_n(orig, cur, __ATOMIC_RELEASE);
 		}
 		method_setImplementation(m, repl);
 	}
@@ -1308,6 +1372,93 @@ rw_about_set_value_for_key(id self, SEL _cmd, id value, id key)
 	((fn_t)g_orig_about_set_val)(self, _cmd, value, key);
 }
 
+/* ---- 8. Double-belt HearingModeService anti-storm guard (v27 P0) ---- */
+
+static void rw_settings_hm_apply_hooks(void);
+
+static bool
+rw_settings_hm_service_available_cached(void)
+{
+	int cached = __atomic_load_n(&g_hm_svc_cache, __ATOMIC_ACQUIRE);
+	bool ok;
+
+	if (cached != 0) {
+		return cached > 0;
+	}
+	ok = rw_mach_service_available(RW_SETTINGS_HM_SERVICE);
+	__atomic_store_n(&g_hm_svc_cache, ok ? 1 : -1, __ATOMIC_RELEASE);
+	return ok;
+}
+
+static id
+rw_settings_hm_ensure_xpc(id self, SEL _cmd)
+{
+	typedef id (*fn_t)(id, SEL);
+	IMP orig_fn;
+
+	if (g_hm_guard_enabled && !rw_settings_hm_service_available_cached()) {
+		if (__sync_bool_compare_and_swap(&g_log_hm_client, 0, 1)) {
+			say("[redwood26-settings] hearing-mode: short-circuit HMServiceClient _ensureXPCStarted (%s absent)\n",
+			    RW_SETTINGS_HM_SERVICE);
+		}
+		return rw_make_xpc_invalid_error();
+	}
+	orig_fn = __atomic_load_n(&g_orig_hm_ensure_xpc, __ATOMIC_ACQUIRE);
+	return orig_fn != NULL ? ((fn_t)orig_fn)(self, _cmd) : nil;
+}
+
+static void
+rw_settings_pahms_setup(id self, SEL _cmd)
+{
+	typedef void (*fn_t)(id, SEL);
+	IMP orig_fn;
+	bool svc_up;
+	bool allow;
+	uint64_t now_ns;
+
+	rw_settings_hm_apply_hooks();
+	svc_up = rw_settings_hm_service_available_cached();
+	now_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+	pthread_mutex_lock(&g_hm_retry_lock);
+	allow = rw_settings_hm_setup_allow(g_hm_guard_enabled, svc_up, now_ns, &g_hm_retry_state);
+	pthread_mutex_unlock(&g_hm_retry_lock);
+	if (!allow) {
+		if (__sync_bool_compare_and_swap(&g_log_pahms, 0, 1)) {
+			say("[redwood26-settings] hearing-mode: suppressed PAHMSManager setupHearingModeService loop (svc_up=%d)\n",
+			    svc_up ? 1 : 0);
+		}
+		return;
+	}
+	orig_fn = __atomic_load_n(&g_orig_pahms_setup, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		((fn_t)orig_fn)(self, _cmd);
+	}
+}
+
+static void
+rw_settings_hm_apply_hooks(void)
+{
+	if (!g_hm_guard_enabled) {
+		return;
+	}
+	if (!__atomic_load_n(&g_hooked_hm_client, __ATOMIC_ACQUIRE)) {
+		Class c = objc_getClass("HMServiceClient");
+		if (c != Nil && __sync_bool_compare_and_swap(&g_hooked_hm_client, 0, 1)) {
+			int ok = rw_hook_inst(c, "_ensureXPCStarted",
+			    (IMP)rw_settings_hm_ensure_xpc, &g_orig_hm_ensure_xpc);
+			say("[redwood26-settings] hooked HMServiceClient _ensureXPCStarted (%d)\n", ok);
+		}
+	}
+	if (!__atomic_load_n(&g_hooked_pahms, __ATOMIC_ACQUIRE)) {
+		Class c = objc_getClass("PAHMSManager");
+		if (c != Nil && __sync_bool_compare_and_swap(&g_hooked_pahms, 0, 1)) {
+			int ok = rw_hook_inst(c, "setupHearingModeService",
+			    (IMP)rw_settings_pahms_setup, &g_orig_pahms_setup);
+			say("[redwood26-settings] hooked PAHMSManager setupHearingModeService (%d)\n", ok);
+		}
+	}
+}
+
 /* ---- Lazy framework hook installation (safe across NSBundle load + dyld add_image) ---- */
 
 static void
@@ -1453,6 +1604,7 @@ rw_settings_install_hooks(void)
 	}
 
 	pthread_mutex_unlock(&g_hook_lock);
+	rw_settings_hm_apply_hooks();
 }
 
 static BOOL
@@ -1485,6 +1637,11 @@ rw_on_dyld_image_added(const struct mach_header *mh, intptr_t vmaddr_slide)
 	if (!__atomic_load_n(&g_active, __ATOMIC_ACQUIRE)) {
 		return;
 	}
+	/* Synchronous lock-free check so dlopen() of PersonalAudio/HearingModeService is hooked before first call. */
+	if (!__atomic_load_n(&g_hooked_hm_client, __ATOMIC_ACQUIRE) ||
+	    !__atomic_load_n(&g_hooked_pahms, __ATOMIC_ACQUIRE)) {
+		rw_settings_hm_apply_hooks();
+	}
 	if (g_hooked_carkit_mgr && g_hooked_carkit_cli && g_hooked_coredata && g_hooked_cbxpc &&
 	    g_hooked_sa_support && g_hooked_sa_vol && g_hooked_sa_sizer && g_hooked_st_disk && g_hooked_about) {
 		return;
@@ -1508,8 +1665,10 @@ redwood26_settings_init(void)
 		return;
 	}
 	__atomic_store_n(&g_active, 1, __ATOMIC_RELEASE);
+	g_hm_guard_enabled = rw_settings_hm_guard_enabled(getenv("RW_HEARING_MODE_GUARD"));
 	rw_ensure_fallback_dir();
-	say("[redwood26-settings] t114-v2 companion loaded in Preferences (Step 31 + Step 31B)\n");
+	say("[redwood26-settings] t114-v2 companion loaded in Preferences (Step 31 + Step 31B + v27 HearingMode guard=%d)\n",
+	    g_hm_guard_enabled ? 1 : 0);
 	rw_ensure_system_device_name();
 
 	bcls = objc_getClass("NSBundle");
@@ -1625,6 +1784,12 @@ def main() -> int:
         "SCDynamicStoreSetValue",
         "bootstrap_look_up",
         "/usr/sbin/bluetoothd",
+        "HMServiceClient",
+        "_ensureXPCStarted",
+        "PAHMSManager",
+        "setupHearingModeService",
+        "com.apple.HearingModeService",
+        "RW_HEARING_MODE_GUARD",
     ):
         assert tok in strings_out, f"Missing expected token in dylib: {tok}"
 

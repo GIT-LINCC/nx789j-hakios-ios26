@@ -134,19 +134,92 @@ rw_sb_slider_poll_us(uint64_t ev)
 }
 /* ---- End pure v26 SpringBoard slider dark-poll cadence helper ---- */
 
+/* ---- Pure v27 HearingModeService anti-storm guard helpers (host-testable) ---- */
+#define RW_HM_SERVICE_NAME          "com.apple.HearingModeService"
+#define RW_HM_RETRY_BURST_MAX       3u
+#define RW_HM_RETRY_COOLDOWN_NS     (30ULL * 1000000000ULL) /* 30 s cooldown after burst cap */
+
+typedef struct {
+	uint64_t window_start_ns;
+	uint32_t rapid_count;
+	uint32_t suppressed_count;
+} rw_hm_retry_state_t;
+
+static inline bool
+rw_hm_guard_env_enabled(const char *env_val)
+{
+	if (env_val == NULL || env_val[0] == '\0') {
+		return true;
+	}
+	if (strcmp(env_val, "0") == 0 ||
+	    strcmp(env_val, "off") == 0 || strcmp(env_val, "OFF") == 0 ||
+	    strcmp(env_val, "false") == 0 || strcmp(env_val, "FALSE") == 0) {
+		return false;
+	}
+	return true;
+}
+
+static inline bool
+rw_hm_should_short_circuit(bool guard_enabled, bool service_available)
+{
+	return guard_enabled && !service_available;
+}
+
+/*
+ * Anti-storm guard for -[PAHMSManager setupHearingModeService] (23G90 PersonalAudio 0x268c19e18):
+ *   - When com.apple.HearingModeService (owned by pruned com.apple.cloudpaird/audioaccessoryd)
+ *     is absent, return false immediately (0 alloc, 0 dlopen, 0 XPC, 0 CPU, 0 dark wakeups).
+ *   - When the service IS present, still bound rapid invalidationHandler/interruptionHandler
+ *     re-entry to RW_HM_RETRY_BURST_MAX attempts per 30 s window so a crashing daemon can
+ *     never trigger an unbounded tight retry loop or memory leak.
+ */
+static inline bool
+rw_hm_setup_allow(bool guard_enabled, bool service_available, uint64_t now_ns, rw_hm_retry_state_t *st)
+{
+	if (!guard_enabled) {
+		return true;
+	}
+	if (!service_available) {
+		if (st != NULL) {
+			st->suppressed_count++;
+		}
+		return false;
+	}
+	if (st == NULL) {
+		return true;
+	}
+	if (st->rapid_count == 0u ||
+	    now_ns < st->window_start_ns ||
+	    (now_ns - st->window_start_ns) >= RW_HM_RETRY_COOLDOWN_NS) {
+		st->window_start_ns = now_ns;
+		st->rapid_count = 1u;
+		return true;
+	}
+	if (st->rapid_count < RW_HM_RETRY_BURST_MAX) {
+		st->rapid_count++;
+		return true;
+	}
+	st->suppressed_count++;
+	return false;
+}
+/* ---- End pure v27 HearingModeService anti-storm guard helpers ---- */
+
 #ifndef RW_T112_HOST_TEST
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
+#include <mach/mach.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <sys/sysctl.h>
+#include <time.h>
 #include <unistd.h>
 
 extern void *objc_autoreleasePoolPush(void);
@@ -190,7 +263,7 @@ rw_hook_class_method_inst(Class cls, const char *sel_name, IMP repl, IMP *orig)
 	cur = method_getImplementation(m);
 	if (cur != repl) {
 		if (orig != NULL && *orig == NULL) {
-			*orig = cur;
+			__atomic_store_n(orig, cur, __ATOMIC_RELEASE);
 		}
 		method_setImplementation(m, repl);
 	}
@@ -818,6 +891,161 @@ rw_sb_display_corner_fixes(const char *name)
 	_dyld_register_func_for_add_image(rw_sb_corner_image_added);
 }
 
+/* ---- v27 P0: Double-belt HearingModeService anti-storm guard (PAHMSManager + HMServiceClient) ---- */
+typedef kern_return_t (*rw_hm_bootstrap_lookup_fn)(mach_port_t, const char *, mach_port_t *);
+
+static bool g_rw_hm_guard_enabled = true;
+static volatile int g_rw_hm_svc_cache;     /* 0=unprobed, 1=available, -1=absent */
+static volatile int g_rw_hm_hooked_client;
+static volatile int g_rw_hm_hooked_pahms;
+static volatile int g_rw_hm_logged_client;
+static volatile int g_rw_hm_logged_pahms;
+static pthread_mutex_t g_rw_hm_retry_lock = PTHREAD_MUTEX_INITIALIZER;
+static rw_hm_retry_state_t g_rw_hm_retry_state;
+
+static id (*orig_rw_hm_ensure_xpc)(id, SEL);
+static void (*orig_rw_pahms_setup)(id, SEL);
+
+static void rw_sb_hearing_mode_apply_hooks(void);
+
+static bool
+rw_hm_service_available_cached(void)
+{
+	int cached = __atomic_load_n(&g_rw_hm_svc_cache, __ATOMIC_ACQUIRE);
+	rw_hm_bootstrap_lookup_fn fn_lookup;
+	mach_port_t bp = MACH_PORT_NULL;
+	mach_port_t sp = MACH_PORT_NULL;
+	kern_return_t kr;
+	bool ok = false;
+
+	if (cached != 0) {
+		return cached > 0;
+	}
+	fn_lookup = (rw_hm_bootstrap_lookup_fn)dlsym(RTLD_DEFAULT, "bootstrap_look_up");
+	if (fn_lookup != NULL &&
+	    task_get_special_port(mach_task_self(), TASK_BOOTSTRAP_PORT, &bp) == KERN_SUCCESS &&
+	    bp != MACH_PORT_NULL) {
+		kr = fn_lookup(bp, RW_HM_SERVICE_NAME, &sp);
+		if (kr == KERN_SUCCESS && sp != MACH_PORT_NULL) {
+			ok = true;
+			(void)mach_port_deallocate(mach_task_self(), sp);
+		}
+		(void)mach_port_deallocate(mach_task_self(), bp);
+	}
+	__atomic_store_n(&g_rw_hm_svc_cache, ok ? 1 : -1, __ATOMIC_RELEASE);
+	return ok;
+}
+
+static id
+rw_hm_make_xpc_invalid_error(void)
+{
+	Class err_cls = objc_getClass("NSError");
+
+	if (err_cls == Nil) {
+		return nil;
+	}
+	return ((id (*)(id, SEL, id, long, id))objc_msgSend)(
+	    (id)err_cls,
+	    sel_registerName("errorWithDomain:code:userInfo:"),
+	    (id)CFSTR("NSCocoaErrorDomain"),
+	    4099L,
+	    nil);
+}
+
+static id
+rw_hm_client_ensure_xpc(id self, SEL _cmd)
+{
+	id (*orig_fn)(id, SEL);
+
+	if (rw_hm_should_short_circuit(g_rw_hm_guard_enabled, rw_hm_service_available_cached())) {
+		if (__sync_bool_compare_and_swap(&g_rw_hm_logged_client, 0, 1)) {
+			say("[redwood26] hearing-mode: short-circuit HMServiceClient _ensureXPCStarted (%s absent)\n",
+			    RW_HM_SERVICE_NAME);
+		}
+		return rw_hm_make_xpc_invalid_error();
+	}
+	orig_fn = __atomic_load_n(&orig_rw_hm_ensure_xpc, __ATOMIC_ACQUIRE);
+	return orig_fn != NULL ? orig_fn(self, _cmd) : nil;
+}
+
+static void
+rw_pahms_setup_service(id self, SEL _cmd)
+{
+	void (*orig_fn)(id, SEL);
+	bool svc_up;
+	bool allow;
+	uint64_t now_ns;
+
+	rw_sb_hearing_mode_apply_hooks();
+	svc_up = rw_hm_service_available_cached();
+	now_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+	pthread_mutex_lock(&g_rw_hm_retry_lock);
+	allow = rw_hm_setup_allow(g_rw_hm_guard_enabled, svc_up, now_ns, &g_rw_hm_retry_state);
+	pthread_mutex_unlock(&g_rw_hm_retry_lock);
+	if (!allow) {
+		if (__sync_bool_compare_and_swap(&g_rw_hm_logged_pahms, 0, 1)) {
+			say("[redwood26] hearing-mode: suppressed PAHMSManager setupHearingModeService loop (svc_up=%d)\n",
+			    svc_up ? 1 : 0);
+		}
+		return;
+	}
+	orig_fn = __atomic_load_n(&orig_rw_pahms_setup, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd);
+	}
+}
+
+static void
+rw_sb_hearing_mode_apply_hooks(void)
+{
+	if (!g_rw_hm_guard_enabled) {
+		return;
+	}
+	if (!__atomic_load_n(&g_rw_hm_hooked_client, __ATOMIC_ACQUIRE)) {
+		Class c = objc_getClass("HMServiceClient");
+		if (c != Nil && __sync_bool_compare_and_swap(&g_rw_hm_hooked_client, 0, 1)) {
+			int ok = rw_hook_class_method_inst(c, "_ensureXPCStarted",
+			    (IMP)rw_hm_client_ensure_xpc, (IMP *)&orig_rw_hm_ensure_xpc);
+			say("[redwood26] hook HMServiceClient _ensureXPCStarted -> %d\n", ok);
+		}
+	}
+	if (!__atomic_load_n(&g_rw_hm_hooked_pahms, __ATOMIC_ACQUIRE)) {
+		Class c = objc_getClass("PAHMSManager");
+		if (c != Nil && __sync_bool_compare_and_swap(&g_rw_hm_hooked_pahms, 0, 1)) {
+			int ok = rw_hook_class_method_inst(c, "setupHearingModeService",
+			    (IMP)rw_pahms_setup_service, (IMP *)&orig_rw_pahms_setup);
+			say("[redwood26] hook PAHMSManager setupHearingModeService -> %d\n", ok);
+		}
+	}
+}
+
+static void
+rw_sb_hearing_mode_image_added(const struct mach_header *mh, intptr_t slide)
+{
+	(void)mh;
+	(void)slide;
+	if (__atomic_load_n(&g_rw_hm_hooked_client, __ATOMIC_ACQUIRE) &&
+	    __atomic_load_n(&g_rw_hm_hooked_pahms, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+	rw_sb_hearing_mode_apply_hooks();
+}
+
+static void
+rw_sb_hearing_mode_fixes(const char *name)
+{
+	if (name == NULL || strcmp(name, "SpringBoard") != 0) {
+		return;
+	}
+	g_rw_hm_guard_enabled = rw_hm_guard_env_enabled(getenv("RW_HEARING_MODE_GUARD"));
+	if (!g_rw_hm_guard_enabled) {
+		say("[redwood26] hearing-mode: guard disabled via RW_HEARING_MODE_GUARD\n");
+		return;
+	}
+	rw_sb_hearing_mode_apply_hooks();
+	_dyld_register_func_for_add_image(rw_sb_hearing_mode_image_added);
+}
+
 __attribute__((constructor))
 static void
 redwood26_t112_init(void)
@@ -825,10 +1053,11 @@ redwood26_t112_init(void)
 	const char *name = getprogname();
 
 	if (name != NULL && strcmp(name, "SpringBoard") == 0) {
-		say("[redwood26] t112 companion loaded in SpringBoard (Step 27A slider UI + Step 29C-v5 fast shutdown + B1-v2 full-screen 6pt corners)\n");
+		say("[redwood26] t112 companion loaded in SpringBoard (Step 27A slider UI + Step 29C-v5 fast shutdown + B1-v2 full-screen 6pt corners + v27 HearingMode guard)\n");
 		rw_sb_fast_shutdown_fixes(name);
 		rw_sb_slider_ringer_fixes(name);
 		rw_sb_display_corner_fixes(name);
+		rw_sb_hearing_mode_fixes(name);
 	}
 }
 
@@ -897,6 +1126,8 @@ def main() -> int:
 
     # Strict symbol & selector audits (verified against 23G90__iPhone18,1 DSC)
     assert "/redwood/lib/libredwood26_t112.dylib" in otool_l
+    assert "PrivateFrameworks" not in otool_l, f"Forbidden PrivateFrameworks linkage:\n{otool_l}"
+    assert "_bootstrap_look_up" not in nm_u, "bootstrap_look_up must be dlsym-resolved, not hard-linked"
     for tok in (
         "hw.nx789j_slider_event",
         "hw.nx789j_shutdown_blank",
@@ -927,6 +1158,12 @@ def main() -> int:
         "isPreparingLayout",
         "_isEffectivelyFullScreen",
         "RW_DISPLAY_CORNER_RADIUS",
+        "HMServiceClient",
+        "_ensureXPCStarted",
+        "PAHMSManager",
+        "setupHearingModeService",
+        "com.apple.HearingModeService",
+        "RW_HEARING_MODE_GUARD",
     ):
         assert tok in strings_out, f"Missing expected token in dylib: {tok}"
     for forbidden in ("_displayCornerRadius", "SBAppSwitcherPageView", "SBFluidSwitcherItemContainer"):

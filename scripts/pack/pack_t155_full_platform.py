@@ -336,6 +336,7 @@ for req in \
   "$SYNC/userland/redwood_fp_f2.h" \
   "$SYNC/scripts/userland/mk_commcenter_bb.py" \
   "$SYNC/scripts/userland/build_inject26_t112.py" \
+  "$SYNC/scripts/userland/build_settings_fix_t113.py" \
   "$SYNC/scripts/pack/sysopt_rootfs_patch.py"; do
   test -e "$req" || {{ echo "MISSING: $req" >&2; exit 1; }}
 done
@@ -590,14 +591,32 @@ strings "$BIN_OUT/libredwood26_chrono.dylib" | grep -q "com.apple.Home.HomeWidge
 ! strings "$BIN_OUT/libredwood26_chrono.dylib" | grep -qi "annibale"
 echo "  [10b/13] libredwood26_chrono.dylib (arm64e PAC00 + HomeWidgetLockScreen guard) OK ($(stat -c%s "$BIN_OUT/libredwood26_chrono.dylib") B)"
 
-# 2.10c arm64e libredwood26_t112.dylib (SpringBoard slider dark_poll=400ms + fast shutdown + B1-v2 6pt corners)
+# 2.10c arm64e libredwood26_t112.dylib (SpringBoard slider dark_poll=400ms + fast shutdown + B1-v2 6pt corners + v27 HearingMode guard)
 PYTHONDONTWRITEBYTECODE=1 python3 "$SYNC/scripts/userland/build_inject26_t112.py" \
   --out-dylib "$BIN_OUT/libredwood26_t112.dylib"
 file "$BIN_OUT/libredwood26_t112.dylib" | grep -q "arm64e (caps: PAC00)"
 "$CODESIGN" -v "$BIN_OUT/libredwood26_t112.dylib"
+! "$OTOOL_BIN" -L "$BIN_OUT/libredwood26_t112.dylib" | grep -q "PrivateFrameworks"
 strings "$BIN_OUT/libredwood26_t112.dylib" | grep -q "dark_poll=400ms"
+strings "$BIN_OUT/libredwood26_t112.dylib" | grep -q "PAHMSManager"
+strings "$BIN_OUT/libredwood26_t112.dylib" | grep -q "setupHearingModeService"
+strings "$BIN_OUT/libredwood26_t112.dylib" | grep -q "_ensureXPCStarted"
+strings "$BIN_OUT/libredwood26_t112.dylib" | grep -q "com.apple.HearingModeService"
 ! strings "$BIN_OUT/libredwood26_t112.dylib" | grep -qi "annibale"
-echo "  [10c/13] libredwood26_t112.dylib (arm64e PAC00 + dark_poll=400ms) OK ($(stat -c%s "$BIN_OUT/libredwood26_t112.dylib") B)"
+echo "  [10c/14] libredwood26_t112.dylib (arm64e PAC00 + dark_poll=400ms + v27 HearingMode guard) OK ($(stat -c%s "$BIN_OUT/libredwood26_t112.dylib") B)"
+
+# 2.10d arm64e libredwood26_settings.dylib (Preferences companion + v27 HearingMode guard)
+PYTHONDONTWRITEBYTECODE=1 python3 "$SYNC/scripts/userland/build_settings_fix_t113.py" \
+  --out-dylib "$BIN_OUT/libredwood26_settings.dylib"
+file "$BIN_OUT/libredwood26_settings.dylib" | grep -q "arm64e (caps: PAC00)"
+"$CODESIGN" -v "$BIN_OUT/libredwood26_settings.dylib"
+! "$OTOOL_BIN" -L "$BIN_OUT/libredwood26_settings.dylib" | grep -q "PrivateFrameworks"
+strings "$BIN_OUT/libredwood26_settings.dylib" | grep -q "PAHMSManager"
+strings "$BIN_OUT/libredwood26_settings.dylib" | grep -q "setupHearingModeService"
+strings "$BIN_OUT/libredwood26_settings.dylib" | grep -q "_ensureXPCStarted"
+strings "$BIN_OUT/libredwood26_settings.dylib" | grep -q "com.apple.HearingModeService"
+! strings "$BIN_OUT/libredwood26_settings.dylib" | grep -qi "annibale"
+echo "  [10d/14] libredwood26_settings.dylib (arm64e PAC00 + v27 HearingMode guard) OK ($(stat -c%s "$BIN_OUT/libredwood26_settings.dylib") B)"
 
 # 2.11 + 2.12 arm64e patched CommCenter + dual-TU (C + C++) libredwood26_bb.dylib via mk_commcenter_bb.py
 BB_REPO_ROOT="{bb_repo_root}"
@@ -701,6 +720,7 @@ install -m 0755 "$BIN_OUT/redwood_nfcd_bridge" "$STAGE/bin/redwood_nfcd_bridge"
 install -m 0755 "$BIN_OUT/libredwood26_fp.dylib" "$STAGE/lib/libredwood26_fp.dylib"
 install -m 0755 "$BIN_OUT/libredwood26_chrono.dylib" "$STAGE/lib/libredwood26_chrono.dylib"
 install -m 0755 "$BIN_OUT/libredwood26_t112.dylib" "$STAGE/lib/libredwood26_t112.dylib"
+install -m 0755 "$BIN_OUT/libredwood26_settings.dylib" "$STAGE/lib/libredwood26_settings.dylib"
 install -m 0755 "$BB_OUT/libredwood26_bb.dylib" "$STAGE/lib/libredwood26_bb.dylib"
 install -m 0755 "$BB_OUT/CommCenter" "$STAGE/bin/CommCenter"
 
@@ -943,6 +963,7 @@ test "$(sha256sum "$STAGE/lib/RedwoodMetal.bundle/RedwoodMetal" | awk '{{print $
 "$CODESIGN" -v "$STAGE/lib/libredwood26_bb.dylib"
 "$CODESIGN" -v "$STAGE/lib/libredwood26_chrono.dylib"
 "$CODESIGN" -v "$STAGE/lib/libredwood26_t112.dylib"
+"$CODESIGN" -v "$STAGE/lib/libredwood26_settings.dylib"
 "$CODESIGN" -v "$STAGE/lib/RedwoodAudio.driver/RedwoodAudio"
 "$CODESIGN" -v "$STAGE/bin/hotd"
 strings "$STAGE/bin/hotd" | grep -q "libEmbeddedSystemAUs.dylib"
@@ -1192,6 +1213,10 @@ meta = {{
     "fp_dylib_bytes": (stage / "lib/libredwood26_fp.dylib").stat().st_size,
     "chrono_dylib_sha": sha(stage / "lib/libredwood26_chrono.dylib"),
     "chrono_dylib_bytes": (stage / "lib/libredwood26_chrono.dylib").stat().st_size,
+    "t112_dylib_sha": sha(stage / "lib/libredwood26_t112.dylib"),
+    "t112_dylib_bytes": (stage / "lib/libredwood26_t112.dylib").stat().st_size,
+    "settings_dylib_sha": sha(stage / "lib/libredwood26_settings.dylib"),
+    "settings_dylib_bytes": (stage / "lib/libredwood26_settings.dylib").stat().st_size,
     "bb_dylib_sha": sha(stage / "lib/libredwood26_bb.dylib"),
     "bb_dylib_bytes": (stage / "lib/libredwood26_bb.dylib").stat().st_size,
     "audiomxd_dylib_sha": sha(stage / "lib/libredwood26_audiomxd.dylib") if (stage / "lib/libredwood26_audiomxd.dylib").is_file() else "",
@@ -1444,6 +1469,10 @@ def main(argv: list[str] | None = None) -> int:
         "fp_dylib_bytes": rmeta["fp_dylib_bytes"],
         "chrono_dylib_sha": rmeta.get("chrono_dylib_sha", ""),
         "chrono_dylib_bytes": rmeta.get("chrono_dylib_bytes", 0),
+        "t112_dylib_sha": rmeta.get("t112_dylib_sha", ""),
+        "t112_dylib_bytes": rmeta.get("t112_dylib_bytes", 0),
+        "settings_dylib_sha": rmeta.get("settings_dylib_sha", ""),
+        "settings_dylib_bytes": rmeta.get("settings_dylib_bytes", 0),
         "bb_dylib_sha": rmeta["bb_dylib_sha"],
         "bb_dylib_bytes": rmeta["bb_dylib_bytes"],
         "audiomxd_dylib_sha": rmeta.get("audiomxd_dylib_sha", ""),
