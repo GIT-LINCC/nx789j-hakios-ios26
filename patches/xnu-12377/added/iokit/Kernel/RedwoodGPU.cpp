@@ -763,7 +763,7 @@ tunnel(const uint32_t * words, size_t size)
 }
 
 /*
- * Global asynchronous pre-zeroing reclaim pool (Phase G11-G1):
+ * Global asynchronous pre-zeroing reclaim pool (Phase G11-G1 / zpool 2.0):
  * Eliminates 4.3-9.6 ms synchronous single-core 32 MiB buffer allocation/zeroing spikes in gemNew()
  * when a new or newly-woken process allocates large GPU buffers (e.g. cold app launch / MapKit).
  *
@@ -772,45 +772,76 @@ tunnel(const uint32_t * words, size_t size)
  *     flush and ONLY when getRetainCount() == 1 (zero lingering user IOMemoryMap). Only the low-
  *     priority background worker ("redwood-gpu-zpool") zeroes + dc-civac-flushes a descriptor
  *     outside all locks and commits it into ready[]. gemNew() pops EXCLUSIVELY from ready[].
- *  2. Disjoint lock domains: gZeroPoolLock is NEVER acquired while holding gGPULock, and gGPULock
- *     is NEVER acquired while holding gZeroPoolLock. Buffers staged under gGPULock are submitted
- *     to gZeroPoolLock only after IOLockUnlock(gGPULock) (and after dada_gpu_tlb_flush()).
- *  3. No heavy work or descriptor release under gZeroPoolLock: bzero, dc civac, IOLog, and
- *     IOBufferMemoryDescriptor::release() ALWAYS execute outside gZeroPoolLock.
- *  4. Hard memory cap <= 128 MiB across pending + in-flight + ready; immediate full drain on
- *     reclaimMemory() (VM pressure) and RedwoodGPUStop() (shutdown) with monotonic drain_gen so
- *     in-flight worker items are released instead of re-entering ready[].
+ *  2. Hard two-bucket quotas (192 MiB / 16 slots): dedicated 32 MiB big bucket (128 MiB / 4 slots,
+ *     prioritized by worker) + mid-size 4..<32 MiB bucket (64 MiB / 12 slots, FIFO oldest-mid
+ *     eviction when full so mid buffers can never starve 32 MiB allocations).
+ *  3. Disjoint lock domains: gZeroPoolLock is NEVER acquired while holding gGPULock, and gGPULock
+ *     is NEVER acquired while holding gZeroPoolLock. Buffers staged under gGPULock (including
+ *     submit() -> reap(&zbatch)) are submitted only after IOLockUnlock(gGPULock).
+ *  4. No heavy work or descriptor release under gZeroPoolLock: bzero, dc civac, IOLog, prewarm
+ *     allocation, and IOBufferMemoryDescriptor::release() ALWAYS execute outside gZeroPoolLock.
+ *  5. Immediate full drain on reclaimMemory() (VM pressure) and RedwoodGPUStop() (shutdown) with
+ *     monotonic drain_gen so in-flight worker / prewarm items abort and release outside lock.
  */
 static TUNABLE(uint32_t, gGPUZeroPool, "gpu_zero_pool", 1);
+static TUNABLE(uint32_t, gGPUZeroPrewarm, "gpu_zero_prewarm", 2);
 
 /* BEGIN REDWOOD_ZPOOL_CORE */
-#define GPU_ZPOOL_SLOTS         8u
-#define GPU_ZPOOL_MIN_BYTES     (4ull << 20)
-#define GPU_ZPOOL_MAX_ITEM      (32ull << 20)
-#define GPU_ZPOOL_MAX_BYTES     (128ull << 20)
+#define GPU_ZPOOL_BIG_BYTES             (32ull << 20)
+#define GPU_ZPOOL_BIG_SLOTS             4u
+#define GPU_ZPOOL_BIG_MAX               (128ull << 20)
+#define GPU_ZPOOL_MID_SLOTS             12u
+#define GPU_ZPOOL_MID_MAX               (64ull << 20)
+#define GPU_ZPOOL_MAX_BUCKET_SLOTS      GPU_ZPOOL_MID_SLOTS
+#define GPU_ZPOOL_SLOTS                 (GPU_ZPOOL_BIG_SLOTS + GPU_ZPOOL_MID_SLOTS)
+#define GPU_ZPOOL_MIN_BYTES             (4ull << 20)
+#define GPU_ZPOOL_MAX_ITEM              GPU_ZPOOL_BIG_BYTES
+#define GPU_ZPOOL_MAX_BYTES             (GPU_ZPOOL_BIG_MAX + GPU_ZPOOL_MID_MAX)
 
 struct redwood_zpool_item {
 	void *          handle;
 	uint64_t        size;
 };
 
-struct redwood_zpool_core {
-	struct redwood_zpool_item       pending[GPU_ZPOOL_SLOTS];
+struct redwood_zpool_bucket {
+	struct redwood_zpool_item       pending[GPU_ZPOOL_MAX_BUCKET_SLOTS];
 	uint32_t                        pending_count;
 	uint64_t                        pending_bytes;
-	struct redwood_zpool_item       ready[GPU_ZPOOL_SLOTS];
+	struct redwood_zpool_item       ready[GPU_ZPOOL_MAX_BUCKET_SLOTS];
 	uint32_t                        ready_count;
 	uint64_t                        ready_bytes;
 	uint64_t                        in_flight_bytes;
+	uint32_t                        max_slots;
+	uint64_t                        max_bytes;
+	uint64_t                        hit;
+	uint64_t                        miss;
+	uint64_t                        async_zeroed;
+};
+
+struct redwood_zpool_core {
+	struct redwood_zpool_bucket     big;    /* == 32 MiB: 128 MiB / 4 slots */
+	struct redwood_zpool_bucket     mid;    /* 4..<32 MiB: 64 MiB / 12 slots (FIFO evict) */
 	uint64_t                        drain_gen;
 	bool                            shutdown;
-	uint64_t                        pool_hit;
-	uint64_t                        pool_miss;
-	uint64_t                        async_zeroed;
 	uint64_t                        enqueued;
 	uint64_t                        dropped_full;
 	uint64_t                        drained;
+	uint64_t                        evicted_mid;
+	uint64_t                        prewarmed;
 };
+
+static inline void
+redwood_zpool_ensure_init(struct redwood_zpool_core * c)
+{
+	if (c->big.max_slots == 0) {
+		c->big.max_slots = GPU_ZPOOL_BIG_SLOTS;
+		c->big.max_bytes = GPU_ZPOOL_BIG_MAX;
+	}
+	if (c->mid.max_slots == 0) {
+		c->mid.max_slots = GPU_ZPOOL_MID_SLOTS;
+		c->mid.max_bytes = GPU_ZPOOL_MID_MAX;
+	}
+}
 
 static inline bool
 redwood_zpool_size_ok(uint64_t size)
@@ -818,95 +849,219 @@ redwood_zpool_size_ok(uint64_t size)
 	return size >= GPU_ZPOOL_MIN_BYTES && size <= GPU_ZPOOL_MAX_ITEM && (size & 4095ull) == 0;
 }
 
+static inline struct redwood_zpool_bucket *
+redwood_zpool_bucket_for(struct redwood_zpool_core * c, uint64_t size)
+{
+	return size == GPU_ZPOOL_BIG_BYTES ? &c->big : &c->mid;
+}
+
+static inline uint64_t
+redwood_zpool_bucket_bytes(const struct redwood_zpool_bucket * b)
+{
+	return b->pending_bytes + b->in_flight_bytes + b->ready_bytes;
+}
+
 static inline uint64_t
 redwood_zpool_total_bytes(const struct redwood_zpool_core * c)
 {
-	return c->pending_bytes + c->in_flight_bytes + c->ready_bytes;
+	return redwood_zpool_bucket_bytes(&c->big) + redwood_zpool_bucket_bytes(&c->mid);
 }
 
 static inline bool
-redwood_zpool_enqueue_pending(struct redwood_zpool_core * c, void * handle, uint64_t size, bool enabled)
+redwood_zpool_bucket_evict_oldest(struct redwood_zpool_bucket * b, struct redwood_zpool_item * evicted,
+    uint32_t ev_cap, uint32_t * ev_count)
 {
+	if (evicted == NULL || ev_count == NULL || *ev_count >= ev_cap) {
+		return false;
+	}
+	if (b->ready_count > 0) {
+		struct redwood_zpool_item old = b->ready[0];
+		for (uint32_t i = 1; i < b->ready_count; i++) {
+			b->ready[i - 1] = b->ready[i];
+		}
+		b->ready_count--;
+		b->ready[b->ready_count].handle = NULL;
+		b->ready[b->ready_count].size = 0;
+		b->ready_bytes = b->ready_bytes >= old.size ? (b->ready_bytes - old.size) : 0;
+		evicted[(*ev_count)++] = old;
+		return true;
+	}
+	if (b->pending_count > 0) {
+		struct redwood_zpool_item old = b->pending[0];
+		for (uint32_t i = 1; i < b->pending_count; i++) {
+			b->pending[i - 1] = b->pending[i];
+		}
+		b->pending_count--;
+		b->pending[b->pending_count].handle = NULL;
+		b->pending[b->pending_count].size = 0;
+		b->pending_bytes = b->pending_bytes >= old.size ? (b->pending_bytes - old.size) : 0;
+		evicted[(*ev_count)++] = old;
+		return true;
+	}
+	return false;
+}
+
+static inline bool
+redwood_zpool_enqueue_pending(struct redwood_zpool_core * c, void * handle, uint64_t size, bool enabled,
+    struct redwood_zpool_item * evicted, uint32_t ev_cap, uint32_t * ev_count)
+{
+	redwood_zpool_ensure_init(c);
 	if (!enabled || c->shutdown || handle == NULL || !redwood_zpool_size_ok(size)) {
 		return false;
 	}
-	if (c->pending_count >= GPU_ZPOOL_SLOTS ||
-	    redwood_zpool_total_bytes(c) + size > GPU_ZPOOL_MAX_BYTES) {
+	struct redwood_zpool_bucket * b = redwood_zpool_bucket_for(c, size);
+	if (b == &c->mid) {
+		while ((b->pending_count >= b->max_slots ||
+		        (b->pending_count + b->ready_count) >= b->max_slots ||
+		        redwood_zpool_bucket_bytes(b) + size > b->max_bytes)) {
+			if (!redwood_zpool_bucket_evict_oldest(b, evicted, ev_cap, ev_count)) {
+				break;
+			}
+			c->evicted_mid++;
+		}
+	}
+	if (b->pending_count >= b->max_slots ||
+	    (b->pending_count + b->ready_count) >= b->max_slots ||
+	    redwood_zpool_bucket_bytes(b) + size > b->max_bytes) {
 		c->dropped_full++;
 		return false;
 	}
-	c->pending[c->pending_count].handle = handle;
-	c->pending[c->pending_count].size = size;
-	c->pending_count++;
-	c->pending_bytes += size;
+	b->pending[b->pending_count].handle = handle;
+	b->pending[b->pending_count].size = size;
+	b->pending_count++;
+	b->pending_bytes += size;
 	c->enqueued++;
 	return true;
 }
 
+/* Reserve a 32 MiB slot in big.in_flight_bytes for background boot pre-warming. */
+static inline bool
+redwood_zpool_begin_prewarm(struct redwood_zpool_core * c, uint64_t size, bool enabled, uint64_t * out_gen)
+{
+	redwood_zpool_ensure_init(c);
+	if (!enabled || c->shutdown || c->drain_gen != 0 || size != GPU_ZPOOL_BIG_BYTES) {
+		return false;
+	}
+	struct redwood_zpool_bucket * b = &c->big;
+	if ((b->pending_count + b->ready_count) >= b->max_slots ||
+	    redwood_zpool_bucket_bytes(b) + size > b->max_bytes) {
+		return false;
+	}
+	b->in_flight_bytes += size;
+	*out_gen = c->drain_gen;
+	return true;
+}
+
+/* Worker always prioritizes 32 MiB big bucket ahead of mid-size bucket. */
 static inline bool
 redwood_zpool_pop_pending(struct redwood_zpool_core * c, struct redwood_zpool_item * out, uint64_t * out_gen)
 {
-	if (c->shutdown || c->pending_count == 0) {
+	redwood_zpool_ensure_init(c);
+	if (c->shutdown) {
 		return false;
 	}
-	*out = c->pending[0];
-	for (uint32_t i = 1; i < c->pending_count; i++) {
-		c->pending[i - 1] = c->pending[i];
+	struct redwood_zpool_bucket * b = NULL;
+	if (c->big.pending_count > 0) {
+		b = &c->big;
+	} else if (c->mid.pending_count > 0) {
+		b = &c->mid;
+	} else {
+		return false;
 	}
-	c->pending_count--;
-	c->pending[c->pending_count].handle = NULL;
-	c->pending[c->pending_count].size = 0;
-	c->pending_bytes = c->pending_bytes >= out->size ? (c->pending_bytes - out->size) : 0;
-	c->in_flight_bytes += out->size;
+	*out = b->pending[0];
+	for (uint32_t i = 1; i < b->pending_count; i++) {
+		b->pending[i - 1] = b->pending[i];
+	}
+	b->pending_count--;
+	b->pending[b->pending_count].handle = NULL;
+	b->pending[b->pending_count].size = 0;
+	b->pending_bytes = b->pending_bytes >= out->size ? (b->pending_bytes - out->size) : 0;
+	b->in_flight_bytes += out->size;
 	*out_gen = c->drain_gen;
 	return true;
 }
 
 static inline bool
 redwood_zpool_commit_clean(struct redwood_zpool_core * c, void * handle, uint64_t size, uint64_t pop_gen,
-    bool zeroed_ok, bool enabled)
+    bool zeroed_ok, bool enabled, struct redwood_zpool_item * evicted, uint32_t ev_cap, uint32_t * ev_count)
 {
-	c->in_flight_bytes = c->in_flight_bytes >= size ? (c->in_flight_bytes - size) : 0;
+	redwood_zpool_ensure_init(c);
+	struct redwood_zpool_bucket * b = redwood_zpool_bucket_for(c, size);
+	b->in_flight_bytes = b->in_flight_bytes >= size ? (b->in_flight_bytes - size) : 0;
 	if (!zeroed_ok || !enabled || c->shutdown || c->drain_gen != pop_gen || handle == NULL ||
 	    !redwood_zpool_size_ok(size)) {
 		return false;
 	}
-	if (c->ready_count >= GPU_ZPOOL_SLOTS ||
-	    redwood_zpool_total_bytes(c) + size > GPU_ZPOOL_MAX_BYTES) {
+	if (b == &c->mid) {
+		while ((b->ready_count >= b->max_slots ||
+		        redwood_zpool_bucket_bytes(b) + size > b->max_bytes)) {
+			if (!redwood_zpool_bucket_evict_oldest(b, evicted, ev_cap, ev_count)) {
+				break;
+			}
+			c->evicted_mid++;
+		}
+	}
+	if (b->ready_count >= b->max_slots ||
+	    redwood_zpool_bucket_bytes(b) + size > b->max_bytes) {
 		c->dropped_full++;
 		return false;
 	}
-	c->ready[c->ready_count].handle = handle;
-	c->ready[c->ready_count].size = size;
-	c->ready_count++;
-	c->ready_bytes += size;
-	c->async_zeroed++;
+	b->ready[b->ready_count].handle = handle;
+	b->ready[b->ready_count].size = size;
+	b->ready_count++;
+	b->ready_bytes += size;
+	b->async_zeroed++;
 	return true;
 }
 
 static inline void *
 redwood_zpool_take_clean(struct redwood_zpool_core * c, uint64_t size, bool enabled)
 {
+	redwood_zpool_ensure_init(c);
 	if (!enabled || c->shutdown || !redwood_zpool_size_ok(size)) {
 		return NULL;
 	}
-	for (uint32_t i = c->ready_count; i > 0; i--) {
+	struct redwood_zpool_bucket * b = redwood_zpool_bucket_for(c, size);
+	for (uint32_t i = b->ready_count; i > 0; i--) {
 		uint32_t idx = i - 1;
-		if (c->ready[idx].size == size) {
-			void * handle = c->ready[idx].handle;
-			for (uint32_t j = idx + 1; j < c->ready_count; j++) {
-				c->ready[j - 1] = c->ready[j];
+		if (b->ready[idx].size == size) {
+			void * handle = b->ready[idx].handle;
+			for (uint32_t j = idx + 1; j < b->ready_count; j++) {
+				b->ready[j - 1] = b->ready[j];
 			}
-			c->ready_count--;
-			c->ready[c->ready_count].handle = NULL;
-			c->ready[c->ready_count].size = 0;
-			c->ready_bytes = c->ready_bytes >= size ? (c->ready_bytes - size) : 0;
-			c->pool_hit++;
+			b->ready_count--;
+			b->ready[b->ready_count].handle = NULL;
+			b->ready[b->ready_count].size = 0;
+			b->ready_bytes = b->ready_bytes >= size ? (b->ready_bytes - size) : 0;
+			b->hit++;
 			return handle;
 		}
 	}
-	c->pool_miss++;
+	b->miss++;
 	return NULL;
+}
+
+static inline uint32_t
+redwood_zpool_drain_bucket(struct redwood_zpool_bucket * b, struct redwood_zpool_item * out, uint32_t out_cap,
+    uint32_t n, uint64_t * freed)
+{
+	for (uint32_t i = 0; i < b->ready_count && n < out_cap; i++) {
+		out[n++] = b->ready[i];
+		*freed += b->ready[i].size;
+		b->ready[i].handle = NULL;
+		b->ready[i].size = 0;
+	}
+	b->ready_count = 0;
+	b->ready_bytes = 0;
+	for (uint32_t i = 0; i < b->pending_count && n < out_cap; i++) {
+		out[n++] = b->pending[i];
+		*freed += b->pending[i].size;
+		b->pending[i].handle = NULL;
+		b->pending[i].size = 0;
+	}
+	b->pending_count = 0;
+	b->pending_bytes = 0;
+	return n;
 }
 
 static inline uint32_t
@@ -916,26 +1071,13 @@ redwood_zpool_drain(struct redwood_zpool_core * c, struct redwood_zpool_item * o
 	uint32_t n = 0;
 	uint64_t freed = 0;
 
+	redwood_zpool_ensure_init(c);
 	c->drain_gen++;
 	if (mark_shutdown) {
 		c->shutdown = true;
 	}
-	for (uint32_t i = 0; i < c->ready_count && n < out_cap; i++) {
-		out[n++] = c->ready[i];
-		freed += c->ready[i].size;
-		c->ready[i].handle = NULL;
-		c->ready[i].size = 0;
-	}
-	c->ready_count = 0;
-	c->ready_bytes = 0;
-	for (uint32_t i = 0; i < c->pending_count && n < out_cap; i++) {
-		out[n++] = c->pending[i];
-		freed += c->pending[i].size;
-		c->pending[i].handle = NULL;
-		c->pending[i].size = 0;
-	}
-	c->pending_count = 0;
-	c->pending_bytes = 0;
+	n = redwood_zpool_drain_bucket(&c->big, out, out_cap, n, &freed);
+	n = redwood_zpool_drain_bucket(&c->mid, out, out_cap, n, &freed);
 	c->drained += n;
 	if (out_bytes != NULL) {
 		*out_bytes = freed;
@@ -992,13 +1134,16 @@ gpuZeroPoolSubmitBatch(struct gpu_zpool_batch * batch)
 	if (batch == NULL || batch->count == 0) {
 		return;
 	}
+	struct redwood_zpool_item evicted[2 * GPU_ZPOOL_MID_SLOTS];
+	uint32_t evCount = 0;
 	bool wake = false;
 	if (gZeroPoolLock != NULL) {
 		IOLockLock(gZeroPoolLock);
 		for (uint32_t i = 0; i < batch->count; i++) {
 			if (batch->items[i].memory != NULL &&
 			    redwood_zpool_enqueue_pending(&gZeroPoolCore, batch->items[i].memory,
-			        batch->items[i].size, gGPUZeroPool != 0 && !gGPUCached && gZeroPoolWorkerRunning)) {
+			        batch->items[i].size, gGPUZeroPool != 0 && !gGPUCached && gZeroPoolWorkerRunning,
+			        evicted, 2 * GPU_ZPOOL_MID_SLOTS, &evCount)) {
 				batch->items[i].memory = NULL;
 				wake = true;
 			}
@@ -1008,11 +1153,16 @@ gpuZeroPoolSubmitBatch(struct gpu_zpool_batch * batch)
 		}
 		IOLockUnlock(gZeroPoolLock);
 	}
-	/* Release any rejected items completely outside all locks. */
+	/* Release any rejected or FIFO-evicted items completely outside all locks. */
 	for (uint32_t i = 0; i < batch->count; i++) {
 		if (batch->items[i].memory != NULL) {
 			batch->items[i].memory->release();
 			batch->items[i].memory = NULL;
+		}
+	}
+	for (uint32_t i = 0; i < evCount; i++) {
+		if (evicted[i].handle != NULL) {
+			((IOBufferMemoryDescriptor *) evicted[i].handle)->release();
 		}
 	}
 	batch->count = 0;
@@ -1059,6 +1209,53 @@ gpuZeroPoolDrain(bool markShutdown)
 static void
 redwood_gpu_zpool_worker(void * arg __unused, wait_result_t wr __unused)
 {
+	/* Optional low-priority boot pre-warm of 32 MiB blocks (aborts on reclaim or shutdown). */
+	uint32_t prewarmTarget = gGPUZeroPrewarm > GPU_ZPOOL_BIG_SLOTS ? GPU_ZPOOL_BIG_SLOTS : gGPUZeroPrewarm;
+	for (uint32_t pw = 0; pw < prewarmTarget; pw++) {
+		uint64_t popGen = 0;
+		IOLockLock(gZeroPoolLock);
+		bool canPrewarm = redwood_zpool_begin_prewarm(&gZeroPoolCore, GPU_ZPOOL_BIG_BYTES,
+		    gGPUZeroPool != 0 && !gGPUCached, &popGen);
+		IOLockUnlock(gZeroPoolLock);
+		if (!canPrewarm) {
+			break;
+		}
+		IOBufferMemoryDescriptor * mem = IOBufferMemoryDescriptor::inTaskWithOptions(NULL,
+		    kIODirectionInOut | kIOMemoryPageable | kIOMapWriteCombineCache,
+		    (vm_size_t) GPU_ZPOOL_BIG_BYTES, PAGE_SIZE);
+		bool zeroedOk = false;
+		if (mem != NULL && mem->prepare() == kIOReturnSuccess) {
+			IOMemoryMap * passing = mem->map(kIOMapAnywhere | kIOMapDefaultCache);
+			if (passing != NULL) {
+				bzero((void *) passing->getVirtualAddress(), (size_t) GPU_ZPOOL_BIG_BYTES);
+				redwood_gpu_to_memory((void *) passing->getVirtualAddress(), GPU_ZPOOL_BIG_BYTES);
+				redwood_gpu_to_memory(NULL, 0);
+				passing->release();
+				zeroedOk = true;
+			}
+		}
+		struct redwood_zpool_item evicted[GPU_ZPOOL_MAX_BUCKET_SLOTS];
+		uint32_t evCount = 0;
+		IOLockLock(gZeroPoolLock);
+		bool kept = redwood_zpool_commit_clean(&gZeroPoolCore, mem, GPU_ZPOOL_BIG_BYTES, popGen,
+		    zeroedOk, gGPUZeroPool != 0 && !gGPUCached, evicted, GPU_ZPOOL_MAX_BUCKET_SLOTS, &evCount);
+		if (kept) {
+			gZeroPoolCore.prewarmed++;
+		}
+		IOLockUnlock(gZeroPoolLock);
+		if (!kept && mem != NULL) {
+			mem->release();
+		}
+		for (uint32_t e = 0; e < evCount; e++) {
+			if (evicted[e].handle != NULL) {
+				((IOBufferMemoryDescriptor *) evicted[e].handle)->release();
+			}
+		}
+		if (!zeroedOk || !kept) {
+			break;
+		}
+	}
+
 	IOLockLock(gZeroPoolLock);
 	while (!gZeroPoolCore.shutdown) {
 		struct redwood_zpool_item item;
@@ -1081,12 +1278,21 @@ redwood_gpu_zpool_worker(void * arg __unused, wait_result_t wr __unused)
 			zeroedOk = true;
 		}
 
+		struct redwood_zpool_item evicted[GPU_ZPOOL_MAX_BUCKET_SLOTS];
+		uint32_t evCount = 0;
 		IOLockLock(gZeroPoolLock);
 		bool kept = redwood_zpool_commit_clean(&gZeroPoolCore, item.handle, item.size, popGen,
-		    zeroedOk, gGPUZeroPool != 0 && !gGPUCached);
-		if (!kept) {
+		    zeroedOk, gGPUZeroPool != 0 && !gGPUCached, evicted, GPU_ZPOOL_MAX_BUCKET_SLOTS, &evCount);
+		if (!kept || evCount > 0) {
 			IOLockUnlock(gZeroPoolLock);
-			mem->release();
+			if (!kept) {
+				mem->release();
+			}
+			for (uint32_t e = 0; e < evCount; e++) {
+				if (evicted[e].handle != NULL) {
+					((IOBufferMemoryDescriptor *) evicted[e].handle)->release();
+				}
+			}
 			IOLockLock(gZeroPoolLock);
 		}
 	}
@@ -1104,6 +1310,7 @@ gpuZeroPoolStart(void)
 		return;
 	}
 	bzero(&gZeroPoolCore, sizeof(gZeroPoolCore));
+	redwood_zpool_ensure_init(&gZeroPoolCore);
 	gZeroPoolWorkerRunning = false;
 	if (gGPUZeroPool == 0 || gGPUCached) {
 		return;
@@ -1116,8 +1323,10 @@ gpuZeroPoolStart(void)
 	if (kernel_thread_start_priority(&redwood_gpu_zpool_worker, NULL, 46, &worker) == KERN_SUCCESS) {
 		thread_set_thread_name(worker, "redwood-gpu-zpool");
 		thread_deallocate(worker);
-		IOLog("RedwoodGPU: async zero-pool active (cap=%llu MB, item=%llu-%llu MB)\n",
-		    GPU_ZPOOL_MAX_BYTES >> 20, GPU_ZPOOL_MIN_BYTES >> 20, GPU_ZPOOL_MAX_ITEM >> 20);
+		IOLog("RedwoodGPU: async zero-pool 2.0 active (cap=%llu MB: big=%llu MB/%u + mid=%llu MB/%u, prewarm=%u)\n",
+		    GPU_ZPOOL_MAX_BYTES >> 20, GPU_ZPOOL_BIG_MAX >> 20, GPU_ZPOOL_BIG_SLOTS,
+		    GPU_ZPOOL_MID_MAX >> 20, GPU_ZPOOL_MID_SLOTS,
+		    gGPUZeroPrewarm > GPU_ZPOOL_BIG_SLOTS ? GPU_ZPOOL_BIG_SLOTS : gGPUZeroPrewarm);
 	} else {
 		IOLockLock(gZeroPoolLock);
 		gZeroPoolWorkerRunning = false;
@@ -1158,11 +1367,11 @@ sysctl_redwood_gpu_zpool_u64 SYSCTL_HANDLER_ARGS
 	if (gZeroPoolLock != NULL) {
 		IOLockLock(gZeroPoolLock);
 		if (arg2 == 0) {
-			val = gZeroPoolCore.pool_hit;
+			val = gZeroPoolCore.big.hit + gZeroPoolCore.mid.hit;
 		} else if (arg2 == 1) {
-			val = gZeroPoolCore.pool_miss;
+			val = gZeroPoolCore.big.miss + gZeroPoolCore.mid.miss;
 		} else if (arg2 == 2) {
-			val = gZeroPoolCore.async_zeroed;
+			val = gZeroPoolCore.big.async_zeroed + gZeroPoolCore.mid.async_zeroed;
 		}
 		IOLockUnlock(gZeroPoolLock);
 	}
@@ -1173,7 +1382,7 @@ static int
 sysctl_redwood_gpu_zpool_stats SYSCTL_HANDLER_ARGS
 {
 	struct redwood_zpool_core snap;
-	char buf[224];
+	char buf[320];
 
 	(void)oidp;
 	(void)arg1;
@@ -1187,20 +1396,34 @@ sysctl_redwood_gpu_zpool_stats SYSCTL_HANDLER_ARGS
 		snap = gZeroPoolCore;
 		IOLockUnlock(gZeroPoolLock);
 	}
+	uint32_t readyCount = snap.big.ready_count + snap.mid.ready_count;
+	uint64_t readyBytes = snap.big.ready_bytes + snap.mid.ready_bytes;
+	uint32_t pendingCount = snap.big.pending_count + snap.mid.pending_count;
+	uint64_t pendingBytes = snap.big.pending_bytes + snap.mid.pending_bytes;
+	uint64_t inflightBytes = snap.big.in_flight_bytes + snap.mid.in_flight_bytes;
+	uint64_t totalHit = snap.big.hit + snap.mid.hit;
+	uint64_t totalMiss = snap.big.miss + snap.mid.miss;
+	uint64_t totalZeroed = snap.big.async_zeroed + snap.mid.async_zeroed;
 	int len = snprintf(buf, sizeof(buf),
 	    "enabled=%u cap_mb=%llu ready=%u(%lluMB) pending=%u(%lluMB) inflight=%lluMB "
-	    "hit=%llu miss=%llu zeroed=%llu enq=%llu drop=%llu drain=%llu",
+	    "hit=%llu miss=%llu zeroed=%llu enq=%llu drop=%llu drain=%llu "
+	    "hit32=%llu miss32=%llu ready32=%u prewarm=%llu evict_mid=%llu",
 	    (gGPUZeroPool != 0 && !gGPUCached && !snap.shutdown) ? 1u : 0u,
 	    (unsigned long long)(GPU_ZPOOL_MAX_BYTES >> 20),
-	    snap.ready_count, (unsigned long long)(snap.ready_bytes >> 20),
-	    snap.pending_count, (unsigned long long)(snap.pending_bytes >> 20),
-	    (unsigned long long)(snap.in_flight_bytes >> 20),
-	    (unsigned long long)snap.pool_hit,
-	    (unsigned long long)snap.pool_miss,
-	    (unsigned long long)snap.async_zeroed,
+	    readyCount, (unsigned long long)(readyBytes >> 20),
+	    pendingCount, (unsigned long long)(pendingBytes >> 20),
+	    (unsigned long long)(inflightBytes >> 20),
+	    (unsigned long long)totalHit,
+	    (unsigned long long)totalMiss,
+	    (unsigned long long)totalZeroed,
 	    (unsigned long long)snap.enqueued,
 	    (unsigned long long)snap.dropped_full,
-	    (unsigned long long)snap.drained);
+	    (unsigned long long)snap.drained,
+	    (unsigned long long)snap.big.hit,
+	    (unsigned long long)snap.big.miss,
+	    snap.big.ready_count,
+	    (unsigned long long)snap.prewarmed,
+	    (unsigned long long)snap.evicted_mid);
 	if (len < 0) {
 		return EINVAL;
 	}
@@ -2781,7 +3004,9 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
 			}
 		}
 	}
-	reap();
+	struct gpu_zpool_batch zbatch;
+	zbatch.count = 0;
+	reap(&zbatch);
 	if (fSubmits++ < 4) {
 		IOLog("RedwoodGPU: submission %u: %u command buffers, the first at %#llx, %u words\n", request->fence, count,
 		    addresses[0], words[0]);
@@ -2880,6 +3105,9 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
 		gGPUStat.making = 0;
 	}
 	IOLockUnlock(gGPULock);
+	if (zbatch.count != 0) {
+		gpuZeroPoolSubmitBatch(&zbatch);
+	}
 	ret = request->fence != 0 ? kIOReturnSuccess : kIOReturnTimeout;
 out:
 	if (pool_slot >= 0) {

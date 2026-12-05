@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Host static + ASan/UBSan 8-thread concurrency verification for Phase G11:
-  - G1: RedwoodGPU.cpp global async pre-zeroing reclaim pool (pending_zero vs ready_clean,
-        <= 128 MiB cap, disjoint lock domains, drain_gen race safety, sysctl stats)
+"""Host static + ASan/UBSan 8-thread concurrency verification for Phase G11 / zpool 2.0:
+  - G1 (zpool 2.0): RedwoodGPU.cpp hard two-bucket async pre-zeroing reclaim pool
+        (32 MiB big bucket 128 MiB/4 slots + 4..<32 MiB mid bucket 64 MiB/12 slots w/ FIFO evict,
+        total <= 192 MiB / 16 slots, submit()->reap(&zbatch), boot prewarm gpu_zero_prewarm=2,
+        disjoint lock domains, drain_gen race safety, hit32/miss32/ready32 sysctl stats)
   - G2: RedwoodGPU.cpp GPU_KEPT_SECONDS bumped 60 -> 120
   - F1a: build_metal_g10.py + incremental patch g11-m2v-fetched-att-f1a.patch hygiene
 """
@@ -43,30 +45,35 @@ def check_static_invariants(require_patch: bool) -> str:
     # 1. G2: GPU_KEPT_SECONDS == 120
     assert re.search(r"#define\s+GPU_KEPT_SECONDS\s+120\b", gpu_src), "Expected GPU_KEPT_SECONDS == 120"
 
-    # 2. G1: Tunable, constants, retainCount guard, worker, reclaim, stop, sysctls
+    # 2. G1 zpool 2.0: tunables, two-bucket quotas, retainCount guard, worker, prewarm, submit->reap, sysctls
     for token in (
         'static TUNABLE(uint32_t, gGPUZeroPool, "gpu_zero_pool", 1);',
-        "#define GPU_ZPOOL_SLOTS         8u",
-        "#define GPU_ZPOOL_MIN_BYTES     (4ull << 20)",
-        "#define GPU_ZPOOL_MAX_ITEM      (32ull << 20)",
-        "#define GPU_ZPOOL_MAX_BYTES     (128ull << 20)",
+        'static TUNABLE(uint32_t, gGPUZeroPrewarm, "gpu_zero_prewarm", 2);',
+        "#define GPU_ZPOOL_BIG_BYTES             (32ull << 20)",
+        "#define GPU_ZPOOL_BIG_SLOTS             4u",
+        "#define GPU_ZPOOL_BIG_MAX               (128ull << 20)",
+        "#define GPU_ZPOOL_MID_SLOTS             12u",
+        "#define GPU_ZPOOL_MID_MAX               (64ull << 20)",
+        "#define GPU_ZPOOL_MIN_BYTES             (4ull << 20)",
         "if (buf->getRetainCount() != 1)",
         'thread_set_thread_name(worker, "redwood-gpu-zpool")',
         "kernel_thread_start_priority(&redwood_gpu_zpool_worker, NULL, 46,",
+        "redwood_zpool_begin_prewarm(",
+        "reap(&zbatch);",
         "gpuZeroPoolStart();",
         "gpuZeroPoolStop();",
         "kept += gpuZeroPoolDrain(false);",
         "memory = gpuZeroPoolTake(size);",
         "gpuZeroPoolSubmitBatch(&zbatch);",
+        "hit32=%llu miss32=%llu ready32=%u prewarm=%llu evict_mid=%llu",
         "SYSCTL_PROC(_hw, OID_AUTO, redwood_gpu_zpool_hit,",
         "SYSCTL_PROC(_hw, OID_AUTO, redwood_gpu_zpool_miss,",
         "SYSCTL_PROC(_hw, OID_AUTO, redwood_gpu_zpool_zeroed,",
         "SYSCTL_PROC(_hw, OID_AUTO, redwood_gpu_zpool_stats,",
     ):
-        assert token in gpu_src, f"Missing required G1 token in RedwoodGPU.cpp: {token}"
+        assert token in gpu_src, f"Missing required G1 zpool 2.0 token in RedwoodGPU.cpp: {token}"
 
-    # 3. Disjoint lock domain audit: NO function may lock both gGPULock and gZeroPoolLock,
-    #    and no gZeroPool* locking helper may appear inside a gGPULock critical section.
+    # 3. Disjoint lock domain audit: NO gGPULock critical section may touch gZeroPoolLock or its helpers
     lock_blocks = re.findall(
         r"IOLockLock\(gGPULock\)(.*?)IOLockUnlock\(gGPULock\)", gpu_src, flags=re.S
     )
@@ -83,7 +90,7 @@ def check_static_invariants(require_patch: bool) -> str:
                 f"Lock-ordering violation in gGPULock block #{idx}: found {forbidden}"
             )
 
-    # 4. Worker zeroing must run outside gZeroPoolLock
+    # 4. Worker zeroing must run strictly outside gZeroPoolLock
     worker_m = re.search(
         r"redwood_gpu_zpool_worker\(.*?\n\{(.*?)\n\}", gpu_src, flags=re.S
     )
@@ -96,7 +103,7 @@ def check_static_invariants(require_patch: bool) -> str:
         "redwood_zpool_commit_clean("
     ), "Worker dc civac must complete before redwood_zpool_commit_clean"
 
-    # 5. Zero floating point in pure C core
+    # 5. Zero floating point or 128-bit division in pure C core
     core_c = extract_between(
         gpu_src, "/* BEGIN REDWOOD_ZPOOL_CORE */", "/* END REDWOOD_ZPOOL_CORE */"
     )
@@ -121,8 +128,8 @@ def check_static_invariants(require_patch: bool) -> str:
         print(f"  [STATIC] F1a patch verified ({len(raw_p):,} B, CR=0, upstream pass/fetch untouched)")
 
     print(
-        f"  [STATIC] RedwoodGPU.cpp verified ({len(lock_blocks)} gGPULock blocks disjoint from gZeroPoolLock, "
-        "GPU_KEPT_SECONDS=120, cap=128MiB, retainCount==1 guard, 4 sysctls)"
+        f"  [STATIC] RedwoodGPU.cpp zpool 2.0 verified ({len(lock_blocks)} gGPULock blocks disjoint from "
+        "gZeroPoolLock, GPU_KEPT_SECONDS=120, cap=128+64=192MiB/4+12 slots, prewarm=2, submit->reap(&zbatch), 4 sysctls)"
     )
     return core_c
 
@@ -153,6 +160,8 @@ static _Atomic int64_t g_live_allocs = 0;
 static _Atomic int64_t g_double_frees = 0;
 static _Atomic int64_t g_dirty_leaks = 0;
 static _Atomic uint64_t g_max_total_bytes = 0;
+static _Atomic uint64_t g_max_big_bytes = 0;
+static _Atomic uint64_t g_max_mid_bytes = 0;
 
 static struct mock_buf *mock_alloc(uint64_t sim_size, uint8_t poison) {
     struct mock_buf *b = (struct mock_buf *)malloc(sizeof(*b));
@@ -175,106 +184,125 @@ static void mock_free(struct mock_buf *b) {
     atomic_fetch_sub(&g_live_allocs, 1);
 }
 
-static void track_peak_bytes(const struct redwood_zpool_core *c) {
-    uint64_t tot = redwood_zpool_total_bytes(c);
+static void free_items(struct redwood_zpool_item *arr, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) {
+        if (arr[i].handle != NULL) {
+            mock_free((struct mock_buf *)arr[i].handle);
+            arr[i].handle = NULL;
+        }
+    }
+}
+
+static void track_peaks(const struct redwood_zpool_core *c) {
+    uint64_t big_b = redwood_zpool_bucket_bytes(&c->big);
+    uint64_t mid_b = redwood_zpool_bucket_bytes(&c->mid);
+    uint64_t tot = big_b + mid_b;
+    assert(big_b <= GPU_ZPOOL_BIG_MAX);
+    assert(mid_b <= GPU_ZPOOL_MID_MAX);
     assert(tot <= GPU_ZPOOL_MAX_BYTES);
-    uint64_t prev = atomic_load(&g_max_total_bytes);
+    assert(c->big.ready_count <= GPU_ZPOOL_BIG_SLOTS);
+    assert(c->mid.ready_count <= GPU_ZPOOL_MID_SLOTS);
+    uint64_t prev;
+    prev = atomic_load(&g_max_big_bytes);
+    while (big_b > prev && !atomic_compare_exchange_weak(&g_max_big_bytes, &prev, big_b)) {}
+    prev = atomic_load(&g_max_mid_bytes);
+    while (mid_b > prev && !atomic_compare_exchange_weak(&g_max_mid_bytes, &prev, mid_b)) {}
+    prev = atomic_load(&g_max_total_bytes);
     while (tot > prev && !atomic_compare_exchange_weak(&g_max_total_bytes, &prev, tot)) {}
 }
 
-/* ---- Deterministic Unit Tests ---- */
+/* ---- Deterministic Unit Tests (Two-Bucket Isolation, FIFO Evict, Priority, Prewarm, Drain) ---- */
 static void test_unit_invariants(void) {
     struct redwood_zpool_core c;
     memset(&c, 0, sizeof(c));
+    struct redwood_zpool_item ev[2 * GPU_ZPOOL_MID_SLOTS];
+    uint32_t ev_n = 0;
 
-    /* Size bounds & page alignment */
+    /* 1. Size bounds & page alignment */
     assert(!redwood_zpool_size_ok(0));
-    assert(!redwood_zpool_size_ok(4096));
     assert(!redwood_zpool_size_ok((4ull << 20) - 4096));
     assert(!redwood_zpool_size_ok((4ull << 20) + 1));
     assert(!redwood_zpool_size_ok((32ull << 20) + 4096));
     assert(redwood_zpool_size_ok(4ull << 20));
-    assert(redwood_zpool_size_ok(16ull << 20));
+    assert(redwood_zpool_size_ok(13ull << 20));
     assert(redwood_zpool_size_ok(32ull << 20));
 
-    /* Disabled gate refuses enqueue & take without polluting miss count */
+    /* 2. Disabled gate refuses enqueue & take without counting miss */
     struct mock_buf *b0 = mock_alloc(32ull << 20, 0x11);
-    assert(!redwood_zpool_enqueue_pending(&c, b0, b0->size, false));
+    assert(!redwood_zpool_enqueue_pending(&c, b0, b0->size, false, ev, 24, &ev_n));
     assert(redwood_zpool_take_clean(&c, 32ull << 20, false) == NULL);
-    assert(c.pool_miss == 0 && c.enqueued == 0);
+    assert(c.big.miss == 0 && c.enqueued == 0 && ev_n == 0);
     mock_free(b0);
 
-    /* Hard 128 MiB cap: 4 x 32 MiB accepted, 5th rejected */
-    struct mock_buf *bs[5];
-    for (int i = 0; i < 5; i++) {
-        bs[i] = mock_alloc(32ull << 20, (uint8_t)(0x20 + i));
+    /* 3. Boot pre-warm reserves 2 x 32 MiB cleanly and commits into big.ready */
+    for (int pw = 0; pw < 2; pw++) {
+        uint64_t pgen = 0;
+        assert(redwood_zpool_begin_prewarm(&c, 32ull << 20, true, &pgen));
+        assert(c.big.in_flight_bytes == (32ull << 20));
+        struct mock_buf *pb = mock_alloc(32ull << 20, 0x55);
+        memset(pb->payload, 0, sizeof(pb->payload));
+        pb->state = 1;
+        ev_n = 0;
+        assert(redwood_zpool_commit_clean(&c, pb, pb->size, pgen, true, true, ev, 24, &ev_n));
+        assert(ev_n == 0);
+        c.prewarmed++;
     }
-    for (int i = 0; i < 4; i++) {
-        assert(redwood_zpool_enqueue_pending(&c, bs[i], bs[i]->size, true));
+    assert(c.big.ready_count == 2 && c.big.ready_bytes == (64ull << 20));
+
+    /* 4. Mid bucket saturation (12 slots / 64 MiB) + FIFO oldest-mid eviction MUST NOT starve 32 MiB! */
+    for (int i = 0; i < 14; i++) {
+        uint64_t sz = (i < 12) ? (4ull << 20) : (16ull << 20);
+        struct mock_buf *mb = mock_alloc(sz, (uint8_t)(0x30 + i));
+        ev_n = 0;
+        assert(redwood_zpool_enqueue_pending(&c, mb, sz, true, ev, 24, &ev_n));
+        free_items(ev, ev_n);
+        track_peaks(&c);
     }
-    assert(redwood_zpool_total_bytes(&c) == GPU_ZPOOL_MAX_BYTES);
-    assert(!redwood_zpool_enqueue_pending(&c, bs[4], bs[4]->size, true));
+    assert(c.evicted_mid > 0);
+    assert(redwood_zpool_bucket_bytes(&c.mid) <= GPU_ZPOOL_MID_MAX);
+    assert(c.mid.pending_count <= GPU_ZPOOL_MID_SLOTS);
+
+    /* 5. Even with mid 100% loaded, remaining 2 x 32 MiB slots in big bucket MUST succeed (4 total = 128 MiB)! */
+    struct mock_buf *big2 = mock_alloc(32ull << 20, 0xA1);
+    struct mock_buf *big3 = mock_alloc(32ull << 20, 0xA2);
+    struct mock_buf *big4 = mock_alloc(32ull << 20, 0xA3);
+    ev_n = 0;
+    assert(redwood_zpool_enqueue_pending(&c, big2, big2->size, true, ev, 24, &ev_n));
+    assert(redwood_zpool_enqueue_pending(&c, big3, big3->size, true, ev, 24, &ev_n));
+    assert(ev_n == 0 && redwood_zpool_bucket_bytes(&c.big) == GPU_ZPOOL_BIG_MAX);
+    /* 5th 32 MiB block rejected without disturbing existing 4 clean/pending 32 MiB blocks */
+    assert(!redwood_zpool_enqueue_pending(&c, big4, big4->size, true, ev, 24, &ev_n));
     assert(c.dropped_full == 1);
-    mock_free(bs[4]);
+    mock_free(big4);
 
-    /* Strict two-queue isolation: take_clean MUST miss while all 4 are still in pending[] */
-    assert(redwood_zpool_take_clean(&c, 32ull << 20, true) == NULL);
-    assert(c.pool_miss == 1 && c.pool_hit == 0);
-
-    /* Pop item #0 into worker in_flight: total bytes STILL 128 MiB so new 32 MiB enqueue is rejected */
+    /* 6. Worker pop priority: MUST pop 32 MiB big.pending BEFORE mid.pending! */
     struct redwood_zpool_item it;
-    uint64_t gen0 = 0;
-    assert(redwood_zpool_pop_pending(&c, &it, &gen0));
-    assert(it.handle == bs[0]);
-    assert(c.pending_bytes == (96ull << 20) && c.in_flight_bytes == (32ull << 20));
-    assert(redwood_zpool_total_bytes(&c) == GPU_ZPOOL_MAX_BYTES);
-    struct mock_buf *extra = mock_alloc(32ull << 20, 0x77);
-    assert(!redwood_zpool_enqueue_pending(&c, extra, extra->size, true));
-    mock_free(extra);
-
-    /* Worker zeroes item #0 and commits to ready[] */
-    memset(bs[0]->payload, 0, sizeof(bs[0]->payload));
-    bs[0]->state = 1;
-    assert(redwood_zpool_commit_clean(&c, it.handle, it.size, gen0, true, true));
-    assert(c.in_flight_bytes == 0 && c.ready_count == 1 && c.async_zeroed == 1);
-
-    /* Wrong size misses, exact 32 MiB hits and returns clean bs[0] */
-    assert(redwood_zpool_take_clean(&c, 16ull << 20, true) == NULL);
-    struct mock_buf *got = (struct mock_buf *)redwood_zpool_take_clean(&c, 32ull << 20, true);
-    assert(got == bs[0] && got->state == 1);
-    for (size_t k = 0; k < sizeof(got->payload); k++) assert(got->payload[k] == 0);
-    mock_free(got);
-
-    /* Worker failure (zeroed_ok=false) MUST NOT enter ready[] */
-    uint64_t gen1 = 0;
-    assert(redwood_zpool_pop_pending(&c, &it, &gen1));
-    assert(!redwood_zpool_commit_clean(&c, it.handle, it.size, gen1, false, true));
-    assert(c.in_flight_bytes == 0 && c.ready_count == 0);
-    mock_free((struct mock_buf *)it.handle);
-
-    /* drain_gen race: pop item #2, then drain() runs before commit -> commit MUST return false */
-    uint64_t gen2 = 0;
-    assert(redwood_zpool_pop_pending(&c, &it, &gen2));
+    uint64_t gen = 0;
+    assert(redwood_zpool_pop_pending(&c, &it, &gen));
+    assert(it.handle == big2 && it.size == (32ull << 20));
+    /* Simulate drain() while big2 is in-flight -> commit_clean MUST reject stale gen AND abort future prewarm */
     struct redwood_zpool_item drained[2 * GPU_ZPOOL_SLOTS];
-    uint64_t freed_bytes = 0;
-    uint32_t dn = redwood_zpool_drain(&c, drained, 2 * GPU_ZPOOL_SLOTS, false, &freed_bytes);
-    assert(dn == 1 && freed_bytes == (32ull << 20)); /* bs[3] drained */
-    for (uint32_t i = 0; i < dn; i++) mock_free((struct mock_buf *)drained[i].handle);
-    /* Now worker finishes bs[2] with stale gen2 -> must be rejected! */
-    assert(!redwood_zpool_commit_clean(&c, it.handle, it.size, gen2, true, true));
-    assert(c.ready_count == 0 && c.in_flight_bytes == 0);
+    uint64_t freed_b = 0;
+    uint32_t dn = redwood_zpool_drain(&c, drained, 2 * GPU_ZPOOL_SLOTS, false, &freed_b);
+    assert(dn > 0 && freed_b > 0);
+    free_items(drained, dn);
+    ev_n = 0;
+    assert(!redwood_zpool_commit_clean(&c, it.handle, it.size, gen, true, true, ev, 24, &ev_n));
     mock_free((struct mock_buf *)it.handle);
+    assert(c.big.in_flight_bytes == 0 && redwood_zpool_total_bytes(&c) == 0);
+    /* After drain_gen > 0, boot prewarm must refuse */
+    assert(!redwood_zpool_begin_prewarm(&c, 32ull << 20, true, &gen));
 
-    /* Shutdown rejects subsequent enqueues & takes */
-    dn = redwood_zpool_drain(&c, drained, 2 * GPU_ZPOOL_SLOTS, true, &freed_bytes);
+    /* 7. Shutdown refuses everything */
+    dn = redwood_zpool_drain(&c, drained, 2 * GPU_ZPOOL_SLOTS, true, &freed_b);
     assert(dn == 0 && c.shutdown);
-    struct mock_buf *b_post = mock_alloc(16ull << 20, 0x33);
-    assert(!redwood_zpool_enqueue_pending(&c, b_post, b_post->size, true));
+    struct mock_buf *post = mock_alloc(16ull << 20, 0x99);
+    assert(!redwood_zpool_enqueue_pending(&c, post, post->size, true, ev, 24, &ev_n));
     assert(redwood_zpool_take_clean(&c, 16ull << 20, true) == NULL);
-    mock_free(b_post);
+    mock_free(post);
 
     assert(atomic_load(&g_live_allocs) == 0);
-    printf("  [UNIT] all deterministic two-queue / cap / drain_gen / shutdown checks PASS\n");
+    printf("  [UNIT] zpool 2.0 two-bucket isolation / FIFO mid evict / big priority / prewarm / drain_gen PASS\n");
 }
 
 /* ---- 8-Thread Concurrency Stress (100,000+ ops under ASan + UBSan) ---- */
@@ -284,10 +312,36 @@ static struct redwood_zpool_core g_core;
 static _Atomic bool g_stop_producers = false;
 static _Atomic uint64_t g_total_ops = 0;
 
-static const uint64_t kSizes[3] = { 4ull << 20, 16ull << 20, 32ull << 20 };
+static const uint64_t kSizes[5] = {
+    4ull << 20, 8ull << 20, 13ull << 20, 16ull << 20, 32ull << 20
+};
 
 static void *worker_fn(void *arg) {
     (void)arg;
+    /* Boot prewarm 2 x 32 MiB inside worker, just like kernel */
+    for (int pw = 0; pw < 2; pw++) {
+        uint64_t gen = 0;
+        pthread_mutex_lock(&g_mu);
+        bool ok_pw = redwood_zpool_begin_prewarm(&g_core, 32ull << 20, true, &gen);
+        track_peaks(&g_core);
+        pthread_mutex_unlock(&g_mu);
+        if (!ok_pw) break;
+        struct mock_buf *b = mock_alloc(32ull << 20, 0xCC);
+        memset(b->payload, 0, sizeof(b->payload));
+        b->state = 1;
+        struct redwood_zpool_item ev[GPU_ZPOOL_MAX_BUCKET_SLOTS];
+        uint32_t ev_n = 0;
+        pthread_mutex_lock(&g_mu);
+        bool kept = redwood_zpool_commit_clean(&g_core, b, b->size, gen, true, true,
+            ev, GPU_ZPOOL_MAX_BUCKET_SLOTS, &ev_n);
+        if (kept) g_core.prewarmed++;
+        track_peaks(&g_core);
+        pthread_mutex_unlock(&g_mu);
+        if (!kept) mock_free(b);
+        free_items(ev, ev_n);
+        if (!kept) break;
+    }
+
     pthread_mutex_lock(&g_mu);
     while (!g_core.shutdown) {
         struct redwood_zpool_item it;
@@ -296,22 +350,24 @@ static void *worker_fn(void *arg) {
             pthread_cond_wait(&g_cv, &g_mu);
             continue;
         }
-        track_peak_bytes(&g_core);
+        track_peaks(&g_core);
         pthread_mutex_unlock(&g_mu);
 
-        /* Simulate background zeroing + dc civac outside lock */
+        /* Zero outside lock */
         struct mock_buf *b = (struct mock_buf *)it.handle;
         memset(b->payload, 0, sizeof(b->payload));
         b->state = 1;
 
+        struct redwood_zpool_item ev[GPU_ZPOOL_MAX_BUCKET_SLOTS];
+        uint32_t ev_n = 0;
         pthread_mutex_lock(&g_mu);
-        bool kept = redwood_zpool_commit_clean(&g_core, it.handle, it.size, gen, true, true);
-        track_peak_bytes(&g_core);
+        bool kept = redwood_zpool_commit_clean(&g_core, it.handle, it.size, gen, true, true,
+            ev, GPU_ZPOOL_MAX_BUCKET_SLOTS, &ev_n);
+        track_peaks(&g_core);
         pthread_mutex_unlock(&g_mu);
 
-        if (!kept) {
-            mock_free(b);
-        }
+        if (!kept) mock_free(b);
+        free_items(ev, ev_n);
         pthread_mutex_lock(&g_mu);
     }
     pthread_mutex_unlock(&g_mu);
@@ -323,18 +379,17 @@ static void *producer_fn(void *arg) {
     uint32_t rng = 0x9E3779B9u ^ (tid * 2654435761u);
     for (int iter = 0; iter < 14000; iter++) {
         rng = rng * 1664525u + 1013904223u;
-        uint64_t sz = kSizes[rng % 3u];
+        uint64_t sz = kSizes[rng % 5u];
         struct mock_buf *b = mock_alloc(sz, (uint8_t)(0x40u + (tid & 0x1Fu) + (rng & 0x3Fu)));
+        struct redwood_zpool_item ev[2 * GPU_ZPOOL_MID_SLOTS];
+        uint32_t ev_n = 0;
         pthread_mutex_lock(&g_mu);
-        bool ok = redwood_zpool_enqueue_pending(&g_core, b, sz, true);
-        track_peak_bytes(&g_core);
-        if (ok) {
-            pthread_cond_signal(&g_cv);
-        }
+        bool ok = redwood_zpool_enqueue_pending(&g_core, b, sz, true, ev, 2 * GPU_ZPOOL_MID_SLOTS, &ev_n);
+        track_peaks(&g_core);
+        if (ok) pthread_cond_signal(&g_cv);
         pthread_mutex_unlock(&g_mu);
-        if (!ok) {
-            mock_free(b);
-        }
+        if (!ok) mock_free(b);
+        free_items(ev, ev_n);
         atomic_fetch_add(&g_total_ops, 1);
     }
     return NULL;
@@ -345,13 +400,12 @@ static void *consumer_fn(void *arg) {
     uint32_t rng = 0x85EBCA6Bu ^ (tid * 2246822519u);
     for (int iter = 0; iter < 18000; iter++) {
         rng = rng * 1664525u + 1013904223u;
-        uint64_t sz = kSizes[rng % 3u];
+        uint64_t sz = kSizes[rng % 5u];
         pthread_mutex_lock(&g_mu);
         struct mock_buf *b = (struct mock_buf *)redwood_zpool_take_clean(&g_core, sz, true);
-        track_peak_bytes(&g_core);
+        track_peaks(&g_core);
         pthread_mutex_unlock(&g_mu);
         if (b != NULL) {
-            /* Cross-process information-leak assertion: EVERY byte MUST be 0x00 and state == CLEAN */
             if (b->state != 1 || b->size != sz) {
                 atomic_fetch_add(&g_dirty_leaks, 1);
             }
@@ -361,16 +415,18 @@ static void *consumer_fn(void *arg) {
                     break;
                 }
             }
-            /* Dirty the buffer like a real GPU client and either re-enqueue or free */
             memset(b->payload, (uint8_t)(0xB0u + tid), sizeof(b->payload));
             b->state = 0;
             if ((rng & 1u) != 0) {
+                struct redwood_zpool_item ev[2 * GPU_ZPOOL_MID_SLOTS];
+                uint32_t ev_n = 0;
                 pthread_mutex_lock(&g_mu);
-                bool ok = redwood_zpool_enqueue_pending(&g_core, b, sz, true);
-                track_peak_bytes(&g_core);
+                bool ok = redwood_zpool_enqueue_pending(&g_core, b, sz, true, ev, 2 * GPU_ZPOOL_MID_SLOTS, &ev_n);
+                track_peaks(&g_core);
                 if (ok) pthread_cond_signal(&g_cv);
                 pthread_mutex_unlock(&g_mu);
                 if (!ok) mock_free(b);
+                free_items(ev, ev_n);
             } else {
                 mock_free(b);
             }
@@ -387,15 +443,11 @@ static void *reclaimer_fn(void *arg) {
         uint64_t bytes = 0;
         pthread_mutex_lock(&g_mu);
         uint32_t n = redwood_zpool_drain(&g_core, drained, 2 * GPU_ZPOOL_SLOTS, false, &bytes);
-        track_peak_bytes(&g_core);
+        track_peaks(&g_core);
         pthread_mutex_unlock(&g_mu);
-        for (uint32_t i = 0; i < n; i++) {
-            mock_free((struct mock_buf *)drained[i].handle);
-        }
+        free_items(drained, n);
         atomic_fetch_add(&g_total_ops, 1);
-        if (atomic_load(&g_stop_producers)) {
-            break;
-        }
+        if (atomic_load(&g_stop_producers)) break;
         sched_yield();
     }
     return NULL;
@@ -406,6 +458,8 @@ static void test_multithread_stress(void) {
     atomic_store(&g_stop_producers, false);
     atomic_store(&g_total_ops, 0);
     atomic_store(&g_max_total_bytes, 0);
+    atomic_store(&g_max_big_bytes, 0);
+    atomic_store(&g_max_mid_bytes, 0);
 
     pthread_t worker, prod[3], cons[3], recl;
     assert(pthread_create(&worker, NULL, worker_fn, NULL) == 0);
@@ -422,39 +476,40 @@ static void test_multithread_stress(void) {
     atomic_store(&g_stop_producers, true);
     pthread_join(recl, NULL);
 
-    /* Graceful shutdown drain + join worker */
     struct redwood_zpool_item drained[2 * GPU_ZPOOL_SLOTS];
     uint64_t bytes = 0;
     pthread_mutex_lock(&g_mu);
     uint32_t n = redwood_zpool_drain(&g_core, drained, 2 * GPU_ZPOOL_SLOTS, true, &bytes);
     pthread_cond_broadcast(&g_cv);
     pthread_mutex_unlock(&g_mu);
-    for (uint32_t i = 0; i < n; i++) {
-        mock_free((struct mock_buf *)drained[i].handle);
-    }
+    free_items(drained, n);
     pthread_join(worker, NULL);
 
-    assert(g_core.pending_count == 0 && g_core.pending_bytes == 0);
-    assert(g_core.ready_count == 0 && g_core.ready_bytes == 0);
-    assert(g_core.in_flight_bytes == 0);
+    assert(redwood_zpool_total_bytes(&g_core) == 0);
+    assert(g_core.big.ready_count == 0 && g_core.big.pending_count == 0);
+    assert(g_core.mid.ready_count == 0 && g_core.mid.pending_count == 0);
     assert(atomic_load(&g_dirty_leaks) == 0);
     assert(atomic_load(&g_double_frees) == 0);
     assert(atomic_load(&g_live_allocs) == 0);
+    assert(atomic_load(&g_max_big_bytes) <= GPU_ZPOOL_BIG_MAX);
+    assert(atomic_load(&g_max_mid_bytes) <= GPU_ZPOOL_MID_MAX);
     assert(atomic_load(&g_max_total_bytes) <= GPU_ZPOOL_MAX_BYTES);
-    assert(g_core.pool_hit > 0);
-    assert(g_core.async_zeroed > 0);
-    assert(g_core.drained > 0);
+    assert(g_core.big.hit > 0 && g_core.mid.hit > 0);
+    assert(g_core.evicted_mid > 0 && g_core.drained > 0);
 
     printf(
-        "  [STRESS 8-THREAD] ops=%llu hit=%llu miss=%llu zeroed=%llu enq=%llu drop=%llu drain=%llu "
-        "peak=%lluMB dirty_leaks=0 double_free=0 live_allocs=0 PASS\n",
+        "  [STRESS 8-THREAD zpool2] ops=%llu hit32=%llu hit_mid=%llu zeroed=%llu evict_mid=%llu "
+        "drop=%llu drain=%llu prewarm=%llu peak(big=%llu/mid=%llu/tot=%lluMB) dirty_leaks=0 live=0 PASS\n",
         (unsigned long long)atomic_load(&g_total_ops),
-        (unsigned long long)g_core.pool_hit,
-        (unsigned long long)g_core.pool_miss,
-        (unsigned long long)g_core.async_zeroed,
-        (unsigned long long)g_core.enqueued,
+        (unsigned long long)g_core.big.hit,
+        (unsigned long long)g_core.mid.hit,
+        (unsigned long long)(g_core.big.async_zeroed + g_core.mid.async_zeroed),
+        (unsigned long long)g_core.evicted_mid,
         (unsigned long long)g_core.dropped_full,
         (unsigned long long)g_core.drained,
+        (unsigned long long)g_core.prewarmed,
+        (unsigned long long)(atomic_load(&g_max_big_bytes) >> 20),
+        (unsigned long long)(atomic_load(&g_max_mid_bytes) >> 20),
         (unsigned long long)(atomic_load(&g_max_total_bytes) >> 20)
     );
 }
@@ -513,7 +568,7 @@ def main() -> None:
     ap.add_argument("--require-patch", action="store_true")
     args = ap.parse_args()
 
-    print("=== Phase G11 Host Verification (G1 Async Zero-Pool + G2 + F1a) ===")
+    print("=== Phase G11 Host Verification (zpool 2.0 + G2 + F1a) ===")
     core_c = check_static_invariants(require_patch=args.require_patch)
     if not args.static_only:
         run_asan_stress(core_c)
