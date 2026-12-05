@@ -116,6 +116,24 @@ rw_sb_deck_to_fs_should_flatten(long direction, bool is_updating_layout)
 	return direction == 0 && is_updating_layout;
 }
 
+/* ---- Pure v26 SpringBoard slider dark-poll cadence helper (host-testable) ---- */
+#define RW_SLIDER_POLL_US           50000u  /* 50 ms bright (~0.003% CPU; <50 ms UI reaction) */
+#define RW_SLIDER_POLL_DARK_US      400000u /* v26: 400 ms (2.5 Hz) dark standby (matches 200 ms kernel poll) */
+
+#define RW_SLIDER_FLAG_MUTED        (1ULL << 0)
+#define RW_SLIDER_FLAG_USABLE       (1ULL << 1)
+#define RW_SLIDER_FLAG_IOS_HAPTIC   (1ULL << 2)
+#define RW_SLIDER_FLAG_SIMULATED    (1ULL << 3)
+#define RW_SLIDER_FLAG_INIT         (1ULL << 4)
+#define RW_SLIDER_FLAG_PANEL_DARK   (1ULL << 5)
+
+static inline uint32_t
+rw_sb_slider_poll_us(uint64_t ev)
+{
+	return (ev & RW_SLIDER_FLAG_PANEL_DARK) ? RW_SLIDER_POLL_DARK_US : RW_SLIDER_POLL_US;
+}
+/* ---- End pure v26 SpringBoard slider dark-poll cadence helper ---- */
+
 #ifndef RW_T112_HOST_TEST
 
 #include <CoreFoundation/CoreFoundation.h>
@@ -374,15 +392,8 @@ rw_sb_fast_shutdown_fixes(const char *name)
 
 /* ---- Step 27A: RedMagic side physical slider -> native iOS 26 Silent/Ring UI (SpringBoard only) ---- */
 
-#define RW_SLIDER_POLL_US           50000u  /* 50 ms (~0.003% CPU; <50 ms UI reaction) */
 #define RW_SLIDER_HUD_HOLD_MS       2200LL  /* Native Dynamic Island / Top Pill visibility window */
 #define RW_SLIDER_SYNC_DELAY_MS     120LL   /* Post-AVSC belt-and-suspenders element sync */
-
-#define RW_SLIDER_FLAG_MUTED        (1ULL << 0)
-#define RW_SLIDER_FLAG_USABLE       (1ULL << 1)
-#define RW_SLIDER_FLAG_IOS_HAPTIC   (1ULL << 2)
-#define RW_SLIDER_FLAG_SIMULATED    (1ULL << 3)
-#define RW_SLIDER_FLAG_INIT         (1ULL << 4)
 
 static id g_slider_preview;                 /* Main-queue-only retained SBSystemActionPreviewAssertion */
 static uint64_t g_slider_preview_gen;       /* Main-queue-only monotonic dismissal generation */
@@ -596,7 +607,7 @@ rw_sb_slider_watch_thread(void *arg)
 				/* Record initial sequence silently on SpringBoard startup (#262 silent boot!). */
 				last_seq = seq;
 				latched = true;
-				say("[redwood26] slider-watch ready (boot seq=%llu state=%s usable=%u init=%u)\n",
+				say("[redwood26] slider-watch ready (boot seq=%llu state=%s usable=%u init=%u dark_poll=400ms)\n",
 				    (unsigned long long)seq,
 				    (ev & RW_SLIDER_FLAG_MUTED) ? "SILENT" : "RING",
 				    (unsigned)((ev & RW_SLIDER_FLAG_USABLE) ? 1u : 0u),
@@ -610,7 +621,7 @@ rw_sb_slider_watch_thread(void *arg)
 					rw_sb_apply_slider_main(seq, muted, ios_fb, simulated, 6);
 				});
 			}
-			usleep(RW_SLIDER_POLL_US);
+			usleep(rw_sb_slider_poll_us(ev));
 		} else {
 			if (errno == ENOENT) {
 				enoent_cnt++;

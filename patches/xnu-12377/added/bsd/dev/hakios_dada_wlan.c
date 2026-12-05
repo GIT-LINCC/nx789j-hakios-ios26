@@ -397,7 +397,8 @@ wlan_bright_touch_scan_coalesce_ms(bool touch_active, uint32_t base_ms)
 }
 /* ---- End pure Wave-4 active-touch Wi-Fi scan coalescing helper ---------------------------------- */
 
-static volatile uint32_t wlan_dark_scan_ms = 60000u;
+static volatile uint32_t wlan_dark_scan_ms = 180000u;
+static bool wlan_dark_scan_bootarg_checked;
 
 static int
 sysctl_nx789j_wifi_dark_scan_ms(__unused struct sysctl_oid *oidp, __unused void *arg1,
@@ -475,6 +476,13 @@ sta_scan(const struct redwood_sta_scan *what)
 		if (s.state < NW_STA_AUTH && !named && last_air_scan_ms != 0) {
 			extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
 			extern uint64_t redwood_touch_last __attribute__((weak));
+			if (!wlan_dark_scan_bootarg_checked) {
+				uint32_t ov = 0u;
+				wlan_dark_scan_bootarg_checked = true;
+				if (PE_parse_boot_argn("wifi_dark_scan_ms", &ov, sizeof(ov)) && ov <= 300000u) {
+					wlan_dark_scan_ms = ov;
+				}
+			}
 			bool dark = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
 			uint32_t win_ms = wlan_unjoined_scan_coalesce_ms(dark, wlan_dark_scan_ms);
 

@@ -2574,14 +2574,61 @@ adsp_link_wake(bool reset_play_only)
 	}
 }
 
+void redwood_adsp_panel_wake(void);
+void
+redwood_adsp_panel_wake(void)
+{
+	adsp_link_wake(false);
+}
+
+/* ---- Pure v26 ADSP deep dark link cadence & coalescing leeway (host-testable, FP_ARITH=0) ---- */
+#define ADSP_DARK_IDLE_DEFAULT_MS 200u
+#define ADSP_DARK_IDLE_MIN_MS     50u
+#define ADSP_DARK_IDLE_MAX_MS     500u
+
+static inline uint32_t
+redwood_adsp_link_wait_us_v26(uint32_t base_us, unsigned idle_loops, bool dark,
+    uint32_t sync_waiters, bool only_play_done, uint32_t deep_ms)
+{
+	if (dark && sync_waiters == 0u && !only_play_done && idle_loops >= 100u && base_us == 50000u) {
+		uint32_t ms = deep_ms;
+		if (ms < ADSP_DARK_IDLE_MIN_MS) {
+			ms = ADSP_DARK_IDLE_MIN_MS;
+		} else if (ms > ADSP_DARK_IDLE_MAX_MS) {
+			ms = ADSP_DARK_IDLE_MAX_MS;
+		}
+		return ms * 1000u;
+	}
+	return base_us;
+}
+
+static inline uint32_t
+adsp_link_dark_leeway_us(uint32_t wait_us, bool dark, bool coalesce)
+{
+	if (!dark || !coalesce || wait_us < 50000u) {
+		return 0u;
+	}
+	uint32_t lw = wait_us / 4u;
+	return (lw > 50000u) ? 50000u : lw;
+}
+/* ---- End pure v26 ADSP deep dark link cadence & coalescing leeway ---- */
+
 static void
-adsp_link_sleep_us(uint32_t wait_us, uint32_t seen_gen)
+adsp_link_sleep_us(uint32_t wait_us, uint32_t seen_gen, uint32_t leeway_us)
 {
 	if (leaving) {
 		delay(wait_us);
 		return;
 	}
-	assert_wait_timeout((event_t)&link_wait_ev, THREAD_INTERRUPTIBLE, wait_us, NSEC_PER_USEC);
+	if (leeway_us != 0u) {
+		uint64_t deadline = 0, leeway_abs = 0;
+		clock_interval_to_deadline(wait_us, NSEC_PER_USEC, &deadline);
+		nanoseconds_to_absolutetime((uint64_t)leeway_us * NSEC_PER_USEC, &leeway_abs);
+		assert_wait_deadline_with_leeway((event_t)&link_wait_ev, THREAD_INTERRUPTIBLE,
+		    TIMEOUT_URGENCY_SYS_BACKGROUND | TIMEOUT_URGENCY_LEEWAY, deadline, leeway_abs);
+	} else {
+		assert_wait_timeout((event_t)&link_wait_ev, THREAD_INTERRUPTIBLE, wait_us, NSEC_PER_USEC);
+	}
 	if (!link_wanted || __atomic_load_n(&link_kick_gen, __ATOMIC_ACQUIRE) != seen_gen) {
 		clear_wait(current_thread(), THREAD_AWAKENED);
 		return;
@@ -4762,19 +4809,25 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 	extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
 	unsigned idle_loops = 0;
 	uint32_t loop_kick_gen = __atomic_load_n(&link_kick_gen, __ATOMIC_ACQUIRE);
+	uint32_t dark_idle_ms = ADSP_DARK_IDLE_DEFAULT_MS;
+	uint32_t v26_coal = 1u;
 
+	(void)PE_parse_boot_argn("adsp_dark_idle_ms", &dark_idle_ms, sizeof(dark_idle_ms));
+	(void)PE_parse_boot_argn("v26_dark_coalesce", &v26_coal, sizeof(v26_coal));
 	__atomic_store_n(&link_idle_loops_atomic, 0u, __ATOMIC_RELEASE);
 	__atomic_store_n(&link_only_play_done, 0u, __ATOMIC_RELEASE);
 	bzero(&last, sizeof(last));
 	dsp_words(&last);
 	while (link_wanted) {
 		bool dark = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
+		bool coalesce = (v26_coal != 0u);
 		uint32_t sync_w = __atomic_load_n(&apr_sync_waiters, __ATOMIC_ACQUIRE);
 		bool only_play = __atomic_load_n(&link_only_play_done, __ATOMIC_ACQUIRE) != 0u;
-		uint32_t wait_us = redwood_adsp_link_wait_us(idle_loops, dark, sync_w, only_play);
+		uint32_t base_us = redwood_adsp_link_wait_us(idle_loops, dark, sync_w, only_play);
+		uint32_t wait_us = redwood_adsp_link_wait_us_v26(base_us, idle_loops, dark, sync_w, only_play, dark_idle_ms);
 		uint32_t cur_kick;
 
-		adsp_link_sleep_us(wait_us, loop_kick_gen);
+		adsp_link_sleep_us(wait_us, loop_kick_gen, adsp_link_dark_leeway_us(wait_us, dark, coalesce));
 		cur_kick = __atomic_load_n(&link_kick_gen, __ATOMIC_ACQUIRE);
 		if (cur_kick != loop_kick_gen) {
 			/* Outbound TX kicked us out of deep sleep: stay at 1 ms poll until reply arrives */

@@ -9073,8 +9073,45 @@ m1_gsi_irq_wake_cb(__unused void *opaque)
 	mpss_m1_wake_irq();
 }
 
+void mpss_m1_panel_wake(void);
+void
+mpss_m1_panel_wake(void)
+{
+	mpss_m1_wake();
+}
+
+/* ---- Pure v26 MPSS dark GSI-IRQ fallback cadence & coalescing leeway (host-testable, FP_ARITH=0) ---- */
+#define MPSS_M1_V26_DARK_IRQ_DEFAULT_MS 250U
+#define MPSS_M1_V26_DARK_IRQ_MAX_MS     500U
+
+static inline uint32_t
+mpss_m1_idle_wait_v26(uint32_t irq_wait_ms, bool dark_backoff, bool gsi_irq_armed, uint32_t dark_irq_ms)
+{
+	if (dark_backoff && gsi_irq_armed && irq_wait_ms == MPSS_M1_SLEEP_DARK_IRQ_MS) {
+		uint32_t ms = dark_irq_ms;
+		if (ms < MPSS_M1_SLEEP_DARK_IRQ_MS) {
+			ms = MPSS_M1_SLEEP_DARK_IRQ_MS;
+		} else if (ms > MPSS_M1_V26_DARK_IRQ_MAX_MS) {
+			ms = MPSS_M1_V26_DARK_IRQ_MAX_MS;
+		}
+		return ms;
+	}
+	return irq_wait_ms;
+}
+
+static inline uint32_t
+mpss_m1_dark_leeway_ms(uint32_t wait_ms, bool dark_backoff, bool coalesce)
+{
+	if (!dark_backoff || !coalesce || wait_ms < MPSS_M1_SLEEP_DARK_MS) {
+		return 0U;
+	}
+	uint32_t lw = wait_ms / 4U;
+	return (lw > 60U) ? 60U : lw;
+}
+/* ---- End pure v26 MPSS dark GSI-IRQ fallback cadence & coalescing leeway ---- */
+
 static bool
-mpss_m1_wait_ms(uint32_t ms)
+mpss_m1_wait_ms_leeway(uint32_t ms, uint32_t leeway_ms)
 {
 	uint64_t deadline = 0ULL;
 
@@ -9092,7 +9129,14 @@ mpss_m1_wait_ms(uint32_t ms)
 		return true;
 	}
 	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
-	assert_wait_deadline((event_t)&mpss_m1_wake_event, THREAD_UNINT, deadline);
+	if (leeway_ms != 0U) {
+		uint64_t leeway_abs = 0ULL;
+		nanoseconds_to_absolutetime((uint64_t)leeway_ms * NSEC_PER_MSEC, &leeway_abs);
+		assert_wait_deadline_with_leeway((event_t)&mpss_m1_wake_event, THREAD_UNINT,
+		    TIMEOUT_URGENCY_SYS_BACKGROUND | TIMEOUT_URGENCY_LEEWAY, deadline, leeway_abs);
+	} else {
+		assert_wait_deadline((event_t)&mpss_m1_wake_event, THREAD_UNINT, deadline);
+	}
 	if (__atomic_load_n(&mpss_m1_stop_req, __ATOMIC_ACQUIRE) != 0U ||
 	    __atomic_exchange_n(&mpss_m1_wake_pending, 0U, __ATOMIC_ACQ_REL) != 0U) {
 		clear_wait(current_thread(), THREAD_AWAKENED);
@@ -9101,6 +9145,12 @@ mpss_m1_wait_ms(uint32_t ms)
 	wait_result_t wr = thread_block(THREAD_CONTINUE_NULL);
 	return (__atomic_exchange_n(&mpss_m1_wake_pending, 0U, __ATOMIC_ACQ_REL) != 0U) ||
 	    (wr == THREAD_AWAKENED);
+}
+
+static bool __attribute__((unused))
+mpss_m1_wait_ms(uint32_t ms)
+{
+	return mpss_m1_wait_ms_leeway(ms, 0U);
 }
 
 static int
@@ -12726,9 +12776,23 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 					}
 				}
 				ipa_arm_retries = 0U;
-				uint32_t wait_ms = mpss_m1_idle_wait_with_irq(base_wait_ms,
-				    idle_st.dark_backoff, ipa_irq_armed);
-				prev_woken = mpss_m1_wait_ms(wait_ms);
+				{
+					static bool v26_mpss_cfg_done;
+					static uint32_t v26_dark_irq_ms = MPSS_M1_V26_DARK_IRQ_DEFAULT_MS;
+					static uint32_t v26_coal = 1U;
+					if (!v26_mpss_cfg_done) {
+						v26_mpss_cfg_done = true;
+						(void)PE_parse_boot_argn("mpss_dark_irq_ms", &v26_dark_irq_ms, sizeof(v26_dark_irq_ms));
+						(void)PE_parse_boot_argn("v26_dark_coalesce", &v26_coal, sizeof(v26_coal));
+					}
+					bool coalesce = (v26_coal != 0U);
+					uint32_t irq_wait_ms = mpss_m1_idle_wait_with_irq(base_wait_ms,
+					    idle_st.dark_backoff, ipa_irq_armed);
+					uint32_t wait_ms = mpss_m1_idle_wait_v26(irq_wait_ms,
+					    idle_st.dark_backoff, ipa_irq_armed, v26_dark_irq_ms);
+					prev_woken = mpss_m1_wait_ms_leeway(wait_ms,
+					    mpss_m1_dark_leeway_ms(wait_ms, idle_st.dark_backoff, coalesce));
+				}
 				if (ipa_irq_armed) {
 					irq_fired_prev = hakios_ipa_gsi_irq_disarm();
 				}

@@ -44,9 +44,11 @@
  */
 #include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
+#include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <sys/redwood_input.h>
 #include <sys/sysctl.h>
@@ -590,8 +592,12 @@ static int
 sysctl_nx789j_slider_event(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
     struct sysctl_req *req)
 {
+	extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
 	uint64_t val = rm_slider_pack_event();
 
+	if (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off()) {
+		val |= (1ULL << 5); /* v26 RW_SLIDER_FLAG_PANEL_DARK (backward-compatible reserved bit 5) */
+	}
 	return SYSCTL_OUT(req, &val, sizeof(val));
 }
 
@@ -771,6 +777,59 @@ redwood_buttons_poll_ms(bool panel_dark, bool active_or_pending)
 }
 /* ---- End pure button dark-poll cadence --------------------------------------------------------- */
 
+/* ---- Pure v26 button dark coalescing leeway helper (host-testable, FP_ARITH=0) ----------------- */
+static inline uint32_t
+redwood_buttons_dark_leeway_ms(uint32_t pause_ms, bool panel_dark, bool active_or_pending, bool coalesce)
+{
+	if (!panel_dark || active_or_pending || !coalesce || pause_ms < 200u) {
+		return 0u;
+	}
+	/* 40 ms coalescing leeway lets 200 ms button poll piggyback on 200 ms BT/ADSP dark wakeup slots
+	 * without slowing 200 ms base poll or 10 ms 2-sample confirm (preserves 55 ms power-tap UX). */
+	return 40u;
+}
+/* ---- End pure v26 button dark coalescing leeway helper ----------------------------------------- */
+
+static int buttons_wait_ev;
+static volatile uint32_t buttons_panel_wake_pending;
+
+void redwood_buttons_panel_wake(void);
+void
+redwood_buttons_panel_wake(void)
+{
+	if (!ml_get_interrupts_enabled()) {
+		return;
+	}
+	if (__atomic_exchange_n(&buttons_panel_wake_pending, 1u, __ATOMIC_ACQ_REL) == 0u) {
+		thread_wakeup((event_t)&buttons_wait_ev);
+	}
+}
+
+static void
+buttons_wait_ms(uint32_t pause_ms, uint32_t leeway_ms)
+{
+	if (leeway_ms == 0u) {
+		__atomic_store_n(&buttons_panel_wake_pending, 0u, __ATOMIC_RELEASE);
+		delay_for_interval(pause_ms, NSEC_PER_MSEC);
+		return;
+	}
+	if (__atomic_exchange_n(&buttons_panel_wake_pending, 0u, __ATOMIC_ACQ_REL) != 0u) {
+		return;
+	}
+	uint64_t deadline = 0, leeway_abs = 0;
+	clock_interval_to_deadline(pause_ms, NSEC_PER_MSEC, &deadline);
+	nanoseconds_to_absolutetime((uint64_t)leeway_ms * NSEC_PER_MSEC, &leeway_abs);
+	assert_wait_deadline_with_leeway((event_t)&buttons_wait_ev, THREAD_UNINT,
+	    TIMEOUT_URGENCY_SYS_BACKGROUND | TIMEOUT_URGENCY_LEEWAY, deadline, leeway_abs);
+	if (__atomic_load_n(&buttons_panel_wake_pending, __ATOMIC_ACQUIRE) != 0u) {
+		clear_wait(current_thread(), THREAD_AWAKENED);
+		__atomic_store_n(&buttons_panel_wake_pending, 0u, __ATOMIC_RELEASE);
+		return;
+	}
+	(void)thread_block(THREAD_CONTINUE_NULL);
+	__atomic_store_n(&buttons_panel_wake_pending, 0u, __ATOMIC_RELEASE);
+}
+
 static void
 buttons_thread(void *parameter, __unused wait_result_t result)
 {
@@ -854,7 +913,14 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 		}
 		{
 			extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
+			static bool v26_btn_cfg_done;
+			static uint32_t v26_coal = 1u;
+			if (!v26_btn_cfg_done) {
+				v26_btn_cfg_done = true;
+				(void)PE_parse_boot_argn("v26_dark_coalesce", &v26_coal, sizeof(v26_coal));
+			}
 			bool dark = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
+			bool coalesce = (v26_coal != 0u);
 			bool active_or_pending =
 			    power.down || volume_up.down || volume_down.down ||
 			    (power.usable && power.last != power.down) ||
@@ -864,7 +930,8 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 			    (rm_slider.usable && rm_slider.cand_valid &&
 			        (!rm_slider.initialized || rm_slider.cand_muted != rm_slider.muted));
 			uint32_t pause_ms = redwood_buttons_poll_ms(dark, active_or_pending);
-			delay_for_interval(pause_ms, NSEC_PER_MSEC);
+			uint32_t leeway_ms = redwood_buttons_dark_leeway_ms(pause_ms, dark, active_or_pending, coalesce);
+			buttons_wait_ms(pause_ms, leeway_ms);
 		}
 	}
 out:

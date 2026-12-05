@@ -31,6 +31,7 @@
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
+#include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include <sys/hakios_rpmh.h>
@@ -554,6 +555,16 @@ fan_signal_worker(void)
 	g_wake_pending = true;
 	wakeup(&fan_wake_chan);
 	lck_mtx_unlock(&fan_lock);
+}
+
+void redwood_rm_fan_panel_wake(void);
+void
+redwood_rm_fan_panel_wake(void)
+{
+	if (!g_ready || g_leaving || !ml_get_interrupts_enabled()) {
+		return;
+	}
+	fan_signal_worker();
 }
 
 static void
@@ -1145,8 +1156,8 @@ fan_thread(__unused void *param, __unused wait_result_t result)
 			fan_wait_interruptible(1000u);
 		} else {
 			tach_div = 0;
-			/* Idle OFF & auto==0: 10s deep sleep (0.1 Hz vs 4 Hz; instant wake on sysctl). */
-			fan_wait_interruptible((auto_mode > 0 || manual > 0) ? 1000u : 10000u);
+			/* Dark paused or idle OFF & auto==0: 10s deep sleep (0.1 Hz; instant wake on sysctl or panel-on). */
+			fan_wait_interruptible((!panel_off && (auto_mode > 0 || manual > 0)) ? 1000u : 10000u);
 		}
 	}
 	thread_terminate(current_thread());

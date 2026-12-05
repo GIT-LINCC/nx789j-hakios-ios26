@@ -787,6 +787,35 @@ answer_message(xpc_object_t message)
 }
 
 static struct bt_route_fsm g_bt_route_fsm;
+static dispatch_source_t g_route_timer;
+static uint32_t g_route_timer_ms = 250u;
+
+/* ---- Pure v26 bluetool adaptive route-poll cadence (host-testable, FP_ARITH=0) ---- */
+#define BT_ROUTE_POLL_ACTIVE_MS     250u
+#define BT_ROUTE_POLL_IDLE_MS       2000u
+#define BT_ROUTE_LEEWAY_ACTIVE_MS   50u
+#define BT_ROUTE_LEEWAY_IDLE_MS     500u
+
+static inline uint32_t
+bluetool_route_poll_interval_ms(const struct bt_audio_link_state *lnk,
+    const struct bt_route_fsm *fsm, uint32_t cur_route)
+{
+	if (lnk == NULL || fsm == NULL) {
+		return BT_ROUTE_POLL_IDLE_MS;
+	}
+	bool link_active = (lnk->acl != 0u || lnk->sco != 0u || lnk->iso != 0u ||
+	    lnk->a2dp != 0u || lnk->hint != 0u);
+	bool route_active = (fsm->active_bt_route != 0u || fsm->exit_debounce != 0u ||
+	    cur_route == BT_AUDIO_ROUTE_BT_A2DP || cur_route == BT_AUDIO_ROUTE_BT_HFP);
+	return (link_active || route_active) ? BT_ROUTE_POLL_ACTIVE_MS : BT_ROUTE_POLL_IDLE_MS;
+}
+
+static inline uint32_t
+bluetool_route_poll_leeway_ms(uint32_t interval_ms)
+{
+	return (interval_ms >= BT_ROUTE_POLL_IDLE_MS) ? BT_ROUTE_LEEWAY_IDLE_MS : BT_ROUTE_LEEWAY_ACTIVE_MS;
+}
+/* ---- End pure v26 bluetool adaptive route-poll cadence ---- */
 
 static void
 write_bt_audio_state_file(uint32_t route, const struct bt_audio_link_state *lnk)
@@ -845,7 +874,18 @@ bt_audio_route_poll_tick(void)
 		fprintf(stderr, "bluetool: bt audio route %u -> %u (a2dp=%u/%u sco=%u/%u rc=%d)\n",
 		    cur_route, target, lnk.a2dp, lnk.a2dp_codec, lnk.sco, lnk.hfp_codec, rc);
 		if (rc == 0) {
+			cur_route = target;
 			write_bt_audio_state_file(target, &lnk);
+		}
+	}
+	if (g_route_timer != NULL) {
+		uint32_t want_ms = bluetool_route_poll_interval_ms(&lnk, &g_bt_route_fsm, cur_route);
+		if (want_ms != g_route_timer_ms) {
+			uint32_t lw_ms = bluetool_route_poll_leeway_ms(want_ms);
+			g_route_timer_ms = want_ms;
+			dispatch_source_set_timer(g_route_timer,
+			    dispatch_time(DISPATCH_TIME_NOW, (int64_t)want_ms * 1000000LL),
+			    (uint64_t)want_ms * 1000000ULL, (uint64_t)lw_ms * 1000000ULL);
 		}
 	}
 }
@@ -887,9 +927,12 @@ main(void)
 	if (route_q != NULL) {
 		dispatch_source_t route_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, route_q);
 		if (route_timer != NULL) {
+			g_route_timer = route_timer;
+			g_route_timer_ms = BT_ROUTE_POLL_ACTIVE_MS;
 			dispatch_source_set_timer(route_timer,
-			    dispatch_time(DISPATCH_TIME_NOW, 250LL * 1000000LL),
-			    250ULL * 1000000ULL, 50ULL * 1000000ULL);
+			    dispatch_time(DISPATCH_TIME_NOW, (int64_t)BT_ROUTE_POLL_ACTIVE_MS * 1000000LL),
+			    (uint64_t)BT_ROUTE_POLL_ACTIVE_MS * 1000000ULL,
+			    (uint64_t)BT_ROUTE_LEEWAY_ACTIVE_MS * 1000000ULL);
 			dispatch_source_set_event_handler(route_timer, ^{
 				bt_audio_route_poll_tick();
 			});

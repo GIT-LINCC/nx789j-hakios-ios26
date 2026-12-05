@@ -4437,8 +4437,15 @@ bt_termios_get(struct bt_termios64 *out)
 	out->c_ospeed = rate;
 }
 
+void redwood_bt_panel_wake(void);
+void
+redwood_bt_panel_wake(void)
+{
+	bt_pump_wake();
+}
+
 static void
-bt_pump_wait_us(uint32_t us)
+bt_pump_wait_us(uint32_t us, uint32_t leeway_us)
 {
 	uint64_t deadline = 0;
 
@@ -4450,7 +4457,14 @@ bt_pump_wait_us(uint32_t us)
 		return;
 	}
 	clock_interval_to_deadline(us, NSEC_PER_USEC, &deadline);
-	assert_wait_deadline((event_t)&g_bt_pump_event, THREAD_UNINT, deadline);
+	if (leeway_us != 0u) {
+		uint64_t leeway_abs = 0;
+		nanoseconds_to_absolutetime((uint64_t)leeway_us * NSEC_PER_USEC, &leeway_abs);
+		assert_wait_deadline_with_leeway((event_t)&g_bt_pump_event, THREAD_UNINT,
+		    TIMEOUT_URGENCY_SYS_BACKGROUND | TIMEOUT_URGENCY_LEEWAY, deadline, leeway_abs);
+	} else {
+		assert_wait_deadline((event_t)&g_bt_pump_event, THREAD_UNINT, deadline);
+	}
 	if (__atomic_load_n(&g_bt_leaving, __ATOMIC_ACQUIRE) ||
 	    __atomic_load_n(&g_bt_pump_wake_pending, __ATOMIC_ACQUIRE) != 0u) {
 		clear_wait(current_thread(), THREAD_AWAKENED);
@@ -4478,11 +4492,50 @@ bt_pump_sleep_us(uint32_t pulled, bool recent_io, bool client_attached, bool dar
 }
 /* ---- End pure BT pump idle poll cadence ---- */
 
+/* ---- Pure v26 BT dark detached-link cadence & coalescing leeway (host-testable, FP_ARITH=0) ---- */
+#define BT_DARK_IDLE_DEFAULT_MS 200u
+#define BT_DARK_IDLE_MIN_MS     45u
+#define BT_DARK_IDLE_MAX_MS     500u
+
+static inline uint32_t
+bt_pump_sleep_us_v26(uint32_t base_us, uint32_t pulled, bool recent_io, bool client_attached,
+    bool dark, bool has_active_link, uint32_t dark_idle_ms)
+{
+	if (pulled >= 64u || recent_io || !dark) {
+		return base_us;
+	}
+	if (client_attached && !has_active_link && base_us == 45000u) {
+		uint32_t ms = dark_idle_ms;
+		if (ms < BT_DARK_IDLE_MIN_MS) {
+			ms = BT_DARK_IDLE_MIN_MS;
+		} else if (ms > BT_DARK_IDLE_MAX_MS) {
+			ms = BT_DARK_IDLE_MAX_MS;
+		}
+		return ms * 1000u;
+	}
+	return base_us;
+}
+
+static inline uint32_t
+bt_pump_dark_leeway_us(uint32_t sleep_us, bool dark, bool coalesce)
+{
+	if (!dark || !coalesce || sleep_us < 45000u) {
+		return 0u;
+	}
+	uint32_t lw = sleep_us / 4u;
+	return (lw > 50000u) ? 50000u : lw;
+}
+/* ---- End pure v26 BT dark detached-link cadence & coalescing leeway ---- */
+
 static void
 bt_pump_thread(__unused void *arg, __unused wait_result_t wres)
 {
 	uint64_t active_window;
+	uint32_t dark_idle_ms = BT_DARK_IDLE_DEFAULT_MS;
+	uint32_t v26_coal = 1u;
 
+	(void)PE_parse_boot_argn("bt_dark_idle_ms", &dark_idle_ms, sizeof(dark_idle_ms));
+	(void)PE_parse_boot_argn("v26_dark_coalesce", &v26_coal, sizeof(v26_coal));
 	nanoseconds_to_absolutetime(250ULL * NSEC_PER_MSEC, &active_window);
 	while (!__atomic_load_n(&g_bt_leaving, __ATOMIC_ACQUIRE)) {
 		if (!__atomic_load_n(&g_bt_serving, __ATOMIC_ACQUIRE)) {
@@ -4491,6 +4544,7 @@ bt_pump_thread(__unused void *arg, __unused wait_result_t wres)
 		}
 		uint32_t pulled = 0;
 		bool has_data = false;
+		bool has_active_link = false;
 
 		if (lck_mtx_try_lock(&g_bt_lock)) {
 			if (__atomic_load_n(&g_bt_serving, __ATOMIC_ACQUIRE) &&
@@ -4507,6 +4561,9 @@ bt_pump_thread(__unused void *arg, __unused wait_result_t wres)
 		}
 		lck_mtx_lock(&g_h4_lock);
 		has_data = (g_h4_in != g_h4_out);
+		has_active_link = (g_h4_rx_filter.acl_handle_cnt != 0u ||
+		    g_h4_rx_filter.sco_handle_cnt != 0u ||
+		    g_h4_rx_filter.iso_handle_cnt != 0u);
 		lck_mtx_unlock(&g_h4_lock);
 
 		if (pulled != 0) {
@@ -4521,11 +4578,14 @@ bt_pump_thread(__unused void *arg, __unused wait_result_t wres)
 		bool recent_io = (pulled != 0) || (now >= last_io && (now - last_io) < active_window);
 		bool client_attached = (__atomic_load_n(&g_bt_kctl_up, __ATOMIC_ACQUIRE) != 0 || g_bt.s3_cdev_opens != 0);
 		bool dark = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
-		uint32_t sleep_us = bt_pump_sleep_us(pulled, recent_io, client_attached, dark);
+		bool coalesce = (v26_coal != 0u);
+		uint32_t base_us = bt_pump_sleep_us(pulled, recent_io, client_attached, dark);
+		uint32_t sleep_us = bt_pump_sleep_us_v26(base_us, pulled, recent_io, client_attached,
+		    dark, has_active_link, dark_idle_ms);
 		if (sleep_us <= 1000u) {
 			bt_sleep_us(sleep_us);
 		} else {
-			bt_pump_wait_us(sleep_us);
+			bt_pump_wait_us(sleep_us, bt_pump_dark_leeway_us(sleep_us, dark, coalesce));
 		}
 	}
 	thread_terminate(current_thread());

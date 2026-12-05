@@ -856,11 +856,32 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, loader_return_timer_init);
  */
 static thread_call_t loader_stop_call;
 
+/* ---- Pure v26 loader_stop dark poll cadence & leeway (host-testable, FP_ARITH=0) ---- */
+static inline uint32_t
+loader_stop_poll_v26_sec(bool panel_dark, bool coalesce)
+{
+	return (panel_dark && coalesce) ? 4u : 1u;
+}
+
+static inline uint32_t
+loader_stop_poll_v26_leeway_ms(bool panel_dark, bool coalesce)
+{
+	return (panel_dark && coalesce) ? 1000u : 0u;
+}
+/* ---- End pure v26 loader_stop dark poll cadence & leeway ---- */
+
 static void
 loader_stop_poll(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 {
+	extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
+	static bool v26_ldr_cfg_done;
+	static uint32_t v26_coal = 1u;
 	uint64_t deadline;
 
+	if (!v26_ldr_cfg_done) {
+		v26_ldr_cfg_done = true;
+		(void)PE_parse_boot_argn("v26_dark_coalesce", &v26_coal, sizeof(v26_coal));
+	}
 	if (loader_live.stop) {
 		static const char banner[] = "\n--- the host asked for the end of the run: back to the loader ---\n";
 		__atomic_store_n(&loader_return_intent, 0, __ATOMIC_RELEASE);
@@ -873,8 +894,19 @@ loader_stop_poll(__unused thread_call_param_t p0, __unused thread_call_param_t p
 		redwood_adsp_stop();
 		loader_return();
 	}
-	clock_interval_to_deadline(1, NSEC_PER_SEC, &deadline);
-	thread_call_enter_delayed(loader_stop_call, deadline);
+	bool dark = (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off());
+	bool coalesce = (v26_coal != 0u);
+	uint32_t sec = loader_stop_poll_v26_sec(dark, coalesce);
+	uint32_t leeway_ms = loader_stop_poll_v26_leeway_ms(dark, coalesce);
+	clock_interval_to_deadline(sec, NSEC_PER_SEC, &deadline);
+	if (leeway_ms != 0u) {
+		uint64_t leeway_abs = 0;
+		nanoseconds_to_absolutetime((uint64_t)leeway_ms * NSEC_PER_MSEC, &leeway_abs);
+		thread_call_enter_delayed_with_leeway(loader_stop_call, NULL, deadline, leeway_abs,
+		    THREAD_CALL_DELAY_SYS_BACKGROUND | THREAD_CALL_DELAY_LEEWAY);
+	} else {
+		thread_call_enter_delayed(loader_stop_call, deadline);
+	}
 }
 
 __startup_func

@@ -672,6 +672,38 @@ dada_cpu_effective_boost_khz(int profile, uint32_t base_boost_khz, uint32_t doma
 
 /* ---- End pure CPU profile calculation ----------------------------------------------------------- */
 
+/* ---- Pure v26 governor deep dark sleep & coalescing leeway (host-testable, FP_ARITH=0) ---------- */
+#define DADA_GOV_V26_DARK_DEFAULT_MS 2000u
+#define DADA_GOV_V26_DARK_MIN_MS     500u
+#define DADA_GOV_V26_DARK_MAX_MS     4000u
+
+static inline uint32_t
+dada_gov_sleep_ms_v26(uint32_t base_ms, bool dark_sleep, uint32_t dark_ticks,
+    uint32_t max_cpu_busy, uint32_t gpu_busy, uint32_t deep_ms)
+{
+	if (dark_sleep && dark_ticks >= 30u && max_cpu_busy < 100u && gpu_busy == 0u && base_ms == 500u) {
+		uint32_t ms = deep_ms;
+		if (ms < DADA_GOV_V26_DARK_MIN_MS) {
+			ms = DADA_GOV_V26_DARK_MIN_MS;
+		} else if (ms > DADA_GOV_V26_DARK_MAX_MS) {
+			ms = DADA_GOV_V26_DARK_MAX_MS;
+		}
+		return ms;
+	}
+	return base_ms;
+}
+
+static inline uint32_t
+dada_gov_dark_leeway_ms(uint32_t sleep_ms, bool dark_sleep, bool coalesce)
+{
+	if (!dark_sleep || !coalesce || sleep_ms < 500u) {
+		return 0u;
+	}
+	uint32_t lw = sleep_ms / 4u;
+	return (lw > 500u) ? 500u : lw;
+}
+/* ---- End pure v26 governor deep dark sleep & coalescing leeway ---------------------------------- */
+
 /* ---- Pure Wave-4 anti-hitch DVFS target & hysteresis helpers (host-testable, FP_ARITH=0) -------- */
 
 /*
@@ -1156,16 +1188,32 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 	say("the governor: heat caps over %d, back under %d, halved over %d (tenths of a degree)\n", hot, cool, too_hot);
 	say("the governor: %u CPUs (clusters %d %d %d %d %d %d %d %d), %u domains, GPU %u speeds\n", cpus, cluster[0],
 	    cluster[1], cluster[2], cluster[3], cluster[4], cluster[5], cluster[6], cluster[7], domains, gpu_speeds);
+	uint32_t gov_dark_idle_ms = DADA_GOV_V26_DARK_DEFAULT_MS;
+	uint32_t v26_coal = 1u;
+	(void)PE_parse_boot_argn("gov_dark_idle_ms", &gov_dark_idle_ms, sizeof(gov_dark_idle_ms));
+	(void)PE_parse_boot_argn("v26_dark_coalesce", &v26_coal, sizeof(v26_coal));
 	for (;;) {
 		uint64_t now, elapsed, gpu_now;
 		uint32_t busy[4] = { 0 }, busy_sum[4] = { 0 }, gpu_busy, max_cpu_busy = 0;
 		extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
 		bool dark_sleep = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
-		uint32_t sleep_ms = dada_gov_sleep_ms(dark_sleep, dark_ticks, last_max_cpu_busy, last_gpu_busy);
+		bool coalesce = (v26_coal != 0u);
+		uint32_t base_sleep_ms = dada_gov_sleep_ms(dark_sleep, dark_ticks, last_max_cpu_busy, last_gpu_busy);
+		uint32_t sleep_ms = dada_gov_sleep_ms_v26(base_sleep_ms, dark_sleep, dark_ticks,
+		    last_max_cpu_busy, last_gpu_busy, gov_dark_idle_ms);
+		uint32_t leeway_ms = dada_gov_dark_leeway_ms(sleep_ms, dark_sleep, coalesce);
 
 		if (!__atomic_load_n(&g_gov_touch_pending, __ATOMIC_ACQUIRE) &&
 		    !__atomic_load_n(&g_gov_panel_wake_pending, __ATOMIC_ACQUIRE)) {
-			assert_wait_timeout((event_t)&g_gov_wake_event, THREAD_UNINT, sleep_ms, NSEC_PER_MSEC);
+			if (leeway_ms != 0u) {
+				uint64_t deadline = 0, leeway_abs = 0;
+				clock_interval_to_deadline(sleep_ms, NSEC_PER_MSEC, &deadline);
+				nanoseconds_to_absolutetime((uint64_t)leeway_ms * NSEC_PER_MSEC, &leeway_abs);
+				assert_wait_deadline_with_leeway((event_t)&g_gov_wake_event, THREAD_UNINT,
+				    TIMEOUT_URGENCY_SYS_BACKGROUND | TIMEOUT_URGENCY_LEEWAY, deadline, leeway_abs);
+			} else {
+				assert_wait_timeout((event_t)&g_gov_wake_event, THREAD_UNINT, sleep_ms, NSEC_PER_MSEC);
+			}
 			if (__atomic_load_n(&g_gov_touch_pending, __ATOMIC_ACQUIRE) ||
 			    __atomic_load_n(&g_gov_panel_wake_pending, __ATOMIC_ACQUIRE)) {
 				clear_wait(current_thread(), THREAD_AWAKENED);
@@ -1249,8 +1297,8 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			}
 		}
 
-		/* heat, every fifth window */
-		if (ticks % 5 == 0) {
+		/* heat, every fifth window (or every tick when sleeping >=1 s in deep dark idle) */
+		if (ticks % 5 == 0 || sleep_ms >= 1000u) {
 			temp = hottest();
 			if (temp > -2000 && temp < 1500) {
 				g_soc_temp_dc = temp;

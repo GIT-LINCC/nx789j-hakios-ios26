@@ -1389,6 +1389,18 @@ rw_sensors_worker_sleep_ms(bool panel_dark, uint32_t active_sub_mask, uint32_t e
 }
 /* ---- End pure sensors supervisory loop sleep cadence ---- */
 
+/* ---- Pure v26 sensors dark-suspended sleep cadence (host-testable, FP_ARITH=0) ---- */
+static inline uint32_t __attribute__((unused))
+rw_sensors_worker_sleep_ms_v26(uint32_t base_ms, bool panel_dark, uint32_t active_sub_mask,
+    bool gyro_subscribed, bool coalesce)
+{
+	if (panel_dark && coalesce && active_sub_mask == 0u && !gyro_subscribed && base_ms == 1000u) {
+		return 5000u; /* 0.2 Hz in dark-suspended standby; redwood_sensors_panel_wake() wakes immediately */
+	}
+	return base_ms;
+}
+/* ---- End pure v26 sensors dark-suspended sleep cadence ---- */
+
 uint32_t
 rw_ssc_pick_accel_rate_milli_hz(const struct rw_ssc_attr_info *attr, uint32_t target_hz)
 {
@@ -6453,12 +6465,22 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 			}
 		}
 
-		/* Sleep: 250 ms while streaming (fast panel-off reaction), 1000 ms while idle or dark-suspended */
+		/* Sleep: 250 ms while streaming (fast panel-off reaction), 1000 ms idle, 5000 ms dark-suspended */
 		lck_mtx_lock(&sensors_lock);
 		if (!g_sns.stopping && !g_sns.pending_bl_update) {
-			uint32_t sleep_ms = rw_sensors_worker_sleep_ms(
+			static bool v26_sns_cfg_done;
+			static uint32_t v26_coal = 1u;
+			if (!v26_sns_cfg_done) {
+				v26_sns_cfg_done = true;
+				(void)PE_parse_boot_argn("v26_dark_coalesce", &v26_coal, sizeof(v26_coal));
+			}
+			bool coalesce = (v26_coal != 0u);
+			uint32_t base_ms = rw_sensors_worker_sleep_ms(
 			    g_sns.panel_dark, g_sns.active_sub_mask, g_sns.enable_mask,
 			    g_sns.gyro_client_refs, g_sns.slots[RW_SENSOR_GYRO].subscribed);
+			uint32_t sleep_ms = rw_sensors_worker_sleep_ms_v26(base_ms,
+			    g_sns.panel_dark, g_sns.active_sub_mask,
+			    g_sns.slots[RW_SENSOR_GYRO].subscribed, coalesce);
 			struct timespec ts = {
 				.tv_sec = (sleep_ms >= 1000u) ? (sleep_ms / 1000u) : 0,
 				.tv_nsec = (sleep_ms % 1000u) * NSEC_PER_MSEC,

@@ -462,7 +462,7 @@ index ffe7ce0..69dad69 100644
  	}
  #endif /* DEVFS */
  
-@@ -1109,11 +1131,468 @@ bsdinit_task(void)
+@@ -1109,11 +1131,519 @@ bsdinit_task(void)
  	lock_trace = 1;
  }
  
@@ -587,6 +587,38 @@ index ffe7ce0..69dad69 100644
 +}
 +/* ---- End pure v23 USB worker IRQ + polling cadence helper ---- */
 +
++/* ---- Pure v26 USB worker dark IRQ fallback & coalescing leeway (host-testable, FP_ARITH=0) ---- */
++#define QCOM_USB_V26_DARK_IRQ_DEFAULT_MS 2000u
++#define QCOM_USB_V26_DARK_IRQ_MIN_MS     500u
++#define QCOM_USB_V26_DARK_IRQ_MAX_MS     5000u
++
++static inline uint32_t
++qcom_usb_worker_v26_sleep_us(uint32_t base_us, bool panel_dark, bool had_activity,
++    bool irq_armed, bool suspended, uint32_t dark_irq_ms)
++{
++	if (panel_dark && !had_activity && irq_armed && !suspended && base_us == QCOM_USB_IRQ_IDLE_POLL_US) {
++		uint32_t ms = dark_irq_ms;
++		if (ms < QCOM_USB_V26_DARK_IRQ_MIN_MS) {
++			ms = QCOM_USB_V26_DARK_IRQ_MIN_MS;
++		} else if (ms > QCOM_USB_V26_DARK_IRQ_MAX_MS) {
++			ms = QCOM_USB_V26_DARK_IRQ_MAX_MS;
++		}
++		return ms * 1000u;
++	}
++	return base_us;
++}
++
++static inline uint32_t
++qcom_usb_worker_v26_leeway_us(uint32_t sleep_us, bool panel_dark, bool irq_armed, bool coalesce)
++{
++	if (!panel_dark || !irq_armed || !coalesce || sleep_us < QCOM_USB_IRQ_IDLE_POLL_US) {
++		return 0u;
++	}
++	uint32_t lw = sleep_us / 5u;
++	return (lw > 400000u) ? 400000u : lw;
++}
++/* ---- End pure v26 USB worker dark IRQ fallback & coalescing leeway ---- */
++
 +void
 +qcom_usb_wake_worker(void)
 +{
@@ -625,14 +657,22 @@ index ffe7ce0..69dad69 100644
 +}
 +
 +static bool
-+qcom_usb_worker_wait_us(uint32_t sleep_us, uint32_t wake_seq_before)
++qcom_usb_worker_wait_us(uint32_t sleep_us, uint32_t wake_seq_before, uint32_t leeway_us)
 +{
 +	uint64_t deadline;
 +	wait_result_t wr;
 +
 +	clock_interval_to_deadline(sleep_us, NSEC_PER_USEC, &deadline);
-+	wr = assert_wait_deadline((event_t)&qcom_usb_worker_state,
-+	    THREAD_UNINT, deadline);
++	if (leeway_us != 0u) {
++		uint64_t leeway_abs = 0;
++		nanoseconds_to_absolutetime((uint64_t)leeway_us * NSEC_PER_USEC, &leeway_abs);
++		wr = assert_wait_deadline_with_leeway((event_t)&qcom_usb_worker_state,
++		    THREAD_UNINT, TIMEOUT_URGENCY_SYS_BACKGROUND | TIMEOUT_URGENCY_LEEWAY,
++		    deadline, leeway_abs);
++	} else {
++		wr = assert_wait_deadline((event_t)&qcom_usb_worker_state,
++		    THREAD_UNINT, deadline);
++	}
 +	if (wr == THREAD_WAITING) {
 +		if (__atomic_load_n(&qcom_usb_wake_seq, __ATOMIC_ACQUIRE) != wake_seq_before) {
 +			clear_wait(current_thread(), THREAD_AWAKENED);
@@ -651,7 +691,7 @@ index ffe7ce0..69dad69 100644
 +	uint32_t sleep_us = active_burst >= 2u ? 100u :
 +	    (active_burst != 0u ? 1000u : QCOM_USB_IDLE_POLL_US);
 +
-+	(void)qcom_usb_worker_wait_us(sleep_us, wake_seq);
++	(void)qcom_usb_worker_wait_us(sleep_us, wake_seq, 0u);
 +}
 +
 +static void
@@ -793,6 +833,8 @@ index ffe7ce0..69dad69 100644
 +	}
 +	{
 +		int usb_irq_en = 1;
++		uint32_t usb_dark_irq_ms = QCOM_USB_V26_DARK_IRQ_DEFAULT_MS;
++		uint32_t v26_coal = 1u;
 +		bool irq_attached = false;
 +		bool irq_storm_logged = false;
 +		unsigned int arm_retries = 0u;
@@ -801,6 +843,8 @@ index ffe7ce0..69dad69 100644
 +		uint64_t prev_ctl_replies = status.control_replies;
 +
 +		(void)PE_parse_boot_argn("usb_irq", &usb_irq_en, sizeof(usb_irq_en));
++		(void)PE_parse_boot_argn("usb_dark_irq_ms", &usb_dark_irq_ms, sizeof(usb_dark_irq_ms));
++		(void)PE_parse_boot_argn("v26_dark_coalesce", &v26_coal, sizeof(v26_coal));
 +		if (usb_irq_en != 0 &&
 +		    hakios_soc_is_sm8750 != NULL && hakios_soc_is_sm8750() &&
 +		    gic_v3_spi_attach != NULL && gic_v3_spi_detach != NULL &&
@@ -871,7 +915,14 @@ index ffe7ce0..69dad69 100644
 +			}
 +			sleep_us = qcom_usb_worker_v23_sleep_us(active_burst, panel_dark,
 +			    had_activity, irq_armed, suspended, &dark_idle_ms);
-+			woken_early = qcom_usb_worker_wait_us(sleep_us, wake_seq);
++			sleep_us = qcom_usb_worker_v26_sleep_us(sleep_us, panel_dark,
++			    had_activity, irq_armed, suspended, usb_dark_irq_ms);
++			{
++				bool coalesce = (v26_coal != 0u);
++				uint32_t lw_us = qcom_usb_worker_v26_leeway_us(sleep_us, panel_dark,
++				    irq_armed, coalesce);
++				woken_early = qcom_usb_worker_wait_us(sleep_us, wake_seq, lw_us);
++			}
 +			if (irq_armed) {
 +				qcom_usb_debug_irq_disarm();
 +			}

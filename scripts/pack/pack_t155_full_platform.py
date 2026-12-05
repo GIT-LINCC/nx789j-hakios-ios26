@@ -335,6 +335,7 @@ for req in \
   "$SYNC/userland/redwood_fp_f2.c" \
   "$SYNC/userland/redwood_fp_f2.h" \
   "$SYNC/scripts/userland/mk_commcenter_bb.py" \
+  "$SYNC/scripts/userland/build_inject26_t112.py" \
   "$SYNC/scripts/pack/sysopt_rootfs_patch.py"; do
   test -e "$req" || {{ echo "MISSING: $req" >&2; exit 1; }}
 done
@@ -589,6 +590,15 @@ strings "$BIN_OUT/libredwood26_chrono.dylib" | grep -q "com.apple.Home.HomeWidge
 ! strings "$BIN_OUT/libredwood26_chrono.dylib" | grep -qi "annibale"
 echo "  [10b/13] libredwood26_chrono.dylib (arm64e PAC00 + HomeWidgetLockScreen guard) OK ($(stat -c%s "$BIN_OUT/libredwood26_chrono.dylib") B)"
 
+# 2.10c arm64e libredwood26_t112.dylib (SpringBoard slider dark_poll=400ms + fast shutdown + B1-v2 6pt corners)
+PYTHONDONTWRITEBYTECODE=1 python3 "$SYNC/scripts/userland/build_inject26_t112.py" \
+  --out-dylib "$BIN_OUT/libredwood26_t112.dylib"
+file "$BIN_OUT/libredwood26_t112.dylib" | grep -q "arm64e (caps: PAC00)"
+"$CODESIGN" -v "$BIN_OUT/libredwood26_t112.dylib"
+strings "$BIN_OUT/libredwood26_t112.dylib" | grep -q "dark_poll=400ms"
+! strings "$BIN_OUT/libredwood26_t112.dylib" | grep -qi "annibale"
+echo "  [10c/13] libredwood26_t112.dylib (arm64e PAC00 + dark_poll=400ms) OK ($(stat -c%s "$BIN_OUT/libredwood26_t112.dylib") B)"
+
 # 2.11 + 2.12 arm64e patched CommCenter + dual-TU (C + C++) libredwood26_bb.dylib via mk_commcenter_bb.py
 BB_REPO_ROOT="{bb_repo_root}"
 PYTHONDONTWRITEBYTECODE=1 python3 "$BB_REPO_ROOT/scripts/userland/mk_commcenter_bb.py" \
@@ -690,6 +700,7 @@ install -m 0755 "$BIN_OUT/libredwood26_location.dylib" "$STAGE/lib/libredwood26_
 install -m 0755 "$BIN_OUT/redwood_nfcd_bridge" "$STAGE/bin/redwood_nfcd_bridge"
 install -m 0755 "$BIN_OUT/libredwood26_fp.dylib" "$STAGE/lib/libredwood26_fp.dylib"
 install -m 0755 "$BIN_OUT/libredwood26_chrono.dylib" "$STAGE/lib/libredwood26_chrono.dylib"
+install -m 0755 "$BIN_OUT/libredwood26_t112.dylib" "$STAGE/lib/libredwood26_t112.dylib"
 install -m 0755 "$BB_OUT/libredwood26_bb.dylib" "$STAGE/lib/libredwood26_bb.dylib"
 install -m 0755 "$BB_OUT/CommCenter" "$STAGE/bin/CommCenter"
 
@@ -931,6 +942,7 @@ test "$(sha256sum "$STAGE/lib/RedwoodMetal.bundle/RedwoodMetal" | awk '{{print $
 "$CODESIGN" -v "$STAGE/lib/RedwoodMetal.bundle/RedwoodMetal"
 "$CODESIGN" -v "$STAGE/lib/libredwood26_bb.dylib"
 "$CODESIGN" -v "$STAGE/lib/libredwood26_chrono.dylib"
+"$CODESIGN" -v "$STAGE/lib/libredwood26_t112.dylib"
 "$CODESIGN" -v "$STAGE/lib/RedwoodAudio.driver/RedwoodAudio"
 "$CODESIGN" -v "$STAGE/bin/hotd"
 strings "$STAGE/bin/hotd" | grep -q "libEmbeddedSystemAUs.dylib"

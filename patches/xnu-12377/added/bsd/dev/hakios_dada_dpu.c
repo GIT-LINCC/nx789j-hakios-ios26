@@ -637,6 +637,7 @@ static uint32_t panel_saved_ar;
 static uint32_t panel_bl_ok, panel_bl_err, panel_bl_skip, panel_bl_vbsync;
 static uint32_t panel_off_cnt, panel_on_cnt, panel_blank_cnt;
 static TUNABLE(uint32_t, panel_power_on, "fb_power", 2);
+static TUNABLE(uint32_t, v26_dark_coalesce, "v26_dark_coalesce", 1);
 
 #define NX789J_BL_MIN           16u
 #define NX789J_BL_MAX           0xdbbu
@@ -1024,6 +1025,14 @@ hakios_dada_panel_power(bool on)
 		if (redwood_sensors_panel_wake != NULL) {
 			redwood_sensors_panel_wake();
 		}
+#ifdef KERNEL
+		{
+			extern kern_return_t timer_set_user_idle_level(int ilevel) __attribute__((weak));
+			if (timer_set_user_idle_level != NULL) {
+				(void)timer_set_user_idle_level((cur_dark && v26_dark_coalesce != 0u) ? 128 : 0);
+			}
+		}
+#endif
 		if (!cur_dark) {
 			extern void hakios_dada_cpu_panel_wake(void) __attribute__((weak));
 			extern void hakios_nx789j_touch_panel_wake(void) __attribute__((weak));
@@ -1041,6 +1050,30 @@ hakios_dada_panel_power(bool on)
 			if (hakios_dada_wifi_wake_tx != NULL) {
 				hakios_dada_wifi_wake_tx();
 			}
+#ifdef KERNEL
+			{
+				extern void redwood_bt_panel_wake(void) __attribute__((weak));
+				extern void redwood_adsp_panel_wake(void) __attribute__((weak));
+				extern void mpss_m1_panel_wake(void) __attribute__((weak));
+				extern void redwood_buttons_panel_wake(void) __attribute__((weak));
+				extern void redwood_rm_fan_panel_wake(void) __attribute__((weak));
+				if (redwood_bt_panel_wake != NULL) {
+					redwood_bt_panel_wake();
+				}
+				if (redwood_adsp_panel_wake != NULL) {
+					redwood_adsp_panel_wake();
+				}
+				if (mpss_m1_panel_wake != NULL) {
+					mpss_m1_panel_wake();
+				}
+				if (redwood_buttons_panel_wake != NULL) {
+					redwood_buttons_panel_wake();
+				}
+				if (redwood_rm_fan_panel_wake != NULL) {
+					redwood_rm_fan_panel_wake();
+				}
+			}
+#endif
 		}
 	}
 	say("panel: display %s (fb_power=%u, mode0A=%d): %d\n", on ? "on" : "off", panel_power_on, panel_last_pwr_mode, rc);

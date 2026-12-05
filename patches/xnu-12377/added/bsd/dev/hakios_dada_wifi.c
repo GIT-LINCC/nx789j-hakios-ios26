@@ -4221,6 +4221,42 @@ wifi_idle_sleep_us(bool poll_custom, uint32_t poll_us, uint32_t stage, bool dark
 }
 /* ---- End Wi-Fi driver idle poll cadence --------------------------------------------------------- */
 
+/* ---- Pure v26 Wi-Fi dark unjoined cadence & coalescing leeway (host-testable, FP_ARITH=0) ------- */
+#define WIFI_DARK_UNJOINED_DEFAULT_MS 400u
+#define WIFI_DARK_UNJOINED_MIN_MS     160u
+#define WIFI_DARK_UNJOINED_MAX_MS     1000u
+
+static inline uint32_t
+wifi_idle_sleep_us_v26(uint32_t base_us, bool poll_custom, uint32_t stage, bool dark,
+    uint32_t quiet, uint32_t unjoined_dark_ms)
+{
+	if (poll_custom || !dark || stage < 6u || stage >= 8u || quiet < 8u || base_us != 160000u) {
+		return base_us;
+	}
+	uint32_t ms = unjoined_dark_ms;
+	if (ms < WIFI_DARK_UNJOINED_MIN_MS) {
+		ms = WIFI_DARK_UNJOINED_MIN_MS;
+	} else if (ms > WIFI_DARK_UNJOINED_MAX_MS) {
+		ms = WIFI_DARK_UNJOINED_MAX_MS;
+	}
+	return ms * 1000u;
+}
+
+static inline uint32_t
+wifi_dark_leeway_us(uint32_t sleep_us, uint32_t stage, bool dark, bool coalesce)
+{
+	if (!dark || !coalesce || sleep_us < 80000u) {
+		return 0u;
+	}
+	if (stage >= 8u) {
+		/* Keep associated dark wakeups <= 100 ms (1 DTIM beacon interval). */
+		return 20000u;
+	}
+	uint32_t lw = sleep_us / 4u;
+	return (lw > 100000u) ? 100000u : lw;
+}
+/* ---- End pure v26 Wi-Fi dark unjoined cadence & coalescing leeway ------------------------------- */
+
 static int wifi_poll_event;
 static volatile uint32_t wifi_tx_wake_pending;
 
@@ -4235,7 +4271,7 @@ hakios_dada_wifi_wake_tx(void)
 }
 
 static bool
-wifi_poll_wait_us(uint32_t sleep_us)
+wifi_poll_wait_us(uint32_t sleep_us, uint32_t leeway_us)
 {
 	uint64_t deadline = 0;
 
@@ -4243,7 +4279,14 @@ wifi_poll_wait_us(uint32_t sleep_us)
 		return true;
 	}
 	clock_interval_to_deadline(sleep_us, NSEC_PER_USEC, &deadline);
-	assert_wait_deadline((event_t)&wifi_poll_event, THREAD_UNINT, deadline);
+	if (leeway_us != 0u) {
+		uint64_t leeway_abs = 0;
+		nanoseconds_to_absolutetime((uint64_t)leeway_us * NSEC_PER_USEC, &leeway_abs);
+		assert_wait_deadline_with_leeway((event_t)&wifi_poll_event, THREAD_UNINT,
+		    TIMEOUT_URGENCY_SYS_BACKGROUND | TIMEOUT_URGENCY_LEEWAY, deadline, leeway_abs);
+	} else {
+		assert_wait_deadline((event_t)&wifi_poll_event, THREAD_UNINT, deadline);
+	}
 	if (__atomic_load_n(&wifi_tx_wake_pending, __ATOMIC_ACQUIRE) != 0u) {
 		clear_wait(current_thread(), THREAD_AWAKENED);
 		__atomic_store_n(&wifi_tx_wake_pending, 0u, __ATOMIC_RELEASE);
@@ -4367,16 +4410,23 @@ driver(void)
 			static bool poll_custom;
 			uint32_t sleep_us_now;
 
+			static uint32_t unjoined_dark_ms = WIFI_DARK_UNJOINED_DEFAULT_MS;
+			static uint32_t v26_coal = 1u;
 			if (poll_us == 0xffffffffu) {
 				poll_us = 2000;
 				poll_custom = PE_parse_boot_argn("dadawifi_pollus", &poll_us, sizeof(poll_us));
-				say("ath12k: the driver's idle pause: %u us (dadawifi_pollus%s)\n", poll_us,
-				    poll_custom ? "" : ", adaptive 150us burst -> 8/16/32/80ms idle + TX-wake");
+				(void)PE_parse_boot_argn("wifi_dark_unjoined_ms", &unjoined_dark_ms, sizeof(unjoined_dark_ms));
+				(void)PE_parse_boot_argn("v26_dark_coalesce", &v26_coal, sizeof(v26_coal));
+				say("ath12k: the driver's idle pause: %u us (dadawifi_pollus%s, dark_unjoined=%ums)\n", poll_us,
+				    poll_custom ? "" : ", adaptive 150us burst -> 8/16/32/80ms idle + TX-wake",
+				    unjoined_dark_ms);
 			}
 			extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
 			bool dark = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
-			sleep_us_now = wifi_idle_sleep_us(poll_custom, poll_us, nw_wifi_stats.stage, dark, quiet);
-			if (wifi_poll_wait_us(sleep_us_now)) {
+			bool coalesce = (v26_coal != 0u);
+			uint32_t base_us = wifi_idle_sleep_us(poll_custom, poll_us, nw_wifi_stats.stage, dark, quiet);
+			sleep_us_now = wifi_idle_sleep_us_v26(base_us, poll_custom, nw_wifi_stats.stage, dark, quiet, unjoined_dark_ms);
+			if (wifi_poll_wait_us(sleep_us_now, wifi_dark_leeway_us(sleep_us_now, nw_wifi_stats.stage, dark, coalesce))) {
 				quiet = 0;
 			} else if (quiet < 0xfffffff0u) {
 				quiet++;

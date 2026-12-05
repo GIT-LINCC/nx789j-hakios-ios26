@@ -389,9 +389,9 @@ net_thread(__unused void *parameter, __unused wait_result_t result)
 
 	for (unsigned tick = 1;; tick++) {
 		if (net_link->poll == NULL) {
-			delay_for_interval(1000, NSEC_PER_MSEC);
+			delay_for_interval(10000, NSEC_PER_MSEC);
 			total = net_count.sent + net_count.received + net_count.dropped_out + net_count.dropped_in;
-			if (tick % 60 == 0 && total != said) {
+			if (tick % 6 == 0 && total != said) {
 				said = total;
 				printf("net: so far %llu frames sent (%llu bytes), %llu received (%llu bytes); dropped: %llu out, %llu in\n",
 				    net_count.sent, net_count.sent_bytes, net_count.received, net_count.received_bytes,
