@@ -272,16 +272,19 @@ psci_smp_init(void)
 			}
 		}
 		psci_core0_idle_dt = dt_c0_idle;
+		/*
+		 * v24-r2: OSI mode is ONLY ever entered by the loader (core0_idle=2), before PSCI_CPU_ON(bootcpu),
+		 * while physical Core 0 is the sole online CPU (DEN0022D §5.19). This kernel never calls
+		 * PSCI_SET_SUSPEND_MODE itself: on v24-all the old in-kernel call (now with the correct 0x8400000F ID)
+		 * was accepted mid-boot and the Prime cluster's Last-Man CL5 raced cpu 6's CPU_ON ("has not joined").
+		 */
 		if (dt_osi != 0u) {
 			psci_osi_active = true;
 			osi_rc = 0;
-		} else if (psci_smp_started == 0 && psci_idle_mode >= 2u && feat >= 0 && (feat & 1)) {
-			osi_rc = psci_call(PSCI_SET_SUSPEND_MODE, 1, 0, 0);
-			psci_osi_active = (osi_rc == 0);
 		}
 		/*
-		 * Pre-disable cluster CL5 only when OSI mode is unavailable (e.g., core0_idle=0/1 where
-		 * loader kept PC mode); under OSI mode (core0_idle=2), dual-cluster Last-Man CL5 is armed.
+		 * Pre-disable cluster CL5 whenever OSI mode is not active (core0_idle=0/1: firmware stays in
+		 * Platform-Coordinated mode); only under loader OSI (core0_idle=2) is Last-Man CL5 armed.
 		 */
 		if (psci_idle_mode >= 2u && osi_rc != 0) {
 			os_atomic_store(&psci_cl5_disabled, 1u, release);
@@ -499,6 +502,12 @@ psci_smp_start_cpu(int cpu)
 	__builtin_arm_dsb(DSB_SY);
 
 	os_atomic_store(&psci_smp_cpu_stage[cpu], PSCI_SMP_CPU_ASKED, release);
+	/*
+	 * v24-r2: count the core as active in its cluster BEFORE CPU_ON, so a sibling's Last-Man check can never
+	 * request cluster CL5 while this core is still powering up. Cleared only if the firmware refuses or the
+	 * core faults on its way in; a core that never joins keeps its bit (its cluster simply stays out of CL5).
+	 */
+	psci_cluster_mark_active(cpu, true);
 	{
 		extern void loader_log_line(const char *line);
 		char line[120];
@@ -513,6 +522,7 @@ psci_smp_start_cpu(int cpu)
 	}
 	if (status != 0) {
 		os_atomic_store(&psci_smp_cpu_stage[cpu], 0, release);
+		psci_cluster_mark_active(cpu, false);
 		printf("psci: cpu %d (MPIDR 0x%x) was not started: the firmware answers %lld (%s)\n",
 		    cpu, phys_id, status, psci_error(status));
 		return KERN_FAILURE;
@@ -542,6 +552,7 @@ psci_smp_start_cpu(int cpu)
 		    "ESR 0x%llx ELR 0x%llx FAR 0x%llx LR 0x%llx SP 0x%llx (ELR and LR as kernel addresses: 0x%llx 0x%llx)\n",
 		    cpu, f->mpidr, f->esr, f->elr, f->far, f->lr, f->sp, f->elr + to_virtual, f->lr + to_virtual);
 		os_atomic_andnot(&psci_smp_started, 1u << cpu, relaxed);        /* nothing of it is left to stop */
+		psci_cluster_mark_active(cpu, false);
 	} else {
 		printf("psci: cpu %d (MPIDR 0x%x) was started %d seconds ago and has not joined: %s\n",
 		    cpu, phys_id, PSCI_SMP_START_SECONDS,

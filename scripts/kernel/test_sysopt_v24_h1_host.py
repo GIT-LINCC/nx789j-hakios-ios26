@@ -65,6 +65,15 @@ def test_static_invariants() -> None:
     assert re.search(r"#define\s+PSCI_SET_SUSPEND_MODE\s+0x8400000Fu", psci), "psci_smp PSCI_SET_SUSPEND_MODE != 0x8400000Fu"
     assert "0x8400000E" not in psci and "0x8400000e" not in psci, "stale 0x8400000E SYSTEM_SUSPEND ID in psci_smp.c"
     assert "0x8400000E" not in ldr and "0x8400000e" not in ldr, "stale 0x8400000E SYSTEM_SUSPEND ID in loader.c"
+    # v24-r2: the kernel must NEVER switch suspend mode itself (only the loader, pre-CPU_ON, core0_idle=2)
+    assert "psci_call(PSCI_SET_SUSPEND_MODE" not in psci, "psci_smp.c must not call PSCI_SET_SUSPEND_MODE (v24-all cpu 6 join race)"
+    assert ldr.count("psci_call(PSCI_SET_SUSPEND_MODE, 1, 0, 0)") == 1
+    assert "if (core0_idle_requested >= 2u && (feat & 1) != 0) {" in ldr
+    # v24-r2: a starting core is counted active in its cluster BEFORE CPU_ON (no Last-Man CL5 vs CPU_ON race)
+    i_mark = psci.find("psci_cluster_mark_active(cpu, true);")
+    i_on = psci.find("status = psci_call(PSCI_CPU_ON, phys_id, psci_smp_loader_entry, entry);")
+    assert 0 <= i_mark < i_on, "cluster active bit must be published before PSCI_CPU_ON"
+    assert "if (psci_idle_mode >= 2u && osi_rc != 0)" in psci
 
     # 2. 32-bit SMCCC status sign-extension in both loader & XNU psci_call()
     assert "(int64_t)(int32_t)(uint32_t)x0" in psci, "psci_smp.c missing 32-bit sign extension"
