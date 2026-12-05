@@ -114,6 +114,22 @@ SHARINGD_FORBIDDEN_MACH_TOKENS = (
 SHARINGD_THROTTLE_INTERVAL_SECS = 60
 SHARINGD_EXIT_TIMEOUT_SECS = 3
 
+# v29 Track 2B-B: On-demand stock 23G90 CoreSpotlightService (pure lexical indexing only; 0 RunAtLoad/LaunchEvents)
+CORESPOTLIGHT_ALLOWED_MACH_SERVICES = (
+    "com.apple.corespotlightservice",
+)
+CORESPOTLIGHT_THROTTLE_INTERVAL_SECS = 60
+CORESPOTLIGHT_EXIT_TIMEOUT_SECS = 5
+
+# Strictly forbidden heavy background/AI/telemetry daemons (must NEVER be restored active)
+V29_FORBIDDEN_DAEMON_LABELS = (
+    "com.apple.PerfPowerServices",
+    "com.apple.assistantd",
+    "com.apple.duetexpertd",
+    "com.apple.coreduetd",
+    "com.apple.spotlightknowledged",
+)
+
 # Targeted 8 GiB NX789J Jetsam tuning overrides (merged non-destructively into stock V53 plist)
 JETSAM_APP_GLOBAL_UPDATES: dict[str, Any] = {
     "ActiveSoftMemoryLimit": 4608,
@@ -227,6 +243,11 @@ JETSAM_DAEMON_UPDATES: dict[str, dict[str, Any]] = {
     "com.apple.sharingd": {
         "ActiveSoftMemoryLimit": 64,
         "InactiveHardMemoryLimit": 64,
+    },
+    # v29 Track 2B-B: on-demand CoreSpotlightService lexical index budget (EnablePressuredExit=True)
+    "com.apple.corespotlightservice": {
+        "ActiveSoftMemoryLimit": 48,
+        "InactiveHardMemoryLimit": 32,
     },
 }
 
@@ -417,6 +438,71 @@ def patch_sharingd_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
     return out, report
 
 
+def patch_corespotlightservice_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
+    """Sanitize stock 23G90 com.apple.corespotlightservice.plist to strict on-demand lexical indexing.
+
+    Enforces RunAtLoad=False, EnablePressuredExit=True, EnableTransactions=True, strips any
+    KeepAlive/PublishesEvents/LaunchEvents/Disabled keys, restricts MachServices strictly to
+    com.apple.corespotlightservice, and caps ThrottleInterval=60 / ExitTimeOut=5.
+    """
+    orig = plistlib.loads(raw_bytes)
+    if not isinstance(orig, dict) or orig.get("Label") != "com.apple.corespotlightservice":
+        raise ValueError("input plist is not com.apple.corespotlightservice")
+
+    orig_ms = orig.get("MachServices")
+    if not isinstance(orig_ms, dict) or "com.apple.corespotlightservice" not in orig_ms:
+        raise ValueError("com.apple.corespotlightservice.plist missing required MachService")
+
+    patched = copy.deepcopy(orig)
+    removed_keys: list[str] = []
+    for k in ("Disabled", "KeepAlive", "PublishesEvents", "LaunchEvents"):
+        if k in patched:
+            patched.pop(k, None)
+            removed_keys.append(k)
+
+    allowed_set = set(CORESPOTLIGHT_ALLOWED_MACH_SERVICES)
+    kept_ms = {svc: True for svc in CORESPOTLIGHT_ALLOWED_MACH_SERVICES if svc in orig_ms}
+    dropped_ms = sorted(svc for svc in orig_ms if svc not in allowed_set)
+
+    patched["MachServices"] = kept_ms
+    patched["RunAtLoad"] = False
+    patched["EnablePressuredExit"] = True
+    patched["EnableTransactions"] = True
+    patched["ThrottleInterval"] = CORESPOTLIGHT_THROTTLE_INTERVAL_SECS
+    patched["ExitTimeOut"] = CORESPOTLIGHT_EXIT_TIMEOUT_SECS
+    patched["StandardOutPath"] = "/dev/null"
+    patched["StandardErrorPath"] = "/dev/null"
+    patched["UserName"] = str(patched.get("UserName") or "mobile")
+
+    out = plistlib.dumps(patched, fmt=plistlib.FMT_XML, sort_keys=True)
+    check = plistlib.loads(out)
+    assert check["Label"] == "com.apple.corespotlightservice"
+    assert check.get("Disabled") is not True
+    assert check["RunAtLoad"] is False
+    assert check["EnablePressuredExit"] is True
+    assert check["EnableTransactions"] is True
+    assert check["ThrottleInterval"] == CORESPOTLIGHT_THROTTLE_INTERVAL_SECS
+    assert check["ExitTimeOut"] == CORESPOTLIGHT_EXIT_TIMEOUT_SECS
+    for k in ("KeepAlive", "PublishesEvents", "LaunchEvents"):
+        assert k not in check
+    assert set(check["MachServices"].keys()) == allowed_set
+
+    report = {
+        "label": check["Label"],
+        "run_at_load": check["RunAtLoad"],
+        "enable_pressured_exit": check["EnablePressuredExit"],
+        "enable_transactions": check["EnableTransactions"],
+        "throttle_interval": check["ThrottleInterval"],
+        "exit_timeout": check["ExitTimeOut"],
+        "removed_keys": removed_keys,
+        "mach_services_orig": len(orig_ms),
+        "mach_services_kept": len(check["MachServices"]),
+        "mach_services_dropped": len(dropped_ms),
+        "kept_services": sorted(check["MachServices"].keys()),
+    }
+    return out, report
+
+
 def patch_jetsam_v53_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
     """Apply 8 GiB NX789J Jetsam budget tuning to com.apple.jetsamproperties.V53.plist (bplist00)."""
     orig = plistlib.loads(raw_bytes)
@@ -569,6 +655,8 @@ def patch_jetsam_v53_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
     assert _limit_ge(v4_ver["Daemon"]["Override"]["com.apple.quicklook.ThumbnailsAgent"]["InactiveHardMemoryLimit"], 32)
     assert _limit_ge(v4_ver["Daemon"]["Override"]["com.apple.sharingd"]["ActiveSoftMemoryLimit"], 64)
     assert _limit_ge(v4_ver["Daemon"]["Override"]["com.apple.sharingd"]["InactiveHardMemoryLimit"], 64)
+    assert _limit_ge(v4_ver["Daemon"]["Override"]["com.apple.corespotlightservice"]["ActiveSoftMemoryLimit"], 48)
+    assert _limit_ge(v4_ver["Daemon"]["Override"]["com.apple.corespotlightservice"]["InactiveHardMemoryLimit"], 32)
     if has_ext_section:
         assert _limit_ge(v4_ver["Extension"]["Override"]["com.apple.fileprovider-nonui"]["ActiveHardMemoryLimit"], 64)
         assert _limit_ge(v4_ver["Extension"]["Override"]["com.apple.fileprovider-nonui"]["InactiveHardMemoryLimit"], 48)
@@ -650,6 +738,35 @@ def audit_launch_daemons_dir(ld_dir: Path) -> dict[str, Any]:
                     "ThrottleInterval": d.get("ThrottleInterval", 10),
                     "forbidden_mach_services": bad_svcs,
                 })
+        elif label == "com.apple.corespotlightservice":
+            ms_dict = d.get("MachServices") if isinstance(d.get("MachServices"), dict) else {}
+            if (
+                d.get("RunAtLoad") is not False
+                or d.get("KeepAlive")
+                or d.get("PublishesEvents")
+                or d.get("LaunchEvents")
+                or d.get("EnablePressuredExit") is not True
+                or d.get("EnableTransactions") is not True
+                or int(d.get("ThrottleInterval", 10)) < 30
+                or set(ms_dict.keys()) != set(CORESPOTLIGHT_ALLOWED_MACH_SERVICES)
+            ):
+                respawn_risks.append({
+                    "label": label,
+                    "reason": "corespotlightservice_wakeup_or_resident_risk",
+                    "RunAtLoad": d.get("RunAtLoad"),
+                    "KeepAlive": d.get("KeepAlive"),
+                    "PublishesEvents": d.get("PublishesEvents"),
+                    "LaunchEvents": bool(d.get("LaunchEvents")),
+                    "EnablePressuredExit": d.get("EnablePressuredExit"),
+                    "EnableTransactions": d.get("EnableTransactions"),
+                    "ThrottleInterval": d.get("ThrottleInterval", 10),
+                    "mach_services": sorted(ms_dict.keys()),
+                })
+        elif label in V29_FORBIDDEN_DAEMON_LABELS:
+            respawn_risks.append({
+                "label": label,
+                "reason": "forbidden_heavy_background_daemon_active",
+            })
         ms = d.get("MachServices")
         if isinstance(ms, dict):
             for svc in ms.keys():
@@ -658,9 +775,13 @@ def audit_launch_daemons_dir(ld_dir: Path) -> dict[str, Any]:
     all_overlaps = {svc: owners for svc, owners in mach_owners.items() if len(owners) > 1}
     # Stock iOS plists legitimately share system-app MachServices across boot shells
     # (SpringBoard / ClarityBoard / checkerboard / devicerecoveryassistant).
-    # Strictly forbid ANY collision involving com.apple.bluetoothd, com.apple.sharingd, or com.redwood.* (incl. xpc-sink)!
+    # Strictly forbid ANY collision involving com.apple.bluetoothd, com.apple.sharingd,
+    # com.apple.corespotlightservice, or com.redwood.* (incl. xpc-sink)!
     def _is_guarded_owner(label: str) -> bool:
-        return label in ("com.apple.bluetoothd", "com.apple.sharingd") or label.startswith("com.redwood.")
+        return (
+            label in ("com.apple.bluetoothd", "com.apple.sharingd", "com.apple.corespotlightservice")
+            or label.startswith("com.redwood.")
+        )
 
     collisions = {
         svc: owners
@@ -687,6 +808,7 @@ def apply_to_launch_daemons_dir(
     """Apply LaunchDaemons (bluetoothd, sharingd) and Jetsam V53 optimizations to a staged directory."""
     btd_path = ld_dir / "com.apple.bluetoothd.plist"
     sharingd_path = ld_dir / "com.apple.sharingd.plist"
+    css_path = ld_dir / "com.apple.corespotlightservice.plist"
     jetsam_path = ld_dir / "com.apple.jetsamproperties.V53.plist"
     result: dict[str, Any] = {"ld_dir": str(ld_dir), "dry_run": dry_run}
 
@@ -707,6 +829,15 @@ def apply_to_launch_daemons_dir(
         result["sharingd"] = sd_rep
     else:
         result["sharingd"] = {"skipped": "file_not_found"}
+
+    if css_path.is_file():
+        new_css, css_rep = patch_corespotlightservice_plist(css_path.read_bytes())
+        if not dry_run:
+            css_path.write_bytes(new_css)
+            os.chmod(css_path, 0o644)
+        result["corespotlightservice"] = css_rep
+    else:
+        result["corespotlightservice"] = {"skipped": "file_not_found"}
 
     if jetsam_path.is_file():
         new_jet, jet_rep = patch_jetsam_v53_plist(jetsam_path.read_bytes())

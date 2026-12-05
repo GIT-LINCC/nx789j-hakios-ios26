@@ -68,12 +68,22 @@ static void
 test_target_process(void)
 {
 	assert(rw_settings_is_target_process("Preferences") == true);
+	assert(rw_settings_is_target_process("Passwords") == true);
+	assert(rw_settings_is_preferences_process("Preferences") == true);
+	assert(rw_settings_is_preferences_process("Passwords") == false);
+	assert(rw_settings_is_passwords_process("Passwords") == true);
+	assert(rw_settings_is_passwords_process("Preferences") == false);
+	assert(rw_settings_should_install_preferences_only_hooks("Preferences") == true);
+	assert(rw_settings_should_install_preferences_only_hooks("Passwords") == false);
+	assert(rw_settings_should_install_preferences_only_hooks(NULL) == false);
 	assert(rw_settings_is_target_process(NULL) == false);
 	assert(rw_settings_is_target_process("") == false);
 	assert(rw_settings_is_target_process("SpringBoard") == false);
 	assert(rw_settings_is_target_process("cameracaptured") == false);
 	assert(rw_settings_is_target_process("PreferencesHelper") == false);
+	assert(rw_settings_is_target_process("PasswordsHelper") == false);
 	assert(rw_settings_is_target_process("preferences") == false);
+	assert(rw_settings_is_target_process("passwords") == false);
 }
 
 static void
@@ -299,6 +309,36 @@ test_wifi_settings_v28_guards(void)
 	    true, RW_LA_POLICY_DEVICE_OWNER_AUTH, NULL, RW_LA_ERR_INVALID_CONTEXT, 3) == false);
 }
 
+static void
+test_v29_settings_and_passwords_guards(void)
+{
+	/* Kill-switch parsing */
+	assert(rw_settings_v29_fix_enabled(NULL) == true);
+	assert(rw_settings_v29_fix_enabled("") == true);
+	assert(rw_settings_v29_fix_enabled("1") == true);
+	assert(rw_settings_v29_fix_enabled("0") == false);
+	assert(rw_settings_v29_fix_enabled("off") == false);
+	assert(rw_settings_v29_fix_enabled("FALSE") == false);
+
+	/* Track 1A: BatteryUsageUI short-circuit MUST fail-closed when powerlogHelperd is up or fix disabled */
+	assert(rw_settings_battery_should_short_circuit(true, false) == true);
+	assert(rw_settings_battery_should_short_circuit(true, true) == false);
+	assert(rw_settings_battery_should_short_circuit(false, false) == false);
+	assert(rw_settings_battery_should_short_circuit(false, true) == false);
+
+	/* Track 2A-A: SpotlightSettingsController nil-plist & OBPrivacy nil-title guards */
+	assert(rw_settings_spotlight_needs_nil_plist_fallback(true) == true);
+	assert(rw_settings_spotlight_needs_nil_plist_fallback(false) == false);
+	assert(strcmp(rw_settings_privacy_btn_title_or_empty(NULL), "") == 0);
+	assert(strcmp(rw_settings_privacy_btn_title_or_empty("About Search & Privacy"), "About Search & Privacy") == 0);
+
+	/* Track 2B-A: CoreSpotlight lexical search MUST fail-closed when spotlightknowledged is up or fix disabled */
+	assert(rw_settings_search_should_disable_semantic(true, false) == true);
+	assert(rw_settings_search_should_disable_semantic(true, true) == false);
+	assert(rw_settings_search_should_disable_semantic(false, false) == false);
+	assert(rw_settings_search_should_disable_semantic(false, true) == false);
+}
+
 int
 main(void)
 {
@@ -312,7 +352,8 @@ main(void)
 	test_about_capacity_and_name_detectors();
 	test_bundle_key_validator();
 	test_wifi_settings_v28_guards();
-	printf("HOST_SETTINGS_T114_UNIT_TESTS_PASS (10 suites, ASan+UBSan clean)\n");
+	test_v29_settings_and_passwords_guards();
+	printf("HOST_SETTINGS_T114_UNIT_TESTS_PASS (11 suites, ASan+UBSan clean)\n");
 	return 0;
 }
 '''

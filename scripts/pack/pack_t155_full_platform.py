@@ -329,6 +329,7 @@ for req in \
   "$SYNC/userland/inject_location26.c" \
   "$SYNC/userland/inject_fp26.c" \
   "$SYNC/userland/inject_chrono26.c" \
+  "$SYNC/userland/inject_poster26.c" \
   "$SYNC/userland/inject_bb26.c" \
   "$SYNC/userland/inject_bb26_cxx.cpp" \
   "$SYNC/userland/redwood_nfcd_bridge.c" \
@@ -621,8 +622,37 @@ strings "$BIN_OUT/libredwood26_settings.dylib" | grep -q "com.apple.cloudd"
 strings "$BIN_OUT/libredwood26_settings.dylib" | grep -q "com.apple.cloudasset.cloudd"
 strings "$BIN_OUT/libredwood26_settings.dylib" | grep -q "LAContext"
 strings "$BIN_OUT/libredwood26_settings.dylib" | grep -q "MKBGetDeviceLockState"
+strings "$BIN_OUT/libredwood26_settings.dylib" | grep -q "Passwords"
+strings "$BIN_OUT/libredwood26_settings.dylib" | grep -q "BatteryUsageQueryModule"
+strings "$BIN_OUT/libredwood26_settings.dylib" | grep -q "PLBatteryUIBackendModel"
+strings "$BIN_OUT/libredwood26_settings.dylib" | grep -q "SpotlightSettingsController"
+strings "$BIN_OUT/libredwood26_settings.dylib" | grep -q "CSSearchQueryContext"
+strings "$BIN_OUT/libredwood26_settings.dylib" | grep -q "CSUserQuery"
+strings "$BIN_OUT/libredwood26_settings.dylib" | grep -q "PSCoreSpotlightIndexer"
 ! strings "$BIN_OUT/libredwood26_settings.dylib" | grep -qi "annibale"
-echo "  [10d/14] libredwood26_settings.dylib (arm64e PAC00 + v27 HearingMode + v28 WiFi Edit/Details fixes) OK ($(stat -c%s "$BIN_OUT/libredwood26_settings.dylib") B)"
+echo "  [10d/15] libredwood26_settings.dylib (arm64e PAC00 + v27 HM + v28 WiFi + v29 Battery/Search/Passwords) OK ($(stat -c%s "$BIN_OUT/libredwood26_settings.dylib") B)"
+
+# 2.10e arm64e libredwood26_poster.dylib (ATX->PNG + v29 Track 3A-1 offline gallery + 3A-2 procedural default LockScreen)
+xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=17.0 \
+  -Os -fblocks -dynamiclib -Wall -Wextra -Wformat=2 -Werror \
+  -install_name /redwood/lib/libredwood26_poster.dylib \
+  -framework CoreFoundation -lobjc \
+  "$USR/inject_poster26.c" -o "$BIN_OUT/libredwood26_poster.dylib"
+"$CODESIGN" -f -s - "$BIN_OUT/libredwood26_poster.dylib"
+"$CODESIGN" -v "$BIN_OUT/libredwood26_poster.dylib"
+file "$BIN_OUT/libredwood26_poster.dylib" | grep -q "arm64e (caps: PAC00)"
+"$OTOOL_BIN" -L "$BIN_OUT/libredwood26_poster.dylib" | grep -q "/redwood/lib/libredwood26_poster.dylib"
+! "$OTOOL_BIN" -L "$BIN_OUT/libredwood26_poster.dylib" | grep -q "PrivateFrameworks"
+! "$NM_BIN" -u "$BIN_OUT/libredwood26_poster.dylib" | grep -q "_bootstrap_look_up"
+strings "$BIN_OUT/libredwood26_poster.dylib" | grep -q "PUIImageOnDiskFormat"
+strings "$BIN_OUT/libredwood26_poster.dylib" | grep -q "PBFGalleryController"
+strings "$BIN_OUT/libredwood26_poster.dylib" | grep -q "PBFBasicPosterGalleryLayoutProvider"
+strings "$BIN_OUT/libredwood26_poster.dylib" | grep -q "PBFInitialPosterHelper"
+strings "$BIN_OUT/libredwood26_poster.dylib" | grep -q "PBFPosterExtensionDataStore"
+strings "$BIN_OUT/libredwood26_poster.dylib" | grep -q "GradientPosterExtension"
+strings "$BIN_OUT/libredwood26_poster.dylib" | grep -q "MercuryPoster"
+! strings "$BIN_OUT/libredwood26_poster.dylib" | grep -qi "annibale"
+echo "  [10e/15] libredwood26_poster.dylib (arm64e PAC00 + ATX->PNG + v29 3A-1 gallery + 3A-2 procedural default) OK ($(stat -c%s "$BIN_OUT/libredwood26_poster.dylib") B)"
 
 # 2.11 + 2.12 arm64e patched CommCenter + dual-TU (C + C++) libredwood26_bb.dylib via mk_commcenter_bb.py
 BB_REPO_ROOT="{bb_repo_root}"
@@ -727,6 +757,7 @@ install -m 0755 "$BIN_OUT/libredwood26_fp.dylib" "$STAGE/lib/libredwood26_fp.dyl
 install -m 0755 "$BIN_OUT/libredwood26_chrono.dylib" "$STAGE/lib/libredwood26_chrono.dylib"
 install -m 0755 "$BIN_OUT/libredwood26_t112.dylib" "$STAGE/lib/libredwood26_t112.dylib"
 install -m 0755 "$BIN_OUT/libredwood26_settings.dylib" "$STAGE/lib/libredwood26_settings.dylib"
+install -m 0755 "$BIN_OUT/libredwood26_poster.dylib" "$STAGE/lib/libredwood26_poster.dylib"
 install -m 0755 "$BB_OUT/libredwood26_bb.dylib" "$STAGE/lib/libredwood26_bb.dylib"
 install -m 0755 "$BB_OUT/CommCenter" "$STAGE/bin/CommCenter"
 
@@ -868,6 +899,54 @@ total_ld = len(list(ld_dir.glob("*.plist")))
 print(f"  sharingd sanitized on-demand staged OK (total LaunchDaemons={{total_ld}}, kept={{rep['mach_services_kept']}}/{{rep['mach_services_orig']}} MachServices, 0 collisions, RunAtLoad={{rep['run_at_load']}})")
 PYSD
 
+# 3a-1b3. Restore & sanitize stock 23G90 com.apple.corespotlightservice.plist (v29 Track 2B-B: strict on-demand lexical search, 0 RunAtLoad/LaunchEvents, 0 collisions)
+PYTHONDONTWRITEBYTECODE=1 python3 - "$STAGE" "$RO_BB_RE" "$RO_BASE/repo/userland/apfs-work/apfs-tool" "$SYNC/scripts/pack" <<'PYCS'
+import os, plistlib, subprocess, sys
+from pathlib import Path
+
+stage = Path(sys.argv[1])
+ro_bb_re = Path(sys.argv[2])
+apfs_tool = Path(sys.argv[3])
+sys.path.insert(0, sys.argv[4])
+import sysopt_rootfs_patch as srp  # noqa: E402
+
+ld_dir = stage / "LaunchDaemons"
+la_dir = stage / "LaunchAngels"
+fname = "com.apple.corespotlightservice.plist"
+cached = ro_bb_re / "extracted" / fname
+dmg = ro_bb_re / "dmg/rootfs_out/094-95416-090.dmg"
+if cached.is_file():
+    raw = cached.read_bytes()
+else:
+    assert dmg.is_file(), f"Missing {{cached}} and {{dmg}}"
+    env = dict(os.environ, APFS_TOOL_VOLUME="0")
+    r = subprocess.run([str(apfs_tool), "cat", str(dmg), f"/System/Library/LaunchDaemons/{{fname}}"], capture_output=True, env=env, check=True)
+    raw = r.stdout
+
+sanitized, rep = srp.patch_corespotlightservice_plist(raw)
+cs_svcs = set(rep["kept_services"])
+for d in (ld_dir, la_dir):
+    if not d.is_dir():
+        continue
+    for p in sorted(d.glob("*.plist")):
+        if p.name in (fname, "com.apple.jetsamproperties.V53.plist"):
+            continue
+        od = plistlib.loads(p.read_bytes())
+        if od.get("Disabled") is True:
+            continue
+        assert od.get("Label") not in srp.V29_FORBIDDEN_DAEMON_LABELS, f"FORBIDDEN heavy daemon active: {{d.name}}/{{p.name}}"
+        oms = od.get("MachServices")
+        if isinstance(oms, dict):
+            ov = cs_svcs & set(oms.keys())
+            assert not ov, f"corespotlightservice MachService collision with {{d.name}}/{{p.name}}: {{sorted(ov)}}"
+
+dst = ld_dir / fname
+dst.write_bytes(sanitized)
+os.chmod(dst, 0o644)
+total_ld = len(list(ld_dir.glob("*.plist")))
+print(f"  corespotlightservice sanitized on-demand staged OK (total LaunchDaemons={{total_ld}}, kept={{rep['mach_services_kept']}} MachService, 0 collisions, RunAtLoad={{rep['run_at_load']}})")
+PYCS
+
 # 3a-1c. Optional v18 P0 audiomxd anonymous XPC stub dylib (eliminates 5,421/s endpointmanager.xpc storm)
 if [ -n "{audiomxd_remote_str}" ]; then
   test -s "{audiomxd_remote_str}"
@@ -897,6 +976,13 @@ old_fp_entry_v1 = "/redwood/lib/libredwood26_fp.dylib fileproviderd"
 fp_entry = old_fp_entry_v3 + " VoiceMemos"
 bb_entry = "/redwood/lib/libredwood26_bb.dylib CommCenter abm-helper"
 amx_entry = "/redwood/lib/libredwood26_audiomxd.dylib audiomxd"
+old_settings_entry = "/redwood/lib/libredwood26_settings.dylib Preferences"
+settings_entry_v29 = "/redwood/lib/libredwood26_settings.dylib Preferences Passwords"
+if settings_entry_v29 not in ic_txt:
+    if old_settings_entry in ic_txt:
+        ic_txt = ic_txt.replace(old_settings_entry, settings_entry_v29, 1)
+    else:
+        ic_txt = ic_txt + " ; " + settings_entry_v29
 if fp_entry not in ic_txt:
     if old_fp_entry_v3 in ic_txt:
         ic_txt = ic_txt.replace(old_fp_entry_v3, fp_entry, 1)
@@ -913,6 +999,8 @@ if sys.argv[3]:
         ic_txt = ic_txt + " ; " + amx_entry
     assert amx_entry in ic_txt
     assert ic_txt.count("/redwood/lib/libredwood26_audiomxd.dylib") == 1
+assert settings_entry_v29 in ic_txt
+assert ic_txt.count("/redwood/lib/libredwood26_settings.dylib") == 1
 assert fp_entry in ic_txt
 assert bb_entry in ic_txt
 assert ic_txt.count("/redwood/lib/libredwood26_fp.dylib") == 1
@@ -970,6 +1058,7 @@ test "$(sha256sum "$STAGE/lib/RedwoodMetal.bundle/RedwoodMetal" | awk '{{print $
 "$CODESIGN" -v "$STAGE/lib/libredwood26_chrono.dylib"
 "$CODESIGN" -v "$STAGE/lib/libredwood26_t112.dylib"
 "$CODESIGN" -v "$STAGE/lib/libredwood26_settings.dylib"
+"$CODESIGN" -v "$STAGE/lib/libredwood26_poster.dylib"
 "$CODESIGN" -v "$STAGE/lib/RedwoodAudio.driver/RedwoodAudio"
 "$CODESIGN" -v "$STAGE/bin/hotd"
 strings "$STAGE/bin/hotd" | grep -q "libEmbeddedSystemAUs.dylib"
@@ -983,7 +1072,7 @@ test -s "$STAGE/bin/spectra_test"
 test -s "$STAGE/bin/pdaf_probe"
 test -s "$STAGE/bin/rwtouch"
 "$CODESIGN" -v "$STAGE/bin/rwtouch"
-python3 - "$STAGE/LaunchDaemons/com.apple.jetsamproperties.V53.plist" "$STAGE/LaunchDaemons/com.apple.bluetoothd.plist" "$STAGE/LaunchDaemons/com.redwood.cam3ad.plist" "$STAGE/LaunchDaemons/com.apple.sharingd.plist" <<'PYCHK'
+python3 - "$STAGE/LaunchDaemons/com.apple.jetsamproperties.V53.plist" "$STAGE/LaunchDaemons/com.apple.bluetoothd.plist" "$STAGE/LaunchDaemons/com.redwood.cam3ad.plist" "$STAGE/LaunchDaemons/com.apple.sharingd.plist" "$STAGE/LaunchDaemons/com.apple.corespotlightservice.plist" <<'PYCHK'
 import plistlib, sys
 from pathlib import Path
 v53 = plistlib.loads(Path(sys.argv[1]).read_bytes())["Version4"]
@@ -1004,6 +1093,8 @@ assert v53["Daemon"]["Override"]["com.apple.quicklook.ThumbnailsAgent"]["ActiveS
 assert v53["Daemon"]["Override"]["com.apple.quicklook.ThumbnailsAgent"]["InactiveHardMemoryLimit"] == 32
 assert v53["Daemon"]["Override"]["com.apple.sharingd"]["ActiveSoftMemoryLimit"] == 64
 assert v53["Daemon"]["Override"]["com.apple.sharingd"]["InactiveHardMemoryLimit"] == 64
+assert v53["Daemon"]["Override"]["com.apple.corespotlightservice"]["ActiveSoftMemoryLimit"] == 48
+assert v53["Daemon"]["Override"]["com.apple.corespotlightservice"]["InactiveHardMemoryLimit"] == 32
 assert v53["Extension"]["Override"]["com.apple.fileprovider-nonui"]["ActiveHardMemoryLimit"] == 64
 assert v53["Extension"]["Override"]["com.apple.fileprovider-nonui"]["InactiveHardMemoryLimit"] == 48
 assert v53["XPCService"]["Override"]["com.apple.MapKit.SnapshotService"]["ActiveSoftMemoryLimit"] == 64
@@ -1026,7 +1117,11 @@ assert sd_pl["RunAtLoad"] is False and sd_pl["EnablePressuredExit"] is True and 
 assert "KeepAlive" not in sd_pl and "PublishesEvents" not in sd_pl and "LaunchEvents" not in sd_pl
 assert "com.apple.sharing.sharesheet" in sd_pl["MachServices"] and "com.apple.SharingServices" in sd_pl["MachServices"]
 assert len(sd_pl["MachServices"]) == 11
-print("  POST-OVERLAY ALL t155-full-platform v24 + BB + Cam M0 (384/512M) + Files/ShareSheet/sharingd + Wave-2/3/4 Jetsam/bluetoothd/rwtouch ASSERTIONS PASS!")
+cs_pl = plistlib.loads(Path(sys.argv[5]).read_bytes())
+assert cs_pl["RunAtLoad"] is False and cs_pl["EnablePressuredExit"] is True and cs_pl["EnableTransactions"] is True and cs_pl["ThrottleInterval"] == 60
+assert "KeepAlive" not in cs_pl and "PublishesEvents" not in cs_pl and "LaunchEvents" not in cs_pl
+assert set(cs_pl["MachServices"].keys()) == {{"com.apple.corespotlightservice"}}
+print("  POST-OVERLAY ALL t155-full-platform v29 + BB + Cam M0 (384/512M) + Files/ShareSheet/sharingd/corespotlightservice + Wave-2/3/4 Jetsam/bluetoothd/rwtouch ASSERTIONS PASS!")
 PYCHK
 
 echo "=== [4/7] Packing root-t155-fp.apfs + apfsck -cw + isolated apfs-tool census (Wave-2 0-udiv apfs_lib.c) ==="
@@ -1223,6 +1318,9 @@ meta = {{
     "t112_dylib_bytes": (stage / "lib/libredwood26_t112.dylib").stat().st_size,
     "settings_dylib_sha": sha(stage / "lib/libredwood26_settings.dylib"),
     "settings_dylib_bytes": (stage / "lib/libredwood26_settings.dylib").stat().st_size,
+    "poster_dylib_sha": sha(stage / "lib/libredwood26_poster.dylib"),
+    "poster_dylib_bytes": (stage / "lib/libredwood26_poster.dylib").stat().st_size,
+    "corespotlightservice_staged": (stage / "LaunchDaemons/com.apple.corespotlightservice.plist").is_file(),
     "bb_dylib_sha": sha(stage / "lib/libredwood26_bb.dylib"),
     "bb_dylib_bytes": (stage / "lib/libredwood26_bb.dylib").stat().st_size,
     "audiomxd_dylib_sha": sha(stage / "lib/libredwood26_audiomxd.dylib") if (stage / "lib/libredwood26_audiomxd.dylib").is_file() else "",

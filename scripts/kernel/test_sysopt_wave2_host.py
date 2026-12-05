@@ -419,6 +419,33 @@ def test_rootfs_patch_python() -> None:
     sd_out2, _ = srp.patch_sharingd_plist(sd_out)
     assert sd_out2 == sd_out
 
+    # 1c. corespotlightservice plist sanitization test (v29 Track 2B-B: strict on-demand, 1 MachService)
+    cs_stock = {
+        "Label": "com.apple.corespotlightservice",
+        "ProgramArguments": ["/System/Library/Frameworks/CoreSpotlight.framework/CoreSpotlightService"],
+        "UserName": "mobile",
+        "EnablePressuredExit": True,
+        "EnableTransactions": True,
+        "MultipleInstances": True,
+        "POSIXSpawnType": "Adaptive",
+        "_ExponentialThrottling": True,
+        "LaunchEvents": {},
+        "MachServices": {"com.apple.corespotlightservice": True},
+    }
+    cs_raw = plistlib.dumps(cs_stock, fmt=plistlib.FMT_XML, sort_keys=True)
+    cs_out, cs_rep = srp.patch_corespotlightservice_plist(cs_raw)
+    cs_parsed = plistlib.loads(cs_out)
+    assert cs_parsed["RunAtLoad"] is False
+    assert cs_parsed["EnablePressuredExit"] is True
+    assert cs_parsed["EnableTransactions"] is True
+    assert cs_parsed["ThrottleInterval"] == 60
+    assert cs_parsed["ExitTimeOut"] == 5
+    assert "KeepAlive" not in cs_parsed and "PublishesEvents" not in cs_parsed and "LaunchEvents" not in cs_parsed
+    assert set(cs_parsed["MachServices"].keys()) == {"com.apple.corespotlightservice"}
+    assert cs_rep["mach_services_kept"] == 1
+    cs_out2, _ = srp.patch_corespotlightservice_plist(cs_out)
+    assert cs_out2 == cs_out
+
     # 2. Jetsam V53 plist test (synthetic + real stock V53 if available on xiaoxin)
     v53_synth = {
         "Version4": {
@@ -470,6 +497,7 @@ def test_rootfs_patch_python() -> None:
     assert v53_p["Daemon"]["Override"]["com.apple.FileProvider"] == {"ActiveSoftMemoryLimit": 64, "InactiveHardMemoryLimit": 48}
     assert v53_p["Daemon"]["Override"]["com.apple.quicklook.ThumbnailsAgent"] == {"ActiveSoftMemoryLimit": 64, "InactiveHardMemoryLimit": 32}
     assert v53_p["Daemon"]["Override"]["com.apple.sharingd"] == {"ActiveSoftMemoryLimit": 64, "InactiveHardMemoryLimit": 64, "JetsamPriority": 140}
+    assert v53_p["Daemon"]["Override"]["com.apple.corespotlightservice"] == {"ActiveSoftMemoryLimit": 48, "InactiveHardMemoryLimit": 32}
     assert v53_p["Extension"]["Override"]["com.apple.fileprovider-nonui"] == {"ActiveHardMemoryLimit": 64, "InactiveHardMemoryLimit": 48, "JetsamPriority": 90}
     assert v53_p["Extension"]["Override"]["com.apple.unrelated_ext"] == {"ActiveHardMemoryLimit": 100, "InactiveHardMemoryLimit": 100}
     assert v53_p["Daemon"]["Override"]["com.apple.unrelated_daemon"] == {"ActiveSoftMemoryLimit": 25, "JetsamPriority": 100}
@@ -490,6 +518,7 @@ def test_rootfs_patch_python() -> None:
         ld = Path(td)
         (ld / "com.apple.bluetoothd.plist").write_bytes(btd_raw)
         (ld / "com.apple.sharingd.plist").write_bytes(sd_raw)
+        (ld / "com.apple.corespotlightservice.plist").write_bytes(cs_raw)
         (ld / "com.apple.jetsamproperties.V53.plist").write_bytes(v53_raw)
         (ld / "com.redwood.xpc-sink.plist").write_bytes(plistlib.dumps({
             "Label": "com.redwood.xpc-sink",
@@ -500,15 +529,26 @@ def test_rootfs_patch_python() -> None:
         assert rep["audit"]["mach_collisions"] == {}
         assert rep["audit"]["respawn_risks"] == []
         assert rep["sharingd"]["mach_services_kept"] == 11
+        assert rep["corespotlightservice"]["mach_services_kept"] == 1
 
-        # Inject deliberate collisions (bluetoothd + sharingd) and unsanitized sharingd risk
+        # Inject deliberate collisions (bluetoothd + sharingd + corespotlightservice), unsanitized sharingd & forbidden daemon risk
         (ld / "com.bad.hijack.plist").write_bytes(plistlib.dumps({
             "Label": "com.bad.hijack",
-            "MachServices": {"com.apple.bluetooth.xpc": True, "com.apple.sharing.sharesheet": True},
+            "MachServices": {
+                "com.apple.bluetooth.xpc": True,
+                "com.apple.sharing.sharesheet": True,
+                "com.apple.corespotlightservice": True,
+            },
+        }, fmt=plistlib.FMT_XML))
+        (ld / "com.apple.PerfPowerServices.plist").write_bytes(plistlib.dumps({
+            "Label": "com.apple.PerfPowerServices",
+            "RunAtLoad": True,
         }, fmt=plistlib.FMT_XML))
         aud = srp.audit_launch_daemons_dir(ld)
         assert "com.apple.bluetooth.xpc" in aud["mach_collisions"]
         assert "com.apple.sharing.sharesheet" in aud["mach_collisions"]
+        assert "com.apple.corespotlightservice" in aud["mach_collisions"]
+        assert any(r.get("label") == "com.apple.PerfPowerServices" for r in aud["respawn_risks"])
         (ld / "com.apple.sharingd.plist").write_bytes(sd_raw)
         aud_bad = srp.audit_launch_daemons_dir(ld)
         assert any(r.get("label") == "com.apple.sharingd" for r in aud_bad["respawn_risks"])
@@ -544,6 +584,15 @@ def test_rootfs_patch_python() -> None:
         assert sd_real_out2 == sd_real_out
         assert sd_real_rep["mach_services_orig"] == 34 and sd_real_rep["mach_services_kept"] == 11
         real_notes.append(f"23G90-sharingd({sd_real_rep['mach_services_orig']}->{sd_real_rep['mach_services_kept']}ms)")
+        cs_real_raw = subprocess.check_output(
+            [str(apfs_tool_p), "cat", str(rootfs_dmg_p), "/System/Library/LaunchDaemons/com.apple.corespotlightservice.plist"],
+            env=env,
+        )
+        cs_real_out, cs_real_rep = srp.patch_corespotlightservice_plist(cs_real_raw)
+        cs_real_out2, _ = srp.patch_corespotlightservice_plist(cs_real_out)
+        assert cs_real_out2 == cs_real_out
+        assert cs_real_rep["mach_services_kept"] == 1 and cs_real_rep["run_at_load"] is False
+        real_notes.append(f"23G90-corespotlightservice({cs_real_rep['mach_services_kept']}ms,ral={cs_real_rep['run_at_load']})")
     real_note = "; ".join(real_notes) if real_notes else "synthetic-only"
 
     print(f"  [rootfs_patch] PASS ({real_note})")

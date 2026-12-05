@@ -82,6 +82,9 @@ SETTINGS_FIX_T113_C = r'''/*
 #define RW_LA_ERR_PASSCODE_NOT_SET (-5L)
 #define RW_LA_ERR_INVALID_CONTEXT  (-10L)
 #define RW_MKB_LOCK_STATE_DISABLED 3
+#define RW_SETTINGS_POWERLOG_SVC   "com.apple.powerlogHelperd.XPCService.xpc"
+#define RW_SETTINGS_SKD_SVC        "com.apple.spotlightknowledged"
+#define RW_SETTINGS_CSS_SVC        "com.apple.corespotlightservice"
 #define RW_SETTINGS_DEFAULT_NAME   "iPhone"
 #define RW_SETTINGS_HM_BURST_MAX   3u
 #define RW_SETTINGS_HM_COOLDOWN_NS (30ULL * 1000000000ULL)
@@ -102,9 +105,28 @@ struct rw_disk_stats {
 /* ---- Pure decision & arithmetic helpers (shared verbatim with host ASan+UBSan unit tests) ---- */
 
 static inline bool
-rw_settings_is_target_process(const char *progname)
+rw_settings_is_preferences_process(const char *progname)
 {
 	return progname != NULL && strcmp(progname, "Preferences") == 0;
+}
+
+static inline bool
+rw_settings_is_passwords_process(const char *progname)
+{
+	return progname != NULL && strcmp(progname, "Passwords") == 0;
+}
+
+static inline bool
+rw_settings_is_target_process(const char *progname)
+{
+	return rw_settings_is_preferences_process(progname) ||
+	       rw_settings_is_passwords_process(progname);
+}
+
+static inline bool
+rw_settings_should_install_preferences_only_hooks(const char *progname)
+{
+	return rw_settings_is_preferences_process(progname);
 }
 
 static inline const char *
@@ -412,6 +434,39 @@ rw_settings_la_should_map_passcode_not_set(
 	return true;
 }
 
+static inline bool
+rw_settings_v29_fix_enabled(const char *env_val)
+{
+	return rw_settings_hm_guard_enabled(env_val);
+}
+
+/* Track 1A: BatteryUsageUI short-circuit only when powerlogHelperd XPC is absent. */
+static inline bool
+rw_settings_battery_should_short_circuit(bool fix_enabled, bool powerlog_helper_up)
+{
+	return fix_enabled && !powerlog_helper_up;
+}
+
+/* Track 2A-A: SpotlightSettingsController nil-plist fallback & OBPrivacy nil-title guard. */
+static inline bool
+rw_settings_spotlight_needs_nil_plist_fallback(bool specifiers_is_nil)
+{
+	return specifiers_is_nil;
+}
+
+static inline const char *
+rw_settings_privacy_btn_title_or_empty(const char *title)
+{
+	return title != NULL ? title : "";
+}
+
+/* Track 2B-A: Force lexical CoreSpotlight search only when spotlightknowledged is absent. */
+static inline bool
+rw_settings_search_should_disable_semantic(bool fix_enabled, bool spotlightknowledged_up)
+{
+	return fix_enabled && !spotlightknowledged_up;
+}
+
 #ifndef RW_SETTINGS_HOST_TEST
 
 #include <Block.h>
@@ -454,13 +509,24 @@ static volatile int g_hooked_hm_client;
 static volatile int g_hooked_pahms;
 static volatile int g_hooked_otclique;
 static volatile int g_hooked_lacontext;
+static volatile int g_hooked_battery;
+static volatile int g_hooked_spotlight_ui;
+static volatile int g_hooked_obprivacy;
+static volatile int g_hooked_cs_query;
 static volatile int g_hm_svc_cache;
 static volatile int g_log_hm_client;
 static volatile int g_log_pahms;
 static volatile int g_log_otclique;
 static volatile int g_log_la_map_cnt;
+static volatile int g_log_battery;
+static volatile int g_log_spotlight_ui;
+static volatile int g_log_spotlight_bundle;
+static volatile int g_log_cs_query;
+static volatile int g_cs_index_kicked;
+static bool g_is_preferences_app;
 static bool g_hm_guard_enabled = true;
 static bool g_wifi_settings_fix_enabled = true;
+static bool g_v29_fix_enabled = true;
 static pthread_mutex_t g_hm_retry_lock = PTHREAD_MUTEX_INITIALIZER;
 static rw_settings_hm_retry_t g_hm_retry_state;
 static volatile int g_dyld_async_pending;
@@ -497,6 +563,14 @@ static IMP g_orig_la_eval_opts_reply;
 static IMP g_orig_la_eval_reason_reply;
 static IMP g_orig_la_can_eval_err;
 static IMP g_orig_la_eval_opts_err;
+static IMP g_orig_bui_query_backend;
+static IMP g_orig_bui_run_query;
+static IMP g_orig_spot_load_spec;
+static IMP g_orig_oblink_title;
+static IMP g_orig_obflow_title;
+static IMP g_orig_cs_disable_sem;
+static IMP g_orig_cs_init_uq;
+static IMP g_orig_cs_init_q;
 
 static void say(const char *format, ...) __attribute__((format(printf, 1, 2)));
 
@@ -1762,6 +1836,338 @@ rw_settings_wifi_apply_hooks(void)
 	}
 }
 
+/* ---- 11. BatteryUsageUI fail-closed instant query fallback when powerlogHelperd is absent (v29 Track 1A) ---- */
+
+static void
+rw_settings_read_live_battery(int *out_level, int *out_charging)
+{
+	typedef CFTypeRef (*iops_copy_info_fn)(void);
+	typedef CFArrayRef (*iops_copy_list_fn)(CFTypeRef);
+	typedef CFDictionaryRef (*iops_get_desc_fn)(CFTypeRef, CFTypeRef);
+	static iops_copy_info_fn fn_info;
+	static iops_copy_list_fn fn_list;
+	static iops_get_desc_fn fn_desc;
+	static volatile int resolved;
+	int level = 100;
+	int charging = 0;
+
+	if (!__atomic_load_n(&resolved, __ATOMIC_ACQUIRE)) {
+		void *h = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY | RTLD_LOCAL);
+		if (h != NULL) {
+			__atomic_store_n(&fn_info, (iops_copy_info_fn)dlsym(h, "IOPSCopyPowerSourcesInfo"), __ATOMIC_RELEASE);
+			__atomic_store_n(&fn_list, (iops_copy_list_fn)dlsym(h, "IOPSCopyPowerSourcesList"), __ATOMIC_RELEASE);
+			__atomic_store_n(&fn_desc, (iops_get_desc_fn)dlsym(h, "IOPSGetPowerSourceDescription"), __ATOMIC_RELEASE);
+		}
+		__atomic_store_n(&resolved, 1, __ATOMIC_RELEASE);
+	}
+	if (fn_info != NULL && fn_list != NULL && fn_desc != NULL) {
+		CFTypeRef info = fn_info();
+		if (info != NULL) {
+			CFArrayRef list = fn_list(info);
+			if (list != NULL) {
+				if (CFArrayGetCount(list) > 0) {
+					CFDictionaryRef d = fn_desc(info, CFArrayGetValueAtIndex(list, 0));
+					if (d != NULL) {
+						CFTypeRef v = CFDictionaryGetValue(d, CFSTR("Current Capacity"));
+						if (v != NULL && CFGetTypeID(v) == CFNumberGetTypeID()) {
+							int tmp = 100;
+							if (CFNumberGetValue((CFNumberRef)v, kCFNumberIntType, &tmp) && tmp >= 0 && tmp <= 100) {
+								level = tmp;
+							}
+						}
+						v = CFDictionaryGetValue(d, CFSTR("Is Charging"));
+						if (v != NULL && CFGetTypeID(v) == CFBooleanGetTypeID()) {
+							charging = CFBooleanGetValue((CFBooleanRef)v) ? 1 : 0;
+						}
+					}
+				}
+				CFRelease(list);
+			}
+			CFRelease(info);
+		}
+	}
+	*out_level = level;
+	*out_charging = charging;
+}
+
+static void
+rw_dict_set(id dict, CFStringRef key, id val)
+{
+	if (dict != nil && key != NULL && val != nil) {
+		((void (*)(id, SEL, id, id))objc_msgSend)(dict, sel_registerName("setObject:forKey:"), val, (id)key);
+	}
+}
+
+static id
+rw_settings_make_battery_fallback_response(void)
+{
+	Class dict_cls = objc_getClass("NSMutableDictionary");
+	Class arr_cls = objc_getClass("NSArray");
+	Class num_cls = objc_getClass("NSNumber");
+	int level = 100, charging = 0;
+	double now_ts = (double)time(NULL);
+	id root, g24, g24_inner, gdays, last_chg, pt, empty_arr, n_ver, n_ts, n_lvl, n_zero;
+
+	if (dict_cls == Nil || arr_cls == Nil || num_cls == Nil) {
+		return nil;
+	}
+	rw_settings_read_live_battery(&level, &charging);
+	(void)charging;
+	root = ((id (*)(id, SEL))objc_msgSend)((id)dict_cls, sel_registerName("dictionary"));
+	g24 = ((id (*)(id, SEL))objc_msgSend)((id)dict_cls, sel_registerName("dictionary"));
+	g24_inner = ((id (*)(id, SEL))objc_msgSend)((id)dict_cls, sel_registerName("dictionary"));
+	gdays = ((id (*)(id, SEL))objc_msgSend)((id)dict_cls, sel_registerName("dictionary"));
+	last_chg = ((id (*)(id, SEL))objc_msgSend)((id)dict_cls, sel_registerName("dictionary"));
+	pt = ((id (*)(id, SEL))objc_msgSend)((id)dict_cls, sel_registerName("dictionary"));
+	empty_arr = ((id (*)(id, SEL))objc_msgSend)((id)arr_cls, sel_registerName("array"));
+	n_ver = ((id (*)(id, SEL, double))objc_msgSend)((id)num_cls, sel_registerName("numberWithDouble:"), 1.0);
+	n_ts = ((id (*)(id, SEL, double))objc_msgSend)((id)num_cls, sel_registerName("numberWithDouble:"), now_ts);
+	n_lvl = ((id (*)(id, SEL, int))objc_msgSend)((id)num_cls, sel_registerName("numberWithInt:"), level);
+	n_zero = ((id (*)(id, SEL, int))objc_msgSend)((id)num_cls, sel_registerName("numberWithInt:"), 0);
+
+	rw_dict_set(pt, CFSTR("PLBatteryUITimestampKey"), n_ts);
+	rw_dict_set(pt, CFSTR("PLBatteryUIBatteryLevelsKey"), n_lvl);
+	rw_dict_set(g24_inner, CFSTR("PLBatteryUIBatteryLevelsKey"),
+	    ((id (*)(id, SEL, id))objc_msgSend)((id)arr_cls, sel_registerName("arrayWithObject:"), pt));
+	rw_dict_set(g24_inner, CFSTR("PLBatteryUIQueryTime"), n_ts);
+	rw_dict_set(g24_inner, CFSTR("PLBatteryUIGraphScreenOnUsageTimeKey"), n_zero);
+	rw_dict_set(g24_inner, CFSTR("PLBatteryUIGraphScreenOffUsageTimeKey"), n_zero);
+	rw_dict_set(g24, CFSTR("PLBatteryUIAppArrayKey"), empty_arr);
+	rw_dict_set(g24, CFSTR("PLBatteryUIGraphKey"), g24_inner);
+	rw_dict_set(gdays, CFSTR("PLBatteryUIAppArrayKey"), empty_arr);
+	rw_dict_set(gdays, CFSTR("PLBatteryUIGraphKey"),
+	    ((id (*)(id, SEL))objc_msgSend)((id)dict_cls, sel_registerName("dictionary")));
+	rw_dict_set(last_chg, CFSTR("PLBatteryUITimestampKey"), n_ts);
+	rw_dict_set(last_chg, CFSTR("PLBatteryUIBatteryLevelsKey"), n_lvl);
+
+	rw_dict_set(root, CFSTR("PLBatteryUIXPCVersionKey"), n_ver);
+	rw_dict_set(root, CFSTR("PLBatteryUIQueryTime"), n_ts);
+	rw_dict_set(root, CFSTR("PLBatteryUIAppArrayKey"), empty_arr);
+	rw_dict_set(root, CFSTR("PLBatteryUISuggestionArrayKey"), empty_arr);
+	rw_dict_set(root, CFSTR("PLBatteryUILastChargeKey"), last_chg);
+	rw_dict_set(root, CFSTR("PLBatteryUIGraph24hrs"), g24);
+	rw_dict_set(root, CFSTR("PLBatteryUIGraphDays"), gdays);
+	return root;
+}
+
+static void
+rw_bui_run_query(id self, SEL _cmd)
+{
+	typedef void (*fn_t)(id, SEL);
+	IMP orig_fn;
+
+	if (rw_settings_battery_should_short_circuit(g_v29_fix_enabled, rw_mach_service_available(RW_SETTINGS_POWERLOG_SVC))) {
+		id resp = rw_settings_make_battery_fallback_response();
+		if (resp != nil && rw_responds(self, sel_registerName("setQueryResult:"))) {
+			((void (*)(id, SEL, id))objc_msgSend)(self, sel_registerName("setQueryResult:"), resp);
+		}
+		if (__sync_bool_compare_and_swap(&g_log_battery, 0, 1)) {
+			say("[redwood26-settings] battery: fast fallback (%s absent)\n", RW_SETTINGS_POWERLOG_SVC);
+		}
+		return;
+	}
+	orig_fn = __atomic_load_n(&g_orig_bui_run_query, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		((fn_t)orig_fn)(self, _cmd);
+	}
+}
+
+static void
+rw_bui_query_backend(id self, SEL _cmd, id query, void (^completion)(id))
+{
+	typedef void (*fn_t)(id, SEL, id, void (^)(id));
+	IMP orig_fn;
+
+	if (rw_settings_battery_should_short_circuit(g_v29_fix_enabled, rw_mach_service_available(RW_SETTINGS_POWERLOG_SVC))) {
+		if (__sync_bool_compare_and_swap(&g_log_battery, 0, 1)) {
+			say("[redwood26-settings] battery: fast fallback (%s absent)\n", RW_SETTINGS_POWERLOG_SVC);
+		}
+		if (completion != NULL) {
+			void (^copied)(id) = Block_copy(completion);
+			if (copied != NULL) {
+				dispatch_async(dispatch_get_main_queue(), ^{
+					void *pool = objc_autoreleasePoolPush();
+					copied(rw_settings_make_battery_fallback_response());
+					objc_autoreleasePoolPop(pool);
+					Block_release(copied);
+				});
+			}
+		}
+		return;
+	}
+	orig_fn = __atomic_load_n(&g_orig_bui_query_backend, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		((fn_t)orig_fn)(self, _cmd, query, completion);
+	}
+}
+
+/* ---- 12. Settings -> Search nil-plist & OBPrivacy guard (v29 Track 2A-A) ---- */
+
+static id
+rw_spot_load_specifiers(id self, SEL _cmd, id plist_name, id target)
+{
+	typedef id (*fn_t)(id, SEL, id, id);
+	IMP orig_fn = __atomic_load_n(&g_orig_spot_load_spec, __ATOMIC_ACQUIRE);
+	id res = orig_fn != NULL ? ((fn_t)orig_fn)(self, _cmd, plist_name, target) : nil;
+
+	if (g_v29_fix_enabled && rw_settings_spotlight_needs_nil_plist_fallback(res == nil)) {
+		Class ma_cls = objc_getClass("NSMutableArray");
+		if (__sync_bool_compare_and_swap(&g_log_spotlight_ui, 0, 1)) {
+			say("[redwood26-settings] search-settings: nil plist fallback -> NSMutableArray\n");
+		}
+		if (ma_cls != Nil) {
+			return ((id (*)(id, SEL))objc_msgSend)((id)ma_cls, sel_registerName("array"));
+		}
+	}
+	return res;
+}
+
+static id
+rw_oblink_button_title(id self, SEL _cmd)
+{
+	typedef id (*fn_t)(id, SEL);
+	IMP orig_fn = __atomic_load_n(&g_orig_oblink_title, __ATOMIC_ACQUIRE);
+	id res = orig_fn != NULL ? ((fn_t)orig_fn)(self, _cmd) : nil;
+	return (g_v29_fix_enabled && res == nil) ? (id)CFSTR("") : res;
+}
+
+static id
+rw_obflow_button_title(id self, SEL _cmd)
+{
+	typedef id (*fn_t)(id, SEL);
+	IMP orig_fn = __atomic_load_n(&g_orig_obflow_title, __ATOMIC_ACQUIRE);
+	id res = orig_fn != NULL ? ((fn_t)orig_fn)(self, _cmd) : nil;
+	return (g_v29_fix_enabled && res == nil) ? (id)CFSTR("") : res;
+}
+
+/* ---- 13. Settings bottom search bar pure lexical CoreSpotlight fallback (v29 Track 2B-A) ---- */
+
+static void
+rw_cs_maybe_kick_index(void)
+{
+	if (!__sync_bool_compare_and_swap(&g_cs_index_kicked, 0, 1)) {
+		return;
+	}
+	if (!rw_mach_service_available(RW_SETTINGS_CSS_SVC)) {
+		say("[redwood26-settings] search-index: %s absent\n", RW_SETTINGS_CSS_SVC);
+		return;
+	}
+	dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+		void *pool = objc_autoreleasePoolPush();
+		Class idx_cls = objc_getClass("PSCoreSpotlightIndexer");
+		id idx = idx_cls != Nil ? ((id (*)(id, SEL))objc_msgSend)((id)idx_cls, sel_registerName("sharedInstance")) : nil;
+		if (idx != nil && rw_responds(idx, sel_registerName("hasfirstPartyIndexItems:"))) {
+			((void (*)(id, SEL, void (^)(BOOL)))objc_msgSend)(idx, sel_registerName("hasfirstPartyIndexItems:"), ^(BOOL has_items) {
+				say("[redwood26-settings] search-index: hasFirstParty=%d\n", has_items ? 1 : 0);
+				if (!has_items) {
+					Class ic = objc_getClass("PSCoreSpotlightIndexer");
+					id inst = ic != Nil ? ((id (*)(id, SEL))objc_msgSend)((id)ic, sel_registerName("sharedInstance")) : nil;
+					Class ucls = objc_getClass("NSURL");
+					if (inst != nil && ucls != Nil && rw_responds(inst, sel_registerName("indexManifestBundlesAtURL:withCompletion:"))) {
+						id url = ((id (*)(id, SEL, id, BOOL))objc_msgSend)(
+						    (id)ucls, sel_registerName("fileURLWithPath:isDirectory:"),
+						    (id)CFSTR("/System/Library/PreferenceBundles"), YES);
+						if (url != nil) {
+							((void (*)(id, SEL, id, id))objc_msgSend)(
+							    inst, sel_registerName("indexManifestBundlesAtURL:withCompletion:"), url, nil);
+						}
+					}
+				}
+			});
+		}
+		objc_autoreleasePoolPop(pool);
+	});
+}
+
+static BOOL
+rw_cs_disable_semantic(id self, SEL _cmd)
+{
+	typedef BOOL (*fn_t)(id, SEL);
+	IMP orig_fn;
+
+	if (rw_settings_search_should_disable_semantic(g_v29_fix_enabled, rw_mach_service_available(RW_SETTINGS_SKD_SVC))) {
+		return YES;
+	}
+	orig_fn = __atomic_load_n(&g_orig_cs_disable_sem, __ATOMIC_ACQUIRE);
+	return orig_fn != NULL ? ((fn_t)orig_fn)(self, _cmd) : NO;
+}
+
+static id
+rw_cs_init_common(id self, SEL _cmd, id qstr, id ctx, IMP orig_fn)
+{
+	typedef id (*fn_t)(id, SEL, id, id);
+
+	if (rw_settings_search_should_disable_semantic(g_v29_fix_enabled, rw_mach_service_available(RW_SETTINGS_SKD_SVC))) {
+		if (ctx != nil && rw_responds(ctx, sel_registerName("setDisableSemanticSearch:"))) {
+			((void (*)(id, SEL, BOOL))objc_msgSend)(ctx, sel_registerName("setDisableSemanticSearch:"), YES);
+		}
+		if (__sync_bool_compare_and_swap(&g_log_cs_query, 0, 1)) {
+			say("[redwood26-settings] search-bar: lexical CoreSpotlight forced (skd=0 css=%d)\n",
+			    rw_mach_service_available(RW_SETTINGS_CSS_SVC) ? 1 : 0);
+		}
+		rw_cs_maybe_kick_index();
+	}
+	return orig_fn != NULL ? ((fn_t)orig_fn)(self, _cmd, qstr, ctx) : nil;
+}
+
+static id
+rw_cs_init_uq(id self, SEL _cmd, id qstr, id ctx)
+{
+	return rw_cs_init_common(self, _cmd, qstr, ctx, __atomic_load_n(&g_orig_cs_init_uq, __ATOMIC_ACQUIRE));
+}
+
+static id
+rw_cs_init_q(id self, SEL _cmd, id qstr, id ctx)
+{
+	return rw_cs_init_common(self, _cmd, qstr, ctx, __atomic_load_n(&g_orig_cs_init_q, __ATOMIC_ACQUIRE));
+}
+
+static void
+rw_settings_v29_apply_hooks(void)
+{
+	if (!g_is_preferences_app || !g_v29_fix_enabled) {
+		return;
+	}
+	if (!__atomic_load_n(&g_hooked_battery, __ATOMIC_ACQUIRE)) {
+		Class c1 = objc_getClass("BatteryUsageQueryModule");
+		Class c2 = objc_getClass("PLBatteryUIBackendModel");
+		if ((c1 != Nil || c2 != Nil) && __sync_bool_compare_and_swap(&g_hooked_battery, 0, 1)) {
+			int ok = 0;
+			ok += rw_hook_inst(c1, "queryBackend:withCompletion:", (IMP)rw_bui_query_backend, &g_orig_bui_query_backend);
+			ok += rw_hook_inst(c2, "runQuery", (IMP)rw_bui_run_query, &g_orig_bui_run_query);
+			say("[redwood26-settings] hooked BatteryUsageUI (%d/2)\n", ok);
+		}
+	}
+	if (!__atomic_load_n(&g_hooked_spotlight_ui, __ATOMIC_ACQUIRE)) {
+		Class c = objc_getClass("SpotlightSettingsController");
+		if (c != Nil && __sync_bool_compare_and_swap(&g_hooked_spotlight_ui, 0, 1)) {
+			int ok = rw_hook_inst(c, "loadSpecifiersFromPlistName:target:", (IMP)rw_spot_load_specifiers, &g_orig_spot_load_spec);
+			say("[redwood26-settings] hooked SpotlightSettingsController (%d)\n", ok);
+		}
+	}
+	if (!__atomic_load_n(&g_hooked_obprivacy, __ATOMIC_ACQUIRE)) {
+		Class c1 = objc_getClass("OBPrivacyLinkController");
+		Class c2 = objc_getClass("OBPrivacyFlow");
+		if ((c1 != Nil || c2 != Nil) && __sync_bool_compare_and_swap(&g_hooked_obprivacy, 0, 1)) {
+			int ok = 0;
+			ok += rw_hook_inst(c1, "localizedButtonTitle", (IMP)rw_oblink_button_title, &g_orig_oblink_title);
+			ok += rw_hook_inst(c2, "localizedButtonTitle", (IMP)rw_obflow_button_title, &g_orig_obflow_title);
+			say("[redwood26-settings] hooked OBPrivacy nil-title (%d/2)\n", ok);
+		}
+	}
+	if (!__atomic_load_n(&g_hooked_cs_query, __ATOMIC_ACQUIRE)) {
+		Class c1 = objc_getClass("CSSearchQueryContext");
+		Class c2 = objc_getClass("CSUserQuery");
+		if ((c1 != Nil || c2 != Nil) && __sync_bool_compare_and_swap(&g_hooked_cs_query, 0, 1)) {
+			int ok = 0;
+			ok += rw_hook_inst(c1, "disableSemanticSearch", (IMP)rw_cs_disable_semantic, &g_orig_cs_disable_sem);
+			ok += rw_hook_inst(c2, "initWithUserQueryString:userQueryContext:", (IMP)rw_cs_init_uq, &g_orig_cs_init_uq);
+			ok += rw_hook_inst(c2, "initWithUserQueryString:queryContext:", (IMP)rw_cs_init_q, &g_orig_cs_init_q);
+			say("[redwood26-settings] hooked CoreSpotlight lexical search (%d/3)\n", ok);
+		}
+	}
+}
+
 /* ---- Lazy framework hook installation (safe across NSBundle load + dyld add_image) ---- */
 
 static void
@@ -1770,6 +2176,10 @@ rw_settings_install_hooks(void)
 	Class cls;
 
 	if (!__atomic_load_n(&g_active, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+	if (!g_is_preferences_app) {
+		rw_settings_wifi_apply_hooks();
 		return;
 	}
 	pthread_mutex_lock(&g_hook_lock);
@@ -1909,6 +2319,7 @@ rw_settings_install_hooks(void)
 	pthread_mutex_unlock(&g_hook_lock);
 	rw_settings_hm_apply_hooks();
 	rw_settings_wifi_apply_hooks();
+	rw_settings_v29_apply_hooks();
 }
 
 static BOOL
@@ -1916,6 +2327,15 @@ rw_nsbundle_load_err(id self, SEL _cmd, id *out_err)
 {
 	typedef BOOL (*fn_t)(id, SEL, id *);
 	BOOL res = ((fn_t)g_orig_bundle_load_err)(self, _cmd, out_err);
+	if (g_is_preferences_app && !__atomic_load_n(&g_log_spotlight_bundle, __ATOMIC_ACQUIRE) &&
+	    rw_responds(self, sel_registerName("bundlePath"))) {
+		char pbuf[256];
+		id bp = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("bundlePath"));
+		if (rw_nsstring_to_cstr(bp, pbuf, sizeof(pbuf)) && strstr(pbuf, "SpotlightSetting") != NULL &&
+		    __sync_bool_compare_and_swap(&g_log_spotlight_bundle, 0, 1)) {
+			say("[redwood26-settings] SpotlightSetting.bundle load=%d\n", res ? 1 : 0);
+		}
+	}
 	if (res) {
 		rw_settings_install_hooks();
 	}
@@ -1941,14 +2361,23 @@ rw_on_dyld_image_added(const struct mach_header *mh, intptr_t vmaddr_slide)
 	if (!__atomic_load_n(&g_active, __ATOMIC_ACQUIRE)) {
 		return;
 	}
-	/* Synchronous lock-free check so dlopen() of PersonalAudio/HearingModeService/Security/LocalAuthentication is hooked before first call. */
+	if (!__atomic_load_n(&g_hooked_otclique, __ATOMIC_ACQUIRE) ||
+	    !__atomic_load_n(&g_hooked_lacontext, __ATOMIC_ACQUIRE)) {
+		rw_settings_wifi_apply_hooks();
+	}
+	if (!g_is_preferences_app) {
+		return;
+	}
+	/* Synchronous lock-free check so dlopen() of PersonalAudio/HearingModeService/Battery/Spotlight is hooked before first call. */
 	if (!__atomic_load_n(&g_hooked_hm_client, __ATOMIC_ACQUIRE) ||
 	    !__atomic_load_n(&g_hooked_pahms, __ATOMIC_ACQUIRE)) {
 		rw_settings_hm_apply_hooks();
 	}
-	if (!__atomic_load_n(&g_hooked_otclique, __ATOMIC_ACQUIRE) ||
-	    !__atomic_load_n(&g_hooked_lacontext, __ATOMIC_ACQUIRE)) {
-		rw_settings_wifi_apply_hooks();
+	if (!__atomic_load_n(&g_hooked_battery, __ATOMIC_ACQUIRE) ||
+	    !__atomic_load_n(&g_hooked_spotlight_ui, __ATOMIC_ACQUIRE) ||
+	    !__atomic_load_n(&g_hooked_obprivacy, __ATOMIC_ACQUIRE) ||
+	    !__atomic_load_n(&g_hooked_cs_query, __ATOMIC_ACQUIRE)) {
+		rw_settings_v29_apply_hooks();
 	}
 	if (g_hooked_carkit_mgr && g_hooked_carkit_cli && g_hooked_coredata && g_hooked_cbxpc &&
 	    g_hooked_sa_support && g_hooked_sa_vol && g_hooked_sa_sizer && g_hooked_st_disk && g_hooked_about) {
@@ -1972,22 +2401,30 @@ redwood26_settings_init(void)
 	if (!rw_settings_is_target_process(name)) {
 		return;
 	}
+	g_is_preferences_app = rw_settings_should_install_preferences_only_hooks(name);
 	__atomic_store_n(&g_active, 1, __ATOMIC_RELEASE);
 	g_hm_guard_enabled = rw_settings_hm_guard_enabled(getenv("RW_HEARING_MODE_GUARD"));
 	g_wifi_settings_fix_enabled = rw_settings_wifi_fix_enabled(getenv("RW_WIFI_SETTINGS_FIX"));
-	rw_ensure_fallback_dir();
-	say("[redwood26-settings] t114-v2 companion loaded in Preferences (Step 31 + Step 31B + v27 HearingMode guard=%d + v28 WiFi fix=%d)\n",
-	    g_hm_guard_enabled ? 1 : 0, g_wifi_settings_fix_enabled ? 1 : 0);
-	rw_ensure_system_device_name();
+	g_v29_fix_enabled = rw_settings_v29_fix_enabled(getenv("RW_V29_SETTINGS_FIX"));
 
-	bcls = objc_getClass("NSBundle");
-	if (bcls != Nil && !g_hooked_nsbundle) {
-		int ok = 0;
-		ok += rw_hook_inst(bcls, "loadAndReturnError:", (IMP)rw_nsbundle_load_err, &g_orig_bundle_load_err);
-		ok += rw_hook_inst(bcls, "load", (IMP)rw_nsbundle_load, &g_orig_bundle_load);
-		if (ok > 0) {
-			g_hooked_nsbundle = 1;
+	if (g_is_preferences_app) {
+		rw_ensure_fallback_dir();
+		say("[redwood26-settings] v29 companion loaded in Preferences (hm=%d wifi=%d v29=%d)\n",
+		    g_hm_guard_enabled ? 1 : 0, g_wifi_settings_fix_enabled ? 1 : 0, g_v29_fix_enabled ? 1 : 0);
+		rw_ensure_system_device_name();
+
+		bcls = objc_getClass("NSBundle");
+		if (bcls != Nil && !g_hooked_nsbundle) {
+			int ok = 0;
+			ok += rw_hook_inst(bcls, "loadAndReturnError:", (IMP)rw_nsbundle_load_err, &g_orig_bundle_load_err);
+			ok += rw_hook_inst(bcls, "load", (IMP)rw_nsbundle_load, &g_orig_bundle_load);
+			if (ok > 0) {
+				g_hooked_nsbundle = 1;
+			}
 		}
+	} else {
+		say("[redwood26-settings] v29 companion loaded in %s (Passwords-only OTClique+LAContext wifi=%d)\n",
+		    name != NULL ? name : "?", g_wifi_settings_fix_enabled ? 1 : 0);
 	}
 
 	rw_settings_install_hooks();
@@ -2035,7 +2472,7 @@ def main() -> int:
             "xnu-clang", "-arch", "arm64e",
             "-isysroot", str(IOS_SDK),
             "-miphoneos-version-min=17.0",
-            "-Os", "-fblocks", "-dynamiclib",
+            "-Oz", "-fblocks", "-dynamiclib",
             "-Wall", "-Wextra", "-Wformat=2", "-Werror",
             "-install_name", "/redwood/lib/libredwood26_settings.dylib",
             "-framework", "CoreFoundation",
@@ -2044,6 +2481,7 @@ def main() -> int:
             str(src_c),
         ])
 
+    run(["strip", "-x", str(out_dylib)])
     run(["codesign", "-f", "-s", "-", str(out_dylib)])
     run(["codesign", "-v", str(out_dylib)])
     os.chmod(out_dylib, 0o755)
@@ -2110,6 +2548,25 @@ def main() -> int:
         "MKBGetDeviceLockState",
         "com.apple.LocalAuthentication",
         "RW_WIFI_SETTINGS_FIX",
+        "Passwords",
+        "RW_V29_SETTINGS_FIX",
+        "BatteryUsageQueryModule",
+        "PLBatteryUIBackendModel",
+        "PLBatteryUIXPCVersionKey",
+        "com.apple.powerlogHelperd.XPCService.xpc",
+        "IOPSCopyPowerSourcesInfo",
+        "SpotlightSettingsController",
+        "loadSpecifiersFromPlistName:target:",
+        "OBPrivacyLinkController",
+        "localizedButtonTitle",
+        "CSSearchQueryContext",
+        "disableSemanticSearch",
+        "setDisableSemanticSearch:",
+        "CSUserQuery",
+        "initWithUserQueryString:userQueryContext:",
+        "com.apple.spotlightknowledged",
+        "com.apple.corespotlightservice",
+        "PSCoreSpotlightIndexer",
     ):
         assert tok in strings_out, f"Missing expected token in dylib: {tok}"
 
