@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""Host ASan+UBSan & static verification gate for v31 Store/Weather + exec_inject 4K."""
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+PATCH = REPO / "patches/xnu-12377/exec-inject-4k-v31.patch"
+STORE_M = REPO / "userland/inject_store26.m"
+BUILD_SH = REPO / "scripts/kernel/build_kernel_perf1.sh"
+PACK_PY = REPO / "scripts/pack/pack_t155_full_platform.py"
+
+
+def pick_cc() -> str:
+    for cand in ("clang", "gcc", "cc"):
+        p = shutil.which(cand)
+        if p:
+            return p
+    raise RuntimeError("No host C compiler found")
+
+
+def gate1_static_and_lf() -> None:
+    print("[1/3] Checking pure LF, patch hygiene, ARC NSInteger fix, and pack wiring...")
+    for p in (PATCH, STORE_M, BUILD_SH, PACK_PY):
+        raw = p.read_bytes()
+        assert b"\r\n" not in raw, f"CRLF found in {p}"
+    for p in (PATCH, STORE_M):
+        assert b"annibale" not in p.read_bytes().lower(), f"Forbidden string in {p}"
+
+    ptxt = PATCH.read_text(encoding="utf-8")
+    assert "-static char exec_inject_conf[2048];" in ptxt
+    assert "+static char exec_inject_conf[4096];" in ptxt
+    assert "bsd/kern/kern_exec.c" in ptxt
+
+    mtxt = STORE_M.read_text(encoding="utf-8")
+    assert "NSInteger type" in mtxt and "hook_fp_initType(id self, SEL _cmd, NSInteger type" in mtxt
+    assert "hook_fp_initType(id self, SEL _cmd, id type" not in mtxt
+    assert "127.0.0.1:8099/sign" in mtxt
+    assert "NSPPrivateAccessTokenFetcher" in mtxt
+    assert "Placeholder.mill" in mtxt
+    assert "_addiTunesStoreAccountType" in mtxt
+    assert "kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly" in mtxt
+
+    btxt = BUILD_SH.read_text(encoding="utf-8")
+    assert btxt.count("exec-inject-4k-v31.patch") >= 2
+
+    pack_txt = PACK_PY.read_text(encoding="utf-8")
+    assert "libredwood26_store.dylib" in pack_txt
+    assert "len(ic_txt) < 4000" in pack_txt
+    print("  PASS: static & LF hygiene verified")
+
+
+def gate2_asan_token_extractor(cc: str) -> None:
+    print("[2/3] Running ASan+UBSan host unit test for apiToken JSON string extractor...")
+    c_code = r"""
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+static size_t extract_longest_quoted(const char *body, char *out, size_t out_cap) {
+    size_t best_len = 0;
+    if (!body || !out || out_cap == 0) return 0;
+    out[0] = '\0';
+    for (const char *p = body; *p != '\0'; p++) {
+        if (*p == '"') {
+            const char *end = strchr(p + 1, '"');
+            if (!end) break;
+            size_t len = (size_t)(end - p - 1);
+            if (len > best_len && len < out_cap) {
+                best_len = len;
+                memcpy(out, p + 1, len);
+                out[len] = '\0';
+            }
+            p = end;
+        }
+    }
+    return best_len > 40 ? best_len : 0;
+}
+
+int main(void) {
+    char out[256];
+    const char *tok = "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdG9yZWZyb250IjoiMTQzNDY1In0.sig1234567890";
+    const char *json = "{\"status\":0,\"token\":\"eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdG9yZWZyb250IjoiMTQzNDY1In0.sig1234567890\"}";
+    size_t n = extract_longest_quoted(json, out, sizeof(out));
+    assert(n == strlen(tok));
+    assert(strcmp(out, tok) == 0);
+
+    /* Short JSON must be rejected */
+    assert(extract_longest_quoted("{\"a\":\"short\"}", out, sizeof(out)) == 0);
+    /* Malformed unclosed quote must not OOB */
+    assert(extract_longest_quoted("{\"a\":\"unclosed_very_long_string_that_never_ends_12345678901234567890", out, sizeof(out)) == 0);
+    /* Oversized string exceeding out_cap must not overflow */
+    char tiny[32];
+    assert(extract_longest_quoted(json, tiny, sizeof(tiny)) == 0);
+    puts("ASAN_TOKEN_EXTRACTOR_OK");
+    return 0;
+}
+"""
+    with tempfile.TemporaryDirectory() as td:
+        src = Path(td) / "t.c"
+        exe = Path(td) / "t"
+        src.write_text(c_code, encoding="utf-8")
+        flags = ["-O1", "-g", "-Wall", "-Wextra", "-Werror"]
+        if os.name != "nt":
+            flags += ["-fsanitize=address,undefined"]
+        subprocess.run([cc, *flags, str(src), "-o", str(exe)], check=True)
+        r = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
+        assert "ASAN_TOKEN_EXTRACTOR_OK" in r.stdout
+    print("  PASS: ASan+UBSan apiToken extractor verified")
+
+
+def gate3_pack_ast_check() -> None:
+    print("[3/3] Checking pack_t155_full_platform.py syntax & AST...")
+    import ast
+    ast.parse(PACK_PY.read_text(encoding="utf-8"), filename=str(PACK_PY))
+    print("  PASS: pack_t155_full_platform.py AST valid")
+
+
+def main() -> int:
+    gate1_static_and_lf()
+    gate2_asan_token_extractor(pick_cc())
+    gate3_pack_ast_check()
+    print("TEST_STORE26_HOST_PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

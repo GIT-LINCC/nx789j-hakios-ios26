@@ -101,6 +101,7 @@ mkdir -p "$PERF_ROOT" "$OUT_DIR"
 
 TRACKED_PATCHES=(
   xnu-12377-nx789j.patch
+  exec-inject-4k-v31.patch
   csops-entitlements-blob-t59.patch
   oskext-no-iokitdaemon-t63.patch
   cjk-fonts-vfs-redirect-t90.patch
@@ -152,6 +153,7 @@ if [ "$NEED_BASE" -eq 1 ]; then
 
   for pf in \
     xnu-12377-nx789j.patch \
+    exec-inject-4k-v31.patch \
     csops-entitlements-blob-t59.patch \
     oskext-no-iokitdaemon-t63.patch \
     cjk-fonts-vfs-redirect-t90.patch \

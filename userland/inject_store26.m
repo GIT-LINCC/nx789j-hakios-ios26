@@ -1,0 +1,1019 @@
+/*
+ * inject_store26.m -- NX789J iOS 26.6.2 (23G90) Media Services / Weather / Store compatibility dylib.
+ *
+ * Strictly scoped by process name & loaded ObjC classes:
+ *   1. AMS signing bridge -> local loopback sapd (http://127.0.0.1:8099/sign) for Weather & Store;
+ *      also fast-returns NSPPrivateAccessTokenFetcher error when PAT proxy is unavailable (removes 30s stall).
+ *   2. Store catalog & accountsd compatibility (AppStore / appstored / amsaccountsd / jetpackassetd /
+ *      accountsd / itunesstored):
+ *      - accountsd: one-shot ACDDatabaseInitializer _addiTunesStoreAccountType on daemon queue.
+ *      - Storefront default fallback (143465-19,29 CN zh-Hans or /private/var/hakios_sapd/storefront.txt).
+ *      - Deadlock guards for local account / storefront update / cookie sync / device type query.
+ *      - CFNetwork AppSSO opt-out + HTTP/3 opt-out for amp-api/mzstatic TCP reliability.
+ *      - Storefront apiToken capture + condvar-backed fetchMediaToken (AppStore only, zero timer spam).
+ *      - Placeholder.mill iconArtwork -> sibling real artwork URL mapper on AMSURLResult data.
+ *      - ISAMSBagShim absinthe-requests fallback rules for 2FA compatibility.
+ *   3. akd compatibility: optional MSHookFunction protection-class mapping (akpu/SecAccessControl -> cku)
+ *      strictly limited to akd so local keychain writes succeed without hardware passcode wrapping.
+ */
+#import <Foundation/Foundation.h>
+#import <Security/Security.h>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+#define SAPD_SIGN_URL "http://127.0.0.1:8099/sign"
+#define DEFAULT_STOREFRONT "143465-19,29"
+
+static const char *const kAbsintheRequestsJSON =
+    "[{\"criteria\":{\"path\":\"/buyProduct\",\"buyParams\":{\"addFunds\":\"true\"},\"host\":\"buy.itunes.apple.com\"},\"body\":true},"
+    "{\"headers\":[\"X-Apple-I-Client-Time\"],\"criteria\":{\"regex\":\"^https://.*-?buy[.]itunes[.]apple[.]com.*/offers/device($|[?].*)\"},\"body\":true},"
+    "{\"criteria\":{\"regex\":\"^(http|https)://.*-?buy[.]itunes[.]apple[.]com/commerce/adoption/eligibility.*\"},\"body\":true},"
+    "{\"criteria\":{\"regex\":\"^(http|https)://.*-?buy[.]itunes[.]apple[.]com/WebObjects/MZFinance[.]woa/wa((/com[.]apple[.]jingle[.]app[.]finance[.]DirectAction)?)/adopt.*\"},\"body\":false,\"params\":[\"udid\",\"serial-no\"]},"
+    "{\"criteria\":{\"regex\":\"^(http|https)://play[.]itunes[.]apple[.]com/WebObjects/MZPlay[.]woa/wa/eligibility/deviceAccountCheck.*\"},\"body\":true},"
+    "{\"criteria\":{\"regex\":\"^(http|https)://musicstatus[.]itunes[.]apple[.]com/v1/eligibility/deviceAccountCheck.*\"},\"body\":true},"
+    "{\"criteria\":{\"regex\":\"^(http|https)://mzstorekit(-sb)?[.]itunes[.]apple[.]com/inApps/v1/refund.*\"},\"body\":false,\"params\":[\"guid\"]},"
+    "{\"criteria\":{\"path\":\"/v1/owl/signToken\",\"host\":\"news-client.apple.com\",\"params\":[\"udid\",\"serial-no\"]},\"body\":true},"
+    "{\"criteria\":{\"path\":\"/account/reengagement/token/evaluate\"},\"body\":true},"
+    "{\"criteria\":{\"path\":\"/adAttribution/reengagement/token/evaluate\"},\"body\":true},"
+    "{\"criteria\":{\"regex\":\"^(http|https)://amp-api[.]apps-marketplace[.]apple[.]com/report/2/xp_app_install\"},\"body\":true}]";
+
+static char g_proc[64] = "unknown";
+static NSString *g_storefront = nil;
+static bool g_is_appstore = false;
+static bool g_is_store_proc = false;
+static bool g_is_accountsd = false;
+static bool g_is_akd = false;
+
+static void
+rw_log(const char *fmt, ...)
+{
+	char line[384];
+	va_list ap;
+	int n;
+	int fd;
+
+	va_start(ap, fmt);
+	n = vsnprintf(line, sizeof(line), fmt, ap);
+	va_end(ap);
+	if (n <= 0) {
+		return;
+	}
+	if (n > (int)sizeof(line) - 1) {
+		n = (int)sizeof(line) - 1;
+	}
+	fd = open("/dev/console", O_WRONLY | O_APPEND);
+	if (fd >= 0) {
+		(void)write(fd, line, (size_t)n);
+		close(fd);
+	}
+}
+
+static bool
+rw_hook_method(const char *cls_name, const char *sel_name, bool is_class_method, IMP replacement, IMP *orig_out)
+{
+	Class cls = objc_getClass(cls_name);
+	SEL sel = sel_registerName(sel_name);
+	Method m;
+
+	if (cls == Nil) {
+		return false;
+	}
+	if (is_class_method) {
+		m = class_getClassMethod(cls, sel);
+		if (m == NULL) {
+			return false;
+		}
+		Class meta = object_getClass((id)cls);
+		Class super_meta = class_getSuperclass(meta);
+		if (super_meta != Nil && class_getInstanceMethod(super_meta, sel) == m) {
+			/* Do not mutate superclass method directly; add on subclass metaclass */
+			IMP super_imp = method_getImplementation(m);
+			if (orig_out != NULL) {
+				*orig_out = super_imp;
+			}
+			return class_addMethod(meta, sel, replacement, method_getTypeEncoding(m));
+		}
+	} else {
+		m = class_getInstanceMethod(cls, sel);
+		if (m == NULL) {
+			return false;
+		}
+		Class super_cls = class_getSuperclass(cls);
+		if (super_cls != Nil && class_getInstanceMethod(super_cls, sel) == m) {
+			IMP super_imp = method_getImplementation(m);
+			if (orig_out != NULL) {
+				*orig_out = super_imp;
+			}
+			return class_addMethod(cls, sel, replacement, method_getTypeEncoding(m));
+		}
+	}
+	if (orig_out != NULL) {
+		*orig_out = method_getImplementation(m);
+	}
+	method_setImplementation(m, replacement);
+	return true;
+}
+
+/* ============================================================================
+ * PART 1: Local loopback sapd signing client + PAT fast-error
+ * ============================================================================ */
+
+static NSURLSession *
+rw_sapd_session(void)
+{
+	static NSURLSession *session = nil;
+	static dispatch_once_t onceToken;
+
+	dispatch_once(&onceToken, ^{
+		NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+		cfg.timeoutIntervalForRequest = 12.0;
+		cfg.timeoutIntervalForResource = 15.0;
+		cfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+		cfg.HTTPShouldUsePipelining = NO;
+		session = [NSURLSession sessionWithConfiguration:cfg];
+	});
+	return session;
+}
+
+static NSData *
+rw_sapd_sign(NSData *data)
+{
+	if (data == nil || ![data isKindOfClass:[NSData class]]) {
+		return nil;
+	}
+	NSURL *url = [NSURL URLWithString:@SAPD_SIGN_URL];
+	NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+	req.HTTPMethod = @"POST";
+	req.HTTPBody = data;
+	[req setValue:@"application/octet-stream" forHTTPHeaderField:@"Content-Type"];
+
+	__block NSData *sig = nil;
+	dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+	NSURLSessionDataTask *task = [rw_sapd_session() dataTaskWithRequest:req
+	    completionHandler:^(NSData *body, NSURLResponse *resp, NSError *err) {
+		(void)err;
+		long status = [resp isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
+		if (status == 200 && body.length > 0) {
+			sig = body;
+		}
+		dispatch_semaphore_signal(sem);
+	}];
+	[task resume];
+	dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 15LL * NSEC_PER_SEC));
+	return sig;
+}
+
+static id (*orig_mescal_session_signErr)(id, SEL, id, id, NSError *__autoreleasing *);
+static id
+hook_mescal_session_signErr(id self, SEL _cmd, id data, id bag, NSError *__autoreleasing *error)
+{
+	NSData *sig = rw_sapd_sign(data);
+	if (sig.length > 0) {
+		rw_log("redwood_store[%s]: mescal signData:bag:error: %lu -> %lu B\n",
+		    g_proc, (unsigned long)[(NSData *)data length], (unsigned long)sig.length);
+		if (error != NULL) {
+			*error = nil;
+		}
+		return sig;
+	}
+	return orig_mescal_session_signErr(self, _cmd, data, bag, error);
+}
+
+static id (*orig_mescal_session_signBag)(id, SEL, id, id);
+static id
+hook_mescal_session_signBag(id self, SEL _cmd, id data, id bag)
+{
+	NSData *sig = rw_sapd_sign(data);
+	Class promiseCls = objc_getClass("AMSPromise");
+	if (sig.length > 0 && promiseCls != Nil) {
+		id p = ((id (*)(id, SEL, id))objc_msgSend)((id)promiseCls, sel_registerName("promiseWithResult:"), sig);
+		if (p != nil) {
+			rw_log("redwood_store[%s]: mescal session signData:bag: %lu -> %lu B\n",
+			    g_proc, (unsigned long)[(NSData *)data length], (unsigned long)sig.length);
+			return p;
+		}
+	}
+	return orig_mescal_session_signBag(self, _cmd, data, bag);
+}
+
+static id (*orig_mescal_sigPromise)(id, SEL, id, NSInteger, id);
+static id
+hook_mescal_sigPromise(id self, SEL _cmd, id data, NSInteger type, id bag)
+{
+	NSData *sig = rw_sapd_sign(data);
+	Class promiseCls = objc_getClass("AMSPromise");
+	if (sig.length > 0 && promiseCls != Nil) {
+		id p = ((id (*)(id, SEL, id))objc_msgSend)((id)promiseCls, sel_registerName("promiseWithResult:"), sig);
+		if (p != nil) {
+			rw_log("redwood_store[%s]: mescal signaturePromiseFromData %lu -> %lu B\n",
+			    g_proc, (unsigned long)[(NSData *)data length], (unsigned long)sig.length);
+			return p;
+		}
+	}
+	return orig_mescal_sigPromise(self, _cmd, data, type, bag);
+}
+
+static id (*orig_fp_signData)(id, SEL, id, NSError *__autoreleasing *);
+static id
+hook_fp_signData(id self, SEL _cmd, id data, NSError *__autoreleasing *error)
+{
+	NSData *sig = rw_sapd_sign(data);
+	if (sig.length > 0) {
+		rw_log("redwood_store[%s]: mescal fp signData %lu -> %lu B\n",
+		    g_proc, (unsigned long)[(NSData *)data length], (unsigned long)sig.length);
+		if (error != NULL) {
+			*error = nil;
+		}
+		return sig;
+	}
+	return orig_fp_signData(self, _cmd, data, error);
+}
+
+/* ARC-safe signature: type is NSInteger (NOT id!) */
+static id (*orig_fp_initType)(id, SEL, NSInteger, id, NSError *__autoreleasing *);
+static id
+hook_fp_initType(id self, SEL _cmd, NSInteger type, id logKey, NSError *__autoreleasing *error)
+{
+	NSError *e = nil;
+	id res = orig_fp_initType(self, _cmd, type, logKey, &e);
+	if (res != nil) {
+		if (error != NULL) {
+			*error = e;
+		}
+		return res;
+	}
+	if (error != NULL) {
+		*error = nil;
+	}
+	Class cls = objc_getClass("AMSMescalFairPlay");
+	return cls != Nil ? class_createInstance(cls, 0) : nil;
+}
+
+static BOOL (*orig_fp_isComplete)(id, SEL);
+static BOOL
+hook_fp_isComplete(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return YES;
+}
+
+/* NSPPrivateAccessTokenFetcher fast error (eliminates 30s timeout stall) */
+static void (*orig_pat_fetch)(id, SEL, dispatch_queue_t, id);
+static volatile int g_pat_hooked = 0;
+
+static void
+hook_pat_fetch(id self, SEL _cmd, dispatch_queue_t queue, id handler)
+{
+	(void)self;
+	(void)_cmd;
+	if (handler == nil) {
+		return;
+	}
+	static int logged = 0;
+	if (logged < 2) {
+		logged++;
+		rw_log("redwood_store[%s]: PAT unavailable -> immediate fallback\n", g_proc);
+	}
+	void (^done)(NSData *, NSError *) = (void (^)(NSData *, NSError *))handler;
+	NSError *err = [NSError errorWithDomain:@"NSPErrorDomain"
+	                                   code:1
+	                               userInfo:@{ NSLocalizedDescriptionKey: @"PAT unavailable on device" }];
+	dispatch_queue_t q = queue != nil ? queue : dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
+	dispatch_async(q, ^{
+		done(nil, err);
+	});
+}
+
+static void
+try_hook_pat(void)
+{
+	if (g_pat_hooked) {
+		return;
+	}
+	if (rw_hook_method("NSPPrivateAccessTokenFetcher", "fetchTokenWithQueue:completionHandler:",
+	        false, (IMP)hook_pat_fetch, (IMP *)&orig_pat_fetch)) {
+		g_pat_hooked = 1;
+		rw_log("redwood_store[%s]: hooked NSPPrivateAccessTokenFetcher\n", g_proc);
+	}
+}
+
+static void
+install_mescal_hooks(void)
+{
+	static int done = 0;
+	if (done) {
+		return;
+	}
+	if (objc_getClass("AMSMescalSession") == Nil &&
+	    objc_getClass("AMSMescal") == Nil &&
+	    objc_getClass("AMSMescalFairPlay") == Nil) {
+		return;
+	}
+	done = 1;
+	int cnt = 0;
+	cnt += rw_hook_method("AMSMescalSession", "signData:bag:error:", false,
+	    (IMP)hook_mescal_session_signErr, (IMP *)&orig_mescal_session_signErr) ? 1 : 0;
+	cnt += rw_hook_method("AMSMescalSession", "signData:bag:", false,
+	    (IMP)hook_mescal_session_signBag, (IMP *)&orig_mescal_session_signBag) ? 1 : 0;
+	cnt += rw_hook_method("AMSMescal", "signaturePromiseFromData:type:bag:", true,
+	    (IMP)hook_mescal_sigPromise, (IMP *)&orig_mescal_sigPromise) ? 1 : 0;
+	cnt += rw_hook_method("AMSMescalFairPlay", "signData:error:", false,
+	    (IMP)hook_fp_signData, (IMP *)&orig_fp_signData) ? 1 : 0;
+	cnt += rw_hook_method("AMSMescalFairPlay", "initWithMescalType:logKey:error:", false,
+	    (IMP)hook_fp_initType, (IMP *)&orig_fp_initType) ? 1 : 0;
+	cnt += rw_hook_method("AMSMescalFairPlay", "isComplete", false,
+	    (IMP)hook_fp_isComplete, (IMP *)&orig_fp_isComplete) ? 1 : 0;
+	rw_log("redwood_store[%s]: mescal hooks installed (%d)\n", g_proc, cnt);
+}
+
+/* ============================================================================
+ * PART 2: App Store catalog / accountsd / icon / network compatibility
+ * ============================================================================ */
+
+static pthread_mutex_t g_token_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_token_cv = PTHREAD_COND_INITIALIZER;
+static char g_api_token[1536] = "";
+
+static void
+rw_capture_api_token(NSData *data)
+{
+	if (data == nil || data.length < 40 || data.length > 65536) {
+		return;
+	}
+	NSString *str = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+	if (str == nil) {
+		return;
+	}
+	const char *body = str.UTF8String;
+	if (body == NULL) {
+		return;
+	}
+	char best[1536] = "";
+	size_t best_len = 0;
+	for (const char *p = body; *p != '\0'; p++) {
+		if (*p == '"') {
+			const char *end = strchr(p + 1, '"');
+			if (end == NULL) {
+				break;
+			}
+			size_t len = (size_t)(end - p - 1);
+			if (len > best_len && len < sizeof(best)) {
+				best_len = len;
+				memcpy(best, p + 1, len);
+				best[len] = '\0';
+			}
+			p = end;
+		}
+	}
+	if (best_len > 40) {
+		pthread_mutex_lock(&g_token_mu);
+		bool changed = (strcmp(g_api_token, best) != 0);
+		if (changed) {
+			strlcpy(g_api_token, best, sizeof(g_api_token));
+			pthread_cond_broadcast(&g_token_cv);
+		}
+		pthread_mutex_unlock(&g_token_mu);
+		if (changed) {
+			rw_log("redwood_store[%s]: captured storefront apiToken (%zu chars)\n", g_proc, best_len);
+		}
+	}
+}
+
+static id
+rw_make_media_token(void)
+{
+	Class tokCls = objc_getClass("AMSMediaToken");
+	if (tokCls == Nil) {
+		return nil;
+	}
+	char buf[1536] = "";
+	pthread_mutex_lock(&g_token_mu);
+	strlcpy(buf, g_api_token, sizeof(buf));
+	pthread_mutex_unlock(&g_token_mu);
+
+	NSString *tokStr = buf[0] != '\0' ? [NSString stringWithUTF8String:buf] : @"redwood-media-token";
+	NSDate *exp = [NSDate dateWithTimeIntervalSinceNow:36000.0];
+	id alloc = ((id (*)(id, SEL))objc_msgSend)((id)tokCls, sel_registerName("alloc"));
+	if (alloc == nil) {
+		return nil;
+	}
+	return ((id (*)(id, SEL, id, id, double, BOOL))objc_msgSend)(
+	    alloc, sel_registerName("initWithString:expirationDate:lifetime:valid:"),
+	    tokStr, exp, 36000.0, YES);
+}
+
+/* accountsd: initialize iTunes Store account type once on daemon queue */
+static id (*orig_acd_moc)(id, SEL);
+static id
+hook_acd_moc(id self, SEL _cmd)
+{
+	static int ran = 0;
+	id ctx = orig_acd_moc(self, _cmd);
+	if (!ran) {
+		ran = 1;
+		Class initCls = objc_getClass("ACDDatabaseInitializer");
+		if (initCls != Nil) {
+			id alloc = ((id (*)(id, SEL))objc_msgSend)((id)initCls, sel_registerName("alloc"));
+			id initr = alloc != nil ? ((id (*)(id, SEL, id))objc_msgSend)(
+			    alloc, sel_registerName("initWithDatabaseConnection:"), self) : nil;
+			if (initr != nil) {
+				((void (*)(id, SEL))objc_msgSend)(initr, sel_registerName("_addiTunesStoreAccountType"));
+				NSError *err = nil;
+				BOOL ok = ((BOOL (*)(id, SEL, NSError *__autoreleasing *))objc_msgSend)(
+				    self, sel_registerName("saveWithError:"), &err);
+				rw_log("redwood_store[accountsd]: _addiTunesStoreAccountType saved=%d err=%s\n",
+				    ok ? 1 : 0, err ? err.localizedDescription.UTF8String : "none");
+			}
+		}
+	}
+	return ctx;
+}
+
+/* Storefront getters */
+static id (*orig_ams_storefront)(id, SEL);
+static id
+hook_ams_storefront(id self, SEL _cmd)
+{
+	id was = orig_ams_storefront(self, _cmd);
+	return was != nil ? was : g_storefront;
+}
+
+static id (*orig_ams_storefront_media)(id, SEL, id);
+static id
+hook_ams_storefront_media(id self, SEL _cmd, id mediaType)
+{
+	id was = orig_ams_storefront_media(self, _cmd, mediaType);
+	return was != nil ? was : g_storefront;
+}
+
+static id (*orig_cached_storefront)(id, SEL);
+static id
+hook_cached_storefront(id self, SEL _cmd)
+{
+	id was = orig_cached_storefront(self, _cmd);
+	return was != nil ? was : g_storefront;
+}
+
+static id (*orig_bag_storefront_fixed)(id, SEL, id);
+static id
+hook_bag_storefront_fixed(id self, SEL _cmd, id mediaType)
+{
+	id was = orig_bag_storefront_fixed(self, _cmd, mediaType);
+	return was != nil ? was : g_storefront;
+}
+
+static id (*orig_bag_storefront_active)(id, SEL, id);
+static id
+hook_bag_storefront_active(id self, SEL _cmd, id mediaType)
+{
+	id was = orig_bag_storefront_active(self, _cmd, mediaType);
+	return was != nil ? was : g_storefront;
+}
+
+/* Deadlock & compatibility guards */
+static id (*orig_fp_devtype)(id, SEL);
+static id
+hook_fp_devtype(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return @"REDWOOD-STORE-CLIENT";
+}
+
+static id
+rw_account_continue_block(id self, SEL _cmd, id block)
+{
+	(void)_cmd;
+	if (block != nil) {
+		void (^cb)(id, id) = (void (^)(id, id))block;
+		cb(self, nil);
+	}
+	Class promiseCls = objc_getClass("AMSPromise");
+	return promiseCls != Nil ? ((id (*)(id, SEL, id))objc_msgSend)(
+	    (id)promiseCls, sel_registerName("promiseWithResult:"), nil) : nil;
+}
+
+static void
+rw_teach_account_promise(void)
+{
+	static int done = 0;
+	if (done) {
+		return;
+	}
+	Class acctCls = objc_getClass("ACAccount");
+	if (acctCls == Nil) {
+		return;
+	}
+	done = 1;
+	if (class_getInstanceMethod(acctCls, sel_registerName("continueWithBlock:")) == NULL) {
+		class_addMethod(acctCls, sel_registerName("continueWithBlock:"), (IMP)rw_account_continue_block, "@@:@?");
+	}
+	if (class_getInstanceMethod(acctCls, sel_registerName("thenWithBlock:")) == NULL) {
+		class_addMethod(acctCls, sel_registerName("thenWithBlock:"), (IMP)rw_account_continue_block, "@@:@?");
+	}
+}
+
+static id (*orig_after_updating)(id, SEL, id);
+static id
+hook_after_updating(id self, SEL _cmd, id sf)
+{
+	(void)_cmd;
+	(void)sf;
+	return ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("ams_localiTunesAccount"));
+}
+
+static id (*orig_acct_for_media)(id, SEL, id, BOOL);
+static id
+hook_acct_for_media(id self, SEL _cmd, id mediaType, BOOL updateSf)
+{
+	(void)_cmd;
+	(void)mediaType;
+	(void)updateSf;
+	rw_teach_account_promise();
+	id local = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("ams_localiTunesAccount"));
+	Class promiseCls = objc_getClass("AMSPromise");
+	if (promiseCls != Nil) {
+		return ((id (*)(id, SEL, id))objc_msgSend)((id)promiseCls, sel_registerName("promiseWithResult:"), local);
+	}
+	return nil;
+}
+
+static id (*orig_update_sf)(id, SEL, id);
+static id
+hook_update_sf(id self, SEL _cmd, id account)
+{
+	(void)self;
+	(void)_cmd;
+	(void)account;
+	return nil;
+}
+
+static id (*orig_add_cookies4)(id, SEL, id, id, id, id);
+static id
+hook_add_cookies4(id self, SEL _cmd, id account, id client, id bag, id cleanup)
+{
+	(void)self;
+	(void)_cmd;
+	(void)account;
+	(void)client;
+	(void)bag;
+	(void)cleanup;
+	return nil;
+}
+
+static BOOL
+hook_no_remote_signing(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return NO;
+}
+
+/* Network request hooks: disable AppSSO & disable HTTP/3 on amp-api/mzstatic */
+static void
+rw_apply_request_flags(id req, NSURL *url)
+{
+	if (req == nil) {
+		return;
+	}
+	SEL ssoSel = sel_registerName("set_preventsAppSSO:");
+	if ([req respondsToSelector:ssoSel]) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(req, ssoSel, YES);
+	}
+	NSString *host = url.host;
+	if (host != nil && ([host containsString:@"amp-api"] || [host containsString:@"mzstatic.com"])) {
+		SEL h3Sel = sel_registerName("setAssumesHTTP3Capable:");
+		if ([req respondsToSelector:h3Sel]) {
+			((void (*)(id, SEL, BOOL))objc_msgSend)(req, h3Sel, NO);
+		}
+	}
+}
+
+static id (*orig_mreq_initURL)(id, SEL, NSURL *, NSURLRequestCachePolicy, NSTimeInterval);
+static id
+hook_mreq_initURL(id self, SEL _cmd, NSURL *url, NSURLRequestCachePolicy policy, NSTimeInterval timeout)
+{
+	id r = orig_mreq_initURL(self, _cmd, url, policy, timeout);
+	rw_apply_request_flags(r, url);
+	return r;
+}
+
+static void (*orig_mreq_setURL)(id, SEL, NSURL *);
+static void
+hook_mreq_setURL(id self, SEL _cmd, NSURL *url)
+{
+	orig_mreq_setURL(self, _cmd, url);
+	rw_apply_request_flags(self, url);
+}
+
+/* Capture storefront apiToken from AMSURLSession task completion */
+static void (*orig_sess_create)(id, SEL, id, unsigned long long, id, id, id);
+static void
+hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, id h1, id h2)
+{
+	NSURL *u = [req respondsToSelector:@selector(URL)] ? ((NSURL *(*)(id, SEL))objc_msgSend)(req, @selector(URL)) : nil;
+	NSString *us = u.absoluteString;
+	if (us != nil && [us containsString:@"apiToken"] && h2 != nil) {
+		void (^origDone)(id, id) = (void (^)(id, id))h2;
+		void (^wrapped)(id, id) = ^(id result, id error) {
+			if (result != nil && [result respondsToSelector:sel_registerName("data")]) {
+				NSData *d = ((NSData *(*)(id, SEL))objc_msgSend)(result, sel_registerName("data"));
+				rw_capture_api_token(d);
+			}
+			origDone(result, error);
+		};
+		orig_sess_create(self, _cmd, req, sp, activity, h1, wrapped);
+		return;
+	}
+	orig_sess_create(self, _cmd, req, sp, activity, h1, h2);
+}
+
+/* AppStore fetchMediaToken: wait cleanly on condvar for real token or storefront apiToken */
+static id (*orig_fetch_media_token)(id, SEL);
+static id
+hook_fetch_media_token(id self, SEL _cmd)
+{
+	if (!g_is_appstore) {
+		return orig_fetch_media_token(self, _cmd);
+	}
+	Class mutCls = objc_getClass("AMSMutablePromise");
+	id ours = mutCls != Nil ? [[mutCls alloc] init] : nil;
+	id real = orig_fetch_media_token(self, _cmd);
+	if (ours == nil || real == nil || ![real respondsToSelector:sel_registerName("addFinishBlock:")]) {
+		return real;
+	}
+	void (^finishBlock)(id, id) = ^(id result, id error) {
+		(void)error;
+		if (((BOOL (*)(id, SEL))objc_msgSend)(ours, sel_registerName("isFinished"))) {
+			return;
+		}
+		if (result != nil) {
+			((void (*)(id, SEL, id))objc_msgSend)(ours, sel_registerName("finishWithResult:"), result);
+		} else {
+			/* Wait up to 12s on condvar for storefront apiToken before using fallback */
+			dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+				struct timespec ts;
+				struct timeval tv;
+				gettimeofday(&tv, NULL);
+				ts.tv_sec = tv.tv_sec + 12;
+				ts.tv_nsec = tv.tv_usec * 1000L;
+
+				pthread_mutex_lock(&g_token_mu);
+				while (g_api_token[0] == '\0') {
+					if (pthread_cond_timedwait(&g_token_cv, &g_token_mu, &ts) != 0) {
+						break;
+					}
+				}
+				pthread_mutex_unlock(&g_token_mu);
+
+				if (!((BOOL (*)(id, SEL))objc_msgSend)(ours, sel_registerName("isFinished"))) {
+					id made = rw_make_media_token();
+					if (made != nil) {
+						((void (*)(id, SEL, id))objc_msgSend)(ours, sel_registerName("finishWithResult:"), made);
+					}
+				}
+			});
+		}
+	};
+	((void (*)(id, SEL, id))objc_msgSend)(real, sel_registerName("addFinishBlock:"), finishBlock);
+	return ours;
+}
+
+/* Fix Placeholder.mill iconArtwork URLs -> sibling real artwork URL */
+static int
+rw_fix_icons_walk(id obj)
+{
+	if (obj == nil) {
+		return 0;
+	}
+	int changed = 0;
+	if ([obj isKindOfClass:[NSDictionary class]]) {
+		static NSString *const iconKeys[4] = {
+			@"iconArtwork", @"customIconArtwork", @"circularIconArtwork", @"ovalIconArtwork"
+		};
+		static NSString *const artKeys[4] = {
+			@"artwork", @"customArtwork", @"circularArtwork", @"ovalArtwork"
+		};
+		NSDictionary *dict = (NSDictionary *)obj;
+		for (int i = 0; i < 4; i++) {
+			id ia = dict[iconKeys[i]];
+			id aw = dict[artKeys[i]];
+			if ([ia isKindOfClass:[NSMutableDictionary class]] && [aw isKindOfClass:[NSDictionary class]]) {
+				id iau = ((NSDictionary *)ia)[@"url"];
+				id awu = ((NSDictionary *)aw)[@"url"];
+				if ([iau isKindOfClass:[NSString class]] && [awu isKindOfClass:[NSString class]] &&
+				    [(NSString *)iau containsString:@"Placeholder.mill"] &&
+				    ![(NSString *)awu containsString:@"Placeholder.mill"]) {
+					((NSMutableDictionary *)ia)[@"url"] = awu;
+					changed++;
+				}
+			}
+		}
+		for (id val in dict.allValues) {
+			changed += rw_fix_icons_walk(val);
+		}
+	} else if ([obj isKindOfClass:[NSArray class]]) {
+		for (id item in (NSArray *)obj) {
+			changed += rw_fix_icons_walk(item);
+		}
+	}
+	return changed;
+}
+
+static id (*orig_result_data)(id, SEL);
+static id
+hook_result_data(id self, SEL _cmd)
+{
+	NSData *data = orig_result_data(self, _cmd);
+	if (data == nil) {
+		return nil;
+	}
+	static char kIconCacheKey;
+	id cached = objc_getAssociatedObject(self, &kIconCacheKey);
+	if (cached != nil) {
+		return cached == (id)kCFBooleanFalse ? data : cached;
+	}
+	id resp = [self respondsToSelector:@selector(response)] ? ((id (*)(id, SEL))objc_msgSend)(self, @selector(response)) : nil;
+	NSURL *u = [resp respondsToSelector:@selector(URL)] ? ((NSURL *(*)(id, SEL))objc_msgSend)(resp, @selector(URL)) : nil;
+	NSString *us = u.absoluteString;
+	NSData *patched = nil;
+	if (us != nil && [us containsString:@"amp-api"]) {
+		NSError *err = nil;
+		id root = [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:&err];
+		if (root != nil && rw_fix_icons_walk(root) > 0) {
+			patched = [NSJSONSerialization dataWithJSONObject:root options:0 error:&err];
+		}
+	}
+	objc_setAssociatedObject(self, &kIconCacheKey, patched != nil ? (id)patched : (id)kCFBooleanFalse, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+	return patched != nil ? patched : data;
+}
+
+/* ISAMSBagShim absinthe-requests fallback */
+static NSArray *
+rw_absinthe_array(void)
+{
+	static NSArray *arr = nil;
+	static dispatch_once_t onceToken;
+	dispatch_once(&onceToken, ^{
+		NSData *d = [NSData dataWithBytes:kAbsintheRequestsJSON length:strlen(kAbsintheRequestsJSON)];
+		id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+		if ([obj isKindOfClass:[NSArray class]]) {
+			arr = (NSArray *)obj;
+		}
+	});
+	return arr;
+}
+
+static id (*orig_shim_arrayForKey)(id, SEL, id);
+static id
+hook_shim_arrayForKey(id self, SEL _cmd, id key)
+{
+	id r = orig_shim_arrayForKey(self, _cmd, key);
+	if (r == nil && [key isKindOfClass:[NSString class]] && [(NSString *)key isEqualToString:@"absinthe-requests"]) {
+		return rw_absinthe_array();
+	}
+	return r;
+}
+
+static id (*orig_shim_bagVal)(id, SEL, id, NSInteger);
+static id
+hook_shim_bagVal(id self, SEL _cmd, id key, NSInteger valType)
+{
+	id r = orig_shim_bagVal(self, _cmd, key, valType);
+	if (r == nil && [key isKindOfClass:[NSString class]] && [(NSString *)key isEqualToString:@"absinthe-requests"]) {
+		return rw_absinthe_array();
+	}
+	return r;
+}
+
+static void
+install_store_hooks(void)
+{
+	if (!g_is_store_proc) {
+		return;
+	}
+	static bool done_acd = false;
+	static bool done_ams = false;
+	static bool done_req = false;
+	static bool done_shim = false;
+
+	if (g_is_accountsd && !done_acd) {
+		if (rw_hook_method("ACDDatabaseConnection", "managedObjectContext", false,
+		        (IMP)hook_acd_moc, (IMP *)&orig_acd_moc)) {
+			done_acd = true;
+			rw_log("redwood_store[accountsd]: hooked ACDDatabaseConnection\n");
+		}
+	}
+	if (!done_req) {
+		if (rw_hook_method("NSMutableURLRequest", "initWithURL:cachePolicy:timeoutInterval:", false,
+		        (IMP)hook_mreq_initURL, (IMP *)&orig_mreq_initURL)) {
+			rw_hook_method("NSMutableURLRequest", "setURL:", false,
+			    (IMP)hook_mreq_setURL, (IMP *)&orig_mreq_setURL);
+			done_req = true;
+		}
+	}
+	if (!done_ams && objc_getClass("AMSBagNetworkDataSource") != Nil) {
+		done_ams = true;
+		int cnt = 0;
+		cnt += rw_hook_method("ACAccount", "ams_storefront", false, (IMP)hook_ams_storefront, (IMP *)&orig_ams_storefront) ? 1 : 0;
+		cnt += rw_hook_method("ACAccount", "ams_storefrontForMediaType:", false, (IMP)hook_ams_storefront_media, (IMP *)&orig_ams_storefront_media) ? 1 : 0;
+		cnt += rw_hook_method("AMSBagNetworkDataSource", "cachedStorefront", false, (IMP)hook_cached_storefront, (IMP *)&orig_cached_storefront) ? 1 : 0;
+		cnt += rw_hook_method("AMSBagFixedAccountProvider", "bagStorefrontForAccountMediaType:", false, (IMP)hook_bag_storefront_fixed, (IMP *)&orig_bag_storefront_fixed) ? 1 : 0;
+		cnt += rw_hook_method("AMSBagActiveAccountProvider", "bagStorefrontForAccountMediaType:", false, (IMP)hook_bag_storefront_active, (IMP *)&orig_bag_storefront_active) ? 1 : 0;
+		cnt += rw_hook_method("AMSUserAgent", "_sharedComponentFairPlayDeviceType", false, (IMP)hook_fp_devtype, (IMP *)&orig_fp_devtype) ? 1 : 0;
+		cnt += rw_hook_method("ACAccountStore", "_ams_localiTunesAccountAfterUpdatingStorefront:", false, (IMP)hook_after_updating, (IMP *)&orig_after_updating) ? 1 : 0;
+		cnt += rw_hook_method("ACAccountStore", "_ams_localiTunesAccountForAccountMediaType:updateStorefront:", false, (IMP)hook_acct_for_media, (IMP *)&orig_acct_for_media) ? 1 : 0;
+		cnt += rw_hook_method("ACAccountStore", "_updateStorefrontInLocalAccount:", false, (IMP)hook_update_sf, (IMP *)&orig_update_sf) ? 1 : 0;
+		cnt += rw_hook_method("NSMutableURLRequest", "ams_addCookiesForAccount:clientInfo:bag:cleanupGlobalCookies:", false, (IMP)hook_add_cookies4, (IMP *)&orig_add_cookies4) ? 1 : 0;
+		cnt += rw_hook_method("AMSDefaults", "enableRemoteSecuritySigning", true, (IMP)hook_no_remote_signing, NULL) ? 1 : 0;
+		cnt += rw_hook_method("AMSURLRequestEncoder", "enableRemoteSecuritySigning", false, (IMP)hook_no_remote_signing, NULL) ? 1 : 0;
+		cnt += rw_hook_method("AMSURLSession", "createDataTaskWithRequest:signpostID:activity:dataTaskCreationCompletionHandler:requestCompletionHandler:", false,
+		    (IMP)hook_sess_create, (IMP *)&orig_sess_create) ? 1 : 0;
+		cnt += rw_hook_method("AMSMediaTokenService", "fetchMediaToken", false, (IMP)hook_fetch_media_token, (IMP *)&orig_fetch_media_token) ? 1 : 0;
+		cnt += rw_hook_method("AMSURLResult", "data", false, (IMP)hook_result_data, (IMP *)&orig_result_data) ? 1 : 0;
+		rw_log("redwood_store[%s]: store AMS hooks installed (%d, sf=%s)\n", g_proc, cnt, g_storefront.UTF8String);
+	}
+	if (!done_shim && objc_getClass("ISAMSBagShim") != Nil) {
+		done_shim = true;
+		rw_hook_method("ISAMSBagShim", "arrayForKey:", false, (IMP)hook_shim_arrayForKey, (IMP *)&orig_shim_arrayForKey);
+		rw_hook_method("ISAMSBagShim", "_bagValueForKey:valueType:", false, (IMP)hook_shim_bagVal, (IMP *)&orig_shim_bagVal);
+	}
+}
+
+/* ============================================================================
+ * PART 3: akd protection-class compatibility (akpu/SecAccessControl -> cku)
+ * ============================================================================ */
+
+typedef void (*rw_mshook_fn_t)(void *sym, void *rep, void **orig);
+static OSStatus (*orig_SecItemAdd)(CFDictionaryRef, CFTypeRef *);
+static OSStatus (*orig_SecItemUpdate)(CFDictionaryRef, CFDictionaryRef);
+
+static CFDictionaryRef
+rw_adjust_kc_dict(CFDictionaryRef dict)
+{
+	if (dict == NULL) {
+		return NULL;
+	}
+	CFTypeRef ac = CFDictionaryGetValue(dict, kSecAttrAccessControl);
+	CFTypeRef acc = CFDictionaryGetValue(dict, kSecAttrAccessible);
+	if (ac != NULL) {
+		CFMutableDictionaryRef copy = CFDictionaryCreateMutableCopy(NULL, 0, dict);
+		if (copy != NULL) {
+			CFDictionaryRemoveValue(copy, kSecAttrAccessControl);
+			CFDictionarySetValue(copy, kSecAttrAccessible, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly);
+		}
+		return copy;
+	}
+	if (acc != NULL && CFGetTypeID(acc) == CFStringGetTypeID() &&
+	    CFEqual(acc, kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly)) {
+		CFMutableDictionaryRef copy = CFDictionaryCreateMutableCopy(NULL, 0, dict);
+		if (copy != NULL) {
+			CFDictionarySetValue(copy, kSecAttrAccessible, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly);
+		}
+		return copy;
+	}
+	return NULL;
+}
+
+static OSStatus
+hook_SecItemAdd(CFDictionaryRef attrs, CFTypeRef *result)
+{
+	CFDictionaryRef adj = rw_adjust_kc_dict(attrs);
+	OSStatus (*fn)(CFDictionaryRef, CFTypeRef *) = orig_SecItemAdd ? orig_SecItemAdd : SecItemAdd;
+	if (adj != NULL) {
+		OSStatus st = fn(adj, result);
+		CFRelease(adj);
+		return st;
+	}
+	return fn(attrs, result);
+}
+
+static OSStatus
+hook_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attrs)
+{
+	CFDictionaryRef adj = rw_adjust_kc_dict(attrs);
+	OSStatus (*fn)(CFDictionaryRef, CFDictionaryRef) = orig_SecItemUpdate ? orig_SecItemUpdate : SecItemUpdate;
+	if (adj != NULL) {
+		OSStatus st = fn(query, adj);
+		CFRelease(adj);
+		return st;
+	}
+	return fn(query, attrs);
+}
+
+static void
+install_akd_kc_hooks(void)
+{
+	if (!g_is_akd) {
+		return;
+	}
+	void *h = dlopen("/var/jb/usr/lib/libsubstrate.dylib", RTLD_NOW);
+	if (h == NULL) {
+		h = dlopen("/var/jb/Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate", RTLD_NOW);
+	}
+	if (h == NULL) {
+		rw_log("redwood_store[akd]: libsubstrate not present, skipping inline SecItem hook\n");
+		return;
+	}
+	rw_mshook_fn_t mshook = (rw_mshook_fn_t)dlsym(h, "MSHookFunction");
+	if (mshook == NULL) {
+		return;
+	}
+	mshook((void *)SecItemAdd, (void *)hook_SecItemAdd, (void **)&orig_SecItemAdd);
+	mshook((void *)SecItemUpdate, (void *)hook_SecItemUpdate, (void **)&orig_SecItemUpdate);
+	rw_log("redwood_store[akd]: installed SecItemAdd/SecItemUpdate protection-class mapping\n");
+}
+
+/* ============================================================================
+ * dyld image callback & constructor
+ * ============================================================================ */
+
+static void
+rw_image_added(const struct mach_header *hdr, intptr_t slide)
+{
+	(void)slide;
+	if (hdr == NULL || hdr->magic != MH_MAGIC_64) {
+		return;
+	}
+	const struct load_command *cmd = (const struct load_command *)((const struct mach_header_64 *)hdr + 1);
+	const char *name = NULL;
+	for (uint32_t i = 0; i < hdr->ncmds; i++) {
+		if (cmd->cmd == LC_ID_DYLIB) {
+			name = (const char *)cmd + ((const struct dylib_command *)cmd)->dylib.name.offset;
+			break;
+		}
+		cmd = (const struct load_command *)((const char *)cmd + cmd->cmdsize);
+	}
+	if (name == NULL) {
+		return;
+	}
+	const char *base = strrchr(name, '/');
+	base = base != NULL ? base + 1 : name;
+	if (strcmp(base, "NetworkServiceProxy") == 0) {
+		try_hook_pat();
+	} else if (strcmp(base, "AppleMediaServices") == 0 ||
+	           strcmp(base, "AccountsDaemon") == 0 ||
+	           strcmp(base, "iTunesStore") == 0) {
+		install_mescal_hooks();
+		install_store_hooks();
+	}
+}
+
+static void
+rw_load_storefront(void)
+{
+	char buf[64] = "";
+	int fd = open("/private/var/hakios_sapd/storefront.txt", O_RDONLY);
+	if (fd >= 0) {
+		ssize_t n = read(fd, buf, sizeof(buf) - 1);
+		close(fd);
+		if (n > 0) {
+			buf[n] = '\0';
+			buf[strcspn(buf, "\r\n \t")] = '\0';
+		}
+	}
+	g_storefront = buf[0] != '\0' ? [NSString stringWithUTF8String:buf] : @DEFAULT_STOREFRONT;
+}
+
+__attribute__((constructor))
+static void
+redwood_store26_init(void)
+{
+	const char *pn = getprogname();
+	if (pn != NULL && *pn != '\0') {
+		strlcpy(g_proc, pn, sizeof(g_proc));
+	}
+	rw_load_storefront();
+
+	g_is_appstore = (strcmp(g_proc, "AppStore") == 0);
+	g_is_accountsd = (strcmp(g_proc, "accountsd") == 0);
+	g_is_akd = (strcmp(g_proc, "akd") == 0);
+	g_is_store_proc = g_is_appstore || g_is_accountsd ||
+	    strcmp(g_proc, "appstored") == 0 ||
+	    strcmp(g_proc, "amsaccountsd") == 0 ||
+	    strcmp(g_proc, "jetpackassetd") == 0 ||
+	    strcmp(g_proc, "itunesstored") == 0;
+
+	rw_log("redwood_store[%s]: loaded (store=%d appstore=%d akd=%d)\n",
+	    g_proc, g_is_store_proc ? 1 : 0, g_is_appstore ? 1 : 0, g_is_akd ? 1 : 0);
+
+	install_mescal_hooks();
+	try_hook_pat();
+	install_store_hooks();
+	install_akd_kc_hooks();
+	_dyld_register_func_for_add_image(rw_image_added);
+}

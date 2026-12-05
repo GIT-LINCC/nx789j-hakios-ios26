@@ -660,6 +660,24 @@ strings "$BIN_OUT/libredwood26_poster.dylib" | grep -q "MercuryPoster"
 ! strings "$BIN_OUT/libredwood26_poster.dylib" | grep -qi "annibale"
 echo "  [10e/15] libredwood26_poster.dylib (arm64e PAC00 + ATX->PNG + v30 3A-1 safe gallery whitelist + 3A-2 procedural default) OK ($(stat -c%s "$BIN_OUT/libredwood26_poster.dylib") B)"
 
+# 2.10f arm64e libredwood26_store.dylib (v31: local sapd Mescal bridge for Weather/AppStore/Maps + catalog fixes + akd cku mapping)
+xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=26.0 \
+  -Os -fobjc-arc -fblocks -dynamiclib -Wall -Wextra -Werror \
+  -install_name /redwood/lib/libredwood26_store.dylib \
+  -framework Foundation -framework CoreFoundation -framework Security -lobjc \
+  "$USR/inject_store26.m" -o "$BIN_OUT/libredwood26_store.dylib"
+"$CODESIGN" -f -s - "$BIN_OUT/libredwood26_store.dylib"
+"$CODESIGN" -v "$BIN_OUT/libredwood26_store.dylib"
+file "$BIN_OUT/libredwood26_store.dylib" | grep -q "arm64e (caps: PAC00)"
+"$OTOOL_BIN" -L "$BIN_OUT/libredwood26_store.dylib" | grep -q "/redwood/lib/libredwood26_store.dylib"
+! "$OTOOL_BIN" -L "$BIN_OUT/libredwood26_store.dylib" | grep -q "PrivateFrameworks"
+strings "$BIN_OUT/libredwood26_store.dylib" | grep -q "127.0.0.1:8099/sign"
+strings "$BIN_OUT/libredwood26_store.dylib" | grep -q "NSPPrivateAccessTokenFetcher"
+strings "$BIN_OUT/libredwood26_store.dylib" | grep -q "Placeholder.mill"
+strings "$BIN_OUT/libredwood26_store.dylib" | grep -q "_addiTunesStoreAccountType"
+! strings "$BIN_OUT/libredwood26_store.dylib" | grep -qi "annibale"
+echo "  [10f/16] libredwood26_store.dylib (arm64e PAC00 + Weather/AppStore sapd Mescal + catalog + akd) OK ($(stat -c%s "$BIN_OUT/libredwood26_store.dylib") B)"
+
 # 2.11 + 2.12 arm64e patched CommCenter + dual-TU (C + C++) libredwood26_bb.dylib via mk_commcenter_bb.py
 BB_REPO_ROOT="{bb_repo_root}"
 PYTHONDONTWRITEBYTECODE=1 python3 "$BB_REPO_ROOT/scripts/userland/mk_commcenter_bb.py" \
@@ -764,6 +782,7 @@ install -m 0755 "$BIN_OUT/libredwood26_chrono.dylib" "$STAGE/lib/libredwood26_ch
 install -m 0755 "$BIN_OUT/libredwood26_t112.dylib" "$STAGE/lib/libredwood26_t112.dylib"
 install -m 0755 "$BIN_OUT/libredwood26_settings.dylib" "$STAGE/lib/libredwood26_settings.dylib"
 install -m 0755 "$BIN_OUT/libredwood26_poster.dylib" "$STAGE/lib/libredwood26_poster.dylib"
+install -m 0755 "$BIN_OUT/libredwood26_store.dylib" "$STAGE/lib/libredwood26_store.dylib"
 install -m 0755 "$BB_OUT/libredwood26_bb.dylib" "$STAGE/lib/libredwood26_bb.dylib"
 install -m 0755 "$BB_OUT/CommCenter" "$STAGE/bin/CommCenter"
 
@@ -1005,30 +1024,43 @@ if sys.argv[3]:
         ic_txt = ic_txt + " ; " + amx_entry
     assert amx_entry in ic_txt
     assert ic_txt.count("/redwood/lib/libredwood26_audiomxd.dylib") == 1
+store_entry = (
+    "/redwood/lib/libredwood26_store.dylib Weather WeatherWidget weatherd "
+    "AppStore appstored amsaccountsd jetpackassetd accountsd akd Maps"
+)
+if store_entry not in ic_txt:
+    ic_txt = ic_txt + " ; " + store_entry
 assert settings_entry_v29 in ic_txt
 assert ic_txt.count("/redwood/lib/libredwood26_settings.dylib") == 1
 assert fp_entry in ic_txt
 assert bb_entry in ic_txt
+assert store_entry in ic_txt
 assert ic_txt.count("/redwood/lib/libredwood26_fp.dylib") == 1
 assert ic_txt.count("/redwood/lib/libredwood26_bb.dylib") == 1
-assert len(ic_txt) < 2000, f"inject.conf too long: {{len(ic_txt)}} >= 2000 B"
+assert ic_txt.count("/redwood/lib/libredwood26_store.dylib") == 1
+assert len(ic_txt) < 4000, f"inject.conf too long: {{len(ic_txt)}} >= 4000 B"
 ic_p.write_text(ic_txt + "\n", encoding="utf-8")
-print(f"  etc/inject.conf updated OK ({{len(ic_txt)}} B stripped / {{len(ic_txt)+1}} B with LF < 2000 B)")
+print(f"  etc/inject.conf updated OK ({{len(ic_txt)}} B stripped / {{len(ic_txt)+1}} B with LF < 4000 B)")
 
 rc_p = Path(sys.argv[2])
 rc_txt = rc_p.read_text(encoding="utf-8")
 um_line = "/usr/libexec/usermanagerd --init"
+sapd_line = "/private/var/hakios_sapd/sapd-ios >> /private/var/sapd.log &"
 hot_line = "/redwood/bin/hotd --patch-clocks-only"
 exec_line = "exec /sbin/launchd.ios"
 if um_line not in rc_txt:
     assert hot_line in rc_txt and exec_line in rc_txt, f"Unexpected etc/rc layout: {{rc_txt!r}}"
     rc_txt = rc_txt.replace(hot_line + "\n", hot_line + "\n" + um_line + "\n", 1)
+if sapd_line not in rc_txt:
+    assert um_line in rc_txt and exec_line in rc_txt
+    rc_txt = rc_txt.replace(um_line + "\n", um_line + "\n" + sapd_line + "\n", 1)
 i_hot = rc_txt.find(hot_line)
 i_um = rc_txt.find(um_line)
+i_sapd = rc_txt.find(sapd_line)
 i_exec = rc_txt.find(exec_line)
-assert 0 <= i_hot < i_um < i_exec, f"Bad etc/rc ordering: hot={{i_hot}} um={{i_um}} exec={{i_exec}}"
+assert 0 <= i_hot < i_um < i_sapd < i_exec, f"Bad etc/rc ordering: hot={{i_hot}} um={{i_um}} sapd={{i_sapd}} exec={{i_exec}}"
 rc_p.write_text(rc_txt, encoding="utf-8")
-print(f"  etc/rc updated OK (hot@{{i_hot}} < usermanagerd@{{i_um}} < exec@{{i_exec}})")
+print(f"  etc/rc updated OK (hot@{{i_hot}} < usermanagerd@{{i_um}} < sapd@{{i_sapd}} < exec@{{i_exec}})")
 PYFP
 
 # 3b. Wave-2/3 LaunchDaemons (bluetoothd on-demand + 8GB Jetsam V53 incl. cam3ad 256MB & MapKit Daemon)
