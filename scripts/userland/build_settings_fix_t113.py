@@ -76,6 +76,7 @@ SETTINGS_FIX_T113_C = r'''/*
 #define RW_SETTINGS_SA_SERVICE     "com.apple.spaceattributiond"
 #define RW_SETTINGS_HM_SERVICE     "com.apple.HearingModeService"
 #define RW_SETTINGS_CLOUDD_SERVICE "com.apple.cloudd"
+#define RW_SETTINGS_CLOUDD_REAL_SERVICE "com.apple.cloudasset.cloudd"
 #define RW_LA_ERROR_DOMAIN         "com.apple.LocalAuthentication"
 #define RW_LA_POLICY_DEVICE_OWNER_AUTH 2L
 #define RW_LA_ERR_PASSCODE_NOT_SET (-5L)
@@ -362,14 +363,19 @@ rw_settings_wifi_fix_enabled(const char *env_val)
 /*
  * Wi-Fi details (i) hang guard (23G90 WiFiKit -[WFSettingsController initWithDetailsContext:appearanceProxy:]
  * 0x29cb753b4 -> _WiFiCloudSyncEngineIsRunning 0x29cae6d24 -> -[OTClique fetchUserControllableViewsSyncingEnabled:]):
- * When com.apple.cloudd is absent, securityd's octagon XPC blocks the Preferences main thread waiting on
- * CloudKit. Returning NO immediately matches stock iOS with iCloud Keychain sync off, and passes through
- * transparently whenever com.apple.cloudd is registered.
+ * Stock com.apple.cloudd.plist registers BOTH com.apple.cloudd AND com.apple.cloudasset.cloudd
+ * (plus com.apple.cloudd.cache-delete), whereas com.redwood.xpc-sink.plist placeholders ONLY
+ * com.apple.cloudd. Checking com.apple.cloudd alone would hit xpc-sink and fall through into
+ * securityd's blocking CloudKit retry loop. Returning NO immediately when genuine cloudd is absent
+ * matches stock iOS with iCloud Keychain sync off, and passes through whenever real cloudd is active.
  */
 static inline bool
-rw_settings_otclique_should_short_circuit(bool fix_enabled, bool cloudd_available)
+rw_settings_otclique_should_short_circuit(
+    bool fix_enabled,
+    bool cloudd_registered,
+    bool cloudasset_registered)
 {
-	return fix_enabled && !cloudd_available;
+	return fix_enabled && !(cloudd_registered && cloudasset_registered);
 }
 
 /*
@@ -1609,14 +1615,15 @@ rw_settings_otclique_fetch_sync(id self, SEL _cmd, id *out_err)
 	typedef BOOL (*fn_t)(id, SEL, id *);
 	IMP orig_fn;
 	bool cloudd_up = rw_mach_service_available(RW_SETTINGS_CLOUDD_SERVICE);
+	bool cloudasset_up = rw_mach_service_available(RW_SETTINGS_CLOUDD_REAL_SERVICE);
 
-	if (rw_settings_otclique_should_short_circuit(g_wifi_settings_fix_enabled, cloudd_up)) {
+	if (rw_settings_otclique_should_short_circuit(g_wifi_settings_fix_enabled, cloudd_up, cloudasset_up)) {
 		if (out_err != NULL) {
 			*out_err = nil;
 		}
 		if (__sync_bool_compare_and_swap(&g_log_otclique, 0, 1)) {
-			say("[redwood26-settings] wifi-details: short-circuit OTClique fetchUserControllableViewsSyncingEnabled: (%s absent -> NO)\n",
-			    RW_SETTINGS_CLOUDD_SERVICE);
+			say("[redwood26-settings] wifi-details: short-circuit OTClique fetchUserControllableViewsSyncingEnabled: (cloudd=%d cloudasset=%d -> NO)\n",
+			    cloudd_up ? 1 : 0, cloudasset_up ? 1 : 0);
 		}
 		return NO;
 	}
@@ -2095,6 +2102,7 @@ def main() -> int:
         "OTClique",
         "fetchUserControllableViewsSyncingEnabled:",
         "com.apple.cloudd",
+        "com.apple.cloudasset.cloudd",
         "LAContext",
         "evaluatePolicy:options:reply:",
         "evaluatePolicy:localizedReason:reply:",

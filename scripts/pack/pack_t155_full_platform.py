@@ -618,6 +618,7 @@ strings "$BIN_OUT/libredwood26_settings.dylib" | grep -q "com.apple.HearingModeS
 strings "$BIN_OUT/libredwood26_settings.dylib" | grep -q "OTClique"
 strings "$BIN_OUT/libredwood26_settings.dylib" | grep -q "fetchUserControllableViewsSyncingEnabled:"
 strings "$BIN_OUT/libredwood26_settings.dylib" | grep -q "com.apple.cloudd"
+strings "$BIN_OUT/libredwood26_settings.dylib" | grep -q "com.apple.cloudasset.cloudd"
 strings "$BIN_OUT/libredwood26_settings.dylib" | grep -q "LAContext"
 strings "$BIN_OUT/libredwood26_settings.dylib" | grep -q "MKBGetDeviceLockState"
 ! strings "$BIN_OUT/libredwood26_settings.dylib" | grep -qi "annibale"

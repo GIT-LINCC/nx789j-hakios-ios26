@@ -250,11 +250,17 @@ test_wifi_settings_v28_guards(void)
 	assert(rw_settings_wifi_fix_enabled("false") == false);
 	assert(rw_settings_wifi_fix_enabled("FALSE") == false);
 
-	/* P3: OTClique fetchUserControllableViewsSyncingEnabled: short-circuits ONLY when cloudd is absent */
-	assert(rw_settings_otclique_should_short_circuit(true, false) == true);
-	assert(rw_settings_otclique_should_short_circuit(true, true) == false);
-	assert(rw_settings_otclique_should_short_circuit(false, false) == false);
-	assert(rw_settings_otclique_should_short_circuit(false, true) == false);
+	/* P3: OTClique fetchUserControllableViewsSyncingEnabled:
+	 * Must short-circuit BOTH when cloudd is absent AND when xpc-sink placeholders
+	 * com.apple.cloudd without stock cloudd's com.apple.cloudasset.cloudd.
+	 * Pass through ONLY when both services are registered (real stock cloudd). */
+	assert(rw_settings_otclique_should_short_circuit(true, false, false) == true);
+	assert(rw_settings_otclique_should_short_circuit(true, true, false) == true);  /* xpc-sink placeholder! */
+	assert(rw_settings_otclique_should_short_circuit(true, false, true) == true);
+	assert(rw_settings_otclique_should_short_circuit(true, true, true) == false);  /* real stock cloudd */
+	assert(rw_settings_otclique_should_short_circuit(false, false, false) == false);
+	assert(rw_settings_otclique_should_short_circuit(false, true, false) == false);
+	assert(rw_settings_otclique_should_short_circuit(false, true, true) == false);
 
 	/* P1: LAContext -10 -> -5 mapping MUST ONLY fire for policy=2 + LAErrorDomain + err=-10 + MKB disabled(3) */
 	assert(rw_settings_la_should_map_passcode_not_set(
