@@ -605,7 +605,7 @@ strings "$BIN_OUT/libredwood26_t112.dylib" | grep -q "com.apple.HearingModeServi
 ! strings "$BIN_OUT/libredwood26_t112.dylib" | grep -qi "annibale"
 echo "  [10c/14] libredwood26_t112.dylib (arm64e PAC00 + dark_poll=400ms + v27 HearingMode guard) OK ($(stat -c%s "$BIN_OUT/libredwood26_t112.dylib") B)"
 
-# 2.10d arm64e libredwood26_settings.dylib (Preferences companion + v27 HearingMode guard)
+# 2.10d arm64e libredwood26_settings.dylib (Preferences companion + v27 HearingMode guard + v28 Wi-Fi Edit/Details fixes)
 PYTHONDONTWRITEBYTECODE=1 python3 "$SYNC/scripts/userland/build_settings_fix_t113.py" \
   --out-dylib "$BIN_OUT/libredwood26_settings.dylib"
 file "$BIN_OUT/libredwood26_settings.dylib" | grep -q "arm64e (caps: PAC00)"
@@ -615,8 +615,13 @@ strings "$BIN_OUT/libredwood26_settings.dylib" | grep -q "PAHMSManager"
 strings "$BIN_OUT/libredwood26_settings.dylib" | grep -q "setupHearingModeService"
 strings "$BIN_OUT/libredwood26_settings.dylib" | grep -q "_ensureXPCStarted"
 strings "$BIN_OUT/libredwood26_settings.dylib" | grep -q "com.apple.HearingModeService"
+strings "$BIN_OUT/libredwood26_settings.dylib" | grep -q "OTClique"
+strings "$BIN_OUT/libredwood26_settings.dylib" | grep -q "fetchUserControllableViewsSyncingEnabled:"
+strings "$BIN_OUT/libredwood26_settings.dylib" | grep -q "com.apple.cloudd"
+strings "$BIN_OUT/libredwood26_settings.dylib" | grep -q "LAContext"
+strings "$BIN_OUT/libredwood26_settings.dylib" | grep -q "MKBGetDeviceLockState"
 ! strings "$BIN_OUT/libredwood26_settings.dylib" | grep -qi "annibale"
-echo "  [10d/14] libredwood26_settings.dylib (arm64e PAC00 + v27 HearingMode guard) OK ($(stat -c%s "$BIN_OUT/libredwood26_settings.dylib") B)"
+echo "  [10d/14] libredwood26_settings.dylib (arm64e PAC00 + v27 HearingMode + v28 WiFi Edit/Details fixes) OK ($(stat -c%s "$BIN_OUT/libredwood26_settings.dylib") B)"
 
 # 2.11 + 2.12 arm64e patched CommCenter + dual-TU (C + C++) libredwood26_bb.dylib via mk_commcenter_bb.py
 BB_REPO_ROOT="{bb_repo_root}"

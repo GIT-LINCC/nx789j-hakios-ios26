@@ -241,6 +241,29 @@ struct apple80211_lqm_changed {
 	uint8_t unused_1[0x1d0];
 };
 
+/* APPLE80211_IOC_RSSI_BOUNDS (106) payload (23G90 IO80211 _Apple80211GetWithIOCTL 0x25d460ddc..0x25d460e9c):
+ *   +0x00 version (1), +0x04 RSSI_MIN, +0x08 RSSI_MAX, +0x0c RSSI_THRESHOLD.
+ * wifid (0x100061864..0x100061948 -> 0x1001872dc -> __WiFiDeviceManagerGetAutoJoinThreshold 0x10018ea54)
+ * uses RSSI_THRESHOLD verbatim as the baseline minimum auto-join RSSI floor; returning 0 dBm causes
+ * __WiFiDeviceManagerUnifiedAutoJoinAllowJoinCandidate (0x1000fdb88) to reject every AP with
+ * "Below minimum RSSI threshold" (bestRSSIDelta = rssi - 0). */
+#define REDWOOD_APPLE80211_RSSI_MIN        (-100)
+#define REDWOOD_APPLE80211_RSSI_MAX        (-10)
+#define REDWOOD_APPLE80211_RSSI_THRESHOLD  (-85)
+
+struct apple80211_rssi_bounds {
+	uint32_t version;
+	int32_t rssi_min;
+	int32_t rssi_max;
+	int32_t rssi_threshold;
+};
+
+_Static_assert(sizeof(struct apple80211_rssi_bounds) == 16 &&
+    offsetof(struct apple80211_rssi_bounds, rssi_min) == 4 &&
+    offsetof(struct apple80211_rssi_bounds, rssi_max) == 8 &&
+    offsetof(struct apple80211_rssi_bounds, rssi_threshold) == 12,
+    "APPLE80211_IOC_RSSI_BOUNDS (106) layout as 23G90 IO80211 reads it");
+
 _Static_assert(sizeof(struct apple80211_assoc_params) == 0x7c && offsetof(struct apple80211_assoc_params, key) == 0x3c,
     "common association parameters");
 _Static_assert(sizeof(struct apple80211_assoc_16) == 592 && offsetof(struct apple80211_assoc_16, params) == 0x0c,
@@ -611,10 +634,15 @@ get(struct apple80211req *request)
 		}
 		return error;
 	}
-	case 106: {                             /* RSSI_BOUNDS: 16 bytes */
-		const int32_t bounds[4] = { 1, -100, -10, 0 };
+	case 106: {                             /* RSSI_BOUNDS: 16 bytes (version, min, max, auto-join RSSI threshold) */
+		const struct apple80211_rssi_bounds bounds = {
+			.version = 1,
+			.rssi_min = REDWOOD_APPLE80211_RSSI_MIN,
+			.rssi_max = REDWOOD_APPLE80211_RSSI_MAX,
+			.rssi_threshold = REDWOOD_APPLE80211_RSSI_THRESHOLD,
+		};
 
-		return give(request, bounds, sizeof(bounds));
+		return give(request, &bounds, sizeof(bounds));
 	}
 	case 27:
 	case 254: {                             /* the channels the radio may tune to */

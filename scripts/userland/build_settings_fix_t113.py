@@ -75,6 +75,12 @@ SETTINGS_FIX_T113_C = r'''/*
 #define RW_SETTINGS_ST_SERVICE     "com.apple.ScreenTimeAgent.persistence"
 #define RW_SETTINGS_SA_SERVICE     "com.apple.spaceattributiond"
 #define RW_SETTINGS_HM_SERVICE     "com.apple.HearingModeService"
+#define RW_SETTINGS_CLOUDD_SERVICE "com.apple.cloudd"
+#define RW_LA_ERROR_DOMAIN         "com.apple.LocalAuthentication"
+#define RW_LA_POLICY_DEVICE_OWNER_AUTH 2L
+#define RW_LA_ERR_PASSCODE_NOT_SET (-5L)
+#define RW_LA_ERR_INVALID_CONTEXT  (-10L)
+#define RW_MKB_LOCK_STATE_DISABLED 3
 #define RW_SETTINGS_DEFAULT_NAME   "iPhone"
 #define RW_SETTINGS_HM_BURST_MAX   3u
 #define RW_SETTINGS_HM_COOLDOWN_NS (30ULL * 1000000000ULL)
@@ -347,6 +353,59 @@ rw_settings_hm_setup_allow(bool guard_enabled, bool service_available, uint64_t 
 	return false;
 }
 
+static inline bool
+rw_settings_wifi_fix_enabled(const char *env_val)
+{
+	return rw_settings_hm_guard_enabled(env_val);
+}
+
+/*
+ * Wi-Fi details (i) hang guard (23G90 WiFiKit -[WFSettingsController initWithDetailsContext:appearanceProxy:]
+ * 0x29cb753b4 -> _WiFiCloudSyncEngineIsRunning 0x29cae6d24 -> -[OTClique fetchUserControllableViewsSyncingEnabled:]):
+ * When com.apple.cloudd is absent, securityd's octagon XPC blocks the Preferences main thread waiting on
+ * CloudKit. Returning NO immediately matches stock iOS with iCloud Keychain sync off, and passes through
+ * transparently whenever com.apple.cloudd is registered.
+ */
+static inline bool
+rw_settings_otclique_should_short_circuit(bool fix_enabled, bool cloudd_available)
+{
+	return fix_enabled && !cloudd_available;
+}
+
+/*
+ * Wi-Fi Edit / Password reveal guard (23G90 WiFiKitUI -[WFAirportViewController editKnownNetworks] 0x29cc12400
+ * & -[WFNetworkSettingsViewController tableView:didSelectRowAtIndexPath:] 0x29cc42fa0):
+ * Without SEP/ACM, coreauthd returns LAErrorInvalidContext (-10) for LAPolicyDeviceOwnerAuthentication (2)
+ * even when no device passcode is set (MKBGetDeviceLockState(NULL) == 3 / kMobileLockStateDisabled), whereas
+ * stock iOS returns LAErrorPasscodeNotSet (-5). Only map -10 -> -5 when live MKB reports no passcode set;
+ * fail-closed whenever a passcode exists or MKB is unavailable.
+ */
+static inline bool
+rw_settings_la_should_map_passcode_not_set(
+    bool fix_enabled,
+    long policy,
+    const char *err_domain,
+    long err_code,
+    int mkb_lock_state)
+{
+	if (!fix_enabled) {
+		return false;
+	}
+	if (policy != RW_LA_POLICY_DEVICE_OWNER_AUTH) {
+		return false;
+	}
+	if (err_code != RW_LA_ERR_INVALID_CONTEXT) {
+		return false;
+	}
+	if (mkb_lock_state != RW_MKB_LOCK_STATE_DISABLED) {
+		return false;
+	}
+	if (err_domain == NULL || strcmp(err_domain, RW_LA_ERROR_DOMAIN) != 0) {
+		return false;
+	}
+	return true;
+}
+
 #ifndef RW_SETTINGS_HOST_TEST
 
 #include <Block.h>
@@ -387,10 +446,15 @@ static volatile int g_hooked_st_disk;
 static volatile int g_hooked_about;
 static volatile int g_hooked_hm_client;
 static volatile int g_hooked_pahms;
+static volatile int g_hooked_otclique;
+static volatile int g_hooked_lacontext;
 static volatile int g_hm_svc_cache;
 static volatile int g_log_hm_client;
 static volatile int g_log_pahms;
+static volatile int g_log_otclique;
+static volatile int g_log_la_map_cnt;
 static bool g_hm_guard_enabled = true;
+static bool g_wifi_settings_fix_enabled = true;
 static pthread_mutex_t g_hm_retry_lock = PTHREAD_MUTEX_INITIALIZER;
 static rw_settings_hm_retry_t g_hm_retry_state;
 static volatile int g_dyld_async_pending;
@@ -422,6 +486,11 @@ static IMP g_orig_about_set_dev_name;
 static IMP g_orig_about_set_val;
 static IMP g_orig_hm_ensure_xpc;
 static IMP g_orig_pahms_setup;
+static IMP g_orig_otclique_fetch_sync;
+static IMP g_orig_la_eval_opts_reply;
+static IMP g_orig_la_eval_reason_reply;
+static IMP g_orig_la_can_eval_err;
+static IMP g_orig_la_eval_opts_err;
 
 static void say(const char *format, ...) __attribute__((format(printf, 1, 2)));
 
@@ -1459,6 +1528,233 @@ rw_settings_hm_apply_hooks(void)
 	}
 }
 
+/* ---- 9 & 10. Wi-Fi Settings (i) OTClique CloudKit fast-path + LAContext no-passcode (-10 -> -5) fix (v28) ---- */
+
+typedef int (*rw_mkb_lock_state_fn)(CFDictionaryRef);
+
+static int
+rw_settings_query_mkb_lock_state(void)
+{
+	static rw_mkb_lock_state_fn fn_lock_state;
+	static volatile int resolved;
+	rw_mkb_lock_state_fn f;
+
+	if (!__atomic_load_n(&resolved, __ATOMIC_ACQUIRE)) {
+		void *h = dlopen("/System/Library/PrivateFrameworks/MobileKeyBag.framework/MobileKeyBag",
+		    RTLD_LAZY | RTLD_LOCAL);
+		rw_mkb_lock_state_fn p = h != NULL ? (rw_mkb_lock_state_fn)dlsym(h, "MKBGetDeviceLockState") : NULL;
+		__atomic_store_n(&fn_lock_state, p, __ATOMIC_RELEASE);
+		__atomic_store_n(&resolved, 1, __ATOMIC_RELEASE);
+	}
+	f = __atomic_load_n(&fn_lock_state, __ATOMIC_ACQUIRE);
+	return f != NULL ? f(NULL) : -1;
+}
+
+static id
+rw_settings_make_la_passcode_not_set_error(void)
+{
+	Class err_cls = objc_getClass("NSError");
+
+	if (err_cls == Nil) {
+		return nil;
+	}
+	return ((id (*)(id, SEL, id, long, id))objc_msgSend)(
+	    (id)err_cls,
+	    sel_registerName("errorWithDomain:code:userInfo:"),
+	    (id)CFSTR(RW_LA_ERROR_DOMAIN),
+	    RW_LA_ERR_PASSCODE_NOT_SET,
+	    nil);
+}
+
+static id
+rw_settings_la_maybe_map_error(long policy, id err)
+{
+	char dom_buf[64];
+	id dom;
+	long code;
+	int lock_state;
+	id mapped;
+
+	if (!g_wifi_settings_fix_enabled || policy != RW_LA_POLICY_DEVICE_OWNER_AUTH || err == nil) {
+		return err;
+	}
+	code = ((long (*)(id, SEL))objc_msgSend)(err, sel_registerName("code"));
+	if (code != RW_LA_ERR_INVALID_CONTEXT) {
+		return err;
+	}
+	dom = ((id (*)(id, SEL))objc_msgSend)(err, sel_registerName("domain"));
+	dom_buf[0] = '\0';
+	if (!rw_nsstring_to_cstr(dom, dom_buf, sizeof(dom_buf))) {
+		return err;
+	}
+	lock_state = rw_settings_query_mkb_lock_state();
+	if (!rw_settings_la_should_map_passcode_not_set(
+	    g_wifi_settings_fix_enabled, policy, dom_buf, code, lock_state)) {
+		return err;
+	}
+	mapped = rw_settings_make_la_passcode_not_set_error();
+	if (mapped != nil) {
+		if (__atomic_fetch_add(&g_log_la_map_cnt, 1, __ATOMIC_RELAXED) < 4) {
+			say("[redwood26-settings] wifi-auth: mapped LAContext policy=%ld err=-10 -> -5 (MKB lock_state=%d)\n",
+			    policy, lock_state);
+		}
+		return mapped;
+	}
+	return err;
+}
+
+static BOOL
+rw_settings_otclique_fetch_sync(id self, SEL _cmd, id *out_err)
+{
+	typedef BOOL (*fn_t)(id, SEL, id *);
+	IMP orig_fn;
+	bool cloudd_up = rw_mach_service_available(RW_SETTINGS_CLOUDD_SERVICE);
+
+	if (rw_settings_otclique_should_short_circuit(g_wifi_settings_fix_enabled, cloudd_up)) {
+		if (out_err != NULL) {
+			*out_err = nil;
+		}
+		if (__sync_bool_compare_and_swap(&g_log_otclique, 0, 1)) {
+			say("[redwood26-settings] wifi-details: short-circuit OTClique fetchUserControllableViewsSyncingEnabled: (%s absent -> NO)\n",
+			    RW_SETTINGS_CLOUDD_SERVICE);
+		}
+		return NO;
+	}
+	orig_fn = __atomic_load_n(&g_orig_otclique_fetch_sync, __ATOMIC_ACQUIRE);
+	return orig_fn != NULL ? ((fn_t)orig_fn)(self, _cmd, out_err) : NO;
+}
+
+static void
+rw_settings_la_eval_opts_reply(id self, SEL _cmd, long policy, id options, void (^reply)(id, id))
+{
+	typedef void (*fn_t)(id, SEL, long, id, void (^)(id, id));
+	IMP orig_fn = __atomic_load_n(&g_orig_la_eval_opts_reply, __ATOMIC_ACQUIRE);
+	__block volatile int fired = 0;
+	void (^copied_reply)(id, id);
+	void (^wrapped)(id, id);
+
+	if (orig_fn == NULL) {
+		return;
+	}
+	if (!g_wifi_settings_fix_enabled || policy != RW_LA_POLICY_DEVICE_OWNER_AUTH || reply == NULL) {
+		((fn_t)orig_fn)(self, _cmd, policy, options, reply);
+		return;
+	}
+	copied_reply = Block_copy(reply);
+	if (copied_reply == NULL) {
+		((fn_t)orig_fn)(self, _cmd, policy, options, reply);
+		return;
+	}
+	wrapped = ^(id res, id err) {
+		if (__atomic_exchange_n(&fired, 1, __ATOMIC_ACQ_REL) == 0) {
+			void *pool = objc_autoreleasePoolPush();
+			id out_err = rw_settings_la_maybe_map_error(policy, err);
+			copied_reply(res, out_err);
+			objc_autoreleasePoolPop(pool);
+			Block_release(copied_reply);
+		}
+	};
+	((fn_t)orig_fn)(self, _cmd, policy, options, wrapped);
+}
+
+static void
+rw_settings_la_eval_reason_reply(id self, SEL _cmd, long policy, id reason, void (^reply)(BOOL, id))
+{
+	typedef void (*fn_t)(id, SEL, long, id, void (^)(BOOL, id));
+	IMP orig_fn = __atomic_load_n(&g_orig_la_eval_reason_reply, __ATOMIC_ACQUIRE);
+	__block volatile int fired = 0;
+	void (^copied_reply)(BOOL, id);
+	void (^wrapped)(BOOL, id);
+
+	if (orig_fn == NULL) {
+		return;
+	}
+	if (!g_wifi_settings_fix_enabled || policy != RW_LA_POLICY_DEVICE_OWNER_AUTH || reply == NULL) {
+		((fn_t)orig_fn)(self, _cmd, policy, reason, reply);
+		return;
+	}
+	copied_reply = Block_copy(reply);
+	if (copied_reply == NULL) {
+		((fn_t)orig_fn)(self, _cmd, policy, reason, reply);
+		return;
+	}
+	wrapped = ^(BOOL ok, id err) {
+		if (__atomic_exchange_n(&fired, 1, __ATOMIC_ACQ_REL) == 0) {
+			void *pool = objc_autoreleasePoolPush();
+			id out_err = rw_settings_la_maybe_map_error(policy, err);
+			copied_reply(ok, out_err);
+			objc_autoreleasePoolPop(pool);
+			Block_release(copied_reply);
+		}
+	};
+	((fn_t)orig_fn)(self, _cmd, policy, reason, wrapped);
+}
+
+static BOOL
+rw_settings_la_can_eval_err(id self, SEL _cmd, long policy, id *out_err)
+{
+	typedef BOOL (*fn_t)(id, SEL, long, id *);
+	IMP orig_fn = __atomic_load_n(&g_orig_la_can_eval_err, __ATOMIC_ACQUIRE);
+	BOOL res;
+
+	if (orig_fn == NULL) {
+		return NO;
+	}
+	res = ((fn_t)orig_fn)(self, _cmd, policy, out_err);
+	if (!res && out_err != NULL && *out_err != nil) {
+		*out_err = rw_settings_la_maybe_map_error(policy, *out_err);
+	}
+	return res;
+}
+
+static id
+rw_settings_la_eval_opts_err(id self, SEL _cmd, long policy, id options, id *out_err)
+{
+	typedef id (*fn_t)(id, SEL, long, id, id *);
+	IMP orig_fn = __atomic_load_n(&g_orig_la_eval_opts_err, __ATOMIC_ACQUIRE);
+	id res;
+
+	if (orig_fn == NULL) {
+		return nil;
+	}
+	res = ((fn_t)orig_fn)(self, _cmd, policy, options, out_err);
+	if (res == nil && out_err != NULL && *out_err != nil) {
+		*out_err = rw_settings_la_maybe_map_error(policy, *out_err);
+	}
+	return res;
+}
+
+static void
+rw_settings_wifi_apply_hooks(void)
+{
+	if (!g_wifi_settings_fix_enabled) {
+		return;
+	}
+	if (!__atomic_load_n(&g_hooked_otclique, __ATOMIC_ACQUIRE)) {
+		Class c = objc_getClass("OTClique");
+		if (c != Nil && __sync_bool_compare_and_swap(&g_hooked_otclique, 0, 1)) {
+			int ok = rw_hook_inst(c, "fetchUserControllableViewsSyncingEnabled:",
+			    (IMP)rw_settings_otclique_fetch_sync, &g_orig_otclique_fetch_sync);
+			say("[redwood26-settings] hooked OTClique fetchUserControllableViewsSyncingEnabled: (%d)\n", ok);
+		}
+	}
+	if (!__atomic_load_n(&g_hooked_lacontext, __ATOMIC_ACQUIRE)) {
+		Class c = objc_getClass("LAContext");
+		if (c != Nil && __sync_bool_compare_and_swap(&g_hooked_lacontext, 0, 1)) {
+			int ok = 0;
+			ok += rw_hook_inst(c, "evaluatePolicy:options:reply:",
+			    (IMP)rw_settings_la_eval_opts_reply, &g_orig_la_eval_opts_reply);
+			ok += rw_hook_inst(c, "evaluatePolicy:localizedReason:reply:",
+			    (IMP)rw_settings_la_eval_reason_reply, &g_orig_la_eval_reason_reply);
+			ok += rw_hook_inst(c, "canEvaluatePolicy:error:",
+			    (IMP)rw_settings_la_can_eval_err, &g_orig_la_can_eval_err);
+			ok += rw_hook_inst(c, "evaluatePolicy:options:error:",
+			    (IMP)rw_settings_la_eval_opts_err, &g_orig_la_eval_opts_err);
+			say("[redwood26-settings] hooked LAContext no-passcode fallback (%d/4)\n", ok);
+		}
+	}
+}
+
 /* ---- Lazy framework hook installation (safe across NSBundle load + dyld add_image) ---- */
 
 static void
@@ -1605,6 +1901,7 @@ rw_settings_install_hooks(void)
 
 	pthread_mutex_unlock(&g_hook_lock);
 	rw_settings_hm_apply_hooks();
+	rw_settings_wifi_apply_hooks();
 }
 
 static BOOL
@@ -1637,10 +1934,14 @@ rw_on_dyld_image_added(const struct mach_header *mh, intptr_t vmaddr_slide)
 	if (!__atomic_load_n(&g_active, __ATOMIC_ACQUIRE)) {
 		return;
 	}
-	/* Synchronous lock-free check so dlopen() of PersonalAudio/HearingModeService is hooked before first call. */
+	/* Synchronous lock-free check so dlopen() of PersonalAudio/HearingModeService/Security/LocalAuthentication is hooked before first call. */
 	if (!__atomic_load_n(&g_hooked_hm_client, __ATOMIC_ACQUIRE) ||
 	    !__atomic_load_n(&g_hooked_pahms, __ATOMIC_ACQUIRE)) {
 		rw_settings_hm_apply_hooks();
+	}
+	if (!__atomic_load_n(&g_hooked_otclique, __ATOMIC_ACQUIRE) ||
+	    !__atomic_load_n(&g_hooked_lacontext, __ATOMIC_ACQUIRE)) {
+		rw_settings_wifi_apply_hooks();
 	}
 	if (g_hooked_carkit_mgr && g_hooked_carkit_cli && g_hooked_coredata && g_hooked_cbxpc &&
 	    g_hooked_sa_support && g_hooked_sa_vol && g_hooked_sa_sizer && g_hooked_st_disk && g_hooked_about) {
@@ -1666,9 +1967,10 @@ redwood26_settings_init(void)
 	}
 	__atomic_store_n(&g_active, 1, __ATOMIC_RELEASE);
 	g_hm_guard_enabled = rw_settings_hm_guard_enabled(getenv("RW_HEARING_MODE_GUARD"));
+	g_wifi_settings_fix_enabled = rw_settings_wifi_fix_enabled(getenv("RW_WIFI_SETTINGS_FIX"));
 	rw_ensure_fallback_dir();
-	say("[redwood26-settings] t114-v2 companion loaded in Preferences (Step 31 + Step 31B + v27 HearingMode guard=%d)\n",
-	    g_hm_guard_enabled ? 1 : 0);
+	say("[redwood26-settings] t114-v2 companion loaded in Preferences (Step 31 + Step 31B + v27 HearingMode guard=%d + v28 WiFi fix=%d)\n",
+	    g_hm_guard_enabled ? 1 : 0, g_wifi_settings_fix_enabled ? 1 : 0);
 	rw_ensure_system_device_name();
 
 	bcls = objc_getClass("NSBundle");
@@ -1790,6 +2092,16 @@ def main() -> int:
         "setupHearingModeService",
         "com.apple.HearingModeService",
         "RW_HEARING_MODE_GUARD",
+        "OTClique",
+        "fetchUserControllableViewsSyncingEnabled:",
+        "com.apple.cloudd",
+        "LAContext",
+        "evaluatePolicy:options:reply:",
+        "evaluatePolicy:localizedReason:reply:",
+        "canEvaluatePolicy:error:",
+        "MKBGetDeviceLockState",
+        "com.apple.LocalAuthentication",
+        "RW_WIFI_SETTINGS_FIX",
     ):
         assert tok in strings_out, f"Missing expected token in dylib: {tok}"
 

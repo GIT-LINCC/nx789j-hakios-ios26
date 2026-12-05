@@ -922,6 +922,47 @@ test_v16_enetdown_scan_rate_limit(void)
 	printf("[PASS] test_v16_enetdown_scan_rate_limit\n");
 }
 
+static void
+test_v28_rssi_bounds_autojoin_threshold(void)
+{
+	struct apple80211_rssi_bounds bounds;
+	struct apple80211req out_req;
+	uint8_t short_buf[12];
+
+	/* Exact 23G90 IO80211 (0x25d460ddc..0x25d460e9c) + wifid (0x100061864..0x100061948) contract:
+	 * case 106 (APPLE80211_IOC_RSSI_BOUNDS) MUST return 16 bytes with negative RSSI_THRESHOLD
+	 * inside [RSSI_MIN, RSSI_MAX] so __WiFiDeviceManagerUnifiedAutoJoinAllowJoinCandidate
+	 * (0x1000fdb88) allows real indoor 2.4/5 GHz APs (e.g. -66 dBm) instead of rejecting all APs
+	 * with "Below minimum RSSI threshold" (threshold == 0 dBm). */
+	memset(&bounds, 0x5a, sizeof(bounds));
+	memset(&out_req, 0, sizeof(out_req));
+	assert(do_ioctl(false, 106, 0, &bounds, sizeof(bounds), &out_req) == 0);
+	assert(out_req.req_len == 16);
+	assert(bounds.version == 1);
+	assert(bounds.rssi_min == REDWOOD_APPLE80211_RSSI_MIN);
+	assert(bounds.rssi_max == REDWOOD_APPLE80211_RSSI_MAX);
+	assert(bounds.rssi_threshold == REDWOOD_APPLE80211_RSSI_THRESHOLD);
+	assert(bounds.rssi_threshold < 0);
+	assert(bounds.rssi_threshold >= bounds.rssi_min && bounds.rssi_threshold <= bounds.rssi_max);
+	/* Real indoor APs (-53, -66, -78, -85 dBm) pass auto-join; noise floor (-90 dBm) stays rejected */
+	assert(-53 >= bounds.rssi_threshold);
+	assert(-66 >= bounds.rssi_threshold);
+	assert(-78 >= bounds.rssi_threshold);
+	assert(-85 >= bounds.rssi_threshold);
+	assert(-90 < bounds.rssi_threshold);
+
+	/* Short caller buffer MUST truncate cleanly via give() without overrunning req_len (ASan-checked) */
+	memset(short_buf, 0, sizeof(short_buf));
+	assert(do_ioctl(false, 106, 0, short_buf, sizeof(short_buf), NULL) == 0);
+	int32_t short_words[3];
+	memcpy(short_words, short_buf, sizeof(short_words));
+	assert(short_words[0] == 1 && short_words[1] == REDWOOD_APPLE80211_RSSI_MIN &&
+	    short_words[2] == REDWOOD_APPLE80211_RSSI_MAX);
+
+	printf("[PASS] test_v28_rssi_bounds_autojoin_threshold (min=%d max=%d thresh=%d)\n",
+	    bounds.rssi_min, bounds.rssi_max, bounds.rssi_threshold);
+}
+
 int
 main(void)
 {
@@ -932,7 +973,8 @@ main(void)
 	test_dada_wlan_sleep_disconnect_reconnect();
 	test_v16_wlan_rx_batch_and_tx_wake();
 	test_v16_enetdown_scan_rate_limit();
-	printf("ALL WIFI APPLE80211 & DADA_WLAN HOST TESTS PASSED (7/7)\n");
+	test_v28_rssi_bounds_autojoin_threshold();
+	printf("ALL WIFI APPLE80211 & DADA_WLAN HOST TESTS PASSED (8/8)\n");
 	return 0;
 }
 """

@@ -237,6 +237,62 @@ test_bundle_key_validator(void)
 	assert(rw_settings_is_valid_bundle_key_cstr("com.apple.Preferences") == true);
 }
 
+static void
+test_wifi_settings_v28_guards(void)
+{
+	/* Env toggle parsing */
+	assert(rw_settings_wifi_fix_enabled(NULL) == true);
+	assert(rw_settings_wifi_fix_enabled("") == true);
+	assert(rw_settings_wifi_fix_enabled("1") == true);
+	assert(rw_settings_wifi_fix_enabled("0") == false);
+	assert(rw_settings_wifi_fix_enabled("off") == false);
+	assert(rw_settings_wifi_fix_enabled("OFF") == false);
+	assert(rw_settings_wifi_fix_enabled("false") == false);
+	assert(rw_settings_wifi_fix_enabled("FALSE") == false);
+
+	/* P3: OTClique fetchUserControllableViewsSyncingEnabled: short-circuits ONLY when cloudd is absent */
+	assert(rw_settings_otclique_should_short_circuit(true, false) == true);
+	assert(rw_settings_otclique_should_short_circuit(true, true) == false);
+	assert(rw_settings_otclique_should_short_circuit(false, false) == false);
+	assert(rw_settings_otclique_should_short_circuit(false, true) == false);
+
+	/* P1: LAContext -10 -> -5 mapping MUST ONLY fire for policy=2 + LAErrorDomain + err=-10 + MKB disabled(3) */
+	assert(rw_settings_la_should_map_passcode_not_set(
+	    true, RW_LA_POLICY_DEVICE_OWNER_AUTH, RW_LA_ERROR_DOMAIN, RW_LA_ERR_INVALID_CONTEXT, 3) == true);
+
+	/* Fail-closed whenever a device passcode is set (lock_state 0=unlocked, 1=locked, 2=locking) or MKB fails (-1) */
+	assert(rw_settings_la_should_map_passcode_not_set(
+	    true, RW_LA_POLICY_DEVICE_OWNER_AUTH, RW_LA_ERROR_DOMAIN, RW_LA_ERR_INVALID_CONTEXT, 0) == false);
+	assert(rw_settings_la_should_map_passcode_not_set(
+	    true, RW_LA_POLICY_DEVICE_OWNER_AUTH, RW_LA_ERROR_DOMAIN, RW_LA_ERR_INVALID_CONTEXT, 1) == false);
+	assert(rw_settings_la_should_map_passcode_not_set(
+	    true, RW_LA_POLICY_DEVICE_OWNER_AUTH, RW_LA_ERROR_DOMAIN, RW_LA_ERR_INVALID_CONTEXT, 2) == false);
+	assert(rw_settings_la_should_map_passcode_not_set(
+	    true, RW_LA_POLICY_DEVICE_OWNER_AUTH, RW_LA_ERROR_DOMAIN, RW_LA_ERR_INVALID_CONTEXT, -1) == false);
+
+	/* Never rewrite other policies, other LAError codes, other domains, or when env disabled */
+	assert(rw_settings_la_should_map_passcode_not_set(
+	    false, RW_LA_POLICY_DEVICE_OWNER_AUTH, RW_LA_ERROR_DOMAIN, RW_LA_ERR_INVALID_CONTEXT, 3) == false);
+	assert(rw_settings_la_should_map_passcode_not_set(
+	    true, 1L, RW_LA_ERROR_DOMAIN, RW_LA_ERR_INVALID_CONTEXT, 3) == false);
+	assert(rw_settings_la_should_map_passcode_not_set(
+	    true, RW_LA_POLICY_DEVICE_OWNER_AUTH, RW_LA_ERROR_DOMAIN, -1L, 3) == false);
+	assert(rw_settings_la_should_map_passcode_not_set(
+	    true, RW_LA_POLICY_DEVICE_OWNER_AUTH, RW_LA_ERROR_DOMAIN, -2L, 3) == false);
+	assert(rw_settings_la_should_map_passcode_not_set(
+	    true, RW_LA_POLICY_DEVICE_OWNER_AUTH, RW_LA_ERROR_DOMAIN, -4L, 3) == false);
+	assert(rw_settings_la_should_map_passcode_not_set(
+	    true, RW_LA_POLICY_DEVICE_OWNER_AUTH, RW_LA_ERROR_DOMAIN, -5L, 3) == false);
+	assert(rw_settings_la_should_map_passcode_not_set(
+	    true, RW_LA_POLICY_DEVICE_OWNER_AUTH, RW_LA_ERROR_DOMAIN, -9L, 3) == false);
+	assert(rw_settings_la_should_map_passcode_not_set(
+	    true, RW_LA_POLICY_DEVICE_OWNER_AUTH, RW_LA_ERROR_DOMAIN, -1004L, 3) == false);
+	assert(rw_settings_la_should_map_passcode_not_set(
+	    true, RW_LA_POLICY_DEVICE_OWNER_AUTH, "NSCocoaErrorDomain", RW_LA_ERR_INVALID_CONTEXT, 3) == false);
+	assert(rw_settings_la_should_map_passcode_not_set(
+	    true, RW_LA_POLICY_DEVICE_OWNER_AUTH, NULL, RW_LA_ERR_INVALID_CONTEXT, 3) == false);
+}
+
 int
 main(void)
 {
@@ -249,7 +305,8 @@ main(void)
 	test_system_remainder();
 	test_about_capacity_and_name_detectors();
 	test_bundle_key_validator();
-	printf("HOST_SETTINGS_T114_UNIT_TESTS_PASS (9 suites, ASan+UBSan clean)\n");
+	test_wifi_settings_v28_guards();
+	printf("HOST_SETTINGS_T114_UNIT_TESTS_PASS (10 suites, ASan+UBSan clean)\n");
 	return 0;
 }
 '''
