@@ -52,6 +52,8 @@ TURNIP_G9 = REPO / "scripts/gpu2/apply_build_turnip_g9.py"
 TURNIP_G10 = REPO / "scripts/gpu2/apply_build_turnip_g10.py"
 TURNIP_G10_PATCH = REPO / "patches/gpu2/g10-turnip-sync-wait-nx789j.patch"
 METAL_G8 = REPO / "scripts/gpu2/build_metal_g8.py"
+METAL_G9 = REPO / "scripts/gpu2/build_metal_g9.py"
+METAL_G9_PATCH = REPO / "patches/gpu2/g10-m2v-lenient-attachment-usage.patch"
 SELF_PATH = Path(__file__).resolve()
 
 
@@ -95,7 +97,7 @@ def find_host_clang() -> str:
 def test_static_invariants() -> None:
     files = (
         DPU_C, GPU_C, FB_CPP, SURF_H, SURF_CPP, RG_CPP, PMAP_G10,
-        TURNIP_G9, TURNIP_G10, TURNIP_G10_PATCH, METAL_G8, SELF_PATH,
+        TURNIP_G9, TURNIP_G10, TURNIP_G10_PATCH, METAL_G8, METAL_G9, METAL_G9_PATCH, SELF_PATH,
     )
     forbidden = b"anni" + b"bale"
     for p in files:
@@ -114,6 +116,8 @@ def test_static_invariants() -> None:
     tu10_s = TURNIP_G10.read_text(encoding="utf-8")
     tu10p_s = TURNIP_G10_PATCH.read_text(encoding="utf-8")
     mt_s = METAL_G8.read_text(encoding="utf-8")
+    mt9_s = METAL_G9.read_text(encoding="utf-8")
+    mt9p_s = METAL_G9_PATCH.read_text(encoding="utf-8")
 
     # G9-K1 + G10-K1: Lock-free microsecond kMsmWaitFence & splashMem zero-copy GPU mapping
     assert "gpuWaitLockFree(" in rg_s
@@ -171,6 +175,14 @@ def test_static_invariants() -> None:
     assert "isColorRenderableIOSurfaceFormat" in mt_s
     assert "MTLPixelFormatBGRA8Unorm_sRGB" in mt_s
     assert "MTLTextureSwizzleChannelsDefault" in mt_s
+
+    # G10-M1 (Plan B / RedwoodMetal_gpu9) builder & clean incremental patch invariants
+    assert "METAL2VULKAN_LENIENT_ATTACHMENT_USAGE" in mt9_s and "METAL2VULKAN_LENIENT_ATTACHMENT_USAGE" in mt9p_s
+    assert "lenient_attachment_usage_allowed_value" in mt9p_s
+    assert "lenient_color_attachment_permitted" in mt9p_s
+    assert "m2v-lenient-att-usage=0" in mt9p_s
+    assert "e2e_lavapipe_lenient_attachment_usage_dual_track" in mt9p_s
+    assert "tests/pass.rs" not in mt9p_s, "Plan B patch MUST NOT alter upstream tests/pass.rs!"
 
     print(f"  [1/2] Static LF=clean, branding & G9+G10 source invariants PASS ({len(files)} files)")
 

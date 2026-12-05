@@ -1,0 +1,571 @@
+diff --git a/metal2vulkan/crates/metal2vulkan-runtime/src/device.rs b/metal2vulkan/crates/metal2vulkan-runtime/src/device.rs
+--- a/metal2vulkan/crates/metal2vulkan-runtime/src/device.rs
++++ b/metal2vulkan/crates/metal2vulkan-runtime/src/device.rs
+@@ -251,6 +251,13 @@
+     value == Some(std::ffi::OsStr::new("1"))
+ }
+ 
++/// G10-M1 (Plan B): Permit rendering into color-renderable textures created without explicit
++/// `MTLTextureUsageRenderTarget` (matching iOS AGXMetal outside Xcode validation) ONLY when
++/// `METAL2VULKAN_LENIENT_ATTACHMENT_USAGE=1` (default off, preserving upstream strict tests).
++pub(crate) fn lenient_attachment_usage_allowed_value(value: Option<&std::ffi::OsStr>) -> bool {
++    value == Some(std::ffi::OsStr::new("1"))
++}
++
+ /// M6.2 lazy 16 MiB staging region kill-switch: enabled when `METAL2VULKAN_LAZY_STAGING=1` (default off).
+ pub(crate) fn lazy_staging_allowed_value(value: Option<&std::ffi::OsStr>) -> bool {
+     value == Some(std::ffi::OsStr::new("1"))
+@@ -322,6 +329,10 @@
+     /// OPT-FB-INPASS: `VK_KHR_dynamic_rendering_local_read` enabled with `METAL2VULKAN_FB_INPASS=1`,
+     /// allowing in-pass BY_REGION feedback barriers and lazy `vkCmdBeginRendering`.
+     pub(crate) fb_inpass: bool,
++    /// G10-M1 (Plan B): `METAL2VULKAN_LENIENT_ATTACHMENT_USAGE=1` permits rendering into
++    /// single-sample color-renderable textures created without explicit `RENDER_TARGET`
++    /// when the backing image/view already carries `VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT`.
++    pub(crate) lenient_attachment_usage: bool,
+     /// `VK_EXT_device_fault`'s command, where device creation enabled it (where the device lists
+     /// it): a lost device's fault report, read once, at its first loss (`crate::fault`).
+     pub(crate) fault: Option<ash::ext::device_fault::Device>,
+@@ -750,6 +761,9 @@
+         let local_read_ext = ash::khr::dynamic_rendering_local_read::NAME;
+         let fb_inpass_allowed =
+             fb_inpass_allowed_value(std::env::var_os("METAL2VULKAN_FB_INPASS").as_deref());
++        let lenient_attachment_usage = lenient_attachment_usage_allowed_value(
++            std::env::var_os("METAL2VULKAN_LENIENT_ATTACHMENT_USAGE").as_deref(),
++        );
+         let local_read_listed = listed
+             .iter()
+             .any(|prop| prop.extension_name_as_c_str() == Ok(local_read_ext));
+@@ -989,6 +1003,7 @@
+             feedback_loop: capabilities.feedback_loop,
+             feedback_loop_dynamic,
+             fb_inpass,
++            lenient_attachment_usage,
+             fault,
+             indirect,
+             attachment_reads: capabilities.attachment_reads,
+diff --git a/metal2vulkan/crates/metal2vulkan-runtime/src/texture.rs b/metal2vulkan/crates/metal2vulkan-runtime/src/texture.rs
+--- a/metal2vulkan/crates/metal2vulkan-runtime/src/texture.rs
++++ b/metal2vulkan/crates/metal2vulkan-runtime/src/texture.rs
+@@ -5799,11 +5799,22 @@
+         plane: Option<u32>,
+         layers: u32,
+     ) -> Result<Attachment, Error> {
+-        let d = &self.object().descriptor;
++        let object = self.object();
++        let d = &object.descriptor;
+         if !d.usage.is_empty() && !d.usage.contains(TextureUsage::RENDER_TARGET) {
+-            return Err(Error::Refused(Refusal::AttachmentUsage {
+-                pixel_format: d.pixel_format,
+-            }));
++            let permitted = lenient_color_attachment_permitted(
++                object.core.lenient_attachment_usage,
++                d.pixel_format,
++                object.reads(),
++                object.image_of().map(|img| img.usage),
++                object.views_usage,
++                object.over().is_some_and(|b| b.is_read_only()),
++            );
++            if !permitted {
++                return Err(Error::Refused(Refusal::AttachmentUsage {
++                    pixel_format: d.pixel_format,
++                }));
++            }
+         }
+         self.attachment_view(level, slice, plane, layers)
+     }
+@@ -7280,6 +7291,27 @@
+     }
+ }
+ 
++/// G10-M1 (Plan B): Permit rendering into a texture created without explicit
++/// `TextureUsage::RENDER_TARGET` ONLY when `METAL2VULKAN_LENIENT_ATTACHMENT_USAGE=1`,
++/// any backing buffer is writable, the pixel format is not depth/stencil, the effective
++/// swizzle is identity (`DEFAULT`), and both the backing `VkImage` and (when restricted)
++/// view format carry `VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT`.
++pub(crate) fn lenient_color_attachment_permitted(
++    lenient: bool,
++    pixel_format: PixelFormat,
++    swizzle: TextureSwizzleChannels,
++    image_usage: Option<vk::ImageUsageFlags>,
++    views_usage: Option<vk::ImageUsageFlags>,
++    over_read_only: bool,
++) -> bool {
++    lenient
++        && !over_read_only
++        && !formats::is_depth_stencil(pixel_format)
++        && swizzle == TextureSwizzleChannels::DEFAULT
++        && image_usage.is_some_and(|u| u.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT))
++        && views_usage.is_none_or(|u| u.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT))
++}
++
+ /// Validate Metal/Vulkan texture view `texture_type` compatibility.
+ pub(crate) fn check_view_texture_type(
+     from: TextureType,
+@@ -7365,3 +7397,136 @@
+         );
+     }
+ }
++
++#[cfg(test)]
++mod nx789j_lenient_attachment_usage_tests {
++    use super::lenient_color_attachment_permitted;
++    use crate::device::lenient_attachment_usage_allowed_value;
++    use crate::{PixelFormat, TextureSwizzle, TextureSwizzleChannels};
++    use ash::vk;
++    use std::ffi::OsStr;
++
++    #[test]
++    fn env_gate_defaults_off_and_requires_exact_one() {
++        assert!(!lenient_attachment_usage_allowed_value(None));
++        assert!(!lenient_attachment_usage_allowed_value(Some(OsStr::new(""))));
++        assert!(!lenient_attachment_usage_allowed_value(Some(OsStr::new("0"))));
++        assert!(!lenient_attachment_usage_allowed_value(Some(OsStr::new("true"))));
++        assert!(lenient_attachment_usage_allowed_value(Some(OsStr::new("1"))));
++    }
++
++    #[test]
++    fn lenient_color_attachment_guardrails() {
++        let color_att = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT;
++        let sampled_only = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
++        let depth_att = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
++        let swizzled = TextureSwizzleChannels {
++            red: TextureSwizzle::Blue,
++            green: TextureSwizzle::Green,
++            blue: TextureSwizzle::Red,
++            alpha: TextureSwizzle::Alpha,
++        };
++
++        // Strict mode (default off) always refuses regardless of image usage.
++        assert!(!lenient_color_attachment_permitted(
++            false,
++            PixelFormat::BGRA8UnormSRGB,
++            TextureSwizzleChannels::DEFAULT,
++            Some(color_att),
++            None,
++            false,
++        ));
++
++        // Lenient mode allows color-renderable BGRA8UnormSRGB / RGBA8Unorm + view formats with COLOR_ATTACHMENT.
++        assert!(lenient_color_attachment_permitted(
++            true,
++            PixelFormat::BGRA8UnormSRGB,
++            TextureSwizzleChannels::DEFAULT,
++            Some(color_att),
++            None,
++            false,
++        ));
++        assert!(lenient_color_attachment_permitted(
++            true,
++            PixelFormat::BGRA8UnormSRGB,
++            TextureSwizzleChannels::DEFAULT,
++            Some(color_att),
++            Some(color_att),
++            false,
++        ));
++
++        // Depth/stencil formats stay refused.
++        assert!(!lenient_color_attachment_permitted(
++            true,
++            PixelFormat::Depth32Float,
++            TextureSwizzleChannels::DEFAULT,
++            Some(depth_att),
++            None,
++            false,
++        ));
++        assert!(!lenient_color_attachment_permitted(
++            true,
++            PixelFormat::Depth32Float,
++            TextureSwizzleChannels::DEFAULT,
++            Some(color_att),
++            None,
++            false,
++        ));
++
++        // Non-default swizzle stays refused.
++        assert!(!lenient_color_attachment_permitted(
++            true,
++            PixelFormat::BGRA8UnormSRGB,
++            swizzled,
++            Some(color_att),
++            None,
++            false,
++        ));
++
++        // Missing COLOR_ATTACHMENT on image (compressed/RGB9E5/1D/3D/MSAA) or TextureBuffer (None) stays refused.
++        assert!(!lenient_color_attachment_permitted(
++            true,
++            PixelFormat::RGB9E5Float,
++            TextureSwizzleChannels::DEFAULT,
++            Some(sampled_only),
++            None,
++            false,
++        ));
++        assert!(!lenient_color_attachment_permitted(
++            true,
++            PixelFormat::BC1RGBA,
++            TextureSwizzleChannels::DEFAULT,
++            Some(sampled_only),
++            None,
++            false,
++        ));
++        assert!(!lenient_color_attachment_permitted(
++            true,
++            PixelFormat::BGRA8UnormSRGB,
++            TextureSwizzleChannels::DEFAULT,
++            None,
++            None,
++            false,
++        ));
++
++        // View format without COLOR_ATTACHMENT stays refused even if parent image supports it.
++        assert!(!lenient_color_attachment_permitted(
++            true,
++            PixelFormat::RGB9E5Float,
++            TextureSwizzleChannels::DEFAULT,
++            Some(color_att),
++            Some(sampled_only),
++            false,
++        ));
++
++        // Read-only buffer-backed texture stays refused.
++        assert!(!lenient_color_attachment_permitted(
++            true,
++            PixelFormat::BGRA8UnormSRGB,
++            TextureSwizzleChannels::DEFAULT,
++            Some(color_att),
++            None,
++            true,
++        ));
++    }
++}
+diff --git a/g1-RedwoodMetalPlugin.mm b/g1-RedwoodMetalPlugin.mm
+--- a/g1-RedwoodMetalPlugin.mm
++++ b/g1-RedwoodMetalPlugin.mm
+@@ -250,6 +250,11 @@
+ 
+     if (bootArgSet("m2v-fb-inpass=0")) unsetenv("METAL2VULKAN_FB_INPASS");
+     else setenv("METAL2VULKAN_FB_INPASS", "1", 1);
++
++    // G10-M1 (Plan B): Allow iOS frameworks (e.g. VectorKit / MapKit.SnapshotService) that omit
++    // MTLTextureUsageRenderTarget on single-sample color-renderable textures to render cleanly.
++    if (bootArgSet("m2v-lenient-att-usage=0")) unsetenv("METAL2VULKAN_LENIENT_ATTACHMENT_USAGE");
++    else setenv("METAL2VULKAN_LENIENT_ATTACHMENT_USAGE", "1", 0);
+ 
+     if (bootArgSet("m2v-inline-encode=0") || bootArgSet("m2v-inline=0"))
+         unsetenv("METAL2VULKAN_INLINE_ENCODE");
+@@ -574,11 +579,12 @@
+     }
+ 
+     if (isRenderServer) {
+-        consoleLog("redwood-metal: backboardd opened AdrenoMetal a4f768f6+PR79+PR84 G1 + m2v 87a869f7+0001..0014+0096 (cache=%s TU_DEBUG=%s TU_AUTOTUNE=%s BLOCK_MB=%s DYN_FB=%s INLINE=%s PASS_FUSION=%s FB_INPASS=%s LAZY_STAGING=%s TRIM=%s IDLE_MS=%s LOW_MB=%s HOST_IMPORT=%s)\n",
++        consoleLog("redwood-metal: backboardd opened AdrenoMetal a4f768f6+PR79+PR84 G1 + m2v 87a869f7+0001..0014+0096 (cache=%s TU_DEBUG=%s TU_AUTOTUNE=%s BLOCK_MB=%s DYN_FB=%s INLINE=%s PASS_FUSION=%s FB_INPASS=%s LENIENT_ATT=%s LAZY_STAGING=%s TRIM=%s IDLE_MS=%s LOW_MB=%s HOST_IMPORT=%s)\n",
+                    gCacheDirectory.c_str(), getenv("TU_DEBUG") ?: "", getenv("TU_AUTOTUNE_ALGO") ?: "bw",
+                    getenv("M2V_BLOCK_MB") ?: "4", getenv("METAL2VULKAN_DYN_FEEDBACK_LOOP") ?: "1",
+                    getenv("METAL2VULKAN_INLINE_ENCODE") ?: "0", getenv("METAL2VULKAN_PASS_FUSION") ?: "0",
+-                   getenv("METAL2VULKAN_FB_INPASS") ?: "0", getenv("METAL2VULKAN_LAZY_STAGING") ?: "0",
++                   getenv("METAL2VULKAN_FB_INPASS") ?: "0", getenv("METAL2VULKAN_LENIENT_ATTACHMENT_USAGE") ?: "0",
++                   getenv("METAL2VULKAN_LAZY_STAGING") ?: "0",
+                    getenv("METAL2VULKAN_TRIM_RESERVES") ?: "0", getenv("METAL2VULKAN_RESERVE_IDLE_MS") ?: "5000",
+                    getenv("METAL2VULKAN_RESERVE_LOW_WATER_MB") ?: "1", getenv("TU_DARWIN_HOST_IMPORT") ?: "");
+         pthread_t mon;
+diff --git a/AdrenoMetal/bridge/NativeMetalObjects.rs b/AdrenoMetal/bridge/NativeMetalObjects.rs
+--- a/AdrenoMetal/bridge/NativeMetalObjects.rs
++++ b/AdrenoMetal/bridge/NativeMetalObjects.rs
+@@ -4956,4 +4956,295 @@
+         nmb_device_release(dev);
+         let _ = std::fs::remove_dir_all(&cache);
+     }
+-}
++
++    #[test]
++    #[ignore = "requires a Vulkan ICD such as Mesa lavapipe (VK_ICD_FILENAMES=.../lvp_icd.json)"]
++    fn e2e_lavapipe_lenient_attachment_usage_dual_track() {
++        use metal2vulkan_runtime::{Error as RtError, Refusal as RtRefusal};
++        use std::ffi::{CString, OsString};
++
++        struct EnvRestore {
++            key: &'static str,
++            prev: Option<OsString>,
++        }
++        impl EnvRestore {
++            fn set(key: &'static str, val: Option<&str>) -> Self {
++                let prev = std::env::var_os(key);
++                unsafe {
++                    match val {
++                        Some(v) => std::env::set_var(key, v),
++                        None => std::env::remove_var(key),
++                    }
++                }
++                Self { key, prev }
++            }
++        }
++        impl Drop for EnvRestore {
++            fn drop(&mut self) {
++                unsafe {
++                    match &self.prev {
++                        Some(v) => std::env::set_var(self.key, v),
++                        None => std::env::remove_var(self.key),
++                    }
++                }
++            }
++        }
++
++        let make_desc = |format: PixelFormat, usage: u64, swizzle: u64| NmbTextureDescriptor {
++            kind: TextureType::Type2D.as_raw() as u64,
++            format: format.as_raw() as u64,
++            width: 16,
++            height: 16,
++            depth: 1,
++            levels: 1,
++            samples: 1,
++            array_length: 1,
++            usage,
++            options: 0, // Shared
++            rotation: 0,
++            framebuffer_only: 0,
++            is_drawable: 0,
++            swizzle,
++            allow_gpu_optimized_contents: 1,
++        };
++        let color_pass = |tex: &metal2vulkan_runtime::Texture| {
++            let mut pass = RenderPassDescriptor::default();
++            pass.color_attachments[0].texture = Some(tex.clone());
++            pass.color_attachments[0].load_action = LoadAction::Clear;
++            pass.color_attachments[0].store_action = StoreAction::Store;
++            pass.color_attachments[0].clear_color = ClearColor::new(0.25, 0.5, 0.75, 1.0);
++            pass
++        };
++        let rt_tex_of = |h: *mut NmbTexture| -> metal2vulkan_runtime::Texture {
++            let r = unsafe { &*h };
++            (**r.0.live().expect("live texture")).clone()
++        };
++        let loader = CString::new("/usr/lib/x86_64-linux-gnu/libvulkan.so.1").unwrap();
++
++        // ---- Track 1: Strict default (METAL2VULKAN_LENIENT_ATTACHMENT_USAGE unset) ----
++        {
++            let _guard = EnvRestore::set("METAL2VULKAN_LENIENT_ATTACHMENT_USAGE", None);
++            let cache = std::env::temp_dir().join(format!("nmb-g10-strict-{}", std::process::id()));
++            let _ = std::fs::remove_dir_all(&cache);
++            std::fs::create_dir_all(&cache).unwrap();
++            let cache_c = CString::new(cache.to_str().unwrap()).unwrap();
++            let dev = unsafe { nmb_device_open(loader.as_ptr(), cache_c.as_ptr()) };
++            assert!(!dev.is_null(), "strict nmb_device_open failed: {:?}", unsafe { CStr::from_ptr(nmb_last_error()) });
++            let rt_dev = unsafe { &(*dev).0 };
++            let queue = rt_dev.new_command_queue(4).expect("strict queue");
++            let cb = queue.command_buffer().expect("strict cb");
++
++            let d_srgb = make_desc(PixelFormat::BGRA8UnormSRGB, 0x01 /* ShaderRead */, 0x05040302);
++            let t_srgb = nmb_texture_new(dev, &d_srgb);
++            assert!(!t_srgb.is_null(), "strict BGRA8UnormSRGB texture creation failed");
++            let err = cb.render_command_encoder(&color_pass(&rt_tex_of(t_srgb)))
++                .err().expect("strict mode MUST refuse ShaderRead-only BGRA8UnormSRGB render target");
++            assert!(
++                matches!(
++                    err,
++                    RtError::Refused(RtRefusal::AttachmentUsage {
++                        pixel_format: PixelFormat::BGRA8UnormSRGB,
++                    })
++                ),
++                "strict mode expected AttachmentUsage refusal, got: {err:?}"
++            );
++            nmb_texture_release(t_srgb);
++            drop(cb);
++            drop(queue);
++            nmb_device_release(dev);
++            let _ = std::fs::remove_dir_all(&cache);
++        }
++
++        // ---- Track 2: Lenient mode (METAL2VULKAN_LENIENT_ATTACHMENT_USAGE=1) ----
++        {
++            let _guard = EnvRestore::set("METAL2VULKAN_LENIENT_ATTACHMENT_USAGE", Some("1"));
++            let cache = std::env::temp_dir().join(format!("nmb-g10-lenient-{}", std::process::id()));
++            let _ = std::fs::remove_dir_all(&cache);
++            std::fs::create_dir_all(&cache).unwrap();
++            let cache_c = CString::new(cache.to_str().unwrap()).unwrap();
++            let dev = unsafe { nmb_device_open(loader.as_ptr(), cache_c.as_ptr()) };
++            assert!(!dev.is_null(), "lenient nmb_device_open failed: {:?}", unsafe { CStr::from_ptr(nmb_last_error()) });
++            let rt_dev = unsafe { &(*dev).0 };
++            let queue = rt_dev.new_command_queue(8).expect("lenient queue");
++
++            // 2a. Non-IOSurface 2D BGRA8UnormSRGB ShaderRead-only -> MUST render, clear, and readback non-zero sRGB!
++            let d_srgb = make_desc(PixelFormat::BGRA8UnormSRGB, 0x01 /* ShaderRead */, 0x05040302);
++            let t_srgb = nmb_texture_new(dev, &d_srgb);
++            assert!(!t_srgb.is_null(), "lenient BGRA8UnormSRGB texture creation failed");
++            {
++                let cb = queue.command_buffer().expect("cb 2a");
++                let enc = cb.render_command_encoder(&color_pass(&rt_tex_of(t_srgb)))
++                    .expect("lenient mode MUST permit ShaderRead-only BGRA8UnormSRGB render target");
++                enc.end_encoding();
++                cb.commit().expect("commit 2a");
++                cb.wait_until_completed().expect("wait 2a");
++            }
++            let mut pixels = vec![0u8; 16 * 16 * 4];
++            let region_words: [u64; 6] = [0, 0, 0, 16, 16, 1];
++            let got = unsafe {
++                nmb_texture_get_bytes(
++                    t_srgb,
++                    pixels.as_mut_ptr() as *mut c_void,
++                    16 * 4,
++                    16 * 16 * 4,
++                    pixels.len() as u64,
++                    region_words.as_ptr(),
++                    0,
++                    0,
++                )
++            };
++            assert!(got, "get_bytes 2a failed: {:?}", unsafe { CStr::from_ptr(nmb_last_error()) });
++            // BGRA sRGB clear of linear (R=0.25, G=0.50, B=0.75, A=1.0) -> B~225, G~188, R~137, A=255
++            assert!((215..=235).contains(&pixels[0]), "unexpected sRGB B channel: {}", pixels[0]);
++            assert!((178..=198).contains(&pixels[1]), "unexpected sRGB G channel: {}", pixels[1]);
++            assert!((127..=147).contains(&pixels[2]), "unexpected sRGB R channel: {}", pixels[2]);
++            assert_eq!(pixels[3], 255, "unexpected A channel");
++
++            // 2b. BGRA8Unorm (ShaderRead | PixelFormatView) -> BGRA8UnormSRGB view -> MUST render & clear cleanly!
++            let d_lin = make_desc(PixelFormat::BGRA8Unorm, 0x11 /* ShaderRead | PixelFormatView */, 0x05040302);
++            let t_lin = nmb_texture_new(dev, &d_lin);
++            assert!(!t_lin.is_null(), "BGRA8Unorm parent creation failed");
++            let t_view = nmb_texture_new_view(
++                t_lin,
++                PixelFormat::BGRA8UnormSRGB.as_raw() as u64,
++                TextureType::Type2D.as_raw() as u64,
++                std::ptr::null(),
++                std::ptr::null(),
++                true,
++            );
++            assert!(!t_view.is_null(), "BGRA8UnormSRGB view creation failed: {:?}", unsafe { CStr::from_ptr(nmb_last_error()) });
++            {
++                let cb = queue.command_buffer().expect("cb 2b");
++                let enc = cb.render_command_encoder(&color_pass(&rt_tex_of(t_view)))
++                    .expect("lenient mode MUST permit BGRA8Unorm -> BGRA8UnormSRGB view render target");
++                enc.end_encoding();
++                cb.commit().expect("commit 2b");
++                cb.wait_until_completed().expect("wait 2b");
++            }
++            let mut view_px = vec![0u8; 16 * 16 * 4];
++            let got_v = unsafe {
++                nmb_texture_get_bytes(
++                    t_view,
++                    view_px.as_mut_ptr() as *mut c_void,
++                    16 * 4,
++                    16 * 16 * 4,
++                    view_px.len() as u64,
++                    region_words.as_ptr(),
++                    0,
++                    0,
++                )
++            };
++            assert!(got_v, "get_bytes 2b failed");
++            assert_eq!(&view_px[0..4], &pixels[0..4], "BGRA8UnormSRGB view clear must match direct sRGB clear");
++
++            // 2c. Depth32Float ShaderRead-only -> MUST STAY REFUSED (AttachmentUsage)
++            let d_depth = make_desc(PixelFormat::Depth32Float, 0x01, 0x05040302);
++            let t_depth = nmb_texture_new(dev, &d_depth);
++            assert!(!t_depth.is_null(), "Depth32Float creation failed");
++            {
++                let cb = queue.command_buffer().expect("cb 2c");
++                let mut pass = RenderPassDescriptor::default();
++                pass.depth_attachment.texture = Some(rt_tex_of(t_depth));
++                let err = cb.render_command_encoder(&pass)
++                    .err().expect("lenient mode MUST still refuse Depth32Float without RenderTarget");
++                assert!(
++                    matches!(
++                        err,
++                        RtError::Refused(RtRefusal::AttachmentUsage {
++                            pixel_format: PixelFormat::Depth32Float,
++                        })
++                    ),
++                    "expected Depth32Float AttachmentUsage refusal, got: {err:?}"
++                );
++            }
++
++            // 2d. Non-renderable RGB9E5Float & compressed BC1RGBA ShaderRead-only -> MUST STAY REFUSED
++            for fmt in [PixelFormat::RGB9E5Float, PixelFormat::BC1RGBA] {
++                let d_nr = make_desc(fmt, 0x01, 0x05040302);
++                let t_nr = nmb_texture_new(dev, &d_nr);
++                assert!(!t_nr.is_null(), "non-renderable {:?} creation failed", fmt);
++                let cb = queue.command_buffer().expect("cb 2d");
++                let err = cb.render_command_encoder(&color_pass(&rt_tex_of(t_nr)))
++                    .err().expect("lenient mode MUST still refuse non-renderable format");
++                assert!(
++                    matches!(
++                        err,
++                        RtError::Refused(RtRefusal::AttachmentUsage { pixel_format }) if pixel_format == fmt
++                    ),
++                    "expected {fmt:?} AttachmentUsage refusal, got: {err:?}"
++                );
++                nmb_texture_release(t_nr);
++            }
++
++            // 2e. Swizzled BGRA8UnormSRGB (B,G,R,A = 0x05020304) -> MUST STAY REFUSED
++            let d_swiz = make_desc(PixelFormat::BGRA8UnormSRGB, 0x01, 0x05020304);
++            let t_swiz = nmb_texture_new(dev, &d_swiz);
++            assert!(!t_swiz.is_null(), "swizzled BGRA8UnormSRGB creation failed");
++            {
++                let cb = queue.command_buffer().expect("cb 2e");
++                let err = cb.render_command_encoder(&color_pass(&rt_tex_of(t_swiz)))
++                    .err().expect("lenient mode MUST still refuse swizzled texture");
++                assert!(
++                    matches!(
++                        err,
++                        RtError::Refused(RtRefusal::AttachmentUsage {
++                            pixel_format: PixelFormat::BGRA8UnormSRGB,
++                        })
++                    ),
++                    "expected swizzled AttachmentUsage refusal, got: {err:?}"
++                );
++            }
++
++            // 2f. Read-only imported host-memory buffer-backed BGRA8UnormSRGB -> MUST STAY REFUSED
++            let layout = std::alloc::Layout::from_size_align(4096, 4096).unwrap();
++            let raw_mem = unsafe { std::alloc::alloc_zeroed(layout) };
++            assert!(!raw_mem.is_null());
++            let ro_import = unsafe {
++                rt_dev.import_read_only_host_memory(NonNull::new(raw_mem).unwrap(), 4096, None)
++            };
++            match ro_import {
++                Ok((ro_block, _)) => {
++                    let ro_buf = rt_dev.new_buffer(ro_block.id, 0, 4096, None).expect("ro buffer");
++                    let mut ro_td = metal2vulkan_runtime::TextureDescriptor::new(
++                        TextureType::Type2D,
++                        PixelFormat::BGRA8UnormSRGB,
++                        16,
++                        16,
++                    );
++                    ro_td.usage = TextureUsage::PIXEL_FORMAT_VIEW;
++                    let ro_tex = ro_buf.new_texture(&ro_td, None, 0, 256).expect("ro buffer texture");
++                    let cb = queue.command_buffer().expect("cb 2f");
++                    let err = cb.render_command_encoder(&color_pass(&ro_tex))
++                        .err().expect("lenient mode MUST refuse read-only buffer-backed texture");
++                    assert!(
++                        matches!(
++                            err,
++                            RtError::Refused(RtRefusal::AttachmentUsage {
++                                pixel_format: PixelFormat::BGRA8UnormSRGB,
++                            })
++                        ),
++                        "expected read-only AttachmentUsage refusal, got: {err:?}"
++                    );
++                    drop(cb);
++                    drop(ro_tex);
++                    drop(ro_buf);
++                    drop(ro_block);
++                    println!("  [2f] read-only imported host-memory texture refusal VERIFIED on Lavapipe");
++                }
++                Err(e) => {
++                    println!("  [2f] note: Lavapipe import_read_only_host_memory returned {:?} (covered in unit tests)", e);
++                }
++            }
++            unsafe { std::alloc::dealloc(raw_mem, layout) };
++
++            nmb_texture_release(t_swiz);
++            nmb_texture_release(t_depth);
++            nmb_texture_release(t_view);
++            nmb_texture_release(t_lin);
++            nmb_texture_release(t_srgb);
++            drop(queue);
++            nmb_device_release(dev);
++            let _ = std::fs::remove_dir_all(&cache);
++        }
++    }
++}
