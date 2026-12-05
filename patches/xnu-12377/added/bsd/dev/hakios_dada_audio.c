@@ -2343,8 +2343,8 @@ mic_capture(uint32_t type, uint32_t index, void (*select)(unsigned), unsigned co
  * Linux has it for sm8750-mtp (lpass-tx-macro.c, soundwire/qcom.c v2.0, wcd939x.c, wcd939x-sdw.c): the codec's TX port 1
  * (ADC1..4 on channels 1..4) on the master's port 2, lane 2. Here ADC1 alone, its input (AMIC1..5, TX_NEW_CH12_MUX) swept,
  * all four mic biases on; decimator 0 from SWR_MIC0.
- * Boot-args: dadamic_lane (2), dadamic_si (1), dadamic_mport (2), dadamic_gain (ADC1 gain 0..20, 10), dadamic_mode (3 normal),
- * dadamic_rate (WCD TX clock rate field, 0 = 9.6 MHz), dadamic_div2 (0), dadamic_vol (decimator gain in dB, signed, 20).
+ * Boot-args: dadamic_lane (2), dadamic_si (1), dadamic_mport (2), dadamic_gain (ADC1 gain 0..20, 16), dadamic_mode (3 normal),
+ * dadamic_rate (WCD TX clock rate field, 0 = 9.6 MHz), dadamic_div2 (0), dadamic_vol (decimator gain in dB, signed, 26).
  */
 #define TX_MACRO_PHYS           0x06ae0000UL
 #define SWRM_PHYS               0x07630000UL
@@ -2608,7 +2608,7 @@ static bool
 mic_swr_up(const struct hakios_dada_mic_hw_plan *plan)
 {
 	vm_offset_t lpi, tlmm, va;
-	uint32_t gain = 10, mode = 3, rate = 0, vol = 20, smic = 1, hw, cfg, chen = 0, prm_mask;
+	uint32_t gain = 16, mode = 3, rate = 0, vol = 26, smic = 1, hw, cfg, chen = 0, prm_mask;
 	uint8_t id[4] = { 0 }, b, scp = 0, cur_bank = 0xff;
 	bool linked = false, nx = is_nx789j(), v_l15, v_l2i, v_bob1, chip_ok = true;
 	struct hakios_dada_mic_hw_plan local_plan;

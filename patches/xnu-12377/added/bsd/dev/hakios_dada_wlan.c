@@ -478,7 +478,7 @@ sta_scan(const struct redwood_sta_scan *what)
 			bool dark = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
 			uint32_t win_ms = wlan_unjoined_scan_coalesce_ms(dark, wlan_dark_scan_ms);
 
-			if (!dark && &redwood_touch_last != NULL && redwood_touch_last != 0) {
+			if (!dark && (what == NULL || what->passive) && &redwood_touch_last != NULL && redwood_touch_last != 0) {
 				uint64_t now_abs = mach_absolute_time();
 				uint64_t since_ns = 0;
 

@@ -3150,6 +3150,29 @@ fail_change_next_allocation:
 	case FSIOC_CAS_BSDFLAGS:
 		return hfs_cas_bsdflags(hfsmp, vp, ap);
 
+	/*
+	 * iOS 26 FileProvider (LocalStorageFileProvider / fpfs_fget_parent_syncroot and
+	 * -[NSURL(FPAdditions) fp_isInSyncableRootFast]) unconditionally queries APFS
+	 * sync-root membership via ffsctl() on /private/var even when no cloud sync root
+	 * is active. Returning ENOTTY on HFSX aborts VFSItem creation (Cocoa 256 / FP -1005)
+	 * and breaks Files.app open & Share. HFS+ volumes never host APFS sync roots, so
+	 * answering these three pure read-only queries with 0 is semantically exact.
+	 */
+	case _IOR('J', 74, uint64_t):	/* APFSIOC_GET_SYNC_ROOT_ID (0x40084a4a) */
+	case _IOR('J', 115, uint64_t):	/* APFSIOC_GET_SYNC_ROOT    (0x40084a73) */
+		if (ap->a_data == NULL) {
+			return EINVAL;
+		}
+		*(uint64_t *)ap->a_data = 0;
+		return 0;
+
+	case _IOR('J', 72, uint32_t):	/* APFSIOC_SYNC_ROOT_GET_FLAG (0x40044a48) */
+		if (ap->a_data == NULL) {
+			return EINVAL;
+		}
+		*(uint32_t *)ap->a_data = 0;
+		return 0;
+
 	default:
 		return (ENOTTY);
 	}
