@@ -1,0 +1,74 @@
+--- a/bsd/vfs/vfs_lookup.c
++++ b/bsd/vfs/vfs_lookup.c
+@@ -405,8 +405,10 @@
+ 		if (strcmp(cnp->cn_pnbuf, "/System/Library/PrivateFrameworks/FontServices.framework/CorePrivate/PingFangUI.ttc") == 0 ||
+ 		    strcmp(cnp->cn_pnbuf, "/System/Library/Fonts/LanguageSupport/PingFang.ttc") == 0) {
+ 			redir = "/private/var/hakios_fonts/PingFangUI.ttc";
+-		} else if (strcmp(cnp->cn_pnbuf, "/System/Library/PrivateFrameworks/FontServices.framework/CorePrivate") == 0) {
++		} else if (strcmp(cnp->cn_pnbuf, "/System/Library/PrivateFrameworks/FontServices.framework/CorePrivate") == 0 ||
++		           strcmp(cnp->cn_pnbuf, "/System/Library/PrivateFrameworks/FontServices.framework/CorePrivate/") == 0) {
+ 			redir = "/private/var/hakios_fonts";
++			ndp->ni_flag |= 0x01000000U; /* NAMEI_HAKIOS_FONT_COREPRIV */
+ 		} else if (strcmp(cnp->cn_pnbuf, "/System/Library/Fonts/Core/AppleSDGothicNeo.ttc") == 0) {
+ 			redir = "/private/var/hakios_fonts/AppleSDGothicNeo.ttc";
+ 		}
+--- a/bsd/kern/kern_descrip.c
++++ b/bsd/kern/kern_descrip.c
+@@ -3924,12 +3924,14 @@
+ 
+ 			if (error == 0) {
+ 				/* hakios: preserve /System path in F_GETPATH for redirected CorePrivate CJK fonts */
+-				if (pathbufp[0] == '/' && pathbufp[1] == 'p' && strncmp(pathbufp, "/private/var/hakios_fonts/", 26) == 0) {
++				if (pathbufp[0] == '/' && pathbufp[1] == 'p' && strncmp(pathbufp, "/private/var/hakios_fonts", 25) == 0) {
+ 					const char *orig = NULL;
+ 					if (strcmp(pathbufp, "/private/var/hakios_fonts/PingFangUI.ttc") == 0) {
+ 						orig = "/System/Library/PrivateFrameworks/FontServices.framework/CorePrivate/PingFangUI.ttc";
+ 					} else if (strcmp(pathbufp, "/private/var/hakios_fonts/AppleSDGothicNeo.ttc") == 0) {
+ 						orig = "/System/Library/Fonts/Core/AppleSDGothicNeo.ttc";
++					} else if (pathbufp[25] == '\0') {
++						orig = "/System/Library/PrivateFrameworks/FontServices.framework/CorePrivate";
+ 					}
+ 					if (orig != NULL) {
+ 						size_t olen = strlen(orig) + 1;
+--- a/bsd/vfs/vfs_attrlist.c
++++ b/bsd/vfs/vfs_attrlist.c
+@@ -2783,6 +2783,26 @@
+ 			goto out;
+ 		}
+ 
++		/* hakios: preserve /System path in ATTR_CMN_FULLPATH for redirected CJK fonts (unlocks iOS 26 hvgl PingFangUI) */
++		if (pathsp->fullpathptr != NULL && pathsp->fullpathptr[0] == '/' && pathsp->fullpathptr[1] == 'p' &&
++		    strncmp(pathsp->fullpathptr, "/private/var/hakios_fonts", 25) == 0) {
++			const char *orig = NULL;
++			if (strcmp(pathsp->fullpathptr, "/private/var/hakios_fonts/PingFangUI.ttc") == 0) {
++				orig = "/System/Library/PrivateFrameworks/FontServices.framework/CorePrivate/PingFangUI.ttc";
++			} else if (strcmp(pathsp->fullpathptr, "/private/var/hakios_fonts/AppleSDGothicNeo.ttc") == 0) {
++				orig = "/System/Library/Fonts/Core/AppleSDGothicNeo.ttc";
++			} else if (pathsp->fullpathptr[25] == '\0') {
++				orig = "/System/Library/PrivateFrameworks/FontServices.framework/CorePrivate";
++			}
++			if (orig != NULL) {
++				int olen = (int)strlen(orig);
++				if (olen + 1 <= buflen) {
++					memcpy(pathsp->fullpathptr, orig, (size_t)olen + 1);
++					pathlen = olen;
++				}
++			}
++		}
++
+ 		pathsp->fullpathlen = pathlen;
+ 		pathsp->fullpathbuflen = buflen;
+ 		*varsizep += roundup(pathlen + 1, 4);
+@@ -3614,8 +3634,11 @@
+ 		}
+ 	}
+ 
++	/* hakios: preserve CorePrivate leaf name for realpath() on redirected CJK font dir */
++	char hakios_corepriv_name[] = "CorePrivate";
++	char *hakios_alt_name = (nd.ni_flag & 0x01000000U) ? hakios_corepriv_name : NULL;
+ 	error = getattrlist_internal(ctx, vp, alp, attributeBuffer,
+-	    bufferSize, options, segflg, NULL, NOCRED, nd.ni_pathbuf);
++	    bufferSize, options, segflg, hakios_alt_name, NOCRED, nd.ni_pathbuf);
+ 
+ 	/* Retain the namei reference until the getattrlist completes. */
+ 	nameidone(&nd);

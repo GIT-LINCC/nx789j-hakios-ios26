@@ -104,6 +104,7 @@ TRACKED_PATCHES=(
   csops-entitlements-blob-t59.patch
   oskext-no-iokitdaemon-t63.patch
   cjk-fonts-vfs-redirect-t90.patch
+  cjk-fonts-hvgl-realpath-v30.patch
   redwoodsmc-iokit-files-t90.patch
   wifi-kevt-mclbytes-t91.patch
   backlight-iokit-files-t94.patch
@@ -154,6 +155,7 @@ if [ "$NEED_BASE" -eq 1 ]; then
     csops-entitlements-blob-t59.patch \
     oskext-no-iokitdaemon-t63.patch \
     cjk-fonts-vfs-redirect-t90.patch \
+    cjk-fonts-hvgl-realpath-v30.patch \
     redwoodsmc-iokit-files-t90.patch \
     wifi-kevt-mclbytes-t91.patch \
     backlight-iokit-files-t94.patch \
