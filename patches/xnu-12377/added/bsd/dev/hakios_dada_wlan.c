@@ -390,8 +390,8 @@ wlan_unjoined_scan_coalesce_ms(bool dark, uint32_t dark_override_ms)
 static inline uint32_t
 wlan_bright_touch_scan_coalesce_ms(bool touch_active, uint32_t base_ms)
 {
-	if (touch_active && base_ms < 15000u) {
-		return 15000u;          /* defer background 41-ch RF scans while user is actively scrolling/tapping */
+	if (touch_active && base_ms < 45000u) {
+		return 45000u;          /* defer unjoined 41-ch RF scans while actively scrolling (named probes & idle picker stay instant) */
 	}
 	return base_ms;
 }

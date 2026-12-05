@@ -87,7 +87,8 @@ extern void IOSleep(unsigned int milliseconds);
 
 #define SPLASH_PHYS             0xfc800000UL    /* DT splash_region: what the display may read */
 #define SPLASH_SIZE             0x2b00000UL
-#define BUFFERS                 2
+#define BUFFERS_COPY            2               /* legacy CPU copy scanout always uses slots 0..1 */
+#define BUFFERS                 3               /* max zero-copy slots: [0xfd500000, 0xfe200000, 0xfc800000] */
 #define PIPES                   10u
 
 static const struct {
@@ -104,16 +105,19 @@ static const uint32_t saved_regs[] = { SSPP_SRC_SIZE, SSPP_SRC_XY, SSPP_OUT_SIZE
 
 static struct {
 	bool ready, on_panel, need_start;
+	bool boot_fb_free;              /* true only after >=1 flip off boot_fb has been latched by DPU TE */
 	vm_offset_t mdss;
 	uint32_t ctl, pipes, flush;
 	uint32_t saved[PIPES][SAVED];
 	uint32_t panel_w, panel_h;
+	uint32_t boot_fb_pa;            /* boot framebuffer physical address (0xfc800000) */
 	uint32_t buffer_pa[BUFFERS], buffer_bytes;
 	uint8_t *buffer[BUFFERS];
+	uint32_t zc_slots;              /* active zero-copy slot count (2 or 3) */
 	int shown;                      /* the buffer on screen, -1: the boot framebuffer */
 	uint32_t stride, w, h;          /* ... and the picture in it */
 	uint64_t shows, waits_long, zc_shows;
-	uint32_t zc_claimed;            /* bitmask of BUFFERS slots currently backing live zero-copy IOSurfaces */
+	uint32_t zc_claimed;            /* bitmask of zc_slots currently backing live zero-copy IOSurfaces */
 	bool splash_nc_armed;           /* true once pmap.c hakios_splash_nc_lo/hi maps buffer_pa[] as Normal-NC */
 	bool zc_nc_warned;
 	bool pending;                   /* a flip kicked and not yet seen taken (dadascan_async) */
@@ -324,7 +328,7 @@ pipes_to_panel(void)
 		}
 	}
 	kick();
-	sc.on_panel = true;
+	__atomic_store_n(&sc.on_panel, true, __ATOMIC_RELEASE);
 }
 
 static uint32_t
@@ -1268,15 +1272,23 @@ hakios_dada_scanout_init(uint64_t fb, uint32_t panel_w, uint32_t panel_h, uint32
 	sc.panel_w = panel_w;
 	sc.panel_h = panel_h;
 
-	/* the two buffers: in the splash region after the framebuffer, 1 MiB aligned, memory the kernel does not manage */
+	/*
+	 * Buffers in DT splash_region (0xfc800000..0xff300000, 43 MiB), 1 MiB aligned, outside XNU DRAM:
+	 *   - Slot 0: 0xfd500000 (13 MiB)  - always primary swapchain slot 0
+	 *   - Slot 1: 0xfe200000 (13 MiB)  - always swapchain slot 1
+	 *   - Slot 2: 0xfc800000 (13 MiB)  - reclaimed boot FB slot (when dadascan_zc_slots=3, default 3),
+	 *     strictly ineligible until DPU has flipped off boot_fb (sc.on_panel == false) and leaving
+	 *     the top 4 MiB (0xfef00000..0xff300000) untouched for the GPU splash_zc probe at 0xff2ff000.
+	 */
+	sc.boot_fb_pa = (uint32_t)fb;
 	sc.buffer_bytes = (frame_bytes + 0xfffff) & ~0xfffffu;
 	at = (uint32_t)((fb + (uint64_t)row_bytes * panel_h + 0xfffff) & ~0xfffffull);
-	if (fb < SPLASH_PHYS || at + BUFFERS * sc.buffer_bytes > SPLASH_PHYS + SPLASH_SIZE) {
-		say("no room in the splash region for %u buffers of %u bytes after the framebuffer at %#llx\n", BUFFERS,
+	if (fb < SPLASH_PHYS || at + BUFFERS_COPY * sc.buffer_bytes > SPLASH_PHYS + SPLASH_SIZE) {
+		say("no room in the splash region for %u buffers of %u bytes after the framebuffer at %#llx\n", BUFFERS_COPY,
 		    sc.buffer_bytes, fb);
 		return -1;
 	}
-	for (unsigned i = 0; i < BUFFERS; i++) {
+	for (unsigned i = 0; i < BUFFERS_COPY; i++) {
 		sc.buffer_pa[i] = at + i * sc.buffer_bytes;
 		for (uint32_t off = 0; off < sc.buffer_bytes; off += 0x100000) {
 			if (pmap_valid_address(sc.buffer_pa[i] + off)) {
@@ -1285,24 +1297,54 @@ hakios_dada_scanout_init(uint64_t fb, uint32_t panel_w, uint32_t panel_h, uint32
 			}
 		}
 	}
+	sc.zc_slots = BUFFERS_COPY;
+	{
+		uint32_t zc_slots_req = 3u;
+
+		(void)PE_parse_boot_argn("dadascan_zc_slots", &zc_slots_req, sizeof(zc_slots_req));
+		if (zc_slots_req >= 3u && fb == SPLASH_PHYS && (uint32_t)fb + sc.buffer_bytes <= at) {
+			bool fb_dram_conflict = false;
+			for (uint32_t off = 0; off < sc.buffer_bytes; off += 0x100000) {
+				if (pmap_valid_address((uint32_t)fb + off)) {
+					fb_dram_conflict = true;
+					break;
+				}
+			}
+			if (!fb_dram_conflict) {
+				sc.buffer_pa[2] = (uint32_t)fb;
+				sc.zc_slots = 3u;
+			}
+		}
+	}
 	/*
 	 * Arm pmap Normal non-cacheable range for splash_region scanout buffers BEFORE ml_io_map_wcomb()
 	 * and userland backboardd createMappingInTask(kIOMapWriteCombineCache): without this, XNU
 	 * wimg_to_pte(VM_WIMG_WCOMB) maps non-DRAM addresses as Device-GRE where DC ZVA / unaligned
 	 * accesses fault (kernel panic in bzero or SIGBUS in backboardd).
+	 *
+	 * Guardrail #2 (0xfc800000 attribute safety): PE_state.video.v_baseaddr mapped 0xfc800000 as
+	 * Device-GRE at early boot (also non-cacheable -> zero D-cache lines). Video console stops before
+	 * sc.on_panel becomes false, slot 2 is never claimed while sc.on_panel == true, and DSB SY strictly
+	 * separates any fallback transition back to boot_fb.
 	 */
 	{
 		extern uint64_t hakios_splash_nc_lo __attribute__((weak));
 		extern uint64_t hakios_splash_nc_hi __attribute__((weak));
 		if (&hakios_splash_nc_lo != NULL && &hakios_splash_nc_hi != NULL) {
-			hakios_splash_nc_lo = (uint64_t)sc.buffer_pa[0];
-			hakios_splash_nc_hi = (uint64_t)sc.buffer_pa[BUFFERS - 1] + (uint64_t)sc.buffer_bytes;
+			hakios_splash_nc_lo = (uint64_t)(sc.zc_slots >= 3u ? sc.buffer_pa[2] : sc.buffer_pa[0]);
+			hakios_splash_nc_hi = (uint64_t)sc.buffer_pa[BUFFERS_COPY - 1] + (uint64_t)sc.buffer_bytes;
 			sc.splash_nc_armed = true;
 		}
 	}
-	for (unsigned i = 0; i < BUFFERS; i++) {
+	for (unsigned i = 0; i < sc.zc_slots; i++) {
 		sc.buffer[i] = (uint8_t *)ml_io_map_wcomb(sc.buffer_pa[i], sc.buffer_bytes);
 		if (sc.buffer[i] == NULL) {
+			if (i >= BUFFERS_COPY) {
+				/* Gracefully degrade to 2 slots if slot 2 mapping fails. */
+				sc.buffer_pa[2] = 0;
+				sc.zc_slots = BUFFERS_COPY;
+				break;
+			}
 			say("buffer %u not mapped\n", i);
 			return -1;
 		}
@@ -1317,8 +1359,14 @@ hakios_dada_scanout_init(uint64_t fb, uint32_t panel_w, uint32_t panel_h, uint32
 			return -1;
 		}
 	}
-	say("ctl%u drives pipes %#x (flush %#x%s); buffers of %u bytes at %#x and %#x\n", sc.ctl, sc.pipes, sc.flush,
-	    sc.need_start ? ", a start each" : "", sc.buffer_bytes, sc.buffer_pa[0], sc.buffer_pa[1]);
+	if (sc.zc_slots >= 3u) {
+		say("ctl%u drives pipes %#x (flush %#x%s); buffers of %u bytes at %#x, %#x and slot2 %#x (3-slot ZC ready)\n",
+		    sc.ctl, sc.pipes, sc.flush, sc.need_start ? ", a start each" : "", sc.buffer_bytes,
+		    sc.buffer_pa[0], sc.buffer_pa[1], sc.buffer_pa[2]);
+	} else {
+		say("ctl%u drives pipes %#x (flush %#x%s); buffers of %u bytes at %#x and %#x\n", sc.ctl, sc.pipes, sc.flush,
+		    sc.need_start ? ", a start each" : "", sc.buffer_bytes, sc.buffer_pa[0], sc.buffer_pa[1]);
+	}
 	sc.shown = -1;
 	sc.on_panel = true;
 	sc.ready = true;
@@ -1333,7 +1381,7 @@ bool hakios_dada_scanout_pending(void);
 bool
 hakios_dada_scanout_pending(void)
 {
-	return sc.ready && sc.pending;
+	return sc.ready && __atomic_load_n(&sc.pending, __ATOMIC_ACQUIRE);
 }
 
 uint8_t *
@@ -1348,7 +1396,7 @@ hakios_dada_scanout_buffer(uint32_t bytes)
 		return NULL;
 	}
 	/* the buffer given is the one the flip before last left: the last flip must be taken before it is written again */
-	if (sc.pending) {
+	if (__atomic_load_n(&sc.pending, __ATOMIC_ACQUIRE)) {
 		if (panel_off) {
 			/* INTF1 autorefresh is paused while panel is off: do not overwrite the live buffer or spin 40 ms */
 			return NULL;
@@ -1357,7 +1405,7 @@ hakios_dada_scanout_buffer(uint32_t bytes)
 			sc.waits_long++;
 			return NULL;
 		}
-		sc.pending = false;
+		__atomic_store_n(&sc.pending, false, __ATOMIC_RELEASE);
 	}
 	return sc.buffer[next];
 }
@@ -1409,6 +1457,28 @@ hakios_dada_scanout_zc_eligible(uint32_t width, uint32_t height, uint32_t mapped
 	return dada_dpu_zc_geom_ok(width, height, sc.panel_w, sc.panel_h, mapped_bytes, sc.buffer_bytes);
 }
 
+/* ---- Pure 3-slot zero-copy slot selector (host-testable, FP_ARITH=0) ---------------------------- */
+static inline int
+dada_dpu_zc_select_slot(uint32_t claimed_mask, uint32_t zc_slots, bool on_panel)
+{
+	uint32_t limit = zc_slots > BUFFERS ? (uint32_t)BUFFERS : zc_slots;
+
+	/*
+	 * Guardrail #1: fixed slot order [0:0xfd500000, 1:0xfe200000, 2:0xfc800000].
+	 * Never claim slot 2 (reclaimed boot_fb) while DPU is still scanning out boot_fb (on_panel == true).
+	 */
+	if (on_panel && limit > BUFFERS_COPY) {
+		limit = BUFFERS_COPY;
+	}
+	for (uint32_t i = 0u; i < limit; i++) {
+		if ((claimed_mask & (1u << i)) == 0u) {
+			return (int)i;
+		}
+	}
+	return -1;
+}
+/* ---- End pure 3-slot zero-copy slot selector ---------------------------------------------------- */
+
 int hakios_dada_scanout_claim_slot(uint32_t mapped_bytes, uint64_t *pa_out, uint8_t **kva_out, uint32_t *cap_out);
 int
 hakios_dada_scanout_claim_slot(uint32_t mapped_bytes, uint64_t *pa_out, uint8_t **kva_out, uint32_t *cap_out)
@@ -1418,14 +1488,10 @@ hakios_dada_scanout_claim_slot(uint32_t mapped_bytes, uint64_t *pa_out, uint8_t 
 	}
 	uint32_t cur = __atomic_load_n(&sc.zc_claimed, __ATOMIC_RELAXED);
 	for (;;) {
-		int found = -1;
-		for (int i = 0; i < BUFFERS; i++) {
-			if ((cur & (1u << (uint32_t)i)) == 0u) {
-				found = i;
-				break;
-			}
-		}
-		if (found < 0) {
+		bool boot_fb_busy = __atomic_load_n(&sc.on_panel, __ATOMIC_ACQUIRE) ||
+		    !__atomic_load_n(&sc.boot_fb_free, __ATOMIC_ACQUIRE);
+		int found = dada_dpu_zc_select_slot(cur, sc.zc_slots, boot_fb_busy);
+		if (found < 0 || sc.buffer[found] == NULL) {
 			return -1;
 		}
 		uint32_t next = cur | (1u << (uint32_t)found);
@@ -1448,7 +1514,7 @@ void hakios_dada_scanout_release_slot(int slot);
 void
 hakios_dada_scanout_release_slot(int slot)
 {
-	if (slot < 0 || slot >= BUFFERS) {
+	if (slot < 0 || (uint32_t)slot >= sc.zc_slots) {
 		return;
 	}
 	__atomic_fetch_and(&sc.zc_claimed, ~(1u << (uint32_t)slot), __ATOMIC_RELEASE);
@@ -1461,14 +1527,17 @@ hakios_dada_scanout_wait_latch(uint32_t limit_us)
 	if (!sc.ready) {
 		return true;
 	}
-	if (!sc.pending) {
+	if (!__atomic_load_n(&sc.pending, __ATOMIC_ACQUIRE)) {
 		return true;
 	}
-	if (panel_off) {
+	if (hakios_dada_panel_is_shutting_down() || panel_off) {
 		return false;
 	}
 	if (flush_taken(limit_us)) {
-		sc.pending = false;
+		__atomic_store_n(&sc.pending, false, __ATOMIC_RELEASE);
+		if (!__atomic_load_n(&sc.on_panel, __ATOMIC_ACQUIRE)) {
+			__atomic_store_n(&sc.boot_fb_free, true, __ATOMIC_RELEASE);
+		}
 		return true;
 	}
 	return false;
@@ -1482,15 +1551,19 @@ hakios_dada_scanout_present_slot(int slot, uint32_t stride, uint32_t w, uint32_t
 	uint32_t sy = h > sc.panel_h ? (h - sc.panel_h) / 2 : 0, rows = MIN(h, sc.panel_h);
 	uint32_t dy = h < sc.panel_h ? (sc.panel_h - h) / 2 : 0;
 
-	if (hakios_dada_panel_is_shutting_down() || !sc.ready || slot < 0 || slot >= BUFFERS || cx < 0) {
+	if (hakios_dada_panel_is_shutting_down() || !sc.ready || slot < 0 || (uint32_t)slot >= sc.zc_slots ||
+	    sc.buffer[slot] == NULL || cx < 0) {
 		return false;
 	}
-	if (sc.pending) {
+	if (__atomic_load_n(&sc.pending, __ATOMIC_ACQUIRE)) {
 		if (panel_off || !flush_taken(20000)) {
 			sc.waits_long++;
 			return false;
 		}
-		sc.pending = false;
+		__atomic_store_n(&sc.pending, false, __ATOMIC_RELEASE);
+		if (!__atomic_load_n(&sc.on_panel, __ATOMIC_ACQUIRE)) {
+			__atomic_store_n(&sc.boot_fb_free, true, __ATOMIC_RELEASE);
+		}
 	} else if (!flush_taken(20000)) {
 		return false;
 	}
@@ -1517,14 +1590,16 @@ hakios_dada_scanout_present_slot(int slot, uint32_t stride, uint32_t w, uint32_t
 	sc.stride = stride;
 	sc.w = w;
 	sc.h = h;
-	sc.on_panel = false;
+	__atomic_store_n(&sc.on_panel, false, __ATOMIC_RELEASE);
 	__atomic_store_n(&sc.shown, slot, __ATOMIC_RELEASE);
 	sc.shows++;
 	sc.zc_shows++;
 	if (scan_async) {
-		sc.pending = true;
+		__atomic_store_n(&sc.pending, true, __ATOMIC_RELEASE);
 	} else if (!flush_taken(40000)) {
 		sc.waits_long++;
+	} else {
+		__atomic_store_n(&sc.boot_fb_free, true, __ATOMIC_RELEASE);
 	}
 	if (sc.shows % 1024 == 1) {
 		say("%llu frames flipped (%llu zero-copy, %llu not taken within 40 ms)\n", sc.shows, sc.zc_shows, sc.waits_long);
@@ -1572,7 +1647,7 @@ hakios_dada_scanout_show(uint32_t stride, uint32_t w, uint32_t h)
 	sc.stride = stride;
 	sc.w = w;
 	sc.h = h;
-	sc.on_panel = false;
+	__atomic_store_n(&sc.on_panel, false, __ATOMIC_RELEASE);
 	__atomic_store_n(&sc.shown, next, __ATOMIC_RELEASE);
 	sc.shows++;
 	/*
@@ -1581,9 +1656,11 @@ hakios_dada_scanout_show(uint32_t stride, uint32_t w, uint32_t h)
 	 * window server's swap (dada g2k40s: 7.5-9 ms a frame in the display's driver, 10-30 frames a second).
 	 */
 	if (scan_async) {
-		sc.pending = true;
+		__atomic_store_n(&sc.pending, true, __ATOMIC_RELEASE);
 	} else if (!flush_taken(40000)) {
 		sc.waits_long++;
+	} else {
+		__atomic_store_n(&sc.boot_fb_free, true, __ATOMIC_RELEASE);
 	}
 	if (sc.shows % 1024 == 1) {
 		say("%llu frames flipped (%llu not taken within 40 ms)\n", sc.shows, sc.waits_long);
@@ -1599,11 +1676,13 @@ hakios_dada_scanout_panel(void)
 	if (hakios_dada_panel_is_shutting_down()) {
 		return;
 	}
-	if (sc.ready && !sc.on_panel && flush_taken(20000)) {
+	if (sc.ready && !__atomic_load_n(&sc.on_panel, __ATOMIC_ACQUIRE) && flush_taken(20000)) {
+		__atomic_store_n(&sc.boot_fb_free, false, __ATOMIC_RELEASE);
+		__builtin_arm_dsb(0xf);
 		pipes_to_panel();
 		__atomic_store_n(&sc.shown, -1, __ATOMIC_RELEASE);
 		if (flush_taken(40000)) {
-			sc.pending = false;
+			__atomic_store_n(&sc.pending, false, __ATOMIC_RELEASE);
 		}
 	}
 }
@@ -1620,7 +1699,8 @@ hakios_dada_scanout_active(const volatile uint8_t **pixels, uint32_t *width, uin
 {
 	int shown = __atomic_load_n(&sc.shown, __ATOMIC_ACQUIRE);
 
-	if (!sc.ready || sc.on_panel || shown < 0 || shown >= BUFFERS || sc.buffer[shown] == NULL ||
+	if (!sc.ready || __atomic_load_n(&sc.on_panel, __ATOMIC_ACQUIRE) ||
+	    shown < 0 || (uint32_t)shown >= sc.zc_slots || sc.buffer[shown] == NULL ||
 	    sc.w == 0 || sc.h == 0 || sc.stride < sc.w * 4u) {
 		return false;
 	}
@@ -1640,7 +1720,7 @@ hakios_dada_scanout_end(uint8_t *fb, uint32_t row_bytes)
 	if (panel_off) {
 		(void)hakios_dada_panel_power(true);    /* (the loader's menu and the next kernel need a lit panel) */
 	}
-	if (!sc.ready || sc.on_panel || sc.shown < 0) {
+	if (!sc.ready || __atomic_load_n(&sc.on_panel, __ATOMIC_ACQUIRE) || sc.shown < 0) {
 		if (sc.mdss != 0 && sc.tear_modified) {
 			uint32_t i = INTF(1);
 			wr(sc.mdss + i + INTF_TEAR_SYNC_CONFIG_VSYNC, sc.saved_vsync);
@@ -1649,33 +1729,39 @@ hakios_dada_scanout_end(uint8_t *fb, uint32_t row_bytes)
 		}
 		return;
 	}
+	__atomic_store_n(&sc.boot_fb_free, false, __ATOMIC_RELEASE);
 	{
-		bool accepted = !sc.pending || flush_taken(40000);
+		bool accepted = !__atomic_load_n(&sc.pending, __ATOMIC_ACQUIRE) || flush_taken(40000);
 
 		if (accepted) {
-			int32_t cx = ((int32_t)sc.w - (int32_t)sc.panel_w) / 2;
-			uint32_t rows = MIN(sc.h, sc.panel_h), dy = sc.h < sc.panel_h ? (sc.panel_h - sc.h) / 2 : 0;
-			uint32_t sy = sc.h > sc.panel_h ? (sc.h - sc.panel_h) / 2 : 0;
+			__atomic_store_n(&sc.pending, false, __ATOMIC_RELEASE);
+			__builtin_arm_dsb(0xf);
+			/* Guardrail #2: if slot 2 (0xfc800000) IS boot_fb, skip self-aliasing copy onto fb. */
+			if (sc.buffer_pa[sc.shown] != sc.boot_fb_pa) {
+				int32_t cx = ((int32_t)sc.w - (int32_t)sc.panel_w) / 2;
+				uint32_t rows = MIN(sc.h, sc.panel_h), dy = sc.h < sc.panel_h ? (sc.panel_h - sc.h) / 2 : 0;
+				uint32_t sy = sc.h > sc.panel_h ? (sc.h - sc.panel_h) / 2 : 0;
 
-			sc.pending = false;
-			for (uint32_t y = 0; y < sc.panel_h; y++) {
-				volatile uint32_t *to = (volatile uint32_t *)(fb + (size_t)y * row_bytes);
-				const uint32_t *from = (const uint32_t *)(sc.buffer[sc.shown] + (size_t)(y - dy + sy) * sc.stride) + cx;
+				for (uint32_t y = 0; y < sc.panel_h; y++) {
+					volatile uint32_t *to = (volatile uint32_t *)(fb + (size_t)y * row_bytes);
+					const uint32_t *from = (const uint32_t *)(sc.buffer[sc.shown] + (size_t)(y - dy + sy) * sc.stride) + cx;
 
-				for (uint32_t x = 0; x < sc.panel_w; x++) {
-					to[x] = (y >= dy && y < dy + rows) ? from[x] : 0;
+					for (uint32_t x = 0; x < sc.panel_w; x++) {
+						to[x] = (y >= dy && y < dy + rows) ? from[x] : 0;
+					}
 				}
+				__builtin_arm_dsb(0xf);
 			}
 		} else {
 			say("the run ends: last scanout flip still pending, leaving boot framebuffer intact\n");
 		}
 	}
 	/* Always request boot framebuffer pipes back at handoff even if the previous flip timed out. */
-	if (!sc.on_panel) {
+	if (!__atomic_load_n(&sc.on_panel, __ATOMIC_ACQUIRE)) {
 		pipes_to_panel();
 		__atomic_store_n(&sc.shown, -1, __ATOMIC_RELEASE);
 		if (flush_taken(40000)) {
-			sc.pending = false;
+			__atomic_store_n(&sc.pending, false, __ATOMIC_RELEASE);
 		} else {
 			say("the run ends: boot framebuffer flush still pending at handoff\n");
 		}

@@ -110,6 +110,11 @@ JETSAM_DAEMON_UPDATES: dict[str, dict[str, Any]] = {
         "ActiveSoftMemoryLimit": 32,
         "InactiveHardMemoryLimit": 24,
     },
+    # v20 P0-3a: fix fatal com.apple.deviceaccessd InactiveHard=6 MiB Jetsam SIGKILL (v18-ab1 L7164-7167)
+    "com.apple.deviceaccessd": {
+        "ActiveSoftMemoryLimit": 32,
+        "InactiveHardMemoryLimit": 24,
+    },
     # v18 P1 airbag: raise audiomxd InactiveHardMemoryLimit 75 -> 160 MiB on 8 GiB NX789J
     # while strictly preserving ActiveSoftMemoryLimit=200 / JetsamPriority=140 / NoExcResourceDuringAudio=True
     "com.apple.audiomxd": {
@@ -355,6 +360,8 @@ def patch_jetsam_v53_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
     assert v4_ver["Daemon"]["Override"]["com.apple.lsd"]["ActiveSoftMemoryLimit"] == 64
     assert v4_ver["Daemon"]["Override"]["com.apple.linkd"]["InactiveHardMemoryLimit"] == 32
     assert v4_ver["Daemon"]["Override"]["com.apple.assetsd"]["InactiveHardMemoryLimit"] == 64
+    assert v4_ver["Daemon"]["Override"]["com.apple.deviceaccessd"]["ActiveSoftMemoryLimit"] == 32
+    assert v4_ver["Daemon"]["Override"]["com.apple.deviceaccessd"]["InactiveHardMemoryLimit"] == 24
     assert v4_ver["Daemon"]["Override"]["com.redwood.cam3ad"]["ActiveSoftMemoryLimit"] == 384
     assert v4_ver["Daemon"]["Override"]["com.redwood.cam3ad"]["InactiveHardMemoryLimit"] == 512
     assert v4_ver["Daemon"]["Override"]["com.redwood.cam3ad"]["JetsamPriority"] == 140

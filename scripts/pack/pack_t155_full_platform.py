@@ -323,6 +323,7 @@ for req in \
   "$SYNC/userland/redwood_gnss_ekf.h" \
   "$SYNC/userland/inject_location26.c" \
   "$SYNC/userland/inject_fp26.c" \
+  "$SYNC/userland/inject_chrono26.c" \
   "$SYNC/userland/inject_bb26.c" \
   "$SYNC/userland/inject_bb26_cxx.cpp" \
   "$SYNC/userland/redwood_nfcd_bridge.c" \
@@ -541,7 +542,22 @@ file "$BIN_OUT/libredwood26_fp.dylib" | grep -q "arm64e (caps: PAC00)"
 "$OTOOL_BIN" -L "$BIN_OUT/libredwood26_fp.dylib" | grep -q "/redwood/lib/libredwood26_fp.dylib"
 ! "$OTOOL_BIN" -L "$BIN_OUT/libredwood26_fp.dylib" | grep -q "PrivateFrameworks"
 ! strings "$BIN_OUT/libredwood26_fp.dylib" | grep -qi "annibale"
-echo "  [10/12] libredwood26_fp.dylib (arm64e) OK ($(stat -c%s "$BIN_OUT/libredwood26_fp.dylib") B)"
+echo "  [10/13] libredwood26_fp.dylib (arm64e) OK ($(stat -c%s "$BIN_OUT/libredwood26_fp.dylib") B)"
+
+# 2.10b arm64e libredwood26_chrono.dylib (chronod HEIC->PNG + v20 HomeWidgetLockScreen watchdog guard)
+xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=26.0 \
+  -Os -fblocks -dynamiclib -Wall -Wextra -Werror \
+  -install_name /redwood/lib/libredwood26_chrono.dylib \
+  -framework CoreFoundation -framework ImageIO -framework VideoToolbox -lobjc \
+  "$USR/inject_chrono26.c" -o "$BIN_OUT/libredwood26_chrono.dylib"
+"$CODESIGN" -f -s - "$BIN_OUT/libredwood26_chrono.dylib"
+"$CODESIGN" -v "$BIN_OUT/libredwood26_chrono.dylib"
+file "$BIN_OUT/libredwood26_chrono.dylib" | grep -q "arm64e (caps: PAC00)"
+"$OTOOL_BIN" -L "$BIN_OUT/libredwood26_chrono.dylib" | grep -q "/redwood/lib/libredwood26_chrono.dylib"
+! "$OTOOL_BIN" -L "$BIN_OUT/libredwood26_chrono.dylib" | grep -q "PrivateFrameworks"
+strings "$BIN_OUT/libredwood26_chrono.dylib" | grep -q "com.apple.Home.HomeWidget"
+! strings "$BIN_OUT/libredwood26_chrono.dylib" | grep -qi "annibale"
+echo "  [10b/13] libredwood26_chrono.dylib (arm64e PAC00 + HomeWidgetLockScreen guard) OK ($(stat -c%s "$BIN_OUT/libredwood26_chrono.dylib") B)"
 
 # 2.11 + 2.12 arm64e patched CommCenter + dual-TU (C + C++) libredwood26_bb.dylib via mk_commcenter_bb.py
 BB_REPO_ROOT="{bb_repo_root}"
@@ -638,6 +654,7 @@ install -m 0755 "$BIN_OUT/redwood_gnssd" "$STAGE/bin/redwood_gnssd"
 install -m 0755 "$BIN_OUT/libredwood26_location.dylib" "$STAGE/lib/libredwood26_location.dylib"
 install -m 0755 "$BIN_OUT/redwood_nfcd_bridge" "$STAGE/bin/redwood_nfcd_bridge"
 install -m 0755 "$BIN_OUT/libredwood26_fp.dylib" "$STAGE/lib/libredwood26_fp.dylib"
+install -m 0755 "$BIN_OUT/libredwood26_chrono.dylib" "$STAGE/lib/libredwood26_chrono.dylib"
 install -m 0755 "$BB_OUT/libredwood26_bb.dylib" "$STAGE/lib/libredwood26_bb.dylib"
 install -m 0755 "$BB_OUT/CommCenter" "$STAGE/bin/CommCenter"
 
@@ -822,6 +839,7 @@ test "$(sha256sum "$STAGE/lib/RedwoodMetal.bundle/RedwoodMetal" | awk '{{print $
 "$CODESIGN" -v "$STAGE/lib/RedwoodMetal.bundle/libvulkan_freedreno.dylib"
 "$CODESIGN" -v "$STAGE/lib/RedwoodMetal.bundle/RedwoodMetal"
 "$CODESIGN" -v "$STAGE/lib/libredwood26_bb.dylib"
+"$CODESIGN" -v "$STAGE/lib/libredwood26_chrono.dylib"
 "$CODESIGN" -v "$STAGE/lib/RedwoodAudio.driver/RedwoodAudio"
 if [ -n "{audiomxd_remote_str}" ]; then
   test "$(sha256sum "$STAGE/lib/libredwood26_audiomxd.dylib" | awk '{{print $1}}')" = "{audiomxd_sha_str}"
@@ -844,6 +862,8 @@ assert v53["Daemon"]["Override"]["com.apple.audiomxd"]["ActiveSoftMemoryLimit"] 
 assert v53["Daemon"]["Override"]["com.apple.audiomxd"]["JetsamPriority"] == 140
 assert v53["Daemon"]["Override"]["com.apple.nehelper"]["ActiveSoftMemoryLimit"] == 32
 assert v53["Daemon"]["Override"]["com.apple.liveactivitiesd"]["ActiveSoftMemoryLimit"] == 32
+assert v53["Daemon"]["Override"]["com.apple.deviceaccessd"]["ActiveSoftMemoryLimit"] == 32
+assert v53["Daemon"]["Override"]["com.apple.deviceaccessd"]["InactiveHardMemoryLimit"] == 24
 assert v53["Daemon"]["Override"]["com.apple.MapKit.SnapshotService"]["ActiveSoftMemoryLimit"] == 64
 assert v53["XPCService"]["Override"]["com.apple.MapKit.SnapshotService"]["ActiveSoftMemoryLimit"] == 64
 assert v53["App"]["Override"]["Global"]["ActiveSoftMemoryLimit"] == 4608
@@ -1039,6 +1059,8 @@ meta = {{
     "nfcd_bridge_bytes": (stage / "bin/redwood_nfcd_bridge").stat().st_size,
     "fp_dylib_sha": sha(stage / "lib/libredwood26_fp.dylib"),
     "fp_dylib_bytes": (stage / "lib/libredwood26_fp.dylib").stat().st_size,
+    "chrono_dylib_sha": sha(stage / "lib/libredwood26_chrono.dylib"),
+    "chrono_dylib_bytes": (stage / "lib/libredwood26_chrono.dylib").stat().st_size,
     "bb_dylib_sha": sha(stage / "lib/libredwood26_bb.dylib"),
     "bb_dylib_bytes": (stage / "lib/libredwood26_bb.dylib").stat().st_size,
     "audiomxd_dylib_sha": sha(stage / "lib/libredwood26_audiomxd.dylib") if (stage / "lib/libredwood26_audiomxd.dylib").is_file() else "",
@@ -1287,6 +1309,8 @@ def main(argv: list[str] | None = None) -> int:
         "nfcd_bridge_bytes": rmeta["nfcd_bridge_bytes"],
         "fp_dylib_sha": rmeta["fp_dylib_sha"],
         "fp_dylib_bytes": rmeta["fp_dylib_bytes"],
+        "chrono_dylib_sha": rmeta.get("chrono_dylib_sha", ""),
+        "chrono_dylib_bytes": rmeta.get("chrono_dylib_bytes", 0),
         "bb_dylib_sha": rmeta["bb_dylib_sha"],
         "bb_dylib_bytes": rmeta["bb_dylib_bytes"],
         "audiomxd_dylib_sha": rmeta.get("audiomxd_dylib_sha", ""),

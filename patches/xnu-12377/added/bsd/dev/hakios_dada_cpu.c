@@ -526,6 +526,26 @@ hakios_dada_cpu_soc_temp_dc(void)
 
 /* ---- Pure CPU profile & ceiling calculation (host-testable, FP_ARITH=0) ------------------------- */
 
+/*
+ * Wave-7/v20 default interactive boot profile:
+ *   - Default profile 1 (Perf 3.07 GHz / Prime 3.53 GHz, 90/83/98 C smooth thermal step-down +
+ *     95 C ANY_TOO_HOT backstop) eliminates the 2.40/2.25 GHz ceiling saturation observed in v19-x
+ *     while keeping passive (fan-off) thermals safely controlled 30 C below SM8750 DT 120 C.
+ *   - Overridable at boot via boot-arg dadacpu_profile=0|1|2 and at runtime via
+ *     sysctl hw.nx789j_cpu_profile=0|1|2.
+ */
+static inline int
+dada_cpu_default_boot_profile(bool has_boot_arg, uint32_t boot_arg_val)
+{
+	if (!has_boot_arg) {
+		return 1;
+	}
+	if (boot_arg_val > 2u) {
+		return 2;
+	}
+	return (int)boot_arg_val;
+}
+
 struct dada_cpu_profile_cfg {
 	uint32_t perf_max_khz;
 	uint32_t prime_max_khz;
@@ -1080,7 +1100,12 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 	uint32_t cfg_gen_seen = g_cpu_cfg_gen;
 	{
 		uint32_t max_mhz = 660;
+		uint32_t boot_prof_arg = 1;
+		bool has_prof_arg = PE_parse_boot_argn("dadacpu_profile", &boot_prof_arg, sizeof(boot_prof_arg));
 
+		if (g_cpu_cfg_gen == 0u) {
+			g_cpu_profile = dada_cpu_default_boot_profile(has_prof_arg, boot_prof_arg);
+		}
 		PE_parse_boot_argn("dadacpu_khz", &boot_max_khz, sizeof(boot_max_khz));
 		PE_parse_boot_argn("dadagpu_mhz", &max_mhz, sizeof(max_mhz));
 		dada_cpu_profile_params(g_cpu_profile, boot_max_khz, g_cpu_max_khz_override,
@@ -1096,8 +1121,9 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 		gpu_cap = MIN(gpu_cap, gpu_high);
 		gpu = MIN(gpu, gpu_cap);
 		(void)hakios_dada_gpu_set_speed(gpu);  /* (a dadagpu_speed= start may be above the ceiling) */
-		say("the governor: ceilings: CPU %u/%u kHz (profile %d), GPU %u MHz (low %u MHz, boost %u ms/%u kHz, dadacpu_khz, dadagpu_mhz)\n",
-		    pcfg.perf_max_khz, pcfg.prime_max_khz, g_cpu_profile, gpu_mhz[gpu_high], gpu_mhz[gpu_low], touch_boost_ms, boost_khz);
+		say("the governor: ceilings: CPU %u/%u kHz (profile %d, therm %d/%d/%d), GPU %u MHz (low %u MHz, boost %u ms/%u kHz, dadacpu_khz, dadagpu_mhz)\n",
+		    pcfg.perf_max_khz, pcfg.prime_max_khz, g_cpu_profile, pcfg.cpu_hot_dc, pcfg.cpu_cool_dc,
+		    pcfg.cpu_too_hot_dc, gpu_mhz[gpu_high], gpu_mhz[gpu_low], touch_boost_ms, boost_khz);
 	}
 	for (uint32_t d = 0; d < domains; d++) {
 		level[d] = dom[d].top_sustained;

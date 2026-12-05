@@ -42,6 +42,7 @@ extern struct vc_info vinfo;            /* the boot framebuffer, as the text con
 #include "MiniIOSurface.h"
 
 extern "C" void redwood_tl(const char * format, ...) __printflike(1, 2);
+extern "C" uint64_t redwood_touch_last;
 /* dada: the display controller showing the frames from buffers of its own (bsd/dev/hakios_dada_dpu.c, dadascan=1) */
 extern "C" {
 int hakios_dada_scanout_init(uint64_t fb, uint32_t panel_w, uint32_t panel_h, uint32_t row_bytes, uint32_t frame_bytes);
@@ -109,6 +110,7 @@ enum {
 
 #define FRAME_TIMES             64                      /* milliseconds told apart between two frames */
 #define FRAME_PAUSE             90                      /* from so many on, nothing was moving: not a slow frame */
+#define ACTIVE_TOUCH_WINDOW_MS  1200u                   /* frames within 1.2 s of last touch feed active-touch histogram */
 #define SWAP_GPU_MS             500                     /* a frame the GPU has not drawn by then is shown as it is */
 #define SWAP_NEW_MS             33                      /* ... and one not yet given to the GPU at all is waited for this long (show()) */
 #define SHOWN_SLOTS             8                       /* the surfaces whose last shown submission is kept (fShown) */
@@ -199,6 +201,12 @@ static TUNABLE(uint32_t, gThreads, "fb_threads", 4);
  */
 static TUNABLE(uint32_t, gClearOnPresent, "fb_clear_on_present", 0);
 static TUNABLE(uint32_t, gScanOverlapInv, "fb_scan_overlap_inv", 1);
+/*
+ * Boot-arg dadascan_zc_pipe=1 (default): offload zero-copy DPU wait_latch + previous-surface release
+ * to a dedicated pri-85 latchReaper thread so presenter() returns in ~26 us (3-slot pipelined flip).
+ * Set dadascan_zc_pipe=0 for A/B comparison against legacy synchronous wait_latch.
+ */
+static TUNABLE(uint32_t, gScanZcPipe, "dadascan_zc_pipe", 1);
 #define SWAP_QUEUE              2                       /* frames that may wait for the panel at most (fb_queue) */
 static TUNABLE(uint32_t, gQueue, "fb_queue", 2);
 static inline unsigned
@@ -323,6 +331,8 @@ public:
 	/* ... and how evenly: the time from each frame to the next, counted by the millisecond (the last count: longer) */
 	uint64_t        fLastFrame;
 	uint32_t        fFrameTimes[FRAME_TIMES + 1], fFramePauses, fFrameLongest;
+	/* companion histogram restricted to frames within ACTIVE_TOUCH_WINDOW_MS of redwood_touch_last */
+	uint32_t        fActiveFrameTimes[FRAME_TIMES + 1], fActiveFramePauses, fActiveFrameLongest;
 	/* boot-arg fb_diff=1: which pixels of the panel each frame changed (it costs: the panel's memory is slow to read) */
 	bool            fDiff;
 	uint64_t        fDiffPixels;
@@ -370,8 +380,16 @@ public:
 	 */
 	bool            fScan;
 	uint32_t        fScanShown, fScanCopied, fScanZcShown, fScanZcNonSplashFallbacks;
-	uint64_t        fScanCopying, fScanZcLatchWait;
+	uint32_t        fScanZcPipeFlips;
+	uint64_t        fScanCopying, fScanZcLatchWait, fScanZcPipeWait;
 	MiniIOSurface * fScanLiveSurface;       /* splash-backed zero-copy surface currently scanned out by DPU */
+	IOLock *        fRetireLock;
+	MiniIOSurface * fScanRetiringSurface;   /* previous ZC surface awaiting async TE latch before release */
+	uint64_t        fRetireGen, fRetireDoneGen;
+	bool            fRetireStarted;
+	static void latchReaperMain(void * self, wait_result_t result);
+	void latchReaper(void);
+	void drainScanRetire(void);
 	void releaseScanLiveSurface(void);
 	int scanout(MiniIOSurface * s, const int32_t * src, const int32_t * dst);
 };
@@ -626,6 +644,13 @@ IOMobileFramebuffer::start(IOService * provider)
 		}
 		thread_set_thread_name(thread, "frames to the panel: a helper");
 		thread_deallocate(thread);
+	}
+	fRetireLock = IOLockAlloc();
+	if (fRetireLock != NULL &&
+	    kernel_thread_start_priority(&IOMobileFramebuffer::latchReaperMain, this, 85, &thread) == KERN_SUCCESS) {
+		thread_set_thread_name(thread, "frames to the panel: latch reaper");
+		thread_deallocate(thread);
+		fRetireStarted = true;
 	}
 	fBase = (uint8_t *) vinfo.v_baseaddr;
 	fPanelWidth = vinfo.v_width;
@@ -1125,6 +1150,33 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	IOLockUnlock(fHelperLock);
 }
 
+/* ---- Pure Wave-7 ZC pipelined latch & active-touch helpers (host-testable, FP_ARITH=0) --------- */
+static inline bool
+fb_frame_is_active_touch(uint64_t now_abs, uint64_t touch_abs, uint64_t window_abs)
+{
+	return touch_abs != 0u && now_abs >= touch_abs && (now_abs - touch_abs) <= window_abs;
+}
+
+struct fb_zc_pipe_plan {
+	bool use_pipe;
+	bool drain_prior;
+	bool wake_reaper;
+	bool sync_wait_prev;
+};
+
+static inline struct fb_zc_pipe_plan
+fb_zc_pipe_decide(uint32_t pipe_cfg, bool reaper_started, bool has_prev)
+{
+	struct fb_zc_pipe_plan p;
+
+	p.use_pipe = (pipe_cfg != 0u && reaper_started);
+	p.drain_prior = p.use_pipe;
+	p.wake_reaper = p.use_pipe;
+	p.sync_wait_prev = (!p.use_pipe && has_prev);
+	return p;
+}
+/* ---- End pure Wave-7 ZC pipelined latch & active-touch helpers --------------------------------- */
+
 /*
  * How evenly the frames of the last seconds came: how many followed the one before within the
  * time of one refresh at 120, 60, 40 and 30 a second, and the times half and 95 in 100 of them
@@ -1135,15 +1187,18 @@ IOMobileFramebuffer::reportFrameTimes(void)
 {
 	static const uint32_t limits[] = { 10, 18, 26, 35, FRAME_TIMES + 1 };
 	uint32_t within[sizeof(limits) / sizeof(limits[0])] = { 0 }, total = 0, sum = 0, half = 0, most = 0;
+	uint32_t aWithin[sizeof(limits) / sizeof(limits[0])] = { 0 }, aTotal = 0, aSum = 0, aHalf = 0, aMost = 0;
 
 	for (uint32_t ms = 0; ms <= FRAME_TIMES; ms++) {
 		for (uint32_t i = 0; i < sizeof(limits) / sizeof(limits[0]); i++) {
 			if (ms < limits[i]) {
 				within[i] += fFrameTimes[ms];
+				aWithin[i] += fActiveFrameTimes[ms];
 				break;
 			}
 		}
 		total += fFrameTimes[ms];
+		aTotal += fActiveFrameTimes[ms];
 	}
 	for (uint32_t ms = 0; ms <= FRAME_TIMES && total != 0; ms++) {
 		sum += fFrameTimes[ms];
@@ -1154,13 +1209,29 @@ IOMobileFramebuffer::reportFrameTimes(void)
 			most = ms + 1;
 		}
 	}
+	for (uint32_t ms = 0; ms <= FRAME_TIMES && aTotal != 0; ms++) {
+		aSum += fActiveFrameTimes[ms];
+		if (aHalf == 0 && 2 * aSum >= aTotal) {
+			aHalf = ms + 1;
+		}
+		if (aMost == 0 && 100 * aSum >= 95 * aTotal) {
+			aMost = ms + 1;
+		}
+	}
 	if (total != 0) {
 		IOLog("MiniIOMobileFramebuffer: from one frame to the next: %u times under 10 ms, %u under 18, %u under 26, %u under 35, "
 		    "%u longer (the longest %u ms); half under %u ms, 95 in 100 under %u ms; %u pauses\n", within[0], within[1],
 		    within[2], within[3], within[4], fFrameLongest, half, most, fFramePauses);
 	}
+	if (aTotal != 0) {
+		IOLog("MiniIOMobileFramebuffer: active-touch frame intervals: %u times under 10 ms, %u under 18, %u under 26, %u under 35, "
+		    "%u longer (the longest %u ms); half under %u ms, 95 in 100 under %u ms; %u pauses\n", aWithin[0], aWithin[1],
+		    aWithin[2], aWithin[3], aWithin[4], fActiveFrameLongest, aHalf, aMost, fActiveFramePauses);
+	}
 	bzero(fFrameTimes, sizeof(fFrameTimes));
 	fFramePauses = fFrameLongest = 0;
+	bzero(fActiveFrameTimes, sizeof(fActiveFrameTimes));
+	fActiveFramePauses = fActiveFrameLongest = 0;
 }
 
 /* SwapEnd: the swap is handed to the thread that puts frames on the panel, as soon as that has no other waiting. */
@@ -1327,8 +1398,65 @@ scanoutCopyOnlySlice(const uint8_t * src, uint8_t * dst, uint32_t totalBytes, un
 }
 
 void
+IOMobileFramebuffer::latchReaperMain(void * self, wait_result_t result __unused)
+{
+	((IOMobileFramebuffer *) self)->latchReaper();
+}
+
+void
+IOMobileFramebuffer::latchReaper(void)
+{
+	uint64_t seenGen = 0;
+
+	for (;;) {
+		IOLockLock(fRetireLock);
+		while (fRetireGen == seenGen) {
+			IOLockSleep(fRetireLock, &fRetireGen, THREAD_UNINT);
+		}
+		uint64_t targetGen = fRetireGen;
+		MiniIOSurface * old = fScanRetiringSurface;
+		fScanRetiringSurface = NULL;
+		IOLockUnlock(fRetireLock);
+
+		uint64_t latchBegan = mach_absolute_time();
+		(void) hakios_dada_scanout_wait_latch(12000);
+		__atomic_fetch_add(&fScanZcLatchWait, mach_absolute_time() - latchBegan, __ATOMIC_RELAXED);
+
+		if (old != NULL) {
+			MiniIOSurfaceSetKernelUse(old, -1);
+			MiniIOSurfaceDrop(old);
+		}
+
+		IOLockLock(fRetireLock);
+		seenGen = targetGen;
+		fRetireDoneGen = targetGen;
+		IOLockWakeup(fRetireLock, &fRetireDoneGen, false);
+		IOLockUnlock(fRetireLock);
+	}
+}
+
+void
+IOMobileFramebuffer::drainScanRetire(void)
+{
+	if (!fRetireStarted || fRetireLock == NULL) {
+		return;
+	}
+	IOLockLock(fRetireLock);
+	if (fRetireDoneGen != fRetireGen) {
+		uint64_t waitBegan = mach_absolute_time();
+		while (fRetireDoneGen != fRetireGen) {
+			IOLockSleep(fRetireLock, &fRetireDoneGen, THREAD_UNINT);
+		}
+		fScanZcPipeWait += mach_absolute_time() - waitBegan;
+	}
+	IOLockUnlock(fRetireLock);
+}
+
+void
 IOMobileFramebuffer::releaseScanLiveSurface(void)
 {
+	drainScanRetire();
+	__asm__ volatile ("dsb sy" ::: "memory");
 	if (fScanLiveSurface != NULL) {
 		MiniIOSurface * prev = fScanLiveSurface;
 
@@ -1358,40 +1486,60 @@ IOMobileFramebuffer::scanout(MiniIOSurface * s, const int32_t * src, const int32
 	}
 	/* Opt-in SM8750 DPU zero-copy path (dadascan_zc=1): GPU drew directly into splash_region slot. */
 	if (s->splashSlot >= 0) {
+		struct fb_zc_pipe_plan plan = fb_zc_pipe_decide(gScanZcPipe, fRetireStarted,
+		    fScanLiveSurface != NULL && fScanLiveSurface != s);
+
+		if (plan.drain_prior) {
+			drainScanRetire();
+		}
+		uint64_t flipBegan = mach_absolute_time();
 		if (!hakios_dada_scanout_present_slot(s->splashSlot, s->info.bytesPerRow, s->info.width, s->info.height)) {
 			return hakios_dada_scanout_pending() ? -1 : 0;
 		}
-		fScanCopying += mach_absolute_time() - began;
+		fScanCopying += mach_absolute_time() - flipBegan;
+		MiniIOSurface * prev = NULL;
 		if (fScanLiveSurface != s) {
-			MiniIOSurface * prev = fScanLiveSurface;
 			MiniIOSurface * held = MiniIOSurfaceCopy(s->sid);
 
 			if (held != NULL) {
 				MiniIOSurfaceSetKernelUse(held, 1);
 			}
+			prev = fScanLiveSurface;
 			fScanLiveSurface = held;
-			if (prev != NULL) {
-				/* Wait for DPU TE to latch the new slot before letting backboardd reuse the old splash slot. */
-				uint64_t latchBegan = mach_absolute_time();
-				(void) hakios_dada_scanout_wait_latch(12000);
-				fScanZcLatchWait += mach_absolute_time() - latchBegan;
-				MiniIOSurfaceSetKernelUse(prev, -1);
-				MiniIOSurfaceDrop(prev);
-			}
+		}
+		if (plan.wake_reaper) {
+			/* Guardrail #3: hand off TE wait_latch + prev-surface release asynchronously to latchReaper. */
+			IOLockLock(fRetireLock);
+			fScanRetiringSurface = prev;
+			fRetireGen++;
+			IOLockWakeup(fRetireLock, &fRetireGen, true);
+			IOLockUnlock(fRetireLock);
+			fScanZcPipeFlips++;
+		} else if (prev != NULL) {
+			/* Legacy synchronous wait_latch path (dadascan_zc_pipe=0 A/B comparison). */
+			uint64_t latchBegan = mach_absolute_time();
+			(void) hakios_dada_scanout_wait_latch(12000);
+			__atomic_fetch_add(&fScanZcLatchWait, mach_absolute_time() - latchBegan, __ATOMIC_RELAXED);
+			MiniIOSurfaceSetKernelUse(prev, -1);
+			MiniIOSurfaceDrop(prev);
 		}
 		fScanZcShown++;
 		if (++fScanShown % 600 == 1) {
-			uint64_t latchNanos = 0;
+			uint64_t latchNanos = 0, pipeWaitNanos = 0;
 			absolutetime_to_nanoseconds(fScanCopying, &nanos);
-			absolutetime_to_nanoseconds(fScanZcLatchWait, &latchNanos);
-			IOLog("MiniIOMobileFramebuffer: %u frames shown from the display's buffers (%u zero-copy), flip %llu us avg, "
-			    "latch %llu us avg, fb_fallback %u (surface %u, %u bytes a row)\n", fScanShown, fScanZcShown,
+			absolutetime_to_nanoseconds(__atomic_load_n(&fScanZcLatchWait, __ATOMIC_RELAXED), &latchNanos);
+			absolutetime_to_nanoseconds(fScanZcPipeWait, &pipeWaitNanos);
+			IOLog("MiniIOMobileFramebuffer: %u frames shown from the display's buffers (%u zero-copy, pipe %u), flip %llu us avg, "
+			    "latch %llu us avg, pipe_wait %llu us avg, fb_fallback %u (surface %u, %u bytes a row)\n",
+			    fScanShown, fScanZcShown, fScanZcPipeFlips,
 			    nanos / fScanShown / NSEC_PER_USEC,
 			    fScanZcShown != 0 ? latchNanos / fScanZcShown / NSEC_PER_USEC : 0ULL,
+			    fScanZcPipeFlips != 0 ? pipeWaitNanos / fScanZcPipeFlips / NSEC_PER_USEC : 0ULL,
 			    fScanZcNonSplashFallbacks, s->sid, s->info.bytesPerRow);
 		}
 		return 1;
 	}
+	drainScanRetire();
 	/*
 	 * Overlap D-cache clean+invalidate of the already-GPU-complete next surface with the DPU VSync
 	 * latch wait whenever a previous flip is still pending: eliminates ~0.4-0.8 ms of post-latch
@@ -1599,13 +1747,29 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	shown = began;
 	IOLockLock(fLock);
 	if (fLastFrame != 0) {
+		uint64_t lastTouch = __atomic_load_n(&redwood_touch_last, __ATOMIC_RELAXED);
+		uint64_t touchWinAbs = 0;
+		bool activeTouch = false;
+
+		if (lastTouch != 0) {
+			nanoseconds_to_absolutetime((uint64_t) ACTIVE_TOUCH_WINDOW_MS * NSEC_PER_MSEC, &touchWinAbs);
+			activeTouch = fb_frame_is_active_touch(began, lastTouch, touchWinAbs);
+		}
 		absolutetime_to_nanoseconds(began - fLastFrame, &nanos);
 		nanos /= NSEC_PER_MSEC;
 		if (nanos >= FRAME_PAUSE) {
 			fFramePauses++;
+			if (activeTouch) {
+				fActiveFramePauses++;
+			}
 		} else {
-			fFrameTimes[nanos < FRAME_TIMES ? nanos : FRAME_TIMES]++;
+			uint32_t bucket = nanos < FRAME_TIMES ? (uint32_t) nanos : FRAME_TIMES;
+			fFrameTimes[bucket]++;
 			fFrameLongest = nanos > fFrameLongest ? (uint32_t) nanos : fFrameLongest;
+			if (activeTouch) {
+				fActiveFrameTimes[bucket]++;
+				fActiveFrameLongest = nanos > fActiveFrameLongest ? (uint32_t) nanos : fActiveFrameLongest;
+			}
 		}
 	}
 	fLastFrame = began;
@@ -1660,6 +1824,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			    swapWord(swap, SWAP_SURFACE(0)), swapWord(swap, SWAP_SURFACE(1)), swapWord(swap, SWAP_SURFACE(2)),
 			    swapWord(swap, SWAP_SURFACE(3)));
 		}
+		drainScanRetire();
 		hakios_dada_scanout_panel();
 		releaseScanLiveSurface();
 	}
@@ -1782,6 +1947,7 @@ MiniIOMobileFramebufferEnd(void)
 	}
 	if (fb != NULL && fb->fScan) {
 		IOLockLock(fb->fLock);
+		fb->drainScanRetire();
 		hakios_dada_scanout_end(fb->fBase, fb->fRowBytes);
 		fb->releaseScanLiveSurface();
 		fb->fScan = false;

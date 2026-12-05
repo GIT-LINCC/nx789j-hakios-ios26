@@ -160,6 +160,16 @@ DEFAULT_SCENE_ORDER = (
     "app_switcher",
 )
 
+# Pre-Cycle-1 unlock & Home-ensure gesture (v20 P1-1):
+# Swipes up twice from bottom edge before recording starts so a freshly booted Lock Screen
+# unlocks cleanly onto SpringBoard Home instead of letting home_paging's left-swipe launch Camera.
+HOME_ENSURE_BATCH: list[str] = [
+    "swipe", "0.50", "0.98", "0.50", "0.22", "220",
+    "wait", "0.9",
+    "swipe", "0.50", "0.98", "0.50", "0.22", "220",
+    "wait", "0.6",
+]
+
 # ---------------------------------------------------------------------------
 # Log Parsing & Exact +-200 ms / Sliding-Window Forensic Attribution Engine
 # ---------------------------------------------------------------------------
@@ -176,7 +186,18 @@ RE_FB_HIST = re.compile(
     r"(\d+)\s+under 35,\s*(\d+)\s+longer\s+\(the longest\s+(\d+)\s+ms\);\s*"
     r"half under\s+(\d+)\s+ms,\s*95 in 100 under\s+(\d+)\s+ms;\s*(\d+)\s+p(?:auses?)?"
 )
+RE_FB_ACTIVE_HIST = re.compile(
+    r"MiniIOMobileFramebuffer:\s*active-touch frame intervals:\s*"
+    r"(\d+)\s+times under 10 ms,\s*(\d+)\s+under 18,\s*(\d+)\s+under 26,\s*"
+    r"(\d+)\s+under 35,\s*(\d+)\s+longer\s+\(the longest\s+(\d+)\s+ms\);\s*"
+    r"half under\s+(\d+)\s+ms,\s*95 in 100 under\s+(\d+)\s+ms;\s*(\d+)\s+p(?:auses?)?"
+)
 RE_FB_COPY = re.compile(r"MiniIOMobileFramebuffer:\s*(\d+)\s+frames shown from the display's buffers,\s*(\d+)\s+us a copy")
+RE_FB_ZC = re.compile(
+    r"MiniIOMobileFramebuffer:\s*(\d+)\s+frames shown from the display's buffers\s+"
+    r"\((\d+)\s+zero-copy(?:,\s*pipe\s+(\d+))?\),\s*flip\s+(\d+)\s+us avg,\s*"
+    r"latch\s+(\d+)\s+us avg,\s*(?:pipe_wait\s+(\d+)\s+us avg,\s*)?fb_fallback\s+(\d+)"
+)
 RE_DCPU = re.compile(
     r"dcpu:\s*governor:\s*cpu\s+(\d+)\s+kHz\s+\(level\s+(\d+)/(\d+),\s*busiest\s+(\d+)%\)\s+"
     r"prime\s+(\d+)\s+kHz\s+\(level\s+(\d+)/(\d+),\s*busiest\s+(\d+)%\);\s*"
@@ -355,7 +376,9 @@ def analyze_com6_log(log_path: Path, window_ms: float = 200.0, fallback_lines: i
         parsed.append((idx, ts, body))
 
     windows: list[FrameWindow] = []
+    active_windows: list[tuple[int, int, int, int, int, int, int, int, int]] = []
     copy_us_samples: list[tuple[int, int]] = []
+    zc_samples: list[dict[str, int]] = []
     cur_scene = "untagged"
     last_scene = "untagged"
     last_scene_end_ts: float | None = None
@@ -378,6 +401,23 @@ def analyze_com6_log(log_path: Path, window_ms: float = 200.0, fallback_lines: i
         mc = RE_FB_COPY.search(body)
         if mc:
             copy_us_samples.append((int(mc.group(1)), int(mc.group(2))))
+
+        mzc = RE_FB_ZC.search(body)
+        if mzc:
+            zc_samples.append({
+                "shown": int(mzc.group(1)),
+                "zc_shown": int(mzc.group(2)),
+                "pipe_flips": int(mzc.group(3)) if mzc.group(3) is not None else 0,
+                "flip_us": int(mzc.group(4)),
+                "latch_us": int(mzc.group(5)),
+                "pipe_wait_us": int(mzc.group(6)) if mzc.group(6) is not None else 0,
+                "fb_fallback": int(mzc.group(7)),
+            })
+
+        mah = RE_FB_ACTIVE_HIST.search(body)
+        if mah:
+            active_windows.append(tuple(map(int, mah.groups())))
+            continue
 
         ms_sum = RE_FB_SUMMARY.search(body)
         if ms_sum:
@@ -559,6 +599,24 @@ def analyze_com6_log(log_path: Path, window_ms: float = 200.0, fallback_lines: i
                 delta_den += (n2 - n1)
     fb_copy_us_delta_avg = (delta_num // delta_den) if delta_den > 0 else 0
 
+    # Active-touch companion histogram rollup (separates active scrolling from 30 Hz idle Clock animation)
+    act_u10 = sum(x[0] for x in active_windows)
+    act_u18 = sum(x[1] for x in active_windows)
+    act_u26 = sum(x[2] for x in active_windows)
+    act_u35 = sum(x[3] for x in active_windows)
+    act_o35 = sum(x[4] for x in active_windows)
+    act_tot = act_u10 + act_u18 + act_u26 + act_u35 + act_o35
+    act_gt18 = act_u26 + act_u35 + act_o35
+    act_gt26 = act_u35 + act_o35
+    act_gt35 = act_o35
+    act_max_ms = max((x[5] for x in active_windows), default=0)
+    act_p50_med = sorted(x[6] for x in active_windows)[len(active_windows) // 2] if active_windows else 0
+    act_p95_med = sorted(x[7] for x in active_windows)[len(active_windows) // 2] if active_windows else 0
+    act_pauses = sum(x[8] for x in active_windows)
+
+    # Zero-copy DPU scanout summary (latest cumulative sample in session)
+    zc_last = zc_samples[-1] if zc_samples else {}
+
     return {
         "log_path": str(log_path),
         "total_lines": len(parsed),
@@ -566,6 +624,7 @@ def analyze_com6_log(log_path: Path, window_ms: float = 200.0, fallback_lines: i
         "has_monotonic_timestamps": has_timestamps,
         "attribution_window_ms": window_ms if has_timestamps else None,
         "frame_windows": len(windows),
+        "active_touch_windows": len(active_windows),
         "summary": {
             "total_frames": tot_hist,
             "under_10ms": tot_u10,
@@ -586,12 +645,26 @@ def analyze_com6_log(log_path: Path, window_ms: float = 200.0, fallback_lines: i
             "p95_ms_bucket_ub": p95_agg,
             "p99_ms_bucket_ub": p99_agg,
             "max_frame_ms": max_frame_ms,
+            "active_touch_frames": act_tot,
+            "active_touch_drop_gt18_per_1k": round(act_gt18 * 1000.0 / max(act_tot, 1), 2) if act_tot else 0.0,
+            "active_touch_drop_gt26_per_1k": round(act_gt26 * 1000.0 / max(act_tot, 1), 2) if act_tot else 0.0,
+            "active_touch_drop_gt35_per_1k": round(act_gt35 * 1000.0 / max(act_tot, 1), 2) if act_tot else 0.0,
+            "active_touch_p50_ms": act_p50_med,
+            "active_touch_p95_ms": act_p95_med,
+            "active_touch_max_ms": act_max_ms,
+            "active_touch_pauses": act_pauses,
             "fb_driver_us_avg": fb_driver_us_avg,
             "fb_driver_us_min": fb_driver_us_min,
             "fb_driver_us_max": fb_driver_us_max,
             "fb_gpu_wait_us_avg": fb_gpu_wait_us_avg,
             "fb_copy_us_delta_avg": fb_copy_us_delta_avg,
             "fb_copy_us_avg": fb_copy_us_avg,
+            "fb_zc_frames": zc_last.get("zc_shown", 0),
+            "fb_zc_pipe_flips": zc_last.get("pipe_flips", 0),
+            "fb_zc_flip_us_avg": zc_last.get("flip_us", 0),
+            "fb_zc_latch_us_avg": zc_last.get("latch_us", 0),
+            "fb_zc_pipe_wait_us_avg": zc_last.get("pipe_wait_us", 0),
+            "fb_zc_fallback": zc_last.get("fb_fallback", 0),
         },
         "cause_attribution_counts": dict(cause_totals.most_common()),
         "noise_counters": noise_counts,
@@ -642,6 +715,28 @@ def render_markdown_report(report: dict[str, Any], baseline: dict[str, Any] | No
         ("Framebuffer 累计拷贝均值 (boot-lifetime)", "fb_copy_us_avg", " us"),
     ):
         lines.append(row(lbl, k, u))
+
+    if s.get("active_touch_frames", 0) > 0 or (baseline and baseline["summary"].get("active_touch_frames", 0) > 0):
+        for lbl, k, u in (
+            ("活跃触控帧数 (<=1.2s 内)", "active_touch_frames", ""),
+            ("活跃触控 >18 ms 掉帧率", "active_touch_drop_gt18_per_1k", " /1k"),
+            ("活跃触控 >26 ms 掉帧率", "active_touch_drop_gt26_per_1k", " /1k"),
+            ("活跃触控 >35 ms 卡顿率", "active_touch_drop_gt35_per_1k", " /1k"),
+            ("活跃触控 P50 / P95", "active_touch_p50_ms", " ms"),
+            ("活跃触控最大单帧间隔", "active_touch_max_ms", " ms"),
+        ):
+            lines.append(row(lbl, k, u))
+
+    if s.get("fb_zc_frames", 0) > 0 or (baseline and baseline["summary"].get("fb_zc_frames", 0) > 0):
+        for lbl, k, u in (
+            ("零拷贝帧数 / 流水线翻转数", "fb_zc_frames", ""),
+            ("零拷贝异步流水线翻转数 (pipe)", "fb_zc_pipe_flips", ""),
+            ("零拷贝 DPU 翻转均值 (flip_us)", "fb_zc_flip_us_avg", " us"),
+            ("零拷贝异步 TE 锁存均值 (latch_us)", "fb_zc_latch_us_avg", " us"),
+            ("零拷贝主线程等待均值 (pipe_wait_us)", "fb_zc_pipe_wait_us_avg", " us"),
+            ("零拷贝非 splash 回退次数 (fb_fallback)", "fb_zc_fallback", ""),
+        ):
+            lines.append(row(lbl, k, u))
 
     lines += ["", "## 2. 剧烈掉帧事件归因排名（±200 ms / 上下文窗）", ""]
     if report["cause_attribution_counts"]:
@@ -917,6 +1012,18 @@ def run_live_session(args: argparse.Namespace) -> int:
                 before_snap["applied_sysctls"] = applied_sysctls
             snapshots.append(before_snap)
 
+            # v20 P1-1: Ensure Lock Screen is dismissed onto Home BEFORE recording & Cycle 1
+            # so Cycle 1 home_paging left-swipe never accidentally launches Camera[378].
+            if not getattr(args, "no_unlock_guard", False):
+                rc_u, out_u = _hot_run_rwtouch(client, HOME_ENSURE_BATCH)
+                snapshots.append({
+                    "phase": "pre_unlock_home_ensure",
+                    "rc": rc_u,
+                    "out": out_u[:120],
+                })
+                if rc_u != 0:
+                    print(f"[WARN] pre-Cycle-1 unlock guard returned rc={rc_u}: {out_u[:80]}", file=sys.stderr)
+
             # Pre-drain COM6 immediately before Scene 1 so 0 stale lines & 0 pre-scene idle FB windows leak into untagged
             drained = rec.start(pre_drain_s=args.pre_drain_s, pre_drain_path=out_dir / "com6_pre_drain.log")
             rec_started = True
@@ -996,8 +1103,10 @@ def run_dry_run_self_test() -> int:
 
     synth_after = "\n".join([
         "[+10.000s] === SIM_TOUCH_SCENE START name=settings_fling cycle=1 ===",
-        "[+15.150s] MiniIOMobileFramebuffer: 580 frames in 5001 ms (116 a second), 950 us each in the driver, after 0 us waiting for the GPU and, 0 of them, 0 us for the next refresh",
+        "[+15.145s] MiniIOMobileFramebuffer: 1201 frames shown from the display's buffers (1201 zero-copy, pipe 1201), flip 26 us avg, latch 4100 us avg, pipe_wait 12 us avg, fb_fallback 0 (surface 1, 4608 bytes a row)",
+        "[+15.150s] MiniIOMobileFramebuffer: 580 frames in 5001 ms (116 a second), 42 us each in the driver, after 0 us waiting for the GPU and, 0 of them, 0 us for the next refresh",
         "[+15.160s] MiniIOMobileFramebuffer: from one frame to the next: 565 times under 10 ms, 13 under 18, 2 under 26, 0 under 35, 0 longer (the longest 19 ms); half under 8 ms, 95 in 100 under 10 ms; 0 pauses",
+        "[+15.161s] MiniIOMobileFramebuffer: active-touch frame intervals: 510 times under 10 ms, 9 under 18, 1 under 26, 0 under 35, 0 longer (the longest 19 ms); half under 8 ms, 95 in 100 under 10 ms; 0 pauses",
         "[+15.300s] === SIM_TOUCH_SCENE END name=settings_fling cycle=1 ===",
     ]) + "\n"
 
@@ -1024,9 +1133,16 @@ def run_dry_run_self_test() -> int:
         # Ensure 4.1s-earlier rmtfs write was NOT falsely attributed within +-200ms!
         assert "RMTFS_4M_WRITE" not in causes
         assert ra["summary"]["drops_gt35ms"] == 0 and ra["summary"]["pauses"] == 0
-        assert ra["summary"]["fb_driver_us_avg"] == 950
+        assert ra["summary"]["fb_driver_us_avg"] == 42
+        assert ra["summary"]["active_touch_frames"] == 520
+        assert ra["summary"]["active_touch_drop_gt18_per_1k"] == 1.92
+        assert ra["summary"]["fb_zc_frames"] == 1201 and ra["summary"]["fb_zc_pipe_flips"] == 1201
+        assert ra["summary"]["fb_zc_flip_us_avg"] == 26 and ra["summary"]["fb_zc_latch_us_avg"] == 4100
+        assert ra["summary"]["fb_zc_pipe_wait_us_avg"] == 12 and ra["summary"]["fb_zc_fallback"] == 0
+        assert len(HOME_ENSURE_BATCH) >= 10 and HOME_ENSURE_BATCH[0] == "swipe"
         md = render_markdown_report(ra, baseline=rb)
         assert "-5" in md and "settings_fling" in md and "driver_us" in md and "delta copy_us" in md
+        assert "活跃触控" in md and "pipe_wait_us" in md
 
     # 3. Verify _hot_sysctl_write / _hot_sysctl wire protocol with a 100% offline mock HotClient
     sys.path.insert(0, str(SCRIPT_DIR))
@@ -1082,6 +1198,7 @@ def main() -> int:
     ap.add_argument("--cycles", type=int, default=2, help="Number of full daily scene cycles (default 2, ~3 min)")
     ap.add_argument("--scenes", type=str, default=",".join(DEFAULT_SCENE_ORDER), help="Comma-separated scenes")
     ap.add_argument("--pre-drain-s", type=float, default=1.5, help="Seconds to drain stale COM6 backlog before Scene 1 (default 1.5)")
+    ap.add_argument("--no-unlock-guard", action="store_true", help="Skip pre-Cycle-1 swipe-up unlock/Home-ensure guard")
     ap.add_argument("--post-scene-wait", type=float, default=2.0, help="Post-scene flush wait in seconds (default 2.0)")
     ap.add_argument("--profile", type=int, choices=(0, 1, 2), default=None, help="Optional hw.nx789j_cpu_profile")
     ap.add_argument("--fan-auto", type=int, choices=(0, 1, 2), default=None, help="Optional hw.nx789j_fan_auto (0=off, 1=quiet, 2=perf)")

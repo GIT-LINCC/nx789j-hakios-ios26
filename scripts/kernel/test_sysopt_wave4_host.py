@@ -226,7 +226,7 @@ static void test_w4_2_usb_putc_line_batch(void) {{
 }}
 
 static void test_w4_3_wifi_touch_scan_and_chatter(void) {{
-    assert(wlan_bright_touch_scan_coalesce_ms(true, 4500u) == 15000u);
+    assert(wlan_bright_touch_scan_coalesce_ms(true, 4500u) == 45000u);
     assert(wlan_bright_touch_scan_coalesce_ms(false, 4500u) == 4500u);
     assert(wlan_bright_touch_scan_coalesce_ms(true, 60000u) == 60000u);
 

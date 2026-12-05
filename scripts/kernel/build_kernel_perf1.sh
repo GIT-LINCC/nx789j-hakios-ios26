@@ -948,6 +948,15 @@ groups = {
         "_hakios_dada_audio_set_voice_mode",
         "_sysctl__hw_nx789j_voice_mode",
     ],
+    "v20_sysopt_upgrades": [
+        "_hakios_splash_nc_lo",
+        "_hakios_splash_nc_hi",
+        "_hakios_dada_scanout_claim_slot",
+        "_hakios_dada_scanout_present_slot",
+        "_hakios_dada_scanout_wait_latch",
+        "__ZN19IOMobileFramebuffer11latchReaperEv",
+        "__ZN19IOMobileFramebuffer15drainScanRetireEv",
+    ],
     "core_baseline": [
         "_redwood_ufs_init",
         "_ufshc_write",
@@ -988,6 +997,8 @@ if [ "$SKIP_TESTS" -eq 0 ]; then
     scripts/kernel/test_sysopt_wave4_host.py \
     scripts/kernel/test_sysopt_wave5_host.py \
     scripts/kernel/test_sysopt_wave6_host.py \
+    scripts/kernel/test_sysopt_wave7_host.py \
+    scripts/kernel/test_p1_t124_host.py \
     scripts/kernel/test_gpu_g9_host.py \
     scripts/kernel/test_gpu_opt_g1_host.py \
     scripts/kernel/test_gpu_boost_t130_host.py \
