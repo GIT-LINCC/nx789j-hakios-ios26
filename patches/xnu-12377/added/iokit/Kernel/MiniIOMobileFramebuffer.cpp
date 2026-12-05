@@ -369,8 +369,8 @@ public:
 	 * buffer of the display controller's, which then shows it -- no scaling here, and the panel's memory untouched.
 	 */
 	bool            fScan;
-	uint32_t        fScanShown, fScanCopied, fScanZcShown;
-	uint64_t        fScanCopying;
+	uint32_t        fScanShown, fScanCopied, fScanZcShown, fScanZcNonSplashFallbacks;
+	uint64_t        fScanCopying, fScanZcLatchWait;
 	MiniIOSurface * fScanLiveSurface;       /* splash-backed zero-copy surface currently scanned out by DPU */
 	void releaseScanLiveSurface(void);
 	int scanout(MiniIOSurface * s, const int32_t * src, const int32_t * dst);
@@ -1372,17 +1372,23 @@ IOMobileFramebuffer::scanout(MiniIOSurface * s, const int32_t * src, const int32
 			fScanLiveSurface = held;
 			if (prev != NULL) {
 				/* Wait for DPU TE to latch the new slot before letting backboardd reuse the old splash slot. */
+				uint64_t latchBegan = mach_absolute_time();
 				(void) hakios_dada_scanout_wait_latch(12000);
+				fScanZcLatchWait += mach_absolute_time() - latchBegan;
 				MiniIOSurfaceSetKernelUse(prev, -1);
 				MiniIOSurfaceDrop(prev);
 			}
 		}
 		fScanZcShown++;
 		if (++fScanShown % 600 == 1) {
+			uint64_t latchNanos = 0;
 			absolutetime_to_nanoseconds(fScanCopying, &nanos);
-			IOLog("MiniIOMobileFramebuffer: %u frames shown from the display's buffers (%u zero-copy), %llu us avg "
-			    "(surface %u, %u bytes a row)\n", fScanShown, fScanZcShown, nanos / fScanShown / NSEC_PER_USEC,
-			    s->sid, s->info.bytesPerRow);
+			absolutetime_to_nanoseconds(fScanZcLatchWait, &latchNanos);
+			IOLog("MiniIOMobileFramebuffer: %u frames shown from the display's buffers (%u zero-copy), flip %llu us avg, "
+			    "latch %llu us avg, fb_fallback %u (surface %u, %u bytes a row)\n", fScanShown, fScanZcShown,
+			    nanos / fScanShown / NSEC_PER_USEC,
+			    fScanZcShown != 0 ? latchNanos / fScanZcShown / NSEC_PER_USEC : 0ULL,
+			    fScanZcNonSplashFallbacks, s->sid, s->info.bytesPerRow);
 		}
 		return 1;
 	}
@@ -1418,6 +1424,9 @@ IOMobileFramebuffer::scanout(MiniIOSurface * s, const int32_t * src, const int32
 	}
 	buffer = hakios_dada_scanout_buffer(bytes);
 	if (buffer == NULL) {
+		if (!hakios_dada_scanout_pending() && fScanZcShown > 0) {
+			fScanZcNonSplashFallbacks++;
+		}
 		return hakios_dada_scanout_pending() ? -1 : 0;
 	}
 	/*

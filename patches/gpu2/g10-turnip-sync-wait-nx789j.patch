@@ -1,0 +1,172 @@
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+index 59942c7..eb9b25a 100644
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -927,19 +927,59 @@ vk_darwin_sync_wait_many(struct vk_device *_device, uint32_t wait_count,
+    if (wait_flags & VK_SYNC_WAIT_PENDING)
+       return VK_SUCCESS;
+ 
++   if (wait_count == 0)
++      return VK_SUCCESS;
++   if (wait_count == 1) {
++      struct vk_darwin_sync *s0 = container_of(waits[0].sync, struct vk_darwin_sync, vk);
++      return darwin_sync_wait(device, s0, abs_timeout_ns);
++   }
+    if (wait_flags & VK_SYNC_WAIT_ANY) {
+-      /* Poll every sync in turn until one is done or the deadline passes. */
++      /* G10-T1b: Poll auxiliary syncs once (no duplicate dw_wait_fence call), then
++       * block on waits[0] via kernel delay_for_interval (leeway=0) for bounded slices
++       * of 1.05 -> 2.05 -> 4.05 ms instead of userland usleep() timer coalescing. */
++      struct vk_darwin_sync *s0 = container_of(waits[0].sync, struct vk_darwin_sync, vk);
++      uint32_t attempt = 0u;
+       for (;;) {
+-         for (uint32_t i = 0; i < wait_count; i++) {
++         for (uint32_t i = 1; i < wait_count; i++) {
+             struct vk_darwin_sync *s = container_of(waits[i].sync, struct vk_darwin_sync, vk);
+-            if (darwin_sync_wait(device, s, 0) == VK_SUCCESS ||
+-                (s->state == DARWIN_SYNC_FENCE &&
+-                 dw_wait_fence_locked_free(device, s->fence, 0) == VK_SUCCESS))
+-               return VK_SUCCESS;
++            VkResult res = darwin_sync_wait(device, s, 0);
++            if (res != VK_TIMEOUT)
++               return res;
+          }
+-         if (abs_timeout_ns != UINT64_MAX && os_time_get_nano() >= abs_timeout_ns)
++         uint64_t now = (uint64_t)os_time_get_nano();
++         if (abs_timeout_ns == 0 || (abs_timeout_ns != UINT64_MAX && now >= abs_timeout_ns))
++            return darwin_sync_wait(device, s0, 0);
++         uint64_t slice_us = attempt < 4u ? 1050u : (attempt < 16u ? 2050u : 4050u);
++         if (attempt < 32u)
++            attempt++;
++         uint64_t slice_ns = slice_us * 1000ull;
++         uint64_t slice_deadline = (abs_timeout_ns != UINT64_MAX && abs_timeout_ns - now <= slice_ns)
++                                      ? abs_timeout_ns
++                                      : (now + slice_ns);
++         VkResult res = darwin_sync_wait(device, s0, slice_deadline);
++         if (res != VK_TIMEOUT)
++            return res;
++         uint64_t after = (uint64_t)os_time_get_nano();
++         if (abs_timeout_ns != UINT64_MAX && after >= abs_timeout_ns) {
++            for (uint32_t i = 1; i < wait_count; i++) {
++               struct vk_darwin_sync *s = container_of(waits[i].sync, struct vk_darwin_sync, vk);
++               VkResult r2 = darwin_sync_wait(device, s, 0);
++               if (r2 != VK_TIMEOUT)
++                  return r2;
++            }
+             return VK_TIMEOUT;
+-         usleep(200);
++         }
++         if (after <= now || (after - now) < 25000ull) {
++            uint64_t guard_us = 100u;
++            if (abs_timeout_ns != UINT64_MAX) {
++               uint64_t rem_us = (abs_timeout_ns - after) / 1000ull;
++               if (rem_us == 0u)
++                  return VK_TIMEOUT;
++               if (guard_us > rem_us)
++                  guard_us = rem_us;
++            }
++            usleep((useconds_t)guard_us);
++         }
+       }
+    }
+ 
+diff --git a/src/vulkan/runtime/vk_sync.c b/src/vulkan/runtime/vk_sync.c
+index e5eb134..87c2b4b 100644
+--- a/src/vulkan/runtime/vk_sync.c
++++ b/src/vulkan/runtime/vk_sync.c
+@@ -391,6 +391,24 @@ can_wait_many(struct vk_device *device,
+    return true;
+ }
+ 
++/* G10-T1a: Bounded blocking-slice duration (us) for WAIT_ANY multi-sync fallback
++ * (e.g. metal2vulkan m2v-complete timeline semaphores [done.progress, ..., done.wake]).
++ * Passing a >=1050 us slice directly to waits[0] enters kernel RedwoodGPU
++ * gpuWaitLockFree() (delay_for_interval with leeway=0, zero userland timer coalescing),
++ * eliminating both 76k+/s busy-spin storms and gpu8's +0.5..1.5 ms usleep() coalescing
++ * overshoot while re-checking waits[1..n-1] every 1.05..4.05 ms and remaining 100%
++ * backward-compatible with millisecond-truncating kernels.
++ */
++static inline uint64_t
++vk_sync_wait_any_slice_us(uint32_t attempt)
++{
++   if (attempt < 4u)
++      return 1050u;
++   if (attempt < 16u)
++      return 2050u;
++   return 4050u;
++}
++
+ static VkResult
+ __vk_sync_wait_many(struct vk_device *device,
+                     uint32_t wait_count,
+@@ -410,21 +428,62 @@ __vk_sync_wait_many(struct vk_device *device,
+       return waits[0].sync->type->wait_many(device, wait_count, waits,
+                                             wait_flags, abs_timeout_ns);
+    } else if (wait_flags & VK_SYNC_WAIT_ANY) {
+-      /* If we have multiple syncs and they don't support wait_any or they're
+-       * not all the same type, there's nothing better we can do than spin.
++      /* G10-T1a: Multiple syncs without native wait_any (e.g. software timeline
++       * semaphores): poll auxiliary syncs non-blocking, then sleep inside
++       * waits[0]'s native wait (kernel delay_for_interval, leeway=0) for a
++       * bounded slice instead of userland usleep() timer-coalescing slack.
+        */
+-      do {
+-         for (uint32_t i = 0; i < wait_count; i++) {
++      const enum vk_sync_wait_flags single_flags = wait_flags & ~VK_SYNC_WAIT_ANY;
++      uint32_t attempt = 0u;
++      for (;;) {
++         for (uint32_t i = 1; i < wait_count; i++) {
+             VkResult result = __vk_sync_wait(device, waits[i].sync,
+                                              waits[i].wait_value,
+-                                             wait_flags & ~VK_SYNC_WAIT_ANY,
++                                             single_flags,
+                                              0 /* abs_timeout_ns */);
+             if (result != VK_TIMEOUT)
+                return result;
+          }
+-      } while (os_time_get_nano() < abs_timeout_ns);
+-
+-      return VK_TIMEOUT;
++         uint64_t now = (uint64_t)os_time_get_nano();
++         if (abs_timeout_ns == 0 || now >= abs_timeout_ns) {
++            return __vk_sync_wait(device, waits[0].sync,
++                                  waits[0].wait_value,
++                                  single_flags,
++                                  0 /* abs_timeout_ns */);
++         }
++         uint64_t slice_ns = vk_sync_wait_any_slice_us(attempt) * 1000ull;
++         if (attempt < 32u)
++            attempt++;
++         uint64_t slice_deadline = (abs_timeout_ns - now <= slice_ns)
++                                      ? abs_timeout_ns
++                                      : (now + slice_ns);
++         VkResult result = __vk_sync_wait(device, waits[0].sync,
++                                          waits[0].wait_value,
++                                          single_flags,
++                                          slice_deadline);
++         if (result != VK_TIMEOUT)
++            return result;
++         uint64_t after = (uint64_t)os_time_get_nano();
++         if (after >= abs_timeout_ns) {
++            for (uint32_t i = 1; i < wait_count; i++) {
++               VkResult r2 = __vk_sync_wait(device, waits[i].sync,
++                                            waits[i].wait_value,
++                                            single_flags,
++                                            0 /* abs_timeout_ns */);
++               if (r2 != VK_TIMEOUT)
++                  return r2;
++            }
++            return VK_TIMEOUT;
++         }
++         /* Anti-spin guard if waits[0]'s backend ignored slice_deadline. */
++         if (after <= now || (after - now) < 25000ull) {
++            uint64_t rem_us = (abs_timeout_ns - after) / 1000ull;
++            if (rem_us == 0u)
++               return VK_TIMEOUT;
++            uint64_t guard_us = rem_us < 100u ? rem_us : 100u;
++            os_time_sleep((int64_t)guard_us);
++         }
++      }
+    } else {
+       for (uint32_t i = 0; i < wait_count; i++) {
+          VkResult result = __vk_sync_wait(device, waits[i].sync,

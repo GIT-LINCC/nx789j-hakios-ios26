@@ -534,6 +534,44 @@ describeComponents(struct minisurf_plane * plane, uint32_t format)
 }
 
 /*
+ * Zero splash-backed Normal-NC (or uncached MMIO-like) memory without invoking bzero()'s
+ * ARM64 DC ZVA instruction (which faults with an unaligned data abort if the mapping ever
+ * falls back to Device-GRE, and keeps zero FP/NEON register usage inside the kernel).
+ */
+static void
+surfaceZeroAligned64(void * dst, size_t len)
+{
+	uint8_t * p = (uint8_t *) dst;
+
+	while (len > 0 && (((uintptr_t) p) & 7u) != 0) {
+		*(volatile uint8_t *) p = 0;
+		p++;
+		len--;
+	}
+	volatile uint64_t * q = (volatile uint64_t *) p;
+	size_t words = len >> 3;
+	while (words >= 4) {
+		q[0] = 0;
+		q[1] = 0;
+		q[2] = 0;
+		q[3] = 0;
+		q += 4;
+		words -= 4;
+	}
+	while (words > 0) {
+		*q++ = 0;
+		words--;
+	}
+	p = (uint8_t *) q;
+	len &= 7u;
+	while (len > 0) {
+		*(volatile uint8_t *) p = 0;
+		p++;
+		len--;
+	}
+}
+
+/*
  * Make a surface from the properties a client gave to IOSurfaceCreate().
  * Returned with one holder, and entered in the table.
  */
@@ -818,7 +856,7 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		s->splashBytes = splashCap;
 		s->splashSlot = splashSlot;
 		s->kpixels = splashKva;
-		bzero(splashKva, alloc);
+		surfaceZeroAligned64(splashKva, alloc);
 		__asm__ volatile ("dsb sy" ::: "memory");
 	} else {
 		s->kpixels = s->kbase + PAGE_SIZE;

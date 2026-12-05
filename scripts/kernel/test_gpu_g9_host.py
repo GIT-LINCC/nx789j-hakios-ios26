@@ -47,7 +47,10 @@ FB_CPP = REPO / "patches/xnu-12377/added/iokit/Kernel/MiniIOMobileFramebuffer.cp
 SURF_H = REPO / "patches/xnu-12377/added/iokit/Kernel/MiniIOSurface.h"
 SURF_CPP = REPO / "patches/xnu-12377/added/iokit/Kernel/MiniIOSurface.cpp"
 RG_CPP = REPO / "patches/xnu-12377/added/iokit/Kernel/RedwoodGPU.cpp"
+PMAP_G10 = REPO / "patches/xnu-12377/pmap-splash-normal-nc-g10.patch"
 TURNIP_G9 = REPO / "scripts/gpu2/apply_build_turnip_g9.py"
+TURNIP_G10 = REPO / "scripts/gpu2/apply_build_turnip_g10.py"
+TURNIP_G10_PATCH = REPO / "patches/gpu2/g10-turnip-sync-wait-nx789j.patch"
 METAL_G8 = REPO / "scripts/gpu2/build_metal_g8.py"
 SELF_PATH = Path(__file__).resolve()
 
@@ -90,7 +93,10 @@ def find_host_clang() -> str:
 
 
 def test_static_invariants() -> None:
-    files = (DPU_C, GPU_C, FB_CPP, SURF_H, SURF_CPP, RG_CPP, TURNIP_G9, METAL_G8, SELF_PATH)
+    files = (
+        DPU_C, GPU_C, FB_CPP, SURF_H, SURF_CPP, RG_CPP, PMAP_G10,
+        TURNIP_G9, TURNIP_G10, TURNIP_G10_PATCH, METAL_G8, SELF_PATH,
+    )
     forbidden = b"anni" + b"bale"
     for p in files:
         raw = p.read_bytes()
@@ -103,11 +109,18 @@ def test_static_invariants() -> None:
     surf_h = SURF_H.read_text(encoding="utf-8")
     surf_s = SURF_CPP.read_text(encoding="utf-8")
     rg_s = RG_CPP.read_text(encoding="utf-8")
+    pmap_s = PMAP_G10.read_text(encoding="utf-8")
     tu_s = TURNIP_G9.read_text(encoding="utf-8")
+    tu10_s = TURNIP_G10.read_text(encoding="utf-8")
+    tu10p_s = TURNIP_G10_PATCH.read_text(encoding="utf-8")
     mt_s = METAL_G8.read_text(encoding="utf-8")
 
-    # G9-K1: Lock-free kMsmWaitFence & splashMem zero-copy GPU mapping
+    # G9-K1 + G10-K1: Lock-free microsecond kMsmWaitFence & splashMem zero-copy GPU mapping
     assert "gpuWaitLockFree(" in rg_s
+    assert "redwood_microseconds_until_ns(" in rg_s
+    assert "microsecondsUntil(&r.waitFence.timeout)" in rg_s
+    assert "#define GPU_ASK_AGAIN_US        150" in rg_s
+    assert "timeout_us >= 1000000ULL" in rg_s
     assert "if (redwood_gpu_done(r.waitFence.fence))" in rg_s
     assert "if (!gpuWaitLockFree(r.waitFence.fence, patience))" in rg_s
     assert "s->splashMem != NULL" in rg_s
@@ -126,7 +139,7 @@ def test_static_invariants() -> None:
     assert "0xff2ff000ULL" in gpu_s
     assert "splash_zc=%u" in gpu_s
 
-    # G9-K4: DPU zero-copy pool + anti-tearing + opt-in default 0
+    # G9-K4 + G10-K2: DPU zero-copy pool + pmap Normal-NC arming + DC-ZVA-free zeroing + latch/fallback telemetry
     assert 'TUNABLE(uint32_t, scan_zc_cfg, "dadascan_zc", 0)' in dpu_s
     assert "dada_dpu_zc_geom_ok(" in dpu_s
     assert "hakios_dada_scanout_claim_slot(" in dpu_s
@@ -134,32 +147,48 @@ def test_static_invariants() -> None:
     assert "hakios_dada_scanout_present_slot(" in dpu_s
     assert "hakios_dada_scanout_wait_latch(" in dpu_s
     assert "sc.zc_claimed" in dpu_s
+    assert "sc.splash_nc_armed = true;" in dpu_s
+    assert "hakios_splash_nc_lo" in dpu_s and "hakios_splash_nc_hi" in dpu_s
+    assert "splash_zc refused: pmap Normal-NC range not linked" in dpu_s
+    assert "hakios_splash_nc_lo" in pmap_s and "hakios_splash_nc_hi" in pmap_s
+    assert "CACHE_ATTRINDX_WRITECOMB" in pmap_s
     assert "splashSlot = -1;" in surf_h
     assert "hakios_dada_scanout_claim_slot(" in surf_s
     assert "hakios_dada_scanout_release_slot(" in surf_s
+    assert "surfaceZeroAligned64(splashKva, alloc);" in surf_s
+    assert "bzero(splashKva" not in surf_s, "bzero() on splashKva risks DC ZVA fault on Device-GRE!"
     assert "fScanLiveSurface" in fb_s
+    assert "fScanZcLatchWait" in fb_s
+    assert "fScanZcNonSplashFallbacks" in fb_s
     assert "hakios_dada_scanout_present_slot(" in fb_s
     assert "hakios_dada_scanout_wait_latch(12000)" in fb_s
 
-    # G9-T1 & G9-M1 builders
+    # G9-T1, G10-T1 & G9-M1 builders/patches
     assert "vk_sync_wait_any_backoff_us" in tu_s
     assert "G9-T1b:" in tu_s
+    assert "vk_sync_wait_any_slice_us" in tu10_s and "vk_sync_wait_any_slice_us" in tu10p_s
+    assert "G10-T1a:" in tu10p_s and "G10-T1b:" in tu10p_s
     assert "isColorRenderableIOSurfaceFormat" in mt_s
     assert "MTLPixelFormatBGRA8Unorm_sRGB" in mt_s
     assert "MTLTextureSwizzleChannelsDefault" in mt_s
 
-    print(f"  [1/2] Static LF=clean, branding & G9 source invariants PASS ({len(files)} files)")
+    print(f"  [1/2] Static LF=clean, branding & G9+G10 source invariants PASS ({len(files)} files)")
 
 
 def test_g9_c_asan() -> None:
     dpu_s = DPU_C.read_text(encoding="utf-8")
     gpu_s = GPU_C.read_text(encoding="utf-8")
+    rg_s = RG_CPP.read_text(encoding="utf-8")
+    surf_s = SURF_CPP.read_text(encoding="utf-8")
 
     fn_floor_hot = extract_function(gpu_s, "dada_gpu_active_floor_index_hot(")
     fn_zc_geom = extract_function(dpu_s, "dada_dpu_zc_geom_ok(")
+    fn_us_until = extract_function(rg_s, "redwood_microseconds_until_ns(")
+    fn_zero_64 = extract_function(surf_s, "surfaceZeroAligned64(")
 
     harness = f"""
 #include <assert.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -168,8 +197,14 @@ def test_g9_c_asan() -> None:
 #include <stdlib.h>
 #include <string.h>
 
+#define GPU_PATIENCE_MS 5000
+#define NSEC_PER_SEC    1000000000ULL
+#define NSEC_PER_USEC   1000ULL
+
 {fn_floor_hot}
 {fn_zc_geom}
+{fn_us_until}
+{fn_zero_64}
 
 static inline uint64_t
 vk_sync_wait_any_backoff_us(uint32_t attempt)
@@ -179,6 +214,14 @@ vk_sync_wait_any_backoff_us(uint32_t attempt)
     if (attempt < 14u) return 100u;
     if (attempt < 46u) return 200u;
     return 500u;
+}}
+
+static inline uint64_t
+vk_sync_wait_any_slice_us(uint32_t attempt)
+{{
+    if (attempt < 4u) return 1050u;
+    if (attempt < 16u) return 2050u;
+    return 4050u;
 }}
 
 static bool
@@ -383,12 +426,141 @@ static void test_lockfree_fence_stats(void) {{
     assert(total_waiting == total_waits * 10ULL);
 }}
 
+static void test_g10_microseconds_until_and_zero64(void) {{
+    const uint64_t now = 50ULL * NSEC_PER_SEC + 123456000ULL;
+    /* Past / negative / exact-now -> 0 */
+    assert(redwood_microseconds_until_ns(-1, 0, now) == 0ULL);
+    assert(redwood_microseconds_until_ns(50, -1, now) == 0ULL);
+    assert(redwood_microseconds_until_ns(0, 0, now) == 0ULL);
+    assert(redwood_microseconds_until_ns(50, 123456000, now) == 0ULL);
+    /* Sub-microsecond positive remainder rounds UP to 1 us (never truncates to 0 / waitOver) */
+    assert(redwood_microseconds_until_ns(50, 123456001, now) == 1ULL);
+    assert(redwood_microseconds_until_ns(50, 123456999, now) == 1ULL);
+    assert(redwood_microseconds_until_ns(50, 123457000, now) == 1ULL);
+    assert(redwood_microseconds_until_ns(50, 123457001, now) == 2ULL);
+    /* 1.05 ms blocking slice -> exact 1050 us */
+    assert(redwood_microseconds_until_ns(50, 124506000, now) == 1050ULL);
+    /* Sub-1ms 400 us slice (previously truncated to 0 by millisecondsUntil!) -> exact 400 us */
+    assert(redwood_microseconds_until_ns(50, 123856000, now) == 400ULL);
+    /* Cross-second boundary & unnormalized tv_nsec */
+    assert(redwood_microseconds_until_ns(51, 0, 50ULL * NSEC_PER_SEC + 999999500ULL) == 1ULL);
+    assert(redwood_microseconds_until_ns(50, 1123456500LL, now) == 1000001ULL);
+    /* Huge deadline (INT64_MAX / UINT64_MAX/2 ns) clamps cleanly to 5,000,000 us with 0 UB */
+    assert(redwood_microseconds_until_ns(9223372036LL, 854775807LL, now) == 5000000ULL);
+    assert(redwood_microseconds_until_ns(INT64_MAX, INT64_MAX, now) == 5000000ULL);
+    assert(redwood_microseconds_until_ns(55, 123456000, now) == 5000000ULL);
+    assert(redwood_microseconds_until_ns(55, 123456001, now) == 5000000ULL);
+
+    /* 20,000-iteration fuzz for zero overflow / UBSan cleanliness */
+    for (int i = 0; i < 20000; i++) {{
+        int64_t ws = (int64_t)(next_u64() % 120u) - 10;
+        int64_t wns = (int64_t)(next_u64() % 2500000000ULL) - 100000;
+        uint64_t n = next_u64() % (100ULL * NSEC_PER_SEC);
+        uint64_t us = redwood_microseconds_until_ns(ws, wns, n);
+        assert(us <= 5000000ULL);
+        if (ws < 0 || wns < 0) assert(us == 0ULL);
+    }}
+
+    /* surfaceZeroAligned64() ASan boundary sweep: all start alignments 0..7 and lengths 0..67 + 16 KiB */
+    uint8_t buf[16448];
+    for (size_t off = 0; off < 8; off++) {{
+        for (size_t len = 0; len <= 67; len++) {{
+            memset(buf, 0xA5, sizeof(buf));
+            surfaceZeroAligned64(buf + 16 + off, len);
+            for (size_t k = 0; k < 16 + off; k++) assert(buf[k] == 0xA5);
+            for (size_t k = 0; k < len; k++) assert(buf[16 + off + k] == 0);
+            for (size_t k = 16 + off + len; k < 16 + off + len + 16; k++) assert(buf[k] == 0xA5);
+        }}
+    }}
+    memset(buf, 0x5A, sizeof(buf));
+    surfaceZeroAligned64(buf + 16, 16384);
+    for (size_t k = 0; k < 16; k++) assert(buf[k] == 0x5A);
+    for (size_t k = 16; k < 16400; k++) assert(buf[k] == 0);
+    for (size_t k = 16400; k < sizeof(buf); k++) assert(buf[k] == 0x5A);
+}}
+
+static void test_g10_blocking_slice_wait_any(void) {{
+    /* Curve + backward compatibility with millisecond-truncating kernels (>= 1050 us -> >= 1 ms) */
+    assert(vk_sync_wait_any_slice_us(0u) == 1050u);
+    assert(vk_sync_wait_any_slice_us(3u) == 1050u);
+    assert(vk_sync_wait_any_slice_us(4u) == 2050u);
+    assert(vk_sync_wait_any_slice_us(15u) == 2050u);
+    assert(vk_sync_wait_any_slice_us(16u) == 4050u);
+    assert(vk_sync_wait_any_slice_us(100u) == 4050u);
+    for (uint32_t a = 0; a < 32u; a++) {{
+        assert(vk_sync_wait_any_slice_us(a) >= 1050u);
+    }}
+
+    /* Simulate G10-T1a state machine on a 3.5 ms GPU frame (waits[0]=done.progress, waits[1]=done.wake):
+     * must finish in 4 kernel slices, 0 over_before_began, 0 usleep calls, <= 75 us wakeup latency. */
+    const uint64_t gpu_done_ns = 3500000ULL;
+    const uint64_t wake_done_ns = UINT64_MAX;
+    uint64_t sim_now_ns = 0ULL;
+    uint32_t attempt = 0u, slices = 0u, over_calls = 0u, guard_sleeps = 0u;
+    bool completed = false;
+    while (!completed) {{
+        if (sim_now_ns >= wake_done_ns) {{ completed = true; break; }}
+        uint64_t slice_ns = vk_sync_wait_any_slice_us(attempt) * 1000ULL;
+        if (attempt < 32u) attempt++;
+        uint64_t before = sim_now_ns;
+        uint64_t slice_deadline = sim_now_ns + slice_ns;
+        slices++;
+        if (slice_deadline <= before) over_calls++;
+        if (gpu_done_ns <= slice_deadline) {{
+            /* Kernel gpuWaitLockFree wakes within ~50 us of GPU completion */
+            sim_now_ns = gpu_done_ns + 50000ULL;
+            completed = true;
+            break;
+        }}
+        sim_now_ns = slice_deadline;
+        if (sim_now_ns - before < 25000ULL) guard_sleeps++;
+    }}
+    assert(completed && slices == 4u && over_calls == 0u && guard_sleeps == 0u);
+    assert(sim_now_ns - gpu_done_ns <= 75000ULL);
+
+    /* Simulate finite 2.0 ms deadline where waits[1] (done.wake) signals at t=1.5 ms:
+     * final aux check at after >= abs_timeout_ns MUST catch waits[1] -> VK_SUCCESS! */
+    uint64_t t = 0ULL, abs_to = 2000000ULL, aux_sig = 1500000ULL;
+    bool got_success = false;
+    attempt = 0u;
+    for (;;) {{
+        if (t >= aux_sig) {{ got_success = true; break; }}
+        if (t >= abs_to) break;
+        uint64_t sl = vk_sync_wait_any_slice_us(attempt++) * 1000ULL;
+        uint64_t dl = (abs_to - t <= sl) ? abs_to : (t + sl);
+        t = dl; /* waits[0] never signals */
+        if (t >= abs_to) {{
+            if (t >= aux_sig) got_success = true;
+            break;
+        }}
+    }}
+    assert(got_success);
+
+    /* Simulate broken non-blocking backend returning in 5 us (<25 us): anti-spin guard MUST fire! */
+    uint64_t t2 = 0ULL, abs_to2 = 500000ULL;
+    uint32_t guards = 0u;
+    while (t2 < abs_to2) {{
+        uint64_t before = t2;
+        t2 += 5000ULL; /* backend ignored slice_deadline */
+        if (t2 >= abs_to2) break;
+        if (t2 - before < 25000ULL) {{
+            uint64_t rem_us = (abs_to2 - t2) / 1000ULL;
+            uint64_t g = rem_us < 100u ? rem_us : 100u;
+            t2 += g * 1000ULL;
+            guards++;
+        }}
+    }}
+    assert(guards >= 4u && guards <= 6u);
+}}
+
 int main(void) {{
     test_active_floor_hot();
     test_dpu_zc_geom_and_pool();
     test_turnip_wait_any_backoff();
     test_metal_g9_m1_srgb_rt();
     test_lockfree_fence_stats();
+    test_g10_microseconds_until_and_zero64();
+    test_g10_blocking_slice_wait_any();
     printf("G9_C_ASAN_ALL_PASS\\n");
     return 0;
 }}

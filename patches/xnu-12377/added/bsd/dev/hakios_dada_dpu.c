@@ -114,6 +114,8 @@ static struct {
 	uint32_t stride, w, h;          /* ... and the picture in it */
 	uint64_t shows, waits_long, zc_shows;
 	uint32_t zc_claimed;            /* bitmask of BUFFERS slots currently backing live zero-copy IOSurfaces */
+	bool splash_nc_armed;           /* true once pmap.c hakios_splash_nc_lo/hi maps buffer_pa[] as Normal-NC */
+	bool zc_nc_warned;
 	bool pending;                   /* a flip kicked and not yet seen taken (dadascan_async) */
 	uint32_t saved_vsync, saved_ar;
 	bool tear_modified;
@@ -1282,6 +1284,23 @@ hakios_dada_scanout_init(uint64_t fb, uint32_t panel_w, uint32_t panel_h, uint32
 				return -1;
 			}
 		}
+	}
+	/*
+	 * Arm pmap Normal non-cacheable range for splash_region scanout buffers BEFORE ml_io_map_wcomb()
+	 * and userland backboardd createMappingInTask(kIOMapWriteCombineCache): without this, XNU
+	 * wimg_to_pte(VM_WIMG_WCOMB) maps non-DRAM addresses as Device-GRE where DC ZVA / unaligned
+	 * accesses fault (kernel panic in bzero or SIGBUS in backboardd).
+	 */
+	{
+		extern uint64_t hakios_splash_nc_lo __attribute__((weak));
+		extern uint64_t hakios_splash_nc_hi __attribute__((weak));
+		if (&hakios_splash_nc_lo != NULL && &hakios_splash_nc_hi != NULL) {
+			hakios_splash_nc_lo = (uint64_t)sc.buffer_pa[0];
+			hakios_splash_nc_hi = (uint64_t)sc.buffer_pa[BUFFERS - 1] + (uint64_t)sc.buffer_bytes;
+			sc.splash_nc_armed = true;
+		}
+	}
+	for (unsigned i = 0; i < BUFFERS; i++) {
 		sc.buffer[i] = (uint8_t *)ml_io_map_wcomb(sc.buffer_pa[i], sc.buffer_bytes);
 		if (sc.buffer[i] == NULL) {
 			say("buffer %u not mapped\n", i);
@@ -1375,6 +1394,13 @@ hakios_dada_scanout_zc_eligible(uint32_t width, uint32_t height, uint32_t mapped
 	extern bool hakios_dada_gpu_splash_zc_ready(void) __attribute__((weak));
 
 	if (scan_zc_cfg == 0u || !sc.ready) {
+		return false;
+	}
+	if (!sc.splash_nc_armed) {
+		if (!sc.zc_nc_warned) {
+			sc.zc_nc_warned = true;
+			say("splash_zc refused: pmap Normal-NC range not linked (prevents Device-GRE DC ZVA/SIGBUS)\n");
+		}
 		return false;
 	}
 	if (hakios_dada_gpu_splash_zc_ready == NULL || !hakios_dada_gpu_splash_zc_ready()) {

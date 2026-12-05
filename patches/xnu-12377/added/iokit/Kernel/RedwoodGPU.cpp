@@ -234,7 +234,7 @@ struct redwood_worked {
 #define GPU_SUBMIT_BO_TRACK     0x8000u         /* a submission's buffer flag (Turnip's darwin transport): named for the surface's
                                                  * "drawn" mark only, not to be pushed out of the cache here (the plugin does) */
 #define GPU_PATIENCE_MS         5000            /* for a buffer or a submission that somebody waits for without a limit */
-#define GPU_ASK_AGAIN_US        200             /* while waiting for the core: how long between two looks at how far it is */
+#define GPU_ASK_AGAIN_US        150             /* while waiting for the core: steady poll interval (us); tightened from 200->150 us in G10 */
 #define GPU_PUSH_AGAIN_MS       16              /* a surface is pushed out of the cache again for a submission this long after the last (4 ms was 8 MB a submission, 2.4 GB/s on the home screen; 100 ms left a writer that does not say so stale for a tenth of a second, black or old blocks that flicker: one frame) */
 
 static IOLock * gGPULock;                       /* around everything that is the GPU's (redwood_gpu_...) */
@@ -291,7 +291,7 @@ redwood_ring_sync_budget_ms(uint32_t base_ms, bool adapt, uint32_t timeout_strea
 	return 1u;
 }
 
-/* Progressive sleep interval (us) after bounded lock-free spin in gpuWait(): 50 -> 50 -> 100 -> 100 -> 200 us. */
+/* Progressive sleep interval (us) after bounded lock-free spin in gpuWait(): 50 -> 50 -> 100 -> 100 -> 150 us. */
 static uint32_t
 redwood_gpu_wait_sleep_us(uint32_t attempt)
 {
@@ -421,23 +421,24 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 }
 
 /*
- * Lock-free fence wait for kMsmWaitFence: never acquires gGPULock on the normal poll/sleep path
- * (only on the >=1000 ms hang-recovery path), eliminating cross-thread gGPULock contention with
- * backboardd submit()/newBuffer() during high-frequency Vulkan semaphore waits.
+ * Lock-free fence wait for kMsmWaitFence (microsecond-precision timeout_us): never acquires
+ * gGPULock on the normal poll/sleep path (only on the >=1,000,000 us hang-recovery path),
+ * eliminating cross-thread gGPULock contention with backboardd submit()/newBuffer() and
+ * using kernel delay_for_interval() (leeway=0, zero userland timer coalescing).
  */
 static bool
-gpuWaitLockFree(uint32_t fence, uint64_t milliseconds)
+gpuWaitLockFree(uint32_t fence, uint64_t timeout_us)
 {
 	if (redwood_gpu_done(fence)) {
 		return true;
 	}
-	if (milliseconds == 0 || __atomic_load_n(&gGPUReported, __ATOMIC_ACQUIRE)) {
+	if (timeout_us == 0 || __atomic_load_n(&gGPUReported, __ATOMIC_ACQUIRE)) {
 		return false;
 	}
 	uint64_t began = mach_absolute_time(), patience, spin_limit = 0;
 	bool done = false;
 
-	nanoseconds_to_absolutetime(milliseconds * NSEC_PER_MSEC, &patience);
+	nanoseconds_to_absolutetime(timeout_us * NSEC_PER_USEC, &patience);
 	uint32_t spin_us = MIN(gGPUWaitSpinUs, 200u);
 	if (spin_us != 0) {
 		nanoseconds_to_absolutetime((uint64_t) spin_us * NSEC_PER_USEC, &spin_limit);
@@ -458,10 +459,21 @@ gpuWaitLockFree(uint32_t fence, uint64_t milliseconds)
 		}
 	}
 	for (uint32_t attempt = 0; !done && !__atomic_load_n(&gGPUReported, __ATOMIC_ACQUIRE) && redwood_gpu_ready(); attempt++) {
-		if (mach_absolute_time() - began >= patience) {
+		uint64_t elapsed = mach_absolute_time() - began;
+		if (elapsed >= patience) {
 			break;
 		}
-		delay_for_interval(redwood_gpu_wait_sleep_us(attempt), NSEC_PER_USEC);
+		uint64_t rem_ns = 0;
+		absolutetime_to_nanoseconds(patience - elapsed, &rem_ns);
+		uint64_t rem_us = (rem_ns + NSEC_PER_USEC - 1u) / NSEC_PER_USEC;
+		if (rem_us == 0u) {
+			break;
+		}
+		uint32_t sleep_us = redwood_gpu_wait_sleep_us(attempt);
+		if ((uint64_t) sleep_us > rem_us) {
+			sleep_us = (uint32_t) rem_us;
+		}
+		delay_for_interval(sleep_us, NSEC_PER_USEC);
 		if (redwood_gpu_done(fence)) {
 			done = true;
 			break;
@@ -472,7 +484,7 @@ gpuWaitLockFree(uint32_t fence, uint64_t milliseconds)
 		__atomic_fetch_add(&gGPUStat.waiting, mach_absolute_time() - began, __ATOMIC_RELAXED);
 		return true;
 	}
-	if (milliseconds >= 1000 && !__atomic_load_n(&gGPUReported, __ATOMIC_ACQUIRE)) {
+	if (timeout_us >= 1000000ULL && !__atomic_load_n(&gGPUReported, __ATOMIC_ACQUIRE)) {
 		IOLockLock(gGPULock);
 		if (!redwood_gpu_done(fence) && !__atomic_load_n(&gGPUReported, __ATOMIC_ACQUIRE)) {
 			redwood_gpu_report("no answer");
@@ -559,6 +571,51 @@ slowWait(const char * kind, uint64_t began)
 		absolutetime_to_nanoseconds(now, &at);
 		redwood_tl("tl: f %s %llu at %llu\n", kind, ns / 1000, at / 1000);
 	}
+}
+
+/* Pure unsigned microsecond delta from now_ns_total to (when_sec, when_nsec); 0 if past/invalid.
+ * Ceiling-rounds sub-microsecond positive remainders to 1 us and clamps to GPU_PATIENCE_MS * 1000. */
+static inline uint64_t
+redwood_microseconds_until_ns(int64_t when_sec, int64_t when_nsec, uint64_t now_ns_total)
+{
+	const uint64_t max_us = (uint64_t) GPU_PATIENCE_MS * 1000u;
+
+	if (when_sec < 0 || when_nsec < 0) {
+		return 0;
+	}
+	uint64_t now_s = now_ns_total / NSEC_PER_SEC;
+	uint64_t now_ns = now_ns_total % NSEC_PER_SEC;
+	uint64_t ws = (uint64_t) when_sec;
+	uint64_t wns = (uint64_t) when_nsec;
+
+	if (wns >= NSEC_PER_SEC) {
+		uint64_t carry = wns / NSEC_PER_SEC;
+		if (ws > UINT64_MAX - carry) {
+			return max_us;
+		}
+		ws += carry;
+		wns %= NSEC_PER_SEC;
+	}
+	if (ws < now_s || (ws == now_s && wns <= now_ns)) {
+		return 0;
+	}
+	uint64_t ds = ws - now_s;
+	if (ds > (uint64_t) (GPU_PATIENCE_MS / 1000u) + 1u) {
+		return max_us;
+	}
+	uint64_t left_ns = ds * (uint64_t) NSEC_PER_SEC + wns - now_ns;
+	uint64_t us = (left_ns + NSEC_PER_USEC - 1u) / NSEC_PER_USEC;
+	return us > max_us ? max_us : us;
+}
+
+/* How long from now a time of msm's is, in microseconds; 0: now or past. */
+static uint64_t
+microsecondsUntil(const struct msm_timespec * when)
+{
+	uint64_t now;
+
+	absolutetime_to_nanoseconds(mach_continuous_time(), &now);
+	return redwood_microseconds_until_ns(when->seconds, when->nanoseconds, now);
 }
 
 /* How long from now a time of msm's is, in milliseconds; 0: now or past. */
@@ -2481,13 +2538,14 @@ RedwoodGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 	case kMsmWaitFence:
 		/*
 		 * Lock-free fast path: redwood_gpu_done() reads the non-cacheable scratch fence word directly,
-		 * eliminating 76k+/s global gGPULock contention from Vulkan WAIT_ANY semaphore polling.
+		 * and microsecondsUntil() preserves sub-millisecond WaitFence slices without truncating to 0
+		 * or triggering spurious waitOver() ("over before it began") storms.
 		 */
 		if (redwood_gpu_done(r.waitFence.fence)) {
 			break;
 		}
 		waitBegan = mach_absolute_time();
-		patience = millisecondsUntil(&r.waitFence.timeout);
+		patience = microsecondsUntil(&r.waitFence.timeout);
 		if (!gpuWaitLockFree(r.waitFence.fence, patience)) {
 			ret = kIOReturnTimeout;
 			if (patience == 0) {

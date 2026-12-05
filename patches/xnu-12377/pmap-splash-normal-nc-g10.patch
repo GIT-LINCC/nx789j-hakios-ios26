@@ -1,0 +1,23 @@
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -134,6 +134,8 @@ extern u_int32_t random(void); /* from <libkern/libkern.h> */
+  * non-cacheable (see wimg_to_pte); set by a driver before it maps its DMA memory there */
+ extern pmap_paddr_t hakios_normal_nc_lo, hakios_normal_nc_hi;
+ pmap_paddr_t hakios_normal_nc_lo, hakios_normal_nc_hi;
++extern pmap_paddr_t hakios_splash_nc_lo, hakios_splash_nc_hi;
++pmap_paddr_t hakios_splash_nc_lo, hakios_splash_nc_hi;
+ 
+ static bool alloc_asid(pmap_t pmap);
+ static void free_asid(pmap_t pmap);
+@@ -6039,7 +6041,9 @@ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
+ 		 * the loader's lowdma=) is RAM all the same, and must be Normal non-cacheable rather than
+ 		 * Device: the driver bzero()s and memcpy()s it, and DC ZVA or an unaligned access to Device
+ 		 * memory is an alignment fault (panic "Unaligned kernel data abort" in bzero). */
+-		if (is_dram_addr(pa) || (pa >= hakios_normal_nc_lo && pa < hakios_normal_nc_hi)) {
++		if (is_dram_addr(pa) ||
++		    (pa >= hakios_normal_nc_lo && pa < hakios_normal_nc_hi) ||
++		    (pa >= hakios_splash_nc_lo && pa < hakios_splash_nc_hi)) {
+ 			pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB);
+ 		} else {
+ #if HAS_FEAT_XS
