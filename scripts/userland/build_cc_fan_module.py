@@ -285,26 +285,33 @@ def make_ar_member(name: str, data: bytes, mtime: int) -> bytes:
     return header + data + pad
 
 
+def make_tar(entries: list[tuple[str, int, bool, bytes]]) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tf:
+        for arcname, mode, is_dir, data in entries:
+            ti = tarfile.TarInfo(name=arcname)
+            ti.uid = 0
+            ti.gid = 0
+            ti.uname = "root"
+            ti.gname = "wheel"
+            ti.mtime = FIXED_MTIME
+            ti.mode = mode
+            if is_dir:
+                ti.type = tarfile.DIRTYPE
+                ti.size = 0
+                tf.addfile(ti)
+            else:
+                ti.type = tarfile.REGTYPE
+                ti.size = len(data)
+                tf.addfile(ti, io.BytesIO(data))
+    return buf.getvalue()
+
+
 def make_tar_gz(entries: list[tuple[str, int, bool, bytes]]) -> bytes:
+    raw_tar = make_tar(entries)
     buf = io.BytesIO()
     with gzip.GzipFile(fileobj=buf, mode="wb", mtime=FIXED_MTIME) as gz:
-        with tarfile.open(fileobj=gz, mode="w", format=tarfile.USTAR_FORMAT) as tf:
-            for arcname, mode, is_dir, data in entries:
-                ti = tarfile.TarInfo(name=arcname)
-                ti.uid = 0
-                ti.gid = 0
-                ti.uname = "root"
-                ti.gname = "wheel"
-                ti.mtime = FIXED_MTIME
-                ti.mode = mode
-                if is_dir:
-                    ti.type = tarfile.DIRTYPE
-                    ti.size = 0
-                    tf.addfile(ti)
-                else:
-                    ti.type = tarfile.REGTYPE
-                    ti.size = len(data)
-                    tf.addfile(ti, io.BytesIO(data))
+        gz.write(raw_tar)
     return buf.getvalue()
 
 
@@ -522,8 +529,11 @@ def main() -> int:
         ("./var/jb/usr/libexec/", 0o755, True, b""),
         ("./var/jb/usr/libexec/rw-fanctl", 0o4755, False, fanctl_bytes),
     ]
+    data_tar = make_tar(data_entries)
     data_tar_gz = make_tar_gz(data_entries)
 
+    hotdeploy_tar = out_dir / "cc_fan_hotdeploy.tar"
+    hotdeploy_tar.write_bytes(data_tar)
     hotdeploy_tgz = out_dir / "cc_fan_hotdeploy.tar.gz"
     hotdeploy_tgz.write_bytes(data_tar_gz)
 
@@ -597,6 +607,10 @@ def main() -> int:
             "rw-fanctl": {
                 "size": len(fanctl_bytes),
                 "sha256": sha256_bytes(fanctl_bytes),
+            },
+            "cc_fan_hotdeploy.tar": {
+                "size": len(data_tar),
+                "sha256": sha256_bytes(data_tar),
             },
             "cc_fan_hotdeploy.tar.gz": {
                 "size": len(data_tar_gz),

@@ -211,19 +211,31 @@ rw_ccfan_try_auto_add(int attempt)
 	if (!((BOOL (*)(id, SEL, SEL))objc_msgSend)(svc, sel_registerName("respondsToSelector:"), handleSel)) {
 		return;
 	}
-	((void (*)(id, SEL, id, void (^)(NSError *)))objc_msgSend)(
+	/*
+	 * Empirically verified in 23G90 ControlCenterUI sub_223ee42c4:
+	 *   w1 = BOOL success (and w1, w20, #0x1)
+	 *   x2 = NSError *error (bridged Swift Error or nil)
+	 */
+	((void (*)(id, SEL, id, void (^)(BOOL, NSError *)))objc_msgSend)(
 	    svc,
 	    handleSel,
 	    req,
-	    ^(NSError *error) {
+	    ^(BOOL success, NSError *error) {
+		    NSString *errDesc = [error isKindOfClass:[NSError class]]
+		        ? ([error localizedDescription] ?: @"?")
+		        : nil;
+		    long errCode = [error isKindOfClass:[NSError class]] ? (long)error.code : 0L;
 		    dispatch_async(dispatch_get_main_queue(), ^{
 			    rw_ccfan_mark_auto_added();
-			    if (error == nil) {
+			    if (success && errDesc == nil) {
 				    rw_ccfan_log("[cc-fan] auto-added %s to Control Center (1x1)\n",
 				        [kRWFanModuleIdentifier UTF8String]);
+			    } else if (errDesc != nil) {
+				    rw_ccfan_log("[cc-fan] auto-add finished (ok=%d note=%s code=%ld)\n",
+				        success ? 1 : 0, [errDesc UTF8String] ?: "?", errCode);
 			    } else {
-				    rw_ccfan_log("[cc-fan] auto-add completed with note: %s (%ld)\n",
-				        [[error localizedDescription] UTF8String] ?: "?", (long)error.code);
+				    rw_ccfan_log("[cc-fan] auto-add finished (ok=%d already_present)\n",
+				        success ? 1 : 0);
 			    }
 		    });
 	    });

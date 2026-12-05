@@ -36,7 +36,11 @@ BUILD_PY = REPO / "scripts/userland/build_cc_fan_module.py"
 
 
 def find_host_cc() -> str:
-    for cand in ("clang", "gcc", "cc"):
+    for cand in ("/usr/bin/clang", "/usr/bin/gcc", "/usr/bin/cc", "gcc", "clang", "cc"):
+        if cand.startswith("/"):
+            if Path(cand).is_file():
+                return cand
+            continue
         p = shutil.which(cand)
         if p:
             return p
@@ -386,6 +390,9 @@ def run_static_audits() -> None:
     assert "com.apple.springboard" in sup_src and "SpringBoard" in sup_src
     assert ".ccfan_disabled" in sup_src, "Kill-switch sentinel missing"
     assert "didAutoAddOnce" in sup_src, "Idempotent one-shot auto-add guard missing"
+    assert "^(BOOL success, NSError *error)" in sup_src, (
+        "handleIconElementRequest:completionHandler: MUST take (BOOL success, NSError *error) per 23G90 sub_223ee42c4"
+    )
     print("[PASS] RedwoodCCFanSupport.m safety & isolation audit")
 
 
