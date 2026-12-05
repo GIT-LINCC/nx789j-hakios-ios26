@@ -21,7 +21,6 @@
  */
 #include <errno.h>
 #include <fcntl.h>
-#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -30,6 +29,7 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #define RWNFC_DEV_PATH              "/dev/redwood-nfc"
@@ -1446,16 +1446,14 @@ rwnfc_format_tag_json(const struct rwnfc_tag_info_u *tag, const struct rwnfc_nde
 /* ========================================================================== */
 
 #ifndef NFCD_BRIDGE_HOST_TEST
-static volatile sig_atomic_t g_quit;
-static volatile sig_atomic_t g_timed_out;
-
-static void
-on_sig(int sig)
+static uint64_t
+mono_now_ms(void)
 {
-	if (sig == SIGALRM) {
-		g_timed_out = 1;
+	struct timespec ts;
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+		return 0ULL;
 	}
-	g_quit = 1;
+	return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
 }
 
 static int
@@ -1486,13 +1484,21 @@ static int
 fd_nci_recv(void *cookie, uint8_t *rx, uint16_t rx_cap, uint16_t *rx_len, uint32_t timeout_ms)
 {
 	int fd = *(int *)cookie;
-	(void)timeout_ms;
-	ssize_t r = read(fd, rx, rx_cap);
-	if (r <= 0) {
-		return (r < 0) ? -errno : -EAGAIN;
+	uint64_t deadline = mono_now_ms() + (timeout_ms ? (uint64_t)timeout_ms : 200ULL);
+	for (;;) {
+		ssize_t r = read(fd, rx, rx_cap);
+		if (r > 0) {
+			*rx_len = (uint16_t)r;
+			return 0;
+		}
+		if (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+			return -errno;
+		}
+		if (mono_now_ms() >= deadline) {
+			return -ETIMEDOUT;
+		}
+		usleep(5000);
 	}
-	*rx_len = (uint16_t)r;
-	return 0;
 }
 
 static int
@@ -1545,17 +1551,12 @@ main(int argc, char **argv)
 		}
 	}
 
-	/* Use sigaction with sa_flags = 0 (NO SA_RESTART) so SIGTERM/SIGINT/SIGALRM break blocking read() immediately. */
-	struct sigaction sa;
-	memset(&sa, 0, sizeof(sa));
-	sa.sa_handler = on_sig;
-	sigemptyset(&sa.sa_mask);
-	sa.sa_flags = 0;
-	(void)sigaction(SIGTERM, &sa, NULL);
-	(void)sigaction(SIGINT, &sa, NULL);
-	(void)sigaction(SIGALRM, &sa, NULL);
-
-	int fd = open(RWNFC_DEV_PATH, O_RDWR);
+	/*
+	 * Open non-blocking and drive --timeout with CLOCK_MONOTONIC + usleep():
+	 * avoids user-mode signal handlers (immune to arm64e signal trampoline PAC traps),
+	 * while default SIG_DFL + kernel rwnfc_close() guarantees RF shutoff & pwr=0 even on SIGKILL.
+	 */
+	int fd = open(RWNFC_DEV_PATH, O_RDWR | O_NONBLOCK);
 	if (fd < 0) {
 		fprintf(stderr, "redwood-nfcd-bridge: open %s failed: %s\n", RWNFC_DEV_PATH, strerror(errno));
 		return 1;
@@ -1597,18 +1598,22 @@ main(int argc, char **argv)
 		return 3;
 	}
 
-	if (timeout_sec > 0u) {
-		alarm(timeout_sec);
-	}
+	uint64_t deadline_ms = (timeout_sec > 0u) ?
+	    (mono_now_ms() + (uint64_t)timeout_sec * 1000ULL) : 0ULL;
+	bool timed_out = false;
 	uint32_t last_seq = 0u;
-	while (!g_quit) {
+	for (;;) {
+		if (deadline_ms != 0ULL && mono_now_ms() >= deadline_ms) {
+			timed_out = true;
+			break;
+		}
 		uint8_t frame[RWNFC_NCI_MAX_FRAME];
 		ssize_t r = read(fd, frame, sizeof(frame));
 		if (r <= 0) {
-			if (g_quit) {
+			if (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
 				break;
 			}
-			usleep(50000);
+			usleep(25000);
 			continue;
 		}
 		struct rwnfc_tag_info_u tag;
@@ -1659,12 +1664,11 @@ main(int argc, char **argv)
 		}
 	}
 
-	alarm(0);
 	en = 0u;
 	(void)ioctl(fd, RWNFC_IOC_DISCOVER, &en);
 	(void)ioctl(fd, RWNFC_IOC_POWER, &en);
 	close(fd);
-	if (g_timed_out && last_seq == 0u) {
+	if (timed_out && last_seq == 0u) {
 		fprintf(stderr, "redwood-nfcd-bridge: timed out after %u s (no tag detected)\n", timeout_sec);
 		return 4;
 	}

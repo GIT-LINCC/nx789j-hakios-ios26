@@ -63,15 +63,19 @@ def test_static_redlines():
         "RWNFC_I2C_ADDR_ST21NFC      0x08u",
     ):
         assert expected in h_txt, f"Missing exact NX789J DTS constant: {expected}"
-    # Verify strict default nfc_ctl=0 (zero boot GPIO/I2C touches) and hardened CLI signal/power cleanup
+    # Verify strict default nfc_ctl=0, kernel close auto-cleanup & zero-signal O_NONBLOCK timeout
     nfc_txt = NFC_C.read_text(encoding="utf-8")
     bridge_txt = BRIDGE_C.read_text(encoding="utf-8")
+    bridge_nc = re.sub(r"/\*.*?\*/", "", bridge_txt, flags=re.S)
+    bridge_nc = re.sub(r"//.*", "", bridge_nc)
     assert "rwnfc_ctl_mode" in nfc_txt or "nx789j_nfc_ctl" in nfc_txt
     assert "RWNFC_OID_RF_DISCOVER_SELECT" in h_txt and "RWNFC_OID_RF_DISCOVER_SELECT" in nfc_txt
-    assert "sigaction(SIGTERM" in bridge_txt and "sa.sa_flags = 0;" in bridge_txt
-    assert "signal(SIGTERM" not in bridge_txt, "Must use sigaction(sa_flags=0), not BSD SA_RESTART signal()"
-    assert "--timeout" in bridge_txt and "SIGALRM" in bridge_txt
-    print("[PASS] Static redlines: CR=0, zero ml_io_unmap, zero FP, exact NX789J DTS pins, default nfc_ctl=0 & sigaction")
+    assert "rwnfc_release_cleanup(&rwnfc_kern);" in nfc_txt and "rwnfc_fd_owned" in nfc_txt
+    assert "O_RDWR | O_NONBLOCK" in bridge_nc and "CLOCK_MONOTONIC" in bridge_nc
+    assert "--timeout" in bridge_nc
+    for forbidden_sig in ("alarm(", "SIGALRM", "sigaction(", "signal("):
+        assert forbidden_sig not in bridge_nc, f"Forbidden signal API {forbidden_sig} in redwood_nfcd_bridge.c (arm64e PAC safety)"
+    print("[PASS] Static redlines: CR=0, zero ml_io_unmap, zero FP, rwnfc_close cleanup & zero-signal O_NONBLOCK timeout")
 
 
 HARNESS_C = r"""
@@ -953,6 +957,47 @@ test_st21nfc_fallback_discover_and_host_select(void)
 	printf("[PASS] ST21NFC NFC-V->A/B discover fallback, multi-proto 61 04->21 04 select & PBF=1 credits verified\n");
 }
 
+static void
+test_close_release_cleanup_on_sigkill(void)
+{
+	struct mock_nfc m;
+	memset(&m, 0, sizeof(m));
+	m.active_addr = RWNFC_I2C_ADDR_ST21NFC;
+	m.mfr_id = RWNFC_MFR_ST;
+
+	struct rwnfc_ops ops = {
+		.cookie = &m, .i2c_write = mock_i2c_write, .i2c_read = mock_i2c_read,
+		.set_ven = mock_set_ven, .get_irq = mock_get_irq, .get_clkreq = mock_get_clkreq,
+		.delay_ms = mock_delay_ms,
+	};
+	struct rwnfc_ctx ctx;
+	rwnfc_ctx_init(&ctx, &ops);
+
+	/* 1. Active RF polling abruptly closed (simulates SIGKILL): must stop discovery AND drive VEN low */
+	assert(rwnfc_auto_probe_and_init(&ctx) == 0);
+	assert(rwnfc_start_discovery(&ctx) == 0 && ctx.powered && ctx.nci_ready && ctx.polling);
+	uint32_t tx_before = ctx.tx_frames;
+	int ven_low_before = m.ven_low_cnt;
+	rwnfc_release_cleanup(&ctx);
+	assert(!ctx.polling && !ctx.powered && !ctx.nci_ready && !m.ven_high);
+	assert(ctx.tx_frames == tx_before + 1u); /* Sent RF_DEACTIVATE_CMD before dropping VEN */
+	assert(m.ven_low_cnt == ven_low_before + 1);
+
+	/* 2. Already powered down: release cleanup must be a 100% no-op (zero extra I2C/VEN traffic) */
+	tx_before = ctx.tx_frames;
+	ven_low_before = m.ven_low_cnt;
+	rwnfc_release_cleanup(&ctx);
+	assert(ctx.tx_frames == tx_before && m.ven_low_cnt == ven_low_before);
+
+	/* 3. Powered + NCI ready (no discovery): drops VEN directly without sending RF_DEACTIVATE */
+	assert(rwnfc_auto_probe_and_init(&ctx) == 0 && ctx.powered && !ctx.polling);
+	tx_before = ctx.tx_frames;
+	ven_low_before = m.ven_low_cnt;
+	rwnfc_release_cleanup(&ctx);
+	assert(!ctx.powered && !m.ven_high && ctx.tx_frames == tx_before && m.ven_low_cnt == ven_low_before + 1);
+	printf("[PASS] Kernel rwnfc_close() release cleanup (active poll / powered / standby no-op) verified\n");
+}
+
 int main(void)
 {
 	test_sn300_primary_flow();
@@ -960,6 +1005,7 @@ int main(void)
 	test_dead_bus_auto_power_down();
 	test_sn300_transient_read_busy_retry();
 	test_st21nfc_fallback_discover_and_host_select();
+	test_close_release_cleanup_on_sigkill();
 	test_ndef_bridge_parser();
 	test_isodep_t4t_t2t_felica_rw_state_machines();
 	printf("ALL_NFC_NCI_HOST_TESTS_PASSED\n");

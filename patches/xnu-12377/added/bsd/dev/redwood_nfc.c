@@ -691,6 +691,20 @@ rwnfc_stop_discovery(struct rwnfc_ctx *ctx)
 	return rc;
 }
 
+void
+rwnfc_release_cleanup(struct rwnfc_ctx *ctx)
+{
+	if (ctx == NULL) {
+		return;
+	}
+	if (ctx->polling && ctx->nci_ready) {
+		(void)rwnfc_stop_discovery(ctx);
+	}
+	if (ctx->powered) {
+		(void)rwnfc_power_down(ctx);
+	}
+}
+
 int
 rwnfc_poll_once(struct rwnfc_ctx *ctx, uint32_t timeout_ms)
 {
@@ -768,6 +782,7 @@ static LCK_MTX_DECLARE(rwnfc_lock, &rwnfc_lck_grp);
 static struct rwnfc_ctx rwnfc_kern;
 static vm_offset_t nfc_tlmm;
 static bool rwnfc_dev_ready;
+static bool rwnfc_fd_owned;
 static int rwnfc_wait_chan;
 static bool rwnfc_leaving;
 
@@ -1060,7 +1075,9 @@ sysctl_nx789j_nfc_ctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __u
 	int rc = 0;
 	lck_mtx_lock(&rwnfc_lock);
 	if (val == 0) {
-		rc = rwnfc_power_down(&rwnfc_kern);
+		rwnfc_release_cleanup(&rwnfc_kern);
+		rwnfc_fd_owned = false;
+		rc = 0;
 	} else if (val == 1) {
 		rc = rwnfc_auto_probe_and_init(&rwnfc_kern);
 	} else {
@@ -1087,6 +1104,13 @@ rwnfc_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unuse
 static int
 rwnfc_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
 {
+	/* Last handle closed (including SIGKILL): unconditionally stop RF polling & drop VEN (pwr=0). */
+	lck_mtx_lock(&rwnfc_lock);
+	if (rwnfc_fd_owned) {
+		rwnfc_release_cleanup(&rwnfc_kern);
+		rwnfc_fd_owned = false;
+	}
+	lck_mtx_unlock(&rwnfc_lock);
 	return 0;
 }
 
@@ -1139,6 +1163,9 @@ rwnfc_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	}
 	lck_mtx_lock(&rwnfc_lock);
 	int rc = rwnfc_send_frame(&rwnfc_kern, buf, (uint32_t)len);
+	if (rc == 0) {
+		rwnfc_fd_owned = true;
+	}
 	lck_mtx_unlock(&rwnfc_lock);
 	return rc < 0 ? -rc : 0;
 }
@@ -1159,13 +1186,27 @@ rwnfc_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __
 	case RWNFC_IOC_POWER: {
 		uint32_t on = *(uint32_t *)(void *)data;
 		lck_mtx_lock(&rwnfc_lock);
-		rc = on ? rwnfc_hw_reset(&rwnfc_kern, rwnfc_kern.chip_type) : rwnfc_power_down(&rwnfc_kern);
+		if (on) {
+			rc = rwnfc_hw_reset(&rwnfc_kern, rwnfc_kern.chip_type);
+			if (rc == 0) {
+				rwnfc_fd_owned = true;
+			}
+		} else {
+			rwnfc_release_cleanup(&rwnfc_kern);
+			rwnfc_fd_owned = false;
+			rc = 0;
+		}
 		lck_mtx_unlock(&rwnfc_lock);
 		return rc < 0 ? -rc : 0;
 	}
 	case RWNFC_IOC_NCI_INIT:
 		lck_mtx_lock(&rwnfc_lock);
 		rc = rwnfc_auto_probe_and_init(&rwnfc_kern);
+		if (rc == 0) {
+			rwnfc_fd_owned = true;
+		} else {
+			rwnfc_fd_owned = false;
+		}
 		rwnfc_snapshot_info(&rwnfc_kern, (struct rwnfc_info *)(void *)data);
 		lck_mtx_unlock(&rwnfc_lock);
 		return rc < 0 ? -rc : 0;
@@ -1173,6 +1214,9 @@ rwnfc_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __
 		uint32_t start = *(uint32_t *)(void *)data;
 		lck_mtx_lock(&rwnfc_lock);
 		rc = start ? rwnfc_start_discovery(&rwnfc_kern) : rwnfc_stop_discovery(&rwnfc_kern);
+		if (start && rc == 0) {
+			rwnfc_fd_owned = true;
+		}
 		lck_mtx_unlock(&rwnfc_lock);
 		return rc < 0 ? -rc : 0;
 	}
