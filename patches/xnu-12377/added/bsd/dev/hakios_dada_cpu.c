@@ -486,7 +486,9 @@ static volatile int32_t  g_gpu_temp_dc = -2730;
 static volatile uint32_t g_stat_perf_khz, g_stat_perf_cap_khz, g_stat_perf_busy;
 static volatile uint32_t g_stat_prime_khz, g_stat_prime_cap_khz, g_stat_prime_busy;
 static volatile uint32_t g_stat_gpu_mhz, g_stat_gpu_cap_mhz, g_stat_gpu_busy;
+static volatile uint32_t g_stat_gpu_avg_busy, g_stat_gpu_ema_busy;
 static volatile uint32_t g_stat_ddr_ib;
+static volatile int      g_gov_eff = 1;            /* 0=v27 legacy, 1=v28 balanced bright eff, 2=eco */
 static volatile bool     g_gov_running;
 static uint32_t          g_gov_wake_event;
 static volatile uint32_t g_gov_touch_pending;
@@ -1048,6 +1050,251 @@ set_level(uint32_t d, uint32_t level)
 	return scmi(SCMI_PERF, 7, in, 2, out, 4, &n) == 0 && n >= 1 && out[0] == 0;
 }
 
+/* ---- Pure v28 bright-screen efficiency DVFS helpers (host-testable, FP_ARITH=0) ----------------- */
+
+/*
+ * Asymmetric integer EWMA of GPU busy in thousandths (0..1000):
+ *   - Rising (sample >= prev_ema): alpha = 1/2 -> catches genuine heavy bursts in 2 windows (40 ms)
+ *     while filtering single-window 20 ms frame-beat spikes (e.g. 200 -> 800 -> 200 only hits 500).
+ *   - Falling (sample < prev_ema): alpha = 1/4 -> avoids premature drop on single-frame pauses.
+ */
+static inline uint32_t
+dada_gpu_ema_update(uint32_t prev_ema, uint32_t sample)
+{
+	if (prev_ema > 1000u) {
+		prev_ema = 1000u;
+	}
+	if (sample > 1000u) {
+		sample = 1000u;
+	}
+	if (sample >= prev_ema) {
+		return (prev_ema + sample + 1u) / 2u;
+	}
+	return (prev_ema * 3u + sample) / 4u;
+}
+
+/*
+ * Two-stage touch boost classification (0=off, 1=stage1 active tap/drag, 2=stage2 coast inertia):
+ *   - eff_mode <= 0 (v27 legacy): flat stage 1 for full touch_boost_ms (1500 ms).
+ *   - eff_mode == 1 (v28 balanced default):
+ *       * profile 2 (Gaming): stage 1 = 0..350 ms, stage 2 = 350..1000 ms.
+ *       * profile 0/1 (Balanced/Perf): stage 1 = 0..240 ms, stage 2 = 240..700 ms.
+ *   - eff_mode >= 2 (Eco): stage 1 = 0..180 ms, stage 2 = 180..450 ms.
+ */
+static inline uint32_t
+dada_touch_boost_stage_v28(int eff_mode, int profile, uint64_t since_ns, uint32_t touch_boost_ms)
+{
+	if (touch_boost_ms == 0u) {
+		return 0u;
+	}
+	uint64_t max_ns = (uint64_t)touch_boost_ms * 1000000ull;
+	if (since_ns >= max_ns) {
+		return 0u;
+	}
+	if (eff_mode <= 0) {
+		return 1u;
+	}
+	uint32_t s1_ms, s2_ms;
+	if (eff_mode >= 2) {
+		s1_ms = 180u;
+		s2_ms = 450u;
+	} else if (profile == 2) {
+		s1_ms = 350u;
+		s2_ms = 1000u;
+	} else {
+		s1_ms = 240u;
+		s2_ms = 700u;
+	}
+	if (s2_ms > touch_boost_ms) {
+		s2_ms = touch_boost_ms;
+	}
+	if (s1_ms > s2_ms) {
+		s1_ms = s2_ms;
+	}
+	if (since_ns < (uint64_t)s1_ms * 1000000ull) {
+		return 1u;
+	}
+	if (since_ns < (uint64_t)s2_ms * 1000000ull) {
+		return 2u;
+	}
+	return 0u;
+}
+
+/*
+ * Two-stage decaying CPU touch boost floor (kHz):
+ *   - eff_mode <= 0: exact legacy dada_cpu_effective_boost_khz().
+ *   - eff_mode == 1 (Balanced/Perf): Stage-1 lands in SM8750 Oryon IPC/W sweet spot
+ *     (Perf 1785.6 MHz L7 / Prime 2246.4 MHz L5) so 125 Hz Control Center keeps 101-117 FPS
+ *     with >5 ms margin; Stage-2 coasts at 1152 / 1689.6 MHz; >=700 ms drops to pure schedutil.
+ *     Real heavy bursts (>=55-68%) still scale immediately up to 3.07 / 3.53 GHz.
+ */
+static inline uint32_t
+dada_cpu_touch_boost_khz_v28(int eff_mode, int profile, uint32_t base_boost_khz,
+    uint32_t domain, uint32_t touch_stage)
+{
+	if (base_boost_khz == 0u || touch_stage == 0u) {
+		return 0u;
+	}
+	uint32_t legacy = dada_cpu_effective_boost_khz(profile, base_boost_khz, domain);
+	if (eff_mode <= 0) {
+		return legacy;
+	}
+	uint32_t target;
+	if (eff_mode >= 2) {
+		if (touch_stage == 1u) {
+			target = (domain == 1u) ? 1958400u : 1555200u;
+		} else {
+			target = (domain == 1u) ? 1363200u : 960000u;
+		}
+	} else if (profile == 2) {
+		if (touch_stage == 1u) {
+			target = legacy;
+		} else {
+			target = (domain == 1u) ? 2841600u : 2400000u;
+		}
+	} else {
+		if (touch_stage == 1u) {
+			target = (domain == 1u) ? 2246400u : 1785600u;
+		} else {
+			target = (domain == 1u) ? 1689600u : 1152000u;
+		}
+	}
+	return MIN(target, legacy);
+}
+
+/* Two-stage decaying GPU touch boost OPP index: 734 MHz (idx 9, SVS_L1) -> 607 MHz (idx 7, SVS) -> 0. */
+static inline uint32_t
+dada_gpu_touch_boost_idx_v28(int eff_mode, int profile, uint32_t gpu_boost_lvl, uint32_t touch_stage)
+{
+	if (gpu_boost_lvl == 0u || touch_stage == 0u) {
+		return 0u;
+	}
+	if (eff_mode <= 0) {
+		return gpu_boost_lvl;
+	}
+	uint32_t target;
+	if (eff_mode >= 2) {
+		target = (touch_stage == 1u) ? 8u : 6u;
+	} else if (profile == 2) {
+		target = (touch_stage == 1u) ? gpu_boost_lvl : 9u;
+	} else {
+		target = (touch_stage == 1u) ? 9u : 7u;
+	}
+	return MIN(target, gpu_boost_lvl);
+}
+
+/*
+ * Two-band EMA GPU DVFS:
+ *   - Low/Mid efficient voltage band (< mid_idx, 342..660 MHz SVS/SVS_L0): keeps instant single-window
+ *     >70% jump to mid_idx (734 MHz SVS_L1) for zero app-launch stutter.
+ *   - High/Turbo voltage band (>= mid_idx, 832..1100 MHz SVS_L2/NOM/TURBO): requires sustained EMA
+ *     (>62% +1, >76% +2) to climb into the high-voltage cliff and steps down cleanly when EMA <48%
+ *     for 4 ticks (80 ms). Deadband [48%..62%] exceeds every OPP step ratio above 734 MHz -> 0 flap.
+ */
+static inline uint32_t
+dada_gpu_next_level_v28(int eff_mode, bool panel_dark, uint32_t touch_stage, uint32_t gpu,
+    uint32_t gpu_busy, uint32_t gpu_ema, uint32_t gpu_low, uint32_t gpu_cap,
+    uint32_t eff_boost_lvl, uint32_t mid_idx, uint32_t gpu_speeds, uint32_t *gpu_down)
+{
+	uint32_t want = gpu;
+	uint32_t hi_up1 = (eff_mode >= 2) ? 680u : 620u;
+	uint32_t hi_up2 = (eff_mode >= 2) ? 800u : 760u;
+	uint32_t hi_dn  = (eff_mode >= 2) ? 520u : 480u;
+
+	if (mid_idx < gpu_low) {
+		mid_idx = gpu_low;
+	}
+	if (mid_idx > gpu_cap) {
+		mid_idx = gpu_cap;
+	}
+	if (panel_dark) {
+		want = gpu_low;
+		*gpu_down = 0u;
+	} else if (gpu < mid_idx) {
+		if (gpu_busy > 700u && gpu < gpu_cap) {
+			want = MIN(MAX(gpu + 2u, mid_idx), gpu_cap);
+			*gpu_down = 0u;
+		} else if ((gpu_ema > 520u || gpu_busy > 600u) && gpu < gpu_cap) {
+			want = gpu + 1u;
+			*gpu_down = 0u;
+		} else if (gpu_ema < 300u && gpu > gpu_low) {
+			if (++(*gpu_down) >= (gpu_busy == 0u ? 3u : 5u)) {
+				want = gpu - 1u;
+				*gpu_down = 0u;
+			}
+		} else {
+			*gpu_down = 0u;
+		}
+	} else {
+		if (gpu_ema > hi_up2 && gpu < gpu_cap) {
+			want = MIN(gpu + 2u, gpu_cap);
+			*gpu_down = 0u;
+		} else if (gpu_ema > hi_up1 && gpu < gpu_cap) {
+			want = gpu + 1u;
+			*gpu_down = 0u;
+		} else if (gpu > mid_idx && gpu_ema < hi_dn) {
+			if (++(*gpu_down) >= (gpu_busy == 0u ? 2u : 4u)) {
+				want = gpu - 1u;
+				*gpu_down = 0u;
+			}
+		} else if (gpu == mid_idx && gpu_ema < 300u && gpu > gpu_low) {
+			if (++(*gpu_down) >= (gpu_busy == 0u ? 3u : 5u)) {
+				want = gpu - 1u;
+				*gpu_down = 0u;
+			}
+		} else {
+			*gpu_down = 0u;
+		}
+	}
+	if (!panel_dark && touch_stage != 0u && eff_boost_lvl != 0u &&
+	    want < eff_boost_lvl && eff_boost_lvl < gpu_speeds) {
+		want = eff_boost_lvl;
+		*gpu_down = 0u;
+	}
+	return MIN(want, gpu_cap);
+}
+
+/*
+ * Three-tier dynamic DDR/LLCC BCM floor when memlat is off (high 0x2000 -> mid 0x1000 -> idle 0x600 -> dark 0x200):
+ *   - Camera streaming, Stage-1 touch (100% of Control Center continuous drag), GPU >= 734 MHz / EMA >= 35%,
+ *     or heavy CPU (>=2.2 GHz / busy >65-75%) hold full ddr_active_ib.
+ *   - Light bright UI / Stage-2 coast relaxes to 0x1000 (still well above Wi-Fi safe 0x600 floor).
+ */
+static inline uint32_t
+dada_ddr_target_ib_v28(int eff_mode, bool panel_dark, bool cam_live, uint32_t touch_stage,
+    uint32_t gpu_idx, uint32_t gpu_busy, uint32_t gpu_ema, uint32_t perf_lvl, uint32_t perf_khz,
+    uint32_t perf_busy, uint32_t prime_lvl, uint32_t prime_khz, uint32_t prime_busy,
+    uint32_t ddr_active_ib, uint32_t ddr_idle_ib, uint32_t ddr_dark_ib)
+{
+	if (panel_dark) {
+		return cam_live ? ddr_active_ib : MIN(ddr_idle_ib, ddr_dark_ib);
+	}
+	if (eff_mode <= 0) {
+		bool active = cam_live || (touch_stage != 0u || gpu_busy > 150u || perf_lvl >= 2u ||
+		    perf_busy > 750u || prime_lvl >= 1u || prime_busy > 650u);
+		return active ? ddr_active_ib : ddr_idle_ib;
+	}
+	bool high = cam_live || touch_stage == 1u || gpu_idx >= 9u || gpu_ema >= 350u ||
+	    perf_khz >= 2200000u || prime_khz >= 2476800u || perf_busy > 750u || prime_busy > 650u;
+	if (high) {
+		return ddr_active_ib;
+	}
+	bool mid = (touch_stage == 2u || gpu_ema >= 100u || gpu_busy > 150u || perf_lvl >= 2u || prime_lvl >= 1u);
+	if (mid) {
+		uint32_t mid_ib = 0x1000u;
+		if (mid_ib > ddr_active_ib) {
+			mid_ib = ddr_active_ib;
+		}
+		if (mid_ib < ddr_idle_ib) {
+			mid_ib = ddr_idle_ib;
+		}
+		return mid_ib;
+	}
+	return ddr_idle_ib;
+}
+
+/* ---- End pure v28 bright-screen efficiency DVFS helpers ----------------------------------------- */
+
 /* Pure-integer GPU DVFS step helper: when screen is on and GPU load spikes >70%
  * (e.g. app-launch zoom/blur after tap boost ends), jump immediately to at least
  * gpu_boost (734 MHz) instead of crawling from 342 MHz over 100+ ms, while keeping
@@ -1090,7 +1337,7 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 	uint64_t idle_was[MAX_CPUS] = { 0 }, at_was, gpu_was, window;
 	uint32_t level[4], cap[4], down[4] = { 0 }, cpus = MIN(ml_get_cpu_count(), (unsigned)MAX_CPUS);
 	uint32_t gpu_mhz[16] = { 0 }, gpu_speeds = hakios_dada_gpu_speeds(gpu_mhz, 16), gpu = 10, gpu_cap = GPU_HIGH;
-	uint32_t gpu_down = 0, ticks = 0, stat_samples = 0, busy_shown[4] = { 0 }, gpu_busy_shown = 0, cpu_busy_sum[MAX_CPUS] = { 0 };
+	uint32_t gpu_down = 0, gpu_ema = 0, gpu_busy_sum = 0, ticks = 0, stat_samples = 0, busy_shown[4] = { 0 }, gpu_busy_shown = 0, cpu_busy_sum[MAX_CPUS] = { 0 };
 	uint32_t last_max_cpu_busy = 0, last_gpu_busy = 0;
 	uint64_t stat_t0 = 0;
 	int cluster[MAX_CPUS];
@@ -1192,6 +1439,12 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 	uint32_t v26_coal = 1u;
 	(void)PE_parse_boot_argn("gov_dark_idle_ms", &gov_dark_idle_ms, sizeof(gov_dark_idle_ms));
 	(void)PE_parse_boot_argn("v26_dark_coalesce", &v26_coal, sizeof(v26_coal));
+	{
+		uint32_t eff_arg = 1u;
+		if (PE_parse_boot_argn("dadacpu_eff", &eff_arg, sizeof(eff_arg))) {
+			g_gov_eff = (eff_arg > 2u) ? 2 : (int)eff_arg;
+		}
+	}
 	for (;;) {
 		uint64_t now, elapsed, gpu_now;
 		uint32_t busy[4] = { 0 }, busy_sum[4] = { 0 }, gpu_busy, max_cpu_busy = 0;
@@ -1337,15 +1590,23 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 		} else {
 			dark_ticks = 0;
 		}
-		bool boosted = false;
+		int eff_mode = g_gov_eff;
+		if (panel_dark) {
+			gpu_ema = 0u;
+		} else if (!short_sample) {
+			gpu_ema = dada_gpu_ema_update(gpu_ema, gpu_busy);
+			gpu_busy_sum += gpu_busy;
+		}
+		uint32_t touch_stage = 0u;
 		if (!panel_dark && touch_boost_ms != 0 && redwood_touch_last != 0) {
 			uint64_t since;
 
 			absolutetime_to_nanoseconds(now - redwood_touch_last, &since);
-			boosted = since < (uint64_t)touch_boost_ms * NSEC_PER_MSEC;
+			touch_stage = dada_touch_boost_stage_v28(eff_mode, g_cpu_profile, since, touch_boost_ms);
 		}
+		bool boosted = (touch_stage != 0u);
 
-		/* the CPU domains: Wave-4 anti-hitch hispeed jump + multi-core weighting + bright inertia hold */
+		/* the CPU domains: Wave-4 anti-hitch hispeed jump + multi-core weighting + v28 two-stage boost */
 		uint32_t down_hyst = dada_cpu_down_hyst_ticks(panel_dark);
 		bool cpu_below_boost = false;
 		{
@@ -1362,13 +1623,18 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			    eff_busy, busy_sum[d], panel_dark);
 			uint32_t want = 0;
 			uint32_t bwant = 0;
+			uint32_t s1_bwant = 0;
 
 			while (want < dom[d].top_sustained && dom[d].khz[want] < want_khz) {
 				want++;
 			}
 			if (boost_khz != 0) {
-				uint32_t eff_boost = dada_cpu_effective_boost_khz(g_cpu_profile, boost_khz, d);
+				uint32_t s1_khz = dada_cpu_touch_boost_khz_v28(eff_mode, g_cpu_profile, boost_khz, d, 1u);
+				uint32_t eff_boost = dada_cpu_touch_boost_khz_v28(eff_mode, g_cpu_profile, boost_khz, d, touch_stage);
 
+				while (s1_bwant < dom[d].top_sustained && dom[d].khz[s1_bwant] < s1_khz) {
+					s1_bwant++;
+				}
 				while (bwant < dom[d].top_sustained && dom[d].khz[bwant] < eff_boost) {
 					bwant++;
 				}
@@ -1391,7 +1657,7 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			if (want != level[d] && set_level(d, want)) {
 				level[d] = want;
 			}
-			if (boost_khz != 0 && level[d] < MIN(bwant, cap[d])) {
+			if (boost_khz != 0 && level[d] < MIN(s1_bwant, cap[d])) {
 				cpu_below_boost = true;
 			}
 			if (!short_sample) {
@@ -1399,10 +1665,19 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			}
 		}
 
-		/* the 3D core */
+		/* the 3D core: v28 two-band EMA DVFS (eff_mode=0 keeps exact legacy dada_gpu_next_level) */
+		uint32_t s1_gpu_boost = dada_gpu_touch_boost_idx_v28(eff_mode, g_cpu_profile, gpu_boost, 1u);
 		{
-			uint32_t want = dada_gpu_next_level(panel_dark, boosted, gpu, gpu_busy,
-			    gpu_low, gpu_cap, gpu_boost, gpu_speeds, &gpu_down);
+			uint32_t eff_gpu_boost = dada_gpu_touch_boost_idx_v28(eff_mode, g_cpu_profile, gpu_boost, touch_stage);
+			uint32_t eff_gpu_mid = (eff_mode >= 2) ? 8u : 9u;
+			uint32_t want = (eff_mode <= 0)
+			    ? dada_gpu_next_level(panel_dark, boosted, gpu, gpu_busy,
+			          gpu_low, gpu_cap, gpu_boost, gpu_speeds, &gpu_down)
+			    : dada_gpu_next_level_v28(eff_mode, panel_dark, touch_stage, gpu, gpu_busy, gpu_ema,
+			          gpu_low, gpu_cap, eff_gpu_boost, eff_gpu_mid, gpu_speeds, &gpu_down);
+			if (short_sample && touch_woken && want < gpu) {
+				want = gpu;
+			}
 			if (panel_dark && dark_ticks >= 15 && gpu_busy == 0) {
 				if (!gpu_dark_idle) {
 					if (hakios_dada_gpu_set_idle_bw != NULL) {
@@ -1443,32 +1718,42 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			gpu_busy_shown = MAX(gpu_busy_shown, gpu_busy);
 		}
 
-		/* dynamic RPMh DDR/LLCC floor when memlat is off: active -> idle -> dark */
+		/* dynamic RPMh DDR/LLCC floor when memlat is off: active -> mid -> idle -> dark */
 		if (ddr_dynamic) {
 			extern bool hakios_dada_camera_streaming(void) __attribute__((weak));
 			bool cam_live = (hakios_dada_camera_streaming != NULL && hakios_dada_camera_streaming());
-			bool active = cam_live || (!panel_dark && (boosted || gpu_busy > 150 || level[0] >= 2 || busy[0] > 750 || (domains > 1 && (level[1] >= 1 || busy[1] > 650))));
-			uint32_t target_ib = active ? ddr_active_ib : (panel_dark ? MIN(ddr_idle_ib, ddr_dark_ib) : ddr_idle_ib);
+			uint32_t p0_khz = domains > 0 ? dom[0].khz[level[0]] : 0u;
+			uint32_t p1_lvl = domains > 1 ? level[1] : 0u;
+			uint32_t p1_khz = domains > 1 ? dom[1].khz[level[1]] : 0u;
+			uint32_t p1_busy = domains > 1 ? busy[1] : 0u;
+			uint32_t target_ib = dada_ddr_target_ib_v28(eff_mode, panel_dark, cam_live, touch_stage,
+			    gpu, gpu_busy, gpu_ema, level[0], p0_khz, busy[0], p1_lvl, p1_khz, p1_busy,
+			    ddr_active_ib, ddr_idle_ib, ddr_dark_ib);
 
-			if (active) {
+			if (target_ib > cur_ddr_ib) {
+				uint32_t v = 1u << 30 | 1u << 29 | (target_ib & 0x3fff) << 14 | (target_ib & 0x3fff);
 				ddr_quiet = 0;
-				if (cur_ddr_ib != target_ib) {
+				(void)hakios_rpmh_write("MC0", v);
+				(void)hakios_rpmh_write("SH0", v);
+				cur_ddr_ib = target_ib;
+			} else if (target_ib == cur_ddr_ib) {
+				ddr_quiet = 0;
+			} else {
+				uint32_t hold_ticks = (eff_mode <= 0) ? (1500u / WINDOW_MS)
+				    : (target_ib > ddr_idle_ib ? (200u / WINDOW_MS) : (800u / WINDOW_MS));
+				if (panel_dark || ++ddr_quiet >= hold_ticks) {
 					uint32_t v = 1u << 30 | 1u << 29 | (target_ib & 0x3fff) << 14 | (target_ib & 0x3fff);
+					ddr_quiet = 0;
 					(void)hakios_rpmh_write("MC0", v);
 					(void)hakios_rpmh_write("SH0", v);
 					cur_ddr_ib = target_ib;
 				}
-			} else if (cur_ddr_ib != target_ib && (panel_dark || ++ddr_quiet >= (1500 / WINDOW_MS))) {
-				uint32_t v = 1u << 30 | 1u << 29 | (target_ib & 0x3fff) << 14 | (target_ib & 0x3fff);
-				(void)hakios_rpmh_write("MC0", v);
-				(void)hakios_rpmh_write("SH0", v);
-				cur_ddr_ib = target_ib;
 			}
 		}
 
-		/* Arm instant touch-boost wakeup whenever clocks, GPU, DDR, or panel are below active boost floor */
+		/* Arm instant touch-boost wakeup only when clocks/GPU/DDR are below actual Stage-1 boost floor */
 		{
-			bool gpu_below_boost = (gpu_speeds > 0 && gpu < MIN(gpu_boost, gpu_cap));
+			bool gpu_below_boost = (gpu_speeds > 0 && s1_gpu_boost > 0 && gpu < MIN(s1_gpu_boost, gpu_cap));
 			bool ddr_below_boost = (ddr_dynamic && cur_ddr_ib < ddr_active_ib);
 			bool need_wake = (touch_boost_ms != 0) &&
 			    (panel_dark || gpu_dark_idle || cpu_below_boost || gpu_below_boost || ddr_below_boost);
@@ -1489,6 +1774,7 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 		g_stat_gpu_mhz = gpu_mhz[gpu];
 		g_stat_gpu_cap_mhz = gpu_mhz[gpu_cap];
 		g_stat_gpu_busy = gpu_busy / 10u;
+		g_stat_gpu_ema_busy = gpu_ema / 10u;
 		g_stat_ddr_ib = cur_ddr_ib;
 
 		if (!short_sample) {
@@ -1501,14 +1787,21 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			absolutetime_to_nanoseconds(now - stat_t0, &stat_ns);
 			if (stat_ns >= log_span_ns && stat_samples > 0u) {
 				uint32_t span_s = (uint32_t)((stat_ns + (NSEC_PER_SEC / 2u)) / NSEC_PER_SEC);
+				uint32_t gpu_avg_pct = gpu_busy_sum / stat_samples / 10u;
 				if (span_s == 0u) {
 					span_s = 1u;
 				}
+				if (gpu_avg_pct > 100u) {
+					gpu_avg_pct = 100u;
+				}
+				g_stat_gpu_avg_busy = gpu_avg_pct;
 				say("governor: cpu %u kHz (level %u/%u, busiest %u%%) prime %u kHz (level %u/%u, busiest %u%%); GPU %u MHz "
-				    "(cap %u MHz, busiest %u%%); hottest %d.%d C (sensor %u), the GPU's %d C\n", dom[0].khz[level[0]], level[0], cap[0],
+				    "(cap %u MHz, busiest %u%%); hottest %d.%d C (sensor %u), the GPU's %d C (gavg %u%% eff=%d ddr=%#x)\n",
+				    dom[0].khz[level[0]], level[0], cap[0],
 				    busy_shown[0] / 10, domains > 1 ? dom[1].khz[level[1]] : 0, domains > 1 ? level[1] : 0,
 				    domains > 1 ? cap[1] : 0, busy_shown[1] / 10, gpu_mhz[gpu], gpu_mhz[gpu_cap], gpu_busy_shown / 10,
-				    temp / 10, (temp < 0 ? -temp : temp) % 10, hot_where, gpu_temp / 10);
+				    temp / 10, (temp < 0 ? -temp : temp) % 10, hot_where, gpu_temp / 10,
+				    gpu_avg_pct, eff_mode, cur_ddr_ib);
 				{
 					char each[96];
 					int at = 0;
@@ -1555,6 +1848,7 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 				}
 				busy_shown[0] = busy_shown[1] = busy_shown[2] = busy_shown[3] = 0;
 				gpu_busy_shown = 0;
+				gpu_busy_sum = 0;
 				stat_samples = 0;
 				stat_t0 = now;
 			}
@@ -1677,7 +1971,7 @@ sysctl_nx789j_cpu_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	extern int hakios_prime_bias_get(void) __attribute__((weak));
 	extern uint64_t hakios_prime_cpu_mask(void) __attribute__((weak));
 	extern void hakios_prime_sched_stats(uint64_t *to_prime, uint64_t *to_perf, uint64_t *hint_migr) __attribute__((weak));
-	char buf[704];
+	char buf[768];
 	uint64_t c4 = 0, cl5 = 0, perr = 0;
 	uint64_t cl5_c0 = 0, cl5_c1 = 0, cl5_den = 0;
 	uint32_t osi_on = 0, c0_m = 0, c0_fb = 0;
@@ -1728,8 +2022,10 @@ sysctl_nx789j_cpu_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 		if (psci_smp_cl5_guard_stats != NULL) {
 			psci_smp_cl5_guard_stats(&g_trips, &g_bright);
 		}
-		int extra = snprintf(buf + len, sizeof(buf) - (size_t)len, " cl5_storm=%llu cl5_bright=%u",
-		    (unsigned long long)g_trips, g_bright);
+		int extra = snprintf(buf + len, sizeof(buf) - (size_t)len,
+		    " cl5_storm=%llu cl5_bright=%u gavg=%u%% gema=%u%% gov_eff=%d",
+		    (unsigned long long)g_trips, g_bright,
+		    g_stat_gpu_avg_busy, g_stat_gpu_ema_busy, g_gov_eff);
 		if (extra > 0) {
 			len += extra;
 		}
@@ -1745,6 +2041,27 @@ sysctl_nx789j_cpu_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 
 SYSCTL_PROC(_hw, OID_AUTO, nx789j_cpu_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     0, 0, sysctl_nx789j_cpu_stats, "A", "NX789J CPU/GPU DVFS, TSENS and PSCI idle telemetry");
+
+static int
+sysctl_nx789j_gov_eff(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	int val = g_gov_eff;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+
+	if (err != 0 || req->newptr == USER_ADDR_NULL) {
+		return err;
+	}
+	if (val < 0 || val > 2) {
+		return EINVAL;
+	}
+	g_gov_eff = val;
+	return 0;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_gov_eff, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_gov_eff, "I",
+    "NX789J bright-screen DVFS efficiency mode (0=v27 legacy, 1=v28 balanced default, 2=eco)");
 
 void hakios_dada_cpu_init(void);
 
