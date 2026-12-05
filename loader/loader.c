@@ -5442,6 +5442,28 @@ core0_idle_prepare(uint64_t this_mpidr, uint64_t kernel_mpidr)
 	    (uint64_t)(int64_t)loader_psci_osi_state, (uint64_t)loader_psci_osi_rc);
 }
 
+/*
+ * v25: once the kernel is gone (all its cores CPU_OFF), put the firmware back into Platform-Coordinated
+ * mode so whatever runs next (UEFI, another payload, a kernel started with core0_idle=0|1) never inherits
+ * OSI. DEN0022D §5.19: DENIED while any other core is still on -- harmless, the state stays OSI and the
+ * next core0_idle_prepare() retries.
+ */
+static void
+core0_idle_restore_pc(const char *why)
+{
+	int64_t rc;
+
+	if (loader_psci_osi_state != 1) {
+		return;
+	}
+	rc = psci_call(PSCI_SET_SUSPEND_MODE, 0, 0, 0);
+	if (rc == 0) {
+		loader_psci_osi_state = 0;
+		loader_psci_osi_rc = 0;
+	}
+	print("core0_idle: OSI -> PC after %s: rc=%x\n", why, (uint64_t)rc);
+}
+
 struct core0_gic_saved {
 	int armed;
 	uint64_t pmr, bpr1, cntv_ctl, cntv_cval;
@@ -7311,6 +7333,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 				return 1;
 			} else if (status != 0) {
 				/* the kernel was told it would be on that core (return path, device tree): no second try */
+				core0_idle_restore_pc("a kernel that did not start");
 				if (status == OTHER_CPU_NOT_STARTED) {
 					print("core %x was started but never arrived\n", kernel_mpidr);
 				} else {
@@ -7354,6 +7377,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			    (uint64_t)state);
 		}
 	}
+	core0_idle_restore_pc("the kernel came back");
 	recording_data = NULL;
 	recording_len = 0;
 	if (kernel_live != NULL && kernel_live->recording != 0 && checkpoint != CHECKPOINT_SELFTEST) {

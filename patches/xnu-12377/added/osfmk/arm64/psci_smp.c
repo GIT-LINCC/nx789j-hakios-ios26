@@ -86,6 +86,10 @@ static volatile uint32_t psci_idle_policy_flags;        /* bit0=interactive touc
 static volatile uint64_t psci_c4_ok, psci_cl5_ok, psci_cl5_c0_ok, psci_cl5_c1_ok;
 static volatile uint64_t psci_cl5_denied, psci_idle_errs, psci_wfi_skips;
 static volatile int64_t  psci_idle_last_err;
+static uint32_t psci_cl5_bright;                        /* v25: boot-arg psci_cl5_bright=1 also allows CL5 while lit */
+static uint64_t psci_cl5_win_ticks;                     /* v25: 1 s DENIED storm window in mach ticks */
+static volatile uint64_t psci_cl5_win_t0, psci_cl5_storm_trips;
+static volatile uint32_t psci_cl5_win_denied;
 
 /* H1_PSCI_CL5_PURE_START */
 /* ---- Pure Wave-5 adaptive PSCI C4 residency threshold (host-testable, FP_ARITH=0) ---- */
@@ -137,6 +141,41 @@ psci_classify_idle_rc_pure(uint32_t req_state, int64_t rc)
 	return -1;
 }
 /* H1_PSCI_CL5_PURE_END */
+
+/* V25_PSCI_CL5_GUARD_PURE_START */
+/*
+ * v25 core0_idle=2 hardening (host-testable, FP_ARITH=0):
+ *   - Cluster CL5 (2.1 ms entry / ~2 ms exit on SM8750) is requested only while the panel is dark, unless
+ *     boot-arg psci_cl5_bright=1: bright UI keeps the v24 C4-only latency profile.
+ *   - DENIED storm guard: more than PSCI_CL5_DENY_STORM_LIMIT benign OSI -3 answers inside one window pause
+ *     CL5 requests for the rest of that window (each -3 costs a second SMC for the C4 retry).
+ */
+#define PSCI_CL5_DENY_STORM_LIMIT       64u
+
+static inline bool
+psci_cl5_allowed_pure(bool dark, bool cl5_bright, uint64_t now, uint64_t win_t0, uint32_t win_denied,
+    uint64_t win_ticks)
+{
+	if (!dark && !cl5_bright) {
+		return false;
+	}
+	if (win_denied >= PSCI_CL5_DENY_STORM_LIMIT && win_ticks != 0u && now >= win_t0 && now - win_t0 < win_ticks) {
+		return false;
+	}
+	return true;
+}
+
+/* Account one benign -3 answer; returns the window's new DENIED count (a new window starts at 1). */
+static inline uint32_t
+psci_cl5_note_denied_pure(uint64_t now, uint64_t *win_t0, uint32_t win_denied, uint64_t win_ticks)
+{
+	if (*win_t0 == 0u || now < *win_t0 || now - *win_t0 >= win_ticks) {
+		*win_t0 = now;
+		return 1u;
+	}
+	return (win_denied < UINT32_MAX) ? win_denied + 1u : win_denied;
+}
+/* V25_PSCI_CL5_GUARD_PURE_END */
 #define PSCI_AFFINITY_OFF       1
 
 #define PSCI_SMP_START_SECONDS  5       /* how long a started core is waited for */
@@ -259,6 +298,8 @@ psci_smp_init(void)
 		    found ? "found" : "not found", found ? size : 0, psci_smp_loader_entry);
 		loader_log_line(line);
 		(void)PE_parse_boot_argn("psci_idle", &psci_idle_mode, sizeof(psci_idle_mode));
+		(void)PE_parse_boot_argn("psci_cl5_bright", &psci_cl5_bright, sizeof(psci_cl5_bright));
+		nanoseconds_to_absolutetime(NSEC_PER_SEC, &psci_cl5_win_ticks);
 		int64_t feat = psci_call(PSCI_FEATURES, PSCI_CPU_SUSPEND, 0, 0);
 		psci_idle_supported = (feat >= 0);
 		uint32_t dt_osi = 0u, dt_c0_idle = 0u;
@@ -291,9 +332,9 @@ psci_smp_init(void)
 		}
 		psci_cluster_mark_active(cpu_number(), true);
 		snprintf(line, sizeof(line),
-		    "hakios: psci_smp_init: CPU_SUSPEND feat=%lld (%#llx) psci_idle=%u osi=%lld(ldr=%u) cl5=%u core0_idle=%u\n",
+		    "hakios: psci_smp_init: CPU_SUSPEND feat=%lld (%#llx) psci_idle=%u osi=%lld(ldr=%u) cl5=%u core0_idle=%u cl5_bright=%u\n",
 		    feat, (unsigned long long)feat, psci_idle_mode, osi_rc, dt_osi,
-		    os_atomic_load(&psci_cl5_disabled, relaxed) ? 0u : 1u, psci_core0_idle_dt);
+		    os_atomic_load(&psci_cl5_disabled, relaxed) ? 0u : 1u, psci_core0_idle_dt, psci_cl5_bright);
 		loader_log_line(line);
 	}
 }
@@ -312,6 +353,7 @@ psci_smp_idle(uint64_t rem_ns)
 	volatile uint32_t *maskp = is_prime ? &psci_c1_active_mask : &psci_c0_active_mask;
 	uint32_t rem_active = 1u;
 	bool core0_susp = false;
+	bool cl5_block;
 
 	if (!psci_idle_supported || psci_idle_mode == 0 || os_atomic_load(&psci_smp_stopping, acquire)) {
 		return false;
@@ -322,9 +364,15 @@ psci_smp_idle(uint64_t rem_ns)
 		}
 		return false;
 	}
+	/* v25: CL5 only under loader OSI, while dark (or psci_cl5_bright=1), outside a DENIED storm window. */
+	cl5_block = os_atomic_load(&psci_cl5_disabled, relaxed) != 0u || !psci_osi_active;
+	if (!cl5_block) {
+		cl5_block = !psci_cl5_allowed_pure(dark, psci_cl5_bright != 0u, mach_absolute_time(),
+		    psci_cl5_win_t0, psci_cl5_win_denied, psci_cl5_win_ticks);
+	}
 	if (tracked) {
 		rem_active = __atomic_and_fetch(maskp, ~(1u << (unsigned)cpu), __ATOMIC_ACQ_REL);
-		if (!is_prime && rem_active == 0u && psci_osi_active && redwood_ufs_set_c0_xnu_idle != NULL) {
+		if (!is_prime && rem_active == 0u && !cl5_block && redwood_ufs_set_c0_xnu_idle != NULL) {
 			redwood_ufs_set_c0_xnu_idle(1u);
 			if (__atomic_load_n(maskp, __ATOMIC_ACQUIRE) != 0u) {
 				redwood_ufs_set_c0_xnu_idle(0u);
@@ -332,11 +380,10 @@ psci_smp_idle(uint64_t rem_ns)
 			}
 		}
 	}
-	if (!is_prime && rem_active == 0u && psci_osi_active && redwood_ufs_core0_is_suspended != NULL) {
+	if (!is_prime && rem_active == 0u && !cl5_block && redwood_ufs_core0_is_suspended != NULL) {
 		core0_susp = redwood_ufs_core0_is_suspended();
 	}
-	state = psci_select_idle_state_pure(psci_idle_mode, psci_osi_active,
-	    os_atomic_load(&psci_cl5_disabled, relaxed) != 0u,
+	state = psci_select_idle_state_pure(psci_idle_mode, psci_osi_active, cl5_block,
 	    os_atomic_load(&psci_c4_disabled, relaxed) != 0u,
 	    interactive, dark, is_prime, rem_active, core0_susp, rem_ns);
 	if (state == 0u) {
@@ -353,7 +400,18 @@ psci_smp_idle(uint64_t rem_ns)
 	int cls = psci_classify_idle_rc_pure(state, rc);
 	if (cls == 1 || cls == 2) {
 		if (cls == 1) {
+			uint64_t win_t0 = psci_cl5_win_t0;
+			uint32_t den;
+
 			os_atomic_inc(&psci_cl5_denied, relaxed);
+			/* v25 storm guard (racy by design: a heuristic shared by the cores, never a correctness gate) */
+			den = psci_cl5_note_denied_pure(mach_absolute_time(), &win_t0, psci_cl5_win_denied, psci_cl5_win_ticks);
+			psci_cl5_win_t0 = win_t0;
+			psci_cl5_win_denied = den;
+			if (den == PSCI_CL5_DENY_STORM_LIMIT) {
+				/* (no printf here: this is the idle path, interrupts masked) */
+				os_atomic_inc(&psci_cl5_storm_trips, relaxed);
+			}
 		} else {
 			psci_idle_last_err = rc;
 			os_atomic_inc(&psci_idle_errs, relaxed);
@@ -434,6 +492,15 @@ psci_smp_cl5_detail_stats(uint64_t *c0_cl5, uint64_t *c1_cl5, uint64_t *denied, 
 	if (c1_cl5) *c1_cl5 = os_atomic_load(&psci_cl5_c1_ok, relaxed);
 	if (denied) *denied = os_atomic_load(&psci_cl5_denied, relaxed);
 	if (osi_active) *osi_active = psci_osi_active ? 1u : 0u;
+}
+
+/* v25: CL5 DENIED storm-guard telemetry (trips = windows in which CL5 was paused; bright = psci_cl5_bright). */
+void psci_smp_cl5_guard_stats(uint64_t *trips, uint32_t *bright);
+void
+psci_smp_cl5_guard_stats(uint64_t *trips, uint32_t *bright)
+{
+	if (trips) *trips = os_atomic_load(&psci_cl5_storm_trips, relaxed);
+	if (bright) *bright = psci_cl5_bright;
 }
 
 /* A processor other than the boot processor says how far it has come. */

@@ -915,6 +915,7 @@ static struct block rsc = { "rsc", 0x18220000, 0x10000 };
 #define TCS_TRIGGER             (1u << 24)
 #define MSGID_WRITE_WAITED      (8u | 1u << 8 | 1u << 16)       /* four bytes, an answer wanted, a write */
 #define RPMH_TCS                0                       /* the first of the two for requests made at once */
+#define RPMH_ARC_LOG_FIRST      64u                     /* v25: successful cx.lvl/mx.lvl writes logged before going quiet */
 
 /* The level position RPMh takes for that rail and level; -1: not found. */
 static int
@@ -1224,8 +1225,19 @@ send:
 	lck_mtx_unlock(&rpmh_lock);
 	if (!done || mode != 0xffffffffu || (strcmp(name, "MC0") != 0 && strcmp(name, "SH0") != 0 &&
 	    strcmp(name, "SN0") != 0 && strcmp(name, "SN2") != 0 && strcmp(name, "SH1") != 0 && strcmp(name, "CN0") != 0)) {
-		printf("rpmh: %s (%#x): %u mV, %s, mode %u: %s\n", name, address, mv, enable ? "on" : "off", mode,
-		    done ? "done" : "NOT DONE");
+		/*
+		 * v25: the UFS dark NOM<->SVS cycle re-votes cx.lvl/mx.lvl for every write burst (~40% of all dark
+		 * console lines on v24-r5). Successful raw cx/mx level writes are logged for the first
+		 * RPMH_ARC_LOG_FIRST only; failures ("NOT DONE") and every other resource always print.
+		 */
+		static uint32_t rpmh_cxmx_logged;
+		bool quiet = done && mode == 0xffffffffu &&
+		    (strcmp(name, "cx.lvl") == 0 || strcmp(name, "mx.lvl") == 0) &&
+		    os_atomic_inc(&rpmh_cxmx_logged, relaxed) > RPMH_ARC_LOG_FIRST;
+		if (!quiet) {
+			printf("rpmh: %s (%#x): %u mV, %s, mode %u: %s\n", name, address, mv, enable ? "on" : "off", mode,
+			    done ? "done" : "NOT DONE");
+		}
 	}
 	return done != 0;
 }

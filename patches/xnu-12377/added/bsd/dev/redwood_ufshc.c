@@ -930,6 +930,7 @@ extern void ufshc_v24_on_resident(vm_offset_t gcc_page, uint32_t boot_lvl) __att
 extern bool ufshc_v24_needs_busy_wake(void) __attribute__((weak));
 extern void ufshc_v24_on_busy_locked(void) __attribute__((weak));
 extern void ufshc_v24_on_idle_locked(void) __attribute__((weak));
+extern bool ufshc_v24_hold_pending(void) __attribute__((weak));
 extern void ufshc_v24_on_quiesce(void) __attribute__((weak));
 
 static uint32_t
@@ -1005,6 +1006,13 @@ ufshc_power_idle_cb(__unused thread_call_param_t p0, __unused thread_call_param_
 			clock_interval_to_deadline(UFS_GATING_DELAY_MS, NSEC_PER_MSEC, &deadline);
 			(void)thread_call_enter_delayed(ufs_idle_call, deadline);
 		}
+	} else if (!ufs_bw_on && !hc_dead && !hc_closed && !ufs_power_quiesced &&
+	    os_atomic_load(&hc_in_flight, acquire) == 0 &&
+	    os_atomic_load(&ufs_io_in_flight, acquire) == 0 &&
+	    ufshc_v24_hold_pending != NULL && ufshc_v24_hold_pending() &&
+	    ufshc_v24_on_idle_locked != NULL) {
+		/* v25: the dark downscale hold has run out with the bandwidth already given back. */
+		ufshc_v24_on_idle_locked();
 	}
 	lck_mtx_unlock(&ufs_power_lock);
 }
@@ -1219,6 +1227,32 @@ ufs_v24_can_program_ah8(bool ah8_ready, bool panel_dark, uint64_t uptime_us,
 }
 /* ---- End pure v24 UFS dynamic RCG/VF & Auto-Hibern8 helpers ---- */
 
+/* ---- Pure v25 UFS dark downscale hold helpers (host-testable, FP_ARITH=0) ---- */
+/*
+ * v25 dark downscale hold: r5 dark logs show the NOM<->SVS cycle (2 RCG passes + 4 RPMh ARC votes + 12 BCM
+ * votes) running back-to-back for every small write burst. Optionally keep 403 MHz/NOM until the controller
+ * has been idle for hold_us, so a burst of I/Os costs one cycle. hold_us == 0 is the exact v24-r3 behaviour.
+ * Returns the microseconds still to wait (0 = downscale now).
+ */
+#define UFS_V24_DARK_HOLD_MS_DEFAULT    0u
+#define UFS_V24_DARK_HOLD_MS_MAX        10000u
+
+static inline uint64_t
+ufs_v24_dark_hold_remaining_us(uint64_t since_idle_us, uint64_t hold_us)
+{
+	if (hold_us == 0u || since_idle_us >= hold_us) {
+		return 0u;
+	}
+	return hold_us - since_idle_us;
+}
+
+static inline uint32_t
+ufs_v24_clamp_hold_ms(uint32_t ms)
+{
+	return ms > UFS_V24_DARK_HOLD_MS_MAX ? UFS_V24_DARK_HOLD_MS_MAX : ms;
+}
+/* ---- End pure v25 UFS dark downscale hold helpers ---- */
+
 extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
 
 static const uint32_t ufs_v24_rcg_offs[3] = { UFS_RCG_AXI, UFS_RCG_UNIPRO, UFS_RCG_ICE };
@@ -1237,6 +1271,9 @@ static uint32_t ufs_v24_scaled_down;
 static uint64_t ufs_v24_scale_dn, ufs_v24_scale_up;
 static uint32_t ufs_v24_scale_err;
 static uint32_t ufs_v24_io_err_latch;
+static uint32_t ufs_v24_dark_hold_ms = UFS_V24_DARK_HOLD_MS_DEFAULT;
+static bool ufs_v24_hold_pending;               /* (ufs_power_lock) a deferred dark downscale is armed */
+static uint64_t ufs_v24_hold_defer;
 
 static bool ufs_v24_ah8_en;
 static bool ufs_v24_cap_ah8;
@@ -1404,6 +1441,11 @@ ufshc_v24_on_resident(vm_offset_t gcc_page, uint32_t boot_lvl)
 
 	PE_parse_boot_argn("ufs_scale", &scale_arg, sizeof(scale_arg));
 	PE_parse_boot_argn("ufs_ah8", &ah8_arg, sizeof(ah8_arg));
+	{
+		uint32_t hold_ms = UFS_V24_DARK_HOLD_MS_DEFAULT;
+		PE_parse_boot_argn("ufs_dark_hold_ms", &hold_ms, sizeof(hold_ms));
+		ufs_v24_dark_hold_ms = ufs_v24_clamp_hold_ms(hold_ms);
+	}
 	ufs_v24_init_time = mach_absolute_time();
 	ufs_v24_scale_en = (scale_arg != 0u);
 	ufs_v24_ah8_en = (ah8_arg != 0u);
@@ -1456,10 +1498,10 @@ ufshc_v24_on_resident(vm_offset_t gcc_page, uint32_t boot_lvl)
 		ufs_v24_cur_ahit = ufs_v24_boot_ahit;
 		ufs_v24_ah8_ready = ufs_v24_ah8_en && ufs_v24_cap_ah8 &&
 		    ver >= 0x200u && (hce & 1u) != 0u;
-		hc_say("ufs: v24: scale=%u(rdy=%u,rcgs=%u) ah8=%u(cap=%u,ver=%#x,rdy=%u) boot_ahit=%#x ah8_cfg=%#x hwcg=%#x\n",
+		hc_say("ufs: v24: scale=%u(rdy=%u,rcgs=%u) ah8=%u(cap=%u,ver=%#x,rdy=%u) boot_ahit=%#x ah8_cfg=%#x hwcg=%#x dark_hold=%ums\n",
 		    ufs_v24_scale_en ? 1u : 0u, ufs_v24_scale_ready ? 1u : 0u, scalable,
 		    ufs_v24_ah8_en ? 1u : 0u, ufs_v24_cap_ah8 ? 1u : 0u, ver, ufs_v24_ah8_ready ? 1u : 0u,
-		    ufs_v24_boot_ahit, ufs_v24_boot_ah8_cfg, ufs_v24_hwcg_mask);
+		    ufs_v24_boot_ahit, ufs_v24_boot_ah8_cfg, ufs_v24_hwcg_mask, ufs_v24_dark_hold_ms);
 	}
 }
 
@@ -1467,6 +1509,13 @@ bool
 ufshc_v24_needs_busy_wake(void)
 {
 	return os_atomic_load(&ufs_v24_scaled_down, acquire) != 0u || ufs_v24_ah8_active;
+}
+
+/* v25: (ufs_power_lock) a dark downscale was deferred by the hold and the idle call is re-armed for it. */
+bool
+ufshc_v24_hold_pending(void)
+{
+	return ufs_v24_hold_pending;
 }
 
 void
@@ -1514,10 +1563,24 @@ ufshc_v24_on_idle_locked(void)
 	uint32_t utmrldbr = (ufs_v24_hc != 0) ? ufs_v24_hc_rd(UFSHC_UTMRLDBR) : 0u;
 	bool panel_dark = (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off());
 	uint64_t uptime_us = hc_us_since(ufs_v24_init_time);
+	bool can_dn = ufs_v24_can_downscale(ufs_v24_scale_ready, os_atomic_load(&ufs_v24_scaled_down, acquire) != 0u,
+	    panel_dark, uptime_us, hc_inf, io_inf, utrldbr, utmrldbr);
+	uint64_t hold_rem = can_dn ? ufs_v24_dark_hold_remaining_us(hc_us_since(os_atomic_load(&ufs_bw_last, relaxed)),
+	    (uint64_t)ufs_v24_dark_hold_ms * 1000ULL) : 0u;
 
+	ufs_v24_hold_pending = false;
+	if (can_dn && hold_rem != 0u) {
+		/* v25: controller idle for less than the dark hold: come back when it has been (or never, if I/O resumes). */
+		ufs_v24_hold_pending = true;
+		ufs_v24_hold_defer++;
+		if (ufs_idle_call != NULL) {
+			uint64_t deadline = 0;
+			clock_interval_to_deadline((uint32_t)hold_rem, NSEC_PER_USEC, &deadline);
+			(void)thread_call_enter_delayed(ufs_idle_call, deadline);
+		}
+	}
 	/* H7-1 (v24-r2): Dark-screen + post-boot (>=60 s) only: RCG 403->201.5 MHz FIRST, CX/MX NOM->SVS (128) SECOND */
-	if (ufs_v24_can_downscale(ufs_v24_scale_ready, os_atomic_load(&ufs_v24_scaled_down, acquire) != 0u,
-	    panel_dark, uptime_us, hc_inf, io_inf, utrldbr, utmrldbr)) {
+	else if (can_dn) {
 		bool switched[3] = { false, false, false };
 		bool ok = true;
 
@@ -1605,11 +1668,13 @@ ufshc_v24_sysctl_append(char *buf, size_t cap)
 	uint32_t cur_cfg = (ufs_v24_hc != 0) ? ufs_v24_hc_rd(UFSHC_UFS_AH8_CFG) : ufs_v24_boot_ah8_cfg;
 
 	return snprintf(buf, cap,
-	    " scaled=%u scale_dn=%llu scale_up=%llu scale_err=%u io_err_latch=%u cap_ah8=%u ah8_en=%u ahit=0x%x ah8_cfg=0x%x hwcg=0x%x",
+	    " scaled=%u scale_dn=%llu scale_up=%llu scale_err=%u io_err_latch=%u cap_ah8=%u ah8_en=%u ahit=0x%x ah8_cfg=0x%x hwcg=0x%x"
+	    " dark_hold_ms=%u hold_defer=%llu",
 	    os_atomic_load(&ufs_v24_scaled_down, relaxed) ? 1u : 0u,
 	    (unsigned long long)ufs_v24_scale_dn, (unsigned long long)ufs_v24_scale_up,
 	    ufs_v24_scale_err, ufs_v24_io_err_latch, ufs_v24_cap_ah8 ? 1u : 0u,
-	    ufs_v24_ah8_active ? 1u : 0u, cur_ahit, cur_cfg, ufs_v24_hwcg_mask);
+	    ufs_v24_ah8_active ? 1u : 0u, cur_ahit, cur_cfg, ufs_v24_hwcg_mask,
+	    ufs_v24_dark_hold_ms, (unsigned long long)ufs_v24_hold_defer);
 }
 
 static struct hc_slot *

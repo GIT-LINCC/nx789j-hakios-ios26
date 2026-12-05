@@ -1672,6 +1672,20 @@ sysctl_nx789j_cpu_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	    c0_m, c0_fb, (unsigned long long)c0_c4, (unsigned long long)c0_cl5,
 	    (unsigned long long)c0_sgi, (unsigned long long)c0_tmr,
 	    (unsigned long long)c0_err, (long long)c0_lerr, (unsigned long long)c0_st);
+	if (len > 0 && (size_t)len < sizeof(buf) - 1u) {
+		/* v25: CL5 storm-guard trips + psci_cl5_bright (appended: existing keys keep their order) */
+		extern void psci_smp_cl5_guard_stats(uint64_t *trips, uint32_t *bright) __attribute__((weak));
+		uint64_t g_trips = 0;
+		uint32_t g_bright = 0;
+		if (psci_smp_cl5_guard_stats != NULL) {
+			psci_smp_cl5_guard_stats(&g_trips, &g_bright);
+		}
+		int extra = snprintf(buf + len, sizeof(buf) - (size_t)len, " cl5_storm=%llu cl5_bright=%u",
+		    (unsigned long long)g_trips, g_bright);
+		if (extra > 0) {
+			len += extra;
+		}
+	}
 	if (len < 0) {
 		return EINVAL;
 	}
