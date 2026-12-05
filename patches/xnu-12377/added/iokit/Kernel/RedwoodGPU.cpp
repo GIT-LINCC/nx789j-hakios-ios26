@@ -39,8 +39,10 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOSubMemoryDescriptor.h>
 #include <kern/clock.h>
+#include <kern/thread.h>
 #include <mach/mach_time.h>
 #include <mach/vm_param.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 
 #include "MiniIOSurface.h"
@@ -48,6 +50,11 @@
 extern "C" unsigned int vm_page_free_count, vm_page_wire_count;
 
 extern "C" void redwood_tl(const char * format, ...) __printflike(1, 2);
+extern "C" kern_return_t kernel_thread_start_priority(
+	thread_continue_t continuation,
+	void * parameter,
+	integer_t priority,
+	thread_t * new_thread);
 
 extern "C" {
 /* bsd/dev/redwood_adreno.c ("the GPU kept on"; declared in bsd/sys/redwood_input.h, which is not seen from here) */
@@ -755,6 +762,465 @@ tunnel(const uint32_t * words, size_t size)
 	return kIOReturnSuccess;
 }
 
+/*
+ * Global asynchronous pre-zeroing reclaim pool (Phase G11-G1):
+ * Eliminates 4.3-9.6 ms synchronous single-core 32 MiB buffer allocation/zeroing spikes in gemNew()
+ * when a new or newly-woken process allocates large GPU buffers (e.g. cold app launch / MapKit).
+ *
+ * Concurrency & isolation invariants:
+ *  1. Strict two-queue separation: dirty descriptors enter pending[] ONLY after SMMU unmap + TLB
+ *     flush and ONLY when getRetainCount() == 1 (zero lingering user IOMemoryMap). Only the low-
+ *     priority background worker ("redwood-gpu-zpool") zeroes + dc-civac-flushes a descriptor
+ *     outside all locks and commits it into ready[]. gemNew() pops EXCLUSIVELY from ready[].
+ *  2. Disjoint lock domains: gZeroPoolLock is NEVER acquired while holding gGPULock, and gGPULock
+ *     is NEVER acquired while holding gZeroPoolLock. Buffers staged under gGPULock are submitted
+ *     to gZeroPoolLock only after IOLockUnlock(gGPULock) (and after dada_gpu_tlb_flush()).
+ *  3. No heavy work or descriptor release under gZeroPoolLock: bzero, dc civac, IOLog, and
+ *     IOBufferMemoryDescriptor::release() ALWAYS execute outside gZeroPoolLock.
+ *  4. Hard memory cap <= 128 MiB across pending + in-flight + ready; immediate full drain on
+ *     reclaimMemory() (VM pressure) and RedwoodGPUStop() (shutdown) with monotonic drain_gen so
+ *     in-flight worker items are released instead of re-entering ready[].
+ */
+static TUNABLE(uint32_t, gGPUZeroPool, "gpu_zero_pool", 1);
+
+/* BEGIN REDWOOD_ZPOOL_CORE */
+#define GPU_ZPOOL_SLOTS         8u
+#define GPU_ZPOOL_MIN_BYTES     (4ull << 20)
+#define GPU_ZPOOL_MAX_ITEM      (32ull << 20)
+#define GPU_ZPOOL_MAX_BYTES     (128ull << 20)
+
+struct redwood_zpool_item {
+	void *          handle;
+	uint64_t        size;
+};
+
+struct redwood_zpool_core {
+	struct redwood_zpool_item       pending[GPU_ZPOOL_SLOTS];
+	uint32_t                        pending_count;
+	uint64_t                        pending_bytes;
+	struct redwood_zpool_item       ready[GPU_ZPOOL_SLOTS];
+	uint32_t                        ready_count;
+	uint64_t                        ready_bytes;
+	uint64_t                        in_flight_bytes;
+	uint64_t                        drain_gen;
+	bool                            shutdown;
+	uint64_t                        pool_hit;
+	uint64_t                        pool_miss;
+	uint64_t                        async_zeroed;
+	uint64_t                        enqueued;
+	uint64_t                        dropped_full;
+	uint64_t                        drained;
+};
+
+static inline bool
+redwood_zpool_size_ok(uint64_t size)
+{
+	return size >= GPU_ZPOOL_MIN_BYTES && size <= GPU_ZPOOL_MAX_ITEM && (size & 4095ull) == 0;
+}
+
+static inline uint64_t
+redwood_zpool_total_bytes(const struct redwood_zpool_core * c)
+{
+	return c->pending_bytes + c->in_flight_bytes + c->ready_bytes;
+}
+
+static inline bool
+redwood_zpool_enqueue_pending(struct redwood_zpool_core * c, void * handle, uint64_t size, bool enabled)
+{
+	if (!enabled || c->shutdown || handle == NULL || !redwood_zpool_size_ok(size)) {
+		return false;
+	}
+	if (c->pending_count >= GPU_ZPOOL_SLOTS ||
+	    redwood_zpool_total_bytes(c) + size > GPU_ZPOOL_MAX_BYTES) {
+		c->dropped_full++;
+		return false;
+	}
+	c->pending[c->pending_count].handle = handle;
+	c->pending[c->pending_count].size = size;
+	c->pending_count++;
+	c->pending_bytes += size;
+	c->enqueued++;
+	return true;
+}
+
+static inline bool
+redwood_zpool_pop_pending(struct redwood_zpool_core * c, struct redwood_zpool_item * out, uint64_t * out_gen)
+{
+	if (c->shutdown || c->pending_count == 0) {
+		return false;
+	}
+	*out = c->pending[0];
+	for (uint32_t i = 1; i < c->pending_count; i++) {
+		c->pending[i - 1] = c->pending[i];
+	}
+	c->pending_count--;
+	c->pending[c->pending_count].handle = NULL;
+	c->pending[c->pending_count].size = 0;
+	c->pending_bytes = c->pending_bytes >= out->size ? (c->pending_bytes - out->size) : 0;
+	c->in_flight_bytes += out->size;
+	*out_gen = c->drain_gen;
+	return true;
+}
+
+static inline bool
+redwood_zpool_commit_clean(struct redwood_zpool_core * c, void * handle, uint64_t size, uint64_t pop_gen,
+    bool zeroed_ok, bool enabled)
+{
+	c->in_flight_bytes = c->in_flight_bytes >= size ? (c->in_flight_bytes - size) : 0;
+	if (!zeroed_ok || !enabled || c->shutdown || c->drain_gen != pop_gen || handle == NULL ||
+	    !redwood_zpool_size_ok(size)) {
+		return false;
+	}
+	if (c->ready_count >= GPU_ZPOOL_SLOTS ||
+	    redwood_zpool_total_bytes(c) + size > GPU_ZPOOL_MAX_BYTES) {
+		c->dropped_full++;
+		return false;
+	}
+	c->ready[c->ready_count].handle = handle;
+	c->ready[c->ready_count].size = size;
+	c->ready_count++;
+	c->ready_bytes += size;
+	c->async_zeroed++;
+	return true;
+}
+
+static inline void *
+redwood_zpool_take_clean(struct redwood_zpool_core * c, uint64_t size, bool enabled)
+{
+	if (!enabled || c->shutdown || !redwood_zpool_size_ok(size)) {
+		return NULL;
+	}
+	for (uint32_t i = c->ready_count; i > 0; i--) {
+		uint32_t idx = i - 1;
+		if (c->ready[idx].size == size) {
+			void * handle = c->ready[idx].handle;
+			for (uint32_t j = idx + 1; j < c->ready_count; j++) {
+				c->ready[j - 1] = c->ready[j];
+			}
+			c->ready_count--;
+			c->ready[c->ready_count].handle = NULL;
+			c->ready[c->ready_count].size = 0;
+			c->ready_bytes = c->ready_bytes >= size ? (c->ready_bytes - size) : 0;
+			c->pool_hit++;
+			return handle;
+		}
+	}
+	c->pool_miss++;
+	return NULL;
+}
+
+static inline uint32_t
+redwood_zpool_drain(struct redwood_zpool_core * c, struct redwood_zpool_item * out, uint32_t out_cap,
+    bool mark_shutdown, uint64_t * out_bytes)
+{
+	uint32_t n = 0;
+	uint64_t freed = 0;
+
+	c->drain_gen++;
+	if (mark_shutdown) {
+		c->shutdown = true;
+	}
+	for (uint32_t i = 0; i < c->ready_count && n < out_cap; i++) {
+		out[n++] = c->ready[i];
+		freed += c->ready[i].size;
+		c->ready[i].handle = NULL;
+		c->ready[i].size = 0;
+	}
+	c->ready_count = 0;
+	c->ready_bytes = 0;
+	for (uint32_t i = 0; i < c->pending_count && n < out_cap; i++) {
+		out[n++] = c->pending[i];
+		freed += c->pending[i].size;
+		c->pending[i].handle = NULL;
+		c->pending[i].size = 0;
+	}
+	c->pending_count = 0;
+	c->pending_bytes = 0;
+	c->drained += n;
+	if (out_bytes != NULL) {
+		*out_bytes = freed;
+	}
+	return n;
+}
+/* END REDWOOD_ZPOOL_CORE */
+
+#define GPU_ZPOOL_BATCH_MAX     16u
+
+struct gpu_zpool_batch_item {
+	IOBufferMemoryDescriptor *      memory;
+	uint64_t                        size;
+};
+
+struct gpu_zpool_batch {
+	struct gpu_zpool_batch_item     items[GPU_ZPOOL_BATCH_MAX];
+	uint32_t                        count;
+};
+
+static IOLock * gZeroPoolLock;
+static struct redwood_zpool_core gZeroPoolCore;
+static bool gZeroPoolWorkerRunning;
+
+/* Stage an unmapped, GPU-idle buffer under gGPULock without touching gZeroPoolLock. */
+static inline bool
+gpuZeroPoolStage(struct gpu_zpool_batch * batch, IOMemoryDescriptor * memory, uint64_t size, uint32_t flags)
+{
+	if (batch == NULL || memory == NULL || gZeroPoolLock == NULL || gGPUZeroPool == 0 || gGPUCached) {
+		return false;
+	}
+	if ((flags & GPU_BUFFER_HOST) != 0 || !redwood_zpool_size_ok(size) ||
+	    batch->count >= GPU_ZPOOL_BATCH_MAX) {
+		return false;
+	}
+	IOBufferMemoryDescriptor * buf = OSDynamicCast(IOBufferMemoryDescriptor, memory);
+	if (buf == NULL || (uint64_t) buf->getLength() != size) {
+		return false;
+	}
+	/* Refuse if any userland IOMemoryMap or external retain still references this descriptor. */
+	if (buf->getRetainCount() != 1) {
+		return false;
+	}
+	batch->items[batch->count].memory = buf;
+	batch->items[batch->count].size = size;
+	batch->count++;
+	return true;
+}
+
+/* Submit staged buffers to pending_zero OUTSIDE gGPULock (and after SMMU TLB flush). */
+static void
+gpuZeroPoolSubmitBatch(struct gpu_zpool_batch * batch)
+{
+	if (batch == NULL || batch->count == 0) {
+		return;
+	}
+	bool wake = false;
+	if (gZeroPoolLock != NULL) {
+		IOLockLock(gZeroPoolLock);
+		for (uint32_t i = 0; i < batch->count; i++) {
+			if (batch->items[i].memory != NULL &&
+			    redwood_zpool_enqueue_pending(&gZeroPoolCore, batch->items[i].memory,
+			        batch->items[i].size, gGPUZeroPool != 0 && !gGPUCached && gZeroPoolWorkerRunning)) {
+				batch->items[i].memory = NULL;
+				wake = true;
+			}
+		}
+		if (wake) {
+			IOLockWakeup(gZeroPoolLock, &gZeroPoolCore, true);
+		}
+		IOLockUnlock(gZeroPoolLock);
+	}
+	/* Release any rejected items completely outside all locks. */
+	for (uint32_t i = 0; i < batch->count; i++) {
+		if (batch->items[i].memory != NULL) {
+			batch->items[i].memory->release();
+			batch->items[i].memory = NULL;
+		}
+	}
+	batch->count = 0;
+}
+
+/* Pop a pre-zeroed, dc-civac-flushed descriptor from ready_clean OUTSIDE gGPULock. */
+static IOBufferMemoryDescriptor *
+gpuZeroPoolTake(uint64_t size)
+{
+	if (gZeroPoolLock == NULL || gGPUZeroPool == 0 || gGPUCached || !redwood_zpool_size_ok(size)) {
+		return NULL;
+	}
+	IOLockLock(gZeroPoolLock);
+	void * handle = redwood_zpool_take_clean(&gZeroPoolCore, size, gGPUZeroPool != 0 && !gGPUCached);
+	IOLockUnlock(gZeroPoolLock);
+	return (IOBufferMemoryDescriptor *) handle;
+}
+
+/* Drain ready_clean + pending_zero OUTSIDE gGPULock; release descriptors outside all locks. */
+static uint64_t
+gpuZeroPoolDrain(bool markShutdown)
+{
+	struct redwood_zpool_item drained[2 * GPU_ZPOOL_SLOTS];
+	uint32_t count = 0;
+	uint64_t freed = 0;
+
+	if (gZeroPoolLock == NULL) {
+		return 0;
+	}
+	IOLockLock(gZeroPoolLock);
+	count = redwood_zpool_drain(&gZeroPoolCore, drained, 2 * GPU_ZPOOL_SLOTS, markShutdown, &freed);
+	if (markShutdown) {
+		IOLockWakeup(gZeroPoolLock, &gZeroPoolCore, false);
+	}
+	IOLockUnlock(gZeroPoolLock);
+	for (uint32_t i = 0; i < count; i++) {
+		if (drained[i].handle != NULL) {
+			((IOBufferMemoryDescriptor *) drained[i].handle)->release();
+		}
+	}
+	return freed;
+}
+
+static void
+redwood_gpu_zpool_worker(void * arg __unused, wait_result_t wr __unused)
+{
+	IOLockLock(gZeroPoolLock);
+	while (!gZeroPoolCore.shutdown) {
+		struct redwood_zpool_item item;
+		uint64_t popGen = 0;
+
+		if (!redwood_zpool_pop_pending(&gZeroPoolCore, &item, &popGen)) {
+			IOLockSleep(gZeroPoolLock, &gZeroPoolCore, THREAD_UNINT);
+			continue;
+		}
+		IOLockUnlock(gZeroPoolLock);
+
+		IOBufferMemoryDescriptor * mem = (IOBufferMemoryDescriptor *) item.handle;
+		bool zeroedOk = false;
+		IOMemoryMap * passing = mem->map(kIOMapAnywhere | kIOMapDefaultCache);
+		if (passing != NULL) {
+			bzero((void *) passing->getVirtualAddress(), (size_t) item.size);
+			redwood_gpu_to_memory((void *) passing->getVirtualAddress(), item.size);
+			redwood_gpu_to_memory(NULL, 0);
+			passing->release();
+			zeroedOk = true;
+		}
+
+		IOLockLock(gZeroPoolLock);
+		bool kept = redwood_zpool_commit_clean(&gZeroPoolCore, item.handle, item.size, popGen,
+		    zeroedOk, gGPUZeroPool != 0 && !gGPUCached);
+		if (!kept) {
+			IOLockUnlock(gZeroPoolLock);
+			mem->release();
+			IOLockLock(gZeroPoolLock);
+		}
+	}
+	gZeroPoolWorkerRunning = false;
+	IOLockWakeup(gZeroPoolLock, &gZeroPoolWorkerRunning, false);
+	IOLockUnlock(gZeroPoolLock);
+	thread_terminate(current_thread());
+}
+
+static void
+gpuZeroPoolStart(void)
+{
+	gZeroPoolLock = IOLockAlloc();
+	if (gZeroPoolLock == NULL) {
+		return;
+	}
+	bzero(&gZeroPoolCore, sizeof(gZeroPoolCore));
+	gZeroPoolWorkerRunning = false;
+	if (gGPUZeroPool == 0 || gGPUCached) {
+		return;
+	}
+	IOLockLock(gZeroPoolLock);
+	gZeroPoolWorkerRunning = true;
+	IOLockUnlock(gZeroPoolLock);
+	thread_t worker = THREAD_NULL;
+	/* Priority 46 == XNU BASEPRI_BACKGROUND: below BASEPRI_KERNEL (81) & UI compositor threads. */
+	if (kernel_thread_start_priority(&redwood_gpu_zpool_worker, NULL, 46, &worker) == KERN_SUCCESS) {
+		thread_set_thread_name(worker, "redwood-gpu-zpool");
+		thread_deallocate(worker);
+		IOLog("RedwoodGPU: async zero-pool active (cap=%llu MB, item=%llu-%llu MB)\n",
+		    GPU_ZPOOL_MAX_BYTES >> 20, GPU_ZPOOL_MIN_BYTES >> 20, GPU_ZPOOL_MAX_ITEM >> 20);
+	} else {
+		IOLockLock(gZeroPoolLock);
+		gZeroPoolWorkerRunning = false;
+		gZeroPoolCore.shutdown = true;
+		IOLockUnlock(gZeroPoolLock);
+		IOLog("RedwoodGPU: async zero-pool worker failed to start (disabled)\n");
+	}
+}
+
+static void
+gpuZeroPoolStop(void)
+{
+	if (gZeroPoolLock == NULL) {
+		return;
+	}
+	(void)gpuZeroPoolDrain(true);
+	uint64_t deadline = 0;
+	clock_interval_to_deadline(2, NSEC_PER_SEC, &deadline);
+	IOLockLock(gZeroPoolLock);
+	while (gZeroPoolWorkerRunning) {
+		if (IOLockSleepDeadline(gZeroPoolLock, &gZeroPoolWorkerRunning, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
+			break;
+		}
+	}
+	IOLockUnlock(gZeroPoolLock);
+}
+
+static int
+sysctl_redwood_gpu_zpool_u64 SYSCTL_HANDLER_ARGS
+{
+	uint64_t val = 0;
+
+	(void)oidp;
+	(void)arg1;
+	if (req->newptr != USER_ADDR_NULL) {
+		return EPERM;
+	}
+	if (gZeroPoolLock != NULL) {
+		IOLockLock(gZeroPoolLock);
+		if (arg2 == 0) {
+			val = gZeroPoolCore.pool_hit;
+		} else if (arg2 == 1) {
+			val = gZeroPoolCore.pool_miss;
+		} else if (arg2 == 2) {
+			val = gZeroPoolCore.async_zeroed;
+		}
+		IOLockUnlock(gZeroPoolLock);
+	}
+	return SYSCTL_OUT(req, &val, sizeof(val));
+}
+
+static int
+sysctl_redwood_gpu_zpool_stats SYSCTL_HANDLER_ARGS
+{
+	struct redwood_zpool_core snap;
+	char buf[224];
+
+	(void)oidp;
+	(void)arg1;
+	(void)arg2;
+	if (req->newptr != USER_ADDR_NULL) {
+		return EPERM;
+	}
+	bzero(&snap, sizeof(snap));
+	if (gZeroPoolLock != NULL) {
+		IOLockLock(gZeroPoolLock);
+		snap = gZeroPoolCore;
+		IOLockUnlock(gZeroPoolLock);
+	}
+	int len = snprintf(buf, sizeof(buf),
+	    "enabled=%u cap_mb=%llu ready=%u(%lluMB) pending=%u(%lluMB) inflight=%lluMB "
+	    "hit=%llu miss=%llu zeroed=%llu enq=%llu drop=%llu drain=%llu",
+	    (gGPUZeroPool != 0 && !gGPUCached && !snap.shutdown) ? 1u : 0u,
+	    (unsigned long long)(GPU_ZPOOL_MAX_BYTES >> 20),
+	    snap.ready_count, (unsigned long long)(snap.ready_bytes >> 20),
+	    snap.pending_count, (unsigned long long)(snap.pending_bytes >> 20),
+	    (unsigned long long)(snap.in_flight_bytes >> 20),
+	    (unsigned long long)snap.pool_hit,
+	    (unsigned long long)snap.pool_miss,
+	    (unsigned long long)snap.async_zeroed,
+	    (unsigned long long)snap.enqueued,
+	    (unsigned long long)snap.dropped_full,
+	    (unsigned long long)snap.drained);
+	if (len < 0) {
+		return EINVAL;
+	}
+	size_t outLen = (size_t)len < sizeof(buf) ? (size_t)len + 1 : sizeof(buf);
+	return SYSCTL_OUT(req, buf, outLen);
+}
+
+static SYSCTL_PROC(_hw, OID_AUTO, redwood_gpu_zpool_hit,
+    CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_redwood_gpu_zpool_u64, "Q", "RedwoodGPU async zero-pool hits");
+static SYSCTL_PROC(_hw, OID_AUTO, redwood_gpu_zpool_miss,
+    CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 1, sysctl_redwood_gpu_zpool_u64, "Q", "RedwoodGPU async zero-pool misses");
+static SYSCTL_PROC(_hw, OID_AUTO, redwood_gpu_zpool_zeroed,
+    CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 2, sysctl_redwood_gpu_zpool_u64, "Q", "RedwoodGPU async zero-pool buffers pre-zeroed");
+static SYSCTL_PROC(_hw, OID_AUTO, redwood_gpu_zpool_stats,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_redwood_gpu_zpool_stats, "A", "RedwoodGPU async zero-pool summary");
+
 void
 RedwoodGPUStart(void)
 {
@@ -767,6 +1233,7 @@ RedwoodGPUStart(void)
 	hakios_cputop_start();                         /* (boot-arg cputop=S: who the CPUs work for; bsd/dev/hakios_cputop.c) */
 	gGPUFairMs = MIN(gGPUFairMs, 500u);             /* (a wait of a second is taken for a GPU that has stopped: gpuWait) */
 	gGPULock = IOLockAlloc();
+	gpuZeroPoolStart();
 	{
 		uint32_t megabytes = 0;
 
@@ -802,6 +1269,7 @@ RedwoodGPUStop(void)
 	IOLockLock(gGPULock);
 	redwood_gpu_stop();
 	IOLockUnlock(gGPULock);
+	gpuZeroPoolStop();
 }
 
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
@@ -858,7 +1326,7 @@ struct gpu_kept {
 };
 #define GPU_KEPT                96
 #define GPU_KEPT_BYTES          (160ull << 20)
-#define GPU_KEPT_SECONDS        60              /* a buffer not asked for again in so long is let go */
+#define GPU_KEPT_SECONDS        120             /* G2: 60s -> 120s so warm compositor/app BOs survive idle gaps */
 #define GPU_KEEP_FROM           (16u << 10)     /* reuse >= 16 KiB BOs to cut wired alloc + SMMU map churn */
 #define GPU_CLIENTS             64              /* live clients tracked for cross-client VA & wired memory reclaim */
 #define GPU_RECLAIM_WAIT_MS     50              /* max wait for in-flight retired buffers during VA reclaim */
@@ -900,12 +1368,13 @@ class RedwoodGPUUserClient : public IOUserClient
 	uint64_t reclaimMemory(uint64_t needed);
 	struct gpu_buffer * newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint64_t size, uint32_t flags, uint32_t * handle,
 	    uint64_t shift = 0, uint64_t length = 0);
-	void freeBuffer(struct gpu_buffer * b);
-	bool keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_t address, uint64_t size, uint32_t flags);
+	void freeBuffer(struct gpu_buffer * b, struct gpu_zpool_batch * batch = NULL);
+	bool keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_t address, uint64_t size, uint32_t flags,
+	    struct gpu_zpool_batch * batch = NULL);
 	IOReturn hostBuffer(struct redwood_host * request);
-	void dropKept(struct gpu_kept * k);
-	void dropKeptDeferred(struct gpu_kept * k);
-	void reap(void);
+	void dropKept(struct gpu_kept * k, struct gpu_zpool_batch * batch = NULL);
+	void dropKeptDeferred(struct gpu_kept * k, struct gpu_zpool_batch * batch = NULL);
+	void reap(struct gpu_zpool_batch * batch = NULL);
 	IOReturn gemNew(struct msm_gem_new * request);
 	IOReturn surfaceBuffer(struct redwood_surface * request);
 	IOReturn clientSurfaceBuffer(MiniIOSurface * s, struct redwood_surface * request, uint64_t began);
@@ -980,7 +1449,7 @@ RedwoodGPUUserClient::start(IOService * provider)
  * written, and must not be somebody else's by then.
  */
 void
-RedwoodGPUUserClient::freeBuffer(struct gpu_buffer * b)
+RedwoodGPUUserClient::freeBuffer(struct gpu_buffer * b, struct gpu_zpool_batch * batch)
 {
 	bool busy = redwood_gpu_ready() && b->fence != 0 && !redwood_gpu_done(b->fence);
 
@@ -1010,7 +1479,7 @@ RedwoodGPUUserClient::freeBuffer(struct gpu_buffer * b)
 			if (said++ < 8) {
 				IOLog("RedwoodGPU: the GPU is not done with what it was given: a buffer of %llu bytes stays its own\n", b->size);
 			}
-		} else if (b->surface == NULL && redwood_gpu_ready() && keep(b->memory, b->kernel, b->address, b->size, b->flags)) {
+		} else if (b->surface == NULL && redwood_gpu_ready() && keep(b->memory, b->kernel, b->address, b->size, b->flags, batch)) {
 			b->memory = NULL;               /* (now the kept one's) */
 		} else if (redwood_gpu_ready()) {
 			redwood_gpu_unmap(b->address, b->size);
@@ -1020,7 +1489,12 @@ RedwoodGPUUserClient::freeBuffer(struct gpu_buffer * b)
 			b->map->release();
 		}
 		if (b->memory != NULL) {
-			b->memory->release();
+			if (!busy && b->surface == NULL && b->map == NULL && redwood_gpu_ready() &&
+			    gpuZeroPoolStage(batch, b->memory, b->size, b->flags)) {
+				b->memory = NULL;
+			} else {
+				b->memory->release();
+			}
 		}
 		if (b->surface != NULL) {
 			MiniIOSurfaceDrop(b->surface);
@@ -1034,7 +1508,7 @@ RedwoodGPUUserClient::freeBuffer(struct gpu_buffer * b)
 
 /* The buffers that were given back early and that the GPU is done with now: freed. With the lock held. */
 void
-RedwoodGPUUserClient::reap(void)
+RedwoodGPUUserClient::reap(struct gpu_zpool_batch * batch)
 {
 	for (uint32_t i = 0; i < fLeftCount;) {
 		struct gpu_left * left = &fLeft[i];
@@ -1044,7 +1518,7 @@ RedwoodGPUUserClient::reap(void)
 			continue;
 		}
 		if (left->surface == NULL && redwood_gpu_ready() &&
-		    keep(left->memory, left->kernel, left->address, left->size, left->flags)) {
+		    keep(left->memory, left->kernel, left->address, left->size, left->flags, batch)) {
 			left->memory = NULL;
 		} else if (redwood_gpu_ready()) {
 			redwood_gpu_unmap(left->address, left->size);
@@ -1054,7 +1528,12 @@ RedwoodGPUUserClient::reap(void)
 			left->map->release();
 		}
 		if (left->memory != NULL) {
-			left->memory->release();
+			if (left->surface == NULL && left->map == NULL && redwood_gpu_ready() &&
+			    gpuZeroPoolStage(batch, left->memory, left->size, left->flags)) {
+				left->memory = NULL;
+			} else {
+				left->memory->release();
+			}
 		}
 		if (left->surface != NULL) {
 			MiniIOSurfaceDrop(left->surface);
@@ -1067,6 +1546,8 @@ IOReturn
 RedwoodGPUUserClient::clientClose(void)
 {
 	if (fBuffers != NULL) {
+		struct gpu_zpool_batch zbatch = {};
+
 		IOLockLock(gGPULock);
 		fClosed = true;
 		enlist(false);
@@ -1076,14 +1557,14 @@ RedwoodGPUUserClient::clientClose(void)
 		}
 		for (uint32_t i = 0; i < GPU_BUFFERS; i++) {
 			if (fBuffers[i].memory != NULL) {
-				freeBuffer(&fBuffers[i]);
+				freeBuffer(&fBuffers[i], &zbatch);
 			}
 		}
-		reap();
+		reap(&zbatch);
 		bool unmappedKept = false;
 		for (uint32_t i = 0; i < GPU_KEPT; i++) {
 			if (fKept[i].memory != NULL) {
-				dropKeptDeferred(&fKept[i]);
+				dropKeptDeferred(&fKept[i], &zbatch);
 				unmappedKept = true;
 			}
 		}
@@ -1094,6 +1575,8 @@ RedwoodGPUUserClient::clientClose(void)
 			IOLog("RedwoodGPU: the GPU is not done with %u buffers of a program that is gone: they stay its own\n", fLeftCount);
 		}
 		IOLockUnlock(gGPULock);
+		/* Submit to pending_zero strictly after SMMU TLB flush and outside gGPULock. */
+		gpuZeroPoolSubmitBatch(&zbatch);
 	}
 	if (!isInactive()) {
 		terminate();
@@ -1316,6 +1799,9 @@ RedwoodGPUUserClient::reclaimMemory(uint64_t needed)
 	uint32_t given = 0, clients = 0;
 	bool sawSelf = false, needTlbFlush = false;
 
+	/* First drain idle global async zero-pool outside gGPULock to return wired pages to XNU VM. */
+	kept += gpuZeroPoolDrain(false);
+
 	IOLockLock(gGPULock);
 	for (uint32_t i = 0; i <= GPU_CLIENTS; i++) {
 		RedwoodGPUUserClient * c = i < GPU_CLIENTS ? gGPUClients[i] : (sawSelf ? NULL : this);
@@ -1481,7 +1967,7 @@ RedwoodGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint
 
 /* With the lock held. */
 void
-RedwoodGPUUserClient::dropKept(struct gpu_kept * k)
+RedwoodGPUUserClient::dropKept(struct gpu_kept * k, struct gpu_zpool_batch * batch)
 {
 	if (k->memory == NULL) {
 		return;
@@ -1490,14 +1976,16 @@ RedwoodGPUUserClient::dropKept(struct gpu_kept * k)
 		redwood_gpu_unmap(k->address, k->size);
 		redwood_gpu_address_free(k->address, k->size);
 	}
-	k->memory->release();
+	if (!redwood_gpu_ready() || !gpuZeroPoolStage(batch, k->memory, k->size, k->flags)) {
+		k->memory->release();
+	}
 	k->memory = NULL;
 	fKeptBytes -= k->size;
 }
 
 /* With the lock held: unmap PTEs without per-BO SMMU TLB sync; caller invokes dada_gpu_tlb_flush() once. */
 void
-RedwoodGPUUserClient::dropKeptDeferred(struct gpu_kept * k)
+RedwoodGPUUserClient::dropKeptDeferred(struct gpu_kept * k, struct gpu_zpool_batch * batch)
 {
 	if (k->memory == NULL) {
 		return;
@@ -1510,14 +1998,17 @@ RedwoodGPUUserClient::dropKeptDeferred(struct gpu_kept * k)
 		}
 		redwood_gpu_address_free(k->address, k->size);
 	}
-	k->memory->release();
+	if (!redwood_gpu_ready() || !gpuZeroPoolStage(batch, k->memory, k->size, k->flags)) {
+		k->memory->release();
+	}
 	k->memory = NULL;
 	fKeptBytes -= k->size;
 }
 
 /* With the lock held, the GPU done with the buffer: kept if it is worth it (those kept longest make way). */
 bool
-RedwoodGPUUserClient::keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_t address, uint64_t size, uint32_t flags)
+RedwoodGPUUserClient::keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_t address, uint64_t size, uint32_t flags,
+    struct gpu_zpool_batch * batch)
 {
 	if (flags & GPU_BUFFER_HOST) {
 		return false;                   /* the program's own pages: never another's */
@@ -1542,7 +2033,7 @@ RedwoodGPUUserClient::keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64
 		if (place != NULL && fKeptBytes + size <= GPU_KEPT_BYTES) {
 			break;
 		}
-		dropKept(oldest);
+		dropKept(oldest, batch);
 	}
 	place->memory = memory;
 	place->kernel = kernel != NULL ? kernel : (uint8_t *) OSDynamicCast(IOBufferMemoryDescriptor, memory)->getBytesNoCopy();
@@ -1559,7 +2050,8 @@ RedwoodGPUUserClient::gemNew(struct msm_gem_new * request)
 {
 	uint64_t size = round_page_64(request->size), began = mach_absolute_time();
 	struct gpu_buffer * b;
-	IOBufferMemoryDescriptor * memory;
+	IOBufferMemoryDescriptor * memory = NULL;
+	struct gpu_zpool_batch zbatch = {};
 
 	if (size == 0 || size > GPU_BUFFER_MAX) {
 		return kIOReturnBadArgument;
@@ -1574,7 +2066,7 @@ RedwoodGPUUserClient::gemNew(struct msm_gem_new * request)
 		struct gpu_kept * k = &fKept[i];
 
 		if (k->memory != NULL && began - k->since > old) {
-			dropKept(k);
+			dropKept(k, &zbatch);
 		}
 
 		if (k->memory != NULL && k->size == size && k->flags == request->flags && (found == NULL || k->since > found->since)) {
@@ -1600,6 +2092,7 @@ RedwoodGPUUserClient::gemNew(struct msm_gem_new * request)
 			fKeptBytes -= size;
 			gGPUStat.given_again++;
 			IOLockUnlock(gGPULock);
+			gpuZeroPoolSubmitBatch(&zbatch);
 			if (gGPUKeep == 2 && b->kernel != NULL) {
 				bzero(b->kernel, (size_t) b->size);
 			}
@@ -1607,29 +2100,38 @@ RedwoodGPUUserClient::gemNew(struct msm_gem_new * request)
 		}
 	}
 	IOLockUnlock(gGPULock);
+	gpuZeroPoolSubmitBatch(&zbatch);
+
 	/*
-	 * dada: the memory is no task's (pageable, wired here by prepare(), mapped only into the client that asks for it), not
-	 * the kernel's: kernel buffers come from the kernel's shared data range, which the Metal clients' buffers filled until
-	 * every allocation of the system's, IOSurfaces' too, failed with KERN_NO_SPACE (g2k4, g2k5: about 1.2 GB of buffers, with
-	 * gigabytes of memory free). The zeroes are pushed out of the cache through a passing kernel mapping.
+	 * Fast path (Phase G11-G1): pop an already-prepared, background-zeroed & dc-civac-flushed
+	 * descriptor from ready_clean, skipping 4.3-9.6 ms synchronous wired alloc + bzero + dc civac.
 	 */
-	for (int attempt = 0; attempt < 2; attempt++) {
-		memory = IOBufferMemoryDescriptor::inTaskWithOptions(NULL, kIODirectionInOut | kIOMemoryPageable |
-		    (gGPUCached ? 0 : kIOMapWriteCombineCache), (vm_size_t) size, PAGE_SIZE);
-		if (memory != NULL && memory->prepare() != kIOReturnSuccess) {
-			memory->release();
-			memory = NULL;
+	memory = gpuZeroPoolTake(size);
+	if (memory == NULL) {
+		/*
+		 * dada: the memory is no task's (pageable, wired here by prepare(), mapped only into the client that asks for it), not
+		 * the kernel's: kernel buffers come from the kernel's shared data range, which the Metal clients' buffers filled until
+		 * every allocation of the system's, IOSurfaces' too, failed with KERN_NO_SPACE (g2k4, g2k5: about 1.2 GB of buffers, with
+		 * gigabytes of memory free). The zeroes are pushed out of the cache through a passing kernel mapping.
+		 */
+		for (int attempt = 0; attempt < 2; attempt++) {
+			memory = IOBufferMemoryDescriptor::inTaskWithOptions(NULL, kIODirectionInOut | kIOMemoryPageable |
+			    (gGPUCached ? 0 : kIOMapWriteCombineCache), (vm_size_t) size, PAGE_SIZE);
+			if (memory != NULL && memory->prepare() != kIOReturnSuccess) {
+				memory->release();
+				memory = NULL;
+			}
+			if (memory != NULL || attempt != 0 || reclaimMemory(size) == 0) {
+				break;
+			}
 		}
-		if (memory != NULL || attempt != 0 || reclaimMemory(size) == 0) {
-			break;
-		}
-	}
-	if (memory != NULL) {
-		IOMemoryMap * passing = memory->map(kIOMapAnywhere | kIOMapDefaultCache);
-		if (passing != NULL) {
-			bzero((void *) passing->getVirtualAddress(), (size_t) size);
-			redwood_gpu_to_memory((void *) passing->getVirtualAddress(), size);
-			passing->release();
+		if (memory != NULL) {
+			IOMemoryMap * passing = memory->map(kIOMapAnywhere | kIOMapDefaultCache);
+			if (passing != NULL) {
+				bzero((void *) passing->getVirtualAddress(), (size_t) size);
+				redwood_gpu_to_memory((void *) passing->getVirtualAddress(), size);
+				passing->release();
+			}
 		}
 	}
 	if (memory == NULL) {
@@ -2565,17 +3067,21 @@ RedwoodGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 			copyout(&zero, (user_addr_t) r.query.data, sizeof(zero));
 		}
 		break;
-	case kDrmGemClose:
+	case kDrmGemClose: {
+		struct gpu_zpool_batch zbatch = {};
+
 		IOLockLock(gGPULock);
 		b = buffer(r.close.handle);
 		if (b == NULL) {
 			ret = kIOReturnBadArgument;
 		} else {
-			freeBuffer(b);
-			reap();
+			freeBuffer(b, &zbatch);
+			reap(&zbatch);
 		}
 		IOLockUnlock(gGPULock);
+		gpuZeroPoolSubmitBatch(&zbatch);
 		break;
+	}
 	case kRedwoodGPUWorked:
 		/*
 		 * Under gGPULock because redwood_gpu_worked() calls gpu_times(), which reads the

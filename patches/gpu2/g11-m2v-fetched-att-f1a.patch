@@ -1,0 +1,480 @@
+diff --git a/metal2vulkan/crates/metal2vulkan-runtime/src/texture.rs b/metal2vulkan/crates/metal2vulkan-runtime/src/texture.rs
+--- a/metal2vulkan/crates/metal2vulkan-runtime/src/texture.rs
++++ b/metal2vulkan/crates/metal2vulkan-runtime/src/texture.rs
+@@ -3199,7 +3199,7 @@
+     // it has the attachment feedback loop, else through a copy into the image's shadow. The image
+     // takes the sampled usage for it where shaders do not read the texture.
+     let mut attachment_reads = plan.reads_attachments(core);
+-    let looped = attachment_reads && core.feedback_loop;
++    let mut looped = attachment_reads && core.feedback_loop;
+     let mut image_usage = plan.usage;
+     if attachment_reads {
+         image_usage |= vk::ImageUsageFlags::SAMPLED;
+@@ -3209,7 +3209,10 @@
+     }
+     // A one-sample colour texture that Metal does not render into takes the attachment usage
+     // too, where its format's features hold it, so that a pass resolves into it
+-    // (`Plan::resolves`). It is no render target: it reads no attachment of its own pass.
++    // (`Plan::resolves`). Under G11-F1a (`METAL2VULKAN_LENIENT_ATTACHMENT_USAGE=1`), a 2D
++    // identity-swizzle colour-renderable texture also takes attachment_reads + feedback loop
++    // so framebuffer-fetch draws (`[[color(n)]]`) read it zero-copy without altering `home`,
++    // disabling UBWC, or disabling GMEM on non-fetching draws (`m2v-dyn-fb=1`).
+     let mut resolves = plan.samples == vk::SampleCountFlags::TYPE_1
+         && plan.aspects == vk::ImageAspectFlags::COLOR
+         && !image_usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+@@ -3223,8 +3226,31 @@
+                 | TextureType::Cube
+                 | TextureType::CubeArray
+         );
++    let mut lenient_att_reads = lenient_resolve_attachment_reads_permitted(
++        core.lenient_attachment_usage,
++        resolves,
++        core.attachment_reads,
++        plan.sampled.is_some(),
++        d.texture_type,
++        d.swizzle,
++        plan.supported,
++    );
++    let lenient_looped = lenient_att_reads
++        && core.feedback_loop
++        && plan
++            .supported
++            .contains(vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT);
+     let resolve_usage = match resolves {
+-        true => vk::ImageUsageFlags::COLOR_ATTACHMENT,
++        true => {
++            let mut u = vk::ImageUsageFlags::COLOR_ATTACHMENT;
++            if lenient_att_reads {
++                u |= vk::ImageUsageFlags::SAMPLED;
++            }
++            if lenient_looped {
++                u |= vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT;
++            }
++            u
++        }
+         false => vk::ImageUsageFlags::empty(),
+     };
+     let mut list = plan.format_list();
+@@ -3248,10 +3274,24 @@
+                 && shape.layers <= p.max_array_layers
+         })
+     };
++    if resolves && lenient_att_reads && !fits(&properties) {
++        lenient_att_reads = false;
++        info = info.usage(image_usage | vk::ImageUsageFlags::COLOR_ATTACHMENT);
++        properties = core.image_format_properties(&info);
++    }
+     if resolves && !fits(&properties) {
+         resolves = false;
++        lenient_att_reads = false;
+         info = info.usage(image_usage);
+         properties = core.image_format_properties(&info);
++    }
++    if resolves && lenient_att_reads {
++        attachment_reads = true;
++        looped = lenient_looped;
++        image_usage |= vk::ImageUsageFlags::SAMPLED;
++        if lenient_looped {
++            image_usage |= vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT;
++        }
+     }
+     // A square 2D array whose format the device does not make cube-compatible is made without
+     // the flag, and a cube view of it is `TextureViewKind::CubeOfArray`.
+@@ -6000,9 +6040,17 @@
+         let renders =
+             vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
+         let looped = vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT;
++        // Upstream 9150343e: VUID-VkRenderingAttachmentInfo-imageView-10780 requires SAMPLED
++        // alongside COLOR_ATTACHMENT | ATTACHMENT_FEEDBACK_LOOP_EXT on looped cross-format views.
+         let usage = match self.object().views_usage {
+             None => None,
+-            Some(usage) if usage.intersects(renders) => Some(usage & (renders | looped)),
++            Some(usage) if usage.intersects(renders) => {
++                let kept = match usage.contains(looped) {
++                    true => renders | looped | vk::ImageUsageFlags::SAMPLED,
++                    false => renders,
++                };
++                Some(usage & kept)
++            }
+             Some(_) => {
+                 return Err(Error::Unsupported(Gap::TextureFormat {
+                     pixel_format: d.pixel_format,
+@@ -7312,6 +7360,28 @@
+         && views_usage.is_none_or(|u| u.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT))
+ }
+ 
++/// G11-F1a: Decide whether a single-sample 2D identity-swizzle `Plan::resolves` colour
++/// texture (created without explicit `TextureUsage::RENDER_TARGET`) should also carry
++/// `attachment_reads` + `ATTACHMENT_FEEDBACK_LOOP_EXT` under lenient mode so `[[color(n)]]`
++/// framebuffer fetch succeeds zero-copy without altering strict default behaviour.
++pub(crate) fn lenient_resolve_attachment_reads_permitted(
++    lenient: bool,
++    resolves: bool,
++    core_attachment_reads: bool,
++    has_sampled: bool,
++    texture_type: TextureType,
++    swizzle: TextureSwizzleChannels,
++    supported: vk::ImageUsageFlags,
++) -> bool {
++    lenient
++        && resolves
++        && core_attachment_reads
++        && has_sampled
++        && texture_type == TextureType::Type2D
++        && swizzle == TextureSwizzleChannels::DEFAULT
++        && supported.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
++}
++
+ /// Validate Metal/Vulkan texture view `texture_type` compatibility.
+ pub(crate) fn check_view_texture_type(
+     from: TextureType,
+@@ -7530,3 +7600,65 @@
+         ));
+     }
+ }
++
++#[cfg(test)]
++mod nx789j_f1a_fetch_unit_tests {
++    use super::lenient_resolve_attachment_reads_permitted;
++    use crate::{TextureSwizzle, TextureSwizzleChannels, TextureType};
++    use ash::vk;
++
++    #[test]
++    fn lenient_resolve_attachment_reads_guardrails() {
++        let sup = vk::ImageUsageFlags::COLOR_ATTACHMENT
++            | vk::ImageUsageFlags::SAMPLED
++            | vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT;
++        let swizzled = TextureSwizzleChannels {
++            red: TextureSwizzle::Blue,
++            green: TextureSwizzle::Green,
++            blue: TextureSwizzle::Red,
++            alpha: TextureSwizzle::Alpha,
++        };
++
++        // Strict default off MUST never add attachment_reads to resolves textures.
++        assert!(!lenient_resolve_attachment_reads_permitted(
++            false, true, true, true, TextureType::Type2D, TextureSwizzleChannels::DEFAULT, sup
++        ));
++        // Lenient ON + 2D + DEFAULT swizzle + resolves + sampled + COLOR_ATTACHMENT -> PERMIT.
++        assert!(lenient_resolve_attachment_reads_permitted(
++            true, true, true, true, TextureType::Type2D, TextureSwizzleChannels::DEFAULT, sup
++        ));
++        // Non-2D (2DArray/Cube/3D), non-default swizzle, non-resolving, unsampled, or no COLOR_ATTACHMENT -> REFUSE.
++        assert!(!lenient_resolve_attachment_reads_permitted(
++            true, true, true, true, TextureType::Type2DArray, TextureSwizzleChannels::DEFAULT, sup
++        ));
++        assert!(!lenient_resolve_attachment_reads_permitted(
++            true, true, true, true, TextureType::Cube, TextureSwizzleChannels::DEFAULT, sup
++        ));
++        assert!(!lenient_resolve_attachment_reads_permitted(
++            true, true, true, true, TextureType::Type2D, swizzled, sup
++        ));
++        assert!(!lenient_resolve_attachment_reads_permitted(
++            true, false, true, true, TextureType::Type2D, TextureSwizzleChannels::DEFAULT, sup
++        ));
++        assert!(!lenient_resolve_attachment_reads_permitted(
++            true, true, false, true, TextureType::Type2D, TextureSwizzleChannels::DEFAULT, sup
++        ));
++        assert!(!lenient_resolve_attachment_reads_permitted(
++            true, true, true, false, TextureType::Type2D, TextureSwizzleChannels::DEFAULT, sup
++        ));
++        assert!(!lenient_resolve_attachment_reads_permitted(
++            true, true, true, true, TextureType::Type2D, TextureSwizzleChannels::DEFAULT,
++            vk::ImageUsageFlags::SAMPLED
++        ));
++    }
++}
++
++#[cfg(test)]
++impl Texture {
++    pub(crate) fn test_image_usage(&self) -> vk::ImageUsageFlags {
++        match &self.inner.body {
++            Body::Image(img) => img.usage,
++            Body::Texels(_) => vk::ImageUsageFlags::empty(),
++        }
++    }
++}
+diff --git a/metal2vulkan/crates/metal2vulkan-runtime/src/render_encoder.rs b/metal2vulkan/crates/metal2vulkan-runtime/src/render_encoder.rs
+--- a/metal2vulkan/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/metal2vulkan/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1257,6 +1257,18 @@
+ ///
+ /// Owned: one thread encodes at a time. Dropping it ends it, as
+ /// [`end_encoding`](Self::end_encoding) does.
++
++/// G11-F1a: Diagnostic bitmask from the most recent `DrawKind::FetchedAttachment` refusal:
++/// bits 0..7 = missing_target|!core_att_reads|!shaped|!tex_att_reads|!base_ok|sec_idx_0|aliased|is_2d_array,
++/// bits 8..15 = color index, bits 16..23 = raw MTLTextureType, bits 24..31 = low 8 bits of MTLTextureUsage.
++static LAST_FETCHED_ATTACHMENT_DIAG: std::sync::atomic::AtomicU32 =
++    std::sync::atomic::AtomicU32::new(0);
++
++/// Returns the 32-bit diagnostic bitmask recorded by the most recent `FetchedAttachment` refusal.
++pub fn last_fetched_attachment_diag() -> u32 {
++    LAST_FETCHED_ATTACHMENT_DIAG.load(std::sync::atomic::Ordering::Relaxed)
++}
++
+ pub struct RenderCommandEncoder {
+     command_buffer: CommandBuffer,
+     /// The device, borrowed from the recording's own handle in `building` with no count of its
+@@ -4342,33 +4354,54 @@
+         // reaches and the device reads attachments through, and whose image no other attachment
+         // of the pass shares (a surface's planes share one hazard id).
+         for &color in &draws.fetched {
+-            let fetched = || {
++            let fetched = |diag: u32| {
++                LAST_FETCHED_ATTACHMENT_DIAG.store(diag, std::sync::atomic::Ordering::Relaxed);
+                 Err(Error::Unsupported(Gap::Draw {
+                     kind: DrawKind::FetchedAttachment,
+                 }))
+             };
+             let Some(target) = (self.pass.colors.get(color as usize)).and_then(Option::as_ref)
+             else {
+-                return fetched();
++                return fetched(0x01u32 | ((color & 0xff) << 8));
+             };
+             let texture = &target.texture;
+             let a = &target.attachment;
+             let hazard = texture.hazard_id();
++            let td = texture.descriptor();
+             let shaped = matches!(
+-                texture.descriptor().texture_type,
++                td.texture_type,
+                 crate::TextureType::Type2D | crate::TextureType::Type2DMultisample
+             );
++            let tex_att_reads = texture.attachment_reads();
++            let base_ok = texture.base() == [a.level, a.layer];
++            let sec_ok = texture.second_resource_id().index != 0;
++            let uniq_hazard = (self.pass.targets())
++                .filter(|t| t.texture.hazard_id() == hazard)
++                .count()
++                == 1;
+             let readable = core.attachment_reads
+                 && shaped
+-                && texture.attachment_reads()
+-                && texture.base() == [a.level, a.layer]
+-                && texture.second_resource_id().index != 0
+-                && (self.pass.targets())
+-                    .filter(|t| t.texture.hazard_id() == hazard)
+-                    .count()
+-                    == 1;
++                && tex_att_reads
++                && base_ok
++                && sec_ok
++                && uniq_hazard;
+             if !readable {
+-                return fetched();
++                let mut usage_bits: u32 = 0;
++                if td.usage.contains(crate::TextureUsage::SHADER_READ) { usage_bits |= 0x01; }
++                if td.usage.contains(crate::TextureUsage::SHADER_WRITE) { usage_bits |= 0x02; }
++                if td.usage.contains(crate::TextureUsage::RENDER_TARGET) { usage_bits |= 0x04; }
++                if td.usage.contains(crate::TextureUsage::PIXEL_FORMAT_VIEW) { usage_bits |= 0x10; }
++                let mut diag: u32 = ((color & 0xff) << 8)
++                    | (((td.texture_type.as_raw() as u32) & 0xff) << 16)
++                    | ((usage_bits & 0xff) << 24);
++                if !core.attachment_reads { diag |= 0x02; }
++                if !shaped { diag |= 0x04; }
++                if !tex_att_reads { diag |= 0x08; }
++                if !base_ok { diag |= 0x10; }
++                if !sec_ok { diag |= 0x20; }
++                if !uniq_hazard { diag |= 0x40; }
++                if td.texture_type == crate::TextureType::Type2DArray { diag |= 0x80; }
++                return fetched(diag);
+             }
+             if !texture.looped() {
+                 found.shadow_reads.push((
+diff --git a/metal2vulkan/crates/metal2vulkan-runtime/src/lib.rs b/metal2vulkan/crates/metal2vulkan-runtime/src/lib.rs
+--- a/metal2vulkan/crates/metal2vulkan-runtime/src/lib.rs
++++ b/metal2vulkan/crates/metal2vulkan-runtime/src/lib.rs
+@@ -155,7 +155,8 @@
+ pub use queue::CommandQueue;
+ pub use render::RenderPipelineState;
+ pub use render_encoder::{
+-    IndexBuffer, RenderCommandEncoder, ScissorRect, Viewport, VisibilityResultMode,
++    last_fetched_attachment_diag, IndexBuffer, RenderCommandEncoder, ScissorRect, Viewport,
++    VisibilityResultMode,
+ };
+ pub use sampler::SamplerState;
+ pub use stage::{serve_stage, StageBreach, StageFill, StageRequest, StageSpans};
+diff --git a/metal2vulkan/crates/metal2vulkan-runtime/src/tests/mod.rs b/metal2vulkan/crates/metal2vulkan-runtime/src/tests/mod.rs
+--- a/metal2vulkan/crates/metal2vulkan-runtime/src/tests/mod.rs
++++ b/metal2vulkan/crates/metal2vulkan-runtime/src/tests/mod.rs
+@@ -258,3 +258,160 @@
+         })
+         .collect()
+ }
++
++#[cfg(any(m2v_gpu, m2v_cpu_icd))]
++mod nx789j_f1a_lavapipe_tests {
++    use super::blit::on_device::settled;
++    use super::command::on_device::each_device;
++    use super::draw::on_device::{descriptor, examples, floats, library, read, run, state, Buffers, SIDE};
++    use crate::texture::TextureObject;
++    use crate::{
++        last_fetched_attachment_diag, ClearColor, DrawKind, Error, FunctionDescriptor, Gap,
++        IndexClass, LoadAction, PixelFormat, PrimitiveType, RenderPassDescriptor,
++        StageSource, StorageMode, StoreAction, TextureDescriptor, TextureType, TextureUsage,
++    };
++    use ash::vk;
++    use metal2vulkan_devtools::engine_dir;
++    use std::ffi::OsString;
++
++    struct EnvRestore {
++        key: &'static str,
++        prev: Option<OsString>,
++    }
++    impl EnvRestore {
++        fn set(key: &'static str, val: Option<&str>) -> Self {
++            let prev = std::env::var_os(key);
++            unsafe {
++                match val {
++                    Some(v) => std::env::set_var(key, v),
++                    None => std::env::remove_var(key),
++                }
++            }
++            Self { key, prev }
++        }
++    }
++    impl Drop for EnvRestore {
++        fn drop(&mut self) {
++            unsafe {
++                match &self.prev {
++                    Some(v) => std::env::set_var(self.key, v),
++                    None => std::env::remove_var(self.key),
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn lenient_non_rt_srgb_fetches_color_zero_and_reports_diag_on_lavapipe() {
++        let vertex = examples().expect("llvm-as must be in PATH for runtime_examples");
++        let engine = library(&engine_dir().join("fragment_fetch.ll"))
++            .expect("fragment_fetch.ll fixture must assemble");
++        let mut pipe_desc = descriptor(&vertex, "colored_fragment", PixelFormat::BGRA8UnormSRGB);
++        pipe_desc.fragment = Some(StageSource::Function(FunctionDescriptor::new(
++            engine.function("fetch_ordered").expect("fetch_ordered"),
++        )));
++
++        let _guard = EnvRestore::set("METAL2VULKAN_LENIENT_ATTACHMENT_USAGE", Some("1"));
++        each_device("f1a_lenient_fetch", |name, _, device| {
++            assert!(device.core().lenient_attachment_usage, "{name}: expected lenient mode");
++            assert!(device.core().attachment_reads, "{name}: expected attachment_reads");
++            (device.grant_indices(IndexClass::Texture, 6000, 16))
++                .unwrap_or_else(|e| panic!("{name}: grant_indices: {e}"));
++            let pso = state(name, &device, &pipe_desc);
++            let queue = device.new_command_queue(8).expect("queue");
++            let mut buffers = Buffers::new(&device);
++            let whole = [-1.0f32, -1.0, 3.0, -1.0, -1.0, 3.0];
++            let positions = buffers.of(&device, &floats(&whole));
++            let colors = buffers.of(&device, &floats(&[0.0; 12]));
++
++            // 1. Direct non-RT ShaderRead-only BGRA8UnormSRGB texture (exact VectorKit pattern)
++            let mut td = TextureDescriptor::new(TextureType::Type2D, PixelFormat::BGRA8UnormSRGB, SIDE, SIDE);
++            td.usage = TextureUsage::SHADER_READ;
++            td.storage_mode = StorageMode::Shared;
++            let srgb_tex = device.new_texture(&td, Some(6000)).expect("non-RT sRGB texture");
++            assert!(srgb_tex.test_image_usage().contains(vk::ImageUsageFlags::COLOR_ATTACHMENT));
++            if device.core().feedback_loop {
++                assert!(srgb_tex.test_image_usage().contains(vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT));
++            }
++            assert!(srgb_tex.attachment_reads(), "{name}: F1a must enable attachment_reads on non-RT 2D sRGB");
++
++            let run_fetch = |target: &crate::Texture, draws: u32| -> (Vec<u8>, u64, u64) {
++                let counters = device.counters();
++                settled(&device);
++                let before = counters.metrics();
++                let mut pass = RenderPassDescriptor::default();
++                pass.color_attachments[0].texture = Some(target.clone());
++                pass.color_attachments[0].load_action = LoadAction::Clear;
++                pass.color_attachments[0].store_action = StoreAction::Store;
++                pass.color_attachments[0].clear_color = ClearColor {
++                    red: 0.1,
++                    green: 0.2,
++                    blue: 0.3,
++                    alpha: 1.0,
++                };
++                let cb = queue.command_buffer().expect("cb");
++                let mut enc = cb.render_command_encoder(&pass).expect("render pass");
++                enc.set_render_pipeline_state(&pso).expect("set pso");
++                enc.set_vertex_buffer(Some(&positions), 0, 0).expect("set vb0");
++                enc.set_vertex_buffer(Some(&colors), 0, 1).expect("set vb1");
++                for _ in 0..draws {
++                    enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
++                        .unwrap_or_else(|e| panic!("{name}: [[color(0)]] fetch draw failed: {e:?}"));
++                }
++                enc.end_encoding();
++                run(name, &cb);
++                let after = counters.metrics();
++                (
++                    read(target, 4),
++                    after.attachment_loop_reads - before.attachment_loop_reads,
++                    after.attachment_read_copies - before.attachment_read_copies,
++                )
++            };
++
++            let (px1, loop1, copy1) = run_fetch(&srgb_tex, 1);
++            let (px2, loop2, copy2) = run_fetch(&srgb_tex, 3);
++            assert_ne!(&px1[0..4], &[0, 0, 0, 0], "1-draw fetch output must be non-zero");
++            assert_ne!(&px1[0..4], &px2[0..4], "3-draw ordered [[color(0)]] fetch must differ from 1-draw");
++            if device.core().feedback_loop {
++                assert!(loop1 >= 1 && loop2 >= 3, "expected zero-copy feedback loop reads ({loop1}, {loop2})");
++                assert_eq!(copy1 + copy2, 0, "expected 0 shadow copies with feedback loop");
++            }
++
++            // 2. Cross-format BGRA8Unorm -> BGRA8UnormSRGB view (ShaderRead | PixelFormatView, no RenderTarget)
++            let mut td_lin = TextureDescriptor::new(TextureType::Type2D, PixelFormat::BGRA8Unorm, SIDE, SIDE);
++            td_lin.usage = TextureUsage::SHADER_READ | TextureUsage::PIXEL_FORMAT_VIEW;
++            td_lin.storage_mode = StorageMode::Shared;
++            let lin_tex = device.new_texture(&td_lin, Some(6001)).expect("non-RT BGRA8Unorm parent");
++            let srgb_view = lin_tex
++                .new_texture_view(PixelFormat::BGRA8UnormSRGB, TextureType::Type2D, 0..1, 0..1, Some(6002))
++                .expect("BGRA8UnormSRGB view");
++            let (vpx2, vloop2, vcopy2) = run_fetch(&srgb_view, 3);
++            assert_eq!(&vpx2[0..4], &px2[0..4], "sRGB view fetch output must match direct sRGB texture");
++            if device.core().feedback_loop {
++                assert!(vloop2 >= 3 && vcopy2 == 0);
++            }
++
++            // 3. Diagnostic bitmask check: Type2DArray slice 0 still hits FetchedAttachment and populates diag
++            let mut td_arr = TextureDescriptor::new(TextureType::Type2DArray, PixelFormat::BGRA8UnormSRGB, SIDE, SIDE);
++            td_arr.array_length = 2;
++            td_arr.usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
++            let arr_tex = device.new_texture(&td_arr, Some(6003)).expect("2DArray texture");
++            let mut pass_arr = RenderPassDescriptor::default();
++            pass_arr.color_attachments[0].texture = Some(arr_tex);
++            pass_arr.color_attachments[0].load_action = LoadAction::Clear;
++            pass_arr.color_attachments[0].store_action = StoreAction::Store;
++            let cb_arr = queue.command_buffer().expect("cb arr");
++            let mut enc_arr = cb_arr.render_command_encoder(&pass_arr).expect("enc arr");
++            enc_arr.set_render_pipeline_state(&pso).expect("set pso arr");
++            enc_arr.set_vertex_buffer(Some(&positions), 0, 0).expect("set vb0 arr");
++            enc_arr.set_vertex_buffer(Some(&colors), 0, 1).expect("set vb1 arr");
++            let err = enc_arr.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0).unwrap_err();
++            assert!(matches!(err, Error::Unsupported(Gap::Draw { kind: DrawKind::FetchedAttachment })));
++            let diag = last_fetched_attachment_diag();
++            assert_ne!(diag & 0x04, 0, "expected bit2 (!shaped) in diag=0x{diag:08x}");
++            assert_ne!(diag & 0x80, 0, "expected bit7 (Type2DArray) in diag=0x{diag:08x}");
++            enc_arr.end_encoding();
++            println!("  [F1a Lavapipe] direct sRGB fetch (loop={loop2}, copy={copy2}) + view fetch + diag=0x{diag:08x} VERIFIED!");
++        });
++    }
++}
+diff --git a/AdrenoMetal/bridge/NativeMetalObjects.rs b/AdrenoMetal/bridge/NativeMetalObjects.rs
+--- a/AdrenoMetal/bridge/NativeMetalObjects.rs
++++ b/AdrenoMetal/bridge/NativeMetalObjects.rs
+@@ -3927,6 +3927,15 @@
+         if let Some(detail) = enc.attachment_format_mismatch() {
+             return format!("{what}: {err:?} [{detail}]");
+         }
++    }
++    if matches!(
++        err,
++        metal2vulkan_runtime::Error::Unsupported(metal2vulkan_runtime::Gap::Draw {
++            kind: metal2vulkan_runtime::DrawKind::FetchedAttachment
++        })
++    ) {
++        let diag = metal2vulkan_runtime::last_fetched_attachment_diag();
++        return format!("{what}: {err:?} [fetched_diag=0x{diag:08x}]");
+     }
+     format!("{what}: {err:?}")
+ }
