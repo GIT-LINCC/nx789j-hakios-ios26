@@ -1,21 +1,32 @@
-# NX789J iOS 26 (`hakios` / `arm64e`) 双系统移植项目 — `trial-130` 里程碑
+# NX789J iOS 26 (`hakios` / `arm64e`) 双系统移植项目 — `v24-all-r5-beta` 测试版里程碑
 
 > **[简体中文](README.md) | [English](README_EN.md)** · **[GitHub Releases 刷机启动/字体镜像](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases)**
 
-本项目为 **努比亚红魔 10 Pro（`NX789J`，Snapdragon 8 Elite / SM8750，Adreno 830）** 运行原生 **iOS 26.6.2（`23G90`，`iPhone18,1` / `V53AP`，XNU `12377.121.6`）** 的开源源码、内核/UEFI/GPU 补丁、构建与安全刷机工具链，采用 **Slot A（iOS 26）+ Slot B（原厂 Root Android 15，只读保底）** 无损双系统架构。
+本项目为 **努比亚红魔 10 Pro（`NX789J`，Snapdragon 8 Elite / SM8750，Adreno 830）** 运行原生 **iOS 26.6.2（`23G90`，`iPhone18,1` / `V53AP`，XNU `12377.121.6`）** 的开源源码、内核/UEFI/GPU/基带/相机补丁、构建与安全刷机工具链，采用 **Slot A（iOS 26）+ Slot B（原厂 Root Android 15，只读保底）** 无损双系统架构。
 
 > **免责声明与仓库边界**：本 Git 仓库正文仅包含纯源码、补丁、构建/打包/刷机脚本与技术文档，不包含大体积镜像或闭源固件；[GitHub Releases](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases) 仅提供轻量级的预编译启动镜像（`boot.img` + `vendor_boot.img`）与 CJK 字体包（`hkfont01.bin`），**不托管** `7.72 GiB` 的 Apple IPSW 衍生系统镜像（需使用自备原厂 IPSW 本地组装）。本项目仅供技术研究与学习交流，刷机存在风险，请务必按教程完成原厂 A/B 槽二进制校验备份，并严守 `LUN 5` 零触碰红线。
 
 ---
 
-## 一、当前验证里程碑：`trial-129`（GPU M5/M6 同步 + 三摄与对焦 + 事件驱动电源/UFS 缩放 + 线性触感 + 风扇温控与静音闭环）
+## 一、当前验证里程碑：`v24-all-r5-beta`（5G/VoLTE 基带 + 1100 MHz 满血 GPU/零拷贝 120 Hz + `1.36 W` 深度待机 + Files/共享/Wi-Fi 全链路打通）
 
-- **最新源码里程碑**：`trial-129`（完整 `trial-41 → trial-129` 演进与真机验真记录见 [docs/issue_tracker.md](docs/issue_tracker.md)；扫描同步架构见 [docs/scanout_sync_t121.md](docs/scanout_sync_t121.md)；远期基带调研见 [docs/baseband_upstream_notes.md](docs/baseband_upstream_notes.md)）
-- **核心架构与近期突破（`trial-120 → trial-129`）**：
-  1. **原生 `5.5 GiB` HFSX+Journal 持久数据卷 + 四层硬件写锁 + `7.720 GiB` 近全量原厂系统**：静态集成 Apple 开源 `hfs-715.120.4` 直接挂载 `unixnu [14, 19.5 GiB)`（`/dev/ufs_var`），四层硬件写锁严守 `[0, 14 GiB)` 系统区与 `[20 GiB]` 字体区只读；配套 `DualBoot v8r3` 可选 120 Hz 触控双系统菜单实现交接前零残留清理（`128 MiB lowdma`、12/12 外设全绿）。
-  2. **Adreno 830 GPU 上游大同步（`trial-125v2`）+ 满血 120 Hz 无撕裂显示（`trial-121 / 122v2`）**：同步至 **`UniXNU/AdrenoMetal a4f768f6`（PR #78 `M5.0` + `M6.2–M6.5` + PR #74 16B 对齐）+ `UniXNU/metal2vulkan 87a869f7`（全部 14 项上游桥接补丁）**，叠加 G2 三层按需冲刷（`8 µs`）、`MiniIOSurface` / `MiniIOMobileFramebuffer` 扫描同步双保险、`RedwoodGPU` 跨客户端 VA/有线显存回收（稳态 Wired RAM 压至 **`1.21 GiB`**、直出扫描 **`1.44 ms`**、`fStatStale=0/0`），以及 VBlank 同步保 AR 的 OLED 背光写入（控制中心急拉亮度 `119 FPS`、`err=0`）。
-  3. **三摄全通 + DW9784 自动对焦 + ARM64 NEON ISP（`trial-126v2`）**：基于红魔原厂参数包打通主摄 `OV50E40`（`1920×1080@30 fps` + `DW9784` VCM 自动对焦）、屏下前摄 `OV16A1Q`（`2304×1728`）与超广角 `OV50D40`（`4K 3840×2160`），原生 `Camera.app` 呈现 **`.5 / 1x / 2`** 焦段切换，退出相机自动断电零 DMA 残留（`active=0 dma_held=0`）。
-  4. **事件驱动电源、UFS 403 MHz 动态带宽缩放与精细化线性触感（`trial-122v2 / 127v2 / 128 / 129`）**：全链路校准 `24→19.2 MHz` 音频/触感时基（`ratio=1.0000`）；引入 32 槽按客户端 RPMh 聚合器、事件驱动 `pmic_glink` + 只读 SM8750 SPMI `PMIH010X CHGR`（`PPID 0x726`）充电检测、红魔温区遥测与 SM8750 UFS 403 MHz 角点 / `50 ms` 空闲动态带宽回收；升级 AW86927 每周期一阶差分线性振感（4 波形分级 + 离谐振追踪 + 事件驱动零空转，500 mA USB2 暗屏净充达 **`+71..+72 mA`**）；消除 `audiomxd` 与 `cloudd`/`analyticsd`/`powerlog`/`kvsd` 后台 XPC 查找风暴，并新增 opt-in 红魔主动风扇迟滞温控曲线（`hw.nx789j_fan_auto`，开机默认 `0%` 静默）。
+- **当前测试版发布（Pre-release）**：[`v24-all-r5-beta`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v24-all-r5-beta)（相比 `trial-121` 跨越 204 个核心提交；早期演进见 [docs/issue_tracker.md](docs/issue_tracker.md) 与 [docs/scanout_sync_t121.md](docs/scanout_sync_t121.md)）
+- **核心架构与重大突破（`trial-121 → v24-all-r5-beta`）**：
+  1. **5G / LTE 双卡蜂窝基带、VoLTE/IMS 与短信（`LUN 5` 永久只读零写入）**：内置只读 EFS 门控与虚拟基带桥（`mpss_probe=6`, `bb_efs=1`, `bb=1`, `bb_ipa=1`），实机跑通 5G/LTE 双栈联网、VoLTE/IMS 通话注册与短信收发；新增 SM8750 IPA GSI `INTID 464` 三态防熔断机制（高负载伪中断率由 `8.8%` 降至 `0.08%`，零 SSR），全程严守 **`LUN 5 (sdf)` 零写入红线**。
+  2. **Adreno 830 满血 `1100 MHz` + GPU Wave 1（`RedwoodMetal_gpu11` + `Turnip gpu10`）+ 三槽零拷贝 120 Hz 扫出**：
+     - 解锁 Fuse `0xe8` 全 15 档至 **`1100 MHz`** 与 `18.6 GB/s` DDR 总线；落地 `zpool 2.0 (192 MiB)` 双桶异步清零显存池、无锁 Normal-NC 围栏轮询与三槽异步零拷贝 DPU 扫出（`FB driver_us = 377 µs`）；
+     - 启用后台低优着色器预热（116 项 iOS 26.6.2 规范 metallib）+ 沙盒跨进程只读系统缓存层 + Turnip 栅栏去风暴，日常活跃手势 `>18 ms` 尾帧率降至 `53.08/1k`；6 分钟 3D PBR 主动风扇温控烤机实测均帧 **`180.99 FPS`**、**`P1 Low = 176.00 FPS`**、温度稳控 `76°C`。
+  3. **灭屏深度省电、`1.36 W` 暗屏待机与 UFS 4.0 动态调频降压**：
+     - 落地 **Core 0 PSCI C4 保留态**（`core0_idle=1`，灭屏心跳降至 `0.2 Hz`）、**Goodix GT9916 暗屏真断电与亮屏并行预唤醒**（`touch_sleep=2`，唤醒 `~181 ms`、回退 `0`）、**UFS 4.0 `403 ↔ 201.5 MHz` + CX/MX SVS 动态调频降压**（I/O 前加锁瞬时升频，灭屏冷读 30/30 零 EIO、`scale_err=0`），以及 DWC3 `XFER_NOT_READY` 与 `battmgr` 冗余唤醒过滤；
+     - 灭屏 `psci_c4/s` 暴降 **-70.6%（`1,096.9 → 322.9/s`）**，整机暗屏功耗压低至 **`~1.36 W`**，5V/500 mA PC USB 灭屏净充电功率提升 `2.8×` 至 **`+1,024 mW (+139 mA)`**。
+  4. **原生 iOS 日常应用与全外设打通**：
+     - **「文件（Files）」点开预览与长按共享**：在 HFSX `hfs_vnop_ioctl()` 为 `LocalStorageFileProvider` 的 6 个只读 APFS syncroot/purgeable `ffsctl` 查询返回语义精确零值，彻底解决 `Cocoa 256` 阻断；
+     - **系统分享弹窗、Wi-Fi 设置与语音备忘录**：集成清洗版按需 `sharingd`（11 个本地 MachServices、0 冲突）+ 6 项 Jetsam 提额 + 语音备忘录空间音频拦截，恢复三方 App 分享弹窗与录音；设置页 Wi-Fi 主动扫描绕过 180 秒后台省电合并实现秒扫；
+     - **多摄录像、听筒与外设矩阵**：新增独立听筒 `Receiver` HAL 路由（顶功放 `0x34` 专用通话曲线）、三摄 2PD-PDAF 对焦与 V3 录像/HDR10/HLG/动作模式 EIS、L1+L5 GNSS+IMU/气压计 EKF 定位、ST21NFC ISO-DEP/FeliCa 读写桥接及 USB Host/PD 遥测。
+- **当前测试版已知待完善项（Beta 持续优化中）**：
+  - 🎙️ **人声录音/通话麦克风选麦调优**：已实机定位默认 `AMIC1` 人声偏细微、切至 `AMIC3` 人声可提升 `+20.8 dB`，修复补丁已在合并验证中；
+  - 🎮 **GPU Wave 2（GMEM 命中率）与 `core0_idle=2` 双集群 `CL5` 深度休眠**：当前仍在推进 `fb_dyn` 解除 SYSMEM 回退（解锁 12 MiB 片上 GMEM）与冲刺 `< 1.0 W` 灭屏待机；
+  - 📷 **相机原厂安卓逐像素对齐（M2 → M4）**：OFE 硬件管线已达 `699/701 (99.72%)` 对齐，后端 IPE680 对齐完成后将替换过渡 ISP 管线。
 
 ---
 
@@ -23,19 +34,19 @@
 
 | 子系统 | 状态 | 实现要点与实测指标 |
 | :--- | :---: | :--- |
-| **显示与动效** | ✅ 完整 | `1216×2688 @ 120 Hz` OLED 硬件 DPU 直扫、真 0-nit OLED 息屏与可靠唤醒、VBlank 同步保 AR 动态亮度（急拉 `119 FPS`、`err=0`）、B1-v2 精准 `6.0 pt` 全屏圆角 + `1.0×` EDR |
-| **GPU（Adreno 830）** | ✅ 完整 | `AdrenoMetal a4f768f6`（`M5.0` / `M6.2–M6.5` / PR #74）+ `metal2vulkan 87a869f7`（14 桥接补丁）+ `RedwoodGPU` 双环抢占与跨客户端 VA/显存回收；Wired RAM `1.21 GiB`、`1.44 ms` 扫描、G2 按需冲刷、Liquid Glass 实时模糊 |
-| **存储与持久化** | ✅ 完整 | `7.720 GiB` 四层硬件只读近全量 APFS `/` + `5.5 GiB` 原生可写 HFSX+Journal `/private/var` + `20 GiB` `HKFONT01` CJK 字体；SM8750 UFS `403 MHz` 角点 + `50 ms` 空闲动态带宽回收（`hw.nx789j_ufs_power`） |
-| **触控、触感与机身控制** | ✅ 完整 | Goodix GT9916 SPI + SM8750 TLMM 硬件下降沿锁存（`99.95%` 捕获、`240 Hz`）；AW86927 每周期一阶差分线性振感（4 波形分级、`5.75×` 动态层次、事件驱动零空转）；物理静音滑块原生 iOS 26 HUD；主动风扇 PM8550 9-bit PWM + opt-in 迟滞温控（`hw.nx789j_fan_auto=0/1/2`，开机默认 `0%` 静默，实测 `10,400 RPM @ 50%`） |
-| **Wi-Fi（QCC2072）** | ✅ 完整 | `ath12k` 80 MHz 2SS VHT 满速联网、Settings 手动连网零报错（`MCLBYTES` `kern_event`）、WPA2 钥匙串持久化、802.11 STA PS + PCIe ASPM L1 节能 |
-| **蓝牙 5.4 与耳机音频** | ✅ 完整 | QCC2072 `3.2 Mbps` PERI UART + 生产射频配置 `gngbtnv20.b24`（`+52 dB` RSSI，`-33..-41 dBm`）+ 23G90 原厂 `BTAudioHALPlugin.driver` + H4 ACL/SCO/ISO 透传（`HCI-SCO 0x0c2f` 就绪）+ `MiniIOHIDResource` |
-| **音频（扬声器与麦克风）** | ✅ 完整 | 双扬声器（AW882xx）+ 4 麦 ADSP 录音链路（`dadamic=3`）+ 全系统 `19.2 MHz` 精确时基（`ratio=1.0000`）+ `audiomxd` 日志零风暴 |
-| **三摄相机与对焦** | ✅ 完整 | 主摄 `OV50E40` 1080p + `DW9784` VCM 自动对焦、屏下前摄 `OV16A1Q`（`2304×1728`）、超广角 `OV50D40`（`4K`）；原生 `Camera.app` `.5 / 1x / 2` 切换 + ARM64 NEON ISP + 退出断电零 DMA 残留 |
-| **传感器、电池与定位** | ✅ 完整 | SM8750 ADSP FastRPC + SSC 5/5 传感器（加速度/陀螺仪/抗串扰屏下光感/`ak0991x` 3D 指南针）、`locationd` + Wi-Fi WPS；事件驱动 `pmic_glink` + 只读 `PMIH010X CHGR` + 红魔温区遥测、500 mA USB2 息屏/暗屏净正充电（实测达 `+71..+72 mA`） |
-| **电源与关机** | ✅ 完整 | 松手 `<50 ms` 不可逆 OLED 真黑屏（零状态栏残影）、`~2–3 s` 极速关机、`PSCI_SYSTEM_OFF` 硬件真断电 |
-| **中文本地化与越狱生态** | ✅ 完整 | 全系统原生简体中文 + 拼音预测输入法；`/var/jb` 无根越狱（Procursus 1800 / `dpkg` / `apt` / `Sileo 2.5.1` / `ElleKit 1.2` / `OpenSSH 9.7` / `PreferenceLoader`）；后台残余 XPC 查找噪声清零 |
-| **USB 调试与高速通道** | ✅ 完整 | Dual-CDC：控制台串口（`SXNU1`）+ `hotd` `22 MiB/s` 高速通道（自动按 VID/PID 探测，支持文件收发、热更新、0.2 秒抓屏与 16 路并发 TCP/SSH 隧道） |
-| **硬件/板级受限项** | ⚠️ 受限 | Apple ID / iCloud / App Store / 生物识别（依赖 Apple SEP）、Apple Intelligence / ANE `.hwx`（无 H18 协处理器）、红魔电容肩键/RGB（遵循零盲写原则暂缓）、蜂窝基带数据/通话（远期 Step 42 调研归档，且 `LUN 5` 永久禁写） |
+| **显示与动效** | ✅ 完整 | `1216×2688 @ 120 Hz` 三槽零拷贝硬件 DPU 直扫（`FB driver_us = 377 µs`）、真 0-nit OLED 息屏与 `<181 ms` 零残影唤醒、VBlank 同步保 AR 动态亮度、B1-v2 精准 `6.0 pt` 全屏圆角 |
+| **GPU（Adreno 830）** | ✅ 完整 | 满血 **`1100 MHz`** + `RedwoodMetal_gpu11`（着色器后台预热 + 跨进程只读共享缓存 + Reserve 防抖）+ `Turnip gpu10`（同步去风暴）+ `zpool 2.0 (192 MiB)`；3D PBR 持续烤机 `180.99 FPS`（`P1 Low 176 FPS`） |
+| **5G/LTE 基带与通话** | 🧪 测试可用 | 5G/LTE 双栈数据、VoLTE/IMS 注册、SMS 收发、独立听筒 `Receiver` 路由、IPA GSI `INTID 464` 三态防熔断（`0.08%` 伪中断、0 SSR）；**`LUN 5` 永久只读零写入**（人声麦位 `AMIC3` 调优中） |
+| **存储与持久化** | ✅ 完整 | `7.720 GiB` 四层硬件只读 APFS `/` + `5.5 GiB` 原生可写 HFSX+Journal `/private/var`（含 `Files.app` 只读 APFS syncroot/purgeable 兼容）+ `20 GiB` `HKFONT01` CJK 字体；UFS 4.0 `403↔201.5 MHz` + CX/MX SVS 动态调频零 EIO |
+| **触控、触感与温控风扇** | ✅ 完整 | Goodix GT9916 暗屏真断电 + 亮屏并行预唤醒（`touch_sleep=2`, `240 Hz`）；AW86927 每周期一阶差分线性振感；物理静音滑块原生 HUD；红魔主动风扇 PWM 迟滞温控（`hw.nx789j_fan_auto=0/1/2`，实测烤机 `20,500 RPM` 控温 `76°C`） |
+| **Wi-Fi（WCN7851 / QCC2072）** | ✅ 完整 | `ath12k` 80 MHz 2SS VHT + RX A-MPDU 聚合、Settings 主动扫描秒刷、WPA2 钥匙串持久化、802.11 STA PS + PCIe ASPM L1SS 深度节能 |
+| **蓝牙 5.4 与音频** | 🧪 持续调优 | QCC2072 `3.2 Mbps` UART + 射频 NVM `gngbtnv20.b24` + 原厂 `BTAudioHALPlugin`；双扬声器 `AW88261` + 独立听筒路由 + `19.2 MHz` 精确时基；语音备忘录已可正常录音（主麦 `AMIC1→AMIC3` 切麦优化中） |
+| **多摄相机与录像** | ✅ 完整 | 主摄 `OV50E40`（2PD-PDAF + 60 fps + HDR10/HLG + 动作模式 EIS）、屏下前摄 `OV16A1Q`（`1.0×` FOV）、超广角 `OV50D40`（4K）；原厂安卓 OFE/IPE680 全栈逐像素对齐持续推进中 |
+| **传感器、GNSS 与 NFC** | ✅ 完整 | SM8750 ADSP SSC 5/5 传感器 + 1 s 暗屏休眠；L1+L5 GNSS + IMU/气压计 EKF 定位；ST21NFC ISO-DEP/FeliCa 读写桥接；事件驱动 `pmic_glink` + 只读 `PMIH010X` 充电监测 |
+| **待机功耗与充电** | ✅ 大幅优化 | Core 0 PSCI C4 保留态 + 触控断电 + UFS 动态降频 + DWC3/battmgr 唤醒过滤；灭屏唤醒降至 `322.9/s`、暗屏整机 `~1.36 W`、5V/500 mA USB 净充 **`+1,024 mW (+139 mA)`**（支持 `<50 ms` 真黑屏与 `PSCI_SYSTEM_OFF` 硬件关机） |
+| **本地化、应用与越狱生态** | ✅ 完整 | 原生简体中文 + 拼音输入法；「文件」打开/共享、三方 App 分享弹窗（`sharingd` 按需服务）正常；`/var/jb` 无根越狱（Procursus / Sileo / ElleKit / OpenSSH / TrollStore Lite） |
+| **USB 调试与高速通道** | ✅ 完整 | Dual-CDC：控制台串口（`SXNU1`）+ `hotd` `22 MiB/s` 高速通道（文件收发、热更新、0.2 秒抓屏、16 路并发 TCP/SSH 隧道）+ USB Host 类驱动与只读 USB-PD 遥测 |
+| **硬件/平台受限项** | ⚠️ 受限 | Apple ID / iCloud / App Store / 生物识别（依赖 Apple SEP）、Apple Intelligence / ANE `.hwx`（无 H18 协处理器）、红魔电容肩键/RGB（遵循零盲写原则暂缓） |
 
 ---
 
@@ -74,8 +85,9 @@
 本节所有刷机命令均为**单行跨平台命令**（Windows PowerShell / CMD、macOS 与 Linux 通用，**无任何本机盘符硬编码**），脚本自动探测唯一连接的 ADB 设备（多设备时附加 `--serial <设备序列号>` 或设置环境变量 `ADB_SERIAL`）。
 
 > **开始前请知悉分工**：
-> - **[GitHub Release (`trial-120`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/trial-120)** 为当前已公开发布的预编译镜像（含 `boot.img`、`vendor_boot.img` 与 `hkfont01.bin`），**免去从头编译 UEFI、内核与 GPU 的繁琐过程**；如需体验 `trial-121 → trial-129` 的最新源码特性（GPU M5/M6、三摄对焦、事件驱动电源/UFS 缩放、线性触感与风扇温控），可按第六节从本仓库源码编译；
+> - **[GitHub Pre-release (`v24-all-r5-beta`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v24-all-r5-beta)** 为最新公开发布的测试版预编译镜像（含 `boot.img`、`vendor_boot.img` 与 `hkfont01.bin`），**免去从头编译 UEFI、XNU、GPU2 与基带栈的繁琐过程**；如需稳定旧版可选择 [`trial-121`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/trial-121)；
 > - **`7.72 GiB` 的 APFS 系统卷 `system-full-t119.apfs` 不随 Release 分发**，需使用合法自备的 **`iPhone18,1_26.6.2_23G90_Restore.ipsw`** 在 Linux / WSL2 中按第六节组装生成（并放入 `./release/`），再通过本节脚本安全刷入。
+> - **老用户增量升级（从 `trial-120` / `trial-121`）**：`boot.img`、`hkfont01.bin` 和 `system-full-t119.apfs` 均未变化，只需下载解压 `v24-all-r5-beta-boot-images.zip` 后直接运行第 5 步即可（保留全部 `/private/var` 数据与越狱环境）。
 
 ### 第 0 步：准备软硬件环境
 
@@ -94,20 +106,20 @@
 
 ### 第 1 步：下载 Release 启动/字体镜像，并准备 `system-full-t119.apfs`
 
-前往 **[Releases (`trial-120`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/trial-120)**，下载以下全部文件到仓库根目录的 `./release/` 目录：
+前往 **[Releases (`v24-all-r5-beta`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v24-all-r5-beta)**，下载以下全部文件到仓库根目录的 `./release/` 目录：
 
 | Release 文件名 | 大小 | 用途 |
 | :--- | :---: | :--- |
-| `trial-120-boot-images.zip` | `34.63 MiB` | 内含 `boot.img`（UEFI）、`vendor_boot.img`（XNU + GPU G2）及 `payload.json` / `manifest.json` / `vendor_boot.json` |
-| `hkfont01.bin` + `hkfont01.bin.sha256` | `73.00 MiB` | `HKFONT01` CJK 中日韩字体包（写入 `unixnu @ 20 GiB`） |
+| `v24-all-r5-beta-boot-images.zip` | `50.78 MiB` | 内含 `boot.img`（UEFI，`8cef9672...`）、`vendor_boot.img`（`v24-all-r5` 全平台 XNU + 5G/VoLTE + GPU11/Turnip10 + 深度省电 + Files/分享/Wi-Fi 修复，`574a5b10...`）及 `payload.json` / `manifest.json` / `vendor_boot.json` |
+| `hkfont01.bin` + `hkfont01.bin.sha256` | `73.00 MiB` | `HKFONT01` CJK 中日韩字体包（写入 `unixnu @ 20 GiB`，与 `trial-120/121` 比特一致） |
 | `SHA256SUMS.txt` | `< 1 KiB` | 上述全部 Release 文件的 SHA-256 校验清单 |
 
-使用 GitHub CLI 拉取并解压启动镜像到 `./release/trial-120/`（或浏览器手动下载并解压）：
+使用 GitHub CLI 拉取并解压启动镜像到 `./release/v24-all-r5-beta/`（或浏览器手动下载并解压）：
 
 ```bash
 mkdir release
-gh release download trial-120 -R GIT-LINCC/nx789j-hakios-ios26 -D ./release
-python -m zipfile -e ./release/trial-120-boot-images.zip ./release/trial-120
+gh release download v24-all-r5-beta -R GIT-LINCC/nx789j-hakios-ios26 -D ./release
+python -m zipfile -e ./release/v24-all-r5-beta-boot-images.zip ./release/v24-all-r5-beta
 ```
 
 随后按第六节在 Linux / WSL2 中基于 **`iPhone18,1_26.6.2_23G90_Restore.ipsw`** 构建出 `system-full-t119.apfs` 与 `system-full-t119.apfs.sha256`，一并放入 `./release/` 目录。
@@ -177,8 +189,9 @@ python scripts/host/flash_system_full_t119.py --image ./release/system-full-t119
 ### 第 5 步：刷入 Slot A 启动镜像并单次试启进入 iOS 26
 
 ```bash
-python scripts/host/run_stage1_trial.py --trial-dir ./release/trial-120 --backup-dir ./work/backup --run-dir ./work/run-t120
+python scripts/host/run_stage1_trial.py --trial-dir ./release/v24-all-r5-beta --backup-dir ./work/backup --run-dir ./work/run-v24r5
 ```
+> 若之前在 Slot A 刷过其他测试版 `vendor_boot_a`，可追加 `--allow-any-prior-a`（仍会严格校验 Slot B 原厂黄金基线）。
 
 脚本会自动完成以下安全流程并重启进入 iOS 26：
 1. 核验 `boot_b` / `vendor_boot_b` 与 `./work/backup/` 黄金备份 100% 一致；
