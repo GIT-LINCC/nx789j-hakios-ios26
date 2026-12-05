@@ -364,9 +364,14 @@ def check_static_invariants() -> None:
     assert "#define RW_FP_SPI_TZ_EXCLUSIVE          1u" in src_h
     assert "caps->sep_apple_pay_supported = 0u;" in src_c
     assert "void\nredwood_fingerprint_quiesce(void)" in src_c
+    assert "(fflag & FWRITE) == 0" in src_c, "mutating fp_dev_ioctl commands must enforce FWRITE permission"
     assert "RW_BIO_ERR_SEP_REQUIRED" in hal_c
     assert "RW_BIO_PURPOSE_APPLE_PAY" in hal_c
-    print("  PASS: 0 FP types, 0 ml_io_unmap, 0 TZ SPI MMIO access, hard SEP & AC_TZ boundaries enforced")
+    touch_c = REPO / "patches/xnu-12377/added/bsd/dev/hakios_nx789j_touch.c"
+    assert touch_c.is_file() and b"\r" not in touch_c.read_bytes()
+    touch_src = touch_c.read_text(encoding="utf-8")
+    assert "redwood_fingerprint_on_touch(" in touch_src, "GT9916 physical touch driver must feed redwood_fingerprint_on_touch"
+    print("  PASS: 0 FP types, 0 ml_io_unmap, 0 TZ SPI MMIO access, FWRITE gate, GT9916 UFP hook & hard SEP/AC_TZ boundaries enforced")
 
 
 def pick_host_cc() -> str | None:

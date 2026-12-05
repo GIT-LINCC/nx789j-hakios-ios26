@@ -69,7 +69,46 @@ test_abi_and_pure_helpers(void)
 	uint32_t w1_hi = cam3ad_ipehwl_compute_tf241_blend_q8(CAM3AD_IPE_MODE_5F_MFNR, 1u, 5u, 32.0f);
 	uint32_t w4_hi = cam3ad_ipehwl_compute_tf241_blend_q8(CAM3AD_IPE_MODE_5F_MFNR, 4u, 5u, 32.0f);
 	assert(w1_lo == 128u && w1_hi > w1_lo && w1_hi <= 255u && w4_hi > 0u && w4_hi < w1_hi);
-	printf("  [PASS] IPE680 ABI layout, IsUHDResolution, striping, ICA431 f24 & TF241 weights\n");
+	/* Binary-verified #593/#614/#637/#708 @ 0x1717a8, 0x14766c, 0x10eb90, 0x18485c, 0x316ec4 & IPEStaticSettings:
+	 * pCreateParams[+0xa4/+0xb0/+0xb4/+0xcc]=1 (TF/Grain/ICA/ANR CommonIQ), [+0xf0]=0xFFFFFFFFFFFFFFFF (IQ mask),
+	 * [+0xf8]=0x7 (post mask), [+0x108]=1 (numCores), [+0x11c]=1 (enableStriping), [+0x154]=1 (DSX runtime gate)! */
+	uint8_t cp[CAM3AD_IPE_CREATE_PARAMS_BYTES];
+	memset(cp, 0xaa, sizeof(cp));
+	cam3ad_ipehwl_init_create_params(cp, sizeof(cp));
+	uint64_t iq_mask = 0ULL, post_mask = 0ULL;
+	uint32_t tf_ciq = 0u, grain_ciq = 0u, ica_ciq = 0u, anr_ciq = 0u;
+	uint32_t num_cores = 0u, en_strip = 0u, v110 = 0u, v134 = 0u, v138 = 0u, v13c = 0u, v144 = 0u, v154 = 0u;
+	memcpy(&tf_ciq, cp + CAM3AD_IPE_CREATE_PARAMS_TF_COMMON_IQ_OFF, sizeof(tf_ciq));
+	memcpy(&grain_ciq, cp + CAM3AD_IPE_CREATE_PARAMS_GRAIN_COMMON_IQ_OFF, sizeof(grain_ciq));
+	memcpy(&ica_ciq, cp + CAM3AD_IPE_CREATE_PARAMS_ICA_COMMON_IQ_OFF, sizeof(ica_ciq));
+	memcpy(&anr_ciq, cp + CAM3AD_IPE_CREATE_PARAMS_ANR_COMMON_IQ_OFF, sizeof(anr_ciq));
+	memcpy(&iq_mask, cp + CAM3AD_IPE_CREATE_PARAMS_IQ_MASK_OFF, sizeof(iq_mask));
+	memcpy(&post_mask, cp + CAM3AD_IPE_CREATE_PARAMS_POST_MASK_OFF, sizeof(post_mask));
+	memcpy(&num_cores, cp + CAM3AD_IPE_CREATE_PARAMS_NUM_CORES_OFF, sizeof(num_cores));
+	memcpy(&v110, cp + CAM3AD_IPE_CREATE_PARAMS_CAPS_110_OFF, sizeof(v110));
+	memcpy(&en_strip, cp + CAM3AD_IPE_CREATE_PARAMS_ENABLE_STRIPING_OFF, sizeof(en_strip));
+	memcpy(&v134, cp + CAM3AD_IPE_CREATE_PARAMS_CAPS_134_OFF, sizeof(v134));
+	memcpy(&v138, cp + CAM3AD_IPE_CREATE_PARAMS_CAPS_138_OFF, sizeof(v138));
+	memcpy(&v13c, cp + CAM3AD_IPE_CREATE_PARAMS_CAPS_13C_OFF, sizeof(v13c));
+	memcpy(&v144, cp + CAM3AD_IPE_CREATE_PARAMS_CAPS_144_OFF, sizeof(v144));
+	memcpy(&v154, cp + CAM3AD_IPE_CREATE_PARAMS_CAPS_154_OFF, sizeof(v154));
+	assert(tf_ciq == 1u && grain_ciq == 1u && ica_ciq == 1u && anr_ciq == 1u);
+	assert(iq_mask == 0xFFFFFFFFFFFFFFFFULL &&
+	       iq_mask == CAM3AD_IPE_DEFAULT_IQ_MODULE_MASK &&
+	       post_mask == CAM3AD_IPE_DEFAULT_POST_MODULE_MASK);
+	assert(num_cores == 1u && en_strip == 1u);
+	assert(v110 == 1u && v134 == 1u && v138 == 2u && v13c == 2u && v144 == 1u && v154 == 1u);
+	assert(cp[0] == 0u && cp[CAM3AD_IPE_CREATE_PARAMS_NUM_CORES_OFF - 1u] == 0u);
+	assert(cp[CAM3AD_IPE_CREATE_PARAMS_NUM_CORES_OFF + 4u] == 0u &&
+	       cp[CAM3AD_IPE_CREATE_PARAMS_ENABLE_STRIPING_OFF - 1u] == 0u);
+	assert(cp[CAM3AD_IPE_CREATE_PARAMS_ENABLE_STRIPING_OFF + 4u] == 0u && cp[sizeof(cp) - 1u] == 0u);
+	assert(CAM3AD_IPE_PROFILE_DEFAULT == 0u && CAM3AD_IPE_PROFILE_AI == 15u);
+	assert(offsetof(cam3ad_ipe_create_in_t, profile) == 0x08u &&
+	       offsetof(cam3ad_ipe_create_in_t, processingType) == 0x0cu &&
+	       offsetof(cam3ad_ipe_create_in_t, stabilizationMode) == 0x10u &&
+	       offsetof(cam3ad_ipe_create_in_t, camVersion) == 0x14u &&
+	       offsetof(cam3ad_ipe_create_in_t, hwVersion) == 0x18u);
+	printf("  [PASS] IPE680 ABI layout, create_params numCores+striping, IsUHDResolution, striping, ICA431 f24 & TF241 weights\n");
 }
 
 static void
@@ -397,6 +436,8 @@ def gate3_symbol_closure(repo: Path, stock_dir: Path) -> None:
         "libc++.so",
         "com.qti.stats.common.so",
         "libopencv3a.so",
+        "libcamximageformatutils.so",
+        "libcamxsettingsmanager.so",
         "libcamxcoreutils.so",
         "libhwliqinterface2.so",
     ] + ipe_libs

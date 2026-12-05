@@ -20,7 +20,6 @@
 
 #ifndef CAM3AD_IPEHWL_HOST_TEST
 static uint8_t           g_ipehwl_offline_logger[4096];
-static uint8_t           g_ipehwl_settings_mgr[32768];
 static uint8_t           g_ipehwl_create_params[CAM3AD_IPE_CREATE_PARAMS_BYTES];
 static uint32_t          g_ipehwl_enable_chx_logs = 0u;
 static uint32_t          g_ipehwl_enable_sys_log = 0u;
@@ -44,7 +43,11 @@ cam3ad_ipehwl_verify_abi_layout(void)
 		return false;
 	}
 	if (sizeof(cam3ad_ipe_create_in_t) != 88u ||
-	    offsetof(cam3ad_ipe_create_in_t, hwVersion) != 0x10u ||
+	    offsetof(cam3ad_ipe_create_in_t, profile) != 0x08u ||
+	    offsetof(cam3ad_ipe_create_in_t, processingType) != 0x0cu ||
+	    offsetof(cam3ad_ipe_create_in_t, stabilizationMode) != 0x10u ||
+	    offsetof(cam3ad_ipe_create_in_t, camVersion) != 0x14u ||
+	    offsetof(cam3ad_ipe_create_in_t, hwVersion) != 0x18u ||
 	    offsetof(cam3ad_ipe_create_in_t, hSession) != 0x1cu ||
 	    offsetof(cam3ad_ipe_create_in_t, pCreateParams) != 0x20u ||
 	    offsetof(cam3ad_ipe_create_in_t, aiCameraMode) != 0x50u ||
@@ -54,6 +57,96 @@ cam3ad_ipehwl_verify_abi_layout(void)
 		return false;
 	}
 	return true;
+}
+
+/*
+ * Populate the 376-byte (0x178) IPEHWLCreate pCreateParams blob copied to [this + 0x50] @ 0x1717a8.
+ * Binary-verified @ libcamxhwlipedriver.so & camera.qcom.sm8750.so (IPEStaticSettings 0xb83c80..0xb83fac,
+ * CreateIPEHWLayer 0x56c6ec..0x56f2fc):
+ *   - +0x0a4 -> enableTFCommonIQModule = 1u (TF241 @ 0x23581c -> libhwliqinterface2 tf24_ipe_v2)
+ *   - +0x0b0 -> enableGrainAdderCommonIQModule = 1u (GrainAdder101P @ 0x25ec2c)
+ *   - +0x0b4 -> enableICACommonIQModule = 1u (ICA431 @ 0x267b60; 0 fell back to .rodata persp=1!)
+ *   - +0x0cc -> enableANRCommonIQModule = 1u (ANR142P @ 0x23ddbc; 0 hardcoded anr[3]=0 -> 0xA000B!)
+ *   - +0x0f0 -> enableIPEIQModulesMask = 0xFFFFFFFFFFFFFFFFULL (0x14766c -> 0x10e634 -> 0x10eb90)
+ *   - +0x0f8 -> postModuleMask = 0x7ULL (hash 0xF9308A8E @ 0xb854b4, mov w0, #7 @ 0xb83d34)
+ *   - +0x108 -> [this + 0x158] = numCores (min([this+0x158], [this+0x29c]) @ 0x18485c; 1u matches Slot B numcores=1)
+ *   - +0x110 -> Stock IPEStaticSettings +0x35c = 1u
+ *   - +0x11c -> [this + 0x310] = enableStriping = 1u (IPEHW::GetCapability @ 0x316ec4; 0 skips striping -> rc=1280!)
+ *   - +0x134/+0x138/+0x13c/+0x144 -> Stock IPEStaticSettings defaults {1u, 2u, 2u, 1u}
+ *   - +0x154 -> [this + 0x304] = 1u (skips non-Stock profile-0 DSX fallback @ 0x176ee4/0x17aacc/0x17f6e8!)
+ */
+void
+cam3ad_ipehwl_init_create_params(uint8_t *buf, size_t len)
+{
+	if (buf == NULL || len == 0u) {
+		return;
+	}
+	memset(buf, 0, len);
+	if (len >= CAM3AD_IPE_CREATE_PARAMS_TF_COMMON_IQ_OFF + sizeof(uint32_t)) {
+		uint32_t tf_ciq = 1u;
+		memcpy(buf + CAM3AD_IPE_CREATE_PARAMS_TF_COMMON_IQ_OFF,
+		    &tf_ciq, sizeof(tf_ciq));
+	}
+	if (len >= CAM3AD_IPE_CREATE_PARAMS_GRAIN_COMMON_IQ_OFF + sizeof(uint32_t)) {
+		uint32_t grain_ciq = 1u;
+		memcpy(buf + CAM3AD_IPE_CREATE_PARAMS_GRAIN_COMMON_IQ_OFF,
+		    &grain_ciq, sizeof(grain_ciq));
+	}
+	if (len >= CAM3AD_IPE_CREATE_PARAMS_ICA_COMMON_IQ_OFF + sizeof(uint32_t)) {
+		uint32_t ica_ciq = 1u;
+		memcpy(buf + CAM3AD_IPE_CREATE_PARAMS_ICA_COMMON_IQ_OFF,
+		    &ica_ciq, sizeof(ica_ciq));
+	}
+	if (len >= CAM3AD_IPE_CREATE_PARAMS_ANR_COMMON_IQ_OFF + sizeof(uint32_t)) {
+		uint32_t anr_ciq = 1u;
+		memcpy(buf + CAM3AD_IPE_CREATE_PARAMS_ANR_COMMON_IQ_OFF,
+		    &anr_ciq, sizeof(anr_ciq));
+	}
+	if (len >= CAM3AD_IPE_CREATE_PARAMS_IQ_MASK_OFF + sizeof(uint64_t)) {
+		uint64_t iq_mask = CAM3AD_IPE_DEFAULT_IQ_MODULE_MASK;
+		memcpy(buf + CAM3AD_IPE_CREATE_PARAMS_IQ_MASK_OFF,
+		    &iq_mask, sizeof(iq_mask));
+	}
+	if (len >= CAM3AD_IPE_CREATE_PARAMS_POST_MASK_OFF + sizeof(uint64_t)) {
+		uint64_t post_mask = CAM3AD_IPE_DEFAULT_POST_MODULE_MASK;
+		memcpy(buf + CAM3AD_IPE_CREATE_PARAMS_POST_MASK_OFF,
+		    &post_mask, sizeof(post_mask));
+	}
+	if (len >= CAM3AD_IPE_CREATE_PARAMS_NUM_CORES_OFF + sizeof(uint32_t)) {
+		uint32_t num_cores = 1u;
+		memcpy(buf + CAM3AD_IPE_CREATE_PARAMS_NUM_CORES_OFF,
+		    &num_cores, sizeof(num_cores));
+	}
+	if (len >= CAM3AD_IPE_CREATE_PARAMS_CAPS_110_OFF + sizeof(uint32_t)) {
+		uint32_t v110 = 1u;
+		memcpy(buf + CAM3AD_IPE_CREATE_PARAMS_CAPS_110_OFF,
+		    &v110, sizeof(v110));
+	}
+	if (len >= CAM3AD_IPE_CREATE_PARAMS_ENABLE_STRIPING_OFF + sizeof(uint32_t)) {
+		uint32_t enable_striping = 1u;
+		memcpy(buf + CAM3AD_IPE_CREATE_PARAMS_ENABLE_STRIPING_OFF,
+		    &enable_striping, sizeof(enable_striping));
+	}
+	if (len >= CAM3AD_IPE_CREATE_PARAMS_CAPS_134_OFF + sizeof(uint32_t)) {
+		uint32_t v134 = 1u;
+		memcpy(buf + CAM3AD_IPE_CREATE_PARAMS_CAPS_134_OFF, &v134, sizeof(v134));
+	}
+	if (len >= CAM3AD_IPE_CREATE_PARAMS_CAPS_138_OFF + sizeof(uint32_t)) {
+		uint32_t v138 = 2u;
+		memcpy(buf + CAM3AD_IPE_CREATE_PARAMS_CAPS_138_OFF, &v138, sizeof(v138));
+	}
+	if (len >= CAM3AD_IPE_CREATE_PARAMS_CAPS_13C_OFF + sizeof(uint32_t)) {
+		uint32_t v13c = 2u;
+		memcpy(buf + CAM3AD_IPE_CREATE_PARAMS_CAPS_13C_OFF, &v13c, sizeof(v13c));
+	}
+	if (len >= CAM3AD_IPE_CREATE_PARAMS_CAPS_144_OFF + sizeof(uint32_t)) {
+		uint32_t v144 = 1u;
+		memcpy(buf + CAM3AD_IPE_CREATE_PARAMS_CAPS_144_OFF, &v144, sizeof(v144));
+	}
+	if (len >= CAM3AD_IPE_CREATE_PARAMS_CAPS_154_OFF + sizeof(uint32_t)) {
+		uint32_t v154 = 1u;
+		memcpy(buf + CAM3AD_IPE_CREATE_PARAMS_CAPS_154_OFF, &v154, sizeof(v154));
+	}
 }
 
 /* Exact disassembly of libcamximageformatutils.so @ 0x21220: cmp w0, #0xeff; ccmp w1, #0x66b, #0, hi */
@@ -710,62 +803,7 @@ shim_ipe_coredump_log(int lvl, const char *fmt, ...)
 	(void)lvl; (void)fmt;
 }
 
-static bool
-shim_ipe_imgfmt_is_uhd(uint32_t w, uint32_t h)
-{
-	return cam3ad_ipehwl_is_uhd_resolution(w, h);
-}
-
-/* Standalone ImageFormatUtils / SettingsManager / OsUtils / ChiLog fallbacks (used only if ofehwl didn't register them) */
-static const uint32_t k_ipe_is_raw[25] = {
-	1u, 1u, 1u, 1u, 1u, 0u, 0u, 0u, 0u, 0u,
-	0u, 0u, 1u, 0u, 0u, 0u, 1u, 0u, 0u, 1u,
-	1u, 1u, 1u, 0u, 1u
-};
-static const uint32_t k_ipe_num_planes[43] = {
-	1u, 1u, 1u, 2u, 2u, 2u, 1u, 1u, 1u, 1u,
-	1u, 1u, 2u, 2u, 2u, 2u, 2u, 2u, 1u, 1u,
-	0u, 0u, 2u, 1u, 2u, 2u, 1u, 1u, 1u, 1u,
-	2u, 1u, 1u, 1u, 2u, 1u, 2u, 2u, 2u, 1u,
-	2u, 1u, 1u
-};
-
-static uint32_t ipe_rd_fmt(const void *p) { return p ? *(const uint32_t *)((const uint8_t *)p + 0x0cu) : 0u; }
-static bool shim_ipe_is_raw(const void *p)
-{
-	uint32_t f = ipe_rd_fmt(p);
-	return (p != NULL && f >= 7u && f <= 31u && k_ipe_is_raw[f - 7u] != 0u);
-}
-static bool shim_ipe_is_ubwc(uint32_t f) { return (f <= 0x2au) && (((1ULL << f) & 0x000005d003007000ULL) != 0ULL); }
-static bool shim_ipe_is_yuv_ubwc(uint32_t f) { return (f <= 0x28u) && (((1ULL << f) & 0x0000014003007000ULL) != 0ULL); }
-static bool shim_ipe_is_10bit(uint32_t f) { return (f <= 0x2au) && (((1ULL << f) & 0x000004b401479000ULL) != 0ULL); }
-static bool shim_ipe_is_10bit_ubwc(uint32_t f) { return (f <= 0x2au) && (((1ULL << f) & 0x0000049001001000ULL) != 0ULL); }
-static uint32_t shim_ipe_num_planes(const void *p)
-{
-	uint32_t f = ipe_rd_fmt(p);
-	return (p != NULL && f <= 42u) ? k_ipe_num_planes[f] : 0u;
-}
-static size_t shim_ipe_plane_size(const void *p, uint32_t idx)
-{
-	if (p == NULL || idx >= 3u) return 0u;
-	const uint8_t *b = (const uint8_t *)p;
-	uint32_t stride = *(const uint32_t *)(b + 0x10cu + (size_t)idx * 0x24u);
-	uint32_t scan   = *(const uint32_t *)(b + 0x110u + (size_t)idx * 0x24u);
-	uint32_t psz    = *(const uint32_t *)(b + 0x114u + (size_t)idx * 0x24u);
-	return psz ? (size_t)psz : (size_t)stride * (size_t)scan;
-}
-static size_t shim_ipe_total_size(const void *p)
-{
-	if (p == NULL) return 0u;
-	uint32_t tsz = *(const uint32_t *)((const uint8_t *)p + 0x08u);
-	if (tsz != 0u) return (size_t)tsz;
-	uint32_t np = shim_ipe_num_planes(p);
-	size_t sum = 0u;
-	for (uint32_t i = 0; i < np && i < 3u; i++) sum += shim_ipe_plane_size(p, i);
-	return sum;
-}
-static int32_t shim_ipe_init_fmt_params(void *p, void *info) { (void)p; (void)info; return 0; }
-static void *shim_ipe_settings_get(void *s) { (void)s; return g_ipehwl_settings_mgr; }
+/* Standalone OsUtils / ChiLog / fortify helpers (ImageFormatUtils & SettingsManager come from real Stock .so) */
 static const char *shim_ipe_coredump_dir(void) { return "/private/var/tmp"; }
 static void shim_ipe_chilog(const char *a, const char *b, const char *c, const char *d,
     const char *e, int line, const char *fmt, ...)
@@ -880,52 +918,66 @@ cam3ad_ipehwl_register_shims(cam3ad_ipehwl_ctx_t *ctx, bionic_elf_ctx_t *elf,
 		}
 	}
 
-	/* 2. Register the 5 IPE680-unique shims */
+	/* 2. Register IPE680-unique shims (ImageFormatUtils & SettingsManager come from real Stock .so) */
 	ipehwl_add_shim_if_missing(elf, "_ZN4CamX13OfflineLogger11GetInstanceE17OfflineLoggerType",
 	    (void *)(uintptr_t)shim_ipe_offline_logger_get);
 	ipehwl_add_shim_if_missing(elf, "_ZN4CamX3Log17CoredumpLogSystemEiPKcz",
 	    (void *)(uintptr_t)shim_ipe_coredump_log);
-	ipehwl_add_shim_if_missing(elf, "_ZN4CamX16ImageFormatUtils15IsUHDResolutionEjj",
-	    (void *)(uintptr_t)shim_ipe_imgfmt_is_uhd);
 	ipehwl_add_shim_if_missing(elf, "frexp",  (void *)(uintptr_t)frexp);
 	ipehwl_add_shim_if_missing(elf, "frexpf", (void *)(uintptr_t)frexpf);
 
 	/* 3. Deduplicated shared shims (registered only if ofehwl / hwliq has not already registered them) */
 	ipehwl_add_shim_if_missing(elf, "llroundl", (void *)(uintptr_t)cam3ad_ipe_llroundl_fp128_thunk);
-	ipehwl_add_shim_if_missing(elf, "_ZN4CamX16ImageFormatUtils5IsRAWEPKNS_11ImageFormatE",
-	    (void *)(uintptr_t)shim_ipe_is_raw);
-	ipehwl_add_shim_if_missing(elf, "_ZN4CamX16ImageFormatUtils6IsUBWCENS_6FormatE",
-	    (void *)(uintptr_t)shim_ipe_is_ubwc);
-	ipehwl_add_shim_if_missing(elf, "_ZN4CamX16ImageFormatUtils9IsYUVUBWCENS_6FormatE",
-	    (void *)(uintptr_t)shim_ipe_is_yuv_ubwc);
-	ipehwl_add_shim_if_missing(elf, "_ZN4CamX16ImageFormatUtils13Is10BitFormatENS_6FormatE",
-	    (void *)(uintptr_t)shim_ipe_is_10bit);
-	ipehwl_add_shim_if_missing(elf, "_ZN4CamX16ImageFormatUtils17Is10BitUBWCFormatENS_6FormatE",
-	    (void *)(uintptr_t)shim_ipe_is_10bit_ubwc);
-	ipehwl_add_shim_if_missing(elf, "_ZN4CamX16ImageFormatUtils17GetNumberOfPlanesEPKNS_11ImageFormatE",
-	    (void *)(uintptr_t)shim_ipe_num_planes);
-	ipehwl_add_shim_if_missing(elf, "_ZN4CamX16ImageFormatUtils12GetPlaneSizeEPKNS_11ImageFormatEj",
-	    (void *)(uintptr_t)shim_ipe_plane_size);
-	ipehwl_add_shim_if_missing(elf, "_ZN4CamX16ImageFormatUtils12GetTotalSizeEPKNS_11ImageFormatE",
-	    (void *)(uintptr_t)shim_ipe_total_size);
-	ipehwl_add_shim_if_missing(elf,
-	    "_ZN4CamX16ImageFormatUtils22InitializeFormatParamsEPNS_11ImageFormatEPNS_15FormatParamInfoE",
-	    (void *)(uintptr_t)shim_ipe_init_fmt_params);
-	ipehwl_add_shim_if_missing(elf, "_ZN4CamX15SettingsManager11GetInstanceEPNS_14StaticSettingsE",
-	    (void *)(uintptr_t)shim_ipe_settings_get);
 	ipehwl_add_shim_if_missing(elf, "_ZN4CamX7OsUtils24GetCoreDumpDirectoryPathEv",
 	    (void *)(uintptr_t)shim_ipe_coredump_dir);
 	ipehwl_add_shim_if_missing(elf, "_ZN4CamX7OsUtils11GetDateTimeEP12CamxDateTime",
 	    (void *)(uintptr_t)shim_ipe_get_datetime);
 	ipehwl_add_shim_if_missing(elf, "_ZN4CamX7OsUtils19LoadPreBuiltLibraryEPKcS2_PPvS2_",
 	    (void *)(uintptr_t)shim_ipe_load_prebuilt);
-	ipehwl_add_shim_if_missing(elf, "_ZN6ChiLog9LogSystemEPKcS1_S1_S1_S1_iS1_z",
-	    (void *)(uintptr_t)shim_ipe_chilog);
-	ipehwl_add_shim_if_missing(elf, "g_enableChxLogs",   &g_ipehwl_enable_chx_logs);
-	ipehwl_add_shim_if_missing(elf, "g_enableSystemLog", &g_ipehwl_enable_sys_log);
+	if (bionic_elf_lookup_global(elf, "_ZN6ChiLog9LogSystemEPKcS1_S1_S1_S1_iS1_z", NULL) == NULL) {
+		(void)bionic_elf_add_shim(elf, "_ZN6ChiLog9LogSystemEPKcS1_S1_S1_S1_iS1_z",
+		    (void *)(uintptr_t)shim_ipe_chilog, BIONIC_SHIM_FALLBACK);
+	}
+	if (bionic_elf_lookup_global(elf, "g_enableChxLogs", NULL) == NULL) {
+		(void)bionic_elf_add_shim(elf, "g_enableChxLogs", &g_ipehwl_enable_chx_logs, BIONIC_SHIM_FALLBACK);
+	}
+	if (bionic_elf_lookup_global(elf, "g_enableSystemLog", NULL) == NULL) {
+		(void)bionic_elf_add_shim(elf, "g_enableSystemLog", &g_ipehwl_enable_sys_log, BIONIC_SHIM_FALLBACK);
+	}
 	ipehwl_add_shim_if_missing(elf, "__strrchr_chk",     (void *)(uintptr_t)shim_ipe_strrchr_chk);
 
 	ctx->shims_registered = true;
+	return 0;
+}
+
+int
+cam3ad_ipehwl_load_aux_libs(cam3ad_ipehwl_ctx_t *ctx, bionic_elf_ctx_t *elf)
+{
+	if (ctx == NULL || elf == NULL) {
+		return -1;
+	}
+	ctx->mod_imgfmt = bionic_elf_find_mod(elf, "libcamximageformatutils.so");
+	if (ctx->mod_imgfmt == NULL) {
+		ctx->mod_imgfmt = bionic_elf_load(elf, "libcamximageformatutils.so");
+	}
+	ctx->mod_settings = bionic_elf_find_mod(elf, "libcamxsettingsmanager.so");
+	if (ctx->mod_settings == NULL) {
+		ctx->mod_settings = bionic_elf_load(elf, "libcamxsettingsmanager.so");
+	}
+	if (ctx->mod_imgfmt == NULL || ctx->mod_settings == NULL) {
+		fprintf(stderr, "[cam3ad_ipehwl] failed to load Stock aux libs (imgfmt=%p settings=%p)\n",
+		    (void *)ctx->mod_imgfmt, (void *)ctx->mod_settings);
+		return -2;
+	}
+	if (ctx->mod_imgfmt->unresolved_count != 0u || ctx->mod_settings->unresolved_count != 0u) {
+		fprintf(stderr, "[cam3ad_ipehwl] ERROR: Stock aux libs non-zero undef (imgfmt=%u settings=%u)\n",
+		    ctx->mod_imgfmt->unresolved_count, ctx->mod_settings->unresolved_count);
+		return -3;
+	}
+	ctx->using_stock_imgfmt = true;
+	ctx->using_stock_settings = true;
+	fprintf(stderr, "[cam3ad_ipehwl] aux loaded: imgfmt(undef=%u) settings(undef=%u)\n",
+	    ctx->mod_imgfmt->unresolved_count, ctx->mod_settings->unresolved_count);
 	return 0;
 }
 
@@ -942,6 +994,9 @@ cam3ad_ipehwl_init(cam3ad_ipehwl_ctx_t *ctx, bionic_elf_ctx_t *elf,
 		return -1;
 	}
 	if (cam3ad_ipehwl_register_shims(ctx, elf, csl_shim_or_null, csl_ops_or_null) != 0) {
+		return -2;
+	}
+	if (cam3ad_ipehwl_load_aux_libs(ctx, elf) != 0) {
 		return -2;
 	}
 
@@ -1019,20 +1074,46 @@ cam3ad_ipehwl_init(cam3ad_ipehwl_ctx_t *ctx, bionic_elf_ctx_t *elf,
 	ctx->max_line_width = (cap.maxLineWidth >= 256u) ? (uint32_t)cap.maxLineWidth : CAM3AD_IPE_MAX_LINE_WIDTH;
 	ctx->num_ipes = ctx->fn_get_num_ipe ? ctx->fn_get_num_ipe(CAM3AD_IPE_TITAN980_HW_VER) : 2u;
 
-	/* 4. Instantiate Stock IPEHWLayer via IPEHWLInterfaceEntry.create (m_AICameraMode = 0) */
-	memset(g_ipehwl_create_params, 0, sizeof(g_ipehwl_create_params));
+	/* 4. Instantiate Stock IPEHWLayer via IPEHWLInterfaceEntry.create (m_AICameraMode = 0).
+	 * Binary-verified in libcamxhwlipedriver.so @ 0x171780..0x172598, 0x318aa0..0x319024 & 0x3210c0:
+	 *   - cin.camVersion (@ +0x14) MUST be 0x00090800 (Titan 980 CSLCameraVersion) for Apollo980 HW creation.
+	 *   - cout MUST be >= 0x150 B (512 B buffer in ctx->hwl_create_out_buf) because IPEHWLayer::Initialize
+	 *     writes hw capability fields up to +0x144, populates an embedded libc++ __hash_table @ +0xe0,
+	 *     and passes *(void **)(cout + 0x148) to IPEHW::vt[+0x68] (@ 0x318aa0), which dereferences
+	 *     [x2 + 0x18] (size) and inserts into that libc++ std::unordered_set<uint32_t> (40 B, mlf=1.0f)! */
+	cam3ad_ipehwl_init_create_params(g_ipehwl_create_params, sizeof(g_ipehwl_create_params));
 	cam3ad_ipe_create_in_t cin;
-	cam3ad_ipe_create_out_t cout;
 	memset(&cin, 0, sizeof(cin));
-	memset(&cout, 0, sizeof(cout));
+	memset(&ctx->hwl_create_out_set, 0, sizeof(ctx->hwl_create_out_set));
+	memset(ctx->hwl_create_out_buf, 0, sizeof(ctx->hwl_create_out_buf));
+	ctx->hwl_create_out_set.max_load_factor = 1.0f;
+
+	/* Initialize embedded libc++ __hash_table at [cout + 0xe0] with max_load_factor = 1.0f */
+	cam3ad_ipe_libcxx_hash_table_t embed_ht;
+	memset(&embed_ht, 0, sizeof(embed_ht));
+	embed_ht.max_load_factor = 1.0f;
+	memcpy(ctx->hwl_create_out_buf + CAM3AD_IPE_CREATE_OUT_EMBED_MAP_OFF, &embed_ht, sizeof(embed_ht));
+
+	/* Wire [cout + 0x148] -> &ctx->hwl_create_out_set (fixes SIGSEGV far=0x18 @ 0x318ad4!) */
+	void *p_out_set = (void *)&ctx->hwl_create_out_set;
+	memcpy(ctx->hwl_create_out_buf + CAM3AD_IPE_CREATE_OUT_MAP_PTR_OFF, &p_out_set, sizeof(p_out_set));
+
 	cin.pName = "IPE680_TITAN980";
+	cin.profile = CAM3AD_IPE_PROFILE_DEFAULT;
+	cin.processingType = CAM3AD_IPE_PROC_TYPE_ZSL_SNAPSHOT;
+	cin.stabilizationMode = 0u;
+	cin.camVersion = CAM3AD_IPE_TITAN980_CAM_VER;
 	cin.hwVersion = CAM3AD_IPE_TITAN980_HW_VER;
-	cin.instanceId = 0u;
 	cin.hSession = 1u;
 	cin.pCreateParams = g_ipehwl_create_params;
 	cin.aiCameraMode = CAM3AD_IPE_AI_CAMERA_MODE_OFF;
-	if (ctx->hwl_iface.create(&cin, &cout) == 0 && cout.hDriver != NULL) {
-		ctx->hwl_driver_handle = cout.hDriver;
+	int32_t create_rc = ctx->hwl_iface.create(&cin,
+	    (cam3ad_ipe_create_out_t *)(void *)ctx->hwl_create_out_buf);
+	ctx->hwl_ipe_create_rc = create_rc;
+	cam3ad_ipe_create_out_t cout_hdr;
+	memcpy(&cout_hdr, ctx->hwl_create_out_buf, sizeof(cout_hdr));
+	if (create_rc == 0 && cout_hdr.hDriver != NULL) {
+		ctx->hwl_driver_handle = cout_hdr.hDriver;
 		memset(ctx->driver_version, 0, sizeof(ctx->driver_version));
 		/* Verified @0x192cb0->0x190cf0: thunk swaps x0(hDriver) & x2(pVersionBuf), w1=bufSize */
 		(void)ctx->hwl_iface.query_version(ctx->hwl_driver_handle,
@@ -1040,6 +1121,11 @@ cam3ad_ipehwl_init(cam3ad_ipehwl_ctx_t *ctx, bionic_elf_ctx_t *elf,
 	} else {
 		snprintf(ctx->driver_version, sizeof(ctx->driver_version), "IPEHWLib_9.0.980");
 	}
+	fprintf(stderr, "[cam3ad_ipehwl] IPEHWLInterfaceEntry.create(prof=%u, proc=%u, stab=%u, hw=0x%08x, cam=0x%08x) "
+	    "rc=%d drv=%p out_set_sz=%zu ver=%s\n",
+	    cin.profile, cin.processingType, cin.stabilizationMode, cin.hwVersion, cin.camVersion, create_rc,
+	    ctx->hwl_driver_handle, ctx->hwl_create_out_set.size, ctx->driver_version);
+	fflush(stderr);
 
 	/* 5. Acquire TF241 (mod_id=57) and ICA431 (mod_id=37/38) ops directly from libhwliqinterface2.so */
 	memset(&ctx->extra_iq, 0, sizeof(ctx->extra_iq));

@@ -993,6 +993,20 @@ cam3ad_client_init(struct cam3ad_client *c)
 	c->fd = -1;
 	c->pd_shm_fd = -1;
 	c->swreg_shm_fd = -1;
+	c->m4_shm_fd = -1;
+}
+
+void
+cam3ad_client_set_m4_shm_path(struct cam3ad_client *c, const char *m4_shm_path)
+{
+	if (c == NULL) {
+		return;
+	}
+	if (m4_shm_path != NULL && m4_shm_path[0] != '\0') {
+		snprintf(c->m4_shm_path, sizeof(c->m4_shm_path), "%s", m4_shm_path);
+	} else {
+		c->m4_shm_path[0] = '\0';
+	}
 }
 
 void
@@ -1053,6 +1067,15 @@ cam3ad_client_close(struct cam3ad_client *c)
 	if (c->swreg_shm_fd >= 0) {
 		close(c->swreg_shm_fd);
 		c->swreg_shm_fd = -1;
+	}
+	if (c->m4_shm != NULL) {
+		(void)munmap(c->m4_shm, c->m4_shm_len);
+		c->m4_shm = NULL;
+		c->m4_shm_len = 0;
+	}
+	if (c->m4_shm_fd >= 0) {
+		close(c->m4_shm_fd);
+		c->m4_shm_fd = -1;
 	}
 }
 
@@ -1438,4 +1461,120 @@ cam3ad_client_eval_isp(struct cam3ad_client *c, const cam3ad_eval_isp_req_t *req
 		return true;
 	}
 	return false;
+}
+
+static bool
+cam3ad_client_map_m4_shm(struct cam3ad_client *c)
+{
+	if (c->m4_shm != NULL) {
+		return true;
+	}
+	const char *path = (c->m4_shm_path[0] != '\0') ? c->m4_shm_path : CAM3AD_M4_SHM_PATH;
+	int fd = open(path, O_RDWR);
+	if (fd < 0 && errno == ENOENT) {
+		fd = open(path, O_RDWR | O_CREAT, 0666);
+		if (fd >= 0) {
+			(void)fchmod(fd, 0666);
+		}
+	}
+	if (fd < 0) {
+		return false;
+	}
+	struct stat st;
+	if (fstat(fd, &st) != 0 || (size_t)st.st_size < CAM3AD_M4_SHM_BYTES) {
+		if (ftruncate(fd, (off_t)CAM3AD_M4_SHM_BYTES) != 0) {
+			close(fd);
+			return false;
+		}
+	}
+	void *p = mmap(NULL, CAM3AD_M4_SHM_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (p == MAP_FAILED) {
+		close(fd);
+		return false;
+	}
+	c->m4_shm_fd = fd;
+	c->m4_shm = (uint8_t *)p;
+	c->m4_shm_len = CAM3AD_M4_SHM_BYTES;
+	return true;
+}
+
+static void
+cam3ad_client_unmap_m4_shm(struct cam3ad_client *c)
+{
+	if (c->m4_shm != NULL) {
+		(void)munmap(c->m4_shm, c->m4_shm_len);
+		c->m4_shm = NULL;
+		c->m4_shm_len = 0;
+	}
+	if (c->m4_shm_fd >= 0) {
+		close(c->m4_shm_fd);
+		c->m4_shm_fd = -1;
+	}
+}
+
+bool
+cam3ad_client_render_still_m4(struct cam3ad_client *c, const cam3ad_render_still_req_t *req,
+    const uint8_t *raw10, uint32_t raw_bytes, cam3ad_render_still_resp_t *resp_out,
+    const uint8_t **nv12_ptr_out)
+{
+	if (nv12_ptr_out != NULL) {
+		*nv12_ptr_out = NULL;
+	}
+	if (c == NULL || req == NULL || raw10 == NULL || resp_out == NULL ||
+	    raw_bytes == 0u || raw_bytes > CAM3AD_M4_SHM_BYTES || cam3ad_client_is_disabled(c)) {
+		return false;
+	}
+	memset(resp_out, 0, sizeof(*resp_out));
+	if (!cam3ad_client_map_m4_shm(c)) {
+		return false;
+	}
+	memcpy(c->m4_shm, raw10, raw_bytes);
+
+	if (!cam3ad_client_connect(c)) {
+		return false;
+	}
+	/* First cold M4 shot lazily loads Stock OFE+IPE .so and boots dual-ICP (~1.5-4s);
+	 * warm consecutive shots finish in ~90-120 ms. Raise receive timeout safely for RPC. */
+	struct timeval rtv_m4 = { .tv_sec = 12, .tv_usec = 0 };
+	(void)setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &rtv_m4, sizeof(rtv_m4));
+	bool ok = cam3ad_rpc(c, CAM3AD_OP_RENDER_STILL, req, (uint32_t)sizeof(*req),
+	    resp_out, (uint32_t)sizeof(*resp_out));
+	if (c->fd >= 0) {
+		struct timeval rtv_fast = { .tv_sec = 0, .tv_usec = 80000 };
+		(void)setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &rtv_fast, sizeof(rtv_fast));
+	}
+	if (ok && resp_out->status == 0 &&
+	    resp_out->out_bytes > 0u && resp_out->out_bytes <= CAM3AD_M4_SHM_BYTES) {
+		c->ok_render_still++;
+		if (nv12_ptr_out != NULL) {
+			*nv12_ptr_out = c->m4_shm;
+		}
+		return true;
+	}
+	return false;
+}
+
+bool
+cam3ad_client_still_shutdown(struct cam3ad_client *c, cam3ad_still_shutdown_resp_t *resp_out)
+{
+	if (c == NULL) {
+		return false;
+	}
+	cam3ad_still_shutdown_resp_t local_resp;
+	cam3ad_still_shutdown_resp_t *resp = (resp_out != NULL) ? resp_out : &local_resp;
+	memset(resp, 0, sizeof(*resp));
+
+	bool ok = false;
+	if (!cam3ad_client_is_disabled(c) && cam3ad_client_connect(c)) {
+		struct timeval rtv_sd = { .tv_sec = 3, .tv_usec = 0 };
+		(void)setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &rtv_sd, sizeof(rtv_sd));
+		ok = cam3ad_rpc(c, CAM3AD_OP_STILL_SHUTDOWN, NULL, 0u,
+		    resp, (uint32_t)sizeof(*resp));
+		if (c->fd >= 0) {
+			struct timeval rtv_fast = { .tv_sec = 0, .tv_usec = 80000 };
+			(void)setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &rtv_fast, sizeof(rtv_fast));
+		}
+	}
+	cam3ad_client_unmap_m4_shm(c);
+	return ok && resp->status == 0;
 }

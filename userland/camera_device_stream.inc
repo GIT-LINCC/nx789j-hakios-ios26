@@ -1118,6 +1118,7 @@ still_prepare(struct stream *s, struct output *out, const struct isp *isp, const
 	j->isp = *isp;
 	j->isp.tuning = NULL;
 	j->env = make_shot_env(s, isp, f);
+	j->isp.flash_lit = (j->env.torch && j->env.flash_lit);
 	j->pf = pf;
 	j->width = width;
 	j->height = height;

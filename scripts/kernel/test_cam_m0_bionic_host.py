@@ -292,7 +292,11 @@ test_camx_hashmap_remove(void)
 	assert(bionic_shim_hashmap_get(hm0, (void *)(uintptr_t)0x1001u, &out) == 0 && out == 202ULL);
 	/* Remove middle & head & tail */
 	assert(bionic_shim_hashmap_remove(hm0, (void *)(uintptr_t)0x1001u) == 0);
-	assert(bionic_shim_hashmap_get(hm0, (void *)(uintptr_t)0x1001u, &out) == 4);
+	/* Absent key MUST return 6 (CamxResultENoSuch, libcamxcommonutils.so @0x31bbc parity);
+	 * NULL arg MUST return 4 (CamxResultEInvalidArg). */
+	assert(bionic_shim_hashmap_get(hm0, (void *)(uintptr_t)0x1001u, &out) == 6);
+	assert(bionic_shim_hashmap_get(NULL, (void *)(uintptr_t)0x1001u, &out) == 4);
+	assert(bionic_shim_hashmap_get(hm0, (void *)(uintptr_t)0x1001u, NULL) == 4);
 	/* Removing absent key or NULL must return exact 6 (libcamxcommonutils.so parity) */
 	assert(bionic_shim_hashmap_remove(hm0, (void *)(uintptr_t)0x1001u) == 6);
 	assert(bionic_shim_hashmap_remove(hm0, NULL) == 6);
@@ -300,7 +304,7 @@ test_camx_hashmap_remove(void)
 	assert(bionic_shim_hashmap_remove(hm0, (void *)(uintptr_t)0x1003u) == 0);
 	assert(bionic_shim_hashmap_get(hm0, (void *)(uintptr_t)0x1002u, &out) == 0 && out == 303ULL);
 	bionic_shim_hashmap_clear(hm0);
-	assert(bionic_shim_hashmap_get(hm0, (void *)(uintptr_t)0x1002u, &out) == 4);
+	assert(bionic_shim_hashmap_get(hm0, (void *)(uintptr_t)0x1002u, &out) == 6);
 	bionic_shim_hashmap_destroy(hm0);
 
 	/* Mode B: 16-byte value-copy key (key_size == 16) */

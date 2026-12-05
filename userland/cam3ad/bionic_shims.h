@@ -43,8 +43,13 @@ struct bionic_camx_hashmap_params {
 void       *bionic_shim_hashmap_create(const struct bionic_camx_hashmap_params *p);
 int         bionic_shim_hashmap_put(void *vhm, void *key, void *val);
 int         bionic_shim_hashmap_get(const void *vhm, void *key, void *out_val);
+int         bionic_shim_hashmap_get_in_place(const void *vhm, void *key, void **pp_val);
 int         bionic_shim_hashmap_remove(void *vhm, void *key);
 void        bionic_shim_hashmap_clear(void *vhm);
 void        bionic_shim_hashmap_destroy(void *vhm);
+
+/* Remap Android /vendor/... or /odm/... file paths to local search_dir/<basename> (e.g. ProfileDB on iOS). */
+const char *bionic_shim_resolve_vendor_path_in_dir(const char *path, const char *search_dir,
+    char *out_buf, size_t out_sz);
 
 #endif /* CAM3AD_BIONIC_SHIMS_H */

@@ -422,6 +422,10 @@ void spg3_copy_nv21_to_nv12_crop(const uint8_t *src_nv21, uint32_t src_w, uint32
     uint32_t src_stride, uint32_t src_uv_off,
     uint8_t *dst_y, size_t dst_y_stride, uint8_t *dst_uv, size_t dst_uv_stride,
     uint32_t dst_w, uint32_t dst_h, bool video_range);
+void spg3_copy_nv12_to_nv12_crop(const uint8_t *src_nv12, uint32_t src_w, uint32_t src_h,
+    uint32_t src_stride, uint32_t src_uv_off,
+    uint8_t *dst_y, size_t dst_y_stride, uint8_t *dst_uv, size_t dst_uv_stride,
+    uint32_t dst_w, uint32_t dst_h, bool video_range);
 void spg3_copy_nv21_to_nv12_zoom_crop(const uint8_t *src_nv21, uint32_t src_w, uint32_t src_h,
     uint32_t src_stride, uint32_t src_uv_off,
     uint8_t *dst_y, size_t dst_y_stride, uint8_t *dst_uv, size_t dst_uv_stride,
@@ -517,6 +521,12 @@ bool isp_spectra_render_still_hdr_nv12(const struct isp *isp, const struct redwo
     const uint8_t *raw_long, const uint8_t *raw_short, float exp_ratio,
     uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride,
     uint32_t width, uint32_t height, bool video_range, double *spectra_ms_out);
+/*
+ * Return true if M4 Dynamic Stock OFE+IPE680 still pipeline is enabled via runtime toggle
+ * (REDWOOD_M4_STILL=1 or /private/var/tmp/redwood_m4_still present & != '0'; default OFF).
+ */
+bool isp_spectra_m4_enabled(void);
+
 /*
  * Return true if 5-frame hardware MFNR SPG4 atlas is present and enabled (kill-switch off).
  */

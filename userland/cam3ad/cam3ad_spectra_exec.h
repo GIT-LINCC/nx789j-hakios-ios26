@@ -38,7 +38,7 @@
 /* ---- Hardware & Executor Limits (verified against nx789j_spectra_private.h) ---- */
 #define CAM3AD_SPECTRA_EXEC_IOVA_ALIGN       0x00010000u /* 64 KiB SMMU alignment */
 #define CAM3AD_SPECTRA_EXEC_RW_CHUNK         0x00100000u /* 1 MiB chunked BUF_WRITE/READ */
-#define CAM3AD_SPECTRA_EXEC_MAX_BUFS         64u
+#define CAM3AD_SPECTRA_EXEC_MAX_BUFS         128u        /* matches kernel SPECTRA_MAX_USER_BUFS */
 #define CAM3AD_SPECTRA_EXEC_MAX_IOVA_MAPS    128u
 #define CAM3AD_SPECTRA_EXEC_MAX_CMD_BYTES    (4u * 1024u * 1024u)
 #define CAM3AD_SPECTRA_EXEC_MAX_DMI_BLOBS    32u
@@ -265,5 +265,13 @@ int  cam3ad_spectra_exec_csl_submit_cb(const cam3ad_csl_shim_pkt_t *pkt, void *u
 /* Batch-drain captured packets [start_idx .. capture_count) from cam3ad_csl_shim. */
 int  cam3ad_spectra_exec_drain_shim(cam3ad_spectra_exec_ctx_t *ctx, cam3ad_csl_shim_ctx_t *shim,
          uint32_t start_idx, uint32_t *out_executed, cam3ad_spectra_exec_res_t *out_last);
+
+/*
+ * Build a real /dev/redwood-spectra cam3ad_csl_hw_backend_t backed by an initialized
+ * cam3ad_spectra_exec_ctx_t (for M4 --m4-hw-exec zero-copy OFE -> IPE680 hardware execution).
+ * Sets expanded_memory_shift8=true matching SM8750 KMD cam_packet_util.c.
+ */
+int  cam3ad_spectra_exec_make_csl_backend(cam3ad_spectra_exec_ctx_t *ctx,
+         cam3ad_csl_hw_backend_t *out_backend);
 
 #endif /* CAM3AD_SPECTRA_EXEC_H */

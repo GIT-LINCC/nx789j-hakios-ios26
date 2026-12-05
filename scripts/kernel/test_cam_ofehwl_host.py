@@ -23,7 +23,11 @@ static void
 test_abi_layout(void)
 {
 	assert(cam3ad_ofehwl_verify_abi_layout());
-	assert(sizeof(cam3ad_csl_buf_info_t) == 56u);
+	assert(sizeof(cam3ad_csl_buf_info_t) == 48u);
+	assert(offsetof(cam3ad_csl_buf_info_t, offset) == 0x10u);
+	assert(offsetof(cam3ad_csl_buf_info_t, fd) == 0x14u);
+	assert(offsetof(cam3ad_csl_buf_info_t, size) == 0x20u);
+	assert(offsetof(cam3ad_csl_buf_info_t, flags) == 0x28u);
 	assert(sizeof(cam3ad_ofe_create_in_t) == 24u);
 	assert(sizeof(cam3ad_ofe_create_out_t) == 16u);
 	assert(sizeof(cam3ad_ofe_ver_query_t) == 16u);
@@ -203,10 +207,10 @@ static int32_t mock_alloc(void *u, const char *n, cam3ad_csl_buf_info_t *bi, uin
 	assert(m->magic == 0x51a71234u && sz <= sizeof(m->backing));
 	m->alloc_hits++;
 	memset(bi, 0, sizeof(*bi));
-	bi->hBuffer = 0x888u;
+	bi->hBuffer = 0x888;
 	bi->pVirtualAddr = m->backing;
+	bi->offset = 0x50000000u;
 	bi->size = sz;
-	bi->offset = 0x50000000ULL;
 	return 0;
 }
 static int32_t mock_rel_buf(void *u, uint32_t h)
@@ -262,7 +266,7 @@ test_default_and_custom_csl_ops(void)
 	w = cam3ad_cdm_write_dmi(w, CAM3AD_CDM_CMD_DMI, 0x0100u, 0x10u, (uint32_t)dmi_bi.offset, 512u);
 	uint32_t byte_len = (uint32_t)((w - w0) * 4u);
 
-	assert(cam3ad_ofehwl_csl_submit(1u, dev, cmd_bi.hBuffer, 0ULL, byte_len) == 0);
+	assert(cam3ad_ofehwl_csl_submit(1u, dev, (uint32_t)cmd_bi.hBuffer, 0ULL, byte_len) == 0);
 	assert(dcsl.submit_count == 1u && dcsl.captured_count == 1u);
 	assert(dcsl.pkts[0].size == byte_len);
 	assert(dcsl.pkts[0].cdm_stats.valid);
@@ -271,8 +275,8 @@ test_default_and_custom_csl_ops(void)
 	assert(dcsl.pkts[0].cdm_stats.dmi_cmds == 1u);
 	assert(dcsl.pkts[0].cdm_stats.total_dmi_bytes == 512u);
 
-	assert(cam3ad_ofehwl_csl_release_buffer(dmi_bi.hBuffer) == 0);
-	assert(cam3ad_ofehwl_csl_release_buffer(cmd_bi.hBuffer) == 0);
+	assert(cam3ad_ofehwl_csl_release_buffer((uint32_t)dmi_bi.hBuffer) == 0);
+	assert(cam3ad_ofehwl_csl_release_buffer((uint32_t)cmd_bi.hBuffer) == 0);
 	assert(cam3ad_ofehwl_csl_release_device(1u, dev) == 0);
 	assert(dcsl.live_bufs == 0u && dcsl.live_devs == 0u);
 	cam3ad_ofehwl_default_csl_destroy(&dcsl);
@@ -297,11 +301,11 @@ test_default_and_custom_csl_ops(void)
 	assert(cam3ad_ofehwl_csl_acquire_device(2u, &mdev, 1u, NULL, 1u, NULL, NULL, "MOCK") == 0);
 	assert(mdev == 0x777);
 	assert(cam3ad_ofehwl_csl_alloc("mbuf", &mbi, 128u, 16u, 0u, 0ULL, 0u) == 0);
-	assert(mbi.hBuffer == 0x888u && mbi.pVirtualAddr == ms.backing);
+	assert(mbi.hBuffer == 0x888 && mbi.pVirtualAddr == ms.backing);
 	assert(cam3ad_ofehwl_csl_cdm_hdr_size(CAM3AD_CDM_CMD_DMI) == 3u);
-	assert(cam3ad_ofehwl_csl_submit(2u, mdev, mbi.hBuffer, 64ULL, 32u) == 0);
+	assert(cam3ad_ofehwl_csl_submit(2u, mdev, (uint32_t)mbi.hBuffer, 64ULL, 32u) == 0);
 	assert(ms.last_submit_buf == 0x888u && ms.last_submit_off == 64ULL);
-	assert(cam3ad_ofehwl_csl_release_buffer(mbi.hBuffer) == 0);
+	assert(cam3ad_ofehwl_csl_release_buffer((uint32_t)mbi.hBuffer) == 0);
 	assert(cam3ad_ofehwl_csl_release_device(2u, mdev) == 0);
 	assert(ms.acquire_hits == 1u && ms.release_dev_hits == 1u && ms.alloc_hits == 1u &&
 	       ms.release_buf_hits == 1u && ms.submit_hits == 1u && ms.hdr_hits == 1u);
@@ -370,7 +374,13 @@ main(int argc, char **argv)
 
 def verify_symbol_closure(repo: Path, stock_dir: Path) -> None:
     """Verify 100% ELF symbol closure for libofestriping.so + com.qti.hwcfg.ofe.so + libcamxofehwl.so."""
-    req_libs = ["libofestriping.so", "com.qti.hwcfg.ofe.so", "libcamxofehwl.so"]
+    req_libs = [
+        "libcamximageformatutils.so",
+        "libcamxsettingsmanager.so",
+        "libofestriping.so",
+        "com.qti.hwcfg.ofe.so",
+        "libcamxofehwl.so",
+    ]
     if not all((stock_dir / fn).exists() for fn in req_libs):
         print(f"  [SKIP] stock_re_full OFE libs not present at {stock_dir}")
         return
@@ -396,6 +406,8 @@ def verify_symbol_closure(repo: Path, stock_dir: Path) -> None:
         "libc++.so",
         "com.qti.stats.common.so",
         "libopencv3a.so",
+        "libcamximageformatutils.so",
+        "libcamxsettingsmanager.so",
         "libcamxcoreutils.so",
         "libhwliqinterface2.so",
         "libofestriping.so",

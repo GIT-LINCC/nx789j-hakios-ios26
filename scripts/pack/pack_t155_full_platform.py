@@ -319,6 +319,7 @@ for req in \
   "$SYNC/userland/hotd.c" \
   "$SYNC/userland/com.redwood.cam3ad.plist" \
   "$SYNC/userland/cam3ad/cam3ad_main.c" \
+  "$SYNC/userland/cam3ad/cam3ad_m2_cdm.c" \
   "$SYNC/userland/camera_device.c" \
   "$SYNC/userland/camera_m3.c" \
   "$SYNC/userland/camera_m3.h" \
@@ -385,7 +386,7 @@ for libname in \
 done
 echo "  [1b/13] hotd (arm64e PAC00 + 4 v22 VoLTE/VPIO 19.2MHz libs) OK ($(stat -c%s "$BIN_OUT/hotd") B)"
 
-# 2.2 10-TU arm64 cam3ad (t155 N3b ltm_v=1 + multi-cam per-sensor Chromatix)
+# 2.2 11-TU arm64 cam3ad (t155 N3b ltm_v=1 + multi-cam per-sensor Chromatix + M4 Phase 2 Dynamic OFE+IPE680)
 xnu-clang -arch arm64 -isysroot "$IOS_SDK" -miphoneos-version-min=17.0 \
   -std=c11 -O2 -Wall -Wextra -Werror \
   -I"$SYS_INC" -I"$USR/cam3ad" -I"$USR" \
@@ -394,6 +395,7 @@ xnu-clang -arch arm64 -isysroot "$IOS_SDK" -miphoneos-version-min=17.0 \
   "$USR/cam3ad/cam3ad_hwliq.c" \
   "$USR/cam3ad/cam3ad_ofehwl.c" \
   "$USR/cam3ad/cam3ad_ipehwl.c" \
+  "$USR/cam3ad/cam3ad_m2_cdm.c" \
   "$USR/cam3ad/cam3ad_csl_shim.c" \
   "$USR/cam3ad/cam3ad_spectra_exec.c" \
   "$USR/cam3ad/cam3ad_swreg.c" \
@@ -406,8 +408,10 @@ file "$BIN_OUT/cam3ad" | grep -q "64-bit arm64 executable"
 ! strings "$BIN_OUT/cam3ad" | grep -qi "annibale"
 strings "$BIN_OUT/cam3ad" | grep -q "ltm203_ofe_v2"
 strings "$BIN_OUT/cam3ad" | grep -q "m0-closure-selftest"
+strings "$BIN_OUT/cam3ad" | grep -q "m2-cdm-selftest"
+strings "$BIN_OUT/cam3ad" | grep -q "m4-hw-exec"
 test "$(strings "$BIN_OUT/cam3ad" | grep -c "ltm203_ipe_v2" || true)" -eq 0
-echo "  [2/9] cam3ad (10-TU arm64 M0+ltm203_ofe_v2=OK ltm203_ipe_v2=0) OK ($(stat -c%s "$BIN_OUT/cam3ad") B)"
+echo "  [2/9] cam3ad (11-TU arm64 M0+M4+ltm203_ofe_v2=OK ltm203_ipe_v2=0) OK ($(stat -c%s "$BIN_OUT/cam3ad") B)"
 
 # 2.3 9-TU arm64e libredwood-torch26.dylib (N4+V3+M3+#352+#358+#372+#374)
 printf 'int FigCapturePreloadShaders(void) {{ return 0; }}\n' > "$PACK/cmcapture_stub.c"
@@ -461,6 +465,7 @@ for sym in \
   _isp_action_eis_update \
   _isp_av_sync_step \
   _isp_spectra_render_still_hdr_nv12 \
+  _isp_spectra_m4_enabled \
   _pdaf_compute_step_dac \
   _pdaf_needs_glitch_confirm; do
   echo "$TORCH_SYMS" | grep -q "$sym" || {{ echo "MISSING SYM in torch26: $sym" >&2; exit 1; }}

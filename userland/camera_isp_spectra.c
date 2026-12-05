@@ -923,6 +923,57 @@ spg3_copy_nv21_to_nv12_crop(const uint8_t *src_nv21, uint32_t src_w, uint32_t sr
 	}
 }
 
+void
+spg3_copy_nv12_to_nv12_crop(const uint8_t *src_nv12, uint32_t src_w, uint32_t src_h,
+    uint32_t src_stride, uint32_t src_uv_off,
+    uint8_t *dst_y, size_t dst_y_stride, uint8_t *dst_uv, size_t dst_uv_stride,
+    uint32_t dst_w, uint32_t dst_h, bool video_range)
+{
+	if (src_nv12 == NULL || dst_y == NULL || dst_uv == NULL ||
+	    dst_w > src_w || dst_h > src_h || (dst_w & 1u) != 0u || (dst_h & 1u) != 0u) {
+		return;
+	}
+	uint32_t x0 = ((src_w - dst_w) / 2u) & ~1u;
+	uint32_t y0 = ((src_h - dst_h) / 2u) & ~1u;
+	const uint8_t *sy_base = src_nv12 + (size_t)y0 * src_stride + x0;
+	const uint8_t *su_base = src_nv12 + src_uv_off + (size_t)(y0 / 2u) * src_stride + x0;
+
+	/* M4 Dynamic Stock IPE680 produces native NV12 (CbCr / UV); preserve U/V order directly. */
+	if (!video_range) {
+		for (uint32_t y = 0u; y < dst_h; y++) {
+			memcpy(dst_y + (size_t)y * dst_y_stride, sy_base + (size_t)y * src_stride, dst_w);
+		}
+		for (uint32_t y = 0u; y < dst_h / 2u; y++) {
+			memcpy(dst_uv + (size_t)y * dst_uv_stride, su_base + (size_t)y * src_stride, dst_w);
+		}
+		return;
+	}
+
+	static bool lut_ready = false;
+	static uint8_t y_lut[256], uv_lut[256];
+	if (!lut_ready) {
+		for (uint32_t i = 0u; i < 256u; i++) {
+			y_lut[i] = (uint8_t)(16u + (i * 219u + 127u) / 255u);
+			uv_lut[i] = (uint8_t)(16u + (i * 224u + 127u) / 255u);
+		}
+		lut_ready = true;
+	}
+	for (uint32_t y = 0u; y < dst_h; y++) {
+		const uint8_t *sr = sy_base + (size_t)y * src_stride;
+		uint8_t *dr = dst_y + (size_t)y * dst_y_stride;
+		for (uint32_t x = 0u; x < dst_w; x++) {
+			dr[x] = y_lut[sr[x]];
+		}
+	}
+	for (uint32_t y = 0u; y < dst_h / 2u; y++) {
+		const uint8_t *sr = su_base + (size_t)y * src_stride;
+		uint8_t *dr = dst_uv + (size_t)y * dst_uv_stride;
+		for (uint32_t x = 0u; x < dst_w; x++) {
+			dr[x] = uv_lut[sr[x]];
+		}
+	}
+}
+
 static inline int32_t
 spg3_clamp_i32(int32_t v, int32_t lo, int32_t hi)
 {
@@ -3350,9 +3401,42 @@ sp_resolve_spg4_path(void)
 }
 
 bool
+isp_spectra_m4_enabled(void)
+{
+	if (spectra_isp_kill_switch_off()) {
+		return false;
+	}
+	const char *env = getenv("REDWOOD_M4_STILL");
+	if (env != NULL && env[0] != '\0') {
+		return (env[0] != '0');
+	}
+	int kfd = open("/private/var/tmp/redwood_m4_still", O_RDONLY);
+	if (kfd >= 0) {
+		char b[8] = { 0 };
+		ssize_t n = read(kfd, b, sizeof(b) - 1);
+		close(kfd);
+		/* Empty file (`touch /private/var/tmp/redwood_m4_still`) or non-'0' content enables M4 */
+		return (n <= 0 || b[0] != '0');
+	}
+	return false;
+}
+
+static bool
+isp_spectra_m4_keep_mfnr(void)
+{
+	const char *env = getenv("REDWOOD_M4_KEEP_MFNR");
+	return (env != NULL && env[0] != '\0' && env[0] != '0');
+}
+
+bool
 isp_spectra_mfnr_available(void)
 {
 	if (spectra_mfnr_kill_switch_off()) {
+		return false;
+	}
+	/* When runtime M4 Dynamic Stock OFE+IPE680 toggle is ON, route shutter captures to
+	 * isp_spectra_render_still_nv12() -> M4 unless REDWOOD_M4_KEEP_MFNR=1 is explicitly set. */
+	if (isp_spectra_m4_enabled() && !isp_spectra_m4_keep_mfnr()) {
 		return false;
 	}
 	pthread_mutex_lock(&g_sp.lock);
@@ -4026,7 +4110,126 @@ sp_apply_dyn_3a_locked(const struct spg3_3a_params *a)
 static pthread_mutex_t g_swreg_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct cam3ad_client g_swreg_cli;
 static bool g_swreg_cli_inited = false;
+static bool g_m4_still_active = false;
 static uint64_t g_swreg_seq = 0ULL;
+
+static void
+sp_shutdown_m4_still_if_active(void)
+{
+	pthread_mutex_lock(&g_swreg_lock);
+	if (g_m4_still_active && g_swreg_cli_inited) {
+		cam3ad_still_shutdown_resp_t sdr;
+		bool ok = cam3ad_client_still_shutdown(&g_swreg_cli, &sdr);
+		g_m4_still_active = false;
+		redwood_camera_say("spectra-m4: shut down cam3ad warm dual-ICP session (ok=%d shots=%u hw_bufs=%u rss=%uKB)",
+		    ok ? 1 : 0, sdr.shots_served, sdr.live_hw_bufs, sdr.rss_kb);
+	}
+	pthread_mutex_unlock(&g_swreg_lock);
+}
+
+static bool
+sp_render_still_m4_via_cam3ad(const struct isp *isp, const struct redwood_camera_frame *f,
+    const uint8_t *raw, uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride,
+    uint32_t width, uint32_t height, bool video_range, uint64_t t0,
+    mach_timebase_info_data_t tb, double *spectra_ms_out)
+{
+	/* Guarantee exclusive /dev/redwood-spectra ownership: tear down any legacy SPG3/SPG4 handle first. */
+	pthread_mutex_lock(&g_sp.lock);
+	if (g_sp.hw_mode != SP_MODE_NONE || g_sp.fd >= 0) {
+		redwood_camera_say("spectra-m4: releasing legacy SPG handle (mode=%d) before M4 handoff",
+		    (int)g_sp.hw_mode);
+		sp_teardown_hw_locked();
+	}
+	pthread_mutex_unlock(&g_sp.lock);
+
+	float sensor_gain = (f->gain_unity > 0u && f->gain > 0u)
+	    ? ((float)f->gain / (float)f->gain_unity) : 0.0f;
+	float dig = (isp->digital >= 1.0f && isfinite(isp->digital)) ? isp->digital : 1.0f;
+	float r_g = (isp->wb[0] > 0.25f && isfinite(isp->wb[0])) ? isp->wb[0] : 0.0f;
+	float g_g = (isp->wb[1] > 0.25f && isfinite(isp->wb[1])) ? isp->wb[1] : 0.0f;
+	float b_g = (isp->wb[2] > 0.25f && isfinite(isp->wb[2])) ? isp->wb[2] : 0.0f;
+
+	cam3ad_render_still_req_t req;
+	memset(&req, 0, sizeof(req));
+	req.exp_time_ns  = (uint64_t)f->exposure_lines * (uint64_t)f->line_ns;
+	req.width        = f->width;
+	req.height       = f->height;
+	req.stride       = f->stride;
+	req.raw_bytes    = f->stride * f->height;
+	req.bayer        = f->bayer & 3u;
+	req.sensor_gain  = sensor_gain;
+	req.digital_gain = dig;
+	req.drc_gain     = (isp->drc >= 1.0f && isfinite(isp->drc)) ? isp->drc : 0.0f;
+	if (r_g > 0.25f && b_g > 0.25f) {
+		req.wb_r = r_g / g_g;
+		req.wb_g = 1.0f;
+		req.wb_b = b_g / g_g;
+	}
+	/* Leave lux_index=0 & cct=0 so cam3ad injects live AECXCore lux/prev_lux & AWB CCT! */
+	if (isp->flash_lit || isp->flash_on) {
+		req.flags |= CAM3AD_RENDER_STILL_F_FLASH_ON;
+		req.led_sensitivity = (isp->led_sensitivity > 0.01f && isfinite(isp->led_sensitivity))
+		    ? isp->led_sensitivity : 1.0f;
+		req.led_idx = 1u;
+	}
+	const char *seq_env = getenv("REDWOOD_M4_SEQUENTIAL");
+	if (seq_env != NULL && seq_env[0] != '\0' && seq_env[0] != '0') {
+		req.flags |= CAM3AD_RENDER_STILL_F_SEQUENTIAL;
+	}
+
+	cam3ad_render_still_resp_t resp;
+	memset(&resp, 0, sizeof(resp));
+	const uint8_t *nv12_ptr = NULL;
+
+	pthread_mutex_lock(&g_swreg_lock);
+	if (!g_swreg_cli_inited) {
+		cam3ad_client_init(&g_swreg_cli);
+		g_swreg_cli_inited = true;
+	}
+	req.frame_id = ++g_swreg_seq;
+	bool ok = cam3ad_client_render_still_m4(&g_swreg_cli, &req, raw, req.raw_bytes, &resp, &nv12_ptr);
+	if (ok && nv12_ptr != NULL &&
+	    resp.out_width >= width && resp.out_height >= height) {
+		g_m4_still_active = (resp.live_hw_bufs > 0u);
+		uint32_t src_stride = (resp.out_stride >= resp.out_width) ? resp.out_stride : resp.out_width;
+		uint32_t src_slice  = (resp.out_slice_height >= resp.out_height) ? resp.out_slice_height : resp.out_height;
+		uint32_t uv_off     = src_stride * src_slice;
+		size_t need_bytes   = (size_t)uv_off + (size_t)src_stride * (size_t)(src_slice / 2u);
+		if (need_bytes <= (size_t)resp.out_bytes) {
+			if (resp.out_format == 0x04u) {
+				spg3_copy_nv21_to_nv12_crop(nv12_ptr, resp.out_width, resp.out_height,
+				    src_stride, uv_off, y, y_stride, uv, uv_stride, width, height, video_range);
+			} else {
+				spg3_copy_nv12_to_nv12_crop(nv12_ptr, resp.out_width, resp.out_height,
+				    src_stride, uv_off, y, y_stride, uv, uv_stride, width, height, video_range);
+			}
+		} else {
+			ok = false;
+		}
+	} else {
+		g_m4_still_active = false;
+		ok = false;
+	}
+	pthread_mutex_unlock(&g_swreg_lock);
+
+	if (!ok) {
+		redwood_camera_say("spectra-m4: fallback to legacy SPG3 (status=%d err=%#x/%#x fsr=%#x pf=%#x)",
+		    resp.status, resp.ofe_err, resp.ipe_err, resp.smmu_fsr, resp.pfault_info);
+		return false;
+	}
+
+	double total_ms = (double)(mach_absolute_time() - t0) * tb.numer / tb.denom / 1e6;
+	if (spectra_ms_out != NULL) {
+		*spectra_ms_out = total_ms;
+	}
+	redwood_camera_say("spectra-m4: Dynamic Stock OFE+IPE680 shot #%u %ux%u OK in %.1f ms (warm=%u OFE=%.1fms IPE=%.1fms ipc=%.1fms, 3a[lux=%.1f cct=%.0f g=%.2f drc=%.2f wb=%.3f/%.3f], hw_bufs=%u rss=%uKB)",
+	    resp.shot_seq, width, height, total_ms, resp.warm_reused,
+	    (double)resp.ofe_rtt_us / 1000.0, (double)resp.ipe_rtt_us / 1000.0,
+	    (double)resp.total_us / 1000.0,
+	    resp.used_lux, resp.used_cct, resp.used_gain, resp.used_drc,
+	    resp.used_wb_r, resp.used_wb_b, resp.live_hw_bufs, resp.rss_kb);
+	return true;
+}
 
 static bool
 spectra_swreg_kill_switch_off(void)
@@ -4338,6 +4541,9 @@ isp_spectra_render_still_mfnr_nv12(const struct isp *isp, const struct redwood_c
 	bool nisp_ok = sp_query_native_isp_eval(sensor_gain * dig, want_drc,
 	    f->width, f->height, true, isp->flash_on, isp->led_sensitivity, isp->zoom, &nisp);
 
+	/* If user hot-toggled M4 OFF -> legacy SPG4 without restart, tear down cam3ad Spectra session first. */
+	sp_shutdown_m4_still_if_active();
+
 	pthread_mutex_lock(&g_sp.lock);
 	if (g_sp.spg4_disabled || !sp_ensure_spg4_ready_locked()) {
 		pthread_mutex_unlock(&g_sp.lock);
@@ -4529,6 +4735,17 @@ isp_spectra_render_still_nv12(const struct isp *isp, const struct redwood_camera
 		mach_timebase_info(&tb);
 	}
 	uint64_t t0 = mach_absolute_time();
+
+	/* M4 Phase 2 Dynamic Stock OFE+IPE680 production still path (runtime toggle, default OFF; 1x native FOV).
+	 * On any error, >1x zoom, or when toggled OFF, falls back transparently to legacy SPG3 / GPU / CPU! */
+	if (isp_spectra_m4_enabled() && (!isfinite(isp->zoom) || isp->zoom <= 1.01f)) {
+		if (sp_render_still_m4_via_cam3ad(isp, f, raw, y, y_stride, uv, uv_stride,
+		    width, height, video_range, t0, tb, spectra_ms_out)) {
+			return true;
+		}
+	}
+	/* Ensure cam3ad releases /dev/redwood-spectra before legacy SPG3 opens it (hot A/B safe). */
+	sp_shutdown_m4_still_if_active();
 
 	/* Compute live gain/ISO/ADRC & query Stock libhwliqinterface2.so (CAM3AD_OP_EVAL_ISP) before locking g_sp. */
 	float sensor_gain = (f->gain_unity > 0 && f->gain > 0) ?
@@ -4769,6 +4986,9 @@ isp_spectra_render_still_hdr_nv12(const struct isp *isp, const struct redwood_ca
 void
 isp_spectra_shutdown(void)
 {
+	/* Synchronously tear down cam3ad's warm M4 dual-ICP session BEFORE titan_top_gdsc collapses! */
+	sp_shutdown_m4_still_if_active();
+
 	pthread_mutex_lock(&g_sp.lock);
 	if (g_sp.hw_mode != SP_MODE_NONE || g_sp.fd >= 0) {
 		redwood_camera_say("spectra: shutting down Titan 980 session (mode=%d) after %llu shots",

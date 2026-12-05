@@ -27,6 +27,7 @@
 #include <miscfs/devfs/devfs.h>
 #include <sys/conf.h>
 #include <sys/errno.h>
+#include <sys/fcntl.h>
 #include <sys/ioccom.h>
 #include <sys/param.h>
 #include <sys/proc.h>
@@ -745,7 +746,7 @@ fp_dev_read(__unused dev_t dev, struct uio *uio, int ioflag)
 }
 
 static int
-fp_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __unused struct proc *p)
+fp_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, int fflag, __unused struct proc *p)
 {
 	int rc = 0;
 	bool wake = false;
@@ -770,20 +771,36 @@ fp_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fflag, _
 		rc = 0;
 		break;
 	case RW_FP_IOC_POWER_CTRL:
+		if ((fflag & FWRITE) == 0) {
+			rc = EPERM;
+			break;
+		}
 		rc = rw_fp_power_ctrl(&g_fp_state, &g_fp_ring, &g_fp_hw_ops, NULL,
 		    (*(const uint32_t *)data) != 0u, fp_now_ms(), mach_absolute_time());
 		break;
 	case RW_FP_IOC_RESET_PULSE:
+		if ((fflag & FWRITE) == 0) {
+			rc = EPERM;
+			break;
+		}
 		rc = rw_fp_reset_pulse(&g_fp_state, &g_fp_ring, &g_fp_hw_ops, NULL,
 		    fp_now_ms(), mach_absolute_time());
 		break;
 	case RW_FP_IOC_SET_HBM_POLICY: {
+		if ((fflag & FWRITE) == 0) {
+			rc = EPERM;
+			break;
+		}
 		const struct redwood_fp_ioctl_hbm_policy *pol =
 		    (const struct redwood_fp_ioctl_hbm_policy *)data;
 		rc = rw_fp_set_hbm_policy(&g_fp_state, pol->enable_auto_hbm != 0u, pol->max_pulse_ms);
 		break;
 	}
 	case RW_FP_IOC_FEED_TOUCH: {
+		if ((fflag & FWRITE) == 0) {
+			rc = EPERM;
+			break;
+		}
 		const struct redwood_fp_ioctl_touch *t = (const struct redwood_fp_ioctl_touch *)data;
 		uint64_t ms = (t->mono_ms != 0ULL) ? t->mono_ms : fp_now_ms();
 		(void)rw_fp_on_touch(&g_fp_state, &g_fp_ring, &g_fp_hw_ops, NULL,

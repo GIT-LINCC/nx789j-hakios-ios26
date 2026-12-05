@@ -10,7 +10,6 @@
  */
 #include <errno.h>
 #include <fcntl.h>
-#include <poll.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -24,6 +23,24 @@
 
 #define RW_FP_DEV_PATH_LOCAL "/dev/redwood-fp"
 #define RW_FP_IOC_GET_CAPS   _IOR('F', 1, struct rw_fp_caps_local)
+#define RW_FP_IOC_GET_STATE  _IOR('F', 2, struct rw_fp_state_local)
+
+struct rw_fp_state_local {
+	uint32_t power_state;
+	uint32_t finger_state;
+	uint32_t hbm_active;
+	uint32_t hbm_policy_enabled;
+	uint32_t irq_asserted;
+	uint32_t irq_count;
+	uint32_t reset_count;
+	uint32_t ufp_down_count;
+	uint32_t ufp_hold_count;
+	uint32_t hbm_on_count;
+	uint32_t hbm_timeout_count;
+	uint32_t tz_spi_denied_count;
+	uint32_t saved_dbv;
+	uint32_t current_dbv;
+};
 
 struct rw_fp_caps_local {
 	uint32_t abi_version;
@@ -100,6 +117,13 @@ cmd_status(void)
 			    caps.abi_version, caps.qup_id, caps.spi_boundary, caps.qsee_ta_name, caps.qsee_ta_bytes,
 			    caps.ufp_center_x, caps.ufp_center_y, caps.ufp_radius, caps.hbm_dbv, caps.hbm_max_ms,
 			    caps.sep_apple_pay_supported);
+		}
+		struct rw_fp_state_local fst;
+		memset(&fst, 0, sizeof(fst));
+		if (ioctl(ffd, RW_FP_IOC_GET_STATE, &fst) == 0) {
+			printf("ufp_state: pwr=%u finger=%u down_cnt=%u hold_cnt=%u hbm=%u tz_denied=%u\n",
+			    fst.power_state, fst.finger_state, fst.ufp_down_count, fst.ufp_hold_count,
+			    fst.hbm_active, fst.tz_spi_denied_count);
 		}
 		close(ffd);
 	}
@@ -186,23 +210,34 @@ main(int argc, char **argv)
 	}
 	if (strcmp(cmd, "test-ufp") == 0) {
 		int timeout = argc >= 3 ? atoi(argv[2]) : 5;
+		if (timeout < 1) timeout = 1;
 		int fd = open(RW_FP_DEV_PATH_LOCAL, O_RDONLY | O_NONBLOCK);
 		if (fd < 0) return 2;
-		struct pollfd pfd = { .fd = fd, .events = POLLIN };
-		int pr = poll(&pfd, 1, timeout * 1000);
-		if (pr > 0) {
-			struct rw_fp_evt_local ev;
-			ssize_t n = read(fd, &ev, sizeof(ev));
-			printf("UFP_EVENT bytes=%zd type=%u pos=(%u,%u) dwell=%ums\n",
-			    n, n == (ssize_t)sizeof(ev) ? ev.type : 0u,
-			    n == (ssize_t)sizeof(ev) ? ev.x_px : 0u,
-			    n == (ssize_t)sizeof(ev) ? ev.y_px : 0u,
-			    n == (ssize_t)sizeof(ev) ? ev.dwell_ms : 0u);
-		} else {
+		struct rw_fp_evt_local ev;
+		for (int d = 0; d < 128; d++) {
+			if (read(fd, &ev, sizeof(ev)) != (ssize_t)sizeof(ev)) break;
+		}
+		int got_hold = 0, got_any = 0;
+		for (int t = 0; t < timeout * 25 && !got_hold; t++) {
+			for (int b = 0; b < 16; b++) {
+				ssize_t n = read(fd, &ev, sizeof(ev));
+				if (n != (ssize_t)sizeof(ev)) break;
+				got_any = 1;
+				printf("UFP_EVENT bytes=%zd magic=0x%08x type=%u pos=(%u,%u) dwell=%ums seq=%u\n",
+				    n, ev.magic, ev.type, ev.x_px, ev.y_px, ev.dwell_ms, ev.seq);
+				if (ev.magic == 0x52574650u && ev.type == 2u) {
+					got_hold = 1;
+					break;
+				}
+			}
+			if (got_hold) break;
+			usleep(40000);
+		}
+		if (!got_any) {
 			printf("UFP_TIMEOUT (%ds)\n", timeout);
 		}
 		close(fd);
-		return 0;
+		return got_hold ? 0 : 1;
 	}
 	printf("Usage: redwood_bio_ctl <status|probe-front|enroll-face|verify-face|clear-face|test-ufp|mode>\n");
 	return 2;

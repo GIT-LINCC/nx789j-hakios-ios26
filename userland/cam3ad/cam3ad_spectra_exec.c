@@ -1452,3 +1452,223 @@ cam3ad_spectra_exec_drain_shim(cam3ad_spectra_exec_ctx_t *ctx, cam3ad_csl_shim_c
 	if (out_last != NULL) *out_last = last;
 	return CAM3AD_SPECTRA_OK;
 }
+
+/* ---- M4 Real /dev/redwood-spectra CSL HW Backend Adapter ---- */
+static int
+spectra_csl_hw_alloc_buf(void *user_ctx, uint32_t region, uint32_t size, const char *name,
+    uint32_t *out_buf_id, uint32_t *out_iova, uint32_t *out_mapped_size)
+{
+	cam3ad_spectra_exec_ctx_t *ctx = (cam3ad_spectra_exec_ctx_t *)user_ctx;
+	if (ctx == NULL || out_buf_id == NULL || out_iova == NULL || out_mapped_size == NULL) {
+		return CAM3AD_SPECTRA_EINVAL;
+	}
+	cam3ad_spectra_buf_slot_t slot;
+	memset(&slot, 0, sizeof(slot));
+	int rc = cam3ad_spectra_exec_alloc_buf(ctx, region, size, 0u, true,
+	    (name != NULL) ? name : "csl_dma", &slot);
+	if (rc != CAM3AD_SPECTRA_OK) {
+		return rc;
+	}
+	*out_buf_id = slot.buf_id;
+	*out_iova = slot.iova;
+	*out_mapped_size = slot.mapped_size;
+	return CAM3AD_SPECTRA_OK;
+}
+
+static int
+spectra_csl_hw_free_buf(void *user_ctx, uint32_t buf_id)
+{
+	cam3ad_spectra_exec_ctx_t *ctx = (cam3ad_spectra_exec_ctx_t *)user_ctx;
+	if (ctx == NULL || buf_id == 0u) {
+		return CAM3AD_SPECTRA_EINVAL;
+	}
+	return cam3ad_spectra_exec_free_buf(ctx, buf_id);
+}
+
+static int
+spectra_csl_hw_buf_write(void *user_ctx, uint32_t buf_id, uint32_t offset,
+    const void *src, uint32_t len)
+{
+	cam3ad_spectra_exec_ctx_t *ctx = (cam3ad_spectra_exec_ctx_t *)user_ctx;
+	return cam3ad_spectra_exec_buf_write(ctx, buf_id, offset, src, len);
+}
+
+static int
+spectra_csl_hw_buf_read(void *user_ctx, uint32_t buf_id, uint32_t offset,
+    void *dst, uint32_t len)
+{
+	cam3ad_spectra_exec_ctx_t *ctx = (cam3ad_spectra_exec_ctx_t *)user_ctx;
+	return cam3ad_spectra_exec_buf_read(ctx, buf_id, offset, dst, len);
+}
+
+static uint32_t
+spectra_map_csl_dev_type_to_handle(uint32_t core_id, uint32_t dev_type)
+{
+	if (core_id == SPECTRA_CORE_ICP0) {
+		if (dev_type == SPECTRA_HANDLE_IPE_RT ||
+		    dev_type == SPECTRA_HANDLE_IPE_NON_RT ||
+		    dev_type == SPECTRA_HANDLE_IPE_SEMI_RT) {
+			return dev_type;
+		}
+		return SPECTRA_HANDLE_IPE_NON_RT;
+	}
+	/* OFE (icp1): Stock ZSLSnapshot (SPG2/SPG3 verified on NX789J silicon) uses
+	 * SPECTRA_HANDLE_OFE_RT (0x101) for CAM_ICP_RES_TYPE_OFE (dev_type=7); also accept explicit
+	 * SPECTRA_HANDLE_OFE_* values if provided. */
+	if (dev_type >= SPECTRA_HANDLE_OFE_RT && dev_type <= SPECTRA_HANDLE_OFE_SEMI_RT) {
+		return dev_type;
+	}
+	if (dev_type == 8u) {
+		return SPECTRA_HANDLE_OFE_NON_RT;
+	}
+	return SPECTRA_HANDLE_OFE_RT;
+}
+
+static int
+spectra_csl_hw_acquire(void *user_ctx, uint32_t core_id, uint32_t dev_type,
+    uint32_t config_iova, uint32_t config_size, uint32_t cfg_flags,
+    uint32_t *out_fw_handle, uint32_t *out_scratch_mem_size,
+    uint32_t *out_err_type, uint32_t *out_rtt_us, uint32_t *out_smmu_fsr)
+{
+	cam3ad_spectra_exec_ctx_t *ctx = (cam3ad_spectra_exec_ctx_t *)user_ctx;
+	if (out_fw_handle != NULL)        *out_fw_handle = 0u;
+	if (out_scratch_mem_size != NULL) *out_scratch_mem_size = 0u;
+	if (out_err_type != NULL)         *out_err_type = 0u;
+	if (out_rtt_us != NULL)           *out_rtt_us = 0u;
+	if (out_smmu_fsr != NULL)         *out_smmu_fsr = 0u;
+
+	if (ctx == NULL || !ctx->initialized || core_id >= SPECTRA_CORE_COUNT) {
+		return CAM3AD_SPECTRA_EINVAL;
+	}
+
+	uint32_t htype = spectra_map_csl_dev_type_to_handle(core_id, dev_type);
+	int hrc = cam3ad_spectra_exec_ensure_handle(ctx, core_id, htype);
+	if (hrc != CAM3AD_SPECTRA_OK || ctx->fw_handle[core_id] == 0u) {
+		return (hrc != CAM3AD_SPECTRA_OK) ? hrc : CAM3AD_SPECTRA_EHW;
+	}
+	uint32_t fw_hdl = ctx->fw_handle[core_id];
+	if (out_fw_handle != NULL) {
+		*out_fw_handle = fw_hdl;
+	}
+
+	if (config_iova == 0u) {
+		return CAM3AD_SPECTRA_OK;
+	}
+
+	uint32_t shared_region = cam3ad_spectra_exec_core_shared_region(core_id);
+	if (!cam3ad_spectra_exec_iova_in_region(shared_region, config_iova,
+	    config_size > 0u ? config_size : 4u)) {
+		(void)cam3ad_spectra_exec_destroy_handle(ctx, core_id);
+		if (out_fw_handle != NULL) *out_fw_handle = 0u;
+		return CAM3AD_SPECTRA_ERANGE;
+	}
+
+	struct spectra_config_io_req cio;
+	memset(&cio, 0, sizeof(cio));
+	cio.core_id = core_id;
+	cio.fw_handle = fw_hdl;
+	cio.config_iova = config_iova;
+	cio.config_size = config_size;
+	cio.flags = (core_id == SPECTRA_CORE_ICP0 &&
+	    (cfg_flags & CAM3AD_CSL_CFGIO_FLAG_WRAP_MEM_MAP) != 0u && config_size > 0u)
+	    ? SPECTRA_CFGIO_FLAG_WRAP_MEM_MAP : 0u;
+	cio.timeout_ms = ctx->cfg_timeout_ms;
+
+	int irc = ctx->io.ioctl_fn(ctx->io.user_ctx, ctx->fd, SPECTRA_IOC_CONFIG_IO, &cio);
+	if (out_err_type != NULL)         *out_err_type = cio.err_type;
+	if (out_scratch_mem_size != NULL) *out_scratch_mem_size = cio.scratch_mem_size;
+	if (out_rtt_us != NULL)           *out_rtt_us = cio.rtt_us;
+	if (out_smmu_fsr != NULL)         *out_smmu_fsr = cio.smmu_fsr;
+
+	if (irc != 0 || cio.err_type != 0u ||
+	    (cio.smmu_fsr & CAM3AD_SPECTRA_EXEC_SMMU_FAULT_MASK) != 0u) {
+		(void)cam3ad_spectra_exec_destroy_handle(ctx, core_id);
+		if (out_fw_handle != NULL) *out_fw_handle = 0u;
+		return (irc != 0) ? CAM3AD_SPECTRA_EIO : CAM3AD_SPECTRA_EHW;
+	}
+
+	ctx->config_io_done[core_id] = true;
+	ctx->scratch_mem_size[core_id] = cio.scratch_mem_size;
+	ctx->total_config_ios++;
+	return CAM3AD_SPECTRA_OK;
+}
+
+static int
+spectra_csl_hw_release(void *user_ctx, uint32_t core_id, uint32_t fw_handle)
+{
+	cam3ad_spectra_exec_ctx_t *ctx = (cam3ad_spectra_exec_ctx_t *)user_ctx;
+	if (ctx == NULL || !ctx->initialized || core_id >= SPECTRA_CORE_COUNT) {
+		return CAM3AD_SPECTRA_EINVAL;
+	}
+	if (fw_handle == 0u || ctx->fw_handle[core_id] == 0u) {
+		return CAM3AD_SPECTRA_OK;
+	}
+	return cam3ad_spectra_exec_destroy_handle(ctx, core_id);
+}
+
+static int
+spectra_csl_hw_frame_process(void *user_ctx, uint32_t core_id, uint32_t fw_handle,
+    uint32_t indirect_iova, uint64_t request_id,
+    uint32_t *out_err_type, uint32_t *out_rtt_us,
+    uint32_t *out_smmu_fsr, uint32_t *out_pfault_info)
+{
+	cam3ad_spectra_exec_ctx_t *ctx = (cam3ad_spectra_exec_ctx_t *)user_ctx;
+	if (out_err_type != NULL)    *out_err_type = 0u;
+	if (out_rtt_us != NULL)      *out_rtt_us = 0u;
+	if (out_smmu_fsr != NULL)    *out_smmu_fsr = 0u;
+	if (out_pfault_info != NULL) *out_pfault_info = 0u;
+
+	if (ctx == NULL || !ctx->initialized || core_id >= SPECTRA_CORE_COUNT ||
+	    fw_handle == 0u || indirect_iova == 0u) {
+		return CAM3AD_SPECTRA_EINVAL;
+	}
+
+	uint32_t shared_region = cam3ad_spectra_exec_core_shared_region(core_id);
+	if (!cam3ad_spectra_exec_iova_in_region(shared_region, indirect_iova, 4u)) {
+		return CAM3AD_SPECTRA_ERANGE;
+	}
+
+	struct spectra_frame_req fr;
+	memset(&fr, 0, sizeof(fr));
+	fr.core_id = core_id;
+	fr.fw_handle = fw_handle;
+	fr.indirect_iova = indirect_iova;
+	fr.timeout_ms = ctx->frame_timeout_ms;
+	fr.request_id = (request_id != 0ULL) ? request_id : ctx->next_request_id++;
+
+	int irc = ctx->io.ioctl_fn(ctx->io.user_ctx, ctx->fd, SPECTRA_IOC_FRAME_PROCESS, &fr);
+	if (out_err_type != NULL)    *out_err_type = fr.err_type;
+	if (out_rtt_us != NULL)      *out_rtt_us = fr.rtt_us;
+	if (out_smmu_fsr != NULL)    *out_smmu_fsr = fr.smmu_fsr;
+	if (out_pfault_info != NULL) *out_pfault_info = fr.pfault_info;
+
+	if (irc != 0) {
+		return CAM3AD_SPECTRA_EIO;
+	}
+	if (fr.err_type != 0u || fr.pfault_info != 0u ||
+	    (fr.smmu_fsr & CAM3AD_SPECTRA_EXEC_SMMU_FAULT_MASK) != 0u) {
+		return CAM3AD_SPECTRA_EHW;
+	}
+	ctx->total_frame_procs++;
+	return CAM3AD_SPECTRA_OK;
+}
+
+int
+cam3ad_spectra_exec_make_csl_backend(cam3ad_spectra_exec_ctx_t *ctx,
+    cam3ad_csl_hw_backend_t *out_backend)
+{
+	if (ctx == NULL || !ctx->initialized || out_backend == NULL) {
+		return CAM3AD_SPECTRA_EINVAL;
+	}
+	memset(out_backend, 0, sizeof(*out_backend));
+	out_backend->user_ctx = ctx;
+	out_backend->expanded_memory_shift8 = true;
+	out_backend->alloc_buf = spectra_csl_hw_alloc_buf;
+	out_backend->free_buf = spectra_csl_hw_free_buf;
+	out_backend->buf_write = spectra_csl_hw_buf_write;
+	out_backend->buf_read = spectra_csl_hw_buf_read;
+	out_backend->acquire_hw = spectra_csl_hw_acquire;
+	out_backend->release_hw = spectra_csl_hw_release;
+	out_backend->frame_process = spectra_csl_hw_frame_process;
+	return CAM3AD_SPECTRA_OK;
+}

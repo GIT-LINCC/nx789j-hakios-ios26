@@ -18,6 +18,8 @@
 #define CAM3AD_PD_SHM_BYTES     (4u * 1024u * 1024u) /* >= 4096*768*5/4 = 3,932,160 B */
 #define CAM3AD_SWREG_SHM_PATH   "/private/var/tmp/cam3ad_swreg.shm"
 #define CAM3AD_SWREG_SHM_BYTES  (4u * 1024u * 1024u) /* >= 5 * 1024*768 = 3,932,160 B (DS4 5F) */
+#define CAM3AD_M4_SHM_PATH      "/private/var/tmp/cam3ad_m4.shm"
+#define CAM3AD_M4_SHM_BYTES     (20u * 1024u * 1024u) /* single shared 20 MiB buffer: 15.7 MB RAW10 IN -> 18.9 MB NV12 OUT */
 #define CAM3AD_DEFAULT_LIB_DIR  "/private/var/hakios/cam3a"
 #define CAM3AD_FALLBACK_LIB_DIR "/private/var/tmp/cam3a"
 
@@ -29,15 +31,21 @@
 #define CAM3AD_BG_CELLS         (CAM3AD_BG_W * CAM3AD_BG_H) /* 3072 */
 #define CAM3AD_BHIST_BINS       1024u
 
-#define CAM3AD_OP_PING          1u
-#define CAM3AD_OP_RESET         2u
-#define CAM3AD_OP_STEP_3A       3u
-#define CAM3AD_OP_STEP_PD       4u
-#define CAM3AD_OP_SWREG         5u
-#define CAM3AD_OP_EVAL_ISP      6u
+#define CAM3AD_OP_PING           1u
+#define CAM3AD_OP_RESET          2u
+#define CAM3AD_OP_STEP_3A        3u
+#define CAM3AD_OP_STEP_PD        4u
+#define CAM3AD_OP_SWREG          5u
+#define CAM3AD_OP_EVAL_ISP       6u
+#define CAM3AD_OP_RENDER_STILL   7u
+#define CAM3AD_OP_STILL_SHUTDOWN 8u
 
-#define CAM3AD_EVAL_ISP_F_FLASH_ON   (1u << 0)
-#define CAM3AD_EVAL_ISP_F_MFNR       (1u << 1)
+#define CAM3AD_EVAL_ISP_F_FLASH_ON      (1u << 0)
+#define CAM3AD_EVAL_ISP_F_MFNR          (1u << 1)
+
+#define CAM3AD_RENDER_STILL_F_FLASH_ON   (1u << 0)
+#define CAM3AD_RENDER_STILL_F_NV21       (1u << 1) /* 0 = NV12 (default), 1 = NV21 */
+#define CAM3AD_RENDER_STILL_F_SEQUENTIAL (1u << 2) /* force sequential OFE->IPE teardown mode */
 
 #define CAM3AD_SWREG_IPC_MAX_FRAMES  8u
 #define CAM3AD_SWREG_F_SELECT_ANCHOR (1u << 0)
@@ -349,6 +357,68 @@ typedef struct {
 } cam3ad_eval_isp_resp_t;
 
 _Static_assert(sizeof(cam3ad_eval_isp_req_t) == 64u, "cam3ad_eval_isp_req_t must be 64 bytes");
+
+/* ---- M4 Phase 2 Real-Shot Dynamic Stock Titan 980 OFE + IPE680 Still Render IPC ---- */
+typedef struct {
+	uint64_t frame_id;        /* +0x00 */
+	uint64_t exp_time_ns;     /* +0x08: exact shutter exposure time ns (0 => cam3ad live AEC) */
+	uint32_t width;           /* +0x10: 4096 */
+	uint32_t height;          /* +0x14: 3072 */
+	uint32_t stride;          /* +0x18: 5120 */
+	uint32_t raw_bytes;       /* +0x1c: 15,728,640 (<= CAM3AD_M4_SHM_BYTES) */
+	uint32_t bayer;           /* +0x20: 0 = RGGB (OV50E40 12MP) */
+	uint32_t flags;           /* +0x24: CAM3AD_RENDER_STILL_F_* */
+	float    sensor_gain;     /* +0x28: exact shutter analog gain (<=0 => cam3ad live AEC) */
+	float    digital_gain;    /* +0x2c: exact shutter digital gain (<1.0 => 1.0) */
+	float    drc_gain;        /* +0x30: <1.0 => cam3ad live AECXCore ADRC */
+	float    wb_r;            /* +0x34: <=0 => cam3ad live AWB R gain */
+	float    wb_g;            /* +0x38: <=0 => 1.0 */
+	float    wb_b;            /* +0x3c: <=0 => cam3ad live AWB B gain */
+	float    lux_index;       /* +0x40: <=0 => cam3ad live AECXCore last_lux */
+	float    cct;             /* +0x44: <1500 => cam3ad live AWB last_cct */
+	float    led_sensitivity; /* +0x48: flash LED sensitivity (0 if !flash) */
+	uint32_t led_idx;         /* +0x4c: flash LED index */
+	uint32_t reserved[4];     /* +0x50..+0x5f */
+} cam3ad_render_still_req_t;
+
+typedef struct {
+	int32_t  status;           /* +0x00: 0 = ok (NV12/NV21 written into CAM3AD_M4_SHM_PATH), <0 = fallback */
+	uint32_t out_width;        /* +0x04: 4096 */
+	uint32_t out_height;       /* +0x08: 3072 */
+	uint32_t out_stride;       /* +0x0c: 4096 */
+	uint32_t out_slice_height; /* +0x10: 3072 */
+	uint32_t out_bytes;        /* +0x14: 18,874,368 */
+	uint32_t out_format;       /* +0x18: 0x03 (NV12) or 0x04 (NV21) */
+	uint32_t warm_reused;      /* +0x1c: 1 = warm persistent dual-ICP session hit */
+	uint32_t ofe_rtt_us;       /* +0x20 */
+	uint32_t ipe_rtt_us;       /* +0x24 */
+	uint32_t total_us;         /* +0x28 */
+	uint32_t shot_seq;         /* +0x2c */
+	uint32_t live_hw_bufs;     /* +0x30: active kernel SMMU DMA buffers in cam3ad */
+	uint32_t rss_kb;           /* +0x34: cam3ad physical resident memory (KiB) */
+	uint32_t ofe_err;          /* +0x38 */
+	uint32_t ipe_err;          /* +0x3c */
+	uint32_t smmu_fsr;         /* +0x40 */
+	uint32_t pfault_info;      /* +0x44 */
+	float    used_lux;         /* +0x48 */
+	float    used_cct;         /* +0x4c */
+	float    used_gain;        /* +0x50 */
+	float    used_drc;         /* +0x54 */
+	float    used_wb_r;        /* +0x58 */
+	float    used_wb_b;        /* +0x5c */
+	uint32_t reserved[4];      /* +0x60..+0x6f */
+} cam3ad_render_still_resp_t;
+
+typedef struct {
+	int32_t  status;           /* +0x00 */
+	uint32_t shots_served;     /* +0x04 */
+	uint32_t live_hw_bufs;     /* +0x08: 0 after clean teardown */
+	uint32_t rss_kb;           /* +0x0c */
+} cam3ad_still_shutdown_resp_t;
+
+_Static_assert(sizeof(cam3ad_render_still_req_t) == 96u, "cam3ad_render_still_req_t must be 96 bytes");
+_Static_assert(sizeof(cam3ad_render_still_resp_t) == 112u, "cam3ad_render_still_resp_t must be 112 bytes");
+_Static_assert(sizeof(cam3ad_still_shutdown_resp_t) == 16u, "cam3ad_still_shutdown_resp_t must be 16 bytes");
 _Static_assert(sizeof(cam3ad_eval_isp_resp_t) == 1296u, "cam3ad_eval_isp_resp_t must be 1296 bytes");
 
 #endif /* CAM3AD_IPC_H */

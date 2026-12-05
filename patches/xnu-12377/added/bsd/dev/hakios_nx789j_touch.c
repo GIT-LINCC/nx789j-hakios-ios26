@@ -44,6 +44,8 @@
 #include <sys/systm.h>
 
 extern void redwood_tl(const char *format, ...) __printflike(1, 2);
+extern void redwood_fingerprint_on_touch(uint16_t x_px, uint16_t y_px, uint16_t major_px, bool touch_down)
+    __attribute__((weak));
 extern boolean_t ml_set_interrupts_enabled(boolean_t enable);
 extern kern_return_t kernel_thread_start_priority(thread_continue_t continuation,
     void *parameter, integer_t priority, thread_t *new_thread);
@@ -702,9 +704,51 @@ TOUCH_STATIC struct {
 TOUCH_STATIC struct {
 	bool down, seen;
 	uint32_t x, y;
+	uint16_t px_x, px_y;
 	uint64_t last_seen_us;
 	uint8_t miss_frames;
 } contact[GOODIX_MAX_TOUCHES];
+
+/* Optical under-display fingerprint circle (nx789j-stock.dts: 608, 2024, r=120 px) */
+#define NX789J_UFP_CX_PX        608u
+#define NX789J_UFP_CY_PX        2024u
+#define NX789J_UFP_RAD2_PX      (120u * 120u)
+
+TOUCH_STATIC bool ufp_down_fed;
+
+static void
+nx789j_touch_notify_ufp(void)
+{
+#ifndef HOST_TOUCH_TEST
+	bool hit = false;
+	uint16_t hit_x = 0u, hit_y = 0u;
+
+	if (redwood_fingerprint_on_touch == NULL) {
+		return;
+	}
+	for (uint32_t i = 0; i < GOODIX_MAX_TOUCHES; i++) {
+		if (!contact[i].down) {
+			continue;
+		}
+		int32_t dx = (int32_t)contact[i].px_x - (int32_t)NX789J_UFP_CX_PX;
+		int32_t dy = (int32_t)contact[i].px_y - (int32_t)NX789J_UFP_CY_PX;
+		uint32_t dist2 = (uint32_t)(dx * dx) + (uint32_t)(dy * dy);
+		if (dist2 <= NX789J_UFP_RAD2_PX) {
+			hit = true;
+			hit_x = contact[i].px_x;
+			hit_y = contact[i].px_y;
+			break;
+		}
+	}
+	if (hit) {
+		ufp_down_fed = true;
+		redwood_fingerprint_on_touch(hit_x, hit_y, 0u, true);
+	} else if (ufp_down_fed) {
+		ufp_down_fed = false;
+		redwood_fingerprint_on_touch(0u, 0u, 0u, false);
+	}
+#endif
+}
 
 #ifndef HOST_TOUCH_TEST
 static uint64_t micros_now(void);
@@ -1172,6 +1216,8 @@ goodix_report(const uint8_t *touches, uint32_t count)
 		contact[id].down = true;
 		contact[id].x = x;
 		contact[id].y = y;
+		contact[id].px_x = (uint16_t)px_x;
+		contact[id].px_y = (uint16_t)px_y;
 	}
 	for (uint32_t id = 0; id < GOODIX_MAX_TOUCHES; id++) {
 		if (contact[id].down && !contact[id].seen) {
@@ -1192,6 +1238,7 @@ goodix_report(const uint8_t *touches, uint32_t count)
 			}
 		}
 	}
+	nx789j_touch_notify_ufp();
 }
 
 static void
@@ -1204,6 +1251,7 @@ release_all_contacts(void)
 			redwood_touch_post(REDWOOD_TOUCH_UP, id, contact[id].x, contact[id].y);
 		}
 	}
+	nx789j_touch_notify_ufp();
 }
 
 static void
@@ -1310,11 +1358,15 @@ thp_poll_fallback(void)
 	uint32_t ry_c = (uint32_t)((sr * (uint64_t)(max_y - 1U)) / (sw * (GOODIX_THP_RX_NUM - 1U)));
 	uint32_t x = rx_c >= max_x ? 65535U : (uint32_t)((uint64_t)rx_c * 65535U / max_x);
 	uint32_t y = ry_c >= max_y ? 65535U : (uint32_t)((uint64_t)ry_c * 65535U / max_y);
+	uint32_t px_x = rx_c >= max_x ? fb_w - 1u : (uint32_t)((uint64_t)rx_c * fb_w / max_x);
+	uint32_t px_y = ry_c >= max_y ? fb_h - 1u : (uint32_t)((uint64_t)ry_c * fb_h / max_y);
 	if (flip & 1) {
 		x = 65535U - x;
+		px_x = (fb_w - 1u) - px_x;
 	}
 	if (flip & 2) {
 		y = 65535U - y;
+		px_y = (fb_h - 1u) - px_y;
 	}
 	seen.touches++;
 	seen.last_x = rx_c;
@@ -1324,6 +1376,9 @@ thp_poll_fallback(void)
 	contact[0].down = true;
 	contact[0].x = x;
 	contact[0].y = y;
+	contact[0].px_x = (uint16_t)px_x;
+	contact[0].px_y = (uint16_t)px_y;
+	nx789j_touch_notify_ufp();
 }
 
 TOUCH_STATIC bool

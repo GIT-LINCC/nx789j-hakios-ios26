@@ -27,7 +27,6 @@ static bool                    g_has_active_csl_ops = false;
 
 #ifndef CAM3AD_OFEHWL_HOST_TEST
 static char                    g_ofehwl_config_dir[256] = "/redwood/fw/cam3a";
-static uint8_t                 g_ofehwl_settings_singleton[32768];
 static uint32_t                g_ofehwl_enable_chx_logs = 0u;
 static uint32_t                g_ofehwl_enable_sys_log = 0u;
 static uint8_t                 g_ofehwl_static_hwcaps[512];
@@ -61,17 +60,23 @@ ofehwl_rd_u32_le(const uint8_t *p)
 bool
 cam3ad_ofehwl_verify_abi_layout(void)
 {
-	if (offsetof(cam3ad_csl_buf_info_t, hBuffer) != 0x00u ||
+	if (sizeof(cam3ad_csl_buf_info_t) != 48u ||
+	    offsetof(cam3ad_csl_buf_info_t, hBuffer) != 0x00u ||
 	    offsetof(cam3ad_csl_buf_info_t, pVirtualAddr) != 0x08u ||
-	    offsetof(cam3ad_csl_buf_info_t, size) != 0x10u ||
-	    offsetof(cam3ad_csl_buf_info_t, offset) != 0x18u ||
-	    offsetof(cam3ad_csl_buf_info_t, fd) != 0x20u) {
+	    offsetof(cam3ad_csl_buf_info_t, offset) != 0x10u ||
+	    offsetof(cam3ad_csl_buf_info_t, fd) != 0x14u ||
+	    offsetof(cam3ad_csl_buf_info_t, size) != 0x20u ||
+	    offsetof(cam3ad_csl_buf_info_t, flags) != 0x28u) {
 		return false;
 	}
 	if (sizeof(cam3ad_ofe_create_in_t) != 24u ||
 	    sizeof(cam3ad_ofe_create_out_t) != 16u ||
 	    sizeof(cam3ad_ofe_ver_query_t) != 16u ||
-	    sizeof(cam3ad_ofe_hwcfg_table_t) != 32u) {
+	    sizeof(cam3ad_ofe_hwcfg_table_t) != 32u ||
+	    sizeof(cam3ad_ofe_finalize_profile_in_t) != 0x70u ||
+	    sizeof(cam3ad_ofe_setup_device_res_in_t) != 0x20u ||
+	    sizeof(cam3ad_ofe_hwl_execute_in_t) != 0xc38u ||
+	    sizeof(cam3ad_ofe_hwl_execute_out_t) != 0x4268u) {
 		return false;
 	}
 	if (offsetof(cam3ad_camx_image_format_t, totalSize) != 0x08u ||
@@ -703,11 +708,11 @@ default_csl_alloc_buf(void *user_ctx, const char *pName, cam3ad_csl_buf_info_t *
 			    pName != NULL ? pName : "csl_buf");
 
 			memset(pBufInfo, 0, sizeof(*pBufInfo));
-			pBufInfo->hBuffer = h;
+			pBufInfo->hBuffer = (int32_t)h;
 			pBufInfo->pVirtualAddr = mem;
-			pBufInfo->size = alloc_sz;
-			pBufInfo->offset = iova;
-			pBufInfo->fd = (int32_t)(1000 + i);
+			pBufInfo->offset = (uint32_t)iova;
+			pBufInfo->fd = (int32_t)(1000u + i);
+			pBufInfo->size = (uint64_t)alloc_sz;
 			pBufInfo->flags = flags;
 
 			csl->alloc_count++;
@@ -877,67 +882,9 @@ cam3ad_ofehwl_csl_cdm_hdr_size(uint32_t cmd_type)
 /* ---- 7. Non-host-test Bionic ELF Shims & Native Stock OFE Pipeline Execution ---- */
 #ifndef CAM3AD_OFEHWL_HOST_TEST
 
-/* Extra coreutils CSL stubs (safe no-ops / default buffer info lookup) */
-static int32_t
-shim_csl_get_buffer_info(uint32_t hBuffer, cam3ad_csl_buf_info_t *pOut)
-{
-	if (pOut == NULL) {
-		return 1;
-	}
-	memset(pOut, 0, sizeof(*pOut));
-	pOut->hBuffer = hBuffer;
-	return 0;
-}
+/* Extra coreutils CSL stubs (CSLGetBufferInfo is owned exclusively by cam3ad_csl_shim.c) */
 static int32_t shim_csl_noop_ok(void) { return 0; }
 static int32_t shim_csl_release_buf_forced(uint32_t hBuffer) { return cam3ad_ofehwl_csl_release_buffer(hBuffer); }
-
-/* ImageFormatUtils extra shims required by libcamxofehwl.so + libcamxcoreutils.so */
-static int32_t
-shim_imgfmt_init_params(cam3ad_camx_image_format_t *fmt, void *param_info)
-{
-	(void)param_info;
-	if (fmt == NULL) {
-		return 1;
-	}
-	uint32_t np = cam3ad_imgfmt_num_planes(fmt);
-	fmt->numPlanes = np;
-	if (fmt->width > 0u && fmt->height > 0u) {
-		float bpp = cam3ad_imgfmt_bpp(fmt);
-		uint32_t stride0 = (uint32_t)((double)fmt->width * (double)bpp + 0.5);
-		stride0 = (stride0 + 63u) & ~63u;
-		fmt->planes[0].stride = stride0;
-		fmt->planes[0].scanlines = fmt->height;
-		fmt->planes[0].planeSize = stride0 * fmt->height;
-		uint32_t total = fmt->planes[0].planeSize;
-		if (np >= 2u) {
-			fmt->planes[1].stride = stride0;
-			fmt->planes[1].scanlines = (fmt->height + 1u) / 2u;
-			fmt->planes[1].planeSize = stride0 * fmt->planes[1].scanlines;
-			total += fmt->planes[1].planeSize;
-		}
-		fmt->totalSize = total;
-	}
-	return 0;
-}
-
-static size_t shim_imgfmt_ubwc_meta_size(const cam3ad_camx_image_format_t *fmt, uint32_t plane)
-{
-	(void)fmt; (void)plane;
-	return 4096u;
-}
-static int32_t shim_imgfmt_validate_buf_size(void *p, size_t sz) { (void)p; (void)sz; return 0; }
-static int32_t shim_imgfmt_update_alt_fmt(cam3ad_camx_image_format_t *fmt) { (void)fmt; return 0; }
-static int32_t shim_imgfmt_ubwc_partial_tile(const void *a, void *b, uint32_t c, uint32_t d)
-{
-	(void)a; (void)b; (void)c; (void)d;
-	return 0;
-}
-static int32_t shim_imgfmt_unaligned_buf_size(void *p, size_t sz, uint32_t fmt, size_t *out)
-{
-	(void)p; (void)fmt;
-	if (out != NULL) *out = sz;
-	return 0;
-}
 
 /* ISPCffDump no-op shims (debug-only hardware register dump utility) */
 static void shim_cff_ctor(void *self, uint32_t *en) { (void)self; (void)en; }
@@ -1047,13 +994,6 @@ shim_os_load_prebuilt_lib(const char *lib_name, const char *sym_name, void **out
 	return bionic_elf_sym(mod, sym_name);
 }
 
-static void *
-shim_settings_mgr_get_instance(void *static_settings_out)
-{
-	(void)static_settings_out;
-	return g_ofehwl_settings_singleton;
-}
-
 /* Safe non-variadic-expanding ChiLog sink (avoids ARM64 Darwin vs Bionic stack varargs ABI mismatch) */
 static void
 shim_chilog_system(const char *a, const char *b, const char *c, const char *d,
@@ -1123,10 +1063,11 @@ cam3ad_ofehwl_register_shims(cam3ad_ofehwl_ctx_t *ctx, bionic_elf_ctx_t *elf,
 	}
 	if (csl_ops_or_null != NULL) {
 		ctx->csl_ops = *csl_ops_or_null;
-	} else {
+		cam3ad_ofehwl_set_active_csl_ops(&ctx->csl_ops);
+	} else if (!ctx->shims_registered) {
 		cam3ad_ofehwl_bind_default_csl(&ctx->default_csl, &ctx->csl_ops);
+		cam3ad_ofehwl_set_active_csl_ops(&ctx->csl_ops);
 	}
-	cam3ad_ofehwl_set_active_csl_ops(&ctx->csl_ops);
 
 	if (ctx->shims_registered) {
 		return 0;
@@ -1140,8 +1081,8 @@ cam3ad_ofehwl_register_shims(cam3ad_ofehwl_ctx_t *ctx, bionic_elf_ctx_t *elf,
 	ADD_OFE_CORE("CSLSubmit",               cam3ad_ofehwl_csl_submit);
 	ADD_OFE_CORE("cdm_get_cmd_header_size", cam3ad_ofehwl_csl_cdm_hdr_size);
 
-	/* 2. Extra CSL + 11 CDM symbols required by libcamxcoreutils.so PacketBuilder/CmdBufferManager */
-	ADD_OFE_CORE("CSLGetBufferInfo",               shim_csl_get_buffer_info);
+	/* 2. Extra CSL + 11 CDM symbols required by libcamxcoreutils.so PacketBuilder/CmdBufferManager
+	 * (CSLGetBufferInfo is owned exclusively by cam3ad_csl_shim.c — no duplicate stub here). */
 	ADD_OFE_CORE("CSLBufferCacheOp",               shim_csl_noop_ok);
 	ADD_OFE_CORE("CSLBufferCPUAccess",             shim_csl_noop_ok);
 	ADD_OFE_CORE("CSLMapBuffer",                   shim_csl_noop_ok);
@@ -1161,33 +1102,8 @@ cam3ad_ofehwl_register_shims(cam3ad_ofehwl_ctx_t *ctx, bionic_elf_ctx_t *elf,
 	ADD_OFE_CORE("cdm_write_regcontinuous",        cam3ad_cdm_write_regcontinuous);
 	ADD_OFE_CORE("cdm_write_regrandom",            cam3ad_cdm_write_regrandom);
 
-	/* 3. Bit-exact CamX::ImageFormatUtils (17 symbols for libcamxofehwl.so + 7 for libcamxcoreutils.so) */
-	ADD_OFE_CORE("_ZN4CamX16ImageFormatUtils5IsRAWEPKNS_11ImageFormatE",       cam3ad_imgfmt_is_raw);
-	ADD_OFE_CORE("_ZN4CamX16ImageFormatUtils5IsYUVEPKNS_11ImageFormatE",       cam3ad_imgfmt_is_yuv);
-	ADD_OFE_CORE("_ZN4CamX16ImageFormatUtils5IsRGBEPKNS_11ImageFormatE",       cam3ad_imgfmt_is_rgb);
-	ADD_OFE_CORE("_ZN4CamX16ImageFormatUtils5IsGBREPKNS_11ImageFormatE",       cam3ad_imgfmt_is_gbr);
-	ADD_OFE_CORE("_ZN4CamX16ImageFormatUtils6IsARGBEPKNS_11ImageFormatE",      cam3ad_imgfmt_is_argb);
-	ADD_OFE_CORE("_ZN4CamX16ImageFormatUtils6IsUBWCENS_6FormatE",              cam3ad_imgfmt_is_ubwc);
-	ADD_OFE_CORE("_ZN4CamX16ImageFormatUtils9IsYUVUBWCENS_6FormatE",           cam3ad_imgfmt_is_yuv_ubwc);
-	ADD_OFE_CORE("_ZN4CamX16ImageFormatUtils11IsBayerUBWCENS_6FormatE",        cam3ad_imgfmt_is_bayer_ubwc);
-	ADD_OFE_CORE("_ZN4CamX16ImageFormatUtils9IsGBRUBWCENS_6FormatE",           cam3ad_imgfmt_is_gbr_ubwc);
-	ADD_OFE_CORE("_ZN4CamX16ImageFormatUtils13Is10BitFormatENS_6FormatE",      cam3ad_imgfmt_is_10bit);
-	ADD_OFE_CORE("_ZN4CamX16ImageFormatUtils17Is10BitUBWCFormatENS_6FormatE",  cam3ad_imgfmt_is_10bit_ubwc);
-	ADD_OFE_CORE("_ZN4CamX16ImageFormatUtils6IsFlexENS_6FormatE",              cam3ad_imgfmt_is_flex);
-	ADD_OFE_CORE("_ZN4CamX16ImageFormatUtils17GetNumberOfPlanesEPKNS_11ImageFormatE", cam3ad_imgfmt_num_planes);
-	ADD_OFE_CORE("_ZN4CamX16ImageFormatUtils12GetPlaneSizeEPKNS_11ImageFormatEj",     cam3ad_imgfmt_plane_size);
-	ADD_OFE_CORE("_ZN4CamX16ImageFormatUtils12GetTotalSizeEPKNS_11ImageFormatE",      cam3ad_imgfmt_total_size);
-	ADD_OFE_CORE("_ZN4CamX16ImageFormatUtils16GetBytesPerPixelEPKNS_11ImageFormatE",  cam3ad_imgfmt_bpp);
-	ADD_OFE_CORE("_ZN4CamX16ImageFormatUtils16GetHWMIPIPaddingENS_6FormatEj",         cam3ad_imgfmt_hw_mipi_padding);
-	ADD_OFE_CORE("_ZN4CamX16ImageFormatUtils15GetUBWCTileInfoENS_6FormatE",           cam3ad_imgfmt_ubwc_tile_info);
-	ADD_OFE_CORE("_ZN4CamX16ImageFormatUtils22InitializeFormatParamsEPNS_11ImageFormatEPNS_15FormatParamInfoE",
-	    shim_imgfmt_init_params);
-	ADD_OFE_CORE("_ZN4CamX16ImageFormatUtils19GetUBWCMetadataSizeEPKNS_11ImageFormatEj", shim_imgfmt_ubwc_meta_size);
-	ADD_OFE_CORE("_ZN4CamX16ImageFormatUtils18ValidateBufferSizeEPvm",                   shim_imgfmt_validate_buf_size);
-	ADD_OFE_CORE("_ZN4CamX16ImageFormatUtils21UpdateAlternateFormatERNS_11ImageFormatE", shim_imgfmt_update_alt_fmt);
-	ADD_OFE_CORE("_ZN4CamX16ImageFormatUtils22GetUBWCPartialTileInfoEPKNS_12UBWCTileInfoEPNS_19UBWCPartialTileInfoEjj",
-	    shim_imgfmt_ubwc_partial_tile);
-	ADD_OFE_CORE("_ZN4CamX16ImageFormatUtils22GetUnalignedBufferSizeEPvmNS_6FormatEPm",  shim_imgfmt_unaligned_buf_size);
+	/* 3. ImageFormatUtils & SettingsManager are provided by real Stock libcamximageformatutils.so
+	 * and libcamxsettingsmanager.so loaded via cam3ad_ofehwl_load_aux_libs() (zero shadowing). */
 
 	/* 4. Debug dump no-ops (ISPCffDump + SimInputGenUtil) */
 	ADD_OFE_CORE("_ZN4CamX10ISPCffDumpC1ERj",                            shim_cff_ctor);
@@ -1209,10 +1125,10 @@ cam3ad_ofehwl_register_shims(cam3ad_ofehwl_ctx_t *ctx, bionic_elf_ctx_t *elf,
 	ADD_OFE_CORE("_ZN4CamX7OsUtils24GetCoreDumpDirectoryPathEv",         shim_os_get_coredump_dir);
 	ADD_OFE_CORE("_ZN4CamX7OsUtils11GetDateTimeEP12CamxDateTime",        shim_os_get_datetime);
 	ADD_OFE_CORE("_ZN4CamX7OsUtils19LoadPreBuiltLibraryEPKcS2_PPvS2_",   shim_os_load_prebuilt_lib);
-	ADD_OFE_CORE("_ZN4CamX15SettingsManager11GetInstanceEPNS_14StaticSettingsE", shim_settings_mgr_get_instance);
-	ADD_OFE_CORE("_ZN6ChiLog9LogSystemEPKcS1_S1_S1_S1_iS1_z",            shim_chilog_system);
-	ADD_OFE_CORE("g_enableChxLogs",                                      &g_ofehwl_enable_chx_logs);
-	ADD_OFE_CORE("g_enableSystemLog",                                    &g_ofehwl_enable_sys_log);
+	bionic_elf_add_shim(elf, "_ZN6ChiLog9LogSystemEPKcS1_S1_S1_S1_iS1_z",
+	    (void *)(uintptr_t)shim_chilog_system, BIONIC_SHIM_FALLBACK);
+	bionic_elf_add_shim(elf, "g_enableChxLogs", &g_ofehwl_enable_chx_logs, BIONIC_SHIM_FALLBACK);
+	bionic_elf_add_shim(elf, "g_enableSystemLog", &g_ofehwl_enable_sys_log, BIONIC_SHIM_FALLBACK);
 	ADD_OFE_CORE("__strrchr_chk",                                        shim_strrchr_chk);
 	ADD_OFE_CORE("_ZN4CamX7OsUtils6MemMapEimm",                          shim_os_memmap);
 	ADD_OFE_CORE("_ZN4CamX7OsUtils8MemUnmapEPvm",                        shim_os_memunmap);
@@ -1221,9 +1137,41 @@ cam3ad_ofehwl_register_shims(cam3ad_ofehwl_ctx_t *ctx, bionic_elf_ctx_t *elf,
 	ADD_OFE_CORE("_ZN4CamX7OsUtils10ThreadWaitEl",                       shim_os_thread_wait);
 	ADD_OFE_CORE("_ZN4CamX7OsUtils16RaiseSignalAbortEv",                 shim_os_raise_abort);
 	ADD_OFE_CORE("_ZN4CamX11OfflineDump25RequestFlushCurrentBufferEv",   shim_offline_dump_flush);
-	ADD_OFE_CORE("_ZN4CamX7Gralloc21AllocateGrallocBufferEjjjPPKNS_12NativeHandleEPjmm", shim_gralloc_alloc);
+	bionic_elf_add_shim(elf, "_ZN4CamX7Gralloc21AllocateGrallocBufferEjjjPPKNS_12NativeHandleEPjmm",
+	    (void *)(uintptr_t)shim_gralloc_alloc, BIONIC_SHIM_FALLBACK);
 
 	ctx->shims_registered = true;
+	return 0;
+}
+
+int
+cam3ad_ofehwl_load_aux_libs(cam3ad_ofehwl_ctx_t *ctx, bionic_elf_ctx_t *elf)
+{
+	if (ctx == NULL || elf == NULL) {
+		return -1;
+	}
+	ctx->mod_imgfmt = bionic_elf_find_mod(elf, "libcamximageformatutils.so");
+	if (ctx->mod_imgfmt == NULL) {
+		ctx->mod_imgfmt = bionic_elf_load(elf, "libcamximageformatutils.so");
+	}
+	ctx->mod_settings = bionic_elf_find_mod(elf, "libcamxsettingsmanager.so");
+	if (ctx->mod_settings == NULL) {
+		ctx->mod_settings = bionic_elf_load(elf, "libcamxsettingsmanager.so");
+	}
+	if (ctx->mod_imgfmt == NULL || ctx->mod_settings == NULL) {
+		fprintf(stderr, "[cam3ad_ofehwl] failed to load Stock aux libs (imgfmt=%p settings=%p)\n",
+		    (void *)ctx->mod_imgfmt, (void *)ctx->mod_settings);
+		return -2;
+	}
+	if (ctx->mod_imgfmt->unresolved_count != 0u || ctx->mod_settings->unresolved_count != 0u) {
+		fprintf(stderr, "[cam3ad_ofehwl] ERROR: Stock aux libs non-zero undef (imgfmt=%u settings=%u)\n",
+		    ctx->mod_imgfmt->unresolved_count, ctx->mod_settings->unresolved_count);
+		return -3;
+	}
+	ctx->using_stock_imgfmt = true;
+	ctx->using_stock_settings = true;
+	fprintf(stderr, "[cam3ad_ofehwl] aux loaded: imgfmt(undef=%u) settings(undef=%u)\n",
+	    ctx->mod_imgfmt->unresolved_count, ctx->mod_settings->unresolved_count);
 	return 0;
 }
 
@@ -1240,6 +1188,9 @@ cam3ad_ofehwl_init(cam3ad_ofehwl_ctx_t *ctx, bionic_elf_ctx_t *elf,
 	}
 	if (cam3ad_ofehwl_register_shims(ctx, elf, lib_dir, csl_ops_or_null) != 0) {
 		return -1;
+	}
+	if (cam3ad_ofehwl_load_aux_libs(ctx, elf) != 0) {
+		return -2;
 	}
 
 	/* Validate Stock com.qti.ofe.profiledb.default.bin if present in lib_dir */
@@ -1310,21 +1261,65 @@ cam3ad_ofehwl_init(cam3ad_ofehwl_ctx_t *ctx, bionic_elf_ctx_t *elf,
 		return -5;
 	}
 
-	/* 3. Instantiate Stock OFEProfileManager via CreateHWLOFEInterface & query driver version */
+	/* 3. Instantiate Stock OFEProfileManager via CreateHWLOFEInterface & query driver version.
+	 * Binary-verified in libcamxofehwl.so @ 0xd9fc4 & 0xc237c and Stock Slot B seq=69
+	 * (ZSLSnapshotYUVHAL0_OFE4_cam0):
+	 *   cin.mode (+0x04) is OFEProfileID in 1..10 (0 is rejected with "Profile ID: 0 not supported").
+	 *   Default to CAM3AD_OFE_PROFILE_ID_MULTIPASS_SNAPSHOT (9 = MultiPass Snapshot Profile,
+	 *   7 passes: BAYER_PROCESS_DS4 -> POST_BAYER_DS16/64 -> LTM DS64/16/4/Full), with env
+	 *   override CAM3AD_OFE_PROFILE_ID=1..10 and automatic fallback to 3 (B2Y) then 1 (Preview). */
 	memset(g_ofehwl_static_hwcaps, 0, sizeof(g_ofehwl_static_hwcaps));
 	static const char k_sess_name[] = "OFE_TITAN980";
+	uint32_t profile_id = CAM3AD_OFE_PROFILE_ID_MULTIPASS_SNAPSHOT;
+	bool profile_pinned = false;
+	const char *env_prof = getenv("CAM3AD_OFE_PROFILE_ID");
+	if (env_prof != NULL && env_prof[0] != '\0') {
+		unsigned long parsed = strtoul(env_prof, NULL, 0);
+		if (parsed >= 1ul && parsed <= (unsigned long)CAM3AD_OFE_PROFILE_ID_MAX) {
+			profile_id = (uint32_t)parsed;
+			profile_pinned = true;
+		}
+	}
+
 	cam3ad_ofe_create_in_t cin;
-	cam3ad_ofe_create_out_t cout;
+	union {
+		cam3ad_ofe_create_out_t hdr;
+		uint8_t                 raw[CAM3AD_OFE_CREATE_OUT_BUF_BYTES];
+	} cout_buf;
 	memset(&cin, 0, sizeof(cin));
-	memset(&cout, 0, sizeof(cout));
+	memset(&cout_buf, 0, sizeof(cout_buf));
 	cin.camera_version = CAM3AD_OFE_TITAN980_CAM_VER;
-	cin.mode = 0u;
+	cin.mode = profile_id;
 	cin.pSessionName = (void *)(uintptr_t)k_sess_name;
 	cin.pHwCaps = g_ofehwl_static_hwcaps;
-	int32_t crc = ctx->fn_create_hwl_ofe(&cin, &cout);
-	if (crc == 0 && cout.pHWLOFEInterface != NULL) {
-		ctx->hwl_ofe_obj = cout.pHWLOFEInterface;
-		ctx->hwl_ofe_caps = cout.pHWCapabilities;
+	int32_t crc = ctx->fn_create_hwl_ofe(&cin, &cout_buf.hdr);
+	if ((crc != 0 || cout_buf.hdr.pHWLOFEInterface == NULL) &&
+	    !profile_pinned && profile_id != CAM3AD_OFE_PROFILE_ID_BAYERPROCESSING_SNAPSHOT) {
+		fprintf(stderr,
+		    "[cam3ad_ofehwl] CreateHWLOFEInterface(profile=%u) failed rc=%d obj=%p; retrying profile=%u\n",
+		    profile_id, crc, cout_buf.hdr.pHWLOFEInterface,
+		    CAM3AD_OFE_PROFILE_ID_BAYERPROCESSING_SNAPSHOT);
+		profile_id = CAM3AD_OFE_PROFILE_ID_BAYERPROCESSING_SNAPSHOT;
+		cin.mode = profile_id;
+		memset(&cout_buf, 0, sizeof(cout_buf));
+		crc = ctx->fn_create_hwl_ofe(&cin, &cout_buf.hdr);
+	}
+	if ((crc != 0 || cout_buf.hdr.pHWLOFEInterface == NULL) &&
+	    !profile_pinned && profile_id != CAM3AD_OFE_PROFILE_ID_NONHDR_PREVIEW_VIDEO) {
+		fprintf(stderr,
+		    "[cam3ad_ofehwl] CreateHWLOFEInterface(profile=%u) failed rc=%d obj=%p; retrying profile=%u\n",
+		    profile_id, crc, cout_buf.hdr.pHWLOFEInterface,
+		    CAM3AD_OFE_PROFILE_ID_NONHDR_PREVIEW_VIDEO);
+		profile_id = CAM3AD_OFE_PROFILE_ID_NONHDR_PREVIEW_VIDEO;
+		cin.mode = profile_id;
+		memset(&cout_buf, 0, sizeof(cout_buf));
+		crc = ctx->fn_create_hwl_ofe(&cin, &cout_buf.hdr);
+	}
+	ctx->hwl_ofe_create_rc = crc;
+	ctx->hwl_ofe_profile_id = profile_id;
+	if (crc == 0 && cout_buf.hdr.pHWLOFEInterface != NULL) {
+		ctx->hwl_ofe_obj = cout_buf.hdr.pHWLOFEInterface;
+		ctx->hwl_ofe_caps = cout_buf.hdr.pHWCapabilities;
 		/* Query driver version via verified vtable slot vt[6] (HWLQueryDriverVersion @ 0xe6ba0) */
 		void **vtable = *(void ***)ctx->hwl_ofe_obj;
 		if (vtable != NULL && vtable[6] != NULL) {
@@ -1341,6 +1336,10 @@ cam3ad_ofehwl_init(cam3ad_ofehwl_ctx_t *ctx, bionic_elf_ctx_t *elf,
 	} else {
 		snprintf(ctx->driver_version, sizeof(ctx->driver_version), "OFEHWBinary_9.1.980");
 	}
+	fprintf(stderr,
+	    "[cam3ad_ofehwl] CreateHWLOFEInterface(ver=0x%08x, profile=%u) rc=%d obj=%p caps=%p ver=%s\n",
+	    cin.camera_version, profile_id, crc, ctx->hwl_ofe_obj, ctx->hwl_ofe_caps,
+	    ctx->driver_version);
 
 	ctx->ready = true;
 	return 0;
@@ -1353,11 +1352,15 @@ cam3ad_ofehwl_destroy(cam3ad_ofehwl_ctx_t *ctx)
 		return;
 	}
 	if (ctx->hwl_ofe_obj != NULL && ctx->fn_destroy_hwl_ofe != NULL) {
+		fprintf(stderr, "[cam3ad_ofehwl] destroy: DestroyHWLOFEInterface(%p)...\n", ctx->hwl_ofe_obj);
+		fflush(stderr);
 		ctx->fn_destroy_hwl_ofe(ctx->hwl_ofe_obj);
 		ctx->hwl_ofe_obj = NULL;
 	}
 	/* ofe_pipeline was allocated via CamX operator new (calloc in bionic_shims.c) */
 	if (ctx->ofe_pipeline != NULL) {
+		fprintf(stderr, "[cam3ad_ofehwl] destroy: free ofe_pipeline(%p)...\n", ctx->ofe_pipeline);
+		fflush(stderr);
 		free(ctx->ofe_pipeline);
 		ctx->ofe_pipeline = NULL;
 	}
@@ -1412,7 +1415,7 @@ cam3ad_ofehwl_compile_frame(cam3ad_ofehwl_ctx_t *ctx, cam3ad_hwliq_ctx_t *hwliq,
 	memset(&dmi_gtm_buf, 0, sizeof(dmi_gtm_buf));
 
 	if (cam3ad_ofehwl_csl_alloc("ofe_cdm_cmd", &cmd_buf, 4096u, 64u, 0xc9u, 0ULL, 1u) != 0 ||
-	    cmd_buf.hBuffer == 0u || cmd_buf.pVirtualAddr == NULL) {
+	    cmd_buf.hBuffer <= 0 || cmd_buf.pVirtualAddr == NULL) {
 		(void)cam3ad_ofehwl_csl_release_device(h_session, h_dev);
 		return -4;
 	}
@@ -1478,12 +1481,12 @@ cam3ad_ofehwl_compile_frame(cam3ad_ofehwl_ctx_t *ctx, cam3ad_hwliq_ctx_t *hwliq,
 	/* Verify CDM stream integrity before submitting via CSLSubmit */
 	cam3ad_cdm_parse_stats_t pstats;
 	bool parsed_ok = cam3ad_ofehwl_parse_cdm_stream(w_start, cdm_dwords, &pstats);
-	int32_t sub_rc = cam3ad_ofehwl_csl_submit(h_session, h_dev, cmd_buf.hBuffer, 0ULL, cdm_bytes);
+	int32_t sub_rc = cam3ad_ofehwl_csl_submit(h_session, h_dev, (uint32_t)cmd_buf.hBuffer, 0ULL, cdm_bytes);
 
 	/* Release all CSL allocations & device handle (zero-leak guarantee) */
-	if (dmi_gtm_buf.hBuffer != 0u) (void)cam3ad_ofehwl_csl_release_buffer(dmi_gtm_buf.hBuffer);
-	if (dmi_ltm_buf.hBuffer != 0u) (void)cam3ad_ofehwl_csl_release_buffer(dmi_ltm_buf.hBuffer);
-	(void)cam3ad_ofehwl_csl_release_buffer(cmd_buf.hBuffer);
+	if (dmi_gtm_buf.hBuffer > 0) (void)cam3ad_ofehwl_csl_release_buffer((uint32_t)dmi_gtm_buf.hBuffer);
+	if (dmi_ltm_buf.hBuffer > 0) (void)cam3ad_ofehwl_csl_release_buffer((uint32_t)dmi_ltm_buf.hBuffer);
+	(void)cam3ad_ofehwl_csl_release_buffer((uint32_t)cmd_buf.hBuffer);
 	(void)cam3ad_ofehwl_csl_release_device(h_session, h_dev);
 
 	if (!parsed_ok || sub_rc != 0) {

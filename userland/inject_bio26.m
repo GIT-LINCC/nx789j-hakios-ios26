@@ -16,7 +16,6 @@
 #include <mach-o/dyld.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
-#include <poll.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -115,20 +114,29 @@ rw_run_ufp_wait(int timeout_sec)
 {
 	int fd = open("/dev/redwood-fp", O_RDONLY | O_NONBLOCK);
 	if (fd < 0) return -1;
-	struct pollfd pfd = { .fd = fd, .events = POLLIN };
+	uint8_t ev[64];
+	/* Security: drain any stale pre-existing ring events so an earlier touch never auto-approves */
+	for (int d = 0; d < 128; d++) {
+		if (read(fd, ev, sizeof(ev)) != (ssize_t)sizeof(ev)) break;
+	}
+	/* Note: /dev/redwood-fp uses eno_select; non-blocking read() also advances rw_fp_poll_tick() */
 	int ok = -1;
-	for (int t = 0; t < timeout_sec * 5; t++) {
-		if (poll(&pfd, 1, 200) > 0) {
-			uint8_t ev[64];
+	int steps = (timeout_sec > 0 ? timeout_sec : 1) * 25; /* 40 ms cadence */
+	for (int t = 0; t < steps && ok != 0; t++) {
+		for (int b = 0; b < 16; b++) {
 			ssize_t n = read(fd, ev, sizeof(ev));
-			if (n == 64) {
-				uint16_t etype = (uint16_t)(ev[6] | ((uint16_t)ev[7] << 8));
-				if (etype == 2u) { /* RW_FP_EVT_FINGER_HOLD (>=80ms dwell inside optical circle) */
-					ok = 0;
-					break;
-				}
+			if (n != (ssize_t)sizeof(ev)) break;
+			uint32_t magic = (uint32_t)ev[0] | ((uint32_t)ev[1] << 8) |
+			                 ((uint32_t)ev[2] << 16) | ((uint32_t)ev[3] << 24);
+			uint16_t etype = (uint16_t)(ev[6] | ((uint16_t)ev[7] << 8));
+			if (magic == 0x52574650u && etype == 2u) {
+				/* RW_FP_EVT_FINGER_HOLD (>=80ms dwell inside optical circle) */
+				ok = 0;
+				break;
 			}
 		}
+		if (ok == 0) break;
+		usleep(40000);
 	}
 	close(fd);
 	return ok;

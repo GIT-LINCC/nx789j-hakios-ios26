@@ -144,9 +144,14 @@ test_csl_devices_buffers_and_submit(void)
 	memcpy(&v154, caps + 0x154, 4);
 	assert(v154 == 1u);
 
-	uint32_t plat = 0;
-	assert(cam3ad_csl_query_camera_platform(&plat) == CAM3AD_CSL_SUCCESS);
-	assert(plat == CAM3AD_CSL_TITAN980_HW_VER);
+	uint8_t plat[0x40];
+	memset(plat, 0, sizeof(plat));
+	assert(cam3ad_csl_query_camera_platform(plat) == CAM3AD_CSL_SUCCESS);
+	uint32_t plat_ver = 0, plat_hw_cap = 0;
+	memcpy(&plat_ver, plat, sizeof(plat_ver));
+	memcpy(&plat_hw_cap, plat + CAM3AD_CSL_PLATFORM_HW_CAP_OFF, sizeof(plat_hw_cap));
+	assert(plat_ver == CAM3AD_CSL_TITAN980_HW_VER);
+	assert((plat_hw_cap & CAM3AD_CSL_PLATFORM_HW_CAP_IPE0_BIT) == CAM3AD_CSL_PLATFORM_HW_CAP_IPE0_BIT);
 
 	int32_t f1 = 0, f2 = 0;
 	assert(cam3ad_csl_create_private_fence("ipe_done", &f1) == CAM3AD_CSL_SUCCESS);
@@ -1046,13 +1051,14 @@ def gate4_arm64_cross_compile(repo: Path, work_dir: Path) -> None:
         assert not bad_gz, f"Unexpected libz undefs in {obj}: {bad_gz}"
         print(f"  [PASS] {stem}.arm64.o compiled clean ({obj.stat().st_size} B, {len(undefs)} Mach-O undefs)")
 
-    # Unified arm64 cam3ad full link (all 10 production TUs incl. cam3ad_ipehwl + cam3ad_spectra_exec) + codesign -v
+    # Unified arm64 cam3ad full link (all 11 production TUs incl. cam3ad_ipehwl + cam3ad_m2_cdm + cam3ad_spectra_exec) + codesign -v
     cam3ad_srcs = [
         repo / "userland/cam3ad/cam3ad_main.c",
         repo / "userland/cam3ad/cam3ad_ccm.c",
         repo / "userland/cam3ad/cam3ad_hwliq.c",
         repo / "userland/cam3ad/cam3ad_ofehwl.c",
         repo / "userland/cam3ad/cam3ad_ipehwl.c",
+        repo / "userland/cam3ad/cam3ad_m2_cdm.c",
         repo / "userland/cam3ad/cam3ad_csl_shim.c",
         repo / "userland/cam3ad/cam3ad_spectra_exec.c",
         repo / "userland/cam3ad/cam3ad_swreg.c",

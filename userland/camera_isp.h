@@ -89,6 +89,7 @@ struct isp {
 	uint32_t        awb_frames;     /* AWB updates since stream start (fast cold-start lock on first frames) */
 	uint32_t        max_frame_lines;/* the longest frame AE may ask for (0: twice the shortest) */
 	bool            flash_on;       /* active flash main-strobe capture (selects stock flash_indoor HWLIQ/CCM) */
+	bool            flash_lit;      /* true when flash strobe fired on this still shot (M4 Phase 2) */
 	float           led_sensitivity;/* pre-flash measured flash contribution ratio [0..1] */
 	bool            night_mode;     /* active low-light Night Mode capture */
 	bool            portrait_mode;  /* active Portrait mode (optional gentle focus-aware bokeh) */

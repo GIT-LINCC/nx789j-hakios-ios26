@@ -537,11 +537,11 @@ ofe_bridge_alloc(void *u, const char *pName, cam3ad_csl_buf_info_t *out,
 	uint32_t iova = 0u;
 	(void)cam3ad_csl_shim_lookup_iova(shim, bi.hBuffer, &iova, NULL, NULL);
 	memset(out, 0, sizeof(*out));
-	out->hBuffer = (uint32_t)bi.hBuffer;
+	out->hBuffer = bi.hBuffer;
 	out->pVirtualAddr = bi.pVirtualAddr;
-	out->size = (size_t)bi.size;
-	out->offset = (uint64_t)iova;
+	out->offset = iova;
 	out->fd = bi.fd;
+	out->size = bi.size;
 	out->flags = bi.flags;
 	return CAM3AD_CSL_SUCCESS;
 }
@@ -1106,6 +1106,7 @@ def gate3_and_4_arm64_and_link_audit(repo: pathlib.Path) -> None:
             "cam3ad_csl_shim.c",
             "cam3ad_ofehwl.c",
             "cam3ad_ipehwl.c",
+            "cam3ad_m2_cdm.c",
             "cam3ad_hwliq.c",
             "cam3ad_swreg.c",
             "bionic_elf.c",

@@ -378,6 +378,45 @@ translate_darwin_to_bionic_oflags(int df)
 	return bf;
 }
 
+const char *
+bionic_shim_resolve_vendor_path_in_dir(const char *path, const char *search_dir,
+    char *out_buf, size_t out_sz)
+{
+	if (path == NULL || path[0] == '\0') {
+		return path;
+	}
+	struct stat st;
+	if (stat(path, &st) == 0) {
+		return path;
+	}
+	if (search_dir == NULL || search_dir[0] == '\0' || out_buf == NULL || out_sz < 8u) {
+		return path;
+	}
+	if (strncmp(path, "/vendor/", 8u) != 0 &&
+	    strncmp(path, "/odm/", 5u) != 0 &&
+	    strncmp(path, "vendor/", 7u) != 0) {
+		return path;
+	}
+	const char *base = strrchr(path, '/');
+	base = (base != NULL) ? (base + 1) : path;
+	if (base[0] == '\0') {
+		return path;
+	}
+	int n = snprintf(out_buf, out_sz, "%s/%s", search_dir, base);
+	if (n > 0 && (size_t)n < out_sz && stat(out_buf, &st) == 0) {
+		return out_buf;
+	}
+	return path;
+}
+
+static const char *
+bionic_resolve_vendor_path(const char *path, char *out_buf, size_t out_sz)
+{
+	const char *sdir = (g_shim_ctx != NULL && g_shim_ctx->search_dir[0] != '\0')
+	    ? g_shim_ctx->search_dir : NULL;
+	return bionic_shim_resolve_vendor_path_in_dir(path, sdir, out_buf, out_sz);
+}
+
 static int
 bionic_open(const char *path, int bflags, ...)
 {
@@ -389,13 +428,20 @@ bionic_open(const char *path, int bflags, ...)
 		mode = (mode_t)va_arg(ap, int);
 		va_end(ap);
 	}
-	return open(path, df, mode);
+	char alt[512];
+	const char *eff = ((df & O_ACCMODE) == O_RDONLY)
+	    ? bionic_resolve_vendor_path(path, alt, sizeof(alt)) : path;
+	return open(eff, df, mode);
 }
 
 static int
 bionic_open_2(const char *path, int bflags)
 {
-	return open(path, translate_bionic_oflags(bflags), 0);
+	int df = translate_bionic_oflags(bflags);
+	char alt[512];
+	const char *eff = ((df & O_ACCMODE) == O_RDONLY)
+	    ? bionic_resolve_vendor_path(path, alt, sizeof(alt)) : path;
+	return open(eff, df, 0);
 }
 
 static int
@@ -805,7 +851,11 @@ aapcs64_alog_impl(struct aapcs64_reg_frame *f)
 	int prio = (int)f->x[0];
 	const char *tag = (const char *)(uintptr_t)f->x[1];
 	const char *fmt = (const char *)(uintptr_t)f->x[2];
-	if (g_camx_log_level == 0 || (prio < 5 && g_camx_log_level < 2)) return 0;
+	int is_striping = (tag != NULL && strcmp(tag, "STRIPINGLIB") == 0);
+	if (g_camx_log_level == 0 ||
+	    (prio < (is_striping ? 4 : 5) && g_camx_log_level < 2)) {
+		return 0;
+	}
 	char buf[1024];
 	int n = aapcs64_vformat(buf, sizeof(buf), fmt, make_va_from_frame(f, 3));
 	fprintf(stderr, "[ALOG/%d %s] %s\n", prio, tag ? tag : "", buf);
@@ -907,6 +957,12 @@ bionic_assert2(const char *file, int line, const char *fn, const char *msg)
 }
 
 static void
+bionic_assert(const char *file, int line, const char *msg)
+{
+	bionic_assert2(file, line, "assert", msg);
+}
+
+static void
 bionic_android_set_abort_message(const char *msg)
 {
 	if (msg != NULL) {
@@ -919,10 +975,11 @@ bionic_android_set_abort_message(const char *msg)
 static int
 bionic_android_log_print(int prio, const char *tag, const char *fmt, ...)
 {
-	if (prio < 5 && g_camx_log_level < 2) {
+	int is_striping = (tag != NULL && strcmp(tag, "STRIPINGLIB") == 0);
+	if (g_camx_log_level == 0) {
 		return 0;
 	}
-	if (g_camx_log_level == 0) {
+	if (prio < (is_striping ? 4 : 5) && g_camx_log_level < 2) {
 		return 0;
 	}
 	va_list ap;
@@ -1307,11 +1364,90 @@ static void camx_mutex_destroy(void *vm)
 		free(m);
 	}
 }
+static void *camx_mutex_get_native_handle(void *vm)
+{
+	camx_mutex_t *m = (camx_mutex_t *)vm;
+	return (m != NULL) ? (void *)&m->mtx : NULL;
+}
+
+typedef struct {
+	pthread_cond_t cond;
+} camx_cond_t;
+
+static void *camx_cond_create(const char *name)
+{
+	(void)name;
+	camx_cond_t *c = (camx_cond_t *)calloc(1u, sizeof(*c));
+	if (c == NULL) {
+		return NULL;
+	}
+	if (pthread_cond_init(&c->cond, NULL) != 0) {
+		free(c);
+		return NULL;
+	}
+	return c;
+}
+static void camx_cond_destroy(void *vc)
+{
+	camx_cond_t *c = (camx_cond_t *)vc;
+	if (c != NULL) {
+		pthread_cond_destroy(&c->cond);
+		free(c);
+	}
+}
+static int32_t camx_cond_signal(void *vc)
+{
+	camx_cond_t *c = (camx_cond_t *)vc;
+	if (c == NULL) return 1;
+	return (pthread_cond_signal(&c->cond) == 0) ? 0 : 1;
+}
+static int32_t camx_cond_wait(void *vc, void *vmtx)
+{
+	camx_cond_t *c = (camx_cond_t *)vc;
+	if (c == NULL || vmtx == NULL) return 1;
+	return (pthread_cond_wait(&c->cond, (pthread_mutex_t *)vmtx) == 0) ? 0 : 1;
+}
+static int32_t camx_cond_timedwait(void *vc, void *vmtx, uint32_t timeout_ms)
+{
+	camx_cond_t *c = (camx_cond_t *)vc;
+	if (c == NULL || vmtx == NULL) return 1;
+	struct timespec ts;
+	clock_gettime(CLOCK_REALTIME, &ts);
+	ts.tv_sec += (time_t)(timeout_ms / 1000u);
+	ts.tv_nsec += (long)(timeout_ms % 1000u) * 1000000L;
+	if (ts.tv_nsec >= 1000000000L) {
+		ts.tv_sec += 1;
+		ts.tv_nsec -= 1000000000L;
+	}
+	int rc = pthread_cond_timedwait(&c->cond, (pthread_mutex_t *)vmtx, &ts);
+	if (rc == 0) return 0;
+	return (rc == ETIMEDOUT) ? 12 : 1;
+}
+
+/* M2a: OfflineDump / tinyxml2 no-op fallbacks closing libcamxcoreutils.so 100% (0 UNDEF) */
+static void   *camx_offline_dump_get_inst(int dump_type) { (void)dump_type; return NULL; }
+static int32_t camx_offline_dump_status(void *self) { (void)self; return 0; }
+static int32_t camx_offline_dump_data(void *self, const char *p, size_t n, const uint8_t *d, uint32_t f)
+{
+	(void)self; (void)p; (void)n; (void)d; (void)f;
+	return 0;
+}
+static void    m2_tinyxml_doc_ctor(void *self, bool proc, int ws) { (void)self; (void)proc; (void)ws; }
+static int32_t m2_tinyxml_load_file(void *self, const char *fn) { (void)self; (void)fn; return 3; }
+static void   *m2_tinyxml_ret_null(const void *self, const char *name) { (void)self; (void)name; return NULL; }
+static const char *m2_tinyxml_get_text(const void *self) { (void)self; return NULL; }
 static void camx_mutex_lock(void *vm)    { if (vm) pthread_mutex_lock(&((camx_mutex_t *)vm)->mtx); }
 static void camx_mutex_unlock(void *vm)  { if (vm) pthread_mutex_unlock(&((camx_mutex_t *)vm)->mtx); }
 static int  camx_mutex_trylock(void *vm) { return vm ? (pthread_mutex_trylock(&((camx_mutex_t *)vm)->mtx) == 0 ? 1 : 0) : 0; }
 
-static FILE  *camx_os_fopen(const char *path, const char *mode) { return fopen(path, mode); }
+static FILE *
+camx_os_fopen(const char *path, const char *mode)
+{
+	char alt[512];
+	const char *eff = (mode != NULL && mode[0] == 'r')
+	    ? bionic_resolve_vendor_path(path, alt, sizeof(alt)) : path;
+	return fopen(eff, mode);
+}
 static size_t camx_os_fread(void *ptr, size_t buf_sz, size_t elem_sz, size_t n, FILE *fp)
 {
 	if (fp == NULL || ptr == NULL || elem_sz == 0) return 0;
@@ -1489,15 +1625,94 @@ static char *camx_os_strtok_r(char *str, const char *delim, char **saveptr)
 {
 	return strtok_r(str, delim, saveptr);
 }
-static size_t camx_os_get_file_size(const char *path)
+static size_t
+camx_os_get_file_size(const char *path)
 {
 	if (path == NULL) return 0;
+	char alt[512];
+	const char *eff = bionic_resolve_vendor_path(path, alt, sizeof(alt));
 	struct stat st;
-	if (stat(path, &st) != 0 || st.st_size < 0) return 0;
+	if (stat(eff, &st) != 0 || st.st_size < 0) return 0;
 	return (size_t)st.st_size;
 }
 static int   camx_os_fseek(FILE *fp, long off, int whence) { return fp ? fseek(fp, off, whence) : -1; }
 static long  camx_os_ftell(FILE *fp) { return fp ? ftell(fp) : -1L; }
+static int   camx_os_fflush(FILE *fp) { return fp ? fflush(fp) : 0; }
+static int   camx_os_fileno(FILE *fp) { return fp ? fileno(fp) : -1; }
+static void  camx_os_raise_abort(void) { abort(); }
+static void  camx_log_update_info(void *dbg_info, int flags) { (void)dbg_info; (void)flags; }
+static void  camx_update_assert_mask(uint32_t mask) { (void)mask; }
+
+static void
+camx_os_get_property_list(void (*cb)(const char *key, const char *val, void *cookie), void *cookie)
+{
+	if (cb == NULL) {
+		return;
+	}
+	for (size_t i = 0; i < sizeof(k_nx789j_props) / sizeof(k_nx789j_props[0]); i++) {
+		cb(k_nx789j_props[i].key, k_nx789j_props[i].val, cookie);
+	}
+}
+
+static size_t
+camx_os_get_files_from_path(const char *path, size_t max_name_len, char *out_files,
+    const char *p0, const char *p1, const char *p2, const char *p3, const char *p4)
+{
+	(void)path; (void)max_name_len; (void)p0; (void)p1; (void)p2; (void)p3; (void)p4;
+	if (out_files != NULL && max_name_len > 0u) {
+		out_files[0] = '\0';
+	}
+	return 0u;
+}
+
+/*
+ * M2a: Minimal no-op Gralloc / AIDL / HIDL / sphal stubs closing libcamximageformatutils.so.
+ * Pure format/UBWC math functions (GetPlaneSize, GetTotalSize, GetUBWCTileInfo,
+ * GetUBWCMetadataSize, InitializeFormatParams, IsUBWC, IsUHDResolution) never invoke Gralloc;
+ * these stubs exist solely so bionic_elf_load("libcamximageformatutils.so") resolves with 0 UNDEFs.
+ */
+static void  m2_aibinder_dec_strong(void *b) { (void)b; }
+static void *m2_asvc_get(const char *name) { (void)name; return NULL; }
+static void  m2_astatus_delete(void *s) { (void)s; }
+static bool  m2_astatus_is_ok(const void *s) { (void)s; return false; }
+static void  m2_aidl_from_binder(const void *sp)
+{
+	(void)sp;
+#if defined(__aarch64__)
+	/* AAPCS64 indirect return for std::shared_ptr<T> (16B) arrives in x8 */
+	__asm__ volatile("cbz x8, 1f\n stp xzr, xzr, [x8]\n 1:\n" ::: "memory");
+#endif
+}
+static int32_t m2_mapper_get_from_desc(void) { return -1; }
+static void  m2_hidl_str_ctor(void *self, const void *arg)
+{
+	(void)arg;
+	if (self != NULL) {
+		memset(self, 0, 16u);
+	}
+}
+static void  m2_hidl_str_dtor(void *self) { (void)self; }
+static void  m2_hidl_ret_dtor(void *self) { (void)self; }
+static void *m2_load_sphal_lib(const char *name, int flag) { (void)name; (void)flag; return NULL; }
+static void *m2_native_handle_create(int num_fds, int num_ints)
+{
+	if (num_fds < 0 || num_ints < 0 || num_fds > 16 || num_ints > 256) {
+		return NULL;
+	}
+	size_t bytes = sizeof(int) * (3u + (size_t)num_fds + (size_t)num_ints);
+	int *h = (int *)calloc(1u, bytes);
+	if (h != NULL) {
+		h[0] = (int)bytes;
+		h[1] = num_fds;
+		h[2] = num_ints;
+	}
+	return h;
+}
+static int m2_native_handle_delete(void *h)
+{
+	free(h);
+	return 0;
+}
 static int   camx_os_strnicmp(const char *a, const char *b, size_t n) { return strncasecmp(a, b, n); }
 static uint32_t camx_atomic_inc_u(volatile uint32_t *p) { return __atomic_add_fetch(p, 1u, __ATOMIC_SEQ_CST); }
 static uint32_t camx_atomic_dec_u(volatile uint32_t *p) { return __atomic_sub_fetch(p, 1u, __ATOMIC_SEQ_CST); }
@@ -1600,6 +1815,9 @@ static int camx_hashmap_put(void *vhm, void *key, void *val)
 
 static int camx_hashmap_get(const void *vhm, void *key, void *out_val)
 {
+	/* Binary-verified in libcamxcommonutils.so @0x31bbc & libcamxcoreutils.so @0xeaf40..0xeaf48:
+	 * NULL args return 4 (CamxResultEInvalidArg); absent key MUST return 6 (CamxResultENoSuch),
+	 * which Packet::AddCmdBufferReference checks via `cmp w0, #0x6` to recurse into child CmdBuffers! */
 	const camx_hashmap_t *hm = (const camx_hashmap_t *)vhm;
 	if (hm == NULL || key == NULL || out_val == NULL) return 4;
 	const void *kp = camx_hm_key_ptr(hm, &key);
@@ -1609,7 +1827,24 @@ static int camx_hashmap_get(const void *vhm, void *key, void *out_val)
 			return 0; /* CamxResultSuccess */
 		}
 	}
-	return 4; /* CamxResultENoSuch */
+	return 6; /* CamxResultENoSuch */
+}
+
+static int camx_hashmap_get_in_place(const void *vhm, void *key, void **pp_val)
+{
+	/* Binary-verified in libcamxcommonutils.so @0x31bbc:
+	 * NULL args return 4 (CamxResultEInvalidArg); absent key returns 6 (CamxResultENoSuch). */
+	const camx_hashmap_t *hm = (const camx_hashmap_t *)vhm;
+	if (pp_val != NULL) *pp_val = NULL;
+	if (hm == NULL || key == NULL || pp_val == NULL) return 4;
+	const void *kp = camx_hm_key_ptr(hm, &key);
+	for (size_t i = 0; i < hm->count; i++) {
+		if (memcmp(hm->entries[i].key_bytes, kp, hm->eff_key_size) == 0) {
+			*pp_val = hm->entries[i].val_bytes;
+			return 0; /* CamxResultSuccess */
+		}
+	}
+	return 6; /* CamxResultENoSuch */
 }
 
 static int camx_hashmap_remove(void *vhm, void *key)
@@ -1688,6 +1923,7 @@ void *bionic_shim_hashmap_create(const struct bionic_camx_hashmap_params *p)
 }
 int  bionic_shim_hashmap_put(void *vhm, void *key, void *val)        { return camx_hashmap_put(vhm, key, val); }
 int  bionic_shim_hashmap_get(const void *vhm, void *key, void *out)  { return camx_hashmap_get(vhm, key, out); }
+int  bionic_shim_hashmap_get_in_place(const void *vhm, void *key, void **pp_val) { return camx_hashmap_get_in_place(vhm, key, pp_val); }
 int  bionic_shim_hashmap_remove(void *vhm, void *key)                { return camx_hashmap_remove(vhm, key); }
 void bionic_shim_hashmap_clear(void *vhm)                            { camx_hashmap_clear(vhm); }
 void bionic_shim_hashmap_destroy(void *vhm)                          { camx_hashmap_destroy(vhm); }
@@ -1795,6 +2031,7 @@ bionic_shims_register(bionic_elf_ctx_t *ctx)
 	ADD_CORE("__android_log_print",       bionic_android_log_print);
 #endif
 	ADD_CORE("__gnu_strerror_r",          bionic_gnu_strerror_r);
+	ADD_CORE("__assert",                  bionic_assert);
 	ADD_CORE("__assert2",                 bionic_assert2);
 	ADD_CORE("android_set_abort_message", bionic_android_set_abort_message);
 	ADD_CORE("__system_property_get",     bionic_shim_system_property_get);
@@ -1832,13 +2069,13 @@ bionic_shims_register(bionic_elf_ctx_t *ctx)
 		"posix_memalign", "qsort", "realloc",
 		"__stack_chk_fail",
 		"memchr", "memcmp", "memcpy", "memmove", "memset",
-		"strchr", "strcmp", "strlcat", "strlcpy", "strlen", "strncmp", "strnlen",
+		"strchr", "strcmp", "strerror", "strlcat", "strlcpy", "strlen", "strncmp", "strnlen",
 		"strrchr", "strstr", "strtok_r",
 		"strtod", "strtof", "strtol", "strtold", "strtoll", "strtoul", "strtoull",
 		"strtod_l", "strtof_l", "strtold_l", "strtoll_l", "strtoull_l",
 		"strcoll_l", "strftime_l", "strxfrm_l",
 		"fclose", "feof", "fflush", "fgetc", "fgets", "fopen", "fputc", "fputs", "fread",
-		"fseek", "fseeko", "ftell", "ftello", "fwrite", "getc", "mkstemp",
+		"fseek", "fseeko", "ftell", "ftello", "fwrite", "getc", "getline", "mkstemp",
 		"putchar", "puts", "remove", "rename", "rewind", "sscanf", "ungetc", "vsscanf",
 		/* Wide / locale */
 		"btowc", "fputwc", "freelocale", "getwc", "localeconv", "mbrlen", "mbrtowc",
@@ -1849,7 +2086,7 @@ bionic_shims_register(bionic_elf_ctx_t *ctx)
 		"iswalpha_l", "iswblank_l", "iswcntrl_l", "iswdigit_l", "iswlower_l",
 		"iswprint_l", "iswpunct_l", "iswspace_l", "iswupper_l", "iswxdigit_l",
 		/* POSIX / time / syslog */
-		"chdir", "close", "closedir", "closelog", "fchmod", "fchmodat", "fdopendir",
+		"access", "chdir", "close", "closedir", "closelog", "fchmod", "fchmodat", "fdopendir",
 		"fstat", "ftruncate", "getcwd", "getpid", "gettimeofday", "ioctl", "link",
 		"localtime", "localtime_r", "lstat", "mkdir", "nanosleep", "opendir", "openlog",
 		"pathconf", "read", "readdir", "readlink", "realpath", "rmdir", "sched_yield",
@@ -1891,6 +2128,12 @@ bionic_shims_register(bionic_elf_ctx_t *ctx)
 	ADD_CORE("_ZN4CamX5Mutex4LockEv",                   camx_mutex_lock);
 	ADD_CORE("_ZN4CamX5Mutex6UnlockEv",                 camx_mutex_unlock);
 	ADD_CORE("_ZN4CamX5Mutex7TryLockEv",                camx_mutex_trylock);
+	ADD_CORE("_ZN4CamX5Mutex15GetNativeHandleEv",       camx_mutex_get_native_handle);
+	ADD_CORE("_ZN4CamX9Condition6CreateEPKc",           camx_cond_create);
+	ADD_CORE("_ZN4CamX9Condition7DestroyEv",            camx_cond_destroy);
+	ADD_CORE("_ZN4CamX9Condition6SignalEv",             camx_cond_signal);
+	ADD_CORE("_ZN4CamX9Condition4WaitEP15pthread_mutex_t", camx_cond_wait);
+	ADD_CORE("_ZN4CamX9Condition9TimedWaitEP15pthread_mutex_tj", camx_cond_timedwait);
 	ADD_CORE("_ZN4CamX7OsUtils5FOpenEPKcS2_",           camx_os_fopen);
 	ADD_CORE("_ZN4CamX7OsUtils5FReadEPvmmmP7__sFILE",   camx_os_fread);
 	ADD_CORE("_ZN4CamX7OsUtils6FWriteEPKvmmP7__sFILE",  camx_os_fwrite);
@@ -1911,6 +2154,14 @@ bionic_shims_register(bionic_elf_ctx_t *ctx)
 	ADD_CORE("_ZN4CamX7OsUtils11GetFileSizeEPKc",       camx_os_get_file_size);
 	ADD_CORE("_ZN4CamX7OsUtils5FSeekEP7__sFILEli",      camx_os_fseek);
 	ADD_CORE("_ZN4CamX7OsUtils5FTellEP7__sFILE",        camx_os_ftell);
+	ADD_CORE("_ZN4CamX7OsUtils6FFlushEP7__sFILE",       camx_os_fflush);
+	ADD_CORE("_ZN4CamX7OsUtils6FileNoEP7__sFILE",       camx_os_fileno);
+	ADD_CORE("_ZN4CamX7OsUtils11GetFileNameEPKc",       camx_log_get_filename);
+	ADD_CORE("_ZN4CamX7OsUtils15GetPropertyListEPFvPKcS2_PvES3_", camx_os_get_property_list);
+	ADD_CORE("_ZN4CamX7OsUtils16GetFilesFromPathEPKcmPcS2_S2_S2_S2_S2_", camx_os_get_files_from_path);
+	ADD_CORE("_ZN4CamX7OsUtils16RaiseSignalAbortEv",    camx_os_raise_abort);
+	ADD_CORE("_ZN4CamX3Log13UpdateLogInfoEP12DebugLogInfoi", camx_log_update_info);
+	ADD_CORE("_Z20CamxUpdateAssertMaskj",               camx_update_assert_mask);
 	ADD_CORE("_ZN4CamX7OsUtils8StrNICmpEPKcS2_m",       camx_os_strnicmp);
 	ADD_CORE("_ZN4CamX14CamxAtomicIncUEPVj",            camx_atomic_inc_u);
 	ADD_CORE("_ZN4CamX14CamxAtomicDecUEPVj",            camx_atomic_dec_u);
@@ -1918,6 +2169,7 @@ bionic_shims_register(bionic_elf_ctx_t *ctx)
 	ADD_CORE("_ZN4CamX7Hashmap6CreateEPKNS_13HashmapParamsE", camx_hashmap_create);
 	ADD_CORE("_ZN4CamX7Hashmap3PutEPvS1_",              camx_hashmap_put);
 	ADD_CORE("_ZNK4CamX7Hashmap3GetEPvS1_",             camx_hashmap_get);
+	ADD_CORE("_ZNK4CamX7Hashmap10GetInPlaceEPvPS1_",    camx_hashmap_get_in_place);
 	ADD_CORE("_ZN4CamX7Hashmap6RemoveEPv",              camx_hashmap_remove);
 	ADD_CORE("_ZN4CamX7Hashmap7ForeachEPFvPvEi",        camx_hashmap_foreach);
 	ADD_CORE("_ZN4CamX7Hashmap7DestroyEv",              camx_hashmap_destroy);
@@ -1942,6 +2194,37 @@ bionic_shims_register(bionic_elf_ctx_t *ctx)
 	ADD_FALLBACK("gzgets",   bionic_gzgets_fb);
 	ADD_FALLBACK("gzputs",   bionic_gzputs_fb);
 	ADD_FALLBACK("gzrewind", bionic_gzrewind_fb);
+
+	/* M2a: Minimal no-op Gralloc / AIDL / HIDL / sphal stubs closing real Stock libcamximageformatutils.so */
+	ADD_FALLBACK("AIBinder_decStrong",             m2_aibinder_dec_strong);
+	ADD_FALLBACK("AServiceManager_checkService",   m2_asvc_get);
+	ADD_FALLBACK("AServiceManager_waitForService", m2_asvc_get);
+	ADD_FALLBACK("AStatus_delete",                 m2_astatus_delete);
+	ADD_FALLBACK("AStatus_isOk",                   m2_astatus_is_ok);
+	ADD_FALLBACK("_ZN4aidl6vendor3qti8hardware7display6config14IDisplayConfig10fromBinderERKN3ndk10SpAIBinderE",
+	    m2_aidl_from_binder);
+	ADD_FALLBACK("_ZN4aidl7android8hardware8graphics9allocator10IAllocator10fromBinderERKN3ndk10SpAIBinderE",
+	    m2_aidl_from_binder);
+	ADD_FALLBACK("_ZN6mapper23GetFromBufferDescriptorEN4aidl7android8hardware8graphics9allocator20BufferDescriptorInfoE47vendor_qti_hardware_display_common_MetadataTypePvb",
+	    m2_mapper_get_from_desc);
+	ADD_FALLBACK("_ZN7android8hardware11hidl_stringC1EPKc", m2_hidl_str_ctor);
+	ADD_FALLBACK("_ZN7android8hardware11hidl_stringC1ERKNSt3__112basic_stringIcNS2_11char_traitsIcEENS2_9allocatorIcEEEE",
+	    m2_hidl_str_ctor);
+	ADD_FALLBACK("_ZN7android8hardware11hidl_stringD1Ev", m2_hidl_str_dtor);
+	ADD_FALLBACK("_ZN7android8hardware7details13return_statusD2Ev", m2_hidl_ret_dtor);
+	ADD_FALLBACK("android_load_sphal_library",     m2_load_sphal_lib);
+	ADD_FALLBACK("native_handle_create",           m2_native_handle_create);
+	ADD_FALLBACK("native_handle_delete",           m2_native_handle_delete);
+
+	/* M2a: OfflineDump & tinyxml2 fallbacks closing libcamxcoreutils.so 100% (0 UNDEF) */
+	ADD_FALLBACK("_ZN4CamX18OfflineDumpManager15GetDumpInstanceE15OfflineDumpType", camx_offline_dump_get_inst);
+	ADD_FALLBACK("_ZN4CamX11OfflineDump20GetOfflineDumpStatusEv", camx_offline_dump_status);
+	ADD_FALLBACK("_ZN4CamX11OfflineDump8DataDumpEPKcmPKhj",       camx_offline_dump_data);
+	ADD_FALLBACK("_ZN8tinyxml211XMLDocumentC1EbNS_10WhitespaceE", m2_tinyxml_doc_ctor);
+	ADD_FALLBACK("_ZN8tinyxml211XMLDocument8LoadFileEPKc",       m2_tinyxml_load_file);
+	ADD_FALLBACK("_ZNK8tinyxml27XMLNode17FirstChildElementEPKc",  m2_tinyxml_ret_null);
+	ADD_FALLBACK("_ZNK8tinyxml27XMLNode18NextSiblingElementEPKc", m2_tinyxml_ret_null);
+	ADD_FALLBACK("_ZNK8tinyxml210XMLElement7GetTextEv",           m2_tinyxml_get_text);
 
 	/* Tier-1 fallbacks for com.qti.stats.common.so (overridden automatically when real .so is loaded) */
 	ADD_FALLBACK("GetAlgoSettings", stub_get_algo_settings);

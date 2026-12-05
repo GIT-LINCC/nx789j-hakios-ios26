@@ -43,9 +43,13 @@ struct cam3ad_client {
 	int      swreg_shm_fd;
 	uint8_t *swreg_shm;
 	size_t   swreg_shm_len;
+	int      m4_shm_fd;
+	uint8_t *m4_shm;
+	size_t   m4_shm_len;
 	cam3ad_step_3a_req_t *req_3a_buf;
 	char     sock_path[128];      /* optional override; empty -> CAM3AD_SOCK_PATH */
 	char     swreg_shm_path[128]; /* optional override; empty -> CAM3AD_SWREG_SHM_PATH */
+	char     m4_shm_path[128];    /* optional override; empty -> CAM3AD_M4_SHM_PATH */
 	bool     session_ready;
 	bool     awb_ready;
 	bool     aec_ready;
@@ -58,6 +62,7 @@ struct cam3ad_client {
 	uint32_t ok_pd;
 	uint32_t ok_swreg;
 	uint32_t ok_eval_isp;
+	uint32_t ok_render_still;
 };
 
 /* Initialize a unity (1.0x = 1024 Q10) 4x17x13 FrontEndLSC table. */
@@ -197,5 +202,24 @@ bool cam3ad_client_swreg_burst(struct cam3ad_client *c, uint64_t frame_id,
  */
 bool cam3ad_client_eval_isp(struct cam3ad_client *c, const cam3ad_eval_isp_req_t *req,
     cam3ad_eval_isp_resp_t *resp_out);
+
+/* Override M4 still SHM path (NULL or "" keeps default CAM3AD_M4_SHM_PATH). */
+void cam3ad_client_set_m4_shm_path(struct cam3ad_client *c, const char *m4_shm_path);
+
+/*
+ * M4 Phase 2 real-shot Dynamic Stock Titan 980 OFE + IPE680 still render via CAM3AD_OP_RENDER_STILL.
+ * Copies raw10 into lazy 20 MiB CAM3AD_M4_SHM_PATH; on success *nv12_ptr_out points into c->m4_shm
+ * containing resp_out->out_bytes of NV12/NV21 (valid until next M4 call or still_shutdown/close).
+ */
+bool cam3ad_client_render_still_m4(struct cam3ad_client *c, const cam3ad_render_still_req_t *req,
+    const uint8_t *raw10, uint32_t raw_bytes, cam3ad_render_still_resp_t *resp_out,
+    const uint8_t **nv12_ptr_out);
+
+/*
+ * Synchronously shut down cam3ad's warm dual-ICP M4 still runtime (CAM3AD_OP_STILL_SHUTDOWN),
+ * freeing all kernel SMMU DMA buffers, closing /dev/redwood-spectra, and releasing m4_shm mapping.
+ * MUST be invoked before /dev/redwood-camera collapses titan_top_gdsc or before SPG3/SPG4 opens Spectra!
+ */
+bool cam3ad_client_still_shutdown(struct cam3ad_client *c, cam3ad_still_shutdown_resp_t *resp_out);
 
 #endif /* CAM3AD_CLIENT_H */

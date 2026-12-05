@@ -38,10 +38,43 @@ typedef struct bionic_elf_ctx bionic_elf_ctx_t;
 
 /* ---- Titan 980 / SM8750 Platform & SMMU IOVA Regions (matching nx789j_spectra.h) ---- */
 #define CAM3AD_CSL_TITAN980_HW_VER      0x00090800u
+/* Binary-verified @ libcamxhwnodecontext.so:0x5ad0..0x5c40 & 0x5e38 (HWNodeContext::GetNumberOfIPE):
+ * CSLQueryCameraPlatform populates a 0x704-byte CSLCameraPlatformInfo struct; GetNumberOfIPE(0x00980100)
+ * tests *(uint32_t *)(pPlatform + 0x2c) & 0x00000800u (bit 11 = IPE0 core present; leaving 0 forced numcores=0!). */
+#define CAM3AD_CSL_PLATFORM_HW_CAP_OFF      0x2cu
+#define CAM3AD_CSL_PLATFORM_HW_CAP_IPE0_BIT 0x00000800u
+#define CAM3AD_CSL_PLATFORM_MIN_BYTES       0x30u
 #define CAM3AD_CSL_IOVA_ALIGN           0x00010000u /* 64 KiB SMMU alignment */
+/* Default FW scratch_mem_size returned via CSLAcquireDevice pResource[0].pData (+0x00) for IPE680
+ * (verified @ libcamxhwlipedriver.so:0x173f84..0x173f98, 0x1742e0..0x17448c, 0x179a28):
+ * must be > 0 (for AllocateScratchBuffers CSLAlloc) and <= striping_size (checked @ 0x174488). */
+#define CAM3AD_CSL_IPE_DEFAULT_SCRATCH_BYTES    0x00010000u /* 64 KiB (mock virtual mode) */
+/* Real SM8750 Titan 980 IPE680 4096x3072 4-pass FW_SCRATCH upper bound verified on silicon
+ * against Stock libipebpsstriping.so IPEStripingLibraryCalculateScratchBufSize()
+ * (camxipehwengine.cpp:6124 UpdateScratchBufferData requires fw_scratch <= striping = 21,594,560 B;
+ * passing 0x01499000 = 21,598,208 B exceeded striping by 3,648 B and failed rc=-31!).
+ * Kernel SPECTRA_IOC_ALLOC_BUF automatically 4 KiB page-rounds 0x014981c0 up to 0x01499000 B
+ * (21,598,208 B), giving CAMERA_ICP.mbn the full 0x01499000 DMA window while satisfying striping.
+ * Used ONLY when real /dev/redwood-spectra icp0 CONFIG_IO succeeds (err=0) on a pre-v27 kernel
+ * whose nx789j_spectra_hw.c read ack->msg_data[0] (rc=0) instead of ack->msg_data[1]
+ * (ipe_config_ack->scratch_mem_size, verified @ Stock SM8750 camera.ko:0x12e414 & 0x12eac4). */
+#define CAM3AD_CSL_IPE_HW_SCRATCH_FALLBACK_BYTES 0x014981c0u
+
+/* SM8750 CSLBufferFlags -> KMD relocation & region classification
+ * (binary-verified @ libcamxcsl.so:0x6c2a0 TranslateCSLBufferFlagsToKMDFlags & SPG3 357/357 relocs):
+ *   - CSL bit 2 (0x0004) | bit 5 (0x0020) -> KMD CAM_MEM_FLAG_CMD_BUF_TYPE (0x0040)
+ *   - CSL bit 7 (0x0080)                  -> KMD CAM_MEM_FLAG_HW_SHARED_ACCESS (0x0800)
+ *   - CSL bit 14 (0x4000)                 -> KMD FW_SCRATCH (0x14000: ICP_SHARED region, still >> 8!)
+ *   Any buffer with (csl_flags & 0x00a4) != 0 patches raw 32-bit IOVA in ICP_SHARED;
+ *   all IO / SCRATCH_IO / FW_SCRATCH buffers patch (iova >> 8) (expanded-memory shift8). */
+#define CAM3AD_CSL_FLAG_CMD_OR_SHARED_MASK   (0x0004u | 0x0020u | 0x0080u)
+#define CAM3AD_CSL_FLAG_FW_SCRATCH_BIT       0x4000u
+#define CAM3AD_CSL_CFGIO_FLAG_WRAP_MEM_MAP   0x0001u /* mirrors SPECTRA_CFGIO_FLAG_WRAP_MEM_MAP */
+#define CAM3AD_CSL_SMMU_FAULT_MASK           0x400001feu
 
 #define CAM3AD_CSL_CORE_ICP0_IPE        0u
 #define CAM3AD_CSL_CORE_ICP1_OFE        1u
+#define CAM3AD_CSL_CORE_COUNT           2u
 
 #define CAM3AD_CSL_REGION_ICP0_SHARED   0u
 #define CAM3AD_CSL_REGION_ICP1_SHARED   1u
@@ -74,19 +107,33 @@ typedef struct bionic_elf_ctx bionic_elf_ctx_t;
 #define CAM3AD_CMD_BUF_TYPE_META        4u
 #define CAM3AD_CMD_BUF_TYPE_EXPL_GEN    5u
 
-#define CAM3AD_PKT_OPCODE_INIT_DEV      0x0u
-#define CAM3AD_PKT_OPCODE_CONFIG_DEV    0x1u
-#define CAM3AD_PKT_OPCODE_UPDATE_DEV    0x2u
-#define CAM3AD_PKT_OPCODE_OFE_CONFIG    0x100u
-#define CAM3AD_PKT_OPCODE_IPE_CONFIG    0x101u
+#define CAM3AD_PKT_OPCODE_INIT_DEV       0x0u
+#define CAM3AD_PKT_OPCODE_CONFIG_DEV     0x1u
+#define CAM3AD_PKT_OPCODE_UPDATE_DEV     0x2u
+#define CAM3AD_PKT_OPCODE_OFE_CONFIG     0x100u
+#define CAM3AD_PKT_OPCODE_IPE_CONFIG     0x101u
+/* Binary-verified Stock Qualcomm ICP UAPI opcodes (libcamxhwlipedriver.so @0x183be4, libcamxofehwl.so @0xe2920) */
+#define CAM3AD_PKT_OPCODE_ICP_IPE_UPDATE 0x10000000u /* CAM_ICP_OPCODE_IPE_UPDATE (FRAME_PROCESS) */
+#define CAM3AD_PKT_OPCODE_ICP_OFE_UPDATE 0x10000004u /* CAM_ICP_OPCODE_OFE_UPDATE (FRAME_PROCESS) */
+
+/* Binary-verified Titan 980 OfeFrameProcess HFI cmd0 layout
+ * (libcamxofehwl.so @ 0x75ed8..0x75f38, 0x759d0, 0x76150..0x76270):
+ *   total size = 0x3e4a8 B; +0x3426c = u32 requestId; +0x34280 = u32 reconfigFlags;
+ *   +0x34284..+0x3e46b = ReconfigIOData (preserved when reconfigFlags=0);
+ *   +0x3e46c..+0x3e49f = AddNestedCmdBufferInfo CDM/striping descriptors (NEVER zero!). */
+#define CAM3AD_OFE_FRAME_PROC_CMD0_BYTES        0x3e4a8u
+#define CAM3AD_OFE_FRAME_PROC_REQID_OFF         0x3426cu
+#define CAM3AD_OFE_FRAME_PROC_RECONFIG_OFF      0x34280u
 
 /* ---- Pool & Capture Limits ---- */
 #define CAM3AD_CSL_MAX_DEVICES          32u
-#define CAM3AD_CSL_MAX_BUFFERS          256u
+#define CAM3AD_CSL_MAX_BUFFERS          512u
 #define CAM3AD_CSL_MAX_CAPTURES         32u
 #define CAM3AD_CSL_MAX_PKT_CMDS         32u
 #define CAM3AD_CSL_MAX_PKT_IOS          32u
-#define CAM3AD_CSL_MAX_PKT_RELOCS       256u
+#define CAM3AD_CSL_MAX_PKT_RELOCS       1024u
+#define CAM3AD_CSL_MAX_PKT_CDM_STREAMS  256u
+#define CAM3AD_CSL_MAX_STREAM_DMI_LUTS  256u
 #define CAM3AD_CSL_MAX_PLANES           3u
 
 /* ---- Binary-Verified 48-byte CSLBufferInfo (libcamxcsl.so:0x6d1a0..0x6d1b0 & 0x5775c..0x5776c) ---- */
@@ -244,6 +291,45 @@ typedef struct {
 	uint32_t patched_iova;
 } cam3ad_csl_reloc_rec_t;
 
+/*
+ * DMI / DMI32 / DMI64 LUT payload referenced by a DMI opcode inside a captured CDM stream:
+ *   word[0] = (op << 24) | ((byte_len - 1) & 0xffff)
+ *   word[1] = patched SMMU data IOVA (resolved via cam_patch_desc or live IOVA lookup)
+ *   word[2] = (dmi_sel << 24) | (dmi_addr & 0x00ffffff)
+ */
+typedef struct {
+	uint32_t cmd_byte_off; /* Byte offset of the DMI command inside its CDM stream */
+	uint32_t dmi_sel;      /* (word[2] >> 24) & 0xff */
+	uint32_t dmi_addr;     /* word[2] & 0x00ffffff */
+	uint32_t data_iova;    /* word[1] patched SMMU IOVA */
+	uint32_t length;       /* (word[0] & 0xffff) + 1 bytes */
+	uint8_t *data_copy;    /* Owned deep copy of length bytes (freed on clear/destroy) */
+} cam3ad_csl_dmi_lut_t;
+
+/*
+ * Indirect Titan 980 CDM sub-stream referenced via cam_patch_desc from an ICP FW
+ * CDMProgramArray / StripingOutput descriptor:
+ *   dst[dst_offset + 0] = patched SMMU IOVA (src->iova + src_offset)
+ *   dst[dst_offset + 4] = ((byte_len - 1) << 12)  (62/62 verified on Stock OFE seq=69 & IPE seq=71!)
+ * Deduplicated per (src_buf_hdl, src_offset, length) so shared CDM streams are never double-counted.
+ */
+typedef struct {
+	int32_t               src_buf_hdl;
+	uint32_t              src_offset;
+	int32_t               dst_buf_hdl;
+	uint32_t              dst_offset;
+	uint32_t              iova;
+	uint32_t              length;
+	uint32_t              ref_count;
+	uint32_t              cdm_cmd_count;
+	uint32_t              cdm_dmi_count;
+	uint32_t              cdm_indirect_count;
+	uint32_t              cdm_reg_writes;
+	uint8_t              *data_copy; /* Owned deep copy of length bytes (freed on clear/destroy) */
+	uint32_t              num_dmi_luts;
+	cam3ad_csl_dmi_lut_t *dmi_luts;  /* Owned array of DMI LUT payloads referenced inside this stream */
+} cam3ad_csl_cdm_substream_t;
+
 typedef struct {
 	uint32_t core_id;            /* CAM3AD_CSL_CORE_ICP0_IPE or ICP1_OFE */
 	bool     is_config_io;       /* true -> SPECTRA_IOC_CONFIG_IO, false -> FRAME_PROCESS */
@@ -259,26 +345,70 @@ typedef struct {
 } cam3ad_csl_spectra_plan_t;
 
 typedef struct {
-	uint64_t                 seq;
-	int32_t                  hSession;
-	int32_t                  hDevice;
-	cam3ad_csl_dev_kind_t    dev_kind;
-	uint32_t                 op_code;
-	uint64_t                 request_id;
-	uint32_t                 flags;
-	uint32_t                 packet_size;
-	uint32_t                 kmd_cmd_buf_index;
-	uint32_t                 kmd_cmd_buf_offset;
-	uint32_t                 num_cmds;
-	uint32_t                 num_ios;
-	uint32_t                 num_relocs;
-	cam3ad_csl_cmd_rec_t    *cmds;
-	cam3ad_csl_io_rec_t     *ios;
-	cam3ad_csl_reloc_rec_t  *relocs;
-	cam3ad_csl_spectra_plan_t spectra;
+	uint64_t                    seq;
+	int32_t                     hSession;
+	int32_t                     hDevice;
+	cam3ad_csl_dev_kind_t       dev_kind;
+	uint32_t                    op_code;
+	uint64_t                    request_id;
+	uint32_t                    flags;
+	uint32_t                    packet_size;
+	uint32_t                    kmd_cmd_buf_index;
+	uint32_t                    kmd_cmd_buf_offset;
+	uint32_t                    num_cmds;
+	uint32_t                    num_ios;
+	uint32_t                    num_relocs;
+	uint32_t                    num_cdm_streams;
+	cam3ad_csl_cmd_rec_t       *cmds;
+	cam3ad_csl_io_rec_t        *ios;
+	cam3ad_csl_reloc_rec_t     *relocs;
+	cam3ad_csl_cdm_substream_t *cdm_streams;
+	cam3ad_csl_spectra_plan_t   spectra;
 } cam3ad_csl_shim_pkt_t;
 
 typedef int (*cam3ad_csl_submit_cb_t)(const cam3ad_csl_shim_pkt_t *pkt, void *user);
+
+/* ---- Real /dev/redwood-spectra Hardware DMA Backend & Telemetry (Opt-In for M4) ---- */
+typedef struct cam3ad_csl_hw_exec_stats {
+	uint32_t core_id;
+	uint32_t fw_handle;
+	uint32_t scratch_mem_size;
+	bool     scratch_fallback_used;
+	uint32_t cfg_rtt_us;
+	uint32_t cfg_err_type;
+	uint32_t cfg_smmu_fsr;
+	uint32_t frm_rtt_us;
+	uint32_t frm_err_type;
+	uint32_t frm_smmu_fsr;
+	uint32_t frm_pfault_info;
+	uint32_t frames_submitted;
+	uint32_t bufs_synced;
+	uint64_t bytes_synced;
+	uint32_t sync_us;
+	uint64_t submit_enter_us;
+	uint64_t submit_exit_us;
+	uint32_t ioctl_wall_us;
+} cam3ad_csl_hw_exec_stats_t;
+
+typedef struct cam3ad_csl_hw_backend {
+	void *user_ctx;
+	/* When true, applies exact SM8750 shift8 rule: (csl_flags & 0x00a4) ? raw32 : (addr >> 8). */
+	bool  expanded_memory_shift8;
+	int (*alloc_buf)(void *user_ctx, uint32_t region, uint32_t size, const char *name,
+	    uint32_t *out_buf_id, uint32_t *out_iova, uint32_t *out_mapped_size);
+	int (*free_buf)(void *user_ctx, uint32_t buf_id);
+	int (*buf_write)(void *user_ctx, uint32_t buf_id, uint32_t offset, const void *src, uint32_t len);
+	int (*buf_read)(void *user_ctx, uint32_t buf_id, uint32_t offset, void *dst, uint32_t len);
+	int (*acquire_hw)(void *user_ctx, uint32_t core_id, uint32_t dev_type,
+	    uint32_t config_iova, uint32_t config_size, uint32_t cfg_flags,
+	    uint32_t *out_fw_handle, uint32_t *out_scratch_mem_size,
+	    uint32_t *out_err_type, uint32_t *out_rtt_us, uint32_t *out_smmu_fsr);
+	int (*release_hw)(void *user_ctx, uint32_t core_id, uint32_t fw_handle);
+	int (*frame_process)(void *user_ctx, uint32_t core_id, uint32_t fw_handle,
+	    uint32_t indirect_iova, uint64_t request_id,
+	    uint32_t *out_err_type, uint32_t *out_rtt_us,
+	    uint32_t *out_smmu_fsr, uint32_t *out_pfault_info);
+} cam3ad_csl_hw_backend_t;
 
 typedef struct cam3ad_csl_shim_ctx cam3ad_csl_shim_ctx_t;
 
@@ -288,8 +418,52 @@ void                   cam3ad_csl_shim_destroy(cam3ad_csl_shim_ctx_t *ctx);
 void                   cam3ad_csl_shim_set_active(cam3ad_csl_shim_ctx_t *ctx);
 cam3ad_csl_shim_ctx_t *cam3ad_csl_shim_get_active(void);
 
+/* SM8750 CSLBufferFlags helpers (raw32 vs shift8 & ICP_SHARED vs IO region) */
+bool cam3ad_csl_shim_flags_is_raw32(uint32_t csl_flags);
+bool cam3ad_csl_shim_flags_is_shared_region(uint32_t csl_flags);
+
+/* Attach/detach real /dev/redwood-spectra DMA backend (NULL restores pure-mock virtual IOVA mode). */
+int  cam3ad_csl_shim_set_hw_backend(cam3ad_csl_shim_ctx_t *ctx,
+         const cam3ad_csl_hw_backend_t *backend_or_null);
+void cam3ad_csl_shim_set_default_core(cam3ad_csl_shim_ctx_t *ctx, uint32_t core_id);
+/* Optional override for IPE680 HW scratch fallback when pre-v27 kernel returns scratch_mem_size=0
+ * (0 => default CAM3AD_CSL_IPE_HW_SCRATCH_FALLBACK_BYTES = 0x014981c0). Never overrides FW > 0! */
+void cam3ad_csl_shim_set_ipe_scratch_fallback(cam3ad_csl_shim_ctx_t *ctx, uint32_t bytes);
+
+/* Explicit DMA shadow sync & HW-owned guard (prevents CPU shadow overwrite of HW-written pyramid/NV12). */
+int  cam3ad_csl_shim_mark_buf_hw_owned(cam3ad_csl_shim_ctx_t *ctx, int32_t hBuffer, bool hw_owned);
+int  cam3ad_csl_shim_sync_buf_to_hw(cam3ad_csl_shim_ctx_t *ctx, int32_t hBuffer,
+         uint32_t offset, uint32_t len);
+int  cam3ad_csl_shim_sync_buf_from_hw(cam3ad_csl_shim_ctx_t *ctx, int32_t hBuffer,
+         uint32_t offset, uint32_t len);
+/* Zero-shadow-touch direct DMA transfers (never faults demand-paged CPU shadow pages on HW-backed buffers). */
+int  cam3ad_csl_shim_write_buf_hw(cam3ad_csl_shim_ctx_t *ctx, int32_t hBuffer,
+         uint32_t offset, const void *src, uint32_t len);
+int  cam3ad_csl_shim_read_buf_hw(cam3ad_csl_shim_ctx_t *ctx, int32_t hBuffer,
+         uint32_t offset, void *dst, uint32_t len);
+uint32_t cam3ad_csl_shim_live_buf_count(cam3ad_csl_shim_ctx_t *ctx);
+uint32_t cam3ad_csl_shim_live_dev_count(cam3ad_csl_shim_ctx_t *ctx);
+bool cam3ad_csl_shim_get_hw_stats(cam3ad_csl_shim_ctx_t *ctx, uint32_t core_id,
+         cam3ad_csl_hw_exec_stats_t *out_stats);
+void cam3ad_csl_shim_reset_hw_stats(cam3ad_csl_shim_ctx_t *ctx);
+
+/* Warm OFE (icp1) deterministic CSL submission fast-reuse:
+ * Replays the previously validated Stock OFE HFI cmd0 + pinned CDM/DMI/striping SMMU buffers
+ * when all geometry, tuningMode, TDM, and 3A inputs are bit-identical, patching ONLY the two
+ * binary-verified per-frame header dwords (cmd0+0x3426c requestId, cmd0+0x34280 reconfigFlags=0),
+ * refreshing all non-hw_owned shadow buffers via hw.buf_write, and dispatching genuine
+ * SPECTRA_IOC_FRAME_PROCESS. Automatically invalidated on any referenced buffer/device release. */
+bool cam3ad_csl_shim_has_warm_replay(cam3ad_csl_shim_ctx_t *ctx, uint32_t core_id);
+void cam3ad_csl_shim_invalidate_warm_replay(cam3ad_csl_shim_ctx_t *ctx, uint32_t core_id);
+int  cam3ad_csl_shim_replay_ofe_warm(cam3ad_csl_shim_ctx_t *ctx, uint32_t core_id,
+         uint64_t request_id, bool clear_reconfig_flag);
+
 void cam3ad_csl_shim_set_submit_cb(cam3ad_csl_shim_ctx_t *ctx, cam3ad_csl_submit_cb_t cb, void *user);
 void cam3ad_csl_shim_clear_captures(cam3ad_csl_shim_ctx_t *ctx);
+/* Control whether CSLSubmit deep-copies cmd/CDM/DMI/IO audit payloads (default: true).
+ * Warm production sessions that never dump/audit captured CDM streams disable deep copies
+ * to eliminate ~200+ per-shot malloc/memcpy/CDM-scan calls while keeping IOVA relocs & DMA intact. */
+void cam3ad_csl_shim_set_capture_payloads(cam3ad_csl_shim_ctx_t *ctx, bool enabled);
 
 /* Bind an external /dev/redwood-spectra DMA buffer (real SMMU IOVA + CPU VA) into the CSL table. */
 int cam3ad_csl_shim_register_external_buf(cam3ad_csl_shim_ctx_t *ctx, const char *name,
