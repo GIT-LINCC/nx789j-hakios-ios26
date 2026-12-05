@@ -35,6 +35,8 @@
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include <sys/hakios_rpmh.h>
+#include <sys/kauth.h>
+#include <sys/proc.h>
 #include <sys/redwood_input.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
@@ -1165,6 +1167,19 @@ fan_thread(__unused void *param, __unused wait_result_t result)
 
 /* ---- Sysctls: hw.nx789j_fan_duty (RW 0..100) + hw.nx789j_fan_stats (RD) ------------------------- */
 
+/* Allow root and SpringBoard (native Control Center module, uid=501) to write fan duty/auto. */
+static bool
+fan_write_caller_allowed(void)
+{
+	char pname[32] = "";
+
+	if (suser(kauth_cred_get(), NULL) == 0) {
+		return true;
+	}
+	proc_selfname(pname, sizeof(pname));
+	return strcmp(pname, "SpringBoard") == 0;
+}
+
 static int
 sysctl_nx789j_fan_duty(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
     struct sysctl_req *req)
@@ -1174,6 +1189,9 @@ sysctl_nx789j_fan_duty(__unused struct sysctl_oid *oidp, __unused void *arg1, __
 
 	if (err != 0 || req->newptr == USER_ADDR_NULL) {
 		return err;
+	}
+	if (!fan_write_caller_allowed()) {
+		return EPERM;
 	}
 	if (val < 0 || val > 100) {
 		return EINVAL;
@@ -1189,8 +1207,8 @@ sysctl_nx789j_fan_duty(__unused struct sysctl_oid *oidp, __unused void *arg1, __
 	return 0;
 }
 
-SYSCTL_PROC(_hw, OID_AUTO, nx789j_fan_duty, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    0, 0, sysctl_nx789j_fan_duty, "I", "NX789J cooling fan PWM duty cycle (0=off .. 100)");
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_fan_duty, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_fan_duty, "I", "NX789J cooling fan PWM duty cycle (0=off .. 100, root/SpringBoard)");
 
 static int
 sysctl_nx789j_fan_auto(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
@@ -1201,6 +1219,9 @@ sysctl_nx789j_fan_auto(__unused struct sysctl_oid *oidp, __unused void *arg1, __
 
 	if (err != 0 || req->newptr == USER_ADDR_NULL) {
 		return err;
+	}
+	if (!fan_write_caller_allowed()) {
+		return EPERM;
 	}
 	if (val < 0 || val > 2) {
 		return EINVAL;
@@ -1221,8 +1242,8 @@ sysctl_nx789j_fan_auto(__unused struct sysctl_oid *oidp, __unused void *arg1, __
 	return 0;
 }
 
-SYSCTL_PROC(_hw, OID_AUTO, nx789j_fan_auto, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    0, 0, sysctl_nx789j_fan_auto, "I", "NX789J cooling fan thermal curve mode (0=off/manual, 1=quiet, 2=perf)");
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_fan_auto, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_fan_auto, "I", "NX789J cooling fan thermal curve mode (0=off/manual, 1=quiet, 2=perf, root/SpringBoard)");
 
 static int
 sysctl_nx789j_fan_invert(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
