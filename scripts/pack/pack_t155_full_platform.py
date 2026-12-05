@@ -55,6 +55,7 @@ EXPECTED_TURNIP_GPU8_SHA = "d88b5bfb79ab61fd51e87ecb996c27ef49ae5dd649457877a673
 EXPECTED_METAL_GPU8_SHA = "d1712e5bcb5cb88f9a734ed29f2c982276a33c4813a044ebc7d8d29d42083a89"
 EXPECTED_TURNIP_GPU9_SHA = "9c2a8aa9476a008d45a2b4aae0452c93bf363e1770fbe0e5fc97d13ba5f4035c"
 EXPECTED_METAL_GPU9_SHA = "50cd7b062dc04c9cae18789b96c8a883c1ddf2865c84fb1bd96d427da176490c"
+EXPECTED_METAL_GPU10_SHA = "c4263015dafb796db400aa7d45a4ceba90d027de7f363931f855b5de2d54df96"
 EXPECTED_NFCD_BRIDGE_V17_SHA = "417534fe04060a3ab6d406c657dbde96ff70c7cb63eddb048a5a7a31e95e093c"
 EXPECTED_NFCD_BRIDGE_V18_SHA = "5511e2363784843882ff855814b35d29fc66f7f982b39ed98c56354cc9172da7"
 EXPECTED_AUDIOMXD_DYLIB_SHA = "2d87f458174a13c8dd68d861325ba9a48590e1f5a594ea1a268f925fe396732d"
@@ -1267,15 +1268,14 @@ def main(argv: list[str] | None = None) -> int:
     manifest = {
         "trial": out_dir.name,
         "purpose": (
-            "Ultimate Full-Platform NX789J iOS 26.6.2 image (v19-all): "
-            "RedwoodMetal_gpu9 (b2e46d3: Plan B zero-cost lenient BGRA8UnormSRGB color attachment usage) + "
-            "audiomxd P0 anonymous XPC stub (0b210a5: 635k->0 endpointmanager.xpc + InactiveHard 75->160M) + "
-            "ST21NFC v18 (6c01895: kernel rwnfc_close RF/VEN auto-cleanup + zero-signal O_NONBLOCK --timeout) + "
-            "Sysopt Wave-1..6 (5195cae: pri=85 Perf packing, 2-core Prime DVFS anti-undershoot 1689/2246 MHz, "
-            "active-render PSCI WFI keepalive, 384B redwood_tl, TTAS QcomUsbBuffer) + "
-            "GPU Phase G10 (a610080: blocking-slice WAIT_ANY Turnip gpu9 + microsecond WaitFence + "
-            "pmap-splash-normal-nc-g10.patch Normal-NC & 0-DC-ZVA) + "
-            "Baseband VoNR/VoLTE + Audio Plan B/C + Wi-Fi v16 (ath12k.o 824KB) + Battery + Camera M0 (384/512M)."
+            "Ultimate Full-Platform NX789J iOS 26.6.2 image (v20): "
+            "Sysopt Wave-7 (3-slot 0xfc800000 zero-copy + pri-85 async latchReaper, profile=1 default 3.07/3.53 GHz + "
+            "dadagpu_mhz=967, 45s active-touch Wi-Fi coalesce, deviceaccessd 32/24M Jetsam, chronod HomeWidgetLockScreen guard, "
+            "active-touch companion histogram) + "
+            "GPU G11 (17d9b2c: RedwoodMetal_gpu10 F1a zero-copy [[color(0)]] fetch + 9150343e, RedwoodGPU.cpp G1 async pre-zeroing "
+            "<=128 MiB pool + G2 GPU_KEPT_SECONDS=120) + "
+            "Turnip gpu9 (blocking-slice WAIT_ANY) + audiomxd P0 anonymous XPC stub + ST21NFC v18 + "
+            "Baseband VoNR/VoLTE Fix-A/B + Audio Plan B/C + Wi-Fi v16 + Battery + Camera M0 (384/512M)."
         ),
         "ab_added_boot_args": list(args.add_boot_arg),
         "ab_dropped_boot_args": list(args.drop_boot_arg),

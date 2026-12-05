@@ -242,15 +242,19 @@ static void test_p0_4_and_p1_1_fb_pipe_and_active_touch(void) {{
     assert(fb_frame_is_active_touch(6200000000ULL, 5000000000ULL, win) == true);
     assert(fb_frame_is_active_touch(6200000001ULL, 5000000000ULL, win) == false);
 
-    /* Pipe decision matrix */
+    /* Pipe decision matrix (auto=2 ties async latchReaper cleanly to 3-slot mode for single-arg v20-zc2 A/B) */
     struct fb_zc_pipe_plan p;
-    p = fb_zc_pipe_decide(1u, true, false); /* Frame 0: still wakes reaper to clear boot_fb_free */
+    p = fb_zc_pipe_decide(2u, 3u, true, false); /* v20-all Frame 0: wakes reaper to clear boot_fb_free */
     assert(p.use_pipe && p.drain_prior && p.wake_reaper && !p.sync_wait_prev);
-    p = fb_zc_pipe_decide(1u, true, true);  /* Frame N: async pipelined */
+    p = fb_zc_pipe_decide(2u, 3u, true, true);  /* v20-all Frame N: 3-slot async pipelined */
     assert(p.use_pipe && p.drain_prior && p.wake_reaper && !p.sync_wait_prev);
-    p = fb_zc_pipe_decide(0u, true, true);  /* A/B fallback dadascan_zc_pipe=0 */
+    p = fb_zc_pipe_decide(2u, 2u, true, true);  /* v20-zc2 (dadascan_zc_slots=2): exact 2-slot sync control */
     assert(!p.use_pipe && !p.drain_prior && !p.wake_reaper && p.sync_wait_prev);
-    p = fb_zc_pipe_decide(1u, false, true); /* Safe fallback if reaper thread unavailable */
+    p = fb_zc_pipe_decide(0u, 3u, true, true);  /* Explicit dadascan_zc_pipe=0 fallback */
+    assert(!p.use_pipe && !p.drain_prior && !p.wake_reaper && p.sync_wait_prev);
+    p = fb_zc_pipe_decide(1u, 2u, true, true);  /* Explicit dadascan_zc_pipe=1 override */
+    assert(p.use_pipe && p.drain_prior && p.wake_reaper && !p.sync_wait_prev);
+    p = fb_zc_pipe_decide(2u, 3u, false, true); /* Safe fallback if reaper thread unavailable */
     assert(!p.use_pipe && !p.drain_prior && !p.wake_reaper && p.sync_wait_prev);
 
     /* 2,000-frame 3-slot pipelined ZC + latchReaper surface refcount & anti-tear simulation */

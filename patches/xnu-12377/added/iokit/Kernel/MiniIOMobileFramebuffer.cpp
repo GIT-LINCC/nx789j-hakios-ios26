@@ -51,6 +51,7 @@ bool hakios_dada_scanout_pending(void);
 bool hakios_dada_scanout_show(uint32_t stride, uint32_t w, uint32_t h);
 bool hakios_dada_scanout_present_slot(int slot, uint32_t stride, uint32_t w, uint32_t h);
 bool hakios_dada_scanout_wait_latch(uint32_t limit_us);
+uint32_t hakios_dada_scanout_zc_slot_count(void);
 void hakios_dada_scanout_panel(void);
 void hakios_dada_scanout_end(uint8_t * fb, uint32_t row_bytes);
 bool hakios_dada_scanout_active(const volatile uint8_t ** pixels, uint32_t * width, uint32_t * height, uint32_t * stride);
@@ -202,11 +203,12 @@ static TUNABLE(uint32_t, gThreads, "fb_threads", 4);
 static TUNABLE(uint32_t, gClearOnPresent, "fb_clear_on_present", 0);
 static TUNABLE(uint32_t, gScanOverlapInv, "fb_scan_overlap_inv", 1);
 /*
- * Boot-arg dadascan_zc_pipe=1 (default): offload zero-copy DPU wait_latch + previous-surface release
- * to a dedicated pri-85 latchReaper thread so presenter() returns in ~26 us (3-slot pipelined flip).
- * Set dadascan_zc_pipe=0 for A/B comparison against legacy synchronous wait_latch.
+ * Boot-arg dadascan_zc_pipe=2 (default auto): offload zero-copy DPU wait_latch + previous-surface
+ * release to dedicated pri-85 latchReaper thread whenever >=3 splash slots are active (v20-all),
+ * and fall back to legacy synchronous wait_latch when dadascan_zc_slots=2 (v20-zc2 A/B control).
+ * Explicit dadascan_zc_pipe=0 forces synchronous wait_latch; =1 forces async latchReaper.
  */
-static TUNABLE(uint32_t, gScanZcPipe, "dadascan_zc_pipe", 1);
+static TUNABLE(uint32_t, gScanZcPipe, "dadascan_zc_pipe", 2);
 #define SWAP_QUEUE              2                       /* frames that may wait for the panel at most (fb_queue) */
 static TUNABLE(uint32_t, gQueue, "fb_queue", 2);
 static inline unsigned
@@ -1165,11 +1167,12 @@ struct fb_zc_pipe_plan {
 };
 
 static inline struct fb_zc_pipe_plan
-fb_zc_pipe_decide(uint32_t pipe_cfg, bool reaper_started, bool has_prev)
+fb_zc_pipe_decide(uint32_t pipe_cfg, uint32_t zc_slots, bool reaper_started, bool has_prev)
 {
 	struct fb_zc_pipe_plan p;
+	bool pipe_wanted = (pipe_cfg == 1u) || (pipe_cfg >= 2u && zc_slots >= 3u);
 
-	p.use_pipe = (pipe_cfg != 0u && reaper_started);
+	p.use_pipe = (pipe_wanted && reaper_started);
 	p.drain_prior = p.use_pipe;
 	p.wake_reaper = p.use_pipe;
 	p.sync_wait_prev = (!p.use_pipe && has_prev);
@@ -1486,8 +1489,8 @@ IOMobileFramebuffer::scanout(MiniIOSurface * s, const int32_t * src, const int32
 	}
 	/* Opt-in SM8750 DPU zero-copy path (dadascan_zc=1): GPU drew directly into splash_region slot. */
 	if (s->splashSlot >= 0) {
-		struct fb_zc_pipe_plan plan = fb_zc_pipe_decide(gScanZcPipe, fRetireStarted,
-		    fScanLiveSurface != NULL && fScanLiveSurface != s);
+		struct fb_zc_pipe_plan plan = fb_zc_pipe_decide(gScanZcPipe, hakios_dada_scanout_zc_slot_count(),
+		    fRetireStarted, fScanLiveSurface != NULL && fScanLiveSurface != s);
 
 		if (plan.drain_prior) {
 			drainScanRetire();

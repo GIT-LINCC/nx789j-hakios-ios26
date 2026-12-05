@@ -1520,6 +1520,13 @@ hakios_dada_scanout_release_slot(int slot)
 	__atomic_fetch_and(&sc.zc_claimed, ~(1u << (uint32_t)slot), __ATOMIC_RELEASE);
 }
 
+uint32_t hakios_dada_scanout_zc_slot_count(void);
+uint32_t
+hakios_dada_scanout_zc_slot_count(void)
+{
+	return sc.ready ? sc.zc_slots : 0u;
+}
+
 bool hakios_dada_scanout_wait_latch(uint32_t limit_us);
 bool
 hakios_dada_scanout_wait_latch(uint32_t limit_us)

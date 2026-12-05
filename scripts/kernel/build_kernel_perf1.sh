@@ -954,8 +954,16 @@ groups = {
         "_hakios_dada_scanout_claim_slot",
         "_hakios_dada_scanout_present_slot",
         "_hakios_dada_scanout_wait_latch",
+        "_hakios_dada_scanout_zc_slot_count",
         "__ZN19IOMobileFramebuffer11latchReaperEv",
         "__ZN19IOMobileFramebuffer15drainScanRetireEv",
+    ],
+    "gpu_g11_zpool": [
+        "__ZL24redwood_gpu_zpool_workerPvi",
+        "__ZL32sysctl__hw_redwood_gpu_zpool_hit",
+        "__ZL33sysctl__hw_redwood_gpu_zpool_miss",
+        "__ZL35sysctl__hw_redwood_gpu_zpool_zeroed",
+        "__ZL34sysctl__hw_redwood_gpu_zpool_stats",
     ],
     "core_baseline": [
         "_redwood_ufs_init",
@@ -1000,6 +1008,7 @@ if [ "$SKIP_TESTS" -eq 0 ]; then
     scripts/kernel/test_sysopt_wave7_host.py \
     scripts/kernel/test_p1_t124_host.py \
     scripts/kernel/test_gpu_g9_host.py \
+    scripts/kernel/test_gpu_g11_host.py \
     scripts/kernel/test_gpu_opt_g1_host.py \
     scripts/kernel/test_gpu_boost_t130_host.py \
     scripts/kernel/test_fb_m2_t132v5_host.py \
