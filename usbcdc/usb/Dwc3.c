@@ -262,7 +262,11 @@ static int configure_ep(struct dwc3 *d, unsigned ep, unsigned type,
                         unsigned packet, int modify)
 {
     uint32_t p0 = DWC3_DEPCFG_EP_TYPE(type) | DWC3_DEPCFG_MAX_PACKET_SIZE(packet);
-    uint32_t p1 = DWC3_DEPCFG_XFER_COMPLETE_EN | DWC3_DEPCFG_XFER_NOT_READY_EN |
+    /* Only EP0/EP1 control transfers consume XFERNOTREADY (handle_event ep < 2).
+     * Leaving XFER_NOT_READY_EN on idle Bulk/Interrupt IN endpoints (EP3/5/7/9)
+     * floods INTID 165 with ignored XFERNOTREADY events whenever host polls IN. */
+    uint32_t p1 = DWC3_DEPCFG_XFER_COMPLETE_EN |
+                  (ep < 2u ? DWC3_DEPCFG_XFER_NOT_READY_EN : 0u) |
                   DWC3_DEPCFG_EP_NUMBER(ep);
     if (ep & 1u) p0 |= DWC3_DEPCFG_FIFO_NUMBER(ep >> 1);
     if (type == DWC3_DEPCMD_TYPE_INTR) p1 |= DWC3_DEPCFG_BINTERVAL_M1(9);

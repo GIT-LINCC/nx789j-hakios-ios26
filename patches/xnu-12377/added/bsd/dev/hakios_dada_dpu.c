@@ -939,6 +939,12 @@ hakios_dada_panel_power(bool on)
 	if (!sc.ready || !panel_ours || panel_power_on == 0) {
 		return false;
 	}
+	if (on && panel_off) {
+		__attribute__((weak)) extern void hakios_nx789j_touch_panel_pre_wake(void);
+		if (hakios_nx789j_touch_panel_pre_wake != NULL) {
+			hakios_nx789j_touch_panel_pre_wake();
+		}
+	}
 	lck_mtx_lock(&panel_lock);
 	if (hakios_dada_panel_is_shutting_down()) {
 		lck_mtx_unlock(&panel_lock);

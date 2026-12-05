@@ -926,6 +926,11 @@ static uint32_t ufs_corner_lvl;
 static uint64_t ufs_bw_last, ufs_bw_ons, ufs_bw_offs;
 static thread_call_t ufs_idle_call;
 
+extern void ufshc_v24_on_resident(vm_offset_t gcc_page, uint32_t boot_lvl) __attribute__((weak));
+extern void ufshc_v24_on_busy(void) __attribute__((weak));
+extern void ufshc_v24_on_idle_locked(void) __attribute__((weak));
+extern void ufshc_v24_on_quiesce(void) __attribute__((weak));
+
 static uint32_t
 ufs_rcg_hz(vm_offset_t page, uint32_t rcg)
 {
@@ -989,6 +994,9 @@ ufshc_power_idle_cb(__unused thread_call_param_t p0, __unused thread_call_param_
 				hc_say("ufs: native: bandwidth given back after %u ms idle: %s\n",
 				    UFS_GATING_DELAY_MS, ok ? "ok" : "a request failed");
 			}
+			if (ufshc_v24_on_idle_locked != NULL) {
+				ufshc_v24_on_idle_locked();
+			}
 		} else if (ufs_idle_call != NULL) {
 			uint64_t deadline = 0;
 			clock_interval_to_deadline(UFS_GATING_DELAY_MS, NSEC_PER_MSEC, &deadline);
@@ -1036,6 +1044,9 @@ ufshc_power_resident(void)
 	ufs_power_enabled = true;
 	hc_say("ufs: native: own votes: cx.lvl=%d mx.lvl=%d at level %u (axi %d, unipro %d, ice %d MHz)\n",
 	    ufs_cx_ok ? 1 : 0, ufs_mx_ok ? 1 : 0, level, ufs_axi_mhz, ufs_unipro_mhz, ufs_ice_mhz);
+	if (ufshc_v24_on_resident != NULL) {
+		ufshc_v24_on_resident(page, level);
+	}
 }
 
 static uint64_t
@@ -1043,6 +1054,10 @@ ufshc_power_busy(void)
 {
 	uint64_t now;
 
+	if (ufs_power_enabled && !hc_dead && !hc_closed && !ufs_power_quiesced &&
+	    ufshc_v24_on_busy != NULL) {
+		ufshc_v24_on_busy();
+	}
 	if (ufs_power_enabled && !hc_dead && !hc_closed && !ufs_power_quiesced && !os_atomic_load(&ufs_bw_on, acquire)) {
 		lck_mtx_lock(&ufs_power_lock);
 		if (!ufs_bw_on && !hc_dead && !hc_closed && !ufs_power_quiesced) {
@@ -1106,13 +1121,17 @@ ufshc_power_quiesce(void)
 	if (ufs_idle_call != NULL) {
 		(void)thread_call_cancel(ufs_idle_call);
 	}
+	if (ufshc_v24_on_quiesce != NULL) {
+		ufshc_v24_on_quiesce();
+	}
 }
 
 static int
 sysctl_nx789j_ufs_power(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
     struct sysctl_req *req)
 {
-	char buf[256];
+	extern int ufshc_v24_sysctl_append(char *buf, size_t cap);
+	char buf[384];
 	int len = snprintf(buf, sizeof(buf),
 	    "enabled=%u axi_mhz=%d unipro_mhz=%d ice_mhz=%d corner=%u cx=%u mx=%u bw_on=%u bw_ons=%llu bw_offs=%llu",
 	    ufs_power_enabled ? 1u : 0u, ufs_axi_mhz, ufs_unipro_mhz, ufs_ice_mhz, ufs_corner_lvl,
@@ -1120,6 +1139,12 @@ sysctl_nx789j_ufs_power(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	    (unsigned long long)ufs_bw_ons, (unsigned long long)ufs_bw_offs);
 	if (len < 0) {
 		return EINVAL;
+	}
+	if ((size_t)len < sizeof(buf) - 1u) {
+		int extra = ufshc_v24_sysctl_append(buf + len, sizeof(buf) - (size_t)len);
+		if (extra > 0) {
+			len += extra;
+		}
 	}
 	if ((size_t)len >= sizeof(buf)) {
 		len = (int)sizeof(buf) - 1;
@@ -1129,6 +1154,418 @@ sysctl_nx789j_ufs_power(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 
 SYSCTL_PROC(_hw, OID_AUTO, nx789j_ufs_power, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     0, 0, sysctl_nx789j_ufs_power, "A", "NX789J UFS native clock corner & RPMh dynamic bandwidth telemetry");
+
+/* ---- Pure v24 UFS dynamic RCG/VF & Auto-Hibern8 helpers (host-testable, FP_ARITH=0) ---- */
+#define UFSHC_CAP_AH8                   (1u << 23)      /* JESD223 CAP.AUTOH8 */
+#define UFSHC_UFS_AH8_CFG               0xfcu           /* QCOM UFS_AH8_CFG (ufs-qcom.h) */
+#define UFS_HW_CLK_CTRL_EN              ((1u << 2) | (1u << 3) | (1u << 4) | (1u << 5)) /* 0x3C */
+#define UFS_AHIT_BRIGHT                 ((3u << 10) | 15u) /* TS=3 (1 ms) * 15 = 15 ms (0x0C0F) */
+#define UFS_AHIT_DARK                   ((3u << 10) | 5u)  /* TS=3 (1 ms) * 5  = 5 ms  (0x0C05) */
+#define UFS_RCG_CFG_MASK                0x71fu          /* SRC_SEL[10:8] | HID_DIV[4:0] */
+#define UFS_RCG_CFG_100MHZ              ((6u << 8) | 5u)/* gpll0_out_even / 3 = 100 MHz */
+#define UFS_RCG_CMD_UPDATE              1u
+#define UFS_CBCR_AXI                    0x77018u
+#define UFS_CBCR_UNIPRO                 0x7706cu
+#define UFS_CBCR_ICE                    0x7707cu
+#define UFS_CBCR_HW_CTL                 (1u << 1)
+
+static inline uint32_t
+ufs_v24_rcg_low_cfg(uint32_t saved_cfg)
+{
+	return (saved_cfg & ~UFS_RCG_CFG_MASK) | UFS_RCG_CFG_100MHZ;
+}
+
+static inline uint32_t
+ufs_v24_target_ahit(bool ah8_supported, bool ah8_enabled, bool panel_dark, uint32_t boot_ahit)
+{
+	if (!ah8_supported || !ah8_enabled) {
+		return boot_ahit;
+	}
+	return panel_dark ? UFS_AHIT_DARK : UFS_AHIT_BRIGHT;
+}
+
+static inline bool
+ufs_v24_should_upscale_on_busy(bool scaled_down, bool panel_dark, bool force_full)
+{
+	return scaled_down && (force_full || !panel_dark);
+}
+
+static inline bool
+ufs_v24_can_downscale(bool scale_ready, bool scaled_down, uint32_t hc_inf, uint32_t io_inf,
+    uint32_t utrldbr, uint32_t utmrldbr)
+{
+	return scale_ready && !scaled_down && hc_inf == 0u && io_inf == 0u &&
+	    utrldbr == 0u && utmrldbr == 0u;
+}
+
+static inline bool
+ufs_v24_can_program_ah8(bool ah8_ready, uint32_t hc_inf, uint32_t io_inf,
+    uint32_t utrldbr, uint32_t utmrldbr)
+{
+	return ah8_ready && hc_inf == 0u && io_inf == 0u &&
+	    utrldbr == 0u && utmrldbr == 0u;
+}
+/* ---- End pure v24 UFS dynamic RCG/VF & Auto-Hibern8 helpers ---- */
+
+extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
+
+static const uint32_t ufs_v24_rcg_offs[3] = { UFS_RCG_AXI, UFS_RCG_UNIPRO, UFS_RCG_ICE };
+
+static vm_offset_t ufs_v24_gcc_page;
+static vm_offset_t ufs_v24_hc;
+static uint32_t ufs_v24_boot_lvl;
+static uint32_t ufs_v24_saved_cfg[3];
+static int32_t ufs_v24_boot_mhz[3] = { -1, -1, -1 };
+static bool ufs_v24_rcg_scalable[3];
+static uint32_t ufs_v24_hwcg_mask;
+static bool ufs_v24_scale_en;
+static bool ufs_v24_scale_ready;
+static uint32_t ufs_v24_scaled_down;
+static uint64_t ufs_v24_scale_dn, ufs_v24_scale_up;
+static uint32_t ufs_v24_scale_err;
+
+static bool ufs_v24_ah8_en;
+static bool ufs_v24_cap_ah8;
+static bool ufs_v24_ah8_ready;
+static volatile bool ufs_v24_ah8_active;
+static uint32_t ufs_v24_boot_ahit, ufs_v24_boot_ah8_cfg;
+static uint32_t ufs_v24_cur_ahit;
+
+static inline uint32_t
+ufs_v24_hc_rd(uint32_t reg)
+{
+	return *(volatile uint32_t *)(ufs_v24_hc + reg);
+}
+
+static inline void
+ufs_v24_hc_wr(uint32_t reg, uint32_t val)
+{
+	__asm__ volatile ("dsb sy" ::: "memory");
+	*(volatile uint32_t *)(ufs_v24_hc + reg) = val;
+	__asm__ volatile ("dsb sy" ::: "memory");
+}
+
+static inline vm_offset_t
+ufs_v24_rcg_va(uint32_t rcg)
+{
+	return ufs_v24_gcc_page + (vm_offset_t)(UFS_GCC_PHYS + rcg - UFS_GCC_PAGE_PHYS);
+}
+
+static bool
+ufs_v24_rcg_wait_root_on(uint32_t rcg)
+{
+	vm_offset_t at = ufs_v24_rcg_va(rcg);
+	uint64_t t0 = mach_absolute_time();
+
+	while ((*(volatile uint32_t *)at & RCG_CMD_ROOT_OFF) != 0u) {
+		if (hc_us_since(t0) >= 200ULL) {
+			return false;
+		}
+		__builtin_arm_yield();
+	}
+	return true;
+}
+
+static bool
+ufs_v24_rcg_write_cfg(uint32_t rcg, uint32_t new_cfg)
+{
+	vm_offset_t at = ufs_v24_rcg_va(rcg);
+	uint32_t cmd = *(volatile uint32_t *)at;
+	uint64_t t0;
+
+	if ((cmd & RCG_CMD_ROOT_OFF) != 0u) {
+		return false;
+	}
+	*(volatile uint32_t *)(at + RCG_CFG_OFFSET) = new_cfg;
+	__asm__ volatile ("dsb sy" ::: "memory");
+	*(volatile uint32_t *)at = cmd | UFS_RCG_CMD_UPDATE;
+	__asm__ volatile ("dsb sy" ::: "memory");
+	for (t0 = mach_absolute_time(); (*(volatile uint32_t *)at & UFS_RCG_CMD_UPDATE) != 0u;) {
+		if (hc_us_since(t0) >= 500ULL) {
+			return false;
+		}
+		__builtin_arm_yield();
+	}
+	return true;
+}
+
+static bool
+ufs_v24_any_root_off(void)
+{
+	for (unsigned i = 0; i < 3u; i++) {
+		if (ufs_v24_rcg_scalable[i] &&
+		    (*(volatile uint32_t *)ufs_v24_rcg_va(ufs_v24_rcg_offs[i]) & RCG_CMD_ROOT_OFF) != 0u) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void
+ufs_v24_apply_upscale_locked(bool force_full)
+{
+	bool panel_dark = (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off());
+	bool ungated_ah8 = false;
+	bool ok = true;
+
+	if (!ufs_v24_should_upscale_on_busy(os_atomic_load(&ufs_v24_scaled_down, acquire) != 0u,
+	    panel_dark, force_full)) {
+		return;
+	}
+	/* STRICT VF ORDER (STEP 1): raise CX & MX voltage to boot NOM BEFORE raising RCG clocks! */
+	ufs_cx_ok = hakios_rpmh_arc_request(HAKIOS_RPMH_CLIENT_UFS, "cx.lvl", ufs_v24_boot_lvl);
+	ufs_mx_ok = hakios_rpmh_arc_request(HAKIOS_RPMH_CLIENT_UFS, "mx.lvl", ufs_v24_boot_lvl);
+	if (!ufs_cx_ok || !ufs_mx_ok) {
+		ufs_v24_scale_err++;
+		return;
+	}
+	ufs_corner_lvl = ufs_v24_boot_lvl;
+
+	/* If Auto-Hibern8 HWCG gated UFS RCGs (ROOT_OFF=1), temporarily clear UFS_HW_CLK_CTRL_EN
+	 * so GCC forces the root clock ON before issuing CMD_UPDATE. */
+	if (ufs_v24_any_root_off() && ufs_v24_hc != 0 && ufs_v24_ah8_active &&
+	    ufs_v24_hc_rd(UFSHC_UTRLDBR) == 0u && ufs_v24_hc_rd(UFSHC_UTMRLDBR) == 0u) {
+		ufs_v24_hc_wr(UFSHC_UFS_AH8_CFG, ufs_v24_hc_rd(UFSHC_UFS_AH8_CFG) & ~UFS_HW_CLK_CTRL_EN);
+		ungated_ah8 = true;
+		for (unsigned i = 0; i < 3u; i++) {
+			if (ufs_v24_rcg_scalable[i]) {
+				(void)ufs_v24_rcg_wait_root_on(ufs_v24_rcg_offs[i]);
+			}
+		}
+	}
+
+	/* STRICT VF ORDER (STEP 2): restore saved 403 MHz RCGs AFTER voltage is confirmed at NOM! */
+	for (unsigned i = 0; i < 3u; i++) {
+		if (!ufs_v24_rcg_scalable[i]) {
+			continue;
+		}
+		if (!ufs_v24_rcg_write_cfg(ufs_v24_rcg_offs[i], ufs_v24_saved_cfg[i])) {
+			ok = false;
+		}
+	}
+	if (ungated_ah8 && !force_full && ufs_v24_hc != 0 && ufs_v24_ah8_ready &&
+	    ufs_v24_hc_rd(UFSHC_UTRLDBR) == 0u && ufs_v24_hc_rd(UFSHC_UTMRLDBR) == 0u) {
+		uint32_t want = ufs_v24_target_ahit(ufs_v24_cap_ah8, ufs_v24_ah8_en, false, ufs_v24_boot_ahit);
+		ufs_v24_hc_wr(UFSHC_UFS_AH8_CFG, ufs_v24_hc_rd(UFSHC_UFS_AH8_CFG) | UFS_HW_CLK_CTRL_EN);
+		ufs_v24_hc_wr(UFSHC_AHIT, want);
+		ufs_v24_cur_ahit = want;
+	}
+	if (ok) {
+		ufs_axi_mhz = ufs_v24_boot_mhz[0];
+		ufs_unipro_mhz = ufs_v24_boot_mhz[1];
+		ufs_ice_mhz = ufs_v24_boot_mhz[2];
+		os_atomic_store(&ufs_v24_scaled_down, 0u, release);
+		ufs_v24_scale_up++;
+	} else {
+		ufs_v24_scale_err++;
+		ufs_v24_scale_ready = false;
+		os_atomic_store(&ufs_v24_scaled_down, 0u, release);
+	}
+}
+
+static void
+ufshc_v24_restore_ah8_nolock(void)
+{
+	if (ufs_v24_hc == 0 || !ufs_v24_ah8_active) {
+		return;
+	}
+	if (ufs_v24_hc_rd(UFSHC_UTRLDBR) == 0u && ufs_v24_hc_rd(UFSHC_UTMRLDBR) == 0u) {
+		ufs_v24_hc_wr(UFSHC_AHIT, ufs_v24_boot_ahit);
+		ufs_v24_hc_wr(UFSHC_UFS_AH8_CFG, ufs_v24_boot_ah8_cfg);
+		ufs_v24_cur_ahit = ufs_v24_boot_ahit;
+		ufs_v24_ah8_active = false;
+	}
+}
+
+void
+ufshc_v24_on_resident(vm_offset_t gcc_page, uint32_t boot_lvl)
+{
+	uint32_t scale_arg = 1u, ah8_arg = 1u, scalable = 0u;
+
+	PE_parse_boot_argn("ufs_scale", &scale_arg, sizeof(scale_arg));
+	PE_parse_boot_argn("ufs_ah8", &ah8_arg, sizeof(ah8_arg));
+	ufs_v24_scale_en = (scale_arg != 0u);
+	ufs_v24_ah8_en = (ah8_arg != 0u);
+	ufs_v24_gcc_page = gcc_page;
+	ufs_v24_boot_lvl = boot_lvl;
+	ufs_v24_boot_mhz[0] = ufs_axi_mhz;
+	ufs_v24_boot_mhz[1] = ufs_unipro_mhz;
+	ufs_v24_boot_mhz[2] = ufs_ice_mhz;
+
+	if (gcc_page != 0) {
+		for (unsigned i = 0; i < 3u; i++) {
+			vm_offset_t at = ufs_v24_rcg_va(ufs_v24_rcg_offs[i]);
+			uint32_t cmd = *(volatile uint32_t *)at;
+			uint32_t cfg = *(volatile uint32_t *)(at + RCG_CFG_OFFSET);
+			uint32_t hz = ufs_rcg_hz(gcc_page, ufs_v24_rcg_offs[i]);
+
+			ufs_v24_saved_cfg[i] = cfg;
+			ufs_v24_rcg_scalable[i] = ((cmd & RCG_CMD_ROOT_OFF) == 0u &&
+			    hz > 100000000u && hz != UINT32_MAX);
+			if (ufs_v24_rcg_scalable[i]) {
+				scalable++;
+			}
+		}
+		/* Read-only HWCG telemetry check on UFS CBCRs (never writes CBCRs) */
+		{
+			static const uint32_t cbcrs[3] = { UFS_CBCR_AXI, UFS_CBCR_UNIPRO, UFS_CBCR_ICE };
+			uint32_t mask = 0u;
+			for (unsigned i = 0; i < 3u; i++) {
+				uint32_t v = *(volatile uint32_t *)(gcc_page +
+				    (vm_offset_t)(UFS_GCC_PHYS + cbcrs[i] - UFS_GCC_PAGE_PHYS));
+				if ((v & UFS_CBCR_HW_CTL) != 0u) {
+					mask |= (1u << i);
+				}
+			}
+			ufs_v24_hwcg_mask = mask;
+		}
+	}
+	ufs_v24_scale_ready = ufs_v24_scale_en && gcc_page != 0 && scalable > 0u &&
+	    boot_lvl > HAKIOS_RPMPD_LEVEL_LOW_SVS;
+
+	ufs_v24_hc = (hc != 0) ? hc : ml_io_map(UFSHC_PHYS, UFSHC_SIZE);
+	if (ufs_v24_hc != 0) {
+		uint32_t cap = ufs_v24_hc_rd(UFSHC_CAP);
+		uint32_t ver = ufs_v24_hc_rd(UFSHC_VER);
+		uint32_t hce = ufs_v24_hc_rd(UFSHC_HCE);
+
+		ufs_v24_cap_ah8 = ((cap & UFSHC_CAP_AH8) != 0u);
+		ufs_v24_boot_ahit = ufs_v24_hc_rd(UFSHC_AHIT);
+		ufs_v24_boot_ah8_cfg = ufs_v24_hc_rd(UFSHC_UFS_AH8_CFG);
+		ufs_v24_cur_ahit = ufs_v24_boot_ahit;
+		ufs_v24_ah8_ready = ufs_v24_ah8_en && ufs_v24_cap_ah8 &&
+		    ver >= 0x200u && (hce & 1u) != 0u;
+		hc_say("ufs: v24: scale=%u(rdy=%u,rcgs=%u) ah8=%u(cap=%u,ver=%#x,rdy=%u) boot_ahit=%#x ah8_cfg=%#x hwcg=%#x\n",
+		    ufs_v24_scale_en ? 1u : 0u, ufs_v24_scale_ready ? 1u : 0u, scalable,
+		    ufs_v24_ah8_en ? 1u : 0u, ufs_v24_cap_ah8 ? 1u : 0u, ver, ufs_v24_ah8_ready ? 1u : 0u,
+		    ufs_v24_boot_ahit, ufs_v24_boot_ah8_cfg, ufs_v24_hwcg_mask);
+	}
+}
+
+void
+ufshc_v24_on_busy(void)
+{
+	if (os_atomic_load(&ufs_v24_scaled_down, acquire) == 0u) {
+		return;
+	}
+	{
+		bool panel_dark = (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off());
+		if (panel_dark) {
+			/* Dark-screen background I/O stays at 100 MHz / LOW_SVS: avoids NOM bump. */
+			return;
+		}
+	}
+	lck_mtx_lock(&ufs_power_lock);
+	if (!hc_dead && !hc_closed && !ufs_power_quiesced) {
+		ufs_v24_apply_upscale_locked(false);
+	}
+	lck_mtx_unlock(&ufs_power_lock);
+}
+
+void
+ufshc_v24_on_idle_locked(void)
+{
+	uint32_t hc_inf = os_atomic_load(&hc_in_flight, relaxed);
+	uint32_t io_inf = os_atomic_load(&ufs_io_in_flight, relaxed);
+	uint32_t utrldbr = (ufs_v24_hc != 0) ? ufs_v24_hc_rd(UFSHC_UTRLDBR) : 0u;
+	uint32_t utmrldbr = (ufs_v24_hc != 0) ? ufs_v24_hc_rd(UFSHC_UTMRLDBR) : 0u;
+	bool panel_dark = (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off());
+
+	/* H7-1: RCG downscale (403 -> 100 MHz) FIRST, then CX/MX drop (NOM -> LOW_SVS) SECOND */
+	if (ufs_v24_can_downscale(ufs_v24_scale_ready, os_atomic_load(&ufs_v24_scaled_down, acquire) != 0u,
+	    hc_inf, io_inf, utrldbr, utmrldbr)) {
+		bool switched[3] = { false, false, false };
+		bool ok = true;
+
+		for (unsigned i = 0; i < 3u; i++) {
+			if (!ufs_v24_rcg_scalable[i]) {
+				continue;
+			}
+			if (ufs_v24_rcg_write_cfg(ufs_v24_rcg_offs[i], ufs_v24_rcg_low_cfg(ufs_v24_saved_cfg[i]))) {
+				switched[i] = true;
+			} else {
+				ok = false;
+				break;
+			}
+		}
+		if (!ok) {
+			for (unsigned i = 0; i < 3u; i++) {
+				if (switched[i]) {
+					(void)ufs_v24_rcg_write_cfg(ufs_v24_rcg_offs[i], ufs_v24_saved_cfg[i]);
+				}
+			}
+			ufs_v24_scale_err++;
+			ufs_v24_scale_ready = false;
+		} else {
+			ufs_cx_ok = hakios_rpmh_arc_request(HAKIOS_RPMH_CLIENT_UFS, "cx.lvl", HAKIOS_RPMPD_LEVEL_LOW_SVS);
+			ufs_mx_ok = hakios_rpmh_arc_request(HAKIOS_RPMH_CLIENT_UFS, "mx.lvl", HAKIOS_RPMPD_LEVEL_LOW_SVS);
+			ufs_corner_lvl = HAKIOS_RPMPD_LEVEL_LOW_SVS;
+			if (ufs_v24_rcg_scalable[0]) {
+				ufs_axi_mhz = 100;
+			}
+			if (ufs_v24_rcg_scalable[1]) {
+				ufs_unipro_mhz = 100;
+			}
+			if (ufs_v24_rcg_scalable[2]) {
+				ufs_ice_mhz = 100;
+			}
+			os_atomic_store(&ufs_v24_scaled_down, 1u, release);
+			ufs_v24_scale_dn++;
+			if (ufs_v24_scale_dn == 1u) {
+				hc_say("ufs: v24: idle downscaled to 100 MHz + LOW_SVS (64) (cx=%d mx=%d)\n",
+				    ufs_cx_ok ? 1 : 0, ufs_mx_ok ? 1 : 0);
+			}
+		}
+	}
+
+	/* H7-2: Program hardware Auto-Hibern8 + HW clock request gating AFTER RCG switch */
+	if (ufs_v24_hc != 0 && ufs_v24_can_program_ah8(ufs_v24_ah8_ready, hc_inf, io_inf, utrldbr, utmrldbr)) {
+		uint32_t want = ufs_v24_target_ahit(ufs_v24_cap_ah8, ufs_v24_ah8_en, panel_dark, ufs_v24_boot_ahit);
+		if (!ufs_v24_ah8_active || ufs_v24_cur_ahit != want) {
+			uint32_t cfg = ufs_v24_hc_rd(UFSHC_UFS_AH8_CFG);
+			if ((cfg & UFS_HW_CLK_CTRL_EN) != UFS_HW_CLK_CTRL_EN) {
+				ufs_v24_hc_wr(UFSHC_UFS_AH8_CFG, cfg | UFS_HW_CLK_CTRL_EN);
+			}
+			ufs_v24_hc_wr(UFSHC_AHIT, want);
+			ufs_v24_cur_ahit = want;
+			if (!ufs_v24_ah8_active) {
+				ufs_v24_ah8_active = true;
+				hc_say("ufs: v24: Auto-Hibern8 armed (AHIT=%#x, AH8_CFG=%#x, dark=%u)\n",
+				    want, ufs_v24_hc_rd(UFSHC_UFS_AH8_CFG), panel_dark ? 1u : 0u);
+			}
+		}
+	}
+}
+
+void
+ufshc_v24_on_quiesce(void)
+{
+	lck_mtx_lock(&ufs_power_lock);
+	if (ufs_v24_hc != 0) {
+		uint64_t t0 = mach_absolute_time();
+		while ((ufs_v24_hc_rd(UFSHC_UTRLDBR) != 0u || ufs_v24_hc_rd(UFSHC_UTMRLDBR) != 0u) &&
+		    hc_us_since(t0) < 50000ULL) {
+			__builtin_arm_yield();
+		}
+	}
+	ufs_v24_apply_upscale_locked(true);
+	ufshc_v24_restore_ah8_nolock();
+	lck_mtx_unlock(&ufs_power_lock);
+}
+
+int
+ufshc_v24_sysctl_append(char *buf, size_t cap)
+{
+	uint32_t cur_ahit = (ufs_v24_hc != 0) ? ufs_v24_hc_rd(UFSHC_AHIT) : ufs_v24_cur_ahit;
+	uint32_t cur_cfg = (ufs_v24_hc != 0) ? ufs_v24_hc_rd(UFSHC_UFS_AH8_CFG) : ufs_v24_boot_ah8_cfg;
+
+	return snprintf(buf, cap,
+	    " scaled=%u scale_dn=%llu scale_up=%llu scale_err=%u cap_ah8=%u ah8_en=%u ahit=0x%x ah8_cfg=0x%x hwcg=0x%x",
+	    os_atomic_load(&ufs_v24_scaled_down, relaxed) ? 1u : 0u,
+	    (unsigned long long)ufs_v24_scale_dn, (unsigned long long)ufs_v24_scale_up,
+	    ufs_v24_scale_err, ufs_v24_cap_ah8 ? 1u : 0u, ufs_v24_ah8_active ? 1u : 0u,
+	    cur_ahit, cur_cfg, ufs_v24_hwcg_mask);
+}
 
 static struct hc_slot *
 hc_take(bool wait)
@@ -1502,6 +1939,7 @@ hc_put_back(struct hc_put_back_result *r)
 	for (t = mach_absolute_time(); (hc_read(UFSHC_UTRLRSR) & 1) && hc_us_since(t) < 5000;) {
 		__builtin_arm_yield();
 	}
+	ufshc_v24_restore_ah8_nolock();
 	hc_write(UFSHC_UTRLBA, hc_loader.uefi_lo);
 	hc_write(UFSHC_UTRLBAU, hc_loader.uefi_hi);
 	hc_write(UFSHC_UTRLRSR, 1);
@@ -1949,6 +2387,7 @@ redwood_ufs_quiesce(void)
 	struct hc_put_back_result r;
 
 	ufs_power_quiesced = true;
+	ufshc_v24_restore_ah8_nolock();
 	if (hc_kept_count != 0) {
 		hc_say_late("ufs: native: what happened in this run, again:\n");
 		for (uint32_t i = hc_kept_count > KEPT_LINES ? hc_kept_count - KEPT_LINES : 0; i < hc_kept_count; i++) {

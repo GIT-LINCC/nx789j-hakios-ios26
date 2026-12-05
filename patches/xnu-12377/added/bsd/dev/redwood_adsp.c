@@ -3864,6 +3864,28 @@ battmgr_should_full_poll(unsigned int round, bool panel_dark, bool woken, bool s
 }
 /* ---- End pure v23 battmgr dark-idle cadence helpers ---- */
 
+#define BATTMGR_OP_NOTIFY               0x7u    /* standard QCOM PMIC GLink BATTMGR_NOTIFICATION */
+#define BATTMGR_VENDOR_NOTICE_MIN_MS    30000u  /* bright-screen rate limit for vendor notices (e.g. 0x101) */
+
+/* ---- Pure v24 battmgr vendor-notice filter helper (host-testable, FP_ARITH=0) ---- */
+static inline bool
+battmgr_notice_should_wake(uint32_t opcode, bool panel_dark, uint64_t now_ms,
+    uint64_t last_vendor_wake_ms)
+{
+	if (opcode == BATTMGR_OP_NOTIFY) {
+		return true;
+	}
+	if (panel_dark) {
+		return false;
+	}
+	if (last_vendor_wake_ms == 0ULL) {
+		return true;
+	}
+	return now_ms >= last_vendor_wake_ms &&
+	    (now_ms - last_vendor_wake_ms) >= (uint64_t)BATTMGR_VENDOR_NOTICE_MIN_MS;
+}
+/* ---- End pure v24 battmgr vendor-notice filter helper ---- */
+
 /* SM8750 SPMI Arbiter v7 read-only observer for PMIH010X CHGR (PPID 0x726, reg 0x06 CHGR_STATUS_1) */
 #define BATTMGR_SPMI_CORE_PHYS  0x0c400000UL
 #define BATTMGR_SPMI_CORE_SIZE  0x3000UL
@@ -3880,7 +3902,8 @@ static struct {
 	volatile bool runs;
 	/* Event-driven wake & read-only thermal/charger telemetry (protected by battmgr_lock) */
 	bool notified;
-	uint32_t wakes, chgr_wakes;
+	uint32_t wakes, chgr_wakes, vendor_suppressed;
+	uint64_t last_vendor_wake_ms;
 	uint32_t notice_op, notice_id, notice_val;
 	int32_t raw_batt_deci_c;
 	int32_t chgr_state;
@@ -4095,17 +4118,33 @@ battmgr_input(const uint8_t *data, uint32_t length)
 		return;
 	}
 	if (m.type == BATTMGR_NOTICE) {
+		bool panel_dark = (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off());
+		uint64_t now_ms = now_us() / 1000ULL;
+		bool do_wake;
+		uint32_t n, sup;
+
 		lck_mtx_lock(&battmgr_lock);
-		uint32_t n = battmgr.notices++;
+		n = battmgr.notices++;
 		battmgr.notice_op = m.opcode;
 		battmgr.notice_id = m.words[0];
 		battmgr.notice_val = m.words[1];
-		battmgr.notified = true;
-		thread_wakeup((event_t)&battmgr.notified);
+		do_wake = battmgr_notice_should_wake(m.opcode, panel_dark, now_ms,
+		    battmgr.last_vendor_wake_ms);
+		if (do_wake) {
+			if (m.opcode != BATTMGR_OP_NOTIFY) {
+				battmgr.last_vendor_wake_ms = now_ms != 0ULL ? now_ms : 1ULL;
+			}
+			battmgr.notified = true;
+			thread_wakeup((event_t)&battmgr.notified);
+		} else {
+			battmgr.vendor_suppressed++;
+		}
+		sup = battmgr.vendor_suppressed;
 		lck_mtx_unlock(&battmgr_lock);
-		if (n < 8u) {
-			tell("adsp: battmgr: < a notice, opcode %#x, %u bytes (%#x %#x %#x)\n", m.opcode, length, m.words[0], m.words[1],
-			    m.words[2]);
+		if (n < 8u || (!do_wake && (sup == 1u || sup == 20u || (sup % 200u) == 0u))) {
+			tell("adsp: battmgr: < a notice, opcode %#x, %u bytes (%#x %#x %#x)%s\n",
+			    m.opcode, length, m.words[0], m.words[1], m.words[2],
+			    do_wake ? "" : " [vendor throttled]");
 		}
 		return;
 	}

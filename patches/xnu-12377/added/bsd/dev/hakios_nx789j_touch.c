@@ -38,7 +38,9 @@
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
+#include <sys/hakios_rpmh.h>
 #include <sys/redwood_input.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 
 extern void redwood_tl(const char *format, ...) __printflike(1, 2);
@@ -665,6 +667,7 @@ static bool (*spi_transfer)(const uint8_t *tx, uint8_t *rx, uint32_t length) = g
 #define GOODIX_REQUEST_RESET            3
 #define GOODIX_CMD_RAWDATA_CTRL         0x90
 #define GOODIX_CMD_TOUCH_CTRL           0x91
+#define GOODIX_CMD_SLEEP                0x84
 #define GOODIX_CMD_SCAN_RATE            0x9d
 #define GOODIX_CMD_HIGH_RATE            0xc0
 #define GOODIX_ACK_OK                   0x80
@@ -1047,7 +1050,7 @@ goodix_clear_latched(void)
 }
 
 static void
-goodix_enter_touch_mode(void)
+goodix_enter_touch_mode_ex(bool verbose, uint32_t settle_ms)
 {
 	uint8_t pre[8] = { 0 }, post[8] = { 0 }, task4[8] = { 0 };
 	uint8_t rx0[8] = { 0 }, rx1[8] = { 0 }, rx2[8] = { 0 };
@@ -1069,17 +1072,32 @@ goodix_enter_touch_mode(void)
 	rd_post = goodix_read(GOODIX_BRL_SRAM_TASK_TABLE1, post, sizeof(post));
 	sram_table_switched = wr_t4 && rd_post && memcmp(post, task4, sizeof(task4)) == 0;
 
-	sleep_ms(30);
+	if (settle_ms != 0u) {
+		sleep_ms(settle_ms);
+	}
 	goodix_clear_latched();
 	thp_reset();
 
-	say("mode: cmd=%u/%u/%u (%02x,%02x,%02x) sw=%u rw=%u/%u/%u int=%s\n",
-	    c0, c1, c2, rx0[1], rx1[1], rx2[1], sram_table_switched ? 1U : 0U,
-	    rd_pre, wr_t4, rd_post, gpio_get(PIN_INT) ? "hi" : "lo");
-	say("sram 0x%x: %02x%02x%02x%02x%02x%02x%02x%02x -> %02x%02x%02x%02x%02x%02x%02x%02x\n",
-	    GOODIX_BRL_SRAM_TASK_TABLE1,
-	    pre[0], pre[1], pre[2], pre[3], pre[4], pre[5], pre[6], pre[7],
-	    post[0], post[1], post[2], post[3], post[4], post[5], post[6], post[7]);
+	if (verbose) {
+		say("mode: cmd=%u/%u/%u (%02x,%02x,%02x) sw=%u rw=%u/%u/%u int=%s\n",
+		    c0, c1, c2, rx0[1], rx1[1], rx2[1], sram_table_switched ? 1U : 0U,
+		    rd_pre, wr_t4, rd_post, gpio_get(PIN_INT) ? "hi" : "lo");
+		say("sram 0x%x: %02x%02x%02x%02x%02x%02x%02x%02x -> %02x%02x%02x%02x%02x%02x%02x%02x\n",
+		    GOODIX_BRL_SRAM_TASK_TABLE1,
+		    pre[0], pre[1], pre[2], pre[3], pre[4], pre[5], pre[6], pre[7],
+		    post[0], post[1], post[2], post[3], post[4], post[5], post[6], post[7]);
+	} else {
+		(void)c0;
+		(void)c1;
+		(void)c2;
+		(void)rd_pre;
+	}
+}
+
+static void
+goodix_enter_touch_mode(void)
+{
+	goodix_enter_touch_mode_ex(true, 30u);
 }
 
 TOUCH_STATIC void
@@ -1596,10 +1614,257 @@ micros_now(void)
 	return ns / 1000;
 }
 
+/* ---- Pure v24 GT9916 dark-screen sleep/wake helpers (host-testable, FP_ARITH=0) ---- */
+#define TOUCH_SLEEP_DEBOUNCE_US         500000ULL       /* 500 ms dark debounce before hardware sleep */
+#define TOUCH_PRE_WAKE_GRACE_US         1000000ULL      /* 1 s grace window for parallel OLED wake */
+#define TOUCH_ASLEEP_POLL_US            5000000u        /* 5 s (0.2 Hz) fallback while sleeping */
+
+enum nx789j_touch_sleep_action {
+	TOUCH_ACT_POLL = 0,
+	TOUCH_ACT_DARK_WAIT = 1,
+	TOUCH_ACT_ENTER_SLEEP = 2,
+	TOUCH_ACT_WAKE = 3,
+};
+
+struct nx789j_touch_sleep_state {
+	bool     sleeping;
+	uint64_t dark_since_us;
+	uint64_t pre_wake_until_us;
+};
+
+static inline enum nx789j_touch_sleep_action
+nx789j_touch_sleep_step(struct nx789j_touch_sleep_state *st, uint32_t sleep_mode,
+    bool panel_dark, bool contact_down, bool pre_wake, uint64_t now_us,
+    uint32_t *wait_us_out)
+{
+	if (!panel_dark) {
+		st->dark_since_us = 0ULL;
+		st->pre_wake_until_us = 0ULL;
+		return st->sleeping ? TOUCH_ACT_WAKE : TOUCH_ACT_POLL;
+	}
+	if (pre_wake) {
+		st->dark_since_us = 0ULL;
+		st->pre_wake_until_us = now_us + TOUCH_PRE_WAKE_GRACE_US;
+		return st->sleeping ? TOUCH_ACT_WAKE : TOUCH_ACT_POLL;
+	}
+	if (st->sleeping) {
+		if (wait_us_out != NULL) {
+			*wait_us_out = TOUCH_ASLEEP_POLL_US;
+		}
+		return TOUCH_ACT_DARK_WAIT;
+	}
+	if (contact_down) {
+		st->dark_since_us = 0ULL;
+		return TOUCH_ACT_POLL;
+	}
+	if (st->pre_wake_until_us != 0ULL && now_us < st->pre_wake_until_us) {
+		if (wait_us_out != NULL) {
+			*wait_us_out = 100000u;
+		}
+		return TOUCH_ACT_DARK_WAIT;
+	}
+	st->pre_wake_until_us = 0ULL;
+	if (sleep_mode == 0u) {
+		if (wait_us_out != NULL) {
+			*wait_us_out = 1000000u;
+		}
+		return TOUCH_ACT_DARK_WAIT;
+	}
+	if (st->dark_since_us == 0ULL) {
+		st->dark_since_us = now_us;
+		if (wait_us_out != NULL) {
+			*wait_us_out = (uint32_t)TOUCH_SLEEP_DEBOUNCE_US;
+		}
+		return TOUCH_ACT_DARK_WAIT;
+	}
+	{
+		uint64_t elapsed = now_us >= st->dark_since_us ? (now_us - st->dark_since_us) : 0ULL;
+		if (elapsed >= TOUCH_SLEEP_DEBOUNCE_US) {
+			return TOUCH_ACT_ENTER_SLEEP;
+		}
+		uint32_t rem = (uint32_t)(TOUCH_SLEEP_DEBOUNCE_US - elapsed);
+		if (rem < 10000u) {
+			rem = 10000u;
+		}
+		if (wait_us_out != NULL) {
+			*wait_us_out = rem;
+		}
+		return TOUCH_ACT_DARK_WAIT;
+	}
+}
+/* ---- End pure v24 GT9916 dark-screen sleep/wake helpers ---- */
+
+/*
+ * Runtime GT9916 hardware sleep/wake (H6):
+ *   - touch_sleep=2 (default): best-effort 0x84 sleep -> PIN_RESET=LOW -> 1 ms -> turn off
+ *     exclusive 3.2 V AVDD rail ("ldob14") via mutex-serialized hakios_rpmh_regulator().
+ *     NEVER disable the 1.8 V IOVDD rail (shared with DSI panel tvdd-supply).
+ *   - touch_sleep=1: soft 0x84 + PIN_RESET=LOW only (AVDD stays ON).
+ *   - touch_sleep=0: disabled (legacy 1 Hz dark wait).
+ *   - Parallel pre-wake: hakios_dada_panel_power(true) fires hakios_nx789j_touch_panel_pre_wake()
+ *     BEFORE 0x11 SLPOUT (~125 ms), overlapping GT9916 AVDD+boot (~70..110 ms) with OLED wake.
+ */
+static volatile uint32_t g_touch_sleep_mode = 2u;
+static volatile uint32_t g_touch_sleeping;
+static volatile uint32_t g_touch_avdd_off;
+static volatile uint32_t g_touch_sleep_cnt;
+static volatile uint32_t g_touch_wake_cnt;
+static volatile uint32_t g_touch_pre_wake_cnt;
+static volatile uint32_t g_touch_wake_fallback_cnt;
+static volatile uint32_t g_touch_last_wake_ms;
+
+static void
+int_latch_off(void)
+{
+	wr(GPIO_INTR_CFG(PIN_INT), rd(GPIO_INTR_CFG(PIN_INT)) & ~0x1fu);
+	wr(GPIO_INTR_STATUS(PIN_INT), 0);
+	int_latched = false;
+}
+
+static void
+goodix_send_sleep_quick(void)
+{
+	uint8_t buffer[8];
+	uint32_t sum;
+
+	if (command_address == 0u) {
+		return;
+	}
+	memset(buffer, 0, sizeof(buffer));
+	buffer[2] = 6u;
+	buffer[3] = GOODIX_CMD_SLEEP;
+	sum = 6u + GOODIX_CMD_SLEEP;
+	buffer[6] = (uint8_t)sum;
+	buffer[7] = (uint8_t)(sum >> 8);
+	if (!goodix_write(command_address, buffer, sizeof(buffer))) {
+		return;
+	}
+	for (int look = 0; look < 4; look++) {
+		uint8_t answer[8] = { 0 };
+		if (!goodix_read(command_address, answer, sizeof(answer)) ||
+		    answer[1] == GOODIX_ACK_OK) {
+			break;
+		}
+		sleep_ms(5);
+	}
+}
+
+static void
+goodix_hw_sleep(uint32_t mode)
+{
+	bool avdd_off = false;
+
+	release_all_contacts();
+	goodix_send_sleep_quick();
+	int_latch_off();
+	gpio_set(PIN_RESET, false);
+	sleep_ms(1);
+	if (mode >= 2u) {
+		/* Exclusive 3.2 V AVDD rail only; serialized under RPMh mutex. */
+		avdd_off = hakios_rpmh_regulator("ldob14", 0u, false, 0u);
+	}
+	__atomic_store_n(&g_touch_avdd_off, avdd_off ? 1u : 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_touch_sleeping, 1u, __ATOMIC_RELEASE);
+	{
+		uint32_t cnt = __atomic_add_fetch(&g_touch_sleep_cnt, 1u, __ATOMIC_RELAXED);
+		if (cnt <= 4u || (cnt % 20u) == 0u) {
+			say("sleep #%u (mode=%u, avdd_off=%u)\n", cnt, mode, avdd_off ? 1u : 0u);
+		}
+	}
+}
+
+static void
+goodix_hw_wake(uint32_t target_rate)
+{
+	uint64_t t0 = micros_now();
+	uint8_t version[28];
+	bool ready = false;
+	bool used_fb = false;
+
+	if (__atomic_load_n(&g_touch_avdd_off, __ATOMIC_ACQUIRE) != 0u) {
+		bool on_ok = hakios_rpmh_regulator("ldob14", 3200u, true, VRM_MODE_LDO_HPM);
+		if (!on_ok) {
+			sleep_ms(2);
+			on_ok = hakios_rpmh_regulator("ldob14", 3200u, true, VRM_MODE_LDO_HPM);
+		}
+		__atomic_store_n(&g_touch_avdd_off, on_ok ? 0u : 1u, __ATOMIC_RELEASE);
+		sleep_ms(12);
+	}
+	gpio_set(PIN_RESET, true);
+	sleep_ms(50);
+	for (int tries = 0; tries < 15; tries++) {
+		if (goodix_read(GOODIX_FW_VERSION, version, sizeof(version)) &&
+		    goodix_checksum_ok(version, sizeof(version))) {
+			ready = true;
+			break;
+		}
+		sleep_ms(10);
+	}
+	if (ready) {
+		goodix_enter_touch_mode_ex(false, 5u);
+	}
+	if (!ready || !sram_table_switched) {
+		used_fb = true;
+		(void)__atomic_add_fetch(&g_touch_wake_fallback_cnt, 1u, __ATOMIC_RELAXED);
+		touch_reset();
+		if (!goodix_read(GOODIX_FW_VERSION, version, sizeof(version)) ||
+		    !goodix_checksum_ok(version, sizeof(version))) {
+			(void)goodix_dev_confirm();
+		}
+		goodix_enter_touch_mode();
+	}
+	if (target_rate == 480u) {
+		bool ack = goodix_command(GOODIX_CMD_HIGH_RATE, 1);
+		report_rate = ack ? "480 (ack)" : "240 (480 nack)";
+	}
+	int_latch_on();
+	goodix_clear_latched();
+	__atomic_store_n(&g_touch_sleeping, 0u, __ATOMIC_RELEASE);
+	{
+		uint32_t ms = (uint32_t)((micros_now() - t0) / 1000ULL);
+		uint32_t cnt = __atomic_add_fetch(&g_touch_wake_cnt, 1u, __ATOMIC_RELAXED);
+		__atomic_store_n(&g_touch_last_wake_ms, ms, __ATOMIC_RELAXED);
+		if (cnt <= 8u || used_fb || (cnt % 20u) == 0u) {
+			say("wake #%u in %u ms (sw=%u fb=%u pre=%u)\n", cnt, ms,
+			    sram_table_switched ? 1u : 0u, used_fb ? 1u : 0u,
+			    __atomic_load_n(&g_touch_pre_wake_cnt, __ATOMIC_RELAXED));
+		}
+	}
+}
+
+static int
+sysctl_nx789j_touch_power(__unused struct sysctl_oid *oidp, __unused void *arg1,
+    __unused int arg2, struct sysctl_req *req)
+{
+	char buf[192];
+	int len = snprintf(buf, sizeof(buf),
+	    "mode=%u sleeping=%u avdd_off=%u sleeps=%u wakes=%u pre_wakes=%u fallbacks=%u last_wake_ms=%u",
+	    __atomic_load_n(&g_touch_sleep_mode, __ATOMIC_RELAXED),
+	    __atomic_load_n(&g_touch_sleeping, __ATOMIC_ACQUIRE),
+	    __atomic_load_n(&g_touch_avdd_off, __ATOMIC_ACQUIRE),
+	    __atomic_load_n(&g_touch_sleep_cnt, __ATOMIC_RELAXED),
+	    __atomic_load_n(&g_touch_wake_cnt, __ATOMIC_RELAXED),
+	    __atomic_load_n(&g_touch_pre_wake_cnt, __ATOMIC_RELAXED),
+	    __atomic_load_n(&g_touch_wake_fallback_cnt, __ATOMIC_RELAXED),
+	    __atomic_load_n(&g_touch_last_wake_ms, __ATOMIC_RELAXED));
+	if (len < 0) {
+		return EINVAL;
+	}
+	if ((size_t)len >= sizeof(buf)) {
+		len = (int)sizeof(buf) - 1;
+	}
+	return SYSCTL_OUT(req, buf, (size_t)len + 1u);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_touch_power, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_touch_power, "A", "NX789J Goodix GT9916 dark-screen sleep & wake telemetry");
+
 static int g_touch_panel_event;
 static volatile uint32_t g_touch_panel_wake;
+static volatile uint32_t g_touch_panel_pre_wake;
 
 void hakios_nx789j_touch_panel_wake(void);
+void hakios_nx789j_touch_panel_pre_wake(void);
 
 void
 hakios_nx789j_touch_panel_wake(void)
@@ -1607,6 +1872,14 @@ hakios_nx789j_touch_panel_wake(void)
 	if (__atomic_exchange_n(&g_touch_panel_wake, 1u, __ATOMIC_ACQ_REL) == 0u) {
 		thread_wakeup((event_t)&g_touch_panel_event);
 	}
+}
+
+void
+hakios_nx789j_touch_panel_pre_wake(void)
+{
+	__atomic_store_n(&g_touch_panel_pre_wake, 1u, __ATOMIC_RELEASE);
+	(void)__atomic_add_fetch(&g_touch_pre_wake_cnt, 1u, __ATOMIC_RELAXED);
+	hakios_nx789j_touch_panel_wake();
 }
 
 static void
@@ -1668,11 +1941,17 @@ nx789j_touch_sleep_us(uint32_t poll_us, bool panel_dark, bool contact_down,
 static void
 nx789j_touch_thread(__unused void *parameter, __unused wait_result_t result)
 {
-	uint32_t poll_us = 2000, latency = 0, start_s = 0, rate = 0;
+	uint32_t poll_us = 2000, latency = 0, start_s = 0, rate = 0, sleep_mode = 2;
 	uint32_t stop = 99, reads = 0;
 	uint64_t last_poll_us = 0, last_stat_us = 0, before = 0, reading = 0;
+	struct nx789j_touch_sleep_state sleep_st = { 0 };
 
 	PE_parse_boot_argn("touch_poll_us", &poll_us, sizeof(poll_us));
+	PE_parse_boot_argn("touch_sleep", &sleep_mode, sizeof(sleep_mode));
+	if (sleep_mode > 2u) {
+		sleep_mode = 2u;
+	}
+	__atomic_store_n(&g_touch_sleep_mode, sleep_mode, __ATOMIC_RELAXED);
 	if (poll_us < 250 || poll_us > 100000) {
 		poll_us = 2000;
 	}
@@ -1724,11 +2003,25 @@ nx789j_touch_thread(__unused void *parameter, __unused wait_result_t result)
 		extern uint64_t redwood_touch_last;
 		extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
 		bool panel_dark = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
-		uint32_t sleep_now;
-		uint64_t now_us;
+		bool pre_wake = __atomic_exchange_n(&g_touch_panel_pre_wake, 0u, __ATOMIC_ACQ_REL) != 0u;
+		uint32_t sleep_now, dark_wait_us = 1000000u;
+		uint64_t now_us = micros_now();
+		enum nx789j_touch_sleep_action act;
 
-		if (panel_dark && !any_contact_down()) {
-			touch_wait_dark_us(nx789j_touch_sleep_us(poll_us, true, false, int_latched, false, 0ULL));
+		act = nx789j_touch_sleep_step(&sleep_st, sleep_mode, panel_dark,
+		    any_contact_down(), pre_wake, now_us, &dark_wait_us);
+		if (act == TOUCH_ACT_ENTER_SLEEP) {
+			goodix_hw_sleep(sleep_mode);
+			sleep_st.sleeping = true;
+			touch_wait_dark_us(TOUCH_ASLEEP_POLL_US);
+			continue;
+		}
+		if (act == TOUCH_ACT_WAKE) {
+			goodix_hw_wake(rate);
+			sleep_st.sleeping = false;
+			last_poll_us = 0ULL;
+		} else if (act == TOUCH_ACT_DARK_WAIT) {
+			touch_wait_dark_us(dark_wait_us);
 			continue;
 		}
 		/* Wall-clock fallback: 100 ms idle when edge-latched (16 ms unlatched), 8 ms while touching. */

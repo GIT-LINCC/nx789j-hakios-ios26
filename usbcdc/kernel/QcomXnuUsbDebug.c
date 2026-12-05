@@ -1202,12 +1202,11 @@ out:
 
 static int poll_owned(void)
 {
-    struct qcom_usb_screenshot_info shot_info;
     int ret;
     if (native.status.phase != QCOM_USB_DEBUG_ACTIVE) return 0;
     backlog_drain_owned();
     loss_notice_owned();
-    ret = dwc3_poll(native.core, qcom_usb_shot_info(&shot_info) ? 16u : 1u);
+    ret = dwc3_poll(native.core, 16u);
     native.status.poll_calls++;
     native.status.last_poll_events = ret < 0 ? 0u : (uint32_t)ret;
     buffer_status_owned();
@@ -2124,6 +2123,9 @@ int qcom_usb_debug_irq_top_half(void)
     barrier(0);
     cur = *gevntsiz;
     *gevntsiz = USB_EVENT_BYTES | USB_GEVNTSIZ_INTMASK;
+    /* Posted-write readback: flush SNOC/AXI write buffer before GICv3 EOI so
+     * level-sensitive INTID 165 de-asserts cleanly without spurious re-trigger. */
+    (void)*gevntsiz;
     barrier(0);
     return (cur & USB_GEVNTSIZ_INTMASK) == 0u ? 1 : 0;
 }
