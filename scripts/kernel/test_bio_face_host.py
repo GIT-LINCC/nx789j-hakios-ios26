@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""Host ASan+UBSan test for redwood_bio_face.h (2D OV16A1Q descriptor, quality gate, lockout, path isolation)."""
+import os
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+HDR_DIR = Path(__file__).resolve().parents[2] / "userland"
+
+C_TEST = r"""
+#include <assert.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "redwood_bio_face.h"
+
+/* Deterministic synthetic face-like pattern (eyes, nose bridge, mouth, brow, cheek contour) */
+static void make_face(uint8_t *buf, size_t w, size_t h, int person_id, float gain, float bias, int dx, int dy) {
+    for (size_t y = 0; y < h; y++) {
+        for (size_t x = 0; x < w; x++) {
+            float fx = ((float)((int)x - dx) / (float)w) * 2.0f - 1.0f;
+            float fy = ((float)((int)y - dy) / (float)h) * 2.0f - 1.0f;
+            float v = 128.0f;
+            if (person_id == 1) {
+                /* Oval face + two dark eyes + bright nose + horizontal mouth */
+                float oval = fx * fx * 3.0f + fy * fy * 2.0f;
+                v = oval < 0.7f ? 175.0f - 40.0f * oval : 60.0f;
+                float le = (fx + 0.16f) * (fx + 0.16f) + (fy + 0.12f) * (fy + 0.12f);
+                float re = (fx - 0.16f) * (fx - 0.16f) + (fy + 0.12f) * (fy + 0.12f);
+                if (le < 0.008f || re < 0.008f) v = 45.0f;
+                if (fabsf(fx) < 0.04f && fy > -0.05f && fy < 0.14f) v += 30.0f;
+                if (fabsf(fx) < 0.14f && fabsf(fy - 0.24f) < 0.03f) v = 70.0f;
+                /* Fine personal texture */
+                v += 14.0f * sinf(fx * 23.0f + fy * 11.0f);
+            } else {
+                /* Distinct geometric structure (person 2) */
+                v = 110.0f + 50.0f * cosf(fx * 17.0f - fy * 19.0f) + 35.0f * sinf(fy * 29.0f);
+                if (fx > 0.0f && fy < 0.0f) v -= 45.0f;
+                if (fx < 0.0f && fy > 0.0f) v += 35.0f;
+            }
+            float p = v * gain + bias;
+            if (p < 0.0f) p = 0.0f;
+            if (p > 255.0f) p = 255.0f;
+            buf[y * w + x] = (uint8_t)(p + 0.5f);
+        }
+    }
+}
+
+int main(void) {
+    const size_t W = 320, H = 240;
+    uint8_t *img = (uint8_t *)malloc(W * H);
+    assert(img != NULL);
+
+    /* 1. Path isolation checks */
+    assert(rw_bio_validate_path("/private/var/hakios/bio/face_v1.bin") == true);
+    assert(rw_bio_validate_path("/data/vendor/goodix/template.bin") == false);
+    assert(rw_bio_validate_path("/private/var/hakios/bio/../goodix/x") == false);
+    assert(rw_bio_validate_path("/private/var/hakios/bio/") == false);
+    assert(rw_bio_validate_path("/tmp/face.bin") == false);
+
+    /* 2. Dark frame & flat wall MUST fail quality gate */
+    memset(img, 5, W * H);
+    struct rw_bio_face_desc dark_d;
+    assert(rw_bio_face_extract_y(img, W, H, W, &dark_d) == RW_BIO_FACE_ERR_QUALITY);
+    assert(dark_d.quality.usable == false);
+
+    memset(img, 140, W * H);
+    struct rw_bio_face_desc flat_d;
+    assert(rw_bio_face_extract_y(img, W, H, W, &flat_d) == RW_BIO_FACE_ERR_QUALITY);
+    assert(flat_d.quality.usable == false);
+
+    /* 3. Enroll person 1 */
+    struct rw_bio_face_store st;
+    rw_bio_store_init(&st);
+    make_face(img, W, H, 1, 1.0f, 0.0f, 0, 0);
+    struct rw_bio_face_desc p1_ref;
+    assert(rw_bio_face_extract_y(img, W, H, W, &p1_ref) == RW_BIO_FACE_OK);
+    assert(rw_bio_store_add_pose(&st, &p1_ref) == RW_BIO_FACE_OK);
+    assert(rw_bio_store_validate(&st) == RW_BIO_FACE_OK);
+
+    /* 4. Same person under dimmer lighting & slight shift -> MATCH */
+    make_face(img, W, H, 1, 0.65f, -12.0f, 2, -1);
+    struct rw_bio_face_desc p1_dim;
+    assert(rw_bio_face_extract_y(img, W, H, W, &p1_dim) == RW_BIO_FACE_OK);
+    float score_same = 0.0f;
+    int rc_same = rw_bio_store_verify(&st, &p1_dim, RW_BIO_FACE_MATCH_THRESH, &score_same);
+    printf("same_dim_shift score=%.4f rc=%d\n", score_same, rc_same);
+    assert(rc_same == RW_BIO_FACE_OK && score_same >= 0.85f);
+
+    /* 5. Different person -> NO_MATCH + 5-strike lockout */
+    make_face(img, W, H, 2, 1.0f, 0.0f, 0, 0);
+    struct rw_bio_face_desc p2;
+    assert(rw_bio_face_extract_y(img, W, H, W, &p2) == RW_BIO_FACE_OK);
+    float score_diff = 0.0f;
+    for (int i = 1; i <= 4; i++) {
+        int rc = rw_bio_store_verify(&st, &p2, RW_BIO_FACE_MATCH_THRESH, &score_diff);
+        assert(rc == RW_BIO_FACE_ERR_NO_MATCH);
+        assert(st.failed_strikes == (uint32_t)i);
+        assert(st.locked_out == 0u);
+    }
+    printf("diff_person score=%.4f (after 4 strikes)\n", score_diff);
+    assert(score_diff < 0.72f);
+    assert(rw_bio_store_verify(&st, &p2, RW_BIO_FACE_MATCH_THRESH, &score_diff) == RW_BIO_FACE_ERR_LOCKOUT);
+    assert(st.locked_out == 1u);
+    /* Even genuine person 1 MUST be refused once locked out! */
+    assert(rw_bio_store_verify(&st, &p1_ref, RW_BIO_FACE_MATCH_THRESH, &score_same) == RW_BIO_FACE_ERR_LOCKOUT);
+
+    /* 6. CRC32 corruption detection */
+    st.poses[0][0] += 0.1f;
+    assert(rw_bio_store_validate(&st) == RW_BIO_FACE_ERR_CORRUPT);
+
+    free(img);
+    puts("TEST_BIO_FACE_HOST_PASS");
+    return 0;
+}
+"""
+
+def main():
+    cc = shutil.which("clang") or shutil.which("gcc") or shutil.which("cc")
+    assert cc, "No C compiler found"
+    with tempfile.TemporaryDirectory() as td:
+        src = Path(td) / "test_bio.c"
+        exe = Path(td) / "test_bio"
+        src.write_text(C_TEST, encoding="utf-8")
+        flags = ["-O1", "-g", "-Wall", "-Wextra", "-Werror", f"-I{HDR_DIR}", "-lm"]
+        if os.name != "nt":
+            flags += ["-fsanitize=address,undefined"]
+        subprocess.run([cc, *flags, str(src), "-o", str(exe)], check=True)
+        r = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
+        print(r.stdout.strip())
+        assert "TEST_BIO_FACE_HOST_PASS" in r.stdout
+
+if __name__ == "__main__":
+    main()
