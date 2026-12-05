@@ -55,6 +55,8 @@ EXPECTED_TURNIP_GPU8_SHA = "d88b5bfb79ab61fd51e87ecb996c27ef49ae5dd649457877a673
 EXPECTED_METAL_GPU8_SHA = "d1712e5bcb5cb88f9a734ed29f2c982276a33c4813a044ebc7d8d29d42083a89"
 EXPECTED_TURNIP_GPU9_SHA = "9c2a8aa9476a008d45a2b4aae0452c93bf363e1770fbe0e5fc97d13ba5f4035c"
 EXPECTED_NFCD_BRIDGE_V17_SHA = "417534fe04060a3ab6d406c657dbde96ff70c7cb63eddb048a5a7a31e95e093c"
+EXPECTED_NFCD_BRIDGE_V18_SHA = "5511e2363784843882ff855814b35d29fc66f7f982b39ed98c56354cc9172da7"
+EXPECTED_AUDIOMXD_DYLIB_SHA = "2d87f458174a13c8dd68d861325ba9a48590e1f5a594ea1a268f925fe396732d"
 
 VENDOR_BOOT_BYTES = 100_663_296
 LOADER_CMDLINE_MARGIN = 96
@@ -137,6 +139,8 @@ def build_remote_payload(
     gpu_tier: str = "gpu4",
     nfcd_bridge_remote_path: str | None = None,
     nfcd_bridge_expected_sha: str | None = None,
+    audiomxd_dylib_remote_path: str | None = None,
+    audiomxd_dylib_expected_sha: str | None = None,
     add_boot_args: list[str] | None = None,
     drop_boot_args: list[str] | None = None,
     reuse_remote_rootfs: bool = False,
@@ -148,6 +152,8 @@ def build_remote_payload(
     metal_expected_sha = metal_expected_sha.lower()
     nfcd_remote_str = nfcd_bridge_remote_path or ""
     nfcd_sha_str = (nfcd_bridge_expected_sha or "").lower()
+    audiomxd_remote_str = audiomxd_dylib_remote_path or ""
+    audiomxd_sha_str = (audiomxd_dylib_expected_sha or "").lower()
     add_args_json = json.dumps(list(add_boot_args or []))
     drop_args_json = json.dumps(list(drop_boot_args or []))
 
@@ -725,8 +731,21 @@ total_ld = len(list(ld_dir.glob("*.plist")))
 print(f"  BB 6 LaunchDaemons staged OK (total LaunchDaemons={{total_ld}}, +{{len(new_set)}} MachServices, 0 collisions, 0 BasebandVoice)")
 PYBB
 
-# 3a-2. Idempotently wire FileProvider + RunningBoard + Baseband dylibs in etc/inject.conf and usermanagerd --init in etc/rc
-python3 - "$STAGE/etc/inject.conf" "$STAGE/etc/rc" <<'PYFP'
+# 3a-1c. Optional v18 P0 audiomxd anonymous XPC stub dylib (eliminates 5,421/s endpointmanager.xpc storm)
+if [ -n "{audiomxd_remote_str}" ]; then
+  test -s "{audiomxd_remote_str}"
+  if [ -n "{audiomxd_sha_str}" ]; then
+    test "$(sha256sum "{audiomxd_remote_str}" | awk '{{print $1}}')" = "{audiomxd_sha_str}"
+  fi
+  file "{audiomxd_remote_str}" | grep -q "arm64e (caps: PAC00)"
+  "$CODESIGN" -v "{audiomxd_remote_str}"
+  ! "$OTOOL_BIN" -L "{audiomxd_remote_str}" | grep -q "PrivateFrameworks"
+  install -m 0755 "{audiomxd_remote_str}" "$STAGE/lib/libredwood26_audiomxd.dylib"
+  echo "  [AUDIOMXD-P0] staged libredwood26_audiomxd.dylib ($(stat -c%s "$STAGE/lib/libredwood26_audiomxd.dylib") B, sha256={audiomxd_sha_str[:16]}...)"
+fi
+
+# 3a-2. Idempotently wire FileProvider + RunningBoard + Baseband + audiomxd dylibs in etc/inject.conf and usermanagerd --init in etc/rc
+python3 - "$STAGE/etc/inject.conf" "$STAGE/etc/rc" "{audiomxd_remote_str}" <<'PYFP'
 import sys
 from pathlib import Path
 
@@ -735,6 +754,7 @@ ic_txt = ic_p.read_text(encoding="utf-8").strip()
 old_fp_entry = "/redwood/lib/libredwood26_fp.dylib fileproviderd"
 fp_entry = "/redwood/lib/libredwood26_fp.dylib fileproviderd runningboardd"
 bb_entry = "/redwood/lib/libredwood26_bb.dylib CommCenter abm-helper"
+amx_entry = "/redwood/lib/libredwood26_audiomxd.dylib audiomxd"
 if fp_entry not in ic_txt:
     if old_fp_entry in ic_txt:
         ic_txt = ic_txt.replace(old_fp_entry, fp_entry, 1)
@@ -742,6 +762,11 @@ if fp_entry not in ic_txt:
         ic_txt = ic_txt + " ; " + fp_entry
 if bb_entry not in ic_txt:
     ic_txt = ic_txt + " ; " + bb_entry
+if sys.argv[3]:
+    if amx_entry not in ic_txt:
+        ic_txt = ic_txt + " ; " + amx_entry
+    assert amx_entry in ic_txt
+    assert ic_txt.count("/redwood/lib/libredwood26_audiomxd.dylib") == 1
 assert fp_entry in ic_txt
 assert bb_entry in ic_txt
 assert ic_txt.count("/redwood/lib/libredwood26_fp.dylib") == 1
@@ -797,6 +822,10 @@ test "$(sha256sum "$STAGE/lib/RedwoodMetal.bundle/RedwoodMetal" | awk '{{print $
 "$CODESIGN" -v "$STAGE/lib/RedwoodMetal.bundle/RedwoodMetal"
 "$CODESIGN" -v "$STAGE/lib/libredwood26_bb.dylib"
 "$CODESIGN" -v "$STAGE/lib/RedwoodAudio.driver/RedwoodAudio"
+if [ -n "{audiomxd_remote_str}" ]; then
+  test "$(sha256sum "$STAGE/lib/libredwood26_audiomxd.dylib" | awk '{{print $1}}')" = "{audiomxd_sha_str}"
+  "$CODESIGN" -v "$STAGE/lib/libredwood26_audiomxd.dylib"
+fi
 test -s "$STAGE/lib/CMCaptureResources/V53/AVCaptureSession.plist"
 test -s "$STAGE/bin/spectra_test"
 test -s "$STAGE/bin/pdaf_probe"
@@ -809,6 +838,9 @@ v53 = plistlib.loads(Path(sys.argv[1]).read_bytes())["Version4"]
 assert v53["Daemon"]["Override"]["com.redwood.cam3ad"]["ActiveSoftMemoryLimit"] == 384
 assert v53["Daemon"]["Override"]["com.redwood.cam3ad"]["InactiveHardMemoryLimit"] == 512
 assert v53["Daemon"]["Override"]["com.redwood.cam3ad"]["JetsamPriority"] == 140
+assert v53["Daemon"]["Override"]["com.apple.audiomxd"]["InactiveHardMemoryLimit"] == 160
+assert v53["Daemon"]["Override"]["com.apple.audiomxd"]["ActiveSoftMemoryLimit"] == 200
+assert v53["Daemon"]["Override"]["com.apple.audiomxd"]["JetsamPriority"] == 140
 assert v53["Daemon"]["Override"]["com.apple.nehelper"]["ActiveSoftMemoryLimit"] == 32
 assert v53["Daemon"]["Override"]["com.apple.liveactivitiesd"]["ActiveSoftMemoryLimit"] == 32
 assert v53["Daemon"]["Override"]["com.apple.MapKit.SnapshotService"]["ActiveSoftMemoryLimit"] == 64
@@ -1008,6 +1040,8 @@ meta = {{
     "fp_dylib_bytes": (stage / "lib/libredwood26_fp.dylib").stat().st_size,
     "bb_dylib_sha": sha(stage / "lib/libredwood26_bb.dylib"),
     "bb_dylib_bytes": (stage / "lib/libredwood26_bb.dylib").stat().st_size,
+    "audiomxd_dylib_sha": sha(stage / "lib/libredwood26_audiomxd.dylib") if (stage / "lib/libredwood26_audiomxd.dylib").is_file() else "",
+    "audiomxd_dylib_bytes": (stage / "lib/libredwood26_audiomxd.dylib").stat().st_size if (stage / "lib/libredwood26_audiomxd.dylib").is_file() else 0,
     "commcenter_sha": sha(stage / "bin/CommCenter"),
     "commcenter_bytes": (stage / "bin/CommCenter").stat().st_size,
     "total_launchdaemons_count": len(list((stage / "LaunchDaemons").glob("*.plist"))),
@@ -1097,6 +1131,16 @@ def main(argv: list[str] | None = None) -> int:
         help="Expected SHA-256 of prebuilt redwood_nfcd_bridge",
     )
     ap.add_argument(
+        "--audiomxd-dylib-remote-path",
+        default=None,
+        help="Optional verified prebuilt arm64e libredwood26_audiomxd.dylib path on xiaoxin",
+    )
+    ap.add_argument(
+        "--audiomxd-dylib-sha",
+        default=None,
+        help="Expected SHA-256 of prebuilt libredwood26_audiomxd.dylib",
+    )
+    ap.add_argument(
         "--add-boot-arg",
         action="append",
         default=[],
@@ -1136,6 +1180,8 @@ def main(argv: list[str] | None = None) -> int:
         gpu_tier=args.gpu_tier,
         nfcd_bridge_remote_path=args.nfcd_bridge_remote_path,
         nfcd_bridge_expected_sha=args.nfcd_bridge_sha,
+        audiomxd_dylib_remote_path=args.audiomxd_dylib_remote_path,
+        audiomxd_dylib_expected_sha=args.audiomxd_dylib_sha,
         add_boot_args=args.add_boot_arg,
         drop_boot_args=args.drop_boot_arg,
         reuse_remote_rootfs=args.reuse_remote_rootfs,
@@ -1198,13 +1244,15 @@ def main(argv: list[str] | None = None) -> int:
     manifest = {
         "trial": out_dir.name,
         "purpose": (
-            "Ultimate Full-Platform NX789J iOS 26.6.2 image (v17-all): "
-            "Sysopt Wave-1..6 (5195cae: pri=85 fb_threads Perf packing, 2-core Prime DVFS anti-undershoot "
-            "1689/2246 MHz, active-render PSCI WFI keepalive, 384B redwood_tl, TTAS QcomUsbBuffer spin=4096) + "
+            "Ultimate Full-Platform NX789J iOS 26.6.2 image (v18-all): "
+            "audiomxd P0 in-process anonymous XPC stub (0b210a5: eliminates 5,421/s endpointmanager.xpc storm + "
+            "audiomxd InactiveHardMemoryLimit 75->160M) + "
+            "ST21NFC v18 (6c01895: kernel rwnfc_close RF/VEN auto-cleanup + zero-signal O_NONBLOCK --timeout) + "
+            "Sysopt Wave-1..6 (5195cae: pri=85 Perf packing, 2-core Prime DVFS anti-undershoot 1689/2246 MHz, "
+            "active-render PSCI WFI keepalive, 384B redwood_tl, TTAS QcomUsbBuffer) + "
             "GPU Phase G10 (a610080: blocking-slice WAIT_ANY Turnip gpu9 + microsecond WaitFence + "
-            "pmap-splash-normal-nc-g10.patch Normal-NC & 0-DC-ZVA surfaceZeroAligned64 hardening + AdrenoMetal gpu8) + "
-            "NFC ST21NFC hardening (6aed771: multi-proto RF_DISCOVER_SELECT, NFC-V->A/B fallback, sigaction/--timeout, PBF=1 credits) + "
-            "Baseband VoNR/VoLTE Pre-Plan A + Fix-A + Fix-B + Audio Plan B/C + Wi-Fi v16 (ath12k.o 824KB) + Battery + Camera M0 (384/512M)."
+            "pmap-splash-normal-nc-g10.patch Normal-NC & 0-DC-ZVA + AdrenoMetal gpu8) + "
+            "Baseband VoNR/VoLTE + Audio Plan B/C + Wi-Fi v16 (ath12k.o 824KB) + Battery + Camera M0 (384/512M)."
         ),
         "ab_added_boot_args": list(args.add_boot_arg),
         "ab_dropped_boot_args": list(args.drop_boot_arg),
@@ -1240,6 +1288,8 @@ def main(argv: list[str] | None = None) -> int:
         "fp_dylib_bytes": rmeta["fp_dylib_bytes"],
         "bb_dylib_sha": rmeta["bb_dylib_sha"],
         "bb_dylib_bytes": rmeta["bb_dylib_bytes"],
+        "audiomxd_dylib_sha": rmeta.get("audiomxd_dylib_sha", ""),
+        "audiomxd_dylib_bytes": rmeta.get("audiomxd_dylib_bytes", 0),
         "commcenter_sha": rmeta["commcenter_sha"],
         "commcenter_bytes": rmeta["commcenter_bytes"],
         "total_launchdaemons_count": rmeta["total_launchdaemons_count"],

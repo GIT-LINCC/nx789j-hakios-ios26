@@ -859,6 +859,7 @@ groups = {
         "_hakios_dada_scanout_zc_eligible",
         "_hakios_dada_scanout_wait_latch",
         "_hakios_dada_gpu_splash_zc_ready",
+        "_rwnfc_release_cleanup",
     ],
     "gpu_g1": [
         "_hakios_dada_gpu_init",
@@ -1009,6 +1010,7 @@ if [ "$SKIP_TESTS" -eq 0 ]; then
     scripts/kernel/test_cam_multicam_modes_host.py \
     scripts/kernel/test_bt_host.py \
     scripts/kernel/test_audio_adv_host.py \
+    scripts/kernel/test_audiomxd_stub_host.py \
     scripts/kernel/test_usb_drd_xhci_host.py \
     scripts/kernel/test_nfc_nci_host.py \
     scripts/kernel/test_gps_host.py \

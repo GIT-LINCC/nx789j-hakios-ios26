@@ -110,6 +110,11 @@ JETSAM_DAEMON_UPDATES: dict[str, dict[str, Any]] = {
         "ActiveSoftMemoryLimit": 32,
         "InactiveHardMemoryLimit": 24,
     },
+    # v18 P1 airbag: raise audiomxd InactiveHardMemoryLimit 75 -> 160 MiB on 8 GiB NX789J
+    # while strictly preserving ActiveSoftMemoryLimit=200 / JetsamPriority=140 / NoExcResourceDuringAudio=True
+    "com.apple.audiomxd": {
+        "InactiveHardMemoryLimit": 160,
+    },
     # Native camera cam3ad (M0 bionic_elf multi-thread PT_TLS + Stock 21-lib closure, aligned with com.redwood.cam3ad.plist 384/512 MiB)
     "com.redwood.cam3ad": {
         "ActiveSoftMemoryLimit": 384,
@@ -172,7 +177,6 @@ JETSAM_XPCSERVICE_UPDATES: dict[str, dict[str, Any]] = {
 PROTECTED_STOCK_DAEMONS = (
     "com.apple.backboardd",
     "com.apple.CommCenter",
-    "com.apple.audiomxd",
     "com.apple.runningboardd",
     "com.apple.cameracaptured",
 )
@@ -323,6 +327,19 @@ def patch_jetsam_v53_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
             assert v4_ver["Daemon"]["Override"].get(pname) == v4_orig["Daemon"]["Override"][pname], (
                 f"protected daemon {pname} was altered!"
             )
+
+    # Strict monotonic non-regression check for com.apple.audiomxd (ONLY InactiveHardMemoryLimit raised 75->160)
+    if "com.apple.audiomxd" in v4_orig["Daemon"]["Override"]:
+        amx_orig = v4_orig["Daemon"]["Override"]["com.apple.audiomxd"]
+        amx_ver = v4_ver["Daemon"]["Override"]["com.apple.audiomxd"]
+        for k, v in amx_orig.items():
+            if k != "InactiveHardMemoryLimit":
+                assert amx_ver.get(k) == v, f"com.apple.audiomxd.{k} must remain untouched"
+        assert _limit_ge(amx_ver["InactiveHardMemoryLimit"], 160), (
+            f"com.apple.audiomxd InactiveHardMemoryLimit below 160: {amx_ver['InactiveHardMemoryLimit']}"
+        )
+        if "InactiveHardMemoryLimit" in amx_orig:
+            assert _limit_ge(amx_ver["InactiveHardMemoryLimit"], amx_orig["InactiveHardMemoryLimit"])
 
     # Ensure no unrelated daemon was deleted or corrupted
     orig_daemons = v4_orig["Daemon"]["Override"]
