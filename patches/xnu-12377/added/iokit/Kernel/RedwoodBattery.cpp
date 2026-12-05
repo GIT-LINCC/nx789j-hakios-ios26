@@ -53,6 +53,69 @@ struct redwood_battery_state {
 
 extern "C" void RedwoodBatteryReport(const void * state, unsigned size);
 extern "C" bool RedwoodBatteryStart(void);
+extern "C" bool hakios_dada_panel_is_off(void) __attribute__((weak));
+
+/* ---- Pure v23 RedwoodBattery dark-idle notify throttle (host-testable, FP_ARITH=0) ---- */
+#define REDWOOD_BATT_DARK_NOTIFY_MIN_MS     60000ULL
+#define REDWOOD_BATT_DARK_TEMP_DELTA        100     /* 1.00 C in hundredths */
+#define REDWOOD_BATT_DARK_VOLT_DELTA_MV     50      /* 50 mV */
+
+struct redwood_battery_notify_state {
+	bool valid;
+	int percent;
+	int external;
+	bool charging;
+	bool fully_charged;
+	int32_t status;
+	int32_t temp_hundredths;
+	int32_t volt_mv;
+	uint64_t last_notify_ms;
+};
+
+static inline bool
+redwood_battery_should_notify(struct redwood_battery_notify_state * st,
+    bool panel_dark, int percent, int external, bool charging, bool fully_charged,
+    int32_t status, int32_t temp_hundredths, int32_t volt_mv, uint64_t now_ms)
+{
+	bool notify = false;
+
+	if (st == NULL || !st->valid || !panel_dark) {
+		notify = true;
+	} else {
+		int32_t dtemp = temp_hundredths - st->temp_hundredths;
+		int32_t dvolt = volt_mv - st->volt_mv;
+		if (dtemp < 0) {
+			dtemp = -dtemp;
+		}
+		if (dvolt < 0) {
+			dvolt = -dvolt;
+		}
+		if (percent != st->percent ||
+		    external != st->external ||
+		    charging != st->charging ||
+		    fully_charged != st->fully_charged ||
+		    status != st->status ||
+		    dtemp >= REDWOOD_BATT_DARK_TEMP_DELTA ||
+		    dvolt >= REDWOOD_BATT_DARK_VOLT_DELTA_MV ||
+		    now_ms < st->last_notify_ms ||
+		    (now_ms - st->last_notify_ms) >= REDWOOD_BATT_DARK_NOTIFY_MIN_MS) {
+			notify = true;
+		}
+	}
+	if (notify && st != NULL) {
+		st->valid = true;
+		st->percent = percent;
+		st->external = external;
+		st->charging = charging;
+		st->fully_charged = fully_charged;
+		st->status = status;
+		st->temp_hundredths = temp_hundredths;
+		st->volt_mv = volt_mv;
+		st->last_notify_ms = now_ms;
+	}
+	return notify;
+}
+/* ---- End pure v23 RedwoodBattery dark-idle notify throttle ---- */
 
 class RedwoodBattery : public IOPMPowerSource
 {
@@ -68,6 +131,7 @@ private:
 	void flag(const char * key, bool value);
 	void object(const char * key, OSObject * value);
 	void dicts(int32_t cycles);
+	struct redwood_battery_notify_state notify_state;
 };
 
 OSDefineMetaClassAndStructors(RedwoodBattery, IOPMPowerSource);
@@ -369,7 +433,21 @@ RedwoodBattery::report(const struct redwood_battery_state * b)
 		OSSafeReleaseNULL(n);
 		OSSafeReleaseNULL(none);
 	}
-	updateStatus();
+	{
+		AbsoluteTime now_ab;
+		uint64_t now_ns = 0;
+		bool fully_charged = b->external && (b->status == 4 || percent == 100);
+		int32_t volt_mv = b->voltage_uv / 1000;
+		bool panel_dark = (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off());
+
+		clock_get_uptime(&now_ab);
+		absolutetime_to_nanoseconds(now_ab, &now_ns);
+		if (redwood_battery_should_notify(&notify_state, panel_dark, percent,
+		    b->external ? 1 : 0, charging, fully_charged, b->status,
+		    b->temperature_hundredths, volt_mv, now_ns / 1000000ULL)) {
+			updateStatus();
+		}
+	}
 }
 
 static RedwoodBattery *

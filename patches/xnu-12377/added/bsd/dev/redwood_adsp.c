@@ -3825,16 +3825,44 @@ redwood_adsp_pmic_glink_set_usbc_rx(redwood_adsp_pmic_rx_t cb)
 }
 
 /*
- * Event-driven timing (aligned with upstream f4b54ce5):
- *   - BATTMGR_IDLE_MS:   steady-state poll period (5 s) when no event arrives
- *   - BATTMGR_SOON_MS:   1 s follow-up after any plug/unplug/protocol/PD transition or early wake
- *   - BATTMGR_GAP_MS:    250 ms minimum gap between consecutive samples to debounce notice storms
- *   - BATTMGR_CHGR_MS:   500 ms read-only SPMI PMIH010X CHGR observer fallback check
+ * Event-driven timing (aligned with upstream f4b54ce5 + v23 dark-idle optimization):
+ *   - BATTMGR_IDLE_MS:      bright steady-state poll period (5 s)
+ *   - BATTMGR_DARK_IDLE_MS: dark steady-state poll period (30 s; notices wake immediately)
+ *   - BATTMGR_SOON_MS:      1 s follow-up after any plug/unplug/protocol/PD transition or early wake
+ *   - BATTMGR_GAP_MS:       250 ms minimum gap on notice bursts (0 extra wakeups when idle)
+ *   - BATTMGR_CHGR_MS:      500 ms bright / 15000 ms dark read-only SPMI PMIH010X CHGR observer check
  */
+extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
+
 #define BATTMGR_IDLE_MS         5000u
+#define BATTMGR_DARK_IDLE_MS    30000u
 #define BATTMGR_SOON_MS         1000u
 #define BATTMGR_GAP_MS          250u
 #define BATTMGR_CHGR_MS         500u
+#define BATTMGR_DARK_CHGR_MS    15000u
+
+/* ---- Pure v23 battmgr dark-idle cadence helpers (host-testable, FP_ARITH=0) ---- */
+static inline uint32_t
+battmgr_poll_interval_ms(bool good, bool soon, bool woken, bool panel_dark)
+{
+	if (good && (soon || woken)) {
+		return BATTMGR_SOON_MS;
+	}
+	return panel_dark ? BATTMGR_DARK_IDLE_MS : BATTMGR_IDLE_MS;
+}
+
+static inline uint32_t
+battmgr_chgr_slice_ms(bool panel_dark)
+{
+	return panel_dark ? BATTMGR_DARK_CHGR_MS : BATTMGR_CHGR_MS;
+}
+
+static inline bool
+battmgr_should_full_poll(unsigned int round, bool panel_dark, bool woken, bool soon)
+{
+	return !panel_dark || round == 0u || woken || soon;
+}
+/* ---- End pure v23 battmgr dark-idle cadence helpers ---- */
 
 /* SM8750 SPMI Arbiter v7 read-only observer for PMIH010X CHGR (PPID 0x726, reg 0x06 CHGR_STATUS_1) */
 #define BATTMGR_SPMI_CORE_PHYS  0x0c400000UL
@@ -3938,7 +3966,7 @@ battmgr_chgr_read_status_ro(uint8_t *val_out)
 		if (st == 0 || (st & 0x0fu) != 0) {
 			break;
 		}
-		sleep_us(1);
+		__asm__ volatile ("yield" ::: "memory");
 	}
 	/* Extended register read long (1u << 27), reg 0x06, count-1 = 0 */
 	wr(ch + 0x00, (1u << 27) | ((uint32_t)BATTMGR_SPMI_CHGR_ST1 << 4));
@@ -3949,7 +3977,7 @@ battmgr_chgr_read_status_ro(uint8_t *val_out)
 		if ((st & 0x01u) != 0) {
 			break;
 		}
-		sleep_us(5);
+		__asm__ volatile ("yield" ::: "memory");
 	}
 	if ((st & 0x0fu) == 0x01u) {
 		data0 = rd(ch + 0x18);
@@ -3966,21 +3994,26 @@ static bool
 battmgr_wait(uint32_t interval_ms)
 {
 	static int chgr_was = -1;
-	uint64_t due = 0;
+	uint64_t due = 0, gap_due = 0;
 
 	clock_interval_to_deadline(interval_ms, NSEC_PER_MSEC, &due);
-	/* Minimum gap so notice bursts never saturate GLINK / ADSP */
-	for (unsigned ms = 0; ms < BATTMGR_GAP_MS && battmgr.wanted && glink.up; ms += 25u) {
-		sleep_ms(25u);
-	}
+	clock_interval_to_deadline(BATTMGR_GAP_MS, NSEC_PER_MSEC, &gap_due);
 	for (;;) {
 		if (!battmgr.wanted || !glink.up || !glink.channel[CHANNEL_PMIC].open) {
 			return false;
 		}
+		bool panel_dark = (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off());
+		if (!panel_dark && interval_ms > BATTMGR_IDLE_MS) {
+			uint64_t bright_due = 0;
+			clock_interval_to_deadline(BATTMGR_IDLE_MS, NSEC_PER_MSEC, &bright_due);
+			if (bright_due < due) {
+				due = bright_due;
+			}
+		}
 		uint64_t until = due;
 		if (battmgr.chgr_found) {
 			uint64_t slice = 0;
-			clock_interval_to_deadline(BATTMGR_CHGR_MS, NSEC_PER_MSEC, &slice);
+			clock_interval_to_deadline(battmgr_chgr_slice_ms(panel_dark), NSEC_PER_MSEC, &slice);
 			if (slice < until) {
 				until = slice;
 			}
@@ -4002,6 +4035,19 @@ battmgr_wait(uint32_t interval_ms)
 			return false;
 		}
 		if (notified) {
+			/* Debounce rapid notice bursts with at most one sleep; zero wakeups when idle. */
+			uint64_t now_ab = mach_absolute_time();
+			if (now_ab < gap_due && battmgr.wanted && glink.up) {
+				uint64_t rem_ns = 0;
+				absolutetime_to_nanoseconds(gap_due - now_ab, &rem_ns);
+				uint32_t rem_ms = (uint32_t)((rem_ns + 999999ULL) / 1000000ULL);
+				if (rem_ms > BATTMGR_GAP_MS) {
+					rem_ms = BATTMGR_GAP_MS;
+				}
+				if (rem_ms > 0u) {
+					sleep_ms(rem_ms);
+				}
+			}
 			if (wakes <= 12u || (wakes % 20u) == 0u) {
 				tell("adsp: battmgr: DSP notice op=%#x id=%#x (notices=%u wakes=%u), sampling now\n",
 				    nop, nid, notices, wakes);
@@ -4077,6 +4123,7 @@ battmgr_input(const uint8_t *data, uint32_t length)
 	if (dada && (!hakios_soc_device() || strcmp(hakios_soc_device(), "nx789j") != 0) &&
 	    m.opcode == MCA_READ && length >= 0x18 + 4) {
 		/* Xiaomi's charge manager (MCA): property, result, sequence, then the data */
+		lck_mtx_lock(&battmgr_lock);
 		battmgr.opcode = m.opcode;
 		battmgr.property = m.words[0];
 		battmgr.result = m.words[1];
@@ -4084,14 +4131,19 @@ battmgr_input(const uint8_t *data, uint32_t length)
 		memcpy(&battmgr.value, data + 0x18, 4);
 		battmgr.length = length;
 		os_atomic_inc(&battmgr.answers, release);
+		thread_wakeup((event_t)&battmgr.answers);
+		lck_mtx_unlock(&battmgr_lock);
 		return;
 	}
+	lck_mtx_lock(&battmgr_lock);
 	battmgr.opcode = m.opcode;
 	battmgr.property = m.words[0];
 	battmgr.value = m.words[1];
 	battmgr.result = m.words[2];
 	battmgr.length = length;
 	os_atomic_inc(&battmgr.answers, release);
+	thread_wakeup((event_t)&battmgr.answers);
+	lck_mtx_unlock(&battmgr_lock);
 }
 
 /*
@@ -4111,6 +4163,7 @@ mca_get(uint32_t property, uint32_t *value)
 		uint8_t data[256];
 	} q;
 	uint32_t before = os_atomic_load(&battmgr.answers, acquire);
+	uint64_t due = 0;
 
 	bzero(&q, sizeof(q));
 	q.owner = BATTMGR_OWNER;
@@ -4121,25 +4174,37 @@ mca_get(uint32_t property, uint32_t *value)
 	if (glink_send(&glink, &glink.channel[CHANNEL_PMIC], &q, sizeof(q)) != 0) {
 		return false;
 	}
-	for (unsigned ms = 0; ms < 1000; ms++) {
-		if (os_atomic_load(&battmgr.answers, acquire) != before) {
+	clock_interval_to_deadline(1000u, NSEC_PER_MSEC, &due);
+	lck_mtx_lock(&battmgr_lock);
+	while (battmgr.wanted && glink.up) {
+		uint32_t cur = os_atomic_load(&battmgr.answers, acquire);
+		if (cur != before) {
+			before = cur;
 			if (battmgr.opcode == MCA_READ && battmgr.property == property && battmgr.seq == q.seq) {
 				*value = battmgr.value;
-				return battmgr.result == 0;
+				bool ok = (battmgr.result == 0);
+				lck_mtx_unlock(&battmgr_lock);
+				return ok;
 			}
-			before = os_atomic_load(&battmgr.answers, acquire);
+			continue;
 		}
-		sleep_ms(1);
+		if (mach_absolute_time() >= due) {
+			break;
+		}
+		(void)lck_mtx_sleep_deadline(&battmgr_lock, LCK_SLEEP_DEFAULT,
+		    (event_t)&battmgr.answers, THREAD_UNINT, due);
 	}
+	lck_mtx_unlock(&battmgr_lock);
 	return false;
 }
 
-/* One property asked for and its answer waited for (a second at most); one thread asks at a time (battmgr_thread). */
+/* One property asked for and its answer waited for (event-driven, a second at most); battmgr_thread alone calls it. */
 static bool
 battmgr_get(uint32_t opcode, uint32_t property, uint32_t *value)
 {
 	struct battmgr_message q = { BATTMGR_OWNER, BATTMGR_REQUEST, opcode, { 0, property, 0 } };
 	uint32_t before = os_atomic_load(&battmgr.answers, acquire);
+	uint64_t due = 0;
 
 	{
 		int sent = glink_send(&glink, &glink.channel[CHANNEL_PMIC], &q, sizeof(q));
@@ -4152,46 +4217,67 @@ battmgr_get(uint32_t opcode, uint32_t property, uint32_t *value)
 			return false;
 		}
 	}
-	for (unsigned ms = 0; ms < 1000; ms++) {
-		if (os_atomic_load(&battmgr.answers, acquire) != before) {
+	clock_interval_to_deadline(1000u, NSEC_PER_MSEC, &due);
+	lck_mtx_lock(&battmgr_lock);
+	while (battmgr.wanted && glink.up) {
+		uint32_t cur = os_atomic_load(&battmgr.answers, acquire);
+		if (cur != before) {
+			before = cur;
 			if (battmgr.opcode != opcode || battmgr.property != property || battmgr.length < sizeof(struct battmgr_message)) {
-				before = battmgr.answers;       /* (somebody else's answer: wait on) */
-				continue;
+				continue;       /* (somebody else's answer: wait on) */
 			}
 			if (battmgr.result != 0) {
+				lck_mtx_unlock(&battmgr_lock);
 				return false;
 			}
 			*value = battmgr.value;
+			lck_mtx_unlock(&battmgr_lock);
 			return true;
 		}
-		sleep_ms(1);
+		if (mach_absolute_time() >= due) {
+			break;
+		}
+		(void)lck_mtx_sleep_deadline(&battmgr_lock, LCK_SLEEP_DEFAULT,
+		    (event_t)&battmgr.answers, THREAD_UNINT, due);
 	}
+	lck_mtx_unlock(&battmgr_lock);
 	return false;
 }
 
 /*
  * One property set, as qti_battery_charger.c's write_property_id() (request: battery 0, property, value; answer: the
- * property, its value and a result, 0 good) -- a second at most for the answer; battmgr_thread alone calls it.
+ * property, its value and a result, 0 good) -- event-driven wait, a second at most; battmgr_thread alone calls it.
  */
 static bool
 battmgr_set(uint32_t opcode, uint32_t property, uint32_t value)
 {
 	struct battmgr_message q = { BATTMGR_OWNER, BATTMGR_REQUEST, opcode, { 0, property, value } };
 	uint32_t before = os_atomic_load(&battmgr.answers, acquire);
+	uint64_t due = 0;
 
 	if (glink_send(&glink, &glink.channel[CHANNEL_PMIC], &q, sizeof(q)) != 0) {
 		return false;
 	}
-	for (unsigned ms = 0; ms < 1000; ms++) {
-		if (os_atomic_load(&battmgr.answers, acquire) != before) {
+	clock_interval_to_deadline(1000u, NSEC_PER_MSEC, &due);
+	lck_mtx_lock(&battmgr_lock);
+	while (battmgr.wanted && glink.up) {
+		uint32_t cur = os_atomic_load(&battmgr.answers, acquire);
+		if (cur != before) {
+			before = cur;
 			if (battmgr.opcode != opcode || battmgr.property != property || battmgr.length < sizeof(struct battmgr_message)) {
-				before = battmgr.answers;
 				continue;
 			}
-			return battmgr.result == 0;
+			bool ok = (battmgr.result == 0);
+			lck_mtx_unlock(&battmgr_lock);
+			return ok;
 		}
-		sleep_ms(1);
+		if (mach_absolute_time() >= due) {
+			break;
+		}
+		(void)lck_mtx_sleep_deadline(&battmgr_lock, LCK_SLEEP_DEFAULT,
+		    (event_t)&battmgr.answers, THREAD_UNINT, due);
 	}
+	lck_mtx_unlock(&battmgr_lock);
 	return false;
 }
 
@@ -4414,7 +4500,13 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 		int32_t batt_health = 0;
 		/* Standard Qualcomm SM8750 qcom_battmgr.c has no +1 Xiaomi property shift above 9: temp=12, chg=14, cyc=15, des=16, full=17. */
 		uint32_t off = dada ? 1u : 0u;
-		static uint32_t full, design, cycles;
+		static uint32_t full, design, cycles, cached_charge;
+		static uint32_t cached_usb_type, cached_usb_volt, cached_usb_volt_max, cached_usb_curr, cached_usb_curr_max;
+		static uint32_t cached_usb_icl, cached_usb_adap_type, cached_usb_real_type;
+		static int32_t cached_usb_temp = -2730, cached_usb_typec_compliant = -1, cached_usb_scope = -1;
+		static int32_t cached_typec_cc_orient = -1, cached_batt_health = 0;
+		bool panel_dark = (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off());
+		bool full_poll = battmgr_should_full_poll(round, panel_dark, woken, battmgr_soon);
 		bool good = battmgr_get(BATTMGR_BATTERY_GET, BATT_CAPACITY, &capacity) &&
 		    battmgr_get(BATTMGR_BATTERY_GET, BATT_STATUS, &status) &&
 		    battmgr_get(BATTMGR_BATTERY_GET, BATT_PRESENT, &present) &&
@@ -4425,48 +4517,89 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 
 		if (good) {
 			uint32_t cap = 35;
-			/* (what may be missing without harm, and the capacities and the cycles only now and then: they hardly change) */
-			(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_COUNTER - off, &charge);
-			if (battmgr_get(BATTMGR_BATTERY_GET, BATT_HEALTH, &opt_val)) {
-				batt_health = (int32_t)opt_val;
+			bool ext_now = false;
+			if (!full_poll && ((usb != 0 ? 1 : 0) != prev_ext || (int32_t)status != prev_status)) {
+				full_poll = true;
 			}
-			bool usb_volt_ok = battmgr_get(BATTMGR_USB_GET, USB_VOLT_NOW, &usb_volt);
-			if (usb) {
-				(void)battmgr_get(BATTMGR_USB_GET, USB_TYPE, &usb_type);
-				(void)battmgr_get(BATTMGR_USB_GET, USB_VOLT_MAX, &usb_volt_max);
-				(void)battmgr_get(BATTMGR_USB_GET, USB_CURR_NOW, &usb_curr);
-				(void)battmgr_get(BATTMGR_USB_GET, USB_CURR_MAX, &usb_curr_max);
-				(void)battmgr_get(BATTMGR_USB_GET, USB_INPUT_CURR_LIMIT, &usb_icl);
-				(void)battmgr_get(BATTMGR_USB_GET, USB_ADAP_TYPE, &usb_adap_type);
-				(void)battmgr_get(BATTMGR_USB_GET, USB_REAL_TYPE, &usb_real_type);
-				if (battmgr_get(BATTMGR_USB_GET, USB_TYPEC_COMPLIANT, &opt_val)) {
-					usb_typec_compliant = (int32_t)opt_val;
+			if (full_poll) {
+				/* (what may be missing without harm, and the capacities and the cycles only now and then: they hardly change) */
+				(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_COUNTER - off, &charge);
+				if (battmgr_get(BATTMGR_BATTERY_GET, BATT_HEALTH, &opt_val)) {
+					batt_health = (int32_t)opt_val;
 				}
-				if (battmgr_get(BATTMGR_USB_GET, USB_SCOPE, &opt_val)) {
-					usb_scope = (int32_t)opt_val;
+				bool usb_volt_ok = battmgr_get(BATTMGR_USB_GET, USB_VOLT_NOW, &usb_volt);
+				if (usb) {
+					(void)battmgr_get(BATTMGR_USB_GET, USB_TYPE, &usb_type);
+					(void)battmgr_get(BATTMGR_USB_GET, USB_VOLT_MAX, &usb_volt_max);
+					(void)battmgr_get(BATTMGR_USB_GET, USB_CURR_NOW, &usb_curr);
+					(void)battmgr_get(BATTMGR_USB_GET, USB_CURR_MAX, &usb_curr_max);
+					(void)battmgr_get(BATTMGR_USB_GET, USB_INPUT_CURR_LIMIT, &usb_icl);
+					(void)battmgr_get(BATTMGR_USB_GET, USB_ADAP_TYPE, &usb_adap_type);
+					(void)battmgr_get(BATTMGR_USB_GET, USB_REAL_TYPE, &usb_real_type);
+					if (battmgr_get(BATTMGR_USB_GET, USB_TYPEC_COMPLIANT, &opt_val)) {
+						usb_typec_compliant = (int32_t)opt_val;
+					}
+					if (battmgr_get(BATTMGR_USB_GET, USB_SCOPE, &opt_val)) {
+						usb_scope = (int32_t)opt_val;
+					}
 				}
-			}
-			/* Immediate unplug detection: VBUS collapsed (<3.8 V) with no active protocol or USB_ONLINE=0 */
-			bool ext_now = (usb != 0) && !(usb_volt_ok && usb_volt < 3800000u && usb_real_type == 0u && usb_adap_type == 0u);
-			if (!ext_now) {
-				usb_type = usb_volt = usb_volt_max = usb_curr = usb_curr_max = usb_icl = 0;
-				usb_adap_type = usb_real_type = 0;
-				if (status == 1u && (int32_t)curr < 0) {
+				/* Immediate unplug detection: VBUS collapsed (<3.8 V) with no active protocol or USB_ONLINE=0 */
+				ext_now = (usb != 0) && !(usb_volt_ok && usb_volt < 3800000u && usb_real_type == 0u && usb_adap_type == 0u);
+				if (!ext_now) {
+					usb_type = usb_volt = usb_volt_max = usb_curr = usb_curr_max = usb_icl = 0;
+					usb_adap_type = usb_real_type = 0;
+					if (status == 1u && (int32_t)curr < 0) {
+						status = 2u;    /* POWER_SUPPLY_STATUS_DISCHARGING */
+					}
+				}
+				/* NX789J returns USB_TEMP=0 when the connector thermistor is unpopulated; keep -2730 ("na"). */
+				if (battmgr_get(BATTMGR_USB_GET, USB_TEMP, &opt_val) && (int32_t)opt_val > 0) {
+					usb_temp_deci_c = (int32_t)opt_val;
+				}
+				if (battmgr_get(BATTMGR_BATTERY_GET, BATT_TYPEC_CC_ORIENT, &opt_val)) {
+					typec_cc_orient = (int32_t)opt_val;
+				}
+				battmgr_input_limit(usb_icl, usb_volt, ext_now);
+				if (round % 30 == 0 || full == 0) {
+					(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_FULL - off, &full);
+					(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_FULL_DESIGN - off, &design);
+					(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CYCLE_COUNT - off, &cycles);
+				}
+				cached_charge = charge;
+				cached_batt_health = batt_health;
+				cached_usb_type = usb_type;
+				cached_usb_volt = usb_volt;
+				cached_usb_volt_max = usb_volt_max;
+				cached_usb_curr = usb_curr;
+				cached_usb_curr_max = usb_curr_max;
+				cached_usb_icl = usb_icl;
+				cached_usb_adap_type = usb_adap_type;
+				cached_usb_real_type = usb_real_type;
+				cached_usb_temp = usb_temp_deci_c;
+				cached_usb_typec_compliant = usb_typec_compliant;
+				cached_usb_scope = usb_scope;
+				cached_typec_cc_orient = typec_cc_orient;
+			} else {
+				/* Steady dark slim poll (7 dynamic RPCs): reuse cached slow/adapter fields. */
+				charge = cached_charge;
+				batt_health = cached_batt_health;
+				ext_now = (usb != 0);
+				if (ext_now) {
+					usb_type = cached_usb_type;
+					usb_volt = cached_usb_volt;
+					usb_volt_max = cached_usb_volt_max;
+					usb_curr = cached_usb_curr;
+					usb_curr_max = cached_usb_curr_max;
+					usb_icl = cached_usb_icl;
+					usb_adap_type = cached_usb_adap_type;
+					usb_real_type = cached_usb_real_type;
+					usb_typec_compliant = cached_usb_typec_compliant;
+					usb_scope = cached_usb_scope;
+				} else if (status == 1u && (int32_t)curr < 0) {
 					status = 2u;    /* POWER_SUPPLY_STATUS_DISCHARGING */
 				}
-			}
-			/* NX789J returns USB_TEMP=0 when the connector thermistor is unpopulated; keep -2730 ("na"). */
-			if (battmgr_get(BATTMGR_USB_GET, USB_TEMP, &opt_val) && (int32_t)opt_val > 0) {
-				usb_temp_deci_c = (int32_t)opt_val;
-			}
-			if (battmgr_get(BATTMGR_BATTERY_GET, BATT_TYPEC_CC_ORIENT, &opt_val)) {
-				typec_cc_orient = (int32_t)opt_val;
-			}
-			battmgr_input_limit(usb_icl, usb_volt, ext_now);
-			if (round % 30 == 0 || full == 0) {
-				(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_FULL - off, &full);
-				(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_FULL_DESIGN - off, &design);
-				(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CYCLE_COUNT - off, &cycles);
+				usb_temp_deci_c = cached_usb_temp;
+				typec_cc_orient = cached_typec_cc_orient;
 			}
 			/* Record uncapped raw battery temp (0.1 C) & read-only BATT_HEALTH telemetry */
 			lck_mtx_lock(&battmgr_lock);
@@ -4524,7 +4657,8 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 				tell("adsp: battmgr: full charge %u uAh, as designed %u uAh, %u cycles\n", full, design, cycles);
 			}
 		}
-		woken = battmgr_wait((good && (battmgr_soon || woken)) ? BATTMGR_SOON_MS : BATTMGR_IDLE_MS);
+		panel_dark = (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off());
+		woken = battmgr_wait(battmgr_poll_interval_ms(good, battmgr_soon, woken, panel_dark));
 	}
 	}
 	battmgr.runs = false;

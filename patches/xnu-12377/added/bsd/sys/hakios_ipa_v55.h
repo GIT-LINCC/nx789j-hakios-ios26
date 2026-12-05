@@ -34,6 +34,8 @@ extern "C" {
 /* NX789J GIC SPI interrupts (SPI 655 is NX789J SM8750 specific; SM8650 used 654) */
 #define HAKIOS_IPA_IRQ_SPI              655u
 #define HAKIOS_GSI_IRQ_SPI              432u
+#define HAKIOS_IPA_IRQ_INTID            (32u + HAKIOS_IPA_IRQ_SPI)
+#define HAKIOS_GSI_IRQ_INTID            (32u + HAKIOS_GSI_IRQ_SPI)
 
 /* TrustZone PAS 15 firmware & carveouts */
 #define HAKIOS_IPA_PAS_ID               15u
@@ -451,6 +453,12 @@ struct hakios_ipa_ops {
 	             const uint8_t *tlv_payload, size_t tlv_len);
 	void     (*udelay)(void *ctx, uint32_t usec);
 	void     (*log_fn)(void *ctx, const char *msg);
+	uint64_t (*now_ms)(void *ctx);
+	int      (*gsi_irq_attach)(void *ctx, uint32_t intid, bool edge,
+	             void (*handler)(void *hctx, uint32_t intid), void *hctx);
+	void     (*gsi_irq_detach)(void *ctx, uint32_t intid);
+	void     (*gsi_irq_mask)(void *ctx, uint32_t intid);
+	void     (*gsi_irq_unmask)(void *ctx, uint32_t intid);
 };
 
 typedef void (*hakios_ipa_rx_fn)(void *ctx, uint8_t mux_id, uint8_t ip_ver,
@@ -498,6 +506,13 @@ struct hakios_ipa_stats {
 	uint32_t pdp_rx_pkts[HAKIOS_IPA_PDP_MAX];
 	uint32_t pdp_rx_bytes[HAKIOS_IPA_PDP_MAX];
 	uint32_t dad_ns_intercepted;
+	uint32_t gsi_irq_hard_cnt;
+	uint32_t gsi_irq_attached;
+	uint32_t gsi_irq_storm;
+	uint32_t gsi_irq_spurious_cnt;
+	uint32_t rx_ev_max_batch;
+	uint32_t pdp1_rx_max_gap_ms;
+	uint32_t pdp1_rx_gaps_gt60ms;
 };
 
 /* ---- Public Driver & Clean-Room Protocol API ------------------------------------------------ */
@@ -515,6 +530,12 @@ int      hakios_ipa_data_send(uint8_t mux_id, const uint8_t *pkt, size_t len);
 void     hakios_ipa_set_rx_cb(hakios_ipa_rx_fn cb, void *ctx);
 void     hakios_ipa_set_ipv6_dad_cb(hakios_ipa_ipv6_dad_fn cb, void *ctx);
 void     hakios_ipa_set_tx_wake_cb(hakios_ipa_wake_fn cb, void *ctx);
+void     hakios_ipa_set_rx_irq_wake_cb(hakios_ipa_wake_fn cb, void *ctx);
+bool     hakios_ipa_gsi_irq_is_ready(void);
+bool     hakios_ipa_gsi_irq_arm(void);
+bool     hakios_ipa_gsi_irq_disarm(void);
+void     hakios_ipa_gsi_irq_note_poll(bool irq_fired, uint32_t drained_events);
+uint32_t hakios_ipa_get_tx_pkts(void);
 uint32_t hakios_ipa_poll(void);
 void     hakios_ipa_handle_gsi_irq(void);
 void     hakios_ipa_handle_ipa_irq(void);

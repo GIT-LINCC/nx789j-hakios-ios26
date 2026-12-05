@@ -456,6 +456,15 @@ main(void)
 	hakios_dada_voice_params_for(2u, &vp);
 	assert(vp.speaker_route == 1u && vp.earpiece_mono_mix && vp.loopback_budget_ms == 100u);
 
+	/* 1b. Earpiece mono-mix MUST mirror to BOTH I2S slots (top 0x34 uses CHSEL=0b01 left slot pcm[2*i]) */
+	{
+		int16_t epcm[6] = { 20000, 0, 0, -16000, -32768, -32768 };
+		hakios_dada_earpiece_mono_mix(epcm, 3u);
+		assert(epcm[0] == 10000 && epcm[1] == 10000);
+		assert(epcm[2] == -8000 && epcm[3] == -8000);
+		assert(epcm[4] == -32768 && epcm[5] == -32768);
+	}
+
 	/* 2. Unified 5-way dynamic audio route arbitration */
 	hakios_dada_audio_plan_route(REDWOOD_AUDIO_ROUTE_SPEAKER, 0u, &rp);
 	assert(rp.route == 0u && rp.speaker_hw_route == 0u && rp.local_amp_allowed && rp.local_mic_allowed && !rp.earpiece_mono_mix);
@@ -970,6 +979,9 @@ static uint32_t g_kernel_voice_mode = 0;
 static uint32_t g_kernel_route = 0;
 static uint32_t g_kernel_voice_ioctl_calls = 0;
 static uint32_t g_kernel_voice_sysctl_calls = 0;
+static uint32_t g_kernel_vol_below = 0;
+static uint32_t g_kernel_vol_muted = 0;
+static uint32_t g_kernel_vol_calls = 0;
 static struct redwood_mic_config g_kernel_mic_cfg = { 0, 1, 1, 3, 0, 0 };
 static uint32_t g_kernel_mic_cfg_calls = 0;
 static uint32_t g_prop_changes = 0;
@@ -1080,7 +1092,15 @@ int host_ioctl(int fd, unsigned long req, ...) {
 	enum fd_kind k = (idx >= 0 && idx < FD_SLOTS) ? g_fd_kind[idx] : FD_FREE;
 	pthread_mutex_unlock(&g_fd_mtx);
 	if (k == FD_FREE) { errno = EBADF; return -1; }
-	if (req == REDWOOD_AUDIO_SET_VOLUME) return 0;
+	if (req == REDWOOD_AUDIO_SET_VOLUME) {
+		const struct redwood_audio_volume *v = (const struct redwood_audio_volume *)arg;
+		pthread_mutex_lock(&g_fd_mtx);
+		g_kernel_vol_below = v->below;
+		g_kernel_vol_muted = v->muted;
+		g_kernel_vol_calls++;
+		pthread_mutex_unlock(&g_fd_mtx);
+		return 0;
+	}
 	if (req == REDWOOD_AUDIO_SET_VOICE_MODE) {
 		if (!g_ioctl_voice_supported && k == FD_AUDIO) { errno = ENOTTY; return -1; }
 		g_kernel_voice_mode = *(const uint32_t *)arg;
@@ -1432,6 +1452,28 @@ main(void)
 		assert(get_u32(drv, OBJ_RECEIVER, 'sflt', 'glob') == 0u);
 		assert(get_u32(drv, OBJ_RECEIVER, 'pvpr', 'glob') == 1u);
 		assert(get_u32(drv, OBJ_RECEIVER_VOL, 'stdv', 'glob') == OBJ_RECEIVER);
+		/* VirtualAudio Device_Receiver_Aspen queries ('vdb#'/'vold', 'outp', 3) for Built-In Receiver ('prec'):
+		 * OBJ_RECEIVER_VOL MUST report element=3 and [-36, 0] dB, while OBJ_SPEAKER_VOL stays element=0 [-48, 0] dB! */
+		assert(get_u32(drv, OBJ_SPEAKER_VOL,  'cscp', 'glob') == 'outp');
+		assert(get_u32(drv, OBJ_SPEAKER_VOL,  'celm', 'glob') == 0u);
+		assert(get_u32(drv, OBJ_RECEIVER_VOL, 'cscp', 'glob') == 'outp');
+		assert(get_u32(drv, OBJ_RECEIVER_VOL, 'celm', 'glob') == 3u);
+		{
+			AudioObjectPropertyAddress rng_a = { 'lcdr', 'glob', 0 };
+			AudioValueRange spk_r = { 0, 0 }, rcv_r = { 0, 0 };
+			assert((*drv)->GetPropertyData(drv, OBJ_SPEAKER_VOL, 0, &rng_a, 0, NULL, sizeof(spk_r), &sz, &spk_r) == 0);
+			assert(sz == sizeof(spk_r) && fabs(spk_r.mMinimum - (-48.0)) < 1e-6 && fabs(spk_r.mMaximum) < 1e-6);
+			assert((*drv)->GetPropertyData(drv, OBJ_RECEIVER_VOL, 0, &rng_a, 0, NULL, sizeof(rcv_r), &sz, &rcv_r) == 0);
+			assert(sz == sizeof(rcv_r) && fabs(rcv_r.mMinimum - (-36.0)) < 1e-6 && fabs(rcv_r.mMaximum) < 1e-6);
+
+			AudioObjectPropertyAddress s2db_a = { 'lcsd', 'glob', 0 };
+			AudioObjectPropertyAddress db2s_a = { 'lcds', 'glob', 0 };
+			Float32 cv = 0.5f;
+			assert((*drv)->GetPropertyData(drv, OBJ_RECEIVER_VOL, 0, &s2db_a, 0, NULL, sizeof(cv), &sz, &cv) == 0);
+			assert(fabsf(cv - (-18.0f)) < 1e-4f);
+			assert((*drv)->GetPropertyData(drv, OBJ_RECEIVER_VOL, 0, &db2s_a, 0, NULL, sizeof(cv), &sz, &cv) == 0);
+			assert(fabsf(cv - 0.5f) < 1e-4f);
+		}
 		{
 			AudioObjectPropertyAddress mute4 = { 'mute', 'outp', 4 };
 			assert(!(*drv)->HasProperty(drv, OBJ_RECEIVER, 0, &mute4));
@@ -1439,13 +1481,21 @@ main(void)
 		UInt32 rcv_lat = get_u32(drv, OBJ_RECEIVER, 'ltnc', 'outp') + get_u32(drv, OBJ_RECEIVER_OUT, 'ltnc', 'glob');
 		assert(rcv_lat == 3360u); /* 70 ms jitter-safe call output (matches 1920 prefill + 2x960 in-flight) */
 
-		/* Receiver volume control updates shared kernel attenuation cleanly */
+		/* Independent Speaker vs Receiver volumes (reproduces exact call-entry sequence):
+		 * 1) Quiet Speaker media volume (0.25 -> -36.0 dB, below=288) sets kernel while Speaker active.
+		 * 2) VirtualAudio pre-sets Receiver volume (0.5 -> -18.0 dB, below=144) BEFORE StartIO(Receiver):
+		 *    must NOT clobber Speaker's live volume or leak Speaker's -36 dB into Receiver! */
 		AudioObjectPropertyAddress vol_a = { 'lcsv', 'glob', 0 };
-		Float32 v_half = 0.5f, v_full = 1.0f, v_read = 0.0f;
+		AudioObjectPropertyAddress voldb_a = { 'lcdv', 'glob', 0 };
+		Float32 v_spk_quiet = 0.25f, v_half = 0.5f, v_full = 1.0f, v_read = 0.0f;
+		assert((*drv)->SetPropertyData(drv, OBJ_SPEAKER_VOL, 0, &vol_a, 0, NULL, sizeof(v_spk_quiet), &v_spk_quiet) == 0);
+		assert(g_kernel_vol_below == 288u && g_kernel_vol_muted == 0u);
 		assert((*drv)->SetPropertyData(drv, OBJ_RECEIVER_VOL, 0, &vol_a, 0, NULL, sizeof(v_half), &v_half) == 0);
 		assert((*drv)->GetPropertyData(drv, OBJ_RECEIVER_VOL, 0, &vol_a, 0, NULL, sizeof(v_read), &sz, &v_read) == 0);
 		assert(fabsf(v_read - 0.5f) < 1e-4f);
-		assert((*drv)->SetPropertyData(drv, OBJ_RECEIVER_VOL, 0, &vol_a, 0, NULL, sizeof(v_full), &v_full) == 0);
+		assert((*drv)->GetPropertyData(drv, OBJ_SPEAKER_VOL, 0, &vol_a, 0, NULL, sizeof(v_read), &sz, &v_read) == 0);
+		assert(fabsf(v_read - 0.25f) < 1e-4f);
+		assert(g_kernel_vol_below == 288u); /* Receiver idle -> Speaker live volume preserved */
 
 		/* Receiver Tap Stream Input (OBJ_RECEIVER_IN) returns aligned VPIO reference loopback */
 		{
@@ -1458,12 +1508,26 @@ main(void)
 			}
 		}
 
-		/* Start Receiver + Codec: auto-switches to VOICE_EARPIECE (2) + ROUTE_RECEIVER (1), kernel AEC stays OFF (0) */
+		/* Start Receiver + Codec: auto-switches to VOICE_EARPIECE (2) + ROUTE_RECEIVER (1), kernel AEC stays OFF (0),
+		 * AND immediately pushes pre-set Receiver volume (-18.0 dB -> below=144) instead of Speaker's -36 dB (288)! */
 		g_audio_out_frames = 0;
 		g_capture_audio_writes = true;
 		assert((*drv)->StartIO(drv, OBJ_RECEIVER, 1) == 0);
 		assert((*drv)->StartIO(drv, OBJ_CODEC, 1) == 0);
 		assert(g_kernel_voice_mode == 2u && g_kernel_route == 1u && g_kernel_mic_cfg.aec_enable == 0u);
+		assert(g_kernel_vol_below == 144u && g_kernel_vol_muted == 0u);
+
+		/* Live Vol+ during Receiver call via SetPropertyData('lcdv') updates kernel immediately;
+		 * concurrent background Speaker volume edit does NOT overwrite active Receiver volume! */
+		{
+			Float32 db_up = -3.0f, db_max = 0.0f, v_spk_bg = 0.125f;
+			assert((*drv)->SetPropertyData(drv, OBJ_RECEIVER_VOL, 0, &voldb_a, 0, NULL, sizeof(db_up), &db_up) == 0);
+			assert(g_kernel_vol_below == 24u && g_kernel_vol_muted == 0u);
+			assert((*drv)->SetPropertyData(drv, OBJ_RECEIVER_VOL, 0, &voldb_a, 0, NULL, sizeof(db_max), &db_max) == 0);
+			assert(g_kernel_vol_below == 0u && g_kernel_vol_muted == 0u);
+			assert((*drv)->SetPropertyData(drv, OBJ_SPEAKER_VOL, 0, &vol_a, 0, NULL, sizeof(v_spk_bg), &v_spk_bg) == 0);
+			assert(g_kernel_vol_below == 0u); /* Receiver still owns kernel volume */
+		}
 
 		/* L-only voice PCM [16000, 0] MUST be mono-mirrored to [16000, 16000] so top amp 0x34 (slot 1) plays cleanly */
 		int16_t l_only[480 * 2], spk_bad[480 * 2];
@@ -1495,9 +1559,13 @@ main(void)
 		redwood_audio_test_poll_bt();
 		assert(g_kernel_route == 1u && redwood_audio_test_get_route() == 1u);
 
-		/* Handoff to speakerphone: StopIO(Receiver) while Speaker+Codec running switches smoothly to VOICE_SPEAKER (1) + SPEAKER (0) */
+		/* Handoff to speakerphone: StopIO(Receiver) while Speaker+Codec running switches smoothly to
+		 * VOICE_SPEAKER (1) + SPEAKER (0) AND immediately restores Speaker's own volume (0.125 -> -42 dB = 336)! */
 		assert((*drv)->StopIO(drv, OBJ_RECEIVER, 1) == 0);
 		assert(g_kernel_voice_mode == 1u && g_kernel_route == 0u);
+		assert(g_kernel_vol_below == 336u && g_kernel_vol_muted == 0u);
+		assert((*drv)->SetPropertyData(drv, OBJ_SPEAKER_VOL, 0, &vol_a, 0, NULL, sizeof(v_full), &v_full) == 0);
+		assert(g_kernel_vol_below == 0u);
 		assert((*drv)->DoIOOperation(drv, OBJ_SPEAKER, OBJ_SPEAKER_OUT, 1, 'rite', 480, NULL, spk_bad, NULL) == 0);
 		assert(g_audio_out_frames == 1440u && redwood_audio_test_ramp_gain() == 32768u);
 
@@ -1588,6 +1656,8 @@ def check_static_invariants() -> None:
     assert "REDWOOD_AUDIO_READ_REF" in plg
     assert "mic_drain_cond" in plg and "mic_active_readers" in plg
     assert 'CFSTR("Receiver")' in plg and "OBJECT_RECEIVER_VOLUME" in plg
+    assert "#define RECEIVER_VOLUME_ELEMENT  3u" in plg
+    assert "pcm[2 * i] = (int16_t)mix;" in dau
     assert "receiver_io_active" in plg and "kernel_aec_opt_in" in plg
     assert "WORD(d->object == OBJECT_SPEAKER);" in plg
 

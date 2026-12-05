@@ -83,7 +83,7 @@ static const uint8_t qualifier[] = {10, 6, 0x00, 0x02, 0xef, 0x02, 0x01, 64, 1, 
 
 /* Total config length = 9 + 66 + 66 = 141 (0x8d) bytes, 4 interfaces. */
 #define CONFIG_BYTES(mpslo, mpshi, dtype) \
-    9, dtype, 141, 0, 4, 1, 0, 0x80, 50, \
+    9, dtype, 141, 0, 4, 1, 0, 0x80, 250, \
     CDC_FUNC(0, 1, 0x81, 0x02, 0x82, mpslo, mpshi), \
     CDC_FUNC(2, 3, 0x83, 0x04, 0x84, mpslo, mpshi)
 
@@ -542,6 +542,9 @@ static int device_event(struct dwc3 *d, unsigned event)
             configure_ep(d, EP_OUT, DWC3_DEPCMD_TYPE_BULK, d->packet_size, 1) ||
             configure_ep(d, EP_DATA_IN, DWC3_DEPCMD_TYPE_BULK, d->packet_size, 1) ||
             configure_ep(d, EP_DATA_OUT, DWC3_DEPCMD_TYPE_BULK, d->packet_size, 1)) return -4;
+        /* Keep unused QMP SuperSpeed PHY in P3 low-power during HS/FS device operation. */
+        wr(d, DWC3_GUSB3PIPECTL(0),
+           rd(d, DWC3_GUSB3PIPECTL(0)) | DWC3_GUSB3PIPECTL_SUSPHY);
         return setup_phase(d);
     }
     if (event == DWC3_DEVT_EVNTOVERFLOW || event == DWC3_DEVT_ERRTICERR) return -7;
@@ -689,6 +692,10 @@ int dwc3_init(void *context, size_t context_bytes,
          DWC3_GCTL_GBLHIBERNATIONEN)) | DWC3_GCTL_PRTCAPDIR(DWC3_GCTL_PRTCAP_DEVICE));
     wr(d, DWC3_DCFG, (rd(d, DWC3_DCFG) & ~(DWC3_DCFG_SPEED_MASK | DWC3_DCFG_DEVADDR_MASK |
          DWC3_DCFG_LPM_CAP)) | DWC3_DCFG_HIGHSPEED);
+    /* P1-1: HS-only Device mode does not use QMP SuperSpeed SerDes; suspend PIPE3 PHY
+     * into P3 low power (bit 17). Never set USB2 GUSB2PHYCFG.SUSPHY or DCFG.LPM_CAP. */
+    wr(d, DWC3_GUSB3PIPECTL(0),
+       rd(d, DWC3_GUSB3PIPECTL(0)) | DWC3_GUSB3PIPECTL_SUSPHY);
     wr(d, DWC3_GEVNTADRLO(0), (uint32_t)dma_device);
     wr(d, DWC3_GEVNTADRHI(0), (uint32_t)(dma_device >> 32));
     wr(d, DWC3_GEVNTSIZ(0), EVENT_BYTES | (1u << 31));
@@ -825,6 +832,16 @@ void dwc3_snapshot(struct dwc3 *d, struct dwc3_snapshot *s)
     s->rx_overflow = d->rx_overflow;
     for (ep = 0; ep < EP_COUNT; ep++) if (d->active[ep]) s->active_endpoints |= 1u << ep;
 }
+void dwc3_irq_set_mask(struct dwc3 *d, int mask)
+{
+    if (!d || !d->initialized) return;
+    wr(d, DWC3_GEVNTSIZ(0), EVENT_BYTES | (mask ? (1u << 31) : 0u));
+}
+uint32_t dwc3_event_pending_bytes(struct dwc3 *d)
+{
+    if (!d || !d->running || d->failed) return 0u;
+    return rd(d, DWC3_GEVNTCOUNT(0)) & DWC3_GEVNTCOUNT_MASK;
+}
 int dwc3_stop(struct dwc3 *d)
 {
     unsigned ep;
@@ -832,12 +849,15 @@ int dwc3_stop(struct dwc3 *d)
     d->dtr = d->data_dtr = d->configured = 0;
     rx_reset(d);
     data_rings_reset(d);
+    wr(d, DWC3_GEVNTSIZ(0), EVENT_BYTES | (1u << 31));
     for (ep = 0; ep < EP_COUNT; ep++) {
         if (ep == 2u || ep == 6u) continue;
         if (ep < 2 && d->control_state != CTRL_IN_ACTIVE && d->control_state != CTRL_OUT_ACTIVE)
             continue;
         if (end_transfer(d, ep)) return -4;
     }
+    wr(d, DWC3_GUSB3PIPECTL(0),
+       rd(d, DWC3_GUSB3PIPECTL(0)) & ~DWC3_GUSB3PIPECTL_SUSPHY);
     wr(d, DWC3_DEVTEN, 0); wr(d, DWC3_DALEPENA, 0);
     wr(d, DWC3_DCTL, rd(d, DWC3_DCTL) & ~DWC3_DCTL_RUN_STOP);
     if (wait_mask(d, DWC3_DSTS, DWC3_DSTS_DEVCTRLHLT, DWC3_DSTS_DEVCTRLHLT)) return -3;

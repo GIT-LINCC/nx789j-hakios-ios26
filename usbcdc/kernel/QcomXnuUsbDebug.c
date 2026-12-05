@@ -37,6 +37,9 @@ extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys, vm_size_t size);
 #define USB_DSTS 0xc70cu
 #define USB_GHWPARAMS0 0xc140u
 #define USB_GUSB2PHYCFG 0xc200u
+#define USB_GEVNTSIZ0 0xc408u
+#define USB_GEVNTSIZ_INTMASK (1u << 31)
+#define USB_EVENT_BYTES 4096u
 #define USB_PHY_KEEP_AWAKE_MASK ((1u << 6) | (1u << 8))
 #define USB_RUN_STOP (1u << 31)
 #define PHY_MAP_BYTES 0x1000u
@@ -55,6 +58,8 @@ static uint8_t usb_tables[QUSB_DOMAIN_PT_BYTES] __attribute__((aligned(PAGE_BYTE
 static uint8_t usb_context[NATIVE_CONTEXT_BYTES] __attribute__((aligned(DWC3_CONTEXT_ALIGNMENT)));
 static volatile unsigned int usb_busy;
 static volatile unsigned int usb_host_suspended;
+static volatile unsigned int usb_irq_armed;
+static qcom_usb_irq_quiesce_cb usb_irq_quiesce_cb;
 static volatile unsigned int usb_diag_enabled, usb_diag_checkpoint, usb_diag_resetting, usb_diag_target;
 static volatile unsigned int usb_diag_mode, usb_diag_polling;
 static uint8_t usb_log_bytes[SOC_USB_LOG_BUFFER_BYTES];
@@ -1607,7 +1612,10 @@ size_t qcom_usb_debug_write(const void *bytes, size_t count)
     if (__atomic_load_n(&usb_host_suspended, __ATOMIC_ACQUIRE)) return accepted;
     if (native.status.phase != QCOM_USB_DEBUG_ACTIVE || !acquire(&flags)) return accepted;
     if (native.status.phase == QCOM_USB_DEBUG_ACTIVE) {
-        (void)poll_owned();
+        if (usb_diag_enabled || !__atomic_load_n(&usb_irq_armed, __ATOMIC_ACQUIRE) ||
+            dwc3_event_pending_bytes(native.core) == 0u) {
+            (void)poll_owned();
+        }
         /* Explicit diagnostic mode uses a 1ms flush window for a ready host so
          * the last character remains observable if a later kernel path
          * stops servicing USB. One bounded core operation may extend it.
@@ -1642,7 +1650,10 @@ void qcom_usb_debug_putc(char c)
     if (!qcom_usb_putc_should_poll(c, usb_diag_enabled, soc_usb_buffer_pending(&usb_log_buffer))) return;
     if (!acquire(&flags)) return;
     if (native.status.phase == QCOM_USB_DEBUG_ACTIVE) {
-        (void)poll_owned();
+        if (usb_diag_enabled || !__atomic_load_n(&usb_irq_armed, __ATOMIC_ACQUIRE) ||
+            dwc3_event_pending_bytes(native.core) == 0u) {
+            (void)poll_owned();
+        }
         if (usb_diag_enabled && native.status.phase == QCOM_USB_DEBUG_ACTIVE && dwc3_ready(native.core)) {
             uint64_t start = counter();
             unsigned int attempts = 128u;
@@ -1909,6 +1920,8 @@ void qcom_usb_debug_panic_drain(void)
     if (__atomic_load_n(&usb_host_suspended, __ATOMIC_ACQUIRE)) return;
     if (native.status.phase != QCOM_USB_DEBUG_ACTIVE || !acquire(&flags)) return;
     if (native.status.phase != QCOM_USB_DEBUG_ACTIVE) goto out;
+    __atomic_store_n(&usb_irq_armed, 0u, __ATOMIC_RELEASE);
+    if (native.core_initialized) dwc3_irq_set_mask(native.core, 1);
     {
         char *p = append_text(announcement, "\nQCOM USB PANIC pending_at_start=");
         p = append_decimal(p, soc_usb_buffer_pending(&usb_log_buffer) + dwc3_queued(native.core));
@@ -1964,6 +1977,12 @@ int qcom_usb_debug_stop(void)
         !native.status.vbus_owned && !native.status.phy_owned)
         goto out;
     native.deadline_active = 0;
+    __atomic_store_n(&usb_irq_armed, 0u, __ATOMIC_RELEASE);
+    if (native.core_initialized) dwc3_irq_set_mask(native.core, 1);
+    {
+        qcom_usb_irq_quiesce_cb qcb = __atomic_load_n(&usb_irq_quiesce_cb, __ATOMIC_ACQUIRE);
+        if (qcb) qcb(1);
+    }
     if ((native.core_initialized && dwc3_stop(native.core)) ||
         (!native.core_initialized && !halt_inherited())) {
         native.status.stop_failed = 1;
@@ -2011,10 +2030,21 @@ int qcom_usb_debug_suspend_for_host(void)
         __atomic_store_n(&usb_host_suspended, 0u, __ATOMIC_RELEASE);
         return 0;
     }
+    /* Silence DWC3 Event Buffer 0 + GIC SPI 165 before handing controller to xHCI Host. */
+    __atomic_store_n(&usb_irq_armed, 0u, __ATOMIC_RELEASE);
+    dwc3_irq_set_mask(native.core, 1);
+    {
+        qcom_usb_irq_quiesce_cb qcb = __atomic_load_n(&usb_irq_quiesce_cb, __ATOMIC_ACQUIRE);
+        if (qcb) qcb(1);
+    }
     /* Stop DWC3 device core cleanly while RETAINING SMMU SID 0x40 bypass lease. */
     if (dwc3_stop(native.core) || !halt_inherited()) {
         __atomic_store_n(&usb_host_suspended, 0u, __ATOMIC_RELEASE);
         release(flags);
+        {
+            qcom_usb_irq_quiesce_cb qcb = __atomic_load_n(&usb_irq_quiesce_cb, __ATOMIC_ACQUIRE);
+            if (qcb) qcb(0);
+        }
         return 0;
     }
     __atomic_store_n(&usb_data_ready_flag, 0u, __ATOMIC_RELEASE);
@@ -2067,7 +2097,76 @@ int qcom_usb_debug_resume_device(void)
         return 0;
     }
     native.status.phase = QCOM_USB_DEBUG_ACTIVE;
+    __atomic_store_n(&usb_irq_armed, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&usb_host_suspended, 0u, __ATOMIC_RELEASE);
     release(flags);
+    {
+        qcom_usb_irq_quiesce_cb qcb = __atomic_load_n(&usb_irq_quiesce_cb, __ATOMIC_ACQUIRE);
+        if (qcb) qcb(0);
+    }
     return 1;
+}
+
+void qcom_usb_debug_set_irq_quiesce_cb(qcom_usb_irq_quiesce_cb cb)
+{
+    __atomic_store_n(&usb_irq_quiesce_cb, cb, __ATOMIC_RELEASE);
+}
+
+int qcom_usb_debug_irq_top_half(void)
+{
+    volatile uint32_t *gevntsiz;
+    uint32_t cur;
+    if (__atomic_load_n(&usb_host_suspended, __ATOMIC_ACQUIRE) ||
+        native.status.phase != QCOM_USB_DEBUG_ACTIVE || !native.usb_va)
+        return 0;
+    __atomic_store_n(&usb_irq_armed, 0u, __ATOMIC_RELEASE);
+    gevntsiz = (volatile uint32_t *)(uintptr_t)(native.usb_va + USB_GEVNTSIZ0);
+    barrier(0);
+    cur = *gevntsiz;
+    *gevntsiz = USB_EVENT_BYTES | USB_GEVNTSIZ_INTMASK;
+    barrier(0);
+    return (cur & USB_GEVNTSIZ_INTMASK) == 0u ? 1 : 0;
+}
+
+int qcom_usb_debug_irq_arm(void)
+{
+    uint64_t flags;
+    int armed = 0;
+    if (__atomic_load_n(&usb_host_suspended, __ATOMIC_ACQUIRE) ||
+        native.status.phase != QCOM_USB_DEBUG_ACTIVE)
+        return 0;
+    if (!acquire(&flags)) return 0;
+    if (!__atomic_load_n(&usb_host_suspended, __ATOMIC_ACQUIRE) &&
+        native.status.phase == QCOM_USB_DEBUG_ACTIVE && native.core_initialized) {
+        int pending_evt = dwc3_event_pending_bytes(native.core) != 0u;
+        int pending_rx = dwc3_rx_pending(native.core) != 0u ||
+                         dwc3_data_rx_pending(native.core) != 0u;
+        int pending_log_tx = dwc3_ready(native.core) &&
+                             soc_usb_buffer_pending(&usb_log_buffer) != 0u;
+        int pending_data_tx = dwc3_data_ready(native.core) &&
+                              spsc_used(&usb_data_tx_spsc) != 0u;
+        if (!pending_evt && !pending_rx && !pending_log_tx && !pending_data_tx) {
+            __atomic_store_n(&usb_irq_armed, 1u, __ATOMIC_RELEASE);
+            dwc3_irq_set_mask(native.core, 0);
+            armed = 1;
+        } else {
+            __atomic_store_n(&usb_irq_armed, 0u, __ATOMIC_RELEASE);
+            dwc3_irq_set_mask(native.core, 1);
+        }
+    }
+    release(flags);
+    return armed;
+}
+
+void qcom_usb_debug_irq_disarm(void)
+{
+    uint64_t flags;
+    __atomic_store_n(&usb_irq_armed, 0u, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&usb_host_suspended, __ATOMIC_ACQUIRE) ||
+        !native.core_initialized)
+        return;
+    if (!acquire(&flags)) return;
+    if (!__atomic_load_n(&usb_host_suspended, __ATOMIC_ACQUIRE) && native.core_initialized)
+        dwc3_irq_set_mask(native.core, 1);
+    release(flags);
 }

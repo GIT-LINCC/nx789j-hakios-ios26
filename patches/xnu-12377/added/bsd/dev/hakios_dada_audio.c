@@ -258,7 +258,13 @@ hakios_dada_voice_params_for(uint32_t mode, struct hakios_dada_voice_params *out
 	}
 }
 
-/* Downmix stereo PCM into slot 1 (top earpiece amp 0x34) and mute slot 0 (bottom amp 0x35). */
+/*
+ * Downmix stereo PCM to mono and mirror into BOTH I2S slots (L & R).
+ * Stock NX789J aw882xx_acf.bin sets top earpiece amp 0x34 (dev=1) AW_I2SCTRL (0x06) = 0x34e8
+ * (CHSEL=0b01 = Left slot pcm[2*i]) for both Music and Receiver profile=10, while bottom amp
+ * 0x35 is hardware powered OFF & muted (PWDN|AMPPD|HMUTE) in Receiver route. Mirroring both
+ * slots guarantees audible earpiece output regardless of CHSEL and full-level VPIO reference.
+ */
 void
 hakios_dada_earpiece_mono_mix(int16_t *pcm, uint32_t frames)
 {
@@ -268,7 +274,7 @@ hakios_dada_earpiece_mono_mix(int16_t *pcm, uint32_t frames)
 	for (uint32_t i = 0; i < frames; i++) {
 		int32_t mix = ((int32_t)pcm[2 * i] + (int32_t)pcm[2 * i + 1]) / 2;
 
-		pcm[2 * i] = 0;
+		pcm[2 * i] = (int16_t)mix;
 		pcm[2 * i + 1] = (int16_t)mix;
 	}
 }
@@ -1679,8 +1685,19 @@ nx_amp_watcher_thread(void *arg __unused, wait_result_t wr_ __unused)
 		bool route_pending;
 		uint32_t sleep_ms;
 
+		bool vol_updated = false;
+
 		hakios_dada_voice_params_for(vmode, &vp);
 		hakios_dada_audio_plan_route(rmode, vmode, &rp);
+		if (redwood_audio_volume(&ex_now, &mut_now, &gen_now) && gen_now != vol_gen) {
+			vol_gen = gen_now;
+			extra = ex_now;
+			muted = mut_now;
+			vol_updated = true;
+			say("sound: iOS volume update: %s%u.%03u dB below cap (%u.%03u dB under Android)\n",
+			    muted ? "muted; " : "", extra / 8, extra % 8 * 125, (nx_below + extra) / 8,
+			    (nx_below + extra) % 8 * 125);
+		}
 		if (route_key != failed_route_key && rp.speaker_hw_route != cur_route && !given_up) {
 			/* Wait up to 25 ms for fill_period() 10 ms de-pop fade-out to reach zero before switching amps */
 			if (amps_on && __atomic_load_n(&feeder_running, __ATOMIC_ACQUIRE) &&
@@ -1690,14 +1707,23 @@ nx_amp_watcher_thread(void *arg __unused, wait_result_t wr_ __unused)
 				continue;
 			}
 			depop_wait_ticks = 0;
+			/*
+			 * Stop amps before reprogramming route profile so redwood_speaker_set_route()
+			 * never restarts the new route with the previous route's stale last_below
+			 * (e.g. blasting dual speakers at Receiver's 0 dB offset); the power-on path
+			 * immediately below restarts with the new route's exact (nx_below + extra).
+			 */
+			if (amps_on) {
+				redwood_speaker_stop();
+				amps_on = false;
+				dtx_hold_counted = false;
+			}
 			if (redwood_speaker_set_route(rp.speaker_hw_route)) {
 				cur_route = rp.speaker_hw_route;
 				failed_route_key = 0xffffffffu;
-				if (!rp.local_amp_allowed) {
-					amps_on = false;
-					dtx_hold_counted = false;
+				if (!rp.local_amp_allowed || muted) {
 					redwood_guard_attenuation(REDWOOD_GUARD_SILENT);
-				} else if (amps_on) {
+				} else {
 					redwood_guard_attenuation(nx_below + extra);
 				}
 			} else if (!redwood_speaker_healthy()) {
@@ -1710,13 +1736,7 @@ nx_amp_watcher_thread(void *arg __unused, wait_result_t wr_ __unused)
 			}
 		}
 
-		if (redwood_audio_volume(&ex_now, &mut_now, &gen_now) && gen_now != vol_gen) {
-			vol_gen = gen_now;
-			extra = ex_now;
-			muted = mut_now;
-			say("sound: iOS volume update: %s%u.%03u dB below cap (%u.%03u dB under Android)\n",
-			    muted ? "muted; " : "", extra / 8, extra % 8 * 125, (nx_below + extra) / 8,
-			    (nx_below + extra) % 8 * 125);
+		if (vol_updated) {
 			if (muted || !rp.local_amp_allowed) {
 				redwood_guard_attenuation(REDWOOD_GUARD_SILENT);
 				if (amps_on) {

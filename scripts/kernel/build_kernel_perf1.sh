@@ -423,6 +423,8 @@ defined = subprocess.check_output([nm_bin, "-U", str(archive)], text=True)
 for sym in (
     "_qcom_usb_debug_init", "_qcom_usb_debug_stop",
     "_qcom_usb_debug_suspend_for_host", "_qcom_usb_debug_resume_device", "_qcom_usb_debug_is_suspended",
+    "_qcom_usb_debug_set_irq_quiesce_cb", "_qcom_usb_debug_irq_top_half",
+    "_qcom_usb_debug_irq_arm", "_qcom_usb_debug_irq_disarm",
     "_qusb_hc_init", "_qusb_hc_set_role", "_qusb_hc_bind_config",
     "_qusb_uac2_set_sample_rate", "_qusb_hid_decode_gamepad", "_qusb_msc_probe",
 ):
@@ -738,6 +740,8 @@ mandatory = [
     obj_root / "bsd/DEVELOPMENT/vfs_syscalls.o",
     obj_root / "bsd/DEVELOPMENT/bsd_init.o",
 ]
+if (usbcdc_dir / "Dwc3.o").is_file():
+    mandatory.append(usbcdc_dir / "Dwc3.o")
 if (usbcdc_dir / "QcomXnuUsbDebug.o").is_file():
     mandatory.append(usbcdc_dir / "QcomXnuUsbDebug.o")
 if (usbcdc_dir / "UsbHostClass.o").is_file():
@@ -1001,6 +1005,10 @@ groups = {
         "_hakios_dada_cpu_panel_wake",
         "_hakios_nx789j_touch_panel_wake",
         "_hakios_fb_panel_wake",
+        "_qcom_usb_debug_set_irq_quiesce_cb",
+        "_qcom_usb_debug_irq_top_half",
+        "_qcom_usb_debug_irq_arm",
+        "_qcom_usb_debug_irq_disarm",
     ],
     "gpu_g11_zpool": [
         "__ZL24redwood_gpu_zpool_workerPvi",
@@ -1054,6 +1062,7 @@ if [ "$SKIP_TESTS" -eq 0 ]; then
     scripts/kernel/test_sysopt_wave9_host.py \
     scripts/kernel/test_audio_adsp_idle_host.py \
     scripts/kernel/test_v22_usb_torch_idle_host.py \
+    scripts/kernel/test_v23_usb_battmgr_qmp_host.py \
     scripts/kernel/test_p1_t124_host.py \
     scripts/kernel/test_gpu_g9_host.py \
     scripts/kernel/test_gpu_g11_host.py \

@@ -171,6 +171,19 @@ struct hw_emu {
 	pthread_mutex_t emu_lock;
 	bool            stress_verify_wire;
 	uint32_t        stress_wire_bad;
+
+	/* Deterministic clock & GICv3 SPI 432 (INTID 464) mock */
+	uint64_t        now_ms_val;
+	bool            irq_attached;
+	bool            irq_masked;
+	bool            irq_edge;
+	uint32_t        irq_intid;
+	void            (*irq_handler)(void *hctx, uint32_t intid);
+	void           *irq_hctx;
+	uint32_t        irq_attach_cnt;
+	uint32_t        irq_detach_cnt;
+	uint32_t        irq_mask_cnt;
+	uint32_t        irq_unmask_cnt;
 };
 
 static struct hw_emu *g_emu_ptr;
@@ -907,6 +920,59 @@ emu_init(struct hw_emu *e, uint16_t sram_baddr_words)
 	}
 }
 
+static uint64_t
+emu_now_ms(void *ctx)
+{
+	struct hw_emu *e = (struct hw_emu *)ctx;
+	return e->now_ms_val;
+}
+
+static int
+emu_gsi_irq_attach(void *ctx, uint32_t intid, bool edge,
+    void (*handler)(void *hctx, uint32_t intid), void *hctx)
+{
+	struct hw_emu *e = (struct hw_emu *)ctx;
+	assert(handler != NULL);
+	e->irq_attached = true;
+	e->irq_masked = false; /* mirrors gic_v3_spi_attach() unmasking before caller masks */
+	e->irq_intid = intid;
+	e->irq_edge = edge;
+	e->irq_handler = handler;
+	e->irq_hctx = hctx;
+	e->irq_attach_cnt++;
+	return 0;
+}
+
+static void
+emu_gsi_irq_detach(void *ctx, uint32_t intid)
+{
+	struct hw_emu *e = (struct hw_emu *)ctx;
+	assert(e->irq_intid == intid);
+	e->irq_attached = false;
+	e->irq_masked = true;
+	e->irq_handler = NULL;
+	e->irq_hctx = NULL;
+	e->irq_detach_cnt++;
+}
+
+static void
+emu_gsi_irq_mask(void *ctx, uint32_t intid)
+{
+	struct hw_emu *e = (struct hw_emu *)ctx;
+	assert(intid == HAKIOS_GSI_IRQ_INTID);
+	e->irq_masked = true;
+	e->irq_mask_cnt++;
+}
+
+static void
+emu_gsi_irq_unmask(void *ctx, uint32_t intid)
+{
+	struct hw_emu *e = (struct hw_emu *)ctx;
+	assert(intid == HAKIOS_GSI_IRQ_INTID);
+	e->irq_masked = false;
+	e->irq_unmask_cnt++;
+}
+
 static void
 build_ops(struct hakios_ipa_ops *ops)
 {
@@ -924,6 +990,11 @@ build_ops(struct hakios_ipa_ops *ops)
 	ops->qmi_send = emu_qmi_send;
 	ops->udelay = emu_udelay;
 	ops->log_fn = emu_log;
+	ops->now_ms = emu_now_ms;
+	ops->gsi_irq_attach = emu_gsi_irq_attach;
+	ops->gsi_irq_detach = emu_gsi_irq_detach;
+	ops->gsi_irq_mask = emu_gsi_irq_mask;
+	ops->gsi_irq_unmask = emu_gsi_irq_unmask;
 }
 
 static size_t
@@ -2459,6 +2530,143 @@ test_volte_qci1_ab_pingpong_and_lockless_rx_tx_wake(void)
 	printf("  [PASS] Suite M: VoLTE QCI-1 A/B ping-pong UL filter, 0x25/26/2D/37, lockless RX & TX wake\n");
 }
 
+struct v23_wake_ctx {
+	uint32_t wakes;
+};
+
+static void
+v23_rx_irq_wake_cb(void *ctx)
+{
+	struct v23_wake_ctx *wc = (struct v23_wake_ctx *)ctx;
+	assert(g_ipa_rx_lock_held == 0 && g_ipa_tx_lock_held == 0);
+	wc->wakes++;
+}
+
+static void
+test_v23_gsi_irq_rx32_and_pdp1_gaps(void)
+{
+	struct hw_emu *e = g_emu_ptr;
+	struct hakios_ipa_ops ops;
+	struct v23_wake_ctx wc;
+	struct hakios_ipa_stats st;
+
+	assert(IPA_MODEM_RX_SLOTS == 32u);
+	assert(HAKIOS_GSI_IRQ_INTID == 464u);
+	assert(HAKIOS_IPA_IRQ_INTID == 687u);
+
+	hakios_ipa_reset_for_test();
+	emu_init(e, 0u);
+	e->now_ms_val = 1000ULL;
+	memset(&wc, 0, sizeof(wc));
+	build_ops(&ops);
+
+	assert(hakios_ipa_init(&ops, e) == 0);
+	hakios_ipa_set_rx_irq_wake_cb(v23_rx_irq_wake_cb, &wc);
+	assert(hakios_ipa_hw_start() == 0);
+
+	/* Phase 1 attaches level-triggered SPI 432 (INTID 464) and masks it immediately */
+	assert(e->irq_attached && e->irq_masked && !e->irq_edge && e->irq_intid == HAKIOS_GSI_IRQ_INTID);
+	assert(!hakios_ipa_gsi_irq_is_ready());
+	assert(!hakios_ipa_gsi_irq_arm());
+
+	/* Complete QMI IPA handshake -> DATA_READY */
+	hakios_ipa_on_mpss_qmi_server(0u, 99u, true);
+	uint8_t qmsg[64];
+	uint8_t rsp_tlvs[15] = {
+		0x02u, 0x04u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+		0x12u, 0x01u, 0x00u, 0x00u,
+		0x10u, 0x04u, 0x00u, 0x18u,
+	};
+	size_t qlen = build_qmi_msg(qmsg, HAKIOS_QMI_CTRL_RSP, 1u,
+	    HAKIOS_QMI_IPA_MSG_INIT_MODEM_DRV, rsp_tlvs, 11u);
+	assert(hakios_ipa_on_qmi_msg(0u, 99u, qmsg, qlen) == 0);
+	assert(hakios_ipa_gsi_irq_is_ready());
+	assert(hakios_ipa_set_pdp_family_state(2u, 6u, true, 1428u) == 0);
+
+	/* 1. 32-slot RX burst headroom (> old 16-slot limit) */
+	uint8_t rtp6[80];
+	make_ipv6_tcp(rtp6, sizeof(rtp6), 0x42u);
+	uint8_t qframe[128];
+	size_t qflen = 0u;
+	assert(hakios_qmap_encap(HAKIOS_QMAP_MODE_V5, false, 2u, rtp6, sizeof(rtp6),
+	    qframe, sizeof(qframe), &qflen) == 0);
+	for (uint32_t i = 0u; i < 24u; i++) {
+		emu_inject_modem_rx(e, qframe, qflen);
+	}
+	assert(hakios_ipa_poll() == 24u);
+	hakios_ipa_get_stats(&st);
+	assert(st.pdp_rx_pkts[1] == 24u && st.rx_drops == 0u && st.rx_ev_max_batch == 24u);
+
+	/* 2. pdp_ip1 RX inter-arrival gap telemetry (ignores >5s inter-call idle gaps) */
+	e->now_ms_val = 1020ULL;
+	emu_inject_modem_rx(e, qframe, qflen);
+	assert(hakios_ipa_poll() == 1u);
+	e->now_ms_val = 1200ULL; /* +180 ms -> g60=1, mgap=180 */
+	emu_inject_modem_rx(e, qframe, qflen);
+	assert(hakios_ipa_poll() == 1u);
+	e->now_ms_val = 1420ULL; /* +220 ms -> g60=2, mgap=220 */
+	emu_inject_modem_rx(e, qframe, qflen);
+	assert(hakios_ipa_poll() == 1u);
+	e->now_ms_val = 9500ULL; /* +8080 ms (>5000 ms idle) -> ignored */
+	emu_inject_modem_rx(e, qframe, qflen);
+	assert(hakios_ipa_poll() == 1u);
+	e->now_ms_val = 9520ULL; /* +20 ms */
+	emu_inject_modem_rx(e, qframe, qflen);
+	assert(hakios_ipa_poll() == 1u);
+	hakios_ipa_get_stats(&st);
+	assert(st.pdp1_rx_max_gap_ms == 220u && st.pdp1_rx_gaps_gt60ms == 2u);
+	char sbuf[512];
+	assert(hakios_ipa_format_stats(sbuf, sizeof(sbuf)) > 0u);
+	assert(strstr(sbuf, "pdp1_gap(max=220,g60=2)") != NULL);
+	assert(strstr(sbuf, "rx_mb=24") != NULL);
+	assert(strstr(sbuf, "gsi_irq(h=0,a=1,s=0,sp=0)") != NULL);
+
+	/* 3. Pending event prevents arming (race-free re-check) */
+	emu_inject_modem_rx(e, qframe, qflen);
+	assert(!hakios_ipa_gsi_irq_arm());
+	assert(e->irq_masked);
+	assert(hakios_ipa_poll() == 1u);
+
+	/* 4. Live GSI SPI 464 arm -> hard-IRQ top-half mask + lockless wake -> disarm -> drain */
+	assert(hakios_ipa_gsi_irq_arm());
+	assert(!e->irq_masked);
+	emu_inject_modem_rx(e, qframe, qflen);
+	e->irq_handler(e->irq_hctx, HAKIOS_GSI_IRQ_INTID);
+	assert(e->irq_masked && wc.wakes == 1u);
+	assert(hakios_ipa_gsi_irq_disarm());
+	assert(hakios_ipa_poll() == 1u);
+	hakios_ipa_gsi_irq_note_poll(true, 1u);
+	hakios_ipa_get_stats(&st);
+	assert(st.gsi_irq_hard_cnt == 1u && st.gsi_irq_attached == 1u && st.gsi_irq_storm == 0u);
+
+	/* 5. Lockless hakios_ipa_get_tx_pkts() */
+	assert(hakios_ipa_data_send(2u, rtp6, sizeof(rtp6)) == 0);
+	assert(hakios_ipa_data_send(2u, rtp6, sizeof(rtp6)) == 0);
+	assert(hakios_ipa_get_tx_pkts() == 2u);
+	assert(hakios_ipa_poll() >= 2u);
+
+	/* 6. Spurious-IRQ storm guard (8 consecutive empty IRQ wakes -> auto-detach & poll fallback) */
+	for (uint32_t i = 0u; i < IPA_GSI_IRQ_SPURIOUS_LIMIT; i++) {
+		assert(hakios_ipa_gsi_irq_arm());
+		e->irq_handler(e->irq_hctx, HAKIOS_GSI_IRQ_INTID);
+		bool fired = hakios_ipa_gsi_irq_disarm();
+		assert(fired);
+		hakios_ipa_gsi_irq_note_poll(fired, 0u);
+	}
+	assert(!e->irq_attached && !hakios_ipa_gsi_irq_is_ready() && !hakios_ipa_gsi_irq_arm());
+	hakios_ipa_get_stats(&st);
+	assert(st.gsi_irq_storm == 1u && st.gsi_irq_attached == 0u && st.gsi_irq_spurious_cnt == IPA_GSI_IRQ_SPURIOUS_LIMIT);
+
+	/* Polling fallback continues delivering packets cleanly after storm guard */
+	emu_inject_modem_rx(e, qframe, qflen);
+	assert(hakios_ipa_poll() == 1u);
+
+	hakios_ipa_set_rx_irq_wake_cb(NULL, NULL);
+	assert(hakios_ipa_quiesce(true) == 0);
+	assert(e->dma_allocs == e->dma_frees);
+	printf("  [PASS] Suite N: v23 GSI SPI 432 (INTID 464) arm/disarm/storm-guard, RX_SLOTS=32 & pdp1 gap telemetry\n");
+}
+
 int
 main(void)
 {
@@ -2474,6 +2682,7 @@ main(void)
 	test_sm8750_edge_guards();
 	test_ipv6_dad_ns_interception();
 	test_volte_qci1_ab_pingpong_and_lockless_rx_tx_wake();
+	test_v23_gsi_irq_rx32_and_pdp1_gaps();
 
 	free(emu);
 	printf("ALL_IPA_V55_HOST_TESTS_PASS\n");
@@ -2572,6 +2781,8 @@ def check_static_invariants() -> None:
         assert fbody.rindex("ipa_rx_unlock();") < fbody.index("ipa_rx_batch_flush_unlocked("), (
             f"{fn_name} must flush RX batch strictly after ipa_rx_unlock()"
         )
+    assert "IPA_MODEM_RX_SLOTS              32u" in src, "IPA_MODEM_RX_SLOTS must be 32u in v23"
+    assert "HAKIOS_GSI_IRQ_INTID            (32u + HAKIOS_GSI_IRQ_SPI)" in hdr, "missing HAKIOS_GSI_IRQ_INTID"
     print("  PASS: clean-room, zero ml_io_unmap, zero LUN5/UFS, read-only sysctl, bb_ipa=0 default, 1x RX stats, lockless ifnet_input & SM8750 constants verified")
 
 
@@ -2707,6 +2918,12 @@ def check_xnu_shadow_compile() -> None:
         assert "_hakios_ipa_parse_ipv6_dad_ns" in defs, "missing _hakios_ipa_parse_ipv6_dad_ns export"
         assert "_hakios_ipa_set_ipv6_dad_cb" in defs, "missing _hakios_ipa_set_ipv6_dad_cb export"
         assert "_hakios_ipa_set_tx_wake_cb" in defs, "missing _hakios_ipa_set_tx_wake_cb export"
+        assert "_hakios_ipa_set_rx_irq_wake_cb" in defs, "missing _hakios_ipa_set_rx_irq_wake_cb export"
+        assert "_hakios_ipa_gsi_irq_is_ready" in defs, "missing _hakios_ipa_gsi_irq_is_ready export"
+        assert "_hakios_ipa_gsi_irq_arm" in defs, "missing _hakios_ipa_gsi_irq_arm export"
+        assert "_hakios_ipa_gsi_irq_disarm" in defs, "missing _hakios_ipa_gsi_irq_disarm export"
+        assert "_hakios_ipa_gsi_irq_note_poll" in defs, "missing _hakios_ipa_gsi_irq_note_poll export"
+        assert "_hakios_ipa_get_tx_pkts" in defs, "missing _hakios_ipa_get_tx_pkts export"
 
         u_out = subprocess.run([llvm_nm, "-u", str(ipa_o)], capture_output=True, text=True, check=True).stdout
         undefs = {ln.strip() for ln in u_out.splitlines() if ln.strip()}

@@ -462,7 +462,7 @@ index ffe7ce0..69dad69 100644
  	}
  #endif /* DEVFS */
  
-@@ -1109,11 +1131,332 @@ bsdinit_task(void)
+@@ -1109,11 +1131,468 @@ bsdinit_task(void)
  	lock_trace = 1;
  }
  
@@ -470,16 +470,28 @@ index ffe7ce0..69dad69 100644
 +extern processor_t thread_bind(processor_t processor);
 +extern void thread_terminate_self(void);
 +extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
++extern bool hakios_soc_is_sm8750(void) __attribute__((weak));
++extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge,
++    void (*handler)(void *context, uint32_t intid), void *context) __attribute__((weak));
++extern void gic_v3_spi_detach(uint32_t intid) __attribute__((weak));
++extern void gic_v3_spi_mask(uint32_t intid) __attribute__((weak));
++extern void gic_v3_spi_unmask(uint32_t intid) __attribute__((weak));
 +
 +static unsigned int qcom_usb_worker_state;
 +static volatile uint32_t qcom_usb_wake_seq;
 +static volatile kern_return_t qcom_usb_worker_start_result;
 +static unsigned int qcom_usb_reboot_state;
++static volatile uint32_t qcom_usb_irq_spurious_streak;
++static volatile uint32_t qcom_usb_irq_storm_disabled;
++
++#define QCOM_USB_SM8750_DWC3_INTID      165u
++#define QCOM_USB_IRQ_IDLE_POLL_US       500000u
++#define QCOM_USB_IRQ_SPURIOUS_LIMIT     8u
 +
 +/* ---- Pure v22 USB worker dark-idle cadence helper (host-testable, FP_ARITH=0) ---- */
 +#define QCOM_USB_DARK_IDLE_AFTER_MS     2000u
 +#define QCOM_USB_IDLE_POLL_US           5000u
-+#define QCOM_USB_DARK_IDLE_POLL_US      20000u
++#define QCOM_USB_DARK_IDLE_POLL_US      50000u
 +
 +static inline uint32_t
 +qcom_usb_worker_sleep_us(unsigned int active_burst, bool panel_dark,
@@ -534,11 +546,82 @@ index ffe7ce0..69dad69 100644
 +}
 +/* ---- End pure v22 USB worker dark-idle cadence helper ---- */
 +
++/* ---- Pure v23 USB worker IRQ + polling cadence helper (host-testable, FP_ARITH=0) ---- */
++static inline bool
++qcom_usb_worker_v23_had_activity(unsigned int active_burst, uint32_t last_poll_events,
++    uint32_t rx_pending, uint64_t buffer_replayed, uint64_t prev_replayed,
++    uint64_t control_replies, uint64_t prev_ctl_replies, size_t data_rx_pending,
++    uint32_t wake_seq_now, uint32_t wake_seq_before)
++{
++	/* Passive COM6 console TX drain (buffer_replayed delta + its EP_IN completion)
++	 * must NOT pin dark-idle polling at 200 Hz; only real host RX/control/non-TX events do. */
++	bool non_tx_event = (last_poll_events != 0u) && (buffer_replayed == prev_replayed);
++	return (active_burst != 0u) || non_tx_event || (rx_pending != 0u) ||
++	    (control_replies != prev_ctl_replies) || (data_rx_pending != 0u) ||
++	    (wake_seq_now != wake_seq_before);
++}
++
++static inline uint32_t
++qcom_usb_worker_v23_sleep_us(unsigned int active_burst, bool panel_dark,
++    bool had_activity, bool irq_armed, bool suspended, uint32_t *idle_ms_inout)
++{
++	if (suspended) {
++		return QCOM_USB_IRQ_IDLE_POLL_US;
++	}
++	if (active_burst >= 2u) {
++		if (idle_ms_inout != NULL) {
++			*idle_ms_inout = 0u;
++		}
++		return 100u;
++	}
++	if (active_burst != 0u) {
++		if (idle_ms_inout != NULL) {
++			*idle_ms_inout = 0u;
++		}
++		return 1000u;
++	}
++	if (irq_armed && !had_activity) {
++		return QCOM_USB_IRQ_IDLE_POLL_US;
++	}
++	return qcom_usb_worker_sleep_us(active_burst, panel_dark, had_activity, idle_ms_inout);
++}
++/* ---- End pure v23 USB worker IRQ + polling cadence helper ---- */
++
 +void
 +qcom_usb_wake_worker(void)
 +{
 +	__atomic_add_fetch(&qcom_usb_wake_seq, 1u, __ATOMIC_RELEASE);
 +	thread_wakeup((event_t)&qcom_usb_worker_state);
++}
++
++static void
++qcom_usb_irq_quiesce(int quiesce)
++{
++	if (gic_v3_spi_mask == NULL || gic_v3_spi_unmask == NULL) {
++		return;
++	}
++	if (quiesce) {
++		gic_v3_spi_mask(QCOM_USB_SM8750_DWC3_INTID);
++	} else if (!__atomic_load_n(&qcom_usb_irq_storm_disabled, __ATOMIC_ACQUIRE)) {
++		gic_v3_spi_unmask(QCOM_USB_SM8750_DWC3_INTID);
++	}
++}
++
++static void
++qcom_usb_dwc3_irq(__unused void *context, uint32_t intid)
++{
++	if (qcom_usb_debug_irq_top_half()) {
++		__atomic_store_n(&qcom_usb_irq_spurious_streak, 0u, __ATOMIC_RELAXED);
++	} else {
++		uint32_t streak = __atomic_add_fetch(&qcom_usb_irq_spurious_streak, 1u, __ATOMIC_RELAXED);
++		if (streak >= QCOM_USB_IRQ_SPURIOUS_LIMIT) {
++			if (gic_v3_spi_mask != NULL) {
++				gic_v3_spi_mask(intid);
++			}
++			__atomic_store_n(&qcom_usb_irq_storm_disabled, 1u, __ATOMIC_RELEASE);
++		}
++	}
++	qcom_usb_wake_worker();
 +}
 +
 +static bool
@@ -709,17 +792,50 @@ index ffe7ce0..69dad69 100644
 +		}
 +	}
 +	{
++		int usb_irq_en = 1;
++		bool irq_attached = false;
++		bool irq_storm_logged = false;
++		unsigned int arm_retries = 0u;
 +		uint32_t dark_idle_ms = 0u;
 +		uint64_t prev_replayed = status.buffer_replayed;
 +		uint64_t prev_ctl_replies = status.control_replies;
 +
++		(void)PE_parse_boot_argn("usb_irq", &usb_irq_en, sizeof(usb_irq_en));
++		if (usb_irq_en != 0 &&
++		    hakios_soc_is_sm8750 != NULL && hakios_soc_is_sm8750() &&
++		    gic_v3_spi_attach != NULL && gic_v3_spi_detach != NULL &&
++		    gic_v3_spi_mask != NULL && gic_v3_spi_unmask != NULL) {
++			qcom_usb_debug_irq_disarm();
++			__atomic_store_n(&qcom_usb_irq_spurious_streak, 0u, __ATOMIC_RELEASE);
++			__atomic_store_n(&qcom_usb_irq_storm_disabled, 0u, __ATOMIC_RELEASE);
++			if (gic_v3_spi_attach(QCOM_USB_SM8750_DWC3_INTID, false,
++			    qcom_usb_dwc3_irq, NULL) == KERN_SUCCESS) {
++				qcom_usb_debug_set_irq_quiesce_cb(qcom_usb_irq_quiesce);
++				irq_attached = true;
++			}
++		}
++		printf("QCOM USB IRQ intid=%u enabled=%d attached=%d idle_us=%u\n",
++		    QCOM_USB_SM8750_DWC3_INTID, usb_irq_en, irq_attached ? 1 : 0,
++		    irq_attached ? QCOM_USB_IRQ_IDLE_POLL_US : QCOM_USB_DARK_IDLE_POLL_US);
++
 +		for (;;) {
 +			uint32_t wake_seq, sleep_us;
 +			unsigned int active_burst;
-+			bool panel_dark, had_activity, woken_early;
++			bool panel_dark, had_activity, woken_early, suspended, irq_armed;
 +
 +			if (panic_active()) {
 +				break;
++			}
++			if (irq_attached && __atomic_load_n(&qcom_usb_irq_storm_disabled, __ATOMIC_ACQUIRE)) {
++				qcom_usb_debug_set_irq_quiesce_cb(NULL);
++				qcom_usb_debug_irq_disarm();
++				gic_v3_spi_detach(QCOM_USB_SM8750_DWC3_INTID);
++				irq_attached = false;
++				if (!irq_storm_logged) {
++					irq_storm_logged = true;
++					printf("QCOM USB IRQ storm guard triggered on intid=%u; polling fallback\n",
++					    QCOM_USB_SM8750_DWC3_INTID);
++				}
 +			}
 +			wake_seq = __atomic_load_n(&qcom_usb_wake_seq, __ATOMIC_ACQUIRE);
 +			qcom_usb_debug_poll();
@@ -732,20 +848,40 @@ index ffe7ce0..69dad69 100644
 +			}
 +			active_burst = (unsigned int)qcom_usb_debug_poll_active();
 +			panel_dark = (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off());
-+			had_activity = (active_burst != 0u) ||
-+			    (status.last_poll_events != 0u) ||
-+			    (status.rx_pending != 0u) ||
-+			    (status.buffer_replayed != prev_replayed) ||
-+			    (status.control_replies != prev_ctl_replies) ||
-+			    (qcom_usb_data_rx_pending() != 0u) ||
-+			    (__atomic_load_n(&qcom_usb_wake_seq, __ATOMIC_ACQUIRE) != wake_seq);
++			suspended = (qcom_usb_debug_is_suspended() != 0);
++			had_activity = qcom_usb_worker_v23_had_activity(active_burst,
++			    status.last_poll_events, status.rx_pending,
++			    status.buffer_replayed, prev_replayed,
++			    status.control_replies, prev_ctl_replies,
++			    qcom_usb_data_rx_pending(),
++			    __atomic_load_n(&qcom_usb_wake_seq, __ATOMIC_ACQUIRE), wake_seq);
 +			prev_replayed = status.buffer_replayed;
 +			prev_ctl_replies = status.control_replies;
-+			sleep_us = qcom_usb_worker_sleep_us(active_burst, panel_dark,
-+			    had_activity, &dark_idle_ms);
++			irq_armed = false;
++			if (irq_attached && !suspended && active_burst == 0u && !had_activity) {
++				if (qcom_usb_debug_irq_arm() != 0) {
++					irq_armed = true;
++					arm_retries = 0u;
++				} else if (arm_retries < 4u) {
++					arm_retries++;
++					continue;
++				}
++			} else {
++				arm_retries = 0u;
++			}
++			sleep_us = qcom_usb_worker_v23_sleep_us(active_burst, panel_dark,
++			    had_activity, irq_armed, suspended, &dark_idle_ms);
 +			woken_early = qcom_usb_worker_wait_us(sleep_us, wake_seq);
++			if (irq_armed) {
++				qcom_usb_debug_irq_disarm();
++			}
 +			qcom_usb_worker_idle_advance(&dark_idle_ms, sleep_us, panel_dark,
 +			    had_activity, woken_early);
++		}
++		if (irq_attached) {
++			qcom_usb_debug_set_irq_quiesce_cb(NULL);
++			qcom_usb_debug_irq_disarm();
++			gic_v3_spi_detach(QCOM_USB_SM8750_DWC3_INTID);
 +		}
 +	}
 +

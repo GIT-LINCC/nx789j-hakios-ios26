@@ -1403,6 +1403,75 @@ test_screen_off_idle_backoff(void)
 	printf("  [PASS] P0-3 screen-off idle backoff (5->30 ms, SMP2P 10->80 ms, instant TX/RX/screen-on exit)\n");
 }
 
+static uint32_t
+sim_hakios_rpmh_bcm_kbps(uint64_t kbps, uint32_t cmd_db_unit)
+{
+	if (kbps == 0ULL || cmd_db_unit == 0U) {
+		return 0U;
+	}
+	uint64_t v = kbps * 1000ULL;
+	v = (v < (uint64_t)cmd_db_unit) ? 1ULL : (v / (uint64_t)cmd_db_unit);
+	return (v > MPSS_IPA_BCM_VOTE_MAX) ? MPSS_IPA_BCM_VOTE_MAX : (uint32_t)v;
+}
+
+static void
+test_v23_ipa_rpmh_and_irq_idle(void)
+{
+	/* 1. IP0 clock BCM vote overflow fix (clk-rpmh.c: unit_hz = aux_unit_khz * 1000) */
+	assert(mpss_ipa_clk_bcm_kbps_arg(0ULL) == 0ULL);
+	assert(mpss_ipa_clk_bcm_kbps_arg(500000ULL) == 1ULL);
+	assert(mpss_ipa_clk_bcm_kbps_arg(120000000ULL) == 120ULL);
+	assert(mpss_ipa_clk_bcm_vote(120000000ULL, 1000U) == 120U);
+	assert(mpss_ipa_clk_bcm_vote(120000000ULL, 100U) == 1200U);
+	assert(mpss_ipa_clk_bcm_vote(0ULL, 1000U) == 0U);
+	assert(mpss_ipa_clk_bcm_vote(120000000ULL, 0U) == 0U);
+	/* Verify exact match against hakios_rpmh_bcm_kbps() formula (no 16383 MAX TURBO overflow!) */
+	uint32_t ip0_1mhz = sim_hakios_rpmh_bcm_kbps(mpss_ipa_clk_bcm_kbps_arg(120000000ULL), 1000U);
+	uint32_t ip0_100khz = sim_hakios_rpmh_bcm_kbps(mpss_ipa_clk_bcm_kbps_arg(120000000ULL), 100U);
+	assert(ip0_1mhz == 120U && ip0_1mhz < MPSS_IPA_BCM_VOTE_MAX);
+	assert(ip0_100khz == 1200U && ip0_100khz < MPSS_IPA_BCM_VOTE_MAX);
+	assert(MPSS_IPA_CN0_ENABLE_VOTE == 1U);
+
+	/* 2. Dark-idle wait relaxation with hardware GSI SPI 432 armed (30 -> 80 ms) */
+	assert(mpss_m1_idle_wait_with_irq(MPSS_M1_SLEEP_DARK_MS, true, true) == MPSS_M1_SLEEP_DARK_IRQ_MS);
+	assert(mpss_m1_idle_wait_with_irq(MPSS_M1_SLEEP_DARK_MS, true, false) == MPSS_M1_SLEEP_DARK_MS);
+	assert(mpss_m1_idle_wait_with_irq(MPSS_M1_SLEEP_IDLE_MS, false, true) == MPSS_M1_SLEEP_IDLE_MS);
+	assert(mpss_m1_idle_wait_with_irq(MPSS_M1_SLEEP_BUSY_MS, false, true) == MPSS_M1_SLEEP_BUSY_MS);
+
+	/* 3. Safe screen-off IPA BCM downscaling state machine (SN0/SH0/MC0 only; IP0/CN0 kept ON) */
+	struct mpss_ipa_pm_state pm;
+	memset(&pm, 0, sizeof(pm));
+	mpss_ipa_pm_reset(&pm, 1000ULL);
+	/* Disabled -> never enters dark_idle */
+	assert(mpss_ipa_pm_eval(&pm, false, true, true, true, true, false, 9000ULL) == MPSS_IPA_PM_NOOP);
+	/* Screen on -> stays active and updates activity timestamp */
+	assert(mpss_ipa_pm_eval(&pm, true, true, false, true, false, false, 2000ULL) == MPSS_IPA_PM_NOOP);
+	assert(pm.last_activity_ms == 2000ULL);
+	/* Dark backoff < 2000 ms holdoff -> NOOP */
+	assert(mpss_ipa_pm_eval(&pm, true, true, true, true, true, false, 3999ULL) == MPSS_IPA_PM_NOOP);
+	/* Dark backoff >= 2000 ms quiet -> ENTER_DARK_IDLE */
+	assert(mpss_ipa_pm_eval(&pm, true, true, true, true, true, false, 4000ULL) == MPSS_IPA_PM_ENTER_DARK_IDLE);
+	pm.dark_idle = true;
+	/* Steady dark_idle while quiet -> NOOP */
+	assert(mpss_ipa_pm_eval(&pm, true, true, true, true, true, false, 8000ULL) == MPSS_IPA_PM_NOOP);
+	/* Any IPA TX/RX/GSI-IRQ/GLINK activity -> immediate EXIT_DARK_IDLE */
+	assert(mpss_ipa_pm_eval(&pm, true, true, true, true, true, true, 8050ULL) == MPSS_IPA_PM_EXIT_DARK_IDLE);
+	pm.dark_idle = false;
+	assert(pm.last_activity_ms == 8050ULL);
+	/* Re-enter after another 2000 ms quiet, then screen-on -> immediate EXIT_DARK_IDLE */
+	assert(mpss_ipa_pm_eval(&pm, true, true, true, true, true, false, 10050ULL) == MPSS_IPA_PM_ENTER_DARK_IDLE);
+	pm.dark_idle = true;
+	assert(mpss_ipa_pm_eval(&pm, true, true, false, true, false, false, 10100ULL) == MPSS_IPA_PM_EXIT_DARK_IDLE);
+	pm.dark_idle = false;
+	/* Re-enter then !allow_dark (smoke/SSR) -> immediate EXIT_DARK_IDLE */
+	assert(mpss_ipa_pm_eval(&pm, true, true, true, true, true, false, 12100ULL) == MPSS_IPA_PM_ENTER_DARK_IDLE);
+	pm.dark_idle = true;
+	assert(mpss_ipa_pm_eval(&pm, true, true, true, false, true, false, 12200ULL) == MPSS_IPA_PM_EXIT_DARK_IDLE);
+	pm.dark_idle = false;
+
+	printf("  [PASS] v23 IPA RPMh IP0/CN0 fix, dark-idle SN0/SH0/MC0 PM & 30->80 ms GSI-IRQ idle cadence\n");
+}
+
 int
 main(void)
 {
@@ -1412,6 +1481,7 @@ main(void)
 	test_rmtfs_efs();
 	test_ssreq_servreg_dms();
 	test_screen_off_idle_backoff();
+	test_v23_ipa_rpmh_and_irq_idle();
 	free(g_fat_img);
 	printf("ALL_MPSS_M1_HOST_TESTS_PASS\n");
 	return 0;
@@ -1467,6 +1537,16 @@ def check_static_invariants() -> None:
     assert 'mpss_m1_verify_efs("shutdown")' in modem_c_txt
     assert 'mpss_m1_verify_efs("sysctl")' in modem_c_txt
     assert "HAKIOS_RPMH_CLIENT_MODEM" in modem_c_txt
+
+    # 3b. v23 IPA RPMh safety invariants: IP0 overflow fix, CN0 BIT(0), dark-idle NEVER drops IP0/CN0
+    assert "mpss_ipa_clk_bcm_kbps_arg(HAKIOS_IPA_CORE_CLK_HZ)" in modem_code
+    assert "MPSS_IPA_CN0_ENABLE_VOTE" in modem_code
+    pm_fn_m = re.search(r"static void\nm1_ipa_rpmh_set_dark_idle\(.*?\n\}\n", modem_code, flags=re.S)
+    assert pm_fn_m is not None, "m1_ipa_rpmh_set_dark_idle not found!"
+    pm_fn_body = pm_fn_m.group(0)
+    assert '"IP0"' not in pm_fn_body and '"CN0"' not in pm_fn_body, (
+        "m1_ipa_rpmh_set_dark_idle must NEVER drop IP0 or CN0 while IPA HW is active!"
+    )
 
     # 4. GNSS coexistence: either natively inlined 8/8 hooks or gps-hook-t116.patch --fuzz=0 clean apply
     if "redwood_gps_init(" in modem_c_txt:

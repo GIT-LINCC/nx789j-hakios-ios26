@@ -154,6 +154,13 @@ int qcom_usb_debug_suspend_for_host(void);
 int qcom_usb_debug_resume_device(void);
 int qcom_usb_debug_is_suspended(void);
 
+/* v23 DWC3 GICv3 SPI interrupt coordination (INTID 165 on SM8750). */
+typedef void (*qcom_usb_irq_quiesce_cb)(int quiesce);
+void qcom_usb_debug_set_irq_quiesce_cb(qcom_usb_irq_quiesce_cb cb);
+int qcom_usb_debug_irq_top_half(void);
+int qcom_usb_debug_irq_arm(void);
+void qcom_usb_debug_irq_disarm(void);
+
 #ifdef __cplusplus
 }
 #endif

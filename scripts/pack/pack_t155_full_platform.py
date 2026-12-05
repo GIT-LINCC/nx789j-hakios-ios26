@@ -489,6 +489,7 @@ echo "  [4/9] iris_enc_test (4-TU arm64e) OK ($(stat -c%s "$BIN_OUT/iris_enc_tes
 grep -qE '#define[[:space:]]+LATENCY_MIC_STR_NORMAL[[:space:]]+480u' "$USR/audio_plugin.c"
 grep -qE '#define[[:space:]]+LATENCY_SPK_STR_VOICE[[:space:]]+1920u' "$USR/audio_plugin.c"
 grep -q "usbc_audio_present_cached" "$USR/audio_plugin.c"
+grep -q "RECEIVER_VOLUME_ELEMENT" "$USR/audio_plugin.c"
 xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=26.0 \
   -O1 -bundle -Wall -Wextra -Werror -Wno-four-char-constants \
   -I"$SYS_INC" -framework CoreFoundation \

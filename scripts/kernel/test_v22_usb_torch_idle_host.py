@@ -68,7 +68,7 @@ def test_static_invariants() -> None:
     torch_s = TORCH_C.read_text(encoding="utf-8")
 
     # P0-4 Part A: /dev/redwood-usb read fallback 20 ms -> 500 ms + atomic seq race guard
-    assert "#define RWUSB_READ_IDLE_TIMEOUT_MS  500u" in usb_s
+    assert "#define RWUSB_READ_IDLE_TIMEOUT_MS  5000u" in usb_s
     assert "rwusb_should_skip_wait(" in usb_s
     assert "rwusb_io_seq" in usb_s
     assert "assert_wait_deadline((event_t)&rwusb_wait_chan, THREAD_ABORTSAFE, deadline)" in usb_s
@@ -79,7 +79,7 @@ def test_static_invariants() -> None:
     # P0-4 Part B: qcom_usb_worker dark-idle 5 ms -> 20 ms after >2s quiet + race-free wake_seq
     assert "+#define QCOM_USB_DARK_IDLE_AFTER_MS     2000u" in patch_s
     assert "+#define QCOM_USB_IDLE_POLL_US           5000u" in patch_s
-    assert "+#define QCOM_USB_DARK_IDLE_POLL_US      20000u" in patch_s
+    assert "+#define QCOM_USB_DARK_IDLE_POLL_US      50000u" in patch_s
     assert "+qcom_usb_worker_sleep_us(" in patch_s
     assert "+qcom_usb_worker_idle_advance(" in patch_s
     assert "+qcom_usb_worker_wait_us(" in patch_s
@@ -144,7 +144,7 @@ static uint64_t next_u64(void) {{
 }}
 
 static void test_rwusb_fallback(void) {{
-    assert(RWUSB_READ_IDLE_TIMEOUT_MS == 500u);
+    assert(RWUSB_READ_IDLE_TIMEOUT_MS == 5000u);
     /* Idle open fd, no seq advance, no rx -> block */
     assert(!rwusb_should_skip_wait(10u, 10u, 0u, 1));
     /* Concurrent wakeup seq advance (even on uint32_t wraparound) -> skip wait immediately */
@@ -175,12 +175,12 @@ static void test_qcom_usb_worker_cadence(void) {{
         qcom_usb_worker_idle_advance(&idle_ms, us, true, false, false);
     }}
     assert(idle_ms == 2000u);
-    assert(qcom_usb_worker_sleep_us(0u, true, false, &idle_ms) == 20000u);
+    assert(qcom_usb_worker_sleep_us(0u, true, false, &idle_ms) == 50000u);
 
     /* Steady dark standby stays clamped at 2000 ms (no overflow) and 20 ms poll */
     for (unsigned i = 0; i < 10000u; i++) {{
         uint32_t us = qcom_usb_worker_sleep_us(0u, true, false, &idle_ms);
-        assert(us == 20000u);
+        assert(us == 50000u);
         qcom_usb_worker_idle_advance(&idle_ms, us, true, false, false);
         assert(idle_ms == 2000u);
     }}
@@ -198,7 +198,7 @@ static void test_qcom_usb_worker_cadence(void) {{
 
     /* 5. Explicit qcom_usb_wake_worker() early wakeup resets idle_ms -> next idle waits 5 ms for 2 s */
     idle_ms = 2000u;
-    qcom_usb_worker_idle_advance(&idle_ms, 20000u, true, false, true);
+    qcom_usb_worker_idle_advance(&idle_ms, 50000u, true, false, true);
     assert(idle_ms == 0u);
     assert(qcom_usb_worker_sleep_us(0u, true, false, &idle_ms) == 5000u);
 
@@ -245,11 +245,11 @@ static void test_fuzz_50k(void) {{
         bool early = ((r >> 20) & 0x3fu) == 0u;
 
         uint32_t us = qcom_usb_worker_sleep_us(burst, dark, act, &idle_ms);
-        assert(us == 100u || us == 1000u || us == 5000u || us == 20000u);
+        assert(us == 100u || us == 1000u || us == 5000u || us == 50000u);
         if (burst >= 2u) assert(us == 100u && idle_ms == 0u);
         else if (burst == 1u) assert(us == 1000u && idle_ms == 0u);
         else if (!dark || act) assert(us == 5000u && idle_ms == 0u);
-        if (us == 20000u) dark_idle_hits++;
+        if (us == 50000u) dark_idle_hits++;
 
         qcom_usb_worker_idle_advance(&idle_ms, us, dark, act, early);
         assert(idle_ms <= QCOM_USB_DARK_IDLE_AFTER_MS);

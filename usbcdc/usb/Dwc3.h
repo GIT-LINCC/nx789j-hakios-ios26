@@ -82,6 +82,8 @@ struct dwc3_snapshot {
     int32_t failed;
 };
 void dwc3_snapshot(struct dwc3 *dev, struct dwc3_snapshot *snapshot);
+void dwc3_irq_set_mask(struct dwc3 *dev, int mask);
+uint32_t dwc3_event_pending_bytes(struct dwc3 *dev);
 int dwc3_stop(struct dwc3 *dev);
 const void *dwc3_descriptor(const struct dwc3 *dev, unsigned int type, unsigned int index,
                                int full_speed, size_t *length);

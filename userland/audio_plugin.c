@@ -287,7 +287,16 @@ enum {
 	DEV_IDX_RECEIVER = 4,
 };
 
-#define VOLUME_RANGE_DB         48.0    /* from the loudest the kernel allows down to the quietest step above 0 */
+#define VOLUME_RANGE_DB          48.0   /* speaker attenuation span below kernel cap */
+/*
+ * VirtualAudio Device_Receiver_Aspen maps Built-In Receiver ('prec') to output element 3
+ * (Headphones/TTY=1, LineOut=2, Receiver=3, Speaker=4, HAC=5) with a -36..0 dB curve.
+ * Reporting element 3 allows CoreAudio HALS_Device to match ('vdb#'/'vold', 'outp', 3)
+ * so OutputVolumeControl_HAL_Common sets mHasHardwareVolumeControl=1 and forwards live
+ * call Vol+/Vol- changes to OBJECT_RECEIVER_VOLUME instead of silently dropping them.
+ */
+#define RECEIVER_VOLUME_RANGE_DB 36.0   /* receiver attenuation span below AW88261 profile=10 cap */
+#define RECEIVER_VOLUME_ELEMENT  3u     /* Built-In Receiver ('prec') element in VirtualAudio */
 
 struct device {
 	AudioObjectID object;
@@ -369,7 +378,9 @@ static int sink = -1;                   /* /dev/redwood-audio */
 static Float64 ticks_per_frame;
 static UInt64 written, refused;         /* frames since the speaker's I/O started */
 static Boolean inactive[OBJECT_LAST + 1];       /* streams the HAL has switched off */
-static Float32 volume = 1.0f;           /* the speaker's volume control, 0 to 1 (iOS sets it once it routes there) */
+static Float32 speaker_volume = 1.0f;   /* speaker media/ringer/speakerphone volume, 0 to 1 */
+static Float32 receiver_volume = 1.0f;  /* built-in receiver earpiece call volume, 0 to 1 */
+static AudioObjectID kernel_volume_owner; /* last volume control pushed to /dev/redwood-audio */
 static UInt32 speaker_source = SPEAKER_SOURCE_SPEAKER;  /* default 'spkr' (0 regression for media) */
 static UInt32 codec_source = MIC_SOURCE_BOTTOM;         /* default 'imic' (Bottom AMIC1 mono) */
 static uint32_t codec_hw_channels = 1u;                 /* 1 = mono, 2 = stereo Bottom+Top */
@@ -523,34 +534,48 @@ poll_bt_audio_link_locked(bool force)
 	bt_hfp_codec_cached = bt_hfp_active_cached ? parse_kv_u32_local(buf, "hfp_codec=") : 0u;
 }
 
-/* The volume control's scale: a straight line of decibels over VOLUME_RANGE_DB. */
-static Float32
-scalar_to_db(Float32 scalar)
+/* Per-device volume control scale: straight line of decibels over each device's range. */
+static Float64
+volume_range_db_for(AudioObjectID object)
 {
-	scalar = scalar < 0 ? 0 : scalar > 1 ? 1 : scalar;
-	return (Float32)(-VOLUME_RANGE_DB * (1.0 - scalar));
+	return object == OBJECT_RECEIVER_VOLUME ? RECEIVER_VOLUME_RANGE_DB : VOLUME_RANGE_DB;
 }
 
 static Float32
-db_to_scalar(Float32 db)
+scalar_to_db_for(AudioObjectID object, Float32 scalar)
 {
-	Float32 scalar = (Float32)(1.0 + db / VOLUME_RANGE_DB);
+	Float64 range = volume_range_db_for(object);
+
+	scalar = scalar < 0 ? 0 : scalar > 1 ? 1 : scalar;
+	return (Float32)(-range * (1.0 - scalar));
+}
+
+static Float32
+db_to_scalar_for(AudioObjectID object, Float32 db)
+{
+	Float64 range = volume_range_db_for(object);
+	Float32 scalar = (Float32)(1.0 + db / range);
 
 	return scalar < 0 ? 0 : scalar > 1 ? 1 : scalar;
 }
 
-/* The volume, to the kernel. With the lock held. */
+/* Push the selected device's volume to the kernel. With the lock held. */
 static void
-volume_to_kernel(void)
+volume_to_kernel_locked(AudioObjectID vol_obj)
 {
-	struct redwood_audio_volume v = { (uint32_t)lround(-scalar_to_db(volume) * 8), volume <= 0 };
+	bool is_rcv = (vol_obj == OBJECT_RECEIVER_VOLUME);
+	Float32 scalar = is_rcv ? receiver_volume : speaker_volume;
+	Float32 db = scalar_to_db_for(vol_obj, scalar);
+	struct redwood_audio_volume v = { (uint32_t)lround(-db * 8.0), scalar <= 0.0f };
 
 	if (sink < 0 || ioctl(sink, REDWOOD_AUDIO_SET_VOLUME, &v) < 0) {
-		say("redwood: audio: the volume %.3f could not be given to the kernel (%s)\n", volume, strerror(errno));
+		say("redwood: audio: the %s volume %.3f could not be given to the kernel (%s)\n",
+		    is_rcv ? "receiver" : "speaker", scalar, strerror(errno));
 		return;
 	}
-	say("redwood: audio: the volume is %.3f: %s%.1f dB under the loudest\n", volume, v.muted ? "silence, " : "",
-	    v.below / 8.0);
+	kernel_volume_owner = vol_obj;
+	say("redwood: audio: the %s volume is %.3f: %s%.1f dB under the loudest\n",
+	    is_rcv ? "receiver" : "speaker", scalar, v.muted ? "silence, " : "", v.below / 8.0);
 }
 
 static UInt32
@@ -560,6 +585,14 @@ effective_speaker_source_locked(void)
 		return SPEAKER_SOURCE_EARPIECE;
 	}
 	return __atomic_load_n(&speaker_source, __ATOMIC_ACQUIRE);
+}
+
+static bool
+receiver_route_is_active_locked(void)
+{
+	return devices[DEV_IDX_RECEIVER].running > 0 ||
+	    kernel_audio_route == REDWOOD_AUDIO_ROUTE_RECEIVER ||
+	    effective_speaker_source_locked() == SPEAKER_SOURCE_EARPIECE;
 }
 
 static uint32_t
@@ -703,11 +736,6 @@ sync_voice_mode_locked(bool force_poll)
 	    next_route == REDWOOD_AUDIO_ROUTE_RECEIVER);
 
 	__atomic_store_n(&voice_mode, next, __ATOMIC_RELEASE);
-	if (next != kernel_voice_mode) {
-		kernel_voice_mode = next;
-		voice_mode_to_kernel(next);
-		need_mic_sync = true;
-	}
 	if (next_route != prev_route) {
 		kernel_audio_route = next_route;
 		audio_route_to_kernel(next_route);
@@ -721,6 +749,19 @@ sync_voice_mode_locked(bool force_poll)
 		    bt_hfp_active_cached ? 1u : 0u, bt_hfp_codec_cached, local_audible ? 1u : 0u);
 	} else {
 		__atomic_store_n(&spk_ramp_want_open, local_audible ? 1u : 0u, __ATOMIC_RELEASE);
+	}
+	if (next != kernel_voice_mode) {
+		kernel_voice_mode = next;
+		voice_mode_to_kernel(next);
+		need_mic_sync = true;
+	}
+	if (local_audible) {
+		AudioObjectID want_vol_owner = (next_route == REDWOOD_AUDIO_ROUTE_RECEIVER) ?
+		    OBJECT_RECEIVER_VOLUME : OBJECT_SPEAKER_VOLUME;
+
+		if (next_route != prev_route || kernel_volume_owner != want_vol_owner) {
+			volume_to_kernel_locked(want_vol_owner);
+		}
 	}
 	if (need_mic_sync) {
 		mic_config_to_kernel_locked();
@@ -946,7 +987,7 @@ initialize(__unused AudioServerPlugInDriverRef driver, AudioServerPlugInHostRef 
 	say("redwood: audio: the speaker is with the HAL (%s: %s)\n", REDWOOD_AUDIO_DEVICE, sink < 0 ? strerror(errno) : "open");
 	if (sink >= 0) {
 		pthread_mutex_lock(&lock);
-		volume_to_kernel();
+		volume_to_kernel_locked(OBJECT_SPEAKER_VOLUME);
 		pthread_mutex_unlock(&lock);
 	}
 	patch_host_clock();
@@ -1026,16 +1067,16 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 			WORD(kAudioObjectPropertyScopeOutput);
 			break;
 		case kAudioControlPropertyElement:
-			WORD(0);
+			WORD(object == OBJECT_RECEIVER_VOLUME ? RECEIVER_VOLUME_ELEMENT : 0);
 			break;
 		case kAudioLevelControlPropertyScalarValue:
-			FLOAT(volume);
+			FLOAT(object == OBJECT_RECEIVER_VOLUME ? receiver_volume : speaker_volume);
 			break;
 		case kAudioLevelControlPropertyDecibelValue:
-			FLOAT(scalar_to_db(volume));
+			FLOAT(scalar_to_db_for(object, object == OBJECT_RECEIVER_VOLUME ? receiver_volume : speaker_volume));
 			break;
 		case kAudioLevelControlPropertyDecibelRange:
-			v.u.range.mMinimum = -VOLUME_RANGE_DB;
+			v.u.range.mMinimum = -volume_range_db_for(object);
 			v.u.range.mMaximum = 0;
 			v.size = sizeof(AudioValueRange);
 			break;
@@ -1444,7 +1485,7 @@ get_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
 			return kAudioHardwareBadPropertySizeError;
 		}
 		*(Float32 *)data = address->mSelector == kAudioLevelControlPropertyConvertScalarToDecibels ?
-		    scalar_to_db(*(Float32 *)data) : db_to_scalar(*(Float32 *)data);
+		    scalar_to_db_for(object, *(Float32 *)data) : db_to_scalar_for(object, *(Float32 *)data);
 		*size = sizeof(Float32);
 		return 0;
 	}
@@ -1493,15 +1534,23 @@ set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
 			return kAudioHardwareBadPropertySizeError;
 		}
 		wanted = *(const Float32 *)data;
-		wanted = address->mSelector == kAudioLevelControlPropertyDecibelValue ? db_to_scalar(wanted) :
+		wanted = address->mSelector == kAudioLevelControlPropertyDecibelValue ? db_to_scalar_for(object, wanted) :
 		    wanted < 0 ? 0 : wanted > 1 ? 1 : wanted;
 		pthread_mutex_lock(&lock);
-		volume = wanted;
-		volume_to_kernel();
+		if (object == OBJECT_RECEIVER_VOLUME) {
+			receiver_volume = wanted;
+			if (receiver_route_is_active_locked()) {
+				volume_to_kernel_locked(OBJECT_RECEIVER_VOLUME);
+			}
+		} else {
+			speaker_volume = wanted;
+			if (!receiver_route_is_active_locked()) {
+				volume_to_kernel_locked(OBJECT_SPEAKER_VOLUME);
+			}
+		}
 		pthread_mutex_unlock(&lock);
 		if (host != NULL) {
-			host->PropertiesChanged(host, OBJECT_SPEAKER_VOLUME, 2, changed);
-			host->PropertiesChanged(host, OBJECT_RECEIVER_VOLUME, 2, changed);
+			host->PropertiesChanged(host, object, 2, changed);
 		}
 		return 0;
 	}
@@ -2320,7 +2369,9 @@ redwood_audio_test_reset(void)
 	__atomic_store_n(&spk_ramp_reset_in, 0u, __ATOMIC_RELEASE);
 	spk_ramp_mode = PLUGIN_DEPOP_OPEN;
 	__atomic_store_n(&spk_ramp_gain_q15, PLUGIN_DEPOP_Q15_ONE, __ATOMIC_RELEASE);
-	volume = 1.0f;
+	speaker_volume = 1.0f;
+	receiver_volume = 1.0f;
+	kernel_volume_owner = 0;
 	written = refused = 0;
 	unknown_count = 0;
 	pthread_mutex_unlock(&lock);

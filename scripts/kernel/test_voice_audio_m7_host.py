@@ -517,7 +517,8 @@ main(void)
 	assert(hakios_dada_amp_should_power_off(0u, true, 65000, 1000, 3000));
 	assert(hakios_dada_mic_should_teardown(0u, false, true, 0u, false));
 
-	/* 5. Earpiece mono-mix into slot 1 (top 0x34), muting slot 0 (bottom 0x35), zero overflow UB */
+	/* 5. Earpiece mono-mix mirrored to BOTH I2S slots (top 0x34 CHSEL=0b01 left slot + right slot),
+	 *    while bottom 0x35 is hardware OFF in Receiver route; zero overflow UB */
 	int16_t pcm[10] = {
 		20000, 0,        /* L-only */
 		0, -16000,       /* R-only */
@@ -526,11 +527,11 @@ main(void)
 		32767, 32767,    /* positive full-scale */
 	};
 	hakios_dada_earpiece_mono_mix(pcm, 5u);
-	assert(pcm[0] == 0 && pcm[1] == 10000);
-	assert(pcm[2] == 0 && pcm[3] == -8000);
-	assert(pcm[4] == 0 && pcm[5] == 9000);
-	assert(pcm[6] == 0 && pcm[7] == -32768);
-	assert(pcm[8] == 0 && pcm[9] == 32767);
+	assert(pcm[0] == 10000 && pcm[1] == 10000);
+	assert(pcm[2] == -8000 && pcm[3] == -8000);
+	assert(pcm[4] == 9000 && pcm[5] == 9000);
+	assert(pcm[6] == -32768 && pcm[7] == -32768);
+	assert(pcm[8] == 32767 && pcm[9] == 32767);
 
 	/* 6. Mic ring dynamic buffering: 40 ms normal vs 20 ms voice (max 60 ms before skip) */
 	uint64_t rpos = 0, skipped = 0, dry = 0;

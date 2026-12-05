@@ -41,7 +41,7 @@ static int rwusb_wait_chan;
 static volatile uint32_t rwusb_io_seq;
 
 /* ---- Pure v22 /dev/redwood-usb read fallback cadence (host-testable, FP_ARITH=0) ---- */
-#define RWUSB_READ_IDLE_TIMEOUT_MS  500u
+#define RWUSB_READ_IDLE_TIMEOUT_MS  5000u
 
 static inline bool
 rwusb_should_skip_wait(uint32_t seq_now, uint32_t seq_before, size_t rx_pending, int open_count)
