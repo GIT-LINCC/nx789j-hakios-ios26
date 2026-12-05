@@ -35,6 +35,7 @@
 #include <kern/clock.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
@@ -3808,6 +3809,24 @@ bt_h4_send_chip(const uint8_t *p, uint32_t n)
  *     split A2DP/HID ACL payloads starting with 0x01 are NEVER falsely intercepted.
  *   - Forwards all standard HCI commands and ACL/SCO/ISO frames verbatim to QCC2072.
  */
+static int g_bt_pump_event;
+static volatile uint32_t g_bt_pump_wake_pending;
+
+static void
+bt_pump_wake(void)
+{
+	if (!ml_get_interrupts_enabled()) {
+		return;
+	}
+	if (__atomic_exchange_n(&g_bt_pump_wake_pending, 1u, __ATOMIC_ACQ_REL) == 0u) {
+#ifdef KERNEL
+		thread_wakeup((event_t)&g_bt_pump_event);
+#else
+		(void)g_bt_pump_event;
+#endif
+	}
+}
+
 static bool
 bt_h4_dispatch_tx(const uint8_t *p, uint32_t n)
 {
@@ -3854,6 +3873,8 @@ bt_h4_dispatch_tx(const uint8_t *p, uint32_t n)
 		}
 		off += span;
 	}
+	__atomic_store_n(&g_bt_last_io_at, mach_absolute_time(), __ATOMIC_RELEASE);
+	bt_pump_wake();
 	return all_ok;
 }
 
@@ -4417,6 +4438,47 @@ bt_termios_get(struct bt_termios64 *out)
 }
 
 static void
+bt_pump_wait_us(uint32_t us)
+{
+	uint64_t deadline = 0;
+
+	if (__atomic_load_n(&g_bt_leaving, __ATOMIC_ACQUIRE) || !ml_get_interrupts_enabled()) {
+		bt_spin_us(us);
+		return;
+	}
+	if (__atomic_exchange_n(&g_bt_pump_wake_pending, 0u, __ATOMIC_ACQ_REL) != 0u) {
+		return;
+	}
+	clock_interval_to_deadline(us, NSEC_PER_USEC, &deadline);
+	assert_wait_deadline((event_t)&g_bt_pump_event, THREAD_UNINT, deadline);
+	if (__atomic_load_n(&g_bt_leaving, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&g_bt_pump_wake_pending, __ATOMIC_ACQUIRE) != 0u) {
+		clear_wait(current_thread(), THREAD_AWAKENED);
+		__atomic_store_n(&g_bt_pump_wake_pending, 0u, __ATOMIC_RELEASE);
+		return;
+	}
+	(void)thread_block(THREAD_CONTINUE_NULL);
+	__atomic_store_n(&g_bt_pump_wake_pending, 0u, __ATOMIC_RELEASE);
+}
+
+/* ---- Pure BT pump idle poll cadence (host-testable, FP_ARITH=0) ---- */
+static inline uint32_t
+bt_pump_sleep_us(uint32_t pulled, bool recent_io, bool client_attached, bool dark)
+{
+	if (pulled >= 64u) {
+		return 500u;
+	}
+	if (recent_io) {
+		return 1000u;
+	}
+	if (client_attached) {
+		return dark ? 45000u : 8000u;   /* v22 P1-6: dark quiet 16 -> 45 ms (~22 Hz); bright 8 ms unchanged */
+	}
+	return dark ? 100000u : 25000u;         /* detached standby: 100 ms dark / 25 ms bright */
+}
+/* ---- End pure BT pump idle poll cadence ---- */
+
+static void
 bt_pump_thread(__unused void *arg, __unused wait_result_t wres)
 {
 	uint64_t active_window;
@@ -4457,15 +4519,13 @@ bt_pump_thread(__unused void *arg, __unused wait_result_t wres)
 		uint64_t now = mach_absolute_time();
 		uint64_t last_io = __atomic_load_n(&g_bt_last_io_at, __ATOMIC_ACQUIRE);
 		bool recent_io = (pulled != 0) || (now >= last_io && (now - last_io) < active_window);
-		if (pulled >= 64u) {
-			bt_sleep_us(500u);
-		} else if (recent_io) {
-			bt_sleep_ms(1u);
-		} else if (__atomic_load_n(&g_bt_kctl_up, __ATOMIC_ACQUIRE) != 0 || g_bt.s3_cdev_opens != 0) {
-			bool dark = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
-			bt_sleep_ms(dark ? 16u : 8u);
+		bool client_attached = (__atomic_load_n(&g_bt_kctl_up, __ATOMIC_ACQUIRE) != 0 || g_bt.s3_cdev_opens != 0);
+		bool dark = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
+		uint32_t sleep_us = bt_pump_sleep_us(pulled, recent_io, client_attached, dark);
+		if (sleep_us <= 1000u) {
+			bt_sleep_us(sleep_us);
 		} else {
-			bt_sleep_ms(25u);
+			bt_pump_wait_us(sleep_us);
 		}
 	}
 	thread_terminate(current_thread());
@@ -4499,6 +4559,7 @@ bt_kctl_connect(__unused kern_ctl_ref ref, struct sockaddr_ctl *sac, void **unit
 	bt_h4_ring_reset();
 	__atomic_store_n(&g_bt_kctl_up, 1u, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_bt_last_io_at, mach_absolute_time(), __ATOMIC_RELEASE);
+	bt_pump_wake();
 	g_bt.s3_kctl_conns++;
 	say("bt: s3 bluetoothd connected to com.apple.uart.sk.bluetooth (unit %u, conn #%u)\n",
 	    sac->sc_unit, g_bt.s3_kctl_conns);
@@ -5112,6 +5173,7 @@ redwood_bt_stop(void)
 {
 	__atomic_store_n(&g_bt_serving, 0u, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_bt_abort, 1u, __ATOMIC_RELEASE);
+	bt_pump_wake();
 	if (!__atomic_load_n(&g_bt_ever_powered, __ATOMIC_ACQUIRE)) {
 		return;
 	}

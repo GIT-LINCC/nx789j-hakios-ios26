@@ -983,6 +983,8 @@ groups = {
         "__ZL29sysctl__hw_nx789j_fb_swapwait",
         "_inet_traffic_rule_notify",
         "_eth_traffic_rule_notify",
+        "_hakios_cpu_idle_set_panel_dark",
+        "_redwood_sensors_panel_wake",
     ],
     "gpu_g11_zpool": [
         "__ZL24redwood_gpu_zpool_workerPvi",
@@ -1032,6 +1034,7 @@ if [ "$SKIP_TESTS" -eq 0 ]; then
     scripts/kernel/test_sysopt_wave5_host.py \
     scripts/kernel/test_sysopt_wave6_host.py \
     scripts/kernel/test_sysopt_wave7_host.py \
+    scripts/kernel/test_sysopt_wave8_host.py \
     scripts/kernel/test_p1_t124_host.py \
     scripts/kernel/test_gpu_g9_host.py \
     scripts/kernel/test_gpu_g11_host.py \

@@ -252,6 +252,8 @@ psci_smp_idle(uint64_t rem_ns)
 	return false;
 }
 
+extern void hakios_cpu_idle_set_panel_dark(bool dark) __attribute__((weak));
+
 void hakios_psci_set_interactive(bool interactive, bool dark);
 void
 hakios_psci_set_interactive(bool interactive, bool dark)
@@ -259,6 +261,9 @@ hakios_psci_set_interactive(bool interactive, bool dark)
 	uint32_t val = (interactive ? 1u : 0u) | (dark ? 2u : 0u);
 	if (os_atomic_load(&psci_idle_policy_flags, relaxed) != val) {
 		os_atomic_store(&psci_idle_policy_flags, val, release);
+	}
+	if (hakios_cpu_idle_set_panel_dark != NULL) {
+		hakios_cpu_idle_set_panel_dark(dark);
 	}
 }
 

@@ -4104,8 +4104,11 @@ wifi_idle_sleep_us(bool poll_custom, uint32_t poll_us, uint32_t stage, bool dark
 		return poll_us;
 	}
 	if (dark) {
+		if (quiet >= 120u) {
+			return 80000u;  /* v22 P1-6 deep dark standby (12.5 Hz, <100 ms DTIM); TX wakes via wifi_poll_event */
+		}
 		if (quiet >= 60u) {
-			return 32000u;  /* deep dark idle (~31 Hz): 4x fewer wakeups than bright quiet */
+			return 32000u;  /* dark idle (~31 Hz): preserves Wave-3 quiet=60 contract */
 		}
 		if (quiet >= 18u) {
 			return 16000u;
@@ -4265,7 +4268,7 @@ driver(void)
 				poll_us = 2000;
 				poll_custom = PE_parse_boot_argn("dadawifi_pollus", &poll_us, sizeof(poll_us));
 				say("ath12k: the driver's idle pause: %u us (dadawifi_pollus%s)\n", poll_us,
-				    poll_custom ? "" : ", adaptive 150us burst -> 8/16/32ms idle + TX-wake");
+				    poll_custom ? "" : ", adaptive 150us burst -> 8/16/32/80ms idle + TX-wake");
 			}
 			extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
 			bool dark = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();

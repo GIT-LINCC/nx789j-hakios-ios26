@@ -29,6 +29,7 @@
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <mach/vm_types.h>
+#include <machine/machine_routines.h>
 #include <miscfs/devfs/devfs.h>
 #include <pexpert/pexpert.h>
 #include <sys/conf.h>
@@ -1373,6 +1374,20 @@ rw_sensors_default_enable_mask(uint32_t boot_mode, unsigned discovered_count,
 	}
 	return cur_mask;
 }
+
+/* ---- Pure sensors supervisory loop sleep cadence (host-testable, FP_ARITH=0) ---- */
+static inline uint32_t __attribute__((unused))
+rw_sensors_worker_sleep_ms(bool panel_dark, uint32_t active_sub_mask, uint32_t enable_mask,
+    uint32_t gyro_client_refs, bool gyro_subscribed)
+{
+	if (active_sub_mask == 0u && !gyro_subscribed) {
+		if (panel_dark || (enable_mask == 0u && gyro_client_refs == 0u)) {
+			return 1000u;
+		}
+	}
+	return 250u;
+}
+/* ---- End pure sensors supervisory loop sleep cadence ---- */
 
 uint32_t
 rw_ssc_pick_accel_rate_milli_hz(const struct rw_ssc_attr_info *attr, uint32_t target_hz)
@@ -6438,14 +6453,15 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 			}
 		}
 
-		/* Sleep: 250 ms while streaming (fast panel-off reaction), 1000 ms while idle */
+		/* Sleep: 250 ms while streaming (fast panel-off reaction), 1000 ms while idle or dark-suspended */
 		lck_mtx_lock(&sensors_lock);
 		if (!g_sns.stopping && !g_sns.pending_bl_update) {
-			bool idle = (g_sns.active_sub_mask == 0u && g_sns.enable_mask == 0u &&
-			    g_sns.gyro_client_refs == 0u && !g_sns.slots[RW_SENSOR_GYRO].subscribed);
+			uint32_t sleep_ms = rw_sensors_worker_sleep_ms(
+			    g_sns.panel_dark, g_sns.active_sub_mask, g_sns.enable_mask,
+			    g_sns.gyro_client_refs, g_sns.slots[RW_SENSOR_GYRO].subscribed);
 			struct timespec ts = {
-				.tv_sec = idle ? 1 : 0,
-				.tv_nsec = idle ? 0 : (250 * NSEC_PER_MSEC),
+				.tv_sec = (sleep_ms >= 1000u) ? (sleep_ms / 1000u) : 0,
+				.tv_nsec = (sleep_ms % 1000u) * NSEC_PER_MSEC,
 			};
 			msleep(&g_sns, &sensors_lock, PZERO, "nx789j-sensors", &ts);
 		}
@@ -6804,6 +6820,19 @@ redwood_sensors_adsp_down(void)
 	/* Defense-in-depth: detach QRTR & FastRPC RX hooks even if worker timed out */
 	redwood_adsp_qrtr_set_rx(0u, NULL);
 	redwood_adsp_fastrpc_set_rx(NULL);
+}
+
+/* Instant wake on panel power off/on transition (called outside panel_lock in hakios_dada_dpu.c). */
+void redwood_sensors_panel_wake(void);
+void
+redwood_sensors_panel_wake(void)
+{
+	if (g_sns.quiesced || !g_sns.started || !ml_get_interrupts_enabled()) {
+		return;
+	}
+	lck_mtx_lock(&sensors_lock);
+	wakeup(&g_sns);
+	lck_mtx_unlock(&sensors_lock);
 }
 
 /* Panic / interrupt-off path: lock-free, sleep-free immediate silence. */
