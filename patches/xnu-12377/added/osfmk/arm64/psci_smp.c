@@ -86,7 +86,7 @@ static volatile uint32_t psci_idle_policy_flags;        /* bit0=interactive touc
 static volatile uint64_t psci_c4_ok, psci_cl5_ok, psci_cl5_c0_ok, psci_cl5_c1_ok;
 static volatile uint64_t psci_cl5_denied, psci_idle_errs, psci_wfi_skips;
 static volatile int64_t  psci_idle_last_err;
-static uint32_t psci_cl5_bright;                        /* v25: boot-arg psci_cl5_bright=1 also allows CL5 while lit */
+static uint32_t psci_cl5_bright = 2u;                   /* v58-w8: default 2 = Prime-only CL5 while lit & quiet; 0=dark-only, 1=both */
 static uint64_t psci_cl5_win_ticks;                     /* v25: 1 s DENIED storm window in mach ticks */
 static volatile uint64_t psci_cl5_win_t0, psci_cl5_storm_trips;
 static volatile uint32_t psci_cl5_win_denied;
@@ -172,6 +172,25 @@ static inline bool __attribute__((unused))
 psci_cl5_bright_prime_only_block_pure(uint32_t cl5_bright, bool dark, bool is_prime, bool interactive)
 {
 	return !dark && cl5_bright == 2u && (!is_prime || interactive);
+}
+
+/*
+ * v58-w8: promote psci_cl5_bright=2 (Prime-only CL5 while lit & quiet) to the compiled-in default.
+ * 100% overridable via boot-arg psci_cl5_bright=0 (legacy dark-only) or =1 (both clusters);
+ * values > 2 clamp to 1 (matching v54). Dark standby, interactive touch/GPU boost, v25 DENIED
+ * storm guard, and OSI/non-OSI gating remain unconditional.
+ */
+#define PSCI_CL5_BRIGHT_DEFAULT         2u
+
+static inline uint32_t __attribute__((unused))
+psci_cl5_bright_resolve_pure(bool has_arg, uint32_t arg_val)
+{
+	uint32_t v = has_arg ? arg_val : PSCI_CL5_BRIGHT_DEFAULT;
+
+	if (v > 2u) {
+		v = 1u;
+	}
+	return v;
 }
 /* V54_PSCI_C4_PURE_END */
 
@@ -369,9 +388,9 @@ psci_smp_init(void)
 		    found ? "found" : "not found", found ? size : 0, psci_smp_loader_entry);
 		loader_log_line(line);
 		(void)PE_parse_boot_argn("psci_idle", &psci_idle_mode, sizeof(psci_idle_mode));
-		(void)PE_parse_boot_argn("psci_cl5_bright", &psci_cl5_bright, sizeof(psci_cl5_bright));
-		if (psci_cl5_bright > 2u) {
-			psci_cl5_bright = 1u;
+		{
+			bool has_cl5_bright = PE_parse_boot_argn("psci_cl5_bright", &psci_cl5_bright, sizeof(psci_cl5_bright));
+			psci_cl5_bright = psci_cl5_bright_resolve_pure(has_cl5_bright, psci_cl5_bright);
 		}
 		(void)PE_parse_boot_argn("psci_c4_v54", &psci_c4_v54, sizeof(psci_c4_v54));
 		(void)PE_parse_boot_argn("psci_c4_quiet_us", &psci_c4_quiet_us, sizeof(psci_c4_quiet_us));

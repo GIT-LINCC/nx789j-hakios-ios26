@@ -62,6 +62,9 @@ def test_static() -> None:
     assert 'PE_parse_boot_argn("psci_c4_v54", &psci_c4_v54' in psci
     assert 'PE_parse_boot_argn("psci_c4_quiet_us", &psci_c4_quiet_us' in psci
     assert 'PE_parse_boot_argn("psci_c4_active_us", &psci_c4_active_us' in psci
+    assert "static uint32_t psci_cl5_bright = 2u;" in psci, "v58-w8 default must promote psci_cl5_bright=2"
+    assert "#define PSCI_CL5_BRIGHT_DEFAULT         2u" in v54
+    assert "psci_cl5_bright = psci_cl5_bright_resolve_pure(has_cl5_bright, psci_cl5_bright);" in psci
     idle_fn = between(psci, "bool\npsci_smp_idle(uint64_t rem_ns)\n{", "\nextern void hakios_cpu_idle_set_panel_dark")
     idle_nc = strip_c_comments(idle_fn)
     assert "uint64_t c4_min_ns = psci_c4_floor_ns(interactive, dark);" in idle_nc
@@ -184,6 +187,15 @@ static void test_c4_floors(void) {
 		bool want = (!d && m == 2u && (!p || i));
 		assert(blk == want);
 	}
+	/* v58-w8: default promoted to 2 (Prime-only while lit & quiet), 100% overridable via boot-arg */
+	assert(psci_cl5_bright_resolve_pure(false, 0u) == 2u);
+	assert(psci_cl5_bright_resolve_pure(false, 1u) == 2u);
+	assert(psci_cl5_bright_resolve_pure(false, 99u) == 2u);
+	assert(psci_cl5_bright_resolve_pure(true, 0u) == 0u);  /* explicit A/B rollback to dark-only */
+	assert(psci_cl5_bright_resolve_pure(true, 1u) == 1u);  /* explicit both clusters lit */
+	assert(psci_cl5_bright_resolve_pure(true, 2u) == 2u);  /* explicit Prime-only lit */
+	assert(psci_cl5_bright_resolve_pure(true, 3u) == 1u);  /* >2 clamps to 1 */
+	assert(psci_cl5_bright_resolve_pure(true, UINT32_MAX) == 1u);
 }
 
 /* 120 Hz UI timeline: per-CPU idle gaps between per-frame work; how many become C4 */

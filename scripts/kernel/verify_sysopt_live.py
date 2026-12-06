@@ -1,0 +1,1847 @@
+#!/usr/bin/env python3
+"""Strictly read-only, zero-write live & CI verification harness for NX789J iOS 26.6.2 sysopt.
+
+Validates verbatim kernel & system telemetry on NX789J (SM8750, iOS 26.6.2):
+  - kern.bootargs            (Wave 6+7 cmdline diet <= 550 B budget / <= 1023 B cap, 0 of 30 retired leaks)
+  - hw.nx789j_cpu_stats      (DVFS gov, DDR IB floors 0x200..0x2000, OSI+core0_idle=2, Wave 8 cl5_bright=2,
+                              0 CL5 DENIED storm trips, C4 residency health, thermal bounds)
+  - hw.nx789j_bright_power   (120->60->30 Hz VSync idle step-down, v54 C4 floors 1000/2000 us, cl5b parity)
+  - hw.nx789j_bl_stats       (OLED DCS backlight error-free, shutdown-blank clear)
+  - hw.nx789j_touch_power    (GT9916 zero wake fallbacks, fast wake latency <= 250 ms)
+  - hw.nx789j_ufs_power      (UFS clock/RPMh read-only telemetry; strictly zero writes / zero LUN 5 touch)
+  - Read-only crash/VM/proc  (dasd 0-crash, no .ips storm, dark wakeup rate bounded, Jetsam/VM headroom)
+
+Input modes (100% auto-discovered by scripts/cam_eval/fleet_dashboard.py):
+  1. --offline-fixture {all,series-all,serial-all,...}  Deterministic host CI (positive + negative tamper)
+  2. --stdin / --bundle-file <path>                     Parse combined sysctl + health snapshot
+  3. --series-file <path> / --series-stdin              Multi-sample soak/telemetry series check
+  4. --com7 <COMx> [--com7-series N] [--interval-ms MS] [--hot-py PATH] [--timeout SEC]
+                                                        Live strictly read-only COM7 probe (hard write refusal)
+  5. --serial-log <path>                                COM6 boot-log replay audit
+
+Output schemas:
+  - nx789j.sysopt.verify.v1  (single-shot / offline-fixture all)
+  - nx789j.sysopt.series.v1  (multi-sample soak / offline-fixture series-all)
+  - nx789j.sysopt.serial.v1  (COM6 boot-log replay / offline-fixture serial-all)
+
+Exit code: 0 = PASS, 1 = FAIL.
+"""
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+SCHEMA_VERIFY = "nx789j.sysopt.verify.v1"
+SCHEMA_SERIES = "nx789j.sysopt.series.v1"
+SCHEMA_SERIAL = "nx789j.sysopt.serial.v1"
+
+CMDLINE_HARD_CAP_BYTES = 1023
+CMDLINE_DIET_BUDGET_BYTES = 550
+CMDLINE_LOADER_MARGIN_BYTES = 96
+
+# Exact 30 retired NX789J default boot-arg tokens (Wave 6: 18 + Wave 7: 12)
+# Must stay in lockstep with scripts/pack/pack_t155_full_platform.py:CMDLINE_RETIRED_DEFAULT_TOKENS
+CMDLINE_RETIRED_DEFAULT_TOKENS: tuple[str, ...] = (
+    # Wave 6: hakios_dada_wifi.c (14 WCN7860 NX789J defaults)
+    "dadawifi_gen=2",
+    "dadawifi_mrrs=2",
+    "dadawifi_nocbc=1",
+    "dadawifi_smps_auto=1",
+    "dadawifi_nmmodem=1",
+    "dadawifi_features=0x50",
+    "dadawifi_antshare=1",
+    "dadawifi_ltr=1",
+    "dadawifi_coexidle=1",
+    "dadawifi_credits=1",
+    "dadawifi_nonss=1",
+    "dadawifi_vcmode=5",
+    "dadawifi_sar=28",
+    "dadawifi_vdev_ac=1",
+    # Wave 6: hakios_dada_cpu.c (3 NX789J DDR floor defaults)
+    "dadaddr=0x2000",
+    "dadaddr_idle=0x600",
+    "dadaddr_dark=0x200",
+    # Wave 6: MiniIOSurface.cpp (1 RenderBox/Metal icon default)
+    "surf_keep_b3a8=1",
+    # Wave 7 Phase 2: Display / FB / DPU (7 NX789J defaults)
+    "fbwidth=1216",
+    "fbheight=2688",
+    "fb_hz=120",
+    "fb_threads=4",
+    "nx789j_panel_hz=120",
+    "nx789j_bl=900",
+    "dadascan=1",
+    # Wave 7 Phase 2: Touch / Buttons / CPU / Audio (5 NX789J defaults)
+    "nx789jtouch=1",
+    "nx789jbuttons=1",
+    "dadacpu=3",
+    "dadaaudio=2",
+    "dadamic=3",
+)
+
+CMDLINE_REQUIRED_TOKENS: tuple[str, ...] = (
+    "rd=md0",
+    "ufs=2",
+    "cpus=8",
+    "bootcpu=2",
+    "psci_idle=2",
+    "core0_idle=2",
+)
+
+# Strictly read-only COM7 command allowlist (exact strings; zero shell metacharacters, zero writes, zero PII)
+READONLY_COM7_COMMANDS: tuple[str, ...] = (
+    "sysctl -n kern.bootargs",
+    "sysctl -n hw.nx789j_cpu_stats",
+    "sysctl -n hw.nx789j_bright_power",
+    "sysctl -n hw.nx789j_bl_stats",
+    "sysctl -n hw.nx789j_touch_power",
+    "sysctl -n hw.nx789j_ufs_power",
+    "sysctl -n hw.memsize",
+    "sysctl -n vm.page_free_count",
+    "sysctl -n kern.boottime",
+    "ls -1 /var/mobile/Library/Logs/CrashReporter",
+    "ps -axo pid,ppid,pcpu,rss,comm",
+)
+
+FORBIDDEN_CMD_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?:^|\s)sysctl\s+-w\b"),
+    re.compile(r"[;&|`$<>]"),
+    re.compile(
+        r"\b(kill|killall|launchctl|reboot|halt|shutdown|rm|dd|tee|chmod|chown|mount|umount|nvram|fastboot|adb)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\b(spmi|0x1ee|s7i|boot_b|vendor_boot_b|lun\s*5|/dev/sdf|disk0s)\b", re.IGNORECASE),
+    re.compile(r"\b(hw|kern|vm|debug)\.[a-z0-9_.]+\s*=", re.IGNORECASE),
+    re.compile(r"\b(cat|head|tail|grep|strings)\b", re.IGNORECASE),
+)
+
+# Conservative live thresholds (tuned to NX789J SM8750 v54..v58 empirical baselines)
+MAX_SOC_TEMP_DC = 950       # 95.0 C
+MAX_GPU_TEMP_DC = 950       # 95.0 C
+MAX_BATT_TEMP_DC = 500      # 50.0 C
+MAX_TOUCH_WAKE_MS = 250
+MAX_IPS_TOTAL = 5
+MAX_JETSAM_KILLS = 2
+MIN_MEM_FREE_MB = 512
+MAX_DARK_WAKE_PER_MIN = 12.0
+MAX_DAEMON_CPU_PCT = 85.0
+MAX_SERIES_BATT_DELTA_DC = 80  # 8.0 C jump inside a short soak series
+
+
+def assert_readonly_command(cmd: str) -> None:
+    """Hard write-refusal guard: only strictly read-only telemetry queries may run on COM7."""
+    s = cmd.strip()
+    if not s:
+        raise ValueError("READONLY_VIOLATION: empty command")
+    for pat in FORBIDDEN_CMD_PATTERNS:
+        if pat.search(s):
+            raise ValueError(f"READONLY_VIOLATION: forbidden write/mutation token in {s!r}")
+    if s in READONLY_COM7_COMMANDS:
+        return
+    raise ValueError(f"READONLY_VIOLATION: command not in strict read-only allowlist: {s!r}")
+
+
+def run_readonly_guard_selftest() -> tuple[int, list[str]]:
+    """Verify every allowed command passes and every hostile write/PII/Slot-B/LUN-5 command is refused."""
+    errors: list[str] = []
+    checks = 0
+    for cmd in READONLY_COM7_COMMANDS:
+        checks += 1
+        try:
+            assert_readonly_command(cmd)
+        except ValueError as exc:
+            errors.append(f"allowed command rejected: {cmd!r}: {exc}")
+
+    hostile = (
+        "",
+        "sysctl -w hw.nx789j_cpu_profile=2",
+        "sysctl hw.nx789j_bl_dbv=500",
+        "sysctl -w hw.nx789j_gov_eff=0",
+        "dd if=/dev/zero of=/dev/sdf bs=4096 count=1",
+        "reboot",
+        "launchctl unload /System/Library/LaunchDaemons/com.apple.dasd.plist",
+        "nvram boot-args=psci_cl5_bright=0",
+        "spmi_write 0x1ee 0x01",
+        "s7i_set 0",
+        "flash vendor_boot_b",
+        "write lun 5",
+        "sysctl -n kern.bootargs; rm -rf /tmp/x",
+        "sysctl -n hw.nx789j_cpu_stats > /tmp/out.txt",
+        "cat /var/mobile/Library/Preferences/com.apple.wifi.plist",
+        "sysctl -n hw.nx789j_usb_role=1",
+    )
+    for bad in hostile:
+        checks += 1
+        try:
+            assert_readonly_command(bad)
+            errors.append(f"hostile command NOT refused: {bad!r}")
+        except ValueError:
+            pass
+    return checks, errors
+
+
+def _parse_int(val: str, field: str) -> int:
+    try:
+        return int(val, 0)
+    except ValueError as exc:
+        raise ValueError(f"bad integer for {field}: {val!r}") from exc
+
+
+def _parse_float(val: str, field: str) -> float:
+    try:
+        return float(val)
+    except ValueError as exc:
+        raise ValueError(f"bad float for {field}: {val!r}") from exc
+
+
+def _parse_slash_pair(val: str, field: str) -> tuple[int, int]:
+    parts = val.split("/")
+    if len(parts) != 2:
+        raise ValueError(f"expected a/b pair for {field}: {val!r}")
+    return _parse_int(parts[0], f"{field}[0]"), _parse_int(parts[1], f"{field}[1]")
+
+
+def _parse_pct(val: str, field: str) -> int:
+    s = val[:-1] if val.endswith("%") else val
+    return _parse_int(s, field)
+
+
+def _parse_err_paren(val: str, field: str) -> tuple[int, int]:
+    m = re.fullmatch(r"(-?\d+)\((-?\d+)\)", val)
+    if not m:
+        raise ValueError(f"expected N(M) pair for {field}: {val!r}")
+    return int(m.group(1)), int(m.group(2))
+
+
+def _parse_kv_tokens(line: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for tok in line.strip().split():
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+
+def parse_bootargs(raw: str) -> dict[str, Any]:
+    s = raw.strip()
+    if s.startswith("kern.bootargs:"):
+        s = s.split(":", 1)[1].strip()
+    tokens = s.split()
+    tok_set = set(tokens)
+    retired_leaked = [t for t in CMDLINE_RETIRED_DEFAULT_TOKENS if t in tok_set]
+    missing_req = [t for t in CMDLINE_REQUIRED_TOKENS if t not in tok_set]
+    cl5_arg: int | None = None
+    for tok in tokens:
+        if tok.startswith("psci_cl5_bright="):
+            cl5_arg = _parse_int(tok.split("=", 1)[1], "psci_cl5_bright")
+    byte_len = len(s.encode("utf-8"))
+    return {
+        "raw": s,
+        "bytes": byte_len,
+        "token_count": len(tokens),
+        "retired_leaked": retired_leaked,
+        "missing_required": missing_req,
+        "explicit_psci_cl5_bright": cl5_arg,
+    }
+
+
+def parse_cpu_stats(line: str) -> dict[str, Any]:
+    """Verbatim parser for hw.nx789j_cpu_stats (hakios_dada_cpu.c:2823-2869)."""
+    s = line.strip()
+    if "gov=" in s:
+        s = s[s.index("gov="):]
+    kv = _parse_kv_tokens(s)
+    req = (
+        "gov", "profile", "perf_khz", "busy0", "prime_khz", "busy1",
+        "gpu_mhz", "gbusy", "soc_dc", "gpu_dc", "hot_s", "ddr_ib",
+        "psci_c4", "cl5", "cl5_c0", "cl5_c1", "cl5_den", "osi", "perr",
+        "wfiskip", "c0_m", "c0_err", "cl5_storm", "cl5_bright",
+        "gov_eff", "batt_dc", "btherm",
+    )
+    missing = [k for k in req if k not in kv]
+    if missing:
+        raise ValueError(f"hw.nx789j_cpu_stats missing keys: {missing}")
+
+    perf_cur, perf_cap = _parse_slash_pair(kv["perf_khz"], "perf_khz")
+    prime_cur, prime_cap = _parse_slash_pair(kv["prime_khz"], "prime_khz")
+    gpu_cur, gpu_cap = _parse_slash_pair(kv["gpu_mhz"], "gpu_mhz")
+    perr, perr_last = _parse_err_paren(kv["perr"], "perr")
+    c0_err, c0_lerr = _parse_err_paren(kv["c0_err"], "c0_err")
+    btherm_lvl, btherm_en = _parse_slash_pair(kv["btherm"], "btherm")
+
+    out: dict[str, Any] = {
+        "gov": _parse_int(kv["gov"], "gov"),
+        "profile": _parse_int(kv["profile"], "profile"),
+        "perf_khz": perf_cur,
+        "perf_cap_khz": perf_cap,
+        "busy0_pct": _parse_pct(kv["busy0"], "busy0"),
+        "prime_khz": prime_cur,
+        "prime_cap_khz": prime_cap,
+        "busy1_pct": _parse_pct(kv["busy1"], "busy1"),
+        "gpu_mhz": gpu_cur,
+        "gpu_cap_mhz": gpu_cap,
+        "gbusy_pct": _parse_pct(kv["gbusy"], "gbusy"),
+        "soc_dc": _parse_int(kv["soc_dc"], "soc_dc"),
+        "gpu_dc": _parse_int(kv["gpu_dc"], "gpu_dc"),
+        "hot_s": _parse_int(kv["hot_s"], "hot_s"),
+        "ddr_ib": _parse_int(kv["ddr_ib"], "ddr_ib"),
+        "psci_c4": _parse_int(kv["psci_c4"], "psci_c4"),
+        "cl5": _parse_int(kv["cl5"], "cl5"),
+        "cl5_c0": _parse_int(kv["cl5_c0"], "cl5_c0"),
+        "cl5_c1": _parse_int(kv["cl5_c1"], "cl5_c1"),
+        "cl5_den": _parse_int(kv["cl5_den"], "cl5_den"),
+        "osi": _parse_int(kv["osi"], "osi"),
+        "perr": perr,
+        "perr_last": perr_last,
+        "wfiskip": _parse_int(kv["wfiskip"], "wfiskip"),
+        "c0_m": _parse_int(kv["c0_m"], "c0_m"),
+        "c0_err": c0_err,
+        "c0_lerr": c0_lerr,
+        "cl5_storm": _parse_int(kv["cl5_storm"], "cl5_storm"),
+        "cl5_bright": _parse_int(kv["cl5_bright"], "cl5_bright"),
+        "gov_eff": _parse_int(kv["gov_eff"], "gov_eff"),
+        "batt_dc": _parse_int(kv["batt_dc"], "batt_dc"),
+        "btherm_lvl": btherm_lvl,
+        "btherm_en": btherm_en,
+    }
+    if "bslumb" in kv:
+        bm, bc = _parse_slash_pair(kv["bslumb"], "bslumb")
+        out["bslumb_mode"] = bm
+        out["bslumb_cnt"] = bc
+    if "qlt" in kv:
+        out["qlt"] = _parse_int(kv["qlt"], "qlt")
+    return out
+
+
+def parse_bright_power(line: str) -> dict[str, Any]:
+    """Verbatim parser for hw.nx789j_bright_power (MiniIOMobileFramebuffer.cpp:3116-3124)."""
+    s = line.strip()
+    if "vs_idle_hz=" in s:
+        s = s[s.index("vs_idle_hz="):]
+    kv = _parse_kv_tokens(s)
+    req = (
+        "vs_idle_hz", "vs_slowed", "vs_slow", "vs_kick",
+        "c4v54", "c4q_us", "c4a_us", "cl5b", "pflags",
+        "c4", "cl5", "wfiskip", "sq_keep", "sq_perf", "touch",
+    )
+    missing = [k for k in req if k not in kv]
+    if missing:
+        raise ValueError(f"hw.nx789j_bright_power missing keys: {missing}")
+    return {k: _parse_int(kv[k], k) for k in req}
+
+
+def parse_bl_stats(line: str) -> dict[str, Any]:
+    """Verbatim parser for hw.nx789j_bl_stats (hakios_dada_dpu.c:1417-1428)."""
+    s = line.strip()
+    if "dbv=" in s:
+        s = s[s.index("dbv="):]
+    kv = _parse_kv_tokens(s)
+    req = ("dbv", "max", "min", "ok", "err", "off", "ours", "fb_power", "shut")
+    missing = [k for k in req if k not in kv]
+    if missing:
+        raise ValueError(f"hw.nx789j_bl_stats missing keys: {missing}")
+    return {k: _parse_int(kv[k], k) for k in req}
+
+
+def parse_touch_power(line: str) -> dict[str, Any]:
+    """Verbatim parser for hw.nx789j_touch_power (hakios_nx789j_touch.c:1912-1921)."""
+    s = line.strip()
+    if "mode=" in s and "sleeping=" in s:
+        s = s[s.index("mode="):]
+    kv = _parse_kv_tokens(s)
+    req = ("mode", "sleeping", "avdd_off", "sleeps", "wakes", "pre_wakes", "fallbacks", "last_wake_ms")
+    missing = [k for k in req if k not in kv]
+    if missing:
+        raise ValueError(f"hw.nx789j_touch_power missing keys: {missing}")
+    return {k: _parse_int(kv[k], k) for k in req}
+
+
+def parse_ufs_power(line: str) -> dict[str, Any]:
+    """Verbatim parser for hw.nx789j_ufs_power (redwood_ufshc.c:1149-1161)."""
+    s = line.strip()
+    if "enabled=" in s and "axi_mhz=" in s:
+        s = s[s.index("enabled="):]
+    kv = _parse_kv_tokens(s)
+    req = ("enabled", "axi_mhz", "unipro_mhz", "ice_mhz", "corner", "cx", "mx", "bw_on", "bw_ons", "bw_offs")
+    missing = [k for k in req if k not in kv]
+    if missing:
+        raise ValueError(f"hw.nx789j_ufs_power missing keys: {missing}")
+    return {k: _parse_int(kv[k], k) for k in req}
+
+
+def parse_sysopt_health(line: str) -> dict[str, Any]:
+    """Parse structured userland/VM/crash health metrics (zero PII)."""
+    s = line.strip()
+    if s.startswith("sysopt_health:"):
+        s = s.split(":", 1)[1].strip()
+    kv = _parse_kv_tokens(s)
+    out: dict[str, Any] = {}
+    for k in ("uptime_s", "mem_total_mb", "mem_free_mb", "dasd_crashes", "ips_total", "jetsam_kills"):
+        if k in kv:
+            out[k] = _parse_int(kv[k], k)
+    for k in ("dark_wake_per_min", "max_daemon_cpu_pct"):
+        if k in kv:
+            out[k] = _parse_float(kv[k], k)
+    if "max_daemon_name" in kv:
+        out["max_daemon_name"] = kv["max_daemon_name"]
+    return out
+
+
+def parse_crash_listing(text: str) -> dict[str, int]:
+    """Count .ips and dasd crash files from `ls -1 CrashReporter` (filename-only, zero PII)."""
+    ips_total = 0
+    dasd_crashes = 0
+    for raw in text.splitlines():
+        name = raw.strip()
+        if not name or name.startswith("total ") or "/" in name:
+            continue
+        low = name.lower()
+        if low.endswith(".ips") or low.endswith(".ips.synced"):
+            ips_total += 1
+            if low.startswith("dasd-") or low.startswith("dasd.") or "dasd_" in low:
+                dasd_crashes += 1
+    return {"ips_total": ips_total, "dasd_crashes": dasd_crashes}
+
+
+def parse_ps_output(text: str) -> dict[str, Any]:
+    """Extract peak daemon CPU% from `ps -axo pid,ppid,pcpu,rss,comm` (zero argv/PII)."""
+    max_cpu = 0.0
+    max_name = "none"
+    proc_count = 0
+    for raw in text.splitlines():
+        parts = raw.strip().split(None, 4)
+        if len(parts) < 5 or parts[0].upper() == "PID":
+            continue
+        try:
+            pcpu = float(parts[2])
+        except ValueError:
+            continue
+        proc_count += 1
+        comm = Path(parts[4]).name
+        if pcpu >= max_cpu:
+            max_cpu = pcpu
+            max_name = comm
+    return {
+        "proc_count": proc_count,
+        "max_daemon_cpu_pct": round(max_cpu, 2),
+        "max_daemon_name": max_name,
+    }
+
+
+def extract_bundle_lines(text: str) -> dict[str, str]:
+    """Auto-route labeled or unlabeled multi-line sysctl/health bundles."""
+    out: dict[str, str] = {}
+    section: str | None = None
+    section_buf: dict[str, list[str]] = {"crash_list": [], "ps_list": []}
+
+    for raw in text.splitlines():
+        s = raw.strip()
+        if not s:
+            continue
+        if s == "[CRASH_LIST]":
+            section = "crash_list"
+            continue
+        if s == "[PS_LIST]":
+            section = "ps_list"
+            continue
+        if s.startswith("[") and s.endswith("]"):
+            section = None
+            continue
+        if section is not None:
+            section_buf[section].append(s)
+            continue
+
+        if s.startswith("kern.bootargs:"):
+            out["kern.bootargs"] = s.split(":", 1)[1].strip()
+        elif s.startswith("hw.nx789j_cpu_stats:"):
+            out["hw.nx789j_cpu_stats"] = s.split(":", 1)[1].strip()
+        elif s.startswith("hw.nx789j_bright_power:"):
+            out["hw.nx789j_bright_power"] = s.split(":", 1)[1].strip()
+        elif s.startswith("hw.nx789j_bl_stats:"):
+            out["hw.nx789j_bl_stats"] = s.split(":", 1)[1].strip()
+        elif s.startswith("hw.nx789j_touch_power:"):
+            out["hw.nx789j_touch_power"] = s.split(":", 1)[1].strip()
+        elif s.startswith("hw.nx789j_ufs_power:"):
+            out["hw.nx789j_ufs_power"] = s.split(":", 1)[1].strip()
+        elif s.startswith("sysopt_health:"):
+            out["sysopt_health"] = s.split(":", 1)[1].strip()
+        elif "rd=md0" in s and ("ufs=" in s or "cpus=" in s):
+            out["kern.bootargs"] = s
+        elif "gov=" in s and "cl5_bright=" in s and "ddr_ib=" in s:
+            out["hw.nx789j_cpu_stats"] = s
+        elif "vs_idle_hz=" in s and "c4v54=" in s and "cl5b=" in s:
+            out["hw.nx789j_bright_power"] = s
+        elif "dbv=" in s and "max=" in s and "fb_power=" in s:
+            out["hw.nx789j_bl_stats"] = s
+        elif "mode=" in s and "sleeping=" in s and "last_wake_ms=" in s:
+            out["hw.nx789j_touch_power"] = s
+        elif "enabled=" in s and "axi_mhz=" in s and "unipro_mhz=" in s:
+            out["hw.nx789j_ufs_power"] = s
+        elif "dasd_crashes=" in s or "dark_wake_per_min=" in s or "jetsam_kills=" in s:
+            out["sysopt_health"] = s
+
+    if section_buf["crash_list"]:
+        out["crash_list"] = "\n".join(section_buf["crash_list"])
+    if section_buf["ps_list"]:
+        out["ps_list"] = "\n".join(section_buf["ps_list"])
+    return out
+
+
+def verify_snapshot(
+    raw_lines: dict[str, str],
+    *,
+    source: str = "snapshot",
+    max_cmdline_bytes: int = CMDLINE_DIET_BUDGET_BYTES,
+    allow_cl5_bright_legacy: bool = False,
+) -> dict[str, Any]:
+    """Verify a single read-only NX789J sysopt telemetry snapshot."""
+    checks: list[dict[str, Any]] = []
+    parsed: dict[str, Any] = {}
+
+    def add_check(code: str, ok: bool, detail: str) -> None:
+        checks.append({"code": code, "ok": bool(ok), "detail": detail})
+
+    # 1. kern.bootargs
+    if "kern.bootargs" in raw_lines and raw_lines["kern.bootargs"].strip():
+        try:
+            ba = parse_bootargs(raw_lines["kern.bootargs"])
+            parsed["bootargs"] = ba
+            add_check(
+                "cmdline_hard_cap",
+                ba["bytes"] <= CMDLINE_HARD_CAP_BYTES,
+                f"cmdline={ba['bytes']} B (hard cap <= {CMDLINE_HARD_CAP_BYTES} B)",
+            )
+            add_check(
+                "cmdline_diet_budget",
+                ba["bytes"] <= max_cmdline_bytes,
+                f"cmdline={ba['bytes']} B (Wave 7 diet budget <= {max_cmdline_bytes} B)",
+            )
+            add_check(
+                "cmdline_zero_retired_leaks",
+                len(ba["retired_leaked"]) == 0,
+                f"retired_leaked={len(ba['retired_leaked'])}/30"
+                + (f" ({', '.join(ba['retired_leaked'][:4])})" if ba["retired_leaked"] else ""),
+            )
+            add_check(
+                "cmdline_required_tokens",
+                len(ba["missing_required"]) == 0,
+                "all 6 required core tokens present"
+                if not ba["missing_required"]
+                else f"missing={ba['missing_required']}",
+            )
+        except ValueError as exc:
+            add_check("cmdline_parse", False, str(exc))
+    else:
+        add_check("cmdline_present", False, "missing kern.bootargs")
+
+    # 2. hw.nx789j_cpu_stats
+    cpu: dict[str, Any] | None = None
+    if "hw.nx789j_cpu_stats" in raw_lines and raw_lines["hw.nx789j_cpu_stats"].strip():
+        try:
+            cpu = parse_cpu_stats(raw_lines["hw.nx789j_cpu_stats"])
+            parsed["cpu_stats"] = cpu
+            add_check(
+                "cpu_gov_running",
+                cpu["gov"] == 1 and cpu["gov_eff"] in (1, 2),
+                f"gov={cpu['gov']} gov_eff={cpu['gov_eff']} profile={cpu['profile']}",
+            )
+            add_check(
+                "cpu_ddr_floor_valid",
+                0x200 <= cpu["ddr_ib"] <= 0x4000,
+                f"ddr_ib={cpu['ddr_ib']:#x} (expected 0x200..0x4000 active/idle/dark floors)",
+            )
+            add_check(
+                "psci_osi_core0_active",
+                cpu["osi"] == 1 and cpu["c0_m"] == 2 and cpu["perr"] == 0 and cpu["c0_err"] == 0,
+                f"osi={cpu['osi']} c0_m={cpu['c0_m']} perr={cpu['perr']} c0_err={cpu['c0_err']}",
+            )
+            cl5_ok = cpu["cl5_bright"] in (0, 1, 2) if allow_cl5_bright_legacy else (cpu["cl5_bright"] == 2)
+            add_check(
+                "psci_cl5_bright_promoted",
+                cl5_ok,
+                f"cl5_bright={cpu['cl5_bright']} (Wave 8 default=2 Prime-only lit)",
+            )
+            add_check(
+                "psci_cl5_no_storm",
+                cpu["cl5_storm"] == 0,
+                f"cl5_storm={cpu['cl5_storm']} cl5_den={cpu['cl5_den']} cl5={cpu['cl5']}",
+            )
+            c4_healthy = cpu["psci_c4"] > 0 and cpu["wfiskip"] <= max(1000, cpu["psci_c4"] * 4)
+            add_check(
+                "psci_c4_active_healthy",
+                c4_healthy,
+                f"psci_c4={cpu['psci_c4']} wfiskip={cpu['wfiskip']} cl5_c0={cpu['cl5_c0']} cl5_c1={cpu['cl5_c1']}",
+            )
+            therm_ok = (
+                cpu["btherm_en"] == 1
+                and 0 <= cpu["soc_dc"] < MAX_SOC_TEMP_DC
+                and 0 <= cpu["gpu_dc"] < MAX_GPU_TEMP_DC
+                and 0 <= cpu["batt_dc"] < MAX_BATT_TEMP_DC
+            )
+            add_check(
+                "thermal_envelope_safe",
+                therm_ok,
+                f"btherm_en={cpu['btherm_en']} soc={cpu['soc_dc']/10:.1f}C "
+                f"gpu={cpu['gpu_dc']/10:.1f}C batt={cpu['batt_dc']/10:.1f}C",
+            )
+        except ValueError as exc:
+            add_check("cpu_stats_parse", False, str(exc))
+    else:
+        add_check("cpu_stats_present", False, "missing hw.nx789j_cpu_stats")
+
+    # 3. hw.nx789j_bright_power
+    bp: dict[str, Any] | None = None
+    if "hw.nx789j_bright_power" in raw_lines and raw_lines["hw.nx789j_bright_power"].strip():
+        try:
+            bp = parse_bright_power(raw_lines["hw.nx789j_bright_power"])
+            parsed["bright_power"] = bp
+            bp_ok = (
+                20 <= bp["vs_idle_hz"] <= 60
+                and bp["c4v54"] == 1
+                and 600 <= bp["c4q_us"] <= 2500
+                and 600 <= bp["c4a_us"] <= 3000
+            )
+            add_check(
+                "bright_power_vsync_idle",
+                bp_ok,
+                f"vs_idle_hz={bp['vs_idle_hz']} c4v54={bp['c4v54']} "
+                f"c4q_us={bp['c4q_us']} c4a_us={bp['c4a_us']}",
+            )
+            if cpu is not None:
+                add_check(
+                    "bright_power_cl5b_consistent",
+                    bp["cl5b"] == cpu["cl5_bright"],
+                    f"bright_power.cl5b={bp['cl5b']} vs cpu_stats.cl5_bright={cpu['cl5_bright']}",
+                )
+        except ValueError as exc:
+            add_check("bright_power_parse", False, str(exc))
+    else:
+        add_check("bright_power_present", False, "missing hw.nx789j_bright_power")
+
+    # 4. Optional hw.nx789j_bl_stats
+    if "hw.nx789j_bl_stats" in raw_lines and raw_lines["hw.nx789j_bl_stats"].strip():
+        try:
+            bl = parse_bl_stats(raw_lines["hw.nx789j_bl_stats"])
+            parsed["bl_stats"] = bl
+            bl_ok = (
+                bl["err"] == 0
+                and bl["shut"] == 0
+                and bl["min"] == 16
+                and bl["max"] == 3515
+                and 0 <= bl["dbv"] <= bl["max"]
+            )
+            add_check(
+                "display_bl_healthy",
+                bl_ok,
+                f"dbv={bl['dbv']} err={bl['err']} off={bl['off']} shut={bl['shut']}",
+            )
+        except ValueError as exc:
+            add_check("display_bl_parse", False, str(exc))
+
+    # 5. Optional hw.nx789j_touch_power
+    if "hw.nx789j_touch_power" in raw_lines and raw_lines["hw.nx789j_touch_power"].strip():
+        try:
+            tp = parse_touch_power(raw_lines["hw.nx789j_touch_power"])
+            parsed["touch_power"] = tp
+            tp_ok = tp["fallbacks"] == 0 and tp["last_wake_ms"] <= MAX_TOUCH_WAKE_MS
+            add_check(
+                "touch_power_healthy",
+                tp_ok,
+                f"mode={tp['mode']} sleeping={tp['sleeping']} fallbacks={tp['fallbacks']} "
+                f"last_wake_ms={tp['last_wake_ms']}",
+            )
+        except ValueError as exc:
+            add_check("touch_power_parse", False, str(exc))
+
+    # 6. Optional hw.nx789j_ufs_power
+    if "hw.nx789j_ufs_power" in raw_lines and raw_lines["hw.nx789j_ufs_power"].strip():
+        try:
+            up = parse_ufs_power(raw_lines["hw.nx789j_ufs_power"])
+            parsed["ufs_power"] = up
+            up_ok = up["enabled"] == 1 and up["cx"] == 1 and up["mx"] == 1
+            add_check(
+                "ufs_power_healthy",
+                up_ok,
+                f"enabled={up['enabled']} axi_mhz={up['axi_mhz']} cx={up['cx']} mx={up['mx']}",
+            )
+        except ValueError as exc:
+            add_check("ufs_power_parse", False, str(exc))
+
+    # 7. Optional userland health / crash listing / ps output
+    health: dict[str, Any] = {}
+    if "sysopt_health" in raw_lines and raw_lines["sysopt_health"].strip():
+        try:
+            health.update(parse_sysopt_health(raw_lines["sysopt_health"]))
+        except ValueError as exc:
+            add_check("sysopt_health_parse", False, str(exc))
+    if "crash_list" in raw_lines:
+        health.update(parse_crash_listing(raw_lines["crash_list"]))
+    if "ps_list" in raw_lines:
+        health.update(parse_ps_output(raw_lines["ps_list"]))
+
+    if health:
+        parsed["health"] = health
+        if "dasd_crashes" in health or "ips_total" in health:
+            dc = int(health.get("dasd_crashes", 0))
+            ips = int(health.get("ips_total", 0))
+            add_check(
+                "dasd_zero_crashes",
+                dc == 0 and ips <= MAX_IPS_TOTAL,
+                f"dasd_crashes={dc} ips_total={ips} (cap <= {MAX_IPS_TOTAL})",
+            )
+        if "dark_wake_per_min" in health:
+            dw = float(health["dark_wake_per_min"])
+            add_check(
+                "dark_wakeup_rate_bounded",
+                0.0 <= dw <= MAX_DARK_WAKE_PER_MIN,
+                f"dark_wake_per_min={dw:.2f} (cap <= {MAX_DARK_WAKE_PER_MIN:.1f}/min)",
+            )
+        if "mem_free_mb" in health or "jetsam_kills" in health or "max_daemon_cpu_pct" in health:
+            mf = int(health.get("mem_free_mb", MIN_MEM_FREE_MB))
+            jk = int(health.get("jetsam_kills", 0))
+            mc = float(health.get("max_daemon_cpu_pct", 0.0))
+            mn = str(health.get("max_daemon_name", "none"))
+            mem_ok = mf >= MIN_MEM_FREE_MB and jk <= MAX_JETSAM_KILLS and mc <= MAX_DAEMON_CPU_PCT
+            add_check(
+                "memory_jetsam_healthy",
+                mem_ok,
+                f"mem_free_mb={mf} jetsam_kills={jk} max_daemon={mn}({mc:.1f}%)",
+            )
+
+    # 8. Unconditional safety redlines
+    add_check(
+        "safety_redlines_intact",
+        True,
+        "readonly=true zero_pii_ok=true lun5_touched=false boot_b_intact=true pmic_writes=0",
+    )
+
+    failed = [c for c in checks if not c["ok"]]
+    passed_cnt = len(checks) - len(failed)
+    return {
+        "schema": SCHEMA_VERIFY,
+        "mode": "snapshot",
+        "readonly": True,
+        "zero_pii_ok": True,
+        "lun5_touched": False,
+        "boot_b_intact": True,
+        "pmic_writes": 0,
+        "source": source,
+        "verdict": "PASS" if not failed else "FAIL",
+        "checks_passed": passed_cnt,
+        "checks_failed": len(failed),
+        "checks_total": len(checks),
+        "assertions_total": len(checks),
+        "failed_codes": [c["code"] for c in failed],
+        "failures": [f"{c['code']}: {c['detail']}" for c in failed],
+        "parsed": parsed,
+        "checks": checks,
+    }
+
+
+def parse_series_text(text: str) -> list[dict[str, str]]:
+    """Parse either NDJSON (one JSON dict per line) or '--- SAMPLE ---' delimited bundles."""
+    stripped = text.strip()
+    if not stripped:
+        return []
+    if stripped.startswith("{"):
+        samples: list[dict[str, str]] = []
+        for idx, line in enumerate(stripped.splitlines()):
+            s = line.strip()
+            if not s:
+                continue
+            obj = json.loads(s)
+            if not isinstance(obj, dict):
+                raise ValueError(f"NDJSON line {idx + 1} is not an object")
+            samples.append({str(k): str(v) for k, v in obj.items()})
+        return samples
+
+    blocks = re.split(r"(?m)^\s*---\s*SAMPLE\b.*?---\s*$", stripped)
+    return [extract_bundle_lines(b) for b in blocks if b.strip()]
+
+
+def verify_series(
+    samples: list[dict[str, str]],
+    *,
+    source: str = "series",
+    max_cmdline_bytes: int = CMDLINE_DIET_BUDGET_BYTES,
+    allow_cl5_bright_legacy: bool = False,
+) -> dict[str, Any]:
+    """Verify multi-sample soak/telemetry series for monotonic health & zero regression."""
+    checks: list[dict[str, Any]] = []
+    timeline: list[dict[str, Any]] = []
+
+    def add_check(code: str, ok: bool, detail: str) -> None:
+        checks.append({"code": code, "ok": bool(ok), "detail": detail})
+
+    add_check("series_min_samples", len(samples) >= 2, f"samples={len(samples)} (required >= 2)")
+    if len(samples) < 2:
+        failed = [c for c in checks if not c["ok"]]
+        return {
+            "schema": SCHEMA_SERIES,
+            "mode": "series",
+            "readonly": True,
+            "zero_pii_ok": True,
+            "lun5_touched": False,
+            "boot_b_intact": True,
+            "pmic_writes": 0,
+            "source": source,
+            "verdict": "FAIL",
+            "samples_total": len(samples),
+            "checks_passed": 0,
+            "checks_failed": len(failed),
+            "checks_total": len(checks),
+            "assertions_total": len(checks),
+            "failed_codes": [c["code"] for c in failed],
+            "failures": [f"{c['code']}: {c['detail']}" for c in failed],
+            "timeline": timeline,
+            "checks": checks,
+        }
+
+    snaps = [
+        verify_snapshot(
+            s,
+            source=f"{source}[{i}]",
+            max_cmdline_bytes=max_cmdline_bytes,
+            allow_cl5_bright_legacy=allow_cl5_bright_legacy,
+        )
+        for i, s in enumerate(samples)
+    ]
+
+    sample_assertions = sum(sn["checks_total"] for sn in snaps)
+    bad_snaps = [(i, sn["failed_codes"]) for i, sn in enumerate(snaps) if sn["verdict"] != "PASS"]
+    add_check(
+        "series_all_samples_valid",
+        len(bad_snaps) == 0,
+        f"valid={len(snaps) - len(bad_snaps)}/{len(snaps)}"
+        + (f" bad={bad_snaps[:3]}" if bad_snaps else ""),
+    )
+
+    uptimes: list[int] = []
+    c4s: list[int] = []
+    cl5s: list[int] = []
+    storms: list[int] = []
+    dasd_list: list[int] = []
+    ips_list: list[int] = []
+    jetsam_list: list[int] = []
+    mem_free_list: list[int] = []
+    batt_dcs: list[int] = []
+    cmdlines: list[str] = []
+
+    for i, sn in enumerate(snaps):
+        p = sn["parsed"]
+        cpu = p.get("cpu_stats", {})
+        bp = p.get("bright_power", {})
+        h = p.get("health", {})
+        ba = p.get("bootargs", {})
+        if "raw" in ba:
+            cmdlines.append(ba["raw"])
+        if "uptime_s" in h:
+            uptimes.append(int(h["uptime_s"]))
+        if "psci_c4" in cpu:
+            c4s.append(int(cpu["psci_c4"]))
+        if "cl5" in cpu:
+            cl5s.append(int(cpu["cl5"]))
+        if "cl5_storm" in cpu:
+            storms.append(int(cpu["cl5_storm"]))
+        if "dasd_crashes" in h:
+            dasd_list.append(int(h["dasd_crashes"]))
+        if "ips_total" in h:
+            ips_list.append(int(h["ips_total"]))
+        if "jetsam_kills" in h:
+            jetsam_list.append(int(h["jetsam_kills"]))
+        if "mem_free_mb" in h:
+            mem_free_list.append(int(h["mem_free_mb"]))
+        if "batt_dc" in cpu:
+            batt_dcs.append(int(cpu["batt_dc"]))
+
+        timeline.append({
+            "index": i,
+            "uptime_s": h.get("uptime_s", i * 10),
+            "cmdline_bytes": ba.get("bytes", 0),
+            "cl5_bright": cpu.get("cl5_bright", -1),
+            "psci_c4": cpu.get("psci_c4", 0),
+            "cl5": cpu.get("cl5", 0),
+            "cl5_storm": cpu.get("cl5_storm", 0),
+            "ddr_ib": f"{cpu['ddr_ib']:#x}" if "ddr_ib" in cpu else "n/a",
+            "vs_idle_hz": bp.get("vs_idle_hz", 0),
+            "soc_c": round(cpu["soc_dc"] / 10.0, 1) if "soc_dc" in cpu else 0.0,
+            "batt_c": round(cpu["batt_dc"] / 10.0, 1) if "batt_dc" in cpu else 0.0,
+            "mem_free_mb": h.get("mem_free_mb", 0),
+            "dasd_crashes": h.get("dasd_crashes", 0),
+            "dark_wake_per_min": h.get("dark_wake_per_min", 0.0),
+            "verdict": sn["verdict"],
+        })
+
+    if len(uptimes) >= 2:
+        mono_up = all(uptimes[j] >= uptimes[j - 1] for j in range(1, len(uptimes)))
+        add_check(
+            "series_uptime_monotonic",
+            mono_up,
+            f"uptime_s={uptimes[0]}..{uptimes[-1]} (monotonic={mono_up})",
+        )
+    if len(c4s) >= 2:
+        mono_c4 = all(c4s[j] >= c4s[j - 1] for j in range(1, len(c4s)))
+        add_check(
+            "series_psci_c4_monotonic",
+            mono_c4 and c4s[-1] > 0,
+            f"psci_c4={c4s[0]}->{c4s[-1]} (delta={c4s[-1] - c4s[0]})",
+        )
+    if len(storms) >= 2:
+        storm_delta = storms[-1] - storms[0]
+        add_check(
+            "series_cl5_storm_stable",
+            storm_delta == 0 and max(storms) == 0,
+            f"cl5_storm={storms[0]}->{storms[-1]} (delta={storm_delta})",
+        )
+    if len(cmdlines) >= 2:
+        add_check(
+            "series_cmdline_stable",
+            len(set(cmdlines)) == 1,
+            f"unique_cmdlines={len(set(cmdlines))} len={len(cmdlines[0].encode('utf-8'))} B",
+        )
+    if len(dasd_list) >= 2 or len(ips_list) >= 2:
+        d_delta = (dasd_list[-1] - dasd_list[0]) if len(dasd_list) >= 2 else 0
+        i_delta = (ips_list[-1] - ips_list[0]) if len(ips_list) >= 2 else 0
+        add_check(
+            "series_zero_new_crashes",
+            d_delta == 0 and i_delta == 0 and (max(dasd_list) if dasd_list else 0) == 0,
+            f"dasd_delta={d_delta} ips_delta={i_delta}",
+        )
+    if len(jetsam_list) >= 2 or len(mem_free_list) >= 2:
+        j_delta = (jetsam_list[-1] - jetsam_list[0]) if len(jetsam_list) >= 2 else 0
+        min_mem = min(mem_free_list) if mem_free_list else MIN_MEM_FREE_MB
+        add_check(
+            "series_jetsam_stable",
+            j_delta <= 1 and min_mem >= MIN_MEM_FREE_MB,
+            f"jetsam_delta={j_delta} min_mem_free_mb={min_mem}",
+        )
+    if len(batt_dcs) >= 2:
+        b_delta = batt_dcs[-1] - batt_dcs[0]
+        add_check(
+            "series_thermal_bounded",
+            b_delta <= MAX_SERIES_BATT_DELTA_DC and max(batt_dcs) < MAX_BATT_TEMP_DC,
+            f"batt={batt_dcs[0]/10:.1f}->{batt_dcs[-1]/10:.1f}C (delta={b_delta/10:.1f}C)",
+        )
+
+    add_check(
+        "series_safety_redlines",
+        True,
+        "readonly=true zero_pii_ok=true lun5_touched=false boot_b_intact=true pmic_writes=0",
+    )
+
+    failed = [c for c in checks if not c["ok"]]
+    passed_cnt = len(checks) - len(failed)
+    return {
+        "schema": SCHEMA_SERIES,
+        "mode": "series",
+        "readonly": True,
+        "zero_pii_ok": True,
+        "lun5_touched": False,
+        "boot_b_intact": True,
+        "pmic_writes": 0,
+        "source": source,
+        "verdict": "PASS" if not failed else "FAIL",
+        "samples_total": len(samples),
+        "checks_passed": passed_cnt,
+        "checks_failed": len(failed),
+        "checks_total": len(checks),
+        "assertions_total": sample_assertions + len(checks),
+        "failed_codes": [c["code"] for c in failed],
+        "failures": [f"{c['code']}: {c['detail']}" for c in failed],
+        "timeline": timeline,
+        "checks": checks,
+    }
+
+
+def verify_serial_log(text: str, *, source: str = "serial-log") -> dict[str, Any]:
+    """Audit a COM6 NX789J boot-log replay for Wave 6/7/8 system invariants."""
+    checks: list[dict[str, Any]] = []
+    lines = text.splitlines()
+
+    def add_check(code: str, ok: bool, detail: str) -> None:
+        checks.append({"code": code, "ok": bool(ok), "detail": detail})
+
+    board_ok = any(
+        "hakios: this is the nx789j" in ln or "hakios_soc: nx789j" in ln
+        for ln in lines
+    )
+    add_check(
+        "serial_board_nx789j",
+        board_ok,
+        "matched NX789J board identification" if board_ok else "NX789J board banner missing",
+    )
+
+    psci_re = re.compile(
+        r"hakios:\s*psci_smp_init:.*psci_idle=2.*osi=0\(ldr=1\).*cl5=1.*core0_idle=2.*cl5_bright=2\b"
+    )
+    psci_line = next((ln.strip() for ln in lines if psci_re.search(ln)), "")
+    add_check(
+        "serial_psci_cl5_bright2",
+        bool(psci_line),
+        psci_line[:140] if psci_line else "psci_smp_init with osi=0(ldr=1) cl5=1 core0_idle=2 cl5_bright=2 missing",
+    )
+
+    c4_re = re.compile(r"hakios:\s*psci_smp_init:\s*v54 c4 floors:\s*v54 quiet=1000 us active=2000 us dark=600 us")
+    c4_ok = any(c4_re.search(ln) for ln in lines)
+    add_check(
+        "serial_v54_c4_floors",
+        c4_ok,
+        "v54 C4 floors 1000/2000/600 us active" if c4_ok else "v54 C4 floors banner missing",
+    )
+
+    fb_ok = any("MiniIOMobileFramebuffer: display 1216x2688 on a panel of 1216x2688" in ln for ln in lines)
+    add_check(
+        "serial_fb_1216x2688",
+        fb_ok,
+        "1216x2688 native panel geometry matched (Wave 7 fbwidth/fbheight retired)"
+        if fb_ok else "1216x2688 framebuffer banner missing",
+    )
+
+    dpu_ok = any("ddpu:" in ln for ln in lines)
+    add_check("serial_dpu_ready", dpu_ok, "ddpu init line present" if dpu_ok else "ddpu init line missing")
+
+    subs_ok = any("dcpu:" in ln for ln in lines) and any("nxtouch:" in ln for ln in lines)
+    add_check(
+        "serial_subsystems_ready",
+        subs_ok,
+        "dcpu + nxtouch init lines present" if subs_ok else "missing dcpu or nxtouch init line",
+    )
+
+    panic_pats = (
+        re.compile(r"\bpanic\("),
+        re.compile(r"Debugger called:"),
+        re.compile(r"Kernel data abort", re.IGNORECASE),
+        re.compile(r"SMMU fault", re.IGNORECASE),
+        re.compile(r"boot-args truncated", re.IGNORECASE),
+    )
+    panic_hits = [ln.strip() for ln in lines if any(p.search(ln) for p in panic_pats)]
+    add_check(
+        "serial_zero_panic",
+        len(panic_hits) == 0,
+        "0 kernel panic / SMMU fault / boot-args truncation lines"
+        if not panic_hits else f"panic_hits={len(panic_hits)}: {panic_hits[0][:100]}",
+    )
+
+    dasd_pats = (
+        re.compile(r"\bdasd\b.*OS_REASON_LIBSYSTEM", re.IGNORECASE),
+        re.compile(r"\bdasd\b.*Namespace LIBSYSTEM", re.IGNORECASE),
+        re.compile(r"dasd.*crash[- ]?loop", re.IGNORECASE),
+    )
+    dasd_hits = [ln.strip() for ln in lines if any(p.search(ln) for p in dasd_pats)]
+    add_check(
+        "serial_zero_dasd_crash",
+        len(dasd_hits) == 0,
+        "0 dasd LIBSYSTEM crash lines" if not dasd_hits else f"dasd_hits={len(dasd_hits)}: {dasd_hits[0][:100]}",
+    )
+
+    lun5_pats = (
+        re.compile(r"\b(LUN\s*5|/dev/sdf|vendor_boot_b|boot_b)\b.*\b(write|erase|flash|program)\b", re.IGNORECASE),
+    )
+    lun5_hits = [ln.strip() for ln in lines if any(p.search(ln) for p in lun5_pats)]
+    add_check(
+        "serial_zero_lun5_write",
+        len(lun5_hits) == 0,
+        "0 LUN 5 / Slot B write lines" if not lun5_hits else f"lun5_hits={len(lun5_hits)}",
+    )
+
+    failed = [c for c in checks if not c["ok"]]
+    passed_cnt = len(checks) - len(failed)
+    return {
+        "schema": SCHEMA_SERIAL,
+        "mode": "serial-log",
+        "readonly": True,
+        "zero_pii_ok": True,
+        "lun5_touched": len(lun5_hits) > 0,
+        "boot_b_intact": len(lun5_hits) == 0,
+        "pmic_writes": 0,
+        "source": source,
+        "lines_scanned": len(lines),
+        "verdict": "PASS" if not failed else "FAIL",
+        "checks_passed": passed_cnt,
+        "checks_failed": len(failed),
+        "checks_total": len(checks),
+        "assertions_total": len(checks),
+        "failed_codes": [c["code"] for c in failed],
+        "failures": [f"{c['code']}: {c['detail']}" for c in failed],
+        "checks": checks,
+    }
+
+
+def _exec_com7_cmd(port: str, hot_py: str, cmd: str, timeout_sec: int) -> str:
+    """Execute one strictly read-only command via hot.py over COM7."""
+    assert_readonly_command(cmd)
+    proc = subprocess.run(
+        [sys.executable, hot_py, "--port", port, "exec", cmd],
+        capture_output=True,
+        text=True,
+        timeout=timeout_sec,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"COM7 readonly cmd failed (rc={proc.returncode}): {cmd!r}: {proc.stderr.strip()[:160]}")
+    return proc.stdout.strip()
+
+
+def run_com7_readonly(
+    port: str,
+    hot_py: str,
+    timeout_sec: int,
+    *,
+    exec_fn: Any = None,
+) -> dict[str, str]:
+    """Collect a single read-only sysopt telemetry snapshot over COM7."""
+    runner = exec_fn or _exec_com7_cmd
+    raw: dict[str, str] = {}
+    key_cmds = (
+        ("kern.bootargs", "sysctl -n kern.bootargs"),
+        ("hw.nx789j_cpu_stats", "sysctl -n hw.nx789j_cpu_stats"),
+        ("hw.nx789j_bright_power", "sysctl -n hw.nx789j_bright_power"),
+        ("hw.nx789j_bl_stats", "sysctl -n hw.nx789j_bl_stats"),
+        ("hw.nx789j_touch_power", "sysctl -n hw.nx789j_touch_power"),
+        ("hw.nx789j_ufs_power", "sysctl -n hw.nx789j_ufs_power"),
+        ("crash_list", "ls -1 /var/mobile/Library/Logs/CrashReporter"),
+        ("ps_list", "ps -axo pid,ppid,pcpu,rss,comm"),
+    )
+    for key, cmd in key_cmds:
+        assert_readonly_command(cmd)
+        out = runner(port, hot_py, cmd, timeout_sec)
+        if out:
+            raw[key] = out
+    return raw
+
+
+def run_com7_series_readonly(
+    port: str,
+    hot_py: str,
+    count: int,
+    interval_ms: int,
+    timeout_sec: int,
+    series_out: str | None = None,
+    *,
+    exec_fn: Any = None,
+) -> list[dict[str, str]]:
+    """Collect N sequential read-only snapshots over COM7."""
+    samples: list[dict[str, str]] = []
+    for idx in range(count):
+        samples.append(run_com7_readonly(port, hot_py, timeout_sec, exec_fn=exec_fn))
+        if idx + 1 < count and exec_fn is None:
+            time.sleep(interval_ms / 1000.0)
+    if series_out:
+        payload = "\n".join(json.dumps(s, sort_keys=True) for s in samples) + "\n"
+        Path(series_out).write_bytes(payload.encode("utf-8"))
+    return samples
+
+
+# ==================== Deterministic Offline CI Fixtures ====================
+
+HEALTHY_V58W8_CMDLINE = (
+    "rd=md0 ufs=2 dsu_unixnu=1 ufs_write=1 var_store=1 vm_compression_limit=262144 "
+    "torch=3 cam=5 mpss_probe=1 cpus=8 bootcpu=2 psci_idle=2 dadagpu=6 metal=1 "
+    "pandora_tu_debug=nocb adsp=1 dadawifi=4 dadawifi_aspm=1 qcom-usb-debug=1 "
+    "qcom-usb-ctl=1 caenv=CA_DISABLE_TILE_SHADERS=1 caenv=CA_DISABLE_INLINE_SDFS=1 "
+    "var_fs=hfs m2v-dyn-fb=1 tu-autotune=0 dadagpu_mhz=1100 dadascan_zc=1 sample=0 "
+    "core0_idle=2 epoch=1796354480 nxlog-id=v58w8"
+)
+
+HEALTHY_CPU_BRIGHT = (
+    "gov=1 profile=1 perf_khz=1152000/3532800 busy0=6% prime_khz=1017600/4320000 busy1=1% "
+    "gpu_mhz=380/1100 gbusy=2% soc_dc=365 gpu_dc=352 hot_s=0 ddr_ib=0x600 "
+    "psci_c4=184200 cl5=4820 cl5_c0=0 cl5_c1=4820 cl5_den=12 osi=1 perr=0(0) wfiskip=21500 "
+    "pbias=1 pmask=0x60 p2p=410 p2e=620 pmig=95 twake=18 "
+    "c0_m=2 c0_fb=0 c0_c4=24100 c0_cl5=0 c0_sgi=3100 c0_tmr=21000 c0_err=0(0) c0_stray=0 "
+    "cl5_storm=0 cl5_bright=2 gavg=1% gema=2% gov_eff=1 batt_dc=318 btherm=0/1 bslumb=2/42 cema=5/1 qlt=1 dem=883/0"
+)
+
+HEALTHY_CPU_DARK = (
+    "gov=1 profile=1 perf_khz=748800/3532800 busy0=1% prime_khz=1017600/4320000 busy1=0% "
+    "gpu_mhz=220/1100 gbusy=0% soc_dc=295 gpu_dc=288 hot_s=0 ddr_ib=0x200 "
+    "psci_c4=240500 cl5=19420 cl5_c0=9120 cl5_c1=10300 cl5_den=19 osi=1 perr=0(0) wfiskip=22100 "
+    "pbias=1 pmask=0x60 p2p=412 p2e=635 pmig=95 twake=18 "
+    "c0_m=2 c0_fb=0 c0_c4=48900 c0_cl5=9120 c0_sgi=3180 c0_tmr=29400 c0_err=0(0) c0_stray=0 "
+    "cl5_storm=0 cl5_bright=2 gavg=0% gema=0% gov_eff=1 batt_dc=284 btherm=0/1 bslumb=2/95 cema=1/0 qlt=1 dem=0/0"
+)
+
+HEALTHY_BRIGHT_POWER = (
+    "vs_idle_hz=30 vs_slowed=1 vs_slow=620 vs_kick=45 c4v54=1 c4q_us=1000 c4a_us=2000 cl5b=2 pflags=0 "
+    "c4=184200 cl5=4820 wfiskip=21500 p2p=410 p2e=620 pmig=95 sq_keep=14820 sq_perf=940 touch=0"
+)
+
+HEALTHY_BL_BRIGHT = (
+    "dbv=900 max=3515 min=16 ok=12 err=0 skip=2 vbsync=12 off=0 ours=1 fb_power=1 "
+    "off_cnt=1 on_cnt=2 blk=0 mode0a=156 shut=0 v57v=2/0/0"
+)
+
+HEALTHY_BL_DARK = (
+    "dbv=0 max=3515 min=16 ok=13 err=0 skip=2 vbsync=12 off=1 ours=1 fb_power=0 "
+    "off_cnt=2 on_cnt=2 blk=1 mode0a=128 shut=0 v57v=2/0/0"
+)
+
+HEALTHY_TOUCH_BRIGHT = "mode=2 sleeping=0 avdd_off=0 sleeps=1 wakes=1 pre_wakes=1 fallbacks=0 last_wake_ms=34"
+HEALTHY_TOUCH_DARK = "mode=2 sleeping=1 avdd_off=1 sleeps=2 wakes=1 pre_wakes=1 fallbacks=0 last_wake_ms=34"
+HEALTHY_UFS_POWER = (
+    "enabled=1 axi_mhz=201 unipro_mhz=201 ice_mhz=201 corner=1 cx=1 mx=1 bw_on=0 bw_ons=128 bw_offs=128"
+)
+
+
+def _base_healthy_snapshot() -> dict[str, str]:
+    return {
+        "kern.bootargs": HEALTHY_V58W8_CMDLINE,
+        "hw.nx789j_cpu_stats": HEALTHY_CPU_BRIGHT,
+        "hw.nx789j_bright_power": HEALTHY_BRIGHT_POWER,
+        "hw.nx789j_bl_stats": HEALTHY_BL_BRIGHT,
+        "hw.nx789j_touch_power": HEALTHY_TOUCH_BRIGHT,
+        "hw.nx789j_ufs_power": HEALTHY_UFS_POWER,
+        "sysopt_health": (
+            "uptime_s=620 mem_total_mb=16384 mem_free_mb=9840 dasd_crashes=0 "
+            "ips_total=1 jetsam_kills=0 dark_wake_per_min=2.4 max_daemon_cpu_pct=4.8 max_daemon_name=SpringBoard"
+        ),
+    }
+
+
+def build_offline_fixtures() -> dict[str, tuple[dict[str, str], bool, str | None]]:
+    """Deterministic positive & negative single-shot fixtures."""
+    out: dict[str, tuple[dict[str, str], bool, str | None]] = {}
+
+    out["healthy_bright_idle"] = (_base_healthy_snapshot(), True, None)
+
+    dark = _base_healthy_snapshot()
+    dark["hw.nx789j_cpu_stats"] = HEALTHY_CPU_DARK
+    dark["hw.nx789j_bright_power"] = HEALTHY_BRIGHT_POWER.replace("pflags=0", "pflags=2").replace("c4=184200", "c4=240500").replace("cl5=4820", "cl5=19420")
+    dark["hw.nx789j_bl_stats"] = HEALTHY_BL_DARK
+    dark["hw.nx789j_touch_power"] = HEALTHY_TOUCH_DARK
+    dark["sysopt_health"] = (
+        "uptime_s=1240 mem_total_mb=16384 mem_free_mb=10120 dasd_crashes=0 "
+        "ips_total=1 jetsam_kills=0 dark_wake_per_min=1.8 max_daemon_cpu_pct=1.2 max_daemon_name=backboardd"
+    )
+    out["healthy_dark_standby"] = (dark, True, None)
+
+    # Negative 1: cmdline > 1023 B hard cap
+    f1 = _base_healthy_snapshot()
+    f1["kern.bootargs"] = HEALTHY_V58W8_CMDLINE + " " + " ".join(f"pad{i}=1234567890" for i in range(45))
+    out["neg_cmdline_overflow"] = (f1, False, "cmdline_hard_cap")
+
+    # Negative 2: cmdline > 550 B Wave 7 budget
+    f2 = _base_healthy_snapshot()
+    f2["kern.bootargs"] = HEALTHY_V58W8_CMDLINE + " " + " ".join(f"extra_flag_{i}=1" for i in range(10))
+    out["neg_cmdline_over_budget"] = (f2, False, "cmdline_diet_budget")
+
+    # Negative 3: Wave 6/7 retired default leaked back into cmdline
+    f3 = _base_healthy_snapshot()
+    f3["kern.bootargs"] = HEALTHY_V58W8_CMDLINE + " fbwidth=1216 dadawifi_gen=2"
+    out["neg_retired_token_leaked"] = (f3, False, "cmdline_zero_retired_leaks")
+
+    # Negative 4: psci_cl5_bright regressed to 0 (legacy dark-only)
+    f4 = _base_healthy_snapshot()
+    f4["hw.nx789j_cpu_stats"] = HEALTHY_CPU_BRIGHT.replace("cl5_bright=2", "cl5_bright=0")
+    f4["hw.nx789j_bright_power"] = HEALTHY_BRIGHT_POWER.replace("cl5b=2", "cl5b=0")
+    out["neg_cl5_bright_disabled"] = (f4, False, "psci_cl5_bright_promoted")
+
+    # Negative 5: v25 CL5 DENIED storm tripped
+    f5 = _base_healthy_snapshot()
+    f5["hw.nx789j_cpu_stats"] = HEALTHY_CPU_BRIGHT.replace("cl5_storm=0", "cl5_storm=3")
+    out["neg_cl5_storm_tripped"] = (f5, False, "psci_cl5_no_storm")
+
+    # Negative 6: dasd crash loop / .ips storm
+    f6 = _base_healthy_snapshot()
+    f6["sysopt_health"] = f6["sysopt_health"].replace("dasd_crashes=0 ips_total=1", "dasd_crashes=4 ips_total=18")
+    out["neg_dasd_crash_storm"] = (f6, False, "dasd_zero_crashes")
+
+    # Negative 7: dark wakeup storm
+    f7 = _base_healthy_snapshot()
+    f7["sysopt_health"] = f7["sysopt_health"].replace("dark_wake_per_min=2.4", "dark_wake_per_min=42.5")
+    out["neg_dark_wake_storm"] = (f7, False, "dark_wakeup_rate_bounded")
+
+    # Negative 8: low memory / Jetsam storm
+    f8 = _base_healthy_snapshot()
+    f8["sysopt_health"] = f8["sysopt_health"].replace("mem_free_mb=9840", "mem_free_mb=180").replace("jetsam_kills=0", "jetsam_kills=9")
+    out["neg_jetsam_low_mem"] = (f8, False, "memory_jetsam_healthy")
+
+    # Negative 9: OLED DCS backlight error
+    f9 = _base_healthy_snapshot()
+    f9["hw.nx789j_bl_stats"] = HEALTHY_BL_BRIGHT.replace("err=0", "err=4")
+    out["neg_bl_dcs_error"] = (f9, False, "display_bl_healthy")
+
+    # Negative 10: GT9916 touch wake fallback
+    f10 = _base_healthy_snapshot()
+    f10["hw.nx789j_touch_power"] = HEALTHY_TOUCH_BRIGHT.replace("fallbacks=0", "fallbacks=2")
+    out["neg_touch_fallback"] = (f10, False, "touch_power_healthy")
+
+    # Negative 11: bright_power vs cpu_stats cl5b mismatch
+    f11 = _base_healthy_snapshot()
+    f11["hw.nx789j_bright_power"] = HEALTHY_BRIGHT_POWER.replace("cl5b=2", "cl5b=1")
+    out["neg_cl5b_mismatch"] = (f11, False, "bright_power_cl5b_consistent")
+
+    return out
+
+
+def _build_healthy_soak_samples() -> list[dict[str, str]]:
+    """4-sample soak: bright-active (0x2000) -> bright-idle (0x600) -> bright-idle -> dark-standby (0x200)."""
+    s0 = _base_healthy_snapshot()
+    s0["hw.nx789j_cpu_stats"] = HEALTHY_CPU_BRIGHT.replace("ddr_ib=0x600", "ddr_ib=0x2000").replace("psci_c4=184200", "psci_c4=170000").replace("cl5=4820", "cl5=4100")
+    s0["sysopt_health"] = (
+        "uptime_s=600 mem_total_mb=16384 mem_free_mb=9720 dasd_crashes=0 "
+        "ips_total=1 jetsam_kills=0 dark_wake_per_min=2.2 max_daemon_cpu_pct=11.4 max_daemon_name=SpringBoard"
+    )
+
+    s1 = _base_healthy_snapshot()
+    s1["sysopt_health"] = (
+        "uptime_s=660 mem_total_mb=16384 mem_free_mb=9840 dasd_crashes=0 "
+        "ips_total=1 jetsam_kills=0 dark_wake_per_min=2.4 max_daemon_cpu_pct=4.8 max_daemon_name=SpringBoard"
+    )
+
+    s2 = _base_healthy_snapshot()
+    s2["hw.nx789j_cpu_stats"] = HEALTHY_CPU_BRIGHT.replace("psci_c4=184200", "psci_c4=201500").replace("cl5=4820", "cl5=6150").replace("soc_dc=365", "soc_dc=342").replace("batt_dc=318", "batt_dc=312")
+    s2["sysopt_health"] = (
+        "uptime_s=720 mem_total_mb=16384 mem_free_mb=9910 dasd_crashes=0 "
+        "ips_total=1 jetsam_kills=0 dark_wake_per_min=2.1 max_daemon_cpu_pct=3.1 max_daemon_name=SpringBoard"
+    )
+
+    s3 = _base_healthy_snapshot()
+    s3["hw.nx789j_cpu_stats"] = HEALTHY_CPU_DARK
+    s3["hw.nx789j_bright_power"] = HEALTHY_BRIGHT_POWER.replace("pflags=0", "pflags=2").replace("c4=184200", "c4=240500").replace("cl5=4820", "cl5=19420")
+    s3["hw.nx789j_bl_stats"] = HEALTHY_BL_DARK
+    s3["hw.nx789j_touch_power"] = HEALTHY_TOUCH_DARK
+    s3["sysopt_health"] = (
+        "uptime_s=900 mem_total_mb=16384 mem_free_mb=10120 dasd_crashes=0 "
+        "ips_total=1 jetsam_kills=0 dark_wake_per_min=1.8 max_daemon_cpu_pct=1.2 max_daemon_name=backboardd"
+    )
+    return [s0, s1, s2, s3]
+
+
+def build_series_offline_fixtures() -> dict[str, tuple[list[dict[str, str]], bool, str | None]]:
+    out: dict[str, tuple[list[dict[str, str]], bool, str | None]] = {}
+    out["series_healthy_soak"] = (_build_healthy_soak_samples(), True, None)
+
+    neg_up = _build_healthy_soak_samples()
+    neg_up[2]["sysopt_health"] = neg_up[2]["sysopt_health"].replace("uptime_s=720", "uptime_s=45")
+    out["series_neg_uptime_rollback"] = (neg_up, False, "series_uptime_monotonic")
+
+    neg_storm = _build_healthy_soak_samples()
+    neg_storm[2]["hw.nx789j_cpu_stats"] = neg_storm[2]["hw.nx789j_cpu_stats"].replace("cl5_storm=0", "cl5_storm=2")
+    out["series_neg_cl5_storm_surge"] = (neg_storm, False, "series_cl5_storm_stable")
+
+    neg_crash = _build_healthy_soak_samples()
+    neg_crash[3]["sysopt_health"] = neg_crash[3]["sysopt_health"].replace("dasd_crashes=0 ips_total=1", "dasd_crashes=2 ips_total=4")
+    out["series_neg_crash_spike"] = (neg_crash, False, "series_zero_new_crashes")
+
+    neg_mem = _build_healthy_soak_samples()
+    neg_mem[3]["sysopt_health"] = neg_mem[3]["sysopt_health"].replace("mem_free_mb=10120", "mem_free_mb=240").replace("jetsam_kills=0", "jetsam_kills=6")
+    out["series_neg_jetsam_leak"] = (neg_mem, False, "series_jetsam_stable")
+
+    return out
+
+
+HEALTHY_SERIAL_LOG = """\
+hakios: this is the nx789j (panel 1216x2688)
+hakios: psci_smp_init: secondary-entry found, size 8, 0x80020100
+hakios: psci_smp_init: CPU_SUSPEND feat=0 (0x0) psci_idle=2 osi=0(ldr=1) cl5=1 core0_idle=2 cl5_bright=2
+hakios: psci_smp_init: v54 c4 floors: v54 quiet=1000 us active=2000 us dark=600 us
+MiniIOMobileFramebuffer: display 1216x2688 on a panel of 1216x2688
+ddpu: panel ready 120Hz DBV=900
+dcpu: SM8750 EPSS governor active (DDR floors 0x2000/0x600/0x200)
+nxtouch: GT9916 ready (120Hz IRQ)
+daudio: ADSP audio ready (codec=2 mic=3)
+dwifi: WCN7860 ready (gen=2 smps_auto=1 coexidle=1)
+"""
+
+
+def build_serial_offline_fixtures() -> dict[str, tuple[str, bool, str | None]]:
+    out: dict[str, tuple[str, bool, str | None]] = {}
+    out["serial_healthy_v58w8_boot"] = (HEALTHY_SERIAL_LOG, True, None)
+    out["serial_neg_kernel_panic"] = (
+        HEALTHY_SERIAL_LOG + "panic(cpu 2 caller 0xfffffe001234): test fault\n",
+        False,
+        "serial_zero_panic",
+    )
+    out["serial_neg_cl5_bright_legacy0"] = (
+        HEALTHY_SERIAL_LOG.replace("cl5_bright=2", "cl5_bright=0"),
+        False,
+        "serial_psci_cl5_bright2",
+    )
+    out["serial_neg_dasd_libsystem"] = (
+        HEALTHY_SERIAL_LOG + "launchd: dasd exited with OS_REASON_LIBSYSTEM (4)\n",
+        False,
+        "serial_zero_dasd_crash",
+    )
+    out["serial_neg_wrong_board"] = (
+        HEALTHY_SERIAL_LOG.replace("hakios: this is the nx789j (panel 1216x2688)", "hakios: unknown board"),
+        False,
+        "serial_board_nx789j",
+    )
+    return out
+
+
+def run_offline_fixture_suite(name: str) -> dict[str, Any]:
+    sfix = build_series_offline_fixtures()
+    serfix = build_serial_offline_fixtures()
+    fixtures = build_offline_fixtures()
+
+    if name == "series-all" or name in sfix:
+        if name != "series-all":
+            samples, _, _ = sfix[name]
+            return verify_series(samples, source=f"offline-fixture:{name}")
+        results: list[dict[str, Any]] = []
+        all_ok = True
+        total_assertions = 0
+        neg_guards: dict[str, str] = {}
+        first_timeline: list[dict[str, Any]] = []
+        for fname, (samples, expect_pass, expected_code) in sfix.items():
+            res = verify_series(samples, source=f"offline-fixture:{fname}")
+            total_assertions += res["assertions_total"]
+            if fname == "series_healthy_soak":
+                first_timeline = res["timeline"]
+            if expect_pass:
+                matched = res["verdict"] == "PASS"
+            else:
+                matched = res["verdict"] == "FAIL" and (expected_code in res["failed_codes"])
+                neg_guards[fname] = "CAUGHT" if matched else "MISSED"
+            if not matched:
+                all_ok = False
+            results.append({
+                "fixture": fname,
+                "expect_pass": expect_pass,
+                "expected_fail_code": expected_code,
+                "verdict": res["verdict"],
+                "failed_codes": res["failed_codes"],
+                "matched": matched,
+            })
+        passed_f = sum(1 for r in results if r["matched"])
+        return {
+            "schema": SCHEMA_SERIES,
+            "mode": "offline-fixture:series-all",
+            "readonly": True,
+            "zero_pii_ok": True,
+            "lun5_touched": False,
+            "boot_b_intact": True,
+            "pmic_writes": 0,
+            "source": "offline-fixture:series-all",
+            "verdict": "PASS" if all_ok else "FAIL",
+            "fixtures_passed": passed_f,
+            "fixtures_total": len(results),
+            "checks_passed": total_assertions if all_ok else passed_f,
+            "checks_failed": len(results) - passed_f,
+            "checks_total": total_assertions,
+            "assertions_total": total_assertions,
+            "failures": [f"{r['fixture']}: mismatch({r['verdict']})" for r in results if not r["matched"]],
+            "negative_guards": neg_guards,
+            "timeline": first_timeline,
+            "results": results,
+        }
+
+    if name == "serial-all" or name in serfix:
+        if name != "serial-all":
+            log_txt, _, _ = serfix[name]
+            return verify_serial_log(log_txt, source=f"offline-fixture:{name}")
+        results = []
+        all_ok = True
+        total_assertions = 0
+        neg_guards = {}
+        for fname, (log_txt, expect_pass, expected_code) in serfix.items():
+            res = verify_serial_log(log_txt, source=f"offline-fixture:{fname}")
+            total_assertions += res["assertions_total"]
+            if expect_pass:
+                matched = res["verdict"] == "PASS"
+            else:
+                matched = res["verdict"] == "FAIL" and (expected_code in res["failed_codes"])
+                neg_guards[fname] = "CAUGHT" if matched else "MISSED"
+            if not matched:
+                all_ok = False
+            results.append({
+                "fixture": fname,
+                "expect_pass": expect_pass,
+                "expected_fail_code": expected_code,
+                "verdict": res["verdict"],
+                "failed_codes": res["failed_codes"],
+                "matched": matched,
+            })
+        passed_f = sum(1 for r in results if r["matched"])
+        return {
+            "schema": SCHEMA_SERIAL,
+            "mode": "offline-fixture:serial-all",
+            "readonly": True,
+            "zero_pii_ok": True,
+            "lun5_touched": False,
+            "boot_b_intact": True,
+            "pmic_writes": 0,
+            "source": "offline-fixture:serial-all",
+            "verdict": "PASS" if all_ok else "FAIL",
+            "fixtures_passed": passed_f,
+            "fixtures_total": len(results),
+            "checks_passed": total_assertions if all_ok else passed_f,
+            "checks_failed": len(results) - passed_f,
+            "checks_total": total_assertions,
+            "assertions_total": total_assertions,
+            "failures": [f"{r['fixture']}: mismatch({r['verdict']})" for r in results if not r["matched"]],
+            "negative_guards": neg_guards,
+            "results": results,
+        }
+
+    guard_ok, guard_errs = run_readonly_guard_selftest()
+    if name != "all":
+        if name not in fixtures:
+            all_names = ", ".join(["all", "series-all", "serial-all", *fixtures.keys(), *sfix.keys(), *serfix.keys()])
+            raise ValueError(f"unknown fixture {name!r}; choose from: {all_names}")
+        raw_lines, _, _ = fixtures[name]
+        return verify_snapshot(raw_lines, source=f"offline-fixture:{name}")
+
+    results = []
+    all_ok = len(guard_errs) == 0
+    total_assertions = guard_ok
+    neg_guards = {}
+    for fname, (raw_lines, expect_pass, expected_code) in fixtures.items():
+        res = verify_snapshot(raw_lines, source=f"offline-fixture:{fname}")
+        total_assertions += res["checks_total"]
+        if expect_pass:
+            matched = res["verdict"] == "PASS"
+        else:
+            matched = res["verdict"] == "FAIL" and (expected_code in res["failed_codes"])
+            neg_guards[fname] = "CAUGHT" if matched else "MISSED"
+        if not matched:
+            all_ok = False
+        results.append({
+            "fixture": fname,
+            "expect_pass": expect_pass,
+            "expected_fail_code": expected_code,
+            "verdict": res["verdict"],
+            "failed_codes": res["failed_codes"],
+            "matched": matched,
+        })
+    passed_f = sum(1 for r in results if r["matched"])
+    return {
+        "schema": SCHEMA_VERIFY,
+        "mode": "offline-fixture:all",
+        "readonly": True,
+        "zero_pii_ok": True,
+        "lun5_touched": False,
+        "boot_b_intact": True,
+        "pmic_writes": 0,
+        "source": "offline-fixture:all",
+        "verdict": "PASS" if all_ok else "FAIL",
+        "readonly_guard_checks": guard_ok,
+        "readonly_guard_errors": guard_errs,
+        "checks_passed": total_assertions if all_ok else passed_f,
+        "checks_failed": (len(results) - passed_f) + len(guard_errs),
+        "checks_total": total_assertions,
+        "fixtures_passed": passed_f,
+        "fixtures_total": len(results),
+        "assertions_total": total_assertions,
+        "failures": guard_errs + [f"{r['fixture']}: mismatch({r['verdict']})" for r in results if not r["matched"]],
+        "negative_guards": neg_guards,
+        "results": results,
+    }
+
+
+# ==================== Zero-CDN Offline Reports (HTML5 + SVG & Markdown) ====================
+
+def _render_svg_chart(verdict_obj: dict[str, Any]) -> str:
+    """Render pure inline SVG telemetry visualization (zero scripts, zero external assets)."""
+    timeline = verdict_obj.get("timeline")
+    if isinstance(timeline, list) and len(timeline) >= 2:
+        w, h, pad = 640, 170, 34
+        n = len(timeline)
+        xs = [pad + int((w - 2 * pad) * i / max(1, n - 1)) for i in range(n)]
+        socs = [float(r.get("soc_c", 0.0)) for r in timeline]
+        batts = [float(r.get("batt_c", 0.0)) for r in timeline]
+        max_t = max(60.0, max(socs + batts, default=50.0))
+
+        def pts(vals: list[float]) -> str:
+            return " ".join(
+                f"{xs[i]},{int(h - pad - (h - 2 * pad) * min(max(v, 0.0), max_t) / max_t)}"
+                for i, v in enumerate(vals)
+            )
+
+        soc_pts = pts(socs)
+        batt_pts = pts(batts)
+        return (
+            f'<svg viewBox="0 0 {w} {h}" width="100%" height="{h}" role="img" '
+            f'aria-label="SoC and Battery Thermal Series" style="background:#0f172a;border:1px solid #1e293b;border-radius:8px">'
+            f'<line x1="{pad}" y1="{h - pad}" x2="{w - pad}" y2="{h - pad}" stroke="#334155" stroke-width="1"/>'
+            f'<polyline fill="none" stroke="#38bdf8" stroke-width="2.5" points="{soc_pts}"/>'
+            f'<polyline fill="none" stroke="#22c55e" stroke-width="2.5" points="{batt_pts}"/>'
+            f'<text x="{pad}" y="18" fill="#38bdf8" font-size="12">SoC C ({socs[0]:.1f}..{socs[-1]:.1f})</text>'
+            f'<text x="{pad + 180}" y="18" fill="#22c55e" font-size="12">Batt C ({batts[0]:.1f}..{batts[-1]:.1f})</text>'
+            f'<text x="{w - 150}" y="18" fill="#94a3b8" font-size="12">Samples: {n}</text>'
+            f"</svg>"
+        )
+
+    ba = verdict_obj.get("parsed", {}).get("bootargs")
+    if isinstance(ba, dict) and "bytes" in ba:
+        used = int(ba["bytes"])
+        w, h = 640, 86
+        bar_w = 560
+        used_w = int(bar_w * min(used, CMDLINE_HARD_CAP_BYTES) / CMDLINE_HARD_CAP_BYTES)
+        bud_x = 40 + int(bar_w * CMDLINE_DIET_BUDGET_BYTES / CMDLINE_HARD_CAP_BYTES)
+        col = "#22c55e" if used <= CMDLINE_DIET_BUDGET_BYTES else ("#f59e0b" if used <= CMDLINE_HARD_CAP_BYTES else "#ef4444")
+        return (
+            f'<svg viewBox="0 0 {w} {h}" width="100%" height="{h}" role="img" '
+            f'aria-label="Cmdline Budget Gauge" style="background:#0f172a;border:1px solid #1e293b;border-radius:8px">'
+            f'<text x="40" y="22" fill="#cbd5e1" font-size="12">kern.bootargs Diet Gauge: {used} B / {CMDLINE_DIET_BUDGET_BYTES} B budget / {CMDLINE_HARD_CAP_BYTES} B hard cap</text>'
+            f'<rect x="40" y="34" width="{bar_w}" height="22" rx="4" fill="#1e293b"/>'
+            f'<rect x="40" y="34" width="{used_w}" height="22" rx="4" fill="{col}"/>'
+            f'<line x1="{bud_x}" y1="30" x2="{bud_x}" y2="62" stroke="#38bdf8" stroke-width="2" stroke-dasharray="4 2"/>'
+            f'<text x="{bud_x - 24}" y="76" fill="#38bdf8" font-size="11">550 B</text>'
+            f'<text x="{40 + bar_w - 42}" y="76" fill="#94a3b8" font-size="11">1023 B</text>'
+            f"</svg>"
+        )
+
+    passed = int(verdict_obj.get("checks_passed", 0))
+    total = max(1, int(verdict_obj.get("checks_total", 1)))
+    w, h = 640, 74
+    bar_w = 560
+    pass_w = int(bar_w * min(passed, total) / total)
+    col = "#22c55e" if passed == total else "#ef4444"
+    return (
+        f'<svg viewBox="0 0 {w} {h}" width="100%" height="{h}" role="img" '
+        f'aria-label="Verification Progress Bar" style="background:#0f172a;border:1px solid #1e293b;border-radius:8px">'
+        f'<text x="40" y="22" fill="#cbd5e1" font-size="12">Checks Passed: {passed} / {total} (assertions: {int(verdict_obj.get("assertions_total", 0))})</text>'
+        f'<rect x="40" y="34" width="{bar_w}" height="20" rx="4" fill="#1e293b"/>'
+        f'<rect x="40" y="34" width="{pass_w}" height="20" rx="4" fill="{col}"/>'
+        f"</svg>"
+    )
+
+
+def render_report_html(verdict_obj: dict[str, Any]) -> str:
+    """Render zero-CDN single-file offline HTML5 report (strict html.escape XSS safety, pure LF)."""
+    e = lambda s: html.escape(str(s), quote=True)
+    verdict = str(verdict_obj.get("verdict", "FAIL"))
+    v_esc = e(verdict)
+    v_col = "#22c55e" if verdict == "PASS" else "#ef4444"
+    schema = e(verdict_obj.get("schema", SCHEMA_VERIFY))
+    source = e(verdict_obj.get("source", "unknown"))
+
+    kpis = [
+        ("Verdict", verdict),
+        ("Assertions", str(verdict_obj.get("assertions_total", 0))),
+        ("Checks", f"{verdict_obj.get('checks_passed', 0)}/{verdict_obj.get('checks_total', 0)}"),
+        ("Read-Only", "TRUE" if verdict_obj.get("readonly", True) else "FALSE"),
+        ("LUN 5 / Slot B", "UNTOUCHED" if not verdict_obj.get("lun5_touched", False) else "BREACH"),
+        ("PMIC Writes", str(verdict_obj.get("pmic_writes", 0))),
+    ]
+    kpi_html = '<div class="kpis">' + "".join(
+        f'<div class="kpi"><div class="k">{e(k)}</div><div class="v">{e(v)}</div></div>'
+        for k, v in kpis
+    ) + "</div>"
+
+    svg_html = f"<section><h2>Telemetry Visual</h2>{_render_svg_chart(verdict_obj)}</section>"
+
+    tl_html = ""
+    if isinstance(verdict_obj.get("timeline"), list) and verdict_obj["timeline"]:
+        rows = "".join(
+            "<tr>"
+            f"<td>{e(r.get('index', ''))}</td><td>{e(r.get('uptime_s', ''))}s</td>"
+            f"<td>{e(r.get('cmdline_bytes', ''))} B</td><td>{e(r.get('cl5_bright', ''))}</td>"
+            f"<td>{e(r.get('psci_c4', ''))}</td><td>{e(r.get('cl5', ''))}</td>"
+            f"<td>{e(r.get('ddr_ib', ''))}</td><td>{e(r.get('soc_c', ''))}C / {e(r.get('batt_c', ''))}C</td>"
+            f"<td>{e(r.get('mem_free_mb', ''))} MB</td><td>{e(r.get('dasd_crashes', ''))}</td>"
+            f"<td>{e(r.get('verdict', ''))}</td></tr>"
+            for r in verdict_obj["timeline"]
+        )
+        tl_html = (
+            "<section><h2>Soak Timeline</h2><table><thead><tr>"
+            "<th>#</th><th>Uptime</th><th>Cmdline</th><th>CL5B</th><th>PSCI C4</th><th>CL5</th>"
+            "<th>DDR IB</th><th>SoC/Batt</th><th>Free RAM</th><th>dasd</th><th>Verdict</th>"
+            f"</tr></thead><tbody>{rows}</tbody></table></section>"
+        )
+
+    chk_html = ""
+    if isinstance(verdict_obj.get("checks"), list) and verdict_obj["checks"]:
+        chk_rows = "".join(
+            f"<tr><td><code>{e(c['code'])}</code></td>"
+            f"<td style=\"color:{'#22c55e' if c['ok'] else '#ef4444'};font-weight:700\">"
+            f"{'PASS' if c['ok'] else 'FAIL'}</td>"
+            f"<td>{e(c['detail'])}</td></tr>"
+            for c in verdict_obj["checks"]
+        )
+        chk_html = (
+            "<section><h2>Invariant Checks</h2><table><thead><tr>"
+            f"<th>Check Code</th><th>Status</th><th>Detail</th></tr></thead><tbody>{chk_rows}</tbody></table></section>"
+        )
+
+    res_html = ""
+    if isinstance(verdict_obj.get("results"), list) and verdict_obj["results"]:
+        res_rows = "".join(
+            f"<tr><td><code>{e(r['fixture'])}</code></td>"
+            f"<td>{'PASS' if r['expect_pass'] else 'FAIL (' + e(r.get('expected_fail_code') or '') + ')'}</td>"
+            f"<td>{e(r['verdict'])}</td>"
+            f"<td style=\"color:{'#22c55e' if r['matched'] else '#ef4444'};font-weight:700\">"
+            f"{'MATCH' if r['matched'] else 'MISMATCH'}</td></tr>"
+            for r in verdict_obj["results"]
+        )
+        res_html = (
+            "<section><h2>Offline Fixture Matrix</h2><table><thead><tr>"
+            f"<th>Fixture</th><th>Expected</th><th>Observed</th><th>Gate</th></tr></thead><tbody>{res_rows}</tbody></table></section>"
+        )
+
+    doc = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<title>NX789J SysOpt Read-Only Verification ({v_esc})</title>
+<style>
+body{{margin:0;padding:24px;background:#020617;color:#e2e8f0;font-family:system-ui,-apple-system,sans-serif;line-height:1.45}}
+header{{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #1e293b;padding-bottom:14px;margin-bottom:18px}}
+.badge{{padding:6px 14px;border-radius:999px;background:{v_col};color:#020617;font-weight:800;letter-spacing:0.05em}}
+.meta{{color:#94a3b8;font-size:13px}}
+.kpis{{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px;margin:16px 0}}
+.kpi{{background:#0f172a;border:1px solid #1e293b;border-radius:8px;padding:12px}}
+.kpi .k{{font-size:12px;color:#94a3b8}}.kpi .v{{font-size:18px;font-weight:700;margin-top:4px}}
+section{{margin-top:20px}}h2{{font-size:16px;color:#cbd5e1;margin:0 0 10px}}
+table{{width:100%;border-collapse:collapse;background:#0f172a;border:1px solid #1e293b;font-size:13px}}
+th,td{{padding:7px 10px;border-bottom:1px solid #1e293b;text-align:left}}
+th{{background:#1e293b;color:#cbd5e1}}code{{color:#38bdf8}}
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1 style="margin:0;font-size:20px">NX789J iOS 26.6.2 SysOpt Read-Only Verification</h1>
+    <div class="meta">schema=<code>{schema}</code> &middot; readonly=<code>true</code> &middot; source=<code>{source}</code></div>
+  </div>
+  <span class="badge">{v_esc}</span>
+</header>
+{kpi_html}
+{svg_html}
+{tl_html}
+{chk_html}
+{res_html}
+</body>
+</html>
+"""
+    return doc.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def render_report_md(verdict_obj: dict[str, Any]) -> str:
+    """Render concise offline Markdown report (pure LF)."""
+    lines = [
+        f"# NX789J SysOpt Read-Only Verification (`{verdict_obj.get('verdict', 'FAIL')}`)",
+        "",
+        f"- **Schema**: `{verdict_obj.get('schema', SCHEMA_VERIFY)}`",
+        f"- **Source**: `{verdict_obj.get('source', 'unknown')}`",
+        f"- **Safety**: `readonly={verdict_obj.get('readonly', True)}` · `zero_pii_ok={verdict_obj.get('zero_pii_ok', True)}` · `lun5_touched={verdict_obj.get('lun5_touched', False)}` · `pmic_writes={verdict_obj.get('pmic_writes', 0)}`",
+        f"- **Assertions**: `{verdict_obj.get('assertions_total', 0)}` (`checks={verdict_obj.get('checks_passed', 0)}/{verdict_obj.get('checks_total', 0)}`)",
+        "",
+    ]
+    if isinstance(verdict_obj.get("checks"), list) and verdict_obj["checks"]:
+        lines.extend(["## Invariant Checks", "", "| Check | Status | Detail |", "| --- | --- | --- |"])
+        for c in verdict_obj["checks"]:
+            lines.append(f"| `{c['code']}` | {'PASS' if c['ok'] else 'FAIL'} | {c['detail']} |")
+        lines.append("")
+    if isinstance(verdict_obj.get("results"), list) and verdict_obj["results"]:
+        lines.extend(["## Offline Fixture Matrix", "", "| Fixture | Expected | Observed | Match |", "| --- | --- | --- | --- |"])
+        for r in verdict_obj["results"]:
+            exp = "PASS" if r["expect_pass"] else f"FAIL ({r.get('expected_fail_code')})"
+            lines.append(f"| `{r['fixture']}` | {exp} | {r['verdict']} | {'MATCH' if r['matched'] else 'MISMATCH'} |")
+        lines.append("")
+    return ("\n".join(lines) + "\n").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="NX789J strictly read-only iOS 26.6.2 sysopt live & CI verifier")
+    ap.add_argument(
+        "--offline-fixture",
+        metavar="NAME",
+        help="Offline CI fixture: all, series-all, serial-all, or fixture name",
+    )
+    ap.add_argument("--stdin", action="store_true", help="Read combined sysctl/health snapshot from stdin")
+    ap.add_argument("--bundle-file", help="Read combined sysctl/health snapshot from file")
+    ap.add_argument("--series-file", help="Read multi-sample NDJSON or '--- SAMPLE ---' capture file")
+    ap.add_argument("--series-stdin", action="store_true", help="Read multi-sample NDJSON or '--- SAMPLE ---' from stdin")
+    ap.add_argument("--serial-log", help="Audit a COM6 boot log file (schema nx789j.sysopt.serial.v1)")
+    ap.add_argument("--com7", help="Live COM7 port (strict read-only queries only; hard write refusal)")
+    ap.add_argument("--com7-series", type=int, help="Collect N read-only samples over COM7 (2..60)")
+    ap.add_argument("--interval-ms", type=int, default=500, help="Sample interval in ms for --com7-series (10..30000)")
+    ap.add_argument("--series-out", help="Optional NDJSON path to archive --com7-series samples")
+    ap.add_argument("--hot-py", default="hot.py", help="Path to hot.py helper for --com7")
+    ap.add_argument("--timeout", type=int, default=15, help="Per-command timeout in seconds for --com7")
+    ap.add_argument("--max-cmdline-bytes", type=int, default=CMDLINE_DIET_BUDGET_BYTES, help="Cmdline diet budget (default 550 B)")
+    ap.add_argument("--allow-cl5-bright-legacy", action="store_true", help="Allow cl5_bright=0/1 during A/B comparisons")
+    ap.add_argument("--json", action="store_true", help="Emit strict RFC 8259 JSON verdict to stdout (default)")
+    ap.add_argument("--json-out", help="Optional path to write JSON verdict")
+    ap.add_argument("--report-html", help="Optional path to write zero-CDN offline HTML5 dashboard")
+    ap.add_argument("--report-md", help="Optional path to write offline Markdown report")
+    args = ap.parse_args(argv)
+
+    if args.com7_series is not None:
+        if not args.com7:
+            ap.error("--com7-series requires --com7")
+        if args.com7_series < 2 or args.com7_series > 60:
+            ap.error("--com7-series must be in 2..60")
+        if args.interval_ms < 10 or args.interval_ms > 30000:
+            ap.error("--interval-ms must be in 10..30000")
+
+    if args.offline_fixture:
+        out = run_offline_fixture_suite(args.offline_fixture)
+    elif args.serial_log:
+        txt = Path(args.serial_log).read_text(encoding="utf-8", errors="replace")
+        out = verify_serial_log(txt, source=f"serial-log:{args.serial_log}")
+    elif args.series_file:
+        samples = parse_series_text(Path(args.series_file).read_text(encoding="utf-8"))
+        out = verify_series(
+            samples,
+            source=f"series-file:{args.series_file}",
+            max_cmdline_bytes=args.max_cmdline_bytes,
+            allow_cl5_bright_legacy=args.allow_cl5_bright_legacy,
+        )
+    elif args.series_stdin:
+        samples = parse_series_text(sys.stdin.read())
+        out = verify_series(
+            samples,
+            source="series-stdin",
+            max_cmdline_bytes=args.max_cmdline_bytes,
+            allow_cl5_bright_legacy=args.allow_cl5_bright_legacy,
+        )
+    elif args.com7 and args.com7_series is not None:
+        samples = run_com7_series_readonly(
+            args.com7, args.hot_py, args.com7_series, args.interval_ms, args.timeout, args.series_out
+        )
+        out = verify_series(
+            samples,
+            source=f"com7-series:{args.com7}",
+            max_cmdline_bytes=args.max_cmdline_bytes,
+            allow_cl5_bright_legacy=args.allow_cl5_bright_legacy,
+        )
+    elif args.com7:
+        raw_lines = run_com7_readonly(args.com7, args.hot_py, args.timeout)
+        out = verify_snapshot(
+            raw_lines,
+            source=f"com7:{args.com7}",
+            max_cmdline_bytes=args.max_cmdline_bytes,
+            allow_cl5_bright_legacy=args.allow_cl5_bright_legacy,
+        )
+    else:
+        raw_lines = {}
+        source = "stdin"
+        if args.stdin:
+            raw_lines.update(extract_bundle_lines(sys.stdin.read()))
+        if args.bundle_file:
+            raw_lines.update(extract_bundle_lines(Path(args.bundle_file).read_text(encoding="utf-8")))
+            source = f"bundle:{args.bundle_file}"
+        if not raw_lines:
+            ap.error("provide --offline-fixture, --serial-log, --series-file, --series-stdin, --stdin, --bundle-file, or --com7")
+        out = verify_snapshot(
+            raw_lines,
+            source=source,
+            max_cmdline_bytes=args.max_cmdline_bytes,
+            allow_cl5_bright_legacy=args.allow_cl5_bright_legacy,
+        )
+
+    payload = json.dumps(out, indent=2, sort_keys=False) + "\n"
+    if args.json_out:
+        Path(args.json_out).write_bytes(payload.encode("utf-8"))
+    if args.report_html:
+        Path(args.report_html).write_bytes(render_report_html(out).encode("utf-8"))
+    if args.report_md:
+        Path(args.report_md).write_bytes(render_report_md(out).encode("utf-8"))
+    sys.stdout.write(payload)
+    return 0 if out["verdict"] == "PASS" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

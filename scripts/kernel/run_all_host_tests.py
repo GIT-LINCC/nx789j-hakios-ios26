@@ -56,12 +56,14 @@ SUITES_EXPECTING_REPO_ARG = frozenset({
     "test_cam_spectra_exec_host.py",
     "test_sysopt_v56_cloudkit_storm_host.py",
     "test_sysopt_v58_cmdline_diet_host.py",
+    "test_sysopt_w8_verify_host.py",
 })
 
 # Fast tier: zero slow cross-compiles and 100% portable (no /mnt/h or /mnt/l mounts required);
 # covers static hygiene, cmdline diet, CloudKit/dasd storm, Wi-Fi/DDR/bright DVFS,
 # background /var GC, VSync/display wake, bright power, Vision MRC, and core sysopt contracts.
 FAST_TIER_SUITES = frozenset({
+    "test_sysopt_w8_verify_host.py",
     "test_sysopt_v58_cmdline_diet_host.py",
     "test_sysopt_v56_cloudkit_storm_host.py",
     "test_sysopt_v56_bright_dvfs_host.py",
