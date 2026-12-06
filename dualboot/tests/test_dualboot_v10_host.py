@@ -786,12 +786,18 @@ static void test_live_preflight_evaluator_ro(void) {
   meta.SlotA.Successful = false;
   meta.SlotA.Unbootable = false;
   meta.SlotA.TriesRemaining = 1U;
+  meta.SlotA.Priority = 3U;
+  meta.SlotA.RawAttributes = 0x000F000000000000ULL;
   meta.SlotB.Present = true;
   meta.SlotB.Active = false;
   meta.SlotB.Successful = true;
   meta.SlotB.Unbootable = false;
   meta.SlotB.TriesRemaining = 7U;
+  meta.SlotB.Priority = 2U;
+  meta.SlotB.RawAttributes = 0x007A000000000000ULL;
   meta.VendorBootAPresent = true;
+  meta.VendorBootAStartLba = 0x1000ULL;
+  meta.VendorBootAEndLba   = 0x6FFFULL; /* 24576 * 4K = 96 MiB */
 
   /* Snapshot inputs for strict zero-write immutability proof */
   DUALBOOT_HANDOFF h_ref = h;
@@ -815,6 +821,23 @@ static void test_live_preflight_evaluator_ro(void) {
   assert(memcmp(&h, &h_ref, sizeof(h)) == 0);
   assert(memcmp(fdt, fdt_ref, sizeof(fdt)) == 0);
   assert(memcmp(kern, kern_ref, sizeof(kern)) == 0);
+
+  /* 1b. Zero-write, zero-heap Page 1 Preflight & GPT Detail (RO) modal formatter */
+  DUALBOOT_PREFLIGHT_DETAIL det;
+  DualBootFormatPreflightDetailRo(&h, &pf, &meta, &det);
+  assert(det.DirectReady && det.LineCount == DUALBOOT_PREFLIGHT_DETAIL_LINES);
+  assert(strstr(det.HeaderMeta, "Direct-Android READY") != NULL);
+  assert(strstr(det.Lines[0], "Direct-Android READY") != NULL && det.LineTone[0] == DB_PF_TONE_OK);
+  assert(strstr(det.Lines[1], "0xA75FF800") != NULL && strstr(det.Lines[1], "NXDBHFV9") != NULL && strstr(det.Lines[1], "crc=OK") != NULL);
+  assert(strstr(det.Lines[2], "0xA8000000") != NULL && strstr(det.Lines[2], "0xA8400000") != NULL);
+  assert(strstr(det.Lines[3], "ARM64=OK") != NULL);
+  assert(strstr(det.Lines[4], "0x9FA00000") != NULL && strstr(det.Lines[4], "256B") != NULL);
+  assert(strstr(det.Lines[5], "0xA75FE000") != NULL && strstr(det.Lines[5], "ovlp=0") != NULL);
+  assert(strstr(det.Lines[6], "0x000F000000000000") != NULL && strstr(det.Lines[6], "act=1") != NULL && strstr(det.Lines[6], "try=1") != NULL);
+  assert(strstr(det.Lines[7], "0x007A000000000000") != NULL && strstr(det.Lines[7], "SAFE") != NULL);
+  assert(strstr(det.Lines[8], "0x1000..0x6FFF") != NULL && strstr(det.Lines[8], "96 MiB") != NULL);
+  assert(strstr(det.Lines[9], "LUN5=OFF") != NULL && strstr(det.Lines[9], "UFS_WR=0") != NULL && strstr(det.Lines[9], "1EE=0") != NULL);
+  assert(memcmp(&h, &h_ref, sizeof(h)) == 0);
 
   /* 2. READY before LUN 4 GPT probe (SlotMeta == NULL) */
   assert(DualBootEvaluatePreflightRo(&h, fdt, sizeof(fdt), kern, NULL, &pf));
@@ -848,6 +871,11 @@ static void test_live_preflight_evaluator_ro(void) {
   assert(!DualBootEvaluatePreflightRo(NULL, NULL, 0ULL, NULL, NULL, &pf));
   assert(!pf.HandoffMapped && !pf.DirectReady);
   assert(strstr(pf.Line1, "Fallback-WDT") != NULL && strstr(pf.Line1, "NO HANDOFF") != NULL);
+  DualBootFormatPreflightDetailRo(NULL, &pf, NULL, &det);
+  assert(!det.DirectReady && det.LineCount == DUALBOOT_PREFLIGHT_DETAIL_LINES);
+  assert(strstr(det.Lines[1], "UNMAPPED") != NULL && det.LineTone[1] == DB_PF_TONE_FAIL);
+  assert(strstr(det.Lines[6], "LUN4 GPT unavailable") != NULL);
+  assert(strstr(det.Lines[8], "vendor_boot_a LBA unavailable") != NULL);
 
   /* 7. [DualBoot-Preflight] self-echo immunity in RAMOOPS analyzer */
   const char *pf_clean =
@@ -1351,7 +1379,66 @@ def test_verify_v10_slot_a_script(repo: Path) -> None:
         )
         assert r14.returncode != 0 and "[DualBoot-Preflight] zero-write check failed" in r14.stderr
 
-    print("[PASS] verify_v10_slot_a.py unified verify.v1/bundle/HTML-XSS/XNUP/handoff/DBGC/chunked-replay & refusal tests")
+        # 15. Self-contained --offline-fixture all --json + --report-html + --report-md -> PASS
+        fx_html = tmp / "fixture_all.html"
+        fx_md = tmp / "fixture_all.md"
+        r15 = subprocess.run(
+            [
+                sys.executable, str(verify_py),
+                "--offline-fixture", "all",
+                "--repo-root", str(repo),
+                "--json",
+                "--report-html", str(fx_html),
+                "--report-md", str(fx_md),
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        f15 = json.loads(r15.stdout)
+        assert f15["schema"] == "nx789j.dualboot.verify.v1" and f15["verdict"] == "PASS" and f15["readonly"] is True
+        assert f15["checks_passed"] == 14 and f15["checks_failed"] == 0 and f15["lun5_touched"] is False
+        assert f15["boot_b_intact"] is True and f15["boot_a_retries_armed"] == 1
+        assert all(p["ok"] for p in f15["profiles"].values()) and len(f15["profiles"]) == 3
+        assert len(f15["negative_guards"]) == 8 and all(v == "CAUGHT" for v in f15["negative_guards"].values())
+        md_bytes = fx_md.read_bytes()
+        assert b"\r" not in md_bytes and b"Negative Tamper Guards" in md_bytes and b"**PASS**" in md_bytes
+        fh_bytes = fx_html.read_bytes()
+        assert b"\r" not in fh_bytes and b"Offline Fixture Profiles" in fh_bytes and b"<script" not in fh_bytes.lower()
+
+        # 16. --offline-fixture serial-all --json --report-md -> nx789j.dualboot.serial.v1 PASS (3 profiles + 4 guards)
+        ser_md = tmp / "fixture_serial.md"
+        r16 = subprocess.run(
+            [
+                sys.executable, str(verify_py),
+                "--offline-fixture", "serial-all",
+                "--repo-root", str(repo),
+                "--json",
+                "--report-md", str(ser_md),
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        f16 = json.loads(r16.stdout)
+        assert f16["schema"] == "nx789j.dualboot.serial.v1" and f16["verdict"] == "PASS" and f16["readonly"] is True
+        assert f16["checks_passed"] == 7 and f16["checks_failed"] == 0
+        assert len(f16["negative_guards"]) == 4 and all(v == "CAUGHT" for v in f16["negative_guards"].values())
+        assert b"nx789j.dualboot.serial.v1" in ser_md.read_bytes()
+
+        # 17. Individual fixtures direct-android / ios / panic-badge ALL PASS
+        for fx_nm in ("direct-android", "ios", "panic-badge"):
+            rx = subprocess.run(
+                [sys.executable, str(verify_py), "--offline-fixture", fx_nm, "--repo-root", str(repo), "--json"],
+                capture_output=True, text=True, check=True,
+            )
+            jx = json.loads(rx.stdout)
+            assert jx["verdict"] == "PASS" and jx["profiles"][fx_nm]["ok"] is True
+
+        # 18. Negative refusal: --live with --offline-fixture MUST fail cleanly
+        r18 = subprocess.run(
+            [sys.executable, str(verify_py), "--live", "--offline-fixture", "all", "--repo-root", str(repo)],
+            capture_output=True, text=True,
+        )
+        assert r18.returncode != 0 and "Refusing --offline-fixture" in r18.stderr
+
+    print("[PASS] verify_v10_slot_a.py unified verify.v1/fixtures/MD+HTML-XSS/bundle/XNUP/handoff/DBGC/replay & refusal tests")
 
 
 def check_fp_arith_zero(objdump: str, obj_paths: list[Path]) -> tuple[int, int]:
@@ -1427,7 +1514,9 @@ def main() -> int:
         assert b"Fallback-WDT" in raw, "Missing Page 1 Fallback-WDT preflight status in BdsDxe.efi!"
         assert b"0xA75FF800 HANDOFF + LUN4 GPT" in raw, "Missing Page 1 preflight card header in BdsDxe.efi!"
         assert b"[DualBoot-Preflight] ro=1" in raw, "Missing zero-write [DualBoot-Preflight] log line in BdsDxe.efi!"
-        print(f"[PASS] Linked {args.bds_efi.name} verified: [DualBoot-v10], [DualBoot-Diag], [DualBoot-Preflight], Page 1 preflight card, 3-page RO modal, Safe Android, FP_ARITH=0")
+        assert b"Preflight & GPT Detail (RO)" in raw, "Missing Page 1 tap-to-inspect Preflight & GPT Detail modal in BdsDxe.efi!"
+        assert b"GUARD  : RAMOOPS=0xE4A00000(RO)" in raw, "Missing static guard summary line in BdsDxe.efi!"
+        print(f"[PASS] Linked {args.bds_efi.name} verified: [DualBoot-v10], [DualBoot-Diag], [DualBoot-Preflight], Page 1 detail modal, 3-page RO modal, Safe Android, FP_ARITH=0")
 
     print("DUALBOOT_V10_HOST_TESTS_ALL_PASS")
     return 0

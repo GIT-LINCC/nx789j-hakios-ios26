@@ -20,7 +20,7 @@
    - **`Android 15`（默认，8 秒倒计时自动启动）**：Google Material Design 3 Dark Tonal 哑光深绿（`#101412` / `#005136` / `#6DDBAB`），按下时在指尖落点渲染圆角裁剪的 120 Hz **MD3 Ink Ripple** 水波纹；
    - **`iOS 26.6.2`**：Apple 极简纯银白/钛灰单色暗黑系统风（无壁纸深黑曜石底 + 熏黑钛灰液态玻璃卡片 + 1px 方向性银白菲涅尔高光细边 + 苹果圆角矩形徽章），按下/滑动时呈现 iOS 26 `.interactive()` **指尖冷白柔光内照 + 1px 银白细边跟手点亮**；
    - **`Power Off`**：Google Material Design 3 Dark Error 哑光深红（`#161111` / `#7D161A` / `#FF6B62`），`PSCI_SYSTEM_OFF` 硬件断电；
-   - **`Other Modes`（第二屏）**：独立高级维护页，提供 **Safe Android (Warm)**（显式跳过原地直启、强制走双 Cookie + `VIRT_WDT` 兜底）、**Recovery Mode**、**Fastboot / Bootloader**、**EDL Mode (9008)**、**Reboot System**、**Last Boot Log (RO)**（按需零写入 3 页 × 12 行 = 36 行只读日志翻页弹层）、**Back to Menu**，以及底部零写入、零堆分配的 **Direct-Android Handoff & Slot-A Preflight 实时状态卡**（现场核验 `0xA75FF800` 校验和、`fdt_pa`、`ARM\x64` 内核头与 LUN 4 GPT `boot_a`/`boot_b` tries 与 `vendor_boot_a` 存在性，一眼确认 `Direct-Android READY` 还是 `Fallback-WDT`）。
+   - **`Other Modes`（第二屏）**：独立高级维护页，提供 **Safe Android (Warm)**（显式跳过原地直启、强制走双 Cookie + `VIRT_WDT` 兜底）、**Recovery Mode**、**Fastboot / Bootloader**、**EDL Mode (9008)**、**Reboot System**、**Last Boot Log (RO)**（按需零写入 3 页 × 12 行 = 36 行只读日志翻页弹层）、**Back to Menu**，以及底部零写入、零堆分配的 **Direct-Android Handoff & Slot-A Preflight 实时状态卡**（现场核验 `0xA75FF800` 校验和、`fdt_pa`、`ARM\x64` 内核头与 LUN 4 GPT `boot_a`/`boot_b` tries 与 `vendor_boot_a` 存在性，一眼确认 `Direct-Android READY` 还是 `Fallback-WDT`；轻触状态卡可零堆分配打开 **`Preflight & GPT Detail (RO)` 详览弹层**，逐行展示 `0xA75FF800` 全部物理地址、`Trampoline 0xA75FE000`、`Slot A/B` 原始 64 位 GPT 属性与 `vendor_boot_a` LBA 区间）。
    - **v10 菜单 UX、实时遥测与安全恢复增强**：
      - **更快首帧与统一防抖**：首帧延迟烘焙 iOS 暗黑液态玻璃场景（~150 ms 更快点亮 OLED），160 ms 淡入 / 175 ms 切换动画；统一物理按键防抖（导航键 90 ms、确认键 250 ms + 180 ms 换页稳定保护）与触控防误触（120 ms 冷启静默、18–1200 ms 有效点击、多指掌压拦截、240 ms 换页防穿透冷却、180 ms 同卡双击确认防抖）；
      - **顶部实时状态药丸（100% 只读）**：开机零阻塞展示当前活动槽位（从 FDT `/chosen/bootargs` + `#BOOTCONFIG` 及带 CRC32 校验的 LUN 4 GPT 读取 `boot_a`/`boot_b` `tries_remaining`/`successful` 后**立即完整复原 UFSHCI + SMMU SID `0x60`**）、XBL SMEM item 81（`0x51`）实时电池电量 %，以及 1 Hz 只读 SPMI v7 观察者（`PMIH010X CHGR` PPID `0x726` reg `0x06`）实时充电状态（`CHG`/`FULL`）；
@@ -133,10 +133,11 @@ python3 dualboot/scripts/verify_v10_slot_a.py \
   --stock-boot ./work/backup/boot_b.img \
   --vendor-boot-a ./out/vendor_boot.img \
   --json-out ./out/verify_v10_offline.json \
-  --report-html ./out/verify_v10_offline.html
+  --report-html ./out/verify_v10_offline.html \
+  --report-md ./out/verify_v10_offline.md
 ```
 
-> 输出严格对齐全仓统一契约 `schema="nx789j.dualboot.verify.v1"`（`readonly=true`）；亦支持 `--preflight-bundle <目录或JSON清单>`（可叠加 `--require-complete-bundle`）一次性联合预检 `boot_a` + `vendor_boot_a` (`VNDRBOOT`/`XNUP`/AArch64 `loader.efi`) + `SILICIUM_UEFI.fd` + `stock_boot_b` + `64B handoff` + `serial/ramoops` 并导出零外链单文件离线 HTML 预检报告（`--report-html`）。
+> 输出严格对齐全仓统一契约 `schema="nx789j.dualboot.verify.v1"`（`readonly=true`，支持 `--json` 直出标准输出）；亦支持 `--offline-fixture <all|direct-android|ios|panic-badge|serial-all>` 无外部文件自检正/负夹具矩阵、`--preflight-bundle <目录或JSON清单>`（可叠加 `--require-complete-bundle`）一次性联合预检 `boot_a` + `vendor_boot_a` (`VNDRBOOT`/`XNUP`/AArch64 `loader.efi`) + `SILICIUM_UEFI.fd` + `stock_boot_b` + `64B handoff` + `serial/ramoops`，并同步导出零外链离线 HTML 报告（`--report-html`）与 GFM Markdown 摘要（`--report-md`）。
 
 在手机处于 **Android `_b`** 时，以 **Slot A 单次试跑模式（`retries=1`）** 验证你刚编好的镜像能否正常点亮 120 Hz 菜单、响应触控并正常启动 Android 15 与 iOS 26.6.2（此时 `boot_b` 完好无损）：
 

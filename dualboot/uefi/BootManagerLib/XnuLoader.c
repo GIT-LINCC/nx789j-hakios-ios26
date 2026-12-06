@@ -1317,9 +1317,13 @@ STATIC BOOLEAN DualBootToIos (IN VISOR_UI_CTX *UiCtx, OUT CHAR8 *DiagBuf, IN UIN
   return FALSE;
 }
 
-STATIC DUALBOOT_INPUT_GUARD    mInputGuard;
-STATIC DUALBOOT_SAFE_REC_STATE mSafeRec;
-STATIC DUALBOOT_LOG_VIEW       mDiagLogView;
+STATIC DUALBOOT_INPUT_GUARD      mInputGuard;
+STATIC DUALBOOT_SAFE_REC_STATE   mSafeRec;
+STATIC DUALBOOT_LOG_VIEW         mDiagLogView;
+STATIC DUALBOOT_HANDOFF          mLastHandoff;
+STATIC DUALBOOT_PREFLIGHT_STATUS mLastPreflight;
+STATIC DUALBOOT_GPT_SLOT_META    mLastSlotMeta;
+STATIC BOOLEAN                   mHaveLastSlotMeta = FALSE;
 
 STATIC BOOLEAN PollKeyRaw (OUT EFI_INPUT_KEY *KeyOut) {
   if (gST && gST->ConIn && !EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, KeyOut))) return TRUE;
@@ -1465,6 +1469,56 @@ STATIC VOID ShowLastBootLogModal (
   VisorUiRender (Ui, Page, Sel, -1, MaxCountdownMs, NULL, -1, TRUE, PollEvent, PendingEv, HasPendingEv);
 }
 
+STATIC VOID ShowPreflightDetailModal (
+  IN OUT VISOR_UI_CTX       *Ui,
+  IN     UINT32             Page,
+  IN     UINT32             Sel,
+  IN     INT32              MaxCountdownMs,
+  OUT    VISOR_INPUT_EVENT  *PendingEv,
+  OUT    BOOLEAN            *HasPendingEv
+  )
+{
+  /* Strictly zero-write, zero-heap read-only detail view of 0xA75FF800 Handoff + LUN 4 GPT */
+  DUALBOOT_PREFLIGHT_DETAIL Detail;
+  DualBootFormatPreflightDetailRo (
+    mLastPreflight.HandoffMapped ? &mLastHandoff : NULL,
+    &mLastPreflight,
+    mHaveLastSlotMeta ? &mLastSlotMeta : NULL,
+    &Detail
+    );
+  VisorUiRenderPreflightModal (
+    Ui,
+    Detail.DirectReady,
+    Detail.HeaderMeta,
+    Detail.LineCount,
+    &Detail.Lines[0][0],
+    DUALBOOT_PREFLIGHT_DETAIL_LINE_CAP,
+    Detail.LineTone,
+    TRUE
+    );
+
+  EFI_INPUT_KEY DrainKey;
+  while (PollKeyRaw (&DrainKey)) {}
+  UINT32 TapX = 0U, TapY = 0U;
+  if (Ui->TouchReady) {
+    while (NxTouchPollTap (&TapX, &TapY)) {}
+  }
+  gBS->Stall (160000);
+  while (PollKeyRaw (&DrainKey)) {}
+  DualBootInputGuardReset (&mInputGuard, NxNowUs ());
+
+  for (;;) {
+    EFI_INPUT_KEY K;
+    if (PollKey (&K)) break;
+    if (Ui->TouchReady && NxTouchPollTap (&TapX, &TapY)) break;
+    gBS->Stall (8000);
+  }
+
+  while (PollKeyRaw (&DrainKey)) {}
+  DualBootInputGuardReset (&mInputGuard, NxNowUs ());
+  VisorUiRender (Ui, Page, Sel, -1, MaxCountdownMs, NULL, -1, TRUE, PollEvent, PendingEv, HasPendingEv);
+}
+
 STATIC VOID ExecuteSelection (
   IN OUT VISOR_UI_CTX  *Ui,
   IN OUT UINT32        *Page,
@@ -1555,6 +1609,13 @@ STATIC VOID HandleTapAction (
     if (Ui->DiagSeverity > 0U && DualBootTouchActionAllow (&mInputGuard, FALSE, NowUs)) {
       mSafeRec.Armed = FALSE;
       ShowLastBootLogModal (Ui, *Page, *Sel, MaxCountdownMs, PendingEv, HasPendingEv);
+    }
+    return;
+  }
+  if (*Page == VISOR_PAGE_MODES && Hit == VISOR_HIT_PREFLIGHT_CARD) {
+    if (DualBootTouchActionAllow (&mInputGuard, FALSE, NowUs)) {
+      mSafeRec.Armed = FALSE;
+      ShowPreflightDetailModal (Ui, *Page, *Sel, MaxCountdownMs, PendingEv, HasPendingEv);
     }
     return;
   }
@@ -1760,7 +1821,11 @@ VOID XnuLoaderMain (VOID) {
 
   DUALBOOT_HANDOFF HProbe;
   DUALBOOT_PREFLIGHT_STATUS Preflight;
+  mHaveLastSlotMeta = FALSE;
+  ZeroMem (&mLastSlotMeta, sizeof (mLastSlotMeta));
   Telem.DirectReady = ProbeDirectPreflightRo (NULL, &Preflight, &HProbe);
+  CopyMem (&mLastHandoff, &HProbe, sizeof (HProbe));
+  CopyMem (&mLastPreflight, &Preflight, sizeof (Preflight));
   if (Preflight.HeaderValid && Preflight.FdtValid) {
     Telem.ActiveSlot = DetectSlotFromFdtAndBootconfig (&HProbe);
   }
@@ -1824,6 +1889,9 @@ VOID XnuLoaderMain (VOID) {
     }
     Telem.BootBSafe = SlotMeta.SlotB.Present && SlotMeta.SlotB.Successful && !SlotMeta.SlotB.Unbootable;
     Telem.DirectReady = ProbeDirectPreflightRo (&SlotMeta, &Preflight, NULL);
+    CopyMem (&mLastSlotMeta, &SlotMeta, sizeof (SlotMeta));
+    CopyMem (&mLastPreflight, &Preflight, sizeof (Preflight));
+    mHaveLastSlotMeta = TRUE;
     DualBootFormatTelemetryPill (&Telem, PillBuf, (UINT32)sizeof (PillBuf));
     DualBootFinalizeDiagSummary (&Diag, &Telem, &SlotMeta);
     DualBootFormatLogViewHeader (&Diag, &mDiagLogView);

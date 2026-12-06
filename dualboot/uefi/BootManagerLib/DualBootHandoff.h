@@ -289,6 +289,22 @@ typedef struct {
   char     Line2[96];
 } DUALBOOT_PREFLIGHT_STATUS;
 
+/* Zero-write, zero-heap detailed inspection modal rows for Page 1 Preflight & GPT Detail (RO) */
+#define DUALBOOT_PREFLIGHT_DETAIL_LINES     10U
+#define DUALBOOT_PREFLIGHT_DETAIL_LINE_CAP  76U
+#define DB_PF_TONE_NEUTRAL                  0U
+#define DB_PF_TONE_OK                       1U
+#define DB_PF_TONE_WARN                     2U
+#define DB_PF_TONE_FAIL                     3U
+
+typedef struct {
+  DB_BOOL  DirectReady;
+  DB_U32   LineCount;
+  char     HeaderMeta[88];
+  char     Lines[DUALBOOT_PREFLIGHT_DETAIL_LINES][DUALBOOT_PREFLIGHT_DETAIL_LINE_CAP];
+  DB_U8    LineTone[DUALBOOT_PREFLIGHT_DETAIL_LINES];
+} DUALBOOT_PREFLIGHT_DETAIL;
+
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert (sizeof (DUALBOOT_HANDOFF) == 64, "DUALBOOT_HANDOFF must be 64 bytes");
 _Static_assert (sizeof (DUALBOOT_DIRECT_ARGS) == 80, "DUALBOOT_DIRECT_ARGS must be 80 bytes");
@@ -2156,6 +2172,187 @@ DualBootEvaluatePreflightRo (
   (void)P2;
 
   return Out->DirectReady;
+}
+
+/* Format 10 zero-write, zero-heap read-only detail rows for VisorUi Page 1 Preflight & GPT modal */
+static inline void
+DualBootFormatPreflightDetailRo (
+  const DUALBOOT_HANDOFF         *H,
+  const DUALBOOT_PREFLIGHT_STATUS *Pf,
+  const DUALBOOT_GPT_SLOT_META   *SlotMeta,
+  DUALBOOT_PREFLIGHT_DETAIL      *Out
+  )
+{
+  if (Out == NULL) return;
+  DB_U8  *ZeroP = (DB_U8 *)Out;
+  for (DB_U32 i = 0U; i < (DB_U32)sizeof (*Out); i++) {
+    ZeroP[i] = 0U;
+  }
+
+  DB_BOOL  Ready   = (Pf != NULL && Pf->DirectReady) ? DB_TRUE : DB_FALSE;
+  DB_BOOL  HdrOk   = (Pf != NULL && Pf->HeaderValid) ? DB_TRUE : DB_FALSE;
+  DB_BOOL  FdtOk   = (Pf != NULL && Pf->FdtValid) ? DB_TRUE : DB_FALSE;
+  DB_BOOL  KernOk  = (Pf != NULL && Pf->KernelValid) ? DB_TRUE : DB_FALSE;
+  DB_BOOL  Mapped  = (H != NULL && Pf != NULL && Pf->HandoffMapped) ? DB_TRUE : DB_FALSE;
+  Out->DirectReady = Ready;
+
+  /* HeaderMeta pill */
+  DB_U32  Hm = 0U;
+  if (Ready) {
+    Hm = DualBootBufAppendStr (Out->HeaderMeta, (DB_U32)sizeof (Out->HeaderMeta), Hm,
+                               "Direct-Android READY  \xB7  CRC+FDT+ARM64 OK");
+  } else {
+    Hm = DualBootBufAppendStr (Out->HeaderMeta, (DB_U32)sizeof (Out->HeaderMeta), Hm, "Fallback-WDT  \xB7  ");
+    Hm = DualBootBufAppendStr (Out->HeaderMeta, (DB_U32)sizeof (Out->HeaderMeta), Hm,
+                               (Pf != NULL && Pf->FailReason[0] != '\0') ? Pf->FailReason : "preflight unavailable");
+  }
+  (void)Hm;
+
+  const DB_U32  Cap = DUALBOOT_PREFLIGHT_DETAIL_LINE_CAP;
+  DB_U32  Row = 0U;
+  DB_U32  Pos = 0U;
+
+  /* Row 0: Overall direct boot verdict */
+  Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, 0U, "STATUS : ");
+  if (Ready) {
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "Direct-Android READY (<1s in-place EL1 handoff)");
+    Out->LineTone[Row] = DB_PF_TONE_OK;
+  } else {
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "Fallback-WDT (");
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos,
+                                (Pf != NULL && Pf->FailReason[0] != '\0') ? Pf->FailReason : "unverified");
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, ")");
+    Out->LineTone[Row] = DB_PF_TONE_WARN;
+  }
+  Row++;
+
+  /* Row 1: 0xA75FF800 handoff magic & checksum */
+  Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, 0U, "HANDOFF: PA=");
+  Pos = DualBootBufAppendHex64 (Out->Lines[Row], Cap, Pos, DUALBOOT_HANDOFF_PA, 8U);
+  Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "  magic=");
+  Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos,
+                              (Mapped && H->Magic == DUALBOOT_HANDOFF_MAGIC) ? "NXDBHFV9" : (Mapped ? "BAD" : "UNMAPPED"));
+  Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "  crc=");
+  Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, HdrOk ? "OK" : "FAIL");
+  Out->LineTone[Row] = HdrOk ? DB_PF_TONE_OK : DB_PF_TONE_FAIL;
+  Row++;
+
+  /* Row 2: BootShim head + Android offset -> SrcPa */
+  Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, 0U, "SHIM   : head=");
+  if (Mapped) {
+    DB_U64  SrcPa = (H->ShimHeadPa <= (~0ULL - H->AndroidOffset)) ? (H->ShimHeadPa + H->AndroidOffset) : 0ULL;
+    Pos = DualBootBufAppendHex64 (Out->Lines[Row], Cap, Pos, H->ShimHeadPa, 8U);
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "  off=");
+    Pos = DualBootBufAppendHex64 (Out->Lines[Row], Cap, Pos, H->AndroidOffset, 6U);
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "  src=");
+    Pos = DualBootBufAppendHex64 (Out->Lines[Row], Cap, Pos, SrcPa, 8U);
+  } else {
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "N/A (0xA75FF800 unmapped)");
+  }
+  Out->LineTone[Row] = HdrOk ? DB_PF_TONE_NEUTRAL : DB_PF_TONE_WARN;
+  Row++;
+
+  /* Row 3: Relocated kernel target & ARM64 header status */
+  Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, 0U, "KERNEL : dst=");
+  Pos = DualBootBufAppendHex64 (Out->Lines[Row], Cap, Pos, DUALBOOT_ANDROID_TARGET_PA, 8U);
+  if (Mapped) {
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "  sz=");
+    Pos = DualBootBufAppendU32 (Out->Lines[Row], Cap, Pos, (DB_U32)((H->AndroidBytes + 524288ULL) >> 20));
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "M  span=");
+    Pos = DualBootBufAppendHex64 (Out->Lines[Row], Cap, Pos, H->AndroidImageSize, 6U);
+  }
+  Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, KernOk ? "  ARM64=OK" : "  ARM64=FAIL");
+  Out->LineTone[Row] = KernOk ? DB_PF_TONE_OK : DB_PF_TONE_FAIL;
+  Row++;
+
+  /* Row 4: FDT address & totalsize */
+  Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, 0U, "FDT    : pa=");
+  if (Mapped) {
+    Pos = DualBootBufAppendHex64 (Out->Lines[Row], Cap, Pos, H->FdtPa, 8U);
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "  size=");
+    Pos = DualBootBufAppendU32 (Out->Lines[Row], Cap, Pos, (DB_U32)H->FdtTotalSize);
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "B  valid=");
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, FdtOk ? "OK" : "FAIL");
+  } else {
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "N/A");
+  }
+  Out->LineTone[Row] = FdtOk ? DB_PF_TONE_OK : DB_PF_TONE_FAIL;
+  Row++;
+
+  /* Row 5: Independent 4 KiB Trampoline & Stack disjoint window */
+  Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, 0U, "TRAMP  : pa=");
+  Pos = DualBootBufAppendHex64 (Out->Lines[Row], Cap, Pos, DUALBOOT_DIRECT_TRAMP_PA, 8U);
+  Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, " (4K)  stack=");
+  Pos = DualBootBufAppendHex64 (Out->Lines[Row], Cap, Pos, DUALBOOT_UEFI_STACK_BASE, 8U);
+  Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, HdrOk ? "  ovlp=0" : "  ovlp=?");
+  Out->LineTone[Row] = HdrOk ? DB_PF_TONE_OK : DB_PF_TONE_NEUTRAL;
+  Row++;
+
+  /* Row 6: LUN 4 GPT boot_a raw attributes */
+  Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, 0U, "SLOT A : ");
+  if (SlotMeta != NULL && SlotMeta->Valid && SlotMeta->SlotA.Present) {
+    const DUALBOOT_SLOT_INFO  *A = &SlotMeta->SlotA;
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "attr=");
+    Pos = DualBootBufAppendHex64 (Out->Lines[Row], Cap, Pos, A->RawAttributes, 16U);
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, A->Active ? " act=1" : " act=0");
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, A->Successful ? " ok=1" : " ok=0");
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, " try=");
+    Pos = DualBootBufAppendU32 (Out->Lines[Row], Cap, Pos, (DB_U32)A->TriesRemaining);
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, " p=");
+    Pos = DualBootBufAppendU32 (Out->Lines[Row], Cap, Pos, (DB_U32)A->Priority);
+    Out->LineTone[Row] = A->Unbootable ? DB_PF_TONE_FAIL
+                                       : (A->Successful ? DB_PF_TONE_OK : DB_PF_TONE_WARN);
+  } else {
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "LUN4 GPT unavailable / boot_a missing");
+    Out->LineTone[Row] = DB_PF_TONE_WARN;
+  }
+  Row++;
+
+  /* Row 7: LUN 4 GPT boot_b raw attributes & safety invariant */
+  Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, 0U, "SLOT B : ");
+  if (SlotMeta != NULL && SlotMeta->Valid && SlotMeta->SlotB.Present) {
+    const DUALBOOT_SLOT_INFO  *B = &SlotMeta->SlotB;
+    DB_BOOL  BSafe = (B->Successful && !B->Unbootable) ? DB_TRUE : DB_FALSE;
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "attr=");
+    Pos = DualBootBufAppendHex64 (Out->Lines[Row], Cap, Pos, B->RawAttributes, 16U);
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, " try=");
+    Pos = DualBootBufAppendU32 (Out->Lines[Row], Cap, Pos, (DB_U32)B->TriesRemaining);
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, BSafe ? " SAFE" : " WARN");
+    Out->LineTone[Row] = BSafe ? DB_PF_TONE_OK : DB_PF_TONE_FAIL;
+  } else {
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "LUN4 GPT unavailable / boot_b missing");
+    Out->LineTone[Row] = DB_PF_TONE_WARN;
+  }
+  Row++;
+
+  /* Row 8: LUN 4 GPT vendor_boot_a LBA span */
+  Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, 0U, "VBA_A  : ");
+  if (SlotMeta != NULL && SlotMeta->Valid && SlotMeta->VendorBootAPresent &&
+      SlotMeta->VendorBootAEndLba >= SlotMeta->VendorBootAStartLba) {
+    DB_U64  LbaCnt = (SlotMeta->VendorBootAEndLba - SlotMeta->VendorBootAStartLba) + 1ULL;
+    DB_U32  Mib    = (DB_U32)((LbaCnt * 4096ULL) >> 20);
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "lba=");
+    Pos = DualBootBufAppendHex64 (Out->Lines[Row], Cap, Pos, SlotMeta->VendorBootAStartLba, 4U);
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "..");
+    Pos = DualBootBufAppendHex64 (Out->Lines[Row], Cap, Pos, SlotMeta->VendorBootAEndLba, 4U);
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, " (");
+    Pos = DualBootBufAppendU32 (Out->Lines[Row], Cap, Pos, Mib);
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, " MiB, XNUP)");
+    Out->LineTone[Row] = DB_PF_TONE_OK;
+  } else {
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "vendor_boot_a LBA unavailable");
+    Out->LineTone[Row] = DB_PF_TONE_WARN;
+  }
+  Row++;
+
+  /* Row 9: Static hardware redline guard summary */
+  Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, 0U,
+                              "GUARD  : RAMOOPS=0xE4A00000(RO)  LUN5=OFF  UFS_WR=0  1EE=0");
+  Out->LineTone[Row] = DB_PF_TONE_NEUTRAL;
+  Row++;
+
+  (void)Pos;
+  Out->LineCount = Row;
 }
 
 #ifndef DUALBOOT_HOST_TEST

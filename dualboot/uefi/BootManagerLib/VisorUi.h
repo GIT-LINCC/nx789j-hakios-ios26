@@ -44,7 +44,8 @@ extern const VISOR_ICON gIconPower;
 #define VISOR_PAGE_MODES      1U   /* 0=Safe Android (Warm), 1=Recovery, 2=Fastboot, 3=EDL 9008, 4=Reboot, 5=Last Boot Log (RO), 6=Back */
 #define VISOR_MAIN_COUNT      4U
 #define VISOR_MODES_COUNT     7U
-#define VISOR_HIT_DIAG_BADGE  100  /* Page 0 tap on diagnostic summary badge -> opens 12-line RO log modal */
+#define VISOR_HIT_DIAG_BADGE     100 /* Page 0 tap on diagnostic summary badge -> opens 36-line RO log modal */
+#define VISOR_HIT_PREFLIGHT_CARD 101 /* Page 1 tap on Preflight card -> opens Preflight & GPT Detail (RO) modal */
 
 /* Unified input event (physical key OR touchscreen tap) */
 #define VISOR_EV_NONE         0U
@@ -209,6 +210,19 @@ VisorUiLogModalHitTest (
   IN UINT32  X,
   IN UINT32  Y,
   IN UINT32  PageCount
+  );
+
+/* Render zero-write, zero-heap Page 1 tap-to-inspect Preflight & GPT Detail (RO) modal */
+VOID
+VisorUiRenderPreflightModal (
+  IN OUT VISOR_UI_CTX  *Ctx,
+  IN     BOOLEAN       DirectReady,
+  IN     CONST CHAR8   *HeaderMeta OPTIONAL,
+  IN     UINT32        LineCount,
+  IN     CONST CHAR8   *LinesFlat OPTIONAL,
+  IN     UINT32        LineStride,
+  IN     CONST UINT8   *LineTone OPTIONAL,
+  IN     BOOLEAN       Animate
   );
 
 /* Lazily pre-bake the iOS Dark Liquid Glass scene after Frame 1 so OLED lights up faster */

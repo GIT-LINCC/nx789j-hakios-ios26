@@ -45,12 +45,15 @@ import shlex
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import zlib
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 VERIFY_SCHEMA = "nx789j.dualboot.verify.v1"
+SERIAL_SCHEMA = "nx789j.dualboot.serial.v1"
+OFFLINE_FIXTURE_CHOICES = ("all", "direct-android", "ios", "panic-badge", "serial-all")
 
 ANDROID_MAGIC = b"ANDROID!"
 VNDRBOOT_MAGIC = b"VNDRBOOT"
@@ -1524,6 +1527,21 @@ def render_preflight_html_report(report: Dict[str, Any]) -> str:
         tr = "".join(f"<tr><th>{_esc(k)}</th><td><code>{_esc(v)}</code></td></tr>" for k, v in rows)
         sections.append(f'<section class="card"><h2>Serial / RAMOOPS Log Audit</h2><table>{tr}</table></section>')
 
+    profs = report.get("profiles")
+    nguards = report.get("negative_guards")
+    if isinstance(profs, dict) or isinstance(nguards, dict):
+        frows: List[Tuple[str, str]] = []
+        if isinstance(profs, dict):
+            for pname, pval in profs.items():
+                pok = bool(pval.get("ok", False)) if isinstance(pval, dict) else bool(pval)
+                pdet = pval.get("detail", "") if isinstance(pval, dict) else ""
+                frows.append((f"Profile: {pname}", f"{'PASS' if pok else 'FAIL'}{(' | ' + str(pdet)) if pdet else ''}"))
+        if isinstance(nguards, dict):
+            for gname, gval in nguards.items():
+                frows.append((f"Negative Guard: {gname}", str(gval)))
+        tr = "".join(f"<tr><th>{_esc(k)}</th><td><code>{_esc(v)}</code></td></tr>" for k, v in frows)
+        sections.append(f'<section class="card"><h2>Offline Fixture Profiles &amp; Tamper Guards</h2><table>{tr}</table></section>')
+
     svg_map = (
         '<svg viewBox="0 0 920 116" width="100%" role="img" aria-label="NX789J DualBoot Physical Memory Layout">'
         '<rect x="4" y="18" width="175" height="62" rx="10" fill="#172838" stroke="#64b5f6" stroke-width="1.5"/>'
@@ -1592,6 +1610,383 @@ def render_preflight_html_report(report: Dict[str, Any]) -> str:
         "</html>\n"
     )
     return body.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def render_preflight_markdown_report(report: Dict[str, Any]) -> str:
+    """Render a clean pure-LF GFM Markdown preflight/fixture executive summary."""
+    verdict = str(report.get("verdict") or ("PASS" if report.get("ok") else "FAIL"))
+    schema = str(report.get("schema", VERIFY_SCHEMA))
+    mode = str(report.get("mode", "offline"))
+    ro = bool(report.get("readonly", True))
+    lines: List[str] = [
+        f"# NX789J DualBoot v10 Slot-A Preflight Report — **{verdict}**",
+        "",
+        f"- **Schema**: `{schema}`",
+        f"- **Mode**: `{mode}` | **Read-Only**: `{ro}` | **LUN 5 Touched**: `{report.get('lun5_touched', False)}`",
+        f"- **Slot B Intact**: `{report.get('boot_b_intact', True)}` | **Slot A Retries Armed**: `{report.get('boot_a_retries_armed', '-')}`",
+        f"- **Checks**: `{report.get('checks_passed', 0)}` passed / `{report.get('checks_failed', 0)}` failed",
+        "",
+    ]
+
+    checks = report.get("checks")
+    if isinstance(checks, dict) and checks:
+        lines += ["## Check Summary", "", "| Check | Status |", "| --- | --- |"]
+        for k, v in checks.items():
+            lines.append(f"| `{k}` | **{str(v).upper()}** |")
+        lines.append("")
+
+    profs = report.get("profiles")
+    if isinstance(profs, dict) and profs:
+        lines += ["## Fixture Profiles", "", "| Profile | Verdict | Detail |", "| --- | --- | --- |"]
+        for pname, pval in profs.items():
+            pok = bool(pval.get("ok", False)) if isinstance(pval, dict) else bool(pval)
+            pdet = str(pval.get("detail", "") if isinstance(pval, dict) else "").replace("|", "\\|")
+            lines.append(f"| `{pname}` | **{'PASS' if pok else 'FAIL'}** | {pdet} |")
+        lines.append("")
+
+    nguards = report.get("negative_guards")
+    if isinstance(nguards, dict) and nguards:
+        lines += ["## Negative Tamper Guards", "", "| Guard | Result |", "| --- | --- |"]
+        for gname, gval in nguards.items():
+            lines.append(f"| `{gname}` | **{gval}** |")
+        lines.append("")
+
+    img = report.get("image_audit")
+    if isinstance(img, dict):
+        bs = img.get("bootshim", {})
+        fd = img.get("uefi_fd", {})
+        ak = img.get("android_kernel", {})
+        lines += [
+            "## `boot_a` Image Audit",
+            "",
+            f"- Path: `{img.get('image_path', '-')}` (`{_fmt_val(img.get('image_bytes', 0), ' B')}`, Android v`{img.get('header_version', '?')}`)",
+            f"- SHA-256: `{img.get('image_sha256', '-')}`",
+            f"- BootShim: `{bs.get('used_bytes', 0)} B <= 4096 B` (`NXDBHFV9={bs.get('has_handoff_magic', False)}`)",
+            f"- `SILICIUM_UEFI.fd`: `{_fmt_val(fd.get('bytes', 0), ' B')}` (free tail `{_fmt_val(fd.get('free_tail_bytes', 0), ' B')}`)",
+            f"- GKI Kernel: `{_fmt_val(ak.get('bytes', 0), ' B')}` (`magic={ak.get('magic', '-')}`, `image_size={_fmt_val(ak.get('image_size', 0), ' B')}`)",
+            "",
+        ]
+
+    vb = report.get("vendor_boot_a_audit")
+    if isinstance(vb, dict):
+        le = vb.get("loader_efi", {})
+        lines += [
+            "## `vendor_boot_a` XNUP Audit",
+            "",
+            f"- Path: `{vb.get('vendor_boot_path', '-')}` (`{_fmt_val(vb.get('image_bytes', 0), ' B')}`, `VNDRBOOT` v`{vb.get('header_version', '?')}`)",
+            f"- `XNUP` entries: `{len(vb.get('xnup_entries', []))}` | `loader.efi`: `machine={le.get('pe_machine', 'n/a')}` (`{_fmt_val(le.get('size', 0), ' B')}`)",
+            "",
+        ]
+
+    hf = report.get("handoff_audit")
+    if isinstance(hf, dict):
+        flds = hf.get("fields", {})
+        lines += [
+            "## 64-Byte `DUALBOOT_HANDOFF` (`0xA75FF800`)",
+            "",
+            f"- Checksum match: `{hf.get('checksum_match', False)}` (`{flds.get('checksum', '-')}`)",
+            f"- FDT: `{flds.get('fdt_pa', '-')}` (`{_fmt_val(flds.get('fdt_total_size', 0), ' B')}`) | Kernel: `{_fmt_val(flds.get('android_bytes', 0), ' B')}` / `{flds.get('android_image_size', '-')}`",
+            "",
+        ]
+
+    errs = report.get("errors") or []
+    if errs:
+        lines += [f"## Errors ({len(errs)})", ""]
+        for e in errs:
+            lines.append(f"- `{e}`")
+        lines.append("")
+
+    return ("\n".join(lines).rstrip("\n") + "\n").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _build_fixture_artifacts(tmp: Path) -> Dict[str, Any]:
+    """Create self-contained synthetic DualBoot v10 boot_a, vendor_boot_a, FD, stock_boot & handoff."""
+    kern = bytearray(65536)
+    struct.pack_into("<IIQQQ", kern, 0x00, 0x91005A4D, 0x14000001, 0, 0x20000, 0x0A)
+    kern[0x38:0x3C] = ARM64_IMAGE_MAGIC
+    kern[0x100:0x120] = b"SYNTH_FIXTURE_ANDROID15_KERNEL!!"
+    kern_gz = gzip.compress(bytes(kern), compresslevel=1, mtime=0)
+    ramdisk = b"SYNTH_FIXTURE_RAMDISK_PAYLOAD___" * 16
+
+    hdr_s = struct.pack("<8s9I1536sI", ANDROID_MAGIC, len(kern_gz), len(ramdisk), 0x1E000100, 1584, 0, 0, 0, 0, 4, b"", 0)
+    stock_body = bytearray(hdr_s.ljust(4096, b"\x00"))
+    stock_body += kern_gz + b"\x00" * ((4096 - len(kern_gz) % 4096) % 4096)
+    stock_body += ramdisk + b"\x00" * ((4096 - len(ramdisk) % 4096) % 4096)
+    total_sz = 1024 * 1024
+    vb_off = total_sz - 4096
+    stock_img = bytearray(total_sz)
+    stock_img[: len(stock_body)] = stock_body
+    stock_img[vb_off : vb_off + 4] = b"AVB0"
+    struct.pack_into(">4sIIQQQQ", stock_img, total_sz - 64, b"AVBf", 1, 0, len(stock_body), vb_off, 2048, 0)
+    stock_path = tmp / "stock_boot_b.img"
+    stock_path.write_bytes(bytes(stock_img))
+
+    fd = bytearray(b"\xff" * FD_SIZE)
+    fd[0x28:0x2C] = b"_FVH"
+    fd[0x1000:0x280000] = b"\xAA" * (0x280000 - 0x1000)
+    fd_path = tmp / "SILICIUM_UEFI_DUALBOOT_v10.fd"
+    fd_path.write_bytes(bytes(fd))
+
+    shim = bytearray(0x1000)
+    struct.pack_into("<IIQQQ", shim, 0x00, 0x10000001, 0x1400000E, 0, ANDROID_KERNEL_OFFSET + 0x20000, 0x0A)
+    shim[0x38:0x3C] = ARM64_IMAGE_MAGIC
+    shim[0x200:0x209] = b"[DB_SHIM]"
+    shim[0x210:0x218] = HANDOFF_MAGIC_BYTES
+    blob = bytearray(ANDROID_KERNEL_OFFSET + len(kern))
+    blob[0:0x1000] = shim
+    blob[FD_OFFSET : FD_OFFSET + FD_SIZE] = fd
+    blob[ANDROID_KERNEL_OFFSET : ANDROID_KERNEL_OFFSET + len(kern)] = kern
+    db_gz = gzip.compress(bytes(blob), compresslevel=1, mtime=0)
+    hdr_d = struct.pack("<8s9I1536sI", ANDROID_MAGIC, len(db_gz), len(ramdisk), 0x1E000100, 1584, 0, 0, 0, 0, 4, b"", 0)
+    db_body = bytearray(hdr_d.ljust(4096, b"\x00"))
+    db_body += db_gz + b"\x00" * ((4096 - len(db_gz) % 4096) % 4096)
+    db_body += ramdisk + b"\x00" * ((4096 - len(ramdisk) % 4096) % 4096)
+    db_img = bytearray(stock_img)
+    db_img[0:vb_off] = b"\x00" * vb_off
+    db_img[0 : len(db_body)] = db_body
+    boot_a_path = tmp / "dualboot_v10_boot.img"
+    boot_a_path.write_bytes(bytes(db_img))
+
+    def build_vba(entries: List[Tuple[str, bytes]]) -> bytes:
+        vh = bytearray(4096)
+        vh[0:8] = VNDRBOOT_MAGIC
+        struct.pack_into("<II", vh, 8, 4, 4096)
+        struct.pack_into("<I", vh, 2096, 2128)
+        body = bytearray()
+        for nm, data in entries:
+            body += struct.pack("<16sII", nm.encode("ascii").ljust(16, b"\x00"), len(data), 0)
+            body += data
+            body += b"\x00" * ((16 - (len(data) % 16)) % 16)
+        body += b"\x00" * 24
+        return bytes(vh) + struct.pack("<II", XNUP_MAGIC, len(body)) + bytes(body)
+
+    def build_pe(machine: int) -> bytes:
+        pe = bytearray(256)
+        pe[0:2] = b"MZ"
+        struct.pack_into("<I", pe, 0x3C, 0x80)
+        pe[0x80:0x84] = b"PE\x00\x00"
+        struct.pack_into("<H", pe, 0x84, machine)
+        return bytes(pe)
+
+    vba_path = tmp / "vendor_boot_a.img"
+    vba_path.write_bytes(build_vba([("loader.efi", build_pe(0xAA64)), ("kernel", b"XNU" * 16)]))
+    vba_no_loader = tmp / "vba_no_loader.img"
+    vba_no_loader.write_bytes(build_vba([("kernel", b"XNU" * 16)]))
+    vba_x86_loader = tmp / "vba_x86_loader.img"
+    vba_x86_loader.write_bytes(build_vba([("loader.efi", build_pe(0x8664))]))
+
+    def build_hf(fdt_pa: int, flip_csum: bool = False) -> bytes:
+        f7 = (HANDOFF_MAGIC_U64, fdt_pa, ANDROID_TARGET_PA, ANDROID_KERNEL_OFFSET, len(kern), 0x20000, 0x100000)
+        cs = _handoff_checksum(f7) ^ (1 if flip_csum else 0)
+        return struct.pack("<8Q", *f7, cs)
+
+    hf_path = tmp / "handoff_valid.bin"
+    hf_path.write_bytes(build_hf(0xAB000000))
+    hf_bad_csum = tmp / "handoff_bad_csum.bin"
+    hf_bad_csum.write_bytes(build_hf(0xAB000000, flip_csum=True))
+    hf_overlap = tmp / "handoff_overlap.bin"
+    hf_overlap.write_bytes(build_hf(0xA8010000))
+
+    return {
+        "boot_a": boot_a_path,
+        "uefi_fd": fd_path,
+        "stock_boot": stock_path,
+        "vendor_boot_a": vba_path,
+        "vba_no_loader": vba_no_loader,
+        "vba_x86_loader": vba_x86_loader,
+        "handoff": hf_path,
+        "hf_bad_csum": hf_bad_csum,
+        "hf_overlap": hf_overlap,
+    }
+
+
+def _wrap_dbgc_ring(payload: bytes, ring_size: int = 4096) -> bytes:
+    cap = ring_size - 12
+    ring = bytearray(ring_size)
+    start_off = max(0, cap - 80)
+    for i, b in enumerate(payload):
+        ring[12 + ((start_off + i) % cap)] = b
+    struct.pack_into("<4sII", ring, 0, DBGC_MAGIC, (start_off + len(payload)) % cap, min(len(payload), cap))
+    return bytes(ring)
+
+
+def run_offline_fixture_suite(fixture_name: str, repo_root: Path) -> Dict[str, Any]:
+    """Run strictly read-only self-contained DualBoot v10 offline fixture matrix (zero device access)."""
+    is_serial_only = (fixture_name == "serial-all")
+    schema = SERIAL_SCHEMA if is_serial_only else VERIFY_SCHEMA
+
+    direct_log = (
+        "[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n"
+        "[DualBoot-v10] 120Hz Menu (1216x2688) dpu=1 hz=120 touch=1 slot=A tries=1 ok=0 batt=88%(4150mV) chg=1 direct=1\n"
+        "[DualBoot-Preflight] ro=1 direct=1 hdr=1 fdt=1 kern=1 slot_meta=1 slotA_try=1 slotB_safe=1 vba=1\n"
+        "[DualBoot-Diag] ro=1 dbgc=1 size=1200 prev=0 sev=NONE kind=CLEAN a_try0=0 shim=?/U\n"
+        "[DualBoot-v10] Pre-jump verify PASS: el=1 ee=0 mmap=48 fdt=v17(871741B) kern=ARM64(flags=0xa,img=0x22d0000) initrd=40MB gicd=0x16000000 gicr=0x16080000 sp=0xa764b000\n"
+        "[DualBoot-v10] Direct Android handoff: src=0xa8400000->0xa8000000 copy=35904000 span=0x22d0000 fdt=0xab000000 tramp=0xa75fe000\n"
+    )
+    ios_log = (
+        "[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n"
+        "[DualBoot-v10] 120Hz Menu (1216x2688) dpu=1 hz=120 touch=1 slot=A tries=1 ok=0 batt=85%(4120mV) chg=0 direct=1\n"
+        "[DualBoot-Preflight] ro=1 direct=1 hdr=1 fdt=1 kern=1 slot_meta=1 slotA_try=1 slotB_safe=1 vba=1\n"
+        "[DualBoot-Diag] ro=1 dbgc=1 size=1600 prev=0 sev=NONE kind=CLEAN a_try0=0 shim=?/U\n"
+        "Pre-handoff 128 MiB <4G lowdma self-test: PASS\n"
+        "Starting HakiOS loader.efi\n"
+    )
+    panic_log = (
+        "[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n"
+        "== PANIC: AMFI: No PMGR? ==\n"
+        "[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n"
+        "[DualBoot-v10] 120Hz Menu (1216x2688) dpu=1 hz=120 touch=1 slot=B tries=7 ok=1 batt=82%(4100mV) chg=1 direct=1\n"
+        "[DualBoot-Preflight] ro=1 direct=1 hdr=1 fdt=1 kern=1 slot_meta=1 slotA_try=0 slotB_safe=1 vba=1\n"
+        '[DualBoot-Diag] ro=1 dbgc=1 size=9000 prev=4000 sev=PANIC kind=XNU_PANIC a_try0=1 shim=U/U summary="AMFI: No PMGR?"\n'
+    )
+
+    profiles: Dict[str, Any] = {}
+    negative_guards: Dict[str, str] = {}
+    errors: List[str] = []
+    checks_passed = 0
+    checks_failed = 0
+    report: Dict[str, Any] = {
+        "schema": schema,
+        "readonly": True,
+        "mode": f"offline-fixture:{fixture_name}",
+        "fixture": fixture_name,
+        "ok": True,
+        "verdict": "PASS",
+        "boot_b_intact": True,
+        "boot_a_retries_armed": 1,
+        "lun5_touched": False,
+        "checks": {},
+        "profiles": profiles,
+        "negative_guards": negative_guards,
+        "checks_passed": 0,
+        "checks_failed": 0,
+        "errors": errors,
+        "failures": [],
+    }
+
+    with tempfile.TemporaryDirectory(prefix="dbv10-fixture-") as td:
+        tmp = Path(td)
+        arts = _build_fixture_artifacts(tmp)
+
+        want_profiles = (
+            ("direct-android", "ios", "panic-badge")
+            if fixture_name in ("all", "serial-all")
+            else (fixture_name,)
+        )
+
+        # 1. Positive profiles
+        if "direct-android" in want_profiles:
+            rtxt, _rmeta = decode_ramoops_bytes(_wrap_dbgc_ring(direct_log.encode("utf-8")))
+            la = analyze_v10_boot_log(rtxt, expect_outcome="direct-android")
+            ok = bool(la["ok"]) and la.get("preflight", {}).get("ro") == 1
+            detail = "DBGC+Direct-Android+Preflight(ro=1)"
+            if not is_serial_only:
+                img_r = verify_boot_image(arts["boot_a"], uefi_fd_path=arts["uefi_fd"], stock_boot_path=arts["stock_boot"])
+                hf_r = verify_handoff_snapshot(arts["handoff"], image_audit=img_r)
+                report["image_audit"] = img_r
+                report["handoff_audit"] = hf_r
+                ok = ok and bool(img_r["ok"]) and bool(hf_r["ok"])
+                detail += "+boot_a+handoff64"
+                if not img_r["ok"]:
+                    errors.extend(f"[direct-android:image] {e}" for e in img_r["errors"])
+                if not hf_r["ok"]:
+                    errors.extend(f"[direct-android:handoff] {e}" for e in hf_r["errors"])
+            if not la["ok"]:
+                errors.extend(f"[direct-android:log] {e}" for e in la["errors"])
+            profiles["direct-android"] = {"ok": ok, "detail": detail}
+            checks_passed += 1 if ok else 0
+            checks_failed += 0 if ok else 1
+
+        if "ios" in want_profiles:
+            la = analyze_v10_boot_log(ios_log, expect_outcome="ios")
+            ok = bool(la["ok"]) and bool(la["ios_lowdma_pass"]) and bool(la["ios_start_loader"])
+            detail = "lowdma128M+loader.efi"
+            if not is_serial_only:
+                vb_r = verify_vendor_boot_a_xnup(arts["vendor_boot_a"])
+                report["vendor_boot_a_audit"] = vb_r
+                ok = ok and bool(vb_r["ok"])
+                detail += "+vendor_boot_a(XNUP/0xaa64)"
+                if not vb_r["ok"]:
+                    errors.extend(f"[ios:vendor_boot_a] {e}" for e in vb_r["errors"])
+            if not la["ok"]:
+                errors.extend(f"[ios:log] {e}" for e in la["errors"])
+            profiles["ios"] = {"ok": ok, "detail": detail}
+            checks_passed += 1 if ok else 0
+            checks_failed += 0 if ok else 1
+
+        if "panic-badge" in want_profiles:
+            la = analyze_v10_boot_log(panic_log, expect_outcome="panic-badge")
+            ok = bool(la["ok"]) and la["prior_panics_count"] == 1 and la["current_panics_count"] == 0
+            if not la["ok"]:
+                errors.extend(f"[panic-badge:log] {e}" for e in la["errors"])
+            profiles["panic-badge"] = {"ok": ok, "detail": "prior-panic-isolated+ro=1-badge"}
+            checks_passed += 1 if ok else 0
+            checks_failed += 0 if ok else 1
+
+        # 2. Hardware & LUN 4 GPT safety invariants (non-serial-only modes)
+        if not is_serial_only:
+            sa = verify_slot_a_safety_invariants(repo_root)
+            report["safety_audit"] = sa
+            gpt = sa.get("gpt_single_trial_sim") or {}
+            report["boot_b_intact"] = bool(gpt.get("boot_b_intact", False))
+            report["boot_a_retries_armed"] = gpt.get("boot_a_retries_armed", 0)
+            if sa["ok"]:
+                checks_passed += 3  # deploy static audit + GPT single-trial arm + unsafe boot_b refusal
+            else:
+                checks_failed += 1
+                errors.extend(f"[safety] {e}" for e in sa["errors"])
+
+        # 3. Negative tamper guards (all & serial-all)
+        if fixture_name in ("all", "serial-all"):
+            serial_negs = (
+                ("neg_diag_ro0", direct_log.replace("ro=1 dbgc=1", "ro=0 dbgc=1"), "direct-android"),
+                ("neg_preflight_ro0", direct_log.replace("[DualBoot-Preflight] ro=1", "[DualBoot-Preflight] ro=0"), "direct-android"),
+                ("neg_unexpected_warm_fallback", direct_log + "Android warm-reboot fallback: forced\n", "direct-android"),
+                ("neg_current_xnu_panic", direct_log + "== PANIC: fatal current session ==\n", "direct-android"),
+            )
+            for gname, bad_txt, exp in serial_negs:
+                la_bad = analyze_v10_boot_log(bad_txt, expect_outcome=exp)
+                if not la_bad["ok"]:
+                    negative_guards[gname] = "CAUGHT"
+                    checks_passed += 1
+                else:
+                    negative_guards[gname] = "MISSED"
+                    checks_failed += 1
+                    errors.append(f"[neg:{gname}] failed to reject tampered serial fixture")
+
+        if fixture_name == "all":
+            hf_neg1 = verify_handoff_snapshot(arts["hf_bad_csum"])
+            hf_neg2 = verify_handoff_snapshot(arts["hf_overlap"])
+            vb_neg1 = verify_vendor_boot_a_xnup(arts["vba_no_loader"])
+            vb_neg2 = verify_vendor_boot_a_xnup(arts["vba_x86_loader"])
+            for gname, res_bad in (
+                ("neg_handoff_bad_csum", hf_neg1),
+                ("neg_handoff_fdt_overlap", hf_neg2),
+                ("neg_vba_missing_loader", vb_neg1),
+                ("neg_vba_x86_loader", vb_neg2),
+            ):
+                if not res_bad["ok"]:
+                    negative_guards[gname] = "CAUGHT"
+                    checks_passed += 1
+                else:
+                    negative_guards[gname] = "MISSED"
+                    checks_failed += 1
+                    errors.append(f"[neg:{gname}] failed to reject tampered binary artifact")
+
+    all_ok = (checks_failed == 0 and len(errors) == 0 and report["boot_b_intact"])
+    report["ok"] = all_ok
+    report["verdict"] = "PASS" if all_ok else "FAIL"
+    report["checks_passed"] = checks_passed
+    report["checks_failed"] = checks_failed
+    report["checks"] = {
+        "profiles": "pass" if all(p["ok"] for p in profiles.values()) else "fail",
+        "negative_guards": (
+            "skip" if not negative_guards else ("pass" if all(v == "CAUGHT" for v in negative_guards.values()) else "fail")
+        ),
+        "safety": "skip" if is_serial_only else ("pass" if report.get("safety_audit", {}).get("ok") else "fail"),
+    }
+    report["failures"] = list(errors)
+    return report
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -1668,6 +2063,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--serial", default=None, help="ADB serial (--live)")
     ap.add_argument("--no-reboot", action="store_true", help="Do not reboot after Slot-A flash (--live)")
     ap.add_argument("--wait-return-sec", type=int, default=180, help="Seconds to wait for Android _b return (--live)")
+    ap.add_argument(
+        "--offline-fixture",
+        choices=OFFLINE_FIXTURE_CHOICES,
+        default=None,
+        help="Run self-contained zero-device fixture matrix (all|direct-android|ios|panic-badge|serial-all)",
+    )
+    ap.add_argument("--json", action="store_true", help="Emit JSON verdict to stdout (fleet_dashboard CI compatible)")
     ap.add_argument("--json-out", type=Path, default=None, help="Write structured JSON verdict report to path")
     ap.add_argument(
         "--report-html",
@@ -1675,9 +2077,44 @@ def main(argv: Optional[List[str]] = None) -> int:
         default=None,
         help="Write zero-dependency pure-LF single-file offline HTML preflight summary report to path",
     )
+    ap.add_argument(
+        "--report-md",
+        type=Path,
+        default=None,
+        help="Write pure-LF GFM Markdown executive preflight summary report to path",
+    )
     args = ap.parse_args(argv)
 
     repo_root = args.repo_root.resolve()
+
+    if args.offline_fixture is not None:
+        if args.live:
+            raise SystemExit("Refusing --offline-fixture together with --live.")
+        report = run_offline_fixture_suite(args.offline_fixture, repo_root)
+        if args.json_out is not None:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        if args.report_html is not None:
+            args.report_html.parent.mkdir(parents=True, exist_ok=True)
+            args.report_html.write_bytes(render_preflight_html_report(report).encode("utf-8"))
+        if args.report_md is not None:
+            args.report_md.parent.mkdir(parents=True, exist_ok=True)
+            args.report_md.write_bytes(render_preflight_markdown_report(report).encode("utf-8"))
+        if args.json:
+            print(json.dumps(report, indent=2), flush=True)
+        elif not report["ok"]:
+            print(json.dumps(report, indent=2), file=sys.stderr)
+            print("VERIFY_V10_SLOT_A_OFFLINE_FAIL", file=sys.stderr)
+            return 1
+        else:
+            print(
+                f"[verify-v10] offline-fixture={args.offline_fixture} passed "
+                f"(schema={report['schema']}, passed={report['checks_passed']}, "
+                f"neg_caught={sum(1 for v in report['negative_guards'].values() if v == 'CAUGHT')}/{len(report['negative_guards'])})",
+                flush=True,
+            )
+            print("VERIFY_V10_SLOT_A_OFFLINE_PASS", flush=True)
+        return 0 if report["ok"] else 1
     report: Dict[str, Any] = {
         "schema": VERIFY_SCHEMA,
         "readonly": not args.live,
@@ -1782,6 +2219,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.report_html is not None:
             args.report_html.parent.mkdir(parents=True, exist_ok=True)
             args.report_html.write_bytes(render_preflight_html_report(report).encode("utf-8"))
+        if args.report_md is not None:
+            args.report_md.parent.mkdir(parents=True, exist_ok=True)
+            args.report_md.write_bytes(render_preflight_markdown_report(report).encode("utf-8"))
+        if args.json:
+            print(json.dumps(report, indent=2), flush=True)
+            return 0 if report["ok"] else 1
         if not report["ok"]:
             print(json.dumps(report, indent=2), file=sys.stderr)
             print("VERIFY_V10_SLOT_A_OFFLINE_FAIL", file=sys.stderr)
@@ -1808,6 +2251,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.report_html is not None:
             args.report_html.parent.mkdir(parents=True, exist_ok=True)
             args.report_html.write_bytes(render_preflight_html_report(report).encode("utf-8"))
+        if args.report_md is not None:
+            args.report_md.parent.mkdir(parents=True, exist_ok=True)
+            args.report_md.write_bytes(render_preflight_markdown_report(report).encode("utf-8"))
         print("Aborting --live: offline preflight checks failed!", file=sys.stderr)
         print(json.dumps(report, indent=2), file=sys.stderr)
         return 1
@@ -1821,6 +2267,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.report_html is not None:
         args.report_html.parent.mkdir(parents=True, exist_ok=True)
         args.report_html.write_bytes(render_preflight_html_report(report).encode("utf-8"))
+    if args.report_md is not None:
+        args.report_md.parent.mkdir(parents=True, exist_ok=True)
+        args.report_md.write_bytes(render_preflight_markdown_report(report).encode("utf-8"))
     return rc
 
 

@@ -1331,6 +1331,9 @@ STATIC VOID BuildPageModesM3 (VISOR_UI_CTX *Ctx, UINT32 *Buf, UINT32 Sel) {
     DrawTextBuf        (Ctx, Buf, &gVisorFontMono,
                         "PREFLIGHT (RO)  \xB7  0xA75FF800 HANDOFF + LUN4 GPT",
                         PfX + 64, PfY + 26, PfBd, 20, 235);
+    DrawTextBuf        (Ctx, Buf, &gVisorFontMono,
+                        "DETAILS >",
+                        PfX + PfW - 150, PfY + 26, PfSub, 19, 215);
 
     CHAR8 Fit1[96];
     AsciiStrnCpyS (Fit1, sizeof (Fit1), L1, sizeof (Fit1) - 1U);
@@ -2006,6 +2009,8 @@ VisorUiHitTest (
   if (X >= 72U && X <= 604U && Y >= 1640U && Y <= 1810U) return 5;
   /* Right Pill: Back to Menu (624..1124, 1668..1780) */
   if (X >= 612U && X <= 1144U && Y >= 1640U && Y <= 1810U) return 6;
+  /* Page 1 Live Preflight Card (92..1124, 1824..2016) -> tap-to-inspect detail modal */
+  if (X >= 72U && X <= 1144U && Y >= 1820U && Y <= 2024U) return VISOR_HIT_PREFLIGHT_CARD;
   return -1;
 }
 
@@ -2449,6 +2454,110 @@ VisorUiRenderLogModal (
     StrokeRoundRectBuf (Buf, W, H, Bx, By, Bw, Bh, 52, 2, P->Primary, 210);
     DrawTextCenteredBuf (Ctx, Buf, &gVisorFontSans, "Close  (ANY KEY / TAP)", Bx, Bw, By + 32, P->OnPrimaryCont, 34, 255);
   }
+
+  if (Animate && Ctx->FromBuf != NULL) {
+    CopyMem (Ctx->FromBuf, Ctx->BackBuf, FbBytes);
+    (VOID)PresentMorph120 (Ctx, Ctx->FromBuf, Buf, NULL, NULL);
+  } else {
+    PresentFullFrame (Ctx, Buf, TRUE);
+  }
+  CopyMem (Ctx->BackBuf, Buf, FbBytes);
+}
+
+VOID
+VisorUiRenderPreflightModal (
+  IN OUT VISOR_UI_CTX  *Ctx,
+  IN     BOOLEAN       DirectReady,
+  IN     CONST CHAR8   *HeaderMeta OPTIONAL,
+  IN     UINT32        LineCount,
+  IN     CONST CHAR8   *LinesFlat OPTIONAL,
+  IN     UINT32        LineStride,
+  IN     CONST UINT8   *LineTone OPTIONAL,
+  IN     BOOLEAN       Animate
+  )
+{
+  if (Ctx == NULL || Ctx->BackBuf == NULL || Ctx->TargetBuf == NULL) return;
+  UINT32 W = Ctx->Width, H = Ctx->Height;
+  UINTN  FbBytes = (UINTN)W * H * sizeof (UINT32);
+  CONST M3_PALETTE *P = DirectReady ? &mPalGreen : &mPalAmber;
+  UINT32 *Buf = Ctx->TargetBuf;
+
+  /* Zero extra page allocations: compose directly in existing TargetBuf */
+  FillM3Backdrop (Buf, W, H, P);
+
+  INT32 Mx = 56, My = 300, Mw = (INT32)W - 112, Mh = 1860, Mr = 48;
+  FillRoundRectBuf   (Buf, W, H, Mx, My, Mw, Mh, Mr, P->SurfCont, 250);
+  StrokeRoundRectBuf (Buf, W, H, Mx, My, Mw, Mh, Mr, 2, P->Primary, 175);
+
+  DrawTextCenteredBuf (Ctx, Buf, &gVisorFontMono,
+                       "ZERO-WRITE  \xB7  0xA75FF800 HANDOFF + LUN 4 GPT",
+                       Mx, Mw, My + 52, P->Primary, 21, 235);
+  DrawTextCenteredBuf (Ctx, Buf, &gVisorFontSans, "Preflight & GPT Detail (RO)",
+                       Mx, Mw, My + 96, P->OnSurface, 60, 255);
+  if (HeaderMeta != NULL && HeaderMeta[0] != 0) {
+    UINTN Hw = TextWidthPx (&gVisorFontMono, HeaderMeta, 20);
+    INT32 Pw = (INT32)Hw + 52;
+    if (Pw > Mw - 64) Pw = Mw - 64;
+    INT32 Px = Mx + (Mw - Pw) / 2;
+    FillRoundRectBuf   (Buf, W, H, Px, My + 188, Pw, 44, 22, P->SurfContHigh, 240);
+    StrokeRoundRectBuf (Buf, W, H, Px, My + 188, Pw, 44, 22, 1, P->OutlineVar, 200);
+    DrawTextCenteredBuf (Ctx, Buf, &gVisorFontMono, HeaderMeta, Px, Pw, My + 200, P->OnSurfaceVar, 20, 240);
+  }
+
+  INT32 Tx = Mx + 32, Ty = My + 266, Tw = Mw - 64, Th = 1364;
+  VCOL  TermBg = { 0x0C, 0x10, 0x15 };
+  FillRoundRectBuf   (Buf, W, H, Tx, Ty, Tw, Th, 32, TermBg, 255);
+  StrokeRoundRectBuf (Buf, W, H, Tx, Ty, Tw, Th, 32, 2, P->OutlineVar, 180);
+
+  if (LineCount > 0U && LinesFlat != NULL && LineStride > 0U) {
+    UINT32 Show = (LineCount > 10U) ? 10U : LineCount;
+    INT32  RowH = 126;
+    INT32  RowY = Ty + 52;
+    INT32  MaxTextW = Tw - 116;
+
+    for (UINT32 i = 0U; i < Show; i++) {
+      INT32  Ry = RowY + (INT32)i * RowH;
+      UINT8  Tone = (LineTone != NULL) ? LineTone[i] : 0U;
+
+      if (Tone == 3U) {
+        FillRoundRectBuf   (Buf, W, H, Tx + 18, Ry, Tw - 36, RowH - 16, 18, (VCOL){ 0x46, 0x13, 0x16 }, 225);
+        StrokeRoundRectBuf (Buf, W, H, Tx + 18, Ry, Tw - 36, RowH - 16, 18, 1, (VCOL){ 0xFF, 0x6B, 0x62 }, 185);
+      } else if (Tone == 2U) {
+        FillRoundRectBuf   (Buf, W, H, Tx + 18, Ry, Tw - 36, RowH - 16, 18, (VCOL){ 0x3C, 0x2B, 0x0A }, 220);
+        StrokeRoundRectBuf (Buf, W, H, Tx + 18, Ry, Tw - 36, RowH - 16, 18, 1, (VCOL){ 0xF5, 0xC4, 0x51 }, 180);
+      } else if (Tone == 1U) {
+        FillRoundRectBuf   (Buf, W, H, Tx + 18, Ry, Tw - 36, RowH - 16, 18, (VCOL){ 0x12, 0x26, 0x18 }, 220);
+        StrokeRoundRectBuf (Buf, W, H, Tx + 18, Ry, Tw - 36, RowH - 16, 18, 1, (VCOL){ 0x8A, 0xD8, 0x99 }, 160);
+      } else if ((i & 1U) == 1U) {
+        FillRoundRectBuf   (Buf, W, H, Tx + 18, Ry, Tw - 36, RowH - 16, 18, (VCOL){ 0x14, 0x1A, 0x22 }, 195);
+      }
+
+      CHAR8 NumBuf[8];
+      AsciiSPrint (NumBuf, sizeof (NumBuf), "%02u", i + 1U);
+      VCOL NumCol = (Tone == 3U) ? (VCOL){ 0xFF, 0x6B, 0x62 } :
+                    (Tone == 2U) ? (VCOL){ 0xF5, 0xC4, 0x51 } :
+                    (Tone == 1U) ? (VCOL){ 0x8A, 0xD8, 0x99 } : P->Outline;
+      DrawTextBuf (Ctx, Buf, &gVisorFontMono, NumBuf, Tx + 36, Ry + 40, NumCol, 20, 225);
+
+      CHAR8 Fit[84];
+      CONST CHAR8 *SrcLine = LinesFlat + (UINTN)i * LineStride;
+      AsciiStrnCpyS (Fit, sizeof (Fit), SrcLine, sizeof (Fit) - 1U);
+      UINTN Flen = AsciiStrLen (Fit);
+      while (Flen > 8U && (INT32)TextWidthPx (&gVisorFontMono, Fit, 21) > MaxTextW) {
+        Flen--; Fit[Flen] = 0;
+        if (Flen >= 3U) { Fit[Flen - 3U] = '.'; Fit[Flen - 2U] = '.'; Fit[Flen - 1U] = '.'; }
+      }
+      VCOL TxtCol = (Tone == 3U) ? (VCOL){ 0xFF, 0xDA, 0xD6 } :
+                    (Tone == 2U) ? (VCOL){ 0xFF, 0xE8, 0xB3 } :
+                    (Tone == 1U) ? (VCOL){ 0xD9, 0xFA, 0xDF } : (VCOL){ 0xE2, 0xE6, 0xEC };
+      DrawTextBuf (Ctx, Buf, &gVisorFontMono, Fit, Tx + 86, Ry + 39, TxtCol, 21, 248);
+    }
+  }
+
+  INT32 By = My + Mh - 170, Bh = 104, Bx = (INT32)W / 2 - 280, Bw = 560;
+  FillRoundRectBuf   (Buf, W, H, Bx, By, Bw, Bh, 52, P->PrimaryCont, 255);
+  StrokeRoundRectBuf (Buf, W, H, Bx, By, Bw, Bh, 52, 2, P->Primary, 210);
+  DrawTextCenteredBuf (Ctx, Buf, &gVisorFontSans, "Close  (ANY KEY / TAP)", Bx, Bw, By + 32, P->OnPrimaryCont, 34, 255);
 
   if (Animate && Ctx->FromBuf != NULL) {
     CopyMem (Ctx->FromBuf, Ctx->BackBuf, FbBytes);
