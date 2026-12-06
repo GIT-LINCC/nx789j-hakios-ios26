@@ -3968,6 +3968,237 @@ class TestEvalIQ(unittest.TestCase):
             bres = fd.verify_morning_bundle(bdir, require_pass=True)
             self.assertEqual(bres["verdict"], "PASS", bres)
 
+    def test_85_verify_cam_live_adaptive_diag_json_probe_wave8_vs_legacy(self) -> None:
+        import verify_cam_live as vcl
+
+        ping_legacy, stats, _, _, log, _ = vcl._make_fixture("post-capture")
+        ping_w8 = (
+            "CAM3AD_PING_OK status=0 libs=1 awb=1 aec=1 pdlib=1 sessions=2 f3a=420 fpd=412 "
+            "neon=1 workers=4 job_pool=1 m3_ready=1 m4_ready=1 resident_threads=0\n"
+        )
+        diag_w8 = json.dumps({
+            "schema": "nx789j.cam3ad.diag.v1",
+            "readonly": True,
+            "status": 0,
+            "arch": "arm64",
+            "neon_enabled": True,
+            "neon_kernels": 6,
+            "max_workers": 4,
+            "job_pool_supported": True,
+            "resident_threads": 0,
+            "svm_cache_bytes": 0,
+            "ocl_kernels": 32,
+            "m3_ready": True,
+            "m4_ready": True,
+            "jetsam_soft_mb": 384,
+            "jetsam_hard_mb": 512,
+        })
+
+        def _make_mock(ping_s: str, diag_s: str, forbid_diag: bool = False) -> str:
+            return (
+                "import argparse, sys\n"
+                "ap = argparse.ArgumentParser()\n"
+                "ap.add_argument('--port')\n"
+                "sub = ap.add_subparsers(dest='sub', required=True)\n"
+                "pr = sub.add_parser('run')\n"
+                "pr.add_argument('cmd', nargs=argparse.REMAINDER)\n"
+                "sub.add_parser('ps')\n"
+                "args = ap.parse_args()\n"
+                f"PING = {ping_s!r}\n"
+                f"STATS = {stats!r}\n"
+                f"DIAG = {diag_s!r}\n"
+                f"LOG = {log!r}\n"
+                f"FORBID_DIAG = {forbid_diag!r}\n"
+                "if args.sub == 'ps':\n"
+                "    print('312 /redwood/bin/cam3ad')\n"
+                "    print('418 /usr/libexec/cameracaptured')\n"
+                "    sys.exit(0)\n"
+                "c = args.cmd[2]\n"
+                "if '--ping' in c:\n"
+                "    sys.stdout.write(PING)\n"
+                "elif '--diag-json' in c:\n"
+                "    assert not FORBID_DIAG, 'Must not invoke --diag-json on legacy cam3ad!'\n"
+                "    sys.stdout.write(DIAG)\n"
+                "elif 'hw.nx789j_cam_stats' in c:\n"
+                "    sys.stdout.write(STATS)\n"
+                "elif 'tail -n' in c:\n"
+                "    sys.stdout.write(LOG)\n"
+                "print('[exit=0]')\n"
+            )
+
+        with tempfile.TemporaryDirectory(prefix="test_vcl_adapt_") as td:
+            tdp = pathlib.Path(td)
+            m_leg = tdp / "mock_legacy.py"
+            m_w8 = tdp / "mock_w8.py"
+            m_empty = tdp / "mock_empty.py"
+            m_leg.write_text(_make_mock(ping_legacy, "", forbid_diag=True), encoding="utf-8")
+            m_w8.write_text(_make_mock(ping_w8, diag_w8 + "\n", forbid_diag=False), encoding="utf-8")
+            m_empty.write_text(_make_mock(ping_w8, "", forbid_diag=False), encoding="utf-8")
+
+            # 1) Legacy binary without --probe-diag-json: gently skipped without invoking --diag-json
+            r1 = subprocess.run(
+                [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--com7", "COM7", "--hot-py", str(m_leg)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+            j1 = json.loads(r1.stdout)
+            self.assertEqual(j1["verdict"], "PASS")
+            self.assertEqual(j1["diag_probe_status"], "unsupported_skipped")
+            self.assertIsNone(j1["parsed"]["diag_json"])
+
+            # 2) Wave 8+ binary without any extra flag: auto-probes and validates full diag_json v1
+            r2 = subprocess.run(
+                [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--com7", "COM7", "--hot-py", str(m_w8)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+            j2 = json.loads(r2.stdout)
+            self.assertEqual(j2["verdict"], "PASS")
+            self.assertEqual(j2["diag_probe_status"], "ok")
+            self.assertEqual(j2["parsed"]["diag_json"]["ocl_kernels"], 32)
+            self.assertEqual(j2["parsed"]["diag_json"]["svm_cache_bytes"], 0)
+
+            # 3) Explicit --no-probe-diag-json disables probe even on Wave 8+
+            r3 = subprocess.run(
+                [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--com7", "COM7", "--hot-py", str(m_w8), "--no-probe-diag-json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r3.returncode, 0, r3.stdout + r3.stderr)
+            j3 = json.loads(r3.stdout)
+            self.assertEqual(j3["diag_probe_status"], "disabled")
+            self.assertIsNone(j3["parsed"]["diag_json"])
+
+            # 4) Explicit --probe-diag-json (strict) fails if diag output is empty
+            r4 = subprocess.run(
+                [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--com7", "COM7", "--hot-py", str(m_empty), "--probe-diag-json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r4.returncode, 1, r4.stdout + r4.stderr)
+            j4 = json.loads(r4.stdout)
+            self.assertEqual(j4["verdict"], "FAIL")
+            self.assertEqual(j4["diag_probe_status"], "required_missing")
+
+    def test_86_verify_cam_live_report_html_md_extended_diag_cards_and_xss(self) -> None:
+        import verify_cam_live as vcl
+
+        _, stats, ps, crashes, log, prof = vcl._make_fixture("post-capture")
+        ping_ext = (
+            "CAM3AD_PING_OK status=0 libs=1 awb=1 aec=1 pdlib=1 sessions=1 f3a=420 fpd=412 "
+            "neon=1 workers=4 job_pool=1 m3_ready=1 m4_ready=1 resident_threads=0\n"
+        )
+        diag_xss = json.dumps({
+            "schema": "nx789j.cam3ad.diag.v1",
+            "readonly": True,
+            "status": 0,
+            "arch": "arm64<script>dx()</script>",
+            "neon_enabled": True,
+            "neon_kernels": 6,
+            "max_workers": 4,
+            "job_pool_supported": True,
+            "resident_threads": 0,
+            "svm_cache_bytes": 0,
+            "ocl_kernels": 32,
+            "m3_ready": True,
+            "m4_ready": True,
+            "jetsam_soft_mb": 384,
+            "jetsam_hard_mb": 512,
+        })
+        res = vcl.verify_camera_live(ping_ext, stats, ps, crashes, log, expect_profile=prof, diag_json_text=diag_xss)
+        res["diag_probe_status"] = "ok"
+        md = vcl.render_report_markdown(res)
+        ht = vcl.render_report_html(res)
+        for tok in ("cam3ad Extended", "nx789j.cam3ad.diag.v1", "job_pool=True", "svm_cache=0", "ocl_k=32", "jetsam=384/512MB", "workers=4"):
+            self.assertIn(tok, md, f"Missing {tok} in MD")
+            self.assertIn(tok, ht, f"Missing {tok} in HTML")
+        self.assertNotIn("<script>dx()</script>", ht)
+        self.assertIn("&lt;script&gt;dx()&lt;/script&gt;", ht)
+        self.assertNotIn("\r", ht)
+        self.assertNotIn("http://", ht)
+        self.assertNotIn("https://", ht)
+
+    def test_87_fleet_trend_camera_batch_and_live_com7_evolution_csv_html_md(self) -> None:
+        import fleet_dashboard as fd
+
+        green_in, _, _ = fd._make_offline_fleet_fixtures()
+        f24 = fd.build_fleet_summary(green_in)
+        f24["wave_name"] = "v58-wave24"
+
+        f26 = fd.build_fleet_summary(green_in)
+        f26["wave_name"] = "v58-wave26"
+        f26["camera_batch_diff"] = {"schema": fd.CAM_BATCH_DIFF_SCHEMA, "verdict": "PASS", "overall_pass": True, "modalities": []}
+        f26["live_com7_summary"] = {
+            "jobs_total": 12, "jobs_pass": 12, "jobs_warn": 0, "jobs_fail": 0,
+            "jobs_retried": 1, "total_attempts": 14, "total_retries": 2, "timeouts": 0,
+            "total_elapsed_ms": 5200, "max_elapsed_ms": 1100, "slowest_job": "cam",
+        }
+
+        f27 = fd.build_fleet_summary(green_in)
+        f27["wave_name"] = "v58-wave27"
+        f27["camera_batch_diff"] = {"schema": fd.CAM_BATCH_DIFF_SCHEMA, "verdict": "PASS", "overall_pass": True, "modalities": []}
+        f27["live_com7_runs"] = [
+            {"tag": f"job{i}", "schema": "nx789j.cam.verify.v1", "verdict": "PASS", "rc": 0, "attempts": 1, "retried": False, "elapsed_ms": 220}
+            for i in range(14)
+        ]
+
+        led = fd.build_fleet_trend_ledger([("v58-wave24", f24), ("v58-wave26", f26), ("v58-wave27", f27)])
+        self.assertTrue(led["overall_pass"])
+        self.assertEqual(led["latest_camera_batch_verdict"], "PASS")
+        self.assertEqual(led["latest_live_com7_pass"], 14)
+        self.assertEqual(led["latest_live_com7_total"], 14)
+        self.assertEqual(led["latest_live_com7_wall_ms"], 3080)
+        self.assertEqual(led["latest_live_com7_retries"], 0)
+        self.assertIsNone(led["rows"][0]["camera_batch_verdict"])
+        self.assertIsNone(led["rows"][0]["live_com7_wall_ms"])
+
+        csv_txt = fd.format_fleet_trend_csv(led)
+        hdr = csv_txt.splitlines()[0]
+        for col in ("camera_batch_verdict", "live_com7_pass", "live_com7_total", "live_com7_wall_ms", "live_com7_retries"):
+            self.assertIn(col, hdr)
+        md = fd.render_fleet_trend_markdown(led)
+        ht = fd.render_fleet_trend_html(led)
+        self.assertIn("14/14 · 3080ms (r=0)", md)
+        self.assertIn("14/14 · 3080ms (r=0)", ht)
+        self.assertIn("12/12 · 5200ms (r=2)", ht)
+        self.assertNotIn("\r", ht)
+        self.assertNotIn("http://", ht)
+        self.assertNotIn("https://", ht)
+
+    def test_88_fleet_trend_camera_batch_regression_fails_gate_and_xss(self) -> None:
+        import fleet_dashboard as fd
+
+        green_in, _, _ = fd._make_offline_fleet_fixtures()
+        f1 = fd.build_fleet_summary(green_in)
+        f1["wave_name"] = "v58-wave26"
+        f2 = fd.build_fleet_summary(green_in)
+        f2["wave_name"] = "v58-wave27<script>tr()</script>"
+        f2["camera_batch_diff"] = {"schema": fd.CAM_BATCH_DIFF_SCHEMA, "verdict": "REGRESSED", "overall_pass": False, "modalities": []}
+
+        with tempfile.TemporaryDirectory(prefix="test_trend_cb_bad_") as td:
+            tdp = pathlib.Path(td)
+            p1, p2 = tdp / "w26.json", tdp / "w27.json"
+            h_out, j_out = tdp / "tr.html", tdp / "tr.json"
+            p1.write_text(json.dumps(f1), encoding="utf-8")
+            p2.write_text(json.dumps(f2), encoding="utf-8")
+            r = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "fleet_dashboard.py"),
+                    "--fleet-trend", f"v58-wave26={p1}", f"v58-wave27<script>tr()</script>={p2}",
+                    "--html-out", str(h_out), "--json-out", str(j_out), "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            lj = json.loads(j_out.read_text(encoding="utf-8"))
+            self.assertFalse(lj["overall_pass"])
+            self.assertEqual(lj["verdict"], "REGRESSED")
+            self.assertEqual(lj["rows"][-1]["trend_status"], "REGRESSED")
+            ht = h_out.read_text(encoding="utf-8")
+            self.assertNotIn("<script>tr()</script>", ht)
+            self.assertIn("&lt;script&gt;tr()&lt;/script&gt;", ht)
+            self.assertNotIn("\r", ht)
+            self.assertNotIn("http://", ht)
+            self.assertNotIn("https://", ht)
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestEvalIQ)

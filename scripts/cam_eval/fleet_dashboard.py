@@ -33,6 +33,7 @@ import hashlib
 import html
 import io
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -1017,6 +1018,18 @@ def _parse_json_from_stdout(stdout: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+def _read_verifier_help(script: pathlib.Path, timeout_s: int = 10) -> str:
+    """Invoke `script --help` with wide COLUMNS=200 and rejoin any argparse-wrapped hyphenated tokens."""
+    env = dict(os.environ)
+    env["COLUMNS"] = "200"
+    hproc = subprocess.run(
+        [sys.executable, str(script), "--help"],
+        capture_output=True, text=True, timeout=timeout_s, env=env,
+    )
+    raw = (hproc.stdout or "") + "\n" + (hproc.stderr or "")
+    return re.sub(r"-\s*\r?\n\s*", "-", raw)
+
+
 def discover_offline_ci_jobs(
     repo_root: pathlib.Path,
     include_diffs: bool = False,
@@ -1040,8 +1053,7 @@ def discover_offline_ci_jobs(
     for script in candidates:
         rel = script.relative_to(repo_root).as_posix()
         try:
-            hproc = subprocess.run([sys.executable, str(script), "--help"], capture_output=True, text=True, timeout=10)
-            htxt = (hproc.stdout or "") + "\n" + (hproc.stderr or "")
+            htxt = _read_verifier_help(script, timeout_s=10)
         except Exception:
             continue
 
@@ -1302,8 +1314,7 @@ def discover_live_com7_jobs(
     for script in scripts:
         rel = script.relative_to(repo_root).as_posix()
         try:
-            hproc = subprocess.run([sys.executable, str(script), "--help"], capture_output=True, text=True, timeout=10)
-            htxt = (hproc.stdout or "") + "\n" + (hproc.stderr or "")
+            htxt = _read_verifier_help(script, timeout_s=10)
         except Exception:
             continue
         if "--com7" not in htxt:
@@ -1593,8 +1604,7 @@ def discover_serial_log_jobs(repo_root: pathlib.Path, serial_log: pathlib.Path) 
     for script in candidates:
         rel = script.relative_to(repo_root).as_posix()
         try:
-            hproc = subprocess.run([sys.executable, str(script), "--help"], capture_output=True, text=True, timeout=10)
-            htxt = (hproc.stdout or "") + "\n" + (hproc.stderr or "")
+            htxt = _read_verifier_help(script, timeout_s=10)
         except Exception:
             continue
         if "--serial-log" not in htxt:
@@ -1897,7 +1907,9 @@ FLEET_TREND_CSV_FIELDS = [
     "diffs_pass", "diffs_total", "diffs_regressed",
     "safety_invariants_ok", "safety_breach_count",
     "p0_critical", "p1_high", "p2_medium",
-    "camera_parity_10", "camera_parity_delta_prev", "trend_status",
+    "camera_parity_10", "camera_parity_delta_prev",
+    "camera_batch_verdict", "live_com7_pass", "live_com7_total", "live_com7_wall_ms", "live_com7_retries",
+    "trend_status",
 ]
 
 
@@ -2016,10 +2028,20 @@ def build_fleet_trend_ledger(
 
         a_delta = (a_pass - int(prev_row["assertions_passed"])) if prev_row is not None else 0
 
+        cb_obj = fleet.get("camera_batch_diff") if isinstance(fleet.get("camera_batch_diff"), dict) else None
+        cb_ver = str(cb_obj.get("verdict") or "").upper() if (cb_obj and cb_obj.get("verdict")) else None
+        lv_sum = fleet.get("live_com7_summary") if isinstance(fleet.get("live_com7_summary"), dict) else None
+        if lv_sum is None and isinstance(fleet.get("live_com7_runs"), list) and fleet["live_com7_runs"]:
+            lv_sum = summarize_live_com7_runs(fleet["live_com7_runs"])
+        lv_pass = int(lv_sum["jobs_pass"]) if lv_sum is not None else None
+        lv_tot = int(lv_sum["jobs_total"]) if lv_sum is not None else None
+        lv_wall = int(lv_sum["total_elapsed_ms"]) if lv_sum is not None else None
+        lv_ret = int(lv_sum["total_retries"]) if lv_sum is not None else None
+
         if prev_row is None:
             if breach_cnt > 0 or not saf_ok:
                 t_status = "BREACH"
-            elif verdict == "FAIL":
+            elif verdict == "FAIL" or cb_ver in ("FAIL", "REGRESSED"):
                 t_status = "FAIL"
             else:
                 t_status = "BASELINE"
@@ -2030,6 +2052,7 @@ def build_fleet_trend_ledger(
                 st_rank.get(verdict, 0) < st_rank.get(str(prev_row["verdict"]), 0)
                 or sub_fail > int(prev_row["subsystems_fail"])
                 or a_pass < int(prev_row["assertions_passed"])
+                or cb_ver in ("FAIL", "REGRESSED")
                 or (par_delta is not None and par_delta < -abs(max_parity_drop))
             ):
                 t_status = "REGRESSED"
@@ -2066,6 +2089,11 @@ def build_fleet_trend_ledger(
             "p2_medium": p2,
             "camera_parity_10": round(cam_par, 2) if cam_par is not None else None,
             "camera_parity_delta_prev": par_delta,
+            "camera_batch_verdict": cb_ver,
+            "live_com7_pass": lv_pass,
+            "live_com7_total": lv_tot,
+            "live_com7_wall_ms": lv_wall,
+            "live_com7_retries": lv_ret,
             "trend_status": t_status,
         }
         rows.append(row)
@@ -2122,6 +2150,11 @@ def build_fleet_trend_ledger(
         "latest_diffs_pass": latest["diffs_pass"] if latest else 0,
         "latest_diffs_total": latest["diffs_total"] if latest else 0,
         "latest_diffs_regressed": latest["diffs_regressed"] if latest else 0,
+        "latest_camera_batch_verdict": latest["camera_batch_verdict"] if latest else None,
+        "latest_live_com7_pass": latest["live_com7_pass"] if latest else None,
+        "latest_live_com7_total": latest["live_com7_total"] if latest else None,
+        "latest_live_com7_wall_ms": latest["live_com7_wall_ms"] if latest else None,
+        "latest_live_com7_retries": latest["live_com7_retries"] if latest else None,
         "latest_safety_invariants_ok": latest["safety_invariants_ok"] if latest else False,
         "total_safety_breaches_ever": total_breaches_ever,
         "best_camera_parity_10": round(best_par, 2) if best_par is not None else None,
@@ -2163,8 +2196,8 @@ def render_fleet_trend_markdown(
             f"Safety Breaches (all waves): `{ledger['total_safety_breaches_ever']}` | Best Camera ObjParity: {par_s}"
         ),
         "",
-        "| Wave | Verdict | Subsystems (Pass/Tot) | Assertions (Pass/Fail, d) | Safety | P0/P1 | Camera ObjParity/10 | Trend |",
-        "| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        "| Wave | Verdict | Subsystems (Pass/Tot) | Assertions (Pass/Fail, d) | Safety | P0/P1 | Camera ObjParity/10 | CamBatch | Live COM7 | Trend |",
+        "| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
     for r in ledger.get("rows", []):
         saf = "OK" if r["safety_invariants_ok"] else f"BREACH({r['safety_breach_count']})"
@@ -2173,13 +2206,19 @@ def render_fleet_trend_markdown(
             if r["camera_parity_10"] is not None and r["camera_parity_delta_prev"] is not None
             else (f"{r['camera_parity_10']:.2f}" if r["camera_parity_10"] is not None else "-")
         )
+        cb_s = str(r.get("camera_batch_verdict") or "-")
+        lv_s = (
+            f"{r['live_com7_pass']}/{r['live_com7_total']} · {r['live_com7_wall_ms']}ms (r={r['live_com7_retries']})"
+            if r.get("live_com7_total") is not None
+            else "-"
+        )
         lines.append(
             f"| `{r['wave']}` | **{r['verdict']}** | {r['subsystems_pass']}/{r['subsystems_total']} "
             f"| {r['assertions_passed']}/{r['assertions_failed']} ({r['assertions_delta_prev']:+d}) "
-            f"| {saf} | {r['p0_critical']}/{r['p1_high']} | {cp} | **{r['trend_status']}** |"
+            f"| {saf} | {r['p0_critical']}/{r['p1_high']} | {cp} | {cb_s} | {lv_s} | **{r['trend_status']}** |"
         )
     if not ledger.get("rows"):
-        lines.append("| (none) | - | 0/0 | 0/0 | - | 0/0 | - | - |")
+        lines.append("| (none) | - | 0/0 | 0/0 | - | 0/0 | - | - | - | - |")
     return "\n".join(lines) + "\n"
 
 
@@ -2323,6 +2362,17 @@ def render_fleet_trend_html(
             if r["camera_parity_10"] is not None and r["camera_parity_delta_prev"] is not None
             else (f"{r['camera_parity_10']:.2f}" if r["camera_parity_10"] is not None else "N/A")
         )
+        cb_v = r.get("camera_batch_verdict")
+        if cb_v:
+            cb_cls = "pill-ok" if str(cb_v).upper() == "PASS" else "pill-fail"
+            cb_cell = f"<span class='pill {cb_cls}'>{esc(cb_v)}</span>"
+        else:
+            cb_cell = "-"
+        lv_cell = (
+            esc(f"{r['live_com7_pass']}/{r['live_com7_total']} · {r['live_com7_wall_ms']}ms (r={r['live_com7_retries']})")
+            if r.get("live_com7_total") is not None
+            else "-"
+        )
         tr_rows.append(
             f"<tr><td><code>{esc(r['wave'])}</code></td>"
             f"<td><span class='pill {vcls}'>{esc(r['verdict'])}</span></td>"
@@ -2331,10 +2381,12 @@ def render_fleet_trend_html(
             f"<td>{saf}</td>"
             f"<td>{r['p0_critical']} / {r['p1_high']}</td>"
             f"<td>{esc(cp_s)}</td>"
+            f"<td>{cb_cell}</td>"
+            f"<td>{lv_cell}</td>"
             f"<td><span class='pill {pcls}'>{esc(ts)}</span></td></tr>"
         )
     if not tr_rows:
-        tr_rows.append("<tr><td colspan='8' class='empty-note'>No fleet snapshots loaded.</td></tr>")
+        tr_rows.append("<tr><td colspan='10' class='empty-note'>No fleet snapshots loaded.</td></tr>")
 
     cov_rows = []
     for c in cov:
@@ -2386,7 +2438,7 @@ def render_fleet_trend_html(
         f"<section class=\"card\"><h2>Assertions &amp; Passing Subsystems Timeline</h2>{svg_main}</section>\n"
         + cam_card
         + "<section class=\"card\"><h2>Wave-by-Wave Fleet Ledger</h2><div class=\"tbl-wrap\"><table>"
-        + "<thead><tr><th>Wave</th><th>Verdict</th><th>Subsystems</th><th>Assertions (P/F, d)</th><th>Safety</th><th>P0/P1</th><th>Camera ObjParity</th><th>Trend</th></tr></thead>"
+        + "<thead><tr><th>Wave</th><th>Verdict</th><th>Subsystems</th><th>Assertions (P/F, d)</th><th>Safety</th><th>P0/P1</th><th>Camera ObjParity</th><th>CamBatch</th><th>Live COM7</th><th>Trend</th></tr></thead>"
         + "<tbody>" + "\n".join(tr_rows) + "</tbody></table></div></section>\n"
         + "<section class=\"card\"><h2>Per-Subsystem Coverage Evolution</h2><div class=\"tbl-wrap\"><table>"
         + "<thead><tr><th>Subsystem</th><th>Wave Span</th><th>Assertions (First &rarr; Latest)</th><th>Latest Status</th></tr></thead>"

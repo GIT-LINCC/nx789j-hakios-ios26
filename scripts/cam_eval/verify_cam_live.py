@@ -366,6 +366,8 @@ def parse_cam3ad_diag_json(text: str) -> Dict[str, Any]:
     first = raw.find("{")
     last = raw.rfind("}")
     if first < 0 or last <= first:
+        if first >= 0:
+            out["present"] = True
         return out
     try:
         obj = json.loads(raw[first : last + 1])
@@ -1825,6 +1827,41 @@ def render_report_markdown(res: Dict[str, Any], title: str = "NX789J Camera Live
             f"- **Cross-Wave Diff**: `verdict={dl.get('verdict')}`, `checks_passed={dl.get('checks_passed')}`, "
             f"`improvements={imps if imps else 'none'}`"
         )
+    if res.get("diag_probe_status"):
+        lines.append(f"- **cam3ad `--diag-json` Probe**: `{res.get('diag_probe_status')}`")
+
+    parsed_blk = res.get("parsed") if isinstance(res.get("parsed"), dict) else {}
+    pg_blk = parsed_blk.get("ping") if isinstance(parsed_blk.get("ping"), dict) else None
+    dg_blk = parsed_blk.get("diag_json") if isinstance(parsed_blk.get("diag_json"), dict) else None
+    if (pg_blk and pg_blk.get("present")) or (dg_blk and dg_blk.get("present")):
+        lines.extend(["", "## cam3ad Extended & `--diag-json` Telemetry", "| Source | Key Telemetry |", "| --- | --- |"])
+        if pg_blk and pg_blk.get("present"):
+            pg_parts = [
+                f"status={pg_blk.get('status')}",
+                f"libs={pg_blk.get('libs')}",
+                f"3a={pg_blk.get('awb')}/{pg_blk.get('aec')}/{pg_blk.get('pdlib')}",
+                f"sessions={pg_blk.get('sessions')}",
+                f"f3a={pg_blk.get('f3a')}",
+                f"fpd={pg_blk.get('fpd')}",
+            ]
+            for ek in ("neon", "workers", "job_pool", "m3_ready", "m4_ready", "resident_threads"):
+                if pg_blk.get(ek) is not None:
+                    pg_parts.append(f"{ek}={pg_blk.get(ek)}")
+            lines.append(f"| `cam3ad --ping` | `{' '.join(pg_parts)}` |")
+        if dg_blk and dg_blk.get("present"):
+            dg_parts = [
+                f"schema={dg_blk.get('schema') or 'legacy'}",
+                f"arch={dg_blk.get('arch') or '-'}",
+                f"neon={dg_blk.get('neon_enabled')}(k={dg_blk.get('neon_kernels')})",
+                f"job_pool={dg_blk.get('job_pool_supported')}",
+                f"svm_cache={dg_blk.get('svm_cache_bytes')}",
+                f"ocl_k={dg_blk.get('ocl_kernels')}",
+                f"jetsam={dg_blk.get('jetsam_soft_mb')}/{dg_blk.get('jetsam_hard_mb')}MB",
+                f"m3={dg_blk.get('m3_ready')}",
+                f"m4={dg_blk.get('m4_ready')}",
+                f"resident_threads={dg_blk.get('resident_threads')}",
+            ]
+            lines.append(f"| `cam3ad --diag-json` | `{' '.join(dg_parts)}` |")
 
     if isinstance(res.get("checks"), list) and res["checks"]:
         lines.extend(["", "## Contract Invariants", "| Check | Result | Detail |", "| --- | :---: | --- |"])
@@ -1866,6 +1903,46 @@ def render_report_html(res: Dict[str, Any], title: str = "NX789J Camera Live Hea
         viz_html = '<section class="card"><h2>Contract Verification Summary</h2>' + _render_check_bar_svg(cp, cf) + "</section>"
 
     sections: List[str] = []
+    parsed_blk = res.get("parsed") if isinstance(res.get("parsed"), dict) else {}
+    pg_blk = parsed_blk.get("ping") if isinstance(parsed_blk.get("ping"), dict) else None
+    dg_blk = parsed_blk.get("diag_json") if isinstance(parsed_blk.get("diag_json"), dict) else None
+    if (pg_blk and pg_blk.get("present")) or (dg_blk and dg_blk.get("present")):
+        t_rows: List[str] = []
+        if pg_blk and pg_blk.get("present"):
+            pg_kv = [
+                f"status={pg_blk.get('status')}",
+                f"libs={pg_blk.get('libs')}",
+                f"awb/aec/pd={pg_blk.get('awb')}/{pg_blk.get('aec')}/{pg_blk.get('pdlib')}",
+                f"sessions={pg_blk.get('sessions')}",
+                f"f3a={pg_blk.get('f3a')}",
+                f"fpd={pg_blk.get('fpd')}",
+            ]
+            for ek in ("neon", "workers", "job_pool", "m3_ready", "m4_ready", "resident_threads"):
+                if pg_blk.get(ek) is not None:
+                    pg_kv.append(f"{ek}={pg_blk.get(ek)}")
+            t_rows.append(f"<tr><td><code>cam3ad --ping</code></td><td><code>{esc(' '.join(pg_kv))}</code></td></tr>")
+        if dg_blk and dg_blk.get("present"):
+            dg_kv = [
+                f"schema={dg_blk.get('schema') or 'legacy'}",
+                f"arch={dg_blk.get('arch') or '-'}",
+                f"neon={dg_blk.get('neon_enabled')}(k={dg_blk.get('neon_kernels')})",
+                f"job_pool={dg_blk.get('job_pool_supported')}",
+                f"svm_cache={dg_blk.get('svm_cache_bytes')}",
+                f"ocl_k={dg_blk.get('ocl_kernels')}",
+                f"jetsam={dg_blk.get('jetsam_soft_mb')}/{dg_blk.get('jetsam_hard_mb')}MB",
+                f"m3={dg_blk.get('m3_ready')}",
+                f"m4={dg_blk.get('m4_ready')}",
+                f"resident_threads={dg_blk.get('resident_threads')}",
+            ]
+            t_rows.append(f"<tr><td><code>cam3ad --diag-json</code></td><td><code>{esc(' '.join(dg_kv))}</code></td></tr>")
+        if res.get("diag_probe_status"):
+            t_rows.append(f"<tr><td><code>diag_probe_status</code></td><td><code>{esc(res.get('diag_probe_status'))}</code></td></tr>")
+        sections.append(
+            "<section class='card'><h2>cam3ad Extended &amp; --diag-json Telemetry</h2><div class='tbl-wrap'><table>"
+            "<thead><tr><th>Telemetry Source</th><th>Parsed Fields</th></tr></thead>"
+            "<tbody>" + "\n".join(t_rows) + "</tbody></table></div></section>"
+        )
+
     if isinstance(res.get("checks"), list) and res["checks"]:
         rows = []
         for c in res["checks"]:
@@ -2010,12 +2087,50 @@ def _run_readonly_com7_ps(hot_py: pathlib.Path, port: str, timeout_s: int) -> st
     return native if native.strip() else out
 
 
+def _resolve_adaptive_diag_json(
+    hot_py: pathlib.Path,
+    port: str,
+    timeout_s: int,
+    ping_parsed: Dict[str, Any],
+    probe_diag_json: Optional[bool],
+) -> Tuple[str, str]:
+    """Safely probe `cam3ad --diag-json` without invoking unsupported legacy binaries.
+
+    - `probe_diag_json is False`: disabled explicitly -> `("", "disabled")`.
+    - `probe_diag_json is True`: strict forced probe (fails if invalid/missing).
+    - `probe_diag_json is None` (default): gentle adaptive probe — only runs `cam3ad --diag-json`
+      when `--ping` advertises Wave 8+ extended keys (`job_pool` / `m3_ready`), preventing any
+      risk of launching an older `cam3ad` binary that does not recognize `--diag-json`.
+    """
+    if probe_diag_json is False:
+        return "", "disabled"
+    strict = (probe_diag_json is True)
+    supports_diag_flag = (
+        ping_parsed.get("job_pool") is not None
+        or ping_parsed.get("m3_ready") is not None
+        or ping_parsed.get("resident_threads") is not None
+    )
+    if not strict and not supports_diag_flag:
+        return "", "unsupported_skipped"
+
+    raw_diag = _run_readonly_com7_cmd(hot_py, port, READONLY_DIAG_JSON_CMD, timeout_s)
+    parsed_d = parse_cam3ad_diag_json(raw_diag)
+    if parsed_d["valid_json"]:
+        return raw_diag, "ok"
+    if not strict:
+        # If output contained '{' it was malformed JSON (surface it); otherwise legacy/empty -> gently skip
+        if "{" in raw_diag:
+            return raw_diag, "malformed_json"
+        return "", "unsupported_skipped"
+    return (raw_diag if raw_diag.strip() else "{invalid_empty_diag_json}"), "required_missing"
+
+
 def run_com7_live(
     port: str,
     hot_py_arg: Optional[str],
     expect_profile: str,
     timeout_s: int,
-    probe_diag_json: bool = False,
+    probe_diag_json: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Read-only live capture over COM7 for Coordinator's post-flash harness."""
     hot_py = _find_hot_py(hot_py_arg)
@@ -2024,8 +2139,15 @@ def run_com7_live(
     ps_out = _run_readonly_com7_ps(hot_py, port, timeout_s)
     crash_out = _run_readonly_com7_cmd(hot_py, port, READONLY_CRASH_CMD, timeout_s)
     log_out = _run_readonly_com7_cmd(hot_py, port, READONLY_LOG_CMD, timeout_s)
-    diag_out = _run_readonly_com7_cmd(hot_py, port, READONLY_DIAG_JSON_CMD, timeout_s) if probe_diag_json else ""
-    return verify_camera_live(
+    ping_parsed = parse_cam3ad_ping(ping_out)
+    diag_out, diag_probe_status = _resolve_adaptive_diag_json(
+        hot_py=hot_py,
+        port=port,
+        timeout_s=timeout_s,
+        ping_parsed=ping_parsed,
+        probe_diag_json=probe_diag_json,
+    )
+    res = verify_camera_live(
         ping_text=ping_out,
         stats_text=stats_out,
         ps_text=ps_out,
@@ -2035,6 +2157,8 @@ def run_com7_live(
         require_ps=True,
         diag_json_text=diag_out,
     )
+    res["diag_probe_status"] = diag_probe_status
+    return res
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -2051,7 +2175,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--crash-file", type=pathlib.Path, help="Captured CrashReporter listing file")
     ap.add_argument("--log-file", type=pathlib.Path, help="Captured camera daemon/kernel log file")
     ap.add_argument("--diag-json-file", type=pathlib.Path, help="Optional captured `cam3ad --diag-json` file (NEON/M3/M4 readiness)")
-    ap.add_argument("--probe-diag-json", action="store_true", help="Also run read-only `cam3ad --diag-json` in --com7 mode")
+    ap.add_argument("--probe-diag-json", action="store_true", help="Strictly require read-only `cam3ad --diag-json` in --com7 mode (default: gentle auto-probe when Wave 8+ ping keys present)")
+    ap.add_argument("--no-probe-diag-json", action="store_true", help="Disable automatic `cam3ad --diag-json` probe in --com7 mode")
     ap.add_argument("--com7", help="Run strictly read-only live check via hot.py on COM port (e.g. COM7)")
     ap.add_argument("--com7-series", type=int, default=0, help="Collect N>=2 sequential read-only COM7 snapshots to catch black-screen stalls & leaks")
     ap.add_argument("--interval-ms", type=int, default=500, help="Delay in ms between --com7-series snapshots (default: 500)")
@@ -2084,7 +2209,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     elif args.com7 and args.com7_series > 0:
         res = run_com7_series(args.com7, args.hot_py, args.com7_series, args.interval_ms, args.series_mode, args.timeout)
     elif args.com7:
-        res = run_com7_live(args.com7, args.hot_py, args.expect_profile, args.timeout, probe_diag_json=args.probe_diag_json)
+        probe_mode: Optional[bool] = False if args.no_probe_diag_json else (True if args.probe_diag_json else None)
+        res = run_com7_live(args.com7, args.hot_py, args.expect_profile, args.timeout, probe_diag_json=probe_mode)
     elif args.stdin or args.bundle_file:
         raw = sys.stdin.read() if args.stdin else args.bundle_file.read_text(encoding="utf-8", errors="replace")
         sec = split_combined_bundle(raw)
