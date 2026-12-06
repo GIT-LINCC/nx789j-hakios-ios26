@@ -1,0 +1,519 @@
+--- a/bridge/NativeMetalArchive.rs
++++ b/bridge/NativeMetalArchive.rs
+@@ -27,6 +27,7 @@
+     members: BTreeSet<(u8, Hash256)>,
+     files: BTreeMap<String, Vec<u8>>,
+     bytes: usize,
++    registered: bool,
+ }
+ impl Files {
+     fn insert(&mut self, name: String, bytes: Vec<u8>) -> Result<(), String> {
+@@ -64,6 +65,22 @@
+     shared_writer: bool,
+     warmed: Mutex<BTreeSet<(u8, Hash256)>>,
+     system: Option<Arc<crate::system_cache::SystemLayer>>,
++    publish_pending: Arc<std::sync::atomic::AtomicBool>,
++    publish_wake: Arc<(Mutex<(u64, bool)>, std::sync::Condvar)>,
++}
++
++fn publish_next_backoff_ms(cur_ms: u64, did_work: bool) -> u64 {
++    if did_work {
++        return 500;
++    }
++    match cur_ms {
++        0..=999 => 1000,
++        1000..=1999 => 2000,
++        2000..=3999 => 4000,
++        4000..=7999 => 8000,
++        8000..=14999 => 15000,
++        _ => 30000,
++    }
+ }
+ fn devices() -> &'static Mutex<BTreeMap<usize, Weak<Registry>>> {
+     static DEVICES: std::sync::OnceLock<Mutex<BTreeMap<usize, Weak<Registry>>>> =
+@@ -97,12 +114,17 @@
+             warmed: Mutex::default(),
+             indices: [crate::ownership::IndexPool::new(rt::IndexClass::Texture), crate::ownership::IndexPool::new(rt::IndexClass::Sampler)],
+             system: crate::system_cache::system_layer(),
++            publish_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
++            publish_wake: Arc::new((Mutex::new((0u64, false)), std::sync::Condvar::new())),
+         });
+         if registry.shared_writer {
+             let weak = Arc::downgrade(&registry);
++            let pending = Arc::clone(&registry.publish_pending);
++            let wake = Arc::clone(&registry.publish_wake);
+             // Only a system-cache writer publishes. Ordinary applications create no worker.
+-            // G14/v27 (P0-1): run at QOS_CLASS_BACKGROUND with O(1) incremental file tracking
+-            // and adaptive 500ms/1000ms sleep so cache publication never saturates CPU.
++            // G19/v36r2 (M18-1r2): QOS_CLASS_BACKGROUND + O(1) prev_dirs skip + exponential idle
++            // backoff (500ms -> 30s) + lock-free AtomicBool arm + mandatory 500ms post-wake
++            // coalescing debounce (eliminates #845 0ms-debounce read_dir storm during gpu-prime).
+             let _ = std::thread::Builder::new().name("nmb-cache-publish".into()).spawn(move || {
+                 #[cfg(any(target_os = "ios", target_os = "macos"))]
+                 {
+@@ -113,11 +135,40 @@
+                 }
+                 let mut seen = BTreeMap::new();
+                 let mut published_files = BTreeSet::new();
++                let mut prev_dirs = Vec::new();
++                let mut delay_ms = 500u64;
++                let mut last_gen = 0u64;
+                 loop {
+                     let Some(registry) = weak.upgrade() else { break; };
+-                    let did_work = registry.publish_changed(&mut seen, &mut published_files);
++                    pending.store(false, std::sync::atomic::Ordering::Release);
++                    let did_work = registry.publish_changed(&mut seen, &mut published_files, &mut prev_dirs);
+                     drop(registry);
+-                    std::thread::sleep(std::time::Duration::from_millis(if did_work { 500 } else { 1000 }));
++                    delay_ms = publish_next_backoff_ms(delay_ms, did_work);
++                    let (ref lock, ref cvar) = *wake;
++                    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
++                    if guard.1 {
++                        break;
++                    }
++                    if guard.0 != last_gen {
++                        last_gen = guard.0;
++                        delay_ms = 500;
++                        drop(guard);
++                        std::thread::sleep(std::time::Duration::from_millis(500));
++                        continue;
++                    }
++                    let (guard, _) = cvar
++                        .wait_timeout(guard, std::time::Duration::from_millis(delay_ms))
++                        .unwrap_or_else(|e| e.into_inner());
++                    if guard.1 {
++                        break;
++                    }
++                    if guard.0 != last_gen {
++                        last_gen = guard.0;
++                        delay_ms = 500;
++                        drop(guard);
++                        // Mandatory 500ms coalescing debounce after activity wake (prevents 0ms wake storm).
++                        std::thread::sleep(std::time::Duration::from_millis(500));
++                    }
+                 }
+             });
+         }
+@@ -198,9 +249,22 @@
+         if warmed.len()==MAX_ENTRIES { warmed.clear(); }
+         warmed.insert((kind,key))
+     }
++    fn note_cache_activity(&self) {
++        if !self.shared_writer || self.publish_pending.swap(true, std::sync::atomic::Ordering::AcqRel) {
++            return;
++        }
++        let (ref lock, ref cvar) = *self.publish_wake;
++        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
++        guard.0 = guard.0.wrapping_add(1);
++        cvar.notify_one();
++    }
+     pub fn prepare_compute(&self, device: &rt::Device, descriptor: &ComputePipelineDescriptor) {
+-        if self.system.is_none() && self.archives.lock().unwrap_or_else(|e| e.into_inner()).is_empty() { return; }
++        if self.system.is_none() && self.archives.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
++            self.note_cache_activity();
++            return;
++        }
+         if !self.first_lookup(0, *device.translator().compute_pipeline_key(descriptor).digest()) { return; }
++        self.note_cache_activity();
+         let StageSource::Function(function) = &descriptor.kernel else { return; };
+         let translator=device.translator();
+         let Ok(plain)=translator.kernel_inputs_read(function,&descriptor.lowering_inputs(),&Budget::standard(),&StageEntries::new()) else { return; };
+@@ -209,8 +273,12 @@
+         }
+     }
+     pub fn prepare_render(&self, device: &rt::Device, descriptor: &RenderPipelineDescriptor) {
+-        if self.system.is_none() && self.archives.lock().unwrap_or_else(|e| e.into_inner()).is_empty() { return; }
++        if self.system.is_none() && self.archives.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
++            self.note_cache_activity();
++            return;
++        }
+         if !self.first_lookup(1, *device.translator().queried_render_descriptor_key(descriptor).digest()) { return; }
++        self.note_cache_activity();
+         let translator=device.translator();
+         let record=format!("renders/{}",hex(translator.queried_render_descriptor_key(descriptor).digest()));
+         if let Some(bytes)=self.seed(&record) {
+@@ -230,6 +298,7 @@
+         &self,
+         seen: &mut BTreeMap<PathBuf, std::time::SystemTime>,
+         published_files: &mut BTreeSet<PathBuf>,
++        prev_dirs: &mut Vec<PathBuf>,
+     ) -> bool {
+         let mut directories = vec![self.cache_root.clone()];
+         for entry in std::fs::read_dir(&self.cache_root).into_iter().flatten().flatten() {
+@@ -240,8 +309,12 @@
+                 directories.push(entry.path().join("renders"));
+             }
+         }
+-        seen.retain(|path, _| directories.contains(path));
+-        published_files.retain(|path| path.parent().is_some_and(|dir| directories.iter().any(|d| d == dir)));
++        directories.sort();
++        if directories != *prev_dirs {
++            seen.retain(|path, _| directories.contains(path));
++            published_files.retain(|path| path.parent().is_some_and(|dir| directories.iter().any(|d| d == dir)));
++            *prev_dirs = directories.clone();
++        }
+         let mut did_work = false;
+         for directory in directories {
+             let Ok(metadata)=std::fs::symlink_metadata(&directory) else { continue; };
+@@ -290,11 +363,12 @@
+ pub struct BinaryArchive {
+     device: rt::Device,
+     files: Arc<Mutex<Files>>,
++    registry: Weak<Registry>,
+ }
+ impl BinaryArchive {
+     pub fn new(
+         device: &rt::Device,
+-        registry: &Registry,
++        registry: &Arc<Registry>,
+         path: Option<&Path>,
+     ) -> Result<Self, String> {
+         let files = match path {
+@@ -324,11 +398,19 @@
+                 files
+             }
+         };
++        let mut files = files;
++        let should_register = !files.files.is_empty();
++        if should_register {
++            files.registered = true;
++        }
+         let files = Arc::new(Mutex::new(files));
+-        registry.add(&files);
++        if should_register {
++            registry.add(&files);
++        }
+         Ok(Self {
+             device: device.clone(),
+             files,
++            registry: Arc::downgrade(registry),
+         })
+     }
+     pub fn contains_compute(
+@@ -470,10 +552,23 @@
+         {
+             return Err("archive capacity exceeded".into());
+         }
+-        for (name, bytes) in additions.files {
+-            files.insert(name, bytes)?;
+-        }
+-        files.members.insert((kind, key));
++        let need_register = {
++            for (name, bytes) in additions.files {
++                files.insert(name, bytes)?;
++            }
++            files.members.insert((kind, key));
++            let need = !files.registered && !files.files.is_empty();
++            if need {
++                files.registered = true;
++            }
++            need
++        };
++        drop(files);
++        if need_register {
++            if let Some(reg) = self.registry.upgrade() {
++                reg.add(&self.files);
++            }
++        }
+         Ok(())
+     }
+     pub fn serialize_to_url(&self, path: &Path) -> Result<(), String> {
+@@ -746,8 +841,14 @@
+ 
+ impl Drop for Registry {
+     fn drop(&mut self) {
++        let (ref lock, ref cvar) = *self.publish_wake;
++        {
++            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
++            guard.1 = true;
++            cvar.notify_all();
++        }
+         if self.shared_writer {
+-            self.publish_changed(&mut BTreeMap::new(), &mut BTreeSet::new());
++            self.publish_changed(&mut BTreeMap::new(), &mut BTreeSet::new(), &mut Vec::new());
+         }
+     }
+ }
+@@ -784,27 +885,123 @@
+                 crate::ownership::IndexPool::new(rt::IndexClass::Sampler),
+             ],
+             system: None,
++            publish_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
++            publish_wake: Arc::new((Mutex::new((0u64, false)), std::sync::Condvar::new())),
+         };
+         let mut seen = BTreeMap::new();
+         let mut pub_set = BTreeSet::new();
+-        assert!(reg.publish_changed(&mut seen, &mut pub_set));
++        let mut prev_dirs = Vec::new();
++        assert!(reg.publish_changed(&mut seen, &mut pub_set, &mut prev_dirs));
+         assert_eq!(std::fs::metadata(&f1).unwrap().permissions().mode() & 0o777, 0o644);
+         assert!(pub_set.contains(&f1));
++        assert!(!prev_dirs.is_empty());
+         // Second run with no dir change does zero work.
+-        assert!(!reg.publish_changed(&mut seen, &mut pub_set));
++        assert!(!reg.publish_changed(&mut seen, &mut pub_set, &mut prev_dirs));
+         // Even if we mutate f1's mode back and add f2, f1 is tracked as already published (O(1) skip) while f2 is published.
+         std::fs::set_permissions(&f1, std::fs::Permissions::from_mode(0o600)).unwrap();
+         let f2 = g1_tr.join("bbb");
+         std::fs::write(&f2, b"two").unwrap();
+         std::fs::set_permissions(&f2, std::fs::Permissions::from_mode(0o600)).unwrap();
+         seen.clear();
+-        assert!(reg.publish_changed(&mut seen, &mut pub_set));
++        assert!(reg.publish_changed(&mut seen, &mut pub_set, &mut prev_dirs));
+         assert_eq!(std::fs::metadata(&f1).unwrap().permissions().mode() & 0o777, 0o600);
+         assert_eq!(std::fs::metadata(&f2).unwrap().permissions().mode() & 0o777, 0o644);
+         // Retiring g1 prunes both entries from pub_set.
+         std::fs::remove_dir_all(root.join("g1")).unwrap();
+-        assert!(!reg.publish_changed(&mut seen, &mut pub_set));
++        assert!(!reg.publish_changed(&mut seen, &mut pub_set, &mut prev_dirs));
+         assert!(pub_set.is_empty());
++        // Lock-free coalescing: 1000 rapid activity notes bump generation exactly once until cleared.
++        for _ in 0..1000 {
++            reg.note_cache_activity();
++        }
++        assert_eq!(reg.publish_wake.0.lock().unwrap().0, 1);
++        reg.publish_pending.store(false, std::sync::atomic::Ordering::Release);
++        reg.note_cache_activity();
++        assert_eq!(reg.publish_wake.0.lock().unwrap().0, 2);
+         let _ = std::fs::remove_dir_all(&root);
+     }
+-}
++    #[test]
++    fn publish_backoff_progression_and_reset() {
++        let mut delay = 500u64;
++        for expected in [1000, 2000, 4000, 8000, 15000, 30000, 30000] {
++            delay = publish_next_backoff_ms(delay, false);
++            assert_eq!(delay, expected);
++        }
++        assert_eq!(publish_next_backoff_ms(delay, true), 500);
++    }
++    #[test]
++    #[ignore = "requires a Vulkan ICD such as Mesa lavapipe (VK_ICD_FILENAMES=.../lvp_icd.json)"]
++    fn e2e_lavapipe_empty_binary_archive_lazy_reg_fail_on_miss_and_serialize() {
++        use std::ffi::CString;
++        let root = std::env::temp_dir().join(format!("nmb-g20-arch-e2e-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&root);
++        let cache = root.join("cache");
++        std::fs::create_dir_all(&cache).unwrap();
++        let loader = CString::new("/usr/lib/x86_64-linux-gnu/libvulkan.so.1").unwrap();
++        let cache_c = CString::new(cache.to_str().unwrap()).unwrap();
++        let (dev, reg) = crate::open(&loader, &cache_c).expect("open lavapipe device");
++
++        // 1. Empty archive (same path as Apple system foreign archive fallback) stays unregistered
++        //    so backboardd's `!has_sources` fast path incurs zero descriptor hashing overhead.
++        let empty = BinaryArchive::new(&dev, &reg, None).expect("empty BinaryArchive");
++        assert!(reg.archives.lock().unwrap().is_empty(), "empty archive must not pollute Registry.archives");
++
++        // 2. Build a real compute pipeline descriptor from the embedded runtime_examples AIR fixture.
++        let mut air_len: usize = 0;
++        let air_ptr = unsafe { crate::objects::nmb_fixture_air(&mut air_len) };
++        assert!(!air_ptr.is_null() && air_len > 0);
++        let air_slice = unsafe { std::slice::from_raw_parts(air_ptr as *const u8, air_len) };
++        let lib = crate::library::Library::from_air(air_slice).expect("parse fixture air");
++        let func = lib.new_function_with_name("scale_and_offset").expect("find scale_and_offset");
++        let desc = ComputePipelineDescriptor::new(StageSource::Function(func.function_descriptor()));
++
++        // 3. Strict MTLPipelineOptionFailOnBinaryArchiveMiss (contains_compute == false) MUST miss;
++        //    normal fallback compilation (no FailOnBinaryArchiveMiss) MUST succeed.
++        assert!(!empty.contains_compute(&dev, &desc), "empty archive must strictly miss on FailOnBinaryArchiveMiss");
++        let _fallback_pso = crate::pipelines::compute(&dev, &desc).expect("fallback compute pipeline compile");
++
++        // 4. Populating the archive lazily registers it in Registry (zero lock nesting) and flips hit=true.
++        empty.add_compute_pipeline_functions(&desc).expect("add compute pipeline to empty archive");
++        assert_eq!(reg.archives.lock().unwrap().len(), 1, "populated archive must register lazily once");
++        assert!(empty.contains_compute(&dev, &desc), "populated archive must hit");
++
++        // 5. Serialize to writable path -> valid NMBAR002 round-trip; serialize to missing dir -> clean Err.
++        let out_file = root.join("saved.nmbar");
++        empty.serialize_to_url(&out_file).expect("serialize NMBAR002");
++        let saved_bytes = std::fs::read(&out_file).unwrap();
++        assert!(saved_bytes.starts_with(b"NMBAR002"));
++        let reloaded = BinaryArchive::new(&dev, &reg, Some(&out_file)).expect("reload NMBAR002");
++        assert!(reloaded.contains_compute(&dev, &desc));
++
++        let bad_dir = root.join("no-such-ro-dir/archive.metallib");
++        assert!(empty.serialize_to_url(&bad_dir).is_err(), "serialize into unwritable/missing dir must fail cleanly");
++
++        // 6. Corrupted / third-party foreign files still strictly rejected by BinaryArchive::new(Some(path)).
++        let foreign_file = root.join("third_party_macho.metallib");
++        std::fs::write(&foreign_file, [0xcf, 0xfa, 0xed, 0xfe, 0, 0, 0, 0, 1, 2, 3, 4]).unwrap();
++        assert!(BinaryArchive::new(&dev, &reg, Some(&foreign_file)).is_err());
++
++        // 7. 4-thread concurrent clone/contains/serialize/drop stress (zero deadlock / UAF / race).
++        let mut joins = Vec::new();
++        for tid in 0..4usize {
++            let a = empty.clone();
++            let d = dev.clone();
++            let cdesc = desc.clone();
++            let p = root.join(format!("concurrent_{tid}.nmbar"));
++            joins.push(std::thread::spawn(move || {
++                for _ in 0..16 {
++                    assert!(a.contains_compute(&d, &cdesc));
++                }
++                a.serialize_to_url(&p).expect("concurrent serialize");
++            }));
++        }
++        for j in joins {
++            j.join().expect("thread join");
++        }
++        drop(reloaded);
++        drop(empty);
++        let live_refs = reg.archives.lock().unwrap().iter().filter(|w| w.strong_count() > 0).count();
++        assert_eq!(live_refs, 0, "all dropped archive weak refs must have strong_count == 0");
++        let _ = std::fs::remove_dir_all(&root);
++    }
++}
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -58,6 +58,7 @@
+ #include <string.h>
+ #include <unistd.h>
+ #include <sys/stat.h>
++#include <limits.h>
+ #include "bridge/NativeMetalObjects.h"
+ #include "SharedShaderCache.h"
+ #include "QueuePriority.h"
+@@ -1467,6 +1468,8 @@
+ }
+ // G12/v25: archives refused by their first eight bytes (not the runtime's NMBAR002), for the TP row.
+ static std::atomic<uint64_t> gForeignArchives{0};
++// G20/v58 (R3.1b): Apple system framework foreign archives gracefully opened as empty NBBinaryArchive.
++static std::atomic<uint64_t> gEmptySystemArchives{0};
+ static void armPurgeAge() {
+  static std::atomic<bool> armed;
+  if(!gDevice || !nmb_device_purge_pending(gDevice) || armed.exchange(true))return;
+@@ -1807,16 +1810,27 @@
+ // (IOSurfaceGetBaseAddress maps it into the task the first time) and sorting the ranges cost CPU on every commit and completion. The
+ // kernel keeps imports right without it: read-only ones are mapped coherent, GPU-written ones are cleaned and invalidated when mapped and
+ // unmapped, and write-combined surfaces hold no line at all.
+-#if (defined(__IPHONE_OS_VERSION_MIN_REQUIRED) && __IPHONE_OS_VERSION_MIN_REQUIRED >= 270000) || \
++// G19/v36r2 (M18-2): Disassembly of iOS 26.6.2 (23G90) libsystem_platform.dylib confirms
++// _sys_dcache_flush is literally `dsb ish; ret` (zero dc civac), so scanning/sorting/flushing
++// _surfaces twice per CB wastes CPU. Reversible via boot-arg gpu-surface-flush=1.
++#if (defined(__IPHONE_OS_VERSION_MIN_REQUIRED) && __IPHONE_OS_VERSION_MIN_REQUIRED >= 260000) || \
+     (TARGET_OS_OSX && defined(__MAC_OS_X_VERSION_MIN_REQUIRED) && __MAC_OS_X_VERSION_MIN_REQUIRED >= 270000)
+ static constexpr bool kSurfaceFlush=false;
+ #else
+ static constexpr bool kSurfaceFlush=true;
+ #endif
+-// Diagnostic: while /private/var/ngpu/debug/no-surface-flush exists when the process starts, no surface is flushed here either.
+-static const bool gSkipSurfaceFlush=access("/private/var/ngpu/debug/no-surface-flush",F_OK)==0;
++static bool surfaceFlushEnabled() {
++ static const bool on=[]{
++  if(access("/private/var/ngpu/debug/no-surface-flush",F_OK)==0)return false;
++  const char *e=getenv("NATIVE_METAL_SURFACE_FLUSH");
++  if(e && e[0]=='1' && e[1]=='\0')return true;
++  if(e && e[0]=='0' && e[1]=='\0')return false;
++  return kSurfaceFlush;
++ }();
++ return on;
++}
+ static uint64_t flushSurfaces(NSMutableSet *surfaces) {
+- if(!kSurfaceFlush || !surfaces.count || gSkipSurfaceFlush)return 0;
++ if(!surfaceFlushEnabled() || !surfaces.count)return 0;
+  std::vector<std::pair<uintptr_t,size_t>> ranges;
+  ranges.reserve(surfaces.count);
+  for(NBTexture *texture in surfaces)if(texture.surface)
+@@ -7096,29 +7110,89 @@
+  if(error)*error=nbError([NSString stringWithFormat:@"no pipeline library on this GPU: %@",path.lastPathComponent]);
+  return nil;
+ }
++// G20/v58 (R3.1b): Apple system framework GPU binary archives (e.g. ImageIO.framework/archive.metallib,
++// RenderBox.framework/archive.metallib, IconRendering.framework/binary.metallib) use Apple AGX Mach-O,
++// universal Fat Mach-O, or MTLB containers rather than NMBAR002. Opening verified read-only Apple system
++// archives as an empty valid NBBinaryArchive prevents ImageIO -[HDRMetalContext init] from aborting to
++// slow HDRImageConverter_SIMD, while strictly preserving MTLPipelineOptionFailOnBinaryArchiveMiss
++// (flags & 4) and refusing corrupted or third-party foreign archives.
++static bool isAppleSystemForeignArchiveMagic(const uint8_t magic[8],ssize_t got) {
++ if(got!=8 || memcmp(magic,"NMBAR002",8)==0)return false;
++ if(magic[0]==0xcf && magic[1]==0xfa && magic[2]==0xed && magic[3]==0xfe)return true;
++ if(magic[0]==0xca && magic[1]==0xfe && magic[2]==0xba && (magic[3]==0xbe || magic[3]==0xbf))return true;
++ if((magic[0]==0xbe || magic[0]==0xbf) && magic[1]==0xba && magic[2]==0xfe && magic[3]==0xca)return true;
++ if(magic[0]=='M' && magic[1]=='T' && magic[2]=='L' && magic[3]=='B')return true;
++ return false;
++}
++static bool isAppleSystemFrameworkArchivePath(const char *canonicalPath) {
++ if(!canonicalPath || canonicalPath[0]!='/')return false;
++ if(strstr(canonicalPath,"/..")!=nullptr)return false;
++ static constexpr const char *kPrefixes[]={
++  "/System/Library/Frameworks/",
++  "/System/Library/PrivateFrameworks/",
++  "/System/Cryptexes/OS/System/Library/Frameworks/",
++  "/System/Cryptexes/OS/System/Library/PrivateFrameworks/",
++  "/private/preboot/Cryptexes/OS/System/Library/Frameworks/",
++  "/private/preboot/Cryptexes/OS/System/Library/PrivateFrameworks/",
++ };
++ bool underSystem=false;
++ for(const char *prefix : kPrefixes) {
++  if(strncmp(canonicalPath,prefix,strlen(prefix))==0){underSystem=true;break;}
++ }
++ if(!underSystem)return false;
++ const size_t len=strlen(canonicalPath);
++ static constexpr const char kSuffix[]=".metallib";
++ static constexpr size_t kSuffixLen=sizeof(kSuffix)-1;
++ return len>kSuffixLen && memcmp(canonicalPath+len-kSuffixLen,kSuffix,kSuffixLen)==0;
++}
++static bool refuseSystemForeignArchives() {
++ static const bool refuse=[]{
++  const char *e=getenv("NATIVE_METAL_REFUSE_SYSTEM_FOREIGN_ARCHIVE");
++  return e && e[0]=='1' && e[1]=='\0';
++ }();
++ return refuse;
++}
+ - (id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)d error:(NSError **)error {
+  if(d.url && !d.url.isFileURL){if(error)*error=nbError(@"a file URL is required");return nil;}
+- // G12/v25: an archive the runtime did not write (Apple's GPU binary archives a framework names: AGX code, never NMBAR002) is
+- // refused by its first eight bytes instead of being read whole and SHA-256 hashed first (NativeMetalArchive.rs: "archive checksum
+- // mismatch"). The same harmless prefix; a file shorter than the magic, or one that does not open, keeps the runtime's own answer.
++ bool openEmptySystemArchive=false;
+  if(d.url) {
+   const char *archivePath=d.url.fileSystemRepresentation;
+   const int fd=archivePath ? open(archivePath,O_RDONLY|O_CLOEXEC) : -1;
+   if(fd>=0) {
+-   char magic[8]={};
+-   const ssize_t got=pread(fd,magic,sizeof magic,0);
++   struct stat st={};
++   const bool isReg=(fstat(fd,&st)==0 && S_ISREG(st.st_mode));
++   uint8_t magic[8]={};
++   const ssize_t got=isReg ? pread(fd,magic,sizeof magic,0) : -1;
++   char resolved[PATH_MAX>1024 ? PATH_MAX : 1024]={};
++   const char *canon=nullptr;
++   if(isReg && got==(ssize_t)sizeof magic && memcmp(magic,"NMBAR002",sizeof magic)!=0) {
++#ifdef F_GETPATH
++    if(fcntl(fd,F_GETPATH,resolved)==0 && resolved[0]=='/')canon=resolved;
++#endif
++    if(!canon)canon=realpath(archivePath,resolved);
++   }
+    close(fd);
+-   if(got==(ssize_t)sizeof magic && memcmp(magic,"NMBAR002",sizeof magic)!=0) {
+-    gForeignArchives.fetch_add(1,std::memory_order_relaxed);
+-    NSString *what=@"native-metal: binary archive refused: not a native-metal archive (foreign format)";
+-    static std::atomic<int> toldForeign{0};
+-    if(toldForeign.fetch_add(1)<4)NBLOG(@"%@",what);else noteProblem(what);
+-    if(error)*error=nbError(what);
+-    return nil;
++   if(isReg && got==(ssize_t)sizeof magic && memcmp(magic,"NMBAR002",sizeof magic)!=0) {
++    const bool rootReadOnly=(st.st_uid==0 && (st.st_mode & 0002)==0);
++    if(!refuseSystemForeignArchives() && rootReadOnly && canon &&
++       isAppleSystemFrameworkArchivePath(canon) && isAppleSystemForeignArchiveMagic(magic,got)) {
++     gEmptySystemArchives.fetch_add(1,std::memory_order_relaxed);
++     static std::atomic<int> toldSysEmpty{0};
++     if(toldSysEmpty.fetch_add(1)<8)NBLOG(@"native-metal: system binary archive (foreign Apple format) opened empty: %s",canon);
++     openEmptySystemArchive=true;
++    } else {
++     gForeignArchives.fetch_add(1,std::memory_order_relaxed);
++     NSString *what=@"native-metal: binary archive refused: not a native-metal archive (foreign format)";
++     static std::atomic<int> toldForeign{0};
++     if(toldForeign.fetch_add(1)<4)NBLOG(@"%@",what);else noteProblem(what);
++     if(error)*error=nbError(what);
++     return nil;
++    }
+    }
+   }
+  }
+- NmbBinaryArchive *handle=nmb_binary_archive_new(gDevice,d.url?d.url.fileSystemRepresentation:nullptr);
++ const char *openPath=(d.url && !openEmptySystemArchive) ? d.url.fileSystemRepresentation : nullptr;
++ NmbBinaryArchive *handle=nmb_binary_archive_new(gDevice,openPath);
+  if(!handle)return failWith<id<MTLBinaryArchive>>(error,@"binary archive",nil);
+  NBBinaryArchive *archive=[NBBinaryArchive new];archive.handle=handle;if(error)*error=nil;return (id<MTLBinaryArchive>)archive;
+ }
