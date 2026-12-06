@@ -1,0 +1,105 @@
+# NX789J Camera IQ Automated Evaluation & Blind-Audit Suite
+
+Self-contained, reproducible objective Image Quality (IQ) regression harness and anonymized blind-audit crop packager for comparing NX789J iOS 26 captures (`HEIC`/`JPEG`/`PNG`) against same-scene Stock RedMagic 10 Pro Android reference captures.
+
+- **Tooling**: [`scripts/cam_eval/eval_iq.py`](../../scripts/cam_eval/eval_iq.py) (depends only on `numpy` + `Pillow`; HEIC decoded automatically via `pillow_heif` / `ffmpeg` / macOS `sips`)
+- **Host Tests**: [`scripts/cam_eval/test_eval_iq_host.py`](../../scripts/cam_eval/test_eval_iq_host.py) (10 deterministic synthetic + CLI + HEIC unit tests)
+- **Companion UDC Spec**: [`docs/cam_eval/STOCK_UDC_MATH_SPEC.md`](STOCK_UDC_MATH_SPEC.md) (closed-form zero-HTP Stock UDC algorithms + SM8750 HTP V79 long-term feasibility appendix)
+
+---
+
+## 1. Quick Start
+
+### Run Host Unit Tests
+```sh
+python3 scripts/cam_eval/test_eval_iq_host.py
+```
+
+### Single-Scene Comparison + Anonymized Blind-Audit Package
+```sh
+python3 scripts/cam_eval/eval_iq.py \
+  --ref AndroidStock=path/to/stock_android.png \
+  --cand iOS_v58w5=path/to/IMG_0285.HEIC \
+  --cand iOS_v57=path/to/IMG_0280.png \
+  --json-out out/report.json \
+  --md-out out/report.md \
+  --blind-out out/blind_pkg \
+  --key-out out/blind_pkg_SEALED_KEY.json \
+  --crop-size 640
+```
+Outputs inside `--blind-out` contain **zero** source labels and **stripped EXIF**:
+- `sample_S1..SN_full.png` (EXIF-stripped full frame)
+- `sample_S1..SN_crop_{center,detail,shadow,highlight,corner}.png` (shared-ROI 1:1 native crops selected automatically from the reference frame)
+- `blind_contact_grid.png` (labeled side-by-side contact sheet for blind visual inspection)
+- Mapping key JSON is written **outside** `--blind-out` at `--key-out`.
+
+### Multi-Scene Batch Mode (`--manifest`)
+```sh
+python3 scripts/cam_eval/eval_iq.py \
+  --manifest scenes.json \
+  --json-out out/batch.json \
+  --md-out out/batch.md
+```
+Manifest schema (supports optional native 1:1 `crop_center` / `crop_corner` overrides when full images are downsampled previews):
+```json
+{
+  "scenes": [
+    {
+      "name": "night_indoor_1x",
+      "ref": { "label": "AndroidStock", "path": "ref.png", "crop_center": "ref_c.png", "crop_corner": "ref_k.png" },
+      "cands": [
+        { "label": "iOS_v58w5", "path": "cand.HEIC" }
+      ]
+    }
+  ]
+}
+```
+
+---
+
+## 2. Measured Objective Metrics & Subscores (`0..10` Parity vs Reference)
+
+| Axis | Primary Measurements | Notes |
+| --- | --- | --- |
+| **Exposure** | `dEV_lin_mean`, `dEV_lin_p50`, `dEV_gamma_mean` (linearized via exact sRGB EOTF) | `10.0` at `0.0 EV` delta; `-1.40/-2.87 EV` scores `3.82/10` |
+| **Dynamic Range & Tone** | `p1/p5/p25/p50/p75/p95/p99`, `dr_stops`, `hl_clip_{luma,any_ch,all_ch}_pct`, `shadow_crush_pct` | Flags lifted gray black-point (`p5`), highlight blowout, and shadow crush (`Y <= 5`) |
+| **Color & Shadow WB** | `shadow_dCb`, `shadow_dCr` (strictly over `Y in [6, 64]`), `mid_dCb`, `mid_dCr` | Avoids midtone dilution on bright scenes; isolates blue/green dark casts |
+| **Sharpness** | ISO-12233-style slanted-edge `MTF50` (`cy/px`) at Center & Corners (`75th` pct in-focus edges), `Tenengrad`, `LaplacianVar` | Strictly monotonic with optical blur; unaffected by contrast stretch |
+| **Noise Control** | Detrended 2D-plane MAD `sigma_Y` (flattest 15% blocks, `Y in [20, 240]`), `sigma_Y_dark` (`Y in [10, 65]`), `sigma_Cb`, `sigma_Cr` | Excludes black-crushed / highlight-clipped blocks; immune to smooth illumination ramps |
+| **Ghosting & Alignment** | Monotonic-staircase `double_edge_ratio` (rejects opposing-polarity adjacent text strokes) + FFT phase-correlation tile-NCC (gated on `phase_peak >= 0.08`, reports `N/R` on unregistered handheld pairs) | Separates true multi-frame ghosting from dense text and cross-reboot framing shift |
+
+---
+
+## 3. Verified Baseline Telemetry (NX789J Real Captures vs Stock RedMagic 10 Pro Android)
+
+### 3.1 `W1–W4` Full-Resolution `3024x4032` Night Indoor (`blind_v58_wave3_4way` originals)
+| Sample | Res | MeanY | p5 / p50 / p95 | dEV (lin/p50) | Shadow dCb/dCr | MTF50 C/K (cy/px) | Noise Y/Dark/C | HLClip% | Crush% | DoubleEdge / NCC | ObjParity/10 |
+| --- | :---: | ---: | :---: | :---: | :---: | :---: | :---: | ---: | ---: | :---: | ---: |
+| **W4_AndroidStock** (REF) | 3024x4032 | 85.1 | 12.2 / 90.9 / 162.0 | +0.00 / +0.00 | +0.0 / +0.0 | 0.500 / 0.361 | 1.06 / 1.73 / 0.16 | 2.29% | 0.61% | 0.000 / 1.000 | **10.00** |
+| W1_v57 | 3024x4032 | 66.0 | 9.0 / 64.2 / 167.2 | -0.47 / -1.02 | -2.2 / -0.8 | 0.357 / 0.348 | 1.26 / 1.73 / 0.00 | 2.00% | 1.03% | 0.042 / N/R | **8.76** |
+| W2_v58_wave1 | 3024x4032 | 105.0 | 14.0 / 113.5 / 196.4 | +0.55 / +0.68 | +2.5 / -1.2 | 0.321 / 0.378 | 1.14 / 1.78 / 0.00 | 3.20% | 0.97% | 0.056 / N/R | **8.51** |
+| W3_v58_wave3 | 3024x4032 | 40.8 | 5.8 / 31.7 / 112.2 | -1.40 / -2.87 | -2.4 / -1.1 | 0.404 / 0.337 | 0.26 / 0.15 / 0.00 | 1.07% | 4.17% | 0.087 / N/R | **7.68** |
+
+**Subscore Breakdown (`W1–W4`, `3024x4032`)**:
+- `W1_v57`: `exp=7.85`, `dr=9.17`, `color_wb=7.87`, `sharp=7.89`, `noise=9.70`, `ghost=10.00`
+- `W2_v58_wave1`: `exp=8.18`, `dr=7.42`, `color_wb=8.12`, `sharp=7.49`, `noise=9.79`, `ghost=10.00`
+- `W3_v58_wave3`: `exp=3.82`, `dr=5.73`, `color_wb=8.20`, `sharp=8.45`, `noise=10.00`, `ghost=9.88` (cleanest noise + sharpest iOS center MTF50 `0.404`, penalized strictly by the `-1.40 / -2.87 EV` DeghostHDR underexposure bug fixed in `9036dee`)
+
+### 3.2 Historical Reference Sets (`V1–V4` & `N1–N5`, Native 1:1 Crop Overrides)
+| Scene | Reference | Candidates (`dEV_lin`, `Shadow dCb/dCr`, `MTF50 C`, `ObjParity/10`) |
+| --- | --- | --- |
+| `V1_V4_fair4way` | `V3_AndroidStock_Dec4` (`MeanY=87.8`) | `V1_v9_5F_MFNR` (`-0.40 EV`, `+4.2/-1.0`, `0.440`, **8.63**); `V2_v57` (`-0.73 EV`, `+2.2/-0.8`, `0.349`, **8.55**); `V4_v58_wave1` (`+0.30 EV`, **`+7.0/-1.1` cool cast**, `0.382`, **8.45**) |
+| `N1_N5_fair5way` | `N3_AndroidStock_Dec4` (`MeanY=99.9`) | `N5_v9_Flash1F` (**8.51**); `N1_v6_cam` (`+6.2/-2.4`, **8.26**); `N2_v9_MFNR5F_a` (`MTF50=0.500`, **8.16**); `N4_v9_MFNR5F_b` (**8.00**) |
+
+---
+
+## 4. Target Objective Regression Gates (Wave 7+ / `v58-wave5+` & MultiCam `0.5x/1x/2x/UDC`)
+
+| Metric | Target vs Same-Scene Android Stock |
+| --- | --- |
+| `\|dEV_lin_mean\|` & `\|dEV_lin_p50\|` | `<= 0.35 EV` (no under/over-exposure drift) |
+| `\|Shadow dCb\|`, `\|Shadow dCr\|` (`Y in [6, 64]`) | `<= 3.0` units (eliminates blue/green shadow cast) |
+| `MTF50_center` (1x wide native `3024x4032`) | `>= 0.38 cy/px` (parity >= 80% of Stock `0.500`) |
+| `HLClip%` / `ShadowCrush%` | `<= 2.5%` / `<= 1.5%` (unless scene ref exceeds) |
+| `DoubleEdge` (monotonic staircase) | `<= 0.10` (zero multi-frame ghosting) |
+| Composite `ObjParity/10` | `>= 9.00 / 10.00` |

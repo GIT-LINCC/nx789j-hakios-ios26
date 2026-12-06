@@ -1,0 +1,1230 @@
+#!/usr/bin/env python3
+"""Automated Multi-Scene Camera IQ Evaluation Suite & Blind-Audit Crop Generator.
+
+Pure-Python + NumPy + Pillow (zero mandatory OpenCV/SciPy dependency).
+Supports PNG/JPEG/TIFF/WebP directly and HEIC/HEIF via pillow_heif, ffmpeg,
+heif-convert, or macOS sips.
+
+Computes objective parity telemetry against a same-scene reference photo:
+  - Luminance histogram (meanY, RGB means, p1/p5/p25/p50/p75/p95/p99, DR stops)
+  - Exposure delta (dEV linear-mean, dEV linear-median, dEV gamma-mean)
+  - Shadow & midtone color cast (BT.601 Cb/Cr, shadow dCb/dCr, chroma cast norm)
+  - Center & corner sharpness (ISO 12233-style slanted-edge MTF50 cy/px + Tenengrad)
+  - Flat-patch luma & chroma noise (detrended MAD sigma_Y, sigma_Cb, sigma_Cr, dark sigma_Y)
+  - Highlight clipping % (Y>=253, any-channel>=254, all-channel>=254) & shadow crush % (Y<=5)
+  - Ghosting / alignment residual (single-frame bimodal LSF double-edge ratio +
+    reference-paired FFT phase-correlation registration & local edge-NCC outlier %)
+  - Heuristic 0..10 parity score across 6 objective axes (complements blind human review)
+
+Also generates anonymized blind-audit packages (--blind-out) with shared-ROI 1:1
+crops (center, detail/text, shadow, highlight, corner), EXIF-stripped full PNGs,
+a sealed key JSON outside the blind dir, and a side-by-side contact sheet grid.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import pathlib
+import random
+import shutil
+import subprocess
+import sys
+import tempfile
+from dataclasses import asdict, dataclass
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+from PIL import ExifTags, Image, ImageDraw, ImageFont, ImageOps
+
+
+# ---------------------------------------------------------------------------
+# Color & Transfer Helpers (BT.601 Full-Range matching iOS / CamX / ZTE NV12)
+# ---------------------------------------------------------------------------
+
+def srgb_to_linear(x: np.ndarray) -> np.ndarray:
+    """Exact IEC 61966-2-1 sRGB EOTF for float array in [0, 1]."""
+    x = np.clip(x, 0.0, 1.0)
+    return np.where(x <= 0.04045, x / 12.92, np.power((x + 0.055) / 1.055, 2.4))
+
+
+def rgb_to_ycbcr_bt601(rgb: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Convert uint8/float RGB [0..255] to BT.601 full-range Y, Cb, Cr [0..255]."""
+    f = rgb.astype(np.float32, copy=False)
+    r, g, b = f[..., 0], f[..., 1], f[..., 2]
+    y = 0.299 * r + 0.587 * g + 0.114 * b
+    cb = -0.168736 * r - 0.331264 * g + 0.5 * b + 128.0
+    cr = 0.5 * r - 0.418688 * g - 0.081312 * b + 128.0
+    return y, cb, cr
+
+
+# ---------------------------------------------------------------------------
+# Multi-Format Image Loader (PNG/JPEG/HEIC) + EXIF Extractor
+# ---------------------------------------------------------------------------
+
+def _extract_exif(im: Image.Image) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    try:
+        raw = im.getexif()
+        if not raw:
+            return out
+        inv = {k: v for k, v in ExifTags.TAGS.items()}
+        wanted = {
+            "Make", "Model", "DateTimeOriginal", "DateTime",
+            "ExposureTime", "FNumber", "ISOSpeedRatings", "PhotographicSensitivity",
+            "FocalLength", "FocalLengthIn35mmFilm", "ExposureBiasValue",
+            "ColorSpace", "WhiteBalance",
+        }
+        # Merge base IFD + Exif sub-IFD (0x8769)
+        items = dict(raw.items())
+        try:
+            sub = raw.get_ifd(0x8769)
+            if sub:
+                items.update(sub.items())
+        except Exception:
+            pass
+        for tag_id, val in items.items():
+            name = inv.get(tag_id, str(tag_id))
+            if name not in wanted:
+                continue
+            if hasattr(val, "numerator") and hasattr(val, "denominator"):
+                val = float(val) if val.denominator else 0.0
+            elif isinstance(val, bytes):
+                val = val.decode("utf-8", "replace").strip("\x00")
+            elif isinstance(val, (tuple, list)):
+                val = [float(v) if hasattr(v, "numerator") else v for v in val]
+            out[name] = val
+    except Exception:
+        pass
+    return out
+
+
+def _decode_heic_via_cli(src: pathlib.Path, dst_png: pathlib.Path) -> bool:
+    """Try ffmpeg, heif-convert, or macOS sips to convert HEIC/HEIF -> PNG."""
+    candidates = [
+        (["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(src), "-frames:v", "1", str(dst_png)], "ffmpeg"),
+        (["heif-convert", "-q", "100", str(src), str(dst_png)], "heif-convert"),
+        (["sips", "-s", "format", "png", str(src), "--out", str(dst_png)], "sips"),
+    ]
+    for cmd, exe in candidates:
+        if shutil.which(exe) is None:
+            continue
+        r = subprocess.run(cmd, capture_output=True)
+        if r.returncode == 0 and dst_png.exists() and dst_png.stat().st_size > 0:
+            return True
+    return False
+
+
+def load_image_rgb(path: pathlib.Path) -> Tuple[np.ndarray, Dict[str, Any]]:
+    """Load image (PNG/JPG/HEIC/TIFF) as upright uint8 RGB (H, W, 3) + EXIF dict."""
+    suffix = path.suffix.lower()
+    if suffix in (".heic", ".heif"):
+        try:
+            import pillow_heif  # type: ignore
+            pillow_heif.register_heif_opener()
+            with Image.open(path) as im:
+                exif = _extract_exif(im)
+                im = ImageOps.exif_transpose(im).convert("RGB")
+                return np.asarray(im, dtype=np.uint8), exif
+        except ImportError:
+            pass
+        with tempfile.TemporaryDirectory(prefix="cam_eval_heic_") as td:
+            tmp_png = pathlib.Path(td) / "decoded.png"
+            if not _decode_heic_via_cli(path, tmp_png):
+                raise RuntimeError(
+                    f"Cannot decode HEIC '{path}': install pillow-heif, ffmpeg, heif-convert, or sips"
+                )
+            with Image.open(tmp_png) as im:
+                exif = _extract_exif(im)
+                im = ImageOps.exif_transpose(im).convert("RGB")
+                return np.asarray(im, dtype=np.uint8), exif
+
+    with Image.open(path) as im:
+        exif = _extract_exif(im)
+        im = ImageOps.exif_transpose(im).convert("RGB")
+        return np.asarray(im, dtype=np.uint8), exif
+
+
+# ---------------------------------------------------------------------------
+# Slanted-Edge MTF50 (cy/px) + Edge Double-Peak Ghost Detector
+# ---------------------------------------------------------------------------
+
+def _sobel_gradients(y: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Fast pure-NumPy 3x3 Sobel gx, gy and magnitude."""
+    p = np.pad(y, 1, mode="edge")
+    gx = (
+        -p[:-2, :-2] + p[:-2, 2:]
+        - 2.0 * p[1:-1, :-2] + 2.0 * p[1:-1, 2:]
+        - p[2:, :-2] + p[2:, 2:]
+    ) * 0.125
+    gy = (
+        -p[:-2, :-2] - 2.0 * p[:-2, 1:-1] - p[:-2, 2:]
+        + p[2:, :-2] + 2.0 * p[2:, 1:-1] + p[2:, 2:]
+    ) * 0.125
+    mag = np.hypot(gx, gy)
+    return gx, gy, mag
+
+
+def _laplacian_var(y: np.ndarray) -> float:
+    p = np.pad(y, 1, mode="edge")
+    lap = p[:-2, 1:-1] + p[2:, 1:-1] + p[1:-1, :-2] + p[1:-1, 2:] - 4.0 * p[1:-1, 1:-1]
+    return float(np.var(lap))
+
+
+def _measure_roi_sharpness_and_ghost(
+    y_roi: np.ndarray,
+    max_edges: int = 120,
+    half_len: int = 8,
+    supersample: int = 4,
+) -> Dict[str, float]:
+    """Estimate ISO-12233-inspired edge MTF50 (cy/px), Tenengrad, and double-edge ratio.
+
+    Samples 1D profiles normal to the strongest, cleanest local edges in the ROI,
+    aligns sub-pixel edge centroids onto a supersampled ESF grid, differentiates
+    into a Hamming-windowed LSF, and evaluates FFT MTF50 (cycles/pixel).
+    Also detects bimodal LSF side-lobes (2..7 px off-center) indicative of
+    multi-frame misalignment ghosting or heavy ringing.
+    """
+    h, w = y_roi.shape
+    if h < 2 * half_len + 6 or w < 2 * half_len + 6:
+        return {
+            "mtf50_cy_px": 0.0,
+            "tenengrad": 0.0,
+            "laplacian_var": 0.0,
+            "double_edge_ratio": 0.0,
+            "edges_used": 0.0,
+        }
+
+    gx, gy, mag = _sobel_gradients(y_roi)
+    tenengrad = float(np.mean(mag * mag))
+    lap_v = _laplacian_var(y_roi)
+
+    # Interior mask excluding profile border
+    margin = half_len + 2
+    inner = mag[margin : h - margin, margin : w - margin]
+    if inner.size == 0:
+        return {
+            "mtf50_cy_px": 0.0,
+            "tenengrad": tenengrad,
+            "laplacian_var": lap_v,
+            "double_edge_ratio": 0.0,
+            "edges_used": 0.0,
+        }
+
+    # Non-maximum suppression on a 4x4 stride to avoid sampling adjacent pixels on same edge
+    thresh = max(float(np.percentile(inner, 96.0)), 6.0)
+    cand_y, cand_x = np.where(inner >= thresh)
+    if cand_y.size == 0:
+        return {
+            "mtf50_cy_px": 0.0,
+            "tenengrad": tenengrad,
+            "laplacian_var": lap_v,
+            "double_edge_ratio": 0.0,
+            "edges_used": 0.0,
+        }
+
+    # Sort strongest first and spatially thin (min 6 px separation)
+    strengths = inner[cand_y, cand_x]
+    order = np.argsort(strengths)[::-1]
+    selected: List[Tuple[int, int]] = []
+    grid_used = set()
+    for idx in order[: max_edges * 12]:
+        cy = int(cand_y[idx]) + margin
+        cx = int(cand_x[idx]) + margin
+        cell = (cy // 6, cx // 6)
+        if cell in grid_used:
+            continue
+        grid_used.add(cell)
+        selected.append((cy, cx))
+        if len(selected) >= max_edges:
+            break
+
+    # Supersampled 1D sampling along local gradient normal
+    n_bins = (2 * half_len) * supersample
+    t_steps = np.linspace(-half_len, half_len, n_bins, endpoint=False, dtype=np.float32) + (0.5 / supersample)
+
+    mtf50_vals: List[float] = []
+    double_ratios: List[float] = []
+
+    win = np.hamming(n_bins - 1).astype(np.float64)
+    freqs = np.fft.rfftfreq(n_bins - 1, d=1.0 / supersample)  # cycles / pixel
+
+    for cy, cx in selected:
+        g_mag = float(mag[cy, cx])
+        if g_mag < 1e-3:
+            continue
+        nx = float(gx[cy, cx]) / g_mag
+        ny = float(gy[cy, cx]) / g_mag
+
+        # Bilinear sample along normal
+        xs = cx + t_steps * nx
+        ys = cy + t_steps * ny
+        x0 = np.floor(xs).astype(np.int32)
+        y0 = np.floor(ys).astype(np.int32)
+        fx = xs - x0
+        fy = ys - y0
+        prof = (
+            (1.0 - fx) * (1.0 - fy) * y_roi[y0, x0]
+            + fx * (1.0 - fy) * y_roi[y0, x0 + 1]
+            + (1.0 - fx) * fy * y_roi[y0 + 1, x0]
+            + fx * fy * y_roi[y0 + 1, x0 + 1]
+        )
+
+        # Ensure rising edge orientation (positive contrast)
+        lo = float(np.mean(prof[: supersample * 2]))
+        hi = float(np.mean(prof[-supersample * 2 :]))
+        contrast = hi - lo
+        if abs(contrast) < 12.0:
+            continue
+        if contrast < 0.0:
+            prof = prof[::-1]
+            contrast = -contrast
+
+        # Normalize ESF to [0, 1] and differentiate -> LSF
+        esf = (prof - float(np.mean(prof[: supersample * 2]))) / max(contrast, 1e-3)
+        lsf = np.diff(esf)
+
+        # Reject noisy / non-monotonic patches where peak isn't near center
+        peak_idx = int(np.argmax(lsf))
+        center_idx = len(lsf) // 2
+        if abs(peak_idx - center_idx) > 2 * supersample:
+            continue
+        peak_val = float(lsf[peak_idx])
+        if peak_val <= 1e-4:
+            continue
+
+        # Re-center LSF around peak for clean Hamming windowing
+        shift = center_idx - peak_idx
+        lsf_c = np.roll(lsf, shift)
+        if shift > 0:
+            lsf_c[:shift] = 0.0
+        elif shift < 0:
+            lsf_c[shift:] = 0.0
+
+        # Monotonic staircase ghosting check: secondary same-sign lobe at 1.75..6.5 px
+        # ONLY counted when there is NO deep opposing-polarity edge between primary & secondary
+        # peaks (separates genuine multi-frame misalignment double-steps from dense adjacent text!)
+        inner_excl = int(1.75 * supersample)
+        outer_lim = min(int(6.5 * supersample), center_idx - 1)
+        if outer_lim > inner_excl:
+            sec_best = 0.0
+            # Right side (center_idx + inner_excl .. center_idx + outer_lim)
+            r_seg = lsf_c[center_idx + inner_excl : center_idx + outer_lim]
+            if r_seg.size:
+                r_rel = int(np.argmax(r_seg))
+                r_val = float(r_seg[r_rel])
+                if r_val > 0.0:
+                    between = lsf_c[center_idx + 1 : center_idx + inner_excl + r_rel]
+                    if between.size == 0 or float(np.min(between)) > -0.20 * peak_val:
+                        sec_best = max(sec_best, r_val / peak_val)
+            # Left side (center_idx - outer_lim .. center_idx - inner_excl)
+            l_seg = lsf_c[center_idx - outer_lim : center_idx - inner_excl]
+            if l_seg.size:
+                l_rel = int(np.argmax(l_seg))
+                l_val = float(l_seg[l_rel])
+                if l_val > 0.0:
+                    l_pos = center_idx - outer_lim + l_rel
+                    between = lsf_c[l_pos + 1 : center_idx]
+                    if between.size == 0 or float(np.min(between)) > -0.20 * peak_val:
+                        sec_best = max(sec_best, l_val / peak_val)
+            double_ratios.append(max(0.0, sec_best))
+
+        # Windowed FFT -> MTF
+        lsf_w = lsf_c * win
+        spec = np.abs(np.fft.rfft(lsf_w))
+        dc = float(spec[0])
+        if dc <= 1e-6:
+            continue
+        mtf = spec / dc
+
+        # Find first crossing below 0.5 up to Nyquist (0.5 cy/px)
+        nyq_mask = freqs <= 0.5
+        f_nyq = freqs[nyq_mask]
+        m_nyq = mtf[nyq_mask]
+        below = np.where(m_nyq <= 0.5)[0]
+        if below.size == 0:
+            mtf50 = 0.5
+        else:
+            k = int(below[0])
+            if k == 0:
+                mtf50 = 0.0
+            else:
+                m0, m1 = float(m_nyq[k - 1]), float(m_nyq[k])
+                f0, f1 = float(f_nyq[k - 1]), float(f_nyq[k])
+                frac = (m0 - 0.5) / max(m0 - m1, 1e-6)
+                mtf50 = f0 + np.clip(frac, 0.0, 1.0) * (f1 - f0)
+        if 0.02 <= mtf50 <= 0.5:
+            mtf50_vals.append(float(mtf50))
+
+    if not mtf50_vals:
+        return {
+            "mtf50_cy_px": 0.0,
+            "tenengrad": tenengrad,
+            "laplacian_var": lap_v,
+            "double_edge_ratio": 0.0,
+            "edges_used": 0.0,
+        }
+
+    # Upper-quartile median (75th pct) tracks in-focus edges rather than DoF-blurred background
+    return {
+        "mtf50_cy_px": float(np.percentile(mtf50_vals, 75.0)),
+        "tenengrad": tenengrad,
+        "laplacian_var": lap_v,
+        "double_edge_ratio": float(np.median(double_ratios)) if double_ratios else 0.0,
+        "edges_used": float(len(mtf50_vals)),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Flat-Patch Detrended Luma & Chroma Noise Estimator
+# ---------------------------------------------------------------------------
+
+def _measure_flat_patch_noise(
+    y: np.ndarray,
+    cb: np.ndarray,
+    cr: np.ndarray,
+    block: int = 16,
+) -> Dict[str, float]:
+    """Select flattest 15% non-clipped blocks, detrend linear lighting slope, measure MAD sigma."""
+    h, w = y.shape
+    nh = h // block
+    nw = w // block
+    if nh < 2 or nw < 2:
+        return {"sigma_y": 0.0, "sigma_cb": 0.0, "sigma_cr": 0.0, "sigma_y_dark": 0.0}
+
+    y_blk = y[: nh * block, : nw * block].reshape(nh, block, nw, block).transpose(0, 2, 1, 3)
+    cb_blk = cb[: nh * block, : nw * block].reshape(nh, block, nw, block).transpose(0, 2, 1, 3)
+    cr_blk = cr[: nh * block, : nw * block].reshape(nh, block, nw, block).transpose(0, 2, 1, 3)
+
+    means = y_blk.mean(axis=(2, 3))
+    bmin = y_blk.min(axis=(2, 3))
+    bmax = y_blk.max(axis=(2, 3))
+    # Local high-frequency gradient energy (first differences) to rank flatness
+    dx = np.diff(y_blk, axis=3)
+    dy = np.diff(y_blk, axis=2)
+    grad_energy = 0.5 * (np.mean(dx * dx, axis=(2, 3)) + np.mean(dy * dy, axis=(2, 3)))
+
+    # Exclude crushed near-black / quantized-floor blocks (mean < 20 or clipped pixels)
+    # so underexposed photos do not report artificially zero sigma_y from flat black crush.
+    valid = (means >= 20.0) & (means <= 240.0) & (bmin >= 2.0) & (bmax <= 253.0)
+    if int(np.sum(valid)) < 8:
+        valid = (means >= 8.0) & (means <= 245.0)
+    if not np.any(valid):
+        valid = np.ones_like(means, dtype=bool)
+
+    # Precompute orthonormal 2D plane basis for fast linear detrending inside each block
+    u = np.linspace(-1.0, 1.0, block, dtype=np.float32)
+    uu, vv = np.meshgrid(u, u)
+    uu_n = uu / math.sqrt(float(np.sum(uu * uu)))
+    vv_n = vv / math.sqrt(float(np.sum(vv * vv)))
+
+    def detrend_mad(blocks: np.ndarray) -> float:
+        if blocks.shape[0] == 0:
+            return 0.0
+        b0 = blocks - blocks.mean(axis=(1, 2), keepdims=True)
+        cx = np.sum(b0 * uu_n[None, :, :], axis=(1, 2), keepdims=True)
+        cy = np.sum(b0 * vv_n[None, :, :], axis=(1, 2), keepdims=True)
+        resid = b0 - cx * uu_n[None, :, :] - cy * vv_n[None, :, :]
+        # Per-block robust MAD -> median across selected flat blocks
+        med = np.median(resid, axis=(1, 2), keepdims=True)
+        mads = 1.4826 * np.median(np.abs(resid - med), axis=(1, 2))
+        return float(np.median(mads))
+
+    # Global flattest 15% of valid blocks
+    v_ge = grad_energy[valid]
+    k_sel = max(4, int(math.ceil(0.15 * v_ge.size)))
+    flat_thresh = float(np.partition(v_ge, min(k_sel - 1, v_ge.size - 1))[min(k_sel - 1, v_ge.size - 1)])
+    sel = valid & (grad_energy <= flat_thresh)
+
+    sig_y = detrend_mad(y_blk[sel])
+    sig_cb = detrend_mad(cb_blk[sel])
+    sig_cr = detrend_mad(cr_blk[sel])
+
+    # Dark shadow band (10 <= meanY <= 65, uncrushed) flattest 25%
+    dark_valid = (means >= 10.0) & (means <= 65.0) & (bmin >= 2.0)
+    if int(np.sum(dark_valid)) < 4:
+        dark_valid = (means >= 8.0) & (means <= 65.0)
+    if np.sum(dark_valid) >= 4:
+        d_ge = grad_energy[dark_valid]
+        kd = max(3, int(math.ceil(0.25 * d_ge.size)))
+        d_thresh = float(np.partition(d_ge, min(kd - 1, d_ge.size - 1))[min(kd - 1, d_ge.size - 1)])
+        sig_y_dark = detrend_mad(y_blk[dark_valid & (grad_energy <= d_thresh)])
+    else:
+        sig_y_dark = sig_y
+
+    return {
+        "sigma_y": sig_y,
+        "sigma_cb": sig_cb,
+        "sigma_cr": sig_cr,
+        "sigma_y_dark": sig_y_dark,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Reference-Paired Registration & Ghosting / Alignment Residual
+# ---------------------------------------------------------------------------
+
+def _phase_correlate_shift(ref_y: np.ndarray, cand_y: np.ndarray) -> Tuple[float, float, float]:
+    """2D FFT phase correlation shift (dy, dx) + peak response in [0, 1]."""
+    h, w = ref_y.shape
+    wy = np.hanning(h).astype(np.float32)[:, None]
+    wx = np.hanning(w).astype(np.float32)[None, :]
+    win = wy * wx
+    a = (ref_y - float(np.mean(ref_y))) * win
+    b = (cand_y - float(np.mean(cand_y))) * win
+    fa = np.fft.rfft2(a)
+    fb = np.fft.rfft2(b)
+    cross = fa * np.conj(fb)
+    denom = np.abs(cross) + 1e-8
+    corr = np.fft.irfft2(cross / denom, s=(h, w))
+    idx = int(np.argmax(corr))
+    py, px = divmod(idx, w)
+    peak = float(corr[py, px])
+    dy = float(py if py <= h // 2 else py - h)
+    dx = float(px if px <= w // 2 else px - w)
+    return dy, dx, peak
+
+
+def _measure_ref_alignment(ref_rgb: np.ndarray, cand_rgb: np.ndarray) -> Dict[str, float]:
+    """Register candidate onto reference via global FFT phase correlation and score local edge NCC."""
+    # Downsample both to common working grid (max 640 px wide) for fast scale-invariant registration
+    rh, rw = ref_rgb.shape[:2]
+    work_w = min(640, rw, cand_rgb.shape[1])
+    work_h = max(64, int(round(work_w * (rh / float(rw)))))
+
+    def to_gray_work(arr: np.ndarray) -> np.ndarray:
+        im = Image.fromarray(arr).resize((work_w, work_h), Image.Resampling.BILINEAR)
+        y, _, _ = rgb_to_ycbcr_bt601(np.asarray(im, dtype=np.uint8))
+        return y
+
+    ry = to_gray_work(ref_rgb)
+    cy = to_gray_work(cand_rgb)
+
+    _, _, rmag = _sobel_gradients(ry)
+    _, _, cmag = _sobel_gradients(cy)
+
+    dy, dx, peak = _phase_correlate_shift(rmag, cmag)
+    idy, idx = int(round(dy)), int(round(dx))
+
+    # Clamp shift to <= 15% of frame (larger shifts indicate different scene framing)
+    max_dy = int(0.15 * work_h)
+    max_dx = int(0.15 * work_w)
+    if abs(idy) > max_dy or abs(idx) > max_dx:
+        idy, idx = 0, 0
+
+    # Overlap region after shifting candidate by (idy, idx)
+    y0_r = max(0, idy)
+    y1_r = min(work_h, work_h + idy)
+    x0_r = max(0, idx)
+    x1_r = min(work_w, work_w + idx)
+    y0_c = y0_r - idy
+    y1_c = y1_r - idy
+    x0_c = x0_r - idx
+    x1_c = x1_r - idx
+
+    rm = rmag[y0_r:y1_r, x0_r:x1_r]
+    cm = cmag[y0_c:y1_c, x0_c:x1_c]
+
+    # Tile-wise normalized cross-correlation on high-edge tiles (ghosting / local shift detector)
+    tile = 32
+    th = rm.shape[0] // tile
+    tw = rm.shape[1] // tile
+    nccs: List[float] = []
+    if th >= 2 and tw >= 2:
+        edge_thresh = max(float(np.percentile(rm, 60.0)), 2.0)
+        for ty in range(th):
+            for tx in range(tw):
+                rt = rm[ty * tile : (ty + 1) * tile, tx * tile : (tx + 1) * tile]
+                ct = cm[ty * tile : (ty + 1) * tile, tx * tile : (tx + 1) * tile]
+                if float(np.mean(rt)) < edge_thresh:
+                    continue
+                rt0 = rt - float(np.mean(rt))
+                ct0 = ct - float(np.mean(ct))
+                den = math.sqrt(float(np.sum(rt0 * rt0) * np.sum(ct0 * ct0)))
+                if den > 1e-5:
+                    nccs.append(float(np.sum(rt0 * ct0) / den))
+
+    mean_ncc = float(np.mean(nccs)) if nccs else 0.0
+    p10_ncc = float(np.percentile(nccs, 10.0)) if nccs else 0.0
+    outlier_pct = float(100.0 * np.mean([v < 0.55 for v in nccs])) if nccs else 0.0
+
+    # Convert shift back to reference full-res pixels
+    scale = rw / float(work_w)
+    return {
+        "align_shift_x_px": round(dx * scale, 2),
+        "align_shift_y_px": round(dy * scale, 2),
+        "align_phase_peak": round(peak, 4),
+        "align_edge_ncc_mean": round(mean_ncc, 4),
+        "align_edge_ncc_p10": round(p10_ncc, 4),
+        "ghost_tile_outlier_pct": round(outlier_pct, 2),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Full Single-Photo Metric Extraction & Parity Scoring
+# ---------------------------------------------------------------------------
+
+@dataclass
+class PhotoMetrics:
+    label: str
+    path: str
+    width: int
+    height: int
+    mean_y: float
+    mean_r: float
+    mean_g: float
+    mean_b: float
+    p1: float
+    p5: float
+    p25: float
+    p50: float
+    p75: float
+    p95: float
+    p99: float
+    lin_mean_y: float
+    lin_p50_y: float
+    dr_stops: float
+    mean_cb: float
+    mean_cr: float
+    shadow_cb: float
+    shadow_cr: float
+    mid_cb: float
+    mid_cr: float
+    hl_clip_luma_pct: float
+    hl_clip_any_ch_pct: float
+    hl_clip_all_ch_pct: float
+    shadow_crush_pct: float
+    mtf50_center: float
+    mtf50_corner: float
+    corner_sharpness_ratio: float
+    tenengrad_center: float
+    laplacian_var_center: float
+    double_edge_ratio: float
+    noise_sigma_y: float
+    noise_sigma_y_dark: float
+    noise_sigma_cb: float
+    noise_sigma_cr: float
+    exif: Dict[str, Any]
+    # Reference-paired fields (populated when reference is supplied)
+    delta_ev_lin_mean: Optional[float] = None
+    delta_ev_lin_p50: Optional[float] = None
+    delta_ev_gamma_mean: Optional[float] = None
+    shadow_delta_cb: Optional[float] = None
+    shadow_delta_cr: Optional[float] = None
+    shadow_cast_norm: Optional[float] = None
+    mid_delta_cb: Optional[float] = None
+    mid_delta_cr: Optional[float] = None
+    align_shift_x_px: Optional[float] = None
+    align_shift_y_px: Optional[float] = None
+    align_phase_peak: Optional[float] = None
+    align_registered: Optional[bool] = None
+    align_edge_ncc_mean: Optional[float] = None
+    align_edge_ncc_p10: Optional[float] = None
+    ghost_tile_outlier_pct: Optional[float] = None
+    parity_subscores: Optional[Dict[str, float]] = None
+    parity_score_10: Optional[float] = None
+
+
+def analyze_photo(
+    rgb: np.ndarray,
+    label: str,
+    path: str,
+    exif: Optional[Dict[str, Any]] = None,
+    center_crop_rgb: Optional[np.ndarray] = None,
+    corner_crop_rgb: Optional[np.ndarray] = None,
+) -> PhotoMetrics:
+    h, w = rgb.shape[:2]
+    y, cb, cr = rgb_to_ycbcr_bt601(rgb)
+
+    mean_r = float(np.mean(rgb[..., 0]))
+    mean_g = float(np.mean(rgb[..., 1]))
+    mean_b = float(np.mean(rgb[..., 2]))
+    mean_y = float(np.mean(y))
+
+    pcts = np.percentile(y, [1, 5, 25, 50, 75, 95, 99])
+    p1, p5, p25, p50, p75, p95, p99 = [float(v) for v in pcts]
+
+    y_lin = srgb_to_linear(y / 255.0)
+    lin_mean_y = float(np.mean(y_lin))
+    lin_p5 = float(srgb_to_linear(np.array([p5 / 255.0]))[0])
+    lin_p50 = float(srgb_to_linear(np.array([p50 / 255.0]))[0])
+    lin_p95 = float(srgb_to_linear(np.array([p95 / 255.0]))[0])
+    dr_stops = float(math.log2(max(lin_p95, 1e-4) / max(lin_p5, 1e-4)))
+
+    mean_cb = float(np.mean(cb))
+    mean_cr = float(np.mean(cr))
+
+    # Shadow color cast over true dark-to-lower-shadow luminance band [6, 64]
+    # (avoids diluting true shadows with midtones on bright scenes where p25 > 64)
+    sh_mask = (y >= 6.0) & (y <= 64.0)
+    if np.sum(sh_mask) < max(64, int(0.005 * y.size)):
+        sh_mask = (y >= 6.0) & (y <= max(p25, 64.0))
+    if np.sum(sh_mask) < 64:
+        sh_mask = y <= max(p25, 64.0)
+    shadow_cb = float(np.mean(cb[sh_mask])) if np.any(sh_mask) else mean_cb
+    shadow_cr = float(np.mean(cr[sh_mask])) if np.any(sh_mask) else mean_cr
+
+    mid_mask = (y > p25) & (y < p75)
+    mid_cb = float(np.mean(cb[mid_mask])) if np.any(mid_mask) else mean_cb
+    mid_cr = float(np.mean(cr[mid_mask])) if np.any(mid_mask) else mean_cr
+
+    # Clipping & shadow crush
+    hl_clip_luma_pct = float(100.0 * np.mean(y >= 253.0))
+    hl_clip_any_ch_pct = float(100.0 * np.mean(np.max(rgb, axis=2) >= 254))
+    hl_clip_all_ch_pct = float(100.0 * np.mean(np.min(rgb, axis=2) >= 254))
+    shadow_crush_pct = float(100.0 * np.mean(y <= 5.0))
+
+    # Sharpness & noise: prefer native 1:1 crop overrides if caller supplies downsampled full previews
+    if center_crop_rgb is not None:
+        yc, cbc, crc = rgb_to_ycbcr_bt601(center_crop_rgb)
+        c_stats = _measure_roi_sharpness_and_ghost(yc, max_edges=140)
+        n_stats = _measure_flat_patch_noise(yc, cbc, crc)
+    else:
+        cy0, cy1 = int(0.30 * h), int(0.70 * h)
+        cx0, cx1 = int(0.30 * w), int(0.70 * w)
+        c_stats = _measure_roi_sharpness_and_ghost(y[cy0:cy1, cx0:cx1], max_edges=140)
+        n_stats = _measure_flat_patch_noise(y, cb, cr)
+
+    if corner_crop_rgb is not None:
+        yk, _, _ = rgb_to_ycbcr_bt601(corner_crop_rgb)
+        mtf50_corner = _measure_roi_sharpness_and_ghost(yk, max_edges=80)["mtf50_cy_px"]
+    else:
+        iy, ix = int(0.05 * h), int(0.05 * w)
+        ch, cw = int(0.20 * h), int(0.20 * w)
+        corners = [
+            y[iy : iy + ch, ix : ix + cw],
+            y[iy : iy + ch, w - ix - cw : w - ix],
+            y[h - iy - ch : h - iy, ix : ix + cw],
+            y[h - iy - ch : h - iy, w - ix - cw : w - ix],
+        ]
+        corner_mtfs = []
+        for cr_roi in corners:
+            st = _measure_roi_sharpness_and_ghost(cr_roi, max_edges=60)
+            if st["mtf50_cy_px"] > 0.0:
+                corner_mtfs.append(st["mtf50_cy_px"])
+        mtf50_corner = float(np.mean(corner_mtfs)) if corner_mtfs else 0.0
+    ratio = (mtf50_corner / c_stats["mtf50_cy_px"]) if c_stats["mtf50_cy_px"] > 1e-4 else 0.0
+
+    return PhotoMetrics(
+        label=label,
+        path=path,
+        width=w,
+        height=h,
+        mean_y=round(mean_y, 2),
+        mean_r=round(mean_r, 2),
+        mean_g=round(mean_g, 2),
+        mean_b=round(mean_b, 2),
+        p1=round(p1, 2),
+        p5=round(p5, 2),
+        p25=round(p25, 2),
+        p50=round(p50, 2),
+        p75=round(p75, 2),
+        p95=round(p95, 2),
+        p99=round(p99, 2),
+        lin_mean_y=round(lin_mean_y, 5),
+        lin_p50_y=round(lin_p50, 5),
+        dr_stops=round(dr_stops, 2),
+        mean_cb=round(mean_cb, 2),
+        mean_cr=round(mean_cr, 2),
+        shadow_cb=round(shadow_cb, 2),
+        shadow_cr=round(shadow_cr, 2),
+        mid_cb=round(mid_cb, 2),
+        mid_cr=round(mid_cr, 2),
+        hl_clip_luma_pct=round(hl_clip_luma_pct, 3),
+        hl_clip_any_ch_pct=round(hl_clip_any_ch_pct, 3),
+        hl_clip_all_ch_pct=round(hl_clip_all_ch_pct, 3),
+        shadow_crush_pct=round(shadow_crush_pct, 3),
+        mtf50_center=round(c_stats["mtf50_cy_px"], 4),
+        mtf50_corner=round(mtf50_corner, 4),
+        corner_sharpness_ratio=round(ratio, 3),
+        tenengrad_center=round(c_stats["tenengrad"], 2),
+        laplacian_var_center=round(c_stats["laplacian_var"], 2),
+        double_edge_ratio=round(c_stats["double_edge_ratio"], 4),
+        noise_sigma_y=round(n_stats["sigma_y"], 3),
+        noise_sigma_y_dark=round(n_stats["sigma_y_dark"], 3),
+        noise_sigma_cb=round(n_stats["sigma_cb"], 3),
+        noise_sigma_cr=round(n_stats["sigma_cr"], 3),
+        exif=exif or {},
+    )
+
+
+def score_against_reference(
+    cand: PhotoMetrics,
+    ref: PhotoMetrics,
+    cand_rgb: np.ndarray,
+    ref_rgb: np.ndarray,
+    is_self: bool = False,
+) -> PhotoMetrics:
+    """Populate reference-paired deltas and calibrated 0..10 objective parity subscores."""
+    cand.delta_ev_lin_mean = round(
+        math.log2(max(cand.lin_mean_y, 1e-5) / max(ref.lin_mean_y, 1e-5)), 3
+    )
+    cand.delta_ev_lin_p50 = round(
+        math.log2(max(cand.lin_p50_y, 1e-5) / max(ref.lin_p50_y, 1e-5)), 3
+    )
+    cand.delta_ev_gamma_mean = round(
+        math.log2(max(cand.mean_y, 1e-3) / max(ref.mean_y, 1e-3)), 3
+    )
+
+    cand.shadow_delta_cb = round(cand.shadow_cb - ref.shadow_cb, 2)
+    cand.shadow_delta_cr = round(cand.shadow_cr - ref.shadow_cr, 2)
+    cand.shadow_cast_norm = round(math.hypot(cand.shadow_delta_cb, cand.shadow_delta_cr), 2)
+    cand.mid_delta_cb = round(cand.mid_cb - ref.mid_cb, 2)
+    cand.mid_delta_cr = round(cand.mid_cr - ref.mid_cr, 2)
+
+    if is_self:
+        cand.align_shift_x_px = 0.0
+        cand.align_shift_y_px = 0.0
+        cand.align_phase_peak = 1.0
+        cand.align_registered = True
+        cand.align_edge_ncc_mean = 1.0
+        cand.align_edge_ncc_p10 = 1.0
+        cand.ghost_tile_outlier_pct = 0.0
+    else:
+        al = _measure_ref_alignment(ref_rgb, cand_rgb)
+        cand.align_shift_x_px = al["align_shift_x_px"]
+        cand.align_shift_y_px = al["align_shift_y_px"]
+        cand.align_phase_peak = al["align_phase_peak"]
+        cand.align_registered = bool(al["align_phase_peak"] >= 0.08)
+        cand.align_edge_ncc_mean = al["align_edge_ncc_mean"]
+        cand.align_edge_ncc_p10 = al["align_edge_ncc_p10"]
+        cand.ghost_tile_outlier_pct = al["ghost_tile_outlier_pct"]
+
+    # Objective sub-scores (0..10; 10.0 = parity with or cleaner than reference)
+    # 1. Exposure parity: penalize |dEV_lin_mean| and |dEV_lin_p50| (1.0 EV off -> ~6.5, 2.0 EV -> ~3.0)
+    ev_err = 0.55 * abs(cand.delta_ev_lin_mean) + 0.45 * abs(cand.delta_ev_lin_p50)
+    s_exp = float(np.clip(10.0 - 3.0 * ev_err, 0.0, 10.0))
+
+    # 2. Dynamic range & tone curve (black-point lift/crush + highlight clip excess + p95/p5 match)
+    p5_err = abs(cand.p5 - ref.p5) / 15.0
+    p95_err = abs(cand.p95 - ref.p95) / 45.0
+    clip_excess = max(0.0, cand.hl_clip_any_ch_pct - ref.hl_clip_any_ch_pct) * 0.6
+    crush_excess = max(0.0, cand.shadow_crush_pct - ref.shadow_crush_pct) * 0.25
+    s_dr = float(np.clip(10.0 - 2.2 * p5_err - 2.2 * p95_err - clip_excess - crush_excess, 0.0, 10.0))
+
+    # 3. Color & shadow WB parity
+    mid_cast = math.hypot(cand.mid_delta_cb, cand.mid_delta_cr)
+    s_color = float(np.clip(10.0 - 0.55 * cand.shadow_cast_norm - 0.45 * mid_cast, 0.0, 10.0))
+
+    # 4. Sharpness parity (MTF50 center + corner ratio vs reference)
+    if ref.mtf50_center > 1e-4:
+        c_ratio = min(cand.mtf50_center / ref.mtf50_center, 1.10)
+    else:
+        c_ratio = 1.0
+    if ref.mtf50_corner > 1e-4:
+        k_ratio = min(cand.mtf50_corner / ref.mtf50_corner, 1.10)
+    else:
+        k_ratio = c_ratio
+    sharp_rel = 0.70 * min(c_ratio, 1.0) + 0.30 * min(k_ratio, 1.0)
+    s_sharp = float(np.clip(10.0 * sharp_rel, 0.0, 10.0))
+
+    # 5. Noise control parity (penalize excess sigma_Y, dark sigma_Y, chroma sigma vs ref)
+    ny_ex = max(0.0, cand.noise_sigma_y - ref.noise_sigma_y)
+    nyd_ex = max(0.0, cand.noise_sigma_y_dark - ref.noise_sigma_y_dark)
+    nc_ex = max(0.0, (cand.noise_sigma_cb + cand.noise_sigma_cr) - (ref.noise_sigma_cb + ref.noise_sigma_cr))
+    s_noise = float(np.clip(10.0 - 1.1 * ny_ex - 0.7 * nyd_ex - 0.9 * nc_ex, 0.0, 10.0))
+
+    # 6. Ghosting & alignment parity (single-frame monotonic double-edge;
+    #    apply paired pixel tile-NCC penalty ONLY when phase correlation confirms registration!)
+    de_pen = max(0.0, cand.double_edge_ratio - max(ref.double_edge_ratio, 0.08)) * 18.0
+    if cand.align_registered:
+        ncc_pen = max(0.0, 0.85 - cand.align_edge_ncc_mean) * 8.0
+        out_pen = max(0.0, cand.ghost_tile_outlier_pct - 10.0) * 0.08
+    else:
+        ncc_pen = 0.0
+        out_pen = 0.0
+    s_ghost = float(np.clip(10.0 - de_pen - ncc_pen - out_pen, 0.0, 10.0))
+
+    subs = {
+        "exposure": round(s_exp, 2),
+        "dynamic_range": round(s_dr, 2),
+        "color_wb": round(s_color, 2),
+        "sharpness": round(s_sharp, 2),
+        "noise": round(s_noise, 2),
+        "alignment_ghost": round(s_ghost, 2),
+    }
+    cand.parity_subscores = subs
+    cand.parity_score_10 = round(sum(subs.values()) / float(len(subs)), 2)
+    return cand
+
+
+# ---------------------------------------------------------------------------
+# Automated Blind-Audit Crop & Contact Grid Generator
+# ---------------------------------------------------------------------------
+
+def _pick_auto_rois(ref_rgb: np.ndarray, crop_size: int) -> Dict[str, Tuple[float, float]]:
+    """Choose 5 normalized (cx, cy) ROI centers from reference photo."""
+    h, w = ref_rgb.shape[:2]
+    y, _, _ = rgb_to_ycbcr_bt601(ref_rgb)
+    _, _, mag = _sobel_gradients(y)
+
+    cs = min(crop_size, h // 2, w // 2)
+    half_y = cs / (2.0 * h)
+    half_x = cs / (2.0 * w)
+
+    # Scan coarse grid of candidate windows
+    grid_n = 7
+    ys = np.linspace(half_y + 0.02, 1.0 - half_y - 0.02, grid_n)
+    xs = np.linspace(half_x + 0.02, 1.0 - half_x - 0.02, grid_n)
+
+    best_detail = (0.5, 0.45)
+    best_detail_val = -1.0
+    best_shadow = (0.35, 0.72)
+    best_shadow_val = -1.0
+    best_hl = (0.55, 0.25)
+    best_hl_val = -1.0
+
+    for cy_f in ys:
+        for cx_f in xs:
+            y0 = max(0, int(round(cy_f * h - cs / 2)))
+            x0 = max(0, int(round(cx_f * w - cs / 2)))
+            patch_y = y[y0 : y0 + cs, x0 : x0 + cs]
+            patch_m = mag[y0 : y0 + cs, x0 : x0 + cs]
+            my = float(np.mean(patch_y))
+            mm = float(np.mean(patch_m))
+            p95 = float(np.percentile(patch_y, 95.0))
+
+            # Detail: strongest edge energy away from dead center
+            if mm > best_detail_val:
+                best_detail_val = mm
+                best_detail = (float(cx_f), float(cy_f))
+
+            # Shadow: low meanY (10..70) with some structure (not flat black)
+            if 8.0 <= my <= 75.0:
+                score_sh = (80.0 - my) + 2.0 * min(mm, 15.0)
+                if score_sh > best_shadow_val:
+                    best_shadow_val = score_sh
+                    best_shadow = (float(cx_f), float(cy_f))
+
+            # Highlight: high p95 + strong contrast
+            score_hl = p95 + 1.5 * min(mm, 20.0)
+            if score_hl > best_hl_val:
+                best_hl_val = score_hl
+                best_hl = (float(cx_f), float(cy_f))
+
+    return {
+        "center": (0.50, 0.50),
+        "detail": best_detail,
+        "shadow": best_shadow,
+        "highlight": best_hl,
+        "corner": (min(0.85, 1.0 - half_x - 0.03), min(0.85, 1.0 - half_y - 0.03)),
+    }
+
+
+def _extract_crop(rgb: np.ndarray, cx_f: float, cy_f: float, crop_size: int) -> Image.Image:
+    h, w = rgb.shape[:2]
+    cs = min(crop_size, h, w)
+    x0 = int(np.clip(round(cx_f * w - cs / 2), 0, max(0, w - cs)))
+    y0 = int(np.clip(round(cy_f * h - cs / 2), 0, max(0, h - cs)))
+    crop = rgb[y0 : y0 + cs, x0 : x0 + cs]
+    return Image.fromarray(crop)
+
+
+def generate_blind_package(
+    samples: Sequence[Tuple[str, np.ndarray]],
+    ref_rgb: np.ndarray,
+    blind_dir: pathlib.Path,
+    key_out: pathlib.Path,
+    prefix: str = "S",
+    crop_size: int = 512,
+    full_max_dim: int = 1600,
+    seed: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Emit EXIF-stripped anonymized full PNGs, 1:1 crops, contact grid, and sealed key JSON."""
+    blind_dir.mkdir(parents=True, exist_ok=True)
+    rois = _pick_auto_rois(ref_rgb, crop_size)
+
+    order = list(range(len(samples)))
+    if seed is not None:
+        rng = random.Random(seed)
+        rng.shuffle(order)
+
+    mapping: Dict[str, str] = {}
+    crops_by_id: Dict[str, Dict[str, Image.Image]] = {}
+    ids: List[str] = []
+
+    for out_idx, src_idx in enumerate(order, 1):
+        label, rgb = samples[src_idx]
+        cid = f"{prefix}{out_idx}"
+        ids.append(cid)
+        mapping[cid] = label
+
+        # Save metadata-free full preview PNG (capped to full_max_dim on long edge)
+        im_full = Image.fromarray(rgb)
+        if full_max_dim > 0 and max(im_full.size) > full_max_dim:
+            im_full.thumbnail((full_max_dim, full_max_dim), Image.Resampling.LANCZOS)
+        im_full.save(blind_dir / f"sample_{cid}_full.png", format="PNG")
+
+        crops_by_id[cid] = {}
+        for roi_name, (cx_f, cy_f) in rois.items():
+            cr_im = _extract_crop(rgb, cx_f, cy_f, crop_size)
+            cr_im.save(blind_dir / f"sample_{cid}_crop_{roi_name}.png", format="PNG")
+            crops_by_id[cid][roi_name] = cr_im
+
+    # Build side-by-side contact sheet grid (rows = ROIs, cols = anonymized sample IDs)
+    roi_names = list(rois.keys())
+    thumb = min(320, crop_size)
+    pad = 8
+    header_h = 34
+    label_w = 110
+    grid_w = label_w + len(ids) * (thumb + pad) + pad
+    grid_h = header_h + len(roi_names) * (thumb + pad) + pad
+    grid = Image.new("RGB", (grid_w, grid_h), (24, 24, 24))
+    draw = ImageDraw.Draw(grid)
+    font = ImageFont.load_default()
+
+    for col, cid in enumerate(ids):
+        x = label_w + pad + col * (thumb + pad)
+        draw.text((x + thumb // 2 - 14, 10), cid, fill=(240, 240, 240), font=font)
+
+    for row, roi_name in enumerate(roi_names):
+        y = header_h + pad + row * (thumb + pad)
+        draw.text((10, y + thumb // 2 - 6), roi_name, fill=(220, 220, 220), font=font)
+        for col, cid in enumerate(ids):
+            x = label_w + pad + col * (thumb + pad)
+            tile_im = crops_by_id[cid][roi_name].resize((thumb, thumb), Image.Resampling.LANCZOS)
+            grid.paste(tile_im, (x, y))
+
+    grid_path = blind_dir / "blind_contact_grid.png"
+    grid.save(grid_path, format="PNG")
+
+    # Write sealed key outside blind_dir
+    key_out.parent.mkdir(parents=True, exist_ok=True)
+    key_payload = {
+        "prefix": prefix,
+        "seed": seed,
+        "crop_size": crop_size,
+        "rois_normalized": {k: [round(v[0], 4), round(v[1], 4)] for k, v in rois.items()},
+        "mapping": mapping,
+        "contact_grid": str(grid_path),
+    }
+    key_out.write_text(json.dumps(key_payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return key_payload
+
+
+# ---------------------------------------------------------------------------
+# Report Formatting (Markdown + JSON)
+# ---------------------------------------------------------------------------
+
+def format_markdown_table(metrics_list: Sequence[PhotoMetrics], ref_label: Optional[str]) -> str:
+    hdr = (
+        "| Sample | Res | MeanY | p5 / p50 / p95 | dEV (lin/p50) | "
+        "Shadow dCb/dCr | MTF50 C/K (cy/px) | Noise Y/Dark/C | HLClip% | "
+        "DoubleEdge / NCC | ObjParity/10 |"
+    )
+    sep = "| --- | :---: | ---: | :---: | :---: | :---: | :---: | :---: | ---: | :---: | ---: |"
+    rows = [hdr, sep]
+    for m in metrics_list:
+        tag = f"**{m.label}** (REF)" if m.label == ref_label else m.label
+        dev_str = (
+            f"{m.delta_ev_lin_mean:+.2f} / {m.delta_ev_lin_p50:+.2f}"
+            if m.delta_ev_lin_mean is not None and m.delta_ev_lin_p50 is not None
+            else "-"
+        )
+        sh_str = (
+            f"{m.shadow_delta_cb:+.1f} / {m.shadow_delta_cr:+.1f}"
+            if m.shadow_delta_cb is not None and m.shadow_delta_cr is not None
+            else f"{m.shadow_cb:.1f} / {m.shadow_cr:.1f}"
+        )
+        mtf_str = f"{m.mtf50_center:.3f} / {m.mtf50_corner:.3f}"
+        noise_str = f"{m.noise_sigma_y:.2f} / {m.noise_sigma_y_dark:.2f} / {0.5*(m.noise_sigma_cb+m.noise_sigma_cr):.2f}"
+        if m.align_registered and m.align_edge_ncc_mean is not None:
+            ghost_str = f"{m.double_edge_ratio:.3f} / {m.align_edge_ncc_mean:.3f}"
+        else:
+            ghost_str = f"{m.double_edge_ratio:.3f} / N/R"
+        score_str = f"**{m.parity_score_10:.2f}**" if m.parity_score_10 is not None else "-"
+        rows.append(
+            f"| {tag} | {m.width}x{m.height} | {m.mean_y:.1f} | "
+            f"{m.p5:.1f} / {m.p50:.1f} / {m.p95:.1f} | {dev_str} | "
+            f"{sh_str} | {mtf_str} | {noise_str} | {m.hl_clip_any_ch_pct:.2f}% | "
+            f"{ghost_str} | {score_str} |"
+        )
+    return "\n".join(rows)
+
+
+def _parse_labeled_arg(spec: str) -> Tuple[str, pathlib.Path]:
+    # Support "label=path" (ignoring Windows drive colon "C:\...")
+    if "=" in spec:
+        idx = spec.index("=")
+        label = spec[:idx].strip()
+        p = pathlib.Path(spec[idx + 1 :].strip())
+        if label:
+            return label, p
+    p = pathlib.Path(spec)
+    return p.stem, p
+
+
+def evaluate_scene(
+    ref_entry: Dict[str, Any],
+    cand_entries: Sequence[Dict[str, Any]],
+    blind_out: Optional[pathlib.Path] = None,
+    key_out: Optional[pathlib.Path] = None,
+    blind_prefix: str = "S",
+    crop_size: int = 512,
+    seed: Optional[int] = None,
+) -> Tuple[List[PhotoMetrics], Optional[Dict[str, Any]]]:
+    """Evaluate one scene (reference + N candidates) with optional native 1:1 crop overrides."""
+    def _load_opt(entry: Dict[str, Any], key: str) -> Optional[np.ndarray]:
+        val = entry.get(key)
+        if not val:
+            return None
+        arr, _ = load_image_rgb(pathlib.Path(val))
+        return arr
+
+    ref_label = ref_entry["label"]
+    ref_path = pathlib.Path(ref_entry["path"])
+    ref_rgb, ref_exif = load_image_rgb(ref_path)
+    ref_m = analyze_photo(
+        ref_rgb,
+        ref_label,
+        str(ref_path),
+        ref_exif,
+        center_crop_rgb=_load_opt(ref_entry, "crop_center"),
+        corner_crop_rgb=_load_opt(ref_entry, "crop_corner"),
+    )
+    score_against_reference(ref_m, ref_m, ref_rgb, ref_rgb, is_self=True)
+
+    loaded_samples: List[Tuple[str, np.ndarray]] = [(ref_label, ref_rgb)]
+    metrics_list: List[PhotoMetrics] = [ref_m]
+
+    for entry in cand_entries:
+        clabel = entry["label"]
+        cpath = pathlib.Path(entry["path"])
+        crgb, cexif = load_image_rgb(cpath)
+        cm = analyze_photo(
+            crgb,
+            clabel,
+            str(cpath),
+            cexif,
+            center_crop_rgb=_load_opt(entry, "crop_center"),
+            corner_crop_rgb=_load_opt(entry, "crop_corner"),
+        )
+        score_against_reference(cm, ref_m, crgb, ref_rgb, is_self=False)
+        loaded_samples.append((clabel, crgb))
+        metrics_list.append(cm)
+
+    blind_info = None
+    if blind_out is not None:
+        kp = key_out or (blind_out.parent / f"{blind_out.name}_sealed_key.json")
+        blind_info = generate_blind_package(
+            loaded_samples,
+            ref_rgb,
+            blind_out,
+            kp,
+            prefix=blind_prefix,
+            crop_size=crop_size,
+            seed=seed,
+        )
+    return metrics_list, blind_info
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(
+        description="Automated multi-scene Camera IQ evaluation & blind-audit crop generator"
+    )
+    ap.add_argument(
+        "--manifest",
+        type=pathlib.Path,
+        help="Multi-scene JSON manifest: {'scenes': [{'name':..., 'ref': {'label','path',...}, 'cands': [...]}]}",
+    )
+    ap.add_argument(
+        "--ref",
+        help="Single-scene reference photo as 'label=path' or 'path' (e.g. AndroidStock=ref.png)",
+    )
+    ap.add_argument(
+        "--cand",
+        action="append",
+        default=[],
+        help="Single-scene candidate photo as 'label=path' or 'path' (repeatable)",
+    )
+    ap.add_argument("--json-out", type=pathlib.Path, help="Write full JSON metrics report")
+    ap.add_argument("--md-out", type=pathlib.Path, help="Write Markdown summary table")
+    ap.add_argument("--blind-out", type=pathlib.Path, help="Generate anonymized blind-audit dir + contact grid")
+    ap.add_argument("--key-out", type=pathlib.Path, help="Sealed mapping key JSON path (keep outside --blind-out)")
+    ap.add_argument("--blind-prefix", default="S", help="Prefix for blind sample IDs (default: S)")
+    ap.add_argument("--crop-size", type=int, default=512, help="1:1 crop square size in pixels (default: 512)")
+    ap.add_argument("--seed", type=int, default=None, help="Optional shuffle seed for blind sample order")
+    args = ap.parse_args(argv)
+
+    if args.manifest:
+        spec = json.loads(args.manifest.read_text(encoding="utf-8"))
+        md_blocks: List[str] = []
+        scene_reports: List[Dict[str, Any]] = []
+        agg_scores: Dict[str, List[float]] = {}
+        for sidx, sc in enumerate(spec.get("scenes", [])):
+            sname = sc.get("name", f"scene_{sidx + 1}")
+            sb_out = (args.blind_out / sname) if args.blind_out else None
+            sk_out = (args.blind_out.parent / f"{args.blind_out.name}_{sname}_key.json") if args.blind_out else None
+            mlist, binfo = evaluate_scene(
+                sc["ref"],
+                sc.get("cands", []),
+                blind_out=sb_out,
+                key_out=sk_out,
+                blind_prefix=sc.get("blind_prefix", args.blind_prefix),
+                crop_size=sc.get("crop_size", args.crop_size),
+                seed=args.seed,
+            )
+            md_blocks.append(f"### Scene: {sname}\n" + format_markdown_table(mlist, sc["ref"]["label"]))
+            scene_reports.append({
+                "name": sname,
+                "reference": sc["ref"]["label"],
+                "samples": [asdict(m) for m in mlist],
+                "blind_package": binfo,
+            })
+            for m in mlist:
+                if m.parity_score_10 is not None:
+                    agg_scores.setdefault(m.label, []).append(m.parity_score_10)
+        if len(scene_reports) > 1:
+            agg_rows = ["### Multi-Scene Mean Objective Parity", "| Sample | Scenes | Mean ObjParity/10 |", "| --- | ---: | ---: |"]
+            for lbl, vals in sorted(agg_scores.items(), key=lambda kv: -float(np.mean(kv[1]))):
+                agg_rows.append(f"| {lbl} | {len(vals)} | **{float(np.mean(vals)):.2f}** |")
+            md_blocks.append("\n".join(agg_rows))
+        md = "\n\n".join(md_blocks)
+        print(md)
+        if args.md_out:
+            args.md_out.parent.mkdir(parents=True, exist_ok=True)
+            args.md_out.write_text(md + "\n", encoding="utf-8")
+        if args.json_out:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(json.dumps({"scenes": scene_reports}, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        return 0
+
+    if not args.ref:
+        ap.error("either --ref or --manifest is required")
+
+    ref_label, ref_path = _parse_labeled_arg(args.ref)
+    cand_entries = [{"label": l, "path": str(p)} for l, p in (_parse_labeled_arg(c) for c in args.cand)]
+    metrics_list, blind_info = evaluate_scene(
+        {"label": ref_label, "path": str(ref_path)},
+        cand_entries,
+        blind_out=args.blind_out,
+        key_out=args.key_out,
+        blind_prefix=args.blind_prefix,
+        crop_size=args.crop_size,
+        seed=args.seed,
+    )
+
+    md = format_markdown_table(metrics_list, ref_label)
+    print(md)
+
+    if args.md_out:
+        args.md_out.parent.mkdir(parents=True, exist_ok=True)
+        args.md_out.write_text(md + "\n", encoding="utf-8")
+
+    if args.json_out:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "reference": ref_label,
+            "samples": [asdict(m) for m in metrics_list],
+            "blind_package": blind_info,
+        }
+        args.json_out.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
