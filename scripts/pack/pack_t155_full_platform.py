@@ -2130,6 +2130,8 @@ def main(argv: list[str] | None = None) -> int:
         "redwood_gnssd_bytes": rmeta["redwood_gnssd_bytes"],
         "location_dylib_sha": rmeta["location_dylib_sha"],
         "location_dylib_bytes": rmeta["location_dylib_bytes"],
+        "sensors_dylib_sha": rmeta.get("sensors_dylib_sha", ""),
+        "sensors_dylib_bytes": rmeta.get("sensors_dylib_bytes", 0),
         "nfcd_bridge_sha": rmeta["nfcd_bridge_sha"],
         "nfcd_bridge_bytes": rmeta["nfcd_bridge_bytes"],
         "fp_dylib_sha": rmeta["fp_dylib_sha"],
