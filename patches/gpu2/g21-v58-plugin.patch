@@ -1,0 +1,37 @@
+--- a/g1-RedwoodMetalPlugin.mm
++++ b/g1-RedwoodMetalPlugin.mm
+@@ -365,6 +365,14 @@
+     if (bootArgSet("gpu-rs-sync=1")) setenv("NATIVE_METAL_RS_SYNC_WAIT", "1", 1);
+     else if (bootArgSet("gpu-rs-sync=0")) setenv("NATIVE_METAL_RS_SYNC_WAIT", "0", 1);
+     else setenv("NATIVE_METAL_RS_SYNC_WAIT", "0", 0);
++
++    // G19/v36r2 (M18-2 + T14-1r2): iOS 26+ no-op sys_dcache_flush skip (rollback gpu-surface-flush=1)
++    // + Turnip CLOCK_MONOTONIC_RAW rollback (tu-clock-uptime=1). T14-2/T14-3 removed (#845).
++    if (bootArgSet("gpu-surface-flush=1")) setenv("NATIVE_METAL_SURFACE_FLUSH", "1", 1);
++    else setenv("NATIVE_METAL_SURFACE_FLUSH", "0", 0);
++
++    if (bootArgSet("tu-clock-uptime=1")) setenv("TU_DARWIN_CLOCK_UPTIME", "1", 1);
++    else setenv("TU_DARWIN_CLOCK_UPTIME", "0", 0);
+ 
+     // G10-M1 (Plan B): Allow iOS frameworks (e.g. VectorKit / MapKit.SnapshotService) that omit
+     // MTLTextureUsageRenderTarget on single-sample color-renderable textures to render cleanly.
+@@ -748,7 +756,7 @@
+                                            ? parsePrimeDelaySeconds(primeDelayBuf)
+                                            : 90u;
+         const bool primeEnabled = !bootArgSet("gpu-prime=0") && !gCacheDirectory.empty();
+-        consoleLog("redwood-metal: backboardd opened AdrenoMetal a4f768f6+PR79+PR84 G11-v24+G12-v25+G13-v26+G14-v27 + m2v 87a869f7+0001..0014+0096 (cache=%s TU_DEBUG=%s TU_AUTOTUNE=%s BLOCK_MB=%s DYN_FB=%s INLINE=%s PASS_FUSION=%s FB_INPASS=%s FB_GMEM=%s LENIENT_ATT=%s LAZY_STAGING=%s TRIM=%s IDLE_MS=%s LOW_MB=%s HOST_IMPORT=%s PRIME=%u/%us SYS_CACHE=%u PRIME_YIELD=%s RS_SYNC=%s LR_GMEM=%s)\n",
++        consoleLog("redwood-metal: backboardd opened AdrenoMetal a4f768f6+PR79+PR84+PR88+PR89 G11-v24+G12-v25+G13-v26+G14-v27+G19-v36r2+G20r3-v58+G21-v58 + m2v 87a869f7+0001..0014+0096 (cache=%s TU_DEBUG=%s TU_AUTOTUNE=%s BLOCK_MB=%s DYN_FB=%s INLINE=%s PASS_FUSION=%s FB_INPASS=%s FB_GMEM=%s LENIENT_ATT=%s LAZY_STAGING=%s TRIM=%s IDLE_MS=%s LOW_MB=%s HOST_IMPORT=%s PRIME=%u/%us SYS_CACHE=%u PRIME_YIELD=%s RS_SYNC=%s LR_GMEM=%s SFLUSH=%s CLKU=%s)\n",
+                    gCacheDirectory.c_str(), getenv("TU_DEBUG") ?: "", getenv("TU_AUTOTUNE_ALGO") ?: "bw",
+                    getenv("M2V_BLOCK_MB") ?: "4", getenv("METAL2VULKAN_DYN_FEEDBACK_LOOP") ?: "1",
+                    getenv("METAL2VULKAN_INLINE_ENCODE") ?: "0", getenv("METAL2VULKAN_PASS_FUSION") ?: "0",
+@@ -760,7 +768,9 @@
+                    primeEnabled ? 1u : 0u, primeDelaySec, gFillsSystemCache ? 1u : 0u,
+                    getenv("NATIVE_METAL_PRIME_YIELD") ?: "1",
+                    getenv("NATIVE_METAL_RS_SYNC_WAIT") ?: "0",
+-                   getenv("TU_AUTOTUNE_LOCAL_READ_GMEM") ?: "1");
++                   getenv("TU_AUTOTUNE_LOCAL_READ_GMEM") ?: "1",
++                   getenv("NATIVE_METAL_SURFACE_FLUSH") ?: "0",
++                   getenv("TU_DARWIN_CLOCK_UPTIME") ?: "0");
+         pthread_t mon;
+         if (pthread_create(&mon, nullptr, [](void *) -> void * {
+                 pthread_setname_np("redwood-metal-telemetry");

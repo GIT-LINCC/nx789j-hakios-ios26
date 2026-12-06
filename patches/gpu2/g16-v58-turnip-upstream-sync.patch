@@ -1,0 +1,528 @@
+--- a/src/freedreno/vulkan/tu_descriptor_set.h
++++ b/src/freedreno/vulkan/tu_descriptor_set.h
+@@ -28,11 +28,11 @@
+  */
+ #define MAX_SET_SIZE ((1 << 28) * 4)
+ 
+-/* The vma heap reserves 0 to mean NULL; we have to offset by some amount to
+- * ensure we can allocate the entire BO without hitting zero. The actual
+- * amount doesn't matter.
++/* The bindless base address of a descriptor set must be 64-byte aligned.
++ * Otherwise the hardware reads descriptors from the wrong place.
++ * (Upstream Mesa cd38201d / T16-1)
+  */
+-#define TU_POOL_HEAP_OFFSET 32
++#define TU_DESCRIPTOR_SET_ALIGNMENT (4 * FDL6_TEX_CONST_DWORDS)
+ 
+ struct tu_descriptor_set_binding_layout
+ {
+--- a/src/freedreno/vulkan/tu_descriptor_set.cc
++++ b/src/freedreno/vulkan/tu_descriptor_set.cc
+@@ -39,6 +39,39 @@
+ pool_base(struct tu_descriptor_pool *pool)
+ {
+    return pool->host_bo ?: (uint8_t *) pool->bo->map;
++}
++
++/* util_vma_heap uses 0 for a failed allocation, so heap offsets start at TU_POOL_HEAP_START instead of 0.
++ * TU_POOL_HEAP_START is intentionally huge, to quickly detect any leaks of it, and it is a multiple of
++ * TU_DESCRIPTOR_SET_ALIGNMENT, so an aligned heap offset is an aligned BO offset.
++ * (Upstream Mesa 09a0d205 + cd38201d / T16-1)
++ */
++#define TU_POOL_HEAP_START 0xc0ffee0000000000ull
++
++static void
++tu_descriptor_pool_heap_init(struct tu_descriptor_pool *pool, uint64_t size)
++{
++   util_vma_heap_init(&pool->bo_heap, TU_POOL_HEAP_START, size);
++   pool->bo_heap.alloc_high = false;
++}
++
++static VkResult
++tu_descriptor_pool_heap_alloc(struct tu_descriptor_pool *pool, uint32_t size, uint32_t *offset)
++{
++   uint64_t addr = util_vma_heap_alloc(&pool->bo_heap, size, TU_DESCRIPTOR_SET_ALIGNMENT);
++   if (!addr) {
++      return pool->bo_heap.free_size >= size ? VK_ERROR_FRAGMENTED_POOL : VK_ERROR_OUT_OF_POOL_MEMORY;
++   }
++
++   assert(addr >= TU_POOL_HEAP_START && addr + size <= TU_POOL_HEAP_START + pool->size);
++   *offset = addr - TU_POOL_HEAP_START;
++   return VK_SUCCESS;
++}
++
++static void
++tu_descriptor_pool_heap_free(struct tu_descriptor_pool *pool, uint32_t offset, uint32_t size)
++{
++   util_vma_heap_free(&pool->bo_heap, TU_POOL_HEAP_START + offset, size);
+ }
+ 
+ static uint32_t
+@@ -654,14 +687,12 @@
+       uint64_t current_offset = pool->current_offset;
+ 
+       if (!pool->host_memory_base) {
+-         uint64_t pool_vma_offset =
+-            util_vma_heap_alloc(&pool->bo_heap, set->size, 1);
+-         if (!pool_vma_offset)
+-            return VK_ERROR_FRAGMENTED_POOL;
+-
+-         assert(pool_vma_offset >= TU_POOL_HEAP_OFFSET &&
+-                pool_vma_offset <= pool->size + TU_POOL_HEAP_OFFSET);
+-         set->offset = pool_vma_offset - TU_POOL_HEAP_OFFSET;
++         VkResult result = tu_descriptor_pool_heap_alloc(pool, set->size, &set->offset);
++         if (result != VK_SUCCESS) {
++            vk_object_free(&device->vk, NULL, set);
++            return result;
++         }
++
+          current_offset = set->offset;
+       } else {
+          if (current_offset + set->size > pool->size)
+@@ -670,6 +701,7 @@
+          pool->current_offset += set->size;
+       }
+ 
++      assert(current_offset % TU_DESCRIPTOR_SET_ALIGNMENT == 0);
+       set->mapped_ptr = (uint32_t*)(pool_base(pool) + current_offset);
+       set->va = pool->host_bo ? 0 : pool->bo->iova + current_offset;
+    }
+@@ -709,11 +741,8 @@
+ {
+    assert(!pool->host_memory_base);
+ 
+-   if (set->size) {
+-      util_vma_heap_free(&pool->bo_heap,
+-                         (uint64_t) set->offset + TU_POOL_HEAP_OFFSET,
+-                         set->size);
+-   }
++   if (set->size)
++      tu_descriptor_pool_heap_free(pool, set->offset, set->size);
+ 
+    pool->entry_count--;
+    vk_object_free(&device->vk, NULL, set);
+@@ -801,9 +830,7 @@
+       pool->host_memory_end = (uint8_t*)pool + size;
+    } else {
+       if (bo_size) {
+-         util_vma_heap_init(&pool->bo_heap, TU_POOL_HEAP_OFFSET,
+-                            bo_size + TU_POOL_HEAP_OFFSET);
+-         pool->bo_heap.alloc_high = false;
++         tu_descriptor_pool_heap_init(pool, bo_size);
+       }
+    }
+ 
+@@ -898,8 +925,7 @@
+ 
+    if (!pool->host_memory_base && pool->size) {
+       util_vma_heap_finish(&pool->bo_heap);
+-      util_vma_heap_init(&pool->bo_heap, TU_POOL_HEAP_OFFSET,
+-                         pool->size + TU_POOL_HEAP_OFFSET);
++      tu_descriptor_pool_heap_init(pool, pool->size);
+    }
+ 
+    pool->entry_count = 0;
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -466,7 +466,8 @@
+ 
+    struct tu_shader *shaders[MESA_SHADER_STAGES];
+ 
+-   struct tu_program_state program;
++   /* Upstream Mesa 2cf3bd78 (T16-2): avoid ~9 KB memcpy per vkCmdBindPipeline. */
++   const struct tu_program_state *program;
+ 
+    struct tu_render_pass_state rp;
+ 
+@@ -989,6 +990,9 @@
+ tu7_set_thread_both_patchpoint(struct tu_cmd_buffer *cmd,
+                                struct tu_cs *cs);
+ 
++void
++tu7_wait_for_rb_done(struct tu_cs *cs, enum cp_thread threads, bool clear);
++
+ /* For bin offsetting we want to do "Euclidean division," where the remainder
+  * (i.e. the offset of the bin) is always positive. Unfortunately C/C++
+  * remainder and division don't do this, so we have to implement it ourselves.
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -99,7 +99,7 @@
+ }
+ 
+ static void
+-tu_wait_for_rb_done(struct tu_cs *cs, uint32_t onchip_addr, uint32_t seqno)
++tu_emit_rb_done_ts(struct tu_cs *cs, uint32_t onchip_addr, uint32_t value)
+ {
+    tu_cs_emit_pkt7(cs, CP_EVENT_WRITE7, 4);
+    tu_cs_emit(cs, CP_EVENT_WRITE7_0(
+@@ -108,7 +108,13 @@
+       .write_dst = EV_DST_ONCHIP,
+       .write_enabled = true).value);
+    tu_cs_emit_qw(cs, onchip_addr);
+-   tu_cs_emit(cs, seqno);
++   tu_cs_emit(cs, value);
++}
++
++static void
++tu_wait_for_rb_done(struct tu_cs *cs, uint32_t onchip_addr, uint32_t seqno, bool clear)
++{
++   tu_emit_rb_done_ts(cs, onchip_addr, seqno);
+ 
+    tu_cs_emit_pkt7(cs, CP_WAIT_REG_MEM, 6);
+    tu_cs_emit(cs, CP_WAIT_REG_MEM_0_FUNCTION(WRITE_EQ) | CP_WAIT_REG_MEM_0_POLL(POLL_ON_CHIP));
+@@ -116,6 +122,36 @@
+    tu_cs_emit(cs, CP_WAIT_REG_MEM_3_REF(seqno));
+    tu_cs_emit(cs, CP_WAIT_REG_MEM_4_MASK(~0u));
+    tu_cs_emit(cs, CP_WAIT_REG_MEM_5_DELAY_LOOP_CYCLES(2));
++
++   if (clear)
++      tu_emit_rb_done_ts(cs, onchip_addr, 0);
++}
++
++/* Wait until the writes of all previously issued events that write through
++ * RB_DONE_TS (e.g. RB_DONE_TS writes or ZPASS_DONE accumulation) have landed.
++ * (Upstream Mesa 98d11362 / T16-5)
++ */
++void
++tu7_wait_for_rb_done(struct tu_cs *cs, enum cp_thread threads, bool clear)
++{
++   static uint32_t seqno = 0;
++   uint32_t value = p_atomic_add_return(&seqno, 1);
++   /* 0 is the cleared value. */
++   if (value == 0)
++      value = p_atomic_add_return(&seqno, 1);
++
++   if (threads & CP_SET_THREAD_BR) {
++      tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(THREAD_MODE) | CP_COND_REG_EXEC_0_BR);
++      tu_wait_for_rb_done(cs, TU_ONCHIP_BR_RB_DONE_BARRIER, value, clear);
++      tu_cond_exec_end(cs);
++   }
++
++   if (threads & CP_SET_THREAD_BV) {
++      /* BV can race BR so we cannot wait on the same addr in both since it can be overwritten. */
++      tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(THREAD_MODE) | CP_COND_REG_EXEC_0_BV);
++      tu_wait_for_rb_done(cs, TU_ONCHIP_BV_RB_DONE_BARRIER, value, clear);
++      tu_cond_exec_end(cs);
++   }
+ }
+ 
+ template <chip CHIP>
+@@ -127,25 +163,9 @@
+    if (u_trace_iterator_equal(begin, end))
+       return;
+ 
+-   /* The only way to wait for tracepoint's RB_DONE_TS completion on A7XX+ is to wait
+-    * on a value it written, however neither we know the value tracepoint writes,
+-    * nor we can rely on previous value being zero. So we have to issue our own
+-    * RB_DONE_TS with known value and wait for it.
+-    */
+-    /* TODO: Maybe we can do this only when we copy from memory written by RB_DONE_TS? */
+-    if constexpr (CHIP >= A7XX) {
+-      static uint32_t seqno = 0;
+-      uint32_t value = p_atomic_add_return(&seqno, 1);
+-
+-      /* BV can race BR so we cannot wait on the same addr in both since it can be overwritten. */
+-      tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(THREAD_MODE) | CP_COND_REG_EXEC_0_BR);
+-      tu_wait_for_rb_done(cs, TU_ONCHIP_BR_U_TRACE_BARRIER, value);
+-      tu_cond_exec_end(cs);
+-
+-      tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(THREAD_MODE) | CP_COND_REG_EXEC_0_BV);
+-      tu_wait_for_rb_done(cs, TU_ONCHIP_BV_U_TRACE_BARRIER, value);
+-      tu_cond_exec_end(cs);
+-   }
++   /* TODO: Maybe we can do this only when we copy from memory written by RB_DONE_TS? */
++   if constexpr (CHIP >= A7XX)
++      tu7_wait_for_rb_done(cs, CP_SET_THREAD_BOTH, false);
+ 
+    tu_cs_emit_wfi(cs);
+    tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
+@@ -5654,7 +5674,7 @@
+ 
+    vk_cmd_set_dynamic_graphics_state(&cmd->vk,
+                                      &gfx_pipeline->dynamic_state);
+-   cmd->state.program = pipeline->program;
++   cmd->state.program = &pipeline->program;
+ 
+    cmd->state.load_state = pipeline->load_state;
+    cmd->state.prim_order_gmem = pipeline->prim_order.state_gmem;
+@@ -7980,7 +8000,7 @@
+    uint32_t dwords = 0;
+    const struct tu_push_constant_range *shared_consts =
+       compute ? &cmd->state.shaders[MESA_SHADER_COMPUTE]->const_state.push_consts :
+-      &cmd->state.program.shared_consts;
++      &cmd->state.program->shared_consts;
+ 
+    dwords = tu6_const_size(cmd, shared_consts, compute);
+ 
+@@ -8017,7 +8037,7 @@
+          tu_get_descriptors_state(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+       for (uint32_t type = MESA_SHADER_VERTEX; type <= MESA_SHADER_FRAGMENT; type++) {
+          const struct tu_program_descriptor_linkage *link =
+-            &cmd->state.program.link[type];
++            &cmd->state.program->link[type];
+          tu6_emit_per_stage_push_consts(&cs, &link->tu_const_state,
+                                         &link->const_state,
+                                         (mesa_shader_stage) type,
+@@ -8262,7 +8282,7 @@
+ fs_params_offset(struct tu_cmd_buffer *cmd)
+ {
+    const struct tu_program_descriptor_linkage *link =
+-      &cmd->state.program.link[MESA_SHADER_FRAGMENT];
++      &cmd->state.program->link[MESA_SHADER_FRAGMENT];
+    const struct ir3_const_state *const_state = &link->const_state;
+ 
+    if (const_state->num_driver_params <= IR3_DP_FS_DYNAMIC)
+@@ -8281,7 +8301,7 @@
+ fs_params_size(struct tu_cmd_buffer *cmd)
+ {
+    const struct tu_program_descriptor_linkage *link =
+-      &cmd->state.program.link[MESA_SHADER_FRAGMENT];
++      &cmd->state.program->link[MESA_SHADER_FRAGMENT];
+    const struct ir3_const_state *const_state = &link->const_state;
+ 
+    return DIV_ROUND_UP(const_state->num_driver_params - IR3_DP_FS_DYNAMIC, 4);
+@@ -8536,16 +8556,16 @@
+                 /* note: draw_count is 0 for indirect */
+                 uint32_t draw_count)
+ {
+-   const struct tu_program_state *program = &cmd->state.program;
++   const struct tu_program_state *program = cmd->state.program;
+    struct tu_render_pass_state *rp = &cmd->state.rp;
+ 
+    trace_start_draw(
+       &cmd->rp_trace, &cmd->draw_cs, cmd, draw_count,
+-      cmd->state.program.stage_blake3[MESA_SHADER_VERTEX],
+-      cmd->state.program.stage_blake3[MESA_SHADER_TESS_CTRL],
+-      cmd->state.program.stage_blake3[MESA_SHADER_TESS_EVAL],
+-      cmd->state.program.stage_blake3[MESA_SHADER_GEOMETRY],
+-      cmd->state.program.stage_blake3[MESA_SHADER_FRAGMENT]);
++      const_cast<char *>(program->stage_blake3[MESA_SHADER_VERTEX]),
++      const_cast<char *>(program->stage_blake3[MESA_SHADER_TESS_CTRL]),
++      const_cast<char *>(program->stage_blake3[MESA_SHADER_TESS_EVAL]),
++      const_cast<char *>(program->stage_blake3[MESA_SHADER_GEOMETRY]),
++      const_cast<char *>(program->stage_blake3[MESA_SHADER_FRAGMENT]));
+ 
+    /* Emit state first, because it's needed for bandwidth calculations */
+    uint32_t dynamic_draw_state_dirty = 0;
+@@ -8611,7 +8631,7 @@
+    }
+ 
+    if (cmd->device->physical_device->info->props.has_rt_workaround &&
+-       cmd->state.program.uses_ray_intersection) {
++       cmd->state.program->uses_ray_intersection) {
+       tu_set_render_mode<CHIP>(cs, { .shader_uses_rt = true });
+    }
+ 
+@@ -8868,7 +8888,7 @@
+ vs_params_offset(struct tu_cmd_buffer *cmd)
+ {
+    const struct tu_program_descriptor_linkage *link =
+-      &cmd->state.program.link[MESA_SHADER_VERTEX];
++      &cmd->state.program->link[MESA_SHADER_VERTEX];
+    const struct ir3_const_state *const_state = &link->const_state;
+ 
+    uint32_t param_offset =
+@@ -8895,7 +8915,7 @@
+ vs_params_has_draw_id_offset(struct tu_cmd_buffer *cmd)
+ {
+    const struct tu_program_descriptor_linkage *link =
+-      &cmd->state.program.link[MESA_SHADER_VERTEX];
++      &cmd->state.program->link[MESA_SHADER_VERTEX];
+    const struct ir3_const_state *const_state = &link->const_state;
+ 
+    if (const_state->num_driver_params <= IR3_DP_VS(draw_id_offset))
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -2874,7 +2874,7 @@
+    tu_create_fdm_bin_patchpoint(cmd, cs, size, TU_FDM_NONE,
+                                 fdm_apply_viewports, state);
+    cmd->state.rp.shared_viewport |= !cmd->state.per_view_viewport &&
+-      !cmd->state.program.per_layer_viewport;
++      !cmd->state.program->per_layer_viewport;
+ }
+ 
+ static const enum mesa_vk_dynamic_graphics_state tu_scissor_state[] = {
+@@ -4319,8 +4319,8 @@
+                cmd->state.dirty & (TU_CMD_DIRTY_SUBPASS | TU_CMD_DIRTY_SHADING_RATE),
+                &cmd->vk.dynamic_graphics_state.fsr,
+                cmd->state.subpass->fsr_attachment != VK_ATTACHMENT_UNUSED,
+-               cmd->state.program.writes_shading_rate,
+-               cmd->state.program.reads_shading_rate);
++               cmd->state.program->writes_shading_rate,
++               cmd->state.program->reads_shading_rate);
+    }
+    DRAW_STATE_COND(rast, TU_DYNAMIC_STATE_RAST,
+                    cmd->state.dirty & (TU_CMD_DIRTY_SUBPASS |
+@@ -4346,7 +4346,7 @@
+                    cmd->state.shaders[MESA_SHADER_VERTEX],
+                    cmd->state.shaders[MESA_SHADER_TESS_CTRL],
+                    cmd->state.shaders[MESA_SHADER_TESS_EVAL],
+-                   &cmd->state.program,
++                   cmd->state.program,
+                    cmd->vk.dynamic_graphics_state.ts.patch_control_points);
+    if (!cmd->device->physical_device->info->props.has_coherent_ubwc_flag_caches) {
+       DRAW_STATE_COND(prim_mode_sysmem,
+--- a/src/freedreno/vulkan/tu_common.h
++++ b/src/freedreno/vulkan/tu_common.h
+@@ -173,8 +173,8 @@
+    TU_ONCHIP_BARRIER,
+    TU_ONCHIP_CB_RESLIST_OVERFLOW,
+ 
+-   TU_ONCHIP_BR_U_TRACE_BARRIER,
+-   TU_ONCHIP_BV_U_TRACE_BARRIER,
++   TU_ONCHIP_BR_RB_DONE_BARRIER,
++   TU_ONCHIP_BV_RB_DONE_BARRIER,
+ 
+    /* Registers 8-15 are defined by firmware to be split between BR and BV.
+     * Each has their own copy.
+--- a/src/freedreno/vulkan/tu_query_pool.cc
++++ b/src/freedreno/vulkan/tu_query_pool.cc
+@@ -800,9 +800,6 @@
+                              VkDeviceSize stride,
+                              VkQueryResultFlags flags)
+ {
+-   /* Flush cache for the buffer to copy to. */
+-   tu_emit_cache_flush<CHIP>(cmdbuf);
+-
+    /* From the Vulkan 1.1.130 spec:
+     *
+     *    vkCmdCopyQueryPoolResults is guaranteed to see the effect of previous
+@@ -810,9 +807,14 @@
+     *    synchronization.
+     *
+     * To ensure that previous writes to the available bit are coherent, first
+-    * wait for all writes to complete.
++    * wait for all writes to complete. (Upstream Mesa a21787b3 / T16-5)
+     */
+-   tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
++   cmdbuf->state.cache.flush_bits |= TU_CMD_FLAG_WAIT_MEM_WRITES |
++                                     /* For CP_COND_EXEC */
++                                     TU_CMD_FLAG_WAIT_FOR_ME;
++
++   /* Flush cache for the buffer to copy to. */
++   tu_emit_cache_flush<CHIP>(cmdbuf);
+ 
+    for (uint32_t i = 0; i < queryCount; i++) {
+       uint32_t query = firstQuery + i;
+@@ -932,6 +934,15 @@
+                       uint32_t queryCount)
+ {
+    struct tu_cs *cs = &cmdbuf->cs;
++
++   /* The result and availability of a previous occlusion query are written
++    * asynchronously by ZPASS_DONE and RB_DONE_TS, make sure they have landed.
++    * (Upstream Mesa 98d11362 / T16-5)
++    */
++   if (pool->vk.query_type == VK_QUERY_TYPE_OCCLUSION &&
++       cmdbuf->device->physical_device->info->props.has_event_write_sample_count) {
++      tu7_wait_for_rb_done(cs, CP_SET_THREAD_BR, true);
++   }
+ 
+    for (uint32_t i = 0; i < queryCount; i++) {
+       uint32_t query = firstQuery + i;
+@@ -1573,9 +1584,24 @@
+       }
+    }
+ 
+-   tu_cs_emit_pkt7(epilogue_cs, CP_MEM_WRITE, 4);
+-   tu_cs_emit_qw(epilogue_cs, available_iova);
+-   tu_cs_emit_qw(epilogue_cs, 0x1);
++   if (cmdbuf->device->physical_device->info->props.has_event_write_sample_count) {
++      /* ZPASS_DONE with write_accum_sample_count_diff accumulates the result asynchronously,
++       * and WFI/WFM/WAIT_FOR_MEM_WRITES don't wait for that write to land.
++       * Thus write availability through RB_DONE_TS which is guaranteed to be correctly ordered.
++       * (Upstream Mesa 62c89fff / T16-5)
++       */
++      tu_cs_emit_pkt7(epilogue_cs, CP_EVENT_WRITE7, 4);
++      tu_cs_emit(epilogue_cs, CP_EVENT_WRITE7_0(.event = RB_DONE_TS,
++                                                .write_src = EV_WRITE_USER_32B,
++                                                .write_dst = EV_DST_RAM,
++                                                .write_enabled = true).value);
++      tu_cs_emit_qw(epilogue_cs, available_iova);
++      tu_cs_emit(epilogue_cs, 0x1);
++   } else {
++      tu_cs_emit_pkt7(epilogue_cs, CP_MEM_WRITE, 4);
++      tu_cs_emit_qw(epilogue_cs, available_iova);
++      tu_cs_emit_qw(epilogue_cs, 0x1);
++   }
+ 
+    cmdbuf->state.occlusion_query_may_be_running = false;
+    cmdbuf->state.dirty |= TU_CMD_DIRTY_DISABLE_FS | TU_CMD_DIRTY_LRZ;
+--- a/src/freedreno/vulkan/tu_formats.cc
++++ b/src/freedreno/vulkan/tu_formats.cc
+@@ -617,7 +617,8 @@
+        (format_feature_flags &
+         (VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT |
+          VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT)) &&
+-       !(info->flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) &&
++       (!(info->flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) ||
++        (info->flags & VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT)) &&
+        !(info->usage & VK_IMAGE_USAGE_STORAGE_BIT)) {
+       sampleCounts |= VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT;
+ 
+--- a/src/freedreno/ir3/ir3.h
++++ b/src/freedreno/ir3/ir3.h
+@@ -2116,15 +2116,26 @@
+ static inline bool
+ is_ss_producer(struct ir3_instruction *instr)
+ {
+-   foreach_dst (dst, instr) {
+-      if (dst->flags & (IR3_REG_SHARED | IR3_REG_UNIFORM))
+-         return true;
++   /* Non-ALU instructions (e.g., ldc.u) may write to shared registers without
++    * needing (ss). (Upstream Mesa 5d986098 + 923686d1 + 046f0aea / T16-3)
++    */
++   if (is_alu(instr)) {
++      foreach_dst (dst, instr) {
++         if (dst->flags & (IR3_REG_SHARED | IR3_REG_UNIFORM))
++            return true;
++      }
+    }
+ 
+    if (instr->block->in_early_preamble && writes_addr1(instr))
+       return true;
+ 
+-   return is_sfu(instr) || is_local_mem_load(instr) || instr->opc == OPC_SHFL;
++   if ((instr->opc == OPC_RESINFO || instr->opc == OPC_RESBASE) &&
++       !has_dummy_dst(instr)) {
++      return true;
++   }
++
++   return is_sfu(instr) || is_local_mem_load(instr) ||
++          is_local_atomic(instr->opc) || instr->opc == OPC_SHFL;
+ }
+ 
+ static inline bool
+@@ -2174,7 +2185,7 @@
+ {
+    return is_tex_or_prefetch(instr) ||
+       (is_load(instr) && !is_local_mem_load(instr)) ||
+-      is_atomic(instr->opc);
++      (is_atomic(instr->opc) && !is_local_atomic(instr->opc));
+ }
+ 
+ static inline bool
+--- a/src/freedreno/ir3/ir3_ra.c
++++ b/src/freedreno/ir3/ir3_ra.c
+@@ -2712,6 +2712,13 @@
+    /* Account for the base register, which needs to be available everywhere. */
+    limit->full += 2;
+ 
++   /* The full register footprint is allocated in vec4 units, so round up to
++    * that. Otherwise, without merged regs the file size chosen by
++    * calc_target_full_pressure() rounds down below what we spilled to.
++    * (Upstream Mesa 93cf589e / T16-4)
++    */
++   limit->full = ALIGN_POT(limit->full, 2 * 4);
++
+    ralloc_free(ctx);
+ }
+ 
+@@ -2893,6 +2900,7 @@
+ 
+    ctx->full.size = calc_target_full_pressure(v, max_pressure.full);
+    assert(ctx->full.size <= RA_FULL_SIZE);
++   assert(ctx->full.size >= max_pressure.full);
+    d("full size: %u", ctx->full.size);
+ 
+    if (!v->mergedregs)
