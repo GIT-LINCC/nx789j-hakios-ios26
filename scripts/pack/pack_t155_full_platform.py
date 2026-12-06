@@ -483,6 +483,7 @@ for req in \
   "$SYNC/scripts/userland/mk_commcenter_bb.py" \
   "$SYNC/scripts/userland/gen_vision_mrc_model.py" \
   "$SYNC/scripts/userland/build_inject26_t112.py" \
+  "$SYNC/scripts/userland/build_sensors_bridge_t114.py" \
   "$SYNC/scripts/userland/build_settings_fix_t113.py" \
   "$SYNC/scripts/pack/sysopt_rootfs_patch.py"; do
   test -e "$req" || {{ echo "MISSING: $req" >&2; exit 1; }}
@@ -814,6 +815,17 @@ strings "$BIN_OUT/libredwood26_t112.dylib" | grep -q "com.apple.HearingModeServi
 ! strings "$BIN_OUT/libredwood26_t112.dylib" | grep -qi "annibale"
 echo "  [10c/14] libredwood26_t112.dylib (arm64e PAC00 + dark_poll=400ms + v27 HearingMode guard) OK ($(stat -c%s "$BIN_OUT/libredwood26_t112.dylib") B)"
 
+# 2.10c2 arm64e libredwood26_sensors.dylib (backboardd 3-service Accel/Gyro/Compass HID + SpringBoard orientation + EDR 1.0x clamp)
+PYTHONDONTWRITEBYTECODE=1 python3 "$SYNC/scripts/userland/build_sensors_bridge_t114.py" \
+  --out-dylib "$BIN_OUT/libredwood26_sensors.dylib"
+file "$BIN_OUT/libredwood26_sensors.dylib" | grep -q "arm64e (caps: PAC00)"
+"$CODESIGN" -v "$BIN_OUT/libredwood26_sensors.dylib"
+! "$OTOOL_BIN" -L "$BIN_OUT/libredwood26_sensors.dylib" | grep -q "PrivateFrameworks"
+strings "$BIN_OUT/libredwood26_sensors.dylib" | grep -q "Redwood gyro"
+strings "$BIN_OUT/libredwood26_sensors.dylib" | grep -q "Redwood compass"
+! strings "$BIN_OUT/libredwood26_sensors.dylib" | grep -qi "annibale"
+echo "  [10c2/15] libredwood26_sensors.dylib (arm64e PAC00 3-service Accel/Gyro/Compass HID) OK ($(stat -c%s "$BIN_OUT/libredwood26_sensors.dylib") B)"
+
 # 2.10d arm64e libredwood26_settings.dylib (Preferences companion + v27 HearingMode guard + v28 Wi-Fi Edit/Details fixes)
 PYTHONDONTWRITEBYTECODE=1 python3 "$SYNC/scripts/userland/build_settings_fix_t113.py" \
   --out-dylib "$BIN_OUT/libredwood26_settings.dylib"
@@ -1083,6 +1095,7 @@ install -m 0755 "$BIN_OUT/RedwoodAudio" "$STAGE/lib/RedwoodAudio.driver/RedwoodA
 install -m 0755 "$BIN_OUT/bluetool" "$STAGE/bin/bluetool"
 install -m 0755 "$BIN_OUT/redwood_gnssd" "$STAGE/bin/redwood_gnssd"
 install -m 0755 "$BIN_OUT/libredwood26_location.dylib" "$STAGE/lib/libredwood26_location.dylib"
+install -m 0755 "$BIN_OUT/libredwood26_sensors.dylib" "$STAGE/lib/libredwood26_sensors.dylib"
 install -m 0755 "$BIN_OUT/redwood_nfcd_bridge" "$STAGE/bin/redwood_nfcd_bridge"
 install -m 0755 "$BIN_OUT/libredwood26_fp.dylib" "$STAGE/lib/libredwood26_fp.dylib"
 install -m 0755 "$BIN_OUT/libredwood26_chrono.dylib" "$STAGE/lib/libredwood26_chrono.dylib"
@@ -1841,6 +1854,8 @@ meta = {{
     "redwood_gnssd_bytes": (stage / "bin/redwood_gnssd").stat().st_size,
     "location_dylib_sha": sha(stage / "lib/libredwood26_location.dylib"),
     "location_dylib_bytes": (stage / "lib/libredwood26_location.dylib").stat().st_size,
+    "sensors_dylib_sha": sha(stage / "lib/libredwood26_sensors.dylib"),
+    "sensors_dylib_bytes": (stage / "lib/libredwood26_sensors.dylib").stat().st_size,
     "nfcd_bridge_sha": sha(stage / "bin/redwood_nfcd_bridge"),
     "nfcd_bridge_bytes": (stage / "bin/redwood_nfcd_bridge").stat().st_size,
     "fp_dylib_sha": sha(stage / "lib/libredwood26_fp.dylib"),
