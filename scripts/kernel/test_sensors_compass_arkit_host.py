@@ -1,20 +1,25 @@
 #!/usr/bin/env python3
 """Host ASan+UBSan verification suite for NX789J Compass & Measure/ARKit IMU stack.
 
-Covers all three layers cleanly offline (zero device contact, zero local WSL):
-  [1/4] Pure LF (CR=0) & static safety redlines across owned files.
-  [2/4] Kernel redwood_sensors.{c,h} on-demand IMU ring ABI, high-rate accel/mag
+Covers all layers cleanly offline (zero device contact, zero local WSL):
+  [1/5] Pure LF (CR=0), py_compile & static safety redlines across owned files.
+  [2/5] Kernel redwood_sensors.{c,h} on-demand IMU ring ABI, high-rate accel/mag
         selection, effective rate escalation/release, and v26 dark-screen 5000 ms preservation.
-  [3/4] libredwood26_sensors.dylib virtual HID bridge pure helpers (3 HID services:
+  [3/5] libredwood26_sensors.dylib virtual HID bridge pure helpers (3 HID services:
         accel 0xFF00/3, gyro 0xFF00/9, compass 0xFF0C/4; ReportInterval->Hz; unit conversions).
-  [4/4] inject_location26.c NX789J ak0991x Z-offset tolerance & 3D hard-iron convergence,
+  [4/5] inject_location26.c NX789J ak0991x Z-offset tolerance & 3D hard-iron convergence,
         anomaly rejection, 23G90 CMDeviceMotion 88B+16B ABI, and exact CoreMotion
         sub_19c617228 quaternion->gravity roundtrip across all 4 Shepperd branches.
+  [5/5] verify_sensors_arkit_live.py offline fixtures (all/series-all/serial-all), real C->Py
+        E2E, mock COM7 readonly whitelist guard, zero-CDN HTML/MD XSS escape, and real
+        fleet_dashboard.py auto-discovery & verdict normalization E2E.
 """
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
+import py_compile
 import re
 import shutil
 import subprocess
@@ -27,6 +32,9 @@ SENSORS_C = REPO / "patches/xnu-12377/added/bsd/dev/redwood_sensors.c"
 SENSORS_H = REPO / "patches/xnu-12377/added/bsd/dev/redwood_sensors.h"
 BRIDGE_PY = REPO / "scripts/userland/build_sensors_bridge_t114.py"
 LOC_C = REPO / "userland/inject_location26.c"
+LOC_TEST_PY = REPO / "scripts/kernel/test_location_t117_host.py"
+VERIFY_PY = REPO / "scripts/kernel/verify_sensors_arkit_live.py"
+FLEET_PY = REPO / "scripts/cam_eval/fleet_dashboard.py"
 THIS_PY = Path(__file__).resolve()
 
 
@@ -70,10 +78,13 @@ def run_asan_c(cc: str, code: str, extra_srcs: list[Path] | None = None, inc_dir
 
 
 def gate1_static_and_lf() -> None:
-    print("[1/4] Checking pure LF (CR=0) & static safety redlines...")
-    for p in (SENSORS_C, SENSORS_H, BRIDGE_PY, LOC_C, THIS_PY):
+    print("[1/5] Checking pure LF (CR=0), py_compile & static safety redlines...")
+    for p in (SENSORS_C, SENSORS_H, BRIDGE_PY, LOC_C, LOC_TEST_PY, VERIFY_PY, THIS_PY):
         raw = p.read_bytes()
         assert b"\r" not in raw, f"CR byte found in {p}"
+    with tempfile.TemporaryDirectory(prefix="nx789j_pycompile_") as td:
+        for pyf in (BRIDGE_PY, LOC_TEST_PY, VERIFY_PY, THIS_PY):
+            py_compile.compile(str(pyf), cfile=str(Path(td) / (pyf.stem + ".pyc")), doraise=True)
 
     bridge_txt = BRIDGE_PY.read_text(encoding="utf-8")
     for tok in (
@@ -106,11 +117,11 @@ def gate1_static_and_lf() -> None:
         "native_seen",
     ):
         assert tok in nocmt, f"Missing expected inject_location26 token {tok!r}"
-    print("  PASS: 5 owned files pure LF (CR=0), zero forbidden hardware/PrivateFrameworks refs")
+    print("  PASS: 7 owned files pure LF (CR=0), py_compile OK, zero forbidden hardware/PrivateFrameworks refs")
 
 
 def gate2_kernel_imu_rings(cc: str) -> None:
-    print("[2/4] Testing kernel redwood_sensors.{c,h} on-demand IMU rings & dark-screen preservation...")
+    print("[2/5] Testing kernel redwood_sensors.{c,h} on-demand IMU rings & dark-screen preservation...")
     code = f'#include "{SENSORS_C.as_posix()}"\n' + r'''
 #include <assert.h>
 #include <stdio.h>
@@ -191,7 +202,7 @@ int main(void) {
 
 
 def gate3_sensors_bridge_helpers(cc: str) -> None:
-    print("[3/4] Testing libredwood26_sensors.dylib 3-service HID bridge pure helpers...")
+    print("[3/5] Testing libredwood26_sensors.dylib 3-service HID bridge pure helpers...")
     spec = importlib.util.spec_from_file_location("build_sensors_bridge_t114", str(BRIDGE_PY))
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
@@ -247,7 +258,7 @@ int main(void) {
 
 
 def gate4_compass_and_devicemotion(cc: str) -> None:
-    print("[4/4] Testing inject_location26.c NX789J Z-offset Compass & 23G90 CMDeviceMotion ABI...")
+    print("[4/5] Testing inject_location26.c NX789J Z-offset Compass & 23G90 CMDeviceMotion ABI...")
     code = f'#define RW_LOCATION_HOST_TEST 1\n#include "{LOC_C.as_posix()}"\n' + r'''
 #include <assert.h>
 
@@ -421,13 +432,267 @@ int main(void) {
     print(out)
 
 
+def gate5_verify_live_and_fleet_e2e(cc: str) -> None:
+    print("[5/5] Testing verify_sensors_arkit_live.py, C->Py E2E, mock COM7, XSS & fleet_dashboard...")
+    assert VERIFY_PY.is_file(), f"Missing {VERIFY_PY}"
+
+    def run_verifier(args: list[str], stdin_text: str | None = None) -> tuple[int, dict]:
+        proc = subprocess.run(
+            [sys.executable, str(VERIFY_PY)] + args,
+            input=stdin_text,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert proc.stdout.strip(), f"Empty stdout (rc={proc.returncode}): stderr={proc.stderr}"
+        obj = json.loads(proc.stdout)
+        return proc.returncode, obj
+
+    # 1. All 3 deterministic offline suites + HTML/MD zero-CDN reports
+    with tempfile.TemporaryDirectory(prefix="nx789j_verify_e2e_") as td:
+        tdp = Path(td)
+        rc_all, j_all = run_verifier([
+            "--offline-fixture", "all", "--json",
+            "--report-html", str(tdp / "all.html"),
+            "--report-md", str(tdp / "all.md"),
+        ])
+        assert rc_all == 0 and j_all["verdict"] == "PASS", f"all failed: {j_all}"
+        assert j_all["schema"] == "nx789j.sensors_arkit.verify.v1"
+        assert j_all["readonly"] is True and j_all["lun5_touched"] is False and j_all["zero_pii_ok"] is True
+        assert j_all["checks_failed"] == 0 and j_all["readonly_guard_checks"] >= 20
+        assert all(v == "CAUGHT" for v in j_all["negative_guards"].values())
+
+        rc_ser, j_ser = run_verifier([
+            "--offline-fixture", "series-all", "--json",
+            "--report-html", str(tdp / "series.html"),
+            "--report-md", str(tdp / "series.md"),
+        ])
+        assert rc_ser == 0 and j_ser["verdict"] == "PASS", f"series-all failed: {j_ser}"
+        assert j_ser["schema"] == "nx789j.sensors_arkit.series.v1"
+        assert all(v == "CAUGHT" for v in j_ser["negative_guards"].values())
+
+        rc_log, j_log = run_verifier([
+            "--offline-fixture", "serial-all", "--json",
+            "--report-html", str(tdp / "serial.html"),
+            "--report-md", str(tdp / "serial.md"),
+        ])
+        assert rc_log == 0 and j_log["verdict"] == "PASS", f"serial-all failed: {j_log}"
+        assert j_log["schema"] == "nx789j.sensors_arkit.serial.v1"
+        assert all(v == "CAUGHT" for v in j_log["negative_guards"].values())
+
+        for rp in (tdp / "all.html", tdp / "series.html", tdp / "serial.html",
+                   tdp / "all.md", tdp / "series.md", tdp / "serial.md"):
+            raw = rp.read_bytes()
+            assert b"\r" not in raw, f"CR found in generated report {rp.name}"
+            txt = raw.decode("utf-8")
+            if rp.suffix == ".html":
+                assert "http://" not in txt and "https://" not in txt, f"External URL in {rp.name}"
+                assert "<script" not in txt.lower(), f"Script tag in {rp.name}"
+        assert "<svg " in (tdp / "series.html").read_text(encoding="utf-8"), "Inline SVG missing from series.html"
+
+        # 2. Explicit HTML XSS escaping check via module import
+        spec = importlib.util.spec_from_file_location("verify_sensors_arkit_live_mod", str(VERIFY_PY))
+        assert spec and spec.loader
+        vmod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(vmod)
+        xss_html = vmod.render_report_html({
+            "schema": "nx789j.sensors_arkit.verify.v1",
+            "mode": '<script>alert("xss")</script>',
+            "verdict": "FAIL",
+            "readonly": True,
+            "checks_passed": 0,
+            "checks_failed": 1,
+            "checks": [{"name": "<b>chk</b>", "ok": False, "detail": '<img src=x onerror="alert(1)">'}],
+            "failures": ['<script>evil()</script>'],
+        })
+        assert "<script" not in xss_html.lower()
+        assert "&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;" in xss_html
+        assert "&lt;img src=x onerror=&quot;alert(1)&quot;&gt;" in xss_html
+
+        # 3. Mock COM7 single-shot & series readonly whitelist enforcement
+        cmd_log = tdp / "mock_hot_cmds.log"
+        cnt_file = tdp / "mock_hot_cnt.txt"
+        mock_hot = tdp / "mock_hot.py"
+        mock_hot.write_text(
+            "import pathlib, sys\n"
+            f"log = pathlib.Path({str(cmd_log)!r})\n"
+            f"cntp = pathlib.Path({str(cnt_file)!r})\n"
+            "n = int(cntp.read_text()) if cntp.exists() else 0\n"
+            "cntp.write_text(str(n + 1))\n"
+            "with log.open('a', encoding='utf-8') as f:\n"
+            "    f.write(' '.join(sys.argv[1:]) + '\\n')\n"
+            "ind = 2000 + n * 400\n"
+            "ac = 1000 + n * 200\n"
+            "gc = 500 + n * 100\n"
+            "mc = 200 + n * 50\n"
+            "print(\n"
+            "    f'state=streaming svc=400@5:21 en=0x3 sub=0x13 hz=20 dark=0 reg=1 '\n"
+            "    f'tx=24/0 resp=24 ind={ind} bad=0 qerr=0(0x0/0x0) '\n"
+            "    f'suids=[accel:e2170123456789ab:1111222233334444(n=1,st=0,c={ac}) '\n"
+            "    f'gyro:b5120123456789ab:5555666677778888(n=1,st=0,c={gc}) '\n"
+            "    f'als:30f10123456789ab:9999aaaabbbbcccc(n=1,st=1,c=20) '\n"
+            "    f'prox:99a00123456789ab:ddddeeeeffff0001(n=1,st=1,c=0) '\n"
+            "    f'mag:77c40123456789ab:0123456789abcdef(n=1,st=0,c={mc})] '\n"
+            "    f'accel_mg=(12,-998,45,a=3) raw_mps2=(117,-9790,441) '\n"
+            "    f'orient=portrait(1,chg=1,tst=0) lux=120.00(a=3,bl=0/0/0,hold=0,xt=0) prox=na '\n"
+            "    f'mag_ut=(-20.5,32.9,168.7,a=3) gyro_mrad=(4,-3,1,a=3,refs=1,seq={gc}) '\n"
+            "    f'imu_refs=(a=1@100,m=1@50) '\n"
+            "    f'rpc=running(dom=1,lr=1,lrc=0/0x0,ovf=0,att=0x0,reg=0x0,rev=412,std=390,rerr=0(0:0x0:0x0),pst=1/155)'\n"
+            ")\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        rc_c1, j_c1 = run_verifier(["--com7", "COM7", "--hot-py", str(mock_hot), "--timeout", "10", "--json"])
+        assert rc_c1 == 0 and j_c1["verdict"] == "PASS" and j_c1["mode"] == "live-com7"
+        rc_c3, j_c3 = run_verifier([
+            "--com7", "COM7", "--com7-series", "3", "--interval-ms", "10",
+            "--hot-py", str(mock_hot), "--timeout", "10", "--json",
+        ])
+        assert rc_c3 == 0 and j_c3["verdict"] == "PASS" and j_c3["sample_count"] == 3
+        logged_cmds = [ln.strip() for ln in cmd_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert len(logged_cmds) == 4, f"Expected 1+3 mock hot queries, got {logged_cmds}"
+        for lc in logged_cmds:
+            assert lc == "--port COM7 sysctl hw.nx789j_sensor_stats", f"Unexpected hot.py cmd: {lc!r}"
+
+        # Reject unsafe ports & invalid series counts with RC=2
+        for bad_args in (
+            ["--com7", "COM7;reboot", "--hot-py", str(mock_hot)],
+            ["--com7", "COM7", "--com7-series", "1", "--hot-py", str(mock_hot)],
+            ["--com7", "COM7", "--com7-series", "0", "--hot-py", str(mock_hot)],
+            ["--com7", "COM7", "--com7-series", "61", "--hot-py", str(mock_hot)],
+        ):
+            brc, bobj = run_verifier(bad_args)
+            assert brc == 2 and bobj["verdict"] == "FAIL", f"Expected RC=2 for {bad_args}, got rc={brc}"
+
+        # 4. Real C -> Python E2E (compile real kernel & Compass math, emit hw.nx789j_sensor_stats, verify via stdin)
+        c_e2e = r'''
+#define RW_LOCATION_HOST_TEST 1
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include "redwood_sensors.h"
+#include "inject_location26.c"
+
+int main(void) {
+    struct rw_compass_state st;
+    struct rw_cl_client_heading h;
+    rw_compass_init(&st);
+    rw_compass_update_accel_mg(&st, 12, 45, 998);
+    assert(rw_compass_update_mag_mut(&st, 20700, 39100, 207900, 3));
+    assert(rw_compass_compute_heading(&st, 1, 1000.0, &h));
+    assert(h.magneticHeading >= 0.0 && h.magneticHeading < 360.0 && h.accuracy > 0.0);
+
+    /* Emit 4 realistic frames (boot -> compass -> measure -> dark standby) */
+    const char *rpc = "rpc=running(dom=1,lr=1,lrc=0/0x0,ovf=0,att=0x0,reg=0x0,rev=412,std=390,rerr=0(0:0x0:0x0),pst=1/155)";
+    printf("state=streaming svc=400@5:21 en=0x3 sub=0x3 hz=20 dark=0 reg=1 tx=20/0 resp=20 ind=1000 bad=0 qerr=0(0x0/0x0) "
+           "suids=[accel:e2170123456789ab:1111222233334444(n=1,st=0,c=500) gyro:b5120123456789ab:5555666677778888(n=1,st=0,c=0) "
+           "als:30f10123456789ab:9999aaaabbbbcccc(n=1,st=1,c=10) prox:99a00123456789ab:ddddeeeeffff0001(n=1,st=1,c=0) "
+           "mag:77c40123456789ab:0123456789abcdef(n=1,st=0,c=0)] accel_mg=(12,-998,45,a=3) orient=portrait(1,chg=1,tst=0) "
+           "lux=110.00(a=3,bl=0/0/0,hold=0,xt=0) prox=na %s\n", rpc);
+    printf("state=streaming svc=400@5:21 en=0x3 sub=0x13 hz=20 dark=0 reg=1 tx=22/0 resp=22 ind=1800 bad=0 qerr=0(0x0/0x0) "
+           "suids=[accel:e2170123456789ab:1111222233334444(n=1,st=0,c=700) gyro:b5120123456789ab:5555666677778888(n=1,st=0,c=0) "
+           "als:30f10123456789ab:9999aaaabbbbcccc(n=1,st=1,c=14) prox:99a00123456789ab:ddddeeeeffff0001(n=1,st=1,c=0) "
+           "mag:77c40123456789ab:0123456789abcdef(n=1,st=0,c=240)] accel_mg=(12,-998,45,a=3) orient=portrait(1,chg=1,tst=0) "
+           "lux=110.00(a=3,bl=0/0/0,hold=0,xt=0) prox=na mag_ut=(-20.5,32.9,168.7,a=3) imu_refs=(a=0@20,m=1@50) %s\n", rpc);
+    printf("state=streaming svc=400@5:21 en=0x3 sub=0x3 hz=20 dark=0 reg=1 tx=26/0 resp=26 ind=4600 bad=0 qerr=0(0x0/0x0) "
+           "suids=[accel:e2170123456789ab:1111222233334444(n=1,st=0,c=2100) gyro:b5120123456789ab:5555666677778888(n=1,st=0,c=1400) "
+           "als:30f10123456789ab:9999aaaabbbbcccc(n=1,st=1,c=16) prox:99a00123456789ab:ddddeeeeffff0001(n=1,st=1,c=0) "
+           "mag:77c40123456789ab:0123456789abcdef(n=1,st=0,c=240)] accel_mg=(12,-998,45,a=3) orient=portrait(1,chg=1,tst=0) "
+           "lux=110.00(a=3,bl=0/0/0,hold=0,xt=0) prox=na gyro_mrad=(6,-3,2,a=3,refs=1,seq=1400) imu_refs=(a=1@100,m=0@0) %s\n", rpc);
+    printf("state=streaming svc=400@5:21 en=0x3 sub=0x0 hz=20 dark=1 reg=1 tx=28/0 resp=28 ind=4600 bad=0 qerr=0(0x0/0x0) "
+           "suids=[accel:e2170123456789ab:1111222233334444(n=1,st=0,c=2100) gyro:b5120123456789ab:5555666677778888(n=1,st=0,c=1400) "
+           "als:30f10123456789ab:9999aaaabbbbcccc(n=1,st=1,c=16) prox:99a00123456789ab:ddddeeeeffff0001(n=1,st=1,c=0) "
+           "mag:77c40123456789ab:0123456789abcdef(n=1,st=0,c=240)] accel_mg=(12,-998,45,a=3) orient=portrait(1,chg=1,tst=0) "
+           "lux=110.00(a=3,bl=0/0/0,hold=0,xt=0) prox=na %s\n", rpc);
+    return 0;
+}
+'''
+        c_lines = run_asan_c(cc, c_e2e, inc_dirs=[SENSORS_H.parent, LOC_C.parent]).splitlines()
+        assert len(c_lines) == 4
+        rc_e1, j_e1 = run_verifier(["--stdin", "--profile", "compass", "--json"], stdin_text=c_lines[1] + "\n")
+        assert rc_e1 == 0 and j_e1["verdict"] == "PASS", f"C->Py compass E2E failed: {j_e1}"
+        assert j_e1["parsed"]["mag_horiz_ut"] is not None and j_e1["parsed"]["mag_horiz_ut"] > 20.0
+
+        rc_es, j_es = run_verifier(["--series-stdin", "--require-dark-closure", "--json"], stdin_text="\n".join(c_lines) + "\n")
+        assert rc_es == 0 and j_es["verdict"] == "PASS" and j_es["sample_count"] == 4
+
+        tampered = "\n".join([c_lines[0], c_lines[3].replace("sub=0x0", "sub=0x3")]) + "\n"
+        rc_et, j_et = run_verifier(["--series-stdin", "--require-dark-closure", "--json"], stdin_text=tampered)
+        assert rc_et == 1 and j_et["verdict"] == "FAIL", f"Tampered dark leak not caught: {j_et}"
+
+        # 5. Real fleet_dashboard.py auto-discovery & normalization E2E
+        if FLEET_PY.is_file():
+            import types as _types
+            fspec = importlib.util.spec_from_file_location("fleet_dashboard_e2e", str(FLEET_PY))
+            assert fspec and fspec.loader
+            fmod = importlib.util.module_from_spec(fspec)
+            prev_eval_iq = sys.modules.get("eval_iq")
+            stubbed = False
+            try:
+                try:
+                    fspec.loader.exec_module(fmod)
+                except ModuleNotFoundError as mnf:
+                    if mnf.name not in ("numpy", "PIL", "eval_iq"):
+                        raise
+                    sys.modules["eval_iq"] = _types.ModuleType("eval_iq")
+                    stubbed = True
+                    fmod = importlib.util.module_from_spec(fspec)
+                    fspec.loader.exec_module(fmod)
+            finally:
+                if stubbed:
+                    if prev_eval_iq is None:
+                        sys.modules.pop("eval_iq", None)
+                    else:
+                        sys.modules["eval_iq"] = prev_eval_iq
+
+            ci_jobs = fmod.discover_offline_ci_jobs(REPO)
+            ci_tags = {j["tag"] for j in ci_jobs}
+            for want in (
+                "scripts/kernel/verify_sensors_arkit_live.py:all",
+                "scripts/kernel/verify_sensors_arkit_live.py:series-all",
+                "scripts/kernel/verify_sensors_arkit_live.py:serial-all",
+            ):
+                assert want in ci_tags, f"fleet_dashboard missed offline CI job {want}; found={sorted(ci_tags)}"
+
+            live_jobs = fmod.discover_live_com7_jobs(
+                REPO, "COM7", hot_py=mock_hot, include_series=3, interval_ms=50,
+                timeout_s=15, only_filter=["sensors_arkit"],
+            )
+            live_tags = {j["tag"] for j in live_jobs}
+            assert "scripts/kernel/verify_sensors_arkit_live.py:com7" in live_tags
+            assert "scripts/kernel/verify_sensors_arkit_live.py:com7-series" in live_tags
+
+            fake_serial = tdp / "com6.log"
+            fake_serial.write_text("sensors: Stage 1\n", encoding="utf-8")
+            ser_jobs = fmod.discover_serial_log_jobs(REPO, fake_serial)
+            ser_tags = {j["tag"] for j in ser_jobs}
+            assert "scripts/kernel/verify_sensors_arkit_live.py:serial-log" in ser_tags
+
+            for raw_j, expect_key in (
+                (j_all, "sensors_arkit"),
+                (j_ser, "sensors_arkit_series"),
+                (j_log, "sensors_arkit_serial"),
+            ):
+                row = fmod.normalize_subsystem_verdict(raw_j, source=expect_key)
+                assert row is not None, f"fleet_dashboard failed to normalize {expect_key}"
+                assert row["key"] == expect_key, f"key mismatch: {row['key']} != {expect_key}"
+                assert row["status"] == "PASS" and row["readonly"] is True and not row["safety_breaches"], row
+
+    print(
+        f"  PASS: verify_sensors_arkit_live.py (all={j_all['checks_passed']}, "
+        f"series={j_ser['checks_passed']}, serial={j_log['checks_passed']}), "
+        "C->Py E2E, mock COM7 RO guard, XSS escape & fleet_dashboard 6/6 auto-discovery verified"
+    )
+
+
 def main() -> int:
     cc = pick_host_cc()
     gate1_static_and_lf()
     gate2_kernel_imu_rings(cc)
     gate3_sensors_bridge_helpers(cc)
     gate4_compass_and_devicemotion(cc)
-    print("\nALL 4/4 COMPASS & MEASURE/ARKIT IMU HOST VERIFICATION GATES PASSED!")
+    gate5_verify_live_and_fleet_e2e(cc)
+    print("\nALL 5/5 COMPASS & MEASURE/ARKIT IMU HOST VERIFICATION GATES PASSED!")
     return 0
 
 
