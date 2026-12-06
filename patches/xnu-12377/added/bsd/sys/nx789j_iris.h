@@ -24,6 +24,7 @@
 #define IRIS_INFO_HW_READY              0x04u
 #define IRIS_INFO_ENCODER               0x08u
 #define IRIS_INFO_HEVC_MAIN10           0x10u
+#define IRIS_INFO_DECODER               0x20u
 
 /* Rate control modes for encoder sessions */
 #define IRIS_RC_MODE_VBR                0u
@@ -54,6 +55,7 @@
 #define IRIS_FRAME_NEED_MORE            0x04u
 #define IRIS_FRAME_DRAIN                0x08u
 #define IRIS_FRAME_POLL                 0x10u
+#define IRIS_FRAME_MORE_READY           0x20u   /* Out: additional decoded frame(s) queued in kernel FIFO */
 
 /* Encoder frame input flags */
 #define IRIS_ENC_FLAG_FORCE_KEYFRAME    0x01u

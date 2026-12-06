@@ -82,6 +82,28 @@ iris_reap_dead_sessions(void)
 	}
 }
 
+static uint32_t
+iris_active_session_count(void)
+{
+	uint32_t count = 0;
+
+	for (uint32_t i = 0; i < IRIS_MAX_SESSIONS; i++) {
+		if (g_iris.sessions[i].active) {
+			count++;
+		}
+	}
+	return count;
+}
+
+static void
+iris_sync_rpmh_activity(void)
+{
+	if (!g_iris.hw_ready) {
+		return;
+	}
+	iris_hw_set_rpmh_active(iris_active_session_count() > 0);
+}
+
 static int
 iris_dev_close(dev_t dev __unused, int flags __unused, int devtype __unused, struct proc *p)
 {
@@ -103,6 +125,7 @@ iris_dev_close(dev_t dev __unused, int flags __unused, int devtype __unused, str
 			}
 		}
 	}
+	iris_sync_rpmh_activity();
 	iris_lock_release();
 	return error;
 }
@@ -114,7 +137,7 @@ iris_ioctl_get_info(struct iris_device_info *info)
 
 	memset(&out, 0, sizeof(out));
 	out.version = IRIS_ABI_VERSION;
-	out.flags = IRIS_INFO_DEV_PRESENT | IRIS_INFO_ENCODER | IRIS_INFO_HEVC_MAIN10;
+	out.flags = IRIS_INFO_DEV_PRESENT | IRIS_INFO_ENCODER | IRIS_INFO_HEVC_MAIN10 | IRIS_INFO_DECODER;
 	out.max_width = IRIS_MAX_WIDTH;
 	out.max_height = IRIS_MAX_HEIGHT;
 
@@ -217,6 +240,8 @@ iris_ioctl_open_session(struct iris_session_params *params, int pid)
 		}
 	}
 
+	iris_hw_set_rpmh_active(true);
+
 	int err = iris_hfi_session_open(slot);
 	if (err != 0) {
 		g_iris.last_error = err;
@@ -226,6 +251,7 @@ iris_ioctl_open_session(struct iris_session_params *params, int pid)
 		} else {
 			iris_say("open cleanup retained slot=%u open_err=%d close_err=%d\n", sid, err, cleanup);
 		}
+		iris_sync_rpmh_activity();
 		return cleanup != 0 ? cleanup : err;
 	}
 	if (slot->domain == IRIS_DOMAIN_ENCODER) {
@@ -310,6 +336,7 @@ iris_dev_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int flags __unused,
 			} else {
 				iris_say("ioctl close retained slot=%u error=%d\n", sid, err);
 			}
+			iris_sync_rpmh_activity();
 		}
 		break;
 	}
@@ -330,22 +357,25 @@ static int
 sysctl_nx789j_iris_diag(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
     struct sysctl_req *req)
 {
-	char buf[256];
+	char buf[320];
 	uint32_t active = 0;
-	uint64_t enc_frames = 0, enc_avg_us = 0, dec_frames = 0;
-	uint32_t enc_max_us = 0, enc_sess = 0, dec_sess = 0;
-	bool fw = false, hw = false;
+	uint64_t enc_frames = 0, enc_avg_us = 0, dec_frames = 0, dec_avg_us = 0;
+	uint32_t enc_max_us = 0, dec_max_us = 0, enc_sess = 0, dec_sess = 0;
+	bool fw = false, hw = false, rpmh_act = false;
 	int last_err = 0;
 
 	iris_lock_acquire();
 	fw = g_iris.fw_present;
 	hw = g_iris.hw_ready;
+	rpmh_act = g_iris.rpmh_active;
 	enc_sess = g_iris.enc_sessions_opened;
 	dec_sess = g_iris.dec_sessions_opened;
 	enc_frames = g_iris.enc_frames_total;
 	enc_avg_us = enc_frames > 0 ? (g_iris.enc_us_total / enc_frames) : 0;
 	enc_max_us = g_iris.enc_us_max;
 	dec_frames = g_iris.dec_frames_total;
+	dec_avg_us = dec_frames > 0 ? (g_iris.dec_us_total / dec_frames) : 0;
+	dec_max_us = g_iris.dec_us_max;
 	last_err = g_iris.last_error;
 	for (uint32_t i = 0; i < IRIS_MAX_SESSIONS; i++) {
 		if (g_iris.sessions[i].active) {
@@ -355,10 +385,11 @@ sysctl_nx789j_iris_diag(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	iris_lock_release();
 
 	snprintf(buf, sizeof(buf),
-	    "fw=%u hw=%u active=%u enc_sess=%u enc_frames=%llu enc_avg_us=%llu enc_max_us=%u dec_sess=%u dec_frames=%llu last_err=%d",
+	    "fw=%u hw=%u active=%u enc_sess=%u enc_frames=%llu enc_avg_us=%llu enc_max_us=%u dec_sess=%u dec_frames=%llu last_err=%d dec_avg_us=%llu dec_max_us=%u rpmh_active=%u",
 	    fw ? 1u : 0u, hw ? 1u : 0u, active, enc_sess,
 	    (unsigned long long)enc_frames, (unsigned long long)enc_avg_us, enc_max_us,
-	    dec_sess, (unsigned long long)dec_frames, last_err);
+	    dec_sess, (unsigned long long)dec_frames, last_err,
+	    (unsigned long long)dec_avg_us, dec_max_us, rpmh_act ? 1u : 0u);
 	return sysctl_io_string(req, buf, sizeof(buf), 0, NULL);
 }
 

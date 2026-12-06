@@ -219,6 +219,7 @@ extern int FigCapturePreloadShaders(void);
 extern OSStatus redwood_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, void **out);
 extern OSStatus VTSessionSetProperty(CFTypeRef session, CFStringRef propertyKey, CFTypeRef propertyValue);
 extern OSStatus VTSessionSetProperties(CFTypeRef session, CFDictionaryRef propertyDictionary);
+extern void nx789j_register_iris_video_decoders(void);
 
 static bool metal_left_alone;
 static bool preload_shaders_allowed;
@@ -2020,6 +2021,11 @@ redwood_torch26_init(void)
 		say("redwood: camera-ui: loaded in Camera (pid %d)\n", getpid());
 		return;
 	}
+	if (name != NULL && strcmp(name, "com.apple.WebKit.GPU") == 0) {
+		nx789j_register_iris_video_decoders();
+		say("redwood: media: iris HW decoders registered in WebKit.GPU (pid %d)\n", getpid());
+		return;
+	}
 	if (name == NULL || (strcmp(name, "cameracaptured") != 0 &&
 	    strcmp(name, "mediaserverd") != 0 &&
 	    strcmp(name, "deferredmediad") != 0 &&
@@ -2030,12 +2036,14 @@ redwood_torch26_init(void)
 	if (strcmp(name, "videocodecd") == 0) {
 		register_hevc_encoder();
 		nx789j_register_iris_video_encoders();
+		nx789j_register_iris_video_decoders();
 		say("redwood: media: loaded in videocodecd (pid %d)\n", getpid());
 		return;
 	}
 	if (strcmp(name, "deferredmediad") == 0) {
 		register_hevc_encoder();
 		nx789j_register_iris_video_encoders();
+		nx789j_register_iris_video_decoders();
 		(void)dlopen("/System/Library/PrivateFrameworks/CMCapture.framework/CMCapture", RTLD_LAZY | RTLD_GLOBAL);
 		align_cmcapture_compression_caps();
 		say("redwood: media: loaded in deferredmediad (pid %d)\n", getpid());
@@ -2053,6 +2061,7 @@ redwood_torch26_init(void)
 		register_hevc_encoder();
 		nx789j_register_iris_video_encoders();
 	}
+	nx789j_register_iris_video_decoders();
 	if (strcmp(name, "cameracaptured") == 0) {
 		invalidate_volatile_camera_cache_if_needed();
 		const char *fn = getenv("REDWOOD_FIG_NOTES");

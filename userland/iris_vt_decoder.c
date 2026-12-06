@@ -1,0 +1,1357 @@
+/*
+ * iOS 26 (23G90) VideoToolbox hardware video decoder plugin for SM8750 Iris VPU v3.5
+ * (/dev/redwood-iris, ABI v2).
+ *
+ * Registers 'avc1' (H.264/AVC) and 'hvc1'/'hev1' (H.265/HEVC 8-bit NV12 & 10-bit P010)
+ * via VTRegisterVideoDecoderWithInfo when /dev/redwood-iris reports firmware present.
+ * Hardware VPU bring-up remains lazy (first OPEN_SESSION) so load-time probing never
+ * powers PAS 9 or pins RPMh rails. Unsupported profiles/bit-depths/dimensions return
+ * kVTVideoDecoderUnsupportedDataFormatErr so VideoToolbox transparently falls back to
+ * Apple's software decoders.
+ *
+ * Opt-out kill switches:
+ *   - env REDWOOD_IRIS_DEC=0 or boot-arg iris_dec=0 / iris_hw=0 (disable HW decode)
+ *   - env REDWOOD_IRIS_DEC_P010=0 or boot-arg iris_dec_p010=0 (disable 10-bit P010 HW decode)
+ *
+ * All CMBaseClass (v1) and VTVideoDecoderClass (v2) struct layouts and arm64e PAC
+ * discriminators are verified directly against 23G90 VideoToolbox.framework.
+ */
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
+#ifdef IRIS_VT_HOST_TEST
+#include "nx789j_iris.h"
+#else
+#include <sys/sysctl.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <CoreMedia/CoreMedia.h>
+#include <CoreVideo/CoreVideo.h>
+#include <VideoToolbox/VideoToolbox.h>
+#include "../patches/xnu-12377/added/bsd/sys/nx789j_iris.h"
+
+/*
+ * VideoToolbox passes a borrowed opaque session context and a pointer-width integer
+ * frame token. Neither carries a CF object header; never CFRetain/CFRelease them, and
+ * return each frame token verbatim to VTDecoderSessionEmitDecodedFrame.
+ */
+typedef struct OpaqueVTDecoderSession *VTDecoderSessionRef;
+typedef void *VTDecodeFrameRef;
+
+extern const CFStringRef kVTVideoDecoder_IsHardwareAccelerated;
+extern const CFStringRef kVTVideoDecoderInfo_Rating;
+
+extern CFTypeID VTVideoDecoderGetClassID(void);
+extern OSStatus CMDerivedObjectCreate(CFAllocatorRef allocator, const void *vtable,
+    CFTypeID classID, CFTypeRef *outObject);
+extern void *CMBaseObjectGetDerivedStorage(CFTypeRef obj);
+extern OSStatus VTRegisterVideoDecoderWithInfo(CMVideoCodecType codecType,
+    CFDictionaryRef decoderInfo,
+    OSStatus (*createInstance)(CMVideoCodecType codecType, CFAllocatorRef allocator, CFTypeRef *outDecoder));
+extern OSStatus VTDecoderSessionSetPixelBufferAttributes(VTDecoderSessionRef session,
+    CFDictionaryRef attributes);
+extern OSStatus VTDecoderSessionCreatePixelBuffer(VTDecoderSessionRef session,
+    VTDecodeFrameRef frameRef, CVPixelBufferRef *outPixelBuffer);
+extern OSStatus VTDecoderSessionEmitDecodedFrame(VTDecoderSessionRef session,
+    VTDecodeFrameRef frameRef, OSStatus status, VTDecodeInfoFlags infoFlags,
+    CVImageBufferRef imageBuffer);
+
+static int
+iris_dec_sys_open(const char *path, int flags)
+{
+	return open(path, flags);
+}
+
+static int
+iris_dec_sys_close(int fd)
+{
+	return close(fd);
+}
+
+static int
+iris_dec_sys_ioctl(int fd, unsigned long cmd, void *arg)
+{
+	return ioctl(fd, cmd, arg);
+}
+#endif /* IRIS_VT_HOST_TEST */
+
+#if defined(__has_feature) && __has_feature(ptrauth_calls)
+#include <ptrauth.h>
+#define IRIS_DEC_PAC_DA(disc) __ptrauth(ptrauth_key_asda, 1, disc)
+#define IRIS_DEC_PAC_IA(disc) __ptrauth(ptrauth_key_asia, 1, disc)
+#else
+#define IRIS_DEC_PAC_DA(disc)
+#define IRIS_DEC_PAC_IA(disc)
+#endif
+
+#ifndef paramErr
+#define paramErr                            ((OSStatus)-50)
+#endif
+#ifndef memFullErr
+#define memFullErr                          ((OSStatus)-108)
+#endif
+#define IRIS_DEC_CM_PROP_NOT_FOUND          ((OSStatus)-12784)
+#define IRIS_DEC_CM_PROP_NOT_SUPPORTED      ((OSStatus)-12787)
+#define IRIS_DEC_PENDING_MAX                32u
+#define IRIS_DEC_PARAM_CAP                  16384u
+#define IRIS_DEC_BITSTREAM_CAP              (4u * 1024u * 1024u)
+#define IRIS_DEC_DEVICE_PATH                "/dev/redwood-iris"
+#define IRIS_DEC_CODEC_HEV1                 ((CMVideoCodecType)0x68657631u) /* 'hev1' */
+
+/* 23G90 CMBaseClass (v1, 0x60 bytes) — PAC discriminators verified in 23G90 DSC */
+struct iris_dec_cm_base_class {
+	size_t version;
+	size_t derived_storage_size;
+	OSStatus (* IRIS_DEC_PAC_IA(0x201c) initialize)(CFTypeRef obj);
+	OSStatus (* IRIS_DEC_PAC_IA(0x3af8) invalidate)(CFTypeRef obj);
+	void (* IRIS_DEC_PAC_IA(0x5680) finalize)(CFTypeRef obj);
+	CFStringRef (* IRIS_DEC_PAC_IA(0xf18e) copy_debug_description)(CFTypeRef obj);
+	OSStatus (* IRIS_DEC_PAC_IA(0x9725) copy_property)(CFTypeRef obj, CFStringRef key,
+	    CFAllocatorRef allocator, void *out_val);
+	OSStatus (* IRIS_DEC_PAC_IA(0x2724) set_property)(CFTypeRef obj, CFStringRef key, CFTypeRef val);
+	Boolean (* IRIS_DEC_PAC_IA(0xd563) equal)(CFTypeRef a, CFTypeRef b);
+	CFHashCode (* IRIS_DEC_PAC_IA(0x06e4) hash)(CFTypeRef obj);
+};
+
+/* 23G90 VTVideoDecoderClass (v2, 0x50 bytes) — PAC discriminators verified in 23G90 VideoToolbox */
+struct iris_dec_vt_class {
+	size_t version;
+	OSStatus (* IRIS_DEC_PAC_IA(0x7be9) start_session)(CFTypeRef decoder,
+	    VTDecoderSessionRef session, CMVideoFormatDescriptionRef format_desc);
+	OSStatus (* IRIS_DEC_PAC_IA(0xaf83) decode_frame)(CFTypeRef decoder,
+	    VTDecodeFrameRef frame_ref, CMSampleBufferRef sample_buf,
+	    VTDecodeFrameFlags decode_flags, VTDecodeInfoFlags *info_flags_out);
+	OSStatus (* IRIS_DEC_PAC_IA(0x50eb) copy_supported_properties)(CFTypeRef decoder,
+	    CFDictionaryRef *out_props);
+	void (* IRIS_DEC_PAC_IA(0x2568) slot_20)(void);
+	void (* IRIS_DEC_PAC_IA(0xb0f8) slot_28)(void);
+	Boolean (* IRIS_DEC_PAC_IA(0x3f3c) can_accept_format)(CFTypeRef decoder,
+	    CMFormatDescriptionRef new_format);
+	OSStatus (* IRIS_DEC_PAC_IA(0xbfc3) finish_delayed_frames)(CFTypeRef decoder);
+	OSStatus (* IRIS_DEC_PAC_IA(0x9605) reset_format)(CFTypeRef decoder,
+	    VTDecoderSessionRef session, CMVideoFormatDescriptionRef format_desc);
+	void (* IRIS_DEC_PAC_IA(0xba86) slot_48)(void);
+};
+
+struct iris_dec_cm_vtable {
+	uintptr_t reserved;
+	const struct iris_dec_cm_base_class * IRIS_DEC_PAC_DA(0xb911) base_class;
+	const struct iris_dec_vt_class * IRIS_DEC_PAC_DA(0x2356) derived_class;
+};
+
+struct iris_dec_pending_frame {
+	bool in_use;
+	uint64_t tag;
+	VTDecodeFrameRef frame_ref;
+};
+
+struct iris_vt_decoder {
+	pthread_mutex_t lock;
+	bool lock_init;
+	CMVideoCodecType codec;
+	uint32_t iris_codec;
+	int fd;
+	uint32_t session_id;
+	uint32_t width;
+	uint32_t height;
+	uint8_t bit_depth;
+	bool full_range;
+	uint8_t nal_len_size;
+	bool sent_params;
+	bool ioctl_error_reported;
+	VTDecoderSessionRef session;
+	uint8_t *param_annexb;
+	size_t param_annexb_len;
+	uint8_t *annexb_buf;
+	size_t annexb_cap;
+	uint8_t *uv_bounce_buf;
+	size_t uv_bounce_cap;
+	uint64_t next_tag;
+	uint64_t frames_decoded;
+	struct iris_dec_pending_frame pending[IRIS_DEC_PENDING_MAX];
+};
+
+static void
+iris_dec_log(const char *format, ...)
+{
+	char line[256];
+	va_list ap;
+
+	va_start(ap, format);
+	int n = vsnprintf(line, sizeof(line), format, ap);
+	va_end(ap);
+	if (n > 0) {
+		size_t len = (size_t)n < sizeof(line) ? (size_t)n : sizeof(line) - 1u;
+		(void)write(STDERR_FILENO, line, len);
+	}
+}
+
+static bool
+iris_dec_bootarg_has_token(const char *args, const char *tok)
+{
+	if (args == NULL || tok == NULL || tok[0] == '\0') {
+		return false;
+	}
+	size_t tlen = strlen(tok);
+	const char *p = args;
+	while ((p = strstr(p, tok)) != NULL) {
+		bool left_ok = (p == args || p[-1] == ' ' || p[-1] == '\t');
+		char rc = p[tlen];
+		bool right_ok = (rc == '\0' || rc == ' ' || rc == '\t' || rc == '\n' || rc == '\r');
+		if (left_ok && right_ok) {
+			return true;
+		}
+		p += tlen;
+	}
+	return false;
+}
+
+static bool
+iris_dec_env_disabled(const char *env_name, const char *bootarg_tok, const char *bootarg_tok2)
+{
+	const char *env = getenv(env_name);
+	if (env != NULL && strcmp(env, "0") == 0) {
+		return true;
+	}
+#ifndef IRIS_VT_HOST_TEST
+	char args[1024];
+	size_t sz = sizeof(args) - 1u;
+	memset(args, 0, sizeof(args));
+	if (sysctlbyname("kern.bootargs", args, &sz, NULL, 0) == 0 && sz > 0) {
+		args[sz < sizeof(args) ? sz : sizeof(args) - 1u] = '\0';
+		if (iris_dec_bootarg_has_token(args, bootarg_tok) ||
+		    (bootarg_tok2 != NULL && iris_dec_bootarg_has_token(args, bootarg_tok2))) {
+			return true;
+		}
+	}
+#else
+	(void)bootarg_tok;
+	(void)bootarg_tok2;
+#endif
+	return false;
+}
+
+static bool
+iris_dec_p010_allowed(void)
+{
+	return !iris_dec_env_disabled("REDWOOD_IRIS_DEC_P010", "iris_dec_p010=0", NULL);
+}
+
+/* ---- AVCC / HVCC Parameter Set & Sample-to-Annex-B Conversion -------------------------------- */
+
+static bool
+iris_dec_append_annexb_nal(uint8_t *dst, size_t cap, size_t *io_len,
+    const uint8_t *nal, size_t nal_len)
+{
+	if (nal_len == 0 || nal_len > cap || *io_len > cap - 4u || nal_len > cap - 4u - *io_len) {
+		return false;
+	}
+	size_t off = *io_len;
+	dst[off + 0u] = 0x00u;
+	dst[off + 1u] = 0x00u;
+	dst[off + 2u] = 0x00u;
+	dst[off + 3u] = 0x01u;
+	memcpy(dst + off + 4u, nal, nal_len);
+	*io_len = off + 4u + nal_len;
+	return true;
+}
+
+/*
+ * Check H.264 avcC configuration record profile compatibility with SM8750 Iris VPU v3.5.
+ * Iris H.264 hardware decoder supports 8-bit 4:2:0 profiles (Baseline=66, Main=77,
+ * Extended=88, High=100, Constrained variants). Reject High 10 (110), High 4:2:2 (122),
+ * High 4:4:4 (244), and CAVLC 4:4:4 (44) so VideoToolbox uses Apple's software decoder.
+ */
+static bool
+iris_dec_avcc_profile_supported(const uint8_t *data, size_t len)
+{
+	if (data == NULL || len < 7u) {
+		return true;
+	}
+	if (data[0] != 1u) {
+		return false;
+	}
+	uint8_t profile_idc = data[1];
+	if (profile_idc == 44u || profile_idc > 100u) {
+		return false;
+	}
+	return true;
+}
+
+/*
+ * Check HEVC hvcC v1 configuration record chroma format & bit depth compatibility.
+ * Allows 4:2:0 8-bit (Main) and 4:2:0 10-bit (Main 10 when P010 is enabled).
+ */
+static bool
+iris_dec_hvcc_format_supported(const uint8_t *data, size_t len, bool allow_p010, uint8_t *out_depth)
+{
+	*out_depth = 8u;
+	if (data == NULL || len < 23u) {
+		return true;
+	}
+	if (data[0] != 1u) {
+		return false;
+	}
+	uint8_t chroma_fmt = data[16] & 0x03u;
+	if (chroma_fmt != 1u) {
+		/* Only 4:2:0 (1) is supported by SM8750 Iris VPU35 */
+		return false;
+	}
+	uint8_t luma_m8 = data[17] & 0x07u;
+	uint8_t chroma_m8 = data[18] & 0x07u;
+	if (luma_m8 == 0u && chroma_m8 == 0u) {
+		*out_depth = 8u;
+		return true;
+	}
+	if (luma_m8 == 2u && chroma_m8 == 2u && allow_p010) {
+		*out_depth = 10u;
+		return true;
+	}
+	return false;
+}
+
+static bool
+iris_dec_parse_avcc(const uint8_t *data, size_t len, uint8_t *out_nal_len_size,
+    uint8_t *out_annexb, size_t cap, size_t *out_annexb_len)
+{
+	if (data == NULL || len < 7u || data[0] != 1u) {
+		return false;
+	}
+	uint8_t len_size = (uint8_t)((data[4] & 0x03u) + 1u);
+	if (len_size == 3u) {
+		return false;
+	}
+	*out_nal_len_size = len_size;
+	size_t off = 5u;
+	size_t out_len = 0;
+	uint8_t num_sps = data[off++] & 0x1fu;
+	for (uint8_t i = 0; i < num_sps; i++) {
+		if (off + 2u > len) {
+			return false;
+		}
+		uint16_t nlen = (uint16_t)(((uint16_t)data[off] << 8) | data[off + 1u]);
+		off += 2u;
+		if (off + nlen > len || !iris_dec_append_annexb_nal(out_annexb, cap, &out_len, data + off, nlen)) {
+			return false;
+		}
+		off += nlen;
+	}
+	if (off + 1u > len) {
+		return false;
+	}
+	uint8_t num_pps = data[off++];
+	for (uint8_t i = 0; i < num_pps; i++) {
+		if (off + 2u > len) {
+			return false;
+		}
+		uint16_t nlen = (uint16_t)(((uint16_t)data[off] << 8) | data[off + 1u]);
+		off += 2u;
+		if (off + nlen > len || !iris_dec_append_annexb_nal(out_annexb, cap, &out_len, data + off, nlen)) {
+			return false;
+		}
+		off += nlen;
+	}
+	*out_annexb_len = out_len;
+	return true;
+}
+
+static bool
+iris_dec_parse_hvcc(const uint8_t *data, size_t len, uint8_t *out_nal_len_size,
+    uint8_t *out_annexb, size_t cap, size_t *out_annexb_len)
+{
+	if (data == NULL || len < 23u || data[0] != 1u) {
+		return false;
+	}
+	uint8_t len_size = (uint8_t)((data[21] & 0x03u) + 1u);
+	if (len_size == 3u) {
+		return false;
+	}
+	*out_nal_len_size = len_size;
+	uint8_t num_arrays = data[22];
+	size_t off = 23u;
+	size_t out_len = 0;
+	for (uint8_t a = 0; a < num_arrays; a++) {
+		if (off + 3u > len) {
+			return false;
+		}
+		uint16_t num_nalus = (uint16_t)(((uint16_t)data[off + 1u] << 8) | data[off + 2u]);
+		off += 3u;
+		for (uint16_t i = 0; i < num_nalus; i++) {
+			if (off + 2u > len) {
+				return false;
+			}
+			uint16_t nlen = (uint16_t)(((uint16_t)data[off] << 8) | data[off + 1u]);
+			off += 2u;
+			if (off + nlen > len || !iris_dec_append_annexb_nal(out_annexb, cap, &out_len, data + off, nlen)) {
+				return false;
+			}
+			off += nlen;
+		}
+	}
+	*out_annexb_len = out_len;
+	return true;
+}
+
+/*
+ * Exact first-pass scan of length-prefixed AVCC/HVCC sample:
+ * Computes exact Annex-B byte length (critical when nal_len_size is 1 or 2 and many
+ * NALUs expand by +2..+3 bytes each) and detects whether an IDR/IRAP NAL is present.
+ */
+static bool
+iris_dec_scan_sample(const uint8_t *src, size_t src_len, uint8_t nal_len_size,
+    uint32_t iris_codec, size_t *out_annexb_bytes, bool *out_has_idr)
+{
+	if (src == NULL || src_len == 0 ||
+	    (nal_len_size != 1u && nal_len_size != 2u && nal_len_size != 4u)) {
+		return false;
+	}
+	size_t off = 0;
+	size_t total = 0;
+	size_t nal_count = 0;
+	bool has_idr = false;
+	while (off < src_len) {
+		if (src_len - off < nal_len_size) {
+			return false;
+		}
+		uint32_t nlen = 0;
+		for (uint8_t b = 0; b < nal_len_size; b++) {
+			nlen = (nlen << 8) | src[off + b];
+		}
+		off += nal_len_size;
+		if (nlen == 0) {
+			continue;
+		}
+		if (nlen > src_len - off) {
+			return false;
+		}
+		uint8_t hdr0 = src[off];
+		if (iris_codec == IRIS_CODEC_H264) {
+			if ((hdr0 & 0x1fu) == 5u) {
+				has_idr = true;
+			}
+		} else if (iris_codec == IRIS_CODEC_HEVC) {
+			uint8_t ntype = (uint8_t)((hdr0 >> 1) & 0x3fu);
+			if (ntype >= 16u && ntype <= 21u) {
+				has_idr = true;
+			}
+		}
+		if (total > SIZE_MAX - 4u - nlen) {
+			return false;
+		}
+		total += 4u + (size_t)nlen;
+		off += nlen;
+		nal_count++;
+	}
+	if (nal_count == 0) {
+		return false;
+	}
+	if (out_annexb_bytes != NULL) {
+		*out_annexb_bytes = total;
+	}
+	if (out_has_idr != NULL) {
+		*out_has_idr = has_idr;
+	}
+	return true;
+}
+
+static bool
+iris_dec_convert_sample_to_annexb(const uint8_t *src, size_t src_len, uint8_t nal_len_size,
+    const uint8_t *prefix, size_t prefix_len, uint8_t *dst, size_t dst_cap, size_t *out_len)
+{
+	if (src == NULL || src_len == 0 ||
+	    (nal_len_size != 1u && nal_len_size != 2u && nal_len_size != 4u)) {
+		return false;
+	}
+	if (prefix_len > dst_cap) {
+		return false;
+	}
+	size_t w = 0;
+	if (prefix != NULL && prefix_len > 0) {
+		memcpy(dst, prefix, prefix_len);
+		w = prefix_len;
+	}
+	size_t off = 0;
+	size_t nal_count = 0;
+	while (off < src_len) {
+		if (src_len - off < nal_len_size) {
+			return false;
+		}
+		uint32_t nlen = 0;
+		for (uint8_t b = 0; b < nal_len_size; b++) {
+			nlen = (nlen << 8) | src[off + b];
+		}
+		off += nal_len_size;
+		if (nlen == 0) {
+			continue;
+		}
+		if (nlen > src_len - off) {
+			return false;
+		}
+		if (!iris_dec_append_annexb_nal(dst, dst_cap, &w, src + off, nlen)) {
+			return false;
+		}
+		off += nlen;
+		nal_count++;
+	}
+	if (nal_count == 0) {
+		return false;
+	}
+	*out_len = w;
+	return true;
+}
+
+/* ---- Pending Frame Token Table & Session Lifecycle ------------------------------------------- */
+
+static bool
+iris_dec_pending_push(struct iris_vt_decoder *dec, uint64_t tag, VTDecodeFrameRef frame_ref)
+{
+	for (uint32_t i = 0; i < IRIS_DEC_PENDING_MAX; i++) {
+		if (!dec->pending[i].in_use) {
+			dec->pending[i].in_use = true;
+			dec->pending[i].tag = tag;
+			dec->pending[i].frame_ref = frame_ref;
+			return true;
+		}
+	}
+	return false;
+}
+
+static VTDecodeFrameRef
+iris_dec_pending_pop(struct iris_vt_decoder *dec, uint64_t tag)
+{
+	if (tag == 0) {
+		return NULL;
+	}
+	for (uint32_t i = 0; i < IRIS_DEC_PENDING_MAX; i++) {
+		if (dec->pending[i].in_use && dec->pending[i].tag == tag) {
+			VTDecodeFrameRef ref = dec->pending[i].frame_ref;
+			memset(&dec->pending[i], 0, sizeof(dec->pending[i]));
+			return ref;
+		}
+	}
+	return NULL;
+}
+
+static bool
+iris_dec_pending_any(const struct iris_vt_decoder *dec)
+{
+	for (uint32_t i = 0; i < IRIS_DEC_PENDING_MAX; i++) {
+		if (dec->pending[i].in_use) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void
+iris_dec_pending_abort_all(struct iris_vt_decoder *dec, OSStatus err_status)
+{
+	for (uint32_t i = 0; i < IRIS_DEC_PENDING_MAX; i++) {
+		if (dec->pending[i].in_use) {
+			VTDecodeFrameRef ref = dec->pending[i].frame_ref;
+			memset(&dec->pending[i], 0, sizeof(dec->pending[i]));
+			if (dec->session != NULL && ref != NULL) {
+				(void)VTDecoderSessionEmitDecodedFrame(dec->session, ref,
+				    err_status, kVTDecodeInfo_FrameDropped, NULL);
+			}
+		}
+	}
+}
+
+static void
+iris_dec_close_hw_session(struct iris_vt_decoder *dec)
+{
+	iris_dec_pending_abort_all(dec, kVTVideoDecoderMalfunctionErr);
+	if (dec->fd >= 0 && dec->session_id != 0) {
+		uint32_t sid = dec->session_id;
+		(void)iris_dec_sys_ioctl(dec->fd, IRIS_IOC_CLOSE_SESSION, &sid);
+		dec->session_id = 0;
+	}
+	if (dec->fd >= 0) {
+		(void)iris_dec_sys_close(dec->fd);
+		dec->fd = -1;
+	}
+	dec->session = NULL;
+	dec->sent_params = false;
+}
+
+/* ---- CMBaseClass & VTVideoDecoderClass Callbacks --------------------------------------------- */
+
+static OSStatus
+iris_dec_vt_invalidate(CFTypeRef obj)
+{
+	struct iris_vt_decoder *dec = (struct iris_vt_decoder *)CMBaseObjectGetDerivedStorage(obj);
+	if (dec == NULL) {
+		return noErr;
+	}
+	if (dec->lock_init) {
+		pthread_mutex_lock(&dec->lock);
+	}
+	iris_dec_close_hw_session(dec);
+	if (dec->lock_init) {
+		pthread_mutex_unlock(&dec->lock);
+	}
+	return noErr;
+}
+
+static void
+iris_dec_vt_finalize(CFTypeRef obj)
+{
+	struct iris_vt_decoder *dec = (struct iris_vt_decoder *)CMBaseObjectGetDerivedStorage(obj);
+	if (dec == NULL) {
+		return;
+	}
+	iris_dec_close_hw_session(dec);
+	free(dec->param_annexb);
+	dec->param_annexb = NULL;
+	dec->param_annexb_len = 0;
+	free(dec->annexb_buf);
+	dec->annexb_buf = NULL;
+	dec->annexb_cap = 0;
+	free(dec->uv_bounce_buf);
+	dec->uv_bounce_buf = NULL;
+	dec->uv_bounce_cap = 0;
+	if (dec->lock_init) {
+		pthread_mutex_destroy(&dec->lock);
+		dec->lock_init = false;
+	}
+}
+
+static CFStringRef
+iris_dec_vt_copy_debug_description(CFTypeRef obj)
+{
+	struct iris_vt_decoder *dec = (struct iris_vt_decoder *)CMBaseObjectGetDerivedStorage(obj);
+	return CFStringCreateWithFormat(kCFAllocatorDefault, NULL,
+	    CFSTR("<RedwoodIrisDecoder %p sid=%u %ux%u %ubit decoded=%llu>"),
+	    dec, dec ? dec->session_id : 0u, dec ? dec->width : 0u,
+	    dec ? dec->height : 0u, dec ? (unsigned)dec->bit_depth : 0u,
+	    dec ? (unsigned long long)dec->frames_decoded : 0ULL);
+}
+
+static OSStatus
+iris_dec_vt_copy_property(CFTypeRef obj, CFStringRef key, CFAllocatorRef allocator, void *out_val)
+{
+	(void)obj;
+	(void)allocator;
+	if (key == NULL || out_val == NULL) {
+		return paramErr;
+	}
+	if (CFEqual(key, CFSTR("UsingHardwareAcceleratedVideoDecoder")) ||
+	    CFEqual(key, CFSTR("IsHardwareAccelerated"))) {
+		*(CFTypeRef *)out_val = CFRetain(kCFBooleanTrue);
+		return noErr;
+	}
+	if (CFEqual(key, CFSTR("RealTime")) ||
+	    CFEqual(key, CFSTR("AllowFrameReordering"))) {
+		*(CFTypeRef *)out_val = CFRetain(kCFBooleanTrue);
+		return noErr;
+	}
+	return IRIS_DEC_CM_PROP_NOT_FOUND;
+}
+
+static OSStatus
+iris_dec_vt_set_property(CFTypeRef obj, CFStringRef key, CFTypeRef val)
+{
+	(void)obj;
+	(void)val;
+	if (key == NULL) {
+		return paramErr;
+	}
+	if (CFEqual(key, CFSTR("RealTime")) ||
+	    CFEqual(key, CFSTR("MaximizePowerEfficiency")) ||
+	    CFEqual(key, CFSTR("AllowFrameReordering")) ||
+	    CFEqual(key, CFSTR("ThreadCount")) ||
+	    CFEqual(key, CFSTR("ReducedResolutionDecode")) ||
+	    CFEqual(key, CFSTR("FieldMode"))) {
+		return noErr;
+	}
+	return IRIS_DEC_CM_PROP_NOT_SUPPORTED;
+}
+
+static OSStatus
+iris_dec_vt_copy_supported_properties(CFTypeRef decoder, CFDictionaryRef *out_props)
+{
+	(void)decoder;
+	if (out_props == NULL) {
+		return paramErr;
+	}
+	CFDictionaryRef empty = CFDictionaryCreate(kCFAllocatorDefault, NULL, NULL, 0,
+	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	const void *keys[4] = {
+		CFSTR("UsingHardwareAcceleratedVideoDecoder"),
+		CFSTR("RealTime"),
+		CFSTR("MaximizePowerEfficiency"),
+		CFSTR("AllowFrameReordering"),
+	};
+	const void *vals[4] = { empty, empty, empty, empty };
+	*out_props = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 4,
+	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	if (empty != NULL) {
+		CFRelease(empty);
+	}
+	return *out_props != NULL ? noErr : memFullErr;
+}
+
+static CFDataRef
+iris_dec_codec_config(CMFormatDescriptionRef format, uint32_t iris_codec)
+{
+	CFDictionaryRef atoms = (CFDictionaryRef)CMFormatDescriptionGetExtension(format,
+	    kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms);
+	if (atoms == NULL) {
+		return NULL;
+	}
+	return (CFDataRef)CFDictionaryGetValue(atoms,
+	    iris_codec == IRIS_CODEC_H264 ? CFSTR("avcC") : CFSTR("hvcC"));
+}
+
+static bool
+iris_dec_format_full_range(CMFormatDescriptionRef format)
+{
+	CFTypeRef fr = CMFormatDescriptionGetExtension(format,
+	    kCMFormatDescriptionExtension_FullRangeVideo);
+	if (fr != NULL && CFGetTypeID(fr) == CFBooleanGetTypeID()) {
+		return CFBooleanGetValue((CFBooleanRef)fr) ? true : false;
+	}
+	return false;
+}
+
+static OSStatus
+iris_dec_configure_session_locked(struct iris_vt_decoder *dec, VTDecoderSessionRef session,
+    CMVideoFormatDescriptionRef format_desc)
+{
+	if (session == NULL || format_desc == NULL) {
+		return paramErr;
+	}
+	CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions(format_desc);
+	if (dims.width < 64 || dims.height < 64 || dims.width > 4096 || dims.height > 4096 ||
+	    (dims.width & 1) != 0 || (dims.height & 1) != 0) {
+		return kVTVideoDecoderUnsupportedDataFormatErr;
+	}
+
+	CFDataRef cfg = iris_dec_codec_config(format_desc, dec->iris_codec);
+	uint8_t bit_depth = 8u;
+	if (cfg != NULL) {
+		const uint8_t *ptr = CFDataGetBytePtr(cfg);
+		size_t len = (size_t)CFDataGetLength(cfg);
+		if (dec->iris_codec == IRIS_CODEC_H264) {
+			if (!iris_dec_avcc_profile_supported(ptr, len)) {
+				return kVTVideoDecoderUnsupportedDataFormatErr;
+			}
+		} else {
+			if (!iris_dec_hvcc_format_supported(ptr, len, iris_dec_p010_allowed(), &bit_depth)) {
+				return kVTVideoDecoderUnsupportedDataFormatErr;
+			}
+		}
+	}
+
+	if (dec->param_annexb == NULL) {
+		dec->param_annexb = (uint8_t *)malloc(IRIS_DEC_PARAM_CAP);
+		if (dec->param_annexb == NULL) {
+			return memFullErr;
+		}
+	}
+	dec->param_annexb_len = 0;
+	dec->nal_len_size = 4u;
+
+	if (cfg != NULL) {
+		const uint8_t *ptr = CFDataGetBytePtr(cfg);
+		size_t len = (size_t)CFDataGetLength(cfg);
+		bool ok = (dec->iris_codec == IRIS_CODEC_H264) ?
+		    iris_dec_parse_avcc(ptr, len, &dec->nal_len_size, dec->param_annexb,
+		        IRIS_DEC_PARAM_CAP, &dec->param_annexb_len) :
+		    iris_dec_parse_hvcc(ptr, len, &dec->nal_len_size, dec->param_annexb,
+		        IRIS_DEC_PARAM_CAP, &dec->param_annexb_len);
+		if (!ok) {
+			return kVTVideoDecoderBadDataErr;
+		}
+	}
+
+	if (dec->annexb_buf == NULL) {
+		dec->annexb_cap = 512u * 1024u;
+		dec->annexb_buf = (uint8_t *)malloc(dec->annexb_cap);
+		if (dec->annexb_buf == NULL) {
+			dec->annexb_cap = 0;
+			return memFullErr;
+		}
+	}
+
+	iris_dec_close_hw_session(dec);
+	dec->fd = iris_dec_sys_open(IRIS_DEC_DEVICE_PATH, O_RDWR | O_CLOEXEC);
+	if (dec->fd < 0) {
+		return kVTVideoDecoderMalfunctionErr;
+	}
+
+	struct iris_session_params sp;
+	memset(&sp, 0, sizeof(sp));
+	sp.codec_type = dec->iris_codec;
+	sp.width = (uint32_t)dims.width;
+	sp.height = (uint32_t)dims.height;
+	sp.domain = IRIS_DOMAIN_DECODER;
+	if (iris_dec_sys_ioctl(dec->fd, IRIS_IOC_OPEN_SESSION, &sp) != 0 || sp.session_id == 0) {
+		int err = errno;
+		iris_dec_close_hw_session(dec);
+		return err == EOPNOTSUPP ? kVTVideoDecoderUnsupportedDataFormatErr : kVTVideoDecoderMalfunctionErr;
+	}
+
+	bool full_range = iris_dec_format_full_range(format_desc);
+	dec->session_id = sp.session_id;
+	dec->width = (uint32_t)dims.width;
+	dec->height = (uint32_t)dims.height;
+	dec->bit_depth = bit_depth;
+	dec->full_range = full_range;
+	dec->sent_params = false;
+	dec->session = session;
+	dec->ioctl_error_reported = false;
+
+	int32_t fmt_val;
+	if (bit_depth == 10u) {
+		fmt_val = full_range ?
+		    (int32_t)kCVPixelFormatType_420YpCbCr10BiPlanarFullRange :
+		    (int32_t)kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
+	} else {
+		fmt_val = full_range ?
+		    (int32_t)kCVPixelFormatType_420YpCbCr8BiPlanarFullRange :
+		    (int32_t)kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+	}
+	int32_t w_val = dims.width;
+	int32_t h_val = dims.height;
+	CFNumberRef cf_fmt = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &fmt_val);
+	CFNumberRef cf_w = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &w_val);
+	CFNumberRef cf_h = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &h_val);
+	CFDictionaryRef iosurf_props = CFDictionaryCreate(kCFAllocatorDefault, NULL, NULL, 0,
+	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	const void *pkeys[4] = {
+		kCVPixelBufferPixelFormatTypeKey,
+		kCVPixelBufferWidthKey,
+		kCVPixelBufferHeightKey,
+		kCVPixelBufferIOSurfacePropertiesKey,
+	};
+	const void *pvals[4] = { cf_fmt, cf_w, cf_h, iosurf_props };
+	CFDictionaryRef pb_attrs = CFDictionaryCreate(kCFAllocatorDefault, pkeys, pvals, 4,
+	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	OSStatus attr_err = VTDecoderSessionSetPixelBufferAttributes(session, pb_attrs);
+	if (pb_attrs != NULL) CFRelease(pb_attrs);
+	if (iosurf_props != NULL) CFRelease(iosurf_props);
+	if (cf_h != NULL) CFRelease(cf_h);
+	if (cf_w != NULL) CFRelease(cf_w);
+	if (cf_fmt != NULL) CFRelease(cf_fmt);
+	if (attr_err != noErr) {
+		iris_dec_close_hw_session(dec);
+	}
+	return attr_err;
+}
+
+static OSStatus
+iris_dec_vt_start_session(CFTypeRef decoder, VTDecoderSessionRef session,
+    CMVideoFormatDescriptionRef format_desc)
+{
+	struct iris_vt_decoder *dec = (struct iris_vt_decoder *)CMBaseObjectGetDerivedStorage(decoder);
+	if (dec == NULL) {
+		return paramErr;
+	}
+	pthread_mutex_lock(&dec->lock);
+	OSStatus status = iris_dec_configure_session_locked(dec, session, format_desc);
+	if (status == noErr) {
+		iris_dec_log("iris_vt_dec[%d]: start ok sid=%u codec=%u %ux%u %ubit full=%u\n",
+		    getpid(), dec->session_id, dec->iris_codec, dec->width, dec->height,
+		    (unsigned)dec->bit_depth, dec->full_range ? 1u : 0u);
+	} else {
+		iris_dec_log("iris_vt_dec[%d]: start err=%d codec=%u\n",
+		    getpid(), (int)status, dec->iris_codec);
+	}
+	pthread_mutex_unlock(&dec->lock);
+	return status;
+}
+
+static OSStatus
+iris_dec_vt_reset_format(CFTypeRef decoder, VTDecoderSessionRef session,
+    CMVideoFormatDescriptionRef format_desc)
+{
+	return iris_dec_vt_start_session(decoder, session, format_desc);
+}
+
+static Boolean
+iris_dec_vt_can_accept_format(CFTypeRef decoder, CMFormatDescriptionRef new_format)
+{
+	struct iris_vt_decoder *dec = (struct iris_vt_decoder *)CMBaseObjectGetDerivedStorage(decoder);
+	if (dec == NULL || new_format == NULL) {
+		return false;
+	}
+	if (CMFormatDescriptionGetMediaSubType(new_format) != dec->codec) {
+		return false;
+	}
+	uint8_t new_depth = 8u;
+	CFDataRef cfg = iris_dec_codec_config(new_format, dec->iris_codec);
+	if (cfg != NULL) {
+		const uint8_t *ptr = CFDataGetBytePtr(cfg);
+		size_t len = (size_t)CFDataGetLength(cfg);
+		if (dec->iris_codec == IRIS_CODEC_H264) {
+			if (!iris_dec_avcc_profile_supported(ptr, len)) {
+				return false;
+			}
+		} else {
+			if (!iris_dec_hvcc_format_supported(ptr, len, iris_dec_p010_allowed(), &new_depth) ||
+			    new_depth != dec->bit_depth) {
+				return false;
+			}
+		}
+	}
+	if (iris_dec_format_full_range(new_format) != dec->full_range) {
+		return false;
+	}
+	CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions((CMVideoFormatDescriptionRef)new_format);
+	return (uint32_t)dims.width == dec->width && (uint32_t)dims.height == dec->height;
+}
+
+static OSStatus
+iris_dec_run_step_locked(struct iris_vt_decoder *dec, VTDecodeFrameRef alloc_frame_ref,
+    const uint8_t *annexb, uint32_t annexb_len, uint64_t in_tag, uint32_t mode_flags,
+    bool *out_emitted, bool *out_more_ready)
+{
+	*out_emitted = false;
+	if (out_more_ready != NULL) {
+		*out_more_ready = false;
+	}
+
+	CVPixelBufferRef pixbuf = NULL;
+	OSStatus status = VTDecoderSessionCreatePixelBuffer(dec->session, alloc_frame_ref, &pixbuf);
+	if (status != noErr || pixbuf == NULL) {
+		return status != noErr ? status : kVTVideoDecoderMalfunctionErr;
+	}
+	if (CVPixelBufferLockBaseAddress(pixbuf, 0) != kCVReturnSuccess) {
+		CFRelease(pixbuf);
+		return kVTVideoDecoderMalfunctionErr;
+	}
+
+	void *y_base = CVPixelBufferGetBaseAddressOfPlane(pixbuf, 0);
+	void *uv_base = CVPixelBufferGetBaseAddressOfPlane(pixbuf, 1);
+	size_t y_stride = CVPixelBufferGetBytesPerRowOfPlane(pixbuf, 0);
+	size_t uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pixbuf, 1);
+	uint32_t row_bytes = dec->width * (dec->bit_depth == 10u ? 2u : 1u);
+	uint32_t uv_rows = (dec->height + 1u) / 2u;
+
+	if (y_base == NULL || uv_base == NULL || y_stride < row_bytes || uv_stride < row_bytes ||
+	    y_stride > UINT32_MAX) {
+		CVPixelBufferUnlockBaseAddress(pixbuf, 0);
+		CFRelease(pixbuf);
+		return kVTVideoDecoderMalfunctionErr;
+	}
+
+	bool use_uv_bounce = (uv_stride != y_stride);
+	uint64_t uv_dst_addr = (uint64_t)(uintptr_t)uv_base;
+	if (use_uv_bounce) {
+		size_t need_uv = y_stride * (size_t)uv_rows;
+		if (need_uv > dec->uv_bounce_cap) {
+			uint8_t *grown = (uint8_t *)realloc(dec->uv_bounce_buf, need_uv);
+			if (grown == NULL) {
+				CVPixelBufferUnlockBaseAddress(pixbuf, 0);
+				CFRelease(pixbuf);
+				return memFullErr;
+			}
+			dec->uv_bounce_buf = grown;
+			dec->uv_bounce_cap = need_uv;
+		}
+		uv_dst_addr = (uint64_t)(uintptr_t)dec->uv_bounce_buf;
+	}
+
+	struct iris_decode_frame req;
+	memset(&req, 0, sizeof(req));
+	req.session_id = dec->session_id;
+	req.input_user_addr = (uint64_t)(uintptr_t)annexb;
+	req.input_len = annexb_len;
+	req.in_tag = in_tag;
+	req.out_user_y = (uint64_t)(uintptr_t)y_base;
+	req.out_user_uv = uv_dst_addr;
+	req.out_stride = (uint32_t)y_stride;
+	req.flags = mode_flags;
+
+	int rc = iris_dec_sys_ioctl(dec->fd, IRIS_IOC_DECODE_FRAME, &req);
+	int ioctl_error = rc != 0 ? errno : 0;
+
+	if (rc == 0 && use_uv_bounce && (req.flags & IRIS_FRAME_DECODED) != 0) {
+		uint8_t *dst_uv = (uint8_t *)uv_base;
+		for (uint32_t r = 0; r < uv_rows; r++) {
+			memcpy(dst_uv + (size_t)r * uv_stride,
+			    dec->uv_bounce_buf + (size_t)r * y_stride, row_bytes);
+		}
+	}
+
+	CVPixelBufferUnlockBaseAddress(pixbuf, 0);
+	if (rc != 0) {
+		if (!dec->ioctl_error_reported) {
+			dec->ioctl_error_reported = true;
+			iris_dec_log("iris_vt_dec[%d]: ioctl failed sid=%u mode=0x%x tag=%llu bytes=%u errno=%d\n",
+			    getpid(), dec->session_id, mode_flags, (unsigned long long)in_tag,
+			    annexb_len, ioctl_error);
+		}
+		CFRelease(pixbuf);
+		return ioctl_error == EOPNOTSUPP ?
+		    kVTVideoDecoderUnsupportedDataFormatErr : kVTVideoDecoderBadDataErr;
+	}
+
+	if (out_more_ready != NULL) {
+		*out_more_ready = (req.flags & IRIS_FRAME_MORE_READY) != 0;
+	}
+
+	bool decoded = (req.flags & IRIS_FRAME_DECODED) != 0;
+	bool corrupt = (req.flags & IRIS_FRAME_CORRUPT) != 0;
+	if (decoded || corrupt) {
+		if (decoded && corrupt) {
+			CFRelease(pixbuf);
+			return kVTVideoDecoderMalfunctionErr;
+		}
+		VTDecodeFrameRef target_ref = iris_dec_pending_pop(dec, req.out_tag);
+		if (target_ref == NULL) {
+			iris_dec_log("iris_vt_dec[%d]: unmatched out_tag=%llu sid=%u flags=0x%x\n",
+			    getpid(), (unsigned long long)req.out_tag, dec->session_id, req.flags);
+			CFRelease(pixbuf);
+			return kVTVideoDecoderMalfunctionErr;
+		}
+		if (decoded) {
+			dec->frames_decoded++;
+		}
+		status = VTDecoderSessionEmitDecodedFrame(dec->session, target_ref,
+		    corrupt ? kVTVideoDecoderBadDataErr : noErr,
+		    corrupt ? kVTDecodeInfo_FrameDropped : 0,
+		    corrupt ? NULL : pixbuf);
+		*out_emitted = true;
+	}
+	CFRelease(pixbuf);
+	return status;
+}
+
+static bool
+iris_dec_sample_is_sync(CMSampleBufferRef sample_buf)
+{
+	CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sample_buf, false);
+	if (attachments == NULL || CFArrayGetCount(attachments) == 0) {
+		return true;
+	}
+	CFDictionaryRef dict = (CFDictionaryRef)CFArrayGetValueAtIndex(attachments, 0);
+	if (dict == NULL) {
+		return true;
+	}
+	CFBooleanRef not_sync = (CFBooleanRef)CFDictionaryGetValue(dict, kCMSampleAttachmentKey_NotSync);
+	return not_sync == NULL || !CFBooleanGetValue(not_sync);
+}
+
+static OSStatus
+iris_dec_vt_decode_frame(CFTypeRef decoder, VTDecodeFrameRef frame_ref,
+    CMSampleBufferRef sample_buf, VTDecodeFrameFlags decode_flags,
+    VTDecodeInfoFlags *info_flags_out)
+{
+	(void)decode_flags;
+	if (info_flags_out != NULL) {
+		*info_flags_out = 0;
+	}
+	struct iris_vt_decoder *dec = (struct iris_vt_decoder *)CMBaseObjectGetDerivedStorage(decoder);
+	if (dec == NULL || frame_ref == NULL) {
+		return paramErr;
+	}
+
+	OSStatus status = noErr;
+	pthread_mutex_lock(&dec->lock);
+	if (sample_buf == NULL) {
+		status = paramErr;
+		goto failed;
+	}
+	CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sample_buf);
+	size_t sample_len = block != NULL ? CMBlockBufferGetDataLength(block) : 0;
+	if (block == NULL || sample_len == 0 || sample_len > IRIS_DEC_BITSTREAM_CAP) {
+		status = kVTVideoDecoderBadDataErr;
+		goto failed;
+	}
+	if (dec->fd < 0 || dec->session_id == 0 || dec->session == NULL) {
+		status = kVTVideoDecoderMalfunctionErr;
+		goto failed;
+	}
+
+	char *contig_ptr = NULL;
+	size_t len_at_off = 0, total_len = 0;
+	uint8_t *heap_copy = NULL;
+	const uint8_t *raw_src = NULL;
+	if (CMBlockBufferGetDataPointer(block, 0, &len_at_off, &total_len, &contig_ptr) == kCMBlockBufferNoErr &&
+	    contig_ptr != NULL && len_at_off == sample_len) {
+		raw_src = (const uint8_t *)contig_ptr;
+	} else {
+		heap_copy = (uint8_t *)malloc(sample_len);
+		if (heap_copy == NULL) {
+			status = memFullErr;
+			goto failed;
+		}
+		if (CMBlockBufferCopyDataBytes(block, 0, sample_len, heap_copy) != kCMBlockBufferNoErr) {
+			free(heap_copy);
+			status = kVTVideoDecoderBadDataErr;
+			goto failed;
+		}
+		raw_src = heap_copy;
+	}
+
+	size_t sample_annexb_bytes = 0;
+	bool has_idr = false;
+	if (!iris_dec_scan_sample(raw_src, sample_len, dec->nal_len_size, dec->iris_codec,
+	    &sample_annexb_bytes, &has_idr)) {
+		free(heap_copy);
+		status = kVTVideoDecoderBadDataErr;
+		goto failed;
+	}
+
+	bool prepend = !dec->sent_params || has_idr || iris_dec_sample_is_sync(sample_buf);
+	size_t prefix_len = prepend ? dec->param_annexb_len : 0u;
+	if (sample_annexb_bytes > IRIS_DEC_BITSTREAM_CAP ||
+	    prefix_len > IRIS_DEC_BITSTREAM_CAP - sample_annexb_bytes) {
+		free(heap_copy);
+		status = kVTVideoDecoderBadDataErr;
+		goto failed;
+	}
+	size_t needed = sample_annexb_bytes + prefix_len;
+	if (needed > dec->annexb_cap) {
+		size_t new_cap = dec->annexb_cap > 0 ? dec->annexb_cap : (512u * 1024u);
+		while (new_cap < needed) {
+			new_cap = new_cap <= IRIS_DEC_BITSTREAM_CAP / 2u ?
+			    (new_cap * 2u) : IRIS_DEC_BITSTREAM_CAP;
+		}
+		uint8_t *grown = (uint8_t *)realloc(dec->annexb_buf, new_cap);
+		if (grown == NULL) {
+			free(heap_copy);
+			status = memFullErr;
+			goto failed;
+		}
+		dec->annexb_buf = grown;
+		dec->annexb_cap = new_cap;
+	}
+
+	size_t annexb_len = 0;
+	bool conv_ok = iris_dec_convert_sample_to_annexb(raw_src, sample_len, dec->nal_len_size,
+	    prepend ? dec->param_annexb : NULL, prefix_len,
+	    dec->annexb_buf, dec->annexb_cap, &annexb_len);
+	free(heap_copy);
+	if (!conv_ok || annexb_len == 0 || annexb_len > IRIS_DEC_BITSTREAM_CAP) {
+		status = kVTVideoDecoderBadDataErr;
+		goto failed;
+	}
+	dec->sent_params = true;
+
+	uint64_t tag = ++dec->next_tag;
+	if (tag == 0) {
+		tag = ++dec->next_tag;
+	}
+	if (!iris_dec_pending_push(dec, tag, frame_ref)) {
+		status = kVTVideoDecoderMalfunctionErr;
+		goto failed;
+	}
+
+	bool emitted = false;
+	bool more_ready = false;
+	status = iris_dec_run_step_locked(dec, frame_ref, dec->annexb_buf, (uint32_t)annexb_len,
+	    tag, 0u, &emitted, &more_ready);
+	if (status != noErr) {
+		if (iris_dec_pending_pop(dec, tag) != NULL) {
+			goto failed;
+		}
+		pthread_mutex_unlock(&dec->lock);
+		return status;
+	}
+
+	/* Only poll again when the kernel reports additional ready frame(s) in its FIFO. */
+	while (emitted && more_ready && iris_dec_pending_any(dec)) {
+		emitted = false;
+		more_ready = false;
+		status = iris_dec_run_step_locked(dec, NULL, NULL, 0u, 0u, IRIS_FRAME_POLL,
+		    &emitted, &more_ready);
+		if (status != noErr) {
+			iris_dec_pending_abort_all(dec, status);
+			break;
+		}
+	}
+
+	pthread_mutex_unlock(&dec->lock);
+	return status;
+
+failed:
+	/* iOS 26 VideoToolbox requires EmitDecodedFrame even when decode_frame returns an error. */
+	if (dec->session != NULL) {
+		(void)VTDecoderSessionEmitDecodedFrame(dec->session, frame_ref, status,
+		    kVTDecodeInfo_FrameDropped, NULL);
+	}
+	if (info_flags_out != NULL) {
+		*info_flags_out |= kVTDecodeInfo_FrameDropped;
+	}
+	pthread_mutex_unlock(&dec->lock);
+	return status;
+}
+
+static OSStatus
+iris_dec_vt_finish_delayed_frames(CFTypeRef decoder)
+{
+	struct iris_vt_decoder *dec = (struct iris_vt_decoder *)CMBaseObjectGetDerivedStorage(decoder);
+	if (dec == NULL) {
+		return paramErr;
+	}
+	pthread_mutex_lock(&dec->lock);
+	OSStatus status = noErr;
+	if (dec->fd >= 0 && dec->session_id != 0 && dec->session != NULL) {
+		bool drain_completed = false;
+		for (uint32_t step = 0; step < IRIS_DEC_PENDING_MAX; step++) {
+			if (!iris_dec_pending_any(dec)) {
+				/* AVPlayer invokes FinishDelayedFrames on idle/empty sessions; keep state intact. */
+				if (step == 0) {
+					pthread_mutex_unlock(&dec->lock);
+					return noErr;
+				}
+				break;
+			}
+			bool emitted = false;
+			status = iris_dec_run_step_locked(dec, NULL, NULL, 0u, 0u, IRIS_FRAME_DRAIN,
+			    &emitted, NULL);
+			if (status != noErr || !emitted) {
+				if (status == noErr && !emitted) {
+					drain_completed = true;
+				}
+				break;
+			}
+		}
+		if (!drain_completed) {
+			uint32_t sid = dec->session_id;
+			if (iris_dec_sys_ioctl(dec->fd, IRIS_IOC_FLUSH_SESSION, &sid) != 0 && status == noErr) {
+				status = kVTVideoDecoderMalfunctionErr;
+			}
+		}
+		if (iris_dec_pending_any(dec) && status == noErr) {
+			status = kVTVideoDecoderMalfunctionErr;
+		}
+		iris_dec_pending_abort_all(dec, status);
+		dec->sent_params = false;
+	}
+	pthread_mutex_unlock(&dec->lock);
+	return status;
+}
+
+static const struct iris_dec_cm_base_class g_iris_dec_cm_base_class = {
+	.version = 1,
+	.derived_storage_size = sizeof(struct iris_vt_decoder),
+	.initialize = NULL,
+	.invalidate = iris_dec_vt_invalidate,
+	.finalize = iris_dec_vt_finalize,
+	.copy_debug_description = iris_dec_vt_copy_debug_description,
+	.copy_property = iris_dec_vt_copy_property,
+	.set_property = iris_dec_vt_set_property,
+	.equal = NULL,
+	.hash = NULL,
+};
+
+static const struct iris_dec_vt_class g_iris_dec_vt_class = {
+	.version = 2,
+	.start_session = iris_dec_vt_start_session,
+	.decode_frame = iris_dec_vt_decode_frame,
+	.copy_supported_properties = iris_dec_vt_copy_supported_properties,
+	.slot_20 = NULL,
+	.slot_28 = NULL,
+	.can_accept_format = iris_dec_vt_can_accept_format,
+	.finish_delayed_frames = iris_dec_vt_finish_delayed_frames,
+	.reset_format = iris_dec_vt_reset_format,
+	.slot_48 = NULL,
+};
+
+static const struct iris_dec_cm_vtable g_iris_dec_vt_vtable = {
+	.reserved = 0,
+	.base_class = &g_iris_dec_cm_base_class,
+	.derived_class = &g_iris_dec_vt_class,
+};
+
+static OSStatus
+iris_dec_create_instance(CMVideoCodecType codec_type, CFAllocatorRef allocator, CFTypeRef *out_decoder)
+{
+	if (out_decoder == NULL) {
+		return paramErr;
+	}
+	uint32_t iris_codec = 0;
+	if (codec_type == kCMVideoCodecType_H264) {
+		iris_codec = IRIS_CODEC_H264;
+	} else if (codec_type == kCMVideoCodecType_HEVC || codec_type == IRIS_DEC_CODEC_HEV1) {
+		iris_codec = IRIS_CODEC_HEVC;
+	} else {
+		return kVTCouldNotFindVideoDecoderErr;
+	}
+
+	CFTypeRef obj = NULL;
+	CFTypeID class_id = VTVideoDecoderGetClassID();
+	OSStatus status = CMDerivedObjectCreate(allocator, &g_iris_dec_vt_vtable, class_id, &obj);
+	if (status != noErr || obj == NULL) {
+		return status != noErr ? status : memFullErr;
+	}
+	struct iris_vt_decoder *dec = (struct iris_vt_decoder *)CMBaseObjectGetDerivedStorage(obj);
+	memset(dec, 0, sizeof(*dec));
+	pthread_mutex_init(&dec->lock, NULL);
+	dec->lock_init = true;
+	dec->codec = codec_type;
+	dec->iris_codec = iris_codec;
+	dec->fd = -1;
+	*out_decoder = obj;
+	return noErr;
+}
+
+static void
+iris_dec_register_once(void)
+{
+	if (iris_dec_env_disabled("REDWOOD_IRIS_DEC", "iris_dec=0", "iris_hw=0")) {
+		iris_dec_log("iris_vt_dec[%d]: disabled via env/boot-arg\n", getpid());
+		return;
+	}
+
+	int fd = iris_dec_sys_open(IRIS_DEC_DEVICE_PATH, O_RDWR | O_CLOEXEC);
+	if (fd < 0) {
+		return;
+	}
+	struct iris_device_info info;
+	memset(&info, 0, sizeof(info));
+	int rc = iris_dec_sys_ioctl(fd, IRIS_IOC_GET_INFO, &info);
+	(void)iris_dec_sys_close(fd);
+	if (rc != 0 ||
+	    (info.flags & (IRIS_INFO_DEV_PRESENT | IRIS_INFO_FW_PRESENT)) !=
+	    (IRIS_INFO_DEV_PRESENT | IRIS_INFO_FW_PRESENT)) {
+		iris_dec_log("iris_vt_dec[%d]: VPU firmware absent (rc=%d flags=0x%x); keeping SW decoders\n",
+		    getpid(), rc, info.flags);
+		return;
+	}
+
+	int32_t rating = 200;
+	CFNumberRef cf_rating = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &rating);
+	const void *keys[2] = { kVTVideoDecoder_IsHardwareAccelerated, kVTVideoDecoderInfo_Rating };
+	const void *vals[2] = { kCFBooleanTrue, cf_rating };
+	CFDictionaryRef info_dict = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 2,
+	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+
+	OSStatus s_avc = noErr, s_hvc1 = noErr, s_hev1 = noErr;
+	if ((info.codecs_mask & IRIS_CODEC_MASK_H264) != 0) {
+		s_avc = VTRegisterVideoDecoderWithInfo(kCMVideoCodecType_H264, info_dict, iris_dec_create_instance);
+	}
+	if ((info.codecs_mask & IRIS_CODEC_MASK_HEVC) != 0) {
+		s_hvc1 = VTRegisterVideoDecoderWithInfo(kCMVideoCodecType_HEVC, info_dict, iris_dec_create_instance);
+		s_hev1 = VTRegisterVideoDecoderWithInfo(IRIS_DEC_CODEC_HEV1, info_dict, iris_dec_create_instance);
+	}
+	if (info_dict != NULL) CFRelease(info_dict);
+	if (cf_rating != NULL) CFRelease(cf_rating);
+	iris_dec_log("iris_vt_dec[%d]: registered SM8750 Iris VPU v3.5 decoders (avc1=%d hvc1=%d hev1=%d p010=%u)\n",
+	    getpid(), (int)s_avc, (int)s_hvc1, (int)s_hev1, iris_dec_p010_allowed() ? 1u : 0u);
+}
+
+void
+nx789j_register_iris_video_decoders(void)
+{
+	static pthread_once_t once = PTHREAD_ONCE_INIT;
+#ifdef IRIS_VT_HOST_TEST
+	(void)once;
+	iris_dec_register_once();
+#else
+	pthread_once(&once, iris_dec_register_once);
+#endif
+}

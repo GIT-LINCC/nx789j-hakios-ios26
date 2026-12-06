@@ -510,6 +510,9 @@ struct iris_session {
 	struct iris_dma_buf raw[IRIS_RAW_POOL_MAX];
 	uint8_t             raw_state[IRIS_RAW_POOL_MAX];
 	struct hfi_buffer   raw_done[IRIS_RAW_POOL_MAX];
+	uint8_t             dec_out_fifo[IRIS_RAW_POOL_MAX];
+	uint32_t            dec_out_head;
+	uint32_t            dec_out_tail;
 };
 
 struct iris_controller {
@@ -527,6 +530,7 @@ struct iris_controller {
 	bool                    smmu_ready;
 	volatile bool           smmu_owned;
 	bool                    rpmh_voted;
+	bool                    rpmh_active;
 
 	vm_offset_t             gcc;
 	vm_offset_t             vidcc;
@@ -555,6 +559,8 @@ struct iris_controller {
 	uint64_t                enc_us_total;
 	uint32_t                enc_us_max;
 	uint64_t                dec_frames_total;
+	uint64_t                dec_us_total;
+	uint32_t                dec_us_max;
 	int                     last_error;
 
 	struct iris_session     sessions[IRIS_MAX_SESSIONS];
@@ -569,6 +575,7 @@ bool iris_dma_alloc_map(struct iris_dma_buf *buf, uint32_t iova, uint32_t size, 
 bool iris_dma_free_unmap(struct iris_dma_buf *buf);
 bool iris_hw_probe_firmware(void);
 bool iris_hw_ensure_ready(void);
+void iris_hw_set_rpmh_active(bool active);
 
 bool iris_hfi_sys_init(void);
 int  iris_hfi_session_open(struct iris_session *s);

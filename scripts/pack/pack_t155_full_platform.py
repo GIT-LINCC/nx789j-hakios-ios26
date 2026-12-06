@@ -323,6 +323,9 @@ for req in \
   "$SYNC/userland/camera_device.c" \
   "$SYNC/userland/camera_m3.c" \
   "$SYNC/userland/camera_m3.h" \
+  "$SYNC/userland/iris_vt_encoder.c" \
+  "$SYNC/userland/iris_vt_decoder.c" \
+  "$SYNC/userland/iris_dec_test.c" \
   "$SYNC/userland/audio_plugin.c" \
   "$SYNC/userland/bluetool_nx789j.c" \
   "$SYNC/userland/redwood_gnssd.c" \
@@ -414,7 +417,7 @@ strings "$BIN_OUT/cam3ad" | grep -q "m4-hw-exec"
 test "$(strings "$BIN_OUT/cam3ad" | grep -c "ltm203_ipe_v2" || true)" -eq 0
 echo "  [2/9] cam3ad (11-TU arm64 M0+M4+ltm203_ofe_v2=OK ltm203_ipe_v2=0) OK ($(stat -c%s "$BIN_OUT/cam3ad") B)"
 
-# 2.3 9-TU arm64e libredwood-torch26.dylib (N4+V3+M3+#352+#358+#372+#374)
+# 2.3 10-TU arm64e libredwood-torch26.dylib (N4+V3+M3+#352+#358+#372+#374+#803 Iris VDEC)
 printf 'int FigCapturePreloadShaders(void) {{ return 0; }}\n' > "$PACK/cmcapture_stub.c"
 xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=17.0 -dynamiclib \
   -install_name /System/Library/PrivateFrameworks/CMCapture.framework/CMCapture \
@@ -435,6 +438,7 @@ xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=17.0 \
   "$USR/camera_pdaf.c" \
   "$USR/cam3ad_client.c" \
   "$USR/iris_vt_encoder.c" \
+  "$USR/iris_vt_decoder.c" \
   "$PACK/CMCapture.dylib" \
   -o "$BIN_OUT/libredwood-torch26.dylib"
 "$CODESIGN" -f -s - "$BIN_OUT/libredwood-torch26.dylib"
@@ -446,6 +450,7 @@ TORCH_SYMS="$("$NM_BIN" -gU "$BIN_OUT/libredwood-torch26.dylib")"
 for sym in \
   _redwood_camera_device_create \
   _nx789j_register_iris_video_encoders \
+  _nx789j_register_iris_video_decoders \
   _isp_eis_update \
   _isp_downscale_nv12_slice \
   _isp_apply_udc_dehaze_nv12 \
@@ -476,7 +481,7 @@ strings "$BIN_OUT/libredwood-torch26.dylib" | grep -q "pend=%u"
 strings "$BIN_OUT/libredwood-torch26.dylib" | grep -q "ofe_hw"
 strings "$BIN_OUT/libredwood-torch26.dylib" | grep -q "warm-start"
 ! strings "$BIN_OUT/libredwood-torch26.dylib" | grep -qi "annibale"
-echo "  [3/12] libredwood-torch26.dylib (9-TU arm64e M3+V3+N4+v12 24/24 syms) OK ($(stat -c%s "$BIN_OUT/libredwood-torch26.dylib") B)"
+echo "  [3/12] libredwood-torch26.dylib (10-TU arm64e M3+V3+N4+v12+IrisVDEC 25/25 syms) OK ($(stat -c%s "$BIN_OUT/libredwood-torch26.dylib") B)"
 
 # 2.4 4-TU arm64e iris_enc_test (Iris HFR L5.2)
 xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=17.0 \
@@ -493,6 +498,22 @@ xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=17.0 \
 "$CODESIGN" -v "$BIN_OUT/iris_enc_test"
 file "$BIN_OUT/iris_enc_test" | grep -q "arm64e (caps: PAC00)"
 echo "  [4/9] iris_enc_test (4-TU arm64e) OK ($(stat -c%s "$BIN_OUT/iris_enc_test") B)"
+
+# 2.4b 3-TU arm64e iris_dec_test (Iris VPU35 H.264/HEVC HW decode round-trip probe)
+xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=17.0 \
+  -Os -fblocks -Wall -Wextra -Werror \
+  -I"$SYS_INC" -I"$USR" \
+  -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox \
+  -lm \
+  "$USR/iris_dec_test.c" \
+  "$USR/iris_vt_decoder.c" \
+  "$USR/iris_vt_encoder.c" \
+  -o "$BIN_OUT/iris_dec_test"
+"$CODESIGN" -f -s - "$BIN_OUT/iris_dec_test"
+"$CODESIGN" -v "$BIN_OUT/iris_dec_test"
+file "$BIN_OUT/iris_dec_test" | grep -q "arm64e (caps: PAC00)"
+! strings "$BIN_OUT/iris_dec_test" | grep -qi "annibale"
+echo "  [4b/9] iris_dec_test (3-TU arm64e) OK ($(stat -c%s "$BIN_OUT/iris_dec_test") B)"
 
 # 2.5 arm64e RedwoodAudio bundle (stereo/AEC/5-way route/M7 earpiece + v22 40ms voice prefill & 10Hz USB-C poll)
 grep -qE '#define[[:space:]]+LATENCY_MIC_STR_NORMAL[[:space:]]+480u' "$USR/audio_plugin.c"
@@ -842,6 +863,7 @@ install -m 0755 "$BIN_OUT/cam3ad" "$STAGE/bin/cam3ad"
 install -m 0644 "$USR/com.redwood.cam3ad.plist" "$STAGE/LaunchDaemons/com.redwood.cam3ad.plist"
 install -m 0755 "$BIN_OUT/libredwood-torch26.dylib" "$STAGE/lib/libredwood-torch26.dylib"
 install -m 0755 "$BIN_OUT/iris_enc_test" "$STAGE/bin/iris_enc_test"
+install -m 0755 "$BIN_OUT/iris_dec_test" "$STAGE/bin/iris_dec_test"
 install -m 0755 "$BIN_OUT/RedwoodAudio" "$STAGE/lib/RedwoodAudio.driver/RedwoodAudio"
 install -m 0755 "$BIN_OUT/bluetool" "$STAGE/bin/bluetool"
 install -m 0755 "$BIN_OUT/redwood_gnssd" "$STAGE/bin/redwood_gnssd"
@@ -1501,6 +1523,8 @@ meta = {{
     "torch26_bytes": (stage / "lib/libredwood-torch26.dylib").stat().st_size,
     "iris_enc_test_sha": sha(stage / "bin/iris_enc_test"),
     "iris_enc_test_bytes": (stage / "bin/iris_enc_test").stat().st_size,
+    "iris_dec_test_sha": sha(stage / "bin/iris_dec_test"),
+    "iris_dec_test_bytes": (stage / "bin/iris_dec_test").stat().st_size,
     "redwood_audio_sha": sha(stage / "lib/RedwoodAudio.driver/RedwoodAudio"),
     "redwood_audio_bytes": (stage / "lib/RedwoodAudio.driver/RedwoodAudio").stat().st_size,
     "bluetool_sha": sha(stage / "bin/bluetool"),
@@ -1762,6 +1786,8 @@ def main(argv: list[str] | None = None) -> int:
         "torch26_bytes": rmeta["torch26_bytes"],
         "iris_enc_test_sha": rmeta["iris_enc_test_sha"],
         "iris_enc_test_bytes": rmeta["iris_enc_test_bytes"],
+        "iris_dec_test_sha": rmeta.get("iris_dec_test_sha", ""),
+        "iris_dec_test_bytes": rmeta.get("iris_dec_test_bytes", 0),
         "redwood_audio_sha": rmeta["redwood_audio_sha"],
         "redwood_audio_bytes": rmeta["redwood_audio_bytes"],
         "bluetool_sha": rmeta["bluetool_sha"],

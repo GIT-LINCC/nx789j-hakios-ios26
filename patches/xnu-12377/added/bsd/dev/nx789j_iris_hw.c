@@ -734,6 +734,39 @@ iris_enable_gdsc(vm_offset_t base, uint32_t off, const char *name)
 	return false;
 }
 
+void
+iris_hw_set_rpmh_active(bool active)
+{
+	if (!g_iris.rpmh_voted && !active) {
+		g_iris.rpmh_active = false;
+		return;
+	}
+	if (g_iris.rpmh_voted && g_iris.rpmh_active == active) {
+		return;
+	}
+	if (active) {
+		bool mmcx_ok = hakios_rpmh_arc_request(HAKIOS_RPMH_CLIENT_IRIS, "mmcx.lvl", HAKIOS_RPMPD_LEVEL_NOM);
+		bool mxc_ok = hakios_rpmh_arc_request(HAKIOS_RPMH_CLIENT_IRIS, "mxc.lvl", HAKIOS_RPMPD_LEVEL_NOM);
+		uint32_t mm0_v = hakios_rpmh_bcm_kbps("MM0", 1600000ULL, 1u);
+		uint32_t mc0_v = hakios_rpmh_bcm_kbps("MC0", 1600000ULL, 1u);
+		bool mm0_ok = mm0_v != 0 ? hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IRIS, "MM0", mm0_v, mm0_v, false) : false;
+		bool mc0_ok = mc0_v != 0 ? hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IRIS, "MC0", mc0_v, mc0_v, false) : false;
+		g_iris.rpmh_voted = g_iris.rpmh_voted || mmcx_ok || mxc_ok || mm0_ok || mc0_ok;
+		g_iris.rpmh_active = true;
+	} else {
+		/*
+		 * Drop DDR/MMNOC bandwidth votes (1.6 GB/s -> 0) and relax rail corners
+		 * (NOM -> SVS) while zero sessions are open, keeping MVS0C/PLL0 (240 MHz)
+		 * safely above silicon minimum without tearing down PAS 9 firmware.
+		 */
+		(void)hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IRIS, "MM0", 0u, 0u, false);
+		(void)hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IRIS, "MC0", 0u, 0u, false);
+		(void)hakios_rpmh_arc_request(HAKIOS_RPMH_CLIENT_IRIS, "mmcx.lvl", HAKIOS_RPMPD_LEVEL_SVS);
+		(void)hakios_rpmh_arc_request(HAKIOS_RPMH_CLIENT_IRIS, "mxc.lvl", HAKIOS_RPMPD_LEVEL_SVS);
+		g_iris.rpmh_active = false;
+	}
+}
+
 static bool
 iris_power_and_clocks(void)
 {
@@ -744,6 +777,7 @@ iris_power_and_clocks(void)
 	bool mm0_ok = mm0_v != 0 ? hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IRIS, "MM0", mm0_v, mm0_v, false) : false;
 	bool mc0_ok = mc0_v != 0 ? hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IRIS, "MC0", mc0_v, mc0_v, false) : false;
 	g_iris.rpmh_voted = mmcx_ok || mxc_ok || mm0_ok || mc0_ok;
+	g_iris.rpmh_active = g_iris.rpmh_voted;
 	iris_say("RPMh votes mmcx=%u mxc=%u mm0=%u(%u) mc0=%u(%u)\n",
 	    (unsigned)mmcx_ok, (unsigned)mxc_ok, (unsigned)mm0_ok, mm0_v, (unsigned)mc0_ok, mc0_v);
 

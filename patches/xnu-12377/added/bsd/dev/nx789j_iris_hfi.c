@@ -597,6 +597,33 @@ iris_dec_start_port(struct iris_session *s, uint32_t port)
 	return true;
 }
 
+static bool
+iris_dec_psc_geometry_ok(const struct iris_session *s)
+{
+	uint32_t coded_w = s->psc_values[PSC_RES] >> 16;
+	uint32_t coded_h = s->psc_values[PSC_RES] & 0xffffu;
+	uint32_t right = s->psc_values[PSC_CROP_RB] >> 16;
+	uint32_t bottom = s->psc_values[PSC_CROP_RB] & 0xffffu;
+
+	if (s->psc_values[PSC_CROP_LT] != 0 || coded_w < s->width || coded_h < s->height ||
+	    coded_w - s->width != right || coded_h - s->height != bottom ||
+	    iris_align(coded_w, 128u) != s->y_stride || iris_align(coded_h, 32u) != s->y_scanlines ||
+	    iris_align(coded_h / 2u, 16u) != s->uv_scanlines) {
+		return false;
+	}
+	uint32_t sizes[6];
+	iris_dec_internal_sizes(s, coded_w, coded_h, sizes);
+	const struct iris_dma_buf *bufs[5] = {
+		&s->intern_bin, &s->intern_comv, &s->intern_non_comv, &s->intern_line, &s->intern_persist
+	};
+	for (uint32_t i = 0; i < 5u; i++) {
+		if (sizes[i] > bufs[i]->size) {
+			return false;
+		}
+	}
+	return true;
+}
+
 static int
 iris_dec_start_output(struct iris_session *s)
 {
@@ -608,23 +635,38 @@ iris_dec_start_output(struct iris_session *s)
 	bool is_10bit = s->codec_type == IRIS_CODEC_HEVC && s->psc_values[PSC_DEPTH] == 0x000a000au;
 	bool depth_ok = s->psc_values[PSC_DEPTH] == 0x00080008u || is_10bit;
 	uint32_t coded_w = s->psc_values[PSC_RES] >> 16;
-	uint32_t coded_h = s->psc_values[PSC_RES] & 0xffffu;
-	if ((s->psc_seen & required) != required || !depth_ok || count == 0 ||
-	    count > IRIS_RAW_POOL_MAX || coded_w < s->width || coded_h < s->height ||
-	    iris_align(coded_w, 128u) != s->y_stride || iris_align(coded_h, 32u) != s->y_scanlines) {
+
+	if ((s->psc_seen & required) != required || !iris_dec_psc_geometry_ok(s) ||
+	    !depth_ok || count == 0 || count > IRIS_RAW_POOL_MAX ||
+	    s->raw_frame_size == 0 || s->dpb_frame_size == 0 ||
+	    (uint64_t)s->raw_frame_size * count > IRIS_IOVA_RAW_SESSION_STRIDE ||
+	    (s->codec_type == IRIS_CODEC_H264 && (s->psc_values[PSC_CODED] & 1u) == 0)) {
 		s->psc_rejected = true;
 		return EOPNOTSUPP;
 	}
 	uint32_t raw_target = count < IRIS_RAW_POOL_COUNT ? IRIS_RAW_POOL_COUNT : count;
+	uint32_t intern_base = IRIS_IOVA_INTERNAL_BASE + (s->session_id - 1u) * IRIS_IOVA_SESSION_STRIDE;
 	if (is_10bit) {
-		uint32_t y_stride = iris_align(s->width * 2u, 256u);
+		uint32_t y_stride = iris_align(coded_w * 2u, 256u);
 		uint32_t raw_size = iris_align(y_stride * s->y_scanlines + y_stride * s->uv_scanlines, (uint32_t)PAGE_SIZE);
 		uint32_t old_stride = s->y_stride;
 		s->y_stride = y_stride;
 		uint32_t dpb_frame = iris_qc08c_size(s);
 		s->y_stride = old_stride;
 		uint32_t dpb_cnt = raw_target > IRIS_DPB_POOL_COUNT ? raw_target : IRIS_DPB_POOL_COUNT;
-		uint32_t dpb_sz = iris_align(dpb_frame * dpb_cnt, 65536u);
+		uint64_t dpb_bytes = (uint64_t)dpb_frame * dpb_cnt;
+		uint32_t dpb_iova = s->intern_dpb.iova;
+		if (raw_size == 0 || dpb_frame == 0 || dpb_bytes > IRIS_IOVA_SESSION_STRIDE ||
+		    (uint64_t)raw_size * raw_target > IRIS_IOVA_RAW_SESSION_STRIDE ||
+		    dpb_iova < intern_base) {
+			s->psc_rejected = true;
+			return EOPNOTSUPP;
+		}
+		uint32_t dpb_sz = iris_align((uint32_t)dpb_bytes, 65536u);
+		if ((uint64_t)(dpb_iova - intern_base) + dpb_sz > IRIS_IOVA_SESSION_STRIDE) {
+			s->psc_rejected = true;
+			return EOPNOTSUPP;
+		}
 		if (!iris_dma_free_unmap(&s->intern_dpb)) return EIO;
 		for (uint32_t i = 0; i < s->raw_count; i++) {
 			if (!iris_dma_free_unmap(&s->raw[i])) return EIO;
@@ -636,12 +678,25 @@ iris_dec_start_output(struct iris_session *s)
 		s->raw_frame_size = raw_size;
 		s->dpb_frame_size = dpb_frame;
 		s->is_10bit = true;
-		if (!iris_dma_alloc_map(&s->intern_dpb, s->intern_dpb.iova, dpb_sz, false)) return ENOMEM;
+		if (!iris_dma_alloc_map(&s->intern_dpb, dpb_iova, dpb_sz, false)) return ENOMEM;
 	} else if (count > IRIS_DPB_POOL_COUNT) {
+		uint64_t dpb_bytes = (uint64_t)s->dpb_frame_size * count;
 		uint32_t dpb_iova = s->intern_dpb.iova;
-		uint32_t dpb_sz = iris_align(s->dpb_frame_size * count, 65536u);
+		if (dpb_bytes > IRIS_IOVA_SESSION_STRIDE || dpb_iova < intern_base) {
+			s->psc_rejected = true;
+			return EOPNOTSUPP;
+		}
+		uint32_t dpb_sz = iris_align((uint32_t)dpb_bytes, 65536u);
+		if ((uint64_t)(dpb_iova - intern_base) + dpb_sz > IRIS_IOVA_SESSION_STRIDE) {
+			s->psc_rejected = true;
+			return EOPNOTSUPP;
+		}
 		if (!iris_dma_free_unmap(&s->intern_dpb)) return EIO;
 		if (!iris_dma_alloc_map(&s->intern_dpb, dpb_iova, dpb_sz, false)) return ENOMEM;
+	}
+	if (s->dpb_frame_size == 0 || count > s->intern_dpb.size / s->dpb_frame_size) {
+		s->psc_rejected = true;
+		return EOPNOTSUPP;
 	}
 	while (s->raw_count < raw_target) {
 		uint32_t i = s->raw_count;
@@ -650,6 +705,8 @@ iris_dec_start_output(struct iris_session *s)
 		if (!iris_dma_alloc_map(&s->raw[i], addr, s->raw_frame_size, true)) return ENOMEM;
 		s->raw_count++;
 	}
+	s->dec_out_head = 0;
+	s->dec_out_tail = 0;
 	struct iris_pkt_buf b;
 	pkt_begin(&b, s->wire_session_id);
 	uint32_t hfi_y = s->is_10bit ? (s->y_stride / 2u) : s->y_stride;
@@ -767,7 +824,8 @@ iris_return_buffer(struct iris_session *s, const struct hfi_packet *pkt, bool da
 	/* Decoder buffer returns */
 	if (hb->type == HFI_BUFFER_BITSTREAM) {
 		if (pkt->port != HFI_PORT_BITSTREAM || !s->input_queued ||
-		    hb->index != s->next_input_idx - 1u || hb->base_address != s->bitstream.iova) {
+		    hb->index != s->next_input_idx - 1u || hb->base_address != s->bitstream.iova ||
+		    hb->data_offset != 0 || hb->buffer_size != s->bitstream.size) {
 			return EIO;
 		}
 		s->input_queued = false;
@@ -775,8 +833,8 @@ iris_return_buffer(struct iris_session *s, const struct hfi_packet *pkt, bool da
 	}
 	if (hb->type == HFI_BUFFER_RAW) {
 		if (pkt->port != HFI_PORT_RAW || hb->index >= s->raw_count ||
-		    s->raw_state[hb->index] != IRIS_BUF_QUEUED ||
-		    hb->base_address != s->raw[hb->index].iova) {
+		    s->raw_state[hb->index] != IRIS_BUF_QUEUED || hb->data_offset != 0 ||
+		    hb->base_address != s->raw[hb->index].iova || hb->buffer_size != s->raw[hb->index].size) {
 			return EIO;
 		}
 		struct hfi_buffer returned = *hb;
@@ -785,9 +843,19 @@ iris_return_buffer(struct iris_session *s, const struct hfi_packet *pkt, bool da
 			returned.flags &= ~HFI_BUF_FW_FLAG_READONLY;
 		}
 		if ((returned.flags & HFI_BUF_FW_FLAG_READONLY) != 0) return EIO;
+		uint32_t row_bytes = s->width * (s->is_10bit ? 2u : 1u);
+		uint32_t needed = s->y_stride * s->y_scanlines +
+		    s->uv_stride * (s->height / 2u - 1u) + row_bytes;
+		if (!data_corrupt && returned.data_size != 0 && returned.data_size < needed) {
+			return EIO;
+		}
 		if ((returned.flags & HFI_BUF_FW_FLAG_PSC_LAST) != 0) return EOPNOTSUPP;
 		s->raw_done[hb->index] = returned;
 		s->raw_state[hb->index] = data_corrupt ? IRIS_BUF_RETURNED_CORRUPT : IRIS_BUF_RETURNED;
+		if (s->dec_out_tail - s->dec_out_head < IRIS_RAW_POOL_MAX) {
+			s->dec_out_fifo[s->dec_out_tail % IRIS_RAW_POOL_MAX] = (uint8_t)hb->index;
+			s->dec_out_tail++;
+		}
 		if ((returned.flags & HFI_BUF_FW_FLAG_LAST) != 0 && s->draining) s->drain_last = true;
 		return 0;
 	}
@@ -800,10 +868,13 @@ iris_return_buffer(struct iris_session *s, const struct hfi_packet *pkt, bool da
 	case HFI_BUFFER_LINE: buf = &s->intern_line; break;
 	case HFI_BUFFER_PERSIST: buf = &s->intern_persist; port = HFI_PORT_NONE; break;
 	case HFI_BUFFER_DPB:
-		return (pkt->port == HFI_PORT_RAW && hb->index < s->dpb_count) ? 0 : EIO;
+		return (pkt->port == HFI_PORT_RAW && hb->index < s->dpb_count &&
+		    hb->base_address == (uint64_t)s->intern_dpb.iova + (uint64_t)hb->index * s->dpb_frame_size &&
+		    hb->buffer_size == s->dpb_frame_size) ? 0 : EIO;
 	default: return EIO;
 	}
-	return (pkt->port == port && hb->index == 0 && hb->base_address == buf->iova) ? 0 : EIO;
+	return (pkt->port == port && hb->index == 0 && hb->base_address == buf->iova &&
+	    hb->buffer_size == buf->size) ? 0 : EIO;
 }
 
 static int
@@ -872,7 +943,16 @@ iris_dispatch_message(const uint8_t *msg, uint32_t len, struct iris_session *tar
 			int idx = iris_psc_index(pkt->type);
 			if (idx >= 0) {
 				uint32_t sz = (idx == PSC_CROP_LT) ? 8u : 4u;
-				if (pkt->size - sizeof(*pkt) >= sz) {
+				bool info_ok = idx == PSC_RES ?
+				    (pkt->payload_info == HFI_PAYLOAD_32_PACKED || pkt->payload_info == HFI_PAYLOAD_U32) :
+				    idx == PSC_CROP_LT ?
+				    (pkt->payload_info == HFI_PAYLOAD_U64 || pkt->payload_info == HFI_PAYLOAD_64_PACKED) :
+				    (pkt->payload_info == HFI_PAYLOAD_U32 || pkt->payload_info == HFI_PAYLOAD_U32_ENUM ||
+				     ((idx == PSC_DEPTH || idx == PSC_CODED || idx == PSC_COLOR) &&
+				      pkt->payload_info == HFI_PAYLOAD_32_PACKED));
+				if (!info_ok || pkt->size - sizeof(*pkt) < sz) {
+					s->error = EIO;
+				} else {
 					memcpy(&s->psc_values[idx], (const uint8_t *)pkt + sizeof(*pkt), sz);
 					s->psc_seen |= 1u << idx;
 				}
@@ -909,7 +989,9 @@ iris_dispatch_message(const uint8_t *msg, uint32_t len, struct iris_session *tar
 				s->error = EIO;
 			}
 		}
-		if (s->draining && pkt->type == HFI_CMD_DRAIN) {
+		uint32_t drain_port = s->domain == IRIS_DOMAIN_ENCODER ? HFI_PORT_RAW : HFI_PORT_BITSTREAM;
+		if (s->draining && pkt->type == HFI_CMD_DRAIN && pkt->port == drain_port &&
+		    pkt->packet_id == s->drain_packet_id) {
 			if ((pkt->flags & HFI_FW_FLAGS_SUCCESS) != 0) {
 				s->drain_ack = true;
 			} else {
@@ -967,7 +1049,7 @@ iris_hfi_dec_session_open(struct iris_session *s)
 {
 	uint32_t codec = s->codec_type == IRIS_CODEC_H264 ? HFI_CODEC_DECODE_AVC :
 	    s->codec_type == IRIS_CODEC_HEVC ? HFI_CODEC_DECODE_HEVC : 0;
-	if (codec == 0) return EOPNOTSUPP;
+	if (codec == 0 || (s->width & 1u) != 0 || (s->height & 1u) != 0) return EOPNOTSUPP;
 	if (g_iris.next_wire_session_id == UINT32_MAX) return EBUSY;
 	s->wire_session_id = ++g_iris.next_wire_session_id;
 
@@ -981,7 +1063,10 @@ iris_hfi_dec_session_open(struct iris_session *s)
 	iris_dec_internal_sizes(s, s->width, s->height, sizes);
 	uint64_t total = 0;
 	for (uint32_t i = 0; i < 6u; i++) total += sizes[i];
-	if (total > IRIS_IOVA_SESSION_STRIDE) return EOPNOTSUPP;
+	if (total > IRIS_IOVA_SESSION_STRIDE ||
+	    (uint64_t)s->raw_frame_size * IRIS_RAW_POOL_COUNT > IRIS_IOVA_RAW_SESSION_STRIDE) {
+		return EOPNOTSUPP;
+	}
 
 	struct iris_dma_buf *bufs[6] = { &s->intern_bin, &s->intern_comv, &s->intern_non_comv,
 		&s->intern_line, &s->intern_persist, &s->intern_dpb };
@@ -1046,17 +1131,29 @@ iris_copy_decoded_nv12(struct iris_session *s, uint32_t raw_idx, struct iris_dec
 	const uint8_t *src_uv = src_y + (size_t)s->y_stride * s->y_scanlines;
 	uint32_t uv_rows = (s->height + 1u) / 2u;
 	if (req->out_user_y != 0) {
-		for (uint32_t row = 0; row < s->height; row++) {
-			int err = copyout(src_y + (size_t)row * s->y_stride,
-			    (user_addr_t)(req->out_user_y + (uint64_t)row * dst_stride), copy_w);
+		if (dst_stride == s->y_stride && s->height > 0) {
+			size_t span = (size_t)(s->height - 1u) * dst_stride + copy_w;
+			int err = copyout(src_y, (user_addr_t)req->out_user_y, span);
 			if (err != 0) return err;
+		} else {
+			for (uint32_t row = 0; row < s->height; row++) {
+				int err = copyout(src_y + (size_t)row * s->y_stride,
+				    (user_addr_t)(req->out_user_y + (uint64_t)row * dst_stride), copy_w);
+				if (err != 0) return err;
+			}
 		}
 	}
 	if (req->out_user_uv != 0) {
-		for (uint32_t row = 0; row < uv_rows; row++) {
-			int err = copyout(src_uv + (size_t)row * s->uv_stride,
-			    (user_addr_t)(req->out_user_uv + (uint64_t)row * dst_stride), copy_w);
+		if (dst_stride == s->uv_stride && uv_rows > 0) {
+			size_t span = (size_t)(uv_rows - 1u) * dst_stride + copy_w;
+			int err = copyout(src_uv, (user_addr_t)req->out_user_uv, span);
 			if (err != 0) return err;
+		} else {
+			for (uint32_t row = 0; row < uv_rows; row++) {
+				int err = copyout(src_uv + (size_t)row * s->uv_stride,
+				    (user_addr_t)(req->out_user_uv + (uint64_t)row * dst_stride), copy_w);
+				if (err != 0) return err;
+			}
 		}
 	}
 	req->out_stride = dst_stride;
@@ -1065,12 +1162,36 @@ iris_copy_decoded_nv12(struct iris_session *s, uint32_t raw_idx, struct iris_dec
 	return 0;
 }
 
+static bool
+iris_dec_has_ready_output(const struct iris_session *s)
+{
+	for (uint32_t pos = s->dec_out_head; pos != s->dec_out_tail; pos++) {
+		uint32_t idx = s->dec_out_fifo[pos % IRIS_RAW_POOL_MAX];
+		if (idx < s->raw_count) {
+			uint8_t st = s->raw_state[idx];
+			if (st == IRIS_BUF_RETURNED_CORRUPT ||
+			    (st == IRIS_BUF_RETURNED && s->raw_done[idx].data_size != 0)) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 static int
 iris_dec_take_output(struct iris_session *s, struct iris_decode_frame *req)
 {
-	for (uint32_t i = 0; i < s->raw_count; i++) {
+	while (s->dec_out_head != s->dec_out_tail) {
+		uint32_t i = s->dec_out_fifo[s->dec_out_head % IRIS_RAW_POOL_MAX];
+		if (i >= s->raw_count) {
+			s->dec_out_head++;
+			continue;
+		}
 		bool corrupt = s->raw_state[i] == IRIS_BUF_RETURNED_CORRUPT;
-		if (s->raw_state[i] != IRIS_BUF_RETURNED && !corrupt) continue;
+		if (s->raw_state[i] != IRIS_BUF_RETURNED && !corrupt) {
+			s->dec_out_head++;
+			continue;
+		}
 		struct hfi_buffer *hb = &s->raw_done[i];
 		bool decoded = !corrupt && hb->data_size != 0;
 		if (corrupt && req != NULL) {
@@ -1082,14 +1203,35 @@ iris_dec_take_output(struct iris_session *s, struct iris_decode_frame *req)
 			if (error != 0) return -error;
 			req->out_tag = hb->timestamp;
 		}
+		s->dec_out_head++;
 		s->raw_state[i] = IRIS_BUF_HOST;
 		if (!s->closing && !s->drain_last) {
 			if (!iris_queue_buffer(s->wire_session_id, HFI_PORT_RAW, HFI_BUFFER_RAW, i,
 			    s->raw[i].iova, s->raw[i].size, 0u, 0u)) return -EIO;
 			s->raw_state[i] = IRIS_BUF_QUEUED;
 		}
-		if ((decoded || corrupt) && req != NULL) return 1;
+		if ((decoded || corrupt) && req != NULL) {
+			if (iris_dec_has_ready_output(s)) {
+				req->flags |= IRIS_FRAME_MORE_READY;
+			}
+			return 1;
+		}
 	}
+	return 0;
+}
+
+static int
+iris_dec_begin_drain(struct iris_session *s)
+{
+	if (s->draining) return 0;
+	if (!iris_send_command(s, HFI_CMD_DRAIN, HFI_PORT_BITSTREAM,
+	    HFI_HOST_FLAGS_INTR_REQUIRED | HFI_HOST_FLAGS_RESPONSE_REQUIRED |
+	    HFI_HOST_FLAGS_NON_DISCARDABLE, 0u, &s->drain_packet_id)) {
+		return EIO;
+	}
+	s->draining = true;
+	s->drain_ack = false;
+	s->drain_last = false;
 	return 0;
 }
 
@@ -1119,6 +1261,33 @@ iris_dec_finish_drain(struct iris_session *s)
 	return 0;
 }
 
+static int
+iris_dec_collect_output(struct iris_session *s, struct iris_decode_frame *req, bool drain, bool poll)
+{
+	uint32_t loops = poll ? 4u : 1200u;
+	for (uint32_t i = 0; i < loops; i++) {
+		int received = iris_receive(s, NULL);
+		if (received < 0) return -received;
+		int out = (drain || poll || !s->input_queued) ? iris_dec_take_output(s, req) : 0;
+		if (out < 0) return -out;
+		if (out > 0 && req != NULL) return 0;
+		if (drain && s->drain_ack && s->drain_last && !s->input_queued) {
+			int err = iris_dec_finish_drain(s);
+			if (err != 0) s->error = err;
+			return err;
+		}
+		if (!drain && !poll && !s->input_queued && i > 20u && received == 0) {
+			if (req != NULL) req->flags = IRIS_FRAME_NEED_MORE;
+			return 0;
+		}
+		if (poll && received == 0) return 0;
+		iris_sleep_us(250u);
+	}
+	if (poll && !drain) return 0;
+	iris_drain_dbgq();
+	return ETIMEDOUT;
+}
+
 int
 iris_hfi_decode_frame(struct iris_session *s, struct iris_decode_frame *req)
 {
@@ -1129,15 +1298,10 @@ iris_hfi_decode_frame(struct iris_session *s, struct iris_decode_frame *req)
 	if (s->error != 0) return s->error;
 	if (s->closing || s->domain != IRIS_DOMAIN_DECODER ||
 	    (s->started_ports & (1u << HFI_PORT_BITSTREAM)) == 0) return EINVAL;
+	uint64_t t0 = iris_now_us();
 	if (drain) {
-		if (!s->draining) {
-			if (!iris_send_command(s, HFI_CMD_DRAIN, HFI_PORT_BITSTREAM,
-			    HFI_HOST_FLAGS_INTR_REQUIRED | HFI_HOST_FLAGS_RESPONSE_REQUIRED |
-			    HFI_HOST_FLAGS_NON_DISCARDABLE, 0u, &s->drain_packet_id)) return EIO;
-			s->draining = true;
-			s->drain_ack = false;
-			s->drain_last = false;
-		}
+		int err = iris_dec_begin_drain(s);
+		if (err != 0) return err;
 	} else if (!poll) {
 		if (s->input_queued || s->draining) return EBUSY;
 		if (req->input_len == 0 || req->input_len > IRIS_MAX_BITSTREAM_BYTES - 512u ||
@@ -1147,31 +1311,22 @@ iris_hfi_decode_frame(struct iris_session *s, struct iris_decode_frame *req)
 		uint32_t bytes = iris_align(req->input_len, 256u);
 		memset((void *)(s->bitstream.kva + req->input_len), 0, bytes - req->input_len);
 		iris_cache_clean_inval((const void *)s->bitstream.kva, bytes);
-		uint32_t index = s->next_input_idx++;
+		uint32_t index = s->next_input_idx;
 		if (!iris_queue_buffer_ts(s->wire_session_id, HFI_PORT_BITSTREAM, HFI_BUFFER_BITSTREAM,
 		    index, s->bitstream.iova, s->bitstream.size, req->input_len, req->in_tag, 0u)) return EIO;
+		s->next_input_idx++;
 		s->input_queued = true;
 	}
-	uint32_t loops = poll ? 4u : 1200u;
-	for (uint32_t i = 0; i < loops; i++) {
-		int received = iris_receive(s, NULL);
-		if (received < 0) return -received;
-		int out = (drain || poll || !s->input_queued) ? iris_dec_take_output(s, req) : 0;
-		if (out < 0) return -out;
-		if (out > 0) return 0;
-		if (drain && s->drain_ack && s->drain_last && !s->input_queued) {
-			int err = iris_dec_finish_drain(s);
-			if (err != 0) s->error = err;
-			return err;
+	int err = iris_dec_collect_output(s, req, drain, poll);
+	if (err == 0 && (req->flags & IRIS_FRAME_DECODED) != 0) {
+		uint64_t t1 = iris_now_us();
+		uint64_t dt = t1 >= t0 ? (t1 - t0) : 0ULL;
+		g_iris.dec_us_total += dt;
+		if (dt > g_iris.dec_us_max) {
+			g_iris.dec_us_max = (uint32_t)(dt > UINT32_MAX ? UINT32_MAX : dt);
 		}
-		if (!drain && !poll && !s->input_queued && i > 20u && received == 0) {
-			req->flags = IRIS_FRAME_NEED_MORE;
-			return 0;
-		}
-		if (poll && received == 0) return 0;
-		iris_sleep_us(250u);
 	}
-	return poll ? 0 : ETIMEDOUT;
+	return err;
 }
 
 int
@@ -1201,10 +1356,10 @@ iris_hfi_session_flush(struct iris_session *s)
 		return ETIMEDOUT;
 	}
 	if ((s->started_ports & (1u << HFI_PORT_BITSTREAM)) == 0 || s->next_input_idx == 0) return 0;
-	struct iris_decode_frame drain_req;
-	memset(&drain_req, 0, sizeof(drain_req));
-	drain_req.flags = IRIS_FRAME_DRAIN;
-	return iris_hfi_decode_frame(s, &drain_req);
+	int err = iris_dec_begin_drain(s);
+	if (err != 0) return err;
+	/* Pass req=NULL so all pending RAW frames are discarded until DRAIN_LAST + RESUME completes. */
+	return iris_dec_collect_output(s, NULL, true, false);
 }
 
 int
