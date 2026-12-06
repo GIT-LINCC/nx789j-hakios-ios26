@@ -89,7 +89,10 @@ iris_dec_sys_ioctl(int fd, unsigned long cmd, void *arg)
 }
 #endif /* IRIS_VT_HOST_TEST */
 
-#if defined(__has_feature) && __has_feature(ptrauth_calls)
+#ifndef __has_feature
+#define __has_feature(x) 0
+#endif
+#if __has_feature(ptrauth_calls)
 #include <ptrauth.h>
 #define IRIS_DEC_PAC_DA(disc) __ptrauth(ptrauth_key_asda, 1, disc)
 #define IRIS_DEC_PAC_IA(disc) __ptrauth(ptrauth_key_asia, 1, disc)
@@ -196,7 +199,8 @@ iris_dec_log(const char *format, ...)
 	va_end(ap);
 	if (n > 0) {
 		size_t len = (size_t)n < sizeof(line) ? (size_t)n : sizeof(line) - 1u;
-		(void)write(STDERR_FILENO, line, len);
+		ssize_t nw = write(STDERR_FILENO, line, len);
+		(void)nw;
 	}
 }
 
