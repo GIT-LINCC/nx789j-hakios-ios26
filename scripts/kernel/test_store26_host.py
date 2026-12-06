@@ -106,6 +106,13 @@ def gate1_static_and_lf() -> None:
     assert "FDWalletMessagingProvider" in mtxt and "FDAccountNotificationHandler" in mtxt
     assert "rw_passd_should_redirect_xpc_store" in mtxt
     assert "NSPersistentStoreCoordinator" in mtxt and "addPersistentStoreWithDescription:completionHandler:" in mtxt
+    # v58-wave4: Reverse Push disable (APSR 35s fix) + synchronous NSBundle post-load rehook (dyld4 accountsd race fix)
+    assert "RW_AMS_REVERSE_PUSH_DISABLED" in mtxt and "reversePushEnabled" in mtxt
+    assert "shouldEnableReversePushForTask:" in mtxt and "hook_ams_should_enable_rp" in mtxt
+    assert "AMSBoolean" in mtxt and "booleanWithBool:" in mtxt
+    assert "install_bundle_rehook" in mtxt and "loadAndReturnError:" in mtxt and "principalClass" in mtxt
+    assert "rw_bundle_load_needs_rehook" in mtxt and "rw_image_base_wants_rehook" in mtxt
+    assert "AMSAccountAuthenticationPlugin" in mtxt and "AMSAccountNotificationPlugin" in mtxt
     ani_h = REPO / "userland/redwood_anisette_util.h"
     assert ani_h.is_file() and b"\r\n" not in ani_h.read_bytes()
     anih_txt = ani_h.read_text(encoding="utf-8")
@@ -742,6 +749,35 @@ int main(void) {
     assert(rw_store_acct_for_media_decide(false, true) == RW_LOCAL_ACCT_PASSTHROUGH);
     assert(rw_store_acct_for_media_decide(true, false) == RW_LOCAL_ACCT_PASSTHROUGH);
     assert(rw_store_acct_for_media_decide(false, false) == RW_LOCAL_ACCT_PASSTHROUGH);
+
+    /* 12. v58-wave4: Reverse Push disable + synchronous NSBundle post-load rehook matrix */
+    assert(RW_AMS_REVERSE_PUSH_DISABLED == 2L);
+    assert(rw_ams_should_disable_reverse_push(true) == true);
+    assert(rw_ams_should_disable_reverse_push(false) == false);
+    assert(rw_ams_reverse_push_override(true) == 2L);
+    assert(rw_ams_reverse_push_override(false) == 0L);
+
+    assert(rw_bundle_load_needs_rehook(true, 0u, 1u) == true);
+    assert(rw_bundle_load_needs_rehook(true, 0xffffffffu, 0u) == true);
+    assert(rw_bundle_load_needs_rehook(true, 5u, 5u) == false);
+    assert(rw_bundle_load_needs_rehook(false, 0u, 1u) == false);
+    assert(rw_bundle_load_needs_rehook(false, 0u, 0u) == false);
+
+    assert(rw_image_base_wants_rehook(false, false, "AppleMediaServices") == true);
+    assert(rw_image_base_wants_rehook(false, false, "AMSAccountAuthenticationPlugin") == true);
+    assert(rw_image_base_wants_rehook(false, false, "AMSAccountNotificationPlugin") == true);
+    assert(rw_image_base_wants_rehook(false, false, "AppStoreDaemon") == true);
+    assert(rw_image_base_wants_rehook(false, false, "AuthKit") == true);
+    assert(rw_image_base_wants_rehook(false, false, "FinanceDaemon") == false);
+    assert(rw_image_base_wants_rehook(false, false, "UnrelatedKit") == false);
+    assert(rw_image_base_wants_rehook(false, false, "") == false);
+    assert(rw_image_base_wants_rehook(false, false, NULL) == false);
+    assert(rw_image_base_wants_rehook(true, false, "FinanceDaemon") == true);
+    assert(rw_image_base_wants_rehook(true, false, "CoreData") == true);
+    assert(rw_image_base_wants_rehook(true, false, "AppleMediaServices") == false);
+    assert(rw_image_base_wants_rehook(false, true, "AppleAccount") == true);
+    assert(rw_image_base_wants_rehook(false, true, "AuthKit") == true);
+    assert(rw_image_base_wants_rehook(false, true, "AppleMediaServices") == false);
 
     puts("ASAN_AUTH_COMPAT_OK");
     return 0;

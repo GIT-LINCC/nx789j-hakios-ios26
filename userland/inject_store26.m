@@ -296,6 +296,65 @@ rw_passd_should_redirect_xpc_store(bool is_passd, const char *store_type, const 
 	}
 	return strncmp(xpc_service_name, k_fin_prefix, sizeof(k_fin_prefix) - 1u) == 0;
 }
+
+/*
+ * v58-wave4: Reverse Push (APSR) disable + synchronous NSBundle post-load rehook helpers.
+ * - 23G90 -[AMSURLProtocolHandler shouldEnableReversePushForTask:] (0x1933ac410) checks
+ *   +[AMSDefaults reversePushEnabled] == 2 (AMSDefaultsReversePushDisabled) and immediately
+ *   returns [AMSPromise promiseWithResult:[AMSBoolean booleanWithBool:NO]], avoiding the
+ *   35.34s Connection APSR timeout against unprovisioned apsd on buyProduct.
+ * - On iOS 26.6.2 dyld4, _dyld_register_func_for_add_image fires for lazily dlopen'd
+ *   AppleMediaServices BEFORE libobjc map_images registers its ObjC classes. Bumping an
+ *   atomic image epoch in rw_image_added and re-running rw_install_all_objc_hooks()
+ *   synchronously after NSBundle -load / -loadAndReturnError: / -principalClass guarantees
+ *   accountsd hooks install before a single line of AMSAccountAuthenticationPlugin executes.
+ */
+#define RW_AMS_REVERSE_PUSH_DISABLED 2L
+
+static inline bool
+rw_ams_should_disable_reverse_push(bool is_store_proc)
+{
+	return is_store_proc;
+}
+
+static inline long
+rw_ams_reverse_push_override(bool is_store_proc)
+{
+	return is_store_proc ? RW_AMS_REVERSE_PUSH_DISABLED : 0L;
+}
+
+static inline bool
+rw_bundle_load_needs_rehook(bool load_ok, uint32_t epoch_before, uint32_t epoch_after)
+{
+	return load_ok && (epoch_before != epoch_after);
+}
+
+static inline bool
+rw_image_base_wants_rehook(bool is_passd, bool is_preferences, const char *base)
+{
+	if (base == NULL || base[0] == '\0') {
+		return false;
+	}
+	if (is_passd) {
+		return strcmp(base, "CoreData") == 0 ||
+		    strcmp(base, "FinanceKit") == 0 ||
+		    strcmp(base, "FinanceDaemon") == 0;
+	}
+	if (is_preferences) {
+		return strcmp(base, "AppleAccount") == 0 ||
+		    strcmp(base, "AuthKit") == 0;
+	}
+	return strcmp(base, "NetworkServiceProxy") == 0 ||
+	    strcmp(base, "AppleMediaServices") == 0 ||
+	    strcmp(base, "AMSAccountAuthenticationPlugin") == 0 ||
+	    strcmp(base, "AMSAccountNotificationPlugin") == 0 ||
+	    strcmp(base, "AppStoreDaemon") == 0 ||
+	    strcmp(base, "AccountsDaemon") == 0 ||
+	    strcmp(base, "AuthKit") == 0 ||
+	    strcmp(base, "AppleAccount") == 0 ||
+	    strcmp(base, "StoreServices") == 0 ||
+	    strcmp(base, "iTunesStore") == 0;
+}
 /* END RW_V54_AUTH_LOGIC */
 
 static void
@@ -786,7 +845,6 @@ install_mescal_hooks(void)
 	    (objc_getClass("AMSMescalSession") != Nil ||
 	     objc_getClass("AMSMescal") != Nil ||
 	     objc_getClass("AMSMescalFairPlay") != Nil)) {
-		done_ams = 1;
 		int cnt = 0;
 		cnt += rw_hook_method("AMSMescalSession", "signData:bag:error:", false,
 		    (IMP)hook_mescal_session_signErr, (IMP *)&orig_mescal_session_signErr) ? 1 : 0;
@@ -806,10 +864,12 @@ install_mescal_hooks(void)
 		    (IMP)hook_fp_verifySig, (IMP *)&orig_fp_verifySig) ? 1 : 0;
 		cnt += rw_hook_method("AMSMescalFairPlay", "verifyPrimeSignature:error:", false,
 		    (IMP)hook_fp_verifyPrime, (IMP *)&orig_fp_verifyPrime) ? 1 : 0;
-		rw_log("redwood_store[%s]: mescal hooks installed (%d)\n", g_proc, cnt);
+		if (cnt > 0) {
+			done_ams = 1;
+			rw_log("redwood_store[%s]: mescal hooks installed (%d)\n", g_proc, cnt);
+		}
 	}
 	if (!done_ssv && g_is_store_proc && objc_getClass("SSVFairPlaySAPSession") != Nil) {
-		done_ssv = 1;
 		int cnt = 0;
 		cnt += rw_hook_method("SSVFairPlaySAPSession", "signatureWithData:error:", false,
 		    (IMP)hook_ssv_sig_err, (IMP *)&orig_ssv_sig_err) ? 1 : 0;
@@ -819,7 +879,10 @@ install_mescal_hooks(void)
 		    (IMP)hook_ssv_sign_comp, (IMP *)&orig_ssv_sign_comp) ? 1 : 0;
 		cnt += rw_hook_method("SSVFairPlaySAPSession", "primed", false,
 		    (IMP)hook_ssv_primed, (IMP *)&orig_ssv_primed) ? 1 : 0;
-		rw_log("redwood_store[%s]: SSVFairPlaySAPSession hooks installed (%d)\n", g_proc, cnt);
+		if (cnt > 0) {
+			done_ssv = 1;
+			rw_log("redwood_store[%s]: SSVFairPlaySAPSession hooks installed (%d)\n", g_proc, cnt);
+		}
 	}
 }
 
@@ -1430,6 +1493,41 @@ hook_shim_bagVal(id self, SEL _cmd, id key, NSInteger valType)
 	return r;
 }
 
+static NSInteger (*orig_ams_reverse_push_enabled)(id, SEL);
+static NSInteger
+hook_ams_reverse_push_enabled(id self, SEL _cmd)
+{
+	if (rw_ams_should_disable_reverse_push(g_is_store_proc)) {
+		return (NSInteger)rw_ams_reverse_push_override(g_is_store_proc);
+	}
+	return orig_ams_reverse_push_enabled != NULL ? orig_ams_reverse_push_enabled(self, _cmd) : 0;
+}
+
+static id (*orig_ams_should_enable_rp)(id, SEL, id);
+static uint32_t g_rp_disable_log_cnt = 0;
+static id
+hook_ams_should_enable_rp(id self, SEL _cmd, id task)
+{
+	if (rw_ams_should_disable_reverse_push(g_is_store_proc)) {
+		Class promiseCls = objc_getClass("AMSPromise");
+		Class boolCls = objc_getClass("AMSBoolean");
+		if (promiseCls != Nil && boolCls != Nil) {
+			id noObj = ((id (*)(id, SEL, BOOL))objc_msgSend)(
+			    (id)boolCls, sel_registerName("booleanWithBool:"), NO);
+			id p = noObj != nil ? ((id (*)(id, SEL, id))objc_msgSend)(
+			    (id)promiseCls, sel_registerName("promiseWithResult:"), noObj) : nil;
+			if (p != nil) {
+				if (__atomic_fetch_add(&g_rp_disable_log_cnt, 1u, __ATOMIC_RELAXED) < 4u) {
+					rw_log("redwood_store[%s]: Reverse push disabled -> direct HTTPS (skip 35s APSR hang)\n",
+					    g_proc);
+				}
+				return p;
+			}
+		}
+	}
+	return orig_ams_should_enable_rp != NULL ? orig_ams_should_enable_rp(self, _cmd, task) : nil;
+}
+
 static void
 install_store_hooks(void)
 {
@@ -1439,6 +1537,7 @@ install_store_hooks(void)
 	static bool done_acd = false;
 	static bool done_acd_ams = false;
 	static bool done_ams = false;
+	static bool done_rp = false;
 	static bool done_asd = false;
 	static bool done_req = false;
 	static bool done_shim = false;
@@ -1451,7 +1550,6 @@ install_store_hooks(void)
 		}
 	}
 	if (g_is_accountsd && !done_acd_ams && objc_getClass("AMSURLSession") != Nil) {
-		done_acd_ams = true;
 		int cnt = 0;
 		cnt += rw_hook_method("AMSURLSession",
 		    "createDataTaskWithRequest:signpostID:activity:dataTaskCreationCompletionHandler:requestCompletionHandler:",
@@ -1462,7 +1560,22 @@ install_store_hooks(void)
 		    (IMP)hook_no_remote_signing, NULL) ? 1 : 0;
 		cnt += rw_hook_method("AMSUserAgent", "_sharedComponentFairPlayDeviceType", false,
 		    (IMP)hook_fp_devtype_accountsd, (IMP *)&orig_fp_devtype_acd) ? 1 : 0;
-		rw_log("redwood_store[accountsd]: auth_native/AMS hooks installed (%d)\n", cnt);
+		if (cnt > 0) {
+			done_acd_ams = true;
+			rw_log("redwood_store[accountsd]: auth_native/AMS hooks installed (%d)\n", cnt);
+		}
+	}
+	if (!done_rp &&
+	    (objc_getClass("AMSDefaults") != Nil || objc_getClass("AMSURLProtocolHandler") != Nil)) {
+		int cnt = 0;
+		cnt += rw_hook_method("AMSDefaults", "reversePushEnabled", true,
+		    (IMP)hook_ams_reverse_push_enabled, (IMP *)&orig_ams_reverse_push_enabled) ? 1 : 0;
+		cnt += rw_hook_method("AMSURLProtocolHandler", "shouldEnableReversePushForTask:", false,
+		    (IMP)hook_ams_should_enable_rp, (IMP *)&orig_ams_should_enable_rp) ? 1 : 0;
+		if (cnt > 0) {
+			done_rp = true;
+			rw_log("redwood_store[%s]: AMS Reverse Push disabled (%d)\n", g_proc, cnt);
+		}
 	}
 	if (!done_req) {
 		if (rw_hook_method("NSMutableURLRequest", "initWithURL:cachePolicy:timeoutInterval:", false,
@@ -1473,7 +1586,6 @@ install_store_hooks(void)
 		}
 	}
 	if (!g_is_accountsd && !done_ams && objc_getClass("AMSBagNetworkDataSource") != Nil) {
-		done_ams = true;
 		int cnt = 0;
 		cnt += rw_hook_method("ACAccount", "ams_storefront", false, (IMP)hook_ams_storefront, (IMP *)&orig_ams_storefront) ? 1 : 0;
 		cnt += rw_hook_method("ACAccount", "ams_storefrontForMediaType:", false, (IMP)hook_ams_storefront_media, (IMP *)&orig_ams_storefront_media) ? 1 : 0;
@@ -1491,7 +1603,10 @@ install_store_hooks(void)
 		cnt += rw_hook_method("AMSMediaTokenService", "fetchMediaToken", false, (IMP)hook_fetch_media_token, (IMP *)&orig_fetch_media_token) ? 1 : 0;
 		cnt += rw_hook_method("AMSURLResult", "data", false, (IMP)hook_result_data, (IMP *)&orig_result_data) ? 1 : 0;
 		cnt += rw_hook_method("AMSPurchaseRequestEncoder", "encodeRequest", false, (IMP)hook_ams_encode_purchase, (IMP *)&orig_ams_encode_purchase) ? 1 : 0;
-		rw_log("redwood_store[%s]: store AMS hooks installed (%d, sf=%s)\n", g_proc, cnt, g_storefront.UTF8String);
+		if (cnt > 0) {
+			done_ams = true;
+			rw_log("redwood_store[%s]: store AMS hooks installed (%d, sf=%s)\n", g_proc, cnt, g_storefront.UTF8String);
+		}
 	}
 	if (!g_is_accountsd && !done_asd && objc_getClass("ASDPurchaseManager") != Nil) {
 		if (rw_hook_method("ASDPurchaseManager", "startPurchase:withResultHandler:", false,
@@ -3218,7 +3333,6 @@ install_anisette_hooks(void)
 		}
 	}
 	if (!done_ams_ani && !g_is_preferences && objc_getClass("AMSAnisette") != Nil) {
-		done_ams_ani = true;
 		int cnt = 0;
 		/* Do NOT short-circuit +headersForRequest:account:type:bag: so stock AMS merges both V1 MD & V1.5 AMD */
 		cnt += rw_hook_method("AMSAnisette", "_headersForRequest:account:type:",
@@ -3235,10 +3349,12 @@ install_anisette_hooks(void)
 			cnt += rw_hook_method("AMSAnisetteProvisionTask", "_processFinishProvisioningResult:sessionID:error:",
 			    false, (IMP)hook_ams_prov_finish, (IMP *)&orig_ams_prov_finish) ? 1 : 0;
 		}
-		rw_log("redwood_store[%s]: AMSAnisette V1+V1.5 & ProvisionTask opt-in relay armed (%d)\n", g_proc, cnt);
+		if (cnt > 0) {
+			done_ams_ani = true;
+			rw_log("redwood_store[%s]: AMSAnisette V1+V1.5 & ProvisionTask opt-in relay armed (%d)\n", g_proc, cnt);
+		}
 	}
 	if (!done_ams_kb && g_is_store_proc && objc_getClass("AMSKeybag") != Nil) {
-		done_ams_kb = true;
 		int cnt = 0;
 		cnt += rw_hook_method("AMSKeybag", "keybagSyncDataWithAccountID:transactionType:error:",
 		    false, (IMP)hook_kb_sync_acct, (IMP *)&orig_kb_sync_acct) ? 1 : 0;
@@ -3250,7 +3366,10 @@ install_anisette_hooks(void)
 		    false, (IMP)hook_kb_import, (IMP *)&orig_kb_import) ? 1 : 0;
 		cnt += rw_hook_method("AMSKeybag", "importKeybagData:outError:",
 		    false, (IMP)hook_kb_import_legacy, (IMP *)&orig_kb_import_legacy) ? 1 : 0;
-		rw_log("redwood_store[%s]: AMSKeybag opt-in kbsync fallback armed (%d)\n", g_proc, cnt);
+		if (cnt > 0) {
+			done_ams_kb = true;
+			rw_log("redwood_store[%s]: AMSKeybag opt-in kbsync fallback armed (%d)\n", g_proc, cnt);
+		}
 	}
 }
 
@@ -3602,6 +3721,9 @@ install_passd_hooks(void)
  * ============================================================================ */
 
 static pthread_mutex_t g_store_hook_lock = PTHREAD_MUTEX_INITIALIZER;
+static volatile uint32_t g_late_image_epoch = 0;
+static volatile int g_late_retry_armed = 0;
+static _Thread_local int t_in_bundle_rehook = 0;
 
 static void
 rw_install_all_objc_hooks(void)
@@ -3622,6 +3744,70 @@ rw_install_all_objc_hooks(void)
 	install_store_hooks();
 	install_anisette_hooks();
 	pthread_mutex_unlock(&g_store_hook_lock);
+}
+
+static BOOL (*orig_bundle_load)(id, SEL);
+static BOOL
+hook_bundle_load(id self, SEL _cmd)
+{
+	uint32_t before = __atomic_load_n(&g_late_image_epoch, __ATOMIC_ACQUIRE);
+	BOOL ok = orig_bundle_load(self, _cmd);
+	uint32_t after = __atomic_load_n(&g_late_image_epoch, __ATOMIC_ACQUIRE);
+	if (rw_bundle_load_needs_rehook(ok, before, after) && t_in_bundle_rehook == 0) {
+		t_in_bundle_rehook++;
+		rw_install_all_objc_hooks();
+		t_in_bundle_rehook--;
+	}
+	return ok;
+}
+
+static BOOL (*orig_bundle_load_err)(id, SEL, NSError *__autoreleasing *);
+static BOOL
+hook_bundle_load_err(id self, SEL _cmd, NSError *__autoreleasing *error)
+{
+	uint32_t before = __atomic_load_n(&g_late_image_epoch, __ATOMIC_ACQUIRE);
+	BOOL ok = orig_bundle_load_err(self, _cmd, error);
+	uint32_t after = __atomic_load_n(&g_late_image_epoch, __ATOMIC_ACQUIRE);
+	if (rw_bundle_load_needs_rehook(ok, before, after) && t_in_bundle_rehook == 0) {
+		t_in_bundle_rehook++;
+		rw_install_all_objc_hooks();
+		t_in_bundle_rehook--;
+	}
+	return ok;
+}
+
+static Class (*orig_bundle_principal_class)(id, SEL);
+static Class
+hook_bundle_principal_class(id self, SEL _cmd)
+{
+	uint32_t before = __atomic_load_n(&g_late_image_epoch, __ATOMIC_ACQUIRE);
+	Class cls = orig_bundle_principal_class(self, _cmd);
+	uint32_t after = __atomic_load_n(&g_late_image_epoch, __ATOMIC_ACQUIRE);
+	if (rw_bundle_load_needs_rehook(cls != Nil, before, after) && t_in_bundle_rehook == 0) {
+		t_in_bundle_rehook++;
+		rw_install_all_objc_hooks();
+		t_in_bundle_rehook--;
+	}
+	return cls;
+}
+
+static void
+install_bundle_rehook(void)
+{
+	static bool done_bundle = false;
+	if (done_bundle || objc_getClass("NSBundle") == Nil) {
+		return;
+	}
+	int cnt = 0;
+	cnt += rw_hook_method("NSBundle", "load", false,
+	    (IMP)hook_bundle_load, (IMP *)&orig_bundle_load) ? 1 : 0;
+	cnt += rw_hook_method("NSBundle", "loadAndReturnError:", false,
+	    (IMP)hook_bundle_load_err, (IMP *)&orig_bundle_load_err) ? 1 : 0;
+	cnt += rw_hook_method("NSBundle", "principalClass", false,
+	    (IMP)hook_bundle_principal_class, (IMP *)&orig_bundle_principal_class) ? 1 : 0;
+	if (cnt > 0) {
+		done_bundle = true;
+	}
 }
 
 static void
@@ -3649,36 +3835,21 @@ rw_image_added(const struct mach_header *hdr, intptr_t slide)
 	}
 	const char *base = strrchr(name, '/');
 	base = base != NULL ? base + 1 : name;
-	if (g_is_passd) {
-		if (strcmp(base, "CoreData") == 0 ||
-		    strcmp(base, "FinanceKit") == 0 ||
-		    strcmp(base, "FinanceDaemon") == 0) {
-			rw_install_all_objc_hooks();
-		}
-		return;
-	}
-	if (g_is_preferences) {
-		if (strcmp(base, "AppleAccount") == 0 || strcmp(base, "AuthKit") == 0) {
-			rw_install_all_objc_hooks();
-			dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+	if (rw_image_base_wants_rehook(g_is_passd, g_is_preferences, base)) {
+		__atomic_fetch_add(&g_late_image_epoch, 1u, __ATOMIC_ACQ_REL);
+		rw_install_all_objc_hooks();
+		/* Coalesced delayed fallback for raw dlopen() callers that bypass NSBundle:
+		 * dyld4 invokes add_image before libobjc map_images registers newly mapped classes. */
+		if (__atomic_exchange_n(&g_late_retry_armed, 1, __ATOMIC_ACQ_REL) == 0) {
+			dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30LL * NSEC_PER_MSEC), q, ^{
+				rw_install_all_objc_hooks();
+			});
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150LL * NSEC_PER_MSEC), q, ^{
+				__atomic_store_n(&g_late_retry_armed, 0, __ATOMIC_RELEASE);
 				rw_install_all_objc_hooks();
 			});
 		}
-		return;
-	}
-	if (strcmp(base, "NetworkServiceProxy") == 0 ||
-	    strcmp(base, "AppleMediaServices") == 0 ||
-	    strcmp(base, "AppStoreDaemon") == 0 ||
-	    strcmp(base, "AccountsDaemon") == 0 ||
-	    strcmp(base, "AuthKit") == 0 ||
-	    strcmp(base, "AppleAccount") == 0 ||
-	    strcmp(base, "StoreServices") == 0 ||
-	    strcmp(base, "iTunesStore") == 0) {
-		rw_install_all_objc_hooks();
-		/* Retry once asynchronously in case dyld4 delayed-dlopen mapped ObjC classes after add_image */
-		dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-			rw_install_all_objc_hooks();
-		});
 	}
 }
 
@@ -3721,12 +3892,14 @@ redwood_store26_init(void)
 	}
 	if (g_is_passd) {
 		rw_log("redwood_store[passd]: loaded (passd_finance_cloud_guard=1)\n");
+		install_bundle_rehook();
 		rw_install_all_objc_hooks();
 		_dyld_register_func_for_add_image(rw_image_added);
 		return;
 	}
 	if (g_is_preferences) {
 		rw_log("redwood_store[Preferences]: loaded (aa_anisette_only=1)\n");
+		install_bundle_rehook();
 		rw_install_all_objc_hooks();
 		_dyld_register_func_for_add_image(rw_image_added);
 		return;
@@ -3750,6 +3923,7 @@ redwood_store26_init(void)
 	    g_proc, g_is_store_proc ? 1 : 0, g_is_appstore ? 1 : 0, g_is_akd ? 1 : 0,
 	    g_needs_kc_compat ? 1 : 0);
 
+	install_bundle_rehook();
 	rw_install_all_objc_hooks();
 	try_hook_metal_vfx();
 	install_akd_kc_hooks();
