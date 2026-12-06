@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Zero-write automated acceptance verifier for NX789J cooling fan (Wave 6-15).
+"""Zero-write automated acceptance verifier for NX789J cooling fan (Wave 6-16).
 
 Strictly READ-ONLY: NEVER writes hw.nx789j_fan_{duty,auto,invert} or any PMIC/TLMM
-register. Consumes `rw-fanctl json`, `rw-fanctl diag`, optional raw
+register. Consumes `rw-fanctl json`, `rw-fanctl json-burst`, `rw-fanctl diag`, optional raw
 `hw.nx789j_fan_stats`, and COM6 boot serial logs to validate:
   - RFC 8259 `nx789j.fan.v1` JSON schema & strict field types/ranges
   - Boot-idle zero-write invariant (starts=0, stops=0, duty=0, spmi_errors=0, g210=0/0)
@@ -11,7 +11,8 @@ register. Consumes `rw-fanctl json`, `rw-fanctl diag`, optional raw
     degradation, wear/thrash telemetry)
   - 100% parity between `rw-fanctl json` and `rw-fanctl diag` outputs
   - Multi-sample time-series invariants (`nx789j.fan.series.v1`: monotonic counters,
-    slew bounds, low-batt hysteresis, stall latch, Wave-15 thermal-efficiency slope)
+    slew bounds, low-batt hysteresis, stall latch, Wave-15 thermal-efficiency slope,
+    Wave-16 single-exec `--com7-burst` jitter-free live collection)
   - COM6 boot serial log audit (`nx789j.fan.serial.v1`: 0x1ee hard-skip, APSS owner=0,
     zero FAIL-CLOSED/SPMI/cc-fan errors, optional boot-silent check)
   - Self-contained offline single-file HTML (--report-html, inline dual-axis Duty+RPM
@@ -26,6 +27,7 @@ Modes:
   --series-stdin [--interval-ms MS] [--assume-unplugged]
   --com7 COM7 [--hot-py PATH] [--expect-profile PROFILE]
   --com7-series N [--port COM7] [--interval-ms MS] [--hot-py PATH] [--series-out PATH]
+  --com7-burst N [--port COM7] [--interval-ms MS] [--hot-py PATH] [--series-out PATH]
   --serial-log PATH [--expect-boot-silent]
   --serial-stdin [--expect-boot-silent]
 """
@@ -102,10 +104,46 @@ ALLOWED_READONLY_COM7_CMDS = frozenset({
     READONLY_DIAG_CMD,
     READONLY_STATS_CMD,
 })
+BURST_MIN_COUNT = 2
+BURST_MAX_COUNT = 30
+BURST_MIN_INTERVAL_MS = 20
+BURST_MAX_INTERVAL_MS = 5000
+READONLY_BURST_CMD_RE = re.compile(
+    r"if \[ -x /redwood/bin/rw-fanctl \]; then /redwood/bin/rw-fanctl json-burst ([0-9]{1,2}) ([0-9]{2,4}); "
+    r"else /var/jb/usr/libexec/rw-fanctl json-burst \1 \2; fi"
+)
 
 
 def _is_strict_int(v: Any) -> bool:
     return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _build_readonly_burst_cmd(count: int, interval_ms: int) -> str:
+    if not _is_strict_int(count) or not (BURST_MIN_COUNT <= count <= BURST_MAX_COUNT):
+        raise ValueError(f"--com7-burst count must be in {BURST_MIN_COUNT}..{BURST_MAX_COUNT}, got {count}")
+    if not _is_strict_int(interval_ms) or not (BURST_MIN_INTERVAL_MS <= interval_ms <= BURST_MAX_INTERVAL_MS):
+        raise ValueError(
+            f"--com7-burst --interval-ms must be in {BURST_MIN_INTERVAL_MS}..{BURST_MAX_INTERVAL_MS}, got {interval_ms}"
+        )
+    return (
+        f"if [ -x /redwood/bin/rw-fanctl ]; then /redwood/bin/rw-fanctl json-burst {count} {interval_ms}; "
+        f"else /var/jb/usr/libexec/rw-fanctl json-burst {count} {interval_ms}; fi"
+    )
+
+
+def _is_allowed_readonly_com7_cmd(cmd: str) -> bool:
+    if cmd in ALLOWED_READONLY_COM7_CMDS:
+        return True
+    m = READONLY_BURST_CMD_RE.fullmatch(cmd)
+    if not m:
+        return False
+    cnt = int(m.group(1))
+    iv = int(m.group(2))
+    if not (BURST_MIN_COUNT <= cnt <= BURST_MAX_COUNT):
+        return False
+    if not (BURST_MIN_INTERVAL_MS <= iv <= BURST_MAX_INTERVAL_MS):
+        return False
+    return cmd == _build_readonly_burst_cmd(cnt, iv)
 
 
 def expected_advice(data: dict[str, Any]) -> str:
@@ -1244,7 +1282,7 @@ def _find_hot_py(explicit: str | None) -> Path:
 
 def _run_readonly_com7_cmd(hot_py: Path, port: str, cmd: str, timeout_s: int) -> str:
     """Execute a strictly allowlisted read-only command via hot.py over COM7 (zero writes ever)."""
-    if cmd not in ALLOWED_READONLY_COM7_CMDS:
+    if not _is_allowed_readonly_com7_cmd(cmd):
         raise RuntimeError(f"Refusing non-allowlisted / non-readonly command: {cmd}")
     proc = subprocess.run(
         [sys.executable, str(hot_py), "--port", port, "exec", cmd],
@@ -1350,6 +1388,88 @@ def run_com7_series_live(
     verdict = verify_series(samples, sample_interval_ms=interval_ms, assume_unplugged=assume_unplugged)
     verdict["mode"] = "com7-series"
     verdict["port"] = port
+    verdict["requested_samples"] = count
+    verdict["captured_samples"] = len(samples)
+    verdict["interval_ms"] = interval_ms
+    return verdict
+
+
+def run_com7_burst_live(
+    count: int,
+    port: str,
+    interval_ms: int,
+    hot_py_arg: str | None,
+    timeout_s: int,
+    assume_unplugged: bool = False,
+    series_out: str | None = None,
+    captured_out: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Read-only single-exec live burst NDJSON capture via `rw-fanctl json-burst` over COM7 (Wave 16)."""
+    cmd = _build_readonly_burst_cmd(count, interval_ms)
+    hot_py = _find_hot_py(hot_py_arg)
+    effective_timeout = max(timeout_s, int((count * interval_ms) / 1000.0) + 15)
+    raw_out = _run_readonly_com7_cmd(hot_py, port, cmd, effective_timeout)
+
+    samples: list[str] = []
+    for line in raw_out.splitlines():
+        s = line.strip()
+        if s.startswith("{") and s.endswith("}"):
+            samples.append(s)
+            if captured_out is not None:
+                try:
+                    obj = json.loads(s)
+                    if isinstance(obj, dict):
+                        captured_out.append(obj)
+                except Exception:
+                    pass
+
+    if len(samples) < 2:
+        return {
+            "schema": SERIES_SCHEMA,
+            "verdict": "FAIL",
+            "readonly": True,
+            "mode": "com7-burst",
+            "port": port,
+            "single_exec_burst": True,
+            "requested_samples": count,
+            "captured_samples": len(samples),
+            "interval_ms": interval_ms,
+            "checks_passed": 0,
+            "checks_failed": 1,
+            "checks": [
+                {
+                    "name": "com7_burst_sample_count",
+                    "ok": False,
+                    "detail": f"Expected {count} JSON frames from single burst exec, captured {len(samples)}",
+                }
+            ],
+        }
+
+    if series_out:
+        Path(series_out).write_text("\n".join(samples) + "\n", encoding="utf-8", newline="\n")
+
+    verdict = verify_series(samples, sample_interval_ms=interval_ms, assume_unplugged=assume_unplugged)
+    count_ok = len(samples) == count
+    verdict["checks"].append(
+        {
+            "name": "com7_burst_sample_count",
+            "ok": count_ok,
+            "detail": (
+                f"captured {len(samples)}/{count} frames in single read-only exec"
+                if count_ok
+                else f"frame drop/mismatch: expected {count} frames, captured {len(samples)}"
+            ),
+        }
+    )
+    if count_ok:
+        verdict["checks_passed"] += 1
+    else:
+        verdict["checks_failed"] += 1
+        verdict["verdict"] = "FAIL"
+
+    verdict["mode"] = "com7-burst"
+    verdict["port"] = port
+    verdict["single_exec_burst"] = True
     verdict["requested_samples"] = count
     verdict["captured_samples"] = len(samples)
     verdict["interval_ms"] = interval_ms
@@ -1757,7 +1877,7 @@ def _write_optional_outputs(
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Zero-write NX789J cooling fan acceptance verifier (Wave 6-15).")
+    ap = argparse.ArgumentParser(description="Zero-write NX789J cooling fan acceptance verifier (Wave 6-16).")
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument(
         "--offline-fixture",
@@ -1777,8 +1897,14 @@ def main(argv: list[str] | None = None) -> int:
         metavar="N",
         help="Collect N strictly read-only live JSON samples via COM7 and run time-series invariant checks (2..60).",
     )
+    src.add_argument(
+        "--com7-burst",
+        type=int,
+        metavar="N",
+        help="Collect N fixed-cadence read-only NDJSON samples in ONE `rw-fanctl json-burst` COM7 exec (2..30).",
+    )
 
-    ap.add_argument("--port", default="COM7", help="Serial port for --com7-series mode (default: COM7).")
+    ap.add_argument("--port", default="COM7", help="Serial port for --com7-series / --com7-burst mode (default: COM7).")
     ap.add_argument("--diag-file", help="Optional path to captured `rw-fanctl diag` output for dual-source parity check.")
     ap.add_argument("--raw-stats", help="Optional raw `hw.nx789j_fan_stats` line for GPIO g210=0/0 boot verification.")
     ap.add_argument("--raw-stats-file", help="Optional path to raw `hw.nx789j_fan_stats` line.")
@@ -1789,11 +1915,11 @@ def main(argv: list[str] | None = None) -> int:
         dest="interval_ms",
         type=int,
         default=500,
-        help="Sampling interval in ms for --series / --com7-series slew scaling (default: 500).",
+        help="Sampling interval in ms for --series / --com7-series / --com7-burst (default: 500).",
     )
     ap.add_argument("--assume-unplugged", action="store_true", help="Enforce strict unplugged 15%%..18%% low-batt hysteresis in series modes.")
-    ap.add_argument("--series-out", help="Optional path to save captured NDJSON stream in --com7-series mode.")
-    ap.add_argument("--hot-py", help="Explicit path to hot.py (for --com7 / --com7-series mode).")
+    ap.add_argument("--series-out", help="Optional path to save captured NDJSON stream in --com7-series / --com7-burst mode.")
+    ap.add_argument("--hot-py", help="Explicit path to hot.py (for --com7 / --com7-series / --com7-burst mode).")
     ap.add_argument("--timeout", type=int, default=15, help="Per-command timeout in seconds for COM7 modes.")
     ap.add_argument(
         "--expect-profile",
@@ -1819,6 +1945,17 @@ def main(argv: list[str] | None = None) -> int:
         elif args.com7_series is not None:
             verdict = run_com7_series_live(
                 count=args.com7_series,
+                port=args.port,
+                interval_ms=args.interval_ms,
+                hot_py_arg=args.hot_py,
+                timeout_s=args.timeout,
+                assume_unplugged=args.assume_unplugged,
+                series_out=args.series_out,
+                captured_out=report_samples,
+            )
+        elif args.com7_burst is not None:
+            verdict = run_com7_burst_live(
+                count=args.com7_burst,
                 port=args.port,
                 interval_ms=args.interval_ms,
                 hot_py_arg=args.hot_py,

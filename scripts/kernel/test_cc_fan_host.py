@@ -1152,6 +1152,42 @@ static void test_fanctl_args_strict(void) {
     assert(!rw_fanctl_parse_args(3, bad7, &a, &d, &df));
     assert(!rw_fanctl_parse_args(2, bad8, &a, &d, &df));
     assert(!rw_fanctl_parse_args(3, bad9, &a, &d, &df));
+
+    /* Wave-16: rw_fanctl_parse_burst_args() strict read-only bounds & write-path rejection */
+    int bcnt = 0, biv = 0;
+    const char *bok1[] = {"rw-fanctl", "json-burst", "2"};
+    const char *bok2[] = {"rw-fanctl", "json-burst", "30", "20"};
+    const char *bok3[] = {"rw-fanctl", "json-burst", "12", "5000"};
+    const char *bok4[] = {"rw-fanctl", "json-burst", "6", "500"};
+    assert(rw_fanctl_parse_burst_args(3, bok1, &bcnt, &biv) && bcnt == 2  && biv == 500);
+    assert(rw_fanctl_parse_burst_args(4, bok2, &bcnt, &biv) && bcnt == 30 && biv == 20);
+    assert(rw_fanctl_parse_burst_args(4, bok3, &bcnt, &biv) && bcnt == 12 && biv == 5000);
+    assert(rw_fanctl_parse_burst_args(4, bok4, &bcnt, &biv) && bcnt == 6  && biv == 500);
+    /* Must NEVER be accepted by the write-path parser */
+    assert(!rw_fanctl_parse_args(3, bok1, &a, &d, &df));
+    assert(!rw_fanctl_parse_args(4, bok4, &a, &d, &df));
+
+    const char *bbad1[] = {"rw-fanctl", "json-burst"};
+    const char *bbad2[] = {"rw-fanctl", "json-burst", "1"};
+    const char *bbad3[] = {"rw-fanctl", "json-burst", "31"};
+    const char *bbad4[] = {"rw-fanctl", "json-burst", "-5"};
+    const char *bbad5[] = {"rw-fanctl", "json-burst", "5", "19"};
+    const char *bbad6[] = {"rw-fanctl", "json-burst", "5", "5001"};
+    const char *bbad7[] = {"rw-fanctl", "json-burst", "5", "+500"};
+    const char *bbad8[] = {"rw-fanctl", "json-burst", "5;id", "500"};
+    const char *bbad9[] = {"rw-fanctl", "json-burst", "5", "500", "extra"};
+    const char *bbad10[] = {"rw-fanctl", "json", "5"};
+    assert(!rw_fanctl_parse_burst_args(2, bbad1, &bcnt, &biv));
+    assert(!rw_fanctl_parse_burst_args(3, bbad2, &bcnt, &biv));
+    assert(!rw_fanctl_parse_burst_args(3, bbad3, &bcnt, &biv));
+    assert(!rw_fanctl_parse_burst_args(3, bbad4, &bcnt, &biv));
+    assert(!rw_fanctl_parse_burst_args(4, bbad5, &bcnt, &biv));
+    assert(!rw_fanctl_parse_burst_args(4, bbad6, &bcnt, &biv));
+    assert(!rw_fanctl_parse_burst_args(4, bbad7, &bcnt, &biv));
+    assert(!rw_fanctl_parse_burst_args(4, bbad8, &bcnt, &biv));
+    assert(!rw_fanctl_parse_burst_args(5, bbad9, &bcnt, &biv));
+    assert(!rw_fanctl_parse_burst_args(3, bbad10, &bcnt, &biv));
+    assert(!rw_fanctl_parse_burst_args(3, NULL, &bcnt, &biv));
 }
 
 static void test_kernel_permission_gate(void) {
@@ -1656,12 +1692,104 @@ def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str)
         xh = xss_html.read_text(encoding="utf-8")
         assert "<script" not in xh.lower() and "&lt;script&gt;alert(1)&lt;/script&gt;" in xh
 
-    # Direct allowlist security test on _run_readonly_com7_cmd
+        # Wave-16 mock --com7-burst single-exec live capture CI test (zero COM7 exec jitter + drop detection)
+        burst_frames = [ln for ln in series_ndjson.splitlines() if ln.strip()][:6]
+        burst_payload = tdp / "burst_payload.txt"
+        burst_cmd_log = tdp / "burst_cmds.log"
+        mock_burst_hot = tdp / "mock_burst_hot.py"
+        burst_series_out = tdp / "burst_captured.ndjson"
+        burst_html = tdp / "burst.html"
+        burst_md = tdp / "burst.md"
+        burst_payload.write_text(
+            "--- COM7 banner ---\n" + "\n".join(burst_frames) + "\n[exit 0]\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        mock_burst_hot.write_text(
+            "import sys\n"
+            "from pathlib import Path\n"
+            f"logp = Path({str(burst_cmd_log)!r})\n"
+            f"payp = Path({str(burst_payload)!r})\n"
+            "with logp.open('a', encoding='utf-8') as f: f.write(sys.argv[-1] + '\\n')\n"
+            "sys.stdout.write(payp.read_text(encoding='utf-8'))\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_burst = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--com7-burst", "6", "--port", "COM7", "--interval-ms", "500",
+                "--hot-py", str(mock_burst_hot),
+                "--series-out", str(burst_series_out),
+                "--report-html", str(burst_html),
+                "--report-md", str(burst_md),
+            ],
+            capture_output=True, text=True,
+        )
+        assert r_burst.returncode == 0, f"--com7-burst mock failed:\n{r_burst.stdout}\n{r_burst.stderr}"
+        vb = json.loads(r_burst.stdout)
+        assert vb["schema"] == "nx789j.fan.series.v1" and vb["verdict"] == "PASS" and vb["readonly"] is True
+        assert vb["mode"] == "com7-burst" and vb["single_exec_burst"] is True
+        assert vb["requested_samples"] == 6 and vb["captured_samples"] == 6 and vb["interval_ms"] == 500
+        burst_cmds = burst_cmd_log.read_text(encoding="utf-8").splitlines()
+        assert len(burst_cmds) == 1 and "rw-fanctl json-burst 6 500" in burst_cmds[0]
+        assert len([l for l in burst_series_out.read_text(encoding="utf-8").splitlines() if l.strip()]) == 6
+        bh_b = burst_html.read_bytes()
+        bm_b = burst_md.read_bytes()
+        assert b"\r" not in bh_b and b"\r" not in bm_b
+        bh = bh_b.decode("utf-8")
+        assert "<polyline " in bh and "<script" not in bh.lower() and "http://" not in bh and "https://" not in bh
+
+        # Negative mock --com7-burst #1: dropped frames (requested 6, received 4) -> FAIL on com7_burst_sample_count
+        burst_payload.write_text("\n".join(burst_frames[:4]) + "\n", encoding="utf-8", newline="\n")
+        r_bdrop = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--com7-burst", "6", "--port", "COM7", "--interval-ms", "500",
+                "--hot-py", str(mock_burst_hot),
+            ],
+            capture_output=True, text=True,
+        )
+        assert r_bdrop.returncode == 1
+        vb_drop = json.loads(r_bdrop.stdout)
+        assert vb_drop["verdict"] == "FAIL" and vb_drop["captured_samples"] == 4
+        assert {c["name"]: c["ok"] for c in vb_drop["checks"]}.get("com7_burst_sample_count") is False
+
+        # Negative mock --com7-burst #2: too few frames (<2) -> FAIL
+        burst_payload.write_text(burst_frames[0] + "\n", encoding="utf-8", newline="\n")
+        r_bshort = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--com7-burst", "4", "--port", "COM7", "--interval-ms", "500",
+                "--hot-py", str(mock_burst_hot),
+            ],
+            capture_output=True, text=True,
+        )
+        assert r_bshort.returncode == 1 and json.loads(r_bshort.stdout)["verdict"] == "FAIL"
+
+        # Invalid --com7-burst count/interval bounds rejected BEFORE spawning hot.py (exit code 2)
+        cmds_before_oob = len(burst_cmd_log.read_text(encoding="utf-8").splitlines())
+        for bad_args in (
+            ["--com7-burst", "1", "--interval-ms", "500"],
+            ["--com7-burst", "31", "--interval-ms", "500"],
+            ["--com7-burst", "5", "--interval-ms", "19"],
+            ["--com7-burst", "5", "--interval-ms", "5001"],
+        ):
+            r_boob = subprocess.run(
+                [sys.executable, str(VERIFY_LIVE_PY), *bad_args, "--hot-py", str(mock_burst_hot)],
+                capture_output=True, text=True,
+            )
+            assert r_boob.returncode == 2 and json.loads(r_boob.stdout)["verdict"] == "FAIL"
+        assert len(burst_cmd_log.read_text(encoding="utf-8").splitlines()) == cmds_before_oob
+
+    # Direct allowlist security test on _run_readonly_com7_cmd & Wave-16 burst whitelist
     import importlib.util
     spec = importlib.util.spec_from_file_location("verify_cc_fan_live_mod", str(VERIFY_LIVE_PY))
     assert spec and spec.loader
     vmod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(vmod)
+    assert vmod._is_allowed_readonly_com7_cmd(vmod._build_readonly_burst_cmd(2, 20)) is True
+    assert vmod._is_allowed_readonly_com7_cmd(vmod._build_readonly_burst_cmd(30, 5000)) is True
     for bad_cmd in (
         "sysctl -w hw.nx789j_fan_duty=100",
         "rw-fanctl off",
@@ -1669,7 +1797,16 @@ def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str)
         "rw-fanctl duty 50",
         "echo 1 > /tmp/pwn",
         "rm -rf /tmp/x",
+        "if [ -x /redwood/bin/rw-fanctl ]; then /redwood/bin/rw-fanctl json-burst 1 500; else /var/jb/usr/libexec/rw-fanctl json-burst 1 500; fi",
+        "if [ -x /redwood/bin/rw-fanctl ]; then /redwood/bin/rw-fanctl json-burst 31 500; else /var/jb/usr/libexec/rw-fanctl json-burst 31 500; fi",
+        "if [ -x /redwood/bin/rw-fanctl ]; then /redwood/bin/rw-fanctl json-burst 5 19; else /var/jb/usr/libexec/rw-fanctl json-burst 5 19; fi",
+        "if [ -x /redwood/bin/rw-fanctl ]; then /redwood/bin/rw-fanctl json-burst 5 5001; else /var/jb/usr/libexec/rw-fanctl json-burst 5 5001; fi",
+        "if [ -x /redwood/bin/rw-fanctl ]; then /redwood/bin/rw-fanctl json-burst 05 500; else /var/jb/usr/libexec/rw-fanctl json-burst 05 500; fi",
+        "if [ -x /redwood/bin/rw-fanctl ]; then /redwood/bin/rw-fanctl json-burst 5 500; else /var/jb/usr/libexec/rw-fanctl json-burst 6 500; fi",
+        "if [ -x /redwood/bin/rw-fanctl ]; then /redwood/bin/rw-fanctl json-burst 5 500; else /var/jb/usr/libexec/rw-fanctl json-burst 5 500; fi; rw-fanctl max",
+        "if [ -x /redwood/bin/rw-fanctl ]; then /redwood/bin/rw-fanctl json-burst 5 500; else /var/jb/usr/libexec/rw-fanctl json-burst 5 500; fi\n",
     ):
+        assert vmod._is_allowed_readonly_com7_cmd(bad_cmd) is False, f"Allowlist accepted {bad_cmd!r}"
         try:
             vmod._run_readonly_com7_cmd(VERIFY_LIVE_PY, "COM7", bad_cmd, 5)
             raise AssertionError(f"Expected readonly refusal for {bad_cmd!r}")
@@ -1679,12 +1816,13 @@ def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str)
     # 5. Static read-only redline check on verify_cc_fan_live.py
     v_src = VERIFY_LIVE_PY.read_text(encoding="utf-8")
     assert "ALLOWED_READONLY_COM7_CMDS" in v_src and "--com7-series" in v_src and "run_com7_series_live(" in v_src
+    assert "--com7-burst" in v_src and "READONLY_BURST_CMD_RE" in v_src and "run_com7_burst_live(" in v_src
     assert "--series" in v_src and "verify_series(" in v_src
     assert "--report-html" in v_src and "--report-md" in v_src and "html.escape" in v_src
     assert 'SERIES_SCHEMA = "nx789j.fan.series.v1"' in v_src and "--serial-log" in v_src and "verify_serial_log(" in v_src
     assert 'SERIAL_SCHEMA = "nx789j.fan.serial.v1"' in v_src and '"serial-all"' in v_src and "series_thermal_efficiency" in v_src
     assert "hw.nx789j_fan_duty=" not in v_src and "hw.nx789j_fan_auto=" not in v_src
-    print("[PASS] verify_cc_fan_live.py offline suite (7 profiles + 4 series.v1 + 2 serial.v1 + 11 tamper + C->Py E2E + mock --com7-series + thermal efficiency + HTML/MD SVG + XSS)")
+    print("[PASS] verify_cc_fan_live.py offline suite (7 profiles + 4 series.v1 + 2 serial.v1 + 11 tamper + C->Py E2E + mock --com7-series/--com7-burst + thermal efficiency + HTML/MD SVG + XSS)")
 
 
 def run_static_audits() -> None:
@@ -1791,6 +1929,11 @@ def run_static_audits() -> None:
     assert '"health"' in ctl_src and "rw_fan_health_label(" in ctl_src, "rw-fanctl health subcommand missing"
     assert '"diag"' in ctl_src and "rw_fan_format_diag_report(" in ctl_src, "rw-fanctl diag subcommand missing"
     assert '"json"' in ctl_src and "rw_fan_format_json_report(" in ctl_src, "rw-fanctl json subcommand missing"
+    assert '"json-burst"' in ctl_src and "rw_fanctl_parse_burst_args(" in ctl_src, "rw-fanctl json-burst subcommand missing"
+    assert "CLOCK_MONOTONIC" in ctl_src and "nanosleep(" in ctl_src, "rw-fanctl json-burst monotonic cadence missing"
+    assert ctl_src.index('"json-burst"') < ctl_src.index("setuid(0)"), (
+        "rw-fanctl json-burst MUST execute strictly read-only before setuid(0)"
+    )
     assert mod_src.count("_startExpandedPollTimer]") == 1, (
         "Timer may ONLY be started in willTransitionToExpandedContentMode:YES (1 call site)"
     )

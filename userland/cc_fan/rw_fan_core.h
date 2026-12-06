@@ -469,6 +469,45 @@ rw_fanctl_parse_args(int argc, const char *const *argv, int *auto_out, int *duty
 	return false;
 }
 
+#define RW_FAN_BURST_MIN_COUNT        2
+#define RW_FAN_BURST_MAX_COUNT        30
+#define RW_FAN_BURST_DEFAULT_MS       500
+#define RW_FAN_BURST_MIN_INTERVAL_MS  20
+#define RW_FAN_BURST_MAX_INTERVAL_MS  5000
+
+/*
+ * Wave-16 strictly read-only burst capture arg validator:
+ *   rw-fanctl json-burst <2..30> [20..5000]
+ * Never triggers setuid escalation or any sysctl write.
+ */
+static inline bool
+rw_fanctl_parse_burst_args(int argc, const char *const *argv, int *count_out, int *interval_ms_out)
+{
+	int cnt = 0;
+	int iv = RW_FAN_BURST_DEFAULT_MS;
+
+	if ((argc != 3 && argc != 4) || argv == NULL || argv[1] == NULL || argv[2] == NULL ||
+	    count_out == NULL || interval_ms_out == NULL) {
+		return false;
+	}
+	if (strcmp(argv[1], "json-burst") != 0) {
+		return false;
+	}
+	if (!rw_fan_parse_i32_token(argv[2], &cnt) ||
+	    cnt < RW_FAN_BURST_MIN_COUNT || cnt > RW_FAN_BURST_MAX_COUNT) {
+		return false;
+	}
+	if (argc == 4) {
+		if (argv[3] == NULL || !rw_fan_parse_i32_token(argv[3], &iv) ||
+		    iv < RW_FAN_BURST_MIN_INTERVAL_MS || iv > RW_FAN_BURST_MAX_INTERVAL_MS) {
+			return false;
+		}
+	}
+	*count_out = cnt;
+	*interval_ms_out = iv;
+	return true;
+}
+
 static inline bool
 rw_fan_temp_dc_valid(int dc)
 {
