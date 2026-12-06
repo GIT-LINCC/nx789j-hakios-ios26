@@ -1979,6 +1979,140 @@ class TestEvalIQ(unittest.TestCase):
             self.assertEqual(fj["verdict"], "PASS")
             self.assertEqual(fj["counts"]["subsystems_pass"], expected_subs)
 
+    def test_41_fleet_series_and_legacy_dualboot_and_usbnfc_normalizers(self) -> None:
+        import fleet_dashboard as fd
+
+        # 1) Fan single-shot vs series must stay distinct rows
+        fan_all = fd.normalize_subsystem_verdict({
+            "schema": "nx789j.fan.verify.v1", "mode": "offline-fixture-all", "verdict": "PASS",
+            "readonly": True, "checks_passed": 134, "checks_failed": 0,
+        })
+        fan_ser = fd.normalize_subsystem_verdict({
+            "schema": "nx789j.fan.verify.v1", "mode": "offline-fixture-series", "verdict": "PASS",
+            "readonly": True, "checks_passed": 21, "checks_failed": 0,
+        })
+        self.assertEqual(fan_all["key"], "fan")
+        self.assertEqual(fan_ser["key"], "fan_series")
+
+        # 2) New multi-subsystem series.v1 schemas
+        for sch, key in (
+            ("nx789j.mpss.series.v1", "mpss_series"),
+            ("nx789j.bio_gnss.series.v1", "bio_gnss_series"),
+            ("nx789j.baseband.series.v1", "baseband_series"),
+        ):
+            r = fd.normalize_subsystem_verdict({"schema": sch, "verdict": "PASS", "readonly": True, "checks_passed": 12, "checks_failed": 0})
+            self.assertEqual(r["key"], key)
+            self.assertEqual(r["status"], "PASS")
+
+        # 3) Legacy DualBoot v10 offline JSON adapter (pass + boot_b breach)
+        db_ok = fd.normalize_subsystem_verdict({
+            "mode": "offline", "ok": True,
+            "safety_audit": {"ok": True, "gpt_single_trial_sim": {"boot_a_retries_armed": 1, "boot_b_intact": True}, "errors": []},
+        })
+        self.assertEqual(db_ok["schema"], "nx789j.dualboot.verify.v1")
+        self.assertEqual(db_ok["status"], "PASS")
+
+        db_bad = fd.normalize_subsystem_verdict({
+            "mode": "offline", "ok": True,
+            "safety_audit": {"ok": True, "gpt_single_trial_sim": {"boot_b_intact": False}, "errors": []},
+        })
+        self.assertEqual(db_bad["status"], "FAIL")
+        self.assertIn("SLOT_B_MUTATION_VIOLATION", db_bad["safety_breaches"])
+
+        # 4) USB/NFC assertions_total & fixtures_passed extractor
+        unfc = fd.normalize_subsystem_verdict({
+            "schema": "nx789j.usbnfc.verify.v1", "readonly": True, "verdict": "PASS",
+            "source": "offline-fixture:all", "fixtures_passed": 12, "fixtures_total": 12,
+            "assertions_total": 314, "readonly_guard_checks": 17, "readonly_guard_errors": [],
+        })
+        self.assertEqual(unfc["checks_passed"], 314)
+        self.assertEqual(unfc["checks_failed"], 0)
+        self.assertIn("314", unfc["highlight"])
+
+    def test_42_fleet_run_all_offline_ci_synthetic_repo_and_fault_catch(self) -> None:
+        import fleet_dashboard as fd
+
+        with tempfile.TemporaryDirectory(prefix="test_fleet_ci_") as td:
+            root = pathlib.Path(td)
+            (root / "scripts").mkdir()
+            # Verifier A: supports all + series-all
+            (root / "scripts" / "verify_alpha_live.py").write_text(
+                "import argparse, json\n"
+                "ap = argparse.ArgumentParser()\n"
+                "ap.add_argument('--offline-fixture', choices=('all', 'series-all'))\n"
+                "a = ap.parse_args()\n"
+                "sch = 'nx789j.alpha.series.v1' if a.offline_fixture == 'series-all' else 'nx789j.alpha.verify.v1'\n"
+                "print(json.dumps({'schema': sch, 'verdict': 'PASS', 'readonly': True, 'checks_passed': 10, 'checks_failed': 0}))\n",
+                encoding="utf-8",
+            )
+            # Verifier B: requires standalone --json flag
+            (root / "scripts" / "verify_beta_live.py").write_text(
+                "import argparse, json\n"
+                "ap = argparse.ArgumentParser()\n"
+                "ap.add_argument('--offline-fixture', choices=('all',))\n"
+                "ap.add_argument('--json', action='store_true')\n"
+                "a = ap.parse_args()\n"
+                "assert a.json, 'missing --json'\n"
+                "print(json.dumps({'schema': 'nx789j.beta.verify.v1', 'status': 'PASS', 'readonly': True, 'checks_passed': 5, 'checks_failed': 0}))\n",
+                encoding="utf-8",
+            )
+            res_ok, meta_ok = fd.run_all_offline_ci(root, timeout_s=15)
+            self.assertEqual(len(meta_ok), 3)
+            fleet_ok = fd.build_fleet_summary(res_ok)
+            self.assertEqual(fleet_ok["verdict"], "PASS", fleet_ok)
+            self.assertEqual(fleet_ok["counts"]["subsystems_pass"], 3)
+
+            # Inject a broken verifier -> MUST synthesize explicit FAIL (never silently dropped)
+            (root / "scripts" / "verify_broken_live.py").write_text(
+                "import argparse, sys\n"
+                "ap = argparse.ArgumentParser()\n"
+                "ap.add_argument('--offline-fixture', choices=('all',))\n"
+                "ap.parse_args()\n"
+                "print('FATAL CRASH NO JSON'); sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            res_bad, _ = fd.run_all_offline_ci(root, timeout_s=15)
+            fleet_bad = fd.build_fleet_summary(res_bad)
+            self.assertEqual(fleet_bad["verdict"], "FAIL")
+            self.assertEqual(fleet_bad["counts"]["subsystems_fail"], 1)
+
+    def test_43_fleet_run_all_offline_ci_cli_on_repo(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test_fleet_ci_cli_") as td:
+            tdp = pathlib.Path(td)
+            h_out = tdp / "ci_fleet.html"
+            m_out = tdp / "ci_fleet.md"
+            j_out = tdp / "ci_fleet.json"
+            repo_root = THIS_DIR.parents[1]
+            r = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "fleet_dashboard.py"),
+                    "--run-all-offline-ci",
+                    "--repo-root", str(repo_root),
+                    "--html-out", str(h_out),
+                    "--md-out", str(m_out),
+                    "--json-out", str(j_out),
+                    "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            fj = json.loads(j_out.read_text(encoding="utf-8"))
+            self.assertEqual(fj["verdict"], "PASS")
+            self.assertGreaterEqual(fj["counts"]["subsystems_pass"], 2)
+            self.assertTrue(len(fj.get("offline_ci_runs", [])) >= 2)
+            h_txt = h_out.read_text(encoding="utf-8")
+            self.assertNotIn("http://", h_txt)
+            self.assertNotIn("https://", h_txt)
+            self.assertNotIn("\r", h_txt)
+
+    def test_44_fleet_parse_json_from_prefixed_stdout(self) -> None:
+        import fleet_dashboard as fd
+
+        obj = fd._parse_json_from_stdout("[banner] starting check\n{\"schema\":\"nx789j.x.verify.v1\",\"verdict\":\"PASS\"}\n")
+        self.assertIsNotNone(obj)
+        self.assertEqual(obj["verdict"], "PASS")
+        self.assertIsNone(fd._parse_json_from_stdout("not json at all"))
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestEvalIQ)

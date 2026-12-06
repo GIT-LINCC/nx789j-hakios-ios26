@@ -27,10 +27,15 @@ Modes:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import html
 import json
 import pathlib
+import re
+import subprocess
 import sys
+import tempfile
+import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 THIS_DIR = pathlib.Path(__file__).resolve().parent
@@ -47,11 +52,17 @@ SUBSYSTEM_META: Dict[str, Tuple[str, str, int]] = {
     "nx789j.cam.verify.v1": ("cam_live", "Camera Live Daemon & dcam", 0),
     "nx789j.cam.series.v1": ("cam_series", "Camera Time-Series Anti-BlackScreen", 0),
     "nx789j.fan.verify.v1": ("fan", "Cooling Fan PWM / Thermal", 0),
+    "nx789j.fan.series.v1": ("fan_series", "Cooling Fan Time-Series Slew/Hysteresis", 0),
     "nx789j.baseband.verify.v1": ("baseband", "Baseband IPA / QMI / VoLTE / DSDS", 0),
+    "nx789j.baseband.series.v1": ("baseband_series", "Baseband Time-Series VoLTE/GSI Soak", 0),
     "nx789j.mpss.verify.v1": ("mpss", "MPSS SMEM / GLINK / RMTFS / EFS", 0),
+    "nx789j.mpss.series.v1": ("mpss_series", "MPSS Time-Series Dark-Soak / SSR", 0),
     "nx789j.bb_userland.verify.v1": ("bb_userland", "CommCenter / IPTelephony Userland", 1),
+    "nx789j.bb_userland.series.v1": ("bb_userland_series", "CommCenter Userland Time-Series", 1),
     "nx789j.usbnfc.verify.v1": ("usbnfc", "USB-C DRP / xHCI / NFC / Thermal Chg", 1),
+    "nx789j.usbnfc.series.v1": ("usbnfc_series", "USB-C / NFC Time-Series", 1),
     "nx789j.bio_gnss.verify.v1": ("bio_gnss", "Goodix Bio / GNSS EKF", 1),
+    "nx789j.bio_gnss.series.v1": ("bio_gnss_series", "Bio / GNSS Time-Series Soak", 1),
     "nx789j.dualboot.verify.v1": ("dualboot", "DualBoot v10 Slot-A Preflight", 0),
 }
 
@@ -59,6 +70,9 @@ SUBSYSTEM_META: Dict[str, Tuple[str, str, int]] = {
 def _extract_highlight(schema: str, obj: Dict[str, Any]) -> str:
     """Build a concise one-line telemetry highlight specific to each subsystem contract."""
     if schema == "nx789j.cam.verify.v1":
+        if "profiles" in obj and isinstance(obj.get("profiles"), dict):
+            ng = obj.get("negative_guards") or {}
+            return f"mode={obj.get('mode', 'all')}, profiles={len(obj['profiles'])}, neg_caught={sum(1 for v in ng.values() if v == 'CAUGHT')}/{len(ng)}"
         st = (obj.get("parsed") or {}).get("stats") or {}
         pg = (obj.get("parsed") or {}).get("ping") or {}
         cr = (obj.get("parsed") or {}).get("crashes") or []
@@ -67,6 +81,9 @@ def _extract_highlight(schema: str, obj: Dict[str, Any]) -> str:
             f"f3a={pg.get('f3a', '-')}, live_err={st.get('live_err', '-')}, crashes={len(cr)}"
         )
     if schema == "nx789j.cam.series.v1":
+        if "scenarios" in obj and isinstance(obj.get("scenarios"), dict):
+            ng = obj.get("negative_guards") or {}
+            return f"mode={obj.get('mode', 'series-all')}, scenarios={len(obj['scenarios'])}, neg_caught={sum(1 for v in ng.values() if v == 'CAUGHT')}/{len(ng)}"
         return (
             f"mode={obj.get('series_mode', obj.get('mode', '-'))}, samples={obj.get('sample_count', '-')}, "
             f"delta_frames={obj.get('live_frames_delta', '-')}"
@@ -81,6 +98,8 @@ def _extract_highlight(schema: str, obj: Dict[str, Any]) -> str:
             )
         return f"mode={obj.get('mode', obj.get('profile', '-'))}"
     if schema == "nx789j.baseband.verify.v1":
+        if isinstance(obj.get("results"), list) and "matched" in obj:
+            return f"mode={obj.get('mode', 'offline-fixture')}, fixtures={obj.get('matched')}/{obj.get('total')}, zero_pii=True, lun5=False"
         ipa = obj.get("ipa") or {}
         gsi = ipa.get("gsi_irq") or {}
         w8 = ipa.get("w8") or {}
@@ -90,29 +109,60 @@ def _extract_highlight(schema: str, obj: Dict[str, Any]) -> str:
             f"pdp1_gap={gsi.get('pdp1_gap_max_ms', '-')}ms, ul_batch={w8.get('ul_max_batch', '-')}, "
             f"zero_pii={obj.get('zero_pii_ok', True)}, lun5={obj.get('lun5_touched', False)}"
         )
-    if schema == "nx789j.mpss.verify.v1":
-        return f"profile={obj.get('profile', '-')}, zero_pii={obj.get('zero_pii_ok', True)}, lun5={obj.get('lun5_touched', False)}"
+    if schema in ("nx789j.mpss.verify.v1", "nx789j.mpss.series.v1"):
+        return f"mode={obj.get('mode', obj.get('profile', '-'))}, zero_pii={obj.get('zero_pii_ok', True)}, lun5={obj.get('lun5_touched', False)}"
+    if schema in ("nx789j.bio_gnss.verify.v1", "nx789j.bio_gnss.series.v1"):
+        return f"mode={obj.get('mode', obj.get('profile', '-'))}, lun5={obj.get('lun5_touched', False)}"
     if schema == "nx789j.dualboot.verify.v1":
-        return f"profile={obj.get('profile', '-')}, boot_b_intact={obj.get('boot_b_intact', True)}"
-    if schema == "nx789j.usbnfc.verify.v1":
-        return f"profile={obj.get('profile', '-')}, pmic_writes={obj.get('pmic_writes', 0)}"
+        sa = obj.get("safety_audit") or {}
+        gpt = sa.get("gpt_single_trial_sim") or {}
+        b_intact = obj.get("boot_b_intact", gpt.get("boot_b_intact", True))
+        a_ret = obj.get("boot_a_retries_armed", gpt.get("boot_a_retries_armed", "-"))
+        return f"mode={obj.get('mode', obj.get('profile', '-'))}, boot_b_intact={b_intact}, a_retries={a_ret}"
+    if schema in ("nx789j.usbnfc.verify.v1", "nx789j.usbnfc.series.v1"):
+        if "fixtures_total" in obj:
+            return f"source={obj.get('source', 'all')}, fixtures={obj.get('fixtures_passed')}/{obj.get('fixtures_total')}, assertions={obj.get('assertions_total')}, ro_guards={obj.get('readonly_guard_checks', '-')}"
+        return f"mode={obj.get('mode', obj.get('profile', '-'))}, pmic_writes={obj.get('pmic_writes', 0)}"
+    if ".series." in schema or "series" in str(obj.get("mode") or "").lower():
+        return f"mode={obj.get('mode', obj.get('series_mode', '-'))}, samples={obj.get('sample_count', obj.get('samples', '-'))}"
     return f"profile={obj.get('profile', obj.get('mode', '-'))}"
 
 
 def normalize_subsystem_verdict(obj: Dict[str, Any], source: str = "") -> Optional[Dict[str, Any]]:
-    """Normalize any `nx789j.*.verify.v*` or `nx789j.cam.series.v1` JSON into a common row."""
+    """Normalize any `nx789j.*.{verify,series}.v*` or DualBoot v10 offline JSON into a common row."""
     schema = str(obj.get("schema") or "")
+    # Adapt pre-v1 DualBoot v10 verify_v10_slot_a.py offline JSON seamlessly
+    if not schema and isinstance(obj.get("safety_audit"), dict) and "ok" in obj:
+        sa = obj["safety_audit"]
+        gpt = sa.get("gpt_single_trial_sim") or {}
+        schema = "nx789j.dualboot.verify.v1"
+        obj = dict(obj)
+        obj["schema"] = schema
+        obj["readonly"] = True
+        obj["verdict"] = "PASS" if (bool(obj.get("ok")) and bool(sa.get("ok", True))) else "FAIL"
+        obj["boot_b_intact"] = gpt.get("boot_b_intact", True)
+        obj["failures"] = list(sa.get("errors") or [])
+        obj["checks_passed"] = 3 if obj["verdict"] == "PASS" else 0
+        obj["checks_failed"] = 0 if obj["verdict"] == "PASS" else max(1, len(obj["failures"]))
+
     if not (schema.startswith("nx789j.") and (".verify." in schema or ".series." in schema)):
         return None
     if schema == FLEET_SCHEMA:
         return None
 
+    mode_str = str(obj.get("mode") or "").lower()
     if schema in SUBSYSTEM_META:
         sub_key, display, crit = SUBSYSTEM_META[schema]
+        # Keep single-shot & time-series results distinct even when a verifier reuses `.verify.v1`
+        if ".verify." in schema and "series" in mode_str and not sub_key.endswith("_series"):
+            sub_key = f"{sub_key}_series"
+            display = f"{display} (Time-Series)"
     else:
         parts = schema.split(".")
-        sub_key = parts[1] if len(parts) >= 2 else "unknown"
-        display = f"Subsystem ({sub_key})"
+        dom = parts[1] if len(parts) >= 2 else "unknown"
+        is_ser = (".series." in schema) or ("series" in mode_str)
+        sub_key = f"{dom}_series" if is_ser else dom
+        display = f"Subsystem ({dom}{' Time-Series' if is_ser else ''})"
         crit = 1
 
     # Unwrap multi-fixture wrapper (e.g. verify_baseband_live --offline-fixture all -> results[])
@@ -157,6 +207,12 @@ def normalize_subsystem_verdict(obj: Dict[str, Any], source: str = "") -> Option
         elif isinstance(obj.get("results"), list) and "matched" in obj:
             c_pass = int(obj.get("matched") or 0)
             c_fail = max(0, int(obj.get("total") or len(obj["results"])) - c_pass)
+        elif "assertions_total" in obj and "fixtures_total" in obj:
+            f_pass = int(obj.get("fixtures_passed") or 0)
+            f_tot = int(obj.get("fixtures_total") or 0)
+            ro_err = len(obj.get("readonly_guard_errors") or [])
+            c_fail = max(0, f_tot - f_pass) + ro_err
+            c_pass = int(obj.get("assertions_total") or f_pass) if c_fail == 0 else f_pass
         else:
             c_pass = 1 if status in ("PASS", "WARN") and not failures else 0
             c_fail = len(failures)
@@ -502,6 +558,174 @@ def discover_fleet_inputs(fleet_dir: pathlib.Path) -> List[Tuple[str, Dict[str, 
     return found
 
 
+def _parse_json_from_stdout(stdout: str) -> Optional[Dict[str, Any]]:
+    """Extract RFC-8259 JSON object from stdout (tolerates optional banner lines before `{`)."""
+    txt = stdout.strip()
+    if not txt:
+        return None
+    try:
+        obj = json.loads(txt)
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        pass
+    first = txt.find("{")
+    last = txt.rfind("}")
+    if first >= 0 and last > first:
+        try:
+            obj = json.loads(txt[first : last + 1])
+            return obj if isinstance(obj, dict) else None
+        except Exception:
+            return None
+    return None
+
+
+def discover_offline_ci_jobs(repo_root: pathlib.Path) -> List[Dict[str, Any]]:
+    """Auto-discover all strictly read-only offline verifier CI invocations in `repo_root`."""
+    skip_dirs = {".git", "__pycache__", "build", "out", "scratch", "tmp"}
+    jobs: List[Dict[str, Any]] = []
+    if not repo_root.exists():
+        return jobs
+
+    candidates: List[pathlib.Path] = []
+    for p in sorted(repo_root.rglob("verify*.py")):
+        if not p.is_file():
+            continue
+        rel_parts = set(p.relative_to(repo_root).parts[:-1])
+        if rel_parts & skip_dirs or any(part.startswith("tmp_") for part in rel_parts):
+            continue
+        if p.name.endswith("_live.py") or p.name == "verify_v10_slot_a.py":
+            candidates.append(p)
+
+    for script in candidates:
+        rel = script.relative_to(repo_root).as_posix()
+        try:
+            hproc = subprocess.run([sys.executable, str(script), "--help"], capture_output=True, text=True, timeout=10)
+            htxt = (hproc.stdout or "") + "\n" + (hproc.stderr or "")
+        except Exception:
+            continue
+
+        if script.name == "verify_v10_slot_a.py" and "--offline" in htxt and "--json-out" in htxt:
+            jobs.append({
+                "tag": f"{rel}:offline",
+                "script": script,
+                "kind": "dualboot_json_out",
+                "args": ["--offline", "--repo-root", str(repo_root)],
+            })
+            continue
+
+        if "--offline-fixture" not in htxt:
+            continue
+
+        # Detect standalone `--json` flag (distinct from `--json-out`)
+        has_json_flag = bool(re.search(r"(?:^|[\s,\[])--json(?=$|[\s,\]])", htxt, re.M))
+        base_extra = ["--json"] if has_json_flag else []
+        jobs.append({
+            "tag": f"{rel}:all",
+            "script": script,
+            "kind": "stdout_json",
+            "args": ["--offline-fixture", "all"] + base_extra,
+        })
+
+        # Detect optional dedicated time-series offline fixture (`series-all` or `series`)
+        if "series-all" in htxt:
+            jobs.append({
+                "tag": f"{rel}:series-all",
+                "script": script,
+                "kind": "stdout_json",
+                "args": ["--offline-fixture", "series-all"] + base_extra,
+            })
+        elif re.search(r"\{[^}]*\bseries\b[^}]*\}", htxt):
+            jobs.append({
+                "tag": f"{rel}:series",
+                "script": script,
+                "kind": "stdout_json",
+                "args": ["--offline-fixture", "series"] + base_extra,
+            })
+
+    return jobs
+
+
+def _exec_offline_ci_job(job: Dict[str, Any], timeout_s: int) -> Tuple[str, Dict[str, Any]]:
+    """Run one discovered offline readonly verifier and return normalized (tag, payload)."""
+    t0 = time.monotonic()
+    tag = str(job["tag"])
+    script = pathlib.Path(job["script"])
+    kind = str(job["kind"])
+    args = list(job["args"])
+
+    try:
+        if kind == "dualboot_json_out":
+            with tempfile.TemporaryDirectory(prefix="fleet_ci_db_") as td:
+                jpath = pathlib.Path(td) / "dualboot.json"
+                proc = subprocess.run(
+                    [sys.executable, str(script)] + args + ["--json-out", str(jpath)],
+                    capture_output=True, text=True, timeout=timeout_s,
+                )
+                elapsed_ms = int(round((time.monotonic() - t0) * 1000.0))
+                if jpath.exists():
+                    obj = json.loads(jpath.read_text(encoding="utf-8"))
+                    obj["_ci_elapsed_ms"] = elapsed_ms
+                    return tag, obj
+                return tag, {
+                    "schema": "nx789j.dualboot.verify.v1",
+                    "verdict": "FAIL",
+                    "readonly": True,
+                    "failures": [f"dualboot_ci_no_json(rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()[:160]}"],
+                    "_ci_elapsed_ms": elapsed_ms,
+                }
+
+        proc = subprocess.run(
+            [sys.executable, str(script)] + args,
+            capture_output=True, text=True, timeout=timeout_s,
+        )
+        elapsed_ms = int(round((time.monotonic() - t0) * 1000.0))
+        parsed = _parse_json_from_stdout(proc.stdout or "")
+        if parsed is not None:
+            parsed["_ci_elapsed_ms"] = elapsed_ms
+            if proc.returncode != 0 and str(parsed.get("verdict") or parsed.get("status") or "").upper() in ("", "PASS", "OK"):
+                parsed["verdict"] = "FAIL"
+                parsed.setdefault("failures", []).append(f"nonzero_exit_rc={proc.returncode}")
+            return tag, parsed
+        dom = re.sub(r"^verify_|_live\.py$|\.py$", "", script.name) or "unknown"
+        return tag, {
+            "schema": f"nx789j.{dom}.verify.v1",
+            "verdict": "FAIL",
+            "readonly": True,
+            "failures": [f"ci_invalid_json(rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()[:160]}"],
+            "_ci_elapsed_ms": elapsed_ms,
+        }
+    except Exception as exc:
+        dom = re.sub(r"^verify_|_live\.py$|\.py$", "", script.name) or "unknown"
+        return tag, {
+            "schema": f"nx789j.{dom}.verify.v1",
+            "verdict": "FAIL",
+            "readonly": True,
+            "failures": [f"ci_exception: {exc}"],
+            "_ci_elapsed_ms": int(round((time.monotonic() - t0) * 1000.0)),
+        }
+
+
+def run_all_offline_ci(repo_root: pathlib.Path, timeout_s: int = 30) -> Tuple[List[Tuple[str, Dict[str, Any]]], List[Dict[str, Any]]]:
+    """Concurrently run all discovered read-only offline verifiers across `repo_root`."""
+    jobs = discover_offline_ci_jobs(repo_root)
+    results: List[Tuple[str, Dict[str, Any]]] = []
+    meta: List[Dict[str, Any]] = []
+    if not jobs:
+        return results, meta
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(jobs))) as pool:
+        futs = [pool.submit(_exec_offline_ci_job, j, timeout_s) for j in jobs]
+        for j, fut in zip(jobs, futs):
+            tag, payload = fut.result()
+            results.append((tag, payload))
+            meta.append({
+                "tag": tag,
+                "schema": payload.get("schema") or ("nx789j.dualboot.verify.v1" if "safety_audit" in payload else "unknown"),
+                "elapsed_ms": payload.get("_ci_elapsed_ms", 0),
+            })
+    return results, meta
+
+
 def _make_offline_fleet_fixtures() -> Tuple[List[Tuple[str, Dict[str, Any]]], List[Tuple[str, Dict[str, Any]]], List[Tuple[str, Dict[str, Any]]]]:
     """Build deterministic (all_green, degraded_mixed, safety_breach) multi-subsystem fleet fixtures."""
     cam_live = vcl.run_offline_suite("post-capture")
@@ -642,6 +866,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         description="NX789J multi-subsystem overnight fleet health & camera IQ offline dashboard aggregator"
     )
     ap.add_argument("--offline-fixture", choices=("all",), help="Run deterministic offline fleet CI fixture suite")
+    ap.add_argument(
+        "--run-all-offline-ci",
+        action="store_true",
+        help="Auto-discover and run every readonly verify_*_live.py --offline-fixture & verify_v10_slot_a.py across the repo",
+    )
+    ap.add_argument("--repo-root", type=pathlib.Path, default=None, help="Repository root for --run-all-offline-ci (default: auto)")
+    ap.add_argument("--ci-timeout", type=int, default=30, help="Per-verifier timeout seconds for --run-all-offline-ci (default: 30)")
     ap.add_argument("--fleet-dir", type=pathlib.Path, help="Directory to scan recursively for verifier & wave JSONs")
     ap.add_argument("--input", action="append", type=pathlib.Path, default=[], help="Explicit JSON report path (repeatable)")
     ap.add_argument("--triage-log", type=pathlib.Path, help="Optional camera log for correlated triage")
@@ -659,15 +890,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0 if res["verdict"] == "PASS" else 1
 
     inputs: List[Tuple[str, Dict[str, Any]]] = []
+    ci_runs: List[Dict[str, Any]] = []
+    if args.run_all_offline_ci:
+        root = args.repo_root or THIS_DIR.parents[1]
+        ci_in, ci_runs = run_all_offline_ci(root, timeout_s=args.ci_timeout)
+        inputs.extend(ci_in)
     if args.fleet_dir:
         inputs.extend(discover_fleet_inputs(args.fleet_dir))
     for fp in args.input:
         inputs.append((fp.stem, json.loads(fp.read_text(encoding="utf-8"))))
     if not inputs:
-        ap.error("Specify --offline-fixture all, --fleet-dir DIR, or at least one --input PATH")
+        ap.error("Specify --offline-fixture all, --run-all-offline-ci, --fleet-dir DIR, or at least one --input PATH")
 
     log_txt = args.triage_log.read_text(encoding="utf-8", errors="replace") if (args.triage_log and args.triage_log.exists()) else None
     fleet = build_fleet_summary(inputs, log_text=log_txt, scene_filter=args.scene)
+    if ci_runs:
+        fleet["offline_ci_runs"] = ci_runs
     md = render_fleet_markdown(fleet, title=args.title)
     print(md)
 

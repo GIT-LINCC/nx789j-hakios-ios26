@@ -3,7 +3,7 @@
 Self-contained, reproducible objective Image Quality (IQ) regression harness and anonymized blind-audit crop packager for comparing NX789J iOS 26 captures (`HEIC`/`JPEG`/`PNG`) against same-scene Stock RedMagic 10 Pro Android reference captures.
 
 - **Tooling**: [`scripts/cam_eval/eval_iq.py`](../../scripts/cam_eval/eval_iq.py) (depends only on `numpy` + `Pillow`; HEIC decoded automatically via `pillow_heif` / `ffmpeg` / macOS `sips`), [`scripts/cam_eval/wave_pipeline.py`](../../scripts/cam_eval/wave_pipeline.py) (overnight capture -> eval/multicam/compare/triage/dashboard/blind-audit bridge), [`scripts/cam_eval/verify_cam_live.py`](../../scripts/cam_eval/verify_cam_live.py) (zero-write read-only live daemon/kernel contract verifier, `nx789j.cam.{verify,series}.v1`), & [`scripts/cam_eval/fleet_dashboard.py`](../../scripts/cam_eval/fleet_dashboard.py) (multi-subsystem morning fleet health & camera IQ aggregator, `nx789j.fleet.dashboard.v1`)
-- **Host Tests**: [`scripts/cam_eval/test_eval_iq_host.py`](../../scripts/cam_eval/test_eval_iq_host.py) (40 deterministic synthetic + CLI + HEIC + `--compare` + `--multicam` + `--video` + `--portrait` + `--trend` + `--raw-audit` + `--triage` + `--dashboard` + `--exif-audit` + `verify_cam_live` + `--series` + `fleet_dashboard` + `wave_pipeline` E2E tests)
+- **Host Tests**: [`scripts/cam_eval/test_eval_iq_host.py`](../../scripts/cam_eval/test_eval_iq_host.py) (44 deterministic synthetic + CLI + HEIC + `--compare` + `--multicam` + `--video` + `--portrait` + `--trend` + `--raw-audit` + `--triage` + `--dashboard` + `--exif-audit` + `verify_cam_live` + `--series` + `fleet_dashboard` + `--run-all-offline-ci` + `wave_pipeline` E2E tests)
 - **Companion Docs**: [`docs/cam_eval/STOCK_UDC_MATH_SPEC.md`](STOCK_UDC_MATH_SPEC.md) (closed-form zero-HTP Stock UDC algorithms, verified `denoised_{528,608}` `GBRG->RGGB` & `depurple_544` `R4|G4|B4` TFLite contracts, + SM8750 HTP V79 long-term feasibility appendix) & [`docs/cam_eval/OVERNIGHT_CAPTURE_EVAL_BRIDGE.md`](OVERNIGHT_CAPTURE_EVAL_BRIDGE.md) (zero-human-effort overnight `/goal` live capture -> IQ regression runbook)
 
 ---
@@ -168,9 +168,10 @@ python3 scripts/cam_eval/eval_iq.py \
 - Also auto-generated as `out_dir/dashboard.html` on every `wave_pipeline.py` invocation.
 
 ### Multi-Subsystem Master Fleet Morning Dashboard (`fleet_dashboard.py`)
-Unify **all** NX789J overnight readonly verifier contracts (`nx789j.{cam,fan,baseband,mpss,bb_userland,usbnfc,bio_gnss,dualboot}.verify.v1` + `nx789j.cam.series.v1`) together with `wave_verdict.json` & `--trend` into one zero-CDN offline HTML5 + Markdown executive morning report with pass/warn/fail matrix, safety invariant checks (`readonly`/`zero_pii_ok`/`lun5_touched`/`boot_b_intact`), inline SVG camera trend, and P0/P1/P2 prioritized action items:
+Unify **all** NX789J overnight readonly verifier contracts (`nx789j.{cam,fan,baseband,mpss,bb_userland,usbnfc,bio_gnss,dualboot}.{verify,series}.v1`) together with `wave_verdict.json` & `--trend` into one zero-CDN offline HTML5 + Markdown executive morning report with pass/warn/fail matrix, safety invariant checks (`readonly`/`zero_pii_ok`/`lun5_touched`/`boot_b_intact`), inline SVG camera trend, and P0/P1/P2 prioritized action items:
 ```sh
 python3 scripts/cam_eval/fleet_dashboard.py --offline-fixture all
+python3 scripts/cam_eval/fleet_dashboard.py --run-all-offline-ci --html-out out/ci_fleet.html --md-out out/ci_fleet.md --fail-on-regression
 python3 scripts/cam_eval/fleet_dashboard.py \
   --fleet-dir out/overnight \
   --html-out out/morning_fleet_dashboard.html \
