@@ -500,7 +500,7 @@ main(void)
 """
 
 
-def run_host_asan_and_e2e_gates() -> None:
+def run_host_asan_and_e2e_gates() -> dict[str, str]:
     cc = _pick_tool(["/usr/bin/clang", shutil.which("clang") or "", shutil.which("gcc") or ""])
     assert cc is not None, "No host C compiler found"
 
@@ -588,6 +588,162 @@ def run_host_asan_and_e2e_gates() -> None:
         )
 
     print("[PASS] Gate 2A+2B: Host ASan+LSan+UBSan C11 core + 6/6 C->Py E2E + 6/6 negative tamper guards PASS")
+    return e2e_lines
+
+
+def run_w9_live_verifier_gate(e2e_lines: dict[str, str]) -> None:
+    """Gate 2C: Full Wave 9 verify_cam_video_arkit_live.py 3-mode E2E + C->Py + XSS + fleet_dashboard parity."""
+    import importlib.util
+    import py_compile
+
+    vscript = ROOT / "scripts/kernel/verify_cam_video_arkit_live.py"
+    assert vscript.is_file(), f"Missing {vscript}"
+    raw = vscript.read_bytes()
+    assert b"\r" not in raw, f"CR found in {vscript}"
+    forbidden = "anni" + "bale"
+    assert forbidden not in raw.decode("utf-8").lower(), f"Forbidden token in {vscript}"
+    py_compile.compile(str(vscript), doraise=True)
+
+    # 1. Exact fleet_dashboard.py 80-col --help auto-discovery parity
+    hp = subprocess.run([sys.executable, str(vscript), "--help"], capture_output=True, text=True, check=True)
+    htxt = hp.stdout + "\n" + hp.stderr
+    for tok in ("--offline-fixture", "series-all", "serial-all", "--com7", "--com7-series", "--interval-ms", "--hot-py", "--timeout", "--serial-log"):
+        assert tok in htxt, f"Missing fleet_dashboard discovery token {tok!r} in --help"
+    assert re.search(r"(?:^|[\s,\[])--json(?=$|[\s,\]])", htxt, re.M), "Missing standalone --json in --help"
+    assert not re.search(r"(?:^|[\s,\[])--port(?=$|[\s,\]])", htxt, re.M), "Unexpected --port flag in --help"
+
+    # 2. All 3 offline fixture modes + zero-CDN pure-LF inline SVG HTML/MD report generation
+    expected_modes = [
+        ("all", "nx789j.cam_video_arkit.verify.v1", 8),
+        ("series-all", "nx789j.cam_video_arkit.series.v1", 5),
+        ("serial-all", "nx789j.cam_video_arkit.serial.v1", 5),
+    ]
+    total_asserts = 0
+    with tempfile.TemporaryDirectory(prefix="v58_w9_rep_") as td:
+        tdp = Path(td)
+        for mode, schema, n_neg in expected_modes:
+            hp_out = tdp / f"{mode}.html"
+            mp_out = tdp / f"{mode}.md"
+            p = subprocess.run(
+                [
+                    sys.executable, str(vscript),
+                    "--offline-fixture", mode, "--json",
+                    "--report-html", str(hp_out),
+                    "--report-md", str(mp_out),
+                ],
+                capture_output=True, text=True, check=True,
+            )
+            doc = json.loads(p.stdout)
+            assert doc["schema"] == schema, f"Unexpected schema for {mode}: {doc.get('schema')}"
+            assert doc["readonly"] is True
+            assert doc["verdict"] == "PASS", f"Offline mode {mode} failed: {doc}"
+            assert doc["checks_failed"] == 0 and doc["checks_passed"] > 0
+            assert doc["lun5_touched"] is False and doc["zero_pii_ok"] is True
+            ng = doc.get("negative_guards") or {}
+            assert len(ng) == n_neg and all(v == "CAUGHT" for v in ng.values()), f"Negative guards mismatch in {mode}: {ng}"
+            total_asserts += int(doc["checks_passed"])
+
+            hbytes = hp_out.read_bytes()
+            mbytes = mp_out.read_bytes()
+            assert b"\r" not in hbytes and b"\r" not in mbytes, f"CR byte in report for {mode}"
+            ht = hbytes.decode("utf-8")
+            assert "<svg" in ht and "</svg>" in ht, f"Missing inline SVG in {mode} HTML"
+            assert "<script" not in ht.lower(), f"Forbidden <script> in {mode} HTML"
+            assert "http://" not in ht.lower() and "https://" not in ht.lower(), f"External URL in {mode} HTML"
+
+    # 3. Real C->Python E2E piping from Gate 2A compiled C harness into verify_cam_video_arkit_live.py
+    for prof in ("4k60-hlg", "4k60-pq", "slomo-120", "slomo-240", "arkit-measure"):
+        txt = f"volatile_stamp=v58-w7-arkit-binned-v1\n{e2e_lines[prof]}\n"
+        p = subprocess.run(
+            [sys.executable, str(vscript), "--stdin", "--profile", prof, "--json"],
+            input=txt, capture_output=True, text=True, check=True,
+        )
+        doc = json.loads(p.stdout)
+        assert doc["schema"] == "nx789j.cam_video_arkit.verify.v1"
+        assert doc["verdict"] == "PASS", f"C->Py single E2E failed for {prof}: {doc}"
+
+    # Real C->Python multi-sample series E2E (3 advancing frames)
+    s0 = e2e_lines["4k60-hlg"].replace("frames=300", "frames=100").replace("hdr_f=300", "hdr_f=100").replace("intr_f=300", "intr_f=100")
+    s1 = e2e_lines["4k60-hlg"].replace("frames=300", "frames=200").replace("hdr_f=300", "hdr_f=200").replace("intr_f=300", "intr_f=200")
+    s2 = e2e_lines["4k60-hlg"]
+    series_blob = f"volatile_stamp=v58-w7-arkit-binned-v1\n{s0}\n--- SAMPLE ---\nvolatile_stamp=v58-w7-arkit-binned-v1\n{s1}\n--- SAMPLE ---\nvolatile_stamp=v58-w7-arkit-binned-v1\n{s2}\n"
+    ps = subprocess.run(
+        [sys.executable, str(vscript), "--series-stdin", "--profile", "4k60-hlg", "--json"],
+        input=series_blob, capture_output=True, text=True, check=True,
+    )
+    sdoc = json.loads(ps.stdout)
+    assert sdoc["schema"] == "nx789j.cam_video_arkit.series.v1" and sdoc["verdict"] == "PASS"
+
+    # 4. Mock COM7 readonly whitelist + invalid port rejection + XSS injection escape test
+    spec = importlib.util.spec_from_file_location("verify_cam_video_arkit_live_w9", str(vscript))
+    vmod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(vmod)
+
+    seen_cmds: list[str] = []
+    def mock_runner(port, hot_py, cmd, timeout_s):
+        seen_cmds.append(cmd)
+        if cmd.startswith("cat "):
+            return "v58-w7-arkit-binned-v1\n"
+        if cmd.startswith("sysctl "):
+            return "live_frames=300 live_err=0 pd_err=0 s3a_sf=0x0 dma_held=0\n"
+        return e2e_lines["4k60-hlg"] + "\n"
+
+    snap_txt = vmod.collect_com7_snapshot("COM7", Path("scripts/host/hot.py"), 10, runner=mock_runner)
+    assert len(seen_cmds) == 3 and all(c in vmod.ALLOWED_READONLY_CMDS for c in seen_cmds)
+    assert vmod.verify_snapshot(snap_txt, profile="4k60-hlg")["verdict"] == "PASS"
+
+    # Real subprocess mock-hot.py test verifying real hot.py `sysctl` / `pull` / `ps` subcommands & NUL stripping
+    with tempfile.TemporaryDirectory(prefix="v58_w9_hotpy_") as td_h:
+        mock_hot = Path(td_h) / "mock_hot.py"
+        mock_hot.write_text(
+            "import pathlib, sys\n"
+            "args = sys.argv[1:]\n"
+            "assert args[0] == '--port' and args[1] == 'COM7'\n"
+            "sub = args[2]\n"
+            "if sub == 'sysctl':\n"
+            "    assert len(args) == 4 and args[3] == 'hw.nx789j_cam_stats'\n"
+            "    sys.stdout.buffer.write(b'status=0: live_frames=300 live_err=0 pd_err=0 s3a_sf=0x0\\x00\\n')\n"
+            "elif sub == 'pull':\n"
+            "    remote, local = args[3], pathlib.Path(args[4])\n"
+            "    if 'volatile.stamp' in remote:\n"
+            "        local.write_bytes(b'v58-w7-arkit-binned-v1\\x00\\n')\n"
+            "    else:\n"
+            "        local.write_text(" + repr(e2e_lines["4k60-hlg"] + "\n") + ", encoding='utf-8')\n"
+            "elif sub == 'ps':\n"
+            "    sys.stdout.write('123 cameracaptured\\n')\n"
+            "else:\n"
+            "    raise SystemExit(9)\n",
+            encoding="utf-8",
+        )
+        pulled = vmod.collect_com7_snapshot("COM7", mock_hot, 10)
+        assert vmod.verify_snapshot(pulled, profile="4k60-hlg")["verdict"] == "PASS"
+        assert "cameracaptured" in vmod._run_readonly_com7_cmd("COM7", mock_hot, "pgrep -x cameracaptured", 10)
+
+    try:
+        vmod.assert_valid_port("COM7; rm -rf /")
+        raise AssertionError("Unsafe serial port was not rejected")
+    except RuntimeError:
+        pass
+
+    xss_payload = {
+        "schema": vmod.VERIFY_SCHEMA,
+        "readonly": True,
+        "mode": "single",
+        "verdict": "FAIL",
+        "checks_passed": 0,
+        "checks_failed": 1,
+        "checks": [{"name": "xss<script>alert(1)</script>", "ok": False, "detail": '<img src=x onerror="alert(2)">'}],
+        "failures": ["<script>evil()</script>"],
+    }
+    xss_html = vmod.render_report_html(xss_payload)
+    assert "<script>" not in xss_html and "<img " not in xss_html
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in xss_html
+    assert "&lt;img src=x onerror=&quot;alert(2)&quot;&gt;" in xss_html
+
+    print(
+        f"[PASS] Gate 2C: Wave 9 verify_cam_video_arkit_live.py 3-mode offline ({total_asserts} asserts, 18/18 neg CAUGHT), "
+        f"6/6 C->Py E2E, Mock COM7 RO whitelist, zero-CDN SVG & XSS escape PASS"
+    )
 
 
 def run_arm64e_cross_gate() -> None:
@@ -773,7 +929,8 @@ def main() -> int:
         return 0 if res["verdict"] == "PASS" else 1
 
     run_static_gates()
-    run_host_asan_and_e2e_gates()
+    e2e_lines = run_host_asan_and_e2e_gates()
+    run_w9_live_verifier_gate(e2e_lines)
     run_arm64e_cross_gate()
     print("V58_W8_HDR_SLOMO_ALL_PASS")
     return 0
