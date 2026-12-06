@@ -1747,76 +1747,188 @@ def run_asan_ubsan_tests() -> None:
             print("HOST RUN STDERR:\n" + run.stderr)
             raise AssertionError(f"M2 host ASan+UBSan run failed (rc={run.returncode})")
 
-    # Wave 8/9: verify_mpss_live.py offline single+series suite + C -> Python live format E2E checks
+    # Wave 8/9/10: verify_mpss_live.py offline single+series+serial suite, C->Py E2E & zero-CDN HTML/MD reports
     py_compile.compile(str(VERIFY_LIVE_PY), doraise=True)
-    v_all = subprocess.run(
-        [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "all"],
-        capture_output=True, text=True, check=False,
-    )
-    assert v_all.returncode == 0, f"verify_mpss_live.py --offline-fixture all failed:\n{v_all.stdout}\n{v_all.stderr}"
-    v_doc = json.loads(v_all.stdout)
-    assert v_doc["schema"] == "nx789j.mpss.verify.v1" and v_doc["verdict"] == "PASS" and v_doc["readonly"] is True
-    assert v_doc["checks_failed"] == 0 and v_doc["checks_passed"] >= 180
-    assert all(v == "CAUGHT" for v in v_doc["negative_guards"].values())
 
-    v_ser = subprocess.run(
-        [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "series-all"],
-        capture_output=True, text=True, check=False,
-    )
-    assert v_ser.returncode == 0, f"verify_mpss_live.py --offline-fixture series-all failed:\n{v_ser.stdout}\n{v_ser.stderr}"
-    vs_doc = json.loads(v_ser.stdout)
-    assert vs_doc["schema"] == "nx789j.mpss.series.v1" and vs_doc["verdict"] == "PASS" and vs_doc["readonly"] is True
-    assert vs_doc["checks_failed"] == 0 and all(v == "CAUGHT" for v in vs_doc["negative_guards"].values())
+    def assert_clean_offline_report(html_p: Path, md_p: Path | None, expect_svg_substr: str) -> str:
+        h_raw = html_p.read_bytes()
+        assert b"\r" not in h_raw, f"CR byte found in HTML report {html_p}"
+        h_txt = h_raw.decode("utf-8")
+        assert h_txt.startswith("<!DOCTYPE html>\n"), "HTML report missing DOCTYPE"
+        assert "<svg " in h_txt and expect_svg_substr in h_txt, f"HTML report missing expected SVG {expect_svg_substr!r}"
+        low = h_txt.lower()
+        assert "http://" not in low and "https://" not in low, "External URL found in zero-CDN HTML report!"
+        assert "<script" not in low, "Unescaped <script found in HTML report!"
+        if md_p is not None:
+            m_raw = md_p.read_bytes()
+            assert b"\r" not in m_raw, f"CR byte found in Markdown report {md_p}"
+            m_txt = m_raw.decode("utf-8")
+            assert "# NX789J SM8750 MPSS Diagnostic Report" in m_txt
+        return h_txt
 
-    for tag, prof, want_rc, want_verdict in (
-        ("M2_LIVE_E2E_DARK_PASS", "dark-soak", 0, "PASS"),
-        ("M2_LIVE_E2E_SSIM_PASS", "single-sim-skip", 0, "PASS"),
-        ("M2_LIVE_E2E_LEAK_FAIL", "healthy-resident", 1, "FAIL"),
-    ):
-        assert tag in e2e_lines, f"missing C->Python E2E vector {tag}"
-        p_e2e = subprocess.run(
-            [sys.executable, str(VERIFY_LIVE_PY), "--stdin", "--efs-rc", "0", "--expect-profile", prof],
-            input=f"hw.nx789j_mpss_m2: {e2e_lines[tag]}\n",
+    with tempfile.TemporaryDirectory(prefix="mpss_w10_rep_") as rep_td:
+        rep_dir = Path(rep_td)
+
+        all_html = rep_dir / "all.html"
+        all_md = rep_dir / "all.md"
+        v_all = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "all",
+             "--report-html", str(all_html), "--report-md", str(all_md)],
             capture_output=True, text=True, check=False,
         )
-        assert p_e2e.returncode == want_rc, f"E2E {tag} rc={p_e2e.returncode} != {want_rc}:\n{p_e2e.stdout}"
-        e2e_doc = json.loads(p_e2e.stdout)
-        assert e2e_doc["schema"] == "nx789j.mpss.verify.v1" and e2e_doc["verdict"] == want_verdict
-        if want_verdict == "FAIL":
-            failed_names = {c["name"] for c in e2e_doc["checks"] if not c["ok"]}
-            assert "chk_proxy_votes_released" in failed_names and "chk_zero_leaked_buffers" in failed_names
+        assert v_all.returncode == 0, f"verify_mpss_live.py --offline-fixture all failed:\n{v_all.stdout}\n{v_all.stderr}"
+        v_doc = json.loads(v_all.stdout)
+        assert v_doc["schema"] == "nx789j.mpss.verify.v1" and v_doc["verdict"] == "PASS" and v_doc["readonly"] is True
+        assert v_doc["checks_failed"] == 0 and v_doc["checks_passed"] >= 250
+        assert all(v == "CAUGHT" for v in v_doc["negative_guards"].values())
+        h_all = assert_clean_offline_report(all_html, all_md, "MPSS Soak Timeline:")
+        assert "COM6 Serial Replay Timeline:" in h_all
 
-    assert len(series_good) == 4 and len(series_bad) == 2
-    good_delim = "\n--- SAMPLE ---\n".join(
-        f"hw.nx789j_mpss_m2: {line}\nhw.nx789j_mpss_verify_efs: 0" for line in series_good
-    )
-    p_sg = subprocess.run(
-        [sys.executable, str(VERIFY_LIVE_PY), "--series-stdin", "--series-profile", "dark-wake-cycle"],
-        input=good_delim + "\n",
-        capture_output=True, text=True, check=False,
-    )
-    assert p_sg.returncode == 0, f"C->Py good series E2E failed:\n{p_sg.stdout}\n{p_sg.stderr}"
-    sg_doc = json.loads(p_sg.stdout)
-    assert sg_doc["schema"] == "nx789j.mpss.series.v1" and sg_doc["verdict"] == "PASS" and sg_doc["sample_count"] == 4
+        v_ser = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "series-all"],
+            capture_output=True, text=True, check=False,
+        )
+        assert v_ser.returncode == 0, f"verify_mpss_live.py --offline-fixture series-all failed:\n{v_ser.stdout}\n{v_ser.stderr}"
+        vs_doc = json.loads(v_ser.stdout)
+        assert vs_doc["schema"] == "nx789j.mpss.series.v1" and vs_doc["verdict"] == "PASS" and vs_doc["readonly"] is True
+        assert vs_doc["checks_failed"] == 0 and all(v == "CAUGHT" for v in vs_doc["negative_guards"].values())
 
-    bad_ndjson = "\n".join(
-        json.dumps({"m2": f"hw.nx789j_mpss_m2: {line}", "efs_rc": 0, "ts_ms": i * 1000})
-        for i, line in enumerate(series_bad)
-    ) + "\n"
-    p_sb = subprocess.run(
-        [sys.executable, str(VERIFY_LIVE_PY), "--series-stdin", "--series-profile", "dark-wake-cycle"],
-        input=bad_ndjson,
-        capture_output=True, text=True, check=False,
-    )
-    assert p_sb.returncode == 1, f"C->Py bad series E2E should fail:\n{p_sb.stdout}"
-    sb_doc = json.loads(p_sb.stdout)
-    assert sb_doc["schema"] == "nx789j.mpss.series.v1" and sb_doc["verdict"] == "FAIL"
-    bad_chk_names = {c["name"] for c in sb_doc["checks"] if not c["ok"]}
-    assert "sustained_proxy_released" in bad_chk_names and "zero_leaked_buffer_growth" in bad_chk_names
+        v_com6 = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "serial-all"],
+            capture_output=True, text=True, check=False,
+        )
+        assert v_com6.returncode == 0, f"verify_mpss_live.py --offline-fixture serial-all failed:\n{v_com6.stdout}\n{v_com6.stderr}"
+        vc_doc = json.loads(v_com6.stdout)
+        assert vc_doc["schema"] == "nx789j.mpss.serial.v1" and vc_doc["verdict"] == "PASS" and vc_doc["readonly"] is True
+        assert vc_doc["checks_failed"] == 0 and len(vc_doc["negative_guards"]) >= 7
+        assert all(v == "CAUGHT" for v in vc_doc["negative_guards"].values())
+
+        # COM6 --serial-log file + --serial-stdin negative + XSS escape round-trips
+        ssr_serial_log = rep_dir / "com6_ssr.log"
+        ssr_serial_log.write_text(
+            "mpss-m1:   EFS gate load rc=0 ready=1 (fs1=8388608 fs2=8388608 fsg=8388608 fsc=4096; ZERO LUN5 writes)\n"
+            "mpss-m1:   per-client RPMh proxy voted (MODEM slot): held=0x1f (cx=1 mss=1 MC0=1(333) SH0=1(333) CE0=1(333) ACV=1)\n"
+            "mpss-l2:   modem_dtb (PAS 0x26): PAS_AUTH_AND_RESET rc=0 ans=0x0\n"
+            "mpss-l2:   modem (PAS 0x4): PAS_AUTH_AND_RESET rc=0 ans=0x0\n"
+            "mpss-m1:   boot #0 MPSS READY in 405 ms (hakios_mpss_state=1)\n"
+            "mpss-m1:   per-client RPMh proxy drop (handover, prev=0x1f dropped=0x1f rem=0x0; shared Wi-Fi/ADSP/GPU rails preserved)\n"
+            "mpss-ims:  done (quiesced: ims_en 1->0 volte 1->1 reg 2->0 retries=0)\n"
+            "mpss-ims[sub1]: done (quiesced: ims_en 1->0 volte 1->1 skipped=0 retries=0)\n"
+            "mpss-m1:   EFS LUN5 verify (post-online): CLEAN (rc=0)\n"
+            "mpss-m1:   MPSS FATAL during resident run (+360000 ms): \"ssr_test_fault\"\n"
+            "mpss-l2:   modem (PAS 0x4): PAS_SHUTDOWN final rc=0 ans=0x0 (first=-3145800, retries=1, 100 ms)\n"
+            "mpss-m1:   per-client RPMh proxy drop (post-pas-shutdown, prev=0x10 dropped=0x10 rem=0x0; shared Wi-Fi/ADSP/GPU rails preserved)\n"
+            "mpss-m1:   SSR crash #1 handled (ready_ms=405 up_s=360 ssctl=0 shut=0/0 win=1/3 tot=1 hr=1 backoff=500ms -> restarting)\n"
+            "mpss-m1:   per-client RPMh proxy voted (MODEM slot): held=0x1f (cx=1 mss=1 MC0=1(333) SH0=1(333) CE0=1(333) ACV=1)\n"
+            "mpss-m1:   boot #1 pre-boot GLINK desc zeroed (off=0x14200)\n"
+            "mpss-m1:   boot #1 MPSS READY in 388 ms (hakios_mpss_state=1)\n"
+            "mpss-m1:   per-client RPMh proxy drop (handover, prev=0x1f dropped=0x1f rem=0x0; shared Wi-Fi/ADSP/GPU rails preserved)\n"
+            "mpss-ims:  done (quiesced: ims_en 1->0 volte 1->1 reg 2->0 retries=0)\n"
+            "mpss-ims[sub1]: done (quiesced: ims_en 1->0 volte 1->1 skipped=0 retries=0)\n"
+            "mpss-m1:   EFS LUN5 verify (sysctl): CLEAN (rc=0)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        com6_html = rep_dir / "com6.html"
+        com6_md = rep_dir / "com6.md"
+        p_c6 = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--serial-log", str(ssr_serial_log),
+             "--serial-profile", "ssr-recovered", "--report-html", str(com6_html), "--report-md", str(com6_md)],
+            capture_output=True, text=True, check=False,
+        )
+        assert p_c6.returncode == 0, f"--serial-log ssr-recovered failed:\n{p_c6.stdout}\n{p_c6.stderr}"
+        c6_doc = json.loads(p_c6.stdout)
+        assert c6_doc["schema"] == "nx789j.mpss.serial.v1" and c6_doc["verdict"] == "PASS"
+        assert c6_doc["summary"]["ready_boots"] == 2 and c6_doc["summary"]["ssr_events"] == 1
+        assert_clean_offline_report(com6_html, com6_md, "COM6 Serial Replay Timeline:")
+
+        xss_html = rep_dir / "xss_serial.html"
+        xss_md = rep_dir / "xss_serial.md"
+        bad_serial_xss = (
+            'mpss-m1: ABORT: injected <script>alert("xss")</script> fault\n'
+            'mpss-m1:   EFS LUN5 verify (sysctl): MISMATCH (rc=-5)\n'
+        )
+        p_xss = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--serial-stdin",
+             "--report-html", str(xss_html), "--report-md", str(xss_md)],
+            input=bad_serial_xss, capture_output=True, text=True, check=False,
+        )
+        assert p_xss.returncode == 1, f"bad serial XSS test should return 1, got {p_xss.returncode}"
+        xss_doc = json.loads(p_xss.stdout)
+        assert xss_doc["schema"] == "nx789j.mpss.serial.v1" and xss_doc["verdict"] == "FAIL"
+        h_xss = assert_clean_offline_report(xss_html, xss_md, "COM6 Serial Replay Timeline:")
+        assert "&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;" in h_xss
+
+        # Exception-path XSS escaping guard (missing file path carrying script payload -> rc=2 + safe escaped HTML)
+        exc_html = rep_dir / "exc_xss.html"
+        p_exc = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--serial-log", str(rep_dir / "no_such_<script>x()</script>.log"),
+             "--report-html", str(exc_html)],
+            capture_output=True, text=True, check=False,
+        )
+        assert p_exc.returncode == 2
+        exc_doc = json.loads(p_exc.stdout)
+        assert exc_doc["schema"] == "nx789j.mpss.serial.v1" and exc_doc["verdict"] == "FAIL" and "error" in exc_doc
+        h_exc = assert_clean_offline_report(exc_html, None, "Single-Snapshot MPSS Health Gauges")
+        assert "&lt;script&gt;x()&lt;/script&gt;" in h_exc
+
+        for tag, prof, want_rc, want_verdict in (
+            ("M2_LIVE_E2E_DARK_PASS", "dark-soak", 0, "PASS"),
+            ("M2_LIVE_E2E_SSIM_PASS", "single-sim-skip", 0, "PASS"),
+            ("M2_LIVE_E2E_LEAK_FAIL", "healthy-resident", 1, "FAIL"),
+        ):
+            assert tag in e2e_lines, f"missing C->Python E2E vector {tag}"
+            snap_html = rep_dir / f"{tag}.html"
+            snap_md = rep_dir / f"{tag}.md"
+            p_e2e = subprocess.run(
+                [sys.executable, str(VERIFY_LIVE_PY), "--stdin", "--efs-rc", "0", "--expect-profile", prof,
+                 "--report-html", str(snap_html), "--report-md", str(snap_md)],
+                input=f"hw.nx789j_mpss_m2: {e2e_lines[tag]}\n",
+                capture_output=True, text=True, check=False,
+            )
+            assert p_e2e.returncode == want_rc, f"E2E {tag} rc={p_e2e.returncode} != {want_rc}:\n{p_e2e.stdout}"
+            e2e_doc = json.loads(p_e2e.stdout)
+            assert e2e_doc["schema"] == "nx789j.mpss.verify.v1" and e2e_doc["verdict"] == want_verdict
+            assert_clean_offline_report(snap_html, snap_md, "Single-Snapshot MPSS Health Gauges")
+            if want_verdict == "FAIL":
+                failed_names = {c["name"] for c in e2e_doc["checks"] if not c["ok"]}
+                assert "chk_proxy_votes_released" in failed_names and "chk_zero_leaked_buffers" in failed_names
+
+        assert len(series_good) == 4 and len(series_bad) == 2
+        good_delim = "\n--- SAMPLE ---\n".join(
+            f"hw.nx789j_mpss_m2: {line}\nhw.nx789j_mpss_verify_efs: 0" for line in series_good
+        )
+        ser_html = rep_dir / "series_good.html"
+        ser_md = rep_dir / "series_good.md"
+        p_sg = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--series-stdin", "--series-profile", "dark-wake-cycle",
+             "--report-html", str(ser_html), "--report-md", str(ser_md)],
+            input=good_delim + "\n",
+            capture_output=True, text=True, check=False,
+        )
+        assert p_sg.returncode == 0, f"C->Py good series E2E failed:\n{p_sg.stdout}\n{p_sg.stderr}"
+        sg_doc = json.loads(p_sg.stdout)
+        assert sg_doc["schema"] == "nx789j.mpss.series.v1" and sg_doc["verdict"] == "PASS" and sg_doc["sample_count"] == 4
+        assert_clean_offline_report(ser_html, ser_md, "MPSS Soak Timeline:")
+
+        bad_ndjson = "\n".join(
+            json.dumps({"m2": f"hw.nx789j_mpss_m2: {line}", "efs_rc": 0, "ts_ms": i * 1000})
+            for i, line in enumerate(series_bad)
+        ) + "\n"
+        p_sb = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--series-stdin", "--series-profile", "dark-wake-cycle"],
+            input=bad_ndjson,
+            capture_output=True, text=True, check=False,
+        )
+        assert p_sb.returncode == 1, f"C->Py bad series E2E should fail:\n{p_sb.stdout}"
+        sb_doc = json.loads(p_sb.stdout)
+        assert sb_doc["schema"] == "nx789j.mpss.series.v1" and sb_doc["verdict"] == "FAIL"
+        bad_chk_names = {c["name"] for c in sb_doc["checks"] if not c["ok"]}
+        assert "sustained_proxy_released" in bad_chk_names and "zero_leaked_buffer_growth" in bad_chk_names
 
     print(
-        f"  [PASS] Wave 8/9 verify_mpss_live.py offline suite ({v_doc['checks_passed']}/{v_doc['checks_passed']} checks, "
-        f"{len(v_doc['negative_guards'])} negative guards CAUGHT) + 5/5 C->Python single+series E2E parity"
+        f"  [PASS] Wave 8-10 verify_mpss_live.py offline suite ({v_doc['checks_passed']}/{v_doc['checks_passed']} checks, "
+        f"{len(v_doc['negative_guards'])} negative guards CAUGHT) + COM6 serial replay + HTML/SVG/MD XSS-safe reports + 5/5 C->Py E2E"
     )
 
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-write automated acceptance verifier for NX789J SM8750 MPSS (Wave 6-8).
+"""Zero-write automated acceptance verifier for NX789J SM8750 MPSS (Wave 6-10).
 
 Strictly READ-ONLY: NEVER writes any sysctl, NEVER touches hw.nx789j_mpss_stop or
 hw.nx789j_ipa_smoke, and NEVER writes LUN 5 (sdf) or any UFS/PMIC register.
@@ -10,20 +10,27 @@ Parses:
   - hw.nx789j_mpss_m2 (UIM/NAS zero-PII diagnostics + Wave 7 machine-parseable chk(...)
     self-check snapshot covering proxy-drop, sub1 quiesce, SSR, dark-idle & leak counts)
   - hw.nx789j_mpss_verify_efs (0 = CLEAN LUN 5 SHA-256 unchanged)
+  - COM6 boot/resident/SSR/IMS serial replay logs (--serial-log / --serial-stdin)
 
-Emits a strict RFC 8259 JSON verdict (`schema="nx789j.mpss.verify.v1"`).
+Emits a strict RFC 8259 JSON verdict (`nx789j.mpss.verify.v1` / `nx789j.mpss.series.v1` /
+`nx789j.mpss.serial.v1`) and optional zero-CDN single-file offline HTML (inline SVG
+timeline, strict html.escape XSS protection, pure LF) & GFM Markdown reports
+(`--report-html` / `--report-md`).
 
 Modes:
-  --offline-fixture <all|series-all|healthy-resident|dark-soak|ssr-recovered|dsds-active|single-sim-skip|handover-fallback>
+  --offline-fixture <all|series-all|serial-all|healthy-resident|dark-soak|ssr-recovered|dsds-active|single-sim-skip|handover-fallback>
   --stdin [--expect-profile PROFILE] [--m1-file PATH] [--m2-file PATH] [--efs-rc INT]
   --m2-file PATH [--m1-file PATH] [--efs-rc INT] [--expect-profile PROFILE]
   --series-file PATH [--series-profile PROFILE] [--max-ssr-delta N]
   --series-stdin [--series-profile PROFILE] [--max-ssr-delta N]
+  --serial-log PATH [--serial-profile PROFILE] [--max-ssr-events N]
+  --serial-stdin [--serial-profile PROFILE] [--max-ssr-events N]
   --com7 COM7 [--com7-series N --interval-ms MS] [--hot-py PATH] [--expect-profile PROFILE] [--timeout SEC]
 """
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import re
 import subprocess
@@ -34,6 +41,7 @@ from typing import Any
 
 VERIFY_SCHEMA = "nx789j.mpss.verify.v1"
 SERIES_SCHEMA = "nx789j.mpss.series.v1"
+SERIAL_SCHEMA = "nx789j.mpss.serial.v1"
 SSR_TOTAL_CAP = 16
 
 VALID_PROFILES = (
@@ -51,6 +59,14 @@ VALID_SERIES_PROFILES = (
     "dark-wake-cycle",
     "long-soak-dark",
     "ssr-recovery-transition",
+)
+
+VALID_SERIAL_PROFILES = (
+    "any",
+    "clean-boot",
+    "ssr-recovered",
+    "dsds-active",
+    "single-sim-skip",
 )
 
 # Strictly whitelisted read-only sysctl names for --com7 mode (never pass a value argument!).
@@ -142,6 +158,94 @@ RE_PII_PATTERNS = (
     ("usim_aid_hex", re.compile(r"a0000000(?:87|09|03|04|01|00)", re.IGNORECASE)),
     ("subscriber_label", re.compile(r"\b(?:imsi|iccid|imei|msisdn|aid)\s*[:=]", re.IGNORECASE)),
     ("long_digit_id", re.compile(r"(?<![0-9a-zA-Z_-])\d{15,20}(?![0-9a-zA-Z_-])")),
+)
+
+# COM6 serial replay patterns matching exact hakios_nx789j_modem.c say(...) templates verbatim
+RE_SER_ABORT = re.compile(r"mpss-m1:\s+ABORT:\s*(?P<msg>.+)$")
+RE_SER_EFS_GATE = re.compile(
+    r"mpss-m1:\s+EFS gate load rc=(?P<rc>-?\d+)\s+ready=(?P<ready>\d+)"
+)
+RE_SER_EFS_VERIFY = re.compile(
+    r"mpss-m1:\s+EFS LUN5 verify \((?P<tag>[^)]+)\):\s*(?P<status>[^(\r\n]+?)\s*\(rc=(?P<rc>-?\d+)\)"
+)
+RE_SER_PAS_AUTH = re.compile(
+    r"mpss-l2:\s+(?P<name>modem_dtb|modem|ipa_fws)\s+\(PAS 0x(?P<pas>[0-9a-fA-F]+)\):\s+"
+    r"PAS_AUTH_AND_RESET rc=(?P<rc>-?\d+)\s+ans=0x(?P<ans>[0-9a-fA-F]+)"
+)
+RE_SER_PAS_LOAD_FAIL = re.compile(
+    r"mpss-m1:\s+boot #(?P<boot>\d+)\s+PAS load/auth failed\s+\(dtb=(?P<dtb_ok>\d+)/(?P<dtb_rc>-?\d+)\s+"
+    r"modem=(?P<mod_ok>\d+)/(?P<mod_rc>-?\d+)\)"
+)
+RE_SER_DSM_FAIL = re.compile(
+    r"mpss-m1:\s+boot #(?P<boot>\d+)\s+DSM1/DSM2 assign->mss failed"
+)
+RE_SER_PAS_SHUT_HELD = re.compile(
+    r"mpss-l2:\s+(?P<name>\S+)\s+\(PAS 0x(?P<pas>[0-9a-fA-F]+)\):.*active_bit HELD"
+)
+RE_SER_PAS_SHUT = re.compile(
+    r"mpss-l2:\s+(?P<name>\S+)\s+\(PAS 0x(?P<pas>[0-9a-fA-F]+)\):\s+PAS_SHUTDOWN(?:\s+final)?\s+"
+    r"rc=(?P<rc>-?\d+)\s+ans=0x(?P<ans>[0-9a-fA-F]+)"
+)
+RE_SER_BOOT_READY = re.compile(
+    r"mpss-m1:\s+boot #(?P<boot>\d+)\s+MPSS READY in (?P<ready_ms>-?\d+)\s+ms\s+\(hakios_mpss_state=1\)"
+)
+RE_SER_BOOT_TIMEOUT = re.compile(
+    r"mpss-m1:\s+boot #(?P<boot>\d+)\s+MPSS READY timeout\s+\(crash=\"(?P<crash>[^\"]*)\"\)"
+)
+RE_SER_GLINK_ZERO = re.compile(
+    r"mpss-m1:\s+boot #(?P<boot>\d+)\s+pre-boot GLINK desc zeroed\s+\(off=0x(?P<off>[0-9a-fA-F]+)\)"
+)
+RE_SER_QRTR_ANNOUNCED = re.compile(
+    r"mpss-m1:\s+QRTR NEW_SERVER -> node (?P<node>\d+):\s+core=(?P<core>\d+)/4\b.*tftp4096=(?P<tftp>\d+)/16"
+)
+RE_SER_BRIDGE_READY = re.compile(
+    r"mpss-m1:\s+M3 baseband bridge -> modem_ready=1\s+\(\+(?P<ms>\d+)\s+ms,"
+)
+RE_SER_PROXY_VOTE = re.compile(
+    r"mpss-m1:\s+per-client RPMh proxy voted \(MODEM slot\):\s+held=0x(?P<held>[0-9a-fA-F]+)"
+)
+RE_SER_PROXY_DROP = re.compile(
+    r"mpss-m1:\s+per-client RPMh proxy drop \((?P<reason>[^,]+),\s+"
+    r"prev=0x(?P<prev>[0-9a-fA-F]+)\s+dropped=0x(?P<dropped>[0-9a-fA-F]+)\s+"
+    r"rem=0x(?P<rem>[0-9a-fA-F]+)(?P<tail>[^)]*)\)"
+)
+RE_SER_IMS_SUB0_DONE = re.compile(
+    r"mpss-ims:\s+done \((?P<reason>[^:]+):\s+ims_en (?P<en_b>-?\d+)->(?P<en_a>-?\d+)\s+"
+    r"volte (?P<v_b>-?\d+)->(?P<v_a>-?\d+)\s+reg (?P<r_b>-?\d+)->(?P<r_a>-?\d+)\s+retries=(?P<ret>\d+)\)"
+)
+RE_SER_IMS_SUB1_DONE = re.compile(
+    r"mpss-ims\[sub(?P<sub>\d+)\]:\s+done \((?P<reason>[^:]+):\s+ims_en (?P<en_b>-?\d+)->(?P<en_a>-?\d+)\s+"
+    r"volte (?P<v_b>-?\d+)->(?P<v_a>-?\d+)\s+skipped=(?P<sk>\d+)\s+retries=(?P<ret>\d+)\)"
+)
+RE_SER_IMS_GIVE_UP = re.compile(
+    r"mpss-ims(?P<subtag>\[sub\d+\])?:\s+give_up at step=(?P<step>\S+)\s+after (?P<ret>\d+) retries"
+)
+RE_SER_FATAL = re.compile(
+    r"mpss-m1:\s+MPSS FATAL during (?P<phase>boot #\d+|resident run \(\+\d+\s+ms\)):\s+\"(?P<reason>[^\"]*)\""
+)
+RE_SER_SSREQ_RESTART = re.compile(
+    r"mpss-m1:\s+honoring SSREQ PERIPHERAL_RESTART -> graceful SSCTL \+ SSR teardown"
+)
+RE_SER_GLINK_BROKEN = re.compile(
+    r"mpss-m1:\s+GLINK broken -> triggering SSR teardown\s+\(crash=\"(?P<crash>[^\"]*)\"\)"
+)
+RE_SER_SSR_HANDLED = re.compile(
+    r"mpss-m1:\s+SSR (?P<kind>crash|ssreq) #(?P<num>\d+) handled\s+"
+    r"\(ready_ms=(?P<ready_ms>-?\d+)\s+up_s=(?P<up_s>\d+)\s+ssctl=(?P<ssctl>\d+)\s+"
+    r"shut=(?P<shut_core>-?\d+)/(?P<shut_dtb>-?\d+)\s+win=(?P<win>\d+)/(?P<win_max>\d+)\s+"
+    r"tot=(?P<tot>\d+)\s+hr=(?P<hr>\d+)\s+backoff=(?P<backoff>\d+)ms -> (?P<outcome>[^)]+)\)"
+)
+RE_SER_TFTP_FLUSH = re.compile(
+    r"mpss-m1:\s+tftp guard flushed stuck pending sessions\s+\(stalled=(?P<stalled>\d+)\)"
+)
+RE_SER_RMTFS_ERR = re.compile(
+    r"mpss-m1:\s+rmtfs (?:OPEN rejected|ALLOC_BUFF refused|iovec OOB|EFS write OOB).*$"
+)
+RE_SER_HEARTBEAT = re.compile(
+    r"mpss-m1:\s+heartbeat \+(?P<up_s>\d+)s:\s+op_mode=(?P<op>-?\d+)\((?P<op_name>[^)]+)\)"
+)
+RE_SER_END_MODE = re.compile(
+    r"mpss-m1:\s+=== END M1 RESIDENT MPSS MODE \(state=(?P<state>[^,]+),\s+efs_verify_rc=(?P<efs_rc>-?\d+),"
 )
 
 
@@ -422,6 +526,14 @@ def _finalize_verdict(
             "efs_verify_rc": efs_rc if efs_rc is not None else (m1["efs"]["verify_rc"] if m1 else None),
             "chk": m2["chk"] if m2 else None,
             "state": m1["state"] if m1 else None,
+            "up_s": m1["up_s"] if m1 else None,
+            "crash": m1["crash"] if m1 else None,
+            "proxy": m1["proxy"] if m1 else None,
+            "sub1": m1["sub1"] if m1 else None,
+            "ssr": m1["ssr"] if m1 else None,
+            "nas_rat": m2["nas"]["rat"] if m2 else None,
+            "nas_reg": m2["nas"]["reg_name"] if m2 else None,
+            "uim_cards": m2["uim"]["cards"] if m2 else None,
         },
     }
 
@@ -820,12 +932,6 @@ def verify_mpss_series(
         efs_rc = item.get("efs_rc")
         ts_list.append(item.get("ts_ms"))
         fv = verify_mpss_snapshot(m1_txt, m2_txt, efs_rc, expect_profile="any")
-        frame_verdicts.append({
-            "index": i,
-            "verdict": fv["verdict"],
-            "checks_passed": fv["checks_passed"],
-            "checks_failed": fv["checks_failed"],
-        })
         m1_d = None
         m2_d = None
         if m1_txt is not None:
@@ -842,6 +948,37 @@ def verify_mpss_series(
         parsed_m2.append(m2_d)
         eff_efs = efs_rc if efs_rc is not None else (m1_d["efs"]["verify_rc"] if m1_d else None)
         efs_rcs.append(eff_efs)
+
+        chk_d = m2_d["chk"] if m2_d is not None else None
+        frame_metrics: dict[str, Any] = {
+            "index": i,
+            "ts_ms": item.get("ts_ms"),
+            "state": m1_d["state"] if m1_d else None,
+            "up_s": m1_d["up_s"] if m1_d else None,
+            "efs_rc": eff_efs,
+            "dark_backoff": chk_d["dark_backoff"] if chk_d else None,
+            "ipa_dark_idle": chk_d["ipa_dark_idle"] if chk_d else None,
+            "proxy_held": chk_d["proxy_held"] if chk_d else (m1_d["proxy"]["held_mask"] if m1_d else None),
+            "ce0_brackets": chk_d["ce0_brackets"] if chk_d else (m1_d["proxy"]["ce0_brackets"] if m1_d else None),
+            "sub1_phase": chk_d["sub1_phase"] if chk_d else (m1_d["sub1"]["phase_short"] if m1_d else None),
+            "sub1_en_after": chk_d["sub1_en_after"] if chk_d else (m1_d["sub1"]["en_after"] if m1_d else None),
+            "sub1_skipped": chk_d["sub1_skipped"] if chk_d else (m1_d["sub1"]["skipped"] if m1_d else None),
+            "ssr_crashes": chk_d["ssr_crashes"] if chk_d else (m1_d["ssr"]["crashes"] if m1_d else None),
+            "ssr_total_restarts": chk_d["ssr_total_restarts"] if chk_d else (m1_d["ssr"]["total_restarts"] if m1_d else None),
+            "ssr_healthy_resets": chk_d["ssr_healthy_resets"] if chk_d else (m1_d["ssr"]["healthy_resets"] if m1_d else None),
+            "leak": chk_d["leak"] if chk_d else None,
+            "gl_reaps_reconn": chk_d["gl_reaps_reconn"] if chk_d else None,
+            "rmtfs_reaps": chk_d["rmtfs_reaps"] if chk_d else None,
+            "tftp_stall_resets": chk_d["tftp_stall_resets"] if chk_d else None,
+            "chk_ok": chk_d["ok"] if chk_d else None,
+        }
+        frame_verdicts.append({
+            "index": i,
+            "verdict": fv["verdict"],
+            "checks_passed": fv["checks_passed"],
+            "checks_failed": fv["checks_failed"],
+            "metrics": frame_metrics,
+        })
 
     bad_frames = [f["index"] for f in frame_verdicts if f["verdict"] != "PASS"]
     add("all_frames_valid", len(bad_frames) == 0,
@@ -1228,9 +1365,1216 @@ def run_offline_series_suite() -> dict[str, Any]:
     }
 
 
+def parse_mpss_serial_log(text: str) -> dict[str, Any]:
+    """Parse read-only COM6 MPSS boot/resident/SSR/IMS kernel log into structured milestones."""
+    aborts: list[str] = []
+    efs_gates: list[dict[str, int]] = []
+    efs_verifies: list[dict[str, Any]] = []
+    pas_auths: list[dict[str, Any]] = []
+    pas_load_fails: list[dict[str, Any]] = []
+    dsm_fails: list[int] = []
+    pas_shuts: list[dict[str, Any]] = []
+    pas_shut_held: list[str] = []
+    boots_ready: list[dict[str, int]] = []
+    boot_timeouts: list[dict[str, Any]] = []
+    glink_zeroed: list[dict[str, Any]] = []
+    qrtr_announced: list[dict[str, int]] = []
+    bridge_ready_ms: list[int] = []
+    proxy_votes: list[dict[str, int]] = []
+    proxy_drops: list[dict[str, Any]] = []
+    sub0_done: list[dict[str, Any]] = []
+    sub1_done: list[dict[str, Any]] = []
+    ims_give_ups: list[dict[str, Any]] = []
+    fatals: list[dict[str, str]] = []
+    ssreq_restarts: int = 0
+    glink_broken: list[str] = []
+    ssr_handled: list[dict[str, Any]] = []
+    tftp_flushes: list[int] = []
+    rmtfs_errors: list[str] = []
+    heartbeats: list[dict[str, Any]] = []
+    end_modes: list[dict[str, Any]] = []
+    timeline: list[dict[str, Any]] = []
+
+    current_boot = -1
+    proxy_held_cur: int | None = None
+    mpss_lines = 0
+
+    for lineno, raw in enumerate(text.splitlines(), start=1):
+        line = raw.strip()
+        if not line:
+            continue
+        if "mpss-" in line:
+            mpss_lines += 1
+
+        m = RE_SER_ABORT.search(line)
+        if m:
+            msg = m.group("msg").strip()
+            aborts.append(msg)
+            timeline.append({"seq": len(timeline), "line": lineno, "lane": "ssr", "kind": "abort", "ok": False, "label": "ABORT", "detail": msg})
+            continue
+
+        m = RE_SER_EFS_GATE.search(line)
+        if m:
+            rec = {"rc": int(m.group("rc")), "ready": int(m.group("ready")), "line": lineno}
+            efs_gates.append(rec)
+            ok = rec["rc"] == 0 and rec["ready"] == 1
+            timeline.append({"seq": len(timeline), "line": lineno, "lane": "efs", "kind": "efs_gate", "ok": ok, "label": "EFS-GATE", "detail": f"rc={rec['rc']} rdy={rec['ready']}"})
+            continue
+
+        m = RE_SER_EFS_VERIFY.search(line)
+        if m:
+            rec = {"tag": m.group("tag"), "status": m.group("status").strip(), "rc": int(m.group("rc")), "line": lineno}
+            efs_verifies.append(rec)
+            ok = rec["rc"] == 0
+            timeline.append({"seq": len(timeline), "line": lineno, "lane": "efs", "kind": "efs_verify", "ok": ok, "label": f"EFS({rec['tag']})", "detail": f"{rec['status']} rc={rec['rc']}"})
+            continue
+
+        m = RE_SER_PAS_AUTH.search(line)
+        if m:
+            rec = {"name": m.group("name"), "pas": int(m.group("pas"), 16), "rc": int(m.group("rc")), "ans": int(m.group("ans"), 16), "line": lineno}
+            pas_auths.append(rec)
+            ok = rec["rc"] == 0 and rec["ans"] == 0
+            if not ok:
+                timeline.append({"seq": len(timeline), "line": lineno, "lane": "boot", "kind": "pas_auth_fail", "ok": False, "label": f"PAS-ERR({rec['name']})", "detail": f"rc={rec['rc']} ans=0x{rec['ans']:x}"})
+            continue
+
+        m = RE_SER_PAS_LOAD_FAIL.search(line)
+        if m:
+            rec = {"boot": int(m.group("boot")), "dtb_ok": int(m.group("dtb_ok")), "dtb_rc": int(m.group("dtb_rc")), "mod_ok": int(m.group("mod_ok")), "mod_rc": int(m.group("mod_rc")), "line": lineno}
+            pas_load_fails.append(rec)
+            timeline.append({"seq": len(timeline), "line": lineno, "lane": "boot", "kind": "pas_load_fail", "ok": False, "label": f"PAS-FAIL#{rec['boot']}", "detail": f"dtb={rec['dtb_ok']}/{rec['dtb_rc']} mod={rec['mod_ok']}/{rec['mod_rc']}"})
+            continue
+
+        m = RE_SER_DSM_FAIL.search(line)
+        if m:
+            b = int(m.group("boot"))
+            dsm_fails.append(b)
+            timeline.append({"seq": len(timeline), "line": lineno, "lane": "boot", "kind": "dsm_fail", "ok": False, "label": f"DSM-FAIL#{b}", "detail": f"boot #{b} DSM assign failed"})
+            continue
+
+        m = RE_SER_PAS_SHUT_HELD.search(line)
+        if m:
+            pas_shut_held.append(f"{m.group('name')}(0x{m.group('pas')})")
+            timeline.append({"seq": len(timeline), "line": lineno, "lane": "ssr", "kind": "pas_shut_held", "ok": False, "label": "PAS-HELD", "detail": line})
+            continue
+
+        m = RE_SER_PAS_SHUT.search(line)
+        if m:
+            rec = {"name": m.group("name"), "pas": int(m.group("pas"), 16), "rc": int(m.group("rc")), "ans": int(m.group("ans"), 16), "line": lineno}
+            pas_shuts.append(rec)
+            continue
+
+        m = RE_SER_BOOT_READY.search(line)
+        if m:
+            b = int(m.group("boot"))
+            rms = int(m.group("ready_ms"))
+            current_boot = b
+            boots_ready.append({"boot": b, "ready_ms": rms, "line": lineno})
+            timeline.append({"seq": len(timeline), "line": lineno, "lane": "boot", "kind": "boot_ready", "ok": rms >= 0, "label": f"READY#{b}", "detail": f"boot #{b} MPSS READY in {rms} ms"})
+            continue
+
+        m = RE_SER_BOOT_TIMEOUT.search(line)
+        if m:
+            rec = {"boot": int(m.group("boot")), "crash": m.group("crash"), "line": lineno}
+            boot_timeouts.append(rec)
+            timeline.append({"seq": len(timeline), "line": lineno, "lane": "boot", "kind": "boot_timeout", "ok": False, "label": f"TMO#{rec['boot']}", "detail": f"crash={rec['crash']}"})
+            continue
+
+        m = RE_SER_GLINK_ZERO.search(line)
+        if m:
+            rec = {"boot": int(m.group("boot")), "off": int(m.group("off"), 16), "line": lineno}
+            glink_zeroed.append(rec)
+            timeline.append({"seq": len(timeline), "line": lineno, "lane": "boot", "kind": "glink_zero", "ok": True, "label": f"GL-ZERO#{rec['boot']}", "detail": f"off=0x{rec['off']:x}"})
+            continue
+
+        m = RE_SER_QRTR_ANNOUNCED.search(line)
+        if m:
+            qrtr_announced.append({"node": int(m.group("node")), "core": int(m.group("core")), "tftp": int(m.group("tftp")), "line": lineno})
+            continue
+
+        m = RE_SER_BRIDGE_READY.search(line)
+        if m:
+            bridge_ready_ms.append(int(m.group("ms")))
+            continue
+
+        m = RE_SER_PROXY_VOTE.search(line)
+        if m:
+            held = int(m.group("held"), 16)
+            proxy_held_cur = held
+            proxy_votes.append({"held": held, "line": lineno})
+            timeline.append({"seq": len(timeline), "line": lineno, "lane": "proxy", "kind": "proxy_vote", "ok": True, "label": f"VOTE 0x{held:x}", "detail": f"held=0x{held:x}"})
+            continue
+
+        m = RE_SER_PROXY_DROP.search(line)
+        if m:
+            reason = m.group("reason").strip()
+            rem = int(m.group("rem"), 16)
+            retry_pend = "retry-pending" in m.group("tail")
+            proxy_held_cur = rem
+            rec = {
+                "reason": reason,
+                "prev": int(m.group("prev"), 16),
+                "dropped": int(m.group("dropped"), 16),
+                "rem": rem,
+                "retry_pending": retry_pend,
+                "line": lineno,
+                "boot": current_boot,
+            }
+            proxy_drops.append(rec)
+            kind = "ce0_bracket" if reason == "post-pas-shutdown" else "proxy_drop"
+            lbl = "CE0-DROP" if reason == "post-pas-shutdown" else ("DROP=0" if rem == 0 else f"REM 0x{rem:x}")
+            timeline.append({"seq": len(timeline), "line": lineno, "lane": "proxy", "kind": kind, "ok": (not retry_pend) or rem == 0, "label": lbl, "detail": f"{reason} rem=0x{rem:x}"})
+            continue
+
+        m = RE_SER_IMS_SUB0_DONE.search(line)
+        if m:
+            rec = {
+                "reason": m.group("reason").strip(),
+                "en_before": int(m.group("en_b")),
+                "en_after": int(m.group("en_a")),
+                "volte_before": int(m.group("v_b")),
+                "volte_after": int(m.group("v_a")),
+                "reg_before": int(m.group("r_b")),
+                "reg_after": int(m.group("r_a")),
+                "retries": int(m.group("ret")),
+                "boot": current_boot,
+                "line": lineno,
+            }
+            sub0_done.append(rec)
+            ok = rec["en_after"] == 0 or rec["reason"] == "already_disabled"
+            timeline.append({"seq": len(timeline), "line": lineno, "lane": "ims", "kind": "sub0_ims_done", "ok": ok, "label": "SUB0-DONE", "detail": f"{rec['reason']} en={rec['en_before']}->{rec['en_after']}"})
+            continue
+
+        m = RE_SER_IMS_SUB1_DONE.search(line)
+        if m:
+            rec = {
+                "sub": int(m.group("sub")),
+                "reason": m.group("reason").strip(),
+                "en_before": int(m.group("en_b")),
+                "en_after": int(m.group("en_a")),
+                "volte_before": int(m.group("v_b")),
+                "volte_after": int(m.group("v_a")),
+                "skipped": int(m.group("sk")),
+                "retries": int(m.group("ret")),
+                "boot": current_boot,
+                "line": lineno,
+            }
+            sub1_done.append(rec)
+            ok = rec["en_after"] == 0 or rec["skipped"] == 1 or rec["reason"] in ("already_disabled", "sub_unavail")
+            lbl = "SUB1-SKIP" if rec["skipped"] == 1 else "SUB1-DONE"
+            timeline.append({"seq": len(timeline), "line": lineno, "lane": "ims", "kind": "sub1_ims_done", "ok": ok, "label": lbl, "detail": f"{rec['reason']} en={rec['en_before']}->{rec['en_after']} sk={rec['skipped']}"})
+            continue
+
+        m = RE_SER_IMS_GIVE_UP.search(line)
+        if m:
+            subtag = m.group("subtag") or "sub0"
+            rec = {"sub": subtag.strip("[]"), "step": m.group("step"), "retries": int(m.group("ret")), "boot": current_boot, "line": lineno}
+            ims_give_ups.append(rec)
+            timeline.append({"seq": len(timeline), "line": lineno, "lane": "ims", "kind": "ims_give_up", "ok": False, "label": f"{rec['sub'].upper()}-FAIL", "detail": f"give_up step={rec['step']} ret={rec['retries']}"})
+            continue
+
+        m = RE_SER_FATAL.search(line)
+        if m:
+            rec = {"phase": m.group("phase"), "reason": m.group("reason"), "line": lineno}
+            fatals.append(rec)
+            timeline.append({"seq": len(timeline), "line": lineno, "lane": "ssr", "kind": "fatal", "ok": False, "label": "FATAL", "detail": f"{rec['phase']}: {rec['reason']}"})
+            continue
+
+        if RE_SER_SSREQ_RESTART.search(line):
+            ssreq_restarts += 1
+            timeline.append({"seq": len(timeline), "line": lineno, "lane": "ssr", "kind": "ssreq_restart", "ok": True, "label": "SSREQ", "detail": "SSREQ PERIPHERAL_RESTART"})
+            continue
+
+        m = RE_SER_GLINK_BROKEN.search(line)
+        if m:
+            glink_broken.append(m.group("crash"))
+            timeline.append({"seq": len(timeline), "line": lineno, "lane": "ssr", "kind": "glink_broken", "ok": False, "label": "GL-BRK", "detail": m.group("crash")})
+            continue
+
+        m = RE_SER_SSR_HANDLED.search(line)
+        if m:
+            rec = {
+                "kind": m.group("kind"),
+                "num": int(m.group("num")),
+                "ready_ms": int(m.group("ready_ms")),
+                "up_s": int(m.group("up_s")),
+                "ssctl": int(m.group("ssctl")),
+                "shut_core": int(m.group("shut_core")),
+                "shut_dtb": int(m.group("shut_dtb")),
+                "win": int(m.group("win")),
+                "win_max": int(m.group("win_max")),
+                "tot": int(m.group("tot")),
+                "hr": int(m.group("hr")),
+                "backoff_ms": int(m.group("backoff")),
+                "outcome": m.group("outcome").strip(),
+                "line": lineno,
+            }
+            ssr_handled.append(rec)
+            ok = rec["outcome"] == "restarting" and rec["shut_core"] == 0 and rec["shut_dtb"] == 0 and rec["tot"] <= SSR_TOTAL_CAP
+            timeline.append({"seq": len(timeline), "line": lineno, "lane": "ssr", "kind": "ssr_handled", "ok": ok, "label": f"SSR#{rec['num']}", "detail": f"{rec['kind']} shut={rec['shut_core']}/{rec['shut_dtb']} tot={rec['tot']} -> {rec['outcome']}"})
+            continue
+
+        m = RE_SER_TFTP_FLUSH.search(line)
+        if m:
+            st = int(m.group("stalled"))
+            tftp_flushes.append(st)
+            timeline.append({"seq": len(timeline), "line": lineno, "lane": "efs", "kind": "tftp_flush", "ok": True, "label": f"TFTP-RST({st})", "detail": f"flushed stalled={st}"})
+            continue
+
+        if RE_SER_RMTFS_ERR.search(line):
+            rmtfs_errors.append(line)
+            timeline.append({"seq": len(timeline), "line": lineno, "lane": "efs", "kind": "rmtfs_err", "ok": False, "label": "RMTFS-ERR", "detail": line})
+            continue
+
+        m = RE_SER_HEARTBEAT.search(line)
+        if m:
+            rec = {"up_s": int(m.group("up_s")), "op_mode": int(m.group("op")), "op_name": m.group("op_name"), "line": lineno}
+            heartbeats.append(rec)
+            timeline.append({"seq": len(timeline), "line": lineno, "lane": "boot", "kind": "heartbeat", "ok": True, "label": f"HB+{rec['up_s']}s", "detail": f"op={rec['op_mode']}({rec['op_name']})"})
+            continue
+
+        m = RE_SER_END_MODE.search(line)
+        if m:
+            end_modes.append({"state": m.group("state").strip(), "efs_rc": int(m.group("efs_rc")), "line": lineno})
+            continue
+
+    return {
+        "mpss_lines": mpss_lines,
+        "aborts": aborts,
+        "efs_gates": efs_gates,
+        "efs_verifies": efs_verifies,
+        "pas_auths": pas_auths,
+        "pas_load_fails": pas_load_fails,
+        "dsm_fails": dsm_fails,
+        "pas_shuts": pas_shuts,
+        "pas_shut_held": pas_shut_held,
+        "boots_ready": boots_ready,
+        "boot_timeouts": boot_timeouts,
+        "glink_zeroed": glink_zeroed,
+        "qrtr_announced": qrtr_announced,
+        "bridge_ready_ms": bridge_ready_ms,
+        "proxy_votes": proxy_votes,
+        "proxy_drops": proxy_drops,
+        "final_proxy_rem": proxy_held_cur,
+        "sub0_done": sub0_done,
+        "sub1_done": sub1_done,
+        "ims_give_ups": ims_give_ups,
+        "fatals": fatals,
+        "ssreq_restarts": ssreq_restarts,
+        "glink_broken": glink_broken,
+        "ssr_handled": ssr_handled,
+        "tftp_flushes": tftp_flushes,
+        "rmtfs_errors": rmtfs_errors,
+        "heartbeats": heartbeats,
+        "end_modes": end_modes,
+        "timeline": timeline,
+    }
+
+
+def verify_mpss_serial_log(
+    text: str,
+    serial_profile: str = "any",
+    max_ssr_events: int = 2,
+) -> dict[str, Any]:
+    """Read-only audit of a COM6 MPSS boot/SSR/IMS replay log (`nx789j.mpss.serial.v1`)."""
+    checks: list[dict[str, Any]] = []
+
+    def add(name: str, ok: bool, detail: str = "") -> None:
+        checks.append({"name": name, "ok": bool(ok), "detail": detail})
+
+    pii_hits = check_zero_pii([text or ""])
+    add("serial_zero_pii_hygiene", len(pii_hits) == 0,
+        "0 PII patterns found" if not pii_hits else f"PII leak detected: {pii_hits}")
+
+    parsed = parse_mpss_serial_log(text or "")
+    add("serial_mpss_lines_present", parsed["mpss_lines"] > 0, f"mpss_lines={parsed['mpss_lines']}")
+    add("serial_zero_aborts", len(parsed["aborts"]) == 0,
+        "0 ABORT lines" if not parsed["aborts"] else "; ".join(parsed["aborts"][:3]))
+
+    # PAS load/auth & fail-closed shutdown invariants
+    pas_auth_bad = [p for p in parsed["pas_auths"] if p["rc"] != 0 or p["ans"] != 0]
+    add("serial_pas_auth_clean",
+        len(parsed["pas_load_fails"]) == 0 and len(parsed["dsm_fails"]) == 0 and len(pas_auth_bad) == 0,
+        f"auths={len(parsed['pas_auths'])} load_fails={len(parsed['pas_load_fails'])} dsm_fails={len(parsed['dsm_fails'])}")
+    add("serial_pas_shutdown_no_active_bit_held", len(parsed["pas_shut_held"]) == 0,
+        "0 fail-closed active_bit HELD" if not parsed["pas_shut_held"] else ", ".join(parsed["pas_shut_held"]))
+
+    # Boot READY invariant
+    boots = parsed["boots_ready"]
+    add("serial_mpss_boot_ready", len(boots) >= 1 and len(parsed["boot_timeouts"]) == 0,
+        f"ready_boots={len(boots)} timeouts={len(parsed['boot_timeouts'])}" + (f" last_boot=#{boots[-1]['boot']}({boots[-1]['ready_ms']}ms)" if boots else ""))
+
+    # EFS LUN 5 zero-write cleanliness
+    gate_bad = [g for g in parsed["efs_gates"] if g["rc"] != 0 or g["ready"] != 1]
+    efs_bad = [e for e in parsed["efs_verifies"] if e["rc"] != 0]
+    end_efs_bad = [e for e in parsed["end_modes"] if e["efs_rc"] != 0]
+    add("serial_efs_lun5_clean",
+        len(gate_bad) == 0 and len(efs_bad) == 0 and len(end_efs_bad) == 0 and len(parsed["rmtfs_errors"]) == 0
+        and (len(parsed["efs_gates"]) > 0 or len(parsed["efs_verifies"]) > 0),
+        f"gates={len(parsed['efs_gates'])} verifies={len(parsed['efs_verifies'])} bad_rc={len(efs_bad) + len(end_efs_bad)} rmtfs_err={len(parsed['rmtfs_errors'])}")
+
+    # QRTR service announcement completeness (if present)
+    if parsed["qrtr_announced"]:
+        qrtr_bad = [q for q in parsed["qrtr_announced"] if q["core"] != 4 or q["tftp"] != 16]
+        add("serial_qrtr_servers_complete", len(qrtr_bad) == 0,
+            f"announcements={len(parsed['qrtr_announced'])} bad={len(qrtr_bad)}")
+
+    # RPMh proxy drop & CE0 shutdown bracket invariants
+    final_rem = parsed["final_proxy_rem"]
+    has_full_drop = any(d["rem"] == 0 for d in parsed["proxy_drops"])
+    proxy_ok = (len(parsed["proxy_votes"]) > 0) and has_full_drop and (final_rem == 0)
+    ce0_drops = [d for d in parsed["proxy_drops"] if d["reason"] == "post-pas-shutdown"]
+    ho_drops = [d for d in parsed["proxy_drops"] if d["reason"] in ("handover", "handover-timeout-fallback")]
+    add("serial_proxy_votes_released", proxy_ok,
+        f"votes={len(parsed['proxy_votes'])} drops={len(parsed['proxy_drops'])} ho={len(ho_drops)} ce0_shut={len(ce0_drops)} final_rem={hex(final_rem) if final_rem is not None else 'none'}")
+
+    # SUB 0 & DSDS SUB 1 IMS quiesce on the latest active boot
+    last_boot_id = boots[-1]["boot"] if boots else -1
+    sub0_latest = [s for s in parsed["sub0_done"] if s["boot"] == last_boot_id]
+    sub1_latest = [s for s in parsed["sub1_done"] if s["boot"] == last_boot_id]
+    giveup_latest = [g for g in parsed["ims_give_ups"] if g["boot"] == last_boot_id]
+    sub0_ok = bool(sub0_latest) and all(s["en_after"] == 0 or s["reason"] == "already_disabled" for s in sub0_latest)
+    sub1_ok = bool(sub1_latest) and all(
+        s["en_after"] == 0 or s["skipped"] == 1 or s["reason"] in ("already_disabled", "sub_unavail")
+        for s in sub1_latest
+    )
+    add("serial_sub0_ims_quiesced", sub0_ok and not any(g["sub"] == "sub0" for g in giveup_latest),
+        f"last_boot=#{last_boot_id} sub0_done={len(sub0_latest)} give_ups={len([g for g in giveup_latest if g['sub'] == 'sub0'])}")
+    add("serial_sub1_dsds_quiesced", sub1_ok and not any(g["sub"] != "sub0" for g in giveup_latest),
+        f"last_boot=#{last_boot_id} sub1_done={len(sub1_latest)} give_ups={len([g for g in giveup_latest if g['sub'] != 'sub0'])}")
+
+    # Bounded SSR & CE0 shutdown bracket / GLINK desc zero parity
+    ssrs = parsed["ssr_handled"]
+    halted_ssrs = [s for s in ssrs if s["outcome"] != "restarting"]
+    ssr_shut_bad = [s for s in ssrs if s["shut_core"] != 0 or s["shut_dtb"] != 0]
+    ssr_cap_bad = [s for s in ssrs if s["win"] > s["win_max"] or s["tot"] > SSR_TOTAL_CAP]
+    end_exhausted = [e for e in parsed["end_modes"] if e["state"] == "ssr_exhausted"]
+    recovered_after_ssr = True
+    if ssrs:
+        last_ssr_line = ssrs[-1]["line"]
+        recovered_after_ssr = any(b["line"] > last_ssr_line for b in boots)
+    ssr_ce0_ok = (len(ssrs) == 0) or (len(ce0_drops) >= len(ssrs) and len(parsed["glink_zeroed"]) >= len(ssrs))
+    ssr_bounded_ok = (
+        len(ssrs) <= max_ssr_events
+        and len(halted_ssrs) == 0
+        and len(ssr_shut_bad) == 0
+        and len(ssr_cap_bad) == 0
+        and len(end_exhausted) == 0
+        and recovered_after_ssr
+        and ssr_ce0_ok
+    )
+    add("serial_ssr_bounded_recovery", ssr_bounded_ok,
+        f"ssrs={len(ssrs)}/{max_ssr_events} halted={len(halted_ssrs)} shut_bad={len(ssr_shut_bad)} ce0_shut={len(ce0_drops)} gl_zero={len(parsed['glink_zeroed'])} recovered={recovered_after_ssr}")
+
+    # Optional serial profile checks
+    if serial_profile == "clean-boot":
+        add("serial_profile_clean_boot",
+            len(ssrs) == 0 and len(parsed["fatals"]) == 0 and len(boots) == 1,
+            f"boots={len(boots)} ssrs={len(ssrs)} fatals={len(parsed['fatals'])}")
+    elif serial_profile == "ssr-recovered":
+        add("serial_profile_ssr_recovered",
+            len(ssrs) >= 1 and len(boots) >= 2 and len(ce0_drops) >= 1 and len(parsed["glink_zeroed"]) >= 1 and recovered_after_ssr,
+            f"boots={len(boots)} ssrs={len(ssrs)} ce0_shut={len(ce0_drops)} gl_zero={len(parsed['glink_zeroed'])}")
+    elif serial_profile == "dsds-active":
+        dsds_ok = bool(sub1_latest) and sub1_latest[-1]["en_before"] == 1 and sub1_latest[-1]["en_after"] == 0 and sub1_latest[-1]["skipped"] == 0
+        add("serial_profile_dsds_active", dsds_ok,
+            f"sub1_latest={sub1_latest[-1] if sub1_latest else None}")
+    elif serial_profile == "single-sim-skip":
+        ssim_ok = bool(sub1_latest) and sub1_latest[-1]["skipped"] == 1
+        add("serial_profile_single_sim_skip", ssim_ok,
+            f"sub1_latest={sub1_latest[-1] if sub1_latest else None}")
+
+    passed = sum(1 for c in checks if c["ok"])
+    failed = len(checks) - passed
+    return {
+        "schema": SERIAL_SCHEMA,
+        "verdict": "PASS" if (failed == 0 and passed > 0) else "FAIL",
+        "readonly": True,
+        "mode": "serial-replay",
+        "profile": serial_profile,
+        "checks_passed": passed,
+        "checks_failed": failed,
+        "checks": checks,
+        "summary": {
+            "mpss_lines": parsed["mpss_lines"],
+            "ready_boots": len(boots),
+            "last_ready_ms": boots[-1]["ready_ms"] if boots else None,
+            "ssr_events": len(ssrs),
+            "fatals": len(parsed["fatals"]),
+            "ce0_shutdown_brackets": len(ce0_drops),
+            "glink_desc_zeroed": len(parsed["glink_zeroed"]),
+            "final_proxy_rem": final_rem,
+            "efs_verifies": len(parsed["efs_verifies"]),
+            "efs_bad_rc": len(efs_bad) + len(end_efs_bad),
+            "sub0_latest": sub0_latest[-1] if sub0_latest else None,
+            "sub1_latest": sub1_latest[-1] if sub1_latest else None,
+            "heartbeats": len(parsed["heartbeats"]),
+            "tftp_flushes": len(parsed["tftp_flushes"]),
+        },
+        "timeline": parsed["timeline"],
+    }
+
+
+def _make_serial_fixture(profile: str) -> str:
+    """Build deterministic realistic COM6 MPSS replay logs matching hakios_nx789j_modem.c verbatim."""
+    boot0_head = [
+        "mpss-m1:   EFS gate load rc=0 ready=1 (fs1=8388608 fs2=8388608 fsg=8388608 fsc=4096; ZERO LUN5 writes)",
+        "mpss-m1:   prechecks OK: lowdma=0x88000000(96M,wifi=1) stage=0x88000000 memshare=0x89000000(28M) rmtfs=0x8c000000(4M) fw=/dev/rufs_modem_b(ro)",
+        "mpss-m1:   M3 virtual baseband bridge bound (bb=1, bb_ipa=1; yielding DMS/NAS/WDS to CommCenter)",
+        "mpss-m1:   per-client RPMh proxy voted (MODEM slot): held=0x1f (cx=1 mss=1 MC0=1(333) SH0=1(333) CE0=1(333) ACV=1)",
+        "mpss-m1:   boot #0: AOP load_state=on=OK",
+        "mpss-l2:   modem_dtb (PAS 0x26): PAS_AUTH_AND_RESET rc=0 ans=0x0",
+        "mpss-l2:   modem (PAS 0x4): PAS_AUTH_AND_RESET rc=0 ans=0x0",
+        "mpss-m1:   +412 ms SMP2P slave-kernel=0x1 READY",
+        "mpss-m1:   boot #0 MPSS READY in 412 ms (hakios_mpss_state=1)",
+        "mpss-m1:   per-client RPMh proxy drop (post-auth-ce0, prev=0x1f dropped=0x10 rem=0xf; shared Wi-Fi/ADSP/GPU rails preserved)",
+        "mpss-m1:   QRTR NEW_SERVER -> node 0: core=4/4 (pd64/rmtfs14/dhms52/ssreq53), tftp4096=16/16, ipa49=1/1",
+        "mpss-m1:   +920 ms SMP2P slave-kernel=0x9 READY HANDOVER",
+        "mpss-m1:   per-client RPMh proxy drop (handover, prev=0xf dropped=0xf rem=0x0; shared Wi-Fi/ADSP/GPU rails preserved)",
+        "mpss-m1:   M3 baseband bridge -> modem_ready=1 (+1380 ms, dms=1 nas=1 uim=1 wds=1 wda=1 dpm=1 ipa_rdy=1)",
+        "mpss-ims:  done (quiesced: ims_en 1->0 volte 1->1 reg 2->0 retries=0)",
+    ]
+    sub1_dsds = "mpss-ims[sub1]: done (quiesced: ims_en 1->0 volte 1->1 skipped=0 retries=0)"
+    sub1_skip = "mpss-ims[sub1]: done (sub_unavail: ims_en -1->-1 volte -1->-1 skipped=1 retries=0)"
+    tail_ok = [
+        "mpss-m1:   EFS LUN5 verify (post-online): CLEAN (rc=0)",
+        "mpss-m1:   heartbeat +60s: op_mode=0(ONLINE) tftp(rrq=18/18 wrq=2/2 req=0) dhms(slabs=4 used=23552K) rmtfs(r=64 w=8) servreg(st=0x7fffffff ack=1)",
+    ]
+    if profile in ("clean-boot", "dsds-active"):
+        return "\n".join(boot0_head + [sub1_dsds] + tail_ok) + "\n"
+    if profile == "single-sim-skip":
+        return "\n".join(boot0_head + [sub1_skip] + tail_ok) + "\n"
+    if profile == "ssr-recovered":
+        ssr_seq = [
+            "mpss-m1:   MPSS FATAL during resident run (+480000 ms): \"dog_hb_expired\"",
+            "mpss-l2:   modem (PAS 0x4): PAS_SHUTDOWN final rc=0 ans=0x0 (first=-3145800, retries=2, 200 ms)",
+            "mpss-l2:   modem_dtb (PAS 0x26): PAS_SHUTDOWN rc=0 ans=0x0",
+            "mpss-m1:   per-client RPMh proxy drop (post-pas-shutdown, prev=0x10 dropped=0x10 rem=0x0; shared Wi-Fi/ADSP/GPU rails preserved)",
+            "mpss-ipa:  IPA v5.5 SSR AFTER_SHUTDOWN rc=0",
+            "mpss-m1:   DSM1/DSM2 unassign->hlos rc=0/0 zeroed=2/2",
+            "mpss-m1:   dhms returned 4 slab(s) to HLOS",
+            "mpss-m1:   SSR crash #1 handled (ready_ms=412 up_s=480 ssctl=0 shut=0/0 win=1/3 tot=1 hr=1 backoff=500ms -> restarting)",
+            "mpss-m1:   per-client RPMh proxy voted (MODEM slot): held=0x1f (cx=1 mss=1 MC0=1(333) SH0=1(333) CE0=1(333) ACV=1)",
+            "mpss-m1:   boot #1: AOP load_state=on=OK",
+            "mpss-m1:   boot #1 pre-boot GLINK desc zeroed (off=0x14200)",
+            "mpss-l2:   modem_dtb (PAS 0x26): PAS_AUTH_AND_RESET rc=0 ans=0x0",
+            "mpss-l2:   modem (PAS 0x4): PAS_AUTH_AND_RESET rc=0 ans=0x0",
+            "mpss-m1:   +390 ms SMP2P RESTART_DONE flipped (0 -> 1; slave=0x1 ipa=0x1)",
+            "mpss-m1:   boot #1 MPSS READY in 390 ms (hakios_mpss_state=1)",
+            "mpss-m1:   per-client RPMh proxy drop (post-auth-ce0, prev=0x1f dropped=0x10 rem=0xf; shared Wi-Fi/ADSP/GPU rails preserved)",
+            "mpss-m1:   QRTR NEW_SERVER -> node 0: core=4/4 (pd64/rmtfs14/dhms52/ssreq53), tftp4096=16/16, ipa49=1/1",
+            "mpss-m1:   per-client RPMh proxy drop (handover, prev=0xf dropped=0xf rem=0x0; shared Wi-Fi/ADSP/GPU rails preserved)",
+            "mpss-m1:   M3 baseband bridge -> modem_ready=1 (+1210 ms, dms=1 nas=1 uim=1 wds=1 wda=1 dpm=1 ipa_rdy=1)",
+            "mpss-ims:  done (quiesced: ims_en 1->0 volte 1->1 reg 2->0 retries=0)",
+            sub1_dsds,
+            "mpss-m1:   tftp guard flushed stuck pending sessions (stalled=1)",
+            "mpss-m1:   EFS LUN5 verify (sysctl): CLEAN (rc=0)",
+            "mpss-m1:   heartbeat +840s: op_mode=0(ONLINE) tftp(rrq=36/36 wrq=4/4 req=0) dhms(slabs=4 used=23552K) rmtfs(r=128 w=16) servreg(st=0x7fffffff ack=2)",
+        ]
+        return "\n".join(boot0_head + [sub1_dsds] + tail_ok + ssr_seq) + "\n"
+    raise ValueError(f"Unknown serial fixture profile: {profile}")
+
+
+def run_offline_serial_suite() -> dict[str, Any]:
+    """Deterministic offline COM6 serial replay audit suite (4 positive + 7 negative guards)."""
+    serial_results: dict[str, Any] = {}
+    all_ok = True
+    total_passed = 0
+    total_failed = 0
+
+    for prof in ("clean-boot", "ssr-recovered", "dsds-active", "single-sim-skip"):
+        log_txt = _make_serial_fixture(prof)
+        res = verify_mpss_serial_log(log_txt, serial_profile=prof)
+        serial_results[prof] = {
+            "verdict": res["verdict"],
+            "ready_boots": res["summary"]["ready_boots"],
+            "ssr_events": res["summary"]["ssr_events"],
+            "checks_passed": res["checks_passed"],
+            "checks_failed": res["checks_failed"],
+        }
+        total_passed += res["checks_passed"]
+        total_failed += res["checks_failed"]
+        if res["verdict"] != "PASS":
+            all_ok = False
+
+    base_clean = _make_serial_fixture("clean-boot")
+    base_ssr = _make_serial_fixture("ssr-recovered")
+    neg_cases: list[tuple[str, str, str]] = [
+        (
+            "tamper_serial_abort_line",
+            "mpss-m1: ABORT: memory layout conflicts (1)\n" + base_clean,
+            "clean-boot",
+        ),
+        (
+            "tamper_serial_efs_nonzero_rc",
+            base_clean.replace("CLEAN (rc=0)", "MISMATCH (rc=-5)"),
+            "clean-boot",
+        ),
+        (
+            "tamper_serial_proxy_never_dropped",
+            "\n".join(ln for ln in base_clean.splitlines() if "RPMh proxy drop" not in ln) + "\n",
+            "clean-boot",
+        ),
+        (
+            "tamper_serial_pas_active_bit_held",
+            base_ssr.replace(
+                "PAS_SHUTDOWN final rc=0 ans=0x0 (first=-3145800, retries=2, 200 ms)",
+                "PAS_SHUTDOWN final rc=-22 ans=0xffffffff (first=-3145800, retries=50, 5000 ms, active_bit HELD to protect carveout/DSM)",
+            ),
+            "ssr-recovered",
+        ),
+        (
+            "tamper_serial_ssr_exhausted",
+            base_clean
+            + "mpss-m1:   MPSS FATAL during resident run (+90000 ms): \"crash_loop\"\n"
+            + "mpss-m1:   SSR crash #4 handled (ready_ms=412 up_s=90 ssctl=0 shut=0/0 win=3/3 tot=4 hr=0 backoff=0ms -> halted(win_exhausted))\n"
+            + "mpss-m1: === END M1 RESIDENT MPSS MODE (state=ssr_exhausted, efs_verify_rc=0, shared rails untouched) ===\n",
+            "any",
+        ),
+        (
+            "tamper_serial_sub1_give_up",
+            base_clean.replace(
+                "mpss-ims[sub1]: done (quiesced: ims_en 1->0 volte 1->1 skipped=0 retries=0)",
+                "mpss-ims[sub1]:  give_up at step=imss_set after 1 retries (non-fatal)",
+            ),
+            "dsds-active",
+        ),
+        (
+            "tamper_serial_pii_leak",
+            base_clean + "mpss-m2:   DEBUG IMSI=460001234567890 leaked\n",
+            "any",
+        ),
+    ]
+    neg_results: dict[str, str] = {}
+    for name, log_txt, prof in neg_cases:
+        r = verify_mpss_serial_log(log_txt, serial_profile=prof)
+        caught = r["verdict"] == "FAIL"
+        neg_results[name] = "CAUGHT" if caught else "MISSED"
+        if caught:
+            total_passed += 1
+        else:
+            total_failed += 1
+            all_ok = False
+
+    return {
+        "schema": SERIAL_SCHEMA,
+        "verdict": "PASS" if all_ok else "FAIL",
+        "readonly": True,
+        "mode": "offline-fixture-serial-all",
+        "checks_passed": total_passed,
+        "checks_failed": total_failed,
+        "serial_profiles": serial_results,
+        "negative_guards": neg_results,
+    }
+
+
+# ==========================================================================
+# Wave 10: Zero-CDN Offline HTML (Inline SVG) & GFM Markdown Report Exporters
+# ==========================================================================
+
+def _esc(val: Any) -> str:
+    return html.escape(str(val), quote=True)
+
+
+def _extract_series_rows(verdict: dict[str, Any], explicit_rows: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    if explicit_rows:
+        return [r for r in explicit_rows if isinstance(r, dict)]
+    frames = verdict.get("frames")
+    if isinstance(frames, list):
+        rows = [f["metrics"] for f in frames if isinstance(f, dict) and isinstance(f.get("metrics"), dict)]
+        if rows:
+            return rows
+    return []
+
+
+def _render_series_timeline_svg(rows: list[dict[str, Any]]) -> str:
+    """Render 5-lane dark inline SVG timeline (Dark/Wake, Proxy+CE0, SUB1, SSR, Zero-Leak/EFS)."""
+    w, h = 760, 290
+    pl, pr, pt, pb = 112, 24, 38, 34
+    cw = w - pl - pr
+    n = len(rows)
+    if n == 0:
+        return (
+            f'<svg viewBox="0 0 {w} 110" width="100%" role="img" aria-label="No MPSS series samples">'
+            f'<rect x="0" y="0" width="{w}" height="110" rx="10" fill="#0f172a"/>'
+            '<text x="380" y="60" text-anchor="middle" fill="#94a3b8" font-family="monospace" font-size="13">'
+            'No multi-sample MPSS telemetry available for timeline SVG</text></svg>'
+        )
+
+    def px(i: int) -> float:
+        return pl + (cw * i) / max(1, n - 1) if n > 1 else pl + cw * 0.5
+
+    lanes = [
+        ("Dark / Wake", 62),
+        ("Proxy & CE0", 106),
+        ("DSDS SUB 1", 150),
+        ("SSR Recovery", 194),
+        ("Leak & EFS", 238),
+    ]
+    parts: list[str] = [
+        f'<svg viewBox="0 0 {w} {h}" width="100%" role="img" aria-label="MPSS Multi-Sample Diagnostic Timeline">',
+        f'<rect x="0" y="0" width="{w}" height="{h}" rx="10" fill="#0f172a"/>',
+        '<text x="18" y="22" fill="#e2e8f0" font-family="sans-serif" font-size="12" font-weight="600">'
+        'MPSS Soak Timeline: Dark/Wake, Proxy-Drop &amp; CE0, DSDS SUB 1, SSR Recovery &amp; Zero-Leak</text>',
+        '<circle cx="535" cy="18" r="4" fill="#22c55e"/><text x="543" y="22" fill="#94a3b8" font-family="monospace" font-size="10">OK</text>',
+        '<circle cx="576" cy="18" r="4" fill="#818cf8"/><text x="584" y="22" fill="#94a3b8" font-family="monospace" font-size="10">Dark</text>',
+        '<circle cx="628" cy="18" r="4" fill="#fbbf24"/><text x="636" y="22" fill="#94a3b8" font-family="monospace" font-size="10">CE0/SSR</text>',
+        '<circle cx="698" cy="18" r="4" fill="#f87171"/><text x="706" y="22" fill="#94a3b8" font-family="monospace" font-size="10">Fault</text>',
+    ]
+
+    for lbl, y in lanes:
+        parts.append(f'<line x1="{pl}" y1="{y}" x2="{w - pr}" y2="{y}" stroke="#1e293b" stroke-width="1"/>')
+        parts.append(
+            f'<text x="{pl - 10}" y="{y + 4}" text-anchor="end" fill="#cbd5e1" font-family="monospace" font-size="11">{_esc(lbl)}</text>'
+        )
+
+    # Dark/Wake band segments
+    seg_w = (cw / max(1, n - 1)) if n > 1 else cw
+    for i, r in enumerate(rows):
+        x = px(i)
+        is_dark = (r.get("dark_backoff") == 1) or (r.get("ipa_dark_idle") == 1)
+        x0 = pl if i == 0 else max(pl, x - seg_w * 0.5)
+        x1 = (w - pr) if i == n - 1 else min(w - pr, x + seg_w * 0.5)
+        band_col = "#4338ca" if is_dark else "#0284c7"
+        tip = _esc(f"f{i} up={r.get('up_s','?')}s dark={r.get('dark_backoff')} ipm={r.get('ipa_dark_idle')}")
+        parts.append(
+            f'<rect x="{x0:.1f}" y="52" width="{max(4.0, x1 - x0):.1f}" height="20" rx="3" fill="{band_col}" opacity="0.72">'
+            f'<title>{tip}</title></rect>'
+        )
+        parts.append(
+            f'<text x="{(x0 + x1) * 0.5:.1f}" y="66" text-anchor="middle" fill="#f8fafc" font-family="monospace" font-size="9">'
+            f'{"DARK" if is_dark else "WAKE"}</text>'
+        )
+
+    # Proxy & CE0 lane + DSDS SUB 1 lane + SSR lane + Leak/EFS lane
+    ssr_pts: list[str] = []
+    node_parts: list[str] = []
+    prev_ce0 = rows[0].get("ce0_brackets") or 0
+    prev_ssr = rows[0].get("ssr_total_restarts") or 0
+    prev_hr = rows[0].get("ssr_healthy_resets") or 0
+
+    for i, r in enumerate(rows):
+        x = px(i)
+        up_lbl = f"+{r['up_s']}s" if r.get("up_s") is not None else f"f{i}"
+        if n <= 12 or i in (0, n // 2, n - 1):
+            node_parts.append(
+                f'<text x="{x:.1f}" y="{h - 12}" text-anchor="middle" fill="#94a3b8" font-family="monospace" font-size="10">{_esc(up_lbl)}</text>'
+            )
+
+        # Lane 2: Proxy & CE0
+        p_held = r.get("proxy_held")
+        ce0 = r.get("ce0_brackets") or 0
+        p_col = "#22c55e" if p_held == 0 else "#ef4444"
+        p_tip = _esc(f"f{i}: proxy_held={hex(p_held) if isinstance(p_held, int) else p_held}, ce0_brackets={ce0}")
+        if ce0 > prev_ce0:
+            node_parts.append(
+                f'<polygon points="{x:.1f},97 {x + 8:.1f},106 {x:.1f},115 {x - 8:.1f},106" fill="#fbbf24" stroke="#0f172a" stroke-width="1">'
+                f'<title>{p_tip} (CE0 bracket +{ce0 - prev_ce0})</title></polygon>'
+            )
+        else:
+            node_parts.append(f'<circle cx="{x:.1f}" cy="106" r="5" fill="{p_col}"><title>{p_tip}</title></circle>')
+        prev_ce0 = ce0
+
+        # Lane 3: DSDS SUB 1
+        s_ph = r.get("sub1_phase") or "?"
+        s_sk = r.get("sub1_skipped")
+        s_en = r.get("sub1_en_after")
+        if s_ph == "done" and s_en == 0:
+            s_col = "#22c55e"
+        elif s_ph == "done" and s_sk == 1:
+            s_col = "#38bdf8"
+        else:
+            s_col = "#ef4444"
+        s_tip = _esc(f"f{i}: sub1={s_ph} en_after={s_en} skipped={s_sk}")
+        node_parts.append(f'<circle cx="{x:.1f}" cy="150" r="5" fill="{s_col}"><title>{s_tip}</title></circle>')
+
+        # Lane 4: SSR recovery curve
+        ssr_tot = r.get("ssr_total_restarts") or 0
+        ssr_hr = r.get("ssr_healthy_resets") or 0
+        y_ssr = 204.0 - min(18.0, float(ssr_tot) * 6.0)
+        ssr_pts.append(f"{x:.1f},{y_ssr:.1f}")
+        ssr_col = "#ef4444" if ssr_tot > prev_ssr else ("#22c55e" if ssr_hr > prev_hr else "#94a3b8")
+        ssr_tip = _esc(f"f{i}: ssr_c={r.get('ssr_crashes', 0)} tot={ssr_tot}/{SSR_TOTAL_CAP} hr={ssr_hr}")
+        node_parts.append(f'<circle cx="{x:.1f}" cy="{y_ssr:.1f}" r="4.8" fill="{ssr_col}"><title>{ssr_tip}</title></circle>')
+        prev_ssr = ssr_tot
+        prev_hr = ssr_hr
+
+        # Lane 5: Zero-Leak & EFS
+        leak = r.get("leak")
+        efs_rc = r.get("efs_rc")
+        l_ok = (leak in (None, 0)) and (efs_rc in (None, 0))
+        l_col = "#22c55e" if l_ok else "#ef4444"
+        reaps = (r.get("gl_reaps_reconn") or 0) + (r.get("rmtfs_reaps") or 0) + (r.get("tftp_stall_resets") or 0)
+        l_tip = _esc(f"f{i}: leak={leak} efs_rc={efs_rc} self_heal_reaps={reaps}")
+        node_parts.append(f'<circle cx="{x:.1f}" cy="238" r="5" fill="{l_col}"><title>{l_tip}</title></circle>')
+        if reaps > 0 and l_ok:
+            node_parts.append(f'<circle cx="{x:.1f}" cy="238" r="8.5" fill="none" stroke="#38bdf8" stroke-width="1.2"/>')
+
+    if len(ssr_pts) >= 2:
+        parts.append(f'<polyline fill="none" stroke="#fbbf24" stroke-width="1.8" points="{" ".join(ssr_pts)}"/>')
+    parts.extend(node_parts)
+
+    parts.append("</svg>")
+    return "".join(parts)
+
+
+def _render_serial_timeline_svg(timeline: list[dict[str, Any]]) -> str:
+    """Render 5-lane dark inline SVG milestone timeline for COM6 serial replay audits."""
+    w, h = 760, 265
+    pl, pr, pb = 112, 24, 30
+    cw = w - pl - pr
+    if not timeline:
+        return (
+            f'<svg viewBox="0 0 {w} 110" width="100%" role="img" aria-label="No serial milestones">'
+            f'<rect x="0" y="0" width="{w}" height="110" rx="10" fill="#0f172a"/>'
+            '<text x="380" y="60" text-anchor="middle" fill="#94a3b8" font-family="monospace" font-size="13">'
+            'No MPSS COM6 serial milestones parsed</text></svg>'
+        )
+
+    lane_y = {"boot": 60, "proxy": 102, "ims": 144, "ssr": 186, "efs": 228}
+    lane_labels = [
+        ("Boot / PAS", 60),
+        ("Proxy & CE0", 102),
+        ("IMS SUB0/1", 144),
+        ("SSR / Fatal", 186),
+        ("EFS / TFTP", 228),
+    ]
+    n = len(timeline)
+
+    def px(i: int) -> float:
+        return pl + (cw * i) / max(1, n - 1) if n > 1 else pl + cw * 0.5
+
+    parts: list[str] = [
+        f'<svg viewBox="0 0 {w} {h}" width="100%" role="img" aria-label="COM6 MPSS Serial Replay Timeline">',
+        f'<rect x="0" y="0" width="{w}" height="{h}" rx="10" fill="#0f172a"/>',
+        '<text x="18" y="22" fill="#e2e8f0" font-family="sans-serif" font-size="12" font-weight="600">'
+        'COM6 Serial Replay Timeline: Boot, Proxy/CE0, IMS SUB0/SUB1, SSR Recovery &amp; EFS Audit</text>',
+    ]
+    for lbl, y in lane_labels:
+        parts.append(f'<line x1="{pl}" y1="{y}" x2="{w - pr}" y2="{y}" stroke="#1e293b" stroke-width="1"/>')
+        parts.append(
+            f'<text x="{pl - 10}" y="{y + 4}" text-anchor="end" fill="#cbd5e1" font-family="monospace" font-size="11">{_esc(lbl)}</text>'
+        )
+
+    pts: list[str] = []
+    for i, ev in enumerate(timeline):
+        x = px(i)
+        y = lane_y.get(str(ev.get("lane", "boot")), 60)
+        pts.append(f"{x:.1f},{y}")
+    if len(pts) >= 2:
+        parts.append(f'<polyline fill="none" stroke="#334155" stroke-width="1.4" stroke-dasharray="3,3" points="{" ".join(pts)}"/>')
+
+    for i, ev in enumerate(timeline):
+        x = px(i)
+        y = lane_y.get(str(ev.get("lane", "boot")), 60)
+        ok = bool(ev.get("ok", True))
+        kind = str(ev.get("kind", ""))
+        col = "#ef4444" if not ok else ("#fbbf24" if kind in ("ce0_bracket", "ssr_handled", "ssreq_restart") else "#22c55e")
+        tip = _esc(f"L{ev.get('line','?')}: {ev.get('label','')} — {ev.get('detail','')}")
+        if kind in ("ce0_bracket", "ssr_handled"):
+            parts.append(
+                f'<polygon points="{x:.1f},{y - 7} {x + 7:.1f},{y} {x:.1f},{y + 7} {x - 7:.1f},{y}" fill="{col}" stroke="#0f172a" stroke-width="1">'
+                f'<title>{tip}</title></polygon>'
+            )
+        else:
+            parts.append(f'<circle cx="{x:.1f}" cy="{y}" r="5" fill="{col}" stroke="#0f172a" stroke-width="1"><title>{tip}</title></circle>')
+        if n <= 18 or i in (0, n - 1) or not ok or kind in ("boot_ready", "ssr_handled", "ce0_bracket"):
+            parts.append(
+                f'<text x="{x:.1f}" y="{y - 9}" text-anchor="middle" fill="#cbd5e1" font-family="monospace" font-size="8.5">'
+                f'{_esc(str(ev.get("label", ""))[:10])}</text>'
+            )
+        if i in (0, n // 2, n - 1):
+            parts.append(
+                f'<text x="{x:.1f}" y="{h - 10}" text-anchor="middle" fill="#94a3b8" font-family="monospace" font-size="9.5">'
+                f'L{_esc(ev.get("line", i))}</text>'
+            )
+
+    parts.append("</svg>")
+    return "".join(parts)
+
+
+def _render_snapshot_gauge_svg(verdict: dict[str, Any]) -> str:
+    """Render compact 5-bar dark inline SVG health gauge for single-snapshot MPSS verdicts."""
+    w, h = 760, 196
+    summ = verdict.get("summary") if isinstance(verdict.get("summary"), dict) else {}
+    chk = summ.get("chk") if isinstance(summ.get("chk"), dict) else {}
+    efs_rc = summ.get("efs_verify_rc")
+
+    proxy_held = chk.get("proxy_held")
+    if proxy_held is None and isinstance(summ.get("proxy"), dict):
+        proxy_held = summ["proxy"].get("held_mask")
+    proxy_ok = (proxy_held == 0)
+    ce0 = chk.get("ce0_brackets", (summ.get("proxy") or {}).get("ce0_brackets", 0))
+
+    sub1_ph = chk.get("sub1_phase") or (summ.get("sub1") or {}).get("phase_short") or "n/a"
+    sub1_sk = chk.get("sub1_skipped", (summ.get("sub1") or {}).get("skipped", 0))
+    sub1_en = chk.get("sub1_en_after", (summ.get("sub1") or {}).get("en_after", -1))
+    sub1_ok = (sub1_ph == "done" and (sub1_en == 0 or sub1_sk == 1))
+
+    ssr_tot = chk.get("ssr_total_restarts", (summ.get("ssr") or {}).get("total_restarts", 0))
+    ssr_hr = chk.get("ssr_healthy_resets", (summ.get("ssr") or {}).get("healthy_resets", 0))
+    ssr_ok = isinstance(ssr_tot, int) and ssr_tot <= SSR_TOTAL_CAP
+
+    leak = chk.get("leak", 0)
+    dark = chk.get("dark_backoff", 0)
+    ipm = chk.get("ipa_dark_idle", 0)
+    leak_ok = (leak == 0)
+
+    efs_ok = (efs_rc == 0) if efs_rc is not None else (verdict.get("verdict") == "PASS")
+
+    bars = [
+        ("Proxy & CE0", 100 if proxy_ok else 25, "#22c55e" if proxy_ok else "#ef4444", f"held={hex(proxy_held) if isinstance(proxy_held, int) else '?'} ce0={ce0}"),
+        ("DSDS SUB 1", 100 if sub1_ok else 30, "#22c55e" if sub1_ok else "#ef4444", f"st={sub1_ph} en={sub1_en} sk={sub1_sk}"),
+        ("SSR Budget", max(8, 100 - int((min(SSR_TOTAL_CAP, ssr_tot or 0) * 100) / SSR_TOTAL_CAP)), "#38bdf8" if ssr_ok else "#ef4444", f"tot={ssr_tot}/{SSR_TOTAL_CAP} hr={ssr_hr}"),
+        ("Dark & Leak", 100 if leak_ok else 20, "#818cf8" if (leak_ok and dark == 1) else ("#22c55e" if leak_ok else "#ef4444"), f"dark={dark}/ipm{ipm} leak={leak}"),
+        ("EFS LUN 5", 100 if efs_ok else 15, "#22c55e" if efs_ok else "#ef4444", f"verify_rc={efs_rc if efs_rc is not None else 'n/a'} (0 writes)"),
+    ]
+
+    parts = [
+        f'<svg viewBox="0 0 {w} {h}" width="100%" role="img" aria-label="MPSS Snapshot Health Gauges">',
+        f'<rect x="0" y="0" width="{w}" height="{h}" rx="10" fill="#0f172a"/>',
+        '<text x="18" y="24" fill="#e2e8f0" font-family="sans-serif" font-size="12" font-weight="600">'
+        'Single-Snapshot MPSS Health Gauges (Read-Only, Zero-PII, Zero LUN 5 Writes)</text>',
+    ]
+    for idx, (lbl, pct, col, val_txt) in enumerate(bars):
+        y = 42 + idx * 29
+        bw = int(round((max(0, min(100, pct)) * 410) / 100.0))
+        parts.append(f'<text x="18" y="{y + 13}" fill="#cbd5e1" font-family="monospace" font-size="11">{_esc(lbl)}</text>')
+        parts.append(f'<rect x="130" y="{y}" width="410" height="17" rx="4" fill="#1e293b"/>')
+        parts.append(f'<rect x="130" y="{y}" width="{bw}" height="17" rx="4" fill="{col}"/>')
+        parts.append(f'<text x="552" y="{y + 13}" fill="#e2e8f0" font-family="monospace" font-size="11">{_esc(val_txt)}</text>')
+    parts.append("</svg>")
+    return "".join(parts)
+
+
+def render_report_html(
+    verdict: dict[str, Any],
+    series_rows: list[dict[str, Any]] | None = None,
+    serial_timeline: list[dict[str, Any]] | None = None,
+) -> str:
+    """Render standalone zero-CDN XSS-safe dark HTML morning MPSS diagnostic dashboard (pure LF)."""
+    v_str = str(verdict.get("verdict", "FAIL"))
+    badge_bg = "#16a34a" if v_str == "PASS" else "#dc2626"
+    schema = str(verdict.get("schema", VERIFY_SCHEMA))
+    mode = verdict.get("mode") or verdict.get("profile") or "single"
+    passed = verdict.get("checks_passed", 0)
+    failed = verdict.get("checks_failed", 0)
+
+    rows = _extract_series_rows(verdict, series_rows)
+    tl = serial_timeline if serial_timeline is not None else (
+        verdict.get("timeline") if isinstance(verdict.get("timeline"), list) else []
+    )
+
+    svg_blocks: list[str] = []
+    if rows:
+        svg_blocks.append(f'<div class="chart">{_render_series_timeline_svg(rows)}</div>')
+    if tl:
+        svg_blocks.append(f'<div class="chart">{_render_serial_timeline_svg(tl)}</div>')
+    if not svg_blocks:
+        svg_blocks.append(f'<div class="chart">{_render_snapshot_gauge_svg(verdict)}</div>')
+
+    cards: list[tuple[str, str]] = [
+        ("Verdict", v_str),
+        ("Mode / Profile", str(mode)),
+        ("Read-Only & LUN 5", "ENFORCED (0 writes)" if verdict.get("readonly") else "UNKNOWN"),
+        ("Checks", f"{passed} PASS / {failed} FAIL"),
+    ]
+    summ = verdict.get("summary")
+    deltas = verdict.get("deltas")
+    if isinstance(deltas, dict):
+        cards.extend([
+            ("Samples", str(verdict.get("sample_count", len(rows)))),
+            ("Uptime Delta", f"+{deltas.get('up_s')}s" if deltas.get("up_s") is not None else "n/a"),
+            ("SSR Delta", f"c=+{deltas.get('ssr_crashes', 0)} tot=+{deltas.get('ssr_total_restarts', 0)}"),
+            ("CE0 Brackets Delta", f"+{deltas.get('ce0_brackets', 0)}"),
+        ])
+    elif schema == SERIAL_SCHEMA and isinstance(summ, dict):
+        cards.extend([
+            ("MPSS Boots Ready", f"{summ.get('ready_boots', 0)} (last {summ.get('last_ready_ms', '?')} ms)"),
+            ("SSR / Fatals", f"ssr={summ.get('ssr_events', 0)} / fatal={summ.get('fatals', 0)}"),
+            ("CE0 / GLINK Zero", f"ce0={summ.get('ce0_shutdown_brackets', 0)} / gl0={summ.get('glink_desc_zeroed', 0)}"),
+            ("EFS / Proxy Rem", f"bad={summ.get('efs_bad_rc', 0)} / rem={hex(summ['final_proxy_rem']) if isinstance(summ.get('final_proxy_rem'), int) else 'n/a'}"),
+        ])
+    elif isinstance(summ, dict):
+        chk = summ.get("chk") if isinstance(summ.get("chk"), dict) else {}
+        cards.extend([
+            ("State / Uptime", f"{summ.get('state', '?')} / {summ.get('up_s', '?')}s"),
+            ("Proxy / CE0", f"held=0x{chk.get('proxy_held', 0):x} ce0={chk.get('ce0_brackets', 0)}"),
+            ("DSDS SUB 1", f"{chk.get('sub1_phase', '?')} ({chk.get('sub1_en_before', '?')}->{chk.get('sub1_en_after', '?')}, sk={chk.get('sub1_skipped', '?')})"),
+            ("Dark / Leak / EFS", f"dark={chk.get('dark_backoff', '?')} leak={chk.get('leak', '?')} efs={summ.get('efs_verify_rc', '?')}"),
+        ])
+
+    card_html = "".join(
+        f'<div class="card"><div class="lbl">{_esc(k)}</div><div class="val">{_esc(v)}</div></div>'
+        for k, v in cards
+    )
+
+    err_html = ""
+    if verdict.get("error"):
+        err_html = f'<div class="err"><strong>Error:</strong> {_esc(verdict["error"])}</div>'
+
+    tables_html: list[str] = []
+    if isinstance(verdict.get("checks"), list) and verdict["checks"]:
+        trows = "".join(
+            f'<tr><td>{_esc(c.get("name"))}</td>'
+            f'<td class="{"ok" if c.get("ok") else "bad"}">{"PASS" if c.get("ok") else "FAIL"}</td>'
+            f'<td>{_esc(c.get("detail", ""))}</td></tr>'
+            for c in verdict["checks"]
+        )
+        tables_html.append(
+            '<h2>Verification Checks</h2>'
+            '<table><thead><tr><th>Check</th><th>Result</th><th>Detail</th></tr></thead>'
+            f'<tbody>{trows}</tbody></table>'
+        )
+    if rows:
+        trows = "".join(
+            f'<tr><td>f{_esc(r.get("index", i))}</td>'
+            f'<td>{_esc(r.get("up_s", "-"))}s</td>'
+            f'<td>{"DARK" if r.get("dark_backoff") == 1 else "WAKE"}</td>'
+            f'<td>{_esc(hex(r["proxy_held"]) if isinstance(r.get("proxy_held"), int) else "-")}</td>'
+            f'<td>{_esc(r.get("ce0_brackets", "-"))}</td>'
+            f'<td>{_esc(r.get("sub1_phase", "-"))}/{_esc(r.get("sub1_en_after", "-"))}/sk{_esc(r.get("sub1_skipped", "-"))}</td>'
+            f'<td>{_esc(r.get("ssr_total_restarts", "-"))}/hr{_esc(r.get("ssr_healthy_resets", "-"))}</td>'
+            f'<td>{_esc(r.get("leak", "-"))}</td>'
+            f'<td>{_esc(r.get("efs_rc", "-"))}</td></tr>'
+            for i, r in enumerate(rows)
+        )
+        tables_html.append(
+            '<h2>Time-Series Samples</h2>'
+            '<table><thead><tr><th>Frame</th><th>Up</th><th>Mode</th><th>Proxy</th><th>CE0</th><th>SUB 1</th><th>SSR</th><th>Leak</th><th>EFS</th></tr></thead>'
+            f'<tbody>{trows}</tbody></table>'
+        )
+    if tl:
+        trows = "".join(
+            f'<tr><td>L{_esc(ev.get("line", "-"))}</td>'
+            f'<td>{_esc(ev.get("lane", "-"))}</td>'
+            f'<td class="{"ok" if ev.get("ok") else "bad"}">{_esc(ev.get("label", "-"))}</td>'
+            f'<td>{_esc(ev.get("detail", ""))}</td></tr>'
+            for ev in tl
+        )
+        tables_html.append(
+            '<h2>COM6 Serial Replay Milestones</h2>'
+            '<table><thead><tr><th>Line</th><th>Lane</th><th>Event</th><th>Detail</th></tr></thead>'
+            f'<tbody>{trows}</tbody></table>'
+        )
+    if isinstance(verdict.get("profiles"), dict):
+        trows = "".join(
+            f'<tr><td>{_esc(k)}</td>'
+            f'<td class="{"ok" if v.get("verdict") == "PASS" else "bad"}">{_esc(v.get("verdict"))}</td>'
+            f'<td>{_esc(v.get("checks_passed", 0))} pass / {_esc(v.get("checks_failed", 0))} fail</td></tr>'
+            for k, v in verdict["profiles"].items()
+        )
+        tables_html.append(
+            '<h2>Offline Single-Snapshot Profiles</h2>'
+            '<table><thead><tr><th>Profile</th><th>Verdict</th><th>Counts</th></tr></thead>'
+            f'<tbody>{trows}</tbody></table>'
+        )
+    if isinstance(verdict.get("series"), dict):
+        trows = "".join(
+            f'<tr><td>{_esc(k)}</td>'
+            f'<td class="{"ok" if v.get("verdict") == "PASS" else "bad"}">{_esc(v.get("verdict"))}</td>'
+            f'<td>{_esc(v.get("sample_count", 0))} samples ({_esc(v.get("checks_passed", 0))} pass)</td></tr>'
+            for k, v in verdict["series"].items()
+        )
+        tables_html.append(
+            '<h2>Offline Time-Series Suites</h2>'
+            '<table><thead><tr><th>Suite</th><th>Verdict</th><th>Samples</th></tr></thead>'
+            f'<tbody>{trows}</tbody></table>'
+        )
+    if isinstance(verdict.get("serial_profiles"), dict):
+        trows = "".join(
+            f'<tr><td>{_esc(k)}</td>'
+            f'<td class="{"ok" if v.get("verdict") == "PASS" else "bad"}">{_esc(v.get("verdict"))}</td>'
+            f'<td>boots={_esc(v.get("ready_boots", 0))} ssr={_esc(v.get("ssr_events", 0))} ({_esc(v.get("checks_passed", 0))} pass)</td></tr>'
+            for k, v in verdict["serial_profiles"].items()
+        )
+        tables_html.append(
+            '<h2>Offline COM6 Serial Replay Suites</h2>'
+            '<table><thead><tr><th>Serial Profile</th><th>Verdict</th><th>Summary</th></tr></thead>'
+            f'<tbody>{trows}</tbody></table>'
+        )
+    if isinstance(verdict.get("negative_guards"), dict):
+        trows = "".join(
+            f'<tr><td>{_esc(k)}</td>'
+            f'<td class="{"ok" if v == "CAUGHT" else "bad"}">{_esc(v)}</td></tr>'
+            for k, v in verdict["negative_guards"].items()
+        )
+        tables_html.append(
+            '<h2>Negative Tamper &amp; XSS Guards</h2>'
+            '<table><thead><tr><th>Tamper Case</th><th>Guard</th></tr></thead>'
+            f'<tbody>{trows}</tbody></table>'
+        )
+
+    return (
+        "<!DOCTYPE html>\n"
+        '<html lang="en">\n<head>\n<meta charset="utf-8">\n'
+        "<title>NX789J SM8750 MPSS Diagnostic Dashboard</title>\n"
+        "<style>\n"
+        "body{margin:0;padding:24px;background:#020617;color:#e2e8f0;font-family:-apple-system,Segoe UI,sans-serif;}\n"
+        ".wrap{max-width:960px;margin:0 auto;}\n"
+        ".hdr{display:flex;align-items:center;justify-content:space-between;margin-bottom:18px;}\n"
+        ".badge{padding:6px 14px;border-radius:999px;font-weight:700;color:#fff;font-size:13px;}\n"
+        ".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;margin:16px 0;}\n"
+        ".card{background:#0f172a;border:1px solid #1e293b;border-radius:10px;padding:12px 14px;}\n"
+        ".lbl{color:#94a3b8;font-size:11px;text-transform:uppercase;letter-spacing:.04em;}\n"
+        ".val{margin-top:6px;font-size:14px;font-weight:600;font-family:monospace;}\n"
+        ".chart{margin:14px 0;}\n"
+        ".err{background:#450a0a;border:1px solid #dc2626;border-radius:8px;padding:12px;margin:12px 0;font-family:monospace;}\n"
+        "h1{margin:0;font-size:20px;} h2{margin:22px 0 10px;font-size:15px;color:#cbd5e1;}\n"
+        "table{width:100%;border-collapse:collapse;background:#0f172a;border-radius:10px;overflow:hidden;font-size:12.5px;}\n"
+        "th,td{padding:8px 10px;border-bottom:1px solid #1e293b;text-align:left;font-family:monospace;}\n"
+        "th{background:#1e293b;color:#cbd5e1;} .ok{color:#4ade80;font-weight:700;} .bad{color:#f87171;font-weight:700;}\n"
+        ".foot{margin-top:20px;color:#64748b;font-size:11px;font-family:monospace;}\n"
+        "</style>\n</head>\n<body>\n<div class=\"wrap\">\n"
+        f'<div class="hdr"><h1>NX789J SM8750 MPSS Diagnostic Dashboard</h1>'
+        f'<span class="badge" style="background:{badge_bg}">{_esc(v_str)}</span></div>\n'
+        f"{err_html}\n"
+        f'<div class="grid">{card_html}</div>\n'
+        f'{"".join(svg_blocks)}\n'
+        f'{"".join(tables_html)}\n'
+        f'<div class="foot">schema={_esc(schema)} | readonly={_esc(verdict.get("readonly", True))} | zero_pii=enforced | lun5_writes=0</div>\n'
+        "</div>\n</body>\n</html>\n"
+    )
+
+
+def render_report_markdown(
+    verdict: dict[str, Any],
+    series_rows: list[dict[str, Any]] | None = None,
+    serial_timeline: list[dict[str, Any]] | None = None,
+) -> str:
+    """Render self-contained GitHub-Flavored Markdown MPSS morning report (pure LF)."""
+    v_str = str(verdict.get("verdict", "FAIL"))
+    schema = str(verdict.get("schema", VERIFY_SCHEMA))
+    mode = verdict.get("mode") or verdict.get("profile") or "single"
+
+    def md_cell(val: Any) -> str:
+        return str(val).replace("|", "\\|").replace("\r", "").replace("\n", " ")
+
+    lines = [
+        f"# NX789J SM8750 MPSS Diagnostic Report ({v_str})",
+        "",
+        f"- **Schema**: `{md_cell(schema)}`",
+        f"- **Verdict**: **{md_cell(v_str)}** (`readonly={verdict.get('readonly', True)}`, `zero_pii=enforced`, `lun5_writes=0`)",
+        f"- **Mode / Profile**: `{md_cell(mode)}`",
+        f"- **Checks**: `{verdict.get('checks_passed', 0)} PASS` / `{verdict.get('checks_failed', 0)} FAIL`",
+    ]
+    if verdict.get("error"):
+        lines.append(f"- **Error**: `{md_cell(verdict['error'])}`")
+
+    deltas = verdict.get("deltas")
+    if isinstance(deltas, dict):
+        lines.extend([
+            "",
+            "## Soak Series Deltas",
+            "",
+            "| Metric | Value |",
+            "| --- | --- |",
+            f"| Samples | `{verdict.get('sample_count', 0)}` |",
+            f"| Uptime Delta | `+{deltas.get('up_s')}s` |",
+            f"| SSR Crashes / Restarts Delta | `+{deltas.get('ssr_crashes', 0)}` / `+{deltas.get('ssr_total_restarts', 0)}` |",
+            f"| CE0 Brackets Delta | `+{deltas.get('ce0_brackets', 0)}` |",
+        ])
+
+    rows = _extract_series_rows(verdict, series_rows)
+    if rows:
+        lines.extend([
+            "",
+            "## Time-Series Telemetry",
+            "",
+            "| Frame | Up(s) | Dark/Wake | Proxy | CE0 | SUB 1 | SSR | Leak | EFS |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        ])
+        for i, r in enumerate(rows):
+            ph = hex(r["proxy_held"]) if isinstance(r.get("proxy_held"), int) else "-"
+            lines.append(
+                f"| f{r.get('index', i)} | `{r.get('up_s', '-')}` | `{'DARK' if r.get('dark_backoff') == 1 else 'WAKE'}` | "
+                f"`{ph}` | `{r.get('ce0_brackets', '-')}` | `{r.get('sub1_phase', '-')}/{r.get('sub1_en_after', '-')}/sk{r.get('sub1_skipped', '-')}` | "
+                f"`{r.get('ssr_total_restarts', '-')}/hr{r.get('ssr_healthy_resets', '-')}` | `{r.get('leak', '-')}` | `{r.get('efs_rc', '-')}` |"
+            )
+
+    tl = serial_timeline if serial_timeline is not None else (
+        verdict.get("timeline") if isinstance(verdict.get("timeline"), list) else []
+    )
+    if tl:
+        lines.extend([
+            "",
+            "## COM6 Serial Replay Milestones",
+            "",
+            "| Line | Lane | Event | Status | Detail |",
+            "| --- | --- | --- | --- | --- |",
+        ])
+        for ev in tl:
+            st = "OK" if ev.get("ok") else "FAULT"
+            lines.append(
+                f"| L{ev.get('line', '-')} | `{md_cell(ev.get('lane', '-'))}` | `{md_cell(ev.get('label', '-'))}` | **{st}** | {md_cell(ev.get('detail', ''))} |"
+            )
+
+    if isinstance(verdict.get("checks"), list) and verdict["checks"]:
+        lines.extend(["", "## Verification Checks", "", "| Check | Result | Detail |", "| --- | --- | --- |"])
+        for c in verdict["checks"]:
+            res = "PASS" if c.get("ok") else "FAIL"
+            lines.append(f"| `{md_cell(c.get('name', '?'))}` | **{res}** | {md_cell(c.get('detail', ''))} |")
+
+    if isinstance(verdict.get("profiles"), dict):
+        lines.extend(["", "## Offline Profiles", "", "| Profile | Verdict | Checks |", "| --- | --- | --- |"])
+        for k, v in verdict["profiles"].items():
+            lines.append(f"| `{md_cell(k)}` | **{md_cell(v.get('verdict'))}** | `{v.get('checks_passed', 0)}/{v.get('checks_failed', 0)}` |")
+
+    if isinstance(verdict.get("series"), dict):
+        lines.extend(["", "## Offline Time-Series Suites", "", "| Suite | Verdict | Samples |", "| --- | --- | --- |"])
+        for k, v in verdict["series"].items():
+            lines.append(f"| `{md_cell(k)}` | **{md_cell(v.get('verdict'))}** | `{v.get('sample_count', 0)}` ({v.get('checks_passed', 0)} pass) |")
+
+    if isinstance(verdict.get("serial_profiles"), dict):
+        lines.extend(["", "## Offline COM6 Serial Replay Suites", "", "| Serial Profile | Verdict | Boots / SSR |", "| --- | --- | --- |"])
+        for k, v in verdict["serial_profiles"].items():
+            lines.append(f"| `{md_cell(k)}` | **{md_cell(v.get('verdict'))}** | boots={v.get('ready_boots', 0)}, ssr={v.get('ssr_events', 0)} |")
+
+    if isinstance(verdict.get("negative_guards"), dict):
+        lines.extend(["", "## Negative Tamper & XSS Guards", "", "| Tamper Case | Guard |", "| --- | --- |"])
+        for k, v in verdict["negative_guards"].items():
+            lines.append(f"| `{md_cell(k)}` | **{md_cell(v)}** |")
+
+    return "\n".join(lines) + "\n"
+
+
+def _write_optional_outputs(
+    verdict: dict[str, Any],
+    json_out: str | None,
+    report_html: str | None,
+    report_md: str | None,
+    series_rows: list[dict[str, Any]] | None = None,
+    serial_timeline: list[dict[str, Any]] | None = None,
+) -> str:
+    out_s = json.dumps(verdict, ensure_ascii=False, indent=2) + "\n"
+    if json_out:
+        p = Path(json_out)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(out_s, encoding="utf-8", newline="\n")
+    if report_html:
+        p = Path(report_html)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(
+            render_report_html(verdict, series_rows=series_rows, serial_timeline=serial_timeline),
+            encoding="utf-8",
+            newline="\n",
+        )
+    if report_md:
+        p = Path(report_md)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(
+            render_report_markdown(verdict, series_rows=series_rows, serial_timeline=serial_timeline),
+            encoding="utf-8",
+            newline="\n",
+        )
+    return out_s
+
+
 def run_offline_suite(fixture: str) -> dict[str, Any]:
     if fixture == "series-all":
         return run_offline_series_suite()
+    if fixture == "serial-all":
+        return run_offline_serial_suite()
     if fixture != "all":
         m1, m2, efs_rc = _make_fixture(fixture)
         return verify_mpss_snapshot(m1, m2, efs_rc, expect_profile=fixture)
@@ -1391,6 +2735,70 @@ def run_offline_suite(fixture: str) -> dict[str, Any]:
         all_ok = False
     neg_results.update(series_suite["negative_guards"])
 
+    serial_suite = run_offline_serial_suite()
+    total_passed += serial_suite["checks_passed"]
+    total_failed += serial_suite["checks_failed"]
+    if serial_suite["verdict"] != "PASS":
+        all_ok = False
+    neg_results.update(serial_suite["negative_guards"])
+
+    # Wave 10: Zero-CDN offline HTML/SVG & Markdown exporter + strict XSS escaping self-check
+    rep_checks_ok = True
+    snap_v = verify_mpss_snapshot(*_make_fixture("ssr-recovered"), expect_profile="ssr-recovered")
+    ser_v = verify_mpss_series(_make_series_fixture("ssr-recovery-transition"), series_profile="ssr-recovery-transition")
+    com6_v = verify_mpss_serial_log(_make_serial_fixture("ssr-recovered"), serial_profile="ssr-recovered")
+    for rep_v in (snap_v, ser_v, com6_v):
+        h_out = render_report_html(rep_v)
+        m_out = render_report_markdown(rep_v)
+        ok_one = (
+            h_out.startswith("<!DOCTYPE html>\n")
+            and "<svg " in h_out
+            and "\r" not in h_out
+            and "\r" not in m_out
+            and "http://" not in h_out.lower()
+            and "https://" not in h_out.lower()
+            and "<script" not in h_out.lower()
+            and "# NX789J SM8750 MPSS Diagnostic Report" in m_out
+        )
+        if ok_one:
+            total_passed += 1
+        else:
+            total_failed += 1
+            rep_checks_ok = False
+            all_ok = False
+    results["offline-report-exporters"] = {
+        "verdict": "PASS" if rep_checks_ok else "FAIL",
+        "checks_passed": 3 if rep_checks_ok else 0,
+        "checks_failed": 0 if rep_checks_ok else 3,
+    }
+
+    xss_payload = '<script>alert("xss")</script><img src=x onerror=alert(1)>'
+    xss_verdict = {
+        "schema": VERIFY_SCHEMA,
+        "verdict": "FAIL",
+        "readonly": True,
+        "profile": xss_payload,
+        "error": xss_payload,
+        "checks_passed": 0,
+        "checks_failed": 1,
+        "checks": [{"name": "xss_probe", "ok": False, "detail": xss_payload}],
+    }
+    xss_html = render_report_html(xss_verdict)
+    xss_caught = (
+        "<script" not in xss_html.lower()
+        and "<img " not in xss_html.lower()
+        and "&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;" in xss_html
+        and "\r" not in xss_html
+        and "http://" not in xss_html.lower()
+        and "https://" not in xss_html.lower()
+    )
+    neg_results["tamper_report_xss_escaped"] = "CAUGHT" if xss_caught else "MISSED"
+    if xss_caught:
+        total_passed += 1
+    else:
+        total_failed += 1
+        all_ok = False
+
     return {
         "schema": VERIFY_SCHEMA,
         "verdict": "PASS" if all_ok else "FAIL",
@@ -1400,22 +2808,35 @@ def run_offline_suite(fixture: str) -> dict[str, Any]:
         "checks_failed": total_failed,
         "profiles": results,
         "series": series_suite["series"],
+        "serial_profiles": serial_suite["serial_profiles"],
         "negative_guards": neg_results,
     }
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Zero-write NX789J MPSS acceptance verifier (Wave 6-9).")
+    ap = argparse.ArgumentParser(description="Zero-write NX789J MPSS acceptance verifier (Wave 6-10).")
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument(
         "--offline-fixture",
-        choices=("all", "series-all", "healthy-resident", "dark-soak", "ssr-recovered", "dsds-active", "single-sim-skip", "handover-fallback"),
+        choices=(
+            "all",
+            "series-all",
+            "serial-all",
+            "healthy-resident",
+            "dark-soak",
+            "ssr-recovered",
+            "dsds-active",
+            "single-sim-skip",
+            "handover-fallback",
+        ),
         help="Run deterministic offline fixture verification (host CI).",
     )
     src.add_argument("--stdin", action="store_true", help="Read hw.nx789j_mpss_{m1,m2,verify_efs} capture from stdin.")
     src.add_argument("--m2-file", help="Path to captured hw.nx789j_mpss_m2 output file.")
     src.add_argument("--series-file", metavar="PATH", help="Path to multi-sample JSON/NDJSON/delimited MPSS capture.")
     src.add_argument("--series-stdin", action="store_true", help="Read multi-sample MPSS soak series from stdin.")
+    src.add_argument("--serial-log", metavar="PATH", help="Path to read-only COM6 MPSS boot/SSR/IMS serial replay log.")
+    src.add_argument("--serial-stdin", action="store_true", help="Read COM6 MPSS boot/SSR/IMS serial replay log from stdin.")
     src.add_argument("--com7", help="Serial port (e.g. COM7) for Coordinator's strictly read-only live verification.")
 
     ap.add_argument("--m1-file", help="Optional path to captured hw.nx789j_mpss_m1 output file.")
@@ -1436,19 +2857,42 @@ def main(argv: list[str] | None = None) -> int:
         default="any",
         help="Expected multi-sample soak profile to enforce.",
     )
+    ap.add_argument(
+        "--serial-profile",
+        choices=VALID_SERIAL_PROFILES,
+        default="any",
+        help="Expected COM6 serial replay profile to enforce.",
+    )
     ap.add_argument("--max-ssr-delta", type=int, default=1, help="Max allowed new SSR crashes/restarts across a soak series.")
+    ap.add_argument("--max-ssr-events", type=int, default=2, help="Max allowed bounded SSR recovery events in a serial log.")
     ap.add_argument("--json-out", help="Optional path to write the strict JSON verdict.")
+    ap.add_argument("--report-html", help="Optional path to write standalone offline HTML diagnostic dashboard (inline SVG, pure LF).")
+    ap.add_argument("--report-md", help="Optional path to write standalone GitHub-Flavored Markdown diagnostic report (pure LF).")
     args = ap.parse_args(argv)
 
+    rep_series_rows: list[dict[str, Any]] | None = None
+    rep_serial_tl: list[dict[str, Any]] | None = None
     try:
         if args.offline_fixture:
             verdict = run_offline_suite(args.offline_fixture)
+            if args.report_html or args.report_md:
+                if args.offline_fixture in ("all", "series-all"):
+                    demo_ser = verify_mpss_series(_make_series_fixture("ssr-recovery-transition"), series_profile="ssr-recovery-transition")
+                    rep_series_rows = _extract_series_rows(demo_ser)
+                if args.offline_fixture in ("all", "serial-all"):
+                    demo_com6 = verify_mpss_serial_log(_make_serial_fixture("ssr-recovered"), serial_profile="ssr-recovered")
+                    rep_serial_tl = demo_com6.get("timeline")
         elif args.series_file:
             samples = parse_mpss_series_stream(Path(args.series_file).read_text(encoding="utf-8"))
             verdict = verify_mpss_series(samples, series_profile=args.series_profile, max_ssr_delta=args.max_ssr_delta)
         elif args.series_stdin:
             samples = parse_mpss_series_stream(sys.stdin.read())
             verdict = verify_mpss_series(samples, series_profile=args.series_profile, max_ssr_delta=args.max_ssr_delta)
+        elif args.serial_log:
+            raw_log = Path(args.serial_log).read_text(encoding="utf-8", errors="replace")
+            verdict = verify_mpss_serial_log(raw_log, serial_profile=args.serial_profile, max_ssr_events=args.max_ssr_events)
+        elif args.serial_stdin:
+            verdict = verify_mpss_serial_log(sys.stdin.read(), serial_profile=args.serial_profile, max_ssr_events=args.max_ssr_events)
         elif args.stdin:
             em1, em2, eefs = extract_mpss_stream(sys.stdin.read())
             m1_txt = Path(args.m1_file).read_text(encoding="utf-8").strip() if args.m1_file else em1
@@ -1466,21 +2910,27 @@ def main(argv: list[str] | None = None) -> int:
         else:
             verdict = run_com7_live(args.com7, args.hot_py, args.expect_profile, args.timeout)
     except Exception as exc:
+        err_schema = (
+            SERIAL_SCHEMA if (args.serial_log or args.serial_stdin)
+            else (SERIES_SCHEMA if (args.series_file or args.series_stdin or args.com7_series is not None) else VERIFY_SCHEMA)
+        )
         verdict = {
-            "schema": SERIES_SCHEMA if (args.series_file or args.series_stdin or args.com7_series is not None) else VERIFY_SCHEMA,
+            "schema": err_schema,
             "verdict": "FAIL",
             "readonly": True,
             "error": str(exc),
         }
-        out_s = json.dumps(verdict, ensure_ascii=False, indent=2) + "\n"
-        if args.json_out:
-            Path(args.json_out).write_text(out_s, encoding="utf-8", newline="\n")
+        out_s = _write_optional_outputs(
+            verdict, args.json_out, args.report_html, args.report_md,
+            series_rows=rep_series_rows, serial_timeline=rep_serial_tl,
+        )
         sys.stdout.write(out_s)
         return 2
 
-    out_s = json.dumps(verdict, ensure_ascii=False, indent=2) + "\n"
-    if args.json_out:
-        Path(args.json_out).write_text(out_s, encoding="utf-8", newline="\n")
+    out_s = _write_optional_outputs(
+        verdict, args.json_out, args.report_html, args.report_md,
+        series_rows=rep_series_rows, serial_timeline=rep_serial_tl,
+    )
     sys.stdout.write(out_s)
     return 0 if verdict.get("verdict") == "PASS" else 1
 

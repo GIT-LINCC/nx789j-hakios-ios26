@@ -1878,7 +1878,7 @@ def check_static_invariants() -> None:
     assert "mpss_tftp_guard_before_poll(" in modem_code
     assert "mpss_tftp_guard_after_poll(" in modem_code
 
-    # 3e. Wave 8 readonly live verifier hygiene & zero-write invariant
+    # 3e. Wave 8-10 readonly live verifier hygiene, serial replay & zero-CDN report invariants
     assert VERIFY_LIVE_PY.is_file(), "missing Wave 8 scripts/kernel/verify_mpss_live.py!"
     py_compile.compile(str(VERIFY_LIVE_PY), doraise=True)
     vtxt = VERIFY_LIVE_PY.read_text(encoding="utf-8")
@@ -1886,7 +1886,10 @@ def check_static_invariants() -> None:
     assert "redwood_ufs_write" not in vtxt and "sysctl -w" not in vtxt, "verify_mpss_live.py must be strictly readonly!"
     assert 'VERIFY_SCHEMA = "nx789j.mpss.verify.v1"' in vtxt
     assert 'SERIES_SCHEMA = "nx789j.mpss.series.v1"' in vtxt
+    assert 'SERIAL_SCHEMA = "nx789j.mpss.serial.v1"' in vtxt
     assert "READONLY_ALLOWED_SYSCTLS" in vtxt and "def run_com7_series(" in vtxt
+    assert "def verify_mpss_serial_log(" in vtxt and "def render_report_html(" in vtxt and "def render_report_markdown(" in vtxt
+    assert "html.escape(" in vtxt
 
     # 4. GNSS coexistence: either natively inlined 8/8 hooks or gps-hook-t116.patch --fuzz=0 clean apply
     if "redwood_gps_init(" in modem_c_txt:
