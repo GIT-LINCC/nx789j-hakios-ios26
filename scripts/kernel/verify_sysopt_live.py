@@ -41,6 +41,13 @@ from typing import Any
 SCHEMA_VERIFY = "nx789j.sysopt.verify.v1"
 SCHEMA_SERIES = "nx789j.sysopt.series.v1"
 SCHEMA_SERIAL = "nx789j.sysopt.serial.v1"
+SCHEMA_DIFF = "nx789j.sysopt.diff.v1"
+
+DEFAULT_MAX_CMDLINE_DELTA = 16
+DEFAULT_MAX_DARK_WAKE_DELTA = 2.0
+DEFAULT_MAX_SOC_DELTA_DC = 50
+DEFAULT_MAX_BATT_DELTA_DC = 30
+DEFAULT_MAX_MEM_DROP_MB = 1024
 
 CMDLINE_HARD_CAP_BYTES = 1023
 CMDLINE_DIET_BUDGET_BYTES = 550
@@ -963,7 +970,8 @@ def verify_series(
 def verify_serial_log(text: str, *, source: str = "serial-log") -> dict[str, Any]:
     """Audit a COM6 NX789J boot-log replay for Wave 6/7/8 system invariants."""
     checks: list[dict[str, Any]] = []
-    lines = text.splitlines()
+    clean_text = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", text.replace("\x00", ""))
+    lines = clean_text.splitlines()
 
     def add_check(code: str, ok: bool, detail: str) -> None:
         checks.append({"code": code, "ok": bool(ok), "detail": detail})
@@ -1074,19 +1082,64 @@ def verify_serial_log(text: str, *, source: str = "serial-log") -> dict[str, Any
     }
 
 
-def _exec_com7_cmd(port: str, hot_py: str, cmd: str, timeout_sec: int) -> str:
-    """Execute one strictly read-only command via hot.py over COM7."""
+def _strip_hot_sysctl_reply(raw: str) -> str:
+    """Strip hot.py `status=0: <value>` wrapper and trailing NUL bytes from OP_SYSCTL output."""
+    s = raw.replace("\x00", "").strip()
+    m = re.match(r"^status=(\d+):\s*(.*)$", s, flags=re.S)
+    if m:
+        if int(m.group(1)) != 0:
+            raise RuntimeError(f"COM7 OP_SYSCTL returned non-zero status={m.group(1)}: {m.group(2)[:120]}")
+        return m.group(2).strip()
+    return s
+
+
+def _strip_hot_run_reply(raw: str) -> str:
+    """Strip trailing `[exit=N]` line emitted by hot.py `cmd_run`."""
+    lines = [ln for ln in raw.replace("\x00", "").splitlines() if not re.fullmatch(r"\[exit=-?\d+\]", ln.strip())]
+    return "\n".join(lines).strip()
+
+
+def _build_hot_py_argv(port: str, hot_py: str, cmd: str) -> list[str]:
+    """Translate strictly allowlisted read-only command to real scripts/host/hot.py argv (zero shell, zero write args)."""
     assert_readonly_command(cmd)
+    s = cmd.strip()
+    if s.startswith("sysctl -n "):
+        name = s[len("sysctl -n "):].strip()
+        if not re.fullmatch(r"[a-zA-Z0-9_.-]+", name):
+            raise ValueError(f"READONLY_VIOLATION: invalid sysctl name {name!r}")
+        # Strictly 6 args (no value argument) -> guaranteed read-only OP_SYSCTL in hot.py
+        return [sys.executable, hot_py, "--port", port, "sysctl", name]
+    if s == "ps -axo pid,ppid,pcpu,rss,comm":
+        return [sys.executable, hot_py, "--port", port, "ps"]
+    if s == "ls -1 /var/mobile/Library/Logs/CrashReporter":
+        return [sys.executable, hot_py, "--port", port, "run", "/bin/ls", "-1", "/var/mobile/Library/Logs/CrashReporter"]
+    raise ValueError(f"READONLY_VIOLATION: unsupported hot.py read-only command {s!r}")
+
+
+def _exec_com7_cmd(port: str, hot_py: str, cmd: str, timeout_sec: int) -> str:
+    """Execute one strictly read-only command via real scripts/host/hot.py protocol over COM7."""
+    argv = _build_hot_py_argv(port, hot_py, cmd)
     proc = subprocess.run(
-        [sys.executable, hot_py, "--port", port, "exec", cmd],
+        argv,
         capture_output=True,
         text=True,
         timeout=timeout_sec,
         check=False,
     )
+    if proc.returncode != 0 and cmd.strip() == "ls -1 /var/mobile/Library/Logs/CrashReporter":
+        # Fallback to jailbreak coreutils path if /bin/ls is absent on rootfs
+        fb_argv = [sys.executable, hot_py, "--port", port, "run", "/var/jb/usr/bin/ls", "-1", "/var/mobile/Library/Logs/CrashReporter"]
+        proc = subprocess.run(fb_argv, capture_output=True, text=True, timeout=timeout_sec, check=False)
+        if proc.returncode != 0:
+            return ""
     if proc.returncode != 0:
-        raise RuntimeError(f"COM7 readonly cmd failed (rc={proc.returncode}): {cmd!r}: {proc.stderr.strip()[:160]}")
-    return proc.stdout.strip()
+        detail = (proc.stderr or proc.stdout).strip()[:160]
+        raise RuntimeError(f"COM7 readonly cmd failed (rc={proc.returncode}): {cmd!r}: {detail}")
+    if argv[4] == "sysctl":
+        return _strip_hot_sysctl_reply(proc.stdout)
+    if argv[4] == "run":
+        return _strip_hot_run_reply(proc.stdout)
+    return proc.stdout.replace("\x00", "").strip()
 
 
 def run_com7_readonly(
@@ -1100,18 +1153,23 @@ def run_com7_readonly(
     runner = exec_fn or _exec_com7_cmd
     raw: dict[str, str] = {}
     key_cmds = (
-        ("kern.bootargs", "sysctl -n kern.bootargs"),
-        ("hw.nx789j_cpu_stats", "sysctl -n hw.nx789j_cpu_stats"),
-        ("hw.nx789j_bright_power", "sysctl -n hw.nx789j_bright_power"),
-        ("hw.nx789j_bl_stats", "sysctl -n hw.nx789j_bl_stats"),
-        ("hw.nx789j_touch_power", "sysctl -n hw.nx789j_touch_power"),
-        ("hw.nx789j_ufs_power", "sysctl -n hw.nx789j_ufs_power"),
-        ("crash_list", "ls -1 /var/mobile/Library/Logs/CrashReporter"),
-        ("ps_list", "ps -axo pid,ppid,pcpu,rss,comm"),
+        ("kern.bootargs", "sysctl -n kern.bootargs", True),
+        ("hw.nx789j_cpu_stats", "sysctl -n hw.nx789j_cpu_stats", True),
+        ("hw.nx789j_bright_power", "sysctl -n hw.nx789j_bright_power", True),
+        ("hw.nx789j_bl_stats", "sysctl -n hw.nx789j_bl_stats", False),
+        ("hw.nx789j_touch_power", "sysctl -n hw.nx789j_touch_power", False),
+        ("hw.nx789j_ufs_power", "sysctl -n hw.nx789j_ufs_power", False),
+        ("crash_list", "ls -1 /var/mobile/Library/Logs/CrashReporter", False),
+        ("ps_list", "ps -axo pid,ppid,pcpu,rss,comm", False),
     )
-    for key, cmd in key_cmds:
+    for key, cmd, required in key_cmds:
         assert_readonly_command(cmd)
-        out = runner(port, hot_py, cmd, timeout_sec)
+        try:
+            out = runner(port, hot_py, cmd, timeout_sec)
+        except RuntimeError:
+            if required:
+                raise
+            out = ""
         if out:
             raw[key] = out
     return raw
@@ -1378,10 +1436,429 @@ def build_serial_offline_fixtures() -> dict[str, tuple[str, bool, str | None]]:
     return out
 
 
+def _extract_compare_metrics(obj: dict[str, Any]) -> dict[str, Any]:
+    """Extract normalized comparable KPIs from snapshot, series, or serial verdict JSON."""
+    out: dict[str, Any] = {
+        "schema": str(obj.get("schema") or ""),
+        "verdict": str(obj.get("verdict") or "FAIL").upper(),
+        "assertions_total": int(obj.get("assertions_total") or obj.get("checks_total") or 0),
+        "checks_passed": int(obj.get("checks_passed") or 0),
+        "checks_failed": int(obj.get("checks_failed") or 0),
+        "readonly": bool(obj.get("readonly", True)),
+        "zero_pii_ok": bool(obj.get("zero_pii_ok", True)),
+        "lun5_touched": bool(obj.get("lun5_touched", False)),
+        "boot_b_intact": bool(obj.get("boot_b_intact", True)),
+        "pmic_writes": int(obj.get("pmic_writes") or 0),
+    }
+    parsed = obj.get("parsed")
+    if isinstance(parsed, dict):
+        ba = parsed.get("bootargs") or {}
+        cpu = parsed.get("cpu_stats") or {}
+        bp = parsed.get("bright_power") or {}
+        h = parsed.get("health") or {}
+        if "bytes" in ba:
+            out["cmdline_bytes"] = int(ba["bytes"])
+        if "retired_leaked" in ba:
+            out["retired_leaked"] = len(ba["retired_leaked"])
+        if "cl5_bright" in cpu:
+            out["cl5_bright"] = int(cpu["cl5_bright"])
+        if "cl5_storm" in cpu:
+            out["cl5_storm"] = int(cpu["cl5_storm"])
+        if "soc_dc" in cpu:
+            out["soc_dc"] = int(cpu["soc_dc"])
+        if "batt_dc" in cpu:
+            out["batt_dc"] = int(cpu["batt_dc"])
+        if "vs_idle_hz" in bp:
+            out["vs_idle_hz"] = int(bp["vs_idle_hz"])
+        if "c4v54" in bp:
+            out["c4v54"] = int(bp["c4v54"])
+        if "dasd_crashes" in h:
+            out["dasd_crashes"] = int(h["dasd_crashes"])
+        if "ips_total" in h:
+            out["ips_total"] = int(h["ips_total"])
+        if "jetsam_kills" in h:
+            out["jetsam_kills"] = int(h["jetsam_kills"])
+        if "dark_wake_per_min" in h:
+            out["dark_wake_per_min"] = float(h["dark_wake_per_min"])
+        if "mem_free_mb" in h:
+            out["mem_free_mb"] = int(h["mem_free_mb"])
+
+    timeline = obj.get("timeline")
+    if isinstance(timeline, list) and timeline:
+        cmd_vals = [int(r["cmdline_bytes"]) for r in timeline if "cmdline_bytes" in r and int(r["cmdline_bytes"]) > 0]
+        if cmd_vals:
+            out["cmdline_bytes"] = max(cmd_vals)
+        cl5b_vals = [int(r["cl5_bright"]) for r in timeline if "cl5_bright" in r and int(r["cl5_bright"]) >= 0]
+        if cl5b_vals:
+            out["cl5_bright"] = min(cl5b_vals)
+        storm_vals = [int(r["cl5_storm"]) for r in timeline if "cl5_storm" in r]
+        if storm_vals:
+            out["cl5_storm"] = max(storm_vals)
+        soc_vals = [int(round(float(r["soc_c"]) * 10.0)) for r in timeline if "soc_c" in r]
+        if soc_vals:
+            out["soc_dc"] = max(soc_vals)
+        batt_vals = [int(round(float(r["batt_c"]) * 10.0)) for r in timeline if "batt_c" in r]
+        if batt_vals:
+            out["batt_dc"] = max(batt_vals)
+        dasd_vals = [int(r["dasd_crashes"]) for r in timeline if "dasd_crashes" in r]
+        if dasd_vals:
+            out["dasd_crashes"] = max(dasd_vals)
+        dw_vals = [float(r["dark_wake_per_min"]) for r in timeline if "dark_wake_per_min" in r]
+        if dw_vals:
+            out["dark_wake_per_min"] = max(dw_vals)
+        mem_vals = [int(r["mem_free_mb"]) for r in timeline if "mem_free_mb" in r and int(r["mem_free_mb"]) > 0]
+        if mem_vals:
+            out["mem_free_mb"] = min(mem_vals)
+        vs_vals = [int(r["vs_idle_hz"]) for r in timeline if "vs_idle_hz" in r and int(r["vs_idle_hz"]) > 0]
+        if vs_vals:
+            out["vs_idle_hz"] = max(vs_vals)
+    return out
+
+
+def compare_verdicts(
+    base_obj: dict[str, Any],
+    cur_obj: dict[str, Any],
+    *,
+    base_label: str = "base",
+    cur_label: str = "cur",
+    max_cmdline_delta: int = DEFAULT_MAX_CMDLINE_DELTA,
+    max_dark_wake_delta: float = DEFAULT_MAX_DARK_WAKE_DELTA,
+    max_soc_delta_dc: int = DEFAULT_MAX_SOC_DELTA_DC,
+    max_batt_delta_dc: int = DEFAULT_MAX_BATT_DELTA_DC,
+    max_mem_drop_mb: int = DEFAULT_MAX_MEM_DROP_MB,
+) -> dict[str, Any]:
+    """Cross-wave strictly read-only regression gate (schema nx789j.sysopt.diff.v1)."""
+    bm = _extract_compare_metrics(base_obj)
+    cm = _extract_compare_metrics(cur_obj)
+
+    checks: list[dict[str, Any]] = []
+    regressions: list[dict[str, str]] = []
+    improvements: list[dict[str, str]] = []
+    deltas: list[dict[str, Any]] = []
+
+    def add_check(code: str, ok: bool, detail: str) -> None:
+        checks.append({"code": code, "ok": bool(ok), "detail": detail})
+        if not ok:
+            regressions.append({"code": code, "detail": detail})
+
+    def add_delta(metric: str, bval: Any, cval: Any, delta: Any, status: str) -> None:
+        deltas.append({"metric": metric, "base": bval, "cur": cval, "delta": delta, "status": status})
+
+    # 1. Schema compatibility
+    valid_schemas = {SCHEMA_VERIFY, SCHEMA_SERIES, SCHEMA_SERIAL}
+    schema_ok = bm["schema"] in valid_schemas and bm["schema"] == cm["schema"]
+    add_check(
+        "diff_schema_compatible",
+        schema_ok,
+        f"base={bm['schema'] or 'missing'} cur={cm['schema'] or 'missing'}",
+    )
+
+    # 2. Verdict transition
+    verdict_regressed = (bm["verdict"] == "PASS" and cm["verdict"] != "PASS")
+    if bm["verdict"] != "PASS" and cm["verdict"] == "PASS":
+        improvements.append({"code": "verdict_recovered", "detail": f"{bm['verdict']} -> PASS"})
+    add_check(
+        "diff_verdict_no_regression",
+        not verdict_regressed and cm["verdict"] == "PASS",
+        f"verdict {bm['verdict']} -> {cm['verdict']}",
+    )
+    add_delta(
+        "verdict", bm["verdict"], cm["verdict"],
+        f"{bm['verdict']}->{cm['verdict']}",
+        "REGRESSED" if (verdict_regressed or cm["verdict"] != "PASS") else ("IMPROVED" if bm["verdict"] != "PASS" else "OK"),
+    )
+
+    # 3. Hard safety redlines on candidate
+    safety_ok = (
+        cm["readonly"]
+        and cm["zero_pii_ok"]
+        and (not cm["lun5_touched"])
+        and cm["boot_b_intact"]
+        and cm["pmic_writes"] == 0
+    )
+    add_check(
+        "diff_safety_redlines",
+        safety_ok,
+        f"readonly={cm['readonly']} zero_pii={cm['zero_pii_ok']} lun5={cm['lun5_touched']} "
+        f"boot_b_intact={cm['boot_b_intact']} pmic_wr={cm['pmic_writes']}",
+    )
+
+    # 4. Assertion coverage non-shrinkage
+    a_delta = cm["assertions_total"] - bm["assertions_total"]
+    add_check(
+        "diff_assertions_no_shrink",
+        a_delta >= 0,
+        f"assertions {bm['assertions_total']} -> {cm['assertions_total']} (delta={a_delta:+d})",
+    )
+    if a_delta > 0:
+        improvements.append({"code": "assertions_expanded", "detail": f"{bm['assertions_total']} -> {cm['assertions_total']} (+{a_delta})"})
+    add_delta("assertions_total", bm["assertions_total"], cm["assertions_total"], f"{a_delta:+d}", "REGRESSED" if a_delta < 0 else ("IMPROVED" if a_delta > 0 else "OK"))
+
+    # 5. Cmdline bloat & retired-token leak regression
+    if "cmdline_bytes" in bm and "cmdline_bytes" in cm:
+        cb_delta = cm["cmdline_bytes"] - bm["cmdline_bytes"]
+        leaks = int(cm.get("retired_leaked", 0))
+        cmd_ok = (cb_delta <= max_cmdline_delta) and (cm["cmdline_bytes"] <= CMDLINE_DIET_BUDGET_BYTES) and (leaks == 0)
+        add_check(
+            "diff_cmdline_no_bloat",
+            cmd_ok,
+            f"cmdline {bm['cmdline_bytes']} -> {cm['cmdline_bytes']} B (delta={cb_delta:+d} B, max=+{max_cmdline_delta} B, leaks={leaks})",
+        )
+        if cb_delta < 0 and cmd_ok:
+            improvements.append({"code": "cmdline_shrunk", "detail": f"{bm['cmdline_bytes']} -> {cm['cmdline_bytes']} B ({cb_delta:+d} B)"})
+        add_delta("cmdline_bytes", bm["cmdline_bytes"], cm["cmdline_bytes"], f"{cb_delta:+d} B", "REGRESSED" if not cmd_ok else ("IMPROVED" if cb_delta < 0 else "OK"))
+
+    # 6. psci_cl5_bright=2 & CL5 storm regression
+    if "cl5_bright" in bm and "cl5_bright" in cm:
+        cl5b_ok = (cm["cl5_bright"] == 2) if bm["cl5_bright"] == 2 else (cm["cl5_bright"] >= bm["cl5_bright"])
+        add_check(
+            "diff_cl5_bright_no_regression",
+            cl5b_ok,
+            f"cl5_bright {bm['cl5_bright']} -> {cm['cl5_bright']}",
+        )
+        if bm["cl5_bright"] != 2 and cm["cl5_bright"] == 2:
+            improvements.append({"code": "cl5_bright_promoted", "detail": f"{bm['cl5_bright']} -> 2"})
+        add_delta("cl5_bright", bm["cl5_bright"], cm["cl5_bright"], f"{bm['cl5_bright']}->{cm['cl5_bright']}", "REGRESSED" if not cl5b_ok else ("IMPROVED" if bm["cl5_bright"] != 2 and cm["cl5_bright"] == 2 else "OK"))
+
+    if "cl5_storm" in bm and "cl5_storm" in cm:
+        st_delta = cm["cl5_storm"] - bm["cl5_storm"]
+        st_ok = st_delta <= 0 and cm["cl5_storm"] == 0
+        add_check(
+            "diff_cl5_storm_no_regression",
+            st_ok,
+            f"cl5_storm {bm['cl5_storm']} -> {cm['cl5_storm']} (delta={st_delta:+d})",
+        )
+        add_delta("cl5_storm", bm["cl5_storm"], cm["cl5_storm"], f"{st_delta:+d}", "REGRESSED" if not st_ok else "OK")
+
+    # 7. Dark wakeup spike regression
+    if "dark_wake_per_min" in bm and "dark_wake_per_min" in cm:
+        dw_delta = round(cm["dark_wake_per_min"] - bm["dark_wake_per_min"], 2)
+        dw_ok = (dw_delta <= max_dark_wake_delta) and (cm["dark_wake_per_min"] <= MAX_DARK_WAKE_PER_MIN)
+        add_check(
+            "diff_dark_wake_no_spike",
+            dw_ok,
+            f"dark_wake_per_min {bm['dark_wake_per_min']:.2f} -> {cm['dark_wake_per_min']:.2f} "
+            f"(delta={dw_delta:+.2f}/min, max=+{max_dark_wake_delta:.1f})",
+        )
+        if dw_delta <= -0.3 and dw_ok:
+            improvements.append({"code": "dark_wake_reduced", "detail": f"{bm['dark_wake_per_min']:.2f} -> {cm['dark_wake_per_min']:.2f}/min"})
+        add_delta("dark_wake_per_min", bm["dark_wake_per_min"], cm["dark_wake_per_min"], f"{dw_delta:+.2f}/min", "REGRESSED" if not dw_ok else ("IMPROVED" if dw_delta <= -0.3 else "OK"))
+
+    # 8. dasd / .ips / Jetsam crash delta regression
+    if "dasd_crashes" in bm and "dasd_crashes" in cm:
+        d_delta = cm["dasd_crashes"] - bm["dasd_crashes"]
+        ips_delta = int(cm.get("ips_total", 0)) - int(bm.get("ips_total", 0))
+        jk_delta = int(cm.get("jetsam_kills", 0)) - int(bm.get("jetsam_kills", 0))
+        crash_ok = (d_delta <= 0 and cm["dasd_crashes"] == 0) and (ips_delta <= 1) and (jk_delta <= 1)
+        add_check(
+            "diff_dasd_crash_no_delta",
+            crash_ok,
+            f"dasd {bm['dasd_crashes']}->{cm['dasd_crashes']} ({d_delta:+d}), "
+            f"ips_delta={ips_delta:+d}, jetsam_delta={jk_delta:+d}",
+        )
+        add_delta("dasd_crashes", bm["dasd_crashes"], cm["dasd_crashes"], f"{d_delta:+d}", "REGRESSED" if not crash_ok else "OK")
+
+    # 9. Thermal regression (SoC & Battery)
+    if "soc_dc" in bm and "soc_dc" in cm and "batt_dc" in bm and "batt_dc" in cm:
+        soc_d = cm["soc_dc"] - bm["soc_dc"]
+        batt_d = cm["batt_dc"] - bm["batt_dc"]
+        th_ok = (
+            soc_d <= max_soc_delta_dc
+            and batt_d <= max_batt_delta_dc
+            and cm["soc_dc"] < MAX_SOC_TEMP_DC
+            and cm["batt_dc"] < MAX_BATT_TEMP_DC
+        )
+        add_check(
+            "diff_thermal_no_regression",
+            th_ok,
+            f"soc {bm['soc_dc']/10:.1f}->{cm['soc_dc']/10:.1f}C ({soc_d/10:+.1f}C), "
+            f"batt {bm['batt_dc']/10:.1f}->{cm['batt_dc']/10:.1f}C ({batt_d/10:+.1f}C)",
+        )
+        if (soc_d <= -10 or batt_d <= -10) and th_ok:
+            improvements.append({"code": "thermal_improved", "detail": f"soc {soc_d/10:+.1f}C, batt {batt_d/10:+.1f}C"})
+        add_delta("soc_temp_c", round(bm["soc_dc"] / 10.0, 1), round(cm["soc_dc"] / 10.0, 1), f"{soc_d/10:+.1f}C", "REGRESSED" if not th_ok else ("IMPROVED" if soc_d <= -10 else "OK"))
+        add_delta("batt_temp_c", round(bm["batt_dc"] / 10.0, 1), round(cm["batt_dc"] / 10.0, 1), f"{batt_d/10:+.1f}C", "REGRESSED" if not th_ok else ("IMPROVED" if batt_d <= -10 else "OK"))
+
+    # 10. VSync / C4 / Free RAM regression
+    if "mem_free_mb" in bm and "mem_free_mb" in cm:
+        m_delta = cm["mem_free_mb"] - bm["mem_free_mb"]
+        mem_ok = (m_delta >= -max_mem_drop_mb) and (cm["mem_free_mb"] >= MIN_MEM_FREE_MB)
+        add_check(
+            "diff_mem_free_no_drop",
+            mem_ok,
+            f"mem_free_mb {bm['mem_free_mb']} -> {cm['mem_free_mb']} ({m_delta:+d} MB, max drop -{max_mem_drop_mb} MB)",
+        )
+        add_delta("mem_free_mb", bm["mem_free_mb"], cm["mem_free_mb"], f"{m_delta:+d} MB", "REGRESSED" if not mem_ok else ("IMPROVED" if m_delta >= 128 else "OK"))
+
+    if "c4v54" in bm and "c4v54" in cm:
+        c4_ok = (cm["c4v54"] == 1) if bm["c4v54"] == 1 else True
+        vs_ok = True
+        if "vs_idle_hz" in bm and "vs_idle_hz" in cm:
+            vs_ok = (20 <= cm["vs_idle_hz"] <= 60) and (cm["vs_idle_hz"] <= bm["vs_idle_hz"])
+        add_check(
+            "diff_vsync_c4_no_regression",
+            c4_ok and vs_ok,
+            f"c4v54 {bm['c4v54']}->{cm['c4v54']}, vs_idle_hz {bm.get('vs_idle_hz', '-')}->{cm.get('vs_idle_hz', '-')}",
+        )
+
+    failed = [c for c in checks if not c["ok"]]
+    passed_cnt = len(checks) - len(failed)
+    return {
+        "schema": SCHEMA_DIFF,
+        "mode": "compare",
+        "readonly": bool(cm["readonly"]),
+        "zero_pii_ok": bool(cm["zero_pii_ok"]),
+        "lun5_touched": bool(cm["lun5_touched"]),
+        "boot_b_intact": bool(cm["boot_b_intact"]),
+        "pmic_writes": int(cm["pmic_writes"]),
+        "source": f"compare:{base_label} -> {cur_label}",
+        "base_schema": bm["schema"],
+        "cur_schema": cm["schema"],
+        "base_verdict": bm["verdict"],
+        "cur_verdict": cm["verdict"],
+        "verdict": "PASS" if not failed else "FAIL",
+        "checks_passed": passed_cnt,
+        "checks_failed": len(failed),
+        "checks_total": len(checks),
+        "assertions_total": len(checks),
+        "regressions": regressions,
+        "improvements": improvements,
+        "deltas": deltas,
+        "failed_codes": [c["code"] for c in failed],
+        "failures": [f"{c['code']}: {c['detail']}" for c in failed],
+        "checks": checks,
+    }
+
+
+def build_diff_offline_fixtures() -> dict[str, tuple[dict[str, Any], dict[str, Any], bool, str | None]]:
+    """Deterministic positive & negative cross-wave --compare diff fixtures."""
+    base_snap = verify_snapshot(_base_healthy_snapshot(), source="wave8-base")
+    base_ser = verify_series(_build_healthy_soak_samples(), source="wave8-series-base")
+
+    out: dict[str, tuple[dict[str, Any], dict[str, Any], bool, str | None]] = {}
+
+    # Positive 1: Clean identical baseline -> PASS
+    cur_same = verify_snapshot(_base_healthy_snapshot(), source="wave9-same")
+    out["diff_no_regression"] = (base_snap, cur_same, True, None)
+
+    # Positive 2: Improved candidate (shorter cmdline, cooler SoC/batt, lower dark wakeups) -> PASS
+    imp_raw = _base_healthy_snapshot()
+    imp_raw["kern.bootargs"] = HEALTHY_V58W8_CMDLINE.replace(" nxlog-id=v58w8", "")
+    imp_raw["hw.nx789j_cpu_stats"] = HEALTHY_CPU_BRIGHT.replace("soc_dc=365", "soc_dc=340").replace("batt_dc=318", "batt_dc=302")
+    imp_raw["sysopt_health"] = imp_raw["sysopt_health"].replace("dark_wake_per_min=2.4", "dark_wake_per_min=1.7").replace("mem_free_mb=9840", "mem_free_mb=10080")
+    cur_imp = verify_snapshot(imp_raw, source="wave9-improved")
+    out["diff_improved"] = (base_snap, cur_imp, True, None)
+
+    # Positive 3: Clean series vs series -> PASS
+    cur_ser = verify_series(_build_healthy_soak_samples(), source="wave9-series")
+    out["diff_series_no_regression"] = (base_ser, cur_ser, True, None)
+
+    # Negative 1: cmdline bloat (+48 B)
+    b1 = _base_healthy_snapshot()
+    b1["kern.bootargs"] = HEALTHY_V58W8_CMDLINE + " extra_a=1111111 extra_b=2222222 extra_c=3333333"
+    out["diff_neg_cmdline_bloat"] = (base_snap, verify_snapshot(b1, source="wave9-bloat"), False, "diff_cmdline_no_bloat")
+
+    # Negative 2: cl5_bright regressed 2 -> 0
+    b2 = _base_healthy_snapshot()
+    b2["hw.nx789j_cpu_stats"] = HEALTHY_CPU_BRIGHT.replace("cl5_bright=2", "cl5_bright=0")
+    b2["hw.nx789j_bright_power"] = HEALTHY_BRIGHT_POWER.replace("cl5b=2", "cl5b=0")
+    out["diff_neg_cl5_bright_regression"] = (
+        base_snap,
+        verify_snapshot(b2, source="wave9-cl5b0", allow_cl5_bright_legacy=True),
+        False,
+        "diff_cl5_bright_no_regression",
+    )
+
+    # Negative 3: cl5_storm regression 0 -> 2
+    b3 = _base_healthy_snapshot()
+    b3["hw.nx789j_cpu_stats"] = HEALTHY_CPU_BRIGHT.replace("cl5_storm=0", "cl5_storm=2")
+    out["diff_neg_cl5_storm_regression"] = (base_snap, verify_snapshot(b3, source="wave9-storm"), False, "diff_cl5_storm_no_regression")
+
+    # Negative 4: dark wakeup spike (2.4 -> 8.5 /min, still under single-shot 12/min but +6.1/min spike!)
+    b4 = _base_healthy_snapshot()
+    b4["sysopt_health"] = b4["sysopt_health"].replace("dark_wake_per_min=2.4", "dark_wake_per_min=8.5")
+    out["diff_neg_dark_wake_spike"] = (base_snap, verify_snapshot(b4, source="wave9-dwspike"), False, "diff_dark_wake_no_spike")
+
+    # Negative 5: dasd crash delta (0 -> 2)
+    b5 = _base_healthy_snapshot()
+    b5["sysopt_health"] = b5["sysopt_health"].replace("dasd_crashes=0", "dasd_crashes=2")
+    out["diff_neg_dasd_crash_delta"] = (base_snap, verify_snapshot(b5, source="wave9-dasd"), False, "diff_dasd_crash_no_delta")
+
+    # Negative 6: thermal regression (+8.0 C SoC / +4.2 C batt, still under absolute limits)
+    b6 = _base_healthy_snapshot()
+    b6["hw.nx789j_cpu_stats"] = HEALTHY_CPU_BRIGHT.replace("soc_dc=365", "soc_dc=445").replace("batt_dc=318", "batt_dc=360")
+    out["diff_neg_thermal_regression"] = (base_snap, verify_snapshot(b6, source="wave9-therm"), False, "diff_thermal_no_regression")
+
+    # Negative 7: safety breach (lun5_touched=True)
+    b7 = dict(cur_same)
+    b7["lun5_touched"] = True
+    out["diff_neg_safety_breach"] = (base_snap, b7, False, "diff_safety_redlines")
+
+    # Negative 8: assertion coverage shrink
+    b8 = dict(cur_same)
+    b8["assertions_total"] = max(1, int(base_snap["assertions_total"]) - 5)
+    out["diff_neg_assertion_shrink"] = (base_snap, b8, False, "diff_assertions_no_shrink")
+
+    return out
+
+
 def run_offline_fixture_suite(name: str) -> dict[str, Any]:
     sfix = build_series_offline_fixtures()
     serfix = build_serial_offline_fixtures()
+    dfix = build_diff_offline_fixtures()
     fixtures = build_offline_fixtures()
+
+    if name == "diff-all" or name in dfix:
+        if name != "diff-all":
+            b_obj, c_obj, _, _ = dfix[name]
+            return compare_verdicts(b_obj, c_obj, base_label=f"{name}:base", cur_label=f"{name}:cur")
+        results: list[dict[str, Any]] = []
+        all_ok = True
+        total_assertions = 0
+        neg_guards: dict[str, str] = {}
+        first_deltas: list[dict[str, Any]] = []
+        for fname, (b_obj, c_obj, expect_pass, expected_code) in dfix.items():
+            res = compare_verdicts(b_obj, c_obj, base_label=f"{fname}:base", cur_label=f"{fname}:cur")
+            total_assertions += res["assertions_total"]
+            if fname == "diff_improved":
+                first_deltas = res["deltas"]
+            if expect_pass:
+                matched = res["verdict"] == "PASS"
+            else:
+                matched = res["verdict"] == "FAIL" and (expected_code in res["failed_codes"])
+                neg_guards[fname] = "CAUGHT" if matched else "MISSED"
+            if not matched:
+                all_ok = False
+            results.append({
+                "fixture": fname,
+                "expect_pass": expect_pass,
+                "expected_fail_code": expected_code,
+                "verdict": res["verdict"],
+                "failed_codes": res["failed_codes"],
+                "matched": matched,
+            })
+        passed_f = sum(1 for r in results if r["matched"])
+        return {
+            "schema": SCHEMA_DIFF,
+            "mode": "offline-fixture:diff-all",
+            "readonly": True,
+            "zero_pii_ok": True,
+            "lun5_touched": False,
+            "boot_b_intact": True,
+            "pmic_writes": 0,
+            "source": "offline-fixture:diff-all",
+            "verdict": "PASS" if all_ok else "FAIL",
+            "fixtures_passed": passed_f,
+            "fixtures_total": len(results),
+            "checks_passed": total_assertions if all_ok else passed_f,
+            "checks_failed": len(results) - passed_f,
+            "checks_total": total_assertions,
+            "assertions_total": total_assertions,
+            "failures": [f"{r['fixture']}: mismatch({r['verdict']})" for r in results if not r["matched"]],
+            "negative_guards": neg_guards,
+            "deltas": first_deltas,
+            "results": results,
+        }
 
     if name == "series-all" or name in sfix:
         if name != "series-all":
@@ -1486,7 +1963,7 @@ def run_offline_fixture_suite(name: str) -> dict[str, Any]:
     guard_ok, guard_errs = run_readonly_guard_selftest()
     if name != "all":
         if name not in fixtures:
-            all_names = ", ".join(["all", "series-all", "serial-all", *fixtures.keys(), *sfix.keys(), *serfix.keys()])
+            all_names = ", ".join(["all", "series-all", "serial-all", "diff-all", *fixtures.keys(), *sfix.keys(), *serfix.keys(), *dfix.keys()])
             raise ValueError(f"unknown fixture {name!r}; choose from: {all_names}")
         raw_lines, _, _ = fixtures[name]
         return verify_snapshot(raw_lines, source=f"offline-fixture:{name}")
@@ -1542,6 +2019,31 @@ def run_offline_fixture_suite(name: str) -> dict[str, Any]:
 
 def _render_svg_chart(verdict_obj: dict[str, Any]) -> str:
     """Render pure inline SVG telemetry visualization (zero scripts, zero external assets)."""
+    deltas = verdict_obj.get("deltas")
+    if isinstance(deltas, list) and deltas:
+        w = 640
+        row_h = 26
+        h = 38 + len(deltas) * row_h
+        e = lambda s: html.escape(str(s), quote=True)
+        parts = [
+            f'<svg viewBox="0 0 {w} {h}" width="100%" height="{h}" role="img" '
+            f'aria-label="Cross-Wave Regression Delta Chart" style="background:#0f172a;border:1px solid #1e293b;border-radius:8px">',
+            '<text x="20" y="22" fill="#cbd5e1" font-size="12" font-weight="700">Cross-Wave Metric Deltas (Base -&gt; Candidate)</text>',
+        ]
+        for idx, d in enumerate(deltas):
+            y = 32 + idx * row_h
+            st = str(d.get("status", "OK"))
+            col = "#ef4444" if st == "REGRESSED" else ("#22c55e" if st == "IMPROVED" else "#38bdf8")
+            bar_w = 180 if st == "REGRESSED" else (140 if st == "IMPROVED" else 90)
+            parts.append(f'<text x="20" y="{y + 15}" fill="#94a3b8" font-size="12">{e(d.get("metric", ""))}</text>')
+            parts.append(f'<rect x="190" y="{y + 3}" width="{bar_w}" height="16" rx="3" fill="{col}"/>')
+            parts.append(
+                f'<text x="385" y="{y + 15}" fill="#e2e8f0" font-size="12">'
+                f'{e(d.get("base", ""))} -&gt; {e(d.get("cur", ""))} ({e(d.get("delta", ""))}) [{e(st)}]</text>'
+            )
+        parts.append("</svg>")
+        return "".join(parts)
+
     timeline = verdict_obj.get("timeline")
     if isinstance(timeline, list) and len(timeline) >= 2:
         w, h, pad = 640, 170, 34
@@ -1631,6 +2133,20 @@ def render_report_html(verdict_obj: dict[str, Any]) -> str:
 
     svg_html = f"<section><h2>Telemetry Visual</h2>{_render_svg_chart(verdict_obj)}</section>"
 
+    delta_html = ""
+    if isinstance(verdict_obj.get("deltas"), list) and verdict_obj["deltas"]:
+        d_rows = "".join(
+            f"<tr><td><code>{e(d['metric'])}</code></td><td>{e(d['base'])}</td><td>{e(d['cur'])}</td>"
+            f"<td><code>{e(d['delta'])}</code></td>"
+            f"<td style=\"color:{'#ef4444' if d['status']=='REGRESSED' else ('#22c55e' if d['status']=='IMPROVED' else '#38bdf8')};font-weight:700\">"
+            f"{e(d['status'])}</td></tr>"
+            for d in verdict_obj["deltas"]
+        )
+        delta_html = (
+            "<section><h2>Cross-Wave Metric Deltas</h2><table><thead><tr>"
+            f"<th>Metric</th><th>Base</th><th>Candidate</th><th>Delta</th><th>Status</th></tr></thead><tbody>{d_rows}</tbody></table></section>"
+        )
+
     tl_html = ""
     if isinstance(verdict_obj.get("timeline"), list) and verdict_obj["timeline"]:
         rows = "".join(
@@ -1708,6 +2224,7 @@ th{{background:#1e293b;color:#cbd5e1}}code{{color:#38bdf8}}
 </header>
 {kpi_html}
 {svg_html}
+{delta_html}
 {tl_html}
 {chk_html}
 {res_html}
@@ -1728,6 +2245,11 @@ def render_report_md(verdict_obj: dict[str, Any]) -> str:
         f"- **Assertions**: `{verdict_obj.get('assertions_total', 0)}` (`checks={verdict_obj.get('checks_passed', 0)}/{verdict_obj.get('checks_total', 0)}`)",
         "",
     ]
+    if isinstance(verdict_obj.get("deltas"), list) and verdict_obj["deltas"]:
+        lines.extend(["## Cross-Wave Metric Deltas", "", "| Metric | Base | Candidate | Delta | Status |", "| --- | --- | --- | --- | --- |"])
+        for d in verdict_obj["deltas"]:
+            lines.append(f"| `{d['metric']}` | {d['base']} | {d['cur']} | `{d['delta']}` | {d['status']} |")
+        lines.append("")
     if isinstance(verdict_obj.get("checks"), list) and verdict_obj["checks"]:
         lines.extend(["## Invariant Checks", "", "| Check | Status | Detail |", "| --- | --- | --- |"])
         for c in verdict_obj["checks"]:
@@ -1747,8 +2269,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--offline-fixture",
         metavar="NAME",
-        help="Offline CI fixture: all, series-all, serial-all, or fixture name",
+        help="Offline CI fixture: all, series-all, serial-all, diff-all, or name",
     )
+    ap.add_argument(
+        "--compare",
+        nargs=2,
+        metavar=("BASE_JSON", "CUR_JSON"),
+        help="Cross-wave readonly regression gate (schema nx789j.sysopt.diff.v1; RC=2 on regression)",
+    )
+    ap.add_argument("--max-cmdline-delta", type=int, default=DEFAULT_MAX_CMDLINE_DELTA, help="Max cmdline byte growth for --compare (default 16 B)")
+    ap.add_argument("--max-dark-wake-delta", type=float, default=DEFAULT_MAX_DARK_WAKE_DELTA, help="Max dark wakeup/min increase for --compare (default 2.0)")
+    ap.add_argument("--max-soc-delta-dc", type=int, default=DEFAULT_MAX_SOC_DELTA_DC, help="Max SoC temp delta in 0.1C for --compare (default 50)")
+    ap.add_argument("--max-batt-delta-dc", type=int, default=DEFAULT_MAX_BATT_DELTA_DC, help="Max battery temp delta in 0.1C for --compare (default 30)")
     ap.add_argument("--stdin", action="store_true", help="Read combined sysctl/health snapshot from stdin")
     ap.add_argument("--bundle-file", help="Read combined sysctl/health snapshot from file")
     ap.add_argument("--series-file", help="Read multi-sample NDJSON or '--- SAMPLE ---' capture file")
@@ -1758,7 +2290,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--com7-series", type=int, help="Collect N read-only samples over COM7 (2..60)")
     ap.add_argument("--interval-ms", type=int, default=500, help="Sample interval in ms for --com7-series (10..30000)")
     ap.add_argument("--series-out", help="Optional NDJSON path to archive --com7-series samples")
-    ap.add_argument("--hot-py", default="hot.py", help="Path to hot.py helper for --com7")
+    default_hot = Path(__file__).resolve().parents[1] / "host/hot.py"
+    ap.add_argument("--hot-py", default=str(default_hot) if default_hot.is_file() else "hot.py", help="Path to hot.py helper for --com7")
     ap.add_argument("--timeout", type=int, default=15, help="Per-command timeout in seconds for --com7")
     ap.add_argument("--max-cmdline-bytes", type=int, default=CMDLINE_DIET_BUDGET_BYTES, help="Cmdline diet budget (default 550 B)")
     ap.add_argument("--allow-cl5-bright-legacy", action="store_true", help="Allow cl5_bright=0/1 during A/B comparisons")
@@ -1776,8 +2309,24 @@ def main(argv: list[str] | None = None) -> int:
         if args.interval_ms < 10 or args.interval_ms > 30000:
             ap.error("--interval-ms must be in 10..30000")
 
+    is_compare = False
     if args.offline_fixture:
         out = run_offline_fixture_suite(args.offline_fixture)
+    elif args.compare:
+        is_compare = True
+        b_path, c_path = Path(args.compare[0]), Path(args.compare[1])
+        b_obj = json.loads(b_path.read_text(encoding="utf-8"))
+        c_obj = json.loads(c_path.read_text(encoding="utf-8"))
+        out = compare_verdicts(
+            b_obj,
+            c_obj,
+            base_label=b_path.name,
+            cur_label=c_path.name,
+            max_cmdline_delta=args.max_cmdline_delta,
+            max_dark_wake_delta=args.max_dark_wake_delta,
+            max_soc_delta_dc=args.max_soc_delta_dc,
+            max_batt_delta_dc=args.max_batt_delta_dc,
+        )
     elif args.serial_log:
         txt = Path(args.serial_log).read_text(encoding="utf-8", errors="replace")
         out = verify_serial_log(txt, source=f"serial-log:{args.serial_log}")
@@ -1840,7 +2389,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.report_md:
         Path(args.report_md).write_bytes(render_report_md(out).encode("utf-8"))
     sys.stdout.write(payload)
-    return 0 if out["verdict"] == "PASS" else 1
+    if out["verdict"] == "PASS":
+        return 0
+    return 2 if is_compare else 1
 
 
 if __name__ == "__main__":

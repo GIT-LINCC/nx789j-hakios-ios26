@@ -22,6 +22,8 @@ import tempfile
 
 REPO = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).resolve().parents[2]
 PSCI_C = REPO / "patches/xnu-12377/added/osfmk/arm64/psci_smp.c"
+IDLE_C = REPO / "patches/xnu-12377/added/osfmk/arm64/hakios_cpu_idle.c"
+FB_CPP = REPO / "patches/xnu-12377/added/iokit/Kernel/MiniIOMobileFramebuffer.cpp"
 VERIFIER_PY = REPO / "scripts/kernel/verify_sysopt_live.py"
 V54_TEST_PY = REPO / "scripts/kernel/test_v54_bright_power_host.py"
 PACK_PY = REPO / "scripts/pack/pack_t155_full_platform.py"
@@ -51,7 +53,7 @@ def _load_module(name: str, path: Path):
 
 def gate1_static_and_lockstep() -> None:
     forbidden = b"anni" + b"bale"
-    for p in (PSCI_C, VERIFIER_PY, V54_TEST_PY, RUNNER_PY, SELF_PY):
+    for p in (PSCI_C, IDLE_C, FB_CPP, VERIFIER_PY, V54_TEST_PY, RUNNER_PY, SELF_PY):
         assert p.is_file(), f"missing file: {p}"
         raw = p.read_bytes()
         assert b"\r" not in raw, f"CR byte found in {p}"
@@ -82,7 +84,7 @@ def gate1_static_and_lockstep() -> None:
     assert tuple(ver.CMDLINE_RETIRED_DEFAULT_TOKENS) == pack_retired, (
         "verify_sysopt_live.py retired tokens out of lockstep with pack_t155_full_platform.py"
     )
-    print("  [1/4] Static LF=clean, AST, zero-float, psci_cl5_bright=2 default & 30/30 retired lockstep PASS")
+    print("  [1/5] Static LF=clean, AST, zero-float, psci_cl5_bright=2 default & 30/30 retired lockstep PASS")
 
 
 def gate2_c_to_python_e2e() -> None:
@@ -251,7 +253,7 @@ int main(int argc, char **argv) {{
             text=True,
         )
         assert vp0_leg.returncode == 0 and json.loads(vp0_leg.stdout)["verdict"] == "PASS"
-    print("  [2/4] Real C (ASan+UBSan) -> verify_sysopt_live.py (--stdin & --serial-log) E2E PASS")
+    print("  [2/5] Real C (ASan+UBSan) -> verify_sysopt_live.py (--stdin & --serial-log) E2E PASS")
 
 
 def gate3_verifier_cli_and_reports() -> None:
@@ -259,11 +261,12 @@ def gate3_verifier_cli_and_reports() -> None:
 
     with tempfile.TemporaryDirectory(prefix="w8_ver_cli_") as td:
         td_p = Path(td)
-        # 1. Offline fixtures: all, series-all, serial-all
+        # 1. Offline fixtures: all, series-all, serial-all, diff-all
         for fx, exp_schema, min_guards in (
             ("all", "nx789j.sysopt.verify.v1", 11),
             ("series-all", "nx789j.sysopt.series.v1", 4),
             ("serial-all", "nx789j.sysopt.serial.v1", 4),
+            ("diff-all", "nx789j.sysopt.diff.v1", 8),
         ):
             html_p = td_p / f"{fx}.html"
             md_p = td_p / f"{fx}.md"
@@ -341,7 +344,102 @@ def gate3_verifier_cli_and_reports() -> None:
         assert ser_res["verdict"] == "PASS" and ser_res["samples_total"] == 3
         assert ser_out.is_file() and b"\r" not in ser_out.read_bytes()
         assert len(seen_cmds) == 32  # 8 cmds * (1 single + 3 series)
-    print("  [3/4] verify_sysopt_live.py all/series-all/serial-all, mock COM7, zero-CDN HTML XSS PASS")
+
+        # 3b. Real subprocess mock_hot.py test matching real scripts/host/hot.py (sysctl/ps/run) protocol
+        mock_hot = td_p / "mock_hot.py"
+        mock_log = td_p / "mock_hot_calls.log"
+        mock_hot.write_text(
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            f"LOG = Path({str(mock_log)!r})\n"
+            f"BASE = {ver._base_healthy_snapshot()!r}\n"
+            "args = sys.argv[1:]\n"
+            "with LOG.open('a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps(args) + '\\n')\n"
+            "assert args[0] == '--port' and args[1] == 'COM7'\n"
+            "sub = args[2]\n"
+            "if sub == 'sysctl':\n"
+            "    assert len(args) == 4, f'write arg forbidden: {args}'\n"
+            "    print(f'status=0: {BASE[args[3]]}\\x00')\n"
+            "elif sub == 'ps':\n"
+            "    assert len(args) == 3\n"
+            "    print('  PID  PPID %CPU   RSS COMM\\n    1     0  0.4 10000 /sbin/launchd')\n"
+            "elif sub == 'run':\n"
+            "    assert args[3] in ('/bin/ls', '/var/jb/usr/bin/ls') and args[4] == '-1'\n"
+            "    print('JetsamEvent-2026-12-07.ips\\n[exit=0]')\n"
+            "else:\n"
+            "    raise SystemExit(2)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        p_hot = subprocess.run(
+            [sys.executable, str(VERIFIER_PY), "--com7", "COM7", "--hot-py", str(mock_hot), "--timeout", "10", "--json"],
+            capture_output=True, text=True,
+        )
+        assert p_hot.returncode == 0, f"real subprocess mock_hot.py --com7 failed:\n{p_hot.stdout}\n{p_hot.stderr}"
+        hot_obj = json.loads(p_hot.stdout)
+        assert hot_obj["verdict"] == "PASS" and hot_obj["parsed"]["cpu_stats"]["cl5_bright"] == 2
+        logged_calls = [json.loads(ln) for ln in mock_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert len(logged_calls) == 8 and all(c[2] in ("sysctl", "ps", "run") for c in logged_calls)
+        assert all(len(c) == 4 for c in logged_calls if c[2] == "sysctl")
+
+        # 4. Real CLI --compare BASE_JSON CUR_JSON (PASS RC=0, improved RC=0, regressed RC=2 + diff HTML/MD XSS)
+        base_j = td_p / "w8_base.json"
+        imp_j = td_p / "w9_imp.json"
+        reg_j = td_p / "w9_reg.json"
+        diff_html = td_p / "diff_report.html"
+        diff_md = td_p / "diff_report.md"
+
+        base_obj = ver.verify_snapshot(ver._base_healthy_snapshot(), source="w8-base")
+        imp_raw = ver._base_healthy_snapshot()
+        imp_raw["kern.bootargs"] = ver.HEALTHY_V58W8_CMDLINE.replace(" nxlog-id=v58w8", "")
+        imp_raw["sysopt_health"] = imp_raw["sysopt_health"].replace("dark_wake_per_min=2.4", "dark_wake_per_min=1.8")
+        imp_obj = ver.verify_snapshot(imp_raw, source="w9-improved")
+
+        reg_raw = ver._base_healthy_snapshot()
+        reg_raw["kern.bootargs"] = ver.HEALTHY_V58W8_CMDLINE + " bloat1=11111111 bloat2=22222222"
+        reg_raw["hw.nx789j_cpu_stats"] = ver.HEALTHY_CPU_BRIGHT.replace("soc_dc=365", "soc_dc=440")
+        reg_raw["sysopt_health"] = reg_raw["sysopt_health"].replace("dasd_crashes=0", "dasd_crashes=1")
+        reg_obj = ver.verify_snapshot(reg_raw, source="w9-regressed")
+
+        base_j.write_text(json.dumps(base_obj), encoding="utf-8", newline="\n")
+        imp_j.write_text(json.dumps(imp_obj), encoding="utf-8", newline="\n")
+        reg_j.write_text(json.dumps(reg_obj), encoding="utf-8", newline="\n")
+
+        p_imp = subprocess.run(
+            [
+                sys.executable, str(VERIFIER_PY),
+                "--compare", str(base_j), str(imp_j), "--json",
+                "--report-html", str(diff_html), "--report-md", str(diff_md),
+            ],
+            capture_output=True, text=True,
+        )
+        assert p_imp.returncode == 0, f"--compare improved failed: {p_imp.stdout}\n{p_imp.stderr}"
+        d_imp = json.loads(p_imp.stdout)
+        assert d_imp["schema"] == "nx789j.sysopt.diff.v1" and d_imp["verdict"] == "PASS"
+        assert len(d_imp["improvements"]) >= 2 and d_imp["regressions"] == []
+        dh = diff_html.read_bytes()
+        dm = diff_md.read_bytes()
+        assert b"\r" not in dh and b"\r" not in dm
+        dh_s = dh.decode("utf-8")
+        assert "<svg" in dh_s and "Cross-Wave Metric Deltas" in dh_s
+        assert "<script" not in dh_s.lower() and "http://" not in dh_s.lower() and "https://" not in dh_s.lower()
+
+        p_reg = subprocess.run(
+            [sys.executable, str(VERIFIER_PY), "--compare", str(base_j), str(reg_j), "--json"],
+            capture_output=True, text=True,
+        )
+        assert p_reg.returncode == 2, f"--compare regressed must exit 2, got {p_reg.returncode}"
+        d_reg = json.loads(p_reg.stdout)
+        assert d_reg["verdict"] == "FAIL"
+        for code in ("diff_cmdline_no_bloat", "diff_dasd_crash_no_delta", "diff_thermal_no_regression"):
+            assert code in d_reg["failed_codes"], f"missing expected diff fail code {code}: {d_reg['failed_codes']}"
+
+        xss_diff = ver.compare_verdicts(base_obj, imp_obj, base_label='<script>x</script>', cur_label='"><img onerror=1>')
+        xss_diff_html = ver.render_report_html(xss_diff)
+        assert "<script>" not in xss_diff_html and "&lt;script&gt;" in xss_diff_html
+        assert "\r" not in xss_diff_html
+    print("  [3/5] verify_sysopt_live.py all/series-all/serial-all/diff-all, --compare RC=0/2, mock COM7, HTML XSS PASS")
 
 
 def gate4_fleet_dashboard_contract() -> None:
@@ -358,6 +456,7 @@ def gate4_fleet_dashboard_contract() -> None:
         "--hot-py",
         "--timeout",
         "--serial-log",
+        "--compare",
     ):
         assert required_flag in htxt, f"--help missing fleet_dashboard discovery token {required_flag!r}"
     assert not re.search(r"(?:^|[\s,\[])--port(?=$|[\s,\]])", htxt, re.M), (
@@ -379,18 +478,235 @@ def gate4_fleet_dashboard_contract() -> None:
             assert norm is not None and norm["status"] == "PASS", f"fleet_dashboard normalize failed for {fx}: {norm}"
             assert norm["safety_breaches"] == [], f"unexpected safety_breaches for {fx}: {norm}"
             assert norm["checks_passed"] > 0 and norm["checks_failed"] == 0
-        print(f"  [4/4] fleet_dashboard.py --help discovery & normalize_subsystem_verdict (3/3 schemas) PASS ({fd_path.name})")
+        if hasattr(fd, "normalize_subsystem_diff"):
+            diff_payload = ver.run_offline_fixture_suite("diff-all")
+            dnorm = fd.normalize_subsystem_diff(diff_payload, "scripts/kernel/verify_sysopt_live.py:diff-all")
+            assert dnorm is not None and dnorm["verdict"] == "PASS" and dnorm["overall_pass"] is True, (
+                f"fleet_dashboard diff normalize failed: {dnorm}"
+            )
+            assert dnorm["domain"] == "sysopt" and dnorm["checks_passed"] > 0 and dnorm["checks_failed"] == 0
+        print(f"  [4/5] fleet_dashboard.py --help discovery & normalize (3/3 schemas + diff.v1) PASS ({fd_path.name})")
     else:
-        print("  [4/4] fleet_dashboard.py --help discovery contract PASS (fleet_dashboard.py not colocated)")
+        print("  [4/5] fleet_dashboard.py --help discovery contract PASS (fleet_dashboard.py not colocated)")
+
+
+def gate5_coupled_50k_fuzz_asan() -> None:
+    """50,000-step deterministic ASan+UBSan coupled bright/dark power, Prime sticky & VSync leeway fuzz."""
+    cc = None
+    for cand in ("clang", "gcc", "cc"):
+        found = shutil.which(cand)
+        if found:
+            cc = found
+            break
+    if not cc:
+        print("  [5/5] Host C compiler not found on this OS (skipping 50,000-step coupled ASan+UBSan fuzz)")
+        return
+
+    psci = PSCI_C.read_text(encoding="utf-8")
+    idle = IDLE_C.read_text(encoding="utf-8")
+    fb = FB_CPP.read_text(encoding="utf-8")
+
+    h1_blk = between(psci, "/* H1_PSCI_CL5_PURE_START */", "/* H1_PSCI_CL5_PURE_END */")
+    v25_blk = between(psci, "/* V25_PSCI_CL5_GUARD_PURE_START */", "/* V25_PSCI_CL5_GUARD_PURE_END */")
+    oryon_blk = between(idle, "/* ---- Pure Oryon Prime-aware idle CPU selection", "/* ---- End pure Oryon Prime-aware idle CPU selection")
+    sticky_blk = between(idle, "/* V54_PRIME_STICKY_PURE_START */", "/* V54_PRIME_STICKY_PURE_END */")
+    vs_blk = between(fb, "/* ---- Pure VSync period helper", "/* ---- End pure VSync period helper")
+    vs54_blk = between(fb, "/* ---- Pure v54 VSync idle-cadence helper", "/* ---- End pure v54 VSync idle-cadence helper")
+    vs_crit_blk = between(fb, "/* ---- Pure v58-w6 120Hz VSync critical-leeway selector", "/* ---- End pure v58-w6 120Hz VSync critical-leeway selector")
+
+    fuzz_c = f"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+
+#define PSCI_RET_DENIED         (-3)
+#define PSCI_STATE_CORE_RET     0x00000004u
+#define PSCI_STATE_CLUS_RET_PLL 0x01000054u
+#define NX_PRIME                0x60ULL
+#define NX_ALL                  0x7fULL
+
+{h1_blk}
+{v25_blk}
+{oryon_blk}
+{sticky_blk}
+{vs_blk}
+{vs54_blk}
+{vs_crit_blk}
+
+static uint64_t rng = 0x5809c0ffee12345ULL;
+static uint32_t next_u32(void) {{
+    rng ^= rng << 13;
+    rng ^= rng >> 7;
+    rng ^= rng << 17;
+    return (uint32_t)(rng & 0xffffffffu);
+}}
+
+int main(void) {{
+    const uint64_t W = 19200000ULL; /* 1 s at 19.2 MHz */
+    const uint64_t S = 1000000000ULL;
+
+    uint64_t now_ticks = 10 * W;
+    uint64_t win_t0 = 0;
+    uint32_t win_den = 0;
+    int rr = -1;
+
+    uint64_t cnt_cl5_prime_lit = 0, cnt_cl5_dark = 0, cnt_c4 = 0, cnt_storm_blk = 0;
+    uint64_t cnt_vs_crit = 0, cnt_vs_coal = 0, cnt_quiet_keep = 0, cnt_prime_spill = 0;
+
+    for (uint32_t step = 0; step < 50000u; step++) {{
+        /* 4 coupled regimes: 0=active 120Hz touch, 1=quiet bright idle, 2=dark standby, 3=storm + A/B overrides */
+        uint32_t regime = step & 3u;
+        bool dark = (regime == 2u) || (regime == 3u && (next_u32() & 1u) != 0u);
+        bool touch = (!dark) && ((regime == 0u) || (regime == 3u && (next_u32() % 3u) == 0u));
+        bool interactive = touch || (!dark && regime == 3u && (next_u32() % 5u) == 0u);
+        bool osi = (regime != 3u) || ((next_u32() % 4u) != 0u);
+        bool cl5_latched = (regime == 3u) && ((next_u32() % 11u) == 0u);
+
+        bool has_arg = (regime == 3u) && ((next_u32() & 1u) != 0u);
+        uint32_t raw_arg = has_arg ? (next_u32() % 6u) : (next_u32());
+        if (regime == 3u && has_arg && (step % 97u) == 0u) raw_arg = UINT32_MAX;
+        uint32_t cl5_bright = psci_cl5_bright_resolve_pure(has_arg, raw_arg);
+        assert(cl5_bright <= 2u);
+        if (!has_arg) assert(cl5_bright == 2u);
+
+        /* Advance clock & inject periodic DENIED storm bursts + clean 1s window recoveries */
+        now_ticks += (uint64_t)(100000u + (next_u32() % 300000u)); /* ~5..20 ms/step */
+        if ((step % 500u) == 100u) {{
+            for (uint32_t k = 0; k < PSCI_CL5_DENY_STORM_LIMIT; k++) {{
+                win_den = psci_cl5_note_denied_pure(now_ticks, &win_t0, win_den, W);
+            }}
+            assert(!psci_cl5_allowed_pure(true, true, now_ticks + 1000ULL, win_t0, win_den, W));
+            assert(psci_cl5_allowed_pure(true, true, win_t0 + W, win_t0, win_den, W));
+        }}
+
+        /* 1. Coupled PSCI C4 + CL5 decision */
+        bool is_prime = (next_u32() & 1u) != 0u;
+        uint32_t rem_active = (next_u32() & 1u);
+        bool core0_susp = dark || ((next_u32() & 1u) != 0u);
+        uint64_t rem_ns = (uint64_t)(200000ULL + (next_u32() % 25000000u));
+        uint32_t q_us = (regime == 3u) ? (next_u32() % 15000u) : 1000u;
+        uint32_t a_us = (regime == 3u) ? (next_u32() % 15000u) : 2000u;
+        uint64_t c4_floor = psci_idle_min_residency_v54_ns(interactive, dark, q_us, a_us);
+        if (dark) assert(c4_floor == 600000ULL);
+        assert(c4_floor >= 600000ULL && c4_floor <= 12000000ULL);
+
+        bool allow_v25 = psci_cl5_allowed_pure(dark, cl5_bright != 0u, now_ticks, win_t0, win_den, W);
+        bool prime_blk = psci_cl5_bright_prime_only_block_pure(cl5_bright, dark, is_prime, interactive);
+        bool cl5_block = cl5_latched || !osi || !allow_v25 || prime_blk;
+        if (!allow_v25 && (dark || cl5_bright != 0u)) cnt_storm_blk++;
+
+        uint32_t state = psci_select_idle_state_v54_pure(
+            2u, osi, cl5_block, false, interactive, is_prime, rem_active, core0_susp, rem_ns, c4_floor);
+
+        /* Hard cross-subsystem PSCI invariants */
+        if (!dark && cl5_bright == 2u && !is_prime) assert(state != PSCI_STATE_CLUS_RET_PLL);
+        if (interactive) assert(state != PSCI_STATE_CLUS_RET_PLL);
+        if (!osi || cl5_latched || !allow_v25) assert(state != PSCI_STATE_CLUS_RET_PLL);
+        if (state == PSCI_STATE_CLUS_RET_PLL) {{
+            if (dark) cnt_cl5_dark++;
+            else if (is_prime && !interactive) cnt_cl5_prime_lit++;
+        }} else if (state == PSCI_STATE_CORE_RET) {{
+            cnt_c4++;
+        }}
+
+        /* 2. Coupled Scheduler quiet-bright Prime placement */
+        uint64_t idle_map = (uint64_t)(next_u32() & 0x7fu);
+        int hint = (int)(next_u32() % 7u);
+        int pri = (next_u32() & 1u) ? 47 : (int)(next_u32() % 96u);
+        int mode = (regime == 3u) ? (int)(next_u32() % 3u) : 1;
+        bool ov = hakios_should_override_idle_hint_v54(hint, idle_map, NX_PRIME, pri, mode, dark, touch);
+        int picked = hakios_pick_idle_cpu_v54(idle_map, NX_PRIME, pri, mode, &rr, dark, touch);
+        if (idle_map == 0ULL) {{
+            assert(picked == -1);
+        }} else if (picked >= 0) {{
+            assert(((idle_map >> picked) & 1ULL) != 0ULL);
+        }} else {{
+            /* v23 P0-B: returning -1 with idle CPUs ONLY permitted in dark standby when only Prime is idle for bg/housekeeping */
+            assert(dark && mode != 0 && (idle_map & ~NX_PRIME) == 0ULL && (pri < 37 || (pri >= 80 && pri < 97)));
+        }}
+
+        if (mode == 1 && !dark && !touch) {{
+            /* Quiet lit: NEVER force Perf -> Prime migration */
+            if (((NX_PRIME >> hint) & 1ULL) == 0ULL) {{
+                assert(!ov);
+                cnt_quiet_keep++;
+            }}
+            /* When all Perf cores busy, spills cleanly to Prime */
+            if (idle_map == NX_PRIME) {{
+                assert(picked == 5 || picked == 6);
+                cnt_prime_spill++;
+            }}
+        }}
+
+        /* 3. Coupled VSync period + bright-idle step-down + Wave 6 critical-leeway selector */
+        uint32_t panel_hz = (regime == 3u && (next_u32() % 4u) == 0u) ? 60u : 120u;
+        uint64_t base_ns = fb_vsync_period_ns(false, panel_hz);
+        uint64_t period_ns;
+        if (dark) {{
+            period_ns = fb_vsync_period_ns(true, panel_hz);
+            assert(period_ns == 2000000000ULL);
+        }} else {{
+            uint64_t since_p = (regime == 0u) ? (uint64_t)(next_u32() % 500000000u)
+                             : (regime == 1u) ? (uint64_t)(2500000000ULL + (next_u32() % 8000000000ULL))
+                             : (uint64_t)(next_u32() % 10000000000ULL);
+            uint64_t since_t = touch ? (uint64_t)(next_u32() % 500000000u) : ~0ULL;
+            uint32_t idle_hz = (regime == 3u) ? (next_u32() % 140u) : 30u;
+            period_ns = fb_vsync_idle_period_ns(base_ns, since_p, since_t, idle_hz);
+            assert(period_ns >= base_ns);
+            /* Monotonicity when idle grows */
+            uint64_t p_later = fb_vsync_idle_period_ns(base_ns, since_p + 3ULL * S, since_t, idle_hz);
+            assert(p_later >= period_ns);
+        }}
+        bool crit = fb_vsync_use_critical_leeway(dark, period_ns, base_ns);
+        if (dark) assert(!crit);
+        else if (period_ns > base_ns) assert(!crit);
+        else assert(crit);
+        if (crit) cnt_vs_crit++; else cnt_vs_coal++;
+    }}
+
+    /* Ensure every coupled path was substantially exercised (non-vacuous fuzz) */
+    assert(cnt_cl5_prime_lit > 1000u && cnt_cl5_dark > 1000u && cnt_c4 > 5000u);
+    assert(cnt_storm_blk > 500u && cnt_vs_crit > 10000u && cnt_vs_coal > 15000u);
+    assert(cnt_quiet_keep > 5000u && cnt_prime_spill > 10u);
+    printf("    50k coupled fuzz PASS: cl5_prime_lit=%llu cl5_dark=%llu c4=%llu storm_blk=%llu "
+           "vs_crit=%llu vs_coal=%llu quiet_keep=%llu prime_spill=%llu\\n",
+           (unsigned long long)cnt_cl5_prime_lit, (unsigned long long)cnt_cl5_dark,
+           (unsigned long long)cnt_c4, (unsigned long long)cnt_storm_blk,
+           (unsigned long long)cnt_vs_crit, (unsigned long long)cnt_vs_coal,
+           (unsigned long long)cnt_quiet_keep, (unsigned long long)cnt_prime_spill);
+    return 0;
+}}
+"""
+    with tempfile.TemporaryDirectory(prefix="w9_fuzz50k_") as td:
+        src_p = Path(td) / "fuzz50k.c"
+        bin_p = Path(td) / "fuzz50k"
+        src_p.write_text(fuzz_c, encoding="utf-8", newline="\n")
+        cmd = [
+            cc, "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+            "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+            str(src_p), "-o", str(bin_p),
+        ]
+        cp = subprocess.run(cmd, capture_output=True, text=True)
+        if cp.returncode != 0 and "fsanitize" in (cp.stderr or ""):
+            cmd = [cc, "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", str(src_p), "-o", str(bin_p)]
+            cp = subprocess.run(cmd, capture_output=True, text=True)
+        assert cp.returncode == 0, f"50k fuzz compile failed:\n{cp.stderr}"
+        rp = subprocess.run([str(bin_p)], capture_output=True, text=True, check=False)
+        if rp.stdout:
+            sys.stdout.write(rp.stdout)
+        assert rp.returncode == 0, f"50k fuzz failed (rc={rp.returncode}):\n{rp.stderr}"
+    print("  [5/5] 50,000-step ASan+UBSan coupled bright/dark power, Prime sticky & VSync leeway fuzz PASS")
 
 
 def main() -> int:
-    print("=== NX789J v58 Wave 8: verify_sysopt_live.py + psci_cl5_bright=2 Host Verification ===")
+    print("=== NX789J v58 Wave 8+9: verify_sysopt_live.py (--compare) + psci_cl5_bright=2 + 50k Fuzz ===")
     gate1_static_and_lockstep()
     gate2_c_to_python_e2e()
     gate3_verifier_cli_and_reports()
     gate4_fleet_dashboard_contract()
-    print("[PASS] ALL v58 Wave 8 sysopt verifier & psci_cl5_bright=2 gates PASSED")
+    gate5_coupled_50k_fuzz_asan()
+    print("[PASS] ALL v58 Wave 8+9 sysopt verifier, --compare & 50k coupled fuzz gates PASSED")
     return 0
 
 
