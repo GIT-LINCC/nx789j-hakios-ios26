@@ -73,7 +73,7 @@ def _make_slanted_edge_scene(h: int = 384, w: int = 384, blur_sigma: float = 0.8
 
 class TestEvalIQ(unittest.TestCase):
     def test_01_lf_line_endings(self) -> None:
-        for p in [THIS_DIR / "eval_iq.py", THIS_DIR / "test_eval_iq_host.py", THIS_DIR / "wave_pipeline.py"]:
+        for p in [THIS_DIR / "eval_iq.py", THIS_DIR / "test_eval_iq_host.py", THIS_DIR / "wave_pipeline.py", THIS_DIR / "verify_cam_live.py"]:
             raw = p.read_bytes()
             self.assertNotIn(b"\r\n", raw, f"CRLF detected in {p.name}")
 
@@ -1420,6 +1420,194 @@ class TestEvalIQ(unittest.TestCase):
             self.assertFalse(v["triage"]["overall_pass"])
             self.assertEqual(v["triage"]["suspects"][0]["defect_code"], "HW_OR_DAEMON_FAULT")
             self.assertIn("Automated Camera Root-Cause Triage", (out_w / "wave_verdict.md").read_text(encoding="utf-8"))
+
+    def test_29_verify_cam_live_offline_fixtures_and_readonly_guard(self) -> None:
+        import verify_cam_live as vcl
+
+        # 1) Readonly guard MUST accept all built-in COM7 commands and REJECT any mutation command
+        for cmd in (
+            vcl.READONLY_PING_CMD,
+            vcl.READONLY_STATS_CMD,
+            vcl.READONLY_PS_CMD,
+            vcl.READONLY_CRASH_CMD,
+            vcl.READONLY_LOG_CMD,
+        ):
+            vcl.assert_readonly_command(cmd)
+        for bad_cmd in (
+            "sysctl -w hw.nx789j_cam_stats=1",
+            "killall cameracaptured",
+            "launchctl kickstart -k system/com.redwood.cam3ad",
+            "rwtouch tap 500 1000",
+            "reboot",
+            "echo 1 > /tmp/x",
+            "cam3ad --selftest",
+        ):
+            with self.assertRaises(RuntimeError, msg=f"Should reject {bad_cmd!r}"):
+                vcl.assert_readonly_command(bad_cmd)
+
+        # 2) CLI --offline-fixture all MUST exit 0 and catch all 6 negative tamper guards
+        r_all = subprocess.run(
+            [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--offline-fixture", "all"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r_all.returncode, 0, r_all.stdout + r_all.stderr)
+        obj = json.loads(r_all.stdout)
+        self.assertEqual(obj["schema"], "nx789j.cam.verify.v1")
+        self.assertTrue(obj["readonly"])
+        self.assertEqual(obj["verdict"], "PASS")
+        self.assertEqual(obj["checks_failed"], 0)
+        self.assertGreaterEqual(obj["checks_passed"], 60)
+        self.assertEqual(set(obj["negative_guards"].values()), {"CAUGHT"})
+
+        # 3) CLI --offline-fixture fault-af-12780 MUST exit 1 and flag fsbp_Autofocus -12780
+        r_af = subprocess.run(
+            [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--offline-fixture", "fault-af-12780"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r_af.returncode, 1, r_af.stdout + r_af.stderr)
+        af_obj = json.loads(r_af.stdout)
+        self.assertEqual(af_obj["verdict"], "FAIL")
+        self.assertTrue(any("log_zero_fsbp_autofocus_12780" in f for f in af_obj["failures"]))
+
+    def test_30_verify_cam_live_stdin_bundle_and_tamper_edges(self) -> None:
+        import verify_cam_live as vcl
+
+        ping, stats, ps, crashes, log, _ = vcl._make_fixture("multicam-done")
+        # Mixed headerless stdin stream
+        stream = ping + stats + ps + log
+        with tempfile.TemporaryDirectory(prefix="test_vcl_stdin_") as td:
+            j_out = pathlib.Path(td) / "cam_live_verify.json"
+            r = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "verify_cam_live.py"),
+                    "--stdin", "--expect-profile", "multicam-done",
+                    "--json-out", str(j_out),
+                ],
+                input=stream, capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            out = json.loads(j_out.read_text(encoding="utf-8"))
+            self.assertEqual(out["verdict"], "PASS")
+            self.assertEqual(out["parsed"]["stats"]["s2"], 270)
+
+        # Edge tampers: zombie cameracaptured, SMMU fault s3a_sf=0x1, state=aborted, sensor sum overflow
+        ps_zombie = ps.replace("??  Ss", "??  Z", 1)
+        self.assertEqual(vcl.verify_camera_live(ping, stats, ps_zombie, "", log)["verdict"], "FAIL")
+        self.assertEqual(vcl.verify_camera_live(ping, stats.replace("s3a_sf=0x0", "s3a_sf=0x1"), ps, "", log)["verdict"], "FAIL")
+        self.assertEqual(vcl.verify_camera_live(ping, stats.replace("state=done", "state=aborted"), ps, "", log)["verdict"], "FAIL")
+        self.assertEqual(vcl.verify_camera_live(ping, stats.replace("live_frames=1020", "live_frames=100"), ps, "", log)["verdict"], "FAIL")
+
+    def test_31_dashboard_bundle_svg_html_and_xss_escape(self) -> None:
+        import verify_cam_live as vcl
+
+        w1 = {
+            "wave_name": "v58-w1",
+            "overall_pass": True,
+            "eval_1x": {
+                "name": "night_1x", "reference": "Stock",
+                "samples": [
+                    {"label": "Stock", "parity_score_10": 10.0},
+                    {"label": "w1", "delta_ev_lin_mean": -0.30, "shadow_cast_norm": 2.1, "mtf50_center": 0.37, "noise_sigma_y": 1.2, "parity_score_10": 8.60},
+                ],
+            },
+        }
+        w2 = {
+            "wave_name": "v58-w2<script>alert(1)</script>",
+            "overall_pass": True,
+            "eval_1x": {
+                "name": "night_1x", "reference": "Stock",
+                "samples": [
+                    {"label": "Stock", "parity_score_10": 10.0},
+                    {
+                        "label": "w2", "delta_ev_lin_mean": -0.08, "shadow_cast_norm": 1.1,
+                        "mtf50_center": 0.43, "noise_sigma_y": 1.0, "parity_score_10": 9.35,
+                        "subscores": {"exposure": 9.6, "dynamic_range": 9.4, "color_wb": 9.2, "sharpness": 9.0, "noise": 9.8, "ghosting": 9.9},
+                    },
+                ],
+            },
+            "multicam": {"mode": "multicam", "multicam_score_10": 9.25, "overall_pass": True, "transitions": []},
+            "video": {"mode": "video", "video_score_10": 9.70, "frames_analyzed": 120, "effective_fps": 60.0, "target_fps": 60.0, "dt_p95_ms": 17.0, "dt_p99_ms": 17.4, "dropped_frames": 0, "frozen_dup_frames": 0, "flicker_ev_p95": 0.01, "af_hunting_cycles": 0, "zoom_step_smoothness_10": 9.8, "overall_pass": True, "failures": []},
+        }
+        lv = vcl.run_offline_suite("post-capture")
+        bundle = iq.build_dashboard_bundle([("w1", w1), ("w2", w2), ("lv", lv)])
+        self.assertTrue(bundle["overall_pass"])
+        html_doc = iq.render_dashboard_html(bundle, title="Morning <Test> Dashboard")
+        self.assertTrue(html_doc.startswith("<!DOCTYPE html>"))
+        self.assertNotIn("\r", html_doc)
+        self.assertIn("<svg ", html_doc)
+        self.assertIn("<polyline ", html_doc)
+        self.assertIn("Target 9.0/10", html_doc)
+        self.assertIn("nx789j.cam.verify.v1", html_doc)
+        self.assertIn("Exposure Parity", html_doc)
+        # Strict XSS escape & zero external CDN requests
+        self.assertNotIn("<script>alert(1)</script>", html_doc)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html_doc)
+        self.assertNotIn("http://", html_doc)
+        self.assertNotIn("https://", html_doc)
+
+    def test_32_dashboard_cli_dir_and_wave_pipeline_auto_dashboard(self) -> None:
+        import verify_cam_live as vcl
+        import wave_pipeline as wp
+
+        with tempfile.TemporaryDirectory(prefix="test_dash_cli_") as td:
+            tdp = pathlib.Path(td)
+            base = _make_slanted_edge_scene(384, 384)
+            wdir = tdp / "cap"
+            wdir.mkdir()
+            ref_p = tdp / "stock_1x.png"
+            Image.fromarray(base).save(ref_p)
+            Image.fromarray(base).save(wdir / "IMG_1x.png")
+
+            lv_ok_p = tdp / "cam_live_verify.json"
+            lv_ok_p.write_text(json.dumps(vcl.run_offline_suite("post-capture")), encoding="utf-8")
+            out_ok = tdp / "waves" / "01_v58_ok"
+            v_ok = wp.run_wave_pipeline(
+                wave_dir=wdir, wave_name="v58-ok", out_dir=out_ok,
+                ref_1x=ref_p, make_blind=False, live_verify_json=lv_ok_p,
+            )
+            self.assertTrue(v_ok["overall_pass"], v_ok["gate_failures"])
+            self.assertTrue((out_ok / "dashboard.html").exists())
+            self.assertIn("PASS — READY TO PROMOTE", (out_ok / "dashboard.html").read_text(encoding="utf-8"))
+
+            # CLI --dashboard over waves dir with clean verdict -> exit 0
+            out_html = tdp / "morning.html"
+            out_json = tdp / "morning.json"
+            r_ok = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "eval_iq.py"),
+                    "--dashboard", str(tdp / "waves"),
+                    "--dashboard-extra", str(lv_ok_p),
+                    "--dashboard-out", str(out_html),
+                    "--json-out", str(out_json),
+                    "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+            self.assertTrue(out_html.exists())
+            self.assertIn("DASHBOARD_WRITTEN:", r_ok.stdout)
+
+            # Failing live verify MUST fail wave_pipeline gate & exit 2 in --dashboard --fail-on-regression
+            lv_bad_p = tdp / "cam_live_bad.json"
+            lv_bad_p.write_text(json.dumps(vcl.run_offline_suite("fault-af-12780")), encoding="utf-8")
+            out_bad = tdp / "waves" / "02_v58_bad"
+            v_bad = wp.run_wave_pipeline(
+                wave_dir=wdir, wave_name="v58-bad", out_dir=out_bad,
+                ref_1x=ref_p, make_blind=False, live_verify_json=lv_bad_p,
+            )
+            self.assertFalse(v_bad["overall_pass"])
+            self.assertTrue(any("LIVE_CAM_VERIFY_FAIL" in g for g in v_bad["gate_failures"]))
+            r_bad = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "eval_iq.py"),
+                    "--dashboard", str(out_bad / "wave_verdict.json"),
+                    "--dashboard-extra", str(lv_bad_p),
+                    "--dashboard-out", str(tdp / "bad_morning.html"),
+                    "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_bad.returncode, 2, r_bad.stdout + r_bad.stderr)
 
 
 if __name__ == "__main__":

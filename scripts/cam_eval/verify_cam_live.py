@@ -1,0 +1,752 @@
+#!/usr/bin/env python3
+"""Zero-write read-only live acceptance verifier for NX789J iOS 26 camera stack.
+
+Strictly READ-ONLY: NEVER writes sysctls, never flashes, never triggers camera
+capture or hardware registers, never kills/restarts daemons, and never touches
+LUN 5 / Slot B.
+
+Validates live (or captured) NX789J camera runtime contracts against verbatim
+kernel & daemon formats (`hakios_dada_camera.c` & `cam3ad_main.c`):
+  - `cam3ad --ping`: `CAM3AD_PING_OK status=0 libs=1 awb=1 aec=1 pdlib=1 ...`
+  - `sysctl -n hw.nx789j_cam_stats`: zero `live_err`, `pd_err`, `live_wdog`,
+    `live_ovf`, `s3a_sf` (SMMU fault), `s3a_err`, `s3b_err`; valid `state` &
+    `q==0`; `s0+s1+s2+s3 <= live_frames`; zero leaked `dma_held`/`camcc` when idle
+  - Live processes (`ps aux`): `cam3ad` and `cameracaptured` running (non-zombie)
+  - Camera log health: zero `fsbp_Autofocus -12780` / `PF_BGRA` errors, zero
+    `icp timeout` / `smmu fault` / `vfe overflow` / `csid overflow` / `ois nack`
+  - CrashReporter `.ips` / `.crash`: zero camera daemon/app crashes
+
+Emits strict JSON (`schema="nx789j.cam.verify.v1"`, `readonly=true`).
+Exit codes: `0` on PASS, `1` on FAIL.
+
+Modes:
+  --offline-fixture <all|boot-idle|streaming-1x|post-capture|multicam-done|
+                     fault-ping|fault-dcam|fault-af-12780|fault-crash>
+  --stdin [--expect-profile PROFILE] [--json-out PATH]
+  --bundle-file PATH | --ping-file/--stats-file/--ps-file/--crash-file/--log-file
+  --com7 COM7 [--hot-py PATH] [--expect-profile PROFILE] [--timeout 15]
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import pathlib
+import re
+import subprocess
+import sys
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+VERIFY_SCHEMA = "nx789j.cam.verify.v1"
+
+VALID_PROFILES = (
+    "any",
+    "boot-idle",
+    "streaming-1x",
+    "post-capture",
+    "multicam-done",
+)
+
+ALL_FIXTURES = (
+    "all",
+    "boot-idle",
+    "streaming-1x",
+    "post-capture",
+    "multicam-done",
+    "fault-ping",
+    "fault-dcam",
+    "fault-af-12780",
+    "fault-crash",
+)
+
+# Strictly read-only commands used in --com7 mode (never write sysctls or mutate state).
+READONLY_PING_CMD = (
+    "export PATH=/var/jb/usr/bin:/var/jb/bin:/usr/bin:/bin; "
+    "if [ -x /redwood/bin/cam3ad ]; then /redwood/bin/cam3ad --ping; "
+    "elif [ -x /var/jb/usr/libexec/cam3ad ]; then /var/jb/usr/libexec/cam3ad --ping; "
+    "else cam3ad --ping; fi"
+)
+READONLY_STATS_CMD = "sysctl -n hw.nx789j_cam_stats"
+READONLY_PS_CMD = "ps aux | grep -E '[c]am3ad|[c]ameracaptured|[C]amera' || true"
+READONLY_CRASH_CMD = (
+    "ls -1t /var/mobile/Library/Logs/CrashReporter /Library/Logs/CrashReporter 2>/dev/null "
+    "| grep -iE '(cameracaptured|cam3ad|mediaserverd|^Camera[-_.])' | head -n 20 || true"
+)
+READONLY_LOG_CMD = (
+    "tail -n 300 /private/var/log/cam3ad.log /tmp/cam3ad.log /tmp/torch26.log "
+    "/private/var/tmp/cam3ad.log 2>/dev/null || true"
+)
+
+FORBIDDEN_WRITE_TOKENS = (
+    "sysctl -w",
+    "nvram ",
+    "kill ",
+    "killall",
+    "pkill",
+    "launchctl",
+    "rwtouch",
+    "reboot",
+    "halt",
+    "shutdown",
+    "rm ",
+    "mv ",
+    "cp ",
+    "dd ",
+    "chmod",
+    "chown",
+    "fastboot",
+    "flash",
+    " >",
+    ">>",
+    "tee ",
+    "--selftest",
+    "--reset",
+)
+
+CRASH_PROC_RE = re.compile(
+    r"(?:cameracaptured|cam3ad|mediaserverd|\bCamera[-_.]).*\.(?:ips|crash)(?:\.synced)?$",
+    re.I,
+)
+
+
+def assert_readonly_command(cmd: str) -> None:
+    """Reject any command containing write/mutation/reboot/device-control tokens."""
+    low = f" {cmd.strip().lower()} "
+    # Strip benign `2>/dev/null` before checking ` >` redirection
+    sanitized = re.sub(r"2>/dev/null", "", low)
+    for tok in FORBIDDEN_WRITE_TOKENS:
+        if tok in sanitized:
+            raise RuntimeError(f"Refusing non-readonly command (matched {tok!r}): {cmd}")
+
+
+def _parse_int(val: str, base: int = 10) -> Optional[int]:
+    try:
+        return int(val, base)
+    except ValueError:
+        return None
+
+
+def parse_cam3ad_ping(text: str) -> Dict[str, Any]:
+    """Parse verbatim `cam3ad --ping` output."""
+    out: Dict[str, Any] = {
+        "present": False,
+        "ok_banner": False,
+        "status": None,
+        "libs": None,
+        "awb": None,
+        "aec": None,
+        "pdlib": None,
+        "sessions": None,
+        "f3a": None,
+        "fpd": None,
+        "error_line": None,
+    }
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if "CAM3AD_PING_OK" in line:
+            out["present"] = True
+            out["ok_banner"] = True
+            for tok in line.split():
+                if "=" not in tok:
+                    continue
+                k, v = tok.split("=", 1)
+                if k in ("status", "libs", "awb", "aec", "pdlib", "sessions", "f3a", "fpd"):
+                    out[k] = _parse_int(v)
+            return out
+        if "cam3ad --ping:" in line and ("failed" in line.lower() or "error" in line.lower()):
+            out["present"] = True
+            out["error_line"] = line
+    return out
+
+
+def parse_cam_stats(text: str) -> Dict[str, Any]:
+    """Parse verbatim `sysctl -n hw.nx789j_cam_stats` output."""
+    out: Dict[str, Any] = {"present": False}
+    target_line: Optional[str] = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if "live_frames=" in line and ("live_err=" in line or "dev=" in line):
+            target_line = line
+            break
+    if target_line is None:
+        return out
+
+    out["present"] = True
+    # Strip optional `hw.nx789j_cam_stats: ` prefix if invoked without `-n`
+    if target_line.startswith("hw.nx789j_cam_stats:"):
+        target_line = target_line.split(":", 1)[1].strip()
+
+    int_fields = {
+        "mode", "pm8010m", "gdsc", "pll0", "mclk_khz",
+        "s3_ok", "s3_mclk", "s0_ok", "s0_mclk",
+        "s3a_frames", "s3a_nz", "s3a_bars", "s3a_ok", "s3a_err",
+        "s3b_ok", "s3b_pat_frames", "s3b_scene_frames", "s3b_err",
+        "live", "live_on", "live_sensor", "live_frames",
+        "s0", "s1", "s2", "s3",
+        "vcm_ok", "vcm_pos", "vcm_steps", "ois_mode",
+        "pd_en", "pd_frames", "pd_err",
+        "live_err", "live_rearm", "live_ovf", "live_wdog", "dma_held",
+        "active", "q",
+    }
+    hex_fields = {"s3_id", "s0_id", "s3a_tpg", "s3a_csid", "s3a_vfe", "s3a_fnv", "s3a_sf", "s3b_fnv"}
+    pair_fields = {"cmddb", "smmu_smr", "smmu_cb", "s3_bus", "s0_bus", "camcc"}
+
+    for tok in target_line.split():
+        if "=" not in tok:
+            continue
+        k, v = tok.split("=", 1)
+        if k in ("dev", "state"):
+            out[k] = v
+        elif k in int_fields:
+            out[k] = _parse_int(v, 10)
+        elif k in hex_fields:
+            out[k] = _parse_int(v, 16)
+        elif k in pair_fields and "/" in v:
+            a, b = v.split("/", 1)
+            out[k] = [_parse_int(a, 10), _parse_int(b, 10)]
+        elif k == "af_cal" and v.count("/") == 2:
+            out[k] = [_parse_int(x, 10) for x in v.split("/")]
+        elif k == "eep" and "/" in v:
+            a, b = v.split("/", 1)
+            out[k] = [_parse_int(a, 16), _parse_int(b, 16)]
+    return out
+
+
+def parse_ps_output(text: str) -> Dict[str, Any]:
+    """Detect live `cam3ad` and `cameracaptured` processes and zombie states from `ps aux`."""
+    procs: Dict[str, List[Dict[str, Any]]] = {"cam3ad": [], "cameracaptured": [], "Camera": []}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("USER ") or "grep " in line:
+            continue
+        parts = line.split(None, 10)
+        if len(parts) < 11:
+            continue
+        pid = _parse_int(parts[1])
+        stat = parts[7]
+        cmd = parts[10]
+        if pid is None:
+            continue
+        base_exe = cmd.split()[0].rsplit("/", 1)[-1]
+        entry = {"pid": pid, "stat": stat, "zombie": stat.upper().startswith("Z"), "cmd": cmd}
+        if base_exe == "cam3ad" and "--ping" not in cmd:
+            procs["cam3ad"].append(entry)
+        elif base_exe == "cameracaptured":
+            procs["cameracaptured"].append(entry)
+        elif base_exe == "Camera" or "/Camera.app/Camera" in cmd:
+            procs["Camera"].append(entry)
+    return {
+        "cam3ad_alive": any(not p["zombie"] for p in procs["cam3ad"]),
+        "cameracaptured_alive": any(not p["zombie"] for p in procs["cameracaptured"]),
+        "camera_app_alive": any(not p["zombie"] for p in procs["Camera"]),
+        "zombies": [
+            f"{k}:{p['pid']}"
+            for k, plist in procs.items()
+            for p in plist
+            if p["zombie"]
+        ],
+        "processes": procs,
+    }
+
+
+def parse_crash_list(text: str) -> List[str]:
+    """Extract camera-related `.ips` / `.crash` filenames from CrashReporter listing."""
+    hits: List[str] = []
+    for raw in text.splitlines():
+        s = raw.strip()
+        if not s or s.startswith("["):
+            continue
+        name = s.rsplit("/", 1)[-1]
+        if CRASH_PROC_RE.search(name):
+            hits.append(name)
+    return hits
+
+
+def parse_log_errors(text: str) -> Dict[str, Any]:
+    """Scan camera daemon/kernel logs for blocking runtime faults."""
+    fsbp_12780 = len(
+        re.findall(r"(?:fsbp_Autofocus[^\n]{0,60}(?:-12780|unexpected pixel format)|PF_BGRA[^\n]{0,30}err)", text, re.I)
+    )
+    hw_faults = len(
+        re.findall(
+            r"(?:icp[^\n]{0,24}timeout|smmu[^\n]{0,24}fault|vfe[^\n]{0,24}overflow|"
+            r"csid[^\n]{0,24}overflow|ois[^\n]{0,24}(?:nack|timeout|fail)|dw9784[^\n]{0,24}(?:nack|fail))",
+            text,
+            re.I,
+        )
+    )
+    sw_fallbacks = len(
+        re.findall(r"(?:single[- ]frame fallback|M4 fail|M4 rc=-|sw_isp fallback)", text, re.I)
+    )
+    crash_markers = len(
+        re.findall(r"(?:SIGSEGV|SIGBUS|SIGABRT|EXC_BAD_ACCESS|\bpanic\b)", text, re.I)
+    )
+    return {
+        "fsbp_af_12780": fsbp_12780,
+        "hw_faults": hw_faults,
+        "sw_fallbacks": sw_fallbacks,
+        "crash_markers": crash_markers,
+    }
+
+
+def split_combined_bundle(text: str) -> Dict[str, str]:
+    """Split a combined `--stdin` or bundle text into ping/stats/ps/crash/log sections.
+
+    Supports both explicit `[SECTION]` headers (`[PING]`, `[STATS]`, `[PS]`, `[CRASHES]`, `[LOG]`)
+    and headerless raw mixed output streams.
+    """
+    sections: Dict[str, List[str]] = {"ping": [], "stats": [], "ps": [], "crashes": [], "log": []}
+    cur: Optional[str] = None
+    header_map = {
+        "[PING]": "ping",
+        "[CAM3AD_PING]": "ping",
+        "[STATS]": "stats",
+        "[CAM_STATS]": "stats",
+        "[PS]": "ps",
+        "[CRASHES]": "crashes",
+        "[CRASH]": "crashes",
+        "[LOG]": "log",
+        "[LOGS]": "log",
+    }
+    for raw in text.splitlines():
+        s = raw.strip()
+        if s.upper() in header_map:
+            cur = header_map[s.upper()]
+            continue
+        if cur is not None:
+            sections[cur].append(raw)
+            continue
+        # Headerless auto-routing
+        if "CAM3AD_PING_OK" in s or "cam3ad --ping:" in s:
+            sections["ping"].append(raw)
+        elif "live_frames=" in s and ("live_err=" in s or "dev=" in s):
+            sections["stats"].append(raw)
+        elif CRASH_PROC_RE.search(s.rsplit("/", 1)[-1]) and len(s.split()) == 1:
+            sections["crashes"].append(raw)
+        elif len(s.split(None, 10)) >= 11 and _parse_int(s.split(None, 10)[1]) is not None:
+            sections["ps"].append(raw)
+        else:
+            sections["log"].append(raw)
+    return {k: "\n".join(v) for k, v in sections.items()}
+
+
+def verify_camera_live(
+    ping_text: str,
+    stats_text: str,
+    ps_text: str = "",
+    crash_text: str = "",
+    log_text: str = "",
+    expect_profile: str = "any",
+    require_ps: bool = True,
+) -> Dict[str, Any]:
+    """Evaluate all read-only NX789J live camera invariants and emit strict JSON verdict."""
+    if expect_profile not in VALID_PROFILES:
+        raise ValueError(f"Unknown profile {expect_profile!r}; expected one of {VALID_PROFILES}")
+
+    ping = parse_cam3ad_ping(ping_text)
+    stats = parse_cam_stats(stats_text)
+    ps = parse_ps_output(ps_text)
+    crashes = parse_crash_list(crash_text)
+    log_err = parse_log_errors(log_text)
+
+    checks: List[Dict[str, Any]] = []
+    failures: List[str] = []
+
+    def _chk(name: str, ok: bool, detail: str) -> None:
+        checks.append({"name": name, "pass": bool(ok), "detail": detail})
+        if not ok:
+            failures.append(f"{name}: {detail}")
+
+    # 1. cam3ad --ping contract
+    _chk(
+        "cam3ad_ping_ok",
+        bool(ping["ok_banner"] and ping["status"] == 0),
+        f"banner={ping['ok_banner']} status={ping['status']} err={ping['error_line']}",
+    )
+    _chk(
+        "cam3ad_3a_libs_ready",
+        ping["libs"] == 1 and ping["awb"] == 1 and ping["aec"] == 1 and ping["pdlib"] == 1,
+        f"libs={ping['libs']} awb={ping['awb']} aec={ping['aec']} pdlib={ping['pdlib']}",
+    )
+
+    # 2. hw.nx789j_cam_stats kernel contract
+    _chk("cam_stats_present", bool(stats["present"]), f"dev={stats.get('dev')} state={stats.get('state')}")
+    if stats["present"]:
+        st_name = stats.get("state")
+        _chk(
+            "dcam_state_healthy",
+            st_name in ("idle", "running", "done") and stats.get("q") == 0,
+            f"state={st_name} q={stats.get('q')}",
+        )
+        _chk(
+            "dcam_zero_live_and_pd_errors",
+            stats.get("live_err") == 0
+            and stats.get("pd_err") == 0
+            and stats.get("live_wdog") == 0
+            and stats.get("live_ovf") == 0,
+            f"live_err={stats.get('live_err')} pd_err={stats.get('pd_err')} "
+            f"live_wdog={stats.get('live_wdog')} live_ovf={stats.get('live_ovf')}",
+        )
+        _chk(
+            "dcam_zero_smmu_and_bringup_errors",
+            (stats.get("s3a_sf") or 0) == 0
+            and (stats.get("s3a_err") or 0) == 0
+            and (stats.get("s3b_err") or 0) == 0,
+            f"s3a_sf=0x{(stats.get('s3a_sf') or 0):x} s3a_err={stats.get('s3a_err')} s3b_err={stats.get('s3b_err')}",
+        )
+        s_vals = [stats.get(k) for k in ("s0", "s1", "s2", "s3")]
+        lf = stats.get("live_frames")
+        if lf is not None and all(v is not None for v in s_vals):
+            s_sum = sum(int(v) for v in s_vals if v is not None)
+            _chk(
+                "dcam_sensor_frame_sum_consistent",
+                s_sum <= int(lf),
+                f"s0..s3_sum={s_sum} live_frames={lf}",
+            )
+        # Idle leak guard: if camera is idle (live_on==0 and active==0), dma_held must be 0
+        if stats.get("live_on") == 0 and stats.get("active") == 0:
+            camcc = stats.get("camcc") or [0, 0]
+            _chk(
+                "dcam_idle_zero_dma_and_clk_leak",
+                stats.get("dma_held") == 0 and camcc == [0, 0],
+                f"dma_held={stats.get('dma_held')} camcc={camcc}",
+            )
+
+    # 3. Live process health (`cam3ad` + `cameracaptured`)
+    if require_ps or ps_text.strip():
+        _chk("proc_cam3ad_alive", bool(ps["cam3ad_alive"]), f"matches={len(ps['processes']['cam3ad'])}")
+        _chk(
+            "proc_cameracaptured_alive",
+            bool(ps["cameracaptured_alive"]),
+            f"matches={len(ps['processes']['cameracaptured'])}",
+        )
+        _chk("proc_zero_zombies", len(ps["zombies"]) == 0, f"zombies={ps['zombies']}")
+
+    # 4. Zero CrashReporter `.ips` & zero blocking log faults (`fsbp_Autofocus -12780`, HW faults)
+    _chk("crashreporter_zero_camera_ips", len(crashes) == 0, f"count={len(crashes)} files={crashes[:5]}")
+    _chk("log_zero_fsbp_autofocus_12780", log_err["fsbp_af_12780"] == 0, f"hits={log_err['fsbp_af_12780']}")
+    _chk(
+        "log_zero_hw_faults_and_crashes",
+        log_err["hw_faults"] == 0 and log_err["crash_markers"] == 0,
+        f"hw_faults={log_err['hw_faults']} crash_markers={log_err['crash_markers']}",
+    )
+
+    # 5. Profile-specific invariants
+    if stats["present"]:
+        if expect_profile == "boot-idle":
+            _chk(
+                "profile_boot_idle",
+                stats.get("live_on") == 0 and stats.get("active") == 0 and stats.get("dma_held") == 0,
+                f"live_on={stats.get('live_on')} active={stats.get('active')} dma_held={stats.get('dma_held')}",
+            )
+        elif expect_profile == "streaming-1x":
+            _chk(
+                "profile_streaming_1x",
+                stats.get("live_on") == 1
+                and (stats.get("live_frames") or 0) > 0
+                and stats.get("vcm_ok") == 1
+                and stats.get("pd_en") == 1
+                and (ping.get("f3a") or 0) > 0,
+                f"live_on={stats.get('live_on')} live_frames={stats.get('live_frames')} "
+                f"vcm_ok={stats.get('vcm_ok')} pd_en={stats.get('pd_en')} f3a={ping.get('f3a')}",
+            )
+        elif expect_profile == "post-capture":
+            _chk(
+                "profile_post_capture",
+                (stats.get("live_frames") or 0) > 0
+                and (stats.get("s0") or 0) > 0
+                and (ping.get("f3a") or 0) > 0,
+                f"live_frames={stats.get('live_frames')} s0={stats.get('s0')} f3a={ping.get('f3a')}",
+            )
+        elif expect_profile == "multicam-done":
+            active_sensors = sum(1 for k in ("s0", "s1", "s2", "s3") if (stats.get(k) or 0) > 0)
+            _chk(
+                "profile_multicam_done",
+                (stats.get("live_frames") or 0) > 0
+                and (stats.get("s0") or 0) > 0
+                and active_sensors >= 2
+                and (ping.get("f3a") or 0) > 0,
+                f"active_sensors={active_sensors} s0={stats.get('s0')} s1={stats.get('s1')} "
+                f"s2={stats.get('s2')} s3={stats.get('s3')} f3a={ping.get('f3a')}",
+            )
+
+    passed = sum(1 for c in checks if c["pass"])
+    failed = len(checks) - passed
+    return {
+        "schema": VERIFY_SCHEMA,
+        "verdict": "PASS" if failed == 0 else "FAIL",
+        "readonly": True,
+        "profile": expect_profile,
+        "checks_passed": passed,
+        "checks_failed": failed,
+        "failures": failures,
+        "checks": checks,
+        "parsed": {
+            "ping": ping,
+            "stats": stats,
+            "processes": {
+                "cam3ad_alive": ps["cam3ad_alive"],
+                "cameracaptured_alive": ps["cameracaptured_alive"],
+                "camera_app_alive": ps["camera_app_alive"],
+                "zombies": ps["zombies"],
+            },
+            "crashes": crashes,
+            "log_errors": log_err,
+        },
+    }
+
+
+def _make_fixture(name: str) -> Tuple[str, str, str, str, str, str]:
+    """Return (ping, stats, ps, crashes, log, expect_profile) deterministic CI fixtures."""
+    ps_ok = (
+        "root   312  0.4  0.8 412000 32100 ??  Ss  02:00AM 0:04.12 /redwood/bin/cam3ad --daemon\n"
+        "mobile 418  1.8  1.5 920000 68400 ??  Ss  02:00AM 0:18.40 /usr/libexec/cameracaptured\n"
+    )
+    base_stats = (
+        "dev=nx789j mode=4 state=done cmddb=16/16 pm8010m=1 smmu_smr=120/128 smmu_cb=60/64 "
+        "gdsc=1 pll0=1 mclk_khz=24000 s3_id=0x50 s3_ok=1 s3_mclk=1 s3_bus=1/1 "
+        "s0_id=0x5650 s0_ok=1 s0_mclk=1 s0_bus=1/1 "
+        "s3a_tpg=0x100 s3a_csid=0x680 s3a_vfe=0x680 s3a_frames=4 s3a_nz=99 s3a_bars=8 "
+        "s3a_fnv=0x12345678 s3a_sf=0x0 s3a_ok=1 s3a_err=0 "
+        "s3b_ok=1 s3b_pat_frames=4 s3b_scene_frames=4 s3b_fnv=0x87654321 s3b_err=0 "
+    )
+    log_ok = "cam3ad: M4 SPG4 rc=0 ISO=400 ADRC=1.42 dac=518 pd_conf=420\n"
+
+    if name == "boot-idle":
+        ping = "CAM3AD_PING_OK status=0 libs=1 awb=1 aec=1 pdlib=1 sessions=0 f3a=0 fpd=0\n"
+        stats = base_stats + (
+            "live=1 live_on=0 live_sensor=0 live_frames=0 s0=0 s1=0 s2=0 s3=0 "
+            "vcm_ok=1 vcm_pos=512 vcm_steps=0 ois_mode=0 af_cal=210/780/512 pd_en=1 pd_frames=0 pd_err=0 eep=0x7/0x7 "
+            "live_err=0 live_rearm=0 live_ovf=0 live_wdog=0 dma_held=0 active=0 camcc=0/0 q=0\n"
+        )
+        return ping, stats, ps_ok, "", log_ok, "boot-idle"
+
+    if name == "streaming-1x":
+        ping = "CAM3AD_PING_OK status=0 libs=1 awb=1 aec=1 pdlib=1 sessions=1 f3a=240 fpd=238\n"
+        stats = base_stats + (
+            "live=1 live_on=1 live_sensor=0 live_frames=245 s0=245 s1=0 s2=0 s3=0 "
+            "vcm_ok=1 vcm_pos=540 vcm_steps=18 ois_mode=1 af_cal=210/780/512 pd_en=1 pd_frames=240 pd_err=0 eep=0x7/0x7 "
+            "live_err=0 live_rearm=0 live_ovf=0 live_wdog=0 dma_held=4 active=1 camcc=1/1 q=0\n"
+        )
+        return ping, stats, ps_ok, "", log_ok, "streaming-1x"
+
+    if name == "post-capture":
+        ping = "CAM3AD_PING_OK status=0 libs=1 awb=1 aec=1 pdlib=1 sessions=1 f3a=420 fpd=412\n"
+        stats = base_stats + (
+            "live=1 live_on=0 live_sensor=0 live_frames=430 s0=430 s1=0 s2=0 s3=0 "
+            "vcm_ok=1 vcm_pos=512 vcm_steps=32 ois_mode=0 af_cal=210/780/512 pd_en=1 pd_frames=418 pd_err=0 eep=0x7/0x7 "
+            "live_err=0 live_rearm=0 live_ovf=0 live_wdog=0 dma_held=0 active=0 camcc=0/0 q=0\n"
+        )
+        return ping, stats, ps_ok, "", log_ok, "post-capture"
+
+    if name == "multicam-done":
+        ping = "CAM3AD_PING_OK status=0 libs=1 awb=1 aec=1 pdlib=1 sessions=4 f3a=960 fpd=610\n"
+        stats = base_stats + (
+            "live=1 live_on=0 live_sensor=2 live_frames=1020 s0=510 s1=240 s2=270 s3=0 "
+            "vcm_ok=1 vcm_pos=512 vcm_steps=44 ois_mode=0 af_cal=210/780/512 pd_en=1 pd_frames=505 pd_err=0 eep=0x7/0x7 "
+            "live_err=0 live_rearm=0 live_ovf=0 live_wdog=0 dma_held=0 active=0 camcc=0/0 q=0\n"
+        )
+        return ping, stats, ps_ok, "", log_ok, "multicam-done"
+
+    if name == "fault-ping":
+        _, stats, _, _, _, _ = _make_fixture("boot-idle")
+        return "cam3ad --ping: connect(/var/run/cam3ad.sock) failed: Connection refused\n", stats, ps_ok, "", log_ok, "any"
+
+    if name == "fault-dcam":
+        ping, stats, _, _, _, _ = _make_fixture("streaming-1x")
+        bad_stats = stats.replace("live_err=0", "live_err=3").replace("live_wdog=0", "live_wdog=1")
+        return ping, bad_stats, ps_ok, "", log_ok, "any"
+
+    if name == "fault-af-12780":
+        ping, stats, _, _, _, _ = _make_fixture("streaming-1x")
+        bad_log = log_ok + "cameracaptured: fsbp_Autofocus -12780 unexpected pixel format PF_BGRA\n"
+        return ping, stats, ps_ok, "", bad_log, "any"
+
+    if name == "fault-crash":
+        ping, stats, _, _, _, _ = _make_fixture("post-capture")
+        bad_crash = "cameracaptured-2026-12-07-041200.ips\n"
+        return ping, stats, ps_ok, bad_crash, log_ok, "any"
+
+    raise ValueError(f"Unknown fixture: {name}")
+
+
+def run_offline_suite(fixture: str) -> Dict[str, Any]:
+    if fixture != "all":
+        ping, stats, ps, crashes, log, prof = _make_fixture(fixture)
+        return verify_camera_live(ping, stats, ps, crashes, log, expect_profile=prof)
+
+    healthy_profiles = ("boot-idle", "streaming-1x", "post-capture", "multicam-done")
+    profile_results: Dict[str, Any] = {}
+    all_ok = True
+    total_passed = 0
+    total_failed = 0
+
+    for name in healthy_profiles:
+        ping, stats, ps, crashes, log, prof = _make_fixture(name)
+        res = verify_camera_live(ping, stats, ps, crashes, log, expect_profile=prof)
+        profile_results[name] = {
+            "verdict": res["verdict"],
+            "checks_passed": res["checks_passed"],
+            "checks_failed": res["checks_failed"],
+        }
+        total_passed += res["checks_passed"]
+        total_failed += res["checks_failed"]
+        if res["verdict"] != "PASS":
+            all_ok = False
+
+    # Negative fault / tamper guards (MUST return FAIL!)
+    neg_cases: List[Tuple[str, Tuple[str, str, str, str, str, str]]] = [
+        ("fault-ping", _make_fixture("fault-ping")),
+        ("fault-dcam", _make_fixture("fault-dcam")),
+        ("fault-af-12780", _make_fixture("fault-af-12780")),
+        ("fault-crash", _make_fixture("fault-crash")),
+    ]
+    # Extra tamper 1: leaked dma_held=2 while idle
+    p0, s0, ps0, c0, l0, prof0 = _make_fixture("boot-idle")
+    neg_cases.append(("tamper-idle-dma-leak", (p0, s0.replace("dma_held=0", "dma_held=2"), ps0, c0, l0, prof0)))
+    # Extra tamper 2: missing cameracaptured daemon
+    neg_cases.append(("tamper-missing-cameracaptured", (p0, s0, ps0.splitlines()[0] + "\n", c0, l0, prof0)))
+
+    neg_results: Dict[str, str] = {}
+    for name, (ping, stats, ps, crashes, log, prof) in neg_cases:
+        r = verify_camera_live(ping, stats, ps, crashes, log, expect_profile=prof)
+        caught = r["verdict"] == "FAIL"
+        neg_results[name] = "CAUGHT" if caught else "MISSED"
+        if caught:
+            total_passed += 1
+        else:
+            total_failed += 1
+            all_ok = False
+
+    return {
+        "schema": VERIFY_SCHEMA,
+        "verdict": "PASS" if all_ok else "FAIL",
+        "readonly": True,
+        "mode": "offline-fixture-all",
+        "checks_passed": total_passed,
+        "checks_failed": total_failed,
+        "profiles": profile_results,
+        "negative_guards": neg_results,
+    }
+
+
+def _find_hot_py(explicit: Optional[str]) -> pathlib.Path:
+    if explicit:
+        p = pathlib.Path(explicit)
+        if p.is_file():
+            return p
+        raise FileNotFoundError(f"Specified hot.py not found: {explicit}")
+    repo_root = pathlib.Path(__file__).resolve().parents[2]
+    for cand in (repo_root / "scripts" / "hot.py", repo_root / "tools" / "hot.py", pathlib.Path("hot.py")):
+        if cand.is_file():
+            return cand
+    raise FileNotFoundError("hot.py not found; pass --hot-py PATH or use --stdin / --bundle-file")
+
+
+def _run_readonly_com7_cmd(hot_py: pathlib.Path, port: str, cmd: str, timeout_s: int) -> str:
+    """Execute a strictly read-only command via hot.py over COM7 (zero writes ever)."""
+    assert_readonly_command(cmd)
+    proc = subprocess.run(
+        [sys.executable, str(hot_py), "--port", port, "exec", cmd],
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+    )
+    return (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+
+
+def run_com7_live(port: str, hot_py_arg: Optional[str], expect_profile: str, timeout_s: int) -> Dict[str, Any]:
+    """Read-only live capture over COM7 for Coordinator's post-flash harness."""
+    hot_py = _find_hot_py(hot_py_arg)
+    ping_out = _run_readonly_com7_cmd(hot_py, port, READONLY_PING_CMD, timeout_s)
+    stats_out = _run_readonly_com7_cmd(hot_py, port, READONLY_STATS_CMD, timeout_s)
+    ps_out = _run_readonly_com7_cmd(hot_py, port, READONLY_PS_CMD, timeout_s)
+    crash_out = _run_readonly_com7_cmd(hot_py, port, READONLY_CRASH_CMD, timeout_s)
+    log_out = _run_readonly_com7_cmd(hot_py, port, READONLY_LOG_CMD, timeout_s)
+    return verify_camera_live(
+        ping_text=ping_out,
+        stats_text=stats_out,
+        ps_text=ps_out,
+        crash_text=crash_out,
+        log_text=log_out,
+        expect_profile=expect_profile,
+        require_ps=True,
+    )
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(
+        description="Zero-write read-only NX789J live camera contract verifier (nx789j.cam.verify.v1)"
+    )
+    ap.add_argument("--offline-fixture", choices=ALL_FIXTURES, help="Run deterministic offline CI fixture suite")
+    ap.add_argument("--stdin", action="store_true", help="Read combined camera telemetry stream from stdin")
+    ap.add_argument("--bundle-file", type=pathlib.Path, help="Read combined camera telemetry stream from file")
+    ap.add_argument("--ping-file", type=pathlib.Path, help="Captured `cam3ad --ping` text file")
+    ap.add_argument("--stats-file", type=pathlib.Path, help="Captured `sysctl -n hw.nx789j_cam_stats` text file")
+    ap.add_argument("--ps-file", type=pathlib.Path, help="Captured `ps aux` text file")
+    ap.add_argument("--crash-file", type=pathlib.Path, help="Captured CrashReporter listing file")
+    ap.add_argument("--log-file", type=pathlib.Path, help="Captured camera daemon/kernel log file")
+    ap.add_argument("--com7", help="Run strictly read-only live check via hot.py on COM port (e.g. COM7)")
+    ap.add_argument("--hot-py", help="Path to hot.py for --com7 mode")
+    ap.add_argument("--timeout", type=int, default=15, help="Per-command timeout seconds in --com7 mode (default: 15)")
+    ap.add_argument("--expect-profile", choices=VALID_PROFILES, default="any", help="Expected camera runtime profile")
+    ap.add_argument("--no-require-ps", action="store_true", help="Do not fail if --ps-file is omitted")
+    ap.add_argument("--json-out", type=pathlib.Path, help="Write JSON verdict to file")
+    args = ap.parse_args(argv)
+
+    if args.offline_fixture:
+        res = run_offline_suite(args.offline_fixture)
+    elif args.com7:
+        res = run_com7_live(args.com7, args.hot_py, args.expect_profile, args.timeout)
+    elif args.stdin or args.bundle_file:
+        raw = sys.stdin.read() if args.stdin else args.bundle_file.read_text(encoding="utf-8", errors="replace")
+        sec = split_combined_bundle(raw)
+        if args.ping_file and args.ping_file.exists():
+            sec["ping"] = args.ping_file.read_text(encoding="utf-8", errors="replace")
+        if args.stats_file and args.stats_file.exists():
+            sec["stats"] = args.stats_file.read_text(encoding="utf-8", errors="replace")
+        if args.ps_file and args.ps_file.exists():
+            sec["ps"] = args.ps_file.read_text(encoding="utf-8", errors="replace")
+        if args.crash_file and args.crash_file.exists():
+            sec["crashes"] = args.crash_file.read_text(encoding="utf-8", errors="replace")
+        if args.log_file and args.log_file.exists():
+            sec["log"] = args.log_file.read_text(encoding="utf-8", errors="replace")
+        res = verify_camera_live(
+            ping_text=sec["ping"],
+            stats_text=sec["stats"],
+            ps_text=sec["ps"],
+            crash_text=sec["crashes"],
+            log_text=sec["log"],
+            expect_profile=args.expect_profile,
+            require_ps=not args.no_require_ps,
+        )
+    elif args.ping_file or args.stats_file:
+        ping_t = args.ping_file.read_text(encoding="utf-8", errors="replace") if (args.ping_file and args.ping_file.exists()) else ""
+        stats_t = args.stats_file.read_text(encoding="utf-8", errors="replace") if (args.stats_file and args.stats_file.exists()) else ""
+        ps_t = args.ps_file.read_text(encoding="utf-8", errors="replace") if (args.ps_file and args.ps_file.exists()) else ""
+        crash_t = args.crash_file.read_text(encoding="utf-8", errors="replace") if (args.crash_file and args.crash_file.exists()) else ""
+        log_t = args.log_file.read_text(encoding="utf-8", errors="replace") if (args.log_file and args.log_file.exists()) else ""
+        res = verify_camera_live(
+            ping_text=ping_t,
+            stats_text=stats_t,
+            ps_text=ps_t,
+            crash_text=crash_t,
+            log_text=log_t,
+            expect_profile=args.expect_profile,
+            require_ps=(not args.no_require_ps) and bool(args.ps_file),
+        )
+    else:
+        ap.error("Specify one of --offline-fixture, --stdin, --bundle-file, --ping-file/--stats-file, or --com7")
+
+    out_txt = json.dumps(res, indent=2, ensure_ascii=False)
+    print(out_txt)
+    if args.json_out:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(out_txt + "\n", encoding="utf-8")
+    return 0 if res["verdict"] == "PASS" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

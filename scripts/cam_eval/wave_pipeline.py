@@ -119,6 +119,7 @@ def run_wave_pipeline(
     seed: Optional[int] = None,
     video_path: Optional[pathlib.Path] = None,
     video_mode: str = "standard",
+    live_verify_json: Optional[pathlib.Path] = None,
 ) -> Dict[str, Any]:
     """Execute the full automated wave evaluation & verdict pipeline."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -232,6 +233,14 @@ def run_wave_pipeline(
         (out_dir / "triage.json").write_text(json.dumps(triage, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         md_sections.append(iq.format_triage_markdown(triage))
 
+    # Optional live-camera contract report (`verify_cam_live.py`, schema=nx789j.cam.verify.v1)
+    verdict["live_verify"] = None
+    if live_verify_json is not None and live_verify_json.exists():
+        lv_obj = json.loads(live_verify_json.read_text(encoding="utf-8"))
+        verdict["live_verify"] = lv_obj
+        if lv_obj.get("verdict") != "PASS":
+            verdict["gate_failures"].append(f"LIVE_CAM_VERIFY_FAIL({lv_obj.get('checks_failed', 0)} failed)")
+
     verdict["overall_pass"] = len(verdict["gate_failures"]) == 0
     banner = "**PASS (PROMOTE)**" if verdict["overall_pass"] else f"**FAIL (HOLD: {', '.join(verdict['gate_failures'])})**"
     md_sections.insert(1, f"**Verdict**: {banner}\n- Selected lenses: `{verdict['selected_captures']}`")
@@ -241,6 +250,18 @@ def run_wave_pipeline(
     (out_dir / "wave_verdict.json").write_text(
         json.dumps(verdict, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
+
+    # 6. Single-file offline HTML morning dashboard
+    dash_inputs: List[Tuple[str, Dict[str, Any]]] = [(wave_name, verdict)]
+    if isinstance(verdict.get("live_verify"), dict):
+        dash_inputs.append(("live_verify", verdict["live_verify"]))
+    dash_bundle = iq.build_dashboard_bundle(dash_inputs, log_text=log_text_raw)
+    (out_dir / "dashboard.html").write_text(
+        iq.render_dashboard_html(dash_bundle, title=f"NX789J Camera Wave Dashboard — {wave_name}"),
+        encoding="utf-8",
+        newline="\n",
+    )
+
     verdict["markdown"] = md_text
     return verdict
 
@@ -259,6 +280,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--seed", type=int, default=None, help="Optional shuffle seed for blind audit")
     ap.add_argument("--video", type=pathlib.Path, help="Optional video clip or frame dir to audit alongside photos")
     ap.add_argument("--video-mode", choices=("standard", "zoom_ramp"), default="standard", help="Video audit profile")
+    ap.add_argument("--live-verify", type=pathlib.Path, help="Optional verify_cam_live.py JSON verdict to gate & include in dashboard")
     ap.add_argument("--fail-on-regression", action="store_true", help="Exit 2 if any verdict gate fails")
     args = ap.parse_args(argv)
 
@@ -275,6 +297,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         seed=args.seed,
         video_path=args.video,
         video_mode=args.video_mode,
+        live_verify_json=args.live_verify,
     )
     print(v["markdown"])
     if args.fail_on_regression and not v["overall_pass"]:

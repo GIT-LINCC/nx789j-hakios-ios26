@@ -2,8 +2,8 @@
 
 Self-contained, reproducible objective Image Quality (IQ) regression harness and anonymized blind-audit crop packager for comparing NX789J iOS 26 captures (`HEIC`/`JPEG`/`PNG`) against same-scene Stock RedMagic 10 Pro Android reference captures.
 
-- **Tooling**: [`scripts/cam_eval/eval_iq.py`](../../scripts/cam_eval/eval_iq.py) (depends only on `numpy` + `Pillow`; HEIC decoded automatically via `pillow_heif` / `ffmpeg` / macOS `sips`) & [`scripts/cam_eval/wave_pipeline.py`](../../scripts/cam_eval/wave_pipeline.py) (overnight capture -> eval/multicam/compare/blind-audit bridge)
-- **Host Tests**: [`scripts/cam_eval/test_eval_iq_host.py`](../../scripts/cam_eval/test_eval_iq_host.py) (28 deterministic synthetic + CLI + HEIC + `--compare` + `--multicam` + `--video` + `--portrait` + `--trend` + `--raw-audit` + `--triage` + `wave_pipeline` E2E tests)
+- **Tooling**: [`scripts/cam_eval/eval_iq.py`](../../scripts/cam_eval/eval_iq.py) (depends only on `numpy` + `Pillow`; HEIC decoded automatically via `pillow_heif` / `ffmpeg` / macOS `sips`), [`scripts/cam_eval/wave_pipeline.py`](../../scripts/cam_eval/wave_pipeline.py) (overnight capture -> eval/multicam/compare/triage/dashboard/blind-audit bridge), & [`scripts/cam_eval/verify_cam_live.py`](../../scripts/cam_eval/verify_cam_live.py) (zero-write read-only live daemon/kernel contract verifier, `nx789j.cam.verify.v1`)
+- **Host Tests**: [`scripts/cam_eval/test_eval_iq_host.py`](../../scripts/cam_eval/test_eval_iq_host.py) (32 deterministic synthetic + CLI + HEIC + `--compare` + `--multicam` + `--video` + `--portrait` + `--trend` + `--raw-audit` + `--triage` + `--dashboard` + `verify_cam_live` + `wave_pipeline` E2E tests)
 - **Companion Docs**: [`docs/cam_eval/STOCK_UDC_MATH_SPEC.md`](STOCK_UDC_MATH_SPEC.md) (closed-form zero-HTP Stock UDC algorithms, verified `denoised_{528,608}` `GBRG->RGGB` & `depurple_544` `R4|G4|B4` TFLite contracts, + SM8750 HTP V79 long-term feasibility appendix) & [`docs/cam_eval/OVERNIGHT_CAPTURE_EVAL_BRIDGE.md`](OVERNIGHT_CAPTURE_EVAL_BRIDGE.md) (zero-human-effort overnight `/goal` live capture -> IQ regression runbook)
 
 ---
@@ -138,6 +138,23 @@ python3 scripts/cam_eval/eval_iq.py \
 ```
 - **Parsed Telemetry Tokens**: `ISO`, `ADRC`/`raw_adrc`/`drc_gain`, `et_ms`/`exp_ms`/`et=*ms`, `AF`/`dw9784` DAC, `PDLib conf`, `SPG4`/`OFE`/`IPE680` tiers (`T*`), `M3 DeghostHDR`, `SW fallback`, `CCM`/`Tintless232` warnings, `fsbp_Autofocus -12780`/`PF_BGRA`, `OIS`/`dw9784` I2C NACK, `dcam` `live_err`/`pd_err`/`icp timeout`/`smmu fault`/`vfe overflow`, `zoom_isz_blk`, `hdr_drops`, and crash markers.
 - **Actionable Output**: Ranks defects by `(severity, -confidence)`, prints exact corroborating log evidence, likely source files, and remediation hints; also auto-runs inside `wave_pipeline.py` (emitting `triage.json` whenever any suspect fires).
+
+### Zero-Write Live Camera Health Verifier (`verify_cam_live.py`)
+Strictly read-only runtime contract checker (schema `nx789j.cam.verify.v1`, exit `0` PASS / `1` FAIL) validating `cam3ad --ping` (`CAM3AD_PING_OK status=0 libs=1 awb=1 aec=1 pdlib=1`), `sysctl -n hw.nx789j_cam_stats` (`live_err=0`, `pd_err=0`, `live_wdog=0`, `live_ovf=0`, `s3a_sf=0`, `q=0`, idle `dma_held=0`/`camcc=0/0`), `cam3ad` + `cameracaptured` process health, zero `fsbp_Autofocus -12780` errors, and zero camera `.ips` crashes:
+```sh
+python3 scripts/cam_eval/verify_cam_live.py --offline-fixture all
+python3 scripts/cam_eval/verify_cam_live.py --com7 COM7 --expect-profile post-capture --json-out cam_live_verify.json
+```
+
+### Single-File Offline HTML Morning Dashboard (`--dashboard`)
+Generate a zero-CDN, self-contained HTML5 report with inline SVG multi-wave `ObjParity/10` trend chart, 6-axis subscore bars, ranked `--triage` root-cause table, subsystem metrics (`MultiCam`/`Video`/`Portrait`/`RAW`), and `nx789j.cam.verify.v1` contract table:
+```sh
+python3 scripts/cam_eval/eval_iq.py \
+  --dashboard out/waves \
+  --dashboard-extra out/cam_live_verify.json \
+  --dashboard-out out/morning_dashboard.html
+```
+- Also auto-generated as `out_dir/dashboard.html` on every `wave_pipeline.py` invocation.
 
 ---
 

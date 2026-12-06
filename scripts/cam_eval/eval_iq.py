@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import csv
 import hashlib
+import html
 import io
 import json
 import math
@@ -3413,18 +3414,24 @@ def _collect_triage_blocks(reports: Sequence[Dict[str, Any]]) -> Dict[str, List[
         if "scenes" in obj and isinstance(obj["scenes"], list):
             for sc in obj["scenes"]:
                 ref_l = sc.get("reference", "")
+                ref_s = next((x for x in sc.get("samples", []) if x.get("label") == ref_l), None)
                 for s in sc.get("samples", []):
                     if s.get("label") != ref_l:
                         s_copy = dict(s)
                         s_copy["_scene"] = sc.get("name", "scene")
+                        if ref_s is not None:
+                            s_copy["_ref"] = ref_s
                         buckets["still_samples"].append(s_copy)
             return
         if "samples" in obj and isinstance(obj["samples"], list):
             ref_l = obj.get("reference", "")
+            ref_s = next((x for x in obj.get("samples", []) if x.get("label") == ref_l), None)
             for s in obj["samples"]:
                 if s.get("label") != ref_l:
                     s_copy = dict(s)
                     s_copy["_scene"] = obj.get("name", "default")
+                    if ref_s is not None:
+                        s_copy["_ref"] = ref_s
                     buckets["still_samples"].append(s_copy)
 
     for rep in reports:
@@ -3505,8 +3512,13 @@ def correlate_triage_suspects(
                 "Verify DeghostHDR EV0 anchoring, night raw_adrc >= 1.25 floor, and sp_clamp_freerun_adrc soft-knee.",
             )
 
-        # 2b. Overexposure / highlight blowout / lifted gray black-point
-        if (dev is not None and dev > 0.35) or hl > 3.0 or p5 > 18.0:
+        # 2b. Overexposure / highlight blowout / lifted gray black-point (reference-aware)
+        ref_s = s.get("_ref") or {}
+        ref_hl = float(ref_s.get("hl_clip_any_ch_pct") or 0.0)
+        ref_p5 = float(ref_s.get("p5") or 0.0)
+        hl_bad = hl > max(3.0, ref_hl + 1.5) if ref_hl > 0.0 else (hl > 3.0)
+        p5_bad = p5 > max(18.0, ref_p5 + 6.0) if ref_p5 > 0.0 else (p5 > 18.0)
+        if (dev is not None and dev > 0.35) or hl_bad or p5_bad:
             adrc_hi = tel["adrc_max"] is not None and tel["adrc_max"] > 2.2
             conf = 0.90 if (adrc_hi or tel["sw_fallback"] > 0) else 0.76
             dev_s = f"{dev:+.2f}" if dev is not None else "N/A"
@@ -3544,7 +3556,9 @@ def correlate_triage_suspects(
             )
 
         # 2d. Low center sharpness -> distinguish AF mis-focus vs SW ISP fallback vs optical blur
-        if 0.0 < mtf < 0.30:
+        ref_mtf = float(ref_s.get("mtf50_center") or 0.0)
+        mtf_low = 0.0 < mtf < 0.30 and (ref_mtf <= 0.0 or mtf < ref_mtf * 0.85)
+        if mtf_low:
             af_stuck = bool(tel["af_dacs"]) and (max(tel["af_dacs"]) <= 10 or (max(tel["af_dacs"]) - min(tel["af_dacs"]) == 0 and tel["pd_confs"] and max(tel["pd_confs"]) == 0))
             if af_stuck or tel["ois_i2c_err"] > 0 or tel["fsbp_af_err"] > 0:
                 _add(
@@ -3577,8 +3591,10 @@ def correlate_triage_suspects(
                     "Check still_wait_frames AF lock settle, shutter speed (ET), and IPE680 ASF352 tier selection.",
                 )
 
-        # 2e. Multi-frame ghosting
-        if de > 0.10 or (s.get("align_registered") and float(s.get("align_edge_ncc_mean") or 1.0) < 0.78):
+        # 2e. Multi-frame ghosting (reference-aware to prevent false alerts on periodic stripes)
+        ref_de = float(ref_s.get("double_edge_ratio") or 0.0)
+        de_bad = de > max(0.10, ref_de + 0.04) if ref_de > 0.0 else (de > 0.10)
+        if de_bad or (s.get("align_registered") and float(s.get("align_edge_ncc_mean") or 1.0) < 0.78):
             conf = 0.90 if (tel["m3_active"] > 0 or tel["m4_ok"] > 0 or (tel["et_ms_max"] or 0) > 33.0) else 0.76
             _add(
                 "P1_HIGH",
@@ -3731,9 +3747,473 @@ def format_triage_markdown(triage: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------------------
+# Single-File Offline HTML Morning Summary Dashboard (--dashboard)
+# ---------------------------------------------------------------------------
+
+def _svg_trend_chart(rows: Sequence[Dict[str, Any]]) -> str:
+    """Render a zero-dependency inline SVG polyline chart of chronological ObjParity/10."""
+    pts: List[Tuple[str, float, str]] = []
+    for r in rows:
+        p = r.get("parity_score_10")
+        if p is None:
+            continue
+        lbl = str(r.get("wave") or r.get("sample") or "")
+        pts.append((lbl, float(p), str(r.get("trend_status") or "BASELINE")))
+
+    if not pts:
+        return '<div class="empty-note">No chronological ObjParity/10 rows available for trend plot.</div>'
+
+    w, h = 760, 220
+    pad_l, pad_r, pad_t, pad_b = 46, 24, 20, 44
+    pw = w - pad_l - pad_r
+    ph = h - pad_t - pad_b
+
+    def _xy(idx: int, val: float) -> Tuple[float, float]:
+        x = pad_l + (pw * 0.5 if len(pts) == 1 else pw * (idx / float(len(pts) - 1)))
+        y = pad_t + ph * (1.0 - max(0.0, min(10.0, val)) / 10.0)
+        return x, y
+
+    svg_lines = [
+        f'<svg viewBox="0 0 {w} {h}" width="100%" height="220" role="img" aria-label="Objective Parity Trend Chart">',
+        '<defs><linearGradient id="pFill" x1="0" y1="0" x2="0" y2="1">'
+        '<stop offset="0%" stop-color="#38bdf8" stop-opacity="0.32"/>'
+        '<stop offset="100%" stop-color="#38bdf8" stop-opacity="0.02"/>'
+        "</linearGradient></defs>",
+    ]
+    # Horizontal gridlines at 0, 2.5, 5.0, 7.5, 10.0
+    for gv in (0.0, 2.5, 5.0, 7.5, 10.0):
+        _, gy = _xy(0, gv)
+        svg_lines.append(
+            f'<line x1="{pad_l}" y1="{gy:.1f}" x2="{w - pad_r}" y2="{gy:.1f}" stroke="#334155" stroke-width="1"/>'
+        )
+        svg_lines.append(
+            f'<text x="{pad_l - 8}" y="{gy + 4:.1f}" fill="#94a3b8" font-size="11" text-anchor="end">{gv:.1f}</text>'
+        )
+
+    # Target 9.0/10 dashed reference line
+    _, ty = _xy(0, 9.0)
+    svg_lines.append(
+        f'<line x1="{pad_l}" y1="{ty:.1f}" x2="{w - pad_r}" y2="{ty:.1f}" '
+        f'stroke="#22c55e" stroke-width="1.2" stroke-dasharray="5,4"/>'
+    )
+    svg_lines.append(
+        f'<text x="{w - pad_r}" y="{ty - 4:.1f}" fill="#4ade80" font-size="10" text-anchor="end">Target 9.0/10</text>'
+    )
+
+    coords = [_xy(i, v) for i, (_, v, _) in enumerate(pts)]
+    if len(coords) >= 2:
+        poly_pts = " ".join(f"{x:.1f},{y:.1f}" for x, y in coords)
+        area_pts = f"{coords[0][0]:.1f},{pad_t + ph:.1f} {poly_pts} {coords[-1][0]:.1f},{pad_t + ph:.1f}"
+        svg_lines.append(f'<polygon points="{area_pts}" fill="url(#pFill)"/>')
+        svg_lines.append(f'<polyline points="{poly_pts}" fill="none" stroke="#38bdf8" stroke-width="2.5"/>')
+
+    status_colors = {
+        "IMPROVED": "#22c55e",
+        "REGRESSED": "#ef4444",
+        "FLAT": "#38bdf8",
+        "BASELINE": "#a78bfa",
+    }
+    max_lbls = 10
+    step = max(1, (len(pts) + max_lbls - 1) // max_lbls)
+    for i, ((lbl, val, st), (x, y)) in enumerate(zip(pts, coords)):
+        col = status_colors.get(st, "#38bdf8")
+        svg_lines.append(
+            f'<circle cx="{x:.1f}" cy="{y:.1f}" r="4.5" fill="{col}" stroke="#0f172a" stroke-width="1.5"/>'
+        )
+        svg_lines.append(
+            f'<text x="{x:.1f}" y="{max(12.0, y - 9.0):.1f}" fill="#e2e8f0" font-size="10.5" text-anchor="middle">{val:.2f}</text>'
+        )
+        if i % step == 0 or i == len(pts) - 1:
+            short_lbl = lbl if len(lbl) <= 14 else (lbl[:12] + "..")
+            svg_lines.append(
+                f'<text x="{x:.1f}" y="{h - 14}" fill="#94a3b8" font-size="10.5" text-anchor="middle">{html.escape(short_lbl)}</text>'
+            )
+    svg_lines.append("</svg>")
+    return "\n".join(svg_lines)
+
+
+def build_dashboard_bundle(
+    reports: Sequence[Tuple[str, Dict[str, Any]]],
+    log_text: Optional[str] = None,
+    scene_filter: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Assemble wave_verdict, trend ledger, triage, subsystem & live-verify payloads for HTML dashboard."""
+    trend_entries: List[Tuple[str, Dict[str, Any]]] = []
+    explicit_trend: Optional[Dict[str, Any]] = None
+    explicit_triage: Optional[Dict[str, Any]] = None
+    live_verify: Optional[Dict[str, Any]] = None
+    latest_wave: Optional[Dict[str, Any]] = None
+    latest_multicam: Optional[Dict[str, Any]] = None
+    latest_video: Optional[Dict[str, Any]] = None
+    latest_portrait: Optional[Dict[str, Any]] = None
+    latest_raw: Optional[Dict[str, Any]] = None
+    latest_eval_1x: Optional[Dict[str, Any]] = None
+    triage_inputs: List[Dict[str, Any]] = []
+
+    for tag, obj in reports:
+        if not isinstance(obj, dict):
+            continue
+        if obj.get("schema") == "nx789j.cam.verify.v1":
+            live_verify = obj
+            continue
+        mode = obj.get("mode")
+        if mode == "trend":
+            explicit_trend = obj
+            continue
+        if mode == "triage":
+            explicit_triage = obj
+            continue
+        if mode == "multicam":
+            latest_multicam = obj
+            triage_inputs.append(obj)
+            continue
+        if mode == "video":
+            latest_video = obj
+            triage_inputs.append(obj)
+            continue
+        if mode == "portrait":
+            latest_portrait = obj
+            triage_inputs.append(obj)
+            continue
+        if mode == "raw_audit":
+            latest_raw = obj
+            triage_inputs.append(obj)
+            continue
+        if "wave_name" in obj and ("eval_1x" in obj or "multicam" in obj or "video" in obj):
+            latest_wave = obj
+            trend_entries.append((str(obj.get("wave_name") or tag), obj))
+            if isinstance(obj.get("eval_1x"), dict):
+                latest_eval_1x = obj["eval_1x"]
+            if isinstance(obj.get("multicam"), dict):
+                latest_multicam = obj["multicam"]
+            if isinstance(obj.get("video"), dict):
+                latest_video = obj["video"]
+            if isinstance(obj.get("portrait"), dict):
+                latest_portrait = obj["portrait"]
+            if isinstance(obj.get("raw_audit"), dict):
+                latest_raw = obj["raw_audit"]
+            continue
+        if "scenes" in obj or "samples" in obj:
+            trend_entries.append((tag, obj))
+            latest_eval_1x = obj
+            triage_inputs.append(obj)
+
+    ledger = explicit_trend or (build_trend_ledger(trend_entries, scene_filter=scene_filter) if trend_entries else {
+        "mode": "trend", "wave_count": 0, "row_count": 0, "best_wave": None,
+        "best_parity_10": None, "net_parity_progress_by_scene": {}, "rows": [],
+    })
+
+    if explicit_triage is not None:
+        triage = explicit_triage
+    elif latest_wave is not None and isinstance(latest_wave.get("triage"), dict) and not triage_inputs and not log_text:
+        triage = latest_wave["triage"]
+    else:
+        combined_triage_in: List[Dict[str, Any]] = []
+        if latest_wave is not None:
+            combined_triage_in.append(latest_wave)
+        combined_triage_in.extend(triage_inputs)
+        triage = correlate_triage_suspects(combined_triage_in, log_text=log_text)
+
+    # Extract latest candidate subscores for bar visualization
+    latest_subscores: Optional[Dict[str, float]] = None
+    latest_sample_label: Optional[str] = None
+    if isinstance(latest_eval_1x, dict):
+        sample_list: List[Dict[str, Any]] = []
+        ref_l = latest_eval_1x.get("reference", "")
+        if "samples" in latest_eval_1x:
+            sample_list = [s for s in latest_eval_1x.get("samples", []) if s.get("label") != ref_l]
+        elif "scenes" in latest_eval_1x and latest_eval_1x["scenes"]:
+            sc0 = latest_eval_1x["scenes"][-1]
+            rl0 = sc0.get("reference", "")
+            sample_list = [s for s in sc0.get("samples", []) if s.get("label") != rl0]
+        if sample_list:
+            cand_last = sample_list[-1]
+            latest_sample_label = str(cand_last.get("label") or "")
+            if isinstance(cand_last.get("subscores"), dict):
+                latest_subscores = cand_last["subscores"]
+
+    # Determine overall banner pass/fail
+    overall_pass = True
+    hold_reasons: List[str] = []
+    if latest_wave is not None and not latest_wave.get("overall_pass", True):
+        overall_pass = False
+        hold_reasons.extend(str(x) for x in latest_wave.get("gate_failures", []))
+    if live_verify is not None and live_verify.get("verdict") != "PASS":
+        overall_pass = False
+        hold_reasons.append(f"LIVE_CAM_VERIFY_FAIL({live_verify.get('checks_failed', 0)} failed)")
+    if triage is not None and not triage.get("overall_pass", True):
+        overall_pass = False
+        p01 = sum(1 for s in triage.get("suspects", []) if s.get("severity") in ("P0_CRITICAL", "P1_HIGH"))
+        hold_reasons.append(f"TRIAGE_BLOCKERS({p01} P0/P1)")
+
+    return {
+        "mode": "dashboard",
+        "overall_pass": overall_pass,
+        "hold_reasons": hold_reasons,
+        "latest_wave_name": (
+            str(latest_wave["wave_name"])
+            if latest_wave and latest_wave.get("wave_name")
+            else (str(ledger["rows"][-1]["wave"]) if ledger.get("rows") else "current")
+        ),
+        "latest_sample_label": latest_sample_label,
+        "latest_subscores": latest_subscores,
+        "ledger": ledger,
+        "triage": triage,
+        "multicam": latest_multicam,
+        "video": latest_video,
+        "portrait": latest_portrait,
+        "raw_audit": latest_raw,
+        "live_verify": live_verify,
+    }
+
+
+def render_dashboard_html(
+    bundle: Dict[str, Any],
+    title: str = "NX789J Overnight Camera IQ & Health Dashboard",
+) -> str:
+    """Render a completely self-contained offline HTML5 morning review dashboard (zero CDN)."""
+    esc = html.escape
+    ledger = bundle.get("ledger") or {}
+    rows = ledger.get("rows") or []
+    triage = bundle.get("triage") or {"overall_pass": True, "suspect_count": 0, "suspects": []}
+    mc = bundle.get("multicam")
+    vid = bundle.get("video")
+    pr = bundle.get("portrait")
+    rw = bundle.get("raw_audit")
+    lv = bundle.get("live_verify")
+    subscores = bundle.get("latest_subscores")
+
+    banner_cls = "badge-pass" if bundle.get("overall_pass") else "badge-fail"
+    banner_txt = (
+        "PASS — READY TO PROMOTE"
+        if bundle.get("overall_pass")
+        else ("HOLD — " + ", ".join(bundle.get("hold_reasons") or ["GATE_FAIL"]))
+    )
+
+    best_par = ledger.get("best_parity_10")
+    best_wave = ledger.get("best_wave") or "-"
+    net_map = ledger.get("net_parity_progress_by_scene") or {}
+    net_str = ", ".join(f"{k}: {v:+.2f}" for k, v in net_map.items()) if net_map else "single point"
+
+    mc_kpi = f"{mc['multicam_score_10']:.2f}/10" if isinstance(mc, dict) and mc.get("multicam_score_10") is not None else "N/A"
+    vid_kpi = f"{vid['video_score_10']:.2f}/10" if isinstance(vid, dict) and vid.get("video_score_10") is not None else "N/A"
+    lv_kpi = (
+        f"{lv['verdict']} ({lv.get('checks_passed', 0)}/{lv.get('checks_passed', 0) + lv.get('checks_failed', 0)})"
+        if isinstance(lv, dict)
+        else "N/A"
+    )
+    lv_cls = "kpi-ok" if (isinstance(lv, dict) and lv.get("verdict") == "PASS") else ("kpi-bad" if isinstance(lv, dict) else "")
+    tr_cnt = int(triage.get("suspect_count") or 0)
+    tr_cls = "kpi-ok" if triage.get("overall_pass") else "kpi-bad"
+    tr_kpi = "CLEAN (0 P0/P1)" if triage.get("overall_pass") else f"{tr_cnt} Suspect(s)"
+
+    # 1. Subscore bars HTML
+    sub_html = ""
+    if isinstance(subscores, dict) and subscores:
+        bar_rows = []
+        axis_names = [
+            ("exposure", "Exposure Parity"),
+            ("dynamic_range", "Dynamic Range & Tone"),
+            ("color_wb", "Color & Shadow WB"),
+            ("sharpness", "Sharpness (MTF50)"),
+            ("noise", "Noise Control"),
+            ("ghosting", "Ghosting & Alignment"),
+        ]
+        for key, label in axis_names:
+            if key not in subscores:
+                continue
+            v = float(subscores[key])
+            pct = max(0.0, min(100.0, v * 10.0))
+            col = "#22c55e" if v >= 8.5 else ("#f59e0b" if v >= 6.5 else "#ef4444")
+            bar_rows.append(
+                f'<div class="bar-row"><span class="bar-lbl">{esc(label)}</span>'
+                f'<div class="bar-track"><div class="bar-fill" style="width:{pct:.1f}%;background:{col};"></div></div>'
+                f'<span class="bar-val">{v:.2f}/10</span></div>'
+            )
+        if bar_rows:
+            sample_tag = f" ({esc(str(bundle.get('latest_sample_label') or ''))})" if bundle.get("latest_sample_label") else ""
+            sub_html = f'<section class="card"><h2>Latest 1x Objective Subscores{sample_tag}</h2>' + "\n".join(bar_rows) + "</section>"
+
+    # 2. Triage table HTML
+    tr_rows = []
+    for i, s in enumerate(triage.get("suspects", []), 1):
+        sev = str(s.get("severity") or "P2_MEDIUM")
+        scls = "pill-p0" if sev == "P0_CRITICAL" else ("pill-p1" if sev == "P1_HIGH" else "pill-p2")
+        tr_rows.append(
+            f"<tr><td>{i}</td><td><span class='pill {scls}'>{esc(sev)}</span></td>"
+            f"<td>{float(s.get('confidence') or 0.0):.2f}</td>"
+            f"<td><code>{esc(str(s.get('defect_code') or ''))}</code></td>"
+            f"<td>{esc(str(s.get('pipeline_stage') or ''))}</td>"
+            f"<td>{esc(str(s.get('evidence') or ''))}</td>"
+            f"<td><code>{esc(str(s.get('likely_files') or ''))}</code><br/>{esc(str(s.get('remediation') or ''))}</td></tr>"
+        )
+    if not tr_rows:
+        tr_rows.append("<tr><td colspan='7' class='ok-row'>All inspected visual &amp; telemetry stages nominal — 0 blocking suspects.</td></tr>")
+    triage_html = (
+        '<section class="card"><h2>Automated Root-Cause Triage (--triage)</h2>'
+        '<div class="tbl-wrap"><table><thead><tr>'
+        '<th>#</th><th>Sev</th><th>Conf</th><th>Defect Code</th><th>Stage</th><th>Evidence</th><th>Likely Files &amp; Remediation</th>'
+        '</tr></thead><tbody>' + "\n".join(tr_rows) + "</tbody></table></div></section>"
+    )
+
+    # 3. Chronological Trend Ledger HTML
+    led_rows = []
+    for r in rows:
+        st = str(r.get("trend_status") or "")
+        st_cls = "pill-ok" if st == "IMPROVED" else ("pill-p0" if st == "REGRESSED" else "pill-p2")
+        dev_s = f"{r['delta_ev_lin_mean']:+.2f}" if r.get("delta_ev_lin_mean") is not None else "-"
+        sh_s = f"{r['shadow_cast_norm']:.1f}" if r.get("shadow_cast_norm") is not None else "-"
+        mtf_s = f"{r['mtf50_center']:.3f}" if r.get("mtf50_center") is not None else "-"
+        ny_s = f"{r['noise_sigma_y']:.2f}" if r.get("noise_sigma_y") is not None else "-"
+        par_s = f"{r['parity_score_10']:.2f}" if r.get("parity_score_10") is not None else "-"
+        dp_s = f"{r['parity_delta_prev']:+.2f}" if r.get("parity_delta_prev") is not None else "-"
+        led_rows.append(
+            f"<tr><td>{esc(str(r.get('wave') or ''))}</td><td>{esc(str(r.get('scene') or ''))}</td>"
+            f"<td>{esc(str(r.get('sample') or ''))}</td><td>{dev_s}</td><td>{sh_s}</td><td>{mtf_s}</td>"
+            f"<td>{ny_s}</td><td><b>{par_s}</b></td><td>{dp_s}</td>"
+            f"<td><span class='pill {st_cls}'>{esc(st)}</span></td></tr>"
+        )
+    trend_html = (
+        '<section class="card"><h2>Multi-Wave Objective Parity Trend</h2>'
+        + _svg_trend_chart(rows)
+        + ('<div class="tbl-wrap"><table><thead><tr>'
+           '<th>Wave</th><th>Scene</th><th>Sample</th><th>dEV_lin</th><th>ShadowCast</th>'
+           '<th>MTF50 C</th><th>NoiseY</th><th>ObjParity/10</th><th>dPrev</th><th>Status</th>'
+           '</tr></thead><tbody>' + "\n".join(led_rows) + "</tbody></table></div>" if led_rows else "")
+        + "</section>"
+    )
+
+    # 4. Optional Subsystem Cards (MultiCam, Video, Portrait, RAW, Live Verify)
+    extra_cards: List[str] = []
+    if isinstance(mc, dict):
+        t_rows = []
+        for t in mc.get("transitions", []):
+            fl = ", ".join(t.get("failures") or []) or "none"
+            t_rows.append(
+                f"<tr><td>{esc(str(t.get('pair')))}</td><td>{float(t.get('fov_delta_ev_lin_mean') or 0):+.2f}</td>"
+                f"<td>{float(t.get('fov_delta_cb') or 0):+.1f}/{float(t.get('fov_delta_cr') or 0):+.1f}</td>"
+                f"<td>{float(t.get('delta_mired') or 0):+.0f}</td>"
+                f"<td>{float(t.get('sharpness_step_ratio') or 0):.2f}x ({esc(str(t.get('sharpness_step_grade')))})</td>"
+                f"<td>{esc(fl)}</td></tr>"
+            )
+        extra_cards.append(
+            f"<section class='card'><h2>MultiCam Consistency (Score {mc.get('multicam_score_10', 0):.2f}/10)</h2>"
+            "<div class='tbl-wrap'><table><thead><tr><th>Pair</th><th>FOV dEV</th><th>dCb/dCr</th><th>dMired</th><th>Sharpness Step</th><th>Flags</th></tr></thead>"
+            "<tbody>" + ("\n".join(t_rows) or "<tr><td colspan='6'>Single-lens or UDC-only report</td></tr>") + "</tbody></table></div></section>"
+        )
+
+    if isinstance(vid, dict):
+        vfl = ", ".join(vid.get("failures") or []) or "none"
+        extra_cards.append(
+            f"<section class='card'><h2>Video &amp; Zoom Smoothness Audit (Score {vid.get('video_score_10', 0):.2f}/10)</h2>"
+            "<div class='tbl-wrap'><table><thead><tr><th>Frames</th><th>Eff/Tgt FPS</th><th>dt p95/p99 (ms)</th><th>Drops/Freeze</th><th>Flicker p95</th><th>AF Hunt</th><th>Zoom Smooth</th><th>Flags</th></tr></thead><tbody>"
+            f"<tr><td>{vid.get('frames_analyzed', 0)}</td><td>{vid.get('effective_fps', 0):.1f}/{vid.get('target_fps', 0):.1f}</td>"
+            f"<td>{vid.get('dt_p95_ms', 0):.1f}/{vid.get('dt_p99_ms', 0):.1f}</td>"
+            f"<td>{vid.get('dropped_frames', 0)}/{vid.get('frozen_dup_frames', 0)}</td>"
+            f"<td>{vid.get('flicker_ev_p95', 0):.3f} EV</td><td>{vid.get('af_hunting_cycles', 0)}</td>"
+            f"<td>{vid.get('zoom_step_smoothness_10', 10):.1f}/10</td><td>{esc(vfl)}</td></tr></tbody></table></div></section>"
+        )
+
+    if isinstance(pr, dict):
+        pfl = ", ".join(pr.get("failures") or []) or "none"
+        extra_cards.append(
+            f"<section class='card'><h2>Portrait Bokeh &amp; Matting Audit (Score {pr.get('portrait_score_10', 0):.2f}/10)</h2>"
+            f"<p>Mask: <code>{esc(str(pr.get('mask_source')))}</code> | Bokeh Sep: <b>{pr.get('bokeh_separation_ratio', 0):.2f}x</b> | "
+            f"Halo: <b>{pr.get('edge_halo_width_px', 0):.1f} px</b> (bleed {pr.get('edge_max_bleed_dn', 0):.1f} DN) | "
+            f"Skin Hue: <b>{pr.get('skin_hue_deg', 0):.1f}deg</b> | Flags: <code>{esc(pfl)}</code></p></section>"
+        )
+
+    if isinstance(rw, dict):
+        rfl = ", ".join(rw.get("failures") or []) or "none"
+        extra_cards.append(
+            f"<section class='card'><h2>Bayer RAW Calibration Audit — {esc(str(rw.get('sensor')))} ({rw.get('raw_score_10', 0):.2f}/10)</h2>"
+            f"<p>CFA: <code>{esc(str(rw.get('cfa')))}</code> | BL: <code>{esc(str(rw.get('bl_per_channel')))}</code> | "
+            f"Hot/Dead/Clusters: <b>{rw.get('hot_pixel_count', 0)}/{rw.get('dead_pixel_count', 0)}/{rw.get('defect_cluster_count', 0)}</b> | "
+            f"Noise k_ratio: <b>{rw.get('noise_k_ratio')}</b> (R2={rw.get('noise_r2')}) | Flags: <code>{esc(rfl)}</code></p></section>"
+        )
+
+    if isinstance(lv, dict):
+        lv_rows = []
+        for c in lv.get("checks", []):
+            ok = bool(c.get("pass"))
+            lv_rows.append(
+                f"<tr><td><code>{esc(str(c.get('name')))}</code></td>"
+                f"<td><span class='pill {'pill-ok' if ok else 'pill-p0'}'>{'PASS' if ok else 'FAIL'}</span></td>"
+                f"<td>{esc(str(c.get('detail')))}</td></tr>"
+            )
+        extra_cards.append(
+            f"<section class='card'><h2>Live Camera Health Contract (<code>{esc(str(lv.get('schema')))}</code>, profile=<code>{esc(str(lv.get('profile')))}</code>)</h2>"
+            "<div class='tbl-wrap'><table><thead><tr><th>Invariant</th><th>Result</th><th>Detail</th></tr></thead>"
+            "<tbody>" + ("\n".join(lv_rows) or "<tr><td colspan='3'>Fixture summary only</td></tr>") + "</tbody></table></div></section>"
+        )
+
+    css = (
+        "body{margin:0;padding:24px;background:#0f172a;color:#e2e8f0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;line-height:1.45;}"
+        ".wrap{max-width:1180px;margin:0 auto;}header{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;margin-bottom:20px;}"
+        "h1{margin:0;font-size:1.5rem;color:#f8fafc;}h2{margin:0 0 12px 0;font-size:1.05rem;color:#38bdf8;letter-spacing:0.02em;}"
+        ".badge-pass{background:#14532d;color:#86efac;border:1px solid #22c55e;padding:6px 14px;border-radius:999px;font-weight:700;font-size:0.85rem;}"
+        ".badge-fail{background:#7f1d1d;color:#fecaca;border:1px solid #ef4444;padding:6px 14px;border-radius:999px;font-weight:700;font-size:0.85rem;}"
+        ".kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin-bottom:18px;}"
+        ".kpi{background:#1e293b;border:1px solid #334155;border-radius:10px;padding:14px;}.kpi-lbl{font-size:0.76rem;color:#94a3b8;text-transform:uppercase;}"
+        ".kpi-val{font-size:1.35rem;font-weight:700;margin-top:4px;color:#f8fafc;}.kpi-sub{font-size:0.78rem;color:#94a3b8;margin-top:2px;}"
+        ".kpi-ok .kpi-val{color:#4ade80;}.kpi-bad .kpi-val{color:#f87171;}"
+        ".card{background:#1e293b;border:1px solid #334155;border-radius:10px;padding:16px;margin-bottom:16px;}"
+        ".tbl-wrap{overflow-x:auto;}table{width:100%;border-collapse:collapse;font-size:0.84rem;}"
+        "th,td{text-align:left;padding:8px 10px;border-bottom:1px solid #334155;vertical-align:top;}th{color:#94a3b8;font-weight:600;background:#162033;}"
+        "code{background:#0f172a;padding:1px 5px;border-radius:4px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:0.82em;color:#cbd5e1;}"
+        ".pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:0.74rem;font-weight:700;}"
+        ".pill-ok{background:#14532d;color:#86efac;}.pill-p0{background:#7f1d1d;color:#fecaca;}.pill-p1{background:#78350f;color:#fde68a;}.pill-p2{background:#1e3a5f;color:#bae6fd;}"
+        ".bar-row{display:flex;align-items:center;gap:10px;margin:7px 0;}.bar-lbl{width:180px;font-size:0.85rem;color:#cbd5e1;}"
+        ".bar-track{flex:1;height:10px;background:#0f172a;border-radius:6px;overflow:hidden;}.bar-fill{height:100%;border-radius:6px;}"
+        ".bar-val{width:64px;text-align:right;font-size:0.84rem;font-weight:600;}.ok-row{color:#86efac;text-align:center;padding:12px;}"
+        ".empty-note{color:#94a3b8;font-size:0.86rem;padding:8px 0;}footer{color:#64748b;font-size:0.78rem;text-align:center;margin-top:20px;}"
+    )
+
+    best_kpi = f"{best_par:.2f}/10" if best_par is not None else "N/A"
+    return (
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\"/>\n"
+        f"<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"/>\n<title>{esc(title)}</title>\n"
+        f"<style>{css}</style>\n</head>\n<body><div class=\"wrap\">\n"
+        f"<header><div><h1>{esc(title)}</h1><div class=\"kpi-sub\">Latest Wave: <code>{esc(str(bundle.get('latest_wave_name')))}</code> | Offline Self-Contained Report</div></div>"
+        f"<div class=\"{banner_cls}\">{esc(banner_txt)}</div></header>\n"
+        "<div class=\"kpis\">"
+        f"<div class=\"kpi\"><div class=\"kpi-lbl\">Best ObjParity</div><div class=\"kpi-val\">{esc(best_kpi)}</div><div class=\"kpi-sub\">Wave: {esc(str(best_wave))} ({esc(net_str)})</div></div>"
+        f"<div class=\"kpi\"><div class=\"kpi-lbl\">MultiCam Score</div><div class=\"kpi-val\">{esc(mc_kpi)}</div><div class=\"kpi-sub\">0.5x / 1x / 2x / UDC</div></div>"
+        f"<div class=\"kpi\"><div class=\"kpi-lbl\">Video Smoothness</div><div class=\"kpi-val\">{esc(vid_kpi)}</div><div class=\"kpi-sub\">Pacing / Flicker / Zoom</div></div>"
+        f"<div class=\"kpi {lv_cls}\"><div class=\"kpi-lbl\">Live Daemon Contract</div><div class=\"kpi-val\">{esc(lv_kpi)}</div><div class=\"kpi-sub\">nx789j.cam.verify.v1</div></div>"
+        f"<div class=\"kpi {tr_cls}\"><div class=\"kpi-lbl\">Root-Cause Triage</div><div class=\"kpi-val\">{esc(tr_kpi)}</div><div class=\"kpi-sub\">Visual &lt;-&gt; Telemetry</div></div>"
+        "</div>\n"
+        + trend_html + "\n"
+        + sub_html + "\n"
+        + triage_html + "\n"
+        + "\n".join(extra_cards) + "\n"
+        + "<footer>Generated offline by scripts/cam_eval/eval_iq.py --dashboard (zero external assets).</footer>\n"
+        + "</div></body>\n</html>\n"
+    )
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(
-        description="Automated multi-scene Camera IQ evaluation, MultiCam, Video, Portrait, RAW Calibration, Triage, Trend Ledger & blind-audit suite"
+        description="Automated multi-scene Camera IQ evaluation, MultiCam, Video, Portrait, RAW Calibration, Triage, Dashboard, Trend Ledger & blind-audit suite"
+    )
+    ap.add_argument(
+        "--dashboard",
+        type=pathlib.Path,
+        help="Generate single-file offline HTML morning dashboard from a wave_verdict.json, eval_iq JSON, or waves directory",
+    )
+    ap.add_argument("--dashboard-out", type=pathlib.Path, help="Output HTML file path for --dashboard")
+    ap.add_argument(
+        "--dashboard-extra",
+        action="append",
+        type=pathlib.Path,
+        default=[],
+        help="Additional JSON report(s) (verify_cam_live/triage/raw/portrait/video/multicam) to include in --dashboard",
+    )
+    ap.add_argument(
+        "--dashboard-title",
+        default="NX789J Overnight Camera IQ & Health Dashboard",
+        help="Custom header title for --dashboard HTML",
     )
     ap.add_argument(
         "--triage",
@@ -3865,6 +4345,42 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--crop-size", type=int, default=512, help="1:1 crop square size in pixels (default: 512)")
     ap.add_argument("--seed", type=int, default=None, help="Optional shuffle seed for blind sample order")
     args = ap.parse_args(argv)
+
+    if args.dashboard:
+        dash_reports: List[Tuple[str, Dict[str, Any]]] = []
+        dp = args.dashboard
+        if dp.is_dir():
+            cand_files = sorted(dp.rglob("wave_verdict.json"))
+            if not cand_files:
+                cand_files = sorted(p for p in dp.glob("*.json") if p.is_file())
+            for fp in cand_files:
+                tag = fp.parent.name if fp.name == "wave_verdict.json" else fp.stem
+                dash_reports.append((tag, json.loads(fp.read_text(encoding="utf-8"))))
+            for lv_name in ("cam_live_verify.json", "verify_cam_live.json"):
+                lv_hits = sorted(dp.rglob(lv_name))
+                if lv_hits:
+                    dash_reports.append((lv_hits[-1].stem, json.loads(lv_hits[-1].read_text(encoding="utf-8"))))
+                    break
+        else:
+            tag = dp.parent.name if dp.name == "wave_verdict.json" else dp.stem
+            dash_reports.append((tag, json.loads(dp.read_text(encoding="utf-8"))))
+        for ep in args.dashboard_extra:
+            dash_reports.append((ep.stem, json.loads(ep.read_text(encoding="utf-8"))))
+        log_txt = args.triage_log.read_text(encoding="utf-8", errors="replace") if (args.triage_log and args.triage_log.exists()) else None
+        bundle = build_dashboard_bundle(dash_reports, log_text=log_txt, scene_filter=args.scene)
+        html_txt = render_dashboard_html(bundle, title=args.dashboard_title)
+        out_html = args.dashboard_out or (
+            (dp / "dashboard.html") if dp.is_dir() else (dp.parent / f"{dp.stem}_dashboard.html")
+        )
+        out_html.parent.mkdir(parents=True, exist_ok=True)
+        out_html.write_text(html_txt, encoding="utf-8", newline="\n")
+        print(f"DASHBOARD_WRITTEN: {out_html} ({len(html_txt.encode('utf-8'))} B, overall_pass={bundle['overall_pass']})")
+        if args.json_out:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(json.dumps(bundle, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        if args.fail_on_regression and not bundle["overall_pass"]:
+            return 2
+        return 0
 
     if args.triage:
         t_reps = [json.loads(args.triage.read_text(encoding="utf-8"))]
@@ -4089,7 +4605,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     if not args.ref:
-        ap.error("one of --ref, --manifest, --compare, --multicam, --multicam-manifest, --video, --portrait, --raw-audit, --triage, --trend, or --trend-dir is required")
+        ap.error("one of --ref, --manifest, --compare, --multicam, --multicam-manifest, --video, --portrait, --raw-audit, --triage, --dashboard, --trend, or --trend-dir is required")
 
     ref_label, ref_path = _parse_labeled_arg(args.ref)
     cand_entries = [{"label": l, "path": str(p)} for l, p in (_parse_labeled_arg(c) for c in args.cand)]

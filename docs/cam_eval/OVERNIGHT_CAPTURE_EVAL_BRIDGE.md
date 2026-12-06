@@ -66,6 +66,7 @@ python3 scripts/cam_eval/wave_pipeline.py \
 | `multicam.json` | FOV-matched `0.5x -> 1x -> 2x` ΔEV / ΔAWB (`ΔCb/ΔCr`, `ΔR/G%`, `ΔB/G%`, `ΔCCT/mired`) / ISZ sharpness step + Front UDC haze/purple-fringe audit |
 | `video_audit.json` | Optional `--video` audit (auto-runs if `.mov`/`.mp4` present in `--wave-dir`): `dt p95/p99`, dropped/frozen frames, AE/AWB flicker, AF hunting cycles & Magnifier `zoom_step_smoothness_10` |
 | `triage.json` | Automated `--triage` root-cause correlation (auto-written whenever >=1 suspect fires, also appended to `wave_verdict.md`): ranked `P0/P1/P2` suspects mapping visual defects to `cam3ad`/`dcam`/`AF` telemetry & likely files |
+| `dashboard.html` | Zero-CDN single-file offline HTML5 morning summary dashboard with inline SVG parity trend chart, 6-axis subscore bars, ranked triage table, subsystem tables & optional `nx789j.cam.verify.v1` live daemon contract results |
 | `blind_audit/` + `blind_audit_SEALED_KEY.json` | EXIF-stripped anonymized `sample_S*_full.png`, 5 shared-ROI 1:1 crops, and `blind_contact_grid.png` ready to hand to a fresh blind reviewer (key kept strictly outside `blind_audit/`) |
 
 ---
