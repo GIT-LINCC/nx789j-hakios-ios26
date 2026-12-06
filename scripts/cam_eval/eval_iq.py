@@ -738,6 +738,8 @@ class PhotoMetrics:
     ghost_tile_outlier_pct: Optional[float] = None
     parity_subscores: Optional[Dict[str, float]] = None
     parity_score_10: Optional[float] = None
+    color_profile: Optional[str] = None
+    is_display_p3: Optional[bool] = None
 
 
 def analyze_photo(
@@ -1197,6 +1199,14 @@ def evaluate_scene(
         center_crop_rgb=_load_opt(ref_entry, "crop_center"),
         corner_crop_rgb=_load_opt(ref_entry, "crop_corner"),
     )
+    try:
+        _re, _rc = inspect_photo_metadata(ref_path)
+        if _re and not ref_m.exif:
+            ref_m.exif = _re
+        ref_m.color_profile = _rc.get("name")
+        ref_m.is_display_p3 = bool(_rc.get("is_display_p3")) if _rc.get("present") else False
+    except Exception:
+        pass
     score_against_reference(ref_m, ref_m, ref_rgb, ref_rgb, is_self=True)
 
     loaded_samples: List[Tuple[str, np.ndarray]] = [(ref_label, ref_rgb)]
@@ -1214,6 +1224,14 @@ def evaluate_scene(
             center_crop_rgb=_load_opt(entry, "crop_center"),
             corner_crop_rgb=_load_opt(entry, "crop_corner"),
         )
+        try:
+            _ce, _cc = inspect_photo_metadata(cpath)
+            if _ce and not cm.exif:
+                cm.exif = _ce
+            cm.color_profile = _cc.get("name")
+            cm.is_display_p3 = bool(_cc.get("is_display_p3")) if _cc.get("present") else False
+        except Exception:
+            pass
         score_against_reference(cm, ref_m, crgb, ref_rgb, is_self=False)
         loaded_samples.append((clabel, crgb))
         metrics_list.append(cm)
@@ -1255,7 +1273,9 @@ class RegressionThresholds:
 
 
 def _normalize_report_scenes(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Normalize either single-scene or multi-scene eval_iq JSON into a scene list."""
+    """Normalize either single-scene, multi-scene eval_iq JSON, or wave_verdict JSON into a scene list."""
+    if isinstance(payload.get("eval_1x"), dict) and "scenes" not in payload and "samples" not in payload:
+        payload = payload["eval_1x"]
     if "scenes" in payload and isinstance(payload["scenes"], list):
         return [
             {
@@ -1398,17 +1418,215 @@ def _evaluate_sample_diff(
     }
 
 
+_EXIF_TRACKED_FIELDS = (
+    "make", "model", "lens_model", "focal_length_mm", "focal_length_35mm",
+    "f_number", "exposure_time_s", "iso", "datetime",
+)
+
+
+def _match_precomputed_exif(
+    precomputed: Optional[Dict[str, Any]],
+    sample: Dict[str, Any],
+) -> Optional[Dict[str, Any]]:
+    """Find matching single-file EXIF audit dict inside a precomputed `--exif-audit` JSON."""
+    if not isinstance(precomputed, dict):
+        return None
+    if "exif_score_10" in precomputed and "files" not in precomputed:
+        return dict(precomputed)
+    files = precomputed.get("files")
+    if not isinstance(files, list) or not files:
+        return None
+    spath = str(sample.get("path") or "")
+    sname = pathlib.Path(spath).name if spath else ""
+    if sname:
+        for it in files:
+            if isinstance(it, dict) and str(it.get("filename") or "") == sname:
+                return dict(it)
+    if len(files) == 1 and isinstance(files[0], dict):
+        return dict(files[0])
+    return None
+
+
+def _resolve_sample_exif_audit(
+    sample: Dict[str, Any],
+    require_p3: bool = False,
+    expect_lens: Optional[str] = None,
+    precomputed_exif: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Resolve EXIF & Display P3 audit for a sample from precomputed audit, live photo path, or inline JSON."""
+    matched = _match_precomputed_exif(precomputed_exif, sample)
+    if matched is None and isinstance(sample.get("exif_audit"), dict) and "exif_score_10" in sample["exif_audit"]:
+        matched = dict(sample["exif_audit"])
+    if matched is not None:
+        # Re-apply optional require_p3 / expect_lens constraints onto precomputed item
+        failures = list(matched.get("failures") or [])
+        if require_p3 and not bool(matched.get("is_display_p3")):
+            if not any("MISSING_DISPLAY_P3_PROFILE" in f for f in failures):
+                failures.append(f"MISSING_DISPLAY_P3_PROFILE(got={matched.get('color_profile')!r})")
+        if expect_lens:
+            fl35 = _as_float(matched.get("focal_length_35mm"))
+            lm = str(matched.get("lens_model") or "")
+            el = expect_lens.strip().lower()
+            lens_ok = True
+            if el in ("0.5x", "uw"):
+                lens_ok = fl35 is not None and fl35 <= 18.5
+            elif el in ("1x", "main", "wide"):
+                lens_ok = fl35 is not None and 19.0 <= fl35 <= 36.0
+            elif el in ("2x", "isz"):
+                lens_ok = fl35 is not None and fl35 >= 40.0
+            elif el in ("udc", "front"):
+                lens_ok = ("front" in lm.lower() or "udc" in lm.lower() or (fl35 is not None and 18.0 <= fl35 <= 35.0))
+            if not lens_ok and not any("LENS_FOCAL_MISMATCH" in f for f in failures):
+                failures.append(f"LENS_FOCAL_MISMATCH(expect={el},fl35={fl35},lens={lm!r})")
+        matched["failures"] = failures
+        matched["overall_pass"] = len(failures) == 0
+        return matched
+
+    spath = str(sample.get("path") or "").strip()
+    if spath:
+        p = pathlib.Path(spath)
+        if p.is_file():
+            try:
+                return evaluate_single_exif(p, require_p3=require_p3, expect_lens=expect_lens)
+            except Exception:
+                pass
+
+    has_inline = (
+        isinstance(sample.get("exif"), dict) and len(sample["exif"]) > 0
+    ) or (sample.get("color_profile") is not None) or (sample.get("is_display_p3") is not None)
+    if has_inline:
+        cp_name = sample.get("color_profile")
+        is_p3 = bool(sample.get("is_display_p3")) if sample.get("is_display_p3") is not None else (
+            "display p3" in str(cp_name or "").lower() or "dci-p3" in str(cp_name or "").lower()
+        )
+        cinfo = {
+            "present": bool(cp_name) or is_p3,
+            "name": cp_name or ("Display P3" if is_p3 else None),
+            "is_display_p3": is_p3,
+            "size_bytes": 0,
+            "source": "inline_json",
+        }
+        fname = pathlib.Path(spath).name if spath else str(sample.get("label") or "sample")
+        return _audit_exif_dict(
+            sample.get("exif") or {},
+            cinfo,
+            filename=fname,
+            path_str=spath,
+            require_p3=require_p3,
+            expect_lens=expect_lens,
+        )
+    return None
+
+
+def _evaluate_exif_diff(
+    base_ex: Optional[Dict[str, Any]],
+    cand_ex: Optional[Dict[str, Any]],
+    require_p3: bool = False,
+) -> Dict[str, Any]:
+    """Compare EXIF & Display P3 metadata between baseline and candidate to catch metadata regressions."""
+    failures: List[str] = []
+    improvements: List[str] = []
+    fields_lost: List[str] = []
+    fields_gained: List[str] = []
+
+    if cand_ex is None:
+        failures.append("EXIF_CAND_UNAVAILABLE")
+        return {
+            "status": "FAIL",
+            "base_score_10": base_ex.get("exif_score_10") if base_ex else None,
+            "cand_score_10": None,
+            "base_color_profile": base_ex.get("color_profile") if base_ex else None,
+            "cand_color_profile": None,
+            "base_is_display_p3": base_ex.get("is_display_p3") if base_ex else None,
+            "cand_is_display_p3": None,
+            "fields_lost": [],
+            "fields_gained": [],
+            "failures": failures,
+            "improvements": improvements,
+        }
+
+    b_p3 = bool(base_ex.get("is_display_p3")) if base_ex else None
+    c_p3 = bool(cand_ex.get("is_display_p3"))
+    b_cp = base_ex.get("color_profile") if base_ex else None
+    c_cp = cand_ex.get("color_profile")
+
+    if b_p3 is True and not c_p3:
+        failures.append(f"EXIF_P3_LOST(Display P3->{c_cp or 'NONE'})")
+    elif require_p3 and not c_p3:
+        failures.append(f"EXIF_MISSING_DISPLAY_P3(got={c_cp or 'NONE'})")
+    elif b_p3 is False and c_p3:
+        improvements.append(f"EXIF_P3_GAINED({b_cp or 'NONE'}->{c_cp or 'Display P3'})")
+
+    if b_cp and not c_cp:
+        failures.append(f"EXIF_COLOR_PROFILE_LOST({b_cp}->NONE)")
+
+    if base_ex is not None:
+        for fk in _EXIF_TRACKED_FIELDS:
+            bv = base_ex.get(fk)
+            cv = cand_ex.get(fk)
+            if bv is not None and cv is None:
+                fields_lost.append(fk)
+            elif bv is None and cv is not None:
+                fields_gained.append(fk)
+        if fields_lost:
+            failures.append(f"EXIF_FIELDS_LOST({','.join(fields_lost)})")
+        if fields_gained:
+            improvements.append(f"EXIF_FIELDS_GAINED({','.join(fields_gained)})")
+
+        bs = float(base_ex.get("exif_score_10") or 0.0)
+        cs = float(cand_ex.get("exif_score_10") or 0.0)
+        if cs < bs - 0.01:
+            failures.append(f"EXIF_SCORE_DROP({bs:.2f}->{cs:.2f})")
+        elif cs > bs + 0.01:
+            improvements.append(f"EXIF_SCORE({bs:.2f}->{cs:.2f})")
+    else:
+        # No baseline metadata: still enforce candidate completeness failures if any
+        for cf in cand_ex.get("failures") or []:
+            if cf not in failures:
+                failures.append(f"EXIF_{cf}")
+
+    for cf in cand_ex.get("failures") or []:
+        if "LENS_FOCAL_MISMATCH" in cf and cf not in failures:
+            failures.append(cf)
+
+    return {
+        "status": "FAIL" if failures else "PASS",
+        "base_score_10": base_ex.get("exif_score_10") if base_ex else None,
+        "cand_score_10": cand_ex.get("exif_score_10"),
+        "base_color_profile": b_cp,
+        "cand_color_profile": c_cp,
+        "base_is_display_p3": b_p3,
+        "cand_is_display_p3": c_p3,
+        "fields_lost": fields_lost,
+        "fields_gained": fields_gained,
+        "failures": failures,
+        "improvements": improvements,
+    }
+
+
 def compare_reports(
     baseline_payload: Dict[str, Any],
     candidate_payload: Dict[str, Any],
     thresholds: Optional[RegressionThresholds] = None,
     explicit_pairs: Optional[Sequence[Tuple[str, str]]] = None,
+    exif_audit: bool = False,
+    require_p3: bool = False,
+    expect_lens: Optional[str] = None,
+    base_exif_payload: Optional[Dict[str, Any]] = None,
+    cand_exif_payload: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Compare candidate eval_iq JSON report against baseline JSON report."""
+    """Compare candidate eval_iq JSON report against baseline JSON report (with optional EXIF/P3 regression audit)."""
     thr = thresholds or RegressionThresholds()
     b_scenes = _normalize_report_scenes(baseline_payload)
     c_scenes = _normalize_report_scenes(candidate_payload)
     c_by_name = {sc["name"]: sc for sc in c_scenes}
+
+    b_exif_top = base_exif_payload if base_exif_payload is not None else (
+        baseline_payload.get("exif_audit") if isinstance(baseline_payload.get("exif_audit"), dict) else None
+    )
+    c_exif_top = cand_exif_payload if cand_exif_payload is not None else (
+        candidate_payload.get("exif_audit") if isinstance(candidate_payload.get("exif_audit"), dict) else None
+    )
 
     scene_pairs: List[Tuple[str, Dict[str, Any], Dict[str, Any]]] = []
     if len(b_scenes) == 1 and len(c_scenes) == 1:
@@ -1420,6 +1638,7 @@ def compare_reports(
                 scene_pairs.append((bsc["name"], bsc, c_by_name[bsc["name"]]))
 
     comparisons: List[Dict[str, Any]] = []
+    n_exif_fail = 0
     for sname, bsc, csc in scene_pairs:
         b_ref = bsc.get("reference", "")
         c_ref = csc.get("reference", "")
@@ -1441,30 +1660,47 @@ def compare_reports(
                 sample_pairs.append((next(iter(b_map.values())), next(iter(c_map.values()))))
 
         for bs, cs in sample_pairs:
-            comparisons.append(_evaluate_sample_diff(sname, bs, cs, thr))
+            row = _evaluate_sample_diff(sname, bs, cs, thr)
+            if exif_audit:
+                b_ex = _resolve_sample_exif_audit(bs, require_p3=False, expect_lens=None, precomputed_exif=b_exif_top)
+                c_ex = _resolve_sample_exif_audit(cs, require_p3=require_p3, expect_lens=expect_lens, precomputed_exif=c_exif_top)
+                ed = _evaluate_exif_diff(b_ex, c_ex, require_p3=require_p3)
+                row["exif_diff"] = ed
+                if ed["failures"]:
+                    n_exif_fail += 1
+                    row["failures"].extend(ed["failures"])
+                    row["status"] = "FAIL"
+                if ed["improvements"]:
+                    row["improvements"].extend(ed["improvements"])
+            comparisons.append(row)
 
     n_fail = sum(1 for r in comparisons if r["status"] == "FAIL")
     n_warn = sum(1 for r in comparisons if r["status"] == "WARN")
     n_pass = sum(1 for r in comparisons if r["status"] == "PASS")
+    summary: Dict[str, Any] = {
+        "compared": len(comparisons),
+        "passed": n_pass,
+        "warned": n_warn,
+        "failed": n_fail,
+    }
+    if exif_audit:
+        summary["exif_failed"] = n_exif_fail
     return {
         "overall_pass": (n_fail == 0 and len(comparisons) > 0),
+        "exif_audit_enabled": bool(exif_audit),
         "thresholds": asdict(thr),
-        "summary": {
-            "compared": len(comparisons),
-            "passed": n_pass,
-            "warned": n_warn,
-            "failed": n_fail,
-        },
+        "summary": summary,
         "comparisons": comparisons,
     }
 
 
 def format_compare_markdown(diff_report: Dict[str, Any]) -> str:
-    """Format regression diff report as a concise Markdown table."""
+    """Format regression diff report as a concise Markdown table (plus optional EXIF/P3 section)."""
     sm = diff_report["summary"]
     verdict = "PASS" if diff_report["overall_pass"] else f"FAIL ({sm['failed']} regression(s))"
+    exif_tag = f" exif_fail={sm.get('exif_failed', 0)}" if diff_report.get("exif_audit_enabled") else ""
     lines = [
-        f"### Camera IQ Regression Diff — **{verdict}** (`compared={sm['compared']} pass={sm['passed']} warn={sm['warned']} fail={sm['failed']}`)",
+        f"### Camera IQ Regression Diff — **{verdict}** (`compared={sm['compared']} pass={sm['passed']} warn={sm['warned']} fail={sm['failed']}{exif_tag}`)",
         "| Scene | Pair (Base -> Cand) | dEV_lin | Shadow dCb/dCr | MTF50 C | HLClip% | NoiseY | Parity/10 | Status & Flags |",
         "| --- | --- | :---: | :---: | :---: | :---: | :---: | :---: | --- |",
     ]
@@ -1482,6 +1718,29 @@ def format_compare_markdown(diff_report: Dict[str, Any]) -> str:
         lines.append(f"| {r['scene']} | {pair_s} | {dev_s} | {sh_s} | {mtf_s} | {hl_s} | {ny_s} | {par_s} | {flag_s} |")
     if not diff_report["comparisons"]:
         lines.append("| (none) | No matching scenes/samples (use `--pair BASE=CAND`) | - | - | - | - | - | - | **FAIL** |")
+
+    if diff_report.get("exif_audit_enabled") and diff_report["comparisons"]:
+        lines.extend([
+            "",
+            "#### EXIF & Display P3 Metadata Regression Audit",
+            "| Scene | Pair | Color Profile (Base -> Cand) | P3 (Base -> Cand) | EXIF Score/10 | Lost / Gained | Status |",
+            "| --- | --- | :---: | :---: | :---: | --- | :---: |",
+        ])
+        for r in diff_report["comparisons"]:
+            ed = r.get("exif_diff") or {}
+            pair_s = r["base_label"] if r["base_label"] == r["cand_label"] else f"{r['base_label']} -> {r['cand_label']}"
+            cp_s = f"{ed.get('base_color_profile') or 'NONE'} -> {ed.get('cand_color_profile') or 'NONE'}"
+            bp3 = "P3" if ed.get("base_is_display_p3") else ("non-P3" if ed.get("base_is_display_p3") is False else "-")
+            cp3 = "P3" if ed.get("cand_is_display_p3") else ("non-P3" if ed.get("cand_is_display_p3") is False else "-")
+            bs = f"{ed['base_score_10']:.2f}" if ed.get("base_score_10") is not None else "-"
+            cs = f"{ed['cand_score_10']:.2f}" if ed.get("cand_score_10") is not None else "-"
+            lg_parts = []
+            if ed.get("fields_lost"):
+                lg_parts.append("lost:" + ",".join(ed["fields_lost"]))
+            if ed.get("fields_gained"):
+                lg_parts.append("gained:" + ",".join(ed["fields_gained"]))
+            lg_s = "; ".join(lg_parts) if lg_parts else "none"
+            lines.append(f"| {r['scene']} | {pair_s} | {cp_s} | {bp3} -> {cp3} | {bs} -> {cs} | {lg_s} | **{ed.get('status', 'N/A')}** |")
     return "\n".join(lines)
 
 
@@ -4378,14 +4637,29 @@ def inspect_photo_metadata(path: pathlib.Path) -> Tuple[Dict[str, Any], Dict[str
     return exif, color_info
 
 
-def evaluate_single_exif(
-    path: pathlib.Path,
+def _audit_exif_dict(
+    exif: Dict[str, Any],
+    color_info: Dict[str, Any],
+    filename: str,
+    path_str: str = "",
     require_p3: bool = False,
     expect_lens: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Audit EXIF & color-profile completeness for a single captured photo."""
-    exif, color_info = inspect_photo_metadata(path)
+    """Audit EXIF & Display P3 color-profile completeness from already-extracted metadata dicts."""
     failures: List[str] = []
+    exif = exif or {}
+    cinfo = dict(color_info or {})
+    if not cinfo.get("present") and "ColorSpace" in exif:
+        cs = exif.get("ColorSpace")
+        if cs == 1:
+            cinfo = {"present": True, "name": "sRGB (EXIF)", "is_display_p3": False, "size_bytes": 0, "source": "exif:ColorSpace"}
+        elif cs == 65535:
+            cinfo = {"present": True, "name": "Uncalibrated/WideGamut (EXIF)", "is_display_p3": False, "size_bytes": 0, "source": "exif:ColorSpace"}
+    cinfo.setdefault("present", bool(cinfo.get("name")))
+    cinfo.setdefault("name", None)
+    cinfo.setdefault("is_display_p3", False)
+    cinfo.setdefault("size_bytes", 0)
+    cinfo.setdefault("source", None)
 
     make = str(exif.get("Make") or "").strip()
     model = str(exif.get("Model") or "").strip()
@@ -4436,12 +4710,12 @@ def evaluate_single_exif(
         failures.append(f"MISSING_TIMESTAMP_OR_BAD_ORIENT(dt={dt!r},orient={orient})")
 
     if require_p3:
-        if color_info["is_display_p3"]:
+        if cinfo["is_display_p3"]:
             checks_ok += 1
         else:
-            failures.append(f"MISSING_DISPLAY_P3_PROFILE(got={color_info.get('name')!r})")
+            failures.append(f"MISSING_DISPLAY_P3_PROFILE(got={cinfo.get('name')!r})")
     else:
-        if color_info["present"]:
+        if cinfo["present"]:
             checks_ok += 1
         else:
             failures.append("MISSING_COLOR_PROFILE")
@@ -4465,8 +4739,8 @@ def evaluate_single_exif(
 
     score_10 = round(10.0 * checks_ok / float(checks_total), 2)
     return {
-        "path": str(path),
-        "filename": path.name,
+        "path": path_str,
+        "filename": filename,
         "make": make or None,
         "model": model or None,
         "lens_model": lens_model or None,
@@ -4477,14 +4751,31 @@ def evaluate_single_exif(
         "iso": int(round(iso)) if iso is not None else None,
         "datetime": dt or None,
         "orientation": int(round(orient)) if orient is not None else None,
-        "color_profile": color_info["name"],
-        "color_profile_source": color_info.get("source"),
-        "icc_size_bytes": color_info["size_bytes"],
-        "is_display_p3": bool(color_info["is_display_p3"]),
+        "color_profile": cinfo["name"],
+        "color_profile_source": cinfo.get("source"),
+        "icc_size_bytes": int(cinfo.get("size_bytes") or 0),
+        "is_display_p3": bool(cinfo["is_display_p3"]),
         "exif_score_10": score_10,
         "overall_pass": len(failures) == 0,
         "failures": failures,
     }
+
+
+def evaluate_single_exif(
+    path: pathlib.Path,
+    require_p3: bool = False,
+    expect_lens: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Audit EXIF & color-profile completeness for a single captured photo."""
+    exif, color_info = inspect_photo_metadata(path)
+    return _audit_exif_dict(
+        exif,
+        color_info,
+        filename=path.name,
+        path_str=str(path),
+        require_p3=require_p3,
+        expect_lens=expect_lens,
+    )
 
 
 def evaluate_exif_audit(
@@ -4542,10 +4833,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     ap.add_argument(
         "--exif-audit",
-        nargs="+",
+        nargs="*",
+        default=None,
         type=pathlib.Path,
         metavar="PHOTO_OR_DIR",
-        help="Audit EXIF & Display P3 ICC/nclx metadata completeness on HEIC/JPEG/PNG photo(s) or directory",
+        help="Audit EXIF & Display P3 metadata on photo(s)/dir, or combine with --compare (0 paths=use report metadata, or 2 paths=BASE_EXIF CAND_EXIF)",
     )
     ap.add_argument("--require-p3", action="store_true", help="Fail --exif-audit if Display P3 ICC/nclx profile is missing")
     ap.add_argument("--expect-lens", choices=("0.5x", "1x", "2x", "udc"), default=None, help="Verify focal length matches expected lens in --exif-audit")
@@ -4698,16 +4990,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--seed", type=int, default=None, help="Optional shuffle seed for blind sample order")
     args = ap.parse_args(argv)
 
-    if args.exif_audit:
+    if args.exif_audit is not None and not args.compare:
+        if not args.exif_audit:
+            ap.error("--exif-audit requires at least one PHOTO_OR_DIR when not combined with --compare")
         erep = evaluate_exif_audit(args.exif_audit, require_p3=args.require_p3, expect_lens=args.expect_lens)
         md = format_exif_audit_markdown(erep)
         print(md)
         if args.md_out:
             args.md_out.parent.mkdir(parents=True, exist_ok=True)
-            args.md_out.write_text(md + "\n", encoding="utf-8")
+            args.md_out.write_text(md + "\n", encoding="utf-8", newline="\n")
         if args.json_out:
             args.json_out.parent.mkdir(parents=True, exist_ok=True)
-            args.json_out.write_text(json.dumps(erep, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            args.json_out.write_text(json.dumps(erep, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
         if args.fail_on_regression and not erep["overall_pass"]:
             return 2
         return 0
@@ -4914,15 +5208,40 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             max_noise_delta=args.max_noise_delta,
             max_parity_drop=args.max_parity_drop,
         )
-        diff = compare_reports(base_json, cand_json, thresholds=thr, explicit_pairs=explicit_pairs or None)
+        do_exif = args.exif_audit is not None
+        base_ex_p: Optional[Dict[str, Any]] = None
+        cand_ex_p: Optional[Dict[str, Any]] = None
+        if do_exif and args.exif_audit:
+            if len(args.exif_audit) != 2:
+                ap.error("With --compare, --exif-audit accepts either 0 paths (use report metadata/paths) or 2 paths (BASE_EXIF CAND_EXIF)")
+
+            def _load_exif_arg(p: pathlib.Path, req_p3: bool, exp_l: Optional[str]) -> Dict[str, Any]:
+                if p.suffix.lower() == ".json":
+                    return json.loads(p.read_text(encoding="utf-8"))
+                return evaluate_exif_audit([p], require_p3=req_p3, expect_lens=exp_l)
+
+            base_ex_p = _load_exif_arg(args.exif_audit[0], False, None)
+            cand_ex_p = _load_exif_arg(args.exif_audit[1], args.require_p3, args.expect_lens)
+
+        diff = compare_reports(
+            base_json,
+            cand_json,
+            thresholds=thr,
+            explicit_pairs=explicit_pairs or None,
+            exif_audit=do_exif,
+            require_p3=args.require_p3,
+            expect_lens=args.expect_lens,
+            base_exif_payload=base_ex_p,
+            cand_exif_payload=cand_ex_p,
+        )
         md = format_compare_markdown(diff)
         print(md)
         if args.md_out:
             args.md_out.parent.mkdir(parents=True, exist_ok=True)
-            args.md_out.write_text(md + "\n", encoding="utf-8")
+            args.md_out.write_text(md + "\n", encoding="utf-8", newline="\n")
         if args.json_out:
             args.json_out.parent.mkdir(parents=True, exist_ok=True)
-            args.json_out.write_text(json.dumps(diff, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            args.json_out.write_text(json.dumps(diff, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
         if args.fail_on_regression and not diff["overall_pass"]:
             return 2
         return 0

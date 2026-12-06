@@ -28,7 +28,9 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import csv
 import html
+import io
 import json
 import pathlib
 import re
@@ -47,6 +49,7 @@ import verify_cam_live as vcl  # noqa: E402
 
 FLEET_SCHEMA = "nx789j.fleet.dashboard.v1"
 FLEET_DIFF_SCHEMA = "nx789j.fleet.diff.v1"
+FLEET_TREND_SCHEMA = "nx789j.fleet.trend.v1"
 
 SUBSYSTEM_META: Dict[str, Tuple[str, str, int]] = {
     # schema -> (key, Display Name, P0 criticality: 0=P0 on FAIL, 1=P1 on FAIL)
@@ -55,15 +58,19 @@ SUBSYSTEM_META: Dict[str, Tuple[str, str, int]] = {
     "nx789j.cam.serial.v1": ("cam_serial", "Camera COM6 Boot & Serial Log", 0),
     "nx789j.gpu.verify.v1": ("gpu", "GPU RedwoodMetal / Turnip A830", 0),
     "nx789j.gpu.series.v1": ("gpu_series", "GPU Time-Series GMEM / Fault Soak", 0),
+    "nx789j.gpu.serial.v1": ("gpu_serial", "GPU COM6 Boot & Serial Log", 0),
     "nx789j.sysopt.verify.v1": ("sysopt", "System cmdline / VSync / Power", 0),
     "nx789j.sysopt.series.v1": ("sysopt_series", "System Time-Series Wake/Idle Soak", 0),
     "nx789j.sysopt.serial.v1": ("sysopt_serial", "System COM6 Boot & cmdline Log", 0),
     "nx789j.fan.verify.v1": ("fan", "Cooling Fan PWM / Thermal", 0),
     "nx789j.fan.series.v1": ("fan_series", "Cooling Fan Time-Series Slew/Hysteresis", 0),
+    "nx789j.fan.serial.v1": ("fan_serial", "Cooling Fan COM6 Boot & Serial Log", 0),
     "nx789j.baseband.verify.v1": ("baseband", "Baseband IPA / QMI / VoLTE / DSDS", 0),
     "nx789j.baseband.series.v1": ("baseband_series", "Baseband Time-Series VoLTE/GSI Soak", 0),
+    "nx789j.baseband.serial.v1": ("baseband_serial", "Baseband COM6 Boot & Serial Log", 0),
     "nx789j.mpss.verify.v1": ("mpss", "MPSS SMEM / GLINK / RMTFS / EFS", 0),
     "nx789j.mpss.series.v1": ("mpss_series", "MPSS Time-Series Dark-Soak / SSR", 0),
+    "nx789j.mpss.serial.v1": ("mpss_serial", "MPSS COM6 Boot & Serial Log", 0),
     "nx789j.efsgate.verify.v1": ("efsgate", "EFS Gate / LUN 5 Write-Protection", 0),
     "nx789j.efsgate.series.v1": ("efsgate_series", "EFS Gate Time-Series Integrity", 0),
     "nx789j.bb_userland.verify.v1": ("bb_userland", "CommCenter / IPTelephony Userland", 1),
@@ -74,7 +81,9 @@ SUBSYSTEM_META: Dict[str, Tuple[str, str, int]] = {
     "nx789j.usbnfc.series.v1": ("usbnfc_series", "USB-C / NFC Time-Series", 1),
     "nx789j.bio_gnss.verify.v1": ("bio_gnss", "Goodix Bio / GNSS EKF", 1),
     "nx789j.bio_gnss.series.v1": ("bio_gnss_series", "Bio / GNSS Time-Series Soak", 1),
+    "nx789j.bio_gnss.serial.v1": ("bio_gnss_serial", "Bio / GNSS COM6 Boot & Serial Log", 1),
     "nx789j.dualboot.verify.v1": ("dualboot", "DualBoot v10 Slot-A Preflight", 0),
+    "nx789j.dualboot.serial.v1": ("dualboot_serial", "DualBoot v10 COM6 Boot & Serial Log", 0),
 }
 
 
@@ -122,8 +131,13 @@ def _extract_highlight(schema: str, obj: Dict[str, Any]) -> str:
         )
     if schema in ("nx789j.mpss.verify.v1", "nx789j.mpss.series.v1"):
         return f"mode={obj.get('mode', obj.get('profile', '-'))}, zero_pii={obj.get('zero_pii_ok', True)}, lun5={obj.get('lun5_touched', False)}"
-    if schema in ("nx789j.bio_gnss.verify.v1", "nx789j.bio_gnss.series.v1"):
+    if schema in ("nx789j.bio_gnss.verify.v1", "nx789j.bio_gnss.series.v1", "nx789j.bio_gnss.serial.v1"):
         return f"mode={obj.get('mode', obj.get('profile', '-'))}, lun5={obj.get('lun5_touched', False)}"
+    if schema in ("nx789j.fan.serial.v1",):
+        ng = obj.get("negative_guards") or {}
+        if ng:
+            return f"mode={obj.get('mode', 'serial')}, neg_caught={sum(1 for v in ng.values() if v == 'CAUGHT')}/{len(ng)}"
+        return f"mode={obj.get('mode', 'serial')}"
     if schema == "nx789j.dualboot.verify.v1":
         sa = obj.get("safety_audit") or {}
         gpt = sa.get("gpt_single_trial_sim") or {}
@@ -652,12 +666,29 @@ def discover_offline_ci_jobs(repo_root: pathlib.Path) -> List[Dict[str, Any]]:
             continue
 
         if script.name == "verify_v10_slot_a.py" and "--offline" in htxt and "--json-out" in htxt:
-            jobs.append({
-                "tag": f"{rel}:offline",
-                "script": script,
-                "kind": "dualboot_json_out",
-                "args": ["--offline", "--repo-root", str(repo_root)],
-            })
+            if "--offline-fixture" in htxt:
+                has_json_flag = bool(re.search(r"(?:^|[\s,\[])--json(?=$|[\s,\]])", htxt, re.M))
+                db_extra = ["--json"] if has_json_flag else []
+                jobs.append({
+                    "tag": f"{rel}:all",
+                    "script": script,
+                    "kind": "stdout_json",
+                    "args": ["--offline-fixture", "all"] + db_extra,
+                })
+                if "serial-all" in htxt:
+                    jobs.append({
+                        "tag": f"{rel}:serial-all",
+                        "script": script,
+                        "kind": "stdout_json",
+                        "args": ["--offline-fixture", "serial-all"] + db_extra,
+                    })
+            else:
+                jobs.append({
+                    "tag": f"{rel}:offline",
+                    "script": script,
+                    "kind": "dualboot_json_out",
+                    "args": ["--offline", "--repo-root", str(repo_root)],
+                })
             continue
 
         if "--offline-fixture" not in htxt:
@@ -689,13 +720,20 @@ def discover_offline_ci_jobs(repo_root: pathlib.Path) -> List[Dict[str, Any]]:
                 "args": ["--offline-fixture", "series"] + base_extra,
             })
 
-        # Detect optional dedicated COM6 boot-log replay offline fixture (`serial-all`)
+        # Detect optional dedicated COM6 boot-log replay offline fixture (`serial-all` or `serial`)
         if "serial-all" in htxt:
             jobs.append({
                 "tag": f"{rel}:serial-all",
                 "script": script,
                 "kind": "stdout_json",
                 "args": ["--offline-fixture", "serial-all"] + base_extra,
+            })
+        elif re.search(r"\{[^}]*\bserial\b[^}]*\}", htxt):
+            jobs.append({
+                "tag": f"{rel}:serial",
+                "script": script,
+                "kind": "stdout_json",
+                "args": ["--offline-fixture", "serial"] + base_extra,
             })
 
     return jobs
@@ -1334,6 +1372,504 @@ def render_fleet_diff_html(diff: Dict[str, Any], title: str = "NX789J Cross-Wave
     )
 
 
+# ---------------------------------------------------------------------------
+# Multi-Wave Fleet Evolution Ledger & Inline SVG Dashboard (--fleet-trend)
+# ---------------------------------------------------------------------------
+
+FLEET_TREND_CSV_FIELDS = [
+    "wave", "verdict", "subsystems_pass", "subsystems_total",
+    "subsystems_warn", "subsystems_fail",
+    "assertions_passed", "assertions_failed", "assertions_delta_prev",
+    "safety_invariants_ok", "safety_breach_count",
+    "p0_critical", "p1_high", "p2_medium",
+    "camera_parity_10", "camera_parity_delta_prev", "trend_status",
+]
+
+
+def _natural_wave_sort_key(text: str) -> List[Tuple[int, Any]]:
+    """Natural chronological sort key so `v58-wave2` precedes `v58-wave10`."""
+    out: List[Tuple[int, Any]] = []
+    for tok in re.split(r"(\d+)", str(text)):
+        if not tok:
+            continue
+        if tok.isdigit():
+            out.append((0, int(tok)))
+        else:
+            out.append((1, tok.lower()))
+    return out
+
+
+def _parse_labeled_path(spec: str) -> Tuple[str, pathlib.Path]:
+    """Parse `[LABEL=]PATH` safely on both Windows and POSIX paths."""
+    if "=" in spec:
+        left, right = spec.split("=", 1)
+        if left.strip() and right.strip() and not pathlib.Path(spec).exists():
+            return left.strip(), pathlib.Path(right.strip())
+    p = pathlib.Path(spec)
+    lbl = p.parent.name if p.name.lower() in ("fleet_summary.json", "fleet.json", "fleet_dashboard.json") else p.stem
+    return lbl, p
+
+
+def discover_fleet_snapshots(trend_dir: pathlib.Path) -> List[Tuple[str, Dict[str, Any]]]:
+    """Recursively scan `trend_dir` for `nx789j.fleet.dashboard.v1` JSON snapshots in wave order."""
+    found: List[Tuple[str, str, Dict[str, Any]]] = []
+    if not trend_dir.exists():
+        return []
+    for fp in sorted(trend_dir.rglob("*.json")):
+        if not fp.is_file() or fp.name.endswith("_SEALED_KEY.json"):
+            continue
+        try:
+            obj = json.loads(fp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        sch = str(obj.get("schema") or "")
+        is_fleet = (sch == FLEET_SCHEMA) or (
+            not sch and isinstance(obj.get("subsystems"), list) and isinstance(obj.get("counts"), dict)
+        )
+        if not is_fleet:
+            continue
+        raw_lbl = str(obj.get("wave_name") or "").strip()
+        if not raw_lbl:
+            raw_lbl = fp.parent.name if fp.name.lower() in ("fleet_summary.json", "fleet.json", "fleet_dashboard.json") else fp.stem
+        found.append((raw_lbl, fp.as_posix(), obj))
+    found.sort(key=lambda item: (_natural_wave_sort_key(item[0]), _natural_wave_sort_key(item[1])))
+    return [(lbl, obj) for lbl, _, obj in found]
+
+
+def build_fleet_trend_ledger(
+    entries: Sequence[Tuple[str, Dict[str, Any]]],
+    max_parity_drop: float = 0.25,
+) -> Dict[str, Any]:
+    """Assemble chronological multi-wave fleet evolution ledger across `v58-wave1..waveN`."""
+    st_rank = {"PASS": 2, "WARN": 1, "FAIL": 0}
+    rows: List[Dict[str, Any]] = []
+    sub_cov: Dict[str, Dict[str, Any]] = {}
+
+    prev_row: Optional[Dict[str, Any]] = None
+    prev_par: Optional[float] = None
+    first_par: Optional[float] = None
+    best_par: Optional[float] = None
+    best_par_wave: Optional[str] = None
+    total_breaches_ever = 0
+    regressed_waves = 0
+
+    for label, fleet in entries:
+        if not isinstance(fleet, dict) or not isinstance(fleet.get("subsystems"), list):
+            continue
+        wave = str(label or fleet.get("wave_name") or f"wave_{len(rows) + 1}")
+        subs = [s for s in fleet.get("subsystems", []) if isinstance(s, dict)]
+        counts = fleet.get("counts") if isinstance(fleet.get("counts"), dict) else {}
+
+        sub_tot = int(counts.get("subsystems_total", len(subs)))
+        sub_pass = int(counts.get("subsystems_pass", sum(1 for s in subs if s.get("status") == "PASS")))
+        sub_warn = int(counts.get("subsystems_warn", sum(1 for s in subs if s.get("status") == "WARN")))
+        sub_fail = int(counts.get("subsystems_fail", sum(1 for s in subs if s.get("status") == "FAIL")))
+
+        a_pass = sum(int(s.get("checks_passed") or 0) for s in subs)
+        a_fail = sum(int(s.get("checks_failed") or 0) for s in subs)
+
+        raw_breaches = sum(len(s.get("safety_breaches") or []) for s in subs)
+        saf_ok = bool(fleet.get("safety_invariants_ok", raw_breaches == 0))
+        breach_cnt = raw_breaches if raw_breaches > 0 else (0 if saf_ok else 1)
+        total_breaches_ever += breach_cnt
+
+        verdict = str(fleet.get("verdict") or ("FAIL" if (sub_fail > 0 or not saf_ok) else ("WARN" if sub_warn > 0 else "PASS"))).upper()
+        p0 = int(counts.get("p0_critical", 0))
+        p1 = int(counts.get("p1_high", 0))
+        p2 = int(counts.get("p2_medium", 0))
+
+        cam_par = _extract_fleet_cam_parity(fleet)
+        par_delta: Optional[float] = None
+        if cam_par is not None:
+            if first_par is None:
+                first_par = cam_par
+            if prev_par is not None:
+                par_delta = round(cam_par - prev_par, 2)
+            else:
+                par_delta = 0.0
+            prev_par = cam_par
+            if best_par is None or cam_par > best_par:
+                best_par = cam_par
+                best_par_wave = wave
+
+        a_delta = (a_pass - int(prev_row["assertions_passed"])) if prev_row is not None else 0
+
+        if prev_row is None:
+            if breach_cnt > 0 or not saf_ok:
+                t_status = "BREACH"
+            elif verdict == "FAIL":
+                t_status = "FAIL"
+            else:
+                t_status = "BASELINE"
+        else:
+            if breach_cnt > 0 or not saf_ok:
+                t_status = "BREACH"
+            elif (
+                st_rank.get(verdict, 0) < st_rank.get(str(prev_row["verdict"]), 0)
+                or sub_fail > int(prev_row["subsystems_fail"])
+                or a_pass < int(prev_row["assertions_passed"])
+                or (par_delta is not None and par_delta < -abs(max_parity_drop))
+            ):
+                t_status = "REGRESSED"
+            elif (
+                st_rank.get(verdict, 0) > st_rank.get(str(prev_row["verdict"]), 0)
+                or a_pass > int(prev_row["assertions_passed"])
+                or sub_pass > int(prev_row["subsystems_pass"])
+                or (par_delta is not None and par_delta >= 0.15)
+            ):
+                t_status = "IMPROVED"
+            else:
+                t_status = "STABLE"
+
+        if t_status in ("REGRESSED", "BREACH", "FAIL"):
+            regressed_waves += 1
+
+        row = {
+            "wave": wave,
+            "verdict": verdict,
+            "subsystems_pass": sub_pass,
+            "subsystems_total": sub_tot,
+            "subsystems_warn": sub_warn,
+            "subsystems_fail": sub_fail,
+            "assertions_passed": a_pass,
+            "assertions_failed": a_fail,
+            "assertions_delta_prev": a_delta,
+            "safety_invariants_ok": saf_ok,
+            "safety_breach_count": breach_cnt,
+            "p0_critical": p0,
+            "p1_high": p1,
+            "p2_medium": p2,
+            "camera_parity_10": round(cam_par, 2) if cam_par is not None else None,
+            "camera_parity_delta_prev": par_delta,
+            "trend_status": t_status,
+        }
+        rows.append(row)
+        prev_row = row
+
+        for s in subs:
+            sk = str(s.get("key") or s.get("schema") or "unknown")
+            cp = int(s.get("checks_passed") or 0)
+            entry = sub_cov.get(sk)
+            if entry is None:
+                sub_cov[sk] = {
+                    "key": sk,
+                    "name": str(s.get("name") or sk),
+                    "first_wave": wave,
+                    "latest_wave": wave,
+                    "waves_seen": 1,
+                    "latest_status": str(s.get("status") or "UNKNOWN"),
+                    "first_assertions": cp,
+                    "latest_assertions": cp,
+                    "peak_assertions": cp,
+                }
+            else:
+                entry["latest_wave"] = wave
+                entry["waves_seen"] += 1
+                entry["latest_status"] = str(s.get("status") or "UNKNOWN")
+                entry["latest_assertions"] = cp
+                entry["peak_assertions"] = max(int(entry["peak_assertions"]), cp)
+
+    latest = rows[-1] if rows else None
+    first = rows[0] if rows else None
+    net_assertions = (latest["assertions_passed"] - first["assertions_passed"]) if (latest and first) else 0
+    net_subsystems = (latest["subsystems_pass"] - first["subsystems_pass"]) if (latest and first) else 0
+    net_parity = round(prev_par - first_par, 2) if (prev_par is not None and first_par is not None) else None
+    overall_pass = bool(
+        latest is not None
+        and latest["verdict"] == "PASS"
+        and latest["safety_invariants_ok"]
+        and latest["trend_status"] not in ("REGRESSED", "BREACH", "FAIL")
+    )
+
+    return {
+        "schema": FLEET_TREND_SCHEMA,
+        "readonly": True,
+        "verdict": "PASS" if overall_pass else "REGRESSED",
+        "overall_pass": overall_pass,
+        "total_waves": len(rows),
+        "latest_wave": latest["wave"] if latest else None,
+        "latest_verdict": latest["verdict"] if latest else None,
+        "latest_assertions_passed": latest["assertions_passed"] if latest else 0,
+        "net_assertions_delta": net_assertions,
+        "latest_subsystems_pass": latest["subsystems_pass"] if latest else 0,
+        "latest_subsystems_total": latest["subsystems_total"] if latest else 0,
+        "net_subsystems_delta": net_subsystems,
+        "latest_safety_invariants_ok": latest["safety_invariants_ok"] if latest else False,
+        "total_safety_breaches_ever": total_breaches_ever,
+        "best_camera_parity_10": round(best_par, 2) if best_par is not None else None,
+        "best_camera_parity_wave": best_par_wave,
+        "net_camera_parity_delta": net_parity,
+        "regressed_waves_count": regressed_waves,
+        "rows": rows,
+        "subsystem_coverage": sorted(sub_cov.values(), key=lambda x: x["key"]),
+    }
+
+
+def format_fleet_trend_csv(ledger: Dict[str, Any]) -> str:
+    """Serialize multi-wave fleet evolution ledger to RFC-4180 pure-LF CSV."""
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=FLEET_TREND_CSV_FIELDS, extrasaction="ignore", lineterminator="\n")
+    writer.writeheader()
+    for r in ledger.get("rows", []):
+        writer.writerow(r)
+    return buf.getvalue()
+
+
+def render_fleet_trend_markdown(
+    ledger: Dict[str, Any],
+    title: str = "NX789J Multi-Wave Fleet Evolution Ledger",
+) -> str:
+    """Render concise GFM Markdown multi-wave fleet evolution summary."""
+    verdict = "**PASS (UPWARD / CLEAN)**" if ledger["overall_pass"] else f"**REGRESSED / HOLD ({ledger['latest_verdict']})**"
+    par_s = (
+        f"`{ledger['best_camera_parity_10']:.2f}/10` ({ledger['best_camera_parity_wave']}, net `{ledger['net_camera_parity_delta']:+.2f}`)"
+        if ledger.get("best_camera_parity_10") is not None
+        else "N/A"
+    )
+    lines = [
+        f"# {title}",
+        (
+            f"- **Latest Gate**: {verdict} | Waves: `{ledger['total_waves']}` | "
+            f"Assertions: `{ledger['latest_assertions_passed']}` (`{ledger['net_assertions_delta']:+d}` net) | "
+            f"Subsystems: `{ledger['latest_subsystems_pass']}/{ledger['latest_subsystems_total']}` (`{ledger['net_subsystems_delta']:+d}` net) | "
+            f"Safety Breaches (all waves): `{ledger['total_safety_breaches_ever']}` | Best Camera ObjParity: {par_s}"
+        ),
+        "",
+        "| Wave | Verdict | Subsystems (Pass/Tot) | Assertions (Pass/Fail, d) | Safety | P0/P1 | Camera ObjParity/10 | Trend |",
+        "| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+    ]
+    for r in ledger.get("rows", []):
+        saf = "OK" if r["safety_invariants_ok"] else f"BREACH({r['safety_breach_count']})"
+        cp = (
+            f"{r['camera_parity_10']:.2f} ({r['camera_parity_delta_prev']:+.2f})"
+            if r["camera_parity_10"] is not None and r["camera_parity_delta_prev"] is not None
+            else (f"{r['camera_parity_10']:.2f}" if r["camera_parity_10"] is not None else "-")
+        )
+        lines.append(
+            f"| `{r['wave']}` | **{r['verdict']}** | {r['subsystems_pass']}/{r['subsystems_total']} "
+            f"| {r['assertions_passed']}/{r['assertions_failed']} ({r['assertions_delta_prev']:+d}) "
+            f"| {saf} | {r['p0_critical']}/{r['p1_high']} | {cp} | **{r['trend_status']}** |"
+        )
+    if not ledger.get("rows"):
+        lines.append("| (none) | - | 0/0 | 0/0 | - | 0/0 | - | - |")
+    return "\n".join(lines) + "\n"
+
+
+def _svg_fleet_trend_assertions_and_subsystems(rows: Sequence[Dict[str, Any]]) -> str:
+    """Zero-CDN dual-axis inline SVG for Total Assertions Passed & Passing Subsystems across waves."""
+    esc = lambda v: html.escape(str(v), quote=True)
+    if not rows:
+        return "<div class='empty-note'>No fleet snapshots supplied for trend plotting.</div>"
+
+    w, h = 920, 260
+    pad_l, pad_r, pad_t, pad_b = 64, 58, 26, 48
+    pw = w - pad_l - pad_r
+    ph = h - pad_t - pad_b
+    n = len(rows)
+
+    max_a = max(1, max(int(r["assertions_passed"]) for r in rows))
+    max_s = max(1, max(int(r["subsystems_total"]) for r in rows))
+    y_a_top = max(10, int(max_a * 1.12))
+    y_s_top = max(2, int(max_s + 1))
+
+    def _x(i: int) -> float:
+        return pad_l + (pw * 0.5 if n == 1 else (pw * i / float(n - 1)))
+
+    def _ya(val: float) -> float:
+        return pad_t + ph * (1.0 - max(0.0, min(1.0, val / float(y_a_top))))
+
+    def _ys(val: float) -> float:
+        return pad_t + ph * (1.0 - max(0.0, min(1.0, val / float(y_s_top))))
+
+    elems: List[str] = [
+        f"<svg viewBox='0 0 {w} {h}' style='width:100%;max-width:{w}px;height:auto;display:block;' role='img' aria-label='Fleet assertions and passing subsystems evolution'>",
+        f"<rect x='0' y='0' width='{w}' height='{h}' rx='8' fill='#0f172a'/>",
+    ]
+    # Horizontal grid + left/right axis ticks
+    for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
+        gy = pad_t + ph * (1.0 - frac)
+        elems.append(f"<line x1='{pad_l}' y1='{gy:.1f}' x2='{w - pad_r}' y2='{gy:.1f}' stroke='#1e293b' stroke-width='1'/>")
+        elems.append(f"<text x='{pad_l - 8}' y='{gy + 4:.1f}' fill='#38bdf8' font-size='11' text-anchor='end'>{int(round(y_a_top * frac))}</text>")
+        elems.append(f"<text x='{w - pad_r + 8}' y='{gy + 4:.1f}' fill='#4ade80' font-size='11' text-anchor='start'>{int(round(y_s_top * frac))}</text>")
+
+    pts_a = [f"{_x(i):.1f},{_ya(r['assertions_passed']):.1f}" for i, r in enumerate(rows)]
+    pts_s = [f"{_x(i):.1f},{_ys(r['subsystems_pass']):.1f}" for i, r in enumerate(rows)]
+    if n >= 2:
+        elems.append(f"<polyline fill='none' stroke='#38bdf8' stroke-width='2.6' points='{' '.join(pts_a)}'/>")
+        elems.append(f"<polyline fill='none' stroke='#4ade80' stroke-width='2.2' stroke-dasharray='6,4' points='{' '.join(pts_s)}'/>")
+
+    for i, r in enumerate(rows):
+        cx = _x(i)
+        ya = _ya(r["assertions_passed"])
+        ys = _ys(r["subsystems_pass"])
+        bad = (not r["safety_invariants_ok"]) or (r["verdict"] == "FAIL")
+        if bad:
+            elems.append(f"<circle cx='{cx:.1f}' cy='{ya:.1f}' r='9' fill='none' stroke='#ef4444' stroke-width='2.2'/>")
+        elems.append(f"<circle cx='{cx:.1f}' cy='{ya:.1f}' r='4.5' fill='#38bdf8'/>")
+        elems.append(f"<text x='{cx:.1f}' y='{ya - 10:.1f}' fill='#bae6fd' font-size='10.5' text-anchor='middle'>{r['assertions_passed']}</text>")
+        elems.append(f"<circle cx='{cx:.1f}' cy='{ys:.1f}' r='4' fill='#4ade80'/>")
+        lbl = str(r["wave"])
+        short_lbl = lbl if len(lbl) <= 14 else (lbl[:12] + "..")
+        elems.append(f"<text x='{cx:.1f}' y='{h - 14}' fill='#94a3b8' font-size='10.5' text-anchor='middle'>{esc(short_lbl)}</text>")
+
+    # Legend
+    elems.append(f"<text x='{pad_l}' y='16' fill='#38bdf8' font-size='11' font-weight='700'>&#9632; Total Assertions Passed (Left)</text>")
+    elems.append(f"<text x='{pad_l + 240}' y='16' fill='#4ade80' font-size='11' font-weight='700'>&#9632; Passing Subsystems (Right)</text>")
+    elems.append(f"<text x='{pad_l + 465}' y='16' fill='#ef4444' font-size='11' font-weight='700'>&#9675; FAIL / Safety Breach</text>")
+    elems.append("</svg>")
+    return "\n".join(elems)
+
+
+def _svg_fleet_trend_camera_parity(rows: Sequence[Dict[str, Any]]) -> str:
+    """Zero-CDN inline SVG for Camera ObjParity/10 progression across waves."""
+    esc = lambda v: html.escape(str(v), quote=True)
+    pts_rows = [(i, r) for i, r in enumerate(rows) if r.get("camera_parity_10") is not None]
+    if not pts_rows:
+        return ""
+    w, h = 920, 210
+    pad_l, pad_r, pad_t, pad_b = 64, 34, 24, 42
+    pw = w - pad_l - pad_r
+    ph = h - pad_t - pad_b
+    n = len(rows)
+
+    def _x(i: int) -> float:
+        return pad_l + (pw * 0.5 if n == 1 else (pw * i / float(n - 1)))
+
+    def _y(val: float) -> float:
+        return pad_t + ph * (1.0 - max(0.0, min(10.0, val)) / 10.0)
+
+    elems: List[str] = [
+        f"<svg viewBox='0 0 {w} {h}' style='width:100%;max-width:{w}px;height:auto;display:block;' role='img' aria-label='Camera ObjParity/10 progression'>",
+        f"<rect x='0' y='0' width='{w}' height='{h}' rx='8' fill='#0f172a'/>",
+    ]
+    for v in (0, 2, 4, 6, 8, 10):
+        gy = _y(float(v))
+        elems.append(f"<line x1='{pad_l}' y1='{gy:.1f}' x2='{w - pad_r}' y2='{gy:.1f}' stroke='#1e293b' stroke-width='1'/>")
+        elems.append(f"<text x='{pad_l - 8}' y='{gy + 4:.1f}' fill='#94a3b8' font-size='11' text-anchor='end'>{v}.0</text>")
+    # 9.0 target guideline
+    gy9 = _y(9.0)
+    elems.append(f"<line x1='{pad_l}' y1='{gy9:.1f}' x2='{w - pad_r}' y2='{gy9:.1f}' stroke='#22c55e' stroke-width='1.3' stroke-dasharray='5,4'/>")
+    elems.append(f"<text x='{w - pad_r - 4}' y='{gy9 - 4:.1f}' fill='#86efac' font-size='10' text-anchor='end'>9.0/10 Target</text>")
+
+    poly = [f"{_x(i):.1f},{_y(float(r['camera_parity_10'])):.1f}" for i, r in pts_rows]
+    if len(poly) >= 2:
+        elems.append(f"<polyline fill='none' stroke='#fbbf24' stroke-width='2.6' points='{' '.join(poly)}'/>")
+    for i, r in pts_rows:
+        cx = _x(i)
+        cy = _y(float(r["camera_parity_10"]))
+        elems.append(f"<circle cx='{cx:.1f}' cy='{cy:.1f}' r='4.5' fill='#fbbf24'/>")
+        elems.append(f"<text x='{cx:.1f}' y='{cy - 9:.1f}' fill='#fde68a' font-size='10.5' text-anchor='middle'>{float(r['camera_parity_10']):.2f}</text>")
+        lbl = str(r["wave"])
+        short_lbl = lbl if len(lbl) <= 14 else (lbl[:12] + "..")
+        elems.append(f"<text x='{cx:.1f}' y='{h - 12}' fill='#94a3b8' font-size='10.5' text-anchor='middle'>{esc(short_lbl)}</text>")
+    elems.append(f"<text x='{pad_l}' y='15' fill='#fbbf24' font-size='11' font-weight='700'>&#9632; Camera ObjParity / 10</text>")
+    elems.append("</svg>")
+    return "\n".join(elems)
+
+
+def render_fleet_trend_html(
+    ledger: Dict[str, Any],
+    title: str = "NX789J Multi-Wave Fleet Evolution Dashboard",
+) -> str:
+    """Render zero-CDN single-file offline HTML5 multi-wave fleet evolution dashboard (XSS-safe, pure LF)."""
+    esc = lambda v: html.escape(str(v), quote=True)
+    ok = bool(ledger["overall_pass"])
+    rows = ledger.get("rows", [])
+    cov = ledger.get("subsystem_coverage", [])
+
+    par_kpi = f"{ledger['best_camera_parity_10']:.2f}/10" if ledger.get("best_camera_parity_10") is not None else "N/A"
+    par_sub = (
+        f"Best: {ledger['best_camera_parity_wave']} (net {ledger['net_camera_parity_delta']:+.2f})"
+        if ledger.get("best_camera_parity_10") is not None and ledger.get("net_camera_parity_delta") is not None
+        else "No camera parity snapshots"
+    )
+
+    tr_rows = []
+    for r in rows:
+        ts = r["trend_status"]
+        pcls = "pill-ok" if ts in ("IMPROVED", "BASELINE", "STABLE") else "pill-fail"
+        vcls = "pill-ok" if r["verdict"] == "PASS" else ("pill-warn" if r["verdict"] == "WARN" else "pill-fail")
+        saf = "<span class='pill pill-ok'>OK</span>" if r["safety_invariants_ok"] else f"<span class='pill pill-fail'>BREACH({r['safety_breach_count']})</span>"
+        cp_s = (
+            f"{r['camera_parity_10']:.2f} ({r['camera_parity_delta_prev']:+.2f})"
+            if r["camera_parity_10"] is not None and r["camera_parity_delta_prev"] is not None
+            else (f"{r['camera_parity_10']:.2f}" if r["camera_parity_10"] is not None else "N/A")
+        )
+        tr_rows.append(
+            f"<tr><td><code>{esc(r['wave'])}</code></td>"
+            f"<td><span class='pill {vcls}'>{esc(r['verdict'])}</span></td>"
+            f"<td>{r['subsystems_pass']} / {r['subsystems_total']}</td>"
+            f"<td><b>{r['assertions_passed']}</b> / {r['assertions_failed']} ({r['assertions_delta_prev']:+d})</td>"
+            f"<td>{saf}</td>"
+            f"<td>{r['p0_critical']} / {r['p1_high']}</td>"
+            f"<td>{esc(cp_s)}</td>"
+            f"<td><span class='pill {pcls}'>{esc(ts)}</span></td></tr>"
+        )
+    if not tr_rows:
+        tr_rows.append("<tr><td colspan='8' class='empty-note'>No fleet snapshots loaded.</td></tr>")
+
+    cov_rows = []
+    for c in cov:
+        st = c["latest_status"]
+        scls = "pill-ok" if st == "PASS" else ("pill-warn" if st == "WARN" else "pill-fail")
+        delta = int(c["latest_assertions"]) - int(c["first_assertions"])
+        cov_rows.append(
+            f"<tr><td><b>{esc(c['name'])}</b> <code>{esc(c['key'])}</code></td>"
+            f"<td><code>{esc(c['first_wave'])}</code> &rarr; <code>{esc(c['latest_wave'])}</code> ({c['waves_seen']}w)</td>"
+            f"<td>{c['first_assertions']} &rarr; <b>{c['latest_assertions']}</b> ({delta:+d}, peak {c['peak_assertions']})</td>"
+            f"<td><span class='pill {scls}'>{esc(st)}</span></td></tr>"
+        )
+
+    svg_main = _svg_fleet_trend_assertions_and_subsystems(rows)
+    svg_cam = _svg_fleet_trend_camera_parity(rows)
+    cam_card = f"<section class='card'><h2>Camera ObjParity / 10 Wave Progression</h2>{svg_cam}</section>\n" if svg_cam else ""
+
+    css = (
+        "body{margin:0;padding:24px;background:#0b1120;color:#e2e8f0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;line-height:1.45;}"
+        ".wrap{max-width:1200px;margin:0 auto;}header{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;margin-bottom:18px;}"
+        "h1{margin:0;font-size:1.5rem;color:#f8fafc;}h2{margin:0 0 10px 0;font-size:1.02rem;color:#38bdf8;}"
+        ".badge-pass{background:#14532d;color:#86efac;border:1px solid #22c55e;padding:6px 14px;border-radius:999px;font-weight:700;font-size:0.84rem;}"
+        ".badge-fail{background:#7f1d1d;color:#fecaca;border:1px solid #ef4444;padding:6px 14px;border-radius:999px;font-weight:700;font-size:0.84rem;}"
+        ".kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin-bottom:16px;}"
+        ".kpi{background:#1e293b;border:1px solid #334155;border-radius:10px;padding:12px;}.kpi-lbl{font-size:0.74rem;color:#94a3b8;text-transform:uppercase;}"
+        ".kpi-val{font-size:1.28rem;font-weight:700;margin-top:4px;color:#f8fafc;}.kpi-sub{font-size:0.78rem;color:#94a3b8;margin-top:2px;}"
+        ".kpi-ok .kpi-val{color:#4ade80;}.kpi-bad .kpi-val{color:#f87171;}"
+        ".card{background:#1e293b;border:1px solid #334155;border-radius:10px;padding:16px;margin-bottom:14px;}"
+        ".tbl-wrap{overflow-x:auto;}table{width:100%;border-collapse:collapse;font-size:0.84rem;}th,td{text-align:left;padding:7px 10px;border-bottom:1px solid #334155;}"
+        "th{color:#94a3b8;background:#162033;}code{background:#0f172a;padding:1px 5px;border-radius:4px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:0.82em;color:#cbd5e1;}"
+        ".pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:0.74rem;font-weight:700;}"
+        ".pill-ok{background:#14532d;color:#86efac;}.pill-warn{background:#78350f;color:#fde68a;}.pill-fail{background:#7f1d1d;color:#fecaca;}"
+        ".empty-note{color:#94a3b8;text-align:center;padding:12px;}footer{color:#64748b;font-size:0.78rem;text-align:center;margin-top:18px;}"
+    )
+    saf_cls = "kpi-ok" if ledger["total_safety_breaches_ever"] == 0 else "kpi-bad"
+
+    return (
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\"/>\n"
+        f"<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"/>\n<title>{esc(title)}</title>\n"
+        f"<style>{css}</style>\n</head>\n<body><div class=\"wrap\">\n"
+        f"<header><div><h1>{esc(title)}</h1><div class=\"kpi-sub\">Schema: <code>{FLEET_TREND_SCHEMA}</code> | Zero-CDN Multi-Wave Fleet Evolution Ledger</div></div>"
+        f"<div class=\"{'badge-pass' if ok else 'badge-fail'}\">{'PASS — FLEET HEALTHY' if ok else 'HOLD — REGRESSION / BREACH DETECTED'}</div></header>\n"
+        "<div class=\"kpis\">"
+        f"<div class=\"kpi kpi-ok\"><div class=\"kpi-lbl\">Latest Assertions</div><div class=\"kpi-val\">{ledger['latest_assertions_passed']}</div><div class=\"kpi-sub\">Net delta: {ledger['net_assertions_delta']:+d} across {ledger['total_waves']} waves</div></div>"
+        f"<div class=\"kpi\"><div class=\"kpi-lbl\">Subsystems Passing</div><div class=\"kpi-val\">{ledger['latest_subsystems_pass']} / {ledger['latest_subsystems_total']}</div><div class=\"kpi-sub\">Net delta: {ledger['net_subsystems_delta']:+d} subsystems</div></div>"
+        f"<div class=\"kpi {saf_cls}\"><div class=\"kpi-lbl\">Safety Breaches (All Waves)</div><div class=\"kpi-val\">{ledger['total_safety_breaches_ever']}</div><div class=\"kpi-sub\">RO / Zero-PII / Zero-LUN5 / Slot-B</div></div>"
+        f"<div class=\"kpi\"><div class=\"kpi-lbl\">Best Camera ObjParity</div><div class=\"kpi-val\">{esc(par_kpi)}</div><div class=\"kpi-sub\">{esc(par_sub)}</div></div>"
+        "</div>\n"
+        f"<section class=\"card\"><h2>Assertions &amp; Passing Subsystems Timeline</h2>{svg_main}</section>\n"
+        + cam_card
+        + "<section class=\"card\"><h2>Wave-by-Wave Fleet Ledger</h2><div class=\"tbl-wrap\"><table>"
+        + "<thead><tr><th>Wave</th><th>Verdict</th><th>Subsystems</th><th>Assertions (P/F, d)</th><th>Safety</th><th>P0/P1</th><th>Camera ObjParity</th><th>Trend</th></tr></thead>"
+        + "<tbody>" + "\n".join(tr_rows) + "</tbody></table></div></section>\n"
+        + "<section class=\"card\"><h2>Per-Subsystem Coverage Evolution</h2><div class=\"tbl-wrap\"><table>"
+        + "<thead><tr><th>Subsystem</th><th>Wave Span</th><th>Assertions (First &rarr; Latest)</th><th>Latest Status</th></tr></thead>"
+        + "<tbody>" + ("\n".join(cov_rows) or "<tr><td colspan='4' class='empty-note'>No subsystems</td></tr>") + "</tbody></table></div></section>\n"
+        + "<footer>Generated offline by scripts/cam_eval/fleet_dashboard.py --fleet-trend (zero external assets).</footer>\n"
+        + "</div></body>\n</html>\n"
+    )
+
+
 def _make_offline_fleet_fixtures() -> Tuple[List[Tuple[str, Dict[str, Any]]], List[Tuple[str, Dict[str, Any]]], List[Tuple[str, Dict[str, Any]]]]:
     """Build deterministic (all_green, degraded_mixed, safety_breach) multi-subsystem fleet fixtures."""
     cam_live = vcl.run_offline_suite("post-capture")
@@ -1458,6 +1994,28 @@ def run_offline_fleet_suite() -> Dict[str, Any]:
     checks["safety_breach_p0_guard"] = "PASS" if br_ok else "FAIL"
     ok = ok and br_ok
 
+    # Multi-wave trend check + XSS escape on wave label
+    w1_base = build_fleet_summary(green_in[:5])
+    w2_grow = build_fleet_summary(green_in)
+    t_led = build_fleet_trend_ledger([("v58-wave1", w1_base), ("v58-wave2<script>t()</script>", w2_grow)])
+    t_html = render_fleet_trend_html(t_led)
+    t_csv = format_fleet_trend_csv(t_led)
+    tr_ok = (
+        t_led["schema"] == FLEET_TREND_SCHEMA
+        and t_led["overall_pass"] is True
+        and t_led["net_assertions_delta"] > 0
+        and t_led["net_subsystems_delta"] == 4
+        and "<svg " in t_html
+        and "\r" not in t_html
+        and "\r" not in t_csv
+        and "http://" not in t_html
+        and "https://" not in t_html
+        and "<script>t()</script>" not in t_html
+        and "&lt;script&gt;t()&lt;/script&gt;" in t_html
+    )
+    checks["multi_wave_fleet_trend_and_xss"] = "PASS" if tr_ok else "FAIL"
+    ok = ok and tr_ok
+
     return {
         "schema": FLEET_SCHEMA,
         "readonly": True,
@@ -1474,13 +2032,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         description="NX789J multi-subsystem overnight fleet health & camera IQ offline dashboard aggregator"
     )
     ap.add_argument(
+        "--fleet-trend",
+        nargs="+",
+        metavar="[LABEL=]FLEET_JSON",
+        help="Build multi-wave fleet evolution ledger & inline SVG dashboard from chronological nx789j.fleet.dashboard.v1 JSONs",
+    )
+    ap.add_argument(
+        "--fleet-trend-dir",
+        type=pathlib.Path,
+        default=None,
+        help="Scan a directory chronologically for nx789j.fleet.dashboard.v1 JSON snapshots to build a --fleet-trend ledger",
+    )
+    ap.add_argument("--csv-out", type=pathlib.Path, help="Write RFC-4180 pure-LF CSV ledger (for --fleet-trend / --fleet-trend-dir)")
+    ap.add_argument(
         "--compare-fleet",
         nargs=2,
         type=pathlib.Path,
         metavar=("BASE_JSON", "CAND_JSON"),
         help="Diff two nx789j.fleet.dashboard.v1 JSON snapshots and gate cross-wave regressions",
     )
-    ap.add_argument("--max-parity-drop", type=float, default=0.25, help="Max allowed Camera ObjParity/10 drop in --compare-fleet (default: 0.25)")
+    ap.add_argument("--max-parity-drop", type=float, default=0.25, help="Max allowed Camera ObjParity/10 drop in --compare-fleet / --fleet-trend (default: 0.25)")
     ap.add_argument("--offline-fixture", choices=("all",), help="Run deterministic offline fleet CI fixture suite")
     ap.add_argument(
         "--run-all-offline-ci",
@@ -1516,6 +2087,35 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--json-out", type=pathlib.Path, help="Write normalized JSON fleet summary")
     ap.add_argument("--fail-on-regression", action="store_true", help="Exit 2 if fleet verdict is FAIL")
     args = ap.parse_args(argv)
+
+    if args.fleet_trend or args.fleet_trend_dir:
+        t_entries: List[Tuple[str, Dict[str, Any]]] = []
+        if args.fleet_trend_dir:
+            t_entries.extend(discover_fleet_snapshots(args.fleet_trend_dir))
+        for spec in (args.fleet_trend or []):
+            lbl, fp = _parse_labeled_path(spec)
+            t_entries.append((lbl, json.loads(fp.read_text(encoding="utf-8"))))
+        if not t_entries:
+            ap.error("No nx789j.fleet.dashboard.v1 snapshots found for --fleet-trend / --fleet-trend-dir")
+        ledger = build_fleet_trend_ledger(t_entries, max_parity_drop=args.max_parity_drop)
+        tr_title = args.title if args.title != "NX789J Overnight Master Fleet Dashboard" else "NX789J Multi-Wave Fleet Evolution Dashboard"
+        md = render_fleet_trend_markdown(ledger, title=tr_title)
+        print(md)
+        if args.md_out:
+            args.md_out.parent.mkdir(parents=True, exist_ok=True)
+            args.md_out.write_text(md, encoding="utf-8", newline="\n")
+        if args.html_out:
+            args.html_out.parent.mkdir(parents=True, exist_ok=True)
+            args.html_out.write_text(render_fleet_trend_html(ledger, title=tr_title), encoding="utf-8", newline="\n")
+        if args.csv_out:
+            args.csv_out.parent.mkdir(parents=True, exist_ok=True)
+            args.csv_out.write_text(format_fleet_trend_csv(ledger), encoding="utf-8", newline="\n")
+        if args.json_out:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(json.dumps(ledger, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
+        if args.fail_on_regression and not ledger["overall_pass"]:
+            return 2
+        return 0
 
     if args.compare_fleet:
         base_obj = json.loads(args.compare_fleet[0].read_text(encoding="utf-8"))

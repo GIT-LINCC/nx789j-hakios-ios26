@@ -2647,6 +2647,308 @@ class TestEvalIQ(unittest.TestCase):
             self.assertEqual(norm["key"], key)
             self.assertEqual(norm["status"], "PASS")
 
+    def test_61_fleet_trend_multi_wave_ledger_csv_html_svg_and_natural_sort(self) -> None:
+        import fleet_dashboard as fd
+
+        def _snap(wave: str, subs: list, parity: float, saf_ok: bool = True, verdict: str = "PASS") -> dict:
+            return {
+                "schema": "nx789j.fleet.dashboard.v1",
+                "wave_name": wave,
+                "verdict": verdict,
+                "safety_invariants_ok": saf_ok,
+                "counts": {
+                    "subsystems_total": len(subs),
+                    "subsystems_pass": sum(1 for s in subs if s["status"] == "PASS"),
+                    "subsystems_warn": sum(1 for s in subs if s["status"] == "WARN"),
+                    "subsystems_fail": sum(1 for s in subs if s["status"] == "FAIL"),
+                    "p0_critical": 0 if verdict == "PASS" else 1,
+                    "p1_high": 0,
+                    "p2_medium": 0,
+                },
+                "subsystems": subs,
+                "camera_dashboard": {"ledger": {"best_parity_10": parity, "rows": []}},
+            }
+
+        s_w2 = [
+            {"key": "cam_live", "name": "Camera", "status": "PASS", "checks_passed": 65, "checks_failed": 0, "safety_breaches": []},
+            {"key": "fan", "name": "Fan", "status": "PASS", "checks_passed": 120, "checks_failed": 0, "safety_breaches": []},
+        ]
+        s_w10 = s_w2 + [
+            {"key": "mpss", "name": "MPSS", "status": "PASS", "checks_passed": 193, "checks_failed": 0, "safety_breaches": []},
+        ]
+        s_w21 = [
+            {"key": "cam_live", "name": "Camera", "status": "PASS", "checks_passed": 65, "checks_failed": 0, "safety_breaches": []},
+            {"key": "fan", "name": "Fan", "status": "PASS", "checks_passed": 150, "checks_failed": 0, "safety_breaches": []},
+            {"key": "mpss", "name": "MPSS", "status": "PASS", "checks_passed": 193, "checks_failed": 0, "safety_breaches": []},
+            {"key": "gpu", "name": "GPU", "status": "PASS", "checks_passed": 24, "checks_failed": 0, "safety_breaches": []},
+        ]
+
+        with tempfile.TemporaryDirectory(prefix="test_fleet_trend_") as td:
+            tdp = pathlib.Path(td)
+            tdir = tdp / "waves"
+            tdir.mkdir()
+            # Intentionally create out-of-lexical-order names: wave10, wave2, wave21
+            (tdir / "v58-wave10.json").write_text(json.dumps(_snap("v58-wave10", s_w10, 9.15)), encoding="utf-8")
+            (tdir / "v58-wave2.json").write_text(json.dumps(_snap("v58-wave2", s_w2, 8.75)), encoding="utf-8")
+            (tdir / "v58-wave21.json").write_text(json.dumps(_snap("v58-wave21<script>w()</script>", s_w21, 9.52)), encoding="utf-8")
+
+            h_out = tdp / "trend.html"
+            m_out = tdp / "trend.md"
+            c_out = tdp / "trend.csv"
+            j_out = tdp / "trend.json"
+            r = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "fleet_dashboard.py"),
+                    "--fleet-trend-dir", str(tdir),
+                    "--html-out", str(h_out), "--md-out", str(m_out),
+                    "--csv-out", str(c_out), "--json-out", str(j_out),
+                    "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            tj = json.loads(j_out.read_text(encoding="utf-8"))
+            self.assertEqual(tj["schema"], "nx789j.fleet.trend.v1")
+            self.assertTrue(tj["overall_pass"])
+            self.assertEqual([row["wave"] for row in tj["rows"]], ["v58-wave2", "v58-wave10", "v58-wave21<script>w()</script>"])
+            self.assertEqual(tj["latest_assertions_passed"], 432)
+            self.assertEqual(tj["net_assertions_delta"], 432 - 185)
+            self.assertEqual(tj["net_subsystems_delta"], 2)
+            self.assertEqual(tj["total_safety_breaches_ever"], 0)
+            self.assertAlmostEqual(tj["best_camera_parity_10"], 9.52, places=2)
+            self.assertAlmostEqual(tj["net_camera_parity_delta"], 0.77, places=2)
+
+            c_txt = c_out.read_text(encoding="utf-8")
+            self.assertNotIn("\r", c_txt)
+            self.assertEqual(len(c_txt.strip().splitlines()), 4)
+            self.assertIn("assertions_passed", c_txt.splitlines()[0])
+
+            h_txt = h_out.read_text(encoding="utf-8")
+            self.assertTrue(h_txt.startswith("<!DOCTYPE html>"))
+            self.assertNotIn("\r", h_txt)
+            self.assertNotIn("http://", h_txt)
+            self.assertNotIn("https://", h_txt)
+            self.assertEqual(h_txt.count("<svg "), 2)
+            self.assertIn("<polyline ", h_txt)
+            self.assertNotIn("<script>w()</script>", h_txt)
+            self.assertIn("&lt;script&gt;w()&lt;/script&gt;", h_txt)
+            self.assertIn("PASS (UPWARD / CLEAN)", m_out.read_text(encoding="utf-8"))
+
+            # Verify --offline-fixture all also includes the new multi_wave_fleet_trend_and_xss check
+            r_fix = subprocess.run([sys.executable, str(THIS_DIR / "fleet_dashboard.py"), "--offline-fixture", "all"], capture_output=True, text=True)
+            self.assertEqual(r_fix.returncode, 0, r_fix.stdout + r_fix.stderr)
+            self.assertEqual(json.loads(r_fix.stdout)["checks"].get("multi_wave_fleet_trend_and_xss"), "PASS")
+
+    def test_62_fleet_trend_regression_and_safety_breach_exit2(self) -> None:
+        base = {
+            "schema": "nx789j.fleet.dashboard.v1", "verdict": "PASS", "safety_invariants_ok": True,
+            "counts": {"subsystems_total": 2, "subsystems_pass": 2, "subsystems_warn": 0, "subsystems_fail": 0, "p0_critical": 0, "p1_high": 0, "p2_medium": 0},
+            "subsystems": [
+                {"key": "cam_live", "name": "Camera", "status": "PASS", "checks_passed": 65, "checks_failed": 0, "safety_breaches": []},
+                {"key": "baseband", "name": "Baseband", "status": "PASS", "checks_passed": 9, "checks_failed": 0, "safety_breaches": []},
+            ],
+            "camera_dashboard": {"ledger": {"best_parity_10": 9.40, "rows": []}},
+        }
+        breach = {
+            "schema": "nx789j.fleet.dashboard.v1", "verdict": "FAIL", "safety_invariants_ok": False,
+            "counts": {"subsystems_total": 2, "subsystems_pass": 1, "subsystems_warn": 0, "subsystems_fail": 1, "p0_critical": 1, "p1_high": 0, "p2_medium": 0},
+            "subsystems": [
+                {"key": "cam_live", "name": "Camera", "status": "PASS", "checks_passed": 65, "checks_failed": 0, "safety_breaches": []},
+                {"key": "baseband", "name": "Baseband", "status": "FAIL", "checks_passed": 8, "checks_failed": 1, "safety_breaches": ["LUN5_WRITE_VIOLATION"]},
+            ],
+            "camera_dashboard": {"ledger": {"best_parity_10": 9.40, "rows": []}},
+        }
+        par_drop = {
+            "schema": "nx789j.fleet.dashboard.v1", "verdict": "PASS", "safety_invariants_ok": True,
+            "counts": {"subsystems_total": 2, "subsystems_pass": 2, "subsystems_warn": 0, "subsystems_fail": 0, "p0_critical": 0, "p1_high": 0, "p2_medium": 0},
+            "subsystems": base["subsystems"],
+            "camera_dashboard": {"ledger": {"best_parity_10": 8.90, "rows": []}},
+        }
+
+        with tempfile.TemporaryDirectory(prefix="test_fleet_trend_fail_") as td:
+            tdp = pathlib.Path(td)
+            pb, pbr, ppd = tdp / "w1.json", tdp / "w2_breach.json", tdp / "w2_pardrop.json"
+            pb.write_text(json.dumps(base), encoding="utf-8")
+            pbr.write_text(json.dumps(breach), encoding="utf-8")
+            ppd.write_text(json.dumps(par_drop), encoding="utf-8")
+
+            j1 = tdp / "t_breach.json"
+            r1 = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "fleet_dashboard.py"),
+                    "--fleet-trend", f"v58-w1={pb}", f"v58-w2={pbr}",
+                    "--json-out", str(j1), "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r1.returncode, 2, r1.stdout + r1.stderr)
+            o1 = json.loads(j1.read_text(encoding="utf-8"))
+            self.assertFalse(o1["overall_pass"])
+            self.assertEqual(o1["rows"][-1]["trend_status"], "BREACH")
+            self.assertEqual(o1["total_safety_breaches_ever"], 1)
+
+            j2 = tdp / "t_pardrop.json"
+            r2 = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "fleet_dashboard.py"),
+                    "--fleet-trend", f"v58-w1={pb}", f"v58-w2={ppd}",
+                    "--json-out", str(j2), "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r2.returncode, 2, r2.stdout + r2.stderr)
+            o2 = json.loads(j2.read_text(encoding="utf-8"))
+            self.assertEqual(o2["rows"][-1]["trend_status"], "REGRESSED")
+
+    def test_63_eval_iq_compare_exif_audit_real_photos_p3_loss_and_gain(self) -> None:
+        hdr = bytearray(128)
+        hdr[36:40] = b"acsp"
+        utf16_p3 = "Display P3".encode("utf-16-be")
+        mluc_p3 = b"mluc\x00\x00\x00\x00" + (1).to_bytes(4, "big") + (12).to_bytes(4, "big") + b"enUS" + len(utf16_p3).to_bytes(4, "big") + (28).to_bytes(4, "big") + utf16_p3
+        p3_icc = bytes(hdr) + (1).to_bytes(4, "big") + b"desc" + (144).to_bytes(4, "big") + len(mluc_p3).to_bytes(4, "big") + mluc_p3
+
+        desc_srgb = b"sRGB IEC61966-2.1\x00"
+        dtag_srgb = b"desc\x00\x00\x00\x00" + len(desc_srgb).to_bytes(4, "big") + desc_srgb
+        srgb_icc = bytes(hdr) + (1).to_bytes(4, "big") + b"desc" + (144).to_bytes(4, "big") + len(dtag_srgb).to_bytes(4, "big") + dtag_srgb
+
+        ex_full = Image.Exif()
+        ex_full[0x010F] = "Apple"; ex_full[0x0110] = "iPhone 17 Pro"; ex_full[0x0112] = 1
+        sub_f = ex_full.get_ifd(0x8769)
+        sub_f[0x9003] = "2026:12:07 06:00:00"; sub_f[0xA434] = "iPhone 17 Pro back camera"
+        sub_f[0x920A] = 6.765; sub_f[0xA405] = 24; sub_f[0x829D] = 1.78; sub_f[0x829A] = 1.0 / 60.0; sub_f[0x8827] = 160
+
+        ex_partial = Image.Exif()
+        ex_partial[0x010F] = "Apple"; ex_partial[0x0110] = "iPhone 17 Pro"
+        sub_p = ex_partial.get_ifd(0x8769)
+        sub_p[0x9003] = "2026:12:07 06:00:00"; sub_p[0xA434] = "iPhone 17 Pro back camera"
+        # Intentionally strip FocalLength/FNumber/ISO!
+
+        scene = _make_slanted_edge_scene(256, 256)
+        with tempfile.TemporaryDirectory(prefix="test_cmp_exif_") as td:
+            tdp = pathlib.Path(td)
+            p_ref = tdp / "stock.jpg"
+            p_p3 = tdp / "cand_p3.jpg"
+            p_reg = tdp / "cand_srgb_stripped.jpg"
+            Image.fromarray(scene).save(p_ref, quality=95, exif=ex_full.tobytes(), icc_profile=p3_icc)
+            Image.fromarray(scene).save(p_p3, quality=95, exif=ex_full.tobytes(), icc_profile=p3_icc)
+            Image.fromarray(scene).save(p_reg, quality=95, exif=ex_partial.tobytes(), icc_profile=srgb_icc)
+
+            j_p3, j_reg = tdp / "rep_p3.json", tdp / "rep_reg.json"
+            for cand_p, out_j in ((p_p3, j_p3), (p_reg, j_reg)):
+                r_ev = subprocess.run(
+                    [sys.executable, str(THIS_DIR / "eval_iq.py"), "--ref", f"Stock={p_ref}", "--cand", f"iOS={cand_p}", "--json-out", str(out_j)],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(r_ev.returncode, 0, r_ev.stdout + r_ev.stderr)
+
+            # Confirm PhotoMetrics persisted color_profile & is_display_p3
+            rep_p3_obj = json.loads(j_p3.read_text(encoding="utf-8"))
+            self.assertTrue(rep_p3_obj["samples"][1]["is_display_p3"])
+            self.assertEqual(rep_p3_obj["samples"][1]["color_profile"], "Display P3")
+
+            # 1) P3 + Full EXIF -> sRGB + stripped EXIF MUST FAIL (exit 2) when --exif-audit is passed!
+            j_diff_bad = tdp / "diff_bad.json"
+            m_diff_bad = tdp / "diff_bad.md"
+            r_bad = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "eval_iq.py"),
+                    "--compare", str(j_p3), str(j_reg),
+                    "--exif-audit", "--fail-on-regression",
+                    "--json-out", str(j_diff_bad), "--md-out", str(m_diff_bad),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_bad.returncode, 2, r_bad.stdout + r_bad.stderr)
+            dj = json.loads(j_diff_bad.read_text(encoding="utf-8"))
+            self.assertFalse(dj["overall_pass"])
+            self.assertEqual(dj["summary"]["exif_failed"], 1)
+            fails = " ".join(dj["comparisons"][0]["failures"])
+            self.assertIn("EXIF_P3_LOST", fails)
+            self.assertIn("EXIF_FIELDS_LOST", fails)
+            self.assertIn("EXIF & Display P3 Metadata Regression Audit", m_diff_bad.read_text(encoding="utf-8"))
+
+            # 2) sRGB + stripped -> P3 + full EXIF MUST PASS (exit 0) with EXIF_P3_GAINED + --require-p3 --expect-lens 1x
+            j_diff_ok = tdp / "diff_ok.json"
+            r_ok = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "eval_iq.py"),
+                    "--compare", str(j_reg), str(j_p3),
+                    "--exif-audit", "--require-p3", "--expect-lens", "1x", "--fail-on-regression",
+                    "--json-out", str(j_diff_ok),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+            dj_ok = json.loads(j_diff_ok.read_text(encoding="utf-8"))
+            self.assertTrue(dj_ok["overall_pass"])
+            imps = " ".join(dj_ok["comparisons"][0]["improvements"])
+            self.assertIn("EXIF_P3_GAINED", imps)
+            self.assertIn("EXIF_FIELDS_GAINED", imps)
+
+    def test_64_eval_iq_compare_exif_inline_precomputed_lens_mismatch_and_serial_discovery(self) -> None:
+        import fleet_dashboard as fd
+
+        # 1) Pure inline JSON (no files on disk) + wave_verdict unwrapping + lens mismatch
+        w_base = {
+            "wave_name": "v58-w5",
+            "eval_1x": {
+                "reference": "Stock",
+                "samples": [
+                    {"label": "Stock", "parity_score_10": 10.0},
+                    {
+                        "label": "iOS", "path": "/nonexistent/w5.heic", "parity_score_10": 9.3, "mtf50_center": 0.44,
+                        "color_profile": "Display P3 (nclx)", "is_display_p3": True,
+                        "exif": {
+                            "Make": "Apple", "Model": "iPhone 17 Pro", "LensModel": "back camera",
+                            "FocalLength": 6.765, "FocalLengthIn35mmFilm": 24.0, "FNumber": 1.78,
+                            "ExposureTime": 0.016, "ISOSpeedRatings": 200, "DateTimeOriginal": "2026:12:07 06:00:00",
+                        },
+                    },
+                ],
+            },
+        }
+        w_cand = json.loads(json.dumps(w_base))
+        w_cand["wave_name"] = "v58-w6"
+        # Clean pass with --expect-lens 1x
+        d_ok = iq.compare_reports(w_base, w_cand, exif_audit=True, require_p3=True, expect_lens="1x")
+        self.assertTrue(d_ok["overall_pass"], d_ok)
+        # Wrong expected lens (2x on 24mm) MUST fail!
+        d_lens_bad = iq.compare_reports(w_base, w_cand, exif_audit=True, require_p3=True, expect_lens="2x")
+        self.assertFalse(d_lens_bad["overall_pass"])
+        self.assertTrue(any("LENS_FOCAL_MISMATCH" in f for f in d_lens_bad["comparisons"][0]["failures"]))
+
+        # 2) Explicit 2-arg precomputed EXIF audit JSONs via CLI
+        ex_b = {"mode": "exif_audit", "files": [{"filename": "w5.heic", "make": "Apple", "model": "iPhone 17 Pro", "lens_model": "back", "focal_length_mm": 6.77, "focal_length_35mm": 24.0, "f_number": 1.78, "exposure_time_s": 0.016, "iso": 200, "datetime": "2026:12:07 06:00:00", "color_profile": "Display P3", "is_display_p3": True, "exif_score_10": 10.0, "failures": []}]}
+        ex_c = {"mode": "exif_audit", "files": [{"filename": "w5.heic", "make": "Apple", "model": "iPhone 17 Pro", "lens_model": "back", "focal_length_mm": 6.77, "focal_length_35mm": 24.0, "f_number": 1.78, "exposure_time_s": 0.016, "iso": 200, "datetime": "2026:12:07 06:00:00", "color_profile": "sRGB", "is_display_p3": False, "exif_score_10": 8.33, "failures": ["MISSING_DISPLAY_P3_PROFILE"]}]}
+        with tempfile.TemporaryDirectory(prefix="test_cmp_preex_") as td:
+            tdp = pathlib.Path(td)
+            pwb, pwc, peb, pec = tdp / "wb.json", tdp / "wc.json", tdp / "eb.json", tdp / "ec.json"
+            pwb.write_text(json.dumps(w_base), encoding="utf-8")
+            pwc.write_text(json.dumps(w_cand), encoding="utf-8")
+            peb.write_text(json.dumps(ex_b), encoding="utf-8")
+            pec.write_text(json.dumps(ex_c), encoding="utf-8")
+            r_pre = subprocess.run(
+                [sys.executable, str(THIS_DIR / "eval_iq.py"), "--compare", str(pwb), str(pwc), "--exif-audit", str(peb), str(pec), "--fail-on-regression"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_pre.returncode, 2, r_pre.stdout + r_pre.stderr)
+            self.assertIn("EXIF_P3_LOST", r_pre.stdout)
+
+            # 3) Synthetic verifier with `{all,serial}` choice auto-discovered by fleet_dashboard
+            srepo = tdp / "srepo"
+            (srepo / "scripts").mkdir(parents=True)
+            (srepo / "scripts" / "verify_sertest_live.py").write_text(
+                "import argparse, json\n"
+                "ap = argparse.ArgumentParser()\n"
+                "ap.add_argument('--offline-fixture', choices=('all', 'serial'))\n"
+                "a = ap.parse_args()\n"
+                "sch = 'nx789j.sertest.serial.v1' if a.offline_fixture == 'serial' else 'nx789j.sertest.verify.v1'\n"
+                "print(json.dumps({'schema': sch, 'verdict': 'PASS', 'readonly': True, 'checks_passed': 7, 'checks_failed': 0}))\n",
+                encoding="utf-8",
+            )
+            jobs = fd.discover_offline_ci_jobs(srepo)
+            self.assertEqual({j["tag"] for j in jobs}, {"scripts/verify_sertest_live.py:all", "scripts/verify_sertest_live.py:serial"})
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestEvalIQ)
