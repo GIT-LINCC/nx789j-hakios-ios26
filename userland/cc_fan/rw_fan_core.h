@@ -22,9 +22,10 @@
 extern "C" {
 #endif
 
-#define RW_FAN_DUTY_LOW 45
-#define RW_FAN_DUTY_MID 75
-#define RW_FAN_DUTY_MAX 100
+#define RW_FAN_DUTY_LOW     45
+#define RW_FAN_DUTY_MID     75
+#define RW_FAN_DUTY_MAX     100
+#define RW_FAN_RPM_MAX_SANE 60000u
 
 typedef enum {
 	RW_FAN_MODE_OFF    = 0, /* auto=0, duty=0 */
@@ -40,17 +41,30 @@ typedef struct {
 	bool     valid;
 	bool     ready;
 	bool     broken;
+	bool     stalled;       /* Wave-7: active 0-RPM blockage protection latched (power cut) */
+	bool     degraded;      /* Wave-8: non-fatal high-duty low-RPM degradation warning */
 	bool     running;
 	bool     dark_pause;
-	int      duty;         /* active applied duty 0..100 */
-	int      target_duty;  /* requested manual duty 0..100 */
+	bool     ramping;       /* true while acoustic ramp is transitioning active -> want */
+	bool     fast_charging; /* true when PMIH010X CHGR_STATUS_1 is in fast/taper charge */
+	bool     low_batt_cap;  /* Wave-9: true when unplugged SOC <= 15% auto cap (<=65%) active */
+	int      duty;          /* active applied duty 0..100 */
+	int      want_duty;     /* target effective duty before acoustic ramp 0..100 */
+	int      target_duty;   /* requested manual duty 0..100 */
 	int      auto_mode;    /* 0=manual/off, 1=quiet, 2=perf */
 	int      auto_duty;    /* thermal-curve computed duty 0..100 */
 	uint32_t rpm;          /* Hall tachometer RPM */
 	int      batt_c;       /* legacy battery temp C (-1 if unavailable) */
 	int      batt_dc;      /* battery temp deci-C (<= -2000 if unavailable) */
 	int      soc_dc;       /* SoC TSENS temp deci-C (<= -2000 if unavailable) */
+	int      batt_soc;     /* Wave-9: battery SOC 0..100, or -1 if unknown */
+	uint32_t starts;            /* cumulative motor cold starts since boot */
+	uint32_t stops;             /* cumulative motor stops since boot */
 	uint32_t spmi_errors;
+	uint32_t stall_kicks;       /* Wave-7: lifetime bounded kick-retry count */
+	uint32_t stall_recov;       /* Wave-7: lifetime stall recovery count */
+	uint32_t spin_minutes;      /* Wave-8: cumulative spinning minutes (RAM-only) */
+	uint32_t thrash_suppressed; /* Wave-8: lifetime toggle-thrash holdoffs */
 } rw_fan_telemetry_t;
 
 static inline bool
@@ -103,6 +117,8 @@ rw_fan_parse_stats(const char *stats, rw_fan_telemetry_t *out)
 {
 	const char *p;
 	int matched = 0;
+	bool saw_want = false;
+	bool saw_ramp = false;
 
 	if (out == NULL) {
 		return false;
@@ -111,6 +127,7 @@ rw_fan_parse_stats(const char *stats, rw_fan_telemetry_t *out)
 	out->batt_c = -273;
 	out->batt_dc = -2730;
 	out->soc_dc = -2730;
+	out->batt_soc = -1;
 
 	if (stats == NULL || stats[0] == '\0') {
 		return false;
@@ -175,21 +192,94 @@ rw_fan_parse_stats(const char *stats, rw_fan_telemetry_t *out)
 			out->dark_pause = (uv != 0u);
 			matched++;
 		} else if (strcmp(key, "rpm") == 0 && rw_fan_parse_u32_token(val, &uv)) {
-			out->rpm = uv;
+			out->rpm = (uv > RW_FAN_RPM_MAX_SANE) ? RW_FAN_RPM_MAX_SANE : uv;
 			matched++;
+		} else if (strcmp(key, "want") == 0 && rw_fan_parse_i32_token(val, &iv)) {
+			out->want_duty = (iv < 0) ? 0 : (iv > 100 ? 100 : iv);
+			saw_want = true;
+		} else if (strcmp(key, "ramp") == 0 && rw_fan_parse_u32_token(val, &uv)) {
+			out->ramping = (uv != 0u);
+			saw_ramp = true;
+		} else if (strcmp(key, "chgr") == 0 && rw_fan_parse_i32_token(val, &iv)) {
+			out->fast_charging = (iv > 0);
 		} else if (strcmp(key, "batt_c") == 0 && rw_fan_parse_i32_token(val, &iv)) {
 			out->batt_c = iv;
 		} else if (strcmp(key, "batt_dc") == 0 && rw_fan_parse_i32_token(val, &iv)) {
 			out->batt_dc = iv;
 		} else if (strcmp(key, "soc_dc") == 0 && rw_fan_parse_i32_token(val, &iv)) {
 			out->soc_dc = iv;
+		} else if (strcmp(key, "starts") == 0 && rw_fan_parse_u32_token(val, &uv)) {
+			out->starts = uv;
+		} else if (strcmp(key, "stops") == 0 && rw_fan_parse_u32_token(val, &uv)) {
+			out->stops = uv;
 		} else if (strcmp(key, "err") == 0 && rw_fan_parse_u32_token(val, &uv)) {
 			out->spmi_errors = uv;
+		} else if (strcmp(key, "stall") == 0 && rw_fan_parse_u32_token(val, &uv)) {
+			out->stalled = (uv != 0u);
+		} else if (strcmp(key, "kicks") == 0 && rw_fan_parse_u32_token(val, &uv)) {
+			out->stall_kicks = uv;
+		} else if (strcmp(key, "recov") == 0 && rw_fan_parse_u32_token(val, &uv)) {
+			out->stall_recov = uv;
+		} else if (strcmp(key, "degraded") == 0 && rw_fan_parse_u32_token(val, &uv)) {
+			out->degraded = (uv != 0u);
+		} else if (strcmp(key, "spin_min") == 0 && rw_fan_parse_u32_token(val, &uv)) {
+			out->spin_minutes = uv;
+		} else if (strcmp(key, "thrash") == 0 && rw_fan_parse_u32_token(val, &uv)) {
+			out->thrash_suppressed = uv;
+		} else if (strcmp(key, "lowbatt") == 0 && rw_fan_parse_u32_token(val, &uv)) {
+			out->low_batt_cap = (uv != 0u);
+		} else if (strcmp(key, "batt_soc") == 0 && rw_fan_parse_i32_token(val, &iv)) {
+			out->batt_soc = (iv >= 0 && iv <= 100) ? iv : -1;
 		}
 	}
 
+	if (!saw_want) {
+		out->want_duty = out->duty;
+	}
+	if (!saw_ramp) {
+		out->ramping = (out->want_duty != out->duty) && !out->broken && !out->stalled;
+	}
 	out->valid = (matched >= 3);
 	return out->valid;
+}
+
+static inline const char *
+rw_fan_health_label(const rw_fan_telemetry_t *t)
+{
+	if (t == NULL || !t->valid || !t->ready) {
+		return "UNAVAILABLE";
+	}
+	if (t->broken) {
+		return "FAULT";
+	}
+	if (t->stalled) {
+		return "STALLED";
+	}
+	if (t->degraded) {
+		return "DEGRADED";
+	}
+	return "OK";
+}
+
+static inline const char *
+rw_fan_health_advice(const rw_fan_telemetry_t *t)
+{
+	if (t == NULL || !t->valid || !t->ready) {
+		return "driver_not_ready";
+	}
+	if (t->broken) {
+		return "spmi_hardware_fault_fail_closed";
+	}
+	if (t->stalled) {
+		return "rotor_blocked_cut_power_run_off_to_reset";
+	}
+	if (t->degraded) {
+		return "low_rpm_at_high_duty_inspect_intake_dust";
+	}
+	if (t->thrash_suppressed > 0u) {
+		return "healthy_toggle_thrash_guarded";
+	}
+	return "healthy";
 }
 
 static inline rw_fan_mode_t
@@ -420,6 +510,10 @@ rw_fan_format_compact_value(const rw_fan_telemetry_t *t, bool zh, char *buf, siz
 		(void)snprintf(buf, cap, "%s", zh ? "未就绪" : "Unavailable");
 		return;
 	}
+	if (t->stalled) {
+		(void)snprintf(buf, cap, "%s", zh ? "堵转保护" : "Stall Prot");
+		return;
+	}
 	mode = rw_fan_classify_mode(t);
 	switch (mode) {
 	case RW_FAN_MODE_OFF:
@@ -479,7 +573,7 @@ rw_fan_format_compact_value(const rw_fan_telemetry_t *t, bool zh, char *buf, siz
 static inline void
 rw_fan_format_expanded_subtitle(const rw_fan_telemetry_t *t, bool zh, char *buf, size_t cap)
 {
-	char head[96];
+	char head[128];
 	char temps[96];
 	char soc_str[24];
 	char batt_str[24];
@@ -504,12 +598,26 @@ rw_fan_format_expanded_subtitle(const rw_fan_telemetry_t *t, bool zh, char *buf,
 	}
 
 	mode = rw_fan_classify_mode(t);
-	if (t->running) {
+	if (t->stalled) {
+		(void)snprintf(head, sizeof(head), "%s",
+		    zh ? "堵转断电(点关闭重置)" : "Stall cut (Off to reset)");
+	} else if (t->running) {
 		const char *tag = rw_fan_is_manual_mode(mode)
 		    ? (zh ? "恒速" : "Const")
 		    : (zh ? "温控" : "Auto");
+		bool show_ramp = t->ramping && (t->want_duty != t->duty);
 		if (t->rpm > 0u) {
-			(void)snprintf(head, sizeof(head), "%u RPM · %d%% %s", t->rpm, t->duty, tag);
+			if (show_ramp) {
+				(void)snprintf(head, sizeof(head), "%u RPM · %d%%→%d%% %s",
+				    t->rpm, t->duty, t->want_duty, tag);
+			} else {
+				(void)snprintf(head, sizeof(head), "%u RPM · %d%% %s",
+				    t->rpm, t->duty, tag);
+			}
+		} else if (show_ramp) {
+			(void)snprintf(head, sizeof(head),
+			    zh ? "调速中 · %d%%→%d%% %s" : "Ramping · %d%%→%d%% %s",
+			    t->duty, t->want_duty, tag);
 		} else {
 			(void)snprintf(head, sizeof(head), zh ? "启动中 · %d%% %s" : "Spinning up · %d%% %s",
 			    t->duty, tag);
@@ -521,6 +629,19 @@ rw_fan_format_expanded_subtitle(const rw_fan_telemetry_t *t, bool zh, char *buf,
 		    t->target_duty);
 	} else {
 		(void)snprintf(head, sizeof(head), "%s", zh ? "已关闭" : "Off");
+	}
+	if (t->degraded && !t->stalled && !t->broken) {
+		size_t hlen = strlen(head);
+		if (hlen + 1u < sizeof(head)) {
+			(void)snprintf(head + hlen, sizeof(head) - hlen, "%s",
+			    zh ? " · 建议清灰" : " · Check duct");
+		}
+	} else if (t->low_batt_cap && t->running && !t->stalled && !t->broken) {
+		size_t hlen = strlen(head);
+		if (hlen + 1u < sizeof(head)) {
+			(void)snprintf(head + hlen, sizeof(head) - hlen, "%s",
+			    zh ? " · 低电限幅" : " · Low-batt cap");
+		}
 	}
 
 	batt_dc = t->batt_dc;
@@ -549,6 +670,163 @@ rw_fan_format_expanded_subtitle(const rw_fan_telemetry_t *t, bool zh, char *buf,
 	} else {
 		(void)snprintf(buf, cap, "%s", head);
 	}
+}
+
+/* Format structured single-command health diagnostic report for `rw-fanctl diag`. */
+static inline void
+rw_fan_format_diag_report(const rw_fan_telemetry_t *t, char *buf, size_t cap)
+{
+	char soc_str[24];
+	char batt_str[24];
+	int batt_dc;
+	const char *status;
+	const char *advice;
+	const char *mode_name;
+
+	if (buf == NULL || cap == 0) {
+		return;
+	}
+	status = rw_fan_health_label(t);
+	advice = rw_fan_health_advice(t);
+	if (t == NULL || !t->valid) {
+		(void)snprintf(buf, cap,
+		    "NX789J Cooling Fan Diagnostics\n"
+		    "status=%s advice=%s\n",
+		    status, advice);
+		return;
+	}
+	mode_name = rw_fan_mode_cli_name(rw_fan_classify_mode(t));
+	if (mode_name == NULL) {
+		mode_name = "manual";
+	}
+	batt_dc = t->batt_dc;
+	if (!rw_fan_temp_dc_valid(batt_dc) && t->batt_c > -20 && t->batt_c <= 120) {
+		batt_dc = t->batt_c * 10;
+	}
+	if (rw_fan_temp_dc_valid(t->soc_dc)) {
+		rw_fan_format_temp_dc(t->soc_dc, soc_str, sizeof(soc_str));
+	} else {
+		(void)snprintf(soc_str, sizeof(soc_str), "n/a");
+	}
+	if (rw_fan_temp_dc_valid(batt_dc)) {
+		rw_fan_format_temp_dc(batt_dc, batt_str, sizeof(batt_str));
+	} else {
+		(void)snprintf(batt_str, sizeof(batt_str), "n/a");
+	}
+	(void)snprintf(buf, cap,
+	    "NX789J Cooling Fan Diagnostics\n"
+	    "status=%s mode=%s ready=%u broken=%u stalled=%u degraded=%u low_batt_cap=%u\n"
+	    "pwm: active=%d%% want=%d%% target=%d%% auto=%d auto_duty=%d%% ramp=%u chgr_fast=%u\n"
+	    "tach: rpm=%u running=%u dark_pause=%u\n"
+	    "thermal: soc=%s batt=%s batt_soc=%d\n"
+	    "wear: starts=%u stops=%u spin_min=%u kicks=%u recov=%u thrash=%u spmi_err=%u\n"
+	    "advice=%s\n",
+	    status, mode_name,
+	    t->ready ? 1u : 0u, t->broken ? 1u : 0u,
+	    t->stalled ? 1u : 0u, t->degraded ? 1u : 0u,
+	    t->low_batt_cap ? 1u : 0u,
+	    t->duty, t->want_duty, t->target_duty, t->auto_mode, t->auto_duty,
+	    t->ramping ? 1u : 0u, t->fast_charging ? 1u : 0u,
+	    t->rpm, t->running ? 1u : 0u, t->dark_pause ? 1u : 0u,
+	    soc_str, batt_str, t->batt_soc,
+	    t->starts, t->stops, t->spin_minutes,
+	    t->stall_kicks, t->stall_recov, t->thrash_suppressed, t->spmi_errors,
+	    advice);
+}
+
+/* Format strict RFC 8259 JSON diagnostic payload for `rw-fanctl json` automated scripts. */
+static inline void
+rw_fan_format_json_report(const rw_fan_telemetry_t *t, char *buf, size_t cap)
+{
+	char soc_tok[16];
+	char batt_tok[16];
+	char bsoc_tok[16];
+	int batt_dc;
+	const char *status;
+	const char *advice;
+	const char *mode_name;
+
+	if (buf == NULL || cap == 0) {
+		return;
+	}
+	status = rw_fan_health_label(t);
+	advice = rw_fan_health_advice(t);
+	if (t == NULL || !t->valid) {
+		(void)snprintf(buf, cap,
+		    "{\"schema\":\"nx789j.fan.v1\",\"valid\":false,\"status\":\"%s\",\"advice\":\"%s\"}\n",
+		    status, advice);
+		return;
+	}
+	mode_name = rw_fan_mode_cli_name(rw_fan_classify_mode(t));
+	if (mode_name == NULL) {
+		mode_name = "manual";
+	}
+	batt_dc = t->batt_dc;
+	if (!rw_fan_temp_dc_valid(batt_dc) && t->batt_c > -20 && t->batt_c <= 120) {
+		batt_dc = t->batt_c * 10;
+	}
+	if (rw_fan_temp_dc_valid(t->soc_dc)) {
+		(void)snprintf(soc_tok, sizeof(soc_tok), "%d", t->soc_dc);
+	} else {
+		(void)snprintf(soc_tok, sizeof(soc_tok), "null");
+	}
+	if (rw_fan_temp_dc_valid(batt_dc)) {
+		(void)snprintf(batt_tok, sizeof(batt_tok), "%d", batt_dc);
+	} else {
+		(void)snprintf(batt_tok, sizeof(batt_tok), "null");
+	}
+	if (t->batt_soc >= 0 && t->batt_soc <= 100) {
+		(void)snprintf(bsoc_tok, sizeof(bsoc_tok), "%d", t->batt_soc);
+	} else {
+		(void)snprintf(bsoc_tok, sizeof(bsoc_tok), "null");
+	}
+	(void)snprintf(buf, cap,
+	    "{"
+	    "\"schema\":\"nx789j.fan.v1\","
+	    "\"valid\":true,"
+	    "\"status\":\"%s\","
+	    "\"advice\":\"%s\","
+	    "\"mode\":\"%s\","
+	    "\"ready\":%s,"
+	    "\"broken\":%s,"
+	    "\"stalled\":%s,"
+	    "\"degraded\":%s,"
+	    "\"running\":%s,"
+	    "\"dark_pause\":%s,"
+	    "\"ramping\":%s,"
+	    "\"fast_charging\":%s,"
+	    "\"low_batt_cap\":%s,"
+	    "\"duty\":%d,"
+	    "\"want_duty\":%d,"
+	    "\"target_duty\":%d,"
+	    "\"auto_mode\":%d,"
+	    "\"auto_duty\":%d,"
+	    "\"rpm\":%u,"
+	    "\"soc_dc\":%s,"
+	    "\"batt_dc\":%s,"
+	    "\"batt_soc\":%s,"
+	    "\"starts\":%u,"
+	    "\"stops\":%u,"
+	    "\"spin_min\":%u,"
+	    "\"stall_kicks\":%u,"
+	    "\"stall_recov\":%u,"
+	    "\"thrash_suppressed\":%u,"
+	    "\"spmi_errors\":%u"
+	    "}\n",
+	    status, advice, mode_name,
+	    t->ready ? "true" : "false",
+	    t->broken ? "true" : "false",
+	    t->stalled ? "true" : "false",
+	    t->degraded ? "true" : "false",
+	    t->running ? "true" : "false",
+	    t->dark_pause ? "true" : "false",
+	    t->ramping ? "true" : "false",
+	    t->fast_charging ? "true" : "false",
+	    t->low_batt_cap ? "true" : "false",
+	    t->duty, t->want_duty, t->target_duty, t->auto_mode, t->auto_duty,
+	    t->rpm, soc_tok, batt_tok, bsoc_tok,
+	    t->starts, t->stops, t->spin_minutes,
+	    t->stall_kicks, t->stall_recov, t->thrash_suppressed, t->spmi_errors);
 }
 
 #ifdef __cplusplus

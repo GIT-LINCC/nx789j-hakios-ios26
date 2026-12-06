@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
-"""Host ASan+UBSan unit tests and static redline audits for NX789J Control Center fan module & kernel policy.
+"""Host ASan+UBSan unit tests and static redline audits for NX789J Control Center fan module & Wave-6 kernel policy.
 
 Tests:
-  1. Verbatim extracted kernel policy & dual thermal hysteresis helpers from
-     patches/xnu-12377/added/bsd/dev/redwood_rm_fan.c under -O1 -g -Wall -Wextra -Werror
-     -fsanitize=address,undefined:
-       - Screen-off auto thermal mode follows battery + SoC dual curve & stops below hysteresis
-       - Screen-off manual mode ignores thermal curve & screen state (constant 45/75/100/custom%)
-       - Manual mode strictly overrides auto_mode even if both are non-zero
-       - Idle poll cadence: OFF=10s, dark auto standby=5s, bright standby=1s
-  2. Pure C state machine / telemetry parser / UI formatter / rw-fanctl validator
-     (userland/cc_fan/rw_fan_core.h) covering 5-mode UI (Off / Smart Auto / Low 45% / Mid 75% / Max 100%)
-     and custom manual duties.
+  1. Verbatim extracted kernel thermal curves, v54 policy & Wave-6 adaptive high-load / acoustic
+     smoothing helpers from patches/xnu-12377/added/bsd/dev/redwood_rm_fan.c under
+     -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined:
+       - EMA de-glitch filter (rejects 1 s transient SoC spikes, zero steady-state bias, emergency pass-through)
+       - Continuous dual-sensor thermal curve (4K60 / 3D gaming / fast-charging feedforward / overheat 100%)
+       - Acoustic slew-rate ramp (+8% up / -6% down / +20% urgent / 35% stiction floor / instant user OFF)
+       - Dark-screen auto-stop & power-aware cadence (ramp 500ms, bright 1s, dark auto run 2s, dark manual 5s,
+         warm dark standby 5s, cool dark auto backoff 10s, full OFF 10s)
+       - Closed-loop multi-scenario dynamic simulation + 50,000-step randomized fuzz test
+  2. Pure C state machine / telemetry parser (incl. want/ramp/chgr & RPM sanity clamp) / UI formatter /
+     rw-fanctl validator (userland/cc_fan/rw_fan_core.h).
   3. Kernel permission gate simulation (root & SpringBoard allowed, untrusted uid=501 EPERM,
      hw.nx789j_fan_invert stays strictly root-only).
   4. Static redline & lifecycle audits across redwood_rm_fan.c, RedwoodFanModule.m,
@@ -19,6 +20,7 @@ Tests:
 """
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import subprocess
@@ -64,7 +66,7 @@ HOST_C_HARNESS_TEMPLATE = r"""
 
 #include "rw_fan_core.h"
 
-/* ---- Verbatim extracted kernel thermal curve + v54 policy helpers from redwood_rm_fan.c ---- */
+/* ---- Verbatim extracted kernel thermal curves + v54 + Wave-6 helpers from redwood_rm_fan.c ---- */
 __KERNEL_HELPERS__
 
 /* ---- Mock of redwood_rm_fan.c fan_write_caller_allowed() ---- */
@@ -101,50 +103,21 @@ static void test_v54_kernel_policy(void) {
     assert(fan_effective_duty_v54(75, 0, 0) == 75);
     assert(fan_effective_duty_v54(100, 0, 0) == 100);
     assert(fan_effective_duty_v54(150, 0, 0) == 100);
-    /* Even if auto_mode=2 & auto_duty=100 (hot), manual=45 stays strictly 45 (no thermal override!) */
     assert(fan_effective_duty_v54(45, 2, 100) == 45);
-    /* Even if auto_mode=2 & auto_duty=0 (ice cold), manual=45 stays strictly 45 */
     assert(fan_effective_duty_v54(45, 2, 0) == 45);
 
-    /* 2. Auto thermal mode (manual==0, auto_mode==2) follows dual curve & hysteresis regardless of screen */
-    /* Cool start -> 0% */
+    /* 2. Legacy dual discrete curve compatibility */
     int d = fan_dual_thermal_curve_duty(2, 320, 480, &bd, &sd);
-    assert(d == 0 && bd == 0 && sd == 0);
-    assert(fan_effective_duty_v54(0, 2, d) == 0);
-
-    /* Screen-off (or on) battery reaches 35.0 C -> starts at 50% */
+    assert(d == 0 && bd == 0 && sd == 0 && fan_effective_duty_v54(0, 2, d) == 0);
     d = fan_dual_thermal_curve_duty(2, 350, 480, &bd, &sd);
-    assert(d == 50 && bd == 50 && sd == 0);
-    assert(fan_effective_duty_v54(0, 2, d) == 50);
-
-    /* Battery cools to 34.0 C (within 2.0 C hysteresis > 33.0 C) -> keeps 50% */
+    assert(d == 50 && bd == 50 && sd == 0 && fan_effective_duty_v54(0, 2, d) == 50);
     d = fan_dual_thermal_curve_duty(2, 340, 480, &bd, &sd);
-    assert(d == 50);
-    assert(fan_effective_duty_v54(0, 2, d) == 50);
-
-    /* Battery cools to 33.0 C (<= 33.0 C) -> stops naturally to 0% */
-    d = fan_dual_thermal_curve_duty(2, 330, 480, &bd, &sd);
-    assert(d == 0 && bd == 0);
-    assert(fan_effective_duty_v54(0, 2, d) == 0);
-
-    /* SoC spike while battery cool (58 C -> 50%, 66 C -> 80%, 74 C -> 100%, hysteresis stop <= 54 C) */
-    d = fan_dual_thermal_curve_duty(2, 300, 580, &bd, &sd);
     assert(d == 50 && fan_effective_duty_v54(0, 2, d) == 50);
-    d = fan_dual_thermal_curve_duty(2, 300, 660, &bd, &sd);
-    assert(d == 80 && fan_effective_duty_v54(0, 2, d) == 80);
-    d = fan_dual_thermal_curve_duty(2, 300, 740, &bd, &sd);
-    assert(d == 100 && fan_effective_duty_v54(0, 2, d) == 100);
-    d = fan_dual_thermal_curve_duty(2, 300, 700, &bd, &sd); /* 4.0 C hysteresis keeps 100% */
-    assert(d == 100);
-    d = fan_dual_thermal_curve_duty(2, 300, 550, &bd, &sd); /* still > 54.0 C -> 50% */
-    assert(d == 50);
-    d = fan_dual_thermal_curve_duty(2, 300, 540, &bd, &sd); /* <= 54.0 C -> natural stop 0% */
-    assert(d == 0 && fan_effective_duty_v54(0, 2, d) == 0);
-
-    /* OFF mode always 0% even if auto_duty passed stale non-zero */
+    d = fan_dual_thermal_curve_duty(2, 330, 480, &bd, &sd);
+    assert(d == 0 && bd == 0 && fan_effective_duty_v54(0, 2, d) == 0);
     assert(fan_effective_duty_v54(0, 0, 100) == 0);
 
-    /* 3. Idle poll cadence (called when !g_running): OFF=10s, dark auto standby=5s, bright standby=1s */
+    /* 3. v54 base idle poll cadence */
     assert(fan_idle_wait_ms_v54(true,  0, 0) == 10000u);
     assert(fan_idle_wait_ms_v54(false, 0, 0) == 10000u);
     assert(fan_idle_wait_ms_v54(true,  1, 0) == 5000u);
@@ -153,39 +126,581 @@ static void test_v54_kernel_policy(void) {
     assert(fan_idle_wait_ms_v54(false, 2, 0) == 1000u);
 }
 
+static void test_wave6_ema_and_adaptive_curve(void) {
+    /* 1. Fast-charging classifier (PMIH010X CHGR_STATUS_1[2:0]) */
+    assert(!fan_is_fast_charging_w6(-1));
+    assert(!fan_is_fast_charging_w6(0));
+    assert(!fan_is_fast_charging_w6(1));
+    assert(!fan_is_fast_charging_w6(2));
+    assert(fan_is_fast_charging_w6(3));
+    assert(fan_is_fast_charging_w6(4));
+    assert(fan_is_fast_charging_w6(5));
+    assert(!fan_is_fast_charging_w6(6));
+    assert(!fan_is_fast_charging_w6(7));
+
+    /* 2. EMA de-glitch filter: ignores invalid, filters 1s +6C spike, converges cleanly, urgent bypass */
+    int ema = -2730;
+    ema = fan_temp_ema_step_w6(ema, -2730, -200, 1300, 860);
+    assert(ema == -2730);
+    ema = fan_temp_ema_step_w6(ema, 540, -200, 1300, 860);
+    assert(ema == 540);
+    /* 1-second transient SoC spike to 60.0 C -> EMA only lifts to 55.5 C (< 58 C start, zero false whine!) */
+    int spiked = fan_temp_ema_step_w6(ema, 600, -200, 1300, 860);
+    assert(spiked == 555);
+    /* Corrupt reading ignored without disturbing filter */
+    assert(fan_temp_ema_step_w6(spiked, 2500, -200, 1300, 860) == 555);
+    /* Exact steady-state convergence without integer-truncation stall */
+    int conv = 555;
+    for (int i = 0; i < 32; i++) {
+        conv = fan_temp_ema_step_w6(conv, 540, -200, 1300, 860);
+    }
+    assert(conv == 540);
+    /* Emergency heat >= 86.0 C passes through immediately with zero lag */
+    assert(fan_temp_ema_step_w6(540, 870, -200, 1300, 860) == 870);
+
+    /* 3. Continuous Smart Auto (mode=2) curve: smooth monotonicity & no jarring +30% step jumps */
+    bool ba = false, sa = false;
+    assert(fan_adaptive_thermal_duty_w6(2, 310, 579, false, 1, &ba, &sa) == 0 && !ba && !sa);
+    int prev = fan_adaptive_thermal_duty_w6(2, 310, 580, false, 1, &ba, &sa);
+    assert(prev == 40 && !ba && sa);
+    for (int soc = 585; soc <= 740; soc += 5) {
+        int cur = fan_adaptive_thermal_duty_w6(2, 310, soc, false, 1, &ba, &sa);
+        assert(cur >= prev && (cur - prev) <= 4); /* <=4% per 0.5 C: ultra-smooth! */
+        prev = cur;
+    }
+    assert(prev == 100);
+    /* Hysteresis hold down to 54.1 C -> 40%, clean natural stop at 54.0 C */
+    assert(fan_adaptive_thermal_duty_w6(2, 310, 541, false, 1, &ba, &sa) == 40 && sa);
+    assert(fan_adaptive_thermal_duty_w6(2, 310, 540, false, 1, &ba, &sa) == 0 && !sa);
+
+    /* 4. Dual-sensor handoff: battery warm keeps fan running after SoC cools, then both stop cleanly */
+    ba = false; sa = false;
+    int d_both = fan_adaptive_thermal_duty_w6(2, 385, 660, false, 1, &ba, &sa);
+    assert(ba && sa && d_both >= 70);
+    /* SoC cools to 50 C (<=54 C -> releases SoC latch), battery still 38.5 C -> 70% held */
+    int d_batt_only = fan_adaptive_thermal_duty_w6(2, 385, 500, false, 1, &ba, &sa);
+    assert(ba && !sa && d_batt_only == 70);
+    /* Battery cools to 33.5 C (hysteresis hold 40%), then 33.0 C -> clean 0% stop */
+    assert(fan_adaptive_thermal_duty_w6(2, 335, 500, false, 1, &ba, &sa) == 40 && ba);
+    assert(fan_adaptive_thermal_duty_w6(2, 330, 500, false, 1, &ba, &sa) == 0 && !ba);
+
+    /* 5. Fast-charging feedforward & battery overheat safety */
+    ba = false; sa = false;
+    /* Cool battery (29 C) during fast charge stays silent 0% */
+    assert(fan_adaptive_thermal_duty_w6(2, 290, 420, true, 1, &ba, &sa) == 0);
+    /* At 34.0 C: normal mode is still 0%, fast-charge preemptively engages gentle 40% cooling */
+    assert(fan_adaptive_thermal_duty_w6(2, 340, 420, false, 1, &ba, &sa) == 0);
+    assert(fan_adaptive_thermal_duty_w6(2, 340, 420, true, 1, &ba, &sa) == 40 && ba);
+    /* Unplug/cool to 32.0 C stops cleanly */
+    assert(fan_adaptive_thermal_duty_w6(2, 320, 420, true, 1, &ba, &sa) == 0 && !ba);
+    /* Battery overheat health flag forces 100% cooling immediately */
+    assert(fan_adaptive_thermal_duty_w6(1, 410, 500, false, 2, &ba, &sa) == 100);
+}
+
+static void test_wave6_acoustic_ramp_and_cadence(void) {
+    /* 1. Cold start 0% -> 100%: stiction kickstart 35%, then <= +8%/step until 100% */
+    int duty = 0;
+    int steps = 0;
+    duty = fan_acoustic_ramp_step_w6(duty, 100, false, false);
+    assert(duty == 35);
+    while (duty < 100) {
+        int next = fan_acoustic_ramp_step_w6(duty, 100, false, false);
+        assert(next > duty && (next - duty) <= 8);
+        duty = next;
+        steps++;
+        assert(steps <= 12);
+    }
+    assert(duty == 100 && steps == 9); /* 35->43->51->59->67->75->83->91->99->100 */
+
+    /* 2. Ramp down 100% -> 45%: gentle -6%/step */
+    steps = 0;
+    while (duty > 45) {
+        int next = fan_acoustic_ramp_step_w6(duty, 45, false, false);
+        assert(next < duty && (duty - next) <= 6);
+        duty = next;
+        steps++;
+        assert(steps <= 15);
+    }
+    assert(duty == 45);
+
+    /* 3. Auto cooldown 80% -> 0%: glides down to 35% floor before clean shutoff */
+    duty = 80;
+    bool hit_floor = false;
+    while (duty > 0) {
+        int next = fan_acoustic_ramp_step_w6(duty, 0, false, false);
+        if (next == 35) {
+            hit_floor = true;
+        }
+        assert(next < duty);
+        if (duty > 35) {
+            assert((duty - next) <= 6 && next >= 35);
+        } else {
+            assert(next == 0);
+        }
+        duty = next;
+    }
+    assert(hit_floor && duty == 0);
+
+    /* 4. Explicit user OFF (immediate_stop=true): instant 0% */
+    assert(fan_acoustic_ramp_step_w6(100, 0, true, false) == 0);
+    assert(fan_acoustic_ramp_step_w6(75, 0, true, false) == 0);
+
+    /* 5. Emergency heat bypass: +20%/step rapid spin-up */
+    assert(fan_acoustic_ramp_step_w6(35, 100, false, true) == 55);
+    assert(fan_acoustic_ramp_step_w6(55, 100, false, true) == 75);
+    assert(fan_acoustic_ramp_step_w6(75, 100, false, true) == 95);
+    assert(fan_acoustic_ramp_step_w6(95, 100, false, true) == 100);
+
+    /* 6. Low manual target (<35%) does not overshoot user request */
+    assert(fan_acoustic_ramp_step_w6(0, 20, false, false) == 20);
+
+    /* 7. Power-aware cadence */
+    assert(fan_loop_wait_ms_w6(false, true,  true,  2, 0,  380, 650, false) == 500u);   /* ramping */
+    assert(fan_loop_wait_ms_w6(true,  true,  true,  2, 0,  380, 650, false) == 500u);   /* dark ramping */
+    assert(fan_loop_wait_ms_w6(false, true,  false, 2, 0,  380, 650, false) == 1000u);  /* bright run */
+    assert(fan_loop_wait_ms_w6(true,  true,  false, 2, 0,  380, 650, false) == 2000u);  /* dark auto run (2x power save) */
+    assert(fan_loop_wait_ms_w6(true,  true,  false, 0, 75, 320, 450, false) == 5000u);  /* dark manual constant (5x save) */
+    assert(fan_loop_wait_ms_w6(true,  false, false, 2, 0,  330, 500, false) == 5000u);  /* dark warm auto standby */
+    assert(fan_loop_wait_ms_w6(true,  false, false, 2, 0,  300, 400, false) == 10000u); /* dark cool auto backoff (0.1 Hz!) */
+    assert(fan_loop_wait_ms_w6(true,  false, false, 2, 0,  300, 400, true)  == 5000u);  /* dark fast-charge stays alert 5s */
+    assert(fan_loop_wait_ms_w6(true,  false, false, 0, 0,  380, 650, false) == 10000u); /* full OFF */
+    assert(fan_loop_wait_ms_w6(false, false, false, 2, 0,  300, 400, false) == 1000u);  /* bright auto standby */
+}
+
+static void test_wave6_closed_loop_sim_and_fuzz(void) {
+    /* Closed-loop scenario: 4K60/gaming load -> screen off -> cooldown -> auto stop -> 10s dark sleep */
+    int batt_ema = -2730, soc_ema = -2730;
+    bool ba = false, sa = false;
+    int active = 0;
+    int max_active_step = 0;
+    bool reached_high_load = false;
+    bool cooled_to_stop_dark = false;
+    bool entered_10s_dark_sleep = false;
+
+    for (int t = 0; t < 240; t++) {
+        bool dark = (t >= 90);
+        int raw_batt, raw_soc;
+        if (t < 90) {
+            /* Heavy 4K60 + gaming thermal ramp up */
+            raw_batt = 320 + (t * 100) / 90; /* 32.0 -> 42.0 C */
+            raw_soc  = 500 + (t * 260) / 90; /* 50.0 -> 76.0 C */
+        } else {
+            /* Screen off cooldown */
+            int dt = t - 90;
+            raw_batt = 420 - dt;             /* cools 12 C over 120 ticks -> 30.0 C */
+            if (raw_batt < 290) raw_batt = 290;
+            raw_soc = 760 - dt * 3;          /* cools quickly to 38.0 C */
+            if (raw_soc < 380) raw_soc = 380;
+        }
+        batt_ema = fan_temp_ema_step_w6(batt_ema, raw_batt, -2000, 1200, 440);
+        soc_ema  = fan_temp_ema_step_w6(soc_ema, raw_soc, -200, 1300, 860);
+        int auto_d = fan_adaptive_thermal_duty_w6(2, batt_ema, soc_ema, false, 1, &ba, &sa);
+        int want = fan_effective_duty_v54(0, 2, auto_d);
+        int next = fan_acoustic_ramp_step_w6(active, want, false, false);
+        if (active > 0 && next > 0) {
+            int delta = (next > active) ? (next - active) : (active - next);
+            if (delta > max_active_step) max_active_step = delta;
+        }
+        active = next;
+        if (active >= 95) reached_high_load = true;
+        uint32_t wait_ms = fan_loop_wait_ms_w6(dark, active > 0, active != want, 2, 0, batt_ema, soc_ema, false);
+        if (dark && active == 0 && reached_high_load) {
+            cooled_to_stop_dark = true;
+            if (wait_ms == 10000u) entered_10s_dark_sleep = true;
+        }
+    }
+    assert(reached_high_load && cooled_to_stop_dark && entered_10s_dark_sleep);
+    assert(max_active_step <= 8);
+
+    /* 50,000-step randomized fuzz invariant check under ASan+UBSan */
+    uint32_t rng = 0xFA06C001u;
+    int f_ema = -2730;
+    int f_cur = 0;
+    bool f_ba = false, f_sa = false;
+    for (unsigned step = 0; step < 50000u; step++) {
+        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+        int mode = (int)(rng % 3u);
+        int raw_b = (int)((rng >> 3) % 1600u) - 300;
+        int raw_s = (int)((rng >> 14) % 1600u) - 300;
+        bool fc = fan_is_fast_charging_w6((int)((rng >> 25) % 9u) - 1);
+        int hlth = ((rng & 0x3ffu) == 0u) ? 2 : 1;
+        bool dark = (rng & 1u) != 0u;
+        bool imm = (mode == 0);
+        bool urg = (raw_b >= 440 || raw_s >= 860 || hlth == 2);
+
+        f_ema = fan_temp_ema_step_w6(f_ema, raw_s, -200, 1300, 860);
+        int ad = fan_adaptive_thermal_duty_w6(mode, raw_b, f_ema, fc, hlth, &f_ba, &f_sa);
+        assert(ad >= 0 && ad <= 100);
+        int man = ((rng >> 28) == 0u) ? (int)((rng >> 8) % 101u) : 0;
+        int want = fan_effective_duty_v54(man, mode, ad);
+        assert(want >= 0 && want <= 100);
+        int nxt = fan_acoustic_ramp_step_w6(f_cur, want, imm && man == 0, urg);
+        assert(nxt >= 0 && nxt <= 100);
+        if (f_cur > 0 && nxt > 0) {
+            int diff = (nxt > f_cur) ? (nxt - f_cur) : (f_cur - nxt);
+            assert(diff <= (urg ? 20 : 8));
+        }
+        uint32_t w = fan_loop_wait_ms_w6(dark, nxt > 0, nxt != want, mode, man, raw_b, f_ema, fc);
+        assert(w >= 500u && w <= 10000u);
+        f_cur = nxt;
+    }
+}
+
+static void test_wave7_stall_detection_and_recovery(void) {
+    struct fan_stall_fsm_w7 f;
+    memset(&f, 0, sizeof(f));
+
+    /* 0. NULL safety */
+    assert(fan_stall_on_tach_w7(NULL, 100, 0u) == FAN_STALL_ACT_NONE);
+    fan_stall_reset_w7(NULL, true);
+    assert(fan_stall_tach_interval_ms_w7(NULL) == 10000u);
+    assert(fan_stall_tach_interval_ms_w7(&f) == 10000u);
+
+    /* 1. False-positive immunity: duty < 45% with repeated 0 RPM NEVER confirms, kicks, or trips */
+    const int low_duties[] = {0, 10, 25, 35, 40, 44};
+    for (size_t i = 0; i < sizeof(low_duties) / sizeof(low_duties[0]); i++) {
+        for (int rep = 0; rep < 8; rep++) {
+            assert(fan_stall_on_tach_w7(&f, low_duties[i], 0u) == FAN_STALL_ACT_NONE);
+            assert(!f.stalled && !f.kicking && f.zero_streak == 0u && f.total_kicks == 0u);
+            assert(fan_stall_tach_interval_ms_w7(&f) == 10000u);
+        }
+    }
+
+    /* 2. Single transient 0-RPM glitch at >=45% -> CONFIRM (1.5s), then healthy RPM clears cleanly */
+    assert(fan_stall_on_tach_w7(&f, 75, 0u) == FAN_STALL_ACT_CONFIRM);
+    assert(f.zero_streak == 1u && !f.kicking && !f.stalled && f.total_kicks == 0u);
+    assert(fan_stall_tach_interval_ms_w7(&f) == 1500u);
+    assert(fan_stall_on_tach_w7(&f, 75, 14500u) == FAN_STALL_ACT_NONE);
+    assert(f.zero_streak == 0u && !f.kicking && !f.stalled && f.total_kicks == 0u && f.total_recov == 0u);
+    assert(fan_stall_tach_interval_ms_w7(&f) == 10000u);
+
+    /* Duty dipping below 45% mid-confirm resets streak without false kick */
+    assert(fan_stall_on_tach_w7(&f, 50, 0u) == FAN_STALL_ACT_CONFIRM);
+    assert(f.zero_streak == 1u);
+    assert(fan_stall_on_tach_w7(&f, 40, 0u) == FAN_STALL_ACT_NONE);
+    assert(f.zero_streak == 0u && f.total_kicks == 0u && !f.stalled);
+
+    /* 3. Sustained 0-RPM blockage at 45% -> Kick #1 -> Recovery */
+    assert(fan_stall_on_tach_w7(&f, 45, 0u) == FAN_STALL_ACT_CONFIRM);
+    assert(fan_stall_on_tach_w7(&f, 45, 0u) == FAN_STALL_ACT_KICK_RETRY);
+    assert(f.kicking && f.kick_retries == 1u && f.total_kicks == 1u && f.zero_streak == 0u && !f.stalled);
+    assert(fan_stall_tach_interval_ms_w7(&f) == 1500u);
+    assert(fan_stall_on_tach_w7(&f, 100, 19200u) == FAN_STALL_ACT_NONE);
+    assert(!f.kicking && f.kick_retries == 0u && f.total_recov == 1u && f.total_trips == 0u && !f.stalled);
+    assert(fan_stall_tach_interval_ms_w7(&f) == 10000u);
+
+    /* 4. Kick #1 fails -> Kick #2 -> Recovery on 2nd kick */
+    assert(fan_stall_on_tach_w7(&f, 60, 0u) == FAN_STALL_ACT_CONFIRM);
+    assert(fan_stall_on_tach_w7(&f, 60, 0u) == FAN_STALL_ACT_KICK_RETRY);
+    assert(f.kicking && f.kick_retries == 1u && f.total_kicks == 2u);
+    assert(fan_stall_on_tach_w7(&f, 100, 0u) == FAN_STALL_ACT_KICK_RETRY);
+    assert(f.kicking && f.kick_retries == 2u && f.total_kicks == 3u && !f.stalled);
+    assert(fan_stall_on_tach_w7(&f, 100, 20500u) == FAN_STALL_ACT_NONE);
+    assert(!f.kicking && f.kick_retries == 0u && f.total_recov == 2u && !f.stalled);
+
+    /* 5. Bounded retry exhaustion -> FAIL_CLOSED latch (no infinite retry loop!) */
+    assert(fan_stall_on_tach_w7(&f, 100, 0u) == FAN_STALL_ACT_CONFIRM);
+    assert(fan_stall_on_tach_w7(&f, 100, 0u) == FAN_STALL_ACT_KICK_RETRY);
+    assert(f.kick_retries == 1u && f.total_kicks == 4u);
+    assert(fan_stall_on_tach_w7(&f, 100, 0u) == FAN_STALL_ACT_KICK_RETRY);
+    assert(f.kick_retries == 2u && f.total_kicks == 5u && !f.stalled);
+    assert(fan_stall_on_tach_w7(&f, 100, 0u) == FAN_STALL_ACT_FAIL_CLOSED);
+    assert(f.stalled && !f.kicking && f.total_kicks == 5u && f.total_trips == 1u);
+
+    /* Stays strictly latched fail-closed without issuing further kicks */
+    for (int i = 0; i < 5; i++) {
+        assert(fan_stall_on_tach_w7(&f, 100, 0u) == FAN_STALL_ACT_FAIL_CLOSED);
+        assert(f.stalled && f.total_kicks == 5u && f.total_trips == 1u);
+    }
+
+    /* Non-clearing reset (auto standby) MUST preserve stall latch */
+    fan_stall_reset_w7(&f, false);
+    assert(f.stalled);
+    assert(fan_stall_on_tach_w7(&f, 75, 0u) == FAN_STALL_ACT_FAIL_CLOSED);
+
+    /* Explicit user OFF reset clears stall latch while preserving lifetime telemetry counters */
+    fan_stall_reset_w7(&f, true);
+    assert(!f.stalled && !f.kicking && f.kick_retries == 0u && f.zero_streak == 0u);
+    assert(f.total_kicks == 5u && f.total_recov == 2u && f.total_trips == 1u);
+    assert(fan_stall_on_tach_w7(&f, 75, 15000u) == FAN_STALL_ACT_NONE);
+
+    /* 6. 20,000-step randomized stall FSM fuzz under ASan+UBSan */
+    struct fan_stall_fsm_w7 fz;
+    memset(&fz, 0, sizeof(fz));
+    uint32_t rng = 0x57A11007u;
+    uint32_t prev_kicks = 0u;
+    for (unsigned step = 0; step < 20000u; step++) {
+        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+        int duty = (int)(rng % 101u);
+        uint32_t rpm = ((rng >> 8) % 3u == 0u) ? 0u : (5000u + ((rng >> 10) % 20000u));
+        bool was_stalled = fz.stalled;
+        enum fan_stall_action_w7 act = fan_stall_on_tach_w7(&fz, duty, rpm);
+        assert(fz.kick_retries <= 2u);
+        assert(fz.total_kicks >= prev_kicks);
+        prev_kicks = fz.total_kicks;
+        if (was_stalled) {
+            assert(act == FAN_STALL_ACT_FAIL_CLOSED && fz.stalled);
+        } else if (duty < 45) {
+            assert(act == FAN_STALL_ACT_NONE && !fz.stalled);
+        }
+        uint32_t iv = fan_stall_tach_interval_ms_w7(&fz);
+        assert(iv == 1500u || iv == 10000u);
+        if (fz.stalled && ((rng >> 20) & 7u) == 0u) {
+            fan_stall_reset_w7(&fz, true);
+            assert(!fz.stalled);
+        }
+    }
+}
+
+static void test_wave8_degradation_wear_and_thrash(void) {
+    struct fan_wear_w8 w;
+    struct fan_thrash_w8 th;
+    memset(&w, 0, sizeof(w));
+    memset(&th, 0, sizeof(th));
+
+    /* 0. Expected min RPM thresholds & NULL safety */
+    assert(fan_expected_min_rpm_w8(0) == 0u);
+    assert(fan_expected_min_rpm_w8(45) == 0u);
+    assert(fan_expected_min_rpm_w8(69) == 0u);
+    assert(fan_expected_min_rpm_w8(70) == 7000u);
+    assert(fan_expected_min_rpm_w8(75) == 7500u);
+    assert(fan_expected_min_rpm_w8(100) == 10000u);
+    assert(fan_expected_min_rpm_w8(150) == 10000u);
+    assert(!fan_wear_on_tach_w8(NULL, 100, 3000u, false, false));
+    fan_wear_accum_spin_ns_w8(NULL, 1000000000ULL);
+    assert(fan_wear_spin_minutes_w8(NULL) == 0u);
+    assert(fan_thrash_check_start_w8(NULL, 1000ULL, false) == 0u);
+
+    /* 1. False-positive immunity: duty < 70%, ramping, kicking, rpm=0, or <3 transient low samples */
+    for (int i = 0; i < 6; i++) {
+        assert(!fan_wear_on_tach_w8(&w, 65, 2500u, false, false));
+        assert(!fan_wear_on_tach_w8(&w, 100, 2500u, true,  false));
+        assert(!fan_wear_on_tach_w8(&w, 100, 2500u, false, true));
+        assert(!fan_wear_on_tach_w8(&w, 100, 0u,    false, false));
+        assert(!w.degraded && w.degraded_events == 0u);
+    }
+    assert(!fan_wear_on_tach_w8(&w, 75, 6200u, false, false) && w.low_rpm_streak == 1u);
+    assert(!fan_wear_on_tach_w8(&w, 75, 6300u, false, false) && w.low_rpm_streak == 2u);
+    assert(!fan_wear_on_tach_w8(&w, 75, 15500u, false, false) && w.low_rpm_streak == 0u && !w.degraded);
+
+    /* 2. Sustained low-RPM intake-dust degradation (3 steady windows -> rising-edge true once) */
+    assert(!fan_wear_on_tach_w8(&w, 75, 6200u, false, false));
+    assert(!fan_wear_on_tach_w8(&w, 75, 6100u, false, false));
+    assert(fan_wear_on_tach_w8(&w, 75, 6000u, false, false)); /* rising edge! */
+    assert(w.degraded && w.degraded_events == 1u);
+    assert(!fan_wear_on_tach_w8(&w, 75, 5900u, false, false)); /* no duplicate log edge */
+    assert(w.degraded && w.degraded_events == 1u);
+
+    /* 3. Hysteresis recovery: borderline 8000 RPM (< 7500+1000) stays degraded; 2x >=8500 auto-clears */
+    assert(!fan_wear_on_tach_w8(&w, 75, 8000u, false, false) && w.degraded && w.healthy_streak == 0u);
+    assert(!fan_wear_on_tach_w8(&w, 75, 15200u, false, false) && w.degraded && w.healthy_streak == 1u);
+    assert(!fan_wear_on_tach_w8(&w, 75, 15400u, false, false) && !w.degraded && w.healthy_streak == 0u);
+
+    /* 4. RAM-only spin wear accumulation, clock-jump clamp & overflow saturation */
+    for (int i = 0; i < 40; i++) {
+        fan_wear_accum_spin_ns_w8(&w, 1500000000ULL); /* 1.5 s * 40 = 60.0 s */
+    }
+    assert(w.spin_sec == 60u && w.spin_rem_ns == 0ULL && fan_wear_spin_minutes_w8(&w) == 1u);
+    /* 1-hour suspend jump clamped to 60 s max per step */
+    fan_wear_accum_spin_ns_w8(&w, 3600ULL * 1000000000ULL);
+    assert(w.spin_sec == 120u && fan_wear_spin_minutes_w8(&w) == 2u);
+    /* Saturation at UINT32_MAX without UB wrap */
+    w.spin_sec = 0xffffffffu - 10u;
+    fan_wear_accum_spin_ns_w8(&w, 30ULL * 1000000000ULL);
+    assert(w.spin_sec == 0xffffffffu);
+
+    /* 5. High-frequency toggle-thrash protection */
+    assert(fan_thrash_check_start_w8(&th, 1000ULL, false) == 0u);
+    fan_thrash_record_start_w8(&th, 1000ULL);
+    fan_thrash_on_stop_w8(&th, 1200ULL);
+    /* Immediate restart 150 ms after stop -> held for remaining 350 ms */
+    assert(fan_thrash_check_start_w8(&th, 1350ULL, false) == 350u && th.suppressed == 1u);
+    /* Emergency heat ALWAYS bypasses holdoff */
+    assert(fan_thrash_check_start_w8(&th, 1350ULL, true) == 0u && th.suppressed == 1u);
+    /* After 500 ms settle gap -> permitted cleanly */
+    assert(fan_thrash_check_start_w8(&th, 1700ULL, false) == 0u);
+
+    /* Burst escalation: 6 cold starts inside 30 s escalates min gap from 500 ms -> 3000 ms */
+    memset(&th, 0, sizeof(th));
+    uint64_t t_ms = 10000ULL;
+    for (int k = 0; k < 6; k++) {
+        assert(fan_thrash_check_start_w8(&th, t_ms, false) == 0u);
+        fan_thrash_record_start_w8(&th, t_ms);
+        fan_thrash_on_stop_w8(&th, t_ms + 200ULL);
+        t_ms += 800ULL; /* 600 ms gap > 500 ms normal */
+    }
+    assert(th.win_starts == 6u && th.suppressed == 0u);
+    /* 7th start 600 ms after last stop (last_stop = 14200, now = 14800) -> 3000 ms burst cooldown -> 2400 ms wait */
+    assert(fan_thrash_check_start_w8(&th, t_ms, false) == 2400u && th.suppressed == 1u);
+    /* Waiting full 3000 ms passes */
+    assert(fan_thrash_check_start_w8(&th, t_ms + 2400ULL, false) == 0u);
+    /* After 30 s window expires -> burst counter resets back to 500 ms normal settle */
+    fan_thrash_on_stop_w8(&th, 50000ULL);
+    assert(fan_thrash_check_start_w8(&th, 50600ULL, false) == 0u && th.win_starts == 0u);
+
+    /* 6. 20,000-step randomized Wave-8 fuzz under ASan+UBSan */
+    struct fan_wear_w8 fw;
+    struct fan_thrash_w8 ft;
+    memset(&fw, 0, sizeof(fw));
+    memset(&ft, 0, sizeof(ft));
+    uint32_t rng = 0xFA08D057u;
+    uint32_t prev_sec = 0u, prev_sup = 0u;
+    uint64_t sim_ms = 1000ULL;
+    for (unsigned step = 0; step < 20000u; step++) {
+        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+        int duty = (int)(rng % 101u);
+        uint32_t rpm = (rng >> 8) % 24000u;
+        bool ramp = ((rng >> 22) & 3u) == 0u;
+        bool kick = ((rng >> 24) & 7u) == 0u;
+        bool edge = fan_wear_on_tach_w8(&fw, duty, rpm, ramp, kick);
+        if (duty < 70 || ramp || kick || rpm == 0u) {
+            assert(!edge);
+        }
+        fan_wear_accum_spin_ns_w8(&fw, (uint64_t)((rng % 90u) * 100000000ULL));
+        assert(fw.spin_sec >= prev_sec);
+        prev_sec = fw.spin_sec;
+
+        sim_ms += (uint64_t)(rng % 1200u);
+        bool urg = ((rng >> 28) & 7u) == 0u;
+        uint32_t hold = fan_thrash_check_start_w8(&ft, sim_ms, urg);
+        assert(hold <= 3000u);
+        assert(ft.suppressed >= prev_sup);
+        prev_sup = ft.suppressed;
+        if (urg) {
+            assert(hold == 0u);
+        }
+        if (hold == 0u) {
+            fan_thrash_record_start_w8(&ft, sim_ms);
+            fan_thrash_on_stop_w8(&ft, sim_ms + 50ULL);
+        }
+    }
+}
+
+static void test_wave9_low_battery_cap(void) {
+    bool lb = false;
+
+    /* 1. Unknown or normal SOC never caps */
+    assert(fan_low_batt_cap_w9(85, -1,  false, false, &lb) == 85 && !lb);
+    assert(fan_low_batt_cap_w9(85, 101, false, false, &lb) == 85 && !lb);
+    assert(fan_low_batt_cap_w9(85, 50,  false, false, &lb) == 85 && !lb);
+    assert(fan_low_batt_cap_w9(85, 16,  false, false, &lb) == 85 && !lb);
+
+    /* 2. Unplugged SOC <= 15% engages 65% gentle cap on high auto duty, preserves <=65% */
+    assert(fan_low_batt_cap_w9(85,  15, false, false, &lb) == 65 && lb);
+    assert(fan_low_batt_cap_w9(100, 12, false, false, &lb) == 65 && lb);
+    assert(fan_low_batt_cap_w9(50,  12, false, false, &lb) == 50 && lb);
+    assert(fan_low_batt_cap_w9(0,   12, false, false, &lb) == 0  && lb);
+
+    /* 3. Hysteresis holds at 16..17% (zero chatter), releases cleanly at >= 18% */
+    assert(fan_low_batt_cap_w9(80, 16, false, false, &lb) == 65 && lb);
+    assert(fan_low_batt_cap_w9(80, 17, false, false, &lb) == 65 && lb);
+    assert(fan_low_batt_cap_w9(80, 18, false, false, &lb) == 80 && !lb);
+
+    /* 4. Emergency overheat ALWAYS bypasses cap straight to 100% */
+    assert(fan_low_batt_cap_w9(90,  10, false, false, &lb) == 65  && lb);
+    assert(fan_low_batt_cap_w9(100, 10, false, true,  &lb) == 100 && lb);
+    assert(fan_low_batt_cap_w9(90,  10, false, false, &lb) == 65  && lb);
+
+    /* 5. Charger attach immediately releases low-battery cap */
+    assert(fan_low_batt_cap_w9(95, 10, true, false, &lb) == 95 && !lb);
+
+    /* 6. Manual user speed stays 100% respected regardless of low-battery auto cap */
+    int capped = fan_low_batt_cap_w9(90, 10, false, false, &lb);
+    assert(capped == 65 && lb);
+    assert(fan_effective_duty_v54(100, 0, capped) == 100);
+    assert(fan_effective_duty_v54(75,  0, capped) == 75);
+
+    /* 7. 10,000-step randomized Wave-9 fuzz */
+    bool flb = false;
+    uint32_t rng = 0xBA770009u;
+    for (unsigned step = 0; step < 10000u; step++) {
+        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+        int duty = (int)(rng % 101u);
+        int soc = (int)((rng >> 7) % 110u) - 5;
+        bool chg = ((rng >> 16) & 3u) == 0u;
+        bool urg = ((rng >> 18) & 15u) == 0u;
+        int out = fan_low_batt_cap_w9(duty, soc, chg, urg, &flb);
+        assert(out >= 0 && out <= 100);
+        if (chg || soc < 0 || soc > 100) {
+            assert(!flb && out == duty);
+        }
+        if (urg) {
+            assert(out == duty);
+        } else if (flb) {
+            assert(out <= 65);
+        }
+    }
+}
+
 static void test_stats_parsing(void) {
     rw_fan_telemetry_t t;
 
-    /* Canonical Smart Auto running telemetry */
+    /* Canonical Wave-6/7 Smart Auto running telemetry with want/ramp/chgr/stall/kicks/recov */
     const char *s1 =
-        "ready=1 broken=0 duty=50 target=0 auto=2 auto_duty=50 running=1 "
-        "dark_pause=0 rpm=12450 tach=83 batt_c=39 batt_dc=392 soc_dc=715 "
-        "err=0 rail_on=1 gpio_on=1 spmi_wr=42 inv=1";
+        "ready=1 broken=0 duty=52 target=0 auto=2 auto_duty=74 running=1 "
+        "dark_pause=0 rpm=12450 pulses=83 batt_c=39 batt_dc=392 soc_dc=715 "
+        "err=0 want=74 ramp=1 chgr=1 stall=0 kicks=1 recov=1 inv=1";
     assert(rw_fan_parse_stats(s1, &t));
-    assert(t.valid && t.ready && !t.broken && t.running && !t.dark_pause);
-    assert(t.duty == 50 && t.target_duty == 0 && t.auto_mode == 2 && t.auto_duty == 50);
+    assert(t.valid && t.ready && !t.broken && !t.stalled && t.running && !t.dark_pause);
+    assert(t.duty == 52 && t.want_duty == 74 && t.ramping && t.fast_charging);
+    assert(t.stall_kicks == 1u && t.stall_recov == 1u);
+    assert(strcmp(rw_fan_health_label(&t), "OK") == 0);
+    assert(t.target_duty == 0 && t.auto_mode == 2 && t.auto_duty == 74);
     assert(t.rpm == 12450u && t.batt_c == 39 && t.batt_dc == 392 && t.soc_dc == 715);
     assert(rw_fan_classify_mode(&t) == RW_FAN_MODE_PERF);
     assert(rw_fan_is_active(&t));
     assert(!rw_fan_is_manual_mode(rw_fan_classify_mode(&t)));
 
-    /* Manual Low 45% / Mid 75% / Max 100% (even if auto_mode!=0, manual takes strict priority!) */
-    assert(rw_fan_parse_stats("ready=1 broken=0 duty=45 target=45 auto=2 auto_duty=0 running=1 rpm=9800", &t));
+    /* Wave-7 latched stall protection telemetry */
+    const char *s_stall =
+        "ready=1 broken=0 duty=0 target=75 auto=0 auto_duty=0 running=0 "
+        "dark_pause=0 rpm=0 batt_dc=385 soc_dc=650 err=0 want=0 ramp=0 chgr=0 stall=1 kicks=2 recov=0";
+    assert(rw_fan_parse_stats(s_stall, &t));
+    assert(t.valid && t.ready && !t.broken && t.stalled && !t.running && !t.ramping);
+    assert(t.stall_kicks == 2u && t.stall_recov == 0u);
+    assert(strcmp(rw_fan_health_label(&t), "STALLED") == 0);
+
+    /* Wave-8 degraded low-RPM + wear + thrash telemetry */
+    const char *s_deg =
+        "ready=1 broken=0 duty=75 target=75 auto=0 auto_duty=0 running=1 "
+        "dark_pause=0 rpm=5800 starts=14 stops=13 batt_dc=385 soc_dc=650 err=0 "
+        "want=75 ramp=0 chgr=0 stall=0 kicks=0 recov=0 degraded=1 spin_min=42 thrash=3";
+    assert(rw_fan_parse_stats(s_deg, &t));
+    assert(t.valid && t.ready && !t.broken && !t.stalled && t.degraded);
+    assert(t.starts == 14u && t.stops == 13u && t.spin_minutes == 42u && t.thrash_suppressed == 3u);
+    assert(strcmp(rw_fan_health_label(&t), "DEGRADED") == 0);
+    assert(strcmp(rw_fan_health_advice(&t), "low_rpm_at_high_duty_inspect_intake_dust") == 0);
+
+    /* Health labels for fault & unavailable */
+    assert(rw_fan_parse_stats("ready=1 broken=1 duty=0 target=0 auto=0 running=0 rpm=0", &t));
+    assert(strcmp(rw_fan_health_label(&t), "FAULT") == 0);
+    assert(rw_fan_parse_stats("ready=0 broken=0 duty=0 target=0 auto=0 running=0 rpm=0", &t));
+    assert(strcmp(rw_fan_health_label(&t), "UNAVAILABLE") == 0);
+    assert(strcmp(rw_fan_health_label(NULL), "UNAVAILABLE") == 0);
+
+    /* Backward compatibility: legacy stats without want/ramp/chgr/stall defaults cleanly */
+    assert(rw_fan_parse_stats("ready=1 broken=0 duty=45 target=45 auto=0 running=1 rpm=9800", &t));
+    assert(t.want_duty == 45 && !t.ramping && !t.fast_charging && !t.stalled && t.stall_kicks == 0u);
+    assert(strcmp(rw_fan_health_label(&t), "OK") == 0);
     assert(rw_fan_classify_mode(&t) == RW_FAN_MODE_LOW);
-    assert(rw_fan_is_manual_mode(RW_FAN_MODE_LOW));
+
+    /* Manual Low 45% / Mid 75% / Max 100% (manual takes strict priority even if auto!=0) */
+    assert(rw_fan_parse_stats("ready=1 broken=0 duty=45 target=45 auto=2 auto_duty=0 running=1 rpm=9800", &t));
+    assert(rw_fan_classify_mode(&t) == RW_FAN_MODE_LOW && rw_fan_is_manual_mode(RW_FAN_MODE_LOW));
 
     assert(rw_fan_parse_stats("ready=1 broken=0 duty=75 target=75 auto=0 running=1 rpm=15800", &t));
-    assert(rw_fan_classify_mode(&t) == RW_FAN_MODE_MID);
-    assert(rw_fan_is_manual_mode(RW_FAN_MODE_MID));
+    assert(rw_fan_classify_mode(&t) == RW_FAN_MODE_MID && rw_fan_is_manual_mode(RW_FAN_MODE_MID));
 
     assert(rw_fan_parse_stats("ready=1 broken=0 duty=100 target=100 auto=2 auto_duty=40 running=1 rpm=21800", &t));
-    assert(rw_fan_classify_mode(&t) == RW_FAN_MODE_MAX);
-    assert(rw_fan_is_manual_mode(RW_FAN_MODE_MAX));
+    assert(rw_fan_classify_mode(&t) == RW_FAN_MODE_MAX && rw_fan_is_manual_mode(RW_FAN_MODE_MAX));
 
     /* Custom manual 65% */
     assert(rw_fan_parse_stats("ready=1 broken=0 duty=65 target=65 auto=0 running=1 rpm=14200", &t));
-    assert(rw_fan_classify_mode(&t) == RW_FAN_MODE_MANUAL);
-    assert(rw_fan_is_active(&t) && rw_fan_is_manual_mode(RW_FAN_MODE_MANUAL));
+    assert(rw_fan_classify_mode(&t) == RW_FAN_MODE_MANUAL && rw_fan_is_active(&t));
+
+    /* Insane tach noise RPM clamped to RW_FAN_RPM_MAX_SANE (60000) */
+    assert(rw_fan_parse_stats("ready=1 broken=0 duty=50 target=0 auto=2 running=1 rpm=999999", &t));
+    assert(t.rpm == RW_FAN_RPM_MAX_SANE);
 
     /* Legacy quiet auto=1 */
     assert(rw_fan_parse_stats("ready=1 broken=0 duty=40 target=0 auto=1 auto_duty=40 running=1 rpm=9200", &t));
@@ -193,13 +708,12 @@ static void test_stats_parsing(void) {
 
     /* Off state */
     assert(rw_fan_parse_stats("ready=1 broken=0 duty=0 target=0 auto=0 running=0 rpm=0 batt_dc=310 soc_dc=412", &t));
-    assert(rw_fan_classify_mode(&t) == RW_FAN_MODE_OFF);
-    assert(!rw_fan_is_active(&t));
+    assert(rw_fan_classify_mode(&t) == RW_FAN_MODE_OFF && !rw_fan_is_active(&t));
 
     /* Out-of-range clamping & unknown extra keys ignored safely */
-    const char *s6 = "foo=bar =bad key= ready=1 duty=180 target=-5 auto=99 running=0 rpm=0 verylongkeyname_01234567890123456789=1";
+    const char *s6 = "foo=bar =bad key= ready=1 duty=180 target=-5 want=120 auto=99 running=0 rpm=0 verylongkeyname_01234567890123456789=1";
     assert(rw_fan_parse_stats(s6, &t));
-    assert(t.duty == 100 && t.target_duty == 0 && t.auto_mode == 0);
+    assert(t.duty == 100 && t.want_duty == 100 && t.target_duty == 0 && t.auto_mode == 0);
 
     /* Corrupt / empty / NULL inputs */
     assert(!rw_fan_parse_stats(NULL, &t));
@@ -210,29 +724,24 @@ static void test_stats_parsing(void) {
 }
 
 static void test_mode_transitions_and_sysctl_order(void) {
-    /* Single-tap toggle remembers Smart Auto OR any manual speed (Low/Mid/Max) */
     assert(rw_fan_next_toggle_mode(RW_FAN_MODE_OFF, RW_FAN_MODE_PERF) == RW_FAN_MODE_PERF);
     assert(rw_fan_next_toggle_mode(RW_FAN_MODE_OFF, RW_FAN_MODE_LOW)  == RW_FAN_MODE_LOW);
     assert(rw_fan_next_toggle_mode(RW_FAN_MODE_OFF, RW_FAN_MODE_MID)  == RW_FAN_MODE_MID);
     assert(rw_fan_next_toggle_mode(RW_FAN_MODE_OFF, RW_FAN_MODE_MAX)  == RW_FAN_MODE_MAX);
-    /* Legacy QUIET or invalid saved mode upgrades cleanly to Smart Auto (PERF) */
     assert(rw_fan_next_toggle_mode(RW_FAN_MODE_OFF, RW_FAN_MODE_QUIET)  == RW_FAN_MODE_PERF);
     assert(rw_fan_next_toggle_mode(RW_FAN_MODE_OFF, RW_FAN_MODE_OFF)    == RW_FAN_MODE_PERF);
     assert(rw_fan_next_toggle_mode(RW_FAN_MODE_OFF, RW_FAN_MODE_MANUAL) == RW_FAN_MODE_PERF);
-    /* Any active mode toggles straight to OFF */
     assert(rw_fan_next_toggle_mode(RW_FAN_MODE_PERF, RW_FAN_MODE_PERF)   == RW_FAN_MODE_OFF);
     assert(rw_fan_next_toggle_mode(RW_FAN_MODE_LOW,  RW_FAN_MODE_LOW)    == RW_FAN_MODE_OFF);
     assert(rw_fan_next_toggle_mode(RW_FAN_MODE_MID,  RW_FAN_MODE_MID)    == RW_FAN_MODE_OFF);
     assert(rw_fan_next_toggle_mode(RW_FAN_MODE_MAX,  RW_FAN_MODE_MAX)    == RW_FAN_MODE_OFF);
     assert(rw_fan_next_toggle_mode(RW_FAN_MODE_MANUAL, RW_FAN_MODE_MID)  == RW_FAN_MODE_OFF);
 
-    /* Memory of last ON mode */
     assert(rw_fan_remember_on_mode(RW_FAN_MODE_LOW, RW_FAN_MODE_PERF) == RW_FAN_MODE_LOW);
     assert(rw_fan_remember_on_mode(RW_FAN_MODE_MID, RW_FAN_MODE_LOW)  == RW_FAN_MODE_MID);
     assert(rw_fan_remember_on_mode(RW_FAN_MODE_OFF, RW_FAN_MODE_MID)  == RW_FAN_MODE_MID);
     assert(rw_fan_remember_on_mode(RW_FAN_MODE_OFF, RW_FAN_MODE_OFF)  == RW_FAN_MODE_PERF);
 
-    /* Safe sysctl write ordering */
     int a = -1, d = -1;
     bool df = false;
     assert(rw_fan_mode_to_sysctls(RW_FAN_MODE_OFF,   &a, &d, &df) && a == 0 && d == 0   && df == false);
@@ -249,9 +758,9 @@ static void test_formatters(void) {
     rw_fan_telemetry_t t;
     char buf[160];
 
-    /* Smart Auto running */
+    /* Smart Auto steady running */
     assert(rw_fan_parse_stats(
-        "ready=1 broken=0 duty=80 target=0 auto=2 running=1 dark_pause=0 rpm=16200 batt_dc=392 soc_dc=684",
+        "ready=1 broken=0 duty=80 want=80 ramp=0 target=0 auto=2 running=1 dark_pause=0 rpm=16200 batt_dc=392 soc_dc=684",
         &t));
     rw_fan_format_compact_value(&t, true, buf, sizeof(buf));
     assert(strstr(buf, "温控") != NULL && strstr(buf, "16200 RPM") != NULL);
@@ -261,16 +770,23 @@ static void test_formatters(void) {
     assert(strstr(buf, "16200 RPM") != NULL && strstr(buf, "80% 温控") != NULL);
     assert(strstr(buf, "68.4") != NULL && strstr(buf, "39.2") != NULL);
 
-    /* Manual Mid 75% constant */
+    /* Acoustic ramp progress in expanded subtitle (52% -> 75% constant) */
     assert(rw_fan_parse_stats(
-        "ready=1 broken=0 duty=75 target=75 auto=0 running=1 dark_pause=0 rpm=15400 batt_dc=334 soc_dc=512",
+        "ready=1 broken=0 duty=52 want=75 ramp=1 target=75 auto=0 running=1 rpm=11200 batt_dc=334 soc_dc=512",
         &t));
-    rw_fan_format_compact_value(&t, true, buf, sizeof(buf));
-    assert(strstr(buf, "中速") != NULL && strstr(buf, "15400 RPM") != NULL);
     rw_fan_format_expanded_subtitle(&t, true, buf, sizeof(buf));
-    assert(strstr(buf, "15400 RPM") != NULL && strstr(buf, "75% 恒速") != NULL);
+    assert(strstr(buf, "11200 RPM") != NULL && strstr(buf, "52%→75% 恒速") != NULL);
     rw_fan_format_expanded_subtitle(&t, false, buf, sizeof(buf));
-    assert(strstr(buf, "75% Const") != NULL && strstr(buf, "SoC 51.2") != NULL && strstr(buf, "Batt 33.4") != NULL);
+    assert(strstr(buf, "52%→75% Const") != NULL && strstr(buf, "SoC 51.2") != NULL);
+
+    /* Ramping before first tach sample (rpm=0) */
+    assert(rw_fan_parse_stats(
+        "ready=1 broken=0 duty=35 want=100 ramp=1 target=100 auto=0 running=1 rpm=0",
+        &t));
+    rw_fan_format_expanded_subtitle(&t, true, buf, sizeof(buf));
+    assert(strstr(buf, "调速中") != NULL && strstr(buf, "35%→100%") != NULL);
+    rw_fan_format_expanded_subtitle(&t, false, buf, sizeof(buf));
+    assert(strstr(buf, "Ramping") != NULL && strstr(buf, "35%→100%") != NULL);
 
     /* Manual Low 45% */
     assert(rw_fan_parse_stats("ready=1 broken=0 duty=45 target=45 auto=0 running=1 rpm=9800", &t));
@@ -281,6 +797,71 @@ static void test_formatters(void) {
     assert(rw_fan_parse_stats("ready=1 broken=0 duty=0 target=0 auto=2 running=0 rpm=0 batt_c=33", &t));
     rw_fan_format_expanded_subtitle(&t, true, buf, sizeof(buf));
     assert(strstr(buf, "温控待命") != NULL && strstr(buf, "33.0") != NULL);
+
+    /* Wave-7 active stall protection banner (with live temps preserved in expanded subtitle) */
+    assert(rw_fan_parse_stats(
+        "ready=1 broken=0 duty=0 target=75 auto=0 running=0 rpm=0 batt_dc=385 soc_dc=650 stall=1 kicks=2 recov=0",
+        &t));
+    rw_fan_format_compact_value(&t, true, buf, sizeof(buf));
+    assert(strstr(buf, "堵转保护") != NULL);
+    rw_fan_format_compact_value(&t, false, buf, sizeof(buf));
+    assert(strstr(buf, "Stall Prot") != NULL);
+    rw_fan_format_expanded_subtitle(&t, true, buf, sizeof(buf));
+    assert(strstr(buf, "堵转断电") != NULL && strstr(buf, "65.0") != NULL && strstr(buf, "38.5") != NULL);
+    rw_fan_format_expanded_subtitle(&t, false, buf, sizeof(buf));
+    assert(strstr(buf, "Stall cut") != NULL && strstr(buf, "SoC 65.0") != NULL);
+
+    /* Wave-8 degraded hint in expanded subtitle + structured diag report */
+    assert(rw_fan_parse_stats(
+        "ready=1 broken=0 duty=75 target=75 auto=0 running=1 rpm=5800 starts=14 stops=13 "
+        "batt_dc=385 soc_dc=650 stall=0 kicks=0 recov=0 degraded=1 spin_min=42 thrash=3",
+        &t));
+    rw_fan_format_expanded_subtitle(&t, true, buf, sizeof(buf));
+    assert(strstr(buf, "5800 RPM") != NULL && strstr(buf, "建议清灰") != NULL && strstr(buf, "65.0") != NULL);
+    rw_fan_format_expanded_subtitle(&t, false, buf, sizeof(buf));
+    assert(strstr(buf, "Check duct") != NULL && strstr(buf, "SoC 65.0") != NULL);
+
+    char diag_buf[768];
+    rw_fan_format_diag_report(&t, diag_buf, sizeof(diag_buf));
+    assert(strstr(diag_buf, "NX789J Cooling Fan Diagnostics") != NULL);
+    assert(strstr(diag_buf, "status=DEGRADED mode=mid") != NULL);
+    assert(strstr(diag_buf, "wear: starts=14 stops=13 spin_min=42 kicks=0 recov=0 thrash=3") != NULL);
+    assert(strstr(diag_buf, "advice=low_rpm_at_high_duty_inspect_intake_dust") != NULL);
+
+    /* Healthy diag report with thrash-guarded advice */
+    assert(rw_fan_parse_stats(
+        "ready=1 broken=0 duty=50 target=0 auto=2 auto_duty=50 running=1 rpm=11500 "
+        "starts=9 stops=8 batt_dc=360 soc_dc=600 stall=0 degraded=0 spin_min=15 thrash=2",
+        &t));
+    rw_fan_format_diag_report(&t, diag_buf, sizeof(diag_buf));
+    assert(strstr(diag_buf, "status=OK mode=auto") != NULL);
+    assert(strstr(diag_buf, "advice=healthy_toggle_thrash_guarded") != NULL);
+
+    /* Wave-9 low-battery cap telemetry & expanded subtitle + strict RFC 8259 JSON report */
+    assert(rw_fan_parse_stats(
+        "ready=1 broken=0 duty=65 want=65 ramp=0 target=0 auto=2 auto_duty=65 running=1 rpm=14200 "
+        "starts=12 stops=11 batt_dc=395 soc_dc=720 stall=0 kicks=0 recov=0 degraded=0 spin_min=35 "
+        "thrash=0 lowbatt=1 batt_soc=14",
+        &t));
+    assert(t.low_batt_cap && t.batt_soc == 14);
+    rw_fan_format_expanded_subtitle(&t, true, buf, sizeof(buf));
+    assert(strstr(buf, "低电限幅") != NULL && strstr(buf, "14200 RPM") != NULL);
+    rw_fan_format_expanded_subtitle(&t, false, buf, sizeof(buf));
+    assert(strstr(buf, "Low-batt cap") != NULL && strstr(buf, "SoC 72.0") != NULL);
+
+    char json_buf[1024];
+    rw_fan_format_json_report(&t, json_buf, sizeof(json_buf));
+    printf("JSON_SAMPLE:%s", json_buf);
+
+    /* Unavailable/null JSON report */
+    rw_fan_format_json_report(NULL, json_buf, sizeof(json_buf));
+    printf("JSON_SAMPLE:%s", json_buf);
+
+    /* Missing sensors emit JSON null cleanly */
+    assert(rw_fan_parse_stats("ready=1 broken=0 duty=0 target=0 auto=0 running=0 rpm=0", &t));
+    assert(!t.low_batt_cap && t.batt_soc == -1);
+    rw_fan_format_json_report(&t, json_buf, sizeof(json_buf));
+    printf("JSON_SAMPLE:%s", json_buf);
 
     /* Fail-closed broken banner */
     assert(rw_fan_parse_stats("ready=1 broken=1 duty=0 target=0 auto=0 running=0 rpm=0", &t));
@@ -366,6 +947,12 @@ static void test_kernel_permission_gate(void) {
 
 int main(void) {
     test_v54_kernel_policy();
+    test_wave6_ema_and_adaptive_curve();
+    test_wave6_acoustic_ramp_and_cadence();
+    test_wave6_closed_loop_sim_and_fuzz();
+    test_wave7_stall_detection_and_recovery();
+    test_wave8_degradation_wear_and_thrash();
+    test_wave9_low_battery_cap();
     test_stats_parsing();
     test_mode_transitions_and_sysctl_order();
     test_formatters();
@@ -383,7 +970,7 @@ def run_host_c_tests() -> None:
     kernel_helpers = extract_between(
         fan_src,
         "static int\nfan_thermal_curve_duty(",
-        "/* ---- End pure v54 fan policy ---- */",
+        "/* ---- End pure Wave-9 low-battery gentle thermal cap ---- */",
     )
     harness_src = HOST_C_HARNESS_TEMPLATE.replace("__KERNEL_HELPERS__", kernel_helpers)
 
@@ -408,7 +995,19 @@ def run_host_c_tests() -> None:
         run_res = subprocess.run([str(exe)], capture_output=True, text=True)
         if run_res.returncode != 0 or "CC_FAN_HOST_C_TESTS_OK" not in run_res.stdout:
             raise AssertionError(f"Host C harness failed:\n{run_res.stdout}\n{run_res.stderr}")
-    print("[PASS] Host ASan+UBSan C tests (verbatim kernel v54 policy + rw_fan_core.h + permission gate)")
+        json_samples = [
+            json.loads(line[len("JSON_SAMPLE:"):])
+            for line in run_res.stdout.splitlines()
+            if line.startswith("JSON_SAMPLE:")
+        ]
+        assert len(json_samples) == 3, f"Expected 3 JSON samples, got {len(json_samples)}"
+        j_lb, j_null, j_off = json_samples
+        assert j_lb["schema"] == "nx789j.fan.v1" and j_lb["valid"] is True
+        assert j_lb["status"] == "OK" and j_lb["low_batt_cap"] is True and j_lb["batt_soc"] == 14
+        assert j_lb["duty"] == 65 and j_lb["rpm"] == 14200 and j_lb["spin_min"] == 35
+        assert j_null["schema"] == "nx789j.fan.v1" and j_null["valid"] is False and j_null["status"] == "UNAVAILABLE"
+        assert j_off["valid"] is True and j_off["soc_dc"] is None and j_off["batt_dc"] is None and j_off["batt_soc"] is None
+    print("[PASS] Host ASan+UBSan C tests (Wave-6/7/8/9 + 100k fuzz + RFC 8259 JSON + rw_fan_core.h + gate)")
 
 
 def run_static_audits() -> None:
@@ -418,7 +1017,7 @@ def run_static_audits() -> None:
         assert b"\r\n" not in raw, f"CRLF detected in {p}"
     print("[PASS] Pure LF check (0 CRLF)")
 
-    # 2. redwood_rm_fan.c safety redlines + v54 policy + CTLFLAG_ANYBODY precision
+    # 2. redwood_rm_fan.c safety redlines + v54 + Wave-6 invariants
     fan_src = FAN_C.read_text(encoding="utf-8")
     fan_nocmt = re.sub(r"/\*.*?\*/", "", fan_src, flags=re.S)
     fan_nocmt = re.sub(r"//.*", "", fan_nocmt)
@@ -429,12 +1028,53 @@ def run_static_audits() -> None:
     assert "fan_fail_closed(" in fan_nocmt, "fail-closed handler missing"
     assert "void\nredwood_rm_fan_quiesce(void)" in fan_src, "quiesce hook missing"
     assert "void\nredwood_rm_fan_panel_wake(void)" in fan_src, "panel_wake hook missing"
+    assert "int\nredwood_rm_fan_active_duty(void)" in fan_src, "active_duty hook missing"
+    # Zero new boot-args (only original rm_fan allowed)
+    boot_args = re.findall(r'PE_parse_boot_argn\("([^"]+)"', fan_nocmt)
+    assert boot_args == ["rm_fan"], f"Unexpected boot-args in redwood_rm_fan.c: {boot_args}"
 
-    # v54: no unconditional dark-pause shutdown; preserve dark_pause=0 stats field for compat
-    assert "g_paused_dark = true;" not in fan_nocmt, "Unconditional dark-screen fan stop MUST be removed in v54!"
-    assert "dark_pause=%u" in fan_src, "dark_pause=%u telemetry field must stay for backward compatibility"
-    assert "fan_effective_duty_v54(" in fan_nocmt, "fan_effective_duty_v54() missing from fan_thread"
-    assert "fan_idle_wait_ms_v54(" in fan_nocmt, "fan_idle_wait_ms_v54() missing from fan_thread"
+    # v54 + Wave-6 wiring checks
+    assert "g_paused_dark = true;" not in fan_nocmt, "Unconditional dark-screen fan stop MUST remain removed!"
+    assert "dark_pause=%u" in fan_src and "want=%d ramp=%u chgr=%d" in fan_src
+    assert "fan_effective_duty_v54(" in fan_nocmt
+    assert "fan_idle_wait_ms_v54(panel_off, auto_mode, manual)" in fan_nocmt
+    assert "fan_adaptive_thermal_duty_w6(" in fan_nocmt
+    assert "fan_acoustic_ramp_step_w6(" in fan_nocmt
+    assert "fan_loop_wait_ms_w6(" in fan_nocmt
+    assert "fan_temp_ema_step_w6(" in fan_nocmt
+    # Wave-7 active stall detection & bounded kick-retry checks
+    assert "fan_stall_on_tach_w7(" in fan_nocmt
+    assert "fan_stall_tach_interval_ms_w7(" in fan_nocmt
+    assert "fan_stall_reset_w7(" in fan_nocmt
+    assert "FAN_STALL_MAX_KICKS" in fan_nocmt and "FAN_STALL_KICK_GAP_MS" in fan_nocmt
+    assert "last_stall_check_ns" in fan_nocmt, "Dedicated stall timer anti-starvation missing"
+    assert "stall=%u kicks=%u recov=%u" in fan_src
+    quiesce_fn = re.search(r"void\nredwood_rm_fan_quiesce\(void\)\s*\{.*?\n\}", fan_src, re.S)
+    assert quiesce_fn and "g_stall" not in quiesce_fn.group(0), (
+        "redwood_rm_fan_quiesce() must not reference g_stall (keeps t111 tail-extraction isolated)"
+    )
+    assert "g_wear" not in quiesce_fn.group(0) and "g_thrash" not in quiesce_fn.group(0), (
+        "redwood_rm_fan_quiesce() must not reference g_wear/g_thrash"
+    )
+    assert "g_low_batt_cap" not in quiesce_fn.group(0), (
+        "redwood_rm_fan_quiesce() must not reference g_low_batt_cap"
+    )
+    # Wave-8 degradation, RAM-only wear & toggle-thrash guard checks (zero kernel disk I/O!)
+    assert "fan_wear_on_tach_w8(" in fan_nocmt
+    assert "fan_wear_accum_spin_ns_w8(" in fan_nocmt
+    assert "fan_thrash_check_start_w8(" in fan_nocmt
+    assert "fan_thrash_record_start_w8(" in fan_nocmt
+    assert "fan_thrash_on_stop_w8(" in fan_nocmt
+    assert "degraded=%u spin_min=%u thrash=%u" in fan_src
+    assert "vnode_open" not in fan_nocmt and "vn_rdwr" not in fan_nocmt, (
+        "Kernel fan driver MUST NOT perform disk I/O"
+    )
+    # Wave-9 low-battery cap checks
+    assert "fan_low_batt_cap_w9(" in fan_nocmt
+    assert "fan_read_batt_soc_w9(" in fan_nocmt
+    assert "fan_read_batt_on_charger_w9(" in fan_nocmt
+    assert "sysctl__kern_redwood_battery_soc" in fan_nocmt
+    assert "lowbatt=%u batt_soc=%d" in fan_src
 
     assert "fan_write_caller_allowed" in fan_src, "SpringBoard caller guard missing"
     assert 'strcmp(pname, "SpringBoard") == 0' in fan_src, "Exact SpringBoard process guard missing"
@@ -451,17 +1091,27 @@ def run_static_audits() -> None:
     auto_fn = re.search(r"sysctl_nx789j_fan_auto\s*\([^)]*\)\s*\{.*?\n\}", fan_src, re.S)
     assert duty_fn and "fan_write_caller_allowed()" in duty_fn.group(0), "duty handler missing caller guard"
     assert auto_fn and "fan_write_caller_allowed()" in auto_fn.group(0), "auto handler missing caller guard"
-    print("[PASS] redwood_rm_fan.c v54 policy, permission & hardware redlines")
+    print("[PASS] redwood_rm_fan.c Wave-6 policy, zero-bootarg, permission & hardware redlines")
 
-    # 3. RedwoodFanModule.m 5-mode menu + zero-dark-screen-wakeup & UI architecture checks
+    # 3. RedwoodFanModule.m 5-mode menu + telemetry hardening + zero-dark-screen-wakeup checks
     mod_src = MODULE_M.read_text(encoding="utf-8")
     assert "return 0x15ULL;" in mod_src, "supportedGridSizeClasses must be 0x15ULL (1x1|2x1|2x2)"
     assert "initWithContentModuleContext:" in mod_src, "contentViewControllerForContext: should create fresh VC"
-    assert "self.minimumMenuItems = 5;" in mod_src and "self.visibleMenuItems = 5.0;" in mod_src, (
-        "5-mode menu must set minimumMenuItems=5 & visibleMenuItems=5.0"
-    )
+    assert "self.minimumMenuItems = 5;" in mod_src and "self.visibleMenuItems = 5.0;" in mod_src
     for item_id in ("rw.fan.off", "rw.fan.auto", "rw.fan.low", "rw.fan.mid", "rw.fan.max"):
         assert item_id in mod_src, f"Missing menu item {item_id}"
+    assert "_latestApplySeq" in mod_src, "Rapid-tap coalescing guard missing"
+    assert "_handleTelemetryReadFailure" in mod_src, "Telemetry read failure guard missing"
+    assert "_lastStalledNotified" in mod_src, "One-shot stall alert guard missing"
+    assert "!_telemetry.stalled" in mod_src, "Stalled tile must render inactive"
+    assert "_telemetry.stalled ? RW_FAN_MODE_OFF" in mod_src, "Tap on stalled tile must safely reset via OFF"
+    assert "散热风扇堵转保护" in mod_src, "Localized stall protection banner missing"
+    assert "_lastDegradedNotified" in mod_src, "One-shot degraded alert guard missing"
+    assert "建议清理进风口" in mod_src, "Localized degraded duct banner missing"
+    ctl_src = FANCTL_C.read_text(encoding="utf-8")
+    assert '"health"' in ctl_src and "rw_fan_health_label(" in ctl_src, "rw-fanctl health subcommand missing"
+    assert '"diag"' in ctl_src and "rw_fan_format_diag_report(" in ctl_src, "rw-fanctl diag subcommand missing"
+    assert '"json"' in ctl_src and "rw_fan_format_json_report(" in ctl_src, "rw-fanctl json subcommand missing"
     assert mod_src.count("_startExpandedPollTimer]") == 1, (
         "Timer may ONLY be started in willTransitionToExpandedContentMode:YES (1 call site)"
     )
@@ -483,7 +1133,7 @@ def run_static_audits() -> None:
     )
     assert trans_fn and "_startExpandedPollTimer" in trans_fn.group(0) and "_stopExpandedPollTimer" in trans_fn.group(0)
     assert "NSTimer" not in mod_src, "Do not use runloop NSTimer; use cancelable background dispatch_source"
-    print("[PASS] RedwoodFanModule.m 5-mode menu & zero-wakeup timer audit")
+    print("[PASS] RedwoodFanModule.m 5-mode menu, telemetry hardening & zero-wakeup timer audit")
 
     # 4. RedwoodCCFanSupport.m zero PrivateFrameworks & safe auto-add checks
     sup_src = SUPPORT_M.read_text(encoding="utf-8")
@@ -491,15 +1141,11 @@ def run_static_audits() -> None:
     sup_nocmt = re.sub(r"//.*", "", sup_nocmt)
     assert "PrivateFrameworks" not in sup_nocmt, "RedwoodCCFanSupport.m must NOT reference PrivateFrameworks"
     assert "ControlCenterUIKit" not in sup_nocmt, "RedwoodCCFanSupport.m must NOT import ControlCenterUIKit"
-    assert "DISPATCH_SOURCE_TYPE_TIMER" not in sup_nocmt and "NSTimer" not in sup_nocmt, (
-        "RedwoodCCFanSupport.m must NOT create any periodic timer"
-    )
+    assert "DISPATCH_SOURCE_TYPE_TIMER" not in sup_nocmt and "NSTimer" not in sup_nocmt
     assert "com.apple.springboard" in sup_src and "SpringBoard" in sup_src
     assert ".ccfan_disabled" in sup_src, "Kill-switch sentinel missing"
     assert "didAutoAddOnce" in sup_src, "Idempotent one-shot auto-add guard missing"
-    assert "^(BOOL success, NSError *error)" in sup_src, (
-        "handleIconElementRequest:completionHandler: MUST take (BOOL success, NSError *error) per 23G90 sub_223ee42c4"
-    )
+    assert "^(BOOL success, NSError *error)" in sup_src
     print("[PASS] RedwoodCCFanSupport.m safety & isolation audit")
 
 

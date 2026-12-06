@@ -48,6 +48,9 @@ extern bool hakios_soc_is_sm8750(void);
 extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
 extern int redwood_battery_temperature(void) __attribute__((weak));
 extern int hakios_dada_cpu_soc_temp_dc(void) __attribute__((weak));
+extern struct sysctl_oid sysctl__kern_redwood_battery_soc __attribute__((weak));
+extern struct sysctl_oid sysctl__kern_redwood_battery_charger_present __attribute__((weak));
+extern struct sysctl_oid sysctl__kern_redwood_battery_charging __attribute__((weak));
 
 void redwood_rm_fan_init(void);
 void redwood_rm_fan_quiesce(void);
@@ -183,6 +186,17 @@ hw_dsb(void)
 #define FAN_TACH_WINDOW_MS      40u             /* 40 ms window (~250 RPM step, 2.5x shorter than 100 ms) */
 #define FAN_TACH_SAMPLE_US      100u            /* 4.35x Nyquist oversampling at 23,000 RPM (1,150 Hz) */
 #define FAN_TACH_PERIOD_TICKS   10u             /* sample tach every 10 s while running (~0.4% vs 10% CPU) */
+#define FAN_MIN_RUN_DUTY        35              /* minimum stable duty % to overcome centrifugal stiction */
+#define FAN_RAMP_UP_STEP        8               /* acoustic ramp up step % per 500 ms (~3.75 s 40%->100%) */
+#define FAN_RAMP_DOWN_STEP      6               /* gentler acoustic ramp down step % per 500 ms */
+#define FAN_RAMP_URGENT_STEP    20              /* fast safety ramp step % under emergency heat */
+#define FAN_RAMP_TICK_MS        500u            /* sub-second ramp tick only while active != want */
+#define FAN_CHGR_FAST_MIN       3               /* PMIH010X CHGR_STATUS_1: 3=FAST, 4=FULLON, 5=TAPER */
+#define FAN_CHGR_FAST_MAX       5
+#define FAN_BATT_HEALTH_OVERHEAT 2              /* POWER_SUPPLY_HEALTH_OVERHEAT */
+#define FAN_STALL_MIN_DUTY      45              /* only evaluate 0-RPM stall at duty >= 45% */
+#define FAN_STALL_KICK_GAP_MS   150u            /* brief power-off torque release before 100% kick */
+#define FAN_STALL_MAX_KICKS     2u              /* bounded kick-retry attempts before fail-closed */
 
 /* ---- Pure LPG frequency & duty calculation (verbatim mainline leds-qcom-lpg.c) ------------------ */
 
@@ -494,6 +508,537 @@ fan_idle_wait_ms_v54(bool panel_off, int auto_mode, int manual_duty)
 }
 /* ---- End pure v54 fan policy ---- */
 
+/* ---- Pure Wave-6 adaptive high-load curve, EMA de-glitch & acoustic ramp (FP_ARITH=0) ---- */
+static inline bool __attribute__((unused))
+fan_is_fast_charging_w6(int chgr_state)
+{
+	/* PMIH010X CHGR_STATUS_1[2:0]: 3=FAST_CHARGE(CC), 4=FULLON, 5=TAPER(CV). */
+	return chgr_state >= 3 && chgr_state <= 5;
+}
+
+/*
+ * Pure integer 1/4-order low-pass EMA filter for thermal sensors (deci-Celsius).
+ *   - Rejects invalid/out-of-range readings without corrupting filter state.
+ *   - Immediately passes through emergency heat spikes (>= emergency_dc) with zero lag.
+ *   - Rounds away from zero by at least +/-1 so EMA converges cleanly with zero steady-state bias.
+ */
+static inline int __attribute__((unused))
+fan_temp_ema_step_w6(int prev_ema_dc, int raw_dc, int valid_lo, int valid_hi, int emergency_dc)
+{
+	int diff, step;
+
+	if (raw_dc <= valid_lo || raw_dc > valid_hi) {
+		return prev_ema_dc;
+	}
+	if (prev_ema_dc <= valid_lo || prev_ema_dc > valid_hi) {
+		return raw_dc;
+	}
+	if (raw_dc >= emergency_dc && raw_dc > prev_ema_dc) {
+		return raw_dc;
+	}
+	diff = raw_dc - prev_ema_dc;
+	if (diff > 0) {
+		step = (diff + 3) / 4;
+	} else if (diff < 0) {
+		step = -(((-diff) + 3) / 4);
+	} else {
+		step = 0;
+	}
+	return prev_ema_dc + step;
+}
+
+/*
+ * Continuous piecewise-linear single-axis thermal duty curve with start/stop hysteresis:
+ *   - Cold -> stays 0% until temp_dc >= t_start.
+ *   - Active -> holds >= d_min until temp_dc <= t_stop, then stops cleanly to 0%.
+ *   - Above t_start -> scales linearly from d_min to 100% at t_max (eliminating +30% step jumps).
+ */
+static inline int __attribute__((unused))
+fan_adaptive_axis_duty_w6(int temp_dc, int valid_lo, int valid_hi,
+    int t_start, int t_stop, int t_max, int d_min, bool *active_io)
+{
+	bool was_active = (active_io != NULL) ? *active_io : false;
+	int duty;
+
+	if (temp_dc <= valid_lo || temp_dc > valid_hi || t_max <= t_start) {
+		if (active_io != NULL) {
+			*active_io = false;
+		}
+		return 0;
+	}
+	if (!was_active) {
+		if (temp_dc < t_start) {
+			return 0;
+		}
+		if (active_io != NULL) {
+			*active_io = true;
+		}
+	} else {
+		if (temp_dc <= t_stop) {
+			if (active_io != NULL) {
+				*active_io = false;
+			}
+			return 0;
+		}
+	}
+	if (temp_dc <= t_start) {
+		return d_min;
+	}
+	if (temp_dc >= t_max) {
+		return 100;
+	}
+	duty = d_min + ((temp_dc - t_start) * (100 - d_min)) / (t_max - t_start);
+	if (duty < d_min) {
+		duty = d_min;
+	} else if (duty > 100) {
+		duty = 100;
+	}
+	return duty;
+}
+
+/*
+ * Adaptive dual-sensor (battery + SoC TSENS) high-load thermal curve (Wave 6):
+ *   - mode 1 (Quiet):  batt 38.0..45.0 C (stop <=36.0 C), SoC 68.0..84.0 C (stop <=64.0 C), min 35%
+ *   - mode 2 (Smart):  batt 35.0..42.0 C (stop <=33.0 C), SoC 58.0..74.0 C (stop <=54.0 C), min 40%
+ *   - Fast-charge feedforward (chgr_state 3..5 & batt >= 33.0 C): shifts battery curve -1.0 C
+ *     earlier to preempt 80W/100W charging heat without waking a cool idle device.
+ *   - Overheat safety (batt_health == 2): forces 100% cooling immediately.
+ */
+static inline int __attribute__((unused))
+fan_adaptive_thermal_duty_w6(int mode, int batt_dc, int soc_dc,
+    bool fast_charging, int batt_health,
+    bool *batt_active_io, bool *soc_active_io)
+{
+	int bt_start, bt_stop, bt_max;
+	int st_start, st_stop, st_max;
+	int d_min, bd, sd;
+
+	if (mode != 1 && mode != 2) {
+		if (batt_active_io != NULL) {
+			*batt_active_io = false;
+		}
+		if (soc_active_io != NULL) {
+			*soc_active_io = false;
+		}
+		return 0;
+	}
+	if (batt_health == 2 && batt_dc > -2000 && batt_dc <= 1200) {
+		if (batt_active_io != NULL) {
+			*batt_active_io = true;
+		}
+		return 100;
+	}
+	if (mode == 1) {
+		bt_start = 380; bt_stop = 360; bt_max = 450;
+		st_start = 680; st_stop = 640; st_max = 840;
+		d_min = 35;
+	} else {
+		bt_start = 350; bt_stop = 330; bt_max = 420;
+		st_start = 580; st_stop = 540; st_max = 740;
+		d_min = 40;
+	}
+	if (fast_charging && batt_dc >= 330 && batt_dc <= 1200) {
+		bt_start -= 10;
+		bt_stop -= 10;
+		bt_max -= 10;
+	}
+	bd = fan_adaptive_axis_duty_w6(batt_dc, -2000, 1200,
+	    bt_start, bt_stop, bt_max, d_min, batt_active_io);
+	sd = fan_adaptive_axis_duty_w6(soc_dc, -200, 1300,
+	    st_start, st_stop, st_max, d_min, soc_active_io);
+	return (sd > bd) ? sd : bd;
+}
+
+/*
+ * Acoustic slew-rate limiter (eliminates sudden high-pitched centrifugal whine step-changes):
+ *   - User explicit OFF (immediate_stop=true, target<=0): instant 0% stop.
+ *   - Auto thermal cooldown to 0%: smoothly ramps down to 35% floor before clean shutoff.
+ *   - Cold start (cur<=0 -> target>0): jumps directly to min(target, 35%) kickstart floor
+ *     so the rotor reliably clears stiction, then ramps smoothly at +8%/500ms (+20% if emergency).
+ *   - Active speed changes: +8% up / -6% down per 500 ms tick.
+ */
+static inline int __attribute__((unused))
+fan_acoustic_ramp_step_w6(int cur_duty, int target_duty, bool immediate_stop, bool emergency_heat)
+{
+	int step, next;
+
+	if (cur_duty < 0) {
+		cur_duty = 0;
+	} else if (cur_duty > 100) {
+		cur_duty = 100;
+	}
+	if (target_duty < 0) {
+		target_duty = 0;
+	} else if (target_duty > 100) {
+		target_duty = 100;
+	}
+
+	if (target_duty == 0) {
+		if (immediate_stop || cur_duty <= 35) {
+			return 0;
+		}
+		next = cur_duty - 6;
+		return (next < 35) ? 35 : next;
+	}
+	if (cur_duty == 0) {
+		return (target_duty < 35) ? target_duty : 35;
+	}
+	if (target_duty > cur_duty) {
+		step = emergency_heat ? 20 : 8;
+		next = cur_duty + step;
+		return (next > target_duty) ? target_duty : next;
+	}
+	if (target_duty < cur_duty) {
+		next = cur_duty - 6;
+		return (next < target_duty) ? target_duty : next;
+	}
+	return cur_duty;
+}
+
+/*
+ * Wave-6 power-aware loop cadence (zero extra steady-state wakeups):
+ *   - Ramping transition (active != target): 500 ms smooth acoustic step.
+ *   - Steady running, bright: 1000 ms (1 Hz).
+ *   - Steady running, screen-off auto thermal: 2000 ms (0.5 Hz, 50% fewer dark wakeups).
+ *   - Steady running, screen-off manual constant: 5000 ms (0.2 Hz; sysctl wakes immediately).
+ *   - Stopped standby: uses fan_idle_wait_ms_v54(), with dark-screen cool auto backoff
+ *     (batt <= 31.0 C & SoC <= 44.0 C & not fast-charging) relaxed to 10000 ms (0.1 Hz).
+ */
+static inline uint32_t __attribute__((unused))
+fan_loop_wait_ms_w6(bool panel_off, bool running, bool ramping,
+    int auto_mode, int manual, int batt_dc, int soc_dc, bool fast_charging)
+{
+	if (ramping) {
+		return 500u;
+	}
+	if (running) {
+		if (!panel_off) {
+			return 1000u;
+		}
+		return (manual > 0) ? 5000u : 2000u;
+	}
+	if (panel_off && auto_mode > 0 && manual <= 0 && !fast_charging) {
+		bool batt_ok = (batt_dc > -2000 && batt_dc <= 1200);
+		bool soc_ok = (soc_dc > -200 && soc_dc <= 1300);
+		if ((batt_ok || soc_ok) &&
+		    (!batt_ok || batt_dc <= 310) &&
+		    (!soc_ok || soc_dc <= 440)) {
+			return 10000u;
+		}
+	}
+	return fan_idle_wait_ms_v54(panel_off, auto_mode, manual);
+}
+/* ---- End pure Wave-6 adaptive high-load curve & acoustic ramp ---- */
+
+/* ---- Pure Wave-7 active stall / 0-RPM detection & bounded kick-retry (FP_ARITH=0) ---- */
+enum fan_stall_action_w7 {
+	FAN_STALL_ACT_NONE        = 0, /* healthy or below duty threshold; keep running */
+	FAN_STALL_ACT_CONFIRM     = 1, /* 1st 0-RPM window at >=45%; re-sample quickly (1.5 s) */
+	FAN_STALL_ACT_KICK_RETRY  = 2, /* >=2 consecutive 0-RPM windows; bounded 150ms cut + 100% kick */
+	FAN_STALL_ACT_FAIL_CLOSED = 3, /* retries exhausted; latch stalled=1 & cut coil power */
+};
+
+struct fan_stall_fsm_w7 {
+	uint8_t  zero_streak;     /* consecutive 0-RPM Hall windows at duty >= 45% */
+	uint8_t  kick_retries;    /* bounded kick-retry attempts used in current stall episode */
+	bool     kicking;         /* currently inside 1.5 s post-kick 100% verification window */
+	bool     stalled;         /* latched safe power-cut until user explicitly sets OFF */
+	uint32_t total_kicks;     /* lifetime kick-retry count */
+	uint32_t total_recov;     /* lifetime successful recoveries */
+	uint32_t total_trips;     /* lifetime fail-closed stall trips */
+};
+
+static inline void __attribute__((unused))
+fan_stall_reset_w7(struct fan_stall_fsm_w7 *f, bool clear_latch)
+{
+	if (f == NULL) {
+		return;
+	}
+	f->zero_streak = 0u;
+	f->kick_retries = 0u;
+	f->kicking = false;
+	if (clear_latch) {
+		f->stalled = false;
+	}
+}
+
+/*
+ * Feed one completed Hall-tachometer window result while the fan is running:
+ *   - active_duty < 45%: immune to false positives (resets streak, never kicks/trips).
+ *   - rpm > 0: rotor verified spinning; clears streak/retries and counts recovery if kicking.
+ *   - rpm == 0 at duty >= 45%:
+ *       * Normal run: 1st window -> CONFIRM (1.5 s recheck); 2nd consecutive -> KICK_RETRY.
+ *       * Post-kick verify: 0 RPM -> next KICK_RETRY (up to 2 total), then FAIL_CLOSED.
+ */
+static inline enum fan_stall_action_w7 __attribute__((unused))
+fan_stall_on_tach_w7(struct fan_stall_fsm_w7 *f, int active_duty, uint32_t rpm)
+{
+	if (f == NULL) {
+		return FAN_STALL_ACT_NONE;
+	}
+	if (f->stalled) {
+		return FAN_STALL_ACT_FAIL_CLOSED;
+	}
+	if (active_duty < 45) {
+		f->zero_streak = 0u;
+		return FAN_STALL_ACT_NONE;
+	}
+	if (rpm > 0u) {
+		if (f->kicking) {
+			f->total_recov++;
+		}
+		f->zero_streak = 0u;
+		f->kick_retries = 0u;
+		f->kicking = false;
+		return FAN_STALL_ACT_NONE;
+	}
+
+	if (f->zero_streak < 255u) {
+		f->zero_streak++;
+	}
+	if (f->kicking) {
+		if (f->kick_retries < 2u) {
+			f->kick_retries++;
+			f->total_kicks++;
+			f->zero_streak = 0u;
+			return FAN_STALL_ACT_KICK_RETRY;
+		}
+		f->kicking = false;
+		f->stalled = true;
+		f->total_trips++;
+		return FAN_STALL_ACT_FAIL_CLOSED;
+	}
+	if (f->zero_streak < 2u) {
+		return FAN_STALL_ACT_CONFIRM;
+	}
+	if (f->kick_retries < 2u) {
+		f->kick_retries++;
+		f->total_kicks++;
+		f->kicking = true;
+		f->zero_streak = 0u;
+		return FAN_STALL_ACT_KICK_RETRY;
+	}
+	f->stalled = true;
+	f->total_trips++;
+	return FAN_STALL_ACT_FAIL_CLOSED;
+}
+
+static inline uint32_t __attribute__((unused))
+fan_stall_tach_interval_ms_w7(const struct fan_stall_fsm_w7 *f)
+{
+	if (f != NULL && (f->kicking || f->zero_streak > 0u)) {
+		return 1500u; /* fast 1.5 s confirmation / post-kick verification */
+	}
+	return 10000u; /* normal steady-state 10 s tach cadence */
+}
+/* ---- End pure Wave-7 active stall detection ---- */
+
+/* ---- Pure Wave-8 low-RPM degradation, runtime wear & toggle-thrash guard (FP_ARITH=0) ---- */
+struct fan_wear_w8 {
+	uint8_t  low_rpm_streak;  /* consecutive steady-state low-RPM windows at duty >= 70% */
+	uint8_t  healthy_streak;  /* consecutive recovered RPM windows to auto-clear degraded */
+	bool     degraded;        /* non-fatal intake-dust / bearing-drag warning (keeps cooling) */
+	uint32_t degraded_events; /* lifetime transitions into degraded state */
+	uint32_t spin_sec;        /* cumulative spinning seconds (RAM-only, 0 disk I/O) */
+	uint64_t spin_rem_ns;     /* sub-second remainder for monotonic accumulation */
+};
+
+struct fan_thrash_w8 {
+	uint64_t last_stop_ms;    /* monotonic ms of last ON -> OFF transition */
+	uint64_t win_start_ms;    /* 30 s sliding cold-start burst window start */
+	uint8_t  win_starts;      /* cold starts recorded in current 30 s window */
+	uint32_t suppressed;      /* lifetime toggle-thrash restart holdoffs */
+};
+
+/*
+ * Conservative expected minimum healthy RPM at high duty (duty >= 70%):
+ * Nominal NX789J centrifugal fan spins ~200 * duty RPM (~14k @ 70%, ~21-23k @ 100%).
+ * Threshold = 100 * duty (~50% of nominal: 70% -> 7000 RPM, 100% -> 10000 RPM) so unit
+ * variance never triggers false alarms while clogged intake ducts are reliably flagged.
+ */
+static inline uint32_t __attribute__((unused))
+fan_expected_min_rpm_w8(int active_duty)
+{
+	if (active_duty < 70) {
+		return 0u;
+	}
+	if (active_duty > 100) {
+		active_duty = 100;
+	}
+	return (uint32_t)active_duty * 100u;
+}
+
+/*
+ * Feed one non-zero Hall tach sample for non-fatal degradation monitoring:
+ *   - Ignored while ramping, kicking, duty < 70%, or rpm == 0 (handled by Wave-7 stall FSM).
+ *   - Requires >= 3 consecutive low-RPM steady windows to assert degraded=true.
+ *   - Auto-clears degraded=false after >= 2 consecutive windows with rpm >= min_rpm + 1000.
+ * Returns true ONLY on the rising edge (false -> true) for single-shot kernel logging.
+ */
+static inline bool __attribute__((unused))
+fan_wear_on_tach_w8(struct fan_wear_w8 *w, int active_duty, uint32_t rpm,
+    bool ramping, bool kicking)
+{
+	uint32_t min_rpm;
+
+	if (w == NULL || ramping || kicking || rpm == 0u) {
+		return false;
+	}
+	if (active_duty < 70) {
+		w->low_rpm_streak = 0u;
+		return false;
+	}
+	min_rpm = fan_expected_min_rpm_w8(active_duty);
+	if (rpm < min_rpm) {
+		w->healthy_streak = 0u;
+		if (w->low_rpm_streak < 255u) {
+			w->low_rpm_streak++;
+		}
+		if (!w->degraded && w->low_rpm_streak >= 3u) {
+			w->degraded = true;
+			w->degraded_events++;
+			return true;
+		}
+		return false;
+	}
+	w->low_rpm_streak = 0u;
+	if (w->degraded) {
+		if (rpm >= min_rpm + 1000u) {
+			if (w->healthy_streak < 255u) {
+				w->healthy_streak++;
+			}
+			if (w->healthy_streak >= 2u) {
+				w->degraded = false;
+				w->healthy_streak = 0u;
+			}
+		} else {
+			w->healthy_streak = 0u;
+		}
+	}
+	return false;
+}
+
+/* Accumulate monotonic spinning nanoseconds into RAM-only wear counter (capped at 60 s/step). */
+static inline void __attribute__((unused))
+fan_wear_accum_spin_ns_w8(struct fan_wear_w8 *w, uint64_t delta_ns)
+{
+	const uint64_t max_step_ns = 60ULL * 1000000000ULL;
+	const uint64_t one_sec_ns = 1000000000ULL;
+	uint64_t total_ns, add_sec;
+
+	if (w == NULL || delta_ns == 0u) {
+		return;
+	}
+	if (delta_ns > max_step_ns) {
+		delta_ns = max_step_ns;
+	}
+	total_ns = w->spin_rem_ns + delta_ns;
+	add_sec = total_ns / one_sec_ns;
+	w->spin_rem_ns = total_ns % one_sec_ns;
+	if (add_sec >= (uint64_t)(0xffffffffu - w->spin_sec)) {
+		w->spin_sec = 0xffffffffu;
+	} else {
+		w->spin_sec += (uint32_t)add_sec;
+	}
+}
+
+static inline uint32_t __attribute__((unused))
+fan_wear_spin_minutes_w8(const struct fan_wear_w8 *w)
+{
+	return (w != NULL) ? (w->spin_sec / 60u) : 0u;
+}
+
+/* Record an ON -> OFF stop timestamp (stops are NEVER delayed). */
+static inline void __attribute__((unused))
+fan_thrash_on_stop_w8(struct fan_thrash_w8 *t, uint64_t now_ms)
+{
+	if (t != NULL) {
+		t->last_stop_ms = now_ms;
+	}
+}
+
+/*
+ * Check whether a cold start (OFF -> ON) should wait briefly to protect the 5V boost rail
+ * and PMIC SPMI bus against rapid toggle thrashing:
+ *   - Emergency heat ALWAYS bypasses (returns 0 ms).
+ *   - Normal operation: minimum 500 ms post-stop rail/coil settle gap.
+ *   - Burst thrash (>= 6 cold starts inside 30 s): escalates gap to 3000 ms.
+ * Returns 0 if start is permitted immediately, or remaining holdoff delay in ms (> 0).
+ */
+static inline uint32_t __attribute__((unused))
+fan_thrash_check_start_w8(struct fan_thrash_w8 *t, uint64_t now_ms, bool emergency_heat)
+{
+	uint32_t min_gap;
+
+	if (t == NULL || emergency_heat) {
+		return 0u;
+	}
+	if (t->win_start_ms > 0u &&
+	    (now_ms < t->win_start_ms || (now_ms - t->win_start_ms) >= 30000u)) {
+		t->win_starts = 0u;
+		t->win_start_ms = 0u;
+	}
+	min_gap = (t->win_starts >= 6u) ? 3000u : 500u;
+	if (t->last_stop_ms > 0u && now_ms >= t->last_stop_ms &&
+	    (now_ms - t->last_stop_ms) < (uint64_t)min_gap) {
+		t->suppressed++;
+		return (uint32_t)((uint64_t)min_gap - (now_ms - t->last_stop_ms));
+	}
+	return 0u;
+}
+
+/* Record a completed cold start (OFF -> ON) inside the 30 s sliding burst window. */
+static inline void __attribute__((unused))
+fan_thrash_record_start_w8(struct fan_thrash_w8 *t, uint64_t now_ms)
+{
+	if (t == NULL) {
+		return;
+	}
+	if (t->win_start_ms == 0u || now_ms < t->win_start_ms ||
+	    (now_ms - t->win_start_ms) >= 30000u) {
+		t->win_start_ms = now_ms;
+		t->win_starts = 1u;
+	} else if (t->win_starts < 255u) {
+		t->win_starts++;
+	}
+}
+/* ---- End pure Wave-8 low-RPM degradation & toggle-thrash guard ---- */
+
+/* ---- Pure Wave-9 low-battery gentle thermal cap (FP_ARITH=0) ---- */
+/*
+ * Low-battery thermal conservation policy (auto modes only; manual always respected):
+ *   - Engages when battery SOC is valid (0..100), <= 15%, and not on charger / charging.
+ *   - Releases immediately on charger attach, invalid SOC, or SOC >= 18% (3% hysteresis).
+ *   - Caps auto_duty at <= 65% to extend critical battery runtime, while emergency overheat
+ *     (batt >= 44.0 C || SoC >= 86.0 C || batt_health == OVERHEAT) ALWAYS bypasses to 100%.
+ */
+static inline int __attribute__((unused))
+fan_low_batt_cap_w9(int auto_duty, int batt_soc, bool on_charger,
+    bool emergency_heat, bool *low_batt_latch_io)
+{
+	bool latched = (low_batt_latch_io != NULL) ? *low_batt_latch_io : false;
+
+	if (on_charger || batt_soc < 0 || batt_soc > 100) {
+		latched = false;
+	} else if (!latched) {
+		if (batt_soc <= 15) {
+			latched = true;
+		}
+	} else {
+		if (batt_soc >= 18) {
+			latched = false;
+		}
+	}
+	if (low_batt_latch_io != NULL) {
+		*low_batt_latch_io = latched;
+	}
+	if (!latched || emergency_heat) {
+		return auto_duty;
+	}
+	return (auto_duty > 65) ? 65 : auto_duty;
+}
+/* ---- End pure Wave-9 low-battery gentle thermal cap ---- */
+
 /* ---- Driver state & SPMI safety helpers ---------------------------------------------------------- */
 
 struct fan_periph {
@@ -537,6 +1082,40 @@ static volatile int      g_auto_mode;           /* 0=manual/off (DEFAULT), 1=qui
 static volatile int      g_auto_duty;           /* last computed thermal-curve duty 0..100 */
 static volatile int      g_auto_batt_duty;      /* independent battery hysteresis state */
 static volatile int      g_auto_soc_duty;       /* independent SoC TSENS hysteresis state */
+static bool              g_auto_batt_active;    /* Wave-6 battery hysteresis active latch */
+static bool              g_auto_soc_active;     /* Wave-6 SoC TSENS hysteresis active latch */
+static volatile int      g_batt_ema_dc = -2730; /* Wave-6 de-glitched battery EMA (0.1 C) */
+static volatile int      g_soc_ema_dc = -2730;  /* Wave-6 de-glitched SoC EMA (0.1 C) */
+static volatile int      g_want_duty;           /* target effective duty before acoustic ramp */
+static volatile bool     g_fast_charging;       /* PMIH010X CHGR_STATUS_1 in fast/taper charge */
+static struct fan_stall_fsm_w7 g_stall;         /* Wave-7 active 0-RPM stall & kick-retry FSM */
+static struct fan_wear_w8      g_wear;          /* Wave-8 low-RPM degradation & RAM-only spin wear */
+static struct fan_thrash_w8    g_thrash;        /* Wave-8 high-frequency toggle-thrash guard */
+static volatile bool           g_low_batt_cap;  /* Wave-9 low-battery (<=15% unplugged) 65% auto cap */
+
+static inline int
+fan_read_sysctl_int_oid(const struct sysctl_oid *oid, int fallback)
+{
+	if (oid == NULL || (oid->oid_kind & CTLTYPE) != CTLTYPE_INT || oid->oid_arg1 == NULL) {
+		return fallback;
+	}
+	return *(const volatile int *)oid->oid_arg1;
+}
+
+static inline int
+fan_read_batt_soc_w9(void)
+{
+	int soc = fan_read_sysctl_int_oid(&sysctl__kern_redwood_battery_soc, -1);
+	return (soc >= 0 && soc <= 100) ? soc : -1;
+}
+
+static inline bool
+fan_read_batt_on_charger_w9(void)
+{
+	int present = fan_read_sysctl_int_oid(&sysctl__kern_redwood_battery_charger_present, 0);
+	int charging = fan_read_sysctl_int_oid(&sysctl__kern_redwood_battery_charging, 0);
+	return (present > 0) || (charging > 0);
+}
 static volatile int      g_last_batt_dc = -2730;
 static volatile int      g_last_soc_dc = -2730;
 static volatile int      g_active_duty;         /* currently applied 0..100 */
@@ -1145,13 +1724,21 @@ fan_thread(__unused void *param, __unused wait_result_t result)
 	    (unsigned)g_lpg_cfg.pre_div_exp, (unsigned)g_lpg_cfg.pwm_max,
 	    (unsigned long long)g_lpg_cfg.actual_period_ns);
 
-	uint32_t tach_div = 0;
+	uint64_t run_start_ns = 0;
+	uint64_t last_stall_check_ns = 0;
+	uint64_t last_spin_acc_ns = 0;
+	bool initial_tach_done = false;
 	while (!g_leaving) {
 		bool panel_off = (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off());
 		int manual = g_target_duty;
 		int auto_mode = g_auto_mode;
 		int auto_duty = 0;
-		int eff_duty;
+		int want_duty, next_duty;
+		int batt_dc = g_last_batt_dc;
+		int soc_dc = g_last_soc_dc;
+		bool fast_chg = false;
+		bool emergency_heat = false;
+		bool immediate_stop = (manual <= 0 && auto_mode <= 0);
 
 		if (g_broken) {
 			wait_ms(1000u);
@@ -1161,13 +1748,20 @@ fan_thread(__unused void *param, __unused wait_result_t result)
 			/* Manual constant speed ignores thermal curve and screen on/off state. */
 			g_auto_batt_duty = 0;
 			g_auto_soc_duty = 0;
+			g_auto_batt_active = false;
+			g_auto_soc_active = false;
+			g_batt_ema_dc = -2730;
+			g_soc_ema_dc = -2730;
+			g_fast_charging = false;
+			g_low_batt_cap = false;
 			auto_duty = 0;
 		} else if (auto_mode > 0) {
 			/* Auto thermal mode follows dual battery + SoC curve on both screen-on and screen-off. */
 			int temp_dc = -2730;
-			int soc_dc = (hakios_dada_cpu_soc_temp_dc != NULL) ? hakios_dada_cpu_soc_temp_dc() : -2730;
-			int bd = g_auto_batt_duty;
-			int sd = g_auto_soc_duty;
+			int raw_soc_dc = (hakios_dada_cpu_soc_temp_dc != NULL) ? hakios_dada_cpu_soc_temp_dc() : -2730;
+			int batt_ema, soc_ema;
+			bool ba = g_auto_batt_active;
+			bool sa = g_auto_soc_active;
 			struct hakios_battmgr_telem telem;
 
 			hakios_battmgr_telemetry(&telem);
@@ -1179,39 +1773,210 @@ fan_thread(__unused void *param, __unused wait_result_t result)
 					temp_dc = tc * 10;
 				}
 			}
+			fast_chg = fan_is_fast_charging_w6(telem.chgr_state);
+			g_fast_charging = fast_chg;
 			g_last_batt_dc = temp_dc;
-			g_last_soc_dc = soc_dc;
-			auto_duty = fan_dual_thermal_curve_duty(auto_mode, temp_dc, soc_dc, &bd, &sd);
-			g_auto_batt_duty = bd;
-			g_auto_soc_duty = sd;
+			g_last_soc_dc = raw_soc_dc;
+
+			batt_ema = fan_temp_ema_step_w6(g_batt_ema_dc, temp_dc, -2000, 1200, 440);
+			soc_ema = fan_temp_ema_step_w6(g_soc_ema_dc, raw_soc_dc, -200, 1300, 860);
+			g_batt_ema_dc = batt_ema;
+			g_soc_ema_dc = soc_ema;
+			batt_dc = batt_ema;
+			soc_dc = soc_ema;
+
+			/* Keep legacy discrete helper states synced for compatibility diagnostics. */
+			{
+				int bd_leg = g_auto_batt_duty;
+				int sd_leg = g_auto_soc_duty;
+				(void)fan_dual_thermal_curve_duty(auto_mode, batt_ema, soc_ema, &bd_leg, &sd_leg);
+				g_auto_batt_duty = bd_leg;
+				g_auto_soc_duty = sd_leg;
+			}
+
+			auto_duty = fan_adaptive_thermal_duty_w6(auto_mode, batt_ema, soc_ema,
+			    fast_chg, telem.batt_health, &ba, &sa);
+			g_auto_batt_active = ba;
+			g_auto_soc_active = sa;
+			emergency_heat = (temp_dc >= 440) || (raw_soc_dc >= 860) ||
+			    (telem.batt_health == FAN_BATT_HEALTH_OVERHEAT);
+			{
+				int batt_soc = fan_read_batt_soc_w9();
+				bool on_chg = fast_chg || fan_read_batt_on_charger_w9();
+				bool lb = g_low_batt_cap;
+				auto_duty = fan_low_batt_cap_w9(auto_duty, batt_soc, on_chg,
+				    emergency_heat, &lb);
+				g_low_batt_cap = lb;
+			}
 		} else {
 			g_auto_batt_duty = 0;
 			g_auto_soc_duty = 0;
+			g_auto_batt_active = false;
+			g_auto_soc_active = false;
+			g_batt_ema_dc = -2730;
+			g_soc_ema_dc = -2730;
+			g_fast_charging = false;
+			g_low_batt_cap = false;
+		}
+		if (immediate_stop) {
+			/* Explicit user OFF (manual==0 && auto==0) resets stall latch so user can retry after clearing debris. */
+			if (g_stall.stalled || g_stall.kicking || g_stall.zero_streak > 0u) {
+				fan_stall_reset_w7(&g_stall, true);
+			}
 		}
 		g_auto_duty = auto_duty;
 		g_paused_dark = false;
-		eff_duty = fan_effective_duty_v54(manual, auto_mode, auto_duty);
+		want_duty = g_stall.stalled ? 0 : fan_effective_duty_v54(manual, auto_mode, auto_duty);
+		if (g_stall.kicking && !immediate_stop && !g_stall.stalled) {
+			/* Hold 100% torque during bounded 1.5 s post-kick verification window. */
+			want_duty = 100;
+		}
+		g_want_duty = want_duty;
 
 		lck_mtx_lock(&fan_lock);
-		if (eff_duty != g_active_duty || (g_cfg_dirty && eff_duty > 0)) {
+		next_duty = fan_acoustic_ramp_step_w6(g_active_duty, want_duty,
+		    immediate_stop || g_stall.stalled, emergency_heat || g_stall.kicking);
+		if (!g_running && next_duty > 0) {
+			uint64_t now_ns = 0;
+			uint32_t hold_ms;
+			absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
+			hold_ms = fan_thrash_check_start_w8(&g_thrash, now_ns / NSEC_PER_MSEC,
+			    emergency_heat);
+			if (hold_ms > 0u) {
+				lck_mtx_unlock(&fan_lock);
+				fan_wait_interruptible(hold_ms);
+				continue;
+			}
+		}
+		if (next_duty != g_active_duty || (g_cfg_dirty && next_duty > 0)) {
+			bool was_running = g_running;
+			uint64_t trans_ns = 0;
 			g_cfg_dirty = false;
-			(void)fan_set_hardware(eff_duty);
+			if (was_running && next_duty == 0 && last_spin_acc_ns > 0u) {
+				absolutetime_to_nanoseconds(mach_absolute_time(), &trans_ns);
+				if (trans_ns > last_spin_acc_ns) {
+					fan_wear_accum_spin_ns_w8(&g_wear, trans_ns - last_spin_acc_ns);
+				}
+				last_spin_acc_ns = 0;
+			}
+			if (fan_set_hardware(next_duty)) {
+				absolutetime_to_nanoseconds(mach_absolute_time(), &trans_ns);
+				if (!was_running && g_running) {
+					run_start_ns = trans_ns;
+					last_stall_check_ns = trans_ns;
+					last_spin_acc_ns = trans_ns;
+					initial_tach_done = false;
+					fan_thrash_record_start_w8(&g_thrash, trans_ns / NSEC_PER_MSEC);
+				} else if (was_running && !g_running) {
+					last_spin_acc_ns = 0;
+					fan_thrash_on_stop_w8(&g_thrash, trans_ns / NSEC_PER_MSEC);
+				}
+			}
 		}
 		lck_mtx_unlock(&fan_lock);
 
+		bool ramping = (g_active_duty != want_duty) && !g_broken && !g_stall.stalled;
 		if (g_running && !g_leaving) {
-			/* Sample once after spin-up (tick 2), then every 10 s (~0.4% CPU vs 10% prior). */
-			if (tach_div == 2u || (tach_div >= FAN_TACH_PERIOD_TICKS && (tach_div % FAN_TACH_PERIOD_TICKS) == 0u)) {
-				uint32_t pulses = 0;
-				g_rpm = fan_sample_tach_rpm(&pulses);
-				g_last_pulses = pulses;
+			/* Time-based tach sampling (1.5 s post spin-up, then 10 s steady / 1.5 s stall verify). */
+			uint64_t now_ns = 0;
+			uint32_t tach_ms = fan_stall_tach_interval_ms_w7(&g_stall);
+			absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
+			if (last_spin_acc_ns > 0u && now_ns > last_spin_acc_ns) {
+				fan_wear_accum_spin_ns_w8(&g_wear, now_ns - last_spin_acc_ns);
 			}
-			tach_div++;
-			fan_wait_interruptible(1000u);
+			last_spin_acc_ns = now_ns;
+			bool need_init_tach = !initial_tach_done &&
+			    (now_ns >= run_start_ns + 1500ULL * NSEC_PER_MSEC);
+			bool need_period_tach = initial_tach_done &&
+			    (now_ns < last_stall_check_ns ||
+			     now_ns - last_stall_check_ns >= (uint64_t)tach_ms * NSEC_PER_MSEC);
+			if (need_init_tach || need_period_tach) {
+				uint32_t pulses = 0;
+				uint32_t sample_rpm;
+				enum fan_stall_action_w7 act;
+				bool was_kicking = g_stall.kicking;
+
+				if (initial_tach_done && !g_stall.kicking && g_stall.zero_streak == 0u &&
+				    now_ns >= g_last_tach_ns &&
+				    (now_ns - g_last_tach_ns) < 500ULL * NSEC_PER_MSEC) {
+					/* Reuse fresh Hall sample taken by stats sysctl (<500 ms old) to avoid duplicate spin. */
+					sample_rpm = g_rpm;
+				} else {
+					sample_rpm = fan_sample_tach_rpm(&pulses);
+					g_rpm = sample_rpm;
+					g_last_pulses = pulses;
+				}
+				absolutetime_to_nanoseconds(mach_absolute_time(), &last_stall_check_ns);
+				initial_tach_done = true;
+
+				act = fan_stall_on_tach_w7(&g_stall, g_active_duty, sample_rpm);
+				if (act == FAN_STALL_ACT_NONE && sample_rpm > 0u) {
+					bool was_deg = g_wear.degraded;
+					if (was_kicking) {
+						say("rm-fan: stall recovered rpm=%u (kicks=%u recov=%u)\n",
+						    sample_rpm, g_stall.total_kicks, g_stall.total_recov);
+					}
+					if (fan_wear_on_tach_w8(&g_wear, g_active_duty, sample_rpm,
+					    ramping, was_kicking)) {
+						say("rm-fan: low-RPM degradation detected rpm=%u duty=%d%% (min=%u; inspect intake duct)\n",
+						    sample_rpm, g_active_duty, fan_expected_min_rpm_w8(g_active_duty));
+					} else if (was_deg && !g_wear.degraded) {
+						say("rm-fan: RPM degradation cleared rpm=%u duty=%d%%\n",
+						    sample_rpm, g_active_duty);
+					}
+				} else if (act == FAN_STALL_ACT_KICK_RETRY) {
+					say("rm-fan: 0-RPM stall at duty=%d%%; kick-retry %u/%u\n",
+					    g_active_duty, (unsigned)g_stall.kick_retries, (unsigned)FAN_STALL_MAX_KICKS);
+					lck_mtx_lock(&fan_lock);
+					(void)fan_set_hardware(0);
+					lck_mtx_unlock(&fan_lock);
+					last_spin_acc_ns = 0;
+					wait_ms(FAN_STALL_KICK_GAP_MS);
+					if (!g_leaving && !g_broken && (g_target_duty > 0 || g_auto_mode > 0)) {
+						lck_mtx_lock(&fan_lock);
+						if (fan_set_hardware(100) && g_running) {
+							absolutetime_to_nanoseconds(mach_absolute_time(), &run_start_ns);
+							last_stall_check_ns = run_start_ns;
+							last_spin_acc_ns = run_start_ns;
+							initial_tach_done = false;
+						}
+						lck_mtx_unlock(&fan_lock);
+					} else {
+						fan_stall_reset_w7(&g_stall, true);
+					}
+				} else if (act == FAN_STALL_ACT_FAIL_CLOSED) {
+					uint64_t stop_ns = 0;
+					say("rm-fan: STALL FAIL-CLOSED (kicks=%u trips=%u): cutting power; set OFF to reset\n",
+					    g_stall.total_kicks, g_stall.total_trips);
+					g_want_duty = 0;
+					lck_mtx_lock(&fan_lock);
+					(void)fan_set_hardware(0);
+					lck_mtx_unlock(&fan_lock);
+					last_spin_acc_ns = 0;
+					absolutetime_to_nanoseconds(mach_absolute_time(), &stop_ns);
+					fan_thrash_on_stop_w8(&g_thrash, stop_ns / NSEC_PER_MSEC);
+				}
+			}
+			if (g_running && !g_leaving) {
+				uint32_t wait_ms_next = fan_loop_wait_ms_w6(panel_off, true, ramping,
+				    auto_mode, manual, batt_dc, soc_dc, fast_chg);
+				if ((g_stall.kicking || g_stall.zero_streak > 0u) && wait_ms_next > 1500u) {
+					wait_ms_next = 1500u;
+				}
+				fan_wait_interruptible(wait_ms_next);
+			}
 		} else {
-			tach_div = 0;
-			/* OFF: 10s deep sleep; dark auto standby: 5s thermal poll; bright standby: 1s. */
-			fan_wait_interruptible(fan_idle_wait_ms_v54(panel_off, auto_mode, manual));
+			initial_tach_done = false;
+			run_start_ns = 0;
+			last_stall_check_ns = 0;
+			last_spin_acc_ns = 0;
+			if (!g_stall.stalled) {
+				fan_stall_reset_w7(&g_stall, false);
+			}
+			/* OFF or stall-latched: 10s deep sleep; cool dark auto: 10s; warm dark auto: 5s; bright: 1s. */
+			fan_wait_interruptible(g_stall.stalled ? 10000u :
+			    fan_loop_wait_ms_w6(panel_off, false, false,
+			        auto_mode, manual, batt_dc, soc_dc, fast_chg));
 		}
 	}
 	thread_terminate(current_thread());
@@ -1289,6 +2054,10 @@ sysctl_nx789j_fan_auto(__unused struct sysctl_oid *oidp, __unused void *arg1, __
 		g_auto_duty = 0;
 		g_auto_batt_duty = 0;
 		g_auto_soc_duty = 0;
+		g_auto_batt_active = false;
+		g_auto_soc_active = false;
+		g_batt_ema_dc = -2730;
+		g_soc_ema_dc = -2730;
 	}
 	fan_signal_worker();
 	return 0;
@@ -1325,7 +2094,7 @@ static int
 sysctl_nx789j_fan_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
     struct sysctl_req *req)
 {
-	char buf[448];
+	char buf[512];
 	uint32_t cfg210 = g_tlmm ? mmio_rd(g_tlmm + TLMM_CFG(TLMM_GPIO_FAN_PWR)) : 0u;
 	uint32_t io210 = g_tlmm ? mmio_rd(g_tlmm + TLMM_IO(TLMM_GPIO_FAN_PWR)) : 0u;
 	uint32_t cfg183 = g_tlmm ? mmio_rd(g_tlmm + TLMM_CFG(TLMM_GPIO_FAN_HALL)) : 0u;
@@ -1333,6 +2102,7 @@ sysctl_nx789j_fan_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	int batt_c = (redwood_battery_temperature != NULL) ? redwood_battery_temperature() : -1;
 	int batt_dc = g_last_batt_dc;
 	int soc_dc = (hakios_dada_cpu_soc_temp_dc != NULL) ? hakios_dada_cpu_soc_temp_dc() : g_last_soc_dc;
+	int chgr_fast = g_fast_charging ? 1 : 0;
 	if (g_running && !g_leaving) {
 		uint64_t now_ns = 0;
 		absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
@@ -1355,12 +2125,20 @@ sysctl_nx789j_fan_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 		} else if (batt_dc <= -2000 && batt_c > -200) {
 			batt_dc = batt_c * 10;
 		}
+		if (telem.chgr_state >= 0) {
+			chgr_fast = fan_is_fast_charging_w6(telem.chgr_state) ? 1 : 0;
+		}
 	}
+	int want_now = g_want_duty;
+	int active_now = g_active_duty;
+	int batt_soc_now = fan_read_batt_soc_w9();
+	unsigned ramping_now = (!g_broken && !g_stall.stalled && active_now != want_now) ? 1u : 0u;
 	int len = snprintf(buf, sizeof(buf),
 	    "ready=%u broken=%u duty=%d target=%d auto=%d auto_duty=%d running=%u dark_pause=%u rpm=%u pulses=%u "
 	    "starts=%u stops=%u c210=%#x g210=%u/%u c183=%#x g183=%u inv=%d pwm190=a%u/o%u/t%02x/s%02x "
-	    "lpg1eb=a%u/o%u/t%02x/s%02x/val%u/%u batt_c=%d batt_dc=%d soc_dc=%d err=%u",
-	    g_ready ? 1u : 0u, g_broken ? 1u : 0u, g_active_duty, g_target_duty,
+	    "lpg1eb=a%u/o%u/t%02x/s%02x/val%u/%u batt_c=%d batt_dc=%d soc_dc=%d err=%u want=%d ramp=%u chgr=%d "
+	    "stall=%u kicks=%u recov=%u degraded=%u spin_min=%u thrash=%u lowbatt=%u batt_soc=%d",
+	    g_ready ? 1u : 0u, g_broken ? 1u : 0u, active_now, g_target_duty,
 	    g_auto_mode, g_auto_duty,
 	    g_running ? 1u : 0u, g_paused_dark ? 1u : 0u, g_rpm, g_last_pulses,
 	    g_starts, g_stops, cfg210, io210 & 1u, (io210 >> 1) & 1u, cfg183, io183 & 1u,
@@ -1369,7 +2147,10 @@ sysctl_nx789j_fan_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	    (unsigned)g_lpg.apid, (unsigned)g_lpg.owner,
 	    (unsigned)g_lpg.type, (unsigned)g_lpg.subtype,
 	    (unsigned)g_last_pwm_val, (unsigned)g_lpg_cfg.pwm_max,
-	    batt_c, batt_dc, soc_dc, g_spmi_errors);
+	    batt_c, batt_dc, soc_dc, g_spmi_errors, want_now, ramping_now, chgr_fast,
+	    g_stall.stalled ? 1u : 0u, g_stall.total_kicks, g_stall.total_recov,
+	    g_wear.degraded ? 1u : 0u, fan_wear_spin_minutes_w8(&g_wear), g_thrash.suppressed,
+	    g_low_batt_cap ? 1u : 0u, batt_soc_now);
 
 	if (len < 0) {
 		return EINVAL;
@@ -1407,10 +2188,13 @@ redwood_rm_fan_quiesce(void)
 	g_leaving = true;
 	g_wake_pending = true;
 	g_target_duty = 0;
+	g_want_duty = 0;
 	g_auto_mode = 0;
 	g_auto_duty = 0;
 	g_auto_batt_duty = 0;
 	g_auto_soc_duty = 0;
+	g_auto_batt_active = false;
+	g_auto_soc_active = false;
 	if (g_running || g_active_duty > 0) {
 		(void)fan_apply_lpg(false, 0u);
 		(void)fan_apply_gpio9(false, false);

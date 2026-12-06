@@ -211,7 +211,7 @@ rw_fan_save_last_on_mode(rw_fan_mode_t mode)
 static bool
 rw_fan_read_telemetry(rw_fan_telemetry_t *out)
 {
-	char raw[512];
+	char raw[640];
 	size_t len = sizeof(raw) - 1;
 
 	if (out == NULL) {
@@ -322,8 +322,12 @@ rw_fan_apply_mode_blocking(rw_fan_mode_t mode)
 	BOOL _menuBuilt;
 	BOOL _menuZh;
 	BOOL _expandedActive;
+	BOOL _lastStalledNotified;
+	BOOL _lastDegradedNotified;
 	int _stateNotifyToken;
 	uint64_t _requestSeq;
+	uint64_t _latestApplySeq;
+	uint32_t _consecutiveReadFailures;
 }
 @end
 
@@ -342,8 +346,12 @@ rw_fan_apply_mode_blocking(rw_fan_mode_t mode)
 	_menuBuilt = NO;
 	_menuZh = NO;
 	_expandedActive = NO;
+	_lastStalledNotified = NO;
+	_lastDegradedNotified = NO;
 	_stateNotifyToken = -1;
 	_requestSeq = 0;
+	_latestApplySeq = 0;
+	_consecutiveReadFailures = 0;
 }
 
 - (instancetype)initWithNibName:(NSString *)nibNameOrNil bundle:(NSBundle *)nibBundleOrNil
@@ -466,7 +474,7 @@ rw_fan_apply_mode_blocking(rw_fan_mode_t mode)
 	(void)event;
 
 	rw_fan_mode_t cur = rw_fan_classify_mode(&_telemetry);
-	rw_fan_mode_t next = rw_fan_next_toggle_mode(cur, _lastOnMode);
+	rw_fan_mode_t next = _telemetry.stalled ? RW_FAN_MODE_OFF : rw_fan_next_toggle_mode(cur, _lastOnMode);
 	[self _selectMode:next postStatusBanner:YES];
 }
 
@@ -514,15 +522,18 @@ rw_fan_apply_mode_blocking(rw_fan_mode_t mode)
 	__weak typeof(self) weakSelf = self;
 	dispatch_source_set_event_handler(timer, ^{
 		rw_fan_telemetry_t snap;
-		if (!rw_fan_read_telemetry(&snap)) {
-			return;
-		}
+		bool ok = rw_fan_read_telemetry(&snap);
 		dispatch_async(dispatch_get_main_queue(), ^{
 			__strong typeof(self) strongSelf = weakSelf;
 			if (!strongSelf || !strongSelf->_expandedActive) {
 				return;
 			}
-			[strongSelf _applyTelemetrySnapshot:&snap];
+			if (ok) {
+				strongSelf->_consecutiveReadFailures = 0;
+				[strongSelf _applyTelemetrySnapshot:&snap];
+			} else {
+				[strongSelf _handleTelemetryReadFailure];
+			}
 		});
 	});
 	_pollTimer = timer;
@@ -534,6 +545,17 @@ rw_fan_apply_mode_blocking(rw_fan_mode_t mode)
 	if (_pollTimer != NULL) {
 		dispatch_source_cancel(_pollTimer);
 		_pollTimer = NULL;
+	}
+}
+
+- (void)_handleTelemetryReadFailure
+{
+	_consecutiveReadFailures++;
+	if (_consecutiveReadFailures >= 2u) {
+		BOOL zh = rw_fan_is_zh();
+		_telemetry.valid = false;
+		_telemetry.rpm = 0;
+		self.subtitle = zh ? @"风扇遥测暂不可用" : @"Fan telemetry unavailable";
 	}
 }
 
@@ -549,7 +571,10 @@ rw_fan_apply_mode_blocking(rw_fan_mode_t mode)
 				return;
 			}
 			if (ok) {
+				strongSelf->_consecutiveReadFailures = 0;
 				[strongSelf _applyTelemetrySnapshot:&snap];
+			} else {
+				[strongSelf _handleTelemetryReadFailure];
 			}
 		});
 	};
@@ -619,6 +644,7 @@ rw_fan_apply_mode_blocking(rw_fan_mode_t mode)
 		optimistic.target_duty = duty_v;
 		if (mode == RW_FAN_MODE_OFF) {
 			optimistic.running = false;
+			optimistic.stalled = false;
 			optimistic.duty = 0;
 			optimistic.rpm = 0;
 		} else if (duty_v > 0) {
@@ -637,8 +663,15 @@ rw_fan_apply_mode_blocking(rw_fan_mode_t mode)
 	}
 
 	uint64_t seq = ++_requestSeq;
+	__atomic_store_n(&_latestApplySeq, seq, __ATOMIC_RELEASE);
 	__weak typeof(self) weakSelf = self;
 	dispatch_async(_ioQueue, ^{
+		__strong typeof(self) gateSelf = weakSelf;
+		if (gateSelf != nil &&
+		    __atomic_load_n(&gateSelf->_latestApplySeq, __ATOMIC_ACQUIRE) != seq) {
+			/* Coalesce rapid repeated taps: newer user selection already queued. */
+			return;
+		}
 		int err = rw_fan_apply_mode_blocking(mode);
 		if (err == 0) {
 			notify_post(kRWFanStateNotify);
@@ -654,7 +687,15 @@ rw_fan_apply_mode_blocking(rw_fan_mode_t mode)
 					return;
 				}
 				if (ok) {
+					strongSelf->_consecutiveReadFailures = 0;
 					[strongSelf _applyTelemetrySnapshot:&snap];
+					/* One-shot post-ramp settle read when tile is visible & collapsed (zero timer). */
+					if (snap.ramping && !strongSelf->_expandedActive &&
+					    strongSelf.viewIfLoaded.window != nil) {
+						[strongSelf _refreshTelemetryAsyncWithDelayMs:1200];
+					}
+				} else {
+					[strongSelf _handleTelemetryReadFailure];
 				}
 				if (err != 0 && strongSelf.contentModuleContext != nil) {
 					NSString *emsg = zh ? @"散热风扇切换失败" : @"Cooling Fan Failed";
@@ -677,7 +718,7 @@ rw_fan_apply_mode_blocking(rw_fan_mode_t mode)
 
 	BOOL zh = rw_fan_is_zh();
 	rw_fan_mode_t mode = rw_fan_classify_mode(&_telemetry);
-	BOOL active = rw_fan_is_active(&_telemetry) && !_telemetry.broken;
+	BOOL active = rw_fan_is_active(&_telemetry) && !_telemetry.broken && !_telemetry.stalled;
 
 	char compactBuf[96];
 	char expandedBuf[160];
@@ -696,7 +737,33 @@ rw_fan_apply_mode_blocking(rw_fan_mode_t mode)
 	self.selected = active;
 	self.subtitle = expandedText;
 
+	if (_telemetry.stalled) {
+		if (!_lastStalledNotified && self.contentModuleContext != nil && self.viewIfLoaded.window != nil) {
+			_lastStalledNotified = YES;
+			NSString *smsg = zh ? @"散热风扇堵转保护：已安全断电" : @"Cooling Fan Stall: Power Cut";
+			CCUIStatusUpdate *su = [CCUIStatusUpdate statusUpdateWithMessage:smsg type:0];
+			if (su != nil) {
+				[self.contentModuleContext enqueueStatusUpdate:su];
+			}
+		}
+	} else {
+		_lastStalledNotified = NO;
+	}
+	if (_telemetry.degraded && !_telemetry.stalled && !_telemetry.broken) {
+		if (!_lastDegradedNotified && self.contentModuleContext != nil && self.viewIfLoaded.window != nil) {
+			_lastDegradedNotified = YES;
+			NSString *dmsg = zh ? @"散热风扇转速偏低：建议清理进风口" : @"Cooling Fan Low RPM: Check Intake Duct";
+			CCUIStatusUpdate *du = [CCUIStatusUpdate statusUpdateWithMessage:dmsg type:0];
+			if (du != nil) {
+				[self.contentModuleContext enqueueStatusUpdate:du];
+			}
+		}
+	} else if (!_telemetry.degraded) {
+		_lastDegradedNotified = NO;
+	}
+
 	if (!_menuBuilt || _lastMenuMode != mode || _menuZh != zh) {
+		self.title = zh ? @"散热风扇" : @"Cooling Fan";
 		[self _rebuildMenuItems];
 	}
 }
@@ -743,7 +810,7 @@ rw_fan_apply_mode_blocking(rw_fan_mode_t mode)
 
 	CCUIMenuModuleItem *autoItem = [self _makeItemWithId:@"rw.fan.auto"
 	                                               title:zh ? @"智能温控" : @"Smart Auto"
-	                                            subtitle:zh ? @"亮/息屏按温控启停（电池 35°C / SoC 58°C）" : @"Thermal curve screen on/off (35°C batt / 58°C SoC)"
+	                                            subtitle:zh ? @"亮/息屏连续温控（电池 35°C / SoC 58°C 起平滑调速）" : @"Smooth thermal curve (35°C batt / 58°C SoC, screen on/off)"
 	                                          symbolName:@"thermometer.medium"
 	                                            fallback:@"leaf.fill"
 	                                            selected:(cur == RW_FAN_MODE_PERF || cur == RW_FAN_MODE_QUIET)
