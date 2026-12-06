@@ -43,9 +43,12 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 VERIFY_SCHEMA = "nx789j.gpu.verify.v1"
 SERIES_SCHEMA = "nx789j.gpu.series.v1"
+SERIAL_SCHEMA = "nx789j.gpu.serial.v1"
+DIFF_SCHEMA = "nx789j.gpu.diff.v1"
 
 DEFAULT_EXPECTED_RUNTIME_ID = "f8fcb6abbe64cdd789acdc1de82d16fb"
 DEFAULT_MIN_GMEM_PCT = 65.0
+DEFAULT_MAX_GMEM_DROP_PCT = 5.0
 
 VALID_PROFILES = (
     "any",
@@ -58,6 +61,8 @@ VALID_SERIES_MODES = ("auto", "steady", "soak", "warming")
 ALL_FIXTURES = (
     "all",
     "series-all",
+    "serial-all",
+    "diff-all",
     "healthy-g22",
     "prime-warming",
     "gmem-regression",
@@ -71,26 +76,34 @@ ALL_FIXTURES = (
 )
 
 # Strictly fixed read-only commands used in --com7 / --com7-series mode (zero writes ever).
+_RO_PATH = "PATH=/var/jb/usr/sbin:/var/jb/usr/bin:/var/jb/bin:/usr/sbin:/sbin:/usr/bin:/bin"
 READONLY_SYSCTL_CMD = (
-    "/var/jb/usr/sbin/sysctl hw.nx789j_gpu_stats hw.nx789j_fan_stats "
-    "kern.bootsessionuuid 2>/dev/null || "
-    "sysctl hw.nx789j_gpu_stats hw.nx789j_fan_stats kern.bootsessionuuid 2>/dev/null || true"
+    f"{_RO_PATH} sysctl hw.nx789j_gpu_stats hw.nx789j_fan_stats "
+    "kern.bootsessionuuid 2>/dev/null || true"
 )
 READONLY_PRIME_CMD = (
-    "tail -n 120 /private/var/mobile/Library/Caches/RedwoodMetal/prime.log 2>/dev/null || true"
+    f"{_RO_PATH} tail -n 120 "
+    "/private/var/mobile/Library/Caches/RedwoodMetal/m2v/prime.log "
+    "/private/var/root/Library/Caches/RedwoodMetal/m2v/prime.log "
+    "/private/var/mobile/Library/Caches/RedwoodMetal/prime.log 2>/dev/null || true"
 )
 READONLY_LOG_CMD = (
+    f"{_RO_PATH} sh -c '"
     "tail -n 400 /private/var/log/redwood-metal.log /private/var/log/system.log "
-    "/tmp/redwood-metal.log 2>/dev/null || true"
+    "/tmp/redwood-metal.log 2>/dev/null; "
+    "dmesg 2>/dev/null | grep -E \"(redwood-metal|RedwoodGPU|dgpu:|gpu2-metal)\" | tail -n 200; "
+    "grep -aoE \"(G11-v24[A-Za-z0-9.+_-]+|adrenometal-[a-z0-9-]+|f8fcb6abbe64cdd789acdc1de82d16fb)\" "
+    "/redwood/lib/RedwoodMetal.bundle/RedwoodMetal 2>/dev/null | head -n 6 | "
+    "sed \"s/^/[installed-bundle] /\"' || true"
 )
 READONLY_PS_CMD = (
-    "ps -axo pid=,stat=,rss=,comm= 2>/dev/null | "
-    "grep -E '(backboardd|SpringBoard|hotd|Redwood3DBench|RedwoodSky3D|redwood_vk_bench)' || true"
+    f"{_RO_PATH} ps -axo pid=,stat=,rss=,comm= 2>/dev/null | "
+    f"{_RO_PATH} grep -E '(backboardd|SpringBoard|hotd|Redwood3DBench|RedwoodSky3D|redwood_vk_bench)' || true"
 )
 READONLY_CRASH_CMD = (
-    "ls -1t /private/var/mobile/Library/Logs/CrashReporter /Library/Logs/CrashReporter 2>/dev/null "
-    "| grep -iE '(backboardd|SpringBoard|RedwoodMetal|Redwood3DBench|RedwoodSky3D|redwood_vk_bench)' "
-    "| head -n 20 || true"
+    f"{_RO_PATH} ls -1t /private/var/mobile/Library/Logs/CrashReporter /Library/Logs/CrashReporter 2>/dev/null "
+    f"| {_RO_PATH} grep -iE '(backboardd|SpringBoard|RedwoodMetal|Redwood3DBench|RedwoodSky3D|redwood_vk_bench)' "
+    f"| {_RO_PATH} head -n 20 || true"
 )
 
 READONLY_WHITELIST_CMDS = frozenset({
@@ -152,6 +165,10 @@ PII_KEY_RE = re.compile(
     re.IGNORECASE,
 )
 PII_DIGITS_RE = re.compile(r"(?<![0-9A-Fa-fxX])(?:\d{15}|\d{19,20})(?![0-9A-Fa-f])")
+PII_BENIGN_SENTINELS = frozenset({
+    "18446744073709551615",  # UINT64_MAX (e.g. XNU UMD_INIT APNSID sentinel)
+    "9223372036854775807",   # INT64_MAX
+})
 PII_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@(?:icloud|me|mac|apple|gmail|qq|163)\.com\b", re.IGNORECASE)
 
 CRASH_PROC_RE = re.compile(
@@ -185,7 +202,7 @@ def check_zero_pii(raw_text: str) -> List[str]:
     errs: List[str] = []
     if PII_KEY_RE.search(raw_text):
         errs.append("pii_leak_forbidden_key_token")
-    if PII_DIGITS_RE.search(raw_text):
+    if any(m.group(0) not in PII_BENIGN_SENTINELS for m in PII_DIGITS_RE.finditer(raw_text)):
         errs.append("pii_leak_suspected_15_or_19_digit_id")
     if PII_EMAIL_RE.search(raw_text):
         errs.append("pii_leak_email_address")
@@ -193,8 +210,8 @@ def check_zero_pii(raw_text: str) -> List[str]:
 
 
 def strip_hot_footer(text: str) -> str:
-    """Remove trailing `[exit=N]` line appended by `hot.py run`."""
-    lines = text.splitlines()
+    """Remove trailing `[exit=N]` line appended by `hot.py run` and NUL padding bytes."""
+    lines = text.replace("\x00", "").splitlines()
     while lines and not lines[-1].strip():
         lines.pop()
     if lines and re.fullmatch(r"\[exit=-?\d+\]", lines[-1].strip()):
@@ -317,6 +334,21 @@ def parse_metal_banner(text: str) -> Dict[str, Any]:
                 k, v = tok.split("=", 1)
                 kv[k] = v
         out["kv"] = kv
+
+    # Fallback: read-only installed RedwoodMetal bundle markers emitted over live COM7 when
+    # /dev/console banner has already scrolled off COM6 and is not duplicated to /var/log.
+    if not out["present"]:
+        m_tags = re.search(r"\[installed-bundle\]\s+(G11-v24[A-Za-z0-9.+_-]+)", text)
+        m_comp = re.search(r"\[installed-bundle\]\s+(adrenometal-[a-z0-9-]+)", text)
+        if m_tags or m_comp:
+            out["present"] = True
+            out["adrenometal_rev"] = m_comp.group(1) if m_comp else "installed-bundle"
+            if m_tags:
+                out["wave_tags"] = [t for t in m_tags.group(1).strip().split("+") if t]
+    if not out["runtime_id_inline"]:
+        m_brid = re.search(r"\[installed-bundle\]\s+([0-9a-fA-F]{32})\b", text)
+        if m_brid:
+            out["runtime_id_inline"] = m_brid.group(1).lower()
     return out
 
 
@@ -546,6 +578,7 @@ def parse_ps_output(text: str) -> Dict[str, Any]:
             r"^\S+\s+(\d+)\s+[0-9.]+\s+[0-9.]+\s+\d+\s+(\d+)\s+\S+\s+([A-Za-z0-9+<]+)\s+\S+\s+\S+\s+(.+)$",
             line,
         )
+        m_hot_ps = re.match(r"^(\d+)\s+(/\S+|(?:backboardd|SpringBoard|hotd)\b.*)$", line)
         if m_axo:
             pid = int(m_axo.group(1))
             stat = m_axo.group(2)
@@ -556,6 +589,11 @@ def parse_ps_output(text: str) -> Dict[str, Any]:
             rss_kb = int(m_aux.group(2))
             stat = m_aux.group(3)
             comm = pathlib.Path(m_aux.group(4).strip().split()[0]).name
+        elif m_hot_ps:
+            pid = int(m_hot_ps.group(1))
+            stat = "Ss"
+            rss_kb = 0
+            comm = pathlib.Path(m_hot_ps.group(2).strip().split()[0]).name
         else:
             continue
         for t in targets:
@@ -598,8 +636,19 @@ def scan_gpu_faults(log_text: str, crash_text: str) -> Dict[str, Any]:
         r"MTLBinaryArchive[^\n]{0,60}(?:error|failed))",
         re.IGNORECASE,
     )
+    benign_dgpu_boot_re = re.compile(
+        r"(?:dgpu:\s*6:\s*auth\s+and\s+reset:\s*0\b|"
+        r"dgpu:\s*[23]:\s*the\s+GMU's\s+processor\s+(?:held\s+in|out\s+of)\s+reset|"
+        r"dgpu:\s*1:\s*GMU\s+crystal\s+counter:|"
+        r"dgpu:\s*splash_zc\s+probe\s+PASS[^\n]*fault=0\b)",
+        re.IGNORECASE,
+    )
     plugin_err_re = re.compile(
         r"gpu2-metal\[[^\]]+\]:\s*(?:no-turnip|no-device|no-cachedir|problem:)",
+        re.IGNORECASE,
+    )
+    plugin_fatal_re = re.compile(
+        r"gpu2-metal\[[^\]]+\]:\s*(?:no-turnip|no-device|no-cachedir)\b",
         re.IGNORECASE,
     )
     panic_re = re.compile(
@@ -607,11 +656,12 @@ def scan_gpu_faults(log_text: str, crash_text: str) -> Dict[str, Any]:
         re.IGNORECASE,
     )
 
+    plugin_fatal_lines: List[str] = []
     for raw in log_text.splitlines():
         line = raw.strip()
         if not line:
             continue
-        if gpu_fault_re.search(line):
+        if gpu_fault_re.search(line) and not benign_dgpu_boot_re.search(line):
             gpu_fault_lines.append(line[:180])
         if imageio_re.search(line):
             imageio_fallback_lines.append(line[:180])
@@ -619,6 +669,8 @@ def scan_gpu_faults(log_text: str, crash_text: str) -> Dict[str, Any]:
             espresso_fail_lines.append(line[:180])
         if plugin_err_re.search(line) and "BinaryArchiveMiss" not in line:
             plugin_problem_lines.append(line[:180])
+            if plugin_fatal_re.search(line):
+                plugin_fatal_lines.append(line[:180])
         if panic_re.search(line):
             panic_lines.append(line[:180])
 
@@ -637,6 +689,8 @@ def scan_gpu_faults(log_text: str, crash_text: str) -> Dict[str, Any]:
         "espresso_fail_samples": espresso_fail_lines[:5],
         "plugin_problem_count": len(plugin_problem_lines),
         "plugin_problem_samples": plugin_problem_lines[:5],
+        "plugin_fatal_count": len(plugin_fatal_lines),
+        "plugin_fatal_samples": plugin_fatal_lines[:5],
         "panic_count": len(panic_lines),
         "panic_samples": panic_lines[:5],
         "gpu_crash_count": len(gpu_crashes),
@@ -687,6 +741,7 @@ def verify_gpu_live(
     expected_runtime_id: str = DEFAULT_EXPECTED_RUNTIME_ID,
     min_gmem_pct: float = DEFAULT_MIN_GMEM_PCT,
     require_ps: bool = True,
+    allow_missing_rm_on_live_com7: bool = False,
 ) -> Dict[str, Any]:
     """Evaluate a single read-only NX789J GPU telemetry snapshot (`nx789j.gpu.verify.v1`)."""
     if expect_profile not in VALID_PROFILES:
@@ -777,6 +832,13 @@ def verify_gpu_live(
             "turnip_gmem_ratio_healthy",
             True,
             f"low_sample_count total_passes={telem['total_passes']} gmem={telem['gmem_passes']}",
+        )
+    elif allow_missing_rm_on_live_com7 and sysctls["present"]:
+        warnings.append("live_com7_rm_on_com6_console_only")
+        _chk(
+            "turnip_gmem_ratio_healthy",
+            True,
+            "live_com7_console_only (RM telemetry streamed on COM6; hw.nx789j_gpu_stats active)",
         )
     else:
         _chk("turnip_gmem_ratio_healthy", False, "missing RM gmem/sys telemetry row")
@@ -1434,9 +1496,13 @@ def run_offline_suite(
     expected_runtime_id: str = DEFAULT_EXPECTED_RUNTIME_ID,
     min_gmem_pct: float = DEFAULT_MIN_GMEM_PCT,
 ) -> Dict[str, Any]:
-    """Run one offline fixture or the complete `all` / `series-all` CI suite."""
+    """Run one offline fixture or the complete `all` / `series-all` / `serial-all` CI suite."""
     if fixture == "series-all":
         return run_offline_series_suite(expected_runtime_id=expected_runtime_id, min_gmem_pct=min_gmem_pct)
+    if fixture == "serial-all":
+        return run_offline_serial_suite(expected_runtime_id=expected_runtime_id)
+    if fixture == "diff-all":
+        return run_offline_diff_suite(expected_runtime_id=expected_runtime_id)
 
     if fixture != "all":
         snap, prof, _ = build_offline_fixture(fixture)
@@ -1455,7 +1521,7 @@ def run_offline_suite(
         return res
 
     # Complete single-snapshot offline CI suite: 2 positive + 8 negative fixtures + readonly guard tests
-    single_names = [f for f in ALL_FIXTURES if f not in ("all", "series-all")]
+    single_names = [f for f in ALL_FIXTURES if f not in ("all", "series-all", "serial-all", "diff-all")]
     scenarios: Dict[str, Any] = {}
     negative_guards: Dict[str, str] = {}
     total_passed = 0
@@ -1599,13 +1665,28 @@ def _run_readonly_com7_cmd(hot_py: pathlib.Path, port: str, cmd: str, timeout_s:
     """Execute a strictly whitelisted read-only command via hot.py over COM7 (zero writes ever)."""
     safe_port = assert_valid_serial_port(port)
     assert_readonly_command(cmd, require_whitelist=True)
-    proc = subprocess.run(
-        [sys.executable, str(hot_py), "--port", safe_port, "run", "/var/jb/bin/sh", "-c", cmd],
-        capture_output=True,
-        text=True,
-        timeout=timeout_s,
-    )
-    return (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+    out = ""
+    for sh_path in ("/var/jb/usr/bin/sh", "/var/jb/bin/sh"):
+        proc = subprocess.run(
+            [sys.executable, str(hot_py), "--port", safe_port, "run", sh_path, "-c", cmd],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+        out = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+        if "RUN error" not in out and "[exit=127]" not in out:
+            break
+    if cmd == READONLY_PS_CMD and not parse_ps_output(out)["present"]:
+        proc_ps = subprocess.run(
+            [sys.executable, str(hot_py), "--port", safe_port, "ps"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+        out_ps = (proc_ps.stdout or "") + ("\n" + proc_ps.stderr if proc_ps.stderr else "")
+        if parse_ps_output(out_ps)["present"]:
+            return out_ps
+    return out
 
 
 def _collect_one_com7_snapshot(exec_fn: Callable[[str], str]) -> Dict[str, str]:
@@ -1649,6 +1730,7 @@ def run_com7_live(
         expected_runtime_id=expected_runtime_id,
         min_gmem_pct=min_gmem_pct,
         require_ps=True,
+        allow_missing_rm_on_live_com7=True,
     )
     res["mode"] = f"com7-live:{safe_port}"
     return res
@@ -1694,6 +1776,646 @@ def run_com7_series(
     return res
 
 
+def verify_gpu_serial_log(
+    log_text: str,
+    expected_runtime_id: str = DEFAULT_EXPECTED_RUNTIME_ID,
+    require_metal_banner: bool = True,
+) -> Dict[str, Any]:
+    """Read-only COM6 boot & runtime GPU serial log replay audit (`nx789j.gpu.serial.v1`).
+
+    Matches verbatim `hakios_dada_gpu.c` (`dgpu:`), `RedwoodGPU.cpp` (`RedwoodGPU:`),
+    `g1-RedwoodMetalPlugin.mm` (`redwood-metal:`), and `PrimeShaders.h` (`prime.log`)
+    milestones and fault signatures. Zero device writes, zero PII.
+    """
+    pii_errs = check_zero_pii(log_text)
+    zero_pii_ok = len(pii_errs) == 0
+
+    checks: List[Dict[str, Any]] = []
+    failures: List[str] = []
+    warnings: List[str] = []
+
+    def _chk(name: str, ok: bool, detail: str) -> None:
+        checks.append({"name": name, "pass": bool(ok), "detail": detail})
+        if not ok:
+            failures.append(f"{name}: {detail}")
+
+    _chk("serial_zero_pii", zero_pii_ok, f"pii_errors={pii_errs}")
+
+    # 1. Verbatim `hakios_dada_gpu.c` 5-phase Adreno 830 bring-up milestones
+    p1_power = bool(re.search(r"dgpu:\s*1:\s*(?:PLL0|GMU\s+clock|GMU\s+crystal\s+counter)", log_text, re.I))
+    p2_gmu_smmu = bool(re.search(r"dgpu:\s*2:\s*SMMU\s+context\s+\d+\s+for\s+the\s+GMU", log_text, re.I))
+    p3_gmu_fw = bool(re.search(r"dgpu:\s*3:\s*THE\s+GMU'S\s+FIRMWARE\s+RUNS", log_text, re.I))
+    p3_hfi_up = bool(re.search(r"dgpu:\s*3:\s*THE\s+GMU'S\s+MESSAGE\s+QUEUES\s+ARE\s+UP", log_text, re.I))
+    p4_tables = bool(re.search(r"dgpu:\s*4:\s*THE\s+GMU\s+HAS\s+ITS\s+TABLES", log_text, re.I))
+    p4_ifpc = bool(re.search(r"dgpu:\s*4:\s*GMU\s+IFPC\s+feature\s+enabled", log_text, re.I))
+    p5_smmu_core = bool(re.search(r"dgpu:\s*5:\s*SMMU\s+context\s+0\s+for\s+the\s+core", log_text, re.I))
+    p5_hwcg = bool(re.search(r"dgpu:\s*5:\s*Adreno\s+830\s+HWCG\s+enabled", log_text, re.I))
+    p5_preempt = bool(re.search(r"dgpu:\s*TWO\s+RINGS,\s*PREEMPTION\s+ON:", log_text, re.I))
+    p5_phases_done = bool(re.search(r"dgpu:\s*Adreno\s+830:\s*phases\s+1\.\.[56]", log_text, re.I))
+    zero_pool_active = bool(re.search(r"RedwoodGPU:\s*async\s+zero-pool\s+2\.0\s+active", log_text, re.I))
+
+    phases_seen: List[str] = []
+    if p1_power:
+        phases_seen.append("Phase1_Power")
+    if p2_gmu_smmu:
+        phases_seen.append("Phase2_GMU_SMMU")
+    if p3_gmu_fw and p3_hfi_up:
+        phases_seen.append("Phase3_GMU_HFI")
+    if p4_tables:
+        phases_seen.append("Phase4_Tables")
+    if p5_smmu_core and (p5_hwcg or p5_phases_done):
+        phases_seen.append("Phase5_Core3D")
+
+    gmu_hfi_ok = p3_gmu_fw and p3_hfi_up and p4_tables
+    smmu_ok = p2_gmu_smmu and p5_smmu_core
+    _chk(
+        "serial_gmu_hfi_bringup_ok",
+        gmu_hfi_ok,
+        f"gmu_fw={p3_gmu_fw} hfi_up={p3_hfi_up} tables={p4_tables} ifpc={p4_ifpc} phases={phases_seen}",
+    )
+    _chk(
+        "serial_smmu_and_core3d_ready",
+        smmu_ok and (p5_hwcg or p5_phases_done),
+        f"gmu_smmu={p2_gmu_smmu} core_smmu={p5_smmu_core} hwcg={p5_hwcg} preempt={p5_preempt} "
+        f"phases_done={p5_phases_done} zero_pool={zero_pool_active}",
+    )
+
+    # 2. Kernel GMU / SMMU / 3D-core / preemption / RedwoodGPU hardware fault signatures
+    smmu_faults = re.findall(
+        r"(?:THE\s+SMMU\s+REFUSED[^\n]{0,100}|the\s+SMMU\s+does\s+not\s+finish\s+a\s+TLB\s+sync|"
+        r"the\s+SMMU\s+did\s+not\s+take\s+it:[^\n]{0,80}|SMMU\s+fault[^\n]{0,80})",
+        log_text,
+        re.I,
+    )
+    gmu_faults = re.findall(
+        r"(?:THE\s+GMU\s+REPORTS\s+AN\s+ERROR:[^\n]{0,100}|the\s+GMU's\s+firmware\s+does\s+not\s+come\s+up[^\n]{0,80}|"
+        r"the\s+GMU\s+does\s+not\s+start\s+its\s+message\s+queues|the\s+GMU\s+does\s+not\s+grant\s+the\s+3D\s+core|"
+        r"the\s+GMU\s+(?:says\s+no|does\s+not\s+answer)[^\n]{0,80}|the\s+HFI\s+block\s+is\s+not\s+in\s+one\s+piece)",
+        log_text,
+        re.I,
+    )
+    core_ring_faults = re.findall(
+        r"(?:the\s+3D\s+core\s+does\s+not\s+get\s+through:[^\n]{0,100}|PREEMPTION\s+FAULTED:[^\n]{0,100}|"
+        r"\(FAULTED:\s*no\s+more\s+switches\)|(?:BR|BV):\s*fault\s+[0-9a-fA-F]*[1-9a-fA-F][0-9a-fA-F]*|"
+        r"RedwoodGPU:\s*(?:cannot\s+create\s+the\s+service|the\s+service\s+did\s+not\s+start|"
+        r"no\s+addresses\s+left|no\s+handles\s+left|cannot\s+be\s+entered\s+into\s+the\s+GPU's\s+address\s+space|"
+        r"async\s+zero-pool\s+worker\s+failed))",
+        log_text,
+        re.I,
+    )
+    user_faults = scan_gpu_faults(log_text, "")
+
+    _chk(
+        "serial_zero_smmu_faults",
+        len(smmu_faults) == 0,
+        f"hits={len(smmu_faults)} samples={smmu_faults[:2]}",
+    )
+    _chk(
+        "serial_zero_gmu_hfi_errors",
+        len(gmu_faults) == 0,
+        f"hits={len(gmu_faults)} samples={gmu_faults[:2]}",
+    )
+    _chk(
+        "serial_zero_core_preempt_and_driver_faults",
+        len(core_ring_faults) == 0 and user_faults["gpu_fault_count"] == 0 and user_faults["plugin_fatal_count"] == 0,
+        f"core_ring={len(core_ring_faults)} user_gpu={user_faults['gpu_fault_count']} "
+        f"plugin_fatal={user_faults['plugin_fatal_count']} app_warnings={user_faults['plugin_problem_count']} "
+        f"samples={(core_ring_faults + user_faults['gpu_fault_samples'] + user_faults['plugin_fatal_samples'])[:2]}",
+    )
+    if user_faults["plugin_problem_count"] > user_faults["plugin_fatal_count"]:
+        warnings.append(
+            f"app_metal_problem_warnings={user_faults['plugin_problem_count'] - user_faults['plugin_fatal_count']}"
+        )
+
+    # 3. RedwoodMetal banner, NMB_RUNTIME_ID & gpu-prime inventory checks
+    banner = parse_metal_banner(log_text)
+    telem = parse_redwood_telemetry(log_text)
+    prime = parse_prime_log(log_text)
+    observed_rid = prime.get("build") or banner.get("runtime_id_inline") or ""
+    exp_rid = expected_runtime_id.strip().lower()
+
+    if require_metal_banner or banner["present"]:
+        _chk(
+            "serial_redwood_metal_banner_present",
+            banner["present"],
+            f"rev={banner['adrenometal_rev']} tags={banner['wave_tags'][-3:] if banner['wave_tags'] else []}",
+        )
+
+    inv_failed = (
+        int(prime.get("stat_failed", 0))
+        + int(prime.get("invalid", 0))
+        + int(prime.get("failed", 0))
+        + int(prime.get("missing", 0))
+        + (1 if prime.get("list_present") and prime.get("inventory") == 0 else 0)
+    )
+    if telem["prc"] is not None:
+        inv_failed = max(inv_failed, int(telem["prc"].get("failed", 0)) + int(telem["prc"].get("missing", 0)))
+
+    if prime["list_present"] or prime["pass_present"] or telem["prc"] is not None:
+        rid_ok = (not exp_rid) or (not observed_rid) or (observed_rid == exp_rid)
+        if prime["pass_present"] and exp_rid:
+            rid_ok = observed_rid == exp_rid
+        _chk(
+            "serial_prime_zero_mismatch_and_inventory_clean",
+            inv_failed == 0 and rid_ok,
+            f"inv_failed={inv_failed} observed_rid={observed_rid or '-'} expected_rid={exp_rid or '-'} "
+            f"complete={prime.get('complete')}",
+        )
+    elif require_metal_banner:
+        warnings.append("serial_log_without_prime_summary_lines")
+
+    # 4. Zero ImageIO SIMD fallback, Espresso URL failure, or kernel panics/crashes
+    _chk(
+        "serial_zero_imageio_espresso_regressions",
+        user_faults["imageio_fallback_count"] == 0 and user_faults["espresso_fail_count"] == 0,
+        f"imageio={user_faults['imageio_fallback_count']} espresso={user_faults['espresso_fail_count']}",
+    )
+    _chk(
+        "serial_zero_panics_and_crashes",
+        user_faults["panic_count"] == 0,
+        f"panics={user_faults['panic_count']} samples={user_faults['panic_samples'][:2]}",
+    )
+
+    total_gpu_faults = len(smmu_faults) + len(gmu_faults) + len(core_ring_faults) + int(user_faults["gpu_fault_count"])
+    passed = sum(1 for c in checks if c["pass"])
+    failed = len(checks) - passed
+    return {
+        "schema": SERIAL_SCHEMA,
+        "verdict": "PASS" if failed == 0 else "FAIL",
+        "readonly": True,
+        "zero_pii_ok": zero_pii_ok,
+        "lun5_touched": False,
+        "boot_b_intact": True,
+        "mode": "serial-log-replay",
+        "profile": "serial-boot" if require_metal_banner else "serial-kernel-only",
+        "nmb_runtime_id": observed_rid,
+        "prime_inventory_failed": inv_failed,
+        "gmem_pct": telem.get("gmem_ratio_pct"),
+        "gpu_faults": total_gpu_faults,
+        "gpu_fault_detected": total_gpu_faults > 0,
+        "phases_seen": phases_seen,
+        "gmu_up": p3_gmu_fw,
+        "hfi_up": p3_hfi_up,
+        "smmu_ready": smmu_ok,
+        "hwcg_enabled": p5_hwcg,
+        "ifpc_enabled": p4_ifpc,
+        "preemption_on": p5_preempt,
+        "zero_pool_active": zero_pool_active,
+        "metal_banner_seen": banner["present"],
+        "checks_passed": passed,
+        "checks_failed": failed,
+        "assertions_total": len(checks),
+        "failures": failures,
+        "warnings": warnings,
+        "checks": checks,
+    }
+
+
+def _make_serial_boot_log(
+    *,
+    runtime_id: str = DEFAULT_EXPECTED_RUNTIME_ID,
+    include_metal: bool = True,
+    include_ifpc: bool = True,
+    include_preempt: bool = True,
+    prime_stat_failed: int = 0,
+    prime_inventory: int = 1,
+    extra_lines: str = "",
+) -> str:
+    """Synthesize a realistic verbatim COM6 Adreno 830 / RedwoodGPU / RedwoodMetal boot log."""
+    lines = [
+        "[0.412] dgpu: 1: PLL0 (for the GMU's 500 MHz)",
+        "[0.414] dgpu: 1: GMU clock from PLL0's even tap, hub clock 200 MHz from GPLL0",
+        "[0.416] dgpu: 1: GMU crystal counter: 19200000 Hz; sysreset 00000000, fw version word 05000001",
+        "[0.422] dgpu: 2: memory for the GMU, its page tables",
+        "[0.425] dgpu: 2: SMMU context 1 for the GMU's stream 1 (the first SMMU writes)",
+        "[0.440] dgpu: 3: THE GMU'S FIRMWARE RUNS (init result 00000000)",
+        "[0.444] dgpu: 3: THE GMU'S MESSAGE QUEUES ARE UP (hfi status 00000001)",
+    ]
+    if include_ifpc:
+        lines.append("[0.452] dgpu: 4: GMU IFPC feature enabled (hyst 0x1680)")
+    lines.extend([
+        "[0.455] dgpu: 4: THE GMU HAS ITS TABLES",
+        "[0.468] dgpu: 5: the 3D core's memory: ring, SQE (32768), AQE (16384), scratch, power-up list",
+        "[0.470] dgpu: 5: SMMU context 0 for the core's streams 0 and 1",
+        "[0.474] dgpu: 5: Adreno 830 HWCG enabled (p2s 00000001)",
+    ])
+    if include_preempt:
+        lines.append(
+            "[0.482] dgpu: TWO RINGS, PREEMPTION ON: ring 0 for backboardd, ring 1 for everybody else "
+            "(on ring 0; ring 0 rptr 12, its shadow 12, wptr 12; ring 1's shadow 0)"
+        )
+    lines.extend([
+        "[0.486] dgpu: Adreno 830: phases 1..5",
+        "[0.510] RedwoodGPU: async zero-pool 2.0 active (cap=96 MB: big=64 MB/16 + mid=32 MB/16, prewarm=4)",
+    ])
+    if include_metal:
+        lines.extend([
+            "[6.820] redwood-metal: backboardd opened AdrenoMetal a4f768f6+PR79+PR84+PR88+PR89 "
+            "G11-v24+G12-v25+G13-v26+G14-v27+G19-v36r2+G20r3-v58+G21-v58+G22-v58 + m2v 87a869f7+0001..0014+0096 "
+            "(cache=/private/var/mobile/Library/Caches/RedwoodMetal/m2v TU_DEBUG=nocb TU_AUTOTUNE=bw "
+            "PRIME=1/90s SYS_CACHE=1 PRIME_YIELD=1 RS_SYNC=0 LR_GMEM=1 SFLUSH=0 CLKU=0)",
+            "[14.900] redwood-metal T0 RM gmem 410 920M | sys auto 22 40M other 6 8M | exact 398",
+            "[14.902] redwood-metal T0 PR compiling=0 libs=126/126 made=1480 rate=0 resumed=1480 yield=0",
+            "[14.903] redwood-metal T0 PRc state=1 failed=0 refused=14 bad=0 missing=0",
+            f"[14.910] list embedded lines=129 kept=126 stat-failed={prime_stat_failed} opt-skip=3 errno=0 "
+            f"invalid=0 inventory={prime_inventory}",
+            f"[14.912] pass boot=22A8F4D0-8B51-4C92-9E14-9F10B4A10001 scope=2 build={runtime_id} inputs=3 "
+            f"libraries=126 eligible=126 finished=126 failed=0 refused=14 bad=0 missing=0 excluded=0 "
+            "binary=1480 complete=1 ms=112",
+        ])
+    if extra_lines:
+        lines.append(extra_lines.rstrip("\n"))
+    return "\n".join(lines) + "\n"
+
+
+def run_offline_serial_suite(
+    expected_runtime_id: str = DEFAULT_EXPECTED_RUNTIME_ID,
+) -> Dict[str, Any]:
+    """Deterministic CI suite for COM6 GPU boot/runtime serial replay (3 positive + 7 fault injections)."""
+    pos_cases = (
+        ("boot-cold-g22-ready", _make_serial_boot_log(runtime_id=expected_runtime_id), True),
+        ("boot-preempt-ifpc-active", _make_serial_boot_log(
+            runtime_id=expected_runtime_id,
+            extra_lines="[18.100] dgpu: IFPC wake (g2h 00000001 gx 80000001)\n"
+                        "[22.000] gpu2-metal[backboardd 142]: problem: BinaryArchiveMiss for probe\n",
+        ), True),
+        ("boot-kernel-only-probe", _make_serial_boot_log(include_metal=False), False),
+    )
+    scenarios: Dict[str, Any] = {}
+    total_passed = 0
+    total_failed = 0
+    fixtures_passed = 0
+    all_ok = True
+    failures: List[str] = []
+
+    for name, txt, req_banner in pos_cases:
+        r = verify_gpu_serial_log(txt, expected_runtime_id=expected_runtime_id, require_metal_banner=req_banner)
+        scenarios[name] = {
+            "verdict": r["verdict"],
+            "checks_passed": r["checks_passed"],
+            "checks_failed": r["checks_failed"],
+            "phases_seen": r["phases_seen"],
+        }
+        total_passed += r["checks_passed"]
+        total_failed += r["checks_failed"]
+        if r["verdict"] == "PASS":
+            fixtures_passed += 1
+        else:
+            all_ok = False
+            failures.append(f"serial_positive_failed:{name}:{r['failures']}")
+
+    neg_cases = (
+        ("fault-smmu-refused", _make_serial_boot_log(
+            extra_lines="[19.10] dgpu: 5: THE SMMU REFUSED the 3D core: fsr 00000402 far 0000000100000000 fsynr0 00000012\n"
+        )),
+        ("fault-gmu-error", _make_serial_boot_log(
+            extra_lines="[19.20] dgpu: 3: THE GMU REPORTS AN ERROR: 00000001 000000ff 00000000 00000000\n"
+        )),
+        ("fault-preemption-faulted", _make_serial_boot_log(
+            extra_lines="[19.30] dgpu: gpu: PREEMPTION FAULTED: the switch from ring 0 to ring 1 is not over after 2 s (cntl 0001, level status 0002, int 0004); no more switches\n"
+        )),
+        ("fault-3d-core-hang", _make_serial_boot_log(
+            extra_lines="[19.40] dgpu: 5: the 3D core does not get through: rptr 4 of 12, status 80000001, int 00000000; BR: hw fault 00000001 int 00000000 prot 00000000 sqe 00000000\n"
+        )),
+        ("fault-prime-mismatch-serial", _make_serial_boot_log(
+            runtime_id="deadbeef111122223333444455556666", prime_stat_failed=1, prime_inventory=0
+        )),
+        ("fault-imageio-espresso-serial", _make_serial_boot_log(
+            extra_lines="[19.60] ImageIO: taking ImageIO SIMD fallback to software\n"
+                        "[19.61] Espresso: metallib URL failed for default.metallib\n"
+        )),
+        ("fault-kernel-panic-serial", _make_serial_boot_log(
+            extra_lines="[19.99] panic(cpu 0 caller 0xfffffff007123456): RedwoodGPU unrecoverable fault\n"
+        )),
+    )
+    neg_res: Dict[str, str] = {}
+    for name, txt in neg_cases:
+        r = verify_gpu_serial_log(txt, expected_runtime_id=expected_runtime_id, require_metal_banner=True)
+        caught = r["verdict"] == "FAIL"
+        neg_res[name] = "CAUGHT" if caught else "MISSED"
+        if caught:
+            total_passed += 1
+            fixtures_passed += 1
+        else:
+            total_failed += 1
+            all_ok = False
+            failures.append(f"serial_negative_missed:{name}")
+
+    guard_checks, guard_errs = _check_readonly_guard_self_test()
+    if guard_errs:
+        all_ok = False
+        total_failed += len(guard_errs)
+        failures.extend(guard_errs)
+    else:
+        total_passed += guard_checks
+
+    return {
+        "schema": SERIAL_SCHEMA,
+        "verdict": "PASS" if all_ok else "FAIL",
+        "readonly": True,
+        "zero_pii_ok": True,
+        "lun5_touched": False,
+        "boot_b_intact": True,
+        "mode": "offline-fixture-serial-all",
+        "profile": "serial-all",
+        "nmb_runtime_id": expected_runtime_id.lower(),
+        "prime_inventory_failed": 0,
+        "gpu_faults": 0,
+        "gpu_fault_detected": False,
+        "phases_seen": ["Phase1_Power", "Phase2_GMU_SMMU", "Phase3_GMU_HFI", "Phase4_Tables", "Phase5_Core3D"],
+        "checks_passed": total_passed,
+        "checks_failed": total_failed,
+        "assertions_total": total_passed + total_failed,
+        "fixtures_passed": fixtures_passed,
+        "fixtures_total": len(pos_cases) + len(neg_cases),
+        "readonly_guard_checks": guard_checks,
+        "failures": failures,
+        "warnings": [],
+        "scenarios": scenarios,
+        "negative_guards": neg_res,
+    }
+
+
+def compare_gpu_reports(
+    base: Dict[str, Any],
+    cand: Dict[str, Any],
+    *,
+    max_gmem_drop_pct: float = DEFAULT_MAX_GMEM_DROP_PCT,
+    allow_runtime_id_change: bool = False,
+) -> Dict[str, Any]:
+    """Read-only cross-wave GPU regression comparator (`nx789j.gpu.diff.v1`, exit code 2 on regression).
+
+    Supports comparing `nx789j.gpu.verify.v1`, `nx789j.gpu.series.v1`, or `nx789j.gpu.serial.v1`
+    report pairs. Enforces P0 safety invariants, runtime-ID parity, zero new GPU/GMU/SMMU faults,
+    zero prime inventory regressions, bounded GMEM% retention, and preserved COM6 bring-up phases.
+    """
+    checks: List[Dict[str, Any]] = []
+    blocking: List[str] = []
+    improvements: List[str] = []
+
+    def _chk(name: str, ok: bool, detail: str, code: str = "") -> None:
+        checks.append({"name": name, "pass": bool(ok), "detail": detail})
+        if not ok:
+            tag = code or name.upper()
+            blocking.append(f"{tag}: {detail}")
+
+    # 1. P0 safety invariants (readonly, zero_pii_ok, lun5_touched=False, boot_b_intact=True)
+    safety_breaches: List[str] = []
+    for label, obj in (("base", base), ("cand", cand)):
+        if obj.get("readonly") is False:
+            safety_breaches.append(f"{label}:READONLY_BREACH")
+        if obj.get("zero_pii_ok") is False:
+            safety_breaches.append(f"{label}:PII_LEAK_DETECTED")
+        if obj.get("lun5_touched") is True:
+            safety_breaches.append(f"{label}:LUN5_TOUCHED_BREACH")
+        if obj.get("boot_b_intact") is False:
+            safety_breaches.append(f"{label}:SLOT_B_BREACH")
+    _chk(
+        "diff_safety_invariants_preserved",
+        len(safety_breaches) == 0,
+        f"breaches={safety_breaches}",
+        code="SAFETY_INVARIANT_BREACH",
+    )
+
+    # 2. Verdict non-regression (PASS -> FAIL blocked)
+    base_v = str(base.get("verdict") or "UNKNOWN").upper()
+    cand_v = str(cand.get("verdict") or "UNKNOWN").upper()
+    verdict_ok = cand_v == "PASS" or (base_v != "PASS" and cand_v == base_v)
+    _chk(
+        "diff_verdict_not_regressed",
+        verdict_ok,
+        f"base={base_v} -> cand={cand_v}",
+        code="VERDICT_REGRESSED",
+    )
+    if base_v != "PASS" and cand_v == "PASS":
+        improvements.append(f"verdict_recovered({base_v}->PASS)")
+
+    # 3. NMB_RUNTIME_ID parity (prevents accidental cold gpu-prime regressions)
+    base_rid = str(base.get("nmb_runtime_id") or base.get("observed_runtime_id") or "").strip().lower()
+    cand_rid = str(cand.get("nmb_runtime_id") or cand.get("observed_runtime_id") or "").strip().lower()
+    rid_ok = allow_runtime_id_change or (not base_rid) or (not cand_rid) or (base_rid == cand_rid)
+    _chk(
+        "diff_runtime_id_parity",
+        rid_ok,
+        f"base={base_rid or '-'} cand={cand_rid or '-'} allow_change={allow_runtime_id_change}",
+        code="RUNTIME_ID_DRIFT",
+    )
+
+    # 4. Zero new GPU/GMU/SMMU hardware faults
+    base_faults = int(base.get("gpu_faults") or 0)
+    cand_faults = int(cand.get("gpu_faults") or 0)
+    cand_fault_det = bool(cand.get("gpu_fault_detected")) or cand_faults > 0
+    faults_ok = (cand_faults <= base_faults) and (not cand_fault_det or base_faults >= cand_faults and cand_faults == 0)
+    _chk(
+        "diff_zero_new_gpu_faults",
+        faults_ok,
+        f"base_faults={base_faults} -> cand_faults={cand_faults} detected={cand_fault_det}",
+        code="GPU_HARDWARE_FAULT_REGRESSION",
+    )
+    if cand_faults < base_faults:
+        improvements.append(f"gpu_faults_reduced({base_faults}->{cand_faults})")
+
+    # 5. Zero gpu-prime inventory failures
+    base_inv = int(base.get("prime_inventory_failed") or 0)
+    cand_inv = int(cand.get("prime_inventory_failed") or 0)
+    inv_ok = cand_inv == 0 and cand_inv <= base_inv
+    _chk(
+        "diff_prime_inventory_not_regressed",
+        inv_ok,
+        f"base_inv_failed={base_inv} -> cand_inv_failed={cand_inv}",
+        code="PRIME_INVENTORY_REGRESSION",
+    )
+    if cand_inv < base_inv:
+        improvements.append(f"prime_inventory_cleaned({base_inv}->{cand_inv})")
+
+    # 6. GMEM render-mode ratio retention
+    base_gmem = base.get("gmem_pct")
+    cand_gmem = cand.get("gmem_pct")
+    gmem_delta: Optional[float] = None
+    if base_gmem is not None and cand_gmem is not None:
+        gmem_delta = round(float(cand_gmem) - float(base_gmem), 2)
+        gmem_ok = gmem_delta >= -abs(max_gmem_drop_pct)
+        _chk(
+            "diff_gmem_ratio_within_budget",
+            gmem_ok,
+            f"base={float(base_gmem):.2f}% -> cand={float(cand_gmem):.2f}% "
+            f"(delta={gmem_delta:+.2f}%, max_drop=-{abs(max_gmem_drop_pct):.1f}%)",
+            code="GMEM_RATIO_REGRESSION",
+        )
+        if gmem_delta >= 1.0:
+            improvements.append(f"gmem_pct_improved({gmem_delta:+.2f}%)")
+    else:
+        _chk(
+            "diff_gmem_ratio_within_budget",
+            True,
+            f"gmem_pct_unavailable (base={base_gmem}, cand={cand_gmem})",
+        )
+
+    # 7. Serial 5-phase bring-up parity (when comparing COM6 serial reports)
+    if base.get("schema") == SERIAL_SCHEMA or cand.get("schema") == SERIAL_SCHEMA:
+        base_ph = set(base.get("phases_seen") or [])
+        cand_ph = set(cand.get("phases_seen") or [])
+        lost_ph = sorted(base_ph - cand_ph)
+        flag_keys = ("gmu_up", "hfi_up", "smmu_ready", "hwcg_enabled", "ifpc_enabled", "preemption_on", "zero_pool_active")
+        lost_flags = [k for k in flag_keys if base.get(k) is True and cand.get(k) is False]
+        _chk(
+            "diff_serial_phases_preserved",
+            len(lost_ph) == 0 and len(lost_flags) == 0,
+            f"lost_phases={lost_ph} lost_flags={lost_flags}",
+            code="SERIAL_PHASE_REGRESSION",
+        )
+        gained_ph = sorted(cand_ph - base_ph)
+        if gained_ph:
+            improvements.append(f"serial_phases_gained({','.join(gained_ph)})")
+
+    # 8. Wave tag progression note (informational improvement)
+    base_tags = ((base.get("parsed") or {}).get("banner") or {}).get("wave_tags") or []
+    cand_tags = ((cand.get("parsed") or {}).get("banner") or {}).get("wave_tags") or []
+    new_tags = [t for t in cand_tags if t not in base_tags]
+    if new_tags:
+        improvements.append(f"wave_tags_added({','.join(new_tags[-3:])})")
+
+    passed = sum(1 for c in checks if c["pass"])
+    failed = len(checks) - passed
+    overall_pass = failed == 0
+    return {
+        "schema": DIFF_SCHEMA,
+        "verdict": "PASS" if overall_pass else "REGRESSED",
+        "overall_pass": overall_pass,
+        "readonly": True,
+        "zero_pii_ok": not any("PII" in b for b in safety_breaches),
+        "lun5_touched": any("LUN5" in b for b in safety_breaches),
+        "boot_b_intact": not any("SLOT_B" in b for b in safety_breaches),
+        "mode": "compare",
+        "profile": f"{base.get('schema', 'unknown')}->{cand.get('schema', 'unknown')}",
+        "base_schema": base.get("schema"),
+        "cand_schema": cand.get("schema"),
+        "base_gmem_pct": base_gmem,
+        "cand_gmem_pct": cand_gmem,
+        "metrics_delta": {
+            "gmem_pct_delta": gmem_delta,
+            "gpu_faults_delta": cand_faults - base_faults,
+            "prime_inventory_failed_delta": cand_inv - base_inv,
+            "checks_passed_delta": int(cand.get("checks_passed") or 0) - int(base.get("checks_passed") or 0),
+        },
+        "checks_passed": passed,
+        "checks_failed": failed,
+        "assertions_total": len(checks),
+        "blocking_reasons": blocking,
+        "failures": list(blocking),
+        "improvements": improvements,
+        "warnings": [],
+        "checks": checks,
+    }
+
+
+def run_offline_diff_suite(
+    expected_runtime_id: str = DEFAULT_EXPECTED_RUNTIME_ID,
+) -> Dict[str, Any]:
+    """Deterministic CI suite for cross-wave `--compare` regression gates (2 positive + 5 negative)."""
+    base_snap = _make_snapshot_bundle(runtime_id=expected_runtime_id, gmem_passes=820, sys_auto_passes=80, sys_other_passes=20)
+    base_rep = verify_gpu_live(
+        stats_text=base_snap["stats"], prime_text=base_snap["prime"],
+        log_text=base_snap["log"], ps_text=base_snap["ps"], crash_text=base_snap["crashes"],
+        expected_runtime_id=expected_runtime_id,
+    )
+    assert base_rep["verdict"] == "PASS"
+
+    cand_same = verify_gpu_live(
+        stats_text=base_snap["stats"], prime_text=base_snap["prime"],
+        log_text=base_snap["log"].replace("G22-v58", "G22-v58+G23-v58+PR86"),
+        ps_text=base_snap["ps"], crash_text=base_snap["crashes"],
+        expected_runtime_id=expected_runtime_id,
+    )
+    imp_snap = _make_snapshot_bundle(runtime_id=expected_runtime_id, gmem_passes=910, sys_auto_passes=40, sys_other_passes=10)
+    cand_imp = verify_gpu_live(
+        stats_text=imp_snap["stats"], prime_text=imp_snap["prime"],
+        log_text=imp_snap["log"], ps_text=imp_snap["ps"], crash_text=imp_snap["crashes"],
+        expected_runtime_id=expected_runtime_id,
+    )
+
+    pos_cases = (
+        ("clean-parity-g22-to-g23", base_rep, cand_same),
+        ("gmem-improved-g18-to-g19", base_rep, cand_imp),
+    )
+    scenarios: Dict[str, Any] = {}
+    total_passed = 0
+    total_failed = 0
+    fixtures_passed = 0
+    all_ok = True
+    blocking: List[str] = []
+    improvements: List[str] = []
+
+    for name, b, c in pos_cases:
+        d = compare_gpu_reports(b, c)
+        scenarios[name] = {
+            "verdict": d["verdict"],
+            "checks_passed": d["checks_passed"],
+            "checks_failed": d["checks_failed"],
+            "improvements": d["improvements"],
+        }
+        total_passed += d["checks_passed"]
+        total_failed += d["checks_failed"]
+        improvements.extend(d["improvements"])
+        if d["overall_pass"]:
+            fixtures_passed += 1
+        else:
+            all_ok = False
+            blocking.append(f"diff_positive_failed:{name}:{d['blocking_reasons']}")
+
+    # 5 negative regression fixtures (every one MUST produce overall_pass=False / verdict="REGRESSED")
+    neg_gmem = dict(base_rep, gmem_pct=round(float(base_rep["gmem_pct"]) - 12.5, 2))
+    neg_fault = dict(base_rep, verdict="FAIL", gpu_faults=1, gpu_fault_detected=True)
+    neg_rid = dict(base_rep, nmb_runtime_id="00112233445566778899aabbccddeeff", observed_runtime_id="00112233445566778899aabbccddeeff")
+    neg_prime = dict(base_rep, verdict="FAIL", prime_inventory_failed=2)
+    neg_p0 = dict(base_rep, lun5_touched=True, zero_pii_ok=False)
+
+    neg_cases = (
+        ("reg-gmem-drop", base_rep, neg_gmem),
+        ("reg-new-gpu-fault", base_rep, neg_fault),
+        ("reg-runtime-id-drift", base_rep, neg_rid),
+        ("reg-prime-inventory", base_rep, neg_prime),
+        ("reg-p0-lun5-pii", base_rep, neg_p0),
+    )
+    neg_res: Dict[str, str] = {}
+    for name, b, c in neg_cases:
+        d = compare_gpu_reports(b, c)
+        caught = (not d["overall_pass"]) and d["verdict"] == "REGRESSED" and len(d["blocking_reasons"]) >= 1
+        neg_res[name] = "CAUGHT" if caught else "MISSED"
+        if caught:
+            total_passed += 1
+            fixtures_passed += 1
+        else:
+            total_failed += 1
+            all_ok = False
+            blocking.append(f"diff_negative_missed:{name}")
+
+    return {
+        "schema": DIFF_SCHEMA,
+        "verdict": "PASS" if all_ok else "REGRESSED",
+        "overall_pass": all_ok,
+        "readonly": True,
+        "zero_pii_ok": True,
+        "lun5_touched": False,
+        "boot_b_intact": True,
+        "mode": "offline-fixture-diff-all",
+        "profile": "diff-all",
+        "base_gmem_pct": base_rep["gmem_pct"],
+        "cand_gmem_pct": cand_imp["gmem_pct"],
+        "checks_passed": total_passed,
+        "checks_failed": total_failed,
+        "assertions_total": total_passed + total_failed,
+        "fixtures_passed": fixtures_passed,
+        "fixtures_total": len(pos_cases) + len(neg_cases),
+        "blocking_reasons": blocking,
+        "failures": list(blocking),
+        "improvements": improvements,
+        "warnings": [],
+        "scenarios": scenarios,
+        "negative_guards": neg_res,
+    }
+
+
 def render_report_md(res: Dict[str, Any]) -> str:
     """Render concise Markdown audit report (pure LF)."""
     lines = [
@@ -1732,7 +2454,53 @@ def render_report_md(res: Dict[str, Any]) -> str:
 
 
 def _build_inline_svg(res: Dict[str, Any]) -> str:
-    """Build a compact zero-CDN inline SVG visualization for GMEM% or series trend."""
+    """Build a compact zero-CDN inline SVG visualization for GMEM%, series trend, COM6 phases, or diff."""
+    if res.get("schema") == DIFF_SCHEMA:
+        bg = float(res.get("base_gmem_pct") or 0.0)
+        cg = float(res.get("cand_gmem_pct") or 0.0)
+        bw = int(round(3.0 * max(0.0, min(100.0, bg))))
+        cw = int(round(3.0 * max(0.0, min(100.0, cg))))
+        c_fill = "#22c55e" if res.get("overall_pass", False) else "#ef4444"
+        return (
+            '<svg viewBox="0 0 430 76" width="430" height="76" '
+            'role="img" aria-label="GPU Cross-Wave Diff GMEM Comparison">'
+            '<rect x="0" y="0" width="430" height="76" rx="6" fill="#0f172a" />'
+            '<text x="12" y="15" fill="#cbd5e1" font-size="11">Cross-Wave GPU GMEM Ratio (Base vs Cand)</text>'
+            f'<text x="12" y="36" fill="#94a3b8" font-size="10">Base {bg:.1f}%</text>'
+            f'<rect x="95" y="25" width="300" height="14" rx="3" fill="#334155" />'
+            f'<rect x="95" y="25" width="{bw}" height="14" rx="3" fill="#38bdf8" />'
+            f'<text x="12" y="58" fill="#94a3b8" font-size="10">Cand {cg:.1f}%</text>'
+            f'<rect x="95" y="47" width="300" height="14" rx="3" fill="#334155" />'
+            f'<rect x="95" y="47" width="{cw}" height="14" rx="3" fill="{c_fill}" />'
+            "</svg>"
+        )
+
+    if res.get("schema") == SERIAL_SCHEMA:
+        phases = [
+            ("P1 Power", "Phase1_Power"),
+            ("P2 SMMU", "Phase2_GMU_SMMU"),
+            ("P3 HFI", "Phase3_GMU_HFI"),
+            ("P4 Tables", "Phase4_Tables"),
+            ("P5 3D/HWCG", "Phase5_Core3D"),
+        ]
+        seen = set(res.get("phases_seen") or [])
+        boxes: List[str] = []
+        for idx, (label, key) in enumerate(phases):
+            x = 12 + idx * 82
+            fill = "#16a34a" if key in seen else "#475569"
+            boxes.append(
+                f'<rect x="{x}" y="22" width="74" height="24" rx="4" fill="{fill}" />'
+                f'<text x="{x + 37}" y="38" text-anchor="middle" fill="#f8fafc" font-size="10">{html.escape(label)}</text>'
+            )
+        return (
+            '<svg viewBox="0 0 430 56" width="430" height="56" '
+            'role="img" aria-label="GPU COM6 Boot Phases">'
+            '<rect x="0" y="0" width="430" height="56" rx="6" fill="#0f172a" />'
+            '<text x="12" y="15" fill="#cbd5e1" font-size="11">Adreno 830 COM6 Bring-up Phases (1..5)</text>'
+            + "".join(boxes)
+            + "</svg>"
+        )
+
     gmem_series = res.get("gmem_ratio_series")
     if isinstance(gmem_series, list) and len(gmem_series) >= 2:
         w, h, pad = 420, 120, 20
@@ -1851,6 +2619,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--series-file", type=pathlib.Path, help="Verify multi-snapshot NDJSON / JSON / delimited file")
     ap.add_argument("--series-stdin", action="store_true", help="Read multi-snapshot series from stdin")
     ap.add_argument("--series-mode", choices=VALID_SERIES_MODES, default="auto", help="Series mode (auto/steady/soak/warming)")
+    ap.add_argument("--serial-log", type=pathlib.Path, help="Read-only COM6 GPU boot/runtime serial log to audit (nx789j.gpu.serial.v1)")
+    ap.add_argument("--serial-stdin", action="store_true", help="Read COM6 GPU boot/runtime serial log from stdin")
+    ap.add_argument("--no-require-metal-banner", action="store_true", help="Allow kernel-only COM6 GPU serial logs without userland RedwoodMetal banner")
+    ap.add_argument("--compare", nargs=2, metavar=("BASE_JSON", "CAND_JSON"), help="Read-only cross-wave regression comparison (nx789j.gpu.diff.v1; exit 2 on regression)")
+    ap.add_argument("--max-gmem-drop-pct", type=float, default=DEFAULT_MAX_GMEM_DROP_PCT, help="Max allowed GMEM%% drop in --compare mode (default: 5.0)")
+    ap.add_argument("--allow-runtime-id-change", action="store_true", help="Permit NMB_RUNTIME_ID changes in --compare mode")
     ap.add_argument("--com7", help="Run strictly read-only live check via hot.py on COM port (e.g. COM7)")
     ap.add_argument("--com7-series", type=int, default=0, help="Collect N>=2 sequential read-only COM7 GPU snapshots")
     ap.add_argument("--interval-ms", type=int, default=500, help="Delay in ms between --com7-series snapshots (default: 500)")
@@ -1871,6 +2645,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             args.offline_fixture,
             expected_runtime_id=args.expected_runtime_id,
             min_gmem_pct=args.min_gmem_pct,
+        )
+    elif args.compare:
+        base_obj = json.loads(pathlib.Path(args.compare[0]).read_text(encoding="utf-8"))
+        cand_obj = json.loads(pathlib.Path(args.compare[1]).read_text(encoding="utf-8"))
+        res = compare_gpu_reports(
+            base_obj,
+            cand_obj,
+            max_gmem_drop_pct=args.max_gmem_drop_pct,
+            allow_runtime_id_change=args.allow_runtime_id_change,
+        )
+    elif args.serial_log or args.serial_stdin:
+        raw_ser = sys.stdin.read() if args.serial_stdin else args.serial_log.read_text(encoding="utf-8", errors="replace")
+        res = verify_gpu_serial_log(
+            raw_ser,
+            expected_runtime_id=args.expected_runtime_id,
+            require_metal_banner=not args.no_require_metal_banner,
         )
     elif args.series_file or args.series_stdin:
         raw_s = sys.stdin.read() if args.series_stdin else args.series_file.read_text(encoding="utf-8", errors="replace")
@@ -1957,6 +2747,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.report_md:
         args.report_md.parent.mkdir(parents=True, exist_ok=True)
         args.report_md.write_text(render_report_md(res), encoding="utf-8", newline="\n")
+    if res.get("schema") == DIFF_SCHEMA:
+        return 0 if res.get("overall_pass") else 2
     return 0 if res["verdict"] == "PASS" else 1
 
 

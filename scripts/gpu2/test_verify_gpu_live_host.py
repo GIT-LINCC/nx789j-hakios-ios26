@@ -57,6 +57,11 @@ def test_help_and_fleet_cli_contract() -> None:
         "--offline-fixture",
         "all",
         "series-all",
+        "serial-all",
+        "diff-all",
+        "--compare",
+        "--serial-log",
+        "--serial-stdin",
         "--com7",
         "--com7-series",
         "--interval-ms",
@@ -374,6 +379,28 @@ def test_fleet_dashboard_cross_repo_integration() -> None:
         assert ad["safety_invariants_ok"] is True
         auto_domains = {s["key"]: s["status"] for s in ad["subsystems"]}
         assert auto_domains.get("gpu") == "PASS" and auto_domains.get("gpu_series") == "PASS", auto_domains
+        assert auto_domains.get("gpu_serial") == "PASS", auto_domains
+
+        # 8b-ser. Real end-to-end `fleet_dashboard.py --serial-log FILE --repo-root <fake_repo>`!
+        ser_log = tdir / "com6_gpu_boot.log"
+        ser_log.write_text(vgl._make_serial_boot_log(), encoding="utf-8", newline="\n")
+        ser_fleet_json = tdir / "fleet_serial.json"
+        ps = subprocess.run(
+            [
+                sys.executable, str(dash),
+                "--serial-log", str(ser_log),
+                "--repo-root", str(fake_repo),
+                "--json-out", str(ser_fleet_json),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert ps.returncode == 0, f"fleet_dashboard --serial-log failed: {ps.stdout}\n{ps.stderr}"
+        sd = json.loads(ser_fleet_json.read_text(encoding="utf-8"))
+        assert sd["verdict"] == "PASS" and sd["safety_invariants_ok"] is True, sd
+        ser_domains = {s["key"]: s["status"] for s in sd["subsystems"]}
+        assert ser_domains.get("gpu_serial") == "PASS", ser_domains
 
         # 8c. Also verify live-COM7 discovery builds readonly jobs for BOTH single & series!
         probe_code = (
@@ -393,8 +420,171 @@ def test_fleet_dashboard_cross_repo_integration() -> None:
     print("  [PASS] 8. Cross-repo fleet_dashboard.py ingestion + auto-discovery (gpu & gpu_series PASS)")
 
 
+def test_serial_log_audit_and_offline_suite() -> None:
+    with tempfile.TemporaryDirectory(prefix="gpu_serial_ci_") as td:
+        tdir = Path(td)
+        html_s = tdir / "gpu_serial.html"
+        md_s = tdir / "gpu_serial.md"
+        p = run_cli(
+            "--offline-fixture", "serial-all", "--json",
+            "--report-html", str(html_s),
+            "--report-md", str(md_s),
+        )
+        assert p.returncode == 0, f"serial-all failed: {p.stdout}\n{p.stderr}"
+        d = json.loads(p.stdout)
+        assert d["schema"] == "nx789j.gpu.serial.v1"
+        assert d["verdict"] == "PASS"
+        assert d["readonly"] is True and d["zero_pii_ok"] is True and d["lun5_touched"] is False
+        assert d["checks_failed"] == 0
+        assert d["fixtures_passed"] == d["fixtures_total"] == 10
+        assert len(d["negative_guards"]) == 7 and all(v == "CAUGHT" for v in d["negative_guards"].values())
+
+        hs = html_s.read_text(encoding="utf-8")
+        assert "Adreno 830 COM6 Bring-up Phases" in hs and "<svg " in hs
+        for bad in ("http://", "https://", "<script", "cdn.", "@import"):
+            assert bad not in hs.lower()
+
+        # Test --serial-log file + --serial-stdin + kernel-only --no-require-metal-banner + fault exit 1
+        boot_f = tdir / "boot.log"
+        boot_f.write_text(vgl._make_serial_boot_log(), encoding="utf-8", newline="\n")
+        pf = run_cli("--serial-log", str(boot_f), "--json")
+        assert pf.returncode == 0, pf.stdout
+        df = json.loads(pf.stdout)
+        assert df["schema"] == "nx789j.gpu.serial.v1" and df["gmu_up"] is True and df["smmu_ready"] is True
+        assert df["preemption_on"] is True and df["zero_pool_active"] is True
+
+        kern_only = vgl._make_serial_boot_log(include_metal=False)
+        pk = run_cli("--serial-stdin", "--no-require-metal-banner", stdin_text=kern_only)
+        assert pk.returncode == 0, pk.stdout
+
+        bad_log = vgl._make_serial_boot_log(
+            extra_lines="[20.1] dgpu: 5: THE SMMU REFUSED the 3D core: fsr 00000402 far 0000000100000000 fsynr0 00000012\n"
+        )
+        pb = run_cli("--serial-stdin", stdin_text=bad_log)
+        assert pb.returncode == 1, pb.stdout
+        db = json.loads(pb.stdout)
+        assert db["verdict"] == "FAIL" and db["gpu_fault_detected"] is True and db["gpu_faults"] >= 1
+
+        # Real-hardware v58-wave6 calibration regression guards:
+        # 1) UINT64_MAX sentinel & benign `dgpu: 6: auth and reset: 0 (0)` + non-fatal app warning MUST PASS
+        hw_cal_log = vgl._make_serial_boot_log(
+            extra_lines=(
+                "UMD_INIT: diskLoadUserSessions, APNSID:, set to 18446744073709551615\n"
+                "dgpu: 6: auth and reset: 0 (0)\n"
+                "dgpu: splash_zc probe PASS (pa=0xff2ff000 done=1 fault=0 word=5a0c0de9)\n"
+                "gpu2-metal[Measure 408]: problem: native-metal: command buffer refused: Refused(EncoderOpen)\n"
+            )
+        )
+        pc = run_cli("--serial-stdin", stdin_text=hw_cal_log)
+        assert pc.returncode == 0, pc.stdout
+        dc = json.loads(pc.stdout)
+        assert dc["verdict"] == "PASS" and dc["zero_pii_ok"] is True and dc["gpu_faults"] == 0
+        assert any("app_metal_problem_warnings=1" in w for w in dc["warnings"]), dc["warnings"]
+
+        # 2) Fatal plugin init error (`no-turnip`) and real non-zero reset MUST STILL FAIL
+        fatal_log = vgl._make_serial_boot_log(
+            extra_lines="gpu2-metal[backboardd 25]: no-turnip: libvulkan_freedreno.dylib missing\n"
+        )
+        pfatal = run_cli("--serial-stdin", stdin_text=fatal_log)
+        assert pfatal.returncode == 1, pfatal.stdout
+    print("  [PASS] 9. COM6 --serial-log / --serial-stdin / serial-all (10/10, 7/7 faults CAUGHT) + real-HW calibration + 5-phase SVG")
+
+
+def test_compare_diff_and_com7_live_fallback() -> None:
+    with tempfile.TemporaryDirectory(prefix="gpu_diff_ci_") as td:
+        tdir = Path(td)
+        html_d = tdir / "gpu_diff.html"
+        md_d = tdir / "gpu_diff.md"
+        p = run_cli(
+            "--offline-fixture", "diff-all", "--json",
+            "--report-html", str(html_d),
+            "--report-md", str(md_d),
+        )
+        assert p.returncode == 0, f"diff-all failed: {p.stdout}\n{p.stderr}"
+        d = json.loads(p.stdout)
+        assert d["schema"] == "nx789j.gpu.diff.v1"
+        assert d["verdict"] == "PASS" and d["overall_pass"] is True
+        assert d["fixtures_passed"] == d["fixtures_total"] == 7
+        assert len(d["negative_guards"]) == 5 and all(v == "CAUGHT" for v in d["negative_guards"].values())
+
+        hd = html_d.read_text(encoding="utf-8")
+        assert "Cross-Wave GPU GMEM Ratio" in hd and "<svg " in hd
+        for bad in ("http://", "https://", "<script", "cdn.", "@import"):
+            assert bad not in hd.lower()
+
+        # File-based --compare: PASS (rc=0) vs REGRESSED (rc=2)
+        base_snap = vgl._make_snapshot_bundle(gmem_passes=850, sys_auto_passes=60, sys_other_passes=15)
+        base_r = vgl.verify_gpu_live(
+            stats_text=base_snap["stats"], prime_text=base_snap["prime"],
+            log_text=base_snap["log"], ps_text=base_snap["ps"],
+        )
+        good_r = dict(base_r, gmem_pct=95.0)
+        bad_r = dict(base_r, gmem_pct=70.0)
+        f_base = tdir / "base.json"
+        f_good = tdir / "good.json"
+        f_bad = tdir / "bad.json"
+        f_base.write_text(json.dumps(base_r), encoding="utf-8", newline="\n")
+        f_good.write_text(json.dumps(good_r), encoding="utf-8", newline="\n")
+        f_bad.write_text(json.dumps(bad_r), encoding="utf-8", newline="\n")
+
+        p_ok = run_cli("--compare", str(f_base), str(f_good))
+        assert p_ok.returncode == 0, p_ok.stdout
+        d_ok = json.loads(p_ok.stdout)
+        assert d_ok["verdict"] == "PASS" and d_ok["overall_pass"] is True
+
+        p_reg = run_cli("--compare", str(f_base), str(f_bad))
+        assert p_reg.returncode == 2, f"Expected exit code 2 on regression, got {p_reg.returncode}: {p_reg.stdout}"
+        d_reg = json.loads(p_reg.stdout)
+        assert d_reg["verdict"] == "REGRESSED" and d_reg["overall_pass"] is False
+        assert any("GMEM_RATIO_REGRESSION" in r for r in d_reg["blocking_reasons"]), d_reg["blocking_reasons"]
+
+        # Real-HW COM7 console-only live mode (installed-bundle markers + prime.log + hot.py OP_PS + NUL-padded sysctl)
+        def hw_com7_mock(cmd: str) -> str:
+            if cmd == vgl.READONLY_SYSCTL_CMD:
+                return (
+                    "hw.nx789j_gpu_stats: cur_mhz=342 busy_us=31886631 gpu_faults=0\x00\n"
+                    "hw.nx789j_fan_stats: soc_dc=505 batt_dc=410 rpm=0\x00\n"
+                    "kern.bootsessionuuid: DD7D5A87-3727-4359-89AB-F55158D4D9EA\n[exit=0]\n"
+                )
+            if cmd == vgl.READONLY_PRIME_CMD:
+                return base_snap["prime"] + "[exit=0]\n"
+            if cmd == vgl.READONLY_LOG_CMD:
+                return (
+                    "[installed-bundle] G11-v24+G12-v25+G13-v26+G14-v27+G19-v36r2+G20r3-v58+G21-v58+G22-v58+G23-v58+PR86\n"
+                    "[installed-bundle] adrenometal-a4f768f6-pr79-pr84-pr86-pr88-pr89-nx789j-g23-v58\n"
+                    f"[installed-bundle] {vgl.DEFAULT_EXPECTED_RUNTIME_ID}\n[exit=0]\n"
+                )
+            if cmd == vgl.READONLY_PS_CMD:
+                return "25 /usr/libexec/backboardd\n11 /System/Library/CoreServices/SpringBoard.app/SpringBoard\n"
+            if cmd == vgl.READONLY_CRASH_CMD:
+                return "[exit=0]\n"
+            raise AssertionError(f"Unexpected cmd: {cmd}")
+
+        r_hw = vgl.run_com7_live(
+            "COM7", None, "healthy-g22", vgl.DEFAULT_EXPECTED_RUNTIME_ID, 65.0, 10, transport_fn=hw_com7_mock
+        )
+        assert r_hw["verdict"] == "PASS", f"Live COM7 console-only mock failed: {r_hw['failures']}"
+        assert r_hw["nmb_runtime_id"] == vgl.DEFAULT_EXPECTED_RUNTIME_ID
+        assert "live_com7_rm_on_com6_console_only" in r_hw["warnings"]
+
+        # Cross-repo fleet_dashboard.normalize_subsystem_diff check (when sibling sysopt repo exists)
+        fleet_py = Path(r"H:\nx789j-hakios-sysopt\scripts\cam_eval\fleet_dashboard.py")
+        if fleet_py.is_file():
+            probe = (
+                f"import json, sys; sys.path.insert(0, {str(fleet_py.parent)!r}); "
+                "import fleet_dashboard as fd; "
+                f"obj = json.loads({p.stdout!r}); "
+                "row = fd.normalize_subsystem_diff(obj, source='scripts/gpu2/verify_gpu_live.py:diff-all'); "
+                "assert row is not None and row['domain'] == 'gpu' and row['schema'] == 'nx789j.gpu.diff.v1' and row['overall_pass'], row; "
+                "print('FLEET_GPU_DIFF_NORM_OK')"
+            )
+            pf = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, timeout=20)
+            assert pf.returncode == 0 and "FLEET_GPU_DIFF_NORM_OK" in pf.stdout, pf.stdout + pf.stderr
+    print("  [PASS] 10. --compare / diff-all (7/7, rc=2) + live COM7 installed-bundle/OP_PS + fleet_dashboard diff norm")
+
+
 def main() -> int:
-    print("=== verify_gpu_live.py Host Verification Suite (Wave 8) ===")
+    print("=== verify_gpu_live.py Host Verification Suite (Wave 8-9) ===")
     test_compile_and_lf()
     test_help_and_fleet_cli_contract()
     test_offline_all_and_series_all()
@@ -403,6 +593,8 @@ def main() -> int:
     test_mock_com7_and_readonly_guards()
     test_html_xss_escaping()
     test_fleet_dashboard_cross_repo_integration()
+    test_serial_log_audit_and_offline_suite()
+    test_compare_diff_and_com7_live_fallback()
     print("ALL_VERIFY_GPU_LIVE_HOST_TESTS_PASS")
     return 0
 
