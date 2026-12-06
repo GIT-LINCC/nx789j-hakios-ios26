@@ -263,6 +263,11 @@ if "iokit/Kernel/HakiosBaseband.cpp" not in itxt:
     assert needle in itxt, "GenericARMPE.cpp anchor not found in iokit/conf/files"
     itxt = itxt.replace(needle, needle + "iokit/Kernel/HakiosBaseband.cpp\t\t\toptional iokitcpp\n", 1)
     changed_iokit = True
+if "iokit/Kernel/MiniAppleCredentialManager.cpp" not in itxt:
+    needle = "iokit/Kernel/MiniAppleKeyStore.cpp\t\t\toptional iokitcpp\n"
+    assert needle in itxt, "MiniAppleKeyStore.cpp anchor not found in iokit/conf/files"
+    itxt = itxt.replace(needle, needle + "iokit/Kernel/MiniAppleCredentialManager.cpp\t\toptional iokitcpp\n", 1)
+    changed_iokit = True
 if changed_iokit:
     iokit_files.write_text(itxt, encoding="utf-8")
 PY
@@ -271,6 +276,20 @@ PY
   NEED_RECONF=1
 else
   echo "=== [1/7] Reusing initialized $XNU (base patch fingerprint matches) ==="
+fi
+
+# Idempotently ensure MiniAppleCredentialManager.cpp is registered even on incremental cached XNU trees
+if ! grep -q "iokit/Kernel/MiniAppleCredentialManager.cpp" "$XNU/iokit/conf/files"; then
+  python3 - "$XNU/iokit/conf/files" <<'PY'
+import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+itxt = p.read_text(encoding="utf-8")
+needle = "iokit/Kernel/MiniAppleKeyStore.cpp\t\t\toptional iokitcpp\n"
+assert needle in itxt, "MiniAppleKeyStore.cpp anchor not found in iokit/conf/files"
+p.write_text(itxt.replace(needle, needle + "iokit/Kernel/MiniAppleCredentialManager.cpp\t\toptional iokitcpp\n", 1), encoding="utf-8")
+PY
+  NEED_RECONF=1
 fi
 
 # Idempotently apply GPU G10 pmap splash Normal-NC patch without invalidating cached XNU objects
@@ -741,6 +760,8 @@ mandatory = [
     obj_root / "bsd/DEVELOPMENT/nexus_traffic_rule_inet.o",
     obj_root / "bsd/DEVELOPMENT/nexus_traffic_rule_eth.o",
     obj_root / "bsd/DEVELOPMENT/redwood_fingerprint.o",
+    obj_root / "iokit/DEVELOPMENT/MiniAppleKeyStore.cpo",
+    obj_root / "iokit/DEVELOPMENT/MiniAppleCredentialManager.cpo",
     obj_root / "bsd/DEVELOPMENT/vfs_syscalls.o",
     obj_root / "bsd/DEVELOPMENT/bsd_init.o",
 ]
@@ -1021,6 +1042,12 @@ groups = {
         "__ZL35sysctl__hw_redwood_gpu_zpool_zeroed",
         "__ZL34sysctl__hw_redwood_gpu_zpool_stats",
     ],
+    "keystore_acm_v58": [
+        "_MiniAppleCredentialManagerStart",
+        "_MiniAppleCredentialManagerCopyPassphrase",
+        "_MiniAppleKeyStoreVerifyPasscodeKernel",
+        "_MiniAppleKeyStoreQueryStateKernel",
+    ],
     "core_baseline": [
         "_redwood_ufs_init",
         "_ufshc_write",
@@ -1103,7 +1130,12 @@ if [ "$SKIP_TESTS" -eq 0 ]; then
     scripts/kernel/test_bb_m3_host.py \
     scripts/kernel/test_ipa_v55_host.py \
     scripts/kernel/test_ipsec_3des_host.py \
-    scripts/kernel/test_voice_audio_m7_host.py; do
+    scripts/kernel/test_voice_audio_m7_host.py \
+    scripts/kernel/test_iris_venc_host.py \
+    scripts/kernel/test_cam_m2_dynamic_cdm_host.py \
+    scripts/kernel/test_keystore_passcode_host.py \
+    scripts/kernel/test_acm_passcode_host.py \
+    scripts/kernel/test_bio_face_host.py; do
     suite="$(basename "$suite_rel")"
     echo "--- Running $suite ---"
     suite_args=()

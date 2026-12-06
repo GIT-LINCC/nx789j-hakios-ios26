@@ -628,12 +628,28 @@ bionic_shim_remap_path(const char *path, char *buf, size_t buf_sz)
 	return path;
 }
 
+static const char *
+bionic_remap_path_for_fopen(const char *path, const char *mode, char *remapped, size_t remapped_sz)
+{
+	if (path == NULL || mode == NULL) return path;
+	if (mode[0] == 'r') {
+		return bionic_shim_remap_path(path, remapped, remapped_sz);
+	}
+	/* Write/append modes may remap writable Android temp/cache dirs, but NEVER overwrite /redwood/fw/cam3a */
+	if (strncmp(path, "/data/vendor/camera/", 20u) == 0 ||
+	    strcmp(path, "/data/vendor/camera") == 0 ||
+	    strncmp(path, "/data/local/tmp/", 16u) == 0) {
+		return bionic_shim_remap_path(path, remapped, remapped_sz);
+	}
+	return path;
+}
+
 static FILE *
 bionic_fopen(const char *path, const char *mode)
 {
 	if (path == NULL || mode == NULL) return NULL;
 	char remapped[512];
-	const char *p = bionic_shim_remap_path(path, remapped, sizeof(remapped));
+	const char *p = bionic_remap_path_for_fopen(path, mode, remapped, sizeof(remapped));
 	return fopen(p, mode);
 }
 
@@ -2378,15 +2394,33 @@ static int32_t m2_tinyxml_load_file(void *self, const char *fn) { (void)self; (v
 static void   *m2_tinyxml_ret_null(const void *self, const char *name) { (void)self; (void)name; return NULL; }
 static const char *m2_tinyxml_get_text(const void *self) { (void)self; return NULL; }
 
-static FILE  *camx_os_fopen(const char *path, const char *mode) { return fopen(path, mode); }
+static FILE *
+camx_os_fopen(const char *path, const char *mode)
+{
+	if (path == NULL || mode == NULL) return NULL;
+	char remapped[512];
+	const char *p = bionic_remap_path_for_fopen(path, mode, remapped, sizeof(remapped));
+	return fopen(p, mode);
+}
 static size_t camx_os_fread(void *ptr, size_t buf_sz, size_t elem_sz, size_t n, FILE *fp)
 {
-	if (fp == NULL || ptr == NULL || elem_sz == 0) return 0;
+	FILE *nfp = bionic_norm_fp(fp);
+	if (nfp == NULL || ptr == NULL || elem_sz == 0) return 0;
 	if (n > buf_sz / elem_sz) n = buf_sz / elem_sz;
-	return fread(ptr, elem_sz, n, fp);
+	return fread(ptr, elem_sz, n, nfp);
 }
-static size_t camx_os_fwrite(const void *ptr, size_t sz, size_t n, FILE *fp) { return fwrite(ptr, sz, n, fp); }
-static int    camx_os_fclose(FILE *fp) { return fp ? fclose(fp) : 0; }
+static size_t camx_os_fwrite(const void *ptr, size_t sz, size_t n, FILE *fp)
+{
+	FILE *nfp = bionic_norm_fp(fp);
+	return (nfp != NULL && ptr != NULL) ? fwrite(ptr, sz, n, nfp) : 0u;
+}
+static int    camx_os_fclose(FILE *fp)
+{
+	FILE *nfp = bionic_norm_fp(fp);
+	if (nfp == NULL) return 0;
+	if (nfp == stdin || nfp == stdout || nfp == stderr) return fflush(nfp);
+	return fclose(nfp);
+}
 static int    camx_os_fscanf(FILE *fp, const char *fmt, ...)
 {
 	va_list ap;
@@ -2556,14 +2590,21 @@ static char *camx_os_strtok_r(char *str, const char *delim, char **saveptr)
 {
 	return strtok_r(str, delim, saveptr);
 }
-static size_t camx_os_get_file_size(const char *path)
+static size_t
+camx_os_get_file_size(const char *path)
 {
 	if (path == NULL) return 0;
+	char remapped[512];
+	const char *p = bionic_shim_remap_path(path, remapped, sizeof(remapped));
 	struct stat st;
-	if (stat(path, &st) != 0 || st.st_size < 0) return 0;
+	if (stat(p, &st) != 0 || st.st_size < 0) return 0;
 	return (size_t)st.st_size;
 }
-static int   camx_os_fseek(FILE *fp, long off, int whence) { return fp ? fseek(fp, off, whence) : -1; }
+static int   camx_os_fseek(FILE *fp, long off, int whence)
+{
+	FILE *nfp = bionic_norm_fp(fp);
+	return nfp ? fseek(nfp, off, whence) : -1;
+}
 static long  camx_os_ftell(FILE *fp) { FILE *nfp = bionic_norm_fp(fp); return nfp ? ftell(nfp) : -1L; }
 static int   camx_os_fflush(FILE *fp) { FILE *nfp = bionic_norm_fp(fp); return nfp ? fflush(nfp) : 0; }
 static int   camx_os_fileno(FILE *fp) { FILE *nfp = bionic_norm_fp(fp); return nfp ? fileno(nfp) : -1; }

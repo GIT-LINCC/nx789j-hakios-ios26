@@ -1218,6 +1218,80 @@ test_vendor_path_remap_and_partial_failure_isolation(const char *tmp_dir)
 	assert(r3 == missing);
 	const char *r4 = bionic_shim_resolve_vendor_path_in_dir(pdb_file, tmp_dir, out_buf, sizeof(out_buf));
 	assert(r4 == pdb_file);
+
+	/* 2B. Live Stock LoadOFEProfileDB (libcamxofehwl.so @ 0xe8230) end-to-end shim dispatch regression (#879):
+	 *     Must invoke the ACTUAL registered _ZN4CamX7OsUtils5FOpenEPKcS2_ & _ZN4CamX7OsUtils11GetFileSizeEPKc
+	 *     shims through bionic_elf_lookup_global() — not just the low-level helper! */
+	static bionic_elf_ctx_t s_elf;
+	assert(bionic_elf_ctx_init(&s_elf, tmp_dir) == 0);
+	assert(bionic_shims_register(&s_elf) == 0);
+
+	typedef FILE   *(*fn_os_fopen_t)(const char *, const char *);
+	typedef size_t  (*fn_os_fsize_t)(const char *);
+	typedef size_t  (*fn_os_fread_t)(void *, size_t, size_t, size_t, FILE *);
+	typedef size_t  (*fn_os_fwrite_t)(const void *, size_t, size_t, FILE *);
+	typedef int     (*fn_os_fclose_t)(FILE *);
+	fn_os_fopen_t  fn_fopen  = NULL;
+	fn_os_fsize_t  fn_fsize  = NULL;
+	fn_os_fread_t  fn_fread  = NULL;
+	fn_os_fwrite_t fn_fwrite = NULL;
+	fn_os_fclose_t fn_fclose = NULL;
+	fn_os_fopen_t  fn_libc_fopen = NULL;
+	*(void **)&fn_fopen      = bionic_elf_lookup_global(&s_elf, "_ZN4CamX7OsUtils5FOpenEPKcS2_", NULL);
+	*(void **)&fn_fsize      = bionic_elf_lookup_global(&s_elf, "_ZN4CamX7OsUtils11GetFileSizeEPKc", NULL);
+	*(void **)&fn_fread      = bionic_elf_lookup_global(&s_elf, "_ZN4CamX7OsUtils5FReadEPvmmmP7__sFILE", NULL);
+	*(void **)&fn_fwrite     = bionic_elf_lookup_global(&s_elf, "_ZN4CamX7OsUtils6FWriteEPKvmmP7__sFILE", NULL);
+	*(void **)&fn_fclose     = bionic_elf_lookup_global(&s_elf, "_ZN4CamX7OsUtils6FCloseEP7__sFILE", NULL);
+	*(void **)&fn_libc_fopen = bionic_elf_lookup_global(&s_elf, "fopen", NULL);
+	assert(fn_fopen != NULL && fn_fsize != NULL && fn_fread != NULL &&
+	       fn_fwrite != NULL && fn_fclose != NULL && fn_libc_fopen != NULL);
+
+	const char *k_vendor_pdb_paths[2] = {
+		"/vendor/lib64/camera/com.qti.ofe.profiledb.default.bin",
+		"vendor/lib64/camera/com.qti.ofe.profiledb.default.bin",
+	};
+	for (size_t pi = 0u; pi < 2u; pi++) {
+		FILE *rfp = fn_fopen(k_vendor_pdb_paths[pi], "rb");
+		assert(rfp != NULL);
+		size_t fsz = fn_fsize(k_vendor_pdb_paths[pi]);
+		assert(fsz == sizeof(k_magic));
+		char rbuf[64];
+		memset(rbuf, 0, sizeof(rbuf));
+		size_t nrd = fn_fread(rbuf, fsz, 1u, fsz, rfp);
+		assert(nrd == fsz && memcmp(rbuf, k_magic, sizeof(k_magic)) == 0);
+		/* Also check bionic_shim_fstat_aarch64 (used by cam3ad_ofehwl shim_os_fstat) */
+		uint8_t st128[128];
+		memset(st128, 0, sizeof(st128));
+		assert(bionic_shim_fstat_aarch64(fileno(rfp), st128) == 0);
+		int64_t st_sz = 0;
+		memcpy(&st_sz, st128 + 0x30u, sizeof(st_sz));
+		assert((size_t)st_sz == sizeof(k_magic));
+		assert(fn_fclose(rfp) == 0);
+	}
+	/* Negative: missing /vendor file returns NULL / 0 */
+	assert(fn_fopen(missing, "rb") == NULL);
+	assert(fn_fsize(missing) == 0u);
+	/* Write-safety: opening /vendor/... for write MUST NEVER overwrite firmware in search_dir */
+	assert(fn_fopen("/vendor/lib64/camera/com.qti.ofe.profiledb.default.bin", "wb") == NULL);
+	assert(fn_libc_fopen("/vendor/lib64/camera/com.qti.ofe.profiledb.default.bin", "wb") == NULL);
+	assert(fn_fsize("/vendor/lib64/camera/com.qti.ofe.profiledb.default.bin") == sizeof(k_magic));
+	/* Writable /data/vendor/camera/ still remaps cleanly for both write & read */
+	const char *k_cache = "/data/vendor/camera/m2_osutils_remap_test.bin";
+	FILE *wfp = fn_fopen(k_cache, "wb");
+	assert(wfp != NULL);
+	assert(fn_fwrite(k_magic, 1u, sizeof(k_magic), wfp) == sizeof(k_magic));
+	assert(fn_fclose(wfp) == 0);
+	assert(fn_fsize(k_cache) == sizeof(k_magic));
+	FILE *crfp = fn_fopen(k_cache, "rb");
+	assert(crfp != NULL);
+	char cbuf[32];
+	memset(cbuf, 0, sizeof(cbuf));
+	assert(fn_fread(cbuf, sizeof(cbuf), 1u, sizeof(k_magic), crfp) == sizeof(k_magic));
+	assert(memcmp(cbuf, k_magic, sizeof(k_magic)) == 0);
+	assert(fn_fclose(crfp) == 0);
+	char mapped_cache[512];
+	(void)remove(bionic_shim_remap_path(k_cache, mapped_cache, sizeof(mapped_cache)));
+	bionic_elf_ctx_destroy(&s_elf);
 	(void)remove(pdb_file);
 
 	/* 3. Verify independent OFE/IPE680 execution:
@@ -2058,6 +2132,18 @@ def gate1_hygiene_and_anti_shadowing(repo: Path) -> None:
     assert "validate_exact_cdm_stream" in csl_c and "capture_substream_dmi_luts_locked" in csl_c, "cam3ad_csl_shim.c must capture indirect CDM sub-streams & DMI LUTs"
     bionic_c = (repo / "userland/cam3ad/bionic_shims.c").read_text(encoding="utf-8")
     assert '"STRIPINGLIB"' in bionic_c, "bionic_shims.c must surface STRIPINGLIB prio>=4 diagnostics when g_camx_log_level>=1"
+    # #879 regression guard: camx_os_fopen & camx_os_get_file_size MUST remap /vendor/... -> search_dir/<basename>
+    idx_os_fopen = bionic_c.index("camx_os_fopen(const char *path, const char *mode)")
+    os_fopen_body = bionic_c[idx_os_fopen:idx_os_fopen + 360]
+    assert "bionic_remap_path_for_fopen(" in os_fopen_body or "bionic_shim_remap_path(" in os_fopen_body, \
+        "camx_os_fopen MUST remap Android /vendor/... paths (fixes LoadOFEProfileDB CreateHWLOFEInterface rc=1!)"
+    idx_os_fsize = bionic_c.index("camx_os_get_file_size(const char *path)")
+    os_fsize_body = bionic_c[idx_os_fsize:idx_os_fsize + 360]
+    assert "bionic_shim_remap_path(" in os_fsize_body, \
+        "camx_os_get_file_size MUST remap Android /vendor/... paths (fixes LoadOFEProfileDB size=0!)"
+    ofe_c = (repo / "userland/cam3ad/cam3ad_ofehwl.c").read_text(encoding="utf-8")
+    assert "bionic_shim_fstat_aarch64(fd, st64)" in ofe_c, \
+        "cam3ad_ofehwl.c shim_os_fstat must delegate to bionic_shim_fstat_aarch64 (not hardcoded -1)"
 
     main_c = (repo / "userland/cam3ad/cam3ad_main.c").read_text(encoding="utf-8")
     assert "run_native_isp_selftest" in main_c and "spg3_res" in main_c, "Existing SPG3/SPG4 default path must remain intact"
@@ -2254,9 +2340,21 @@ def gate3_real_stock_elf_closure(repo: Path, stock_dir: Path) -> None:
             print(f"  [FAIL] Gate 3: {fn} missing {len(syms)} symbols: {syms[:12]}")
         sys.exit(1)
 
+    # #879 binary contract verification: Stock libcamxofehwl.so LoadOFEProfileDB (@0xe8230) calls
+    # CamX::OsUtils::FOpen + GetFileSize + FRead on /vendor/lib64/camera/com.qti.ofe.profiledb.default.bin
+    objdump = shutil.which("llvm-objdump-18") or shutil.which("llvm-objdump")
+    if objdump and (stock_dir / "libcamxofehwl.so").exists():
+        dis_pdb = subprocess.check_output(
+            [objdump, "-d", "--start-address=0xe8230", "--stop-address=0xe8310", str(stock_dir / "libcamxofehwl.so")],
+            text=True,
+        )
+        assert "_ZN4CamX7OsUtils5FOpenEPKcS2_" in dis_pdb, "LoadOFEProfileDB FOpen call site shifted"
+        assert "_ZN4CamX7OsUtils11GetFileSizeEPKc" in dis_pdb, "LoadOFEProfileDB GetFileSize call site shifted"
+        assert "_ZN4CamX7OsUtils5FReadEPvmmmP7__sFILE" in dis_pdb, "LoadOFEProfileDB FRead call site shifted"
+
     print(
         f"  [PASS] Gate 3 real Stock ELF closure: 0 missing across {total_undef} UNDEF symbols "
-        f"in {len(m2_libs)}/{len(m2_libs)} M2 Stock libs (incl. ImageFormatUtils + SettingsManager + ImageBuffer CFI)"
+        f"in {len(m2_libs)}/{len(m2_libs)} M2 Stock libs (incl. ImageFormatUtils + SettingsManager + ImageBuffer CFI + LoadOFEProfileDB binary contract)"
     )
 
 

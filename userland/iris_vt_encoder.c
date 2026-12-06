@@ -1340,16 +1340,21 @@ iris_vt_enc_start_session(CFTypeRef encoder, VTEncoderSessionRef session,
 	int32_t h = dimensions.height;
 	CFNumberRef cf_w = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &w);
 	CFNumberRef cf_h = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &h);
-	const void *pkeys[3] = {
+	CFDictionaryRef iosurf_props = CFDictionaryCreate(kCFAllocatorDefault, NULL, NULL, 0,
+	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	const void *pkeys[4] = {
 		kCVPixelBufferPixelFormatTypeKey,
 		kCVPixelBufferWidthKey,
 		kCVPixelBufferHeightKey,
+		kCVPixelBufferIOSurfacePropertiesKey,
 	};
-	const void *pvals[3] = { fmt_arr, cf_w, cf_h };
-	CFDictionaryRef pb_attrs = CFDictionaryCreate(kCFAllocatorDefault, pkeys, pvals, 3,
+	const void *pvals[4] = { fmt_arr, cf_w, cf_h, iosurf_props };
+	CFDictionaryRef pb_attrs = CFDictionaryCreate(kCFAllocatorDefault, pkeys, pvals,
+	    iosurf_props != NULL ? 4 : 3,
 	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 	OSStatus st = VTEncoderSessionSetPixelBufferAttributes(session, pb_attrs);
 	if (pb_attrs) CFRelease(pb_attrs);
+	if (iosurf_props) CFRelease(iosurf_props);
 	if (cf_w) CFRelease(cf_w);
 	if (cf_h) CFRelease(cf_h);
 	if (fmt_arr) CFRelease(fmt_arr);
@@ -1395,8 +1400,10 @@ iris_vt_enc_copy_supported_properties(CFTypeRef encoder, CFDictionaryRef *out_pr
 		kVTCompressionPropertyKey_YCbCrMatrix,
 		CFSTR("MasteringDisplayColorVolume"),
 		CFSTR("ContentLightLevelInfo"),
-		CFSTR("HDRMetadataInsertionMode"),
-		CFSTR("PreserveDynamicHDRMetadata"),
+		/*
+		 * HDRMetadataInsertionMode & PreserveDynamicHDRMetadata are owned by VideoToolbox
+		 * (matching stock 23G90 VCPHEVC.videocodec), not declared by the codec plugin.
+		 */
 		kVTCompressionPropertyKey_CleanAperture,
 		kVTCompressionPropertyKey_PixelAspectRatio,
 		kVTCompressionPropertyKey_H264EntropyMode,

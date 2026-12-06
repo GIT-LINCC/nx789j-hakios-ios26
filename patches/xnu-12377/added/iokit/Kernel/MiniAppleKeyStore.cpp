@@ -1,19 +1,24 @@
 /*
- * MiniAppleKeyStore: a stand-in for Apple's AppleKeyStore (the kernel side of the keybag,
- * which on real hardware talks to the Secure Enclave), as seen by MobileKeyBag.framework
- * and libaks.
+ * MiniAppleKeyStore.cpp
  *
- * It describes one fixed situation: a device that has no passcode -- never locked, unlocked
- * since boot. No keys exist here. The keychain (securityd) gives every item a key of its own and
- * has it wrapped by the key of the item's protection class (kAKSWrapKey) before it stores it, and
- * unwrapped (kAKSUnwrapKey) to read the item: that is answered, so that the keychain works -- but
- * with nothing secret to wrap with, the "wrapping" is a reversible transformation and protects
- * nothing (and the keychain lives in /private/var, in memory, and is gone at the next start).
- * Requests that would need real keys or bags otherwise (creating or loading bags, keys kept in the
- * key store) are refused, logged once.
+ * Native non-encrypting passcode + real RFC 3394 Keychain keybag driver for
+ * NX789J (iOS 26.6.2 / XNU-12377), compatible with stock /usr/libexec/keybagd
+ * (KBChangeSystemNonSeSecret two-phase protocol), MobileKeyBag, SpringBoard,
+ * and securityd (ks_crypt).
  *
- * The protocol was worked out from the user-space side of iOS 16.5: selectors, and the
- * DER-encoded answers ("SET of SEQUENCE { UTF8String key, INTEGER value }").
+ * Hardware & storage safety invariants:
+ *   - Zero filesystem encryption (CONFIG_PROTECT stays disabled; /private/var
+ *     is never encrypted or locked out).
+ *   - Dual-slot 4 KiB persistence at /private/var/hakios-keybag (generation +
+ *     SHA-256 integrity digest); boot-arg passcode_reset=1 clears both slots
+ *     and restores passwordless boot losslessly.
+ *   - Zero-regression default when no keybag / no passcode exists (sls=3, ss=6).
+ *   - Pure-integer constant-time AES-256 Key Wrap + Argon2id (16 MiB x 2, max
+ *     32 MiB ceiling, lock-free execution outside gAKSLock) + PBKDF2 fallback.
+ *   - Strict securityd error codes: 0xe00002e2 (locked/blocked/damaged),
+ *     0xe00002f0 (missing class), 0xe00002bc (decode error), 0xe00002ce
+ *     (wrong passcode); NEVER 0xe007c008.
+ *   - FP_ARITH=0 (zero floating-point / NEON instructions in kernel object).
  */
 
 #include <IOKit/IOLib.h>
@@ -21,108 +26,355 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <pexpert/pexpert.h>
+#include <kern/clock.h>
 #include <sys/systm.h>
 #include <sys/proc.h>
+#include <sys/fcntl.h>
+#include <sys/vnode.h>
+#include <sys/mount.h>
+#include <sys/uio.h>
+#include <sys/random.h>
+#include <sys/errno.h>
+#include <sys/sysctl.h>
 
 #include "MiniDrivers.h"
+#include "MiniAppleKeyStoreCore.h"
+
+extern "C" {
+extern vfs_context_t vfs_context_kernel(void);
+void    MiniAppleCredentialManagerStart(void);
+bool    MiniAppleCredentialManagerCopyPassphrase(const uint8_t *extHandle, size_t extLen,
+            uint8_t *outBuf, size_t maxLen, size_t *outLen);
+int32_t MiniAppleKeyStoreVerifyPasscodeKernel(const uint8_t *passcode, size_t len);
+void    MiniAppleKeyStoreQueryStateKernel(bool *hasPasscodeOut, bool *lockedOut,
+            uint32_t *failedOut, uint32_t *blockedSecOut);
+}
+
+/*
+ * Weak default stubs so MiniAppleKeyStore.cpp links cleanly standalone even before
+ * MiniAppleCredentialManager.cpp is added to iokit/conf/files; when both objects are
+ * linked together, MiniAppleCredentialManager.cpp's strong definitions automatically win.
+ */
+extern "C" __attribute__((weak)) void
+MiniAppleCredentialManagerStart(void)
+{
+}
+
+extern "C" __attribute__((weak)) bool
+MiniAppleCredentialManagerCopyPassphrase(__unused const uint8_t *extHandle, __unused size_t extLen,
+    __unused uint8_t *outBuf, __unused size_t maxLen, __unused size_t *outLen)
+{
+	return false;
+}
+
+/* =========================================================================
+ * AppleKeyStoreUserClient Selectors (verified against 23G90 AppleKeyStore)
+ * ========================================================================= */
 
 enum {
-	kAKSOpenCheck           = 0x00,
-	kAKSGetLockState        = 0x07,         /* in: handle; out: state flags */
-	kAKSLockDevice          = 0x08,
-	kAKSUnlockDevice        = 0x09,
-	kAKSWrapKey             = 0x0a,         /* in: handle, class; a key; out: the class, the key wrapped */
-	kAKSUnwrapKey           = 0x0b,         /* in: handle, class; a wrapped key; out: the key */
-	kAKSUnlockBag           = 0x0c,
-	kAKSGetSystem           = 0x0e,         /* out: the handle of the system keybag */
-	kAKSGetDeviceState      = 0x11,         /* in: handle; out: DER */
-	kAKSGetBagUUID          = 0x17,         /* out: 16 bytes */
-	kAKSAssertHold          = 0x1a,
-	kAKSAssertDrop          = 0x1b,
-	kAKSGetConfiguration    = 0x1f,         /* in: handle; out: DER (a big buffer, so out of line) */
-	kAKSLockDeviceNow       = 0x20,
-	kAKSGetExtendedState    = 0x23,         /* as kAKSGetDeviceState */
-	kAKSGeneration          = 0x28,
-	kAKSAssertPromote       = 0x64,
-	kAKSAssertConsume       = 0x65,
-	kAKSNotifyStateSet      = 0x66,         /* "the first-unlock notification has been posted" */
-	kAKSNotifyStateIsSet    = 0x67,
-	kAKSPrewarm             = 0x73,
+	kAKSOpenCheck               = 0x00,
+	kAKSSaveBag                 = 0x03, /* in: handle; out: 64B serialized bag (32 KiB desc) */
+	kAKSUnloadBag               = 0x04, /* in: handle */
+	kAKSSetSystem               = 0x05, /* in: 5 scalars (keeps system handle = 0 for 23G90) */
+	kAKSLoadBag                 = 0x06, /* in: struct blob (incl. 4B "0dnh"); out: temp handle */
+	kAKSGetLockState            = 0x07, /* in: handle; out: state flags */
+	kAKSLockDevice              = 0x08, /* in: handle */
+	kAKSUnlockDevice            = 0x09, /* in: handle, ptr, len, isAcm (or structIn) */
+	kAKSWrapKey                 = 0x0a, /* in: handle, class, key; out: class, wrapped key */
+	kAKSUnwrapKey               = 0x0b, /* in: handle, class, wrapped; out: key */
+	kAKSUnlockBag               = 0x0c, /* escrow/backup bag (none when passcode set) */
+	kAKSLockBag                 = 0x0d,
+	kAKSGetSystem               = 0x0e, /* out: always 0 (system bag handle) */
+	kAKSChangeSecretOpts        = 0x0f, /* in: 12 scalars (23G90 Non-SE two-phase); out: handle */
+	kAKSGetDeviceState          = 0x11, /* in: handle; out: DER */
+	kAKSGetBagUUID              = 0x17, /* out: 16B UUID */
+	kAKSAssertHold              = 0x1a, /* refused while locked/damaged */
+	kAKSAssertDrop              = 0x1b,
+	kAKSSetConfiguration        = 0x1e, /* in: DER (scalar[1..2] copyin or structIn) */
+	kAKSGetConfiguration        = 0x1f, /* in: handle; out: DER (32 KiB desc) */
+	kAKSLockDeviceNow           = 0x20, /* in: handle */
+	kAKSGetExtendedState        = 0x23, /* as kAKSGetDeviceState */
+	kAKSGeneration              = 0x28, /* out: generation */
+	kAKSVerifyPassword          = 0x2a, /* in: 5 scalars (packed ptr/len) or structIn */
+	kAKSSESupportInRM           = 0x5e, /* in: 1 scalar */
+	kAKSAssertPromote           = 0x64, /* refused while locked/damaged */
+	kAKSAssertConsume           = 0x65, /* refused while locked/damaged */
+	kAKSNotifyStateSet          = 0x66, /* first-unlock notification posted */
+	kAKSNotifyStateIsSet        = 0x67,
+	kAKSChangeSecretEpilogue    = 0x69, /* 23G90 two-phase change-secret epilogue */
+	kAKSSESupportInRMIsSet      = 0x6b, /* out: 0 (forces 23G90 keybagd Non-SE path) */
+	kAKSPrewarm                 = 0x73,
+	kAKSEnableCacheFlow         = 0xa0,
+	kRWStatus                   = 0x102, /* non-secret 5-scalar status telemetry */
 };
 
-/* state flags: bit 1 no passcode, bit 2 unlocked since boot */
-#define kAKSStateFlags          0x6
-/* lock state: 0 unlocked, 1 locked, 2 locking, 3 disabled (no passcode) */
-#define kAKSLockStateDisabled   3
+/* =========================================================================
+ * Global State & Lock Ordering: gKdfLock -> gAKSLock (strictly acyclic)
+ * ========================================================================= */
 
-static uint64_t gAKSLogged[4];          /* selectors already reported */
-static bool     gAKSNotifyState;
+static IOLock             *gKdfLock;
+static IOLock             *gAKSLock;
+static IOService          *gAKSService;
+static struct RwAksEngine  gKS;
+static uint64_t            gAKSLogged[4];
+static bool                gAKSWriteErrLogged;
 
-/* Append SEQUENCE { UTF8String key, INTEGER value } for a value below 128; returns the new length. */
-static size_t
-derPut(uint8_t * buf, size_t length, const char * key, uint8_t value)
+/* =========================================================================
+ * XNU Platform Callbacks for RwAksEngine
+ * ========================================================================= */
+
+static int
+xnuReadSlot(__unused void *ctx, uint32_t slotIdx, uint8_t buf[RW_AKS_SLOT_SIZE])
 {
-	size_t keyLength = strlen(key);
+	vfs_context_t vctx = vfs_context_kernel();
+	vnode_t vp = NULL;
+	int resid = 0;
 
-	buf[length++] = 0x30;
-	buf[length++] = (uint8_t) (keyLength + 5);
-	buf[length++] = 0x0c;
-	buf[length++] = (uint8_t) keyLength;
-	memcpy(buf + length, key, keyLength);
-	length += keyLength;
-	buf[length++] = 0x02;
-	buf[length++] = 0x01;
-	buf[length++] = value;
-	return length;
+	int err = vnode_open(RW_AKS_BAG_PATH, FREAD, 0, 0, &vp, vctx);
+	if (err == ENOENT) {
+		return 1;
+	}
+	if (err != 0 || vp == NULL) {
+		return -1;
+	}
+	err = vn_rdwr(UIO_READ, vp, (caddr_t)buf, (int)RW_AKS_SLOT_SIZE,
+	    (off_t)slotIdx * (off_t)RW_AKS_SLOT_SIZE, UIO_SYSSPACE, 0,
+	    vfs_context_ucred(vctx), &resid, vfs_context_proc(vctx));
+	vnode_close(vp, FREAD, vctx);
+	if (err != 0 || resid != 0) {
+		return -1;
+	}
+	return 0;
 }
 
-/* The answer to "device state": every field zero, except the two that say "no passcode, unlocked". */
-static size_t
-deviceState(uint8_t * buf)
+static int
+xnuWriteSlot(__unused void *ctx, uint32_t slotIdx, const uint8_t buf[RW_AKS_SLOT_SIZE])
 {
-	size_t length = 2;
+	vfs_context_t vctx = vfs_context_kernel();
+	vnode_t vp = NULL;
+	int resid = 0;
 
-	length = derPut(buf, length, "sb", 0);          /* backoff */
-	length = derPut(buf, length, "sr", 0);
-	length = derPut(buf, length, "ss", kAKSStateFlags);
-	length = derPut(buf, length, "sas", 0);         /* assertion set */
-	length = derPut(buf, length, "sfa", 0);         /* failed attempts */
-	length = derPut(buf, length, "sgs", 0);         /* generation state */
-	length = derPut(buf, length, "sls", kAKSLockStateDisabled);
-	length = derPut(buf, length, "sgpe", 0);        /* grace period enabled */
-	length = derPut(buf, length, "srcd", 0);        /* recovery countdown */
-	buf[0] = 0x31;
-	buf[1] = (uint8_t) (length - 2);
-	return length;
+	int err = vnode_open(RW_AKS_BAG_PATH, O_CREAT | FREAD | FWRITE, 0600, 0, &vp, vctx);
+	if (err != 0 || vp == NULL) {
+		if (!gAKSWriteErrLogged) {
+			gAKSWriteErrLogged = true;
+			IOLog("MiniAppleKeyStore: cannot open %s for write (err=%d)\n", RW_AKS_BAG_PATH, err);
+		}
+		return -1;
+	}
+	err = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)buf, (int)RW_AKS_SLOT_SIZE,
+	    (off_t)slotIdx * (off_t)RW_AKS_SLOT_SIZE, UIO_SYSSPACE, IO_SYNC,
+	    vfs_context_ucred(vctx), &resid, vfs_context_proc(vctx));
+	if (err == 0 && resid == 0) {
+		(void)VNOP_FSYNC(vp, MNT_WAIT, vctx);
+	}
+	vnode_close(vp, FREAD | FWRITE, vctx);
+	if (err != 0 || resid != 0) {
+		if (!gAKSWriteErrLogged) {
+			gAKSWriteErrLogged = true;
+			IOLog("MiniAppleKeyStore: write slot %u failed (err=%d resid=%d)\n", slotIdx, err, resid);
+		}
+		return -1;
+	}
+	return 0;
 }
 
-static size_t
-configuration(uint8_t * buf)
+static void
+xnuRandomBytes(__unused void *ctx, uint8_t *buf, size_t len)
 {
-	size_t length = 2;
-
-	length = derPut(buf, length, "bd", 0);          /* backoff delay */
-	length = derPut(buf, length, "gp", 0);          /* grace period */
-	length = derPut(buf, length, "mua", 10);        /* maximum unlock attempts */
-	buf[0] = 0x31;
-	buf[1] = (uint8_t) (length - 2);
-	return length;
+	read_random(buf, (u_int)len);
 }
 
-/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+static uint64_t
+xnuUptimeNs(__unused void *ctx)
+{
+	uint64_t abstime = 0u, ns = 0u;
+	clock_get_uptime(&abstime);
+	absolutetime_to_nanoseconds(abstime, &ns);
+	return ns;
+}
+
+static uint64_t
+xnuCalendarSec(__unused void *ctx)
+{
+	clock_sec_t secs = 0;
+	clock_usec_t usecs = 0;
+	clock_get_calendar_microtime(&secs, &usecs);
+	return (uint64_t)secs;
+}
+
+static void *
+xnuAllocBuf(__unused void *ctx, size_t len)
+{
+	if (len == 0u) {
+		return NULL;
+	}
+	return IOMallocData(len);
+}
+
+static void
+xnuFreeBuf(__unused void *ctx, void *ptr, size_t len)
+{
+	if (ptr != NULL && len > 0u) {
+		IOFreeData(ptr, len);
+	}
+}
+
+static bool
+xnuIsStorageWritable(__unused void *ctx)
+{
+	vfs_context_t vctx = vfs_context_kernel();
+	vnode_t vp = NULL;
+	if (vnode_lookup("/private/var", 0, &vp, vctx) != 0 || vp == NULL) {
+		return false;
+	}
+	mount_t mp = vnode_mount(vp);
+	bool writable = (mp != NULL && (vfs_flags(mp) & MNT_RDONLY) == 0u);
+	vnode_put(vp);
+	return writable;
+}
+
+static void
+aksAnnounce(bool changed, bool first)
+{
+	IOService *svc = gAKSService;
+	if (svc == NULL) {
+		return;
+	}
+	if (changed || first) {
+		svc->messageClients(RW_AKS_MSG_STATUS_CHANGED);
+	}
+	if (first) {
+		svc->messageClients(RW_AKS_MSG_FIRST_UNLOCK);
+	}
+}
+
+/* =========================================================================
+ * Kernel-to-Kernel Bridge Exported to MiniAppleCredentialManager
+ * ========================================================================= */
+
+extern "C" int32_t
+MiniAppleKeyStoreVerifyPasscodeKernel(const uint8_t *passcode, size_t len)
+{
+	if (gAKSLock == NULL || gKdfLock == NULL || (len > 0u && passcode == NULL) || len > RW_AKS_MAX_SECRET) {
+		return RW_AKS_RET_BAD_ARGUMENT;
+	}
+	bool changed = false, first = false;
+	IOLockLock(gKdfLock);
+
+	struct RwAksKdfParams kp;
+	uint64_t genSnap = 0u;
+	IOLockLock(gAKSLock);
+	rw_aks_engine_load(&gKS, &changed);
+	int32_t prep = rw_aks_try_prepare(&gKS, &kp, &genSnap);
+	IOLockUnlock(gAKSLock);
+
+	int32_t ret;
+	if (prep == 1) {
+		ret = RW_AKS_RET_SUCCESS;
+	} else if (prep < 0) {
+		ret = prep;
+	} else {
+		uint8_t key[32];
+		uint32_t kdfMs = 0u;
+		int32_t krc = rw_aks_run_kdf(&gKS.ops, &kp, passcode, len, key, &kdfMs);
+		if (krc != RW_AKS_RET_SUCCESS) {
+			ret = krc;
+		} else {
+			IOLockLock(gAKSLock);
+			ret = rw_aks_try_commit(&gKS, key, genSnap, kdfMs, false, &changed, &first, NULL);
+			IOLockUnlock(gAKSLock);
+		}
+		rw_aks_wipe(key, sizeof(key));
+	}
+	IOLockUnlock(gKdfLock);
+	rw_aks_wipe(&kp, sizeof(kp));
+	aksAnnounce(changed, first);
+	return ret;
+}
+
+extern "C" void
+MiniAppleKeyStoreQueryStateKernel(bool *hasPasscodeOut, bool *lockedOut,
+    uint32_t *failedOut, uint32_t *blockedSecOut)
+{
+	bool changed = false;
+	bool hasPass = false, locked = false;
+	uint32_t failed = 0u, blocked = 0u;
+	if (gAKSLock != NULL) {
+		IOLockLock(gAKSLock);
+		rw_aks_engine_load(&gKS, &changed);
+		hasPass = (!gKS.damaged && gKS.record.hasPasscode != 0u);
+		locked = (gKS.damaged || gKS.locked);
+		failed = hasPass ? gKS.record.failedAttempts : 0u;
+		blocked = hasPass ? rw_aks_seconds_blocked(xnuUptimeNs(NULL), gKS.blockedUntilUptimeNs) : 0u;
+		IOLockUnlock(gAKSLock);
+		aksAnnounce(changed, false);
+	}
+	if (hasPasscodeOut != NULL) *hasPasscodeOut = hasPass;
+	if (lockedOut != NULL) *lockedOut = locked;
+	if (failedOut != NULL) *failedOut = failed;
+	if (blockedSecOut != NULL) *blockedSecOut = blocked;
+}
+
+/* =========================================================================
+ * Read-Only Non-Secret Sysctl Telemetry (hw.nx789j_keystore)
+ * ========================================================================= */
+
+static int
+nx789jKeystoreSysctl SYSCTL_HANDLER_ARGS
+{
+	(void)oidp;
+	(void)arg1;
+	(void)arg2;
+	char line[224];
+
+	if (gAKSLock == NULL) {
+		return ENOENT;
+	}
+	IOLockLock(gAKSLock);
+	if (!gKS.loaded) {
+		snprintf(line, sizeof(line), "state=unloaded crypto=%s reset=%u",
+		    gKS.cryptoGood ? "ok" : "FAIL", gKS.resetRequested ? 1u : 0u);
+	} else {
+		uint32_t sls = rw_aks_lock_state(gKS.record.hasPasscode != 0u, gKS.locked, gKS.damaged);
+		uint32_t ss = rw_aks_state_flags(gKS.record.hasPasscode != 0u, gKS.locked, gKS.unlockedOnce, gKS.damaged);
+		uint32_t blk = rw_aks_seconds_blocked(xnuUptimeNs(NULL), gKS.blockedUntilUptimeNs);
+		const char *kdfName = (gKS.record.kdfAlg == RW_AKS_KDF_ARGON2ID) ? "argon2id" :
+		                      (gKS.record.kdfAlg == RW_AKS_KDF_PBKDF2) ? "pbkdf2" : "none";
+		snprintf(line, sizeof(line),
+		    "bag=%s passcode=%s sls=%u ss=0x%x failed=%u blocked=%u grace=%u gen=%llu kdf=%s(%uKiB,%u) last_ms=%u",
+		    gKS.damaged ? "damaged" : "ok",
+		    gKS.record.hasPasscode != 0u ? "set" : "none",
+		    sls, ss, gKS.record.failedAttempts, blk, gKS.record.gracePeriod,
+		    (unsigned long long)gKS.record.generation,
+		    kdfName, gKS.record.kdfMemKiB, gKS.record.kdfPasses, gKS.lastKdfMs);
+	}
+	IOLockUnlock(gAKSLock);
+	return SYSCTL_OUT(req, line, strlen(line) + 1u);
+}
+
+static SYSCTL_PROC(_hw, OID_AUTO, nx789j_keystore,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, nx789jKeystoreSysctl, "A",
+    "NX789J AppleKeyStore non-secret status");
+
+/* =========================================================================
+ * IOService & IOUserClient
+ * ========================================================================= */
 
 class AppleKeyStore : public IOService
 {
 	OSDeclareDefaultStructors(AppleKeyStore);
 
 public:
-	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
+	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 };
 
 OSDefineMetaClassAndStructors(AppleKeyStore, IOService);
 
 bool
-AppleKeyStore::start(IOService * provider)
+AppleKeyStore::start(IOService *provider)
 {
 	if (!IOService::start(provider)) {
 		return false;
@@ -137,13 +389,19 @@ class AppleKeyStoreUserClient : public IOUserClient
 {
 	OSDeclareDefaultStructors(AppleKeyStoreUserClient);
 
-	static IOReturn answer(IOExternalMethodArguments * args, const uint8_t * bytes, size_t length);
+	static IOReturn answer(IOExternalMethodArguments *args, const uint8_t *bytes, size_t length);
+	static IOReturn readStructInput(IOExternalMethodArguments *args, uint8_t *buf, size_t maxLen, size_t *outLen);
+	static bool     copyUserBytes(uint64_t userAddr, uint64_t len, uint8_t *buf, size_t maxLen, size_t *outLen);
+
+	static IOReturn handleUnlock(IOExternalMethodArguments *args, bool *changed, bool *first);
+	static IOReturn handleVerify(IOExternalMethodArguments *args, bool *changed, bool *first);
+	static IOReturn handleChangeSecret(IOExternalMethodArguments *args, bool *changed, bool *first);
 
 public:
 	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn registerNotificationPort(mach_port_t port, UInt32 type, io_user_reference_t refCon) APPLE_KEXT_OVERRIDE;
-	virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments * args,
-	    IOExternalMethodDispatch * dispatch, OSObject * target, void * reference) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+	    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
 };
 
 OSDefineMetaClassAndStructors(AppleKeyStoreUserClient, IOUserClient);
@@ -157,45 +415,27 @@ AppleKeyStoreUserClient::clientClose(void)
 	return kIOReturnSuccess;
 }
 
-/* keybagd asks to be told about keys to back up and bags to save; there never are any. */
 IOReturn
-AppleKeyStoreUserClient::registerNotificationPort(mach_port_t port, UInt32 type, io_user_reference_t refCon)
+AppleKeyStoreUserClient::registerNotificationPort(mach_port_t port, __unused UInt32 type, __unused io_user_reference_t refCon)
 {
 	releaseNotificationPort(port);
 	return kIOReturnSuccess;
 }
 
-/*
- * kAKSWrapKey and kAKSUnwrapKey. A wrapped key is 8 bytes longer than the key, as with AES key
- * wrap (RFC 3394), which is what callers size their buffers for: a mark, the class, and the key
- * mixed with a fixed pattern. Not encryption: there is no secret here to encrypt with.
- */
-static const uint8_t kWrapMark[4] = { 'H', 'K', 'w', 'r' };
-
-static void
-wrapMix(uint8_t * bytes, size_t length)
-{
-	for (size_t i = 0; i < length; i++) {
-		bytes[i] ^= (uint8_t)(0x5a + 37 * i);
-	}
-}
-
-/* A structure answer; a big buffer on the other side arrives as a memory descriptor. */
+/* Structure output helper: always wires IOMemoryDescriptor with prepare()/complete() */
 IOReturn
-AppleKeyStoreUserClient::answer(IOExternalMethodArguments * args, const uint8_t * bytes, size_t length)
+AppleKeyStoreUserClient::answer(IOExternalMethodArguments *args, const uint8_t *bytes, size_t length)
 {
 	if (args->structureOutputDescriptor != NULL) {
-		IOMemoryDescriptor * out = args->structureOutputDescriptor;
-		IOReturn ret;
-
+		IOMemoryDescriptor *out = args->structureOutputDescriptor;
 		if (out->getLength() < length) {
 			return kIOReturnNoSpace;
 		}
-		ret = out->prepare();
+		IOReturn ret = out->prepare();
 		if (ret == kIOReturnSuccess) {
 			out->writeBytes(0, bytes, length);
 			out->complete();
-			args->structureOutputDescriptorSize = (uint32_t) length;
+			args->structureOutputDescriptorSize = (uint32_t)length;
 		}
 		return ret;
 	}
@@ -203,133 +443,734 @@ AppleKeyStoreUserClient::answer(IOExternalMethodArguments * args, const uint8_t 
 		return kIOReturnNoSpace;
 	}
 	memcpy(args->structureOutput, bytes, length);
-	args->structureOutputSize = (uint32_t) length;
+	args->structureOutputSize = (uint32_t)length;
 	return kIOReturnSuccess;
 }
 
+/* Structure input helper: handles both in-band and IOMemoryDescriptor inputs safely */
 IOReturn
-AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments * args,
-    IOExternalMethodDispatch * dispatch, OSObject * target, void * reference)
+AppleKeyStoreUserClient::readStructInput(IOExternalMethodArguments *args, uint8_t *buf, size_t maxLen, size_t *outLen)
 {
-	static const uint8_t bagUUID[16] = { 0x72, 0x65, 0x64, 0x77, 0x6f, 0x6f, 0x64, 0x00, 0x6b, 0x65, 0x79, 0x62, 0x61, 0x67, 0x00, 0x01 };
-	uint8_t der[128];
-	uint64_t * out = args->scalarOutput;
+	if (args->structureInputDescriptor != NULL) {
+		IOMemoryDescriptor *in = args->structureInputDescriptor;
+		size_t n = (size_t)in->getLength();
+		if (n > maxLen) {
+			return kIOReturnBadArgument;
+		}
+		IOReturn ret = in->prepare();
+		if (ret != kIOReturnSuccess) {
+			return ret;
+		}
+		size_t got = (size_t)in->readBytes(0, buf, n);
+		in->complete();
+		if (got != n) {
+			return kIOReturnIOError;
+		}
+		*outLen = n;
+		return kIOReturnSuccess;
+	}
+	if (args->structureInput == NULL || args->structureInputSize > maxLen) {
+		return kIOReturnBadArgument;
+	}
+	if (args->structureInputSize > 0u) {
+		memcpy(buf, args->structureInput, args->structureInputSize);
+	}
+	*outLen = args->structureInputSize;
+	return kIOReturnSuccess;
+}
+
+bool
+AppleKeyStoreUserClient::copyUserBytes(uint64_t userAddr, uint64_t len, uint8_t *buf, size_t maxLen, size_t *outLen)
+{
+	if (len > (uint64_t)maxLen || (len != 0u && userAddr == 0u)) {
+		return false;
+	}
+	if (len > 0u && copyin((user_addr_t)userAddr, buf, (size_t)len) != 0) {
+		return false;
+	}
+	*outLen = (size_t)len;
+	return true;
+}
+
+/*
+ * Selector 9 (kAKSUnlockDevice):
+ *   23G90 libaks passes scalarInput[0]=handle, [1]=userPtr, [2]=len, [3]=isAcm.
+ *   Also supports structureInput fallback. Runs KDF outside gAKSLock!
+ */
+IOReturn
+AppleKeyStoreUserClient::handleUnlock(IOExternalMethodArguments *args, bool *changed, bool *first)
+{
+	uint8_t passcode[RW_AKS_MAX_SECRET];
+	size_t passLen = 0u;
+	bool isAcm = (args->scalarInputCount >= 4u && args->scalarInput[3] != 0u);
+
+	if (isAcm) {
+		/* Stage 2 bridge: resolve real passcode from live kernel ACM externalized context */
+		uint8_t acmHandle[16];
+		size_t hLen = 0u;
+		if (args->scalarInputCount < 3u ||
+		    !copyUserBytes(args->scalarInput[1], args->scalarInput[2], acmHandle, sizeof(acmHandle), &hLen) ||
+		    hLen < 16u ||
+		    !MiniAppleCredentialManagerCopyPassphrase(acmHandle, hLen, passcode, sizeof(passcode), &passLen)) {
+			rw_aks_wipe(acmHandle, sizeof(acmHandle));
+			rw_aks_wipe(passcode, sizeof(passcode));
+			return kIOReturnNotPermitted;
+		}
+		rw_aks_wipe(acmHandle, sizeof(acmHandle));
+	} else if (args->scalarInputCount >= 3u) {
+		if (!copyUserBytes(args->scalarInput[1], args->scalarInput[2], passcode, sizeof(passcode), &passLen)) {
+			rw_aks_wipe(passcode, sizeof(passcode));
+			return kIOReturnBadArgument;
+		}
+	} else if (args->structureInput != NULL || args->structureInputDescriptor != NULL) {
+		IOReturn r = readStructInput(args, passcode, sizeof(passcode), &passLen);
+		if (r != kIOReturnSuccess) {
+			rw_aks_wipe(passcode, sizeof(passcode));
+			return r;
+		}
+	}
+
+	IOLockLock(gKdfLock);
+
+	struct RwAksKdfParams kp;
+	uint64_t genSnap = 0u;
+	IOLockLock(gAKSLock);
+	rw_aks_engine_load(&gKS, changed);
+	int32_t prep = rw_aks_try_prepare(&gKS, &kp, &genSnap);
+	IOLockUnlock(gAKSLock);
+
+	IOReturn ret;
+	if (prep == 1) {
+		ret = kIOReturnSuccess;
+	} else if (prep < 0) {
+		ret = (IOReturn)prep;
+	} else {
+		uint8_t key[32];
+		uint32_t kdfMs = 0u;
+		int32_t krc = rw_aks_run_kdf(&gKS.ops, &kp, passcode, passLen, key, &kdfMs);
+		if (krc != RW_AKS_RET_SUCCESS) {
+			ret = (IOReturn)krc;
+		} else {
+			IOLockLock(gAKSLock);
+			ret = (IOReturn)rw_aks_try_commit(&gKS, key, genSnap, kdfMs, true, changed, first, NULL);
+			IOLockUnlock(gAKSLock);
+		}
+		rw_aks_wipe(key, sizeof(key));
+	}
+
+	IOLockUnlock(gKdfLock);
+	rw_aks_wipe(passcode, sizeof(passcode));
+	rw_aks_wipe(&kp, sizeof(kp));
+	args->scalarOutputCount = 0;
+	return ret;
+}
+
+/*
+ * Selector 42 (kAKSVerifyPassword):
+ *   23G90 libaks passes scalarInput[0]=handle, [1]=flags, [2]=packedPtr, [3]=packedLen, [4]=isAcm
+ *   with structureInput == NULL. We support BOTH 23G90 scalar copyin AND structureInput!
+ */
+IOReturn
+AppleKeyStoreUserClient::handleVerify(IOExternalMethodArguments *args, bool *changed, bool *first)
+{
+	bool isAcm = (args->scalarInputCount >= 5u && args->scalarInput[4] != 0u);
+
+	const size_t maxBuf = 8u + RW_AKS_MAX_SECRET + 1024u;
+	uint8_t *buf = (uint8_t *)IOMallocData(maxBuf);
+	if (buf == NULL) {
+		return kIOReturnNoMemory;
+	}
+	size_t bufLen = 0u;
+	IOReturn copyRet = kIOReturnBadArgument;
+
+	if (args->structureInputDescriptor != NULL || (args->structureInput != NULL && args->structureInputSize > 0u)) {
+		copyRet = readStructInput(args, buf, maxBuf, &bufLen);
+	} else if (args->scalarInputCount >= 4u && args->scalarInput[2] != 0u && args->scalarInput[3] > 0u) {
+		copyRet = copyUserBytes(args->scalarInput[2], args->scalarInput[3], buf, maxBuf, &bufLen)
+		    ? kIOReturnSuccess : kIOReturnBadArgument;
+	}
+
+	size_t passOff = 0u, passLen = 0u;
+	if (copyRet != kIOReturnSuccess || !rw_aks_parse_verify_packed(buf, bufLen, &passOff, &passLen)) {
+		rw_aks_wipe(buf, maxBuf);
+		IOFreeData(buf, maxBuf);
+		args->scalarOutputCount = 0;
+		return kIOReturnBadArgument;
+	}
+
+	uint8_t resolvedPass[RW_AKS_MAX_SECRET];
+	const uint8_t *secretPtr = buf + passOff;
+	size_t secretLen = passLen;
+	if (isAcm) {
+		if (passLen < 16u ||
+		    !MiniAppleCredentialManagerCopyPassphrase(buf + passOff, passLen, resolvedPass, sizeof(resolvedPass), &secretLen)) {
+			rw_aks_wipe(resolvedPass, sizeof(resolvedPass));
+			rw_aks_wipe(buf, maxBuf);
+			IOFreeData(buf, maxBuf);
+			args->scalarOutputCount = 0;
+			return kIOReturnNotPermitted;
+		}
+		secretPtr = resolvedPass;
+	}
+
+	IOLockLock(gKdfLock);
+
+	struct RwAksKdfParams kp;
+	uint64_t genSnap = 0u;
+	IOLockLock(gAKSLock);
+	rw_aks_engine_load(&gKS, changed);
+	int32_t prep = rw_aks_try_prepare(&gKS, &kp, &genSnap);
+	IOLockUnlock(gAKSLock);
+
+	IOReturn ret;
+	if (prep == 1) {
+		ret = kIOReturnSuccess;
+	} else if (prep < 0) {
+		ret = (IOReturn)prep;
+	} else {
+		uint8_t key[32];
+		uint32_t kdfMs = 0u;
+		int32_t krc = rw_aks_run_kdf(&gKS.ops, &kp, secretPtr, secretLen, key, &kdfMs);
+		if (krc != RW_AKS_RET_SUCCESS) {
+			ret = (IOReturn)krc;
+		} else {
+			IOLockLock(gAKSLock);
+			ret = (IOReturn)rw_aks_try_commit(&gKS, key, genSnap, kdfMs, false, changed, first, NULL);
+			IOLockUnlock(gAKSLock);
+		}
+		rw_aks_wipe(key, sizeof(key));
+	}
+
+	IOLockUnlock(gKdfLock);
+	rw_aks_wipe(resolvedPass, sizeof(resolvedPass));
+	rw_aks_wipe(buf, maxBuf);
+	IOFreeData(buf, maxBuf);
+	rw_aks_wipe(&kp, sizeof(kp));
+	args->scalarOutputCount = 0;
+	return ret;
+}
+
+/*
+ * Selector 15 (kAKSChangeSecretOpts):
+ *   23G90 keybagd KBChangeSystemNonSeSecret:
+ *     scalarInput[0]=handle, [1]=genOpt (4=two-phase), [2]=isAcm,
+ *     [3..4]=oldPtr/oldLen, [5..6]=newPtr/newLen, [7..11]=kek/opts/flags.
+ *   CRITICAL 23G90 invariant:
+ *     - When genOpt != 0, return a monotonic tempHandle >= 1 (!= 0 && != -1) so
+ *       keybagd proceeds to KBSaveSystemBagHandle(tempHandle) -> aks_save_bag(3) ->
+ *       aks_set_system_with_opts(5) -> aks_change_secret_epilogue_with_opts(105) ->
+ *       aks_unload_bag(4), while aks_get_system(14) ALWAYS stays 0!
+ */
+IOReturn
+AppleKeyStoreUserClient::handleChangeSecret(IOExternalMethodArguments *args, bool *changed, bool *first)
+{
+	uint8_t oldSecret[RW_AKS_MAX_SECRET];
+	uint8_t newSecret[RW_AKS_MAX_SECRET];
+	size_t oldLen = 0u, newLen = 0u;
+
+	if (args->scalarInputCount < 7u) {
+		return kIOReturnBadArgument;
+	}
+	bool isAcm = (args->scalarInput[2] != 0u);
+	uint64_t reqHandle = args->scalarInput[0];
+	uint64_t genOpt = args->scalarInput[1];
+
+	if (isAcm) {
+		/* Stage 2 bridge: oldSecret scalar[3..4] carries 16B ACM externalized context */
+		uint8_t acmHandle[16];
+		size_t hLen = 0u;
+		if (!copyUserBytes(args->scalarInput[3], args->scalarInput[4], acmHandle, sizeof(acmHandle), &hLen) ||
+		    hLen < 16u ||
+		    !MiniAppleCredentialManagerCopyPassphrase(acmHandle, hLen, oldSecret, sizeof(oldSecret), &oldLen) ||
+		    !copyUserBytes(args->scalarInput[5], args->scalarInput[6], newSecret, sizeof(newSecret), &newLen)) {
+			rw_aks_wipe(acmHandle, sizeof(acmHandle));
+			rw_aks_wipe(oldSecret, sizeof(oldSecret));
+			rw_aks_wipe(newSecret, sizeof(newSecret));
+			return kIOReturnNotPermitted;
+		}
+		rw_aks_wipe(acmHandle, sizeof(acmHandle));
+	} else if (!copyUserBytes(args->scalarInput[3], args->scalarInput[4], oldSecret, sizeof(oldSecret), &oldLen) ||
+	    !copyUserBytes(args->scalarInput[5], args->scalarInput[6], newSecret, sizeof(newSecret), &newLen)) {
+		rw_aks_wipe(oldSecret, sizeof(oldSecret));
+		rw_aks_wipe(newSecret, sizeof(newSecret));
+		return kIOReturnBadArgument;
+	}
+
+	IOLockLock(gKdfLock);
+
+	struct RwAksKdfParams oldKp, newKp;
+	uint64_t genSnap = 0u;
+	bool hadPasscode = false;
+	bool damaged = false;
+	bool cryptoGood = false;
+	int32_t oldPrep = 1;
+
+	memset(&oldKp, 0, sizeof(oldKp));
+	memset(&newKp, 0, sizeof(newKp));
+
+	IOLockLock(gAKSLock);
+	rw_aks_engine_load(&gKS, changed);
+	cryptoGood = gKS.cryptoGood;
+	damaged = gKS.damaged;
+	hadPasscode = (gKS.record.hasPasscode != 0u);
+	if (cryptoGood && !damaged && hadPasscode) {
+		oldPrep = rw_aks_try_prepare(&gKS, &oldKp, &genSnap);
+	}
+	IOLockUnlock(gAKSLock);
+
+	IOReturn ret = kIOReturnSuccess;
+	uint64_t newGen = 0u;
+	uint8_t recoveredOldRoots[RW_AKS_WRAPPED_TIERS][RW_AKS_ROOT_SIZE];
+	uint8_t newKey[32];
+	uint32_t newKdfMs = 0u;
+	memset(recoveredOldRoots, 0, sizeof(recoveredOldRoots));
+	memset(newKey, 0, sizeof(newKey));
+
+	if (!cryptoGood) {
+		ret = kIOReturnUnsupported;
+	} else if (damaged) {
+		ret = kIOReturnNotPermitted;
+	} else if (hadPasscode && oldPrep < 0) {
+		ret = (IOReturn)oldPrep;
+	} else {
+		/* Step 1: Verify old passcode & recover wrapped tier roots (KDF outside gAKSLock) */
+		if (hadPasscode) {
+			uint8_t oldKey[32];
+			uint32_t oldMs = 0u;
+			int32_t krc = rw_aks_run_kdf(&gKS.ops, &oldKp, oldSecret, oldLen, oldKey, &oldMs);
+			if (krc != RW_AKS_RET_SUCCESS) {
+				ret = (IOReturn)krc;
+			} else {
+				IOLockLock(gAKSLock);
+				ret = (IOReturn)rw_aks_try_commit(&gKS, oldKey, genSnap, oldMs, false, NULL, NULL, recoveredOldRoots);
+				IOLockUnlock(gAKSLock);
+			}
+			rw_aks_wipe(oldKey, sizeof(oldKey));
+		}
+
+		/* Step 2: Derive new passcode key (KDF outside gAKSLock) */
+		if (ret == kIOReturnSuccess && newLen > 0u) {
+			ret = (IOReturn)rw_aks_derive_new_secret_key(&gKS, newSecret, newLen, &newKp, newKey, &newKdfMs);
+		}
+
+		/* Step 3: Commit new wrapped/plain roots + dual-slot persist atomically under gAKSLock */
+		if (ret == kIOReturnSuccess) {
+			IOLockLock(gAKSLock);
+			ret = (IOReturn)rw_aks_change_secret_commit(&gKS, hadPasscode, recoveredOldRoots,
+			    newLen > 0u, &newKp, newKey, newKdfMs, NULL, 0u, changed, first);
+			if (ret == kIOReturnSuccess) {
+				newGen = gKS.record.generation;
+				if (args->scalarOutputCount >= 1u) {
+					if (genOpt != 0u) {
+						gKS.pendingHandle = rw_aks_alloc_temp_handle(&gKS);
+						args->scalarOutput[0] = (uint64_t)gKS.pendingHandle;
+					} else {
+						args->scalarOutput[0] = reqHandle;
+					}
+					args->scalarOutputCount = 1;
+				}
+			}
+			IOLockUnlock(gAKSLock);
+		}
+	}
+
+	IOLockUnlock(gKdfLock);
+
+	rw_aks_wipe(oldSecret, sizeof(oldSecret));
+	rw_aks_wipe(newSecret, sizeof(newSecret));
+	rw_aks_wipe(recoveredOldRoots, sizeof(recoveredOldRoots));
+	rw_aks_wipe(newKey, sizeof(newKey));
+	rw_aks_wipe(&oldKp, sizeof(oldKp));
+	rw_aks_wipe(&newKp, sizeof(newKp));
+
+	if (ret == kIOReturnSuccess) {
+		IOLog("MiniAppleKeyStore: passcode %s (gen=%llu, kdf=%ums)\n",
+		    newLen == 0u ? (hadPasscode ? "removed" : "unchanged-none") : (hadPasscode ? "changed" : "set"),
+		    (unsigned long long)newGen, newKdfMs);
+	}
+	return ret;
+}
+
+IOReturn
+AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+    __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target, __unused void *reference)
+{
+	uint64_t *out = args->scalarOutput;
+	bool changed = false, first = false;
+	IOReturn ret = kIOReturnUnsupported;
+	bool handled = true;
+
+	if (gAKSLock == NULL || gKdfLock == NULL) {
+		return kIOReturnNotReady;
+	}
+
+	/* KDF-bearing selectors manage their own lock-free KDF phase with gKdfLock -> gAKSLock */
+	if (selector == kAKSUnlockDevice) {
+		ret = handleUnlock(args, &changed, &first);
+		aksAnnounce(changed, first);
+		return ret;
+	}
+	if (selector == kAKSVerifyPassword) {
+		ret = handleVerify(args, &changed, &first);
+		aksAnnounce(changed, first);
+		return ret;
+	}
+	if (selector == kAKSChangeSecretOpts) {
+		ret = handleChangeSecret(args, &changed, &first);
+		aksAnnounce(changed, first);
+		return ret;
+	}
+
+	uint8_t der[256];
+	IOLockLock(gAKSLock);
+	rw_aks_engine_load(&gKS, &changed);
 
 	switch (selector) {
 	case kAKSOpenCheck:
-	case kAKSLockDevice:
-	case kAKSLockDeviceNow:
-	case kAKSUnlockDevice:
-	case kAKSUnlockBag:
-	case kAKSAssertHold:
 	case kAKSAssertDrop:
+	case kAKSLockBag:
+	case kAKSSESupportInRM:
+	case kAKSChangeSecretEpilogue:
+	case kAKSPrewarm:
+	case kAKSEnableCacheFlow:
+		args->scalarOutputCount = 0;
+		ret = kIOReturnSuccess;
+		break;
+
+	case kAKSUnlockBag:
+		args->scalarOutputCount = 0;
+		ret = (gKS.damaged || gKS.record.hasPasscode != 0u) ? kIOReturnNotPermitted : kIOReturnSuccess;
+		break;
+
+	case kAKSAssertHold:
 	case kAKSAssertPromote:
 	case kAKSAssertConsume:
-	case kAKSPrewarm:
-		return kIOReturnSuccess;
+		args->scalarOutputCount = 0;
+		ret = (IOReturn)rw_aks_engine_assert_unlocked(&gKS);
+		break;
 
-	case kAKSGetLockState:
-		if (args->scalarOutputCount < 1) {
-			return kIOReturnBadArgument;
+	case kAKSLockDevice:
+	case kAKSLockDeviceNow: {
+		bool wasLocked = gKS.locked;
+		rw_aks_engine_lock(&gKS, &changed);
+		if (!wasLocked && gKS.locked) {
+			char procname[32] = "?";
+			proc_selfname(procname, sizeof(procname));
+			IOLog("MiniAppleKeyStore: locked by %s[%d] (%s)\n",
+			    procname, proc_selfpid(), selector == kAKSLockDeviceNow ? "now" : "lock");
 		}
-		out[0] = kAKSStateFlags;
-		args->scalarOutputCount = 1;
-		return kIOReturnSuccess;
-
-	case kAKSGetSystem:
-	case kAKSGeneration:
-		if (args->scalarOutputCount >= 1) {
-			out[0] = 0;
-			args->scalarOutputCount = 1;
-		}
-		return kIOReturnSuccess;
-
-	case kAKSGetDeviceState:
-	case kAKSGetExtendedState:
-		return answer(args, der, deviceState(der));
-
-	case kAKSGetConfiguration:
-		return answer(args, der, configuration(der));
-
-	case kAKSGetBagUUID:
-		return answer(args, bagUUID, sizeof(bagUUID));
-
-	case kAKSNotifyStateSet:
-		gAKSNotifyState = true;
-		return kIOReturnSuccess;
-
-	case kAKSWrapKey: {
-		uint8_t wrapped[8 + 64];
-		size_t length = args->structureInputSize;
-
-		if (args->structureInput == NULL || length == 0 || length > 64 || args->scalarInputCount < 2) {
-			return kIOReturnBadArgument;
-		}
-		memcpy(wrapped, kWrapMark, sizeof(kWrapMark));
-		wrapped[4] = (uint8_t)args->scalarInput[1];
-		wrapped[5] = wrapped[6] = wrapped[7] = 0;
-		memcpy(wrapped + 8, args->structureInput, length);
-		wrapMix(wrapped + 8, length);
-		if (args->scalarOutputCount >= 1) {
-			out[0] = args->scalarInput[1];
-			args->scalarOutputCount = 1;
-		}
-		return answer(args, wrapped, 8 + length);
-	}
-
-	case kAKSUnwrapKey: {
-		uint8_t key[64];
-		const uint8_t * wrapped = (const uint8_t *)args->structureInput;
-		size_t length = args->structureInputSize;
-
-		if (wrapped == NULL || length <= 8 || length > 8 + sizeof(key) || memcmp(wrapped, kWrapMark, sizeof(kWrapMark)) != 0) {
-			return kIOReturnBadArgument;
-		}
-		memcpy(key, wrapped + 8, length - 8);
-		wrapMix(key, length - 8);
-		return answer(args, key, length - 8);
-	}
-
-	case kAKSNotifyStateIsSet:
-		if (args->scalarOutputCount < 1) {
-			return kIOReturnBadArgument;
-		}
-		out[0] = gAKSNotifyState;
-		args->scalarOutputCount = 1;
-		return kIOReturnSuccess;
-
-	default:
+		args->scalarOutputCount = 0;
+		ret = kIOReturnSuccess;
 		break;
 	}
 
-	if (selector < 256 && !(gAKSLogged[selector / 64] & (1ULL << (selector % 64)))) {
-		char procname[32] = "?";
+	case kAKSGetLockState:
+		if (args->scalarOutputCount < 1u) {
+			ret = kIOReturnBadArgument;
+			break;
+		}
+		out[0] = rw_aks_state_flags(gKS.record.hasPasscode != 0u, gKS.locked, gKS.unlockedOnce, gKS.damaged);
+		args->scalarOutputCount = 1;
+		ret = kIOReturnSuccess;
+		break;
 
-		gAKSLogged[selector / 64] |= 1ULL << (selector % 64);
+	case kAKSGetSystem:
+		if (args->scalarOutputCount < 1u) {
+			ret = kIOReturnBadArgument;
+			break;
+		}
+		/* ALWAYS 0 so 23G90 keybagd KBSaveSystemBagHandle always takes the system-bag branch */
+		out[0] = RW_AKS_SYSTEM_HANDLE;
+		args->scalarOutputCount = 1;
+		ret = kIOReturnSuccess;
+		break;
+
+	case kAKSSetSystem:
+		gKS.pendingHandle = 0u;
+		args->scalarOutputCount = 0;
+		ret = kIOReturnSuccess;
+		break;
+
+	case kAKSUnloadBag:
+		if (args->scalarInputCount >= 1u && (uint32_t)args->scalarInput[0] == gKS.pendingHandle) {
+			gKS.pendingHandle = 0u;
+		}
+		args->scalarOutputCount = 0;
+		ret = kIOReturnSuccess;
+		break;
+
+	case kAKSSaveBag: {
+		if (args->scalarInputCount < 1u) {
+			ret = kIOReturnBadArgument;
+			break;
+		}
+		uint8_t blob[64];
+		rw_aks_build_save_bag_blob(&gKS, (uint32_t)args->scalarInput[0], blob);
+		args->scalarOutputCount = 0;
+		ret = answer(args, blob, sizeof(blob));
+		rw_aks_wipe(blob, sizeof(blob));
+		break;
+	}
+
+	case kAKSLoadBag: {
+		/* Accepts 23G90 KBSaveSystemBagHandle 4B "0dnh" probe or any serialized bag blob */
+		uint8_t probe[256];
+		size_t plen = 0u;
+		if (args->structureInputDescriptor != NULL) {
+			size_t dlen = (size_t)args->structureInputDescriptor->getLength();
+			if (dlen == 0u || dlen > 65536u) {
+				ret = kIOReturnBadArgument;
+				break;
+			}
+			plen = dlen;
+		} else {
+			if (args->structureInput == NULL || args->structureInputSize == 0u) {
+				ret = kIOReturnBadArgument;
+				break;
+			}
+			size_t copyLen = args->structureInputSize < sizeof(probe) ? args->structureInputSize : sizeof(probe);
+			memcpy(probe, args->structureInput, copyLen);
+			plen = args->structureInputSize;
+		}
+		(void)plen;
+		if (args->scalarOutputCount >= 1u) {
+			out[0] = (uint64_t)rw_aks_alloc_temp_handle(&gKS);
+			args->scalarOutputCount = 1;
+		}
+		ret = kIOReturnSuccess;
+		break;
+	}
+
+	case kAKSGeneration:
+		if (args->scalarOutputCount >= 1u) {
+			out[0] = gKS.record.generation;
+			args->scalarOutputCount = 1;
+		}
+		ret = kIOReturnSuccess;
+		break;
+
+	case kAKSSESupportInRMIsSet:
+		if (args->scalarOutputCount >= 1u) {
+			out[0] = 0u; /* Forces 23G90 keybagd Non-SE path */
+			args->scalarOutputCount = 1;
+		}
+		ret = kIOReturnSuccess;
+		break;
+
+	case kAKSGetDeviceState:
+	case kAKSGetExtendedState: {
+		uint32_t blk = rw_aks_seconds_blocked(xnuUptimeNs(NULL), gKS.blockedUntilUptimeNs);
+		uint32_t flags = rw_aks_state_flags(gKS.record.hasPasscode != 0u, gKS.locked, gKS.unlockedOnce, gKS.damaged);
+		uint32_t sls = rw_aks_lock_state(gKS.record.hasPasscode != 0u, gKS.locked, gKS.damaged);
+		uint32_t failed = (gKS.record.hasPasscode != 0u && !gKS.damaged) ? gKS.record.failedAttempts : 0u;
+		bool graceSet = (gKS.record.hasPasscode != 0u && !gKS.damaged && gKS.record.gracePeriod != 0u);
+		size_t n = rw_aks_der_device_state(der, blk, flags, failed, sls, graceSet);
+		args->scalarOutputCount = 0;
+		ret = answer(args, der, n);
+		break;
+	}
+
+	case kAKSGetConfiguration: {
+		size_t n = rw_aks_der_configuration(der, gKS.damaged ? 0u : gKS.record.gracePeriod);
+		args->scalarOutputCount = 0;
+		ret = answer(args, der, n);
+		break;
+	}
+
+	case kAKSSetConfiguration: {
+		uint8_t cfgDer[256];
+		size_t cfgLen = 0u;
+		IOReturn r = kIOReturnBadArgument;
+		if (args->structureInputDescriptor != NULL || (args->structureInput != NULL && args->structureInputSize > 0u)) {
+			r = readStructInput(args, cfgDer, sizeof(cfgDer), &cfgLen);
+		} else if (args->scalarInputCount >= 3u && args->scalarInput[1] != 0u && args->scalarInput[2] > 0u) {
+			r = copyUserBytes(args->scalarInput[1], args->scalarInput[2], cfgDer, sizeof(cfgDer), &cfgLen)
+			    ? kIOReturnSuccess : kIOReturnBadArgument;
+		}
+		args->scalarOutputCount = 0;
+		if (r != kIOReturnSuccess) {
+			ret = r;
+			break;
+		}
+		uint32_t grace = 0u;
+		if (!gKS.damaged && rw_aks_parse_grace_der(cfgDer, cfgLen, &grace) && gKS.record.gracePeriod != grace) {
+			gKS.record.gracePeriod = grace;
+			(void)rw_aks_persist_next(&gKS);
+			IOLog("MiniAppleKeyStore: grace period updated to %u s\n", grace);
+		}
+		ret = kIOReturnSuccess;
+		break;
+	}
+
+	case kAKSGetBagUUID:
+		args->scalarOutputCount = 0;
+		ret = answer(args, gKS.record.bagUUID, sizeof(gKS.record.bagUUID));
+		break;
+
+	case kAKSNotifyStateSet:
+		gKS.notifyState = true;
+		args->scalarOutputCount = 0;
+		ret = kIOReturnSuccess;
+		break;
+
+	case kAKSNotifyStateIsSet:
+		if (args->scalarOutputCount < 1u) {
+			ret = kIOReturnBadArgument;
+			break;
+		}
+		out[0] = gKS.notifyState ? 1u : 0u;
+		args->scalarOutputCount = 1;
+		ret = kIOReturnSuccess;
+		break;
+
+	case kAKSWrapKey: {
+		uint8_t plain[RW_AKS_MAX_WRAP_KEY];
+		uint8_t wrapped[RW_AKS_MAX_WRAP_KEY + RW_AKS_KW_OVERHEAD];
+		size_t plainLen = 0u;
+		if (args->scalarInputCount < 2u) {
+			ret = kIOReturnBadArgument;
+			break;
+		}
+		ret = readStructInput(args, plain, sizeof(plain), &plainLen);
+		if (ret == kIOReturnSuccess) {
+			ret = (IOReturn)rw_aks_bag_wrap(&gKS, (uint32_t)args->scalarInput[1], plain, plainLen, wrapped);
+			if (ret == kIOReturnSuccess) {
+				if (args->scalarOutputCount >= 1u) {
+					/* Preserve Sapphire 0293: scalarOutput[0] = keyClass */
+					out[0] = args->scalarInput[1];
+					args->scalarOutputCount = 1;
+				}
+				ret = answer(args, wrapped, plainLen + RW_AKS_KW_OVERHEAD);
+			}
+		}
+		rw_aks_wipe(plain, sizeof(plain));
+		rw_aks_wipe(wrapped, sizeof(wrapped));
+		break;
+	}
+
+	case kAKSUnwrapKey: {
+		uint8_t wrapped[RW_AKS_MAX_WRAP_KEY + RW_AKS_KW_OVERHEAD];
+		uint8_t plain[RW_AKS_MAX_WRAP_KEY];
+		size_t wrappedLen = 0u;
+		args->scalarOutputCount = 0;
+		if (args->scalarInputCount < 2u) {
+			ret = kIOReturnBadArgument;
+			break;
+		}
+		ret = readStructInput(args, wrapped, sizeof(wrapped), &wrappedLen);
+		if (ret == kIOReturnSuccess) {
+			ret = (IOReturn)rw_aks_bag_unwrap(&gKS, (uint32_t)args->scalarInput[1], wrapped, wrappedLen, plain);
+			if (ret == kIOReturnSuccess) {
+				ret = answer(args, plain, wrappedLen - RW_AKS_KW_OVERHEAD);
+			}
+		}
+		rw_aks_wipe(wrapped, sizeof(wrapped));
+		rw_aks_wipe(plain, sizeof(plain));
+		break;
+	}
+
+	case kRWStatus:
+		if (args->scalarOutputCount < 5u) {
+			ret = kIOReturnBadArgument;
+			break;
+		}
+		out[0] = gKS.record.hasPasscode;
+		out[1] = rw_aks_lock_state(gKS.record.hasPasscode != 0u, gKS.locked, gKS.damaged);
+		out[2] = gKS.record.failedAttempts;
+		out[3] = rw_aks_seconds_blocked(xnuUptimeNs(NULL), gKS.blockedUntilUptimeNs);
+		out[4] = gKS.record.generation;
+		args->scalarOutputCount = 5;
+		ret = kIOReturnSuccess;
+		break;
+
+	default:
+		handled = false;
+		break;
+	}
+
+	IOLockUnlock(gAKSLock);
+
+	aksAnnounce(changed, first);
+	if (handled) {
+		return ret;
+	}
+
+	if (selector < 256u && !(gAKSLogged[selector / 64u] & (1ULL << (selector % 64u)))) {
+		char procname[32] = "?";
+		gAKSLogged[selector / 64u] |= 1ULL << (selector % 64u);
 		proc_selfname(procname, sizeof(procname));
 		IOLog("MiniAppleKeyStore: %s[%d] selector 0x%x not implemented (scalars %u in, %u out; structure %u in, %u out)\n",
-		    procname, proc_selfpid(), selector, args->scalarInputCount, args->scalarOutputCount, args->structureInputSize,
-		    args->structureOutputSize);
+		    procname, proc_selfpid(), selector, args->scalarInputCount, args->scalarOutputCount,
+		    args->structureInputSize, args->structureOutputSize);
 	}
 	return kIOReturnUnsupported;
 }
 
-/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+/* =========================================================================
+ * Driver Entry Point (invoked by GenericARMPE)
+ * ========================================================================= */
 
 void
 MiniAppleKeyStoreStart(void)
 {
-	/* user space looks for it by class, and by the path IOService:/IOResources/AppleKeyStore */
-	IOService * resources = IOService::getResourceService();
-	AppleKeyStore * store = OSTypeAlloc(AppleKeyStore);
+	IOService *resources = IOService::getResourceService();
+	AppleKeyStore *store = OSTypeAlloc(AppleKeyStore);
 
-	if (resources == NULL || store == NULL || !store->init() || !store->attach(resources)) {
+	gKdfLock = IOLockAlloc();
+	gAKSLock = IOLockAlloc();
+	if (gKdfLock == NULL || gAKSLock == NULL || resources == NULL || store == NULL ||
+	    !store->init() || !store->attach(resources)) {
 		OSSafeReleaseNULL(store);
 		IOLog("MiniAppleKeyStore: cannot create the service\n");
 		return;
 	}
+
+	struct RwAksPlatformOps ops = {
+		.ctx               = NULL,
+		.readSlot          = xnuReadSlot,
+		.writeSlot         = xnuWriteSlot,
+		.randomBytes       = xnuRandomBytes,
+		.uptimeNs          = xnuUptimeNs,
+		.calendarSec       = xnuCalendarSec,
+		.allocBuf          = xnuAllocBuf,
+		.freeBuf           = xnuFreeBuf,
+		.isStorageWritable = xnuIsStorageWritable,
+	};
+	rw_aks_engine_init(&gKS, &ops);
+
+	uint32_t resetArg = 0u;
+	if (PE_parse_boot_argn("passcode_reset", &resetArg, sizeof(resetArg)) && resetArg != 0u) {
+		gKS.resetRequested = true;
+		IOLog("MiniAppleKeyStore: passcode_reset=1 active (will clear both keybag slots on first load)\n");
+	}
+	uint32_t noLegacyArg = 0u;
+	if (PE_parse_boot_argn("keystore_no_legacy_hkwr", &noLegacyArg, sizeof(noLegacyArg)) && noLegacyArg != 0u) {
+		gKS.noLegacyHkwr = true;
+	}
+	uint32_t kdfKiB = 0u;
+	if (PE_parse_boot_argn("keystore_kdf_kib", &kdfKiB, sizeof(kdfKiB)) &&
+	    kdfKiB >= RW_AKS_ARGON2_MIN_KIB && kdfKiB <= RW_AKS_ARGON2_MAX_KIB) {
+		gKS.cfgArgon2KiB = kdfKiB;
+	}
+	uint32_t kdfPasses = 0u;
+	if (PE_parse_boot_argn("keystore_kdf_passes", &kdfPasses, sizeof(kdfPasses)) &&
+	    kdfPasses >= 1u && kdfPasses <= RW_AKS_ARGON2_MAX_PASS) {
+		gKS.cfgArgon2Passes = kdfPasses;
+	}
+	uint32_t pbkdf2Only = 0u;
+	if (PE_parse_boot_argn("keystore_kdf_pbkdf2", &pbkdf2Only, sizeof(pbkdf2Only)) && pbkdf2Only != 0u) {
+		gKS.preferPbkdf2 = true;
+	}
+
 	if (!store->start(resources)) {
 		store->detach(resources);
+		store->release();
+		return;
 	}
-	store->release();
+	gAKSService = store;
+	IOLog("MiniAppleKeyStore: started (crypto_selftest=%s, kdf=%s %uKiB x%u, path=%s)\n",
+	    gKS.cryptoGood ? "PASS" : "FAIL",
+	    gKS.preferPbkdf2 ? "pbkdf2" : "argon2id",
+	    gKS.cfgArgon2KiB, gKS.cfgArgon2Passes, RW_AKS_BAG_PATH);
+	MiniAppleCredentialManagerStart();
 }

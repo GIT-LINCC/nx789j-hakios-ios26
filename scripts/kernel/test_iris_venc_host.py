@@ -517,6 +517,7 @@ static CFTypeRef CFArrayGetValueAtIndex(CFArrayRef a, CFIndex i) { return a->ite
 #define kCVPixelBufferPixelFormatTypeKey                       CFSTR("PixelFormatType")
 #define kCVPixelBufferWidthKey                                 CFSTR("Width")
 #define kCVPixelBufferHeightKey                                CFSTR("Height")
+#define kCVPixelBufferIOSurfacePropertiesKey                   CFSTR("IOSurfaceProperties")
 #define kCVPixelBufferBytesPerRowAlignmentKey                  CFSTR("BytesPerRowAlignment")
 #define kCMFormatDescriptionExtension_ColorPrimaries           CFSTR("CVImageBufferColorPrimaries")
 #define kCMFormatDescriptionExtension_TransferFunction         CFSTR("CVImageBufferTransferFunction")
@@ -665,10 +666,15 @@ CMBaseObjectGetDerivedStorage(CFTypeRef obj)
 	return ((struct mock_vt_encoder_obj *)(uintptr_t)obj)->storage;
 }
 
+static bool g_pb_attrs_saw_iosurface = false;
+
 static OSStatus
 VTEncoderSessionSetPixelBufferAttributes(VTEncoderSessionRef s, CFDictionaryRef a)
 {
-	(void)s; (void)a;
+	(void)s;
+	if (a != NULL && CFDictionaryGetValue(a, kCVPixelBufferIOSurfacePropertiesKey) != NULL) {
+		g_pb_attrs_saw_iosurface = true;
+	}
 	return noErr;
 }
 
@@ -956,11 +962,20 @@ test_gap_b_encoder_lifecycle(void)
 	assert(!iris_enc_dims_supported(4032, 3024));
 	assert(!iris_enc_dims_supported(3024, 4032));
 
-	/* 2b: Explicit ProfileLevel handling & copy_property readback */
+	/* 2b: Explicit ProfileLevel handling, copy_property readback & 23G90 supported-property hygiene */
 	memset(&g_mock, 0, sizeof(g_mock));
+	g_pb_attrs_saw_iosurface = false;
 	CFTypeRef enc_obj = NULL;
 	assert(iris_encoder_create_instance(kCMVideoCodecType_HEVC, kCFAllocatorDefault, &enc_obj) == noErr);
 	assert(iris_vt_enc_start_session(enc_obj, (VTEncoderSessionRef)0x1, (CMVideoDimensions){ 3840, 2160 }, NULL) == noErr);
+	assert(g_pb_attrs_saw_iosurface);
+	CFDictionaryRef sup_props = NULL;
+	assert(iris_vt_enc_copy_supported_properties(enc_obj, &sup_props) == noErr && sup_props != NULL);
+	/* HDRMetadataInsertionMode & PreserveDynamicHDRMetadata belong to VideoToolbox, not codec plugin */
+	assert(CFDictionaryGetValue(sup_props, CFSTR("HDRMetadataInsertionMode")) == NULL);
+	assert(CFDictionaryGetValue(sup_props, CFSTR("PreserveDynamicHDRMetadata")) == NULL);
+	assert(CFDictionaryGetValue(sup_props, kVTCompressionPropertyKey_TransferFunction) != NULL);
+	CFRelease(sup_props);
 
 	/* Reject Main42210 */
 	assert(iris_vt_enc_set_property(enc_obj, kVTCompressionPropertyKey_ProfileLevel,
@@ -1124,6 +1139,11 @@ def main() -> int:
     m = re.search(r"# 2\.4 .*?iris_enc_test.*?-o \"\$BIN_OUT/iris_enc_test\"", pack_txt, re.S)
     assert m is not None, "Missing iris_enc_test build block in pack_t155_full_platform.py"
     assert "iris_vt_encoder.c" not in m.group(0), "iris_enc_test must not statically link iris_vt_encoder.c"
+
+    enc_test_txt = (repo / "userland/iris_enc_test.c").read_text(encoding="utf-8")
+    assert "kCVPixelBufferIOSurfacePropertiesKey" in enc_test_txt
+    assert 'CFSTR("HDRMetadataInsertionMode"), CFSTR("None")' in enc_test_txt
+    assert 'CFSTR("CVImageBufferTransferFunction")' in enc_test_txt
 
     print(f"  [PASS] Hygiene & static invariants ({len(checked)} files, CR=0, 0 forbidden tokens)")
 

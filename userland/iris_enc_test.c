@@ -512,7 +512,8 @@ run_vt_case(const char *label, CMVideoCodecType codec, int32_t w, int32_t h,
 
 static int
 run_vt_p010_case(const char *label, int32_t w, int32_t h, int32_t fps, int32_t bitrate,
-    uint32_t nframes, bool use_pq, bool attach_on_pixelbuf, bool test_mid_flush_and_fkf)
+    uint32_t nframes, bool use_pq, bool attach_on_pixelbuf, bool hdr_meta_none,
+    bool test_mid_flush_and_fkf)
 {
 	struct vt_cb_state cb = { 0 };
 	VTCompressionSessionRef sess = NULL;
@@ -551,6 +552,9 @@ run_vt_p010_case(const char *label, int32_t w, int32_t h, int32_t fps, int32_t b
 		(void)VTSessionSetProperty(sess, kVTCompressionPropertyKey_TransferFunction,
 		    use_pq ? CFSTR("SMPTE_ST_2084_PQ") : CFSTR("ITU_R_2100_HLG"));
 	}
+	if (hdr_meta_none) {
+		(void)VTSessionSetProperty(sess, CFSTR("HDRMetadataInsertionMode"), CFSTR("None"));
+	}
 	(void)VTSessionSetProperty(sess, kVTCompressionPropertyKey_AverageBitRate, cf_br);
 	(void)VTSessionSetProperty(sess, kVTCompressionPropertyKey_ExpectedFrameRate, cf_fps);
 	(void)VTSessionSetProperty(sess, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
@@ -577,15 +581,37 @@ run_vt_p010_case(const char *label, int32_t w, int32_t h, int32_t fps, int32_t b
 		}
 	}
 
+	/*
+	 * Create an IOSurface-backed P010 CVPixelBuffer with standard BT.2020 + HLG/PQ color
+	 * attachments: on iOS 26.6.2 (23G90), VideoToolbox enables VTHDRImageStatisticsGenerationSession
+	 * for HEVC Main10 HLG (HDRMetadataInsertionMode=Auto) and returns kVTParameterErr (-12902)
+	 * before reaching the codec plugin if CVImageBufferTransferFunction is missing on the buffer.
+	 */
+	CFDictionaryRef iosurf_empty = CFDictionaryCreate(kCFAllocatorDefault, NULL, NULL, 0,
+	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	const void *pb_k[1] = { kCVPixelBufferIOSurfacePropertiesKey };
+	const void *pb_v[1] = { iosurf_empty };
+	CFDictionaryRef pb_attrs = (iosurf_empty != NULL) ?
+	    CFDictionaryCreate(kCFAllocatorDefault, pb_k, pb_v, 1,
+	        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks) : NULL;
 	CVPixelBufferRef pb = NULL;
 	CVReturn cvr = CVPixelBufferCreate(kCFAllocatorDefault, (size_t)w, (size_t)h,
-	    0x78343230u /* 'x420' P010 */, NULL, &pb);
+	    0x78343230u /* 'x420' P010 */, pb_attrs, &pb);
+	if (pb_attrs != NULL) CFRelease(pb_attrs);
+	if (iosurf_empty != NULL) CFRelease(iosurf_empty);
 	if (cvr != kCVReturnSuccess || pb == NULL) {
 		printf("FAIL [VT %s]: CVPixelBufferCreate(x420) failed (%d)\n", label, (int)cvr);
 		VTCompressionSessionInvalidate(sess);
 		CFRelease(sess);
 		return 1;
 	}
+	CVBufferSetAttachment(pb, CFSTR("CVImageBufferColorPrimaries"), CFSTR("ITU_R_2020"),
+	    kCVAttachmentMode_ShouldPropagate);
+	CVBufferSetAttachment(pb, CFSTR("CVImageBufferYCbCrMatrix"), CFSTR("ITU_R_2020"),
+	    kCVAttachmentMode_ShouldPropagate);
+	CVBufferSetAttachment(pb, CFSTR("CVImageBufferTransferFunction"),
+	    use_pq ? CFSTR("SMPTE_ST_2084_PQ") : CFSTR("ITU_R_2100_HLG"),
+	    kCVAttachmentMode_ShouldPropagate);
 	if (attach_on_pixelbuf) {
 		static const uint8_t mdcv_bt2020[24] = {
 			0x33, 0xc2, 0x86, 0xc4, 0x1d, 0x4c, 0x0b, 0xb8,
@@ -595,13 +621,6 @@ run_vt_p010_case(const char *label, int32_t w, int32_t h, int32_t fps, int32_t b
 		static const uint8_t clli_1000[4] = { 0x03, 0xe8, 0x01, 0x90 };
 		CFDataRef cf_md = CFDataCreate(kCFAllocatorDefault, mdcv_bt2020, sizeof(mdcv_bt2020));
 		CFDataRef cf_cl = CFDataCreate(kCFAllocatorDefault, clli_1000, sizeof(clli_1000));
-		CVBufferSetAttachment(pb, CFSTR("CVImageBufferColorPrimaries"), CFSTR("ITU_R_2020"),
-		    kCVAttachmentMode_ShouldPropagate);
-		CVBufferSetAttachment(pb, CFSTR("CVImageBufferYCbCrMatrix"), CFSTR("ITU_R_2020"),
-		    kCVAttachmentMode_ShouldPropagate);
-		CVBufferSetAttachment(pb, CFSTR("CVImageBufferTransferFunction"),
-		    use_pq ? CFSTR("SMPTE_ST_2084_PQ") : CFSTR("ITU_R_2100_HLG"),
-		    kCVAttachmentMode_ShouldPropagate);
 		if (cf_md != NULL) {
 			CVBufferSetAttachment(pb, CFSTR("MasteringDisplayColorVolume"), cf_md,
 			    kCVAttachmentMode_ShouldPropagate);
@@ -665,9 +684,10 @@ run_vt_p010_case(const char *label, int32_t w, int32_t h, int32_t fps, int32_t b
 	uint32_t min_kf = test_mid_flush_and_fkf ? 2u : 1u;
 	int fail = (st != noErr || cb.errors > 0 || cb.frames < nframes || cb.keyframes < min_kf ||
 	    !cb.fmt_ok || !hw_flag || !pl_ok || !hdr_meta_ok);
-	printf("%s [VT %s]: hw=%d eid=%s pl=%s P010/Main10 frames=%u/%u kf=%u/%u bytes=%llu "
+	printf("%s [VT %s]: hw=%d eid=%s pl=%s hdr_meta=%s P010/Main10 frames=%u/%u kf=%u/%u bytes=%llu "
 	    "fmt(ok=%d 2020=%d hlg=%d pq=%d mdcv=%d clli=%d) err=%u(st=%d) total=%.1fms drain=%.1fms fps=%.1f\n",
 	    fail ? "FAIL" : "PASS", label, hw_flag ? 1 : 0, eid_buf, pl_buf,
+	    hdr_meta_none ? "none" : "auto",
 	    cb.frames, nframes, cb.keyframes, min_kf,
 	    (unsigned long long)cb.total_bytes, cb.fmt_ok ? 1 : 0,
 	    cb.fmt_bt2020 ? 1 : 0, cb.fmt_hlg ? 1 : 0, cb.fmt_pq ? 1 : 0,
@@ -866,10 +886,10 @@ main(int argc, char **argv)
 			failures += run_vt_case("H264-1080p60",       kCMVideoCodecType_H264, 1920, 1080, 60,  20000000, 20);
 			failures += run_vt_case("H264-4K60",          kCMVideoCodecType_H264, 3840, 2160, 60,  65000000, 12);
 		}
-		failures += run_vt_p010_case("HEVC-Main10-1080p60-HLG",    1920, 1080, 60, 22500000, 16, false, false, false);
-		failures += run_vt_p010_case("HEVC-Main10-4K60-HLG",       3840, 2160, 60, 60000000, 12, false, false, false);
-		failures += run_vt_p010_case("HEVC-Main10-4K30-PQ",        3840, 2160, 30, 52000000, 12, true,  false, false);
-		failures += run_vt_p010_case("HEVC-Main10-1080p60-PQ-CVB", 1920, 1080, 60, 24000000, 12, true,  true,  true);
+		failures += run_vt_p010_case("HEVC-Main10-1080p60-HLG",    1920, 1080, 60, 22500000, 16, false, false, false, false);
+		failures += run_vt_p010_case("HEVC-Main10-4K60-HLG",       3840, 2160, 60, 60000000, 12, false, false, true,  false);
+		failures += run_vt_p010_case("HEVC-Main10-4K30-PQ",        3840, 2160, 30, 52000000, 12, true,  false, false, false);
+		failures += run_vt_p010_case("HEVC-Main10-1080p60-PQ-CVB", 1920, 1080, 60, 24000000, 12, true,  true,  false, true);
 	}
 
 	if (do_gpu) {

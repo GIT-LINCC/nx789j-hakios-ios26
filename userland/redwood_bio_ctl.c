@@ -99,6 +99,40 @@ read_mode(char *buf, size_t cap)
 	}
 }
 
+static bool
+read_lockscreen_opt(void)
+{
+	char buf[32] = "";
+	int fd = open(RW_BIO_LOCKSCREEN_PATH, O_RDONLY);
+	if (fd < 0) return false;
+	ssize_t n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n <= 0) return false;
+	buf[n] = '\0';
+	buf[strcspn(buf, "\r\n \t")] = '\0';
+	return (strcmp(buf, "1") == 0 || strcmp(buf, "on") == 0 || strcmp(buf, "true") == 0);
+}
+
+static int
+write_lockscreen_opt(bool on)
+{
+	if (!rw_bio_validate_path(RW_BIO_LOCKSCREEN_PATH)) {
+		return -1;
+	}
+	rw_bio_ensure_dir_mobile();
+	int fd = open(RW_BIO_LOCKSCREEN_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (fd < 0) return -2;
+	(void)fchmod(fd, 0644);
+	if (geteuid() == 0) {
+		(void)fchown(fd, RW_BIO_MOBILE_UID, RW_BIO_MOBILE_GID);
+	}
+	const char *val = on ? "on\n" : "off\n";
+	ssize_t n = write(fd, val, strlen(val));
+	(void)fsync(fd);
+	close(fd);
+	return n == (ssize_t)strlen(val) ? 0 : -3;
+}
+
 static int
 cmd_status(void)
 {
@@ -144,6 +178,8 @@ cmd_status(void)
 		printf("face_store: NOT_ENROLLED (rc=%d)\n", sret);
 	}
 	printf("broker_mode: %s (opt-in only; ApplePay/SEP/Passcode=HARD_DENIED)\n", mode);
+	printf("lockscreen_convenience: %s (AFU-only; BFU requires native passcode)\n",
+	    read_lockscreen_opt() ? "on" : "off");
 	return 0;
 }
 
@@ -679,6 +715,24 @@ main(int argc, char **argv)
 		printf("BIO_MODE_SET=%s\n", m);
 		return 0;
 	}
+	if (strcmp(cmd, "lockscreen") == 0) {
+		if (argc < 3 || strcmp(argv[2], "status") == 0) {
+			printf("BIO_LOCKSCREEN=%s\n", read_lockscreen_opt() ? "on" : "off");
+			return 0;
+		}
+		if (strcmp(argv[2], "on") == 0 || strcmp(argv[2], "1") == 0) {
+			if (write_lockscreen_opt(true) != 0) return 3;
+			printf("BIO_LOCKSCREEN_SET=on (AFU-only; BFU still requires native passcode)\n");
+			return 0;
+		}
+		if (strcmp(argv[2], "off") == 0 || strcmp(argv[2], "0") == 0) {
+			if (write_lockscreen_opt(false) != 0) return 3;
+			printf("BIO_LOCKSCREEN_SET=off\n");
+			return 0;
+		}
+		printf("Invalid lockscreen arg (use on|off|status)\n");
+		return 2;
+	}
 	if (strcmp(cmd, "test-ufp") == 0) {
 		int timeout = argc >= 3 ? atoi(argv[2]) : 5;
 		if (timeout < 1) timeout = 1;
@@ -710,6 +764,6 @@ main(int argc, char **argv)
 		close(fd);
 		return got_hold ? 0 : 1;
 	}
-	printf("Usage: redwood_bio_ctl <status|doctor|anisette|test-anisette|probe-front|enroll-face|verify-face|unlock-face|clear-face|test-ufp|mode>\n");
+	printf("Usage: redwood_bio_ctl <status|doctor|anisette|test-anisette|probe-front|enroll-face|verify-face|unlock-face|clear-face|test-ufp|mode|lockscreen>\n");
 	return 2;
 }

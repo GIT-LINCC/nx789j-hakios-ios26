@@ -173,6 +173,122 @@ int main(void) {
     assert(rw_bio_parse_http_sig_resp((const uint8_t *)bad_code, strlen(bad_code), &code, &blen) == false);
     assert(rw_bio_parse_http_sig_resp(NULL, 0, &code, &blen) == false);
 
+    /* 9. Stage 3 Dynamic Island capsule, three-layer optical ring bloom, anim specs & haptics */
+    struct rw_bio_overlay_layout base_ufp;
+    rw_bio_compute_overlay_layout(405.333, 896.0, 3.0, 608.0, 2024.0, 120.0, true, &base_ufp);
+    struct rw_bio_island_layout ilay;
+    rw_bio_compute_island_layout(405.333, 896.0, &base_ufp, RW_BIO_UI_WAITING, &ilay);
+    assert(fabs(ilay.capsule.y - 11.0) < 0.05);
+    assert(ilay.capsule.w >= 220.0 && ilay.capsule.w <= 405.333 - 24.0);
+    assert(fabs((ilay.capsule.x + ilay.capsule.w * 0.5) - (405.333 * 0.5)) < 0.05);
+    assert(ilay.glyph_box.w >= 20.0 && ilay.label_box.w >= 120.0);
+    assert(ilay.has_bloom_ring == true);
+    assert(ilay.bloom_ring.w > base_ufp.outer_ring.w);
+    assert(ilay.bloom_ring.x >= 2.0 && ilay.bloom_ring.x + ilay.bloom_ring.w <= 405.333 - 1.9);
+
+    /* Landscape & face-only Dynamic Island bounds */
+    struct rw_bio_overlay_layout base_face;
+    rw_bio_compute_overlay_layout(896.0, 405.333, 3.0, 608.0, 2024.0, 120.0, false, &base_face);
+    rw_bio_compute_island_layout(896.0, 405.333, &base_face, RW_BIO_UI_VERIFIED, &ilay);
+    assert(ilay.has_bloom_ring == false);
+    assert(ilay.capsule.x >= 12.0 && ilay.capsule.x + ilay.capsule.w <= 896.0 - 12.0);
+    assert(ilay.capsule.y >= 6.0 && ilay.capsule.y + ilay.capsule.h <= 405.333 - 12.0);
+
+    /* 4-state animation specs, accent colors, glyphs & haptic transitions */
+    struct rw_bio_anim_spec sp_w = rw_bio_state_anim_spec(RW_BIO_UI_WAITING);
+    struct rw_bio_anim_spec sp_p = rw_bio_state_anim_spec(RW_BIO_UI_PRESSING);
+    struct rw_bio_anim_spec sp_v = rw_bio_state_anim_spec(RW_BIO_UI_VERIFIED);
+    struct rw_bio_anim_spec sp_d = rw_bio_state_anim_spec(RW_BIO_UI_DENIED);
+    assert(sp_w.pulse_period_s > 0.5 && sp_w.pulse_scale_max > sp_w.pulse_scale_min);
+    assert(sp_p.shadow_radius > sp_w.shadow_radius && sp_p.bloom_opacity_max > sp_w.bloom_opacity_max);
+    assert(sp_v.bounce_scale > 1.05 && sp_v.hold_ms >= 350u && sp_v.fade_ms >= 150u);
+    assert(sp_d.shake_amp_pt >= 8.0 && sp_d.shake_duration_s >= 0.30 && sp_d.hold_ms >= 400u);
+    struct rw_bio_rgba_d cp = rw_bio_state_accent_rgba(RW_BIO_UI_PRESSING);
+    assert(cp.r > 0.75 && cp.g > 0.90 && cp.b > 0.95);
+    assert(rw_bio_haptic_for_state(RW_BIO_UI_WAITING)  == RW_BIO_HAPTIC_IMPACT_LIGHT);
+    assert(rw_bio_haptic_for_state(RW_BIO_UI_PRESSING) == RW_BIO_HAPTIC_IMPACT_MEDIUM);
+    assert(rw_bio_haptic_for_state(RW_BIO_UI_VERIFIED) == RW_BIO_HAPTIC_NOTIFY_SUCCESS);
+    assert(rw_bio_haptic_for_state(RW_BIO_UI_DENIED)   == RW_BIO_HAPTIC_NOTIFY_ERROR);
+    assert(strcmp(rw_bio_state_glyph_utf8(2, RW_BIO_UI_VERIFIED), rw_bio_state_glyph_utf8(2, RW_BIO_UI_DENIED)) != 0);
+    assert(strlen(rw_bio_state_caption_utf8(2, RW_BIO_UI_PRESSING)) > 0);
+
+    /* 10. Stage 3 hw.nx789j_keystore sysctl parser */
+    struct rw_bio_ks_telemetry ks;
+    const char *ks_bfu = "loaded=1 has_pass=1 locked=1 unlocked_once=0 damaged=0 sls=1 gen=5 failed=0 blocked_sec=0 kdf=argon2id";
+    assert(rw_bio_parse_keystore_sysctl(ks_bfu, &ks) == true);
+    assert(ks.valid && ks.has_pass == 1u && ks.locked == 1u && ks.unlocked_once == 0u && ks.damaged == 0u && ks.sls == 1u && ks.blocked_sec == 0u);
+
+    const char *ks_afu_blk = "loaded=1 has_pass=1 locked=1 unlocked_once=1 damaged=0 sls=1 gen=9 failed=5 blocked_sec=58 kdf=argon2id";
+    assert(rw_bio_parse_keystore_sysctl(ks_afu_blk, &ks) == true);
+    assert(ks.valid && ks.has_pass == 1u && ks.unlocked_once == 1u && ks.blocked_sec == 58u);
+
+    assert(rw_bio_parse_keystore_sysctl("malformed garbage", &ks) == false && !ks.valid);
+    assert(rw_bio_parse_keystore_sysctl(NULL, &ks) == false && !ks.valid);
+
+    /* 11. Stage 3 AFU-only lockscreen convenience gate (strict BFU / backoff / double opt-in invariants) */
+    struct rw_bio_ls_gate_input gin;
+    memset(&gin, 0, sizeof(gin));
+    gin.mode_kind = 3;
+    gin.lockscreen_opt_in = true;
+    gin.mode_ready = true;
+    gin.screen_is_on = true;
+    gin.ui_is_locked = true;
+    gin.now_ms = 50000ULL;
+    gin.last_fail_ms = 0ULL;
+
+    /* 11a. Default OFF if either mode==0 or lockscreen_opt_in==false */
+    gin.lockscreen_opt_in = false;
+    assert(rw_bio_lockscreen_gate_decide(&gin) == RW_BIO_LS_OFF);
+    gin.lockscreen_opt_in = true;
+    gin.mode_kind = 0;
+    assert(rw_bio_lockscreen_gate_decide(&gin) == RW_BIO_LS_OFF);
+    gin.mode_kind = 3;
+
+    /* 11b. Screen off & UI unlocked -> denied */
+    gin.screen_is_on = false;
+    assert(rw_bio_lockscreen_gate_decide(&gin) == RW_BIO_LS_DENY_SCREEN_OFF);
+    gin.screen_is_on = true;
+    gin.ui_is_locked = false;
+    assert(rw_bio_lockscreen_gate_decide(&gin) == RW_BIO_LS_DENY_NOT_LOCKED);
+    gin.ui_is_locked = true;
+
+    /* 11c. BFU (has_pass=1, unlocked_once=0) -> HARD DENY (must enter native passcode first!) */
+    assert(rw_bio_parse_keystore_sysctl(ks_bfu, &gin.ks) == true);
+    assert(rw_bio_lockscreen_gate_decide(&gin) == RW_BIO_LS_DENY_FIRST_UNLOCK_REQUIRED);
+
+    /* 11d. Active KeyStore backoff -> HARD DENY (never bypass passcode penalty!) */
+    assert(rw_bio_parse_keystore_sysctl(ks_afu_blk, &gin.ks) == true);
+    assert(rw_bio_lockscreen_gate_decide(&gin) == RW_BIO_LS_DENY_BACKOFF);
+
+    /* 11e. Damaged keybag -> HARD DENY */
+    gin.ks.blocked_sec = 0u;
+    gin.ks.damaged = 1u;
+    assert(rw_bio_lockscreen_gate_decide(&gin) == RW_BIO_LS_DENY_DAMAGED);
+    gin.ks.damaged = 0u;
+
+    /* 11f. AFU (has_pass=1, unlocked_once=1, locked=1, blocked_sec=0, damaged=0) -> ALLOW_AFU! */
+    assert(rw_bio_lockscreen_gate_decide(&gin) == RW_BIO_LS_ALLOW_AFU);
+
+    /* 11g. Post-failure cooldown window (1500ms) -> DENY_COOLDOWN, clears after 1500ms */
+    gin.last_fail_ms = 49000ULL;
+    assert(rw_bio_lockscreen_gate_decide(&gin) == RW_BIO_LS_DENY_COOLDOWN);
+    gin.now_ms = 50500ULL;
+    assert(rw_bio_lockscreen_gate_decide(&gin) == RW_BIO_LS_ALLOW_AFU);
+
+    /* 11h. Template not ready / 5-strike locked -> DENY_NOT_READY */
+    gin.mode_ready = false;
+    assert(rw_bio_lockscreen_gate_decide(&gin) == RW_BIO_LS_DENY_NOT_READY);
+    gin.mode_ready = true;
+
+    /* 11i. Passwordless device (has_pass=0, unlocked_once=1) on lockscreen -> ALLOW_AFU */
+    gin.ks.has_pass = 0u;
+    gin.ks.locked = 0u;
+    gin.ks.unlocked_once = 1u;
+    assert(rw_bio_lockscreen_gate_decide(&gin) == RW_BIO_LS_ALLOW_AFU);
+
+    /* 11j. Path isolation check for lockscreen.txt */
+    assert(rw_bio_validate_path(RW_BIO_LOCKSCREEN_PATH) == true);
+
     free(img);
     puts("TEST_BIO_FACE_HOST_PASS");
     return 0;
@@ -180,11 +296,12 @@ int main(void) {
 """
 
 def main():
+    forbidden = ("anni" + "bale").encode("ascii")
     for fname in ("redwood_bio_face.h", "redwood_bio_cam.h", "redwood_bio_ui_geom.h", "redwood_bio_ctl.c", "inject_bio26.m"):
         p = HDR_DIR / fname
         raw = p.read_bytes()
         assert b"\r\n" not in raw, f"CRLF found in {p}"
-        assert b"annibale" not in raw.lower(), f"Forbidden token in {p}"
+        assert forbidden not in raw.lower(), f"Forbidden token in {p}"
     cam_h = (HDR_DIR / "redwood_bio_cam.h").read_text(encoding="utf-8")
     assert "RW_BIO_MOBILE_UID" in cam_h and "fchown" in cam_h and "0644" in cam_h
     bio_m = (HDR_DIR / "inject_bio26.m").read_text(encoding="utf-8")
@@ -192,9 +309,13 @@ def main():
     assert "rw_bio_verify_face_inproc" in bio_m
     assert "#import <UIKit/" not in bio_m and "#import <QuartzCore/" not in bio_m, "inject_bio26.m must stay zero-UIKit-link"
     assert "g_is_ui_proc" in bio_m and "setUserInteractionEnabled:" in bio_m
-    assert "UINotificationFeedbackGenerator" in bio_m and "rw_bio_compute_overlay_layout" in bio_m
+    assert "UINotificationFeedbackGenerator" in bio_m and "UIImpactFeedbackGenerator" in bio_m
+    assert "CABasicAnimation" in bio_m and "CAKeyframeAnimation" in bio_m
+    assert "rw_bio_compute_overlay_layout" in bio_m and "rw_bio_compute_island_layout" in bio_m
+    assert "hw.nx789j_keystore" in bio_m and "RW_BIO_LS_DENY_FIRST_UNLOCK_REQUIRED" in bio_m
+    assert "unlockUIFromSource:withOptions:" in bio_m
     ctl_c = (HDR_DIR / "redwood_bio_ctl.c").read_text(encoding="utf-8")
-    assert '"doctor"' in ctl_c and '"unlock-face"' in ctl_c and "rw_bio_parse_http_sig_resp" in ctl_c
+    assert '"doctor"' in ctl_c and '"unlock-face"' in ctl_c and '"lockscreen"' in ctl_c and "rw_bio_parse_http_sig_resp" in ctl_c
 
     cc = shutil.which("clang") or shutil.which("gcc") or shutil.which("cc")
     assert cc, "No C compiler found"

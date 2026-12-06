@@ -26,6 +26,7 @@ static cam3ad_ofehwl_csl_ops_t g_active_csl_ops;
 static bool                    g_has_active_csl_ops = false;
 
 #ifndef CAM3AD_OFEHWL_HOST_TEST
+#include "bionic_shims.h"
 static char                    g_ofehwl_config_dir[256] = "/redwood/fw/cam3a";
 static uint32_t                g_ofehwl_enable_chx_logs = 0u;
 static uint32_t                g_ofehwl_enable_sys_log = 0u;
@@ -1017,7 +1018,12 @@ shim_os_memmap(int fd, size_t len, size_t offset)
 	return (p == MAP_FAILED) ? NULL : p;
 }
 static int32_t shim_os_memunmap(void *p, size_t len) { return (p != NULL && len > 0u) ? munmap(p, len) : 0; }
-static int32_t shim_os_fstat(int fd, void *st64) { (void)fd; (void)st64; return -1; }
+/* Binary-verified in libcamxcommonutils.so @0x356d0: returns 0 (CamxResultSuccess) or 1 (CamxResultEFailed) */
+static int32_t
+shim_os_fstat(int fd, void *st64)
+{
+	return (bionic_shim_fstat_aarch64(fd, st64) == 0) ? 0 : 1;
+}
 static int32_t shim_os_thread_create(void *(*fn)(void *), void *arg, long *tid)
 {
 	pthread_t th;

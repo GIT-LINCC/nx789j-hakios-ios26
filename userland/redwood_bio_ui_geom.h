@@ -1,8 +1,10 @@
 /*
- * redwood_bio_ui_geom.h -- Pure-C11 geometry, color, and caption rules for
- * NX789J foreground biometric confirmation overlay (zero UIKit dependency).
+ * redwood_bio_ui_geom.h -- Pure-C11 geometry, Dynamic Island / optical-ring
+ * animation specs, haptic mapping, and AFU-only lockscreen convenience gate
+ * for NX789J (zero UIKit/QuartzCore dependency).
  *
- * Shared by userland/inject_bio26.m and host ASan+UBSan unit tests.
+ * Shared by userland/inject_bio26.m, userland/redwood_bio_ctl.c, and host
+ * ASan+UBSan+LSan unit tests.
  */
 #ifndef REDWOOD_BIO_UI_GEOM_H
 #define REDWOOD_BIO_UI_GEOM_H
@@ -10,16 +12,30 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 
 #define RW_BIO_UI_TAG            0x52574650L
 #define RW_BIO_UI_DEFAULT_CX_PX  608.0
 #define RW_BIO_UI_DEFAULT_CY_PX  2024.0
 #define RW_BIO_UI_DEFAULT_R_PX   120.0
 
+#define RW_BIO_LOCKSCREEN_PATH   "/private/var/hakios/bio/lockscreen.txt"
+#define RW_BIO_LS_COOLDOWN_MS    1500ULL
+
 enum rw_bio_ui_state {
-	RW_BIO_UI_WAITING = 0,
+	RW_BIO_UI_WAITING  = 0,
 	RW_BIO_UI_VERIFIED = 1,
-	RW_BIO_UI_DENIED = 2,
+	RW_BIO_UI_DENIED   = 2,
+	RW_BIO_UI_PRESSING = 3, /* Optical UFP finger-down high-brightness illumination */
+};
+
+enum rw_bio_haptic_kind {
+	RW_BIO_HAPTIC_NONE           = 0,
+	RW_BIO_HAPTIC_IMPACT_LIGHT   = 1, /* UIImpactFeedbackGenerator style=0 (scan awake) */
+	RW_BIO_HAPTIC_IMPACT_MEDIUM  = 2, /* UIImpactFeedbackGenerator style=1 (UFP press) */
+	RW_BIO_HAPTIC_NOTIFY_SUCCESS = 3, /* UINotificationFeedbackGenerator type=0 */
+	RW_BIO_HAPTIC_NOTIFY_ERROR   = 4, /* UINotificationFeedbackGenerator type=2 */
 };
 
 struct rw_bio_rect_d {
@@ -44,6 +60,30 @@ struct rw_bio_overlay_layout {
 	double outer_corner_r;
 	double inner_corner_r;
 	double pill_corner_r;
+};
+
+struct rw_bio_island_layout {
+	struct rw_bio_rect_d capsule;
+	struct rw_bio_rect_d glyph_box;
+	struct rw_bio_rect_d label_box;
+	struct rw_bio_rect_d bloom_ring;
+	double capsule_corner_r;
+	double bloom_corner_r;
+	bool   has_bloom_ring;
+};
+
+struct rw_bio_anim_spec {
+	double pulse_scale_min;
+	double pulse_scale_max;
+	double pulse_period_s;
+	double bloom_opacity_min;
+	double bloom_opacity_max;
+	double shadow_radius;
+	double shake_amp_pt;
+	double shake_duration_s;
+	double bounce_scale;
+	uint32_t hold_ms;
+	uint32_t fade_ms;
 };
 
 static inline double
@@ -129,6 +169,140 @@ rw_bio_compute_overlay_layout(double screen_w_pt, double screen_h_pt, double sca
 	out->pill_corner_r = ph * 0.5;
 }
 
+/*
+ * Dynamic Island capsule + optical bloom ring geometry (portrait & landscape safe).
+ * Aligns top capsule cleanly over the iPhone 16 Pro / NX789J SystemAperture zone
+ * (top_y = 11 pt in portrait) and adds a soft optical bloom halo around the UFP ring.
+ */
+static inline void
+rw_bio_compute_island_layout(double screen_w_pt, double screen_h_pt,
+    const struct rw_bio_overlay_layout *base_lay, enum rw_bio_ui_state st,
+    struct rw_bio_island_layout *out)
+{
+	if (out == NULL) return;
+	if (screen_w_pt < 120.0) screen_w_pt = 405.333;
+	if (screen_h_pt < 120.0) screen_h_pt = 896.0;
+
+	double target_w = (st == RW_BIO_UI_WAITING || st == RW_BIO_UI_PRESSING) ? 236.0 : 212.0;
+	double cw = rw_bio_clamp_d(target_w, 132.0, screen_w_pt - 24.0);
+	double ch = (screen_h_pt >= screen_w_pt) ? 44.0 : 38.0;
+	double cx = (screen_w_pt - cw) * 0.5;
+	double cy = (screen_h_pt >= screen_w_pt) ? 11.0 : 8.0;
+	cy = rw_bio_clamp_d(cy, 6.0, screen_h_pt - ch - 12.0);
+
+	out->capsule.x = cx;
+	out->capsule.y = cy;
+	out->capsule.w = cw;
+	out->capsule.h = ch;
+	out->capsule_corner_r = ch * 0.5;
+
+	double gsz = ch - 18.0; /* 26 pt in portrait, 20 pt in landscape */
+	if (gsz < 16.0) gsz = 16.0;
+	out->glyph_box.x = 12.0;
+	out->glyph_box.y = (ch - gsz) * 0.5;
+	out->glyph_box.w = gsz;
+	out->glyph_box.h = gsz;
+
+	double lx = out->glyph_box.x + out->glyph_box.w + 8.0;
+	double lw = cw - lx - 12.0;
+	if (lw < 40.0) lw = 40.0;
+	out->label_box.x = lx;
+	out->label_box.y = 0.0;
+	out->label_box.w = lw;
+	out->label_box.h = ch;
+
+	if (base_lay != NULL && base_lay->show_ring && base_lay->outer_ring.w > 0.0) {
+		double rcx = base_lay->outer_ring.x + base_lay->outer_ring.w * 0.5;
+		double rcy = base_lay->outer_ring.y + base_lay->outer_ring.h * 0.5;
+		double br = base_lay->outer_corner_r + 12.0;
+		double max_br = (screen_w_pt * 0.5) - 4.0;
+		if (br > max_br && max_br > base_lay->outer_corner_r) {
+			br = max_br;
+		}
+		out->bloom_ring.x = rw_bio_clamp_d(rcx - br, 2.0, screen_w_pt - br * 2.0 - 2.0);
+		out->bloom_ring.y = rw_bio_clamp_d(rcy - br, 2.0, screen_h_pt - br * 2.0 - 2.0);
+		out->bloom_ring.w = br * 2.0;
+		out->bloom_ring.h = br * 2.0;
+		out->bloom_corner_r = br;
+		out->has_bloom_ring = true;
+	} else {
+		out->bloom_ring.x = 0.0;
+		out->bloom_ring.y = 0.0;
+		out->bloom_ring.w = 0.0;
+		out->bloom_ring.h = 0.0;
+		out->bloom_corner_r = 0.0;
+		out->has_bloom_ring = false;
+	}
+}
+
+static inline struct rw_bio_anim_spec
+rw_bio_state_anim_spec(enum rw_bio_ui_state st)
+{
+	struct rw_bio_anim_spec sp;
+	memset(&sp, 0, sizeof(sp));
+	if (st == RW_BIO_UI_VERIFIED) {
+		sp.pulse_scale_min = 1.00;
+		sp.pulse_scale_max = 1.00;
+		sp.pulse_period_s = 0.0;
+		sp.bloom_opacity_min = 0.72;
+		sp.bloom_opacity_max = 0.92;
+		sp.shadow_radius = 18.0;
+		sp.shake_amp_pt = 0.0;
+		sp.shake_duration_s = 0.0;
+		sp.bounce_scale = 1.12;
+		sp.hold_ms = 420u;
+		sp.fade_ms = 220u;
+	} else if (st == RW_BIO_UI_DENIED) {
+		sp.pulse_scale_min = 1.00;
+		sp.pulse_scale_max = 1.00;
+		sp.pulse_period_s = 0.0;
+		sp.bloom_opacity_min = 0.65;
+		sp.bloom_opacity_max = 0.85;
+		sp.shadow_radius = 16.0;
+		sp.shake_amp_pt = 10.0;
+		sp.shake_duration_s = 0.42;
+		sp.bounce_scale = 1.00;
+		sp.hold_ms = 520u;
+		sp.fade_ms = 240u;
+	} else if (st == RW_BIO_UI_PRESSING) {
+		sp.pulse_scale_min = 1.02;
+		sp.pulse_scale_max = 1.16;
+		sp.pulse_period_s = 0.45;
+		sp.bloom_opacity_min = 0.75;
+		sp.bloom_opacity_max = 0.98;
+		sp.shadow_radius = 24.0;
+		sp.shake_amp_pt = 0.0;
+		sp.shake_duration_s = 0.0;
+		sp.bounce_scale = 1.08;
+		sp.hold_ms = 0u;
+		sp.fade_ms = 180u;
+	} else {
+		/* RW_BIO_UI_WAITING */
+		sp.pulse_scale_min = 0.95;
+		sp.pulse_scale_max = 1.10;
+		sp.pulse_period_s = 0.90;
+		sp.bloom_opacity_min = 0.30;
+		sp.bloom_opacity_max = 0.78;
+		sp.shadow_radius = 16.0;
+		sp.shake_amp_pt = 0.0;
+		sp.shake_duration_s = 0.0;
+		sp.bounce_scale = 1.04;
+		sp.hold_ms = 0u;
+		sp.fade_ms = 200u;
+	}
+	return sp;
+}
+
+static inline enum rw_bio_haptic_kind
+rw_bio_haptic_for_state(enum rw_bio_ui_state st)
+{
+	if (st == RW_BIO_UI_WAITING) return RW_BIO_HAPTIC_IMPACT_LIGHT;
+	if (st == RW_BIO_UI_PRESSING) return RW_BIO_HAPTIC_IMPACT_MEDIUM;
+	if (st == RW_BIO_UI_VERIFIED) return RW_BIO_HAPTIC_NOTIFY_SUCCESS;
+	if (st == RW_BIO_UI_DENIED) return RW_BIO_HAPTIC_NOTIFY_ERROR;
+	return RW_BIO_HAPTIC_NONE;
+}
+
 static inline struct rw_bio_rgba_d
 rw_bio_state_accent_rgba(enum rw_bio_ui_state st)
 {
@@ -137,6 +311,8 @@ rw_bio_state_accent_rgba(enum rw_bio_ui_state st)
 		c.r = 0.19; c.g = 0.82; c.b = 0.35; c.a = 0.96; /* Emerald green */
 	} else if (st == RW_BIO_UI_DENIED) {
 		c.r = 1.00; c.g = 0.27; c.b = 0.23; c.a = 0.96; /* Coral red */
+	} else if (st == RW_BIO_UI_PRESSING) {
+		c.r = 0.82; c.g = 0.98; c.b = 1.00; c.a = 1.00; /* High-luminance optical cyan-white */
 	} else {
 		c.r = 0.22; c.g = 0.85; c.b = 1.00; c.a = 0.96; /* Optical cyan */
 	}
@@ -152,6 +328,9 @@ rw_bio_state_caption_utf8(int mode_kind, enum rw_bio_ui_state st)
 	if (st == RW_BIO_UI_DENIED) {
 		return "验证未通过";
 	}
+	if (st == RW_BIO_UI_PRESSING) {
+		return "正在采集屏下指纹…";
+	}
 	if (mode_kind == 1) {
 		return "正在识别本地人脸…";
 	}
@@ -159,6 +338,141 @@ rw_bio_state_caption_utf8(int mode_kind, enum rw_bio_ui_state st)
 		return "人脸或按压屏下指纹";
 	}
 	return "请按压屏下指纹";
+}
+
+static inline const char *
+rw_bio_state_glyph_utf8(int mode_kind, enum rw_bio_ui_state st)
+{
+	if (st == RW_BIO_UI_VERIFIED) return "✓";
+	if (st == RW_BIO_UI_DENIED) return "✕";
+	if (st == RW_BIO_UI_PRESSING) return "◉";
+	if (mode_kind == 1) return "◎";
+	return "◌";
+}
+
+/* =========================================================================
+ * Native KeyStore Sysctl Parser & AFU-Only Lockscreen Convenience Gate
+ * ========================================================================= */
+
+struct rw_bio_ks_telemetry {
+	bool     valid;
+	uint32_t has_pass;
+	uint32_t locked;
+	uint32_t unlocked_once;
+	uint32_t damaged;
+	uint32_t sls;
+	uint32_t blocked_sec;
+};
+
+static inline bool
+rw_bio_parse_kv_u32(const char *s, const char *key, uint32_t *out)
+{
+	if (s == NULL || key == NULL || out == NULL) return false;
+	size_t klen = strlen(key);
+	const char *p = s;
+	while ((p = strstr(p, key)) != NULL) {
+		if (p != s && p[-1] != ' ' && p[-1] != '\t' && p[-1] != ',') {
+			p += klen;
+			continue;
+		}
+		const char *v = p + klen;
+		if (*v < '0' || *v > '9') {
+			p += klen;
+			continue;
+		}
+		uint64_t acc = 0u;
+		while (*v >= '0' && *v <= '9') {
+			acc = acc * 10u + (uint64_t)(*v - '0');
+			if (acc > 0xffffffffULL) acc = 0xffffffffULL;
+			v++;
+		}
+		*out = (uint32_t)acc;
+		return true;
+	}
+	return false;
+}
+
+/* Parse read-only non-secret hw.nx789j_keystore sysctl string */
+static inline bool
+rw_bio_parse_keystore_sysctl(const char *s, struct rw_bio_ks_telemetry *out)
+{
+	if (out == NULL) return false;
+	memset(out, 0, sizeof(*out));
+	if (s == NULL || s[0] == '\0') return false;
+
+	bool ok_hp = rw_bio_parse_kv_u32(s, "has_pass=", &out->has_pass);
+	bool ok_lk = rw_bio_parse_kv_u32(s, "locked=", &out->locked);
+	bool ok_uo = rw_bio_parse_kv_u32(s, "unlocked_once=", &out->unlocked_once);
+	bool ok_dm = rw_bio_parse_kv_u32(s, "damaged=", &out->damaged);
+	(void)rw_bio_parse_kv_u32(s, "sls=", &out->sls);
+	(void)rw_bio_parse_kv_u32(s, "blocked_sec=", &out->blocked_sec);
+
+	out->valid = (ok_hp && ok_lk && ok_uo && ok_dm);
+	return out->valid;
+}
+
+enum rw_bio_ls_decision {
+	RW_BIO_LS_OFF                         = 0,
+	RW_BIO_LS_ALLOW_AFU                   = 1,
+	RW_BIO_LS_DENY_SCREEN_OFF             = 2,
+	RW_BIO_LS_DENY_NOT_LOCKED             = 3,
+	RW_BIO_LS_DENY_DAMAGED                = 4,
+	RW_BIO_LS_DENY_BACKOFF                = 5,
+	RW_BIO_LS_DENY_FIRST_UNLOCK_REQUIRED  = 6, /* BFU hard gate: MUST enter native passcode first */
+	RW_BIO_LS_DENY_NOT_READY              = 7,
+	RW_BIO_LS_DENY_COOLDOWN               = 8,
+};
+
+struct rw_bio_ls_gate_input {
+	int      mode_kind;         /* 0=off, 1=face, 2=ufp, 3=both */
+	bool     lockscreen_opt_in; /* explicit /private/var/hakios/bio/lockscreen.txt == on|1 */
+	bool     mode_ready;        /* enrolled & not locked out (or ufp live) */
+	bool     screen_is_on;
+	bool     ui_is_locked;
+	uint64_t now_ms;
+	uint64_t last_fail_ms;
+	struct rw_bio_ks_telemetry ks;
+};
+
+/*
+ * Pure decision gate for post-first-unlock (AFU) convenience screen unlock.
+ * Security invariants:
+ *   - Default OFF until double opt-in (mode != off AND lockscreen.txt == on|1).
+ *   - NEVER bypasses Before-First-Unlock (BFU) when a native passcode is configured.
+ *   - NEVER bypasses KeyStore backoff timer or damaged keybag state.
+ *   - NEVER runs while display is dark or UI is already unlocked.
+ */
+static inline enum rw_bio_ls_decision
+rw_bio_lockscreen_gate_decide(const struct rw_bio_ls_gate_input *in)
+{
+	if (in == NULL || in->mode_kind <= 0 || !in->lockscreen_opt_in) {
+		return RW_BIO_LS_OFF;
+	}
+	if (!in->screen_is_on) {
+		return RW_BIO_LS_DENY_SCREEN_OFF;
+	}
+	if (!in->ui_is_locked) {
+		return RW_BIO_LS_DENY_NOT_LOCKED;
+	}
+	if (in->ks.valid) {
+		if (in->ks.damaged != 0u) {
+			return RW_BIO_LS_DENY_DAMAGED;
+		}
+		if (in->ks.blocked_sec > 0u) {
+			return RW_BIO_LS_DENY_BACKOFF;
+		}
+		if (in->ks.has_pass != 0u && in->ks.unlocked_once == 0u) {
+			return RW_BIO_LS_DENY_FIRST_UNLOCK_REQUIRED;
+		}
+	}
+	if (!in->mode_ready) {
+		return RW_BIO_LS_DENY_NOT_READY;
+	}
+	if (in->last_fail_ms > 0ULL && in->now_ms >= in->last_fail_ms &&
+	    (in->now_ms - in->last_fail_ms) < RW_BIO_LS_COOLDOWN_MS) {
+		return RW_BIO_LS_DENY_COOLDOWN;
+	}
+	return RW_BIO_LS_ALLOW_AFU;
 }
 
 /*
