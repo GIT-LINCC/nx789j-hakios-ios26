@@ -980,6 +980,13 @@ downscale_p010_piece(void *context, size_t i)
 	uint32_t first = ((uint32_t)i * rows) & ~1u;
 	uint32_t end = (i + 1u == j->pieces) ? j->dst_h : (((uint32_t)(i + 1u) * rows) & ~1u);
 
+	if (!rigging_switch_on("REDWOOD_P010_EIS_OFF", "/private/var/tmp/redwood_p010_eis_off") &&
+	    cam_p010_downscale_slice((const uint16_t *)j->src_y, j->src_ys,
+	        (const uint16_t *)j->src_uv, j->src_uvs, j->src_w, j->src_h,
+	        (uint16_t *)j->dst_y, j->dst_ys, (uint16_t *)j->dst_uv, j->dst_uvs,
+	        j->dst_w, j->dst_h, first, end)) {
+		return;
+	}
 	isp_downscale_p010_slice((const uint16_t *)j->src_y, j->src_ys,
 	    (const uint16_t *)j->src_uv, j->src_uvs, j->src_w, j->src_h,
 	    (uint16_t *)j->dst_y, j->dst_ys, (uint16_t *)j->dst_uv, j->dst_uvs,
@@ -1084,8 +1091,14 @@ deliver_ex(struct stream *s, struct output *out, const struct isp *isp, const st
 			const uint8_t *cp = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
 			size_t cs = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
 			struct cam_gyro_sample g;
-			cam_gyro_tracker_update_nv12(&s->gyro_tracker, pts_ns, yp, ys, width, height, hfov, &g);
-			if (want_zsl) {
+			if (is_p010) {
+				cam_gyro_tracker_update_p010(&s->gyro_tracker, pts_ns,
+				    (const uint16_t *)yp, ys, width, height, hfov, &g);
+			} else {
+				cam_gyro_tracker_update_nv12(&s->gyro_tracker, pts_ns,
+				    yp, ys, width, height, hfov, &g);
+			}
+			if (want_zsl && is_nv12_8) {
 				struct cam_zsl_meta zm;
 				memset(&zm, 0, sizeof(zm));
 				zm.sequence = f->sequence;
@@ -1109,7 +1122,7 @@ deliver_ex(struct stream *s, struct output *out, const struct isp *isp, const st
 				zm.flash_on = isp->flash_on;
 				(void)cam_zsl_ring_push(&s->zsl_ring, &zm, yp, ys, cp, cs);
 			}
-			if (want_pano) {
+			if (want_pano && is_nv12_8) {
 				if (s->pano_ctx.state == CAM_PANO_IDLE || s->pano_ctx.state == CAM_PANO_DONE ||
 				    s->pano_ctx.state == CAM_PANO_ABORTED) {
 					(void)cam_pano_start(&s->pano_ctx, width, height, hfov, 8192u, 240.0f);

@@ -13,6 +13,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__aarch64__) || defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
@@ -95,39 +99,16 @@ m3_match_1d_shift(const float *prev, const float *cur, uint32_t n, int max_shift
 	return shift;
 }
 
-void
-cam_gyro_tracker_update_nv12(struct cam_gyro_tracker *gt, uint64_t ts_ns,
-    const uint8_t *y, size_t y_stride, uint32_t width, uint32_t height,
-    float hfov_deg, struct cam_gyro_sample *out)
+static void
+cam_gyro_tracker_finish_ds(struct cam_gyro_tracker *gt, uint64_t ts_ns,
+    const uint8_t cur_ds[CAM_GYRO_DS_W * CAM_GYRO_DS_H], bool sampled,
+    uint32_t width, uint32_t height, float hfov_deg, struct cam_gyro_sample *out)
 {
-	if (gt == NULL) return;
-	uint8_t cur_ds[CAM_GYRO_DS_W * CAM_GYRO_DS_H];
-	bool sampled = false;
-	if (y != NULL && width >= CAM_GYRO_DS_W && height >= CAM_GYRO_DS_H && y_stride >= width) {
-		/* Sample center 80% region to minimize lens distortion */
-		uint32_t x0 = width / 10u;
-		uint32_t y0 = height / 10u;
-		uint32_t rw = width - 2u * x0;
-		uint32_t rh = height - 2u * y0;
-		for (uint32_t r = 0u; r < CAM_GYRO_DS_H; r++) {
-			uint32_t sy = y0 + (uint32_t)(((uint64_t)r * rh + rh / 2u) / CAM_GYRO_DS_H);
-			if (sy >= height) sy = height - 1u;
-			const uint8_t *sr = y + (size_t)sy * y_stride;
-			uint8_t *dr = cur_ds + (size_t)r * CAM_GYRO_DS_W;
-			for (uint32_t c = 0u; c < CAM_GYRO_DS_W; c++) {
-				uint32_t sx = x0 + (uint32_t)(((uint64_t)c * rw + rw / 2u) / CAM_GYRO_DS_W);
-				if (sx >= width) sx = width - 1u;
-				dr[c] = sr[sx];
-			}
-		}
-		sampled = true;
-	}
-
 	/* Prefer real hardware IMU gyro whenever a fresh sample arrived within 100 ms */
 	if (gt->last_imu_ns != 0ULL && ts_ns >= gt->last_imu_ns &&
 	    (ts_ns - gt->last_imu_ns) <= 100000000ULL) {
 		if (sampled) {
-			memcpy(gt->prev_luma, cur_ds, sizeof(cur_ds));
+			memcpy(gt->prev_luma, cur_ds, CAM_GYRO_DS_W * CAM_GYRO_DS_H);
 			gt->has_prev_luma = true;
 			gt->prev_ts_ns = ts_ns;
 		}
@@ -178,12 +159,75 @@ cam_gyro_tracker_update_nv12(struct cam_gyro_tracker *gt, uint64_t ts_ns,
 	}
 
 	if (sampled) {
-		memcpy(gt->prev_luma, cur_ds, sizeof(cur_ds));
+		memcpy(gt->prev_luma, cur_ds, CAM_GYRO_DS_W * CAM_GYRO_DS_H);
 		gt->has_prev_luma = true;
 		gt->prev_ts_ns = ts_ns;
 	}
 	gt->latest = est;
 	if (out != NULL) *out = est;
+}
+
+void
+cam_gyro_tracker_update_nv12(struct cam_gyro_tracker *gt, uint64_t ts_ns,
+    const uint8_t *y, size_t y_stride, uint32_t width, uint32_t height,
+    float hfov_deg, struct cam_gyro_sample *out)
+{
+	if (gt == NULL) return;
+	uint8_t cur_ds[CAM_GYRO_DS_W * CAM_GYRO_DS_H];
+	bool sampled = false;
+	if (y != NULL && width >= CAM_GYRO_DS_W && height >= CAM_GYRO_DS_H && y_stride >= width) {
+		/* Sample center 80% region to minimize lens distortion */
+		uint32_t x0 = width / 10u;
+		uint32_t y0 = height / 10u;
+		uint32_t rw = width - 2u * x0;
+		uint32_t rh = height - 2u * y0;
+		for (uint32_t r = 0u; r < CAM_GYRO_DS_H; r++) {
+			uint32_t sy = y0 + (uint32_t)(((uint64_t)r * rh + rh / 2u) / CAM_GYRO_DS_H);
+			if (sy >= height) sy = height - 1u;
+			const uint8_t *sr = y + (size_t)sy * y_stride;
+			uint8_t *dr = cur_ds + (size_t)r * CAM_GYRO_DS_W;
+			for (uint32_t c = 0u; c < CAM_GYRO_DS_W; c++) {
+				uint32_t sx = x0 + (uint32_t)(((uint64_t)c * rw + rw / 2u) / CAM_GYRO_DS_W);
+				if (sx >= width) sx = width - 1u;
+				dr[c] = sr[sx];
+			}
+		}
+		sampled = true;
+	}
+	cam_gyro_tracker_finish_ds(gt, ts_ns, cur_ds, sampled, width, height, hfov_deg, out);
+}
+
+void
+cam_gyro_tracker_update_p010(struct cam_gyro_tracker *gt, uint64_t ts_ns,
+    const uint16_t *y, size_t y_stride_bytes, uint32_t width, uint32_t height,
+    float hfov_deg, struct cam_gyro_sample *out)
+{
+	if (gt == NULL) return;
+	uint8_t cur_ds[CAM_GYRO_DS_W * CAM_GYRO_DS_H];
+	bool sampled = false;
+	if (y != NULL && width >= CAM_GYRO_DS_W && height >= CAM_GYRO_DS_H &&
+	    (y_stride_bytes & 1u) == 0u && y_stride_bytes >= (size_t)width * 2u) {
+		size_t stride_u16 = y_stride_bytes >> 1;
+		uint32_t x0 = width / 10u;
+		uint32_t y0 = height / 10u;
+		uint32_t rw = width - 2u * x0;
+		uint32_t rh = height - 2u * y0;
+		for (uint32_t r = 0u; r < CAM_GYRO_DS_H; r++) {
+			uint32_t sy = y0 + (uint32_t)(((uint64_t)r * rh + rh / 2u) / CAM_GYRO_DS_H);
+			if (sy >= height) sy = height - 1u;
+			const uint16_t *sr = y + (size_t)sy * stride_u16;
+			uint8_t *dr = cur_ds + (size_t)r * CAM_GYRO_DS_W;
+			for (uint32_t c = 0u; c < CAM_GYRO_DS_W; c++) {
+				uint32_t sx = x0 + (uint32_t)(((uint64_t)c * rw + rw / 2u) / CAM_GYRO_DS_W);
+				if (sx >= width) sx = width - 1u;
+				/* P010 stores 10-bit luma in bits [15:6]; round cleanly to 8-bit [0..255] */
+				uint32_t v8 = ((uint32_t)sr[sx] + 128u) >> 8;
+				dr[c] = (uint8_t)(v8 > 255u ? 255u : v8);
+			}
+		}
+		sampled = true;
+	}
+	cam_gyro_tracker_finish_ds(gt, ts_ns, cur_ds, sampled, width, height, hfov_deg, out);
 }
 
 float
@@ -1972,4 +2016,719 @@ cam_flash_blend_wb(uint32_t sensor, const float amb_wb[3], float led_sens,
 	out_wb[0] = ar * (1.0f - w) + anc_r * w;
 	out_wb[1] = 1.0f;
 	out_wb[2] = ab * (1.0f - w) + anc_b * w;
+}
+
+/* ============================================================================
+ * 6. Native 10-bit P010 ('x420'/'xf20') Zero-Allocation NEON EIS Crop/Warp,
+ *    Rolling-Shutter Compensation & 4K60 HDR10/HLG Frame-Pacing Coordinator
+ * ============================================================================ */
+
+static inline uint16_t
+p010_bilerp_scalar(uint16_t v00, uint16_t v01, uint16_t v10, uint16_t v11,
+    uint32_t fx, uint32_t ifx, uint32_t fy, uint32_t ify)
+{
+	uint32_t t0 = (((uint32_t)(v00 >> 6) * ifx) + ((uint32_t)(v01 >> 6) * fx) + 128u) >> 8;
+	uint32_t t1 = (((uint32_t)(v10 >> 6) * ifx) + ((uint32_t)(v11 >> 6) * fx) + 128u) >> 8;
+	uint32_t ov = ((t0 * ify) + (t1 * fy) + 128u) >> 8;
+	if (ov > 1023u) ov = 1023u;
+	return (uint16_t)(ov << 6);
+}
+
+static inline void
+p010_q8_clamp_coord(int64_t q8, uint32_t limit_max, uint32_t *i0, uint32_t *i1,
+    uint32_t *f, uint32_t *inv_f)
+{
+	int64_t hi = (int64_t)limit_max << 8;
+	if (q8 <= 0) {
+		*i0 = 0u;
+		*i1 = 0u;
+		*f = 0u;
+		*inv_f = 256u;
+		return;
+	}
+	if (q8 >= hi) {
+		*i0 = limit_max;
+		*i1 = limit_max;
+		*f = 0u;
+		*inv_f = 256u;
+		return;
+	}
+	uint32_t idx = (uint32_t)(q8 >> 8);
+	uint32_t frac = (uint32_t)(q8 & 255);
+	*i0 = idx;
+	*i1 = (idx < limit_max) ? (idx + 1u) : limit_max;
+	*f = frac;
+	*inv_f = 256u - frac;
+}
+
+bool
+cam_p010_eis_compute_warp(uint32_t src_w, uint32_t src_h, uint32_t dst_w, uint32_t dst_h,
+    float zoom, float eis_dx_px, float eis_dy_px, float rs_skew_x_px, float rs_skew_y_px,
+    struct cam_p010_eis_warp *out)
+{
+	if (out == NULL) return false;
+	memset(out, 0, sizeof(*out));
+	if (src_w < 4u || src_h < 4u || dst_w < 4u || dst_h < 4u ||
+	    (src_w & 1u) != 0u || (src_h & 1u) != 0u ||
+	    (dst_w & 1u) != 0u || (dst_h & 1u) != 0u) {
+		return false;
+	}
+
+	float z = (isfinite(zoom) && zoom > 1.0f) ? (zoom > 8.0f ? 8.0f : zoom) : 1.0f;
+	float dx = isfinite(eis_dx_px) ? eis_dx_px : 0.0f;
+	float dy = isfinite(eis_dy_px) ? eis_dy_px : 0.0f;
+	/* Full-sensor top->bottom rolling-shutter skew spans 1/zoom of the sensor height inside the crop */
+	float rsx = isfinite(rs_skew_x_px) ? (rs_skew_x_px / z) : 0.0f;
+	float rsy = isfinite(rs_skew_y_px) ? (rs_skew_y_px / z) : 0.0f;
+
+	float crop_w = (float)src_w / z;
+	float crop_h = (float)src_h / z;
+	float step_x = crop_w / (float)dst_w;
+	float step_y = crop_h / (float)dst_h;
+
+	/* Pixel-center coordinate for dst_x=0 at zero shift/skew */
+	float base_x0 = 0.5f * ((float)src_w - crop_w) + 0.5f * step_x - 0.5f;
+	float base_y0 = 0.5f * ((float)src_h - crop_h) + 0.5f * step_y - 0.5f;
+	float margin_x = base_x0 > 0.0f ? base_x0 : 0.0f;
+	float margin_y = base_y0 > 0.0f ? base_y0 : 0.0f;
+
+	bool clamped = false;
+	/* Reserve up to 70% of symmetric margin for rolling-shutter skew (0.5 * |rs_skew| <= 0.70 * margin) */
+	float max_rsx = margin_x * 1.4f;
+	float max_rsy = margin_y * 1.4f;
+	if (rsx > max_rsx) { rsx = max_rsx; clamped = true; }
+	if (rsx < -max_rsx) { rsx = -max_rsx; clamped = true; }
+	if (rsy > max_rsy) { rsy = max_rsy; clamped = true; }
+	if (rsy < -max_rsy) { rsy = -max_rsy; clamped = true; }
+
+	float rem_x = margin_x - 0.5f * fabsf(rsx);
+	float rem_y = margin_y - 0.5f * fabsf(rsy);
+	if (rem_x < 0.0f) rem_x = 0.0f;
+	if (rem_y < 0.0f) rem_y = 0.0f;
+	if (dx > rem_x) { dx = rem_x; clamped = true; }
+	if (dx < -rem_x) { dx = -rem_x; clamped = true; }
+	if (dy > rem_y) { dy = rem_y; clamped = true; }
+	if (dy < -rem_y) { dy = -rem_y; clamped = true; }
+
+	float x0 = base_x0 + dx;
+	float y0 = base_y0 + dy;
+
+	out->src_w = src_w;
+	out->src_h = src_h;
+	out->dst_w = dst_w;
+	out->dst_h = dst_h;
+	out->zoom = z;
+	out->x0_px = x0;
+	out->y0_px = y0;
+	out->step_x_px = step_x;
+	out->step_y_px = step_y;
+	out->eis_dx_px = dx;
+	out->eis_dy_px = dy;
+	out->rs_skew_x_px = rsx;
+	out->rs_skew_y_px = rsy;
+	out->clamped = clamped;
+
+	if (src_w == dst_w * 2u && src_h == dst_h * 2u && z <= 1.0001f &&
+	    fabsf(dx) < 1e-3f && fabsf(dy) < 1e-3f &&
+	    fabsf(rsx) < 1e-3f && fabsf(rsy) < 1e-3f) {
+		out->kind = CAM_P010_WARP_BOX2X;
+		return true;
+	}
+
+	if (fabsf(step_x - 1.0f) < 1e-4f && fabsf(step_y - 1.0f) < 1e-4f &&
+	    fabsf(rsx) < 1e-3f && fabsf(rsy) < 1e-3f) {
+		int64_t ix = llround((double)x0);
+		int64_t iy = llround((double)y0);
+		if (ix >= 0 && iy >= 0 && (ix & 1LL) == 0LL && (iy & 1LL) == 0LL &&
+		    fabs((double)x0 - (double)ix) < 1e-3 &&
+		    fabs((double)y0 - (double)iy) < 1e-3 &&
+		    (uint64_t)ix + (uint64_t)dst_w <= (uint64_t)src_w &&
+		    (uint64_t)iy + (uint64_t)dst_h <= (uint64_t)src_h) {
+			out->kind = CAM_P010_WARP_IDENTITY;
+			out->int_x0 = (uint32_t)ix;
+			out->int_y0 = (uint32_t)iy;
+			return true;
+		}
+	}
+
+	if (fabsf(step_x - 1.0f) < 1e-4f) {
+		out->kind = CAM_P010_WARP_SHIFT1X;
+	} else {
+		out->kind = CAM_P010_WARP_BILINEAR;
+	}
+	return true;
+}
+
+static void
+p010_copy_masked_u16(uint16_t *dst, const uint16_t *src, uint32_t count)
+{
+	uint32_t x = 0u;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+	uint16x8_t mask = vdupq_n_u16(0xFFC0u);
+	for (; x + 8u <= count; x += 8u) {
+		vst1q_u16(dst + x, vandq_u16(vld1q_u16(src + x), mask));
+	}
+#endif
+	for (; x < count; x++) {
+		dst[x] = (uint16_t)(src[x] & 0xFFC0u);
+	}
+}
+
+static void
+p010_apply_identity_slice(const struct cam_p010_eis_warp *w,
+    const uint16_t *src_y, size_t src_ys, const uint16_t *src_uv, size_t src_uvs,
+    uint16_t *dst_y, size_t dst_ys, uint16_t *dst_uv, size_t dst_uvs,
+    uint32_t row_start, uint32_t row_end)
+{
+	for (uint32_t r = row_start; r < row_end; r++) {
+		const uint16_t *sr = src_y + (size_t)(w->int_y0 + r) * src_ys + w->int_x0;
+		uint16_t *dr = dst_y + (size_t)r * dst_ys;
+		p010_copy_masked_u16(dr, sr, w->dst_w);
+	}
+	uint32_t ur0 = row_start >> 1;
+	uint32_t ur1 = row_end >> 1;
+	uint32_t u_x0 = w->int_x0; /* even-aligned: uint16_t offset == 2 * (int_x0 / 2) */
+	for (uint32_t ur = ur0; ur < ur1; ur++) {
+		const uint16_t *sr = src_uv + (size_t)((w->int_y0 >> 1) + ur) * src_uvs + u_x0;
+		uint16_t *dr = dst_uv + (size_t)ur * dst_uvs;
+		p010_copy_masked_u16(dr, sr, w->dst_w);
+	}
+}
+
+static void
+p010_apply_box2x_slice(const struct cam_p010_eis_warp *w,
+    const uint16_t *src_y, size_t src_ys, const uint16_t *src_uv, size_t src_uvs,
+    uint16_t *dst_y, size_t dst_ys, uint16_t *dst_uv, size_t dst_uvs,
+    uint32_t row_start, uint32_t row_end)
+{
+	const uint32_t dw = w->dst_w;
+	for (uint32_t r = row_start; r < row_end; r++) {
+		const uint16_t *sr0 = src_y + (size_t)(r * 2u) * src_ys;
+		const uint16_t *sr1 = sr0 + src_ys;
+		uint16_t *dr = dst_y + (size_t)r * dst_ys;
+		uint32_t x = 0u;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+		uint16x8_t v2 = vdupq_n_u16(2u);
+		for (; x + 8u <= dw; x += 8u) {
+			uint16x8x2_t a = vld2q_u16(sr0 + x * 2u);
+			uint16x8x2_t b = vld2q_u16(sr1 + x * 2u);
+			uint16x8_t s0 = vaddq_u16(vshrq_n_u16(a.val[0], 6), vshrq_n_u16(a.val[1], 6));
+			uint16x8_t s1 = vaddq_u16(vshrq_n_u16(b.val[0], 6), vshrq_n_u16(b.val[1], 6));
+			uint16x8_t avg = vshrq_n_u16(vaddq_u16(vaddq_u16(s0, s1), v2), 2);
+			vst1q_u16(dr + x, vshlq_n_u16(avg, 6));
+		}
+#endif
+		for (; x < dw; x++) {
+			uint32_t sx = x * 2u;
+			uint32_t s = (uint32_t)(sr0[sx] >> 6) + (uint32_t)(sr0[sx + 1u] >> 6) +
+			             (uint32_t)(sr1[sx] >> 6) + (uint32_t)(sr1[sx + 1u] >> 6);
+			dr[x] = (uint16_t)(((s + 2u) >> 2) << 6);
+		}
+	}
+
+	const uint32_t dcw = dw >> 1;
+	uint32_t ur0 = row_start >> 1;
+	uint32_t ur1 = row_end >> 1;
+	for (uint32_t ur = ur0; ur < ur1; ur++) {
+		const uint16_t *sr0 = src_uv + (size_t)(ur * 2u) * src_uvs;
+		const uint16_t *sr1 = sr0 + src_uvs;
+		uint16_t *dr = dst_uv + (size_t)ur * dst_uvs;
+		uint32_t cx = 0u;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+		uint16x8_t v2 = vdupq_n_u16(2u);
+		for (; cx + 8u <= dcw; cx += 8u) {
+			uint16x8x4_t a = vld4q_u16(sr0 + cx * 4u);
+			uint16x8x4_t b = vld4q_u16(sr1 + cx * 4u);
+			uint16x8_t su = vaddq_u16(
+			    vaddq_u16(vshrq_n_u16(a.val[0], 6), vshrq_n_u16(a.val[2], 6)),
+			    vaddq_u16(vshrq_n_u16(b.val[0], 6), vshrq_n_u16(b.val[2], 6)));
+			uint16x8_t sv = vaddq_u16(
+			    vaddq_u16(vshrq_n_u16(a.val[1], 6), vshrq_n_u16(a.val[3], 6)),
+			    vaddq_u16(vshrq_n_u16(b.val[1], 6), vshrq_n_u16(b.val[3], 6)));
+			uint16x8x2_t out_uv;
+			out_uv.val[0] = vshlq_n_u16(vshrq_n_u16(vaddq_u16(su, v2), 2), 6);
+			out_uv.val[1] = vshlq_n_u16(vshrq_n_u16(vaddq_u16(sv, v2), 2), 6);
+			vst2q_u16(dr + cx * 2u, out_uv);
+		}
+#endif
+		for (; cx < dcw; cx++) {
+			uint32_t sc = cx * 4u;
+			uint32_t su = (uint32_t)(sr0[sc + 0u] >> 6) + (uint32_t)(sr0[sc + 2u] >> 6) +
+			              (uint32_t)(sr1[sc + 0u] >> 6) + (uint32_t)(sr1[sc + 2u] >> 6);
+			uint32_t sv = (uint32_t)(sr0[sc + 1u] >> 6) + (uint32_t)(sr0[sc + 3u] >> 6) +
+			              (uint32_t)(sr1[sc + 1u] >> 6) + (uint32_t)(sr1[sc + 3u] >> 6);
+			dr[cx * 2u + 0u] = (uint16_t)(((su + 2u) >> 2) << 6);
+			dr[cx * 2u + 1u] = (uint16_t)(((sv + 2u) >> 2) << 6);
+		}
+	}
+}
+
+static void
+p010_apply_shift1x_slice(const struct cam_p010_eis_warp *w,
+    const uint16_t *src_y, size_t src_ys, const uint16_t *src_uv, size_t src_uvs,
+    uint16_t *dst_y, size_t dst_ys, uint16_t *dst_uv, size_t dst_uvs,
+    uint32_t row_start, uint32_t row_end)
+{
+	const uint32_t sw_max = w->src_w - 1u;
+	const uint32_t sh_max = w->src_h - 1u;
+	const double inv_dh = 1.0 / (double)w->dst_h;
+
+	for (uint32_t r = row_start; r < row_end; r++) {
+		double t_r = ((double)r + 0.5) * inv_dh - 0.5;
+		int64_t sy_q8 = llround(((double)w->y0_px + (double)r * (double)w->step_y_px +
+		    t_r * (double)w->rs_skew_y_px) * 256.0);
+		uint32_t iy0, iy1, fy, ify;
+		p010_q8_clamp_coord(sy_q8, sh_max, &iy0, &iy1, &fy, &ify);
+
+		const uint16_t *sr0 = src_y + (size_t)iy0 * src_ys;
+		const uint16_t *sr1 = src_y + (size_t)iy1 * src_ys;
+		uint16_t *dr = dst_y + (size_t)r * dst_ys;
+
+		int64_t sx0_q8 = llround(((double)w->x0_px + t_r * (double)w->rs_skew_x_px) * 256.0);
+		uint32_t x = 0u;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+		/* Fast contiguous 8-pixel NEON path where ix0 >= 0 && ix0 + 8 < src_w */
+		int64_t base_ix = (sx0_q8 >= 0) ? (sx0_q8 >> 8) : -(((-sx0_q8) + 255) >> 8);
+		uint32_t row_fx = (uint32_t)(sx0_q8 - (base_ix << 8));
+		uint32_t row_ifx = 256u - row_fx;
+		uint32_t vec_lo = (base_ix < 0) ? (uint32_t)(-base_ix) : 0u;
+		if (vec_lo > w->dst_w) vec_lo = w->dst_w;
+		int64_t hi_lim = (int64_t)w->src_w - 1LL - base_ix;
+		uint32_t vec_hi = (hi_lim > 0) ? (uint32_t)(hi_lim > (int64_t)w->dst_w ? (int64_t)w->dst_w : hi_lim) : 0u;
+
+		for (; x < vec_lo; x++) {
+			uint32_t ix0, ix1, fx, ifx;
+			p010_q8_clamp_coord(sx0_q8 + ((int64_t)x << 8), sw_max, &ix0, &ix1, &fx, &ifx);
+			dr[x] = p010_bilerp_scalar(sr0[ix0], sr0[ix1], sr1[ix0], sr1[ix1], fx, ifx, fy, ify);
+		}
+		uint16x4_t v_fx = vdup_n_u16((uint16_t)row_fx);
+		uint16x4_t v_ifx = vdup_n_u16((uint16_t)row_ifx);
+		uint16x4_t v_fy = vdup_n_u16((uint16_t)fy);
+		uint16x4_t v_ify = vdup_n_u16((uint16_t)ify);
+		uint16x8_t v_max10 = vdupq_n_u16(1023u);
+		for (; x + 8u <= vec_hi; x += 8u) {
+			uint32_t ix = (uint32_t)(base_ix + (int64_t)x);
+			uint16x8_t r0a = vshrq_n_u16(vld1q_u16(sr0 + ix), 6);
+			uint16x8_t r0b = vshrq_n_u16(vld1q_u16(sr0 + ix + 1u), 6);
+			uint16x8_t r1a = vshrq_n_u16(vld1q_u16(sr1 + ix), 6);
+			uint16x8_t r1b = vshrq_n_u16(vld1q_u16(sr1 + ix + 1u), 6);
+
+			uint16x4_t t0_lo = vrshrn_n_u32(vmlal_u16(vmull_u16(vget_low_u16(r0a), v_ifx),
+			    vget_low_u16(r0b), v_fx), 8);
+			uint16x4_t t0_hi = vrshrn_n_u32(vmlal_u16(vmull_u16(vget_high_u16(r0a), v_ifx),
+			    vget_high_u16(r0b), v_fx), 8);
+			uint16x4_t t1_lo = vrshrn_n_u32(vmlal_u16(vmull_u16(vget_low_u16(r1a), v_ifx),
+			    vget_low_u16(r1b), v_fx), 8);
+			uint16x4_t t1_hi = vrshrn_n_u32(vmlal_u16(vmull_u16(vget_high_u16(r1a), v_ifx),
+			    vget_high_u16(r1b), v_fx), 8);
+
+			uint16x4_t o_lo = vrshrn_n_u32(vmlal_u16(vmull_u16(t0_lo, v_ify), t1_lo, v_fy), 8);
+			uint16x4_t o_hi = vrshrn_n_u32(vmlal_u16(vmull_u16(t0_hi, v_ify), t1_hi, v_fy), 8);
+			uint16x8_t o = vminq_u16(vcombine_u16(o_lo, o_hi), v_max10);
+			vst1q_u16(dr + x, vshlq_n_u16(o, 6));
+		}
+#endif
+		for (; x < w->dst_w; x++) {
+			uint32_t ix0, ix1, fx, ifx;
+			p010_q8_clamp_coord(sx0_q8 + ((int64_t)x << 8), sw_max, &ix0, &ix1, &fx, &ifx);
+			dr[x] = p010_bilerp_scalar(sr0[ix0], sr0[ix1], sr1[ix0], sr1[ix1], fx, ifx, fy, ify);
+		}
+	}
+
+	/* 4:2:0 interleaved UV plane (Cb/Cr pairs; step_x == 1.0 chroma pair/pair) */
+	const uint32_t scw = w->src_w >> 1;
+	const uint32_t sch = w->src_h >> 1;
+	const uint32_t dcw = w->dst_w >> 1;
+	const uint32_t scw_max = scw - 1u;
+	const uint32_t sch_max = sch - 1u;
+	uint32_t ur0 = row_start >> 1;
+	uint32_t ur1 = row_end >> 1;
+
+	for (uint32_t ur = ur0; ur < ur1; ur++) {
+		double t_uv = ((double)(ur * 2u) + 1.0) * inv_dh - 0.5;
+		double sy_y = (double)w->y0_px + ((double)(ur * 2u) + 0.5) * (double)w->step_y_px +
+		    t_uv * (double)w->rs_skew_y_px;
+		double sy_c = (sy_y - 0.5) * 0.5;
+		int64_t syc_q8 = llround(sy_c * 256.0);
+		uint32_t iy0, iy1, fy, ify;
+		p010_q8_clamp_coord(syc_q8, sch_max, &iy0, &iy1, &fy, &ify);
+
+		const uint16_t *sr0 = src_uv + (size_t)iy0 * src_uvs;
+		const uint16_t *sr1 = src_uv + (size_t)iy1 * src_uvs;
+		uint16_t *dr = dst_uv + (size_t)ur * dst_uvs;
+
+		double sx_y0 = (double)w->x0_px + 0.5 * (double)w->step_x_px + t_uv * (double)w->rs_skew_x_px;
+		double sx_c0 = (sx_y0 - 0.5) * 0.5;
+		int64_t sxc0_q8 = llround(sx_c0 * 256.0);
+		uint32_t cx = 0u;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+		int64_t base_icx = (sxc0_q8 >= 0) ? (sxc0_q8 >> 8) : -(((-sxc0_q8) + 255) >> 8);
+		uint32_t row_fx = (uint32_t)(sxc0_q8 - (base_icx << 8));
+		uint32_t row_ifx = 256u - row_fx;
+		uint32_t vec_lo = (base_icx < 0) ? (uint32_t)(-base_icx) : 0u;
+		if (vec_lo > dcw) vec_lo = dcw;
+		int64_t hi_lim = (int64_t)scw - 1LL - base_icx;
+		uint32_t vec_hi = (hi_lim > 0) ? (uint32_t)(hi_lim > (int64_t)dcw ? (int64_t)dcw : hi_lim) : 0u;
+
+		for (; cx < vec_lo; cx++) {
+			uint32_t ix0, ix1, fx, ifx;
+			p010_q8_clamp_coord(sxc0_q8 + ((int64_t)cx << 8), scw_max, &ix0, &ix1, &fx, &ifx);
+			dr[cx * 2u + 0u] = p010_bilerp_scalar(sr0[ix0 * 2u], sr0[ix1 * 2u],
+			    sr1[ix0 * 2u], sr1[ix1 * 2u], fx, ifx, fy, ify);
+			dr[cx * 2u + 1u] = p010_bilerp_scalar(sr0[ix0 * 2u + 1u], sr0[ix1 * 2u + 1u],
+			    sr1[ix0 * 2u + 1u], sr1[ix1 * 2u + 1u], fx, ifx, fy, ify);
+		}
+		uint16x4_t v_fx = vdup_n_u16((uint16_t)row_fx);
+		uint16x4_t v_ifx = vdup_n_u16((uint16_t)row_ifx);
+		uint16x4_t v_fy = vdup_n_u16((uint16_t)fy);
+		uint16x4_t v_ify = vdup_n_u16((uint16_t)ify);
+		uint16x8_t v_max10 = vdupq_n_u16(1023u);
+		/* 4 chroma pairs = 8 uint16_t [U0,V0,U1,V1,U2,V2,U3,V3] blended with zero Cb/Cr bleed */
+		for (; cx + 4u <= vec_hi; cx += 4u) {
+			uint32_t icx = (uint32_t)(base_icx + (int64_t)cx);
+			uint16x8_t r0a = vshrq_n_u16(vld1q_u16(sr0 + icx * 2u), 6);
+			uint16x8_t r0b = vshrq_n_u16(vld1q_u16(sr0 + (icx + 1u) * 2u), 6);
+			uint16x8_t r1a = vshrq_n_u16(vld1q_u16(sr1 + icx * 2u), 6);
+			uint16x8_t r1b = vshrq_n_u16(vld1q_u16(sr1 + (icx + 1u) * 2u), 6);
+
+			uint16x4_t t0_lo = vrshrn_n_u32(vmlal_u16(vmull_u16(vget_low_u16(r0a), v_ifx),
+			    vget_low_u16(r0b), v_fx), 8);
+			uint16x4_t t0_hi = vrshrn_n_u32(vmlal_u16(vmull_u16(vget_high_u16(r0a), v_ifx),
+			    vget_high_u16(r0b), v_fx), 8);
+			uint16x4_t t1_lo = vrshrn_n_u32(vmlal_u16(vmull_u16(vget_low_u16(r1a), v_ifx),
+			    vget_low_u16(r1b), v_fx), 8);
+			uint16x4_t t1_hi = vrshrn_n_u32(vmlal_u16(vmull_u16(vget_high_u16(r1a), v_ifx),
+			    vget_high_u16(r1b), v_fx), 8);
+
+			uint16x4_t o_lo = vrshrn_n_u32(vmlal_u16(vmull_u16(t0_lo, v_ify), t1_lo, v_fy), 8);
+			uint16x4_t o_hi = vrshrn_n_u32(vmlal_u16(vmull_u16(t0_hi, v_ify), t1_hi, v_fy), 8);
+			uint16x8_t o = vminq_u16(vcombine_u16(o_lo, o_hi), v_max10);
+			vst1q_u16(dr + cx * 2u, vshlq_n_u16(o, 6));
+		}
+#endif
+		for (; cx < dcw; cx++) {
+			uint32_t ix0, ix1, fx, ifx;
+			p010_q8_clamp_coord(sxc0_q8 + ((int64_t)cx << 8), scw_max, &ix0, &ix1, &fx, &ifx);
+			dr[cx * 2u + 0u] = p010_bilerp_scalar(sr0[ix0 * 2u], sr0[ix1 * 2u],
+			    sr1[ix0 * 2u], sr1[ix1 * 2u], fx, ifx, fy, ify);
+			dr[cx * 2u + 1u] = p010_bilerp_scalar(sr0[ix0 * 2u + 1u], sr0[ix1 * 2u + 1u],
+			    sr1[ix0 * 2u + 1u], sr1[ix1 * 2u + 1u], fx, ifx, fy, ify);
+		}
+	}
+}
+
+static void
+p010_apply_bilinear_slice(const struct cam_p010_eis_warp *w,
+    const uint16_t *src_y, size_t src_ys, const uint16_t *src_uv, size_t src_uvs,
+    uint16_t *dst_y, size_t dst_ys, uint16_t *dst_uv, size_t dst_uvs,
+    uint32_t row_start, uint32_t row_end)
+{
+	const uint32_t sw_max = w->src_w - 1u;
+	const uint32_t sh_max = w->src_h - 1u;
+	const double inv_dh = 1.0 / (double)w->dst_h;
+	const int64_t step_x_q16 = llround((double)w->step_x_px * 65536.0);
+
+	for (uint32_t r = row_start; r < row_end; r++) {
+		double t_r = ((double)r + 0.5) * inv_dh - 0.5;
+		int64_t sy_q8 = llround(((double)w->y0_px + (double)r * (double)w->step_y_px +
+		    t_r * (double)w->rs_skew_y_px) * 256.0);
+		uint32_t iy0, iy1, fy, ify;
+		p010_q8_clamp_coord(sy_q8, sh_max, &iy0, &iy1, &fy, &ify);
+
+		const uint16_t *sr0 = src_y + (size_t)iy0 * src_ys;
+		const uint16_t *sr1 = src_y + (size_t)iy1 * src_ys;
+		uint16_t *dr = dst_y + (size_t)r * dst_ys;
+
+		int64_t sx_q16 = llround(((double)w->x0_px + t_r * (double)w->rs_skew_x_px) * 65536.0);
+		uint32_t x = 0u;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+		uint16x4_t v_fy = vdup_n_u16((uint16_t)fy);
+		uint16x4_t v_ify = vdup_n_u16((uint16_t)ify);
+		uint16x4_t v_max10 = vdup_n_u16(1023u);
+		for (; x + 4u <= w->dst_w; x += 4u) {
+			uint16_t a0[4], b0[4], a1[4], b1[4], fxv[4], ifxv[4];
+			for (int k = 0; k < 4; k++) {
+				int64_t q8 = (sx_q16 + 128) >> 8;
+				sx_q16 += step_x_q16;
+				uint32_t ix0, ix1, fx, ifx;
+				p010_q8_clamp_coord(q8, sw_max, &ix0, &ix1, &fx, &ifx);
+				a0[k] = (uint16_t)(sr0[ix0] >> 6);
+				b0[k] = (uint16_t)(sr0[ix1] >> 6);
+				a1[k] = (uint16_t)(sr1[ix0] >> 6);
+				b1[k] = (uint16_t)(sr1[ix1] >> 6);
+				fxv[k] = (uint16_t)fx;
+				ifxv[k] = (uint16_t)ifx;
+			}
+			uint16x4_t v_fx = vld1_u16(fxv);
+			uint16x4_t v_ifx = vld1_u16(ifxv);
+			uint16x4_t t0 = vrshrn_n_u32(vmlal_u16(vmull_u16(vld1_u16(a0), v_ifx),
+			    vld1_u16(b0), v_fx), 8);
+			uint16x4_t t1 = vrshrn_n_u32(vmlal_u16(vmull_u16(vld1_u16(a1), v_ifx),
+			    vld1_u16(b1), v_fx), 8);
+			uint16x4_t ov = vmin_u16(vrshrn_n_u32(vmlal_u16(vmull_u16(t0, v_ify), t1, v_fy), 8),
+			    v_max10);
+			vst1_u16(dr + x, vshl_n_u16(ov, 6));
+		}
+#endif
+		for (; x < w->dst_w; x++) {
+			int64_t q8 = (sx_q16 + 128) >> 8;
+			sx_q16 += step_x_q16;
+			uint32_t ix0, ix1, fx, ifx;
+			p010_q8_clamp_coord(q8, sw_max, &ix0, &ix1, &fx, &ifx);
+			dr[x] = p010_bilerp_scalar(sr0[ix0], sr0[ix1], sr1[ix0], sr1[ix1], fx, ifx, fy, ify);
+		}
+	}
+
+	/* 4:2:0 interleaved UV plane */
+	const uint32_t scw_max = (w->src_w >> 1) - 1u;
+	const uint32_t sch_max = (w->src_h >> 1) - 1u;
+	const uint32_t dcw = w->dst_w >> 1;
+	uint32_t ur0 = row_start >> 1;
+	uint32_t ur1 = row_end >> 1;
+
+	for (uint32_t ur = ur0; ur < ur1; ur++) {
+		double t_uv = ((double)(ur * 2u) + 1.0) * inv_dh - 0.5;
+		double sy_y = (double)w->y0_px + ((double)(ur * 2u) + 0.5) * (double)w->step_y_px +
+		    t_uv * (double)w->rs_skew_y_px;
+		double sy_c = (sy_y - 0.5) * 0.5;
+		int64_t syc_q8 = llround(sy_c * 256.0);
+		uint32_t iy0, iy1, fy, ify;
+		p010_q8_clamp_coord(syc_q8, sch_max, &iy0, &iy1, &fy, &ify);
+
+		const uint16_t *sr0 = src_uv + (size_t)iy0 * src_uvs;
+		const uint16_t *sr1 = src_uv + (size_t)iy1 * src_uvs;
+		uint16_t *dr = dst_uv + (size_t)ur * dst_uvs;
+
+		double sx_y0 = (double)w->x0_px + 0.5 * (double)w->step_x_px + t_uv * (double)w->rs_skew_x_px;
+		double sx_c0 = (sx_y0 - 0.5) * 0.5;
+		int64_t sxc_q16 = llround(sx_c0 * 65536.0);
+		uint32_t cx = 0u;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+		uint16x4_t v_fy = vdup_n_u16((uint16_t)fy);
+		uint16x4_t v_ify = vdup_n_u16((uint16_t)ify);
+		uint16x4_t v_max10 = vdup_n_u16(1023u);
+		/* 2 chroma pairs = 4 lanes [U0, V0, U1, V1] per NEON iteration */
+		for (; cx + 2u <= dcw; cx += 2u) {
+			uint16_t a0[4], b0[4], a1[4], b1[4], fxv[4], ifxv[4];
+			for (int k = 0; k < 2; k++) {
+				int64_t q8 = (sxc_q16 + 128) >> 8;
+				sxc_q16 += step_x_q16;
+				uint32_t ix0, ix1, fx, ifx;
+				p010_q8_clamp_coord(q8, scw_max, &ix0, &ix1, &fx, &ifx);
+				a0[k * 2 + 0] = (uint16_t)(sr0[ix0 * 2u + 0u] >> 6);
+				a0[k * 2 + 1] = (uint16_t)(sr0[ix0 * 2u + 1u] >> 6);
+				b0[k * 2 + 0] = (uint16_t)(sr0[ix1 * 2u + 0u] >> 6);
+				b0[k * 2 + 1] = (uint16_t)(sr0[ix1 * 2u + 1u] >> 6);
+				a1[k * 2 + 0] = (uint16_t)(sr1[ix0 * 2u + 0u] >> 6);
+				a1[k * 2 + 1] = (uint16_t)(sr1[ix0 * 2u + 1u] >> 6);
+				b1[k * 2 + 0] = (uint16_t)(sr1[ix1 * 2u + 0u] >> 6);
+				b1[k * 2 + 1] = (uint16_t)(sr1[ix1 * 2u + 1u] >> 6);
+				fxv[k * 2 + 0] = (uint16_t)fx;
+				fxv[k * 2 + 1] = (uint16_t)fx;
+				ifxv[k * 2 + 0] = (uint16_t)ifx;
+				ifxv[k * 2 + 1] = (uint16_t)ifx;
+			}
+			uint16x4_t v_fx = vld1_u16(fxv);
+			uint16x4_t v_ifx = vld1_u16(ifxv);
+			uint16x4_t t0 = vrshrn_n_u32(vmlal_u16(vmull_u16(vld1_u16(a0), v_ifx),
+			    vld1_u16(b0), v_fx), 8);
+			uint16x4_t t1 = vrshrn_n_u32(vmlal_u16(vmull_u16(vld1_u16(a1), v_ifx),
+			    vld1_u16(b1), v_fx), 8);
+			uint16x4_t ov = vmin_u16(vrshrn_n_u32(vmlal_u16(vmull_u16(t0, v_ify), t1, v_fy), 8),
+			    v_max10);
+			vst1_u16(dr + cx * 2u, vshl_n_u16(ov, 6));
+		}
+#endif
+		for (; cx < dcw; cx++) {
+			int64_t q8 = (sxc_q16 + 128) >> 8;
+			sxc_q16 += step_x_q16;
+			uint32_t ix0, ix1, fx, ifx;
+			p010_q8_clamp_coord(q8, scw_max, &ix0, &ix1, &fx, &ifx);
+			dr[cx * 2u + 0u] = p010_bilerp_scalar(sr0[ix0 * 2u], sr0[ix1 * 2u],
+			    sr1[ix0 * 2u], sr1[ix1 * 2u], fx, ifx, fy, ify);
+			dr[cx * 2u + 1u] = p010_bilerp_scalar(sr0[ix0 * 2u + 1u], sr0[ix1 * 2u + 1u],
+			    sr1[ix0 * 2u + 1u], sr1[ix1 * 2u + 1u], fx, ifx, fy, ify);
+		}
+	}
+}
+
+bool
+cam_p010_eis_apply_slice(const struct cam_p010_eis_warp *w,
+    const uint16_t *src_y, size_t src_y_stride_bytes,
+    const uint16_t *src_uv, size_t src_uv_stride_bytes,
+    uint16_t *dst_y, size_t dst_y_stride_bytes,
+    uint16_t *dst_uv, size_t dst_uv_stride_bytes,
+    uint32_t row_start, uint32_t row_end)
+{
+	if (w == NULL || w->kind == CAM_P010_WARP_INVALID ||
+	    src_y == NULL || src_uv == NULL || dst_y == NULL || dst_uv == NULL) {
+		return false;
+	}
+	if ((src_y_stride_bytes & 1u) != 0u || (src_uv_stride_bytes & 1u) != 0u ||
+	    (dst_y_stride_bytes & 1u) != 0u || (dst_uv_stride_bytes & 1u) != 0u) {
+		return false;
+	}
+	if (src_y_stride_bytes < (size_t)w->src_w * 2u || src_uv_stride_bytes < (size_t)w->src_w * 2u ||
+	    dst_y_stride_bytes < (size_t)w->dst_w * 2u || dst_uv_stride_bytes < (size_t)w->dst_w * 2u) {
+		return false;
+	}
+	uint32_t r0 = row_start & ~1u;
+	uint32_t r1 = row_end > w->dst_h ? w->dst_h : row_end;
+	r1 &= ~1u;
+	if (r0 >= r1) {
+		return true;
+	}
+
+	size_t src_ys = src_y_stride_bytes >> 1;
+	size_t src_uvs = src_uv_stride_bytes >> 1;
+	size_t dst_ys = dst_y_stride_bytes >> 1;
+	size_t dst_uvs = dst_uv_stride_bytes >> 1;
+
+	switch (w->kind) {
+	case CAM_P010_WARP_IDENTITY:
+		p010_apply_identity_slice(w, src_y, src_ys, src_uv, src_uvs,
+		    dst_y, dst_ys, dst_uv, dst_uvs, r0, r1);
+		return true;
+	case CAM_P010_WARP_BOX2X:
+		p010_apply_box2x_slice(w, src_y, src_ys, src_uv, src_uvs,
+		    dst_y, dst_ys, dst_uv, dst_uvs, r0, r1);
+		return true;
+	case CAM_P010_WARP_SHIFT1X:
+		p010_apply_shift1x_slice(w, src_y, src_ys, src_uv, src_uvs,
+		    dst_y, dst_ys, dst_uv, dst_uvs, r0, r1);
+		return true;
+	case CAM_P010_WARP_BILINEAR:
+		p010_apply_bilinear_slice(w, src_y, src_ys, src_uv, src_uvs,
+		    dst_y, dst_ys, dst_uv, dst_uvs, r0, r1);
+		return true;
+	default:
+		return false;
+	}
+}
+
+bool
+cam_p010_eis_apply_frame(const struct cam_p010_eis_warp *w,
+    const uint16_t *src_y, size_t src_y_stride_bytes,
+    const uint16_t *src_uv, size_t src_uv_stride_bytes,
+    uint16_t *dst_y, size_t dst_y_stride_bytes,
+    uint16_t *dst_uv, size_t dst_uv_stride_bytes)
+{
+	if (w == NULL) return false;
+	return cam_p010_eis_apply_slice(w, src_y, src_y_stride_bytes, src_uv, src_uv_stride_bytes,
+	    dst_y, dst_y_stride_bytes, dst_uv, dst_uv_stride_bytes, 0u, w->dst_h);
+}
+
+bool
+cam_p010_downscale_slice(
+    const uint16_t *src_y, size_t src_y_stride_bytes,
+    const uint16_t *src_uv, size_t src_uv_stride_bytes,
+    uint32_t src_w, uint32_t src_h,
+    uint16_t *dst_y, size_t dst_y_stride_bytes,
+    uint16_t *dst_uv, size_t dst_uv_stride_bytes,
+    uint32_t dst_w, uint32_t dst_h,
+    uint32_t row_start, uint32_t row_end)
+{
+	struct cam_p010_eis_warp w;
+	if (!cam_p010_eis_compute_warp(src_w, src_h, dst_w, dst_h, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, &w)) {
+		return false;
+	}
+	return cam_p010_eis_apply_slice(&w, src_y, src_y_stride_bytes, src_uv, src_uv_stride_bytes,
+	    dst_y, dst_y_stride_bytes, dst_uv, dst_uv_stride_bytes, row_start, row_end);
+}
+
+void
+cam_video_hdr_eis_tracker_init(struct cam_video_hdr_eis_tracker *tr)
+{
+	if (tr == NULL) return;
+	memset(tr, 0, sizeof(*tr));
+}
+
+bool
+cam_video_hdr_eis_plan_step(struct cam_video_hdr_eis_tracker *tr,
+    const struct cam_video_hdr_eis_cfg *cfg, uint64_t pts_ns,
+    struct cam_video_hdr_eis_plan *out)
+{
+	if (cfg == NULL || out == NULL || cfg->width < 64u || cfg->height < 64u) {
+		return false;
+	}
+	memset(out, 0, sizeof(*out));
+
+	uint32_t fps = cfg->target_fps;
+	if (fps < 1u) fps = 30u;
+	if (fps > 240u) fps = 240u;
+
+	/* FourCC: 'x420' (0x78343230) video-range P010, 'xf20' (0x78663230) full-range P010 */
+	bool is_p010 = (cfg->pixel_format == 0x78343230u || cfg->pixel_format == 0x78663230u);
+	bool is_hdr_bt2020 = is_p010 && (cfg->color_space == 2 || cfg->color_space == 3);
+
+	/* Calibrated NX789J sensor readout durations (OV50E40 4K60 Mode2 = 16.37 ms, OV50D40 UW = 14.04 ms) */
+	float readout_s = (cfg->sensor == 1u) ? 0.01637f :
+	                  (cfg->sensor == 3u) ? 0.01404f : 0.0280f;
+	if (cfg->line_ns > 0u && cfg->sensor_height > 0u) {
+		float meas = (float)((uint64_t)cfg->line_ns * (uint64_t)cfg->sensor_height) * 1e-9f;
+		if (meas >= 0.002f && meas <= 0.040f) {
+			readout_s = meas;
+		}
+	}
+
+	uint64_t nom_ns = 1000000000ULL / (uint64_t)fps;
+	/* Real-time ISP+EIS render budget (leaves headroom for Iris HEVCH9 HW encode + Audio mux) */
+	uint32_t budget_us = (fps >= 120u) ? 4500u :
+	                     (fps >= 60u)  ? (is_p010 ? 6500u : 8500u) : 18000u;
+
+	/* DW9784 hardware OIS switches to Movie mode (0x8001) on Rear Wide during active recording */
+	bool want_ois_movie = (cfg->sensor == 1u) && cfg->video_recording && !cfg->ois_movie_off;
+
+	/* Native P010 EIS enabled for >= 1080p @ <= 60fps video recording unless killed */
+	bool eis_eligible = cfg->video_recording && !cfg->p010_eis_off &&
+	    (cfg->stab_mode > 0) && (fps <= 60u) &&
+	    (cfg->width >= 1920u && cfg->height >= 1080u) &&
+	    (cfg->sensor >= 1u && cfg->sensor <= 3u);
+	bool want_action_rs = eis_eligible && (cfg->stab_mode >= 3);
+
+	out->is_p010 = is_p010;
+	out->is_hdr_bt2020 = is_hdr_bt2020;
+	out->want_ois_movie = want_ois_movie;
+	out->want_p010_eis = is_p010 && eis_eligible;
+	out->want_action_rs = want_action_rs;
+	out->require_hevc_main10 = is_p010;
+	out->min_eis_zoom = !eis_eligible ? 1.0f : (want_action_rs ? 1.18f : 1.066389f);
+	out->readout_sec = readout_s;
+	out->nominal_period_ns = nom_ns;
+	out->max_budget_us = budget_us;
+	out->pts_monotonic_ok = true;
+	out->pts_delta_ns = 0ULL;
+	out->est_dropped_frames = 0u;
+
+	if (tr != NULL) {
+		tr->frames++;
+		if (is_p010) tr->p010_frames++;
+		if (out->want_p010_eis) tr->eis_active_frames++;
+		if (!tr->has_pts) {
+			tr->first_pts_ns = pts_ns;
+			tr->last_pts_ns = pts_ns;
+			tr->has_pts = true;
+		} else if (pts_ns <= tr->last_pts_ns) {
+			out->pts_monotonic_ok = false;
+			tr->pts_backwards++;
+		} else {
+			uint64_t delta = pts_ns - tr->last_pts_ns;
+			out->pts_delta_ns = delta;
+			uint64_t abs_jit = (delta > nom_ns) ? (delta - nom_ns) : (nom_ns - delta);
+			if (abs_jit > tr->max_abs_jitter_ns) {
+				tr->max_abs_jitter_ns = abs_jit;
+			}
+			/* Frame drop detection when inter-frame delta exceeds 1.75x nominal period */
+			if (delta > (nom_ns * 7ULL) / 4ULL) {
+				uint64_t intervals = (delta + nom_ns / 2ULL) / nom_ns;
+				if (intervals > 1ULL) {
+					uint32_t drops = (intervals - 1ULL > 1000ULL) ? 1000u : (uint32_t)(intervals - 1ULL);
+					out->est_dropped_frames = drops;
+					tr->est_drops += drops;
+				}
+			}
+			tr->last_pts_ns = pts_ns;
+		}
+	}
+	return true;
 }

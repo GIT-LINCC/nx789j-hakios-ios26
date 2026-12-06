@@ -54,6 +54,9 @@ void cam_gyro_tracker_feed_imu(struct cam_gyro_tracker *gt, uint64_t ts_ns,
 void cam_gyro_tracker_update_nv12(struct cam_gyro_tracker *gt, uint64_t ts_ns,
     const uint8_t *y, size_t y_stride, uint32_t width, uint32_t height,
     float hfov_deg, struct cam_gyro_sample *out);
+void cam_gyro_tracker_update_p010(struct cam_gyro_tracker *gt, uint64_t ts_ns,
+    const uint16_t *y, size_t y_stride_bytes, uint32_t width, uint32_t height,
+    float hfov_deg, struct cam_gyro_sample *out);
 float cam_gyro_magnitude(const struct cam_gyro_sample *s);
 
 /* ============================================================================
@@ -400,6 +403,130 @@ void cam_flash_solve_main_exposure(double amb_key, double pre_key, float pre_ma,
  */
 void cam_flash_blend_wb(uint32_t sensor, const float amb_wb[3], float led_sens,
     bool eep_valid, uint32_t eep_awb_rg, uint32_t eep_awb_bg, float out_wb[3]);
+
+/* ============================================================================
+ * 6. Native 10-bit P010 ('x420'/'xf20') Zero-Allocation NEON EIS Crop/Warp,
+ *    Rolling-Shutter Compensation & 4K60 HDR10/HLG Frame-Pacing Coordinator
+ * ============================================================================ */
+
+enum cam_p010_warp_kind {
+	CAM_P010_WARP_INVALID  = 0,
+	CAM_P010_WARP_IDENTITY = 1, /* 1:1 even-aligned integer crop/copy, zero RS skew */
+	CAM_P010_WARP_BOX2X    = 2, /* exact 2:1 10-bit NEON box-filter downscale */
+	CAM_P010_WARP_SHIFT1X  = 3, /* 1:1 sub-pixel EIS translation and/or per-row RS skew */
+	CAM_P010_WARP_BILINEAR = 4, /* arbitrary zoom + sub-pixel EIS shift + per-row RS skew */
+};
+
+struct cam_p010_eis_warp {
+	enum cam_p010_warp_kind kind;
+	uint32_t                src_w;
+	uint32_t                src_h;
+	uint32_t                dst_w;
+	uint32_t                dst_h;
+	float                   zoom;          /* clamped zoom factor >= 1.0f */
+	float                   x0_px;         /* unskewed origin X at dst_x=0 (src pixels) */
+	float                   y0_px;         /* unskewed origin Y at dst_y=0 (src pixels) */
+	float                   step_x_px;     /* source X increment per dst pixel */
+	float                   step_y_px;     /* source Y increment per dst row */
+	float                   eis_dx_px;     /* bounds-clamped EIS translation X (src pixels) */
+	float                   eis_dy_px;     /* bounds-clamped EIS translation Y (src pixels) */
+	float                   rs_skew_x_px;  /* bounds-clamped RS horizontal skew top->bottom */
+	float                   rs_skew_y_px;  /* bounds-clamped RS vertical skew top->bottom */
+	uint32_t                int_x0;        /* even-aligned X origin for IDENTITY fast path */
+	uint32_t                int_y0;        /* even-aligned Y origin for IDENTITY fast path */
+	bool                    clamped;       /* true if shift or RS skew hit margin bounds */
+};
+
+/*
+ * Compute bounds-safe P010 ('x420'/'xf20') EIS warp geometry for arbitrary zoom,
+ * sub-pixel translation, and per-row rolling-shutter skew. All dimensions must be even (>= 4).
+ */
+bool cam_p010_eis_compute_warp(uint32_t src_w, uint32_t src_h, uint32_t dst_w, uint32_t dst_h,
+    float zoom, float eis_dx_px, float eis_dy_px, float rs_skew_x_px, float rs_skew_y_px,
+    struct cam_p010_eis_warp *out);
+
+/*
+ * Zero-allocation native 16-bit P010 NEON EIS crop/translation/rolling-shutter warp
+ * for destination rows [row_start, row_end) (even-aligned). Preserves 10-bit [15:6]
+ * precision with low 6 bits strictly cleared to 0 and zero Cb/Cr cross-bleed.
+ * Safe for concurrent slice execution via dispatch_apply_f.
+ */
+bool cam_p010_eis_apply_slice(const struct cam_p010_eis_warp *w,
+    const uint16_t *src_y, size_t src_y_stride_bytes,
+    const uint16_t *src_uv, size_t src_uv_stride_bytes,
+    uint16_t *dst_y, size_t dst_y_stride_bytes,
+    uint16_t *dst_uv, size_t dst_uv_stride_bytes,
+    uint32_t row_start, uint32_t row_end);
+
+bool cam_p010_eis_apply_frame(const struct cam_p010_eis_warp *w,
+    const uint16_t *src_y, size_t src_y_stride_bytes,
+    const uint16_t *src_uv, size_t src_uv_stride_bytes,
+    uint16_t *dst_y, size_t dst_y_stride_bytes,
+    uint16_t *dst_uv, size_t dst_uv_stride_bytes);
+
+/*
+ * Zero-allocation NEON P010 downscaler slice (exact 2:1 box-filter fast path for
+ * 4K P010 -> 1080p P010 dual-output preview reuse, bilinear fallback otherwise).
+ */
+bool cam_p010_downscale_slice(
+    const uint16_t *src_y, size_t src_y_stride_bytes,
+    const uint16_t *src_uv, size_t src_uv_stride_bytes,
+    uint32_t src_w, uint32_t src_h,
+    uint16_t *dst_y, size_t dst_y_stride_bytes,
+    uint16_t *dst_uv, size_t dst_uv_stride_bytes,
+    uint32_t dst_w, uint32_t dst_h,
+    uint32_t row_start, uint32_t row_end);
+
+/*
+ * 4K60 / 10-bit P010 HDR10/HLG frame-pacing, PTS monotonicity & DW9784 OIS_MOVIE coordinator.
+ */
+struct cam_video_hdr_eis_cfg {
+	uint32_t sensor;          /* 1=OV50E40 Wide, 2=OV16A1Q UDC, 3=OV50D40 UW */
+	uint32_t width;           /* output video width (e.g. 3840) */
+	uint32_t height;          /* output video height (e.g. 2160) */
+	uint32_t target_fps;      /* 24, 30, 60, 120, 240 */
+	uint32_t pixel_format;    /* FourCC: '420v'/'420f'/'x420'/'xf20' */
+	int      color_space;     /* 0=sRGB, 1=P3_D65, 2=HLG_BT2020, 3=PQ_BT2020 */
+	int      stab_mode;       /* 0=Off, 1=Standard, 2=Cinematic, 3+=Action/Extended */
+	bool     video_recording; /* active movie recording */
+	bool     ois_movie_off;   /* REDWOOD_OIS_MOVIE_OFF kill-switch */
+	bool     p010_eis_off;    /* REDWOOD_P010_EIS_OFF kill-switch */
+	uint32_t line_ns;         /* optional sensor line readout time in ns (0=calibrated default) */
+	uint32_t sensor_height;   /* optional sensor active height (0=calibrated default) */
+};
+
+struct cam_video_hdr_eis_plan {
+	bool     is_p010;
+	bool     is_hdr_bt2020;       /* BT.2020 HLG or PQ 10-bit HDR */
+	bool     want_ois_movie;      /* DW9784 REDWOOD_CAM_OIS_MOVIE (0x8001) on Rear Wide */
+	bool     want_p010_eis;       /* native P010 EIS warp active */
+	bool     want_action_rs;      /* per-row rolling-shutter skew compensation active */
+	bool     require_hevc_main10; /* Iris HEVCH9 Main10 hardware profile required */
+	float    min_eis_zoom;        /* 1.0 (off), 1.066389 (std), 1.18 (action) */
+	float    readout_sec;         /* sensor readout duration for RS skew (s) */
+	uint64_t nominal_period_ns;   /* 1e9 / target_fps */
+	uint32_t max_budget_us;       /* per-frame real-time ISP+EIS budget (us) */
+	bool     pts_monotonic_ok;    /* true if pts_ns strictly increased */
+	uint64_t pts_delta_ns;        /* delta from previous PTS (0 on frame 0) */
+	uint32_t est_dropped_frames;  /* estimated dropped frames on this step */
+};
+
+struct cam_video_hdr_eis_tracker {
+	uint64_t frames;
+	uint64_t p010_frames;
+	uint64_t eis_active_frames;
+	uint64_t first_pts_ns;
+	uint64_t last_pts_ns;
+	uint64_t pts_backwards;
+	uint64_t est_drops;
+	uint64_t max_abs_jitter_ns;
+	bool     has_pts;
+};
+
+void cam_video_hdr_eis_tracker_init(struct cam_video_hdr_eis_tracker *tr);
+bool cam_video_hdr_eis_plan_step(struct cam_video_hdr_eis_tracker *tr,
+    const struct cam_video_hdr_eis_cfg *cfg, uint64_t pts_ns,
+    struct cam_video_hdr_eis_plan *out);
 
 #ifdef __cplusplus
 }
